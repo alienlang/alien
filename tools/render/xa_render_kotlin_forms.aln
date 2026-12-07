@@ -1280,6 +1280,6 @@
                       (env0 (xar-kt-env-seed-top-defs forms (xar-kt-env-empty stbl) stbl))
                       (banner (xar-kt-render-banner stats))
                       (body (xar-kt-render-top-loop forms stbl annotate env0 docs "t:" 0 0 nil))
-                      (out (xar-go-fix-utf8 (cat banner body))))
+                      (out (xar-go-fix-utf8 (cat banner (xar-t21-kotlin-prelude body) body))))
                  (vec out (at stats 0) (at stats 1) (at stats 2) (xar-count-lines out)))))))
     (values (at r 0) (at r 1) (at r 2) (at r 3) (at r 4))))

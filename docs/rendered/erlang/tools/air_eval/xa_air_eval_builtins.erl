@@ -422,6 +422,12 @@ xaire_builtin_rt_alias(Bname) ->
         "length" -> "rt_b_length";
         "vec-ref" -> "rt_b_vec_ref";
         "vec-set" -> "rt_b_vec_set";
+        "vec-append" -> "rt_b_vecx_append";
+        "vec-push" -> "rt_b_vecx_push";
+        "vec-sub" -> "rt_b_vecx_sub";
+        "vec-take" -> "rt_b_vecx_take";
+        "vec-drop" -> "rt_b_vecx_drop";
+        "vec-tail" -> "rt_b_vecx_tail";
         AlCase_2 when AlCase_2 =:= "string-eq-at"; AlCase_2 =:= "bytes-span-eq" -> "rt_b_string_eq_at";
         "string-join" -> "rt_b_string_join";
         "string-length" -> "rt_b_string_length";

@@ -505,7 +505,15 @@ fn xa_gtyp_cont_at_2(val: Val, fr: Val, rem: Val, state: Val, dyn_: Val) -> Val 
     let mset = state[4];
     let pval = xa_gtyp_primary_type(val, head(dyn_));
     let btyp = xa_gtyp_bind_val_type(vn, pval, bgid, mset, head(dyn_), state);
-    let nenv = xa_gtyp_env_put_alias(vn, btyp, rhs0, oenv, mset, cenv);
+    let nenv = xa_vlu_env_bind_len(
+        vn,
+        rhs0,
+        oenv,
+        mset,
+        state,
+        head(dyn_),
+        xa_gtyp_env_put_alias(vn, btyp, rhs0, oenv, mset, cenv)
+    );
     if btodo.is_none() {
         xa_gtyp_eval(bprog, nenv, rem, state, dyn_)
     } else {
@@ -528,7 +536,15 @@ fn xa_gtyp_cont_at_3(val: Val, fr: Val, rem: Val, state: Val, dyn_: Val) -> Val 
     let mset = state[4];
     let pval = xa_gtyp_primary_type(val, head(dyn_));
     let btyp = xa_gtyp_bind_val_type(vn, pval, bgid, mset, head(dyn_), state);
-    let nenv = xa_gtyp_env_put_alias(vn, btyp, rhs0, cenv, mset, cenv);
+    let nenv = xa_vlu_env_bind_len(
+        vn,
+        rhs0,
+        cenv,
+        mset,
+        state,
+        head(dyn_),
+        xa_gtyp_env_put_alias(vn, btyp, rhs0, cenv, mset, cenv)
+    );
     if btodo.is_none() {
         xa_gtyp_eval(bprog, nenv, rem, state, dyn_)
     } else {
@@ -706,7 +722,16 @@ pub fn xa_gtyp_chk_let_bnds(bnds: Val, isstar: Val, oenv: Val, cenv: Val, state:
         let tb = xa_gtyp_primary_type(head(er), head(tail(er)));
         let dyn1 = tail(er);
         let tbind = xa_gtyp_bind_val_type(vn, tb, bgid, state[4], head(dyn1), state);
-        xa_gtyp_chk_let_bnds(tail(bnds), isstar, oenv, xa_gtyp_env_put_alias(vn, tbind, nth(1, b), evalenv, state[4], cenv), state, dyn1)
+        let nenv = xa_vlu_env_bind_len(
+            vn,
+            nth(1, b),
+            evalenv,
+            state[4],
+            state,
+            head(dyn1),
+            xa_gtyp_env_put_alias(vn, tbind, nth(1, b), evalenv, state[4], cenv)
+        );
+        xa_gtyp_chk_let_bnds(tail(bnds), isstar, oenv, nenv, state, dyn1)
     }
 }
 
@@ -1247,7 +1272,7 @@ pub fn xa_gtyp_infer_round(names: Val, funs: Val, ft2: Val, st0: Val, has_gen: V
 pub fn xa_gtyp_infer_one(fn_: Val, params: Val, body: Val, ptypes: Val, sktmap: Val, funs: Val, ft2: Val, st0: Val, mset: Val, grtbl: Val, wlim: Val, w: Val) -> Val {
     let env0 = xa_gtyp_env_bind_params(params, ptypes, cons(None, None));
     let state = xa_gtyp_make_state(fn_, funs, ft2, st0, mset, grtbl, true, sktmap, wlim);
-    let er = xa_gtyp_eval(xa_typ_last_expr(body), env0, None, state, xa_gtyp_init_dyn(st0, wlim, w));
+    let er = xa_gtyp_eval(xa_typ_last_expr(body), env0, None, state, xa_vlu_with_facts(xa_gtyp_init_dyn(st0, wlim, w), ptypes, None));
     let w1 = (if wlim.is_none() { w } else { tail(tail(er)) });
     let inf0 = xa_gtyp_resolve_eval(head(er), head(tail(er)), None);
     let inf = (if (pairp(inf0) &&
@@ -1536,7 +1561,7 @@ pub fn xa_gtyp_chk_defuns_idx(names: Val, funs: Val, ft2: Val, st0: Val, has_gen
             let mset = msets.get(fn_);
             let env0 = xa_gtyp_env_bind_params(params, ptypes, cons(None, None));
             let state = xa_gtyp_make_state(fn_, funs, ft2, st0, mset, grtbl, None, sktmap, wlim);
-            let dyn0 = xa_gtyp_chk_loop(xa_gtyp_chk_push_seq(body, env0, ret, None), state, xa_gtyp_init_dyn(st0, wlim, w));
+            let dyn0 = xa_gtyp_chk_loop(xa_gtyp_chk_push_seq(body, env0, ret, None), state, xa_vlu_with_facts(xa_gtyp_init_dyn(st0, wlim, w), ptypes, ret));
             let dyn_ = xa_gtyp_eff_tp_drain(state, dyn0);
             xa_gtyp_chk_defuns_idx(tail(names), funs, ft2, st0, has_gen, gidx, midx, tpidx, efidx, fnidx, msets, grtbl, wlim, (if wlim.is_none() { w } else { tail(dyn_) }))
         }

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 167 fns, 0 structs | 28 effectful]
+// [Alien pure view (ts) | 180 fns, 0 structs | 28 effectful]
 // effects: sys-exec=2, xa-jit-call=1, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -914,9 +914,8 @@ export function xaXifParamsTypedP(ps: unknown): unknown {
 }
 
 /**
- * True for the head of a Wave-T9B length-indexed typed vector type (`(f64-vec N)` .. `(u8-vec N)`), including
- * its `!`-unique spelling. The plain `(vec T N)` form is headed by `vec`, which every caller already treats as
- * a parameterized container.
+ * True for the head of a Wave-T9B/T21 length-indexed packed vector type (`(f64-vec N)` .. `(u8-vec N)`), including
+ * its `!`-unique and `&`-borrowed spellings. The plain `(vec T N)` form is headed by `vec`.
  */
 export function xaXifLenvecHeadP(hs: unknown): unknown {
   return (
@@ -933,7 +932,22 @@ export function xaXifLenvecHeadP(hs: unknown): unknown {
               al_equal(hs, "!f64-vec") ||
               (
                 al_equal(hs, "!i64-vec") ||
-                (al_equal(hs, "!f32-vec") || (al_equal(hs, "!i32-vec") || al_equal(hs, "!u8-vec")))
+                (
+                  al_equal(hs, "!f32-vec") ||
+                  (
+                    al_equal(hs, "!i32-vec") ||
+                    (
+                      al_equal(hs, "!u8-vec") ||
+                      (
+                        al_equal(hs, "&f64-vec") ||
+                        (
+                          al_equal(hs, "&i64-vec") ||
+                          (al_equal(hs, "&f32-vec") || (al_equal(hs, "&i32-vec") || al_equal(hs, "&u8-vec")))
+                        )
+                      )
+                    )
+                  )
+                )
               )
             )
           )
@@ -944,11 +958,70 @@ export function xaXifLenvecHeadP(hs: unknown): unknown {
 }
 
 /**
- * True for a fixed length index inside a type application: a non-negative integer literal, never a refinement
- * predicate, so `-> (f64-vec 16)` and `-> (vec i64 4)` survive an XIF1 round trip with their length intact.
+ * True for a fixed literal or compound linear length index inside a type application, never a refinement predicate,
+ * so `-> (f64-vec 16)` and `-> (f64-vec (+ N 1))` survive an XIF1 round trip with their length intact.
  */
 export function xaXifLenIndexP(x: unknown): unknown {
-  return (numberp(x) && (al_bool((f64p(x) === null)) && al_bool((x >= 0n))));
+  return (
+    (numberp(x) && (f64p(x) === null) && (x >= 0n))
+      ? true
+      : (
+        pairp(x)
+          ? (
+            al_truthy(xaProperListP(x))
+              ? (
+                symbolp(head(x))
+                  ? (
+                    (!(head(x) === null))
+                      ? (() => {
+                        const op = al_str(head(x));
+                        return (
+                          (al_equal(op, "+") || (al_equal(op, "-") || al_equal(op, "*"))) &&
+                          (pairp(tail(x)) && pairp(tail(tail(x))))
+                        );
+                      })()
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+  );
+}
+
+/** True when a 2-element return annotation is a packed length-indexed vector `(f64-vec len)` rather than a refinement. */
+export function xaXifLenvecRetP(rawret: unknown): unknown {
+  return (
+    pairp(rawret)
+      ? (
+        al_truthy(xaProperListP(rawret))
+          ? (
+            pairp(tail(rawret))
+              ? (
+                (tail(tail(rawret)) === null)
+                  ? (
+                    symbolp(head(rawret))
+                      ? (
+                        (!(head(rawret) === null))
+                          ? (
+                            al_truthy(xaXifLenvecHeadP(stringDowncase(al_str(head(rawret)))))
+                              ? ((!(pairp(nth(1n, rawret)))) ? true : xaXifLenIndexP(nth(1n, rawret)))
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
 }
 
 /**
@@ -957,9 +1030,9 @@ export function xaXifLenIndexP(x: unknown): unknown {
  * round trip; `(pid M)` needs no entry because its module argument is a bare symbol, and adding one would stop
  * a genuine `(pid (not (null result)))` refinement from being stripped. A nested union argument
  * (`(list (or i64 str))`, `(pid (or i64 str))`) is a type too: `or` heads both a union and a refinement
- * predicate, and only the predicate mentions `result`. A length-indexed `(f64-vec 16)` .. `(u8-vec 16)` is a
- * type as well: its argument is a fixed-length integer literal, so it is never read as a refinement, while a
- * genuine refinement on such a return (`((f64-vec 16) (pred result))`) still strips to `(f64-vec 16)`.
+ * predicate, and only the predicate mentions `result`. A length-indexed `(f64-vec 16)` or `(f64-vec (+ N 1))` is a
+ * type as well: its argument is a length index, so it is never read as a refinement, while a genuine refinement on
+ * such a return (`((f64-vec (+ N 1)) (pred result))`) still strips to `(f64-vec (+ N 1))`.
  */
 export function xaXifStripRetRef(rawret: unknown, fntpset: unknown): unknown {
   if ((pairp(rawret) &&
@@ -967,7 +1040,7 @@ export function xaXifStripRetRef(rawret: unknown, fntpset: unknown): unknown {
     pairp(tail(rawret)) &&
     (tail(tail(rawret)) === null) &&
     pairp(nth(1n, rawret)) &&
-    (xaXifLenIndexP(nth(1n, rawret)) === null))) {
+    (xaXifLenvecRetP(rawret) === null))) {
     const t0 = head(rawret);
     const p0 = nth(1n, rawret);
     const resIsTp = (al_bool((!(fntpset === null))) && al_bool((!(xaSbHasP("result", fntpset) === null))));
@@ -1164,16 +1237,194 @@ export function xaXifBodyMvCount(body: unknown): unknown {
   }
 }
 
+/** Canonicalizes one compound linear length AST via `xa-vlin-parse` and `xa-vlin-fmt-user` into grammar-valid user AST. */
+export function xaXifCanonVlinSlot(expr: unknown): unknown {
+  const slot = xaVlinParse(expr);
+  const txt = xaVlinFmtUser(slot);
+  const fs = xaStdParseLisp(txt);
+  if (pairp(fs)) {
+    return head(fs);
+  } else {
+    return expr;
+  }
+}
+
+/** Canonicalizes compound linear lengths across a list of raw type expressions, keeping non-tail recursion mutual. */
+export function xaXifCanonVlinList(xs: unknown, acc: unknown): unknown {
+  if ((pairp(xs) === null)) {
+    return reverse(acc);
+  } else {
+    return xaXifCanonVlinList(tail(xs), cons(xaXifCanonVlinRaw1(head(xs)), acc));
+  }
+}
+
+/** Canonicalizes compound linear lengths in structural record items, rejecting direct compound field lengths with C9. */
+export function xaXifCanonVlinRec(items: unknown, acc: unknown): unknown {
+  if ((pairp(items) === null)) {
+    return reverse(acc);
+  } else if ((symbolp(head(items)) &&
+    (!(head(items) === null)) &&
+    al_equal(stringDowncase(al_str(head(items))), "&open"))) {
+    return xaAppendFast(reverse(acc), items);
+  } else {
+    const it = head(items);
+    if (((pairp(it) ? (al_truthy(xaProperListP(it)) ? pairp(tail(it)) : null) : null) === null)) {
+      return xaXifCanonVlinRec(tail(items), cons(it, acc));
+    } else if (pairp(tail(tail(it)))) {
+      const fty = nth(2n, it);
+      const bad = xaXaoT21DirectVlinLen(fty);
+      if ((!(bad === null))) {
+        throw new Error(("Type error: record field length " + (xaStdFormatSexp(bad) + " must be a length variable or a literal")));
+      } else {
+        return xaXifCanonVlinRec(tail(items), cons([nth(0n, it), nth(1n, it), xaXifCanonVlinRaw1(fty)], acc));
+      }
+    } else {
+      const fty = nth(1n, it);
+      const bad = xaXaoT21DirectVlinLen(fty);
+      if ((!(bad === null))) {
+        throw new Error(("Type error: record field length " + (xaStdFormatSexp(bad) + " must be a length variable or a literal")));
+      } else {
+        return xaXifCanonVlinRec(tail(items), cons([nth(0n, it), xaXifCanonVlinRaw1(fty)], acc));
+      }
+    }
+  }
+}
+
+/** Canonicalizes compound linear lengths inside associated-type RHS items of a `(dyn (Trait ...))` spec. */
+export function xaXifCanonVlinDyn(items: unknown, acc: unknown): unknown {
+  if ((pairp(items) === null)) {
+    return reverse(acc);
+  } else if ((pairp(head(items)) &&
+    al_truthy(xaProperListP(head(items))) &&
+    al_equal(xaListLen(head(items)), 3n) &&
+    symbolp(head(head(items))) &&
+    al_equal(al_str(head(head(items))), "="))) {
+    return xaXifCanonVlinDyn(tail(items), cons([nth(0n, head(items)), nth(1n, head(items)), xaXifCanonVlinRaw1(nth(2n, head(items)))], acc));
+  } else {
+    return xaXifCanonVlinDyn(tail(items), cons(head(items), acc));
+  }
+}
+
+/** Canonicalizes compound linear lengths inside a raw type expression into user-facing grammar-valid AST. */
+export function xaXifCanonVlinRaw(ty: unknown): unknown {
+  if (((
+    pairp(ty)
+      ? (al_truthy(xaProperListP(ty)) ? (symbolp(head(ty)) && al_bool((!(head(ty) === null)))) : null)
+      : null
+  ) === null)) {
+    return ty;
+  } else {
+    const hs = stringDowncase(al_str(head(ty)));
+    if (al_equal(hs, "quote")) {
+      return ty;
+    } else if ((al_truthy(xaXaoT21VecHeadP(hs)) && al_equal(xaListLen(ty), 3n))) {
+      const et = xaXifCanonVlinRaw1(nth(1n, ty));
+      const l0 = nth(2n, ty);
+      return [head(ty), et, (pairp(l0) ? xaXifCanonVlinSlot(l0) : l0)];
+    } else if ((al_truthy(xaXaoT21LenvecHeadP(hs)) && al_equal(xaListLen(ty), 2n))) {
+      const l0 = nth(1n, ty);
+      return [head(ty), (pairp(l0) ? xaXifCanonVlinSlot(l0) : l0)];
+    } else if (al_truthy(xaXaoT21RecHeadP(hs))) {
+      return cons(head(ty), xaXifCanonVlinRec(tail(ty), null));
+    } else if ((al_equal(hs, "fn") && pairp(tail(ty)) && pairp(tail(tail(ty))))) {
+      const ps = (al_truthy(xaProperListP(nth(1n, ty))) ? xaXifCanonVlinList(nth(1n, ty), null) : nth(1n, ty));
+      const rt = xaXifCanonVlinRaw1(nth(2n, ty));
+      return cons(head(ty), cons(ps, cons(rt, tail(tail(tail(ty))))));
+    } else if ((al_equal(hs, "dyn") && pairp(tail(ty)) && pairp(nth(1n, ty)))) {
+      return [head(ty), cons(head(nth(1n, ty)), xaXifCanonVlinDyn(tail(nth(1n, ty)), null))];
+    } else {
+      return cons(head(ty), xaXifCanonVlinList(tail(ty), null));
+    }
+  }
+}
+
+/** Mutual-recursion indirection for `xa-xif-canon-vlin-raw` to preserve Stage-0 zero direct non-tail recursion. */
+export function xaXifCanonVlinRaw1(ty: unknown): unknown {
+  return xaXifCanonVlinRaw(ty);
+}
+
+/** Canonicalizes compound linear lengths in the type annotations of a stub parameter list. */
+export function xaXifCanonVlinParams(ps: unknown, acc: unknown): unknown {
+  if ((pairp(ps) === null)) {
+    return reverse(acc);
+  } else if ((pairp(head(ps)) && pairp(tail(head(ps))) && (!(stringp(nth(1n, head(ps))))))) {
+    return xaXifCanonVlinParams(tail(ps), cons(cons(head(head(ps)), cons(xaXifCanonVlinRaw(nth(1n, head(ps))), tail(tail(head(ps))))), acc));
+  } else {
+    return xaXifCanonVlinParams(tail(ps), cons(head(ps), acc));
+  }
+}
+
+/** Canonicalizes raw variant field types `(vname ft1 ...)` of a `__xa_data_meta` `rawvars` list. */
+export function xaXifCanonVlinRawvars(rvs: unknown, acc: unknown): unknown {
+  if ((pairp(rvs) === null)) {
+    return reverse(acc);
+  } else {
+    const v = head(rvs);
+    return xaXifCanonVlinRawvars(tail(rvs), cons(((pairp(v) && pairp(tail(v))) ? cons(head(v), xaXifCanonVlinList(tail(v), null)) : v), acc));
+  }
+}
+
+/** Canonicalizes compound linear lengths in published `__xa_type_meta`, `__xa_struct_meta`, and `__xa_data_meta` records. */
+export function xaXifCanonVlinMetas(ms: unknown, acc: unknown): unknown {
+  if ((pairp(ms) === null)) {
+    return reverse(acc);
+  } else {
+    const m = head(ms);
+    const mh = ((pairp(m) && symbolp(head(m))) ? stringDowncase(al_str(head(m))) : "");
+    const ml = (pairp(m) ? xaListLen(m) : 0n);
+    const nm = ((al_equal(mh, "__xa_type_meta") && (ml >= 5n)) ? (() => {
+      const b1 = xaXifCanonVlinRaw(nth(4n, m));
+      if (al_equal(ml, 6n)) {
+        const mk = nth(5n, m);
+        const mk1 = (
+          (pairp(mk) &&
+            symbolp(head(mk)) &&
+            al_equal(stringDowncase(al_str(head(mk))), "ctr") &&
+            pairp(tail(mk)))
+            ? [head(mk), xaXifCanonVlinRaw(nth(1n, mk))]
+            : mk
+        );
+        return [nth(0n, m), nth(1n, m), nth(2n, m), nth(3n, m), b1, mk1];
+      } else {
+        return [nth(0n, m), nth(1n, m), nth(2n, m), nth(3n, m), b1];
+      }
+    })() : ((al_equal(mh, "__xa_struct_meta") && al_equal(ml, 7n)) ? [
+      nth(0n, m),
+      nth(1n, m),
+      nth(2n, m),
+      nth(3n, m),
+      nth(4n, m),
+      xaXifCanonVlinList(nth(5n, m), null),
+      nth(6n, m)
+    ] : ((al_equal(mh, "__xa_data_meta") && al_equal(ml, 7n)) ? [
+      nth(0n, m),
+      nth(1n, m),
+      nth(2n, m),
+      nth(3n, m),
+      nth(4n, m),
+      nth(5n, m),
+      xaXifCanonVlinRawvars(nth(6n, m), null)
+    ] : m)));
+    return xaXifCanonVlinMetas(tail(ms), cons(nm, acc));
+  }
+}
+
+/** Checks whether any published metadata record in `ms` carries a Pillar C compound length or `#L:` descriptor. */
+export function xaXifMetasNeedT21P(ms: unknown): unknown {
+  if ((pairp(ms) === null)) {
+    return null;
+  } else if (al_truthy(xaXaoT21MetaNeedsP(head(ms)))) {
+    return true;
+  } else {
+    return xaXifMetasNeedT21P(tail(ms));
+  }
+}
+
 /**
- * Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, variadic, or generated function definition as an `S <name> <arity> <stub>` XIF1 line
- * without validating types against incomplete single-file `stypes` (full validation runs during compilation with all sibling metas).
- * A `&rest` definition always gets a line, typed or not: its `&rest` marker is the only record a sibling unit
- * has that the call `(g 10 20)` has to pack its extra arguments into the one rest slot of the compiled arity.
- * A Wave-T9C constrained header `(f (a Ord) !e)` is published with its constraints stripped (`(f a !e)`): the
- * stub carries the parameter and return types a caller needs, while the trait obligations are checked where the
- * generic is defined, and the interface stays the plain symbol-tail header the linker validates.
+ * Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, variadic, or generated function definition as `(cons S-line stub-ast)`
+ * without validating types against incomplete single-file `stypes`, canonicalizing compound linear lengths into user-facing text.
  */
-export function xaXifSigLine(f: unknown, stypes: unknown, isgen: unknown): unknown {
+export function xaXifSigLinePair(f: unknown, stypes: unknown, isgen: unknown): unknown {
   const hdr = nth(1n, f);
   const isgenfn = pairp(hdr);
   const hdn = xaDefHdrName(hdr);
@@ -1183,7 +1434,11 @@ export function xaXifSigLine(f: unknown, stypes: unknown, isgen: unknown): unkno
   const params = nth(2n, f);
   const sig = xaSplitDefunSig(tail(tail(tail(f))));
   const hasret = head(sig);
-  const rawret = (al_truthy(hasret) ? xaRecSortRaw(xaXifStripRetRef(nth(1n, sig), fntpset)) : null);
+  const rawret = (
+    al_truthy(hasret)
+      ? xaXifCanonVlinRaw(xaRecSortRaw(xaXifStripRetRef(nth(1n, sig), fntpset)))
+      : null
+  );
   const hascap = nth(2n, sig);
   const rawcap = nth(3n, sig);
   const mvCnt = (al_truthy(hasret) ? 1n : xaXifBodyMvCount(nth(4n, sig)));
@@ -1192,7 +1447,7 @@ export function xaXifSigLine(f: unknown, stypes: unknown, isgen: unknown): unkno
     al_truthy(hasret) ||
     al_truthy(xaXifParamsTypedP(params)) ||
     (xaRestMarkerIdx(params, 0n) >= 0n))) {
-    const sp = xaRecSortRawParams(xaXifStripParams(params, null), null);
+    const sp = xaXifCanonVlinParams(xaRecSortRawParams(xaXifStripParams(params, null), null), null);
     const pts = xaXifParamRawTypes(sp, null);
     const rawtypes = (al_truthy(hasret) ? cons(rawret, pts) : pts);
     const keepCap = (
@@ -1204,22 +1459,28 @@ export function xaXifSigLine(f: unknown, stypes: unknown, isgen: unknown): unkno
         : null
     );
     const stub = ((al_truthy(hasret) && al_truthy(keepCap)) ? [sym("def"), sthdr, sp, sym("->"), rawret, rawcap, null] : (al_truthy(hasret) ? [sym("def"), sthdr, sp, sym("->"), rawret, xaXifNullBody(isgen, params, nth(4n, sig))] : (((mvCnt > 1n) && al_truthy(keepCap)) ? [sym("def"), sthdr, sp, sym("->"), cons(sym("values"), xaXifMkAnys(mvCnt, null)), rawcap, null] : ((mvCnt > 1n) ? [sym("def"), sthdr, sp, sym("->"), cons(sym("values"), xaXifMkAnys(mvCnt, null)), null] : (al_truthy(keepCap) ? [sym("def"), sthdr, sp, rawcap, null] : [sym("def"), sthdr, sp, null])))));
-    return xaCat5(
-      "S ",
-      xaXaoEsc(fname),
-      " ",
-      al_str(xaXifParamCount(params, 0n)),
-      (" " + xaXifEscLine(xaStdFormatSexp(stub)) + "\n")
+    return cons(
+      xaCat5(
+        "S ",
+        xaXaoEsc(fname),
+        " ",
+        al_str(xaXifParamCount(params, 0n)),
+        (" " + xaXifEscLine(xaStdFormatSexp(stub)) + "\n")
+      ),
+      stub
     );
   } else if ((mvCnt > 1n)) {
     const sp = xaXifStripParams(params, null);
     const stub = [sym("def"), sthdr, sp, sym("->"), cons(sym("values"), xaXifMkAnys(mvCnt, null)), null];
-    return xaCat5(
-      "S ",
-      xaXaoEsc(fname),
-      " ",
-      al_str(xaXifParamCount(params, 0n)),
-      (" " + xaXifEscLine(xaStdFormatSexp(stub)) + "\n")
+    return cons(
+      xaCat5(
+        "S ",
+        xaXaoEsc(fname),
+        " ",
+        al_str(xaXifParamCount(params, 0n)),
+        (" " + xaXifEscLine(xaStdFormatSexp(stub)) + "\n")
+      ),
+      stub
     );
   } else {
     return null;
@@ -1260,31 +1521,43 @@ export function xaXifNullLitP(b: unknown): unknown {
   );
 }
 
-/**
- * Emit deduplicated `S` signature lines for a list of function definitions into an XIF1 accumulator, recording every
- * seen name (even untyped) so later redefinitions shadow earlier typed signatures; a malformed (dotted or too-short)
- * definition is skipped here so the unit's own compile reports it with the frontend diagnostic.
- */
-export function xaXifSigLines(defs: unknown, stypes: unknown, isgen: unknown, seen: unknown, acc: unknown): unknown {
+/** Format one function definition as an `S <name> <arity> <stub>` XIF1 line, or nil if untyped scalar. */
+export function xaXifSigLine(f: unknown, stypes: unknown, isgen: unknown): unknown {
+  const pr = xaXifSigLinePair(f, stypes, isgen);
+  if ((pr === null)) {
+    return null;
+  } else {
+    return head(pr);
+  }
+}
+
+/** Emit deduplicated `S` signature lines while tracking whether any emitted stub uses a Pillar C compound length. */
+export function xaXifSigLinesT21(defs: unknown, stypes: unknown, isgen: unknown, seen: unknown, acc: unknown, t21p: unknown): unknown {
   if ((defs === null)) {
-    return cons(acc, seen);
+    return [acc, seen, t21p];
   } else if ((xaXifDefShapeOkP(head(defs)) === null)) {
-    return xaXifSigLines(tail(defs), stypes, isgen, seen, acc);
+    return xaXifSigLinesT21(tail(defs), stypes, isgen, seen, acc, t21p);
   } else {
     const f = head(defs);
     const nm = stringDowncase(al_str(xaDefHdrName(nth(1n, f))));
     if (al_truthy(xaSbGet(nm, seen))) {
-      return xaXifSigLines(tail(defs), stypes, isgen, seen, acc);
+      return xaXifSigLinesT21(tail(defs), stypes, isgen, seen, acc, t21p);
     } else {
-      const ln = xaXifSigLine(f, stypes, isgen);
+      const pr = xaXifSigLinePair(f, stypes, isgen);
       const seen1 = xaSbPut(nm, true, seen);
-      if ((ln === null)) {
-        return xaXifSigLines(tail(defs), stypes, isgen, seen1, acc);
+      if ((pr === null)) {
+        return xaXifSigLinesT21(tail(defs), stypes, isgen, seen1, acc, t21p);
       } else {
-        return xaXifSigLines(tail(defs), stypes, isgen, seen1, cons(ln, acc));
+        return xaXifSigLinesT21(tail(defs), stypes, isgen, seen1, cons(head(pr), acc), (al_truthy(t21p) ? t21p : xaXaoT21StubNeedsP(tail(pr))));
       }
     }
   }
+}
+
+/** Emit deduplicated `S` signature lines for a list of function definitions into an XIF1 accumulator. */
+export function xaXifSigLines(defs: unknown, stypes: unknown, isgen: unknown, seen: unknown, acc: unknown): unknown {
+  const r = xaXifSigLinesT21(defs, stypes, isgen, seen, acc, null);
+  return cons(nth(0n, r), nth(1n, r));
 }
 
 /**
@@ -1453,8 +1726,9 @@ export function xaXaoIfaceWith(forms0: unknown, extforms: unknown): unknown {
       ? true
       : (() => { throw new Error("Malformed XAO extforms"); })()
   );
-  const items = (pairp(extforms) ? head(extforms) : null);
-  const _ok = xaXaoChkIfitems(items);
+  const rawItems = (pairp(extforms) ? head(extforms) : null);
+  const _ok = xaXaoChkIfitems(rawItems);
+  const items = xaXaoDropUnitItems(rawItems, null);
   const _t18 = xaTrefChkItemsT18(items, null, null);
   const ifm = xaXifPickItemMetas(items, null);
   return xaXaoIfaceCore(forms0, ifm, xaXifPickDbasePins(items, null), al_bool((ifm === null)), null);
@@ -1547,11 +1821,14 @@ export function xaXaoIfaceCore(forms0: unknown, ifm: unknown, pins: unknown, par
   const tgen0 = xaTgxIfaceRecords(forms0b, ifm, pins, privmap, partial);
   const tgen = xaTrxuPubRecs(tgen0, privmap, xaXifUdefsSigTypes(udefs, null), null);
   const sigTypes = ((privmap === null) ? null : xaXifCollectTypeSyms([tgen], xaXifUdefsSigTypes(udefs, null)));
-  const pubMetas = xaModFilterPubMetas(xaAppendFast(tmetas, sdmetas), privmap, gpubSet, gpubKeys, sigTypes, null);
+  const pubMetas = xaXifCanonVlinMetas(xaModFilterPubMetas(xaAppendFast(tmetas, sdmetas), privmap, gpubSet, gpubKeys, sigTypes, null), null);
   const trmetas = xaXifPubTraitMetas(xaTrxuMetasInh(xaTrMetas(mforms), mforms, ifm, null), privmap, sigTypes, null);
   const metas0 = xaAppendFast(modMetas, xaAppendFast(pubMetas, xaAppendFast(trmetas, tgen)));
+  const atset = xaTratIfaceNames(xaAppendFast(mforms, ifm), null);
+  const r1 = xaXifSigLinesT21(reverse(xaTrdynCanon(xaTratIfaceStrip(udefs, atset, null))), stypes, null, null, null, null);
+  const r2 = xaXifSigLinesT21(reverse(xaTrdynCanon(xaTratIfaceStrip(gdefs, atset, null))), stypes, true, nth(1n, r1), nth(0n, r1), nth(2n, r1));
   const dynp = xaTrdynFormsUseP([udefs, gdefs]);
-  const feat = (
+  const feat0 = (
     (al_truthy(xaTrmpHasMeta2P(trmetas)) ||
       al_truthy(xaRecFormsUseP([udefs, gdefs, metas0])) ||
       al_truthy(dynp))
@@ -1562,10 +1839,9 @@ export function xaXaoIfaceCore(forms0: unknown, ifm: unknown, pins: unknown, par
       )
       : null
   );
+  const t21p = al_or(nth(2n, r2), () => xaXifMetasNeedT21P(metas0));
+  const feat = (al_truthy(t21p) ? xaAppendFast(feat0, [[sym("__xa_xif_feat"), "t21"]]) : feat0);
   const metas = xaAppendFast(modMetas, xaAppendFast(pubMetas, xaAppendFast(xaAppendFast(feat, trmetas), tgen)));
-  const atset = xaTratIfaceNames(xaAppendFast(mforms, ifm), null);
-  const r1 = xaXifSigLines(reverse(xaTrdynCanon(xaTratIfaceStrip(udefs, atset, null))), stypes, null, null, null);
-  const r2 = xaXifSigLines(reverse(xaTrdynCanon(xaTratIfaceStrip(gdefs, atset, null))), stypes, true, tail(r1), head(r1));
   const trigs0 = xaTgxTriggerNames(
     tgen,
     xaTrmFormTriggers(mforms, xaXifDefTriggers(gdefs, xaXifMetaTriggers(pubMetas, null)))
@@ -1574,7 +1850,7 @@ export function xaXaoIfaceCore(forms0: unknown, ifm: unknown, pins: unknown, par
   const trigs = xaXifSlashModTriggers(trigs0, head(mtrig), tail(mtrig));
   const tline = xaJoinRev(cons("\n", xaXifJoinNames(trigs, ["T"])));
   const mlines = xaXifMetaLines(metas, null);
-  return xaJoinRev(xaRevPrepend(reverse(head(r2)), xaRevPrepend(reverse(mlines), [tline, "XIF1\n"])));
+  return xaJoinRev(xaRevPrepend(reverse(nth(0n, r2)), xaRevPrepend(reverse(mlines), [tline, "XIF1\n"])));
 }
 
 /**
@@ -1782,7 +2058,11 @@ export function xaXifApplySigIf(name: unknown, stub0: unknown, ifm: unknown, mod
   const sig = xaSplitDefunSig(tail(tail(tail(stub))));
   const rawret0 = (
     al_truthy(head(sig))
-      ? head(xaSplitRetRefinementTp(nth(1n, sig), stypes, true, fntpset))
+      ? (
+        al_truthy(xaXifLenvecRetP(nth(1n, sig)))
+          ? nth(1n, sig)
+          : head(xaSplitRetRefinementTp(nth(1n, sig), stypes, true, fntpset))
+      )
       : null
   );
   const retOk = (

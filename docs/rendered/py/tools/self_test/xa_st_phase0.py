@@ -1839,9 +1839,12 @@ def xat_run_phase0(cfg):
                 issues = xat_static_audit(forms, arities)
                 bad_tr = xat_audit_tail_rec(forms)
                 bad_ns = xat_append_list(xat_check_ns_loop(names, None), xat_check_type_ns_loop(tnames, None))
-                bor_g = al_or(xat_phase0_t18c_guard_selfcheck(), lambda: xat_phase0_t18c_borrow_guard(raw_forms))
-                if (not (bor_g is None)):
-                    return ("Phase 0 Wave-T18 borrow source guard: " + bor_g)
+                bor_g = xat_phase0_t21_selfcheck(raw_forms)
+                t18g = al_or(xat_phase0_t18c_guard_selfcheck(), lambda: xat_phase0_t18c_borrow_guard(raw_forms))
+                if al_truthy(bor_g):
+                    return ("Phase 0 linear length source guard: " + bor_g)
+                elif al_truthy(t18g):
+                    return ("Phase 0 Wave-T18 borrow source guard: " + t18g)
                 elif (not (dup_defs is None)):
                     return ("Phase 0 duplicate def: " + head(dup_defs))
                 elif (not (dup_types is None)):

@@ -1300,34 +1300,30 @@ def xa_gtyp_eval_apply_like(hn, args_orig, arg_vals, env, state, dyn):
         )
         _sl0 = (xa_gtyp_chk_strict_lam_args([head(args_orig)], None, state, dyn) if pairp(args_orig) else True)
         rem_orig = (tail(args_orig) if pairp(args_orig) else None)
-        r = (
-            (
-                lambda ap:
-                    (
-                        xa_gtyp_call_fn_type(hn, ft0, nth(0, ap), nth(1, ap), env, state, nth(2, ap))
-                        if al_truthy(nth(3, ap))
-                        else (
-                            lambda tl:
-                                (
-                                    lambda _rt:
-                                        (
-                                            lambda dyn1:
-                                                xa_gtyp_call_fn_type(hn, ft0, nth(0, ap), nth(1, ap), env, state, dyn1)
-                                        )(xa_gtyp_chk_apply_claims(tail(arg_vals), rem_orig, nth(1, ft0), env, state, nth(2, ap)))
-                                )((
-                                        raise_err(("Type error in " + (state[0] + (": " + (hn + (" spread argument must be a typed list under --strict-types, got " + xa_gtyp_fmt_eval(tl, head(dyn), None)))))))
-                                        if (al_truthy(state[10]) and pairp(tl) and al_equal(head(tl), "tp"))
-                                        else True
-                                    ))
-                        )(xa_gtyp_deref(tail(xa_gtyp_split_last(tail(arg_vals), None)), head(dyn)))
-                    )
-            )(xa_gtyp_apply_args(ft0, tail(arg_vals), rem_orig, env, state, dyn))
-            if al_truthy(strict_pid)
-            else (
-                lambda dyn1:
-                    xa_gtyp_call_fn_type(hn, ft0, nth(1, ft0), None, env, state, dyn1)
-            )(xa_gtyp_chk_apply_claims(tail(arg_vals), rem_orig, nth(1, ft0), env, state, dyn))
-        )
+        r = ((
+            lambda ap:
+                (
+                    xa_gtyp_call_fn_type(hn, ft0, nth(0, ap), nth(1, ap), env, state, nth(2, ap))
+                    if al_truthy(nth(3, ap))
+                    else (
+                        lambda tl:
+                            (
+                                lambda _rt:
+                                    (
+                                        lambda dyn1:
+                                            xa_gtyp_call_fn_type(hn, ft0, nth(0, ap), nth(1, ap), env, state, dyn1)
+                                    )(xa_gtyp_chk_apply_claims(tail(arg_vals), rem_orig, nth(1, ft0), env, state, nth(2, ap)))
+                            )((
+                                    raise_err(("Type error in " + (state[0] + (": " + (hn + (" spread argument must be a typed list under --strict-types, got " + xa_gtyp_fmt_eval(tl, head(dyn), None)))))))
+                                    if (al_truthy(state[10]) and pairp(tl) and al_equal(head(tl), "tp"))
+                                    else True
+                                ))
+                    )(xa_gtyp_deref(tail(xa_gtyp_split_last(tail(arg_vals), None)), head(dyn)))
+                )
+        )(xa_gtyp_apply_args(ft0, tail(arg_vals), rem_orig, env, state, dyn)) if al_truthy(strict_pid) else (xa_vlu_apply_vn(hn, ft0, args_orig, arg_vals, env, state, dyn) if al_truthy(xa_vlu_type_has_vn_p(ft0, head(dyn))) else (
+            lambda dyn1:
+                xa_gtyp_call_fn_type(hn, ft0, nth(1, ft0), None, env, state, dyn1)
+        )(xa_gtyp_chk_apply_claims(tail(arg_vals), rem_orig, nth(1, ft0), env, state, dyn))))
         if al_equal(hn, "spawn"):
             return cons("pid", tail(r))
         else:

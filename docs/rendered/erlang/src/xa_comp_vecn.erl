@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 79 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_vecn_packed_kind_p/1, xa_vecn_max_len/0, xa_vecn_len_ok_p/1, xa_vecn_packed_elem/1, xa_vecn_desc_pfx/1, xa_vecn_desc/2, xa_typ_vecn_kind/1, xa_typ_is_vecn_p/1, xa_vecn_desc_suffix/1, xa_typ_vecn_len/1, xa_vecn_sym_mark/0, xa_vecn_sym_suffix/1, xa_vecn_sym_suffix_p/1, xa_vecn_desc_sym_name/1, xa_vecn_len_sym_name/1, xa_vecn_len_sym_p/1, xa_vecn_len_arg_p/1, xa_vecn_len_declared_p/5, xa_vecn_len_arg_ok_p/5, xa_vecn_norm_len/6, xa_vecn_int_lit_p/1, xa_vecn_parse/1, xa_vecn_check_len/2, xa_vecn_roles_push/2, xa_vecn_roles_push_args/2, xa_vecn_roles_loop/4, xa_vecn_roles_clash/2, xa_vecn_sig_param_types/2, xa_vecn_sig_ret_types/2, xa_vecn_chk_sig_roles/2, xa_gtyp_vn_p/1, xa_gtyp_mk_vn/3, xa_gtyp_mk_vn_k/4, xa_gtyp_vn_inferred_p/1, xa_vecn_len_var_p/1, xa_vecn_len_rigid_p/1, xa_vecn_deref_len/2, xa_vecn_fmt_len/2, xa_vecn_resolve_len/2, xa_vecn_bind_len/3, xa_vecn_unify_len/3, xa_vecn_len_mismatch_msg/3, xa_vecn_arg_len_note/3, xa_gtyp_unify_vn/5, xa_gtyp_vec_lit_len/1, xa_gtyp_vecn_decl_idx/2, xa_gtyp_chk_vecn_idx/4, xa_gtyp_packed_bi_kind/2, xa_gtyp_packed_kind_or_nil/1, xa_gtyp_packed_fromlist_kind/2, xa_gtyp_packed_keeplen_kind/2, xa_gtyp_packed_bi_p/2, xa_gtyp_eval_packed_vecn/7, xa_gtyp_eval_vec_make/4, xa_gtyp_eval_packed_vecn_ext/7, xa_vecn_fresh_len/4, xa_vecn_raw_len/4, xa_vecn_guard_and_len/3, xa_vecn_ptype_sym/1, xa_vecn_len_eq_guard/2, xa_vecn_ptype_opt_p/1, xa_vecn_len_peers/4, xa_vecn_peers_any_opt_p/2, xa_vecn_len_pair_guard/4, xa_vecn_conj_list/1, xa_vecn_len_conj/4, xa_vecn_len_guard_of/3, xa_vecn_len_guard_opt/3, xa_vecn_occs_of/2, xa_vecn_prefix_occs/3, xa_vecn_occ_peers/4, xa_vecn_occs_guards/3, xa_vecn_param_len_guard/4, xa_vecn_drop_self/3, xa_vecn_join_guard/2, xa_vecn_cw_drop_types/3, xa_vecn_ret_len_guard/4, xa_vecn_wrap_ret_len/4, xa_vecn_wrap_ret_guards/6]).
+-export([xa_vecn_packed_kind_p/1, xa_vecn_max_len/0, xa_vecn_len_ok_p/1, xa_vecn_packed_elem/1, xa_vecn_desc_pfx/1, xa_vecn_desc/2, xa_typ_vecn_kind/1, xa_typ_is_vecn_p/1, xa_vecn_desc_suffix/1, xa_typ_vecn_len/1, xa_vecn_sym_mark/0, xa_vecn_sym_suffix/1, xa_vecn_sym_suffix_p/1, xa_vecn_desc_sym_name/1, xa_vecn_len_sym_name/1, xa_vecn_len_sym_p/1, xa_vecn_len_arg_p/1, xa_vecn_len_declared_p/5, xa_vecn_len_arg_ok_p/5, xa_vecn_norm_len/6, xa_vecn_int_lit_p/1, xa_vecn_parse/1, xa_vecn_check_len/2, xa_vecn_roles_push/2, xa_vecn_roles_push_args/2, xa_vecn_roles_loop/4, xa_vecn_roles_clash/2, xa_vecn_sig_param_types/2, xa_vecn_sig_ret_types/2, xa_vecn_chk_sig_roles/2, xa_gtyp_vn_p/1, xa_gtyp_mk_vn/3, xa_gtyp_mk_vn_k/4, xa_gtyp_vn_inferred_p/1, xa_vecn_len_var_p/1, xa_vecn_len_rigid_p/1, xa_vecn_deref_len/2, xa_vecn_fmt_len/2, xa_vecn_resolve_len/2, xa_vecn_bind_len/3, xa_vecn_unify_len/3, xa_vecn_len_mismatch_msg/3, xa_vecn_arg_len_note/3, xa_gtyp_unify_vn/5, xa_gtyp_vec_lit_len/1, xa_gtyp_vecn_decl_idx/2, xa_gtyp_chk_vecn_idx/4, xa_gtyp_packed_bi_kind/2, xa_gtyp_packed_kind_or_nil/1, xa_gtyp_packed_fromlist_kind/2, xa_gtyp_packed_keeplen_kind/2, xa_gtyp_packed_bi_p/2, xa_gtyp_eval_packed_vecn/7, xa_gtyp_eval_vec_make/5, xa_gtyp_eval_packed_vecn_ext/7, xa_vecn_fresh_len/4, xa_vecn_raw_len/4, xa_vecn_guard_and_len/3, xa_vecn_ptype_sym/1, xa_vecn_len_eq_guard/2, xa_vecn_ptype_opt_p/1, xa_vecn_len_peers/4, xa_vecn_peers_any_opt_p/2, xa_vecn_len_pair_guard/4, xa_vecn_conj_list/1, xa_vecn_len_conj/4, xa_vecn_len_guard_of/3, xa_vecn_len_guard_opt/3, xa_vecn_occs_of/2, xa_vecn_prefix_occs/3, xa_vecn_occ_peers/4, xa_vecn_occs_guards/3, xa_vecn_param_len_guard/4, xa_vecn_drop_self/3, xa_vecn_join_guard/2, xa_vecn_cw_drop_types/3, xa_vecn_ret_len_guard/4, xa_vecn_wrap_ret_len/4, xa_vecn_wrap_ret_guards/6]).
 
 %% Recognizes the five packed length-indexed vector constructors, whose element type is fixed by the kind
 %% itself so `(f64-vec N)` takes only the compile-time length.
@@ -118,7 +118,7 @@ xa_vecn_sym_suffix_p(Suf) ->
 %% or the string is not a length-indexed descriptor at all.
 xa_vecn_desc_sym_name(Tp) ->
     Suf = xa_vecn_desc_suffix(Tp),
-    case al_truthy(xa_vecn_sym_suffix_p(Suf)) of
+    case (al_truthy(xa_vecn_sym_suffix_p(Suf)) andalso (not al_truthy(xa_vlin_desc_suffix_p(Suf)))) of
         true -> al_sub(Suf, 1, al_len(Suf));
         false -> nil
     end.
@@ -152,10 +152,14 @@ xa_vecn_len_sym_p(X) ->
 %% Tests whether a type argument may sit in a vector length slot at all, the shape test `xa-vecn-parse`
 %% applies before any declaration lookup: an integer literal, or a plausible parameter name.
 xa_vecn_len_arg_p(X) ->
-    case xa_vecn_int_lit_p(X) of
+    case (is_list(X) andalso X =/= []) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
-            xa_vecn_len_sym_p(X)
+            case xa_vecn_int_lit_p(X) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    xa_vecn_len_sym_p(X)
+            end
     end.
 
 %% Reports whether a symbolic length name is declared, by the enclosing header's own type parameters or
@@ -169,9 +173,12 @@ xa_vecn_len_declared_p(Nm, Stbl, Isstypes, Tpset, AllowAlltp) ->
 %% budget, or a symbolic name the enclosing signature declared.
 xa_vecn_len_arg_ok_p(Raw, Stbl, Isstypes, Tpset, AllowAlltp) ->
     Nm = xa_vecn_len_sym_name(Raw),
-    case (Nm =:= nil orelse Nm =:= []) of
-        true -> xa_vecn_len_ok_p(Raw);
-        false -> xa_vecn_len_declared_p(Nm, Stbl, Isstypes, Tpset, AllowAlltp)
+    case (is_list(Raw) andalso Raw =/= []) of
+        true -> (not al_null(xa_vlin_norm_len(Raw, [vec, Raw], Stbl, Isstypes, Tpset, AllowAlltp)));
+        false -> case (Nm =:= nil orelse Nm =:= []) of
+            true -> xa_vecn_len_ok_p(Raw);
+            false -> xa_vecn_len_declared_p(Nm, Stbl, Isstypes, Tpset, AllowAlltp)
+        end
     end.
 
 %% Validated length of a parsed length-indexed vector type: a literal stays its own count and a declared
@@ -179,11 +186,14 @@ xa_vecn_len_arg_ok_p(Raw, Stbl, Isstypes, Tpset, AllowAlltp) ->
 %% so the fix (adding it to the generic header) is obvious.
 xa_vecn_norm_len(Pr, Typ, Stbl, Isstypes, Tpset, AllowAlltp) ->
     Nm = xa_vecn_len_sym_name(al_nth(2, Pr)),
-    case (Nm =:= nil orelse Nm =:= []) of
-        true -> xa_vecn_check_len(Pr, Typ);
-        false -> case al_truthy(xa_vecn_len_declared_p(Nm, Stbl, Isstypes, Tpset, AllowAlltp)) of
-            true -> xa_vecn_sym_suffix(Nm);
-            false -> error(("Type error: undeclared length parameter " ++ (al_str(al_nth(2, Pr)) ++ (" in " ++ (format_sexp(Typ) ++ "; declare it in the generic header, as (def (f N) ((v (f64-vec N))) ...)")))))
+    case al_pairp(al_nth(2, Pr)) of
+        true -> xa_vlin_norm_len(al_nth(2, Pr), Typ, Stbl, Isstypes, Tpset, AllowAlltp);
+        false -> case (Nm =:= nil orelse Nm =:= []) of
+            true -> xa_vecn_check_len(Pr, Typ);
+            false -> case al_truthy(xa_vecn_len_declared_p(Nm, Stbl, Isstypes, Tpset, AllowAlltp)) of
+                true -> xa_vecn_sym_suffix(Nm);
+                false -> error(("Type error: undeclared length parameter " ++ (al_str(al_nth(2, Pr)) ++ (" in " ++ (format_sexp(Typ) ++ "; declare it in the generic header, as (def (f N) ((v (f64-vec N))) ...)")))))
+            end
         end
     end.
 
@@ -202,7 +212,7 @@ xa_vecn_parse(Typ) ->
         true -> nil;
         false ->
             Raw = string:lowercase(al_str(al_car(Typ))),
-            Kind = case ((al_len(Raw) > 1) andalso (al_at(Raw, 0) =:= 33)) of
+            Kind = case ((al_len(Raw) > 1) andalso ((al_at(Raw, 0) =:= 33) orelse al_truthy(xa_bor_head_p(Raw)))) of
                 true -> al_sub(Raw, 1, al_len(Raw));
                 false -> Raw
             end,
@@ -235,7 +245,11 @@ xa_vecn_check_len(Pr, Typ) ->
 xa_vecn_roles_push(Typ, Rem) ->
     Pr = xa_vecn_parse(Typ),
     case (not (Pr =:= nil orelse Pr =:= [])) of
-        true -> Rem1 = al_cons(al_cons(al_nth(2, Pr), true), Rem),
+        true -> L = al_nth(2, Pr),
+        Rem1 = case (is_list(L) andalso L =/= []) of
+            true -> xa_vlin_role_items(al_nth(1, xa_vlin_parse_data(L, nil)), Rem);
+            false -> al_cons(al_cons(L, true), Rem)
+        end,
         case al_null(al_nth(1, Pr)) of
             true -> Rem1;
             false -> al_cons([al_nth(1, Pr)], Rem1)
@@ -386,64 +400,66 @@ xa_vecn_len_var_p(L) ->
 xa_vecn_len_rigid_p(L) ->
     ((is_list(L) andalso L =/= []) andalso (al_car(L) =:= "tp")).
 
-%% Follows a flexible length variable through the substitution; literals and rigid parameters pass through.
+%% Follows flexible variables inside any length slot (atomic or compound `"lin"`), collapsing
+%% resolved sums to their canonical form or `nil` on budget overflow.
 xa_vecn_deref_len(L, Subst) ->
-    case al_truthy(xa_vecn_len_var_p(L)) of
-        true -> xa_gtyp_deref(L, Subst);
-        false -> L
-    end.
+    xa_vlu_deref_len(L, Subst).
 
-%% Human-readable spelling of a length slot for a diagnostic: a count prints as itself and a parameter by
-%% its declared name, so `N` in an error reads exactly as it was written.
+%% Human-readable spelling of a length slot for a diagnostic: counts print as themselves,
+%% parameters by name, and compound linear lengths in user-facing grammar form.
 xa_vecn_fmt_len(L, Subst) ->
-    D = xa_vecn_deref_len(L, Subst),
-    case (D =:= nil orelse D =:= []) of
-        true -> "_";
-        false -> case al_truthy(xa_vecn_len_rigid_p(D)) of
-            true -> al_nth(1, D);
-            false -> case al_truthy(xa_vecn_len_var_p(D)) of
-                true -> "_";
-                false -> al_str(D)
-            end
-        end
-    end.
+    xa_vlu_fmt_len(L, Subst).
 
-%% Resolves a length slot for a reported or stored type: a bound flexible variable collapses to the count
-%% or parameter it stands for, an unbound one stays itself so later unification can still fix it.
+%% Resolves a length slot for a reported or stored type: bound variables collapse to their count,
+%% rigid parameter, or canonical linear slot; budget overflow or unknown `any` returns `nil` to widen.
 xa_vecn_resolve_len(L, Subst) ->
-    D = xa_vecn_deref_len(L, Subst),
-    case (D =:= nil orelse D =:= []) of
-        true -> L;
-        false -> D
-    end.
+    xa_vecn_deref_len(L, Subst).
 
 %% Binds a flexible length variable to `val` in the substitution, the one write length unification makes.
 xa_vecn_bind_len(L, Val, Subst) ->
     xa_avl_put(xa_gtyp_uv_key(al_nth(1, L)), Val, Subst).
 
-%% Unifies two length slots, the Wave-T12 core: equal counts and equal rigid parameters pass, a flexible
-%% variable takes on the other side, and every remaining pairing (two different counts, two different rigid
-%% parameters, a rigid parameter against a count) fails so a length is never invented. Returns `(ok . subst)`.
+%% Unifies two length slots: equal canonical slots pass, any compound `"lin"` slot records an equation
+%% in the active call length transaction instead of solving greedily, and atomic flexible variables
+%% bind as in Wave-T12. Returns `(ok . subst)`.
 xa_vecn_unify_len(L1, L2, Subst) ->
     D1 = xa_vecn_deref_len(L1, Subst),
     D2 = xa_vecn_deref_len(L2, Subst),
-    case (D1 =:= D2) of
-        true -> al_cons(true, Subst);
-        false -> case al_truthy(xa_vecn_len_var_p(D1)) of
-            true -> al_cons(true, xa_vecn_bind_len(D1, D2, Subst));
-            false -> case al_truthy(xa_vecn_len_var_p(D2)) of
-                true -> al_cons(true, xa_vecn_bind_len(D2, D1, Subst));
-                false -> al_cons(nil, Subst)
+    case ((D1 =:= nil orelse D1 =:= []) orelse (D2 =:= nil orelse D2 =:= [])) of
+        true -> al_cons(nil, Subst);
+        false -> case (D1 =:= D2) of
+            true -> al_cons(true, Subst);
+            false -> case (al_truthy(xa_vlin_p(L1)) orelse
+                al_truthy(xa_vlin_p(L2)) orelse
+                al_truthy(xa_vlin_p(D1)) orelse
+                al_truthy(xa_vlin_p(D2)) orelse
+                (al_truthy(Subst) andalso
+                    (not al_null(maps:get(" ?vlrec", Subst, nil))) andalso
+                    (al_truthy(xa_vecn_len_var_p(D1)) orelse al_truthy(xa_vecn_len_var_p(D2))))) of
+                true -> case (al_truthy(Subst) andalso (not al_null(maps:get(" ?vltx", Subst, nil)))) of
+                    true -> al_cons(true, xa_vlu_tx_add(D1, D2, Subst));
+                    false -> al_cons(nil, Subst)
+                end;
+                false -> case al_truthy(xa_vecn_len_var_p(D1)) of
+                    true -> al_cons(true, xa_vecn_bind_len(D1, D2, Subst));
+                    false -> case al_truthy(xa_vecn_len_var_p(D2)) of
+                        true -> al_cons(true, xa_vecn_bind_len(D2, D1, Subst));
+                        false -> al_cons(nil, Subst)
+                    end
+                end
             end
         end
     end.
 
-%% Diagnostic for a rejected length pairing, naming the parameter whose two sides disagree when one side is
-%% a declared parameter and the two concrete counts otherwise.
+%% Diagnostic for a rejected length pairing, naming the parameter or compound expression when one
+%% side is symbolic/linear and the two concrete counts otherwise.
 xa_vecn_len_mismatch_msg(L1, L2, Subst) ->
     D1 = xa_vecn_deref_len(L1, Subst),
     D2 = xa_vecn_deref_len(L2, Subst),
-    case (al_truthy(xa_vecn_len_rigid_p(D1)) orelse al_truthy(xa_vecn_len_rigid_p(D2))) of
+    case (al_truthy(xa_vecn_len_rigid_p(D1)) orelse
+        al_truthy(xa_vecn_len_rigid_p(D2)) orelse
+        al_truthy(xa_vlin_p(D1)) orelse
+        al_truthy(xa_vlin_p(D2))) of
         true -> ("length mismatch: " ++ (xa_vecn_fmt_len(D2, Subst) ++ (" vs " ++ xa_vecn_fmt_len(D1, Subst))));
         false -> ("vector length mismatch: expected " ++ (xa_vecn_fmt_len(D2, Subst) ++ (", got " ++ xa_vecn_fmt_len(D1, Subst))))
     end.
@@ -506,38 +522,39 @@ xa_gtyp_unify_vn(T1, T2, Rem, Subst, N) ->
                 false -> case ((is_list(T1) andalso T1 =/= []) andalso
                     (al_car(T1) =:= "h") andalso
                     (al_nth(1, T1) =:= "vec") andalso
-                    al_pairp(xa_nth_safe(2, T1)) andalso
-                    (xa_list_len(xa_nth_safe(2, T1)) =:= xa_vecn_deref_len(al_nth(3, T2), Subst))) of
-                    true -> xa_gtyp_unify_loop_n(xa_gtyp_push_all_to_one(xa_nth_safe(2, T1), al_nth(2, T2), Rem), Subst, N);
+                    al_pairp(xa_nth_safe(2, T1))) of
+                    true -> Lr_1 = xa_vecn_unify_len(xa_list_len(xa_nth_safe(2, T1)), al_nth(3, T2), Subst),
+                    case al_truthy(al_car(Lr_1)) of
+                        true ->
+                            xa_gtyp_unify_loop_n(
+                                xa_gtyp_push_all_to_one(xa_nth_safe(2, T1), al_nth(2, T2), Rem),
+                                al_cdr(Lr_1),
+                                N
+                            );
+                        false -> al_cons(nil, Subst)
+                    end;
                     false -> case ((is_list(T1) andalso T1 =/= []) andalso
                         (al_car(T1) =:= "g") andalso
-                        (al_nth(1, T1) =:= "tuple") andalso
-                        (xa_list_len(al_nth(2, T1)) =:= xa_vecn_deref_len(al_nth(3, T2), Subst))) of
-                        true -> xa_gtyp_unify_loop_n(xa_gtyp_push_all_to_one(al_nth(2, T1), al_nth(2, T2), Rem), Subst, N);
+                        (al_nth(1, T1) =:= "tuple")) of
+                        true -> Lr_2 = xa_vecn_unify_len(xa_list_len(al_nth(2, T1)), al_nth(3, T2), Subst),
+                        case al_truthy(al_car(Lr_2)) of
+                            true -> xa_gtyp_unify_loop_n(xa_gtyp_push_all_to_one(al_nth(2, T1), al_nth(2, T2), Rem), al_cdr(Lr_2), N);
+                            false -> al_cons(nil, Subst)
+                        end;
                         false -> case ((is_list(T1) andalso T1 =/= []) andalso
                             (al_car(T1) =:= "g") andalso
                             (al_nth(1, T1) =:= "vec") andalso
                             (xa_list_len(al_nth(2, T1)) =:= 1) andalso
-                            (not al_null(xa_gtyp_vec_lit_len(T1))) andalso
-                            (not al_null(al_car(xa_vecn_unify_len(al_nth(3, T2), xa_gtyp_vec_lit_len(T1), Subst))))) of
-                            true -> Lr_1 = xa_vecn_unify_len(al_nth(3, T2), xa_gtyp_vec_lit_len(T1), Subst),
-                            case al_truthy(xa_gtyp_cov_arg_ok_p(al_car(al_nth(2, T1)), al_nth(2, T2), al_cdr(Lr_1))) of
-                                true -> xa_gtyp_unify_loop_n(al_cons(al_cons(al_car(al_nth(2, T1)), al_nth(2, T2)), Rem), al_cdr(Lr_1), N);
-                                false -> al_cons(nil, al_cdr(Lr_1))
+                            (not al_null(xa_gtyp_vec_lit_len(T1)))) of
+                            true -> Lr_3 = xa_vecn_unify_len(xa_gtyp_vec_lit_len(T1), al_nth(3, T2), Subst),
+                            case al_null(al_car(Lr_3)) of
+                                true -> al_cons(nil, Subst);
+                                false -> case al_truthy(xa_gtyp_cov_arg_ok_p(al_car(al_nth(2, T1)), al_nth(2, T2), al_cdr(Lr_3))) of
+                                    true -> xa_gtyp_unify_loop_n(al_cons(al_cons(al_car(al_nth(2, T1)), al_nth(2, T2)), Rem), al_cdr(Lr_3), N);
+                                    false -> al_cons(nil, al_cdr(Lr_3))
+                                end
                             end;
-                            false -> case ((is_list(T1) andalso T1 =/= []) andalso
-                                (al_car(T1) =:= "h") andalso
-                                (al_nth(1, T1) =:= "vec") andalso
-                                al_pairp(xa_nth_safe(2, T1)) andalso
-                                al_truthy(xa_vecn_len_var_p(xa_vecn_deref_len(al_nth(3, T2), Subst)))) of
-                                true -> Lr_2 = xa_vecn_unify_len(al_nth(3, T2), xa_list_len(xa_nth_safe(2, T1)), Subst),
-                                xa_gtyp_unify_loop_n(
-                                    xa_gtyp_push_all_to_one(xa_nth_safe(2, T1), al_nth(2, T2), Rem),
-                                    al_cdr(Lr_2),
-                                    N
-                                );
-                                false -> al_cons(nil, Subst)
-                            end
+                            false -> al_cons(nil, Subst)
                         end
                     end
                 end
@@ -645,10 +662,11 @@ xa_gtyp_eval_packed_vecn(Hn, Argc, ArgsOrig, ArgVals, Env, State, Dyn) ->
         false -> case (Argc =:= 2) of
             true -> case (al_sub(Hn, (al_len(Hn) - 5), al_len(Hn)) =:= "-make") of
                 true ->
-                    Nlit = al_car(ArgsOrig),
                     Dyn1 = xa_gtyp_chk_bi_args(Hn, Argc, ArgVals, 0, State, Dyn),
-                    case al_truthy(xa_vecn_len_ok_p(Nlit)) of
-                        true -> al_cons(xa_gtyp_mk_vn_k(Vk, xa_vecn_packed_elem(Vk), Nlit, inf), Dyn1);
+                    Nlen = xa_vlu_len_expr(al_car(ArgsOrig), Env, State, al_car(Dyn1)),
+                    case ((not (Nlen =:= nil orelse Nlen =:= [])) andalso
+                        al_truthy(xa_vlin_nonneg_p(Nlen, xa_vlu_facts(al_car(Dyn1))))) of
+                        true -> al_cons(xa_gtyp_mk_vn_k(Vk, xa_vecn_packed_elem(Vk), Nlen, inf), Dyn1);
                         false -> al_cons(Vk, Dyn1)
                     end;
                 false ->
@@ -672,10 +690,10 @@ xa_gtyp_eval_packed_vecn(Hn, Argc, ArgsOrig, ArgVals, Env, State, Dyn) ->
         end
     end.
 
-%% Types `(vec-make n init)` like a vector literal of its fill: `(vec T)` for a fill of type `T`, or `(vec T N)`
-%% (length marked inferred, like the packed `*-make` builtins) when `n` is a usable literal length. A `nil` fill
-%% (a placeholder later overwritten) or a literal count of 0 leaves the element type unknown.
-xa_gtyp_eval_vec_make(ArgsOrig, ArgVals, State, Dyn) ->
+%% Types `(vec-make n init)` like a vector literal of its fill: `(vec T)` for a fill of type `T`, or `(vec T L)`
+%% (length marked inferred, like the packed `*-make` builtins) when `n` is a length expression whose
+%% non-negativity is entailed. A `nil` fill or a zero length leaves the element type unknown.
+xa_gtyp_eval_vec_make(ArgsOrig, ArgVals, Env, State, Dyn) ->
     Dyn1 = xa_gtyp_chk_bi_args("vec-make", 2, ArgVals, 0, State, Dyn),
     Er = xa_gtyp_eval_vec_elems(al_cdr(ArgVals), Dyn1, al_at(State, 10)),
     Vt = al_car(Er),
@@ -683,12 +701,14 @@ xa_gtyp_eval_vec_make(ArgsOrig, ArgVals, State, Dyn) ->
         true -> al_car(al_nth(2, Vt));
         false -> nil
     end,
-    Et = case ((Et0 =:= "nil") orelse (al_car(ArgsOrig) =:= 0)) of
+    Nlen = xa_vlu_len_expr(al_car(ArgsOrig), Env, State, al_car(al_cdr(Er))),
+    Et = case ((Et0 =:= "nil") orelse (Nlen =:= 0)) of
         true -> nil;
         false -> Et0
     end,
-    case al_truthy(xa_vecn_len_ok_p(al_car(ArgsOrig))) of
-        true -> al_cons(xa_gtyp_mk_vn_k("vec", Et, al_car(ArgsOrig), inf), al_cdr(Er));
+    case ((not (Nlen =:= nil orelse Nlen =:= [])) andalso
+        al_truthy(xa_vlin_nonneg_p(Nlen, xa_vlu_facts(al_car(al_cdr(Er)))))) of
+        true -> al_cons(xa_gtyp_mk_vn_k("vec", Et, Nlen, inf), al_cdr(Er));
         false -> al_cons(["g", "vec", [Et]], al_cdr(Er))
     end.
 
@@ -720,29 +740,32 @@ xa_gtyp_eval_packed_vecn_ext(Hn, Argc, ArgsOrig, ArgVals, Env, State, Dyn) ->
     end.
 
 %% Refreshes a length slot at a call site exactly as the element type is refreshed: a rigid parameter maps
-%% through the skolem map and a variable through the call's variable map, allocating a fresh variable when
-%% it is new, so a generic length never stays rigid in a caller. Returns `(len uvmap gid)`.
+%% through the skolem map, a variable through the call's variable map (allocating a fresh variable when new),
+%% and a compound `"lin"` refreshes every term inside it. Returns `(len uvmap gid)`.
 xa_vecn_fresh_len(L, Tmap, Uvmap, Gid) ->
-    case (al_truthy(xa_vecn_len_rigid_p(L)) andalso (not (Tmap =:= nil orelse Tmap =:= []))) of
-        true -> Th = xa_avl_get(al_nth(1, L), Tmap),
-        [
-            case (Th =:= nil orelse Th =:= []) of
-                true -> L;
-                false -> al_cdr(Th)
-            end,
-            Uvmap,
-            Gid
-        ];
-        false -> case al_truthy(xa_vecn_len_var_p(L)) of
-            true -> Uk = al_str(al_nth(1, L)),
-            Uh = xa_avl_get(Uk, Uvmap),
-            case (not (Uh =:= nil orelse Uh =:= [])) of
-                true -> [al_cdr(Uh), Uvmap, Gid];
-                false ->
-                    Nv = ["uv", Gid],
-                    [Nv, xa_avl_put(Uk, Nv, Uvmap), (Gid + 1)]
-            end;
-            false -> [L, Uvmap, Gid]
+    case al_truthy(xa_vlin_p(L)) of
+        true -> xa_vlu_fresh_len(L, Tmap, Uvmap, Gid);
+        false -> case (al_truthy(xa_vecn_len_rigid_p(L)) andalso (not (Tmap =:= nil orelse Tmap =:= []))) of
+            true -> Th = xa_avl_get(al_nth(1, L), Tmap),
+            [
+                case (Th =:= nil orelse Th =:= []) of
+                    true -> L;
+                    false -> al_cdr(Th)
+                end,
+                Uvmap,
+                Gid
+            ];
+            false -> case al_truthy(xa_vecn_len_var_p(L)) of
+                true -> Uk = al_str(al_nth(1, L)),
+                Uh = xa_avl_get(Uk, Uvmap),
+                case (not (Uh =:= nil orelse Uh =:= [])) of
+                    true -> [al_cdr(Uh), Uvmap, Gid];
+                    false ->
+                        Nv = ["uv", Gid],
+                        [Nv, xa_avl_put(Uk, Nv, Uvmap), (Gid + 1)]
+                end;
+                false -> [L, Uvmap, Gid]
+            end
         end
     end.
 
@@ -751,17 +774,12 @@ xa_vecn_fresh_len(L, Tmap, Uvmap, Gid) ->
 %% a fresh variable at each call site, so one substitution carries value-type and length bindings alike.
 xa_vecn_raw_len(Pr, Rawt, Tmap, St0) ->
     Nm = xa_vecn_len_sym_name(al_nth(2, Pr)),
-    case (Nm =:= nil orelse Nm =:= []) of
-        true -> xa_vecn_check_len(Pr, Rawt);
-        false ->
-            Thit = xa_avl_get(Nm, Tmap),
-            case (not (Thit =:= nil orelse Thit =:= [])) of
-                true -> al_cdr(Thit);
-                false -> case al_truthy(xa_sb_has_p(Nm, xa_sb_get_val(" ?all_tparams", St0))) of
-                    true -> ["tp", Nm];
-                    false -> error(("Type error: undeclared length parameter " ++ (Nm ++ (" in " ++ format_sexp(Rawt)))))
-                end
-            end
+    case al_pairp(al_nth(2, Pr)) of
+        true -> xa_vlin_raw_len(al_nth(2, Pr), Rawt, Tmap, St0);
+        false -> case (Nm =:= nil orelse Nm =:= []) of
+            true -> xa_vecn_check_len(Pr, Rawt);
+            false -> xa_vlin_raw_name(Nm, Rawt, Tmap, St0)
+        end
     end.
 
 %% Runtime guard for a length-indexed vector value: its kind predicate, plus an exact-length check only
@@ -889,9 +907,16 @@ xa_vecn_len_guard_opt(Psym, Popt, Peers) ->
 xa_vecn_occs_of(Psym, Pt) ->
     Nm = xa_vecn_ptype_sym(Pt),
     Rs = xa_rec_len_occs(Psym, Pt),
-    case (Nm =:= nil orelse Nm =:= []) of
-        true -> Rs;
-        false -> al_cons([Psym, Nm, xa_vecn_ptype_opt_p(Pt)], Rs)
+    Lin = xa_vlin_ptype_lin(Pt),
+    case al_truthy(Lin) of
+        true -> al_cons([Psym, Lin, xa_vecn_ptype_opt_p(Pt)], Rs);
+        false -> case al_truthy(Nm) of
+            true -> al_cons([Psym, Nm, xa_vecn_ptype_opt_p(Pt)], Rs);
+            false -> case al_truthy(xa_vlin_ptype_union_p(Pt)) of
+                true -> xa_vlin_union_occs(xa_vlin_ptype_slots(Pt), Psym, Rs);
+                false -> Rs
+            end
+        end
     end.
 
 %% Every occurrence of the parameters of a reversed prefix, in source order.
@@ -928,11 +953,15 @@ xa_vecn_occs_guards(Own, Prior, Acc) ->
         true -> xa_vecn_conj_list(lists:reverse(Acc));
         false ->
             O = al_car(Own),
-            G = xa_vecn_len_guard_opt(
-                al_nth(0, O),
-                al_nth(2, O),
-                xa_vecn_occ_peers(Prior, al_nth(1, O), al_nth(0, O), nil)
-            ),
+            G = case al_truthy(xa_vlin_p(al_nth(1, O))) of
+                true -> nil;
+                false ->
+                    xa_vecn_len_guard_opt(
+                        al_nth(0, O),
+                        al_nth(2, O),
+                        xa_vecn_occ_peers(Prior, al_nth(1, O), al_nth(0, O), nil)
+                    )
+            end,
             xa_vecn_occs_guards(
                 al_cdr(Own),
                 xa_append_fast(Prior, [O]),
@@ -1016,17 +1045,23 @@ xa_vecn_ret_len_guard(Rsym, Rtype, Params, Ptypes) ->
 %% evaluated exactly as before and a failure traps with the same `Runtime type error` every other
 %% synthesized guard raises.
 xa_vecn_wrap_ret_len(Body, Rtype, Params, Ptypes) ->
-    G = xa_vecn_ret_len_guard('__air_ret', Rtype, Params, Ptypes),
-    case (G =:= nil orelse G =:= []) of
-        true -> Body;
-        false ->
-            [
+    Expected = xa_vlin_ret_expected(Rtype, Params, Ptypes),
+    G = case al_truthy(Expected) of
+        true -> nil;
+        false -> xa_vecn_ret_len_guard('__air_ret', Rtype, Params, Ptypes)
+    end,
+    case al_truthy(Expected) of
+        true -> xa_vlin_wrap_ret_expected(Body, Rtype, Expected);
+        false -> case (G =:= nil orelse G =:= []) of
+            true -> Body;
+            false -> [
                 [
                     'let',
                     [['__air_ret', xa_air_l_cmod_body_expr(Body)]],
                     ['if', G, '__air_ret', ['__xa_b_error', "Runtime type error\n"]]
                 ]
             ]
+        end
     end.
 
 %% Both return guards of a compiler-module definition in one call site: the struct/ADT/union kind guard the
@@ -1034,14 +1069,20 @@ xa_vecn_wrap_ret_len(Body, Rtype, Params, Ptypes) ->
 %% the lowering store one wrapped body for the closed-world pass to rebuild from, so no guard is lost when
 %% closed-world elision rewraps a definition.
 xa_vecn_wrap_ret_guards(Body, Rtype, Symret, Params, Ptypes, Cmod) ->
-    xa_vecn_wrap_ret_len(
-        case (Symret =:= nil orelse Symret =:= []) of
-            true -> Body;
-            false -> xa_air_l_cmod_wrap_ret_guard(Body, Rtype, Cmod)
-        end,
+    xa_vlin_wrap_ret_union(
+        xa_vecn_wrap_ret_len(
+            case (Symret =:= nil orelse Symret =:= []) of
+                true -> Body;
+                false -> xa_air_l_cmod_wrap_ret_guard(Body, Rtype, Cmod)
+            end,
+            Rtype,
+            Params,
+            Ptypes
+        ),
         Rtype,
         Params,
-        Ptypes
+        Ptypes,
+        Cmod
     ).
 
 %% Alien semantics helpers

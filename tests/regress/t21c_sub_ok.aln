@@ -1,0 +1,21 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T21 Pillar C: vec-sub across all six vector families, boundary slices, and first-class closure calls.
+(def main ()
+  (let* ((v (vec 10 20 30 40 50))
+         (iv (i64-vec-from-list (list 1 2 3 4)))
+         (fv (f64-vec-from-list (list 1.0 2.0 3.0 4.0)))
+         (f32v (f32-vec-from-list (list 1.0 2.0 3.0 4.0)))
+         (i32v (i32-vec-from-list (list 10 20 30 40)))
+         (u8v (u8-vec-from-list (list 1 2 3 4 5))))
+    (list
+      (equal (vec-sub v 1 4) (vec 20 30 40))
+      (equal (vec-sub v 0 5) v)
+      (equal (vec-sub v 0 0) (vec))
+      (equal (vec-sub v 5 5) (vec))
+      (equal (funcall vec-sub v 2 4) (vec 30 40))
+      (equal (vec-sub iv 1 3) (i64-vec-from-list (list 2 3)))
+      (equal (vec-sub fv 2 4) (f64-vec-from-list (list 3.0 4.0)))
+      (equal (vec-sub f32v 1 2) (f32-vec-from-list (list 2.0)))
+      (equal (vec-sub i32v 0 3) (i32-vec-from-list (list 10 20 30)))
+      (equal (vec-sub u8v 1 4) (u8-vec-from-list (list 2 3 4)))
+      (equal (vec-sub u8v 3 3) (u8-vec-make 0 0)))))

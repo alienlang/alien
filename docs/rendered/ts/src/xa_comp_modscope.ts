@@ -1140,8 +1140,9 @@ export function xaXaoIfaceWithXme(forms0: unknown, extforms: unknown): unknown {
       ? true
       : (() => { throw new Error("Malformed XAO extforms"); })()
   );
-  const items = (pairp(extforms) ? head(extforms) : null);
-  const _ok = xaXaoChkIfitems(items);
+  const items0 = (pairp(extforms) ? head(extforms) : null);
+  const _ok = xaXaoChkIfitems(items0);
+  const items = xaXaoDropUnitItems(items0, null);
   const _t18 = xaTrefChkItemsT18(items, null, null);
   const ifm = xaXifPickItemMetas(items, null);
   return xaXaoIfaceCore(forms0, ifm, xaXifPickDbasePins(items, null), al_bool((ifm === null)), true);

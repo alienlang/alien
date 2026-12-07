@@ -1340,6 +1340,8 @@ fn xal_expr_exact_vec_len(expr: Val, vt: Val, tsigs: Val) -> Val {
             } else {
                 None
             }
+        } else if al_truthy(&(xal_t21c_vecx_op_p(hd))) {
+            xal_t21c_exact_vec_len(hd, args, vt, tsigs)
         } else if (al_eq(hd, sym("progn")) || al_eq(hd, sym("with-arena"))) {
             xal_progn_exact_vec_len(args, vt, tsigs)
         } else if (al_eq(hd, sym("if")) && (alen == 3)) {
@@ -3267,7 +3269,9 @@ fn xal_typed_expr_struct(hd: Val, args: Val, len_2: Val, vt: Val, tsigs: Val, te
 /// Check i64-vector operations against index, length, and element facts.
 // local
 fn xal_typed_expr_i64_vectors(hd: Val, args: Val, len_2: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: Val, expected_k: Val, vmap: Val, sop: Val, smap: Val, dmap: Val) -> Val {
-    if (al_eq(hd, sym("i64-vec-len")) && (len_2 == 1)) {
+    if al_truthy(&(xal_t21c_vecx_op_p(hd))) {
+        xal_t21c_typed_expr(hd, args, len_2, vt, tsigs, tenv, None)
+    } else if (al_eq(hd, sym("i64-vec-len")) && (len_2 == 1)) {
         let r = xal_typed_expr(head(args), vt, tsigs, tenv, None, sym("i64vec"));
         if ((!r.is_none()) && al_truthy(&(xaln_tag_p(r, sym("i64vec"))))) {
             cons(sym("int"), concat("(aI64VecLenTyped ", tail(r), ")"))

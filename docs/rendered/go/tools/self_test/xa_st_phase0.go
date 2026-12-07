@@ -2546,9 +2546,12 @@ func xatRunPhase0(cfg any) any {
 				issues := xatStaticAudit(forms, arities)
 				badTr := xatAuditTailRec(forms)
 				badNs := xatAppendList(xatCheckNsLoop(names, nil), xatCheckTypeNsLoop(tnames, nil))
-				borG := alOr(xatPhase0T18cGuardSelfcheck(), func() any { return xatPhase0T18cBorrowGuard(rawForms) })
-				if (!(borG == nil)) {
-					return alCat("Phase 0 Wave-T18 borrow source guard: ", borG)
+				borG := xatPhase0T21Selfcheck(rawForms)
+				t18g := alOr(xatPhase0T18cGuardSelfcheck(), func() any { return xatPhase0T18cBorrowGuard(rawForms) })
+				if alTruthy(borG) {
+					return alCat("Phase 0 linear length source guard: ", borG)
+				} else if alTruthy(t18g) {
+					return alCat("Phase 0 Wave-T18 borrow source guard: ", t18g)
 				} else if (!(dupDefs == nil)) {
 					return alCat("Phase 0 duplicate def: ", alHead(dupDefs))
 				} else if (!(dupTypes == nil)) {

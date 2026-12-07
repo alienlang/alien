@@ -1792,7 +1792,7 @@ func xaBuiltinInfoS(name any) any {
 	}
 }
 
-// Builtin table partition (`v*`): boxed polymorphic vector primitives.
+// Builtin table partition (`v*`): boxed polymorphic vector primitives and family-polymorphic vector ops.
 func xaBuiltinInfoV(name any) any {
 	if alEqual(name, "vec") {
 		return []any{-1, "rt_b_vec", "rt_clo_vec"}
@@ -1804,6 +1804,18 @@ func xaBuiltinInfoV(name any) any {
 		return []any{1, "rt_b_vec_len", "rt_clo_vec_len"}
 	} else if alEqual(name, "vecp") {
 		return []any{1, "rt_b_vecp", "rt_clo_vecp"}
+	} else if alEqual(name, "vec-append") {
+		return []any{2, "rt_b_vecx_append", "rt_clo_vecx_append"}
+	} else if alEqual(name, "vec-push") {
+		return []any{2, "rt_b_vecx_push", "rt_clo_vecx_push"}
+	} else if alEqual(name, "vec-sub") {
+		return []any{3, "rt_b_vecx_sub", "rt_clo_vecx_sub"}
+	} else if alEqual(name, "vec-take") {
+		return []any{2, "rt_b_vecx_take", "rt_clo_vecx_take"}
+	} else if alEqual(name, "vec-drop") {
+		return []any{2, "rt_b_vecx_drop", "rt_clo_vecx_drop"}
+	} else if alEqual(name, "vec-tail") {
+		return []any{1, "rt_b_vecx_tail", "rt_clo_vecx_tail"}
 	} else {
 		return xaWordBuiltinInfo(name)
 	}
@@ -3506,6 +3518,7 @@ func xaNormTypeValidateApp(expr any, intarg any, rem any, stbl any, isstypes any
 func xaNormTypeValidateRec(expr any, intarg any, rem any, stbl any, isstypes any, tpset any, allow_alltp any, partial any, pending any) any {
 	pr := xaRecParse(expr)
 	rv := xaRecPRow(pr)
+	_l := xaVlinCheckRecordFields(xaRecRawFieldTypes(expr))
 	if ((!(intarg == nil)) && alTruthy(xaRecUniqueP(expr))) {
 		panic("Type error: uniqueness annotation ! is only allowed at top level")
 	} else if ((!(rv == nil)) &&
@@ -3673,6 +3686,7 @@ func xaNormTypeIn(typ any, stbl any, isstypes any, tpset any, allow_alltp any) a
 		pr := xaVecnParse(typ)
 		return xaVecnDesc(nth(0, pr), xaVecnNormLen(pr, typ, stbl, isstypes, tpset, allow_alltp))
 	} else if alTruthy(xaRecTypeP(typ)) {
+		_l := xaVlinCheckRecordFields(xaRecRawFieldTypes(typ))
 		return xaRecCode(typ, []any{stbl, isstypes, tpset, allow_alltp})
 	} else if alTruthy(xaTypeIsUniqueP(typ)) {
 		return xaTypeUniqueBase(typ)

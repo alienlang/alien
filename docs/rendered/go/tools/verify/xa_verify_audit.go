@@ -2214,7 +2214,8 @@ func xanCheckTylenExp(exp any, ctx any, allowLen any, tpSet any) any {
 // admitting a top-level length index only where the caller discharges it.
 func xanResolveTypeExprIn(ty any, tmap any, normAmap any, tpSet any, epSet any, ctx any, allowLen any) any {
 	if (!(alTruthy(xanTypeExprP(ty, tmap, tpSet, epSet, nil)))) {
-		return alCons(nil, alCat("Invalid type in ", ctx, ": ", alStr(ty)))
+		diag := xanT21cDiagnoseBadVecLen(ty, tpSet)
+		return alCons(nil, func() any { if (!(diag == nil)) { return diag }; return alCat("Invalid type in ", ctx, ": ", alStr(ty)) }())
 	} else {
 		return xanLetOk(
 			(_rf(xanT12CheckRefinePosIn(ty, tmap, normAmap, tpSet, ctx, allowLen)))(exp(xanT12ExpandType(ty, tmap, normAmap, tpSet, allowLen))),
@@ -2237,7 +2238,8 @@ func xanResolveParamTypeExpr(ty any, tmap any, normAmap any, tpSet any, epSet an
 // admitting a top-level length index only where the caller discharges it.
 func xanResolveRetTypeExprIn(ty any, tmap any, normAmap any, tpSet any, epSet any, ctx any, allowLen any) any {
 	if (!(alTruthy(xanTypeExprP(ty, tmap, tpSet, epSet, true)))) {
-		return alCons(nil, alCat("Invalid return type in ", ctx, ": ", alStr(ty)))
+		diag := xanT21cDiagnoseBadVecLen(ty, tpSet)
+		return alCons(nil, func() any { if (!(diag == nil)) { return diag }; return alCat("Invalid return type in ", ctx, ": ", alStr(ty)) }())
 	} else {
 		return xanLetOk(
 			(_rf(xanT12CheckRefinePosIn(ty, tmap, normAmap, tpSet, ctx, allowLen)))(exp(xanT12ExpandType(ty, tmap, normAmap, tpSet, allowLen))),
@@ -2882,6 +2884,8 @@ func xanCcRetSplitP(rawret any, tmap any, tpSet any, epSet any) any {
 				} else {
 					return alOr(ment, func() any { return xanCcRetPredHeadP(p0) })
 				}
+			} else if alTruthy(xanPackedVecBaseP(xanUnbangTypeStr(t0))) {
+				return alOr(ment, func() any { return xanCcRetPredHeadP(p0) })
 			} else {
 				return true
 			}

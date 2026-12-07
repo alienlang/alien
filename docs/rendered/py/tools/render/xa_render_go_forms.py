@@ -1889,10 +1889,11 @@ def xar_go_render_prelude(body):
             ("alVecFromList" in u4))
         else u4
     )
-    if al_num_eq(al_len(map_keys(u5)), 0):
+    t21 = xar_t21_go_prelude(body)
+    if (al_num_eq(al_len(map_keys(u5)), 0) and al_num_eq(al_len(t21), 0)):
         return ""
     else:
-        return ("// Alien semantics helpers used below\n" + xar_go_prelude_code(u5) + "\n")
+        return ("// Alien semantics helpers used below\n" + xar_go_prelude_code(u5) + t21 + "\n")
 
 # Emit the Go view summary header comment, optional effect list, and `package <name>` declaration.
 def xar_go_render_banner(stats, pkg_name):

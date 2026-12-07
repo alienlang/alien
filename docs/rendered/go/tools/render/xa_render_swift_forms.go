@@ -2140,7 +2140,7 @@ func xarRenderSwiftProgramFull(forms0 any, annotate any, cases any, docs any) (a
 		env0 := xarSwEnvSeedTopDefs(forms, xarSwEnvEmpty(stbl), stbl)
 		banner := xarSwRenderBanner(stats)
 		body := xarSwRenderTopLoop(forms, stbl, annotate, env0, docs, "t:", 0, nil, 0, nil)
-		out := xarGoFixUtf8(alCat(banner, xarT18SwiftPrelude(body), body))
+		out := xarGoFixUtf8(alCat(banner, xarT18SwiftPrelude(body), xarT21SwiftPrelude(body), body))
 		return []any{out, alAt(stats, 0), alAt(stats, 1), alAt(stats, 2), xarCountLines(out)}
 	}()
 	return alAt(r, 0), alAt(r, 1), alAt(r, 2), alAt(r, 3), alAt(r, 4)

@@ -1912,7 +1912,7 @@ function xarRenderSwiftProgramFull(forms0, annotate, cases, docs) {
     const env0 = xarSwEnvSeedTopDefs(forms, xarSwEnvEmpty(stbl), stbl);
     const banner = xarSwRenderBanner(stats);
     const body = xarSwRenderTopLoop(forms, stbl, annotate, env0, docs, "t:", 0n, null, 0n, null);
-    const out = xarGoFixUtf8((banner + xarT18SwiftPrelude(body) + body));
+    const out = xarGoFixUtf8((banner + xarT18SwiftPrelude(body) + xarT21SwiftPrelude(body) + body));
     return [out, al_at(stats, 0n), al_at(stats, 1n), al_at(stats, 2n), xarCountLines(out)];
   })();
   return [al_at(r, 0n), al_at(r, 1n), al_at(r, 2n), al_at(r, 3n), al_at(r, 4n)];

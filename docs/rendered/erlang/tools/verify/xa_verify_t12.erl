@@ -556,10 +556,14 @@ xan_t12_tylen_slot_p(X, TpSet) ->
     case xan_tylen_lit_p(X) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
-            case al_truthy(xan_name_sym_p(X)) of
+            case case al_truthy(xan_name_sym_p(X)) of
                 true ->
                     ((not (TpSet =:= nil orelse TpSet =:= [])) andalso maps:is_key(X, TpSet));
                 false -> nil
+            end of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    xan_t21c_lin_slot_p(X, TpSet)
             end
     end.
 
@@ -569,7 +573,11 @@ xan_t12_tylen_slot_k_p(X) ->
     case xan_tylen_lit_p(X) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
-            xan_name_sym_p(X)
+            case xan_name_sym_p(X) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    xan_t21c_lin_shape_p(X)
+            end
     end.
 
 %% The top-level length index expression of a length-indexed vector type, or nil when the type carries none.
@@ -668,16 +676,7 @@ xan_t12_vlen_tvar_conflict(Tys, Tps, TpSet) ->
 xan_t12_len_tvars(Tys, TpSet, Acc) ->
     case (Tys =:= nil orelse Tys =:= []) of
         true -> Acc;
-        false ->
-            V = xan_t12_tylen_var(al_car(Tys), TpSet),
-            xan_t12_len_tvars(
-                al_cdr(Tys),
-                TpSet,
-                case (V =:= nil orelse V =:= []) of
-                    true -> Acc;
-                    false -> al_cons(V, Acc)
-                end
-            )
+        false -> xan_t12_len_tvars(al_cdr(Tys), TpSet, xan_t21c_type_len_vars(al_car(Tys), TpSet, Acc))
     end.
 
 %% First element of one list that also occurs in the other, or nil when the two are disjoint.
@@ -767,10 +766,11 @@ xan_t12_vlen_fold(Names, Types, RetTy, Tps, TpSet, Ctx, Reqs, Ens) ->
 %% Whole-signature entry point for feature #5: reject a header symbol used as both a length index and an element
 %% type, then return the implicit length preconditions and the implicit length return obligation.
 xan_t12_vlen_sig_facts(Names, Types, RetTy, Tps, Ctx) ->
-    case (Tps =:= nil orelse Tps =:= []) of
-        true -> [true | [nil]];
-        false ->
-            TpSet = xan_mod_bind_syms(Tps, #{}),
+    case al_truthy(xan_t21c_sig_has_compound_p(Types, RetTy)) of
+        true -> xan_t21c_vlen_sig_facts(Names, Types, RetTy, Tps, xan_mod_bind_syms(Tps, #{}), Ctx);
+        false -> case (Tps =:= nil orelse Tps =:= []) of
+            true -> [true | [nil]];
+            false -> TpSet = xan_mod_bind_syms(Tps, #{}),
             AllTys = case (RetTy =:= nil orelse RetTy =:= []) of
                 true -> Types;
                 false -> (Types ++ [RetTy])
@@ -780,6 +780,7 @@ xan_t12_vlen_sig_facts(Names, Types, RetTy, Tps, Ctx) ->
                 true -> al_cons(nil, ("Type parameter '" ++ al_str(Bad) ++ "' of " ++ Ctx ++ " is used as both a vector length index and an element type"));
                 false -> xan_t12_vlen_fold(Names, Types, RetTy, Tps, TpSet, Ctx, nil, nil)
             end
+        end
     end.
 
 %% Bind every length-only type parameter of a callee to a placeholder kind so signature instantiation resolves

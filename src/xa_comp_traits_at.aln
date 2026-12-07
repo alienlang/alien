@@ -905,13 +905,13 @@
      (xa-trmp-valid-binds-p (cdr bs)))
     (t nil)))
 
-;; Tests whether an interface record is a well-formed meta2 record or the Wave-T15 feature marker.
+;; Tests whether an interface record is a well-formed meta2 record or an accepted XIF1 feature marker.
 (def xa-trmp-valid-meta-p (m)
   (let ((h (string-downcase (str (car m)))))
     (cond
       ((equal h "__xa_trait_meta2") (xa-trmp-valid-trait2-p m))
       ((equal h "__xa_impl_meta2") (xa-trmp-valid-impl2-p m))
-      ((equal h "__xa_xif_feat") (and (xa-proper-list-p m) (equal (xa-list-len m) 2) (xa-str-in (nth 1 m) "t15" "t18")))
+      ((equal h "__xa_xif_feat") (and (xa-proper-list-p m) (equal (xa-list-len m) 2) (xa-str-in (nth 1 m) "t15" "t18" "t21")))
       (t nil))))
 
 ;; Orders interface records so every trait record (and every other declaration) is seeded before any impl

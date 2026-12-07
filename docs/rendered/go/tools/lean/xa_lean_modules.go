@@ -274,6 +274,14 @@ func xalCheckI64vecExpr(expr any, vt any, fnName any, vmap any) any {
 				(rs(xalCheckI64vecExpr(alHead(alTail(expr)), vt, fnName, vmap)))(),
 				xalCheckI64vecMatchClauses(alTail(alTail(expr)), vt, alEq(hd, alSym("match")), fnName, vmap),
 			)
+		} else if alTruthy(xalT21cVecxOpP(hd)) {
+			args := alTail(expr)
+			ra := func() any { if alTruthy(xalProperListP(args)) { return xalCheckI64vecList(args, vt, fnName, vmap) }; return alCons(true, nil) }()
+			if (alHead(ra) == nil) {
+				return ra
+			} else {
+				return xalT21cAuditVecxExpr(hd, args, vt, fnName)
+			}
 		} else if alTruthy(xalVecSafeOpP(hd)) {
 			args := alTail(expr)
 			ra := func() any { if alTruthy(xalProperListP(args)) { return xalCheckI64vecList(args, vt, fnName, vmap) }; return alCons(true, nil) }()
@@ -317,7 +325,7 @@ func xalHasVecSafeOpLoop(stk any) any {
 			hd := alHead(expr)
 			tl := alTail(expr)
 			if symbolp(hd) {
-				if alTruthy(xalVecSafeOpP(hd)) {
+				if (alTruthy(xalVecSafeOpP(hd)) || alTruthy(xalT21cVecxOpP(hd))) {
 					return true
 				} else {
 					return xalHasVecSafeOpLoop(func() any { if (tl == nil) { return rem }; return alCons(tl, rem) }())
@@ -2704,14 +2712,14 @@ func xalModTypeExprPWith(expr any, env any, allowBang any, inArg any) any {
 								return alAnd(
 									xalModTypeExprPWith(alHead(args), env, nil, true),
 									func() any {
-										return xalVecLenLitP(alHead(alTail(args)))
+										return xalT21cLenSlotKP(alHead(alTail(args)))
 									},
 								)
 							} else {
 								return nil
 							}
 						} else if alTruthy(xalPackedVecBaseP(s)) {
-							return alAnd((n == 1), func() any { return xalVecLenLitP(alHead(args)) })
+							return alAnd((n == 1), func() any { return xalT21cLenSlotKP(alHead(args)) })
 						} else if alEqual(s, "map") {
 							return alAnd((n == 2), func() any { return xalModTypeExprListP(args, env, nil) })
 						} else {
@@ -2727,14 +2735,14 @@ func xalModTypeExprPWith(expr any, env any, allowBang any, inArg any) any {
 				return alAnd(
 					xalModTypeExprPWith(alHead(args), env, nil, true),
 					func() any {
-						return xalVecLenLitP(alHead(alTail(args)))
+						return xalT21cLenSlotKP(alHead(alTail(args)))
 					},
 				)
 			} else {
 				return nil
 			}
 		} else if alTruthy(xalPackedVecBaseP(s)) {
-			return alAnd((n == 1), func() any { return xalVecLenLitP(alHead(args)) })
+			return alAnd((n == 1), func() any { return xalT21cLenSlotKP(alHead(args)) })
 		} else if (alEqual(s, "list") ||
 			alEqual(s, "pvec") ||
 			alEqual(s, "?") ||

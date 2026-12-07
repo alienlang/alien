@@ -1140,6 +1140,8 @@ pub fn xal_builtin_unary(op: Val) -> Val {
         "aLength"
     } else if __xar_case_k == sym("vec-len") {
         "aVecLen"
+    } else if __xar_case_k == sym("vec-tail") {
+        "aVecTail"
     } else if __xar_case_k == sym("map-len") {
         "aMapLen"
     } else if __xar_case_k == sym("len") {
@@ -1266,6 +1268,14 @@ pub fn xal_builtin_binary(op: Val) -> Val {
         "aCharCodeAt"
     } else if __xar_case_k == sym("vec-ref") {
         "aVecRef"
+    } else if __xar_case_k == sym("vec-append") {
+        "aVecAppend"
+    } else if __xar_case_k == sym("vec-push") {
+        "aVecPush"
+    } else if __xar_case_k == sym("vec-take") {
+        "aVecTake"
+    } else if __xar_case_k == sym("vec-drop") {
+        "aVecDrop"
     } else if __xar_case_k == sym("at") {
         "aAt"
     } else if __xar_case_k == sym("nth") {
@@ -1316,6 +1326,8 @@ pub fn xal_builtin_ternary(op: Val) -> Val {
         "aMapGetOr"
     } else if __xar_case_k == sym("vec-get-or") {
         "aVecGetOr"
+    } else if __xar_case_k == sym("vec-sub") {
+        "aVecSub"
     } else if __xar_case_k == sym("f32-vec-set") {
         "aF32VecSet"
     } else if __xar_case_k == sym("i32-vec-set") {
@@ -2037,30 +2049,21 @@ pub fn xal_type_kind_in(ty: Val, tp_env: Val, smap: Val, dmap: Val, allow_aval: 
         } else if ((string_downcase(hd.to_string()) == "list") && (tlen == 1)) {
             let ik = xal_type_kind_in(head(targs), tp_env, smap, dmap, true);
             vec![sym("list"), (if ik.is_none() { sym("aval") } else { ik })]
-        } else if ((hs == "i64-vec") &&
-            (tlen == 1) &&
-            ((!xal_vec_len_lit_p(head(targs)).is_none()) || al_truthy(&(xal_t12_len_sym_p(head(targs)))))) {
+        } else if ((hs == "i64-vec") && (tlen == 1) && al_truthy(&(xal_t21c_len_slot_k_p(head(targs))))) {
             sym("i64vec")
-        } else if ((hs == "f64-vec") &&
-            (tlen == 1) &&
-            ((!xal_vec_len_lit_p(head(targs)).is_none()) || al_truthy(&(xal_t12_len_sym_p(head(targs)))))) {
+        } else if ((hs == "f64-vec") && (tlen == 1) && al_truthy(&(xal_t21c_len_slot_k_p(head(targs))))) {
             sym("f64vec")
-        } else if ((hs == "f32-vec") &&
-            (tlen == 1) &&
-            ((!xal_vec_len_lit_p(head(targs)).is_none()) || al_truthy(&(xal_t12_len_sym_p(head(targs)))))) {
+        } else if ((hs == "f32-vec") && (tlen == 1) && al_truthy(&(xal_t21c_len_slot_k_p(head(targs))))) {
             sym("f32vec")
-        } else if ((hs == "i32-vec") &&
-            (tlen == 1) &&
-            ((!xal_vec_len_lit_p(head(targs)).is_none()) || al_truthy(&(xal_t12_len_sym_p(head(targs)))))) {
+        } else if ((hs == "i32-vec") && (tlen == 1) && al_truthy(&(xal_t21c_len_slot_k_p(head(targs))))) {
             sym("i32vec")
-        } else if ((hs == "u8-vec") &&
-            (tlen == 1) &&
-            ((!xal_vec_len_lit_p(head(targs)).is_none()) || al_truthy(&(xal_t12_len_sym_p(head(targs)))))) {
+        } else if ((hs == "u8-vec") && (tlen == 1) && al_truthy(&(xal_t21c_len_slot_k_p(head(targs))))) {
             sym("u8vec")
         } else if (allow_aval.is_none() &&
             (hs == "vec") &&
             (tlen == 2) &&
-            al_truthy(&(xal_t12_len_sym_p(head(tail(targs)))))) {
+            (al_truthy(&(xal_t12_len_sym_p(head(tail(targs))))) ||
+                al_truthy(&(xal_t21c_lin_shape_p(head(tail(targs))))))) {
             sym("bvec")
         } else if (allow_aval.is_none() && (hs == "?") && (tlen == 1)) {
             let ik = xal_type_kind_in(head(targs), tp_env, smap, dmap, None);
@@ -2351,7 +2354,7 @@ pub fn xal_type_to_lean_inner(ty: Val, tpset: Val, smap: Val, dmap: Val, top_p: 
             }
         } else if (((hs == "i64-vec") || (hs == "i32-vec") || (hs == "u8-vec")) &&
             (tlen == 1) &&
-            ((!xal_vec_len_lit_p(head(targs)).is_none()) || al_truthy(&(xal_t12_len_sym_p(head(targs)))))) {
+            al_truthy(&(xal_t21c_len_slot_k_p(head(targs))))) {
             if al_truthy(&(top_p)) {
                 "List Int"
             } else {
@@ -2359,7 +2362,7 @@ pub fn xal_type_to_lean_inner(ty: Val, tpset: Val, smap: Val, dmap: Val, top_p: 
             }
         } else if (((hs == "f32-vec") || (hs == "f64-vec")) &&
             (tlen == 1) &&
-            ((!xal_vec_len_lit_p(head(targs)).is_none()) || al_truthy(&(xal_t12_len_sym_p(head(targs)))))) {
+            al_truthy(&(xal_t21c_len_slot_k_p(head(targs))))) {
             if al_truthy(&(top_p)) {
                 "List Float"
             } else {
@@ -2455,11 +2458,11 @@ pub fn xal_type_decidable_eq_memo(ty: Val, tpset: Val, smap: Val, dmap: Val, dep
             xal_type_decidable_eq_memo(head(targs), tpset, smap, dmap, al_wrap((depth - 1)), memo)
         } else if (((hs == "f32-vec") || (hs == "f64-vec")) &&
             (tlen == 1) &&
-            ((!xal_vec_len_lit_p(head(targs)).is_none()) || al_truthy(&(xal_t12_len_sym_p(head(targs)))))) {
+            al_truthy(&(xal_t21c_len_slot_k_p(head(targs))))) {
             (None, memo)
         } else if (((hs == "i64-vec") || (hs == "i32-vec") || (hs == "u8-vec")) &&
             (tlen == 1) &&
-            ((!xal_vec_len_lit_p(head(targs)).is_none()) || al_truthy(&(xal_t12_len_sym_p(head(targs)))))) {
+            al_truthy(&(xal_t21c_len_slot_k_p(head(targs))))) {
             (true, memo)
         } else if (((hs == "vec") && ((tlen == 1) || (tlen == 2))) ||
             (((hs == "pvec") || (hs == "?") || (hs == "pid")) && (tlen == 1)) ||
@@ -3589,6 +3592,8 @@ pub fn xal_vec_known_len_range(vexpr: Val, vt: Val) -> Val {
                 let ml = (if (head(ra) >= head(rb)) { head(ra) } else { head(rb) });
                 let ex = (if (!tail(ra).is_none()) { tail(ra) } else { tail(rb) });
                 cons(ml, ex)
+            } else if al_truthy(&(xal_t21c_vecx_op_p(hd))) {
+                xal_t21c_vec_known_len_range(hd, tail(vexpr), vt)
             } else if (symbolp(hd) && (xal_vt_get_map_k(vt, 14)).contains_key(hd)) {
                 let ent = (xal_vt_get_map_k(vt, 14)).get(hd);
                 let fn_len = head(ent);

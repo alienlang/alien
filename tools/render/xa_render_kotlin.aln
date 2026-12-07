@@ -913,6 +913,7 @@
       ((equal hn "__xar_t15_generic") (xar-t15-kt-render-generic-call args env stbl))
       ((equal hn "__xar_t18b_dyn_pack") (xar-t18b-kt-dyn-pack args env stbl))
       ((equal hn "__xar_t18b_dyn_call") (xar-t18b-kt-dyn-call args env stbl))
+      ((equal hn "__xar_t21_vecop") (xar-t21-render-kotlin args env stbl))
       ((and (not (xar-go-special-head-p hn)) (not (null (get (xar-env-rmap env) hn))))
        (xar-fmt-delim-packed (cat (xar-kt-env-lookup hn env stbl) "(") ")" (xar-kt-render-expr-list args env stbl nil) "    " nil 96))
       ((equal hn "quote") (if (pairp args) (xar-kt-render-quote (car args)) "null"))

@@ -146,7 +146,7 @@ def xa_vecn_sym_suffix_p(suf):
 # or the string is not a length-indexed descriptor at all.
 def xa_vecn_desc_sym_name(tp):
     suf = xa_vecn_desc_suffix(tp)
-    if al_truthy(xa_vecn_sym_suffix_p(suf)):
+    if (al_truthy(xa_vecn_sym_suffix_p(suf)) and (not al_truthy(xa_vlin_desc_suffix_p(suf)))):
         return al_sub(suf, 1, al_len(suf))
     else:
         return None
@@ -176,7 +176,7 @@ def xa_vecn_len_sym_p(x):
 # Tests whether a type argument may sit in a vector length slot at all, the shape test `xa-vecn-parse`
 # applies before any declaration lookup: an integer literal, or a plausible parameter name.
 def xa_vecn_len_arg_p(x):
-    return al_or(xa_vecn_int_lit_p(x), lambda: xa_vecn_len_sym_p(x))
+    return (True if pairp(x) else al_or(xa_vecn_int_lit_p(x), lambda: xa_vecn_len_sym_p(x)))
 
 # Reports whether a symbolic length name is declared, by the enclosing header's own type parameters or
 # (where the caller admits them) by any generic declaration in scope.
@@ -193,7 +193,9 @@ def xa_vecn_len_declared_p(nm, stbl, isstypes, tpset, allow_alltp):
 # budget, or a symbolic name the enclosing signature declared.
 def xa_vecn_len_arg_ok_p(raw, stbl, isstypes, tpset, allow_alltp):
     nm = xa_vecn_len_sym_name(raw)
-    if (nm is None):
+    if pairp(raw):
+        return al_bool((not (xa_vlin_norm_len(raw, [sym("vec"), raw], stbl, isstypes, tpset, allow_alltp) is None)))
+    elif (nm is None):
         return xa_vecn_len_ok_p(raw)
     else:
         return xa_vecn_len_declared_p(nm, stbl, isstypes, tpset, allow_alltp)
@@ -203,7 +205,9 @@ def xa_vecn_len_arg_ok_p(raw, stbl, isstypes, tpset, allow_alltp):
 # so the fix (adding it to the generic header) is obvious.
 def xa_vecn_norm_len(pr, typ, stbl, isstypes, tpset, allow_alltp):
     nm = xa_vecn_len_sym_name(nth(2, pr))
-    if (nm is None):
+    if pairp(nth(2, pr)):
+        return xa_vlin_norm_len(nth(2, pr), typ, stbl, isstypes, tpset, allow_alltp)
+    elif (nm is None):
         return xa_vecn_check_len(pr, typ)
     elif al_truthy(xa_vecn_len_declared_p(nm, stbl, isstypes, tpset, allow_alltp)):
         return xa_vecn_sym_suffix(nm)
@@ -223,7 +227,11 @@ def xa_vecn_parse(typ):
         return None
     else:
         raw = string_downcase(str(head(typ)))
-        kind = (al_sub(raw, 1, al_len(raw)) if ((al_len(raw) > 1) and al_equal(al_at(raw, 0), 33)) else raw)
+        kind = (
+            al_sub(raw, 1, al_len(raw))
+            if ((al_len(raw) > 1) and (al_equal(al_at(raw, 0), 33) or al_truthy(xa_bor_head_p(raw))))
+            else raw
+        )
         args = tail(typ)
         argc = xa_list_len(args)
         if (al_equal(kind, "vec") and al_equal(argc, 2) and al_truthy(xa_vecn_len_arg_p(nth(1, args)))):
@@ -251,7 +259,12 @@ def xa_vecn_check_len(pr, typ):
 def xa_vecn_roles_push(typ, rem):
     pr = xa_vecn_parse(typ)
     if (not (pr is None)):
-        rem1 = cons(cons(nth(2, pr), True), rem)
+        l = nth(2, pr)
+        rem1 = (
+            xa_vlin_role_items(nth(1, xa_vlin_parse_data(l, None)), rem)
+            if pairp(l)
+            else cons(cons(l, True), rem)
+        )
         if (nth(1, pr) is None):
             return rem1
         else:
@@ -378,47 +391,46 @@ def xa_vecn_len_var_p(l):
 def xa_vecn_len_rigid_p(l):
     return (pairp(l) and al_equal(head(l), "tp"))
 
-# Follows a flexible length variable through the substitution; literals and rigid parameters pass through.
+# Follows flexible variables inside any length slot (atomic or compound `"lin"`), collapsing
+# resolved sums to their canonical form or `nil` on budget overflow.
 def xa_vecn_deref_len(l, subst):
-    if al_truthy(xa_vecn_len_var_p(l)):
-        return xa_gtyp_deref(l, subst)
-    else:
-        return l
+    return xa_vlu_deref_len(l, subst)
 
-# Human-readable spelling of a length slot for a diagnostic: a count prints as itself and a parameter by
-# its declared name, so `N` in an error reads exactly as it was written.
+# Human-readable spelling of a length slot for a diagnostic: counts print as themselves,
+# parameters by name, and compound linear lengths in user-facing grammar form.
 def xa_vecn_fmt_len(l, subst):
-    d = xa_vecn_deref_len(l, subst)
-    if (d is None):
-        return "_"
-    elif al_truthy(xa_vecn_len_rigid_p(d)):
-        return nth(1, d)
-    elif al_truthy(xa_vecn_len_var_p(d)):
-        return "_"
-    else:
-        return str(d)
+    return xa_vlu_fmt_len(l, subst)
 
-# Resolves a length slot for a reported or stored type: a bound flexible variable collapses to the count
-# or parameter it stands for, an unbound one stays itself so later unification can still fix it.
+# Resolves a length slot for a reported or stored type: bound variables collapse to their count,
+# rigid parameter, or canonical linear slot; budget overflow or unknown `any` returns `nil` to widen.
 def xa_vecn_resolve_len(l, subst):
-    d = xa_vecn_deref_len(l, subst)
-    if (d is None):
-        return l
-    else:
-        return d
+    return xa_vecn_deref_len(l, subst)
 
 # Binds a flexible length variable to `val` in the substitution, the one write length unification makes.
 def xa_vecn_bind_len(l, val, subst):
     return xa_avl_put(xa_gtyp_uv_key(nth(1, l)), val, subst)
 
-# Unifies two length slots, the Wave-T12 core: equal counts and equal rigid parameters pass, a flexible
-# variable takes on the other side, and every remaining pairing (two different counts, two different rigid
-# parameters, a rigid parameter against a count) fails so a length is never invented. Returns `(ok . subst)`.
+# Unifies two length slots: equal canonical slots pass, any compound `"lin"` slot records an equation
+# in the active call length transaction instead of solving greedily, and atomic flexible variables
+# bind as in Wave-T12. Returns `(ok . subst)`.
 def xa_vecn_unify_len(l1, l2, subst):
     d1 = xa_vecn_deref_len(l1, subst)
     d2 = xa_vecn_deref_len(l2, subst)
-    if al_equal(d1, d2):
+    if ((d1 is None) or (d2 is None)):
+        return cons(None, subst)
+    elif al_equal(d1, d2):
         return cons(True, subst)
+    elif (al_truthy(xa_vlin_p(l1)) or
+        al_truthy(xa_vlin_p(l2)) or
+        al_truthy(xa_vlin_p(d1)) or
+        al_truthy(xa_vlin_p(d2)) or
+        (al_truthy(subst) and
+            (not (subst.get(" ?vlrec") is None)) and
+            (al_truthy(xa_vecn_len_var_p(d1)) or al_truthy(xa_vecn_len_var_p(d2))))):
+        if (al_truthy(subst) and (not (subst.get(" ?vltx") is None))):
+            return cons(True, xa_vlu_tx_add(d1, d2, subst))
+        else:
+            return cons(None, subst)
     elif al_truthy(xa_vecn_len_var_p(d1)):
         return cons(True, xa_vecn_bind_len(d1, d2, subst))
     elif al_truthy(xa_vecn_len_var_p(d2)):
@@ -426,12 +438,15 @@ def xa_vecn_unify_len(l1, l2, subst):
     else:
         return cons(None, subst)
 
-# Diagnostic for a rejected length pairing, naming the parameter whose two sides disagree when one side is
-# a declared parameter and the two concrete counts otherwise.
+# Diagnostic for a rejected length pairing, naming the parameter or compound expression when one
+# side is symbolic/linear and the two concrete counts otherwise.
 def xa_vecn_len_mismatch_msg(l1, l2, subst):
     d1 = xa_vecn_deref_len(l1, subst)
     d2 = xa_vecn_deref_len(l2, subst)
-    if (al_truthy(xa_vecn_len_rigid_p(d1)) or al_truthy(xa_vecn_len_rigid_p(d2))):
+    if (al_truthy(xa_vecn_len_rigid_p(d1)) or
+        al_truthy(xa_vecn_len_rigid_p(d2)) or
+        al_truthy(xa_vlin_p(d1)) or
+        al_truthy(xa_vlin_p(d2))):
         return ("length mismatch: " + (xa_vecn_fmt_len(d2, subst) + (" vs " + xa_vecn_fmt_len(d1, subst))))
     else:
         return ("vector length mismatch: expected " + (xa_vecn_fmt_len(d2, subst) + (", got " + xa_vecn_fmt_len(d1, subst))))
@@ -490,32 +505,30 @@ def xa_gtyp_unify_vn(t1, t2, rem, subst, n):
     elif (pairp(t1) and
         al_equal(head(t1), "h") and
         al_equal(nth(1, t1), "vec") and
-        pairp(xa_nth_safe(2, t1)) and
-        al_equal(xa_list_len(xa_nth_safe(2, t1)), xa_vecn_deref_len(nth(3, t2), subst))):
-        return xa_gtyp_unify_loop_n(xa_gtyp_push_all_to_one(xa_nth_safe(2, t1), nth(2, t2), rem), subst, n)
-    elif (pairp(t1) and
-        al_equal(head(t1), "g") and
-        al_equal(nth(1, t1), "tuple") and
-        al_equal(xa_list_len(nth(2, t1)), xa_vecn_deref_len(nth(3, t2), subst))):
-        return xa_gtyp_unify_loop_n(xa_gtyp_push_all_to_one(nth(2, t1), nth(2, t2), rem), subst, n)
+        pairp(xa_nth_safe(2, t1))):
+        lr = xa_vecn_unify_len(xa_list_len(xa_nth_safe(2, t1)), nth(3, t2), subst)
+        if al_truthy(head(lr)):
+            return xa_gtyp_unify_loop_n(xa_gtyp_push_all_to_one(xa_nth_safe(2, t1), nth(2, t2), rem), tail(lr), n)
+        else:
+            return cons(None, subst)
+    elif (pairp(t1) and al_equal(head(t1), "g") and al_equal(nth(1, t1), "tuple")):
+        lr = xa_vecn_unify_len(xa_list_len(nth(2, t1)), nth(3, t2), subst)
+        if al_truthy(head(lr)):
+            return xa_gtyp_unify_loop_n(xa_gtyp_push_all_to_one(nth(2, t1), nth(2, t2), rem), tail(lr), n)
+        else:
+            return cons(None, subst)
     elif (pairp(t1) and
         al_equal(head(t1), "g") and
         al_equal(nth(1, t1), "vec") and
         al_equal(xa_list_len(nth(2, t1)), 1) and
-        (not (xa_gtyp_vec_lit_len(t1) is None)) and
-        (not (head(xa_vecn_unify_len(nth(3, t2), xa_gtyp_vec_lit_len(t1), subst)) is None))):
-        lr = xa_vecn_unify_len(nth(3, t2), xa_gtyp_vec_lit_len(t1), subst)
-        if al_truthy(xa_gtyp_cov_arg_ok_p(head(nth(2, t1)), nth(2, t2), tail(lr))):
+        (not (xa_gtyp_vec_lit_len(t1) is None))):
+        lr = xa_vecn_unify_len(xa_gtyp_vec_lit_len(t1), nth(3, t2), subst)
+        if (head(lr) is None):
+            return cons(None, subst)
+        elif al_truthy(xa_gtyp_cov_arg_ok_p(head(nth(2, t1)), nth(2, t2), tail(lr))):
             return xa_gtyp_unify_loop_n(cons(cons(head(nth(2, t1)), nth(2, t2)), rem), tail(lr), n)
         else:
             return cons(None, tail(lr))
-    elif (pairp(t1) and
-        al_equal(head(t1), "h") and
-        al_equal(nth(1, t1), "vec") and
-        pairp(xa_nth_safe(2, t1)) and
-        al_truthy(xa_vecn_len_var_p(xa_vecn_deref_len(nth(3, t2), subst)))):
-        lr = xa_vecn_unify_len(nth(3, t2), xa_list_len(xa_nth_safe(2, t1)), subst)
-        return xa_gtyp_unify_loop_n(xa_gtyp_push_all_to_one(xa_nth_safe(2, t1), nth(2, t2), rem), tail(lr), n)
     else:
         return cons(None, subst)
 
@@ -616,10 +629,10 @@ def xa_gtyp_eval_packed_vecn(hn, argc, args_orig, arg_vals, env, state, dyn):
         return xa_gtyp_eval_packed_vecn_ext(hn, argc, args_orig, arg_vals, env, state, dyn)
     elif al_equal(argc, 2):
         if al_equal(al_sub(hn, (al_len(hn) - 5), al_len(hn)), "-make"):
-            nlit = head(args_orig)
             dyn1 = xa_gtyp_chk_bi_args(hn, argc, arg_vals, 0, state, dyn)
-            if al_truthy(xa_vecn_len_ok_p(nlit)):
-                return cons(xa_gtyp_mk_vn_k(vk, xa_vecn_packed_elem(vk), nlit, sym("inf")), dyn1)
+            nlen = xa_vlu_len_expr(head(args_orig), env, state, head(dyn1))
+            if ((not (nlen is None)) and al_truthy(xa_vlin_nonneg_p(nlen, xa_vlu_facts(head(dyn1))))):
+                return cons(xa_gtyp_mk_vn_k(vk, xa_vecn_packed_elem(vk), nlen, sym("inf")), dyn1)
             else:
                 return cons(vk, dyn1)
         else:
@@ -639,17 +652,18 @@ def xa_gtyp_eval_packed_vecn(hn, argc, args_orig, arg_vals, env, state, dyn):
             _b = xa_gtyp_chk_vecn_idx(hn, xa_gtyp_vecn_decl_idx(t0, args_orig), nth(3, t0), state)
             return cons(t0, dyn1)
 
-# Types `(vec-make n init)` like a vector literal of its fill: `(vec T)` for a fill of type `T`, or `(vec T N)`
-# (length marked inferred, like the packed `*-make` builtins) when `n` is a usable literal length. A `nil` fill
-# (a placeholder later overwritten) or a literal count of 0 leaves the element type unknown.
-def xa_gtyp_eval_vec_make(args_orig, arg_vals, state, dyn):
+# Types `(vec-make n init)` like a vector literal of its fill: `(vec T)` for a fill of type `T`, or `(vec T L)`
+# (length marked inferred, like the packed `*-make` builtins) when `n` is a length expression whose
+# non-negativity is entailed. A `nil` fill or a zero length leaves the element type unknown.
+def xa_gtyp_eval_vec_make(args_orig, arg_vals, env, state, dyn):
     dyn1 = xa_gtyp_chk_bi_args("vec-make", 2, arg_vals, 0, state, dyn)
     er = xa_gtyp_eval_vec_elems(tail(arg_vals), dyn1, state[10])
     vt = head(er)
     et0 = (head(nth(2, vt)) if (pairp(vt) and al_equal(head(vt), "g")) else None)
-    et = (None if (al_equal(et0, "nil") or al_equal(head(args_orig), 0)) else et0)
-    if al_truthy(xa_vecn_len_ok_p(head(args_orig))):
-        return cons(xa_gtyp_mk_vn_k("vec", et, head(args_orig), sym("inf")), tail(er))
+    nlen = xa_vlu_len_expr(head(args_orig), env, state, head(tail(er)))
+    et = (None if (al_equal(et0, "nil") or al_equal(nlen, 0)) else et0)
+    if ((not (nlen is None)) and al_truthy(xa_vlin_nonneg_p(nlen, xa_vlu_facts(head(tail(er)))))):
+        return cons(xa_gtyp_mk_vn_k("vec", et, nlen, sym("inf")), tail(er))
     else:
         return cons(["g", "vec", [et]], tail(er))
 
@@ -676,10 +690,12 @@ def xa_gtyp_eval_packed_vecn_ext(hn, argc, args_orig, arg_vals, env, state, dyn)
             return cons(xa_gtyp_mk_vn_k(kk, xa_vecn_packed_elem(kk), nth(3, t0), sym("inf")), dyn1)
 
 # Refreshes a length slot at a call site exactly as the element type is refreshed: a rigid parameter maps
-# through the skolem map and a variable through the call's variable map, allocating a fresh variable when
-# it is new, so a generic length never stays rigid in a caller. Returns `(len uvmap gid)`.
+# through the skolem map, a variable through the call's variable map (allocating a fresh variable when new),
+# and a compound `"lin"` refreshes every term inside it. Returns `(len uvmap gid)`.
 def xa_vecn_fresh_len(l, tmap, uvmap, gid):
-    if (al_truthy(xa_vecn_len_rigid_p(l)) and (not (tmap is None))):
+    if al_truthy(xa_vlin_p(l)):
+        return xa_vlu_fresh_len(l, tmap, uvmap, gid)
+    elif (al_truthy(xa_vecn_len_rigid_p(l)) and (not (tmap is None))):
         th = xa_avl_get(nth(1, l), tmap)
         return [(l if (th is None) else tail(th)), uvmap, gid]
     elif al_truthy(xa_vecn_len_var_p(l)):
@@ -698,16 +714,12 @@ def xa_vecn_fresh_len(l, tmap, uvmap, gid):
 # a fresh variable at each call site, so one substitution carries value-type and length bindings alike.
 def xa_vecn_raw_len(pr, rawt, tmap, st0):
     nm = xa_vecn_len_sym_name(nth(2, pr))
-    if (nm is None):
+    if pairp(nth(2, pr)):
+        return xa_vlin_raw_len(nth(2, pr), rawt, tmap, st0)
+    elif (nm is None):
         return xa_vecn_check_len(pr, rawt)
     else:
-        thit = xa_avl_get(nm, tmap)
-        if (not (thit is None)):
-            return tail(thit)
-        elif al_truthy(xa_sb_has_p(nm, xa_sb_get_val(" ?all_tparams", st0))):
-            return ["tp", nm]
-        else:
-            raise RuntimeError(("Type error: undeclared length parameter " + (nm + (" in " + format_sexp(rawt)))))
+        return xa_vlin_raw_name(nm, rawt, tmap, st0)
 
 # Runtime guard for a length-indexed vector value: its kind predicate, plus an exact-length check only
 # when the length is a literal count. A symbolic length has no count until the call, so it is covered by
@@ -815,10 +827,15 @@ def xa_vecn_len_guard_opt(psym, popt, peers):
 def xa_vecn_occs_of(psym, pt):
     nm = xa_vecn_ptype_sym(pt)
     rs = xa_rec_len_occs(psym, pt)
-    if (nm is None):
-        return rs
-    else:
+    lin = xa_vlin_ptype_lin(pt)
+    if al_truthy(lin):
+        return cons([psym, lin, xa_vecn_ptype_opt_p(pt)], rs)
+    elif al_truthy(nm):
         return cons([psym, nm, xa_vecn_ptype_opt_p(pt)], rs)
+    elif al_truthy(xa_vlin_ptype_union_p(pt)):
+        return xa_vlin_union_occs(xa_vlin_ptype_slots(pt), psym, rs)
+    else:
+        return rs
 
 # Every occurrence of the parameters of a reversed prefix, in source order.
 def xa_vecn_prefix_occs(rparams, rptypes, acc):
@@ -843,7 +860,11 @@ def xa_vecn_occs_guards(own, prior, acc):
         return xa_vecn_conj_list(reverse(acc))
     else:
         o = head(own)
-        g = xa_vecn_len_guard_opt(nth(0, o), nth(2, o), xa_vecn_occ_peers(prior, nth(1, o), nth(0, o), None))
+        g = (
+            None
+            if al_truthy(xa_vlin_p(nth(1, o)))
+            else xa_vecn_len_guard_opt(nth(0, o), nth(2, o), xa_vecn_occ_peers(prior, nth(1, o), nth(0, o), None))
+        )
         return xa_vecn_occs_guards(tail(own), xa_append_fast(prior, [o]), (acc if (g is None) else cons(g, acc)))
 
 # Entry length-equality guard for one parameter of a `def`, given the reversed prefix of the parameters
@@ -910,8 +931,15 @@ def xa_vecn_ret_len_guard(rsym, rtype, params, ptypes):
 # evaluated exactly as before and a failure traps with the same `Runtime type error` every other
 # synthesized guard raises.
 def xa_vecn_wrap_ret_len(body, rtype, params, ptypes):
-    g = xa_vecn_ret_len_guard(sym("__air_ret"), rtype, params, ptypes)
-    if (g is None):
+    expected = xa_vlin_ret_expected(rtype, params, ptypes)
+    g = (
+        None
+        if al_truthy(expected)
+        else xa_vecn_ret_len_guard(sym("__air_ret"), rtype, params, ptypes)
+    )
+    if al_truthy(expected):
+        return xa_vlin_wrap_ret_expected(body, rtype, expected)
+    elif (g is None):
         return body
     else:
         return [
@@ -927,5 +955,11 @@ def xa_vecn_wrap_ret_len(body, rtype, params, ptypes):
 # the lowering store one wrapped body for the closed-world pass to rebuild from, so no guard is lost when
 # closed-world elision rewraps a definition.
 def xa_vecn_wrap_ret_guards(body, rtype, symret, params, ptypes, cmod):
-    return xa_vecn_wrap_ret_len((body if (symret is None) else xa_air_l_cmod_wrap_ret_guard(body, rtype, cmod)), rtype, params, ptypes)
+    return xa_vlin_wrap_ret_union(
+        xa_vecn_wrap_ret_len((body if (symret is None) else xa_air_l_cmod_wrap_ret_guard(body, rtype, cmod)), rtype, params, ptypes),
+        rtype,
+        params,
+        ptypes,
+        cmod
+    )
 

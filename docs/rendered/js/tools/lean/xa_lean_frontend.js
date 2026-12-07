@@ -1237,6 +1237,10 @@ function xalBuiltinArityRange(op) {
     case sym("assoc"):
     case sym("member"):
     case sym("vec-ref"):
+    case sym("vec-append"):
+    case sym("vec-push"):
+    case sym("vec-take"):
+    case sym("vec-drop"):
     case sym("i64-vec-make"):
     case sym("i64-vec-ref"):
     case sym("f32-vec-make"):
@@ -1286,6 +1290,7 @@ function xalBuiltinArityRange(op) {
     case sym("i32-vecp"):
     case sym("u8-vecp"):
     case sym("vec-len"):
+    case sym("vec-tail"):
     case sym("i64-vec-from-list"):
     case sym("i64-vec-len"):
     case sym("i64-vec-sum"):
@@ -1311,6 +1316,7 @@ function xalBuiltinArityRange(op) {
       return cons(1n, 1n);
     }
     case sym("vec-set"):
+    case sym("vec-sub"):
     case sym("i64-vec-set"):
     case sym("f32-vec-set"):
     case sym("i32-vec-set"):
@@ -1667,6 +1673,30 @@ function xalPureBuiltinP(op) {
     {
       return true;
     }
+    case sym("vec-append"):
+    {
+      return true;
+    }
+    case sym("vec-push"):
+    {
+      return true;
+    }
+    case sym("vec-sub"):
+    {
+      return true;
+    }
+    case sym("vec-take"):
+    {
+      return true;
+    }
+    case sym("vec-drop"):
+    {
+      return true;
+    }
+    case sym("vec-tail"):
+    {
+      return true;
+    }
     case sym("i64-vec-make"):
     {
       return true;
@@ -2013,7 +2043,8 @@ function xalValidLetBindsEffP(binds, tmap, epset) {
       if (((!(lp === null)) &&
         ((al_at(lp, 1n) === null) ||
           (al_truthy(xalTypeExprPWithEff(al_at(lp, 2n), tmap, epset, true, true)) &&
-            al_truthy(xalTypePureOkP(al_at(lp, 2n))))))) {
+            al_truthy(xalTypePureOkP(al_at(lp, 2n))) &&
+            (!(al_truthy(xalT21cTypeHasLinP(al_at(lp, 2n))))))))) {
         return xalValidLetBindsEffP(tail(binds), tmap, epset);
       } else {
         return null;
@@ -2054,7 +2085,8 @@ function xalValidMvBindersP(bnds, tmap, epset, seen) {
       if (((!seen.has(key)) &&
         ((al_at(lp, 1n) === null) ||
           (al_truthy(xalTypeExprPWithEff(al_at(lp, 2n), tmap, epset, null, true)) &&
-            al_truthy(xalTypePureOkP(al_at(lp, 2n))))))) {
+            al_truthy(xalTypePureOkP(al_at(lp, 2n))) &&
+            (!(al_truthy(xalT21cTypeHasLinP(al_at(lp, 2n))))))))) {
         return xalValidMvBindersP(tail(bnds), tmap, epset, mapPut(seen, key, true));
       } else {
         return null;
@@ -3936,6 +3968,12 @@ function xalSplitRetRefinementIn(rawret, tmap, epset, resIsTp) {
           al_truthy(xalTypeExprPWithEff(p0, tmap, epset, null, true)))) {
           return cons(rawret, null);
         } else if ((al_truthy(mres) || al_truthy(xalRetPredHeadP(p0)))) {
+          return cons(t0, p0);
+        } else {
+          return cons(rawret, null);
+        }
+      } else if (al_truthy(xalPackedVecBaseP(xalUnbangTypeStr(t0)))) {
+        if ((al_truthy(mres) || al_truthy(xalRetPredHeadP(p0)))) {
           return cons(t0, p0);
         } else {
           return cons(rawret, null);

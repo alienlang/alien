@@ -3623,6 +3623,7 @@ pub fn xar_cpp_render_builtin_expr(expr: Val, env: Val, stbl: Val) -> Val {
         (hn == "__xar_t15_call")(xar_t15_cpp_render_call(args, env, stbl)),
         (hn == "__xar_t18b_dyn_pack")(xar_t18b_cpp_dyn_pack(args, env, stbl)),
         (hn == "__xar_t18b_dyn_call")(xar_t18b_cpp_dyn_call(args, env, stbl)),
+        (hn == "__xar_t21_vecop")(xar_t21_render_cpp(args, env, stbl)),
         ((!al_truthy(&(xar_cpp_special_head_p(hn)))) && (!xar_env_rmap(env).get(hn).is_none()))(xar_cpp_render_user_call(hn, args, env, stbl)),
         (hn == "quote")((if pairp(args) { xar_cpp_render_quote(head(args)) } else { "nullptr" })),
         (hn == "quasiquote")(

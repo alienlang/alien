@@ -1903,7 +1903,7 @@ pub fn xar_render_swift_program_full(forms0: Val, annotate: Val, cases: Val, doc
         let env0 = xar_sw_env_seed_top_defs(forms, xar_sw_env_empty(stbl), stbl);
         let banner = xar_sw_render_banner(stats);
         let body = xar_sw_render_top_loop(forms, stbl, annotate, env0, docs, "t:", 0, None, 0, None);
-        let out = xar_go_fix_utf8(concat(banner, xar_t18_swift_prelude(body), body));
+        let out = xar_go_fix_utf8(concat(banner, xar_t18_swift_prelude(body), xar_t21_swift_prelude(body), body));
         vec![out, al_at(stats, 0), al_at(stats, 1), al_at(stats, 2), xar_count_lines(out)]
     };
     (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3), al_at(r, 4))

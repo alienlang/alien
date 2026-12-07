@@ -493,68 +493,87 @@ def xaf_is_core_sym_p(s):
                                     lambda: al_or(
                                         xaf_pure_op_p(s),
                                         lambda: (
-                                            al_equal(s, "f64/") or
-                                            (
-                                                al_equal(s, "bytes-concat") or
-                                                (
-                                                    al_equal(s, "bytes-find-byte") or
-                                                    (
-                                                        al_equal(s, "string-find") or
-                                                        (
-                                                            al_equal(s, "char-code-at") or
-                                                            (
-                                                                al_equal(s, "read-file") or
-                                                                (
-                                                                    al_equal(s, "write-file") or
-                                                                    (
-                                                                        al_equal(s, "map-keys") or
-                                                                        (
-                                                                            al_equal(s, "map-len") or
-                                                                            (
-                                                                                al_equal(s, "map-get") or
-                                                                                (
-                                                                                    al_equal(s, "map-has") or
-                                                                                    (
-                                                                                        al_equal(s, "map-put") or
-                                                                                        (
-                                                                                            al_equal(s, "map-del") or
-                                                                                            (
-                                                                                                al_equal(s, "make-map") or
-                                                                                                (
-                                                                                                    al_equal(s, "vec-len") or
-                                                                                                    (
-                                                                                                        al_equal(s, "vec-ref") or
-                                                                                                        (
-                                                                                                            al_equal(s, "pvecp") or
-                                                                                                            (
-                                                                                                                al_equal(s, "pvec-empty") or
+                                            True
+                                            if al_equal(s, "f64/")
+                                            else (
+                                                True
+                                                if al_equal(s, "bytes-concat")
+                                                else (
+                                                    True
+                                                    if al_equal(s, "bytes-find-byte")
+                                                    else (
+                                                        True
+                                                        if al_equal(s, "string-find")
+                                                        else (
+                                                            True
+                                                            if al_equal(s, "char-code-at")
+                                                            else (
+                                                                True
+                                                                if al_equal(s, "read-file")
+                                                                else (
+                                                                    True
+                                                                    if al_equal(s, "write-file")
+                                                                    else (
+                                                                        True
+                                                                        if al_equal(s, "map-keys")
+                                                                        else (
+                                                                            True
+                                                                            if al_equal(s, "map-len")
+                                                                            else (
+                                                                                True
+                                                                                if al_equal(s, "map-get")
+                                                                                else (
+                                                                                    True
+                                                                                    if al_equal(s, "map-has")
+                                                                                    else (
+                                                                                        True
+                                                                                        if al_equal(s, "map-put")
+                                                                                        else (
+                                                                                            True
+                                                                                            if al_equal(s, "map-del")
+                                                                                            else (
+                                                                                                True
+                                                                                                if al_equal(s, "make-map")
+                                                                                                else (
+                                                                                                    True
+                                                                                                    if al_equal(s, "vec-len")
+                                                                                                    else (
+                                                                                                        True
+                                                                                                        if al_equal(s, "vec-ref")
+                                                                                                        else al_or(
+                                                                                                            xaf_t21_vec_builtin_p(s),
+                                                                                                            lambda: (
+                                                                                                                al_equal(s, "pvecp") or
                                                                                                                 (
-                                                                                                                    al_equal(s, "pvec-len") or
+                                                                                                                    al_equal(s, "pvec-empty") or
                                                                                                                     (
-                                                                                                                        al_equal(s, "pvec-ref") or
+                                                                                                                        al_equal(s, "pvec-len") or
                                                                                                                         (
-                                                                                                                            al_equal(s, "pvec-set") or
+                                                                                                                            al_equal(s, "pvec-ref") or
                                                                                                                             (
-                                                                                                                                al_equal(s, "pvec-push") or
+                                                                                                                                al_equal(s, "pvec-set") or
                                                                                                                                 (
-                                                                                                                                    al_equal(s, "i64") or
+                                                                                                                                    al_equal(s, "pvec-push") or
                                                                                                                                     (
-                                                                                                                                        al_equal(s, "f64") or
+                                                                                                                                        al_equal(s, "i64") or
                                                                                                                                         (
-                                                                                                                                            al_equal(s, "num") or
+                                                                                                                                            al_equal(s, "f64") or
                                                                                                                                             (
-                                                                                                                                                al_equal(s, "number") or
+                                                                                                                                                al_equal(s, "num") or
                                                                                                                                                 (
-                                                                                                                                                    al_equal(s, "bool") or
+                                                                                                                                                    al_equal(s, "number") or
                                                                                                                                                     (
-                                                                                                                                                        al_equal(s, "any") or
+                                                                                                                                                        al_equal(s, "bool") or
                                                                                                                                                         (
-                                                                                                                                                            al_equal(s, "pvec") or
+                                                                                                                                                            al_equal(s, "any") or
                                                                                                                                                             (
-                                                                                                                                                                al_equal(s, "f64-vec") or
+                                                                                                                                                                al_equal(s, "pvec") or
                                                                                                                                                                 (
-                                                                                                                                                                    al_equal(s, "i64-vec") or
-                                                                                                                                                                    (al_equal(s, "f32-vec") or (al_equal(s, "i32-vec") or al_equal(s, "u8-vec")))
+                                                                                                                                                                    al_equal(s, "f64-vec") or
+                                                                                                                                                                    (
+                                                                                                                                                                        al_equal(s, "i64-vec") or
+                                                                                                                                                                        (al_equal(s, "f32-vec") or (al_equal(s, "i32-vec") or al_equal(s, "u8-vec")))
+                                                                                                                                                                    )
                                                                                                                                                                 )
                                                                                                                                                             )
                                                                                                                                                         )
@@ -3010,6 +3029,8 @@ def xaf_xform_type_node(nd, bound, flags):
                     return (None, nd)
             elif al_truthy(xaf_t15_record_head_p(hn)):
                 return xaf_t15_xform_record_type(nd, items, bound, flags, src)
+            elif ((not (hn is None)) and al_truthy(xaf_t21_vecn_head_p(hn))):
+                return xaf_t21_xform_vecn_type(nd, items, bound, flags, src)
             elif ((al_equal(hn, "fn") or al_equal(hn, "function")) and pairp(tail(items))):
                 return xaf_xform_fn_type(nd, items, bound, flags)
             elif al_equal(hn, "quote"):
@@ -3107,6 +3128,12 @@ def xaf_type_has_wrap_p(nd, tmap):
                 return True
             elif al_truthy(xaf_t15_record_head_p(hn)):
                 return True
+            elif ((not (hn is None)) and al_truthy(xaf_t21_vecn_head_p(hn))):
+                return (
+                    (xaf_type_has_wrap_p(xaf_item_node(head(tail(items))), tmap) if pairp(tail(items)) else None)
+                    if al_truthy(xaf_t21_poly_vec_head_p(hn))
+                    else None
+                )
             else:
                 return xaf_any_p(tail(items), (lambda it: xaf_type_has_wrap_p(xaf_item_node(it), tmap)))
 

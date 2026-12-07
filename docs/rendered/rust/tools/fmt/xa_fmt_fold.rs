@@ -504,67 +504,86 @@ pub fn xaf_is_core_sym_p(s: Val) -> Val {
                                     xaf_is_core_fn_p(s),
                                     || al_or(
                                         xaf_pure_op_p(s),
-                                        || (
-                                            (s == "f64/") ||
-                                            (
-                                                (s == "bytes-concat") ||
-                                                (
-                                                    (s == "bytes-find-byte") ||
-                                                    (
-                                                        (s == "string-find") ||
-                                                        (
-                                                            (s == "char-code-at") ||
-                                                            (
-                                                                (s == "read-file") ||
-                                                                (
-                                                                    (s == "write-file") ||
-                                                                    (
-                                                                        (s == "map-keys") ||
-                                                                        (
-                                                                            (s == "map-len") ||
-                                                                            (
-                                                                                (s == "map-get") ||
-                                                                                (
-                                                                                    (s == "map-has") ||
-                                                                                    (
-                                                                                        (s == "map-put") ||
-                                                                                        (
-                                                                                            (s == "map-del") ||
-                                                                                            (
-                                                                                                (s == "make-map") ||
-                                                                                                (
-                                                                                                    (s == "vec-len") ||
-                                                                                                    (
-                                                                                                        (s == "vec-ref") ||
-                                                                                                        (
-                                                                                                            (s == "pvecp") ||
-                                                                                                            (
-                                                                                                                (s == "pvec-empty") ||
+                                        || if (s == "f64/") {
+                                            true
+                                        } else {
+                                            if (s == "bytes-concat") {
+                                                true
+                                            } else {
+                                                if (s == "bytes-find-byte") {
+                                                    true
+                                                } else {
+                                                    if (s == "string-find") {
+                                                        true
+                                                    } else {
+                                                        if (s == "char-code-at") {
+                                                            true
+                                                        } else {
+                                                            if (s == "read-file") {
+                                                                true
+                                                            } else {
+                                                                if (s == "write-file") {
+                                                                    true
+                                                                } else {
+                                                                    if (s == "map-keys") {
+                                                                        true
+                                                                    } else {
+                                                                        if (s == "map-len") {
+                                                                            true
+                                                                        } else {
+                                                                            if (s == "map-get") {
+                                                                                true
+                                                                            } else {
+                                                                                if (s == "map-has") {
+                                                                                    true
+                                                                                } else {
+                                                                                    if (s == "map-put") {
+                                                                                        true
+                                                                                    } else {
+                                                                                        if (s == "map-del") {
+                                                                                            true
+                                                                                        } else {
+                                                                                            if (s == "make-map") {
+                                                                                                true
+                                                                                            } else {
+                                                                                                if (s == "vec-len") {
+                                                                                                    true
+                                                                                                } else {
+                                                                                                    if (s == "vec-ref") {
+                                                                                                        true
+                                                                                                    } else {
+                                                                                                        al_or(
+                                                                                                            xaf_t21_vec_builtin_p(s),
+                                                                                                            || (
+                                                                                                                (s == "pvecp") ||
                                                                                                                 (
-                                                                                                                    (s == "pvec-len") ||
+                                                                                                                    (s == "pvec-empty") ||
                                                                                                                     (
-                                                                                                                        (s == "pvec-ref") ||
+                                                                                                                        (s == "pvec-len") ||
                                                                                                                         (
-                                                                                                                            (s == "pvec-set") ||
+                                                                                                                            (s == "pvec-ref") ||
                                                                                                                             (
-                                                                                                                                (s == "pvec-push") ||
+                                                                                                                                (s == "pvec-set") ||
                                                                                                                                 (
-                                                                                                                                    (s == "i64") ||
+                                                                                                                                    (s == "pvec-push") ||
                                                                                                                                     (
-                                                                                                                                        (s == "f64") ||
+                                                                                                                                        (s == "i64") ||
                                                                                                                                         (
-                                                                                                                                            (s == "num") ||
+                                                                                                                                            (s == "f64") ||
                                                                                                                                             (
-                                                                                                                                                (s == "number") ||
+                                                                                                                                                (s == "num") ||
                                                                                                                                                 (
-                                                                                                                                                    (s == "bool") ||
+                                                                                                                                                    (s == "number") ||
                                                                                                                                                     (
-                                                                                                                                                        (s == "any") ||
+                                                                                                                                                        (s == "bool") ||
                                                                                                                                                         (
-                                                                                                                                                            (s == "pvec") ||
+                                                                                                                                                            (s == "any") ||
                                                                                                                                                             (
-                                                                                                                                                                (s == "f64-vec") ||
-                                                                                                                                                                ((s == "i64-vec") || ((s == "f32-vec") || ((s == "i32-vec") || (s == "u8-vec"))))
+                                                                                                                                                                (s == "pvec") ||
+                                                                                                                                                                (
+                                                                                                                                                                    (s == "f64-vec") ||
+                                                                                                                                                                    ((s == "i64-vec") || ((s == "f32-vec") || ((s == "i32-vec") || (s == "u8-vec"))))
+                                                                                                                                                                )
                                                                                                                                                             )
                                                                                                                                                         )
                                                                                                                                                     )
@@ -579,22 +598,22 @@ pub fn xaf_is_core_sym_p(s: Val) -> Val {
                                                                                                                 )
                                                                                                             )
                                                                                                         )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
+                                                                                                    }
+                                                                                                }
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     )
                                 )
                             )
@@ -3348,6 +3367,8 @@ fn xaf_xform_type_node(nd: Val, bound: Val, flags: Val) -> Val {
                 }
             } else if al_truthy(&(xaf_t15_record_head_p(hn))) {
                 xaf_t15_xform_record_type(nd, items, bound, flags, src)
+            } else if ((!hn.is_none()) && al_truthy(&(xaf_t21_vecn_head_p(hn)))) {
+                xaf_t21_xform_vecn_type(nd, items, bound, flags, src)
             } else if (((hn == "fn") || (hn == "function")) && pairp(tail(items))) {
                 xaf_xform_fn_type(nd, items, bound, flags)
             } else if (hn == "quote") {
@@ -3461,6 +3482,16 @@ fn xaf_type_has_wrap_p(nd: Val, tmap: Val) -> Val {
                 true
             } else if al_truthy(&(xaf_t15_record_head_p(hn))) {
                 true
+            } else if ((!hn.is_none()) && al_truthy(&(xaf_t21_vecn_head_p(hn)))) {
+                if al_truthy(&(xaf_t21_poly_vec_head_p(hn))) {
+                    if pairp(tail(items)) {
+                        xaf_type_has_wrap_p(xaf_item_node(head(tail(items))), tmap)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             } else {
                 xaf_any_p(
                     tail(items),

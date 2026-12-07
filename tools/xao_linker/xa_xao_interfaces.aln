@@ -1408,11 +1408,14 @@
     ((fx> n 100000) nil)
     ((not (pairp (car stk))) (xal-xif-records-ok-p (cdr stk) (fx+ n 1)))
     ((xal-xif-rec-head-p (car (car stk)))
-     (and (xal-xif-rec-items-ok-p (cdr (car stk)) nil)
+     (and (xal-xif-rec-items-ok-p (cdr (car stk)) nil) (xal-t21-rec-fields-ok-p (cdr (car stk)))
           (xal-xif-records-ok-p (xal-xif-rec-push-types (cdr (car stk)) (cdr stk)) (fx+ n 1))))
     ((xal-t18-dyn-head-p (car (car stk)))
      (and (xal-t18-dyn-type-p (car stk))
           (xal-xif-records-ok-p (xal-t18-dyn-push-types (car stk) (cdr stk)) (fx+ n 1))))
+    ((xal-t21-vec-form-p (car stk))
+     (and (xal-t21-vec-type-ok-p (car stk))
+          (xal-xif-records-ok-p (xal-t21-vec-push-types (car stk) (cdr stk)) (fx+ n 1))))
     (t (xal-xif-records-ok-p (xal-xif-push-elems (car stk) (cdr stk)) (fx+ n 1)))))
 
 ;; Pushes every element of list `xs` (and an improper tail atom) onto the walk stack `rem`.
@@ -1500,9 +1503,10 @@
 ;;; Parses interface text -> (values (vec trigs metas sigs) err). metas: sexp texts, sigs: (vec name ar stub) in order.
 (def xal-xif-parse-loop ((text str) (pos i64) (n i64) (seen-t bool) (trigs xal-StrList) (metas xal-StrList) (sigs xal-VecList))
   (if (fx>= pos n)
-    (if (xal-t18-iface-meta-ok-p metas)
-      (values (vec trigs (reverse metas) (reverse sigs)) nil)
-      (values nil "Malformed interface metadata line"))
+    (cond
+      ((not (xal-t18-iface-meta-ok-p metas)) (values nil "Malformed interface metadata line"))
+      ((not (xal-t21-iface-ok-p metas sigs)) (values nil "cross-unit interface of unit uses Wave-T21 records without the t21 marker"))
+      (t (values (vec trigs (reverse metas) (reverse sigs)) nil)))
     (let* ((e (xal-xif-line-end text pos n))
            (nxt (fx+ e 1)))
       (if (fx= e pos)
@@ -2086,7 +2090,7 @@
 
 ;; Interface context extended with the unit index -> pin items map (slot 5) for object compiles.
 (def xal-xif-with-pins ((ictx vec) (pins xal-IdxStrMap)) -> vec
-  (vec (at ictx 0) (at ictx 1) (at ictx 2) (at ictx 3) (at ictx 4) pins))
+  (vec (at ictx 0) (at ictx 1) (at ictx 2) (at ictx 3) (at ictx 4) pins (vec-get-or ictx 6 nil)))
 
 ;; Pin items of unit `idx` from an interface context ("" when the context carries none).
 (def xal-xif-pin-for ((ictx vec) (idx i64)) -> str
@@ -2602,10 +2606,10 @@
            (sm (xal-xif-index-sigs (at rec 2) i smap msmap)))
       (xal-xif-index-loop (fx+ i 1) n imap tm2 (at sm 0) (at sm 1)))))
 
-;;; Interface context vec: 0:imap 1:trig-map 2:sig-map 3:module-prefix sig-name map 4:stdlib-override set
+;;; Interface context vec: 0:imap 1:trig-map 2:sig-map 3:module-prefix sig-name map 4:stdlib-override set 5:pins 6:t21-status
 (def xal-xif-context ((imap xal-IdxVecMap) (n i64) (ovr xal-StrSet)) -> vec
   (let ((ix (xal-xif-index-loop 0 n imap (map) (map) (map))))
-    (vec imap (at ix 0) (at ix 1) (at ix 2) ovr)))
+    (vec imap (at ix 0) (at ix 1) (at ix 2) ovr nil (xal-t21-status-map imap (map-keys imap) (map)))))
 
 ;; Lowercased user top-level definition names that shadow a stdlib export (`std` = gmap0 keys), so callers in
 ;; other units stop treating them as the read-only builtin borrows (`xif-ustd` items, U4).
@@ -2642,21 +2646,24 @@
     mods
     (xal-xif-add-idxs (cdr idxs) self (if (fx= (car idxs) self) mods (put mods (car idxs) t)))))
 
-;; Record a referenced sibling XIF1 signature name when owned by a different unit.
-(def xal-xif-add-sig ((nm str) (self i64) (smap xal-VecMap) (sigs xal-StrSet)) -> xal-StrSet
-  (let ((rec (get smap nm)))
-    (if (and rec (not (fx= (at rec 0) self))) (put sigs nm t) sigs)))
+;; Record a referenced sibling XIF1 signature name when owned by a different unit, validating its producer first.
+(def xal-xif-add-sig ((nm str) (self i64) (ictx vec) (sigs xal-StrSet)) -> xal-StrSet
+  (let ((rec (get (at ictx 2) nm)))
+    (if (and rec (not (fx= (at rec 0) self)))
+      (let ((_chk (xal-t21-chk-producer-ctx (at rec 0) ictx)))
+        (put sigs nm t))
+      sigs)))
 
 ;; Record all sibling XIF1 signature names exported by an imported module.
-(def xal-xif-add-sig-names ((names xal-StrList) (self i64) (smap xal-VecMap) (sigs xal-StrSet)) -> xal-StrSet
+(def xal-xif-add-sig-names ((names xal-StrList) (self i64) (ictx vec) (sigs xal-StrSet)) -> xal-StrSet
   (if (null names)
     sigs
-    (xal-xif-add-sig-names (cdr names) self smap (xal-xif-add-sig (car names) self smap sigs))))
+    (xal-xif-add-sig-names (cdr names) self ictx (xal-xif-add-sig (car names) self ictx sigs))))
 
-;; Look up unit indices triggered by `tok` (also matching the base type name when `tok` carries a `!` uniqueness prefix).
+;; Look up unit indices triggered by `tok` (also matching the base type name when `tok` carries a `!` or `&` prefix).
 (def xal-xif-trig-idxs ((tok str) (tmap (map str xal-IntList))) -> xal-IntList
   (let ((hit (map-get-or tmap tok nil)))
-    (if (and (null hit) (fx> (len tok) 1) (fx= (at tok 0) 33))
+    (if (and (null hit) (fx> (len tok) 1) (or (fx= (at tok 0) 33) (fx= (at tok 0) 38)))
       (map-get-or tmap (sub tok 1 (len tok)) nil)
       hit)))
 
@@ -2668,7 +2675,7 @@
       (xal-xif-scan-cands
         cbin np n self ictx
         (xal-xif-add-idxs (xal-xif-trig-idxs tok (at ictx 1)) self mods)
-        (xal-xif-add-sig tok self (at ictx 2) sigs)))))
+        (xal-xif-add-sig tok self ictx sigs)))))
 
 ;; Scan locally-defined symbol tokens against the XIF1 trigger map only so sibling type/struct/data metas stay visible.
 (def xal-xif-scan-meta-trigs ((pbin str) (pos i64) (n i64) (self i64) (tmap (map str xal-IntList)) (mods xal-IdxSet)) -> xal-IdxSet
@@ -2685,13 +2692,14 @@
       (xal-xif-scan-imports
         ibin np n self ictx
         (xal-xif-add-idxs (map-get-or (at ictx 1) (cat "mod:" m) nil) self mods)
-        (xal-xif-add-sig-names (map-get-or (at ictx 3) m nil) self (at ictx 2) sigs)))))
+        (xal-xif-add-sig-names (map-get-or (at ictx 3) m nil) self ictx sigs)))))
 
-;; Format all referenced sibling units' metadata S-expressions into (xif-meta ...) entries.
+;; Format all referenced sibling units' metadata S-expressions into (xif-meta ...) entries, validating each producer first.
 (def xal-xif-meta-items ((idxs xal-IntList) (imap xal-IdxVecMap) (acc xal-StrList)) -> xal-StrList
   (if (null idxs)
     acc
-    (xal-xif-meta-items (cdr idxs) imap (xal-xif-meta-items-one (at (get imap (car idxs)) 1) acc))))
+    (let ((_chk (xal-t21-chk-producer (car idxs) imap)))
+      (xal-xif-meta-items (cdr idxs) imap (xal-xif-meta-items-one (at (get imap (car idxs)) 1) acc)))))
 
 ;; Wrap each public raw metadata S-expression from one sibling unit in an '(xif-meta ...)' form, skipping linker-only private __xa_data_base
 ;; reservations and the Wave-T14 __xa_tgen_retry marker.
@@ -2900,35 +2908,22 @@
 (def xal-xif-union-keys ((xs xal-StrList) (set xal-StrSet)) -> xal-StrSet
   (if (null xs) set (xal-xif-union-keys (cdr xs) (put set (car xs) t))))
 
-;; Only the `(xif-meta ...)` items module `self`'s compile receives (or "" when none), the input of interface phase 2.
+;; Only the `(xif-meta ...)` items module `self`'s compile receives grouped by producer (or "" when none), the input of interface phase 2.
 (def xal-xif-meta-text-for ((self i64) (cbin str) (pbin str) (ibin str) (ictx vec)) -> str
-  (let* ((mods (at (xal-xif-mods-for self cbin pbin ibin ictx) 0))
-         (m-items (if (fx= (xal-list-len (map-keys mods)) 0)
-                    nil
-                    (xal-xif-meta-items (xal-xif-sort-fx (map-keys mods)) (at ictx 0) nil))))
-    (if (null m-items)
-      ""
-      (bytes-concat (cons "(" (append (reverse m-items) (list ")\n")))))))
+  (xal-t21-meta-text-for (at (xal-xif-mods-for self cbin pbin ibin ictx) 0) ictx))
 
 ;;; Interface item text for module `self` (or "" when it references no sibling interface names)
 (def xal-xif-text-for ((self i64) (cbin str) (pbin str) (ibin str) (ictx vec)) -> str
   (xal-xif-text-of (xal-xif-mods-for self cbin pbin ibin ictx) cbin ictx))
 
-;; Interface item text from an already computed `xal-xif-mods-for` result, so a caller that also needs its
-;; impl-helper names pays for the closure once.
+;; Interface item text grouped by producer with `(xif-unit ...)` boundaries, from an already computed `xal-xif-mods-for` result.
 (def xal-xif-text-of ((ms vec) (cbin str) (ictx vec)) -> str
   (let* ((mods (at ms 0))
          (snames (at ms 1))
          (ustd (xal-xif-ustd-scan cbin 0 (len cbin) (at ictx 4) (map))))
     (if (and (fx= (xal-list-len (map-keys mods)) 0) (null snames) (fx= (xal-list-len (map-keys ustd)) 0))
       ""
-      (let* ((midx (xal-xif-sort-fx (map-keys mods)))
-             (m-items (xal-xif-meta-items midx (at ictx 0) nil))
-             (s-items (xal-xif-sig-items snames (at ictx 2) nil))
-             (u-items (xal-xif-ustd-items (xal-sort-str-list (map-keys ustd)) nil)))
-        (if (and (null m-items) (null s-items) (null u-items))
-          ""
-          (bytes-concat (cons "(" (append (reverse m-items) (append (reverse s-items) (append (reverse u-items) (list ")\n")))))))))))
+      (xal-t21-text-of mods snames (xal-xif-ustd-items (xal-sort-str-list (map-keys ustd)) nil) ictx))))
 
 ;; Drop extern entries shadowed by a unit's own XIF1-declared generated or typed definitions.
 (def (xal-xif-drop-self v) ((exts (list (pair str v))) (self-names xal-StrSet) (acc (list (pair str v)))) -> (list (pair str v))

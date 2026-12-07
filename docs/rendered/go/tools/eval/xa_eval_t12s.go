@@ -909,6 +909,8 @@ func xaeT12sPackedSty(hn any, args any, env any, cx any) any {
 		l := alHead(args)
 		if (numberp(l) && (!f64p(l)) && (l >= 0) && (l <= 1048576)) {
 			return []any{alSym("vn"), mk, nil, l}
+		} else if alTruthy(xaeT21MaybeLenExprP(l)) {
+			return nil
 		} else {
 			return []any{alSym("bare"), mk, mk}
 		}
@@ -1655,9 +1657,9 @@ func xaeT12sVecnParse(typ any) any {
 	}
 }
 
-// True for an integer literal or a plausible length parameter name in a vector length slot.
+// True for an integer literal, a plausible length parameter name, or a compound length form.
 func xaeT12sLenArgP(x any) bool {
-	return ((numberp(x) && (!f64p(x))) || alTruthy(xaeT12LenSymP(x)))
+	return (pairp(x) || (numberp(x) && (!f64p(x))) || alTruthy(xaeT12LenSymP(x)))
 }
 
 // Pushes a list of type arguments onto the role-scan worklist, all in value-type position.
@@ -1690,7 +1692,8 @@ func xaeT12sRolesPush(typ any, rem any) any {
 	pr := xaeT12sVecnParse(typ)
 	hn := xaeT12sHd(typ)
 	if (!(pr == nil)) {
-		rem1 := alCons(alCons(alAt(pr, 2), true), rem)
+		l := alAt(pr, 2)
+		rem1 := func() any { if pairp(l) { return xaeT21RolesPushLen(l, rem) }; return alCons(alCons(l, true), rem) }()
 		if (alAt(pr, 1) == nil) {
 			return rem1
 		} else {

@@ -1,0 +1,88 @@
+;;; Pillar C checks that cannot be expressed by a value-only regression fixture.
+
+;; Isolates a named AIR function so a worker cannot satisfy an assertion about its wrapper.
+(def xat-t21c-air-func ((air str) (name str)) -> str
+  (let ((at0 (string-find air (cat "\n  (func " (cat name " ")) 0)))
+    (if (< at0 0) ""
+      (let ((end (string-find air "\n  (func " (+ at0 1))))
+        (sub air at0 (if (< end 0) (len air) end))))))
+
+;; Checks that typed guard rewrapping took place and the specific wrapper still has the relation.
+(def xat-t21c-guard-shape ((air str) (dual bool)) -> bool
+  (let* ((name (if dual "dual-tail" "cw-tail"))
+         (fn (xat-t21c-air-func air name))
+         (anchor (string-find fn "(sym rt_b_len)" 0))
+         (sum (if (< anchor 0) -1 (string-find fn "(h.add " anchor)))
+         (test (if (< sum 0) -1 (string-find fn "(h.ge " sum)))
+         (worker "__air_lam_dual-tail_f64")
+         (target (if dual (cat "(tailcall (sym " (cat worker ")")) "(sym rt_b_print)")))
+    (and (>= test 0) (>= (string-find fn target test) 0)
+      (if dual
+        (not (equal (xat-t21c-air-func air worker) ""))
+        (< (string-find fn "__struct_t21guardbox" 0) 0)))))
+
+;; Inspects the live -O2 AIR of one guard fixture before relying on its runtime result.
+(def xat-t21c-guard-case (cfg dual) !exec
+  (let* ((stem (if dual "dual" "cw_rewrap"))
+         (src (cat (get cfg "regress-dir") (cat "/t21c_ret_only_guard_" (cat stem "_trap.aln"))))
+         (argv (list (get cfg "cli") "--compiler" (get cfg "compiler") "-O2" "--emit-air" "--file" src))
+         (ex (sys-exec argv "")))
+    (cond
+      ((not (equal (nth 0 ex) 0)) (cat src (cat ": failed to emit AIR: " (nth 2 ex))))
+      ((not (xat-t21c-guard-shape (nth 1 ex) dual)) (cat src ": missing rewrap or its return-only guard"))
+      (t nil))))
+
+;; Both paths must retain the return-only entry precondition after closed-world rewriting.
+(def xat-t21c-ret-guards (cfg) !exec
+  (or (xat-t21c-guard-case cfg nil) (xat-t21c-guard-case cfg t)))
+
+;; Identifies the vector length slots whose compound syntax Stage-0 may only skip in declarations.
+(def xat-t21c-compound-type-p (ty)
+  (if (or (not (pairp ty)) (not (symbolp (car ty)))) nil
+    (let* ((raw (string-downcase (str (car ty))))
+           (nm (if (and (> (len raw) 1) (or (= (at raw 0) 33) (= (at raw 0) 38))) (sub raw 1 (len raw)) raw))
+           (n (xat-list-len ty)))
+      (or (and (equal nm "vec") (= n 3) (pairp (nth 2 ty)))
+          (and (= n 2) (pairp (nth 1 ty))
+            (or (equal nm "i64-vec") (equal nm "f64-vec") (equal nm "f32-vec")
+                (equal nm "i32-vec") (equal nm "u8-vec")))))))
+
+;; Scans type trees separately from value expressions, including nested type arguments.
+(def xat-t21c-type-tree (stk)
+  (cond
+    ((null stk) nil)
+    ((xat-t21c-compound-type-p (car stk)) (format-sexp (car stk)))
+    ((pairp (car stk)) (xat-t21c-type-tree (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk)))))
+    (t (xat-t21c-type-tree (cdr stk)))))
+
+;; Extracts a definition's type slots without scanning its body in type mode.
+(def xat-t21c-def-types (params tail)
+  (let ((p (xat-t21c-type-tree (list params))))
+    (cond
+      (p p)
+      ((and (pairp tail) (eq (car tail) '->) (pairp (cdr tail)))
+       (xat-t21c-type-tree (list (nth 1 tail))))
+      (t nil))))
+
+;; Finds the first feature Stage-0 cannot run, ignoring quoted data and compiler-internal strings.
+(def xat-t21c-source-guard (stk)
+  (if (null stk) nil
+    (let* ((x (car stk)) (rest (cdr stk)) (hd (if (pairp x) (car x) nil)))
+      (cond
+        ((not (pairp x)) (xat-t21c-source-guard rest))
+        ((eq hd 'quote) (xat-t21c-source-guard rest))
+        ((or (eq hd 'vec-append) (eq hd 'vec-push) (eq hd 'vec-sub)
+             (eq hd 'vec-take) (eq hd 'vec-drop) (eq hd 'vec-tail)) (str hd))
+        ((and (or (eq hd 'def) (eq hd 'def-) (eq hd 'defun) (eq hd 'defun-local))
+              (pairp (cdr x)) (pairp (cdr (cdr x))))
+         (let* ((tail (cdr (cdr (cdr x)))) (bad (xat-t21c-def-types (nth 2 x) tail)))
+           (if bad bad (xat-t21c-source-guard (cons tail rest)))))
+        (t (xat-t21c-source-guard (cons hd (cons (cdr x) rest))))))))
+
+;; Checks both rejection paths before using the Stage-0 source guard on the compiler corpus.
+(def xat-phase0-t21-selfcheck (forms)
+  (cond
+    ((not (equal (xat-t21c-source-guard '((def x () (vec-tail v)))) "vec-tail")) "call guard did not reject")
+    ((null (xat-t21c-source-guard '((def x ((v (vec i64 (+ 1 n)))) v)))) "annotation guard did not reject")
+    ((xat-t21c-source-guard '((def x () '(vec-tail v)))) "guard rejected quoted data")
+    (t (xat-t21c-source-guard forms))))

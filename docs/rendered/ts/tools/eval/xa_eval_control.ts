@@ -858,7 +858,7 @@ function xaeApplyCloD(desc: unknown, argVals: unknown, genv: unknown, d: bigint)
     const ens = al_at(desc, 7n);
     const decs = al_at(desc, 8n);
     const ptypes = al_at(desc, 9n);
-    const rt = xaeT12RtLenvar(al_at(desc, 10n), ptypes, argVals);
+    const rawRt = al_at(desc, 10n);
     const useGenv0 = (
       al_truthy(sameEnv)
         ? genv
@@ -885,14 +885,19 @@ function xaeApplyCloD(desc: unknown, argVals: unknown, genv: unknown, d: bigint)
     const hasRt = al_bool((!((flags & 4n) === 0n)));
     const effArgs = (((flags & 16n) === 0n) ? argVals : xaePackRestArgs(argVals, al_at(desc, 12n), cname));
     const callLenv = xaeBindParamsFast(params, effArgs, clenv, cname);
-    if ((!((flags & 2n) === 0n))) {
-      if (((flags & 8n) === 0n)) {
-        xaeT12CheckLenvars(ptypes, effArgs, cname);
-        xaeCheckPtypes(ptypes, effArgs, xaeGenvStructs(useGenv), cname);
-      } else {
-        xaeCheckLamPtypes(params, ptypes, effArgs, xaeGenvStructs(useGenv));
-      }
-    }
+    const _ptchk = (
+      (!((flags & 2n) === 0n))
+        ? (
+          ((flags & 8n) === 0n)
+            ? (() => {
+              xaeCheckPtypes(ptypes, effArgs, xaeGenvStructs(useGenv), cname);
+              return xaeT21CheckEntryGuards(ptypes, rawRt, effArgs, cname);
+            })()
+            : xaeCheckLamPtypes(params, ptypes, effArgs, xaeGenvStructs(useGenv))
+        )
+        : null
+    );
+    const rt = ((al_truthy(hasRt) && ((flags & 8n) === 0n)) ? xaeT21RtLenvar(rawRt, ptypes, effArgs) : rawRt);
     if ((((chkCtr === null) || ((flags & 1n) === 0n)) && al_truthy(sameEnv))) {
       if (al_truthy(hasRt)) {
         return xaeEvalSeqRtD(body, callLenv, useGenv, rt, cname, d);
@@ -2294,7 +2299,12 @@ export function xaeVecLenMax(): bigint {
  * error), and a range error for an out-of-bounds integer.
  */
 export function xaeVecLenIndexP(x: unknown, disp: string): boolean {
-  if (al_truthy(xaeT12LenSymP(x))) {
+  if (al_truthy(xaeT21F64LitP(x))) {
+    return null;
+  } else if (pairp(x)) {
+    xaeT21ParseData(x, null);
+    return true;
+  } else if (al_truthy(xaeT12LenSymP(x))) {
     return true;
   } else if (((!numberp(x)) || f64p(x))) {
     return null;
@@ -2309,7 +2319,10 @@ export function xaeVecLenIndexP(x: unknown, disp: string): boolean {
 export function xaeVecLenOkP(x: unknown): boolean {
   return al_or(
     xaeT12LenSymP(x),
-    () => (numberp(x) && (al_bool((!f64p(x))) && (al_bool((x >= 0n)) && al_bool((x <= xaeVecLenMax())))))
+    () => al_or(
+      xaeT21LenShapeP(x),
+      () => (numberp(x) && (al_bool((!f64p(x))) && (al_bool((x >= 0n)) && al_bool((x <= xaeVecLenMax())))))
+    )
   );
 }
 

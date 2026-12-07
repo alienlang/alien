@@ -1,7 +1,5 @@
-// [Alien pure view (rust) | 167 fns, 0 structs | 28 effectful]
+// [Alien pure view (rust) | 180 fns, 0 structs | 28 effectful]
 // effects: sys-exec=2, xa-jit-call=1, io=5
-fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
-fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -845,9 +843,8 @@ pub fn xa_xif_params_typed_p(ps: Val) -> Val {
     }
 }
 
-/// True for the head of a Wave-T9B length-indexed typed vector type (`(f64-vec N)` .. `(u8-vec N)`), including
-/// its `!`-unique spelling. The plain `(vec T N)` form is headed by `vec`, which every caller already treats as
-/// a parameterized container.
+/// True for the head of a Wave-T9B/T21 length-indexed packed vector type (`(f64-vec N)` .. `(u8-vec N)`), including
+/// its `!`-unique and `&`-borrowed spellings. The plain `(vec T N)` form is headed by `vec`.
 pub fn xa_xif_lenvec_head_p(hs: Val) -> Val {
     (
         (hs == "f64-vec") ||
@@ -861,7 +858,22 @@ pub fn xa_xif_lenvec_head_p(hs: Val) -> Val {
                         (hs == "u8-vec") ||
                         (
                             (hs == "!f64-vec") ||
-                            ((hs == "!i64-vec") || ((hs == "!f32-vec") || ((hs == "!i32-vec") || (hs == "!u8-vec"))))
+                            (
+                                (hs == "!i64-vec") ||
+                                (
+                                    (hs == "!f32-vec") ||
+                                    (
+                                        (hs == "!i32-vec") ||
+                                        (
+                                            (hs == "!u8-vec") ||
+                                            (
+                                                (hs == "&f64-vec") ||
+                                                ((hs == "&i64-vec") || ((hs == "&f32-vec") || ((hs == "&i32-vec") || (hs == "&u8-vec"))))
+                                            )
+                                        )
+                                    )
+                                )
+                            )
                         )
                     )
                 )
@@ -870,10 +882,66 @@ pub fn xa_xif_lenvec_head_p(hs: Val) -> Val {
     )
 }
 
-/// True for a fixed length index inside a type application: a non-negative integer literal, never a refinement
-/// predicate, so `-> (f64-vec 16)` and `-> (vec i64 4)` survive an XIF1 round trip with their length intact.
+/// True for a fixed literal or compound linear length index inside a type application, never a refinement predicate,
+/// so `-> (f64-vec 16)` and `-> (f64-vec (+ N 1))` survive an XIF1 round trip with their length intact.
 pub fn xa_xif_len_index_p(x: Val) -> Val {
-    (numberp(x) && (f64p(x).is_none() && (x >= 0)))
+    if (numberp(x) && f64p(x).is_none() && (x >= 0)) {
+        true
+    } else {
+        if pairp(x) {
+            if al_truthy(&(xa_proper_list_p(x))) {
+                if symbolp(head(x)) {
+                    if (!head(x).is_none()) {
+                        {
+                            let op = head(x).to_string();
+                            (((op == "+") || ((op == "-") || (op == "*"))) && (pairp(tail(x)) && pairp(tail(tail(x)))))
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// True when a 2-element return annotation is a packed length-indexed vector `(f64-vec len)` rather than a refinement.
+pub fn xa_xif_lenvec_ret_p(rawret: Val) -> Val {
+    if pairp(rawret) {
+        if al_truthy(&(xa_proper_list_p(rawret))) {
+            if pairp(tail(rawret)) {
+                if tail(tail(rawret)).is_none() {
+                    if symbolp(head(rawret)) {
+                        if (!head(rawret).is_none()) {
+                            if al_truthy(&(xa_xif_lenvec_head_p(string_downcase(head(rawret).to_string())))) {
+                                (if (!(pairp(nth(1, rawret)))) { true } else { xa_xif_len_index_p(nth(1, rawret)) })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// Syntactically strip a `(Type (pred ...))` return refinement without validating unknown sibling type names.
@@ -881,16 +949,16 @@ pub fn xa_xif_len_index_p(x: Val) -> Val {
 /// round trip; `(pid M)` needs no entry because its module argument is a bare symbol, and adding one would stop
 /// a genuine `(pid (not (null result)))` refinement from being stripped. A nested union argument
 /// (`(list (or i64 str))`, `(pid (or i64 str))`) is a type too: `or` heads both a union and a refinement
-/// predicate, and only the predicate mentions `result`. A length-indexed `(f64-vec 16)` .. `(u8-vec 16)` is a
-/// type as well: its argument is a fixed-length integer literal, so it is never read as a refinement, while a
-/// genuine refinement on such a return (`((f64-vec 16) (pred result))`) still strips to `(f64-vec 16)`.
+/// predicate, and only the predicate mentions `result`. A length-indexed `(f64-vec 16)` or `(f64-vec (+ N 1))` is a
+/// type as well: its argument is a length index, so it is never read as a refinement, while a genuine refinement on
+/// such a return (`((f64-vec (+ N 1)) (pred result))`) still strips to `(f64-vec (+ N 1))`.
 pub fn xa_xif_strip_ret_ref(rawret: Val, fntpset: Val) -> Val {
     if (pairp(rawret) &&
         al_truthy(&(xa_proper_list_p(rawret))) &&
         pairp(tail(rawret)) &&
         tail(tail(rawret)).is_none() &&
         pairp(nth(1, rawret)) &&
-        (xa_xif_len_index_p(nth(1, rawret))).is_none()) {
+        xa_xif_lenvec_ret_p(rawret).is_none()) {
         let t0 = head(rawret);
         let p0 = nth(1, rawret);
         let res_is_tp = ((!fntpset.is_none()) && (!(xa_sb_has_p("result", fntpset)).is_none()));
@@ -1085,14 +1153,214 @@ pub fn xa_xif_body_mv_count(body: Val) -> Val {
     }
 }
 
-/// Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, variadic, or generated function definition as an `S <name> <arity> <stub>` XIF1 line
-/// without validating types against incomplete single-file `stypes` (full validation runs during compilation with all sibling metas).
-/// A `&rest` definition always gets a line, typed or not: its `&rest` marker is the only record a sibling unit
-/// has that the call `(g 10 20)` has to pack its extra arguments into the one rest slot of the compiled arity.
-/// A Wave-T9C constrained header `(f (a Ord) !e)` is published with its constraints stripped (`(f a !e)`): the
-/// stub carries the parameter and return types a caller needs, while the trait obligations are checked where the
-/// generic is defined, and the interface stays the plain symbol-tail header the linker validates.
-pub fn xa_xif_sig_line(f: Val, stypes: Val, isgen: Val) -> Val {
+/// Canonicalizes one compound linear length AST via `xa-vlin-parse` and `xa-vlin-fmt-user` into grammar-valid user AST.
+pub fn xa_xif_canon_vlin_slot(expr: Val) -> Val {
+    let slot = xa_vlin_parse(expr);
+    let txt = xa_vlin_fmt_user(slot);
+    let fs = xa_std_parse_lisp(txt);
+    if pairp(fs) {
+        head(fs)
+    } else {
+        expr
+    }
+}
+
+/// Canonicalizes compound linear lengths across a list of raw type expressions, keeping non-tail recursion mutual.
+pub fn xa_xif_canon_vlin_list(xs: Val, acc: Val) -> Val {
+    if pairp(xs).is_none() {
+        reverse(acc)
+    } else {
+        xa_xif_canon_vlin_list(tail(xs), cons(xa_xif_canon_vlin_raw1(head(xs)), acc))
+    }
+}
+
+/// Canonicalizes compound linear lengths in structural record items, rejecting direct compound field lengths with C9.
+pub fn xa_xif_canon_vlin_rec(items: Val, acc: Val) -> Val {
+    if pairp(items).is_none() {
+        reverse(acc)
+    } else if (symbolp(head(items)) &&
+        (!head(items).is_none()) &&
+        (string_downcase(head(items).to_string()) == "&open")) {
+        xa_append_fast(reverse(acc), items)
+    } else {
+        let it = head(items);
+        if (if pairp(it) {
+            (if al_truthy(&(xa_proper_list_p(it))) { pairp(tail(it)) } else { None })
+        } else {
+            None
+        }).is_none() {
+            xa_xif_canon_vlin_rec(tail(items), cons(it, acc))
+        } else if pairp(tail(tail(it))) {
+            let fty = nth(2, it);
+            let bad = xa_xao_t21_direct_vlin_len(fty);
+            if (!bad.is_none()) {
+                panic!("{}", concat("Type error: record field length ", concat(xa_std_format_sexp(bad), " must be a length variable or a literal")));
+            } else {
+                xa_xif_canon_vlin_rec(tail(items), cons(vec![nth(0, it), nth(1, it), xa_xif_canon_vlin_raw1(fty)], acc))
+            }
+        } else {
+            let fty = nth(1, it);
+            let bad = xa_xao_t21_direct_vlin_len(fty);
+            if (!bad.is_none()) {
+                panic!("{}", concat("Type error: record field length ", concat(xa_std_format_sexp(bad), " must be a length variable or a literal")));
+            } else {
+                xa_xif_canon_vlin_rec(tail(items), cons(vec![nth(0, it), xa_xif_canon_vlin_raw1(fty)], acc))
+            }
+        }
+    }
+}
+
+/// Canonicalizes compound linear lengths inside associated-type RHS items of a `(dyn (Trait ...))` spec.
+pub fn xa_xif_canon_vlin_dyn(items: Val, acc: Val) -> Val {
+    if pairp(items).is_none() {
+        reverse(acc)
+    } else if (pairp(head(items)) &&
+        al_truthy(&(xa_proper_list_p(head(items)))) &&
+        (xa_list_len(head(items)) == 3) &&
+        symbolp(head(head(items))) &&
+        (head(head(items)).to_string() == "=")) {
+        xa_xif_canon_vlin_dyn(tail(items), cons(
+            vec![nth(0, head(items)), nth(1, head(items)), xa_xif_canon_vlin_raw1(nth(2, head(items)))],
+            acc
+        ))
+    } else {
+        xa_xif_canon_vlin_dyn(tail(items), cons(head(items), acc))
+    }
+}
+
+/// Canonicalizes compound linear lengths inside a raw type expression into user-facing grammar-valid AST.
+pub fn xa_xif_canon_vlin_raw(ty: Val) -> Val {
+    if (if pairp(ty) {
+        if al_truthy(&(xa_proper_list_p(ty))) {
+            (symbolp(head(ty)) && (!head(ty).is_none()))
+        } else {
+            None
+        }
+    } else {
+        None
+    }).is_none() {
+        ty
+    } else {
+        let hs = string_downcase(head(ty).to_string());
+        if (hs == "quote") {
+            ty
+        } else if (al_truthy(&(xa_xao_t21_vec_head_p(hs))) && (xa_list_len(ty) == 3)) {
+            let et = xa_xif_canon_vlin_raw1(nth(1, ty));
+            let l0 = nth(2, ty);
+            vec![head(ty), et, (if pairp(l0) { xa_xif_canon_vlin_slot(l0) } else { l0 })]
+        } else if (al_truthy(&(xa_xao_t21_lenvec_head_p(hs))) && (xa_list_len(ty) == 2)) {
+            let l0 = nth(1, ty);
+            vec![head(ty), (if pairp(l0) { xa_xif_canon_vlin_slot(l0) } else { l0 })]
+        } else if al_truthy(&(xa_xao_t21_rec_head_p(hs))) {
+            cons(head(ty), xa_xif_canon_vlin_rec(tail(ty), None))
+        } else if ((hs == "fn") && pairp(tail(ty)) && pairp(tail(tail(ty)))) {
+            let ps = if al_truthy(&(xa_proper_list_p(nth(1, ty)))) {
+                xa_xif_canon_vlin_list(nth(1, ty), None)
+            } else {
+                nth(1, ty)
+            };
+            let rt = xa_xif_canon_vlin_raw1(nth(2, ty));
+            cons(head(ty), cons(ps, cons(rt, tail(tail(tail(ty))))))
+        } else if ((hs == "dyn") && pairp(tail(ty)) && pairp(nth(1, ty))) {
+            vec![head(ty), cons(head(nth(1, ty)), xa_xif_canon_vlin_dyn(tail(nth(1, ty)), None))]
+        } else {
+            cons(head(ty), xa_xif_canon_vlin_list(tail(ty), None))
+        }
+    }
+}
+
+/// Mutual-recursion indirection for `xa-xif-canon-vlin-raw` to preserve Stage-0 zero direct non-tail recursion.
+pub fn xa_xif_canon_vlin_raw1(ty: Val) -> Val {
+    xa_xif_canon_vlin_raw(ty)
+}
+
+/// Canonicalizes compound linear lengths in the type annotations of a stub parameter list.
+pub fn xa_xif_canon_vlin_params(ps: Val, acc: Val) -> Val {
+    if pairp(ps).is_none() {
+        reverse(acc)
+    } else if (pairp(head(ps)) && pairp(tail(head(ps))) && (!(stringp(nth(1, head(ps)))))) {
+        xa_xif_canon_vlin_params(tail(ps), cons(cons(head(head(ps)), cons(xa_xif_canon_vlin_raw(nth(1, head(ps))), tail(tail(head(ps))))), acc))
+    } else {
+        xa_xif_canon_vlin_params(tail(ps), cons(head(ps), acc))
+    }
+}
+
+/// Canonicalizes raw variant field types `(vname ft1 ...)` of a `__xa_data_meta` `rawvars` list.
+pub fn xa_xif_canon_vlin_rawvars(rvs: Val, acc: Val) -> Val {
+    if pairp(rvs).is_none() {
+        reverse(acc)
+    } else {
+        let v = head(rvs);
+        xa_xif_canon_vlin_rawvars(tail(rvs), cons(
+            if (pairp(v) && pairp(tail(v))) {
+                cons(head(v), xa_xif_canon_vlin_list(tail(v), None))
+            } else {
+                v
+            },
+            acc
+        ))
+    }
+}
+
+/// Canonicalizes compound linear lengths in published `__xa_type_meta`, `__xa_struct_meta`, and `__xa_data_meta` records.
+pub fn xa_xif_canon_vlin_metas(ms: Val, acc: Val) -> Val {
+    if pairp(ms).is_none() {
+        reverse(acc)
+    } else {
+        let m = head(ms);
+        let mh = (if (pairp(m) && symbolp(head(m))) { string_downcase(head(m).to_string()) } else { "" });
+        let ml = (if pairp(m) { xa_list_len(m) } else { 0 });
+        let nm = (if ((mh == "__xa_type_meta") && (ml >= 5)) { {
+            let b1 = xa_xif_canon_vlin_raw(nth(4, m));
+            if (ml == 6) {
+                let mk = nth(5, m);
+                let mk1 = if (pairp(mk) &&
+                        symbolp(head(mk)) &&
+                        (string_downcase(head(mk).to_string()) == "ctr") &&
+                        pairp(tail(mk))) {
+                    vec![head(mk), xa_xif_canon_vlin_raw(nth(1, mk))]
+                } else {
+                    mk
+                };
+                vec![nth(0, m), nth(1, m), nth(2, m), nth(3, m), b1, mk1]
+            } else {
+                vec![nth(0, m), nth(1, m), nth(2, m), nth(3, m), b1]
+            }
+        } } else { (if ((mh == "__xa_struct_meta") && (ml == 7)) { vec![
+            nth(0, m),
+            nth(1, m),
+            nth(2, m),
+            nth(3, m),
+            nth(4, m),
+            xa_xif_canon_vlin_list(nth(5, m), None),
+            nth(6, m)
+        ] } else { (if ((mh == "__xa_data_meta") && (ml == 7)) { vec![
+            nth(0, m),
+            nth(1, m),
+            nth(2, m),
+            nth(3, m),
+            nth(4, m),
+            nth(5, m),
+            xa_xif_canon_vlin_rawvars(nth(6, m), None)
+        ] } else { m }) }) });
+        xa_xif_canon_vlin_metas(tail(ms), cons(nm, acc))
+    }
+}
+
+/// Checks whether any published metadata record in `ms` carries a Pillar C compound length or `#L:` descriptor.
+pub fn xa_xif_metas_need_t21_p(ms: Val) -> Val {
+    if pairp(ms).is_none() {
+        None
+    } else if al_truthy(&(xa_xao_t21_meta_needs_p(head(ms)))) {
+        true
+    } else {
+        xa_xif_metas_need_t21_p(tail(ms))
+    }
+}
+
+/// Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, variadic, or generated function definition as `(cons S-line stub-ast)`
+/// without validating types against incomplete single-file `stypes`, canonicalizing compound linear lengths into user-facing text.
+pub fn xa_xif_sig_line_pair(f: Val, stypes: Val, isgen: Val) -> Val {
     let hdr = nth(1, f);
     let isgenfn = pairp(hdr);
     let hdn = xa_def_hdr_name(hdr);
@@ -1103,7 +1371,7 @@ pub fn xa_xif_sig_line(f: Val, stypes: Val, isgen: Val) -> Val {
     let sig = xa_split_defun_sig(tail(tail(tail(f))));
     let hasret = head(sig);
     let rawret = if al_truthy(&(hasret)) {
-        xa_rec_sort_raw(xa_xif_strip_ret_ref(nth(1, sig), fntpset))
+        xa_xif_canon_vlin_raw(xa_rec_sort_raw(xa_xif_strip_ret_ref(nth(1, sig), fntpset)))
     } else {
         None
     };
@@ -1115,7 +1383,7 @@ pub fn xa_xif_sig_line(f: Val, stypes: Val, isgen: Val) -> Val {
         al_truthy(&(hasret)) ||
         al_truthy(&(xa_xif_params_typed_p(params))) ||
         (xa_rest_marker_idx(params, 0) >= 0)) {
-        let sp = xa_rec_sort_raw_params(xa_xif_strip_params(params, None), None);
+        let sp = xa_xif_canon_vlin_params(xa_rec_sort_raw_params(xa_xif_strip_params(params, None), None), None);
         let pts = xa_xif_param_raw_types(sp, None);
         let rawtypes = (if al_truthy(&(hasret)) { cons(rawret, pts) } else { pts });
         let keep_cap = if al_truthy(&(hascap)) {
@@ -1135,22 +1403,28 @@ pub fn xa_xif_sig_line(f: Val, stypes: Val, isgen: Val) -> Val {
             rawcap,
             None
         ] } else { (if (mv_cnt > 1) { vec![sym("def"), sthdr, sp, sym("->"), cons(sym("values"), xa_xif_mk_anys(mv_cnt, None)), None] } else { (if al_truthy(&(keep_cap)) { vec![sym("def"), sthdr, sp, rawcap, None] } else { vec![sym("def"), sthdr, sp, None] }) }) }) }) });
-        xa_cat5(
-            "S ",
-            xa_xao_esc(fname),
-            " ",
-            (xa_xif_param_count(params, 0)).to_string(),
-            concat(" ", xa_xif_esc_line(xa_std_format_sexp(stub)), "\n")
+        cons(
+            xa_cat5(
+                "S ",
+                xa_xao_esc(fname),
+                " ",
+                (xa_xif_param_count(params, 0)).to_string(),
+                concat(" ", xa_xif_esc_line(xa_std_format_sexp(stub)), "\n")
+            ),
+            stub
         )
     } else if (mv_cnt > 1) {
         let sp = xa_xif_strip_params(params, None);
         let stub = vec![sym("def"), sthdr, sp, sym("->"), cons(sym("values"), xa_xif_mk_anys(mv_cnt, None)), None];
-        xa_cat5(
-            "S ",
-            xa_xao_esc(fname),
-            " ",
-            (xa_xif_param_count(params, 0)).to_string(),
-            concat(" ", xa_xif_esc_line(xa_std_format_sexp(stub)), "\n")
+        cons(
+            xa_cat5(
+                "S ",
+                xa_xao_esc(fname),
+                " ",
+                (xa_xif_param_count(params, 0)).to_string(),
+                concat(" ", xa_xif_esc_line(xa_std_format_sexp(stub)), "\n")
+            ),
+            stub
         )
     } else {
         None
@@ -1186,29 +1460,43 @@ pub fn xa_xif_null_lit_p(b: Val) -> Val {
     )
 }
 
-/// Emit deduplicated `S` signature lines for a list of function definitions into an XIF1 accumulator, recording every
-/// seen name (even untyped) so later redefinitions shadow earlier typed signatures; a malformed (dotted or too-short)
-/// definition is skipped here so the unit's own compile reports it with the frontend diagnostic.
-pub fn xa_xif_sig_lines(defs: Val, stypes: Val, isgen: Val, seen: Val, acc: Val) -> Val {
+/// Format one function definition as an `S <name> <arity> <stub>` XIF1 line, or nil if untyped scalar.
+pub fn xa_xif_sig_line(f: Val, stypes: Val, isgen: Val) -> Val {
+    let pr = xa_xif_sig_line_pair(f, stypes, isgen);
+    if pr.is_none() {
+        None
+    } else {
+        head(pr)
+    }
+}
+
+/// Emit deduplicated `S` signature lines while tracking whether any emitted stub uses a Pillar C compound length.
+pub fn xa_xif_sig_lines_t21(defs: Val, stypes: Val, isgen: Val, seen: Val, acc: Val, t21p: Val) -> Val {
     if defs.is_none() {
-        cons(acc, seen)
+        vec![acc, seen, t21p]
     } else if xa_xif_def_shape_ok_p(head(defs)).is_none() {
-        xa_xif_sig_lines(tail(defs), stypes, isgen, seen, acc)
+        xa_xif_sig_lines_t21(tail(defs), stypes, isgen, seen, acc, t21p)
     } else {
         let f = head(defs);
         let nm = string_downcase((xa_def_hdr_name(nth(1, f))).to_string());
         if al_truthy(&(xa_sb_get(nm, seen))) {
-            xa_xif_sig_lines(tail(defs), stypes, isgen, seen, acc)
+            xa_xif_sig_lines_t21(tail(defs), stypes, isgen, seen, acc, t21p)
         } else {
-            let ln = xa_xif_sig_line(f, stypes, isgen);
+            let pr = xa_xif_sig_line_pair(f, stypes, isgen);
             let seen1 = xa_sb_put(nm, true, seen);
-            if ln.is_none() {
-                xa_xif_sig_lines(tail(defs), stypes, isgen, seen1, acc)
+            if pr.is_none() {
+                xa_xif_sig_lines_t21(tail(defs), stypes, isgen, seen1, acc, t21p)
             } else {
-                xa_xif_sig_lines(tail(defs), stypes, isgen, seen1, cons(ln, acc))
+                xa_xif_sig_lines_t21(tail(defs), stypes, isgen, seen1, cons(head(pr), acc), (if al_truthy(&(t21p)) { t21p } else { xa_xao_t21_stub_needs_p(tail(pr)) }))
             }
         }
     }
+}
+
+/// Emit deduplicated `S` signature lines for a list of function definitions into an XIF1 accumulator.
+pub fn xa_xif_sig_lines(defs: Val, stypes: Val, isgen: Val, seen: Val, acc: Val) -> Val {
+    let r = xa_xif_sig_lines_t21(defs, stypes, isgen, seen, acc, None);
+    cons(nth(0, r), nth(1, r))
 }
 
 /// Tests that a `def`/`defun` form is a proper list with a header, a proper parameter list (`()` included), and a body
@@ -1376,8 +1664,9 @@ pub fn xa_xao_iface_with(forms0: Val, extforms: Val) -> Val {
     } else {
         panic!("{}", "Malformed XAO extforms")
     };
-    let items = (if pairp(extforms) { head(extforms) } else { None });
-    let _ok = xa_xao_chk_ifitems(items);
+    let raw_items = (if pairp(extforms) { head(extforms) } else { None });
+    let _ok = xa_xao_chk_ifitems(raw_items);
+    let items = xa_xao_drop_unit_items(raw_items, None);
     let _t18 = xa_tref_chk_items_t18(items, None, None);
     let ifm = xa_xif_pick_item_metas(items, None);
     xa_xao_iface_core(forms0, ifm, xa_xif_pick_dbase_pins(items, None), ifm.is_none(), None)
@@ -1482,14 +1771,14 @@ pub fn xa_xao_iface_core(forms0: Val, ifm: Val, pins: Val, partial: Val, xme_p: 
     } else {
         xa_xif_collect_type_syms(vec![tgen], xa_xif_udefs_sig_types(udefs, None))
     };
-    let pub_metas = xa_mod_filter_pub_metas(
+    let pub_metas = xa_xif_canon_vlin_metas(xa_mod_filter_pub_metas(
         xa_append_fast(tmetas, sdmetas),
         privmap,
         gpub_set,
         gpub_keys,
         sig_types,
         None
-    );
+    ), None);
     let trmetas = xa_xif_pub_trait_metas(
         xa_trxu_metas_inh(xa_tr_metas(mforms), mforms, ifm, None),
         privmap,
@@ -1497,8 +1786,11 @@ pub fn xa_xao_iface_core(forms0: Val, ifm: Val, pins: Val, partial: Val, xme_p: 
         None
     );
     let metas0 = xa_append_fast(mod_metas, xa_append_fast(pub_metas, xa_append_fast(trmetas, tgen)));
+    let atset = xa_trat_iface_names(xa_append_fast(mforms, ifm), None);
+    let r1 = xa_xif_sig_lines_t21(reverse(xa_trdyn_canon(xa_trat_iface_strip(udefs, atset, None))), stypes, None, None, None, None);
+    let r2 = xa_xif_sig_lines_t21(reverse(xa_trdyn_canon(xa_trat_iface_strip(gdefs, atset, None))), stypes, true, nth(1, r1), nth(0, r1), nth(2, r1));
     let dynp = xa_trdyn_forms_use_p(vec![udefs, gdefs]);
-    let feat = if (al_truthy(&(xa_trmp_has_meta2_p(trmetas))) ||
+    let feat0 = if (al_truthy(&(xa_trmp_has_meta2_p(trmetas))) ||
             al_truthy(&(xa_rec_forms_use_p(vec![udefs, gdefs, metas0]))) ||
             al_truthy(&(dynp))) {
         if (al_truthy(&(dynp)) || al_truthy(&(xa_tref_xif_t18_p(trmetas)))) {
@@ -1509,13 +1801,16 @@ pub fn xa_xao_iface_core(forms0: Val, ifm: Val, pins: Val, partial: Val, xme_p: 
     } else {
         None
     };
+    let t21p = al_or(nth(2, r2), || xa_xif_metas_need_t21_p(metas0));
+    let feat = if al_truthy(&(t21p)) {
+        xa_append_fast(feat0, vec![vec![sym("__xa_xif_feat"), "t21"]])
+    } else {
+        feat0
+    };
     let metas = xa_append_fast(
         mod_metas,
         xa_append_fast(pub_metas, xa_append_fast(xa_append_fast(feat, trmetas), tgen))
     );
-    let atset = xa_trat_iface_names(xa_append_fast(mforms, ifm), None);
-    let r1 = xa_xif_sig_lines(reverse(xa_trdyn_canon(xa_trat_iface_strip(udefs, atset, None))), stypes, None, None, None);
-    let r2 = xa_xif_sig_lines(reverse(xa_trdyn_canon(xa_trat_iface_strip(gdefs, atset, None))), stypes, true, tail(r1), head(r1));
     let trigs0 = xa_tgx_trigger_names(
         tgen,
         xa_trm_form_triggers(mforms, xa_xif_def_triggers(gdefs, xa_xif_meta_triggers(pub_metas, None)))
@@ -1524,7 +1819,7 @@ pub fn xa_xao_iface_core(forms0: Val, ifm: Val, pins: Val, partial: Val, xme_p: 
     let trigs = xa_xif_slash_mod_triggers(trigs0, head(mtrig), tail(mtrig));
     let tline = xa_join_rev(cons("\n", xa_xif_join_names(trigs, vec!["T"])));
     let mlines = xa_xif_meta_lines(metas, None);
-    xa_join_rev(xa_rev_prepend(reverse(head(r2)), xa_rev_prepend(reverse(mlines), vec![tline, "XIF1\n"])))
+    xa_join_rev(xa_rev_prepend(reverse(nth(0, r2)), xa_rev_prepend(reverse(mlines), vec![tline, "XIF1\n"])))
 }
 
 /// Interface items handed to xa-compile-xao: (xif-meta <meta>) / (xif-sig "<name>" <arity> <stub>)
@@ -1721,7 +2016,11 @@ pub fn xa_xif_apply_sig_if(name: Val, stub0: Val, ifm: Val, mod_: Val) -> Val {
     let pr = xa_parse_typed_params_tp(params, stypes, fntpset, None, None, None, None, None);
     let sig = xa_split_defun_sig(tail(tail(tail(stub))));
     let rawret0 = if al_truthy(&(head(sig))) {
-        head(xa_split_ret_refinement_tp(nth(1, sig), stypes, true, fntpset))
+        if al_truthy(&(xa_xif_lenvec_ret_p(nth(1, sig)))) {
+            nth(1, sig)
+        } else {
+            head(xa_split_ret_refinement_tp(nth(1, sig), stypes, true, fntpset))
+        }
     } else {
         None
     };

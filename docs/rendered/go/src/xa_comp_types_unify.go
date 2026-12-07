@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 170 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 171 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -530,7 +530,7 @@ func xaGtypAbsorbDeepLoop(stk any, subst any, n any) any {
 		} else if alEqual(alHead(t0), "u") {
 			return xaGtypAbsorbDeepLoop(alCons(nth(1, t0), alCons(nth(2, t0), rem)), subst_2, (n + 1))
 		} else if alEqual(alHead(t0), "vn") {
-			return xaGtypAbsorbDeepLoop(alCons(nth(2, t0), rem), subst_2, (n + 1))
+			return xaGtypAbsorbDeepLoop(alCons(nth(2, t0), rem), xaVluTxAbsorbSlot(nth(3, t0), subst_2), (n + 1))
 		} else {
 			return xaGtypAbsorbDeepLoop(rem, subst_2, (n + 1))
 		}
@@ -2070,7 +2070,7 @@ func xaGtypUnifyNilT1(t2 any, rem any, subst any, n any) any {
 	if (alEqual(t2, "nil") || alEqual(t2, "bool") || alEqual(t2, "list")) {
 		return xaGtypUnifyLoopN(rem, subst, n)
 	} else if (pairp(t2) && alEqual(alHead(t2), "?")) {
-		return xaGtypUnifyLoopN(rem, subst, n)
+		return xaGtypUnifyLoopN(rem, xaVluTxAbsorbType(nth(1, t2), subst), n)
 	} else if (pairp(t2) &&
 		(alEqual(alHead(t2), "g") || alEqual(alHead(t2), "h")) &&
 		alEqual(nth(1, t2), "list")) {
@@ -2494,15 +2494,24 @@ func xaGtypBotSinkLoop(stk any, subst any, n any, seen any) any {
 // `(ok . subst)`; failed attempts never leak their bindings because `subst` is persistent, and the shared
 // step count `n` bounds the search.
 func xaGtypUnifyOrSome(t1 any, ms any, subst any, n any) any {
+	if (alTruthy(subst) && (!(alGet(subst, " ?vltx") == nil)) && alTruthy(xaVluOrHasVnP(ms, subst))) {
+		return xaVluOrSome(t1, ms, subst, n)
+	} else {
+		return xaGtypUnifyOrSomePlain(t1, ms, subst, n)
+	}
+}
+
+// Plain member-by-member union matching when no active length-indexed disjunction is present.
+func xaGtypUnifyOrSomePlain(t1 any, ms any, subst any, n any) any {
 	if (ms == nil) {
 		return alCons(nil, subst)
 	} else {
 		_c := xaGtypSizeChk(n, (4 * xaGtypSizeLim()))
 		r := xaGtypUnifyLoopN([]any{alCons(t1, alHead(ms))}, subst, n)
-		if alTruthy(alHead(r)) {
+		if (alTruthy(alHead(r)) && alTruthy(xaVluTxTrialOkP(alTail(r)))) {
 			return r
 		} else {
-			return xaGtypUnifyOrSome(t1, alTail(ms), subst, (n + 1))
+			return xaGtypUnifyOrSomePlain(t1, alTail(ms), subst, (n + 1))
 		}
 	}
 }
@@ -2908,7 +2917,8 @@ func xaGtypInvEqLoop(stk any, subst any) any {
 					return nil
 				}
 			} else if alEqual(alHead(a), "vn") {
-				if (alEqual(nth(1, a), nth(1, b)) && alEqual(nth(3, a), nth(3, b))) {
+				if (alEqual(nth(1, a), nth(1, b)) &&
+					alEqual(xaVecnDerefLen(nth(3, a), subst), xaVecnDerefLen(nth(3, b), subst))) {
 					return xaGtypInvEqLoop(alCons(alCons(nth(2, a), nth(2, b)), rem), subst)
 				} else {
 					return nil
@@ -4237,11 +4247,12 @@ func xaGtypJoinVn(d1 any, d2 any, subst any) any {
 			} else {
 				return nth(1, d1)
 			}
-		} else if alEqual(nth(3, d1), nth(3, d2)) {
+		} else if ((!(xaVecnDerefLen(nth(3, d1), subst) == nil)) &&
+			alEqual(xaVecnDerefLen(nth(3, d1), subst), xaVecnDerefLen(nth(3, d2), subst))) {
 			return xaGtypMkVnK(
 				nth(1, d1),
 				nth(2, d1),
-				nth(3, d1),
+				xaVecnDerefLen(nth(3, d1), subst),
 				alOr(xaNthSafe(4, d1), func() any { return xaNthSafe(4, d2) }),
 			)
 		} else {

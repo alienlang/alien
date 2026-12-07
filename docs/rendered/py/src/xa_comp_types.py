@@ -869,6 +869,11 @@ def xa_typ_eval_call(hn0, args, env, kstk, state):
         elif (al_equal(argc, 2) and
             (al_equal(hn, "+") or al_equal(hn, "-") or al_equal(hn, "*") or al_equal(hn, "/"))):
             return xa_typ_eval(head(args), env, cons([9, nth(1, args), env], kstk), state)
+        elif al_truthy(xa_vlu_bi_p(hn, argc)):
+            return xa_typ_eval(head(args), env, cons(
+                [16, (nth(1, args) if (al_equal(hn, "vec-append") and al_equal(argc, 2)) else None), env],
+                kstk
+            ), state)
         else:
             bt = xa_typ_builtin_ret(hn, argc)
             if (not al_equal(bt, 0)):
@@ -1204,6 +1209,14 @@ def xa_typ_cont(val, kstk, state):
             return xa_typ_cont(xa_typ_ann_widen(nth(1, fr), val), rem, state)
         elif al_equal(kind, 15):
             return xa_typ_cont(xa_rec_mono_get(val, nth(1, fr)), rem, state)
+        elif al_equal(kind, 16):
+            k = xa_vlu_mono_vec_kind(val)
+            if stringp(k):
+                return xa_typ_cont(k, rem, state)
+            elif (not (nth(1, fr) is None)):
+                return xa_typ_eval(nth(1, fr), nth(2, fr), cons([16, None, None], rem), state)
+            else:
+                return xa_typ_cont(0, rem, state)
         else:
             return xa_typ_cont(0, rem, state)
 
@@ -1876,7 +1889,9 @@ def xa_typ_pairp_env_loop(stk, env, state):
 # Verifies every builtin call argument's inferred gradual type matches `xa-typ-bi-argk` (allowing
 # `"bool"` for `symbol-to-string` and rejecting known non-numeric / non-pair arguments).
 def xa_typ_chk_bi_args(hn, argc, args, idx, env, state):
-    if (args is None):
+    if (al_equal(idx, 0) and al_truthy(xa_vlu_bi_p(hn, argc))):
+        return xa_vlu_mono_chk_bi(hn, argc, args, env, state)
+    elif (args is None):
         return True
     else:
         tk = xa_typ_bi_argk(hn, argc, args, idx, env, state)
@@ -2123,8 +2138,9 @@ def xa_gtyp_norm_base(t0):
             return "fn"
         elif al_truthy(xa_typ_is_vecn_p(t0)):
             vk = xa_typ_vecn_kind(t0)
-            if (xa_vecn_desc_sym_name(t0) is None):
-                return xa_gtyp_mk_vn(vk, (None if al_equal(vk, "vec") else xa_vecn_packed_elem(vk)), xa_typ_vecn_len(t0))
+            vl = xa_typ_vecn_len(t0)
+            if ((not (vl is None)) and (not al_truthy(xa_vlin_desc_suffix_p(xa_vecn_desc_suffix(t0))))):
+                return xa_gtyp_mk_vn(vk, (None if al_equal(vk, "vec") else xa_vecn_packed_elem(vk)), vl)
             else:
                 return vk
         elif al_truthy(xa_typ_is_tup_p(t0)):
@@ -3019,7 +3035,11 @@ def xa_gtyp_resolve_cont(val, subst, kstk, n):
             else:
                 return xa_gtyp_resolve_ev(head(todo), subst, cons([9, ndone, tail(todo), inf], rem), n)
         elif al_equal(kind, 10):
-            return xa_gtyp_resolve_cont(xa_gtyp_mk_vn_k(nth(1, fr), val, nth(2, fr), nth(3, fr)), subst, rem, n)
+            return xa_gtyp_resolve_cont((
+                (["g", "vec", [val]] if al_equal(nth(1, fr), "vec") else nth(1, fr))
+                if (nth(2, fr) is None)
+                else xa_gtyp_mk_vn_k(nth(1, fr), val, nth(2, fr), nth(3, fr))
+            ), subst, rem, n)
         else:
             ndone = cons(val, nth(2, fr))
             todo = nth(3, fr)
@@ -3181,6 +3201,8 @@ def xa_gtyp_occurs_n(uid, stk, subst, n):
             return xa_gtyp_occurs_n(uid, cons(nth(1, t0), cons(nth(2, t0), rem)), subst, n1)
         elif al_truthy(xa_gtyp_vn_p(t0)):
             return xa_gtyp_occurs_n(uid, cons(nth(2, t0), cons(nth(3, t0), rem)), subst, n1)
+        elif al_truthy(xa_vlin_p(t0)):
+            return xa_gtyp_occurs_n(uid, xa_vlu_push_vars(nth(2, t0), rem), subst, n1)
         else:
             return xa_gtyp_occurs_n(uid, rem, subst, n1)
 

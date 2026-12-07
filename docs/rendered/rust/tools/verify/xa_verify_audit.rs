@@ -1951,7 +1951,11 @@ fn xan_check_tylen_exp(exp: Val, ctx: Val, allow_len: Val, tp_set: Val) -> Val {
 /// admitting a top-level length index only where the caller discharges it.
 pub fn xan_resolve_type_expr_in(ty: Val, tmap: Val, norm_amap: Val, tp_set: Val, ep_set: Val, ctx: Val, allow_len: Val) -> Val {
     if (!(al_truthy(&(xan_type_expr_p(ty, tmap, tp_set, ep_set, None))))) {
-        cons(None, concat("Invalid type in ", ctx, ": ", ty.to_string()))
+        let diag = xan_t21c_diagnose_bad_vec_len(ty, tp_set);
+        cons(
+            None,
+            (if (!diag.is_none()) { diag } else { concat("Invalid type in ", ctx, ": ", ty.to_string()) })
+        )
     } else {
         xan_let_ok(
             (_rf(xan_t12_check_refine_pos_in(ty, tmap, norm_amap, tp_set, ctx, allow_len)))(exp(xan_t12_expand_type(ty, tmap, norm_amap, tp_set, allow_len))),
@@ -1978,7 +1982,15 @@ pub fn xan_resolve_param_type_expr(ty: Val, tmap: Val, norm_amap: Val, tp_set: V
 /// admitting a top-level length index only where the caller discharges it.
 pub fn xan_resolve_ret_type_expr_in(ty: Val, tmap: Val, norm_amap: Val, tp_set: Val, ep_set: Val, ctx: Val, allow_len: Val) -> Val {
     if (!(al_truthy(&(xan_type_expr_p(ty, tmap, tp_set, ep_set, true))))) {
-        cons(None, concat("Invalid return type in ", ctx, ": ", ty.to_string()))
+        let diag = xan_t21c_diagnose_bad_vec_len(ty, tp_set);
+        cons(
+            None,
+            if (!diag.is_none()) {
+                diag
+            } else {
+                concat("Invalid return type in ", ctx, ": ", ty.to_string())
+            }
+        )
     } else {
         xan_let_ok(
             (_rf(xan_t12_check_refine_pos_in(ty, tmap, norm_amap, tp_set, ctx, allow_len)))(exp(xan_t12_expand_type(ty, tmap, norm_amap, tp_set, allow_len))),
@@ -2594,6 +2606,8 @@ pub fn xan_cc_ret_split_p(rawret: Val, tmap: Val, tp_set: Val, ep_set: Val) -> V
                 } else {
                     (if al_truthy(&(ment)) { ment } else { xan_cc_ret_pred_head_p(p0) })
                 }
+            } else if al_truthy(&(xan_packed_vec_base_p(xan_unbang_type_str(t0)))) {
+                (if al_truthy(&(ment)) { ment } else { xan_cc_ret_pred_head_p(p0) })
             } else {
                 true
             }

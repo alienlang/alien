@@ -1694,6 +1694,8 @@ export function xanVcEvalAppB(hd: unknown, args: unknown, alen: unknown, expr: u
     al_eq(hd, sym("len")) ||
     al_eq(hd, sym("length")))) {
     return xanLetOk((ar(xanVcEvalArgs(args, env, st, genv)))(), xanVcEvalVecOp(hd, ar, null));
+  } else if (al_truthy(xanT21cVecxOpP(hd))) {
+    return xanT21cEvalVecx(hd, args, alen, env, st, genv, expK);
   } else if ((al_eq(hd, sym("vec-ref")) ||
     al_eq(hd, sym("at")) ||
     al_eq(hd, sym("vec-make")) ||

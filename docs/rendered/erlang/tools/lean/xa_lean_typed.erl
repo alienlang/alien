@@ -1544,47 +1544,50 @@ xal_expr_exact_vec_len(Expr, Vt, Tsigs) ->
                             true -> La;
                             false -> nil
                         end;
-                        false -> case ((Hd =:= progn) orelse (Hd =:= 'with-arena')) of
-                            true -> xal_progn_exact_vec_len(Args, Vt, Tsigs);
-                            false -> case ((Hd =:= 'if') andalso (Alen =:= 3)) of
-                                true -> CondE = al_nth(0, Args),
-                                Lt = xal_expr_exact_vec_len(al_nth(1, Args), xal_vt_add_nz_from_pred(CondE, Vt), Tsigs),
-                                Lf = xal_expr_exact_vec_len(al_nth(2, Args), xal_vt_add_nz_from_pred(['not', CondE], Vt), Tsigs),
-                                case ((not (Lt =:= nil orelse Lt =:= [])) andalso
-                                    (not (Lf =:= nil orelse Lf =:= [])) andalso
-                                    (Lt == Lf)) of
-                                    true -> Lt;
-                                    false -> nil
-                                end;
-                                false -> case (((Hd =:= 'let') orelse (Hd =:= 'par-let') orelse (Hd =:= 'let*')) andalso
-                                    (Alen >= 2) andalso
-                                    al_truthy(xal_proper_list_p(al_car(Args)))) of
-                                    true -> SeqP = (Hd =:= 'let*'),
-                                    Bset = case al_truthy(SeqP) of
-                                        true -> nil;
-                                        false -> xal_collect_let_bound_set(al_car(Args), #{})
-                                    end,
-                                    Vt2 = xal_exact_vlen_let_binds(al_car(Args), Vt, Vt, Tsigs, SeqP, Bset),
-                                    xal_progn_exact_vec_len(al_cdr(Args), Vt2, Tsigs);
-                                    false -> case ((not (Tsigs =:= nil orelse Tsigs =:= [])) andalso maps:is_key(Hd, Tsigs)) of
-                                        true -> Sig = maps:get(Hd, Tsigs, nil),
-                                        Rvl = al_at(Sig, 3),
-                                        Pvlens = al_at(Sig, 2),
-                                        case ((not (Rvl =:= nil orelse Rvl =:= [])) andalso
-                                            al_truthy(xal_call_vlens_ok_p(Args, Pvlens, Vt, Tsigs))) of
-                                            true -> Rvl;
-                                            false -> nil
-                                        end;
-                                        false -> case maps:is_key(Hd, xal_vt_get_map_k(Vt, 14)) of
-                                            true -> Ent = maps:get(Hd, xal_vt_get_map_k(Vt, 14), nil),
-                                            Rvl_1 = al_car(Ent),
-                                            Pvlens_1 = al_cdr(Ent),
-                                            case ((not (Rvl_1 =:= nil orelse Rvl_1 =:= [])) andalso
-                                                al_truthy(xal_call_vlens_ok_p(Args, Pvlens_1, Vt, Tsigs))) of
-                                                true -> Rvl_1;
+                        false -> case al_truthy(xal_t21c_vecx_op_p(Hd)) of
+                            true -> xal_t21c_exact_vec_len(Hd, Args, Vt, Tsigs);
+                            false -> case ((Hd =:= progn) orelse (Hd =:= 'with-arena')) of
+                                true -> xal_progn_exact_vec_len(Args, Vt, Tsigs);
+                                false -> case ((Hd =:= 'if') andalso (Alen =:= 3)) of
+                                    true -> CondE = al_nth(0, Args),
+                                    Lt = xal_expr_exact_vec_len(al_nth(1, Args), xal_vt_add_nz_from_pred(CondE, Vt), Tsigs),
+                                    Lf = xal_expr_exact_vec_len(al_nth(2, Args), xal_vt_add_nz_from_pred(['not', CondE], Vt), Tsigs),
+                                    case ((not (Lt =:= nil orelse Lt =:= [])) andalso
+                                        (not (Lf =:= nil orelse Lf =:= [])) andalso
+                                        (Lt == Lf)) of
+                                        true -> Lt;
+                                        false -> nil
+                                    end;
+                                    false -> case (((Hd =:= 'let') orelse (Hd =:= 'par-let') orelse (Hd =:= 'let*')) andalso
+                                        (Alen >= 2) andalso
+                                        al_truthy(xal_proper_list_p(al_car(Args)))) of
+                                        true -> SeqP = (Hd =:= 'let*'),
+                                        Bset = case al_truthy(SeqP) of
+                                            true -> nil;
+                                            false -> xal_collect_let_bound_set(al_car(Args), #{})
+                                        end,
+                                        Vt2 = xal_exact_vlen_let_binds(al_car(Args), Vt, Vt, Tsigs, SeqP, Bset),
+                                        xal_progn_exact_vec_len(al_cdr(Args), Vt2, Tsigs);
+                                        false -> case ((not (Tsigs =:= nil orelse Tsigs =:= [])) andalso maps:is_key(Hd, Tsigs)) of
+                                            true -> Sig = maps:get(Hd, Tsigs, nil),
+                                            Rvl = al_at(Sig, 3),
+                                            Pvlens = al_at(Sig, 2),
+                                            case ((not (Rvl =:= nil orelse Rvl =:= [])) andalso
+                                                al_truthy(xal_call_vlens_ok_p(Args, Pvlens, Vt, Tsigs))) of
+                                                true -> Rvl;
                                                 false -> nil
                                             end;
-                                            false -> nil
+                                            false -> case maps:is_key(Hd, xal_vt_get_map_k(Vt, 14)) of
+                                                true -> Ent = maps:get(Hd, xal_vt_get_map_k(Vt, 14), nil),
+                                                Rvl_1 = al_car(Ent),
+                                                Pvlens_1 = al_cdr(Ent),
+                                                case ((not (Rvl_1 =:= nil orelse Rvl_1 =:= [])) andalso
+                                                    al_truthy(xal_call_vlens_ok_p(Args, Pvlens_1, Vt, Tsigs))) of
+                                                    true -> Rvl_1;
+                                                    false -> nil
+                                                end;
+                                                false -> nil
+                                            end
                                         end
                                     end
                                 end
@@ -3795,77 +3798,80 @@ xal_typed_expr_struct(Hd, Args, Len, Vt, Tsigs, Tenv, ExpectedK, Sop, Smap, Dmap
 %% Check i64-vector operations against index, length, and element facts.
 % local
 xal_typed_expr_i64_vectors(Hd, Args, Len, Vt, Tsigs, Tenv, PropCtx, ExpectedK, Vmap, Sop, Smap, Dmap) ->
-    case ((Hd =:= 'i64-vec-len') andalso (Len =:= 1)) of
-        true -> R = xal_typed_expr(al_car(Args), Vt, Tsigs, Tenv, nil, i64vec),
-        case ((not (R =:= nil orelse R =:= [])) andalso al_truthy(xaln_tag_p(R, i64vec))) of
-            true -> al_cons(int, ("(aI64VecLenTyped " ++ al_cdr(R) ++ ")"));
-            false -> nil
-        end;
-        false -> case ((Hd =:= 'i64-vec-make') andalso (Len =:= 2)) of
-            true -> case (not al_truthy(xal_i64vec_safe_p('i64-vec-make', Args, Vt))) of
-                true -> nil;
-                false ->
-                    R0 = xal_typed_expr(al_nth(0, Args), Vt, Tsigs, Tenv, nil, int),
-                    R1 = xal_typed_expr(al_nth(1, Args), Vt, Tsigs, Tenv, nil, int),
-                    case ((not (R0 =:= nil orelse R0 =:= [])) andalso
-                        (not (R1 =:= nil orelse R1 =:= [])) andalso
-                        al_truthy(xaln_tag_p(R0, int)) andalso
-                        al_truthy(xaln_tag_p(R1, int))) of
-                        true -> al_cons(i64vec, ("(aI64VecMakeTyped " ++ al_cdr(R0) ++ " " ++ al_cdr(R1) ++ ")"));
-                        false -> nil
-                    end
+    case al_truthy(xal_t21c_vecx_op_p(Hd)) of
+        true -> xal_t21c_typed_expr(Hd, Args, Len, Vt, Tsigs, Tenv, nil);
+        false -> case ((Hd =:= 'i64-vec-len') andalso (Len =:= 1)) of
+            true -> R = xal_typed_expr(al_car(Args), Vt, Tsigs, Tenv, nil, i64vec),
+            case ((not (R =:= nil orelse R =:= [])) andalso al_truthy(xaln_tag_p(R, i64vec))) of
+                true -> al_cons(int, ("(aI64VecLenTyped " ++ al_cdr(R) ++ ")"));
+                false -> nil
             end;
-            false -> case ((Hd =:= 'i64-vec-ref') andalso (Len =:= 2)) of
-                true -> case (not al_truthy(xal_i64vec_safe_p('i64-vec-ref', Args, Vt))) of
+            false -> case ((Hd =:= 'i64-vec-make') andalso (Len =:= 2)) of
+                true -> case (not al_truthy(xal_i64vec_safe_p('i64-vec-make', Args, Vt))) of
                     true -> nil;
                     false ->
-                        R0_1 = xal_typed_expr(al_nth(0, Args), Vt, Tsigs, Tenv, nil, i64vec),
-                        R1_1 = xal_typed_expr(al_nth(1, Args), Vt, Tsigs, Tenv, nil, int),
-                        case ((not (R0_1 =:= nil orelse R0_1 =:= [])) andalso
-                            (not (R1_1 =:= nil orelse R1_1 =:= [])) andalso
-                            al_truthy(xaln_tag_p(R0_1, i64vec)) andalso
-                            al_truthy(xaln_tag_p(R1_1, int))) of
-                            true -> al_cons(int, ("(aI64VecRefTyped " ++ al_cdr(R0_1) ++ " " ++ al_cdr(R1_1) ++ ")"));
+                        R0 = xal_typed_expr(al_nth(0, Args), Vt, Tsigs, Tenv, nil, int),
+                        R1 = xal_typed_expr(al_nth(1, Args), Vt, Tsigs, Tenv, nil, int),
+                        case ((not (R0 =:= nil orelse R0 =:= [])) andalso
+                            (not (R1 =:= nil orelse R1 =:= [])) andalso
+                            al_truthy(xaln_tag_p(R0, int)) andalso
+                            al_truthy(xaln_tag_p(R1, int))) of
+                            true -> al_cons(i64vec, ("(aI64VecMakeTyped " ++ al_cdr(R0) ++ " " ++ al_cdr(R1) ++ ")"));
                             false -> nil
                         end
                 end;
-                false -> case ((Hd =:= 'i64-vec-set') andalso (Len =:= 3)) of
-                    true -> case (not al_truthy(xal_i64vec_safe_p('i64-vec-set', Args, Vt))) of
+                false -> case ((Hd =:= 'i64-vec-ref') andalso (Len =:= 2)) of
+                    true -> case (not al_truthy(xal_i64vec_safe_p('i64-vec-ref', Args, Vt))) of
                         true -> nil;
                         false ->
-                            R0_2 = xal_typed_expr(al_nth(0, Args), Vt, Tsigs, Tenv, nil, i64vec),
-                            R1_2 = xal_typed_expr(al_nth(1, Args), Vt, Tsigs, Tenv, nil, int),
-                            R2 = xal_typed_expr(al_nth(2, Args), Vt, Tsigs, Tenv, nil, int),
-                            case ((not (R0_2 =:= nil orelse R0_2 =:= [])) andalso
-                                (not (R1_2 =:= nil orelse R1_2 =:= [])) andalso
-                                (not (R2 =:= nil orelse R2 =:= [])) andalso
-                                al_truthy(xaln_tag_p(R0_2, i64vec)) andalso
-                                al_truthy(xaln_tag_p(R1_2, int)) andalso
-                                al_truthy(xaln_tag_p(R2, int))) of
-                                true -> al_cons(i64vec, ("(aI64VecSetTyped " ++ al_cdr(R0_2) ++ " " ++ al_cdr(R1_2) ++ " " ++ al_cdr(R2) ++ ")"));
+                            R0_1 = xal_typed_expr(al_nth(0, Args), Vt, Tsigs, Tenv, nil, i64vec),
+                            R1_1 = xal_typed_expr(al_nth(1, Args), Vt, Tsigs, Tenv, nil, int),
+                            case ((not (R0_1 =:= nil orelse R0_1 =:= [])) andalso
+                                (not (R1_1 =:= nil orelse R1_1 =:= [])) andalso
+                                al_truthy(xaln_tag_p(R0_1, i64vec)) andalso
+                                al_truthy(xaln_tag_p(R1_1, int))) of
+                                true -> al_cons(int, ("(aI64VecRefTyped " ++ al_cdr(R0_1) ++ " " ++ al_cdr(R1_1) ++ ")"));
                                 false -> nil
                             end
                     end;
-                    false -> case ((Hd =:= 'i64-vec-sum') andalso (Len =:= 1)) of
-                        true -> R_1 = xal_typed_expr(al_car(Args), Vt, Tsigs, Tenv, nil, i64vec),
-                        case ((not (R_1 =:= nil orelse R_1 =:= [])) andalso al_truthy(xaln_tag_p(R_1, i64vec))) of
-                            true -> al_cons(int, ("(aSumInts " ++ al_cdr(R_1) ++ ")"));
-                            false -> nil
+                    false -> case ((Hd =:= 'i64-vec-set') andalso (Len =:= 3)) of
+                        true -> case (not al_truthy(xal_i64vec_safe_p('i64-vec-set', Args, Vt))) of
+                            true -> nil;
+                            false ->
+                                R0_2 = xal_typed_expr(al_nth(0, Args), Vt, Tsigs, Tenv, nil, i64vec),
+                                R1_2 = xal_typed_expr(al_nth(1, Args), Vt, Tsigs, Tenv, nil, int),
+                                R2 = xal_typed_expr(al_nth(2, Args), Vt, Tsigs, Tenv, nil, int),
+                                case ((not (R0_2 =:= nil orelse R0_2 =:= [])) andalso
+                                    (not (R1_2 =:= nil orelse R1_2 =:= [])) andalso
+                                    (not (R2 =:= nil orelse R2 =:= [])) andalso
+                                    al_truthy(xaln_tag_p(R0_2, i64vec)) andalso
+                                    al_truthy(xaln_tag_p(R1_2, int)) andalso
+                                    al_truthy(xaln_tag_p(R2, int))) of
+                                    true -> al_cons(i64vec, ("(aI64VecSetTyped " ++ al_cdr(R0_2) ++ " " ++ al_cdr(R1_2) ++ " " ++ al_cdr(R2) ++ ")"));
+                                    false -> nil
+                                end
                         end;
-                        false -> xal_typed_expr_f32_vectors(
-                            Hd,
-                            Args,
-                            Len,
-                            Vt,
-                            Tsigs,
-                            Tenv,
-                            PropCtx,
-                            ExpectedK,
-                            Vmap,
-                            Sop,
-                            Smap,
-                            Dmap
-                        )
+                        false -> case ((Hd =:= 'i64-vec-sum') andalso (Len =:= 1)) of
+                            true -> R_1 = xal_typed_expr(al_car(Args), Vt, Tsigs, Tenv, nil, i64vec),
+                            case ((not (R_1 =:= nil orelse R_1 =:= [])) andalso al_truthy(xaln_tag_p(R_1, i64vec))) of
+                                true -> al_cons(int, ("(aSumInts " ++ al_cdr(R_1) ++ ")"));
+                                false -> nil
+                            end;
+                            false -> xal_typed_expr_f32_vectors(
+                                Hd,
+                                Args,
+                                Len,
+                                Vt,
+                                Tsigs,
+                                Tenv,
+                                PropCtx,
+                                ExpectedK,
+                                Vmap,
+                                Sop,
+                                Smap,
+                                Dmap
+                            )
+                        end
                     end
                 end
             end

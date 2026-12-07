@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,a64,eval
+;; A legal surface multiplier can overflow the final canonical coefficient bound.
+(def (overscaled N) ((x (i64-vec (* 1048576 (* 2 N))))) (len x))
+(def main () 0)

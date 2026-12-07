@@ -3906,6 +3906,7 @@ func xarCppRenderBuiltinExpr(expr any, env any, stbl any) any {
 		(alEqual(hn, "__xar_t15_call"))(xarT15CppRenderCall(args, env, stbl)),
 		(alEqual(hn, "__xar_t18b_dyn_pack"))(xarT18bCppDynPack(args, env, stbl)),
 		(alEqual(hn, "__xar_t18b_dyn_call"))(xarT18bCppDynCall(args, env, stbl)),
+		(alEqual(hn, "__xar_t21_vecop"))(xarT21RenderCpp(args, env, stbl)),
 		((!alTruthy(xarCppSpecialHeadP(hn))) && (!(alGet(xarEnvRmap(env), hn) == nil)))(xarCppRenderUserCall(hn, args, env, stbl)),
 		(alEqual(hn, "quote"))(func() any { if pairp(args) { return xarCppRenderQuote(alHead(args)) }; return "nullptr" }()),
 		(alEqual(hn, "quasiquote"))(func() any { if pairp(args) { return alCat("al_quasiquote(", xarCppRenderQq(alHead(args), env, stbl, 1), ")") }; return "nullptr" }()),

@@ -445,7 +445,8 @@ def xaire_run_all_self_tests() -> XaaeStList:
     __th_18 = xaire_tests_17(__th_17)
     __th_19 = xaire_tests_18(__th_18)
     __th_20 = xaire_tests_19(__th_19)
-    return reverse(__th_20)
+    __th_21 = xaire_tests_20_t21(__th_20)
+    return reverse(__th_21)
 
 # Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations.
 def xaire_repeat_wrap(n: int, inner: str) -> str:
