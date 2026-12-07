@@ -8,7 +8,7 @@
 
 # AlienMVC User Guide (`exp.mvc`)
 
-**AlienMVC (`lib/exp/mvc/`, 39 modules)** is a compile-time universal MVC framework across Web, AlienTouch (iOS/Android/Web PWA), Native Desktop, and AlienOS. It builds directly on [AlienWeb](ALIEN-WEB-GUIDE.md), [AlienDB](ALIEN-DB-GUIDE.md), [AlienTouch](EXP-TOUCH.md), [AlienOS](ALIEN-OS-API.md), and [ACR](ACR.md):
+**AlienMVC (`lib/exp/mvc/`, 40 modules)** is a compile-time universal MVC framework across Web, AlienTouch (iOS/Android/Web PWA), Native Desktop, and AlienOS. It builds directly on [AlienWeb](ALIEN-WEB-GUIDE.md), [AlienDB](ALIEN-DB-GUIDE.md), [AlienTouch](EXP-TOUCH.md), [AlienOS](ALIEN-OS-API.md), and [ACR](ACR.md):
 
 - **Compile-time macros**: hygienic macros (`defschema`, `defmodel`, `defmigration`, `defview`, `deflayout`, `defcontroller`, `defroutes`, `defapp`) expand into monomorphic `--strict-types` Alien code with zero runtime reflection, zero raw-HTML escape hatches, and zero external dependencies.
 - **Compact application code**: on the matched feature-parity Multi-User Board benchmark (`bench/web/mvc/`), AlienMVC expresses the complete application in **211 LOC**, **2.5x smaller** than manual Raw AlienWeb (`530 LOC`), **2.4x smaller** than Go (`509 LOC`), and **1.9x smaller** than Bun/Node.js (`396 LOC`) and Python (`393 LOC`).
@@ -84,7 +84,7 @@ AlienMVC enforces a strict compile-time split between a **100% pure core** (`--c
   - **Effects / Caps**: `!io !actors !fs !fs-ro !try`
   - **Responsibility**: `DiskDb` + `defmigration`, `defmodel` + data-only delta-replicated `MvcRepo`, typed `StreamBroker` + SSE + `/mvc/stream.js`, expiry-fenced durable jobs & cron, `mvc-serve` + HTTP/1.1 keep-alive + graceful drain, loopback test fixtures
 
-Key engineering invariants across all 39 modules:
+Key engineering invariants across all 40 modules:
 
 - **Zero generated imports & hygienic macros**: every emitted reference is fully qualified (`exp.mvc.core/Changeset`, `exp.web.html/html-sb-open`, etc.); caller files predeclare imports.
 - **Zero closures across actor boundaries**: `MvcRepo`, `StreamBroker`, and `exp.mvc.job` communicate exclusively via pure data ADTs (`RepoWriteOp`, `ReadSubOp`, `StreamOp` with materialized `SafeHtmlFragment`, `JobInsert`).
