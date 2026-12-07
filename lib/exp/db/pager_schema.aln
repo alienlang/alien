@@ -26,22 +26,26 @@
 ;;; key -1 = 1) and every commit point stages its reset (-1 = 0) first: an open that recovers the marker set rebuilds
 ;;; the covering slots from the rows before returning. pschema-open-mmap also maps pager.db (exp.db.pager_mmap) and
 ;;; heap.dat read-only, so lookups, scans and row reads skip the buffer pool and pread where the mapping is current.
+;;; Inline tables (pschema-open-inline, marked "l inline" in schema.aps) keep every row of at most 64 encoded bytes in
+;;; the primary B+Tree itself (exp.db.pager_inline: pk owns pager keys pk * 32 .. pk * 32 + 31, slot 31 the head), so
+;;; a lookup touches one leaf and a load writes no heap record; larger rows overflow to heap.dat with a heap loc head.
+;;; Their index entries are kept exact like covering ones, and rows are read with pschema-cur-row after pschema-get.
+;;; A 'jsonb column stores raw DbBytes here; AJNB validation lives in the opt-in exp.db.pager_schema_jsonb.
 
 (module exp.db.pager_schema
   (export
     PCol make-pcol pcol-name pcol-type pschema-open pschema-put pschema-put-batch pschema-get pschema-del
     pschema-scan-range pschema-idx-create pschema-idx-lookup pschema-idx-range pschema-commit pschema-checkpoint
-    pschema-close pschema-crash-close pschema-row pschema-jsonb pschema-val-jsonb pschema-ix-err pschema-ix-found
+    pschema-close pschema-crash-close pschema-row pschema-reject pschema-ix-err pschema-ix-found
     pschema-ix-loc pschema-ix-count pschema-ix-next pschema-ix-fd pschema-max-pk PS-ERR-SCHEMA PS-ERR-TYPE
     PS-ERR-PK PS-ERR-IO PS-ERR-CORRUPT PS-ERR-IDX PS-ERR-SIZE PS-ERR-PAGER pschema-add-covering-index
     pschema-index-eq-covering pschema-index-range-covering pschema-open-mmap pschema-row-at
-    pschema-ix-hmap pschema-ix-hmlen)
+    pschema-ix-hmap pschema-ix-hmlen pschema-open-inline pschema-cur-row pschema-inline-p)
 
   (import exp.db.pager :as pg)
   (import exp.db.pager_mmap :as mm)
+  (import exp.db.pager_inline :as il)
   (import exp.db.types :as dbt)
-  (import exp.db.jsonb :as jb)
-  (import result :as res)
 
   ;; A column: its name and type, one of 'i64 'f64 'str 'bool 'jsonb (every column also accepts DbNull).
   (struct PCol (name str) (type sym))
@@ -64,8 +68,8 @@
 
   ;; Error: the schema file is malformed or differs from the columns given to pschema-open.
   (def PS-ERR-SCHEMA () -> i64 20)
-  ;; Error: a row's arity or a value's type does not match the schema (or a float is not finite, or a jsonb value
-  ;; is not valid AJNB).
+  ;; Error: a row's arity or a value's type does not match the schema (or a float is not finite; a jsonb column
+  ;; takes DbBytes here and the opt-in exp.db.pager_schema_jsonb entry points also reject bytes that are not AJNB).
   (def PS-ERR-TYPE () -> i64 21)
   ;; Error: a primary key outside [0, 2^31).
   (def PS-ERR-PK () -> i64 22)
@@ -110,6 +114,11 @@
   (def- set-err ((st !i64-vec) (code i64)) -> !i64-vec
     (if (fx= (rd st (ux err)) 0) (wr st (ux err) code) st))
 
+  ;; Record error code from a layered module (exp.db.pager_schema_jsonb rejecting a row before it is staged): the
+  ;; first error sticks and every later operation is a no-op, as for this module's own errors.
+  (def pschema-reject ((st !i64-vec) (code i64)) -> !i64-vec
+    (set-err st code))
+
   ;; Mirror a pager error into this module's register as PS-ERR-PAGER.
   (def- sync-err ((st !i64-vec)) -> !i64-vec
     (if (fx= (rd st (pg/pager-ix-err)) 0) st (set-err st (PS-ERR-PAGER))))
@@ -140,7 +149,7 @@
       ((dbt/DbReal r) (and (fx= tc 2) (dbt/db-f64-finite-p r)))
       ((dbt/DbText _) (fx= tc 3))
       ((dbt/DbBool _) (fx= tc 4))
-      ((dbt/DbBytes bs) (and (fx= tc 5) (match (jb/jsonb-from-raw bs) ((res/Ok _) t) ((res/Err _) nil))))))
+      ((dbt/DbBytes _) (fx= tc 5))))
 
   ;; True when values vs[i..n) match the packed column types.
   (def- vals-ok-p ((vs (vec dbt/DbVal)) (types i64) (i i64) (n i64)) -> bool
@@ -244,15 +253,6 @@
 
   ;; The row at loc for pk read through the state's heap mapping when there is one (a borrow of the state).
   (defmacro st-row (st loc pk) `(pschema-row-at (rd ,st (ux hmh)) (rd ,st (ux hml)) (rd ,st (ux hfd)) ,loc ,pk))
-  ;; Column value of a Jsonb document (stored as its AJNB bytes).
-  (def pschema-jsonb ((j jb/Jsonb)) -> dbt/DbVal
-    (dbt/DbBytes (jb/jsonb-raw j)))
-
-  ;; The validated Jsonb a jsonb column value holds, or nil for any other value or invalid bytes.
-  (def pschema-val-jsonb ((v dbt/DbVal)) -> (? jb/Jsonb)
-    (match v
-      ((dbt/DbBytes bs) (match (jb/jsonb-from-raw bs) ((res/Ok j) j) ((res/Err _) nil)))
-      (_ nil)))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Order-preserving secondary key prefixes (pure)
@@ -310,9 +310,15 @@
   ;;    directory path
   ;; ---------------------------------------------------------------------------
 
-  ;; Schema file text for cols and the packed index word.
-  (def- schema-text ((cols (list PCol)) (idx i64)) -> str
-    (strbuf-to-str (idx-lines (col-lines (strbuf-push-str! (strbuf-new 256) "APS1\n") cols) idx 1)))
+  ;; Schema file text for cols and the packed index word ("l inline" after the header marks an inline table).
+  (def- schema-text ((cols (list PCol)) (idx i64) (inl bool)) -> str
+    (let ((head (if inl "APS1\nl inline\n" "APS1\n")))
+      (strbuf-to-str (idx-lines (col-lines (strbuf-push-str! (strbuf-new 256) head) cols) idx 1))))
+
+  ;; True when schema file text marks an inline table (its second line is "l inline").
+  (def- schema-inl-p ((text str)) -> bool
+    (let ((ls (lines text 0 nil)))
+      (and (not (null ls)) (not (null (cdr ls))) (equal (car (cdr ls)) "l inline"))))
 
   ;; Append one "c <type> <name>" line per column.
   (def- col-lines ((sb !strbuf) (cols (list PCol))) -> !strbuf
@@ -376,9 +382,10 @@
   ;; Packed index word from schema file text whose column lines match cols exactly, else -1.
   (def- schema-idx ((text str) (cols (list PCol))) -> i64
     (let ((ls (lines text 0 nil)))
-      (if (and (not (null ls)) (equal (car ls) "APS1"))
-        (cols-check (cdr ls) cols (len cols))
-        -1)))
+      (cond
+        ((or (null ls) (not (equal (car ls) "APS1"))) -1)
+        ((and (not (null (cdr ls))) (equal (car (cdr ls)) "l inline")) (cols-check (cdr (cdr ls)) cols (len cols)))
+        (t (cols-check (cdr ls) cols (len cols))))))
 
   ;; Match the column lines against cols, then parse the index lines after them.
   (def- cols-check ((ls (list str)) (cols (list PCol)) (ncols i64)) -> i64
@@ -456,8 +463,25 @@
     (let* ((types (pack-types cols 0 0))
            (ncols (len cols)))
       (if (and (fx>= types 0) (fx> ncols 0) (fx<= ncols 20) (fx<= (len dir) 336) (names-ok-p cols))
-        (open-checked dir cols frames sync types)
+        (open-checked dir cols frames sync types nil)
         (dead-state (PS-ERR-SCHEMA)))))
+
+  ;; pschema-open, creating a new table as an inline table (exp.db.pager_inline: rows of at most 64 encoded bytes live in
+  ;; the primary B+Tree leaves, larger ones in heap.dat), with pschema-open-mmap's mappings when mapped. An existing
+  ;; table keeps the layout recorded in its schema.aps, whichever open created it. Rows of an inline table are read with
+  ;; pschema-cur-row right after pschema-get (an inline row's loc is its head word, which pschema-row cannot read).
+  (def pschema-open-inline ((dir str) (cols (list PCol)) (frames i64) (sync i64) (mapped bool)) -> !i64-vec
+    (!fs !fs-ro !try)
+    (let* ((types (pack-types cols 0 0))
+           (ncols (len cols))
+           ((s0 !i64-vec) (if (and (fx>= types 0) (fx> ncols 0) (fx<= ncols 20) (fx<= (len dir) 336) (names-ok-p cols))
+                            (open-checked dir cols frames sync types t)
+                            (dead-state (PS-ERR-SCHEMA)))))
+      (if (or (not mapped) (not (fx= (rd s0 (ux magic)) 1)) (errp s0)) s0 (heap-remap (mm/pager-mmap-attach s0) t))))
+
+  ;; True when the table is an inline table (a borrow of the state).
+  (def pschema-inline-p ((st &i64-vec)) -> bool
+    (fx= (fxand (rd st (ux sync)) 2) 2))
 
   ;; A closed state (magic 0, heap fd -1, no pager files) carrying error e, sized for every register and the scan
   ;; buffer so each operation reads it safely and returns it unchanged.
@@ -468,18 +492,19 @@
   ;; Open error of a well-shaped table: 0, PS-ERR-IO, or PS-ERR-SCHEMA when schema.aps is empty, malformed or names
   ;; other columns, or is missing beside stored rows or heap bytes. Only a missing schema.aps of an empty table is
   ;; (re)written, so an existing table's index metadata is never overwritten.
-  (def- open-code ((dir str) (cols (list PCol)) (rs (pair i64 str)) (empty bool)) -> i64 (!fs !try)
+  (def- open-code ((dir str) (cols (list PCol)) (rs (pair i64 str)) (empty bool) (inl bool)) -> i64 (!fs !try)
     (let ((code (car rs)))
       (cond
         ((fx= code 0) (if (fx< (schema-idx (cdr rs) cols) 0) (PS-ERR-SCHEMA) 0))
         ((not (fx= code 1)) code)
         ((not empty) (PS-ERR-SCHEMA))
-        ((schema-write dir (schema-text cols 0)) 0)
+        ((schema-write dir (schema-text cols 0 inl)) 0)
         (t (PS-ERR-IO)))))
 
-  ;; Open the pager, then the heap, then validate (or, for a new table, create) schema.aps. On a pager failure the
-  ;; pager has already closed its files; on any later failure the heap fd and the pager are closed without a flush.
-  (def- open-checked ((dir str) (cols (list PCol)) (frames i64) (sync i64) (types i64)) -> !i64-vec
+  ;; Open the pager, then the heap, then validate (or, for a new table, create with layout inl) schema.aps; the sync
+  ;; register gets bit 1 for an inline table. On a pager failure the pager has already closed its files; on any later
+  ;; failure the heap fd and the pager are closed without a flush.
+  (def- open-checked ((dir str) (cols (list PCol)) (frames i64) (sync i64) (types i64) (inl bool)) -> !i64-vec
     (!fs !fs-ro !try)
     (let* (((s0 !i64-vec) (pg/pager-open dir frames sync))
            (pok (fx= (rd s0 (pg/pager-ix-err)) 0))
@@ -487,9 +512,12 @@
            (tail (if (fx>= hfd 0) (fd-size hfd) -1))
            (rs (if (fx>= tail 0) (schema-read dir) (cons (PS-ERR-IO) "")))
            (empty (and (fx= tail 0) (fx= (rd s0 (pg/pager-ix-rows)) 0)))
-           (e (cond ((not pok) 0) ((fx< tail 0) (PS-ERR-IO)) (t (open-code dir cols rs empty))))
+           (e (cond ((not pok) 0) ((fx< tail 0) (PS-ERR-IO)) (t (open-code dir cols rs empty inl))))
            (idx (if (and pok (fx= e 0)) (schema-idx (cdr rs) cols) 0))
-           ((s1 !i64-vec) (wr (wr (wr (wr (wr s0 (ux magic) (if pok 1 0)) (ux hfd) hfd) (ux htail) tail) (ux sync) sync) (ux ncols) (len cols)))
+           (mode (if (if (fx= (car rs) 1) inl (schema-inl-p (cdr rs))) 2 0))
+           ((s1 !i64-vec) (wr (wr (wr (wr (wr s0 (ux magic) (if pok 1 0)) (ux hfd) hfd) (ux htail) tail) (ux sync)
+                                  (fx+ (if (fx= sync 1) 1 0) mode))
+                              (ux ncols) (len cols)))
            ((s2 !i64-vec) (dir-pack (wr (wr s1 (ux types) types) (ux idx) (if (fx< idx 0) 0 idx)) dir 0)))
       (cond
         ((not pok) (sync-err s2))
@@ -504,27 +532,42 @@
   ;; Covering slots of the table (bit s - 1 for slot s), a borrow of the state.
   (defmacro st-cov (st) `(cov-bits (rd ,st (ux idx))))
 
+  ;; True for an inline table (bit 1 of the sync register), a borrow of the state.
+  (defmacro inl-p (st) `(fx= (fxand (rd ,st (ux sync)) 2) 2))
+
+  ;; Slots kept exact (bit s - 1 for slot s): the covering slots, or every used slot of an inline table (whose index
+  ;; entries carry head words instead of unique heap locs, so they are never left behind to be filtered).
+  (defmacro st-exact (st) `(if (inl-p ,st) (used-bits (rd ,st (ux idx)) 1 0) (st-cov ,st)))
+
+  ;; Bits (slot s at bit s - 1) of the used slots of the packed index word from s.
+  (def- used-bits ((idx i64) (s i64) (acc i64)) -> i64
+    (cond
+      ((fx> s 7) acc)
+      ((fx>= (slot-col idx s) 0) (used-bits idx (fx+ s 1) (fxor acc (fxshl 1 (fx- s 1)))))
+      (t (used-bits idx (fx+ s 1) acc))))
+
   ;; Before the first change after a commit point of a table with a covering index: stage the dirty marker (pager key
   ;; -1 = 1), so any WAL prefix holding part of the change also holds the marker.
   (def- mark-dirty ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
-    (if (or (fx= (st-cov st) 0) (fx= (rd st (ux dirty)) 1) (errp st)) st (wr (pg/pager-put st -1 1) (ux dirty) 1)))
+    (if (or (fx= (st-exact st) 0) (fx= (rd st (ux dirty)) 1) (errp st)) st (wr (pg/pager-put st -1 1) (ux dirty) 1)))
 
   ;; At a commit point: stage the marker reset after every change it covers.
   (def- mark-clean ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
     (if (or (fx= (rd st (ux dirty)) 0) (errp st)) st (wr (pg/pager-put st -1 0) (ux dirty) 0)))
 
-  ;; Clear and rebuild every covering slot from s on from the stored rows.
+  ;; Clear and rebuild every exact slot (covering, or any slot of an inline table) from s on from the stored rows.
   (def- cov-rebuild ((st !i64-vec) (s i64)) -> !i64-vec (!fs !fs-ro !try)
     (let ((idx (rd st (ux idx))))
       (cond
         ((or (fx> s 7) (errp st)) st)
-        ((cov-p idx s) (cov-rebuild (build-all (slot-clear st s (fxshl s 57)) s (slot-col idx s) 0) (fx+ s 1)))
+        ((and (fx>= (slot-col idx s) 0) (or (inl-p st) (cov-p idx s)))
+         (cov-rebuild (build-slot (slot-clear st s (fxshl s 57)) s (slot-col idx s)) (fx+ s 1)))
         (t (cov-rebuild st (fx+ s 1))))))
 
   ;; After a successful open: a recovered dirty marker means a crash may have kept part of a change, so the covering
   ;; slots are rebuilt from the rows and the marker reset is committed before the table is handed out.
   (def- cov-recover ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
-    (if (fx= (st-cov st) 0)
+    (if (fx= (st-exact st) 0)
       st
       (let* (((s1 !i64-vec) (pg/pager-get st -1))
              (dirty (and (fx= (rd s1 (pg/pager-ix-found)) 1) (fx= (rd s1 (pg/pager-ix-val)) 1))))
@@ -560,7 +603,7 @@
   (def pschema-commit ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
     (cond
       ((errp st) st)
-      ((and (fx= (rd st (ux sync)) 1) (fx< (fd-fdatasync (rd st (ux hfd))) 0)) (set-err st (PS-ERR-IO)))
+      ((and (fx= (fxand (rd st (ux sync)) 1) 1) (fx< (fd-fdatasync (rd st (ux hfd))) 0)) (set-err st (PS-ERR-IO)))
       (t (heap-remap (sync-err (mm/pager-mmap-commit (mark-clean st))) nil))))
 
   ;; Checkpoint: fdatasync the heap, then pg/pager-checkpoint (WAL, dirty pages and meta page, all synced).
@@ -689,7 +732,7 @@
   ;; covering indexes are kept exact (see put-rows). The count register gets the number of new pks; durable at the
   ;; next pschema-commit.
   (def pschema-put-batch ((st !i64-vec) (rows (vec dbt/DbRow))) -> !i64-vec (!fs !fs-ro !try)
-    (put-rows st rows t))
+    (if (inl-p st) (inl-put st rows) (put-rows st rows t)))
 
   ;; pschema-put-batch. With a covering index and maint, a batch whose pks are not strictly ascending or that meets a
   ;; stored pk takes cov-batch (entries from each pk's final row, superseded entries removed); a batch of fresh
@@ -796,6 +839,7 @@
     (cond
       ((errp st) st)
       ((or (fx< pk 0) (fx> pk (pschema-max-pk))) (wr (wr st (ux found) 0) (ux loc) 0))
+      ((inl-p st) (inl-get st pk))
       (t
        (let* (((s1 !i64-vec) (mm/pager-mmap-get st pk))
               (f (rd s1 (pg/pager-ix-found)))
@@ -828,7 +872,7 @@
       (cond
         ((errp st) st)
         ((not (fx= e 0)) (set-err st e))
-        ((fx= (rd st (ux idx)) 0)
+        ((or (inl-p st) (fx= (rd st (ux idx)) 0))
          (let* (((s1 !i64-vec) (pschema-put-batch st (vec row)))
                 (new (rd s1 (ux count))))
            (wr s1 (ux found) new)))
@@ -846,6 +890,7 @@
     (cond
       ((errp st) st)
       ((or (fx< pk 0) (fx> pk (pschema-max-pk))) (wr st (ux found) 0))
+      ((inl-p st) (inl-del st pk))
       (t
        (let* (((s0 !i64-vec) (mark-dirty st))
               ((s1 !i64-vec) (if (fx= (rd s0 (ux idx)) 0) (wr s0 (pg/pager-ix-found) 0) (mm/pager-mmap-get s0 pk)))
@@ -855,8 +900,9 @@
               ((s3 !i64-vec) (if (null old) s2 (idx-drop-old s2 old nil 1))))
          (sync-err (wr s3 (ux found) f))))))
 
-  ;; Primary key range scan over lo <= pk <= hi, at most limit (<= 1024) rows: the count register and the scan
-  ;; buffer get the (pk, loc) pairs in pk order, the next register the pk to resume from (-1 when done).
+  ;; Primary key range scan over lo <= pk <= hi, at most limit (<= 1024; <= 512 for an inline table) rows: the count
+  ;; register and the scan buffer get the (pk, loc) pairs in pk order, the next register the pk to resume from (-1 when
+  ;; done).
   (def pschema-scan-range ((st !i64-vec) (lo i64) (hi i64) (limit i64)) -> !i64-vec (!fs !fs-ro !try)
     (let ((l (if (fx< lo 0) 0 lo))
           (h (if (fx> hi (pschema-max-pk)) (pschema-max-pk) hi))
@@ -864,6 +910,7 @@
       (cond
         ((errp st) st)
         ((or (fx> l h) (fx= lim 0)) (wr (wr st (ux count) 0) (ux next) -1))
+        ((inl-p st) (inl-scan st l h lim))
         (t
          (let* (((s1 !i64-vec) (mm/pager-mmap-scan st l h lim))
                 (n (rd s1 (pg/pager-ix-scan-n)))
@@ -916,6 +963,10 @@
            ((s2 !i64-vec) (if (fx> n 0) (build-chunk s1 s c 0 n nil nil) s1)))
       (if (or (errp s2) (fx< n 1024) (fx>= last (pschema-max-pk))) s2 (build-all s2 s c (fx+ last 1)))))
 
+  ;; Index every stored row for slot s on column c (the inline-table walk for an inline table).
+  (def- build-slot ((st !i64-vec) (s i64) (c i64)) -> !i64-vec (!fs !fs-ro !try)
+    (if (inl-p st) (inl-build-all st s c 0) (build-all st s c 0)))
+
   ;; Create a secondary index on column c (i64, f64, str or bool) over the rows already stored, commit it, then
   ;; record it in schema.aps, so a crash before that leaves only entries the next build of the slot clears.
   (def pschema-idx-create ((st !i64-vec) (c i64)) -> !i64-vec (!fs !fs-ro !try)
@@ -937,7 +988,7 @@
         ((errp st) st)
         ((not ok) (set-err st (PS-ERR-IDX)))
         (t
-         (let* (((s1 !i64-vec) (build-all (slot-clear st s (fxshl s 57)) s c 0))
+         (let* (((s1 !i64-vec) (build-slot (slot-clear st s (fxshl s 57)) s c))
                 ((s2 !i64-vec) (pschema-commit s1))
                 (idx1 (fxor idx (fxshl (fx+ c 1) (fx* (fx- s 1) 5))))
                 (idx2 (if cov (fxor idx1 (fxshl 1 (fx+ 40 s))) idx1)))
@@ -954,11 +1005,11 @@
            (out (cat head (strbuf-to-str (idx-lines (strbuf-new 64) (rd st (ux idx)) 1)))))
       (if (and (not (null ls)) (equal (car ls) "APS1") (schema-write dir out)) st (set-err st (PS-ERR-IO)))))
 
-  ;; The "APS1" and column lines of ls, newline-terminated.
+  ;; The "APS1", layout and column lines of ls, newline-terminated.
   (def- keep-col-lines ((ls (list str)) (sb !strbuf)) -> str
     (cond
       ((null ls) (strbuf-to-str sb))
-      ((or (equal (car ls) "APS1") (string-eq-at (car ls) 0 "c ")) (keep-col-lines (cdr ls) (strbuf-push-str! (strbuf-push-str! sb (car ls)) "\n")))
+      ((or (equal (car ls) "APS1") (equal (car ls) "l inline") (string-eq-at (car ls) 0 "c ")) (keep-col-lines (cdr ls) (strbuf-push-str! (strbuf-push-str! sb (car ls)) "\n")))
       (t (keep-col-lines (cdr ls) sb))))
 
   ;; Shared index query state: slot s on column c (type tc), the value bounds lov <= v <= hiv, their prefixes plo /
@@ -1035,13 +1086,13 @@
         (t
          (let* ((plo (val-prefix lo))
                 (phi (val-prefix hi))
-                (cov (cov-p (rd st (ux idx)) s))
+                (cov (or (inl-p st) (cov-p (rd st (ux idx)) s)))
                 (q (make-iq s c tc lo hi plo phi (ikey s phi (PKMASK)) cov))
                 (k0 (if (fx< from (ikey s plo 0)) (ikey s plo 0) from)))
            (cond
              ((fx> k0 (iq-khi q)) (wr (wr st (ux count) 0) (ux next) -1))
              ((and cov (exact-bucket-p tc plo) (exact-bucket-p tc phi)) (sync-err (iq-direct st k0 (iq-khi q) lim)))
-             (t (let* (((s1 !i64-vec) (iq-run st q k0 0 lim))
+             (t (let* (((s1 !i64-vec) (if (inl-p st) (inl-iq-run st q k0 0 lim) (iq-run st q k0 0 lim)))
                        (n (rd s1 (ux count))))
                   (sync-err (results-down s1 0 n))))))))))
 
@@ -1080,4 +1131,342 @@
   ;; pschema-idx-lookup on a covering index (PS-ERR-IDX when column c has none).
   (def pschema-index-eq-covering ((st !i64-vec) (c i64) (v dbt/DbVal) (limit i64) (from i64)) -> !i64-vec
     (!fs !fs-ro !try)
-    (pschema-index-range-covering st c v v limit from)))
+    (pschema-index-range-covering st c v v limit from))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 9. Inline tables (exp.db.pager_inline): small rows live in the primary B+Tree leaves
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pager key of slot j (31: the head) of pk in an inline table.
+  (defmacro rkey (pk j) `(fx+ (fx* ,pk 32) ,j))
+
+  ;; What a pk held before an inline put or delete: its head (0: none), every pager key it owned (orphans of an
+  ;; interrupted write included) and its decoded row (nil without an index, whose upkeep is the only reader).
+  (struct IOld (head i64) (keys (list i64)) (row (? dbt/DbRow)))
+
+  ;; The planned staging of an inline put: heads of the final rows (in order), pager keys and values to put, stale
+  ;; keys to delete afterwards, and the number of new pks.
+  (struct IPlan (heads (list i64)) (ks (list i64)) (vs (list i64)) (dels (list i64)) (new i64))
+
+  ;; Append the data words of keys k0 .. k0 + m - 1 among scan pairs [i, i1) (smaller orphan keys are skipped) to the
+  ;; row bytes in sb; "" when a key is missing or a word is out of range. A borrow of the state.
+  (def- buf-bytes ((st &i64-vec) (i i64) (i1 i64) (k0 i64) (m i64) (sb !strbuf)) -> str
+    (cond
+      ((fx<= m 0) (strbuf-to-str sb))
+      ((fx>= i i1) "")
+      (t
+       (let ((k (rd st (pg/pager-ix-scan-key i)))
+             (w (rd st (pg/pager-ix-scan-val i))))
+         (cond
+           ((fx< k k0) (buf-bytes st (fx+ i 1) i1 k0 m sb))
+           ((and (fx= k k0) (il/inl-word-ok-p w)) (buf-bytes st (fx+ i 1) i1 (fx+ k0 1) (fx- m 1) (il/inl-push-word sb w)))
+           (t ""))))))
+
+  ;; The row of pk with head h: decoded from its data entries among scan pairs [i0, i1) for an inline head, read from
+  ;; the heap for a positive loc; nil when an entry is missing or the bytes do not decode. A borrow of the state.
+  (def- buf-row ((st &i64-vec) (i0 i64) (i1 i64) (pk i64) (h i64)) -> (? dbt/DbRow) (!fs-ro !try)
+    (if (fx> h 0)
+      (st-row st h pk)
+      (let* ((k (il/inl-head-count h))
+             (ok (il/inl-head-ok-p h))
+             (bs (if ok (buf-bytes st i0 i1 (rkey pk (il/inl-head-base h)) (fx- k 1) (il/inl-push-head (strbuf-new 72) h)) ""))
+             (vs (if (fx> (len bs) 0) (il/inl-decode-bytes bs k (rd st (ux types)) (rd st (ux ncols))) nil)))
+        (if (null vs) nil (dbt/make-dbrow pk vs)))))
+
+  ;; The row pschema-get just found for pk, or nil when it found none: read through the heap mapping (or pread) for a
+  ;; heap loc, decoded from the leaf entries an inline table's lookup left in the scan buffer for an inline head. Call
+  ;; it before any other operation reuses the buffer. A borrow of the state.
+  (def pschema-cur-row ((st &i64-vec) (pk i64)) -> (? dbt/DbRow) (!fs-ro !try)
+    (let ((loc (rd st (ux loc))))
+      (cond
+        ((or (not (fx= (rd st (ux found)) 1)) (fx= loc 0)) nil)
+        ((fx> loc 0) (st-row st loc pk))
+        (t (buf-row st 0 (rd st (pg/pager-ix-scan-n)) pk loc)))))
+
+  ;; Range read of pk's 32 keys (through the mapping when there is one) into the scan buffer; found = 1 and loc = the
+  ;; head when it is present (the head is the last entry).
+  (def- inl-get ((st !i64-vec) (pk i64)) -> !i64-vec (!fs !fs-ro !try)
+    (let* (((s1 !i64-vec) (mm/pager-mmap-run st (rkey pk 0) (rkey pk 31)))
+           (n (rd s1 (pg/pager-ix-scan-n)))
+           (hit (and (fx> n 0) (fx= (rd s1 (pg/pager-ix-scan-key (fx- n 1))) (rkey pk 31))))
+           (h (if hit (rd s1 (pg/pager-ix-scan-val (fx- n 1))) 0)))
+      (sync-err (wr (wr s1 (ux found) (if hit 1 0)) (ux loc) h))))
+
+  ;; Keys of scan pairs i .. n-1, in order.
+  (def- scan-keys ((st &i64-vec) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) (reverse acc) (scan-keys st (fx+ i 1) n (cons (rd st (pg/pager-ix-scan-key i)) acc))))
+
+  ;; Insert or overwrite the rows of an inline table (all checked first). A batch of fresh, strictly ascending pks (a
+  ;; load: one range read finds nothing in its key span) needs no lookups; otherwise each pk's final row is planned
+  ;; against what the pk holds (inl-gather). Rows over INL-MAX bytes go to the heap.
+  (def- inl-put ((st !i64-vec) (rows (vec dbt/DbRow))) -> !i64-vec (!fs !fs-ro !try)
+    (let* ((n (len rows))
+           (e (if (errp st) 0 (rows-check rows 0 n (rd st (ux ncols)) (rd st (ux types))))))
+      (cond
+        ((errp st) st)
+        ((not (fx= e 0)) (set-err st e))
+        ((fx= n 0) (wr st (ux count) 0))
+        (t
+         (let* ((rl (vec-to-list rows))
+                (lo (dbt/dbrow-pk (car rl)))
+                (hi (asc-last (cdr rl) lo))
+                ((s1 !i64-vec) (if (fx< hi 0) (wr st (ux found) 1) (inl-probe st lo hi))))
+           (if (fx= (rd s1 (ux found)) 0)
+             (inl-apply s1 rl (fresh-olds rl nil))
+             (let ((fin (final-rows rl 0 (last-pos rl 0 (map)) nil)))
+               (inl-gather s1 fin fin nil))))))))
+
+  ;; found = 1 when any pager key of pks lo..hi exists (one range read with limit 1).
+  (def- inl-probe ((st !i64-vec) (lo i64) (hi i64)) -> !i64-vec (!fs !fs-ro !try)
+    (let (((s1 !i64-vec) (mm/pager-mmap-scan st (rkey lo 0) (rkey hi 31) 1)))
+      (wr s1 (ux found) (if (fx> (rd s1 (pg/pager-ix-scan-n)) 0) 1 0))))
+
+  ;; An empty IOld per row of rl.
+  (def- fresh-olds ((rl (list dbt/DbRow)) (acc (list IOld))) -> (list IOld)
+    (if (null rl) (reverse acc) (fresh-olds (cdr rl) (cons (make-iold 0 nil nil) acc))))
+
+  ;; The rows of rl that are the last of their pk (batch position from i), in batch order.
+  (def- final-rows ((rl (list dbt/DbRow)) (i i64) (last (map i64 i64)) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+    (cond
+      ((null rl) (reverse acc))
+      ((fx= (get-or last (dbt/dbrow-pk (car rl)) -1) i) (final-rows (cdr rl) (fx+ i 1) last (cons (car rl) acc)))
+      (t (final-rows (cdr rl) (fx+ i 1) last acc))))
+
+  ;; Read what the pk of every row in rest holds (one range read each), then inl-apply; an old row an index needs that
+  ;; does not decode is PS-ERR-CORRUPT before anything is staged.
+  (def- inl-gather ((st !i64-vec) (rest (list dbt/DbRow)) (fin (list dbt/DbRow)) (acc (list IOld))) -> !i64-vec
+    (!fs !fs-ro !try)
+    (if (or (null rest) (errp st))
+      (if (errp st) st (inl-apply st fin (reverse acc)))
+      (let* ((pk (dbt/dbrow-pk (car rest)))
+             ((s1 !i64-vec) (mm/pager-mmap-run st (rkey pk 0) (rkey pk 31)))
+             (n (rd s1 (pg/pager-ix-scan-n)))
+             (hit (and (fx> n 0) (fx= (rd s1 (pg/pager-ix-scan-key (fx- n 1))) (rkey pk 31))))
+             (h (if hit (rd s1 (pg/pager-ix-scan-val (fx- n 1))) 0))
+             (ks (scan-keys s1 0 n nil))
+             (row (if (and hit (fx> (rd s1 (ux idx)) 0)) (buf-row s1 0 n pk h) nil)))
+        (if (and hit (fx> (rd s1 (ux idx)) 0) (null row))
+          (set-err s1 (PS-ERR-CORRUPT))
+          (inl-gather s1 (cdr rest) fin (cons (make-iold h ks row) acc))))))
+
+  ;; Encodings of the rows of rl, in order.
+  (def- map-enc ((rl (list dbt/DbRow)) (acc (list str))) -> (list str)
+    (if (null rl) (reverse acc) (map-enc (cdr rl) (cons (il/inl-encode (dbt/dbrow-vals (car rl))) acc))))
+
+  ;; Heap payloads of the rows whose encoding exceeds INL-MAX, in order, or nil when one exceeds 65,519 bytes (the
+  ;; second element is t when every payload fits).
+  (def- heap-rows ((rl (list dbt/DbRow)) (bss (list str)) (acc (list str))) -> (pair bool (list str))
+    (cond
+      ((null rl) (cons t (reverse acc)))
+      ((fx<= (len (car bss)) (il/INL-MAX)) (heap-rows (cdr rl) (cdr bss) acc))
+      (t
+       (let ((p (enc-payload (car rl))))
+         (if (fx> (fx+ (len p) 16) 65535) (cons nil nil) (heap-rows (cdr rl) (cdr bss) (cons p acc)))))))
+
+  ;; Plan the final rows fin against what their pks held (olds), append the heap records of the large ones with one
+  ;; write, then stage everything (inl-stage).
+  (def- inl-apply ((st !i64-vec) (fin (list dbt/DbRow)) (olds (list IOld))) -> !i64-vec (!fs !fs-ro !try)
+    (let* ((bss (map-enc fin nil))
+           (hr (heap-rows fin bss nil))
+           (ps (cdr hr)))
+      (cond
+        ((errp st) st)
+        ((not (car hr)) (set-err st (PS-ERR-SIZE)))
+        (t
+         (let* ((locs (plan-locs ps (rd st (ux htail)) 0 nil))
+                ((s1 !i64-vec) (if (null ps) st (heap-put st ps locs)))
+                (pl (inl-entries fin bss olds locs (make-iplan nil nil nil nil 0))))
+           (if (errp s1) s1 (inl-stage s1 fin olds pl)))))))
+
+  ;; Pager keys of data slots base + j - 1 for j in j..k-1 of pk, consed onto acc.
+  (def- data-keys ((pk i64) (base i64) (j i64) (k i64) (acc (list i64))) -> (list i64)
+    (if (fx>= j k) acc (data-keys pk base (fx+ j 1) k (cons (rkey pk (fx+ base (fx- j 1))) acc))))
+
+  ;; Data words j..k-1 of encoding bs, consed onto acc (aligned with data-keys).
+  (def- data-vals ((bs str) (j i64) (k i64) (acc (list i64))) -> (list i64)
+    (if (fx>= j k) acc (data-vals bs (fx+ j 1) k (cons (il/inl-data bs j) acc))))
+
+  ;; Old keys to delete after the new row is staged: every key but the head hk and the new data keys [lo, hi).
+  (def- stale-keys ((ks (list i64)) (lo i64) (hi i64) (hk i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((null ks) acc)
+      ((or (fx= (car ks) hk) (and (fx>= (car ks) lo) (fx< (car ks) hi))) (stale-keys (cdr ks) lo hi hk acc))
+      (t (stale-keys (cdr ks) lo hi hk (cons (car ks) acc)))))
+
+  ;; Plan each final row: an inline row's data words go to slots disjoint from the old inline row's (below them when
+  ;; they fit, else above), so a crash between the new words and the new head keeps the old row whole; a heap row's head
+  ;; is its next planned loc. Every other key the pk owned becomes stale.
+  (def- inl-entries ((fin (list dbt/DbRow)) (bss (list str)) (olds (list IOld)) (locs (list i64)) (acc IPlan)) -> IPlan
+    (if (null fin)
+      (make-iplan (reverse (iplan-heads acc)) (reverse (iplan-ks acc)) (reverse (iplan-vs acc)) (iplan-dels acc) (iplan-new acc))
+      (let* ((pk (dbt/dbrow-pk (car fin)))
+             (bs (car bss)) (h0 (iold-head (car olds)))
+             (k (if (fx<= (len bs) (il/INL-MAX)) (il/inl-count (len bs)) 0)) (d (fx- k 1))
+             (ob (if (fx< h0 0) (il/inl-head-base h0) 31))
+             (od (if (fx< h0 0) (fx- (il/inl-head-count h0) 1) 0))
+             (base (if (fx>= ob d) (fx- ob d) (fx+ ob od)))
+             (head (if (fx> k 0) (il/inl-head bs k base) (car locs)))
+             (ks (cons (rkey pk 31) (data-keys pk base 1 k (iplan-ks acc))))
+             (vs (cons head (data-vals bs 1 k (iplan-vs acc))))
+             (dels (stale-keys (iold-keys (car olds)) (rkey pk base) (rkey pk (fx+ base d)) (rkey pk 31) (iplan-dels acc))))
+        (inl-entries (cdr fin) (cdr bss) (cdr olds) (if (fx> k 0) locs (cdr locs))
+                     (make-iplan (cons head (iplan-heads acc)) ks vs dels (fx+ (iplan-new acc) (if (fx= h0 0) 1 0)))))))
+
+  ;; Stage a planned put in the crash-safe order: the dirty marker, the new index entries, the data words and heads
+  ;; (one pager batch, so a pk's data words precede its head), the stale keys, then the old index entries.
+  (def- inl-stage ((st !i64-vec) (fin (list dbt/DbRow)) (olds (list IOld)) (pl IPlan)) -> !i64-vec (!fs !fs-ro !try)
+    (let* (((s0 !i64-vec) (mark-dirty st))
+           ((s1 !i64-vec) (if (errp s0) s0 (idx-put-all s0 fin (iplan-heads pl) 1)))
+           ((s2 !i64-vec) (if (errp s1) s1 (pg/pager-put-batch s1 (i64-vec-from-list (iplan-ks pl)) (i64-vec-from-list (iplan-vs pl)))))
+           ((s3 !i64-vec) (keys-del-list s2 (iplan-dels pl)))
+           ((s4 !i64-vec) (drop-iolds s3 olds fin)))
+      (sync-err (wr s4 (ux count) (iplan-new pl)))))
+
+  ;; Delete every pager key of ks.
+  (def- keys-del-list ((st !i64-vec) (ks (list i64))) -> !i64-vec (!fs !fs-ro !try)
+    (if (or (null ks) (errp st)) st (keys-del-list (pg/pager-del st (car ks)) (cdr ks))))
+
+  ;; idx-drop-old for every replaced row that had a stored (decoded) row.
+  (def- drop-iolds ((st !i64-vec) (olds (list IOld)) (fin (list dbt/DbRow))) -> !i64-vec (!fs !fs-ro !try)
+    (if (or (null olds) (errp st))
+      st
+      (let ((old (iold-row (car olds))))
+        (if (null old) (drop-iolds st (cdr olds) (cdr fin)) (drop-iolds (idx-drop-old st old (car fin) 1) (cdr olds) (cdr fin))))))
+
+  ;; pschema-del of an inline table: the head goes first (the row is gone at that WAL record), then every other key of
+  ;; the pk (orphans included), then its index entries; found = 1 when the head was present.
+  (def- inl-del ((st !i64-vec) (pk i64)) -> !i64-vec (!fs !fs-ro !try)
+    (let* (((s0 !i64-vec) (mark-dirty st))
+           ((s1 !i64-vec) (mm/pager-mmap-run s0 (rkey pk 0) (rkey pk 31)))
+           (n (rd s1 (pg/pager-ix-scan-n)))
+           (hit (and (fx> n 0) (fx= (rd s1 (pg/pager-ix-scan-key (fx- n 1))) (rkey pk 31))))
+           (h (if hit (rd s1 (pg/pager-ix-scan-val (fx- n 1))) 0))
+           (ks (scan-keys s1 0 (if hit (fx- n 1) n) nil))
+           (row (if (and hit (fx> (rd s1 (ux idx)) 0)) (buf-row s1 0 n pk h) nil)))
+      (if (and hit (fx> (rd s1 (ux idx)) 0) (null row))
+        (set-err s1 (PS-ERR-CORRUPT))
+        (let* (((s2 !i64-vec) (if hit (pg/pager-del s1 (rkey pk 31)) s1))
+               ((s3 !i64-vec) (keys-del-list s2 ks))
+               ((s4 !i64-vec) (if (null row) s3 (idx-drop-old s3 row nil 1))))
+          (sync-err (wr s4 (ux found) (if hit 1 0)))))))
+
+  ;; pschema-scan-range of an inline table (at most 512 rows per call): one masked mapped scan keeps only the heads;
+  ;; without a mapping, range reads of 512 entries move the heads of pks l..h to result slots 512.., then down.
+  (def- inl-scan ((st !i64-vec) (l i64) (h i64) (lim0 i64)) -> !i64-vec (!fs !fs-ro !try)
+    (let* ((lim (if (fx> lim0 512) 512 lim0))
+           ((s0 !i64-vec) (mm/pager-mmap-scan-mask st (rkey l 0) (rkey h 31) lim 31)))
+      (if (fx= (rd s0 (mm/pager-ix-mmap-served)) 1)
+        (let* ((n (rd s0 (pg/pager-ix-scan-n)))
+               ((s1 !i64-vec) (pk-strip-heads s0 0 n))
+               (last (if (fx> n 0) (rd s1 (pg/pager-ix-scan-key (fx- n 1))) h)))
+          (sync-err (wr (wr s1 (ux count) n) (ux next) (if (and (fx= n lim) (fx< last h)) (fx+ last 1) -1))))
+        (let* (((s1 !i64-vec) (inl-scan-run s0 (rkey l 0) h 0 lim))
+               (cnt (rd s1 (ux count))))
+          (sync-err (results-down s1 0 cnt))))))
+
+  ;; Replace the head keys of scan pairs i .. n-1 by their pks.
+  (def- pk-strip-heads ((st !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n)
+      st
+      (let* ((o (pg/pager-ix-scan-key i))
+             (k (rd st o)))
+        (pk-strip-heads (wr st o (fxshr k 5)) (fx+ i 1) n))))
+
+  ;; Range reads from key from up to pk h's head, picking heads until lim results or the end of the range.
+  (def- inl-scan-run ((st !i64-vec) (from i64) (h i64) (cnt i64) (lim i64)) -> !i64-vec (!fs !fs-ro !try)
+    (let* ((khi (rkey h 31))
+           ((s1 !i64-vec) (mm/pager-mmap-scan st from khi 512))
+           (n (rd s1 (pg/pager-ix-scan-n)))
+           (last (if (fx> n 0) (rd s1 (pg/pager-ix-scan-key (fx- n 1))) khi))
+           ((s2 !i64-vec) (head-pick s1 0 n cnt lim h))
+           (c2 (rd s2 (ux count))))
+      (cond
+        ((errp s2) s2)
+        ((fx> (rd s2 (ux next)) -2) s2)
+        ((or (fx< n 512) (fx>= last khi)) (wr s2 (ux next) -1))
+        (t (inl-scan-run s2 (fx+ last 1) h c2 lim)))))
+
+  ;; Move the heads among scan pairs i..n-1 to result slots 512 + cnt as (pk, head); at lim results the next register
+  ;; gets the pk after the last (-1 past h), else -2; the count register gets the results so far.
+  (def- head-pick ((st !i64-vec) (i i64) (n i64) (cnt i64) (lim i64) (h i64)) -> !i64-vec
+    (cond
+      ((fx>= i n) (wr (wr st (ux count) cnt) (ux next) -2))
+      ((not (fx= (fxand (rd st (pg/pager-ix-scan-key i)) 31) 31)) (head-pick st (fx+ i 1) n cnt lim h))
+      (t
+       (let* ((pk (fxshr (rd st (pg/pager-ix-scan-key i)) 5))
+              (v (rd st (pg/pager-ix-scan-val i)))
+              (o (pg/pager-ix-scan-key (fx+ 512 cnt)))
+              ((s1 !i64-vec) (wr (wr st o pk) (fx+ o 1) v)))
+         (if (fx>= (fx+ cnt 1) lim)
+           (wr (wr s1 (ux count) (fx+ cnt 1)) (ux next) (if (fx< pk h) (fx+ pk 1) -1))
+           (head-pick s1 (fx+ i 1) n (fx+ cnt 1) lim h))))))
+
+  ;; Index every row of an inline table from key from for slot s on column c, 512 pager entries per range read; a
+  ;; read that ends inside a pk's keys resumes at that pk's first key, so each row is decoded from one buffer.
+  (def- inl-build-all ((st !i64-vec) (s i64) (c i64) (from i64)) -> !i64-vec (!fs !fs-ro !try)
+    (let* (((s1 !i64-vec) (mm/pager-mmap-scan st from (rkey (pschema-max-pk) 31) 512))
+           (n (rd s1 (pg/pager-ix-scan-n)))
+           (lk (if (fx> n 0) (rd s1 (pg/pager-ix-scan-key (fx- n 1))) 0))
+           ((s2 !i64-vec) (if (fx> n 0) (inl-build-chunk s1 s c 0 0 n nil nil) s1))
+           (nx (if (fx= (fxand lk 31) 31) (fx+ lk 1) (rkey (fxshr lk 5) 0))))
+      (if (or (errp s2) (fx< n 512)) s2 (inl-build-all s2 s c nx))))
+
+  ;; Index the rows whose heads are among scan pairs i..n-1 (the current pk's keys start at pair g0), collecting the
+  ;; entries, then stage them as one pager batch; a head whose row does not decode is PS-ERR-CORRUPT.
+  (def- inl-build-chunk ((st !i64-vec) (s i64) (c i64) (i i64) (g0 i64) (n i64) (ks (list i64)) (vs (list i64)))
+      -> !i64-vec (!fs !fs-ro !try)
+    (if (fx>= i n)
+      (pg/pager-put-batch st (i64-vec-from-list ks) (i64-vec-from-list vs))
+      (let ((k (rd st (pg/pager-ix-scan-key i))))
+        (if (not (fx= (fxand k 31) 31))
+          (inl-build-chunk st s c (fx+ i 1) g0 n ks vs)
+          (let* ((pk (fxshr k 5))
+                 (h (rd st (pg/pager-ix-scan-val i)))
+                 (row (buf-row st g0 i pk h))
+                 (p (if (null row) -2 (val-prefix (at (dbt/dbrow-vals row) c)))))
+            (cond
+              ((fx= p -2) (set-err st (PS-ERR-CORRUPT)))
+              ((fx< p 0) (inl-build-chunk st s c (fx+ i 1) (fx+ i 1) n ks vs))
+              (t (inl-build-chunk st s c (fx+ i 1) (fx+ i 1) n (cons (ikey s p pk) ks) (cons h vs)))))))))
+
+  ;; (key, value) of scan pairs 0..i, in order.
+  (def- scan-pairs ((st &i64-vec) (i i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (fx< i 0) acc (scan-pairs st (fx- i 1) (cons (cons (rd st (pg/pager-ix-scan-key i)) (rd st (pg/pager-ix-scan-val i))) acc))))
+
+  ;; iq-run of an inline table, whose index entries are exact: each 512-entry chunk is copied out of the scan buffer
+  ;; first, because checking a candidate outside an exact prefix bucket reads its row through the buffer.
+  (def- inl-iq-run ((st !i64-vec) (q IQ) (from i64) (cnt i64) (limit i64)) -> !i64-vec (!fs !fs-ro !try)
+    (let* (((s1 !i64-vec) (mm/pager-mmap-scan st from (iq-khi q) 512))
+           (n (rd s1 (pg/pager-ix-scan-n)))
+           (last (if (fx> n 0) (rd s1 (pg/pager-ix-scan-key (fx- n 1))) 0))
+           (cands (scan-pairs s1 (fx- n 1) nil))
+           ((s2 !i64-vec) (inl-cand-loop s1 q cands cnt limit -1))
+           (c2 (rd s2 (ux count)))
+           (nx (rd s2 (ux next))))
+      (cond
+        ((errp s2) s2)
+        ((fx>= nx 0) s2)
+        ((or (fx< n 512) (fx>= last (iq-khi q))) (wr s2 (ux next) -1))
+        ((fx>= c2 limit) (wr s2 (ux next) (fx+ last 1)))
+        (t (inl-iq-run s2 q (fx+ last 1) c2 limit)))))
+
+  ;; cand-loop over the copied candidates (key . loc): an exact or strictly inner prefix bucket matches outright,
+  ;; anything else after a lookup of the row compares its value with the bounds; prevk is the last key checked.
+  (def- inl-cand-loop ((st !i64-vec) (q IQ) (cands (list (pair i64 i64))) (cnt i64) (limit i64) (prevk i64)) -> !i64-vec
+    (!fs !fs-ro !try)
+    (cond
+      ((or (null cands) (errp st)) (wr (wr st (ux count) cnt) (ux next) -2))
+      ((fx>= cnt limit) (wr (wr st (ux count) cnt) (ux next) (fx+ prevk 1)))
+      (t
+       (let* ((k (car (car cands)))
+              (pk (fxand k (PKMASK))) (p (fxand (fxshr k 31) (PMAX)))
+              (inner (or (exact-bucket-p (iq-tc q) p) (and (fx> p (iq-plo q)) (fx< p (iq-phi q)))))
+              ((s1 !i64-vec) (if inner st (inl-get st pk)))
+              (row (if inner nil (pschema-cur-row s1 pk)))
+              (v (if (null row) (dbt/DbNull) (at (dbt/dbrow-vals row) (iq-c q))))
+              (ok (or inner (and (not (null row)) (fx>= (dbt/dbval-compare v (iq-lov q)) 0)
+                                 (fx<= (dbt/dbval-compare v (iq-hiv q)) 0)))))
+         (if ok
+           (let ((o (pg/pager-ix-scan-key (fx+ 512 cnt))))
+             (inl-cand-loop (wr (wr s1 o pk) (fx+ o 1) (cdr (car cands))) q (cdr cands) (fx+ cnt 1) limit k))
+           (inl-cand-loop s1 q (cdr cands) cnt limit k)))))))
