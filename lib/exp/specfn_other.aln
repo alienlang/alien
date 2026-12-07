@@ -10,10 +10,10 @@
     specfn-zeta specfn-riemann-zeta specfn-legendre specfn-chebyshev-t specfn-chebyshev-u
     specfn-jacobi specfn-hermite specfn-laguerre specfn-gauss)
 
-  ;; Expands ascending polynomial coefficients into a typed Horner chain.
+  ;; Expands ascending polynomial coefficients into a left-nested typed Horner chain (1 live accumulator, zero spills).
   (defmacro horner (x &rest cs)
     (let ((go (lambda (self co)
-                (if (null (cdr co)) (car co) `(f64+ ,(car co) (f64* ,x ,(self self (cdr co))))))))
+                (if (null (cdr co)) (car co) `(f64+ (f64* ,x ,(self self (cdr co))) ,(car co))))))
       (go go cs)))
 
   ;; The scalar helpers below mirror exp.stats_num bit for bit as raw f64 calls: its exported helpers take boxed
@@ -37,15 +37,19 @@
   (def- halley-w ((x f64) (w f64) (left i64)) -> f64
     (let* ((a (f64+ 1.0 w)) (r0 (f64- w (f64* x (m/exp (f64* -1.0 w)))))
            (step (f64/ r0 (f64- a (f64* (f64/ (f64+ w 2.0) (f64* 2.0 a)) r0)))) (v (f64- w step))
-           (as (if (f64< step 0.0) (f64- 0.0 step) step)) (tol (f64* 2e-16 (if (f64< v 0.0) (f64- 0.0 v) v))))
+           (ns (f64- 0.0 step)) (as (if (f64> step ns) step ns))
+           (nv (f64- 0.0 v)) (av (if (f64> v nv) v nv))
+           (tol (f64* 2e-16 av)))
       (if (or (fx= left 0) (f64< as tol) (f64= as tol)) v (halley-w x v (fx- left 1)))))
 
   ;; Uses w+log(|w|)=log(|x|) so the lower branch and huge positive inputs never overflow exp. Stops once
-  ;; |step| <= 2e-16 |z|.
+  ;; |step| <= 2e-16 |z|. Keeps |w| inline in the m/log argument so w stays an unboxed raw f64 parameter.
   (def- log-halley-w ((lx f64) (w f64) (left i64)) -> f64
     (let* ((a (f64+ w 1.0)) (d (f64+ (f64- w lx) (m/log (if (f64< w 0.0) (f64- 0.0 w) w))))
            (step (f64/ (f64* w d) (f64+ a (f64/ d (f64* 2.0 a))))) (z (f64- w step))
-           (as (if (f64< step 0.0) (f64- 0.0 step) step)) (tol (f64* 2e-16 (if (f64< z 0.0) (f64- 0.0 z) z))))
+           (ns (f64- 0.0 step)) (as (if (f64> step ns) step ns))
+           (nz (f64- 0.0 z)) (az (if (f64> z nz) z nz))
+           (tol (f64* 2e-16 az)))
       (if (or (fx= left 0) (f64< as tol) (f64= as tol)) z (log-halley-w lx z (fx- left 1)))))
 
   ;; Constructs a seed on the correct branch, reducing branch-point cancellation with a split constant.
@@ -117,23 +121,50 @@
     (if (finite? x) (finite-result (if (f64< x 0.0) (f64* -1.0 (dawson-pos (f64* -1.0 x))) (dawson-pos x)))
       (r/Err "dawson: non-finite argument")))
 
-  ;; Euler-Maclaurin coefficients B_(2k)/(2k)! for k=1..12, in rising order.
-  (def- bernoulli-c ((k i64)) -> f64
-    (case k
-      ((1) 0.08333333333333333) ((2) -0.001388888888888889) ((3) 0.00003306878306878307)
-      ((4) -8.267195767195768e-7) ((5) 2.08767569878681e-8) ((6) -5.284190138687493e-10)
-      ((7) 1.3382536530684679e-11) ((8) -3.3896802963225827e-13) ((9) 8.586062056277845e-15)
-      ((10) -2.174868698558062e-16) ((11) 5.5090028283602295e-18) (else -1.3954464685812523e-19)))
+  ;; Applies the trailing Euler-Maclaurin terms k=7..12 with literal B_(2k)/(2k)! constants (zero jump table).
+  (def- zeta-tail-hi ((s f64) (b f64) (term f64) (sum f64)) -> f64
+    (let ((v7 (f64+ sum (f64* term 1.3382536530684679e-11))))
+      (if (f64= v7 sum) v7
+        (let* ((t8 (f64* term (f64* (f64/ (f64+ s 14.0) b) (f64/ (f64+ s 13.0) b))))
+               (v8 (f64+ v7 (f64* t8 -3.3896802963225827e-13))))
+          (if (f64= v8 v7) v8
+            (let* ((t9 (f64* t8 (f64* (f64/ (f64+ s 16.0) b) (f64/ (f64+ s 15.0) b))))
+                   (v9 (f64+ v8 (f64* t9 8.586062056277845e-15))))
+              (if (f64= v9 v8) v9
+                (let* ((t10 (f64* t9 (f64* (f64/ (f64+ s 18.0) b) (f64/ (f64+ s 17.0) b))))
+                       (v10 (f64+ v9 (f64* t10 -2.174868698558062e-16))))
+                  (if (f64= v10 v9) v10
+                    (let* ((t11 (f64* t10 (f64* (f64/ (f64+ s 20.0) b) (f64/ (f64+ s 19.0) b))))
+                           (v11 (f64+ v10 (f64* t11 5.5090028283602295e-18))))
+                      (if (f64= v11 v10) v11
+                        (let ((t12 (f64* t11 (f64* (f64/ (f64+ s 22.0) b) (f64/ (f64+ s 21.0) b)))))
+                          (f64+ v11 (f64* t12 -1.3954464685812523e-19))))))))))))))
 
-  ;; Applies Euler-Maclaurin using scaled rising-factorial terms; never forms b^(2k).
-  (def- zeta-tail ((s f64) (b f64) (k i64) (term f64) (sum f64)) -> f64
-    (let* ((v (f64+ sum (f64* term (bernoulli-c k)))) (j (f64 (fxshl k 1))))
-      (if (or (f64= v sum) (fx= k 12)) v
-        (zeta-tail s b (fx+ k 1) (f64* term (f64* (f64/ (f64+ s j) b) (f64/ (f64+ s (f64- j 1.0)) b))) v))))
+  ;; Applies Euler-Maclaurin terms k=1..6 using scaled rising-factorial steps (zero jump table, never forms b^(2k)).
+  (def- zeta-tail ((s f64) (b f64) (term f64) (sum f64)) -> f64
+    (let ((v1 (f64+ sum (f64* term 0.08333333333333333))))
+      (if (f64= v1 sum) v1
+        (let* ((t2 (f64* term (f64* (f64/ (f64+ s 2.0) b) (f64/ (f64+ s 1.0) b))))
+               (v2 (f64+ v1 (f64* t2 -0.001388888888888889))))
+          (if (f64= v2 v1) v2
+            (let* ((t3 (f64* t2 (f64* (f64/ (f64+ s 4.0) b) (f64/ (f64+ s 3.0) b))))
+                   (v3 (f64+ v2 (f64* t3 0.00003306878306878307))))
+              (if (f64= v3 v2) v3
+                (let* ((t4 (f64* t3 (f64* (f64/ (f64+ s 6.0) b) (f64/ (f64+ s 5.0) b))))
+                       (v4 (f64+ v3 (f64* t4 -8.267195767195768e-7))))
+                  (if (f64= v4 v3) v4
+                    (let* ((t5 (f64* t4 (f64* (f64/ (f64+ s 8.0) b) (f64/ (f64+ s 7.0) b))))
+                           (v5 (f64+ v4 (f64* t5 2.08767569878681e-8))))
+                      (if (f64= v5 v4) v5
+                        (let* ((t6 (f64* t5 (f64* (f64/ (f64+ s 10.0) b) (f64/ (f64+ s 9.0) b))))
+                               (v6 (f64+ v5 (f64* t6 -5.284190138687493e-10))))
+                          (if (f64= v6 v5) v6
+                            (zeta-tail-hi s b
+                              (f64* t6 (f64* (f64/ (f64+ s 12.0) b) (f64/ (f64+ s 11.0) b))) v6))))))))))))))
 
-  ;; Integrates the monotone tail as soon as its Euler-Maclaurin correction is well conditioned.
-  (def- zeta-sum ((s f64) (a f64) (k i64) (sum f64) (err f64)) -> f64
-    (let* ((x (f64+ a (f64 k))) (p (m/pow x (f64* -1.0 s))) (q (f64/ s x)))
+  ;; Self-tail-recursive Hurwitz zeta direct summation with compensated Kahan addition and Euler-Maclaurin tail.
+  (def- zeta-loop ((s f64) (ns f64) (a f64) (k i64) (sum f64) (err f64)) -> f64
+    (let* ((x (f64+ a (f64 k))) (p (m/pow x ns)) (q (f64/ s x)))
       (cond
         ((not (f64= (f64- p p) 0.0)) p)
         ((or (and (or (f64> x 9.0) (f64= x 9.0)) (f64< q 0.5)) (fx>= k 24))
@@ -142,14 +173,15 @@
            (cond
              ((let ((ip (f64+ integ p)) (lim (f64* 6e-17 sum))) (or (f64< ip lim) (f64= ip lim))) sum)
              ((or (f64< q 0.75) (fx>= k 128))
-              (f64+ sum (zeta-tail s x 1 (f64* q p) (f64+ integ (f64* 0.5 p)))))
-             (t (zeta-add s a k sum err p)))))
-        (t (zeta-add s a k sum err p)))))
+              (f64+ sum (zeta-tail s x (f64* q p) (f64+ integ (f64* 0.5 p)))))
+             (t (let* ((v (f64- p err)) (z (f64+ sum v)))
+                  (if (f64= (f64- z z) 0.0) (zeta-loop s ns a (fx+ k 1) z (f64- (f64- z sum) v)) z))))))
+        (t (let* ((v (f64- p err)) (z (f64+ sum v)))
+             (if (f64= (f64- z z) 0.0) (zeta-loop s ns a (fx+ k 1) z (f64- (f64- z sum) v)) z))))))
 
-  ;; Carries the rounding error of one direct term into the next iteration.
-  (def- zeta-add ((s f64) (a f64) (k i64) (sum f64) (err f64) (u f64)) -> f64
-    (let* ((v (f64- u err)) (z (f64+ sum v)))
-      (if (f64= (f64- z z) 0.0) (zeta-sum s a (fx+ k 1) z (f64- (f64- z sum) v)) z)))
+  ;; Integrates the monotone tail as soon as its Euler-Maclaurin correction is well conditioned.
+  (def- zeta-sum ((s f64) (a f64) (k i64) (sum f64) (err f64)) -> f64
+    (zeta-loop s (f64* -1.0 s) a k sum err))
 
   ;; Computes real Hurwitz zeta in its absolutely convergent domain.
   (def specfn-zeta ((s f64) (a f64)) -> (r/Result f64 str)
@@ -286,13 +318,13 @@
                 (q (f64* (f64/ (f64+ k a) (f64+ x 1.0)) (f64* (f64+ k b) v))))
            (f64* (f64/ 2.0 x) (f64sqrt q))))))
 
-  ;; Fills the symmetric multiplication matrix without allocating boxed coefficient lists.
+  ;; Fills the symmetric multiplication matrix without allocating boxed coefficient lists (#505-BCE exit).
   (def- gauss-matrix ((kind sym) (a f64) (b f64) (k i64) (size i64) (out !f64-vec)) -> !f64-vec
-    (if (fx= k size) out
-      (let* ((i (fx* k size)) ((v !f64-vec) (put out (fx+ i k) (gauss-diag kind (f64 k) a b))))
+    (if (fx>= k size) out
+      (let* ((i (fx* k size)) ((v !f64-vec) (f64-vec-set out (fx+ i k) (gauss-diag kind (f64 k) a b))))
         (if (fx= k 0) (gauss-matrix kind a b 1 size v)
           (let* ((e (gauss-off kind (f64 k) a b)) (j (fx+ i k)))
-            (gauss-matrix kind a b (fx+ k 1) size (put (put v (fx- j 1) e) (fx- j size) e)))))))
+            (gauss-matrix kind a b (fx+ k 1) size (f64-vec-set (f64-vec-set v (fx- j 1) e) (fx- j size) e)))))))
 
   ;; Derives Jacobi's total measure in log space before materializing the scalar mass.
   (def- jacobi-mass ((a f64) (b f64)) -> f64
@@ -313,9 +345,11 @@
       ((eq kind 'laguerre) (match (sd/lgamma (f64+ a 1.0)) ((r/Err _) (f64/ 0.0 0.0)) ((r/Ok x) (m/exp x))))
       (t (let ((v (jacobi-mass a b))) v))))
 
-  ;; Computes weights from the first component of each normalized eigenvector.
-  (def- gauss-weights ((vecs f64-vec) (mass f64) (i i64) (out !f64-vec)) -> !f64-vec
-    (if (fx= i (len out)) out (gauss-weights vecs mass (fx+ i 1) (put out i (f64* mass (let ((e (at vecs i))) (f64* e e)))))))
+  ;; Computes weights from the first component of each normalized eigenvector (#505-BCE exit).
+  (def- gauss-weights ((vecs f64-vec) (mass f64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (let ((e (f64-vec-ref vecs i)))
+        (gauss-weights vecs mass (fx+ i 1) n (f64-vec-set out i (f64* mass (f64* e e)))))))
 
   ;; Uses the dense symmetric eigensolver to construct sorted nodes and weights, with a bounded matrix extent.
   (def specfn-gauss ((kind sym) (k int) (a f64) (b f64)) -> (r/Result (pair f64-vec f64-vec) str)
@@ -332,7 +366,7 @@
               ((r/Err e) (r/Err e))
               ((r/Ok eig)
                (let ((x (la/symeigresult-values eig))
-                     (w (gauss-weights (la/matrix-data (la/symeigresult-vectors eig)) mass 0 (f64-vec-make k 0.0))))
+                     (w (gauss-weights (la/matrix-data (la/symeigresult-vectors eig)) mass 0 k (f64-vec-make k 0.0))))
                  (if (and (n/finite-vector? x) (n/finite-vector? w)) (r/Ok (cons x w)) (r/Err "Gaussian quadrature: non-finite rule")))))))))))
 
   ;; Taylor coefficients at zero are c_k = -2 c_(k-1)/(2k+1) for F(x)/x.
