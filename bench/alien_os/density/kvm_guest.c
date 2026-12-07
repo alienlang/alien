@@ -15,7 +15,7 @@
 #define GOOD_CAP   17
 #define BAD_CAP    18
 
-enum { OP_READY = 1, OP_PING, OP_FAULT, OP_PROTECTION, OP_REQUEST, OP_WORK, OP_STORE, OP_RESPONSE };
+enum { OP_READY = 1, OP_PING, OP_FAULT, OP_PROTECTION, OP_REQUEST, OP_WORK, OP_STORE, OP_RESPONSE, OP_DF_TRAP };
 enum { SUPERVISOR, CLIENT, ROUTER, WORKER, KV };
 
 struct message {
@@ -59,6 +59,8 @@ struct tss64 {
 } __attribute__((packed));
 struct idtr { uint16_t limit; uint64_t base; } __attribute__((packed));
 
+_Static_assert((USER_BASE >> 12) == K4_USER_BASE_PFN, "USER_BASE matches assembly PFN");
+_Static_assert((USER_STACK >> 12) == K4_USER_STACK_PFN, "USER_STACK matches assembly PFN");
 _Static_assert(sizeof(struct user_state) <= 3072, "user control/poison separation");
 _Static_assert(sizeof(struct obj_entry) == 16 && sizeof(struct cap_slot) == 32, "Typed Alien-S table ABI");
 _Static_assert(sizeof(struct idt_gate) == 16 && sizeof(struct tss64) == 104, "x86 descriptor ABI");
@@ -68,9 +70,9 @@ _Static_assert(K4_FIRST_FREE + FRAME_COUNT * K4_PAGE * K4_NDOMAIN <= K4_RAM, "gu
 _Static_assert(K4_NFAULT >= 2 && (K4_NDOMAIN - K4_NFAULT) % K4_NFAULT == 0, "storm batches divide evenly");
 
 extern char k4_bss_start[], k4_bss_end[], k4_user_page[];
-extern char k4_user_ud2[], k4_user_load[], k4_user_after_int[];
+extern char k4_user_ud2[], k4_user_df_ud2[], k4_user_load[], k4_user_after_syscall[];
 extern uint64_t k4_pf_error;
-extern void k4_user_int(void), k4_user_invalid(void), k4_user_page_fault(void), k4_unexpected_trap(void);
+extern void k4_user_syscall(void), k4_user_invalid(void), k4_user_page_fault(void), k4_unexpected_trap(void);
 extern struct trap k4_enter_user(uint64_t root, uint64_t pc, uint64_t sp);
 extern int64_t obj_init(void *, uint64_t, int64_t, int64_t, int64_t);
 extern int64_t obj_revoke_all(void *, uint64_t, int64_t);
@@ -104,9 +106,10 @@ static void require(int success, uint64_t error, uint64_t detail) {
     if (!success) k4_fatal(error, detail);
 }
 
-static void zero_page(uint64_t address) {
-    volatile uint64_t *p = (void *)(uintptr_t)address;
-    for (size_t i = 0; i < K4_PAGE / sizeof(*p); ++i) p[i] = 0;
+static inline void zero_page(uint64_t address) {
+    void *dst = (void *)(uintptr_t)address;
+    size_t count = K4_PAGE / sizeof(uint64_t);
+    __asm__ volatile("cld; rep stosq" : "+D"(dst), "+c"(count) : "a"(UINT64_C(0)) : "memory");
 }
 
 /* Exhaustively validate that a freshly backed single-use page is all zeros
@@ -175,6 +178,10 @@ static void gate(unsigned i, void (*entry)(void), unsigned type) {
     idt[i] = (struct idt_gate){p, 8, 0, type, p >> 16, p >> 32, 0};
 }
 
+static inline void wrmsr(uint32_t msr, uint64_t value) {
+    __asm__ volatile("wrmsr" :: "c"(msr), "a"((uint32_t)value), "d"((uint32_t)(value >> 32)) : "memory");
+}
+
 static void trap_setup(void) {
     uint64_t *gdt = (void *)(uintptr_t)K4_GDT;
     uint64_t p = (uintptr_t)&tss;
@@ -185,9 +192,17 @@ static void trap_setup(void) {
     for (unsigned i = 0; i < 256; ++i) gate(i, k4_unexpected_trap, 0x8e);
     gate(6, k4_user_invalid, 0x8e);
     gate(14, k4_user_page_fault, 0x8e);
-    gate(0x80, k4_user_int, 0xee);
     struct idtr d = {sizeof(idt) - 1, (uintptr_t)&idt};
     __asm__ volatile("lidt %0; ltr %1" :: "m"(d), "r"((uint16_t)0x28) : "memory");
+    /* Configure 64-bit SYSCALL/SYSRETQ (EFER.SCE enabled by host long-mode setup)
+     * and disarm inherited compat/SYSENTER entry points. */
+    wrmsr(K4_MSR_STAR, K4_STAR_VALUE);
+    wrmsr(K4_MSR_LSTAR, (uintptr_t)k4_user_syscall);
+    wrmsr(K4_MSR_CSTAR, 0);
+    wrmsr(K4_MSR_FMASK, K4_FMASK_VALUE); /* clear TF|IF|DF|IOPL|NT|RF|AC */
+    wrmsr(K4_MSR_SYSENTER_CS, 0);
+    wrmsr(K4_MSR_SYSENTER_ESP, 0);
+    wrmsr(K4_MSR_SYSENTER_EIP, 0);
 }
 
 static uint64_t tick(void) {
@@ -216,6 +231,9 @@ __attribute__((section(".k4_user"), used, noreturn)) static void k4_user_main(vo
             *(volatile uint64_t *)(uintptr_t)(USER_STATE + 3072) = id;
             *(volatile uint64_t *)(uintptr_t)(USER_STACK + 64) = id;
             __asm__ volatile(".global k4_user_ud2\nk4_user_ud2: ud2" ::: "memory");
+        } else if (m->op == OP_DF_TRAP && m->src == SUPERVISOR) {
+            /* Adversarial Ring-3 DF=1 before #UD: supervisor must clear DF on trap entry. */
+            __asm__ volatile("std\n.global k4_user_df_ud2\nk4_user_df_ud2: ud2" ::: "memory");
         } else if (m->op == OP_PROTECTION && m->src == SUPERVISOR) {
             /* Must trap because the shared identity map is supervisor-only. */
             __asm__ volatile(".global k4_user_load\nk4_user_load: movq (%0), %%rax" :: "r"((uintptr_t)K4_GDT) : "rax", "memory");
@@ -266,7 +284,7 @@ __attribute__((section(".k4_user"), used, noreturn)) static void k4_user_main(vo
         }
     }
 leave:
-    __asm__ volatile("int $0x80\n.global k4_user_after_int\nk4_user_after_int: ud2" ::: "memory");
+    __asm__ volatile("syscall\n.global k4_user_after_syscall\nk4_user_after_syscall: ud2" ::: "rcx", "r11", "memory");
     __builtin_unreachable();
 }
 
@@ -316,16 +334,20 @@ static void init_domain(unsigned i) {
     mint(i, i, RPC_RIGHT);
 }
 
-static struct user_state *activate(struct domain *d, struct message msg, unsigned vec, uint64_t expected_rip) {
+static inline struct user_state *activate_ptr(struct domain *d, const struct message *msg, unsigned vec, uint64_t expected_rip) {
     struct user_state *s = state(d);
-    s->msg = msg;
+    s->msg = *msg;
     s->ok = s->observed_id = s->observed_epoch = 0;
     struct trap trap = k4_enter_user(d->frames.page[ROOT], user_pc(k4_user_main), USER_STACK + K4_PAGE - 8);
     require(trap.vector == vec, 4, (d->id << 32) | (vec << 16) | trap.vector);
     require(trap.rip == expected_rip, 5, trap.rip);
     require(s->observed_id == d->id && s->observed_epoch == d->epoch, 6, d->id);
-    if (vec == 0x80) require(s->ok == 1, 7, (d->id << 32) | msg.op);
+    if (vec == 0x80) require(s->ok == 1, 7, (d->id << 32) | msg->op);
     return s;
+}
+
+static inline struct user_state *activate(struct domain *d, struct message msg, unsigned vec, uint64_t expected_rip) {
+    return activate_ptr(d, &msg, vec, expected_rip);
 }
 
 static void service(unsigned slot, uint64_t op, uint64_t turns) {
@@ -334,8 +356,8 @@ static void service(unsigned slot, uint64_t op, uint64_t turns) {
             objects[slot].owner == d->id && objects[slot].epoch == d->epoch &&
             objects[slot].active == 1, 8, slot);
     const int64_t challenge = (int64_t)(slot * 41 + op);
-    struct user_state *s = activate(d, (struct message){op, SUPERVISOR, d->id, turns, 0, 0, challenge},
-                                    0x80, user_pc(k4_user_after_int));
+    const struct message req = {op, SUPERVISOR, d->id, turns, 0, 0, challenge};
+    struct user_state *s = activate_ptr(d, &req, 0x80, user_pc(k4_user_after_syscall));
     require(s->turns == turns && s->msg.op == op && s->msg.seq == turns && s->msg.src == d->id &&
             s->msg.dst == SUPERVISOR && s->msg.value == (challenge ^ (int64_t)(d->id << 16 | d->epoch)), 9, d->id);
 }
@@ -492,30 +514,33 @@ static void storm(void) {
     verify_live_frames();
 }
 
-static struct message rpc_step(struct message in, unsigned id) {
-    require(in.dst == id, 20, id);
-    struct user_state *s = activate(&domains[id - 1], in, 0x80, user_pc(k4_user_after_int));
-    struct message out = s->msg;
-    require(out.seq == in.seq && out.cap == in.cap && out.key == in.key, 21, id);
-    return out;
+static inline void rpc_step(struct message *m, unsigned id) {
+    const uint64_t seq = m->seq, cap = m->cap, key = m->key;
+    require(m->dst == id, 20, id);
+    struct user_state *s = activate_ptr(&domains[id - 1], m, 0x80, user_pc(k4_user_after_syscall));
+    *m = s->msg;
+    require(m->seq == seq && m->cap == cap && m->key == key, 21, id);
 }
 
 static int64_t rpc(uint64_t i, unsigned cap) {
-    struct message m = rpc_step((struct message){OP_REQUEST, SUPERVISOR, CLIENT, i, cap, (i - 1) & 255, i}, CLIENT);
+    struct message m = {OP_REQUEST, SUPERVISOR, CLIENT, i, cap, (i - 1) & 255, i};
+    rpc_step(&m, CLIENT);
     require(m.op == OP_REQUEST && m.src == CLIENT && m.dst == ROUTER && (uint64_t)m.value == i, 22, i);
-    m = rpc_step(m, ROUTER);
+    rpc_step(&m, ROUTER);
     if (!allowed(caps, sizeof(caps), cap)) {
         require(m.op == OP_RESPONSE && m.src == ROUTER && m.dst == CLIENT && m.value == -1, 23, i);
     } else {
         require(caps[cap].object == ROUTER - 1 && m.op == OP_WORK && m.src == ROUTER && m.dst == WORKER && (uint64_t)m.value == i, 24, i);
-        m = rpc_step(m, WORKER);
+        rpc_step(&m, WORKER);
         require(m.op == OP_STORE && m.src == WORKER && m.dst == KV && (uint64_t)m.value <= MASK20, 25, i);
-        m = rpc_step(m, KV);
+        rpc_step(&m, KV);
         require(m.op == OP_RESPONSE && m.src == KV && m.dst == CLIENT && (uint64_t)m.value < (UINT64_C(1) << 40), 26, i);
     }
-    struct message final = rpc_step(m, CLIENT);
-    require(final.src == m.src && final.op == m.op && final.dst == m.dst && final.value == m.value, 27, i);
-    return final.value;
+    const uint64_t prev_src = m.src, prev_op = m.op, prev_dst = m.dst;
+    const int64_t prev_val = m.value;
+    rpc_step(&m, CLIENT);
+    require(m.src == prev_src && m.op == prev_op && m.dst == prev_dst && m.value == prev_val, 27, i);
+    return m.value;
 }
 
 static void pipeline(void) {
@@ -563,6 +588,33 @@ static void pipeline(void) {
     report->checksum = sum;
 }
 
+/* Untimed probe regression: verify Ring-3 std; ud2 leaves DF=0 in supervisor
+ * and zero_page never walks backward into an adjacent lower guard page. */
+static void probe_df_zero(void) {
+    alloc_domain_frames(0);
+    init_domain(0);
+    service(0, OP_READY, 1);
+    const uint64_t guard = allocate();
+    const uint64_t target = allocate();
+    require(target == guard + K4_PAGE, 46, target);
+    const uint64_t sentinel = UINT64_C(0xdeadbeefcafebabe);
+    uint64_t *gp = (void *)(uintptr_t)guard;
+    uint64_t *tp = (void *)(uintptr_t)target;
+    for (size_t i = 0; i < K4_PAGE / sizeof(*gp); ++i) {
+        gp[i] = sentinel;
+        tp[i] = UINT64_C(0x1122334455667788);
+    }
+    activate(&domains[0], (struct message){.op = OP_DF_TRAP, .src = SUPERVISOR, .dst = domains[0].id},
+             6, user_pc(k4_user_df_ud2));
+    uint64_t rflags = 0;
+    __asm__ volatile("pushfq; popq %0" : "=r"(rflags) :: "memory");
+    require((rflags & 0x400u) == 0, 47, rflags);
+    zero_page(target);
+    verify_zero_page(target);
+    for (size_t i = 0; i < K4_PAGE / sizeof(*gp); ++i)
+        require(gp[i] == sentinel, 48, i);
+}
+
 void k4_main(void) {
     /* Pre-populate only the static ranges used by the active mode in strict
      * ascending GPA order, then exhaustively verify the fresh-zero invariant
@@ -597,9 +649,12 @@ void k4_main(void) {
     } else {
         require(mode == K4_PROBE, 30, mode);
         verify_zero_range(bss_base, bss_size);
+        verify_zero_page(K4_IRQ_TOP - K4_PAGE);
+        verify_zero_range(K4_FIRST_FREE, (uint64_t)(K4_DOMAIN_PAGES + 2) * K4_PAGE);
     }
     trap_setup();
-    if (mode == K4_DENSITY) density();
+    if (mode == K4_PROBE) probe_df_zero();
+    else if (mode == K4_DENSITY) density();
     else if (mode == K4_STORM) storm();
     else if (mode == K4_RPC) pipeline();
     out(K4_DONE);
