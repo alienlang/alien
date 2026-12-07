@@ -16,7 +16,7 @@
           ins-cmp-reg ins-cmp-imm ins-cmp-asr63 ins-ccmp-imm ins-cset ins-csel ins-cneg
           ins-ldr-x ins-str-x ins-ldr-w ins-str-w ins-ldrsw ins-ldrb
           ins-ldr-x-post8 ins-str-x-post8 ins-ldr-x-reg-lsl3
-          ins-stp ins-ldp ins-stp-pre ins-ldp-post
+          ins-stp ins-ldp ins-stp-pre ins-ldp-post ins-stp-post
           ins-b ins-bl ins-bcond ins-cbz ins-cbnz ins-tbz ins-tbnz ins-adrp0
           encode-u64-words encode-imm64-words encode-fixnum-words
           emit-chunks-to-bytes)
@@ -262,6 +262,9 @@
 
   (def ins-ldp-post ((rt1 i64) (rt2 i64) (rn i64) (simm7 i64)) -> i64
     (fxor 2831155200 (fxor (fxshl (fxand simm7 127) 15) (fxor (fxshl rt2 10) (fxor (fxshl rn 5) rt1)))))
+
+  (def ins-stp-post ((rt1 i64) (rt2 i64) (rn i64) (simm7 i64)) -> i64
+    (fxor 2826960896 (fxor (fxshl (fxand simm7 127) 15) (fxor (fxshl rt2 10) (fxor (fxshl rn 5) rt1)))))
 
   ;; B / BL #simm26 (word offset).
   (def ins-b ((simm26 i64)) -> i64 (fxor 335544320 (fxand simm26 67108863)))
