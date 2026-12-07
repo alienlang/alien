@@ -11,6 +11,8 @@ export namespace xa_run_tests_lib {
   /** Formatter manifest for benchmark sources, in the runner's original order. */
   export function xrtFmtCheckBenchFiles(): readonly string[] {
     return [
+      "bench/combust_cea/alien_arm.aln",
+      "bench/combust_cea/run.aln",
       "bench/turbo_cycle/alien_arm.aln",
       "bench/turbo_cycle/run.aln",
       "bench/ocean_wave/alien_arm.aln",
@@ -287,6 +289,9 @@ export namespace xa_run_tests_lib {
       "tests/plasma_mhd_test.aln",
       "tests/plasma_mhd_edge_test.aln",
       "tests/plasma_mhd_review_test.aln",
+      "tests/combust_cea_test.aln",
+      "tests/combust_cea_edge_test.aln",
+      "tests/combust_cea_review_test.aln",
       "tests/semi_tcad_test.aln",
       "tests/semi_tcad_edge_test.aln",
       "tests/echem_battery_test.aln",
@@ -834,6 +839,7 @@ export namespace xa_run_tests_lib {
       pkgJob("lib-flight-dyn-test", ["flight_dyn"]),
       pkgJob("lib-vib-rotor-test", ["vib_rotor"]),
       pkgJob("lib-heat-transfer-test", ["heat_transfer"]),
+      pkgJob("lib-combust-cea-test", ["combust_cea"]),
       pkgJob("lib-semi-tcad-test", ["semi_tcad"]),
       pkgJob("lib-echem-battery-test", ["echem_battery"]),
       pkgJob("lib-sph-xpbd-test", ["sph_xpbd"]),

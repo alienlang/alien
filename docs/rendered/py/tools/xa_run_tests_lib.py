@@ -11,6 +11,8 @@ type XaRunTestsLib__XrtLibJobSpec = tuple[str, str, list[str]]
 # Formatter manifest for benchmark sources, in the runner's original order.
 def xa_run_tests_lib__xrt_fmt_check_bench_files() -> list[str]:
     return [
+        "bench/combust_cea/alien_arm.aln",
+        "bench/combust_cea/run.aln",
         "bench/turbo_cycle/alien_arm.aln",
         "bench/turbo_cycle/run.aln",
         "bench/ocean_wave/alien_arm.aln",
@@ -286,6 +288,9 @@ def xa_run_tests_lib__xrt_fmt_check_test_files_a() -> list[Any]:
         "tests/plasma_mhd_test.aln",
         "tests/plasma_mhd_edge_test.aln",
         "tests/plasma_mhd_review_test.aln",
+        "tests/combust_cea_test.aln",
+        "tests/combust_cea_edge_test.aln",
+        "tests/combust_cea_review_test.aln",
         "tests/semi_tcad_test.aln",
         "tests/semi_tcad_edge_test.aln",
         "tests/echem_battery_test.aln",
@@ -833,6 +838,7 @@ def xa_run_tests_lib__xrt_wave1_lib_jobs_b() -> list[XaRunTestsLib__XrtLibJobSpe
         xa_run_tests_lib__pkg_job("lib-flight-dyn-test", ["flight_dyn"]),
         xa_run_tests_lib__pkg_job("lib-vib-rotor-test", ["vib_rotor"]),
         xa_run_tests_lib__pkg_job("lib-heat-transfer-test", ["heat_transfer"]),
+        xa_run_tests_lib__pkg_job("lib-combust-cea-test", ["combust_cea"]),
         xa_run_tests_lib__pkg_job("lib-semi-tcad-test", ["semi_tcad"]),
         xa_run_tests_lib__pkg_job("lib-echem-battery-test", ["echem_battery"]),
         xa_run_tests_lib__pkg_job("lib-sph-xpbd-test", ["sph_xpbd"]),

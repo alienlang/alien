@@ -13,6 +13,8 @@
 /** @returns {readonly string[]} */
 function xa_run_tests_lib__xrtFmtCheckBenchFiles() {
   return [
+    "bench/combust_cea/alien_arm.aln",
+    "bench/combust_cea/run.aln",
     "bench/turbo_cycle/alien_arm.aln",
     "bench/turbo_cycle/run.aln",
     "bench/ocean_wave/alien_arm.aln",
@@ -290,6 +292,9 @@ function xa_run_tests_lib__xrtFmtCheckTestFilesA() {
     "tests/plasma_mhd_test.aln",
     "tests/plasma_mhd_edge_test.aln",
     "tests/plasma_mhd_review_test.aln",
+    "tests/combust_cea_test.aln",
+    "tests/combust_cea_edge_test.aln",
+    "tests/combust_cea_review_test.aln",
     "tests/semi_tcad_test.aln",
     "tests/semi_tcad_edge_test.aln",
     "tests/echem_battery_test.aln",
@@ -846,6 +851,7 @@ function xa_run_tests_lib__xrtWave1LibJobsB() {
     xa_run_tests_lib__pkgJob("lib-flight-dyn-test", ["flight_dyn"]),
     xa_run_tests_lib__pkgJob("lib-vib-rotor-test", ["vib_rotor"]),
     xa_run_tests_lib__pkgJob("lib-heat-transfer-test", ["heat_transfer"]),
+    xa_run_tests_lib__pkgJob("lib-combust-cea-test", ["combust_cea"]),
     xa_run_tests_lib__pkgJob("lib-semi-tcad-test", ["semi_tcad"]),
     xa_run_tests_lib__pkgJob("lib-echem-battery-test", ["echem_battery"]),
     xa_run_tests_lib__pkgJob("lib-sph-xpbd-test", ["sph_xpbd"]),
