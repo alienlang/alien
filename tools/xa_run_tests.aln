@@ -1731,6 +1731,7 @@
 ;; Static benchmark source paths checked by alien-fmt --check.
 (def- xrt-fmt-check-bench-files ()
   (list "bench/gopt/alien_arm.aln" "bench/gopt/run.aln"
+        "bench/manifold/alien_arm.aln" "bench/manifold/run.aln"
         "bench/bvp_colloc/alien_arm.aln" "bench/bvp_colloc/run.aln"
         "bench/sat/run.aln" "bench/sat/sat_alien.aln" "bench/sat/dlx_alien.aln" "bench/sat/maxsat_alien.aln"
         "bench/specfn/alien_arm.aln" "bench/specfn/run.aln"
@@ -1830,8 +1831,8 @@
 ;; Static test source paths checked by alien-fmt --check.
 (def- xrt-fmt-check-test-files ()
   (list "tests/exp_gopt_cmaes_test.aln" "tests/exp_gopt_cmaes_edge_test.aln"
-        "tests/exp_quad_cubature_test.aln" "tests/exp_quad_cubature_edge_test.aln"
-        "tests/exp_bvp_colloc_test.aln" "tests/exp_bvp_colloc_edge_test.aln"
+        "tests/exp_manifold_tsne_test.aln" "tests/exp_manifold_tsne_edge_test.aln" "tests/exp_manifold_review_test.aln"
+        "tests/exp_quad_cubature_test.aln" "tests/exp_quad_cubature_edge_test.aln" "tests/exp_bvp_colloc_test.aln" "tests/exp_bvp_colloc_edge_test.aln"
         "tests/exp_specfn_test.aln" "tests/exp_specfn_edge_test.aln"
         "tests/exp_pcloud_icp_test.aln" "tests/exp_pcloud_icp_edge_test.aln" "tests/exp_pcloud_scaling_test.aln"
         "tests/exp_pgm_hmm_crf_test.aln" "tests/exp_pgm_hmm_crf_edge_test.aln"
@@ -2206,6 +2207,7 @@
 ;; Build Wave 1 exp-* jobs (second half) to stay under the 150-LOC function cap.
 (def- xrt-wave1-exp-jobs-b (repo env-s wd)
   (list
+    (xrt-cmd-job "exp-manifold-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "manifold")) env-s wd nil)
     (xrt-cmd-job "exp-bvp-colloc-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "bvp_colloc")) env-s wd nil)
     (xrt-cmd-job "exp-specfn-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "specfn")) env-s wd nil)
     (xrt-cmd-job "exp-quad-nd-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "quad_nd")) env-s wd nil)

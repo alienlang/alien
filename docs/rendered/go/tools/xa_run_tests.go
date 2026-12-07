@@ -2869,6 +2869,8 @@ func xrtFmtCheckBenchFiles() any {
 	return []any{
 		"bench/gopt/alien_arm.aln",
 		"bench/gopt/run.aln",
+		"bench/manifold/alien_arm.aln",
+		"bench/manifold/run.aln",
 		"bench/bvp_colloc/alien_arm.aln",
 		"bench/bvp_colloc/run.aln",
 		"bench/sat/run.aln",
@@ -3065,6 +3067,9 @@ func xrtFmtCheckTestFiles() any {
 	return []any{
 		"tests/exp_gopt_cmaes_test.aln",
 		"tests/exp_gopt_cmaes_edge_test.aln",
+		"tests/exp_manifold_tsne_test.aln",
+		"tests/exp_manifold_tsne_edge_test.aln",
+		"tests/exp_manifold_review_test.aln",
 		"tests/exp_quad_cubature_test.aln",
 		"tests/exp_quad_cubature_edge_test.aln",
 		"tests/exp_bvp_colloc_test.aln",
@@ -4172,6 +4177,14 @@ func xrtWave1ExpJobsA(repo any, envS any, wd any) any {
 // local
 func xrtWave1ExpJobsB(repo any, envS any, wd any) any {
 	return []any{
+		xrtCmdJob(
+			"exp-manifold-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"manifold"}),
+			envS,
+			wd,
+			nil,
+		),
 		xrtCmdJob(
 			"exp-bvp-colloc-test",
 			"",
