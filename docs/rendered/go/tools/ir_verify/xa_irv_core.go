@@ -159,6 +159,13 @@ func alMapGetOr(m any, k any, d any) any {
 	}
 	return d
 }
+func alMapFold[A any, K comparable, V any](fn func(A, K, V) A, init A, m map[K]V) A {
+	acc := init
+	for k, v := range m {
+		acc = fn(acc, k, v)
+	}
+	return acc
+}
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -805,18 +812,17 @@ func xavSplitLines(s string) XaiStrList {
 	return xavSplitLinesLoop(s, 0, alLen(s), nil)
 }
 
-// Insert keys from a source map into a destination map when not already present.
-func xavMapUnionKeys[K any, V any](ks []K, src map[K]V, dst map[K]V) map[K]V {
-	if (ks == nil) {
-		return dst
-	} else {
-		key := alHead(ks)
-		return xavMapUnionKeys(
-			alTail(ks),
-			src,
-			func() any { if alHas(dst, key) { return dst }; return alPut(dst, key, src[key]) }(),
-		)
-	}
+// Insert the entries of set `src` missing from set `dst` into `dst` (an unordered zero-allocation map-fold: the
+// union does not depend on the visiting order, so no sorted key list is built).
+// local
+func xavMapUnionInto(src XaiStrSet, dst XaiStrSet) XaiStrSet {
+	return alMapFold(func(acc XaiStrSet, k any, v any) XaiStrSet {
+		if alHas(acc, k) {
+			return acc
+		} else {
+			return alNarrow[XaiStrSet](alPut(acc, k, v))
+		}
+	}, dst, src)
 }
 
 // Union the P1 sets, retaining either input unchanged when they already agree.
@@ -828,9 +834,9 @@ func xavMapUnion(a XaiStrSet, b XaiStrSet) XaiStrSet {
 	} else if (alLen(b) == 0) {
 		return a
 	} else if (alLen(a) < alLen(b)) {
-		return xavMapUnionKeys(mapKeys(a), a, b)
+		return xavMapUnionInto(a, b)
 	} else {
-		return xavMapUnionKeys(mapKeys(b), b, a)
+		return xavMapUnionInto(b, a)
 	}
 }
 
@@ -1988,7 +1994,7 @@ func xavMakeRtTables() []any {
 }
 
 // Slot `k` of the runtime tables record (xav-make-rt-tables, extended per dump by xav-verify-air-form-rt with the
-// MIR summaries in slots 5..11), or `dflt` when the record is shorter: a k-step walk instead of measuring the whole
+// MIR summaries in slots 5..12), or `dflt` when the record is shorter: a k-step walk instead of measuring the whole
 // list on every call or jump the step verifies.
 func xavRtTbl(rtTbls []any, k int64, dflt any) any {
 	if (!pairp(rtTbls)) {
