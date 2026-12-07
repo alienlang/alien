@@ -2748,6 +2748,8 @@ xrt_fmt_check_bench_files() ->
         "bench/linalg_fft/run_bench.aln",
         "bench/graph_analytics/alien_arm.aln",
         "bench/graph_analytics/run.aln",
+        "bench/econ/alien_arm.aln",
+        "bench/econ/run.aln",
         "bench/tensor_decomp/alien_arm.aln",
         "bench/tensor_decomp/run.aln",
         "bench/sig_stats/alien_arm.aln",
@@ -3016,6 +3018,9 @@ xrt_fmt_check_test_files() ->
         "tests/exp_survival_test.aln",
         "tests/exp_survival_edge_test.aln",
         "tests/exp_survival_review_test.aln",
+        "tests/exp_econ_causal_test.aln",
+        "tests/exp_econ_causal_edge_test.aln",
+        "tests/exp_econ_causal_review_test.aln",
         "tests/exp_stats_test.aln",
         "tests/exp_stats_numeric_review_test.aln",
         "tests/exp_sig_stats_test.aln",
@@ -3814,6 +3819,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-survival-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["survival"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-econ-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["econ"]),
             EnvS,
             Wd,
             nil
