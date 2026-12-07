@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 151 fns, 0 structs | 27 effectful]
+# [Alien pure view (python) | 152 fns, 0 structs | 27 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1574,23 +1574,43 @@ def xa_air_build_fn_lbl_map(cmod, top_fn):
         return xa_sb_put(top_fn, [("xfn_" + top_fn), ("xclo_" + top_fn), 0, None], m0)
 
 # Gives every scanned definition missing from a function-label map (the Wave-T15 record guard predicates
-# `__xa_recg_*` the scan synthesizes) a global `xfn_<name>` / `xclo_<name>` label, so a parallel fused chunk never
+# `__xa_recg_*` the scan synthesizes, the dual-entry workers) a global label, so a parallel fused chunk never
 # mistakes one for a chunk-local lifted lambda that callers in other chunks cannot reach. An error scan is ignored.
 def xa_air_add_scan_def_lbls(sr, lbl_map):
     if al_truthy(xa_air_err_p(sr)):
         return lbl_map
     else:
-        return xa_air_add_def_lbls_loop(nth(1, tail(sr)), lbl_map)
+        return xa_air_add_def_lbls_loop(nth(1, tail(sr)), nth(0, tail(sr)), lbl_map)
 
-# Worker of `xa-air-add-scan-def-lbls` over scanned `(name params ...)` definitions.
-def xa_air_add_def_lbls_loop(defs, m):
+# Worker of `xa-air-add-scan-def-lbls` over scanned `(name params ...)` definitions (signatures `sigs`): `xfn_<name>` /
+# `xclo_<name>`, but a dual-entry worker of an owner with function id `f` gets the lambda pair `xfn_lam_<f>` /
+# `xclo_lam_f<f>_<f>`, whose closure record (xa-air-emit-lam-clos-loop) gives backtraces and `-g` symbols the owner's
+# name wherever the chunks place it.
+def xa_air_add_def_lbls_loop(defs, sigs, m):
     if (defs is None):
         return m
     elif al_truthy(xa_sb_has_p(nth(0, head(defs)), m)):
-        return xa_air_add_def_lbls_loop(tail(defs), m)
+        return xa_air_add_def_lbls_loop(tail(defs), sigs, m)
     else:
         n = nth(0, head(defs))
-        return xa_air_add_def_lbls_loop(tail(defs), xa_sb_put(n, [("xfn_" + n), ("xclo_" + n), xa_list_len(nth(1, head(defs))), None], m))
+        o = (xa_air_lam_owner(n) if stringp(n) else None)
+        oe = (
+            xa_sb_get_val(o, m)
+            if (stringp(o) and al_equal(xa_air_l_dual_target(xa_sb_get_val(o, sigs)), n))
+            else None
+        )
+        f = (xa_air_l_nth_or_nil(oe, 3) if pairp(oe) else None)
+        k = (str(f) if numberp(f) else None)
+        return xa_air_add_def_lbls_loop(tail(defs), sigs, xa_sb_put(
+            n,
+            [
+                (("xfn_" + n) if (k is None) else ("xfn_lam_" + k)),
+                (("xclo_" + n) if (k is None) else xa_cat4("xclo_lam_f", k, "_", k)),
+                xa_list_len(nth(1, head(defs))),
+                None
+            ],
+            m
+        ))
 
 # Index AIR module data items by label into `(kind payload)` entries for backend data lowering.
 def xa_air_build_data_map_loop(items, acc):
@@ -2163,14 +2183,17 @@ def xa_air_reg_lifted_lams_pfx_loop(funcs, fn_lbl_map, objpfx, idx):
 def xa_air_reg_lifted_lams_loop(funcs, fn_lbl_map, idx):
     return xa_air_reg_lifted_lams_pfx_loop(funcs, fn_lbl_map, "", idx)
 
-# Emit static closure records (`xclo_lam_*`) in `.data` for lifted AIR lambda functions.
+# Emit static closure records (`xclo_lam_*`) in `.data` for lifted AIR lambda functions, and for the functions of
+# `funs` given a global lambda pair (the dual-entry workers of xa-air-add-def-lbls-loop).
 def xa_air_emit_lam_clos_loop(funcs, fn_lbl_map, top_fn, funs, dacc):
     if (funcs is None):
         return dacc
     else:
         afn = head(funcs)
         fname = xa_air_fn_name(afn)
-        if ((xa_sb_get(fname, funs) is None) and (not al_equal(fname, top_fn))):
+        if (((xa_sb_get(fname, funs) is None) or
+                al_truthy(xa_air_lam_pair_p(xa_sb_get_val(fname, fn_lbl_map)))) and
+            (not al_equal(fname, top_fn))):
             hit = xa_sb_get(fname, fn_lbl_map)
             if (hit is None):
                 return xa_air_emit_lam_clos_loop(tail(funcs), fn_lbl_map, top_fn, funs, dacc)
@@ -2182,6 +2205,22 @@ def xa_air_emit_lam_clos_loop(funcs, fn_lbl_map, top_fn, funs, dacc):
                 return xa_air_emit_lam_clos_loop(tail(funcs), fn_lbl_map, top_fn, funs, xa_rt_data_bclo(clbl, flbl, arity, dacc))
         else:
             return xa_air_emit_lam_clos_loop(tail(funcs), fn_lbl_map, top_fn, funs, dacc)
+
+# True when label entry `e` (`(fn-label clo-label arity ...)`) carries an unprefixed lambda closure label.
+def xa_air_lam_pair_p(e):
+    return (
+        (
+            (
+                (string_eq_at(nth(1, e), 0, "xclo_lam_f") if (al_len(nth(1, e)) > 10) else None)
+                if stringp(nth(1, e))
+                else None
+            )
+            if pairp(tail(e))
+            else None
+        )
+        if pairp(e)
+        else None
+    )
 
 # Append static closure records for all lifted AIR lambdas onto `cmod`'s data section.
 def xa_air_emit_lam_clos(funcs, fn_lbl_map, top_fn, cmod):

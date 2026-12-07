@@ -2235,6 +2235,7 @@ func xaCwhPass(defs any, sqs any, ir any, cands any, fnSigs any, elig any, hyps 
 		map[any]any{},
 		eh,
 		map[any]any{},
+		map[any]any{},
 	}
 	fx_2 := xaAirLCwFix(
 		names,
@@ -2257,6 +2258,7 @@ func xaCwhPass(defs any, sqs any, ir any, cands any, fnSigs any, elig any, hyps 
 		alVecRef(ctx1, 8),
 		alVecRef(ctx1, 9),
 		eh,
+		map[any]any{},
 		map[any]any{},
 	}
 	if (alTail(fx_2) == nil) {

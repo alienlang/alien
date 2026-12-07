@@ -3157,7 +3157,8 @@ pub fn xa_air_l_lower_def(def_item: Val, st: Val) -> Val {
         };
         let self_tgt = (if al_truthy(&(use_body0)) { "body_0" } else { "entry" });
         let sq = xa_air_l_scan_setq_names(body);
-        let s1 = xa_air_l_s1_plan(fname, body, params, raw_pnames, ptys, sq, is_main);
+        let root = xa_air_l_dual_root(fname, xa_air_l_st_fnsigs(st));
+        let s1 = xa_air_l_s1_plan(root, body, params, raw_pnames, ptys, sq, is_main);
         let eu0 = xa_air_l_seed_param_env(params, HashMap::new(), HashMap::new());
         let used0 = tail(eu0);
         let st0 = xa_air_l_st_reset_fn(
@@ -3171,7 +3172,7 @@ pub fn xa_air_l_lower_def(def_item: Val, st: Val) -> Val {
             self_tgt,
             (if al_truthy(&(has_pguards)) { pguards } else { None })
         );
-        let st0b = xa_air_l_st_set_opts(st0, xa_air_l_st_pureclop(st0), is_main, sq, fname);
+        let st0b = xa_air_l_st_set_opts(st0, xa_air_l_st_pureclop(st0), is_main, sq, root);
         let st0a = (if (xa_list_len(def_item) > 13) { xa_air_l_st_set_dbg(st0b, nth(13, def_item)) } else { st0b });
         let st_ent = xa_air_l_open_blk("entry", eparams, None, st0a);
         let prep = if (!al_truthy(&(use_body0))) {

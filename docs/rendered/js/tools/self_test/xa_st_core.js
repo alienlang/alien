@@ -1045,6 +1045,7 @@ function xatCompilerModules() {
     "xa_air_lower_plan",
     "xa_air_lower_expr",
     "xa_air_lower_mod",
+    "xa_air_lower_dual",
     "xa_air_lower_h2l",
     "xa_air_lower_h2l_ops",
     "xa_air_lower_h2l_flow",
