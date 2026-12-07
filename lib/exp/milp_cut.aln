@@ -1,0 +1,297 @@
+;;; Bound propagation, certified dyadic GMI cuts, and primal integer rounding.
+(module exp.milp_cut
+  (import result :as res)
+  (import exp.stats_num :as n)
+  (import exp.milp_simplex :as lp)
+  (import exp.milp_dict :as tab)
+  (import exp.milp_exact :as ex)
+  (import exp.rational :as rat)
+  (export Presolve Presolved Inconsistent milp-presolve Cut Gmi milp-gmi-cut round-point milp-dive)
+
+  ;; Cuts are published in the nonnegative coordinates of the standard form.
+  (data Cut (Gmi (coefficients f64-vec) (rhs f64)))
+
+  ;; A presolve contradiction is distinct from an invalid model or resource request.
+  (data Presolve (Presolved (model lp/MilpModel)) (Inconsistent))
+
+  ;; Rounds integer domains exactly; missing bounds stay missing.
+  (def- rounded-side ((side (vec (? f64))) (flags u8-vec) (lower bool) (out (!vec (? f64))) (j i64))
+                      -> (!vec (? f64))
+    (if (fx= j (len side)) out
+      (let ((v (at side j)))
+        (rounded-side side flags lower
+          (put out j (if (or (null v) (fx= (at flags j) 0)) v
+                       (if lower (lp/ceil-int v) (lp/floor-int v)))) (fx+ j 1)))))
+
+  ;; A valid real interval may have an empty integer hull.
+  (def- empty? ((lo (vec (? f64))) (hi (vec (? f64))) (j i64)) -> bool
+    (and (fx< j (len lo))
+      (let ((l (at lo j)) (u (at hi j)))
+        (or (and (not (null l)) (not (null u)) (f64> l u)) (empty? lo hi (fx+ j 1))))))
+
+  ;; Finds the contribution which minimizes the oriented source inequality.
+  (def- min-term ((coef f64) (lo (vec (? f64))) (hi (vec (? f64))) (j i64)) -> (? f64)
+    (if (f64= coef 0.0) 0.0
+      (let ((x (if (f64> coef 0.0) (at lo j) (at hi j))))
+        (if (null x) nil (f64* coef x)))))
+
+  ;; Counts missing contributors separately so a single unbounded variable can still receive a bound.
+  (def- activity ((a f64-vec) (base i64) (dir f64) (lo (vec (? f64))) (hi (vec (? f64))) (j i64)
+                   (v f64) (mag f64) (missing i64)) -> (values f64 f64 i64)
+    (if (fx= j (len lo)) (values v mag missing)
+      (let* ((c (f64* dir (f64-vec-ref a (fx+ base j)))) (q (min-term c lo hi j)))
+        (if (null q) (activity a base dir lo hi (fx+ j 1) v mag (fx+ missing 1))
+          (activity a base dir lo hi (fx+ j 1) (f64+ v q) (f64+ mag (n/abs q)) missing)))))
+
+  ;; Reads one row from a stable box snapshot; updated faces never invalidate its earlier activity sum.
+  (struct Activity (a f64-vec) (off i64) (dir f64) (rhs f64) (sum f64) (err f64) (missing i64))
+
+  ;; Uses an outward error guard and refuses values outside the exact integer branching envelope.
+  (def- tightened ((q Activity) (lo (vec (? f64))) (hi (vec (? f64))) (f u8-vec) (j i64)
+                    (next-lo (!vec (? f64))) (next-hi (!vec (? f64)))) -> (values (vec (? f64)) (vec (? f64)))
+    (if (fx= j (len f))
+      (values next-lo next-hi)
+      (let* ((c (f64* (activity-dir q) (f64-vec-ref (activity-a q) (fx+ (activity-off q) j))))
+             (x (min-term c lo hi j))
+             (missing (activity-missing q)))
+        (if (or (f64= c 0.0) (fx> missing (if (null x) 1 0)))
+          (tightened q lo hi f (fx+ j 1) next-lo next-hi)
+          (let* ((up (f64> c 0.0))
+                 (num (f64+ (f64- (activity-rhs q) (activity-sum q)) (if (null x) 0.0 x)))
+                 (x0 (f64/ (f64+ num (activity-err q)) c))
+                 (err (f64* 1e-14 (n/abs x0)))
+                 (v (if up (f64+ x0 err) (f64- x0 err))))
+            (cond
+              ((or (not (n/finite? v)) (and (fx= (at f j) 1) (f64> (n/abs v) 4503599627370496.0)))
+               (tightened q lo hi f (fx+ j 1) next-lo next-hi))
+              (up
+               (let* ((new (if (fx= (at f j) 1) (lp/floor-int v) v)) (old (at next-hi j)))
+                 (tightened q lo hi f (fx+ j 1) next-lo (if (or (null old) (f64< new old)) (put next-hi j new) next-hi))))
+              (t
+               (let* ((new (if (fx= (at f j) 1) (lp/ceil-int v) v)) (old (at next-lo j)))
+                 (tightened q lo hi f (fx+ j 1) (if (or (null old) (f64> new old)) (put next-lo j new) next-lo) next-hi)))))))))
+
+  ;; Copies only changed sides, giving the inner propagation loop an affine update path.
+  (def- copy-side ((side (vec (? f64))) (out (!vec (? f64))) (j i64)) -> (!vec (? f64))
+    (if (fx= j (len side)) out (copy-side side (put out j (at side j)) (fx+ j 1))))
+
+  ;; Propagates one orientation and returns nil only for a strictly separated activity interval.
+  (def- propagate-row ((a f64-vec) (base i64) (rhs f64) (dir f64) (lo (vec (? f64))) (hi (vec (? f64)))
+                        (f u8-vec)) -> (? (pair (vec (? f64)) (vec (? f64))))
+    (bind ((sum f64) (mag f64) (missing i64)) (activity a base dir lo hi 0 0.0 0.0 0)
+      (let* ((scale (f64+ mag (n/abs rhs))) (err (f64* (f64* 1e-14 (f64 (fx+ (len lo) 4))) (n/max-f 1e-280 scale))))
+        (cond
+          ((or (fx> missing 1) (not (n/finite? scale)) (f64> scale 1e280)) (cons lo hi))
+          ((and (fx= missing 0) (f64> (f64- sum rhs) err)) nil)
+          (t (bind ((l (vec (? f64))) (h (vec (? f64))))
+                   (tightened (make-activity a base dir rhs sum err missing) lo hi f 0
+                     (copy-side lo (vec-make (len lo) nil) 0) (copy-side hi (vec-make (len hi) nil) 0))
+               (if (empty? l h 0) nil (cons l h))))))))
+
+  ;; Integer coefficients put every integer-only equality in the lattice generated by their gcd.
+  (def- equality-gcd ((a f64-vec) (f u8-vec) (off i64) (j i64) (g int)) -> (? int)
+    (if (fx= j (len f)) g
+      (let ((x (f64-vec-ref a (fx+ off j))))
+        (cond ((f64= x 0.0) (equality-gcd a f off (fx+ j 1) g))
+          ((or (fx= (at f j) 0) (f64> (n/abs x) 4503599627370496.0) (not (f64= x (lp/floor-int x)))) nil)
+          (t (equality-gcd a f off (fx+ j 1) (rat/igcd g (f64->int x))))))))
+
+  ;; Rejects half-integer and odd/even contradictions even if all free intervals are unbounded.
+  (def- lattice-inconsistent? ((a f64-vec) (f u8-vec) (off i64) (rhs f64)) -> bool
+    (and (not (f64> (n/abs rhs) 4503599627370496.0))
+      (let ((g (equality-gcd a f off 0 0)))
+        (and (not (null g))
+          (if (= g 0) (not (f64= rhs 0.0))
+            (or (not (f64= rhs (lp/floor-int rhs))) (not (= (mod (f64->int rhs) g) 0))))))))
+
+  ;; Makes a deterministic pass over source rows, flipping equalities once.
+  (def- propagate ((m lp/MilpModel) (lo (vec (? f64))) (hi (vec (? f64))) (i i64) (flipped bool) (left i64))
+                   -> (res/Result Presolve str)
+    (let* (((a f64-vec) (at m 1)) ((b f64-vec) (at m 2)) ((c f64-vec) (at m 3))
+           ((s i32-vec) (at m 4)) ((f u8-vec) (at m 7)))
+      (cond
+        ((fx= left 0)
+         (match (lp/milp-model a b c s lo hi f)
+           ((res/Err e) (res/Err e)) ((res/Ok next) (res/Ok (Presolved next)))))
+        ((fx= i (len b)) (propagate m lo hi 0 nil (fx- left 1)))
+        ((and (not flipped) (fx= (at s i) 0) (lattice-inconsistent? a f (fx* i (len c)) (f64-vec-ref b i)))
+         (res/Ok (Inconsistent)))
+        (t (let* ((k (at s i)) (dir (if (or flipped (fx= k 1)) -1.0 1.0))
+                  (next (propagate-row a (fx* i (len c)) (f64* dir (f64-vec-ref b i)) dir lo hi f))
+                  (again (and (fx= k 0) (not flipped))))
+             (if (null next) (res/Ok (Inconsistent))
+               (propagate m (car next) (cdr next) (if again i (fx+ i 1)) again left)))))))
+
+  ;; Rounds integer boxes and makes two outward-rounded passes over linear inequalities.
+  (def (milp-presolve a l) ((model a) (limits l)) -> (res/Result Presolve str)
+    (match (lp/limits-values limits)
+      ((res/Err e) (res/Err e))
+      ((res/Ok caps)
+       (if (not (lp/model-valid? model)) (res/Err "milp: invalid presolve model")
+         (let (((m lp/MilpModel) (narrow model)))
+           (if (not (and (<= (len (at m 1)) (at caps 0)) (<= (len (at m 2)) (at caps 0)) (<= (len (at m 3)) (at caps 0))))
+             (res/Err "milp: presolve workspace exceeds cell limit")
+             (let* (((f u8-vec) (at m 7)) (w (len f))
+                    (l0 (rounded-side (at m 5) f t (vec-make w nil) 0))
+                    (u (rounded-side (at m 6) f nil (vec-make w nil) 0)))
+               (if (empty? l0 u 0) (res/Ok (Inconsistent)) (propagate m l0 u 0 nil 2)))))))))
+
+  ;; Rounding never hides an out-of-range coordinate; callers still certify the resulting point.
+  (def- snap ((x f64-vec) (f u8-vec) (j i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= j (len x)) out
+      (let* ((v (f64-vec-ref x j)) (lo (lp/floor-int v))
+             (q (if (or (fx= (at f j) 0) (f64< (f64- v lo) 0.5)) lo (lp/ceil-int v))))
+        (snap x f (fx+ j 1) (put out j (if (fx= (at f j) 0) v q))))))
+
+  ;; Integer candidates must be in the exact branching grid, even for a direct caller.
+  (def- roundable? ((x f64-vec) (f u8-vec) (j i64)) -> bool
+    (or (fx= j (len f)) (and (or (fx= (at f j) 0) (not (f64> (n/abs (f64-vec-ref x j)) 4503599627370496.0)))
+      (roundable? x f (fx+ j 1)))))
+
+  ;; Supplies a nearest-integer candidate. Feasibility and objective acceptance are separate.
+  (def round-point ((x f64-vec) (f u8-vec)) -> (res/Result f64-vec str)
+    (if (and (fx= (len x) (len f)) (n/finite-vector? x) (flags? f 0) (roundable? x f 0))
+      (res/Ok (snap x f 0 (f64-vec-make (len x) 0.0))) (res/Err "milp: invalid rounding point")))
+
+  ;; Reject any non-binary integer markers before deriving a cut or rounding.
+  (def- flags? ((f u8-vec) (i i64)) -> bool
+    (or (fx= i (len f)) (and (fx<= (at f i) 1) (flags? f (fx+ i 1)))))
+
+  ;; Use a bounded exact dyadic grid; unsupported rows are skipped, never approximated into a cut.
+  (def- grid ((x f64)) -> (? i64)
+    (let ((q (f64* x 4096.0)))
+      (if (and (n/finite? q) (not (f64> (n/abs q) 4503599627370496.0)))
+        (let ((k (f64->int q))) (if (f64= (f64 k) q) k nil)) nil)))
+
+  ;; Produces Euclidean fractional parts even for negative tableau coefficients.
+  (def- fraction ((x i64)) -> i64
+    (let ((r (fxmod x 4096))) (if (fx< r 0) (fx+ r 4096) r)))
+
+  ;; Coefficients of the unnormalized GMI inequality, in units of 1/4096^2.
+  (def- alpha ((v i64) (f0 i64) (integer bool)) -> int
+    (cond
+      (integer
+       (let ((f (fraction v))) (if (fx<= f f0) (* f (fx- 4096 f0)) (* (fx- 4096 f) f0))))
+      ((fx>= v 0) (* v (fx- 4096 f0)))
+      (t (* (fx- 0 v) f0))))
+
+  ;; Evaluates a column of a row-combination exactly, including the integer scaling denominator.
+  (def- grid-dot ((a f64-vec) (stride i64) (j i64) (y f64-vec) (i i64) (sum int)) -> (? int)
+    (if (fx= i (len y)) sum
+      (let ((w (grid (f64-vec-ref y i))))
+        (cond
+          ((null w) nil)
+          ((fx= w 0) (grid-dot a stride j y (fx+ i 1) sum))
+          (t (let ((v (grid (f64-vec-ref a (fx+ (fx* i stride) j)))))
+               (if (null v) nil (grid-dot a stride j y (fx+ i 1) (+ sum (* v w))))))))))
+
+  ;; Verifies that the exact combination is on the supported grid before taking its fractional part.
+  (def- grid-div ((v (? int))) -> (? i64)
+    (if (and (not (null v)) (= (mod v 4096) 0))
+      (let ((q (/ v 4096))) (if (and (fixnump q) (<= -4503599627370496 q) (<= q 4503599627370496)) q nil)) nil))
+
+  ;; Projects slack coefficients using the exact source rows, not floating-point cancellation.
+  (def- slack-dot ((a f64-vec) (stride i64) (j i64) (y f64-vec) (f0 i64) (i i64) (sum int)) -> (? int)
+    (if (fx= i (len y)) sum
+      (let ((w (grid (f64-vec-ref y i))))
+        (cond
+          ((null w) nil)
+          ((fx= w 0) (slack-dot a stride j y f0 (fx+ i 1) sum))
+          (t (let ((v (grid (f64-vec-ref a (fx+ (fx* i stride) j)))))
+               (if (null v) nil (slack-dot a stride j y f0 (fx+ i 1) (+ sum (* v (alpha w f0 nil)))))))))))
+
+  ;; The binary64 projection is published only when every coefficient conversion is exact.
+  (def- cut-number ((i int)) -> (? f64)
+    (if (and (<= -9007199254740992 i) (<= i 9007199254740992)) (f64/ (f64 i) 68719476736.0) nil))
+
+  ;; Other structural basics need not be trusted to have zero coefficients: the source identity decides.
+  (def- cut-columns ((a f64-vec) (f u8-vec) (y f64-vec) (basic i64) (f0 i64) (j i64) (out !f64-vec)) -> (? f64-vec)
+    (if (fx= j (len f)) out
+      (let* ((w (len f)) (d (grid-div (grid-dot a w j y 0 0))) (s (slack-dot a w j y f0 0 0)))
+        (if (or (null d) (null s) (and (fx= j basic) (not (fx= d 4096)))) nil
+          (let ((v (cut-number (- s (if (fx= j basic) 0 (* 4096 (alpha d f0 (fx= (at f j) 1))))))))
+            (if (null v) nil (cut-columns a f y basic f0 (fx+ j 1) (put out j v))))))))
+
+  ;; Re-derives z_basic + sum d_j*z_j + sum w_i*s_i = beta, then eliminates the nonnegative slacks.
+  (def- derive ((a f64-vec) (b f64-vec) (f u8-vec) (x f64-vec) (y f64-vec) (basic i64)) -> (res/Option Cut)
+    (let ((v (grid-div (grid-dot b 1 0 y 0 0))))
+      (if (null v) (res/None)
+        (let* ((frac (fraction v)) (s (slack-dot b 1 0 y frac 0 0)))
+          (if (or (null s) (fx= frac 0)) (res/None)
+            (let ((rhs (cut-number (- s (* 4096 (* frac (fx- 4096 frac))))))
+                  (coeff (cut-columns a f y basic frac 0 (f64-vec-make (len x) 0.0))))
+              (if (and (not (null rhs)) (not (null coeff)) (fx> (ex/residual-sign coeff x 0 rhs) 0)
+                       (f64> (f64- (f64-vec-dot coeff x) rhs) 1e-10))
+                (res/Some (Gmi coeff rhs)) (res/None))))))))
+
+  ;; Caps expensive exact candidates independently of the number of trivial slack rows.
+  (def- try-rows ((a f64-vec) (b f64-vec) (f u8-vec) (x f64-vec) (hint tab/Hint) (basis i32-vec)
+                   (i i64) (left i64)) -> (res/Option Cut)
+    (if (or (fx= left 0) (fx= i (len basis))) (res/None)
+      (let* ((j (at basis i)) (w (len x)))
+        (if (or (fx< j 0) (fx>= j w) (fx= (at f j) 0)
+                (not (f64> (f64- (f64-vec-ref x j) (lp/floor-int (f64-vec-ref x j))) 1e-8)))
+          (try-rows a b f x hint basis (fx+ i 1) left)
+          (let ((y (tab/warm-row-prices hint (len b) w i)))
+            (if (null y) (res/None)
+              (match (derive a b f x y j)
+                ((res/None) (try-rows a b f x hint basis (fx+ i 1) (fx- left 1)))
+                ((res/Some cut) (res/Some cut)))))))))
+
+  ;; The validated dictionary can be passed into the exact row builder.
+  (def- (narrow a b) ((v a)) -> b (vec-ref (vec 0 v) 1))
+
+  ;; Generates a genuinely violated GMI inequality, or None when no exact dyadic row qualifies.
+  (def (milp-gmi-cut h l) ((a f64-vec) (b f64-vec) (f u8-vec) (x f64-vec) (hint h) (limits l))
+                    -> (res/Result (res/Option Cut) str)
+    (match (lp/limits-values limits)
+      ((res/Err e) (res/Err e))
+      ((res/Ok caps)
+       (if (and (= (* (len x) (len b)) (len a)) (fx= (len x) (len f)) (flags? f 0)
+                (<= (* (+ (len b) 2) (+ (len x) 2)) (at caps 0))
+                (n/finite-vector? a) (n/finite-vector? b) (n/finite-vector? x))
+         (let ((basis (tab/warm-basic hint (len b) (len x))))
+           (if (null basis) (res/Err "milp: invalid cut dictionary") (res/Ok (try-rows a b f x (narrow hint) basis 0 8))))
+         (res/Err "milp: invalid cut model")))))
+  ;; Fixes each integer face to the proposed value while leaving the continuous box unchanged.
+  (def- fixed-face ((x f64-vec) (f u8-vec) (in (vec (? f64))) (out (!vec (? f64))) (j i64)) -> (!vec (? f64))
+    (if (fx= j (len x)) out
+      (fixed-face x f in (put out j (if (fx= (at f j) 1) (f64-vec-ref x j) (at in j))) (fx+ j 1))))
+
+  ;; A mixed-only dive is cheap when all integer choices can be fixed in a single LP.
+  (def- mixed? ((f u8-vec) (j i64) (found-i bool) (found-c bool)) -> bool
+    (or (and found-i found-c)
+      (and (fx< j (len f))
+        (if (fx= (at f j) 1) (mixed? f (fx+ j 1) t found-c) (mixed? f (fx+ j 1) found-i t)))))
+
+  ;; Reoptimizes continuous variables after a near-integer LP point is rounded.
+  (def- dive-fixed ((m lp/MilpModel) (limits lp/MilpLimits) (x f64-vec) (f u8-vec)) -> (res/Option f64-vec)
+    (let* ((w (len x)) (lo (fixed-face x f (at m 5) (vec-make w nil) 0))
+           (hi (fixed-face x f (at m 6) (vec-make w nil) 0)))
+      (match (lp/milp-model (at m 1) (at m 2) (at m 3) (at m 4) lo hi f)
+        ((res/Err _) (res/None))
+        ((res/Ok fixed)
+         (match (lp/lp-solve fixed limits)
+           ((res/Err _) (res/None))
+           ((res/Ok v)
+            (match v
+              ((lp/LpOptimal p _ _ _ _ _)
+               (match (round-point p f)
+                 ((res/Err _) (res/None))
+                 ((res/Ok candidate) (if (lp/primal-feasible? m candidate t) (res/Some candidate) (res/None)))))
+              (_ (res/None)))))))))
+
+  ;; Rounding and fixing integer choices may produce a candidate, never a proof used for pruning.
+  (def (milp-dive a l) ((model a) (x f64-vec) (limits l)) -> (res/Result (res/Option f64-vec) str)
+    (match (lp/limits-values limits)
+      ((res/Err e) (res/Err e))
+      ((res/Ok caps)
+       (if (not (lp/model-valid? model)) (res/Err "milp: invalid dive model")
+         (let (((m lp/MilpModel) (narrow model)))
+           (if (not (and (fx= (len x) (len (at m 3))) (<= (len x) (at caps 0)) (<= (len (at m 1)) (at caps 0))))
+             (res/Err "milp: invalid dive dimensions or workspace")
+             (let (((f u8-vec) (at m 7)))
+               (if (not (mixed? f 0 nil nil)) (res/Ok (res/None))
+                 (match (round-point x f)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok v) (res/Ok (dive-fixed m (narrow limits) v f)))))))))))))

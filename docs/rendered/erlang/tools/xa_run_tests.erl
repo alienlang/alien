@@ -2743,6 +2743,8 @@ xrt_fmt_check_bench_files() ->
         "bench/survival/alien_arm.aln",
         "bench/f64_bench_run.aln",
         "bench/hmac_bench_run.aln",
+        "bench/milp/run.aln",
+        "bench/milp/alien_arm.aln",
         "bench/run_bench.aln",
         "bench/verify/verif_targets.aln",
         "bench/verify/opt_law_obligations.aln",
@@ -3054,6 +3056,9 @@ xrt_fmt_check_test_files() ->
         "tests/exp_combopt_test.aln",
         "tests/exp_combopt_edge_test.aln",
         "tests/exp_combopt_milp_review_test.aln",
+        "tests/exp_milp_test.aln",
+        "tests/exp_milp_edge_test.aln",
+        "tests/exp_milp_review_test.aln",
         "tests/exp_flatbuffers_test.aln",
         "tests/exp_arrow_ipc_test.aln",
         "tests/exp_arrow_ipc_hostile_test.aln",
@@ -3904,6 +3909,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-econ-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["econ"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-milp-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["milp"]),
             EnvS,
             Wd,
             nil
