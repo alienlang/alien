@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 148 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 149 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_x64_peep_al_get/2, xa_be_x64_peep_al_has_copy_p/2, xa_be_x64_peep_al_del_copy_loop/3, xa_be_x64_peep_al_del_copy/3, xa_be_x64_peep_al_has_and_p/2, xa_be_x64_peep_al_del_and_loop/3, xa_be_x64_peep_al_del_and/3, xa_be_x64_peep_al_has_slot_reg_p/2, xa_be_x64_peep_al_del_slot_reg_loop/3, xa_be_x64_peep_al_del_slot_reg/3, xa_be_x64_peep_al_has_slot_off_p/2, xa_be_x64_peep_al_del_slot_off_loop/3, xa_be_x64_peep_al_del_slot_off/3, xa_be_x64_peep_al_del_slot_overlap/4, xa_be_x64_peep_skip_unref_lbls/2, xa_be_x64_peep_local_lbl_p/1, xa_be_x64_peep_label_info_r2/7, xa_be_x64_peep_def_lbl_span/4, xa_be_x64_peep_label_info_ex/5, xa_be_x64_peep_label_info/3, xa_be_x64_peep_copy_root/3, xa_be_x64_peep_subst_ins/2, xa_be_x64_peep_base_flags_on_def/2, xa_be_x64_peep_flags_on_def/2, xa_be_x64_peep_const_set/3, xa_be_x64_peep_static_jcc/3, xa_be_x64_peep_branch_consts/3, xa_be_x64_peep_trim_dead_cmp/3, xa_be_x64_peep_skip_dead_to_lbl/1, xa_be_x64_peep_flag_sink_p/1, xa_be_x64_peep_flag_transp_p/1, xa_be_x64_peep_flags_dead_next_p/3, xa_be_x64_peep_leading_lbl_p/2, xa_be_x64_peep_overwrites_gpr_p/2, xa_be_x64_peep_trim_acc_lbl/2, xa_be_x64_peep_single_gpr_def_p/1, xa_be_x64_peep_logic_op_p/1, xa_be_x64_peep_addsub_op_p/1, xa_be_x64_peep_fold_lea_load/2, xa_be_x64_peep_fold_lea_copy/2, xa_be_x64_peep_al_isect/3, xa_be_x64_peep_copy_isect/3, xa_be_x64_peep_cfg_bm/1, xa_be_x64_peep_record_edge_ex/6, xa_be_x64_peep_record_edge/4, xa_be_x64_peep_al_has_const_p/2, xa_be_x64_peep_al_del_const_loop/3, xa_be_x64_peep_al_del_const/3, xa_be_x64_peep_rt_sv_p/1, xa_be_x64_peep_fold_leasib_load/2, xa_be_x64_peep_run_ex/12, xa_be_x64_peep_run_ex_tail/14, xa_be_x64_fold_trunc_imm/2, xa_be_x64_peep_arm_145/13, xa_be_x64_peep_arm_189/13, xa_be_x64_peep_run_ex_tail_b/14, xa_be_x64_peep_arm_0/13, xa_be_x64_peep_arm_1/13, xa_be_x64_peep_arm_2/13, xa_be_x64_peep_arm_5/13, xa_be_x64_peep_arm_14/13, xa_be_x64_peep_arm_11_12/14, xa_be_x64_peep_run/9, xa_be_x64_fn_has_jtbl_or_fp_p/5, xa_be_x64_blk_has_fp_get_p/3, xa_be_x64_peep_collect_data_lbls/3, xa_be_x64_collect_blk_arities/5, xa_be_x64_collect_fn_arities/5, xa_be_x64_parcopy_fpo/1, xa_be_x64_resolve_parcopy_fr/2, xa_be_x64_pp_ext_pass/1, xa_be_x64_framed_raw_opt/2]).
 
@@ -1232,6 +1232,54 @@ xa_be_x64_peep_fold_leasib_load(Ins, Ins1) ->
                 false -> nil
             end;
         false -> nil
+    end.
+
+%% Return true when `(1 d s)` immediately precedes `(7 tgt)`, `(8 tgt)`, or `(0 tgt)` (past markers) whose
+%% precomputed `pred-m` entry relies on that copy edge (including post-`subst-ins` `copy-root` sources), so
+%% rewriting `(1 d s)` to `(4 d sc)` would break R1 copy tracking.
+% local
+% -spec xa_be_x64_peep_pred_copy_p(integer(), integer(), any(), any(), any()) -> any().
+xa_be_x64_peep_pred_copy_p(D, S, Xs, CopyM, BackM) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse
+        (not (is_tuple(BackM) andalso element(1, BackM) =:= al_vec)) orelse
+        (al_len(BackM) =< 1)) of
+        true -> nil;
+        false -> case al_truthy(begin
+            Op = al_car(al_car(Xs)),
+            ((Op =:= 51) orelse (Op =:= 191))
+        end) of
+            true -> xa_be_x64_peep_pred_copy_p(D, S, al_cdr(Xs), CopyM, BackM);
+            false -> Ins = al_car(Xs),
+            Op_1 = al_car(Ins),
+            Pm = al_at(BackM, 1),
+            case (not (Pm =:= nil orelse Pm =:= [])) of
+                true ->
+                    case ((Op_1 =:= 7) orelse (Op_1 =:= 8) orelse (Op_1 =:= 0)) of
+                        true ->
+                            begin
+                                Fact = maps:get(al_car(al_cdr(Ins)), Pm, nil),
+                                case (is_list(Fact) andalso Fact =/= []) of
+                                    true ->
+                                        case (al_car(Fact) =:= copy) of
+                                            true ->
+                                                begin
+                                                    Fd = al_car(al_cdr(Fact)),
+                                                    Fs = al_cdr(al_cdr(Fact)),
+                                                    (((Fd =:= D) andalso ((Fs =:= S) orelse (xa_be_x64_peep_copy_root(Fs, CopyM, 4) =:= S))) orelse
+                                                        ((Op_1 =:= 0) andalso
+                                                            (Fs =:= D) andalso
+                                                            ((Fd =:= S) orelse (xa_be_x64_peep_copy_root(Fd, CopyM, 4) =:= S))))
+                                                end;
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end
+        end
     end.
 
 %% Return true when register `d` feeds a nearby fixnum tag guard (`or`/`test`/`and` with 7) before being
@@ -3788,7 +3836,8 @@ end),
                                     (not (D =:= 5)) andalso
                                     is_number(Sc) andalso
                                     al_truthy(xa_be_x64_i32_fits(Sc)) andalso
-                                    (not al_truthy(xa_be_x64_peep_feeds_fx_guard_p(D, R1, 4)))) of
+                                    (not al_truthy(xa_be_x64_peep_feeds_fx_guard_p(D, R1, 4))) andalso
+                                    (not al_truthy(xa_be_x64_peep_pred_copy_p(D, S, R1, CopyM, BackM)))) of
                                     true -> xa_be_x64_peep_run_ex(
                                         al_cons([4, D, Sc], R1),
                                         RefM,
