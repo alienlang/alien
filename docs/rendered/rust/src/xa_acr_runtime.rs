@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 45 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 46 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -251,6 +251,8 @@ fn xa_acr_rt_data_shared_ir(acc: Val) -> Val {
         quad_data(0),
         label("acr_rmon_next_ref"),
         quad_data(1),
+        label("acr_next_ref"),
+        quad_data(1),
         label("acr_rmon_fl_lock"),
         quad_data(0),
         label("acr_rmon_fl_head"),
@@ -467,6 +469,7 @@ pub fn xa_acr_rt_data_labels() -> Val {
         "acr_rmon_lock",
         "acr_rmon_head",
         "acr_rmon_next_ref",
+        "acr_next_ref",
         "acr_rmon_fl_lock",
         "acr_rmon_fl_head",
         "acr_rwatch_lock",
@@ -803,6 +806,7 @@ fn xa_acr_rt_data_forms() -> Val {
             "Actor operation called from non-actor native thread\n"
         ],
         vec![sym("data"), "acr_d_msg_id_ovf", "string", "ACR local actor ID space exhausted\n"],
+        vec![sym("data"), "acr_d_msg_ref_ovf", "string", "ACR request reference space exhausted\n"],
         vec![sym("data"), "acr_d_msg_mbox_full", "string", "ACR actor mailbox capacity exceeded\n"],
         vec![
             sym("data"),
@@ -2056,6 +2060,56 @@ fn xa_acr_rt_abi_self() -> Val {
                 vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("p")], 0, 4168],
                 vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("p")], 8, sym("raw")],
                 vec![sym("ret"), vec![sym("i64->val"), vec![sym("or"), sym("p"), 5]]]
+            ]
+        ]
+    ]
+}
+
+/// Emit a process-wide correlation reference allocator that saturates rather than recycling ids.
+// local
+fn xa_acr_rt_abi_make_ref() -> Val {
+    vec![
+        vec![
+            sym("routine"),
+            "rt_acr_make_ref",
+            None,
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("call-void"), "rt_w1s_chk_cap", 32],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("word"), sym("i64"), vec![sym("sym-addr"), "acr_next_ref"]],
+                    vec![
+                        sym("next"),
+                        sym("i64"),
+                        vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("word")], 0]
+                    ]
+                ],
+                vec![
+                    sym("while"),
+                    vec![sym("<="), sym("next"), 1152921504606846975],
+                    vec![
+                        sym("let-mv"),
+                        vec![vec![sym("old"), sym("i64")], vec![sym("ok"), sym("b1")]],
+                        vec![
+                            sym("cas"),
+                            sym("i64"),
+                            vec![sym("i64->ptr"), sym("word")],
+                            0,
+                            sym("next"),
+                            vec![sym("+"), sym("next"), 1]
+                        ],
+                        vec![
+                            sym("if"),
+                            sym("ok"),
+                            vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), sym("next"), 3]]]
+                        ],
+                        vec![sym("set!"), sym("next"), sym("old")]
+                    ]
+                ],
+                vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "acr_d_msg_ref_ovf"]],
+                vec![sym("ret"), vec![None]]
             ]
         ]
     ]
@@ -4648,7 +4702,7 @@ fn xa_acr_rt_abi_monitor() -> Val {
 /// Return Alien-S v2 routines implementing the 7 ACR actor ABI entries and mailbox recv engine.
 // local
 fn xa_acr_rt_abi_routines() -> Val {
-    vec![unquote_splicing(xa_acr_rt_abi_park_gc_move()), unquote_splicing(xa_acr_rt_abi_park_evac()), unquote_splicing(xa_acr_rt_abi_park_restore()), unquote_splicing(xa_acr_rt_abi_park_timers()), unquote_splicing(xa_acr_rt_abi_mailbox_recv()), unquote_splicing(xa_acr_rt_abi_self()), unquote_splicing(xa_acr_rt_abi_spawn()), unquote_splicing(xa_acr_rt_abi_send()), unquote_splicing(xa_acr_rt_abi_move_detach()), unquote_splicing(xa_acr_rt_abi_move_old_space()), unquote_splicing(xa_acr_rt_abi_move_adopt()), unquote_splicing(xa_acr_rt_abi_recv()), unquote_splicing(xa_acr_rt_abi_recv_timeout()), unquote_splicing(xa_acr_rt_abi_monitor())]
+    vec![unquote_splicing(xa_acr_rt_abi_park_gc_move()), unquote_splicing(xa_acr_rt_abi_park_evac()), unquote_splicing(xa_acr_rt_abi_park_restore()), unquote_splicing(xa_acr_rt_abi_park_timers()), unquote_splicing(xa_acr_rt_abi_mailbox_recv()), unquote_splicing(xa_acr_rt_abi_self()), unquote_splicing(xa_acr_rt_abi_make_ref()), unquote_splicing(xa_acr_rt_abi_spawn()), unquote_splicing(xa_acr_rt_abi_send()), unquote_splicing(xa_acr_rt_abi_move_detach()), unquote_splicing(xa_acr_rt_abi_move_old_space()), unquote_splicing(xa_acr_rt_abi_move_adopt()), unquote_splicing(xa_acr_rt_abi_recv()), unquote_splicing(xa_acr_rt_abi_recv_timeout()), unquote_splicing(xa_acr_rt_abi_monitor())]
 }
 
 /// Return the complete list of trusted Alien-S v2 (data ...) and (routine ...) forms for the ACR runtime.
@@ -4847,6 +4901,7 @@ pub fn xa_acr_rt_expected_sigs() -> Val {
                 vec!["rt_acr_arm_pending_locked", vec!["i64", "i64", "i64", "i64"], vec!["i64", "i64"]],
                 vec!["rt_acr_recv_mbox_impl", vec!["i64"], vec!["val", "i64"]],
                 vec!["rt_acr_self", None, vec!["val"]],
+                vec!["rt_acr_make_ref", None, vec!["val"]],
                 vec!["rt_acr_spawn", vec!["val", "val"], vec!["val"]],
                 vec!["rt_acr_send", vec!["val", "val"], vec!["val"]],
                 vec!["rt_acr_mv_detach", vec!["val"], vec!["i64"]],

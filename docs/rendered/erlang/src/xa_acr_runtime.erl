@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 45 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 46 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_acr_rt_data_ir/0, xa_acr_rt_data_labels/0, xa_acr_rt_reloc_targets/0, xa_acr_x64_poll_ir/0, xa_acr_rt_asm_ir/0, xa_acr_rt_asm_ir_r15/0, xa_acr_rt_asm_roots/0, xa_acr_rt_stock_asm_refs/0, xa_acr_rt_forms/0, xa_acr_rt_expected_sigs/0, xa_acr_rt_manifest/0, xa_acr_rt_bclo_fn_lbls/1, xa_acr_selftest_runtime/0]).
 
@@ -233,6 +233,8 @@ xa_acr_rt_data_shared_ir(Acc) ->
         quad_data(0),
         label("acr_rmon_next_ref"),
         quad_data(1),
+        label("acr_next_ref"),
+        quad_data(1),
         label("acr_rmon_fl_lock"),
         quad_data(0),
         label("acr_rmon_fl_head"),
@@ -445,6 +447,7 @@ xa_acr_rt_data_labels() ->
         "acr_rmon_lock",
         "acr_rmon_head",
         "acr_rmon_next_ref",
+        "acr_next_ref",
         "acr_rmon_fl_lock",
         "acr_rmon_fl_head",
         "acr_rwatch_lock",
@@ -763,6 +766,7 @@ xa_acr_rt_data_forms() ->
         [data, "acr_d_msg_net_err", "string", "Remote actor send is not supported in ACR mode\n"],
         [data, "acr_d_msg_not_actor", "string", "Actor operation called from non-actor native thread\n"],
         [data, "acr_d_msg_id_ovf", "string", "ACR local actor ID space exhausted\n"],
+        [data, "acr_d_msg_ref_ovf", "string", "ACR request reference space exhausted\n"],
         [data, "acr_d_msg_mbox_full", "string", "ACR actor mailbox capacity exceeded\n"],
         [
             data,
@@ -1510,6 +1514,37 @@ xa_acr_rt_abi_self() ->
                 [store, i64, ['i64->ptr', p], 0, 4168],
                 [store, i64, ['i64->ptr', p], 8, raw],
                 [ret, ['i64->val', ['or', p, 5]]]
+            ]
+        ]
+    ].
+
+%% Emit a process-wide correlation reference allocator that saturates rather than recycling ids.
+% local
+xa_acr_rt_abi_make_ref() ->
+    [
+        [
+            routine,
+            "rt_acr_make_ref",
+            nil,
+            '->',
+            [val],
+            ['call-void', "rt_w1s_chk_cap", 32],
+            [
+                'let*',
+                [[word, i64, ['sym-addr', "acr_next_ref"]], [next, i64, ['load-acq', i64, ['i64->ptr', word], 0]]],
+                [
+                    while,
+                    ['<=', next, 1152921504606846975],
+                    [
+                        'let-mv',
+                        [[old, i64], [ok, b1]],
+                        [cas, i64, ['i64->ptr', word], 0, next, ['+', next, 1]],
+                        ['if', ok, [ret, ['fix-word', [shl, next, 3]]]],
+                        ['set!', next, old]
+                    ]
+                ],
+                ['call-void', "rt_fatal_str", [data, "acr_d_msg_ref_ovf"]],
+                [ret, [nil]]
             ]
         ]
     ].
@@ -2958,7 +2993,7 @@ xa_acr_rt_abi_monitor() ->
 %% Return Alien-S v2 routines implementing the 7 ACR actor ABI entries and mailbox recv engine.
 % local
 xa_acr_rt_abi_routines() ->
-    (xa_acr_rt_abi_park_gc_move() ++ xa_acr_rt_abi_park_evac() ++ xa_acr_rt_abi_park_restore() ++ xa_acr_rt_abi_park_timers() ++ xa_acr_rt_abi_mailbox_recv() ++ xa_acr_rt_abi_self() ++ xa_acr_rt_abi_spawn() ++ xa_acr_rt_abi_send() ++ xa_acr_rt_abi_move_detach() ++ xa_acr_rt_abi_move_old_space() ++ xa_acr_rt_abi_move_adopt() ++ xa_acr_rt_abi_recv() ++ xa_acr_rt_abi_recv_timeout() ++ xa_acr_rt_abi_monitor()).
+    (xa_acr_rt_abi_park_gc_move() ++ xa_acr_rt_abi_park_evac() ++ xa_acr_rt_abi_park_restore() ++ xa_acr_rt_abi_park_timers() ++ xa_acr_rt_abi_mailbox_recv() ++ xa_acr_rt_abi_self() ++ xa_acr_rt_abi_make_ref() ++ xa_acr_rt_abi_spawn() ++ xa_acr_rt_abi_send() ++ xa_acr_rt_abi_move_detach() ++ xa_acr_rt_abi_move_old_space() ++ xa_acr_rt_abi_move_adopt() ++ xa_acr_rt_abi_recv() ++ xa_acr_rt_abi_recv_timeout() ++ xa_acr_rt_abi_monitor()).
 
 %% Return the complete list of trusted Alien-S v2 (data ...) and (routine ...) forms for the ACR runtime.
 xa_acr_rt_forms() ->
@@ -3151,6 +3186,7 @@ xa_acr_rt_expected_sigs() ->
                 ["rt_acr_arm_pending_locked", ["i64", "i64", "i64", "i64"], ["i64", "i64"]],
                 ["rt_acr_recv_mbox_impl", ["i64"], ["val", "i64"]],
                 ["rt_acr_self", nil, ["val"]],
+                ["rt_acr_make_ref", nil, ["val"]],
                 ["rt_acr_spawn", ["val", "val"], ["val"]],
                 ["rt_acr_send", ["val", "val"], ["val"]],
                 ["rt_acr_mv_detach", ["val"], ["i64"]],

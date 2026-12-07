@@ -1815,7 +1815,8 @@ func xavAmirRtArityAcr(nm string) int64 {
 		} else {
 			return -1
 		}
-	} else if (alEqual(nm, "rt_acr_poll") ||
+	} else if (alEqual(nm, "rt_acr_make_ref") ||
+		alEqual(nm, "rt_acr_poll") ||
 		alEqual(nm, "rt_acr_recv") ||
 		alEqual(nm, "rt_acr_self") ||
 		alEqual(nm, "rt_acr_sys_time_ns")) {
