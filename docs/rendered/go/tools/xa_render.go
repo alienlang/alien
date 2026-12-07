@@ -369,8 +369,8 @@ func xaCliMain() any {
 			return xarErr(alCat("invalid --st-case index: ", sidx))
 		} else {
 			idx := alInt(sidx)
-			if ((idx < 1) || (idx > 51)) {
-				return xarErr(alCat("invalid --st-case index (expected 1..51): ", sidx))
+			if ((idx < 1) || (idx > 52)) {
+				return xarErr(alCat("invalid --st-case index (expected 1..52): ", sidx))
 			} else if alTruthy(xarStRunOne(idx, nth(2, args))) {
 				return 0
 			} else {

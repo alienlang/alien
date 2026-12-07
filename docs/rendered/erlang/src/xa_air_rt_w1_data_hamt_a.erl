@@ -1631,7 +1631,7 @@ xa_air_rt_w1d_hamt_part_05() ->
                                 'if',
                                 ['==', mode, 1],
                                 [ret, [load, val, pp, 16]],
-                                ['if', ['==', mode, 2], [ret, [true]], [ret, pr]]
+                                ['if', ['==', mode, 2], [ret, ['$alien:sym:true']], [ret, pr]]
                             ]
                         ]
                     ],
@@ -1672,7 +1672,7 @@ xa_air_rt_w1d_hamt_part_05() ->
                                 'if',
                                 ['==', mode, 1],
                                 [ret, [load, val, ['i64->ptr', ['-', ['val->i64', el], 1]], 16]],
-                                ['if', ['==', mode, 2], [ret, [true]], [ret, el]]
+                                ['if', ['==', mode, 2], [ret, ['$alien:sym:true']], [ret, el]]
                             ],
                             [ret, ['if', ['==', mode, 0], ['i64->val', 0], [nil]]]
                         ]
@@ -1684,7 +1684,7 @@ xa_air_rt_w1d_hamt_part_05() ->
                             'if',
                             ['==', mode, 1],
                             [ret, [load, val, ['i64->ptr', ['-', ['val->i64', el], 1]], 16]],
-                            ['if', ['==', mode, 2], [ret, [true]], [ret, el]]
+                            ['if', ['==', mode, 2], [ret, ['$alien:sym:true']], [ret, el]]
                         ]
                     ],
                     [ret, ['if', ['==', mode, 0], ['i64->val', 0], [nil]]]
@@ -1734,7 +1734,7 @@ xa_air_rt_w1d_hamt_part_06() ->
                                 'if',
                                 ['==', mode, 1],
                                 [ret, [load, val, ['i64->ptr', ['-', ['val->i64', pr], 1]], 16]],
-                                ['if', ['==', mode, 2], [ret, [true]], [ret, pr]]
+                                ['if', ['==', mode, 2], [ret, ['$alien:sym:true']], [ret, pr]]
                             ]
                         ],
                         [
@@ -1762,7 +1762,7 @@ xa_air_rt_w1d_hamt_part_06() ->
                                         'if',
                                         ['==', mode, 1],
                                         [ret, [load, val, ['i64->ptr', ['-', ['val->i64', pr], 1]], 16]],
-                                        ['if', ['==', mode, 2], [ret, [true]], [ret, pr]]
+                                        ['if', ['==', mode, 2], [ret, ['$alien:sym:true']], [ret, pr]]
                                     ]
                                 ]
                             ]
@@ -1821,7 +1821,7 @@ xa_air_rt_w1d_hamt_part_06() ->
                                                 'if',
                                                 ['==', mode, 1],
                                                 [ret, [load, val, ['i64->ptr', ['-', ['val->i64', pr], 1]], 16]],
-                                                ['if', ['==', mode, 2], [ret, [true]], [ret, pr]]
+                                                ['if', ['==', mode, 2], [ret, ['$alien:sym:true']], [ret, pr]]
                                             ]
                                         ],
                                         ['if', ['==', eq, 2], [ret, ['i64->val', 2]]]
@@ -1864,7 +1864,7 @@ xa_air_rt_w1d_hamt_part_06() ->
                                                 'if',
                                                 ['==', mode, 1],
                                                 [ret, [load, val, ['i64->ptr', ['-', ['val->i64', el], 1]], 16]],
-                                                ['if', ['==', mode, 2], [ret, [true]], [ret, el]]
+                                                ['if', ['==', mode, 2], [ret, ['$alien:sym:true']], [ret, el]]
                                             ]
                                         ],
                                         [
@@ -2094,7 +2094,7 @@ xa_air_rt_w1d_hamt_part_07() ->
                                         ]
                                     ]
                                 ],
-                                [ret, [select, eq, [true], [nil]]]
+                                [ret, [select, eq, ['$alien:sym:true'], [nil]]]
                             ],
                             [
                                 'let',
@@ -2126,7 +2126,7 @@ xa_air_rt_w1d_hamt_part_07() ->
                                         ]
                                     ]
                                 ],
-                                [ret, [select, ['==', ['or', d0, d1], 0], [true], [nil]]]
+                                [ret, [select, ['==', ['or', d0, d1], 0], ['$alien:sym:true'], [nil]]]
                             ]
                         ]
                     ],
@@ -2158,10 +2158,10 @@ xa_air_rt_w1d_hamt_part_07() ->
                                     ]
                                 ]
                             ],
-                            [ret, [select, eq, [true], [nil]]]
+                            [ret, [select, eq, ['$alien:sym:true'], [nil]]]
                         ]
                     ],
-                    ['if', ['==', slen, 0], [ret, [true]]],
+                    ['if', ['==', slen, 0], [ret, ['$alien:sym:true']]],
                     [
                         'if',
                         [
@@ -2193,7 +2193,7 @@ xa_air_rt_w1d_hamt_part_07() ->
                         ],
                         [ret, [nil]]
                     ],
-                    [ret, [true]]
+                    [ret, ['$alien:sym:true']]
                 ]
             ]
         ],
@@ -2373,7 +2373,7 @@ xa_air_rt_w1d_hamt_part_07() ->
                                     'if',
                                     ['==', mode, 1],
                                     [ret, [load, val, ['i64->ptr', ew], 15]],
-                                    [ret, ['if', ['==', mode, 2], [true], ['i64->val', ew]]]
+                                    [ret, ['if', ['==', mode, 2], ['$alien:sym:true'], ['i64->val', ew]]]
                                 ],
                                 [tailcall, "rt_w1d_map_str_leaf_slow", ['i64->val', ew], k, mode]
                             ]
@@ -2418,7 +2418,7 @@ xa_air_rt_w1d_hamt_part_07() ->
                                             'if',
                                             ['==', mode, 1],
                                             [ret, [load, val, ['i64->ptr', ew], 15]],
-                                            [ret, ['if', ['==', mode, 2], [true], ['i64->val', ew]]]
+                                            [ret, ['if', ['==', mode, 2], ['$alien:sym:true'], ['i64->val', ew]]]
                                         ],
                                         [tailcall, "rt_w1d_map_str_leaf_slow", ['i64->val', ew], k, mode]
                                     ]
@@ -2795,7 +2795,12 @@ xa_air_rt_w1d_hamt_part_09() ->
                                         [
                                             'let',
                                             [[pkw, i64, ['val->i64', [load, val, ['i64->ptr', ew], 7]]]],
-                                            ['if', ['==', pkw, kw], [ret, [true]], [tailcall, "rt_w1d_map_str_leaf_has", ['i64->val', kw], pkw]]
+                                            [
+                                                'if',
+                                                ['==', pkw, kw],
+                                                [ret, ['$alien:sym:true']],
+                                                [tailcall, "rt_w1d_map_str_leaf_has", ['i64->val', kw], pkw]
+                                            ]
                                         ]
                                     ],
                                     ['set!', cur_w, ew],
@@ -2814,7 +2819,12 @@ xa_air_rt_w1d_hamt_part_09() ->
                                             [
                                                 'let',
                                                 [[pkw, i64, ['val->i64', [load, val, ['i64->ptr', ew], 7]]]],
-                                                ['if', ['==', pkw, kw], [ret, [true]], [tailcall, "rt_w1d_map_str_leaf_has", ['i64->val', kw], pkw]]
+                                                [
+                                                    'if',
+                                                    ['==', pkw, kw],
+                                                    [ret, ['$alien:sym:true']],
+                                                    [tailcall, "rt_w1d_map_str_leaf_has", ['i64->val', kw], pkw]
+                                                ]
                                             ]
                                         ],
                                         ['set!', cur_w, ew],
@@ -2849,7 +2859,12 @@ xa_air_rt_w1d_hamt_part_09() ->
                                     [
                                         'let',
                                         [[pkw, i64, ['val->i64', [load, val, ['i64->ptr', ew], 7]]]],
-                                        ['if', ['==', pkw, kw], [ret, [true]], [tailcall, "rt_w1d_map_str_leaf_has", ['i64->val', kw], pkw]]
+                                        [
+                                            'if',
+                                            ['==', pkw, kw],
+                                            [ret, ['$alien:sym:true']],
+                                            [tailcall, "rt_w1d_map_str_leaf_has", ['i64->val', kw], pkw]
+                                        ]
                                     ]
                                 ],
                                 ['set!', cur_w, ew],
@@ -2884,7 +2899,12 @@ xa_air_rt_w1d_hamt_part_09() ->
                                             [
                                                 'let',
                                                 [[pkw, i64, ['val->i64', [load, val, ['i64->ptr', ew], 7]]]],
-                                                ['if', ['==', pkw, kw], [ret, [true]], [tailcall, "rt_w1d_map_str_leaf_has", ['i64->val', kw], pkw]]
+                                                [
+                                                    'if',
+                                                    ['==', pkw, kw],
+                                                    [ret, ['$alien:sym:true']],
+                                                    [tailcall, "rt_w1d_map_str_leaf_has", ['i64->val', kw], pkw]
+                                                ]
                                             ]
                                         ],
                                         ['set!', cur_w, ew],
@@ -3395,7 +3415,7 @@ xa_air_rt_w1d_hamt_part_11() ->
                 [
                     'let',
                     [[hdr, i64, [load, i64, ['i64->ptr', ['-', w, 5]], 0]]],
-                    [ret, ['if', ['==', ['and', hdr, 248], 168], [true], [nil]]]
+                    [ret, ['if', ['==', ['and', hdr, 248], 168], ['$alien:sym:true'], [nil]]]
                 ]
             ]
         ],
@@ -4024,7 +4044,10 @@ xa_air_rt_w1d_hamt_part_12() ->
                                 [
                                     'if',
                                     ['==', ['and', ew, 4], 0],
-                                    [ret, [select, ['==', ['val->i64', [load, val, ['i64->ptr', ew], 7]], kw], [true], [nil]]]
+                                    [
+                                        ret,
+                                        [select, ['==', ['val->i64', [load, val, ['i64->ptr', ew], 7]], kw], ['$alien:sym:true'], [nil]]
+                                    ]
                                 ],
                                 ['set!', cur_w, ew],
                                 ['set!', h, [shr, h, 5]],
@@ -4056,7 +4079,10 @@ xa_air_rt_w1d_hamt_part_12() ->
                                     [
                                         'if',
                                         ['==', ['and', ew, 4], 0],
-                                        [ret, [select, ['==', ['val->i64', [load, val, ['i64->ptr', ew], 7]], kw], [true], [nil]]]
+                                        [
+                                            ret,
+                                            [select, ['==', ['val->i64', [load, val, ['i64->ptr', ew], 7]], kw], ['$alien:sym:true'], [nil]]
+                                        ]
                                     ],
                                     ['set!', cur_w, ew],
                                     ['set!', h, [shr, h, 5]],
@@ -4345,7 +4371,10 @@ xa_air_rt_w1d_hamt_part_14() ->
                                     [
                                         'if',
                                         ['==', ['and', ew, 4], 0],
-                                        [ret, [select, ['==', ['val->i64', [load, val, ['i64->ptr', ew], 7]], kw], [true], [nil]]]
+                                        [
+                                            ret,
+                                            [select, ['==', ['val->i64', [load, val, ['i64->ptr', ew], 7]], kw], ['$alien:sym:true'], [nil]]
+                                        ]
                                     ],
                                     ['set!', cur_w, ew],
                                     ['set!', h, [shr, h, 5]],
@@ -4377,7 +4406,10 @@ xa_air_rt_w1d_hamt_part_14() ->
                                         [
                                             'if',
                                             ['==', ['and', ew, 4], 0],
-                                            [ret, [select, ['==', ['val->i64', [load, val, ['i64->ptr', ew], 7]], kw], [true], [nil]]]
+                                            [
+                                                ret,
+                                                [select, ['==', ['val->i64', [load, val, ['i64->ptr', ew], 7]], kw], ['$alien:sym:true'], [nil]]
+                                            ]
                                         ],
                                         ['set!', cur_w, ew],
                                         ['set!', h, [shr, h, 5]],
@@ -4661,7 +4693,10 @@ xa_air_rt_w1d_hamt_part_15() ->
                                     [
                                         'if',
                                         ['==', ['and', ew, 4], 0],
-                                        [ret, [select, ['==', ['val->i64', [load, val, ['i64->ptr', ew], 7]], kw], [true], [nil]]]
+                                        [
+                                            ret,
+                                            [select, ['==', ['val->i64', [load, val, ['i64->ptr', ew], 7]], kw], ['$alien:sym:true'], [nil]]
+                                        ]
                                     ],
                                     ['set!', cur_w, ew],
                                     ['set!', h, [shr, h, 5]],
@@ -4676,7 +4711,10 @@ xa_air_rt_w1d_hamt_part_15() ->
                                         [
                                             'if',
                                             ['==', ['and', ew, 4], 0],
-                                            [ret, [select, ['==', ['val->i64', [load, val, ['i64->ptr', ew], 7]], kw], [true], [nil]]]
+                                            [
+                                                ret,
+                                                [select, ['==', ['val->i64', [load, val, ['i64->ptr', ew], 7]], kw], ['$alien:sym:true'], [nil]]
+                                            ]
                                         ],
                                         ['set!', cur_w, ew],
                                         ['set!', h, [shr, h, 5]],
@@ -4707,7 +4745,10 @@ xa_air_rt_w1d_hamt_part_15() ->
                                 [
                                     'if',
                                     ['==', ['and', ew, 4], 0],
-                                    [ret, [select, ['==', ['val->i64', [load, val, ['i64->ptr', ew], 7]], kw], [true], [nil]]]
+                                    [
+                                        ret,
+                                        [select, ['==', ['val->i64', [load, val, ['i64->ptr', ew], 7]], kw], ['$alien:sym:true'], [nil]]
+                                    ]
                                 ],
                                 ['set!', cur_w, ew],
                                 ['set!', h, [shr, h, 5]],
@@ -4738,7 +4779,10 @@ xa_air_rt_w1d_hamt_part_15() ->
                                         [
                                             'if',
                                             ['==', ['and', ew, 4], 0],
-                                            [ret, [select, ['==', ['val->i64', [load, val, ['i64->ptr', ew], 7]], kw], [true], [nil]]]
+                                            [
+                                                ret,
+                                                [select, ['==', ['val->i64', [load, val, ['i64->ptr', ew], 7]], kw], ['$alien:sym:true'], [nil]]
+                                            ]
                                         ],
                                         ['set!', cur_w, ew],
                                         ['set!', h, [shr, h, 5]],

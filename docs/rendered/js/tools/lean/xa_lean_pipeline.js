@@ -1321,7 +1321,8 @@ function xalTranslateProgramRoots(forms0, modName, usePre, roots) {
   return xalLetOkOr(
     xalFailMv4,
     (_internal((al_truthy(xalHasSymLoop([forms0], sym("__xat_match_field"))) ? cons(null, "Type error: reserved ADT field marker") : ((!(xalT15FindSym([forms0], "__xal_t18_") === null)) ? cons(null, "Reserved extractor name is not allowed in source: __xal_t18_") : cons(true, null)))))(
-      nforms((al_truthy(xalMnormNeededP(forms0, null)) ? xalMnormEval(forms0, null) : cons(true, forms0))),
+      t18f(xalT18aDesugar(forms0)),
+      nforms((al_truthy(xalMnormNeededP(t18f, null)) ? xalMnormEval(t18f, null) : cons(true, t18f))),
       _pc(xalT9cPrecheckRaw(nforms)),
       mforms(xalExpandModules(nforms)),
       t15(xalT15Desugar(mforms)),

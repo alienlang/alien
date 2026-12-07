@@ -19,6 +19,7 @@
     ((equal nm "t11") (xae-test-t11))
     ((equal nm "t12") (xae-test-t12))
     ((equal nm "t15") (xae-test-t15))
+    ((equal nm "t18") (xae-test-t18))
     ((equal nm "parity") (xae-test-parity))
     (t nil)))
 
@@ -2022,9 +2023,9 @@
         (xae-run-all-suites (cdr suites) (cons nm passed) failed)
         (xae-run-all-suites (cdr suites) passed (cons nm failed))))))
 
-;; Runs all 19 built-in reference-evaluator verification suites for CLI --self-test (parity last).
+;; Runs all 20 built-in reference-evaluator verification suites for CLI --self-test (parity last).
 (def xae-run-self-test () -> i64 (!io !fs !net !exec !actors !jit !try)
   (xae-run-all-suites
     (list "vec" "mv" "fx" "case" "pmap" "bytes" "str" "vis" "jit" "actor" "dist" "sys" "v2" "sprint234" "t9c" "t11"
-          "t12" "t15" "parity")
+          "t12" "t15" "t18" "parity")
     nil nil))

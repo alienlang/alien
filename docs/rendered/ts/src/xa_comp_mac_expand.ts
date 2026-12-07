@@ -322,6 +322,9 @@ export function xaMacRwEval(expr: unknown, kstk: unknown, stbl: unknown, gid: un
         return xaMacRwEval(head(args), cons([5n, hd, tail(args)], kstk), stbl, gid);
       } else if (al_equal(hn, "match")) {
         return xaMacRwEval(head(args), cons([6n, tail(args)], kstk), stbl, gid);
+      } else if (al_truthy(xaStrIn(hn, "if-some", "when-some", "if-match", "when-match"))) {
+        const bf = xaMpatBindingForm(hn, args, gid);
+        return xaMacRwEval(head(bf), kstk, stbl, tail(bf));
       } else if (al_equal(hn, "recv-match")) {
         const parsed = xaMacParseRecvRaw(args, null, null, null);
         return xaMacRwClauses(xaMacRecvToClauses(parsed), cons([9n], kstk), stbl, gid);

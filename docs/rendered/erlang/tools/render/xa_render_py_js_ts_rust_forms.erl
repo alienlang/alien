@@ -1966,10 +1966,7 @@ xar_render_defun_env_ex(Form, IsLocal, IsMacro, Env0, Stbl, Lang) ->
         true -> xar_stbl_with_bounds_in(StblTp0, Env0, AllTps, AllBounds, Tpset);
         false -> StblTp0
     end,
-    StblTp2 = case ((Lang =:= "rust") andalso al_truthy(HasAllBounds)) of
-        true -> xar_stbl_with_param_tys(StblTp1, Params);
-        false -> StblTp1
-    end,
+    StblTp2 = xar_t18_rust_fn_types(Lang, Rest, HasAllBounds, StblTp1, Params),
     TgenPy0 = xar_py_tgen(Tvars, Bounds, Env0, Stbl, Kw, nil),
     TgenTs0 = xar_br_tgen(Tvars, Bounds, Env0, Stbl, Kw, "ts", nil),
     TgenRs = xar_br_tgen(Tvars, Bounds, Env0, Stbl, Kw, "rust", nil),

@@ -283,6 +283,9 @@ pub fn xa_mac_rw_eval(expr: Val, kstk: Val, stbl: Val, gid: Val) -> Val {
                 xa_mac_rw_eval(head(args), cons(vec![5, hd, tail(args)], kstk), stbl, gid)
             } else if (hn == "match") {
                 xa_mac_rw_eval(head(args), cons(vec![6, tail(args)], kstk), stbl, gid)
+            } else if al_truthy(&(xa_str_in(hn, "if-some", "when-some", "if-match", "when-match"))) {
+                let bf = xa_mpat_binding_form(hn, args, gid);
+                xa_mac_rw_eval(head(bf), kstk, stbl, tail(bf))
             } else if (hn == "recv-match") {
                 let parsed = xa_mac_parse_recv_raw(args, None, None, None);
                 xa_mac_rw_clauses(xa_mac_recv_to_clauses(parsed), cons(vec![9], kstk), stbl, gid)

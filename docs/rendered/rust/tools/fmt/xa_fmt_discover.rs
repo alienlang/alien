@@ -276,10 +276,19 @@ pub fn xaf_disc_del_pat_vars(pat_nd: Val, rmap: Val) -> Val {
         xaf_disc_del_pat_vars(xaf_item_node(al_at(pat_nd, 2)), xaf_disc_del_pat_vars_items(al_at(pat_nd, 1), rmap))
     } else if al_eq(k, sym("list")) {
         let items = al_at(pat_nd, 1);
-        if (items.is_none() || (xaf_sym_low(xaf_item_node(head(items))) == "quote")) {
+        if items.is_none() {
             rmap
         } else {
-            xaf_disc_del_pat_vars_items(tail(items), rmap)
+            let hn = xaf_sym_low(xaf_item_node(head(items)));
+            if (hn == "quote") {
+                rmap
+            } else if ((hn == ":") && pairp(tail(items))) {
+                xaf_disc_del_pat_vars(xaf_item_node(head(tail(items))), rmap)
+            } else if (hn == "record") {
+                xaf_t18_del_rec_pat_vars(tail(items), rmap)
+            } else {
+                xaf_disc_del_pat_vars_items(tail(items), rmap)
+            }
         }
     } else {
         rmap
@@ -351,13 +360,13 @@ pub fn xaf_disc_alpha_match_cls(cls: Val, rmap: Val, used_orig: Val, gcnt: Val, 
         let cnd = xaf_item_node(head(cls));
         if (al_eq(al_at(cnd, 0), sym("list")) && pairp(al_at(cnd, 1)) && pairp(tail(al_at(cnd, 1)))) {
             let pat = xaf_item_node(head(al_at(cnd, 1)));
-            let pat2 = xaf_disc_strip_spans(pat);
             let rmap2 = xaf_disc_del_pat_vars(pat, rmap);
             let rest = tail(al_at(cnd, 1));
+            let (pat2, u0, gc0) = xaf_t18_disc_alpha_pat(pat, rmap, used_orig, gcnt);
             if ((xaf_sym_low(xaf_item_node(head(rest))) == ":when") &&
                 pairp(tail(rest)) &&
                 pairp(tail(tail(rest)))) {
-                let (g2, u1, gc1) = xaf_disc_alpha_node(xaf_item_node(head(tail(rest))), rmap2, used_orig, gcnt);
+                let (g2, u1, gc1) = xaf_disc_alpha_node(xaf_item_node(head(tail(rest))), rmap2, u0, gc0);
                 let (bd2, u2, gc2) = xaf_disc_alpha_items(tail(tail(rest)), rmap2, u1, gc1, None);
                 let nc = xaf_mk_list_node(
                     cons(
@@ -368,7 +377,7 @@ pub fn xaf_disc_alpha_match_cls(cls: Val, rmap: Val, used_orig: Val, gcnt: Val, 
                 );
                 xaf_disc_alpha_match_cls(tail(cls), rmap, u2, gc2, cons(xaf_mk_item(None, nc, ""), acc))
             } else {
-                let (bd2, u1, gc1) = xaf_disc_alpha_items(rest, rmap2, used_orig, gcnt, None);
+                let (bd2, u1, gc1) = xaf_disc_alpha_items(rest, rmap2, u0, gc0, None);
                 let nc = xaf_mk_list_node(cons(xaf_mk_item(None, pat2, ""), bd2), None);
                 xaf_disc_alpha_match_cls(tail(cls), rmap, u1, gc1, cons(xaf_mk_item(None, nc, ""), acc))
             }
@@ -463,6 +472,8 @@ pub fn xaf_disc_alpha_node(nd: Val, rmap: Val, used_orig: Val, gcnt: Val) -> Val
                     cons(xaf_mk_item(None, xaf_disc_strip_spans(xaf_item_node(head(items))), ""), c2),
                     None
                 ), u1, g1)
+            } else if ((hn == "if-some") || (hn == "when-some") || (hn == "if-match") || (hn == "when-match")) {
+                xaf_t18_disc_alpha_form(hn, items, rmap, used_orig, gcnt)
             } else {
                 let (xs2, u1, g1) = xaf_disc_alpha_items(items, rmap, used_orig, gcnt, None);
                 (xaf_mk_list_node(xs2, None), u1, g1)
@@ -555,6 +566,7 @@ pub fn xaf_disc_push_match_cls(rcls: Val, bound: Val, fctx: Val, stk: Val) -> Va
             let pat_nd = xaf_item_node(head(al_at(cnd, 1)));
             let b1 = xaf_bind_pat_specials(pat_nd, bound);
             let b2 = xaf_bind_pat_vars(pat_nd, b1);
+            let dflts = reverse(xaf_t18_pat_dflt_items(pat_nd, None));
             let rest = tail(al_at(cnd, 1));
             if ((xaf_sym_low(xaf_item_node(head(rest))) == ":when") &&
                 pairp(tail(rest)) &&
@@ -562,9 +574,10 @@ pub fn xaf_disc_push_match_cls(rcls: Val, bound: Val, fctx: Val, stk: Val) -> Va
                 let __th_1 = stk;
                 let __th_2 = xaf_disc_push_items(tail(tail(rest)), b2, fctx, __th_1);
                 let __th_3 = cons(vec![sym("enter"), xaf_item_node(head(tail(rest))), b2, fctx], __th_2);
-                xaf_disc_push_match_cls(tail(rcls), bound, fctx, __th_3)
+                let __th_4 = xaf_disc_push_items(dflts, bound, fctx, __th_3);
+                xaf_disc_push_match_cls(tail(rcls), bound, fctx, __th_4)
             } else {
-                xaf_disc_push_match_cls(tail(rcls), bound, fctx, xaf_disc_push_items(rest, b2, fctx, stk))
+                xaf_disc_push_match_cls(tail(rcls), bound, fctx, xaf_disc_push_items(dflts, bound, fctx, xaf_disc_push_items(rest, b2, fctx, stk)))
             }
         } else {
             xaf_disc_push_match_cls(tail(rcls), bound, fctx, stk)
@@ -769,10 +782,10 @@ pub fn xaf_disc_walk_loop(stk: Val, file_idx: Val, fn_has_cmts: Val, file_has_in
                         } } else { (if ((hn == "match") && (xaf_list_len(items) >= 2)) { {
                             let s1 = xaf_disc_push_match_cls(reverse(tail(tail(items))), bound, fctx, rem1);
                             cons(vec![sym("enter"), xaf_item_node(head(tail(items))), bound, fctx], s1)
-                        } } else { (if (hn == "recv-match") { xaf_disc_push_match_cls(reverse(tail(items)), bound, fctx, rem1) } else { (if (hn == "cond") { xaf_disc_push_cond_cls(reverse(tail(items)), bound, fctx, rem1) } else { (if ((hn == "->>") && pairp(tail(items))) { {
+                        } } else { (if (hn == "recv-match") { xaf_disc_push_match_cls(reverse(tail(items)), bound, fctx, rem1) } else { (if ((hn == "if-some") || (hn == "when-some") || (hn == "if-match") || (hn == "when-match")) { xaf_t18_disc_push_form(hn, items, bound, fctx, rem1) } else { (if (hn == "cond") { xaf_disc_push_cond_cls(reverse(tail(items)), bound, fctx, rem1) } else { (if ((hn == "->>") && pairp(tail(items))) { {
                             let s1 = xaf_disc_push_thread_steps(reverse(tail(tail(items))), bound, fctx, rem1);
                             cons(vec![sym("enter"), xaf_item_node(head(tail(items))), bound, fctx], s1)
-                        } } else { xaf_disc_push_items((if hn.is_none() { items } else { tail(items) }), bound, fctx, rem1) }) }) }) }) }) }) }) });
+                        } } else { xaf_disc_push_items((if hn.is_none() { items } else { tail(items) }), bound, fctx, rem1) }) }) }) }) }) }) }) }) });
                         xaf_disc_walk_loop(stk2, file_idx, fn_has_cmts, file_has_int, in_id, sites2, out_map)
                     }
                 }
@@ -1812,13 +1825,19 @@ pub fn xaf_disc_extract_match_cls(tcls: Val, ncls: Val, gs_map: Val, cur_b: Val,
             (!(xaf_list_len(al_at(tc, 1)) == xaf_list_len(al_at(nc, 1))))) {
             (None, None)
         } else {
+            let tpat = xaf_item_node(head(al_at(tc, 1)));
             let npat = xaf_item_node(head(al_at(nc, 1)));
             let b2 = xaf_bind_pat_vars(npat, cur_b);
-            let (ok1, hm1) = xaf_disc_extract_items(tail(al_at(tc, 1)), tail(al_at(nc, 1)), gs_map, b2, hmap);
-            if ok1.is_none() {
+            let (ok0, hm0) = xaf_t18_disc_extract_pat(tpat, npat, gs_map, cur_b, hmap);
+            if ok0.is_none() {
                 (None, None)
             } else {
-                xaf_disc_extract_match_cls(tail(tcls), tail(ncls), gs_map, cur_b, hm1)
+                let (ok1, hm1) = xaf_disc_extract_items(tail(al_at(tc, 1)), tail(al_at(nc, 1)), gs_map, b2, hm0);
+                if ok1.is_none() {
+                    (None, None)
+                } else {
+                    xaf_disc_extract_match_cls(tail(tcls), tail(ncls), gs_map, cur_b, hm1)
+                }
             }
         }
     }
@@ -1883,6 +1902,8 @@ pub fn xaf_disc_extract_holes(tnd: Val, nd: Val, gs_map: Val, cur_b: Val, hmap: 
                 } else {
                     xaf_disc_extract_match_cls(tail(tail(tits)), tail(tail(nits)), gs_map, cur_b, hm1)
                 }
+            } else if ((thn == "if-some") || (thn == "when-some") || (thn == "if-match") || (thn == "when-match")) {
+                xaf_t18_disc_extract_form(thn, tits, nits, gs_map, cur_b, hmap)
             } else {
                 xaf_disc_extract_items(tits, nits, gs_map, cur_b, hmap)
             }

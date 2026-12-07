@@ -276,10 +276,20 @@ xaf_disc_del_pat_vars(PatNd, Rmap) ->
                     );
                     false -> case (K =:= list) of
                         true -> Items = al_at(PatNd, 1),
-                        case ((Items =:= nil orelse Items =:= []) orelse
-                            (xaf_sym_low(xaf_item_node(al_car(Items))) =:= "quote")) of
+                        case (Items =:= nil orelse Items =:= []) of
                             true -> Rmap;
-                            false -> xaf_disc_del_pat_vars_items(al_cdr(Items), Rmap)
+                            false ->
+                                Hn = xaf_sym_low(xaf_item_node(al_car(Items))),
+                                case (Hn =:= "quote") of
+                                    true -> Rmap;
+                                    false -> case ((Hn =:= ":") andalso al_pairp(al_cdr(Items))) of
+                                        true -> xaf_disc_del_pat_vars(xaf_item_node(al_car(al_cdr(Items))), Rmap);
+                                        false -> case (Hn =:= "record") of
+                                            true -> xaf_t18_del_rec_pat_vars(al_cdr(Items), Rmap);
+                                            false -> xaf_disc_del_pat_vars_items(al_cdr(Items), Rmap)
+                                        end
+                                    end
+                                end
                         end;
                         false -> Rmap
                     end
@@ -389,14 +399,14 @@ xaf_disc_alpha_match_cls(Cls, Rmap, UsedOrig, Gcnt, Acc) ->
                 al_pairp(al_cdr(al_at(Cnd, 1)))) of
                 true ->
                     Pat = xaf_item_node(al_car(al_at(Cnd, 1))),
-                    Pat2 = xaf_disc_strip_spans(Pat),
                     Rmap2 = xaf_disc_del_pat_vars(Pat, Rmap),
                     Rest = al_cdr(al_at(Cnd, 1)),
+                    {values, Pat2, U0, Gc0} = xaf_t18_disc_alpha_pat(Pat, Rmap, UsedOrig, Gcnt),
                     case ((xaf_sym_low(xaf_item_node(al_car(Rest))) =:= ":when") andalso
                         al_pairp(al_cdr(Rest)) andalso
                         al_pairp(al_cdr(al_cdr(Rest)))) of
                         true ->
-                            {values, G2, U1, Gc1} = xaf_disc_alpha_node(xaf_item_node(al_car(al_cdr(Rest))), Rmap2, UsedOrig, Gcnt),
+                            {values, G2, U1, Gc1} = xaf_disc_alpha_node(xaf_item_node(al_car(al_cdr(Rest))), Rmap2, U0, Gc0),
                             {values, Bd2, U2, Gc2} = xaf_disc_alpha_items(al_cdr(al_cdr(Rest)), Rmap2, U1, Gc1, nil),
                             Nc = xaf_mk_list_node(
                                 [xaf_mk_item(nil, Pat2, "") | [xaf_mk_sym_item(":when") | al_cons(xaf_mk_item(nil, G2, ""), Bd2)]],
@@ -404,7 +414,7 @@ xaf_disc_alpha_match_cls(Cls, Rmap, UsedOrig, Gcnt, Acc) ->
                             ),
                             xaf_disc_alpha_match_cls(al_cdr(Cls), Rmap, U2, Gc2, al_cons(xaf_mk_item(nil, Nc, ""), Acc));
                         false ->
-                            {values, Bd2_1, U1_1, Gc1_1} = xaf_disc_alpha_items(Rest, Rmap2, UsedOrig, Gcnt, nil),
+                            {values, Bd2_1, U1_1, Gc1_1} = xaf_disc_alpha_items(Rest, Rmap2, U0, Gc0, nil),
                             Nc_1 = xaf_mk_list_node(al_cons(xaf_mk_item(nil, Pat2, ""), Bd2_1), nil),
                             xaf_disc_alpha_match_cls(al_cdr(Cls), Rmap, U1_1, Gc1_1, al_cons(xaf_mk_item(nil, Nc_1, ""), Acc))
                     end;
@@ -497,8 +507,14 @@ xaf_disc_alpha_node(Nd, Rmap, UsedOrig, Gcnt) ->
     al_cons(xaf_mk_item(nil, xaf_disc_strip_spans(xaf_item_node(al_car(Items))), ""), C2_2),
     nil
 ), U1_5, G1_5};
-                                                    false -> {values, Xs2, U1_6, G1_6} = xaf_disc_alpha_items(Items, Rmap, UsedOrig, Gcnt, nil),
-                                                    {values, xaf_mk_list_node(Xs2, nil), U1_6, G1_6}
+                                                    false -> case ((Hn =:= "if-some") orelse
+                                                        (Hn =:= "when-some") orelse
+                                                        (Hn =:= "if-match") orelse
+                                                        (Hn =:= "when-match")) of
+                                                        true -> xaf_t18_disc_alpha_form(Hn, Items, Rmap, UsedOrig, Gcnt);
+                                                        false -> {values, Xs2, U1_6, G1_6} = xaf_disc_alpha_items(Items, Rmap, UsedOrig, Gcnt, nil),
+                                                        {values, xaf_mk_list_node(Xs2, nil), U1_6, G1_6}
+                                                    end
                                                 end
                                             end
                                         end
@@ -614,6 +630,7 @@ xaf_disc_push_match_cls(Rcls, Bound, Fctx, Stk) ->
                     PatNd = xaf_item_node(al_car(al_at(Cnd, 1))),
                     B1 = xaf_bind_pat_specials(PatNd, Bound),
                     B2 = xaf_bind_pat_vars(PatNd, B1),
+                    Dflts = lists:reverse(xaf_t18_pat_dflt_items(PatNd, nil)),
                     Rest = al_cdr(al_at(Cnd, 1)),
                     case ((xaf_sym_low(xaf_item_node(al_car(Rest))) =:= ":when") andalso
                         al_pairp(al_cdr(Rest)) andalso
@@ -622,8 +639,15 @@ xaf_disc_push_match_cls(Rcls, Bound, Fctx, Stk) ->
                             _Th1 = Stk,
                             _Th2 = xaf_disc_push_items(al_cdr(al_cdr(Rest)), B2, Fctx, _Th1),
                             _Th3 = al_cons(al_vec([enter, xaf_item_node(al_car(al_cdr(Rest))), B2, Fctx]), _Th2),
-                            xaf_disc_push_match_cls(al_cdr(Rcls), Bound, Fctx, _Th3);
-                        false -> xaf_disc_push_match_cls(al_cdr(Rcls), Bound, Fctx, xaf_disc_push_items(Rest, B2, Fctx, Stk))
+                            _Th4 = xaf_disc_push_items(Dflts, Bound, Fctx, _Th3),
+                            xaf_disc_push_match_cls(al_cdr(Rcls), Bound, Fctx, _Th4);
+                        false ->
+                            xaf_disc_push_match_cls(
+                                al_cdr(Rcls),
+                                Bound,
+                                Fctx,
+                                xaf_disc_push_items(Dflts, Bound, Fctx, xaf_disc_push_items(Rest, B2, Fctx, Stk))
+                            )
                     end;
                 false -> xaf_disc_push_match_cls(al_cdr(Rcls), Bound, Fctx, Stk)
             end
@@ -863,20 +887,26 @@ xaf_disc_walk_loop(Stk, FileIdx, FnHasCmts, FileHasInt, Seq, SitesRev, OutMap) -
                                                                 al_cons(al_vec([enter, xaf_item_node(al_car(al_cdr(Items))), Bound, Fctx]), S1_3);
                                                                 false -> case (Hn =:= "recv-match") of
                                                                     true -> xaf_disc_push_match_cls(lists:reverse(al_cdr(Items)), Bound, Fctx, Rem1);
-                                                                    false -> case (Hn =:= "cond") of
-                                                                        true -> xaf_disc_push_cond_cls(lists:reverse(al_cdr(Items)), Bound, Fctx, Rem1);
-                                                                        false -> case ((Hn =:= "->>") andalso al_pairp(al_cdr(Items))) of
-                                                                            true -> S1_4 = xaf_disc_push_thread_steps(lists:reverse(al_cdr(al_cdr(Items))), Bound, Fctx, Rem1),
-                                                                            al_cons(al_vec([enter, xaf_item_node(al_car(al_cdr(Items))), Bound, Fctx]), S1_4);
-                                                                            false -> xaf_disc_push_items(
-                                                                                case (Hn =:= nil orelse Hn =:= []) of
-                                                                                    true -> Items;
-                                                                                    false -> al_cdr(Items)
-                                                                                end,
-                                                                                Bound,
-                                                                                Fctx,
-                                                                                Rem1
-                                                                            )
+                                                                    false -> case ((Hn =:= "if-some") orelse
+                                                                        (Hn =:= "when-some") orelse
+                                                                        (Hn =:= "if-match") orelse
+                                                                        (Hn =:= "when-match")) of
+                                                                        true -> xaf_t18_disc_push_form(Hn, Items, Bound, Fctx, Rem1);
+                                                                        false -> case (Hn =:= "cond") of
+                                                                            true -> xaf_disc_push_cond_cls(lists:reverse(al_cdr(Items)), Bound, Fctx, Rem1);
+                                                                            false -> case ((Hn =:= "->>") andalso al_pairp(al_cdr(Items))) of
+                                                                                true -> S1_4 = xaf_disc_push_thread_steps(lists:reverse(al_cdr(al_cdr(Items))), Bound, Fctx, Rem1),
+                                                                                al_cons(al_vec([enter, xaf_item_node(al_car(al_cdr(Items))), Bound, Fctx]), S1_4);
+                                                                                false -> xaf_disc_push_items(
+                                                                                    case (Hn =:= nil orelse Hn =:= []) of
+                                                                                        true -> Items;
+                                                                                        false -> al_cdr(Items)
+                                                                                    end,
+                                                                                    Bound,
+                                                                                    Fctx,
+                                                                                    Rem1
+                                                                                )
+                                                                            end
                                                                         end
                                                                     end
                                                                 end
@@ -2000,12 +2030,18 @@ xaf_disc_extract_match_cls(Tcls, Ncls, GsMap, CurB, Hmap) ->
                 (not (xaf_list_len(al_at(Tc, 1)) =:= xaf_list_len(al_at(Nc, 1))))) of
                 true -> {values, nil, nil};
                 false ->
+                    Tpat = xaf_item_node(al_car(al_at(Tc, 1))),
                     Npat = xaf_item_node(al_car(al_at(Nc, 1))),
                     B2 = xaf_bind_pat_vars(Npat, CurB),
-                    {values, Ok1, Hm1} = xaf_disc_extract_items(al_cdr(al_at(Tc, 1)), al_cdr(al_at(Nc, 1)), GsMap, B2, Hmap),
-                    case (Ok1 =:= nil orelse Ok1 =:= []) of
+                    {values, Ok0, Hm0} = xaf_t18_disc_extract_pat(Tpat, Npat, GsMap, CurB, Hmap),
+                    case (Ok0 =:= nil orelse Ok0 =:= []) of
                         true -> {values, nil, nil};
-                        false -> xaf_disc_extract_match_cls(al_cdr(Tcls), al_cdr(Ncls), GsMap, CurB, Hm1)
+                        false ->
+                            {values, Ok1, Hm1} = xaf_disc_extract_items(al_cdr(al_at(Tc, 1)), al_cdr(al_at(Nc, 1)), GsMap, B2, Hm0),
+                            case (Ok1 =:= nil orelse Ok1 =:= []) of
+                                true -> {values, nil, nil};
+                                false -> xaf_disc_extract_match_cls(al_cdr(Tcls), al_cdr(Ncls), GsMap, CurB, Hm1)
+                            end
                     end
             end
         end
@@ -2094,7 +2130,13 @@ end};
                                             true -> {values, nil, nil};
                                             false -> xaf_disc_extract_match_cls(al_cdr(al_cdr(Tits)), al_cdr(al_cdr(Nits)), GsMap, CurB, Hm1_2)
                                         end;
-                                        false -> xaf_disc_extract_items(Tits, Nits, GsMap, CurB, Hmap)
+                                        false -> case ((Thn =:= "if-some") orelse
+                                            (Thn =:= "when-some") orelse
+                                            (Thn =:= "if-match") orelse
+                                            (Thn =:= "when-match")) of
+                                            true -> xaf_t18_disc_extract_form(Thn, Tits, Nits, GsMap, CurB, Hmap);
+                                            false -> xaf_disc_extract_items(Tits, Nits, GsMap, CurB, Hmap)
+                                        end
                                     end
                                 end
                             end

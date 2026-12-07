@@ -4431,12 +4431,12 @@ xan_t9c_rmap_sops(Keys, Sops, Rmap) ->
 xan_prepare_forms(RawForms0) ->
     StructForms = xan_norm_struct_forms(RawForms0, nil),
     xan_let_ok(
-        (nforms(
-            case al_truthy(xan_mnorm_needed_p(StructForms, nil)) of
-                true -> xan_mnorm_eval(StructForms, nil);
-                false -> al_cons(true, StructForms)
+        (t18f(xan_t18a_desugar(StructForms)))(nforms(
+            case al_truthy(xan_mnorm_needed_p(t18f, nil)) of
+                true -> xan_mnorm_eval(t18f, nil);
+                false -> al_cons(true, t18f)
             end
-        ))(flat(xan_flatten_modules(nforms)), threaded(xan_expand_thread_forms(flat)), t15f(xan_t15_desugar(threaded)), forms(xan_t9c_desugar(t15f)), tav(xan_collect_type_arities(forms, #{}, #{}, nil, #{})), rr(xan_t12_collect_refines(al_at(tav, 2), al_at(tav, 0), al_at(tav, 1), #{})), rawmap(xan_t12_inherit_refines(al_at(tav, 2), xan_t12_max_ref_depth(), al_cdr(rr), al_car(rr))), a__ar(xan_t12_check_alias_refines(al_at(tav, 2), al_cdr(rr), rawmap)), namap0(xan_validate_and_norm_aliases(al_at(tav, 2), al_at(tav, 0), al_cdr(rr))), norm_amap(xan_t12_attach_refines(al_at(tav, 2), rawmap, namap0, #{})), dv(
+        ), flat(xan_flatten_modules(nforms)), threaded(xan_expand_thread_forms(flat)), t15f(xan_t15_desugar(threaded)), forms(xan_t9c_desugar(t15f)), tav(xan_collect_type_arities(forms, #{}, #{}, nil, #{})), rr(xan_t12_collect_refines(al_at(tav, 2), al_at(tav, 0), al_at(tav, 1), #{})), rawmap(xan_t12_inherit_refines(al_at(tav, 2), xan_t12_max_ref_depth(), al_cdr(rr), al_car(rr))), a__ar(xan_t12_check_alias_refines(al_at(tav, 2), al_cdr(rr), rawmap)), namap0(xan_validate_and_norm_aliases(al_at(tav, 2), al_at(tav, 0), al_cdr(rr))), norm_amap(xan_t12_attach_refines(al_at(tav, 2), rawmap, namap0, #{})), dv(
             xan_collect_decls(
                 forms,
                 al_at(tav, 0),

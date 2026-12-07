@@ -1927,10 +1927,10 @@
 (def xae-mod-pat-eval (pat headp env pvars)
   (if (and (symbolp pat) (not (null pat)) (equal (string-downcase (str pat)) "else"))
     (cons pat pvars)
-    (xae-mod-subpat-eval pat headp env pvars)))
+    (xae-mod-subpat-eval pat headp env pvars pvars)))
 
-;; Rewrites one (sub-)pattern for xae-mod-pat-eval, collecting every bound variable (else included).
-(def xae-mod-subpat-eval (pat headp env pvars)
+;; Rewrites one (sub-)pattern for xae-mod-pat-eval, collecting every bound variable (else included) while keeping enclosing `base-lex` for record defaults.
+(def xae-mod-subpat-eval (pat headp env pvars base-lex)
   (cond
     ((or (null pat) (eq pat t) (numberp pat) (stringp pat))
      (cons pat pvars))
@@ -1956,19 +1956,26 @@
               (cons pat pvars))
              ((not (xae-proper-list-p (cdr pat)))
               (xae-raise (if (equal hn "or") "match: invalid or pattern" "match: invalid pattern list")))
+             ((and (equal hn ":") (pairp (cdr pat)) (pairp (cddr pat)))
+              (let* ((r1 (xae-mod-subpat-eval (cadr pat) nil env pvars base-lex))
+                     (nt (xae-mod-rw-type (nth 2 pat) (xae-mod-env-tpset env) env)))
+                (cons (cons hd (cons (car r1) (cons nt (cdr (cddr pat))))) (cdr r1))))
+             ((equal hn "record")
+              (let ((res (xae-t18-mod-rw-rec-pat (cdr pat) base-lex env pvars nil)))
+                (cons (cons hd (car res)) (cdr res))))
              (t
               (let* ((nhd (if (or (equal hn "cons") (equal hn "vec") (equal hn "list") (equal hn "or"))
                             hd
                             (xae-mod-rw-sym hd (map) nil env)))
-                     (res (xae-mod-pat-list (cdr pat) env pvars nil)))
+                     (res (xae-mod-pat-list (cdr pat) env pvars base-lex nil)))
                 (cons (cons nhd (car res)) (cdr res)))))))))))
 
 ;; Rewrites a list of sub-patterns left-to-right, threading accumulated pattern variable bindings.
-(def xae-mod-pat-list (xs env pvars acc)
+(def xae-mod-pat-list (xs env pvars base-lex acc)
   (if (null xs)
     (cons (reverse acc) pvars)
-    (let ((r1 (xae-mod-subpat-eval (car xs) nil env pvars)))
-      (xae-mod-pat-list (cdr xs) env (cdr r1) (cons (car r1) acc)))))
+    (let ((r1 (xae-mod-subpat-eval (car xs) nil env pvars base-lex)))
+      (xae-mod-pat-list (cdr xs) env (cdr r1) base-lex (cons (car r1) acc)))))
 
 ;; Adds parameter or binding variable names (bare or typed pairs) into a lexical shadowing map.
 (def xae-mod-add-syms-lex ((xs (list any)) (lex xae-str-set)) -> xae-str-set

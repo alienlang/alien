@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 160 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2610,9 +2610,21 @@ func xaMacSubstSymCont(val any, target any, rep any, kstk any) any {
 	}
 }
 
-// Main `match` macro expander: validates patterns, checks ADT exhaustiveness, and emits a tag `case` table
+// Main `match` macro expander: typed matches and arms with record or type patterns go to `xa-mpat-expand-match`;
+// every other match expands exactly as before through `xa-mac-expand-match-base`.
+func xaMacExpandMatch(scrut any, clauses any, stbl any, gid any) any {
+	scls := xaMacSplitAllClauses(clauses, nil)
+	kind := xaMpatMatchKind(scls, stbl)
+	if (kind == nil) {
+		return xaMacExpandMatchBase(scrut, xaMpatDesynClauses(clauses, nil), stbl, gid)
+	} else {
+		return xaMpatExpandMatch(scrut, scls, stbl, gid, kind)
+	}
+}
+
+// Untyped `match` expander: validates patterns, checks ADT exhaustiveness, and emits a tag `case` table
 // or `if` chain.
-func xaMacExpandMatch(scrut any, clauses any, stbl0 any, gid0 any) any {
+func xaMacExpandMatchBase(scrut any, clauses any, stbl0 any, gid0 any) any {
 	scls0 := xaMacSplitAllClauses(clauses, nil)
 	adt := xaMacAdtDetect(clauses, stbl0)
 	allowAdt := alOr((!(adt == nil)), func() any { return xaMacHasAnyAdtP(clauses, stbl0) })
@@ -3575,6 +3587,10 @@ func xaMacThreadBadHeadP(hn any) any {
 		"unquote",
 		"unquote-splicing",
 		"defmacro",
+		"if-some",
+		"when-some",
+		"if-match",
+		"when-match",
 	)
 }
 

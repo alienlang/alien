@@ -239,7 +239,11 @@ func alValues(xs ...any) []any { return xs }
 // variants #(name nfields field-types) in declaration order, " tp" -> every generic struct/data tparam, and for the
 // alias pass "n:<name>" -> struct/data tparam count, "t:<alias>" -> #(tparams target), " al" -> t when aliases exist.
 func xaeSmvTable(forms any, smap any) any {
-	return xaeSmvTableLoop(forms, smap, xaeSmvDeclLoop(forms, alPut(map[any]any{}, " tp", map[any]any{})))
+	return xaeSmvTableLoop(
+		forms,
+		smap,
+		xaeSmvDeclLoop(forms, alPut(alPut(map[any]any{}, " tp", map[any]any{}), " smap", smap)),
+	)
 }
 
 // Pass 1: records struct/data tparam counts and generic tparams, and top-level type aliases (xa-ta-collect-sd-loop,
@@ -556,6 +560,13 @@ func xaeSmvDupLoop(stk any, seen any, alts any, allowAdt any, tbl any, brcnt int
 				return xaeRaise(func() any { if alEqual(hn, "or") { return "match: invalid or pattern" }; return "match: invalid pattern list" }())
 			} else if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
 				return xaeSmvDupLoop(rem, seen, alts, allowAdt, tbl, brcnt, orsteps, nsteps)
+			} else if alEqual(hn, ":") {
+				sub := func() any { if pairp(alTail(p)) { return alCons(alHead(alTail(p)), rem) }; return rem }()
+				return xaeSmvDupLoop(sub, seen, alts, allowAdt, tbl, brcnt, orsteps, nsteps)
+			} else if alEqual(hn, "record") {
+				it := xaeT18RecExtractItems(alTail(p), nil, nil)
+				ns := xaeT18SmvAddBindersDup(alHead(it), seen)
+				return xaeSmvDupLoop(xaeRevOnto(alTail(it), rem), ns, alts, allowAdt, tbl, brcnt, orsteps, nsteps)
 			} else if alEqual(hn, "or") {
 				nos := alWrap((orsteps + 1))
 				if (nos > 512) {
@@ -620,6 +631,21 @@ func xaeSmvFlatVars(stk any, allowAdt any, tbl any, vset any) any {
 		hn := stringDowncase(alStr(alHead(p)))
 		if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
 			return xaeSmvFlatVars(alTail(stk), allowAdt, tbl, vset)
+		} else if alEqual(hn, ":") {
+			return xaeSmvFlatVars(
+				func() any { if pairp(alTail(p)) { return alCons(alHead(alTail(p)), alTail(stk)) }; return alTail(stk) }(),
+				allowAdt,
+				tbl,
+				vset,
+			)
+		} else if alEqual(hn, "record") {
+			it := xaeT18RecExtractItems(alTail(p), nil, nil)
+			return xaeSmvFlatVars(
+				xaeRevOnto(alTail(it), alTail(stk)),
+				allowAdt,
+				tbl,
+				xaeT18AddBindersSet(alHead(it), vset),
+			)
 		} else if alEqual(hn, "or") {
 			return xaeSmvFlatVars(
 				func() any { if pairp(alTail(p)) { return alCons(alHead(alTail(p)), alTail(stk)) }; return alTail(stk) }(),
@@ -644,6 +670,14 @@ func xaeSmvCollectOrs(stk any, acc any) any {
 		hn := stringDowncase(alStr(alHead(p)))
 		if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
 			return xaeSmvCollectOrs(alTail(stk), acc)
+		} else if alEqual(hn, ":") {
+			return xaeSmvCollectOrs(
+				func() any { if pairp(alTail(p)) { return alCons(alHead(alTail(p)), alTail(stk)) }; return alTail(stk) }(),
+				acc,
+			)
+		} else if alEqual(hn, "record") {
+			it := xaeT18RecExtractItems(alTail(p), nil, nil)
+			return xaeSmvCollectOrs(xaeRevOnto(alTail(it), alTail(stk)), acc)
 		} else {
 			return xaeSmvCollectOrs(
 				xaeRevOnto(alTail(p), alTail(stk)),
@@ -776,6 +810,14 @@ func xaeSmvAnyAdtPat(stk any, tbl any) any {
 		hn := stringDowncase(alStr(alHead(pat)))
 		if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
 			return xaeSmvAnyAdtPat(alTail(stk), tbl)
+		} else if alEqual(hn, ":") {
+			return xaeSmvAnyAdtPat(
+				func() any { if pairp(alTail(pat)) { return alCons(alHead(alTail(pat)), alTail(stk)) }; return alTail(stk) }(),
+				tbl,
+			)
+		} else if alEqual(hn, "record") {
+			it := xaeT18RecExtractItems(alTail(pat), nil, nil)
+			return xaeSmvAnyAdtPat(append(alTail(it), alTail(stk)), tbl)
 		} else if (!(xaeSmvVar(tbl, hn) == nil)) {
 			return true
 		} else {
@@ -1407,8 +1449,14 @@ func xaeSmvPtChk(pat any, allowAdt any, tbl any) any {
 		args := alTail(pat)
 		if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
 			return true
-		} else if (alEqual(hn, "list") || alEqual(hn, "vec") || alEqual(hn, "or")) {
+		} else if alEqual(hn, "record") {
+			return xaeT18SmvPtChkRec(pat, allowAdt, tbl, nil)
+		} else if alEqual(hn, ":") {
+			return xaeT18SmvPtChkTy(pat, allowAdt, tbl, nil)
+		} else if (alEqual(hn, "list") || alEqual(hn, "vec")) {
 			return xaeSmvPtChkList(args, allowAdt, tbl)
+		} else if alEqual(hn, "or") {
+			return xaeT18SmvPtChkOrList(args, allowAdt, tbl, true)
 		} else if alEqual(hn, "cons") {
 			if (xaeProperListLenLoop(args, 0) == 2) {
 				return xaeSmvPtChkList(args, allowAdt, tbl)
@@ -1454,6 +1502,15 @@ func xaeSmvHasOrVars(stk any, allowAdt any, tbl any) any {
 		hn := stringDowncase(alStr(alHead(p)))
 		if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
 			return xaeSmvHasOrVars(alTail(stk), allowAdt, tbl)
+		} else if alEqual(hn, ":") {
+			return xaeSmvHasOrVars(
+				func() any { if pairp(alTail(p)) { return alCons(alHead(alTail(p)), alTail(stk)) }; return alTail(stk) }(),
+				allowAdt,
+				tbl,
+			)
+		} else if alEqual(hn, "record") {
+			it := xaeT18RecExtractItems(alTail(p), nil, nil)
+			return xaeSmvHasOrVars(xaeRevOnto(alTail(it), alTail(stk)), allowAdt, tbl)
 		} else if alEqual(hn, "or") {
 			if (alLen(xaeSmvFlatVars([]any{p}, allowAdt, tbl, map[any]any{})) > 0) {
 				return true
@@ -1473,6 +1530,10 @@ func xaeSmvFindOr(cur any, ctx any) any {
 		if (symbolp(hd) &&
 			(alEqual(stringDowncase(alStr(hd)), "quote") || alEqual(alStr(hd), "__xa_vec_lit"))) {
 			return xaeSmvFindOrCont(cur, ctx)
+		} else if (symbolp(hd) && alEqual(stringDowncase(alStr(hd)), ":")) {
+			return xaeT18SmvFindOrTy(cur, ctx)
+		} else if (symbolp(hd) && alEqual(stringDowncase(alStr(hd)), "record")) {
+			return xaeT18SmvFindOrRec(cur, ctx)
 		} else if (symbolp(hd) && alEqual(stringDowncase(alStr(hd)), "or")) {
 			return xaeSmvPlugAlts(alTail(cur), ctx, nil)
 		} else {
@@ -1538,6 +1599,7 @@ func xaeSmvDistOrs(todo any, done any, cnt int64) any {
 // Mirrors one arm's lowering (xa-mac-match-clause-one): an arm whose `or` subpatterns bind variables is distributed
 // into disjuncts lowered last-first, any other pattern is lowered as is.
 func xaeSmvArmChk(pat any, allowAdt any, tbl any) any {
+	xaeT18ChkNoDfltInOr(pat, nil)
 	if alTruthy(xaeSmvHasOrVars([]any{pat}, allowAdt, tbl)) {
 		return xaeSmvPtChkList(reverse(xaeSmvDistOrs([]any{pat}, nil, 0)), allowAdt, tbl)
 	} else {
@@ -1638,9 +1700,10 @@ func xaeSmvAdtArmsChk(rscls any, tbl any) any {
 // Mirrors the checks of xa-mac-expand-match for one `match` (ctx #(table fn-tparams scoped-typed-params)): clause
 // shapes, binder rules, ADT arm validation and exhaustiveness (when no unguarded wildcard arm), then pattern lowering.
 func xaeSmvMatch(scrut any, cls any, ctx any) any {
-	tbl := alAt(ctx, 0)
+	tbl := alPut(alAt(ctx, 0), " fntps", alAt(ctx, 1))
 	scls0 := xaeSmvSplitAll(cls, nil)
-	drec := xaeSmvDetect(cls, tbl)
+	isTyped := xaeT18SmvTypedMatchP(scls0, tbl)
+	drec := func() any { if alTruthy(isTyped) { return nil }; return xaeSmvDetect(cls, tbl) }()
 	allowAdt := alOr((!(drec == nil)), func() any { return xaeSmvAnyAdt(cls, tbl) })
 	_d := xaeSmvCheckDups(scls0, allowAdt, tbl)
 	if (drec == nil) {
@@ -1827,6 +1890,12 @@ func xaeSmvWalk(e any, ctx any) any {
 			} else if alEqual(hn, "match") {
 				if pairp(args) {
 					xaeSmvWalk(alHead(args), ctx)
+					xaeT18WalkClsDflts(
+						alTail(args),
+						func(x any) any {
+							return xaeSmvWalk(x, ctx)
+						},
+					)
 					xaeSmvWalkBodies(alTail(args), ctx)
 					return xaeSmvMatch(alHead(args), alTail(args), ctx)
 				} else {
@@ -1834,18 +1903,29 @@ func xaeSmvWalk(e any, ctx any) any {
 				}
 			} else if alEqual(hn, "recv-match") {
 				pr := xaeSmvParseRecv(args, nil, nil, nil)
+				rtbl := alPut(alAt(ctx, 0), " fntps", alAt(ctx, 1))
+				xaeT18WalkClsDflts(
+					args,
+					func(x any) any {
+						return xaeSmvWalk(x, ctx)
+					},
+				)
 				xaeSmvWalkRecvBodies(alAt(pr, 0), ctx)
 				xaeSmvWalkList(alAt(pr, 2), ctx)
 				return xaeSmvRecvLoop(
 					reverse(alAt(pr, 0)),
 					alOr(
-						(!(xaeSmvDetectRecv(alAt(pr, 0), alAt(ctx, 0)) == nil)),
+						(!(xaeSmvDetectRecv(alAt(pr, 0), rtbl) == nil)),
 						func() any {
-							return xaeSmvAnyAdtRecv(alAt(pr, 0), alAt(ctx, 0))
+							return xaeSmvAnyAdtRecv(alAt(pr, 0), rtbl)
 						},
 					),
-					alAt(ctx, 0),
+					rtbl,
 				)
+			} else if (alEqual(hn, "if-some") || alEqual(hn, "when-some")) {
+				return xaeT18SmvWalkSome(hn, args, ctx)
+			} else if (alEqual(hn, "if-match") || alEqual(hn, "when-match")) {
+				return xaeT18SmvWalkIfmatch(hn, args, ctx)
 			} else {
 				return xaeSmvWalkList(args, ctx)
 			}
@@ -2034,6 +2114,10 @@ func xaeSmvBinders(stk any, acc any) any {
 						return xaeSmvClsPatSyms(alTail(args), acc)
 					} else if alEqual(hn, "recv-match") {
 						return xaeSmvClsPatSyms(args, acc)
+					} else if (alEqual(hn, "if-some") || alEqual(hn, "when-some")) {
+						return xaeT18SmvSomeBinders(args, acc)
+					} else if (alEqual(hn, "if-match") || alEqual(hn, "when-match")) {
+						return xaeSmvPatSyms([]any{alHead(args)}, acc)
 					} else {
 						return acc
 					}
@@ -2114,12 +2198,23 @@ func xaeSmvClsPatSyms(cls any, acc any) any {
 	}
 }
 
-// Adds every symbol of a pattern tree to a set.
+// Adds every binder symbol of a pattern tree to a set (skipping types in `(: p T)` and keys/defaults in `(record ...)`).
 func xaeSmvPatSyms(stk any, acc any) any {
 	if (stk == nil) {
 		return acc
 	} else if pairp(alHead(stk)) {
-		return xaeSmvPatSyms(alCons(alHead(alHead(stk)), alCons(alTail(alHead(stk)), alTail(stk))), acc)
+		p := alHead(stk)
+		if alTruthy(xaeT18TyPatP(p)) {
+			return xaeSmvPatSyms(
+				func() any { if pairp(alTail(p)) { return alCons(alHead(alTail(p)), alTail(stk)) }; return alTail(stk) }(),
+				acc,
+			)
+		} else if alTruthy(xaeT18RecPatP(p)) {
+			it := xaeT18RecExtractItems(alTail(p), nil, nil)
+			return xaeSmvPatSyms(xaeRevOnto(alTail(it), alTail(stk)), xaeT18AddBindersSet(alHead(it), acc))
+		} else {
+			return xaeSmvPatSyms(alCons(alHead(p), alCons(alTail(p), alTail(stk))), acc)
+		}
 	} else if (symbolp(alHead(stk)) && (!(alHead(stk) == nil))) {
 		return xaeSmvPatSyms(alTail(stk), alPut(acc, stringDowncase(alStr(alHead(stk))), true))
 	} else {

@@ -933,6 +933,7 @@
          (args (if (pairp expr) (cdr expr) nil))
          (n (xar-proper-list-len args)))
     (cond
+      ((xar-t18-predicate-p expr) (xar-t18-expr expr env stbl "go"))
       ((and (not local) (equal hn "not") (fx= n 1))
        (cat "(!" (xar-go-wrap-recv (xar-go-render-cond (car args) env stbl)) ")"))
       ((and (not local) (xar-str-eq2 hn "and" "or") (fx>= n 2))
@@ -1358,6 +1359,7 @@
 ;; Render any Alien expression in value position to a Go expression string, handling atoms, zero-field ADTs, vectors, and calls.
 (def xar-go-render-expr (expr env stbl)
   (cond
+    ((xar-t18-marker-p expr) (xar-t18-expr expr env stbl "go"))
     ((null expr) "nil")
     ((and (eq expr t) (null (get (xar-env-rmap env) "t"))) "true")
     ((numberp expr) (xar-go-int-lit expr))

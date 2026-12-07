@@ -1708,9 +1708,10 @@ pub fn xa_gtyp_eval_discard_args(args: Val, env: Val, kstk: Val, state: Val, dyn
 }
 
 /// `(accessor type)` spec of an ADT `match` field-read marker `(__xa_uniq nil (vec-ref v i) nil (quote spec))`
-/// emitted by `xa-mac-adt-fld-proj`, or nil for any other `__xa_uniq` form.
+/// emitted by `xa-mac-adt-fld-proj`, or nil for any other `__xa_uniq` form (Wave-T18 `__xa_` specs included).
 pub fn xa_gtyp_mfld_spec(args: Val) -> Val {
     if (pairp(args) &&
+        xa_mty_marker_spec(args).is_none() &&
         head(args).is_none() &&
         pairp(tail(args)) &&
         pairp(tail(tail(args))) &&
@@ -1763,7 +1764,9 @@ pub fn xa_gtyp_eval_mfld(rhs: Val, spec: Val, env: Val, kstk: Val, state: Val, d
 /// Checks a typed uniqueness/let-annotation wrapper (including bidirectional typed-lambda, effect, and branch checks),
 /// preserving parameter static types across contract snapshot wrappers.
 pub fn xa_gtyp_eval_uniq(args: Val, env: Val, kstk: Val, state: Val, dyn_: Val) -> Val {
-    if al_truthy(&(xa_gtyp_mfld_spec(args))) {
+    if al_truthy(&(xa_mty_marker_spec(args))) {
+        xa_mty_eval(xa_mty_marker_spec(args), args, env, kstk, state, dyn_)
+    } else if al_truthy(&(xa_gtyp_mfld_spec(args))) {
         xa_gtyp_eval_mfld(nth(1, args), xa_gtyp_mfld_spec(args), env, kstk, state, dyn_)
     } else if (pairp(tail(args)) && pairp(tail(tail(args))) && al_truthy(&(xa_cc_copy_tag_p(nth(2, args))))) {
         xa_gtyp_eval(nth(1, nth(2, args)), env, kstk, state, dyn_)

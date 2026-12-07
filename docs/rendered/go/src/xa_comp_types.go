@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 160 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1267,6 +1267,17 @@ func xaTypEvalLet(isstar any, args any, env any, kstk any, state any) any {
 	}
 }
 
+// Legacy-pass view of a Wave-T18 pattern marker: a typed match chain (`__xa_mexh`) and a field default
+// (`__xa_mdflt`) are typed as their wrapped code; every binder, probe and narrowing marker is unknown (0), since
+// only the generic checker models narrowed pattern types.
+func xaTypEvalMtyMarker(args any, env any, kstk any, state any) any {
+	if alTruthy(xaMtyLegacyInnerP(args)) {
+		return xaTypEval(nth(1, args), env, kstk, state)
+	} else {
+		return xaTypCont(0, kstk, state)
+	}
+}
+
 // Legacy-pass view of an ADT `match` field-read marker (see `xa-gtyp-mfld-spec`): the accessor call `(acc v)`
 // whose type the binder takes when `v` is statically the variant's monomorphic ADT and `acc` is unshadowed, else nil.
 func xaTypMfldCall(args any, env any) any {
@@ -1340,7 +1351,9 @@ func xaTypEval(expr any, env any, kstk any, state any) any {
 					return xaTypEval(xaTypLastExpr(args), env, kstk, state)
 				}
 			} else if alEqual(hn, "__xa_uniq") {
-				if alTruthy(xaTypMfldHint(args, env, state)) {
+				if alTruthy(xaMtyMarkerSpec(args)) {
+					return xaTypEvalMtyMarker(args, env, kstk, state)
+				} else if alTruthy(xaTypMfldHint(args, env, state)) {
 					return xaTypCont(xaTypMfldHint(args, env, state), kstk, state)
 				} else if alTruthy(xaTypMfldCall(args, env)) {
 					return xaTypEval(xaTypMfldCall(args, env), env, kstk, state)
@@ -2656,7 +2669,13 @@ func xaTypChkLoop(stk any, state any) any {
 						} else if alEqual(hn, "__xa_contract_fail") {
 							return xaTypChkLoop(xaTypChkPushAll0(args, env, rem), state)
 						} else if alEqual(hn, "__xa_uniq") {
-							if (!(xaGtypMfldSpec(args) == nil)) {
+							if alTruthy(xaMtyMarkerSpec(args)) {
+								if alTruthy(xaMtyLegacyInnerP(args)) {
+									return xaTypChkLoop(alCons([]any{nth(1, args), env, exp}, rem), state)
+								} else {
+									return xaTypChkLoop(rem, state)
+								}
+							} else if (!(xaGtypMfldSpec(args) == nil)) {
 								if alTruthy(xaTypChkRet(expr, env, exp, state)) {
 									return xaTypChkLoop(rem, state)
 								} else {

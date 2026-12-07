@@ -263,15 +263,19 @@ xa_mac_rw_eval(Expr, Kstk, Stbl, Gid) ->
                                                                         true -> xa_mac_rw_eval(al_car(Args), al_cons([5, Hd, al_cdr(Args)], Kstk), Stbl, Gid);
                                                                         false -> case (Hn =:= "match") of
                                                                             true -> xa_mac_rw_eval(al_car(Args), al_cons([6, al_cdr(Args)], Kstk), Stbl, Gid);
-                                                                            false -> case (Hn =:= "recv-match") of
-                                                                                true -> Parsed = xa_mac_parse_recv_raw(Args, nil, nil, nil),
-                                                                                xa_mac_rw_clauses(xa_mac_recv_to_clauses(Parsed), al_cons([9], Kstk), Stbl, Gid);
-                                                                                false -> case ((Hn =:= "map") andalso al_truthy(xa_mac_even_len_p(Args))) of
-                                                                                    true -> case (Args =:= nil orelse Args =:= []) of
-                                                                                        true -> xa_mac_rw_cont(['make-map'], Kstk, Stbl, Gid);
-                                                                                        false -> xa_mac_rw_list(Args, al_cons([8], Kstk), Stbl, Gid)
-                                                                                    end;
-                                                                                    false -> xa_mac_rw_list(Args, al_cons([1, [Hd]], Kstk), Stbl, Gid)
+                                                                            false -> case al_truthy(xa_str_in(Hn, "if-some", "when-some", "if-match", "when-match")) of
+                                                                                true -> Bf = xa_mpat_binding_form(Hn, Args, Gid),
+                                                                                xa_mac_rw_eval(al_car(Bf), Kstk, Stbl, al_cdr(Bf));
+                                                                                false -> case (Hn =:= "recv-match") of
+                                                                                    true -> Parsed = xa_mac_parse_recv_raw(Args, nil, nil, nil),
+                                                                                    xa_mac_rw_clauses(xa_mac_recv_to_clauses(Parsed), al_cons([9], Kstk), Stbl, Gid);
+                                                                                    false -> case ((Hn =:= "map") andalso al_truthy(xa_mac_even_len_p(Args))) of
+                                                                                        true -> case (Args =:= nil orelse Args =:= []) of
+                                                                                            true -> xa_mac_rw_cont(['make-map'], Kstk, Stbl, Gid);
+                                                                                            false -> xa_mac_rw_list(Args, al_cons([8], Kstk), Stbl, Gid)
+                                                                                        end;
+                                                                                        false -> xa_mac_rw_list(Args, al_cons([1, [Hd]], Kstk), Stbl, Gid)
+                                                                                    end
                                                                                 end
                                                                             end
                                                                         end

@@ -484,20 +484,22 @@ pub fn xao_opt_case_clauses(clauses: Val, laws: Val, max_iters: Val, node_cap: V
 // local
 fn xao_opt_pattern_clause(cl: Val, scrut: Val, laws: Val, max_iters: i64, node_cap: i64, impure_fns: Val, shadow: Val, int_vars: Val, has_setq: bool, epset: Val, scrut_k: Val) -> Val {
     let (pat, has_g, guard, body, wkw) = xao_split_match_clause(cl);
+    let (opat, ok0, chg_p, pcerts) = xao_t18_opt_pat(pat, laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset);
+    let iv_d = xao_drop_setq_iv_list(xao_t18_collect_pat_dflts(pat, None), has_setq, int_vars);
     let pvars = xao_collect_match_pat_vars(pat, None);
     let csh = xao_shadow_add_syms(pvars, shadow);
-    let civ = xao_match_clause_iv(pat, scrut, scrut_k, shadow, int_vars, epset);
+    let civ = xao_match_clause_iv(pat, scrut, scrut_k, shadow, iv_d, epset);
     if al_truthy(&(has_g)) {
         let (og, _gs, ok1, chg1, gpc) = xao_optimize_expr_rec(guard, laws, max_iters, node_cap, impure_fns, csh, civ, has_setq, epset);
         let civ1 = xao_drop_setq_iv(guard, has_setq, civ);
         let (obody, ok2, chg2, bcerts) = xao_opt_expr_list(body, laws, max_iters, node_cap, impure_fns, csh, civ1, has_setq, epset, None, None, true, None);
-        (cons(pat, cons(wkw, cons(og, obody))), (if al_truthy(&(ok1)) { ok2 } else { None }), (if al_truthy(&(chg1)) { chg1 } else { chg2 }), cons(gpc, bcerts))
+        (cons(opat, cons(wkw, cons(og, obody))), (if al_truthy(&(ok0)) { (if al_truthy(&(ok1)) { ok2 } else { None }) } else { None }), (if al_truthy(&(chg_p)) { chg_p } else { (if al_truthy(&(chg1)) { chg1 } else { chg2 }) }), xao_append_fast(pcerts, cons(gpc, bcerts)))
     } else {
         let (obody0, ok, chg0, bcerts) = xao_opt_expr_list(body, laws, max_iters, node_cap, impure_fns, csh, civ, has_setq, epset, None, None, true, None);
         let obody = xao_guardless_body_fix(body, obody0);
-        let chg = (if al_truthy(&(chg0)) { (al_eq(obody, obody0) || (!(obody == body))) } else { None });
+        let chg_b = (if al_truthy(&(chg0)) { (al_eq(obody, obody0) || (!(obody == body))) } else { None });
         let bcerts1 = (if al_eq(obody, obody0) { bcerts } else { cons(None, tail(bcerts)) });
-        (cons(pat, obody), ok, chg, bcerts1)
+        (cons(opat, obody), (if al_truthy(&(ok0)) { ok } else { None }), (if al_truthy(&(chg_p)) { chg_p } else { chg_b }), xao_append_fast(pcerts, bcerts1))
     }
 }
 
@@ -649,6 +651,21 @@ pub fn xao_optimize_expr_rec_k(expr: Val, laws: Val, max_iters: Val, node_cap: V
         } else if (al_eq(hd, sym("recv-match")) && (xao_proper_list_len(expr) >= 1)) {
             let (ocl, ok, chg, cpc) = xao_opt_recv_clauses(tail(expr), laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, None, None, true, None);
             ((if al_truthy(&(chg)) { cons(sym("recv-match"), ocl) } else { expr }), None, ok, chg, (if al_truthy(&(chg)) { cpc } else { None }))
+        } else if (al_eq(hd, sym("if-some")) || al_eq(hd, sym("when-some"))) {
+            xao_t18_opt_some(hd, expr, laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset)
+        } else if (al_eq(hd, sym("if-match")) || al_eq(hd, sym("when-match"))) {
+            xao_t18_opt_ifmatch(
+                hd,
+                expr,
+                laws,
+                max_iters,
+                node_cap,
+                impure_fns,
+                shadow,
+                int_vars,
+                has_setq,
+                epset
+            )
         } else if (al_eq(hd, sym("module")) || al_eq(hd, sym("import"))) {
             (expr, None, true, None, None)
         } else if al_eq(hd, sym("while")) {

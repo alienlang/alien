@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 170 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 175 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1772,7 +1772,7 @@ function xaModPushClauseBodies(cls, stk) {
     return stk;
   } else {
     const cl = head(cls);
-    const ns = (pairp(cl) ? xaRevPrepend(tail(cl), stk) : stk);
+    const ns = (pairp(cl) ? xaRevPrepend(tail(cl), xaRevPrepend(xaMpatDfltExprs(head(cl)), stk)) : stk);
     return xaModPushClauseBodies(tail(cls), ns);
   }
 }
@@ -3021,8 +3021,70 @@ function xaTaRwExprClauses(cls, isrecv, submap, sdmap, tamap, tlim, kstk) {
       pairp(tail(head(cl0))))) {
       return xaTaRwExprEval(nth(1n, head(cl0)), submap, sdmap, tamap, tlim, cons([5n, null, tail(cls), tail(cl0), isrecv], kstk));
     } else {
-      return xaTaRwExprList(tail(cl0), submap, sdmap, tamap, tlim, cons([4n, null, tail(cls), head(cl0), isrecv], kstk));
+      return xaTaRwExprList(tail(cl0), submap, sdmap, tamap, tlim, cons([4n, null, tail(cls), xaTaRwPat(head(cl0), submap, sdmap, tamap, tlim), isrecv], kstk));
     }
+  }
+}
+
+/** Expands aliases in the typed binders and initializers of an `if-some` / `when-some` binding spec. */
+function xaTaRwSomeSpec(spec, submap, sdmap, tamap, tlim) {
+  if ((pairp(spec) && symbolp(head(spec)))) {
+    return cons(head(spec), xaTaRwSomeInits(tail(spec), submap, sdmap, tamap, tlim, null));
+  } else {
+    return xaTaRwSomeEnts(spec, submap, sdmap, tamap, tlim, null);
+  }
+}
+
+/** Rewrites initializer expressions of one binding entry. */
+function xaTaRwSomeInits(es, submap, sdmap, tamap, tlim, acc) {
+  if ((pairp(es) === null)) {
+    return xaRevPrepend(acc, es);
+  } else {
+    return xaTaRwSomeInits(tail(es), submap, sdmap, tamap, tlim, cons(xaTaRwExprEval(head(es), submap, sdmap, tamap, tlim, null), acc));
+  }
+}
+
+/** Rewrites binding-list entries: typed binder types as types, initializers as expressions. */
+function xaTaRwSomeEnts(bs, submap, sdmap, tamap, tlim, acc) {
+  if ((pairp(bs) === null)) {
+    return xaRevPrepend(acc, bs);
+  } else {
+    const b = head(bs);
+    const nb = (
+      pairp(b)
+        ? cons(
+          xaTaRwBndLhs(b, submap, sdmap, tamap, tlim),
+          xaTaRwSomeInits(tail(b), submap, sdmap, tamap, tlim, null)
+        )
+        : b
+    );
+    return xaTaRwSomeEnts(tail(bs), submap, sdmap, tamap, tlim, cons(nb, acc));
+  }
+}
+
+/** Expands aliases in the types of a clause pattern's type patterns and walks its record defaults as expressions. */
+function xaTaRwPat(pat, submap, sdmap, tamap, tlim) {
+  if ((xaMpatPslotsP(pat) === null)) {
+    return pat;
+  } else {
+    return xaMpatPfill(pat, xaTaRwPslots(xaMpatPslots(pat), submap, sdmap, tamap, tlim, null));
+  }
+}
+
+/** Rewrites pattern slots: types through `xa-ta-rw-type`, defaults through `xa-ta-rw-expr-eval`. */
+function xaTaRwPslots(slots, submap, sdmap, tamap, tlim, acc) {
+  if ((slots === null)) {
+    return reverse(acc);
+  } else {
+    const s = head(slots);
+    return xaTaRwPslots(tail(slots), submap, sdmap, tamap, tlim, cons(
+      (
+        al_equal(head(s), "T")
+          ? xaTaRwType(nth(1n, s), submap, sdmap, tamap, tlim)
+          : xaTaRwExprEval(nth(1n, s), submap, sdmap, tamap, tlim, null)
+      ),
+      acc
+    ));
   }
 }
 
@@ -3129,7 +3191,9 @@ function xaTaRwNeedExpr(x, kind, rest, stk) {
       default:
       {
         const hn = al_str(hd);
-        if (al_equal(hn, "__xa_vec_lit")) {
+        if (al_truthy(xaStrIn(hn, "if-some", "when-some", "if-match", "when-match"))) {
+          return true;
+        } else if (al_equal(hn, "__xa_vec_lit")) {
           return xaRwNeedLoop(kind, rest, stk, 1n);
         } else if (al_equal(hn, "__xa_setq")) {
           if (pairp(args)) {
@@ -3195,6 +3259,10 @@ function xaTaRwExprEval(expr, submap, sdmap, tamap, tlim, kstk) {
         } else {
           return xaTaRwExprCont(expr, submap, sdmap, tamap, tlim, kstk);
         }
+      } else if ((al_truthy(xaStrIn(hn, "if-some", "when-some")) && pairp(args))) {
+        return xaTaRwExprList(tail(args), submap, sdmap, tamap, tlim, cons([1n, [hd, xaTaRwSomeSpec(head(args), submap, sdmap, tamap, tlim)]], kstk));
+      } else if ((al_truthy(xaStrIn(hn, "if-match", "when-match")) && pairp(args))) {
+        return xaTaRwExprList(tail(args), submap, sdmap, tamap, tlim, cons([1n, [hd, xaTaRwPat(head(args), submap, sdmap, tamap, tlim)]], kstk));
       } else if ((al_equal(hn, "mv-let") || al_equal(hn, "bind"))) {
         if (pairp(args)) {
           const nps = xaTaRwParams(head(args), submap, sdmap, tamap, tlim, null);
@@ -3282,7 +3350,7 @@ function xaTaRwExprCont(val, submap, sdmap, tamap, tlim, kstk) {
           pairp(tail(head(nxt))))) {
           return xaTaRwExprEval(nth(1n, head(nxt)), submap, sdmap, tamap, tlim, cons([5n, ndone, tail(todo), tail(nxt), isrecv], rem));
         } else {
-          return xaTaRwExprList(tail(nxt), submap, sdmap, tamap, tlim, cons([4n, ndone, tail(todo), head(nxt), isrecv], rem));
+          return xaTaRwExprList(tail(nxt), submap, sdmap, tamap, tlim, cons([4n, ndone, tail(todo), xaTaRwPat(head(nxt), submap, sdmap, tamap, tlim), isrecv], rem));
         }
       }
     } else if (al_equal(kind, 5n)) {

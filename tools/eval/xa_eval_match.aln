@@ -13,7 +13,7 @@
 ;; variants #(name nfields field-types) in declaration order, " tp" -> every generic struct/data tparam, and for the
 ;; alias pass "n:<name>" -> struct/data tparam count, "t:<alias>" -> #(tparams target), " al" -> t when aliases exist.
 (def xae-smv-table (forms smap)
-  (xae-smv-table-loop forms smap (xae-smv-decl-loop forms (put (map) " tp" (map)))))
+  (xae-smv-table-loop forms smap (xae-smv-decl-loop forms (put (put (map) " tp" (map)) " smap" smap))))
 
 ;; Pass 1: records struct/data tparam counts and generic tparams, and top-level type aliases (xa-ta-collect-sd-loop,
 ;; xa-ta-collect-aliases); malformed declarations are skipped, their own validation reports them.
@@ -202,6 +202,13 @@
               (xae-raise (if (equal hn "or") "match: invalid or pattern" "match: invalid pattern list")))
              ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
               (xae-smv-dup-loop rem seen alts allow-adt tbl brcnt orsteps nsteps))
+             ((equal hn ":")
+              (let ((sub (if (pairp (cdr p)) (cons (cadr p) rem) rem)))
+                (xae-smv-dup-loop sub seen alts allow-adt tbl brcnt orsteps nsteps)))
+             ((equal hn "record")
+              (let* ((it (xae-t18-rec-extract-items (cdr p) nil nil))
+                     (ns (xae-t18-smv-add-binders-dup (car it) seen)))
+                (xae-smv-dup-loop (xae-rev-onto (cdr it) rem) ns alts allow-adt tbl brcnt orsteps nsteps)))
              ((equal hn "or")
               (let ((nos (fx+ orsteps 1)))
                 (cond
@@ -234,6 +241,11 @@
             (hn (string-downcase (str (car p)))))
        (cond
          ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xae-smv-flat-vars (cdr stk) allow-adt tbl vset))
+         ((equal hn ":")
+          (xae-smv-flat-vars (if (pairp (cdr p)) (cons (cadr p) (cdr stk)) (cdr stk)) allow-adt tbl vset))
+         ((equal hn "record")
+          (let ((it (xae-t18-rec-extract-items (cdr p) nil nil)))
+            (xae-smv-flat-vars (xae-rev-onto (cdr it) (cdr stk)) allow-adt tbl (xae-t18-add-binders-set (car it) vset))))
          ((equal hn "or")
           (xae-smv-flat-vars (if (pairp (cdr p)) (cons (cadr p) (cdr stk)) (cdr stk)) allow-adt tbl vset))
          (t (xae-smv-flat-vars (xae-rev-onto (cdr p) (cdr stk)) allow-adt tbl vset)))))))
@@ -246,9 +258,14 @@
     (t
      (let* ((p (car stk))
             (hn (string-downcase (str (car p)))))
-       (if (or (equal hn "quote") (equal hn "__xa_vec_lit"))
-         (xae-smv-collect-ors (cdr stk) acc)
-         (xae-smv-collect-ors (xae-rev-onto (cdr p) (cdr stk)) (if (equal hn "or") (cons (cdr p) acc) acc)))))))
+       (cond
+         ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xae-smv-collect-ors (cdr stk) acc))
+         ((equal hn ":")
+          (xae-smv-collect-ors (if (pairp (cdr p)) (cons (cadr p) (cdr stk)) (cdr stk)) acc))
+         ((equal hn "record")
+          (let ((it (xae-t18-rec-extract-items (cdr p) nil nil)))
+            (xae-smv-collect-ors (xae-rev-onto (cdr it) (cdr stk)) acc)))
+         (t (xae-smv-collect-ors (xae-rev-onto (cdr p) (cdr stk)) (if (equal hn "or") (cons (cdr p) acc) acc))))))))
 
 ;; Mirrors xa-mac-check-or-vars-pat: every `or` subpattern is a non-empty proper list whose alternatives all bind the
 ;; variables of its first alternative.
@@ -328,6 +345,11 @@
             (hn (string-downcase (str (car pat)))))
        (cond
          ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xae-smv-any-adt-pat (cdr stk) tbl))
+         ((equal hn ":")
+          (xae-smv-any-adt-pat (if (pairp (cdr pat)) (cons (cadr pat) (cdr stk)) (cdr stk)) tbl))
+         ((equal hn "record")
+          (let ((it (xae-t18-rec-extract-items (cdr pat) nil nil)))
+            (xae-smv-any-adt-pat (append (cdr it) (cdr stk)) tbl)))
          ((not (null (xae-smv-var tbl hn))) t)
          (t (xae-smv-any-adt-pat (append (if (xae-proper-list-p (cdr pat)) (cdr pat) nil) (cdr stk)) tbl)))))
     ((symbolp (car stk))
@@ -694,7 +716,10 @@
            (args (cdr pat)))
        (cond
          ((or (equal hn "quote") (equal hn "__xa_vec_lit")) t)
-         ((or (equal hn "list") (equal hn "vec") (equal hn "or")) (xae-smv-pt-chk-list args allow-adt tbl))
+         ((equal hn "record") (xae-t18-smv-pt-chk-rec pat allow-adt tbl nil))
+         ((equal hn ":") (xae-t18-smv-pt-chk-ty pat allow-adt tbl nil))
+         ((or (equal hn "list") (equal hn "vec")) (xae-smv-pt-chk-list args allow-adt tbl))
+         ((equal hn "or") (xae-t18-smv-pt-chk-or-list args allow-adt tbl t))
          ((equal hn "cons")
           (if (fx= (xae-proper-list-len-loop args 0) 2)
             (xae-smv-pt-chk-list args allow-adt tbl)
@@ -729,6 +754,11 @@
             (hn (string-downcase (str (car p)))))
        (cond
          ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xae-smv-has-or-vars (cdr stk) allow-adt tbl))
+         ((equal hn ":")
+          (xae-smv-has-or-vars (if (pairp (cdr p)) (cons (cadr p) (cdr stk)) (cdr stk)) allow-adt tbl))
+         ((equal hn "record")
+          (let ((it (xae-t18-rec-extract-items (cdr p) nil nil)))
+            (xae-smv-has-or-vars (xae-rev-onto (cdr it) (cdr stk)) allow-adt tbl)))
          ((equal hn "or")
           (if (fx> (len (xae-smv-flat-vars (list p) allow-adt tbl (map))) 0)
             t
@@ -742,6 +772,8 @@
       (cond
         ((and (symbolp hd) (or (equal (string-downcase (str hd)) "quote") (equal (str hd) "__xa_vec_lit")))
          (xae-smv-find-or-cont cur ctx))
+        ((and (symbolp hd) (equal (string-downcase (str hd)) ":")) (xae-t18-smv-find-or-ty cur ctx))
+        ((and (symbolp hd) (equal (string-downcase (str hd)) "record")) (xae-t18-smv-find-or-rec cur ctx))
         ((and (symbolp hd) (equal (string-downcase (str hd)) "or")) (xae-smv-plug-alts (cdr cur) ctx nil))
         (t (xae-smv-find-or (car cur) (cons (cons nil (cdr cur)) ctx)))))
     (xae-smv-find-or-cont cur ctx)))
@@ -783,9 +815,11 @@
 ;; Mirrors one arm's lowering (xa-mac-match-clause-one): an arm whose `or` subpatterns bind variables is distributed
 ;; into disjuncts lowered last-first, any other pattern is lowered as is.
 (def xae-smv-arm-chk (pat allow-adt tbl)
-  (if (xae-smv-has-or-vars (list pat) allow-adt tbl)
-    (xae-smv-pt-chk-list (reverse (xae-smv-dist-ors (list pat) nil 0)) allow-adt tbl)
-    (xae-smv-pt-chk pat allow-adt tbl)))
+  (progn
+    (xae-t18-chk-no-dflt-in-or pat nil)
+    (if (xae-smv-has-or-vars (list pat) allow-adt tbl)
+      (xae-smv-pt-chk-list (reverse (xae-smv-dist-ors (list pat) nil 0)) allow-adt tbl)
+      (xae-smv-pt-chk pat allow-adt tbl))))
 
 ;; Lowers the split arms in the compiler's order (xa-mac-match-scls-loop folds them from the last one).
 (def xae-smv-arms-chk (rscls allow-adt tbl)
@@ -849,9 +883,10 @@
 ;; Mirrors the checks of xa-mac-expand-match for one `match` (ctx #(table fn-tparams scoped-typed-params)): clause
 ;; shapes, binder rules, ADT arm validation and exhaustiveness (when no unguarded wildcard arm), then pattern lowering.
 (def xae-smv-match (scrut cls ctx)
-  (let* ((tbl (at ctx 0))
+  (let* ((tbl (put (at ctx 0) " fntps" (at ctx 1)))
          (scls0 (xae-smv-split-all cls nil))
-         (drec (xae-smv-detect cls tbl))
+         (is-typed (xae-t18-smv-typed-match-p scls0 tbl))
+         (drec (if is-typed nil (xae-smv-detect cls tbl)))
          (allow-adt (or (not (null drec)) (xae-smv-any-adt cls tbl)))
          (_d (xae-smv-check-dups scls0 allow-adt tbl)))
     (if (null drec)
@@ -959,17 +994,24 @@
              (if (pairp args)
                (progn
                  (xae-smv-walk (car args) ctx)
+                 (xae-t18-walk-cls-dflts (cdr args) (lambda (x) (xae-smv-walk x ctx)))
                  (xae-smv-walk-bodies (cdr args) ctx)
                  (xae-smv-match (car args) (cdr args) ctx))
                t))
             ((equal hn "recv-match")
-             (let ((pr (xae-smv-parse-recv args nil nil nil)))
+             (let ((pr (xae-smv-parse-recv args nil nil nil))
+                   (rtbl (put (at ctx 0) " fntps" (at ctx 1))))
                (progn
+                 (xae-t18-walk-cls-dflts args (lambda (x) (xae-smv-walk x ctx)))
                  (xae-smv-walk-recv-bodies (at pr 0) ctx)
                  (xae-smv-walk-list (at pr 2) ctx)
                  (xae-smv-recv-loop (reverse (at pr 0))
-                   (or (not (null (xae-smv-detect-recv (at pr 0) (at ctx 0)))) (xae-smv-any-adt-recv (at pr 0) (at ctx 0)))
-                   (at ctx 0)))))
+                   (or (not (null (xae-smv-detect-recv (at pr 0) rtbl))) (xae-smv-any-adt-recv (at pr 0) rtbl))
+                   rtbl))))
+            ((or (equal hn "if-some") (equal hn "when-some"))
+             (xae-t18-smv-walk-some hn args ctx))
+            ((or (equal hn "if-match") (equal hn "when-match"))
+             (xae-t18-smv-walk-ifmatch hn args ctx))
             (t (xae-smv-walk-list args ctx))))))))
 
 ;; Walks every element of a list as an expression.
@@ -1084,6 +1126,8 @@
              ((or (equal hn "setq") (equal hn "defvar")) (xae-smv-param-names (list (car args)) acc))
              ((equal hn "match") (xae-smv-cls-pat-syms (cdr args) acc))
              ((equal hn "recv-match") (xae-smv-cls-pat-syms args acc))
+             ((or (equal hn "if-some") (equal hn "when-some")) (xae-t18-smv-some-binders args acc))
+             ((or (equal hn "if-match") (equal hn "when-match")) (xae-smv-pat-syms (list (car args)) acc))
              (t acc))))))))
 
 ;; Pushes every element of a list, an improper tail included, onto a worklist (xa-mod-push-any).
@@ -1124,11 +1168,18 @@
     ((pairp (car cls)) (xae-smv-cls-pat-syms (cdr cls) (xae-smv-pat-syms (list (car (car cls))) acc)))
     (t (xae-smv-cls-pat-syms (cdr cls) acc))))
 
-;; Adds every symbol of a pattern tree to a set.
+;; Adds every binder symbol of a pattern tree to a set (skipping types in `(: p T)` and keys/defaults in `(record ...)`).
 (def xae-smv-pat-syms (stk acc)
   (cond
     ((null stk) acc)
-    ((pairp (car stk)) (xae-smv-pat-syms (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) acc))
+    ((pairp (car stk))
+     (let ((p (car stk)))
+       (cond
+         ((xae-t18-ty-pat-p p) (xae-smv-pat-syms (if (pairp (cdr p)) (cons (cadr p) (cdr stk)) (cdr stk)) acc))
+         ((xae-t18-rec-pat-p p)
+          (let ((it (xae-t18-rec-extract-items (cdr p) nil nil)))
+            (xae-smv-pat-syms (xae-rev-onto (cdr it) (cdr stk)) (xae-t18-add-binders-set (car it) acc))))
+         (t (xae-smv-pat-syms (cons (car p) (cons (cdr p) (cdr stk))) acc)))))
     ((and (symbolp (car stk)) (not (null (car stk))))
      (xae-smv-pat-syms (cdr stk) (put acc (string-downcase (str (car stk))) t)))
     (t (xae-smv-pat-syms (cdr stk) acc))))

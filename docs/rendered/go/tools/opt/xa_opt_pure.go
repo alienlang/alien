@@ -798,6 +798,14 @@ func xaoCollectMatchSubpatVars(pat any, acc any) any {
 		if (symbolp(alHead(pat)) &&
 			(alEq(alHead(pat), alSym("quote")) || alEq(alHead(pat), alSym("__xa_vec_lit")))) {
 			return acc
+		} else if alTruthy(xaoT18TyPatP(pat)) {
+			if (pairp(alTail(pat)) && pairp(alTail(alTail(pat)))) {
+				return xaoCollectMatchSubpatVars(alHead(alTail(pat)), acc)
+			} else {
+				return acc
+			}
+		} else if alTruthy(xaoT18RecPatP(pat)) {
+			return xaoT18CollectRecPatVars(alTail(pat), acc)
 		} else {
 			return xaoCollectMatchPatVarsList(alTail(pat), acc)
 		}
@@ -3976,7 +3984,7 @@ func xaoValidMatchClausesP(clauses any) any {
 	}
 }
 
-// Push match guards and bodies onto the purity worklist with pattern-bound variables shadowed.
+// Push match defaults (in outer scope), guards, and bodies onto the purity worklist with pattern-bound variables shadowed.
 func xaoPushMatchClausesSh(clauses any, sh any, stk any) any {
 	if (clauses == nil) {
 		return stk
@@ -3985,7 +3993,8 @@ func xaoPushMatchClausesSh(clauses any, sh any, stk any) any {
 		pat, hasG, guard, body, _ := xaoSplitMatchClause(cl)
 		pvars := xaoCollectMatchPatVars(pat, nil)
 		csh := xaoShadowAddSyms(pvars, sh)
-		stk1 := xaoPushExprsSh(body, csh, stk)
+		stk0 := xaoT18PushPatDfltsSh(pat, sh, stk)
+		stk1 := xaoPushExprsSh(body, csh, stk0)
 		stk2 := func() any { if alTruthy(hasG) { return alCons(alCons(guard, csh), stk1) }; return stk1 }()
 		return xaoPushMatchClausesSh(alTail(clauses), sh, stk2)
 	}
@@ -4082,6 +4091,20 @@ func xaoPureExprLoopCtx(stk any, impureFns any, tctx any) any {
 					return xaoPureExprLoopCtx(alCons(alCons(scrut, sh), stk1), impureFns, tctx)
 				} else {
 					return nil
+				}
+			} else if (alEq(hd, alSym("if-some")) || alEq(hd, alSym("when-some"))) {
+				r := xaoT18PushSomeSh(expr, sh, rem, tctx)
+				if (r == nil) {
+					return nil
+				} else {
+					return xaoPureExprLoopCtx(alTail(r), impureFns, tctx)
+				}
+			} else if (alEq(hd, alSym("if-match")) || alEq(hd, alSym("when-match"))) {
+				r := xaoT18PushIfmatchSh(expr, sh, rem)
+				if (r == nil) {
+					return nil
+				} else {
+					return xaoPureExprLoopCtx(alTail(r), impureFns, tctx)
 				}
 			} else if (alEq(hd, alSym("if")) ||
 				alEq(hd, alSym("and")) ||
