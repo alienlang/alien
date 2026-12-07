@@ -24,7 +24,7 @@
           StubReloc stubreloc-widx stubreloc-sym stubreloc-is-jump
           StubChunk stubchunk-id stubchunk-words stubchunk-relocs
           STUB-TRAP STUB-VAL-EQ STUB-STR-EQ STUB-STR-FROM-INT
-          STUB-MK-EFFECT STUB-MK-STRUCT STUB-VEC-SET
+          STUB-MK-EFFECT STUB-MK-STRUCT STUB-VEC-SET STUB-VEC-PUSH
           emit-used-stubs)
 
   ;; Negative FnCallFixup IDs for module-local runtime stubs.
@@ -52,6 +52,7 @@
   (def STUB-MK-STRUCT () -> i64 -16)
   ;; Adapt vector update after the caller validates and unboxes its index.
   (def STUB-VEC-SET () -> i64 -17)
+  (def STUB-VEC-PUSH () -> i64 -18)
 
   (struct StubReloc
     (widx i64)
@@ -243,20 +244,117 @@
            (s29 (sb-w s28 (enc/ins-orr-lsl 13 13 9 32)))
            (s30 (sb-w s29 (enc/ins-str-x 13 0 0))) ; AmObjHdr
            (s31 (sb-w s30 (enc/ins-add-imm 12 0 8))) ; dst = h + 8
-           (s32 (sb-cbz s31 2 t 4))
-           (s33 (sb-lbl s32 3))
-           (s34 (sb-w s33 (enc/ins-ldr-x-post8 13 1)))
-           (s35 (sb-w s34 (enc/ins-str-x-post8 13 12)))
-           (s36 (sb-w s35 (enc/ins-subs-imm 2 2 1)))
-           (s37 (sb-bcond s36 (enc/cc-ne) 3))
-           (s38 (sb-lbl s37 4))
-           (s39 (sb-w s38 (enc/ins-add-imm 0 0 3))) ; AM_TAG_VEC
+           ;; 16-byte LDP/STP pair copy loop while count >= 2, plus optional odd tail.
+           (s32 (sb-lbl s31 3))
+           (s33 (sb-w s32 (enc/ins-cmp-imm 2 2)))
+           (s34 (sb-bcond s33 (enc/cc-lo) 4))
+           (s35 (sb-w s34 (enc/ins-ldp-post 13 14 1 2)))
+           (s36 (sb-w s35 (enc/ins-stp-post 13 14 12 2)))
+           (s37 (sb-w s36 (enc/ins-sub-imm 2 2 2)))
+           (s37b (sb-b s37 3))
+           (s38 (sb-lbl s37b 4))
+           (s38b (sb-cbz s38 2 t 5))
+           (s38c (sb-w s38b (enc/ins-ldr-x 13 1 0)))
+           (s38d (sb-w s38c (enc/ins-str-x 13 12 0)))
+           (s38e (sb-lbl s38d 5))
+           (s39 (sb-w s38e (enc/ins-add-imm 0 0 3))) ; AM_TAG_VEC
            (s40 (sb-w s39 (enc/ins-ret 30)))
            (s41 (sb-lbl s40 1))
            (s42 (sb-w s41 (enc/ins-mov 0 19)))
            (s43 (sb-w s42 (enc/ins-mov 3 20)))
            (s44 (sb-ext s43 "am_rt_mk_vec" t)))
       (sb-finish (STUB-MK-VEC) s44)))
+
+  ;; -18: __a64_vec_push(x1=vec_val, x0=elem_val) -> x0=AM_TAG_VEC (or AM_NIL on err).
+  ;; Fast nursery inline bump-alloc + 16B LDP/STP copy loop; tail-calls am_rt_vec_push on
+  ;; cross-arena old_gen vectors, OOM, fuel, or provenance miss (100% bit-exact parity).
+  (def- build-vec-push () -> StubChunk
+    (let* ((s0 (sb-new))
+           (s1 (sb-w s0 (enc/ins-and-7 9 1)))
+           (s2 (sb-w s1 (enc/ins-cmp-imm 9 3))) ; AM_TAG_VEC
+           (s3 (sb-bcond s2 (enc/cc-ne) 1))
+           (s4 (sb-w s3 (enc/ins-and-not7 9 1))) ; src_hdr = vec & ~7
+           (s5 (sb-w s4 (enc/ins-ldr-x 10 19 1))) ; x10 = ctx->arena
+           (s6 (sb-cbz s5 10 t 1))
+           (s7 (sb-w s6 (enc/ins-ldp 11 12 10 0))) ; x11=base, x12=cap
+           (s8 (sb-cbz s7 11 t 1))
+           (s9 (sb-w s8 (enc/ins-ldr-x 13 10 2))) ; x13=used
+           (s10 (sb-w s9 (enc/ins-cmp-reg 9 11))) ; src_hdr >= base
+           (s11 (sb-bcond s10 (enc/cc-lo) 1))
+           (s12 (sb-w s11 (enc/ins-sub-reg 14 9 11))) ; off = src_hdr - base
+           (s13 (sb-w s12 (enc/ins-subs-reg 15 13 14))) ; rem = used - off
+           (s14 (sb-bcond s13 (enc/cc-lo) 1))
+           (s15 (sb-w s14 (enc/ins-cmp-imm 15 8)))
+           (s16 (sb-bcond s15 (enc/cc-lo) 1))
+           ;; Validate kind_tag == 3 and arena_id == arena->arena_id
+           (s17 (sb-w s16 (enc/ins-ldrb 14 9 0)))
+           (s18 (sb-w s17 (enc/ins-cmp-w-imm 14 3)))
+           (s19 (sb-bcond s18 (enc/cc-ne) 1))
+           (s20 (sb-w s19 (enc/ins-ldrb 14 9 1)))
+           (s21 (sb-w s20 (enc/ins-ldrb 16 10 24)))
+           (s22 (sb-w s21 (enc/ins-cmp-w-reg 14 16)))
+           (s23 (sb-bcond s22 (enc/cc-ne) 1))
+           ;; payload_len = x14; verify 8B aligned & inside rem & count <= 4094
+           (s24 (sb-w s23 (enc/ins-ldr-w 14 9 1)))
+           (s25 (sb-w s24 (enc/ins-tst-7 14)))
+           (s26 (sb-bcond s25 (enc/cc-ne) 1))
+           (s27 (sb-w s26 (enc/ins-add-imm 17 14 8))) ; 8 + payload_len
+           (s28 (sb-w s27 (enc/ins-cmp-reg 17 15)))
+           (s29 (sb-bcond s28 (enc/cc-hi) 1))
+           (s30 (sb-w s29 (enc/ins-asr3 2 14))) ; x2 = count = payload_len >> 3
+           (s31 (sb-w s30 (enc/ins-cmp-imm 2 4094)))
+           (s32 (sb-bcond s31 (enc/cc-hi) 1))
+           ;; Charge work = 1 + (count + 1) = count + 2
+           (s33 (sb-w s32 (enc/ins-add-imm 15 2 2)))
+           (s34 (sb-w s33 (enc/ins-ldr-x 17 19 12))) ; ctx->work
+           (s35 (sb-w s34 (enc/ins-subs-reg 17 17 15)))
+           (s36 (sb-bcond s35 (enc/cc-lt) 1))
+           ;; Check arena room: avail = cap - used >= payload_len + 16 (= new_total)
+           (s37 (sb-w s36 (enc/ins-cmp-reg 12 13)))
+           (s38 (sb-bcond s37 (enc/cc-lo) 1))
+           (s39 (sb-w s38 (enc/ins-sub-reg 15 12 13))) ; avail
+           (s40 (sb-w s39 (enc/ins-add-imm 12 14 16))) ; new_total = 8 + (payload_len + 8)
+           (s41 (sb-w s40 (enc/ins-cmp-reg 15 12)))
+           (s42 (sb-bcond s41 (enc/cc-lo) 1))
+           ;; Commit work & arena->used
+           (s43 (sb-w s42 (enc/ins-str-x 17 19 12)))
+           (s44 (sb-w s43 (enc/ins-add-reg 15 13 12)))
+           (s45 (sb-w s44 (enc/ins-str-x 15 10 2)))
+           ;; new_h = base + old_used (in x11)
+           (s46 (sb-w s45 (enc/ins-add-reg 11 11 13)))
+           (s47 (sb-w s46 (enc/ins-add-imm 14 14 8))) ; new_payload = payload_len + 8
+           (s48 (sb-w s47 (enc/ins-movz 13 3 0))) ; AM_TAG_VEC
+           (s49 (sb-w s48 (enc/ins-orr-lsl 13 13 16 8))) ; arena_id
+           (s50 (sb-w s49 (enc/ins-orr-lsl 13 13 14 32))) ; new_payload
+           (s51 (sb-w s50 (enc/ins-str-x 13 11 0))) ; AmObjHdr
+           ;; src_elems = x9 + 8, dst_elems = x11 + 8 (x12)
+           (s52 (sb-w s51 (enc/ins-add-imm 9 9 8)))
+           (s53 (sb-w s52 (enc/ins-add-imm 12 11 8)))
+           ;; 16-byte LDP/STP copy loop while count >= 2
+           (s54 (sb-lbl s53 2))
+           (s55 (sb-w s54 (enc/ins-cmp-imm 2 2)))
+           (s56 (sb-bcond s55 (enc/cc-lo) 3))
+           (s57 (sb-w s56 (enc/ins-ldp-post 13 14 9 2)))
+           (s58 (sb-w s57 (enc/ins-stp-post 13 14 12 2)))
+           (s59 (sb-w s58 (enc/ins-sub-imm 2 2 2)))
+           (s60 (sb-b s59 2))
+           ;; Optional odd element
+           (s61 (sb-lbl s60 3))
+           (s62 (sb-cbz s61 2 t 4))
+           (s63 (sb-w s62 (enc/ins-ldr-x-post8 13 9)))
+           (s64 (sb-w s63 (enc/ins-str-x-post8 13 12)))
+           ;; Append new elem (x0) at dst_elems[n]
+           (s65 (sb-lbl s64 4))
+           (s66 (sb-w s65 (enc/ins-str-x 0 12 0)))
+           (s67 (sb-w s66 (enc/ins-add-imm 0 11 3))) ; return new_h | AM_TAG_VEC
+           (s68 (sb-w s67 (enc/ins-ret 30)))
+           ;; Slow path: tail-call am_rt_vec_push(ctx=x19, vec=x1, elem=x0, err=x20)
+           (s69 (sb-lbl s68 1))
+           (s70 (sb-w s69 (enc/ins-mov 2 0)))
+           (s71 (sb-w s70 (enc/ins-mov 0 19)))
+           (s72 (sb-w s71 (enc/ins-mov 3 20)))
+           (s73 (sb-ext s72 "am_rt_vec_push" t)))
+      (sb-finish (STUB-VEC-PUSH) s73)))
 
   ;; -3: __a64_struct_get(x0=struct_val, x1=fidx) -> x0=field, w1=0 (ok) / !=0 (err)
   (def- build-struct-get () -> StubChunk
@@ -462,6 +560,7 @@
       ((= id (STUB-STR-FROM-INT)) (build-adapter id "am_rt_str_from_int" nil 2))
       ((= id (STUB-MK-EFFECT)) (build-adapter id "am_rt_mk_effect" (list (enc/ins-mov 2 0)) 3))
       ((= id (STUB-MK-STRUCT)) (build-adapter id "am_rt_mk_struct" nil 4))
+      ((= id (STUB-VEC-PUSH)) (build-vec-push))
       (t (build-adapter id "am_rt_vec_set" nil 4))))
 
   (def- emit-stubs-loop ((ids (list i64)) (used (map i64 i64))
@@ -480,5 +579,5 @@
             (STUB-CAR) (STUB-CDR) (STUB-VEC-LEN)
             (STUB-CSTR) (STUB-MK-VNODE) (STUB-STR-CAT) (STUB-TRAP)
             (STUB-VAL-EQ) (STUB-STR-EQ) (STUB-STR-FROM-INT) (STUB-MK-EFFECT)
-            (STUB-MK-STRUCT) (STUB-VEC-SET))
+            (STUB-MK-STRUCT) (STUB-VEC-SET) (STUB-VEC-PUSH))
       used nil)))
