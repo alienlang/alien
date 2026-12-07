@@ -17,7 +17,7 @@
 
 (def- mvc-cli-usage () -> str
   (cat "Usage: alien-mvc <command>\n"
-       "  new <app-name> [--template mvc|web-api] [--dir <parent>]\n"
+       "  new <app-name> [--template mvc|web-api] [--dir <parent>] [--prod]\n"
        "  gen scaffold <Model> field:type ... [--table-id N]\n"
        "  gen model <Model> field:type ... [--table-id N]\n"
        "  gen migration <name> [--version N]\n"
@@ -28,6 +28,7 @@
        "  dev --file <app.aln> [--port 8080]\n\n"
        "Names: lowercase app/field/migration names, uppercase-initial model names.\n"
        "--dir selects an existing parent for the new project (default: current directory).\n"
+       "--prod scaffolds a Wave 6.5 production app (unified TLS H1/H2, SIGTERM drain, /metrics, storage, mail, webhooks).\n"
        "Field types: str, i64, bool. Table IDs start at 10 (default 10).\n"
        "gen writes source to stdout; redirect it to a new .aln file.\n"
        "dev builds once and runs a read-only starter preview or an app's xa-cli-main with --port N.\n"
@@ -38,18 +39,22 @@
   (print-err (cat "alien-mvc: " text))
   1)
 
-(def- mvc-cli-parse ((xs args) (allowed args) (pos args) (opts options)) -> (res/Result CliInput str)
+(def- mvc-cli-parse ((xs args) (allowed args) (flags args) (pos args) (opts options)) -> (res/Result CliInput str)
   (cond
     ((null xs) (res/Ok (make-cliinput (reverse pos) opts)))
     ((s/starts-with (car xs) "-")
      (let ((key (car xs)) (rest (cdr xs)))
        (cond
+         ((not (null (member key flags)))
+          (if (has opts key)
+            (res/Err (cat "duplicate option: " key))
+            (mvc-cli-parse rest allowed flags pos (put opts key "t"))))
          ((null (member key allowed)) (res/Err (cat "unknown option: " key)))
          ((has opts key) (res/Err (cat "duplicate option: " key)))
          ((or (null rest) (equal (car rest) "") (s/starts-with (car rest) "-"))
           (res/Err (cat "missing value for " key)))
-         (t (mvc-cli-parse (cdr rest) allowed pos (put opts key (car rest)))))))
-    (t (mvc-cli-parse (cdr xs) allowed (cons (car xs) pos) opts))))
+         (t (mvc-cli-parse (cdr rest) allowed flags pos (put opts key (car rest)))))))
+    (t (mvc-cli-parse (cdr xs) allowed flags (cons (car xs) pos) opts))))
 
 (def- mvc-cli-digit ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
 (def- mvc-cli-lower ((b i64)) -> bool (and (fx>= b 97) (fx<= b 122)))
@@ -430,9 +435,181 @@
        "routes:\n\tALIEN_MVC_ALIEN=\"$(ALIEN)\" ALIEN_MVC_LIB_DIR=\"$(ALIEN_LIB_DIR)\" \"$(ALIEN_MVC)\" routes --file app.aln\n\n"
        "dev:\n\tALIEN_MVC_ALIEN=\"$(ALIEN)\" ALIEN_MVC_LIB_DIR=\"$(ALIEN_LIB_DIR)\" \"$(ALIEN_MVC)\" dev --file app.aln --port \"$(PORT)\"\n"))
 
+;; Emit the Wave 6.5 production scaffold header, routes, and TLS self-test client helpers.
+(def- mvc-cli-prod-app-head ((name str) (api bool)) -> str
+  (cat ";;; " name " -- Wave 6.5 production AlienMVC application\n"
+       ";;; Compile: alien --acr --strict-types -O2 --lib-dir lib --file app.aln --out-elf app\n"
+       ";;; Self-test: ./app -- --self-test\n"
+       ";;; Serve: ALIEN_MVC_SECRET=<32+ bytes> ALIEN_MVC_TLS_CERT=<der> ALIEN_MVC_TLS_KEY=<key> [ALIEN_MVC_PORT=8443] ./app\n"
+       "(import result :as res)\n"
+       "(import acr_net :as net)\n"
+       "(import acr_tls :as tls)\n"
+       "(import exp.mvc.app :as app)\n"
+       "(import exp.mvc.app_unified :as appu)\n"
+       "(import exp.mvc.controller :as c)\n"
+       "(import exp.mvc.core :as core)\n"
+       "(import exp.mvc.migrate :as mig)\n"
+       "(import exp.mvc.prod :as prod)\n"
+       "(import exp.mvc.router :as r)\n"
+       "(import exp.mvc.telemetry :as tel)\n"
+       "(import exp.mvc.telemetry_core :as tc)\n"
+       "(import exp.mvc.transport_core :as trc)\n"
+       "(import exp.mvc.types :as mt)\n"
+       (if api "" "(import exp.mvc.view :as v)\n")
+       "(import exp.web.proxy :as proxy)\n"
+       "(import exp.web.types :as w)\n"
+       "(import exp.web.unified :as unified)\n"
+       "(import exp.web.webhook :as wh)\n\n"
+       (if api "" (cat "(v/defview welcome-view ()\n  (:main (:h1 \"" name "\") (:p \"AlienMVC Wave 6.5 production stack ready.\")))\n\n"))
+       "(c/defcontroller Home ((svc app/MvcServices))\n"
+       "  (:action index ((ctx mt/MvcCtx)) -> mt/MvcResp (!io !actors !try !fs-ro !fs)\n"
+       (if api
+         "    (c/render-json 200 \"{\\\"status\\\":\\\"ok\\\"}\")))\n\n"
+         "    (c/render-page ctx (welcome-view))))\n\n")
+       "(r/defroutes app-routes ((svc app/MvcServices))\n"
+       "  (:effects !io !actors !try !fs-ro !fs)\n"
+       (if api
+         "  (:get \"/health\" (Home index) :as health :format :json))\n\n"
+         "  (:get \"/\" (Home index) :as home))\n\n")
+       ";; Read full TLS H1 response and close the latest TLSConnection cleanly.\n"
+       "(def- tls-get-loop ((conn tls/TLSConnection) (acc (list str)) (dl-ns i64)) -> str !io\n"
+       "  (let ((rem (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))\n"
+       "    (if (fx<= rem 0)\n"
+       "      (progn (tls/acr-tls-close conn) (if (null acc) \"\" (bytes-concat (reverse acc))))\n"
+       "      (let ((rd (tls/acr-tls-read conn rem)))\n"
+       "        (if (or (null rd) (null (cdr rd)) (not (stringp (cdr rd))) (equal (cdr rd) \"\"))\n"
+       "          (progn (if (not (null rd)) (tls/acr-tls-close (car rd)) nil)\n"
+       "                 (if (null acc) \"\" (bytes-concat (reverse acc))))\n"
+       "          (tls-get-loop (car rd) (cons (cdr rd) acc) dl-ns))))))\n\n"
+       ";; Send one pinned TLS 1.3 HTTP/1.1 GET request against loopback port.\n"
+       "(def- tls-get ((port i64) (pub str) (path str)) -> str (!io !fs-ro)\n"
+       "  (let ((c (tls/acr-tls-connect-opts \"127.0.0.1\" port \"localhost\" (map 'pin pub 'alpn \"http/1.1\"))))\n"
+       "    (if (null c) \"\"\n"
+       "      (let ((c1 (tls/acr-tls-write c (cat \"GET \" path \" HTTP/1.1\\r\\nHost: 127.0.0.1:\" (str port)\n"
+       "                                          \"\\r\\nConnection: close\\r\\n\\r\\n\"))))\n"
+       "        (if (null c1) (progn (tls/acr-tls-close c) \"\")\n"
+       "          (tls-get-loop c1 nil (fx+ (net/acr-monotonic-ns) 5000000000)))))))\n\n"))
+
+;; Emit the Wave 6.5 production scaffold config builder, fail-closed env loader, --self-test, and serve entrypoint.
+(def- mvc-cli-prod-app-main ((name str) (api bool)) -> str
+  (cat ";; Read a required TLS credential file safely, returning nil if missing or empty.\n"
+       "(def- read-req-file ((path str)) -> (? str) (!fs-ro !try)\n"
+       "  (if (equal path \"\") nil\n"
+       "    (let ((r (xa-try (lambda () -> str (read-file path)))))\n"
+       "      (if (and (vecp r) (eq (at r 0) 'ok) (stringp (at r 1)) (fx> (len (at r 1)) 0)) (at r 1) nil))))\n\n"
+       ";; Parse ALIEN_MVC_PORT (default 8443; must be 1..65535 in serve mode).\n"
+       "(def- parse-serve-port ((s str)) -> (? i64)\n"
+       "  (if (equal s \"\") 8443\n"
+       "    (let ((p (w/parse-nonneg-i64-strict s)))\n"
+       "      (if (and (not (null p)) (fx>= p 1) (fx<= p 65535)) p nil))))\n\n"
+       ";; Build a Wave 6.5 declarative MvcProdCfg with unified TLS, OS signals, /metrics, storage, mail, and webhooks.\n"
+       "(def- build-prod-cfg ((host str) (port i64) (origin str) (allow-eph bool)\n"
+       "                      (cert str) (priv str) (secret str)) -> prod/MvcProdCfg\n"
+       "  (let* ((app-cfg (app/make-mvcappcfg port origin \"\" (mig/DurableMemory) secret nil \"" name "-v1\"\n"
+       "                    nil 1 1 nil nil nil nil nil (proxy/trusted-proxy-empty-cfg) nil nil nil))\n"
+       "         (ucfg (unified/unified-mvc-tls-cfg host port cert priv))\n"
+       "         (mopts (if allow-eph (unified/make-unifiedmvcopts nil t nil t) (unified/unified-mvc-default-opts)))\n"
+       "         (tcfg (appu/mvc-transport-unified ucfg mopts 3000 (trc/ShutdownNone)))\n"
+       "         (tel (tc/telemetry-default-cfg \"" name "\" (tc/MetricsAuthLoopbackOnly)))\n"
+       "         (p0 (prod/mvc-prod-default-cfg app-cfg tcfg tel (prod/mvc-prod-route-docs (app-routes-table)) (proxy/trusted-proxy-empty-cfg)))\n"
+       "         (p1 (prod/mvcprodcfg-with-storage p0 (prod/ProdStorageMemory 4194304)))\n"
+       "         (p2 (prod/mvcprodcfg-with-mail p1 (prod/ProdMailPreview 32))))\n"
+       "    (prod/mvcprodcfg-with-webhook-circuit p2 (wh/webhook-default-circuit-cfg))))\n\n"
+       ";; Run isolated --self-test with ephemeral port 0, self-signed cert, and random ephemeral secret.\n"
+       "(def- run-self-test ((routes r/MvcRoutes)) -> i64 (!io !actors !try !fs-ro !fs)\n"
+       "  (let* ((kp (tls/acr-tls-self-signed-cert))\n"
+       "         (cert (car kp)) (priv (cdr kp)) (pub (or (tls/acr-tls-cert-pubkey cert) \"\"))\n"
+       "         (cfg (build-prod-cfg \"127.0.0.1\" 0 \"\" t cert priv (sys-random-bytes 32))))\n"
+       "    (match (prod/mvc-serve-prod cfg routes app-routes-dispatch app/mvc-no-jobs)\n"
+       "      ((res/Err e) (print-err e) 1)\n"
+       "      ((res/Ok h)\n"
+       "       (let* ((port (prod/mvc-prod-port h))\n"
+       "              (home (tls-get port pub " (if api "\"/health\"" "\"/\"") "))\n"
+       "              (th (prod/mvc-prod-telemetry h))\n"
+       "              (_fl (if (null th) nil (tel/telemetry-flush-barrier! th 2000)))\n"
+       "              (metrics (tls-get port pub \"/metrics\"))\n"
+       "              (has-batteries (and (not (null (prod/mvc-prod-storage h)))\n"
+       "                                  (not (null (prod/mvc-prod-mail-transport h)))\n"
+       "                                  (not (null (prod/mvc-prod-webhooks h)))))\n"
+       "              (out (prod/mvc-prod-drain-stop h 3000))\n"
+       "              (ok (and (fx>= (string-find home \"200 OK\" 0) 0)\n"
+       "                       (fx>= (string-find metrics \"200 OK\" 0) 0)\n"
+       "                       (fx>= (string-find metrics \"http_requests_total\" 0) 0)\n"
+       "                       has-batteries\n"
+       "                       (match out ((trc/ShutdownGraceful) t) (_ nil)))))\n"
+       "         (if ok (progn (print \"" name " prod self-test: PASS\") 0)\n"
+       "           (progn (print-err \"" name " prod self-test: FAIL\") 1)))))))\n\n"
+       ";; Serve in production mode: requires ALIEN_MVC_SECRET (>= 32 bytes), ALIEN_MVC_TLS_CERT, and ALIEN_MVC_TLS_KEY.\n"
+       "(def- run-serve ((routes r/MvcRoutes)) -> i64 (!io !actors !try !fs-ro !fs)\n"
+       "  (let* ((secret (app/mvc-app-secret-env \"ALIEN_MVC_SECRET\"))\n"
+       "         (cert-p (app/mvc-app-secret-env \"ALIEN_MVC_TLS_CERT\"))\n"
+       "         (key-p (app/mvc-app-secret-env \"ALIEN_MVC_TLS_KEY\"))\n"
+       "         (port (parse-serve-port (app/mvc-app-secret-env \"ALIEN_MVC_PORT\")))\n"
+       "         (host-e (app/mvc-app-secret-env \"ALIEN_MVC_HOST\"))\n"
+       "         (host (if (equal host-e \"\") \"127.0.0.1\" host-e))\n"
+       "         (orig-e (app/mvc-app-secret-env \"ALIEN_MVC_ORIGIN\")))\n"
+       "    (cond\n"
+       "      ((fx< (len secret) 32)\n"
+       "       (print-err \"error: ALIEN_MVC_SECRET must be set to at least 32 bytes in serve mode\") 1)\n"
+       "      ((or (equal cert-p \"\") (equal key-p \"\"))\n"
+       "       (print-err \"error: ALIEN_MVC_TLS_CERT and ALIEN_MVC_TLS_KEY must be set in serve mode\") 1)\n"
+       "      ((null port)\n"
+       "       (print-err \"error: ALIEN_MVC_PORT must be an integer in 1..65535\") 1)\n"
+       "      (t\n"
+       "       (let ((cert (read-req-file cert-p)) (priv (read-req-file key-p)))\n"
+       "         (if (or (null cert) (null priv))\n"
+       "           (progn (print-err \"error: failed to read ALIEN_MVC_TLS_CERT or ALIEN_MVC_TLS_KEY\") 1)\n"
+       "           (let* ((origin (if (not (equal orig-e \"\")) orig-e\n"
+       "                            (cat \"https://\" host (if (fx= port 443) \"\" (cat \":\" (str port))))))\n"
+       "                  (cfg (build-prod-cfg host port origin nil cert priv secret)))\n"
+       "             (match (prod/mvc-serve-prod cfg routes app-routes-dispatch app/mvc-no-jobs)\n"
+       "               ((res/Err e) (print-err e) 1)\n"
+       "               ((res/Ok h)\n"
+       "                (print (cat \"Listening on \" (prod/mvc-prod-origin h) \" (send SIGTERM/SIGINT to drain)\"))\n"
+       "                (match (prod/mvc-prod-await-stop h 0)\n"
+       "                  ((trc/ShutdownGraceful) 0)\n"
+       "                  (_ 1)))))))))))\n\n"
+       ";; Boot the production stack: --self-test exercises ephemeral TLS/metrics/drain; default serves fail-closed.\n"
+       "(def xa-cli-main () -> i64 (!io !actors !try !fs-ro !fs)\n"
+       "  (let* ((raw (cdr (sys-argv))) (args (if (and (not (null raw)) (equal (car raw) \"--\")) (cdr raw) raw)))\n"
+       "    (match (app-routes)\n"
+       "      ((res/Err e) (print-err (w/web-err-msg e)) 1)\n"
+       "      ((res/Ok routes)\n"
+       "       (if (equal args (list \"--self-test\")) (run-self-test routes) (run-serve routes))))))\n"))
+
+;; Emit the Wave 6.5 production scaffold pre-wired with unified TLS, OS signal drain, /metrics, storage, mail, and webhooks.
+(def- mvc-cli-prod-app ((name str) (api bool)) -> str
+  (cat (mvc-cli-prod-app-head name api) (mvc-cli-prod-app-main name api)))
+
+;; Emit a standalone pure route/config test for the --prod scaffold.
+(def- mvc-cli-prod-test ((name str) (api bool)) -> str
+  (cat ";;; Pure route and telemetry config check for " name " (--prod).\n"
+       "(import result :as res)\n"
+       "(import exp.mvc.telemetry_core :as tc)\n"
+       "(import exp.mvc.transport_core :as trc)\n"
+       "(def main () -> i64\n"
+       "  (let ((cfg (tc/telemetry-default-cfg \"" name "\" (tc/MetricsAuthLoopbackOnly))))\n"
+       "    (match (tc/telemetry-cfg-validate cfg t nil t t)\n"
+       "      ((res/Ok _)\n"
+       "       (if (and (trc/mvc-peer-is-loopback-p \"127.0.0.1:54321\")\n"
+       "                (not (trc/mvc-peer-is-loopback-p \"198.51.100.1:443\"))) 42 (error \"peer check failed\")))\n"
+       "      ((res/Err e) (error e)))))\n"))
+
+;; Emit a Makefile for --prod scaffolds using --acr --strict-types -O2 and --self-test.
+(def- mvc-cli-prod-makefile ((tool Toolchain) (self-path str)) -> str
+  (cat "ALIEN ?= " (mvc-cli-make-default (toolchain-alien tool) "alien") "\n"
+       "ALIEN_MVC ?= " (mvc-cli-make-default self-path "alien-mvc") "\n"
+       "ALIEN_LIB_DIR ?= " (mvc-cli-make-default (toolchain-lib tool) "lib") "\n\n"
+       ".PHONY: all build test routes\nall: test\n\n"
+       "build:\n\t\"$(ALIEN)\" --lib-dir \"$(ALIEN_LIB_DIR)\" --acr --strict-types -O2 --file app.aln --out-elf app\n\n"
+       "test: build\n\t./app -- --self-test\n"
+       "\t\"$(ALIEN)\" --lib-dir \"$(ALIEN_LIB_DIR)\" --caps none --strict-types -O2 --file tests/app_test.aln --run main\n\n"
+       "routes:\n\tALIEN_MVC_ALIEN=\"$(ALIEN)\" ALIEN_MVC_LIB_DIR=\"$(ALIEN_LIB_DIR)\" \"$(ALIEN_MVC)\" routes --file app.aln\n"))
+
 (def- mvc-cli-new ((in CliInput)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((xs (cliinput-positionals in)) (name (if (null xs) "" (car xs)))
          (opts (cliinput-opts in)) (template (get-or opts "--template" "mvc"))
+         (prod (has opts "--prod"))
          (parent (get-or opts "--dir" ".")) (dir (sh/path-join parent name)))
     (cond
       ((or (not (fx= (len xs) 1)) (not (mvc-cli-name-p name "app")))
@@ -441,14 +618,20 @@
       ((not (sh/dir-p parent)) (mvc-cli-error (cat "project parent is not a directory: " parent)))
       ((or (not (null (sys-lstat dir))) (not (sys-mkdir dir))) (mvc-cli-error (cat "cannot create new project: " dir)))
       (t (let* ((test-dir (sh/path-join dir "tests")) (api (equal template "web-api"))
-                (src (mvc-cli-starter name api)) (tool (mvc-cli-toolchain))
+                (tool (mvc-cli-toolchain))
                 (self-path (mvc-cli-local-tool (mvc-cli-bin-dir) "alien-mvc")))
            (if (not (sys-mkdir test-dir)) (mvc-cli-error (cat "cannot create " test-dir))
              (progn
-               (write-file (sh/path-join dir "app.aln") (cat src (mvc-cli-starter-check name api nil)))
-               (write-file (sh/path-join test-dir "app_test.aln")
-                 (cat ";;; Standalone starter integration fixture.\n" src (mvc-cli-starter-check name api t)))
-               (write-file (sh/path-join dir "Makefile") (mvc-cli-project-makefile tool self-path))
+               (if prod
+                 (progn
+                   (write-file (sh/path-join dir "app.aln") (mvc-cli-prod-app name api))
+                   (write-file (sh/path-join test-dir "app_test.aln") (mvc-cli-prod-test name api))
+                   (write-file (sh/path-join dir "Makefile") (mvc-cli-prod-makefile tool self-path)))
+                 (let ((src (mvc-cli-starter name api)))
+                   (write-file (sh/path-join dir "app.aln") (cat src (mvc-cli-starter-check name api nil)))
+                   (write-file (sh/path-join test-dir "app_test.aln")
+                     (cat ";;; Standalone starter integration fixture.\n" src (mvc-cli-starter-check name api t)))
+                   (write-file (sh/path-join dir "Makefile") (mvc-cli-project-makefile tool self-path))))
                (print (cat "Created " dir)) 0)))))))
 
 ;; Native builtin spellings admitted by the CLI grammar, from xa_comp_mac and xa_comp_word.
@@ -812,8 +995,8 @@
            ((res/Err e) (mvc-cli-error (cat "cannot parse " file ": " e)))
            ((res/Ok xs) (mvc-cli-app-action (mvc-cli-toolchain) command path src xs (str port)))))))))
 
-(def- mvc-cli-accept ((command str) (kind str) (xs args) (allowed args)) -> i64 (!io !fs !fs-ro !exec !try)
-  (match (mvc-cli-parse xs allowed nil (map))
+(def- mvc-cli-accept ((command str) (kind str) (xs args) (allowed args) (flags args)) -> i64 (!io !fs !fs-ro !exec !try)
+  (match (mvc-cli-parse xs allowed flags nil (map))
     ((res/Err e) (mvc-cli-error e))
     ((res/Ok in)
      (cond ((equal command "new") (mvc-cli-new in))
@@ -823,16 +1006,16 @@
 (def- mvc-cli-dispatch ((xs args)) -> i64 (!io !fs !fs-ro !exec !try)
   (let ((command (car xs)) (rest (cdr xs)))
     (cond
-      ((equal command "new") (mvc-cli-accept command "" rest (list "--template" "--dir")))
+      ((equal command "new") (mvc-cli-accept command "" rest (list "--template" "--dir") (list "--prod")))
       ((equal command "gen")
        (let ((kind (if (null rest) "" (car rest))))
-         (cond ((equal kind "migration") (mvc-cli-accept command kind (cdr rest) (list "--version")))
+         (cond ((equal kind "migration") (mvc-cli-accept command kind (cdr rest) (list "--version") nil))
                ((or (equal kind "touch-schema") (equal kind "model") (equal kind "scaffold"))
-                (mvc-cli-accept command kind (cdr rest) (list "--table-id")))
+                (mvc-cli-accept command kind (cdr rest) (list "--table-id") nil))
                (t (mvc-cli-error "expected gen scaffold|model|migration|touch-schema (see --help)")))))
-      ((equal command "dev") (mvc-cli-accept command "" rest (list "--file" "--port")))
+      ((equal command "dev") (mvc-cli-accept command "" rest (list "--file" "--port") nil))
       ((or (equal command "routes") (equal command "db:status") (equal command "db:migrate"))
-       (mvc-cli-accept command "" rest (list "--file")))
+       (mvc-cli-accept command "" rest (list "--file") nil))
       (t (mvc-cli-error (cat "unknown command: " command " (see --help)"))))))
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
