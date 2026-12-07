@@ -199,7 +199,8 @@
     (chk (not (xext/x509-match-hostname (cat "a.example.com" (bytes-byte 0) ".evil.com") "a.example.com"))
       "rfc6125: reject NUL in pattern")
     (chk (not (xext/x509-match-hostname "a.example.com" (cat "a.example.com" (bytes-byte 0))))
-      "rfc6125: reject NUL in host")))
+      "rfc6125: reject NUL in host")
+    (chk (not (xext/x509-match-hostname "*.1.1.1" "1.1.1.1")) "rfc6125: reject wildcard IP literal")))
 
 ;; Helper to build an Ed25519 X509PrivateKey from a 32-byte seed.
 (def- mk-ed-key ((seed str)) -> x509/X509PrivateKey
