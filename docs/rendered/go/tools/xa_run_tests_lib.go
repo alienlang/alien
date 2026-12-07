@@ -588,6 +588,7 @@ func xrtFmtCheckTestFilesB() []any {
 		"tests/econ_causal_review_test.aln",
 		"tests/stats_test.aln",
 		"tests/stats_numeric_review_test.aln",
+		"tests/t22_lib_porting_test.aln",
 		"tests/ntheory_test.aln",
 		"tests/ntheory_edge_test.aln",
 		"tests/sig_stats_test.aln",
