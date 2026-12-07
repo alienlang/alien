@@ -5,9 +5,9 @@
 ;;; per-CPU GS_BASE, LAPIC-timer preemption of a never-yielding domain, TLB shootdown IPIs on capability
 ;;; revocation with a clean fault on the next access, pinned 4-vCPU SMP fault/stop race stress, the virtio-net
 ;;; wire suite (ARP, UDP echo with checksum faults, HTTP/1.0 and HTTP/1.1, framed RPC, capability revocation
-;;; and re-grant) in both device modes with identical reply digests, direct leaf net_poll budget<=0 and strict
-;;; CRLF HTTP/1.0/1.1 parity, scripted COM1 >511-char line flushing, an Alien-S bounds trap in Ring 0, and
-;;; alien-ir-verify --strict-unpriv over the leaf MIR.
+;;; and re-grant) in both device modes with identical reply digests, direct leaf net_poll budget<=0, strict
+;;; CRLF HTTP/1.0/1.1 and malformed RPC op==1 parity, scripted COM1 >511-char line flushing, an Alien-S
+;;; bounds trap in Ring 0, and alien-ir-verify --strict-unpriv over all 45 AArch64 and 45 x86-64 leaf MIRs.
 
 (import exp.sh :as sh)
 (import exp.str :as s)
@@ -129,86 +129,25 @@
                    (fx< (string-find out "out-of-bounds access returned" 0) 0))
             "Alien-S Ring-0 bounds trap" (line-with out "kernel panic"))))
 
-;; Name of the leaf the verifier rejected, from "[...] xfn:NAME@IDX: message", or "".
-(def- rejected ((msg str)) -> str
-  (let ((i (string-find msg "] xfn:" 0)))
-    (if (fx< i 0) ""
-      (let ((e (string-find msg "@" i)))
-        (if (fx< e 0) "" (sub msg (fx+ i 2) e))))))
-
-;; Replaces the body of dump entry `name` by a bare `ret`, keeping its label for callers.
-(def- stub-entry ((fns list) (name str)) -> list
-  (cond
-    ((null fns) nil)
-    ((equal (car (car fns)) name) (cons (list name 0 0 t (list (list 0 name) (list 21)) nil) (cdr fns)))
-    (t (cons (car fns) (stub-entry (cdr fns) name)))))
-
 ;; Values of `key=` in each line.
 (def- fields ((lines (list str)) (key str)) -> (list str)
   (if (null lines) nil (cons (field (car lines) key) (fields (cdr lines) key))))
 
-;; First elements of a list of pairs.
-(def- firsts ((ps list)) -> (list str)
-  (if (null ps) nil (cons (car (car ps)) (firsts (cdr ps)))))
-
-;; Verifies an x86-64 leaf dump one rejection at a time (stubbing each pinned rejected leaf so its callers still
-;; resolve); returns (rejections . leaf-count).
-(def- x64-rejections ((verifier str) (work str) (fns list) (acc list)) -> pair (!fs-ro !fs !exec)
-  (let* ((path (cat work "/iter.x64.airdump"))
-         (_ (write-file path (str (list 'xa-air-mir-dump "alien-s-x64-smp-net" nil nil fns))))
-         (r (sh/exec-cmd (list verifier "--strict-unpriv" "--air-file" path) ""))
-         (msg (cat (at r 1) (at r 2)))
-         (name (rejected msg)))
-    (cond
-      ((fx= (at r 0) 0) (cons (reverse acc) (length fns)))
-      ((fx= (len name) 0) (cons (reverse (cons (cons "?" msg) acc)) (length fns)))
-      ;; Fail fast: the first rejection outside the pinned list ends the scan.
-      ((not (known-limit-p name msg (known-limits))) (cons (reverse (cons (cons name msg) acc)) (length fns)))
-      (t (x64-rejections verifier work (stub-entry fns name) (cons (cons name msg) acc))))))
-
-;; The only accepted x86-64 rejections: each named leaf with its exact verifier diagnostic (frameless rbx
-;; save). Any other leaf or message fails.
-(def- known-limits () -> (list (pair str str))
-  (list (cons "xfn:vnet_init" "R3/R4 violation: write to unsaved callee-saved reg rbx")
-        (cons "xfn:sched_fault" "R3/R4 violation: write to unsaved callee-saved reg rbx")
-        (cons "xfn:tlb_wait" "R3/R4 violation: write to unsaved callee-saved reg rbx")))
-
-;; True when (leaf . message) is one of known-limits: the message names that leaf with its exact diagnostic.
-(def- known-limit-p ((leaf str) (msg str) (ks (list (pair str str)))) -> bool
-  (cond
-    ((null ks) nil)
-    ((and (equal leaf (car (car ks))) (fx>= (string-find msg (cat "] " leaf "@") 0) 0)
-          (s/ends-with (s/trim msg) (cdr (car ks))))
-     t)
-    (t (known-limit-p leaf msg (cdr ks)))))
-
-;; Rejections that are not one of the pinned x86-64 verifier modeling limits.
-(def- unknown-limits ((rej list)) -> list
-  (cond
-    ((null rej) nil)
-    ((known-limit-p (car (car rej)) (cdr (car rej)) (known-limits)) (unknown-limits (cdr rej)))
-    (t (cons (car rej) (unknown-limits (cdr rej))))))
-
-;; alien-ir-verify --strict-unpriv: the AArch64 MIR of every leaf passes, and every x86-64 leaf passes
-;; except for the documented frameless-save and IPRA modeling limits of the x86-64 MIR verifier.
-(def- check-verify ((work str)) -> (list sym) (!fs-ro !fs !exec !io)
+;; alien-ir-verify --strict-unpriv: every AArch64 and every x86-64 emitted leaf MIR passes with zero rejections.
+(def- check-verify ((work str)) -> (list sym) (!fs-ro !exec !io)
   (let ((verifier "build/alien-ir-verify"))
     (if (not (sh/exec-p verifier))
       (list (report nil "alien-ir-verify --strict-unpriv" "build/alien-ir-verify not found (build it with make)"))
-      (let* ((a (sh/exec-cmd (list verifier "--strict-unpriv" "--air-file" (cat work "/smp-net-leaves.a64.airdump")) ""))
-             (x (car (parse-lisp (read-file (cat work "/smp-net-leaves.x64.airdump")))))
-             (res (x64-rejections verifier work (nth 4 x) nil))
-             (rej (car res))
-             (bad (unknown-limits rej)))
+      (let* ((a-path (cat work "/smp-net-leaves.a64.airdump"))
+             (x-path (cat work "/smp-net-leaves.x64.airdump"))
+             (a (sh/exec-cmd (list verifier "--strict-unpriv" "--air-file" a-path) ""))
+             (x (sh/exec-cmd (list verifier "--strict-unpriv" "--air-file" x-path) ""))
+             (n-x64 (length (nth 4 (car (parse-lisp (read-file x-path)))))))
         (list
           (report (fx= (at a 0) 0) "AArch64 MIR --strict-unpriv (all leaves)" (s/trim (at a 1)))
-          (report (and (null bad) (fx<= (length rej) (length (known-limits))) (fx>= (fx- (cdr res) (length rej)) 42))
-                  (cat "x86-64 emitted MIR --strict-unpriv: " (str (fx- (cdr res) (length rej))) "/" (str (cdr res))
-                       " leaves")
-                  (if (null bad)
-                    (cat (str (length rej)) " rejected, each a pinned frameless-rbx-save limit: "
-                         (s/join-nonempty (firsts rej) ","))
-                    (cat "unexpected rejection: " (cdr (car bad))))))))))
+          (report (and (fx= (at x 0) 0) (fx>= n-x64 45))
+                  (cat "x86-64 emitted MIR --strict-unpriv: " (str n-x64) "/" (str n-x64) " leaves")
+                  (if (fx= (at x 0) 0) (s/trim (at x 1)) (s/trim (cat (at x 1) (at x 2))))))))))
 
 ;; Read an unsigned 16-bit little-endian integer from buf at off.
 (def- u16-le ((buf str) (off i64)) -> i64
@@ -403,7 +342,7 @@
             (if ok (cat "line_len=" (str (len smp)))
               (cat "rc=" (str (at r 0)) " line_len=" (str (len smp)) " " (at r 2))))))
 
-;; Inline C probe checking net_poll budget<=0 and strict CRLF HTTP/1.[01] parsing on both Alien-S and C leaves.
+;; Inline C probe checking net_poll budget<=0, strict CRLF HTTP/1.[01], and malformed RPC op==1 parity (Alien-S + C).
 (def- leaf-regress-c () -> str
   (cat
     "#include <fcntl.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n"
@@ -470,6 +409,19 @@
     "    uint32_t dl=g32(n,NET_TXD+8);\n"
     "    if(dl<54+12 || memcmp(n+NET_TXB+54,\"HTTP/1.0 200\",12)!=0) return 40+k;\n"
     "  }\n"
+    "  uint8_t rpc_ok[28]={'A','R','P','C',0,1,0,0,0,0,0,7,0,0,0,0,0,0,0,10,0,0,0,0,0,0,0,32};\n"
+    "  uint8_t rpc_badm[28]; memcpy(rpc_badm,rpc_ok,28); rpc_badm[0]='X';\n"
+    "  const struct {const uint8_t *p; size_t len;} rbad[4]={{rpc_badm,28},{rpc_ok,27},{rpc_ok,6},{rpc_ok,0}};\n"
+    "  for(int k=0;k<4;++k){\n"
+    "    init_n(n,m); u=0;\n"
+    "    l=w_udp_frame(f,40000,9000,rbad[k].p,rbad[k].len,0); push_f(n,&u,f,l);\n"
+    "    if(fn(m,512,n,NET_LEN,32)!=1) return 50+k;\n"
+    "    if(g64(n,C_RPC)!=1 || g64(n,C_DOTHER)!=1 || g64(n,C_TX)!=0 || g64(n,H_TXAV)!=0) return 60+k;\n"
+    "  }\n"
+    "  init_n(n,m); u=0; l=w_udp_frame(f,40000,9000,rpc_ok,28,0); push_f(n,&u,f,l);\n"
+    "  if(fn(m,512,n,NET_LEN,32)!=1 || g64(n,C_RPC)!=1 || g64(n,C_DOTHER)!=0 || g64(n,C_TX)!=1) return 70;\n"
+    "  uint8_t want[28]={'A','R','P','C',0x80,1,0,0,0,0,0,7,0,0,0,0,0,0,0,42,0,0,0,0,0,0,0,0};\n"
+    "  if(g32(n,NET_TXD+8)!=54+28 || memcmp(n+NET_TXB+54,want,28)!=0) return 71;\n"
     "  free(n); free(m); return 0;\n"
     "}\n"
     "int main(int argc, char **argv){\n"
@@ -489,11 +441,11 @@
     "  return 0;\n"
     "}\n"))
 
-;; Direct leaf regression probe for net_poll budget<=0 and strict CRLF HTTP/1.[01] checks on Alien-S and C twins.
+;; Direct leaf regression probe for net_poll budget<=0, strict CRLF HTTP/1.[01], and malformed RPC op==1 parity.
 (def- check-leaf-regress ((work str)) -> sym (!fs-ro !fs !exec !io)
   (let ((cc-bin (sh/which "cc")))
     (if (null cc-bin)
-      (skip "leaf net_poll budget<=0 & strict CRLF HTTP/1.[01] parity (Alien-S + C)" "cc not found")
+      (skip "leaf net_poll budget<=0, strict CRLF HTTP/1.[01] & malformed RPC op==1 parity (Alien-S + C)" "cc not found")
       (let* ((src (cat work "/leaf_regress.c"))
              (bin (cat work "/leaf_regress"))
              (_ (write-file src (leaf-regress-c)))
@@ -505,7 +457,8 @@
                     (sh/exec-timeout 30 nil
                       (list bin (cat work "/smp-net-leaves.elf") (cat work "/smp-net-leaves.S")) nil)
                     cc)))
-        (report (fx= (at run 0) 0) "leaf net_poll budget<=0 & strict CRLF HTTP/1.[01] parity (Alien-S + C)"
+        (report (fx= (at run 0) 0)
+                "leaf net_poll budget<=0, strict CRLF HTTP/1.[01] & malformed RPC op==1 parity (Alien-S + C)"
                 (if (fx= (at run 0) 0) "ok" (cat (at run 1) (at run 2))))))))
 
 ;; Boot, scheduler, isolation, shootdown and SMP stress checks of one guest build.

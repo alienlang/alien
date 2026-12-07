@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 54 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 55 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2460,4 +2460,165 @@ def xa_be_x64_mmio_selftest():
         return True
     else:
         raise RuntimeError("x64 selftest: MMIO volatile load/store and op 186 fence regression")
+
+# Verify exact CFG-sound CRF `cs -> r11` demotion across positive (loop, disjoint r11, dead-before-call)
+# and negative (live-across-call, live-on-entry, r11 overlap, dead-write clobber, same-ins, mov-ripr) shapes.
+def xa_be_x64_crf_demote_selftest():
+    kept = [cons(-16, 3)]
+    p_loop = [
+        [0, "f1"],
+        [18, 5],
+        [1, 5, 4],
+        [20, 0],
+        [12, 4, 8],
+        [3, 5, -16, 3],
+        [1, 3, 7],
+        [0, 1],
+        [23, 0, 3],
+        [12, 6, 1],
+        [28, 6, 6],
+        [5, "g", 1],
+        [14, 11, 7, 8],
+        [2, 0, 11, 0],
+        [2, 3, 5, -16],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ]
+    p_call = [
+        [0, "f2"],
+        [18, 5],
+        [1, 5, 4],
+        [20, 0],
+        [12, 4, 8],
+        [3, 5, -16, 3],
+        [148, 3, 7, 6, 0, 0],
+        [3, 3, 8, 0],
+        [9, "xfn_cal"],
+        [2, 3, 5, -16],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ]
+    n_call = [
+        [0, "f3"],
+        [18, 5],
+        [1, 5, 4],
+        [20, 0],
+        [12, 4, 8],
+        [3, 5, -16, 3],
+        [1, 3, 7],
+        [9, "xfn_cal"],
+        [23, 0, 3],
+        [2, 3, 5, -16],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ]
+    n_ent = [
+        [0, "f4"],
+        [18, 5],
+        [1, 5, 4],
+        [20, 0],
+        [12, 4, 8],
+        [3, 5, -16, 3],
+        [23, 0, 3],
+        [2, 3, 5, -16],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ]
+    n_ovl = [
+        [0, "f5"],
+        [18, 5],
+        [1, 5, 4],
+        [20, 0],
+        [12, 4, 8],
+        [3, 5, -16, 3],
+        [1, 3, 7],
+        [1, 11, 6],
+        [23, 0, 3],
+        [23, 0, 11],
+        [2, 3, 5, -16],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ]
+    n_dwcs = [
+        [0, "f6"],
+        [18, 5],
+        [1, 5, 4],
+        [20, 0],
+        [12, 4, 8],
+        [3, 5, -16, 3],
+        [1, 11, 6],
+        [4, 3, 9],
+        [1, 0, 11],
+        [2, 3, 5, -16],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ]
+    n_dw11 = [
+        [0, "f7"],
+        [18, 5],
+        [1, 5, 4],
+        [20, 0],
+        [12, 4, 8],
+        [3, 5, -16, 3],
+        [1, 3, 7],
+        [4, 11, 9],
+        [1, 0, 3],
+        [2, 3, 5, -16],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ]
+    n_both = [
+        [0, "f8"],
+        [18, 5],
+        [1, 5, 4],
+        [20, 0],
+        [12, 4, 8],
+        [3, 5, -16, 3],
+        [1, 11, 7],
+        [1, 3, 11],
+        [1, 0, 3],
+        [2, 3, 5, -16],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ]
+    n_ripr = [
+        [0, "f9"],
+        [18, 5],
+        [1, 5, 4],
+        [20, 0],
+        [12, 4, 8],
+        [3, 5, -16, 3],
+        [1, 3, 7],
+        [17, "xg", 3],
+        [2, 3, 5, -16],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ]
+    r1 = xa_be_x64_crf_demote_loop(p_loop, kept, {}, None)
+    r2 = xa_be_x64_crf_demote_loop(p_call, kept, {}, None)
+    if ((tail(r1) is None) and
+        al_equal(nth(6, head(r1)), [1, 11, 7]) and
+        al_equal(nth(8, head(r1)), [23, 0, 11]) and
+        (tail(r2) is None) and
+        al_equal(nth(6, head(r2)), [148, 11, 7, 6, 0, 0]) and
+        al_equal(nth(7, head(r2)), [3, 11, 8, 0]) and
+        al_equal(tail(xa_be_x64_crf_demote_loop(n_call, kept, {}, None)), kept) and
+        al_equal(tail(xa_be_x64_crf_demote_loop(n_ent, kept, {}, None)), kept) and
+        al_equal(tail(xa_be_x64_crf_demote_loop(n_ovl, kept, {}, None)), kept) and
+        al_equal(tail(xa_be_x64_crf_demote_loop(n_dwcs, kept, {}, None)), kept) and
+        al_equal(tail(xa_be_x64_crf_demote_loop(n_dw11, kept, {}, None)), kept) and
+        al_equal(tail(xa_be_x64_crf_demote_loop(n_both, kept, {}, None)), kept) and
+        al_equal(tail(xa_be_x64_crf_demote_loop(n_ripr, kept, {}, None)), kept)):
+        return True
+    else:
+        raise RuntimeError("x64 selftest: CRF cs->r11 demotion regression")
 
