@@ -1065,7 +1065,8 @@
       5 0)))
 
 ;; Emit a padded Poly1305 pass over `rsi` bytes at `rcx` (16-byte blocks, then a zero-padded final block built at
-;; `[rsp + 896]`); label prefix `p` (advances rcx, clobbers rsi, rdi, rax, rdx, r8..r10).
+;; `[rsp + 896]` through the up-counting index rdi < rsi, so every stack store has a provable 16-byte bound);
+;; label prefix `p` (advances rcx, clobbers rsi, rdi, rax, rdx, r8..r10).
 (def- xa-aead-poly-buf (acc p)
   (let* ((a0 (xa-asm acc
                (label (cat p "_16"))
@@ -1080,15 +1081,17 @@
                (jcc "e" (cat p "_done"))
                (xor-rr 0 0)))
          (a2 (xa-asm (xa-aead-stq (xa-aead-stq a1 4 896 0) 4 904 0)
-               (mov-rr 7 4)
-               (add-ri 7 896)
+               (xor-rr 7 7)
                (label (cat p "_cp"))
                (movzx-rm8 0 1 0)
-               (mov-mr8 7 0 0)
+               (mov-rr 8 4)
+               (add-ri 8 896)
+               (add-rr 8 7)
+               (mov-mr8 8 0 0)
                (add-ri 1 1)
                (add-ri 7 1)
-               (sub-ri 6 1)
-               (jcc "ne" (cat p "_cp")))))
+               (cmp-rr 7 6)
+               (jcc "b" (cat p "_cp")))))
     (xa-asm (xa-aead-poly-blk a2 4 896 nil) (label (cat p "_done")))))
 
 ;; Emit `ymm_b <<<= n` within 32-bit lanes: one AVX-512VL vprold when `v512`, else shifts through `tmp`.
