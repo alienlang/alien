@@ -2936,6 +2936,8 @@ xrt_fmt_check_bench_files() ->
         "bench/nbody/run.aln",
         "bench/md_thermo/alien_arm.aln",
         "bench/md_thermo/run.aln",
+        "bench/chem_kinetics/alien_arm.aln",
+        "bench/chem_kinetics/run.aln",
         "bench/cheb/alien_arm.aln",
         "bench/cheb/run.aln",
         "bench/ann/alien_arm.aln",
@@ -3281,6 +3283,9 @@ xrt_fmt_check_test_files() ->
         "tests/exp_md_thermo_test.aln",
         "tests/exp_md_thermo_edge_test.aln",
         "tests/exp_md_thermo_review_test.aln",
+        "tests/exp_chem_kinetics_test.aln",
+        "tests/exp_chem_kinetics_edge_test.aln",
+        "tests/exp_chem_kinetics_review_test.aln",
         "tests/exp_ann_test.aln",
         "tests/exp_ann_edge_test.aln",
         "tests/exp_binfmt_test.aln",
@@ -4540,6 +4545,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-md-thermo-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["md_thermo"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-chem-kinetics-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["chem_kinetics"]),
             EnvS,
             Wd,
             nil
