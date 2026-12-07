@@ -226,10 +226,11 @@
                        (lc/f64-vec-all-finite-p ws) (lc/f64-vec-all-finite-p lift))
                 (r/Ok (make-aerovlm circ lift ws cl cd e c-m c-r c-la c-ma)) (r/Err "aero: nonfinite VLM loads"))))))))
 
-  ;; Validate raw wing representation, grid, core and capacities before constructing an AIC allocation.
+  ;; Validate raw wing representation, even span grid, core and capacities before constructing an AIC allocation.
   (def (aero-vlm-solve a b) ((wing a) (span-panels int) (chord-panels int) (alpha f64) (core f64) (lim b))
     -> (r/Result AeroVlm str)
     (if (not (and (wing? wing) (fixnump span-panels) (fixnump chord-panels) (fx>= span-panels 2)
+                  (fx= (fxand span-panels 1) 0)
                   (p/aero-workspace? span-panels chord-panels lim) (f64< (abs alpha) 1.4)
                   (f64> core 1e-12) (f64< core 0.1))) (r/Err "aero: invalid vortex lattice inputs")
       (let ((n (fx* span-panels chord-panels)))
