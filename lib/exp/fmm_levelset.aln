@@ -42,16 +42,27 @@
             (periodic-offset (cond ((fx< wrap-index 0) (fx+ offset ,n)) ((fx>= wrap-index ,n) (fx- offset ,n)) (t offset))))
        (at ,u (fx+ ,i (fx* ,s periodic-offset)))))
 
+  ;; Square inside the WENO kernel: a helper call there would spill every live binary64 lane.
+  (defmacro sq-in (x) `(let ((v# ,x)) (f64* v# v#)))
+
+  ;; Larger of two finite lanes, expanded in place for the same reason.
+  (defmacro hi-in (x y) `(let ((p# ,x) (q# ,y)) (if (f64> p# q#) p# q#)))
+
+  ;; Smaller of two finite lanes, expanded in place.
+  (defmacro lo-in (x y) `(let ((p# ,x) (q# ,y)) (if (f64< p# q#) p# q#)))
+
   ;; Combine the three ENO reconstructions using Jiang-Shu smoothness indicators.
+  ;; Jiang-Peng scale the regularization by the largest squared difference, so the weights are scale invariant.
   (def- weno ((a f64) (b f64) (c f64) (d f64) (e f64)) -> f64
-    (let* ((b0 (f64+ (f64* 1.0833333333333333 (sq (f64+ (f64- a (f64* 2.0 b)) c)))
-                     (f64* 0.25 (sq (f64+ (f64- a (f64* 4.0 b)) (f64* 3.0 c))))))
-           (b1 (f64+ (f64* 1.0833333333333333 (sq (f64+ (f64- b (f64* 2.0 c)) d)))
-                     (f64* 0.25 (sq (f64- b d)))))
-           (b2 (f64+ (f64* 1.0833333333333333 (sq (f64+ (f64- c (f64* 2.0 d)) e)))
-                     (f64* 0.25 (sq (f64+ (f64- (f64* 3.0 c) (f64* 4.0 d)) e)))))
-           (s0 (f64+ 1e-6 b0)) (s1 (f64+ 1e-6 b1)) (s2 (f64+ 1e-6 b2)) (m (lo (lo s0 s1) s2))
-           (w0 (f64* 0.1 (sq (f64/ m s0)))) (w1 (f64* 0.6 (sq (f64/ m s1)))) (w2 (f64* 0.3 (sq (f64/ m s2))))
+    (let* ((b0 (f64+ (f64* 1.0833333333333333 (sq-in (f64+ (f64- a (f64* 2.0 b)) c)))
+                     (f64* 0.25 (sq-in (f64+ (f64- a (f64* 4.0 b)) (f64* 3.0 c))))))
+           (b1 (f64+ (f64* 1.0833333333333333 (sq-in (f64+ (f64- b (f64* 2.0 c)) d)))
+                     (f64* 0.25 (sq-in (f64- b d)))))
+           (b2 (f64+ (f64* 1.0833333333333333 (sq-in (f64+ (f64- c (f64* 2.0 d)) e)))
+                     (f64* 0.25 (sq-in (f64+ (f64- (f64* 3.0 c) (f64* 4.0 d)) e)))))
+           (eps (f64+ 1e-99 (f64* 1e-6 (hi-in (hi-in (hi-in (sq-in a) (sq-in b)) (hi-in (sq-in c) (sq-in d))) (sq-in e)))))
+           (s0 (f64+ eps b0)) (s1 (f64+ eps b1)) (s2 (f64+ eps b2)) (m (lo-in (lo-in s0 s1) s2))
+           (w0 (f64* 0.1 (sq-in (f64/ m s0)))) (w1 (f64* 0.6 (sq-in (f64/ m s1)))) (w2 (f64* 0.3 (sq-in (f64/ m s2))))
            (p0 (f64+ (f64- (f64* 2.0 a) (f64* 7.0 b)) (f64* 11.0 c)))
            (p1 (f64+ (f64+ (f64- 0.0 b) (f64* 5.0 c)) (f64* 2.0 d)))
            (p2 (f64- (f64+ (f64* 2.0 c) (f64* 5.0 d)) e)))
