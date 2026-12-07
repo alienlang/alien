@@ -358,7 +358,7 @@ def xcb_load(c: XaiCfgMap, st, b: int, ix: int, disp: int, w: int, signed_p: boo
         orel = xct_orel_w(xct_objrel(base, disp, al_bool((ix >= 0)), xcb_idx_nn_p(st, ix)), w)
         s, fx = xct_rg_read_loop(c1, xct_base_ids(base), orel, None, True)
         v = xcb_loaded_av(s, fx, w, signed_p, xcb_raw_regions_p(c1, base))
-        return (c1, (xct_with_nn(v) if ((ix < 0) and al_truthy(xct_meta_load_p(c1, base, orel))) else v))
+        return (c1, (xct_meta_av(v, orel) if ((ix < 0) and al_truthy(xct_meta_load_p(c1, base, orel))) else v))
 
 # The 8-byte aligned stack slot offsets overlapping [off, off + w), in increasing order.
 def xcb_span(off: int, w: int) -> list[Any]:
