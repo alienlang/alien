@@ -30,6 +30,7 @@
 ;;;   7. Post-quantum ACR TLS / QUIC suites (`tests/acr/t63_acr_tls_aes256_mldsa_pq.aln`,
 ;;;      `tests/acr/t64_acr_quic_pq_hw_aead.aln`) via `build/alien --acr --strict-types` at -O1 and -O2 on x86-64 and
 ;;;      at -O2 on AArch64 under qemu-aarch64 ([SKIP] without it).
+;;;   8. Repository crypto footgun audit, strict pure imports, and Web Live import-size budget.
 ;;; Every [SKIP] line is collected; --strict (or VERIFY_CRYPTO_STRICT=1 via make) turns any skip into a failure.
 ;;; --lean-only runs step 1 only (zero python3; used by `make verify` / `make verify-crypto-lean`).
 
@@ -409,7 +410,7 @@
       ((fx> nskip 0) (print "VERIFY_CRYPTO_OK_WITH_SKIPS (skipped checks above are NOT verified)") 0)
       (t (print "VERIFY_CRYPTO_OK") 0))))
 
-;; Entry point: runs step 1 (--lean-only) or all seven steps from the repo root and returns the gate exit code.
+;; Entry point: runs step 1 (--lean-only) or all eight steps from the repo root and returns the gate exit code.
 (def xa-cli-main () (!io !fs !exec !try)
   (let* ((args (cdr (sys-argv)))
          (env-strict (sh/getenv "VERIFY_CRYPTO_STRICT"))
@@ -433,6 +434,9 @@
             (step-fuzz)
             (step-ct-into alien irv)
             (step-acr-pq-into alien)
+            (step-into "repository crypto footgun audit"
+              (list runner "--lib-dir" "lib" "tests/crypto/crypto_footgun_audit.aln" "--caps")
+              "[PASS] Web Live import-size budget")
             (finish-into strict)))))))
 
 ;; Gate-last wrapper for step-extra.
