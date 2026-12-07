@@ -1,136 +1,158 @@
 # Alien App Builder Guide
 
-> **Start here if you want to build real applications in Alien** across Web, Mobile (`AlienTouch` iOS/Android), Web PWA, Native Desktop, and AlienOS.
-> **Core Framework:** [AlienMVC User Guide](ALIEN-MVC-GUIDE.md) · [Universal AlienMVC Design](ALIEN-MVC-UNIVERSAL-DESIGN.md) · [Flagship 4-Platform Sample (`examples/alienpic/mvc/`)](../examples/alienpic/mvc/README.md)
+Build applications in Alien **progressively**: start with a 25-line single-target app, then opt into multi-platform durability, verified privacy (with free Lean 4 proofs as a byproduct of your checks), live AlienDW analytics, and Alien-ML ranking or AI assist **only when you need them**.
+
+Every tier is strictly opt-in at the module level: apps that stop at Level 0 or Level 1 pay zero boilerplate and pull in zero warehouse or ML code.
+
+> **Start here, then dive deeper:**
+> [AlienMVC User Guide](ALIEN-MVC-GUIDE.md) · [Verified Privacy Guide](ALIEN-PRIVACY-GUIDE.md) · [AlienDB User Guide](ALIEN-DB-GUIDE.md) · [AlienDW User Guide](ALIEN-DW-GUIDE.md) · [Alien-ML User Guide](ML-GUIDE.md) · [AlienTouch Guide](EXP-TOUCH.md) · [AlienOS API](ALIEN-OS-API.md)
 
 ---
 
-## 1. The Mental Model: One App Architecture, Target-Native Engines
+## The 5-Level Progressive Ladder
 
-Alien lets you write an entire application stack in one language with zero external runtime dependencies, compiling straight to native x86-64, AArch64, Apple/Android libraries, WebAssembly, and AlienOS microkernel domains.
+| Level | When You Need It | What You Add | Excluded Weight | Guarantees Unlocked |
+| :--- | :--- | :--- | :--- | :--- |
+| **L0: Hello App** | Prototype one screen or HTTP endpoint in 60 seconds | `exp.mvc.{core,router,view}` (or `exp.touch.ui`) | No DB, Privacy, Sync, DW, or ML | Typed routes, XSS-safe HTML or `AM_PROFILE_UI_V1` UI |
+| **L1: Universal Durable App** | Persist data in AlienDB and ship to Web, AlienTouch, Desktop & AlienOS + live sync | `exp.db.store`, `exp.mvc.{schema,universal,sync,display,desktop,os}` | No Privacy, DW, or ML | Serializable MVCC, `Changeset` allowlists, `mvc-delta-v1` sync, Lean M1-M8 safety |
+| **L2: Verified Privacy** | Protect owner-only/role/purpose fields & support user deletion (RTBF) | `exp.privacy.{policy,erasure}`, `exp.mvc.privacy` | No DW engine, no ML serving/training; pure policy runs on `wasm32-web` | Automatic field redaction, sink leak checks, restart-resumable erasure journal, **free Lean 4 owner-only & purpose proofs** |
+| **L3: Live Warehouse (WH)** | Real-time creator/admin analytics dashboards with zero ETL scripts | `exp.mvc.warehouse`, `exp.dw.{aql,sql_render,db_cdc_actor}` | No ML serving/training runtime | Privacy-filtered zero-ETL CDC (`private_notes`/`email` stripped before `ALNDWC1`), pre-filtered owner-scoped AQL, SQL export rendering |
+| **L4: ML Ranking & AI Assist** | Feed ranking, semantic vector search & policy-checked AI streaming | `exp.mvc.ml`, `exp.dw.ml_bridge`, `exp.ml.{recsys_serve,infer_openai}` | GPU optional (`exp.dw.gpu_ml_bridge` opt-in) | Zero-skew WH/MVC features, consent/erasure-filtered RecSys/ANN ranking, field-filtered LLM SSE streaming |
 
-Rather than forcing every platform through a lowest-common-denominator runtime abstraction, Alien separates **application architecture** from **target-native rendering and transport**:
-
-- **Application layer (recommended default):** **[Universal AlienMVC (`exp.mvc`)](ALIEN-MVC-GUIDE.md)** + **[AlienDB (`exp.db`, AQL/MVCC)](ALIEN-DB-GUIDE.md)**. You define your schemas, validation `Changeset`s, strong-parameter allowlists, canonical routes, capability-explicit effects, and live sync deltas **once** in pure `--caps none --strict-types` Alien.
-- **Target-native engines (compiled cleanly at macro/build time with zero abstraction tax):**
-  - **Web servers & document sites:** [AlienWeb (`exp.web`)](ALIEN-WEB-GUIDE.md) (`SafeHtmlBuilder` SSR, CSRF/AEAD sessions, HTTP/1.1/2/3, SSE live views, optional [AlienBrowser AML](ALIEN-BROWSER-DESIGN.md) dual-serve).
-  - **iOS, Android & Web PWAs:** [AlienTouch (`exp.touch`)](EXP-TOUCH.md) and [Alien-UI](ALIEN-UI-DESIGN.md) (`AM_PROFILE_UI_V1` native UIKit/SwiftUI, Android Views/Compose, and freestanding `<= 48 KiB` gzip Wasm).
-  - **Native Desktop:** [`exp.mvc.desktop`](../lib/exp/mvc/desktop.aln) (single authoritative local `DiskDb` + [`exp.mvc.display`](../lib/exp/mvc/display.aln) RGBA/PNG rasterizer) and freestanding C11 [`ext/touch/desktop/`](../ext/touch/desktop/am_desktop_host.h).
-  - **Capability-isolated OS apps:** [AlienOS (`exp.os`)](ALIEN-OS-API.md) via [`exp.mvc.os`](../lib/exp/mvc/os.aln) (disjoint untrusted `app` + `compositor` domains, `FileCap` CAS persistence, zero-copy `os-send-move` frames).
-  - **Optional analytics & AI:** [AlienDW (`exp.dw`, AQL columnar lakehouse)](ALIEN-DW-GUIDE.md) and [Alien-ML (`exp.ml`)](ML-GUIDE.md).
+Every level is demonstrated live in progressive, layered files under [`examples/alienpic/mvc/`](../examples/alienpic/mvc/README.md).
 
 ---
 
-## 2. Target Selection Matrix: What Should I Use?
+## Level 0: Hello App (Single Target, Zero Ceremony)
 
-| What You Are Building | Recommended Stack | View Layer | Storage / Sync | Start Reading |
-|---|---|---|---|---|
-| **Web app, dashboard, SaaS, REST API** | **AlienMVC** (`exp.mvc`) on AlienWeb + ACR | `exp.mvc.view/defview` (`SafeHtmlBuilder` SSR + CSRF forms + SSE `StreamBroker`) | Embedded/distributed **AlienDB** (`MvcRepo`, AQL / `DiskDb`) | [AlienMVC Guide](ALIEN-MVC-GUIDE.md) · [AlienWeb Guide](ALIEN-WEB-GUIDE.md) |
-| **Native iOS / Android app or offline Web PWA** | **AlienMVC** (`exp.mvc.{core,changeset,schema,universal,sync}`) + **AlienTouch** (`exp.touch`) | `exp.mvc.universal/defui-view` -> `VNode` (`AM_PROFILE_UI_V1` UIKit / Android Views / `am_vm.wasm`) | Local AlienDB (AOT/Wasm) or `alien-mvc gen touch-schema` projection (`.ambc`) + `mvc-delta-v1` SSE sync | [AlienMVC Guide §9](ALIEN-MVC-GUIDE.md#9-universal-alienmvc-alientouch-web-pwa-native-desktop--alienos) · [AlienTouch Guide](EXP-TOUCH.md) · [Alien-UI Design](ALIEN-UI-DESIGN.md) |
-| **Offline-first Native Desktop app (Linux/macOS)** | **AlienMVC** (`exp.mvc.desktop` + `exp.mvc.display`) or C11 `ext/touch/desktop/` | `defui-view` -> validated `DisplayList` RGBA/PNG (or C11 `AMBP v1` host) | Single authoritative local `DiskDb` (`DurableTier2Sync`, reserved sync table `65500`) + `SyncOutbox` | [AlienMVC Guide §9.4](ALIEN-MVC-GUIDE.md#94-native-desktop-expmvcdesktop--exttouchdesktop) |
-| **Capability-isolated AlienOS GUI or CLI app** | **AlienMVC** (`exp.mvc.os`) on **AlienOS** (`exp.os`) | `defui-view` -> compact `CompactDisplayFrame` (`<= 3,900 B`) -> separate `compositor` domain | Scoped `/app` `FileCap` CAS persistence (`<= 65,536 B`) + `SyncDelta` | [AlienMVC Guide §9.5](ALIEN-MVC-GUIDE.md#95-alienos-capability-isolated-domains-expmvcos) · [AlienOS App API](ALIEN-OS-API.md) |
-| **Multi-platform app sharing one DB & sync protocol** | **Universal AlienMVC** across all 4 targets above | `defview` for Web SSR + `defui-view` for AlienTouch, Desktop, AlienOS | Shared `schema.aln` + `store.aln` (AlienDB) + `SyncBroker` (`mvc-delta-v1`) | [Universal AlienPic Sample](../examples/alienpic/mvc/README.md) · [Universal Design](ALIEN-MVC-UNIVERSAL-DESIGN.md) |
-| **Custom low-level HTTP/RPC server or protocol** | **AlienWeb** (`exp.web`) directly without MVC macros | `exp.web.html` / `ALNR v1` RPC / `exp.web.aml` | Direct `exp.db.store` / `exp.db.storage` (AQL) | [AlienWeb Guide](ALIEN-WEB-GUIDE.md) · [AlienDB Guide](ALIEN-DB-GUIDE.md) |
+**When to stop here:** You want a fast SSR web app, JSON API, or single-screen AlienTouch UI with zero persistence or privacy infrastructure.
 
----
+```lisp
+(import exp.mvc.view :as v)
+(import exp.mvc.router :as r)
 
-## 3. Build Your First App in 5 Minutes
-
-### Step 1: Scaffold with `alien-mvc`
-
-```bash
-# Build the toolchain once:
-make compiler tools
-
-# Create a full-stack AlienMVC project (or --template web-api for JSON APIs):
-./build/alien-mvc new my_app
-cd my_app
-
-# Generate models, migrations, scaffolds, or standalone .ambc AlienTouch projections:
-../build/alien-mvc gen model Photo title:str caption:str likes:i64 --table-id 10 > photo_model.aln
-../build/alien-mvc gen migration create_photos --version 1 > m001_photos.aln
-../build/alien-mvc gen touch-schema Photo title:str caption:str likes:i64 --table-id 10 > photo_touch.aln
+;; Compile-time XSS-escaped HTML view (zero runtime template parser).
+(v/defview hello-page ((title str) (count i64))
+  (:main
+    (:h1 title)
+    (:p (cat "Active items: " (str count)))))
 ```
 
-### Step 2: Structure a Multi-Platform App Around One Shared Core
-
-Follow the exact four-layer layout proven in [`examples/alienpic/mvc/`](../examples/alienpic/mvc/README.md):
-
-1. **Shared pure domain core (`--caps none --strict-types`, zero `exp.web.*` / `acr_*` imports):**
-   - Schemas & `TableSchema`s (`exp.db.types`), strong-parameter allowlists (`exp.mvc.schema/mvc__permit`), `Changeset` validators (`exp.mvc.changeset`), and `:expose`-only JSON serializers.
-   - Canonical cross-platform routes (`exp.mvc.universal/UniversalRoute` using `LitSeg` / `ParamStr` / `ParamI64` bounded to `[0, 2^52 - 1]`).
-   - Authoritative set-state sync deltas (`exp.mvc.sync/SyncDelta` using `'put | 'delete | 'set-state`; never `'toggle`).
-   - Shared interactive views (`exp.mvc.universal/defui-view` lowering to `exp.touch.ui/VNode`).
-2. **Shared AlienDB store (`--caps none --strict-types` over `exp.db.store`):**
-   - One checked mutation path enforcing in-transaction authorization (`can-mutate?`), `(actor-id, idem-key, body-hash)` deduplication, `Changeset` validation, FK existence, unique keys, and `row-ver` CAS.
-   - Idempotent `apply-sync-delta` and compact versioned JSON snapshot/hydrate (`schema_ver = 1`).
-3. **Target shells (thin, zero duplicated domain rules):**
-   - **Web (`--acr --strict-types`)**: `exp.mvc.view/defview` HTML SSR + CSRF forms + `exp.mvc.app` + `exp.mvc.sync_broker` (`mvc-delta-v1` SSE with session `sid` or Bearer `"jwt:" + jti` grants).
-   - **AlienTouch (iOS/Android/Web PWA)**: direct AOT/Wasm import of the pure core (or `gen touch-schema` for `.ambc`), `AM_PROFILE_UI_V1` layout, deep-link routing, and `SyncCursor`.
-   - **Native Desktop**: `exp.mvc.desktop` over one authoritative `DiskDb` (`disk-db-open-mode` + atomic multi-table `disk-db-exec-txn-checked` with reserved sync table `65500`) + `exp.mvc.display` RGBA/PNG rendering (or freestanding C11 `ext/touch/desktop/`).
-   - **AlienOS**: `exp.mvc.os` running untrusted `app` (`rights = 3` R|W on `/app`, send-only `TxCap`) and `compositor` (recv-only `RxCap`, zero VFS) in **disjoint `os-run` invocations** with `FileCap` CAS persistence and zero-copy `os-send-move` frames.
+- Web SSR uses `defview` (`exp.mvc.view`, `SafeHtmlBuilder`) and `defapp` (`exp.mvc.app`).
+- Mobile/PWA/Desktop/AlienOS UIs use `defui-view` / `ui-node` (`exp.mvc.universal`, `AM_PROFILE_UI_V1`).
+- See the [AlienMVC User Guide](ALIEN-MVC-GUIDE.md) for the 60-second `alien-mvc` CLI scaffold.
 
 ---
 
-## 4. Flagship Multi-Platform Reference: Universal AlienPic
+## Level 1: Universal Durable App (4 Platforms + AlienDB + Live Sync)
 
-[`examples/alienpic/mvc/`](../examples/alienpic/mvc/README.md) runs **AlienPic** across **Web, AlienTouch, Native Desktop, and AlienOS** using the exact same [`alienpic_schema.aln`](../examples/alienpic/mvc/alienpic_schema.aln) and [`alienpic_store.aln`](../examples/alienpic/mvc/alienpic_store.aln) (AlienDB):
+**When to upgrade:** You need durable storage, multi-platform reach (**Web**, **AlienTouch**, **Native Desktop**, **AlienOS**), or offline-first live sync.
+
+**What stays unchanged:** Your views and route handlers keep the same pure functional style.
+
+**What you add:** One pure `--caps none --strict-types` schema module (`alienpic_schema.aln`) and one shared AlienDB repository (`alienpic_store.aln`, tables `10..14`). Every platform target compiles directly against the same schema and store:
+
+| Target | Entry Point in `examples/alienpic/mvc/` | View Layer | Storage & Isolation |
+| :--- | :--- | :--- | :--- |
+| **Web (SSR + API + Live SSE)** | `web_app.aln` | `defview` (`SafeHtmlBuilder`) | AlienDB (`exp.db`) + `SyncBroker` (`--acr`) |
+| **AlienTouch (iOS / Android / PWA)** | `touch_app.aln` | `defui-view` (`AM_PROFILE_UI_V1`) | `AM-CAP-STORAGE` + `SyncCursor` / `SyncOutbox` |
+| **Native Desktop** | `desktop_app.aln` | `defui-view` -> `exp.browser.paint` / C11 `ext/touch/desktop/` | Single `DiskDb` (`exp.mvc.desktop`, sync table `65500`) |
+| **AlienOS** | `alienos_app.aln` | `defui-view` -> `CompactDisplayFrame` (`<= 3,900 B`) | 2-user-domain `os-run` (`app` R\|W only, zero `G`/`K` + separate `compositor`) |
+
+Run all four platforms and their cross-platform `mvc-delta-v1` sync test:
 
 ```bash
-# 1. Web SSR (SafeHtml XSS-safe) + AlienDB + SyncBroker (mvc-delta-v1 Bearer Case-C replay):
-./build/alien --lib-dir lib --acr --strict-types --call main --file examples/alienpic/mvc/web_app.aln --out-elf /tmp/ap_web && /tmp/ap_web
-
-# 2. AlienTouch (AM_PROFILE_UI_V1 layout + deep-link route + SyncCursor + read-only cap mask):
-./build/alien --lib-dir lib --strict-types --call main --file examples/alienpic/mvc/touch_app.aln --out-elf /tmp/ap_touch && /tmp/ap_touch
-
-# 3. Native Desktop (single authoritative DiskDb tbl 10..14+65500 + DisplayList click/pixel-diff + PNG):
-./build/alien --lib-dir lib --strict-types --call main --file examples/alienpic/mvc/desktop_app.aln --out-elf /tmp/ap_desk && /tmp/ap_desk
-
-# 4. AlienOS (2-domain isolation proof + FileCap CAS AlienDB + IPC compositor paint + click round-trip):
-./build/alien --lib-dir lib --call main --file examples/alienpic/mvc/alienos_app.aln --out-elf /tmp/ap_os && /tmp/ap_os
-
-# 5. Full 4-Platform Sync & Parity E2E (Web -> mvc-delta-v1 SSE & snapshot -> Touch, Desktop, AlienOS):
-./build/alien --lib-dir lib --call main --file examples/alienpic/mvc/test_universal_alienpic.aln --out-elf /tmp/ap_e2e && /tmp/ap_e2e
+./build/alien --acr --strict-types --lib-dir lib --file examples/alienpic/mvc/web_app.aln --run main
+./build/alien --strict-types --lib-dir lib --file examples/alienpic/mvc/touch_app.aln --run main
+./build/alien --strict-types --lib-dir lib --file examples/alienpic/mvc/desktop_app.aln --run main
+./build/alien --lib-dir lib --file examples/alienpic/mvc/alienos_app.aln --run main
+./build/alien --lib-dir lib --file examples/alienpic/mvc/test_universal_alienpic.aln --run main
 ```
 
-For the pure `.ambc` 10,000-photo interactive iOS/Android/PWA reference and zero-server Wasm IDE, see [`examples/alienpic/README.md`](../examples/alienpic/README.md) and [`examples/alienpic/playground/README.md`](../examples/alienpic/playground/README.md).
+---
+
+## Level 2: Add Verified Privacy (Proofs Free as a Byproduct of Checks)
+
+**When to upgrade:** Your app stores private fields (like `email` or `private_notes`) that only the authenticated owner may see, or needs reliable user deletion (RTBF).
+
+**What stays unchanged:** All Level-1 schemas, tables, and routes continue working untouched. Level 2 imports **zero** warehouse (`exp.dw.*`) and **zero** ML (`exp.ml.*`) code; `exp.privacy.policy` and `exp.mvc.privacy` compile cleanly under `--caps none --strict-types` and `wasm32-web`.
+
+**What you add (~20 lines, see [`examples/alienpic/mvc/alienpic_privacy.aln`](../examples/alienpic/mvc/alienpic_privacy.aln)):** Declare one `PrivacyPolicy` per table stating field visibility (`VIS-PUBLIC`, `VIS-AUTH`, `VIS-OWNER`, `VIS-OWNER-OR-ROLE`, `VIS-ROLE`, `VIS-DENY`) and allowed purposes (`PURP-CORE`, `PURP-ANALYTICS`, `PURP-ML-RANKING`, `PURP-ML-TRAINING`, `PURP-AI-ASSIST`):
+
+```lisp
+(pol/privacy-policy-new "alienpic_photo" (aps/AP-TBL-PHOTOS) "creator-id"
+  (list
+    (pol/privacy-rule-new "id"            (pol/VIS-PUBLIC) 15 0 nil)
+    (pol/privacy-rule-new "world-id"      (pol/VIS-PUBLIC) 15 0 t)
+    (pol/privacy-rule-new "creator-id"    (pol/VIS-PUBLIC) 15 0 nil)
+    (pol/privacy-rule-new "title"         (pol/VIS-PUBLIC) 23 0 t)
+    (pol/privacy-rule-new "caption"       (pol/VIS-PUBLIC) 23 0 t)
+    (pol/privacy-rule-new "likes-count"   (pol/VIS-PUBLIC) 15 0 t)
+    (pol/privacy-rule-new "private_notes" (pol/VIS-OWNER)  (pol/PURP-CORE) 0 nil)))
+```
+
+**What you get automatically from that single policy (zero Lean code written by you):**
+1. **Authoritative Runtime Projection**: `mvc-privacy-project-row` reads `owner-id` strictly from the DB row (`creator-id`) and strips `private_notes` for guests and every non-owner (even role-bearing admins!).
+2. **SyncDelta Protection**: `mvc-privacy-guard-sync-delta` parses via `parse-unique`, rejects nested containers, enforces an independent owner-channel audience gate, strips private fields, and re-serializes clean JSON.
+3. **Startup Sink Leak Checks**: `mvc-privacy-audit-sink` fails closed if a public view, warehouse CDC projection, ML feature spec, or AI prompt asks for `private_notes` or `email`.
+4. **Durable, Crash-Resumable Erasure**: `privacy-begin-erasure-disk` commits `_privacy_erased_subjects` (table `65510`, immediate logical deny fence surviving restarts) and `_privacy_cleanup_journal` (table `65511`) atomically inside AlienDB, tracking per-sink acknowledgments (`SINK-SYNC`, `SINK-DW`, `SINK-ML`) and per-purpose consent revocations.
+5. **Free Machine-Checked Lean 4 Proofs**: `build/alien-lean` extracts the actual executable checker in `lib/exp/privacy/policy.aln` into `PrivacyPolicyExtracted.lean`, `PrivacySafety.lean` proves universal isolation theorems (`P1`-`P10`) directly on the extracted Alien code, and `privacy-emit-lean-cert` generates concrete per-app theorems (like `alienpic_photo_private_notes_only_owner`, `alienpic_photo_private_notes_blocks_non_owner`, and `alienpic_user_email_never_in_warehouse_or_ml_train`) checked by `make verify-mvc`!
+
+See the **[Verified Privacy Guide](ALIEN-PRIVACY-GUIDE.md)** for full details and honest scope boundaries (we intentionally omit differential privacy and hermetic OS isolation to keep adoption effortless).
 
 ---
 
-## 5. Adding Analytics (AlienDW) and ML (Alien-ML)
+## Level 3: Add Live Warehouse Analytics (Zero-ETL AlienDW + AQL)
 
-Because every Alien subsystem compiles in the same binary and speaks typed Alien structs:
+**When to upgrade:** You want real-time creator dashboards or global admin rollups without maintaining separate ETL pipelines or SQL databases.
 
-- **OLAP / Product Analytics:** Stream domain events from AlienDB into **[AlienDW (`exp.dw`)](ALIEN-DW-GUIDE.md)** columnar `ALNDW1` packs queried via typed **AQL (AlienQL)** plans.
-- **Ranking, Embeddings & Local Models:** Combine AlienDB's native HNSW vector index (`exp.db.vector`) with **[Alien-ML (`exp.ml`)](ML-GUIDE.md)** for inference, training, and real-time feed re-ranking (demonstrated end-to-end in the [AlienPic Wasm Playground](ALIENPIC-PLAYGROUND-DESIGN.md)).
+**What stays unchanged:** Your OLTP tables, views, and Level-2 `PrivacyPolicy` stay untouched. Level 3 never imports Alien-ML serving/training.
+
+**What you add (~30 lines, see [`examples/alienpic/mvc/alienpic_analytics.aln`](../examples/alienpic/mvc/alienpic_analytics.aln)):**
+1. Derive a validated `DwProjectionSpec` via `mvc-dw-derive-schema`: `VIS-OWNER` fields (`private_notes`, `email`) are **physically absent** from the derived `DwSchema` and from the shadow `DbSnap` passed to `exp.dw.db_cdc_actor` (`ALNDWC1` stripes never store private bytes!).
+2. Query using **AlienQL (AQL)** only:
+   - **Creator Analytics (`mvc-dw-query-owner-aql`)**: materializes an owner-exclusive `DwTable` via `mvc-dw-filter-table-rows` *before* AQL binding and structurally rejects `PlanJoin`, so Creator A can never observe Creator B's counts or sums:
+     ```lisp
+     (wh/mvc-dw-query-owner-aql wh policy viewer consent-fn erased-fn
+       "(query :from photos :select ((count *) (sum likes-count)))")
+     ```
+   - **Admin Global Rollups (`mvc-dw-query-admin-aql`)**: gated by trusted `MvcWhConfig.admin-analytics-role` plus the live erased/consent deny fence.
+   - **Durable HTAP Actor (`mvc-dw-durable-start`)**: verifies `.mvc_dw_projection.sha256` on startup (failing closed on missing or mismatched metadata) and fails closed with `dw-drain-pending` while erasure/consent cleanup intents are pending.
+   - **SQL Export Rendering Only (`mvc-dw-export-sql`)**: renders parameterized PostgreSQL/DuckDB/SQLite strings via `exp.dw.sql_render` for external BI exports (AlienDB and AlienDW execute AQL only).
 
 ---
 
-## 6. Testing, Security & Formal Verification Gates
+## Level 4: Add ML Ranking & AI Assist (Alien-ML + Filtered ANN + LLM SSE)
 
-Every AlienMVC application inherits the same fast, deterministic verification ladder:
+**When to upgrade:** You want personalized feed ranking ("For You"), vector similarity search, offline model training from warehouse data, or streaming AI completions (auto-captioning / alt-text).
+
+**What stays unchanged:** Your Level-1 store, Level-2 `PrivacyPolicy`, and Level-3 `DwProjectionSpec` stay untouched. `exp.mvc.ml` is 100% pure (`--caps none`) and runs on CPU without requiring a GPU (NVIDIA `sm_80+` VRAM packing via `exp.dw.gpu_ml_bridge` is strictly opt-in).
+
+**What you add (~40 lines, see [`examples/alienpic/mvc/alienpic_ml.aln`](../examples/alienpic/mvc/alienpic_ml.aln)):**
+1. **Validated Feature Specs (`MvcFeatureSpec`)**: Declare `input-fields` by name (`("world-id" "likes-count")`) and purpose (`PURP-ML-RANKING` or `PURP-ML-TRAINING`). Attempting to add `"private_notes"` or `"email"` fails closed immediately!
+2. **Offline WH -> ML Training Export (`mvc-ml-export-dw-matrix`)**: Enforces the warehouse analytics fence *first*, then live `PURP-ML-TRAINING` consent, resolves column ordinals internally by name, and exports a dense `[N, D]` `DwMlTensor` via `exp.dw.ml_bridge/dw-table-export-f32-matrix`.
+3. **Consent- & Erasure-Filtered Feed Ranking (`mvc-ml-rank-candidates`)**: Filters out erased and non-consented subjects before calling `exp.dw.ml_bridge/dw-ann-exact-simd-topk` and formatting responses via `exp.ml.recsys_serve/format-recommend-response` (sharing the exact same authorized candidate list for chronological fallback).
+4. **Policy-Checked AI Prompt Projection & SSE (`mvc-ai-build-chat-prompt`, `mvc-ai-stream-tokens`)**: Only fields tagged with `PURP-AI-ASSIST` (e.g., `"title"`, `"caption"`) can enter the formatted Llama-3 / ChatML prompt; `"private_notes"` and `"email"` fail closed even for the photo owner. Streams tokens through `exp.ml.infer_openai`'s UTF-8-safe stop buffer into OpenAI SSE chunks.
+
+Run the complete Level 1 through Level 4 E2E suite and verify all Lean 4 proofs (including the extracted privacy kernel and auto-generated AlienPic certificate):
 
 ```bash
-# Run the full 34-check AlienMVC + Universal + 4-Platform AlienPic test suite:
 make test-mvc
-
-# Kernel-check all 143 Lean 4.36.0 safety theorems (M1-M8, 0 sorry, Init-only):
 make verify-mvc
-
-# Verify formatting, Wave R0 size caps, and documentation links:
-./build/alien-test --only 0
-./build/alien-fmt --check lib/exp/mvc/*.aln examples/alienpic/mvc/*.aln
-./build/alien-run --lib-dir lib tools/scripts/sync-doc-links.aln --check
 ```
 
 ---
 
-## 7. Where to Go Next
+## Deep-Dive Engine Guides
 
-- **[AlienMVC User Guide](ALIEN-MVC-GUIDE.md)**: full API walkthrough for schemas, models, views, routing, security, live streams, jobs, universal sync, Desktop, and AlienOS.
-- **[Universal AlienMVC Design Spec](ALIEN-MVC-UNIVERSAL-DESIGN.md)**: normative wire contracts, capability translation, 3-state `SyncCursor`, C11 4-phase commit protocol, and threat model.
-- **[AlienWeb User Guide](ALIEN-WEB-GUIDE.md)**: underlying HTTP/1.1/2/3, TLS 1.3, `SafeHtml`, and `ALNR` RPC primitives.
-- **[AlienDB User Guide](ALIEN-DB-GUIDE.md)**: embedded MVCC, `DiskDb` durability, AQL queries, HNSW vectors, BM25 FTS, and Raft replication.
-- **[AlienTouch UI Engine](EXP-TOUCH.md)** & **[Alien-UI Design](ALIEN-UI-DESIGN.md)**: iOS UIKit/SwiftUI, Android Views/Compose, Web Wasm, and `.ambc` hot reload.
-- **[AlienOS App API](ALIEN-OS-API.md)** & **[AlienOS Design](ALIEN-OS-DESIGN.md)**: capability-injected `OsProg` apps, microkernel manifests, and hardware isolation.
-- **[AlienBrowser Design](ALIEN-BROWSER-DESIGN.md)**: multi-domain browser, AML dual-serve, and validated `DisplayList` compositor.
+| Subsystem | User Guide | Architecture & Design Spec |
+| :--- | :--- | :--- |
+| **Universal AlienMVC** | [AlienMVC User Guide](ALIEN-MVC-GUIDE.md) | [Universal AlienMVC Design](ALIEN-MVC-UNIVERSAL-DESIGN.md) · [Web MVC Design](ALIEN-MVC-DESIGN.md) |
+| **Verified Privacy + WH + ML** | [Verified Privacy Guide](ALIEN-PRIVACY-GUIDE.md) | [Privacy, WH & ML Design](ALIEN-PRIVACY-WH-ML-DESIGN.md) |
+| **AlienWeb** | [AlienWeb User Guide](ALIEN-WEB-GUIDE.md) | [AlienWeb Design](ALIEN-WEB-DESIGN.md) |
+| **AlienTouch & Alien-UI** | [AlienTouch Guide](EXP-TOUCH.md) | [Alien-UI Design](ALIEN-UI-DESIGN.md) |
+| **AlienDB (AQL-only OLTP)** | [AlienDB User Guide](ALIEN-DB-GUIDE.md) | [AlienDB Design](ALIEN-DB-DESIGN.md) |
+| **AlienDW (AQL-only WH)** | [AlienDW User Guide](ALIEN-DW-GUIDE.md) | [AlienDW Design](ALIEN-DW-DESIGN.md) |
+| **Alien-ML & Inference** | [Alien-ML User Guide](ML-GUIDE.md) | [Alien-ML Inference Spec](EXP-ML-INFER.md) |
+| **AlienOS & AlienBrowser** | [AlienOS API](ALIEN-OS-API.md) | [AlienOS Design](ALIEN-OS-DESIGN.md) · [AlienBrowser Design](ALIEN-BROWSER-DESIGN.md) |
+| **Reference Sample** | [4-Platform AlienPic (L1-L4)](../examples/alienpic/mvc/README.md) | [AlienPic Overview](../examples/alienpic/README.md) |

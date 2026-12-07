@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 181 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 177 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -336,23 +336,6 @@ export function xaAirOptHEqEdgeFacts(fm: unknown, carcdrM: unknown, aOp: unknown
     }
   } else {
     return fm2;
-  }
-}
-
-/**
- * Records the branch-condition descriptor of an `h.eq` result (keyed by its own SSA name, like the h.is and h.null?
- * descriptors) so its true edge can share facts between the operands.
- */
-export function xaAirOptHNoteCondSrc(condM: unknown, opstr: unknown, d0: unknown, args: unknown): unknown {
-  if ((stringp(d0) &&
-    (al_len(opstr) === 4n) &&
-    al_equal(opstr, "h.eq") &&
-    pairp(args) &&
-    pairp(tail(args)) &&
-    (al_eq(xaAirVOpTag(nth(0n, args)), sym("var")) || al_eq(xaAirVOpTag(nth(1n, args)), sym("var"))))) {
-    return mapPut(condM, d0, [sym("eq"), nth(0n, args), nth(1n, args)]);
-  } else {
-    return condM;
   }
 }
 
@@ -695,20 +678,6 @@ export function xaAirOptHInterPredsMeta(rpreds: unknown, exits: unknown, cur: un
   }
 }
 
-/** Classifies checks and tests only when their operand spines support the specialized paths. */
-// local
-function xaAirOptHFactsInstClass(opstr: unknown, dsts: unknown, args: unknown): unknown {
-  if ((al_equal(opstr, "h.check") && pairp(dsts) && pairp(args) && pairp(tail(args)))) {
-    return sym("check");
-  } else if ((al_equal(opstr, "h.is") && pairp(dsts) && pairp(args) && pairp(tail(args)))) {
-    return sym("is");
-  } else if ((al_equal(opstr, "h.null?") && pairp(dsts) && pairp(args))) {
-    return sym("null");
-  } else {
-    return null;
-  }
-}
-
 /** Drops a redundant variable check by redirecting its uses to the first dominating checked value, if any. */
 // local
 function xaAirOptHFactsCheckSubst(subst: unknown, chkM: unknown, d0: unknown, xOp: unknown, kind: unknown): unknown {
@@ -730,40 +699,6 @@ function xaAirOptHFactsCheckSource(xvar: unknown, kf: unknown, carcdrM: unknown,
     }
   } else {
     return fm;
-  }
-}
-
-/** Returns a predicate's proven boolean result, or 'unknown when the facts cannot fold it. */
-// local
-function xaAirOptHFactsTestTruth(class_: unknown, xf: unknown, kind: unknown): unknown {
-  if (al_eq(class_, sym("is"))) {
-    if (al_truthy(xaAirOptHFactsSatisfyP(xf, kind))) {
-      return true;
-    } else if (al_truthy(xaAirOptHFactsDisjointP(xf, kind))) {
-      return null;
-    } else {
-      return sym("unknown");
-    }
-  } else if (al_truthy(xaAirOptHFactsIsNilP(xf))) {
-    return true;
-  } else if (al_truthy(xaAirOptHFactsNonNilP(xf))) {
-    return null;
-  } else {
-    return sym("unknown");
-  }
-}
-
-/** Records the variable tested by an unfolded predicate so its outgoing edges can learn different facts. */
-// local
-function xaAirOptHFactsTestSource(class_: unknown, condM: unknown, d0: unknown, xOp: unknown, kind: unknown): unknown {
-  if (al_eq(xaAirVOpTag(xOp), sym("var"))) {
-    return mapPut(condM, d0, (
-      al_eq(class_, sym("is"))
-        ? [sym("is"), kind, xaAirVOpArg1(xOp)]
-        : [sym("null"), xaAirVOpArg1(xOp)]
-    ));
-  } else {
-    return condM;
   }
 }
 
@@ -922,7 +857,7 @@ function xaAirOptHFactsInsts(insts: readonly unknown[], i: bigint, n: bigint, fm
     const npreFm = (al_truthy(isCe) ? fm : preFm);
     const npreChk = (al_truthy(isCe) ? chkM : preChk);
     const nhasCe = (al_truthy(hasCe) ? hasCe : isCe);
-    const class_ = xaAirOptHFactsInstClass(opstr, dsts, args);
+    const class_ = xaAirOptHFactsInstClass(opstr, dsts, args, condM);
     if (al_eq(class_, sym("check"))) {
       const kind = xaAirVOpArg1(nth(0n, args));
       const xOp = nth(1n, args);
@@ -955,9 +890,9 @@ function xaAirOptHFactsInsts(insts: readonly unknown[], i: bigint, n: bigint, fm
         return xaAirOptHFactsInsts(insts, al_wrap((i + 1n)), n, fm2, nchk, condM, carcdrM, cintM, shr1M, subst, npreFm, npreChk, nhasCe, xaAirOptLSrAcc(insts, i, nins, acc, chg, (al_truthy(subChg) ? subChg : fchg)), (al_truthy(chg) ? chg : (al_truthy(subChg) ? subChg : fchg)));
       }
     } else if (al_truthy(class_)) {
-      const isKind = al_eq(class_, sym("is"));
-      const kind = (al_truthy(isKind) ? xaAirVOpArg1(nth(0n, args)) : null);
-      const xOp = (al_truthy(isKind) ? nth(1n, args) : nth(0n, args));
+      const spec = xaAirOptHFactsTestSpec(class_, opstr, args, condM);
+      const kind = tail(spec);
+      const xOp = head(spec);
       const xf = xaAirOptHOpFacts(xOp, fm);
       const truth = xaAirOptHFactsTestTruth(class_, xf, kind);
       if (al_eq(truth, sym("unknown"))) {

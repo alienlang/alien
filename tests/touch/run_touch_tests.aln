@@ -646,6 +646,7 @@
         ;; Catch stack-resident mock view tables even without sanitizer runtimes.
         (list "ext/touch/ios/test_ios_smoke.c" "-Wframe-larger-than=262144")
         (list "tests/touch/test_r15_regress.c" "-Wframe-larger-than=262144")
+        (list "tests/touch/test_diff_reload_fuzz.c" "-Wframe-larger-than=262144")
         (list "tests/touch/test_compact_slab.c")
         (list "tests/touch/test_r72_mcache_thrash.c")
         (list "tests/touch/test_r79_aot_const_str.c")
@@ -898,6 +899,39 @@
              (f8 (if (= f7 0) (run "Wave 3 iOS host release run" (list irel)) 1)))
         (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 f8)))))))))))
 
+;; Differential hot-reload fuzz gate: verifies rollback safety on failed
+;; verification/traps, schema-change init() reset fallback, Valgrind 0 leaks
+;; across repeated Light/Dark/schema reloads, and zero reload symbols under
+;; -DALIEN_TOUCH_RELEASE (both unstripped am_reload.o and linked binary).
+(def- diff-reload-suite ((dir str)) -> i64 (!io !exec !fs-ro)
+  (let ((clang-opt (find-clang)))
+    (if (null clang-opt)
+      (progn (print "[SKIP] Differential hot-reload fuzz suite: clang not found") 0)
+      (let* ((adapter (list "ext/touch/ios/am_ios_reconciler.c"
+                            "ext/touch/ios/AMUIKitMockRuntime.c"))
+             (srcs (cons "tests/touch/test_diff_reload_fuzz.c"
+                         (append (core-srcs) adapter)))
+             (f1 (ubsan-valgrind clang-opt "Differential hot-reload fuzz"
+                   (cat dir "/diff-reload-ubsan") srcs nil nil))
+             (rel (cat dir "/diff-reload-release"))
+             (rel-obj (cat dir "/am_reload_release.o"))
+             (f2 (run "Differential hot-reload release am_reload.o compile"
+                   (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                         "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core"
+                         "-c" "ext/touch/core/am_reload.c" "-o" rel-obj)))
+             (f3 (if (= f2 0)
+                   (audit-no-reload "Differential hot-reload release am_reload.o 0 symbols" rel-obj nil)
+                   1))
+             (f4 (run "Differential hot-reload release compile"
+                   (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                                 "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core" "-Iext/touch/ios")
+                           (append srcs (list "-o" rel)))))
+             (f5 (if (= f4 0) (run "Differential hot-reload release run" (list rel)) 1))
+             (f6 (if (= f4 0)
+                   (audit-no-reload "Differential hot-reload release binary 0 symbols" rel nil)
+                   1)))
+        (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 f6)))))))))
+
 ;; Run every Wave 1 and Wave 2 gate while retaining all diagnostics.
 (def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((wave1 (cat root "/wave1"))
@@ -972,8 +1006,10 @@
                       "tests/touch/test_aot_arm64_minimal.aln"
                       (cat root "/aot_arm64"))))
          ;; AlienMVC for Mobile pure core & declarative view macro verification.
-         (f25 (alien-regress r48 "AlienMVC for Mobile seams (exp.touch.mvc)" "test_touch_mvc")))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f23 (+ f24 f25))))))))))))))))))))))))))
+         (f25 (alien-regress r48 "AlienMVC for Mobile seams (exp.touch.mvc)" "test_touch_mvc"))
+         ;; Differential hot-reload rollback, schema-reset, Valgrind & release symbol gate.
+         (f26 (diff-reload-suite r15)))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f23 (+ f24 (+ f25 f26)))))))))))))))))))))))))))
 
 ;; Echoes the inner run's stdout line by line as it arrives, collecting its distinct [SKIP] lines; returns them in order
 ;; of first appearance.

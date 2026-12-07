@@ -1,0 +1,27 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; R61: a `case` type dispatch inlined on constants of every tag. The AIR-H fact pass folds each raw low-tag test the
+;; constant's facts decide, passing or contradicted, so every call keeps exactly the arm the runtime dispatch picks.
+
+;; Mixed dispatch over empty and PHF symbol keys, nil, t, fixnum ranges, a string and a BigInt.
+(def classify (x)
+  (case x
+    (|| 'empty)
+    (alpha 'alpha)
+    (beta 'beta)
+    (gamma 'gamma)
+    (delta 'delta)
+    ((nil) 'nil-value)
+    ((t) 'true)
+    ((-1 0) 'low)
+    (1 'one)
+    (2 'two)
+    ("str" 'string)
+    (100000000000000000000000 'big)
+    (else 'other)))
+
+;; Classify literal and runtime-built values of each tag (symbol, fixnum, nil, t, string, BigInt, f64, pair, vec).
+(def main ()
+  (list (classify '||) (classify 'alpha) (classify 'delta) (classify 'omega) (classify nil) (classify t)
+        (classify -1) (classify 0) (classify 2) (classify 3) (classify "str") (classify "nope")
+        (classify 100000000000000000000000) (classify 1.5) (classify (list 1)) (classify (vec 1))
+        (classify (sym "alpha")) (classify (sym ""))))

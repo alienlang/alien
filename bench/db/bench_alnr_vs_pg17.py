@@ -2,7 +2,7 @@
 """Measure native ALNR and PostgreSQL 17.2 on identical four-write TCP transactions.
 
 Set ALIEN_MACRO_CACHE to an existing private (0700) directory, then run from
-any directory with --pg-bin pointing at the PostgreSQL 17.2 bin dir.
+any directory with PostgreSQL 17.2 on PATH, or use --pg-bin.
 This independent wire driver is also responsible for process isolation and verification.
 Each arm starts from a fresh durable checkpoint and empty history. PostgreSQL
 uses extended queries in both arms, without per-transaction logging. Mean latency
@@ -31,6 +31,12 @@ CLIENTS = (1, 4, 8, 16)
 SIZES = {"accounts": 100_000, "branches": 10, "tellers": 100}
 TIMEOUT = 120
 MAX_FRAME = 1 << 20
+SERVER_WORKERS = 4
+SERVER_NURSERY_KIB = 256
+SERVER_REDUCTION_BUDGET = 12_000
+CLIENT_WORKERS = 1
+PIPE_CLIENTS = 8
+PIPE_DEPTH = 16
 HEADER = struct.Struct("<4sIBI")
 
 ARMS = {
@@ -166,10 +172,10 @@ def verify_alnr(sock):
     return checks
 
 
-def drive_alnr(binary, port, clients, txns, env):
+def drive_alnr(binary, port, clients, txns, env, depth):
     """Synchronize independently connected native processes and measure steady-state TCP."""
     with contextlib.ExitStack() as stack:
-        children = [stack.enter_context(process([binary, "client", str(port), str(i), str(txns)],
+        children = [stack.enter_context(process([binary, "client", str(port), str(i), str(txns), str(depth)],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)) for i in range(clients)]
         deadline = time.monotonic() + TIMEOUT
         for child in children:
@@ -179,38 +185,60 @@ def drive_alnr(binary, port, clients, txns, env):
             child.stdin.write("\n")
             child.stdin.flush()
         timings, latency = [], []
+        exchanges = (txns + max(1, depth) - 1) // max(1, depth)
         for child in children:
-            times, *samples = finish(child).splitlines()
-            if len(samples) != txns:
-                raise RuntimeError("wrong ALNR sample count")
-            timings.append(tuple(map(int, times.split())))
-            latency.extend(map(int, samples))
+            times, samples = parse_samples(finish(child), exchanges)
+            timings.append(times)
+            latency.extend(samples)
     elapsed = (max(b for _, b in timings) - min(a for a, _ in timings)) / 1e9
     return clients * txns / elapsed, statistics.mean(latency) / 1e6
 
 
-def run_alnr(work, binary, seed, mode, clients, txns, env, want):
-    """Time one fresh ALNR server, then validate and stop it cleanly."""
+def parse_samples(output, exchanges):
+    """Keep actual RPC RTTs, not per-transaction latency imputed from a pipeline."""
+    times, *samples = output.splitlines()
+    start, end = map(int, times.split())
+    samples = list(map(int, samples))
+    if len(samples) != exchanges or end <= start or min(samples) <= 0:
+        raise RuntimeError("invalid ALNR timing samples")
+    return (start, end), samples
+
+
+def drive_tls(binary, args, txns, env):
+    """Use the ready server's pin and per-trial peer PSK over a private pipe."""
+    port, pin, key = args
+    with process([binary, "client-tls", port, str(txns)], stdin=subprocess.PIPE,
+                 stdout=subprocess.PIPE, text=True, env=env) as client:
+        times, latency = parse_samples(finish(client, input=f"{pin}\n{key}\n"), txns)
+    return txns * 1e9 / (times[1] - times[0]), statistics.mean(latency) / 1e6
+
+
+def run_alnr(work, binary, seed, mode, clients, txns, env, want, depth=0, tls=False):
+    """Time one fresh ALNR server, then validate counts, balances and sync policy."""
     db = work / "alnr"
     shutil.copytree(seed, db)
     sync_mode = 0 if mode == "fsync" else 2
-    with process([binary, "serve", db], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as srv:
-        port = int(ready_line(srv, time.monotonic() + TIMEOUT))
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
-                rpc(sock, 10, bytes([sync_mode]))
-                if struct.unpack("<5Q", rpc(sock, 11))[3] != sync_mode:
-                    raise RuntimeError(f"ALNR did not enter requested sync mode {sync_mode}")
-            tps, mean_ms = drive_alnr(binary, port, clients, txns, env)
-            with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
-                checks = verify_alnr(sock)
-                commits, batches, _, observed_mode, peak = struct.unpack("<5Q", rpc(sock, 11))
-            if checks != want or commits != clients * txns or observed_mode != sync_mode:
-                raise RuntimeError(f"ALNR verification failed: {checks}, commits={commits}, mode={observed_mode}")
-        finally:
-            finish(srv, input="\n")
+    args = [binary, "serve-tls", db, str(txns)] if tls else [binary, "serve", db]
+    client_env = dict(env, ALIEN_ACR_WORKERS=str(CLIENT_WORKERS), ALIEN_ACR_NURSERY_KB="16", ALIEN_ACR_BUDGET="2000")
+    with process(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as srv:
+        port, *tls_args = ready_line(srv, time.monotonic() + TIMEOUT).split()
+        address = ("127.0.0.1", int(port))
+        with socket.create_connection(address, timeout=10) as sock:
+            rpc(sock, 10, bytes([sync_mode]))
+            if struct.unpack("<5Q", rpc(sock, 11))[3] != sync_mode:
+                raise RuntimeError(f"ALNR did not enter requested sync mode {sync_mode}")
+        tps, mean_ms = (drive_tls(binary, tls_args, txns, client_env) if tls else
+                       drive_alnr(binary, address[1], clients, txns, client_env, depth))
+        with socket.create_connection(address, timeout=10) as sock:
+            checks = verify_alnr(sock)
+            commits, batches, _, observed_mode, peak = struct.unpack("<5Q", rpc(sock, 11))
+        if checks != want or commits != clients * txns or observed_mode != sync_mode:
+            raise RuntimeError(f"ALNR verification failed: {checks}, commits={commits}, mode={observed_mode}")
+        if depth and (batches != clients * ((txns + depth - 1) // depth) or peak != min(depth, txns)):
+            raise RuntimeError(f"pipeline group counts do not match the submitted frames: {batches}, peak={peak}")
+        finish(srv, input="\n")
     return dict(tps=tps, mean_ms=mean_ms, verified=checks, sync_mode=observed_mode,
-                group_commit_batches=batches, max_group_size=peak)
+                group_commit_batches=batches, max_group_size=peak, mean_group_size=round(commits / batches, 4))
 
 
 def find_port():
@@ -301,17 +329,49 @@ def summarize(trials):
     }
 
 
+def additional_arms(work, binary, seed, env, txns, repeats):
+    """Report pipeline and one-shot pinned TLS separately from the one-RTT comparison."""
+    rows = []
+    for mode in ("fsync", "async"):
+        for name, clients, depth in (("pipeline", PIPE_CLIENTS, PIPE_DEPTH), ("mtls", 1, 0)):
+            tls = name == "mtls"
+            want = expected(clients, txns)
+            trials = []
+            for rep in range(repeats):
+                trial = work / f"{mode}-{name}-{rep}"
+                trial.mkdir()
+                trials.append(run_alnr(trial, binary, seed, mode, clients, txns, env, want, depth=depth, tls=tls))
+                shutil.rmtree(trial)
+            row = dict(arm=name, mode=mode, clients=clients, transactions_per_exchange=max(1, depth),
+                       connection_policy="fresh TCP + TLS 1.3 + client PSK per exchange" if tls else "persistent TCP",
+                       **summarize(trials))
+            rows.append(row)
+            print(f"{mode:5s} {clients:2d}c {name}: {row['tps']:.1f} TPS, {row['mean_ms']:.4f} ms mean RPC", flush=True)
+    return rows
+
+
+def report_json(report):
+    """Keep verification triples on one line without hiding individual trials."""
+    pretty = json.dumps(report, indent=2)
+    return re.sub(r"\[\s*(-?\d+(?:,\s*-?\d+)+)\s*\]",
+                  lambda m: "[" + " ".join(m[1].split()) + "]", pretty) + "\n"
+
+
 def main():
     """Preflight, compile once, rotate run order, and write results only after verification."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--pg-bin", type=Path, required=True)
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--pg-bin", type=Path, help="PostgreSQL bin directory (default: postgres on PATH)")
+    parser.add_argument("--out", type=Path, default=ROOT / "bench/db/results_alnr_vs_pg17.json")
     parser.add_argument("--txns", type=int, default=1000, help="transactions per client per trial")
     parser.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args()
     if not 1 <= args.txns <= 100_000 or not 1 <= args.repeats <= 30:
         parser.error("txns must be 1..100000, repeats 1..30")
-    pg = args.pg_bin.resolve()
+    postgres = shutil.which("postgres") if args.pg_bin is None else args.pg_bin / "postgres"
+    if postgres is None:
+        print("[SKIP] ALNR vs PostgreSQL: postgres not found")
+        return 1
+    pg = Path(postgres).resolve().parent
     alien = ROOT / "build/alien"
     required = [alien, *(pg / exe for exe in ("postgres", "pgbench", "initdb", "psql"))]
     missing = [str(x) for x in required if not os.access(x, os.X_OK)]
@@ -326,7 +386,9 @@ def main():
     cache = Path(os.environ.get("ALIEN_MACRO_CACHE", ""))
     if not cache.is_absolute() or not cache.is_dir() or cache.stat().st_mode & 0o777 != 0o700:
         parser.error("ALIEN_MACRO_CACHE must be an existing 0700 directory")
-    env = dict(os.environ, ALIEN_ACR_WORKERS="4")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("ALIEN_ACR_")}
+    env.update(ALIEN_ACR_WORKERS=str(SERVER_WORKERS), ALIEN_ACR_NURSERY_KB=str(SERVER_NURSERY_KIB),
+               ALIEN_ACR_BUDGET=str(SERVER_REDUCTION_BUDGET))
     # Do not inherit a service file/password/connection option from a user's PG setup.
     for var in tuple(os.environ):
         if var.startswith("PG"):
@@ -376,11 +438,14 @@ def main():
                       latency=dict(alnr="Mean client RPC duration from in-memory timings",
                                    pgbench="Summary latency average (estimated from runtime and client count); no per-tx log",
                                    aggregate="Median of trial means"),
-                      cpu_affinity_count=len(os.sched_getaffinity(0)), alien_workers_per_process=4,
+                      cpu_affinity_count=len(os.sched_getaffinity(0)), alien_server_workers=SERVER_WORKERS,
+                      alien_server_nursery_kib=SERVER_NURSERY_KIB, alien_server_reduction_budget=SERVER_REDUCTION_BUDGET,
+                      alien_client_workers=CLIENT_WORKERS,
                       durability=dict(fsync="ALNR fdatasync per group; PostgreSQL synchronous_commit=on",
-                                      async_mode="ALNR OS append before ack + periodic fdatasync; PostgreSQL synchronous_commit=off"),
-                      verified_fields=["row_count", "signed_sum", "positive_sum"], table_rows=SIZES, results=results)
-        args.out.write_text(json.dumps(report, indent=2) + "\n")
+                                      async_mode="ALNR pwrite before ack + periodic fdatasync; PostgreSQL synchronous_commit=off"),
+                      verified_fields=["row_count", "signed_sum", "positive_sum"], table_rows=SIZES, results=results,
+                      additional_arms=additional_arms(work, binary, seed, env, args.txns, args.repeats))
+        args.out.write_text(report_json(report))
         return 0
     finally:
         command(["rm", "-rf", "--", work])

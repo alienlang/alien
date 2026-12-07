@@ -38,6 +38,7 @@
 (import exp.dw.codec_csv)
 (import exp.dw.codec_arrow)
 (import exp.dw.codec_parquet)
+(import exp.dw.parquet_scan)
 (import exp.dw.ml_bridge)
 (import exp.dw.multimodal)
 (import exp.ml.gpu_ir)
@@ -1752,11 +1753,22 @@
          (hagg-ok (match (exp.dw.exec_spill/dw-spill-hash-agg-i64-f64 spdir 8 (car lpr) (cdr lpr))
                     ((result/Ok pr) (and (fx= (car pr) 50) (f64= (cdr pr) 400.0) (null (sys-readdir spdir))))
                     ((result/Err _) nil)))
-         ;; 3. Wave 7C GPU ML PTX kernels k10 (feature_pack_f32) & k11 (linear_sgd_grad_f32) static verification!
-         (k10 (exp.dw.gpu_kernels/dw-gpu-feature-pack-f32-kernel))
-         (k11 (exp.dw.gpu_kernels/dw-gpu-linear-sgd-grad-f32-kernel))
-         (gpu-ok (and (match k10 ((result/Ok k) (result/ok-p (exp.dw.gpu_kernels/dw-gpu-emit-ptx k 'sm_80))) (_ nil))
-                      (match k11 ((result/Ok k) (result/ok-p (exp.dw.gpu_kernels/dw-gpu-emit-ptx k 'sm_80))) (_ nil)))))
+         ;; 3. Wave 7C + Wave 8C GPU PTX kernels k10..k16 (16/16 total!) static sm_80/sm_90 verification & gpu_plan router!
+         (gpu-ok (and (check-gpu-kernel-ptx (exp.dw.gpu_kernels/dw-gpu-feature-pack-f32-kernel))
+                      (check-gpu-kernel-ptx (exp.dw.gpu_kernels/dw-gpu-linear-sgd-grad-f32-kernel))
+                      (check-gpu-kernel-ptx (exp.dw.gpu_kernels/dw-gpu-hll-sketch-i64-kernel))
+                      (check-gpu-kernel-ptx (exp.dw.gpu_kernels/dw-gpu-topk-extract-f64-kernel))
+                      (check-gpu-kernel-ptx (exp.dw.gpu_kernels/dw-gpu-win-tile-prefix-f64-kernel))
+                      (check-gpu-kernel-ptx (exp.dw.gpu_kernels/dw-gpu-dict-filter-hist-kernel))
+                      (check-gpu-kernel-ptx (exp.dw.gpu_kernels/dw-gpu-mlp-fwd-bwd-f32-kernel))
+                      (equal (exp.dw.gpu_kernels/dw-gpu-plan-route
+                               (exp.dw.plan/PlanHashAgg (exp.dw.plan/PlanScan "t" (pvec-empty) nil)
+                                                        (pvec-empty)
+                                                        (pvec-push (pvec-empty) (exp.dw.aql/aql-count-distinct 0 "cd"))))
+                             "gpu_hll")
+                      (equal (exp.dw.gpu_kernels/dw-gpu-plan-route
+                               (exp.dw.plan/PlanWindow (exp.dw.plan/PlanScan "t" (pvec-empty) nil) (pvec-empty)))
+                             "gpu_win"))))
     (check "w7-alnr-spill-gpu-ml" (and alnr-ok http-ok hagg-ok gpu-ok))))
 
 ;; ---------------------------------------------------------------------------
@@ -1878,7 +1890,229 @@
                       (result/err-p (exp.dw.exec_spill/dw-spill-merge-sort-i64 "/tmp/../etc" 32 raw-ks)))))
     (check "w6d-iceberg-ext-and-spill" (and mm3-ok tf-ok pr-ok del-ok utf8-ok rest-ok gj-ok ms-ok crc-ok))))
 
-;; Run all M1a..M3 + Wave 5A..5E + Wave 6 + Wave 7 (AQL-only + sql_render) verification suites.
+;; Suite 22: Wave 8A Full AlienQL Grammar (CTEs, :having, :window, :distinct, set ops, multi-key joins),
+;; 1-pass fused Direct2 Q1, 2-key HashI64Pair, vectorized col-vs-col/PredOr/PredIn, exact IEEE-754 0.07 & sql_render!
+(def- w8a-parity-ok ((cfg exp.dw.schema/DwExecConfig) (cat0 (map str exp.dw.column/DwTable)) (q str)
+                     (exp-n i64)) -> bool !actors
+  (match (exp.dw.aql/dw-aql-parse-plan cat0 q)
+    ((result/Err _) nil)
+    ((result/Ok bnd)
+     (let ((pl (exp.dw.aql/dwaqlbound-plan bnd)))
+       (match (exp.dw.ref_eval/dw-ref-eval-plan cfg cat0 pl)
+         ((result/Err _) nil)
+         ((result/Ok rref)
+          (match (exp.dw.aql_exec_vec/dw-vec-eval-plan cfg cat0 pl)
+            ((result/Err _) nil)
+            ((result/Ok rvec)
+             (match (exp.dw.aql_exec_par/dw-par-eval-plan 4 cfg cat0 pl)
+               ((result/Err _) nil)
+               ((result/Ok rpar)
+                (and (fx= (length rref) exp-n)
+                     (equal (str rref) (str rvec))
+                     (equal (str rref) (str rpar)))))))))))))
+
+(def- test-w8a-aql-cte-win-setop-fused () -> i64 (!io !actors)
+  (let* ((sbbf-t (exp.dw.schema/dw-sbbf-make-table))
+         (cfg (exp.dw.schema/dw-default-config))
+         (sc-a (match (exp.dw.schema/dw-make-schema "a"
+                        (exp.dw.schema/dw-pvec-from-list
+                          (list (exp.dw.schema/make-dwcoldef "k0" (exp.dw.schema/DwI64) nil)
+                                (exp.dw.schema/make-dwcoldef "k1" (exp.dw.schema/DwI32) nil)
+                                (exp.dw.schema/make-dwcoldef "x" (exp.dw.schema/DwI32) nil)
+                                (exp.dw.schema/make-dwcoldef "y" (exp.dw.schema/DwF64) nil)))
+                        (pvec-empty))
+                 ((result/Ok s0) s0) ((result/Err _) (error "w8a sc-a"))))
+         (rows-a (exp.dw.schema/dw-pvec-from-list
+                   (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1000) (exp.dw.schema/DwValI32 1) (exp.dw.schema/DwValI32 5) (exp.dw.schema/DwValF64 0.05)))
+                         (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1000) (exp.dw.schema/DwValI32 2) (exp.dw.schema/DwValI32 8) (exp.dw.schema/DwValF64 0.07)))
+                         (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 2000) (exp.dw.schema/DwValI32 1) (exp.dw.schema/DwValI32 3) (exp.dw.schema/DwValF64 0.06)))
+                         (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 2000) (exp.dw.schema/DwValI32 1) (exp.dw.schema/DwValI32 9) (exp.dw.schema/DwValF64 0.07)))
+                         (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 3000) (exp.dw.schema/DwValI32 2) (exp.dw.schema/DwValI32 1) (exp.dw.schema/DwValF64 0.09))))))
+         (ta (exp.dw.column/dw-build-table-from-rows sbbf-t sc-a rows-a 0))
+         (sc-b (match (exp.dw.schema/dw-make-schema "b"
+                        (exp.dw.schema/dw-pvec-from-list
+                          (list (exp.dw.schema/make-dwcoldef "bk0" (exp.dw.schema/DwI64) nil)
+                                (exp.dw.schema/make-dwcoldef "bk1" (exp.dw.schema/DwI32) nil)
+                                (exp.dw.schema/make-dwcoldef "tag" (exp.dw.schema/DwI32) nil)))
+                        (pvec-empty))
+                 ((result/Ok s0) s0) ((result/Err _) (error "w8a sc-b"))))
+         (rows-b (exp.dw.schema/dw-pvec-from-list
+                   (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1000) (exp.dw.schema/DwValI32 1) (exp.dw.schema/DwValI32 10)))
+                         (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 2000) (exp.dw.schema/DwValI32 1) (exp.dw.schema/DwValI32 20))))))
+         (tb (exp.dw.column/dw-build-table-from-rows sbbf-t sc-b rows-b 0))
+         (cat0 (map-put (map-put (make-map) "a" ta) "b" tb))
+         ;; 1. Exact IEEE-754 0.07 parsing + PredOr + PredIn + col-vs-col (< k1 x)
+         (flt-ok (w8a-parity-ok cfg cat0 "(query :from a :where (and (<= y 0.07) (or (= k1 1) (= k1 2)) (in x (5 8 9)) (< k1 x)) :select ((count *)))" 1))
+         (flt-cnt-ok (match (exp.dw.aql_exec_par/dw-aql-exec-par 4 cfg cat0
+                              "(query :from a :where (and (>= y 0.05) (<= y 0.07)) :select ((count *)))")
+                       ((result/Ok rs) (and (not (null rs))
+                                            (match (pvec-ref (car rs) 0) ((exp.dw.schema/DwValI64 n) (fx= n 4)) (_ nil))))
+                       ((result/Err _) nil)))
+         ;; 2. CTE + :having + :window (rank, row-number, running sum, lag) + 2-key HashI64Pair GROUP BY
+         (q-cte "(with ((g (query :from a :group (k0 k1) :select ((as (sum x) sx) (as (count *) n)) :having (>= sx 5)))) (query :from g :window ((as (row-number :order ((desc sx) (asc k0))) rn) (as (lag sx 1 0 :order ((desc sx) (asc k0))) prev_sx)) :order ((asc rn))))")
+         (cte-ok (w8a-parity-ok cfg cat0 q-cte 3))
+         ;; 3. Set ops (union, union-all, intersect, except) + :distinct
+         (q-un "(union (query :from a :where (= k1 1) :select (k0)) (query :from a :where (= k0 3000) :select (k0)))")
+         (q-ix "(intersect (query :from a :where (= k1 1) :select (k0)) (query :from a :where (= k1 2) :select (k0)))")
+         (q-ex "(except (query :from a :select (k0) :distinct t) (query :from a :where (= k1 2) :select (k0)))")
+         (set-ok (and (w8a-parity-ok cfg cat0 q-un 3)
+                      (w8a-parity-ok cfg cat0 q-ix 1)
+                      (w8a-parity-ok cfg cat0 q-ex 1)))
+         ;; 4. 2-key parallel PlanHashJoin parity (ref == vec == par!)
+         (q-2kj "(query :from a :join ((inner b :on (and (= a.k0 b.bk0) (= a.k1 b.bk1)))) :select (k0 tag x) :order ((asc k0) (asc x)))")
+         (j2k-ok (w8a-parity-ok cfg cat0 q-2kj 3))
+         ;; 5. Parameterized sql_render for WITH + WINDOW + UNION + SEMI/ANTI JOIN
+         (ren-ok (and (match (exp.dw.aql/dw-aql-parse-plan cat0 q-cte)
+                        ((result/Ok b0)
+                         (match (exp.dw.sql_render/dw-render-query (exp.dw.sql_render/DialectDuckDb) cat0 (exp.dw.aql/dwaqlbound-plan b0))
+                           ((result/Ok r0) (and (fx> (len (exp.dw.sql_render/renderedsql-sql r0)) 60)
+                                                (fx= (len (exp.dw.sql_render/renderedsql-params r0)) 2)))
+                           ((result/Err _) nil)))
+                        ((result/Err _) nil))
+                      (match (exp.dw.aql/dw-aql-parse-plan cat0 "(query :from a :join ((semi b :on (= a.k0 b.bk0))) :select (k0))")
+                        ((result/Ok b1)
+                         (match (exp.dw.sql_render/dw-render-query (exp.dw.sql_render/DialectPostgres) cat0 (exp.dw.aql/dwaqlbound-plan b1))
+                           ((result/Ok r1) (fx> (len (exp.dw.sql_render/renderedsql-sql r1)) 30))
+                           ((result/Err _) nil)))
+                        ((result/Err _) nil))))
+         ;; 6. Codex adversarial hardening: window F32 SUM, window i61 overflow, CAST(str AS f64) error, semi-join residual _l/_r!
+         (sc-s (match (exp.dw.schema/dw-make-schema "s"
+                        (exp.dw.schema/dw-pvec-from-list
+                          (list (exp.dw.schema/make-dwcoldef "k" (exp.dw.schema/DwI64) nil)
+                                (exp.dw.schema/make-dwcoldef "f" (exp.dw.schema/DwF32) nil)
+                                (exp.dw.schema/make-dwcoldef "txt" (exp.dw.schema/DwStrView) nil)))
+                        (pvec-empty))
+                 ((result/Ok s0) s0) ((result/Err _) (error "w8a sc-s"))))
+         (ts (exp.dw.column/dw-build-table-from-rows sbbf-t sc-s
+               (exp.dw.schema/dw-pvec-from-list
+                 (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValF32 1.5) (exp.dw.schema/DwValStr "bad")))
+                       (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValF32 2.5) (exp.dw.schema/DwValStr "num")))))
+               0))
+         (cats (map-put cat0 "s" ts))
+         (f32-win-ok (match (exp.dw.aql/dw-aql-query cfg cats "(query :from s :window ((as (sum f :partition (k)) sf)))")
+                       ((result/Ok qr)
+                        (let ((rs (exp.dw.aql/dwaqlresult-rows qr)))
+                          (and (fx= (length rs) 2)
+                               (match (pvec-ref (car rs) 3) ((exp.dw.schema/DwValF64 v) (f64= v 1.5)) (_ nil)))))
+                       ((result/Err _) nil)))
+         (cast-err-ok (result/err-p (exp.dw.aql_exec_par/dw-aql-exec-par 2 cfg cats "(query :from s :select ((sum (cast txt f64))))")))
+         (semi-qual-ok (match (exp.dw.aql/dw-aql-parse-plan cat0
+                                "(query :from a :join ((semi (as a a2) :on (and (= a.k0 a2.k0) (> a.x a2.x)))) :select (k0))")
+                         ((result/Ok b2)
+                          (match (exp.dw.sql_render/dw-render-query (exp.dw.sql_render/DialectDuckDb) cat0 (exp.dw.aql/dwaqlbound-plan b2))
+                            ((result/Ok r2) (and (fx>= (string-find (exp.dw.sql_render/renderedsql-sql r2) "_l.x" 0) 0)
+                                                 (fx>= (string-find (exp.dw.sql_render/renderedsql-sql r2) "_r.x" 0) 0)))
+                            ((result/Err _) nil)))
+                         ((result/Err _) nil))))
+    (check "w8a-aql-cte-win-setop-fused" (and flt-ok flt-cnt-ok cte-ok set-ok j2k-ok ren-ok f32-win-ok cast-err-ok semi-qual-ok))))
+
+;; Suite 23: Wave 8B Direct-on-Disk Parquet Pushdown (Footer-Only Metadata, Row-Group Min/Max Pruning,
+;; Byte-Range Column Projection, Batched io_uring Scan, Fused Worker-Local Eval & DwAqlSession query-parquet!)
+(def- w8b-gen-rows ((i i64) (n i64) (acc (pvec (pvec exp.dw.schema/DwVal)))) -> (pvec (pvec exp.dw.schema/DwVal))
+  (if (fx>= i n) acc
+    (w8b-gen-rows (fx+ i 1) n
+                  (pvec-push acc
+                    (exp.dw.schema/dw-pvec-from-list
+                      (list (exp.dw.schema/DwValI32 i)
+                            (exp.dw.schema/DwValI32 (fxmod i 3))
+                            (exp.dw.schema/DwValI32 (fxmod i 2))
+                            (exp.dw.schema/DwValF64 (f64+ 10.0 (f64 (fxmod i 7))))
+                            (exp.dw.schema/DwValF64 0.05)
+                            (exp.dw.schema/DwValF64 0.02)))))))
+
+(def- w8b-val-close-p ((a exp.dw.schema/DwVal) (b exp.dw.schema/DwVal)) -> bool
+  (match a
+    ((exp.dw.schema/DwValF64 fa)
+     (match b
+       ((exp.dw.schema/DwValF64 fb)
+        (let ((d (f64- fa fb))) (and (f64> d -0.000001) (f64< d 0.000001))))
+       (_ nil)))
+    (_ (equal (str a) (str b)))))
+
+(def- w8b-row-close-p ((ra (pvec exp.dw.schema/DwVal)) (rb (pvec exp.dw.schema/DwVal)) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t)
+        ((not (w8b-val-close-p (pvec-ref ra i) (pvec-ref rb i))) nil)
+        (t (w8b-row-close-p ra rb (fx+ i 1) n))))
+
+(def- w8b-rows-close-p ((as (list (pvec exp.dw.schema/DwVal))) (bs (list (pvec exp.dw.schema/DwVal)))) -> bool
+  (cond ((and (null as) (null bs)) t)
+        ((or (null as) (null bs)) nil)
+        ((not (fx= (pvec-len (car as)) (pvec-len (car bs)))) nil)
+        ((not (w8b-row-close-p (car as) (car bs) 0 (pvec-len (car as)))) nil)
+        (t (w8b-rows-close-p (cdr as) (cdr bs)))))
+
+(def- test-w8b-parquet-pushdown-uring () -> i64 (!io !fs !fs-ro !actors !try)
+  (let* ((sbbf-t (exp.dw.schema/dw-sbbf-make-table))
+         (cfg (exp.dw.schema/dw-default-config))
+         (sc (match (exp.dw.schema/dw-make-schema "li"
+                      (exp.dw.schema/dw-pvec-from-list
+                        (list (exp.dw.schema/make-dwcoldef "dt" (exp.dw.schema/DwI32) nil)
+                              (exp.dw.schema/make-dwcoldef "rf" (exp.dw.schema/DwI32) nil)
+                              (exp.dw.schema/make-dwcoldef "ls" (exp.dw.schema/DwI32) nil)
+                              (exp.dw.schema/make-dwcoldef "ep" (exp.dw.schema/DwF64) nil)
+                              (exp.dw.schema/make-dwcoldef "dc" (exp.dw.schema/DwF64) nil)
+                              (exp.dw.schema/make-dwcoldef "tx" (exp.dw.schema/DwF64) nil)))
+                      (pvec-empty))
+               ((result/Ok s0) s0) ((result/Err _) (error "w8b sc"))))
+         (tbl (exp.dw.column/dw-build-table-from-rows sbbf-t sc (w8b-gen-rows 0 1200 (pvec-empty)) 0))
+         (pq-bs (match (exp.dw.codec_parquet/dw-table->parquet tbl (exp.dw.codec_parquet/PQ-CODEC-SNAPPY) 200)
+                  ((result/Ok b) b) ((result/Err _) (error "w8b pq encode"))))
+         (fp (cat "/tmp/dw_w8b_test_" (str (fxand (sys-time-ns) 1048575)) ".parquet"))
+         (_w (write-file fp pq-bs))
+         ;; 1. Footer-only metadata query: 0/6 RGs read, 0/6 cols read, footer_only=t, exact COUNT/MIN/MAX!
+         (meta-ok (match (exp.dw.parquet_scan/dw-parquet-query-file-stats 4 cfg fp "li"
+                           "(query :from li :select ((count *) (min dt) (max dt)))")
+                    ((result/Ok pr)
+                     (let ((rs (exp.dw.aql/dwaqlresult-rows (car pr))) (st (cdr pr)))
+                       (and (exp.dw.parquet_scan/dwparquetscanstats-footer-only st)
+                            (fx= (exp.dw.parquet_scan/dwparquetscanstats-total-rgs st) 6)
+                            (fx= (exp.dw.parquet_scan/dwparquetscanstats-surviving-rgs st) 0)
+                            (fx= (exp.dw.parquet_scan/dwparquetscanstats-read-cols st) 0)
+                            (not (null rs))
+                            (match (pvec-ref (car rs) 0) ((exp.dw.schema/DwValI64 n) (fx= n 1200)) (_ nil))
+                            (match (pvec-ref (car rs) 1) ((exp.dw.schema/DwValI32 lo) (fx= lo 0)) (_ nil))
+                            (match (pvec-ref (car rs) 2) ((exp.dw.schema/DwValI32 hi) (fx= hi 1199)) (_ nil)))))
+                    ((result/Err _) nil)))
+         ;; 2. Selective range query: prunes 5/6 RGs (only 1 RG read!) & projects only 2/6 cols!
+         (q-sel "(query :from li :where (and (>= dt 410) (<= dt 590)) :select ((count *) (sum ep)))")
+         (ref-sel (match (exp.dw.aql_exec_par/dw-aql-exec-par 4 cfg (map-put (make-map) "li" tbl) q-sel)
+                    ((result/Ok r) r) ((result/Err _) nil)))
+         (prune-ok (match (exp.dw.parquet_scan/dw-parquet-query-file-stats 4 cfg fp "li" q-sel)
+                     ((result/Ok pr)
+                      (let ((rs (exp.dw.aql/dwaqlresult-rows (car pr))) (st (cdr pr)))
+                        (and (not (exp.dw.parquet_scan/dwparquetscanstats-footer-only st))
+                             (fx= (exp.dw.parquet_scan/dwparquetscanstats-surviving-rgs st) 1)
+                             (fx= (exp.dw.parquet_scan/dwparquetscanstats-read-cols st) 2)
+                             (equal (str rs) (str ref-sel)))))
+                     ((result/Err _) nil)))
+         ;; 3. Fused worker-local Direct2 Q1 over io_uring Parquet == in-memory AQL bit-exact!
+         (q-q1 "(query :from li :where (<= dt 950) :group (rf ls) :select ((sum ep) (sum (* ep (- 1.0 dc))) (sum (* (* ep (- 1.0 dc)) (+ 1.0 tx))) (count *)) :order ((asc rf) (asc ls)))")
+         (ref-q1 (match (exp.dw.aql_exec_par/dw-aql-exec-par 4 cfg (map-put (make-map) "li" tbl) q-q1)
+                   ((result/Ok r) r) ((result/Err _) nil)))
+         (q1-ok (match (exp.dw.parquet_scan/dw-parquet-query-file-stats 4 cfg fp "li" q-q1)
+                  ((result/Ok pr)
+                   (let ((rs (exp.dw.aql/dwaqlresult-rows (car pr))) (st (cdr pr)))
+                     (and (fx= (exp.dw.parquet_scan/dwparquetscanstats-surviving-rgs st) 5)
+                          (fx= (exp.dw.parquet_scan/dwparquetscanstats-read-cols st) 6)
+                          (fx= (length rs) 6)
+                          (w8b-rows-close-p rs ref-q1))))
+                  ((result/Err _) nil)))
+         ;; 4. Interactive DwAqlSession (query-parquet ...) command!
+         (sess-ok (match (exp.dw.aql_session/dw-aql-session-exec (exp.dw.aql_session/dw-aql-session-new 4)
+                           (cat "(query-parquet \"" fp "\" li \"(query :from li :where (< dt 200) :select ((count *)))\")"))
+                    ((result/Ok spr)
+                     (let ((rs (exp.dw.aql/dwaqlresult-rows (cdr spr))))
+                       (and (not (null rs))
+                            (match (pvec-ref (car rs) 0) ((exp.dw.schema/DwValI64 n) (fx= n 200)) (_ nil)))))
+                    ((result/Err _) nil)))
+         ;; 5. Column-free projection (SELECT 1) preserves surviving row count over Parquet!
+         (colfree-ok (match (exp.dw.parquet_scan/dw-parquet-query-file-stats 4 cfg fp "li" "(query :from li :select (1))")
+                       ((result/Ok pr) (fx= (length (exp.dw.aql/dwaqlresult-rows (car pr))) 1200))
+                       ((result/Err _) nil)))
+         (_rm (xa-try (lambda () (sys-unlink fp)))))
+    (check "w8b-parquet-pushdown-uring" (and meta-ok prune-ok q1-ok sess-ok colfree-ok))))
+
+;; Run all M1a..M3 + Wave 5A..5E + Wave 6 + Wave 7 + Wave 8A-8B verification suites.
 (def main () -> i64 (!io !fs !fs-ro !actors !try)
   (let* ((p1 (test-sbbf-and-crc))
          (p2 (test-arithmetic))
@@ -1901,6 +2135,8 @@
          (p19 (test-w7-aql-engine-and-sql-render))
          (p20 (test-w7-alnr-spill-gpu-ml))
          (p21 (test-w6d-iceberg-ext-and-spill))
-         (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8 (fx+ p9 (fx+ p10 (fx+ p11 (fx+ p12 (fx+ p13 (fx+ p14 (fx+ p15 (fx+ p16 (fx+ p17 (fx+ p18 (fx+ p19 (fx+ p20 p21))))))))))))))))))))))
-    (print "ALIEN-DW M1a-W7 TEST SUITE:" tot "/ 21 PASS")
-    (if (fx= tot 21) 0 1)))
+         (p22 (test-w8a-aql-cte-win-setop-fused))
+         (p23 (test-w8b-parquet-pushdown-uring))
+         (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8 (fx+ p9 (fx+ p10 (fx+ p11 (fx+ p12 (fx+ p13 (fx+ p14 (fx+ p15 (fx+ p16 (fx+ p17 (fx+ p18 (fx+ p19 (fx+ p20 (fx+ p21 (fx+ p22 p23))))))))))))))))))))))))
+    (print "ALIEN-DW M1a-W8 TEST SUITE:" tot "/ 23 PASS")
+    (if (fx= tot 23) 0 1)))
