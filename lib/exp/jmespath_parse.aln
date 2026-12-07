@@ -484,18 +484,18 @@
 
   ;; Parses the arguments of built-in name (the "(" consumed) and checks its arity.
   (def- call-named ((ps Ps) (name str) (i i64) (depth i64)) -> Pr
-       (let ((fid (fn-id name)))
-         (if (fx< fid 0)
-           (res/Err (cat "jmespath: unknown-function: " (if (fx> (len name) 64) (sub name 0 64) name)))
-           (match (if (fx= (kind-at ps i) 15) (res/Ok (cons nil (fx+ i 1))) (args-loop ps i depth nil))
-             ((res/Err e) (res/Err e))
-             ((res/Ok r)
-              (let ((n (length (car r)))
-                    (want (fn-arity fid)))
-                (if (or (and (fx< want 0) (fx< n 1)) (and (fx>= want 0) (not (fx= n want))))
-                  (res/Err (cat "jmespath: invalid-arity: " name " expects " (if (fx< want 0) "at least 1" (str want))
-                                " arguments, got " (str n)))
-                  (res/Ok (cons (JmCall fid (apply vec (car r))) (cdr r))))))))))
+    (let ((fid (fn-id name)))
+      (if (fx< fid 0)
+        (res/Err (cat "jmespath: unknown-function: " (if (fx> (len name) 64) (sub name 0 64) name)))
+        (match (if (fx= (kind-at ps i) 15) (res/Ok (cons nil (fx+ i 1))) (args-loop ps i depth nil))
+          ((res/Err e) (res/Err e))
+          ((res/Ok r)
+           (let ((n (length (car r)))
+                 (want (fn-arity fid)))
+             (if (or (and (fx< want 0) (fx< n 1)) (and (fx>= want 0) (not (fx= n want))))
+               (res/Err (cat "jmespath: invalid-arity: " name " expects " (if (fx< want 0) "at least 1" (str want))
+                             " arguments, got " (str n)))
+               (res/Ok (cons (JmCall fid (apply vec (car r))) (cdr r))))))))))
 
   ;; Parses comma-separated arguments up to ")", returning them in order.
   (def- args-loop ((ps Ps) (i i64) (depth i64) (acc (list Jm))) -> (res/Result (pair (list Jm) i64) str)

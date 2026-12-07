@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 146 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 147 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -216,6 +216,12 @@ pub fn xaf_step_mode(c: Val) -> Val {
     }
 }
 
+/// True when s[i] starts the two-byte `,@` reader token before `end`. Like parse-lisp, the scanners consume it whole and
+/// stay at a token start, so `,@|a b|` opens a |symbol| literal (a lone `@` would instead begin a plain atom).
+pub fn xaf_splice_at_p(s: String, i: i64, end: i64) -> bool {
+    ((al_at(s, i) == 44) && ((al_wrap((i + 1)) < end) && (al_at(s, al_wrap((i + 1))) == 64)))
+}
+
 /// Mode after consuming s[i,end). A `;` outside a literal skips to the end of its line. Mode 1 never survives a line end.
 pub fn xaf_scan_mode(s: Val, i: Val, end: Val, m: Val, esc: Val) -> Val {
     if (i >= end) {
@@ -243,6 +249,8 @@ pub fn xaf_scan_mode(s: Val, i: Val, end: Val, m: Val, esc: Val) -> Val {
             } else {
                 xaf_scan_mode(s, nl, end, None, None)
             }
+        } else if al_truthy(&(xaf_splice_at_p(s, i, end))) {
+            xaf_scan_mode(s, al_wrap((i + 2)), end, None, None)
         } else if (al_eq(m, 1) && (c == 124)) {
             xaf_scan_mode(s, al_wrap((i + 1)), end, 1, None)
         } else {
@@ -269,6 +277,8 @@ pub fn xaf_line_has_cmt_loop(s: Val, i: Val, n: Val, m: Val, esc: Val) -> Val {
             }
         } else if (c == 59) {
             true
+        } else if al_truthy(&(xaf_splice_at_p(s, i, n))) {
+            xaf_line_has_cmt_loop(s, al_wrap((i + 2)), n, None, None)
         } else if (al_eq(m, 1) && (c == 124)) {
             xaf_line_has_cmt_loop(s, al_wrap((i + 1)), n, 1, None)
         } else {

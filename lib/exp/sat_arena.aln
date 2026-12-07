@@ -138,7 +138,7 @@
   ;; Adds d to slot k of the affine vector variable m (k is evaluated twice and must not read m; d must not read m).
   (defmacro add-slot (m k d) (list 'let (list (list 'sa--old (list 'i32-vec-ref m k))) (list 'put m k (list 'fx+ 'sa--old d))))
 
-;; Largest packed vector the runtime allocates (i32-vec-make raises above it), and so the largest arena.
+  ;; Largest packed vector the runtime allocates (i32-vec-make raises above it), and so the largest arena.
   (def arena-max-words () -> i64 134217724)
 
   ;; Words before the normalized clause records: counts, then mark and mark-literal arrays of n + 1 words each.

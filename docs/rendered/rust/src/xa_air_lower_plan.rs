@@ -4933,6 +4933,8 @@ pub fn xa_air_l_step_sw_arm(arm_blks: Val, def_b: Val, def_body: Val, env: Val, 
 }
 
 /// Lower a planned fast-path `case`: partition by scrutinee tag into symbol PHF, fixnum switch/BST, and remaining chain.
+/// The symbol branch tests `h.is (kind symbol)`, so a constant scrutinee such as an inlined `nil` folds it away instead
+/// of leaving the symbol name loads in a dead block that the AIR verifier rejects.
 pub fn xa_air_l_emit_case_plan(subj: Val, plan: Val, env: Val, in_tail: Val, want_mv: Val, kstk: Val, st: Val) -> Val {
     let arms = nth(0, plan);
     let def_body = nth(1, plan);
@@ -4982,8 +4984,8 @@ pub fn xa_air_l_emit_case_plan(subj: Val, plan: Val, env: Val, in_tail: Val, wan
         let iss = xa_air_l_emit1(
             "cssm",
             "b1",
-            "l.eq",
-            vec![vec![sym("var"), head(tgr)], vec![sym("imm-i"), 3]],
+            "h.is",
+            vec![vec![sym("imm-kind"), "symbol"], vec![sym("var"), subj]],
             tail(tgr)
         );
         let sa = xa_air_l_close_blk(xa_air_l_br_term(head(iss), sym_b, chk_b, tail(iss)), tail(iss));

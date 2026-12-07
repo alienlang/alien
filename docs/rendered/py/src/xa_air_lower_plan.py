@@ -3993,6 +3993,8 @@ def xa_air_l_step_sw_arm(arm_blks, def_b, def_body, env, in_tail, want_mv, jblk,
             return xa_air_l_eval_seq(body, env, in_tail, want_mv, cons([sym("switch-after-arm"), rem, def_b, def_body, env, in_tail, want_mv, jblk, jcnt], kstk), st1)
 
 # Lower a planned fast-path `case`: partition by scrutinee tag into symbol PHF, fixnum switch/BST, and remaining chain.
+# The symbol branch tests `h.is (kind symbol)`, so a constant scrutinee such as an inlined `nil` folds it away instead
+# of leaving the symbol name loads in a dead block that the AIR verifier rejects.
 def xa_air_l_emit_case_plan(subj, plan, env, in_tail, want_mv, kstk, st):
     arms = nth(0, plan)
     def_body = nth(1, plan)
@@ -4042,7 +4044,7 @@ def xa_air_l_emit_case_plan(subj, plan, env, in_tail, want_mv, kstk, st):
                                                             )(xa_air_l_open_blk_mut(chk_b, None, None, sb))
                                                     )(xa_air_l_symcase_emit(sym_b, subj, sym_spec, ab_map, def_b, sa))
                                             )(xa_air_l_close_blk(xa_air_l_br_term(head(iss), sym_b, chk_b, tail(iss)), tail(iss)))
-                                    )(xa_air_l_emit1("cssm", "b1", "l.eq", [[sym("var"), head(tgr)], [sym("imm-i"), 3]], tail(tgr)))
+                                    )(xa_air_l_emit1("cssm", "b1", "h.is", [[sym("imm-kind"), "symbol"], [sym("var"), subj]], tail(tgr)))
                             )(xa_air_l_emit1("cstg", "i64", "l.and", [[sym("var"), head(wr)], [sym("imm-i"), 7]], tail(wr)))
                     )(xa_air_l_emit1("csw", "i64", "l.val.bits", [[sym("var"), subj]], tail(brc)))
             )(head(brc))

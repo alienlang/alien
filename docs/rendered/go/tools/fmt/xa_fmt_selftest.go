@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 46 fns, 0 structs | 42 effectful]
-// effects: sys-exec=15
+// [Alien pure view (go) | 49 fns, 0 structs | 45 effectful]
+// effects: sys-exec=21
 package alien
 
 // Alien semantics helpers used below
@@ -168,6 +168,8 @@ func xafCollectCmtsLoop(s string, i int64, n int64, acc XafStrlist) XafStrlist {
 			} else {
 				return reverse(acc)
 			}
+		} else if alTruthy(xafSpliceAtP(s, p, n)) {
+			return xafCollectCmtsLoop(s, alWrap((p + 2)), n, acc)
 		} else {
 			end := bytesScanAtom(s, p)
 			return xafCollectCmtsLoop(
@@ -204,9 +206,12 @@ func xafStCase(name string, src string, expected string, flags []any) bool {
 	} else if (!(alTruthy(xafCheckCommentsPreserved(src, out)))) {
 		print(alCat("[FAIL] ", name, ": comment mismatch"))
 		return nil
+	} else if (!(alEq((!alTruthy(chg)), alEqual(src, out)))) {
+		print(alCat("[FAIL] ", name, ": change flag disagrees with the output bytes"))
+		return nil
 	} else {
-		ok2, _, out2 := xafFormatSource(out, flags)
-		if ((ok2 == nil) || (!(alEqual(out2, out)))) {
+		ok2, chg2, out2 := xafFormatSource(out, flags)
+		if ((ok2 == nil) || alTruthy(chg2) || (!(alEqual(out2, out)))) {
 			print(alCat("[FAIL] ", name, ": not idempotent\n", out2))
 			return nil
 		} else {
@@ -227,8 +232,8 @@ func xafStCmtOk(name string, src string, flags []any) bool {
 		print(alCat("[FAIL] ", name, ": comment mismatch\n  got:\n", out))
 		return nil
 	} else {
-		ok2, _, out2 := xafFormatSource(out, flags)
-		if ((ok2 == nil) || (!(alEqual(out2, out)))) {
+		ok2, chg2, out2 := xafFormatSource(out, flags)
+		if ((ok2 == nil) || alTruthy(chg2) || (!(alEqual(out2, out)))) {
 			print(alCat("[FAIL] ", name, ": not idempotent\n  out1:\n", out, "\n  out2:\n", out2))
 			return nil
 		} else {
@@ -2660,6 +2665,195 @@ func xafRunWaveT12SelfTests() any {
 	)
 }
 
+// Regression: on a mis-indented file `--check` exits 1, `-i` writes exactly the stdout output, and `--check` then passes.
+// local
+// !caps: (!io !fs !exec)
+func xafStIndentCli() any {
+	d0 := sysExec(
+		[]any{
+			"/bin/sh",
+			"-c",
+			"PATH=/usr/bin:/bin; d=$(mktemp -d \"${TMPDIR:-/tmp}/xaf_in.XXXXXX\") && printf %s \"$d\"",
+		},
+		"",
+	)
+	d := nth(1, d0)
+	self := sysReadlink("/proc/self/exe")
+	f := alCat(d, "/mis.aln")
+	_w := writeFile(f, "(module m\n(def g ()\n        1))\n")
+	rCheck := sysExec([]any{self, "--check", f}, "")
+	rOut := sysExec([]any{self, f}, "")
+	rFix := sysExec([]any{self, "-i", f}, "")
+	fixed := readFile(f)
+	rAgain := sysExec([]any{self, "--check", f}, "")
+	_rm := sysExec([]any{"/bin/sh", "-c", "PATH=/usr/bin:/bin; rm -rf -- \"$1\"", "_", d}, "")
+	ok := ((nth(0, d0) == 0) &&
+		(nth(0, rCheck) == 1) &&
+		(stringFind(nth(1, rCheck), "[DIFF]", 0) >= 0) &&
+		(nth(0, rOut) == 0) &&
+		alEqual(nth(1, rOut), "(module m\n  (def g ()\n    1))\n") &&
+		(nth(0, rFix) == 0) &&
+		alEqual(fixed, nth(1, rOut)) &&
+		(nth(0, rAgain) == 0))
+	print(alCat(func() any { if alTruthy(ok) { return "  [PASS] " }; return "[FAIL] " }(), "indent-cli-check-exit-1-and-in-place-matches-stdout"))
+	return ok
+}
+
+// Regression (`--check` passed mis-indented files): every mode canonicalizes structural indentation, moving top-level
+// forms, module bodies and definition bodies to the emitter's columns while header continuations, deeper layout and
+// the bytes of multi-line literals stay as written, in small files and in large streamed ones.
+// local
+// !caps: (!io !fs !exec)
+func xafStIndentCanon() any {
+	all := []any{true, true, true, true, nil, nil}
+	big := xafStRepeat(300, "(def pad (x)\n  (list x x))\n", nil)
+	return xafAllPass(
+		xafStCase("indent-def-body-over-indented", "(def f ()\n        1)\n", "(def f ()\n  1)\n", all),
+		xafStCase(
+			"indent-module-items-and-docblock-at-column-0",
+			"(module m\n;; Doc.\n(def- g ((x i64)) -> bool\n  (fx> x 0)))\n",
+			"(module m\n  ;; Doc.\n  (def- g ((x i64)) -> bool\n    (fx> x 0)))\n",
+			all,
+		),
+		xafStCase(
+			"indent-module-def-body-over-indented",
+			"(module m\n  (def- k ((s str)) -> bool\n            (and (p s) (q s))))\n",
+			"(module m\n  (def- k ((s str)) -> bool\n    (and (p s) (q s))))\n",
+			all,
+		),
+		xafStCase(
+			"indent-top-level-form-and-comment",
+			"  ;; Note.\n  (def f () 1)\n\n   (def g ()\n     2)\n",
+			";; Note.\n(def f () 1)\n\n(def g ()\n  2)\n",
+			all,
+		),
+		xafStCase(
+			"indent-shifted-module-carries-its-definitions",
+			"  (module m\n    (def f ()\n      1))\n",
+			"(module m\n  (def f ()\n    1))\n",
+			all,
+		),
+		xafStCase(
+			"indent-shift-keeps-inner-layout-and-literal-bytes",
+			"(def f ()\n      (list \"a\n  b\"\n            2))\n",
+			"(def f ()\n  (list \"a\n  b\"\n        2))\n",
+			all,
+		),
+		xafStCase(
+			"indent-def-comments-and-defmacro-body",
+			"(defmacro m (x)\n      x)\n(def f ()\n      ;; Lead.\n  1\n    ;; Trail.\n  )\n",
+			"(defmacro m (x)\n  x)\n(def f ()\n  ;; Lead.\n  1\n  ;; Trail.\n  )\n",
+			all,
+		),
+		xafStUnchanged(
+			"indent-header-continuations-and-deeper-layout-kept",
+			"(def f ((a i64)\n       (b i64))\n    -> i64 !io\n  (if (fx> a b)\n        a\n     b))\n",
+			all,
+		),
+		xafStCase(
+			"indent-then-flatten",
+			"(def f ()\n      (let ((a 1))\n        (let ((b 2))\n          (+ a b))))\n",
+			"(def f ()\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n",
+			all,
+		),
+		xafStCaseWithPrefix(
+			"indent-streamed-large-file",
+			big,
+			"(def h ()\n   (list 1 2))\n",
+			"(def h ()\n  (list 1 2))\n",
+			all,
+		),
+		xafStIndentCli(),
+	)
+}
+
+// Regression (review of the Section 5c pass): `,@` is one reader token, so a following bar opens a |symbol| literal. The
+// raw scanners read `@|` as a plain atom, so re-indenting rewrote multi-line literal bytes after `,@|...|` (also when a
+// flatten moved such a span), and a `;` inside `,@|a;b|` read as a comment (paren breaks, false comment drift).
+// local
+// !caps: (!io !fs !exec)
+func xafStSpliceLiterals() any {
+	all := []any{true, true, true, true, nil, nil}
+	return xafAllPass(
+		xafStCase(
+			"splice-bar-literal-reindent-keeps-literal-bytes",
+			"(def f ()\n      `(list ,@|foo\n    bar|))\n",
+			"(def f ()\n  `(list ,@|foo\n    bar|))\n",
+			all,
+		),
+		xafStCase(
+			"splice-bar-quote-does-not-desync-later-string",
+			"(def f ()\n      `(list ,@|a \"|)\n      \"real\n    string\")\n",
+			"(def f ()\n  `(list ,@|a \"|)\n  \"real\n    string\")\n",
+			all,
+		),
+		xafStCase(
+			"splice-bar-semicolon-is-not-a-comment-cond",
+			"(def f (x) (if x `(,@|a;b|) (if (not x) 1 2)))\n",
+			"(def f (x)\n  (cond\n    (x `(,@|a;b|))\n    ((not x) 1)\n    (t 2)))\n",
+			all,
+		),
+		xafStCase(
+			"splice-bar-semicolon-is-not-a-comment-letstar",
+			"(def f () (let ((x `(list ,@|a;b|))) (let ((y 1)) x)))\n",
+			"(def f ()\n  (let* ((x `(list ,@|a;b|))\n         (y 1))\n    x))\n",
+			all,
+		),
+		xafStCase(
+			"splice-bar-literal-survives-flatten-move",
+			"(def f ()\n  (let ((a 1))\n    (let ((b `(,@|x\n  y|)))\n      (list a b))))\n",
+			"(def f ()\n  (let* ((a 1)\n         (b `(,@|x\n  y|)))\n    (list a b)))\n",
+			all,
+		),
+		func() any {
+			ok := alAnd(
+				alEqual(xafScanMode(",@|foo", 0, 6, nil, nil), 124),
+				func() any {
+					return alAnd(
+						(xafScanMode("a,@|f|", 0, 6, nil, nil) == nil),
+						func() any {
+							return alAnd(
+								(xafScanMode(", @|foo", 0, 7, nil, nil) == nil),
+								func() any {
+									return alAnd(
+										(xafScanMode("a@|foo", 0, 6, nil, nil) == nil),
+										func() any {
+											return alAnd(
+												(xafLineHasCmtLoop("`(,@|a;b|)", 0, 10, nil, nil) == nil),
+												func() any {
+													return alAnd(
+														xafLineHasCmtLoop("`(,@a ;b", 0, 8, nil, nil),
+														func() any {
+															return alEqual(xafCollectCmtsLoop("`(,@|a;b|) ; real", 0, 17, nil), []any{"; real"})
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+			print(alCat(func() any { if alTruthy(ok) { return "  [PASS] " }; return "[FAIL] " }(), "splice-token-raw-scanners-match-reader"))
+			return ok
+		}(),
+		func() any {
+			ok := alAnd(
+				xafIndSameFormsP("(a\n      b)", "(a\n  b)"),
+				func() any {
+					return ((!(alTruthy(xafIndSameFormsP("(f |a\n  b|)", "(f |a\nb|)")))) &&
+						(!(alTruthy(xafIndSameFormsP("(f \"a\n  b\")", "(f \"a\nb\")")))))
+				},
+			)
+			print(alCat(func() any { if alTruthy(ok) { return "  [PASS] " }; return "[FAIL] " }(), "indent-normalize-one-reader-backstop"))
+			return ok
+		}(),
+	)
+}
+
 // Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery.
 // !caps: (!io !fs !exec !try)
 func xafRunSelfTest() any {
@@ -2667,6 +2861,8 @@ func xafRunSelfTest() any {
 		xafStCoreRewrites(),
 		xafStCoreScoping(),
 		xafStCoreReader(),
+		xafStIndentCanon(),
+		xafStSpliceLiterals(),
 		xafStAtomicGuards(),
 		xafStShebangEofStdout(),
 		xafStCliDiscoveryModes(),
@@ -2685,7 +2881,7 @@ func xafRunSelfTest() any {
 		xafRunWaveT18SelfTests(),
 	)
 	if alTruthy(ok) {
-		print("[PASS] alien-fmt self-test: 281/281 cases passed")
+		print("[PASS] alien-fmt self-test: 299/299 cases passed")
 		return 0
 	} else {
 		print("[FAIL] alien-fmt self-test failed")

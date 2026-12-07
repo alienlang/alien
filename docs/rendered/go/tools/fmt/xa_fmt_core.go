@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 146 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 147 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -408,6 +408,12 @@ func xafStepMode(c any) any {
 	}
 }
 
+// True when s[i] starts the two-byte `,@` reader token before `end`. Like parse-lisp, the scanners consume it whole and
+// stay at a token start, so `,@|a b|` opens a |symbol| literal (a lone `@` would instead begin a plain atom).
+func xafSpliceAtP(s string, i int64, end int64) bool {
+	return ((alAt(s, i) == 44) && (alWrap((i + 1)) < end) && (alAt(s, alWrap((i + 1))) == 64))
+}
+
 // Mode after consuming s[i,end). A `;` outside a literal skips to the end of its line. Mode 1 never survives a line end.
 func xafScanMode(s any, i any, end any, m any, esc any) any {
 	if (i >= end) {
@@ -435,6 +441,8 @@ func xafScanMode(s any, i any, end any, m any, esc any) any {
 			} else {
 				return xafScanMode(s, nl, end, nil, nil)
 			}
+		} else if alTruthy(xafSpliceAtP(s, i, end)) {
+			return xafScanMode(s, alWrap((i + 2)), end, nil, nil)
 		} else if (alEq(m, 1) && (c == 124)) {
 			return xafScanMode(s, alWrap((i + 1)), end, 1, nil)
 		} else {
@@ -461,6 +469,8 @@ func xafLineHasCmtLoop(s any, i any, n any, m any, esc any) any {
 			}
 		} else if (c == 59) {
 			return true
+		} else if alTruthy(xafSpliceAtP(s, i, n)) {
+			return xafLineHasCmtLoop(s, alWrap((i + 2)), n, nil, nil)
 		} else if (alEq(m, 1) && (c == 124)) {
 			return xafLineHasCmtLoop(s, alWrap((i + 1)), n, 1, nil)
 		} else {

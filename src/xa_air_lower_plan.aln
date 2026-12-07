@@ -2819,6 +2819,8 @@
           st1)))))
 
 ;; Lower a planned fast-path `case`: partition by scrutinee tag into symbol PHF, fixnum switch/BST, and remaining chain.
+;; The symbol branch tests `h.is (kind symbol)`, so a constant scrutinee such as an inlined `nil` folds it away instead
+;; of leaving the symbol name loads in a dead block that the AIR verifier rejects.
 (def xa-air-l-emit-case-plan (subj plan env in-tail want-mv kstk st)
   (let* ((arms (nth 0 plan))
          (def-body (nth 1 plan))
@@ -2848,7 +2850,7 @@
                         (chk-b (car brc))
                         (wr (xa-air-l-emit1 "csw" "i64" "l.val.bits" (list (list 'var subj)) (cdr brc)))
                         (tgr (xa-air-l-emit1 "cstg" "i64" "l.and" (list (list 'var (car wr)) (list 'imm-i 7)) (cdr wr)))
-                        (iss (xa-air-l-emit1 "cssm" "b1" "l.eq" (list (list 'var (car tgr)) (list 'imm-i 3)) (cdr tgr)))
+                        (iss (xa-air-l-emit1 "cssm" "b1" "h.is" (list (list 'imm-kind "symbol") (list 'var subj)) (cdr tgr)))
                         (sa (xa-air-l-close-blk (xa-air-l-br-term (car iss) sym-b chk-b (cdr iss)) (cdr iss)))
                         (sb (xa-air-l-symcase-emit sym-b subj sym-spec ab-map def-b sa))
                         (sc (xa-air-l-open-blk-mut chk-b nil nil sb))

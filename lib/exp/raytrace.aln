@@ -178,7 +178,7 @@
             (z (f64- (f64* 2.0 (rnd ss (fx+ base (fx+ (fx* 3 i) 2)))) 1.0)))
         (if (f64< (f64+ (f64+ (f64* x x) (f64* y y)) (f64* z z)) 1.0) i (ball-attempt ss base (fx+ i 1))))))
 
-;; Lambertian bounce: next-event estimation, then a cosine-weighted direction (Malley's method on a rejection-
+  ;; Lambertian bounce: next-event estimation, then a cosine-weighted direction (Malley's method on a rejection-
   ;; sampled disk; the disk center when all 16 attempts fail) and throughput *= albedo. Value selections happen in
   ;; tail calls so no f64 is boxed.
   (def- lambert-bounce ((b bvh/Bvh) (st !f64-vec) (mats f64-vec) (lights f64-vec) (cdf f64-vec) (ss i64) (base i64) (mi i64)) -> !f64-vec
@@ -209,7 +209,7 @@
            (tb (f64* (f64-vec-ref st 18) (f64-vec-ref mats (fx+ am 3)))))
       (f64-vec-set (set3 (set-ray st ox oy oz dx dy dz) 16 tr tg tb) 31 0.0)))
 
-;; Metal bounce: mirror reflection perturbed by roughness times a point in the unit ball (the center when all 16
+  ;; Metal bounce: mirror reflection perturbed by roughness times a point in the unit ball (the center when all 16
   ;; attempts fail), renormalized; a reflection below the surface is absorbed (alive flag cleared).
   (def- metal-bounce ((st !f64-vec) (mats f64-vec) (ss i64) (base i64) (mi i64)) -> !f64-vec
     (let ((k (ball-attempt ss (fx+ base 5) 0)))
@@ -270,7 +270,7 @@
                (k (f64- 0.0 (f64sqrt (f64* k0 (f64 (if (f64< k0 0.0) -1 1)))))))
           (set3 (set-ray st ox oy oz (f64+ px (f64* k nx)) (f64+ py (f64* k ny)) (f64+ pz (f64* k nz))) 16 tr tg tb)))))
 
-;; Russian roulette from depth 3: survival probability max(throughput) clamped to [0.05, 0.95]; survivors are
+  ;; Russian roulette from depth 3: survival probability max(throughput) clamped to [0.05, 0.95]; survivors are
   ;; reweighted by 1 / probability, others clear the alive flag (maxima selected in tail calls).
   (def- roulette ((st !f64-vec) (ss i64) (base i64) (depth i64)) -> !f64-vec
     (if (fx< depth 3) st

@@ -344,7 +344,7 @@
     (rtree-query-bbox tr x y x y))
 
   ;; ---------------------------------------------------------------------------
-;; Exact k nearest neighbors (best-first search, binary min-heap of (d, key) pairs)
+  ;; Exact k nearest neighbors (best-first search, binary min-heap of (d, key) pairs)
   ;; ---------------------------------------------------------------------------
   ;; Heap lanes: 0 size, 1 unused; slot s >= 1 at lanes 2s (squared distance) and 2s + 1 (key). The key packs
   ;; kind * 2^32 + id (kind 0 = node with its index, 1 = entry with its original id), exact in an f64, so ordering
