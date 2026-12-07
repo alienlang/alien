@@ -32,8 +32,8 @@
 %% Fixed-shape command tuple storing tag, key, expected/current value, and replacement value.
 -type raftcommand() :: {atom(), string(), string(), string()}.
 
-%% Typed result payload returned to a client for one correlated request reference.
-%% -type raftresult() :: {resbool, boolean()} | {resval, string() | nil} | {resnotleader, integer()} | {resleader, integer()} | {resstate, raftnodestate() | nil} | {resvoters, list(integer())} | {resstats, integer(), integer(), integer(), integer()}.
+%% Typed result payload for one correlated request (ResNotReady: a leader whose current-term no-op is uncommitted).
+%% -type raftresult() :: {resbool, boolean()} | {resval, string() | nil} | {resnotleader, integer()} | {resnotready} | {resleader, integer()} | {resstate, raftnodestate() | nil} | {resvoters, list(integer())} | {resstats, integer(), integer(), integer(), integer()}.
 
 %% Reply messages delivered to client actors; every RaftReply carries its request reference.
 %% -type raftreplycontrol() :: {raftrefreply, integer()} | {raftreply, integer(), raftresult()}.
@@ -1910,7 +1910,7 @@ node_handle_client(Rt, ReplyTo, Ref, Req) ->
         false ->
             case Req of
                 {clientwrite, Cmd} -> case (not al_truthy(raft_read_ready(St))) of
-                    true -> (ReplyTo ! {raftreply, Ref, {resnotleader, raftnodestate_id(St)}}),
+                    true -> (ReplyTo ! {raftreply, Ref, {resnotready}}),
                     Rt;
                     false -> case al_truthy(config_cmd_p(Cmd)) of
                         true -> handle_config_write(Rt, ReplyTo, Ref, Cmd);
@@ -2837,8 +2837,8 @@ sleep_ms(Ms) ->
         true
     end.
 
-%% Route one client request (target -1 = discovered leader) with a strict per-attempt deadline;
-%% untargeted calls retry redirects while budget remains.
+%% Route one client request (target -1 = discovered leader) with a strict per-attempt deadline; while budget
+%% remains, untargeted calls retry redirects and every call retries a leader that is not yet ready.
 % local
 % !caps: !actors
 % -spec client_call(raftcluster(), integer(), raftclientreq(), integer()) -> raftresult() | nil.
@@ -2852,10 +2852,10 @@ client_call(Cluster, Target, Req, Budget) ->
             Res = await_reply(Ref, Budget),
             case (Res =:= nil orelse Res =:= []) of
                 true -> nil;
-                false -> case ((Target < 0) andalso
-                    (Budget > 20) andalso
+                false -> case ((Budget > 20) andalso
                     al_truthy(case Res of
-                        {resnotleader, _} -> true;
+                        {resnotleader, _} -> (Target < 0);
+                        {resnotready} -> true;
                         _ -> nil
                     end)) of
                     true -> sleep_ms(15),

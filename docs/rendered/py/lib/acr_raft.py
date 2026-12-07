@@ -87,7 +87,7 @@ class AcrRaft__RaftNodeState:
     match_index: dict[int, int]
     alive: bool
 
-# Typed result payload returned to a client for one correlated request reference.
+# Typed result payload for one correlated request (ResNotReady: a leader whose current-term no-op is uncommitted).
 @dataclass(frozen=True)
 class AcrRaft__ResBool:
     ok: bool
@@ -99,6 +99,10 @@ class AcrRaft__ResVal:
 @dataclass(frozen=True)
 class AcrRaft__ResNotLeader:
     hint: int
+
+@dataclass(frozen=True)
+class AcrRaft__ResNotReady:
+    pass
 
 @dataclass(frozen=True)
 class AcrRaft__ResLeader:
@@ -119,7 +123,7 @@ class AcrRaft__ResStats:
     duplicated: int
     reordered: int
 
-AcrRaft__RaftResult = AcrRaft__ResBool | AcrRaft__ResVal | AcrRaft__ResNotLeader | AcrRaft__ResLeader | AcrRaft__ResState | AcrRaft__ResVoters | AcrRaft__ResStats
+AcrRaft__RaftResult = AcrRaft__ResBool | AcrRaft__ResVal | AcrRaft__ResNotLeader | AcrRaft__ResNotReady | AcrRaft__ResLeader | AcrRaft__ResState | AcrRaft__ResVoters | AcrRaft__ResStats
 
 # Reply messages delivered to client actors; every RaftReply carries its request reference.
 @dataclass(frozen=True)
@@ -1949,7 +1953,7 @@ def acr_raft__node_handle_client(rt: AcrRaft__RaftNodeRt, reply_to: Pid[AcrRaft_
         match req:
             case AcrRaft__ClientWrite(cmd):
                 if (not al_truthy(acr_raft__raft_read_ready(st))):
-                    send(reply_to, AcrRaft__RaftReply(ref, AcrRaft__ResNotLeader(acr_raft__raftnodestate_id(st))))
+                    send(reply_to, AcrRaft__RaftReply(ref, AcrRaft__ResNotReady()))
                     return rt
                 elif al_truthy(acr_raft__config_cmd_p(cmd)):
                     return acr_raft__handle_config_write(rt, reply_to, ref, cmd)
@@ -2805,8 +2809,8 @@ def acr_raft__sleep_ms(ms: int) -> bool:
     else:
         return None
 
-# Route one client request (target -1 = discovered leader) with a strict per-attempt deadline;
-# untargeted calls retry redirects while budget remains.
+# Route one client request (target -1 = discovered leader) with a strict per-attempt deadline; while budget
+# remains, untargeted calls retry redirects and every call retries a leader that is not yet ready.
 # local
 # !caps: !actors
 def acr_raft__client_call(cluster: AcrRaft__RaftCluster, target: int, req: AcrRaft__RaftClientReq, budget: int) -> AcrRaft__RaftResult | None:
@@ -2819,9 +2823,12 @@ def acr_raft__client_call(cluster: AcrRaft__RaftCluster, target: int, req: AcrRa
         res = acr_raft__await_reply(ref_2, budget)
         if (res is None):
             return None
-        elif ((target < 0) and
-            (budget > 20) and
-            al_truthy((lambda __xar_m: (True if isinstance(__xar_m, AcrRaft__ResNotLeader) else None))(res))):
+        elif ((budget > 20) and
+            al_truthy((lambda __xar_m: (
+                al_bool((target < 0))
+                if isinstance(__xar_m, AcrRaft__ResNotLeader)
+                else (True if isinstance(__xar_m, AcrRaft__ResNotReady) else None)
+            ))(res))):
             acr_raft__sleep_ms(15)
             return acr_raft__client_call(cluster, target, req, al_wrap((budget - 20)))
         else:
