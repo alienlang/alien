@@ -120,8 +120,6 @@ xa_acr_rt_data_config_ir(Acc) ->
         quad_data(0),
         label("acr_tcp_cur"),
         quad_data(0),
-        label("acr_tcp_end"),
-        quad_data(0),
         label("acr_tcp_batches"),
         quad_data(0),
         label("acr_tc_cache"),
@@ -549,7 +547,6 @@ xa_acr_rt_data_labels() ->
         "acr_tcp_lock",
         "acr_tcp_free",
         "acr_tcp_cur",
-        "acr_tcp_end",
         "acr_tcp_batches",
         "acr_tc_attached",
         "acr_tc_cache",
@@ -840,7 +837,7 @@ xa_acr_rt_nursery_routines() ->
         [
             routine,
             "rt_acr_nursery_grow",
-            [[ns, i64], [size, i64]],
+            [[ns, i64], [size, i64], [large, i64]],
             '->',
             [i64],
             [attrs, noguard],
@@ -848,7 +845,8 @@ xa_acr_rt_nursery_routines() ->
                 'let*',
                 [
                     [tc, i64, ['tc-load', base]],
-                    [cap, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_nursery_max"]], 0]],
+                    [policy, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_nursery_max"]], 0]],
+                    [cap, i64, ['if', ['<', policy, 0], ['-', 0, policy], policy]],
                     [base_size, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_nursery_bytes"]], 0]]
                 ],
                 [
@@ -868,15 +866,31 @@ xa_acr_rt_nursery_routines() ->
                 [
                     'let*',
                     [
+                        [target, i64, ['if', ['u<', [shl, size, 1], cap], [shl, size, 1], cap]],
+                        [
+                            next,
+                            i64,
+                            [
+                                'if',
+                                [
+                                    'and',
+                                    ['<', policy, 0],
+                                    ['u>', target, 65536],
+                                    ['==', large, 0],
+                                    ['u>', ['*', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_live_actors"]], 0], target], 4194304]
+                                ],
+                                65536,
+                                target
+                            ]
+                        ],
                         [act, i64, [load, i64, ['i64->ptr', tc], 122888]],
                         [stk, i64, ['if', ['==', act, 0], 0, [load, i64, ['i64->ptr', act], 40]]]
                     ],
-                    ['if', ['==', stk, 0], [ret, 0]],
+                    ['if', ['or', ['==', stk, 0], ['u>=', size, next]], [ret, 0]],
                     [
                         'let*',
                         [
                             [cns, i64, ['+', ['+', stk, [load, i64, ['i64->ptr', act], 48]], 3456]],
-                            [next, i64, ['if', ['u<', [shl, size, 1], cap], [shl, size, 1], cap]],
                             [mem, i64, [sys, mmap, 0, next, 3, 34, -1, 0]]
                         ],
                         ['if', ['or', ['<=', mem, 0], ['u>', mem, -4096]], [ret, 0]],
@@ -3256,6 +3270,7 @@ xa_acr_rt_forms() ->
 % local
 xa_acr_rt_expected_sigs_w9b() ->
     [
+        ["rt_acr_tc_bump", ["i64"], ["i64"]],
         ["rt_acr_tc_get_ex", nil, ["i64", "i64"]],
         ["rt_acr_tc_alloc_ex", nil, ["i64", "i64"]],
         ["rt_acr_cap_pgz", nil, ["i64"]],
@@ -3278,7 +3293,7 @@ xa_acr_rt_expected_sigs_w9b() ->
         ["rt_acr_old_pool_trim_idle", ["i64", "i64", "i64", "i64"], nil],
         ["rt_acr_old_pool_drain", nil, nil],
         ["rt_acr_gc_run", nil, nil],
-        ["rt_acr_nursery_grow", ["i64", "i64"], ["i64"]],
+        ["rt_acr_nursery_grow", ["i64", "i64", "i64"], ["i64"]],
         ["rt_acr_nursery_unspill", ["i64", "i64"], nil],
         ["rt_acr_auxv_ehdr", nil, ["i64"]],
         ["rt_acr_vdso_cstr_eq", ["i64", "i64"], ["i64"]],
