@@ -97,7 +97,7 @@ make check        # full gate: test + examples + verify
 
 ### Building & Testing Without `make`
 
-`make` itself ([`Makefile`](../Makefile)) is optional. Once `build/alien-compiler` exists, build each native tool with the command its Makefile rule runs: `build/alien-compiler --call <entry> --aln-file-arg tools/<source>.aln --out-elf build/<tool>`, where `<entry>` is the packed-ELF compiler entry named in that rule (`build/alien-eval` uses its own evaluator entry). `build/alien-runner` ([`tools/xa_run_tests.aln`](../tools/xa_run_tests.aln), which imports `lib/exp/*`) is compiled through the CLI, and every gate runs through `build/alien-runner` (or [`./tools/xa_run_tests.aln`](../tools/xa_run_tests.aln) via `build/alien-run`):
+`make` itself ([`Makefile`](../Makefile)) is optional. Once `build/alien-compiler` exists, build each native tool with the command its Makefile rule runs: `build/alien-compiler --call <entry> --aln-file-arg tools/<source>.aln --out-elf build/<tool>`, where `<entry>` is the packed-ELF compiler entry named in that rule (`build/alien-eval` uses its own evaluator entry). The CLI builds `build/alien-runner` from [`tools/xa_run_tests.aln`](../tools/xa_run_tests.aln), which imports [`tools/xa_run_tests_exp.aln`](../tools/xa_run_tests_exp.aln) for the experimental suite manifests. Every gate runs through `build/alien-runner` (or [`./tools/xa_run_tests.aln`](../tools/xa_run_tests.aln) via `build/alien-run`):
 
 ```sh
 # Build alien-runner (importing lib/exp/*)
