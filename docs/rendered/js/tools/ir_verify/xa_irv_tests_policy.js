@@ -887,7 +887,8 @@ function xavRunRslotsUbndUnitTests(rtA) {
   null,
   new Map(),
   rtA,
-  new Map()
+  new Map(),
+  0n
 );
   if ((!(al_eq(xavRsGet(xavRslotsMerge(a18, 0n), -160n), true) &&
     al_eq(xavRsGet(xavRslotsMerge(a19, 0n), -168n), true) &&
@@ -2886,7 +2887,10 @@ function xavFuzzGenProvNeg(i, s) {
   }
 }
 
-/** Family E generator: craft a randomized VALID pure MIR function (must pass both Tier A and Tier B --strict-unpriv). */
+/**
+ * Family E generator: craft a randomized VALID pure MIR function (must pass both Tier A and Tier B --strict-unpriv);
+ * its input register is never r10, which a root entrypoint may not read (xav-env-ungrounded).
+ */
 // local
 /** @param {bigint} i @param {bigint} s @returns {readonly unknown[]} */
 function xavFuzzGenValidPos(i, s) {
@@ -2895,7 +2899,7 @@ function xavFuzzGenValidPos(i, s) {
   const tlbl = ("xjtbl_fze_" + al_str(i));
   const albl = ("xjta_fze_" + al_str(i));
   const dlbl = ("xjtd_fze_" + al_str(i));
-  const ireg = xavFuzzPick([0n, 1n, 2n, 6n, 7n, 8n, 9n, 10n], s);
+  const ireg = xavFuzzPick([0n, 1n, 2n, 6n, 7n, 8n, 9n], s);
   const mode = al_mod(s1, 4n);
   switch (mode) {
     case 0n:

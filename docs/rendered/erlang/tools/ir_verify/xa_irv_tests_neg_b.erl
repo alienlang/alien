@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 24 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 26 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_air_negative_tests/0]).
 
@@ -9927,6 +9927,534 @@ xav_air_neg_group_42() ->
         ]]
     ].
 
+%% Negative suite group 43 (W8-1 x86-64 closure provenance and root entrypoints): an indirect closure transfer passes
+%% the very closure its code word came from as the environment r10, a root entrypoint never reads r10, and a cold fuel
+%% trap stub only calls or jumps to rt_sandbox_fuel_err.
+% local
+% -spec xav_air_neg_group_43() -> list().
+xav_air_neg_group_43() ->
+    [
+        xav_amir_neg(
+            "air-mir-neg-w8-mixed-jmpr",
+            "xfn_w8c_1",
+            0,
+            true,
+            [0, "xfn_w8c_1"],
+            [14, 11, 7, -4],
+            [13, 11, 7],
+            [5, "ne", ".Lw8x"],
+            [14, 11, 6, -4],
+            [13, 11, 7],
+            [5, "ne", ".Lw8x"],
+            [2, 11, 7, 4],
+            [1, 10, 6],
+            [60, 11],
+            [0, ".Lw8x"],
+            [21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-w8-mixed-callr",
+            "xfn_w8c_2",
+            0,
+            true,
+            [0, "xfn_w8c_2"],
+            [18, 5],
+            [1, 5, 4],
+            [20, 0],
+            [14, 11, 7, -4],
+            [13, 11, 7],
+            [5, "ne", ".Lw8x"],
+            [14, 11, 6, -4],
+            [13, 11, 7],
+            [5, "ne", ".Lw8x"],
+            [2, 11, 7, 4],
+            [1, 10, 6],
+            [59, 11],
+            [0, ".Lw8x"],
+            [1, 4, 5],
+            [19, 5],
+            [21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-w8-mixed-tailguard",
+            "xfn_w8c_3",
+            0,
+            true,
+            [0, "xfn_w8c_3"],
+            [14, 11, 7, -4],
+            [13, 11, 7],
+            [5, "ne", ".Lw8x"],
+            [14, 11, 6, -4],
+            [13, 11, 7],
+            [5, "ne", ".Lw8x"],
+            [2, 11, 7, 4],
+            [1, 10, 6],
+            [4, 0, 1],
+            [7, "rt_tail_guard"],
+            [0, ".Lw8x"],
+            [21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-w8-env-swap-after-load",
+            "xfn_w8c_4",
+            0,
+            true,
+            [0, "xfn_w8c_4"],
+            [14, 11, 7, -4],
+            [13, 11, 7],
+            [5, "ne", ".Lw8x"],
+            [14, 11, 6, -4],
+            [13, 11, 7],
+            [5, "ne", ".Lw8x"],
+            [1, 10, 7],
+            [2, 11, 10, 4],
+            [1, 10, 6],
+            [60, 11],
+            [0, ".Lw8x"],
+            [21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-w8-stale-env-copy",
+            "xfn_w8c_5",
+            0,
+            true,
+            [0, "xfn_w8c_5"],
+            [14, 11, 7, -4],
+            [13, 11, 7],
+            [5, "ne", ".Lw8x"],
+            [14, 11, 6, -4],
+            [13, 11, 7],
+            [5, "ne", ".Lw8x"],
+            [1, 10, 7],
+            [1, 1, 10],
+            [1, 10, 6],
+            [2, 11, 1, 4],
+            [60, 11],
+            [0, ".Lw8x"],
+            [21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-w8-cmov-env",
+            "xfn_w8c_6",
+            0,
+            true,
+            [0, "xfn_w8c_6"],
+            [14, 11, 7, -4],
+            [13, 11, 7],
+            [5, "ne", ".Lw8x"],
+            [14, 11, 6, -4],
+            [13, 11, 7],
+            [5, "ne", ".Lw8x"],
+            [1, 10, 7],
+            [10, 2, 0],
+            [76, "e", 10, 6],
+            [2, 11, 7, 4],
+            [60, 11],
+            [0, ".Lw8x"],
+            [21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-w8-merge-env",
+            "xfn_w8c_7",
+            0,
+            true,
+            [0, "xfn_w8c_7"],
+            [14, 11, 7, -4],
+            [13, 11, 7],
+            [5, "ne", ".Lw8x"],
+            [14, 11, 6, -4],
+            [13, 11, 7],
+            [5, "ne", ".Lw8x"],
+            [10, 2, 0],
+            [5, "e", ".Lw8a"],
+            [1, 10, 7],
+            [7, ".Lw8b"],
+            [0, ".Lw8a"],
+            [1, 10, 6],
+            [0, ".Lw8b"],
+            [2, 11, 7, 4],
+            [60, 11],
+            [0, ".Lw8x"],
+            [21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-w8-pop-env",
+            "xfn_w8c_8",
+            0,
+            true,
+            [0, "xfn_w8c_8"],
+            [14, 11, 7, -4],
+            [13, 11, 7],
+            [5, "ne", ".Lw8x"],
+            [14, 11, 6, -4],
+            [13, 11, 7],
+            [5, "ne", ".Lw8x"],
+            [18, 6],
+            [1, 10, 7],
+            [2, 11, 10, 4],
+            [19, 10],
+            [60, 11],
+            [0, ".Lw8x"],
+            [21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-w8-lea-env",
+            "xfn_w8c_9",
+            0,
+            true,
+            [0, "xfn_w8c_9"],
+            [14, 11, 7, -4],
+            [13, 11, 7],
+            [5, "ne", ".Lw8x"],
+            [14, 11, 6, -4],
+            [13, 11, 7],
+            [5, "ne", ".Lw8x"],
+            [2, 11, 7, 4],
+            [14, 10, 6, 0],
+            [60, 11],
+            [0, ".Lw8x"],
+            [21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-w8-root-reads-r10",
+            "xfn_w8c_10",
+            0,
+            true,
+            [0, "xfn_w8c_10"],
+            [2, 0, 10, 36],
+            [21]
+        ),
+        ["air-mir-neg-w8-root-forward" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                ["xfn_w8c_11", 0, 80, true, [[0, "xfn_w8c_11"], [7, "xfn_lam_w8c11"]]],
+                ["xfn_lam_w8c11", 0, 80, true, [[0, "xfn_lam_w8c11"], [2, 0, 10, 36], [21]]]
+            ]
+        ]],
+        ["air-mir-neg-w8-root-top-init" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                ["xfn___air_top_init", 0, 80, true, [[0, "xfn___air_top_init"], [2, 0, 10, 36], [21]]],
+                [
+                    "xfn_w8c_12",
+                    0,
+                    80,
+                    true,
+                    [
+                        [0, "xfn_w8c_12"],
+                        [14, 11, 7, -4],
+                        [13, 11, 7],
+                        [5, "ne", ".Lw8x"],
+                        [1, 10, 7],
+                        [7, "xfn___air_top_init"],
+                        [0, ".Lw8x"],
+                        [21]
+                    ]
+                ]
+            ]
+        ]],
+        xav_amir_neg(
+            "air-mir-neg-w8-root-callr-own-env",
+            "xfn_w8c_13",
+            0,
+            true,
+            [0, "xfn_w8c_13"],
+            [1, 7, 10],
+            [14, 11, 7, -4],
+            [13, 11, 7],
+            [5, "ne", ".Lw8x"],
+            [2, 11, 10, 4],
+            [60, 11],
+            [0, ".Lw8x"],
+            [21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-w8-fuel-stub-branch-back",
+            "xfn_w8c_14",
+            0,
+            true,
+            [0, "xfn_w8c_14"],
+            [18, 5],
+            [1, 5, 4],
+            [20, 0],
+            [4, 1, 0],
+            [0, ".Lw8l"],
+            [70, 11, 328],
+            [12, 11, 1],
+            [71, 328, 11],
+            [5, "l", ".Lsbf_w8"],
+            [11, 1, 8],
+            [10, 1, 80],
+            [5, "l", ".Lw8l"],
+            [1, 4, 5],
+            [19, 5],
+            [21],
+            [0, ".Lsbf_w8"],
+            [7, ".Lw8l"]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-w8-fuel-stub-jcc-back",
+            "xfn_w8c_15",
+            0,
+            true,
+            [0, "xfn_w8c_15"],
+            [18, 5],
+            [1, 5, 4],
+            [20, 0],
+            [4, 1, 0],
+            [0, ".Lw8l"],
+            [70, 11, 328],
+            [12, 11, 1],
+            [71, 328, 11],
+            [5, "l", ".Lsbf_w8"],
+            [11, 1, 8],
+            [10, 1, 80],
+            [5, "l", ".Lw8l"],
+            [1, 4, 5],
+            [19, 5],
+            [21],
+            [0, ".Lsbf_w8"],
+            [5, "ne", ".Lw8l"],
+            [9, "rt_sandbox_fuel_err"],
+            [75]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-w8-fuel-stub-label-chain",
+            "xfn_w8c_16",
+            0,
+            true,
+            [0, "xfn_w8c_16"],
+            [18, 5],
+            [1, 5, 4],
+            [20, 0],
+            [4, 1, 0],
+            [0, ".Lw8l"],
+            [70, 11, 328],
+            [12, 11, 1],
+            [71, 328, 11],
+            [5, "l", ".Lsbf_w8"],
+            [11, 1, 8],
+            [10, 1, 80],
+            [5, "l", ".Lw8l"],
+            [1, 4, 5],
+            [19, 5],
+            [21],
+            [0, ".Lsbf_w8"],
+            [0, ".Lsbf2_w8"],
+            [7, ".Lw8l"]
+        )
+    ].
+
+%% Negative suite group 44 (W8-1 review R2): a self-recursive r10 reader is a CFI sink of its own, environment readers
+%% need a verified producer (no dead lambda stub, reader-only cycle or named program entry), and malformed jump-table
+%% metadata is still refused by the fused pre-pass.
+% local
+% -spec xav_air_neg_group_44() -> list().
+xav_air_neg_group_44() ->
+    [
+        ["air-mir-neg-w8-self-recursive-env" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_w8c_17",
+                    0,
+                    80,
+                    true,
+                    [
+                        [0, "xfn_w8c_17"],
+                        [14, 11, 7, -4],
+                        [13, 11, 7],
+                        [5, "ne", ".Lw8x"],
+                        [1, 10, 7],
+                        [7, "xfn_w8c_17f"],
+                        [0, ".Lw8x"],
+                        [21]
+                    ]
+                ],
+                [
+                    "xfn_w8c_17f",
+                    0,
+                    80,
+                    true,
+                    [
+                        [0, "xfn_w8c_17f"],
+                        [2, 0, 10, 36],
+                        [10, 0, 0],
+                        [5, "e", ".Lw8q"],
+                        [4, 10, 4198400],
+                        [7, "xfn_w8c_17f"],
+                        [0, ".Lw8q"],
+                        [21]
+                    ]
+                ]
+            ]
+        ]],
+        ["air-mir-neg-w8-self-call-env" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_w8c_23",
+                    0,
+                    80,
+                    true,
+                    [
+                        [0, "xfn_w8c_23"],
+                        [14, 11, 7, -4],
+                        [13, 11, 7],
+                        [5, "ne", ".Lw8x"],
+                        [1, 10, 7],
+                        [7, "xfn_w8c_23f"],
+                        [0, ".Lw8x"],
+                        [21]
+                    ]
+                ],
+                [
+                    "xfn_w8c_23f",
+                    0,
+                    80,
+                    true,
+                    [
+                        [0, "xfn_w8c_23f"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [2, 0, 10, 36],
+                        [10, 0, 0],
+                        [5, "e", ".Lw8q"],
+                        [4, 10, 4198400],
+                        [9, "xfn_w8c_23f"],
+                        [0, ".Lw8q"],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ]
+            ]
+        ]],
+        ["air-mir-neg-w8-dead-lambda-stub" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                ["xfn_w8c_18", 0, 80, true, [[0, "xfn_w8c_18"], [2, 0, 10, 36], [21]]],
+                ["xfn_lam_w8c18", 0, 80, true, [[0, "xfn_lam_w8c18"], [7, "xfn_w8c_18"]]]
+            ]
+        ]],
+        ["air-mir-neg-w8-mutual-recursion" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_w8c_19a",
+                    0,
+                    80,
+                    true,
+                    [
+                        [0, "xfn_w8c_19a"],
+                        [2, 0, 10, 36],
+                        [10, 0, 0],
+                        [5, "e", ".Lw8a"],
+                        [7, "xfn_w8c_19b"],
+                        [0, ".Lw8a"],
+                        [21]
+                    ]
+                ],
+                [
+                    "xfn_w8c_19b",
+                    0,
+                    80,
+                    true,
+                    [
+                        [0, "xfn_w8c_19b"],
+                        [2, 0, 10, 36],
+                        [10, 0, 0],
+                        [5, "e", ".Lw8b"],
+                        [7, "xfn_w8c_19a"],
+                        [0, ".Lw8b"],
+                        [21]
+                    ]
+                ]
+            ]
+        ]],
+        ["air-mir-neg-w8-top-in-cycle" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                [
+                    "xfn___air_top_init",
+                    0,
+                    80,
+                    true,
+                    [
+                        [0, "xfn___air_top_init"],
+                        [2, 0, 10, 36],
+                        [10, 0, 0],
+                        [5, "e", ".Lw8a"],
+                        [7, "xfn_w8c_20b"],
+                        [0, ".Lw8a"],
+                        [21]
+                    ]
+                ],
+                [
+                    "xfn_w8c_20b",
+                    0,
+                    80,
+                    true,
+                    [
+                        [0, "xfn_w8c_20b"],
+                        [2, 0, 10, 36],
+                        [10, 0, 0],
+                        [5, "e", ".Lw8b"],
+                        [7, "xfn___air_top_init"],
+                        [0, ".Lw8b"],
+                        [21]
+                    ]
+                ],
+                [
+                    "xfn_w8c_20",
+                    0,
+                    80,
+                    true,
+                    [
+                        [0, "xfn_w8c_20"],
+                        [14, 11, 7, -4],
+                        [13, 11, 7],
+                        [5, "ne", ".Lw8x"],
+                        [1, 10, 7],
+                        [7, "xfn_w8c_20b"],
+                        [0, ".Lw8x"],
+                        [21]
+                    ]
+                ]
+            ]
+        ]],
+        ["air-mir-neg-w8-jtbls-not-list" | ['xa-air-mir-dump', "neg", nil, nil, [["xfn_w8c_21", 0, 80, true, [[0, "xfn_w8c_21"], [21]], 5]]]],
+        ["air-mir-neg-w8-jtbls-bad-entry" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [["xfn_w8c_22", 0, 80, true, [[0, "xfn_w8c_22"], [21]], [[1, 2], ["xjtbl_w8", 3]]]]
+        ]]
+    ].
+
 %% Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 xav_air_negative_tests() ->
     xav_amir_cat_segs(
@@ -9981,7 +10509,9 @@ xav_air_negative_tests() ->
             xav_air_negative_tests_r69_w10_ror(),
             xav_air_negative_tests_r71_rmw_partial(),
             xav_air_negative_tests_r73_low1_low2(),
-            xav_air_negative_tests_r75_low2()
+            xav_air_negative_tests_r75_low2(),
+            xav_air_neg_group_43(),
+            xav_air_neg_group_44()
         ],
         nil
     ).

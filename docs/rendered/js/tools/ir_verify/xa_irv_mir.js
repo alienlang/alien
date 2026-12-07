@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 125 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 124 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1663,9 +1663,10 @@ function xavAmirMemInfo(ins) {
  *                     bits 37..52 known non-nil non-fixnum GPR mask (`ptr60`), bit 53 sticky XMM taint (`k57`),
  *                     bit 54 sticky `xpc_*` counter taint (`k58`), bit 55 sticky writable-TC-word taint (`k59`),
  *                     bit 56 function-constant `need-ptr60` gate enabling `ptr60` / `'nfx-nil` refinement)
- *  14..16: cfa, cfb, cfm (closure CFI provenance and sandbox fuel facts, Section 9d in xa_irv_mir_policy.aln): built
- *                     fail-closed here (every GPR forged and static-derived, no guard, code-word, entry or fuel proof,
- *                     every frame and TC word forged) and set exactly by xav-amir-st-cfi after each instruction.
+ *  14..17: cfa, cfb, cfm, cfe (closure CFI provenance, closure-environment identity and sandbox fuel facts, Section
+ *                     9d in xa_irv_mir_policy.aln): built fail-closed here (every GPR forged and static-derived, no guard,
+ *                     code-word, entry, environment or fuel proof, every frame and TC word forged) and set exactly by
+ *                     xav-amir-mk-stf after each instruction.
  */
 /** @param {bigint} rsp @param {bigint} nslots @param {bigint} flags @param {bigint} amask @param {bigint} r12b @param {bigint} vk @param {XaiRslotsMap} rslots @param {bigint} aux @param {bigint} nfx @param {XaiFpMap} fpm @param {XaiIntIntMap} ubnds @param {bigint} um @param {bigint} cd @returns {XaiAmirSt} */
 function xavAmirMkSt(rsp, nslots, flags, amask, r12b, vk, rslots, soffs, aux, nfx, fpm, ubnds, um, cd) {
@@ -1686,7 +1687,8 @@ function xavAmirMkSt(rsp, nslots, flags, amask, r12b, vk, rslots, soffs, aux, nf
     cd,
     4294967295n,
     0n,
-    sym("all")
+    sym("all"),
+    0n
   ];
 }
 
@@ -2487,7 +2489,7 @@ function xavAmirSoffsEqP(a, b) {
   }
 }
 
-/** Check structural equality of two 17-slot AIR MIR abstract state vectors to detect worklist fixed-point convergence. */
+/** Check structural equality of two 18-slot AIR MIR abstract state vectors to detect worklist fixed-point convergence. */
 /** @param {XaiAmirSt} s1 @param {XaiAmirSt} s2 @returns {boolean} */
 function xavAmirStEqP(s1, s2) {
   return (
@@ -2500,32 +2502,36 @@ function xavAmirStEqP(s1, s2) {
               ? (
                 (al_at(s1, 15n) === al_at(s2, 15n))
                   ? (
-                    al_truthy(xavCfmEqP(al_at(s1, 16n), al_at(s2, 16n)))
+                    (al_at(s1, 17n) === al_at(s2, 17n))
                       ? (
-                        (al_at(s1, 1n) === al_at(s2, 1n))
+                        al_truthy(xavCfmEqP(al_at(s1, 16n), al_at(s2, 16n)))
                           ? (
-                            (al_at(s1, 2n) === al_at(s2, 2n))
+                            (al_at(s1, 1n) === al_at(s2, 1n))
                               ? (
-                                (al_at(s1, 3n) === al_at(s2, 3n))
+                                (al_at(s1, 2n) === al_at(s2, 2n))
                                   ? (
-                                    (al_at(s1, 4n) === al_at(s2, 4n))
+                                    (al_at(s1, 3n) === al_at(s2, 3n))
                                       ? (
-                                        (al_at(s1, 5n) === al_at(s2, 5n))
+                                        (al_at(s1, 4n) === al_at(s2, 4n))
                                           ? (
-                                            (al_at(s1, 8n) === al_at(s2, 8n))
+                                            (al_at(s1, 5n) === al_at(s2, 5n))
                                               ? (
-                                                (al_at(s1, 9n) === al_at(s2, 9n))
+                                                (al_at(s1, 8n) === al_at(s2, 8n))
                                                   ? (
-                                                    (al_at(s1, 12n) === al_at(s2, 12n))
+                                                    (al_at(s1, 9n) === al_at(s2, 9n))
                                                       ? (
-                                                        (al_at(s1, 13n) === al_at(s2, 13n))
+                                                        (al_at(s1, 12n) === al_at(s2, 12n))
                                                           ? (
-                                                            al_truthy(xavAmirSoffsEqP(al_at(s1, 7n), al_at(s2, 7n)))
+                                                            (al_at(s1, 13n) === al_at(s2, 13n))
                                                               ? (
-                                                                al_truthy(xavRslotsEqP(al_at(s1, 6n), al_at(s2, 6n)))
+                                                                al_truthy(xavAmirSoffsEqP(al_at(s1, 7n), al_at(s2, 7n)))
                                                                   ? (
-                                                                    al_truthy(xavFpmEqP(al_at(s1, 10n), al_at(s2, 10n)))
-                                                                      ? xavUbndEqP(al_at(s1, 11n), al_at(s1, 12n), al_at(s2, 11n), al_at(s2, 12n))
+                                                                    al_truthy(xavRslotsEqP(al_at(s1, 6n), al_at(s2, 6n)))
+                                                                      ? (
+                                                                        al_truthy(xavFpmEqP(al_at(s1, 10n), al_at(s2, 10n)))
+                                                                          ? xavUbndEqP(al_at(s1, 11n), al_at(s1, 12n), al_at(s2, 11n), al_at(s2, 12n))
+                                                                          : null
+                                                                      )
                                                                       : null
                                                                   )
                                                                   : null
@@ -2610,7 +2616,7 @@ function xavAmirStMerge(old, new_, fnName, blk) {
     const mfpm = xavFpmMerge(fpm1, fpm2);
     const mcd = xavCdJoin(al_at(old, 13n), al_at(new_, 13n));
     const [mub, mum] = xavUbndMerge(al_at(old, 11n), al_at(old, 12n), al_at(new_, 11n), al_at(new_, 12n));
-    const [mca, mcb, mcm] = xavAmirCfiJoin(old, new_);
+    const [mca, mcb, mcm, mce] = xavAmirCfiJoin(old, new_);
     if (((mns === ns1) &&
       (mfl === fl1) &&
       (mam === al_at(old, 3n)) &&
@@ -2625,15 +2631,30 @@ function xavAmirStMerge(old, new_, fnName, blk) {
       al_eq(mub, al_at(old, 11n)) &&
       (mca === al_at(old, 14n)) &&
       (mcb === al_at(old, 15n)) &&
-      al_eq(mcm, al_at(old, 16n)))) {
+      al_eq(mcm, al_at(old, 16n)) &&
+      (mce === al_at(old, 17n)))) {
       return [true, old];
     } else {
-      return [true, xavAmirStCfi(
-        xavAmirMkSt(rsp1, mns, mfl, mam, mb1, mvk, mrs, al_at(old, 7n), maux, mnfx, mfpm, mub, mum, mcd),
+      return [true, [
+        rsp1,
+        mns,
+        mfl,
+        mam,
+        mb1,
+        mvk,
+        mrs,
+        al_at(old, 7n),
+        maux,
+        mnfx,
+        mfpm,
+        mub,
+        mum,
+        mcd,
         mca,
         mcb,
-        mcm
-      )];
+        mcm,
+        mce
+      ]];
     }
   }
 }
@@ -3842,7 +3863,7 @@ function xavAmirHlblP(ins, prevIns, l2b) {
       ? (
         pairp(prevIns)
           ? (
-            al_equal(head(prevIns), 15n)
+            al_eq(head(prevIns), 15n)
               ? (
                 al_equal(nth(1n, prevIns), nth(3n, ins))
                   ? (
@@ -4140,11 +4161,11 @@ function xavAmirPairFpm(ins, prevIns, fpm) {
   const op = head(ins);
   if ((!pairp(prevIns))) {
     return fpm;
-  } else if (((op === 141n) && al_equal(head(prevIns), 140n) && al_equal(nth(2n, prevIns), nth(1n, ins)))) {
+  } else if (((op === 141n) && al_eq(head(prevIns), 140n) && al_equal(nth(2n, prevIns), nth(1n, ins)))) {
     return xavFpmDelMask(fpm, xavBit(nth(1n, ins)));
   } else if (((op === 76n) &&
     al_equal(nth(1n, ins), "e") &&
-    (al_equal(head(prevIns), 78n) || al_equal(head(prevIns), 139n)) &&
+    (al_eq(head(prevIns), 78n) || al_eq(head(prevIns), 139n)) &&
     al_equal(nth(1n, prevIns), nth(2n, ins)) &&
     (!(al_equal(nth(2n, prevIns), nth(1n, prevIns)))) &&
     (!(al_equal(nth(3n, ins), nth(2n, ins)))))) {
@@ -4295,30 +4316,6 @@ function xavAmirElblRegP(fpm, r) {
       )
     )
   );
-}
-
-/**
- * State `st` with every GPR that holds a local code label or exact label address (fpm keys 36, 37) raw: value kind 2
- * and no non-fixnum, header, fixnum or untag proof. A code or label address is never an Alien value, so no fixnum
- * guard, GC root slot or callee-saved root, header untag or catch-return delivery may treat it as one (a jump-table
- * word or a syscall's rcx would otherwise keep the kind its register had before).
- */
-// local
-/** @param {XaiAmirSt} st @returns {XaiAmirSt} */
-function xavAmirLlblRawSt(st) {
-  const fpm = al_at(st, 10n);
-  if ((al_len(fpm) === 0n)) {
-    return st;
-  } else {
-    const m = (al_map_get_or(fpm, 36n, 0n) | al_map_get_or(fpm, 37n, 0n));
-    if ((m === 0n)) {
-      return st;
-    } else {
-      const keep = ((m ^ 65535n) & 65535n);
-      const aux = al_at(st, 8n);
-      return xavAmirMkSt(al_at(st, 0n), al_at(st, 1n), al_at(st, 2n), al_at(st, 3n), al_at(st, 4n), xavVkClobberMaskLoop(al_at(st, 5n), m, 0n), al_at(st, 6n), al_at(st, 7n), xavAmirPackAux((aux & keep), ((aux >> 16n) & keep), ((aux >> 32n) & keep)), (al_at(st, 9n) & keep), fpm, al_at(st, 11n), al_at(st, 12n), xavCdClrPtr60(al_at(st, 13n), m));
-    }
-  }
 }
 
 /**
@@ -4551,7 +4548,7 @@ function xavAmirLlblStep(ins, prevIns, fpm, fpm1, l2b, rmask, wmask, codeLbls) {
 function xavAmirSetccZextP(ins, prevIns) {
   return (
     al_bool((head(ins) === 141n)) &&
-    (pairp(prevIns) && (al_equal(head(prevIns), 140n) && al_equal(nth(2n, prevIns), nth(1n, ins))))
+    (pairp(prevIns) && (al_eq(head(prevIns), 140n) && al_equal(nth(2n, prevIns), nth(1n, ins))))
   );
 }
 
@@ -4618,7 +4615,7 @@ function xavAmirStaticTagP(prevIns, r, tag, codeLbls) {
   return (
     pairp(prevIns)
       ? (
-        al_equal(head(prevIns), 15n)
+        al_eq(head(prevIns), 15n)
           ? (
             al_equal(nth(1n, prevIns), r)
               ? (

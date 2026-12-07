@@ -1,11 +1,11 @@
-% [Alien pure view (erlang) | 102 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 108 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_rt_strict_unpriv_p/1, xav_make_rt_tables_opts/1, xav_amir_build_jspan_map/2, xav_ubnd_del_reg/3, xav_ubnd_del_mask/3, xav_ubnd_tighten/4, xav_ubnd_eq_p/4, xav_ubnd_merge/4, xav_ubnd_step_inst/3, xav_ubnd_branch_edge/5, xav_ubnd_mark_edges/5, xav_amir_jtbl_load_site/5, xav_amir_jtbl_bounds_err/6, xav_amir_rt_callable_p/1, xav_amir_rt_strict_unpriv_p/1, xav_amir_clo_strict_unpriv_p/1, xav_amir_strict_cross_unit_lbl_p/2, xav_amir_rt_variadic_p/1, xav_amir_check_mask_regs/10, xav_amir_call_prov_err/6, xav_amir_ret_prov_err/3, xav_amir_mv_need_mask/1, xav_amir_clob_spill_p/5, xav_amir_clob_dead_step/11, xav_amir_clob_slot_err/9, xav_amir_clob_dead_err/7, xav_amir_tg_clob_err/5, xav_cfi_has_p/3, xav_cfa_put/5, xav_cfb_put/6, xav_cfm_get/2, xav_cfm_put/3, xav_cfm_merge/2, xav_cfm_eq_p/2, xav_amir_st_cfi/4, xav_amir_st_cfi_of/2, xav_amir_cfi_join/2, xav_amir_cfi_elig_p/2, xav_amir_cfi_mem_key/3, xav_amir_cfi_load_bits/3, xav_amir_cfi_store_map/3, xav_amir_cfi_regs/8, xav_amir_cfi_call/2, xav_amir_cfi_step/6, xav_amir_cfi_sink_err/3, xav_amir_clo_guard_info/6, xav_amir_mark_clo_edges/3, xav_amir_cfi_env_err/5, xav_amir_fuel_tick_err/3]).
+-export([xav_rt_strict_unpriv_p/1, xav_make_rt_tables_opts/1, xav_amir_build_jspan_map/2, xav_ubnd_del_reg/3, xav_ubnd_del_mask/3, xav_ubnd_tighten/4, xav_ubnd_eq_p/4, xav_ubnd_merge/4, xav_ubnd_step_inst/3, xav_ubnd_branch_edge/5, xav_ubnd_mark_edges/5, xav_amir_jtbl_load_site/5, xav_amir_jtbl_bounds_err/6, xav_amir_rt_callable_p/1, xav_amir_rt_strict_unpriv_p/1, xav_amir_clo_strict_unpriv_p/1, xav_amir_strict_cross_unit_lbl_p/2, xav_amir_rt_variadic_p/1, xav_amir_check_mask_regs/10, xav_amir_call_prov_err/6, xav_amir_ret_prov_err/3, xav_amir_mv_need_mask/1, xav_amir_clob_spill_p/5, xav_amir_clob_dead_step/11, xav_amir_clob_slot_err/9, xav_amir_clob_dead_err/7, xav_amir_tg_clob_err/5, xav_cfi_has_p/3, xav_cfa_put/5, xav_cfb_put/6, xav_cfm_get/2, xav_cfm_put/3, xav_cfm_merge/2, xav_cfm_eq_p/2, xav_amir_st_cfie/5, xav_amir_st_cfi/4, xav_amir_st_cfi_of/2, xav_amir_cfi_join/2, xav_amir_cfi_elig_p/2, xav_amir_cfi_mem_key/3, xav_amir_cfi_load_bits/3, xav_amir_cfi_store_map/3, xav_amir_cfi_regs/9, xav_amir_cfi_call/2, xav_amir_cfi_words/8, xav_amir_cfi_env_step/4, xav_amir_cfi_rt_kind/1, xav_amir_cfi_sink_err/3, xav_amir_clo_guard_info/6, xav_amir_mark_clo_edges/3, xav_amir_cfi_env_err/5, xav_amir_fuel_tick_err/3]).
 
 %% Return true when `rt-tbls` carries the 7th-element `--strict-unpriv` policy flag (slot 5 is Wave-10 `mir-nhr`).
 % -spec xav_rt_strict_unpriv_p(list()) -> boolean().
 xav_rt_strict_unpriv_p(RtTbls) ->
-    ((xav_list_len(RtTbls) >= 7) andalso (not al_null(al_nth(6, RtTbls)))).
+    (not al_null(xav_rt_tbl(RtTbls, 6, nil))).
 
 %% Construct `rt-tbls` with optional Tier B `--strict-unpriv` capability-free policy enabled (slot 5 = placeholder mir-nhr).
 % -spec xav_make_rt_tables_opts(boolean()) -> list().
@@ -1885,10 +1885,7 @@ xav_amir_staged_cnt_pos_p(St, R) ->
 % local
 % -spec xav_amir_user_callee_mask(any(), list()) -> integer().
 xav_amir_user_callee_mask(Tgt, RtTbls) ->
-    Amap = case (xav_list_len(RtTbls) >= 8) of
-        true -> al_nth(7, RtTbls);
-        false -> nil
-    end,
+    Amap = xav_rt_tbl(RtTbls, 7, nil),
     case ((not (Amap =:= nil orelse Amap =:= [])) andalso maps:is_key(Tgt, Amap)) of
         true -> maps:get(Tgt, Amap, nil);
         false -> 53199
@@ -2598,10 +2595,14 @@ xav_cfm_eq_loop(Ks, A, B) ->
         end
     end.
 
-%% State `st` with CFI words `a`, `b` and memory map `m` (slots 14..16), `st` itself when they are unchanged.
-% -spec xav_amir_st_cfi(xai_amir_st(), integer(), integer(), any()) -> xai_amir_st().
-xav_amir_st_cfi(St, A, B, M) ->
-    case ((al_at(St, 14) =:= A) andalso (al_at(St, 15) =:= B) andalso (al_at(St, 16) =:= M)) of
+%% State `st` with CFI words `a`, `b`, memory map `m` and environment word `e` (slots 14..17), `st` itself when they
+%% are unchanged.
+% -spec xav_amir_st_cfie(xai_amir_st(), integer(), integer(), any(), integer()) -> xai_amir_st().
+xav_amir_st_cfie(St, A, B, M, E) ->
+    case ((al_at(St, 14) =:= A) andalso
+        (al_at(St, 15) =:= B) andalso
+        (al_at(St, 16) =:= M) andalso
+        (al_at(St, 17) =:= E)) of
         true -> St;
         false ->
             al_vec([
@@ -2621,21 +2622,29 @@ xav_amir_st_cfi(St, A, B, M) ->
                 al_at(St, 13),
                 A,
                 B,
-                M
+                M,
+                E
             ])
     end.
+
+%% State `st` with CFI words `a`, `b` and memory map `m` (slots 14..16) and its environment word kept, minus every WR
+%% code word `b` no longer marks W (WR is a subset of W).
+% -spec xav_amir_st_cfi(xai_amir_st(), integer(), integer(), any()) -> xai_amir_st().
+xav_amir_st_cfi(St, A, B, M) ->
+    xav_amir_st_cfie(St, A, B, M, (al_at(St, 17) band (65535 bor (B band 4294901760)))).
 
 %% State `dst` carrying the CFI slots of `src`.
 % -spec xav_amir_st_cfi_of(xai_amir_st(), xai_amir_st()) -> xai_amir_st().
 xav_amir_st_cfi_of(Dst, Src) ->
-    xav_amir_st_cfi(Dst, al_at(Src, 14), al_at(Src, 15), al_at(Src, 16)).
+    xav_amir_st_cfie(Dst, al_at(Src, 14), al_at(Src, 15), al_at(Src, 16), al_at(Src, 17)).
 
-%% CFI slots joined at a CFG merge of `old` and `new`: (values cfa cfb cfm), F and S by union, the rest by intersection.
+%% CFI slots joined at a CFG merge of `old` and `new`: (values cfa cfb cfm cfe), F and S by union, the rest by
+%% intersection.
 % -spec xav_amir_cfi_join(xai_amir_st(), xai_amir_st()) -> any().
 xav_amir_cfi_join(Old, New) ->
     A1 = al_at(Old, 14),
     A2 = al_at(New, 14),
-    {values, (((A1 bor A2) band 4294967295) bor ((A1 band A2) band al_wrap((65535 bsl 32)))), (al_at(Old, 15) band al_at(New, 15)), xav_cfm_merge(al_at(Old, 16), al_at(New, 16))}.
+    {values, (((A1 bor A2) band 4294967295) bor ((A1 band A2) band al_wrap((65535 bsl 32)))), (al_at(Old, 15) band al_at(New, 15)), xav_cfm_merge(al_at(Old, 16), al_at(New, 16)), (al_at(Old, 17) band al_at(New, 17))}.
 
 %% True when GPR `r` of state `st` may hold a real closure if its low 3 bits are the tag 4: not forged, a value kind
 %% (tagged or any), no fresh allocation and no frame, thread-context, local code label or label address provenance.
@@ -2880,18 +2889,17 @@ end bor xav_amir_cfi_load_bits(St, Base, Disp)),
     nil
 ), xav_cfb_put(B0, D, G, Cw, nil, nil)}.
 
-%% `(values cfa cfb)` after non-call `ins` (state `st` before it, `nst` after the step, `rmask`/`wmask` its GPR read
-%% and write masks): every written GPR loses its G/W/E/FL/FD marks and becomes forged unless `nst` proves it a fixnum,
-%% and static-derived when it read a static-derived GPR; copies, cmov, loads, constants (static-derived when they may
-%% be an absolute address, xav-cfi-abs-imm-p), lea-sib (static-derived through its base only), rip-relative value loads, static-object and allocation
-%% tags and the fuel tick refine that (Section 9d).
-% -spec xav_amir_cfi_regs(list(), any(), xai_amir_st(), xai_amir_st(), integer(), integer(), xai_str_int_map(), xai_str_set()) -> any().
-xav_amir_cfi_regs(Ins, PrevIns, St, Nst, Rmask, Wmask, L2b, CodeLbls) ->
+%% `(values cfa cfb)` after non-call `ins` (state `st` before it; `fxp` and `nvk` the fixnum mask and value kinds after
+%% the step, `rmask`/`wmask` its GPR read and write masks): every written GPR loses its G/W/E/FL/FD marks and becomes
+%% forged unless `fxp` proves it a fixnum, and static-derived when it read a static-derived GPR; copies, cmov, loads,
+%% constants (static-derived when they may be an absolute address, xav-cfi-abs-imm-p), lea-sib (static-derived through
+%% its base only), rip-relative value loads, static-object and allocation tags and the fuel tick refine that.
+% -spec xav_amir_cfi_regs(list(), any(), xai_amir_st(), integer(), integer(), integer(), integer(), xai_str_int_map(), xai_str_set()) -> any().
+xav_amir_cfi_regs(Ins, PrevIns, St, Fxp, Nvk, Rmask, Wmask, L2b, CodeLbls) ->
     Op = al_car(Ins),
     A = al_at(St, 14),
     B = al_at(St, 15),
     Wm3 = (Wmask bor (al_wrap((Wmask bsl 16)) bor al_wrap((Wmask bsl 32)))),
-    Fxp = ((al_at(Nst, 8) bsr 16) band 65535),
     Sdef = case (((A bsr 16) band Rmask) =:= 0) of
         true -> 0;
         false -> Wmask
@@ -2902,7 +2910,11 @@ xav_amir_cfi_regs(Ins, PrevIns, St, Nst, Rmask, Wmask, L2b, CodeLbls) ->
         true -> xav_i2(Ins);
         false -> xav_i1(Ins)
     end,
-    Dfx = case is_number(D) of true -> xav_cfi_has_p(Fxp, 0, D); false -> nil end,
+    Dfx = case al_truthy(fixnump(D)) of
+        true ->
+            ((D >= 0) andalso (D < 16) andalso (not ((Fxp band al_wrap((1 bsl (D band 63)))) =:= 0)));
+        false -> nil
+    end,
     case Op of
         1 -> S = xav_i2(Ins),
         {values, xav_cfa_put(A0, D, xav_cfi_has_p(A, 0, S), xav_cfi_has_p(A, 16, S), xav_cfi_has_p(A, 32, S)), xav_cfb_put(
@@ -2936,17 +2948,7 @@ xav_amir_cfi_regs(Ins, PrevIns, St, Nst, Rmask, Wmask, L2b, CodeLbls) ->
     case al_truthy(xav_cfi_has_p(B, 32, D)) of true -> xav_cfi_has_p(B, 32, S_1); false -> nil end,
     case al_truthy(xav_cfi_has_p(B, 48, D)) of true -> xav_cfi_has_p(B, 48, S_1); false -> nil end
 )};
-        2 -> xav_amir_cfi_load_dst(
-            St,
-            A0,
-            B0,
-            D,
-            xav_i2(Ins),
-            xav_i3(Ins),
-            Dfx,
-            -1,
-            xav_vk_get(al_at(Nst, 5), D)
-        );
+        2 -> xav_amir_cfi_load_dst(St, A0, B0, D, xav_i2(Ins), xav_i3(Ins), Dfx, -1, xav_vk_get(Nvk, D));
         AlCase_1 when AlCase_1 =:= 44; AlCase_1 =:= 187 -> {values, xav_cfa_put(
     A0,
     D,
@@ -3079,34 +3081,154 @@ end),
     C3 = (C bor (al_wrap((C bsl 16)) bor al_wrap((C bsl 32)))),
     {values, ((A band (C3 bxor -1)) bor (C band (Res bxor -1))), ((al_at(St, 15) band 4294967295) band ((C bor al_wrap((C bsl 16))) bxor -1))}.
 
-%% State after `ins` stepped from `st` to `nst` (xav-amir-step-inst builds `nst` with fail-closed CFI slots): `nst`
-%% with slots 14..16 computed from `st` (xav-amir-cfi-regs, xav-amir-cfi-call, xav-amir-cfi-store-map).
-% -spec xav_amir_cfi_step(list(), any(), xai_amir_st(), xai_amir_st(), xai_str_int_map(), xai_str_set()) -> xai_amir_st().
-xav_amir_cfi_step(Ins, PrevIns, St, Nst, L2b, CodeLbls) ->
+%% `(values cfa cfb cfm cfe)` (slots 14..17) after `ins` stepped from `st`, folded into the step's single post-state
+%% allocation (xav-amir-mk-stf): `sw` packs the GPR read (bits 0..15) and write (bits 16..31) masks of `ins`, and
+%% `fxp` / `nvk` are the post-step fixnum mask and value kinds (xav-amir-cfi-regs, xav-amir-cfi-call,
+%% xav-amir-cfi-store-map, xav-amir-cfi-env-step). A call clobbers r10, so no Q copy or WR code word survives it.
+% -spec xav_amir_cfi_words(list(), any(), xai_amir_st(), integer(), integer(), integer(), xai_str_int_map(), xai_str_set()) -> any().
+xav_amir_cfi_words(Ins, PrevIns, St, Sw, Fxp, Nvk, L2b, CodeLbls) ->
     Op = al_car(Ins),
     case ((Op =:= 9) orelse (Op =:= 59)) of
         true ->
             {values, A, B} = xav_amir_cfi_call(Ins, St),
-            xav_amir_st_cfi(Nst, A, B, al_at(St, 16));
+            {values, A, B, al_at(St, 16), 0};
         false ->
-            {values, Rmask, Wmask, _Xr, _Xw} = xav_amir_rw_masks(Ins),
-            {values, A_1, B_1} = xav_amir_cfi_regs(Ins, PrevIns, St, Nst, Rmask, Wmask, L2b, CodeLbls),
-            xav_amir_st_cfi(Nst, A_1, B_1, xav_amir_cfi_store_map(Ins, St, al_at(St, 14)))
+            Wmask = ((Sw bsr 16) band 65535),
+            {values, A_1, B_1} = case ((Wmask =:= 0) andalso (not al_truthy(xav_amir_cfi_regs_op_p(Op)))) of
+                true -> {values, al_at(St, 14), al_at(St, 15)};
+                false -> xav_amir_cfi_regs(Ins, PrevIns, St, Fxp, Nvk, (Sw band 65535), Wmask, L2b, CodeLbls)
+            end,
+            {values, A_1, B_1, xav_amir_cfi_store_map(Ins, St, al_at(St, 14)), xav_amir_cfi_env_step(Ins, St, Wmask, B_1)}
     end.
 
-%% Indirect transfer check of target GPR `tr` (`what` names the transfer) under `cfa`/`cfb` words `a`/`b`: "" when it
-%% holds the exact address of a user function entry, or the code word of a guarded closure while r10 (the closure
-%% environment the callee reads) is a guarded closure too; else why not.
+%% True when xav-amir-cfi-regs gives opcode `op` its own transfer arm; any other instruction that writes no GPR leaves
+%% the `cfa` and `cfb` words unchanged, so xav-amir-cfi-words skips the call for it.
 % local
-% -spec xav_amir_cfi_tgt_err(integer(), integer(), integer(), string()) -> string().
-xav_amir_cfi_tgt_err(Tr, A, B, What) ->
+% -spec xav_amir_cfi_regs_op_p(integer()) -> boolean().
+xav_amir_cfi_regs_op_p(Op) ->
+    case Op of
+        AlCase_1 when AlCase_1 =:= 1; AlCase_1 =:= 76; AlCase_1 =:= 2; AlCase_1 =:= 44; AlCase_1 =:= 187; AlCase_1 =:= 72; AlCase_1 =:= 73; AlCase_1 =:= 74; AlCase_1 =:= 19; AlCase_1 =:= 70; AlCase_1 =:= 4; AlCase_1 =:= 148; AlCase_1 =:= 16; AlCase_1 =:= 15; AlCase_1 =:= 11; AlCase_1 =:= 14; AlCase_1 =:= 12; AlCase_1 =:= 24; AlCase_1 =:= 27; AlCase_1 =:= 163; AlCase_1 =:= 71 -> true;
+        _ -> nil
+    end.
+
+%% True when GPR `s` holds the value of r10 in environment word `e` (r10 itself or a Q copy).
+% local
+% -spec xav_cfe_r10_p(integer(), any()) -> boolean().
+xav_cfe_r10_p(E, S) ->
+    case al_truthy(fixnump(S)) of
+        true ->
+            ((S >= 0) andalso (S < 16) andalso ((S =:= 10) orelse (not ((E band xav_bitm(S)) =:= 0))));
+        false -> nil
+    end.
+
+%% Environment word (slot 17) after non-call `ins` from `st` (`wmask` its GPR write mask, `nb` the post-step `cfb`):
+%% a write that may change r10 empties Q and WR (`mov r10, s` / `lea r10, [s+0]` of a register outside Q restarts Q
+%% as {s}; a copy from r10 or a Q register, or a cmov between two of them, keeps r10's value); a copy of r10 or a Q
+%% register joins Q, any other write leaves it; a copy keeps the WR mark of its source, a cmov only when both sides
+%% carry it, and `mov d, [c+4]` of a guarded closure `c` (a W code word, xav-amir-cfi-load-dst) is WR when `c` is
+%% r10 or in Q. WR stays a subset of the post-step W marks.
+% -spec xav_amir_cfi_env_step(list(), xai_amir_st(), integer(), integer()) -> integer().
+xav_amir_cfi_env_step(Ins, St, Wmask, Nb) ->
+    Ew = al_at(St, 17),
+    case (Wmask =:= 0) of
+        true -> Ew;
+        false ->
+            Op = al_car(Ins),
+            E = (Ew band 65535),
+            Wr = ((Ew bsr 16) band 65535),
+            Cp = ((Op =:= 1) orelse ((Op =:= 14) andalso (xav_i3(Ins) =:= 0))),
+            D = case al_truthy(Cp) of
+                true -> xav_i1(Ins);
+                false -> case (Op =:= 76) of
+                    true -> xav_i2(Ins);
+                    false -> case (Op =:= 2) of
+                        true -> xav_i1(Ins);
+                        false -> -1
+                    end
+                end
+            end,
+            S = case al_truthy(Cp) of
+                true -> xav_i2(Ins);
+                false -> case (Op =:= 76) of
+                    true -> xav_i3(Ins);
+                    false -> case (Op =:= 2) of
+                        true -> xav_i2(Ins);
+                        false -> -1
+                    end
+                end
+            end,
+            SR10 = xav_cfe_r10_p(E, S),
+            Keep = ((Wmask bxor -1) band 65535),
+            E1 = (E band Keep),
+            Wr1 = (Wr band Keep),
+            case (not ((Wmask band 1024) =:= 0)) of
+                true -> case ((al_truthy(Cp) orelse (Op =:= 76)) andalso (D =:= 10) andalso al_truthy(SR10)) of
+                    true -> (Ew band (65535 bor (Nb band 4294901760)));
+                    false -> case (al_truthy(Cp) andalso
+                        (D =:= 10) andalso
+                        al_truthy(fixnump(S)) andalso
+                        (S >= 0) andalso
+                        (S < 16)) of
+                        true -> xav_bitm(S);
+                        false -> 0
+                    end
+                end;
+                false -> case (al_truthy(Cp) andalso al_truthy(fixnump(D)) andalso (D >= 0) andalso (D < 16)) of
+                    true -> (case al_truthy(SR10) of
+    true -> (E1 bor xav_bitm(D));
+    false -> E1
+end bor al_wrap((((Wr1 bor case (al_truthy(fixnump(S)) andalso
+    (S >= 0) andalso
+    (S < 16) andalso
+    (not ((Wr band xav_bitm(S)) =:= 0))) of
+    true -> xav_bitm(D);
+    false -> 0
+end) band (Nb bsr 16)) bsl 16)));
+                    false -> case ((Op =:= 76) andalso al_truthy(fixnump(D)) andalso (D >= 0) andalso (D < 16)) of
+                        true -> (case (al_truthy(SR10) andalso (not ((E band xav_bitm(D)) =:= 0))) of
+    true -> (E1 bor xav_bitm(D));
+    false -> E1
+end bor al_wrap((((Wr1 bor case (al_truthy(fixnump(S)) andalso
+    (S >= 0) andalso
+    (S < 16) andalso
+    (not ((Wr band xav_bitm(S)) =:= 0)) andalso
+    (not ((Wr band xav_bitm(D)) =:= 0))) of
+    true -> xav_bitm(D);
+    false -> 0
+end) band (Nb bsr 16)) bsl 16)));
+                        false -> case ((Op =:= 2) andalso
+                            (xav_i3(Ins) =:= 4) andalso
+                            al_truthy(SR10) andalso
+                            al_truthy(fixnump(D)) andalso
+                            (D >= 0) andalso
+                            (D < 16)) of
+                            true -> (E1 bor al_wrap((((Wr1 bor xav_bitm(D)) band (Nb bsr 16)) bsl 16)));
+                            false -> (E1 bor al_wrap(((Wr1 band (Nb bsr 16)) bsl 16)))
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Indirect transfer check of target GPR `tr` (`what` names the transfer) under `cfa`/`cfb`/`cfe` words `a`/`b`/`e`:
+%% "" when it holds the exact address of a user function entry, or the code word of a guarded closure that is
+%% bit-identical to r10 (WR: the callee reads its captured values from the closure in r10, so the environment must be
+%% the very closure the code word came from, not another guarded closure) while r10 is a guarded closure; else why not.
+% local
+% -spec xav_amir_cfi_tgt_err(integer(), integer(), integer(), integer(), string()) -> string().
+xav_amir_cfi_tgt_err(Tr, A, B, E, What) ->
     case al_truthy(xav_cfi_has_p(A, 32, Tr)) of
         true -> "";
-        false -> case (al_truthy(xav_cfi_has_p(B, 16, Tr)) andalso al_truthy(xav_cfi_has_p(B, 0, 10))) of
+        false -> case (al_truthy(xav_cfi_has_p(B, 16, Tr)) andalso
+            al_truthy(xav_cfi_has_p(B, 0, 10)) andalso
+            al_truthy(xav_cfi_has_p(E, 16, Tr))) of
             true -> "";
-            false -> case al_truthy(xav_cfi_has_p(B, 16, Tr)) of
-                true -> (What ++ " through " ++ xav_reg_name(Tr) ++ " with a closure environment r10 that is not a guarded closure");
-                false -> ("unverified " ++ What ++ " target " ++ xav_reg_name(Tr) ++ ": not the code word of a tag-4-guarded closure nor a function entry address")
+            false -> case (al_truthy(xav_cfi_has_p(B, 16, Tr)) andalso al_truthy(xav_cfi_has_p(B, 0, 10))) of
+                true -> (What ++ " through " ++ xav_reg_name(Tr) ++ " with the code word of a guarded closure other than the closure" ++ " environment r10 (mixed closure code word and environment)");
+                false -> case al_truthy(xav_cfi_has_p(B, 16, Tr)) of
+                    true -> (What ++ " through " ++ xav_reg_name(Tr) ++ " with a closure environment r10 that is not a guarded closure");
+                    false -> ("unverified " ++ What ++ " target " ++ xav_reg_name(Tr) ++ ": not the code word of a tag-4-guarded closure nor a function entry address")
+                end
             end
         end
     end.
@@ -3132,6 +3254,79 @@ xav_amir_cfi_argv0_err(St, Tgt) ->
         end
     end.
 
+%% CFI sink kind of a direct transfer target `tgt`, one length dispatch instead of a chain of string compares: 1
+%% rt_tail_guard, 2 rt_call_clo / rt_call_clo_vec, 3 rt_alloc_clo, 4 rt_b_funcall / rt_b_apply, 5 a runtime routine
+%% calling the closure in rdi, 6 one calling the closures in rdi and rsi (xav-amir-rt-clo-arg-mask), 0 anything else.
+% -spec xav_amir_cfi_rt_kind(any()) -> integer().
+xav_amir_cfi_rt_kind(Tgt) ->
+    case (not (is_list(Tgt) andalso al_truthy(string_eq_at(Tgt, 0, "rt_")))) of
+        true -> 0;
+        false ->
+            case al_len(Tgt) of
+                9 -> case (Tgt =:= "rt_b_pmap") of
+                    true -> 5;
+                    false -> 0
+                end;
+                10 -> case (Tgt =:= "rt_b_apply") of
+                    true -> 4;
+                    false -> case (Tgt =:= "rt_b_spawn") of
+                        true -> 5;
+                        false -> case (Tgt =:= "rt_b_pfold") of
+                            true -> 6;
+                            false -> 0
+                        end
+                    end
+                end;
+                11 -> case (Tgt =:= "rt_call_clo") of
+                    true -> 2;
+                    false -> case (Tgt =:= "rt_b_xa_try") of
+                        true -> 5;
+                        false -> case (Tgt =:= "rt_acr_pmap") of
+                            true -> 5;
+                            false -> case (Tgt =:= "rt_b_future") of
+                                true -> 5;
+                                false -> 0
+                            end
+                        end
+                    end
+                end;
+                12 -> case (Tgt =:= "rt_alloc_clo") of
+                    true -> 3;
+                    false -> case (Tgt =:= "rt_b_funcall") of
+                        true -> 4;
+                        false -> case (Tgt =:= "rt_acr_spawn") of
+                            true -> 5;
+                            false -> case (Tgt =:= "rt_acr_pfold") of
+                                true -> 6;
+                                false -> 0
+                            end
+                        end
+                    end
+                end;
+                13 -> case (Tgt =:= "rt_tail_guard") of
+                    true -> 1;
+                    false -> case (Tgt =:= "rt_b_map_fold") of
+                        true -> 5;
+                        false -> case (Tgt =:= "rt_b_pmap_vec") of
+                            true -> 5;
+                            false -> case (Tgt =:= "rt_acr_future") of
+                                true -> 5;
+                                false -> 0
+                            end
+                        end
+                    end
+                end;
+                15 -> case (Tgt =:= "rt_call_clo_vec") of
+                    true -> 2;
+                    false -> case (Tgt =:= "rt_acr_pmap_vec") of
+                        true -> 5;
+                        false -> 0
+                    end
+                end;
+                _ -> 0
+            end
+    end.
+
 %% GPRs holding a closure that runtime routine `tgt` calls (audited against its AIR routine signature in
 %% src/xa_air_rt_w1_data_hamt_b.aln, xa_air_rt_w2_par*.aln, xa_acr_par.aln, xa_acr_runtime.aln and the M4b
 %% rt_b_xa_try trampoline): the thunk or function in rdi of rt_b_xa_try, rt_b_map_fold, rt_b_spawn, rt_acr_spawn,
@@ -3140,24 +3335,10 @@ xav_amir_cfi_argv0_err(St, Tgt) ->
 % local
 % -spec xav_amir_rt_clo_arg_mask(any()) -> integer().
 xav_amir_rt_clo_arg_mask(Tgt) ->
-    case (not is_list(Tgt)) of
-        true -> 0;
-        false -> case ((Tgt =:= "rt_b_xa_try") orelse
-            (Tgt =:= "rt_b_map_fold") orelse
-            (Tgt =:= "rt_b_spawn") orelse
-            (Tgt =:= "rt_acr_spawn") orelse
-            (Tgt =:= "rt_b_pmap") orelse
-            (Tgt =:= "rt_b_pmap_vec") orelse
-            (Tgt =:= "rt_acr_pmap") orelse
-            (Tgt =:= "rt_acr_pmap_vec") orelse
-            (Tgt =:= "rt_b_future") orelse
-            (Tgt =:= "rt_acr_future")) of
-            true -> 128;
-            false -> case ((Tgt =:= "rt_b_pfold") orelse (Tgt =:= "rt_acr_pfold")) of
-                true -> 192;
-                false -> 0
-            end
-        end
+    case xav_amir_cfi_rt_kind(Tgt) of
+        5 -> 128;
+        6 -> 192;
+        _ -> 0
     end.
 
 %% CFI and fuel sink check of `ins` in state `st` (before it; `jtbl-last` marks a verified jump-table dispatch): every
@@ -3178,6 +3359,7 @@ xav_amir_cfi_sink_err(Ins, St, JtblLast) ->
                     xav_i1(Ins),
                     A,
                     B,
+                    al_at(St, 17),
                     case (Op =:= 59) of
                         true -> "call-r";
                         false -> "jmp-r"
@@ -3195,33 +3377,24 @@ xav_amir_cfi_sink_err(Ins, St, JtblLast) ->
                     true -> xav_i2(Ins);
                     false -> xav_i1(Ins)
                 end,
-                case (not is_list(Tgt)) of
-                    true -> "";
-                    false -> case (Tgt =:= "rt_tail_guard") of
-                        true -> xav_amir_cfi_tgt_err(11, A, B, "rt_tail_guard");
-                        false -> case ((Tgt =:= "rt_call_clo") orelse (Tgt =:= "rt_call_clo_vec")) of
-                            true -> case al_truthy(xav_amir_cfi_elig_p(St, 7)) of
-                                true -> "";
-                                false -> ("closure dispatcher " ++ Tgt ++ " called with a forged closure value in rdi")
-                            end;
-                            false -> case (Tgt =:= "rt_alloc_clo") of
-                                true -> case al_truthy(xav_cfi_has_p(A, 32, 7)) of
-                                    true -> "";
-                                    false -> "rt_alloc_clo code pointer rdi is not the address of a user function entry"
-                                end;
-                                false -> case ((Tgt =:= "rt_b_funcall") orelse (Tgt =:= "rt_b_apply")) of
-                                    true -> xav_amir_cfi_argv0_err(St, Tgt);
-                                    false -> case ((not ((xav_amir_rt_clo_arg_mask(Tgt) band 128) =:= 0)) andalso
-                                        (not al_truthy(xav_amir_cfi_elig_p(St, 7)))) of
-                                        true -> ("runtime routine " ++ Tgt ++ " called with a forged closure value in rdi");
-                                        false -> case ((not ((xav_amir_rt_clo_arg_mask(Tgt) band 64) =:= 0)) andalso
-                                            (not al_truthy(xav_amir_cfi_elig_p(St, 6)))) of
-                                            true -> ("runtime routine " ++ Tgt ++ " called with a forged closure value in rsi");
-                                            false -> ""
-                                        end
-                                    end
-                                end
-                            end
+                K = xav_amir_cfi_rt_kind(Tgt),
+                case K of
+                    0 -> "";
+                    1 -> xav_amir_cfi_tgt_err(11, A, B, al_at(St, 17), "rt_tail_guard");
+                    2 -> case al_truthy(xav_amir_cfi_elig_p(St, 7)) of
+                        true -> "";
+                        false -> ("closure dispatcher " ++ Tgt ++ " called with a forged closure value in rdi")
+                    end;
+                    3 -> case al_truthy(xav_cfi_has_p(A, 32, 7)) of
+                        true -> "";
+                        false -> "rt_alloc_clo code pointer rdi is not the address of a user function entry"
+                    end;
+                    4 -> xav_amir_cfi_argv0_err(St, Tgt);
+                    _ -> case (not al_truthy(xav_amir_cfi_elig_p(St, 7))) of
+                        true -> ("runtime routine " ++ Tgt ++ " called with a forged closure value in rdi");
+                        false -> case ((K =:= 6) andalso (not al_truthy(xav_amir_cfi_elig_p(St, 6)))) of
+                            true -> ("runtime routine " ++ Tgt ++ " called with a forged closure value in rsi");
+                            false -> ""
                         end
                     end
                 end
@@ -3436,15 +3609,15 @@ xav_amir_mark_clo_edges(Edges, Gi, Acc) ->
                 false -> case al_truthy(al_nth(5, Gi)) of
                     true -> xav_amir_mark_clo_edges(al_cdr(Edges), Gi, Acc);
                     false -> case ((C >= 0) andalso al_truthy(xav_amir_cfi_elig_p(St, C))) of
-                        true -> xav_amir_mark_clo_edges(
+                        true -> Gm = (al_nth(2, Gi) bor xav_bit(C)),
+                        Q = case ((Gm band 1024) =:= 0) of
+                            true -> 0;
+                            false -> (Gm band (1024 bxor 65535))
+                        end,
+                        xav_amir_mark_clo_edges(
                             al_cdr(Edges),
                             Gi,
-                            al_cons(al_cons(al_car(Ed), xav_amir_st_cfi(
-                                St,
-                                al_at(St, 14),
-                                (al_at(St, 15) bor (al_nth(2, Gi) bor xav_bit(C))),
-                                al_at(St, 16)
-                            )), Acc)
+                            al_cons(al_cons(al_car(Ed), xav_amir_st_cfie(St, al_at(St, 14), (al_at(St, 15) bor Gm), al_at(St, 16), (al_at(St, 17) bor Q))), Acc)
                         );
                         false -> case ((C < 0) andalso al_truthy(xav_amir_cfi_slot_elig_p(St, al_nth(3, Gi), al_nth(4, Gi)))) of
                             true -> K = xav_amir_cfi_mem_key(St, al_nth(3, Gi), al_nth(4, Gi)),
@@ -3471,10 +3644,7 @@ xav_amir_mark_clo_edges(Edges, Gi, Acc) ->
 % local
 % -spec xav_amir_env_reader_p(any(), list()) -> boolean().
 xav_amir_env_reader_p(Lbl, RtTbls) ->
-    Amap = case (xav_list_len(RtTbls) >= 8) of
-        true -> al_nth(7, RtTbls);
-        false -> nil
-    end,
+    Amap = xav_rt_tbl(RtTbls, 7, nil),
     (is_list(Lbl) andalso
         (not (Amap =:= nil orelse Amap =:= [])) andalso
         maps:is_key(Lbl, Amap) andalso
@@ -3617,6 +3787,20 @@ xav_amir_fuel_tick_err(Ins, Imap, Idx) ->
             ((Tgt =:= "rt_sandbox_fuel_err") orelse al_truthy(xav_amir_fuel_stub_p(Imap, Tgt, 0, N))))) of
             true -> "sandbox fuel gs:[328] store not directly followed by the jl rt_sandbox_fuel_err trap of its fuel tick";
             false -> ""
+        end
+    end.
+
+%% True when every edge of `edges` into the entry block 0 carries a guarded closure in r10: a jump back to the entry of
+%% a function that reads r10 on entry re-enters its body with that environment (`need` bit 2, xav-amir-verify-fn).
+% local
+% -spec xav_amir_entry_edges_ok_p(xai_edge_list()) -> boolean().
+xav_amir_entry_edges_ok_p(Edges) ->
+    case (Edges =:= nil orelse Edges =:= []) of
+        true -> true;
+        false -> case ((al_car(al_car(Edges)) =:= 0) andalso
+            (not al_truthy(xav_cfi_has_p(al_at(al_cdr(al_car(Edges)), 15), 0, 10)))) of
+            true -> nil;
+            false -> xav_amir_entry_edges_ok_p(al_cdr(Edges))
         end
     end.
 

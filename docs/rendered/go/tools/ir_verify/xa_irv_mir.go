@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 125 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 124 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1217,9 +1217,10 @@ func xavAmirMemInfo(ins any) any {
 //                     bits 37..52 known non-nil non-fixnum GPR mask (`ptr60`), bit 53 sticky XMM taint (`k57`),
 //                     bit 54 sticky `xpc_*` counter taint (`k58`), bit 55 sticky writable-TC-word taint (`k59`),
 //                     bit 56 function-constant `need-ptr60` gate enabling `ptr60` / `'nfx-nil` refinement)
-//  14..16: cfa, cfb, cfm (closure CFI provenance and sandbox fuel facts, Section 9d in xa_irv_mir_policy.aln): built
-//                     fail-closed here (every GPR forged and static-derived, no guard, code-word, entry or fuel proof,
-//                     every frame and TC word forged) and set exactly by xav-amir-st-cfi after each instruction.
+//  14..17: cfa, cfb, cfm, cfe (closure CFI provenance, closure-environment identity and sandbox fuel facts, Section
+//                     9d in xa_irv_mir_policy.aln): built fail-closed here (every GPR forged and static-derived, no guard,
+//                     code-word, entry, environment or fuel proof, every frame and TC word forged) and set exactly by
+//                     xav-amir-mk-stf after each instruction.
 func xavAmirMkSt(rsp int64, nslots int64, flags int64, amask int64, r12b int64, vk int64, rslots XaiRslotsMap, soffs any, aux int64, nfx int64, fpm XaiFpMap, ubnds XaiIntIntMap, um int64, cd int64) XaiAmirSt {
 	return []any{
 		rsp,
@@ -1239,6 +1240,7 @@ func xavAmirMkSt(rsp int64, nslots int64, flags int64, amask int64, r12b int64, 
 		4294967295,
 		0,
 		alSym("all"),
+		0,
 	}
 }
 
@@ -1962,12 +1964,13 @@ func xavAmirSoffsEqP(a any, b any) bool {
 	}
 }
 
-// Check structural equality of two 17-slot AIR MIR abstract state vectors to detect worklist fixed-point convergence.
+// Check structural equality of two 18-slot AIR MIR abstract state vectors to detect worklist fixed-point convergence.
 func xavAmirStEqP(s1 XaiAmirSt, s2 XaiAmirSt) bool {
 	return (alEq(s1, s2) ||
 		((alAt(s1, 0) == alAt(s2, 0)) &&
 			(alAt(s1, 14) == alAt(s2, 14)) &&
 			(alAt(s1, 15) == alAt(s2, 15)) &&
+			(alAt(s1, 17) == alAt(s2, 17)) &&
 			alTruthy(xavCfmEqP(alAt(s1, 16), alAt(s2, 16))) &&
 			(alAt(s1, 1) == alAt(s2, 1)) &&
 			(alAt(s1, 2) == alAt(s2, 2)) &&
@@ -2030,7 +2033,7 @@ func xavAmirStMerge(old XaiAmirSt, new_2 XaiAmirSt, fnName string, blk int64) (b
 		mfpm := xavFpmMerge(fpm1, fpm2)
 		mcd := xavCdJoin(alAt(old, 13), alAt(new_2, 13))
 		mub, mum := xavUbndMerge(alAt(old, 11), alAt(old, 12), alAt(new_2, 11), alAt(new_2, 12))
-		mca, mcb, mcm := xavAmirCfiJoin(old, new_2)
+		mca, mcb, mcm, mce := xavAmirCfiJoin(old, new_2)
 		if ((mns == ns1) &&
 			(mfl == fl1) &&
 			(mam == alAt(old, 3)) &&
@@ -2045,15 +2048,30 @@ func xavAmirStMerge(old XaiAmirSt, new_2 XaiAmirSt, fnName string, blk int64) (b
 			alEq(mub, alAt(old, 11)) &&
 			(mca == alAt(old, 14)) &&
 			(mcb == alAt(old, 15)) &&
-			alEq(mcm, alAt(old, 16))) {
+			alEq(mcm, alAt(old, 16)) &&
+			(mce == alAt(old, 17))) {
 			return true, old
 		} else {
-			return true, xavAmirStCfi(
-				xavAmirMkSt(rsp1, mns, mfl, mam, mb1, mvk, mrs, alAt(old, 7), maux, mnfx, mfpm, mub, mum, mcd),
+			return true, []any{
+				rsp1,
+				mns,
+				mfl,
+				mam,
+				mb1,
+				mvk,
+				mrs,
+				alAt(old, 7),
+				maux,
+				mnfx,
+				mfpm,
+				mub,
+				mum,
+				mcd,
 				mca,
 				mcb,
 				mcm,
-			)
+				mce,
+			}
 		}
 	}
 }
@@ -3118,7 +3136,7 @@ func xavAmirCstackStep(ins []any, fpm XaiFpMap, fpm1 XaiFpMap) XaiFpMap {
 func xavAmirHlblP(ins []any, prevIns any, l2b XaiStrIntMap) bool {
 	return ((alHead(ins) == 3) &&
 		pairp(prevIns) &&
-		alEqual(alHead(prevIns), 15) &&
+		alEq(alHead(prevIns), 15) &&
 		alEqual(nth(1, prevIns), nth(3, ins)) &&
 		(stringp(nth(2, prevIns)) || numberp(nth(2, prevIns))) &&
 		alTruthy(func() any {
@@ -3348,11 +3366,11 @@ func xavAmirPairFpm(ins []any, prevIns any, fpm XaiFpMap) XaiFpMap {
 	op := alHead(ins)
 	if (!pairp(prevIns)) {
 		return fpm
-	} else if ((op == 141) && alEqual(alHead(prevIns), 140) && alEqual(nth(2, prevIns), nth(1, ins))) {
+	} else if ((op == 141) && alEq(alHead(prevIns), 140) && alEqual(nth(2, prevIns), nth(1, ins))) {
 		return xavFpmDelMask(fpm, xavBit(nth(1, ins)))
 	} else if ((op == 76) &&
 		alEqual(nth(1, ins), "e") &&
-		(alEqual(alHead(prevIns), 78) || alEqual(alHead(prevIns), 139)) &&
+		(alEq(alHead(prevIns), 78) || alEq(alHead(prevIns), 139)) &&
 		alEqual(nth(1, prevIns), nth(2, ins)) &&
 		(!(alEqual(nth(2, prevIns), nth(1, prevIns)))) &&
 		(!(alEqual(nth(3, ins), nth(2, ins))))) {
@@ -3485,42 +3503,6 @@ func xavAmirElblRegP(fpm XaiFpMap, r any) bool {
 		(r >= 0) &&
 		(r < 16) &&
 		(!((alMapGetOr(fpm, 37, 0) & xavBitm(r)) == 0)))
-}
-
-// State `st` with every GPR that holds a local code label or exact label address (fpm keys 36, 37) raw: value kind 2
-// and no non-fixnum, header, fixnum or untag proof. A code or label address is never an Alien value, so no fixnum
-// guard, GC root slot or callee-saved root, header untag or catch-return delivery may treat it as one (a jump-table
-// word or a syscall's rcx would otherwise keep the kind its register had before).
-// local
-func xavAmirLlblRawSt(st XaiAmirSt) XaiAmirSt {
-	fpm := alAt(st, 10)
-	if (alLen(fpm) == 0) {
-		return st
-	} else {
-		m := (alMapGetOr(fpm, 36, 0) | alMapGetOr(fpm, 37, 0))
-		if (m == 0) {
-			return st
-		} else {
-			keep := ((m ^ 65535) & 65535)
-			aux := alAt(st, 8)
-			return xavAmirMkSt(
-				alAt(st, 0),
-				alAt(st, 1),
-				alAt(st, 2),
-				alAt(st, 3),
-				alAt(st, 4),
-				xavVkClobberMaskLoop(alAt(st, 5), m, 0),
-				alAt(st, 6),
-				alAt(st, 7),
-				xavAmirPackAux((aux & keep), (alShr(aux, 16) & keep), (alShr(aux, 32) & keep)),
-				(alAt(st, 9) & keep),
-				fpm,
-				alAt(st, 11),
-				alAt(st, 12),
-				xavCdClrPtr60(alAt(st, 13), m),
-			)
-		}
-	}
 }
 
 // True when the rip-relative label `lbl` names a non-entry local block label (`l2b[lbl] > 0`, e.g. a catch handler)
@@ -3733,7 +3715,7 @@ func xavAmirLlblStep(ins []any, prevIns any, fpm XaiFpMap, fpm1 XaiFpMap, l2b Xa
 func xavAmirSetccZextP(ins []any, prevIns any) bool {
 	return ((alHead(ins) == 141) &&
 		pairp(prevIns) &&
-		alEqual(alHead(prevIns), 140) &&
+		alEq(alHead(prevIns), 140) &&
 		alEqual(nth(2, prevIns), nth(1, ins)))
 }
 
@@ -3770,7 +3752,7 @@ func xavAmirAddrReadOpP(op int64) bool {
 // local
 func xavAmirStaticTagP(prevIns any, r int64, tag any, codeLbls XaiStrSet) bool {
 	return (pairp(prevIns) &&
-		alEqual(alHead(prevIns), 15) &&
+		alEq(alHead(prevIns), 15) &&
 		alEqual(nth(1, prevIns), r) &&
 		numberp(tag) &&
 		(tag >= 1) &&

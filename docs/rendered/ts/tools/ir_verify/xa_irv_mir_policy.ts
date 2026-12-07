@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 102 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 108 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -60,7 +60,7 @@ const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 
 
 /** Return true when `rt-tbls` carries the 7th-element `--strict-unpriv` policy flag (slot 5 is Wave-10 `mir-nhr`). */
 export function xavRtStrictUnprivP(rtTbls: readonly unknown[]): boolean {
-  return (al_bool((xavListLen(rtTbls) >= 7n)) && al_bool((!(nth(6n, rtTbls) === null))));
+  return al_bool((!(xavRtTbl(rtTbls, 6n, null) === null)));
 }
 
 /** Construct `rt-tbls` with optional Tier B `--strict-unpriv` capability-free policy enabled (slot 5 = placeholder mir-nhr). */
@@ -2209,7 +2209,7 @@ function xavAmirStagedCntPosP(st: XaiAmirSt, r: bigint): boolean {
  */
 // local
 function xavAmirUserCalleeMask(tgt: unknown, rtTbls: readonly unknown[]): bigint {
-  const amap = ((xavListLen(rtTbls) >= 8n) ? nth(7n, rtTbls) : null);
+  const amap = xavRtTbl(rtTbls, 7n, null);
   if (((!(amap === null)) && amap.has(tgt))) {
     return (amap.get(tgt) ?? null);
   } else {
@@ -2792,9 +2792,15 @@ function xavCfmEqLoop(ks: readonly unknown[], a: unknown, b: unknown): boolean {
   }
 }
 
-/** State `st` with CFI words `a`, `b` and memory map `m` (slots 14..16), `st` itself when they are unchanged. */
-export function xavAmirStCfi(st: XaiAmirSt, a: bigint, b: bigint, m: unknown): XaiAmirSt {
-  if (((al_at(st, 14n) === a) && (al_at(st, 15n) === b) && al_eq(al_at(st, 16n), m))) {
+/**
+ * State `st` with CFI words `a`, `b`, memory map `m` and environment word `e` (slots 14..17), `st` itself when they
+ * are unchanged.
+ */
+export function xavAmirStCfie(st: XaiAmirSt, a: bigint, b: bigint, m: unknown, e: bigint): XaiAmirSt {
+  if (((al_at(st, 14n) === a) &&
+    (al_at(st, 15n) === b) &&
+    al_eq(al_at(st, 16n), m) &&
+    (al_at(st, 17n) === e))) {
     return st;
   } else {
     return [
@@ -2814,21 +2820,33 @@ export function xavAmirStCfi(st: XaiAmirSt, a: bigint, b: bigint, m: unknown): X
       al_at(st, 13n),
       a,
       b,
-      m
+      m,
+      e
     ];
   }
 }
 
-/** State `dst` carrying the CFI slots of `src`. */
-export function xavAmirStCfiOf(dst: XaiAmirSt, src: XaiAmirSt): XaiAmirSt {
-  return xavAmirStCfi(dst, al_at(src, 14n), al_at(src, 15n), al_at(src, 16n));
+/**
+ * State `st` with CFI words `a`, `b` and memory map `m` (slots 14..16) and its environment word kept, minus every WR
+ * code word `b` no longer marks W (WR is a subset of W).
+ */
+export function xavAmirStCfi(st: XaiAmirSt, a: bigint, b: bigint, m: unknown): XaiAmirSt {
+  return xavAmirStCfie(st, a, b, m, (al_at(st, 17n) & (65535n | (b & 4294901760n))));
 }
 
-/** CFI slots joined at a CFG merge of `old` and `new`: (values cfa cfb cfm), F and S by union, the rest by intersection. */
+/** State `dst` carrying the CFI slots of `src`. */
+export function xavAmirStCfiOf(dst: XaiAmirSt, src: XaiAmirSt): XaiAmirSt {
+  return xavAmirStCfie(dst, al_at(src, 14n), al_at(src, 15n), al_at(src, 16n), al_at(src, 17n));
+}
+
+/**
+ * CFI slots joined at a CFG merge of `old` and `new`: (values cfa cfb cfm cfe), F and S by union, the rest by
+ * intersection.
+ */
 export function xavAmirCfiJoin(old: XaiAmirSt, new_: XaiAmirSt): unknown {
   const a1 = al_at(old, 14n);
   const a2 = al_at(new_, 14n);
-  return [(((a1 | a2) & 4294967295n) | ((a1 & a2) & al_wrap((65535n << 32n)))), (al_at(old, 15n) & al_at(new_, 15n)), xavCfmMerge(al_at(old, 16n), al_at(new_, 16n))];
+  return [(((a1 | a2) & 4294967295n) | ((a1 & a2) & al_wrap((65535n << 32n)))), (al_at(old, 15n) & al_at(new_, 15n)), xavCfmMerge(al_at(old, 16n), al_at(new_, 16n)), (al_at(old, 17n) & al_at(new_, 17n))];
 }
 
 /**
@@ -3129,23 +3147,29 @@ function xavAmirCfiLoadDst(st: XaiAmirSt, a0: bigint, b0: bigint, d: bigint, bas
 }
 
 /**
- * `(values cfa cfb)` after non-call `ins` (state `st` before it, `nst` after the step, `rmask`/`wmask` its GPR read
- * and write masks): every written GPR loses its G/W/E/FL/FD marks and becomes forged unless `nst` proves it a fixnum,
- * and static-derived when it read a static-derived GPR; copies, cmov, loads, constants (static-derived when they may
- * be an absolute address, xav-cfi-abs-imm-p), lea-sib (static-derived through its base only), rip-relative value loads, static-object and allocation
- * tags and the fuel tick refine that (Section 9d).
+ * `(values cfa cfb)` after non-call `ins` (state `st` before it; `fxp` and `nvk` the fixnum mask and value kinds after
+ * the step, `rmask`/`wmask` its GPR read and write masks): every written GPR loses its G/W/E/FL/FD marks and becomes
+ * forged unless `fxp` proves it a fixnum, and static-derived when it read a static-derived GPR; copies, cmov, loads,
+ * constants (static-derived when they may be an absolute address, xav-cfi-abs-imm-p), lea-sib (static-derived through
+ * its base only), rip-relative value loads, static-object and allocation tags and the fuel tick refine that.
  */
-export function xavAmirCfiRegs(ins: readonly unknown[], prevIns: unknown, st: XaiAmirSt, nst: XaiAmirSt, rmask: bigint, wmask: bigint, l2b: XaiStrIntMap, codeLbls: XaiStrSet): unknown {
+export function xavAmirCfiRegs(ins: readonly unknown[], prevIns: unknown, st: XaiAmirSt, fxp: bigint, nvk: bigint, rmask: bigint, wmask: bigint, l2b: XaiStrIntMap, codeLbls: XaiStrSet): unknown {
   const op = head(ins);
   const a = al_at(st, 14n);
   const b = al_at(st, 15n);
   const wm3 = (wmask | (al_wrap((wmask << 16n)) | al_wrap((wmask << 32n))));
-  const fxp = ((al_at(nst, 8n) >> 16n) & 65535n);
   const sdef = ((((a >> 16n) & rmask) === 0n) ? 0n : wmask);
   const a0 = ((a & (wm3 ^ -1n)) | ((wmask & (fxp ^ -1n)) | al_wrap((sdef << 16n))));
   const b0 = (b & ((wm3 | al_wrap(((wmask & 4095n) << 48n))) ^ -1n));
   const d = (((op === 76n) || (op === 140n)) ? xavI2(ins) : xavI1(ins));
-  const dfx = (numberp(d) ? xavCfiHasP(fxp, 0n, d) : null);
+  const dfx = (
+    al_truthy(fixnump(d))
+      ? (
+        al_bool((d >= 0n)) &&
+        (al_bool((d < 16n)) && al_bool((!((fxp & al_wrap((1n << (d & 63n)))) === 0n))))
+      )
+      : null
+  );
   switch (op) {
     case 1n:
     {
@@ -3159,7 +3183,7 @@ export function xavAmirCfiRegs(ins: readonly unknown[], prevIns: unknown, st: Xa
     }
     case 2n:
     {
-      return xavAmirCfiLoadDst(st, a0, b0, d, xavI2(ins), xavI3(ins), dfx, -1n, xavVkGet(al_at(nst, 5n), d));
+      return xavAmirCfiLoadDst(st, a0, b0, d, xavI2(ins), xavI3(ins), dfx, -1n, xavVkGet(nvk, d));
     }
     case 44n:
     case 187n:
@@ -3304,32 +3328,154 @@ export function xavAmirCfiCall(ins: readonly unknown[], st: XaiAmirSt): unknown 
 }
 
 /**
- * State after `ins` stepped from `st` to `nst` (xav-amir-step-inst builds `nst` with fail-closed CFI slots): `nst`
- * with slots 14..16 computed from `st` (xav-amir-cfi-regs, xav-amir-cfi-call, xav-amir-cfi-store-map).
+ * `(values cfa cfb cfm cfe)` (slots 14..17) after `ins` stepped from `st`, folded into the step's single post-state
+ * allocation (xav-amir-mk-stf): `sw` packs the GPR read (bits 0..15) and write (bits 16..31) masks of `ins`, and
+ * `fxp` / `nvk` are the post-step fixnum mask and value kinds (xav-amir-cfi-regs, xav-amir-cfi-call,
+ * xav-amir-cfi-store-map, xav-amir-cfi-env-step). A call clobbers r10, so no Q copy or WR code word survives it.
  */
-export function xavAmirCfiStep(ins: readonly unknown[], prevIns: unknown, st: XaiAmirSt, nst: XaiAmirSt, l2b: XaiStrIntMap, codeLbls: XaiStrSet): XaiAmirSt {
+export function xavAmirCfiWords(ins: readonly unknown[], prevIns: unknown, st: XaiAmirSt, sw: bigint, fxp: bigint, nvk: bigint, l2b: XaiStrIntMap, codeLbls: XaiStrSet): unknown {
   const op = head(ins);
   if (((op === 9n) || (op === 59n))) {
     const [a, b] = xavAmirCfiCall(ins, st);
-    return xavAmirStCfi(nst, a, b, al_at(st, 16n));
+    return [a, b, al_at(st, 16n), 0n];
   } else {
-    const [rmask, wmask, _xr, _xw] = xavAmirRwMasks(ins);
-    const [a, b] = xavAmirCfiRegs(ins, prevIns, st, nst, rmask, wmask, l2b, codeLbls);
-    return xavAmirStCfi(nst, a, b, xavAmirCfiStoreMap(ins, st, al_at(st, 14n)));
+    const wmask = ((sw >> 16n) & 65535n);
+    const [a, b] = (
+  ((wmask === 0n) && (!al_truthy(xavAmirCfiRegsOpP(op))))
+    ? [al_at(st, 14n), al_at(st, 15n)]
+    : xavAmirCfiRegs(ins, prevIns, st, fxp, nvk, (sw & 65535n), wmask, l2b, codeLbls)
+);
+    return [a, b, xavAmirCfiStoreMap(ins, st, al_at(st, 14n)), xavAmirCfiEnvStep(ins, st, wmask, b)];
   }
 }
 
 /**
- * Indirect transfer check of target GPR `tr` (`what` names the transfer) under `cfa`/`cfb` words `a`/`b`: "" when it
- * holds the exact address of a user function entry, or the code word of a guarded closure while r10 (the closure
- * environment the callee reads) is a guarded closure too; else why not.
+ * True when xav-amir-cfi-regs gives opcode `op` its own transfer arm; any other instruction that writes no GPR leaves
+ * the `cfa` and `cfb` words unchanged, so xav-amir-cfi-words skips the call for it.
  */
 // local
-function xavAmirCfiTgtErr(tr: bigint, a: bigint, b: bigint, what: string): string {
+function xavAmirCfiRegsOpP(op: bigint): boolean {
+  switch (op) {
+    case 1n:
+    case 76n:
+    case 2n:
+    case 44n:
+    case 187n:
+    case 72n:
+    case 73n:
+    case 74n:
+    case 19n:
+    case 70n:
+    case 4n:
+    case 148n:
+    case 16n:
+    case 15n:
+    case 11n:
+    case 14n:
+    case 12n:
+    case 24n:
+    case 27n:
+    case 163n:
+    case 71n:
+    {
+      return true;
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/** True when GPR `s` holds the value of r10 in environment word `e` (r10 itself or a Q copy). */
+// local
+function xavCfeR10P(e: bigint, s: unknown): boolean {
+  return (
+    al_truthy(fixnump(s))
+      ? (
+        al_bool((s >= 0n)) &&
+        (al_bool((s < 16n)) && (al_bool((s === 10n)) || al_bool((!((e & xavBitm(s)) === 0n)))))
+      )
+      : null
+  );
+}
+
+/**
+ * Environment word (slot 17) after non-call `ins` from `st` (`wmask` its GPR write mask, `nb` the post-step `cfb`):
+ * a write that may change r10 empties Q and WR (`mov r10, s` / `lea r10, [s+0]` of a register outside Q restarts Q
+ * as {s}; a copy from r10 or a Q register, or a cmov between two of them, keeps r10's value); a copy of r10 or a Q
+ * register joins Q, any other write leaves it; a copy keeps the WR mark of its source, a cmov only when both sides
+ * carry it, and `mov d, [c+4]` of a guarded closure `c` (a W code word, xav-amir-cfi-load-dst) is WR when `c` is
+ * r10 or in Q. WR stays a subset of the post-step W marks.
+ */
+export function xavAmirCfiEnvStep(ins: readonly unknown[], st: XaiAmirSt, wmask: bigint, nb: bigint): bigint {
+  const ew = al_at(st, 17n);
+  if ((wmask === 0n)) {
+    return ew;
+  } else {
+    const op = head(ins);
+    const e = (ew & 65535n);
+    const wr = ((ew >> 16n) & 65535n);
+    const cp = (al_bool((op === 1n)) || (al_bool((op === 14n)) && al_equal(xavI3(ins), 0n)));
+    const d = (al_truthy(cp) ? xavI1(ins) : ((op === 76n) ? xavI2(ins) : ((op === 2n) ? xavI1(ins) : -1n)));
+    const s = (al_truthy(cp) ? xavI2(ins) : ((op === 76n) ? xavI3(ins) : ((op === 2n) ? xavI2(ins) : -1n)));
+    const sR10 = xavCfeR10P(e, s);
+    const keep = ((wmask ^ -1n) & 65535n);
+    const e1 = (e & keep);
+    const wr1 = (wr & keep);
+    if ((!((wmask & 1024n) === 0n))) {
+      if (((al_truthy(cp) || (op === 76n)) && al_equal(d, 10n) && al_truthy(sR10))) {
+        return (ew & (65535n | (nb & 4294901760n)));
+      } else if ((al_truthy(cp) && al_equal(d, 10n) && al_truthy(fixnump(s)) && (s >= 0n) && (s < 16n))) {
+        return xavBitm(s);
+      } else {
+        return 0n;
+      }
+    } else if ((al_truthy(cp) && al_truthy(fixnump(d)) && (d >= 0n) && (d < 16n))) {
+      return ((al_truthy(sR10) ? (e1 | xavBitm(d)) : e1) | al_wrap((((wr1 | (
+        (al_truthy(fixnump(s)) && (s >= 0n) && (s < 16n) && (!((wr & xavBitm(s)) === 0n)))
+          ? xavBitm(d)
+          : 0n
+      )) & (nb >> 16n)) << 16n)));
+    } else if (((op === 76n) && al_truthy(fixnump(d)) && (d >= 0n) && (d < 16n))) {
+      return (((al_truthy(sR10) && (!((e & xavBitm(d)) === 0n))) ? (e1 | xavBitm(d)) : e1) | al_wrap((((wr1 | (
+        (al_truthy(fixnump(s)) &&
+          (s >= 0n) &&
+          (s < 16n) &&
+          (!((wr & xavBitm(s)) === 0n)) &&
+          (!((wr & xavBitm(d)) === 0n)))
+          ? xavBitm(d)
+          : 0n
+      )) & (nb >> 16n)) << 16n)));
+    } else if (((op === 2n) &&
+      al_equal(xavI3(ins), 4n) &&
+      al_truthy(sR10) &&
+      al_truthy(fixnump(d)) &&
+      (d >= 0n) &&
+      (d < 16n))) {
+      return (e1 | al_wrap((((wr1 | xavBitm(d)) & (nb >> 16n)) << 16n)));
+    } else {
+      return (e1 | al_wrap(((wr1 & (nb >> 16n)) << 16n)));
+    }
+  }
+}
+
+/**
+ * Indirect transfer check of target GPR `tr` (`what` names the transfer) under `cfa`/`cfb`/`cfe` words `a`/`b`/`e`:
+ * "" when it holds the exact address of a user function entry, or the code word of a guarded closure that is
+ * bit-identical to r10 (WR: the callee reads its captured values from the closure in r10, so the environment must be
+ * the very closure the code word came from, not another guarded closure) while r10 is a guarded closure; else why not.
+ */
+// local
+function xavAmirCfiTgtErr(tr: bigint, a: bigint, b: bigint, e: bigint, what: string): string {
   if (al_truthy(xavCfiHasP(a, 32n, tr))) {
     return "";
-  } else if ((al_truthy(xavCfiHasP(b, 16n, tr)) && al_truthy(xavCfiHasP(b, 0n, 10n)))) {
+  } else if ((al_truthy(xavCfiHasP(b, 16n, tr)) &&
+    al_truthy(xavCfiHasP(b, 0n, 10n)) &&
+    al_truthy(xavCfiHasP(e, 16n, tr)))) {
     return "";
+  } else if ((al_truthy(xavCfiHasP(b, 16n, tr)) && al_truthy(xavCfiHasP(b, 0n, 10n)))) {
+    return (what + " through " + xavRegName(tr) + " with the code word of a guarded closure other than the closure" + " environment r10 (mixed closure code word and environment)");
   } else if (al_truthy(xavCfiHasP(b, 16n, tr))) {
     return (what + " through " + xavRegName(tr) + " with a closure environment r10 that is not a guarded closure");
   } else {
@@ -3357,6 +3503,96 @@ function xavAmirCfiArgv0Err(st: XaiAmirSt, tgt: string): string {
 }
 
 /**
+ * CFI sink kind of a direct transfer target `tgt`, one length dispatch instead of a chain of string compares: 1
+ * rt_tail_guard, 2 rt_call_clo / rt_call_clo_vec, 3 rt_alloc_clo, 4 rt_b_funcall / rt_b_apply, 5 a runtime routine
+ * calling the closure in rdi, 6 one calling the closures in rdi and rsi (xav-amir-rt-clo-arg-mask), 0 anything else.
+ */
+export function xavAmirCfiRtKind(tgt: unknown): bigint {
+  if ((!(stringp(tgt) && al_truthy(stringEqAt(tgt, 0n, "rt_"))))) {
+    return 0n;
+  } else {
+    switch (al_len(tgt)) {
+      case 9n:
+      {
+        if (al_equal(tgt, "rt_b_pmap")) {
+          return 5n;
+        } else {
+          return 0n;
+        }
+      }
+      case 10n:
+      {
+        if (al_equal(tgt, "rt_b_apply")) {
+          return 4n;
+        } else if (al_equal(tgt, "rt_b_spawn")) {
+          return 5n;
+        } else if (al_equal(tgt, "rt_b_pfold")) {
+          return 6n;
+        } else {
+          return 0n;
+        }
+      }
+      case 11n:
+      {
+        if (al_equal(tgt, "rt_call_clo")) {
+          return 2n;
+        } else if (al_equal(tgt, "rt_b_xa_try")) {
+          return 5n;
+        } else if (al_equal(tgt, "rt_acr_pmap")) {
+          return 5n;
+        } else if (al_equal(tgt, "rt_b_future")) {
+          return 5n;
+        } else {
+          return 0n;
+        }
+      }
+      case 12n:
+      {
+        if (al_equal(tgt, "rt_alloc_clo")) {
+          return 3n;
+        } else if (al_equal(tgt, "rt_b_funcall")) {
+          return 4n;
+        } else if (al_equal(tgt, "rt_acr_spawn")) {
+          return 5n;
+        } else if (al_equal(tgt, "rt_acr_pfold")) {
+          return 6n;
+        } else {
+          return 0n;
+        }
+      }
+      case 13n:
+      {
+        if (al_equal(tgt, "rt_tail_guard")) {
+          return 1n;
+        } else if (al_equal(tgt, "rt_b_map_fold")) {
+          return 5n;
+        } else if (al_equal(tgt, "rt_b_pmap_vec")) {
+          return 5n;
+        } else if (al_equal(tgt, "rt_acr_future")) {
+          return 5n;
+        } else {
+          return 0n;
+        }
+      }
+      case 15n:
+      {
+        if (al_equal(tgt, "rt_call_clo_vec")) {
+          return 2n;
+        } else if (al_equal(tgt, "rt_acr_pmap_vec")) {
+          return 5n;
+        } else {
+          return 0n;
+        }
+      }
+      default:
+      {
+        return 0n;
+      }
+    }
+  }
+}
+
+/**
  * GPRs holding a closure that runtime routine `tgt` calls (audited against its AIR routine signature in
  * src/xa_air_rt_w1_data_hamt_b.aln, xa_air_rt_w2_par*.aln, xa_acr_par.aln, xa_acr_runtime.aln and the M4b
  * rt_b_xa_try trampoline): the thunk or function in rdi of rt_b_xa_try, rt_b_map_fold, rt_b_spawn, rt_acr_spawn,
@@ -3365,23 +3601,19 @@ function xavAmirCfiArgv0Err(st: XaiAmirSt, tgt: string): string {
  */
 // local
 function xavAmirRtCloArgMask(tgt: unknown): bigint {
-  if ((!stringp(tgt))) {
-    return 0n;
-  } else if ((al_equal(tgt, "rt_b_xa_try") ||
-    al_equal(tgt, "rt_b_map_fold") ||
-    al_equal(tgt, "rt_b_spawn") ||
-    al_equal(tgt, "rt_acr_spawn") ||
-    al_equal(tgt, "rt_b_pmap") ||
-    al_equal(tgt, "rt_b_pmap_vec") ||
-    al_equal(tgt, "rt_acr_pmap") ||
-    al_equal(tgt, "rt_acr_pmap_vec") ||
-    al_equal(tgt, "rt_b_future") ||
-    al_equal(tgt, "rt_acr_future"))) {
-    return 128n;
-  } else if ((al_equal(tgt, "rt_b_pfold") || al_equal(tgt, "rt_acr_pfold"))) {
-    return 192n;
-  } else {
-    return 0n;
+  switch (xavAmirCfiRtKind(tgt)) {
+    case 5n:
+    {
+      return 128n;
+    }
+    case 6n:
+    {
+      return 192n;
+    }
+    default:
+    {
+      return 0n;
+    }
   }
 }
 
@@ -3400,7 +3632,7 @@ export function xavAmirCfiSinkErr(ins: readonly unknown[], st: XaiAmirSt, jtblLa
     if (((op === 60n) && al_truthy(jtblLast))) {
       return "";
     } else {
-      return xavAmirCfiTgtErr(xavI1(ins), a, b, ((op === 59n) ? "call-r" : "jmp-r"));
+      return xavAmirCfiTgtErr(xavI1(ins), a, b, al_at(st, 17n), ((op === 59n) ? "call-r" : "jmp-r"));
     }
   } else if (((op === 71n) && al_equal(xavI1(ins), 328n))) {
     if (al_truthy(xavCfiHasP(b, 48n, xavI2(ins)))) {
@@ -3412,30 +3644,46 @@ export function xavAmirCfiSinkErr(ins: readonly unknown[], st: XaiAmirSt, jtblLa
     return "";
   } else {
     const tgt = (((op === 5n) || (op === 6n)) ? xavI2(ins) : xavI1(ins));
-    if ((!stringp(tgt))) {
-      return "";
-    } else if (al_equal(tgt, "rt_tail_guard")) {
-      return xavAmirCfiTgtErr(11n, a, b, "rt_tail_guard");
-    } else if ((al_equal(tgt, "rt_call_clo") || al_equal(tgt, "rt_call_clo_vec"))) {
-      if (al_truthy(xavAmirCfiEligP(st, 7n))) {
+    const k = xavAmirCfiRtKind(tgt);
+    switch (k) {
+      case 0n:
+      {
         return "";
-      } else {
-        return ("closure dispatcher " + tgt + " called with a forged closure value in rdi");
       }
-    } else if (al_equal(tgt, "rt_alloc_clo")) {
-      if (al_truthy(xavCfiHasP(a, 32n, 7n))) {
-        return "";
-      } else {
-        return "rt_alloc_clo code pointer rdi is not the address of a user function entry";
+      case 1n:
+      {
+        return xavAmirCfiTgtErr(11n, a, b, al_at(st, 17n), "rt_tail_guard");
       }
-    } else if ((al_equal(tgt, "rt_b_funcall") || al_equal(tgt, "rt_b_apply"))) {
-      return xavAmirCfiArgv0Err(st, tgt);
-    } else if (((!((xavAmirRtCloArgMask(tgt) & 128n) === 0n)) && (!(al_truthy(xavAmirCfiEligP(st, 7n)))))) {
-      return ("runtime routine " + tgt + " called with a forged closure value in rdi");
-    } else if (((!((xavAmirRtCloArgMask(tgt) & 64n) === 0n)) && (!(al_truthy(xavAmirCfiEligP(st, 6n)))))) {
-      return ("runtime routine " + tgt + " called with a forged closure value in rsi");
-    } else {
-      return "";
+      case 2n:
+      {
+        if (al_truthy(xavAmirCfiEligP(st, 7n))) {
+          return "";
+        } else {
+          return ("closure dispatcher " + tgt + " called with a forged closure value in rdi");
+        }
+      }
+      case 3n:
+      {
+        if (al_truthy(xavCfiHasP(a, 32n, 7n))) {
+          return "";
+        } else {
+          return "rt_alloc_clo code pointer rdi is not the address of a user function entry";
+        }
+      }
+      case 4n:
+      {
+        return xavAmirCfiArgv0Err(st, tgt);
+      }
+      default:
+      {
+        if ((!(al_truthy(xavAmirCfiEligP(st, 7n))))) {
+          return ("runtime routine " + tgt + " called with a forged closure value in rdi");
+        } else if (((k === 6n) && (!(al_truthy(xavAmirCfiEligP(st, 6n)))))) {
+          return ("runtime routine " + tgt + " called with a forged closure value in rsi");
+        } else {
+          return "";
+        }
+      }
     }
   }
 }
@@ -3633,10 +3881,12 @@ export function xavAmirMarkCloEdges(edges: XaiEdgeList, gi: unknown, acc: XaiEdg
     } else if (al_truthy(nth(5n, gi))) {
       return xavAmirMarkCloEdges(tail(edges), gi, acc);
     } else if (((c >= 0n) && al_truthy(xavAmirCfiEligP(st, c)))) {
+      const gm = (nth(2n, gi) | xavBit(c));
+      const q = (((gm & 1024n) === 0n) ? 0n : (gm & (1024n ^ 65535n)));
       return xavAmirMarkCloEdges(tail(edges), gi, cons(
         cons(
           head(ed),
-          xavAmirStCfi(st, al_at(st, 14n), (al_at(st, 15n) | (nth(2n, gi) | xavBit(c))), al_at(st, 16n))
+          xavAmirStCfie(st, al_at(st, 14n), (al_at(st, 15n) | gm), al_at(st, 16n), (al_at(st, 17n) | q))
         ),
         acc
       ));
@@ -3662,7 +3912,7 @@ export function xavAmirMarkCloEdges(edges: XaiEdgeList, gi: unknown, acc: XaiEdg
  */
 // local
 function xavAmirEnvReaderP(lbl: unknown, rtTbls: readonly unknown[]): boolean {
-  const amap = ((xavListLen(rtTbls) >= 8n) ? nth(7n, rtTbls) : null);
+  const amap = xavRtTbl(rtTbls, 7n, null);
   return (
     stringp(lbl) &&
     (
@@ -3786,6 +4036,22 @@ export function xavAmirFuelTickErr(ins: readonly unknown[], imap: XaiInstVec, id
     return "sandbox fuel gs:[328] store not directly followed by the jl rt_sandbox_fuel_err trap of its fuel tick";
   } else {
     return "";
+  }
+}
+
+/**
+ * True when every edge of `edges` into the entry block 0 carries a guarded closure in r10: a jump back to the entry of
+ * a function that reads r10 on entry re-enters its body with that environment (`need` bit 2, xav-amir-verify-fn).
+ */
+// local
+function xavAmirEntryEdgesOkP(edges: XaiEdgeList): boolean {
+  if ((edges === null)) {
+    return true;
+  } else if (((head(head(edges)) === 0n) &&
+    (!(al_truthy(xavCfiHasP(al_at(tail(head(edges)), 15n), 0n, 10n)))))) {
+    return null;
+  } else {
+    return xavAmirEntryEdgesOkP(tail(edges));
   }
 }
 
