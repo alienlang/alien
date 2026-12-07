@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 153 fns, 0 structs | 27 effectful]
+// [Alien pure view (go) | 156 fns, 0 structs | 27 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2793,13 +2793,43 @@ func xaStrLastByte(s any, ch any, i any) any {
 	}
 }
 
+// True when every byte of `s` from `i` to `n - 1` is an ASCII decimal digit (`0`..`9`).
+func xaStrDigitsFromP(s any, i any, n any) any {
+	if (i >= n) {
+		return true
+	} else if alTruthy(func() any {
+		c := alAt(s, i)
+		return ((c >= 48) && (c <= 57))
+	}()) {
+		return xaStrDigitsFromP(s, alWrap((i + 1)), n)
+	} else {
+		return nil
+	}
+}
+
+// Strip any trailing `__sroa_env<digits>` suffix(es) from `fname`, returning the base name.
+func xaAirStripSroaEnv(fname any) any {
+	n := alLen(fname)
+	us := xaStrLastByte(fname, 95, alWrap((n - 1)))
+	p := alWrap((us - 6))
+	if ((p > 0) &&
+		(alWrap((us + 4)) < n) &&
+		alTruthy(stringEqAt(fname, p, "__sroa_env")) &&
+		alTruthy(xaStrDigitsFromP(fname, alWrap((us + 4)), n))) {
+		return xaAirStripSroaEnv(alSub(fname, 0, p))
+	} else {
+		return fname
+	}
+}
+
 // Extract the enclosing owner function name from a lifted-lambda symbol `__air_lam_<owner>_<id>`, or `nil`.
 func xaAirLamOwner(fname any) any {
-	n := alLen(fname)
-	if ((n > 10) && alEqual(alSub(fname, 0, 10), "__air_lam_")) {
-		us := xaStrLastByte(fname, 95, alWrap((n - 1)))
+	base := xaAirStripSroaEnv(fname)
+	n := alLen(base)
+	if ((n > 10) && alEqual(alSub(base, 0, 10), "__air_lam_")) {
+		us := xaStrLastByte(base, 95, alWrap((n - 1)))
 		if (us > 10) {
-			return alSub(fname, 10, us)
+			return alSub(base, 10, us)
 		} else {
 			return nil
 		}
@@ -2808,17 +2838,37 @@ func xaAirLamOwner(fname any) any {
 	}
 }
 
-// Extract the originating source function name from an AIR function's `(ipa-owner ...)` attribute or lifted-lambda name.
-func xaAirFnBtOwner(afn any) any {
+// Return the integer function id for `name` in `fn-lbl-map` when it is a user function, else `nil`.
+func xaAirLblUserFid(name any, fnLblMap any) any {
+	hit := func() any { if ((name == nil) || (fnLblMap == nil)) { return nil }; return xaSbGet(name, fnLblMap) }()
+	if ((!(hit == nil)) && pairp(alTail(alTail(alTail(alTail(hit)))))) {
+		return nth(3, alTail(hit))
+	} else {
+		return nil
+	}
+}
+
+// Extract the originating source function name from an AIR function's `(ipa-owner ...)` attribute or lifted-lambda
+// name, skipping `xa-air-lam-owner` stripping whenever the name is a user function in `funs`.
+func xaAirFnBtOwner(afn any, funs any) any {
+	fname := xaAirFnName(afn)
 	a := xaAirVGetAttr(xaAirFnAttrs(afn), "ipa-owner")
 	io := func() any { if (pairp(a) && stringp(alTail(a))) { return alTail(a) }; return nil }()
-	lo := func() any { if (!(io == nil)) { return xaAirLamOwner(io) }; return nil }()
-	if stringp(lo) {
-		return lo
-	} else if stringp(io) {
-		return io
+	if stringp(io) {
+		if ((!(funs == nil)) && (!(xaSbGet(io, funs) == nil))) {
+			return io
+		} else {
+			lo := xaAirLamOwner(io)
+			if stringp(lo) {
+				return lo
+			} else {
+				return io
+			}
+		}
+	} else if ((!(funs == nil)) && (!(xaSbGet(fname, funs) == nil))) {
+		return nil
 	} else {
-		return xaAirLamOwner(xaAirFnName(afn))
+		return xaAirLamOwner(fname)
 	}
 }
 
@@ -2830,9 +2880,11 @@ func xaAirRegLiftedLamsPfxLoop(funcs any, fnLblMap any, objpfx any, idx any) any
 		afn := alHead(funcs)
 		fname := xaAirFnName(afn)
 		if (xaSbGet(fname, fnLblMap) == nil) {
-			owner := xaAirFnBtOwner(afn)
-			ohit := func() any { if (owner == nil) { return nil }; return xaSbGet(owner, fnLblMap) }()
-			ofid := func() any { if ((!(ohit == nil)) && pairp(alTail(alTail(alTail(alTail(ohit)))))) { return nth(3, alTail(ohit)) }; return nil }()
+			a := xaAirVGetAttr(xaAirFnAttrs(afn), "ipa-owner")
+			io := func() any { if (pairp(a) && stringp(alTail(a))) { return alTail(a) }; return nil }()
+			ofid0 := func() any { if stringp(io) { return xaAirLblUserFid(io, fnLblMap) }; return nil }()
+			owner := func() any { if (!(ofid0 == nil)) { return io }; return func() any { if stringp(io) { return xaAirLamOwner(io) }; return xaAirLamOwner(fname) }() }()
+			ofid := func() any { if (!(ofid0 == nil)) { return ofid0 }; return xaAirLblUserFid(owner, fnLblMap) }()
 			flbl := xaCat3(objpfx, "xfn_lam_", alStr(idx))
 			clbl := func() any { if (ofid == nil) { return xaCat3(objpfx, "xclo_lam_t_", alStr(idx)) }; return xaCat4(objpfx, "xclo_lam_f", alStr(ofid), alCat("_", alStr(idx))) }()
 			arity := xaListLen(xaAirFnParams(afn))
@@ -3166,15 +3218,15 @@ func xaDumpAirMirSexpCore(forms any, m4bP any, o2 any) any {
 	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
 	lr := xaAirLLowerModCmodOpts(cmod0, topFn, []any{"module", true, nil})
 	hmod := func() any { if alTruthy(xaAirErrP(lr)) { return func() any { panic(alTail(lr)) }() }; return alTail(lr) }()
-	hfuncs0 := xaAirModFuncs(hmod)
 	modData := xaAirModData(hmod)
-	fnLblMap := xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0)
-	cmod0b := xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0)
 	dataMap := xaAirBuildDataMapLoop(modData, map[any]any{})
 	lmod := xaAirOptCompileHmod(nil, hmod)
+	lfuncs := xaAirModFuncs(lmod)
+	fnLblMap := xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0)
+	cmod0b := xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0)
 	sh := xaAirPrintMod(hmod)
 	sl := xaAirPrintMod(lmod)
-	smir := xaDumpAirMirFnsLoop(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod0b, alCons("(\n", nil))
+	smir := xaDumpAirMirFnsLoop(lfuncs, fnLblMap, dataMap, cmod0b, alCons("(\n", nil))
 	modeStr := func() any {
 		if alTruthy(m4bP) {
 			if alTruthy(o2) {
@@ -3295,13 +3347,12 @@ func xaDumpAirA64MirSexpCore(forms any, o2 any) any {
 	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
 	lr := xaAirLLowerModCmodOpts(cmod0, topFn, []any{"module", true, nil})
 	hmod := func() any { if alTruthy(xaAirErrP(lr)) { return func() any { panic(alTail(lr)) }() }; return alTail(lr) }()
-	hfuncs0 := xaAirModFuncs(hmod)
 	modData := xaAirModData(hmod)
-	fnLblMap := xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0)
-	cmod0b := xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0)
 	dataMap := xaAirBuildDataMapLoop(modData, map[any]any{})
 	lmod := xaAirOptCompileHmod(nil, hmod)
 	lfuncs := xaAirModFuncs(lmod)
+	fnLblMap := xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0)
+	cmod0b := xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0)
 	svM := xaBeA64ComputeSvLbls(lfuncs, fnLblMap)
 	sh := xaAirPrintMod(hmod)
 	sl := xaAirPrintMod(lmod)

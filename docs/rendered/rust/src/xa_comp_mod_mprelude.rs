@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 153 fns, 0 structs | 27 effectful]
+// [Alien pure view (rust) | 156 fns, 0 structs | 27 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2464,14 +2464,44 @@ pub fn xa_str_last_byte(s: Val, ch: Val, i: Val) -> Val {
     }
 }
 
+/// True when every byte of `s` from `i` to `n - 1` is an ASCII decimal digit (`0`..`9`).
+pub fn xa_str_digits_from_p(s: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        true
+    } else if al_truthy(&({
+        let c = al_at(s, i);
+        ((c >= 48) && (c <= 57))
+    })) {
+        xa_str_digits_from_p(s, al_wrap((i + 1)), n)
+    } else {
+        None
+    }
+}
+
+/// Strip any trailing `__sroa_env<digits>` suffix(es) from `fname`, returning the base name.
+pub fn xa_air_strip_sroa_env(fname: Val) -> Val {
+    let n = fname.len();
+    let us = xa_str_last_byte(fname, 95, al_wrap((n - 1)));
+    let p = al_wrap((us - 6));
+    if ((p > 0) &&
+        (al_wrap((us + 4)) < n) &&
+        al_truthy(&(string_eq_at(fname, p, "__sroa_env"))) &&
+        al_truthy(&(xa_str_digits_from_p(fname, al_wrap((us + 4)), n)))) {
+        xa_air_strip_sroa_env((&fname[0..p] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    } else {
+        fname
+    }
+}
+
 /// Extract the enclosing owner function name from a lifted-lambda symbol `__air_lam_<owner>_<id>`, or `nil`.
 pub fn xa_air_lam_owner(fname: Val) -> Val {
-    let n = fname.len();
+    let base = xa_air_strip_sroa_env(fname);
+    let n = base.len();
     if ((n > 10) &&
-        ((&fname[0..10] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__air_lam_")) {
-        let us = xa_str_last_byte(fname, 95, al_wrap((n - 1)));
+        ((&base[0..10] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__air_lam_")) {
+        let us = xa_str_last_byte(base, 95, al_wrap((n - 1)));
         if (us > 10) {
-            (&fname[10..us] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+            (&base[10..us] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
         } else {
             None
         }
@@ -2480,17 +2510,37 @@ pub fn xa_air_lam_owner(fname: Val) -> Val {
     }
 }
 
-/// Extract the originating source function name from an AIR function's `(ipa-owner ...)` attribute or lifted-lambda name.
-pub fn xa_air_fn_bt_owner(afn: Val) -> Val {
+/// Return the integer function id for `name` in `fn-lbl-map` when it is a user function, else `nil`.
+pub fn xa_air_lbl_user_fid(name: Val, fn_lbl_map: Val) -> Val {
+    let hit = (if (name.is_none() || fn_lbl_map.is_none()) { None } else { xa_sb_get(name, fn_lbl_map) });
+    if ((!hit.is_none()) && pairp(tail(tail(tail(tail(hit)))))) {
+        nth(3, tail(hit))
+    } else {
+        None
+    }
+}
+
+/// Extract the originating source function name from an AIR function's `(ipa-owner ...)` attribute or lifted-lambda
+/// name, skipping `xa-air-lam-owner` stripping whenever the name is a user function in `funs`.
+pub fn xa_air_fn_bt_owner(afn: Val, funs: Val) -> Val {
+    let fname = xa_air_fn_name(afn);
     let a = xa_air_v_get_attr(xa_air_fn_attrs(afn), "ipa-owner");
     let io = (if (pairp(a) && stringp(tail(a))) { tail(a) } else { None });
-    let lo = (if (!io.is_none()) { xa_air_lam_owner(io) } else { None });
-    if stringp(lo) {
-        lo
-    } else if stringp(io) {
-        io
+    if stringp(io) {
+        if ((!funs.is_none()) && (!(xa_sb_get(io, funs)).is_none())) {
+            io
+        } else {
+            let lo = xa_air_lam_owner(io);
+            if stringp(lo) {
+                lo
+            } else {
+                io
+            }
+        }
+    } else if ((!funs.is_none()) && (!(xa_sb_get(fname, funs)).is_none())) {
+        None
     } else {
-        xa_air_lam_owner(xa_air_fn_name(afn))
+        xa_air_lam_owner(fname)
     }
 }
 
@@ -2502,13 +2552,15 @@ pub fn xa_air_reg_lifted_lams_pfx_loop(funcs: Val, fn_lbl_map: Val, objpfx: Val,
         let afn = head(funcs);
         let fname = xa_air_fn_name(afn);
         if (xa_sb_get(fname, fn_lbl_map)).is_none() {
-            let owner = xa_air_fn_bt_owner(afn);
-            let ohit = (if owner.is_none() { None } else { xa_sb_get(owner, fn_lbl_map) });
-            let ofid = if ((!ohit.is_none()) && pairp(tail(tail(tail(tail(ohit)))))) {
-                nth(3, tail(ohit))
+            let a = xa_air_v_get_attr(xa_air_fn_attrs(afn), "ipa-owner");
+            let io = (if (pairp(a) && stringp(tail(a))) { tail(a) } else { None });
+            let ofid0 = (if stringp(io) { xa_air_lbl_user_fid(io, fn_lbl_map) } else { None });
+            let owner = if (!ofid0.is_none()) {
+                io
             } else {
-                None
+                (if stringp(io) { xa_air_lam_owner(io) } else { xa_air_lam_owner(fname) })
             };
+            let ofid = (if (!ofid0.is_none()) { ofid0 } else { xa_air_lbl_user_fid(owner, fn_lbl_map) });
             let flbl = xa_cat3(objpfx, "xfn_lam_", idx.to_string());
             let clbl = if ofid.is_none() {
                 xa_cat3(objpfx, "xclo_lam_t_", idx.to_string())
@@ -2826,15 +2878,15 @@ pub fn xa_dump_air_mir_sexp_core(forms: Val, m4b_p: Val, o2: Val) -> Val {
     let fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
     let lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, vec!["module", true, None]);
     let hmod = (if al_truthy(&(xa_air_err_p(lr))) { panic!("{}", tail(lr)) } else { tail(lr) });
-    let hfuncs0 = xa_air_mod_funcs(hmod);
     let mod_data = xa_air_mod_data(hmod);
-    let fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0);
-    let cmod0b = xa_air_emit_lam_clos(hfuncs0, fn_lbl_map, top_fn, cmod0);
     let data_map = xa_air_build_data_map_loop(mod_data, HashMap::new());
     let lmod = xa_air_opt_compile_hmod(None, hmod);
+    let lfuncs = xa_air_mod_funcs(lmod);
+    let fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, 0);
+    let cmod0b = xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0);
     let sh = xa_air_print_mod(hmod);
     let sl = xa_air_print_mod(lmod);
-    let smir = xa_dump_air_mir_fns_loop(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod0b, cons("(\n", None));
+    let smir = xa_dump_air_mir_fns_loop(lfuncs, fn_lbl_map, data_map, cmod0b, cons("(\n", None));
     let mode_str = (if al_truthy(&(m4b_p)) { (if al_truthy(&(o2)) { "\"air-m4b-o2\"" } else { "\"air-m4b\"" }) } else { (if al_truthy(&(o2)) { "\"air-o2\"" } else { "\"air\"" }) });
     xa_cat5(xa_cat4("(xa-air-mir-dump ", mode_str, "\n", sh), "\n", sl, "\n", concat(smir, ")\n"))
 }
@@ -2934,13 +2986,12 @@ pub fn xa_dump_air_a64_mir_sexp_core(forms: Val, o2: Val) -> Val {
     let fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
     let lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, vec!["module", true, None]);
     let hmod = (if al_truthy(&(xa_air_err_p(lr))) { panic!("{}", tail(lr)) } else { tail(lr) });
-    let hfuncs0 = xa_air_mod_funcs(hmod);
     let mod_data = xa_air_mod_data(hmod);
-    let fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0);
-    let cmod0b = xa_air_emit_lam_clos(hfuncs0, fn_lbl_map, top_fn, cmod0);
     let data_map = xa_air_build_data_map_loop(mod_data, HashMap::new());
     let lmod = xa_air_opt_compile_hmod(None, hmod);
     let lfuncs = xa_air_mod_funcs(lmod);
+    let fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, 0);
+    let cmod0b = xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0);
     let sv_m = xa_be_a64_compute_sv_lbls(lfuncs, fn_lbl_map);
     let sh = xa_air_print_mod(hmod);
     let sl = xa_air_print_mod(lmod);
