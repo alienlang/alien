@@ -318,7 +318,7 @@
           (and (not (null mnc)) (fixnump mnc) (fx= (fx+ mnc 0) 0)))))
 
   ;; Cheap footer pre-filter for the INT64 fast path: footer min/max must be 61-bit fixnums. A footer can lie,
-  ;; so the bulk-loaded lanes are re-verified by i64-lanes-fixnum-p before the chunk is accepted.
+  ;; so the bulk-loaded lanes are re-verified by fast-chunk-checked before the chunk is accepted.
   (def- chunk-i64-fixnum-safe-p ((ch pqm/Chunk)) -> bool
     (match (pq/stats-min ch)
       ((pq/Int lo)
@@ -327,24 +327,57 @@
          (_ nil)))
       (_ nil)))
 
-  ;; True iff every lane of v[i..n) is a 61-bit fixnum; a raw 64-bit lane outside the DW domain sends the chunk to
-  ;; the general decoder, which reports DwErrOverflow instead of handing a non-fixnum to the executors.
+  ;; True iff every lane of v[i..n) is a 61-bit fixnum (4 lanes per step); a raw 64-bit lane outside the DW domain
+  ;; sends the chunk to the general decoder, which reports DwErrOverflow instead of handing a non-fixnum to the
+  ;; executors.
   (def- i64-lanes-fixnum-p ((v i64-vec) (i i64) (n i64)) -> bool
     (cond
+      ((fx<= (fx+ i 4) n)
+       (and (fixnump (i64-vec-ref v i)) (fixnump (i64-vec-ref v (fx+ i 1)))
+            (fixnump (i64-vec-ref v (fx+ i 2))) (fixnump (i64-vec-ref v (fx+ i 3)))
+            (i64-lanes-fixnum-p v (fx+ i 4) n)))
       ((fx>= i n) t)
-      ((fixnump (i64-vec-ref v i)) (i64-lanes-fixnum-p v (fx+ i 1) n))
-      (t nil)))
+      (t (and (fixnump (i64-vec-ref v i)) (i64-lanes-fixnum-p v (fx+ i 1) n)))))
 
-  ;; Fast Path A result under the same lane check: an INT64 chunk holding a lane outside the 61-bit DW domain is
-  ;; dropped (nil), so the slice falls back to the bulk path and then to the general decoder (DwErrOverflow).
-  (def- fast-chunk-lanes-checked ((ck (? c/DwColChunk)) (rows i64)) -> (? c/DwColChunk)
+  ;; i64-lanes-zone-lp over the last (fewer than 4) lanes v[i..n).
+  (def- i64-lanes-zone-tail ((v i64-vec) (i i64) (n i64) (lo i64) (hi i64)) -> i64
+    (cond
+      ((fx>= i n) 2)
+      ((let ((x (i64-vec-ref v i))) (and (fixnump x) (fx>= x lo) (fx<= x hi))) (i64-lanes-zone-tail v (fx+ i 1) n lo hi))
+      ((i64-lanes-fixnum-p v i n) 1)
+      (t 0)))
+
+  ;; One pass over INT64 lanes v[i..n) (4 per step) that is both the 61-bit fixnum check and the zone check against
+  ;; [lo, hi]: 2 when every lane is a fixnum inside [lo, hi]. From the first miss on only the fixnum check runs: 1
+  ;; when every lane is a fixnum, 0 when one lies outside the DW domain.
+  (def- i64-lanes-zone-lp ((v i64-vec) (i i64) (n i64) (lo i64) (hi i64)) -> i64
+    (if (fx<= (fx+ i 4) n)
+      (let ((a (i64-vec-ref v i))
+            (b (i64-vec-ref v (fx+ i 1)))
+            (c (i64-vec-ref v (fx+ i 2)))
+            (d (i64-vec-ref v (fx+ i 3))))
+        (cond
+          ((and (fixnump a) (fixnump b) (fixnump c) (fixnump d) (fx>= a lo) (fx<= a hi) (fx>= b lo) (fx<= b hi)
+                (fx>= c lo) (fx<= c hi) (fx>= d lo) (fx<= d hi))
+           (i64-lanes-zone-lp v (fx+ i 4) n lo hi))
+          ((i64-lanes-fixnum-p v i n) 1)
+          (t 0)))
+      (i64-lanes-zone-tail v i n lo hi)))
+
+  ;; Fast-path chunk ck with its lane status against [zlo, zhi]: nil when an INT64 chunk holds a lane outside the
+  ;; 61-bit DW domain (the slice falls back to the bulk path and then to the general decoder, which reports
+  ;; DwErrOverflow); else (ck . 2) when every INT64 lane lies in [zlo, zhi], (ck . 1) when one does not, and
+  ;; (ck . -1) for other chunk kinds.
+  (def- fast-chunk-checked ((ck c/DwColChunk) (rows i64) (zlo i64) (zhi i64)) -> (? (pair c/DwColChunk i64))
     (match ck
-      ((c/ChunkI64 iv _) (if (i64-lanes-fixnum-p iv 0 rows) ck nil))
-      (_ ck)))
+      ((c/ChunkI64 iv _) (let ((st (i64-lanes-zone-lp iv 0 rows zlo zhi))) (if (fx= st 0) nil (cons ck st))))
+      (_ (cons ck -1))))
 
-  ;; Direct single-memcpy Parquet column chunk -> DwColChunk (returns nil to fall back to general pq/decode-chunk).
+  ;; Direct single-memcpy Parquet column chunk -> (chunk . lane status), or nil to fall back to the general
+  ;; pq/decode-chunk. INT64 lanes get one fast-chunk-checked pass against [zlo, zhi], the integer zone the caller
+  ;; reconciles (so reconcile-zone needs no second scan); an empty range leaves only the fixnum check.
   (def- try-fast-decode-col-chunk ((ty s/DwType) (raw-s str) (ch pqm/Chunk) (sh-ch pqm/Chunk)
-                                   (rows i64) (bg pqp/Budget)) -> (? c/DwColChunk)
+                                   (rows i64) (bg pqp/Budget) (zlo i64) (zhi i64)) -> (? (pair c/DwColChunk i64))
     (let* ((leaf (pqm/chunk-leaf ch))
            (pty (pqm/leaf-type leaf))
            (elem-sz (cond
@@ -355,8 +388,9 @@
       (if (or (fx= elem-sz 0) (not (fx= (pqm/leaf-rep leaf) 0)) (not (chunk-proven-nonnull-p ch)))
         nil
         ;; Fast Path A: Zero-Map streaming V1 PageHeader + direct Snappy/ZSTD PLAIN decode! Its INT64 lanes get the
-        ;; same re-verification as the bulk path below, so a lying footer cannot smuggle raw 64-bit lanes past either.
-        (let ((zfast (fast-chunk-lanes-checked (pff/dw-pq-fast-decode-plain-chunk ty raw-s ch rows) rows)))
+        ;; same check as the bulk path below, so a lying footer cannot smuggle raw 64-bit lanes past either.
+        (let* ((fa (pff/dw-pq-fast-decode-plain-chunk ty raw-s ch rows))
+               (zfast (if (null fa) nil (fast-chunk-checked fa rows zlo zhi))))
           (if (not (null zfast))
             zfast
             (match (pqp/scan-chunk raw-s sh-ch bg)
@@ -368,12 +402,12 @@
                    (let* ((is-one (and (not (null ps)) (null (cdr ps))))
                           (buf (if is-one (pqp/page-buf (car ps)) (collect-page-vals ps nil)))
                           (off (if is-one (pqp/page-val-start (car ps)) 0)))
-                     (cond
-                       ((fx= pty 1) (c/ChunkI32 (bytes-to-i32-vec buf off rows) nil))
-                       ((fx= pty 2)
-                        (let ((iv (bytes-to-i64-vec buf off rows)))
-                          (if (i64-lanes-fixnum-p iv 0 rows) (c/ChunkI64 iv nil) nil)))
-                       (t (c/ChunkF64 (bytes-to-f64-vec buf off rows) nil)))))))))))))
+                     (fast-chunk-checked
+                       (cond
+                         ((fx= pty 1) (c/ChunkI32 (bytes-to-i32-vec buf off rows) nil))
+                         ((fx= pty 2) (c/ChunkI64 (bytes-to-i64-vec buf off rows) nil))
+                         (t (c/ChunkF64 (bytes-to-f64-vec buf off rows) nil)))
+                       rows zlo zhi)))))))))))
 
   ;; Decode ONE (rg, col-idx) slice directly into a DwColChunk (fast bulk memcpy path with full spec fallback!).
   (def- decode-one-task-pure ((sc s/DwSchema) (pf pq/File) (rg i64) (ci i64) (raw-u u8-vec) (tab f64-vec))
@@ -386,9 +420,9 @@
         (let* ((raw-s (u8->str raw-u))
                (sh-ch (shift-chunk-meta ch))
                (bg (pqp/make-budget 1073741824 1048576 268435456))
-               (fast (try-fast-decode-col-chunk ty raw-s ch sh-ch rows bg)))
+               (fast (try-fast-decode-col-chunk ty raw-s ch sh-ch rows bg (s/DW-I61-MIN) (s/DW-I61-MAX))))
           (if (not (null fast))
-            (res/Ok fast)
+            (res/Ok (car fast))
             (match (pq/decode-chunk raw-s sh-ch rg rows bg tab)
               ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "parquet decode-chunk failed: " msg))))
               ((res/Ok pr) (cpq/dw-parquet-col-slice->chunk ty (car pr) 0 rows))))))))
@@ -408,64 +442,113 @@
       (s/DwBytes (c/ChunkBytes (i64-vec-make 1 0) "" nil))
       (_ (c/ChunkI64 (i64-vec-make 0 0) nil))))
 
-  ;; All-NULL placeholder with `rows` lanes for a projected-away column. The generic executor may materialize whole
-  ;; rows (for example the non-fast aggregate fallback), so every lane must exist even though the plan never reads it.
-  (def- null-filled-col ((ty s/DwType) (rows i64)) -> c/DwColChunk
-    (let ((bm (i64-vec-make (fx/ (fx+ rows 55) 56) 0)))
-      (match ty
-        (s/DwI32 (c/ChunkI32 (i32-vec-make rows 0) bm))
-        (s/DwDate32 (c/ChunkI32 (i32-vec-make rows 0) bm))
-        (s/DwF64 (c/ChunkF64 (f64-vec-make rows 0.0) bm))
-        (s/DwF32 (c/ChunkF32 (f32-vec-make rows 0.0) bm))
-        (s/DwBool (c/ChunkBool (u8-vec-make rows 0) bm))
-        (s/DwStrDict (c/ChunkStrDict (i32-vec-make rows 0) (pvec-push (pvec-empty) "") bm))
-        (s/DwStrView (c/ChunkStrView (i64-vec-make (fx+ rows 1) 0) "" (i64-vec-make rows 0) bm))
-        (s/DwBytes (c/ChunkBytes (i64-vec-make (fx+ rows 1) 0) "" bm))
-        (_ (c/ChunkI64 (i64-vec-make rows 0) bm)))))
+  ;; Zeroed buffers behind the all-NULL placeholders of one row count, shared by every unread column and stripe of a
+  ;; table: i64 data and StrView prefixes share i64s, StrView and Bytes offsets share offs (rows + 1 lanes), i32 data
+  ;; and StrDict codes share i32s, and all placeholders share the all-NULL validity bitmap bm. A buffer no unread
+  ;; column needs stays empty.
+  (struct PhBufs
+    (bm i64-vec)
+    (i64s i64-vec)
+    (offs i64-vec)
+    (i32s i32-vec)
+    (f64s f64-vec)
+    (f32s f32-vec)
+    (u8s u8-vec))
 
-  ;; Chunk layout of a placeholder for ty: immutable all-NULL placeholders of one layout and row count are shared
-  ;; across every unread column and row group of a table.
-  (def- placeholder-kind ((ty s/DwType)) -> str
+  ;; PhBufs buffers a placeholder of type ty needs, as a bit mask: 1 i64s, 2 offs, 4 i32s, 8 f64s, 16 f32s, 32 u8s.
+  (def- ph-need ((ty s/DwType)) -> i64
     (match ty
-      (s/DwI32 "i32")
-      (s/DwDate32 "i32")
-      (s/DwF64 "f64")
-      (s/DwF32 "f32")
-      (s/DwBool "bool")
-      (s/DwStrDict "dict")
-      (s/DwStrView "view")
-      (s/DwBytes "bytes")
-      (_ "i64")))
+      (s/DwI32 4)
+      (s/DwDate32 4)
+      (s/DwStrDict 4)
+      (s/DwF64 8)
+      (s/DwF32 16)
+      (s/DwBool 32)
+      (s/DwStrView 3)
+      (s/DwBytes 2)
+      (_ 1)))
 
-  ;; Column chunks of one decoded chunk with every unread column (pos-map < 0) swapped for a shared all-NULL
-  ;; placeholder; returns the columns and the updated (layout:rows) placeholder cache.
-  (def- fill-chunk-cols ((sc s/DwSchema) (pos-map i64-vec) (cols (pvec c/DwColChunk)) (rows i64) (ci i64) (nc i64)
-                         (cache (map str c/DwColChunk)) (acc (pvec c/DwColChunk)))
-      -> (pair (pvec c/DwColChunk) (map str c/DwColChunk))
+  ;; Union of ph-need over the unread columns (pos-map < 0) among ci..nc-1 of sc.
+  (def- ph-needs ((sc s/DwSchema) (pos-map i64-vec) (ci i64) (nc i64) (m i64)) -> i64
     (cond
-      ((fx>= ci nc) (cons acc cache))
-      ((fx>= (i64-vec-ref pos-map ci) 0)
-       (fill-chunk-cols sc pos-map cols rows (fx+ ci 1) nc cache (pvec-push acc (pvec-ref cols ci))))
-      (t
-       (let* ((ty (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) ci)))
-              (k (cat (placeholder-kind ty) ":" (str rows)))
-              (hit (get cache k))
-              (ph (if (null hit) (null-filled-col ty rows) hit)))
-         (fill-chunk-cols sc pos-map cols rows (fx+ ci 1) nc (put cache k ph) (pvec-push acc ph))))))
+      ((fx>= ci nc) m)
+      ((fx>= (i64-vec-ref pos-map ci) 0) (ph-needs sc pos-map (fx+ ci 1) nc m))
+      (t (ph-needs sc pos-map (fx+ ci 1) nc (fxor m (ph-need (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) ci))))))))
 
-  ;; Widens the zero-length placeholders of decoded stripes (one chunk each) into shared full-length all-NULL
-  ;; chunks after the decode workers return, so pmap never copies them and whole-row materialization stays in bounds.
-  (def- fill-stripe-placeholders ((sc s/DwSchema) (pos-map i64-vec) (sts (pvec c/DwStripe)) (i i64) (n i64)
-                                  (cache (map str c/DwColChunk)) (acc (pvec c/DwStripe))) -> (pvec c/DwStripe)
+  ;; Lanes of the PhBufs buffer with need bit `bit`: n when mask m holds the bit, else 0 (an empty buffer).
+  (def- ph-lanes ((m i64) (bit i64) (n i64)) -> i64 (if (fx= (fxand m bit) 0) 0 n))
+
+  ;; Zeroed PhBufs of `rows` lanes holding only the buffers in need mask m.
+  (def- make-ph-bufs ((m i64) (rows i64)) -> PhBufs
+    (make-phbufs (i64-vec-make (fx/ (fx+ rows 55) 56) 0) (i64-vec-make (ph-lanes m 1 rows) 0)
+                 (i64-vec-make (ph-lanes m 2 (fx+ rows 1)) 0) (i32-vec-make (ph-lanes m 4 rows) 0)
+                 (f64-vec-make (ph-lanes m 8 rows) 0.0) (f32-vec-make (ph-lanes m 16 rows) 0.0)
+                 (u8-vec-make (ph-lanes m 32 rows) 0)))
+
+  ;; All-NULL placeholder of type ty over the shared buffers b. The generic executor may materialize whole rows (for
+  ;; example the non-fast aggregate fallback), so every lane must exist even though the plan never reads it.
+  (def- ph-chunk ((ty s/DwType) (b PhBufs)) -> c/DwColChunk
+    (let ((bm (phbufs-bm b)))
+      (match ty
+        (s/DwI32 (c/ChunkI32 (phbufs-i32s b) bm))
+        (s/DwDate32 (c/ChunkI32 (phbufs-i32s b) bm))
+        (s/DwF64 (c/ChunkF64 (phbufs-f64s b) bm))
+        (s/DwF32 (c/ChunkF32 (phbufs-f32s b) bm))
+        (s/DwBool (c/ChunkBool (phbufs-u8s b) bm))
+        (s/DwStrDict (c/ChunkStrDict (phbufs-i32s b) (pvec-push (pvec-empty) "") bm))
+        (s/DwStrView (c/ChunkStrView (phbufs-offs b) "" (phbufs-i64s b) bm))
+        (s/DwBytes (c/ChunkBytes (phbufs-offs b) "" bm))
+        (_ (c/ChunkI64 (phbufs-i64s b) bm)))))
+
+  ;; Placeholders of one row count by column: ph-chunk over b for each unread column (pos-map < 0) among ci..nc-1, a
+  ;; zero-length entry, never read, for each decoded one.
+  (def- ph-row-lp ((sc s/DwSchema) (pos-map i64-vec) (b PhBufs) (ci i64) (nc i64) (acc (pvec c/DwColChunk)))
+      -> (pvec c/DwColChunk)
+    (if (fx>= ci nc)
+      acc
+      (let ((ty (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) ci))))
+        (ph-row-lp sc pos-map b (fx+ ci 1) nc
+                   (pvec-push acc (if (fx< (i64-vec-ref pos-map ci) 0) (ph-chunk ty b) (dummy-empty-col ty)))))))
+
+  ;; Per-column placeholders of sc for `rows` lanes over one set of shared zeroed buffers.
+  (def- ph-row ((sc s/DwSchema) (pos-map i64-vec) (rows i64)) -> (pvec c/DwColChunk)
+    (let ((nc (s/dw-schema-col-count sc)))
+      (ph-row-lp sc pos-map (make-ph-bufs (ph-needs sc pos-map 0 nc 0) rows) 0 nc (pvec-empty))))
+
+  ;; Column chunks cols of one decoded chunk with every unread column (pos-map < 0) swapped for its placeholder.
+  (def- fill-chunk-cols ((pos-map i64-vec) (cols (pvec c/DwColChunk)) (phs (pvec c/DwColChunk)) (ci i64) (nc i64)
+                         (acc (pvec c/DwColChunk))) -> (pvec c/DwColChunk)
+    (if (fx>= ci nc)
+      acc
+      (fill-chunk-cols pos-map cols phs (fx+ ci 1) nc
+                       (pvec-push acc (pvec-ref (if (fx< (i64-vec-ref pos-map ci) 0) phs cols) ci)))))
+
+  ;; True iff no column among ci..nc-1 is unread (pos-map < 0).
+  (def- all-read-p ((pos-map i64-vec) (ci i64) (nc i64)) -> bool
+    (cond ((fx>= ci nc) t) ((fx< (i64-vec-ref pos-map ci) 0) nil) (t (all-read-p pos-map (fx+ ci 1) nc))))
+
+  ;; fill-stripe-placeholders over stripes i..n-1; each row count builds its placeholders once (cache).
+  (def- fill-stripes-lp ((sc s/DwSchema) (pos-map i64-vec) (sts (pvec c/DwStripe)) (i i64) (n i64)
+                         (cache (map i64 (pvec c/DwColChunk))) (acc (pvec c/DwStripe))) -> (pvec c/DwStripe)
     (if (fx>= i n)
       acc
       (let* ((st (pvec-ref sts i))
              (rows (c/dwstripe-rows st))
+             (hit (get cache rows))
+             (phs (if (null hit) (ph-row sc pos-map rows) hit))
              (ch (pvec-ref (c/dwstripe-chunks st) 0))
-             (pr (fill-chunk-cols sc pos-map (c/dwchunk-cols ch) rows 0 (s/dw-schema-col-count sc) cache (pvec-empty)))
-             (st2 (c/make-dwstripe rows (pvec-push (pvec-empty) (c/make-dwchunk rows (car pr)))
+             (cols (fill-chunk-cols pos-map (c/dwchunk-cols ch) phs 0 (s/dw-schema-col-count sc) (pvec-empty)))
+             (st2 (c/make-dwstripe rows (pvec-push (pvec-empty) (c/make-dwchunk rows cols))
                                    (c/dwstripe-zones st) (c/dwstripe-blooms st) (c/dwstripe-dict-modes st))))
-        (fill-stripe-placeholders sc pos-map sts (fx+ i 1) n (cdr pr) (pvec-push acc st2)))))
+        (fill-stripes-lp sc pos-map sts (fx+ i 1) n (put cache rows phs) (pvec-push acc st2)))))
+
+  ;; Widens the zero-length placeholders of decoded stripes (one chunk each) into full-length all-NULL chunks after
+  ;; the decode workers return, so pmap never copies them and whole-row materialization stays in bounds; stripes
+  ;; without unread columns are returned as they are.
+  (def- fill-stripe-placeholders ((sc s/DwSchema) (pos-map i64-vec) (sts (pvec c/DwStripe))) -> (pvec c/DwStripe)
+    (if (all-read-p pos-map 0 (s/dw-schema-col-count sc))
+      sts
+      (fill-stripes-lp sc pos-map sts 0 (pvec-len sts) (map) (pvec-empty))))
 
   (def- decode-task-range ((sc s/DwSchema) (pf pq/File) (rgs (pvec i64)) (cols (pvec i64)) (n-cols i64)
                            (bufs (vec u8-vec)) (tab f64-vec) (lo i64) (hi i64)
@@ -628,48 +711,72 @@
             ((res/Err e) (res/Err e))
             ((res/Ok rbufs) (res/Ok (cons (expand-elided-bufs skips rbufs 0 nil) tot))))))))
 
-  ;; Decode ONE (rg, col) chunk from WkTask WITHOUT touching full pq/File (empty buf = interior-RG elided filter col)!
-  (def- decode-wk-col ((sc s/DwSchema) (rg i64) (rows i64) (ci i64) (ch pqm/Chunk) (raw-u u8-vec) (tab f64-vec))
-                      -> (res/Result c/DwColChunk s/DwErr)
+  ;; Integer bounds [lo, hi] of zone z for the fused INT64 lane check; float and string zones give an empty range.
+  (def- zone-int-bounds ((z c/DwZoneMap)) -> (pair i64 i64)
+    (match z
+      ((c/IntZone lo hi _ _ _) (cons lo hi))
+      (_ (cons 1 0))))
+
+  ;; Zone of a decoded chunk col of `rows` rows: fz reconciled with the lanes (reconcile-zone, given the fast-path
+  ;; lane status zst) when exact; otherwise no reader needs its integer bounds, so an integer chunk gets the unknown
+  ;; [DW-I61-MIN, DW-I61-MAX] zone with exact NULL counts, which is sound for every reader and needs no zone pass.
+  (def- col-zone ((fz c/DwZoneMap) (col c/DwColChunk) (rows i64) (zst i64) (exact bool)) -> c/DwZoneMap
+    (match col
+      ((c/ChunkI64 _ bm) (if exact (reconcile-zone fz col rows zst) (unknown-int-zone bm rows)))
+      ((c/ChunkI32 _ bm) (if exact (reconcile-zone fz col rows zst) (unknown-int-zone bm rows)))
+      (_ (reconcile-zone fz col rows zst))))
+
+  ;; Unknown integer zone [DW-I61-MIN, DW-I61-MAX] over `rows` rows with NULL counts from the validity bitmap bm.
+  (def- unknown-int-zone ((bm (? i64-vec)) (rows i64)) -> c/DwZoneMap
+    (let ((nv (if (null bm) rows (c/dw-valid-count bm rows))))
+      (c/IntZone (s/DW-I61-MIN) (s/DW-I61-MAX) nv (fx- rows nv) 0)))
+
+  ;; Decode ONE (rg, col) chunk from WkTask WITHOUT touching full pq/File (empty buf = interior-RG elided filter col),
+  ;; paired with its zone (col-zone): the footer zone fz reconciled against the decoded lanes in one lane pass for
+  ;; fast-path INT64 chunks, or the unknown zone when exact = nil, whose INT64 lanes get the fixnum check alone.
+  (def- decode-wk-col ((sc s/DwSchema) (rg i64) (rows i64) (ci i64) (ch pqm/Chunk) (raw-u u8-vec) (tab f64-vec)
+                       (fz c/DwZoneMap) (exact bool)) -> (res/Result (pair c/DwColChunk c/DwZoneMap) s/DwErr)
     (let ((ty (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) ci))))
       (if (fx= (u8-vec-len raw-u) 0)
-        (res/Ok (dummy-empty-col ty))
+        (let ((d (dummy-empty-col ty))) (res/Ok (cons d (reconcile-zone fz d rows -1))))
         (let* ((raw-s (u8->str raw-u))
                (sh-ch (shift-chunk-meta ch))
                (bg (pqp/make-budget 1073741824 1048576 268435456))
-               (fast (try-fast-decode-col-chunk ty raw-s ch sh-ch rows bg)))
+               (zb (if exact (zone-int-bounds fz) (cons 1 0)))
+               (fast (try-fast-decode-col-chunk ty raw-s ch sh-ch rows bg (car zb) (cdr zb))))
           (if (not (null fast))
-            (res/Ok fast)
+            (res/Ok (cons (car fast) (col-zone fz (car fast) rows (cdr fast) exact)))
             (let ((tab2 (if (fx= (f64-vec-len tab) 0) (pqm/pow2-table) tab)))
               (match (pq/decode-chunk raw-s sh-ch rg rows bg tab2)
                 ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "parquet decode-chunk failed: " msg))))
-                ((res/Ok pr) (cpq/dw-parquet-col-slice->chunk ty (car pr) 0 rows)))))))))
+                ((res/Ok pr)
+                 (match (cpq/dw-parquet-col-slice->chunk ty (car pr) 0 rows)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok col) (res/Ok (cons col (col-zone fz col rows -1 exact)))))))))))))
 
-  (def- decode-wk-loop ((sc s/DwSchema) (wt WkTask) (cv (pvec i64)) (n-cols i64) (tab f64-vec)
-                        (lo i64) (hi i64) (acc (list c/DwColChunk))) -> (res/Result (list c/DwColChunk) s/DwErr)
+  ;; Decoded (chunk . zone) pairs for the WkTask tasks lo..hi-1 (row group lo / n-cols, column lo mod n-cols); exact
+  ;; marks the columns whose zones need reconciled integer bounds (nil: every column).
+  (def- decode-wk-loop ((sc s/DwSchema) (wt WkTask) (cv (pvec i64)) (n-cols i64) (tab f64-vec) (exact (? u8-vec))
+                        (lo i64) (hi i64) (acc (list (pair c/DwColChunk c/DwZoneMap))))
+                       -> (res/Result (list (pair c/DwColChunk c/DwZoneMap)) s/DwErr)
     (if (fx>= lo hi) (res/Ok (reverse acc))
       (let* ((ri (fx/ lo n-cols)) (cj (fxmod lo n-cols))
              (rg (pvec-ref (wktask-rgs wt) ri))
              (rows (i64-vec-ref (wktask-rg-rows wt) ri))
-             (ci (pvec-ref cv cj)))
-        (match (decode-wk-col sc rg rows ci (at (wktask-chunks wt) lo) (at (wktask-bufs wt) lo) tab)
+             (ci (pvec-ref cv cj))
+             (fz (pvec-ref (pvec-ref (wktask-zms wt) ri) ci))
+             (ex (or (null exact) (fx= (u8-vec-ref exact ci) 1))))
+        (match (decode-wk-col sc rg rows ci (at (wktask-chunks wt) lo) (at (wktask-bufs wt) lo) tab fz ex)
           ((res/Err e) (res/Err e))
-          ((res/Ok cc) (decode-wk-loop sc wt cv n-cols tab (fx+ lo 1) hi (cons cc acc)))))))
+          ((res/Ok cz) (decode-wk-loop sc wt cv n-cols tab exact (fx+ lo 1) hi (cons cz acc)))))))
 
-  ;; True iff every lane of v[i..n) lies in [lo, hi].
-  (def- i64-lanes-in-p ((v i64-vec) (i i64) (n i64) (lo i64) (hi i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((let ((x (i64-vec-ref v i))) (or (fx< x lo) (fx> x hi))) nil)
-      (t (i64-lanes-in-p v (fx+ i 1) n lo hi))))
-
-  ;; True iff bits [0..n) of the packed little-endian bitmask m (bytes from i on) are all set.
-  (def- mask-all-set-p ((m u8-vec) (i i64) (n i64)) -> bool
-    (let ((full (fx/ n 8)) (r (fxmod n 8)))
-      (cond
-        ((fx< i full) (if (fx= (u8-vec-ref m i) 255) (mask-all-set-p m (fx+ i 1) n) nil))
-        ((fx= r 0) t)
-        (t (let ((want (fx- (fxshl 1 r) 1))) (fx= (fxand (u8-vec-ref m full) want) want))))))
+  ;; True iff the low n bits of the packed little-endian bitmask m are all set: the full bytes must each be 255,
+  ;; read in one u8-vec-sum pass (a byte is at most 255), and the partial last byte must hold its low n mod 8 bits.
+  (def- mask-full-p ((m u8-vec) (n i64)) -> bool
+    (let* ((full (fx/ n 8)) (r (fxmod n 8))
+           (tail (if (fx= r 0) 0 (u8-vec-ref m full)))
+           (want (fx- (fxshl 1 r) 1)))
+      (and (fx= (fx- (u8-vec-sum m) tail) (fx* 255 full)) (fx= (fxand tail want) want))))
 
   ;; True iff every lane of an integer chunk lies in [lo, hi] (NULL lanes hold 0, so a zone that excludes 0 sends a
   ;; nullable chunk to the exact rebuild); other chunk kinds pass. i32 lanes use the vectorized range mask.
@@ -678,81 +785,95 @@
       ((c/ChunkI32 d _)
        (or (and (fx<= lo -2147483648) (fx>= hi 2147483647))
            (let ((n (i32-vec-len d)))
-             (mask-all-set-p (i32-vec-mask-range d 0 n (if (fx< lo -2147483648) -2147483648 lo)
-                                                 (if (fx> hi 2147483647) 2147483647 hi))
-                             0 n))))
-      ((c/ChunkI64 d _) (i64-lanes-in-p d 0 (i64-vec-len d) lo hi))
+             (mask-full-p (i32-vec-mask-range d 0 n (if (fx< lo -2147483648) -2147483648 lo)
+                                              (if (fx> hi 2147483647) 2147483647 hi))
+                          n))))
+      ((c/ChunkI64 d _) (fx= (i64-lanes-zone-lp d 0 (i64-vec-len d) lo hi) 2))
       (_ t)))
 
   ;; Footer zone zm reconciled with the decoded chunk col of `rows` rows. Footer statistics are untrusted input: NULL
   ;; counts come from the validity bitmap, and an integer zone whose [min, max] misses a decoded lane is rebuilt from
-  ;; the data, so the non-NULL kernels and DirectArray grouping never act on statistics the pages contradict.
-  (def- reconcile-zone ((zm c/DwZoneMap) (col c/DwColChunk) (rows i64)) -> c/DwZoneMap
+  ;; the data, so the non-NULL kernels and DirectArray grouping never act on statistics the pages contradict. zst is
+  ;; the fast-path lane status against [min, max] (2 every lane inside, 1 one outside, -1 not checked).
+  (def- reconcile-zone ((zm c/DwZoneMap) (col c/DwColChunk) (rows i64) (zst i64)) -> c/DwZoneMap
     (let* ((bm (c/dw-col-valid col))
            (nv (if (null bm) rows (c/dw-valid-count bm rows)))
            (nl (if (fx< nv rows) (fx- rows nv) 0))
            (nn (fx- rows nl)))
       (match zm
-        ((c/IntZone lo hi _ _ f) (if (int-lanes-in-zone-p col lo hi) (c/IntZone lo hi nn nl f) (c/dw-zone-build-col col)))
+        ((c/IntZone lo hi _ _ f)
+         (if (cond ((fx= zst 2) t) ((fx= zst 1) nil) (t (int-lanes-in-zone-p col lo hi)))
+           (c/IntZone lo hi nn nl f)
+           (c/dw-zone-build-col col)))
         ((c/FltZone mn mx _ _ _ f)
          (if (fx> nn 0) (c/FltZone mn mx nn nl 1 (fxor f (c/ZM-FLAG-HAS-NAN))) (c/FltZone mn mx 0 nl 0 f)))
         ((c/StrZone u0 u1 s0 s1 hm _ _ f) (c/StrZone u0 u1 s0 s1 hm nn nl f)))))
 
-  ;; Row-group zones zms with every decoded column (pos-map >= 0) reconciled; unread placeholders keep theirs.
-  (def- reconcile-rg-zones ((zms (pvec c/DwZoneMap)) (pos-map i64-vec) (ccv (pvec c/DwColChunk)) (rows i64)
-                            (ci i64) (nc i64) (acc (pvec c/DwZoneMap))) -> (pvec c/DwZoneMap)
+  ;; Chunks and reconciled zones of decode-wk-loop pairs prs as two parallel vectors appended to cs and zs.
+  (def- unzip-cz ((prs (list (pair c/DwColChunk c/DwZoneMap))) (cs (pvec c/DwColChunk)) (zs (pvec c/DwZoneMap)))
+                 -> (pair (pvec c/DwColChunk) (pvec c/DwZoneMap))
+    (if (null prs) (cons cs zs) (unzip-cz (cdr prs) (pvec-push cs (car (car prs))) (pvec-push zs (cdr (car prs))))))
+
+  ;; Row-group zones: the reconciled zone of each decoded column (pos-map >= 0, read from all-zs at base) and the
+  ;; footer zone zms of each unread placeholder.
+  (def- assemble-rg-zones ((zms (pvec c/DwZoneMap)) (pos-map i64-vec) (all-zs (pvec c/DwZoneMap)) (base i64)
+                           (ci i64) (nc i64) (acc (pvec c/DwZoneMap))) -> (pvec c/DwZoneMap)
     (if (fx>= ci nc) acc
-      (reconcile-rg-zones zms pos-map ccv rows (fx+ ci 1) nc
-                          (pvec-push acc (if (fx< (i64-vec-ref pos-map ci) 0)
-                                           (pvec-ref zms ci)
-                                           (reconcile-zone (pvec-ref zms ci) (pvec-ref ccv ci) rows))))))
+      (let ((p0 (i64-vec-ref pos-map ci)))
+        (assemble-rg-zones zms pos-map all-zs base (fx+ ci 1) nc
+                           (pvec-push acc (if (fx< p0 0) (pvec-ref zms ci) (pvec-ref all-zs (fx+ base p0))))))))
 
   (def- assemble-wk-stripes ((sc s/DwSchema) (wt WkTask) (pos-map i64-vec) (all-cc (pvec c/DwColChunk))
-                             (n-cols i64) (nc i64) (ri i64) (nrgs i64) (acc (pvec c/DwStripe))) -> (pvec c/DwStripe)
+                             (all-zs (pvec c/DwZoneMap)) (n-cols i64) (nc i64) (ri i64) (nrgs i64)
+                             (acc (pvec c/DwStripe))) -> (pvec c/DwStripe)
     (if (fx>= ri nrgs) acc
       (let* ((rows (i64-vec-ref (wktask-rg-rows wt) ri))
-             (ccv (assemble-rg-cols sc pos-map all-cc (fx* ri n-cols) 0 nc (pvec-empty)))
+             (base (fx* ri n-cols))
+             (ccv (assemble-rg-cols sc pos-map all-cc base 0 nc (pvec-empty)))
              (ch (c/make-dwchunk rows ccv))
-             (zms (reconcile-rg-zones (pvec-ref (wktask-zms wt) ri) pos-map ccv rows 0 nc (pvec-empty)))
+             (zms (assemble-rg-zones (pvec-ref (wktask-zms wt) ri) pos-map all-zs base 0 nc (pvec-empty)))
              (st (c/make-dwstripe rows (pvec-push (pvec-empty) ch) zms (pvec-empty) (pvec-empty))))
-        (assemble-wk-stripes sc wt pos-map all-cc n-cols nc (fx+ ri 1) nrgs (pvec-push acc st)))))
+        (assemble-wk-stripes sc wt pos-map all-cc all-zs n-cols nc (fx+ ri 1) nrgs (pvec-push acc st)))))
 
   ;; Decode all RGs inside ONE worker's WkTask -> local DwTable (0 pq/File captured!).
   (def- decode-wktask-to-tbl ((sc s/DwSchema) (tab f64-vec) (cv (pvec i64)) (pos-map i64-vec) (wt WkTask))
                              -> (res/Result c/DwTable s/DwErr)
     (let* ((n-surv (pvec-len (wktask-rgs wt))) (n-cols (pvec-len cv)) (n-tasks (fx* n-surv n-cols))
            (nc (s/dw-schema-col-count sc)))
-      (match (decode-wk-loop sc wt cv n-cols tab 0 n-tasks nil)
+      (match (decode-wk-loop sc wt cv n-cols tab nil 0 n-tasks nil)
         ((res/Err e) (res/Err e))
-        ((res/Ok cc-list)
-         (let ((all-cc (push-col-list cc-list (pvec-empty))))
-           (res/Ok (c/dw-table-from-stripes sc (assemble-wk-stripes sc wt pos-map all-cc n-cols nc 0 n-surv (pvec-empty)))))))))
+        ((res/Ok prs)
+         (let ((cz (unzip-cz prs (pvec-empty) (pvec-empty))))
+           (res/Ok (c/dw-table-from-stripes
+                     sc (assemble-wk-stripes sc wt pos-map (car cz) (cdr cz) n-cols nc 0 n-surv (pvec-empty)))))))))
 
   ;; Decode ONE single RG ri of WkTask -> 1-stripe DwTable (L3-hot streaming: 8x lower peak worker heap -> 0 minor GC!).
-  ;; Its zones are reconciled with the decoded columns exactly as in assemble-wk-stripes (footer statistics are untrusted).
-  (def- decode-one-rg-tbl ((sc s/DwSchema) (tab f64-vec) (cv (pvec i64)) (pos-map i64-vec)
+  ;; Its zones are reconciled with the decoded columns exactly as in assemble-wk-stripes (footer statistics are untrusted);
+  ;; integer columns outside exact (nil: none) get the unknown zone.
+  (def- decode-one-rg-tbl ((sc s/DwSchema) (tab f64-vec) (cv (pvec i64)) (pos-map i64-vec) (exact (? u8-vec))
                            (wt WkTask) (ri i64)) -> (res/Result c/DwTable s/DwErr)
     (let* ((n-cols (pvec-len cv)) (nc (s/dw-schema-col-count sc))
            (base (fx* ri n-cols)) (rows (i64-vec-ref (wktask-rg-rows wt) ri)))
-      (match (decode-wk-loop sc wt cv n-cols tab base (fx+ base n-cols) nil)
+      (match (decode-wk-loop sc wt cv n-cols tab exact base (fx+ base n-cols) nil)
         ((res/Err e) (res/Err e))
-        ((res/Ok cc-list)
-         (let* ((rg-cc (push-col-list cc-list (pvec-empty)))
-                (ccv (assemble-rg-cols sc pos-map rg-cc 0 0 nc (pvec-empty)))
+        ((res/Ok prs)
+         (let* ((cz (unzip-cz prs (pvec-empty) (pvec-empty)))
+                (ccv (assemble-rg-cols sc pos-map (car cz) 0 0 nc (pvec-empty)))
                 (ch (c/make-dwchunk rows ccv))
-                (zms (reconcile-rg-zones (pvec-ref (wktask-zms wt) ri) pos-map ccv rows 0 nc (pvec-empty)))
+                (zms (assemble-rg-zones (pvec-ref (wktask-zms wt) ri) pos-map (cdr cz) 0 0 nc (pvec-empty)))
                 (st (c/make-dwstripe rows (pvec-push (pvec-empty) ch) zms (pvec-empty) (pvec-empty))))
            (res/Ok (c/dw-table-from-stripes sc (pvec-push (pvec-empty) st))))))))
 
   ;; Streaming 1-RG-at-a-time worker-local decode + global scalar agg (L3-hot, 0 MB cross-worker copy!). The slices get
   ;; no table: a dense COUNT(DISTINCT) bitset sized from one row group's zone would not line up with the bitsets of
-  ;; other row groups or workers it is merged with, so integer keys go to the hash set.
-  (def- wk-stream-glob-lp ((sc s/DwSchema) (tab f64-vec) (cv (pvec i64)) (pos-map i64-vec)
+  ;; other row groups or workers it is merged with, so integer keys go to the hash set. Zones are read only through
+  ;; pred, so the columns outside pcols (pred's columns) keep the unknown integer zone (decode-one-rg-tbl).
+  (def- wk-stream-glob-lp ((sc s/DwSchema) (tab f64-vec) (cv (pvec i64)) (pos-map i64-vec) (pcols u8-vec)
                            (pred (? p/DwPred)) (aggs (pvec p/DwAggSpec)) (wt WkTask)
                            (ri i64) (nr i64) (acc (? av/DwGlobalAcc))) -> (res/Result av/DwGlobalAcc s/DwErr)
     (if (fx>= ri nr)
       (res/Ok (if (null acc) (av/dw-vec-global-slice sc nil (pvec-empty) 0 0 aggs) acc))
-      (match (decode-one-rg-tbl sc tab cv pos-map wt ri)
+      (match (decode-one-rg-tbl sc tab cv pos-map pcols wt ri)
         ((res/Err e) (res/Err e))
         ((res/Ok tbl)
          (let ((work (sv/dw-vec-collect-stripe-work tbl pred)))
@@ -761,12 +882,15 @@
              ((res/Ok items)
               (let* ((g1 (av/dw-vec-global-slice sc nil items 0 (pvec-len items) aggs))
                      (a1 (if (null acc) g1 (av/dw-vec-global-merge acc g1))))
-                (wk-stream-glob-lp sc tab cv pos-map pred aggs wt (fx+ ri 1) nr a1)))))))))
+                (wk-stream-glob-lp sc tab cv pos-map pcols pred aggs wt (fx+ ri 1) nr a1)))))))))
 
+  ;; Fused worker-local decode + global scalar agg over one WkTask (wk-stream-glob-lp).
   (def- wk-fused-glob-agg ((sc s/DwSchema) (tab f64-vec) (cv (pvec i64)) (pos-map i64-vec)
                            (pred (? p/DwPred)) (aggs (pvec p/DwAggSpec)) (wt WkTask))
                           -> (res/Result av/DwGlobalAcc s/DwErr)
-    (wk-stream-glob-lp sc tab cv pos-map pred aggs wt 0 (pvec-len (wktask-rgs wt)) nil))
+    (let* ((nc (s/dw-schema-col-count sc))
+           (pcols (if (null pred) (u8-vec-make nc 0) (mark-pred-cols pred nc (u8-vec-make nc 0)))))
+      (wk-stream-glob-lp sc tab cv pos-map pcols pred aggs wt 0 (pvec-len (wktask-rgs wt)) nil)))
 
   (def- fold-glob-accs ((rs (list (res/Result av/DwGlobalAcc s/DwErr))) (acc (? av/DwGlobalAcc)))
                        -> (res/Result (? av/DwGlobalAcc) s/DwErr)
@@ -807,7 +931,7 @@
                            (ri i64) (nr i64) (accs (list sf/D2Q1Acc))) -> (res/Result (? sf/D2Q1Acc) s/DwErr)
     (if (fx>= ri nr)
       (res/Ok (if (null accs) (sf/dw-fast-d2-q1-slice d2q (pvec-empty) 0 0) (sf/dw-fast-d2-q1-merge d2q (reverse accs))))
-      (match (decode-one-rg-tbl sc tab cv pos-map wt ri)
+      (match (decode-one-rg-tbl sc tab cv pos-map nil wt ri)
         ((res/Err e) (res/Err e))
         ((res/Ok tbl)
          (if (not (stripe-keeps-p (pvec-ref (c/dwtable-stripes tbl) 0) (pvec-ref (wktask-zms wt) ri) cols))
@@ -879,7 +1003,9 @@
         (_ (res/Ok nil)))))
 
   ;; Parallel decode across ALL (surviving RGs x projected cols) tasks (0 pq/File captured!).
-  (def- decode-surv-rgs-par ((sc s/DwSchema) (pf pq/File) (surv-rgs (list i64)) (cols (list i64))
+  ;; Decoded stripes of the surviving row groups, projected-away columns still zero-length (decode-surv-rgs-par fills
+  ;; them; fallback-table may drop them instead).
+  (def- decode-surv-stripes ((sc s/DwSchema) (pf pq/File) (surv-rgs (list i64)) (cols (list i64))
                              (bufs (vec u8-vec)) (nw i64)) -> (res/Result (pvec c/DwStripe) s/DwErr) !actors
     (let* ((rv (list->pvec-i64 surv-rgs (pvec-empty)))
            (cv (list->pvec-i64 cols (pvec-empty)))
@@ -896,9 +1022,164 @@
         (let* ((wres (if (fx<= w 1)
                        (list (decode-wktask-to-tbl sc tab cv pos-map (car tasks)))
                        (pmap (lambda ((wt WkTask)) (decode-wktask-to-tbl sc tab cv pos-map wt)) tasks))))
-          (match (fold-tbl-stripes wres (pvec-empty))
-            ((res/Err e) (res/Err e))
-            ((res/Ok sts) (res/Ok (fill-stripe-placeholders sc pos-map sts 0 (pvec-len sts) (map) (pvec-empty)))))))))
+          (fold-tbl-stripes wres (pvec-empty))))))
+
+  ;; decode-surv-stripes with every projected-away column widened to a full-length all-NULL placeholder.
+  (def- decode-surv-rgs-par ((sc s/DwSchema) (pf pq/File) (surv-rgs (list i64)) (cols (list i64))
+                             (bufs (vec u8-vec)) (nw i64)) -> (res/Result (pvec c/DwStripe) s/DwErr) !actors
+    (match (decode-surv-stripes sc pf surv-rgs cols bufs nw)
+      ((res/Err e) (res/Err e))
+      ((res/Ok sts)
+       (let ((cv (list->pvec-i64 cols (pvec-empty))) (nc (s/dw-schema-col-count sc)))
+         (res/Ok (fill-stripe-placeholders sc (build-col-pos-map cv 0 (pvec-len cv) (i64-vec-make nc -1)) sts))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Narrow Fallback Tables (decoded columns only, plan columns renumbered)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Mark every table column aggregate i..n-1 of aggs references: its expression's columns and its column (if any).
+  (def- mark-agg-refs ((aggs (pvec p/DwAggSpec)) (i i64) (n i64) (nc i64) (m !u8-vec)) -> !u8-vec
+    (if (fx>= i n) m
+      (let* ((sp (pvec-ref aggs i)) (ex (p/dwaggspec-expr sp)))
+        (mark-agg-refs aggs (fx+ i 1) n nc (add-col-mark (p/dwaggspec-col sp) nc (if (null ex) m (mark-expr-cols ex nc m)))))))
+
+  ;; Mark the columns of scan projection proj unless it is the identity over nc columns (it then keeps whatever columns
+  ;; the table has).
+  (def- mark-proj-cols ((proj (pvec i64)) (nc i64) (m !u8-vec)) -> !u8-vec
+    (if (sv/dw-vec-identity-proj-p proj nc) m (mark-i64-pvec proj 0 (pvec-len proj) nc m)))
+
+  ;; Table columns read by the PlanHashAgg(PlanScan) under the Sort/TopN/Limit/Filter/Project wrappers of pl (pushed
+  ;; predicate, group and aggregate columns, and the scan projection unless it is the identity, which keeps whatever
+  ;; columns the table has), or nil for any other plan shape.
+  (def- hashagg-scan-refs ((pl p/DwPlan) (nc i64)) -> (? u8-vec)
+    (match pl
+      ((p/PlanHashAgg (p/PlanScan _ proj pp) gcs aggs)
+       (mark-agg-refs aggs 0 (pvec-len aggs) nc
+                      (mark-i64-pvec gcs 0 (pvec-len gcs) nc
+                                     (mark-proj-cols proj nc (if (null pp) (u8-vec-make nc 0) (mark-pred-cols pp nc (u8-vec-make nc 0)))))))
+      ((p/PlanSort inp _) (hashagg-scan-refs inp nc))
+      ((p/PlanTopN inp _ _ _) (hashagg-scan-refs inp nc))
+      ((p/PlanLimit inp _ _) (hashagg-scan-refs inp nc))
+      ((p/PlanFilter inp _) (hashagg-scan-refs inp nc))
+      ((p/PlanProject inp _ _) (hashagg-scan-refs inp nc))
+      (_ nil)))
+
+  ;; True iff every column marked in refs among ci..nc-1 was decoded (pos-map >= 0).
+  (def- refs-decoded-p ((refs u8-vec) (pos-map i64-vec) (ci i64) (nc i64)) -> bool
+    (cond
+      ((fx>= ci nc) t)
+      ((and (fx= (u8-vec-ref refs ci) 1) (fx< (i64-vec-ref pos-map ci) 0)) nil)
+      (t (refs-decoded-p refs pos-map (fx+ ci 1) nc))))
+
+  ;; Narrow-table index of table column ci (its decode slot in pos-map); negative or out-of-range ci stays as it is.
+  (def- narrow-col ((pm i64-vec) (ci i64)) -> i64
+    (if (and (fx>= ci 0) (fx< ci (i64-vec-len pm))) (i64-vec-ref pm ci) ci))
+
+  ;; Columns vs[i..n) renumbered to the narrow table.
+  (def- narrow-i64s ((pm i64-vec) (vs (pvec i64)) (i i64) (n i64) (acc (pvec i64))) -> (pvec i64)
+    (if (fx>= i n) acc (narrow-i64s pm vs (fx+ i 1) n (pvec-push acc (narrow-col pm (pvec-ref vs i))))))
+
+  ;; Expression e renumbered to the narrow table.
+  (def- narrow-expr ((pm i64-vec) (e p/DwExpr)) -> p/DwExpr
+    (match e
+      ((p/ExprCol ci) (p/ExprCol (narrow-col pm ci)))
+      ((p/ExprLit _) e)
+      ((p/ExprBin op l r) (p/ExprBin op (narrow-expr pm l) (narrow-expr pm r)))
+      ((p/ExprNeg x) (p/ExprNeg (narrow-expr pm x)))
+      ((p/ExprCastF64 x) (p/ExprCastF64 (narrow-expr pm x)))
+      ((p/ExprCase cp te ee) (p/ExprCase (narrow-pred pm cp) (narrow-expr pm te) (narrow-expr pm ee)))
+      ((p/ExprFunc nm args) (p/ExprFunc nm (narrow-exprs pm args 0 (pvec-len args) (pvec-empty))))))
+
+  ;; Expressions es[i..n) renumbered to the narrow table.
+  (def- narrow-exprs ((pm i64-vec) (es (pvec p/DwExpr)) (i i64) (n i64) (acc (pvec p/DwExpr))) -> (pvec p/DwExpr)
+    (if (fx>= i n) acc (narrow-exprs pm es (fx+ i 1) n (pvec-push acc (narrow-expr pm (pvec-ref es i))))))
+
+  ;; Predicate pr renumbered to the narrow table.
+  (def- narrow-pred ((pm i64-vec) (pr p/DwPred)) -> p/DwPred
+    (match pr
+      (p/PredTrue pr)
+      (p/PredFalse pr)
+      ((p/PredCmp op l r) (p/PredCmp op (narrow-expr pm l) (narrow-expr pm r)))
+      ((p/PredBetween e lo hi) (p/PredBetween (narrow-expr pm e) (narrow-expr pm lo) (narrow-expr pm hi)))
+      ((p/PredIsNull e) (p/PredIsNull (narrow-expr pm e)))
+      ((p/PredIsNotNull e) (p/PredIsNotNull (narrow-expr pm e)))
+      ((p/PredPrefix ci pfx) (p/PredPrefix (narrow-col pm ci) pfx))
+      ((p/PredLike ci pat esc) (p/PredLike (narrow-col pm ci) pat esc))
+      ((p/PredIn e vals neg) (p/PredIn (narrow-expr pm e) vals neg))
+      ((p/PredAnd l r) (p/PredAnd (narrow-pred pm l) (narrow-pred pm r)))
+      ((p/PredOr l r) (p/PredOr (narrow-pred pm l) (narrow-pred pm r)))
+      ((p/PredNot x) (p/PredNot (narrow-pred pm x)))))
+
+  ;; Aggregates aggs[i..n) renumbered to the narrow table.
+  (def- narrow-aggs ((pm i64-vec) (aggs (pvec p/DwAggSpec)) (i i64) (n i64) (acc (pvec p/DwAggSpec))) -> (pvec p/DwAggSpec)
+    (if (fx>= i n) acc
+      (let* ((sp (pvec-ref aggs i)) (ex (p/dwaggspec-expr sp)))
+        (narrow-aggs pm aggs (fx+ i 1) n
+                     (pvec-push acc (p/make-dwaggspec (p/dwaggspec-op sp) (narrow-col pm (p/dwaggspec-col sp))
+                                                      (if (null ex) nil (narrow-expr pm ex)) (p/dwaggspec-alias sp)))))))
+
+  ;; Identity projection 0..k-1 (pushed onto acc from the top).
+  (def- identity-cols ((k i64) (acc (list i64))) -> (pvec i64)
+    (if (fx<= k 0) (list->pvec-i64 acc (pvec-empty)) (identity-cols (fx- k 1) (cons (fx- k 1) acc))))
+
+  ;; A hashagg-scan-refs plan with its scan and aggregate columns renumbered to the narrow table of k columns (an
+  ;; identity scan projection becomes the narrow identity); the wrappers above the PlanHashAgg read its output columns
+  ;; and stay as they are.
+  (def- narrow-plan ((pm i64-vec) (k i64) (pl p/DwPlan)) -> p/DwPlan
+    (match pl
+      ((p/PlanHashAgg (p/PlanScan tn proj pp) gcs aggs)
+       (p/PlanHashAgg (p/PlanScan tn (if (sv/dw-vec-identity-proj-p proj (i64-vec-len pm))
+                                        (identity-cols k nil)
+                                        (narrow-i64s pm proj 0 (pvec-len proj) (pvec-empty)))
+                                  (if (null pp) nil (narrow-pred pm pp)))
+                      (narrow-i64s pm gcs 0 (pvec-len gcs) (pvec-empty)) (narrow-aggs pm aggs 0 (pvec-len aggs) (pvec-empty))))
+      ((p/PlanSort inp keys) (p/PlanSort (narrow-plan pm k inp) keys))
+      ((p/PlanTopN inp keys lim off) (p/PlanTopN (narrow-plan pm k inp) keys lim off))
+      ((p/PlanLimit inp lim off) (p/PlanLimit (narrow-plan pm k inp) lim off))
+      ((p/PlanFilter inp pr) (p/PlanFilter (narrow-plan pm k inp) pr))
+      ((p/PlanProject inp es nms) (p/PlanProject (narrow-plan pm k inp) es nms))
+      (_ pl)))
+
+  ;; Column definitions of sc for the decoded columns cols, in order.
+  (def- narrow-coldefs ((sc s/DwSchema) (cols (list i64)) (acc (pvec s/DwColDef))) -> (pvec s/DwColDef)
+    (if (null cols) acc (narrow-coldefs sc (cdr cols) (pvec-push acc (pvec-ref (s/dwschema-cols sc) (car cols))))))
+
+  ;; Entries vs[ci] for the decoded columns cols, in order.
+  (def- pick-cols ((vs (pvec c/DwColChunk)) (cols (list i64)) (acc (pvec c/DwColChunk))) -> (pvec c/DwColChunk)
+    (if (null cols) acc (pick-cols vs (cdr cols) (pvec-push acc (pvec-ref vs (car cols))))))
+
+  ;; Zones zs[ci] for the decoded columns cols, in order.
+  (def- pick-zones ((zs (pvec c/DwZoneMap)) (cols (list i64)) (acc (pvec c/DwZoneMap))) -> (pvec c/DwZoneMap)
+    (if (null cols) acc (pick-zones zs (cdr cols) (pvec-push acc (pvec-ref zs (car cols))))))
+
+  ;; Decoded stripes sts[i..n) (one chunk each) narrowed to the decoded columns cols.
+  (def- narrow-stripes ((sts (pvec c/DwStripe)) (cols (list i64)) (i i64) (n i64) (acc (pvec c/DwStripe))) -> (pvec c/DwStripe)
+    (if (fx>= i n) acc
+      (let* ((st (pvec-ref sts i))
+             (rows (c/dwstripe-rows st))
+             (ccs (pick-cols (c/dwchunk-cols (pvec-ref (c/dwstripe-chunks st) 0)) cols (pvec-empty)))
+             (zms (pick-zones (c/dwstripe-zones st) cols (pvec-empty))))
+        (narrow-stripes sts cols (fx+ i 1) n
+                        (pvec-push acc (c/make-dwstripe rows (pvec-push (pvec-empty) (c/make-dwchunk rows ccs)) zms
+                                                        (pvec-empty) (pvec-empty)))))))
+
+  ;; Schema of the decoded columns cols of sc when pl is a pushed-down HashAgg plan reading only decoded columns.
+  (def- narrow-schema ((sc s/DwSchema) (cols (list i64)) (pos-map i64-vec) (pl p/DwPlan)) -> (res/Result s/DwSchema s/DwErr)
+    (let* ((nc (s/dw-schema-col-count sc)) (refs (hashagg-scan-refs pl nc)))
+      (if (or (null refs) (not (refs-decoded-p refs pos-map 0 nc)))
+        (res/Err (s/DwErrUnsupported "plan reads a projected-away column"))
+        (s/dw-make-schema (s/dwschema-name sc) (narrow-coldefs sc cols (pvec-empty)) (pvec-empty)))))
+
+  ;; Table and plan for the generic fallback over decoded stripes sts: for a pushed-down HashAgg plan that reads only
+  ;; decoded columns, a narrow table of those columns and the plan renumbered to it, so no projected-away column is
+  ;; materialized; otherwise the full-width table with all-NULL placeholders and pl itself.
+  (def- fallback-table ((sc s/DwSchema) (cols (list i64)) (sts (pvec c/DwStripe)) (pl p/DwPlan)) -> (pair c/DwTable p/DwPlan)
+    (let* ((cv (list->pvec-i64 cols (pvec-empty)))
+           (pos-map (build-col-pos-map cv 0 (pvec-len cv) (i64-vec-make (s/dw-schema-col-count sc) -1))))
+      (match (narrow-schema sc cols pos-map pl)
+        ((res/Err _) (cons (c/dw-table-from-stripes sc (fill-stripe-placeholders sc pos-map sts)) pl))
+        ((res/Ok nsc) (cons (c/dw-table-from-stripes nsc (narrow-stripes sts cols 0 (pvec-len sts) (pvec-empty)))
+                            (narrow-plan pos-map (length cols) pl))))))
 
   (def- append-st-pvec ((dst (pvec c/DwStripe)) (src (pvec c/DwStripe)) (i i64) (n i64)) -> (pvec c/DwStripe)
     (if (fx>= i n) dst (append-st-pvec (pvec-push dst (pvec-ref src i)) src (fx+ i 1) n)))
@@ -936,6 +1217,12 @@
                      ((res/Ok sts)
                       (res/Ok (cons (c/dw-table-from-stripes sc sts)
                                     (make-dwparquetscanstats tot-rgs n-surv nc (length use-cols) (fx+ fbytes (cdr bpr)) nil)))))))))))))))
+
+  ;; Unelided (rg, col) slices for the generic fallback: the fused attempt's slices bpr when it could elide nothing (no
+  ;; pushed predicate or no non-filter mask, so read-all-slices-elided-fd read every range), else a fresh full read.
+  (def- fallback-slices ((fd i64) (pf pq/File) (rgs (list i64)) (cols (list i64)) (elidable bool)
+                         (bpr (pair (vec u8-vec) i64))) -> (res/Result (pair (vec u8-vec) i64) s/DwErr) (!fs !fs-ro !try)
+    (if elidable (read-all-slices-on-fd fd pf rgs cols) (res/Ok bpr)))
 
   (def- all-idx-lp ((i i64) (n i64) (acc (list i64))) -> (list i64)
     (if (fx>= i n) (reverse acc) (all-idx-lp (fx+ i 1) n (cons i acc))))
@@ -983,13 +1270,14 @@
                                             (cols0 (mask->col-list (cdr pd) 0 nc nil))
                                             (cols (if (and (null cols0) (fx> nc 0)) (list 0) cols0))
                                             (surv-rgs (cpq/dw-parquet-prune-groups sc pf pred))
-                                            (n-surv (length surv-rgs)))
+                                            (n-surv (length surv-rgs))
+                                            (nfm (extract-nonfilter-mask pl nc)))
                                        (if (fx= n-surv 0)
                                          (match (apar/dw-par-eval-plan nw cfg bind-cat pl)
                                            ((res/Err e) (res/Err e))
                                            ((res/Ok rs) (res/Ok (cons (aql/make-dwaqlresult out-nms rs)
                                                                       (make-dwparquetscanstats tot-rgs 0 nc (length cols) fbytes nil)))))
-                                         (match (read-all-slices-elided-fd fd sc pf surv-rgs cols pred (extract-nonfilter-mask pl nc))
+                                         (match (read-all-slices-elided-fd fd sc pf surv-rgs cols pred nfm)
                                            ((res/Err e) (res/Err e))
                                            ((res/Ok bpr)
                                             ;; Fast Path 2a: Fused 1-pass streaming worker-local decode + eval (0 MB cross-worker chunk copy!).
@@ -999,15 +1287,15 @@
                                                (if (not (null mrs))
                                                  (res/Ok (cons (aql/make-dwaqlresult out-nms mrs)
                                                                (make-dwparquetscanstats tot-rgs n-surv nc (length cols) (fx+ fbytes (cdr bpr)) nil)))
-                                                 (match (read-all-slices-on-fd fd pf surv-rgs cols)
+                                                 (match (fallback-slices fd pf surv-rgs cols (and (not (null pred)) (not (null nfm))) bpr)
                                                    ((res/Err e) (res/Err e))
                                                    ((res/Ok bpr2)
-                                                    (match (decode-surv-rgs-par sc pf surv-rgs cols (car bpr2) nw)
+                                                    (match (decode-surv-stripes sc pf surv-rgs cols (car bpr2) nw)
                                                       ((res/Err e) (res/Err e))
                                                       ((res/Ok sts)
-                                                       (let* ((tbl (c/dw-table-from-stripes sc sts))
-                                                              (cat1 (map-put (make-map) tname tbl)))
-                                                         (match (apar/dw-par-eval-plan nw cfg cat1 pl)
+                                                       (let* ((tp (fallback-table sc cols sts pl))
+                                                              (cat1 (map-put (make-map) tname (car tp))))
+                                                         (match (apar/dw-par-eval-plan nw cfg cat1 (cdr tp))
                                                            ((res/Err e) (res/Err e))
                                                            ((res/Ok rs)
                                                             (res/Ok (cons (aql/make-dwaqlresult out-nms rs)

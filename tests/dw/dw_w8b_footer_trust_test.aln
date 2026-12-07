@@ -20,18 +20,22 @@
 
 ;; Footer lies, combined as a bit mask: dictionary-only encoding_stats, statistics.null_count = 0, statistics
 ;; min/max narrowed to the int32 range [1, 3], and statistics dropped entirely. LIE-RG1-ONLY applies the others to
-;; row group 1 alone, so row group 0 keeps honest statistics.
+;; row group 1 alone, so row group 0 keeps honest statistics; LIE-NARROW64 narrows min/max to [1, 3] as int64 values.
 (def- LIE-DICT () -> i64 1)
 (def- LIE-ZERO-NC () -> i64 2)
 (def- LIE-NARROW () -> i64 4)
 (def- LIE-NO-STATS () -> i64 8)
 (def- LIE-RG1-ONLY () -> i64 16)
+(def- LIE-NARROW64 () -> i64 32)
 
 ;; True iff lie bit b is set in lies.
 (def- lie-p ((lies i64) (b i64)) -> bool (not (fx= (fxand lies b) 0)))
 
 ;; 4-byte little-endian PLAIN encoding of a small non-negative int32 v.
 (def- le4 ((v i64)) -> str (bytes-from-tvec (u8-vec-set (u8-vec-make 4 0) 0 v) 0 4))
+
+;; 8-byte little-endian PLAIN encoding of a small non-negative int64 v.
+(def- le8 ((v i64)) -> str (bytes-from-tvec (u8-vec-set (u8-vec-make 8 0) 0 v) 0 8))
 
 ;; Print a diagnostic for a failed check; returns ok.
 (def- check ((name str) (ok bool)) -> bool (!io)
@@ -43,12 +47,17 @@
     ((res/Ok sc) sc)
     ((res/Err _) (error "schema"))))
 
+;; Statistics st with min/max (6/5, legacy 2/1) replaced by the encoded bounds lo and hi.
+(def- narrow-stats ((st (map i64 tc/Compact)) (lo str) (hi str)) -> (map i64 tc/Compact)
+  (put (put (put (put st 6 (tc/Binary lo)) 5 (tc/Binary hi)) 2 (tc/Binary lo)) 1 (tc/Binary hi)))
+
 ;; Statistics fields st with the requested lies: null_count (3) = 0 and min/max (6/5, legacy 2/1) = [1, 3].
 (def- lie-stats ((st (map i64 tc/Compact)) (lies i64)) -> (map i64 tc/Compact)
   (let ((s1 (if (lie-p lies (LIE-ZERO-NC)) (put st 3 (tc/Number 6 0)) st)))
-    (if (lie-p lies (LIE-NARROW))
-      (put (put (put (put s1 6 (tc/Binary (le4 1))) 5 (tc/Binary (le4 3))) 2 (tc/Binary (le4 1))) 1 (tc/Binary (le4 3)))
-      s1)))
+    (cond
+      ((lie-p lies (LIE-NARROW)) (narrow-stats s1 (le4 1) (le4 3)))
+      ((lie-p lies (LIE-NARROW64)) (narrow-stats s1 (le8 1) (le8 3)))
+      (t s1))))
 
 ;; ColumnMetaData fields mm with the requested lies: encoding_stats claiming one RLE_DICTIONARY data page (field 13)
 ;; and lie-stats or no statistics at all (field 12).
@@ -315,6 +324,53 @@
                   (check "COUNT(DISTINCT k) next to COUNT(*) and SUM(f) under WHERE k >= 5"
                          (same-124-p four "(query :from t :where (>= k 5) :select ((count *) (count-distinct k) (sum f)))" -1))))))
 
+;; Keys i mod 50 + 1 for i in lo..hi-1, followed by acc.
+(def- mod-keys ((lo i64) (hi i64) (acc (list i64))) -> (list i64)
+  (if (fx>= lo hi) acc (mod-keys lo (fx- hi 1) (cons (fx+ (fxmod (fx- hi 1) 50) 1) acc))))
+
+;; An i64 column holding 1..50 in four row groups, row group 1 behind int64 footer statistics claiming [1, 3]: the one
+;; fixnum-and-zone lane pass must rebuild that zone where it is read (a predicate or grouping column), aggregate-only
+;; columns of the streaming global aggregate keep the unknown zone, and the honest row groups keep their footer zones.
+(def- test-narrow-i64 ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc (schema-of (list (s/make-dwcoldef "k" (s/DwI64) nil) (s/make-dwcoldef "f" (s/DwF64) nil))))
+         (fpt (write-pq dir "narrow64.parquet" sc (key-rows (mod-keys 0 400 nil) nil (pvec-empty)) 100
+                        (fxor (LIE-NARROW64) (LIE-RG1-ONLY)))))
+    (all-ok (list (check "i64 footer [1, 3] over 1..50: WHERE k <= 3 COUNT(*), SUM(k)"
+                         (same-124-p fpt "(query :from t :where (<= k 3) :select ((count *) (sum k)))" -1))
+                  (check "i64 footer [1, 3] over 1..50: SUM/MIN/MAX(k) under WHERE f > 0"
+                         (same-124-p fpt "(query :from t :where (> f 0.0) :select ((count *) (sum k) (min k) (max k)))" -1))
+                  (check "i64 footer [1, 3] over 1..50: GROUP BY k"
+                         (same-124-p fpt "(query :from t :group (k) :select ((col k) (count *) (sum f)) :order ((asc 0)))" -1))
+                  (check "i64 footer [1, 3] over 1..50: COUNT(DISTINCT k)"
+                         (same-124-p fpt "(query :from t :select ((count-distinct k)))" 50))))))
+
+;; Rows (x, g, y, a, sv, b) of a wide table whose x and y the queries below never read: g = i mod 4, a = i, sv =
+;; "s<i mod 5>" and b = i mod 7 (a and b as f64).
+(def- wide-rows ((i i64) (n i64) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (fx>= i n)
+    acc
+    (wide-rows (fx+ i 1) n
+               (pvec-push acc (s/dw-pvec-from-list (list (s/DwValI64 (fx* i 1000)) (s/DwValI32 (fxmod i 4)) (s/DwValStr "unused")
+                                                         (s/DwValF64 (f64 i)) (s/DwValStr (cat "s" (str (fxmod i 5))))
+                                                         (s/DwValF64 (f64 (fxmod i 7)))))))))
+
+;; Generic-fallback queries that read a few columns of a wide file run on a narrow table of just those columns, the
+;; plan renumbered to it: grouping, a pushed predicate, an expression aggregate and the general aggregate fallback (MIN
+;; and MAX on strings, COUNT(DISTINCT) on floats) must match in-memory AQL.
+(def- test-narrow-fallback ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc (schema-of (list (s/make-dwcoldef "x" (s/DwI64) nil) (s/make-dwcoldef "g" (s/DwI32) nil)
+                              (s/make-dwcoldef "y" (s/DwStrView) nil) (s/make-dwcoldef "a" (s/DwF64) nil)
+                              (s/make-dwcoldef "sv" (s/DwStrView) nil) (s/make-dwcoldef "b" (s/DwF64) nil))))
+         (fpt (write-pq dir "wide.parquet" sc (wide-rows 0 300 (pvec-empty)) 100 0)))
+    (all-ok (list (check "narrow fallback: GROUP BY g, SUM(a * b) under WHERE b > 2"
+                         (same-124-p fpt (cat "(query :from t :where (> b 2.0) :group (g) :select ((col g) (count *) (sum (* a b))) "
+                                              ":order ((asc 0)))") -1))
+                  (check "narrow fallback: GROUP BY g, MIN(sv), MAX(sv)"
+                         (same-124-p fpt "(query :from t :group (g) :select ((col g) (min sv) (max sv)) :order ((asc 0)))" -1))
+                  (check "narrow fallback: GROUP BY sv, COUNT(DISTINCT b), AVG(a) under WHERE a < 250, top 3"
+                         (same-124-p fpt (cat "(query :from t :where (< a 250.0) :group (sv) :select ((col sv) (count-distinct b) (avg a)) "
+                                              ":order ((asc 0)) :limit 3)") -1))))))
+
 ;; Row (v, "x") of the infinity table.
 (def- fx-row ((v s/DwVal)) -> (pvec s/DwVal) (s/dw-pvec-from-list (list v (s/DwValStr "x"))))
 
@@ -396,6 +452,6 @@
     (lambda ((dir str)) -> i64
       (if (all-ok (list (test-dict-cardinality dir) (test-null-count-strdict dir) (test-null-count-i32 dir)
                         (test-null-count-d2q1 dir) (test-narrow-minmax dir) (test-absent-and-honest-stats dir)
-                        (test-count-distinct-rgs dir) (test-meta-infinity) (test-star-extreme-keys)))
+                        (test-count-distinct-rgs dir) (test-narrow-i64 dir) (test-narrow-fallback dir) (test-meta-infinity) (test-star-extreme-keys)))
         (progn (print "DW_W8B_FOOTER_OK ALL_TESTS_PASSED") 0)
         (progn (print "DW_W8B_FOOTER FAILED") 1)))))
