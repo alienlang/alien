@@ -54,16 +54,21 @@
   ;; Non-strict ordered f64 greater-or-equal comparison (nil on NaN).
   (defmacro f64-ge (a b) `(let ((a# ,a) (b# ,b)) (or (f64> a# b#) (f64= a# b#))))
   ;; Absolute value of a finite f64.
-  (defmacro absf (x) `(let ((x# ,x)) (if (f64< x# 0.0) (f64- 0.0 x#) x#)))
+  (defmacro absf (x) `(let* ((x# ,x) (n# (f64- 0.0 x#))) (if (f64> n# x#) n# x#)))
   ;; Minimum of two finite f64 values (lowers inline to minsd).
   (defmacro f64-min (a b) `(let ((a# ,a) (b# ,b)) (if (f64< a# b#) a# b#)))
   ;; Maximum of two finite f64 values (lowers inline to maxsd).
   (defmacro f64-max (a b) `(let ((a# ,a) (b# ,b)) (if (f64> a# b#) a# b#)))
   ;; Canonicalize -0.0 to +0.0 for deterministic outputs across targets (inline).
   (defmacro norm-zero (x) `(let ((x# ,x)) (if (f64= x# 0.0) 0.0 x#)))
-  ;; Cold fallback invoking exact dyadic exp.delaunay_pred only on near-collinear ties.
+  ;; Closed overlap of the y-span of (cy, dy) with [lo, hi] as one compare of exact margins (finite values) (inline).
+  (defmacro yspan-hit? (cy dy lo hi)
+    `(let ((cy# ,cy) (dy# ,dy))
+       (f64-ge (f64-min (f64- ,hi (f64-min cy# dy#)) (f64- (f64-max cy# dy#) ,lo)) 0.0)))
+  ;; Cold fallback invoking exact dyadic exp.delaunay_pred only on near-collinear ties. The exact x * 1.0
+  ;; copies box only here, so every caller of orient keeps its f64 parameters in unboxed registers.
   (def- orient-exact-cold ((ax f64) (ay f64) (bx f64) (by f64) (cx f64) (cy f64)) -> i64
-    (to-i64 (dp/orient-sign ax ay bx by cx cy)))
+    (to-i64 (dp/orient-sign (f64* ax 1.0) (f64* ay 1.0) (f64* bx 1.0) (f64* by 1.0) (f64* cx 1.0) (f64* cy 1.0))))
   ;; Exact orientation sign: inline Shewchuk filter in unboxed f64 registers, exact dyadic only on ties.
   (defmacro orient (ax ay bx by cx cy)
     `(let* ((ax# ,ax) (ay# ,ay) (bx# ,bx) (by# ,by) (cx# ,cx) (cy# ,cy))
@@ -117,30 +122,46 @@
           (if (fx< n 3)
             0.0
             (norm-zero (ring-area-loop c n (f64-vec-ref c 0) (f64-vec-ref c 1) 0 0.0)))))))
-  ;; Check whether a point (px, py) lies on the closed segment (ax, ay)-(bx, by).
+  ;; Check whether a point (px, py) lies on the closed segment (ax, ay)-(bx, by). The bounding-box test reads
+  ;; four exact margins (finite coordinates; any NaN margin fails through the sum), keeping parameters unboxed.
   (def- point-on-seg? ((ax f64) (ay f64) (bx f64) (by f64) (px f64) (py f64)) -> bool
-    (and (f64-le (f64-min ax bx) px) (f64-le px (f64-max ax bx))
-         (f64-le (f64-min ay by) py) (f64-le py (f64-max ay by))
-         (fx= (orient ax ay bx by px py) 0)))
+    (let* ((m0 (f64- px (f64-min ax bx))) (m1 (f64- (f64-max ax bx) px))
+           (m2 (f64- py (f64-min ay by))) (m3 (f64- (f64-max ay by) py))
+           (s (f64+ (f64+ m0 m1) (f64+ m2 m3))))
+      (and (f64-ge (f64-min (f64-min m0 m1) (f64-min m2 m3)) 0.0) (f64= s s)
+           (fx= (orient ax ay bx by px py) 0))))
   ;; Check whether point (px, py) lies strictly inside the open segment (ax, ay)-(bx, by).
   (def- point-strictly-on-seg? ((ax f64) (ay f64) (bx f64) (by f64) (px f64) (py f64)) -> bool
     (and (not (and (f64= px ax) (f64= py ay)))
          (not (and (f64= px bx) (f64= py by)))
          (point-on-seg? ax ay bx by px py)))
-  ;; Exact winding-number loop for a single ring; returns (values on-boundary? winding).
+  ;; Winding contribution (+1, -1, 0) of edge (ax, ay)-(bx, by) at (px, py), or 2 when the point is on the edge.
+  (def- edge-wind ((ax f64) (ay f64) (bx f64) (by f64) (px f64) (py f64)) -> i64
+    (cond
+      ((point-on-seg? ax ay bx by px py) 2)
+      ((and (f64-le ay py) (f64> by py) (fx> (orient ax ay bx by px py) 0)) 1)
+      ((and (f64> ay py) (f64-le by py) (fx< (orient ax ay bx by px py) 0)) -1)
+      (t 0)))
+  ;; First edge i in [i..m) (ending at vertex i + 1) whose closed y-span contains py, or m. Edges it skips can
+  ;; neither carry the point nor change the winding number.
+  (def- wind-scan ((c f64-vec) (i i64) (m i64) (py f64)) -> i64
+    (if (fx= i m)
+      m
+      (let ((o (fxshl i 1)))
+        (if (yspan-hit? (f64-vec-ref c (fx+ o 1)) (f64-vec-ref c (fx+ o 3)) py py)
+          i
+          (wind-scan c (fx+ i 1) m py)))))
+  ;; Exact winding-number loop for a single ring from edge i; returns (values on-boundary? winding).
   (def- ring-winding-loop ((c f64-vec) (n i64) (i i64) (px f64) (py f64) (wn i64)) -> (values bool i64)
-    (if (fx= i n)
+    (if (fx>= i n)
       (values nil wn)
-      (let* ((j (if (fx= (fx+ i 1) n) 0 (fx+ i 1)))
-             (ax (f64-vec-ref c (fxshl i 1))) (ay (f64-vec-ref c (fx+ (fxshl i 1) 1)))
-             (bx (f64-vec-ref c (fxshl j 1))) (by (f64-vec-ref c (fx+ (fxshl j 1) 1))))
-        (if (point-on-seg? ax ay bx by px py)
+      (let* ((k (wind-scan c i (fx- n 1) py))
+             (j (if (fx= k (fx- n 1)) 0 (fx+ k 1)))
+             (w (edge-wind (f64-vec-ref c (fxshl k 1)) (f64-vec-ref c (fx+ (fxshl k 1) 1))
+                           (f64-vec-ref c (fxshl j 1)) (f64-vec-ref c (fx+ (fxshl j 1) 1)) px py)))
+        (if (fx= w 2)
           (values t 0)
-          (let ((dw (cond
-                      ((and (f64-le ay py) (f64> by py) (fx> (orient ax ay bx by px py) 0)) 1)
-                      ((and (f64> ay py) (f64-le by py) (fx< (orient ax ay bx by px py) 0)) -1)
-                      (t 0))))
-            (ring-winding-loop c n (fx+ i 1) px py (fx+ wn dw)))))))
+          (ring-winding-loop c n (fx+ k 1) px py (fx+ wn w))))))
   ;; Exact winding number of point (px, py) across all rings of a validated MultiPoly.
   (def- mp-winding-loop ((rings (vec PolyRing)) (i i64) (nr i64) (px f64) (py f64) (wn i64))
     -> (values bool i64)
@@ -189,35 +210,45 @@
               ((and (fx= o3 0) (point-on-seg? cx cy dx dy ax ay)) t)
               ((and (fx= o4 0) (point-on-seg? cx cy dx dy bx by)) t)
               (t nil)))))))
+  ;; Next sorted slot at or after k on a ring other than rf whose y-span meets [eymin, eymax], or n once the slot's
+  ;; min x passes exmax or the order ends. One compare decides a candidate: on validated finite coordinates and
+  ;; integral ring ids the two y margins and |ring - rf| - 0.5 are all non-negative exactly when it qualifies.
+  (def- span-scan ((sp f64-vec) (k i64) (n i64) (rf f64) (exmax f64) (eymin f64) (eymax f64)) -> i64
+    (if (fx= k n)
+      n
+      (let ((o (fxshl k 2)))
+        (if (f64> (f64-vec-ref sp o) exmax)
+          n
+          (let ((m (f64-min (f64-min (f64- eymax (f64-vec-ref sp (fx+ o 1))) (f64- (f64-vec-ref sp (fx+ o 2)) eymin))
+                            (f64- (absf (f64- (f64-vec-ref sp (fx+ o 3)) rf)) 0.5))))
+            (if (f64< m 0.0) (span-scan sp (fx+ k 1) n rf exmax eymin eymax) k))))))
   ;; Check that edges of one ring have zero non-adjacent self-intersections using x-sorted sweep order.
-  (def- ring-self-free-inner ((c f64-vec) (n i64) (ord i32-vec) (e i64)
+  (def- ring-self-free-inner ((c f64-vec) (n i64) (ord i32-vec) (sp f64-vec) (e i64)
                               (ax f64) (ay f64) (bx f64) (by f64) (exmax f64) (eymin f64) (eymax f64) (sj i64)) -> bool
-    (if (fx= sj n)
-      t
-      (let* ((f (i32-vec-ref ord sj))
-             (fnext (if (fx= (fx+ f 1) n) 0 (fx+ f 1)))
-             (cx (f64-vec-ref c (fxshl f 1))) (dx (f64-vec-ref c (fxshl fnext 1))))
-        (if (f64> (f64-min cx dx) exmax)
-          t
-          (let ((cy (f64-vec-ref c (fx+ (fxshl f 1) 1))) (dy (f64-vec-ref c (fx+ (fxshl fnext 1) 1))))
-            (if (or (f64> (f64-min cy dy) eymax) (f64< (f64-max cy dy) eymin))
-              (ring-self-free-inner c n ord e ax ay bx by exmax eymin eymax (fx+ sj 1))
-              (let ((adj (or (fx= (fx+ e 1) f) (fx= (fx+ f 1) e)
-                             (and (fx= e 0) (fx= f (fx- n 1)))
-                             (and (fx= f 0) (fx= e (fx- n 1))))))
-                (if (and (not adj) (segs-touch-or-cross? ax ay bx by cx cy dx dy))
-                  nil
-                  (ring-self-free-inner c n ord e ax ay bx by exmax eymin eymax (fx+ sj 1))))))))))
+    (let ((k (span-scan sp sj n -1.0 exmax eymin eymax)))
+      (if (fx= k n)
+        t
+        (let* ((f (i32-vec-ref ord k))
+               (fnext (if (fx= (fx+ f 1) n) 0 (fx+ f 1)))
+               (adj (or (fx= (fx+ e 1) f) (fx= (fx+ f 1) e)
+                        (and (fx= e 0) (fx= f (fx- n 1)))
+                        (and (fx= f 0) (fx= e (fx- n 1))))))
+          (if (and (not adj)
+                   (segs-touch-or-cross? ax ay bx by
+                     (f64-vec-ref c (fxshl f 1)) (f64-vec-ref c (fx+ (fxshl f 1) 1))
+                     (f64-vec-ref c (fxshl fnext 1)) (f64-vec-ref c (fx+ (fxshl fnext 1) 1))))
+            nil
+            (ring-self-free-inner c n ord sp e ax ay bx by exmax eymin eymax (fx+ k 1)))))))
   ;; Outer sweep loop verifying zero non-adjacent edge intersections in a single ring.
-  (def- ring-self-free-outer ((c f64-vec) (n i64) (ord i32-vec) (si i64)) -> bool
+  (def- ring-self-free-outer ((c f64-vec) (n i64) (ord i32-vec) (sp f64-vec) (si i64)) -> bool
     (if (fx= si n)
       t
       (let* ((e (i32-vec-ref ord si))
              (enext (if (fx= (fx+ e 1) n) 0 (fx+ e 1)))
              (ax (f64-vec-ref c (fxshl e 1))) (ay (f64-vec-ref c (fx+ (fxshl e 1) 1)))
              (bx (f64-vec-ref c (fxshl enext 1))) (by (f64-vec-ref c (fx+ (fxshl enext 1) 1))))
-        (if (ring-self-free-inner c n ord e ax ay bx by (f64-max ax bx) (f64-min ay by) (f64-max ay by) (fx+ si 1))
-          (ring-self-free-outer c n ord (fx+ si 1))
+        (if (ring-self-free-inner c n ord sp e ax ay bx by (f64-max ax bx) (f64-min ay by) (f64-max ay by) (fx+ si 1))
+          (ring-self-free-outer c n ord sp (fx+ si 1))
           nil))))
   ;; Compute min-x keys for edges 0..n-1 of a single ring.
   (def- ring-edge-xmins ((c f64-vec) (n i64) (out !f64-vec) (i i64)) -> !f64-vec
@@ -271,7 +302,8 @@
                 (t
                  (let* ((xm (ring-edge-xmins c n (f64-vec-make n 0.0) 0))
                         (ord (argsort-f64 xm n)))
-                   (if (ring-self-free-outer c n ord 0) area 0.0))))))))))
+                   (if (ring-self-free-outer c n ord (sn/ring-span-records c n ord) 0)
+                     area 0.0))))))))))
 
   ;; Validate a single ring: finite bounded coords, >=3 vertices, nonzero area, no self-intersections.
   (def- ring-simple-ok? ((ring PolyRing) (max-verts i64)) -> bool
@@ -322,7 +354,12 @@
                       (f64-vec-set rareas i ra)
                       (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set rboxes b x0)
                         (fx+ b 1) y0) (fx+ b 2) x1) (fx+ b 3) y1)))))))))))
+  ;; Positive-length overlap of the x or y projections of two collinear segments.
+  (def- collinear-overlap? ((ax f64) (ay f64) (bx f64) (by f64) (cx f64) (cy f64) (dx f64) (dy f64)) -> bool
+    (or (f64< (f64-max (f64-min ax bx) (f64-min cx dx)) (f64-min (f64-max ax bx) (f64-max cx dx)))
+        (f64< (f64-max (f64-min ay by) (f64-min cy dy)) (f64-min (f64-max ay by) (f64-max cy dy)))))
   ;; True iff two segments from distinct rings properly cross OR overlap along a positive-length collinear interval.
+  ;; The rare collinear case gets exact x * 1.0 copies, so the hot path keeps its parameters unboxed.
   (def- edges-invalid-inter-ring? ((ax f64) (ay f64) (bx f64) (by f64)
                                    (cx f64) (cy f64) (dx f64) (dy f64)) -> bool
     (if (or (f64> (f64-min ax bx) (f64-max cx dx)) (f64> (f64-min cx dx) (f64-max ax bx))
@@ -336,32 +373,30 @@
               ((fx> (fx* o3 o4) 0) nil)
               ((and (fx< (fx* o1 o2) 0) (fx< (fx* o3 o4) 0)) t)
               ((and (fx= o1 0) (fx= o2 0))
-               (or (f64< (f64-max (f64-min ax bx) (f64-min cx dx)) (f64-min (f64-max ax bx) (f64-max cx dx)))
-                   (f64< (f64-max (f64-min ay by) (f64-min cy dy)) (f64-min (f64-max ay by) (f64-max cy dy)))))
+               (collinear-overlap? (f64* ax 1.0) (f64* ay 1.0) (f64* bx 1.0) (f64* by 1.0)
+                 (f64* cx 1.0) (f64* cy 1.0) (f64* dx 1.0) (f64* dy 1.0)))
               (t nil)))))))
   ;; Check zero inter-ring crossings and zero positive-length collinear overlaps on x-sorted edges.
-  (def- inter-ring-cross-inner ((ec f64-vec) (er i32-vec) (e-cnt i64) (ord i32-vec) (e i64) (re i64)
-                                (ax f64) (ay f64) (bx f64) (by f64) (exmax f64) (sj i64)) -> bool
-    (if (fx= sj e-cnt)
-      t
-      (let* ((f (i32-vec-ref ord sj)) (e2 (fxshl e-cnt 1)) (e3 (fx+ e2 e-cnt))
-             (cx (f64-vec-ref ec f)) (cy (f64-vec-ref ec (fx+ f e-cnt)))
-             (dx (f64-vec-ref ec (fx+ f e2))) (dy (f64-vec-ref ec (fx+ f e3))))
-        (cond
-          ((f64> (f64-min cx dx) exmax) t)
-          ((and (not (fx= re (i32-vec-ref er f)))
-                (edges-invalid-inter-ring? ax ay bx by cx cy dx dy))
-           nil)
-          (t (inter-ring-cross-inner ec er e-cnt ord e re ax ay bx by exmax (fx+ sj 1)))))))
+  (def- inter-ring-cross-inner ((ec f64-vec) (sp f64-vec) (e-cnt i64) (ord i32-vec) (rf f64)
+                                (ax f64) (ay f64) (bx f64) (by f64) (exmax f64) (eymin f64) (eymax f64) (sj i64)) -> bool
+    (let ((k (span-scan sp sj e-cnt rf exmax eymin eymax)))
+      (if (fx= k e-cnt)
+        t
+        (let* ((f (i32-vec-ref ord k)) (e2 (fxshl e-cnt 1)) (e3 (fx+ e2 e-cnt)))
+          (if (edges-invalid-inter-ring? ax ay bx by
+                (f64-vec-ref ec f) (f64-vec-ref ec (fx+ f e-cnt)) (f64-vec-ref ec (fx+ f e2)) (f64-vec-ref ec (fx+ f e3)))
+            nil
+            (inter-ring-cross-inner ec sp e-cnt ord rf ax ay bx by exmax eymin eymax (fx+ k 1)))))))
   ;; Outer sweep verifying zero inter-ring crossings and collinear overlaps.
-  (def- inter-ring-cross-outer ((ec f64-vec) (er i32-vec) (e-cnt i64) (ord i32-vec) (si i64)) -> bool
+  (def- inter-ring-cross-outer ((ec f64-vec) (er i32-vec) (e-cnt i64) (ord i32-vec) (sp f64-vec) (si i64)) -> bool
     (if (fx= si e-cnt)
       t
       (let* ((e (i32-vec-ref ord si)) (e2 (fxshl e-cnt 1)) (e3 (fx+ e2 e-cnt))
              (ax (f64-vec-ref ec e)) (ay (f64-vec-ref ec (fx+ e e-cnt)))
              (bx (f64-vec-ref ec (fx+ e e2))) (by (f64-vec-ref ec (fx+ e e3))))
-        (if (inter-ring-cross-inner ec er e-cnt ord e (i32-vec-ref er e) ax ay bx by (f64-max ax bx) (fx+ si 1))
-          (inter-ring-cross-outer ec er e-cnt ord (fx+ si 1))
+        (if (inter-ring-cross-inner ec sp e-cnt ord (f64 (i32-vec-ref er e)) ax ay bx by
+              (f64-max ax bx) (f64-min ay by) (f64-max ay by) (fx+ si 1))
+          (inter-ring-cross-outer ec er e-cnt ord sp (fx+ si 1))
           nil))))
   ;; Check zero inter-ring crossings and collinear overlaps from R-Tree self-join candidate pairs.
   (def- inter-ring-pairs-ok? ((ec f64-vec) (er i32-vec) (e-cnt i64) (lp i32-vec) (rp i32-vec) (i i64) (np i64)) -> bool
@@ -525,7 +560,7 @@
                                (inter-ring-pairs-ok? ec er vcnt (sr/selfjoinresult-left sj)
                                  (sr/selfjoinresult-right sj) 0 (len (sr/selfjoinresult-left sj)))))
                             (let ((ord (argsort-f64 (packed-edge-xmins ec vcnt (f64-vec-make vcnt 0.0) 0) vcnt)))
-                              (inter-ring-cross-outer ec er vcnt ord 0)))))
+                              (inter-ring-cross-outer ec er vcnt ord (sn/ec-span-records ec er 0 vcnt ord) 0)))))
                     (if (not cross-ok)
                       (r/Err "spatial: polygon rings cross or overlap")
                       (let ((rtr (if (fx> nr 8)
@@ -789,78 +824,64 @@
       (let ((e (i32-vec-ref lp i)) (f (i32-vec-ref rp i)))
         (if (fx= (fxshr (i32-vec-ref epoly e) 1) (fxshr (i32-vec-ref epoly f) 1))
           (collect-pairs-from-sj ec epoly e-cnt lp rp (fx+ i 1) np pairs cap)
-          (let* ((e2 (fxshl e-cnt 1)) (e3 (fx+ e2 e-cnt))
-                 (ax (f64-vec-ref ec e)) (ay (f64-vec-ref ec (fx+ e e-cnt)))
-                 (bx (f64-vec-ref ec (fx+ e e2))) (by (f64-vec-ref ec (fx+ e e3)))
-                 (cx (f64-vec-ref ec f)) (cy (f64-vec-ref ec (fx+ f e-cnt)))
-                 (dx (f64-vec-ref ec (fx+ f e2))) (dy (f64-vec-ref ec (fx+ f e3)))
-                 (o1 (orient ax ay bx by cx cy)) (o2 (orient ax ay bx by dx dy)))
-            (if (fx> (fx* o1 o2) 0)
-              (collect-pairs-from-sj ec epoly e-cnt lp rp (fx+ i 1) np pairs cap)
-              (let ((o3 (orient cx cy dx dy ax ay)) (o4 (orient cx cy dx dy bx by)))
-                (cond
-                  ((fx> (fx* o3 o4) 0)
-                   (collect-pairs-from-sj ec epoly e-cnt lp rp (fx+ i 1) np pairs cap))
-                  ((and (fx< (fx* o1 o2) 0) (fx< (fx* o3 o4) 0))
-                   (collect-pairs-from-sj ec epoly e-cnt lp rp (fx+ i 1) np (ipush2 pairs e f cap) cap))
-                  ((or (and (fx= o1 0) (point-strictly-on-seg? ax ay bx by cx cy))
-                       (and (fx= o2 0) (point-strictly-on-seg? ax ay bx by dx dy))
-                       (and (fx= o3 0) (point-strictly-on-seg? cx cy dx dy ax ay))
-                       (and (fx= o4 0) (point-strictly-on-seg? cx cy dx dy bx by)))
-                   (collect-pairs-from-sj ec epoly e-cnt lp rp (fx+ i 1) np (ipush2 pairs e (fx- -1 f) cap) cap))
-                  (t (collect-pairs-from-sj ec epoly e-cnt lp rp (fx+ i 1) np pairs cap))))))))))
-  ;; Collect all inter-ring touching or crossing edge pairs; non-negative f means proper crossing,
-  ;; negative f (-1 - f) means endpoint-touch or collinear overlap.
-  (def- collect-overlap-pairs-inner ((ec f64-vec) (epoly i32-vec) (e-cnt i64) (ord i32-vec) (e i64) (re i64)
+          (let* ((e2 (fxshl e-cnt 1)) (e3 (fx+ e2 e-cnt)))
+            (collect-pairs-from-sj ec epoly e-cnt lp rp (fx+ i 1) np
+              (overlap-pair-push (f64-vec-ref ec e) (f64-vec-ref ec (fx+ e e-cnt))
+                (f64-vec-ref ec (fx+ e e2)) (f64-vec-ref ec (fx+ e e3))
+                (f64-vec-ref ec f) (f64-vec-ref ec (fx+ f e-cnt))
+                (f64-vec-ref ec (fx+ f e2)) (f64-vec-ref ec (fx+ f e3)) e f pairs cap)
+              cap))))))
+  ;; Classify one y-overlapping inter-ring candidate pair: push (e, f) for a proper crossing or (e, -1 - f)
+  ;; when an endpoint touches the other segment's interior.
+  (def- overlap-pair-push ((ax f64) (ay f64) (bx f64) (by f64) (cx f64) (cy f64) (dx f64) (dy f64)
+                           (e i64) (f i64) (pairs !i32-vec) (cap i64)) -> !i32-vec
+    (let ((o1 (orient ax ay bx by cx cy))
+          (o2 (orient ax ay bx by dx dy)))
+      (if (fx> (fx* o1 o2) 0)
+        pairs
+        (let ((o3 (orient cx cy dx dy ax ay))
+              (o4 (orient cx cy dx dy bx by)))
+          (cond
+            ((fx> (fx* o3 o4) 0) pairs)
+            ((and (fx< (fx* o1 o2) 0) (fx< (fx* o3 o4) 0)) (ipush2 pairs e f cap))
+            ((or (and (fx= o1 0) (point-strictly-on-seg? ax ay bx by cx cy))
+                 (and (fx= o2 0) (point-strictly-on-seg? ax ay bx by dx dy))
+                 (and (fx= o3 0) (point-strictly-on-seg? cx cy dx dy ax ay))
+                 (and (fx= o4 0) (point-strictly-on-seg? cx cy dx dy bx by)))
+             (ipush2 pairs e (fx- -1 f) cap))
+            (t pairs))))))
+  ;; Collect edge e's pairs with x-window candidates on other rings whose y-spans overlap: f >= 0 marks a proper
+  ;; crossing, -1 - f an endpoint-touch or collinear overlap.
+  (def- collect-overlap-pairs-inner ((ec f64-vec) (sp f64-vec) (e-cnt i64) (ord i32-vec) (e i64) (rf f64)
                                       (ax f64) (ay f64) (bx f64) (by f64)
                                       (exmax f64) (eymin f64) (eymax f64)
                                       (sj i64) (pairs !i32-vec) (cap i64)) -> !i32-vec
-    (if (or (fx= sj e-cnt) (fx< (i32-vec-ref pairs 0) 0))
+    (if (fx< (i32-vec-ref pairs 0) 0)
       pairs
-      (let* ((f (i32-vec-ref ord sj))
-             (e2 (fxshl e-cnt 1)) (e3 (fx+ e2 e-cnt))
-             (cx (f64-vec-ref ec f)) (cy (f64-vec-ref ec (fx+ f e-cnt)))
-             (dx (f64-vec-ref ec (fx+ f e2))) (dy (f64-vec-ref ec (fx+ f e3))))
-        (cond
-          ((f64> (f64-min cx dx) exmax) pairs)
-          ((or (fx= re (fxshr (i32-vec-ref epoly f) 1))
-               (f64> (f64-min cy dy) eymax) (f64< (f64-max cy dy) eymin))
-           (collect-overlap-pairs-inner ec epoly e-cnt ord e re ax ay bx by exmax eymin eymax (fx+ sj 1) pairs cap))
-          (t
-           (let ((o1 (orient ax ay bx by cx cy))
-                 (o2 (orient ax ay bx by dx dy)))
-             (if (fx> (fx* o1 o2) 0)
-               (collect-overlap-pairs-inner ec epoly e-cnt ord e re ax ay bx by exmax eymin eymax (fx+ sj 1) pairs cap)
-               (let ((o3 (orient cx cy dx dy ax ay))
-                     (o4 (orient cx cy dx dy bx by)))
-                 (cond
-                   ((fx> (fx* o3 o4) 0)
-                    (collect-overlap-pairs-inner ec epoly e-cnt ord e re ax ay bx by exmax eymin eymax (fx+ sj 1) pairs cap))
-                   ((and (fx< (fx* o1 o2) 0) (fx< (fx* o3 o4) 0))
-                    (collect-overlap-pairs-inner ec epoly e-cnt ord e re ax ay bx by exmax eymin eymax (fx+ sj 1)
-                      (ipush2 pairs e f cap) cap))
-                   ((or (and (fx= o1 0) (point-strictly-on-seg? ax ay bx by cx cy))
-                        (and (fx= o2 0) (point-strictly-on-seg? ax ay bx by dx dy))
-                        (and (fx= o3 0) (point-strictly-on-seg? cx cy dx dy ax ay))
-                        (and (fx= o4 0) (point-strictly-on-seg? cx cy dx dy bx by)))
-                    (collect-overlap-pairs-inner ec epoly e-cnt ord e re ax ay bx by exmax eymin eymax (fx+ sj 1)
-                      (ipush2 pairs e (fx- -1 f) cap) cap))
-                   (t
-                    (collect-overlap-pairs-inner ec epoly e-cnt ord e re ax ay bx by exmax eymin eymax (fx+ sj 1) pairs cap)))))))))))
-  ;; Sweep-line outer loop collecting all inter-ring crossing and interior-touching edge pairs.
-  (def- collect-overlap-pairs ((ec f64-vec) (epoly i32-vec) (e-cnt i64) (ord i32-vec) (si i64)
+      (let ((k (span-scan sp sj e-cnt rf exmax eymin eymax)))
+        (if (fx= k e-cnt)
+          pairs
+          (let* ((f (i32-vec-ref ord k))
+                 (e2 (fxshl e-cnt 1)) (e3 (fx+ e2 e-cnt))
+                 ((p1 !i32-vec) (overlap-pair-push ax ay bx by
+                                  (f64-vec-ref ec f) (f64-vec-ref ec (fx+ f e-cnt))
+                                  (f64-vec-ref ec (fx+ f e2)) (f64-vec-ref ec (fx+ f e3)) e f pairs cap)))
+            (collect-overlap-pairs-inner ec sp e-cnt ord e rf ax ay bx by exmax eymin eymax (fx+ k 1) p1 cap))))))
+  ;; Sweep-line outer loop collecting all inter-ring crossing and interior-touching edge pairs over the sorted
+  ;; span records sp (ring lane = epoly >> 1).
+  (def- collect-overlap-pairs ((ec f64-vec) (sp f64-vec) (e-cnt i64) (ord i32-vec) (si i64)
                                 (pairs !i32-vec) (cap i64)) -> !i32-vec
     (if (or (fx= si e-cnt) (fx< (i32-vec-ref pairs 0) 0))
       pairs
       (let* ((e (i32-vec-ref ord si))
-             (re (fxshr (i32-vec-ref epoly e) 1))
+             (rf (f64-vec-ref sp (fx+ (fxshl si 2) 3)))
              (e2 (fxshl e-cnt 1)) (e3 (fx+ e2 e-cnt))
              (ax (f64-vec-ref ec e)) (ay (f64-vec-ref ec (fx+ e e-cnt)))
              (bx (f64-vec-ref ec (fx+ e e2))) (by (f64-vec-ref ec (fx+ e e3)))
              ((p1 !i32-vec)
-              (collect-overlap-pairs-inner ec epoly e-cnt ord e re ax ay bx by
+              (collect-overlap-pairs-inner ec sp e-cnt ord e rf ax ay bx by
                 (f64-max ax bx) (f64-min ay by) (f64-max ay by) (fx+ si 1) pairs cap)))
-        (collect-overlap-pairs ec epoly e-cnt ord (fx+ si 1) p1 cap))))
+        (collect-overlap-pairs ec sp e-cnt ord (fx+ si 1) p1 cap))))
   ;; Count proper crossings (non-negative f tag) in O(pcnt) without re-evaluating predicates.
   (def- count-crossings ((pairs i32-vec) (i i64) (pcnt i64) (acc i64)) -> i64
     (if (fx= i pcnt)
@@ -1812,7 +1833,8 @@
                       (collect-pairs-from-sj ec epoly e-cnt (sr/selfjoinresult-left sj)
                         (sr/selfjoinresult-right sj) 0 (len (sr/selfjoinresult-left sj))
                         (i32-vec-make 257 0) max-s)))
-                   (collect-overlap-pairs ec epoly e-cnt ordx 0 (i32-vec-make 257 0) max-s)))
+                   (collect-overlap-pairs ec (sn/ec-span-records ec epoly 1 e-cnt ordx) e-cnt ordx 0
+                     (i32-vec-make 257 0) max-s)))
                (pcnt (i32-vec-ref pairs 0)))
           (if (fx< pcnt 0)
             (r/Err "spatial: polygon intersection count exceeds limit")

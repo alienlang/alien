@@ -2942,6 +2942,11 @@
       "SPATIAL_R79_OK checks=6 ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64-marker repo-dir alien tmp-dir "exp_spatial_r79" "tests/exp_spatial_r79_regress_test.aln"
       "SPATIAL_R79_OK checks=6 ALL_TESTS_PASSED")
+    (run-modes repo-dir alien "exp_spatial R16 total exports and exact winding-propagation regressions"
+      "tests/exp_spatial_r16_regress_test.aln" (list "--strict-types" "--caps" "none")
+      "SPATIAL_R16_OK checks=4 ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64-marker repo-dir alien tmp-dir "exp_spatial_r16" "tests/exp_spatial_r16_regress_test.aln"
+      "SPATIAL_R16_OK checks=4 ALL_TESTS_PASSED")
     (run-peak-live-cases-rt repo-dir alien tmp-dir "exp_spatial 51,200 malformed/wide-int inputs"
       "tests/exp_spatial_edge_test.aln" (list "--strict-types" "--caps" "none") (list "main")
       "SPATIAL_EDGE_OK TRIALS=51200" (mem-limits 16777216 134217728 0) (list 'o2 'o2gc))))
@@ -4124,6 +4129,11 @@
       "BAYES_R79_OK checks=6 ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64-marker repo-dir alien tmp-dir "exp_bayes_nuts_r79" "tests/exp_bayes_nuts_r79_regress_test.aln"
       "BAYES_R79_OK checks=6 ALL_TESTS_PASSED")
+    (run-modes repo-dir alien "exp_bayes_nuts R16 normal-vec count validation"
+      "tests/exp_bayes_nuts_r16_regress_test.aln" (list "--strict-types" "--caps" "none")
+      "BAYES_R16_OK checks=5 ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64-marker repo-dir alien tmp-dir "exp_bayes_nuts_r16" "tests/exp_bayes_nuts_r16_regress_test.aln"
+      "BAYES_R16_OK checks=5 ALL_TESTS_PASSED")
     (run-bayes-edges repo-dir alien tmp-dir)))
 
 ;; Checks parity, bounded rejection, and all public and internal pure probability modules.
