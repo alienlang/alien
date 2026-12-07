@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 200 fns, 16 structs | 65 effectful]
+// [Alien pure view (go) | 205 fns, 16 structs | 69 effectful]
 // effects: spawn=6
 package acr_quic
 
@@ -2910,9 +2910,7 @@ func debugPtos(c QConn, k int64) QConn {
 	}
 }
 
-// Test hook: an established connection with application keys whose application space has packets 0,
-// step, 2*step, ... below n in flight (see debug-sent; the next packet number is n) processes frames as
-// the payload of one packet at time now, then runs ptos PTO expiries.
+// Test hook: feed an ACK into an established connection with n/step packets in flight, then run PTOs.
 func quicDebugAcks(cfg QuicConfig, n int64, step int64, fs []QFrame, now int64, ptos int64) []int64 {
 	k := quicDeriveKeys(sha256("acr_quic debug acks"))
 	c0 := installKeys(qconnWithState(debugConn(nil, "", 0, cfg, sha256("acr_quic debug")), 1), 2, k, k)
@@ -2955,8 +2953,7 @@ func debugMigLoop(c QConn, ds []struct{ Head string; Tail struct{ Head string; T
 	}
 }
 
-// Test hook: run 1-RTT migration datagrams against an established connection seeded with seed
-// (peer 10.0.0.1:4433, cwnd=60000, srtt=20ms) and return (ip port cwnd srtt challenge probe-len).
+// Test hook: run 1-RTT migration on a seeded path; return (ip port cwnd srtt challenge probe-len).
 func quicDebugMig(cfg QuicConfig, seed string, ds []struct{ Head string; Tail struct{ Head string; Tail int64 } }) []string {
 	k := quicDeriveKeys(sha256("acr_quic debug mig"))
 	cc0 := qcongWithSrtt(qcongWithCwnd(qcc.cubicNewCong(), 60000), 20000000)
@@ -3043,8 +3040,7 @@ func takePending(fs []QFrame, room int64, acc []QFrame) struct{ Head []QFrame; T
 	}
 }
 
-// Fill room bytes with STREAM frames round-robin across streams, honouring stream and connection
-// credit; flow-blocked streams leave the queue until a MAX_DATA or MAX_STREAM_DATA arrives.
+// Pack STREAM frames round-robin; blocked streams rejoin on MAX_DATA or MAX_STREAM_DATA.
 // local
 func fillStreams(c QConn, room int64, acc []QFrame, tries int64) struct{ Head QConn; Tail []QFrame } {
 	q := qconnSendq(c)
@@ -3816,19 +3812,28 @@ func connExit(c QConn) AlSym {
 	return alSym("closed")
 }
 
-// After any event: close handling, endpoint CID sync, transmission, call servicing, then wait.
+// Advance transmission and timers before handling a message already dequeued by the send batcher.
 // local
 // !caps: (!io !actors)
-func connStep(c QConn) AlSym {
+func connStepNext(c QConn, next *QMsg) AlSym {
 	now := sysTimeNs()
 	c1 := syncEpCids(checkClose(c, now))
 	c2 := announce(flush(c1, now))
 	c3 := service(c2, now)
 	if ((qconnState(c3) >= 2) && (qconnLinger(c3) > 0) && (now >= qconnLinger(c3))) {
 		return connExit(c3)
-	} else {
+	} else if (next == nil) {
 		return connLoop(c3)
+	} else {
+		return connOnMsg(c3, next)
 	}
+}
+
+// Run the normal connection progress step when no message has yet been dequeued.
+// local
+// !caps: (!io !actors)
+func connStep(c QConn) AlSym {
+	return connStepNext(c, nil)
 }
 
 // Initiate an RFC 9001 Section 6.2 self-initiated Key Update when allowed; returns (conn . ok).
@@ -3872,362 +3877,445 @@ func handleRecv(c QConn, reply AlPid[QReply], tag int64, sid int64, tmo int64) A
 	}
 }
 
-// Open a bidi stream (unless app-goaway is set), buffer data, and optionally park a QRRpc waiter.
+// Queue an RPC's final write and park its reader, or report that the stream cannot send.
 // local
 // !caps: (!io !actors)
-func handleOpenRpc(c QConn, reply AlPid[QReply], tag int64, data string, tmo int64) AlSym {
-	if (qconnAppGoaway(c) >= 0) {
-		send(reply, QRRpc{Tag: tag, Sid: -1, Data: "", Fin: nil, Ok: nil})
-		return connLoop(c)
+func queueRpc(c QConn, reply AlPid[QReply], tag int64, sid int64, data string, tmo int64) QConn {
+	r := func() any { if (sid < 0) { return alCons(c, nil) }; return apiSend(c, sid, data, true) }()
+	c1 := alHead(r)
+	if alTruthy(alTail(r)) {
+		return qconnWithReads(
+			c1,
+			append(qconnReads(c1), []any{makeQpend(reply, tag, sid, deadlineAfter(sysTimeNs(), tmo), true)}),
+		)
 	} else {
-		ro := apiOpen(c, true)
-		if (alTail(ro) < 0) {
-			send(reply, QRRpc{Tag: tag, Sid: -1, Data: "", Fin: nil, Ok: nil})
-			return connLoop(alHead(ro))
+		send(reply, QRRpc{Tag: tag, Sid: sid, Data: "", Fin: nil, Ok: nil})
+		return c1
+	}
+}
+
+// Finish the burst immediately after a larger direct command rather than accumulating large copies.
+// local
+func sendBurstLeft(data string, left int64) int64 {
+	if (alLen(data) > 3600) {
+		return 0
+	} else {
+		return alWrap((left - 1))
+	}
+}
+
+// Gather at most 16 slab-sized writes without waiting. Process received datagrams before servicing
+// readers, so DATA already dequeued can satisfy a read whose deadline fell during the burst.
+// local
+// !caps: (!io !actors)
+func connSendBurst(c QConn, left int64) AlSym {
+	if (left <= 0) {
+		return connStep(c)
+	} else {
+		__xar_msg := alRecvTimeout(0) // recv-match
+		if __xar_msg == nil {
+			return connStep(c)
 		} else {
-			rs := apiSend(alHead(ro), alTail(ro), data, true)
-			if (!alTruthy(alTail(rs))) {
-				send(reply, QRRpc{Tag: tag, Sid: -1, Data: "", Fin: nil, Ok: nil})
-				return connLoop(alHead(rs))
-			} else {
-				return connStep(
-					qconnWithReads(
-						alHead(rs),
-						append(
-							qconnReads(alHead(rs)),
-							[]any{makeQpend(reply, tag, alTail(ro), deadlineAfter(sysTimeNs(), tmo), true)},
-						),
-					),
-				)
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(QSendAsync); ok {
+				sid := __xar_v.Sid
+				_ = sid
+				data := __xar_v.Data
+				_ = data
+				fin := __xar_v.Fin
+				_ = fin
+				return connSendBurst(alHead(apiSend(c, sid, data, fin)), sendBurstLeft(data, left))
 			}
+			if __xar_v, ok := __xar_m.(QSendPart); ok {
+				sid := __xar_v.Sid
+				_ = sid
+				data := __xar_v.Data
+				_ = data
+				return connSendBurst(alHead(apiSend(c, sid, data, nil)), sendBurstLeft(data, left))
+			}
+			if __xar_v, ok := __xar_m.(QOpenSendRecv); ok {
+				reply := __xar_v.Reply
+				_ = reply
+				tag := __xar_v.Tag
+				_ = tag
+				data := __xar_v.Data
+				_ = data
+				tmo := __xar_v.Tmo
+				_ = tmo
+				return connSendBurst(openRpc(c, reply, tag, data, tmo), sendBurstLeft(data, left))
+			}
+			if __xar_v, ok := __xar_m.(QSendRecv); ok {
+				reply := __xar_v.Reply
+				_ = reply
+				tag := __xar_v.Tag
+				_ = tag
+				sid := __xar_v.Sid
+				_ = sid
+				data := __xar_v.Data
+				_ = data
+				tmo := __xar_v.Tmo
+				_ = tmo
+				return connSendBurst(queueRpc(c, reply, tag, sid, data, tmo), sendBurstLeft(data, left))
+			}
+			if __xar_v, ok := __xar_m.(QDgram); ok {
+				d := __xar_v.Data
+				_ = d
+				ip := __xar_v.Ip
+				_ = ip
+				port := __xar_v.Port
+				_ = port
+				return connStep(drainDgrams(onDgram(c, d, ip, port, sysTimeNs()), 0))
+			}
+			if __xar_v, ok := __xar_m.(QDgrams); ok {
+				ds := __xar_v.Items
+				_ = ds
+				return connStep(drainDgrams(onDgrams(c, ds, sysTimeNs()), 0))
+			}
+			if (alIsPair(__xar_m) &&
+				(alHead(__xar_m) == alSym("down")) &&
+				(alIsPair(alTail(__xar_m)) &&
+					(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+				return connStep(c)
+			}
+			next := __xar_m
+			_ = next
+			return connStepNext(c, next)
 		}
 	}
 }
 
-// Connection actor event loop (tail-recursive recv-match); now only sizes the wait, and every arm
-// reads the clock again after waking so receive times, RTT samples and call deadlines stay live.
+// Allocate a new bidirectional stream for a multiplexed RPC unless GOAWAY has frozen opens.
+// local
+// !caps: (!io !actors)
+func openRpc(c QConn, reply AlPid[QReply], tag int64, data string, tmo int64) QConn {
+	r := func() any { if (qconnAppGoaway(c) >= 0) { return alCons(c, -1) }; return apiOpen(c, true) }()
+	return queueRpc(alHead(r), reply, tag, alTail(r), data, tmo)
+}
+
+// Wait for the first message or timer before starting another connection turn.
 // local
 // !caps: (!io !actors)
 func connLoop(c QConn) AlSym {
-	now := sysTimeNs()
 	dl := nextDeadline(c)
-	ms := func() any { if (dl < 0) { return 60000 }; return imax(0, imin(60000, alWrap(alDiv(alWrap((alWrap((dl - now)) + 999999)), 1000000)))) }()
+	ms := func() any { if (dl < 0) { return 60000 }; return imax(0, imin(60000, alWrap(alDiv(alWrap((alWrap((dl - sysTimeNs())) + 999999)), 1000000)))) }()
 	__xar_msg := alRecvTimeout(ms) // recv-match
 	if __xar_msg == nil {
 		return connStep(onTimer(c, sysTimeNs()))
 	} else {
 		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(QDgram); ok {
-			d := __xar_v.Data
-			_ = d
-			ip := __xar_v.Ip
-			_ = ip
-			port := __xar_v.Port
-			_ = port
-			return connStep(drainDgrams(onDgram(c, d, ip, port, sysTimeNs()), 0))
+		if (alIsPair(__xar_m) &&
+			(alHead(__xar_m) == alSym("down")) &&
+			(alIsPair(alTail(__xar_m)) &&
+				(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+			return connLoop(c)
 		}
-		if __xar_v, ok := __xar_m.(QDgrams); ok {
-			ds := __xar_v.Items
-			_ = ds
-			return connStep(drainDgrams(onDgrams(c, ds, sysTimeNs()), 0))
+		msg := __xar_m
+		_ = msg
+		return connOnMsg(c, msg)
+	}
+}
+
+// Dispatch one connection command or network datagram, preserving the per-stream send order.
+// local
+// !caps: (!io !actors)
+func connOnMsg(c QConn, msg QMsg) AlSym {
+	__xar_m := msg
+	if __xar_v, ok := __xar_m.(QDgram); ok {
+		d := __xar_v.Data
+		_ = d
+		ip := __xar_v.Ip
+		_ = ip
+		port := __xar_v.Port
+		_ = port
+		return connStep(drainDgrams(onDgram(c, d, ip, port, sysTimeNs()), 0))
+	}
+	if __xar_v, ok := __xar_m.(QDgrams); ok {
+		ds := __xar_v.Items
+		_ = ds
+		return connStep(drainDgrams(onDgrams(c, ds, sysTimeNs()), 0))
+	}
+	if __xar_v, ok := __xar_m.(QOpen); ok {
+		reply := __xar_v.Reply
+		_ = reply
+		tag := __xar_v.Tag
+		_ = tag
+		bidi := __xar_v.Bidi
+		_ = bidi
+		r := apiOpen(c, bidi)
+		send(reply, QRInt{Tag: tag, V: alTail(r)})
+		return connLoop(alHead(r))
+	}
+	if __xar_v, ok := __xar_m.(QSend); ok {
+		reply := __xar_v.Reply
+		_ = reply
+		tag := __xar_v.Tag
+		_ = tag
+		sid := __xar_v.Sid
+		_ = sid
+		data := __xar_v.Data
+		_ = data
+		fin := __xar_v.Fin
+		_ = fin
+		r := apiSend(c, sid, data, fin)
+		send(reply, QRBool{Tag: tag, Ok: alTail(r)})
+		return connStep(alHead(r))
+	}
+	if __xar_v, ok := __xar_m.(QSendAsync); ok {
+		sid := __xar_v.Sid
+		_ = sid
+		data := __xar_v.Data
+		_ = data
+		fin := __xar_v.Fin
+		_ = fin
+		return connSendBurst(alHead(apiSend(c, sid, data, fin)), sendBurstLeft(data, 16))
+	}
+	if __xar_v, ok := __xar_m.(QSendPart); ok {
+		sid := __xar_v.Sid
+		_ = sid
+		data := __xar_v.Data
+		_ = data
+		return connLoop(alHead(apiSend(c, sid, data, nil)))
+	}
+	if __xar_v, ok := __xar_m.(QOpenSend); ok {
+		reply := __xar_v.Reply
+		_ = reply
+		tag := __xar_v.Tag
+		_ = tag
+		bidi := __xar_v.Bidi
+		_ = bidi
+		data := __xar_v.Data
+		_ = data
+		fin := __xar_v.Fin
+		_ = fin
+		ro := apiOpen(c, bidi)
+		if (alTail(ro) < 0) {
+			send(reply, QRInt{Tag: tag, V: -1})
+			return connLoop(alHead(ro))
+		} else {
+			rs := apiSend(alHead(ro), alTail(ro), data, fin)
+			send(
+				reply,
+				QRInt{Tag: tag, V: func() any { if alTruthy(alTail(rs)) { return alTail(ro) }; return -1 }()},
+			)
+			return connStep(alHead(rs))
 		}
-		if __xar_v, ok := __xar_m.(QOpen); ok {
-			reply := __xar_v.Reply
-			_ = reply
-			tag := __xar_v.Tag
-			_ = tag
-			bidi := __xar_v.Bidi
-			_ = bidi
-			r := apiOpen(c, bidi)
-			send(reply, QRInt{Tag: tag, V: alTail(r)})
-			return connLoop(alHead(r))
-		}
-		if __xar_v, ok := __xar_m.(QSend); ok {
-			reply := __xar_v.Reply
-			_ = reply
-			tag := __xar_v.Tag
-			_ = tag
-			sid := __xar_v.Sid
-			_ = sid
-			data := __xar_v.Data
-			_ = data
-			fin := __xar_v.Fin
-			_ = fin
-			r := apiSend(c, sid, data, fin)
-			send(reply, QRBool{Tag: tag, Ok: alTail(r)})
-			return connStep(alHead(r))
-		}
-		if __xar_v, ok := __xar_m.(QSendAsync); ok {
-			sid := __xar_v.Sid
-			_ = sid
-			data := __xar_v.Data
-			_ = data
-			fin := __xar_v.Fin
-			_ = fin
-			return connStep(alHead(apiSend(c, sid, data, fin)))
-		}
-		if __xar_v, ok := __xar_m.(QSendPart); ok {
-			sid := __xar_v.Sid
-			_ = sid
-			data := __xar_v.Data
-			_ = data
-			return connLoop(alHead(apiSend(c, sid, data, nil)))
-		}
-		if __xar_v, ok := __xar_m.(QOpenSend); ok {
-			reply := __xar_v.Reply
-			_ = reply
-			tag := __xar_v.Tag
-			_ = tag
-			bidi := __xar_v.Bidi
-			_ = bidi
-			data := __xar_v.Data
-			_ = data
-			fin := __xar_v.Fin
-			_ = fin
-			ro := apiOpen(c, bidi)
+	}
+	if __xar_v, ok := __xar_m.(QOpenBuf); ok {
+		reply := __xar_v.Reply
+		_ = reply
+		tag := __xar_v.Tag
+		_ = tag
+		data := __xar_v.Data
+		_ = data
+		if (qconnAppGoaway(c) >= 0) {
+			send(reply, QRInt{Tag: tag, V: -1})
+			return connLoop(c)
+		} else {
+			ro := apiOpen(c, true)
 			if (alTail(ro) < 0) {
 				send(reply, QRInt{Tag: tag, V: -1})
 				return connLoop(alHead(ro))
 			} else {
-				rs := apiSend(alHead(ro), alTail(ro), data, fin)
+				rs := apiSend(alHead(ro), alTail(ro), data, nil)
 				send(
 					reply,
 					QRInt{Tag: tag, V: func() any { if alTruthy(alTail(rs)) { return alTail(ro) }; return -1 }()},
 				)
-				return connStep(alHead(rs))
-			}
-		}
-		if __xar_v, ok := __xar_m.(QOpenBuf); ok {
-			reply := __xar_v.Reply
-			_ = reply
-			tag := __xar_v.Tag
-			_ = tag
-			data := __xar_v.Data
-			_ = data
-			if (qconnAppGoaway(c) >= 0) {
-				send(reply, QRInt{Tag: tag, V: -1})
-				return connLoop(c)
-			} else {
-				ro := apiOpen(c, true)
-				if (alTail(ro) < 0) {
-					send(reply, QRInt{Tag: tag, V: -1})
-					return connLoop(alHead(ro))
-				} else {
-					rs := apiSend(alHead(ro), alTail(ro), data, nil)
-					send(
-						reply,
-						QRInt{Tag: tag, V: func() any { if alTruthy(alTail(rs)) { return alTail(ro) }; return -1 }()},
-					)
-					return connLoop(alHead(rs))
-				}
-			}
-		}
-		if __xar_v, ok := __xar_m.(QSendRecv); ok {
-			reply := __xar_v.Reply
-			_ = reply
-			tag := __xar_v.Tag
-			_ = tag
-			sid := __xar_v.Sid
-			_ = sid
-			data := __xar_v.Data
-			_ = data
-			tmo := __xar_v.Tmo
-			_ = tmo
-			rs := apiSend(c, sid, data, true)
-			if (!alTruthy(alTail(rs))) {
-				send(reply, QRRpc{Tag: tag, Sid: sid, Data: "", Fin: nil, Ok: nil})
 				return connLoop(alHead(rs))
-			} else {
-				return connStep(
-					qconnWithReads(
-						alHead(rs),
-						append(
-							qconnReads(alHead(rs)),
-							[]any{makeQpend(reply, tag, sid, deadlineAfter(sysTimeNs(), tmo), true)},
-						),
-					),
-				)
 			}
 		}
-		if __xar_v, ok := __xar_m.(QOpenSendRecv); ok {
-			reply := __xar_v.Reply
-			_ = reply
-			tag := __xar_v.Tag
-			_ = tag
-			data := __xar_v.Data
-			_ = data
-			tmo := __xar_v.Tmo
-			_ = tmo
-			return handleOpenRpc(c, reply, tag, data, tmo)
-		}
-		if __xar_v, ok := __xar_m.(QSetGoaway); ok {
-			reply := __xar_v.Reply
-			_ = reply
-			tag := __xar_v.Tag
-			_ = tag
-			id := __xar_v.Id
-			_ = id
-			send(reply, QRBool{Tag: tag, Ok: true})
-			return connLoop(qconnWithAppGoaway(c, id))
-		}
-		if __xar_v, ok := __xar_m.(QRecv); ok {
-			reply := __xar_v.Reply
-			_ = reply
-			tag := __xar_v.Tag
-			_ = tag
-			sid := __xar_v.Sid
-			_ = sid
-			tmo := __xar_v.Tmo
-			_ = tmo
-			return handleRecv(c, reply, tag, sid, tmo)
-		}
-		if __xar_v, ok := __xar_m.(QReset); ok {
-			reply := __xar_v.Reply
-			_ = reply
-			tag := __xar_v.Tag
-			_ = tag
-			sid := __xar_v.Sid
-			_ = sid
-			code := __xar_v.Code
-			_ = code
-			ok := ((qconnState(c) == 1) &&
-				alHas(qconnStreams(c), sid) &&
-				(!(alTruthy(uniSid(sid)) && (!(alTruthy(localSid(c, sid)))))))
-			send(reply, QRBool{Tag: tag, Ok: ok})
-			return connStep(func() any { if alTruthy(ok) { return resetLocal(c, sid, code) }; return c }())
-		}
-		if __xar_v, ok := __xar_m.(QAcceptStream); ok {
-			reply := __xar_v.Reply
-			_ = reply
-			tag := __xar_v.Tag
-			_ = tag
-			tmo := __xar_v.Tmo
-			_ = tmo
-			ns := qconnNewStreams(c)
-			if (!(ns == nil)) {
-				send(reply, QRInt{Tag: tag, V: alHead(ns)})
-				return connLoop(qconnWithNewStreams(c, alTail(ns)))
-			} else {
-				return connStep(
-					qconnWithAccepts(
-						c,
-						append(qconnAccepts(c), []any{makeQpend(reply, tag, -1, deadlineAfter(sysTimeNs(), tmo), nil)}),
-					),
-				)
-			}
-		}
-		if __xar_v, ok := __xar_m.(QAcceptStreamData); ok {
-			reply := __xar_v.Reply
-			_ = reply
-			tag := __xar_v.Tag
-			_ = tag
-			tmo := __xar_v.Tmo
-			_ = tmo
-			ns := qconnNewStreams(c)
-			if (!(ns == nil)) {
-				c1 := deliverAccept(
-					qconnWithNewStreams(c, alTail(ns)),
-					makeQpend(reply, tag, -1, 0, true),
-					alHead(ns),
-				)
-				if (qspacePending(qconnSp2(c1)) == nil) {
-					return connLoop(c1)
-				} else {
-					return connStep(c1)
-				}
-			} else {
-				return connLoop(
-					qconnWithAccepts(
-						c,
-						append(qconnAccepts(c), []any{makeQpend(reply, tag, -1, deadlineAfter(sysTimeNs(), tmo), true)}),
-					),
-				)
-			}
-		}
-		if __xar_v, ok := __xar_m.(QWaitReady); ok {
-			reply := __xar_v.Reply
-			_ = reply
-			tag := __xar_v.Tag
-			_ = tag
-			tmo := __xar_v.Tmo
-			_ = tmo
+	}
+	if __xar_v, ok := __xar_m.(QSendRecv); ok {
+		reply := __xar_v.Reply
+		_ = reply
+		tag := __xar_v.Tag
+		_ = tag
+		sid := __xar_v.Sid
+		_ = sid
+		data := __xar_v.Data
+		_ = data
+		tmo := __xar_v.Tmo
+		_ = tmo
+		return connSendBurst(queueRpc(c, reply, tag, sid, data, tmo), sendBurstLeft(data, 16))
+	}
+	if __xar_v, ok := __xar_m.(QOpenSendRecv); ok {
+		reply := __xar_v.Reply
+		_ = reply
+		tag := __xar_v.Tag
+		_ = tag
+		data := __xar_v.Data
+		_ = data
+		tmo := __xar_v.Tmo
+		_ = tmo
+		return connSendBurst(openRpc(c, reply, tag, data, tmo), sendBurstLeft(data, 16))
+	}
+	if __xar_v, ok := __xar_m.(QSetGoaway); ok {
+		reply := __xar_v.Reply
+		_ = reply
+		tag := __xar_v.Tag
+		_ = tag
+		id := __xar_v.Id
+		_ = id
+		send(reply, QRBool{Tag: tag, Ok: true})
+		return connLoop(qconnWithAppGoaway(c, id))
+	}
+	if __xar_v, ok := __xar_m.(QRecv); ok {
+		reply := __xar_v.Reply
+		_ = reply
+		tag := __xar_v.Tag
+		_ = tag
+		sid := __xar_v.Sid
+		_ = sid
+		tmo := __xar_v.Tmo
+		_ = tmo
+		return handleRecv(c, reply, tag, sid, tmo)
+	}
+	if __xar_v, ok := __xar_m.(QReset); ok {
+		reply := __xar_v.Reply
+		_ = reply
+		tag := __xar_v.Tag
+		_ = tag
+		sid := __xar_v.Sid
+		_ = sid
+		code := __xar_v.Code
+		_ = code
+		ok := ((qconnState(c) == 1) &&
+			alHas(qconnStreams(c), sid) &&
+			(!(alTruthy(uniSid(sid)) && (!(alTruthy(localSid(c, sid)))))))
+		send(reply, QRBool{Tag: tag, Ok: ok})
+		return connStep(func() any { if alTruthy(ok) { return resetLocal(c, sid, code) }; return c }())
+	}
+	if __xar_v, ok := __xar_m.(QAcceptStream); ok {
+		reply := __xar_v.Reply
+		_ = reply
+		tag := __xar_v.Tag
+		_ = tag
+		tmo := __xar_v.Tmo
+		_ = tmo
+		ns := qconnNewStreams(c)
+		if (!(ns == nil)) {
+			send(reply, QRInt{Tag: tag, V: alHead(ns)})
+			return connLoop(qconnWithNewStreams(c, alTail(ns)))
+		} else {
 			return connStep(
-				qconnWithReadys(
+				qconnWithAccepts(
 					c,
-					append(qconnReadys(c), []any{makeQpend(reply, tag, -1, deadlineAfter(sysTimeNs(), tmo), nil)}),
+					append(qconnAccepts(c), []any{makeQpend(reply, tag, -1, deadlineAfter(sysTimeNs(), tmo), nil)}),
 				),
 			)
 		}
-		if __xar_v, ok := __xar_m.(QClose); ok {
-			reply := __xar_v.Reply
-			_ = reply
-			tag := __xar_v.Tag
-			_ = tag
-			code := __xar_v.Code
-			_ = code
-			reason := __xar_v.Reason
-			_ = reason
-			if ((qconnState(c) >= 2) || (!(qconnCloseReq(c) == nil))) {
-				send(reply, QRBool{Tag: tag, Ok: true})
-				return connStep(c)
+	}
+	if __xar_v, ok := __xar_m.(QAcceptStreamData); ok {
+		reply := __xar_v.Reply
+		_ = reply
+		tag := __xar_v.Tag
+		_ = tag
+		tmo := __xar_v.Tmo
+		_ = tmo
+		ns := qconnNewStreams(c)
+		if (!(ns == nil)) {
+			c1 := deliverAccept(
+				qconnWithNewStreams(c, alTail(ns)),
+				makeQpend(reply, tag, -1, 0, true),
+				alHead(ns),
+			)
+			if (qspacePending(qconnSp2(c1)) == nil) {
+				return connLoop(c1)
 			} else {
-				return connStep(
-					qconnWithCloseReason(
-						qconnWithCloseCode(
-							qconnWithCloseReq(c, makeQpend(reply, tag, -1, deadlineAfter(sysTimeNs(), 2000), nil)),
-							code,
-						),
-						reason,
-					),
-				)
+				return connStep(c1)
 			}
+		} else {
+			return connLoop(
+				qconnWithAccepts(
+					c,
+					append(qconnAccepts(c), []any{makeQpend(reply, tag, -1, deadlineAfter(sysTimeNs(), tmo), true)}),
+				),
+			)
 		}
-		if __xar_v, ok := __xar_m.(QMigrate); ok {
-			reply := __xar_v.Reply
-			_ = reply
-			tag := __xar_v.Tag
-			_ = tag
-			r := apiMigrate(c)
-			send(reply, QRBool{Tag: tag, Ok: alTail(r)})
-			return connStep(alHead(r))
+	}
+	if __xar_v, ok := __xar_m.(QWaitReady); ok {
+		reply := __xar_v.Reply
+		_ = reply
+		tag := __xar_v.Tag
+		_ = tag
+		tmo := __xar_v.Tmo
+		_ = tmo
+		return connStep(
+			qconnWithReadys(
+				c,
+				append(qconnReadys(c), []any{makeQpend(reply, tag, -1, deadlineAfter(sysTimeNs(), tmo), nil)}),
+			),
+		)
+	}
+	if __xar_v, ok := __xar_m.(QClose); ok {
+		reply := __xar_v.Reply
+		_ = reply
+		tag := __xar_v.Tag
+		_ = tag
+		code := __xar_v.Code
+		_ = code
+		reason := __xar_v.Reason
+		_ = reason
+		if ((qconnState(c) >= 2) || (!(qconnCloseReq(c) == nil))) {
+			send(reply, QRBool{Tag: tag, Ok: true})
+			return connStep(c)
+		} else {
+			return connStep(
+				qconnWithCloseReason(
+					qconnWithCloseCode(
+						qconnWithCloseReq(c, makeQpend(reply, tag, -1, deadlineAfter(sysTimeNs(), 2000), nil)),
+						code,
+					),
+					reason,
+				),
+			)
 		}
-		if __xar_v, ok := __xar_m.(QKeyUpdate); ok {
-			reply := __xar_v.Reply
-			_ = reply
-			tag := __xar_v.Tag
-			_ = tag
-			r := apiKeyUpdate(c)
-			send(reply, QRBool{Tag: tag, Ok: alTail(r)})
-			return connStep(alHead(r))
-		}
-		if __xar_v, ok := __xar_m.(QKuInfo); ok {
-			reply := __xar_v.Reply
-			_ = reply
-			tag := __xar_v.Tag
-			_ = tag
-			ku := qconnKu(c)
-			send(reply, QRPair{Tag: tag, A: qtx.qkeyupTxPhase(ku), B: qtx.qkeyupUpdates(ku)})
-			return connLoop(c)
-		}
-		if __xar_v, ok := __xar_m.(QGsoInfo); ok {
-			reply := __xar_v.Reply
-			_ = reply
-			tag := __xar_v.Tag
-			_ = tag
-			g := qconnGso(c)
-			send(reply, QRPair{Tag: tag, A: qtx.qgsoBursts(g), B: qtx.qgsoPkts(g)})
-			return connLoop(c)
-		}
-		if __xar_v, ok := __xar_m.(QInfo); ok {
-			reply := __xar_v.Reply
-			_ = reply
-			tag := __xar_v.Tag
-			_ = tag
-			send(reply, QRInfo{Tag: tag, Info: statsOf(c)})
-			return connLoop(c)
-		}
+	}
+	if __xar_v, ok := __xar_m.(QMigrate); ok {
+		reply := __xar_v.Reply
+		_ = reply
+		tag := __xar_v.Tag
+		_ = tag
+		r := apiMigrate(c)
+		send(reply, QRBool{Tag: tag, Ok: alTail(r)})
+		return connStep(alHead(r))
+	}
+	if __xar_v, ok := __xar_m.(QKeyUpdate); ok {
+		reply := __xar_v.Reply
+		_ = reply
+		tag := __xar_v.Tag
+		_ = tag
+		r := apiKeyUpdate(c)
+		send(reply, QRBool{Tag: tag, Ok: alTail(r)})
+		return connStep(alHead(r))
+	}
+	if __xar_v, ok := __xar_m.(QKuInfo); ok {
+		reply := __xar_v.Reply
+		_ = reply
+		tag := __xar_v.Tag
+		_ = tag
+		ku := qconnKu(c)
+		send(reply, QRPair{Tag: tag, A: qtx.qkeyupTxPhase(ku), B: qtx.qkeyupUpdates(ku)})
 		return connLoop(c)
 	}
+	if __xar_v, ok := __xar_m.(QGsoInfo); ok {
+		reply := __xar_v.Reply
+		_ = reply
+		tag := __xar_v.Tag
+		_ = tag
+		g := qconnGso(c)
+		send(reply, QRPair{Tag: tag, A: qtx.qgsoBursts(g), B: qtx.qgsoPkts(g)})
+		return connLoop(c)
+	}
+	if __xar_v, ok := __xar_m.(QInfo); ok {
+		reply := __xar_v.Reply
+		_ = reply
+		tag := __xar_v.Tag
+		_ = tag
+		send(reply, QRInfo{Tag: tag, Info: statsOf(c)})
+		return connLoop(c)
+	}
+	return connLoop(c)
 }
 
 // Send pre-chunked datagram sublists to target as QDgram / QDgrams messages.
