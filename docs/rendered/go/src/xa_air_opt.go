@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 237 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 238 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1264,17 +1264,35 @@ func xaAirOptFsetRtP(rtn any) any {
 		alEqual(rtn, "rt_ffi_write_f32"))
 }
 
-// The set `ok` of value names plus every `val` parameter of a non-entry block that each incoming terminator edge feeds a
-// name of the result: the greatest fixpoint over the parameter graph, so a loop-carried parameter fed only by itself and
-// `ok` names joins it. `bps` maps block names to parameter lists. A function with an `h.case` or `h.catch.enter` (whose
-// targets take values outside terminator edges) or a `handler` block gets `ok` unchanged.
+// The set `ok` of value names plus every `val` parameter of a reachable non-entry block that each reachable incoming
+// terminator edge feeds a name of the result: the greatest fixpoint over the reachable parameter graph, so a
+// loop-carried parameter fed only by itself and `ok` names joins it while unreachable blocks and dead cycles never do.
+// `bps` maps block names to parameter lists. A function with an `h.case` or `h.catch.enter` (whose targets take values
+// outside terminator edges) or a `handler` block gets `ok` unchanged.
 func xaAirOptEdgeFedParams(blocks any, nb any, bps any, ok any) any {
-	if (alTruthy(xaAirOptEfpBailP(blocks, 0, nb)) || alTruthy(xaAirOptHasHandlerP(blocks, 0, nb))) {
+	if ((nb <= 1) ||
+		alTruthy(xaAirOptEfpBailP(blocks, 0, nb)) ||
+		alTruthy(xaAirOptHasHandlerP(blocks, 0, nb))) {
 		return ok
 	} else {
-		cs := xaAirOptEfpCands(blocks, 1, nb, ok, map[any]any{})
-		inc := xaAirOptEfpIncoming(blocks, 0, nb, bps, map[any]any{})
-		return xaAirOptEfpMerge(mapKeys(cs), xaAirOptEfpFix(mapKeys(cs), cs, inc, ok, nil), ok)
+		rpo := xaAirOptRpoDense(blocks, xaAirOptEfpBidx(blocks, 0, nb, map[any]any{}), nil, nil)
+		cs := xaAirOptEfpCands(rpo, blocks, ok, map[any]any{})
+		if (alLen(cs) == 0) {
+			return ok
+		} else {
+			inc := xaAirOptEfpIncoming(rpo, blocks, bps, map[any]any{})
+			return xaAirOptEfpMerge(mapKeys(cs), xaAirOptEfpFix(mapKeys(cs), cs, inc, ok, nil), ok)
+		}
+	}
+}
+
+// Block-name to index map over `blocks` from `b` to `nb`.
+// local
+func xaAirOptEfpBidx(blocks any, b any, nb any, acc any) any {
+	if (b >= nb) {
+		return acc
+	} else {
+		return xaAirOptEfpBidx(blocks, alWrap((b + 1)), nb, alPut(acc, xaAirBlkName(alVecRef(blocks, b)), b))
 	}
 }
 
@@ -1310,18 +1328,19 @@ func xaAirOptEfpCatchP(ins any, i any) any {
 	}
 }
 
-// The `val` parameters of `blocks` from `b` not in `ok`, as a set.
+// The `val` parameters of reachable non-entry blocks in `rpo` not in `ok`, as a set.
 // local
-func xaAirOptEfpCands(blocks any, b any, nb any, ok any, acc any) any {
-	if (b >= nb) {
+func xaAirOptEfpCands(rpo any, blocks any, ok any, acc any) any {
+	if (rpo == nil) {
 		return acc
+	} else if (alHead(rpo) == 0) {
+		return xaAirOptEfpCands(alTail(rpo), blocks, ok, acc)
 	} else {
 		return xaAirOptEfpCands(
+			alTail(rpo),
 			blocks,
-			alWrap((b + 1)),
-			nb,
 			ok,
-			xaAirOptEfpCandPs(xaAirBlkParams(alVecRef(blocks, b)), ok, acc),
+			xaAirOptEfpCandPs(xaAirBlkParams(alVecRef(blocks, alHead(rpo))), ok, acc),
 		)
 	}
 }
@@ -1338,17 +1357,16 @@ func xaAirOptEfpCandPs(ps any, ok any, acc any) any {
 	}
 }
 
-// Map of each parameter to the operands the terminator edges of `blocks` from `b` pass it (`bps`: block parameters).
+// Map of each parameter to the operands the terminator edges of reachable blocks `rpo` pass it (`bps`: block parameters).
 // local
-func xaAirOptEfpIncoming(blocks any, b any, nb any, bps any, acc any) any {
-	if (b >= nb) {
+func xaAirOptEfpIncoming(rpo any, blocks any, bps any, acc any) any {
+	if (rpo == nil) {
 		return acc
 	} else {
-		term := xaAirBlkTerm(alVecRef(blocks, b))
+		term := xaAirBlkTerm(alVecRef(blocks, alHead(rpo)))
 		return xaAirOptEfpIncoming(
+			alTail(rpo),
 			blocks,
-			alWrap((b + 1)),
-			nb,
 			bps,
 			func() any { if (term == nil) { return acc }; return xaAirOptEfpOps(xaAirTermArgs(term), bps, acc) }(),
 		)
@@ -1402,8 +1420,8 @@ func xaAirOptEfpAllP(ops any, cs any, ok any) any {
 	}
 }
 
-// Greatest fixpoint: drops from `cs` each candidate of `ks` with an incoming operand outside `ok` and `cs`, rescanning
-// until a pass drops nothing (`chg`). Returns the final candidate set.
+// Greatest fixpoint: drops from `cs` each candidate of `ks` without incoming edges or with an incoming operand outside
+// `ok` and `cs`, rescanning until a pass drops nothing (`chg`). Returns the final candidate set.
 // local
 func xaAirOptEfpFix(ks any, cs any, inc any, ok any, chg any) any {
 	if (ks == nil) {
@@ -1412,7 +1430,10 @@ func xaAirOptEfpFix(ks any, cs any, inc any, ok any, chg any) any {
 		} else {
 			return cs
 		}
-	} else if alTruthy(xaAirOptEfpAllP(alGet(inc, alHead(ks)), cs, ok)) {
+	} else if alTruthy(func() any {
+		ops := alGet(inc, alHead(ks))
+		return alAnd(pairp(ops), func() any { return xaAirOptEfpAllP(ops, cs, ok) })
+	}()) {
 		return xaAirOptEfpFix(alTail(ks), cs, inc, ok, chg)
 	} else {
 		return xaAirOptEfpFix(alTail(ks), alDel(cs, alHead(ks)), inc, ok, true)

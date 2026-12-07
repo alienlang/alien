@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 85 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 136 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_ipa_loop_opt_p/1, xa_air_ipa_has_handler_p/3, xa_air_ipa_callee_ok_p/2, xa_air_ipa_call_ok_p/2, xa_air_ipa_origin_name/1, xa_air_ipa_strip_clone_attrs/2, xa_air_ipa_clone_attrs/3, xa_air_ipa_drop_bmask/2, xa_air_ipa_fresh_name/3, xa_air_ipa_val_caps_ok_p/2, xa_air_ipa_ops_all_val_p/2, xa_air_ipa_ops_ref_p/2, xa_air_ipa_ops_ref_except_p/4, xa_air_ipa_repeat/3, xa_air_ipa_get_cnt/2, xa_air_ipa_clo_origin/3, xa_air_ipa_add_inc_ops/2, xa_air_ipa_collect_inc/4, xa_air_ipa_edges_all_in_p/3, xa_air_ipa_seed_bp/5, xa_air_ipa_seed_blks/5, xa_air_ipa_prune_bp/5, xa_air_ipa_alias_gfp/4, xa_air_ipa_hof_aliases/2, xa_air_ipa_hof_cls_inst/10, xa_air_ipa_hof_cls_insts/12, xa_air_ipa_hof_edge_ok_p/3, xa_air_ipa_hof_branch_ok_p/4, xa_air_ipa_hof_cls_term/12, xa_air_ipa_has_invoke_p/2, xa_air_ipa_hof_scan_blks/13, xa_air_ipa_hof_analyze/3, xa_air_ipa_drop_alias_params/3, xa_air_ipa_drop_alias_args/4, xa_air_ipa_hof_rw_blk_ref/6, xa_air_ipa_hof_rw_term_ops/7, xa_air_ipa_hof_rw_insts/10, xa_air_ipa_hof_rw_blks/14, xa_air_ipa_hof_clone/7, xa_air_ipa_pick_hof_arg/5, xa_air_ipa_get_lam_tgt/5, xa_air_ipa_get_hof_spec/8, xa_air_ipa_hof_rw_call/4, xa_air_ipa_hof_rw_tail/4, xa_air_ipa_hof_caller_insts/8, xa_air_ipa_hof_caller_blks/8, xa_air_ipa_drop_dead_clo_insts/6, xa_air_ipa_drop_dead_clo_blks/6, xa_air_ipa_top_init_p/1, xa_air_ipa_blks_clo_new_p/3, xa_air_ipa_insts_clo_new_p/3, xa_air_ipa_hof_caller/2, xa_air_ipa_spec_hof_loop/5, xa_air_ipa_spec_hof/2, xa_air_ipa_find_def_idx/4, xa_air_ipa_const_sym_of/2, xa_air_ipa_scan_raw_stores/10, xa_air_ipa_slots_list/4, xa_air_ipa_match_raw_ret/5, xa_air_ipa_match_ret_blk/3, xa_air_ipa_ret_scan_blks/8, xa_air_ipa_ret_shape_p/3, xa_air_ipa_ret_analyze/1, xa_air_ipa_drop_inst_idxs/5, xa_air_ipa_ret_clone_blks/5, xa_air_ipa_ret_clone/5, xa_air_ipa_var_escapes_insts_p/4, xa_air_ipa_var_escapes_p/4, xa_air_ipa_fresh_dsts/5, xa_air_ipa_emit_raw_stores/5, xa_air_ipa_emit_recon/7, xa_air_ipa_get_ret_spec/5, xa_air_ipa_ret_caller_insts/12, xa_air_ipa_ret_caller_blks/10, xa_air_ipa_ret_caller/2, xa_air_ipa_build_ret_info/2, xa_air_ipa_ret_sroa_loop/5, xa_air_ipa_ret_sroa/2, xa_air_opt_h_inline_update_cands/5, xa_air_opt_h_inline_has_site_p/5, xa_air_opt_h_inline_insts_site_p/5, xa_air_ipa_st_src_a/0, xa_air_ipa_st_src_b/0, xa_air_ipa_selftest/0, xa_air_opt_l_sbpos_split_cands/8]).
+-export([xa_air_ipa_loop_opt_p/1, xa_air_ipa_has_handler_p/3, xa_air_ipa_callee_ok_p/2, xa_air_ipa_call_ok_p/2, xa_air_ipa_origin_name/1, xa_air_ipa_strip_clone_attrs/2, xa_air_ipa_clone_attrs/3, xa_air_ipa_drop_bmask/2, xa_air_ipa_fresh_name/3, xa_air_ipa_val_caps_ok_p/2, xa_air_ipa_ops_all_val_p/2, xa_air_ipa_ops_ref_p/2, xa_air_ipa_ops_ref_except_p/4, xa_air_ipa_repeat/3, xa_air_ipa_get_cnt/2, xa_air_ipa_clo_origin/3, xa_air_ipa_add_inc_ops/2, xa_air_ipa_collect_inc/4, xa_air_ipa_edges_all_in_p/3, xa_air_ipa_seed_bp/5, xa_air_ipa_seed_blks/5, xa_air_ipa_prune_bp/5, xa_air_ipa_alias_gfp/4, xa_air_ipa_hof_aliases/2, xa_air_ipa_hof_cls_inst/10, xa_air_ipa_hof_cls_insts/12, xa_air_ipa_hof_edge_ok_p/3, xa_air_ipa_hof_branch_ok_p/4, xa_air_ipa_hof_cls_term/12, xa_air_ipa_has_invoke_p/2, xa_air_ipa_hof_scan_blks/13, xa_air_ipa_hof_analyze/3, xa_air_ipa_drop_alias_params/3, xa_air_ipa_drop_alias_args/4, xa_air_ipa_hof_rw_blk_ref/6, xa_air_ipa_hof_rw_term_ops/7, xa_air_ipa_hof_rw_insts/10, xa_air_ipa_hof_rw_blks/14, xa_air_ipa_hof_clone/7, xa_air_ipa_pick_hof_arg/5, xa_air_ipa_get_lam_tgt/5, xa_air_ipa_get_hof_spec/8, xa_air_ipa_hof_rw_call/4, xa_air_ipa_hof_rw_tail/4, xa_air_ipa_hof_caller_insts/8, xa_air_ipa_hof_caller_blks/8, xa_air_ipa_drop_dead_clo_insts/6, xa_air_ipa_drop_dead_clo_blks/6, xa_air_ipa_top_init_p/1, xa_air_ipa_blks_clo_new_p/3, xa_air_ipa_insts_clo_new_p/3, xa_air_ipa_hof_caller/2, xa_air_ipa_spec_hof_loop/5, xa_air_ipa_spec_hof/2, xa_air_ipa_find_def_idx/4, xa_air_ipa_const_sym_of/2, xa_air_ipa_scan_raw_stores/10, xa_air_ipa_slots_list/4, xa_air_ipa_match_raw_ret/5, xa_air_ipa_match_ret_blk/3, xa_air_ipa_ret_scan_blks/8, xa_air_ipa_ret_shape_p/3, xa_air_ipa_ret_analyze/1, xa_air_ipa_drop_inst_idxs/5, xa_air_ipa_ret_clone_blks/5, xa_air_ipa_ret_clone/5, xa_air_ipa_var_escapes_insts_p/4, xa_air_ipa_var_escapes_p/4, xa_air_ipa_fresh_dsts/5, xa_air_ipa_emit_raw_stores/5, xa_air_ipa_emit_recon/7, xa_air_ipa_get_ret_spec/5, xa_air_ipa_ret_caller_insts/12, xa_air_ipa_ret_caller_blks/10, xa_air_ipa_ret_caller/2, xa_air_ipa_build_ret_info/2, xa_air_ipa_ret_sroa_loop/5, xa_air_ipa_ret_sroa/2, xa_air_opt_h_inline_update_cands/5, xa_air_opt_h_inline_has_site_p/5, xa_air_opt_h_inline_insts_site_p/5, xa_air_sroa_bx_rt_p/1, xa_air_sroa_bx_use_class/2, xa_air_sroa_bx_def_f64_p/4, xa_air_sroa_bx_region_op_p/1, xa_air_sroa_bx_param_f64s/2, xa_air_sroa_bx_param_names/2, xa_air_sroa_bx_raw_def_p/3, xa_air_sroa_bx_scan_insts/5, xa_air_sroa_bx_scan/6, xa_air_sroa_bx_bad_ops/2, xa_air_sroa_bx_dep/3, xa_air_sroa_bx_pinned_p/1, xa_air_sroa_bx_pinned_params/2, xa_air_sroa_bx_use_insts/4, xa_air_sroa_bx_use_edge/3, xa_air_sroa_bx_use_term/3, xa_air_sroa_bx_uses/5, xa_air_sroa_bx_close/4, xa_air_sroa_bx_seeds/3, xa_air_sroa_bx_root/3, xa_air_sroa_bx_proven_p/2, xa_air_sroa_bx_raw_p/2, xa_air_sroa_bx_chase/4, xa_air_sroa_bx_plan_ub/4, xa_air_sroa_bx_plan_bx/4, xa_air_sroa_bx_flat_put/3, xa_air_sroa_bx_flat_one/5, xa_air_sroa_bx_flatten/3, xa_air_sroa_bx_loads_insts/4, xa_air_sroa_bx_loads/4, xa_air_sroa_bx_win_ok_p/2, xa_air_sroa_bx_walk/9, xa_air_sroa_bx_check_loads/6, xa_air_sroa_bx_prune_loop/4, xa_air_sroa_bx_prune_loads/4, xa_air_sroa_bx_nuse/2, xa_air_sroa_bx_count_ops/3, xa_air_sroa_bx_inst_args/3, xa_air_sroa_bx_count_insts/7, xa_air_sroa_bx_count/7, xa_air_sroa_bx_src/3, xa_air_sroa_bx_deletable_p/4, xa_air_sroa_bx_dead_seeds/6, xa_air_sroa_bx_dead/5, xa_air_sroa_bx_dels/4, xa_air_sroa_bx_rw_insts/7, xa_air_sroa_bx_rw_blocks/7, xa_air_sroa_bx_apply/4, xa_air_sroa_bx_has_box_insts/3, xa_air_sroa_bx_has_box_p/3, xa_air_sroa_bx_fn/2, xa_air_ipa_st_src_a/0, xa_air_ipa_st_src_b/0, xa_air_ipa_selftest/0, xa_air_opt_l_sbpos_split_cands/8]).
 
 %% True when `fn` carries the `-O2` `loop-opt` attribute.
 xa_air_ipa_loop_opt_p(Fn) ->
@@ -2268,6 +2268,1062 @@ xa_air_opt_h_inline_insts_site_p(Insts, I, N, CandMap, Self) ->
                 end)) of
                 true -> true;
                 false -> xa_air_opt_h_inline_insts_site_p(Insts, al_wrap((I + 1)), N, CandMap, Self)
+            end
+    end.
+
+%% Runtime routines that read only the `f64` payload of their `val` arguments, never their identity.
+xa_air_sroa_bx_rt_p(Rtn) ->
+    ((Rtn =:= "rt_b_f64_add") orelse
+        (Rtn =:= "rt_b_f64_sub") orelse
+        (Rtn =:= "rt_b_f64_mul") orelse
+        (Rtn =:= "rt_b_f64_div") orelse
+        (Rtn =:= "rt_b_f64_lt") orelse
+        (Rtn =:= "rt_b_f64_gt") orelse
+        (Rtn =:= "rt_b_f64_eq") orelse
+        (Rtn =:= "rt_b_f64_sqrt") orelse
+        (Rtn =:= "rt_b_f64_to_bits") orelse
+        (Rtn =:= "rt_b_f64_to_int") orelse
+        (Rtn =:= "rt_b_f64_to_str")).
+
+%% Identity class of an instruction's variable operands: 'value when each is read only for its numeric value or kind,
+%% 'alias for `h.check` / `h.refine` (whose result is the operand itself), 'load for an `f64` payload read at tagged
+%% offset 3, 'lane for a packed f64/f32 setter (its lane value stored raw), or nil when an operand may escape.
+xa_air_sroa_bx_use_class(Opstr, Args) ->
+    case ((Opstr =:= "h.f64.unbox") orelse
+        (Opstr =:= "h.is") orelse
+        (Opstr =:= "h.null?") orelse
+        (Opstr =:= "h.add") orelse
+        (Opstr =:= "h.sub") orelse
+        (Opstr =:= "h.mul") orelse
+        (Opstr =:= "h.div") orelse
+        (Opstr =:= "h.lt") orelse
+        (Opstr =:= "h.le") orelse
+        (Opstr =:= "h.gt") orelse
+        (Opstr =:= "h.ge")) of
+        true -> value;
+        false -> case ((Opstr =:= "call.rt") andalso
+            (is_list(Args) andalso Args =/= []) andalso
+            (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym') andalso
+            al_truthy(xa_air_sroa_bx_rt_p(al_str(xa_air_v_op_arg1(al_car(Args)))))) of
+            true -> value;
+            false -> case ((Opstr =:= "call.rt") andalso
+                (xa_list_len(Args) =:= 4) andalso
+                (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym') andalso
+                al_truthy(xa_air_opt_fset_rt_p(al_str(xa_air_v_op_arg1(al_car(Args)))))) of
+                true -> lane;
+                false -> case ((Opstr =:= "h.check") orelse (Opstr =:= "h.refine")) of
+                    true -> alias;
+                    false -> case ((Opstr =:= "l.load") andalso
+                        (xa_list_len(Args) =:= 3) andalso
+                        (xa_air_sroa_imm_type(al_nth(0, Args)) =:= "f64") andalso
+                        (xa_air_sroa_imm_int(al_nth(2, Args)) =:= 3)) of
+                        true -> load;
+                        false -> nil
+                    end
+                end
+            end
+        end
+    end.
+
+%% True when an instruction's single result is a proven `f64`: by its facts, by its defining operation, or as an
+%% `h.const` of a datum that the module data kinds `dk` (label -> kind, or nil) declare `f64`.
+xa_air_sroa_bx_def_f64_p(Ins, Opstr, Args, Dk) ->
+    case xa_air_opt_h_facts_satisfy_p(xa_air_inst_facts(Ins), "f64") of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case begin
+                Pf = xa_air_opt_h_def_proven_fact(Opstr, Args),
+                case (not (Pf =:= nil orelse Pf =:= [])) of
+                    true ->
+                        xa_air_opt_h_fact_satisfy_p(Pf, "f64");
+                    false -> nil
+                end
+            end of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    ((Opstr =:= "h.const") andalso
+                        is_map(Dk) andalso
+                        (is_list(Args) andalso Args =/= []) andalso
+                        (xa_air_v_op_tag(al_car(Args)) =:= 'imm-data') andalso
+                        (maps:get(al_str(xa_air_v_op_arg1(al_car(Args))), Dk, nil) =:= "f64"))
+            end
+    end.
+
+%% True for an op that opens or closes a catch or arena region (the pass leaves such functions alone: values live into a
+%% handler or across an arena exit keep the representation the region lowering expects).
+xa_air_sroa_bx_region_op_p(Opstr) ->
+    ((Opstr =:= "h.catch.enter") orelse
+        (Opstr =:= "h.catch.exit") orelse
+        (Opstr =:= "h.arena.enter") orelse
+        (Opstr =:= "h.arena.exit")).
+
+%% Adds the parameters whose facts prove `f64` to the set `fs`.
+xa_air_sroa_bx_param_f64s(Ps, Fs) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> Fs;
+        false -> case (al_pairp(al_cdr(al_car(Ps))) andalso
+            al_pairp(al_cdr(al_cdr(al_car(Ps)))) andalso
+            al_truthy(xa_air_opt_h_facts_satisfy_p(al_nth(2, al_car(Ps)), "f64"))) of
+            true -> xa_air_sroa_bx_param_f64s(al_cdr(Ps), al_put(Fs, al_nth(0, al_car(Ps)), true));
+            false -> xa_air_sroa_bx_param_f64s(al_cdr(Ps), Fs)
+        end
+    end.
+
+%% Adds every parameter of `ps` (a non-entry block's: H-to-L keeps an `f64` join or loop parameter unboxed, while a
+%% boxed function argument is reloaded) to the raw-available set `ra`.
+xa_air_sroa_bx_param_names(Ps, Ra) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> Ra;
+        false -> xa_air_sroa_bx_param_names(al_cdr(Ps), al_put(Ra, al_nth(0, al_car(Ps)), true))
+    end.
+
+%% True when an instruction's result is a value whose raw payload H-to-L keeps in a register wherever it is used: an
+%% `h.const`, an `h.f64.box`, or a proven `f64` result of an `f64` arithmetic or `f64` / `f32` vector read routine
+%% (the box producers H-to-L may elide).
+xa_air_sroa_bx_raw_def_p(Opstr, Args, F64P) ->
+    case (Opstr =:= "h.const") of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (Opstr =:= "h.f64.box") of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case al_truthy(F64P) of
+                        true ->
+                            case (Opstr =:= "call.rt") of
+                                true ->
+                                    case (is_list(Args) andalso Args =/= []) of
+                                        true ->
+                                            case (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym') of
+                                                true ->
+                                                    begin
+                                                        Rtn = al_str(xa_air_v_op_arg1(al_car(Args))),
+                                                        case string_eq_at(Rtn, 0, "rt_b_f64") of
+                                                            AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                                            _ ->
+                                                                string_eq_at(Rtn, 0, "rt_b_f32_vec")
+                                                        end
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end
+            end
+    end.
+
+%% Scan over one block's instructions: `h.f64.box` operands `bx` (box -> raw operand), `h.f64.unbox` operands `ub`, alias
+%% sources `al` (`h.check` / `h.refine` result -> operand), proven `f64` results `fs`, whether a region op occurs, and
+%% the raw-available results `ra`. Returns `(bx ub al fs region ra)`.
+xa_air_sroa_bx_scan_insts(Insts, I, N, Dk, St) ->
+    case (I >= N) of
+        true -> St;
+        false ->
+            Ins = al_at(Insts, I),
+            D0 = xa_air_sroa_dst1(Ins),
+            Opstr = al_str(xa_air_inst_op(Ins)),
+            Args = xa_air_inst_args(Ins),
+            A0 = case (is_list(Args) andalso Args =/= []) of
+                true -> xa_air_sroa_vname(al_car(Args));
+                false -> nil
+            end,
+            A1 = case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                true -> xa_air_sroa_vname(al_nth(1, Args));
+                false -> nil
+            end,
+            One = ((not (A0 =:= nil orelse A0 =:= [])) andalso al_null(al_cdr(Args))),
+            Rg = case al_nth(4, St) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_air_sroa_bx_region_op_p(Opstr)
+            end,
+            F64P = case (not (D0 =:= nil orelse D0 =:= [])) of
+                true ->
+                    xa_air_sroa_bx_def_f64_p(Ins, Opstr, Args, Dk);
+                false -> nil
+            end,
+            xa_air_sroa_bx_scan_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                Dk,
+                case (D0 =:= nil orelse D0 =:= []) of
+                    true -> [al_nth(0, St), al_nth(1, St), al_nth(2, St), al_nth(3, St), Rg, al_nth(5, St)];
+                    false ->
+                        [
+                            case (al_truthy(One) andalso (Opstr =:= "h.f64.box")) of
+                                true -> al_put(al_nth(0, St), D0, A0);
+                                false -> al_nth(0, St)
+                            end,
+                            case (al_truthy(One) andalso (Opstr =:= "h.f64.unbox")) of
+                                true -> al_put(al_nth(1, St), D0, A0);
+                                false -> al_nth(1, St)
+                            end,
+                            case ((Opstr =:= "h.refine") andalso (not (A0 =:= nil orelse A0 =:= []))) of
+                                true -> al_put(al_nth(2, St), D0, A0);
+                                false -> case ((Opstr =:= "h.check") andalso (not (A1 =:= nil orelse A1 =:= []))) of
+                                    true -> al_put(al_nth(2, St), D0, A1);
+                                    false -> al_nth(2, St)
+                                end
+                            end,
+                            case al_truthy(F64P) of
+                                true -> al_put(al_nth(3, St), D0, true);
+                                false -> al_nth(3, St)
+                            end,
+                            Rg,
+                            case al_truthy(xa_air_sroa_bx_raw_def_p(Opstr, Args, F64P)) of
+                                true -> al_put(al_nth(5, St), D0, true);
+                                false -> al_nth(5, St)
+                            end
+                        ]
+                end
+            )
+    end.
+
+%% Scan over all blocks (a handler block counts as a region). Returns `(bx ub al fs region bps ra)`, `bps` mapping each
+%% block name to its parameter list.
+xa_air_sroa_bx_scan(Blocks, B, Nb, Dk, St, Bps) ->
+    case (B >= Nb) of
+        true -> [al_nth(0, St), al_nth(1, St), al_nth(2, St), al_nth(3, St), al_nth(4, St), Bps, al_nth(5, St)];
+        false ->
+            Blk = al_at(Blocks, B),
+            Ps = xa_air_blk_params(Blk),
+            Insts = xa_air_blk_insts(Blk),
+            St1 = [
+                al_nth(0, St),
+                al_nth(1, St),
+                al_nth(2, St),
+                xa_air_sroa_bx_param_f64s(Ps, al_nth(3, St)),
+                case al_nth(4, St) of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        xa_air_v_has_attr_p(xa_air_blk_attrs(Blk), "handler")
+                end,
+                case (B =:= 0) of
+                    true -> al_nth(5, St);
+                    false -> xa_air_sroa_bx_param_names(Ps, al_nth(5, St))
+                end
+            ],
+            xa_air_sroa_bx_scan(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                Dk,
+                xa_air_sroa_bx_scan_insts(Insts, 0, al_len(Insts), Dk, St1),
+                al_put(Bps, xa_air_blk_name(Blk), Ps)
+            )
+    end.
+
+%% Marks every variable of `ops` (block-reference arguments included) in the set `bad`.
+xa_air_sroa_bx_bad_ops(Ops, Bad) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> Bad;
+        false ->
+            Op = al_car(Ops),
+            Tag = case (is_list(Op) andalso Op =/= []) of
+                true -> al_car(Op);
+                false -> nil
+            end,
+            case (Tag =:= var) of
+                true -> xa_air_sroa_bx_bad_ops(al_cdr(Ops), al_put(Bad, al_nth(1, Op), true));
+                false -> case (Tag =:= 'blk-ref') of
+                    true -> xa_air_sroa_bx_bad_ops(xa_append_fast(al_nth(2, Op), al_cdr(Ops)), Bad);
+                    false -> case (Tag =:= 'sw-arm') of
+                        true -> xa_air_sroa_bx_bad_ops(al_cons(al_nth(2, Op), al_cdr(Ops)), Bad);
+                        false -> xa_air_sroa_bx_bad_ops(al_cdr(Ops), Bad)
+                    end
+                end
+            end
+    end.
+
+%% Adds `n` to the dependents of `m` in `deps` (`n` stays value-only only while `m` does).
+xa_air_sroa_bx_dep(Deps, M, N) ->
+    al_put(Deps, M, al_cons(N, maps:get(M, Deps, nil))).
+
+%% True when `facts` pin the identity of their value (`unique` or `young`): the verifier requires every edge into such a
+%% parameter to pass a matching value, so neither the value nor what flows into it may be replaced.
+xa_air_sroa_bx_pinned_p(Facts) ->
+    case xa_air_v_has_fact_p(Facts, "unique") of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_air_v_has_fact_p(Facts, "young")
+    end.
+
+%% Marks the parameters of `ps` with pinned facts in the set `bad`.
+xa_air_sroa_bx_pinned_params(Ps, Bad) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> Bad;
+        false -> case (al_pairp(al_cdr(al_car(Ps))) andalso
+            al_pairp(al_cdr(al_cdr(al_car(Ps)))) andalso
+            al_truthy(xa_air_sroa_bx_pinned_p(al_nth(2, al_car(Ps))))) of
+            true -> xa_air_sroa_bx_pinned_params(al_cdr(Ps), al_put(Bad, al_nth(0, al_car(Ps)), true));
+            false -> xa_air_sroa_bx_pinned_params(al_cdr(Ps), Bad)
+        end
+    end.
+
+%% Use scan over one block's instructions. `st` is `(bad . deps)`: `bad` holds the names some use may observe by
+%% identity (and results with pinned facts), `deps` maps a name to the names that depend on it (alias sources on their
+%% results).
+xa_air_sroa_bx_use_insts(Insts, I, N, St) ->
+    case (I >= N) of
+        true -> St;
+        false ->
+            Ins = al_at(Insts, I),
+            Opstr = al_str(xa_air_inst_op(Ins)),
+            Args = xa_air_inst_args(Ins),
+            Cls = xa_air_sroa_bx_use_class(Opstr, Args),
+            D0 = xa_air_sroa_dst1(Ins),
+            W = case (not (Cls =:= alias)) of
+                true -> nil;
+                false -> case (Opstr =:= "h.refine") of
+                    true -> xa_air_sroa_vname(al_car(Args));
+                    false -> xa_air_sroa_vname(al_nth(1, Args))
+                end
+            end,
+            St1 = case ((Cls =:= value) orelse (Cls =:= load)) of
+                true -> St;
+                false -> case (Cls =:= lane) of
+                    true -> al_cons(xa_air_sroa_bx_bad_ops([al_nth(1, Args), al_nth(2, Args)], al_car(St)), al_cdr(St));
+                    false -> case ((Cls =:= alias) andalso
+                        (not (D0 =:= nil orelse D0 =:= [])) andalso
+                        (not (W =:= nil orelse W =:= []))) of
+                        true -> al_cons(al_car(St), xa_air_sroa_bx_dep(al_cdr(St), D0, W));
+                        false -> al_cons(xa_air_sroa_bx_bad_ops(Args, al_car(St)), al_cdr(St))
+                    end
+                end
+            end,
+            xa_air_sroa_bx_use_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                case ((not (D0 =:= nil orelse D0 =:= [])) andalso
+                    al_truthy(xa_air_sroa_bx_pinned_p(xa_air_inst_facts(Ins)))) of
+                    true -> al_cons(al_put(al_car(St1), D0, true), al_cdr(St1));
+                    false -> St1
+                end
+            )
+    end.
+
+%% One edge's arguments against its target's parameters `ps`: a variable argument depends on its parameter, and one
+%% without a parameter is marked in `bad`.
+xa_air_sroa_bx_use_edge(Args, Ps, St) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> St;
+        false ->
+            An = xa_air_sroa_vname(al_car(Args)),
+            Rest = case (is_list(Ps) andalso Ps =/= []) of
+                true -> al_cdr(Ps);
+                false -> nil
+            end,
+            case (An =:= nil orelse An =:= []) of
+                true -> xa_air_sroa_bx_use_edge(al_cdr(Args), Rest, St);
+                false -> case (not (is_list(Ps) andalso Ps =/= [])) of
+                    true -> xa_air_sroa_bx_use_edge(al_cdr(Args), nil, al_cons(al_put(al_car(St), An, true), al_cdr(St)));
+                    false -> xa_air_sroa_bx_use_edge(
+                        al_cdr(Args),
+                        Rest,
+                        al_cons(al_car(St), xa_air_sroa_bx_dep(al_cdr(St), al_nth(0, al_car(Ps)), An))
+                    )
+                end
+            end
+    end.
+
+%% Use scan over a terminator's operands: edge arguments depend on the target parameters (`bps`), every other variable
+%% operand (a `ret` or tail-call value, a branch condition) is marked in `bad`.
+xa_air_sroa_bx_use_term(Ops, Bps, St) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> St;
+        false ->
+            Op = al_car(Ops),
+            Tag = case (is_list(Op) andalso Op =/= []) of
+                true -> al_car(Op);
+                false -> nil
+            end,
+            case (Tag =:= var) of
+                true -> xa_air_sroa_bx_use_term(
+                    al_cdr(Ops),
+                    Bps,
+                    al_cons(al_put(al_car(St), al_nth(1, Op), true), al_cdr(St))
+                );
+                false -> case (Tag =:= 'blk-ref') of
+                    true -> xa_air_sroa_bx_use_term(
+                        al_cdr(Ops),
+                        Bps,
+                        xa_air_sroa_bx_use_edge(al_nth(2, Op), maps:get(al_nth(1, Op), Bps, nil), St)
+                    );
+                    false -> case (Tag =:= 'sw-arm') of
+                        true -> xa_air_sroa_bx_use_term(al_cons(al_nth(2, Op), al_cdr(Ops)), Bps, St);
+                        false -> xa_air_sroa_bx_use_term(al_cdr(Ops), Bps, St)
+                    end
+                end
+            end
+    end.
+
+%% Use scan over all blocks (parameters with pinned facts are bad). Returns `(bad . deps)`.
+xa_air_sroa_bx_uses(Blocks, B, Nb, Bps, St) ->
+    case (B >= Nb) of
+        true -> St;
+        false ->
+            Blk = al_at(Blocks, B),
+            Insts = xa_air_blk_insts(Blk),
+            St0 = al_cons(xa_air_sroa_bx_pinned_params(xa_air_blk_params(Blk), al_car(St)), al_cdr(St)),
+            St1 = xa_air_sroa_bx_use_insts(Insts, 0, al_len(Insts), St0),
+            Term = xa_air_blk_term(Blk),
+            xa_air_sroa_bx_uses(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                Bps,
+                case (Term =:= nil orelse Term =:= []) of
+                    true -> St1;
+                    false -> xa_air_sroa_bx_use_term(xa_air_term_args(Term), Bps, St1)
+                end
+            )
+    end.
+
+%% Closes `bad` under the dependencies: every dependent of a bad name is bad. `work` queues bad names whose dependents
+%% are still to visit and `ns` holds the dependents of the name being visited. Linear in the dependency edges.
+xa_air_sroa_bx_close(Work, Ns, Bad, Deps) ->
+    case (is_list(Ns) andalso Ns =/= []) of
+        true -> case maps:is_key(al_car(Ns), Bad) of
+            true -> xa_air_sroa_bx_close(Work, al_cdr(Ns), Bad, Deps);
+            false -> xa_air_sroa_bx_close(al_cons(al_car(Ns), Work), al_cdr(Ns), al_put(Bad, al_car(Ns), true), Deps)
+        end;
+        false -> case (Work =:= nil orelse Work =:= []) of
+            true -> Bad;
+            false -> xa_air_sroa_bx_close(al_cdr(Work), maps:get(al_car(Work), Deps, nil), Bad, Deps)
+        end
+    end.
+
+%% The names among `ks` that `bad` holds (the seeds of the closure).
+xa_air_sroa_bx_seeds(Ks, Bad, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false -> case maps:is_key(al_car(Ks), Bad) of
+            true -> xa_air_sroa_bx_seeds(al_cdr(Ks), Bad, al_cons(al_car(Ks), Acc));
+            false -> xa_air_sroa_bx_seeds(al_cdr(Ks), Bad, Acc)
+        end
+    end.
+
+%% Source of `w` through `h.check` / `h.refine` aliases (bounded walk).
+% -spec xa_air_sroa_bx_root(any(), any(), integer()) -> any().
+xa_air_sroa_bx_root(W, Al, Fuel) ->
+    S = maps:get(W, Al, nil),
+    case ((S =:= nil orelse S =:= []) orelse (Fuel =< 0)) of
+        true -> W;
+        false -> xa_air_sroa_bx_root(S, Al, al_wrap((Fuel - 1)))
+    end.
+
+%% True when `w` (or the source it aliases) is a proven `f64`.
+xa_air_sroa_bx_proven_p(W, Ctx) ->
+    ((not (W =:= nil orelse W =:= [])) andalso
+        (maps:is_key(W, al_nth(3, Ctx)) orelse
+            maps:is_key(xa_air_sroa_bx_root(W, al_nth(2, Ctx), 16), al_nth(3, Ctx)))).
+
+%% True when the source of `w` is raw-available (`ra`, ctx index 6): reading it in any block costs no reload.
+xa_air_sroa_bx_raw_p(W, Ctx) ->
+    ((not (W =:= nil orelse W =:= [])) andalso
+        maps:is_key(xa_air_sroa_bx_root(W, al_nth(2, Ctx), 16), al_nth(6, Ctx))).
+
+%% Forwarding target of an unbox of `b`: `(raw . x)` when `b` resolves through aliases to a box of a raw value `x` that is
+%% not itself an unbox result, `(op . w)` when that chain of boxes of unboxes ends at a value `w` the unbox can read
+%% instead, or nil when `b` is no box. `hit` says a box was already passed.
+% -spec xa_air_sroa_bx_chase(any(), any(), any(), integer()) -> any().
+xa_air_sroa_bx_chase(B, Ctx, Hit, Fuel) ->
+    X = maps:get(xa_air_sroa_bx_root(B, al_nth(2, Ctx), 16), al_nth(0, Ctx), nil),
+    case (X =:= nil orelse X =:= []) of
+        true -> case al_truthy(Hit) of
+            true -> al_cons(op, B);
+            false -> nil
+        end;
+        false -> case ((Fuel =< 0) orelse (not maps:is_key(X, al_nth(1, Ctx)))) of
+            true -> al_cons(raw, X);
+            false -> xa_air_sroa_bx_chase(maps:get(X, al_nth(1, Ctx), nil), Ctx, true, al_wrap((Fuel - 1)))
+        end
+    end.
+
+%% Plans the unboxes `us`: one whose box chain ends at a raw value is replaced by that value (`subst`), one whose chain
+%% ends at a raw-available boxed value reads that value instead (`uop`, unbox -> new operand name). Returns
+%% `(subst . uop)`.
+xa_air_sroa_bx_plan_ub(Us, Ctx, Subst, Uop) ->
+    case (Us =:= nil orelse Us =:= []) of
+        true -> al_cons(Subst, Uop);
+        false ->
+            F = xa_air_sroa_bx_chase(maps:get(al_car(Us), al_nth(1, Ctx), nil), Ctx, nil, 16),
+            xa_air_sroa_bx_plan_ub(
+                al_cdr(Us),
+                Ctx,
+                case ((is_list(F) andalso F =/= []) andalso (al_car(F) =:= raw)) of
+                    true -> al_put(Subst, al_car(Us), [var, al_cdr(F)]);
+                    false -> Subst
+                end,
+                case ((is_list(F) andalso F =/= []) andalso
+                    (al_car(F) =:= op) andalso
+                    al_truthy(xa_air_sroa_bx_raw_p(al_cdr(F), Ctx))) of
+                    true -> al_put(Uop, al_car(Us), al_cdr(F));
+                    false -> Uop
+                end
+            )
+    end.
+
+%% Replaces each value-only box of `bs` that re-boxes the unbox of a proven, raw-available `f64` value by that value.
+xa_air_sroa_bx_plan_bx(Bs, Ctx, Bad, Subst) ->
+    case (Bs =:= nil orelse Bs =:= []) of
+        true -> Subst;
+        false ->
+            W = maps:get(maps:get(al_car(Bs), al_nth(0, Ctx), nil), al_nth(1, Ctx), nil),
+            xa_air_sroa_bx_plan_bx(
+                al_cdr(Bs),
+                Ctx,
+                Bad,
+                case ((not (W =:= nil orelse W =:= [])) andalso
+                    (not maps:is_key(al_car(Bs), Bad)) andalso
+                    al_truthy(xa_air_sroa_bx_proven_p(W, Ctx)) andalso
+                    al_truthy(xa_air_sroa_bx_raw_p(W, Ctx))) of
+                    true -> al_put(Subst, al_car(Bs), [var, W]);
+                    false -> Subst
+                end
+            )
+    end.
+
+%% Maps every name of `path` to the operand `op` in `out`.
+xa_air_sroa_bx_flat_put(Path, Op, Out) ->
+    case (Path =:= nil orelse Path =:= []) of
+        true -> Out;
+        false -> xa_air_sroa_bx_flat_put(al_cdr(Path), Op, al_put(Out, al_car(Path), Op))
+    end.
+
+%% Follows the substitution chain from name `k` (`path` holds the names walked) to its first operand that is not
+%% substituted, or to a name `out` already resolved, and maps the whole path there (`fuel` bounds the walk).
+% -spec xa_air_sroa_bx_flat_one(any(), any(), any(), any(), integer()) -> any().
+xa_air_sroa_bx_flat_one(K, Subst, Out, Path, Fuel) ->
+    Op = maps:get(K, Subst, nil),
+    Nm = xa_air_sroa_vname(Op),
+    case maps:is_key(K, Out) of
+        true -> xa_air_sroa_bx_flat_put(Path, maps:get(K, Out, nil), Out);
+        false -> case ((Nm =:= nil orelse Nm =:= []) orelse (not maps:is_key(Nm, Subst)) orelse (Fuel =< 0)) of
+            true -> xa_air_sroa_bx_flat_put(al_cons(K, Path), Op, Out);
+            false -> xa_air_sroa_bx_flat_one(Nm, Subst, Out, al_cons(K, Path), al_wrap((Fuel - 1)))
+        end
+    end.
+
+%% `subst` with every chain resolved to its final operand (SSA keeps the chains acyclic), so each rewrite and use count
+%% reads one step however long a chain of re-boxes is. Linear in the substituted names.
+xa_air_sroa_bx_flatten(Ks, Subst, Out) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Out;
+        false ->
+            xa_air_sroa_bx_flatten(
+                al_cdr(Ks),
+                Subst,
+                xa_air_sroa_bx_flat_one(al_car(Ks), Subst, Out, nil, al_len(Subst))
+            )
+    end.
+
+%% Collects base variable names of `f64` payload loads (`l.load (type f64) base (i 3)`) in `insts` from `i`.
+xa_air_sroa_bx_loads_insts(Insts, I, N, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            Ins = al_at(Insts, I),
+            Args = xa_air_inst_args(Ins),
+            Bn = case (xa_air_sroa_bx_use_class(al_str(xa_air_inst_op(Ins)), Args) =:= load) of
+                true -> xa_air_sroa_vname(al_nth(1, Args));
+                false -> nil
+            end,
+            xa_air_sroa_bx_loads_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                case (Bn =:= nil orelse Bn =:= []) of
+                    true -> Acc;
+                    false -> al_cons(Bn, Acc)
+                end
+            )
+    end.
+
+%% Collects base variable names of all `f64` payload loads across `blocks` from `b` to `nb`.
+xa_air_sroa_bx_loads(Blocks, B, Nb, Acc) ->
+    case (B >= Nb) of
+        true -> Acc;
+        false ->
+            Insts = xa_air_blk_insts(al_at(Blocks, B)),
+            xa_air_sroa_bx_loads(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                xa_air_sroa_bx_loads_insts(Insts, 0, al_len(Insts), Acc)
+            )
+    end.
+
+%% True when verifier kind/tag facts `(kf, tf)` permit an 8-byte `f64` payload load at tagged offset 3 on a `val` base,
+%% matching `xa-air-v-offset-window` and `xa-air-v-check-const-offset`.
+xa_air_sroa_bx_win_ok_p(Kf, Tf) ->
+    case (Kf =:= nil orelse Kf =:= []) of
+        true -> true;
+        false ->
+            Ki = xa_air_kind_info(al_cdr(Kf)),
+            case (Ki =:= nil orelse Ki =:= []) of
+                true -> true;
+                false ->
+                    Tg = case (Tf =:= nil orelse Tf =:= []) of
+                        true -> nil;
+                        false -> al_cdr(Tf)
+                    end,
+                    (((not is_number(Tg)) orelse (Tg == al_nth(1, Ki))) andalso
+                        (al_nth(2, Ki) =< 3) andalso
+                        ((not al_null(al_nth(4, Ki))) orelse (11 =< al_wrap((al_nth(3, Ki) + 8)))))
+            end
+    end.
+
+%% Walks `cur`'s `h.refine` chain under flattened substitution `subst` (up to 64 steps, cycle-guarded), matching
+%% `xa-air-v-chain-get-fact-loop` for both `"kind"` (`kf`) and `"tag"` (`tf`), and recording every substituted box name
+%% crossed in `crossed` (deepest first). Returns `(kf tf crossed)`.
+xa_air_sroa_bx_walk(Cur, Vt, Blocks, Subst, Kf, Tf, Crossed, Vis, Steps) ->
+    case ((Cur =:= nil orelse Cur =:= []) orelse (Steps >= 64) orelse al_truthy(xa_sb_has_p(Cur, Vis))) of
+        true -> [Kf, Tf, Crossed];
+        false ->
+            Vf = xa_air_v_val_facts(Cur, Vt),
+            Kf1 = case (Kf =:= nil orelse Kf =:= []) of
+                true -> xa_air_v_get_fact(Vf, "kind");
+                false -> Kf
+            end,
+            Tf1 = case (Tf =:= nil orelse Tf =:= []) of
+                true -> xa_air_v_get_fact(Vf, "tag");
+                false -> Tf
+            end,
+            case ((not (Kf1 =:= nil orelse Kf1 =:= [])) andalso (not (Tf1 =:= nil orelse Tf1 =:= []))) of
+                true -> [Kf1, Tf1, Crossed];
+                false ->
+                    Ri = xa_air_v_refine_info(Cur, Vt, Blocks),
+                    case (Ri =:= nil orelse Ri =:= []) of
+                        true ->
+                            Ve = case (Kf1 =:= nil orelse Kf1 =:= []) of
+                                true -> xa_air_v_val_entry(Cur, Vt);
+                                false -> nil
+                            end,
+                            [
+                                case ((not (Ve =:= nil orelse Ve =:= [])) andalso (al_str(al_nth(5, Ve)) =:= "h.f64.box")) of
+                                    true -> al_cons(true, "f64");
+                                    false -> Kf1
+                                end,
+                                Tf1,
+                                Crossed
+                            ];
+                        false ->
+                            Rf = al_cdr(Ri),
+                            Rfs = case (Rf =:= nil orelse Rf =:= []) of
+                                true -> nil;
+                                false -> [Rf]
+                            end,
+                            Kf2 = case ((Kf1 =:= nil orelse Kf1 =:= []) andalso (not (Rfs =:= nil orelse Rfs =:= []))) of
+                                true -> xa_air_v_get_fact(Rfs, "kind");
+                                false -> Kf1
+                            end,
+                            Tf2 = case ((Tf1 =:= nil orelse Tf1 =:= []) andalso (not (Rfs =:= nil orelse Rfs =:= []))) of
+                                true -> xa_air_v_get_fact(Rfs, "tag");
+                                false -> Tf1
+                            end,
+                            case ((not (Kf2 =:= nil orelse Kf2 =:= [])) andalso (not (Tf2 =:= nil orelse Tf2 =:= []))) of
+                                true -> [Kf2, Tf2, Crossed];
+                                false ->
+                                    P = al_car(Ri),
+                                    Hit = ((not (P =:= nil orelse P =:= [])) andalso maps:is_key(P, Subst)),
+                                    Nxt = case al_truthy(Hit) of
+                                        true -> xa_air_sroa_vname(maps:get(P, Subst, nil));
+                                        false -> P
+                                    end,
+                                    Cr1 = case al_truthy(Hit) of
+                                        true -> al_cons(P, Crossed);
+                                        false -> Crossed
+                                    end,
+                                    xa_air_sroa_bx_walk(
+                                        Nxt,
+                                        Vt,
+                                        Blocks,
+                                        Subst,
+                                        Kf2,
+                                        Tf2,
+                                        Cr1,
+                                        xa_sb_put(Cur, true, Vis),
+                                        al_wrap((Steps + 1))
+                                    )
+                            end
+                    end
+            end
+    end.
+
+%% Checks every payload load base in `lds` under flattened `subst`; drops the deepest crossed box from `subst0` for each
+%% load whose rewritten offset window fails. Returns `(subst0 . changed-p)`.
+xa_air_sroa_bx_check_loads(Lds, Vt, Blocks, Subst, Subst0, Chg) ->
+    case (Lds =:= nil orelse Lds =:= []) of
+        true -> al_cons(Subst0, Chg);
+        false ->
+            Bn = al_car(Lds),
+            Hit = maps:is_key(Bn, Subst),
+            Cur = case al_truthy(Hit) of
+                true -> xa_air_sroa_vname(maps:get(Bn, Subst, nil));
+                false -> Bn
+            end,
+            Cr0 = case al_truthy(Hit) of
+                true -> [Bn];
+                false -> nil
+            end,
+            Res = xa_air_sroa_bx_walk(Cur, Vt, Blocks, Subst, nil, nil, Cr0, #{}, 0),
+            Cr = al_nth(2, Res),
+            case ((is_list(Cr) andalso Cr =/= []) andalso
+                (not al_truthy(xa_air_sroa_bx_win_ok_p(al_nth(0, Res), al_nth(1, Res))))) of
+                true -> xa_air_sroa_bx_check_loads(al_cdr(Lds), Vt, Blocks, Subst, maps:remove(al_car(Cr), Subst0), true);
+                false -> xa_air_sroa_bx_check_loads(al_cdr(Lds), Vt, Blocks, Subst, Subst0, Chg)
+            end
+    end.
+
+%% Iteratively flattens `subst0` and drops any box forwarding whose rewritten payload-load offset window breaks
+%% `xa-air-v-check-const-offset`, until every payload load verifies or no offending box substitution remains.
+xa_air_sroa_bx_prune_loop(Lds, Vt, Blocks, Subst0) ->
+    Subst = xa_air_sroa_bx_flatten(maps:keys(Subst0), Subst0, #{}),
+    Chk = xa_air_sroa_bx_check_loads(Lds, Vt, Blocks, Subst, Subst0, nil),
+    case al_truthy(al_cdr(Chk)) of
+        true -> xa_air_sroa_bx_prune_loop(Lds, Vt, Blocks, al_car(Chk));
+        false -> Subst
+    end.
+
+%% Flattens `subst0` and prunes box forwardings that would violate a payload load's verifier offset window (including
+%% through `h.refine` chains). Functions without `f64` payload loads skip the walk and return the flattened plan directly.
+xa_air_sroa_bx_prune_loads(Blocks, Nb, Vt, Subst0) ->
+    case ((al_len(Subst0) =:= 0) orelse (not is_map(Vt))) of
+        true -> xa_air_sroa_bx_flatten(maps:keys(Subst0), Subst0, #{});
+        false ->
+            Lds = xa_air_sroa_bx_loads(Blocks, 0, Nb, nil),
+            case (Lds =:= nil orelse Lds =:= []) of
+                true -> xa_air_sroa_bx_flatten(maps:keys(Subst0), Subst0, #{});
+                false -> xa_air_sroa_bx_prune_loop(Lds, Vt, Blocks, Subst0)
+            end
+    end.
+
+%% Remaining use count of `nm` in `cnt` (0 when absent).
+xa_air_sroa_bx_nuse(Nm, Cnt) ->
+    C = maps:get(Nm, Cnt, nil),
+    case (C =:= nil orelse C =:= []) of
+        true -> 0;
+        false -> C
+    end.
+
+%% Adds one use to `cnt` for the substituted name of each variable of `ops` (block-reference arguments included).
+xa_air_sroa_bx_count_ops(Ops, Subst, Cnt) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> Cnt;
+        false ->
+            Op = al_car(Ops),
+            Tag = case (is_list(Op) andalso Op =/= []) of
+                true -> al_car(Op);
+                false -> nil
+            end,
+            case (Tag =:= var) of
+                true -> Nm = xa_air_sroa_vname(xa_air_sroa_resolve(Op, Subst, 64)),
+                xa_air_sroa_bx_count_ops(
+                    al_cdr(Ops),
+                    Subst,
+                    case (Nm =:= nil orelse Nm =:= []) of
+                        true -> Cnt;
+                        false -> al_put(Cnt, Nm, al_wrap((xa_air_sroa_bx_nuse(Nm, Cnt) + 1)))
+                    end
+                );
+                false -> case (Tag =:= 'blk-ref') of
+                    true -> xa_air_sroa_bx_count_ops(xa_append_fast(al_nth(2, Op), al_cdr(Ops)), Subst, Cnt);
+                    false -> case (Tag =:= 'sw-arm') of
+                        true -> xa_air_sroa_bx_count_ops(al_cons(al_nth(2, Op), al_cdr(Ops)), Subst, Cnt);
+                        false -> xa_air_sroa_bx_count_ops(al_cdr(Ops), Subst, Cnt)
+                    end
+                end
+            end
+    end.
+
+%% Operands an instruction reads after the rewrite (before substitution): a re-targeted unbox (`uop`, ctx index 5)
+%% reads its new operand.
+xa_air_sroa_bx_inst_args(Ins, D0, Ctx) ->
+    W = case (D0 =:= nil orelse D0 =:= []) of
+        true -> nil;
+        false -> maps:get(D0, al_nth(5, Ctx), nil)
+    end,
+    case (W =:= nil orelse W =:= []) of
+        true -> xa_air_inst_args(Ins);
+        false -> [[var, W]]
+    end.
+
+%% Use counts after substitution over one block's surviving instructions (`dd` holds the deleted results).
+xa_air_sroa_bx_count_insts(Insts, I, N, Ctx, Subst, Dd, Cnt) ->
+    case (I >= N) of
+        true -> Cnt;
+        false ->
+            Ins = al_at(Insts, I),
+            D0 = xa_air_sroa_dst1(Ins),
+            xa_air_sroa_bx_count_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                Ctx,
+                Subst,
+                Dd,
+                case ((not (D0 =:= nil orelse D0 =:= [])) andalso maps:is_key(D0, Dd)) of
+                    true -> Cnt;
+                    false -> xa_air_sroa_bx_count_ops(xa_air_sroa_bx_inst_args(Ins, D0, Ctx), Subst, Cnt)
+                end
+            )
+    end.
+
+%% Use counts after substitution over all blocks, terminators included.
+xa_air_sroa_bx_count(Blocks, B, Nb, Ctx, Subst, Dd, Cnt) ->
+    case (B >= Nb) of
+        true -> Cnt;
+        false ->
+            Blk = al_at(Blocks, B),
+            Insts = xa_air_blk_insts(Blk),
+            C1 = xa_air_sroa_bx_count_insts(Insts, 0, al_len(Insts), Ctx, Subst, Dd, Cnt),
+            Term = xa_air_blk_term(Blk),
+            xa_air_sroa_bx_count(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                Ctx,
+                Subst,
+                Dd,
+                case (Term =:= nil orelse Term =:= []) of
+                    true -> C1;
+                    false -> xa_air_sroa_bx_count_ops(xa_air_term_args(Term), Subst, C1)
+                end
+            )
+    end.
+
+%% Substituted operand name of a box or unbox `nm` after the rewrite.
+xa_air_sroa_bx_src(Nm, Ctx, Subst) ->
+    S = case maps:is_key(Nm, al_nth(0, Ctx)) of
+        true -> maps:get(Nm, al_nth(0, Ctx), nil);
+        false -> case maps:is_key(Nm, al_nth(5, Ctx)) of
+            true -> maps:get(Nm, al_nth(5, Ctx), nil);
+            false -> maps:get(Nm, al_nth(1, Ctx), nil)
+        end
+    end,
+    case (S =:= nil orelse S =:= []) of
+        true -> nil;
+        false -> xa_air_sroa_vname(xa_air_sroa_resolve([var, S], Subst, 64))
+    end.
+
+%% True when `nm` is a box, or an unbox of a proven `f64` value (it cannot trap), that is not yet deleted.
+xa_air_sroa_bx_deletable_p(Nm, Ctx, Subst, Dd) ->
+    case (not (Nm =:= nil orelse Nm =:= [])) of
+        true ->
+            case (not maps:is_key(Nm, Dd)) of
+                true ->
+                    case maps:is_key(Nm, al_nth(0, Ctx)) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            case maps:is_key(Nm, al_nth(1, Ctx)) of
+                                true ->
+                                    xa_air_sroa_bx_proven_p(xa_air_sroa_bx_src(Nm, Ctx, Subst), Ctx);
+                                false -> nil
+                            end
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% The names among `ks` that are deletable and have no uses left in `cnt`.
+xa_air_sroa_bx_dead_seeds(Ks, Ctx, Subst, Dd, Cnt, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false -> case ((xa_air_sroa_bx_nuse(al_car(Ks), Cnt) =:= 0) andalso
+            al_truthy(xa_air_sroa_bx_deletable_p(al_car(Ks), Ctx, Subst, Dd))) of
+            true -> xa_air_sroa_bx_dead_seeds(al_cdr(Ks), Ctx, Subst, Dd, Cnt, al_cons(al_car(Ks), Acc));
+            false -> xa_air_sroa_bx_dead_seeds(al_cdr(Ks), Ctx, Subst, Dd, Cnt, Acc)
+        end
+    end.
+
+%% Deletes the dead boxes and unboxes queued in `work`, releasing one use of each operand and queueing an operand that
+%% is left deletable and unused. Returns the deleted set.
+xa_air_sroa_bx_dead(Work, Ctx, Subst, Dd, Cnt) ->
+    case (Work =:= nil orelse Work =:= []) of
+        true -> Dd;
+        false -> case maps:is_key(al_car(Work), Dd) of
+            true -> xa_air_sroa_bx_dead(al_cdr(Work), Ctx, Subst, Dd, Cnt);
+            false -> Nm = al_car(Work),
+            Dd1 = al_put(Dd, Nm, true),
+            S = xa_air_sroa_bx_src(Nm, Ctx, Subst),
+            C1 = case (S =:= nil orelse S =:= []) of
+                true -> 0;
+                false -> al_wrap((xa_air_sroa_bx_nuse(S, Cnt) - 1))
+            end,
+            xa_air_sroa_bx_dead(
+                case ((C1 =:= 0) andalso
+                    (not (S =:= nil orelse S =:= [])) andalso
+                    al_truthy(xa_air_sroa_bx_deletable_p(S, Ctx, Subst, Dd1))) of
+                    true -> al_cons(S, al_cdr(Work));
+                    false -> al_cdr(Work)
+                end,
+                Ctx,
+                Subst,
+                Dd1,
+                case (S =:= nil orelse S =:= []) of
+                    true -> Cnt;
+                    false ->
+                        al_put(Cnt, S, case (C1 < 0) of
+                    true -> 0;
+                    false -> C1
+                end)
+                end
+            )
+        end
+    end.
+
+%% The deleted set: every substituted name, then the boxes and unboxes left without uses.
+xa_air_sroa_bx_dels(Blocks, Nb, Ctx, Subst) ->
+    Del0 = xa_air_sroa_bx_flat_put(maps:keys(Subst), true, #{}),
+    Cnt = xa_air_sroa_bx_count(Blocks, 0, Nb, Ctx, Subst, Del0, #{}),
+    Ks = xa_append_fast(maps:keys(al_nth(0, Ctx)), maps:keys(al_nth(1, Ctx))),
+    xa_air_sroa_bx_dead(
+        xa_air_sroa_bx_dead_seeds(Ks, Ctx, Subst, Del0, Cnt, nil),
+        Ctx,
+        Subst,
+        Del0,
+        Cnt
+    ).
+
+%% Rewrites one block's instructions: deleted results are dropped, every operand is substituted under the plan `tb`
+%% (`xa-air-sroa-subst-ops`), and a re-targeted unbox reads its new operand without the `k0` attribute of the old one.
+xa_air_sroa_bx_rw_insts(Insts, I, N, Ctx, Tb, Dd, Acc) ->
+    case (I >= N) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false ->
+            Ins = al_at(Insts, I),
+            D0 = xa_air_sroa_dst1(Ins),
+            Re = ((not (D0 =:= nil orelse D0 =:= [])) andalso maps:is_key(D0, al_nth(5, Ctx))),
+            xa_air_sroa_bx_rw_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                Ctx,
+                Tb,
+                Dd,
+                case ((not (D0 =:= nil orelse D0 =:= [])) andalso maps:is_key(D0, Dd)) of
+                    true -> Acc;
+                    false ->
+                        al_cons(xa_air_mk_inst(
+                    xa_air_inst_dsts(Ins),
+                    xa_air_inst_op(Ins),
+                    xa_air_sroa_subst_ops(xa_air_sroa_bx_inst_args(Ins, D0, Ctx), Tb, nil),
+                    xa_air_inst_facts(Ins),
+                    xa_air_inst_src(Ins),
+                    case al_truthy(Re) of
+                        true -> xa_air_opt_attrs_del(xa_air_inst_attrs(Ins), "k0");
+                        false -> xa_air_inst_attrs(Ins)
+                    end
+                ), Acc)
+                end
+            )
+    end.
+
+%% Rewrites every block under the plan `tb`.
+xa_air_sroa_bx_rw_blocks(Blocks, B, Nb, Ctx, Tb, Dd, Acc) ->
+    case (B >= Nb) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false ->
+            Blk = al_at(Blocks, B),
+            Insts = xa_air_blk_insts(Blk),
+            Term = xa_air_blk_term(Blk),
+            Nterm = case (Term =:= nil orelse Term =:= []) of
+                true -> Term;
+                false ->
+                    xa_air_mk_term(
+                        xa_air_term_op(Term),
+                        xa_air_sroa_subst_ops(xa_air_term_args(Term), Tb, nil),
+                        xa_air_term_src(Term),
+                        xa_air_term_attrs(Term)
+                    )
+            end,
+            xa_air_sroa_bx_rw_blocks(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                Ctx,
+                Tb,
+                Dd,
+                al_cons(xa_air_mk_blk(
+                    xa_air_blk_id(Blk),
+                    xa_air_blk_name(Blk),
+                    xa_air_blk_params(Blk),
+                    xa_air_sroa_bx_rw_insts(Insts, 0, al_len(Insts), Ctx, Tb, Dd, nil),
+                    Nterm,
+                    xa_air_blk_attrs(Blk)
+                ), Acc)
+            )
+    end.
+
+%% Plans and applies the forwarding to a function whose scan `sc` found boxes and no region; `ctx` is
+%% `(bx ub al fs bps uop ra)`, `fs` also holding each reachable join or loop parameter every reachable edge feeds a
+%% proven `f64` (xa-air-opt-edge-fed-params). Prunes any box forwarding whose rewritten `f64` payload load (including
+%% through `h.refine` chains) would break `xa-air-v-check-const-offset`. Returns `fn` itself when nothing changes.
+xa_air_sroa_bx_apply(Fn, Blocks, Nb, Sc) ->
+    Us = xa_air_sroa_bx_uses(Blocks, 0, Nb, al_nth(5, Sc), al_cons(#{}, #{})),
+    Bad = xa_air_sroa_bx_close(
+        xa_air_sroa_bx_seeds(maps:keys(al_cdr(Us)), al_car(Us), nil),
+        nil,
+        al_car(Us),
+        al_cdr(Us)
+    ),
+    Fs = xa_air_opt_edge_fed_params(Blocks, Nb, al_nth(5, Sc), al_nth(3, Sc)),
+    Ctx0 = [al_nth(0, Sc), al_nth(1, Sc), al_nth(2, Sc), Fs, al_nth(5, Sc), #{}, al_nth(6, Sc)],
+    Pu = xa_air_sroa_bx_plan_ub(maps:keys(al_nth(1, Sc)), Ctx0, #{}, #{}),
+    Ctx = [al_nth(0, Sc), al_nth(1, Sc), al_nth(2, Sc), Fs, al_nth(5, Sc), al_cdr(Pu), al_nth(6, Sc)],
+    Subst0 = xa_air_sroa_bx_plan_bx(maps:keys(al_nth(0, Sc)), Ctx, Bad, al_car(Pu)),
+    Subst = xa_air_sroa_bx_prune_loads(Blocks, Nb, xa_air_fn_valtbl(Fn), Subst0),
+    Dd = xa_air_sroa_bx_dels(Blocks, Nb, Ctx, Subst),
+    case ((al_len(Dd) =:= 0) andalso (al_len(al_cdr(Pu)) =:= 0)) of
+        true -> Fn;
+        false ->
+            xa_air_opt_rebuild_fn(
+                Fn,
+                xa_air_sroa_bx_rw_blocks(Blocks, 0, Nb, Ctx, [#{}, Subst, #{}, #{}, #{}, nil], Dd, nil)
+            )
+    end.
+
+%% True when an instruction of `insts` from `i` is an `h.f64.box`.
+xa_air_sroa_bx_has_box_insts(Insts, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false -> case (al_str(xa_air_inst_op(al_at(Insts, I))) =:= "h.f64.box") of
+            true -> true;
+            false -> xa_air_sroa_bx_has_box_insts(Insts, al_wrap((I + 1)), N)
+        end
+    end.
+
+%% True when a block of `blocks` from `b` holds an `h.f64.box` (the allocation-free gate in front of the scan).
+xa_air_sroa_bx_has_box_p(Blocks, B, Nb) ->
+    case (B >= Nb) of
+        true -> nil;
+        false -> case al_truthy(begin
+            Insts = xa_air_blk_insts(al_at(Blocks, B)),
+            xa_air_sroa_bx_has_box_insts(Insts, 0, al_len(Insts))
+        end) of
+            true -> true;
+            false -> xa_air_sroa_bx_has_box_p(Blocks, al_wrap((B + 1)), Nb)
+        end
+    end.
+
+%% f64 box forwarding over one function, with module data kinds `dk` (label -> kind, or nil). Returns `fn` itself when
+%% it has no box, has a catch or arena region or a handler block, or nothing changes.
+xa_air_sroa_bx_fn(Fn, Dk) ->
+    Blocks = xa_air_fn_blocks(Fn),
+    Nb = al_len(Blocks),
+    case (not al_truthy(xa_air_sroa_bx_has_box_p(Blocks, 0, Nb))) of
+        true -> Fn;
+        false ->
+            Sc = xa_air_sroa_bx_scan(Blocks, 0, Nb, Dk, [#{}, #{}, #{}, #{}, nil, #{}], #{}),
+            case ((al_len(al_nth(0, Sc)) =:= 0) orelse al_truthy(al_nth(4, Sc))) of
+                true -> Fn;
+                false -> xa_air_sroa_bx_apply(Fn, Blocks, Nb, Sc)
             end
     end.
 
