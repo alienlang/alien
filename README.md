@@ -29,7 +29,7 @@ For updates follow [@yarivs](http://x.com/yarivs).
   - **Highlights:** 53/7/0 (0 PyTorch wins) on A100-80GB Llama-3 inference; 140/144 (97.2%) on 192-vCPU Genoa CPU; 1.05x-3.70x on 4xA100 TP2/TP4.
 - **[6. Data Warehouse (AlienDW)](#6-data-warehouse-aliendw)** ([Guide](docs/ALIEN-DW-GUIDE.md))
   - **Replaces:** DuckDB, ClickHouse, Polars, DataFusion
-  - **Highlights:** AlienQL-only lakehouse beating DuckDB/ClickHouse/Polars/DataFusion across Core, ClickBench & TPC-H; 1B-row 8xA100 Q6 in 1.86 ms & 11.7x GPU OLAP->ML.
+  - **Highlights:** AlienQL-only lakehouse beating DuckDB/ClickHouse/Polars/DataFusion across Core, ClickBench & TPC-H; 10B-row 8xA100 Q6 in 1.86 ms & 11.7x GPU OLAP->ML.
 - **[7. Operating System (AlienOS)](#7-operating-system-alienos)** ([API](docs/ALIEN-OS-API.md) · [Boot](docs/ALIEN-OS-BOOT.md) · [Design](docs/ALIEN-OS-DESIGN.md))
   - **Replaces:** C microkernels, Go/Node IPC glue, POSIX ambient authority
   - **Highlights:** 5/5 `/dev/kvm` Ring-0 syscalls match/beat C `-O3`; CR3+PCID IPC 10.1x Linux; 1,000 domains in 1.18 ms (118x Linux); 865 us warm KVM boot.
@@ -689,7 +689,7 @@ It integrates natively with Arrow/Parquet/Iceberg v2, AlienDB HTAP, and zero-cop
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/dw-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/dw-4-light.svg"><img src="docs/assets/bench/dw-4-light.svg" alt="AlienDW Q5: String Filter and Group (ms)" width="390"></picture>
 </p>
 
-*Wave 1-7 CPU, disk-spill, Iceberg v2, GPU OLAP->ML, and 1B-row 8xA100 suites are checked in ([full results](docs/ALIEN-DW-GUIDE.md#multi-wave-scale-out-alienql-coreclickbenchtpc-h-streaming-disk-spill--zero-copy-gpu-olapml-benchmarks-waves-2-7)).*
+*Wave 1-8 CPU, disk-spill, Iceberg v2, GPU OLAP->ML, and 10B-row 8xA100 suites are checked in ([full results](docs/ALIEN-DW-GUIDE.md#multi-wave-scale-out-alienql-coreclickbenchtpc-h-direct-on-parquet-io_uring-streaming-spill--8x-a100-gpu-benchmarks-waves-2-8)).*
 
 **Deep links:** [AlienDW User Guide](docs/ALIEN-DW-GUIDE.md) · [Architecture](docs/ALIEN-DW-DESIGN.md#1-executive-summary--core-philosophy) · [`ALNDW1` Storage & MVCC](docs/ALIEN-DW-DESIGN.md#4-storage-format-alndw1--crash-safe-mvcc-catalog-alndwc1) ·
 [Staged Query Engine](docs/ALIEN-DW-DESIGN.md#5-query-compilation-execution-engine--verified-optimizer) · [Optimizer Proofs](bench/verify/dw/DwOptProofs.lean) · [1M-Row Benchmark Suite](bench/dw/bench_dw.aln)
