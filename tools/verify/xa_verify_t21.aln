@@ -1753,6 +1753,15 @@
 ;; True for a user binder spelled with the reserved `__xa_` prefix.
 (def xat21-reserved-p (b) -> bool (and (xat21-name-p b) (string-eq-at (xat21-lc b) 0 "__xa_")))
 
+;; True for a refinement binder, predicate `let` name or reduced lambda parameter the front end refuses: a reserved
+;; name, or `quote`, which the compiler cannot bind there (its own `let` of `(quote x)` reads as the quote form and
+;; fails with "Forbidden internal compiler op"), so both tools would otherwise verify a program that never builds.
+(def xat21-pred-binder-bad-p (b) -> bool (or (xat21-reserved-p b) (and (xat21-name-p b) (equal (xat21-lc b) "quote"))))
+
+;; Refusal text for xat21-pred-binder-bad-p.
+(def xat21-msg-pred-binder (b) -> str
+  (if (xat21-reserved-p b) (xat21-msg-reserved b) "Invalid binder quote: the compiler cannot bind the name of the quote form"))
+
 ;; Declared parameterized type names (lowercased) of a program, modules included.
 (def xat21-param-types (forms acc)
   (cond
@@ -1886,7 +1895,7 @@
                (t b))))
       (cond
         ((not (and (pairp b) (xat21-name-p nm) (pairp (cdr b)))) (cons nil (xat21-msg-r3 ctx 'let)))
-        ((xat21-reserved-p nm) (cons nil (xat21-msg-reserved nm)))
+        ((xat21-pred-binder-bad-p nm) (cons nil (xat21-msg-pred-binder nm)))
         ((and (not seq) (has seen (xat21-lc nm))) (cons nil (xat21-msg-dup "binding" nm "let" ctx)))
         ((and (pairp (car b)) (pairp (cdr (car b))) (xat21-refine-shape-p (cadr (car b)) (map)))
          (cons nil (xat21-msg-r1 (cadr (car b)) ctx)))
@@ -1928,7 +1937,7 @@
            (ty (if (and (pairp p) (fx= (xat21-plen p) 2)) (cadr p) nil)))
       (cond
         ((or (not (xat21-name-p nm)) (xat21-is nm "&rest")) (cons nil (xat21-msg-r2 ctx)))
-        ((xat21-reserved-p nm) (cons nil (xat21-msg-reserved nm)))
+        ((xat21-pred-binder-bad-p nm) (cons nil (xat21-msg-pred-binder nm)))
         ((has seen (xat21-lc nm)) (cons nil (xat21-msg-dup "parameter" nm "lambda" ctx)))
         ((not (pairp p))
          (xat21-beta-binds (cdr ps) (cdr args) (cons (list nm (car args)) bs) ts ctx pts (put seen (xat21-lc nm) t)))
@@ -2061,8 +2070,8 @@
 
 ;; Build `(x T q)` (or the nullable form), checking reserved binders and predicate scope.
 (def xat21-rf-checked (nm base preds binder nullable ptys bound rs (ctx str))
-  (if (xat21-reserved-p binder)
-    (cons nil (xat21-msg-reserved binder))
+  (if (xat21-pred-binder-bad-p binder)
+    (cons nil (xat21-msg-pred-binder binder))
     (xat21-let-ok ((c (xat21-rf-conj preds binder nm (if (pairp base) nil base) rs ctx)))
       (let ((free (xat21-pred-free (car c) bound)))
         (if (not (null free))
@@ -2080,8 +2089,8 @@
 (def xat21-rf-ret (rt ptys bound rs (ctx str))
   (cond
     ((xat21-refine-shape-p rt ptys)
-     (if (xat21-reserved-p (cadr rt))
-       (cons nil (xat21-msg-reserved (cadr rt)))
+     (if (xat21-pred-binder-bad-p (cadr rt))
+       (cons nil (xat21-msg-pred-binder (cadr rt)))
        (xat21-let-ok ((c (xat21-rf-conj (cddr rt) (cadr rt) 'result (car rt) rs ctx)))
          (let ((free (xat21-pred-free (car c) (put bound "result" t))))
            (if (not (null free)) (cons nil (xat21-msg-free ctx free)) (cons t (cons (list (car rt) (car c)) (cdr c))))))))
@@ -2204,7 +2213,7 @@
 (def xat21-rf-decl-ty (ty ptys rs (ctx str))
   (cond
     ((not (xat21-refine-shape-p ty ptys)) (cons t (cons ty rs)))
-    ((xat21-reserved-p (cadr ty)) (cons nil (xat21-msg-reserved (cadr ty))))
+    ((xat21-pred-binder-bad-p (cadr ty)) (cons nil (xat21-msg-pred-binder (cadr ty))))
     (t (xat21-let-ok ((r (xat21-rp-list (cddr ty) (map) rs ctx nil)))
          (cons t (cons (cons (car ty) (cons (cadr ty) (car r))) (cdr r)))))))
 
@@ -2514,4 +2523,18 @@
     (vec "t21_rf_free_cond"
          "(def f ((x (i64 p (cond (z (> p 0)) (t (> p 1)))))) -> i64 x)"
          "uses the free name 'z'")
+    ;; A refinement binder, predicate `let` name or reduced lambda parameter named `quote` makes the compiler's own
+    ;; binding read as a quote form, so the program never builds: refuse it rather than verify it.
+    (vec "t21_rf_quote_binder"
+         "(def f ((x (i64 quote (> quote 0)))) -> (i64 (> result 0)) x)"
+         "Invalid binder quote: the compiler cannot bind the name of the quote form")
+    (vec "t21_rf_quote_let"
+         "(def f ((x (i64 p (let ((QUOTE (> p 0))) quote)))) -> (i64 (> result 0)) x)"
+         "Invalid binder quote: the compiler cannot bind the name of the quote form")
+    (vec "t21_rf_quote_ret"
+         "(def f ((x i64)) -> (i64 quote (> quote 0)) (if (> x 0) x 1))"
+         "Invalid binder quote: the compiler cannot bind the name of the quote form")
+    (vec "t21_rf_quote_lambda"
+         "(def f ((x (i64 p (funcall (lambda (quote) (> quote 0)) p)))) -> (i64 (> result 0)) x)"
+         "Invalid binder quote: the compiler cannot bind the name of the quote form")
     ))
