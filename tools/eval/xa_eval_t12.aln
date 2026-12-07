@@ -1378,6 +1378,29 @@
 (def xae-t12-unwrap-opt (texpr)
   (if (xae-t12-opt-type-p texpr) (xae-t12-unwrap-opt (cadr texpr)) texpr))
 
+;; The types directly inside a type the refinement checks read through, its `(? ...)` wrappers already peeled: the
+;; field types of an inline record (`xae-t12-rec-leaves`) or the key and element types of a container
+;; (`xae-t12-ctr-elems`); nil for any other type. Mirrors the compiler's `xa-ref-type-kids`.
+(def xae-t12-type-kids (u smap)
+  (if (xae-t15-record-form-p u) (xae-t12-rec-leaves (list u) nil) (xae-t12-ctr-elems u smap)))
+
+;; The leaf types of a worklist of types read through `(? ...)` wrappers, inline record field types and container key
+;; and element types (`xae-t12-type-kids`): the positions whose refinement specs a record or element check runs.
+;; Mirrors the compiler's `xa-ref-spec-leaves`.
+(def xae-t12-spec-leaves (stk smap acc)
+  (if (not (pairp stk))
+    acc
+    (let* ((u (xae-t12-unwrap-opt (car stk)))
+           (ks (xae-t12-type-kids u smap)))
+      (if (pairp ks)
+        (xae-t12-spec-leaves (append ks (cdr stk)) smap acc)
+        (xae-t12-spec-leaves (cdr stk) smap (cons u acc))))))
+
+;; True for an alias target the compiler's container alias table holds besides a plain name: a container form
+;; (`xae-t12-ctr-elems`) or a nullable `(? T)` (`xa-ref-talias-target-p`).
+(def xae-t12-ctr-form-p (tg smap) -> bool
+  (or (pairp (xae-t12-ctr-elems tg smap)) (xae-t12-opt-type-p tg)))
+
 ;; True for a typed `let` binding `((name T) init)`.
 (def xae-t12-typed-bnd-p (b) -> bool
   (and (pairp b) (pairp (cdr b)) (null (cddr b)) (xae-t12-typed-var-p (car b))))
@@ -1512,15 +1535,19 @@
     (let ((_r (xae-t12-fv-scan (list (cons (car ps) (map))) bsym ctx (map) smap 0)))
       (xae-t12-fv-chk-preds (cdr ps) bsym ctx smap))))
 
-;; Checks one `(type Name Target)` form in one of two passes, as the compiler orders them (`xa-ref-collect-refs`, then
-;; `xa-ref-chk-no-self` and `xa-ref-chk-rec-self`): `mode` 0 runs the free-variable check, so a refined target may only
-;; constrain its own binder and a record target's field specs theirs (`xae-t12-fv-chk-rec`); `mode` 1 refuses a refined
-;; target's predicate naming a refined or record alias (`rtab`), its own or another's, and a record target's field spec
-;; naming a record alias (`rset`), its own included, rather than re-entering an alias being expanded: `(type L (record
-;; (:k (i64 p (let (((r L) (map ':k p))) t)))))` overflowed the stack under `--check-contracts`.
-(def xae-t12-chk-alias-fv (f smap rtab rset (mode i64))
+;; Checks one `(type Name Target)` form in one of two passes, as the compiler orders them (`xa-ref-collect-refs` and
+;; `xa-ref-fv-chk-type-forms`, then `xa-ref-chk-no-self`, `xa-ref-chk-rec-self` and `xa-ref-chk-ctr-self`): `mode` 0 runs
+;; the free-variable check, so a refined target may only constrain its own binder, and the specs a record, container or
+;; nullable target holds (`xae-t12-spec-leaves`: record fields, container elements and keys, at any depth) theirs;
+;; `mode` 1 refuses a refined target's predicate naming a refined, record, container or plain alias (`bans` slot 0), a
+;; record target's spec naming a record or plain alias or a container alias reaching a record alias (slot 1), and a
+;; container alias's element spec naming a container, plain or record alias (slot 2), each its own included, rather than
+;; re-entering an alias being expanded: `(type L (record (:k (i64 p (let (((r L) (map ':k p))) t)))))` overflowed the
+;; stack under `--check-contracts`. Reading record fields only, `(type BadCtr (vec (i64 p (= p y))))` and a record
+;; field `(:v (vec (i64 p (= p y))))` read the caller's `y` here while every compiled build rejected them.
+(def xae-t12-chk-alias-fv (f smap bans (mode i64))
   (if (not (and (pairp f) (fx= (xae-proper-list-len-loop f 0) 3)
-                (or (xae-t12-refine-shape-p (nth 2 f)) (xae-t15-record-form-p (nth 2 f)))))
+                (or (xae-t12-refine-shape-p (nth 2 f)) (xae-t15-record-form-p (nth 2 f)) (xae-t12-ctr-form-p (nth 2 f) smap))))
     t
     (let* ((tgt (nth 2 f))
            (hdr (nth 1 f))
@@ -1530,17 +1557,21 @@
                   (string-downcase (str (car hdr))))
                  (t "")))
            (tpset (if (and (pairp hdr) (xae-proper-list-p hdr)) (xae-tparam-set (cdr hdr) (map)) (map)))
+           (rec (xae-t15-record-form-p tgt))
+           (ctr (and (not rec) (xae-t12-ctr-form-p tgt smap)))
            (hit (cond
                   ((fx= mode 0) nil)
-                  ((xae-t15-record-form-p tgt) (xae-t12-rec-self-hit (xae-t12-rec-leaves (list tgt) nil) rset smap tpset))
+                  (rec (xae-t12-rec-self-hit (xae-t12-spec-leaves (list tgt) smap nil) (at bans 1) smap tpset))
+                  ((and ctr (symbolp hdr)) (xae-t12-rec-self-hit (xae-t12-spec-leaves (list tgt) smap nil) (at bans 2) smap tpset))
+                  (ctr nil)
                   ((xae-t12-refine-base-p (car tgt) smap tpset)
-                   (xae-t12-names-alias (cddr tgt) rtab (string-downcase (str (cadr tgt)))))
+                   (xae-t12-names-alias (cddr tgt) (at bans 0) (string-downcase (str (cadr tgt)))))
                   (t nil))))
       (cond
         ((not (null hit))
          (xae-raise (cat "Type error: refinement predicate of " (cat nm (cat " may not name the refined type alias " hit)))))
         ((fx= mode 1) t)
-        ((xae-t15-record-form-p tgt) (xae-t12-fv-chk-rec (xae-t12-rec-leaves (list tgt) nil) (cat "type " nm) smap tpset))
+        ((or rec ctr) (xae-t12-fv-chk-rec (xae-t12-spec-leaves (list tgt) smap nil) (cat "type " nm) smap tpset))
         ((not (xae-t12-refine-base-p (car tgt) smap tpset)) t)
         (t (xae-t12-fv-chk-preds (cddr tgt) (cadr tgt) (cat "type " nm) smap))))))
 
@@ -1596,6 +1627,47 @@
       (xae-t12-rec-alias-step (cdr tfs)
         (if (and (symbolp tg) (not (null tg)) (has set (string-downcase (str tg)))) (xae-t12-add-nom (cadr (car tfs)) set) set)))))
 
+;; The lowercase names of the non-generic aliases the compiler's container alias table holds (`xa-ref-collect-ctr-aliases`):
+;; every `(type Name T)` whose target is a container, a nullable `(? T)` or a plain name. A refined alias's predicate may
+;; name none of them (`xa-ref-chk-no-self`), and a container alias's element spec no container one.
+(def xae-t12-ctr-alias-set (tfs smap acc)
+  (if (not (pairp tfs))
+    acc
+    (let ((hdr (cadr (car tfs)))
+          (tg (nth 2 (car tfs))))
+      (xae-t12-ctr-alias-set (cdr tfs) smap
+        (if (and (symbolp hdr) (not (null hdr))
+                 (or (xae-t12-ctr-form-p tg smap) (and (symbolp tg) (not (null tg)) (not (eq tg t)))))
+          (put acc (string-downcase (str hdr)) t)
+          acc)))))
+
+;; `rset` with every plain alias and every container or nullable alias reaching a record alias (`xae-t12-ctr-reaches-p`)
+;; added: the names a record alias's field spec may not mention, as the compiler's record alias table and
+;; `xa-ref-ctr-rec-set` give them, or `(type Rs (vec Rec))` let `Rec` re-enter itself.
+(def xae-t12-ctr-rec-set (tfs smap acc)
+  (if (not (pairp tfs))
+    acc
+    (let* ((hdr (cadr (car tfs)))
+           (tg (nth 2 (car tfs)))
+           (take (and (symbolp hdr) (not (null hdr))
+                      (or (and (symbolp tg) (not (null tg)) (not (eq tg t)))
+                          (and (xae-t12-ctr-form-p tg smap) (xae-t12-ctr-reaches-p (list tg) smap (map) 0))))))
+      (xae-t12-ctr-rec-set (cdr tfs) smap (if take (put acc (string-downcase (str hdr)) t) acc)))))
+
+;; True when a type on the worklist names a record alias (`xae-t12-recal-name`), directly or through `(? ...)`, container
+;; key and element types, inline record fields and container aliases (`xae-t12-ctral-rhs`), each alias followed once (at
+;; most 4096 steps). Mirrors the compiler's `xa-ref-ctr-reaches-p`.
+(def xae-t12-ctr-reaches-p (stk smap seen (n i64)) -> bool
+  (if (or (not (pairp stk)) (fx> n 4096))
+    nil
+    (let* ((u (xae-t12-unwrap-opt (car stk)))
+           (cn (xae-t12-ctral-name u smap (map))))
+      (cond
+        ((not (equal (xae-t12-recal-name u smap (map)) "")) t)
+        ((and (not (equal cn "")) (not (has seen cn)))
+         (xae-t12-ctr-reaches-p (cons (xae-t12-ctral-rhs cn smap 0) (cdr stk)) smap (put seen cn t) (fx+ n 1)))
+        (t (xae-t12-ctr-reaches-p (append (xae-t12-type-kids u smap) (cdr stk)) smap seen (fx+ n 1)))))))
+
 ;; Runs the free-variable check over every refinement spec among the field types `ts` of a record alias
 ;; (`xae-t12-rec-leaves`), each spec's predicates against its own binder: a record alias is expanded at every use site
 ;; like a refined one, so `(type E (record (:k (i64 q (= q y)))))` read the caller's `y`. Mirrors `xa-ref-fv-chk-rec`.
@@ -1650,9 +1722,9 @@
              (xae-t12-collect-ref-aliases (cdr forms) smap (xae-t12-add-nom (nth 1 f) acc)))
             (t (xae-t12-collect-ref-aliases (cdr forms) smap acc))))))))
 
-;; Walks a whole expanded program applying the alias capture checks of pass `mode` (`xae-t12-chk-alias-fv`) to every
-;; `(type ...)` declaration, inside `progn`, `module` and rewritten `__xa_mod_top` wrappers alike.
-(def xae-t12-chk-aliases (forms smap rtab rset (mode i64))
+;; Walks a whole expanded program applying the alias capture checks of pass `mode` (`xae-t12-chk-alias-fv`, under the
+;; ban sets `bans`) to every `(type ...)` declaration, inside `progn`, `module` and rewritten `__xa_mod_top` wrappers alike.
+(def xae-t12-chk-aliases (forms smap bans (mode i64))
   (if (not (pairp forms))
     t
     (let ((f (car forms)))
@@ -1661,13 +1733,13 @@
           (let ((hn (string-downcase (str (car f)))))
             (cond
               ((and (or (equal hn "progn") (equal hn "module")) (xae-proper-list-p f))
-               (xae-t12-chk-aliases (cdr f) smap rtab rset mode))
+               (xae-t12-chk-aliases (cdr f) smap bans mode))
               ((and (equal hn "__xa_mod_top") (fx>= (xae-proper-list-len-loop f 0) 3))
-               (xae-t12-chk-aliases (list (nth 2 f)) smap rtab rset mode))
-              ((equal hn "type") (xae-t12-chk-alias-fv f smap rtab rset mode))
+               (xae-t12-chk-aliases (list (nth 2 f)) smap bans mode))
+              ((equal hn "type") (xae-t12-chk-alias-fv f smap bans mode))
               (t t)))
           t)
-        (xae-t12-chk-aliases (cdr forms) smap rtab rset mode)))))
+        (xae-t12-chk-aliases (cdr forms) smap bans mode)))))
 
 ;;; ---- use-site hygiene of synthesized contracts (mirrors the compiler's `xa-ref-hy-*`) ----
 
@@ -2245,21 +2317,24 @@
   (if (and (pairp xs) (xae-trait-cap-form-p (car xs)) (or (not more) (pairp (cdr xs)))) (cdr xs) xs))
 
 ;; Pushes the code of a `->` return annotation as the compiler reads it after desugaring (`xa-ref-hy-push-ret`): each
-;; slot spec of a definition's `(values ...)` return, an inline spec read through any `(? ...)` and an inline record's
-;; or record alias's field specs (`xae-t12-sc-push-spec`) under `env` plus `result` for a definition, whose `ensures`
-;; binds it; the predicate of a two-element `(T pred)` return under `env` plus `result`, and for a definition the spec of
-;; a refined or record `T` under those too, which `xa-ref-rw-ret` conjoins into that predicate (left out, a nested
-;; refined `let` there escaped the hygiene and type-parameter checks). A one-field `(record (:k T))` is no `(T pred)`.
+;; slot spec of a definition's `(values ...)` return, an inline spec read through any `(? ...)` and an inline record's,
+;; record alias's, container's or container alias's specs (`xae-t12-sc-push-spec`) under `env` plus `result` for a
+;; definition, whose `ensures` binds it, or `env` alone for a `lambda`; and both halves of a two-element `(T pred)`
+;; return, `pred` under `env` plus `result` and the spec of `T` under the scope its half of the check sees, which
+;; `xa-ref-rw-ret` and `xa-ref-lam-ret-pred` conjoin (left out, a nested refined `let` there escaped the hygiene and
+;; type-parameter checks). A one-field `(record (:k T))` is no `(T pred)`, and neither is a `(vec E)`: a `(map K V)`,
+;; `(? (vec E))` or `(vec E N)` return was never walked, so a refined `let` in its element spec called a parameter
+;; `even-p` here.
 (def xae-t12-sc-push-ret (rawret env (lam bool) stk smap)
   (let ((u (xae-t12-unwrap-opt rawret))
         (renv (if lam env (xae-t12-sc-env-put "result" env))))
     (cond
       ((and (not lam) (xae-t12-values-type-p rawret)) (xae-t12-sc-push-slots (cdr rawret) renv stk smap))
-      ((or (xae-t12-refine-p u smap (cdr env)) (xae-t15-record-form-p u) (not (equal (xae-t12-recal-name u smap (cdr env)) "")))
+      ((or (xae-t12-refine-p u smap (cdr env)) (xae-t15-record-form-p u) (not (equal (xae-t12-recal-name u smap (cdr env)) ""))
+           (not (equal (xae-t12-ctral-name u smap (cdr env)) "")) (pairp (xae-t12-ctr-elems u smap)))
        (xae-t12-sc-push-spec u renv stk smap))
       ((and (not (xae-t12-opt-type-p rawret)) (pairp rawret) (fx= (xae-proper-list-len-loop rawret 0) 2))
-       (let ((penv (xae-t12-sc-env-put "result" env)))
-         (cons (cons (cadr rawret) penv) (if lam stk (xae-t12-sc-push-spec (car rawret) penv stk smap)))))
+       (cons (cons (cadr rawret) (xae-t12-sc-env-put "result" env)) (xae-t12-sc-push-spec (car rawret) renv stk smap)))
       (t stk))))
 
 ;; Pushes the spec predicates of every slot of a `(values T0 T1 ...)` return under `env`.
@@ -2270,38 +2345,47 @@
 
 ;; Pushes the predicates of an inline refinement spec `(Base b pred ...)`, read through any nullable `(? ...)` wrapper,
 ;; under `env` plus its binder, and those of every field spec of an inline record (`xae-t12-rec-leaves`), of the record
-;; a record alias names (`xae-t12-sc-push-recal`) or of every element and key spec of a container (`xae-t12-ctr-elems`)
-;; under `env`; any other annotation holds no code. Mirrors
+;; a record alias or the container a container alias names (`xae-t12-sc-push-recal`) or of every element and key spec
+;; of a container (`xae-t12-ctr-elems`) under `env`; any other annotation holds no code. Mirrors
 ;; `xa-ref-hy-push-spec`: stopping at a record let a nested `(let (((a Even) p)) ...)` in a `(record (:port (i64 p ...)))`
-;; field call a local `even-p`, or name a type parameter.
+;; field call a local `even-p`, or name a type parameter, and stopping at a container alias did the same for its
+;; element specs.
 (def xae-t12-sc-push-spec (texpr env stk smap)
   (let ((u (xae-t12-unwrap-opt texpr)))
     (cond
       ((xae-t12-refine-p u smap (cdr env))
        (xae-t12-sc-push-list (cddr u) (xae-t12-sc-env-put (string-downcase (str (cadr u))) env) stk))
       ((xae-t15-record-form-p u) (xae-t12-sc-push-leaves (xae-t12-rec-leaves (list u) nil) env stk smap))
-      ((not (equal (xae-t12-recal-name u smap (cdr env)) "")) (xae-t12-sc-push-recal (list u) (map) env stk smap 0))
+      ((or (not (equal (xae-t12-recal-name u smap (cdr env)) "")) (not (equal (xae-t12-ctral-name u smap (cdr env)) "")))
+       (xae-t12-sc-push-recal (list u) (map) env stk smap 0))
       ((pairp (xae-t12-ctr-elems u smap)) (xae-t12-sc-push-leaves (xae-t12-ctr-elems u smap) env stk smap))
       (t stk))))
 
-;; Pushes the field-spec code of the record a record alias names, as written (`xae-t12-recal-rhs`): a binder typed with
-;; the alias has those specs checked at its own site, so a refined `let`, `bind` or `lambda` nested in them takes the
-;; hygiene and type-parameter checks there; `(let (((a Even) p)) ...)` in such a spec called a parameter `even-p` of the
-;; definition whose binder the alias typed. A record alias a field names is expanded in turn, each once (at most 512
-;; steps). Mirrors the compiler's `xa-ref-hy-push-recal`.
+;; Pushes the spec code of the record a record alias names or the container a container alias names, as written
+;; (`xae-t12-recal-rhs`, `xae-t12-ctral-rhs`): a binder typed with the alias has those specs checked at its own site, so a
+;; refined `let`, `bind` or `lambda` nested in them takes the hygiene and type-parameter checks there; `(let (((a Even)
+;; p)) ...)` in such a spec called a parameter `even-p` of the definition whose binder the alias typed. Nested inline
+;; records and container key and element types are read in turn (`xae-t12-type-kids`), so a spec inside `(:v (vec (i64 p
+;; ...)))` is walked too, and a record or container alias found there is expanded, each once (at most 512 steps).
+;; Mirrors the compiler's `xa-ref-hy-push-recal`.
 (def xae-t12-sc-push-recal (todo seen env stk smap (n i64))
   (if (or (not (pairp todo)) (fx> n 512))
     stk
     (let* ((u (xae-t12-unwrap-opt (car todo)))
-           (nm (xae-t12-recal-name u smap (cdr env))))
+           (nm (xae-t12-recal-name u smap (cdr env)))
+           (cn (if (equal nm "") (xae-t12-ctral-name u smap (cdr env)) ""))
+           (al (if (equal nm "") cn nm)))
       (cond
         ((and (not (equal nm "")) (not (has seen nm)))
          (xae-t12-sc-push-recal (append (xae-t12-rec-leaves (list (xae-t12-recal-rhs nm smap 0)) nil) (cdr todo))
            (put seen nm t) env stk smap (fx+ n 1)))
-        ((and (equal nm "") (xae-t12-refine-p u smap (cdr env)))
+        ((and (not (equal cn "")) (not (has seen cn)))
+         (xae-t12-sc-push-recal (cons (xae-t12-ctral-rhs cn smap 0) (cdr todo)) (put seen cn t) env stk smap (fx+ n 1)))
+        ((not (equal al "")) (xae-t12-sc-push-recal (cdr todo) seen env stk smap (fx+ n 1)))
+        ((xae-t12-refine-p u smap (cdr env))
          (xae-t12-sc-push-recal (cdr todo) seen env
            (xae-t12-sc-push-list (cddr u) (xae-t12-sc-env-put (string-downcase (str (cadr u))) env) stk) smap (fx+ n 1)))
-        (t (xae-t12-sc-push-recal (cdr todo) seen env stk smap (fx+ n 1)))))))
+        (t (xae-t12-sc-push-recal (append (xae-t12-type-kids u smap) (cdr todo)) seen env stk smap (fx+ n 1)))))))
 
 ;; `xae-t12-sc-push-spec` over the field types of a record (`xae-t12-rec-leaves`), none of them a record.
 (def xae-t12-sc-push-leaves (ts env stk smap)
@@ -2490,8 +2574,9 @@
 ;; is expanded at every use site, and code outside the module may not name a non-exported symbol, so exporting `Even`
 ;; over a `def-` helper `even-p` left `geo/Even` unusable everywhere outside `geo`. An exported record alias, generic or
 ;; not, takes the same check over the field specs its uses expand (`xae-t12-rec-reach`): over a private `pos-p`, `(type
-;; Cfg (record (:port (i64 p (pos-p p)))))` ran here while every single-unit compiled build failed at the use. Mirrors the
-;; compiler's `xa-ref-chk-exported`.
+;; Cfg (record (:port (i64 p (pos-p p)))))` ran here while every single-unit compiled build failed at the use; an exported
+;; container alias takes it over its element specs, as a record's container fields do. Mirrors the compiler's
+;; `xa-ref-chk-exported`.
 (def xae-t12-chk-exported (forms smap privmap)
   (if (not (pairp forms))
     t
@@ -2500,6 +2585,7 @@
                     (fx= (xae-proper-list-len-loop f 0) 3)))
            (rec (and ty (xae-t15-record-form-p (nth 2 f))))
            (hdr (if ty (cadr f) nil))
+           (ctr (and ty (not rec) (not (equal (xae-t12-ctral-name hdr smap (map)) ""))))
            (nm (cond
                  ((and ty (symbolp hdr) (not (null hdr))) (string-downcase (str hdr)))
                  ((and rec (pairp hdr) (symbolp (car hdr)) (not (null (car hdr)))) (string-downcase (str (car hdr))))
@@ -2508,9 +2594,9 @@
            (r (if (and pub (not rec)) (xae-t12-refine-of hdr smap (map)) nil))
            (hit (cond
                   ((not pub) nil)
-                  (rec (xae-t12-priv-hit (xae-t12-rec-reach (list (nth 2 f)) (map) smap
-                                           (if (pairp hdr) (xae-tparam-set (cdr hdr) (map)) (map)) nil 0)
-                         privmap))
+                  ((or rec ctr) (xae-t12-priv-hit (xae-t12-rec-reach (list (nth 2 f)) (map) smap
+                                                    (if (pairp hdr) (xae-tparam-set (cdr hdr) (map)) (map)) nil 0)
+                                  privmap))
                   ((null r) nil)
                   (t (xae-t12-priv-hit (list (cdr r)) privmap)))))
       (if (null hit)
@@ -2521,21 +2607,27 @@
           (xae-raise (cat "Module error: exported refined type alias " nm " calls private symbol " mem " of module "
                           (cdr hit) "; export " mem " or keep the alias private")))))))
 
-;; The code a record type's check expands, as a list of predicate lists: each refinement spec's and refined alias field
-;; type's predicates (`xae-t12-refine-of`, its alias chain included) and those of every record alias a field names
-;; (`xae-t12-recal-rhs`), each record alias expanded once (at most 512 steps). Mirrors the compiler's `xa-ref-rec-reach`.
+;; The code a record or container type's check expands, as a list of predicate lists: each refinement spec's and refined
+;; alias field or element type's predicates (`xae-t12-refine-of`, its alias chain included) and those of every record
+;; alias (`xae-t12-recal-rhs`) and container alias (`xae-t12-ctral-rhs`) a field or element names, each alias expanded
+;; once (at most 512 steps); a container's key and element types are read in turn. Mirrors the compiler's
+;; `xa-ref-rec-reach`.
 (def xae-t12-rec-reach (todo seen smap tpset acc (n i64))
   (if (or (not (pairp todo)) (fx> n 512))
     acc
     (let* ((u (xae-t12-unwrap-opt (car todo)))
-           (nm (xae-t12-recal-name u smap tpset)))
+           (nm (xae-t12-recal-name u smap tpset))
+           (cn (if (equal nm "") (xae-t12-ctral-name u smap tpset) ""))
+           (al (if (equal nm "") cn nm)))
       (cond
-        ((xae-t15-record-form-p u)
-         (xae-t12-rec-reach (append (xae-t12-rec-leaves (list u) nil) (cdr todo)) seen smap tpset acc (fx+ n 1)))
-        ((and (not (equal nm "")) (has seen nm)) (xae-t12-rec-reach (cdr todo) seen smap tpset acc (fx+ n 1)))
+        ((or (xae-t15-record-form-p u) (pairp (xae-t12-ctr-elems u smap)))
+         (xae-t12-rec-reach (append (xae-t12-type-kids u smap) (cdr todo)) seen smap tpset acc (fx+ n 1)))
+        ((and (not (equal al "")) (has seen al)) (xae-t12-rec-reach (cdr todo) seen smap tpset acc (fx+ n 1)))
         ((not (equal nm ""))
          (xae-t12-rec-reach (append (xae-t12-rec-leaves (list (xae-t12-recal-rhs nm smap 0)) nil) (cdr todo)) (put seen nm t)
            smap tpset acc (fx+ n 1)))
+        ((not (equal cn ""))
+         (xae-t12-rec-reach (cons (xae-t12-ctral-rhs cn smap 0) (cdr todo)) (put seen cn t) smap tpset acc (fx+ n 1)))
         (t (let ((r (xae-t12-refine-of u smap tpset)))
              (xae-t12-rec-reach (cdr todo) seen smap tpset (if (null r) acc (cons (cdr r) acc)) (fx+ n 1))))))))
 
@@ -2560,6 +2652,23 @@
        (xae-t12-recal-rhs (string-downcase (str (at arec 1))) smap (fx+ n 1)))
       (t nil))))
 
+;; Lowercase name of the container alias `u` names (`xae-t12-ctral-rhs`), or ""; a type parameter of `tpset` names no
+;; alias. Mirrors the compiler's `xa-ref-ctral-name`.
+(def xae-t12-ctral-name (u smap tpset) -> str
+  (let ((s (if (and (symbolp u) (not (null u))) (string-downcase (str u)) "")))
+    (if (or (equal s "") (has tpset s) (null (xae-t12-ctral-rhs s smap 0))) "" s)))
+
+;; The container or nullable `(? T)` form the non-generic alias `nm` declares (`xae-t12-ctr-form-p`), followed through
+;; plain alias chains (16 hops) and as written, or nil: the targets of the compiler's container alias table.
+(def xae-t12-ctral-rhs ((nm str) smap (n i64))
+  (let ((arec (if (fx> n 16) nil (xae-lookup-alias nm smap))))
+    (cond
+      ((or (null arec) (not (null (at arec 0)))) nil)
+      ((xae-t12-ctr-form-p (at arec 1) smap) (at arec 1))
+      ((and (symbolp (at arec 1)) (not (null (at arec 1))))
+       (xae-t12-ctral-rhs (string-downcase (str (at arec 1))) smap (fx+ n 1)))
+      (t nil))))
+
 ;;; ---- module rewriting of refinement specs (mirrors the compiler's `xa-mod-rw-rtype`) ----
 
 ;; Qualifies a refinement spec annotation written inside lexical scope `lex`: the base as a type, and every predicate
@@ -2570,17 +2679,34 @@
         (cons (cadr texpr) (xae-mod-rw-exprs (cddr texpr) (put lex (string-downcase (str (cadr texpr))) t) env))))
 
 ;; `xae-mod-rw-type` for an annotation inside lexical scope `lex` (parameters, enclosing locals). A refinement spec is
-;; read through the `(? T)` and `(values T ...)` wrappers the checks read it through, and through the field types of a
-;; `(record ...)` (`xae-t15-mod-rw-record`), keeping `lex`: `xae-mod-rw-type` rewrote a spec there with an empty scope,
-;; so a parameter `lim` read by `(? (i64 p (funcall lim p)))` became the module helper `m/lim`. Mirrors the compiler's
-;; `xa-mod-rw-type-lex`.
+;; read through the `(? T)` and `(values T ...)` wrappers the checks read it through, through the field types of a
+;; `(record ...)` (`xae-t15-mod-rw-record`) and through a container's key and element types (`xae-t12-mod-ctr-p`), keeping
+;; `lex`: `xae-mod-rw-type` rewrote a spec there with an empty scope, so a parameter `lim` read by `(? (i64 p (funcall lim
+;; p)))` became the module helper `m/lim`, and `(vec (i64 p (pos-p p)))` called a top-level `pos-p` instead of the
+;; module's own. Mirrors the compiler's `xa-mod-rw-type-lex`.
 (def xae-mod-rw-type-lex (texpr tpset env lex)
   (cond
     ((xae-t12-wrap-type-p texpr) (cons (car texpr) (xae-mod-rw-wrap-types (cdr texpr) tpset env lex nil)))
     ((xae-t15-record-form-p texpr) (xae-t15-mod-rw-record texpr tpset env lex))
+    ((xae-t12-mod-ctr-p texpr tpset env)
+     (cons (xae-mod-rw-type (car texpr) tpset env) (xae-mod-rw-wrap-types (cdr texpr) tpset env lex nil)))
     ((and (xae-t12-refine-shape-p texpr) (xae-t12-mod-refine-base-p (car texpr) tpset env))
      (xae-t12-mod-rw-rtype texpr tpset env lex))
     (t (xae-mod-rw-type texpr tpset env))))
+
+;; True for a container annotation whose key and element types may carry refinement specs: a `list`, `vec`, `vector`,
+;; `pvec` or `map` form, unique or length-indexed (`xae-t12-ctr-elems`), whose head names neither a type parameter nor a
+;; type the module rewrite env sees. Mirrors the compiler's `xa-mod-ctr-type-p`.
+(def xae-t12-mod-ctr-p (texpr tpset env) -> bool
+  (and (pairp texpr) (xae-proper-list-p texpr) (symbolp (car texpr)) (not (null (car texpr)))
+       (let ((h (string-downcase (str (car texpr))))
+             (n (xae-proper-list-len-loop texpr 0)))
+         (and (or (and (fx= n 2) (or (equal h "list") (equal h "vec") (equal h "vector") (equal h "pvec") (equal h "!vec")))
+                  (and (fx= n 3) (or (equal h "vec") (equal h "vector") (equal h "!vec")) (xae-t12-len-idx-p (nth 2 texpr)))
+                  (and (fx= n 3) (or (equal h "map") (equal h "!map"))))
+              (not (has tpset h))
+              (null (xae-mod-lookup-type-arity h (map-merge (vec-get-or env 12 (map)) (xae-mod-all-types-map env))
+                      (at env 5) (at env 6)))))))
 
 ;; True for the nullable `(? T)` and multi-value `(values T ...)` type wrappers, as proper lists.
 (def xae-t12-wrap-type-p (texpr) -> bool
@@ -2607,9 +2733,10 @@
 
 ;; `xae-mtp-rw-type` for a macro-template annotation inside template scope `sc`: a refinement spec keeps its binder
 ;; and has every predicate rewritten as template code with `sc` and the binder in scope, read through the `(? T)` and
-;; `(values T ...)` wrappers and the field types of a `(record ...)` (`xae-mtp-rw-rec-items`) too, unless a hole stands
-;; for part of the element list, and through each item after a hole head `(,ty T ...)`, which the hole may make any of
-;; those wrappers (`xae-mtp-rw-hole-items`). Mirrors the compiler's `xa-mtp-rtype`.
+;; `(values T ...)` wrappers, the field types of a `(record ...)` (`xae-mtp-rw-rec-items`) and a container's key and
+;; element types (`xae-t12-mod-ctr-p`) too, unless a hole stands for part of the element list, and through each item
+;; after a hole head `(,ty T ...)`, which the hole may make any of those wrappers (`xae-mtp-rw-hole-items`). Mirrors the
+;; compiler's `xa-mtp-rtype`.
 (def xae-mtp-rw-rtype (texpr mlex env sc)
   (cond
     ((and (pairp texpr) (xae-proper-list-p texpr) (xae-mtp-hole-p (car texpr)) (xae-t12-mtp-no-hole-tail-p (cdr texpr)))
@@ -2618,6 +2745,8 @@
      (cons (car texpr) (xae-mtp-rw-wrap-types (cdr texpr) mlex env sc nil)))
     ((and (xae-t15-record-form-p texpr) (xae-proper-list-p texpr) (xae-t12-mtp-no-hole-tail-p (cdr texpr)))
      (cons (car texpr) (xae-mtp-rw-rec-items (cdr texpr) mlex env sc nil)))
+    ((and (xae-t12-mod-ctr-p texpr (xae-mod-env-tpset env) env) (xae-t12-mtp-no-hole-tail-p (cdr texpr)))
+     (cons (xae-mtp-rw-type (car texpr) mlex env) (xae-mtp-rw-wrap-types (cdr texpr) mlex env sc nil)))
     ((and (xae-t12-refine-shape-p texpr) (xae-t12-mod-refine-base-p (car texpr) (xae-mod-env-tpset env) env))
      (cons (xae-mtp-rw-type (car texpr) mlex env)
            (cons (cadr texpr) (xae-mtp-list (cddr texpr) (xae-mtp-bind (cadr texpr) sc) mlex env))))
@@ -2674,11 +2803,14 @@
 ;; singleton-symbol and length-variable flow checks (`xae-t12s-program`, tools/eval/xa_eval_t12s.aln) run last.
 (def xae-t12-static-program (forms smap privmap)
   (let* ((vmap (xae-t12-collect-vars forms smap))
+         (tfs (xae-t12-type-forms forms nil))
          (rset (xae-t12-rec-alias-set forms))
-         (rtab (map-merge (xae-t12-collect-ref-aliases forms smap (map)) rset)))
+         (cset (xae-t12-ctr-alias-set tfs vmap (map)))
+         (rtab (map-merge (map-merge (xae-t12-collect-ref-aliases forms smap (map)) rset) cset))
+         (bans (vec rtab (xae-t12-ctr-rec-set tfs vmap rset) (map-merge cset rset))))
     (progn
-      (xae-t12-chk-aliases forms vmap rtab rset 0)
-      (xae-t12-chk-aliases forms vmap rtab rset 1)
+      (xae-t12-chk-aliases forms vmap bans 0)
+      (xae-t12-chk-aliases forms vmap bans 1)
       (if (fx= (len privmap) 0) t (xae-t12-chk-exported forms smap privmap))
       (xae-t12-hy-program forms vmap (map))
       (xae-t12-sc-walk (xae-t12-sc-push-decls forms (cons (map) (map)) nil) vmap)

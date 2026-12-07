@@ -778,16 +778,24 @@
 ;; `xa-mod-rw-type` for an annotation written inside lexical scope `lex`: a refinement spec's predicates are qualified
 ;; as expressions with `lex` and the spec binder in scope, so a predicate naming a parameter or enclosing local that
 ;; shares a module helper's name keeps reading that local instead of becoming the helper. A spec is read through the
-;; nullable `(? T)` and multi-value `(values T ...)` wrappers and the field types of a `(record ...)` the desugaring
-;; reads it through (`xa-mod-rw-wrap-types`, `xa-mod-rw-rec-items`): qualified there as a plain type,
-;; `(? (i64 p (pos-p p)))` or `(record (:port (i64 p (pos-p p))))` left the module helper `pos-p` bare, unbound, or
-;; silently the top-level `pos-p` of the same name.
+;; nullable `(? T)` and multi-value `(values T ...)` wrappers, the field types of a `(record ...)` and the key and element
+;; types of a container the desugaring reads it through (`xa-mod-rw-wrap-types`, `xa-mod-rw-rec-items`,
+;; `xa-mod-ctr-type-p`): qualified there as a plain type, `(? (i64 p (pos-p p)))`, `(record (:port (i64 p (pos-p p))))`
+;; or `(vec (i64 p (pos-p p)))` left the module helper `pos-p` bare, unbound, or silently the top-level `pos-p` of the
+;; same name.
 (def xa-mod-rw-type-lex (texpr tpset env lex)
   (cond
     ((xa-mod-wrap-type-p texpr) (cons (car texpr) (xa-mod-rw-wrap-types (cdr texpr) tpset env lex nil)))
     ((xa-rec-type-p texpr) (cons (car texpr) (xa-mod-rw-rec-items (cdr texpr) tpset env lex nil)))
+    ((xa-mod-ctr-type-p texpr env)
+     (cons (xa-mod-rw-type-eval (car texpr) tpset env nil) (xa-mod-rw-wrap-types (cdr texpr) tpset env lex nil)))
     ((xa-mod-rspec-shape-p texpr) (xa-mod-rw-rtype texpr tpset env lex))
     (t (xa-mod-rw-type-eval texpr tpset env nil))))
+
+;; True for a container annotation whose key and element types may carry refinement specs (`xa-ref-ctr-parts`): a
+;; `list`, `vec`, `pvec` or `map` form, unique or length-indexed, whose head names no type the module sees.
+(def xa-mod-ctr-type-p (texpr env)
+  (and (not (null (xa-ref-ctr-parts texpr nil))) (null (xa-mod-type-arity (car texpr) env))))
 
 ;; Qualifies the items of a record type under lexical scope `lex`: the type of a `(:k T)` / `(:k :opt T)` field through
 ;; `xa-mod-rw-type-lex`, and every other part (a key, the `:opt` marker, `&open` and its row, a malformed item) as a
@@ -861,10 +869,11 @@
 ;; `xa-mtp-type` for a macro-template annotation inside template scope `sc`: a refinement spec keeps its binder and
 ;; has every predicate rewritten as template code with `sc` and the binder in scope, so a predicate calling a module
 ;; helper is qualified like any other template call instead of staying a bare, unbound name. A spec is read through the
-;; `(? T)` and `(values T ...)` wrappers and the field types of a `(record ...)` too (`xa-mtp-rec-items`), unless a hole
-;; stands for part of the element list, and through each item after a hole head `(,ty T ...)`, which the hole may make
-;; any of those wrappers (`xa-mtp-hole-items`): read as plain types, `(,ty (i64 p (pos-p p)) i64)` with `,ty` = `values`,
-;; a parameter, typed `let` or record field `(,ty (i64 p (pos-p p)))` called a top-level `pos-p` at the use site.
+;; `(? T)` and `(values T ...)` wrappers, the field types of a `(record ...)` (`xa-mtp-rec-items`) and a container's
+;; key and element types (`xa-mod-ctr-type-p`) too, unless a hole stands for part of the element list, and through each
+;; item after a hole head `(,ty T ...)`, which the hole may make any of those wrappers (`xa-mtp-hole-items`): read as
+;; plain types, `(,ty (i64 p (pos-p p)) i64)` with `,ty` = `values`, a parameter, typed `let` or record field
+;; `(,ty (i64 p (pos-p p)))` called a top-level `pos-p` at the use site.
 (def xa-mtp-rtype (texpr tpset mlex env sc)
   (cond
     ((and (pairp texpr) (xa-proper-list-p texpr) (xa-mtp-hole-p (car texpr)) (xa-mtp-no-hole-tail-p (cdr texpr)))
@@ -873,6 +882,8 @@
      (cons (car texpr) (xa-mtp-wrap-types (cdr texpr) tpset mlex env sc nil)))
     ((and (xa-rec-type-p texpr) (xa-proper-list-p texpr) (xa-mtp-no-hole-tail-p (cdr texpr)))
      (cons (car texpr) (xa-mtp-rec-items (cdr texpr) tpset mlex env sc nil)))
+    ((and (xa-mod-ctr-type-p texpr env) (xa-mtp-no-hole-tail-p (cdr texpr)))
+     (cons (xa-mtp-type (car texpr) tpset mlex env) (xa-mtp-wrap-types (cdr texpr) tpset mlex env sc nil)))
     ((and (xa-mod-rspec-shape-p texpr) (equal (xa-mod-rspec-kind texpr tpset env) 2))
      (cons (xa-mtp-type (car texpr) tpset mlex env)
        (cons (nth 1 texpr) (xa-mtp-list (cdr (cdr texpr)) (xa-mtp-bind (nth 1 texpr) sc) mlex env tpset))))

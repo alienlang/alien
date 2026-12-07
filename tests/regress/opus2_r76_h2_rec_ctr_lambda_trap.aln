@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Opus-2 R76 (R75 HIGH-2): a refined `lambda` in the element spec of a record alias's container field is lowered up
+;; front, so a `lambda` binder typed with the alias runs its always-on parameter guard on the odd 3 (alien-eval models
+;; no lambda guards, hence no eval mode).
+(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type Even (i64 p (even-p p)))
+(type Rec (record (:v (vec (i64 p (funcall (lambda ((z Even)) -> bool t) p))))))
+(def main () -> i64 (funcall (lambda ((r Rec)) -> i64 (len (get r ':v))) (map ':v (vec 3))))

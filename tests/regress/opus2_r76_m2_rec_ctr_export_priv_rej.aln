@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R76 (R75 MED-2): the audit of an exported record alias reads its container fields too.
+(module m
+  (export Cfg f)
+  (def- priv-even ((n i64)) -> bool (fx= (fxmod n 2) 0))
+  (type PrivEven (i64 p (priv-even p)))
+  (type Cfg (record (:v (vec PrivEven))))
+  (def f () -> i64 1))
+(import m)
+(def main () -> i64 (m/f))
