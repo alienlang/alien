@@ -42,6 +42,10 @@
   (def- half-dt-p ((dt sym)) -> bool
     (or (eq dt 'bf16) (eq dt 'f16)))
 
+  ;; Fails closed when dt is not a 16-bit float dtype (bf16 or f16).
+  (def- assert-half-dt! ((who str) (dt sym)) -> bool
+    (if (half-dt-p dt) t (error (cat who ": requires 16-bit dtype (bf16 or f16), got " (str dt)))))
+
   ;; True when (dt, cols) takes the dual-u64 (128-bit/thread, 8 halves/thread) coalesced fast path.
   (def dcn-vec8-p ((dt sym) (cols i64)) -> bool
     (and (half-dt-p dt) (fx> cols 0) (fx= (fxmod cols 4) 0)))
@@ -512,7 +516,7 @@
 
   ;; Builds the deterministic 2D split-row dbias partial kernel for odd 16-bit cols (sums rounded dy in f32).
   (def dcn-cross-bwd-dbias-odd-ast ((dt sym)) -> any
-    (let ((_dt (assert-dt! "dcn-cross-bwd-dbias-odd-ast" dt)))
+    (let ((_dt (assert-half-dt! "dcn-cross-bwd-dbias-odd-ast" dt)))
       `(def-kernel ,(sym (cat "dcn_cross_bwd_dbias_odd_" (str dt)))
          ((dy (slice u32 global)) (db_part (slice f32 global mut)) (rows i32) (cols i32) (tile_rows i32))
          (:block (64 1 1))
