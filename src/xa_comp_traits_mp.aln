@@ -1856,14 +1856,17 @@
     (t (xa-trmp-defaulted (cdr recs) (cons (nth 0 (car recs)) acc)))))
 
 ;; Tests whether an impl form publishes a meta2 record: several target positions, an associated type binding, a
-;; bare-variable position, or a Wave-T15 trait known to this unit.
+;; bare-variable position, a Wave-T15 trait known to this unit, or a Wave-T18 effect slot. The last test reads the
+;; impl form alone, so an effectful impl of a trait a sibling unit declares keeps its effects in the interface
+;; instead of the effect-free Wave-T11 record, which importers would read as pure.
 (def xa-trmp-meta2-impl-p (f ctx)
   (let* ((h (xa-trmp-impl-hdr f))
          (trec (if (and (pairp h) (symbolp (car h)) (not (null (car h)))) (xa-trmp-trec (string-downcase (str (car h))) ctx) nil)))
     (and (pairp h) (pairp (cdr h))
       (or (pairp (cdr (cdr h))) (and trec (xa-trmp-mp-trec-p trec))
         (xa-trmp-has-assoc-p (if (xa-trmp-pimpl-form-p f) (cdr (cdr (cdr f))) (cdr (cdr f))))
-        (and (xa-trmp-pimpl-form-p f) (symbolp (nth 1 h)))))))
+        (and (xa-trmp-pimpl-form-p f) (symbolp (nth 1 h)))
+        (pairp (xa-tref-meta2-impl-slot f))))))
 
 ;; Declaration-only discovery of one impl's record (`xa-xif-discover-traits-impls`): patterns, published method
 ;; names, variable constraints and associated type bindings, read from the impl form alone (no trait or type
