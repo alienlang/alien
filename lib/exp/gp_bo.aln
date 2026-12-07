@@ -45,9 +45,11 @@
       ((fx= j 1) (f64/ 1.0 (f64+ x v)))
       (t v)))
 
-  ;; Selects a 53-bit-exact continued fraction depth based on tail depth x >= 3.
+  ;; Selects the shortest continued fraction depth for tail depth x >= 3 whose truncation stays below 1e-16
+  ;; relative in R(x) at the start of each band (38 terms at x = 3 and 24 at x = 4.5 left 2e-14 and 1e-15).
   (def- mills-depth ((x f64)) -> i64
-    (cond ((not (f64< x 12.0)) 10) ((not (f64< x 7.0)) 16) ((not (f64< x 4.5)) 24) (t 38)))
+    (cond ((not (f64< x 12.0)) 10) ((not (f64< x 7.0)) 16) ((not (f64< x 5.5)) 22) ((not (f64< x 4.5)) 28)
+          ((not (f64< x 4.0)) 34) ((not (f64< x 3.5)) 40) (t 52)))
 
   ;; Stable log density, multiplying by one-half before the potentially large square.
   (def- log-pdf ((x f64)) -> f64 (f64- (f64* (f64* -0.5 x) x) 0.9189385332046727))
