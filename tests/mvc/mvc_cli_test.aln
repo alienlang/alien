@@ -398,9 +398,9 @@
 
 ;; Exercise the two-final-LF formatter case using a pure local emitter, without adding a test switch to the CLI.
 (def- mvc-cli-test-openapi-newlines ((dir str)) -> bool (!io !fs !exec)
-  (let* ((root (sh/path-join dir "lf")) (exp (sh/path-join root "exp")) (mvc (sh/path-join exp "mvc"))
+  (let* ((root (sh/path-join dir "lf")) (mvc (sh/path-join root "mvc"))
          (meta (sh/path-join root "meta.aln")))
-    (mvc-cli-test-check (and (sys-mkdir root) (sys-mkdir exp) (sys-mkdir mvc)) "create local module hierarchy")
+    (mvc-cli-test-check (and (sys-mkdir root) (sys-mkdir mvc)) "create local module hierarchy")
     (write-file (sh/path-join mvc "openapi.aln")
       "(module mvc.openapi (import result :as res) (export mvc-openapi-render) (def mvc-openapi-render ((kind str) (cfg i64)) -> (res/Result str str) (res/Ok \"payload\\n\\n\")))")
     (write-file meta "(def custom-cfg () -> i64 42)")
