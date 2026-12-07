@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 45 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 46 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -324,6 +324,8 @@ func xaAcrRtDataSharedIr(acc any) any {
 		quadData(0),
 		label("acr_rmon_next_ref"),
 		quadData(1),
+		label("acr_next_ref"),
+		quadData(1),
 		label("acr_rmon_fl_lock"),
 		quadData(0),
 		label("acr_rmon_fl_head"),
@@ -540,6 +542,7 @@ func xaAcrRtDataLabels() any {
 		"acr_rmon_lock",
 		"acr_rmon_head",
 		"acr_rmon_next_ref",
+		"acr_next_ref",
 		"acr_rmon_fl_lock",
 		"acr_rmon_fl_head",
 		"acr_rwatch_lock",
@@ -877,6 +880,7 @@ func xaAcrRtDataForms() any {
 			"Actor operation called from non-actor native thread\n",
 		},
 		[]any{alSym("data"), "acr_d_msg_id_ovf", "string", "ACR local actor ID space exhausted\n"},
+		[]any{alSym("data"), "acr_d_msg_ref_ovf", "string", "ACR request reference space exhausted\n"},
 		[]any{alSym("data"), "acr_d_msg_mbox_full", "string", "ACR actor mailbox capacity exceeded\n"},
 		[]any{
 			alSym("data"),
@@ -2579,6 +2583,56 @@ func xaAcrRtAbiSelf() any {
 				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("p")}, 0, 4168},
 				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("p")}, 8, alSym("raw")},
 				[]any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("or"), alSym("p"), 5}}},
+			},
+		},
+	}
+}
+
+// Emit a process-wide correlation reference allocator that saturates rather than recycling ids.
+// local
+func xaAcrRtAbiMakeRef() any {
+	return []any{
+		[]any{
+			alSym("routine"),
+			"rt_acr_make_ref",
+			nil,
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("call-void"), "rt_w1s_chk_cap", 32},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{alSym("word"), alSym("i64"), []any{alSym("sym-addr"), "acr_next_ref"}},
+					[]any{
+						alSym("next"),
+						alSym("i64"),
+						[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("word")}, 0},
+					},
+				},
+				[]any{
+					alSym("while"),
+					[]any{alSym("<="), alSym("next"), 1152921504606846975},
+					[]any{
+						alSym("let-mv"),
+						[]any{[]any{alSym("old"), alSym("i64")}, []any{alSym("ok"), alSym("b1")}},
+						[]any{
+							alSym("cas"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), alSym("word")},
+							0,
+							alSym("next"),
+							[]any{alSym("+"), alSym("next"), 1},
+						},
+						[]any{
+							alSym("if"),
+							alSym("ok"),
+							[]any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), alSym("next"), 3}}},
+						},
+						[]any{alSym("set!"), alSym("next"), alSym("old")},
+					},
+				},
+				[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "acr_d_msg_ref_ovf"}},
+				[]any{alSym("ret"), []any{nil}},
 			},
 		},
 	}
@@ -5840,7 +5894,7 @@ func xaAcrRtAbiMonitor() any {
 // Return Alien-S v2 routines implementing the 7 ACR actor ABI entries and mailbox recv engine.
 // local
 func xaAcrRtAbiRoutines() any {
-	return alQuasiquote(alList(alUnquoteSplice(xaAcrRtAbiParkGcMove()), alUnquoteSplice(xaAcrRtAbiParkEvac()), alUnquoteSplice(xaAcrRtAbiParkRestore()), alUnquoteSplice(xaAcrRtAbiParkTimers()), alUnquoteSplice(xaAcrRtAbiMailboxRecv()), alUnquoteSplice(xaAcrRtAbiSelf()), alUnquoteSplice(xaAcrRtAbiSpawn()), alUnquoteSplice(xaAcrRtAbiSend()), alUnquoteSplice(xaAcrRtAbiMoveDetach()), alUnquoteSplice(xaAcrRtAbiMoveOldSpace()), alUnquoteSplice(xaAcrRtAbiMoveAdopt()), alUnquoteSplice(xaAcrRtAbiRecv()), alUnquoteSplice(xaAcrRtAbiRecvTimeout()), alUnquoteSplice(xaAcrRtAbiMonitor())))
+	return alQuasiquote(alList(alUnquoteSplice(xaAcrRtAbiParkGcMove()), alUnquoteSplice(xaAcrRtAbiParkEvac()), alUnquoteSplice(xaAcrRtAbiParkRestore()), alUnquoteSplice(xaAcrRtAbiParkTimers()), alUnquoteSplice(xaAcrRtAbiMailboxRecv()), alUnquoteSplice(xaAcrRtAbiSelf()), alUnquoteSplice(xaAcrRtAbiMakeRef()), alUnquoteSplice(xaAcrRtAbiSpawn()), alUnquoteSplice(xaAcrRtAbiSend()), alUnquoteSplice(xaAcrRtAbiMoveDetach()), alUnquoteSplice(xaAcrRtAbiMoveOldSpace()), alUnquoteSplice(xaAcrRtAbiMoveAdopt()), alUnquoteSplice(xaAcrRtAbiRecv()), alUnquoteSplice(xaAcrRtAbiRecvTimeout()), alUnquoteSplice(xaAcrRtAbiMonitor())))
 }
 
 // Return the complete list of trusted Alien-S v2 (data ...) and (routine ...) forms for the ACR runtime.
@@ -6041,6 +6095,7 @@ func xaAcrRtExpectedSigs() any {
 				[]any{"rt_acr_arm_pending_locked", []any{"i64", "i64", "i64", "i64"}, []any{"i64", "i64"}},
 				[]any{"rt_acr_recv_mbox_impl", []any{"i64"}, []any{"val", "i64"}},
 				[]any{"rt_acr_self", nil, []any{"val"}},
+				[]any{"rt_acr_make_ref", nil, []any{"val"}},
 				[]any{"rt_acr_spawn", []any{"val", "val"}, []any{"val"}},
 				[]any{"rt_acr_send", []any{"val", "val"}, []any{"val"}},
 				[]any{"rt_acr_mv_detach", []any{"val"}, []any{"i64"}},

@@ -439,8 +439,18 @@ function demo() {
   const l = condTo(10n, al_bool((2n > 1n)), 5n, al_bool((2n < 1n)), 99n, true, dbl);
   const m = andLetStar((x(lookupPos(scores, "alpha")))(y(safeHalf(x))), (x + y));
   const nt = scoreVal(makeScore(42n));
-  const lr = letResult(x(checkPosRes(7n))(y(checkPosRes((x + 3n)))), result.ok((y * 2n)));
-  const ls = letSome((x(lookupPosOpt(scores, "alpha")))(y(result.some(5n))), result.some((x + y)));
+  const lr = (() => {
+    // let-result: short-circuits on Err
+    const x = unwrapOk(checkPosRes(7n));
+    const y = unwrapOk(checkPosRes((x + 3n)));
+    return result.ok((y * 2n));
+  })();
+  const ls = (() => {
+    // let-some: short-circuits on None
+    const x = unwrapSome(lookupPosOpt(scores, "alpha"));
+    const y = unwrapSome(result.some(5n));
+    return result.some((x + y));
+  })();
   const dw = doWith(
     result.optionAndThen,
     (x(lookupPosOpt(scores, "alpha")))(_(result.some(0n)), y(result.some(2n))),

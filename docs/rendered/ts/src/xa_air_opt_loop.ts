@@ -4073,7 +4073,7 @@ export function xaAirOptLoopStV2Src(): unknown {
  * parse error message.
  */
 export function xaAirOptLoopStMod(): unknown {
-  const src = ("(air-module loop_st (attrs privileged)\n" + (xaAirOptLoopStBceSrc() + (xaAirOptLoopStSrSrc() + (xaAirOptLoopStV2Src() + (xaAirOptLoopStWfSrc() + ")\n")))));
+  const src = ("(air-module loop_st (attrs privileged)\n" + (xaAirOptLoopStBceSrc() + (xaAirOptLoopStSrSrc() + (xaAirOptLoopStV2Src() + (xaAirOptLoopStWfSrc() + (xaAirOptLvStSrc() + ")\n"))))));
   const pr = xaAirParseStr(src);
   if (al_truthy(xaAirErrP(pr))) {
     return tail(pr);
@@ -4225,7 +4225,8 @@ export function xaAirOptLoopSelftest(): unknown {
           xaAirOptLoopStAttrNovec(m0, "lp_fsub", "acr-preempt", "v.sub"),
           "loop-acr-nomap"
         ),
-        xaAirOptLoopStWfChecks(m)
+        xaAirOptLoopStWfChecks(m),
+        xaAirOptLvStChecks(m)
       ],
       null
     );

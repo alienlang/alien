@@ -2114,6 +2114,7 @@ func xaXifScanUnit(forms any, objid any, items any, ifm any, privmap any, mod an
 		xaTgxPickItems(items, nil),
 		privmap,
 		true,
+		items,
 	)
 	linked := alTail(xr)
 	xforms := xaTgxGlobalize(

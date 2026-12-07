@@ -1017,7 +1017,23 @@ xa_be_x64_leaf_emit_insts(Xs, Lm, Conv, Dead, Acc) ->
                 false -> case (not al_truthy(xa_be_x64_leaf_mins_ok_p(Ins, Lm))) of
                     true -> fail;
                     false -> case (Op =:= 21) of
-                        true -> xa_be_x64_leaf_emit_insts(al_cdr(Xs), Lm, Conv, true, al_cons(Ins, xa_rev_prepend(Conv, Acc)));
+                        true -> Acc1 = case ((Conv =:= [[36, 0, 3]]) andalso (is_list(Acc) andalso Acc =/= [])) of
+                            true ->
+                                Prev = al_car(Acc),
+                                case ((Prev =:= [27, 0, 0]) orelse (Prev =:= [163, 0, 0])) of
+                                    true -> Acc;
+                                    false -> case ((is_list(Prev) andalso Prev =/= []) andalso
+                                        (al_car(Prev) =:= 4) andalso
+                                        (al_nth(1, Prev) =:= 0) andalso
+                                        is_number(al_nth(2, Prev)) andalso
+                                        ((al_nth(2, Prev) band 7) =:= 0)) of
+                                        true -> al_cons([4, 0, al_div(al_nth(2, Prev), 8)], al_cdr(Acc));
+                                        false -> xa_rev_prepend(Conv, Acc)
+                                    end
+                                end;
+                            false -> xa_rev_prepend(Conv, Acc)
+                        end,
+                        xa_be_x64_leaf_emit_insts(al_cdr(Xs), Lm, Conv, true, al_cons(Ins, Acc1));
                         false -> case ((Op =:= 7) orelse (Op =:= 8)) of
                             true -> xa_be_x64_leaf_emit_insts(
                                 al_cdr(Xs),
@@ -2381,6 +2397,15 @@ xa_be_x64_simd_int_minmax(Opstr, Ety, St) ->
 al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
+
+al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    Q = A div B,
+    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of
+        true -> Q - 1;
+        false -> Q
+    end;
+al_div(A, B) when is_float(A), is_float(B) ->
+    A / B.
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).

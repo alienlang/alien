@@ -645,7 +645,7 @@ def xar_kt_render_quote_list(xs, acc) -> str:
         if (acc is None):
             return "emptyList()"
         else:
-            return xar_fmt_delim("listOf(", ")", reverse(acc), "    ", None, 96)
+            return xar_fmt_delim_packed("listOf(", ")", reverse(acc), "    ", None, 96)
     elif (pairp(xs) and (not (symbolp(head(xs)) and al_eq(head(xs), sym("__xa_vec_lit"))))):
         return xar_kt_render_quote_list(tail(xs), cons(xar_kt_render_quote(head(xs)), acc))
     else:
@@ -1180,7 +1180,7 @@ def xar_kt_render_values_expr(vals) -> str:
     elif al_num_eq(n, 3):
         return ("Triple(" + head(vals) + ", " + head(tail(vals)) + ", " + nth(2, vals) + ")")
     else:
-        return xar_fmt_delim("listOf(", ")", vals, "    ", None, 96)
+        return xar_fmt_delim_packed("listOf(", ")", vals, "    ", None, 96)
 
 # Render a Kotlin array/list index expression as `Int` (`0` for literals, `idx.toInt()` for expressions).
 # local
@@ -1197,7 +1197,7 @@ def xar_kt_render_qq_list(xs, env, stbl, depth: int, acc) -> str:
         if (acc is None):
             return "emptyList()"
         else:
-            return xar_fmt_delim("listOf(", ")", reverse(acc), "    ", None, 96)
+            return xar_fmt_delim_packed("listOf(", ")", reverse(acc), "    ", None, 96)
     elif pairp(xs):
         return xar_kt_render_qq_list(tail(xs), env, stbl, depth, cons(xar_kt_render_qq(head(xs), env, stbl, depth), acc))
     else:
@@ -1287,7 +1287,14 @@ def xar_kt_render_std_builtin(hn: str, args, n: int, env, stbl):
         al_num_eq(n, 0)):
         return "emptyList()"
     elif (al_equal(hn, "list") or al_equal(hn, "vec") or al_equal(hn, "__xa_vec_lit")):
-        return xar_fmt_delim("listOf(", ")", xar_kt_render_expr_list(args, env, stbl, None), "    ", None, 96)
+        return xar_fmt_delim_packed(
+            "listOf(",
+            ")",
+            xar_kt_render_expr_list(args, env, stbl, None),
+            "    ",
+            None,
+            96
+        )
     elif (al_equal(hn, "make-map") and al_num_eq(n, 0)):
         return "emptyMap()"
     elif al_equal(hn, "map"):
@@ -1362,7 +1369,7 @@ def xar_kt_render_builtin_expr(expr, env, stbl) -> str:
     elif al_equal(hn, "__xar_t18b_dyn_call"):
         return xar_t18b_kt_dyn_call(args, env, stbl)
     elif ((not al_truthy(xar_go_special_head_p(hn))) and (not (xar_env_rmap(env).get(hn) is None))):
-        return xar_fmt_delim(
+        return xar_fmt_delim_packed(
             (xar_kt_env_lookup(hn, env, stbl) + "("),
             ")",
             xar_kt_render_expr_list(args, env, stbl, None),
@@ -1437,7 +1444,7 @@ def xar_kt_render_builtin_expr(expr, env, stbl) -> str:
             if (not (sa is None)):
                 return sa
             else:
-                return xar_fmt_delim(
+                return xar_fmt_delim_packed(
                     (xar_kt_env_lookup(hn, env, stbl) + "("),
                     ")",
                     xar_kt_render_expr_list(args, env, stbl, None),
@@ -1480,12 +1487,12 @@ def xar_kt_render_expr(expr, env, stbl) -> str:
         if (vals is None):
             return "emptyList()"
         else:
-            return xar_fmt_delim("listOf(", ")", vals, "    ", None, 96)
+            return xar_fmt_delim_packed("listOf(", ")", vals, "    ", None, 96)
     elif pairp(expr):
         if symbolp(head(expr)):
             return xar_kt_render_builtin_expr(expr, env, stbl)
         else:
-            return xar_fmt_delim(
+            return xar_fmt_delim_packed(
                 (xar_kt_wrap_recv(xar_kt_render_expr(head(expr), env, stbl)) + "("),
                 ")",
                 xar_kt_render_expr_list(tail(expr), env, stbl, None),

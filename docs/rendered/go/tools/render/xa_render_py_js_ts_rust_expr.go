@@ -1517,13 +1517,16 @@ func xarRenderCompoundExpr(expr any, env any, stbl any, lang any) any {
 	hd := alHead(expr)
 	args := alTail(expr)
 	hn := alStr(hd)
-	if alTruthy(xarPjtrMStrIn(hn, "let", "par-let", "let*", "mv-let", "bind", "case", "match", "recv-match")) {
+	if (alTruthy(xarPjtrMStrIn(hn, "let", "par-let", "let*", "mv-let", "bind", "case", "match", "recv-match")) ||
+		alTruthy(xarMonadicFormP(expr))) {
 		if alTruthy(xarStrEq2(lang, "js", "ts")) {
 			bstr := xarRenderStmts([]any{expr}, "ret", 1, env, stbl, lang, nil)
 			return alCat("(() => {\n", bstr, "})()")
 		} else if alEqual(lang, "rust") {
 			bstr := xarRenderStmts([]any{expr}, "ret", 1, env, stbl, lang, nil)
 			return alCat("{\n", bstr, "}")
+		} else if alTruthy(xarMonadicFormP(expr)) {
+			return xarPyMonadicExpr(expr, env, stbl)
 		} else if alTruthy(xarStrEq2(hn, "let", "par-let")) {
 			return xarPyLetExpr(alHead(args), alTail(args), env, stbl)
 		} else if alEqual(hn, "let*") {
@@ -2190,24 +2193,25 @@ func xarRenderCompoundCall(expr any, hd any, hn string, args any, n int64, env a
 		} else {
 			return alCat("(", stringJoin(vals, ", "), ")")
 		}
-	} else if alTruthy(xarPjtrMStrIn(
-		hn,
-		"let",
-		"par-let",
-		"let*",
-		"mv-let",
-		"bind",
-		"progn",
-		"with-arena",
-		"cond",
-		"case",
-		"match",
-		"recv-match",
-		"lambda",
-		"error",
-		"catch-return",
-		"return-val",
-	)) {
+	} else if (alTruthy(xarPjtrMStrIn(
+			hn,
+			"let",
+			"par-let",
+			"let*",
+			"mv-let",
+			"bind",
+			"progn",
+			"with-arena",
+			"cond",
+			"case",
+			"match",
+			"recv-match",
+			"lambda",
+			"error",
+			"catch-return",
+			"return-val",
+		)) ||
+		alTruthy(xarMonadicFormP(expr))) {
 		return xarRenderCompoundExpr(expr, env, stbl, lang)
 	} else if alTruthy(xarPjtrMStrIn(
 		hn,

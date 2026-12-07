@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 228 fns, 26 structs | 131 effectful]
+// [Alien pure view (go) | 230 fns, 26 structs | 133 effectful]
 // effects: spawn=9
 package acr_grpc
 
@@ -933,6 +933,7 @@ type GsConn struct {
 	GotSettings bool
 	GoawayIn bool
 	Wbuf []string
+	Wbytes int64
 	RoutesDispatch GsDisp
 	RoutesPaths map[string]int64
 	Opts GrpcServerOpts
@@ -946,8 +947,8 @@ type GsConn struct {
 	Idle []AlPid[GsWatchMsg]
 }
 
-func makeGsconn(tr h2.H2transport, dec h2.Hpackctx, enc h2.Hpackctx, streams map[int64]GsStream, lastSid int64, contSid int64, contChunks []string, contEs bool, connRecvWin int64, connUnacked int64, connSendWin int64, peerInitWin int64, peerMaxFrame int64, gotSettings bool, goawayIn bool, wbuf []string, routesDispatch GsDisp, routesPaths map[string]int64, opts GrpcServerOpts, peerCert string, prefaceUntil int64, contAt int64, progressAt int64, activity int64, rxProgress int64, watchers map[AlPid[GsWatchMsg]]int64, idle []AlPid[GsWatchMsg]) GsConn {
-	return GsConn{Tr: tr, Dec: dec, Enc: enc, Streams: streams, LastSid: lastSid, ContSid: contSid, ContChunks: contChunks, ContEs: contEs, ConnRecvWin: connRecvWin, ConnUnacked: connUnacked, ConnSendWin: connSendWin, PeerInitWin: peerInitWin, PeerMaxFrame: peerMaxFrame, GotSettings: gotSettings, GoawayIn: goawayIn, Wbuf: wbuf, RoutesDispatch: routesDispatch, RoutesPaths: routesPaths, Opts: opts, PeerCert: peerCert, PrefaceUntil: prefaceUntil, ContAt: contAt, ProgressAt: progressAt, Activity: activity, RxProgress: rxProgress, Watchers: watchers, Idle: idle}
+func makeGsconn(tr h2.H2transport, dec h2.Hpackctx, enc h2.Hpackctx, streams map[int64]GsStream, lastSid int64, contSid int64, contChunks []string, contEs bool, connRecvWin int64, connUnacked int64, connSendWin int64, peerInitWin int64, peerMaxFrame int64, gotSettings bool, goawayIn bool, wbuf []string, wbytes int64, routesDispatch GsDisp, routesPaths map[string]int64, opts GrpcServerOpts, peerCert string, prefaceUntil int64, contAt int64, progressAt int64, activity int64, rxProgress int64, watchers map[AlPid[GsWatchMsg]]int64, idle []AlPid[GsWatchMsg]) GsConn {
+	return GsConn{Tr: tr, Dec: dec, Enc: enc, Streams: streams, LastSid: lastSid, ContSid: contSid, ContChunks: contChunks, ContEs: contEs, ConnRecvWin: connRecvWin, ConnUnacked: connUnacked, ConnSendWin: connSendWin, PeerInitWin: peerInitWin, PeerMaxFrame: peerMaxFrame, GotSettings: gotSettings, GoawayIn: goawayIn, Wbuf: wbuf, Wbytes: wbytes, RoutesDispatch: routesDispatch, RoutesPaths: routesPaths, Opts: opts, PeerCert: peerCert, PrefaceUntil: prefaceUntil, ContAt: contAt, ProgressAt: progressAt, Activity: activity, RxProgress: rxProgress, Watchers: watchers, Idle: idle}
 }
 
 // Result of applying a SETTINGS payload: err is 0 or an HTTP/2 error code.
@@ -1349,7 +1350,10 @@ func gsEmitBound() int64 {
 // local
 // !caps: !e
 func gsPush(st GsConn, wire string) GsConn {
-	return gsconnWithWbuf(st, alCons(wire, gsconnWbuf(st)))
+	return gsconnWithWbytes(
+		gsconnWithWbuf(st, alCons(wire, gsconnWbuf(st))),
+		alWrap((gsconnWbytes(st) + alLen(wire))),
+	)
 }
 
 // HPACK-encode pairs (advancing the encoder state in wire order) and queue the header frames.
@@ -1521,24 +1525,20 @@ func gsStreamTail(st GsConn, sid int64) GsConn {
 	} else {
 		s := alGet(ss, sid)
 		w := gsstreamWaiter(s)
-		s1 := func() any {
-			if ((!(w == nil)) && (gsstreamOutBytes(s) < gsEmitBound())) {
-				gsAck(w, true)
-				return gsstreamWithWaiter(s, nil)
-			} else {
-				return s
-			}
-		}()
-		st1 := gsPut(st, sid, s1)
-		trl := gsstreamTrailers(s1)
-		if ((gsstreamOut(s1) == nil) && (!(trl == nil))) {
+		trl := gsstreamTrailers(s)
+		if ((gsstreamOut(s) == nil) && (!(trl == nil))) {
+			gsAck(w, true)
+			st1 := func() any { if (w == nil) { return st }; return gsPut(st, sid, gsstreamWithWaiter(s, nil)) }()
 			st2 := gsEmitHeaders(st1, sid, trl, true)
 			return gsDrop(
-				func() any { if alTruthy(gsstreamRemoteClosed(s1)) { return st2 }; return gsPush(st2, h2.acrH2FrameRstStream(sid, 0)) }(),
+				func() any { if alTruthy(gsstreamRemoteClosed(s)) { return st2 }; return gsPush(st2, h2.acrH2FrameRstStream(sid, 0)) }(),
 				sid,
 			)
+		} else if ((!(w == nil)) && (gsstreamOutBytes(s) < gsEmitBound())) {
+			gsAck(w, true)
+			return gsPut(st, sid, gsstreamWithWaiter(s, nil))
 		} else {
-			return st1
+			return st
 		}
 	}
 }
@@ -1551,11 +1551,12 @@ func gsDrainPass(st GsConn, sids []int64, progressed bool) GsPass {
 		return makeGspass(st, progressed)
 	} else {
 		sid := alHead(sids)
-		ss := gsconnStreams(st)
-		if (!(alHas(ss, sid))) {
+		s := alMapGetOr(gsconnStreams(st), sid, nil)
+		if ((s == nil) ||
+			((gsstreamOut(s) == nil) && (gsstreamTrailers(s) == nil) && (gsstreamWaiter(s) == nil))) {
 			return gsDrainPass(st, alTail(sids), progressed)
 		} else {
-			r := gsSendOne(st, sid, alGet(ss, sid))
+			r := gsSendOne(st, sid, s)
 			st1 := gsStreamTail(gspassSt(r), sid)
 			return gsDrainPass(st1, alTail(sids), alOr(progressed, func() any { return gspassProgressed(r) }))
 		}
@@ -3004,6 +3005,17 @@ func gsCancelAll(st GsConn, ks []int64) bool {
 	}
 }
 
+// Reset the wire batch after a successful write without copying an already-empty state.
+// local
+// !caps: !e
+func gsClearOut(st GsConn) GsConn {
+	if (gsconnWbuf(st) == nil) {
+		return st
+	} else {
+		return gsconnWithWbytes(gsconnWithWbuf(st, nil), 0)
+	}
+}
+
 // Flush the output buffer under budget ms (at least 1).
 // local
 // !caps: (!io !actors !try !e)
@@ -3019,6 +3031,15 @@ func gsWriteOutMs(st GsConn, ms int64) bool {
 			func() any { if (ms < 1) { return 1 }; return ms }(),
 		)
 	}
+}
+
+// Try to deliver already queued frames on input failure without holding teardown behind a slow peer.
+// local
+// !caps: (!io !actors !try !e)
+func gsInputClosed(st GsConn) *GsConn {
+	gsWriteOutMs(st, 1000)
+	gsShutdown(st)
+	return nil
 }
 
 // Flush the output buffer: bounded by the preface deadline until SETTINGS arrived, then 10 s per chunk.
@@ -3194,30 +3215,33 @@ func gsWithout(ws []AlPid[GsWatchMsg], w AlPid[GsWatchMsg], acc []AlPid[GsWatchM
 	}
 }
 
-// Handle protocol input, actor exits and timers while the coordinator owns the transport. seen is the
-// activity count at the last progress mark; an idle connection is closed with GOAWAY(NO_ERROR), and a
-// header block left unfinished (CONTINUATION pending) for 2 s is GOAWAY(PROTOCOL_ERROR).
+// Coalesce small writes across ready events in FIFO order, without waiting for more work. The
+// turn and byte caps bound control-frame delay; a full TLS plaintext record flushes immediately.
 // local
 // !caps: (!io !actors !e !try)
-func gsLoop(st GsConn, reader AlPid[GsReadAck], seen int64) AlSym {
+func gsLoop(st GsConn, reader AlPid[GsReadAck], seen int64, turn int64) AlSym {
 	now := net.acrMonotonicNs()
 	init := (!alTruthy(gsconnGotSettings(st)))
 	inCont := (!(gsconnContSid(st) == 0))
 	contUntil := func() any { if alTruthy(inCont) { return alWrap((gsconnContAt(st) + 2000000000)) }; return 0 }()
-	s0 := gsDrain(gsExpireDue(st, mapKeys(gsconnStreams(st)), now))
-	busy := gsBusyP(gsconnStreams(s0), mapKeys(gsconnStreams(s0)))
-	s := func() any { if (alTruthy(busy) || (!(gsconnActivity(s0) == seen))) { return gsconnWithProgressAt(s0, now) }; return s0 }()
-	ss := gsconnStreams(s)
+	s0 := gsExpireDue(st, mapKeys(gsconnStreams(st)), now)
+	sendable := gsSendableP(s0, mapKeys(gsconnStreams(s0)))
+	s1 := func() any { if alTruthy(sendable) { return gsDrain(s0) }; return s0 }()
+	ss := gsconnStreams(s1)
+	keys := mapKeys(ss)
+	busy := gsBusyP(ss, keys)
+	s := func() any { if (alTruthy(busy) || (!(gsconnActivity(s1) == seen))) { return gsconnWithProgressAt(s1, now) }; return s1 }()
 	idleNs := gsIdleNs(s)
 	idleAt := alWrap((gsconnProgressAt(s) + idleNs))
 	baseUntil := func() any { if alTruthy(init) { return gsconnPrefaceUntil(s) }; return idleAt }()
+	batch := ((turn > 0) && (gsconnWbytes(s) > 0) && (gsconnWbytes(s) < 16384))
 	until := func() any {
-		if alTruthy(gsSendableP(s, mapKeys(ss))) {
+		if (alTruthy(batch) || (alTruthy(sendable) && alTruthy(gsSendableP(s, keys)))) {
 			return now
 		} else {
 			return gsNextDeadline(
 				ss,
-				mapKeys(ss),
+				keys,
 				func() any { if alTruthy(inCont) { return gc.imin(baseUntil, contUntil) }; return baseUntil }(),
 				idleNs,
 			)
@@ -3232,15 +3256,22 @@ func gsLoop(st GsConn, reader AlPid[GsReadAck], seen int64) AlSym {
 	} else if ((!alTruthy(init)) && (!alTruthy(busy)) && (now >= idleAt)) {
 		gsFatal(s, 0, "idle timeout")
 		return alSym("idle-timeout")
-	} else if (!alTruthy(gsWriteOut(s))) {
+	} else if ((!alTruthy(batch)) && (!alTruthy(gsWriteOut(s)))) {
 		gsShutdown(s)
 		return alSym("write-failed")
 	} else {
-		s1 := gsconnWithWbuf(s, nil)
-		r := func() any {
+		var s2 GsConn = func() any { if alTruthy(batch) { return s }; return gsClearOut(s) }()
+		var r *GsConn = func() any {
 			__xar_msg := alRecvTimeout(gc.msUntil(until, net.acrMonotonicNs())) // recv-match
 			if __xar_msg == nil {
-				return s1
+				if (!alTruthy(batch)) {
+					return s2
+				} else if alTruthy(gsWriteOut(s2)) {
+					return gsClearOut(s2)
+				} else {
+					gsShutdown(s2)
+					return nil
+				}
 			} else {
 				__xar_m := alAt(__xar_msg, 1)
 				if __xar_v, ok := __xar_m.(GsInFrame); ok {
@@ -3249,10 +3280,9 @@ func gsLoop(st GsConn, reader AlPid[GsReadAck], seen int64) AlSym {
 					atNs := __xar_v.AtNs
 					_ = atNs
 					if alTruthy(gt.grpcSend(reader, GsReadNext{})) {
-						return gsOnFrame(gsCheckDeadlines(s1), frame, atNs)
+						return gsOnFrame(gsCheckDeadlines(s2), frame, atNs)
 					} else {
-						gsShutdown(s1)
-						return nil
+						return gsInputClosed(s2)
 					}
 				}
 				if __xar_v, ok := __xar_m.(GsInEnd); ok {
@@ -3261,10 +3291,9 @@ func gsLoop(st GsConn, reader AlPid[GsReadAck], seen int64) AlSym {
 					detail := __xar_v.Detail
 					_ = detail
 					if (code == 0) {
-						gsShutdown(s1)
-						return nil
+						return gsInputClosed(s2)
 					} else {
-						return gsFatal(s1, code, detail)
+						return gsFatal(s2, code, detail)
 					}
 				}
 				if (alIsPair(__xar_m) &&
@@ -3274,8 +3303,7 @@ func gsLoop(st GsConn, reader AlPid[GsReadAck], seen int64) AlSym {
 					p := alHead(alTail(__xar_m))
 					_ = p
 					if alEqual(p, reader) {
-						gsShutdown(s1)
-						return nil
+						return gsInputClosed(s2)
 					}
 				}
 				if (alIsPair(__xar_m) &&
@@ -3284,7 +3312,7 @@ func gsLoop(st GsConn, reader AlPid[GsReadAck], seen int64) AlSym {
 						(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
 					p := alHead(alTail(__xar_m))
 					_ = p
-					return gsWatcherDown(s1, p)
+					return gsWatcherDown(s2, p)
 				}
 				if __xar_v, ok := __xar_m.(GsEmit); ok {
 					sid := __xar_v.Sid
@@ -3295,14 +3323,14 @@ func gsLoop(st GsConn, reader AlPid[GsReadAck], seen int64) AlSym {
 					_ = replyTo
 					token := __xar_v.Token
 					_ = token
-					return gsOnEmit(gsCheckDeadlines(s1), sid, data, replyTo, token)
+					return gsOnEmit(gsCheckDeadlines(s2), sid, data, replyTo, token)
 				}
 				if __xar_v, ok := __xar_m.(GsEmitCancel); ok {
 					sid := __xar_v.Sid
 					_ = sid
 					token := __xar_v.Token
 					_ = token
-					return gsCancelEmit(s1, sid, token)
+					return gsCancelEmit(s2, sid, token)
 				}
 				if __xar_v, ok := __xar_m.(GsPull); ok {
 					sid := __xar_v.Sid
@@ -3311,14 +3339,14 @@ func gsLoop(st GsConn, reader AlPid[GsReadAck], seen int64) AlSym {
 					_ = replyTo
 					token := __xar_v.Token
 					_ = token
-					return gsOnPull(gsCheckDeadlines(s1), sid, replyTo, token)
+					return gsOnPull(gsCheckDeadlines(s2), sid, replyTo, token)
 				}
 				if __xar_v, ok := __xar_m.(GsPullCancel); ok {
 					sid := __xar_v.Sid
 					_ = sid
 					token := __xar_v.Token
 					_ = token
-					return gsCancelPull(s1, sid, token)
+					return gsCancelPull(s2, sid, token)
 				}
 				if __xar_v, ok := __xar_m.(GsFinish); ok {
 					sid := __xar_v.Sid
@@ -3333,15 +3361,15 @@ func gsLoop(st GsConn, reader AlPid[GsReadAck], seen int64) AlSym {
 					_ = unary
 					md := __xar_v.Trailers
 					_ = md
-					return gsOnFinish(gsFinishedBy(gsCheckDeadlines(s1), sid), sid, status, message, payload, unary, md)
+					return gsOnFinish(gsFinishedBy(gsCheckDeadlines(s2), sid), sid, status, message, payload, unary, md)
 				}
 				if __xar_v, ok := __xar_m.(GsWatchIdle); ok {
 					w := __xar_v.W
 					_ = w
-					return gsWatcherIdle(s1, w)
+					return gsWatcherIdle(s2, w)
 				}
 				if _, ok := __xar_m.(GsStop); ok {
-					return gsFatal(s1, 0, "server shutdown")
+					return gsFatal(s2, 0, "server shutdown")
 				}
 				return nil
 			}
@@ -3353,7 +3381,12 @@ func gsLoop(st GsConn, reader AlPid[GsReadAck], seen int64) AlSym {
 			gsShutdown(r)
 			return alSym("goaway")
 		} else {
-			return gsLoop(r, reader, gsconnActivity(s))
+			return gsLoop(
+				r,
+				reader,
+				gsconnActivity(s),
+				func() any { if alTruthy(batch) { return alWrap((turn - 1)) }; return 8 }(),
+			)
 		}
 	}
 }
@@ -3392,6 +3425,7 @@ func gsConnRun(tr h2.H2transport, dispatch GsDisp, paths map[string]int64, opts 
 		nil,
 		nil,
 		[]any{init},
+		alLen(init),
 		dispatch,
 		paths,
 		opts,
@@ -3405,7 +3439,7 @@ func gsConnRun(tr h2.H2transport, dispatch GsDisp, paths map[string]int64, opts 
 		nil,
 	)
 	monitor(reader)
-	return gsLoop(st, reader, 0)
+	return gsLoop(st, reader, 0, 0)
 }
 
 // Live connections: coordinator pid to its transport (closed by the manager if the coordinator crashes).

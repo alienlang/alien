@@ -156,6 +156,14 @@
          (equal (decode-result id (cat prefix neg h)) "mldsa: z out of range")
          (equal (decode-result id (cat prefix legal bad-h)) "mldsa: hint endpoint exceeds omega"))))
 
+;; True when the allocation-free decompose-ct equals high-bits / low-bits for r = i * step mod q, i in [i, n).
+(def- decompose-ct-agrees ((i i64) (n i64) (step i64) (g i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((r (fxmod (fx* i step) 8380417)))
+      (bind ((hi i64) (lo i64)) (n/decompose-ct r g)
+        (and (fx= hi (n/high-bits r g)) (fx= lo (n/low-bits r g)) (decompose-ct-agrees (fx+ i 1) n step g))))))
+
 ;; Check rounding ties, decomposition wraparound, canonical hints, and sampler failure paths.
 (def- boundaries () -> bool
   (let* ((a (n/power2-round 4096))
@@ -164,6 +172,8 @@
     (and (fx= (n/parts-hi a) 0) (fx= (n/parts-lo a) 4096)
          (fx= (n/parts-hi b) 1) (fx= (n/parts-lo b) -4095)
          (fx= (n/parts-hi c0) 0) (fx= (n/parts-lo c0) -1)
+         (decompose-ct-agrees 0 4096 2047 95232) (decompose-ct-agrees 0 4096 2047 261888)
+         (decompose-ct-agrees 8380000 8380417 1 95232) (decompose-ct-agrees 8380000 8380417 1 261888)
          (fx= (n/use-hint 1 8380416 95232) 43)
          (fx= (n/use-hint 1 8380416 261888) 15)
          (fx= (n/use-hint 1 190464 95232) 0)

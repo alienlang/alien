@@ -44,7 +44,8 @@ extern void isr_7(void), isr_8(void), isr_9(void), isr_10(void), isr_11(void), i
 extern void isr_14(void), isr_15(void), isr_16(void), isr_17(void), isr_18(void), isr_19(void), isr_20(void);
 extern void isr_21(void), isr_48(void), isr_64(void), isr_65(void), isr_255(void), isr_other(void);
 extern u8 u_spin[], u_count[], u_probe[], user_code_start[], ap_tramp_start[];
-extern u64 kernel_pml4[512], kernel_pdpt[512];
+extern u8 __kernel_text_start[], __kernel_text_end[], __kernel_ro_end[], __alien_leaves_vma[], __alien_leaves_end[];
+extern u64 kernel_pml4[512], kernel_pdpt[512], kernel_pd[512], kernel_pd_mmio[512];
 extern u32 boot_info;
 extern u8 __image_end[];
 
@@ -88,7 +89,8 @@ struct hvm_start_info {
 struct percpu {
     struct percpu *self;
     u64 cpu, apic, cr3;
-    volatile u64 online, timer_on, stopped, gs_ok, seen_cmd;
+    volatile u64 online, timer_on, stopped, gs_ok, prot_ok, seen_cmd;
+    volatile u64 cr0, cr4, efer, prot_gen;
     u64 tick_cycles, ticks, shoot_ipis, faults, kicks;
 } __attribute__((aligned(64)));
 
@@ -96,6 +98,9 @@ _Static_assert(sizeof(struct tss64) == 104, "x86 TSS layout");
 _Static_assert(sizeof(struct gate64) == 16, "x86 IDT gate layout");
 
 static struct percpu percpu[MAX_CPUS];
+static _Alignas(4096) u64 kernel_pt0[512];
+static _Alignas(4096) u64 kernel_pt2[512];
+static u64 cr4_prot_bits;
 static _Alignas(16) u64 gdt[MAX_CPUS][8];
 static _Alignas(16) struct tss64 tss[MAX_CPUS];
 static _Alignas(16) struct gate64 idt[256];
@@ -106,7 +111,7 @@ static _Alignas(64) u8 st[ST_LEN];
 static _Alignas(64) u8 mbox[MBOX_LEN];
 static _Alignas(16) u8 mem_caps[8 * 32], mem_objs[8 * 16];
 static volatile u32 sched_lock, print_lock;
-static volatile u64 sched_deadline, sched_cmd, sched_count;
+static volatile u64 sched_deadline, sched_cmd, sched_count, prot_req_gen;
 static u64 tsc_khz, lapic_khz, ncpu_req, ncpu, net_ok;
 static i64 net_rc;
 
@@ -134,6 +139,11 @@ static inline u64 rdtsc(void) {
     return ((u64)hi << 32) | lo;
 }
 static inline void pause(void) { __asm__ volatile("pause" ::: "memory"); }
+static inline u64 rdmsr(u32 msr) {
+    u32 lo, hi;
+    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+    return ((u64)hi << 32) | lo;
+}
 static inline void wrmsr(u32 msr, u64 v) {
     __asm__ volatile("wrmsr" : : "c"(msr), "a"((u32)v), "d"((u32)(v >> 32)));
 }
@@ -274,6 +284,61 @@ static void idt_init(void) {
     set_gate(VEC_KICK, isr_65, 2);
     set_gate(VEC_SPURIOUS, isr_255, 2);
 }
+/* Demote bootstrap huge pages containing kernel code and leaves to 4 KiB W^X pages,
+ * unmap page 0, and mark all remaining supervisor RAM and MMIO non-executable. */
+static void protect_kernel(void) {
+    const u64 nx = 1ull << 63, pg_base = 0x101ull; /* P | G */
+    u64 text_lo = (u64)(uintptr_t)__kernel_text_start;
+    u64 text_hi = (u64)(uintptr_t)__kernel_text_end;
+    u64 ro_hi = (u64)(uintptr_t)__kernel_ro_end;
+    u64 leaves_vma = (u64)(uintptr_t)__alien_leaves_vma;
+    u64 leaves_lo = leaves_vma & ~4095ull;
+    u64 leaves_hi = (u64)(uintptr_t)__alien_leaves_end;
+    int has_leaves = leaves_hi > leaves_vma;
+    kernel_pt0[0] = 0;
+    for (u64 i = 1; i < 512; ++i) {
+        u64 pa = i * 4096ull;
+        int exec = (pa == G_AP_TRAMP) || (pa >= text_lo && pa < text_hi);
+        int ro = pa >= text_hi && pa < ro_hi;
+        kernel_pt0[i] = pa | pg_base | (exec ? 0ull : ro ? nx : (2ull | nx));
+    }
+    for (u64 i = 0; i < 512; ++i) {
+        u64 pa = 0x400000ull + i * 4096ull;
+        int exec = has_leaves && pa >= leaves_lo && pa < leaves_hi;
+        kernel_pt2[i] = pa | pg_base | (exec ? 0ull : (2ull | nx));
+    }
+    kernel_pd[0] = (u64)(uintptr_t)kernel_pt0 | 3ull;
+    kernel_pd[1] |= nx;
+    kernel_pd[2] = (u64)(uintptr_t)kernel_pt2 | 3ull;
+    for (unsigned i = 3; i < 512; ++i) kernel_pd[i] |= nx;
+    for (unsigned i = 0; i < 512; ++i) kernel_pd_mmio[i] |= nx;
+    /* Toggle CR4.PGE to flush pre-existing global 2 MiB TLB entries on the BSP. */
+    u64 cr4;
+    __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
+    __asm__ volatile("mov %0, %%cr4" : : "r"(cr4 & ~0x80ull) : "memory");
+    __asm__ volatile("mov %0, %%cr4" : : "r"(cr4) : "memory");
+    write_cr3((u64)(uintptr_t)kernel_pml4);
+    u32 a, b, c, d;
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0u));
+    cr4_prot_bits = 0;
+    if (a >= 7) {
+        __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(7u), "c"(0u));
+        if (b & (1u << 7)) cr4_prot_bits |= (1ull << 20);  /* SMEP */
+        if (b & (1u << 20)) cr4_prot_bits |= (1ull << 21); /* SMAP */
+    }
+}
+/* Read back live CR0, CR4 and IA32_EFER on the current CPU and publish the protection snapshot. */
+static void record_cpu_prot(struct percpu *p) {
+    u64 cr0, cr4;
+    __asm__ volatile("mov %%cr0, %0; mov %%cr4, %1" : "=r"(cr0), "=r"(cr4));
+    u64 efer = rdmsr(0xc0000080u);
+    p->cr0 = cr0;
+    p->cr4 = cr4;
+    p->efer = efer;
+    p->prot_ok = ((cr0 & 0x1000aull) == 0x1000aull) && ((cr4 & cr4_prot_bits) == cr4_prot_bits) &&
+                 ((efer & 1ull) == 0) && kernel_pt0[0] == 0;
+    __atomic_store_n(&p->prot_gen, __atomic_load_n(&prot_req_gen, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+}
 static void cpu_init(unsigned c) {
     struct percpu *p = &percpu[c];
     struct tss64 *t = &tss[c];
@@ -313,6 +378,12 @@ static void cpu_init(unsigned c) {
                      :
                      : "m"(gdtr), "r"(0x30), "m"(idtr)
                      : "rax", "memory");
+    u64 cr0, cr4;
+    __asm__ volatile("mov %%cr0, %0; mov %%cr4, %1" : "=r"(cr0), "=r"(cr4));
+    cr0 |= 0x1000aull; /* WP | TS | MP */
+    cr4 |= cr4_prot_bits;
+    __asm__ volatile("mov %0, %%cr0; mov %1, %%cr4" : : "r"(cr0), "r"(cr4) : "memory");
+    record_cpu_prot(p);
     wrmsr(0xc0000101, (u64)(uintptr_t)p); /* IA32_GS_BASE */
     wrmsr(0xc0000102, 0);                 /* IA32_KERNEL_GS_BASE: the Ring-3 GS base */
     u64 self, idx;
@@ -388,12 +459,16 @@ static void switch_cr3(struct percpu *p, u64 cr3) {
         p->cr3 = cr3;
     }
 }
-static void stop_timer_if_idle(struct percpu *p, i64 next) {
-    if (next == -1 && g64(st, ST_STOP) != 0 && p->timer_on) {
+/* Mask the timer before EOI, then publish stopped with release ordering only after
+ * CR3, EOI and per-CPU accounting updates have finished. */
+static int begin_stop_if_idle(struct percpu *p, i64 next) {
+    if (next == -1 && __atomic_load_n((const u64 *)(st + ST_STOP), __ATOMIC_ACQUIRE) != 0 &&
+        __atomic_load_n(&p->timer_on, __ATOMIC_ACQUIRE)) {
         lapic_timer(LAPIC, LAPIC_LEN, LVT_MASKED | VEC_TIMER, 0);
-        p->timer_on = 0;
-        p->stopped = 1;
+        __atomic_store_n(&p->timer_on, 0, __ATOMIC_RELEASE);
+        return 1;
     }
+    return 0;
 }
 static void timer_tick(u64 *f, int eoi) {
     u64 t0 = rdtsc();
@@ -401,18 +476,19 @@ static void timer_tick(u64 *f, int eoi) {
     struct percpu *p = &percpu[c];
     if (c == 0 && sched_deadline && t0 >= sched_deadline) {
         sched_deadline = 0;
-        p64(st, ST_STOP, 1);
+        __atomic_store_n((u64 *)(st + ST_STOP), 1, __ATOMIC_RELEASE);
     }
     spin_lock(&sched_lock);
     i64 next = sched_tick(st, ST_LEN, f, CTX_BYTES, c);
     u64 cr3 = next >= 0 ? dom_cr3(next) : (u64)(uintptr_t)kernel_pml4;
     spin_unlock(&sched_lock);
     if (next < -1) panic("sched_tick rejected the scheduler table");
-    stop_timer_if_idle(p, next);
+    int stopping = begin_stop_if_idle(p, next);
     switch_cr3(p, cr3);
     if (eoi) lapic_eoi(LAPIC, LAPIC_LEN);
     p->tick_cycles += rdtsc() - t0;
     ++p->ticks;
+    if (stopping) __atomic_store_n(&p->stopped, 1, __ATOMIC_RELEASE);
 }
 static void domain_fault(u64 *f, u64 vec) {
     unsigned c = cpu_id();
@@ -424,9 +500,10 @@ static void domain_fault(u64 *f, u64 vec) {
     u64 cr3 = next >= 0 ? dom_cr3(next) : (u64)(uintptr_t)kernel_pml4;
     spin_unlock(&sched_lock);
     if (next < -1) panic("sched_fault rejected the fault");
-    ++p->faults;
-    stop_timer_if_idle(p, next);
+    int stopping = begin_stop_if_idle(p, next);
     switch_cr3(p, cr3);
+    ++p->faults;
+    if (stopping) __atomic_store_n(&p->stopped, 1, __ATOMIC_RELEASE);
 }
 /* Shootdown IPI: capture the request sequence first (acquire), then its address, flush, and acknowledge exactly
  * that sequence, so an acknowledgement can never cover an address this CPU has not flushed. */
@@ -460,6 +537,7 @@ void trap_dispatch(u64 *f) {
     else if (vec == VEC_SHOOT) shoot_ipi();
     else if (vec == VEC_KICK) {
         ++percpu[cpu_id()].kicks;
+        record_cpu_prot(&percpu[cpu_id()]);
         lapic_eoi(LAPIC, LAPIC_LEN);
         if (percpu[cpu_id()].timer_on) timer_tick(f, 0);
     } else if (vec == VEC_SPURIOUS) {
@@ -467,8 +545,8 @@ void trap_dispatch(u64 *f) {
     else kernel_trap(f);
 }
 static void start_timer(struct percpu *p, u64 count) {
-    p->stopped = 0;
-    p->timer_on = 1;
+    __atomic_store_n(&p->stopped, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->timer_on, 1, __ATOMIC_RELEASE);
     lapic_timer(LAPIC, LAPIC_LEN, LVT_PERIODIC | VEC_TIMER, (i64)count);
 }
 /* Idle loop of every AP: wakes on IPIs, starts its own LAPIC timer when the BSP posts a new command. */
@@ -477,8 +555,8 @@ static _Noreturn void ap_idle(struct percpu *p) {
         __asm__ volatile("sti; hlt; cli" ::: "memory");
         u64 cmd = __atomic_load_n(&sched_cmd, __ATOMIC_ACQUIRE); /* pairs with start_aps' release store */
         if (cmd != p->seen_cmd) {
-            p->seen_cmd = cmd;
             if ((cmd & 1) && (sched_count >> 32 & (1ull << p->cpu))) start_timer(p, sched_count & 0xffffffffu);
+            __atomic_store_n(&p->seen_cmd, cmd, __ATOMIC_RELEASE);
         }
     }
 }
@@ -531,6 +609,8 @@ static void st_reset(void) {
 }
 /* Posts a timer start to the APs in `mask` (each programs its own LAPIC) and kicks them out of HLT. */
 static void start_aps(u32 mask, u64 count) {
+    for (unsigned c = 1; c < ncpu; ++c)
+        if (mask & (1u << c)) __atomic_store_n(&percpu[c].stopped, 0, __ATOMIC_RELAXED);
     sched_count = ((u64)mask << 32) | count;
     __atomic_store_n(&sched_cmd, (sched_cmd | 1) + 2, __ATOMIC_RELEASE);
     for (unsigned c = 1; c < ncpu; ++c)
@@ -538,9 +618,12 @@ static void start_aps(u32 mask, u64 count) {
 }
 static int wait_stopped(u32 mask, u64 ms) {
     u64 t0 = rdtsc();
+    u64 want_cmd = __atomic_load_n(&sched_cmd, __ATOMIC_ACQUIRE);
     for (unsigned c = 0; c < ncpu; ++c) {
         if (!(mask & (1u << c))) continue;
-        while (!percpu[c].stopped || percpu[c].timer_on) {
+        while (!__atomic_load_n(&percpu[c].stopped, __ATOMIC_ACQUIRE) ||
+               __atomic_load_n(&percpu[c].timer_on, __ATOMIC_ACQUIRE) ||
+               (c > 0 && __atomic_load_n(&percpu[c].seen_cmd, __ATOMIC_ACQUIRE) != want_cmd)) {
             if (c) ipi_send(LAPIC, LAPIC_LEN, c, 0x4000 | VEC_KICK);
             delay_us(50);
             if (rdtsc() - t0 > ms * tsc_khz) return 0;
@@ -563,6 +646,73 @@ static void cmd_smp(void) {
     }
     print("\n");
 }
+static void cmd_prot(void) {
+    const u64 nx = 1ull << 63;
+    u64 want_gen = __atomic_add_fetch(&prot_req_gen, 1, __ATOMIC_RELEASE);
+    record_cpu_prot(&percpu[0]);
+    for (unsigned c = 1; c < ncpu; ++c) ipi_send(LAPIC, LAPIC_LEN, c, 0x4000 | VEC_KICK);
+    int synced = 1;
+    u64 t0 = rdtsc();
+    for (unsigned c = 1; c < ncpu; ++c) {
+        while (__atomic_load_n(&percpu[c].prot_gen, __ATOMIC_ACQUIRE) != want_gen) {
+            if (rdtsc() - t0 > 200ull * tsc_khz) {
+                synced = 0;
+                break;
+            }
+            pause();
+        }
+    }
+    int page0_ok = kernel_pt0[0] == 0;
+    u64 text_lo = (u64)(uintptr_t)__kernel_text_start;
+    u64 text_hi = (u64)(uintptr_t)__kernel_text_end;
+    u64 ro_hi = (u64)(uintptr_t)__kernel_ro_end;
+    u64 leaves_vma = (u64)(uintptr_t)__alien_leaves_vma;
+    u64 leaves_lo = leaves_vma & ~4095ull;
+    u64 leaves_hi = (u64)(uintptr_t)__alien_leaves_end;
+    int has_leaves = leaves_hi > leaves_vma;
+    int wx_ok = page0_ok;
+    for (u64 i = 1; i < 512; ++i) {
+        u64 pa = i * 4096ull, e = kernel_pt0[i];
+        int exec = (pa == G_AP_TRAMP) || (pa >= text_lo && pa < text_hi);
+        int ro = pa >= text_hi && pa < ro_hi;
+        u64 want = exec ? 0ull : ro ? nx : (2ull | nx);
+        if ((e & (2ull | nx)) != want) wx_ok = 0;
+    }
+    for (u64 i = 0; i < 512; ++i) {
+        u64 pa = 0x400000ull + i * 4096ull, e = kernel_pt2[i];
+        int exec = has_leaves && pa >= leaves_lo && pa < leaves_hi;
+        u64 want = exec ? 0ull : (2ull | nx);
+        if ((e & (2ull | nx)) != want) wx_ok = 0;
+    }
+    if ((kernel_pd[1] & nx) == 0) wx_ok = 0;
+    for (unsigned i = 3; i < 512; ++i)
+        if ((kernel_pd[i] & nx) == 0) wx_ok = 0;
+    for (unsigned i = 0; i < 512; ++i)
+        if ((kernel_pd_mmio[i] & nx) == 0) wx_ok = 0;
+    int cr0_ts_all = 1, cr4_all = 1, no_sce_all = 1, prot_all = 1;
+    int smep_all = (cr4_prot_bits & (1ull << 20)) != 0;
+    int smap_all = (cr4_prot_bits & (1ull << 21)) != 0;
+    for (unsigned c = 0; c < ncpu; ++c) {
+        u64 c0 = percpu[c].cr0, c4 = percpu[c].cr4, ef = percpu[c].efer;
+        if ((c0 & 0x1000aull) != 0x1000aull) cr0_ts_all = 0;
+        if ((c4 & cr4_prot_bits) != cr4_prot_bits) cr4_all = 0;
+        if (!(c4 & (1ull << 20))) smep_all = 0;
+        if (!(c4 & (1ull << 21))) smap_all = 0;
+        if ((ef & 1ull) != 0) no_sce_all = 0;
+        if (!percpu[c].prot_ok) prot_all = 0;
+    }
+    int ok = synced && page0_ok && wx_ok && cr0_ts_all && cr4_all && no_sce_all && prot_all;
+    print(ok ? "prot ok" : "prot fail");
+    kv("cpus", ncpu);
+    kv("cr0_ts", (u64)cr0_ts_all);
+    kv("smep", (u64)smep_all);
+    kv("smap", (u64)smap_all);
+    kv("wx", (u64)wx_ok);
+    kv("no_sce", (u64)no_sce_all);
+    print(" page0=");
+    print(page0_ok ? "unmapped" : "mapped");
+    print("\n");
+}
 
 /* Preemptive round robin: domain 0 spins forever on vCPU 0; odd counters share vCPU 0, even ones float. */
 static void cmd_sched(u64 ms, u64 ncount, u64 quantum_us) {
@@ -578,7 +728,7 @@ static void cmd_sched(u64 ms, u64 ncount, u64 quantum_us) {
     sched_deadline = t0 + ms * tsc_khz;
     start_aps(all & ~1u, count);
     start_timer(&percpu[0], count);
-    while (!percpu[0].stopped) __asm__ volatile("sti; hlt; cli" ::: "memory");
+    while (!__atomic_load_n(&percpu[0].stopped, __ATOMIC_ACQUIRE)) __asm__ volatile("sti; hlt; cli" ::: "memory");
     u64 elapsed = rdtsc() - t0;
     if (!wait_stopped(all, 2000)) panic("an AP did not stop its scheduler");
     u64 total = 0, minc = ~0ull, ticks = 0, sw = 0, idle = 0, cyc = 0, migr = 0;
@@ -769,7 +919,7 @@ static void cmd_shoot(u64 iters) {
         if (s > 1) panic("stale TLB read after the shootdown acknowledgement");
         shoot_arm(nprobe);
     }
-    p64(st, ST_STOP, 1);
+    __atomic_store_n((u64 *)(st + ST_STOP), 1, __ATOMIC_RELEASE);
     if (!wait_stopped(apmask, 2000)) panic("an AP did not stop its scheduler");
     u64 acks = 0;
     for (unsigned c = 1; c < ncpu; ++c) acks += percpu[c].shoot_ipis;
@@ -912,6 +1062,7 @@ static void dispatch(char *line) {
     const char *cmd = word(&rest);
     if (!*cmd) return;
     if (eq(cmd, "smp")) cmd_smp();
+    else if (eq(cmd, "prot")) cmd_prot();
     else if (eq(cmd, "sched")) {
         u64 ms = arg(&rest, 200), n = arg(&rest, 6), q = arg(&rest, 1000);
         cmd_sched(ms, n, q);
@@ -928,7 +1079,7 @@ static void dispatch(char *line) {
     } else if (eq(cmd, "halt")) {
         print("halt\n");
         poweroff(0);
-    } else if (eq(cmd, "help")) print("help smp sched shoot net netcap trap halt\n");
+    } else if (eq(cmd, "help")) print("help smp prot sched shoot net netcap trap halt\n");
     else print("error: unknown command\n");
 }
 
@@ -939,6 +1090,7 @@ _Noreturn void kernel_main(void) {
     out8(0x21, 0xff);
     out8(0xa1, 0xff);
     idt_init();
+    protect_kernel();
     cpu_init(0);
     percpu[0].online = 1;
     lapic_calibrate();

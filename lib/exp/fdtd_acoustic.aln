@@ -199,12 +199,15 @@
                     (let* ((cx (m2/fdtd-cpml-coeffs w px dx dt c-max))
                            (cy (m2/fdtd-cpml-coeffs h py dy dt c-max))
                            ((lv m2/FdtdLimits) (cast lim)))
-                      (r/Ok (make-acoustic2d nx ny dx dy dt bc-x bc-y pml-width 0 0.0
-                              c-cp r-cp bulk k-dt bx by
-                              (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0)
-                              (f64-vec-make (fx* (fx* 2 px) h) 0.0) (f64-vec-make (fx* (fx* 2 px) h) 0.0)
-                              (f64-vec-make (fx* (fx* 2 py) w) 0.0) (f64-vec-make (fx* (fx* 2 py) w) 0.0)
-                              cx cy lv))))))))))))
+                      (if (not (and (or (fx= px 0) (fx= (len cx) (fx* 6 w)))
+                                    (or (fx= py 0) (fx= (len cy) (fx* 6 h)))))
+                        (r/Err "acoustic2d: CPML coefficients out of representable range")
+                        (r/Ok (make-acoustic2d nx ny dx dy dt bc-x bc-y pml-width 0 0.0
+                                c-cp r-cp bulk k-dt bx by
+                                (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0)
+                                (f64-vec-make (fx* (fx* 2 px) h) 0.0) (f64-vec-make (fx* (fx* 2 px) h) 0.0)
+                                (f64-vec-make (fx* (fx* 2 py) w) 0.0) (f64-vec-make (fx* (fx* 2 py) w) 0.0)
+                                cx cy lv)))))))))))))
 
   ;; Construct a validated uniform 2D acoustic FDTD grid with constant sound speed c0 and density rho0.
   (def (acoustic2d-init-uniform pol) ((nx int) (ny int) (dx f64) (dy f64) (dt f64) (c0 f64) (rho0 f64)
@@ -930,18 +933,20 @@
              (w (to-i64 (acoustic2d-nx s)))
              (h (to-i64 (acoustic2d-ny s)))
              (n (fx* w h))
-             (ns (len sources)))
+             (ns (len sources))
+             (st0 (to-i64 (acoustic2d-step-count s))))
         (bind (mc ms) (m2/fdtd-limits-budgets (acoustic2d-limits s))
           (cond
             ((not (and (fx>= nsteps 0) (fx<= nsteps ms) (fx>= nw-req 1) (fx<= nw-req 8)
+                       (fx<= (fx+ st0 nsteps) 1000000000000)
+                       (m2/fdtd-nonneg? (f64* (f64 (fx+ st0 nsteps)) (acoustic2d-dt s)))
                        (ac-srcs-ok? sources w h 0 ns)))
-             (r/Err "acoustic2d: step budget, worker count, or source bounds invalid"))
+             (r/Err "acoustic2d: step budget, time range, worker count, or source bounds invalid"))
             ((fx= nsteps 0) (r/Ok s))
             (t
              (let* ((c (make-acctx-from s))
                     ((sv-ok (vec m2/FdtdSource)) (cast sources))
                     (nw (if (fx< nw-req h) nw-req h))
-                    (st0 (to-i64 (acoustic2d-step-count s)))
                     (res
                       (if (fx<= nw 1)
                         (run-ac-serial (clone-vec (acoustic2d-pressure s)) (clone-vec (acoustic2d-vx s))
@@ -969,15 +974,19 @@
                (match res
                  ((r/Err e) (r/Err e))
                  ((r/Ok f)
-                  (let ((p1 (acfields-p f)) (vx1 (acfields-vx f)) (vy1 (acfields-vy f)))
-                    (if (and (m2/fdtd-all-in-scale? p1 0 n) (m2/fdtd-all-in-scale? vx1 0 n) (m2/fdtd-all-in-scale? vy1 0 n))
+                  (let ((p1 (acfields-p f)) (vx1 (acfields-vx f)) (vy1 (acfields-vy f))
+                        (ppx1 (acfields-pp-x f)) (pvxx1 (acfields-pvx-x f))
+                        (ppy1 (acfields-pp-y f)) (pvyy1 (acfields-pvy-y f)))
+                    (if (and (m2/fdtd-all-in-scale? p1 0 n) (m2/fdtd-all-in-scale? vx1 0 n) (m2/fdtd-all-in-scale? vy1 0 n)
+                             (m2/fdtd-all-in-scale? ppx1 0 (len ppx1)) (m2/fdtd-all-in-scale? pvxx1 0 (len pvxx1))
+                             (m2/fdtd-all-in-scale? ppy1 0 (len ppy1)) (m2/fdtd-all-in-scale? pvyy1 0 (len pvyy1)))
                       (let ((st1 (fx+ st0 nsteps)))
                         (r/Ok (make-acoustic2d (acoustic2d-nx s) (acoustic2d-ny s) (acoustic2d-dx s) (acoustic2d-dy s)
                                 (acoustic2d-dt s) (acoustic2d-bc-x s) (acoustic2d-bc-y s) (acoustic2d-pml-width s)
                                 st1 (f64* (f64 st1) (acoustic2d-dt s))
                                 (acoustic2d-c s) (acoustic2d-rho s) (acoustic2d-bulk s)
                                 (acoustic2d-k-dt s) (acoustic2d-bx s) (acoustic2d-by s) p1 vx1 vy1
-                                (acfields-pp-x f) (acfields-pvx-x f) (acfields-pp-y f) (acfields-pvy-y f)
+                                ppx1 pvxx1 ppy1 pvyy1
                                 (acoustic2d-cpml-x s) (acoustic2d-cpml-y s) (acoustic2d-limits s))))
                       (r/Err "acoustic2d: numerical overflow during stepping"))))))))))))
 
