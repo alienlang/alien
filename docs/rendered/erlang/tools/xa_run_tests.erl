@@ -2867,6 +2867,7 @@ xrt_fmt_check_test_files() ->
     [
         "tests/exp_prox_opt_test.aln",
         "tests/exp_prox_opt_edge_test.aln",
+        "tests/compiler/p10_phi_clo_sroa_test.aln",
         "tests/multi_target/p10_a64_codegen_w2_test.aln",
         "tests/tooling_harness_check.aln",
         "tests/t2_cli_flags.aln",
@@ -3413,6 +3414,18 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
             "air-m6-selfhost",
             "",
             al_vec([Repo, NeedCd, "air-m6s", xrt_aln_script(Repo, "tests/air_m6_selfhost.aln", nil), EnvS])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "p10-phi-clo-sroa",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "p10pcs",
+                xrt_aln_script(Repo, "tests/compiler/p10_phi_clo_sroa_test.aln", nil),
+                EnvS
+            ])
         )
     ].
 

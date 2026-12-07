@@ -2819,17 +2819,17 @@
     (if (fx= (map-len targets) 0) funcs
       (xa-air-opt-h-known-clo-fns funcs targets nil))))
 
-;; Specialize known scalar calls before the existing sequential AIR-H inliner.
+;; Specialize known scalar calls and escape-free local closures before the existing sequential AIR-H inliner.
 (def xa-air-opt-h-inline-m4b-fns (funcs data-kinds)
-  (xa-air-opt-h-inline-local-fns (xa-air-opt-h-known-clo-local funcs) data-kinds))
+  (xa-air-opt-h-inline-local-fns (xa-air-sroa-clo-fns (xa-air-opt-h-known-clo-local funcs) data-kinds) data-kinds))
 
-;; Module-level AIR-H inlining pass, sharing immutable data with every function.
+;; Module-level AIR-H inlining pass (escape-free local closures devirtualized first), sharing immutable data.
 (def xa-air-opt-h-inline-mod (hmod)
   (if (not (and (pairp hmod) (eq (car hmod) 'air-mod)))
     hmod
     (let* ((funcs (xa-air-mod-funcs hmod))
            (data-kinds (xa-air-opt-h-inline-build-data-kinds (xa-air-mod-data hmod) (map)))
-           (nfuns (xa-air-opt-h-inline-local-fns funcs data-kinds)))
+           (nfuns (xa-air-opt-h-inline-local-fns (xa-air-sroa-clo-fns funcs data-kinds) data-kinds)))
       (if (eq nfuns funcs)
         hmod
         (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) nfuns (xa-air-mod-attrs hmod))))))

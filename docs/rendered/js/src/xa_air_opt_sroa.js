@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 101 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 248 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1179,17 +1179,38 @@ function xaAirSroaClassifyEdge(bname, args, j, ctx, good, bad) {
     const rn = ((nm === null) ? null : ((nth(1n, ctx)).get(nm) ?? null));
     const pn = xaAirSroaParamNameAt(ctx, bname, j);
     const ok = (
-      al_bool((rn === null)) ||
-      (
-        al_bool((!good.has(rn))) ||
-        (
-          al_bool((!(pn === null))) &&
-          (al_bool((nth(4n, ctx)).has(pn)) && al_equal(((nth(1n, ctx)).get(pn) ?? null), rn))
+      (rn === null)
+        ? true
+        : (
+          (!good.has(rn))
+            ? true
+            : (
+              ((!(pn === null)) && (nth(4n, ctx)).has(pn) && al_equal(((nth(1n, ctx)).get(pn) ?? null), rn))
+                ? true
+                : xaAirSroaGrpEdgeP(ctx, good, pn, rn)
+            )
         )
-      )
     );
     return xaAirSroaClassifyEdge(bname, tail(args), al_wrap((j + 1n)), ctx, good, (al_truthy(ok) ? bad : mapPut(bad, rn, true)));
   }
+}
+
+/** True when root `rn` may flow into active phi-group parameter `pn`: a parameter or feeding root of the same group. */
+function xaAirSroaGrpEdgeP(ctx, good, pn, rn) {
+  const gid = ((pn === null) ? null : ((nth(6n, ctx)).get(pn) ?? null));
+  return (
+    (!(gid === null))
+      ? (
+        good.has(pn)
+          ? (
+            al_equal(((nth(6n, ctx)).get(rn) ?? null), gid)
+              ? true
+              : xaAirSroaIntInP(gid, ((nth(7n, ctx)).get(rn) ?? null))
+          )
+          : null
+      )
+      : null
+  );
 }
 
 /** Name of parameter `j` of block `bname`, or nil. */
@@ -1265,10 +1286,65 @@ function xaAirSroaSolve(ctx, good, fuel) {
   const reach = xaAirSroaReach([xaAirBlkName(al_vec_ref(blocks, 0n))], blocks, nth(3n, ctx), nth(2n, cs), new Map());
   const cr = xaAirSroaClassify(blocks, 0n, nb, ctx, good, cs, reach, new Map(), new Map());
   const dr = xaAirSroaDropBad(nth(5n, ctx), nth(0n, cr), good, null);
-  if ((al_truthy(tail(dr)) && (fuel > 0n) && (al_len(head(dr)) > 0n))) {
-    return xaAirSroaSolve(ctx, head(dr), al_wrap((fuel - 1n)));
+  const gp = xaAirSroaGrpProp(mapKeys(nth(8n, ctx)), nth(8n, ctx), head(dr), null);
+  const chg = al_or(tail(dr), () => tail(gp));
+  if ((al_truthy(chg) && (fuel > 0n) && (al_len(head(gp)) > 0n))) {
+    return xaAirSroaSolve(ctx, head(gp), al_wrap((fuel - 1n)));
   } else {
-    return [(al_truthy(tail(dr)) ? new Map() : good), cs, reach, nth(1n, cr)];
+    return [(al_truthy(chg) ? new Map() : good), cs, reach, nth(1n, cr)];
+  }
+}
+
+/**
+ * Drops every parameter of a phi group that has a parameter or feeding root outside the active set. Returns
+ * `(good . removed-any)`.
+ */
+function xaAirSroaGrpProp(gids, gmem, good, chg) {
+  if ((gids === null)) {
+    return cons(good, chg);
+  } else {
+    const m = (gmem.get(head(gids)) ?? null);
+    const dead = (
+      al_bool((!(al_truthy(xaAirSroaAllInP(head(m), good))))) ||
+      al_bool((!(al_truthy(xaAirSroaAllInP(tail(m), good)))))
+    );
+    const live = xaAirSroaAnyInP(head(m), good);
+    if ((al_truthy(dead) && al_truthy(live))) {
+      return xaAirSroaGrpProp(tail(gids), gmem, xaAirSroaDelAll(head(m), good), true);
+    } else {
+      return xaAirSroaGrpProp(tail(gids), gmem, good, chg);
+    }
+  }
+}
+
+/** True when the set `s` holds every name of `xs`. */
+function xaAirSroaAllInP(xs, s) {
+  if ((xs === null)) {
+    return true;
+  } else if ((!s.has(head(xs)))) {
+    return null;
+  } else {
+    return xaAirSroaAllInP(tail(xs), s);
+  }
+}
+
+/** True when the set `s` holds some name of `xs`. */
+function xaAirSroaAnyInP(xs, s) {
+  if ((xs === null)) {
+    return null;
+  } else if (s.has(head(xs))) {
+    return true;
+  } else {
+    return xaAirSroaAnyInP(tail(xs), s);
+  }
+}
+
+/** Removes every name of `xs` from the set `s`. */
+function xaAirSroaDelAll(xs, s) {
+  if ((xs === null)) {
+    return s;
+  } else {
+    return xaAirSroaDelAll(tail(xs), (s.has(head(xs)) ? mapDel(s, head(xs)) : s));
   }
 }
 
@@ -1296,6 +1372,8 @@ function xaAirSroaPlan(names, ctx, good, acts, tbl) {
 function xaAirSroaPlanDels(keys, act) {
   if ((keys === null)) {
     return act;
+  } else if ((head(keys) === null)) {
+    return xaAirSroaPlanDels(tail(keys), act);
   } else {
     return xaAirSroaPlanDels(tail(keys), mapPut(act, head(keys), sym("del")));
   }
@@ -1355,37 +1433,64 @@ function xaAirSroaIntInP(j, xs) {
   }
 }
 
-/** Substitutes operands, dropping the arguments of removed parameters inside block references. */
-function xaAirSroaSubstOps(ops, subst, drop, acc) {
+/** Substitutes operands under the plan `tbl`, dropping or expanding the arguments of removed or split parameters. */
+function xaAirSroaSubstOps(ops, tbl, acc) {
   if ((ops === null)) {
     return reverse(acc);
   } else {
     const op = head(ops);
     const tag = (pairp(op) ? head(op) : null);
-    return xaAirSroaSubstOps(tail(ops), subst, drop, cons(
-      (al_eq(tag, sym("var")) ? xaAirSroaResolve(op, subst, 64n) : (al_eq(tag, sym("blk-ref")) ? xaAirSroaSubstBlkRef(op, subst, drop) : ((al_eq(tag, sym("sw-arm")) && al_eq(xaAirVOpTag(nth(2n, op)), sym("blk-ref"))) ? [sym("sw-arm"), nth(1n, op), xaAirSroaSubstBlkRef(nth(2n, op), subst, drop)] : op))),
+    return xaAirSroaSubstOps(tail(ops), tbl, cons(
+      (al_eq(tag, sym("var")) ? xaAirSroaResolve(op, nth(1n, tbl), 64n) : (al_eq(tag, sym("blk-ref")) ? xaAirSroaSubstBlkRef(op, tbl) : ((al_eq(tag, sym("sw-arm")) && al_eq(xaAirVOpTag(nth(2n, op)), sym("blk-ref"))) ? [sym("sw-arm"), nth(1n, op), xaAirSroaSubstBlkRef(nth(2n, op), tbl)] : op))),
       acc
     ));
   }
 }
 
-/** Block reference with the arguments of its target's removed parameters dropped and the rest substituted. */
-function xaAirSroaSubstBlkRef(op, subst, drop) {
+/** Block reference with the arguments of its target's removed parameters dropped, split ones expanded, rest substituted. */
+function xaAirSroaSubstBlkRef(op, tbl) {
   return [
     sym("blk-ref"),
     nth(1n, op),
-    xaAirSroaDropArgs(nth(2n, op), 0n, (drop.get(nth(1n, op)) ?? null), subst, null)
+    xaAirSroaDropArgs(nth(2n, op), 0n, ((nth(3n, tbl)).get(nth(1n, op)) ?? null), ((nth(4n, tbl)).get(nth(1n, op)) ?? null), tbl, null)
   ];
 }
 
-/** Block-reference argument list without the dropped indices, the rest substituted. */
-function xaAirSroaDropArgs(args, j, dj, subst, acc) {
+/** Block-reference argument list without the dropped indices `dj`, split indices `sp` expanded, the rest substituted. */
+function xaAirSroaDropArgs(args, j, dj, sp, tbl, acc) {
+  const se = ((args === null) ? null : xaAirSroaAssq(j, sp));
   if ((args === null)) {
     return reverse(acc);
   } else if (al_truthy(xaAirSroaIntInP(j, dj))) {
-    return xaAirSroaDropArgs(tail(args), al_wrap((j + 1n)), dj, subst, acc);
+    return xaAirSroaDropArgs(tail(args), al_wrap((j + 1n)), dj, sp, tbl, acc);
+  } else if ((!(se === null))) {
+    return xaAirSroaDropArgs(tail(args), al_wrap((j + 1n)), dj, sp, tbl, xaAirSroaExpand(head(args), tail(se), tbl, acc));
   } else {
-    return xaAirSroaDropArgs(tail(args), al_wrap((j + 1n)), dj, subst, cons(xaAirSroaResolve(head(args), subst, 64n), acc));
+    return xaAirSroaDropArgs(tail(args), al_wrap((j + 1n)), dj, sp, tbl, cons(xaAirSroaResolve(head(args), nth(1n, tbl), 64n), acc));
+  }
+}
+
+/** Entry `(j . specs)` of a split list, or nil. */
+function xaAirSroaAssq(j, sp) {
+  if ((sp === null)) {
+    return null;
+  } else if ((head(head(sp)) === j)) {
+    return head(sp);
+  } else {
+    return xaAirSroaAssq(j, tail(sp));
+  }
+}
+
+/** Pushes the field operands (spec order) of the root an argument into a split parameter aliases onto `acc`. */
+function xaAirSroaExpand(op, specs, tbl, acc) {
+  if ((specs === null)) {
+    return acc;
+  } else {
+    const ctx = nth(5n, tbl);
+    const r = ((nth(0n, ctx)).get(((nth(1n, ctx)).get(xaAirSroaVname(op)) ?? null)) ?? null);
+    const k = nth(0n, head(specs));
+    const f = ((k === -1n) ? nth(0n, xaAirSroaRElems(r)) : ((k === -2n) ? nth(1n, xaAirSroaRElems(r)) : tail((xaAirSroaRSlots(r).get(k) ?? null))));
+    return xaAirSroaExpand(op, tail(specs), tbl, cons(xaAirSroaResolve(f, nth(1n, tbl), 64n), acc));
   }
 }
 
@@ -1439,7 +1544,7 @@ function xaAirSroaRwInsts(insts, i, n, b, tbl, acc) {
         xaAirMkInst(
           xaAirInstDsts(ins),
           xaAirInstOp(ins),
-          xaAirSroaSubstOps(xaAirInstArgs(ins), subst, nth(3n, tbl), null),
+          xaAirSroaSubstOps(xaAirInstArgs(ins), tbl, null),
           xaAirSroaFacts(xaAirInstFacts(ins), subst, nth(2n, tbl), null),
           xaAirInstSrc(ins),
           xaAirInstAttrs(ins)
@@ -1450,15 +1555,20 @@ function xaAirSroaRwInsts(insts, i, n, b, tbl, acc) {
   }
 }
 
-/** Block parameters without the dropped indices, the `len-of` facts of the rest renamed like instruction facts. */
-function xaAirSroaRwParams(ps, j, dj, tbl, acc) {
+/**
+ * Block parameters without the dropped indices, split ones replaced by their field parameters, the `len-of` facts of
+ * the rest renamed like instruction facts.
+ */
+function xaAirSroaRwParams(ps, j, dj, sp, tbl, acc) {
   if ((ps === null)) {
     return reverse(acc);
   } else if (al_truthy(xaAirSroaIntInP(j, dj))) {
-    return xaAirSroaRwParams(tail(ps), al_wrap((j + 1n)), dj, tbl, acc);
+    return xaAirSroaRwParams(tail(ps), al_wrap((j + 1n)), dj, sp, tbl, acc);
+  } else if ((!(xaAirSroaAssq(j, sp) === null))) {
+    return xaAirSroaRwParams(tail(ps), al_wrap((j + 1n)), dj, sp, tbl, xaAirSroaSpecParams(tail(xaAirSroaAssq(j, sp)), acc));
   } else {
     const p = head(ps);
-    return xaAirSroaRwParams(tail(ps), al_wrap((j + 1n)), dj, tbl, cons(
+    return xaAirSroaRwParams(tail(ps), al_wrap((j + 1n)), dj, sp, tbl, cons(
       (
         (pairp(tail(p)) && pairp(tail(tail(p))))
           ? [nth(0n, p), nth(1n, p), xaAirSroaFacts(nth(2n, p), nth(1n, tbl), nth(2n, tbl), null)]
@@ -1483,14 +1593,14 @@ function xaAirSroaRwBlocks(blocks, b, nb, reach, cb, tbl, acc) {
       const term = xaAirOptCfoldTerm(xaAirBlkTerm(blk), cb);
       const nterm = xaAirMkTerm(
         xaAirTermOp(term),
-        xaAirSroaSubstOps(xaAirTermArgs(term), nth(1n, tbl), nth(3n, tbl), null),
+        xaAirSroaSubstOps(xaAirTermArgs(term), tbl, null),
         xaAirTermSrc(term),
         xaAirTermAttrs(term)
       );
       const nblk = xaAirMkBlk(
         xaAirBlkId(blk),
         bname,
-        xaAirSroaRwParams(xaAirBlkParams(blk), 0n, ((nth(3n, tbl)).get(bname) ?? null), tbl, null),
+        xaAirSroaRwParams(xaAirBlkParams(blk), 0n, ((nth(3n, tbl)).get(bname) ?? null), ((nth(4n, tbl)).get(bname) ?? null), tbl, null),
         xaAirListToVec(xaAirSroaRwInsts(insts, 0n, al_len(insts), b, tbl, null)),
         nterm,
         xaAirBlkAttrs(blk)
@@ -1519,10 +1629,23 @@ function xaAirSroaAllGood(names, good) {
 }
 
 /**
- * One SROA round over a function: discovery, aliasing, the escape fixed point and the rewrite. Returns `fn` itself when
- * no root survives.
+ * One SROA round over a function, retried on a loop-versioned copy when nothing changes (extending the guard tails of
+ * this pass invocation only when `tails-ok`). Returns `fn` itself when no root survives.
  */
-function xaAirSroaRound(fn) {
+function xaAirSroaRound(fn, tailsOk) {
+  const r = xaAirSroaRoundCore(fn);
+  if (al_eq(r, fn)) {
+    return xaAirSroaVersionTry(fn, tailsOk);
+  } else {
+    return r;
+  }
+}
+
+/**
+ * One SROA round without loop versioning: discovery, aliasing, loop-carried phi groups, the escape fixed point and
+ * the rewrite. Returns `fn` itself when no root survives.
+ */
+function xaAirSroaRoundCore(fn) {
   const blocks = xaAirFnBlocks(fn);
   const nb = al_len(blocks);
   const disc = xaAirSroaDiscover(blocks, nb);
@@ -1531,40 +1654,2232 @@ function xaAirSroaRound(fn) {
     return fn;
   } else {
     const cfg = xaAirSroaCfgLoop(blocks, 0n, nb, new Map(), new Map());
-    const af = xaAirSroaAliasFix(blocks, head(cfg), tail(cfg), nth(2n, disc), xaAirSroaSeedAlias(names, new Map()), new Map(), 8n);
+    const af0 = xaAirSroaAliasFix(blocks, head(cfg), tail(cfg), nth(2n, disc), xaAirSroaSeedAlias(names, new Map()), new Map(), 8n);
+    const gx = xaAirSroaGx(blocks, nb, cfg, head(af0), disc);
+    const af = (
+      (nth(5n, gx) === null)
+        ? af0
+        : xaAirSroaAliasFix(blocks, head(cfg), tail(cfg), nth(2n, disc), xaAirSroaSeedAlias(nth(1n, gx), new Map()), new Map(), 8n)
+    );
     const blkidx = xaAirSroaBlkidx(blocks, 0n, nb, new Map());
-    const ctx = [nth(0n, disc), head(af), blocks, blkidx, tail(af), names];
-    const sv = xaAirSroaSolve(ctx, xaAirSroaAllGood(names, new Map()), al_wrap((xaListLen(names) + 1n)));
-    const good = nth(0n, sv);
-    if ((al_len(good) === 0n)) {
+    const ctx = [
+      nth(0n, gx),
+      head(af),
+      blocks,
+      blkidx,
+      tail(af),
+      nth(1n, gx),
+      nth(2n, gx),
+      nth(3n, gx),
+      nth(4n, gx)
+    ];
+    const sv = xaAirSroaSolve(ctx, xaAirSroaAllGood(nth(1n, gx), new Map()), al_wrap((2n * al_wrap((xaListLen(nth(1n, gx)) + 1n)))));
+    if ((al_len(nth(0n, sv)) === 0n)) {
       return fn;
     } else {
-      const t0 = xaAirSroaPlan(names, ctx, good, nth(3n, sv), [new Map(), new Map(), new Map(), new Map()]);
-      const dd = xaAirSroaPlanAliases(mapKeys(head(af)), ctx, good, new Map(), new Map());
-      const tbl = [nth(0n, t0), nth(1n, t0), head(dd), tail(dd)];
-      return xaAirOptRebuildFn(
-        fn,
-        xaAirSroaRwBlocks(blocks, 0n, nb, nth(2n, sv), nth(2n, nth(1n, sv)), tbl, null)
-      );
+      return xaAirSroaApply(fn, blocks, nb, ctx, af, gx, sv);
+    }
+  }
+}
+
+/** Rewrites `fn` under the solved active set `sv`: deletions, field substitutions, dropped and split parameters. */
+function xaAirSroaApply(fn, blocks, nb, ctx, af, gx, sv) {
+  const good = nth(0n, sv);
+  const t0 = xaAirSroaPlan(nth(5n, ctx), ctx, good, nth(3n, sv), [new Map(), new Map(), new Map(), new Map()]);
+  const dd = xaAirSroaPlanAliases(mapKeys(head(af)), ctx, good, new Map(), new Map());
+  const tbl = [
+    nth(0n, t0),
+    nth(1n, t0),
+    head(dd),
+    tail(dd),
+    xaAirSroaPlanSplit(nth(5n, gx), good, new Map()),
+    ctx
+  ];
+  return xaAirOptRebuildFn(
+    fn,
+    xaAirSroaRwBlocks(blocks, 0n, nb, nth(2n, sv), nth(2n, nth(1n, sv)), tbl, null)
+  );
+}
+
+/** Split table of the surviving group parameters `(p bname j specs)`: block name -> list of `(j . specs)`. */
+function xaAirSroaPlanSplit(ps, good, spl) {
+  if ((ps === null)) {
+    return spl;
+  } else {
+    const e = head(ps);
+    return xaAirSroaPlanSplit(tail(ps), good, (
+      good.has(nth(0n, e))
+        ? mapPut(spl, nth(1n, e), cons(cons(nth(2n, e), nth(3n, e)), (spl.get(nth(1n, e)) ?? null)))
+        : spl
+    ));
+  }
+}
+
+/** Field parameters `(name type)` of one split parameter's specs `((slot type name) ...)`, pushed onto `acc`. */
+function xaAirSroaSpecParams(specs, acc) {
+  if ((specs === null)) {
+    return acc;
+  } else {
+    return xaAirSroaSpecParams(tail(specs), cons([nth(2n, head(specs)), nth(1n, head(specs)), null], acc));
+  }
+}
+
+/** Records the `h.const` symbol or fixnum operand of each destination of one block's instructions into `cvm`. */
+function xaAirSroaCvInsts(insts, i, n, cvm) {
+  if ((i >= n)) {
+    return cvm;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const d0 = xaAirSroaDst1(ins);
+    const args = xaAirInstArgs(ins);
+    const a0 = (pairp(args) ? head(args) : null);
+    const ok = (
+      al_bool((!(d0 === null))) &&
+      (
+        al_equal(al_str(xaAirInstOp(ins)), "h.const") &&
+        (pairp(a0) && (al_eq(head(a0), sym("imm-sym")) || al_bool((!(xaAirSroaImmInt(a0) === null)))))
+      )
+    );
+    return xaAirSroaCvInsts(insts, al_wrap((i + 1n)), n, (al_truthy(ok) ? mapPut(cvm, d0, a0) : cvm));
+  }
+}
+
+/** Symbol and fixnum constants of every `h.const` destination of a function. */
+function xaAirSroaCvScan(blocks, b, nb, cvm) {
+  if ((b >= nb)) {
+    return cvm;
+  } else {
+    const insts = xaAirBlkInsts(al_vec_ref(blocks, b));
+    return xaAirSroaCvScan(blocks, al_wrap((b + 1n)), nb, xaAirSroaCvInsts(insts, 0n, al_len(insts), cvm));
+  }
+}
+
+/** Constant immediate a field operand stands for (a symbol or fixnum immediate, or an `h.const` of one), or nil. */
+function xaAirSroaOpConst(op, cvm) {
+  const tag = (pairp(op) ? head(op) : null);
+  if (al_eq(tag, sym("var"))) {
+    return (cvm.get(nth(1n, op)) ?? null);
+  } else if (al_eq(tag, sym("imm-sym"))) {
+    return op;
+  } else if ((!(xaAirSroaImmInt(op) === null))) {
+    return op;
+  } else {
+    return null;
+  }
+}
+
+/** Adds the names one block defines (parameters and destinations) to the set `s`. */
+function xaAirSroaDefsInsts(insts, i, n, s) {
+  if ((i >= n)) {
+    return s;
+  } else {
+    return xaAirSroaDefsInsts(insts, al_wrap((i + 1n)), n, xaAirSroaDefsDsts(xaAirInstDsts(al_vec_ref(insts, i)), s));
+  }
+}
+
+/** Adds the destination names of `ds` (or block parameters) to the set `s`. */
+function xaAirSroaDefsDsts(ds, s) {
+  if ((ds === null)) {
+    return s;
+  } else {
+    return xaAirSroaDefsDsts(tail(ds), mapPut(s, nth(0n, head(ds)), true));
+  }
+}
+
+/** Every SSA name the blocks define (rebuilt here because an inliner may leave the value table stale). */
+function xaAirSroaDefnames(blocks, b, nb, s) {
+  if ((b >= nb)) {
+    return s;
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const insts = xaAirBlkInsts(blk);
+    return xaAirSroaDefnames(blocks, al_wrap((b + 1n)), nb, xaAirSroaDefsInsts(insts, 0n, al_len(insts), xaAirSroaDefsDsts(xaAirBlkParams(blk), s)));
+  }
+}
+
+/** Adds the terminator edges of `ops` leaving block `b` to `inc` as `target -> list of (b . args)`. */
+function xaAirSroaIncEdges(ops, b, inc) {
+  if ((ops === null)) {
+    return inc;
+  } else {
+    const op = head(ops);
+    const tag = (pairp(op) ? head(op) : null);
+    if (al_eq(tag, sym("blk-ref"))) {
+      return xaAirSroaIncEdges(tail(ops), b, mapPut(inc, nth(1n, op), cons(cons(b, nth(2n, op)), (inc.get(nth(1n, op)) ?? null))));
+    } else if (al_eq(tag, sym("sw-arm"))) {
+      return xaAirSroaIncEdges(cons(nth(2n, op), tail(ops)), b, inc);
+    } else {
+      return xaAirSroaIncEdges(tail(ops), b, inc);
+    }
+  }
+}
+
+/** Terminator edges into every block with their source block index. */
+function xaAirSroaIncSrc(blocks, b, nb, inc) {
+  if ((b >= nb)) {
+    return inc;
+  } else {
+    return xaAirSroaIncSrc(blocks, al_wrap((b + 1n)), nb, xaAirSroaIncEdges(xaAirTermArgs(xaAirBlkTerm(al_vec_ref(blocks, b))), b, inc));
+  }
+}
+
+/** True when every incoming edge `(src . args)` of `es` carries exactly `n` arguments. */
+function xaAirSroaSrcLensP(es, n) {
+  if ((es === null)) {
+    return true;
+  } else if ((!(xaListLen(tail(head(es))) === n))) {
+    return null;
+  } else {
+    return xaAirSroaSrcLensP(tail(es), n);
+  }
+}
+
+/** Adds the unaliased `val` parameters of one block to the candidates `cand` (name -> (block . index)). */
+function xaAirSroaGcParams(ps, j, bname, alias, cand) {
+  if ((ps === null)) {
+    return cand;
+  } else {
+    const nm = xaAirVParamName(head(ps));
+    return xaAirSroaGcParams(tail(ps), al_wrap((j + 1n)), bname, alias, (
+      (al_equal(al_str(xaAirVParamType(head(ps))), "val") && (!alias.has(nm)))
+        ? mapPut(cand, nm, cons(bname, j))
+        : cand
+    ));
+  }
+}
+
+/** Candidate phi parameters: unaliased `val` parameters of blocks eligible for aliasing with uniform incoming edges. */
+function xaAirSroaGcBlocks(blocks, b, nb, inc, badt, alias, cand) {
+  if ((b >= nb)) {
+    return cand;
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const bname = xaAirBlkName(blk);
+    const ps = xaAirBlkParams(blk);
+    const es = (inc.get(bname) ?? null);
+    return xaAirSroaGcBlocks(blocks, al_wrap((b + 1n)), nb, inc, badt, alias, (
+      ((ps === null) ||
+        (es === null) ||
+        badt.has(bname) ||
+        (!(al_truthy(xaAirSroaSrcLensP(es, xaListLen(ps))))))
+        ? cand
+        : xaAirSroaGcParams(ps, 0n, bname, alias, cand)
+    ));
+  }
+}
+
+/**
+ * Class of an incoming argument of a candidate: 'param (a candidate), 'root (an alias of a discovered root), 'ext (a
+ * variable passed by a source block of the set `ext-ok`, or by any block when it is `t`), or nil.
+ */
+function xaAirSroaArgClass(op, src, alias, roots, cand, extOk) {
+  const nm = xaAirSroaVname(op);
+  if ((nm === null)) {
+    return null;
+  } else if (cand.has(nm)) {
+    return sym("param");
+  } else if ((alias.has(nm) && roots.has((alias.get(nm) ?? null)))) {
+    return sym("root");
+  } else if (((!(extOk === null)) && (al_eq(extOk, true) || extOk.has(src)))) {
+    return sym("ext");
+  } else {
+    return null;
+  }
+}
+
+/** True when argument `j` of every incoming edge of `es` classifies. */
+function xaAirSroaGcArgsOk(es, j, alias, roots, cand, extOk) {
+  if ((es === null)) {
+    return true;
+  } else if ((xaAirSroaArgClass(nth(j, tail(head(es))), head(head(es)), alias, roots, cand, extOk) === null)) {
+    return null;
+  } else {
+    return xaAirSroaGcArgsOk(tail(es), j, alias, roots, cand, extOk);
+  }
+}
+
+/** One greatest-fixed-point sweep dropping candidates with an unclassifiable incoming argument. Returns (cand . changed). */
+function xaAirSroaGcSweep(names, inc, alias, roots, cand, extOk, chg) {
+  if ((names === null)) {
+    return cons(cand, chg);
+  } else {
+    const pj = (cand.get(head(names)) ?? null);
+    if (((pj === null) ||
+      al_truthy(xaAirSroaGcArgsOk((inc.get(head(pj)) ?? null), tail(pj), alias, roots, cand, extOk)))) {
+      return xaAirSroaGcSweep(tail(names), inc, alias, roots, cand, extOk, chg);
+    } else {
+      return xaAirSroaGcSweep(tail(names), inc, alias, roots, mapDel(cand, head(names)), extOk, true);
+    }
+  }
+}
+
+/** Coinductive candidate set: sweeps until stable, or no candidate when `fuel` runs out first. */
+/** @param {bigint} fuel */
+function xaAirSroaGcFix(names, inc, alias, roots, cand, extOk, fuel) {
+  const r = xaAirSroaGcSweep(names, inc, alias, roots, cand, extOk, null);
+  if ((!al_truthy(tail(r)))) {
+    return head(r);
+  } else if ((fuel > 0n)) {
+    return xaAirSroaGcFix(names, inc, alias, roots, head(r), extOk, al_wrap((fuel - 1n)));
+  } else {
+    return new Map();
+  }
+}
+
+/** Appends `(p . q)` for every incoming argument `j` of `es` that names a candidate `q`. */
+function xaAirSroaGcPairsEs(es, j, p, cand, acc) {
+  if ((es === null)) {
+    return acc;
+  } else {
+    const q = xaAirSroaVname(nth(j, tail(head(es))));
+    return xaAirSroaGcPairsEs(tail(es), j, p, cand, (((!(q === null)) && cand.has(q)) ? cons(cons(p, q), acc) : acc));
+  }
+}
+
+/** Parameter flow pairs `(p . q)`: candidate `q` passed into candidate `p`. */
+function xaAirSroaGcPairs(names, inc, cand, acc) {
+  if ((names === null)) {
+    return acc;
+  } else {
+    const pj = (cand.get(head(names)) ?? null);
+    return xaAirSroaGcPairs(tail(names), inc, cand, (
+      (pj === null)
+        ? acc
+        : xaAirSroaGcPairsEs((inc.get(head(pj)) ?? null), tail(pj), head(names), cand, acc)
+    ));
+  }
+}
+
+/** Initial component labels: the k-th name gets label k. */
+/** @param {bigint} k */
+function xaAirSroaLabInit(names, k, lab) {
+  if ((names === null)) {
+    return lab;
+  } else {
+    return xaAirSroaLabInit(tail(names), al_wrap((k + 1n)), mapPut(lab, head(names), k));
+  }
+}
+
+/** One label sweep: both ends of each pair take the smaller label. Returns (lab . changed). */
+function xaAirSroaLabSweep(pairs, lab, chg) {
+  if ((pairs === null)) {
+    return cons(lab, chg);
+  } else {
+    const p = head(head(pairs));
+    const q = tail(head(pairs));
+    const a = (lab.get(p) ?? null);
+    const b = (lab.get(q) ?? null);
+    if ((a === b)) {
+      return xaAirSroaLabSweep(tail(pairs), lab, chg);
+    } else if ((a < b)) {
+      return xaAirSroaLabSweep(tail(pairs), mapPut(lab, q, a), true);
+    } else {
+      return xaAirSroaLabSweep(tail(pairs), mapPut(lab, p, b), true);
+    }
+  }
+}
+
+/** Connected-component labels of the flow pairs (bounded sweeps; an unconverged split only forms smaller groups). */
+/** @param {bigint} fuel */
+function xaAirSroaLabFix(pairs, lab, fuel) {
+  const r = xaAirSroaLabSweep(pairs, lab, null);
+  if ((al_truthy(tail(r)) && (fuel > 0n))) {
+    return xaAirSroaLabFix(pairs, head(r), al_wrap((fuel - 1n)));
+  } else {
+    return head(r);
+  }
+}
+
+/** Surviving candidates grouped by label: label -> list of names. */
+function xaAirSroaLabGroups(names, lab, cand, acc) {
+  if ((names === null)) {
+    return acc;
+  } else if ((!cand.has(head(names)))) {
+    return xaAirSroaLabGroups(tail(names), lab, cand, acc);
+  } else {
+    const l = (lab.get(head(names)) ?? null);
+    return xaAirSroaLabGroups(tail(names), lab, cand, mapPut(acc, l, cons(head(names), (acc.get(l) ?? null))));
+  }
+}
+
+/** Feeding roots of argument `j` of the edges `es` (a set) and whether an entry value feeds it. Returns (fs . ext). */
+function xaAirSroaGfEs(es, j, alias, roots, cand, fs, ext) {
+  if ((es === null)) {
+    return cons(fs, ext);
+  } else {
+    const op = nth(j, tail(head(es)));
+    const cl = xaAirSroaArgClass(op, head(head(es)), alias, roots, cand, true);
+    return xaAirSroaGfEs(tail(es), j, alias, roots, cand, (al_eq(cl, sym("root")) ? mapPut(fs, (alias.get(xaAirSroaVname(op)) ?? null), true) : fs), (al_truthy(ext) ? ext : al_eq(cl, sym("ext"))));
+  }
+}
+
+/** Feeding roots and entry-value flag of the parameters `ps` of one group. Returns (fs . ext). */
+function xaAirSroaGf(ps, inc, alias, roots, cand, acc) {
+  if ((ps === null)) {
+    return acc;
+  } else {
+    const pj = (cand.get(head(ps)) ?? null);
+    return xaAirSroaGf(tail(ps), inc, alias, roots, cand, xaAirSroaGfEs((inc.get(head(pj)) ?? null), tail(pj), alias, roots, cand, head(acc), tail(acc)));
+  }
+}
+
+/** True when every slot of `keys` has the same type in slot maps `a` and `b`. */
+function xaAirSroaSlotsMatch(keys, a, b) {
+  if ((keys === null)) {
+    return true;
+  } else if ((!(b.has(head(keys)) &&
+    al_equal(head((a.get(head(keys)) ?? null)), head((b.get(head(keys)) ?? null)))))) {
+    return null;
+  } else {
+    return xaAirSroaSlotsMatch(tail(keys), a, b);
+  }
+}
+
+/** True when every feeding root of `fs` has the kind, pointer tag, header and slot layout of `r0`. */
+function xaAirSroaShapesOk(fs, roots, r0) {
+  if ((fs === null)) {
+    return true;
+  } else {
+    const r = (roots.get(head(fs)) ?? null);
+    return (
+      al_equal(xaAirSroaRKind(r), xaAirSroaRKind(r0))
+        ? (
+          al_equal(xaAirSroaRTag(r), xaAirSroaRTag(r0))
+            ? (
+              al_equal(xaAirSroaRHdr(r), xaAirSroaRHdr(r0))
+                ? (
+                  (al_len(xaAirSroaRSlots(r)) === al_len(xaAirSroaRSlots(r0)))
+                    ? (
+                      al_truthy(xaAirSroaSlotsMatch(mapKeys(xaAirSroaRSlots(r0)), xaAirSroaRSlots(r0), xaAirSroaRSlots(r)))
+                        ? xaAirSroaShapesOk(tail(fs), roots, r0)
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/** Constant of slot `k` agreed on by every feeding root of `fs`, or nil. */
+function xaAirSroaSlotConst(fs, roots, k, cvm, c) {
+  if ((fs === null)) {
+    return c;
+  } else {
+    const x = xaAirSroaOpConst(tail(((xaAirSroaRSlots((roots.get(head(fs)) ?? null))).get(k) ?? null)), cvm);
+    if (((x === null) || ((!(c === null)) && (!(al_equal(x, c)))))) {
+      return null;
+    } else {
+      return xaAirSroaSlotConst(tail(fs), roots, k, cvm, x);
     }
   }
 }
 
 /**
- * Repeats SROA rounds (bounded by `fuel`) so a record that only escaped into another record's fields (`Point` inside
- * `Rect`) is replaced once its container is gone.
+ * Splits the slots of the group shape into `(consts . fields)`: consts maps a slot to `(type . immediate)`, fields lists
+ * the varying `(slot . type)` in slot order.
+ */
+function xaAirSroaSlotSplit(keys, r0, fs, roots, cvm, consts, fields) {
+  if ((keys === null)) {
+    return cons(consts, reverse(fields));
+  } else {
+    const k = head(keys);
+    const ty = head((xaAirSroaRSlots(r0).get(k) ?? null));
+    const c = xaAirSroaSlotConst(fs, roots, k, cvm, null);
+    if ((c === null)) {
+      return xaAirSroaSlotSplit(tail(keys), r0, fs, roots, cvm, consts, cons(cons(k, ty), fields));
+    } else {
+      return xaAirSroaSlotSplit(tail(keys), r0, fs, roots, cvm, mapPut(consts, k, cons(ty, c)), fields);
+    }
+  }
+}
+
+/** True when block `bname` lies on a CFG cycle (it is reachable from one of its successors). */
+function xaAirSroaOnCycleP(bname, blocks, blkidx) {
+  const bi = (blkidx.get(bname) ?? null);
+  return (
+    al_bool((!(bi === null))) &&
+    al_bool((xaAirSroaReach(xaAirSroaSuccNames(al_vec_ref(blocks, bi), new Map()), blocks, blkidx, new Map(), new Map())).has(bname))
+  );
+}
+
+/** True when some parameter of `ps` belongs to a block on a CFG cycle (the group is loop-carried). */
+function xaAirSroaLoopGrpP(ps, cand, blocks, blkidx) {
+  if ((ps === null)) {
+    return null;
+  } else if (al_truthy(xaAirSroaOnCycleP(head((cand.get(head(ps)) ?? null)), blocks, blkidx))) {
+    return true;
+  } else {
+    return xaAirSroaLoopGrpP(tail(ps), cand, blocks, blkidx);
+  }
+}
+
+/**
+ * One phi group `(ps fs fields consts r0 ext)` from a component `ps`, or nil without a uniformly shaped feeding root, a
+ * parameter on a CFG cycle, or (unless `ext-ok`) with an entry value feeding it.
+ */
+function xaAirSroaMkGroup(ps, bx, inc, alias, roots, cand, cvm, extOk) {
+  const fe = xaAirSroaGf(ps, inc, alias, roots, cand, cons(new Map(), null));
+  const fs = mapKeys(head(fe));
+  const r0 = ((fs === null) ? null : (roots.get(head(fs)) ?? null));
+  if (((r0 === null) ||
+    (al_truthy(tail(fe)) && (!al_truthy(extOk))) ||
+    (!(al_truthy(xaAirSroaShapesOk(fs, roots, r0)))) ||
+    (!(al_truthy(xaAirSroaLoopGrpP(ps, cand, head(bx), tail(bx))))))) {
+    return null;
+  } else {
+    const sp = (
+      al_equal(xaAirSroaRKind(r0), "pair")
+        ? cons(new Map(), [cons(-1n, "val"), cons(-2n, "val")])
+        : xaAirSroaSlotSplit(mapKeys(xaAirSroaRSlots(r0)), r0, fs, roots, cvm, new Map(), null)
+    );
+    if ((xaListLen(tail(sp)) > 16n)) {
+      return null;
+    } else {
+      return [ps, fs, tail(sp), head(sp), r0, tail(fe)];
+    }
+  }
+}
+
+/** Builds the groups of every component label of `labs`. */
+function xaAirSroaMkGroups(labs, gm, bx, inc, alias, roots, cand, cvm, extOk, acc) {
+  if ((labs === null)) {
+    return acc;
+  } else {
+    const g = xaAirSroaMkGroup((gm.get(head(labs)) ?? null), bx, inc, alias, roots, cand, cvm, extOk);
+    return xaAirSroaMkGroups(tail(labs), gm, bx, inc, alias, roots, cand, cvm, extOk, ((g === null) ? acc : cons(g, acc)));
+  }
+}
+
+/**
+ * Phi groups of a function: candidate parameters every incoming edge feeds with a root alias or another candidate
+ * (greatest fixed point), split into connected components. Returns `(cand . groups)`.
+ */
+function xaAirSroaGroups(blocks, nb, inc, badt, alias, roots, cvm, extOk) {
+  const cand0 = xaAirSroaGcBlocks(blocks, 0n, nb, inc, badt, alias, new Map());
+  const names = mapKeys(cand0);
+  const n = al_wrap((xaListLen(names) + 1n));
+  if ((names === null)) {
+    return cons(cand0, null);
+  } else {
+    const cand = xaAirSroaGcFix(names, inc, alias, roots, cand0, extOk, n);
+    const pairs = xaAirSroaGcPairs(names, inc, cand, null);
+    const lab = xaAirSroaLabFix(pairs, xaAirSroaLabInit(names, 0n, new Map()), n);
+    const gm = xaAirSroaLabGroups(names, lab, cand, new Map());
+    return cons(
+      cand,
+      xaAirSroaMkGroups(mapKeys(gm), gm, cons(blocks, xaAirSroaBlkidx(blocks, 0n, nb, new Map())), inc, alias, roots, cand, cvm, extOk, null)
+    );
+  }
+}
+
+/** Field specs `((slot type name) ...)` of group parameter `p` with fresh names. Returns (specs . taken). */
+/** @param {bigint} k */
+function xaAirSroaFnames(fields, p, vt, taken, k, acc) {
+  if ((fields === null)) {
+    return cons(reverse(acc), taken);
+  } else {
+    const nm = xaAirOptLicmFresh(p, "_sr", k, vt, taken);
+    return xaAirSroaFnames(tail(fields), p, vt, mapPut(taken, nm, true), al_wrap((k + 1n)), cons([head(head(fields)), tail(head(fields)), nm], acc));
+  }
+}
+
+/** Slot map of a group parameter's root record: the constants plus one field variable per spec. */
+function xaAirSroaSpecSlots(specs, slots) {
+  if ((specs === null)) {
+    return slots;
+  } else {
+    return xaAirSroaSpecSlots(tail(specs), mapPut(slots, nth(0n, head(specs)), cons(nth(1n, head(specs)), [sym("var"), nth(2n, head(specs))])));
+  }
+}
+
+/** Root record of a group parameter: the group shape read through its field variables (no defining instruction). */
+function xaAirSroaPseudoRoot(r0, consts, specs) {
+  if (al_equal(xaAirSroaRKind(r0), "pair")) {
+    return xaAirSroaMkRoot("pair", 1n, null, new Map(), [[sym("var"), nth(2n, nth(0n, specs))], [sym("var"), nth(2n, nth(1n, specs))]], null, null, null);
+  } else {
+    return xaAirSroaMkRoot(xaAirSroaRKind(r0), xaAirSroaRTag(r0), xaAirSroaRHdr(r0), xaAirSroaSpecSlots(specs, consts), null, null, null, null);
+  }
+}
+
+/** Adds the parameters of group `g` (number `gid`) to the extension `(roots names gmap gfeed gmem psplit taken)`. */
+function xaAirSroaGxParams(ps, g, gid, cand, vt, gx) {
+  if ((ps === null)) {
+    return gx;
+  } else {
+    const p = head(ps);
+    const fr = xaAirSroaFnames(nth(2n, g), p, vt, nth(6n, gx), 0n, null);
+    const pj = (cand.get(p) ?? null);
+    return xaAirSroaGxParams(tail(ps), g, gid, cand, vt, [
+      mapPut(nth(0n, gx), p, xaAirSroaPseudoRoot(nth(4n, g), nth(3n, g), head(fr))),
+      cons(p, nth(1n, gx)),
+      mapPut(nth(2n, gx), p, gid),
+      nth(3n, gx),
+      nth(4n, gx),
+      cons([p, head(pj), tail(pj), head(fr)], nth(5n, gx)),
+      tail(fr)
+    ]);
+  }
+}
+
+/** Records group `gid` as a group of each feeding root of `fs`. */
+function xaAirSroaGxFeed(fs, gid, gfeed) {
+  if ((fs === null)) {
+    return gfeed;
+  } else {
+    return xaAirSroaGxFeed(tail(fs), gid, mapPut(gfeed, head(fs), cons(gid, (gfeed.get(head(fs)) ?? null))));
+  }
+}
+
+/** Adds every group of `gs` to the extension. */
+/** @param {bigint} gid */
+function xaAirSroaGxLoop(gs, gid, cand, vt, gx) {
+  if ((gs === null)) {
+    return gx;
+  } else {
+    const g = head(gs);
+    const gx1 = xaAirSroaGxParams(nth(0n, g), g, gid, cand, vt, gx);
+    return xaAirSroaGxLoop(tail(gs), al_wrap((gid + 1n)), cand, vt, [
+      nth(0n, gx1),
+      nth(1n, gx1),
+      nth(2n, gx1),
+      xaAirSroaGxFeed(nth(1n, g), gid, nth(3n, gx1)),
+      mapPut(nth(4n, gx1), gid, cons(nth(0n, g), nth(1n, g))),
+      nth(5n, gx1),
+      nth(6n, gx1)
+    ]);
+  }
+}
+
+/**
+ * Phi-group extension of the discovered roots: `(roots names gmap gfeed gmem psplit taken)`, where group parameters
+ * become roots of their own read through fresh field variables.
+ */
+function xaAirSroaGx(blocks, nb, cfg, alias, disc) {
+  const gr = xaAirSroaGroups(blocks, nb, xaAirSroaIncSrc(blocks, 0n, nb, new Map()), tail(cfg), alias, nth(0n, disc), xaAirSroaCvScan(blocks, 0n, nb, new Map()), null);
+  const gx0 = [nth(0n, disc), nth(1n, disc), new Map(), new Map(), new Map(), null, new Map()];
+  if ((tail(gr) === null)) {
+    return gx0;
+  } else {
+    return xaAirSroaGxLoop(tail(gr), 0n, head(gr), xaAirSroaDefnames(blocks, 0n, nb, new Map()), gx0);
+  }
+}
+
+/** Gives a function whose entry block is a loop header a fresh parameter-passing entry block (`fn` when it is not). */
+function xaAirSroaEntrySplit(fn) {
+  const blocks = xaAirFnBlocks(fn);
+  const nb = al_len(blocks);
+  const inc = head(xaAirSroaCfgLoop(blocks, 0n, nb, new Map(), new Map()));
+  if ((!(inc.has(xaAirBlkName(al_vec_ref(blocks, 0n)))))) {
+    return fn;
+  } else {
+    return xaAirOptRebuildFn(
+      fn,
+      xaAirListToVec(
+        xaAirOptLicmEntryPre(
+          xaAirOptLicmVecToList(blocks, al_wrap((nb - 1n)), null),
+          null,
+          xaAirSroaBlkidx(blocks, 0n, nb, new Map()),
+          xaAirSroaDefnames(blocks, 0n, nb, new Map())
+        )
+      )
+    );
+  }
+}
+
+/** Versioned group parameters of the groups `gs` fed by an entry value: block name -> (index -> group). */
+function xaAirSroaVpMap(gs, cand, vp) {
+  if ((gs === null)) {
+    return vp;
+  } else {
+    return xaAirSroaVpMap(tail(gs), cand, (al_truthy(nth(5n, head(gs))) ? xaAirSroaVpParams(nth(0n, head(gs)), head(gs), cand, vp) : vp));
+  }
+}
+
+/** Adds each parameter of group `g` to the versioning map. */
+function xaAirSroaVpParams(ps, g, cand, vp) {
+  if ((ps === null)) {
+    return vp;
+  } else {
+    const pj = (cand.get(head(ps)) ?? null);
+    const m = (vp.get(head(pj)) ?? null);
+    return xaAirSroaVpParams(tail(ps), g, cand, mapPut(vp, head(pj), mapPut(((m === null) ? new Map() : m), tail(pj), g)));
+  }
+}
+
+/**
+ * Versioning plan `(vp alias roots tails)` of a function, or nil when no group needs a guard or the function has
+ * handlers or instruction-level block targets. Unknown values may enter from the entry block or from the
+ * tail of an earlier version guard (`tails`: block index -> failure edge).
+ */
+function xaAirSroaVplan(fn, tailsOk) {
+  const blocks = xaAirFnBlocks(fn);
+  const nb = al_len(blocks);
+  const disc = xaAirSroaDiscover(blocks, nb);
+  const cfg = xaAirSroaCfgLoop(blocks, 0n, nb, new Map(), new Map());
+  if (((nth(1n, disc) === null) || (!(al_len(tail(cfg)) === 1n)))) {
+    return null;
+  } else {
+    const af = xaAirSroaAliasFix(blocks, head(cfg), tail(cfg), nth(2n, disc), xaAirSroaSeedAlias(nth(1n, disc), new Map()), new Map(), 8n);
+    const inc = xaAirSroaIncSrc(blocks, 0n, nb, new Map());
+    const tails = (al_truthy(tailsOk) ? xaAirSroaVgTails(blocks, 1n, nb, inc, new Map()) : new Map());
+    const gr = xaAirSroaGroups(blocks, nb, inc, tail(cfg), head(af), nth(0n, disc), xaAirSroaCvScan(blocks, 0n, nb, new Map()), mapPut(tails, 0n, true));
+    const vp = xaAirSroaVpMap(tail(gr), head(gr), new Map());
+    if ((al_len(vp) === 0n)) {
+      return null;
+    } else {
+      return [vp, head(af), nth(0n, disc), tails];
+    }
+  }
+}
+
+/** True when every instruction of `insts` is a side-effect-free guard or copy operation of a version guard chain. */
+/** @param {bigint} i @param {bigint} n */
+function xaAirSroaVgPureP(insts, i, n) {
+  if ((i >= n)) {
+    return true;
+  } else {
+    const op = al_str(xaAirInstOp(al_vec_ref(insts, i)));
+    return (
+      (al_equal(op, "l.load") ||
+        al_equal(op, "h.refine") ||
+        al_equal(op, "h.is") ||
+        al_equal(op, "h.const") ||
+        al_equal(op, "h.car") ||
+        al_equal(op, "h.cdr") ||
+        al_equal(op, "l.eq") ||
+        al_equal(op, "h.eq") ||
+        al_equal(op, "l.alloc") ||
+        al_equal(op, "l.store") ||
+        al_equal(op, "l.tag") ||
+        al_equal(op, "h.cons") ||
+        al_equal(op, "h.vec.new") ||
+        al_equal(op, "l.add"))
+        ? xaAirSroaVgPureP(insts, al_wrap((i + 1n)), n)
+        : null
+    );
+  }
+}
+
+/**
+ * Failure edge of a version guard tail: block `b` named `sroa_vg*` ending in a jump, with one predecessor ending in a
+ * guard `br` to it, both holding only guard and copy instructions. Returns the failure edge or nil.
+ */
+function xaAirSroaVgTail(blocks, b, inc) {
+  const blk = al_vec_ref(blocks, b);
+  const bn = xaAirBlkName(blk);
+  const es = (inc.get(bn) ?? null);
+  const pb = ((pairp(es) && (tail(es) === null)) ? al_vec_ref(blocks, head(head(es))) : null);
+  const pt = ((pb === null) ? null : xaAirBlkTerm(pb));
+  const pa = ((pt === null) ? null : xaAirTermArgs(pt));
+  if (((al_len(bn) > 7n) &&
+    al_equal(al_sub(bn, 0n, 7n), "sroa_vg") &&
+    al_equal(al_str(xaAirTermOp(xaAirBlkTerm(blk))), "jump") &&
+    (!(pt === null)) &&
+    al_equal(al_str(xaAirTermOp(pt)), "br") &&
+    (xaListLen(pa) === 3n) &&
+    al_equal(nth(1n, nth(1n, pa)), bn) &&
+    al_eq(xaAirVOpTag(nth(2n, pa)), sym("blk-ref")) &&
+    (!(al_equal(nth(1n, nth(2n, pa)), bn))) &&
+    al_truthy(xaAirSroaVgPureP(xaAirBlkInsts(blk), 0n, al_len(xaAirBlkInsts(blk)))) &&
+    al_truthy(xaAirSroaVgPureP(xaAirBlkInsts(pb), 0n, al_len(xaAirBlkInsts(pb)))))) {
+    return nth(2n, pa);
+  } else {
+    return null;
+  }
+}
+
+/** Version guard tails of blocks `b`..: block index -> failure edge. */
+function xaAirSroaVgTails(blocks, b, nb, inc, acc) {
+  if ((b >= nb)) {
+    return acc;
+  } else {
+    const f = xaAirSroaVgTail(blocks, b, inc);
+    return xaAirSroaVgTails(blocks, al_wrap((b + 1n)), nb, inc, ((f === null) ? acc : mapPut(acc, b, f)));
+  }
+}
+
+/**
+ * Second chance for a function the plain round left unchanged: versions its loops whose phi groups an unknown entry
+ * value also feeds, kept only when SROA then replaces every guard-built copy.
+ */
+function xaAirSroaVersionTry(fn, tailsOk) {
+  const d = xaAirSroaDiscover(xaAirFnBlocks(fn), al_len(xaAirFnBlocks(fn)));
+  if ((nth(1n, d) === null)) {
+    return fn;
+  } else {
+    const fn1 = xaAirSroaEntrySplit(fn);
+    const vx = xaAirSroaVplan(fn1, tailsOk);
+    if ((vx === null)) {
+      return fn;
+    } else {
+      const b1 = xaAirFnBlocks(fn1);
+      const full = xaAirSroaVeAnyP(xaAirTermArgs(xaAirBlkTerm(al_vec_ref(b1, 0n))), vx);
+      const vr = ((!al_truthy(full)) ? xaAirSroaChainExtend(fn1, vx) : ((xaAirSroaNInsts(b1, 0n, al_len(b1), 0n) <= 400n) ? xaAirSroaVersion(fn1, vx) : null));
+      const r = ((vr === null) ? fn : xaAirSroaRoundCore(head(vr)));
+      const bs = xaAirFnBlocks(r);
+      if (((!(vr === null)) &&
+        (!(al_eq(r, head(vr)))) &&
+        (!(al_truthy(xaAirSroaAnyInP(tail(vr), xaAirSroaDefnames(bs, 0n, al_len(bs), new Map()))))))) {
+        return r;
+      } else {
+        return fn;
+      }
+    }
+  }
+}
+
+/** Names an instruction list defines, pushed onto `acc`. */
+function xaAirSroaInstsDefs(insts, i, n, acc) {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    return xaAirSroaInstsDefs(insts, al_wrap((i + 1n)), n, xaAirSroaDstNames(xaAirInstDsts(al_vec_ref(insts, i)), acc));
+  }
+}
+
+/** Destination (or parameter) names of `ds`, pushed onto `acc`. */
+function xaAirSroaDstNames(ds, acc) {
+  if ((ds === null)) {
+    return acc;
+  } else {
+    return xaAirSroaDstNames(tail(ds), cons(nth(0n, head(ds)), acc));
+  }
+}
+
+/** Renaming map entries `name -> (var fresh)` for the names `ns`. Returns (vm . taken). */
+function xaAirSroaClNames(ns, vt, vm, taken) {
+  if ((ns === null)) {
+    return cons(vm, taken);
+  } else {
+    const nn = xaAirOptLicmFresh(head(ns), "_ov", 0n, vt, taken);
+    return xaAirSroaClNames(tail(ns), vt, mapPut(vm, head(ns), [sym("var"), nn]), mapPut(taken, nn, true));
+  }
+}
+
+/** Clone maps of blocks `b`.. (block and SSA names to fresh `_ov` names). Returns (vm bm bi taken). */
+function xaAirSroaClMaps(blocks, b, nb, vt, bi, vm, bm, taken) {
+  if ((b >= nb)) {
+    return [vm, bm, bi, taken];
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const insts = xaAirBlkInsts(blk);
+    const bn = xaAirOptLicmFreshBlk((xaAirBlkName(blk) + "_ov"), 0n, bi);
+    const r = xaAirSroaClNames(xaAirSroaInstsDefs(insts, 0n, al_len(insts), xaAirSroaDstNames(xaAirBlkParams(blk), null)), vt, vm, taken);
+    return xaAirSroaClMaps(blocks, al_wrap((b + 1n)), nb, vt, mapPut(bi, bn, true), head(r), mapPut(bm, xaAirBlkName(blk), bn), tail(r));
+  }
+}
+
+/** Variable operands renamed through `vm`. */
+function xaAirSroaClVars(ops, vm, acc) {
+  if ((ops === null)) {
+    return reverse(acc);
+  } else {
+    const r = (al_eq(xaAirVOpTag(head(ops)), sym("var")) ? (vm.get(nth(1n, head(ops))) ?? null) : null);
+    return xaAirSroaClVars(tail(ops), vm, cons(((r === null) ? head(ops) : r), acc));
+  }
+}
+
+/** Block reference retargeted through `bm` with renamed arguments. */
+function xaAirSroaClRef(op, vm, bm) {
+  const n = (bm.get(nth(1n, op)) ?? null);
+  return [sym("blk-ref"), ((n === null) ? nth(1n, op) : n), xaAirSroaClVars(nth(2n, op), vm, null)];
+}
+
+/** Operands renamed through the clone maps (block references and switch arms included). */
+function xaAirSroaClOps(ops, vm, bm, acc) {
+  if ((ops === null)) {
+    return reverse(acc);
+  } else {
+    const op = head(ops);
+    const tag = (pairp(op) ? head(op) : null);
+    return xaAirSroaClOps(tail(ops), vm, bm, cons(
+      (al_eq(tag, sym("var")) ? head(xaAirSroaClVars([op], vm, null)) : (al_eq(tag, sym("blk-ref")) ? xaAirSroaClRef(op, vm, bm) : ((al_eq(tag, sym("sw-arm")) && al_eq(xaAirVOpTag(nth(2n, op)), sym("blk-ref"))) ? [sym("sw-arm"), nth(1n, op), xaAirSroaClRef(nth(2n, op), vm, bm)] : op))),
+      acc
+    ));
+  }
+}
+
+/** Renamed destinations or parameters: the name from `vm`, the type and the facts (`len-of` renamed) kept. */
+function xaAirSroaClDsts(ds, vm, acc) {
+  if ((ds === null)) {
+    return reverse(acc);
+  } else {
+    const d = head(ds);
+    const nn = nth(1n, (vm.get(nth(0n, d)) ?? null));
+    const rest = (
+      (pairp(tail(d)) && pairp(tail(tail(d))))
+        ? [nth(1n, d), xaAirSroaFacts(nth(2n, d), vm, new Map(), null)]
+        : tail(d)
+    );
+    return xaAirSroaClDsts(tail(ds), vm, cons(cons(nn, rest), acc));
+  }
+}
+
+/** Renamed copy of an instruction vector. */
+function xaAirSroaClInsts(insts, i, n, vm, bm, acc) {
+  if ((i >= n)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    const ins = al_vec_ref(insts, i);
+    return xaAirSroaClInsts(insts, al_wrap((i + 1n)), n, vm, bm, cons(
+      xaAirMkInst(
+        xaAirSroaClDsts(xaAirInstDsts(ins), vm, null),
+        xaAirInstOp(ins),
+        xaAirSroaClOps(xaAirInstArgs(ins), vm, bm, null),
+        xaAirSroaFacts(xaAirInstFacts(ins), vm, new Map(), null),
+        xaAirInstSrc(ins),
+        xaAirInstAttrs(ins)
+      ),
+      acc
+    ));
+  }
+}
+
+/** Renamed copies of blocks `b`.. (the original loop version a failed entry guard runs). */
+function xaAirSroaClBlocks(blocks, b, nb, vm, bm, acc) {
+  if ((b >= nb)) {
+    return reverse(acc);
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const term = xaAirBlkTerm(blk);
+    const insts = xaAirBlkInsts(blk);
+    return xaAirSroaClBlocks(blocks, al_wrap((b + 1n)), nb, vm, bm, cons(
+      xaAirMkBlk(
+        -1n,
+        (bm.get(xaAirBlkName(blk)) ?? null),
+        xaAirSroaClDsts(xaAirBlkParams(blk), vm, null),
+        xaAirSroaClInsts(insts, 0n, al_len(insts), vm, bm, null),
+        xaAirMkTerm(
+          xaAirTermOp(term),
+          xaAirSroaClOps(xaAirTermArgs(term), vm, bm, null),
+          xaAirTermSrc(term),
+          xaAirTermAttrs(term)
+        ),
+        xaAirBlkAttrs(blk)
+      ),
+      acc
+    ));
+  }
+}
+
+/** Guard builder state `(vt taken bi cnt blocks records cur-name cur-insts)`: fresh SSA name `<base><n>`. */
+function xaAirSroaVgFresh(base, st) {
+  const nm = xaAirOptLicmFresh(base, "", nth(3n, st), nth(0n, st), nth(1n, st));
+  return cons(
+    nm,
+    [
+      nth(0n, st),
+      mapPut(nth(1n, st), nm, true),
+      nth(2n, st),
+      al_wrap((nth(3n, st) + 1n)),
+      nth(4n, st),
+      nth(5n, st),
+      nth(6n, st),
+      nth(7n, st)
+    ]
+  );
+}
+
+/** Fresh guard block name; returns (name . st). */
+function xaAirSroaVgFreshBlk(st) {
+  const nm = xaAirOptLicmFreshBlk("sroa_vg", nth(3n, st), nth(2n, st));
+  return cons(
+    nm,
+    [
+      nth(0n, st),
+      nth(1n, st),
+      mapPut(nth(2n, st), nm, true),
+      al_wrap((nth(3n, st) + 1n)),
+      nth(4n, st),
+      nth(5n, st),
+      nth(6n, st),
+      nth(7n, st)
+    ]
+  );
+}
+
+/** Appends an instruction to the current guard block. */
+function xaAirSroaVgEmit(ins, st) {
+  return [
+    nth(0n, st),
+    nth(1n, st),
+    nth(2n, st),
+    nth(3n, st),
+    nth(4n, st),
+    nth(5n, st),
+    nth(6n, st),
+    cons(ins, nth(7n, st))
+  ];
+}
+
+/** Emits `(= (<fresh> ty) (op args...))`; returns (var . st). */
+function xaAirSroaVgDef(base, ty, op, args, st) {
+  const nr = xaAirSroaVgFresh(base, st);
+  return cons(
+    [sym("var"), head(nr)],
+    xaAirSroaVgEmit(xaAirMkInst([[head(nr), ty]], op, args, null, null, null), tail(nr))
+  );
+}
+
+/** Ends the current guard block with `term` and opens block `next` (nil for none). */
+function xaAirSroaVgClose(term, next, st) {
+  const blk = xaAirMkBlk(-1n, nth(6n, st), null, xaAirListToVec(reverse(nth(7n, st))), term, null);
+  return [
+    nth(0n, st),
+    nth(1n, st),
+    nth(2n, st),
+    nth(3n, st),
+    cons(blk, nth(4n, st)),
+    nth(5n, st),
+    next,
+    null
+  ];
+}
+
+/** Ends the current guard block with `br cnd next fail` and continues in a fresh block `next`. */
+function xaAirSroaVgBr(cnd, fail, st) {
+  const nr = xaAirSroaVgFreshBlk(st);
+  return xaAirSroaVgClose(xaAirMkTerm("br", [cnd, [sym("blk-ref"), head(nr), null], fail], null, null), head(nr), tail(nr));
+}
+
+/** Emits one equality check per constant slot of `keys` on the refined entry value `ur`, failing to `fail`. */
+function xaAirSroaVgConsts(keys, consts, ur, fail, st) {
+  if ((keys === null)) {
+    return st;
+  } else {
+    const c = (consts.get(head(keys)) ?? null);
+    const ty = head(c);
+    const x = xaAirSroaVgDef("sroa_vf", ty, "l.load", [[sym("imm-type"), ty], ur, [sym("imm-i"), head(keys)]], st);
+    const e = (
+      al_equal(ty, "val")
+        ? (() => {
+          const y = xaAirSroaVgDef("sroa_vc", "val", "h.const", [tail(c)], tail(x));
+          return xaAirSroaVgDef("sroa_vk", "b1", "h.eq", [head(x), head(y)], tail(y));
+        })()
+        : xaAirSroaVgDef("sroa_vk", "b1", "l.eq", [head(x), tail(c)], tail(x))
+    );
+    return xaAirSroaVgConsts(tail(keys), consts, ur, fail, xaAirSroaVgBr(head(e), fail, tail(e)));
+  }
+}
+
+/** Loads the varying fields of the refined entry value `ur`. Returns (slot -> (type . var) . st). */
+function xaAirSroaVgLoads(fields, ur, st, vals) {
+  if ((fields === null)) {
+    return cons(vals, st);
+  } else {
+    const k = head(head(fields));
+    const ty = tail(head(fields));
+    const x = xaAirSroaVgDef("sroa_vf", ty, "l.load", [[sym("imm-type"), ty], ur, [sym("imm-i"), k]], st);
+    return xaAirSroaVgLoads(tail(fields), ur, tail(x), mapPut(vals, k, cons(ty, head(x))));
+  }
+}
+
+/** Operand `(type . op)` of slot `k` for the copy: a loaded field, an `h.const` of a `val` constant or the immediate. */
+function xaAirSroaVgSlotOp(k, vals, consts, st) {
+  const v = (vals.get(k) ?? null);
+  const c = (consts.get(k) ?? null);
+  if ((!(v === null))) {
+    return cons(v, st);
+  } else if (al_equal(head(c), "val")) {
+    const r = xaAirSroaVgDef("sroa_vc", "val", "h.const", [tail(c)], st);
+    return cons(cons("val", head(r)), tail(r));
+  } else {
+    return cons(c, st);
+  }
+}
+
+/** Emits the initializing stores of a raw copy `p` for the slots `keys`. */
+function xaAirSroaVgStores(keys, p, vals, consts, st) {
+  if ((keys === null)) {
+    return st;
+  } else {
+    const o = xaAirSroaVgSlotOp(head(keys), vals, consts, st);
+    return xaAirSroaVgStores(tail(keys), p, vals, consts, xaAirSroaVgEmit(xaAirMkInst(
+      null,
+      "l.store",
+      [[sym("imm-type"), head(head(o))], p, [sym("imm-i"), al_wrap((head(keys) + 5n))], tail(head(o))],
+      null,
+      null,
+      null
+    ), tail(o)));
+  }
+}
+
+/** Emits the elements `k`.. of a boxed vector copy and the `h.vec.new`. Returns (var . st). */
+function xaAirSroaVgVec(n, k, vals, consts, st, acc) {
+  if ((k >= n)) {
+    return xaAirSroaVgDef("sroa_vr", "val", "h.vec.new", reverse(acc), st);
+  } else {
+    const o = xaAirSroaVgSlotOp(al_wrap((11n + al_wrap((k * 8n)))), vals, consts, st);
+    return xaAirSroaVgVec(n, al_wrap((k + 1n)), vals, consts, tail(o), cons(tail(head(o)), acc));
+  }
+}
+
+/** Emits a fresh record of group `g`'s shape holding the fields of the refined entry value `ur`. Returns (var . st). */
+function xaAirSroaVgBuild(ur, g, st) {
+  const r0 = nth(4n, g);
+  const ld = xaAirSroaVgLoads(nth(2n, g), ur, st, new Map());
+  if ((nth(5n, r0) === null)) {
+    return xaAirSroaVgVec(xaAirSroaVecLen(r0), 0n, head(ld), nth(3n, g), tail(ld), null);
+  } else {
+    const hdr = xaAirSroaRHdr(r0);
+    const p = xaAirSroaVgDef("sroa_vp", "ptr", "l.alloc", [[sym("imm-i"), al_wrap(al_div(hdr, 256n))], [sym("imm-i"), hdr]], tail(ld));
+    const s1 = xaAirSroaVgStores(mapKeys(xaAirSroaRSlots(r0)), head(p), head(ld), nth(3n, g), tail(p));
+    return xaAirSroaVgDef("sroa_vr", "val", "l.tag", [head(p), [sym("imm-i"), 5n]], s1);
+  }
+}
+
+/**
+ * Emits the guard and copy of entry value `u` for group `g`: kind and exact header tests, constant slot checks, field
+ * loads and a fresh record of the group shape, any failed test jumping to `fail`. Returns (var . st).
+ */
+function xaAirSroaVgExt(u, g, fail, st) {
+  const r0 = nth(4n, g);
+  const k = xaAirSroaRKind(r0);
+  const c1 = xaAirSroaVgDef("sroa_vk", "b1", "h.is", [[sym("imm-kind"), k], u], st);
+  const ur = xaAirSroaVgDef("sroa_vu", "val", "h.refine", [u, [sym("imm-fact"), ["kind", k]]], xaAirSroaVgBr(head(c1), fail, tail(c1)));
+  if (al_equal(k, "pair")) {
+    const a = xaAirSroaVgDef("sroa_vf", "val", "h.car", [head(ur)], tail(ur));
+    const d = xaAirSroaVgDef("sroa_vf", "val", "h.cdr", [head(ur)], tail(a));
+    return xaAirSroaVgDef("sroa_vr", "val", "h.cons", [head(a), head(d)], tail(d));
+  } else {
+    const h = xaAirSroaVgDef("sroa_vh", "i64", "l.load", [[sym("imm-type"), "i64"], head(ur), [sym("imm-i"), al_wrap((0n - xaAirSroaRTag(r0)))]], tail(ur));
+    const c2 = xaAirSroaVgDef("sroa_vk", "b1", "l.eq", [head(h), [sym("imm-i"), xaAirSroaRHdr(r0)]], tail(h));
+    const s3 = xaAirSroaVgConsts(mapKeys(nth(3n, g)), nth(3n, g), head(ur), fail, xaAirSroaVgBr(head(c2), fail, tail(c2)));
+    return xaAirSroaVgBuild(head(ur), g, s3);
+  }
+}
+
+/** Entry-value positions `(j . group)` of one entry edge: versioned parameters fed a variable that aliases no root. */
+/** @param {bigint} j */
+function xaAirSroaVeExts(args, j, gm, vx, acc) {
+  if ((args === null)) {
+    return reverse(acc);
+  } else {
+    const g = ((gm === null) ? null : (gm.get(j) ?? null));
+    const nm = xaAirSroaVname(head(args));
+    const ext = (
+      al_bool((!(g === null))) &&
+      (
+        al_bool((!(nm === null))) &&
+        al_bool((!((nth(1n, vx)).has(nm) && (nth(2n, vx)).has(((nth(1n, vx)).get(nm) ?? null)))))
+      )
+    );
+    return xaAirSroaVeExts(tail(args), al_wrap((j + 1n)), gm, vx, (al_truthy(ext) ? cons(cons(j, g), acc) : acc));
+  }
+}
+
+/** Guards and copies every entry value of `ex`. Returns (index -> copy var . st), recording the copies in `st`. */
+function xaAirSroaVgExts(ex, args, fail, st, subs) {
+  if ((ex === null)) {
+    return cons(subs, st);
+  } else {
+    const j = head(head(ex));
+    const r = xaAirSroaVgExt(nth(j, args), tail(head(ex)), fail, st);
+    const s1 = tail(r);
+    return xaAirSroaVgExts(tail(ex), args, fail, [
+      nth(0n, s1),
+      nth(1n, s1),
+      nth(2n, s1),
+      nth(3n, s1),
+      nth(4n, s1),
+      cons(nth(1n, head(r)), nth(5n, s1)),
+      nth(6n, s1),
+      nth(7n, s1)
+    ], mapPut(subs, j, head(r)));
+  }
+}
+
+/** Edge arguments with the guarded positions replaced by their copies. */
+/** @param {bigint} j */
+function xaAirSroaVeSubargs(args, j, subs, acc) {
+  if ((args === null)) {
+    return reverse(acc);
+  } else {
+    const r = (subs.get(j) ?? null);
+    return xaAirSroaVeSubargs(tail(args), al_wrap((j + 1n)), subs, cons(((r === null) ? head(args) : r), acc));
+  }
+}
+
+/**
+ * Routes one edge through a guard chain when it feeds an unknown value to a versioned parameter: success copies the
+ * value and continues into the loop, failure takes `bm` (a fixed edge, or the clone of the target under the map `bm`).
+ * Returns (edge . st).
+ */
+function xaAirSroaVeEdge(ref, vx, bm, st) {
+  const ex = xaAirSroaVeExts(nth(2n, ref), 0n, ((nth(0n, vx)).get(nth(1n, ref)) ?? null), vx, null);
+  if ((ex === null)) {
+    return cons(ref, st);
+  } else {
+    const nr = xaAirSroaVgFreshBlk(st);
+    const s0 = tail(nr);
+    const s1 = [nth(0n, s0), nth(1n, s0), nth(2n, s0), nth(3n, s0), nth(4n, s0), nth(5n, s0), head(nr), null];
+    const gr = xaAirSroaVgExts(ex, nth(2n, ref), (mapp(bm) ? [sym("blk-ref"), (bm.get(nth(1n, ref)) ?? null), nth(2n, ref)] : bm), s1, new Map());
+    const jt = xaAirMkTerm(
+      "jump",
+      [[sym("blk-ref"), nth(1n, ref), xaAirSroaVeSubargs(nth(2n, ref), 0n, head(gr), null)]],
+      null,
+      null
+    );
+    return cons([sym("blk-ref"), head(nr), null], xaAirSroaVgClose(jt, null, tail(gr)));
+  }
+}
+
+/** Rewrites the entry terminator operands edge by edge. Returns (ops . st). */
+function xaAirSroaVeOps(ops, vx, bm, st, acc) {
+  if ((ops === null)) {
+    return cons(reverse(acc), st);
+  } else {
+    const op = head(ops);
+    const tag = (pairp(op) ? head(op) : null);
+    if (al_eq(tag, sym("blk-ref"))) {
+      const r = xaAirSroaVeEdge(op, vx, bm, st);
+      return xaAirSroaVeOps(tail(ops), vx, bm, tail(r), cons(head(r), acc));
+    } else if ((al_eq(tag, sym("sw-arm")) && al_eq(xaAirVOpTag(nth(2n, op)), sym("blk-ref")))) {
+      const r = xaAirSroaVeEdge(nth(2n, op), vx, bm, st);
+      return xaAirSroaVeOps(tail(ops), vx, bm, tail(r), cons([sym("sw-arm"), nth(1n, op), head(r)], acc));
+    } else {
+      return xaAirSroaVeOps(tail(ops), vx, bm, st, cons(op, acc));
+    }
+  }
+}
+
+/** True when some edge of `ops` feeds an unknown value to a versioned parameter. */
+function xaAirSroaVeAnyP(ops, vx) {
+  if ((ops === null)) {
+    return null;
+  } else if ((al_eq(xaAirVOpTag(head(ops)), sym("blk-ref")) &&
+    pairp(xaAirSroaVeExts(nth(2n, head(ops)), 0n, ((nth(0n, vx)).get(nth(1n, head(ops))) ?? null), vx, null)))) {
+    return true;
+  } else if (al_eq(xaAirVOpTag(head(ops)), sym("sw-arm"))) {
+    return xaAirSroaVeAnyP(cons(nth(2n, head(ops)), tail(ops)), vx);
+  } else {
+    return xaAirSroaVeAnyP(tail(ops), vx);
+  }
+}
+
+/**
+ * Extends the guard tails of an already versioned function: each tail edge feeding unknown values (fields an earlier
+ * copy loaded) to versioned parameters gets its own guard chain failing to the tail's failure edge. Returns
+ * (fn . copy-names).
+ */
+function xaAirSroaChainExtend(fn, vx) {
+  const blocks = xaAirFnBlocks(fn);
+  const nb = al_len(blocks);
+  const st0 = [
+    xaAirSroaDefnames(blocks, 0n, nb, new Map()),
+    new Map(),
+    xaAirSroaBlkidx(blocks, 0n, nb, new Map()),
+    0n,
+    null,
+    null,
+    null,
+    null
+  ];
+  const r = xaAirSroaCeBlocks(blocks, 0n, nb, vx, st0, null);
+  return cons(
+    xaAirOptRebuildFn(fn, xaAirListToVec(xaAppendFast(head(r), reverse(nth(4n, tail(r)))))),
+    nth(5n, tail(r))
+  );
+}
+
+/** Blocks with every guard tail terminator routed through new guard chains. Returns (blocks . st). */
+function xaAirSroaCeBlocks(blocks, b, nb, vx, st, acc) {
+  if ((b >= nb)) {
+    return cons(reverse(acc), st);
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const f = ((nth(3n, vx)).get(b) ?? null);
+    const term = xaAirBlkTerm(blk);
+    const er = ((f === null) ? null : xaAirSroaVeOps(xaAirTermArgs(term), vx, f, st, null));
+    return xaAirSroaCeBlocks(blocks, al_wrap((b + 1n)), nb, vx, ((er === null) ? st : tail(er)), cons(
+      (
+        (er === null)
+          ? blk
+          : xaAirMkBlk(
+            xaAirBlkId(blk),
+            xaAirBlkName(blk),
+            xaAirBlkParams(blk),
+            xaAirBlkInsts(blk),
+            xaAirMkTerm(xaAirTermOp(term), head(er), xaAirTermSrc(term), xaAirTermAttrs(term)),
+            xaAirBlkAttrs(blk)
+          )
+      ),
+      acc
+    ));
+  }
+}
+
+/**
+ * Loop-versioned copy of `fn` under plan `vx`: the entry block, its guard chains, the blocks to optimize and a renamed
+ * original copy behind every failed guard. Returns (fn . copy-names).
+ */
+function xaAirSroaVersion(fn, vx) {
+  const blocks = xaAirFnBlocks(fn);
+  const nb = al_len(blocks);
+  const vt = xaAirSroaDefnames(blocks, 0n, nb, new Map());
+  const cm = xaAirSroaClMaps(blocks, 1n, nb, vt, xaAirSroaBlkidx(blocks, 0n, nb, new Map()), new Map(), new Map(), new Map());
+  const e = al_vec_ref(blocks, 0n);
+  const term = xaAirBlkTerm(e);
+  const er = xaAirSroaVeOps(xaAirTermArgs(term), vx, nth(1n, cm), [vt, nth(3n, cm), nth(2n, cm), 0n, null, null, null, null], null);
+  const ne = xaAirMkBlk(
+    0n,
+    xaAirBlkName(e),
+    xaAirBlkParams(e),
+    xaAirBlkInsts(e),
+    xaAirMkTerm(xaAirTermOp(term), head(er), xaAirTermSrc(term), xaAirTermAttrs(term)),
+    xaAirBlkAttrs(e)
+  );
+  const ob = xaAirSroaClBlocks(blocks, 1n, nb, nth(0n, cm), nth(1n, cm), null);
+  const body = tail(xaAirOptLicmVecToList(blocks, al_wrap((nb - 1n)), null));
+  return cons(
+    xaAirOptRebuildFn(
+      fn,
+      xaAirListToVec(cons(ne, xaAppendFast(body, xaAppendFast(reverse(nth(4n, tail(er))), ob))))
+    ),
+    nth(5n, tail(er))
+  );
+}
+
+/** Name -> function index of a module's functions. */
+function xaAirSroaFnMap(fns, m) {
+  if ((fns === null)) {
+    return m;
+  } else {
+    return xaAirSroaFnMap(tail(fns), mapPut(m, xaAirFnName(head(fns)), head(fns)));
+  }
+}
+
+/**
+ * True when every attribute of a closure call site is semantic-free for a direct call: `pure`, `cap` (the inliner checks
+ * the callee's capabilities) or a `ret-guard` of `any`.
+ */
+function xaAirSroaCloAttrsOk(attrs) {
+  if ((attrs === null)) {
+    return true;
+  } else if ((!pairp(head(attrs)))) {
+    return null;
+  } else if ((al_equal(head(head(attrs)), "pure") || al_equal(head(head(attrs)), "cap"))) {
+    return xaAirSroaCloAttrsOk(tail(attrs));
+  } else if ((al_equal(head(head(attrs)), "ret-guard") && al_equal(nth(1n, head(attrs)), "any"))) {
+    return xaAirSroaCloAttrsOk(tail(attrs));
+  } else {
+    return null;
+  }
+}
+
+/** True when every parameter spec of `ps` has type `val`. */
+function xaAirSroaAllValP(ps) {
+  if ((ps === null)) {
+    return true;
+  } else if ((!(al_equal(al_str(xaAirVParamType(head(ps))), "val")))) {
+    return null;
+  } else {
+    return xaAirSroaAllValP(tail(ps));
+  }
+}
+
+/**
+ * True when `fn` can stand behind a devirtualized closure: one `val` result, `val` parameters, no instrumentation or
+ * special entry attribute and no variadic result.
+ */
+function xaAirSroaLamOkP(fn) {
+  return (
+    (!(fn === null))
+      ? (
+        al_equal(xaAirFnRets(fn), ["val"])
+          ? (
+            (!al_truthy(xaAirOptHInlineFnForbiddenAttrP(fn)))
+              ? (
+                al_truthy(xaAirSroaAllValP(xaAirFnParams(fn)))
+                  ? al_bool((xaListLen(xaAirBlkParams(al_vec_ref(xaAirFnBlocks(fn), 0n))) === xaListLen(xaAirFnParams(fn))))
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Collects `l.clo.self` results of one block's instructions into the set `s`. */
+function xaAirSroaSelfInsts(insts, i, n, s) {
+  if ((i >= n)) {
+    return s;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    return xaAirSroaSelfInsts(insts, al_wrap((i + 1n)), n, (
+      (al_equal(al_str(xaAirInstOp(ins)), "l.clo.self") && (!(xaAirSroaDst1(ins) === null)))
+        ? mapPut(s, xaAirSroaDst1(ins), true)
+        : s
+    ));
+  }
+}
+
+/**
+ * Environment rewrite of one block of a lambda: capture loads become cap parameters (`subst`), `l.clo.self` and those
+ * loads are deleted (`dels`). Returns `(subst dels)` or nil when the closure itself is used any other way.
+ */
+function xaAirSroaEnvInsts(insts, i, n, b, selfs, ncaps, cps, st) {
+  if ((i >= n)) {
+    return st;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const args = xaAirInstArgs(ins);
+    const hit = al_bool((al_len(xaAirSroaCountRefs(args, selfs, new Map())) > 0n));
+    const off = ((xaListLen(args) === 3n) ? xaAirSroaImmInt(nth(2n, args)) : null);
+    const k = ((off === null) ? -1n : al_wrap(al_div(al_wrap((off - 36n)), 8n)));
+    const capP = (
+      al_truthy(hit)
+        ? (
+          al_equal(op, "l.load") &&
+          (
+            al_equal(xaAirSroaImmType(head(args)), "val") &&
+            (
+              al_bool(selfs.has(xaAirSroaVname(nth(1n, args)))) &&
+              (
+                al_bool((!(off === null))) &&
+                (
+                  al_bool((off >= 36n)) &&
+                  (
+                    al_bool((al_mod(al_wrap((off - 36n)), 8n) === 0n)) &&
+                    (al_bool((k < ncaps)) && al_bool((!(xaAirSroaDst1(ins) === null))))
+                  )
+                )
+              )
+            )
+          )
+        )
+        : null
+    );
+    if (al_equal(op, "l.clo.self")) {
+      return xaAirSroaEnvInsts(insts, al_wrap((i + 1n)), n, b, selfs, ncaps, cps, [nth(0n, st), mapPut(nth(1n, st), xaAirSroaKey(b, i), true)]);
+    } else if ((!al_truthy(hit))) {
+      return xaAirSroaEnvInsts(insts, al_wrap((i + 1n)), n, b, selfs, ncaps, cps, st);
+    } else if (al_truthy(capP)) {
+      return xaAirSroaEnvInsts(insts, al_wrap((i + 1n)), n, b, selfs, ncaps, cps, [
+        mapPut(nth(0n, st), xaAirSroaDst1(ins), [sym("var"), nth(k, cps)]),
+        mapPut(nth(1n, st), xaAirSroaKey(b, i), true)
+      ]);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Environment rewrite over every block of a lambda (terminators may not use the closure). Returns `(subst dels)` or nil. */
+function xaAirSroaEnvBlocks(blocks, b, nb, selfs, ncaps, cps, st) {
+  if (((st === null) || (b >= nb))) {
+    return st;
+  } else if ((al_len(xaAirSroaCountRefs(xaAirTermArgs(xaAirBlkTerm(al_vec_ref(blocks, b))), selfs, new Map())) > 0n)) {
+    return null;
+  } else {
+    const insts = xaAirBlkInsts(al_vec_ref(blocks, b));
+    return xaAirSroaEnvBlocks(blocks, al_wrap((b + 1n)), nb, selfs, ncaps, cps, xaAirSroaEnvInsts(insts, 0n, al_len(insts), b, selfs, ncaps, cps, st));
+  }
+}
+
+/** Instructions of one block without the keys of `dels`. */
+function xaAirSroaKeepInsts(insts, i, n, b, dels, acc) {
+  if ((i >= n)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    return xaAirSroaKeepInsts(insts, al_wrap((i + 1n)), n, b, dels, (dels.has(xaAirSroaKey(b, i)) ? acc : cons(al_vec_ref(insts, i), acc)));
+  }
+}
+
+/** Blocks without the deleted instructions; the entry block gets `pre` prepended to its parameters. */
+function xaAirSroaEnvRebuild(blocks, b, nb, dels, pre, acc) {
+  if ((b >= nb)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const insts = xaAirBlkInsts(blk);
+    return xaAirSroaEnvRebuild(blocks, al_wrap((b + 1n)), nb, dels, pre, cons(
+      xaAirMkBlk(
+        xaAirBlkId(blk),
+        xaAirBlkName(blk),
+        ((b === 0n) ? xaAppendFast(pre, xaAirBlkParams(blk)) : xaAirBlkParams(blk)),
+        xaAirSroaKeepInsts(insts, 0n, al_len(insts), b, dels, null),
+        xaAirBlkTerm(blk),
+        xaAirBlkAttrs(blk)
+      ),
+      acc
+    ));
+  }
+}
+
+/** Fresh parameter specs `(name val nil)` for `n` captured values. */
+/** @param {bigint} k */
+function xaAirSroaCapParams(n, k, vt, taken, acc) {
+  if ((k >= n)) {
+    return reverse(acc);
+  } else {
+    const nm = xaAirOptLicmFresh("sroa_cap", "", k, vt, taken);
+    return xaAirSroaCapParams(n, al_wrap((k + 1n)), vt, mapPut(taken, nm, true), cons([nm, "val", null], acc));
+  }
+}
+
+/** Builds the function `name` taking `pre` (fresh parameter specs) before the parameters of `fn`, over `blocks`. */
+function xaAirSroaMkLike(fn, name, pre, blocks) {
+  return xaAirOptRebuildFn(
+    xaAirMkFn(
+      name,
+      xaAppendFast(pre, xaAirFnParams(fn)),
+      xaAirFnRets(fn),
+      xaAirFnEffects(fn),
+      xaAirFnCaps(fn),
+      blocks,
+      new Map(),
+      null,
+      new Map(),
+      xaAirFnAttrs(fn)
+    ),
+    blocks
+  );
+}
+
+/**
+ * Environment-unpacked copy `name` of lambda `fn` for `ncaps` captures: the captures become leading parameters and every
+ * capture load reads them, or nil when the lambda uses its closure any other way.
+ */
+function xaAirSroaEnvFn(fn, ncaps, name) {
+  const blocks = xaAirFnBlocks(fn);
+  const nb = al_len(blocks);
+  const selfs = xaAirSroaSelfScan(blocks, 0n, nb, new Map());
+  const vt = xaAirSroaDefnames(blocks, 0n, nb, new Map());
+  const pre = xaAirSroaCapParams(ncaps, 0n, vt, new Map(), null);
+  const cps = xaAirSroaDstNames(reverse(pre), null);
+  const st = xaAirSroaEnvBlocks(blocks, 0n, nb, selfs, ncaps, cps, [new Map(), new Map()]);
+  if ((st === null)) {
+    return null;
+  } else {
+    const bs = xaAirSroaEnvRebuild(blocks, 0n, nb, nth(1n, st), pre, null);
+    return xaAirSroaMkLike(fn, name, pre, xaAirOptApplySubstBlks(bs, 0n, nb, nth(0n, st), null));
+  }
+}
+
+/** `l.clo.self` results of every block. */
+function xaAirSroaSelfScan(blocks, b, nb, s) {
+  if ((b >= nb)) {
+    return s;
+  } else {
+    const insts = xaAirBlkInsts(al_vec_ref(blocks, b));
+    return xaAirSroaSelfScan(blocks, al_wrap((b + 1n)), nb, xaAirSroaSelfInsts(insts, 0n, al_len(insts), s));
+  }
+}
+
+/** Data kinds under which an unpacked lambda or specialized higher-order function is checked as an inline candidate. */
+function xaAirSroaCloKinds(dk) {
+  return mapPut(mapPut(dk, sym("rt-ok"), true), sym("trap-ok"), true);
+}
+
+/** Fresh module-unique name `<base>__sroa_env<k>`. */
+/** @param {bigint} k */
+function xaAirSroaCloName(base, fm, pend, k) {
+  const nm = (base + ("__sroa_env" + numberToString(k)));
+  if ((fm.has(nm) || pend.has(nm))) {
+    return xaAirSroaCloName(base, fm, pend, al_wrap((k + 1n)));
+  } else {
+    return nm;
+  }
+}
+
+/** Local closure roots of one block: `name -> (target nparams caps)` for each `h.clo.new` of a known lambda. */
+function xaAirSroaCloInsts(insts, i, n, fm, roots) {
+  if ((i >= n)) {
+    return roots;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const args = xaAirInstArgs(ins);
+    const d0 = xaAirSroaDst1(ins);
+    const tgt = (
+      ((!(d0 === null)) &&
+        al_equal(al_str(xaAirInstOp(ins)), "h.clo.new") &&
+        pairp(args) &&
+        al_eq(xaAirVOpTag(head(args)), sym("imm-sym")))
+        ? (fm.get(al_str(nth(1n, head(args)))) ?? null)
+        : null
+    );
+    const ok = (
+      (!(tgt === null))
+        ? (
+          al_truthy(xaAirSroaLamOkP(tgt))
+            ? (
+              al_bool((!al_truthy(xaAirVIsConsumingP(ins)))) &&
+              al_bool((!(al_truthy(xaAirVHasFactP(xaAirInstFacts(ins), "unique")))))
+            )
+            : null
+        )
+        : null
+    );
+    return xaAirSroaCloInsts(insts, al_wrap((i + 1n)), n, fm, (
+      al_truthy(ok)
+        ? mapPut(roots, d0, [xaAirFnName(tgt), xaListLen(xaAirFnParams(tgt)), tail(args)])
+        : roots
+    ));
+  }
+}
+
+/** Local closure roots of a function. */
+function xaAirSroaCloRoots(blocks, b, nb, fm, roots) {
+  if ((b >= nb)) {
+    return roots;
+  } else {
+    const insts = xaAirBlkInsts(al_vec_ref(blocks, b));
+    return xaAirSroaCloRoots(blocks, al_wrap((b + 1n)), nb, fm, xaAirSroaCloInsts(insts, 0n, al_len(insts), fm, roots));
+  }
+}
+
+/** Aliases each parameter of the components `labs` fed by exactly one closure root. Returns (alias . pmap). */
+function xaAirSroaCloAliasGrps(labs, gm, inc, alias, roots, cand, pmap) {
+  if ((labs === null)) {
+    return cons(alias, pmap);
+  } else {
+    const ps = (gm.get(head(labs)) ?? null);
+    const fe = xaAirSroaGf(ps, inc, alias, roots, cand, cons(new Map(), null));
+    const fs = mapKeys(head(fe));
+    if ((pairp(fs) && (tail(fs) === null) && (!al_truthy(tail(fe))))) {
+      return xaAirSroaCloAliasGrps(tail(labs), gm, inc, xaAirSroaCloAliasPs(ps, head(fs), alias), roots, cand, xaAirSroaCloPmap(ps, cand, pmap));
+    } else {
+      return xaAirSroaCloAliasGrps(tail(labs), gm, inc, alias, roots, cand, pmap);
+    }
+  }
+}
+
+/** Maps every name of `ps` to root `rn`. */
+function xaAirSroaCloAliasPs(ps, rn, alias) {
+  if ((ps === null)) {
+    return alias;
+  } else {
+    return xaAirSroaCloAliasPs(tail(ps), rn, mapPut(alias, head(ps), rn));
+  }
+}
+
+/** Records the `(block . index)` of every parameter of `ps`. */
+function xaAirSroaCloPmap(ps, cand, pmap) {
+  if ((ps === null)) {
+    return pmap;
+  } else {
+    return xaAirSroaCloPmap(tail(ps), cand, mapPut(pmap, head(ps), (cand.get(head(ps)) ?? null)));
+  }
+}
+
+/**
+ * Aliases of the closure roots through block parameters every edge feeds with one closure (greatest fixed point, so a
+ * closure carried unchanged around a loop stays known). Returns (alias . pmap).
+ */
+function xaAirSroaCloAlias(blocks, nb, badt, roots) {
+  const alias = xaAirSroaSeedAlias(mapKeys(roots), new Map());
+  const inc = xaAirSroaIncSrc(blocks, 0n, nb, new Map());
+  const cand0 = xaAirSroaGcBlocks(blocks, 0n, nb, inc, badt, alias, new Map());
+  const names = mapKeys(cand0);
+  const n = al_wrap((xaListLen(names) + 1n));
+  if ((names === null)) {
+    return cons(alias, new Map());
+  } else {
+    const cand = xaAirSroaGcFix(names, inc, alias, roots, cand0, null, n);
+    const pairs = xaAirSroaGcPairs(names, inc, cand, null);
+    const gm = xaAirSroaLabGroups(names, xaAirSroaLabFix(pairs, xaAirSroaLabInit(names, 0n, new Map()), n), cand, new Map());
+    return xaAirSroaCloAliasGrps(mapKeys(gm), gm, inc, alias, roots, cand, new Map());
+  }
+}
+
+/**
+ * Site of a closure use at operand `pos` of instruction `ins`, or nil when it escapes: 'fc (`rt_b_funcall`), 'clo
+ * (`call.clo`) with the target's arity, or `(hof . name)` (the closure passed to a known function).
+ */
+function xaAirSroaCloSite(ins, pos, info, fm, fname) {
+  const op = al_str(xaAirInstOp(ins));
+  const args = xaAirInstArgs(ins);
+  const dsts = xaAirInstDsts(ins);
+  const one = (
+    pairp(dsts) &&
+    (al_bool((tail(dsts) === null)) && al_equal(al_str(xaAirVDstType(head(dsts))), "val"))
+  );
+  const aok = xaAirSroaCloAttrsOk(xaAirInstAttrs(ins));
+  const n = xaListLen(args);
+  if ((!(al_truthy(one) && al_truthy(aok)))) {
+    return null;
+  } else if ((al_equal(op, "call.rt") &&
+    (pos === 1n) &&
+    al_equal(xaAirVCalleeName(args), "rt_b_funcall") &&
+    (al_wrap((n - 2n)) === nth(1n, info)))) {
+    return sym("fc");
+  } else if ((al_equal(op, "call.clo") && (pos === 0n) && (al_wrap((n - 1n)) === nth(1n, info)))) {
+    return sym("clo");
+  } else if ((al_equal(op, "call") &&
+    (pos >= 1n) &&
+    (xaAirInstAttrs(ins) === null) &&
+    al_eq(xaAirVOpTag(head(args)), sym("imm-sym")) &&
+    fm.has(xaAirVCalleeName(args)) &&
+    (!(al_equal(xaAirVCalleeName(args), fname))))) {
+    return [sym("hof"), xaAirVCalleeName(args), pos];
+  } else {
+    return null;
+  }
+}
+
+/** Classifies the closure uses of one block's instructions. Returns `(bad sites)`, sites mapping a root to `(key . site)`. */
+function xaAirSroaCloClsInsts(insts, i, n, b, cctx, st) {
+  if ((i >= n)) {
+    return st;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const good = nth(0n, cctx);
+    const hits = xaAirSroaAliasArgs(xaAirInstArgs(ins), 0n, nth(4n, cctx), good, null);
+    const rn = ((pairp(hits) && (tail(hits) === null)) ? tail(head(hits)) : null);
+    const s = (
+      (rn === null)
+        ? null
+        : xaAirSroaCloSite(ins, head(head(hits)), (good.get(rn) ?? null), nth(2n, cctx), nth(3n, cctx))
+    );
+    return xaAirSroaCloClsInsts(insts, al_wrap((i + 1n)), n, b, cctx, ((hits === null) ? st : ((s === null) ? [xaAirSroaMarkBad(hits, nth(0n, st)), nth(1n, st)] : [
+      nth(0n, st),
+      mapPut(nth(1n, st), rn, cons(cons(xaAirSroaKey(b, i), s), ((nth(1n, st)).get(rn) ?? null)))
+    ])));
+  }
+}
+
+/**
+ * Classifies a terminator: a `tailcall.clo` of a closure with matching arity is a 'tail site (keyed -1-b); other
+ * operands escape unless they are edges into a parameter aliasing the same closure.
+ */
+function xaAirSroaCloClsTerm(term, b, cctx, st) {
+  const args = xaAirTermArgs(term);
+  const good = nth(0n, cctx);
+  const hits = xaAirSroaAliasArgs(args, 0n, nth(4n, cctx), good, null);
+  const rn = ((pairp(hits) && (tail(hits) === null) && (head(head(hits)) === 0n)) ? tail(head(hits)) : null);
+  if (((!(rn === null)) &&
+    al_equal(al_str(xaAirTermOp(term)), "tailcall.clo") &&
+    al_truthy(xaAirSroaCloAttrsOk(xaAirTermAttrs(term))) &&
+    (al_wrap((xaListLen(args) - 1n)) === nth(1n, (good.get(rn) ?? null))))) {
+    return [
+      nth(0n, st),
+      mapPut(nth(1n, st), rn, cons(cons(al_wrap((-1n - b)), sym("tail")), ((nth(1n, st)).get(rn) ?? null)))
+    ];
+  } else {
+    return [xaAirSroaClassifyTerm(args, nth(4n, cctx), good, nth(0n, st)), nth(1n, st)];
+  }
+}
+
+/** Classifies the closure uses of every block. Returns `(bad sites)`. */
+function xaAirSroaCloCls(blocks, b, nb, cctx, st) {
+  if ((b >= nb)) {
+    return st;
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const insts = xaAirBlkInsts(blk);
+    const s1 = xaAirSroaCloClsInsts(insts, 0n, al_len(insts), b, cctx, st);
+    return xaAirSroaCloCls(blocks, al_wrap((b + 1n)), nb, cctx, xaAirSroaCloClsTerm(xaAirBlkTerm(blk), b, cctx, s1));
+  }
+}
+
+/** Closure analysis of a function: `(roots alias pmap bad sites)` for the closure roots `roots`. */
+function xaAirSroaCloAnalyze(fn, roots, fm) {
+  const blocks = xaAirFnBlocks(fn);
+  const nb = al_len(blocks);
+  const cfg = xaAirSroaCfgLoop(blocks, 0n, nb, new Map(), new Map());
+  const ap = xaAirSroaCloAlias(blocks, nb, tail(cfg), roots);
+  const ectx = [
+    null,
+    head(ap),
+    blocks,
+    xaAirSroaBlkidx(blocks, 0n, nb, new Map()),
+    tail(ap),
+    null,
+    new Map(),
+    new Map(),
+    new Map()
+  ];
+  const cl = xaAirSroaCloCls(blocks, 0n, nb, [roots, head(ap), fm, xaAirFnName(fn), ectx], [new Map(), new Map()]);
+  return [roots, head(ap), tail(ap), nth(0n, cl), nth(1n, cl)];
+}
+
+/** First closure root of `rns` free of escapes with at least one site, or nil. */
+function xaAirSroaCloPick(rns, an) {
+  if ((rns === null)) {
+    return null;
+  } else if (((!(nth(3n, an)).has(head(rns))) && pairp(((nth(4n, an)).get(head(rns)) ?? null)))) {
+    return head(rns);
+  } else {
+    return xaAirSroaCloPick(tail(rns), an);
+  }
+}
+
+/** First higher-order site `(key . (hof . name))` among `sites`, or nil. */
+function xaAirSroaCloHofSite(sites) {
+  if ((sites === null)) {
+    return null;
+  } else if (pairp(tail(head(sites)))) {
+    return head(sites);
+  } else {
+    return xaAirSroaCloHofSite(tail(sites));
+  }
+}
+
+/** Instruction at key `key` of a block vector. */
+function xaAirSroaInstAt(blocks, key) {
+  return al_vec_ref(xaAirBlkInsts(al_vec_ref(blocks, al_wrap(al_div(key, 1048576n)))), al_mod(key, 1048576n));
+}
+
+/** List `xs` without its element at index `k`. */
+/** @param {bigint} k */
+function xaAirSroaDropNth(xs, k, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else if ((k === 0n)) {
+    return xaAppendFast(reverse(acc), tail(xs));
+  } else {
+    return xaAirSroaDropNth(tail(xs), al_wrap((k - 1n)), cons(head(xs), acc));
+  }
+}
+
+/** Variable operands of parameter specs. */
+function xaAirSroaParamVars(ps, acc) {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirSroaParamVars(tail(ps), cons([sym("var"), nth(0n, head(ps))], acc));
+  }
+}
+
+/** Direct call of a devirtualized closure site: `(call (sym tgt) caps... rest...)` with the site's results and facts. */
+function xaAirSroaCloCall(ins, tgt, caps, rest) {
+  return xaAirMkInst(
+    xaAirInstDsts(ins),
+    "call",
+    cons([sym("imm-sym"), tgt], xaAppendFast(caps, rest)),
+    xaAirInstFacts(ins),
+    xaAirInstSrc(ins),
+    null
+  );
+}
+
+/** Instruction replacements of the direct sites `sites` (key -> inst) for target `tgt` and captured operands `caps`. */
+function xaAirSroaCloReps(sites, blocks, tgt, caps, reps) {
+  if ((sites === null)) {
+    return reps;
+  } else {
+    const k = head(head(sites));
+    const s = tail(head(sites));
+    const ins = ((k < 0n) ? null : xaAirSroaInstAt(blocks, k));
+    const args = ((ins === null) ? null : xaAirInstArgs(ins));
+    return xaAirSroaCloReps(tail(sites), blocks, tgt, caps, (al_eq(s, sym("fc")) ? mapPut(reps, k, xaAirSroaCloCall(ins, tgt, caps, tail(tail(args)))) : (al_eq(s, sym("clo")) ? mapPut(reps, k, xaAirSroaCloCall(ins, tgt, caps, tail(args))) : reps)));
+  }
+}
+
+/**
+ * Terminator replacements of the tail sites (block -> (extra-inst . term)): a direct `tailcall` when `spec`, else a
+ * direct call returning its result. Returns (treps . taken).
+ */
+function xaAirSroaCloTreps(sites, blocks, tgt, caps, spec, vt, taken, treps) {
+  if ((sites === null)) {
+    return cons(treps, taken);
+  } else {
+    const k = head(head(sites));
+    const b = al_wrap((-1n - k));
+    const term = ((k < 0n) ? xaAirBlkTerm(al_vec_ref(blocks, b)) : null);
+    const rest = ((term === null) ? null : tail(xaAirTermArgs(term)));
+    const cargs = cons([sym("imm-sym"), tgt], xaAppendFast(caps, rest));
+    const nm = (((term === null) || al_truthy(spec)) ? null : xaAirOptLicmFresh("sroa_ct", "", b, vt, taken));
+    return xaAirSroaCloTreps(tail(sites), blocks, tgt, caps, spec, vt, ((nm === null) ? taken : mapPut(taken, nm, true)), ((term === null) ? treps : (al_truthy(spec) ? mapPut(treps, b, cons(null, xaAirMkTerm("tailcall", cargs, xaAirTermSrc(term), null))) : mapPut(treps, b, cons(
+      xaAirMkInst([[nm, "val"]], "call", cargs, null, xaAirTermSrc(term), null),
+      xaAirMkTerm("ret", [[sym("var"), nm]], xaAirTermSrc(term), null)
+    )))));
+  }
+}
+
+/** Dropped alias parameters of closure root `rn`: block name -> indices. */
+function xaAirSroaCloDrop(ps, alias, pmap, rn, drop) {
+  if ((ps === null)) {
+    return drop;
+  } else {
+    const pj = (pmap.get(head(ps)) ?? null);
+    return xaAirSroaCloDrop(tail(ps), alias, pmap, rn, (
+      al_equal((alias.get(head(ps)) ?? null), rn)
+        ? mapPut(drop, head(pj), cons(tail(pj), (drop.get(head(pj)) ?? null)))
+        : drop
+    ));
+  }
+}
+
+/** Instructions of one block under the replacements `reps`, reversed onto `acc`. */
+function xaAirSroaCloRwInsts(insts, i, n, b, reps, acc) {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const r = (reps.get(xaAirSroaKey(b, i)) ?? null);
+    return xaAirSroaCloRwInsts(insts, al_wrap((i + 1n)), n, b, reps, cons(((r === null) ? al_vec_ref(insts, i) : r), acc));
+  }
+}
+
+/**
+ * Rewrites every block for closure devirtualization: replaced instructions and terminators, alias parameters and
+ * their edge arguments dropped.
+ */
+function xaAirSroaCloRw(blocks, b, nb, reps, treps, drop, acc) {
+  if ((b >= nb)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const bname = xaAirBlkName(blk);
+    const insts = xaAirBlkInsts(blk);
+    const tr = (treps.get(b) ?? null);
+    const tbl = [new Map(), new Map(), new Map(), drop, new Map(), null];
+    const ri = xaAirSroaCloRwInsts(insts, 0n, al_len(insts), b, reps, null);
+    const t0 = xaAirBlkTerm(blk);
+    const term = (
+      (tr === null)
+        ? xaAirMkTerm(
+          xaAirTermOp(t0),
+          xaAirSroaSubstOps(xaAirTermArgs(t0), tbl, null),
+          xaAirTermSrc(t0),
+          xaAirTermAttrs(t0)
+        )
+        : tail(tr)
+    );
+    return xaAirSroaCloRw(blocks, al_wrap((b + 1n)), nb, reps, treps, drop, cons(
+      xaAirMkBlk(
+        xaAirBlkId(blk),
+        bname,
+        xaAirSroaRwParams(xaAirBlkParams(blk), 0n, (drop.get(bname) ?? null), null, tbl, null),
+        xaAirListToVec(reverse((((!(tr === null)) && (!(head(tr) === null))) ? cons(head(tr), ri) : ri))),
+        term,
+        xaAirBlkAttrs(blk)
+      ),
+      acc
+    ));
+  }
+}
+
+/**
+ * Devirtualized blocks of closure root `rn` under analysis `an`: every site calls `tgt` with `caps` directly (tail sites
+ * as a direct tailcall when `spec`), alias parameters dropped, plus the extra dropped parameters `drop0`.
+ */
+function xaAirSroaCloApply(blocks, an, rn, tgt, caps, spec, drop0) {
+  const sites = ((nth(4n, an)).get(rn) ?? null);
+  const nb = al_len(blocks);
+  const tr = xaAirSroaCloTreps(sites, blocks, tgt, caps, spec, xaAirSroaDefnames(blocks, 0n, nb, new Map()), new Map(), new Map());
+  return xaAirSroaCloRw(blocks, 0n, nb, xaAirSroaCloReps(sites, blocks, tgt, caps, new Map()), head(tr), xaAirSroaCloDrop(mapKeys(nth(2n, an)), nth(1n, an), nth(2n, an), rn, drop0), null);
+}
+
+/** True when no block of `blocks` ends in a direct or unknown tail call. */
+/** @param {bigint} b @param {bigint} nb */
+function xaAirSroaNoTailP(blocks, b, nb) {
+  if ((b >= nb)) {
+    return true;
+  } else if (al_truthy((() => {
+    const op = al_str(xaAirTermOp(xaAirBlkTerm(al_vec_ref(blocks, b))));
+    return (al_equal(op, "tailcall") || (al_equal(op, "tailcall.u") || al_equal(op, "tailcall.clo")));
+  })())) {
+    return null;
+  } else {
+    return xaAirSroaNoTailP(blocks, al_wrap((b + 1n)), nb);
+  }
+}
+
+/** True when a site list holds a tail site. */
+function xaAirSroaHasTailP(sites) {
+  if ((sites === null)) {
+    return null;
+  } else if (al_eq(tail(head(sites)), sym("tail"))) {
+    return true;
+  } else {
+    return xaAirSroaHasTailP(tail(sites));
+  }
+}
+
+/**
+ * Specialization `name` of higher-order function `h` for a closure passed as its parameter `idx`: the parameter becomes
+ * leading capture parameters and every call of it a direct call of `tgt`. Nil when `h` uses the closure otherwise.
+ */
+function xaAirSroaHofSpec(h, idx, tgt, nparams, ncaps, name, fm) {
+  const blocks = xaAirFnBlocks(h);
+  const nb = al_len(blocks);
+  const e = al_vec_ref(blocks, 0n);
+  const p = nth(idx, xaAirBlkParams(e));
+  const v = ((p === null) ? null : xaAirVParamName(p));
+  const roots = ((v === null) ? new Map() : mapPut(new Map(), v, [tgt, nparams, null]));
+  const an = (((v === null) || (!al_truthy(xaAirSroaLamOkP(h)))) ? null : xaAirSroaCloAnalyze(h, roots, fm));
+  const sites = ((an === null) ? null : ((nth(4n, an)).get(v) ?? null));
+  if (((an === null) ||
+    (nth(3n, an)).has(v) ||
+    (sites === null) ||
+    (!(xaAirSroaCloHofSite(sites) === null)))) {
+    return null;
+  } else {
+    const pre = xaAirSroaCapParams(ncaps, 0n, xaAirSroaDefnames(blocks, 0n, nb, new Map()), new Map(), null);
+    const bs = xaAirSroaCloApply(blocks, an, v, tgt, xaAirSroaParamVars(pre, null), true, mapPut(new Map(), xaAirBlkName(e), [idx]));
+    const bs2 = xaAirSroaEnvRebuild(bs, 0n, nb, new Map(), pre, null);
+    return xaAirOptRebuildFn(
+      xaAirMkFn(
+        name,
+        xaAppendFast(pre, xaAirSroaDropNth(xaAirFnParams(h), idx, null)),
+        xaAirFnRets(h),
+        xaAirFnEffects(h),
+        xaAirFnCaps(h),
+        bs2,
+        new Map(),
+        null,
+        new Map(),
+        xaAirFnAttrs(h)
+      ),
+      bs2
+    );
+  }
+}
+
+/** True when an operand list names one of the functions of `pend` by symbol. */
+function xaAirSroaNamesPendP(ops, pend) {
+  if ((ops === null)) {
+    return null;
+  } else if ((al_eq(xaAirVOpTag(head(ops)), sym("imm-sym")) && pend.has(al_str(nth(1n, head(ops)))))) {
+    return true;
+  } else {
+    return xaAirSroaNamesPendP(tail(ops), pend);
+  }
+}
+
+/** True when some instruction of `insts` names a function of `pend`. */
+/** @param {bigint} i @param {bigint} n */
+function xaAirSroaInstsPendP(insts, i, n, pend) {
+  if ((i >= n)) {
+    return null;
+  } else if (al_truthy(xaAirSroaNamesPendP(xaAirInstArgs(al_vec_ref(insts, i)), pend))) {
+    return true;
+  } else {
+    return xaAirSroaInstsPendP(insts, al_wrap((i + 1n)), n, pend);
+  }
+}
+
+/** True when some block still refers to a function of `pend` (an unpacked lambda the inliner did not splice). */
+/** @param {bigint} b @param {bigint} nb */
+function xaAirSroaRefsPendP(blocks, b, nb, pend) {
+  if ((b >= nb)) {
+    return null;
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    return al_or(
+      xaAirSroaInstsPendP(xaAirBlkInsts(blk), 0n, al_len(xaAirBlkInsts(blk)), pend),
+      () => al_or(
+        xaAirSroaNamesPendP(xaAirTermArgs(xaAirBlkTerm(blk)), pend),
+        () => xaAirSroaRefsPendP(blocks, al_wrap((b + 1n)), nb, pend)
+      )
+    );
+  }
+}
+
+/** Instructions of one block without the unused `h.clo.new` of the devirtualized closures `names`. */
+/** @param {bigint} i @param {bigint} n */
+function xaAirSroaDeadCloInsts(insts, i, n, names, uses, acc) {
+  if ((i >= n)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const d0 = xaAirSroaDst1(ins);
+    const dead = (
+      al_bool((!(d0 === null))) &&
+      (
+        al_bool(names.has(d0)) &&
+        (al_equal(al_str(xaAirInstOp(ins)), "h.clo.new") && al_bool((!uses.has(d0))))
+      )
+    );
+    return xaAirSroaDeadCloInsts(insts, al_wrap((i + 1n)), n, names, uses, (al_truthy(dead) ? acc : cons(ins, acc)));
+  }
+}
+
+/** Blocks without the unused allocations of the devirtualized closures. */
+/** @param {bigint} b @param {bigint} nb */
+function xaAirSroaDeadCloBlks(blocks, b, nb, names, uses, acc) {
+  if ((b >= nb)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    return xaAirSroaDeadCloBlks(blocks, al_wrap((b + 1n)), nb, names, uses, cons(
+      xaAirMkBlk(
+        xaAirBlkId(blk),
+        xaAirBlkName(blk),
+        xaAirBlkParams(blk),
+        xaAirSroaDeadCloInsts(xaAirBlkInsts(blk), 0n, al_len(xaAirBlkInsts(blk)), names, uses, null),
+        xaAirBlkTerm(blk),
+        xaAirBlkAttrs(blk)
+      ),
+      acc
+    ));
+  }
+}
+
+/**
+ * Devirtualizes the higher-order site `site` of closure `rn` (unpacked lambda `ename`): the callee is specialized for
+ * the closure and inlined. Returns the new function, or nil when specialization or inlining fails.
+ */
+function xaAirSroaCloHof(fn, an, rn, site, ename, fm, dk, pend) {
+  const info = ((nth(0n, an)).get(rn) ?? null);
+  const hname = nth(1n, tail(site));
+  const pos = nth(2n, tail(site));
+  const sname = xaAirSroaCloName(hname, fm, pend, 0n);
+  const hc = xaAirSroaHofSpec((fm.get(hname) ?? null), al_wrap((pos - 1n)), ename, nth(1n, info), xaListLen(nth(2n, info)), sname, fm);
+  if (((hc === null) || (!(al_truthy(xaAirOptHInlineCalleeOkP(hc, xaAirSroaCloKinds(dk))))))) {
+    return null;
+  } else {
+    const blocks = xaAirFnBlocks(fn);
+    const ins = xaAirSroaInstAt(blocks, head(site));
+    const call = xaAirSroaCloCall(ins, sname, nth(2n, info), xaAirSroaDropNth(tail(xaAirInstArgs(ins)), al_wrap((pos - 1n)), null));
+    const bs = xaAirSroaCloRw(blocks, 0n, al_len(blocks), mapPut(new Map(), head(site), call), new Map(), new Map(), null);
+    const fn2 = xaAirOptHInlineFn(xaAirOptRebuildFn(fn, bs), mapPut(new Map(), sname, hc), new Map());
+    const b2 = xaAirFnBlocks(fn2);
+    if (al_truthy(xaAirSroaRefsPendP(b2, 0n, al_len(b2), mapPut(new Map(), sname, true)))) {
+      return null;
+    } else {
+      return fn2;
+    }
+  }
+}
+
+/**
+ * One devirtualization step for closure `rn`: its unpacked lambda `ef` replaces either one higher-order site
+ * (specialized and inlined) or every direct site. Returns the new function, or nil when the step is not possible.
+ */
+function xaAirSroaCloStep(fn, an, rn, ef, fm, dk, pend) {
+  const sites = ((nth(4n, an)).get(rn) ?? null);
+  const hs = xaAirSroaCloHofSite(sites);
+  const ename = xaAirFnName(ef);
+  const eb = xaAirFnBlocks(ef);
+  if ((!(al_truthy(xaAirOptHInlineCalleeOkP(ef, xaAirSroaCloKinds(dk)))))) {
+    return null;
+  } else if ((al_truthy(xaAirSroaHasTailP(sites)) && (!(al_truthy(xaAirSroaNoTailP(eb, 0n, al_len(eb))))))) {
+    return null;
+  } else if ((!(hs === null))) {
+    return xaAirSroaCloHof(fn, an, rn, hs, ename, fm, dk, pend);
+  } else {
+    return xaAirOptRebuildFn(
+      fn,
+      xaAirSroaCloApply(xaAirFnBlocks(fn), an, rn, ename, nth(2n, ((nth(0n, an)).get(rn) ?? null)), null, new Map())
+    );
+  }
+}
+
+/**
+ * Devirtualizes the local closures of `fn` one step at a time (bounded by `fuel`; closures in `skip` failed). Returns
+ * `(fn pend names)`: the unpacked lambdas still to inline and the devirtualized closure names.
  */
 /** @param {bigint} fuel */
-function xaAirSroaFnLoop(fn, fuel) {
+function xaAirSroaCloIter(fn, fm, dk, pend, names, skip, fuel) {
+  const blocks = xaAirFnBlocks(fn);
+  const roots = xaAirSroaDelAll(mapKeys(skip), xaAirSroaCloRoots(blocks, 0n, al_len(blocks), fm, new Map()));
+  const an = ((al_len(roots) === 0n) ? null : xaAirSroaCloAnalyze(fn, roots, fm));
+  const rn = ((an === null) ? null : xaAirSroaCloPick(mapKeys(roots), an));
+  if (((rn === null) || (fuel <= 0n))) {
+    return [fn, pend, names];
+  } else {
+    const info = (roots.get(rn) ?? null);
+    const ename = xaAirSroaCloName(nth(0n, info), fm, pend, 0n);
+    const ef = xaAirSroaEnvFn((fm.get(nth(0n, info)) ?? null), xaListLen(nth(2n, info)), ename);
+    const fn2 = ((ef === null) ? null : xaAirSroaCloStep(fn, an, rn, ef, fm, dk, pend));
+    if ((fn2 === null)) {
+      return xaAirSroaCloIter(fn, fm, dk, pend, names, mapPut(skip, rn, true), al_wrap((fuel - 1n)));
+    } else {
+      return xaAirSroaCloIter(fn2, fm, dk, mapPut(pend, ename, ef), mapPut(names, rn, true), skip, al_wrap((fuel - 1n)));
+    }
+  }
+}
+
+/**
+ * Devirtualizes the escape-free local closures of one `-O2` (`loop-opt`) function: every unpacked lambda is inlined and
+ * the dead closure allocations dropped, or `fn` is returned unchanged when any unpacked call would remain.
+ */
+function xaAirSroaCloFn(fn, fm, dk) {
+  if ((!(al_truthy(xaAirOptLicmTagP(xaAirFnAttrs(fn), "loop-opt"))))) {
+    return fn;
+  } else {
+    const blocks = xaAirFnBlocks(fn);
+    const roots = xaAirSroaCloRoots(blocks, 0n, al_len(blocks), fm, new Map());
+    if ((al_len(roots) === 0n)) {
+      return fn;
+    } else {
+      const r = xaAirSroaCloIter(fn, fm, dk, new Map(), new Map(), new Map(), 8n);
+      if ((al_len(nth(1n, r)) === 0n)) {
+        return fn;
+      } else {
+        const fn2 = xaAirOptHInlineFn(nth(0n, r), nth(1n, r), new Map());
+        const b2 = xaAirFnBlocks(fn2);
+        const nb = al_len(b2);
+        if (al_truthy(xaAirSroaRefsPendP(b2, 0n, nb, nth(1n, r)))) {
+          return fn;
+        } else {
+          return xaAirOptRebuildFn(
+            fn2,
+            xaAirSroaDeadCloBlks(b2, 0n, nb, nth(2n, r), xaAirOptCountUsesBlks(b2, 0n, nb, new Map()), null)
+          );
+        }
+      }
+    }
+  }
+}
+
+/** Applies `xa-air-sroa-clo-fn` across `fs`, preserving the list identity `orig` when nothing changes. */
+function xaAirSroaCloFnsLoop(fs, orig, fm, dk, acc, chg) {
+  if ((fs === null)) {
+    if (al_truthy(chg)) {
+      return reverse(acc);
+    } else {
+      return orig;
+    }
+  } else {
+    const nf = xaAirSroaCloFn(head(fs), fm, dk);
+    return xaAirSroaCloFnsLoop(tail(fs), orig, fm, dk, cons(nf, acc), (al_truthy(chg) ? chg : al_bool((!(al_eq(nf, head(fs)))))));
+  }
+}
+
+/**
+ * Module entry of closure devirtualization, run before the AIR-H inliner: escape-free local closures of `-O2` functions
+ * become direct inlined calls of their lambdas (captures passed as values), and their allocations disappear.
+ */
+function xaAirSroaCloFns(fns, dk) {
+  return xaAirSroaCloFnsLoop(fns, fns, xaAirSroaFnMap(fns, new Map()), ((dk === null) ? new Map() : dk), null, null);
+}
+
+/**
+ * Repeats SROA rounds (bounded by `fuel`) so a record that only escaped into another record's fields (`Point` inside
+ * `Rect`) is replaced once its container is gone. Guard tails become extensible once this invocation versions a
+ * function that had none, so no other pass can have retargeted their failure edges.
+ */
+/** @param {bigint} fuel */
+function xaAirSroaFnLoop(fn, fuel, tailsOk) {
   if ((fuel <= 0n)) {
     return fn;
   } else {
-    const r = xaAirSroaRound(fn);
+    const r = xaAirSroaRound(fn, tailsOk);
     if (al_eq(r, fn)) {
       return fn;
     } else {
-      return xaAirSroaFnLoop(r, al_wrap((fuel - 1n)));
+      return xaAirSroaFnLoop(r, al_wrap((fuel - 1n)), (al_truthy(tailsOk) ? tailsOk : ((!al_truthy(xaAirSroaHasVgP(fn))) ? xaAirSroaHasVgP(r) : null)));
     }
+  }
+}
+
+/** True when some block of `fn` is a loop-version guard block (`sroa_vg*`). */
+function xaAirSroaHasVgP(fn) {
+  const bi = xaAirSroaBlkidx(xaAirFnBlocks(fn), 0n, al_len(xaAirFnBlocks(fn)), new Map());
+  return xaAirSroaVgNameInP(mapKeys(bi));
+}
+
+/** True when some name of `ns` starts with `sroa_vg`. */
+function xaAirSroaVgNameInP(ns) {
+  if ((ns === null)) {
+    return null;
+  } else if (((al_len(head(ns)) > 7n) && al_equal(al_sub(head(ns), 0n, 7n), "sroa_vg"))) {
+    return true;
+  } else {
+    return xaAirSroaVgNameInP(tail(ns));
   }
 }
 
@@ -1574,7 +3889,7 @@ function xaAirSroaFnLoop(fn, fuel) {
  */
 function xaAirOptSroaFn(fn) {
   if (al_truthy(xaAirOptLicmTagP(xaAirFnAttrs(fn), "loop-opt"))) {
-    return xaAirSroaFnLoop(fn, 4n);
+    return xaAirSroaFnLoop(fn, 6n, null);
   } else {
     return fn;
   }
@@ -1709,6 +4024,35 @@ function xaAirSroaStSrcC() {
   return ("  (func sroa_case ((a val) (b val) (x val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" + "    (block entry ((a val) (b val) (x val))\n      (= (c val) (h.cons a b))\n" + "      (h.case x (((i 1) (t1 c))) (default (t1 c)))\n      (jump (t1 c)))\n" + "    (block t1 ((p val))\n      (= (y val) (h.car p))\n      (ret y)))\n" + "  (func sroa_big ((a i64) (b i64)) -> (val)\n    (attrs (effects read write alloc move hp trap div) loop-opt)\n" + "    (block entry ((a i64) (b i64))\n      (= (s val) (h.const (sym __struct_pt)))\n" + "      (= (p ptr) (l.alloc (i 32) (i 8344)))\n      (l.store (type val) p (i 8) s)\n" + "      (l.store (type i64) p (i 16) (i 4611686018427387904))\n      (l.store (type i64) p (i 24) b)\n" + "      (= (r val) (l.tag p (i 5)))\n      (= (x i64) (l.load (type i64) r (i 11)))\n" + "      (= (e b1) (l.eq x (i 4611686018427387904)))\n      (br e y n))\n" + "    (block y ()\n      (= (av val) (l.fix.word a))\n      (ret av))\n" + "    (block n ()\n      (= (bv val) (l.fix.word b))\n      (ret bv))))\n");
 }
 
+/** Self-test fixture text allocating a raw `pt` struct `r<sfx>` from `x<sfx>` and `y<sfx>`. */
+function xaAirSroaStPt(sfx) {
+  return ("      (= (s" + sfx + " val) (h.const (sym __struct_pt)))\n      (= (p" + sfx + " ptr) (l.alloc (i 32) (i 8344)))\n" + "      (l.store (type val) p" + sfx + " (i 8) s" + sfx + ")\n      (l.store (type i64) p" + sfx + " (i 16) x" + sfx + ")\n" + "      (l.store (type i64) p" + sfx + " (i 24) y" + sfx + ")\n      (= (r" + sfx + " val) (l.tag p" + sfx + " (i 5)))\n");
+}
+
+/**
+ * Self-test fixture functions, part 4: loop-carried phi groups. A raw `pt` struct and a pair accumulator (replaced), the
+ * pair returned at loop exit (kept), two struct shapes merged around the loop (kept) and an unknown entry struct
+ * (loop-versioned: only the original copy behind the failed guard allocates).
+ */
+function xaAirSroaStSrcD() {
+  const pt = xaAirSroaStPt("1");
+  const pt0 = xaAirSroaStPt("0");
+  const hd = ("    (block hd ((q val) (k i64))\n      (= (kq b1) (h.is (kind raw-i64-struct) q))\n      (br kq ok slow))\n" + "    (block ok ()\n      (= (q2 val) (h.refine q (fact (kind raw-i64-struct))))\n" + "      (= (x i64) (l.load (type i64) q2 (i 11)))\n      (= (y i64) (l.load (type i64) q2 (i 19)))\n" + "      (= (c b1) (l.lt k n))\n      (br c bd ex))\n" + "    (block slow ()\n      (= (one val) (h.const (i 1)))\n" + "      (= (e val) (call.rt (sym rt_b_vec_ref) q one))\n      (ret e))\n" + "    (block ex ()\n      (= (z i64) (l.add x y))\n      (= (zv val) (l.fix.word z))\n      (ret zv))\n" + "    (block bd ()\n      (= (x1 i64) (l.add x (i 1)))\n      (= (y1 i64) (l.add y k))\n");
+  const attrs = "    (attrs (effects read write alloc move hp trap div) loop-opt)\n";
+  const consHd = ("    (block hd ((p val) (k i64))\n      (= (x val) (h.car p))\n      (= (y val) (h.cdr p))\n" + "      (= (z b1) (l.eq k (i 0)))\n      (br z ex bd))\n" + "    (block bd ()\n      (= (c1 val) (h.cons y x))\n      (= (k1 i64) (l.sub k (i 1)))\n      (jump hd c1 k1))\n");
+  return ("  (func phi_pt ((a i64) (n i64)) -> (val)\n" + attrs + "    (block entry ((a i64) (n i64))\n" + "      (= (x0 i64) (l.add a (i 0)))\n      (= (y0 i64) (l.add a (i 1)))\n" + pt0 + "      (jump hd r0 (i 0)))\n" + hd + pt + "      (= (k1 i64) (l.add k (i 1)))\n      (jump hd r1 k1)))\n" + "  (func phi_mixed ((a i64) (n i64)) -> (val)\n" + attrs + "    (block entry ((a i64) (n i64))\n" + "      (= (x0 i64) (l.add a (i 0)))\n      (= (y0 i64) (l.add a (i 1)))\n" + pt0 + "      (jump hd r0 (i 0)))\n" + hd + "      (= (p2 ptr) (l.alloc (i 24) (i 6296)))\n      (l.store (type val) p2 (i 8) s0)\n" + "      (l.store (type i64) p2 (i 16) y1)\n      (= (r2 val) (l.tag p2 (i 5)))\n" + "      (= (k1 i64) (l.add k (i 1)))\n      (jump hd r2 k1)))\n" + "  (func phi_ver ((q0 val) (n i64)) -> (val)\n" + attrs + "    (block entry ((q0 val) (n i64))\n      (jump hd q0 (i 0)))\n" + hd + pt + "      (= (k1 i64) (l.add k (i 1)))\n      (jump hd r1 k1)))\n" + "  (func phi_cons ((a val) (b val) (n i64)) -> (val)\n" + attrs + "    (block entry ((a val) (b val) (n i64))\n" + "      (= (c val) (h.cons a b))\n      (jump hd c n))\n" + consHd + "    (block ex ()\n      (ret x)))\n" + "  (func phi_esc ((a val) (b val) (n i64)) -> (val)\n" + attrs + "    (block entry ((a val) (b val) (n i64))\n" + "      (= (c val) (h.cons a b))\n      (jump hd c n))\n" + consHd + "    (block ex ()\n      (ret p)))\n");
+}
+
+/**
+ * Self-test fixture functions, part 5: local closures. Called through `rt_b_funcall`, through `call.clo` in a loop, by a
+ * tail call and through a known higher-order function (all devirtualized and inlined), returned or stored (kept), and
+ * in a function without `loop-opt` (untouched).
+ */
+function xaAirSroaStSrcE() {
+  const attrs = "    (attrs (effects read write alloc move hp trap div) loop-opt)\n";
+  return ("  (func clo_lam ((x val)) -> (val)\n    (attrs (effects read trap))\n    (block entry ((x val))\n" + "      (= (s val) (l.clo.self))\n      (= (cp val) (l.load (type val) s (i 36)))\n" + "      (= (y val) (h.fx.add x cp))\n      (ret y)))\n" + "  (func clo_ap ((f val) (x val)) -> (val)\n    (attrs (effects read write alloc move hp trap div))\n" + "    (block entry ((f val) (x val))\n      (= (r val) (call.rt (sym rt_b_funcall) f x))\n      (ret r)))\n" + "  (func clo_fc ((a val) (k val)) -> (val)\n" + attrs + "    (block entry ((a val) (k val))\n" + "      (= (c val) (h.clo.new (sym clo_lam) k))\n      (= (r val) (call.rt (sym rt_b_funcall) c a))\n      (ret r)))\n" + "  (func clo_noattr ((a val) (k val)) -> (val)\n    (attrs (effects read write alloc move hp trap div))\n" + "    (block entry ((a val) (k val))\n" + "      (= (c val) (h.clo.new (sym clo_lam) k))\n      (= (r val) (call.rt (sym rt_b_funcall) c a))\n      (ret r)))\n" + "  (func clo_loop ((a val) (k val) (n i64)) -> (val)\n" + attrs + "    (block entry ((a val) (k val) (n i64))\n" + "      (jump hd a (i 0)))\n    (block hd ((acc val) (i i64))\n      (= (z b1) (l.lt i n))\n      (br z bd ex))\n" + "    (block bd ()\n      (= (c val) (h.clo.new (sym clo_lam) k))\n      (= (r val) (call.clo c acc) (attr pure t))\n" + "      (= (i1 i64) (l.add i (i 1)))\n      (jump hd r i1))\n    (block ex ()\n      (ret acc)))\n" + "  (func clo_tail ((a val) (k val)) -> (val)\n" + attrs + "    (block entry ((a val) (k val))\n" + "      (= (c val) (h.clo.new (sym clo_lam) k))\n      (tailcall.clo c a (attr pure t))))\n" + "  (func clo_hof ((a val) (k val)) -> (val)\n" + attrs + "    (block entry ((a val) (k val))\n" + "      (= (c val) (h.clo.new (sym clo_lam) k))\n      (= (r val) (call (sym clo_ap) c a))\n      (ret r)))\n" + "  (func clo_esc ((a val) (k val)) -> (val)\n" + attrs + "    (block entry ((a val) (k val))\n" + "      (= (c val) (h.clo.new (sym clo_lam) k))\n      (= (r val) (call.rt (sym rt_b_funcall) c a))\n      (ret c)))\n" + "  (func clo_st ((a val) (k val)) -> (val)\n" + attrs + "    (block entry ((a val) (k val))\n" + "      (= (c val) (h.clo.new (sym clo_lam) k))\n      (= (r val) (call.clo c a) (attr pure t))\n      (= (p val) (h.cons r c))\n" + "      (ret p)))\n");
+}
+
 /** Number of instructions with opcode `op` over all blocks of a function. */
 function xaAirSroaStCount(blocks, b, nb, op, acc) {
   if ((b >= nb)) {
@@ -1763,12 +4107,12 @@ function xaAirSroaStMap(fns, acc) {
  * the failing check names.
  */
 function xaAirSroaSelftest() {
-  const pr = xaAirParseStr(("(air-module st_sroa\n" + (xaAirSroaStSrcA() + (xaAirSroaStSrcB() + xaAirSroaStSrcC()))));
+  const pr = xaAirParseStr(("(air-module st_sroa\n" + (xaAirSroaStSrcA() + (xaAirSroaStSrcB() + (xaAirSroaStSrcD() + (xaAirSroaStSrcE() + xaAirSroaStSrcC()))))));
   if (al_truthy(xaAirErrP(pr))) {
     return [("sroa-parse: " + al_str(tail(pr)))];
   } else {
     const m0 = tail(pr);
-    const fns = xaAirSroaStMap(xaAirModFuncs(m0), null);
+    const fns = xaAirSroaStMap(xaAirSroaCloFns(xaAirModFuncs(m0), new Map()), null);
     const m = xaAirMkMod(xaAirModName(m0), xaAirModData(m0), fns, xaAirModAttrs(m0));
     const v0 = xaAirVerifyMod(m0);
     const v1 = xaAirVerifyMod(m);
@@ -1828,6 +4172,75 @@ function xaAirSroaSelftest() {
               : null
           ),
           "sroa-big-imm-not-folded"
+        ),
+        xaAirOptLicmStCheck(
+          (
+            al_bool((xaAirSroaStN(m, "phi_pt", "l.alloc") === 0n)) &&
+            al_bool((xaAirSroaStN(m, "phi_pt", "call.rt") === 0n))
+          ),
+          "sroa-phi-pt-loop-replaced"
+        ),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirSroaStN(m, "phi_cons", "h.cons") === 0n)),
+          "sroa-phi-cons-loop-replaced"
+        ),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirSroaStN(m, "phi_esc", "h.cons") === 2n)),
+          "sroa-phi-escaping-kept"
+        ),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirSroaStN(m, "phi_mixed", "l.alloc") === 2n)),
+          "sroa-phi-mixed-shape-kept"
+        ),
+        xaAirOptLicmStCheck(
+          (
+            al_bool((xaAirSroaStN(m, "phi_ver", "l.alloc") === 1n)) &&
+            al_bool((xaAirSroaStN(m, "phi_ver", "h.is") === 2n))
+          ),
+          "sroa-phi-entry-versioned"
+        ),
+        xaAirOptLicmStCheck(
+          (
+            al_bool((xaAirSroaStN(m, "clo_fc", "h.clo.new") === 0n)) &&
+            (
+              al_bool((xaAirSroaStN(m, "clo_fc", "call.rt") === 0n)) &&
+              al_bool((xaAirSroaStN(m, "clo_fc", "h.fx.add") === 1n))
+            )
+          ),
+          "sroa-clo-funcall-devirt"
+        ),
+        xaAirOptLicmStCheck(
+          (
+            al_bool((xaAirSroaStN(m, "clo_loop", "h.clo.new") === 0n)) &&
+            al_bool((xaAirSroaStN(m, "clo_loop", "call.clo") === 0n))
+          ),
+          "sroa-clo-loop-devirt"
+        ),
+        xaAirOptLicmStCheck(
+          (
+            al_bool((xaAirSroaStN(m, "clo_tail", "h.clo.new") === 0n)) &&
+            al_bool((xaAirSroaStN(m, "clo_tail", "h.fx.add") === 1n))
+          ),
+          "sroa-clo-tail-devirt"
+        ),
+        xaAirOptLicmStCheck(
+          (
+            al_bool((xaAirSroaStN(m, "clo_hof", "h.clo.new") === 0n)) &&
+            al_bool((xaAirSroaStN(m, "clo_hof", "call") === 0n))
+          ),
+          "sroa-clo-hof-devirt"
+        ),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirSroaStN(m, "clo_noattr", "h.clo.new") === 1n)),
+          "sroa-clo-no-attr-untouched"
+        ),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirSroaStN(m, "clo_esc", "h.clo.new") === 1n)),
+          "sroa-clo-returned-kept"
+        ),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirSroaStN(m, "clo_st", "h.clo.new") === 1n)),
+          "sroa-clo-stored-kept"
         )
       ],
       null
