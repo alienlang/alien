@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 95 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 126 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -19,16 +19,17 @@ fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
-/// State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 11-slot cold
+/// State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 12-slot cold
 /// Hot slots:
 ///  0: next-vid       1: cur-binsts-rev  2: fblks-rev       3: next-bid
-///  4: blk-hdr (nil or (vec bname bparams battrs))           5: cold (11 slots)
+///  4: blk-hdr (nil or (vec bname bparams battrs))           5: cold (12 slots)
 /// Cold slots:
 ///  0: used-vals      1: used-blks       2: subst           3: cur-src
 ///  4: kind-map       5: data-kind-map   6: f64-unbox-map   7: elide-box-set
 ///  8: trap-type (nil or (cons bid src))
 ///  9: vector shape facts (nil or 9-slot vec, see xa-air-h2l-vs-*)
 /// 10: block-local `h.f64.unbox` results (used only in their defining block; renamed instead of copied)
+/// 11: structurally tag-0 fixnum values (xa-air-h2l-note-fxw)
 pub fn xa_air_h2l_mk_st(used_vals: Val, used_blks: Val, subst: Val) -> Val {
     vec![
         0,
@@ -47,7 +48,8 @@ pub fn xa_air_h2l_mk_st(used_vals: Val, used_blks: Val, subst: Val) -> Val {
             HashMap::new(),
             None,
             None,
-            None
+            None,
+            HashMap::new()
         ]
     ]
 }
@@ -171,7 +173,7 @@ pub fn xa_air_h2l_st_set_src(st: Val, src: Val) -> Val {
 /// Install the precomputed SSA `kind-map` and module `data-kind-map` into the H->L state.
 pub fn xa_air_h2l_st_set_kinds(st: Val, kind_map: Val, data_map: Val) -> Val {
     let c = st[5];
-    xa_air_h2l_st_with_cold(st, vec![c[0], c[1], c[2], c[3], kind_map, data_map, c[6], c[7], c[8], c[9], c[10]])
+    xa_air_h2l_st_with_cold(st, vec![c[0], c[1], c[2], c[3], kind_map, data_map, c[6], c[7], c[8], c[9], c[10], c[11]])
 }
 
 /// Replace the function-wide boxed-to-unboxed `f64` tracking map (entries valid wherever `def-blk[dst]` dominates under SSA).
@@ -226,6 +228,567 @@ pub fn xa_air_h2l_st_vs(st: Val) -> Val {
 pub fn xa_air_h2l_st_set_vs(st: Val, vs: Val) -> Val {
     let c = st[5];
     xa_air_h2l_st_with_cold(st, vec_set(c, 9, vs))
+}
+
+/// Read the set of values whose lowering made them fixnums by construction (xa-air-h2l-note-fxw).
+pub fn xa_air_h2l_st_fxw(st: Val) -> Val {
+    st[5][11]
+}
+
+/// True when instruction `ins` defines `w` with its low 3 bits zero by construction: a left shift by 3 or more, or an
+/// `l.and` or `l.mul` with an immediate multiple of 8. alien-ir-verify proves the same results fixnums (GC-root rule
+/// R1) from the machine code alone, without the compiler's facts.
+pub fn xa_air_h2l_tag0_def_p(ins: Val, w: Val) -> Val {
+    let ds = xa_air_inst_dsts(ins);
+    let op = xa_air_inst_op(ins).to_string();
+    let args = xa_air_inst_args(ins);
+    if pairp(ds) {
+        if tail(ds).is_none() {
+            if (xa_air_v_dst_name(head(ds)) == w) {
+                if (xa_air_v_dst_type(head(ds)).to_string() == "i64") {
+                    if pairp(args) {
+                        if pairp(tail(args)) {
+                            {
+                                let a0 = head(args);
+                                let a1 = nth(1, args);
+                                if (op == "l.shl") {
+                                    if al_eq(xa_air_v_op_tag(a1), sym("imm-i")) {
+                                        if al_truthy(&(xa_air_l_fixnum_fits(xa_air_v_op_arg1(a1)))) {
+                                            ((xa_air_v_op_arg1(a1) & 63) >= 3)
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else if ((op == "l.and") || (op == "l.mul")) {
+                                    (
+                                        (al_eq(xa_air_v_op_tag(a1), sym("imm-i")) && (al_mod(xa_air_v_op_arg1(a1), 8) == 0)) ||
+                                        (al_eq(xa_air_v_op_tag(a0), sym("imm-i")) && (al_mod(xa_air_v_op_arg1(a0), 8) == 0))
+                                    )
+                                } else {
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Before `dname` is defined by `(l.fix.word w)`, record it as a fixnum by construction when the instruction emitted
+/// just before defines `w` that way (xa-air-h2l-tag0-def-p), as the inline word, byte and shift lowerings do; returns
+/// the state. A product keeps such a value as its tagged factor (xa-air-h2l-mul-untag-b-p).
+pub fn xa_air_h2l_note_fxw(dname: Val, op: Val, args: Val, st: Val) -> Val {
+    if ((op == "l.fix.word") &&
+        pairp(args) &&
+        al_eq(xa_air_v_op_tag(head(args)), sym("var")) &&
+        pairp(xa_air_h2l_st_insts(st)) &&
+        al_truthy(&(xa_air_h2l_tag0_def_p(head(xa_air_h2l_st_insts(st)), xa_air_v_op_arg1(head(args)))))) {
+        let c = st[5];
+        xa_air_h2l_st_with_cold(st, vec_set(c, 11, map_put(c[11], dname, true)))
+    } else {
+        st
+    }
+}
+
+/// True when operand `opnd` of a fixnum product carries a tag witness alien-ir-verify sees in the machine code: this
+/// lowering tag-checks it (`fix` nil: not statically proven) or it is a fixnum by construction (xa-air-h2l-note-fxw).
+pub fn xa_air_h2l_mul_witness_p(opnd: Val, fix: Val, st: Val) -> Val {
+    (
+        (!al_truthy(&(fix))) ||
+        (
+            al_eq(xa_air_v_op_tag(opnd), sym("var")) &&
+            xa_air_h2l_st_fxw(st).contains_key(xa_air_v_op_arg1(opnd))
+        )
+    )
+}
+
+/// True when a product of two variable fixnums untags its second operand instead of its first. `(w >> 3) * v` is
+/// tag-correct only when `v` is a fixnum, so the tagged factor must be the operand with a visible witness whenever
+/// only one has one. Untagging a fixnum by construction (`x << 3`) lets strength reduction fold `(x << 3) >> 3` to
+/// the raw `x`, leaving a raw times a fact-trusted factor that alien-ir-verify cannot prove a fixnum (R1) when the
+/// product is live across a GC call, such as the cold call of an inline `bytes-u64-at`.
+pub fn xa_air_h2l_mul_untag_b_p(a_op: Val, b_op: Val, a_fix: Val, b_fix: Val, st: Val) -> Val {
+    if (!(al_truthy(&(xa_air_h2l_mul_witness_p(b_op, b_fix, st))))) {
+        xa_air_h2l_mul_witness_p(a_op, a_fix, st)
+    } else {
+        None
+    }
+}
+
+/// Defining instruction of SSA var `vn` in `fn` (its first destination is `vn`), or nil for a block parameter.
+pub fn xa_air_l_r1w_def(vn: Val, fn_: Val) -> Val {
+    let blocks = xa_air_fn_blocks(fn_);
+    let ve = xa_air_v_val_entry(vn, xa_air_fn_valtbl(fn_));
+    let b = (if ve.is_none() { -1 } else { nth(3, ve) });
+    let i = (if ve.is_none() { -1 } else { nth(4, ve) });
+    if ((!numberp(b)) || (!numberp(i)) || (b < 0) || (i < 0) || (b >= xa_air_v_nblks(blocks))) {
+        None
+    } else {
+        let insts = xa_air_blk_insts(xa_air_v_blk_at(blocks, b));
+        let d = (if (i < xa_air_v_ninsts(insts)) { xa_air_v_inst_at(insts, i) } else { None });
+        let ds = (if d.is_none() { None } else { xa_air_inst_dsts(d) });
+        if (pairp(ds) && (xa_air_v_dst_name(head(ds)) == vn)) {
+            d
+        } else {
+            None
+        }
+    }
+}
+
+/// True when `ins` may reach a safepoint or a call: a call, an allocation, a barrier store (`l.store.wb`, whose
+/// remembered-set slow path is a call) or any AIR-H op.
+pub fn xa_air_l_r1w_call_ins_p(ins: Val) -> Val {
+    let o = xa_air_inst_op(ins).to_string();
+    al_or(
+        xa_air_v_any_call_op_p(o),
+        || al_or(
+            string_eq_at(o, 0, "l.alloc"),
+            || (if (o == "l.store.wb") { true } else { string_eq_at(o, 0, "h.") })
+        )
+    )
+}
+
+/// True when an instruction of `insts[i..n)` satisfies xa-air-l-r1w-call-ins-p.
+pub fn xa_air_l_r1w_calls_p(insts: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        None
+    } else if al_truthy(&(xa_air_l_r1w_call_ins_p(al_vec_ref(insts, i)))) {
+        true
+    } else {
+        xa_air_l_r1w_calls_p(insts, al_wrap((i + 1)), n)
+    }
+}
+
+/// Block names a terminator's operands `args` target (`blk-ref` operands and the targets of `sw-arm` operands).
+pub fn xa_air_l_r1w_targets(args: Val, acc: Val) -> Val {
+    if args.is_none() {
+        acc
+    } else if al_eq(xa_air_v_op_tag(head(args)), sym("blk-ref")) {
+        xa_air_l_r1w_targets(tail(args), cons(xa_air_v_op_arg1(head(args)), acc))
+    } else if al_eq(xa_air_v_op_tag(head(args)), sym("sw-arm")) {
+        xa_air_l_r1w_targets(tail(args), cons(xa_air_v_op_arg1(nth(2, head(args))), acc))
+    } else {
+        xa_air_l_r1w_targets(tail(args), acc)
+    }
+}
+
+/// xa-air-l-r1w-preds entries for edges from block `b` to the names `ts`.
+pub fn xa_air_l_r1w_preds_add(ts: Val, b: Val, m: Val) -> Val {
+    if ts.is_none() {
+        m
+    } else {
+        let e = m.get(head(ts));
+        xa_air_l_r1w_preds_add(tail(ts), b, map_put(m, head(ts), (if e.is_none() { cons(1, b) } else { cons(al_wrap((head(e) + 1)), b) })))
+    }
+}
+
+/// Names of the handler blocks `h.catch.enter` instructions of `insts[i..n)` name (implicit unwind edges).
+pub fn xa_air_l_r1w_catch_targets(insts: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        let ins = al_vec_ref(insts, i);
+        xa_air_l_r1w_catch_targets(insts, al_wrap((i + 1)), n, if (xa_air_inst_op(ins).to_string() == "h.catch.enter") {
+            xa_air_l_r1w_targets(xa_air_inst_args(ins), acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Map from block name to `(edge-count . last-predecessor-index)` over `blocks[b..nb)`: terminator edges, the implicit
+/// edges of `h.catch.enter` handlers, and (seeded by xa-air-l-r1w-fn) the function entry into block 0.
+pub fn xa_air_l_r1w_preds(blocks: Val, b: Val, nb: Val, m: Val) -> Val {
+    if (b >= nb) {
+        m
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let tm = xa_air_blk_term(blk);
+        let insts = xa_air_blk_insts(blk);
+        let ts = (if pairp(tm) { xa_air_l_r1w_targets(xa_air_term_args(tm), None) } else { None });
+        xa_air_l_r1w_preds(blocks, al_wrap((b + 1)), nb, xa_air_l_r1w_preds_add(xa_air_l_r1w_catch_targets(insts, 0, insts.len(), ts), b, m))
+    }
+}
+
+/// True when SSA var `vn` is defined before position `j` of block `b` with no instruction that may call in between
+/// (xa-air-l-r1w-call-ins-p): in `b` itself, or in one of up to `k` unique predecessors reached through call-free blocks.
+pub fn xa_air_l_r1w_local_p(vn: Val, b: Val, j: Val, fn_: Val, preds: Val, k: Val) -> Val {
+    let blocks = xa_air_fn_blocks(fn_);
+    let ve = xa_air_v_val_entry(vn, xa_air_fn_valtbl(fn_));
+    let db = (if ve.is_none() { -1 } else { nth(3, ve) });
+    let di = (if ve.is_none() { -1 } else { nth(4, ve) });
+    let insts = xa_air_blk_insts(al_vec_ref(blocks, b));
+    let here = (numberp(db) && (db == b));
+    if (!numberp(di)) {
+        None
+    } else if al_truthy(&(xa_air_l_r1w_calls_p(insts, (if al_truthy(&(here)) { al_wrap((di + 1)) } else { 0 }), j))) {
+        None
+    } else if al_truthy(&(here)) {
+        (di < j)
+    } else if (k <= 0) {
+        None
+    } else {
+        let e = preds.get(xa_air_blk_name(al_vec_ref(blocks, b)));
+        if (!e.is_none()) {
+            if (head(e) == 1) {
+                if (tail(e) >= 0) {
+                    xa_air_l_r1w_local_p(vn, tail(e), (xa_air_blk_insts(al_vec_ref(blocks, tail(e)))).len(), fn_, preds, al_wrap((k - 1)))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// True when product factor `op` of the multiply at `insts[j]` of block `b` is a fixnum word alien-ir-verify proves
+/// whatever the register allocation: a constant multiple of 8, or an i64 left shift by 3 or more or `l.and` / `l.mul`
+/// by a multiple of 8 defined with no call before the multiply (xa-air-l-r1w-local-p; the proof then survives every
+/// move, spill and reload).
+pub fn xa_air_l_r1w_built_p(op: Val, b: Val, j: Val, fn_: Val, preds: Val) -> Val {
+    if al_eq(xa_air_v_op_tag(op), sym("imm-i")) {
+        let n = xa_air_v_op_arg1(op);
+        (numberp(n) && ((!f64p(n)) && (al_mod(n, 8) == 0)))
+    } else if al_eq(xa_air_v_op_tag(op), sym("var")) {
+        let d = xa_air_l_r1w_def(xa_air_v_op_arg1(op), fn_);
+        if (!d.is_none()) {
+            if al_truthy(&(xa_air_h2l_tag0_def_p(d, xa_air_v_op_arg1(op)))) {
+                xa_air_l_r1w_local_p(xa_air_v_op_arg1(op), b, j, fn_, preds, 4)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when `insts[j]` (an `l.mul`) is followed by an `l.mulh` / `l.umulh` of the same operands, which the x86-64
+/// backend fuses into a one-operand multiply that carries no fixnum proof.
+pub fn xa_air_l_r1w_mulh_next_p(insts: Val, j: Val) -> Val {
+    if (al_wrap((j + 1)) < insts.len()) {
+        {
+            let nx = al_vec_ref(insts, al_wrap((j + 1)));
+            if al_truthy(&(xa_air_l_r1w_eq2(xa_air_inst_op(nx).to_string(), "l.mulh", "l.umulh"))) {
+                (xa_air_inst_args(nx) == xa_air_inst_args(al_vec_ref(insts, j)))
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    }
+}
+
+/// True when string `s` equals `a` or `b`.
+pub fn xa_air_l_r1w_eq2(s: Val, a: Val, b: Val) -> Val {
+    ((s == a) || (s == b))
+}
+
+/// True when the `l.mul` / `l.mul.ovf` at `insts[j]` of block `b` has a register-allocation-proof fixnum factor
+/// (xa-air-l-r1w-built-p) and no fused high multiply (xa-air-l-r1w-mulh-next-p): its product is a proven fixnum.
+pub fn xa_air_l_r1w_mul_ok_p(insts: Val, j: Val, b: Val, fn_: Val, preds: Val) -> Val {
+    let a = xa_air_inst_args(al_vec_ref(insts, j));
+    if pairp(a) {
+        if pairp(tail(a)) {
+            if (!(al_truthy(&(xa_air_l_r1w_mulh_next_p(insts, j))))) {
+                al_or(
+                    xa_air_l_r1w_built_p(nth(0, a), b, j, fn_, preds),
+                    || xa_air_l_r1w_built_p(nth(1, a), b, j, fn_, preds)
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when operand `op` is a var in the tainted set `tm`.
+pub fn xa_air_l_r1w_tainted_op_p(op: Val, tm: Val) -> Val {
+    (al_eq(xa_air_v_op_tag(op), sym("var")) && tm.contains_key(xa_air_v_op_arg1(op)))
+}
+
+/// True when some operand of `args` is tainted (xa-air-l-r1w-tainted-op-p).
+pub fn xa_air_l_r1w_any_tainted_p(args: Val, tm: Val) -> Val {
+    if args.is_none() {
+        None
+    } else if al_truthy(&(xa_air_l_r1w_tainted_op_p(head(args), tm))) {
+        true
+    } else {
+        xa_air_l_r1w_any_tainted_p(tail(args), tm)
+    }
+}
+
+/// True when `ins` re-establishes a fixnum proof whatever its inputs: an `l.and` with an immediate multiple of 8 or a
+/// left shift by an immediate 3 or more.
+pub fn xa_air_l_r1w_clears_p(ins: Val) -> Val {
+    let op = xa_air_inst_op(ins).to_string();
+    let a = xa_air_inst_args(ins);
+    if pairp(a) {
+        if pairp(tail(a)) {
+            {
+                let c = nth(1, a);
+                if al_eq(xa_air_v_op_tag(c), sym("imm-i")) {
+                    if numberp(xa_air_v_op_arg1(c)) {
+                        if (!f64p(xa_air_v_op_arg1(c))) {
+                            if ((op == "l.and") && (al_mod(xa_air_v_op_arg1(c), 8) == 0)) {
+                                true
+                            } else {
+                                if (op == "l.shl") {
+                                    if al_truthy(&(xa_air_l_fixnum_fits(xa_air_v_op_arg1(c)))) {
+                                        ((xa_air_v_op_arg1(c) & 63) >= 3)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when the first destination of `ins` is tainted by it, given the tainted set `tm`: an unproven product
+/// (xa-air-l-r1w-mul-ok-p) or an `i64` op other than a proof-restoring one (xa-air-l-r1w-clears-p) with a tainted
+/// operand. A tainted value may be a raw word to alien-ir-verify.
+pub fn xa_air_l_r1w_taints_p(insts: Val, j: Val, b: Val, fn_: Val, preds: Val, tm: Val) -> Val {
+    let ins = al_vec_ref(insts, j);
+    let ds = xa_air_inst_dsts(ins);
+    let op = xa_air_inst_op(ins).to_string();
+    if pairp(ds) {
+        if (xa_air_v_dst_type(head(ds)).to_string() == "i64") {
+            (if al_truthy(&(xa_air_l_r1w_eq2(op, "l.mul", "l.mul.ovf"))) { (!(al_truthy(&(xa_air_l_r1w_mul_ok_p(insts, j, b, fn_, preds))))) } else { (if al_truthy(&(xa_air_l_r1w_clears_p(ins))) { None } else { (if al_truthy(&(string_eq_at(op, 0, "l."))) { xa_air_l_r1w_any_tainted_p(xa_air_inst_args(ins), tm) } else { None }) }) })
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Tainted set `tm` after the instructions `insts[j..n)` of block `b`.
+pub fn xa_air_l_r1w_taint_insts(insts: Val, j: Val, n: Val, b: Val, fn_: Val, preds: Val, tm: Val) -> Val {
+    if (j >= n) {
+        tm
+    } else {
+        xa_air_l_r1w_taint_insts(insts, al_wrap((j + 1)), n, b, fn_, preds, if al_truthy(&(xa_air_l_r1w_taints_p(insts, j, b, fn_, preds, tm))) {
+            map_put(tm, xa_air_v_dst_name(head(xa_air_inst_dsts(al_vec_ref(insts, j)))), true)
+        } else {
+            tm
+        })
+    }
+}
+
+/// Tainted set `tm` after marking each `i64` block parameter of `params` whose incoming argument in `vals` is tainted.
+pub fn xa_air_l_r1w_taint_params(params: Val, vals: Val, tm: Val) -> Val {
+    if (params.is_none() || vals.is_none()) {
+        tm
+    } else {
+        xa_air_l_r1w_taint_params(tail(params), tail(vals), if ((xa_air_v_param_type(head(params)).to_string() == "i64") &&
+                al_truthy(&(xa_air_l_r1w_tainted_op_p(head(vals), tm)))) {
+            map_put(tm, xa_air_v_param_name(head(params)), true)
+        } else {
+            tm
+        })
+    }
+}
+
+/// Tainted set `tm` after the edge arguments of terminator operands `args` (`blk-ref` and `sw-arm` targets).
+pub fn xa_air_l_r1w_taint_edges(args: Val, fn_: Val, tm: Val) -> Val {
+    if args.is_none() {
+        tm
+    } else {
+        let a = head(args);
+        let br = (if al_eq(xa_air_v_op_tag(a), sym("blk-ref")) { a } else { (if al_eq(xa_air_v_op_tag(a), sym("sw-arm")) { nth(2, a) } else { None }) });
+        let bi = (if br.is_none() { None } else { xa_air_fn_blkidx(fn_).get(xa_air_v_op_arg1(br)) });
+        xa_air_l_r1w_taint_edges(tail(args), fn_, if numberp(bi) {
+            xa_air_l_r1w_taint_params(xa_air_blk_params(al_vec_ref(xa_air_fn_blocks(fn_), bi)), nth(2, br), tm)
+        } else {
+            tm
+        })
+    }
+}
+
+/// One pass of the taint analysis over `blocks[b..nb)`.
+pub fn xa_air_l_r1w_taint_blks(blocks: Val, b: Val, nb: Val, fn_: Val, preds: Val, tm: Val) -> Val {
+    if (b >= nb) {
+        tm
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let insts = xa_air_blk_insts(blk);
+        let tm1 = xa_air_l_r1w_taint_insts(insts, 0, insts.len(), b, fn_, preds, tm);
+        let term = xa_air_blk_term(blk);
+        xa_air_l_r1w_taint_blks(blocks, al_wrap((b + 1)), nb, fn_, preds, (if pairp(term) { xa_air_l_r1w_taint_edges(xa_air_term_args(term), fn_, tm1) } else { tm1 }))
+    }
+}
+
+/// Fixpoint of xa-air-l-r1w-taint-blks from `tm` (the set only grows, so it ends within the number of values).
+pub fn xa_air_l_r1w_taint_fix(blocks: Val, nb: Val, fn_: Val, preds: Val, tm: Val) -> Val {
+    let tm1 = xa_air_l_r1w_taint_blks(blocks, 0, nb, fn_, preds, tm);
+    if (tm1.len() == tm.len()) {
+        tm1
+    } else {
+        xa_air_l_r1w_taint_fix(blocks, nb, fn_, preds, tm1)
+    }
+}
+
+/// `attrs` without its `tag0` entries.
+pub fn xa_air_l_r1w_drop_tag0(attrs: Val, acc: Val) -> Val {
+    if attrs.is_none() {
+        reverse(acc)
+    } else if (pairp(head(attrs)) && (head(head(attrs)).to_string() == "tag0")) {
+        xa_air_l_r1w_drop_tag0(tail(attrs), acc)
+    } else {
+        xa_air_l_r1w_drop_tag0(tail(attrs), cons(head(attrs), acc))
+    }
+}
+
+/// True when `ins` is an `l.fix.word` carrying `tag0` whose operand is tainted in `tm`.
+pub fn xa_air_l_r1w_strip_p(ins: Val, tm: Val) -> Val {
+    if (xa_air_inst_op(ins).to_string() == "l.fix.word") {
+        if al_truthy(&(xa_air_v_has_attr_p(xa_air_inst_attrs(ins), "tag0"))) {
+            if pairp(xa_air_inst_args(ins)) {
+                xa_air_l_r1w_tainted_op_p(head(xa_air_inst_args(ins)), tm)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Instructions of one block with the `tag0` of every tainted `l.fix.word` dropped, or nil when none is.
+pub fn xa_air_l_r1w_insts(insts: Val, i: Val, n: Val, tm: Val, acc: Val, chg: Val) -> Val {
+    if (i >= n) {
+        if al_truthy(&(chg)) {
+            xa_air_list_to_vec(reverse(acc))
+        } else {
+            None
+        }
+    } else {
+        let ins = al_vec_ref(insts, i);
+        if al_truthy(&(xa_air_l_r1w_strip_p(ins, tm))) {
+            xa_air_l_r1w_insts(insts, al_wrap((i + 1)), n, tm, cons(
+                xa_air_mk_inst(
+                    xa_air_inst_dsts(ins),
+                    xa_air_inst_op(ins),
+                    xa_air_inst_args(ins),
+                    xa_air_inst_facts(ins),
+                    xa_air_inst_src(ins),
+                    xa_air_l_r1w_drop_tag0(xa_air_inst_attrs(ins), None)
+                ),
+                acc
+            ), true)
+        } else {
+            xa_air_l_r1w_insts(insts, al_wrap((i + 1)), n, tm, cons(ins, acc), chg)
+        }
+    }
+}
+
+/// Blocks `blocks[b..)` rewritten by xa-air-l-r1w-insts onto `acc`, with `chg` true once any block changed.
+pub fn xa_air_l_r1w_blks(blocks: Val, b: Val, nb: Val, tm: Val, acc: Val, chg: Val) -> Val {
+    if (b >= nb) {
+        if al_truthy(&(chg)) {
+            xa_air_list_to_vec(reverse(acc))
+        } else {
+            None
+        }
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let insts = xa_air_blk_insts(blk);
+        let ni = xa_air_l_r1w_insts(insts, 0, insts.len(), tm, None, None);
+        xa_air_l_r1w_blks(blocks, al_wrap((b + 1)), nb, tm, cons(
+            if ni.is_none() {
+                blk
+            } else {
+                xa_air_mk_blk(
+                    xa_air_blk_id(blk),
+                    xa_air_blk_name(blk),
+                    xa_air_blk_params(blk),
+                    ni,
+                    xa_air_blk_term(blk),
+                    xa_air_blk_attrs(blk)
+                )
+            },
+            acc
+        ), (if al_truthy(&(chg)) { chg } else { (!ni.is_none()) }))
+    }
+}
+
+/// GC-root rule R1 legalization of a function's final AIR-L, run by both backends before instruction selection.
+/// Products whose fixnum proof alien-ir-verify might not see after register allocation (no constant or call-free
+/// built factor, xa-air-l-r1w-mul-ok-p) taint every `i64` value computed from them up to a proof-restoring mask or
+/// shift, through block parameters too; each `l.fix.word` of a tainted value loses `tag0`, so the backend masks it.
+pub fn xa_air_l_r1w_fn(fn_: Val) -> Val {
+    let blocks = xa_air_fn_blocks(fn_);
+    let nb = xa_air_v_nblks(blocks);
+    if (nb == 0) {
+        fn_
+    } else {
+        let preds0 = map_put(HashMap::new(), xa_air_blk_name(blocks[0]), cons(1, -1));
+        let preds = xa_air_l_r1w_preds(blocks, 0, nb, preds0);
+        let tm = xa_air_l_r1w_taint_fix(blocks, nb, fn_, preds, HashMap::new());
+        let nbs = (if (tm.len() == 0) { None } else { xa_air_l_r1w_blks(blocks, 0, nb, tm, None, None) });
+        if nbs.is_none() {
+            fn_
+        } else {
+            xa_air_mk_fn(
+                xa_air_fn_name(fn_),
+                xa_air_fn_params(fn_),
+                xa_air_fn_rets(fn_),
+                xa_air_fn_effects(fn_),
+                xa_air_fn_caps(fn_),
+                nbs,
+                xa_air_fn_valtbl(fn_),
+                xa_air_fn_valord(fn_),
+                xa_air_fn_blkidx(fn_),
+                xa_air_fn_attrs(fn_)
+            )
+        }
+    }
 }
 
 /// Allocate a fresh `l_*` SSA variable name avoiding all pre-existing value names in the function.
@@ -315,9 +878,10 @@ pub fn xa_air_h2l_emit_facts(dsts: Val, op: Val, args: Val, facts: Val, attrs: V
     xa_air_h2l_emit_inst(xa_air_mk_inst(dsts, op, args, facts, xa_air_h2l_st_src(st), attrs), st)
 }
 
-/// Emit a single-destination AIR-L instruction writing into an already-named SSA variable.
+/// Emit a single-destination AIR-L instruction writing into an already-named SSA variable (noting a fixnum built by
+/// construction, xa-air-h2l-note-fxw).
 pub fn xa_air_h2l_emit_dst(dname: Val, ty: Val, op: Val, args: Val, attrs: Val, st: Val) -> Val {
-    xa_air_h2l_emit(vec![vec![dname, ty]], op, args, attrs, st)
+    xa_air_h2l_emit(vec![vec![dname, ty]], op, args, attrs, xa_air_h2l_note_fxw(dname, op, args, st))
 }
 
 /// Emit a single-destination AIR-L instruction into a fresh `l_*` SSA variable with no attributes.
@@ -1369,7 +1933,8 @@ pub fn xa_air_h2l_emit_fx_divisible(x: Val, d: Val, dst: Val, st: Val) -> Val {
 }
 
 /// Lower any `h.fx.*` arithmetic, bitwise, shift, comparison, or divmod instruction into guarded AIR-L
-/// integer operations.
+/// integer operations. A product of two variables untags the operand without a visible tag witness
+/// (xa-air-h2l-mul-untag-b-p), so its tagged factor is the checked or by-construction one.
 pub fn xa_air_h2l_emit_fx(op: Val, a_op: Val, b_op: Val, dst: Val, attrs: Val, a_fix: Val, b_fix: Val, a_const: Val, b_const: Val, st: Val) -> Val {
     let gr = xa_air_h2l_guard_fx2(a_op, b_op, a_fix, b_fix, a_const, b_const, st);
     let wa_op = nth(0, gr);
@@ -1395,8 +1960,9 @@ pub fn xa_air_h2l_emit_fx(op: Val, a_op: Val, b_op: Val, dst: Val, attrs: Val, a
             let sr = xa_air_h2l_emit_fresh("i64", "l.sar", vec![wa_op, vec![sym("imm-i"), 3]], st1);
             xa_air_h2l_emit_fresh("i64", "l.mul", vec![vec![sym("var"), head(sr)], vec![sym("imm-i"), (tail(b_const) * 8)]], tail(sr))
         } } else { (if (!b_const.is_none()) { xa_air_h2l_emit_fresh("i64", "l.mul", vec![wa_op, vec![sym("imm-i"), tail(b_const)]], st1) } else { {
-            let aur = xa_air_h2l_emit_fresh("i64", "l.sar", vec![wa_op, vec![sym("imm-i"), 3]], st1);
-            xa_air_h2l_emit_fresh("i64", "l.mul", vec![vec![sym("var"), head(aur)], wb_op], tail(aur))
+            let sw = xa_air_h2l_mul_untag_b_p(a_op, b_op, a_fix, b_fix, st1);
+            let ur = xa_air_h2l_emit_fresh("i64", "l.sar", vec![(if al_truthy(&(sw)) { wb_op } else { wa_op }), vec![sym("imm-i"), 3]], st1);
+            xa_air_h2l_emit_fresh("i64", "l.mul", vec![vec![sym("var"), head(ur)], (if al_truthy(&(sw)) { wa_op } else { wb_op })], tail(ur))
         } }) }) }) });
         xa_air_h2l_emit_dst(dst, "val", "l.fix.word", vec![vec![sym("var"), head(rr)]], t0_attrs, tail(rr))
     } else if (op == "h.fx.shl") {
@@ -1522,7 +2088,8 @@ pub fn xa_air_h2l_emit_gen_arith_body(ovf_op: Val, is_mul: Val, wa_op: Val, wb_o
 }
 
 /// Lower generic `h.add`/`h.sub`/`h.mul` into an inline fixnum fast path with overflow check and cold
-/// runtime fallback (`rt_add2`/`sub2`/`mul2`).
+/// runtime fallback (`rt_add2`/`sub2`/`mul2`). A product of two variables passes its operands swapped when only the
+/// first has a visible tag witness (xa-air-h2l-mul-untag-b-p), so the body untags the other one.
 pub fn xa_air_h2l_emit_gen_arith(info: Val, a_op: Val, b_op: Val, dst: Val, a_fix: Val, b_fix: Val, a_const: Val, b_const: Val, st: Val) -> Val {
     let ovf_op = nth(0, info);
     let rt_lbl = nth(1, info);
@@ -1551,7 +2118,16 @@ pub fn xa_air_h2l_emit_gen_arith(info: Val, a_op: Val, b_op: Val, dst: Val, a_fi
             xa_air_h2l_open_blk(fblk, None, None, s0)
         }
     };
-    let bdr = xa_air_h2l_emit_gen_arith_body(ovf_op, is_mul, wa_op, wb_op, a_const, b_const, ok_v.is_none(), oblk, sblk, src, st2);
+    let sw = if al_truthy(&(is_mul)) {
+        if a_const.is_none() {
+            (if b_const.is_none() { xa_air_h2l_mul_untag_b_p(a_op, b_op, a_fix, b_fix, st2) } else { None })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let bdr = xa_air_h2l_emit_gen_arith_body(ovf_op, is_mul, (if al_truthy(&(sw)) { wb_op } else { wa_op }), (if al_truthy(&(sw)) { wa_op } else { wb_op }), a_const, b_const, ok_v.is_none(), oblk, sblk, src, st2);
     let rw = head(bdr);
     let st5 = tail(bdr);
     let st6 = xa_air_h2l_open_blk(oblk, None, None, st5);

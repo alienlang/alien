@@ -1983,9 +1983,11 @@
           ir1
           (xa-be-a64-rot-apply (car rc) (cdr rc) nil))))))
 
-;; MIR build plus allocation `(air-fn mir-res ra-res)` with optional NHR non-safepoint map and AArch64 IPRA leaf clobbers.
-(def xa-be-a64-ra-remat-nhr-ipra (air-fn0 fast-ra-p check-p target fn-lbl-map nhr-m ipra-m)
-  (let* ((air-fn (if fast-ra-p air-fn0 (xa-air-ra-remat-presplit air-fn0 target)))
+;; MIR build plus allocation `(air-fn mir-res ra-res)` with optional NHR non-safepoint map and AArch64 IPRA leaf clobbers,
+;; after the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
+(def xa-be-a64-ra-remat-nhr-ipra (air-fn00 fast-ra-p check-p target fn-lbl-map nhr-m ipra-m)
+  (let* ((air-fn0 (xa-air-l-r1w-fn air-fn00))
+         (air-fn (if fast-ra-p air-fn0 (xa-air-ra-remat-presplit air-fn0 target)))
          (mir0 (xa-be-a64-ipra-apply (xa-be-a64-build-mir-with-scan-nhr air-fn target fn-lbl-map nhr-m) air-fn ipra-m))
          (ra0 (if fast-ra-p
                 (xa-air-ra-allocate-fast-opts (nth 0 mir0) target check-p)

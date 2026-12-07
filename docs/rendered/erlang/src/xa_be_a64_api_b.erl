@@ -3567,8 +3567,10 @@ xa_be_a64_post_peep(Ir, CallUseM, SingleRetP) ->
             end
     end.
 
-%% MIR build plus allocation `(air-fn mir-res ra-res)` with optional NHR non-safepoint map and AArch64 IPRA leaf clobbers.
-xa_be_a64_ra_remat_nhr_ipra(AirFn0, FastRaP, CheckP, Target, FnLblMap, NhrM, IpraM) ->
+%% MIR build plus allocation `(air-fn mir-res ra-res)` with optional NHR non-safepoint map and AArch64 IPRA leaf clobbers,
+%% after the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
+xa_be_a64_ra_remat_nhr_ipra(AirFn00, FastRaP, CheckP, Target, FnLblMap, NhrM, IpraM) ->
+    AirFn0 = xa_air_l_r1w_fn(AirFn00),
     AirFn = case al_truthy(FastRaP) of
         true -> AirFn0;
         false -> xa_air_ra_remat_presplit(AirFn0, Target)
