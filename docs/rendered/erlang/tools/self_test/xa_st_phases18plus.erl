@@ -247,7 +247,7 @@ xat_check_p17b(CliBin, Comp, Td) ->
                         false -> xat_checks(
                             a__ok(
                                 CliBin("--verify", "--file", LpVok, "--json"),
-                                ("\"ok\":true")("\"stage\":\"verify\"", "\"contracts\":1", "\"theorems\":1", "\"sorry\":0", "\"lean_exit\":0"),
+                                ("\"ok\":true")("\"stage\":\"verify\"", "\"contracts\":1,", "\"theorems\":1,", "\"sorry\":0", "\"lean_exit\":0"),
                                 "Phase17B --verify inline-refinement ok"
                             ),
                             a__fail_out(

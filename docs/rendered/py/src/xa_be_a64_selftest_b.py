@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 42 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 43 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -105,6 +105,36 @@ def xa_be_a64_parcopy_mixed_selftest():
 # Peephole a single `and-bm x9, x10, #1; cmp x9, #0` test followed by `tail` (and a `.Lc0` flag-dead exit).
 def xa_be_a64_cmp0_tst_case(tail_2):
     return xa_be_a64_peephole(append([[sym("lbl"), "cmp0_fn"], [sym("and-bm"), 9, 10, 0, 0], [sym("cmp-i"), 9, 0]], tail_2))
+
+# Regression: the forward pass drops label 34's repeated `cmp x9, x23` (its only edge already set those flags), so
+# the backward pass must keep `lsl + cmp + b.le 34` unfused: a swapped `cmp-r-lsl` would invert what 34's reader sees.
+def xa_be_a64_shcmp_reuse_selftest():
+    out = xa_be_a64_peephole(
+        [
+            [sym("lbl"), "shcmp_reuse"],
+            [sym("ldur-x"), 4, 19, 3],
+            [sym("ubfm"), 9, 4, 61, 60],
+            [sym("cmp-r"), 9, 23],
+            [sym("bcond"), "le", 34],
+            [sym("movn"), 0, 63, 0],
+            [sym("b"), 44],
+            [sym("lbl"), 34],
+            [sym("cmp-r"), 9, 23],
+            [sym("bcond"), "lt", 35],
+            [sym("movn"), 0, 31, 0],
+            [sym("b"), 44],
+            [sym("lbl"), 35],
+            [sym("movz"), 0, 8, 0],
+            [sym("lbl"), 44],
+            [sym("ret")]
+        ]
+    )
+    if ((not al_truthy(xa_be_a64_ir_has_op_p(out, sym("cmp-r-lsl")))) and
+        al_truthy(xa_be_a64_ir_has_exact_op_p(out, [sym("cmp-r"), 9, 23])) and
+        al_truthy(xa_be_a64_ir_has_exact_op_p(out, [sym("bcond"), "le", 34]))):
+        return True
+    else:
+        raise RuntimeError(("a64 shifted-compare flag-reuse selftest failed: " + format_sexp(out)))
 
 # Regression: `and-bm d; cmp-i d 0` -> `tst-bm` clears C (cmp #0 leaves C=1), so it must not fire before a
 # carry-dependent reader (b.hi/b.ls/b.hs/b.lo, cset/csel) or a branch whose local target reads the flags.
@@ -1572,6 +1602,7 @@ def xa_be_a64_selftest():
         al_truthy(xa_be_a64_r2_codegen_selftest()) and
         al_truthy(xa_be_a64_r3_codegen_selftest()) and
         al_truthy(xa_be_a64_cmp0_tst_selftest()) and
+        al_truthy(xa_be_a64_shcmp_reuse_selftest()) and
         al_truthy(xa_be_a64_r12_selftest()) and
         (head(bad_chk) is None) and
         (head(bad_big) is None) and

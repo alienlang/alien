@@ -266,8 +266,8 @@ pub fn xat_check_p17b(cli_bin: Val, comp: Val, td: Val) -> Val {
                         cli_bin("--verify", "--file", lp_vok, "--json"),
                         "\"ok\":true"(
                             "\"stage\":\"verify\"",
-                            "\"contracts\":1",
-                            "\"theorems\":1",
+                            "\"contracts\":1,",
+                            "\"theorems\":1,",
                             "\"sorry\":0",
                             "\"lean_exit\":0"
                         ),
