@@ -1,15 +1,15 @@
 ;;; lib/macros.aln -- Standard pure, hygienic macros for Alien
 ;;; Usage:
 ;;;   (import macros)          ; unqualified: when, unless, if-let, when-let, ->, doto, let-ok, cond-let,
-;;;                            ;              some->, as->, cond->, and-let*, let-result, let-some,
-;;;                            ;              newtype, do-with
-;;;   (import macros :as m)    ; qualified:   (m/when ...), (m/-> ...), (m/newtype ...), (m/do-with ...), etc.
+;;;                            ;              some->, as->, cond->, and-let*, let-result, let-some, do-with
+;;;   (import macros :as m)    ; qualified:   (m/when ...), (m/-> ...), (m/do-with ...), etc.
+;;;   `newtype` is a compiler declaration (no import needed); `(newtype ...)` after `(import macros)` still works.
 ;;;   Compile with: build/alien --lib-dir lib --file app.aln ...
 
 (module macros
   (export when unless if-let when-let -> doto let-ok cond-let
           some-> as-> cond-> and-let* let-result let-some
-          newtype do-with)
+          do-with)
 
   ;; Verifies a list is nil-terminated so macro validators reject dotted binding or clause lists.
   (def- proper-list-p (xs)
@@ -193,7 +193,7 @@
       (let ((low (string-downcase (str s))))
         (and (not (equal low "_"))
              (or (>= (string-find low "|" 0) 0)
-                 (< (string-find "|if|let|let*|cond|case|match|recv-match|and|or|lambda|progn|def|defun|def-|defun-local|defmacro|struct|defstruct|data|module|import|export|bind|mv-let|values|setq|defvar|while|with-arena|catch-return|return-val|par-let|future|->>|macros/when|macros/unless|macros/if-let|macros/when-let|macros/->|macros/doto|macros/let-ok|macros/cond-let|macros/some->|macros/as->|macros/cond->|macros/and-let*|macros/let-result|macros/let-some|macros/newtype|macros/do-with|"
+                 (< (string-find "|if|let|let*|cond|case|match|recv-match|and|or|lambda|progn|def|defun|def-|defun-local|defmacro|struct|defstruct|data|module|import|export|bind|mv-let|values|setq|defvar|while|with-arena|catch-return|return-val|par-let|future|->>|macros/when|macros/unless|macros/if-let|macros/when-let|macros/->|macros/doto|macros/let-ok|macros/cond-let|macros/some->|macros/as->|macros/cond->|macros/and-let*|macros/let-result|macros/let-some|macros/do-with|"
                                  (cat "|" (cat low "|")) 0)
                     0))))))
 
@@ -256,54 +256,6 @@
           (cadr b)
           (list 'let (list b)
             (list 'if var (expand-and-let rem body) nil))))))
-
-  ;; Checks that a symbol is a legal user type or type-parameter name, excluding builtins and '_'.
-  (def- valid-type-ident-p (s)
-    (and (valid-binder-p s)
-         (let ((low (string-downcase (str s))))
-           (or (>= (string-find low "|" 0) 0)
-               (< (string-find "|any|t|nil|_|?|or|tuple|future|i64|int|fixnum|f64|float|bool|boolean|str|string|sym|symbol|slice|f64-vec|i64-vec|f32-vec|i32-vec|u8-vec|vec|vector|pvec|map|pid|pair|list|fn|function|values|struct|data|type|module|import|"
-                               (cat "|" (cat low "|")) 0)
-                  0)))))
-
-  ;; Validates generic newtype type parameters and rejects duplicates (case-insensitively, including the type name).
-  (def- check-newtype-tparams (ps seen)
-    (if (null ps)
-      t
-      (let* ((tp (car ps))
-             (low (if (valid-type-ident-p tp) (string-downcase (str tp))
-                    (error (cat "newtype: invalid type parameter " (format-sexp tp))))))
-        (if (member low seen)
-          (error (cat "newtype: duplicate type parameter " (format-sexp tp)))
-          (check-newtype-tparams (cdr ps) (cons low seen))))))
-
-  ;; Validates a newtype header as either a plain type identifier or (Name tp1 ...) with >=1 unique type params.
-  (def- check-newtype-hdr (hdr)
-    (cond
-      ((symbolp hdr)
-       (if (valid-type-ident-p hdr) t (error (cat "newtype: invalid type name " (format-sexp hdr)))))
-      ((and (pairp hdr) (proper-list-p hdr) (valid-type-ident-p (car hdr)))
-       (if (pairp (cdr hdr))
-         (check-newtype-tparams (cdr hdr) (list (string-downcase (str (car hdr)))))
-         (error (cat "newtype: generic type header expects at least 1 type parameter " (format-sexp hdr)))))
-      (t (error (cat "newtype: invalid type header " (format-sexp hdr))))))
-
-  ;; Permits base type symbols including qualified module types and !-prefixed linear types while rejecting '_'.
-  (def- valid-type-sym-p (s)
-    (and (symbolp s)
-         (let* ((low (string-downcase (str s))) (n (len low)))
-           (and (> n 0) (not (equal low "_"))
-                (not (= (at low 0) 47)) (not (= (at low (- n 1)) 47))
-                (if (= (at low 0) 33)
-                  (and (> n 1)
-                       (let* ((base (sub low 1 n))
-                              (p (try-parse-lisp base)))
-                         (and (not (equal base "_"))
-                              (not (= (at base 0) 47))
-                              (eq (at p 0) 'ok)
-                              (equal (at p 1) (list (sym base)))
-                              (valid-sym-p (sym base)))))
-                  (valid-sym-p s))))))
 
   ;; Detects whether any non-final do-with binding shadows a symbol bind-fn so expansion can hoist it safely.
   (def- do-with-shadowed-p (bf-low bnds)
@@ -427,27 +379,6 @@
   (defmacro let-some (arg1 &rest rest)
     (let ((p (parse-adt-let arg1 rest "result/Some" "result/None" "let-some")))
       (expand-let-some (nth 2 p) (nth 3 p) `o# 0 (nth 0 p) (nth 1 p))))
-
-  ;; Defines a zero-overhead nominal single-field struct wrapper (top-level only; inside (module ...),
-  ;; write (struct Name ((field BaseType))) directly since modules expand before user macros).
-  (defmacro newtype (hdr base-type &rest rest)
-    (let* ((_h (check-newtype-hdr hdr))
-           (_t (if (or (valid-type-sym-p base-type)
-                       (and (pairp base-type) (proper-list-p base-type)
-                            (valid-type-sym-p (car base-type)) (pairp (cdr base-type))))
-                 t
-                 (error (cat "newtype: invalid base type " (format-sexp base-type)))))
-           (field (cond
-                    ((null rest) 'val)
-                    ((and (pairp rest) (null (cdr rest)))
-                     (let ((f (car rest)))
-                       (if (and (valid-binder-p f)
-                                (not (equal (str f) "_"))
-                                (not (equal (string-downcase (str f)) "p")))
-                         f
-                         (error (cat "newtype: invalid field name " (format-sexp f))))))
-                    (t (error "newtype: expected (newtype Name BaseType [field-name])")))))
-      `(struct ,hdr ((,field ,base-type)))))
 
   ;; Generic monadic do-notation parameterized by a binary bind function; supports '_' discards,
   ;; direct calls for unshadowed symbol bind-fns, and single-evaluation hoisting even on empty bindings.

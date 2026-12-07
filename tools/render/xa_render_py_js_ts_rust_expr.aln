@@ -1203,7 +1203,7 @@
       (equal hn "let*") (equal hn "par-let") (equal hn "mv-let") (equal hn "bind")
       (equal hn "lambda") (equal hn "progn") (equal hn "and") (equal hn "or")
       (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")
-      (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "module")
+      (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "newtype") (equal hn "module")
       (equal hn "import") (equal hn "export") (equal hn "setq") (equal hn "defvar")
       (equal hn "while") (equal hn "with-arena") (equal hn "catch-return")
       (equal hn "return-val") (equal hn "values") (equal hn "future")
@@ -1425,6 +1425,8 @@
        "xa-jit-sandbox-stats" "xa-jit-sandbox-isolated"
        "unix-listen" "unix-accept" "unix-connect" "unix-read-line" "unix-write" "unix-close")
      (xar-pjtr-m-call-list (xar-env-lookup-str hn env lang) args env stbl lang))
+    ((xar-t21a-call-p hn env stbl)
+     (xar-t21a-pjtr-call hn args env stbl lang))
     ((xar-adt-ctor-head-p hn env stbl)
      (bind (adt-key base-key vmem tmod) (xar-resolve-adt-var hn env stbl)
        (let* ((kw (xar-env-kw env))

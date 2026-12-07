@@ -797,20 +797,17 @@
               (set! k (- k 1)))
             (ret)))))
 
+    ;; f64-vec-scale with a boxed scalar: checks v, then that s is an f64 (integers are rejected), then scales through
+    ;; rt_b_f64_vec_scale_u.
     (routine "rt_b_f64_vec_scale" ((v val) (s val)) -> (val)
-      (let ((wv i64 (val->i64 v)))
+      (attrs noguard)
+      (let ((wv i64 (val->i64 v))
+            (ws i64 (val->i64 s)))
         (if (or (!= (and wv 7) 5) (!= (and (load i64 (i64->ptr (- wv 5)) 0) 248) 56))
-          (progn (call-void "rt_err_not_f64v" wv) (ret (nil))))
-        (let* ((sc f64 (call "rt_w1d_scalar_f64" s))
-               (n i64 (load i64 (i64->ptr (- (val->i64 v) 5)) 8))
-               (totb i64 (+ 16 (* n 8))))
-          (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ n 1)))
-          (let* ((p i64 (call "rt_alloc" totb))
-                 (pp ptr (i64->ptr p)))
-            (store i64 pp 0 (or (shl totb 8) 56))
-            (store i64 pp 8 n)
-            (call-void "rt_w1d_f64_scale_lanes" (+ p 16) (+ (val->i64 v) 11) n sc)
-            (ret (i64->val (or p 5)))))))
+          (tailcall "rt_w1d_err_not_f64v_val" wv))
+        (if (or (!= (and ws 7) 5) (!= (and (load i64 (i64->ptr (- ws 5)) 0) 248) 216))
+          (tailcall "rt_w1n_err_not_f64_val" ws))
+        (tailcall "rt_b_f64_vec_scale_u" v (load f64 (i64->ptr (- ws 5)) 8))))
 
     ;; Boxed `f64-vec-dot`: the raw dot product of rt_b_f64_vec_dot_u (every check and sandbox charge), boxed.
     (routine "rt_b_f64_vec_dot" ((a val) (b val)) -> (val)
@@ -819,16 +816,17 @@
 
     ;; d[i] = sc*x[i] + y[i] at raw addresses: the first nf 4-lane blocks fused (FMA, the AVX2+FMA path), then
     ;; nu unfused lanes computed as (x[i]*sc)+y[i], the SSE2 operand order (NaN sign/payload parity). Each lane
-    ;; loads x and y before storing d, so d may alias y (FBIP) or x.
-    (routine "rt_w1d_f64_axpy_lanes" ((dp i64) (px i64) (py i64) (nf i64) (nu i64) (sc f64)) -> ()
+    ;; loads x and y before storing d, so d may alias y (FBIP) or x. Returns `res` (the vector d belongs to), so
+    ;; the axpy entries finish with a tail call.
+    (routine "rt_w1d_f64_axpy_lanes" ((dp i64) (px i64) (py i64) (nf i64) (nu i64) (sc f64) (res val)) -> (val)
       (attrs noguard)
       (impl
         (x86-64
-          (if (> nf 0) (tailcall "rt_w1x_f64_axpy_avx" dp px py nf nu sc))
-          (tailcall "rt_w1x_f64_axpy_sse" dp px py nu sc))
+          (if (> nf 0) (tailcall "rt_w1x_f64_axpy_avx" dp px py nf nu sc res))
+          (tailcall "rt_w1x_f64_axpy_sse" dp px py nu sc res))
         (aarch64
-          (if (> nf 0) (tailcall "rt_w1x_f64_axpy_avx" dp px py nf nu sc))
-          (tailcall "rt_w1x_f64_axpy_sse" dp px py nu sc))
+          (if (> nf 0) (tailcall "rt_w1x_f64_axpy_avx" dp px py nf nu sc res))
+          (tailcall "rt_w1x_f64_axpy_sse" dp px py nu sc res))
         (portable
           (let ((d ptr (i64->ptr dp))
                 (x ptr (i64->ptr px))
@@ -850,58 +848,30 @@
               (set! x (ptr+ x 8))
               (set! y (ptr+ y 8))
               (set! k (- k 1)))
-            (ret)))))
+            (ret res)))))
 
-    ;; f64-vec-axpy a*x+y into a fresh f64-vec; checks a, then x, then y, then lengths.
+    ;; f64-vec-axpy a*x+y into a fresh f64-vec with a boxed scalar: checks that a is an f64 (integers are rejected),
+    ;; then runs rt_b_f64_vec_axpy_u (x, then y, then lengths).
     (routine "rt_b_f64_vec_axpy" ((a val) (x val) (y val)) -> (val)
-      (let* ((sc f64 (call "rt_w1d_scalar_f64" a))
-             (wx i64 (val->i64 x))
-             (wy i64 (val->i64 y)))
-        (if (or (!= (and wx 7) 5) (!= (and (load i64 (i64->ptr (- wx 5)) 0) 248) 56))
-          (progn (call-void "rt_err_not_f64v" wx) (ret (nil))))
-        (if (or (!= (and wy 7) 5) (!= (and (load i64 (i64->ptr (- wy 5)) 0) 248) 56))
-          (progn (call-void "rt_err_not_f64v" wy) (ret (nil))))
-        (let* ((nx i64 (load i64 (i64->ptr (- wx 5)) 8))
-               (ny i64 (load i64 (i64->ptr (- wy 5)) 8)))
-          (if (!= nx ny) (progn (call-void "rt_prim_oob") (ret (nil))))
-          (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ nx 1)))
-          (let* ((totb i64 (+ 16 (* nx 8)))
-                 (p i64 (call "rt_alloc" totb))
-                 (pp ptr (i64->ptr p))
-                 (has_avx i64 (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0)))
-            (store i64 pp 0 (or (shl totb 8) 56))
-            (store i64 pp 8 nx)
-            (call-void "rt_w1d_f64_axpy_lanes" (+ p 16) (+ (val->i64 x) 11) (+ (val->i64 y) 11)
-              (if (!= has_avx 0) (shr nx 2) 0) (if (!= has_avx 0) (and nx 3) nx) sc)
-            (ret (i64->val (or p 5)))))))
+      (attrs noguard)
+      (let ((wa i64 (val->i64 a)))
+        (if (or (!= (and wa 7) 5) (!= (and (load i64 (i64->ptr (- wa 5)) 0) 248) 216))
+          (tailcall "rt_w1n_err_not_f64_val" wa))
+        (tailcall "rt_b_f64_vec_axpy_u" (load f64 (i64->ptr (- wa 5)) 8) x y)))
    ))
 
 ;; Part 9 of the Group D packed vector routine bundle assembled by xa-air-rt-w1d-pvec-routines:
 ;; `rt_fbip_f64_vec_axpy` .. `rt_b_f32_vec_from_list` (6 routines), verbatim in template order.
 (def- xa-air-rt-w1d-pvec-part-09 ()
   '(
-    ;; In-place (FBIP) f64-vec-axpy into a nursery-resident y; same check order as rt_b_f64_vec_axpy, which it falls
-    ;; back to when y is not in the nursery.
+    ;; In-place (FBIP) f64-vec-axpy with a boxed scalar: checks a as rt_b_f64_vec_axpy does, then runs
+    ;; rt_fbip_f64_vec_axpy_u (which falls back to a fresh vector when y is not writable in place).
     (routine "rt_fbip_f64_vec_axpy" ((a val) (x val) (y val)) -> (val)
-      (if (== (tc-load sandbox) 2)
-        (tailcall "rt_b_f64_vec_axpy" a x y))
-      (let* ((sc f64 (call "rt_w1d_scalar_f64" a))
-             (wx i64 (val->i64 x))
-             (wy i64 (val->i64 y)))
-        (if (or (!= (and wx 7) 5) (!= (and (load i64 (i64->ptr (- wx 5)) 0) 248) 56))
-          (progn (call-void "rt_err_not_f64v" wx) (ret (nil))))
-        (if (or (!= (and wy 7) 5) (!= (and (load i64 (i64->ptr (- wy 5)) 0) 248) 56))
-          (progn (call-void "rt_err_not_f64v" wy) (ret (nil))))
-        (if (== (call "rt_w1d_in_nursery" (- wy 5)) 0)
-          (tailcall "rt_b_f64_vec_axpy" a x y))
-        (let* ((nx i64 (load i64 (i64->ptr (- (val->i64 x) 5)) 8))
-               (ny i64 (load i64 (i64->ptr (- (val->i64 y) 5)) 8)))
-          (if (!= nx ny) (progn (call-void "rt_prim_oob") (ret (nil))))
-          (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ nx 1)))
-          (let ((has_avx i64 (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0)))
-            (call-void "rt_w1d_f64_axpy_lanes" (+ (val->i64 y) 11) (+ (val->i64 x) 11) (+ (val->i64 y) 11)
-              (if (!= has_avx 0) (shr nx 2) 0) (if (!= has_avx 0) (and nx 3) nx) sc)
-            (ret y)))))
+      (attrs noguard)
+      (let ((wa i64 (val->i64 a)))
+        (if (or (!= (and wa 7) 5) (!= (and (load i64 (i64->ptr (- wa 5)) 0) 248) 216))
+          (tailcall "rt_w1n_err_not_f64_val" wa))
+        (tailcall "rt_fbip_f64_vec_axpy_u" (load f64 (i64->ptr (- wa 5)) 8) x y)))
 
     ;; ---- f32-vec (sub=88) ----
     (routine "rt_b_f32_vecp" ((x val)) -> (val)

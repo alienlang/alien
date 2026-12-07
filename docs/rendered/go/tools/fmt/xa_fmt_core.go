@@ -990,6 +990,7 @@ func xafThreadBadHeadP(hn any) any {
 		alEqual(hn, "struct") ||
 		alEqual(hn, "defstruct") ||
 		alEqual(hn, "data") ||
+		alEqual(hn, "newtype") ||
 		alEqual(hn, "module") ||
 		alEqual(hn, "trait") ||
 		alEqual(hn, "impl") ||
@@ -1337,7 +1338,10 @@ func xafCollectScopeTypes(items any, owner any, acc any) any {
 					owner,
 					func() any { if (tname == nil) { return acc }; return alPut(acc, tname, []any{xafTypeHdrTparams(hdrNd), xafItemNode(nth(2, xs)), owner, tname}) }(),
 				)
-			} else if ((alEqual(hn, "struct") || alEqual(hn, "defstruct") || alEqual(hn, "data")) &&
+			} else if ((alEqual(hn, "struct") ||
+					alEqual(hn, "defstruct") ||
+					alEqual(hn, "data") ||
+					alEqual(hn, "newtype")) &&
 				pairp(alTail(xs))) {
 				hdrNd := xafItemNode(alHead(alTail(xs)))
 				sname := xafTypeHdrName(hdrNd)
@@ -1531,6 +1535,7 @@ func xafCollectEvarsItems(items any, acc any) any {
 					alEqual(hn, "struct") ||
 					alEqual(hn, "defstruct") ||
 					alEqual(hn, "data") ||
+					alEqual(hn, "newtype") ||
 					alEqual(hn, "def") ||
 					alEqual(hn, "def-") ||
 					alEqual(hn, "defun") ||

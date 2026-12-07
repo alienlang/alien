@@ -2158,6 +2158,7 @@ func xarT15WalkForm(f any, st any) any {
 		return xarT15WalkTypeDecl(f)
 	} else if (alTruthy(xarTraitFormP(f)) ||
 		alEqual(h, "export") ||
+		alEqual(h, "newtype") ||
 		alEqual(h, "defmacro") ||
 		alTruthy(xarStrEq2(h, "defextern", "defvar"))) {
 		return f

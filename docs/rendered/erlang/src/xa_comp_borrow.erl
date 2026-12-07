@@ -21,13 +21,16 @@ xa_bor_head_p(S) ->
 %% True when a raw type expression is a borrow type: a bare borrow symbol (`&strbuf`) or an application headed by
 %% one (`(&vec i64)`).
 xa_bor_type_p(Typ) ->
-    case (is_atom(Typ) andalso (not (Typ =:= nil orelse Typ =:= []))) of
-        true -> xa_bor_head_p(string:lowercase(al_str(Typ)));
-        false -> case ((is_list(Typ) andalso Typ =/= []) andalso
-            is_atom(al_car(Typ)) andalso
-            (not al_null(al_car(Typ)))) of
-            true -> xa_bor_head_p(string:lowercase(al_str(al_car(Typ))));
-            false -> nil
+    case al_truthy(xa_nt_ntb_p(Typ)) of
+        true -> true;
+        false -> case (is_atom(Typ) andalso (not (Typ =:= nil orelse Typ =:= []))) of
+            true -> xa_bor_head_p(string:lowercase(al_str(Typ)));
+            false -> case ((is_list(Typ) andalso Typ =/= []) andalso
+                is_atom(al_car(Typ)) andalso
+                (not al_null(al_car(Typ)))) of
+                true -> xa_bor_head_p(string:lowercase(al_str(al_car(Typ))));
+                false -> nil
+            end
         end
     end.
 
@@ -39,11 +42,14 @@ xa_bor_tail(S) ->
 %% The base type a borrow type erases to: `(&vec T)` -> `(vec T)`, `&strbuf` -> `strbuf`, `(&record ...)` ->
 %% `(record ...)`. Any other type is returned unchanged.
 xa_bor_erase(Typ) ->
-    case al_null(xa_bor_type_p(Typ)) of
-        true -> Typ;
-        false -> case (is_list(Typ) andalso Typ =/= []) of
-            true -> al_cons(al_sym(xa_bor_tail(al_car(Typ))), al_cdr(Typ));
-            false -> al_sym(xa_bor_tail(Typ))
+    case al_truthy(xa_nt_ntb_p(Typ)) of
+        true -> al_nth(1, Typ);
+        false -> case al_null(xa_bor_type_p(Typ)) of
+            true -> Typ;
+            false -> case (is_list(Typ) andalso Typ =/= []) of
+                true -> al_cons(al_sym(xa_bor_tail(al_car(Typ))), al_cdr(Typ));
+                false -> al_sym(xa_bor_tail(Typ))
+            end
         end
     end.
 
@@ -89,7 +95,10 @@ xa_bor_valid_bang_p(Bang) ->
 %% Container base code of a borrow type (`"vec"`, `"map"`, `"strbuf"`, a packed kind), raising
 %% `Type error: invalid borrow type <t>` for a malformed one.
 xa_bor_base(Typ) ->
-    Bang = xa_bor_to_bang(Typ),
+    Bang = case al_truthy(xa_nt_ntb_p(Typ)) of
+        true -> xa_bor_to_bang(al_nth(2, Typ));
+        false -> xa_bor_to_bang(Typ)
+    end,
     case al_truthy(xa_bor_valid_bang_p(Bang)) of
         true -> xa_type_unique_base(Bang);
         false -> error(("Type error: invalid borrow type " ++ al_str(Typ)))

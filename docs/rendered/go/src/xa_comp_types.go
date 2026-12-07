@@ -1126,6 +1126,8 @@ func xaTypEvalCall(hn0 any, args any, env any, kstk any, state any) any {
 		return xaTypCont(0, kstk, state)
 	} else if alEqual(hn0, "__xa_future") {
 		return xaTypCont("future", kstk, state)
+	} else if alTruthy(xaNtCastHeadP(hn0)) {
+		return xaTypCont(xaNtCastCode(args, nth(2, state)), kstk, state)
 	} else if (!(xaSbHasP(hn0, env) == nil)) {
 		return xaTypCont(0, kstk, state)
 	} else if alTruthy(xaSbHasP(hn0, nth(5, state))) {
@@ -2498,6 +2500,7 @@ func xaTypChkRet(expr any, env any, exp any, state any) any {
 // Bidirectional call-site checker validating return compatibility, callee/builtin argument types, and
 // recursively checking arguments.
 func xaTypChkCall(hn any, args any, expr any, env any, exp any, rem any, state any) any {
+	_nt := xaNtChkMonoCall(hn, args, expr, env, exp, state)
 	ok1 := func() any { if alEqual(exp, 0) { return true }; return xaTypChkRet(expr, env, exp, state) }()
 	ok2 := func() any {
 		if (xaSbHasP(hn, env) == nil) {
@@ -2577,7 +2580,8 @@ func xaTypChkLoop(stk any, state any) any {
 		env := nth(1, item)
 		exp := nth(2, item)
 		if (pairp(expr) == nil) {
-			if (alEqual(exp, 0) || alTruthy(xaTypChkRet(expr, env, exp, state))) {
+			if (alTruthy(xaNtChkSymVal(expr, env, nth(2, state))) &&
+				(alEqual(exp, 0) || alTruthy(xaTypChkRet(expr, env, exp, state)))) {
 				return xaTypChkLoop(rem, state)
 			} else {
 				return nil
@@ -2665,7 +2669,13 @@ func xaTypChkLoop(stk any, state any) any {
 						if pairp(alTail(args)) {
 							return xaTypChkCaseCls(
 								alTail(args),
-								xaSymCaseExhMono(alHead(args), alTail(args), env, state),
+								xaNtChkCaseMono(
+									alHead(args),
+									alTail(args),
+									env,
+									state,
+									xaSymCaseExhMono(alHead(args), alTail(args), env, state),
+								),
 								env,
 								exp,
 								s1,
@@ -3313,7 +3323,9 @@ func xaGtypChkTargKinds(hs any, params any, args any) any {
 // Primitive or declared type a bare type symbol names in the generic pass. A `num` or `number` the program
 // declares a struct, ADT or alias for resolves to that declaration; every other name keeps `xa-norm-sym-type`.
 func xaGtypSymType(low any, st0 any) any {
-	if (alTruthy(xaNumPrimNameP(low)) && alTruthy(xaTdeclAnyP(low, st0))) {
+	if (!(xaNtCodeOfRaw(alSym(low), st0) == nil)) {
+		return xaNtNormCode(alSym(low), st0)
+	} else if (alTruthy(xaNumPrimNameP(low)) && alTruthy(xaTdeclAnyP(low, st0))) {
 		return alCat("struct:", low)
 	} else {
 		return xaNormSymType(low)
@@ -3341,6 +3353,8 @@ func xaGtypRawEval(rawt any, tmap any, st0 any, kstk any) any {
 		} else {
 			return xaGtypRawCont(xaGtypMkVn(vk, xaVecnPackedElem(vk), vn), tmap, st0, kstk)
 		}
+	} else if (alTruthy(xaNtNtuP(rawt)) || alTruthy(xaNtNtbP(rawt))) {
+		return xaGtypRawEval(nth(1, rawt), tmap, st0, kstk)
 	} else if alTruthy(xaBorTypeP(rawt)) {
 		return xaGtypRawEval(xaBorErase(rawt), tmap, st0, kstk)
 	} else if alTruthy(xaRecTypeP(rawt)) {
@@ -3946,6 +3960,8 @@ func xaGtypFmtEvalN(tp any, subst any, kstk any, n any) any {
 			return xaGtypFmtContN("mixed", subst, kstk, n1)
 		} else if alEqual(d, "__err__") {
 			return xaGtypFmtContN("?", subst, kstk, n1)
+		} else if alTruthy(xaNtCodeP(d)) {
+			return xaGtypFmtContN(xaNtCodeName(d), subst, kstk, n1)
 		} else if stringp(d) {
 			return xaGtypFmtContN(
 				func() any { if alTruthy(xaSymLitP(d)) { return xaSymDisp(d) }; return d }(),

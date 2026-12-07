@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 80 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 82 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2302,14 +2302,19 @@ function xaBeX64VFastBroadcast16(ety, srcOp, dx, locMap, vmap, fr, st) {
   }
 }
 
-/** Scalar lane emulation step for `v.min`/`v.max` on integer lanes (`rax`, `r11`) when a vector is spilled or 64-bit. */
+/**
+ * Scalar lane emulation step for `v.min`/`v.max` on integer lanes (`rax`, `r11`) when a vector is spilled, 64-bit or
+ * narrower than 16 bytes: i8 / i16 / i32 lanes arrive zero-extended, so both are sign-extended first and the compare
+ * is signed like NEON `smin`/`smax`, wasm `min_s`/`max_s` and alien-air-eval.
+ */
 function xaBeX64SimdIntMinmax(opstr, ety, st) {
+  const w = (al_equal(ety, "i8") ? 8n : (al_equal(ety, "i16") ? 16n : (al_equal(ety, "i32") ? 32n : 0n)));
   const s0 = (
-    al_equal(ety, "i32")
+    (w > 0n)
       ? (() => {
         const __th_1 = st;
-        const __th_2 = xaBeX64Emit([145n, 32n, 0n, 0n], __th_1);
-        return xaBeX64Emit([145n, 32n, 11n, 11n], __th_2);
+        const __th_2 = xaBeX64Emit([145n, w, 0n, 0n], __th_1);
+        return xaBeX64Emit([145n, w, 11n, 11n], __th_2);
       })()
       : st
   );
@@ -2317,5 +2322,36 @@ function xaBeX64SimdIntMinmax(opstr, ety, st) {
   const __th_1 = s0;
   const __th_2 = xaBeX64Emit([22n, 0n, 11n], __th_1);
   return xaBeX64Emit([76n, cc, 0n, 11n], __th_2);
+}
+
+/**
+ * SSE opcode of one emulated f32 (`addss`, `mulss`, or packed `subps`/`minps`/`maxps`, exact on a `movss`-loaded lane
+ * whose upper lanes are zero) or f64 (`addsd`/`subsd`/`mulsd`/`minsd`/`maxsd`) lane of `v.add`/`v.sub`/`v.mul`/
+ * `v.min`/`v.max`, or nil.
+ */
+function xaBeX64SimdFltLaneOpc(opstr, ety) {
+  const k = (al_equal(opstr, "v.add") ? 0n : (al_equal(opstr, "v.sub") ? 1n : (al_equal(opstr, "v.mul") ? 2n : (al_equal(opstr, "v.min") ? 3n : (al_equal(opstr, "v.max") ? 4n : -1n)))));
+  if ((k < 0n)) {
+    return null;
+  } else if (al_equal(ety, "f32")) {
+    return nth(k, [118n, 198n, 119n, 200n, 202n]);
+  } else if (al_equal(ety, "f64")) {
+    return nth(k, [86n, 87n, 88n, 184n, 185n]);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * One emulated f32/f64 lane `a op b` (opcode `opc`, operand order kept so NaN payloads and min/max selection match the
+ * native packed op): loads lane a at [rbp + d-a] into `tx` and lane b at [rbp + d-b] into `t2`, stores the result to d-a.
+ */
+function xaBeX64SimdFltLaneBinop(opc, ety, dA, dB, tx, t2, st) {
+  const f32P = al_equal(ety, "f32");
+  const __th_1 = st;
+  const __th_2 = xaBeX64Emit([(al_truthy(f32P) ? 114n : 95n), tx, 5n, dA], __th_1);
+  const __th_3 = xaBeX64Emit([(al_truthy(f32P) ? 114n : 95n), t2, 5n, dB], __th_2);
+  const __th_4 = xaBeX64Emit([opc, tx, t2], __th_3);
+  return xaBeX64Emit([(al_truthy(f32P) ? 115n : 96n), 5n, dA, tx], __th_4);
 }
 

@@ -1835,7 +1835,13 @@ xan_vc_cond_eq_brs(Brs, Tacc, Facc) ->
                 false -> case ((((Ka =:= bool) orelse (Ka =:= null)) andalso ((Kb =:= bool) orelse (Kb =:= null))) orelse
                     ((xan_t12_sym_view(Ka) =:= sym) andalso (xan_t12_sym_view(Kb) =:= sym)) orelse
                     ((xan_t12_sym_view(xan_strip_utd(Ka)) =:= sym) andalso (xan_t12_sym_view(Kb) =:= sym)) orelse
-                    ((xan_t12_sym_view(Ka) =:= sym) andalso (xan_t12_sym_view(xan_strip_utd(Kb)) =:= sym))) of
+                    ((xan_t12_sym_view(Ka) =:= sym) andalso (xan_t12_sym_view(xan_strip_utd(Kb)) =:= sym)) orelse
+                    ((is_list(Ka) andalso Ka =/= []) andalso
+                        (al_car(Ka) =:= tparam) andalso
+                        ((Kb =:= bool) orelse (Kb =:= null) orelse (xan_t12_sym_view(Kb) =:= sym))) orelse
+                    ((is_list(Kb) andalso Kb =/= []) andalso
+                        (al_car(Kb) =:= tparam) andalso
+                        ((Ka =:= bool) orelse (Ka =:= null) orelse (xan_t12_sym_view(Ka) =:= sym)))) of
                     true -> xan_vc_cond_eq_brs(
                         al_cdr(Brs),
                         al_cons(xan_st_add_teq(St0, A, V2), Tacc),
@@ -2410,6 +2416,7 @@ xan_vc_cond_list_pred(Op, Brs, Tacc, Facc) ->
                                         false -> xan_vc_cond_list_pred(Op, al_cdr(Brs), al_cons(Ge1, Tacc), al_cons(Eq0, Facc))
                                     end;
                                     false -> case (al_truthy(xan_union_kind_p(xan_strip_utd(K))) orelse
+                                        (al_pairp(xan_strip_utd(K)) andalso (al_car(xan_strip_utd(K)) =:= tparam)) orelse
                                         ((Op =:= pairp) andalso
                                             (al_truthy(xan_opt_kind_p(xan_strip_utd(K))) orelse
                                                 al_truthy(xan_nonnull_validated_kind_p(xan_strip_utd(K)))))) of

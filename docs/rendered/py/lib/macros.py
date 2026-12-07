@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 28 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 24 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -34,13 +34,10 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
-def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
-    if not isinstance(s, str): return s[i:j]
-    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 
 # module macros
 
-# export: when, unless, if-let, when-let, ->, doto, let-ok, cond-let, some->, as->, cond->, and-let*, let-result, let-some, newtype, do-with
+# export: when, unless, if-let, when-let, ->, doto, let-ok, cond-let, some->, as->, cond->, and-let*, let-result, let-some, do-with
 
 # Verifies a list is nil-terminated so macro validators reject dotted binding or clause lists.
 # local
@@ -289,7 +286,7 @@ def macros__valid_fn_sym_p(s):
             (
                 al_bool((string_find(low, "|", 0) >= 0)) or
                 al_bool((string_find(
-                    "|if|let|let*|cond|case|match|recv-match|and|or|lambda|progn|def|defun|def-|defun-local|defmacro|struct|defstruct|data|module|import|export|bind|mv-let|values|setq|defvar|while|with-arena|catch-return|return-val|par-let|future|->>|macros/when|macros/unless|macros/if-let|macros/when-let|macros/->|macros/doto|macros/let-ok|macros/cond-let|macros/some->|macros/as->|macros/cond->|macros/and-let*|macros/let-result|macros/let-some|macros/newtype|macros/do-with|",
+                    "|if|let|let*|cond|case|match|recv-match|and|or|lambda|progn|def|defun|def-|defun-local|defmacro|struct|defstruct|data|module|import|export|bind|mv-let|values|setq|defvar|while|with-arena|catch-return|return-val|par-let|future|->>|macros/when|macros/unless|macros/if-let|macros/when-let|macros/->|macros/doto|macros/let-ok|macros/cond-let|macros/some->|macros/as->|macros/cond->|macros/and-let*|macros/let-result|macros/let-some|macros/do-with|",
                     ("|" + (low + "|")),
                     0
                 ) < 0))
@@ -386,121 +383,6 @@ def macros__expand_and_let(bnds, body):
             return head(tail(b))
         else:
             return [sym("let"), [b], [sym("if"), var, macros__expand_and_let(rem, body), None]]
-
-# Checks that a symbol is a legal user type or type-parameter name, excluding builtins and '_'.
-# local
-def macros__valid_type_ident_p(s):
-    return (
-        (
-            lambda low:
-                (
-                    al_bool((string_find(low, "|", 0) >= 0)) or
-                    al_bool((string_find(
-                        "|any|t|nil|_|?|or|tuple|future|i64|int|fixnum|f64|float|bool|boolean|str|string|sym|symbol|slice|f64-vec|i64-vec|f32-vec|i32-vec|u8-vec|vec|vector|pvec|map|pid|pair|list|fn|function|values|struct|data|type|module|import|",
-                        ("|" + (low + "|")),
-                        0
-                    ) < 0))
-                )
-        )(string_downcase(str(s)))
-        if al_truthy(macros__valid_binder_p(s))
-        else None
-    )
-
-# Validates generic newtype type parameters and rejects duplicates (case-insensitively, including the type name).
-# local
-def macros__check_newtype_tparams(ps, seen):
-    if (ps is None):
-        return True
-    else:
-        tp = head(ps)
-        low = (
-            string_downcase(str(tp))
-            if al_truthy(macros__valid_type_ident_p(tp))
-            else raise_err(("newtype: invalid type parameter " + format_sexp(tp)))
-        )
-        if al_truthy(member(low, seen)):
-            raise RuntimeError(("newtype: duplicate type parameter " + format_sexp(tp)))
-        else:
-            return macros__check_newtype_tparams(tail(ps), cons(low, seen))
-
-# Validates a newtype header as either a plain type identifier or (Name tp1 ...) with >=1 unique type params.
-# local
-def macros__check_newtype_hdr(hdr):
-    if symbolp(hdr):
-        if al_truthy(macros__valid_type_ident_p(hdr)):
-            return True
-        else:
-            raise RuntimeError(("newtype: invalid type name " + format_sexp(hdr)))
-    elif (pairp(hdr) and
-        al_truthy(macros__proper_list_p(hdr)) and
-        al_truthy(macros__valid_type_ident_p(head(hdr)))):
-        if pairp(tail(hdr)):
-            return macros__check_newtype_tparams(tail(hdr), [string_downcase(str(head(hdr)))])
-        else:
-            raise RuntimeError(("newtype: generic type header expects at least 1 type parameter " + format_sexp(hdr)))
-    else:
-        raise RuntimeError(("newtype: invalid type header " + format_sexp(hdr)))
-
-# Permits base type symbols including qualified module types and !-prefixed linear types while rejecting '_'.
-# local
-def macros__valid_type_sym_p(s):
-    return (
-        (
-            lambda low:
-                (
-                    lambda n:
-                        (
-                            (
-                                (
-                                    (
-                                        (
-                                            (
-                                                (
-                                                    lambda base:
-                                                        (
-                                                            lambda p:
-                                                                (
-                                                                    (
-                                                                        (
-                                                                            (
-                                                                                macros__valid_sym_p(string_to_symbol(base))
-                                                                                if al_equal(al_at(p, 1), [string_to_symbol(base)])
-                                                                                else None
-                                                                            )
-                                                                            if al_eq(al_at(p, 0), sym("ok"))
-                                                                            else None
-                                                                        )
-                                                                        if (not al_num_eq(al_at(base, 0), 47))
-                                                                        else None
-                                                                    )
-                                                                    if (not al_equal(base, "_"))
-                                                                    else None
-                                                                )
-                                                        )(try_parse_lisp(base))
-                                                )(al_sub(low, 1, n))
-                                                if (n > 1)
-                                                else None
-                                            )
-                                            if al_num_eq(al_at(low, 0), 33)
-                                            else macros__valid_sym_p(s)
-                                        )
-                                        if (not al_num_eq(al_at(low, (n - 1)), 47))
-                                        else None
-                                    )
-                                    if (not al_num_eq(al_at(low, 0), 47))
-                                    else None
-                                )
-                                if (not al_equal(low, "_"))
-                                else None
-                            )
-                            if (n > 0)
-                            else None
-                        )
-                )(al_len(low))
-        )(string_downcase(str(s)))
-        if symbolp(s)
-        else None
-    )
 
 # Detects whether any non-final do-with binding shadows a symbol bind-fn so expansion can hoist it safely.
 # local
@@ -646,32 +528,6 @@ def macros__let_result(arg1, *rest):
 def macros__let_some(arg1, *rest):
     p = macros__parse_adt_let(arg1, rest, "result/Some", "result/None", "let-some")
     return macros__expand_let_some(nth(2, p), nth(3, p), sym("o#"), 0, nth(0, p), nth(1, p))
-
-# Defines a zero-overhead nominal single-field struct wrapper (top-level only; inside (module ...),
-# write (struct Name ((field BaseType))) directly since modules expand before user macros).
-# macro
-def macros__newtype(hdr, base_type, *rest):
-    _h = macros__check_newtype_hdr(hdr)
-    _t = (
-        True
-        if (al_truthy(macros__valid_type_sym_p(base_type)) or
-            (pairp(base_type) and
-                al_truthy(macros__proper_list_p(base_type)) and
-                al_truthy(macros__valid_type_sym_p(head(base_type))) and
-                pairp(tail(base_type))))
-        else raise_err(("newtype: invalid base type " + format_sexp(base_type)))
-    )
-    field = (sym("val") if (rest is None) else ((
-        lambda f:
-            (
-                f
-                if (al_truthy(macros__valid_binder_p(f)) and
-                    (not al_equal(str(f), "_")) and
-                    (not al_equal(string_downcase(str(f)), "p")))
-                else raise_err(("newtype: invalid field name " + format_sexp(f)))
-            )
-    )(head(rest)) if (pairp(rest) and (tail(rest) is None)) else raise_err("newtype: expected (newtype Name BaseType [field-name])")))
-    return [sym("struct"), hdr, [[field, base_type]]]
 
 # Generic monadic do-notation parameterized by a binary bind function; supports '_' discards,
 # direct calls for unshadowed symbol bind-fns, and single-evaluation hoisting even on empty bindings.

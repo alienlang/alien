@@ -1748,42 +1748,47 @@ func xarThreadBadHeadP(hn any) any {
 																																														alEqual(hn, "data"),
 																																														func() any {
 																																															return alOr(
-																																																alEqual(hn, "module"),
+																																																alEqual(hn, "newtype"),
 																																																func() any {
 																																																	return alOr(
-																																																		alEqual(hn, "import"),
+																																																		alEqual(hn, "module"),
 																																																		func() any {
 																																																			return alOr(
-																																																				alEqual(hn, "export"),
+																																																				alEqual(hn, "import"),
 																																																				func() any {
 																																																					return alOr(
-																																																						alEqual(hn, "setq"),
+																																																						alEqual(hn, "export"),
 																																																						func() any {
 																																																							return alOr(
-																																																								alEqual(hn, "defvar"),
+																																																								alEqual(hn, "setq"),
 																																																								func() any {
 																																																									return alOr(
-																																																										alEqual(hn, "while"),
+																																																										alEqual(hn, "defvar"),
 																																																										func() any {
 																																																											return alOr(
-																																																												alEqual(hn, "with-arena"),
+																																																												alEqual(hn, "while"),
 																																																												func() any {
 																																																													return alOr(
-																																																														alEqual(hn, "catch-return"),
+																																																														alEqual(hn, "with-arena"),
 																																																														func() any {
 																																																															return alOr(
-																																																																alEqual(hn, "return-val"),
+																																																																alEqual(hn, "catch-return"),
 																																																																func() any {
 																																																																	return alOr(
-																																																																		alEqual(hn, "values"),
+																																																																		alEqual(hn, "return-val"),
 																																																																		func() any {
 																																																																			return alOr(
-																																																																				alEqual(hn, "future"),
+																																																																				alEqual(hn, "values"),
 																																																																				func() any {
 																																																																					return alOr(
-																																																																						alEqual(hn, "map"),
+																																																																						alEqual(hn, "future"),
 																																																																						func() any {
-																																																																							return alOr(alEqual(hn, "->>"), func() any { return xarT18BindingP(alSym(hn)) })
+																																																																							return alOr(
+																																																																								alEqual(hn, "map"),
+																																																																								func() any {
+																																																																									return alOr(alEqual(hn, "->>"), func() any { return xarT18BindingP(alSym(hn)) })
+																																																																								},
+																																																																							)
 																																																																						},
 																																																																					)
 																																																																				},
@@ -2248,6 +2253,8 @@ func xarRenderCompoundCall(expr any, hd any, hn string, args any, n int64, env a
 		"unix-close",
 	)) {
 		return xarPjtrMCallList(xarEnvLookupStr(hn, env, lang), args, env, stbl, lang)
+	} else if alTruthy(xarT21aCallP(hn, env, stbl)) {
+		return xarT21aPjtrCall(hn, args, env, stbl, lang)
 	} else if alTruthy(xarAdtCtorHeadP(hn, env, stbl)) {
 		adtKey, baseKey, _, tmod := xarResolveAdtVar(hn, env, stbl)
 		kw := xarEnvKw(env)

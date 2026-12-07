@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 231 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 232 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -295,9 +295,20 @@ pub fn xan_t9c_mts_fix(cands: Val, cur: Val, fuel: Val) -> Val {
     }
 }
 
-/// Declared struct and data types this verifier models exactly, keyed by canonical name.
-pub fn xan_t9c_mts(forms: Val) -> Val {
-    let cands = xan_t9c_mts_cands(forms, HashMap::new());
+/// Adds the Wave-T21 newtypes over a modelled scalar (`xan-t21a-nominal-scalars`) as field-free candidates, so
+/// `(impl (Trait UserId) ...)`, a struct field of such a type and the `dyn` ADT a `(pack-dyn Trait (make-port p))`
+/// generates all resolve on the newtype's own nominal key.
+pub fn xan_t9c_mts_add_nominal(ks: Val, cands: Val) -> Val {
+    if ks.is_none() {
+        cands
+    } else {
+        xan_t9c_mts_add_nominal(tail(ks), map_put(cands, head(ks), None))
+    }
+}
+
+/// Declared struct and data types (plus the nominal newtypes `nts`) this verifier models exactly, keyed by name.
+pub fn xan_t9c_mts(forms: Val, nts: Val) -> Val {
+    let cands = xan_t9c_mts_add_nominal(map_keys(nts), xan_t9c_mts_cands(forms, HashMap::new()));
     let ks = map_keys(cands);
     xan_t9c_mts_fix(cands, xan_t9c_mts_seed(ks, HashMap::new()), xan_proper_list_len(ks))
 }
@@ -3928,8 +3939,9 @@ pub fn xan_t9c_pick_traits(forms: Val, want: Val, acc: Val) -> Val {
 
 /// Desugar Wave-T9C traits, impls, and constrained generics into ordinary verifiable functions, or fail closed.
 /// It runs after module flattening and thread expansion, so every trait, impl, method and constrained generic
-/// it sees already carries its module-qualified name and every threaded receiver is explicit.
-pub fn xan_t9c_desugar(forms0: Val) -> Val {
+/// it sees already carries its module-qualified name and every threaded receiver is explicit. `nts` holds the newtypes
+/// over a modelled scalar, which carry impls on their own nominal key.
+pub fn xan_t9c_desugar(forms0: Val, nts: Val) -> Val {
     if (!al_truthy(&(xan_t9c_present_p(forms0)))) {
         cons(true, forms0)
     } else {
@@ -3941,7 +3953,7 @@ pub fn xan_t9c_desugar(forms0: Val) -> Val {
                 if (!bad.is_none()) {
                     xan_err_cat("Reserved Wave-T9C name is not allowed in source: ", bad)
                 } else {
-                    let mts = xan_t9c_mts(forms);
+                    let mts = xan_t9c_mts(forms, nts);
                     let sops = xan_t9c_sops(forms, HashMap::new());
                     xan_let_ok(
                         (c(xan_t9c_collect_loop(forms, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), mts)))(),
@@ -4027,8 +4039,10 @@ pub fn xan_prepare_forms(raw_forms0: Val) -> Val {
 /// Prepare & audit forms after the Wave-T21 refinement front end (see `xan-prepare-forms`).
 pub fn xan_prepare_forms_1(raw_forms0: Val) -> Val {
     let struct_forms = xan_norm_struct_forms(raw_forms0, None);
+    let nts = xan_t21a_nominal_scalars(struct_forms);
     xan_let_ok(
-        t18f(xan_t18a_desugar(struct_forms))(
+        t21af(xan_t21a_desugar(struct_forms))(
+            t18f(xan_t18a_desugar(t21af)),
             nforms(
                 if al_truthy(&(xan_mnorm_needed_p(t18f, None))) {
                     xan_mnorm_eval(t18f, None)
@@ -4040,14 +4054,14 @@ pub fn xan_prepare_forms_1(raw_forms0: Val) -> Val {
             threaded(xan_expand_thread_forms(flat)),
             t21f(
                 if al_truthy(&(xat21_has_dyn_p(vec![threaded]))) {
-                    xan_t21_dyn_desugar(threaded, nforms, xan_t18b_compute_reach(threaded))
+                    xan_t21_dyn_desugar(threaded, nforms, xan_t18b_compute_reach(threaded), nts)
                 } else {
                     cons(true, threaded)
                 }
             ),
             t18bf(xan_t18b_desugar(t21f)),
             t15f(xan_t15_desugar(t18bf)),
-            forms(xan_t9c_desugar(t15f)),
+            forms(xan_t9c_desugar(t15f, nts)),
             tav(xan_collect_type_arities(forms, HashMap::new(), HashMap::new(), None, HashMap::new())),
             rr(xan_t12_collect_refines(al_at(tav, 2), al_at(tav, 0), al_at(tav, 1), HashMap::new())),
             rawmap(xan_t12_inherit_refines(al_at(tav, 2), xan_t12_max_ref_depth(), tail(rr), head(rr))),

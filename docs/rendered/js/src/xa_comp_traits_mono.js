@@ -2716,6 +2716,8 @@ function xaMacSeedMetasLoop(ms, seedMods, stbl, alltp) {
       return xaMacSeedMetasLoop(tail(ms), seedMods, xaMacSeedDataMetaVis(f, seedMods, stbl), xaStrListToAvl(xaMacMetaTparams(f), alltp));
     } else if ((pairp(f) && al_equal(head(f), sym("__xa_data_base")))) {
       return xaMacSeedMetasLoop(tail(ms), seedMods, xaAvlPut(("__data_base_pin:" + stringDowncase(nth(1n, f))), nth(2n, f), stbl), alltp);
+    } else if (al_truthy(xaNtMetaFormP(f))) {
+      return xaMacSeedMetasLoop(tail(ms), seedMods, xaAvlPut(("__typ_decl:" + nth(1n, f)), [null, nth(2n, f), nth(3n, f)], stbl), xaStrListToAvl(xaNtPlainTps(nth(3n, f), null), alltp));
     } else {
       return xaMacSeedMetasLoop(tail(ms), seedMods, stbl, alltp);
     }
@@ -2727,7 +2729,7 @@ function xaMacSeedMetasLoop(ms, seedMods, stbl, alltp) {
  * `(__xa_data_base "name" base)` pin records the whole-program tag base the unit's own `data name` must take.
  */
 function xaMacSeedMetas(ms, stbl, alltp) {
-  return xaMacSeedMetasLoop(ms, xaModIfmMods(ms, null), stbl, alltp);
+  return xaNtCollectBases(ms, xaMacSeedMetasLoop(ms, xaModIfmMods(ms, null), stbl, alltp));
 }
 
 /**
@@ -2752,7 +2754,7 @@ function xaExpandMacrosSeededX(forms0, ifm, tgen, privmap, planP, sigs) {
     (xaTrNeedsP(forms0) === null) &&
     (xaTrIfmNeedsP(ifm) === null) &&
     (tgen === null))) {
-    return cons(forms0, null);
+    return cons(xaNtRwForms(forms0, xaMacSeedMetas(ifm, null, null)), null);
   } else {
     const pre = xaExpandSeededPreB(forms0, ifm, al_bool((!(tgen === null))));
     const res0 = head(pre);
@@ -2799,8 +2801,11 @@ function xaExpandSeededPreB(forms0, ifm, force_2) {
     }
   })();
   const st1 = xaMacCollectHdrs(forms, seed, alltp);
-  const stbl = xaTratMacAssocMap(pa, xaMacCollectBodies(forms, st1));
-  return cons(xaMacExpandTopLoop(forms, stbl, cons(1n, xaMacUsedNames(forms, null)), null), pa);
+  const stbl = xaTratMacAssocMap(pa, xaNtCollectBodies(forms, xaNtCollectBases(forms, st1)));
+  return cons(
+    xaMacExpandTopLoop(xaNtRwForms(forms, stbl), stbl, cons(1n, xaMacUsedNames(forms, null)), null),
+    pa
+  );
 }
 
 /**
@@ -3960,7 +3965,7 @@ function xaFeScanFormB(hd, hn, args, istop, rem, flags) {
       al_equal(hn, "struct") ||
       al_equal(hn, "data") ||
       al_equal(hn, "type")))) {
-    const _dok = xaChkDeclLoop(xaChkPushList(args, null));
+    const _dok = xaChkDeclLoop(xaChkPushList(xaNtDeclArgs(hn, args), null));
     const f1 = xaFeFlagSet(flags, 4n, true);
     const f2 = xaFeFlagSet(f1, 1n, (al_equal((f1 & 1n), 0n) ? xaNvlHasVec(args) : null));
     return xaFeScanLoop(rem, f2);

@@ -1770,7 +1770,7 @@ fn xa_air_rt_w1d_helper_part_02() -> Val {
 }
 
 /// Part 3 of the Group A helper routine bundle assembled by xa-air-rt-w1d-helper-routines:
-/// `rt_w1d_val_to_u8` .. `rt_w1d_f64_box` (5 routines), verbatim in template order.
+/// `rt_w1d_val_to_u8` .. `rt_w1d_f64_box` (4 routines), verbatim in template order.
 // local
 fn xa_air_rt_w1d_helper_part_03() -> Val {
     vec![
@@ -2085,40 +2085,6 @@ fn xa_air_rt_w1d_helper_part_03() -> Val {
                     ]
                 ],
                 vec![sym("if"), vec![sym("=="), sym("tg"), 6], vec![sym("tailcall"), "rt_w1d_big_to_f64", sym("x")]],
-                vec![sym("call-void"), "rt_err_not_f64", sym("w")],
-                vec![sym("ret"), vec![sym("f"), 0.0]]
-            ]
-        ],
-        vec![
-            sym("routine"),
-            "rt_w1d_scalar_f64",
-            vec![vec![sym("x"), sym("val")]],
-            sym("->"),
-            vec![sym("f64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![
-                sym("let"),
-                vec![vec![sym("w"), sym("i64"), vec![sym("val->i64"), sym("x")]]],
-                vec![
-                    sym("if"),
-                    vec![sym("=="), vec![sym("and"), sym("w"), 7], 5],
-                    vec![
-                        sym("if"),
-                        vec![
-                            sym("=="),
-                            vec![
-                                sym("and"),
-                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("-"), sym("w"), 5]], 0],
-                                248
-                            ],
-                            216
-                        ],
-                        vec![
-                            sym("ret"),
-                            vec![sym("load"), sym("f64"), vec![sym("i64->ptr"), vec![sym("-"), sym("w"), 5]], 8]
-                        ]
-                    ]
-                ],
                 vec![sym("call-void"), "rt_err_not_f64", sym("w")],
                 vec![sym("ret"), vec![sym("f"), 0.0]]
             ]
@@ -4114,10 +4080,11 @@ fn xa_air_rt_w1d_simd_part_04() -> Val {
                 vec![sym("py"), sym("i64")],
                 vec![sym("nf"), sym("i64")],
                 vec![sym("nu"), sym("i64")],
-                vec![sym("sc"), sym("f64")]
+                vec![sym("sc"), sym("f64")],
+                vec![sym("res"), sym("val")]
             ],
             sym("->"),
-            None,
+            vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
             vec![
                 sym("impl"),
@@ -4234,7 +4201,7 @@ fn xa_air_rt_w1d_simd_part_04() -> Val {
                             vec![sym("set!"), sym("y"), vec![sym("ptr+"), sym("y"), 8]],
                             vec![sym("set!"), sym("k"), vec![sym("-"), sym("k"), 1]]
                         ],
-                        vec![sym("ret")]
+                        vec![sym("ret"), sym("res")]
                     ]
                 ],
                 vec![
@@ -4309,10 +4276,10 @@ fn xa_air_rt_w1d_simd_part_04() -> Val {
                             vec![sym("set!"), sym("y"), vec![sym("ptr+"), sym("y"), 8]],
                             vec![sym("set!"), sym("k"), vec![sym("-"), sym("k"), 1]]
                         ],
-                        vec![sym("ret")]
+                        vec![sym("ret"), sym("res")]
                     ]
                 ],
-                vec![sym("portable"), vec![sym("ret")]]
+                vec![sym("portable"), vec![sym("ret"), sym("res")]]
             ]
         ],
         vec![
@@ -4323,10 +4290,11 @@ fn xa_air_rt_w1d_simd_part_04() -> Val {
                 vec![sym("px"), sym("i64")],
                 vec![sym("py"), sym("i64")],
                 vec![sym("nu"), sym("i64")],
-                vec![sym("sc"), sym("f64")]
+                vec![sym("sc"), sym("f64")],
+                vec![sym("res"), sym("val")]
             ],
             sym("->"),
-            None,
+            vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
             vec![
                 sym("impl"),
@@ -4379,10 +4347,10 @@ fn xa_air_rt_w1d_simd_part_04() -> Val {
                                 ]
                             ]
                         ],
-                        vec![sym("ret")]
+                        vec![sym("ret"), sym("res")]
                     ]
                 ],
-                vec![sym("portable"), vec![sym("ret")]]
+                vec![sym("portable"), vec![sym("ret"), sym("res")]]
             ]
         ]
     ]

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 179 fns, 0 structs | 17 effectful]
+// [Alien pure view (ts) | 180 fns, 0 structs | 18 effectful]
 // effects: xa-jit-call=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -318,12 +318,15 @@ export function xaUmacReservedP(hn: unknown): unknown {
                                                                                                               (
                                                                                                                 al_equal(hn, "when-match") ||
                                                                                                                 (
-                                                                                                                  (al_bool((al_len(hn) >= 5n)) && al_equal(al_sub(hn, 0n, 5n), "__xa_")) ||
+                                                                                                                  al_equal(hn, "newtype") ||
                                                                                                                   (
-                                                                                                                    (al_bool((al_len(hn) >= 6n)) && al_equal(al_sub(hn, 0n, 6n), "__xam_")) ||
+                                                                                                                    (al_bool((al_len(hn) >= 5n)) && al_equal(al_sub(hn, 0n, 5n), "__xa_")) ||
                                                                                                                     (
-                                                                                                                      (al_bool((al_len(hn) >= 7n)) && al_equal(al_sub(hn, 0n, 7n), "xa-std-")) ||
-                                                                                                                      (al_bool((al_len(hn) >= 8n)) && al_equal(al_sub(hn, 0n, 8n), "xa-pvec-"))
+                                                                                                                      (al_bool((al_len(hn) >= 6n)) && al_equal(al_sub(hn, 0n, 6n), "__xam_")) ||
+                                                                                                                      (
+                                                                                                                        (al_bool((al_len(hn) >= 7n)) && al_equal(al_sub(hn, 0n, 7n), "xa-std-")) ||
+                                                                                                                        (al_bool((al_len(hn) >= 8n)) && al_equal(al_sub(hn, 0n, 8n), "xa-pvec-"))
+                                                                                                                      )
                                                                                                                     )
                                                                                                                   )
                                                                                                                 )
@@ -3489,9 +3492,41 @@ export function xaExpandUserMacrosSafeOpts(forms0: unknown, allowStash: unknown,
   }
 }
 
-/** Daemon-safe (`xa-try`) entrypoint expanding user macros and returning `(t forms . privmap)` or `(nil . err-msg)`. */
+/**
+ * Daemon-safe (`xa-try`) newtype desugar around `xa-expand-user-macros-try-core`, returning its `(t forms . privmap)`
+ * or `(nil . err-msg)`, with macro-generated newtype declarations desugared too.
+ */
 /** @caps (!try !jit) */
 export function xaExpandUserMacrosTry(forms0: unknown): unknown {
+  const dtry = xaTry(
+    (() => {
+      return xaNtDesugarForms(forms0);
+    })
+  );
+  if ((!(al_equal(al_at(dtry, 0n), sym("ok"))))) {
+    return cons(null, (stringp(al_at(dtry, 1n)) ? al_at(dtry, 1n) : formatSexp(al_at(dtry, 1n))));
+  } else {
+    const r = xaExpandUserMacrosTryCore(al_at(dtry, 1n));
+    if ((head(r) === null)) {
+      return r;
+    } else {
+      const etry = xaTry(
+        (() => {
+          return xaNtDesugarForms(head(tail(r)));
+        })
+      );
+      if (al_equal(al_at(etry, 0n), sym("ok"))) {
+        return cons(true, cons(al_at(etry, 1n), tail(tail(r))));
+      } else {
+        return cons(null, (stringp(al_at(etry, 1n)) ? al_at(etry, 1n) : formatSexp(al_at(etry, 1n))));
+      }
+    }
+  }
+}
+
+/** Daemon-safe (`xa-try`) entrypoint expanding user macros and returning `(t forms . privmap)` or `(nil . err-msg)`. */
+/** @caps (!try !jit) */
+export function xaExpandUserMacrosTryCore(forms0: unknown): unknown {
   const htry = xaTry(
     (() => {
       return xaUmacHasDefmacroP(forms0);
@@ -3561,7 +3596,7 @@ export function xaExpandUserMacrosOpts(forms0: unknown, allowStash: unknown): un
  */
 /** @caps !jit */
 export function xaExpandUserMacrosPm(forms0: unknown, allowStash: unknown, ifm: unknown): unknown {
-  const forms1 = forms0;
+  const forms1 = xaNtDesugarForms(forms0);
   const spm = null;
   if ((xaUmacHasDefmacroP(forms1) === null)) {
     const _chkx = xaUmacChkNoXamDefs(forms1);
@@ -3569,7 +3604,7 @@ export function xaExpandUserMacrosPm(forms0: unknown, allowStash: unknown, ifm: 
   } else {
     const r = xaExpandUserMacrosSafeOpts(forms1, allowStash, ifm);
     if (al_truthy(head(r))) {
-      return cons(head(tail(r)), ((tail(tail(r)) === null) ? spm : tail(tail(r))));
+      return cons(xaNtDesugarForms(head(tail(r))), ((tail(tail(r)) === null) ? spm : tail(tail(r))));
     } else {
       throw new Error(("Macro expansion error: " + tail(r)));
     }

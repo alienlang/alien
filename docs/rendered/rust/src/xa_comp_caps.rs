@@ -2430,6 +2430,8 @@ pub fn xa_fncap_scan_loop(stk: Val, funs: Val, st: Val, effctx: Val) -> Val {
                         } else if (hn == "__xa_setq") {
                             let s1 = (if pairp(tail(args)) { cons(cons(nth(1, args), bnd), rem) } else { rem });
                             xa_fncap_scan_loop(s1, funs, xa_fncap_st_uniq_bit(st, 4), effctx)
+                        } else if (al_truthy(&(xa_nt_cast_head_p(hn))) && pairp(tail(args))) {
+                            xa_fncap_scan_loop(cons(cons(nth(1, args), bnd), rem), funs, st, effctx)
                         } else if (hn == "__xa_uniq") {
                             let s1 = (if pairp(tail(args)) { cons(cons(nth(1, args), bnd), rem) } else { rem });
                             let b1 = (if (pairp(args) && (!head(args).is_none())) { 1 } else { 0 });

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 271 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 273 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -523,11 +523,13 @@ pub fn xat21_last_slash(s: String, i: i64, last: i64) -> i64 {
 }
 
 /// Fresh empty declaration table:
-/// 0 traits, 1 impls (list), 2 structs, 3 datas, 4 aliases, 5 defs, 6 makers, 7 ctors, 8 method->trait.
+/// 0 traits, 1 impls (list), 2 structs, 3 datas, 4 aliases, 5 defs, 6 makers, 7 ctors, 8 method->trait,
+/// 9 nominal aliases (Wave-T21 newtypes over a scalar, kept as their own type keys).
 pub fn xat21_empty_st() -> Val {
     vec![
         HashMap::new(),
         None,
+        HashMap::new(),
         HashMap::new(),
         HashMap::new(),
         HashMap::new(),
@@ -616,7 +618,13 @@ pub fn xat21_collect_b(forms: Val, st: Val) -> Val {
 
 /// Declaration table of a flattened program.
 pub fn xat21_collect(forms: Val) -> Val {
-    xat21_collect_b(forms, xat21_collect_a(forms, xat21_empty_st()))
+    xat21_collect_nt(forms, HashMap::new())
+}
+
+/// Declaration table of a flattened program whose 0-arity aliases named in `nts` are nominal newtypes: they keep
+/// their own type key (never expanded to the base) and count as ground, so dispatch matches the compiler's.
+pub fn xat21_collect_nt(forms: Val, nts: Val) -> Val {
+    xat21_collect_b(forms, xat21_collect_a(forms, map_put(xat21_empty_st(), 9, nts)))
 }
 
 /// Base of an inline-refined spelling: `(T pred)` and `(T b pred ...)` read as `T`; anything else unchanged.
@@ -686,7 +694,7 @@ pub fn xat21_norm_ty(ty: Val, st: Val, fuel: i64) -> Val {
         ty
     } else if al_truthy(&(xat21_name_p(ty))) {
         let a = al_map_get_or(al_at(st, 4), xat21_lc(ty), None);
-        if ((!a.is_none()) && (al_at(a, 1)).is_none()) {
+        if ((!a.is_none()) && (al_at(a, 1)).is_none() && (!(al_at(st, 9)).contains_key(xat21_lc(ty)))) {
             xat21_norm_ty(xat21_unrefine(al_at(a, 2)), st, al_wrap((fuel - 1)))
         } else {
             ty
@@ -2024,7 +2032,10 @@ pub fn xat21_ground_p(ty: Val, st: Val) -> bool {
                                     } else {
                                         al_or(
                                             xat21_type_head_p(ty),
-                                            || ((al_at(st, 2)).contains_key(s) || (al_at(st, 3)).contains_key(s))
+                                            || (
+                                                (al_at(st, 2)).contains_key(s) ||
+                                                ((al_at(st, 3)).contains_key(s) || (al_at(st, 9)).contains_key(s))
+                                            )
                                         )
                                     }
                                 }
@@ -2808,10 +2819,15 @@ pub fn xat21_gen_forms(gens: Val, datas: Val, rest: Val) -> Val {
 /// defs (nil: every def is reached). Returns `(cons t forms)` or `(cons nil diagnostic)`; a program with no reached
 /// `dyn` is returned unchanged so the Wave-T18 checks keep their messages for unmodelled shapes.
 pub fn xat21_dyn_desugar(forms: Val, pre: Val, reach: Val) -> Val {
+    xat21_dyn_desugar_nt(forms, pre, reach, HashMap::new())
+}
+
+/// `xat21-dyn-desugar` with the nominal newtype aliases `nts` (lowercased names) kept as distinct packed types.
+pub fn xat21_dyn_desugar_nt(forms: Val, pre: Val, reach: Val, nts: Val) -> Val {
     if (!al_truthy(&(xat21_has_dyn_p(vec![forms])))) {
         cons(true, forms)
     } else {
-        let st = xat21_collect(forms);
+        let st = xat21_collect_nt(forms, nts);
         let w1 = xat21_walk_all(forms, st, reach, HashMap::new(), vec![None, None], None, None, None);
         if (al_at(w1, 3)).is_none() {
             cons(true, forms)
@@ -2821,16 +2837,17 @@ pub fn xat21_dyn_desugar(forms: Val, pre: Val, reach: Val) -> Val {
                 let body = xat21_finish_forms(al_at(w2, 0), al_at(w2, 2), st, al_at(tab, 0), al_at(tab, 2), None);
                 let gf = xat21_gen_forms(al_at(tab, 1), None, None);
                 let out = xat21_app(head(gf), xat21_app(body, xat21_rw_dyn_list(tail(gf), st, al_at(tab, 0), None)));
-                let idx = xat21_cg_index(out, xat21_collect(out), HashMap::new(), HashMap::new());
+                let idx = xat21_cg_index(out, xat21_collect_nt(out, nts), HashMap::new(), HashMap::new());
                 xat21_let_ok((_d8(xat21_chk_d8(map_keys(head(idx)), idx)))(), cons(true, out))
             })
         }
     }
 }
 
-/// `alien-verify` entry (Section 5.1): closed-world dyn elimination before the Wave-T18 pass.
-pub fn xan_t21_dyn_desugar(forms: Val, pre: Val, reach: Val) -> Val {
-    xat21_dyn_desugar(forms, pre, reach)
+/// `alien-verify` entry (Section 5.1): closed-world dyn elimination before the Wave-T18 pass; `nts` names the Wave-T21
+/// newtypes over a scalar, which `alien-verify` models as 0-arity aliases but packs as their own nominal types.
+pub fn xan_t21_dyn_desugar(forms: Val, pre: Val, reach: Val, nts: Val) -> Val {
+    xat21_dyn_desugar_nt(forms, pre, reach, nts)
 }
 
 /// R1: an inline refinement type in a position that is not modelled.

@@ -1293,14 +1293,16 @@
 ;; refinement slot; every other shape is kept verbatim for the existing parameter validation.
 (def xa-ref-rw-binder (p rtab tnames tpset ctx)
   (if (or (null (pairp p)) (null (xa-proper-list-p p)) (null (symbolp (car p)))
-        (null (pairp (cdr p))) (> (xa-list-len p) 3))
+        (null (pairp (cdr p))) (> (xa-list-len p) 3) (xa-nt-ntu-p (nth 1 p)) (xa-nt-ntb-p (nth 1 p)))
     p
     (let* ((nm (car p))
            (old (if (pairp (cdr (cdr p))) (nth 2 p) nil))
-           (r (xa-ref-type-pred (nth 1 p) nm rtab tnames tpset ctx)))
-      (if (null r)
-        p
-        (list nm (car r) (xa-ref-conj (cdr r) old))))))
+           (ntb (xa-nt-marker-p (nth 1 p)))
+           (r (xa-ref-type-pred (if ntb (nth 1 (nth 1 p)) (nth 1 p)) nm rtab tnames tpset ctx)))
+      (cond
+        ((null r) p)
+        (ntb (list nm (list '__xa_ntbase (car r)) (xa-ref-conj (cdr r) old)))
+        (t (list nm (car r) (xa-ref-conj (cdr r) old)))))))
 
 ;; Rewrites every parameter or field spec of a list, keeping an improper tail or `&rest` marker verbatim.
 (def xa-ref-rw-binders (ps rtab tnames tpset ctx acc)
@@ -1316,6 +1318,7 @@
 ;; when `p0` can be a predicate (`xa-ref-ret-pred-form-p`).
 (def xa-ref-rw-ret (rawret rtab tnames tpset ctx)
   (cond
+    ((or (xa-nt-ntu-p rawret) (xa-nt-ntb-p rawret)) rawret)
     ((and (symbolp rawret) (not (null rawret)))
      (let ((p (or (xa-ref-alias-pred-tp (xa-ref-low rawret) 'result rtab tpset)
                   (cdr (xa-rec-refine-pred rawret 'result rtab tnames tpset ctx (xa-sb-get-val " ?recalias" rtab)))

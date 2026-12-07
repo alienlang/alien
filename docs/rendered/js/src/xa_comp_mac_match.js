@@ -3288,7 +3288,8 @@ function xaMacThreadBadHeadP(hn) {
     "when-some",
     "if-match",
     "when-match",
-    "pack-dyn"
+    "pack-dyn",
+    "newtype"
   );
 }
 

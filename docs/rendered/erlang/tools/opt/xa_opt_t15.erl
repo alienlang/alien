@@ -820,7 +820,7 @@ xao_t15_reg_assoc(Forms, Mpfx, Aliases) ->
 xao_t15_space_decl_p(F) ->
     case (is_list(F) andalso F =/= []) of
         true ->
-            case al_truthy(member(al_car(F), [struct, defstruct, data, type])) of
+            case al_truthy(member(al_car(F), [struct, defstruct, data, type, newtype])) of
                 true ->
                     case al_pairp(al_cdr(F)) of
                         true ->

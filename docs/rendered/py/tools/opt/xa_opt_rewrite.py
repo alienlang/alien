@@ -1232,6 +1232,8 @@ def xao_collect_taint_decls_al(forms: list[Any], acc: XaoSymAnyMap, aliases) -> 
                         else xao_taints_fields(str(sn_sym), tail(tail(f)), acc, aliases, tps, raw)
                     )
                     return xao_collect_taint_decls_al(tail(forms), xao_taints_fields(str(sn_sym), fields, acc1, aliases, tps, raw), aliases)
+            elif al_eq(hd, sym("newtype")):
+                return xao_collect_taint_decls_al(tail(forms), xao_t21a_taint_newtype(f, acc, aliases), aliases)
             elif al_eq(hd, sym("data")):
                 if al_truthy(xao_proper_list_p(tail(tail(f)))):
                     return xao_collect_taint_decls_al(tail(forms), xao_taints_data_variants(tail(tail(f)), acc, aliases, xao_hdr_tparam_names(head(tail(f)))), aliases)
@@ -1338,6 +1340,8 @@ def xao_collect_top_shadow(forms: list[Any], acc: XaoUniqShadowSet) -> XaoUniqSh
                         else xao_shadow_struct_fields_uncertain(sn, extra, xao_shadow_struct_fields(sn, [head(fields)], m3))
                     )
                     return xao_collect_top_shadow(tail(forms), m4)
+            elif al_eq(hd, sym("newtype")):
+                return xao_collect_top_shadow(tail(forms), xao_t21a_shadow_newtype(f, acc))
             elif al_eq(hd, sym("data")):
                 tn_sym = xao_type_hdr_name(head(tail(f)))
                 if (tn_sym is None):

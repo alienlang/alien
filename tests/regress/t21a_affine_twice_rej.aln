@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Consuming an affine newtype twice is a uniqueness error.
+(newtype Buf (!vec i64))
+(def- eat ((b Buf)) -> i64 (vec-len (buf-val b)))
+(def- twice ((b Buf)) -> i64 (+ (eat b) (eat b)))
+(def main () (twice (make-buf (vec-make 2 0))))

@@ -1748,14 +1748,19 @@ def xa_ref_rw_binder(p, rtab, tnames, tpset, ctx):
         (xa_proper_list_p(p) is None) or
         (symbolp(head(p)) is None) or
         (pairp(tail(p)) is None) or
-        (xa_list_len(p) > 3)):
+        (xa_list_len(p) > 3) or
+        al_truthy(xa_nt_ntu_p(nth(1, p))) or
+        al_truthy(xa_nt_ntb_p(nth(1, p)))):
         return p
     else:
         nm = head(p)
         old = (nth(2, p) if pairp(tail(tail(p))) else None)
-        r = xa_ref_type_pred(nth(1, p), nm, rtab, tnames, tpset, ctx)
+        ntb = xa_nt_marker_p(nth(1, p))
+        r = xa_ref_type_pred((nth(1, nth(1, p)) if al_truthy(ntb) else nth(1, p)), nm, rtab, tnames, tpset, ctx)
         if (r is None):
             return p
+        elif al_truthy(ntb):
+            return [nm, [sym("__xa_ntbase"), head(r)], xa_ref_conj(tail(r), old)]
         else:
             return [nm, head(r), xa_ref_conj(tail(r), old)]
 
@@ -1773,7 +1778,9 @@ def xa_ref_rw_binders(ps, rtab, tnames, tpset, ctx, acc):
 # type parameter of `tpset` stays as written. A two-element `(T p0)` over a refined `T` conjoins `T`'s predicate only
 # when `p0` can be a predicate (`xa-ref-ret-pred-form-p`).
 def xa_ref_rw_ret(rawret, rtab, tnames, tpset, ctx):
-    if (symbolp(rawret) and (not (rawret is None))):
+    if (al_truthy(xa_nt_ntu_p(rawret)) or al_truthy(xa_nt_ntb_p(rawret))):
+        return rawret
+    elif (symbolp(rawret) and (not (rawret is None))):
         p = al_or(
             xa_ref_alias_pred_tp(xa_ref_low(rawret), sym("result"), rtab, tpset),
             lambda: al_or(

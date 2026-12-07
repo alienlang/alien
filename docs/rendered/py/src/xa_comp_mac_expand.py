@@ -599,7 +599,10 @@ def xa_mac_expand_top_counted(forms, stbl, gid, acc, lim, cnt):
         rem = tail(forms)
         if (pairp(f) and symbolp(head(f))):
             hn = str(head(f))
-            if (al_equal(hn, "defstruct") or al_equal(hn, "struct")):
+            if al_truthy(xa_nt_carrier_p(f)):
+                r = xa_mac_rw_gen_preds(xa_nt_expand_decl(f, stbl, acc), acc, stbl, gid, None)
+                return xa_mac_top_next(rem, stbl, tail(r), head(r), acc, lim, cnt)
+            elif (al_equal(hn, "defstruct") or al_equal(hn, "struct")):
                 r = xa_mac_rw_gen_preds(xa_mac_expand_defstruct(f, stbl, acc), acc, stbl, gid, None)
                 return xa_mac_top_next(rem, stbl, tail(r), head(r), acc, lim, cnt)
             elif al_equal(hn, "data"):
@@ -611,7 +614,8 @@ def xa_mac_expand_top_counted(forms, stbl, gid, acc, lim, cnt):
                 al_equal(hn, "__xa_mod_priv_meta") or
                 al_equal(hn, "__xa_struct_meta") or
                 al_equal(hn, "__xa_data_meta") or
-                al_equal(hn, "__xa_type_meta")):
+                al_equal(hn, "__xa_type_meta") or
+                al_equal(hn, "__xa_newtype_meta")):
                 return xa_mac_top_next(rem, stbl, gid, cons(f, acc), acc, lim, cnt)
             elif al_equal(hn, "__xa_mod_top"):
                 inner = nth(2, f)
@@ -717,7 +721,13 @@ def xa_internal_op_name_p(hn):
         "__xa_future",
         "__xa_par_vec",
         "__xa_par_ref",
-        "__xa_ffi_cb"
+        "__xa_ffi_cb",
+        "__xa_ntbase",
+        "__xa_ntu",
+        "__xa_ntb",
+        "__xa_ntwrap",
+        "__xa_ntunwrap",
+        "__xa_newtype_meta"
     )
 
 # Tests whether an identifier uses the `__xa_licm_` prefix exempted for compiler-hoisted LICM bindings.
@@ -1755,7 +1765,7 @@ def xa_chk_internal_form_b(hd, hn, args, istop, rem, allow_stash):
             al_equal(hn, "struct") or
             al_equal(hn, "data") or
             al_equal(hn, "type"))):
-        _dok = xa_chk_decl_loop(xa_chk_push_list(args, None))
+        _dok = xa_chk_decl_loop(xa_chk_push_list(xa_nt_decl_args(hn, args), None))
         return xa_check_internal_loop(rem, allow_stash)
     elif (al_truthy(istop) and al_equal(hn, "export")):
         return xa_check_internal_loop(xa_chk_syms_or_exprs(args, None, rem), allow_stash)
@@ -1836,7 +1846,7 @@ def xa_chk_int_syms_loop(stk, allow_stash):
                 elif al_truthy(xa_chk_bad_op_head_opts(hn, allow_stash)):
                     raise RuntimeError(("Forbidden internal compiler op in user code: " + str(hd)))
                 else:
-                    return xa_chk_int_syms_loop(xa_chk_push_list(tl, rem), allow_stash)
+                    return xa_chk_int_syms_loop(xa_chk_push_list(xa_nt_decl_args(hn, tl), rem), allow_stash)
             else:
                 return xa_chk_int_syms_loop(xa_chk_push_list(e, rem), allow_stash)
 
@@ -2528,7 +2538,10 @@ def xa_pure_top_skip_p(hn):
                                         al_equal(hn, "__xa_struct_meta") or
                                         (
                                             al_equal(hn, "__xa_data_meta") or
-                                            (al_equal(hn, "__xa_type_meta") or al_equal(hn, "__xa_mod_priv_meta"))
+                                            (
+                                                al_equal(hn, "__xa_type_meta") or
+                                                (al_equal(hn, "__xa_newtype_meta") or al_equal(hn, "__xa_mod_priv_meta"))
+                                            )
                                         )
                                     )
                                 )

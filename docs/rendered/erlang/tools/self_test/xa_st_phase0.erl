@@ -2369,7 +2369,11 @@ xat_run_phase0(Cfg) ->
                             T18g = case xat_phase0_t18c_guard_selfcheck() of
                                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                                 _ ->
-                                    xat_phase0_t18c_borrow_guard(RawForms)
+                                    case xat_phase0_t18c_borrow_guard(RawForms) of
+                                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                        _ ->
+                                            xat_phase0_t21a_guard(RawForms)
+                                    end
                             end,
                             case al_truthy(BorG) of
                                 true -> ("Phase 0 linear length source guard: " ++ BorG);

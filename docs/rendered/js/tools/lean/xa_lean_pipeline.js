@@ -113,40 +113,43 @@ function xalThreadBadHeadP(hn) {
                                             (
                                               al_equal(hn, "defstruct") ||
                                               (
-                                                al_equal(hn, "data") ||
+                                                al_equal(hn, "newtype") ||
                                                 (
-                                                  al_equal(hn, "module") ||
+                                                  al_equal(hn, "data") ||
                                                   (
-                                                    al_equal(hn, "import") ||
+                                                    al_equal(hn, "module") ||
                                                     (
-                                                      al_equal(hn, "export") ||
+                                                      al_equal(hn, "import") ||
                                                       (
-                                                        al_equal(hn, "setq") ||
+                                                        al_equal(hn, "export") ||
                                                         (
-                                                          al_equal(hn, "defvar") ||
+                                                          al_equal(hn, "setq") ||
                                                           (
-                                                            al_equal(hn, "while") ||
+                                                            al_equal(hn, "defvar") ||
                                                             (
-                                                              al_equal(hn, "with-arena") ||
+                                                              al_equal(hn, "while") ||
                                                               (
-                                                                al_equal(hn, "catch-return") ||
+                                                                al_equal(hn, "with-arena") ||
                                                                 (
-                                                                  al_equal(hn, "return-val") ||
+                                                                  al_equal(hn, "catch-return") ||
                                                                   (
-                                                                    al_equal(hn, "values") ||
+                                                                    al_equal(hn, "return-val") ||
                                                                     (
-                                                                      al_equal(hn, "future") ||
+                                                                      al_equal(hn, "values") ||
                                                                       (
-                                                                        al_equal(hn, "map") ||
+                                                                        al_equal(hn, "future") ||
                                                                         (
-                                                                          al_equal(hn, "->>") ||
+                                                                          al_equal(hn, "map") ||
                                                                           (
-                                                                            al_equal(hn, "quasiquote") ||
+                                                                            al_equal(hn, "->>") ||
                                                                             (
-                                                                              al_equal(hn, "unquote") ||
+                                                                              al_equal(hn, "quasiquote") ||
                                                                               (
-                                                                                al_equal(hn, "unquote-splicing") ||
-                                                                                (al_equal(hn, "defmacro") || (al_equal(hn, "nil") || al_equal(hn, "t")))
+                                                                                al_equal(hn, "unquote") ||
+                                                                                (
+                                                                                  al_equal(hn, "unquote-splicing") ||
+                                                                                  (al_equal(hn, "defmacro") || (al_equal(hn, "nil") || al_equal(hn, "t")))
+                                                                                )
                                                                               )
                                                                             )
                                                                           )
@@ -1321,7 +1324,8 @@ function xalTranslateProgramRoots(forms0, modName, usePre, roots) {
   return xalLetOkOr(
     xalFailMv4,
     (_internal((al_truthy(xalHasSymLoop([forms0], sym("__xat_match_field"))) ? cons(null, "Type error: reserved ADT field marker") : ((!(xalT15FindSym([forms0], "__xal_t18_") === null)) ? cons(null, "Reserved extractor name is not allowed in source: __xal_t18_") : cons(true, null)))))(
-      rf0(xalT21RefineDesugar(forms0)),
+      t21af(xalT21aDesugar(forms0)),
+      rf0(xalT21RefineDesugar(t21af)),
       t18f(xalT18aDesugar(xalMvBoxForms(rf0))),
       nforms((al_truthy(xalMnormNeededP(t18f, null)) ? xalMnormEval(t18f, null) : cons(true, t18f))),
       _pc(xalT9cPrecheckRaw(nforms)),
@@ -1336,7 +1340,7 @@ function xalTranslateProgramRoots(forms0, modName, usePre, roots) {
     ),
     (() => {
       const parsed = tail(pinfo);
-      const [defuns, tdecls, laws, defMap, tenv0, topOther] = xalCollectParsedLoop(
+      const [defuns, tdecls0, laws, defMap, tenv00, topOther] = xalCollectParsedLoop(
       parsed,
       null,
       null,
@@ -1348,6 +1352,7 @@ function xalTranslateProgramRoots(forms0, modName, usePre, roots) {
       new Map(),
       new Map()
     );
+      const [tdecls, tenv0] = xalT21aResolveTenv(tdecls0, tenv00);
       const tenv = xalTenvWithRmap(tenv0, al_at(t15, 2n));
       const vres = xalTranslateValidate(tdecls, defuns, laws, topOther, tenv);
       if ((head(vres) === null)) {
@@ -3811,7 +3816,7 @@ function xalT9cMtsSfields(fs, acc) {
     (!(head(head(fs)) === null))))) {
     return cons(null, null);
   } else {
-    return xalT9cMtsSfields(tail(fs), cons(nth(1n, head(fs)), acc));
+    return xalT9cMtsSfields(tail(fs), cons(xalT21aStripNtbase(nth(1n, head(fs))), acc));
   }
 }
 
@@ -3824,7 +3829,7 @@ function xalT9cFlatFields(fs, acc) {
   } else if ((pairp(head(fs)) && pairp(head(head(fs))))) {
     return xalT9cFlatFields(tail(fs), xalRevAppend(xalT9cFlatFields(head(fs), null), acc));
   } else {
-    return xalT9cFlatFields(tail(fs), cons(head(fs), acc));
+    return xalT9cFlatFields(tail(fs), cons(xalT21aFlatField(head(fs)), acc));
   }
 }
 
