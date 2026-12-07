@@ -101,7 +101,7 @@
               (cw-q4 (fxshl (fx* sc 4) 4))
               (ch-q4 (fxshl (fx* sc 6) 4))
               (mx (fx+ lx (fx* pos cw-q4)))
-              (my (let ((v (fx- ly ch-q4))) (if (fx< v 0) 0 v)))
+              (my (fx- ly ch-q4))
               (mw (fx* qlen cw-q4))
               (snip-lo (utf8-align-lo txt (let ((v (fx- pos 12))) (if (fx< v 0) 0 v))))
               (snip-hi (utf8-align-hi txt (let ((v (fx+ (fx+ pos qlen) 12))) (if (fx> v hlen) hlen v)) hlen))
@@ -116,12 +116,14 @@
                     (findscanst-truncated st) (findscanst-next-nid st) (fx- (findscanst-rem-ops st) qlen))))
          (scan-line-matches txt (fx+ pos 1) hlen q qlen cs? ww? nid lx ly fs max-m st1)))))
 
+  ;; Scan the wrapped lines of one box; line `i` has its baseline at `by + fs + i * lh`, exactly where the
+  ;; compositor's DisplayList draws it (paint.aln emit-text-lines), so highlight rects sit on the matched glyphs.
   (def- scan-lines ((ls (list str)) (line-idx i64) (q str) (qlen i64) (cs? bool) (ww? bool)
                     (nid i64) (bx i64) (by i64) (fs i64) (lh i64) (max-m i64) (st FindScanSt)) -> FindScanSt
     (if (or (null ls) (findscanst-truncated st))
       st
       (let* ((txt (car ls))
-             (ly (fx+ by (fx* (fx+ line-idx 1) lh)))
+             (ly (fx+ (fx+ by fs) (fx* line-idx lh)))
              (st1 (scan-line-matches txt 0 (len txt) q qlen cs? ww? nid bx ly fs max-m st)))
         (scan-lines (cdr ls) (fx+ line-idx 1) q qlen cs? ww? nid bx by fs lh max-m st1))))
 
@@ -133,7 +135,7 @@
              (style (lay/layoutbox-style lb))
              (fs0 (ast/computedstyle-font-size-q4 style))
              (fs (if (fx<= fs0 0) 256 fs0))
-             (lh (fx+ fs (fxshr fs 2)))
+             (lh (fx+ fs (fx/ fs 3)))
              (rc (lay/layoutbox-rect lb))
              (bx (fx+ (lay/rectq4-x rc) (ast/computedstyle-pad-l-q4 style)))
              (by (fx+ (lay/rectq4-y rc) (ast/computedstyle-pad-t-q4 style)))
