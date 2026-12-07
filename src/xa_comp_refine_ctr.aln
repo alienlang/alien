@@ -56,32 +56,72 @@
     acc
     (xa-ref-collect-ctr-aliases (cdr forms) tnames (xa-ref-ctr-alias-entry (car forms) tnames acc))))
 
-;; True when following container alias names from `stk` (a worklist of raw types) never revisits `seen`
-;; aliases, so the element-predicate recursion over container aliases is finite. Bounded by a node budget.
-(def xa-ref-ctr-acyclic-p (stk ctab seen n)
+;; True when expanding the container alias named `nm` (a key of `ctab`) never re-enters an alias on its own expansion
+;; path, so the element-predicate recursion through `xa-ref-type-pred` and `xa-ref-ctr-alias-pred` is finite. The walk
+;; reads the types that recursion reads (`xa-ref-ctr-acyc-type`), never a predicate, which is code: a binder `p` of
+;; `(type P (vec (i64 p (> p 0))))` names no alias.
+(def xa-ref-ctr-acyclic-p (nm ctab ratab tnames)
+  (xa-ref-ctr-acyc-walk (list (cons 0 (string-to-symbol nm))) ctab ratab tnames nil 0))
+
+;; Depth-first worker of `xa-ref-ctr-acyclic-p` over `(tag . x)` items: tag 0 enters type `x`, tag 1 leaves alias `x`.
+;; `st` maps each alias on the current path to 1 and each finished one to 2, so an alias two paths share (`X` of
+;; `(type A (map X X))`) is walked once and is no cycle. The starting name used to be a string the walk never matched,
+;; so nothing was ever pruned and `(type A (map str A))` overflowed the compiler's stack. Past its node budget the walk
+;; fails closed instead of dropping the alias's element checks.
+(def xa-ref-ctr-acyc-walk (stk ctab ratab tnames st n)
   (cond
     ((null stk) t)
-    ((> n 4096) nil)
-    ((and (symbolp (car stk)) (not (null (car stk))))
-     (let* ((nm (xa-ref-low (car stk)))
-            (tgt (xa-sb-get-val nm ctab)))
-       (cond
-         ((null tgt) (xa-ref-ctr-acyclic-p (cdr stk) ctab seen (+ n 1)))
-         ((not (null (xa-sb-has-p nm seen))) nil)
-         (t (xa-ref-ctr-acyclic-p (cons tgt (cdr stk)) ctab (xa-avl-put nm t seen) (+ n 1))))))
-    ((and (pairp (car stk)) (xa-proper-list-p (car stk)))
-     (xa-ref-ctr-acyclic-p (xa-append-fast (cdr (car stk)) (cdr stk)) ctab seen (+ n 1)))
-    (t (xa-ref-ctr-acyclic-p (cdr stk) ctab seen (+ n 1)))))
+    ((> n 65536) (error "Type error: container type alias expansion too large to check for cycles"))
+    ((equal (car (car stk)) 1) (xa-ref-ctr-acyc-walk (cdr stk) ctab ratab tnames (xa-avl-put (cdr (car stk)) 2 st) (+ n 1)))
+    (t (xa-ref-ctr-acyc-type (car (xa-ref-unwrap-opt (cdr (car stk)) 0)) (cdr stk) ctab ratab tnames st (+ n 1)))))
 
-;; Keeps only the container aliases whose expansion through other container aliases is acyclic; a cyclic one is
-;; left for the alias validator to reject with its own diagnostic.
-(def xa-ref-ctr-prune (names ctab acc)
+;; One tag-0 item of `xa-ref-ctr-acyc-walk`, its `(? ...)` wrappers peeled: a container alias name, or a record alias
+;; name (`xa-rec-refine-target`), is entered unless it is on the path (a cycle) or finished, and any other type pushes
+;; the types inside it (`xa-ref-type-kids`).
+(def xa-ref-ctr-acyc-type (u rem ctab ratab tnames st n)
+  (let* ((nm (if (and (symbolp u) (not (null u))) (xa-ref-low u) ""))
+         (tgt (cond
+                ((equal nm "") nil)
+                ((not (null (xa-sb-get-val nm ctab))) (xa-sb-get-val nm ctab))
+                (t (xa-rec-refine-target u ratab))))
+         (s (if (null tgt) nil (xa-sb-get-val nm st))))
+    (cond
+      ((equal s 1) nil)
+      ((equal s 2) (xa-ref-ctr-acyc-walk rem ctab ratab tnames st n))
+      ((not (null tgt))
+       (xa-ref-ctr-acyc-walk (cons (cons 0 tgt) (cons (cons 1 nm) rem)) ctab ratab tnames (xa-avl-put nm 1 st) n))
+      (t (xa-ref-ctr-acyc-walk (xa-ref-ctr-acyc-push (xa-ref-type-kids u tnames) rem) ctab ratab tnames st n)))))
+
+;; Pushes each type of `ts` onto the worklist of `xa-ref-ctr-acyc-walk` as a tag-0 item.
+(def xa-ref-ctr-acyc-push (ts stk)
+  (if (null ts) stk (xa-ref-ctr-acyc-push (cdr ts) (cons (cons 0 (car ts)) stk))))
+
+;; Keeps only the container aliases whose expansion is acyclic (`xa-ref-ctr-acyclic-p`); a cyclic one is left for the
+;; type-alias expander to reject with its own diagnostic.
+(def xa-ref-ctr-prune (names ctab ratab tnames acc)
   (if (null names)
     acc
-    (xa-ref-ctr-prune (cdr names) ctab
-      (if (xa-ref-ctr-acyclic-p (list (car names)) ctab nil 0)
+    (xa-ref-ctr-prune (cdr names) ctab ratab tnames
+      (if (xa-ref-ctr-acyclic-p (car names) ctab ratab tnames)
         (xa-avl-put (car names) (xa-sb-get-val (car names) ctab) acc)
         acc))))
+
+;; The types directly inside a type the refinement checks read through, its `(? ...)` wrappers already peeled: the
+;; field types of an inline record (`xa-ref-rec-leaves`) or the key and element types of a container
+;; (`xa-ref-ctr-elems`); nil for any other type.
+(def xa-ref-type-kids (u tnames)
+  (if (xa-rec-type-p u) (xa-ref-rec-leaves (list u) nil) (xa-ref-ctr-elems u tnames)))
+
+;; The leaf types of a worklist of types read through `(? ...)` wrappers, inline record field types and container key
+;; and element types (`xa-ref-type-kids`): the positions whose refinement specs a record or element check runs.
+(def xa-ref-spec-leaves (stk tnames acc)
+  (if (null stk)
+    acc
+    (let* ((u (car (xa-ref-unwrap-opt (car stk) 0)))
+           (ks (xa-ref-type-kids u tnames)))
+      (if (null ks)
+        (xa-ref-spec-leaves (cdr stk) tnames (cons u acc))
+        (xa-ref-spec-leaves (xa-append-fast ks (cdr stk)) tnames acc)))))
 
 ;; Element variable of the generated element-check `lambda`; each nesting level rebinds the same reserved name,
 ;; and the reserved `__xa_` namespace keeps user code from capturing it.
@@ -704,11 +744,17 @@
 ;; Builds `(rtab tnames rtabl tnr raw)` for a unit seeded with the foreign tables `ft`: local refined aliases (a local
 ;; alias whose chain reaches a foreign refined alias inherits its levels) and foreign refined aliases, their predicates'
 ;; `lambda`s and typed binders lowered (`xa-ref-lower-lams`), record aliases, and local plus foreign container aliases.
-;; The alias audits run first: a refined alias's predicate may name no refined or record alias (`xa-ref-chk-no-self`),
-;; a record alias's field specs no record alias (`xa-ref-chk-rec-self`), and record alias declarations and exported
-;; aliases take the hygiene, type-parameter and private-helper checks. `rtabl` is `rtab` with the record aliases' field
-;; specs lowered for the lambda pass (`xa-ref-lower-ratab`), `tnr` the type names carrying the record alias table, and
-;; `raw` the table with every predicate as written, which the unit's interface marks publish (`xa-ref-export-marks`).
+;; The alias audits run first: a refined alias's predicate may name no refined, record or container alias
+;; (`xa-ref-chk-no-self`; `(let (((v Evens) ...)) t)` there was never lowered, so a `let` or `lambda` binder typed with
+;; such an alias dropped the container check), a record alias's field specs no record alias and no container alias that
+;; reaches one (`xa-ref-chk-rec-self`), a container alias's element specs neither (`xa-ref-chk-ctr-self`), and record
+;; alias declarations and exported aliases take the hygiene, type-parameter and private-helper checks. Those bans layer
+;; the lowering: refined aliases first, then container alias targets over them (`xa-ref-lower-ctab`), then record alias
+;; field specs over both (`xa-ref-lower-ratab`), so `rtabl`, `rtab` with the lowered container and record tables, holds
+;; every nested refined `let`, `bind` and `lambda` already lowered for the lambda pass, which never walks the checks it
+;; synthesizes. `tnr` is the type names carrying the raw record and container alias tables for the use-site hygiene walk
+;; (`xa-ref-hy-push-recal`), and `raw` the table with every predicate as written, which the unit's interface marks
+;; publish (`xa-ref-export-marks`).
 (def xa-ref-build-tabs (forms ft)
   (let* ((tnames (xa-ref-collect-vars forms (xa-ref-collect-tnames forms nil)))
          (col (xa-ref-collect-refs forms tnames nil nil nil))
@@ -717,26 +763,84 @@
          (rtab00 (xa-ref-resolve-all (nth 2 col) tab (nth 1 col) nil))
          (rtab0 (if (null lt) rtab00 (xa-ref-add-foreign (xa-avl-keys-stk (list lt) nil) lt rtab00)))
          (ratab (xa-ref-foreign-rec-aliases (cdr ft) (xa-rec-collect-aliases forms nil)))
-         (rset (xa-ref-rec-alias-set forms (xa-avl-keys-stk (list ratab) nil)))
-         (_self (xa-ref-chk-no-self (nth 2 col) rtab0 (xa-ref-set-union (xa-avl-keys-stk (list rset) nil) rtab0)))
-         (_rself (xa-ref-chk-rec-self forms rset tnames))
-         (rtab1 (xa-ref-lower-lams (xa-append-fast (nth 2 col) (xa-avl-keys-stk (list lt) nil)) rtab0 tnames rtab0))
          (ctab0 (xa-ref-collect-ctr-aliases forms tnames (xa-ref-foreign-ctr-aliases (cdr ft) tnames)))
-         (ctab (if (null ctab0) nil (xa-ref-ctr-prune (xa-avl-keys-stk (list ctab0) nil) ctab0 nil)))
+         (cks (xa-avl-keys-stk (list ctab0) nil))
+         (ctab (if (null ctab0) nil (xa-ref-ctr-prune cks ctab0 ratab tnames nil)))
+         (rset (xa-ref-rec-alias-set forms (xa-avl-keys-stk (list ratab) nil)))
+         (_self (xa-ref-chk-no-self (nth 2 col) rtab0
+                  (xa-ref-set-union cks (xa-ref-set-union (xa-avl-keys-stk (list rset) nil) rtab0))))
+         (_rself (xa-ref-chk-rec-self forms (xa-ref-ctr-rec-set cks ctab0 rset ratab tnames) tnames))
+         (_cself (xa-ref-chk-ctr-self forms ctab0 (xa-ref-set-union cks rset) tnames))
+         (rtab1 (xa-ref-lower-lams (xa-append-fast (nth 2 col) (xa-avl-keys-stk (list lt) nil)) rtab0 tnames rtab0))
+         (ctabl (if (null ctab) nil (xa-ref-lower-ctab (xa-avl-keys-stk (list ctab) nil) ctab rtab1 tnames nil)))
          (rtab2 (if (null ratab) rtab1 (xa-avl-put " ?recalias" ratab rtab1)))
          (rtab (if (null ctab) rtab2 (xa-avl-put " ?ctralias" ctab rtab2)))
          (raw2 (if (null ratab) rtab0 (xa-avl-put " ?recalias" ratab rtab0)))
          (raw (if (null ctab) raw2 (xa-avl-put " ?ctralias" ctab raw2)))
-         (tnr (if (null ratab) tnames (xa-avl-put " ?recalias" ratab tnames)))
-         (_rcyc (xa-ref-chk-rec-cycles forms ratab ctab tnames))
+         (tnr0 (if (null ratab) tnames (xa-avl-put " ?recalias" ratab tnames)))
+         (tnr (if (null ctab) tnr0 (xa-avl-put " ?ctralias" ctab tnr0)))
+         (_rcyc (xa-ref-chk-rec-cycles forms ratab ctab0 tnames))
          (_tfv (xa-ref-fv-chk-type-forms forms tnames))
          (_dec (xa-ref-chk-rec-decls forms rtab tnames))
          (_exp (xa-ref-chk-exported forms (nth 2 col) rtab tnames))
+         (rtabc (if (null ctabl) rtab1 (xa-avl-put " ?ctralias" ctabl rtab1)))
+         (rtabl0 (if (null ctabl) rtab (xa-avl-put " ?ctralias" ctabl rtab)))
          (rtabl (if (null ratab)
-                  rtab
-                  (xa-avl-put " ?recalias" (xa-ref-lower-ratab (xa-avl-keys-stk (list ratab) nil) ratab rtab1 tnames nil)
-                    rtab))))
+                  rtabl0
+                  (xa-avl-put " ?recalias" (xa-ref-lower-ratab (xa-avl-keys-stk (list ratab) nil) ratab rtabc tnames nil)
+                    rtabl0))))
     (list rtab tnames rtabl tnr raw)))
+
+;; The container alias table with every target's inline element specs lowered by the lambda pass under `rtab1`, the
+;; lowered refined aliases (`xa-ref-lower-rec`), as `xa-ref-lower-ratab` lowers a record alias's field specs: a `let` or
+;; `lambda` binder typed `(type Vs (vec (i64 p (let (((z Even) p)) t))))` got an element check whose `z` binder was never
+;; lowered, so `Even` was silently dropped. Those specs name no container or record alias (`xa-ref-chk-ctr-self`).
+(def xa-ref-lower-ctab (ks ctab rtab1 tnames acc)
+  (if (null ks)
+    acc
+    (xa-ref-lower-ctab (cdr ks) ctab rtab1 tnames
+      (xa-avl-put (car ks) (xa-ref-lower-rec (xa-sb-get-val (car ks) ctab) rtab1 tnames nil) acc))))
+
+;; `rset` with every container alias of `ks` (keys of `ctab`) added whose expansion reaches a record alias
+;; (`xa-ref-ctr-reaches-p`): its use expands that record's field contracts, so a record alias's field spec may not name it
+;; (`xa-ref-chk-rec-self`) any more than the record alias itself, or `(type Rs (vec Rec))` let `Rec` re-enter itself.
+(def xa-ref-ctr-rec-set (ks ctab rset ratab tnames)
+  (cond
+    ((null ks) rset)
+    ((xa-ref-ctr-reaches-p (list (xa-sb-get-val (car ks) ctab)) ctab ratab tnames nil 0)
+     (xa-ref-ctr-rec-set (cdr ks) ctab (xa-avl-put (car ks) t rset) ratab tnames))
+    (t (xa-ref-ctr-rec-set (cdr ks) ctab rset ratab tnames))))
+
+;; True when a type on the worklist names a record (a record alias name or application, `xa-rec-refine-target`),
+;; directly or through `(? ...)`, container key and element types, inline record field types and container alias names,
+;; each alias followed once (at most 4096 steps).
+(def xa-ref-ctr-reaches-p (stk ctab ratab tnames seen n)
+  (if (or (null stk) (> n 4096))
+    nil
+    (let* ((u (car (xa-ref-unwrap-opt (car stk) 0)))
+           (nm (if (and (symbolp u) (not (null u))) (xa-ref-low u) ""))
+           (ct (if (or (equal nm "") (not (null (xa-sb-has-p nm seen)))) nil (xa-sb-get-val nm ctab))))
+      (cond
+        ((and (null (xa-rec-type-p u)) (not (null (xa-rec-refine-target u ratab)))) t)
+        ((not (null ct)) (xa-ref-ctr-reaches-p (cons ct (cdr stk)) ctab ratab tnames (xa-avl-put nm t seen) (+ n 1)))
+        (t (xa-ref-ctr-reaches-p (xa-append-fast (xa-ref-type-kids u tnames) (cdr stk)) ctab ratab tnames seen (+ n 1)))))))
+
+;; Rejects a container alias whose inline element specs (through `(? ...)`, nested containers and inline records) name a
+;; container or record alias (`ban`), itself included: the element specs are lowered once, over the refined aliases only
+;; (`xa-ref-lower-ctab`), so a nested alias check there would go unlowered or re-enter the alias, as `(type Vs (vec (i64
+;; p (let (((w Vs) (vec p))) t))))` does. A refined alias stays nameable, as in a record alias's field spec.
+(def xa-ref-chk-ctr-self (forms ctab ban tn)
+  (cond
+    ((or (null forms) (null ctab)) t)
+    ((and (pairp (car forms)) (symbolp (car (car forms))) (equal (xa-ref-low2 (car (car forms))) "type")
+       (xa-proper-list-p (car forms)) (equal (xa-list-len (car forms)) 3) (symbolp (nth 1 (car forms)))
+       (pairp (nth 2 (car forms))) (not (null (xa-sb-has-p (xa-ref-low2 (nth 1 (car forms))) ctab))))
+     (let ((hit (xa-ref-rec-self-hit (xa-ref-spec-leaves (list (nth 2 (car forms))) tn nil) ban tn nil)))
+       (if (null hit)
+         (xa-ref-chk-ctr-self (cdr forms) ctab ban tn)
+         (error (cat "Type error: refinement predicate of " (cat (xa-ref-low (nth 1 (car forms)))
+           (cat " may not name the refined type alias " hit)))))))
+    (t (xa-ref-chk-ctr-self (cdr forms) ctab ban tn))))
 
 ;; Runs the free-variable check over the inline refinement specs nested inside every compound `(type Name T)` target
 ;; (container elements, `(? ...)`, record fields): an alias is expanded at every use site, so such a predicate may
