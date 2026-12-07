@@ -2704,7 +2704,7 @@ xa_air_opt_hl_fns_loop(Fns, DataKinds, Acc) ->
             xa_air_opt_hl_fns_loop(
                 al_cdr(Fns),
                 DataKinds,
-                al_cons(xa_air_opt_l_fn(xa_air_h2l_fn_with_data(xa_air_opt_h_fn(al_car(Fns)), DataKinds)), Acc)
+                al_cons(xa_air_opt_l_fn(xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(al_car(Fns), DataKinds), DataKinds)), Acc)
             )
     end.
 

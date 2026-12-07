@@ -854,7 +854,7 @@ def xa_air_par_vhl_list(fns, data_kinds, vctx, acc):
     if (fns is None):
         return reverse(acc)
     else:
-        afn1 = xa_air_opt_h_fn(head(fns))
+        afn1 = xa_air_opt_h_fn_dk(head(fns), data_kinds)
         _vr1 = (
             None
             if (vctx is None)

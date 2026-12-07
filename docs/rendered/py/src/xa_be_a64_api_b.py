@@ -4005,7 +4005,7 @@ def xa_be_a64_par_fused_chunk_loop(hfuncs, data_kinds, funs, top_fn, prof, sv_m,
     if (hfuncs is None):
         return [mod, sst, jit_p, bclo_seen, bclo_acc, rt_acc]
     else:
-        afn1 = xa_air_opt_h_fn(head(hfuncs))
+        afn1 = xa_air_opt_h_fn_dk(head(hfuncs), data_kinds)
         afn2 = xa_air_h2l_fn_with_data(afn1, data_kinds)
         afn3 = xa_air_opt_l_fn(afn2)
         afn4 = (afn3 if (prof is None) else xa_air_attach_prof_fid_one(afn3, funs, top_fn))

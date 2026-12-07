@@ -4527,7 +4527,7 @@ pub fn xa_be_a64_par_fused_chunk_loop(hfuncs: Val, data_kinds: Val, funs: Val, t
     if hfuncs.is_none() {
         vec![mod_, sst, jit_p, bclo_seen, bclo_acc, rt_acc]
     } else {
-        let afn1 = xa_air_opt_h_fn(head(hfuncs));
+        let afn1 = xa_air_opt_h_fn_dk(head(hfuncs), data_kinds);
         let afn2 = xa_air_h2l_fn_with_data(afn1, data_kinds);
         let afn3 = xa_air_opt_l_fn(afn2);
         let afn4 = (if prof.is_none() { afn3 } else { xa_air_attach_prof_fid_one(afn3, funs, top_fn) });
