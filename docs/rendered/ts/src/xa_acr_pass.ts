@@ -1935,12 +1935,12 @@ function xaAcrFrSeq(cmod0: unknown, topFn: unknown, fnLblMap0: unknown, parP: un
       : (() => {
         const lr = xaAirLLowerModCmodOpts(cmod0, topFn, ["module", true, null]);
         const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
-        const hfuncs0 = xaAirModFuncs(hmod);
         const modData = xaAirModData(hmod);
-        const fnLblMap = xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0n);
-        const cmod0b = xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0);
         const dataMap = xaAirBuildDataMapLoop(modData, new Map());
         const lmod = xaAirOptCompileHmod(null, hmod);
+        const lfuncs = xaAirModFuncs(lmod);
+        const fnLblMap = xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0n);
+        const cmod0b = xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0);
         return [fnLblMap, cmod0b, dataMap, lmod];
       })()
   );

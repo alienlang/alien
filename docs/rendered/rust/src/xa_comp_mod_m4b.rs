@@ -2543,12 +2543,12 @@ pub fn xa_air_m4b_stage1_user_mt_opts(forms: Val, caps_str: Val, shk: Val, pure:
         {
             let lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, vec!["module", true, None]);
             let hmod = (if al_truthy(&(xa_air_err_p(lr))) { panic!("{}", tail(lr)) } else { tail(lr) });
-            let hfuncs0 = xa_air_mod_funcs(hmod);
             let mod_data = xa_air_mod_data(hmod);
-            let fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0);
-            let cmod0b = xa_air_emit_lam_clos(hfuncs0, fn_lbl_map, top_fn, cmod0);
             let data_map = xa_air_build_data_map_loop(mod_data, HashMap::new());
             let lmod = xa_air_opt_compile_hmod(None, hmod);
+            let lfuncs = xa_air_mod_funcs(lmod);
+            let fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, 0);
+            let cmod0b = xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0);
             vec![fn_lbl_map, cmod0b, data_map, lmod]
         }
     };
@@ -3864,8 +3864,6 @@ pub fn xa_air_m4b_finish_hmod(cmod0: Val, top_fn: Val, prof: Val, inline_p: Val,
     let fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
     let hfuncs0 = xa_air_mod_funcs(hmod);
     let mod_data = xa_air_mod_data(hmod);
-    let fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0);
-    let cmod0b = xa_air_emit_lam_clos(hfuncs0, fn_lbl_map, top_fn, cmod0);
     let data_map = xa_air_build_data_map_loop(mod_data, HashMap::new());
     let hfuncs1 = if al_truthy(&(inline_p)) {
         xa_air_opt_h_inline_m4b_fns(hfuncs0, xa_air_opt_h_inline_build_data_kinds(mod_data, HashMap::new()))
@@ -3878,13 +3876,16 @@ pub fn xa_air_m4b_finish_hmod(cmod0: Val, top_fn: Val, prof: Val, inline_p: Val,
         hmod
     };
     let lmod0 = xa_air_opt_compile_hmod_opts(None, hmod1, (if al_truthy(&(inline_p)) { inline_p } else { no_inl }));
+    let lfuncs0 = xa_air_mod_funcs(lmod0);
+    let fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs0, fn_lbl_map0, 0);
+    let cmod0b = xa_air_emit_lam_clos(lfuncs0, fn_lbl_map, top_fn, cmod0);
     let lmod = if prof.is_none() {
         lmod0
     } else {
         xa_air_mk_mod(
             xa_air_mod_name(lmod0),
             xa_air_mod_data(lmod0),
-            xa_air_attach_prof_fids_loop(xa_air_mod_funcs(lmod0), xa_cmod_xcmfuns(cmod0b), top_fn, None),
+            xa_air_attach_prof_fids_loop(lfuncs0, xa_cmod_xcmfuns(cmod0b), top_fn, None),
             xa_air_mod_attrs(lmod0)
         )
     };

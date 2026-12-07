@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 152 fns, 0 structs | 27 effectful]
+// [Alien pure view (rust) | 153 fns, 0 structs | 27 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2480,6 +2480,20 @@ pub fn xa_air_lam_owner(fname: Val) -> Val {
     }
 }
 
+/// Extract the originating source function name from an AIR function's `(ipa-owner ...)` attribute or lifted-lambda name.
+pub fn xa_air_fn_bt_owner(afn: Val) -> Val {
+    let a = xa_air_v_get_attr(xa_air_fn_attrs(afn), "ipa-owner");
+    let io = (if (pairp(a) && stringp(tail(a))) { tail(a) } else { None });
+    let lo = (if (!io.is_none()) { xa_air_lam_owner(io) } else { None });
+    if stringp(lo) {
+        lo
+    } else if stringp(io) {
+        io
+    } else {
+        xa_air_lam_owner(xa_air_fn_name(afn))
+    }
+}
+
 /// Assign `(xfn_lam_*, xclo_lam_*, arity)` entries in `fn-lbl-map` for lambda functions lifted by AIR lowering.
 pub fn xa_air_reg_lifted_lams_pfx_loop(funcs: Val, fn_lbl_map: Val, objpfx: Val, idx: Val) -> Val {
     if funcs.is_none() {
@@ -2488,7 +2502,7 @@ pub fn xa_air_reg_lifted_lams_pfx_loop(funcs: Val, fn_lbl_map: Val, objpfx: Val,
         let afn = head(funcs);
         let fname = xa_air_fn_name(afn);
         if (xa_sb_get(fname, fn_lbl_map)).is_none() {
-            let owner = xa_air_lam_owner(fname);
+            let owner = xa_air_fn_bt_owner(afn);
             let ohit = (if owner.is_none() { None } else { xa_sb_get(owner, fn_lbl_map) });
             let ofid = if ((!ohit.is_none()) && pairp(tail(tail(tail(tail(ohit)))))) {
                 nth(3, tail(ohit))

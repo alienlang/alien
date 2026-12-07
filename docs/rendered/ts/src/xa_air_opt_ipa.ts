@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 74 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 77 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -117,24 +117,75 @@ export function xaAirIpaCallOkP(ins: unknown, vt: unknown): unknown {
   );
 }
 
-/** Returns `attrs` without `entry`/`ffi-export` and with `loop-opt` present. */
-export function xaAirIpaCloneAttrsLoop(attrs: unknown, acc: unknown, hasLo: unknown): unknown {
-  if ((attrs === null)) {
-    if (al_truthy(hasLo)) {
-      return reverse(acc);
-    } else {
-      return cons("loop-opt", reverse(acc));
-    }
-  } else if ((al_equal(head(attrs), "entry") ||
-    al_equal(head(attrs), "ffi-export") ||
-    (pairp(head(attrs)) &&
-      (al_equal(head(head(attrs)), "entry") || al_equal(head(head(attrs)), "ffi-export"))))) {
-    return xaAirIpaCloneAttrsLoop(tail(attrs), acc, hasLo);
-  } else if ((al_equal(head(attrs), "loop-opt") ||
-    (pairp(head(attrs)) && al_equal(head(head(attrs)), "loop-opt")))) {
-    return xaAirIpaCloneAttrsLoop(tail(attrs), cons(head(attrs), acc), true);
+/** Returns the originating source function name of `fn`, preserving any existing `ipa-owner` attribute. */
+export function xaAirIpaOriginName(fn: unknown): unknown {
+  const a = xaAirVGetAttr(xaAirFnAttrs(fn), "ipa-owner");
+  if ((pairp(a) && stringp(tail(a)))) {
+    return tail(a);
   } else {
-    return xaAirIpaCloneAttrsLoop(tail(attrs), cons(head(attrs), acc), hasLo);
+    return xaAirFnName(fn);
+  }
+}
+
+/** Strips `entry`, `ffi-export`, and `ipa-owner` attributes from `attrs` for a specialized clone. */
+export function xaAirIpaStripCloneAttrs(attrs: unknown, acc: unknown): unknown {
+  if ((attrs === null)) {
+    return reverse(acc);
+  } else if (al_truthy((() => {
+    const a = head(attrs);
+    return (
+      al_equal(a, "entry")
+        ? true
+        : (
+          al_equal(a, "ffi-export")
+            ? true
+            : (
+              pairp(a)
+                ? (() => {
+                  const k = al_str(head(a));
+                  return (al_equal(k, "entry") || (al_equal(k, "ffi-export") || al_equal(k, "ipa-owner")));
+                })()
+                : null
+            )
+        )
+    );
+  })())) {
+    return xaAirIpaStripCloneAttrs(tail(attrs), acc);
+  } else {
+    return xaAirIpaStripCloneAttrs(tail(attrs), cons(head(attrs), acc));
+  }
+}
+
+/**
+ * Builds clone function attributes from `attrs`, `caller-attrs`, and originating source name `own`:
+ * strips `entry`/`ffi-export`, copies `loop-opt`/`no-loop-vec`/`acr-preempt` from `caller-attrs`, and attaches `ipa-owner`.
+ */
+export function xaAirIpaCloneAttrs(attrs: unknown, callerAttrs: unknown, own: unknown): unknown {
+  const base = xaAirIpaStripCloneAttrs(attrs, null);
+  const a1 = (al_truthy(xaAirOptLicmTagP(base, "loop-opt")) ? base : cons("loop-opt", base));
+  const a2 = (
+    (al_truthy(xaAirOptLicmTagP(callerAttrs, "no-loop-vec")) &&
+      (!(al_truthy(xaAirOptLicmTagP(a1, "no-loop-vec")))))
+      ? cons("no-loop-vec", a1)
+      : a1
+  );
+  const a3 = (
+    (al_truthy(xaAirOptLicmTagP(callerAttrs, "acr-preempt")) &&
+      (!(al_truthy(xaAirOptLicmTagP(a2, "acr-preempt")))))
+      ? cons("acr-preempt", a2)
+      : a2
+  );
+  return cons([sym("ipa-owner"), own], a3);
+}
+
+/** Drops any `(bmask ...)` attribute from `attrs` (argument positions change when HOF calls are specialized). */
+export function xaAirIpaDropBmask(attrs: unknown, acc: unknown): unknown {
+  if ((attrs === null)) {
+    return reverse(acc);
+  } else if ((pairp(head(attrs)) && al_equal(al_str(head(head(attrs))), "bmask"))) {
+    return xaAirIpaDropBmask(tail(attrs), acc);
+  } else {
+    return xaAirIpaDropBmask(tail(attrs), cons(head(attrs), acc));
   }
 }
 
@@ -696,7 +747,7 @@ export function xaAirIpaHofRwInsts(insts: unknown, i: bigint, n: bigint, b: bigi
       cons([sym("imm-sym"), newName], xaAppendFast(capVars, xaAirSroaDropNth(tail(args), idx, null))),
       xaAirInstFacts(ins),
       xaAirInstSrc(ins),
-      xaAirInstAttrs(ins)
+      xaAirIpaDropBmask(xaAirInstAttrs(ins), null)
     ) : ins)));
     return xaAirIpaHofRwInsts(insts, al_wrap((i + 1n)), n, b, sites, lamTgt, newName, capVars, idx, cons(nins, acc));
   }
@@ -741,7 +792,7 @@ export function xaAirIpaHofRwBlks(blocks: unknown, b: bigint, nb: bigint, blkidx
 }
 
 /** Clones `hof` specialized for parameter `idx` -> direct calls to `lam-tgt` with `ncaps` leading capture params. */
-export function xaAirIpaHofClone(hof: unknown, idx: bigint, newName: unknown, lamTgt: unknown, ncaps: bigint, an: unknown): unknown {
+export function xaAirIpaHofClone(hof: unknown, idx: bigint, newName: unknown, lamTgt: unknown, ncaps: bigint, an: unknown, callerAttrs: unknown): unknown {
   const blocks = xaAirFnBlocks(hof);
   const nb = al_len(blocks);
   const blkidx = xaAirFnBlkidx(hof);
@@ -750,7 +801,7 @@ export function xaAirIpaHofClone(hof: unknown, idx: bigint, newName: unknown, la
   const capVars = xaAirSroaParamVars(pre, null);
   const nblks = xaAirIpaHofRwBlks(blocks, 0n, nb, blkidx, entryName, pre, capVars, idx, lamTgt, newName, nth(0n, an), nth(1n, an), nth(2n, an), null);
   const nparams = xaAppendFast(pre, xaAirSroaDropNth(xaAirFnParams(hof), idx, null));
-  const nattrs = xaAirIpaCloneAttrsLoop(xaAirFnAttrs(hof), null, null);
+  const nattrs = xaAirIpaCloneAttrs(xaAirFnAttrs(hof), callerAttrs, xaAirIpaOriginName(hof));
   return xaAirOptRebuildFn(
     xaAirMkFn(
       newName,
@@ -815,7 +866,7 @@ export function xaAirIpaPickHofArg(cargs: unknown, idx: bigint, caller: unknown,
  * Obtains or builds the unpacked lambda target for `(lam-name lfn nc)` in HOF pass state `st`.
  * State `st` is `(fm lam-cache hof-cache per-cnt tot-cnt next-id new-fns)`. Returns `(tgt-name . st2)` or nil.
  */
-export function xaAirIpaGetLamTgt(lname: unknown, lfn: unknown, nc: bigint, st: unknown): unknown {
+export function xaAirIpaGetLamTgt(lname: unknown, lfn: unknown, nc: bigint, callerAttrs: unknown, st: unknown): unknown {
   if ((nc === 0n)) {
     return cons(lname, st);
   } else {
@@ -842,7 +893,7 @@ export function xaAirIpaGetLamTgt(lname: unknown, lfn: unknown, nc: bigint, st: 
           xaAirFnValtbl(ef0),
           xaAirFnValord(ef0),
           xaAirFnBlkidx(ef0),
-          xaAirIpaCloneAttrsLoop(xaAirFnAttrs(ef0), null, null)
+          xaAirIpaCloneAttrs(xaAirFnAttrs(ef0), callerAttrs, xaAirIpaOriginName(lfn))
         );
         const st2 = [
           mapPut(nth(0n, st), enm, ef),
@@ -863,7 +914,7 @@ export function xaAirIpaGetLamTgt(lname: unknown, lfn: unknown, nc: bigint, st: 
  * Obtains or builds the specialized HOF clone for `(hof idx lname lfn nc an)` within clone budgets (<=4/callee, <=24/mod).
  * Returns `(spec-name . st2)` or nil.
  */
-export function xaAirIpaGetHofSpec(hof: unknown, idx: bigint, lname: unknown, lfn: unknown, nc: bigint, an: unknown, st: unknown): unknown {
+export function xaAirIpaGetHofSpec(hof: unknown, idx: bigint, lname: unknown, lfn: unknown, nc: bigint, an: unknown, callerAttrs: unknown, st: unknown): unknown {
   const hname = xaAirFnName(hof);
   const hcache = nth(2n, st);
   const hkey = (hname + ("x01" + (al_str(idx) + ("x01" + (lname + ("x01" + al_str(nc)))))));
@@ -876,7 +927,7 @@ export function xaAirIpaGetHofSpec(hof: unknown, idx: bigint, lname: unknown, lf
     if (((pc >= 4n) || (tc >= 24n))) {
       return null;
     } else {
-      const lr = xaAirIpaGetLamTgt(lname, lfn, nc, st);
+      const lr = xaAirIpaGetLamTgt(lname, lfn, nc, callerAttrs, st);
       if ((lr === null)) {
         return null;
       } else {
@@ -885,7 +936,7 @@ export function xaAirIpaGetHofSpec(hof: unknown, idx: bigint, lname: unknown, lf
         const fr = xaAirIpaFreshName("hof", nth(5n, st1), nth(0n, st1));
         const snm = head(fr);
         const nid = tail(fr);
-        const sfn = xaAirIpaHofClone(hof, idx, snm, ltgt, nc, an);
+        const sfn = xaAirIpaHofClone(hof, idx, snm, ltgt, nc, an, callerAttrs);
         const st2 = [
           mapPut(nth(0n, st1), snm, sfn),
           nth(1n, st1),
@@ -935,7 +986,7 @@ export function xaAirIpaHofRwCall(ins: unknown, caller: unknown, callerCaps: unk
       if ((pick === null)) {
         return [ins, st, null];
       } else {
-        const sr = xaAirIpaGetHofSpec(hof, nth(0n, pick), nth(1n, pick), nth(2n, pick), nth(4n, pick), nth(5n, pick), st);
+        const sr = xaAirIpaGetHofSpec(hof, nth(0n, pick), nth(1n, pick), nth(2n, pick), nth(4n, pick), nth(5n, pick), xaAirFnAttrs(caller), st);
         if ((sr === null)) {
           return [ins, st, null];
         } else {
@@ -950,7 +1001,7 @@ export function xaAirIpaHofRwCall(ins: unknown, caller: unknown, callerCaps: unk
             nargs,
             xaAirInstFacts(ins),
             xaAirInstSrc(ins),
-            xaAirInstAttrs(ins)
+            xaAirIpaDropBmask(xaAirInstAttrs(ins), null)
           );
           return [nins, tail(sr), true];
         }
@@ -994,7 +1045,7 @@ export function xaAirIpaHofRwTail(term: unknown, caller: unknown, callerCaps: un
         if ((pick === null)) {
           return [term, st, null];
         } else {
-          const sr = xaAirIpaGetHofSpec(hof, nth(0n, pick), nth(1n, pick), nth(2n, pick), nth(4n, pick), nth(5n, pick), st);
+          const sr = xaAirIpaGetHofSpec(hof, nth(0n, pick), nth(1n, pick), nth(2n, pick), nth(4n, pick), nth(5n, pick), xaAirFnAttrs(caller), st);
           if ((sr === null)) {
             return [term, st, null];
           } else {
@@ -1118,13 +1169,13 @@ export function xaAirIpaHofCaller(fn: unknown, st: unknown): unknown {
   }
 }
 
-/** Iterates Pass A across all module functions, returning rewritten funcs + newly cloned HOF/lambda helpers. */
+/** Iterates Pass A across all module functions, returning `(funcs . final-st)`. */
 export function xaAirIpaSpecHofLoop(fs: unknown, orig: unknown, st: unknown, acc: unknown, chg: unknown): unknown {
   if ((fs === null)) {
     if ((!al_truthy(chg))) {
-      return orig;
+      return cons(orig, st);
     } else {
-      return xaAppendFast(reverse(acc), reverse(nth(6n, st)));
+      return cons(xaAppendFast(reverse(acc), reverse(nth(6n, st))), st);
     }
   } else {
     const fn = head(fs);
@@ -1134,17 +1185,19 @@ export function xaAirIpaSpecHofLoop(fs: unknown, orig: unknown, st: unknown, acc
   }
 }
 
-/** Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds for nested HOFs). */
+/** Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total). */
 export function xaAirIpaSpecHof(funcs: unknown, dataKinds: unknown): unknown {
   const fm = xaAirSroaFnMap(funcs, new Map());
   const st = [fm, new Map(), new Map(), new Map(), 0n, 0n, null];
-  const r1 = xaAirIpaSpecHofLoop(funcs, funcs, st, null, null);
+  const p1 = xaAirIpaSpecHofLoop(funcs, funcs, st, null, null);
+  const r1 = head(p1);
+  const st1 = tail(p1);
   if (al_eq(r1, funcs)) {
     return funcs;
   } else {
     const fm2 = xaAirSroaFnMap(r1, new Map());
-    const st2 = [fm2, new Map(), new Map(), new Map(), 0n, 0n, null];
-    return xaAirIpaSpecHofLoop(r1, r1, st2, null, null);
+    const st2 = [fm2, nth(1n, st1), nth(2n, st1), nth(3n, st1), nth(4n, st1), nth(5n, st1), null];
+    return head(xaAirIpaSpecHofLoop(r1, r1, st2, null, null));
   }
 }
 
@@ -1410,10 +1463,10 @@ export function xaAirIpaRetCloneBlks(blocks: unknown, b: bigint, nb: bigint, rma
 }
 
 /** Clones `fn` into an unboxed multi-return function `new-name` returning `ftys`. */
-export function xaAirIpaRetClone(fn: unknown, newName: unknown, ftys: unknown, rmap: unknown): unknown {
+export function xaAirIpaRetClone(fn: unknown, newName: unknown, ftys: unknown, rmap: unknown, callerAttrs: unknown): unknown {
   const blocks = xaAirFnBlocks(fn);
   const nblks = xaAirIpaRetCloneBlks(blocks, 0n, al_len(blocks), rmap, null);
-  const nattrs = xaAirIpaCloneAttrsLoop(xaAirFnAttrs(fn), null, null);
+  const nattrs = xaAirIpaCloneAttrs(xaAirFnAttrs(fn), callerAttrs, xaAirIpaOriginName(fn));
   return xaAirOptRebuildFn(
     xaAirMkFn(
       newName,
@@ -1555,7 +1608,7 @@ export function xaAirIpaEmitRecon(shape: unknown, rDst: unknown, fvars: unknown,
 }
 
 /** Obtains or builds the unboxed multi-return clone of `helper` in state `st = (fm ret-info rcache tot next-id new-fns)`. */
-export function xaAirIpaGetRetSpec(hname: unknown, hfn: unknown, info: unknown, st: unknown): unknown {
+export function xaAirIpaGetRetSpec(hname: unknown, hfn: unknown, info: unknown, callerAttrs: unknown, st: unknown): unknown {
   const rcache = nth(2n, st);
   const hit = (rcache.get(hname) ?? null);
   if ((!(hit === null))) {
@@ -1566,7 +1619,7 @@ export function xaAirIpaGetRetSpec(hname: unknown, hfn: unknown, info: unknown, 
     const fr = xaAirIpaFreshName("ret", nth(4n, st), nth(0n, st));
     const snm = head(fr);
     const nid = tail(fr);
-    const sfn = xaAirIpaRetClone(hfn, snm, nth(1n, info), nth(2n, info));
+    const sfn = xaAirIpaRetClone(hfn, snm, nth(1n, info), nth(2n, info), callerAttrs);
     const st2 = [
       mapPut(nth(0n, st), snm, sfn),
       nth(1n, st),
@@ -1622,7 +1675,7 @@ export function xaAirIpaRetCallerInsts(insts: unknown, i: bigint, n: bigint, cal
       al_truthy(xaAirIpaVarEscapesP(cblocks, 0n, cnb, mapPut(new Map(), xaAirVDstName(head(dsts)), true))))) {
       return xaAirIpaRetCallerInsts(insts, al_wrap((i + 1n)), n, caller, callerCaps, cblocks, cnb, st, used, cnt, cons(ins, acc), chg);
     } else {
-      const sr = xaAirIpaGetRetSpec(hname, hfn, info, st);
+      const sr = xaAirIpaGetRetSpec(hname, hfn, info, xaAirFnAttrs(caller), st);
       if ((sr === null)) {
         return xaAirIpaRetCallerInsts(insts, al_wrap((i + 1n)), n, caller, callerCaps, cblocks, cnb, st, used, cnt, cons(ins, acc), chg);
       } else {
@@ -1762,7 +1815,8 @@ export function xaAirIpaStSrcB(): unknown {
 }
 
 /**
- * Runs the IPA self-test: checks HOF specialization, return-value SROA, gating, arity safety, and AIR verifier.
+ * Runs the IPA self-test: checks HOF specialization, return-value SROA, gating, arity safety, `ipa-owner`,
+ * mode-attr propagation (`no-loop-vec`, `acr-preempt`), `bmask` stripping, and AIR verifier.
  * Returns nil on success or a list of failing check names.
  */
 export function xaAirIpaSelftest(): unknown {
@@ -1777,6 +1831,11 @@ export function xaAirIpaSelftest(): unknown {
     const m = xaAirMkMod(xaAirModName(m0), xaAirModData(m0), f3, xaAirModAttrs(m0));
     const v0 = xaAirVerifyMod(m0);
     const v1 = xaAirVerifyMod(m);
+    const h1 = xaAirOptLicmStFindFn(m, "__ipa_hof_1");
+    const l0 = xaAirOptLicmStFindFn(m, "__ipa_lam_0");
+    const r0 = xaAirOptLicmStFindFn(m, "__ipa_ret_0");
+    const ma = xaAirIpaCloneAttrs(["entry"], ["loop-opt", "no-loop-vec", "acr-preempt"], "orig_fn");
+    const bm = xaAirIpaDropBmask([["bmask", 3n], ["pure", true]], null);
     return xaAirOptLicmStFails(
       [
         xaAirOptLicmStCheck(al_bool((!(head(v0) === null))), "ipa-fixture-verify"),
@@ -1830,6 +1889,51 @@ export function xaAirIpaSelftest(): unknown {
         xaAirOptLicmStCheck(
           al_bool((xaAirOptLicmStFindFn(m, "__ipa_ret_2") === null)),
           "ipa-ret-mixed-not-cloned"
+        ),
+        xaAirOptLicmStCheck(
+          (
+            al_bool((!(h1 === null))) &&
+            (
+              al_equal(xaAirVGetAttr(xaAirFnAttrs(h1), "ipa-owner"), cons(true, "hof_loop")) &&
+              (
+                al_bool((!(l0 === null))) &&
+                (
+                  al_equal(xaAirVGetAttr(xaAirFnAttrs(l0), "ipa-owner"), cons(true, "lam_cap")) &&
+                  (
+                    al_bool((!(r0 === null))) &&
+                    al_equal(xaAirVGetAttr(xaAirFnAttrs(r0), "ipa-owner"), cons(true, "mk_pt_loop"))
+                  )
+                )
+              )
+            )
+          ),
+          "ipa-owner-attrs"
+        ),
+        xaAirOptLicmStCheck(
+          (
+            al_truthy(xaAirOptLicmTagP(ma, "loop-opt"))
+              ? (
+                al_truthy(xaAirOptLicmTagP(ma, "no-loop-vec"))
+                  ? (
+                    al_truthy(xaAirOptLicmTagP(ma, "acr-preempt"))
+                      ? (
+                        al_bool((!(al_truthy(xaAirOptLicmTagP(ma, "entry"))))) &&
+                        al_equal(xaAirVGetAttr(ma, "ipa-owner"), cons(true, "orig_fn"))
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          ),
+          "ipa-clone-mode-attrs"
+        ),
+        xaAirOptLicmStCheck(
+          (
+            al_bool((xaAirVGetAttr(bm, "bmask") === null)) &&
+            al_bool((!(xaAirVGetAttr(bm, "pure") === null)))
+          ),
+          "ipa-drop-bmask"
         )
       ],
       null

@@ -5333,14 +5333,14 @@ func xaBeX64CompileJitFromCmod(cmod0 any, symalist any, jitvbase any) any {
 	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
 	lr := xaAirLLowerModCmodOpts(cmod0, topFn, []any{"jit", true, nil})
 	hmod := func() any { if alTruthy(xaAirErrP(lr)) { return func() any { panic(alTail(lr)) }() }; return alTail(lr) }()
-	hfuncs0 := xaAirModFuncs(hmod)
-	fnLblMap := xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0)
-	cmod0b := xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0)
 	dataMap := xaAirBuildDataMapLoop(xaAirModData(hmod), map[any]any{})
-	sb := (!(xaCmodSandboxP(cmod0b) == nil))
+	sb := (!(xaCmodSandboxP(cmod0) == nil))
 	lmod := func() any { if alTruthy(sb) { return xaAirOptVerifyHmod(true, hmod) }; return xaAirOptCompileHmod(nil, hmod) }()
+	lfuncs := xaAirModFuncs(lmod)
+	fnLblMap := xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0)
+	cmod0b := xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0)
 	target := xaAirRaTargetX64()
-	fSp := xaAirSplitTopFn(xaAirModFuncs(lmod), topFn, xaCmodXcmfuns(cmod0b), nil, nil)
+	fSp := xaAirSplitTopFn(lfuncs, topFn, xaCmodXcmfuns(cmod0b), nil, nil)
 	upr := xaBeX64JitCompileIrs(
 		alHead(fSp),
 		fnLblMap,
