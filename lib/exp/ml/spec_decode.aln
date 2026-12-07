@@ -7,7 +7,7 @@
   (import exp.ml.num :as num)
   (import exp.ml.philox :as philox)
   (import exp.ml.sampling :as samp)
-  (export ModelStepper make-modelstepper modelstepper-p
+  (export ModelStepperOf ModelStepper make-modelstepper modelstepper-p
           modelstepper-vocab-size modelstepper-state
           modelstepper-step-fn modelstepper-trunc-fn
           SpecDecodeResult make-specdecoderesult specdecoderesult-p
@@ -18,11 +18,36 @@
           spec-sample-residual spec-decode-generate)
 
   ;; Decoupled callback handle wrapping a draft or target model's KV state, forward step, and KV truncation.
-  (struct ModelStepper
+  (struct (ModelStepperOf !e)
     (vocab-size i64)
     (state any)
-    (step-fn any)
-    (trunc-fn any))
+    (step-fn (fn (any (list i64) (list i64)) (pair sym any) !e))
+    (trunc-fn (fn (any i64) (pair sym any) !e)))
+
+  (type ModelStepper (ModelStepperOf !pure))
+
+  ;; Construct an effect-polymorphic ModelStepper handle.
+  (def (make-modelstepper !e) ((vocab-size i64) (state any)
+                               (step-fn (fn (any (list i64) (list i64)) (pair sym any) !e))
+                               (trunc-fn (fn (any i64) (pair sym any) !e))) -> (ModelStepperOf !e) !e
+    (make-modelstepperof vocab-size state step-fn trunc-fn))
+
+  ;; Return t iff x is a ModelStepper handle.
+  (def modelstepper-p ((x any)) -> bool (modelstepperof-p x))
+
+  ;; Return the vocabulary size of a ModelStepper handle.
+  (def (modelstepper-vocab-size !e) ((m (ModelStepperOf !e))) -> i64 (modelstepperof-vocab-size m))
+
+  ;; Return the initial model state of a ModelStepper handle.
+  (def (modelstepper-state !e) ((m (ModelStepperOf !e))) -> any (modelstepperof-state m))
+
+  ;; Return the forward step callback of a ModelStepper handle.
+  (def (modelstepper-step-fn !e) ((m (ModelStepperOf !e))) -> (fn (any (list i64) (list i64)) (pair sym any) !e)
+    (modelstepperof-step-fn m))
+
+  ;; Return the KV truncation callback of a ModelStepper handle.
+  (def (modelstepper-trunc-fn !e) ((m (ModelStepperOf !e))) -> (fn (any i64) (pair sym any) !e)
+    (modelstepperof-trunc-fn m))
 
   ;; Result bundle returned by spec-decode-generate with emitted tokens, acceptance counters, and final model states.
   (struct SpecDecodeResult
@@ -147,9 +172,9 @@
       (t (check-logit-rows-len (cdr rows) vsize))))
 
   ;; Invoke a ModelStepper step callback and validate its ('ok . (next-state . logits-list)) shape.
-  (def- call-stepper-step ((m ModelStepper) (st any)
-                           (toks (list i64)) (pos-ids (list i64))) -> (pair sym any)
-    (let ((res (funcall (modelstepper-step-fn m) st toks pos-ids)))
+  (def- (call-stepper-step !e) ((m (ModelStepperOf !e)) (st any)
+                                (toks (list i64)) (pos-ids (list i64))) -> (pair sym any) !e
+    (let ((res (funcall (modelstepperof-step-fn m) st toks pos-ids)))
       (cond
         ((not (pairp res)) (cons 'err "spec-decode: step-fn returned non-pair"))
         ((not (eq (car res) 'ok)) res)
@@ -161,13 +186,13 @@
               (cons 'err "spec-decode: step-fn logits must be a list"))
              ((not (fx= (len logits-list) (len toks)))
               (cons 'err "spec-decode: step-fn logits count mismatch"))
-             ((not (check-logit-rows-len logits-list (modelstepper-vocab-size m)))
+             ((not (check-logit-rows-len logits-list (modelstepperof-vocab-size m)))
               (cons 'err "spec-decode: step-fn logit row vocab_size mismatch"))
              (t res)))))))
 
   ;; Invoke a ModelStepper truncation callback to roll back KV length to new-kv-len.
-  (def- call-stepper-trunc ((m ModelStepper) (st any) (new-kv-len i64)) -> (pair sym any)
-    (let ((res (funcall (modelstepper-trunc-fn m) st new-kv-len)))
+  (def- (call-stepper-trunc !e) ((m (ModelStepperOf !e)) (st any) (new-kv-len i64)) -> (pair sym any) !e
+    (let ((res (funcall (modelstepperof-trunc-fn m) st new-kv-len)))
       (cond
         ((not (pairp res)) (cons 'err "spec-decode: trunc-fn returned non-pair"))
         ((not (eq (car res) 'ok)) res)
@@ -192,13 +217,13 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Proposes up to d-max tokens and reports whether full acceptance would end generation.
-  (def- draft-propose-loop ((draft ModelStepper) (d-st any) (cfg samp/SamplingConfig)
-                            (rng (pair i64 i64)) (kv-n i64) (j i64) (d-max i64)
-                            (emitted-count i64) (max-new i64)
-                            (x-prev i64) (t-seen (map i64 i64))
-                            (t-gram (? samp/GrammarState)) (t-text str)
-                            (toks-rev (list i64)) (probs-rev (list (list f64))))
-    -> (pair sym any)
+  (def- (draft-propose-loop !e) ((draft (ModelStepperOf !e)) (d-st any) (cfg samp/SamplingConfig)
+                                 (rng (pair i64 i64)) (kv-n i64) (j i64) (d-max i64)
+                                 (emitted-count i64) (max-new i64)
+                                 (x-prev i64) (t-seen (map i64 i64))
+                                 (t-gram (? samp/GrammarState)) (t-text str)
+                                 (toks-rev (list i64)) (probs-rev (list (list f64))))
+    -> (pair sym any) !e
     (if (fx>= j d-max)
       (cons 'ok (vec d-st (reverse toks-rev) (reverse probs-rev) nil))
       (let ((sr (call-stepper-step draft d-st (list x-prev) (list (fx+ kv-n j)))))
@@ -246,8 +271,8 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Truncate both draft and target KV caches to new-kv-len, returning ('ok . (pair d-st t-st)).
-  (def- trunc-both ((draft ModelStepper) (d-st any)
-                    (target ModelStepper) (t-st any) (new-kv-len i64)) -> (pair sym any)
+  (def- (trunc-both !e) ((draft (ModelStepperOf !e)) (d-st any)
+                         (target (ModelStepperOf !e)) (t-st any) (new-kv-len i64)) -> (pair sym any) !e
     (let ((dr (call-stepper-trunc draft d-st new-kv-len)))
       (if (not (eq (car dr) 'ok))
         dr
@@ -257,14 +282,14 @@
             (cons 'ok (cons (cdr dr) (cdr tr))))))))
 
   ;; Verify drafted tokens x_1..x_d against target logits L_1..L_d, handling mid-draft stop, reject, and all-accept.
-  (def- verify-draft-loop ((draft ModelStepper) (d-st any)
-                           (target ModelStepper) (t-st any)
-                           (cfg samp/SamplingConfig) (rng (pair i64 i64)) (round i64) (kv-n i64)
-                           (i i64) (d-toks (list i64)) (d-probs (list (list f64)))
-                           (t-logits (list (list f64)))
-                           (emitted-rev (list i64)) (emitted-count i64) (max-new i64)
-                           (accepted-count i64) (drafted-count i64)
-                           (seen (map i64 i64)) (gram (? samp/GrammarState)) (gen-text str)) -> (pair sym any)
+  (def- (verify-draft-loop !e) ((draft (ModelStepperOf !e)) (d-st any)
+                                (target (ModelStepperOf !e)) (t-st any)
+                                (cfg samp/SamplingConfig) (rng (pair i64 i64)) (round i64) (kv-n i64)
+                                (i i64) (d-toks (list i64)) (d-probs (list (list f64)))
+                                (t-logits (list (list f64)))
+                                (emitted-rev (list i64)) (emitted-count i64) (max-new i64)
+                                (accepted-count i64) (drafted-count i64)
+                                (seen (map i64 i64)) (gram (? samp/GrammarState)) (gen-text str)) -> (pair sym any) !e
     (if (null d-toks)
       ;; All d drafted tokens accepted without terminating; proceed to Step 4 bonus token using L_{d+1}.
       (let* ((l-bonus (car t-logits))
@@ -413,14 +438,14 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Execute speculative decoding rounds under the pending-token KV invariant until stop or max-new.
-  (def- spec-round-loop ((draft ModelStepper) (d-st any)
-                        (target ModelStepper) (t-st any)
-                        (cfg samp/SamplingConfig) (k-draft i64) (max-new i64)
-                        (round i64) (kv-n i64) (cur-tok i64)
-                        (emitted-rev (list i64)) (emitted-count i64)
-                        (accepted-count i64) (drafted-count i64)
-                        (seen (map i64 i64)) (gram (? samp/GrammarState)) (gen-text str))
-    -> (pair sym any)
+  (def- (spec-round-loop !e) ((draft (ModelStepperOf !e)) (d-st any)
+                              (target (ModelStepperOf !e)) (t-st any)
+                              (cfg samp/SamplingConfig) (k-draft i64) (max-new i64)
+                              (round i64) (kv-n i64) (cur-tok i64)
+                              (emitted-rev (list i64)) (emitted-count i64)
+                              (accepted-count i64) (drafted-count i64)
+                              (seen (map i64 i64)) (gram (? samp/GrammarState)) (gen-text str))
+    -> (pair sym any) !e
     (if (fx>= emitted-count max-new)
       (cons 'ok (make-specdecoderesult (reverse emitted-rev)
                                        accepted-count drafted-count round
@@ -479,12 +504,12 @@
         (and (fx>= id 0) (fx< id vocab-size) (prompt-in-vocab-p (cdr ids) vocab-size)))))
 
   ;; Run lossless speculative decoding over decoupled draft/target steppers maintaining exact KV parity.
-  (def spec-decode-generate ((draft ModelStepper) (target ModelStepper)
-                             (prompt-ids (list i64)) (cfg samp/SamplingConfig)
-                             (gram (? samp/GrammarState)) (k-draft i64)
-                             (max-new i64)) -> (pair sym any)
-    (let ((dv (modelstepper-vocab-size draft))
-          (tv (modelstepper-vocab-size target)))
+  (def (spec-decode-generate !e) ((draft (ModelStepperOf !e)) (target (ModelStepperOf !e))
+                                  (prompt-ids (list i64)) (cfg samp/SamplingConfig)
+                                  (gram (? samp/GrammarState)) (k-draft i64)
+                                  (max-new i64)) -> (pair sym any) !e
+    (let ((dv (modelstepperof-vocab-size draft))
+          (tv (modelstepperof-vocab-size target)))
       (cond
         ((or (fx< dv 1) (fx< tv 1))
          (cons 'err "spec-decode: vocab_size must be >= 1"))
@@ -511,8 +536,8 @@
            (if (not (eq (car vc) 'ok))
              vc
              ;; Zero budget still maintains the prompt-minus-pending-token cache invariant.
-             (let* ((d-st0 (modelstepper-state draft))
-                    (t-st0 (modelstepper-state target))
+             (let* ((d-st0 (modelstepperof-state draft))
+                    (t-st0 (modelstepperof-state target))
                     (sp (split-prompt-last prompt-ids nil))
                     (prefix (car sp))
                     (last-tok (cdr sp))

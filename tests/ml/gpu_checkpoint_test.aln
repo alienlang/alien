@@ -133,7 +133,7 @@
     (nn-weights (cdr keys) weights (put acc (cat "." (car keys)) (get weights (car keys))))))
 
 ;; Applies a single pure Transformer block, accepting the checkpoint parameter PyTree.
-(def- block-fn ((heads i64)) -> (fn (any ten/Tensor) ten/Tensor)
+(def- block-fn ((heads i64)) -> (fn (any ten/Tensor) ten/Tensor !pure)
   (lambda ((weights any) (x ten/Tensor)) -> ten/Tensor
     (nn/transformer-block-fwd (nn-weights (block-keys) weights (map)) "" heads 10000.0 1.0e-5 x)))
 
