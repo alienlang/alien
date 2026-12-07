@@ -1827,7 +1827,25 @@
     (xrt-mk-job 'temp-cmd "p13-slp-divsqrt" ""
       (vec repo need-cd "p13sds" (xrt-aln-script repo "tests/compiler/p13_slp_divsqrt_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p13-simd-lane-emul" ""
-      (vec repo need-cd "p13sle" (xrt-aln-script repo "tests/compiler/p13_simd_lane_emul_test.aln" nil) env-s))))
+      (vec repo need-cd "p13sle" (xrt-aln-script repo "tests/compiler/p13_simd_lane_emul_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "mt6-licm-remat" ""
+      (vec repo need-cd "mt6lr" (xrt-aln-script repo "tests/compiler/mt6_licm_remat_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p8-struct-inline" ""
+      (vec repo need-cd "p8si" (xrt-aln-script repo "tests/compiler/p8_struct_inline_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p9-sroa-inline" ""
+      (vec repo need-cd "p9si" (xrt-aln-script repo "tests/compiler/p9_sroa_inline_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "r16-fbip-if-join-airl" ""
+      (vec repo need-cd "r16fbip" (xrt-aln-script repo "tests/compiler/r16_fbip_if_join_airl_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "t14-vecn-bce-airl" ""
+      (vec repo need-cd "t14bce" (xrt-aln-script repo "tests/compiler/t14_vecn_bce_airl_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "t18c-fbip-join-airl" ""
+      (vec repo need-cd "t18cfb" (xrt-aln-script repo "tests/compiler/t18c_fbip_join_airl_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "t21c-bce-airl" ""
+      (vec repo need-cd "t21cbce" (xrt-aln-script repo "tests/compiler/t21c_bce_airl_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p8-loop-opt" ""
+      (vec repo need-cd "p8lo" (xrt-aln-script repo "tests/compiler/p8_loop_opt_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p9-loop-v2" ""
+      (vec repo need-cd "p9lv2" (xrt-aln-script repo "tests/compiler/p9_loop_v2_test.aln" nil) env-s))))
 
 ;; Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
 (def- xrt-wave1-tool-jobs (cfg repo need-cd wd aug-path script-path env-s irv-log fmt-files)
