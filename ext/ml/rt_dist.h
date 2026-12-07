@@ -238,6 +238,12 @@ static bool rt_dist_fault_parse(const char *spec, int *kind, int *rank) {
     return false;
 }
 
+static inline void dist_begin_collective(void) {}
+static inline bool dist_end_collective(RtState *st, bool ok, int pg_id, int64_t next) {
+    (void)st; (void)pg_id; (void)next;
+    return ok;
+}
+
 static bool rt_dist_fault_take(int kind, int rank) {
     if (!g_dist_fault.env_parsed) {
         g_dist_fault.env_parsed = true;

@@ -405,7 +405,7 @@
   (let* ((args (cdr (sys-argv)))
          (require-gpu (or (has-str args "--require-gpu") (equal (sh/getenv "ALIEN_ML_REQUIRE_GPU") "1")))
          (ckpt-dir (flag-val args "--ckpt-dir"))
-         (rtbin (let ((ev (sh/getenv "ALIEN_ML_RT"))) (if (or (null ev) (fx= (len ev) 0)) "build/alien-ml-rt" ev)))
+         (rtbin (let ((ev (sh/getenv "ALIEN_ML_RT"))) (if (or (null ev) (fx= (len ev) 0)) (let ((xb (rt/rt-build-daemon "." nil))) (if (eq (car xb) (quote ok)) (cdr xb) "")) ev)))
          (dir (cat "/tmp/m11_qwen3_moe_" (str (fxand (sys-time-ns) 1073741823))))
          (_d (sh/exec-in-dir "/" nil (list "/bin/mkdir" "-p" dir) "")))
     (test-config-parse!)
