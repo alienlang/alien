@@ -2734,6 +2734,8 @@ xrt_tool_shard_files(RepoRoot) ->
 % local
 xrt_fmt_check_bench_files() ->
     [
+        "bench/pcloud/alien_arm.aln",
+        "bench/pcloud/run.aln",
         "bench/pgm/alien_arm.aln",
         "bench/pgm/run.aln",
         "bench/ssm/alien_arm.aln",
@@ -2893,6 +2895,9 @@ xrt_fmt_check_bench_files() ->
 % local
 xrt_fmt_check_test_files() ->
     [
+        "tests/exp_pcloud_icp_test.aln",
+        "tests/exp_pcloud_icp_edge_test.aln",
+        "tests/exp_pcloud_scaling_test.aln",
         "tests/exp_pgm_hmm_crf_test.aln",
         "tests/exp_pgm_hmm_crf_edge_test.aln",
         "tests/exp_ssm_kalman_test.aln",
@@ -4116,6 +4121,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-delaunay-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["delaunay"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-pcloud-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["pcloud"]),
             EnvS,
             Wd,
             nil
