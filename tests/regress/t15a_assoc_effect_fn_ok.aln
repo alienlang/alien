@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,notc
+;; regress: modes=o1,o2,gc64k,eval,notc
 ;; Wave-T15: a projection bound to a concrete effectful function type (!io) keeps its effect through the
 ;; projection, so the closure the generic returns charges its caller with !io.
 (trait (Runner c) (:type Act) (act-of ((x c)) -> Act (!io !dyn)))

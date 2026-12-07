@@ -1277,14 +1277,19 @@ def xa_xao_iface_core(forms0, ifm, pins, partial, xme_p):
     gpub_set = tail(gpub)
     gpub_keys = (None if (privmap is None) else xa_avl_keys_stk([gpub_set], None))
     udefs0 = xa_xif_pick(mforms, ["def", "defun"], None)
-    impl_defs0 = xa_xif_pick(xa_trmp_iface_add_inherited(mforms, xa_trm_lower_impls(mforms, None)), ["def", "defun"], None)
+    impl_defs0 = xa_xif_pick(xa_trxu_iface_inh(
+        mforms,
+        ifm,
+        xa_trmp_iface_add_inherited(mforms, xa_trm_lower_impls(mforms, None))
+    ), ["def", "defun"], None)
     impl_defs = (
         impl_defs0
         if (privmap is None)
         else head(xa_mod_filter_pub_defs(impl_defs0, privmap, None, None))
     )
     udefs = (udefs0 if (impl_defs is None) else xa_append_fast(udefs0, impl_defs))
-    tgen = xa_tgx_iface_records(forms0b, ifm, pins, privmap, partial)
+    tgen0 = xa_tgx_iface_records(forms0b, ifm, pins, privmap, partial)
+    tgen = xa_trxu_pub_recs(tgen0, privmap, xa_xif_udefs_sig_types(udefs, None), None)
     sig_types = (
         None
         if (privmap is None)
@@ -1298,7 +1303,12 @@ def xa_xao_iface_core(forms0, ifm, pins, partial, xme_p):
         sig_types,
         None
     )
-    trmetas = xa_xif_pub_trait_metas(xa_tr_metas(mforms), privmap, sig_types, None)
+    trmetas = xa_xif_pub_trait_metas(
+        xa_trxu_metas_inh(xa_tr_metas(mforms), mforms, ifm, None),
+        privmap,
+        sig_types,
+        None
+    )
     metas0 = xa_append_fast(mod_metas, xa_append_fast(pub_metas, xa_append_fast(trmetas, tgen)))
     feat = (
         [[sym("__xa_xif_feat"), "t15"]]

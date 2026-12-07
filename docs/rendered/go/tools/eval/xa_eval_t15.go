@@ -1336,17 +1336,10 @@ func xaeT15ParseAssocs(aes any, tname string, tps any, tpset any, smap any, seen
 			bnds := xaeT15ParseAssocBounds(alTail(alTail(a)), anm, tname, smap, nil)
 			if (alTruthy(xaeSymBangP(alHead(alTail(a)))) ||
 				alTruthy(xaeT15KwSymP(base)) ||
-				(!alTruthy(xaeQualNameOkP(anm))) ||
-				alTruthy(xaeUserTypeNameClashP(alSym(base))) ||
-				alHas(tpset, anm)) {
+				(!alTruthy(xaeQualNameOkP(anm)))) {
 				return xaeRaise(alCat("Trait error: invalid associated type name ", anm, " in trait ", tname))
-			} else if (alHas(seen, anm) ||
-				(!(xaeTraitOfMethod(anm, smap) == nil)) ||
-				(!(alGet(smap, alSym(alCat("__trait_at:", anm))) == nil)) ||
-				(!(alGet(smap, alSym(alCat("__stype:", anm))) == nil)) ||
-				(!(alGet(smap, alSym(alCat("__dtype:", anm))) == nil)) ||
-				(!(xaeLookupAlias(anm, smap) == nil))) {
-				return xaeRaise(alCat("Trait error: associated type ", anm, " of trait ", tname, " collides with an existing name"))
+			} else if (!(alTruthy(xaeT15rAssocClash(anm, tname, tpset, smap, seen)))) {
+				return nil
 			} else {
 				return xaeT15ParseAssocs(
 					alTail(aes),
@@ -1785,7 +1778,7 @@ func xaeT15ParseImplAssocs(bs any, trec any, tname string, key string, tpset any
 				return xaeRaise(alCat("Impl error: trait ", tname, " has no associated type ", anm))
 			} else if alHas(acc, anm) {
 				return xaeRaise(alCat("Impl error: duplicate binding for associated type ", anm, " in impl ", tname))
-			} else if alTruthy(xaeT15HasUniqBangP(ty)) {
+			} else if (alTruthy(xaeT15rChkBinding(ty, ty, smap)) && alTruthy(xaeT15HasUniqBangP(ty))) {
 				return xaeRaise(alCat("Type error: associated type ", anm, " cannot be bound to a unique type"))
 			} else {
 				xaeValidateTypeExpr(ty, smap, tpset, map[any]any{}, nil, nil)
@@ -1970,7 +1963,8 @@ func xaeT15PatTupleOverlapP(ts1 any, ts2 any) bool {
 	}
 }
 
-// Checks that a new impl's pattern tuple does not overlap any previously registered impl of `tname`.
+// Checks that a new impl's pattern tuple does not overlap any previously registered impl of `tname` (`key` is the
+// new impl's target display, used only in the diagnostic).
 // local
 func xaeT15ChkOverlap(pats any, key string, tname string, smap any) bool {
 	return xaeT15ChkOverlapLoop(
@@ -1989,7 +1983,7 @@ func xaeT15ChkOverlapLoop(entries any, pats any, key string, tname string) bool 
 	} else {
 		e := alHead(entries)
 		if alTruthy(xaeT15PatTupleOverlapP(pats, alAt(e, 1))) {
-			return xaeRaise(alCat("Impl error: overlapping impls of trait ", tname, " for ", alAt(e, 0), " and ", key))
+			return xaeRaise(alCat("Impl error: overlapping impls of trait ", tname, " for ", xaeT15rTgtDisp(alAt(e, 4)), " and ", key))
 		} else {
 			return xaeT15ChkOverlapLoop(alTail(entries), pats, key, tname)
 		}
@@ -2122,7 +2116,7 @@ func xaeT15InstallImplDefs(dfs any, trec any, tname string, key string, btp any,
 				pinfo := xaeParseParamsWithReqs(paramsRaw, "impl", smap, btp, map[any]any{})
 				params := alAt(pinfo, 0)
 				preqs := append(alAt(pinfo, 1), alAt(cinfo, 0))
-				clo := xaeMakeCloTr(
+				clo := xaeMakeCloTrc(
 					params,
 					body,
 					nil,
@@ -2134,6 +2128,13 @@ func xaeT15InstallImplDefs(dfs any, trec any, tname string, key string, btp any,
 					xaeOptPts(xaeParamsPtypes(paramsRaw, btp, smap)),
 					func() any { if alTruthy(hasRet) { return xaeRetMarker(rawret, btp, smap) }; return nil }(),
 					alAt(pinfo, 2),
+					xaeCapsOfDef(
+						after1,
+						map[any]any{},
+						nil,
+						alOr(hasRet, func() any { return xaeCapsTypedParamsP(paramsRaw) }),
+						paramsRaw,
+					),
 				)
 				ng := xaeEnvDefineGlobal(xaeImplFnSym(tname, key, mnm), clo, genv)
 				return xaeT15InstallImplDefs(
@@ -2167,7 +2168,7 @@ func xaeT15FillDefaults(ms any, tname string, key string, submap any, btp any, g
 			retRaw := xaeT15SubstMany(alAt(rec, 2), submap)
 			smap := xaeGenvStructs(genv)
 			pinfo := xaeParseParamsWithReqs(paramsRaw, "impl", smap, btp, map[any]any{})
-			clo := xaeMakeCloTr(
+			clo := xaeMakeCloTrc(
 				alAt(pinfo, 0),
 				alAt(dvec, 1),
 				nil,
@@ -2179,6 +2180,11 @@ func xaeT15FillDefaults(ms any, tname string, key string, submap any, btp any, g
 				xaeOptPts(xaeParamsPtypes(paramsRaw, btp, smap)),
 				xaeRetMarker(retRaw, btp, smap),
 				alAt(pinfo, 2),
+				xaeCapsSpecMask(
+					func() any { if pairp(alAt(dvec, 0)) { return alHead(alAt(dvec, 0)) }; return nil }(),
+					map[any]any{},
+					true,
+				),
 			)
 			ng := xaeEnvDefineGlobal(xaeImplFnSym(tname, key, mnm), clo, genv)
 			return xaeT15FillDefaults(alTail(ms), tname, key, submap, btp, ng, alPut(tbl, alSym(mnm), true))
@@ -2225,10 +2231,11 @@ func xaeT15EvalImplConc(targets any, items any, trec any, tname string, smap any
 	tys := xaeT15ChkConcTargets(targets, tname, smap, nil)
 	key := xaeT15TupleKey(tys)
 	pats := xaeT15ConcPats(tys, nil)
-	_ov := xaeT15ChkOverlap(pats, key, tname, smap)
+	_ov := xaeT15ChkOverlap(pats, xaeT15rTgtDisp(targets), tname, smap)
 	abs, dfs := xaeT15SplitImplItems(items, nil, nil)
 	abinds := xaeT15ParseImplAssocs(abs, trec, tname, key, map[any]any{}, smap, map[any]any{})
 	submap := xaeT15BuildSubmap(xaeT15TrecTps(trec), targets, abinds, map[any]any{})
+	_sg := xaeT15rChkMpSigs(dfs, trec, tname, xaeT15rTgtDisp(targets), submap, map[any]any{}, smap)
 	tbl1, g1 := xaeT15InstallImplDefs(dfs, trec, tname, key, map[any]any{}, abinds, genv, map[any]any{})
 	tbl2, g2 := xaeT15FillDefaults(alAt(trec, 2), tname, key, submap, map[any]any{}, g1, tbl1)
 	_cm := xaeImplChkComplete(alAt(trec, 2), tbl2, tname, key)
@@ -2262,11 +2269,12 @@ func xaeT15EvalImplPar(tpdecls any, targets any, items any, trec any, tname stri
 		tpset := xaeTparamSet(tps, map[any]any{})
 		pats, _ := xaeT15ParsePatTuple(targets, tpset, tname, smap, map[any]any{}, nil, nil)
 		key := xaeT15PatKey(pats, nil)
-		_ov := xaeT15ChkOverlap(pats, key, tname, smap)
+		_ov := xaeT15ChkOverlap(pats, xaeT15rTgtDisp(targets), tname, smap)
 		_cv := xaeImplParChkCons(cns, tname, key, smap)
 		abs, dfs := xaeT15SplitImplItems(items, nil, nil)
-		abinds := xaeT15ParseImplAssocs(abs, trec, tname, key, tpset, smap, map[any]any{})
+		abinds := xaeT15ParseImplAssocs(abs, trec, tname, xaeT15rTgtDisp(targets), tpset, smap, map[any]any{})
 		submap := xaeT15BuildSubmap(xaeT15TrecTps(trec), targets, abinds, map[any]any{})
+		_sg := xaeT15rChkMpSigs(dfs, trec, tname, xaeT15rTgtDisp(targets), submap, tpset, smap)
 		tbl1, g1 := xaeT15InstallImplDefs(dfs, trec, tname, key, tpset, abinds, genv, map[any]any{})
 		tbl2, g2 := xaeT15FillDefaults(alAt(trec, 2), tname, key, submap, tpset, g1, tbl1)
 		_cm := xaeImplChkComplete(alAt(trec, 2), tbl2, tname, key)
@@ -2574,7 +2582,7 @@ func xaeT15CollectLoop(forms any, smap any, traits any, impls any, methods any, 
 				fsigs,
 			)
 		} else if (alEqual(h, "impl") && pairp(alTail(f))) {
-			ni := xaeT15ScanImplRec(alTail(f), smap, impls)
+			ni := xaeT15ScanImplRec(xaeT15rChkRecTargets(alTail(f), smap), smap, impls)
 			return xaeT15CollectLoop(alTail(forms), smap, traits, ni, methods, fsigs)
 		} else if ((alEqual(h, "struct") || alEqual(h, "defstruct")) &&
 			pairp(alTail(f)) &&
@@ -2585,12 +2593,16 @@ func xaeT15CollectLoop(forms any, smap any, traits any, impls any, methods any, 
 			mk := alCat(alHead(mp), "make-", alTail(mp))
 			return xaeT15CollectLoop(
 				alTail(forms),
-				alPut(smap, alSym(alCat("__t15_ctor:", mk)), alSym(sn)),
+				xaeT15rRegStruct(f, alPut(smap, alSym(alCat("__t15_ctor:", mk)), alSym(sn))),
 				traits,
 				impls,
 				methods,
 				fsigs,
 			)
+		} else if ((alEqual(h, "struct") || alEqual(h, "defstruct")) &&
+			pairp(alTail(f)) &&
+			pairp(alHead(alTail(f)))) {
+			return xaeT15CollectLoop(alTail(forms), xaeT15rRegStruct(f, smap), traits, impls, methods, fsigs)
 		} else if (alEqual(h, "data") &&
 			pairp(alTail(f)) &&
 			symbolp(alHead(alTail(f))) &&
@@ -2837,7 +2849,10 @@ func xaeT15RecAuditTop(f any, ctx any) bool {
 		} else if alEqual(h, "impl") {
 			isp := xaeT15ImplParFormP(alTail(f))
 			items := func() any { if alTruthy(isp) { return alTail(alTail(alTail(f))) }; return alTail(alTail(f)) }()
-			return xaeT15RecAuditImplItems(items, ctx)
+			return xaeT15RecAuditImplItems(
+				items,
+				xaeT15rCtxIvs(ctx, func() any { if alTruthy(isp) { return alHead(alTail(f)) }; return nil }()),
+			)
 		} else if alTruthy(xaeImplDefHeadP(alHead(f))) {
 			return xaeT15RecAuditDef(f, ctx)
 		} else {
@@ -3004,8 +3019,8 @@ func xaeT15ChkFlow(act any, exp any, ctxKind AlSym) bool {
 		} else if (vecp(act) && alEq(alAt(act, 0), alSym("map"))) {
 			return xaeRaise("Type error: (map ...) does not prove the keys of (record ...)")
 		} else if (alEq(act, alSym("any")) || alEq(act, alSym("bare-map"))) {
-			if (alEq(ctxKind, alSym("let")) || alEq(ctxKind, alSym("setq"))) {
-				return xaeRaise("Type error: cannot cast an untyped value into (record ...) at a let binder; pass it through a typed function parameter")
+			if (alEq(ctxKind, alSym("let")) || alEq(ctxKind, alSym("setq")) || alEq(ctxKind, alSym("bind"))) {
+				return xaeRaise(alCat("Type error: cannot cast an untyped value into (record ...) at a ", xaeT15rBinderWord(ctxKind), "; pass it through a typed function parameter"))
 			} else if (!(alAt(exp, 3) == nil)) {
 				return xaeRaise("Type error: cannot cast an untyped value into a record with a named row variable")
 			} else if alTruthy(xaeT15TyHasEffClaimP(exp)) {
@@ -3030,23 +3045,28 @@ func xaeT15ChkFlow(act any, exp any, ctxKind AlSym) bool {
 	}
 }
 
-// Checks record subtyping `act <: exp` per Section 4.3 (closed/open, required/optional, field covariance).
+// Checks record subtyping `act <: exp` per Section 4.3 (closed/open, required/optional, field covariance), raising
+// the first failure in the compiler's order (`xa-gtrec-why-rr`): optional-for-required, missing or open-ambiguous keys,
+// extra keys of a closed expectation, an open actual into a closed expectation, then field types.
 // local
 func xaeT15ChkRecSub(act any, exp any) bool {
 	aCl := alAt(act, 1)
 	aFm := alAt(act, 2)
 	eCl := alAt(exp, 1)
 	eFm := alAt(exp, 2)
-	if ((!alTruthy(aCl)) && alTruthy(eCl)) {
-		return xaeRaise("Type error: closed record does not accept an open record")
+	xaeT15rChkOptreq(mapKeys(eFm), aFm, eFm)
+	xaeT15rChkMissing(mapKeys(eFm), aCl, aFm, eFm)
+	if alTruthy(eCl) {
+		xaeT15ChkRecNoExtra(mapKeys(aFm), eFm)
 	} else {
-		xaeT15ChkRecExpKeys(mapKeys(eFm), aCl, aFm, eFm)
-		if alTruthy(eCl) {
-			return xaeT15ChkRecNoExtra(mapKeys(aFm), eFm)
-		} else {
-			return true
-		}
+		_ = true
 	}
+	if (alTruthy(eCl) && (!alTruthy(aCl))) {
+		xaeRaise("Type error: open record does not fit a closed record")
+	} else {
+		_ = true
+	}
+	return xaeT15ChkRecExpKeys(mapKeys(eFm), aCl, aFm, eFm)
 }
 
 // Checks every expected key against actual record `a-fm` (requiredness, optional absent-on-open, field types).
@@ -3162,7 +3182,7 @@ func xaeT15InferMapLitLoop(args any, env any, wfmap any, ctx any, acc any) any {
 func xaeT15RecAuditDef(f any, ctx any) bool {
 	smap := alAt(ctx, 0)
 	hinfo := xaeParseFnHdr(alHead(alTail(f)))
-	tpset := alAt(hinfo, 2)
+	tpset := xaeT15rDefTpset(alAt(hinfo, 2), ctx)
 	ps := nth(2, f)
 	env0 := xaeT15BindRecParams(ps, smap, tpset, map[any]any{})
 	after := alTail(alTail(alTail(f)))
@@ -3177,7 +3197,7 @@ func xaeT15RecAuditDef(f any, ctx any) bool {
 		if (alTruthy(xaeT15RecTyP(want)) && alTruthy(xaeT15RecTyP(bty))) {
 			xaeT15ChkFlow(bty, want, alSym("boundary"))
 		} else {
-			_ = true
+			xaeT15rChkRigidRet(want, body, env0, tpset, ctx)
 		}
 	}
 	return true
@@ -3392,6 +3412,8 @@ func xaeT15RecExprTy(e any, env any, want any, ctx any) any {
 			alTruthy(xaeT15RecTyP(alAt(want, 2))) &&
 			alTruthy(xaeT15BuiltinHeadP(h, env, ctx))) {
 			return xaeT15RecContLit(args, env, want, ctx)
+		} else if alTruthy(xaeT15rStaticHookP(h, env, ctx)) {
+			return xaeT15rStaticHook(h, args, env, ctx)
 		} else {
 			return xaeT15RecAuditCall(h, args, env, ctx)
 		}
@@ -3461,7 +3483,7 @@ func xaeT15RecBindVars(vs any, ptys any, env any, ctx any) any {
 		if (pairp(v) && symbolp(alHead(v)) && pairp(alTail(v))) {
 			vn := stringDowncase(alStr(alHead(v)))
 			want := xaeT15StaticTy(alHead(alTail(v)), alAt(ctx, 0), map[any]any{})
-			xaeT15ChkFlow(pty, want, alSym("let"))
+			xaeT15ChkFlow(pty, want, alSym("bind"))
 			return xaeT15RecBindVars(
 				alTail(vs),
 				restPtys,

@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,notc
+;; regress: modes=o1,o2,gc64k,eval,notc
 ;; Wave-T15 Feature B: the Section 4.1 demo. A checked literal satisfies the declared record, a rigid `put`
 ;; keeps the record type, and a row-polymorphic updater returns the caller's exact record.
 (type Port (i64 p (and (>= p 1) (<= p 65535))))

@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,notc
+;; regress: modes=o1,o2,gc64k,eval,notc
 ;; Wave-T15: the Section 3.1 Seq trait with an associated type; Elem resolves to i64 for both receivers.
 (trait (Seq c)
   (:type Elem)

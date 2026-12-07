@@ -1468,9 +1468,12 @@ xa_tr_rw_bmethod(Hn, Args, Tps, Ctx, St, Tlow, Tdisp, Tp, Mrec, Dty, Rty) ->
         true -> nil;
         false -> xa_avl_get(("p:" ++ (Tlow ++ ("|" ++ Head))), Ctx)
     end,
-    _Im = case (Pr =:= nil orelse Pr =:= []) of
-        true -> error(("Type error: type " ++ (xa_tr_ty_disp_of(Dty, Ctx) ++ (" does not implement trait " ++ Tdisp))));
-        false -> true
+    _Im = case al_truthy(Pr) of
+        true -> true;
+        false -> case (al_truthy(Head) andalso al_truthy(xa_trxu_pimpl_refusal(Tlow, xa_tr_zenc(Head), Ctx))) of
+            true -> xa_trxu_refused(Tdisp, xa_tr_ty_show(Dty), xa_trxu_pimpl_refusal(Tlow, xa_tr_zenc(Head), Ctx));
+            false -> error(("Type error: type " ++ (xa_tr_ty_disp_of(Dty, Ctx) ++ (" does not implement trait " ++ Tdisp))))
+        end
     end,
     Rec = al_cdr(Pr),
     Targs = al_nth(1, Rec),
@@ -2695,7 +2698,8 @@ xa_tr_pass_b(Forms, Ctx0) ->
 %% Pass B over `forms` with Wave-T14 templates imported from sibling units (`extra`): their signatures join the
 %% table, so calls in `forms` instantiate them, but they are neither rewritten nor given a check copy here (the
 %% defining unit checked them), and only the instances reached from this unit's code are emitted.
-xa_tr_pass_b_x(Forms, Extra, Ctx0) ->
+xa_tr_pass_b_x(Forms00, Extra, Ctx0) ->
+    Forms = xa_trxu_strip_tdefs(Forms00),
     Ctx = xa_tr_collect_sigs(
         case (Extra =:= nil orelse Extra =:= []) of
             true -> Forms;
@@ -2938,7 +2942,7 @@ xa_expand_macros_seeded_x(Forms0, Ifm, Tgen, Privmap, PlanP) ->
             Res0 = al_car(Pre),
             Pa = al_cdr(Pre),
             Lk = case (al_truthy(PlanP) andalso al_truthy(Pa)) of
-                true -> al_cdr(xa_tgx_plan(Res0, Privmap));
+                true -> al_cdr(xa_tgx_plan(Res0, Privmap, al_cdr(Pa)));
                 false -> nil
             end,
             Imp = case (Pa =:= nil orelse Pa =:= []) of
@@ -2948,7 +2952,7 @@ xa_expand_macros_seeded_x(Forms0, Ifm, Tgen, Privmap, PlanP) ->
             al_cons(xa_mod_enforce_privs_opts(
     case (Pa =:= nil orelse Pa =:= []) of
         true -> Res0;
-        false -> xa_tr_pass_b_x(Res0, Imp, al_cdr(Pa))
+        false -> xa_tr_pass_b_x(Res0, Imp, xa_trxu_seed_b(Tgen, al_cdr(Pa)))
     end,
     nil
 ), Lk)

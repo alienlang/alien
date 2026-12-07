@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 205 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 208 fns, 0 structs | 6 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -277,18 +277,39 @@ fn xae_genv_mark_hot_if(sym_2: Symbol, genv: Vec<Val>) -> Vec<Val> {
     }
 }
 
-/// Builds an interpreted closure carrying contracts, type guards, and optional &rest index in a uniform 13-slot vector.
-pub fn xae_make_clo_tr(params: Val, body: Val, lenv: XaeLenv, genv: Vec<Val>, name: Val, reqs: Val, ens: Val, decs: Val, ptypes: Val, rt: Val, rest_idx: i64) -> XaeCallable {
+/// Builds an interpreted closure carrying contracts, type guards, and optional &rest index in a uniform 14-slot vector
+/// whose last slot is the declared capability mask the call narrows the capability context to (-1: no narrowing).
+pub fn xae_make_clo_trc(params: Val, body: Val, lenv: XaeLenv, genv: Vec<Val>, name: Val, reqs: Val, ens: Val, decs: Val, ptypes: Val, rt: Val, rest_idx: i64, caps: Val) -> XaeCallable {
     let f0 = xae_clo_flags(reqs, ens, decs, ptypes, rt, rest_idx);
     let f1 = if (al_truthy(&(xae_any_hot_bi_p(params))) || al_truthy(&(xae_lenv_has_hot_bi_p(lenv, None)))) {
         (f0 | 32)
     } else {
         f0
     };
-    let desc = vec![sym("xae-clo"), params, body, lenv, genv, name, reqs, ens, decs, ptypes, rt, f1, rest_idx];
+    let desc = vec![
+        sym("xae-clo"),
+        params,
+        body,
+        lenv,
+        genv,
+        name,
+        reqs,
+        ens,
+        decs,
+        ptypes,
+        rt,
+        f1,
+        rest_idx,
+        caps
+    ];
     (|| {
         desc
     })
+}
+
+/// Builds an interpreted closure that keeps its caller's capability context (impl methods, accessors, wrappers).
+pub fn xae_make_clo_tr(params: Val, body: Val, lenv: XaeLenv, genv: Vec<Val>, name: Val, reqs: Val, ens: Val, decs: Val, ptypes: Val, rt: Val, rest_idx: i64) -> XaeCallable {
+    xae_make_clo_trc(params, body, lenv, genv, name, reqs, ens, decs, ptypes, rt, rest_idx, -1)
 }
 
 /// Builds a non-variadic interpreted closure carrying contracts plus parameter/return runtime type guards.
@@ -297,7 +318,8 @@ pub fn xae_make_clo_t(params: Val, body: Val, lenv: XaeLenv, genv: Vec<Val>, nam
 }
 
 /// Builds an anonymous `lambda` closure: flags bit 3 (8) marks a typed lambda, whose parameter guards fail with compiled
-/// code's lambda-specific message (a def may itself be named |<lambda>|, so the name cannot tell them apart).
+/// code's lambda-specific message (a def may itself be named |<lambda>|, so the name cannot tell them apart). A lambda
+/// keeps the capability context of whoever calls it, as its latent effects are charged to that caller.
 pub fn xae_make_lam_clo(params: Val, body: Val, lenv: XaeLenv, genv: Vec<Val>, ptypes: Val, rt: Val, rest_idx: i64) -> XaeCallable {
     let f0 = xae_clo_flags(None, None, None, ptypes, rt, rest_idx);
     let f1 = (if ptypes.is_none() { f0 } else { (f0 | 8) });
@@ -319,7 +341,8 @@ pub fn xae_make_lam_clo(params: Val, body: Val, lenv: XaeLenv, genv: Vec<Val>, p
         ptypes,
         rt,
         f2,
-        rest_idx
+        rest_idx,
+        -1
     ];
     (|| {
         desc
@@ -384,7 +407,7 @@ pub fn xae_futurep(v: Val) -> bool {
 }
 
 /// genv slots: bindings, node, peers, crashed, child, structs, stash, env-id, depth, contracts,
-/// pending return guards, future cache, barrier, try-depth, nest-try, arena-depth, hot-redef, map mode.
+/// pending return guards, future cache, barrier, try-depth, nest-try, arena-depth, hot-redef, map mode, capability context.
 /// Reads the global symbol-to-value binding map from evaluator state.
 // local
 fn xae_genv_bindings(genv: Vec<Val>) -> XaeSymMap {
@@ -553,6 +576,18 @@ pub fn xae_genv_with_nest_try(genv: Vec<Val>, nt: i64) -> Vec<Val> {
 /// Returns updated evaluator state with the active with-arena nesting depth updated.
 pub fn xae_genv_with_arena_depth(genv: Vec<Val>, nad: i64) -> Vec<Val> {
     map_put(genv, 15, nad)
+}
+
+/// Reads the running function's capability context (slot 18): the compiler's capability bitmask (`xa-cap-one-mask`)
+/// of the effects the running user function may perform, with bit 256 marking a `!dyn` trust region (see
+/// `xae-caps-narrow` in tools/eval/xa_eval_caps.aln). A fresh environment allows every capability.
+pub fn xae_genv_caps(genv: Vec<Val>) -> i64 {
+    al_vec_get_or(genv, 18, xae_caps_all())
+}
+
+/// Returns updated evaluator state with a replaced capability context.
+pub fn xae_genv_with_caps(genv: Vec<Val>, c: i64) -> Vec<Val> {
+    map_put(genv, 18, c)
 }
 
 /// Searches lexical bindings by symbol identity. Two entries per turn reduce loop overhead on misses.
@@ -2275,7 +2310,8 @@ pub fn xae_snap_clo(desc: Vec<Val>, sub: XaeLenv) -> Vec<Val> {
         al_vec_get_or(desc, 9, None),
         rt_wire,
         is_lam,
-        al_vec_get_or(desc, 12, -1)
+        al_vec_get_or(desc, 12, -1),
+        al_vec_get_or(desc, 13, -1)
     ]
 }
 
@@ -2405,7 +2441,8 @@ pub fn xae_snap_genv(genv: Vec<Val>) -> Vec<Val> {
         xae_genv_node(genv),
         xae_genv_peers(genv),
         xae_genv_structs(genv),
-        xae_genv_ctr(genv)
+        xae_genv_ctr(genv),
+        xae_genv_caps(genv)
     ]
 }
 
@@ -2450,7 +2487,7 @@ pub fn xae_restore_val(sval: Vec<Val>, genv: Vec<Val>) -> Val {
         if al_truthy(&(is_lam)) {
             xae_make_lam_clo(al_at(sval, 1), al_at(sval, 2), rlenv, genv, ptypes, rt, rest_idx)
         } else {
-            xae_make_clo_tr(al_at(sval, 1), al_at(sval, 2), rlenv, genv, al_at(sval, 4), reqs, ens, None, ptypes, rt, rest_idx)
+            xae_make_clo_trc(al_at(sval, 1), al_at(sval, 2), rlenv, genv, al_at(sval, 4), reqs, ens, None, ptypes, rt, rest_idx, al_vec_get_or(sval, 11, -1))
         }
     }
 }
@@ -2474,7 +2511,7 @@ pub fn xae_actor_entry(fn_snap: Val, args: Val, genv_snap: Val, spawner_pid: Val
     let cg1 = xae_genv_with_node(cg0, al_at(genv_snap, 1));
     let cg2 = xae_genv_with_peers(cg1, al_at(genv_snap, 2));
     let cg3 = xae_genv_with_structs(cg2, al_at(genv_snap, 3));
-    let cg4 = xae_genv_with_ctr(cg3, al_at(genv_snap, 4));
+    let cg4 = xae_genv_with_caps(xae_genv_with_ctr(cg3, al_at(genv_snap, 4)), al_vec_get_or(genv_snap, 5, xae_caps_all()));
     let smap = al_at(genv_snap, 0);
     let cgenv = xae_restore_genv_loop(smap, map_keys(smap), cg4);
     let fn_ = xae_restore_val(fn_snap, cgenv);

@@ -2408,7 +2408,8 @@ def xal_tgen_frees_p(xs) -> bool:
     else:
         return None
 
-# Parsed `__xa_tgen_meta` records among a list of pulled metadata texts.
+# Parsed `__xa_tgen_meta` records among a list of pulled metadata texts, plus the import shape of the Wave-T18E
+# parameterized-impl and default-method records (`xal-xu-tgen-forms`), whose link and free lists work the same way.
 def xal_tgen_forms(metas: XalStrlist, acc: list[Any]) -> list[Any]:
     if (metas is None):
         return acc
@@ -2423,7 +2424,7 @@ def xal_tgen_forms(metas: XalStrlist, acc: list[Any]) -> list[Any]:
                     )
             )(try_parse_lisp(head(metas)))
             if al_truthy(string_eq_at(head(metas), 0, "(__xa_tgen_meta"))
-            else acc
+            else xal_xu_tgen_forms(head(metas), acc)
         ))
 
 # Adds every string of a list to a set unless `self` (the caller's own definitions) holds it.

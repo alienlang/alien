@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 246 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 247 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1443,9 +1443,21 @@ func xaTrFindMethod(recs any, mlow any) any {
 	}
 }
 
+// Lowercase names of a parameterized impl's type parameters, read from its lowered header parameters `hps` (`a` or
+// `(a Trait ...)`), so the impl's method signatures expand aliases with those variables shadowing same-named aliases.
+func xaTrHpsNames(hps any, acc any) any {
+	if (pairp(hps) == nil) {
+		return reverse(acc)
+	} else if pairp(alHead(hps)) {
+		return xaTrHpsNames(alTail(hps), alCons(stringDowncase(alStr(alHead(alHead(hps)))), acc))
+	} else {
+		return xaTrHpsNames(alTail(hps), alCons(stringDowncase(alStr(alHead(hps))), acc))
+	}
+}
+
 // Validates that an impl method's declared parameters match the trait signature at the target type, both sides
-// compared after type alias expansion.
-func xaTrChkParams(ips any, tps any, tp any, tysym any, mdisp any, tdisp any, tydisp any, i any, ctx any) any {
+// compared after type alias expansion (the impl's type variables `tvs` shadowing aliases of the same name).
+func xaTrChkParams(ips any, tps any, tp any, tysym any, mdisp any, tdisp any, tydisp any, i any, ctx any, tvs any) any {
 	if ((ips == nil) && (tps == nil)) {
 		return true
 	} else if ((ips == nil) || (tps == nil)) {
@@ -1454,8 +1466,8 @@ func xaTrChkParams(ips any, tps any, tp any, tysym any, mdisp any, tdisp any, ty
 		ip := alHead(ips)
 		want := xaTrSubstTp(alTail(alHead(tps)), tp, tysym)
 		_sh := func() any { if (pairp(ip) && alTruthy(xaProperListP(ip)) && symbolp(alHead(ip)) && pairp(alTail(ip))) { return true }; return func() any { panic(alCat("Impl error: method ", alCat(mdisp, alCat(" of trait ", alCat(tdisp, alCat(" for ", alCat(tydisp, " requires typed parameters"))))))) }() }()
-		_ty := func() any { if alEqual(xaTrTyKey(xaTrExpTy(nth(1, ip), nil, ctx)), xaTrTyKey(want)) { return true }; return func() any { panic(alCat("Impl error: parameter ", alCat(alStr(alHead(ip)), alCat(" of method ", alCat(mdisp, alCat(" of trait ", alCat(tdisp, alCat(" for ", alCat(tydisp, alCat(" must have type ", xaTrTyShow(want))))))))))) }() }()
-		return xaTrChkParams(alTail(ips), alTail(tps), tp, tysym, mdisp, tdisp, tydisp, (i + 1), ctx)
+		_ty := func() any { if alEqual(xaTrTyKey(xaTrExpTy(nth(1, ip), tvs, ctx)), xaTrTyKey(want)) { return true }; return func() any { panic(alCat("Impl error: parameter ", alCat(alStr(alHead(ip)), alCat(" of method ", alCat(mdisp, alCat(" of trait ", alCat(tdisp, alCat(" for ", alCat(tydisp, alCat(" must have type ", xaTrTyShow(want))))))))))) }() }()
+		return xaTrChkParams(alTail(ips), alTail(tps), tp, tysym, mdisp, tdisp, tydisp, (i + 1), ctx, tvs)
 	}
 }
 
@@ -1507,9 +1519,10 @@ func xaTrLowerMethod(d any, trec any, tlow any, tdisp any, tycomp any, tydisp an
 	_r := func() any { if alTruthy(hasret) { return true }; return func() any { panic(alCat("Impl error: method ", alCat(mdisp, alCat(" of trait ", alCat(tdisp, alCat(" for ", alCat(tydisp, " must declare a return type"))))))) }() }()
 	_b := func() any { if pairp(body) { return true }; return func() any { panic(alCat("Impl error: method ", alCat(mdisp, alCat(" of trait ", alCat(tdisp, alCat(" for ", alCat(tydisp, " has no body"))))))) }() }()
 	_res := func() any { if alTruthy(xaTrParamsBindResultP(ips)) { return func() any { panic(alCat("Impl error: method ", alCat(mdisp, alCat(" of trait ", alCat(tdisp, alCat(" for ", alCat(tydisp, " may not name a parameter result (result names the return value in contracts)"))))))) }() }; return true }()
-	_p := xaTrChkParams(ips, nth(2, mrec), tp, tysym, mdisp, tdisp, tydisp, 0, ctx)
+	tvs := xaTrHpsNames(hps, nil)
+	_p := xaTrChkParams(ips, nth(2, mrec), tp, tysym, mdisp, tdisp, tydisp, 0, ctx, tvs)
 	want := xaTrSubstTp(nth(3, mrec), tp, tysym)
-	_rt := func() any { if alEqual(xaTrTyKey(xaTrExpTy(rawret, nil, ctx)), xaTrTyKey(want)) { return true }; return func() any { panic(alCat("Impl error: method ", alCat(mdisp, alCat(" of trait ", alCat(tdisp, alCat(" for ", alCat(tydisp, alCat(" must return ", xaTrTyShow(want))))))))) }() }()
+	_rt := func() any { if alEqual(xaTrTyKey(xaTrExpTy(rawret, tvs, ctx)), xaTrTyKey(want)) { return true }; return func() any { panic(alCat("Impl error: method ", alCat(mdisp, alCat(" of trait ", alCat(tdisp, alCat(" for ", alCat(tydisp, alCat(" must return ", xaTrTyShow(want))))))))) }() }()
 	_ef := func() any { if alTruthy(xaTrEffSameP(xaTrNormEffs(hascap, rawcap), nth(4, mrec))) { return true }; return func() any { panic(alCat("Impl error: method ", alCat(mdisp, alCat(" of trait ", alCat(tdisp, alCat(" for ", alCat(tydisp, " declares effects that differ from the trait"))))))) }() }()
 	nm := xaTrMethodSym(tlow, tycomp, mlow, hps)
 	tctr := xaTrCarryCtrs(xaNthSafe(6, mrec), xaTrCtrBinds(nth(2, mrec), ips, nil), nil)
@@ -1752,7 +1765,19 @@ func xaTrInheritMethods(recs any, seen any, tlow any, tp any, tdisp any, tycomp 
 	} else if alTruthy(xaSbHasP(nth(0, alHead(recs)), seen)) {
 		return xaTrInheritMethods(alTail(recs), seen, tlow, tp, tdisp, tycomp, tydisp, tysym, hps, ctx, acc)
 	} else if (xaNthSafe(7, alHead(recs)) == nil) {
-		panic(alCat("Impl error: impl of trait ", alCat(tdisp, alCat(" for ", alCat(tydisp, alCat(" is missing method ", nth(1, alHead(recs))))))))
+		return xaTrInheritMethods(
+			alTail(recs),
+			seen,
+			tlow,
+			tp,
+			tdisp,
+			tycomp,
+			tydisp,
+			tysym,
+			hps,
+			ctx,
+			alCons(xaTrxuInheritX(alHead(recs), tlow, tp, tdisp, tycomp, tydisp, tysym, hps, ctx), acc),
+		)
 	} else {
 		return xaTrInheritMethods(
 			alTail(recs),
@@ -2488,7 +2513,7 @@ func xaTrPassA(forms any, seedctx any) any {
 	r := xaTrLowerLoop(forms, xaTrCollectTraits(forms, xaTrCollectTypes(forms, ctx0)), nil)
 	_sup := xaTrChkSupers(xaTrImplNotes(alTail(r)), alTail(r))
 	_msup := xaTrmpChkSupers(xaTrmpNotes(alTail(r)), alTail(r))
-	return r
+	return xaTrxuPassAPost(forms, r)
 }
 
 // Renders one trait method as its metadata tuple `(<method> ((<param> <type>) ...) <ret> (<effect> ...))`, with a
@@ -2994,6 +3019,8 @@ func xaTrSeedLoop(forms any, ctx any) any {
 				return xaTrSeedLoop(alTail(forms), xaTrmpSeedTrait2(f, ctx))
 			} else if alEqual(hn, "__xa_impl_meta2") {
 				return xaTrSeedLoop(alTail(forms), xaTrmpSeedImpl2(f, ctx))
+			} else if alTruthy(xaTrxuTdefHeadP(hn)) {
+				return xaTrSeedLoop(alTail(forms), xaTrxuSeedTdef(f, ctx))
 			} else if (alEqual(hn, "__xa_struct_meta") && stringp(nth(1, f))) {
 				low := stringDowncase(nth(1, f))
 				return xaTrSeedLoop(
@@ -3362,18 +3389,21 @@ func xaTgxPrivateFns(ks any, dtab any, privmap any, acc any) any {
 // Plans a unit's cross-unit templates from its forms before Pass B: `(records linked private)`, the published
 // records, every unit function they call and the private ones among those. Interface derivation and the unit's
 // own compile both call it on the same expansion, so the interface promises exactly the symbols the object defines.
-func xaTgxPlan(forms any, privmap any) any {
+// `ctx` is the unit's Pass A trait table, from which the Wave-T18E parameterized impls and default methods are
+// planned too (`xa-trxu-plan-xu`).
+func xaTgxPlan(forms any, privmap any, ctx any) any {
 	dtab := xaTgxDefTable(forms, nil)
 	roots := xaTgxPubRoots(xaAvlKeysStk([]any{dtab}, nil), dtab, privmap, nil)
-	if (roots == nil) {
+	pr := xaTgxPlanRoots(roots, dtab, privmap, nil, nil, nil)
+	xu := xaTrxuPlanXu(forms, dtab, privmap, ctx, nth(0, pr), nth(1, pr))
+	if ((roots == nil) && (nth(0, xu) == nil)) {
 		return []any{nil, nil, nil}
 	} else {
-		pr := xaTgxPlanRoots(roots, dtab, privmap, nil, nil, nil)
-		fks := xaAvlKeysStk([]any{nth(1, pr)}, nil)
+		fks := xaAvlKeysStk([]any{nth(2, xu)}, nil)
 		return []any{
 			xaAppendFast(
-				xaTgxRecords(xaAvlKeysStk([]any{nth(0, pr)}, nil), dtab, privmap, nil),
-				xaTgxNoneRecords(nth(2, pr), nil),
+				xaTgxRecords(xaAvlKeysStk([]any{nth(1, xu)}, nil), dtab, privmap, nil),
+				xaAppendFast(xaTgxNoneRecords(nth(2, pr), nil), nth(0, xu)),
 			),
 			fks,
 			xaTgxPrivateFns(fks, dtab, privmap, nil),
@@ -3388,6 +3418,8 @@ func xaTgxMaybeP(forms any) any {
 	} else if (pairp(alHead(forms)) && symbolp(alHead(alHead(forms))) && pairp(alTail(alHead(forms)))) {
 		hn := stringDowncase(alStr(alHead(alHead(forms))))
 		if (alTruthy(xaStrIn(hn, "def", "defun")) && alTruthy(xaTrCparamHdrP(nth(1, alHead(forms))))) {
+			return true
+		} else if alTruthy(xaTrxuMaybeFormP(hn, alHead(forms))) {
 			return true
 		} else if (alEqual(hn, "module") && alTruthy(xaProperListP(alHead(forms)))) {
 			return xaTgxMaybeP(xaAppendFast(alTail(alTail(alHead(forms))), alTail(forms)))
@@ -3408,12 +3440,13 @@ func xaTgxExpandPlain(forms any, privmap any, planP any) any {
 		return alCons(xaExpandMacrosBody(forms, 0), nil)
 	} else {
 		pre := xaExpandMacrosPreB(forms, 0)
-		return alCons(xaExpandMacrosPostB(pre, 0), func() any { if (nth(1, pre) == nil) { return nil }; return alTail(xaTgxPlan(nth(0, pre), privmap)) }())
+		return alCons(xaExpandMacrosPostB(pre, 0), func() any { if (nth(1, pre) == nil) { return nil }; return alTail(xaTgxPlan(nth(0, pre), privmap, alTail(nth(1, pre)))) }())
 	}
 }
 
 // Expanded forms of a unit before Pass B for interface derivation, through the same front end its compile runs
-// (`xa-expand-program-if`, module flattening, seeded or whole-program expansion), or nil when it uses no traits.
+// (`xa-expand-program-if`, module flattening, seeded or whole-program expansion), paired with its Pass A trait
+// table as `(forms . ctx)`, or nil when it uses no traits.
 // !caps: !jit
 func xaTgxIfacePreB(forms0 any, ifm any, pins any) any {
 	mf0 := xaExpandProgramIf(forms0, ifm)
@@ -3426,14 +3459,14 @@ func xaTgxIfacePreB(forms0 any, ifm any, pins any) any {
 		if (nth(1, pre) == nil) {
 			return nil
 		} else {
-			return nth(0, pre)
+			return alCons(nth(0, pre), alTail(nth(1, pre)))
 		}
 	} else {
 		pre := xaExpandSeededPreB(mf, ifa, nil)
 		if (alTail(pre) == nil) {
 			return nil
 		} else {
-			return alHead(pre)
+			return alCons(alHead(pre), alTail(alTail(pre)))
 		}
 	}
 }
@@ -3469,7 +3502,7 @@ func xaTgxIfaceRecordsCore(forms0 any, ifm any, pins any, privmap any) any {
 	if (pre == nil) {
 		return nil
 	} else {
-		return alHead(xaTgxPlan(pre, privmap))
+		return alHead(xaTgxPlan(alHead(pre), privmap, alTail(pre)))
 	}
 }
 
@@ -3494,13 +3527,14 @@ func xaTgxPickItems(items any, acc any) any {
 		m := func() any { if (alTruthy(xaXifItemKindP(it, "xif-meta")) && pairp(alTail(it))) { return nth(1, it) }; return nil }()
 		return xaTgxPickItems(
 			alTail(items),
-			func() any { if alTruthy(xaTgxMetaP(m)) { return alCons(m, acc) }; return acc }(),
+			func() any { if (alTruthy(xaTgxMetaP(m)) || alTruthy(xaTrxuTdefHeadP(xaTrxuHead(m)))) { return alCons(m, acc) }; return acc }(),
 		)
 	}
 }
 
 // Tests whether a metadata form is a Wave-T14 record (`__xa_tgen_meta`, `__xa_tgen_none` or the
-// `__xa_tgen_retry` marker), case-insensitively.
+// `__xa_tgen_retry` marker) or a Wave-T18E parameterized-impl record, case-insensitively: the records that reach
+// Pass B only, never the trait table seeding (`xa-xif-pick-item-metas`).
 func xaTgxMetaP(m any) any {
 	return alAnd(
 		pairp(m),
@@ -3511,7 +3545,12 @@ func xaTgxMetaP(m any) any {
 					return alAnd(
 						(!(alHead(m) == nil)),
 						func() any {
-							return xaStrIn(stringDowncase(alStr(alHead(m))), "__xa_tgen_meta", "__xa_tgen_none", "__xa_tgen_retry")
+							return alOr(
+								xaStrIn(stringDowncase(alStr(alHead(m))), "__xa_tgen_meta", "__xa_tgen_none", "__xa_tgen_retry"),
+								func() any {
+									return xaTrxuPimplHeadP(stringDowncase(alStr(alHead(m))))
+								},
+							)
 						},
 					)
 				},
@@ -3626,13 +3665,15 @@ func xaTgxChkCaptureAll(names any, own any) any {
 	}
 }
 
-// Folds one template's link list into the private-name set, rejecting any linked name this unit redefines.
+// Folds one template's link list into the private-name set, rejecting any linked name this unit redefines and any
+// entry that claims a module function public which its module does not export (`xa-trxu-chk-pub-link`).
 func xaTgxLinkPrivs(ls any, own any, mods any, priv any) any {
 	if (pairp(ls) == nil) {
 		return priv
 	} else {
 		e := alHead(ls)
 		_cap := xaTgxChkCapture(nth(0, e), own)
+		_pub := xaTrxuChkPubLink(nth(0, e), nth(4, e), mods)
 		return xaTgxLinkPrivs(
 			alTail(ls),
 			own,
@@ -3692,7 +3733,7 @@ func xaTgxInject(forms any, ifm any, tgen any) any {
 		return nil
 	} else {
 		own := xaTgxDefTable(forms, nil)
-		sp := xaTgxSplitNone(tgen, nil, nil)
+		sp := xaTgxSplitNone(xaTrxuNormRecs(tgen, nil), nil, nil)
 		used := xaTgxSyms([]any{forms}, nil)
 		_none := xaTgxChkNone(alTail(sp), used)
 		r := xaTgxImports(alHead(sp), own, xaModIfmMods(ifm, nil), nil, nil)
@@ -4209,7 +4250,7 @@ func xaTgxChkStub(nm any, g any, ctx any) any {
 // lists of its imported templates name that no sibling `S` line already covers, so a linked private helper's unique
 // return, typed parameters and capability spec reach the unit's signature tables like any sibling function's.
 func xaTgxExtItems(items any) any {
-	recs := xaTgxPickItems(items, nil)
+	recs := xaTrxuNormRecs(xaTgxPickItems(items, nil), nil)
 	if (recs == nil) {
 		return items
 	} else {

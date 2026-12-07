@@ -1173,17 +1173,10 @@ fn xae_t15_parse_assocs(aes: Val, tname: String, tps: Val, tpset: Val, smap: Val
             let bnds = xae_t15_parse_assoc_bounds(tail(tail(a)), anm, tname, smap, None);
             if (al_truthy(&(xae_sym_bang_p(head(tail(a))))) ||
                 al_truthy(&(xae_t15_kw_sym_p(base))) ||
-                (!al_truthy(&(xae_qual_name_ok_p(anm)))) ||
-                al_truthy(&(xae_user_type_name_clash_p(string_to_symbol(base)))) ||
-                tpset.contains_key(anm)) {
+                (!al_truthy(&(xae_qual_name_ok_p(anm))))) {
                 xae_raise(concat("Trait error: invalid associated type name ", anm, " in trait ", tname))
-            } else if (seen.contains_key(anm) ||
-                (!(xae_trait_of_method(anm, smap)).is_none()) ||
-                (!(smap.get(string_to_symbol(concat("__trait_at:", anm)))).is_none()) ||
-                (!(smap.get(string_to_symbol(concat("__stype:", anm)))).is_none()) ||
-                (!(smap.get(string_to_symbol(concat("__dtype:", anm)))).is_none()) ||
-                (!(xae_lookup_alias(anm, smap)).is_none())) {
-                xae_raise(concat("Trait error: associated type ", anm, " of trait ", tname, " collides with an existing name"))
+            } else if (!(al_truthy(&(xae_t15r_assoc_clash(anm, tname, tpset, smap, seen))))) {
+                None
             } else {
                 xae_t15_parse_assocs(tail(aes), tname, tps, tpset, smap, map_put(seen, anm, true), cons(vec![anm, bnds], acc))
             }
@@ -1612,7 +1605,7 @@ fn xae_t15_parse_impl_assocs(bs: Val, trec: Val, tname: String, key: String, tps
                 xae_raise(concat("Impl error: trait ", tname, " has no associated type ", anm))
             } else if acc.contains_key(anm) {
                 xae_raise(concat("Impl error: duplicate binding for associated type ", anm, " in impl ", tname))
-            } else if al_truthy(&(xae_t15_has_uniq_bang_p(ty))) {
+            } else if (al_truthy(&(xae_t15r_chk_binding(ty, ty, smap))) && al_truthy(&(xae_t15_has_uniq_bang_p(ty)))) {
                 xae_raise(concat("Type error: associated type ", anm, " cannot be bound to a unique type"))
             } else {
                 xae_validate_type_expr(ty, smap, tpset, HashMap::new(), None, None);
@@ -1788,7 +1781,8 @@ fn xae_t15_pat_tuple_overlap_p(ts1: Val, ts2: Val) -> bool {
     }
 }
 
-/// Checks that a new impl's pattern tuple does not overlap any previously registered impl of `tname`.
+/// Checks that a new impl's pattern tuple does not overlap any previously registered impl of `tname` (`key` is the
+/// new impl's target display, used only in the diagnostic).
 // local
 fn xae_t15_chk_overlap(pats: Val, key: String, tname: String, smap: Val) -> bool {
     xae_t15_chk_overlap_loop(al_map_get_or(smap, string_to_symbol(concat("__impl_pats:", tname)), None), pats, key, tname)
@@ -1802,7 +1796,7 @@ fn xae_t15_chk_overlap_loop(entries: Val, pats: Val, key: String, tname: String)
     } else {
         let e = head(entries);
         if al_truthy(&(xae_t15_pat_tuple_overlap_p(pats, al_at(e, 1)))) {
-            xae_raise(concat("Impl error: overlapping impls of trait ", tname, " for ", al_at(e, 0), " and ", key))
+            xae_raise(concat("Impl error: overlapping impls of trait ", tname, " for ", xae_t15r_tgt_disp(al_at(e, 4)), " and ", key))
         } else {
             xae_t15_chk_overlap_loop(tail(entries), pats, key, tname)
         }
@@ -1918,7 +1912,7 @@ fn xae_t15_install_impl_defs(dfs: Val, trec: Val, tname: String, key: String, bt
                 let pinfo = xae_parse_params_with_reqs(params_raw, "impl", smap, btp, HashMap::new());
                 let params = al_at(pinfo, 0);
                 let preqs = append(al_at(pinfo, 1), al_at(cinfo, 0));
-                let clo = xae_make_clo_tr(
+                let clo = xae_make_clo_trc(
                     params,
                     body,
                     None,
@@ -1929,7 +1923,14 @@ fn xae_t15_install_impl_defs(dfs: Val, trec: Val, tname: String, key: String, bt
                     al_at(cinfo, 2),
                     xae_opt_pts(xae_params_ptypes(params_raw, btp, smap)),
                     (if al_truthy(&(has_ret)) { xae_ret_marker(rawret, btp, smap) } else { None }),
-                    al_at(pinfo, 2)
+                    al_at(pinfo, 2),
+                    xae_caps_of_def(
+                        after1,
+                        HashMap::new(),
+                        None,
+                        (if al_truthy(&(has_ret)) { has_ret } else { xae_caps_typed_params_p(params_raw) }),
+                        params_raw
+                    )
                 );
                 let ng = xae_env_define_global(xae_impl_fn_sym(tname, key, mnm), clo, genv);
                 xae_t15_install_impl_defs(tail(dfs), trec, tname, key, btp, abinds, ng, map_put(tbl, string_to_symbol(mnm), true))
@@ -1954,7 +1955,7 @@ fn xae_t15_fill_defaults(ms: Val, tname: String, key: String, submap: Val, btp: 
             let ret_raw = xae_t15_subst_many(al_at(rec, 2), submap);
             let smap = xae_genv_structs(genv);
             let pinfo = xae_parse_params_with_reqs(params_raw, "impl", smap, btp, HashMap::new());
-            let clo = xae_make_clo_tr(
+            let clo = xae_make_clo_trc(
                 al_at(pinfo, 0),
                 al_at(dvec, 1),
                 None,
@@ -1965,7 +1966,12 @@ fn xae_t15_fill_defaults(ms: Val, tname: String, key: String, submap: Val, btp: 
                 None,
                 xae_opt_pts(xae_params_ptypes(params_raw, btp, smap)),
                 xae_ret_marker(ret_raw, btp, smap),
-                al_at(pinfo, 2)
+                al_at(pinfo, 2),
+                xae_caps_spec_mask(
+                    (if pairp(al_at(dvec, 0)) { head(al_at(dvec, 0)) } else { None }),
+                    HashMap::new(),
+                    true
+                )
             );
             let ng = xae_env_define_global(xae_impl_fn_sym(tname, key, mnm), clo, genv);
             xae_t15_fill_defaults(tail(ms), tname, key, submap, btp, ng, map_put(tbl, string_to_symbol(mnm), true))
@@ -2014,10 +2020,11 @@ fn xae_t15_eval_impl_conc(targets: Val, items: Val, trec: Val, tname: String, sm
     let tys = xae_t15_chk_conc_targets(targets, tname, smap, None);
     let key = xae_t15_tuple_key(tys);
     let pats = xae_t15_conc_pats(tys, None);
-    let _ov = xae_t15_chk_overlap(pats, key, tname, smap);
+    let _ov = xae_t15_chk_overlap(pats, xae_t15r_tgt_disp(targets), tname, smap);
     let (abs_2, dfs) = xae_t15_split_impl_items(items, None, None);
     let abinds = xae_t15_parse_impl_assocs(abs_2, trec, tname, key, HashMap::new(), smap, HashMap::new());
     let submap = xae_t15_build_submap(xae_t15_trec_tps(trec), targets, abinds, HashMap::new());
+    let _sg = xae_t15r_chk_mp_sigs(dfs, trec, tname, xae_t15r_tgt_disp(targets), submap, HashMap::new(), smap);
     let (tbl1, g1) = xae_t15_install_impl_defs(dfs, trec, tname, key, HashMap::new(), abinds, genv, HashMap::new());
     let (tbl2, g2) = xae_t15_fill_defaults(al_at(trec, 2), tname, key, submap, HashMap::new(), g1, tbl1);
     let _cm = xae_impl_chk_complete(al_at(trec, 2), tbl2, tname, key);
@@ -2051,11 +2058,12 @@ fn xae_t15_eval_impl_par(tpdecls: Val, targets: Val, items: Val, trec: Val, tnam
         let tpset = xae_tparam_set(tps, HashMap::new());
         let (pats, _seen) = xae_t15_parse_pat_tuple(targets, tpset, tname, smap, HashMap::new(), None, None);
         let key = xae_t15_pat_key(pats, None);
-        let _ov = xae_t15_chk_overlap(pats, key, tname, smap);
+        let _ov = xae_t15_chk_overlap(pats, xae_t15r_tgt_disp(targets), tname, smap);
         let _cv = xae_impl_par_chk_cons(cns, tname, key, smap);
         let (abs_2, dfs) = xae_t15_split_impl_items(items, None, None);
-        let abinds = xae_t15_parse_impl_assocs(abs_2, trec, tname, key, tpset, smap, HashMap::new());
+        let abinds = xae_t15_parse_impl_assocs(abs_2, trec, tname, xae_t15r_tgt_disp(targets), tpset, smap, HashMap::new());
         let submap = xae_t15_build_submap(xae_t15_trec_tps(trec), targets, abinds, HashMap::new());
+        let _sg = xae_t15r_chk_mp_sigs(dfs, trec, tname, xae_t15r_tgt_disp(targets), submap, tpset, smap);
         let (tbl1, g1) = xae_t15_install_impl_defs(dfs, trec, tname, key, tpset, abinds, genv, HashMap::new());
         let (tbl2, g2) = xae_t15_fill_defaults(al_at(trec, 2), tname, key, submap, tpset, g1, tbl1);
         let _cm = xae_impl_chk_complete(al_at(trec, 2), tbl2, tname, key);
@@ -2348,7 +2356,7 @@ fn xae_t15_collect_loop(forms: Val, smap: Val, traits: Val, impls: Val, methods:
             let mm2 = xae_t15_reg_method_sigs(ms, tnm, methods);
             xae_t15_collect_loop(tail(forms), smap, map_put(traits, tnm, vec![tnm, tps, ms, sup_es, dflts]), impls, mm2, fsigs)
         } else if ((h == "impl") && pairp(tail(f))) {
-            let ni = xae_t15_scan_impl_rec(tail(f), smap, impls);
+            let ni = xae_t15_scan_impl_rec(xae_t15r_chk_rec_targets(tail(f), smap), smap, impls);
             xae_t15_collect_loop(tail(forms), smap, traits, ni, methods, fsigs)
         } else if (((h == "struct") || (h == "defstruct")) &&
             pairp(tail(f)) &&
@@ -2357,7 +2365,12 @@ fn xae_t15_collect_loop(forms: Val, smap: Val, traits: Val, impls: Val, methods:
             let sn = string_downcase(head(tail(f)).to_string());
             let mp = xae_split_mod_prefix(sn);
             let mk = concat(head(mp), "make-", tail(mp));
-            xae_t15_collect_loop(tail(forms), map_put(smap, string_to_symbol(concat("__t15_ctor:", mk)), string_to_symbol(sn)), traits, impls, methods, fsigs)
+            xae_t15_collect_loop(tail(forms), xae_t15r_reg_struct(
+                f,
+                map_put(smap, string_to_symbol(concat("__t15_ctor:", mk)), string_to_symbol(sn))
+            ), traits, impls, methods, fsigs)
+        } else if (((h == "struct") || (h == "defstruct")) && pairp(tail(f)) && pairp(head(tail(f)))) {
+            xae_t15_collect_loop(tail(forms), xae_t15r_reg_struct(f, smap), traits, impls, methods, fsigs)
         } else if ((h == "data") && pairp(tail(f)) && symbolp(head(tail(f))) && (!head(tail(f)).is_none())) {
             let dn = string_downcase(head(tail(f)).to_string());
             let smap2 = xae_t15_reg_data_ctors(tail(tail(f)), dn, smap);
@@ -2573,7 +2586,7 @@ fn xae_t15_rec_audit_top(f: Val, ctx: Val) -> bool {
         } else if (h == "impl") {
             let isp = xae_t15_impl_par_form_p(tail(f));
             let items = (if al_truthy(&(isp)) { tail(tail(tail(f))) } else { tail(tail(f)) });
-            xae_t15_rec_audit_impl_items(items, ctx)
+            xae_t15_rec_audit_impl_items(items, xae_t15r_ctx_ivs(ctx, (if al_truthy(&(isp)) { head(tail(f)) } else { None })))
         } else if al_truthy(&(xae_impl_def_head_p(head(f)))) {
             xae_t15_rec_audit_def(f, ctx)
         } else {
@@ -2735,8 +2748,8 @@ fn xae_t15_chk_flow(act: Val, exp: Val, ctx_kind: Symbol) -> bool {
         } else if (vecp(act) && al_eq(al_at(act, 0), sym("map"))) {
             xae_raise("Type error: (map ...) does not prove the keys of (record ...)")
         } else if (al_eq(act, sym("any")) || al_eq(act, sym("bare-map"))) {
-            if (al_eq(ctx_kind, sym("let")) || al_eq(ctx_kind, sym("setq"))) {
-                xae_raise("Type error: cannot cast an untyped value into (record ...) at a let binder; pass it through a typed function parameter")
+            if (al_eq(ctx_kind, sym("let")) || al_eq(ctx_kind, sym("setq")) || al_eq(ctx_kind, sym("bind"))) {
+                xae_raise(concat("Type error: cannot cast an untyped value into (record ...) at a ", xae_t15r_binder_word(ctx_kind), "; pass it through a typed function parameter"))
             } else if (!(al_at(exp, 3)).is_none()) {
                 xae_raise("Type error: cannot cast an untyped value into a record with a named row variable")
             } else if al_truthy(&(xae_t15_ty_has_eff_claim_p(exp))) {
@@ -2761,23 +2774,28 @@ fn xae_t15_chk_flow(act: Val, exp: Val, ctx_kind: Symbol) -> bool {
     }
 }
 
-/// Checks record subtyping `act <: exp` per Section 4.3 (closed/open, required/optional, field covariance).
+/// Checks record subtyping `act <: exp` per Section 4.3 (closed/open, required/optional, field covariance), raising
+/// the first failure in the compiler's order (`xa-gtrec-why-rr`): optional-for-required, missing or open-ambiguous keys,
+/// extra keys of a closed expectation, an open actual into a closed expectation, then field types.
 // local
 fn xae_t15_chk_rec_sub(act: Val, exp: Val) -> bool {
     let a_cl = al_at(act, 1);
     let a_fm = al_at(act, 2);
     let e_cl = al_at(exp, 1);
     let e_fm = al_at(exp, 2);
-    if ((!al_truthy(&(a_cl))) && al_truthy(&(e_cl))) {
-        xae_raise("Type error: closed record does not accept an open record")
+    xae_t15r_chk_optreq(map_keys(e_fm), a_fm, e_fm);
+    xae_t15r_chk_missing(map_keys(e_fm), a_cl, a_fm, e_fm);
+    if al_truthy(&(e_cl)) {
+        xae_t15_chk_rec_no_extra(map_keys(a_fm), e_fm);
     } else {
-        xae_t15_chk_rec_exp_keys(map_keys(e_fm), a_cl, a_fm, e_fm);
-        if al_truthy(&(e_cl)) {
-            xae_t15_chk_rec_no_extra(map_keys(a_fm), e_fm)
-        } else {
-            true
-        }
+        true;
     }
+    if (al_truthy(&(e_cl)) && (!al_truthy(&(a_cl)))) {
+        xae_raise("Type error: open record does not fit a closed record");
+    } else {
+        true;
+    }
+    xae_t15_chk_rec_exp_keys(map_keys(e_fm), a_cl, a_fm, e_fm)
 }
 
 /// Checks every expected key against actual record `a-fm` (requiredness, optional absent-on-open, field types).
@@ -2887,7 +2905,7 @@ fn xae_t15_infer_map_lit_loop(args: Val, env: Val, wfmap: Val, ctx: Val, acc: Va
 fn xae_t15_rec_audit_def(f: Val, ctx: Val) -> bool {
     let smap = al_at(ctx, 0);
     let hinfo = xae_parse_fn_hdr(head(tail(f)));
-    let tpset = al_at(hinfo, 2);
+    let tpset = xae_t15r_def_tpset(al_at(hinfo, 2), ctx);
     let ps = nth(2, f);
     let env0 = xae_t15_bind_rec_params(ps, smap, tpset, HashMap::new());
     let after = tail(tail(tail(f)));
@@ -2902,7 +2920,7 @@ fn xae_t15_rec_audit_def(f: Val, ctx: Val) -> bool {
         if (al_truthy(&(xae_t15_rec_ty_p(want))) && al_truthy(&(xae_t15_rec_ty_p(bty)))) {
             xae_t15_chk_flow(bty, want, sym("boundary"));
         } else {
-            true;
+            xae_t15r_chk_rigid_ret(want, body, env0, tpset, ctx);
         }
     }
     true
@@ -3107,6 +3125,8 @@ fn xae_t15_rec_expr_ty(e: Val, env: Val, want: Val, ctx: Val) -> Val {
             al_truthy(&(xae_t15_rec_ty_p(al_at(want, 2)))) &&
             al_truthy(&(xae_t15_builtin_head_p(h, env, ctx)))) {
             xae_t15_rec_cont_lit(args, env, want, ctx)
+        } else if al_truthy(&(xae_t15r_static_hook_p(h, env, ctx))) {
+            xae_t15r_static_hook(h, args, env, ctx)
         } else {
             xae_t15_rec_audit_call(h, args, env, ctx)
         }
@@ -3171,7 +3191,7 @@ fn xae_t15_rec_bind_vars(vs: Val, ptys: Val, env: Val, ctx: Val) -> Val {
         if (pairp(v) && symbolp(head(v)) && pairp(tail(v))) {
             let vn = string_downcase(head(v).to_string());
             let want = xae_t15_static_ty(head(tail(v)), al_at(ctx, 0), HashMap::new());
-            xae_t15_chk_flow(pty, want, sym("let"));
+            xae_t15_chk_flow(pty, want, sym("bind"));
             xae_t15_rec_bind_vars(tail(vs), rest_ptys, xae_t15_env_put_raw(map_put(env, vn, want), vn, head(tail(v))), ctx)
         } else {
             let vn = (if (symbolp(v) && (!v.is_none())) { string_downcase(v.to_string()) } else { "" });

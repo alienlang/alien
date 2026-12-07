@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 18 fns, 0 structs | 6 effectful]
+% [Alien pure view (erlang) | 19 fns, 0 structs | 7 effectful]
 % effects: sys-exec=1, xa-jit-call=1, spawn=1, pmap=1, io=5
 -module(alien_mod).
 -export([xae_dispatch_pure_2/3, xae_dispatch_pure_1/3, xae_unwrap_guard_mv/1, xae_dispatch_leaf/3, xae_dispatch_builtin/3, xae_reg_builtins/2, xae_make_env_ex/1, xae_del_syms/2, xae_make_pure_env/0, xae_make_env/0, xae_make_env_ct/0, xae_strip_trailing_nl/1, xae_try_run_ex/2, xae_try_run/2, xae_try_call/3, xae_try_parse_args/1]).
@@ -331,9 +331,17 @@ xae_dispatch_strbuf(Bname, Args, Genv) ->
         false -> xae_unwrap_guard_mv(R)
     end.
 
-%% Top-level builtin dispatcher guarding leaf effectful and host-throwing builtins with xa-try while keeping recursion unclamped.
+%% Top-level builtin dispatcher guarding leaf effectful and host-throwing builtins with xa-try while keeping recursion
+%% unclamped. An effectful builtin first checks the running function's capability context (`xae-caps-check`).
 % !caps: (!io !fs !net !exec !actors !jit !try)
 xae_dispatch_builtin(Bname, ArgVals, Genv) ->
+    xae_caps_check(Bname, ArgVals, Genv),
+    xae_dispatch_builtin_go(Bname, ArgVals, Genv).
+
+%% Builtin dispatch proper, after the capability check.
+% local
+% !caps: (!io !fs !net !exec !actors !jit !try)
+xae_dispatch_builtin_go(Bname, ArgVals, Genv) ->
     case Bname of
         funcall -> xae_b_funcall(ArgVals, Genv);
         apply -> xae_b_apply(ArgVals, Genv);
@@ -345,7 +353,8 @@ xae_dispatch_builtin(Bname, ArgVals, Genv) ->
         'sys-time-ns' -> {values, xae_b_sys_time_ns(ArgVals, Genv), Genv};
         'xa-jit-call' -> {values, xae_b_xa_jit_call(ArgVals, Genv), Genv};
         pmap -> xae_b_pmap(ArgVals, Genv);
-        'xa-try' -> xae_b_xa_try(ArgVals, Genv);
+        'xa-try' -> {values, V, Ng} = xae_b_xa_try(ArgVals, Genv),
+        {values, V, xae_genv_with_caps(Ng, xae_genv_caps(Genv))};
         'pmap-vec' -> xae_b_pmap_vec(ArgVals, Genv);
         pfold -> xae_b_pfold(ArgVals, Genv);
         'map-fold' -> xae_b_map_fold(ArgVals, Genv);
@@ -356,8 +365,8 @@ xae_dispatch_builtin(Bname, ArgVals, Genv) ->
             false ->
                 xae_unwrap_guard_mv(
                     al_try(fun() -> try
-                            {values, V, Ng} = xae_dispatch_leaf(Bname, ArgVals, Genv),
-                            al_vec(['xae-ok-sentinel', V, Ng])
+                            {values, V_1, Ng_1} = xae_dispatch_leaf(Bname, ArgVals, Genv),
+                            al_vec(['xae-ok-sentinel', V_1, Ng_1])
                         catch
                             throw:{al_return, AlRv_1} -> AlRv_1
                         end end)
@@ -711,7 +720,8 @@ xae_make_env_ex(IsChild) ->
         0,
         0,
         0,
-        nil
+        nil,
+        xae_caps_all()
     ]).
 
 %% Removes a list of keys from a map (used to strip impure builtins from macro environments).

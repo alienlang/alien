@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 12 fns, 0 structs | 12 effectful]
+// [Alien pure view (js) | 14 fns, 0 structs | 14 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -29,7 +29,15 @@ function xaeTestT12() {
                                 al_truthy(xaeTestT12RefineBad())
                                   ? (
                                     al_truthy(xaeTestT12Fields())
-                                      ? (al_truthy(xaeTestT12Vecset()) ? xaeTestT12Binder() : null)
+                                      ? (
+                                        al_truthy(xaeTestT12Vecset())
+                                          ? (
+                                            al_truthy(xaeTestT12Binder())
+                                              ? (al_truthy(xaeTestT12Static()) ? xaeTestT12StaticBad() : null)
+                                              : null
+                                          )
+                                          : null
+                                      )
                                       : null
                                   )
                                   : null
@@ -90,8 +98,8 @@ function xaeTestT12Sing() {
                         ))
                           ? (
                             al_truthy(xaeAssertErrMsg(
-                              "t12-sing-no-narrowing-from-sym",
-                              "(def wide ((s sym)) -> 'ok s) (wide 'other)",
+                              "t12-sing-runtime-guard-from-any",
+                              "(def wide ((s any)) -> 'ok s) (wide 'other)",
                               "Type error: expected 'ok",
                               xaeMakeEnv()
                             ))
@@ -488,7 +496,7 @@ function xaeTestT12LenBad() {
           ? (
             al_truthy(xaeAssertErrMsg(
               "t12-len-return-mismatch-traps",
-              "(def (grow N) ((a (f64-vec N))) -> (f64-vec N) (f64-vec-from-list (list 1.0 2.0 3.0 4.0)))\n       (grow (f64-vec-from-list (list 1.0 2.0)))",
+              "(def mk (xs) (f64-vec-from-list xs)) (def (grow N) ((a (f64-vec N))) -> (f64-vec N) (mk (list 1.0 2.0 3.0 4.0)))\n       (grow (f64-vec-from-list (list 1.0 2.0)))",
               "Runtime type error",
               xaeMakeEnv()
             ))
@@ -1239,6 +1247,181 @@ function xaeTestT12Binder() {
                                               : null
                                           )
                                           : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Suite 18 part 12: the static singleton and length checks (`xa_eval_t12s.aln`) accept every flow the compiler
+ * accepts: equality narrowing, singleton joins, matching and forwarded lengths, and a header that keeps its length
+ * and value parameters apart. Uncalled definitions are checked too, so each program also defines a bad-free body.
+ */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeTestT12Static() {
+  return (
+    al_truthy(xaeAssertRun(
+      "t12s-eq-narrow-both-branches",
+      "(def g ((m 'get)) -> i64 1) (def p ((m 'post)) -> i64 2)\n       (def f ((m (or 'get 'post))) -> i64 (if (eq m 'get) (g m) (p m))) (list (f 'get) (f 'post))",
+      [1n, 2n],
+      xaeMakeEnv()
+    ))
+      ? (
+        al_truthy(xaeAssertRun(
+          "t12s-sym-narrowed-by-eq",
+          "(def g ((m 'get)) -> i64 1) (def f ((s sym)) -> i64 (if (equal 'get s) (g s) 0)) (f 'get)",
+          1n,
+          xaeMakeEnv()
+        ))
+          ? (
+            al_truthy(xaeAssertRun(
+              "t12s-unmodeled-test-forgets",
+              "(def g ((m 'get)) -> i64 1) (def f ((s sym)) -> i64 (if (symbolp s) 0 (g s))) (f 'x)",
+              0n,
+              xaeMakeEnv()
+            ))
+              ? (
+                al_truthy(xaeAssertRun(
+                  "t12s-shadowed-callee",
+                  "(def g ((m 'get)) -> i64 1) (def f ((s sym)) -> i64 (let ((g (lambda (x) 7))) (funcall g s))) (f 'x)",
+                  7n,
+                  xaeMakeEnv()
+                ))
+                  ? (
+                    al_truthy(xaeAssertRun(
+                      "t12s-len-forward-and-keep",
+                      "(def (dot N) ((a (f64-vec N)) (b (f64-vec N))) -> f64 (f64-vec-dot a b))\n       (def (twice N) ((a (f64-vec N))) -> (f64-vec N) (f64-vec-add a a))\n       (def (fwd N) ((a (f64-vec N))) -> f64 (dot (twice a) a))\n       (fwd (f64-vec-from-list (list 1.0 2.0)))",
+                      10.0,
+                      xaeMakeEnv()
+                    ))
+                      ? (
+                        al_truthy(xaeAssertRun(
+                          "t12s-router-pure-literal",
+                          "(struct (Router !e) (h (fn (i64) i64 !e))) (def inc ((x i64)) -> i64 (+ x 1))\n       (def (pure-run N) ((rs (vec (Router !pure) N))) -> i64 (funcall (Router-h (vec-ref rs 0)) 41))\n       (pure-run (vec (make-Router inc) (make-Router (lambda ((x i64)) -> i64 (* x 2)))))",
+                          42n,
+                          xaeMakeEnv()
+                        ))
+                          ? (
+                            al_truthy(xaeAssertRun(
+                              "t12s-runtime-effect-poly-keeps-context",
+                              "(def (app !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (funcall f x))\n       (def sq ((x i64)) -> i64 (* x x))\n       (def main () -> i64 !io (+ (sq 2) (app (lambda ((x i64)) -> i64 (print-err x) x) 3)))\n       (main)",
+                              7n,
+                              xaeMakeEnv()
+                            ))
+                              ? xaeAssertRun(
+                                "t12s-roles-separate",
+                                "(def (f N E) ((v (vec E N)) (d E)) -> E (if (fx> (len v) 0) (vec-ref v 0) d)) (f (vec 5) 0)",
+                                5n,
+                                xaeMakeEnv()
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Suite 18 part 13: the static checks reject, before anything runs, the flows the compiler rejects, with the
+ * compiler's wording: a plain `sym` or an extra member into a singleton, a typed actor handle's protocol, an
+ * unindexed vector into a length-indexed parameter (the `!pure` router laundering case), an `!io` router literal
+ * or an untyped (`any`) value into a `!pure` router, length mismatches, and a header parameter used in both roles.
+ */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeTestT12StaticBad() {
+  return (
+    al_truthy(xaeAssertErrMsg(
+      "t12s-sym-return",
+      "(def wide ((s sym)) -> 'ok s) 1",
+      "Type error in wide: return expected 'ok, got sym",
+      xaeMakeEnv()
+    ))
+      ? (
+        al_truthy(xaeAssertErrMsg(
+          "t12s-eq-false-branch",
+          "(def g ((m 'get)) -> i64 1) (def f ((m (or 'get 'post))) -> i64 (if (eq m 'get) 0 (g m))) 1",
+          "argument to g expected 'get, got 'post",
+          xaeMakeEnv()
+        ))
+          ? (
+            al_truthy(xaeAssertErrMsg(
+              "t12s-pid-protocol",
+              "(def f ((p (pid 'get))) -> bool !actors (send (car (list p)) 'post)) 1",
+              "argument to send expected 'get, got 'post",
+              xaeMakeEnv()
+            ))
+              ? (
+                al_truthy(xaeAssertErrMsg(
+                  "t12s-router-laundering",
+                  "(struct (Router !e) (h (fn (i64) i64 !e))) (def io-fn ((x i64)) -> i64 !io (print \"PWNED\") x)\n       (def as-vec ((v vec)) -> vec v)\n       (def (pure-run N) ((rs (vec (Router !pure) N))) -> i64 (funcall (Router-h (vec-ref rs 0)) 41))\n       (def main () -> i64 !io (pure-run (as-vec (vec (make-Router io-fn))))) (main)",
+                  "argument to pure-run expected (vec (router ()) _), got vec",
+                  xaeMakeEnv()
+                ))
+                  ? (
+                    al_truthy(xaeAssertErrMsg(
+                      "t12s-router-literal-effect",
+                      "(struct (Router !e) (h (fn (i64) i64 !e))) (def io-fn ((x i64)) -> i64 !io (print \"PWNED\") x)\n       (def (pure-run N) ((rs (vec (Router !pure) N))) -> i64 (funcall (Router-h (vec-ref rs 0)) 41))\n       (def main () -> i64 !io (pure-run (vec (make-Router io-fn)))) (main)",
+                      "argument to pure-run expected (vec (router ()) _), got (vec (router !io))",
+                      xaeMakeEnv()
+                    ))
+                      ? (
+                        al_truthy(xaeAssertErrMsg(
+                          "t12s-router-any-param",
+                          "(struct (Router !e) (h (fn (i64) i64 !e))) (def pure-r ((r (Router !pure))) -> i64 (funcall (Router-h r) 41))\n       (def launder (x) -> i64 (pure-r x)) 1",
+                          "Type error in launder: argument to pure-r expected (router ()), got any",
+                          xaeMakeEnv()
+                        ))
+                          ? (
+                            al_truthy(xaeAssertErrMsg(
+                              "t12s-runtime-capability-stop",
+                              "(struct (Router !e) (h (fn (i64) i64 !e))) (def io-fn ((x i64)) -> i64 !io (print \"PWNED\") x)\n       (def pure-r ((r (Router !pure))) -> i64 (funcall (Router-h r) 41)) (def mk () (make-Router io-fn))\n       (def main () -> i64 !io (pure-r (mk))) (main)",
+                              "Capability error: print requires !io",
+                              xaeMakeEnv()
+                            ))
+                              ? (
+                                al_truthy(xaeAssertErrMsg(
+                                  "t12s-rigid-mismatch",
+                                  "(def (dot N) ((a (f64-vec N)) (b (f64-vec N))) -> f64 (f64-vec-dot a b))\n       (def (bad M N) ((a (f64-vec M)) (b (f64-vec N))) -> f64 (dot a b)) 1",
+                                  "length mismatch: m vs n",
+                                  xaeMakeEnv()
+                                ))
+                                  ? (
+                                    al_truthy(xaeAssertErrMsg(
+                                      "t12s-rigid-return-literal",
+                                      "(def (grow N) ((a (f64-vec N))) -> (f64-vec N) (f64-vec-from-list (list 1.0 2.0 3.0 4.0))) 1",
+                                      "Type error in grow: return expected (f64-vec n), got (f64-vec 4)",
+                                      xaeMakeEnv()
+                                    ))
+                                      ? xaeAssertErrMsg(
+                                        "t12s-role-clash",
+                                        "(def (bad A) ((a (f64-vec A)) (b A)) -> i64 1) 1",
+                                        "parameter a is used both as a vector length and as a value type",
+                                        xaeMakeEnv()
                                       )
                                       : null
                                   )

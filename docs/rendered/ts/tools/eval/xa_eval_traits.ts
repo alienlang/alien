@@ -698,6 +698,7 @@ export function xaeParseTraitHdr(hdr: unknown, smap: unknown): unknown {
       return xaeRaise(("Trait error: invalid type parameter " + tplow + " in trait " + low));
     } else if ((al_truthy(xaeSymBangP(head(hdr))) ||
       al_truthy(xaeUserTypeNameClashP(stringToSymbol(xaeBaseName(low)))) ||
+      al_truthy(xaeT15KwSymP(xaeBaseName(low))) ||
       (!al_truthy(xaeQualNameOkP(low))))) {
       return xaeRaise(("Trait error: invalid trait name " + low));
     } else if ((!(xaeLookupTrait(low, smap) === null))) {
@@ -1771,10 +1772,12 @@ export function xaeTypeUnstructList(xs: unknown, acc: unknown): unknown {
 
 /**
  * Alias-expanded, struct-unwrapped form of one side of an impl signature check, the type the compiler's
- * xa-tr-exp-ty gives it. A malformed annotation comes back unexpanded (the expander leaves it to validation).
+ * xa-tr-exp-ty gives it, with record fields in canonical key order (records are field-order insensitive). A
+ * malformed annotation comes back unexpanded (the expander leaves it to validation). The variables of `tpset` (a
+ * parameterized impl's own) shadow aliases of the same name, as in the compiler.
  */
-export function xaeImplSigType(texpr: unknown, smap: unknown): unknown {
-  return xaeTypeUnstruct(xaeExpandType(texpr, smap, new Map(), new Map(), new Map()));
+export function xaeImplSigType(texpr: unknown, smap: unknown, tpset: unknown): unknown {
+  return xaeT15CanonTy(xaeTypeUnstruct(xaeExpandType(texpr, smap, tpset, new Map(), new Map())));
 }
 
 /**
@@ -1786,13 +1789,21 @@ export function xaeImplSigType(texpr: unknown, smap: unknown): unknown {
  * before any later parameter validation. An alias arity error in the annotation is raised by the expansion, as
  * in the compiler. `pre` names the offending position and `verb` carries the compiler's wording for it. Wave-T11
  * makes positively occurring effect arguments covariant: an impl return may narrow the trait's effects and an impl
- * parameter may widen them (xae-ty-flows-p), so only the unsound direction is the mismatch.
+ * parameter may widen them (xae-ty-flows-p), so only the unsound direction is the mismatch. As in the compiler, the
+ * trait type is alias-expanded with its own parameter shadowing aliases before the target is substituted, and the
+ * impl's variables `btp` shadow aliases on the impl side.
  */
-export function xaeImplChkType(actual: unknown, expected: unknown, pre: string, verb: string, tname: string, ty: string, tp: string, tysym: unknown, smap: unknown, isRet: boolean): unknown {
-  const want = xaeImplSigType(xaeSubstTparam(expected, tp, tysym), smap);
+export function xaeImplChkType(actual: unknown, expected: unknown, pre: string, verb: string, tname: string, ty: string, tp: string, tysym: unknown, smap: unknown, isRet: boolean, btp: unknown): unknown {
+  const want = xaeImplSigType(xaeSubstTparam(xaeExpandType(
+    xaeT15rStripRefine(expected, smap, mapPut(new Map(), tp, true)),
+    smap,
+    mapPut(new Map(), tp, true),
+    new Map(),
+    new Map()
+  ), tp, tysym), smap, btp);
   if ((al_truthy(xaeTypeTreeProperP([actual])) &&
     al_truthy((() => {
-      const got = xaeImplSigType(actual, smap);
+      const got = xaeImplSigType(xaeT15rStripRefine(actual, smap, btp), smap, btp);
       if (al_truthy(isRet)) {
         return xaeTyFlowsP(got, want, smap);
       } else {
@@ -1810,7 +1821,7 @@ export function xaeImplChkType(actual: unknown, expected: unknown, pre: string, 
  * A `(name type pred)` entry is an inline parameter refinement (Wave-T11): its type is checked here and the
  * predicate becomes a `requires` of the lowered method, exactly as it does on a plain typed `def`.
  */
-export function xaeImplChkParamTypes(ps: unknown, sigs: unknown, mlow: string, tname: string, ty: string, tp: string, tysym: unknown, smap: unknown): unknown {
+export function xaeImplChkParamTypes(ps: unknown, sigs: unknown, mlow: string, tname: string, ty: string, tp: string, tysym: unknown, smap: unknown, btp: unknown): unknown {
   if (((!pairp(ps)) || (!pairp(sigs)))) {
     return true;
   } else if (((!pairp(head(ps))) ||
@@ -1822,8 +1833,8 @@ export function xaeImplChkParamTypes(ps: unknown, sigs: unknown, mlow: string, t
     (head(head(ps)) === null))) {
     return xaeRaise(("Impl error: method " + mlow + " of trait " + tname + " for " + ty + " requires typed parameters"));
   } else {
-    xaeImplChkType(head(tail(head(ps))), head(tail(head(sigs))), ("parameter " + stringDowncase(al_str(head(head(ps)))) + " of method " + mlow), "must have type", tname, ty, tp, tysym, smap, null);
-    return xaeImplChkParamTypes(tail(ps), tail(sigs), mlow, tname, ty, tp, tysym, smap);
+    xaeImplChkType(head(tail(head(ps))), head(tail(head(sigs))), ("parameter " + stringDowncase(al_str(head(head(ps)))) + " of method " + mlow), "must have type", tname, ty, tp, tysym, smap, null, btp);
+    return xaeImplChkParamTypes(tail(ps), tail(sigs), mlow, tname, ty, tp, tysym, smap, btp);
   }
 }
 
@@ -1940,8 +1951,8 @@ export function xaeImplBuildMethod(dform: unknown, rec: unknown, tname: string, 
       const treqs = xaeTraitCtrPreds(tctrs, "requires", binds, null);
       const tens = xaeTraitCtrPreds(tctrs, "ensures", binds, null);
       const _ar = xaeImplChkArity(params, rec, mlow, tname, ty);
-      const _pt = xaeImplChkParamTypes(params, al_at(rec, 1n), mlow, tname, ty, tp, tysym, smap);
-      const _rt = xaeImplChkType(ret, head(xaeSplitRetRefinement(al_at(rec, 2n), smap, btp)), ("method " + mlow), "must return", tname, ty, tp, tysym, smap, true);
+      const _pt = xaeImplChkParamTypes(params, al_at(rec, 1n), mlow, tname, ty, tp, tysym, smap, btp);
+      const _rt = xaeImplChkType(ret, head(xaeSplitRetRefinement(al_at(rec, 2n), smap, btp)), ("method " + mlow), "must return", tname, ty, tp, tysym, smap, true, btp);
       const _ec = (
         al_truthy(xaeEffSameP(xaeDefunCapSpec(tail(tail(after))), al_at(rec, 3n)))
           ? true
@@ -1962,7 +1973,7 @@ export function xaeImplBuildMethod(dform: unknown, rec: unknown, tname: string, 
       const _dv = xaeValidateExprsTypes(decs, smap, btp, new Map());
       const sh0 = xaeXatShadowParams(params, new Map(), btp, smap);
       const _au = xaeXatAuditDefParts(body, reqs, ens, decs, sh0, xaeXatDeclTyname(ret, btp, smap), smap, null);
-      return xaeMakeCloTr(
+      return xaeMakeCloTrc(
         al_at(pinfo, 0n),
         body,
         ((al_len(btp) === 0n) ? null : [cons(sym("__xa_tscope"), cons(btp, new Map()))]),
@@ -1973,7 +1984,8 @@ export function xaeImplBuildMethod(dform: unknown, rec: unknown, tname: string, 
         decs,
         xaeOptPts(xaeParamsPtypes(params, btp, smap)),
         xaeRetMarker(ret, btp, smap),
-        -1n
+        -1n,
+        xaeCapsSpecMask(xaeDefunCapSpec(tail(tail(after))), new Map(), true)
       );
     }
   }
@@ -2436,10 +2448,16 @@ export function xaeImplChkComplete(ms: unknown, tbl: unknown, tname: string, ty:
 /**
  * Evaluates an `(impl (Trait Type) (def m ...) ...)` declaration: validates the target type, rejects duplicate or
  * unknown traits, checks every method against the trait signature, and registers the impl for dispatch. The
- * parameterized `(impl ((a Ord) ...) (Trait (Ctor a ...)) ...)` shape is handled by xae-eval-impl-par.
+ * parameterized `(impl ((a Ord) ...) (Trait (Ctor a ...)) ...)` shape is handled by xae-eval-impl-par. A structural
+ * record target is rejected first, with the compiler's wording, whichever shape the impl has.
  */
 export function xaeEvalImpl(args: unknown, genv: unknown): unknown {
-  if (al_truthy(xaeT15ImplNeedsMpP(args, xaeGenvStructs(genv)))) {
+  if (al_truthy((() => {
+    xaeT15rChkRecTargets(args, xaeGenvStructs(genv));
+    return null;
+  })())) {
+    return null;
+  } else if (al_truthy(xaeT15ImplNeedsMpP(args, xaeGenvStructs(genv)))) {
     return xaeT15EvalImpl(args, genv);
   } else if ((al_truthy(xaeImplParFormP(args)) &&
     (!(al_truthy(xaeImplPlainHdrP(head(args), xaeGenvStructs(genv))))))) {

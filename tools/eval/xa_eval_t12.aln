@@ -1073,9 +1073,11 @@
         (xae-t12-chk-aliases (cdr forms) smap rtab)))))
 
 ;; Runs the Wave-T12 static audits over a whole expanded program, after type declarations are prescanned and
-;; every annotation has already been validated.
+;; every annotation has already been validated. The singleton-symbol and length-variable flow checks
+;; (`xae-t12s-program`, tools/eval/xa_eval_t12s.aln) run last.
 (def xae-t12-static-program (forms smap)
   (progn
     (xae-t12-chk-aliases forms smap (xae-t12-collect-ref-aliases forms smap (map)))
     (xae-t12-walk-list forms (map) (xae-t12-collect-noms forms (map) smap) smap
-      (xae-t12-collect-fsigs forms (map)))))
+      (xae-t12-collect-fsigs forms (map)))
+    (xae-t12s-program forms smap)))

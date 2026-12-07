@@ -1807,7 +1807,7 @@ def xal_xif_valid_meta_p(m: str) -> bool:
                                                 )
                                                 if al_num_eq(xal_list_len(f), 6)
                                                 else None
-                                            ) if al_equal(h, "__xa_mod_meta") else (xal_xif_valid_meta2_p(h, m, f) if al_truthy(xal_t15_member_p(h, ["__xa_trait_meta2", "__xa_impl_meta2", "__xa_xif_feat"])) else None))))))))))))
+                                            ) if al_equal(h, "__xa_mod_meta") else (xal_xif_valid_meta2_p(h, m, f) if al_truthy(xal_t15_member_p(h, ["__xa_trait_meta2", "__xa_impl_meta2", "__xa_xif_feat"])) else (xal_xu_valid_p(h, m, f) if al_truthy(xal_xu_head_p(h)) else None)))))))))))))
                                     )(string_downcase(str(head(f))))
                                     if symbolp(head(f))
                                     else None
@@ -3267,6 +3267,8 @@ def xal_xif_meta_name(m: str):
 def xal_xif_meta_dup_key(m: str):
     if al_truthy(xal_t15_member_p(xal_t15_meta_head(m), ["__xa_impl_meta2", "__xa_xif_feat"])):
         return None
+    elif al_truthy(xal_xu_head_p(xal_t15_meta_head(m))):
+        return xal_xu_dup_key(m)
     else:
         return xal_xif_meta_dup_key_1(m)
 
@@ -3304,6 +3306,10 @@ def xal_xif_dup_kind_msg(kind: str) -> str:
         return "Link error: duplicate impl of trait "
     elif al_equal(kind, "tgen"):
         return "Link error: duplicate constrained generic template "
+    elif al_equal(kind, "pimpl"):
+        return "Link error: duplicate parameterized impl template transport of trait "
+    elif al_equal(kind, "tdef"):
+        return "Link error: duplicate default method template of trait "
     else:
         return "Link error: duplicate struct/data type "
 
@@ -3709,7 +3715,7 @@ def xal_imported_descs(names: XalStrlist, tname: str, acc: list[Any]) -> list[An
 # Enforce that every module and struct/data/type name across the manifest is defined by at most one unit.
 def xal_xif_dup_check(i: int, n: int, imap: XalIdxvecmap, paths: XalStrlist, seen: XalIntmap):
     if (i >= n):
-        return xal_t15_overlap_check(0, n, imap, paths, None)
+        return xal_xu_coherence(n, imap, paths)
     else:
         r = xal_xif_dup_metas(al_at(imap.get(i), 1), i, paths, seen)
         if al_truthy(head(r)):

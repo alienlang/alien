@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T15: the same alias shadowing in a multi-parameter impl: the method return written as a is the impl
+;; variable, not the alias (type a str), so it does not match the trait's instantiated str return.
+(type a str)
+(struct (Box x) (v x))
+(trait (Ad q u) (ad ((p q) (n u)) -> str))
+(impl (a) (Ad (Box a) i64) (def ad ((p (Box a)) (n i64)) -> a (box-v p)))
+(def g ((b (Box str))) -> str (ad b 1))
+(def main () -> str (g (make-box "s")))

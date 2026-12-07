@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 111 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 112 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -767,21 +767,29 @@ pub fn xa_trat_collect_projs(stk: Val, tps: Val, ctx: Val, seen: Val, acc: Val) 
 }
 
 /// Adds each synthetic parameter of `projs` (not fixed by an equality constraint) to the abstract mode map with the
-/// bounds its associated type declares, returning `(mode-map . header-symbols)`.
+/// bounds its associated type declares, returning `(mode-map . header-symbols)`. A projection that normalized to a
+/// plain type (the binding of the parameterized impl a default method's check copy belongs to) needs none.
 pub fn xa_trat_add_skolems(projs: Val, tps: Val, ctx: Val, hs: Val) -> Val {
     if projs.is_none() {
         cons(tps, reverse(hs))
+    } else if pairp(head(projs)).is_none() {
+        xa_trat_add_skolems(tail(projs), tps, ctx, hs)
     } else {
-        let p = head(projs);
-        let eh = xa_avl_get(" ?eqs", tps);
-        let fixed = (if al_truthy(&(eh)) { xa_trat_eq_lookup(xa_tr_ty_key(p), tail(eh)) } else { None });
-        let nm = xa_trat_skolem_name(p);
-        let bs = xa_trat_assoc_bounds(string_downcase(head(p).to_string()), ctx);
-        if (al_truthy(&(fixed)) || al_truthy(&(xa_str_in_list_p(nm, xa_trat_sym_names(hs, None))))) {
-            xa_trat_add_skolems(tail(projs), tps, ctx, hs)
-        } else {
-            xa_trat_add_skolems(tail(projs), xa_avl_put(nm, bs, tps), ctx, cons(string_to_symbol(nm), hs))
-        }
+        xa_trat_add_skolems_1(projs, tps, ctx, hs)
+    }
+}
+
+/// One projection of `xa-trat-add-skolems`.
+pub fn xa_trat_add_skolems_1(projs: Val, tps: Val, ctx: Val, hs: Val) -> Val {
+    let p = head(projs);
+    let eh = xa_avl_get(" ?eqs", tps);
+    let fixed = (if al_truthy(&(eh)) { xa_trat_eq_lookup(xa_tr_ty_key(p), tail(eh)) } else { None });
+    let nm = xa_trat_skolem_name(p);
+    let bs = xa_trat_assoc_bounds(string_downcase(head(p).to_string()), ctx);
+    if (al_truthy(&(fixed)) || al_truthy(&(xa_str_in_list_p(nm, xa_trat_sym_names(hs, None))))) {
+        xa_trat_add_skolems(tail(projs), tps, ctx, hs)
+    } else {
+        xa_trat_add_skolems(tail(projs), xa_avl_put(nm, bs, tps), ctx, cons(string_to_symbol(nm), hs))
     }
 }
 
@@ -1650,15 +1658,16 @@ pub fn xa_trmp_gen_ident(txt: Val) -> Val {
 
 /// `CAP_EXPORT __xat_gid:<fn> <identity>` object lines for every compiler-generated (`__xat_`) function of a unit:
 /// the generated-body identity the linker requires to agree before it folds two units' definitions of one
-/// generated symbol (carried in the CAP_EXPORT table under a name no function can take).
-pub fn xa_trmp_fmt_gen_idents(names: Val, funs: Val, sigs: Val, objid: Val, acc: Val) -> Val {
+/// generated symbol (carried in the CAP_EXPORT table under a name no function can take). `gctx` is the identity
+/// context of `xa-trxu-gid-ctx`, which gives the members of a recursive generated group their group identity.
+pub fn xa_trmp_fmt_gen_idents(names: Val, funs: Val, gctx: Val, objid: Val, acc: Val) -> Val {
     if names.is_none() {
         acc
     } else {
         let nm = head(names);
         let low = string_downcase(nm);
         let hit = (if (string_find(low, "__xat_", 0) >= 0) { xa_sb_get(nm, funs) } else { None });
-        xa_trmp_fmt_gen_idents(tail(names), funs, sigs, objid, if hit.is_none() {
+        xa_trmp_fmt_gen_idents(tail(names), funs, gctx, objid, if hit.is_none() {
             acc
         } else {
             cons(
@@ -1666,7 +1675,7 @@ pub fn xa_trmp_fmt_gen_idents(names: Val, funs: Val, sigs: Val, objid: Val, acc:
                     "CAP_EXPORT ",
                     xa_xao_esc(concat("__xat_gid:", low)),
                     " ",
-                    (xa_trmp_gid_of(nm, hit, sigs, objid)).to_string(),
+                    (xa_trxu_gid(nm, hit, gctx, objid)).to_string(),
                     "\n"
                 ),
                 acc
@@ -1697,7 +1706,7 @@ pub fn xa_trmp_trait_meta_head_p(mh: Val) -> Val {
 
 /// XAO1 CAP_EXPORT lines of a unit's public functions followed by its generated-body identities.
 pub fn xa_trmp_fmt_cap_gid(pubs: Val, mod_: Val, objid: Val, acc: Val) -> Val {
-    xa_trmp_fmt_gen_idents(xa_cmod_xcmfunord(mod_), xa_cmod_xcmfuns(mod_), xa_trmp_gid_sigs(mod_), objid, xa_xao_fmt_cap_exports(pubs, mod_, acc))
+    xa_trmp_fmt_gen_idents(xa_cmod_xcmfunord(mod_), xa_cmod_xcmfuns(mod_), xa_trxu_gid_ctx(xa_cmod_xcmfunord(mod_), xa_cmod_xcmfuns(mod_), xa_trmp_gid_sigs(mod_), objid), objid, xa_xao_fmt_cap_exports(pubs, mod_, acc))
 }
 
 /// Function signature table of a unit (`xa-cmod-typtbl`), whose parameter and return types join each identity.
@@ -1712,22 +1721,22 @@ pub fn xa_trmp_gid_sigs(mod_: Val) -> Val {
 
 /// XAO7 CAP_EXPORT map of a unit: its public functions' capability masks plus its generated-body identities.
 pub fn xa_trmp_cexp_gid(pubs: Val, mod_: Val, objid: Val) -> Val {
-    xa_trmp_gen_ident_put(xa_cmod_xcmfunord(mod_), xa_cmod_xcmfuns(mod_), xa_trmp_gid_sigs(mod_), objid, xa_xao6_collect_cexp(pubs, mod_, HashMap::new()))
+    xa_trmp_gen_ident_put(xa_cmod_xcmfunord(mod_), xa_cmod_xcmfuns(mod_), xa_trxu_gid_ctx(xa_cmod_xcmfunord(mod_), xa_cmod_xcmfuns(mod_), xa_trmp_gid_sigs(mod_), objid), objid, xa_xao6_collect_cexp(pubs, mod_, HashMap::new()))
 }
 
 /// Puts the generated-body identity of every compiler-generated (`__xat_`) function of a unit into an XAO7
 /// CAP_EXPORT map under `__xat_gid:<fn>` (the binary-object twin of `xa-trmp-fmt-gen-idents`).
-pub fn xa_trmp_gen_ident_put(names: Val, funs: Val, sigs: Val, objid: Val, mp: Val) -> Val {
+pub fn xa_trmp_gen_ident_put(names: Val, funs: Val, gctx: Val, objid: Val, mp: Val) -> Val {
     if names.is_none() {
         mp
     } else {
         let nm = head(names);
         let low = string_downcase(nm);
         let hit = (if (string_find(low, "__xat_", 0) >= 0) { xa_sb_get(nm, funs) } else { None });
-        xa_trmp_gen_ident_put(tail(names), funs, sigs, objid, if hit.is_none() {
+        xa_trmp_gen_ident_put(tail(names), funs, gctx, objid, if hit.is_none() {
             mp
         } else {
-            map_put(mp, concat("__xat_gid:", low), xa_trmp_gid_of(nm, hit, sigs, objid))
+            map_put(mp, concat("__xat_gid:", low), xa_trxu_gid(nm, hit, gctx, objid))
         })
     }
 }

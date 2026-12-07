@@ -199,24 +199,31 @@
 (def- xae-genv-mark-hot-if ((sym sym) (genv vec)) -> vec
   (if (and (fx= (xae-genv-hot-redef genv) 0) (xae-hot-bi-p sym)) (put genv 16 1) genv))
 
-;; Builds an interpreted closure carrying contracts, type guards, and optional &rest index in a uniform 13-slot vector.
-(def xae-make-clo-tr (params body (lenv xae-lenv) (genv vec) name reqs ens decs ptypes rt (rest-idx i64)) -> xae-callable
+;; Builds an interpreted closure carrying contracts, type guards, and optional &rest index in a uniform 14-slot vector
+;; whose last slot is the declared capability mask the call narrows the capability context to (-1: no narrowing).
+(def xae-make-clo-trc (params body (lenv xae-lenv) (genv vec) name reqs ens decs ptypes rt (rest-idx i64) caps)
+  -> xae-callable
   (let* ((f0 (xae-clo-flags reqs ens decs ptypes rt rest-idx))
          (f1 (if (or (xae-any-hot-bi-p params) (xae-lenv-has-hot-bi-p lenv nil)) (fxor f0 32) f0))
-         (desc (vec 'xae-clo params body lenv genv name reqs ens decs ptypes rt f1 rest-idx)))
+         (desc (vec 'xae-clo params body lenv genv name reqs ens decs ptypes rt f1 rest-idx caps)))
     (lambda () desc)))
+
+;; Builds an interpreted closure that keeps its caller's capability context (impl methods, accessors, wrappers).
+(def xae-make-clo-tr (params body (lenv xae-lenv) (genv vec) name reqs ens decs ptypes rt (rest-idx i64)) -> xae-callable
+  (xae-make-clo-trc params body lenv genv name reqs ens decs ptypes rt rest-idx -1))
 
 ;; Builds a non-variadic interpreted closure carrying contracts plus parameter/return runtime type guards.
 (def xae-make-clo-t (params body (lenv xae-lenv) (genv vec) name reqs ens decs ptypes rt) -> xae-callable
   (xae-make-clo-tr params body lenv genv name reqs ens decs ptypes rt -1))
 
 ;; Builds an anonymous `lambda` closure: flags bit 3 (8) marks a typed lambda, whose parameter guards fail with compiled
-;; code's lambda-specific message (a def may itself be named |<lambda>|, so the name cannot tell them apart).
+;; code's lambda-specific message (a def may itself be named |<lambda>|, so the name cannot tell them apart). A lambda
+;; keeps the capability context of whoever calls it, as its latent effects are charged to that caller.
 (def xae-make-lam-clo (params body (lenv xae-lenv) (genv vec) ptypes rt (rest-idx i64)) -> xae-callable
   (let* ((f0 (xae-clo-flags nil nil nil ptypes rt rest-idx))
          (f1 (if (null ptypes) f0 (fxor f0 8)))
          (f2 (if (or (xae-any-hot-bi-p params) (xae-lenv-has-hot-bi-p lenv nil)) (fxor f1 32) f1))
-         (desc (vec 'xae-clo params body lenv genv "<lambda>" nil nil nil ptypes rt f2 rest-idx)))
+         (desc (vec 'xae-clo params body lenv genv "<lambda>" nil nil nil ptypes rt f2 rest-idx -1)))
     (lambda () desc)))
 
 ;; Builds an interpreted closure with requires, ensures, and decreases contracts (no runtime type guards).
@@ -258,7 +265,7 @@
          (and (vecp desc) (fx>= (len desc) 2) (eq (at desc 0) xae-future-sentinel)))))
 
 ;; genv slots: bindings, node, peers, crashed, child, structs, stash, env-id, depth, contracts,
-;; pending return guards, future cache, barrier, try-depth, nest-try, arena-depth, hot-redef, map mode.
+;; pending return guards, future cache, barrier, try-depth, nest-try, arena-depth, hot-redef, map mode, capability context.
 ;; Reads the global symbol-to-value binding map from evaluator state.
 (def- xae-genv-bindings ((genv vec)) -> xae-sym-map (at genv 0))
 ;; Reads the local distributed-actor node descriptor from evaluator state.
@@ -329,6 +336,12 @@
 (def xae-genv-with-nest-try ((genv vec) (nt i64)) -> vec (put genv 14 nt))
 ;; Returns updated evaluator state with the active with-arena nesting depth updated.
 (def xae-genv-with-arena-depth ((genv vec) (nad i64)) -> vec (put genv 15 nad))
+;; Reads the running function's capability context (slot 18): the compiler's capability bitmask (`xa-cap-one-mask`)
+;; of the effects the running user function may perform, with bit 256 marking a `!dyn` trust region (see
+;; `xae-caps-narrow` in tools/eval/xa_eval_caps.aln). A fresh environment allows every capability.
+(def xae-genv-caps ((genv vec)) -> i64 (vec-get-or genv 18 (xae-caps-all)))
+;; Returns updated evaluator state with a replaced capability context.
+(def xae-genv-with-caps ((genv vec) (c i64)) -> vec (put genv 18 c))
 
 ;; Searches lexical bindings by symbol identity. Two entries per turn reduce loop overhead on misses.
 (def (xae-lenv-find k v) ((sym k) (lenv (list (pair k v)))) -> any
@@ -1496,7 +1509,8 @@
          (vec-get-or desc 9 nil)
          rt-wire
          is-lam
-         (vec-get-or desc 12 -1))))
+         (vec-get-or desc 12 -1)
+         (vec-get-or desc 13 -1))))
 
 ;; Snapshots pure values, builtins, futures, and closures (up to bounded depth) from a lexical env for child actors.
 (def xae-snap-lenv ((lenv xae-lenv) (depth i64) (acc xae-lenv)) -> xae-lenv
@@ -1582,7 +1596,8 @@
          (xae-genv-node genv)
          (xae-genv-peers genv)
          (xae-genv-structs genv)
-         (xae-genv-ctr genv))))
+         (xae-genv-ctr genv)
+         (xae-genv-caps genv))))
 
 ;; Reconstructs a live lexical environment from a spawned actor's serialized closure snapshot.
 (def xae-restore-lenv ((entries xae-lenv) (genv vec) (acc xae-lenv)) -> xae-lenv
@@ -1619,7 +1634,8 @@
               (rest-idx (vec-get-or sval 10 -1)))
          (if is-lam
            (xae-make-lam-clo (at sval 1) (at sval 2) rlenv genv ptypes rt rest-idx)
-           (xae-make-clo-tr (at sval 1) (at sval 2) rlenv genv (at sval 4) reqs ens nil ptypes rt rest-idx)))))))
+           (xae-make-clo-trc (at sval 1) (at sval 2) rlenv genv (at sval 4) reqs ens nil ptypes rt rest-idx
+             (vec-get-or sval 11 -1))))))))
 
 ;; Populates a newly spawned child actor's global environment from the parent's binding snapshot.
 (def xae-restore-genv-loop ((snap-map xae-sym-map) (ks xae-sym-list) (genv vec)) -> vec
@@ -1636,7 +1652,7 @@
          (cg1 (xae-genv-with-node cg0 (at genv-snap 1)))
          (cg2 (xae-genv-with-peers cg1 (at genv-snap 2)))
          (cg3 (xae-genv-with-structs cg2 (at genv-snap 3)))
-         (cg4 (xae-genv-with-ctr cg3 (at genv-snap 4)))
+         (cg4 (xae-genv-with-caps (xae-genv-with-ctr cg3 (at genv-snap 4)) (vec-get-or genv-snap 5 (xae-caps-all))))
          (smap (at genv-snap 0))
          (cgenv (xae-restore-genv-loop smap (map-keys smap) cg4))
          (fn (xae-restore-val fn-snap cgenv))

@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,notc
+;; regress: modes=o1,o2,gc64k,eval,notc
 ;; Wave-T15 Feature B: unannotated functions returning literal records get the widened `map` return guard, so
 ;; mutual tail calls among them run in constant space.
 (def ping ((n i64)) (if (fx= n 0) (map ':who 'ping) (pong (fx- n 1))))

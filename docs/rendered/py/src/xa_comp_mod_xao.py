@@ -1657,7 +1657,10 @@ def xa_xao_chk_ifitems(xs):
                                                                     (xa_tgx_valid_meta_p(m) if al_equal(mh, "__xa_tgen_meta") else None),
                                                                     lambda: al_or(
                                                                         (xa_tgx_valid_none_p(m) if al_equal(mh, "__xa_tgen_none") else None),
-                                                                        lambda: (al_equal(mh, "__xa_xif_feat") and al_equal(tail(m), ["t15"]))
+                                                                        lambda: al_or(
+                                                                            (xa_trxu_valid_meta_p(m) if al_truthy(xa_trxu_meta_p(m)) else None),
+                                                                            lambda: (al_equal(mh, "__xa_xif_feat") and al_equal(tail(m), ["t15"]))
+                                                                        )
                                                                     )
                                                                 )
                                                             )

@@ -2138,7 +2138,10 @@ xal_xif_valid_meta_p(M) ->
                                                                                                         end;
                                                                                                         false -> case al_truthy(xal_t15_member_p(H, ["__xa_trait_meta2", "__xa_impl_meta2", "__xa_xif_feat"])) of
                                                                                                             true -> xal_xif_valid_meta2_p(H, M, F);
-                                                                                                            false -> nil
+                                                                                                            false -> case al_truthy(xal_xu_head_p(H)) of
+                                                                                                                true -> xal_xu_valid_p(H, M, F);
+                                                                                                                false -> nil
+                                                                                                            end
                                                                                                         end
                                                                                                     end
                                                                                                 end
@@ -4372,7 +4375,10 @@ xal_xif_meta_name(M) ->
 xal_xif_meta_dup_key(M) ->
     case al_truthy(xal_t15_member_p(xal_t15_meta_head(M), ["__xa_impl_meta2", "__xa_xif_feat"])) of
         true -> nil;
-        false -> xal_xif_meta_dup_key_1(M)
+        false -> case al_truthy(xal_xu_head_p(xal_t15_meta_head(M))) of
+            true -> xal_xu_dup_key(M);
+            false -> xal_xif_meta_dup_key_1(M)
+        end
     end.
 
 %% Duplicate key of a Wave-T11 record (`xal-xif-meta-dup-key`; a meta2 impl is covered by the overlap pass).
@@ -4422,7 +4428,13 @@ xal_xif_dup_kind_msg(Kind) ->
             true -> "Link error: duplicate impl of trait ";
             false -> case (Kind =:= "tgen") of
                 true -> "Link error: duplicate constrained generic template ";
-                false -> "Link error: duplicate struct/data type "
+                false -> case (Kind =:= "pimpl") of
+                    true -> "Link error: duplicate parameterized impl template transport of trait ";
+                    false -> case (Kind =:= "tdef") of
+                        true -> "Link error: duplicate default method template of trait ";
+                        false -> "Link error: duplicate struct/data type "
+                    end
+                end
             end
         end
     end.
@@ -4957,7 +4969,7 @@ xal_imported_descs(Names, Tname, Acc) ->
 % -spec xal_xif_dup_check(integer(), integer(), xal_idxvecmap(), xal_strlist(), xal_intmap()) -> any().
 xal_xif_dup_check(I, N, Imap, Paths, Seen) ->
     case (I >= N) of
-        true -> xal_t15_overlap_check(0, N, Imap, Paths, nil);
+        true -> xal_xu_coherence(N, Imap, Paths);
         false ->
             R = xal_xif_dup_metas(al_at(maps:get(I, Imap, nil), 1), I, Paths, Seen),
             case al_truthy(al_car(R)) of

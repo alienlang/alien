@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 246 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 247 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1169,9 +1169,19 @@ def xa_tr_find_method(recs, mlow):
     else:
         return xa_tr_find_method(tail(recs), mlow)
 
+# Lowercase names of a parameterized impl's type parameters, read from its lowered header parameters `hps` (`a` or
+# `(a Trait ...)`), so the impl's method signatures expand aliases with those variables shadowing same-named aliases.
+def xa_tr_hps_names(hps, acc):
+    if (pairp(hps) is None):
+        return reverse(acc)
+    elif pairp(head(hps)):
+        return xa_tr_hps_names(tail(hps), cons(string_downcase(str(head(head(hps)))), acc))
+    else:
+        return xa_tr_hps_names(tail(hps), cons(string_downcase(str(head(hps))), acc))
+
 # Validates that an impl method's declared parameters match the trait signature at the target type, both sides
-# compared after type alias expansion.
-def xa_tr_chk_params(ips, tps, tp, tysym, mdisp, tdisp, tydisp, i, ctx):
+# compared after type alias expansion (the impl's type variables `tvs` shadowing aliases of the same name).
+def xa_tr_chk_params(ips, tps, tp, tysym, mdisp, tdisp, tydisp, i, ctx, tvs):
     if ((ips is None) and (tps is None)):
         return True
     elif ((ips is None) or (tps is None)):
@@ -1186,10 +1196,10 @@ def xa_tr_chk_params(ips, tps, tp, tysym, mdisp, tdisp, tydisp, i, ctx):
         )
         _ty = (
             True
-            if al_equal(xa_tr_ty_key(xa_tr_exp_ty(nth(1, ip), None, ctx)), xa_tr_ty_key(want))
+            if al_equal(xa_tr_ty_key(xa_tr_exp_ty(nth(1, ip), tvs, ctx)), xa_tr_ty_key(want))
             else raise_err(("Impl error: parameter " + (str(head(ip)) + (" of method " + (mdisp + (" of trait " + (tdisp + (" for " + (tydisp + (" must have type " + xa_tr_ty_show(want)))))))))))
         )
-        return xa_tr_chk_params(tail(ips), tail(tps), tp, tysym, mdisp, tdisp, tydisp, (i + 1), ctx)
+        return xa_tr_chk_params(tail(ips), tail(tps), tp, tysym, mdisp, tdisp, tydisp, (i + 1), ctx, tvs)
 
 # Generated name of one lowered impl method: the shared `__xat_impl_` contract for a concrete target, or the
 # `__xat_bimpl_` template name when `hps` names the type parameters of a parameterized impl.
@@ -1258,11 +1268,12 @@ def xa_tr_lower_method(d, trec, tlow, tdisp, tycomp, tydisp, tysym, hps, seen, c
         if al_truthy(xa_tr_params_bind_result_p(ips))
         else True
     )
-    _p = xa_tr_chk_params(ips, nth(2, mrec), tp, tysym, mdisp, tdisp, tydisp, 0, ctx)
+    tvs = xa_tr_hps_names(hps, None)
+    _p = xa_tr_chk_params(ips, nth(2, mrec), tp, tysym, mdisp, tdisp, tydisp, 0, ctx, tvs)
     want = xa_tr_subst_tp(nth(3, mrec), tp, tysym)
     _rt = (
         True
-        if al_equal(xa_tr_ty_key(xa_tr_exp_ty(rawret, None, ctx)), xa_tr_ty_key(want))
+        if al_equal(xa_tr_ty_key(xa_tr_exp_ty(rawret, tvs, ctx)), xa_tr_ty_key(want))
         else raise_err(("Impl error: method " + (mdisp + (" of trait " + (tdisp + (" for " + (tydisp + (" must return " + xa_tr_ty_show(want)))))))))
     )
     _ef = (
@@ -1481,7 +1492,7 @@ def xa_tr_inherit_methods(recs, seen, tlow, tp, tdisp, tycomp, tydisp, tysym, hp
     elif al_truthy(xa_sb_has_p(nth(0, head(recs)), seen)):
         return xa_tr_inherit_methods(tail(recs), seen, tlow, tp, tdisp, tycomp, tydisp, tysym, hps, ctx, acc)
     elif (xa_nth_safe(7, head(recs)) is None):
-        raise RuntimeError(("Impl error: impl of trait " + (tdisp + (" for " + (tydisp + (" is missing method " + nth(1, head(recs))))))))
+        return xa_tr_inherit_methods(tail(recs), seen, tlow, tp, tdisp, tycomp, tydisp, tysym, hps, ctx, cons(xa_trxu_inherit_x(head(recs), tlow, tp, tdisp, tycomp, tydisp, tysym, hps, ctx), acc))
     else:
         return xa_tr_inherit_methods(tail(recs), seen, tlow, tp, tdisp, tycomp, tydisp, tysym, hps, ctx, cons(xa_tr_default_def(head(recs), tlow, tp, tycomp, tysym, hps, ctx), acc))
 
@@ -2068,7 +2079,7 @@ def xa_tr_pass_a(forms, seedctx):
     r = xa_tr_lower_loop(forms, xa_tr_collect_traits(forms, xa_tr_collect_types(forms, ctx0)), None)
     _sup = xa_tr_chk_supers(xa_tr_impl_notes(tail(r)), tail(r))
     _msup = xa_trmp_chk_supers(xa_trmp_notes(tail(r)), tail(r))
-    return r
+    return xa_trxu_pass_a_post(forms, r)
 
 # Renders one trait method as its metadata tuple `(<method> ((<param> <type>) ...) <ret> (<effect> ...))`, with a
 # fifth `((requires ...) (ensures ...) ...)` slot when the method declares contracts, so an impl in a sibling
@@ -2474,6 +2485,8 @@ def xa_tr_seed_loop(forms, ctx):
                 return xa_tr_seed_loop(tail(forms), xa_trmp_seed_trait2(f, ctx))
             elif al_equal(hn, "__xa_impl_meta2"):
                 return xa_tr_seed_loop(tail(forms), xa_trmp_seed_impl2(f, ctx))
+            elif al_truthy(xa_trxu_tdef_head_p(hn)):
+                return xa_tr_seed_loop(tail(forms), xa_trxu_seed_tdef(f, ctx))
             elif (al_equal(hn, "__xa_struct_meta") and stringp(nth(1, f))):
                 low = string_downcase(nth(1, f))
                 return xa_tr_seed_loop(tail(forms), xa_avl_put(("mk:make-" + low), low, xa_avl_put(("ty:" + low), low, ctx)))
@@ -2769,18 +2782,21 @@ def xa_tgx_private_fns(ks, dtab, privmap, acc):
 # Plans a unit's cross-unit templates from its forms before Pass B: `(records linked private)`, the published
 # records, every unit function they call and the private ones among those. Interface derivation and the unit's
 # own compile both call it on the same expansion, so the interface promises exactly the symbols the object defines.
-def xa_tgx_plan(forms, privmap):
+# `ctx` is the unit's Pass A trait table, from which the Wave-T18E parameterized impls and default methods are
+# planned too (`xa-trxu-plan-xu`).
+def xa_tgx_plan(forms, privmap, ctx):
     dtab = xa_tgx_def_table(forms, None)
     roots = xa_tgx_pub_roots(xa_avl_keys_stk([dtab], None), dtab, privmap, None)
-    if (roots is None):
+    pr = xa_tgx_plan_roots(roots, dtab, privmap, None, None, None)
+    xu = xa_trxu_plan_xu(forms, dtab, privmap, ctx, nth(0, pr), nth(1, pr))
+    if ((roots is None) and (nth(0, xu) is None)):
         return [None, None, None]
     else:
-        pr = xa_tgx_plan_roots(roots, dtab, privmap, None, None, None)
-        fks = xa_avl_keys_stk([nth(1, pr)], None)
+        fks = xa_avl_keys_stk([nth(2, xu)], None)
         return [
             xa_append_fast(
-                xa_tgx_records(xa_avl_keys_stk([nth(0, pr)], None), dtab, privmap, None),
-                xa_tgx_none_records(nth(2, pr), None)
+                xa_tgx_records(xa_avl_keys_stk([nth(1, xu)], None), dtab, privmap, None),
+                xa_append_fast(xa_tgx_none_records(nth(2, pr), None), nth(0, xu))
             ),
             fks,
             xa_tgx_private_fns(fks, dtab, privmap, None)
@@ -2794,6 +2810,8 @@ def xa_tgx_maybe_p(forms):
         hn = string_downcase(str(head(head(forms))))
         if (al_truthy(xa_str_in(hn, "def", "defun")) and
             al_truthy(xa_tr_cparam_hdr_p(nth(1, head(forms))))):
+            return True
+        elif al_truthy(xa_trxu_maybe_form_p(hn, head(forms))):
             return True
         elif (al_equal(hn, "module") and al_truthy(xa_proper_list_p(head(forms)))):
             return xa_tgx_maybe_p(xa_append_fast(tail(tail(head(forms))), tail(forms)))
@@ -2813,11 +2831,12 @@ def xa_tgx_expand_plain(forms, privmap, plan_p):
         pre = xa_expand_macros_pre_b(forms, 0)
         return cons(
             xa_expand_macros_post_b(pre, 0),
-            (None if (nth(1, pre) is None) else tail(xa_tgx_plan(nth(0, pre), privmap)))
+            (None if (nth(1, pre) is None) else tail(xa_tgx_plan(nth(0, pre), privmap, tail(nth(1, pre)))))
         )
 
 # Expanded forms of a unit before Pass B for interface derivation, through the same front end its compile runs
-# (`xa-expand-program-if`, module flattening, seeded or whole-program expansion), or nil when it uses no traits.
+# (`xa-expand-program-if`, module flattening, seeded or whole-program expansion), paired with its Pass A trait
+# table as `(forms . ctx)`, or nil when it uses no traits.
 # !caps: !jit
 def xa_tgx_iface_pre_b(forms0, ifm, pins):
     mf0 = xa_expand_program_if(forms0, ifm)
@@ -2830,13 +2849,13 @@ def xa_tgx_iface_pre_b(forms0, ifm, pins):
         if (nth(1, pre) is None):
             return None
         else:
-            return nth(0, pre)
+            return cons(nth(0, pre), tail(nth(1, pre)))
     else:
         pre = xa_expand_seeded_pre_b(mf, ifa, None)
         if (tail(pre) is None):
             return None
         else:
-            return head(pre)
+            return cons(head(pre), tail(tail(pre)))
 
 # The `__xa_tgen_meta` records a unit publishes. Without sibling metas (interface phase 1, `partial`) a unit whose
 # templates need sibling declarations cannot expand yet: the attempt is trapped, and the unit publishes the
@@ -2862,7 +2881,7 @@ def xa_tgx_iface_records_core(forms0, ifm, pins, privmap):
     if (pre is None):
         return None
     else:
-        return head(xa_tgx_plan(pre, privmap))
+        return head(xa_tgx_plan(head(pre), privmap, tail(pre)))
 
 # Lowercase names of the published templates of a record list, the extra `T` triggers of their unit.
 def xa_tgx_trigger_names(recs, acc):
@@ -2881,15 +2900,23 @@ def xa_tgx_pick_items(items, acc):
     else:
         it = head(items)
         m = (nth(1, it) if (al_truthy(xa_xif_item_kind_p(it, "xif-meta")) and pairp(tail(it))) else None)
-        return xa_tgx_pick_items(tail(items), (cons(m, acc) if al_truthy(xa_tgx_meta_p(m)) else acc))
+        return xa_tgx_pick_items(tail(items), (
+            cons(m, acc)
+            if (al_truthy(xa_tgx_meta_p(m)) or al_truthy(xa_trxu_tdef_head_p(xa_trxu_head(m))))
+            else acc
+        ))
 
 # Tests whether a metadata form is a Wave-T14 record (`__xa_tgen_meta`, `__xa_tgen_none` or the
-# `__xa_tgen_retry` marker), case-insensitively.
+# `__xa_tgen_retry` marker) or a Wave-T18E parameterized-impl record, case-insensitively: the records that reach
+# Pass B only, never the trait table seeding (`xa-xif-pick-item-metas`).
 def xa_tgx_meta_p(m):
     return (
         (
             (
-                xa_str_in(string_downcase(str(head(m))), "__xa_tgen_meta", "__xa_tgen_none", "__xa_tgen_retry")
+                al_or(
+                    xa_str_in(string_downcase(str(head(m))), "__xa_tgen_meta", "__xa_tgen_none", "__xa_tgen_retry"),
+                    lambda: xa_trxu_pimpl_head_p(string_downcase(str(head(m))))
+                )
                 if (not (head(m) is None))
                 else None
             )
@@ -2997,13 +3024,15 @@ def xa_tgx_chk_capture_all(names, own):
         )
         return xa_tgx_chk_capture_all(tail(names), own)
 
-# Folds one template's link list into the private-name set, rejecting any linked name this unit redefines.
+# Folds one template's link list into the private-name set, rejecting any linked name this unit redefines and any
+# entry that claims a module function public which its module does not export (`xa-trxu-chk-pub-link`).
 def xa_tgx_link_privs(ls, own, mods, priv):
     if (pairp(ls) is None):
         return priv
     else:
         e = head(ls)
         _cap = xa_tgx_chk_capture(nth(0, e), own)
+        _pub = xa_trxu_chk_pub_link(nth(0, e), nth(4, e), mods)
         return xa_tgx_link_privs(tail(ls), own, mods, (
             xa_avl_put(nth(0, e), True, priv)
             if al_truthy(xa_tgx_priv_p(nth(0, e), nth(4, e), mods))
@@ -3048,7 +3077,7 @@ def xa_tgx_inject(forms, ifm, tgen):
         return None
     else:
         own = xa_tgx_def_table(forms, None)
-        sp = xa_tgx_split_none(tgen, None, None)
+        sp = xa_tgx_split_none(xa_trxu_norm_recs(tgen, None), None, None)
         used = xa_tgx_syms([forms], None)
         _none = xa_tgx_chk_none(tail(sp), used)
         r = xa_tgx_imports(head(sp), own, xa_mod_ifm_mods(ifm, None), None, None)
@@ -3472,7 +3501,7 @@ def xa_tgx_chk_stub(nm, g, ctx):
 # lists of its imported templates name that no sibling `S` line already covers, so a linked private helper's unique
 # return, typed parameters and capability spec reach the unit's signature tables like any sibling function's.
 def xa_tgx_ext_items(items):
-    recs = xa_tgx_pick_items(items, None)
+    recs = xa_trxu_norm_recs(xa_tgx_pick_items(items, None), None)
     if (recs is None):
         return items
     else:

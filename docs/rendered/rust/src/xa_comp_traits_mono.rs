@@ -1322,11 +1322,7 @@ pub fn xa_tr_rw_bmethod(hn: Val, args: Val, tps: Val, ctx: Val, st: Val, tlow: V
     } else {
         xa_avl_get(concat("p:", concat(tlow, concat("|", head_2))), ctx)
     };
-    let _im = if pr.is_none() {
-        panic!("{}", concat("Type error: type ", concat(xa_tr_ty_disp_of(dty, ctx), concat(" does not implement trait ", tdisp))))
-    } else {
-        true
-    };
+    let _im = (if al_truthy(&(pr)) { true } else { (if (al_truthy(&(head_2)) && al_truthy(&(xa_trxu_pimpl_refusal(tlow, xa_tr_zenc(head_2), ctx)))) { xa_trxu_refused(tdisp, xa_tr_ty_show(dty), xa_trxu_pimpl_refusal(tlow, xa_tr_zenc(head_2), ctx)) } else { panic!("{}", concat("Type error: type ", concat(xa_tr_ty_disp_of(dty, ctx), concat(" does not implement trait ", tdisp)))) }) });
     let rec = tail(pr);
     let targs = nth(1, rec);
     let tas = tail(dty);
@@ -2321,7 +2317,8 @@ pub fn xa_tr_pass_b(forms: Val, ctx0: Val) -> Val {
 /// Pass B over `forms` with Wave-T14 templates imported from sibling units (`extra`): their signatures join the
 /// table, so calls in `forms` instantiate them, but they are neither rewritten nor given a check copy here (the
 /// defining unit checked them), and only the instances reached from this unit's code are emitted.
-pub fn xa_tr_pass_b_x(forms: Val, extra: Val, ctx0: Val) -> Val {
+pub fn xa_tr_pass_b_x(forms00: Val, extra: Val, ctx0: Val) -> Val {
+    let forms = xa_trxu_strip_tdefs(forms00);
     let ctx = xa_tr_collect_sigs((if extra.is_none() { forms } else { xa_append_fast(forms, extra) }), xa_tr_collect_dmetas(forms, ctx0));
     let _col = xa_tr_chk_collisions(xa_avl_keys_stk(vec![ctx], None), ctx);
     let _atc = xa_trat_chk_def_collisions(xa_avl_keys_stk(vec![ctx], None), ctx);
@@ -2514,14 +2511,14 @@ pub fn xa_expand_macros_seeded_x(forms0: Val, ifm: Val, tgen: Val, privmap: Val,
         let res0 = head(pre);
         let pa = tail(pre);
         let lk = if (al_truthy(&(plan_p)) && al_truthy(&(pa))) {
-            tail(xa_tgx_plan(res0, privmap))
+            tail(xa_tgx_plan(res0, privmap, tail(pa)))
         } else {
             None
         };
         let imp = (if pa.is_none() { None } else { xa_tgx_inject(res0, ifm, tgen) });
         cons(
             xa_mod_enforce_privs_opts(
-                (if pa.is_none() { res0 } else { xa_tr_pass_b_x(res0, imp, tail(pa)) }),
+                (if pa.is_none() { res0 } else { xa_tr_pass_b_x(res0, imp, xa_trxu_seed_b(tgen, tail(pa))) }),
                 None
             ),
             lk

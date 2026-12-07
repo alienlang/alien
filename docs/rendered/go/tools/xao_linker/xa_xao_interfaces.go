@@ -2405,6 +2405,8 @@ func xalXifValidMetaP(m string) bool {
 												)
 											} else if alTruthy(xalT15MemberP(h, []any{"__xa_trait_meta2", "__xa_impl_meta2", "__xa_xif_feat"})) {
 												return xalXifValidMeta2P(h, m, f)
+											} else if alTruthy(xalXuHeadP(h)) {
+												return xalXuValidP(h, m, f)
 											} else {
 												return nil
 											}
@@ -4341,6 +4343,8 @@ func xalXifMetaName(m string) any {
 func xalXifMetaDupKey(m string) any {
 	if alTruthy(xalT15MemberP(xalT15MetaHead(m), []any{"__xa_impl_meta2", "__xa_xif_feat"})) {
 		return nil
+	} else if alTruthy(xalXuHeadP(xalT15MetaHead(m))) {
+		return xalXuDupKey(m)
 	} else {
 		return xalXifMetaDupKey1(m)
 	}
@@ -4385,6 +4389,10 @@ func xalXifDupKindMsg(kind string) string {
 		return "Link error: duplicate impl of trait "
 	} else if alEqual(kind, "tgen") {
 		return "Link error: duplicate constrained generic template "
+	} else if alEqual(kind, "pimpl") {
+		return "Link error: duplicate parameterized impl template transport of trait "
+	} else if alEqual(kind, "tdef") {
+		return "Link error: duplicate default method template of trait "
 	} else {
 		return "Link error: duplicate struct/data type "
 	}
@@ -4889,7 +4897,7 @@ func xalImportedDescs(names XalStrlist, tname string, acc []any) []any {
 // Enforce that every module and struct/data/type name across the manifest is defined by at most one unit.
 func xalXifDupCheck(i int64, n int64, imap XalIdxvecmap, paths XalStrlist, seen XalIntmap) any {
 	if (i >= n) {
-		return xalT15OverlapCheck(0, n, imap, paths, nil)
+		return xalXuCoherence(n, imap, paths)
 	} else {
 		r := xalXifDupMetas(alAt(alGet(imap, i), 1), i, paths, seen)
 		if alTruthy(alHead(r)) {

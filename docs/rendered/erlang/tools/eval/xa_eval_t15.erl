@@ -1268,17 +1268,10 @@ xae_t15_parse_assocs(Aes, Tname, Tps, Tpset, Smap, Seen, Acc) ->
                     Bnds = xae_t15_parse_assoc_bounds(al_cdr(al_cdr(A)), Anm, Tname, Smap, nil),
                     case (al_truthy(xae_sym_bang_p(al_car(al_cdr(A)))) orelse
                         al_truthy(xae_t15_kw_sym_p(Base)) orelse
-                        (not al_truthy(xae_qual_name_ok_p(Anm))) orelse
-                        al_truthy(xae_user_type_name_clash_p(al_sym(Base))) orelse
-                        maps:is_key(Anm, Tpset)) of
+                        (not al_truthy(xae_qual_name_ok_p(Anm)))) of
                         true -> xae_raise(("Trait error: invalid associated type name " ++ Anm ++ " in trait " ++ Tname));
-                        false -> case (maps:is_key(Anm, Seen) orelse
-                            (not al_null(xae_trait_of_method(Anm, Smap))) orelse
-                            (not al_null(maps:get(al_sym(("__trait_at:" ++ Anm)), Smap, nil))) orelse
-                            (not al_null(maps:get(al_sym(("__stype:" ++ Anm)), Smap, nil))) orelse
-                            (not al_null(maps:get(al_sym(("__dtype:" ++ Anm)), Smap, nil))) orelse
-                            (not al_null(xae_lookup_alias(Anm, Smap)))) of
-                            true -> xae_raise(("Trait error: associated type " ++ Anm ++ " of trait " ++ Tname ++ " collides with an existing name"));
+                        false -> case (not al_truthy(xae_t15r_assoc_clash(Anm, Tname, Tpset, Smap, Seen))) of
+                            true -> nil;
                             false -> xae_t15_parse_assocs(
                                 al_cdr(Aes),
                                 Tname,
@@ -1787,7 +1780,7 @@ xae_t15_parse_impl_assocs(Bs, Trec, Tname, Key, Tpset, Smap, Acc) ->
                         true -> xae_raise(("Impl error: trait " ++ Tname ++ " has no associated type " ++ Anm));
                         false -> case maps:is_key(Anm, Acc) of
                             true -> xae_raise(("Impl error: duplicate binding for associated type " ++ Anm ++ " in impl " ++ Tname));
-                            false -> case al_truthy(xae_t15_has_uniq_bang_p(Ty)) of
+                            false -> case (al_truthy(xae_t15r_chk_binding(Ty, Ty, Smap)) andalso al_truthy(xae_t15_has_uniq_bang_p(Ty))) of
                                 true -> xae_raise(("Type error: associated type " ++ Anm ++ " cannot be bound to a unique type"));
                                 false -> xae_validate_type_expr(Ty, Smap, Tpset, #{}, nil, nil),
                                 xae_t15_chk_assoc_no_refine(Ty, Anm, Smap, Tpset),
@@ -1974,7 +1967,8 @@ xae_t15_pat_tuple_overlap_p(Ts1, Ts2) ->
         end
     end.
 
-%% Checks that a new impl's pattern tuple does not overlap any previously registered impl of `tname`.
+%% Checks that a new impl's pattern tuple does not overlap any previously registered impl of `tname` (`key` is the
+%% new impl's target display, used only in the diagnostic).
 % local
 % -spec xae_t15_chk_overlap(any(), string(), string(), any()) -> boolean().
 xae_t15_chk_overlap(Pats, Key, Tname, Smap) ->
@@ -1994,7 +1988,7 @@ xae_t15_chk_overlap_loop(Entries, Pats, Key, Tname) ->
         false ->
             E = al_car(Entries),
             case al_truthy(xae_t15_pat_tuple_overlap_p(Pats, al_at(E, 1))) of
-                true -> xae_raise(("Impl error: overlapping impls of trait " ++ Tname ++ " for " ++ al_at(E, 0) ++ " and " ++ Key));
+                true -> xae_raise(("Impl error: overlapping impls of trait " ++ Tname ++ " for " ++ xae_t15r_tgt_disp(al_at(E, 4)) ++ " and " ++ Key));
                 false -> xae_t15_chk_overlap_loop(al_cdr(Entries), Pats, Key, Tname)
             end
     end.
@@ -2126,7 +2120,7 @@ xae_t15_install_impl_defs(Dfs, Trec, Tname, Key, Btp, Abinds, Genv, Tbl) ->
                             Pinfo = xae_parse_params_with_reqs(ParamsRaw, "impl", Smap, Btp, #{}),
                             Params = al_at(Pinfo, 0),
                             Preqs = (al_at(Pinfo, 1) ++ al_at(Cinfo, 0)),
-                            Clo = xae_make_clo_tr(
+                            Clo = xae_make_clo_trc(
                                 Params,
                                 Body,
                                 nil,
@@ -2140,7 +2134,18 @@ xae_t15_install_impl_defs(Dfs, Trec, Tname, Key, Btp, Abinds, Genv, Tbl) ->
                                     true -> xae_ret_marker(Rawret, Btp, Smap);
                                     false -> nil
                                 end,
-                                al_at(Pinfo, 2)
+                                al_at(Pinfo, 2),
+                                xae_caps_of_def(
+                                    After1,
+                                    #{},
+                                    nil,
+                                    case HasRet of
+                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                        _ ->
+                                            xae_caps_typed_params_p(ParamsRaw)
+                                    end,
+                                    ParamsRaw
+                                )
                             ),
                             Ng = xae_env_define_global(xae_impl_fn_sym(Tname, Key, Mnm), Clo, Genv),
                             xae_t15_install_impl_defs(
@@ -2176,7 +2181,7 @@ xae_t15_fill_defaults(Ms, Tname, Key, Submap, Btp, Genv, Tbl) ->
                     RetRaw = xae_t15_subst_many(al_at(Rec, 2), Submap),
                     Smap = xae_genv_structs(Genv),
                     Pinfo = xae_parse_params_with_reqs(ParamsRaw, "impl", Smap, Btp, #{}),
-                    Clo = xae_make_clo_tr(
+                    Clo = xae_make_clo_trc(
                         al_at(Pinfo, 0),
                         al_at(Dvec, 1),
                         nil,
@@ -2187,7 +2192,15 @@ xae_t15_fill_defaults(Ms, Tname, Key, Submap, Btp, Genv, Tbl) ->
                         nil,
                         xae_opt_pts(xae_params_ptypes(ParamsRaw, Btp, Smap)),
                         xae_ret_marker(RetRaw, Btp, Smap),
-                        al_at(Pinfo, 2)
+                        al_at(Pinfo, 2),
+                        xae_caps_spec_mask(
+                            case al_pairp(al_at(Dvec, 0)) of
+                                true -> al_car(al_at(Dvec, 0));
+                                false -> nil
+                            end,
+                            #{},
+                            true
+                        )
                     ),
                     Ng = xae_env_define_global(xae_impl_fn_sym(Tname, Key, Mnm), Clo, Genv),
                     xae_t15_fill_defaults(al_cdr(Ms), Tname, Key, Submap, Btp, Ng, al_put(Tbl, al_sym(Mnm), true))
@@ -2241,10 +2254,11 @@ xae_t15_eval_impl_conc(Targets, Items, Trec, Tname, Smap, Genv) ->
     Tys = xae_t15_chk_conc_targets(Targets, Tname, Smap, nil),
     Key = xae_t15_tuple_key(Tys),
     Pats = xae_t15_conc_pats(Tys, nil),
-    _Ov = xae_t15_chk_overlap(Pats, Key, Tname, Smap),
+    _Ov = xae_t15_chk_overlap(Pats, xae_t15r_tgt_disp(Targets), Tname, Smap),
     {values, Abs, Dfs} = xae_t15_split_impl_items(Items, nil, nil),
     Abinds = xae_t15_parse_impl_assocs(Abs, Trec, Tname, Key, #{}, Smap, #{}),
     Submap = xae_t15_build_submap(xae_t15_trec_tps(Trec), Targets, Abinds, #{}),
+    _Sg = xae_t15r_chk_mp_sigs(Dfs, Trec, Tname, xae_t15r_tgt_disp(Targets), Submap, #{}, Smap),
     {values, Tbl1, G1} = xae_t15_install_impl_defs(Dfs, Trec, Tname, Key, #{}, Abinds, Genv, #{}),
     {values, Tbl2, G2} = xae_t15_fill_defaults(al_at(Trec, 2), Tname, Key, Submap, #{}, G1, Tbl1),
     _Cm = xae_impl_chk_complete(al_at(Trec, 2), Tbl2, Tname, Key),
@@ -2275,11 +2289,12 @@ xae_t15_eval_impl_par(Tpdecls, Targets, Items, Trec, Tname, Smap, Genv) ->
             false -> Tpset = xae_tparam_set(Tps, #{}),
             {values, Pats, _Seen} = xae_t15_parse_pat_tuple(Targets, Tpset, Tname, Smap, #{}, nil, nil),
             Key = xae_t15_pat_key(Pats, nil),
-            _Ov = xae_t15_chk_overlap(Pats, Key, Tname, Smap),
+            _Ov = xae_t15_chk_overlap(Pats, xae_t15r_tgt_disp(Targets), Tname, Smap),
             _Cv = xae_impl_par_chk_cons(Cns, Tname, Key, Smap),
             {values, Abs, Dfs} = xae_t15_split_impl_items(Items, nil, nil),
-            Abinds = xae_t15_parse_impl_assocs(Abs, Trec, Tname, Key, Tpset, Smap, #{}),
+            Abinds = xae_t15_parse_impl_assocs(Abs, Trec, Tname, xae_t15r_tgt_disp(Targets), Tpset, Smap, #{}),
             Submap = xae_t15_build_submap(xae_t15_trec_tps(Trec), Targets, Abinds, #{}),
+            _Sg = xae_t15r_chk_mp_sigs(Dfs, Trec, Tname, xae_t15r_tgt_disp(Targets), Submap, Tpset, Smap),
             {values, Tbl1, G1} = xae_t15_install_impl_defs(Dfs, Trec, Tname, Key, Tpset, Abinds, Genv, #{}),
             {values, Tbl2, G2} = xae_t15_fill_defaults(al_at(Trec, 2), Tname, Key, Submap, Tpset, G1, Tbl1),
             _Cm = xae_impl_chk_complete(al_at(Trec, 2), Tbl2, Tname, Key),
@@ -2611,7 +2626,7 @@ xae_t15_collect_loop(Forms, Smap, Traits, Impls, Methods, Fsigs) ->
                     Fsigs
                 );
                 false -> case ((H =:= "impl") andalso al_pairp(al_cdr(F))) of
-                    true -> Ni = xae_t15_scan_impl_rec(al_cdr(F), Smap, Impls),
+                    true -> Ni = xae_t15_scan_impl_rec(xae_t15r_chk_rec_targets(al_cdr(F), Smap), Smap, Impls),
                     xae_t15_collect_loop(al_cdr(Forms), Smap, Traits, Ni, Methods, Fsigs);
                     false -> case (((H =:= "struct") orelse (H =:= "defstruct")) andalso
                         al_pairp(al_cdr(F)) andalso
@@ -2622,44 +2637,49 @@ xae_t15_collect_loop(Forms, Smap, Traits, Impls, Methods, Fsigs) ->
                         Mk = (al_car(Mp) ++ "make-" ++ al_cdr(Mp)),
                         xae_t15_collect_loop(
                             al_cdr(Forms),
-                            al_put(Smap, al_sym(("__t15_ctor:" ++ Mk)), al_sym(Sn)),
+                            xae_t15r_reg_struct(F, al_put(Smap, al_sym(("__t15_ctor:" ++ Mk)), al_sym(Sn))),
                             Traits,
                             Impls,
                             Methods,
                             Fsigs
                         );
-                        false -> case ((H =:= "data") andalso
+                        false -> case (((H =:= "struct") orelse (H =:= "defstruct")) andalso
                             al_pairp(al_cdr(F)) andalso
-                            is_atom(al_car(al_cdr(F))) andalso
-                            (not al_null(al_car(al_cdr(F))))) of
-                            true -> Dn = string:lowercase(al_str(al_car(al_cdr(F)))),
-                            Smap2 = xae_t15_reg_data_ctors(al_cdr(al_cdr(F)), Dn, Smap),
-                            xae_t15_collect_loop(al_cdr(Forms), Smap2, Traits, Impls, Methods, Fsigs);
-                            false -> case (al_truthy(xae_impl_def_head_p(
-                                    case (is_list(F) andalso F =/= []) of
-                                        true -> al_car(F);
-                                        false -> nil
-                                    end
-                                )) andalso
+                            al_pairp(al_car(al_cdr(F)))) of
+                            true -> xae_t15_collect_loop(al_cdr(Forms), xae_t15r_reg_struct(F, Smap), Traits, Impls, Methods, Fsigs);
+                            false -> case ((H =:= "data") andalso
                                 al_pairp(al_cdr(F)) andalso
-                                al_pairp(al_cdr(al_cdr(F)))) of
-                                true -> Hinfo = xae_parse_fn_hdr(al_car(al_cdr(F))),
-                                Fnm = string:lowercase(al_str(al_at(Hinfo, 0))),
-                                Ptys = xae_t15_param_tys(al_nth(2, F), nil),
-                                After = al_cdr(al_cdr(al_cdr(F))),
-                                Rty = case al_truthy(xae_return_arrow_p(After)) of
-                                    true -> al_car(al_cdr(After));
-                                    false -> nil
-                                end,
-                                xae_t15_collect_loop(
-                                    al_cdr(Forms),
-                                    Smap,
-                                    Traits,
-                                    Impls,
-                                    Methods,
-                                    al_put(Fsigs, Fnm, al_vec([Fnm, al_at(Hinfo, 1), Ptys, Rty, al_vec_get_or(Hinfo, 6, nil), F, al_at(Hinfo, 5)]))
-                                );
-                                false -> xae_t15_collect_loop(al_cdr(Forms), Smap, Traits, Impls, Methods, Fsigs)
+                                is_atom(al_car(al_cdr(F))) andalso
+                                (not al_null(al_car(al_cdr(F))))) of
+                                true -> Dn = string:lowercase(al_str(al_car(al_cdr(F)))),
+                                Smap2 = xae_t15_reg_data_ctors(al_cdr(al_cdr(F)), Dn, Smap),
+                                xae_t15_collect_loop(al_cdr(Forms), Smap2, Traits, Impls, Methods, Fsigs);
+                                false -> case (al_truthy(xae_impl_def_head_p(
+                                        case (is_list(F) andalso F =/= []) of
+                                            true -> al_car(F);
+                                            false -> nil
+                                        end
+                                    )) andalso
+                                    al_pairp(al_cdr(F)) andalso
+                                    al_pairp(al_cdr(al_cdr(F)))) of
+                                    true -> Hinfo = xae_parse_fn_hdr(al_car(al_cdr(F))),
+                                    Fnm = string:lowercase(al_str(al_at(Hinfo, 0))),
+                                    Ptys = xae_t15_param_tys(al_nth(2, F), nil),
+                                    After = al_cdr(al_cdr(al_cdr(F))),
+                                    Rty = case al_truthy(xae_return_arrow_p(After)) of
+                                        true -> al_car(al_cdr(After));
+                                        false -> nil
+                                    end,
+                                    xae_t15_collect_loop(
+                                        al_cdr(Forms),
+                                        Smap,
+                                        Traits,
+                                        Impls,
+                                        Methods,
+                                        al_put(Fsigs, Fnm, al_vec([Fnm, al_at(Hinfo, 1), Ptys, Rty, al_vec_get_or(Hinfo, 6, nil), F, al_at(Hinfo, 5)]))
+                                    );
+                                    false -> xae_t15_collect_loop(al_cdr(Forms), Smap, Traits, Impls, Methods, Fsigs)
+                                end
                             end
                         end
                     end
@@ -2906,7 +2926,16 @@ xae_t15_rec_audit_top(F, Ctx) ->
                         true -> al_cdr(al_cdr(al_cdr(F)));
                         false -> al_cdr(al_cdr(F))
                     end,
-                    xae_t15_rec_audit_impl_items(Items, Ctx);
+                    xae_t15_rec_audit_impl_items(
+                        Items,
+                        xae_t15r_ctx_ivs(
+                            Ctx,
+                            case al_truthy(Isp) of
+                                true -> al_car(al_cdr(F));
+                                false -> nil
+                            end
+                        )
+                    );
                     false -> case al_truthy(xae_impl_def_head_p(al_car(F))) of
                         true -> xae_t15_rec_audit_def(F, Ctx);
                         false -> xae_t15_rec_expr_ty(F, #{}, nil, Ctx),
@@ -3091,8 +3120,8 @@ xae_t15_chk_flow(Act, Exp, CtxKind) ->
                     false -> case ((is_tuple(Act) andalso element(1, Act) =:= al_vec) andalso (al_at(Act, 0) =:= map)) of
                         true -> xae_raise("Type error: (map ...) does not prove the keys of (record ...)");
                         false -> case ((Act =:= any) orelse (Act =:= 'bare-map')) of
-                            true -> case ((CtxKind =:= 'let') orelse (CtxKind =:= setq)) of
-                                true -> xae_raise("Type error: cannot cast an untyped value into (record ...) at a let binder; pass it through a typed function parameter");
+                            true -> case ((CtxKind =:= 'let') orelse (CtxKind =:= setq) orelse (CtxKind =:= bind)) of
+                                true -> xae_raise(("Type error: cannot cast an untyped value into (record ...) at a " ++ xae_t15r_binder_word(CtxKind) ++ "; pass it through a typed function parameter"));
                                 false -> case (not al_null(al_at(Exp, 3))) of
                                     true -> xae_raise("Type error: cannot cast an untyped value into a record with a named row variable");
                                     false -> case al_truthy(xae_t15_ty_has_eff_claim_p(Exp)) of
@@ -3119,7 +3148,9 @@ xae_t15_chk_flow(Act, Exp, CtxKind) ->
         end
     end.
 
-%% Checks record subtyping `act <: exp` per Section 4.3 (closed/open, required/optional, field covariance).
+%% Checks record subtyping `act <: exp` per Section 4.3 (closed/open, required/optional, field covariance), raising
+%% the first failure in the compiler's order (`xa-gtrec-why-rr`): optional-for-required, missing or open-ambiguous keys,
+%% extra keys of a closed expectation, an open actual into a closed expectation, then field types.
 % local
 % -spec xae_t15_chk_rec_sub(any(), any()) -> boolean().
 xae_t15_chk_rec_sub(Act, Exp) ->
@@ -3127,14 +3158,17 @@ xae_t15_chk_rec_sub(Act, Exp) ->
     AFm = al_at(Act, 2),
     ECl = al_at(Exp, 1),
     EFm = al_at(Exp, 2),
-    case ((not al_truthy(ACl)) andalso al_truthy(ECl)) of
-        true -> xae_raise("Type error: closed record does not accept an open record");
-        false -> xae_t15_chk_rec_exp_keys(maps:keys(EFm), ACl, AFm, EFm),
-        case al_truthy(ECl) of
-            true -> xae_t15_chk_rec_no_extra(maps:keys(AFm), EFm);
-            false -> true
-        end
-    end.
+    xae_t15r_chk_optreq(maps:keys(EFm), AFm, EFm),
+    xae_t15r_chk_missing(maps:keys(EFm), ACl, AFm, EFm),
+    case al_truthy(ECl) of
+        true -> xae_t15_chk_rec_no_extra(maps:keys(AFm), EFm);
+        false -> true
+    end,
+    case (al_truthy(ECl) andalso (not al_truthy(ACl))) of
+        true -> xae_raise("Type error: open record does not fit a closed record");
+        false -> true
+    end,
+    xae_t15_chk_rec_exp_keys(maps:keys(EFm), ACl, AFm, EFm).
 
 %% Checks every expected key against actual record `a-fm` (requiredness, optional absent-on-open, field types).
 % local
@@ -3257,7 +3291,7 @@ xae_t15_infer_map_lit_loop(Args, Env, Wfmap, Ctx, Acc) ->
 xae_t15_rec_audit_def(F, Ctx) ->
     Smap = al_at(Ctx, 0),
     Hinfo = xae_parse_fn_hdr(al_car(al_cdr(F))),
-    Tpset = al_at(Hinfo, 2),
+    Tpset = xae_t15r_def_tpset(al_at(Hinfo, 2), Ctx),
     Ps = al_nth(2, F),
     Env0 = xae_t15_bind_rec_params(Ps, Smap, Tpset, #{}),
     After = al_cdr(al_cdr(al_cdr(F))),
@@ -3277,7 +3311,7 @@ xae_t15_rec_audit_def(F, Ctx) ->
         Bty = xae_t15_rec_seq_ty(Body, Env0, Want, Ctx),
         case (al_truthy(xae_t15_rec_ty_p(Want)) andalso al_truthy(xae_t15_rec_ty_p(Bty))) of
             true -> xae_t15_chk_flow(Bty, Want, boundary);
-            false -> true
+            false -> xae_t15r_chk_rigid_ret(Want, Body, Env0, Tpset, Ctx)
         end
     end,
     true.
@@ -3498,7 +3532,10 @@ xae_t15_rec_expr_ty(E, Env, Want, Ctx) ->
                                                                                                 al_truthy(xae_t15_rec_ty_p(al_at(Want, 2))) andalso
                                                                                                 al_truthy(xae_t15_builtin_head_p(H, Env, Ctx))) of
                                                                                                 true -> xae_t15_rec_cont_lit(Args, Env, Want, Ctx);
-                                                                                                false -> xae_t15_rec_audit_call(H, Args, Env, Ctx)
+                                                                                                false -> case al_truthy(xae_t15r_static_hook_p(H, Env, Ctx)) of
+                                                                                                    true -> xae_t15r_static_hook(H, Args, Env, Ctx);
+                                                                                                    false -> xae_t15_rec_audit_call(H, Args, Env, Ctx)
+                                                                                                end
                                                                                             end
                                                                                         end
                                                                                     end
@@ -3591,7 +3628,7 @@ xae_t15_rec_bind_vars(Vs, Ptys, Env, Ctx) ->
                 true ->
                     Vn = string:lowercase(al_str(al_car(V))),
                     Want = xae_t15_static_ty(al_car(al_cdr(V)), al_at(Ctx, 0), #{}),
-                    xae_t15_chk_flow(Pty, Want, 'let'),
+                    xae_t15_chk_flow(Pty, Want, bind),
                     xae_t15_rec_bind_vars(
                         al_cdr(Vs),
                         RestPtys,

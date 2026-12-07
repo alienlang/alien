@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,notc
+;; regress: modes=o1,o2,gc64k,eval,notc
 ;; Wave-T15: a module trait with an associated type and a two-parameter trait, exported with their members and
 ;; used from another module and from the top level, plus impls written outside the declaring module.
 (module coll

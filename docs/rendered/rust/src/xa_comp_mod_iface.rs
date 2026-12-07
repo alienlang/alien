@@ -1443,14 +1443,19 @@ pub fn xa_xao_iface_core(forms0: Val, ifm: Val, pins: Val, partial: Val, xme_p: 
     let gpub_set = tail(gpub);
     let gpub_keys = (if privmap.is_none() { None } else { xa_avl_keys_stk(vec![gpub_set], None) });
     let udefs0 = xa_xif_pick(mforms, vec!["def", "defun"], None);
-    let impl_defs0 = xa_xif_pick(xa_trmp_iface_add_inherited(mforms, xa_trm_lower_impls(mforms, None)), vec!["def", "defun"], None);
+    let impl_defs0 = xa_xif_pick(xa_trxu_iface_inh(
+        mforms,
+        ifm,
+        xa_trmp_iface_add_inherited(mforms, xa_trm_lower_impls(mforms, None))
+    ), vec!["def", "defun"], None);
     let impl_defs = if privmap.is_none() {
         impl_defs0
     } else {
         head(xa_mod_filter_pub_defs(impl_defs0, privmap, None, None))
     };
     let udefs = (if impl_defs.is_none() { udefs0 } else { xa_append_fast(udefs0, impl_defs) });
-    let tgen = xa_tgx_iface_records(forms0b, ifm, pins, privmap, partial);
+    let tgen0 = xa_tgx_iface_records(forms0b, ifm, pins, privmap, partial);
+    let tgen = xa_trxu_pub_recs(tgen0, privmap, xa_xif_udefs_sig_types(udefs, None), None);
     let sig_types = if privmap.is_none() {
         None
     } else {
@@ -1464,7 +1469,12 @@ pub fn xa_xao_iface_core(forms0: Val, ifm: Val, pins: Val, partial: Val, xme_p: 
         sig_types,
         None
     );
-    let trmetas = xa_xif_pub_trait_metas(xa_tr_metas(mforms), privmap, sig_types, None);
+    let trmetas = xa_xif_pub_trait_metas(
+        xa_trxu_metas_inh(xa_tr_metas(mforms), mforms, ifm, None),
+        privmap,
+        sig_types,
+        None
+    );
     let metas0 = xa_append_fast(mod_metas, xa_append_fast(pub_metas, xa_append_fast(trmetas, tgen)));
     let feat = if (al_truthy(&(xa_trmp_has_meta2_p(trmetas))) ||
             al_truthy(&(xa_rec_forms_use_p(vec![udefs, gdefs, metas0])))) {

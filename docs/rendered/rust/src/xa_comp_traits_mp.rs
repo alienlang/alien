@@ -930,7 +930,7 @@ pub fn xa_trmp_lower_impl(f: Val, ctx: Val) -> Val {
         None,
         ctx
     );
-    let _sdf = xa_trmp_chk_seeded_defaults(xa_nth_safe(7, trec), tail(lr), tdisp);
+    let _sdf = xa_trmp_chk_seeded_defaults(xa_nth_safe(7, trec), tail(lr), tdisp, tlow, ctx);
     let inh = xa_tr_inherit_methods(
         nth(2, trec),
         tail(lr),
@@ -2170,7 +2170,7 @@ pub fn xa_trmp_rw_conc(hn: Val, args: Val, tlow: Val, tdisp: Val, trec: Val, tup
         xa_trmp_no_impl(tdisp, tuple_2, ctx)
     } else {
         let rec = head(pm);
-        let _sd = xa_trmp_chk_not_seeded(rec, tdisp);
+        let _sd = xa_trmp_chk_not_seeded(rec, tdisp, tlow, ctx);
         let ivars = nth(1, rec);
         let itys = xa_tr_env_tys(ivars, tail(pm), None);
         let _el = xa_tr_chk_impls(ivars, itys, ctx);
@@ -2621,7 +2621,7 @@ pub fn xa_trmp_rw_generic(hn: Val, args: Val, tys: Val, tps: Val, ctx: Val, st: 
         let _im = xa_tr_chk_impls(cps, tyargs, ctx);
         let _mu = xa_trmp_chk_gcons(mu, eqs, benv, tps, ctx, hn);
         let spec = xa_tr_spec_name(hn, xa_tr_cp_comps(tyargs, cps, hn, None));
-        let st1 = xa_tr_enqueue(hn, spec, idents, tyargs, None, None, st);
+        let st1 = xa_tr_enqueue(hn, spec, idents, tyargs, None, xa_trxu_gen_owner(hn, ctx), st);
         vec![cons(string_to_symbol(spec), args), rty, st1]
     }
 }
@@ -3416,21 +3416,30 @@ pub fn xa_trmp_seed_binds(es: Val, acc: Val) -> Val {
     }
 }
 
-/// Fails when a call would instantiate a parameterized impl seeded from a sibling unit (no template body here).
-pub fn xa_trmp_chk_not_seeded(rec: Val, tdisp: Val) -> Val {
+/// Fails when a call would instantiate a parameterized impl seeded from a sibling unit that published no template
+/// (`__xa_pimpl_meta`) for it, with the sibling's refusal reason when it recorded one.
+pub fn xa_trmp_chk_not_seeded(rec: Val, tdisp: Val, tlow: Val, ctx: Val) -> Val {
     if (nth(4, rec)).is_none() {
-        panic!("{}", concat("Type error: ", concat(tdisp, concat(" ", concat(nth(2, rec), " from a sibling unit is a template; instantiating it here needs template transport")))));
+        let why = xa_trxu_pimpl_refusal(tlow, xa_trmp_patterns_comp(nth(0, rec), None), ctx);
+        if al_truthy(&(why)) {
+            xa_trxu_refused(tdisp, nth(2, rec), why)
+        } else {
+            panic!("{}", concat("Type error: ", concat(tdisp, concat(" ", concat(nth(2, rec), " from a sibling unit is a template; instantiating it here needs template transport")))));
+        }
     } else {
         true
     }
 }
 
-/// Cross-unit default rule: an impl of a seeded trait must define every defaulted method itself.
-pub fn xa_trmp_chk_seeded_defaults(dl: Val, seen: Val, tdisp: Val) -> Val {
+/// Cross-unit default rule: an impl of a seeded trait defines every defaulted method itself unless the trait's unit
+/// published the default (`__xa_tdef_meta`, inherited through `xa-trxu-inherit-x`).
+pub fn xa_trmp_chk_seeded_defaults(dl: Val, seen: Val, tdisp: Val, tlow: Val, ctx: Val) -> Val {
     if pairp(dl).is_none() {
         true
-    } else if al_truthy(&(xa_sb_has_p(head(dl), seen))) {
-        xa_trmp_chk_seeded_defaults(tail(dl), seen, tdisp)
+    } else if (al_truthy(&(xa_sb_has_p(head(dl), seen))) ||
+        al_truthy(&(xa_trxu_tdef_known_p(tlow, head(dl), ctx))) ||
+        al_truthy(&(xa_sb_has_p(concat("tdn:", concat(tlow, concat("|", xa_tr_base_name(head(dl))))), ctx)))) {
+        xa_trmp_chk_seeded_defaults(tail(dl), seen, tdisp, tlow, ctx)
     } else {
         panic!("{}", concat("Impl error: default method ", concat(head(dl), concat(" of trait ", concat(tdisp, " is defined in another unit; define it in this impl")))));
     }

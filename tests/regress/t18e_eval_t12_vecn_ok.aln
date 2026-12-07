@@ -1,0 +1,15 @@
+;; regress: modes=eval,o1,o2,gc64k
+;; Wave-T18E: accepted neighbours of the static length-variable rejections: equal literal lengths unify, a
+;; rigid length forwards through a generic call, a length-preserving op returns the rigid length, a generic
+;; return carries the call's length, and one header uses separate length and value parameters.
+(def (dot N) ((a (f64-vec N)) (b (f64-vec N))) -> f64 (f64-vec-dot a b))
+(def (fwd N) ((a (f64-vec N)) (b (f64-vec N))) -> f64 (dot a b))
+(def (twice N) ((a (f64-vec N))) -> (f64-vec N) (f64-vec-add a a))
+(def three ((a (f64-vec 3))) -> f64 (f64-vec-dot a a))
+(def (first-of N E) ((v (vec E N)) (d E)) -> E (if (fx> (len v) 0) (vec-ref v 0) d))
+(def main () -> f64
+  (let ((u (f64-vec-from-list (list 1.0 2.0 3.0))))
+    (f64+ (dot u (f64-vec-from-list (list 1.0 1.0 1.0)))
+          (f64+ (fwd u u)
+                (f64+ (dot (twice u) u)
+                      (f64+ (three u) (first-of (vec 100.0 2.0) 0.0)))))))

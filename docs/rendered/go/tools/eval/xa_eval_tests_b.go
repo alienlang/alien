@@ -2718,7 +2718,7 @@ func xaeParityT7TypesUnionsAndPids() any {
 			return alAnd(
 				xaeAssertRun(
 					"t9a-union-in-ret-type-not-refinement",
-					"(def f ((xs (list i64))) -> (list (or i64 str)) xs)\n       (def g ((x i64)) -> (pid (tuple i64 str)) (self))\n       (list (len (f '(1 2))) (pidp (g 1)))",
+					"(def f ((xs (list i64))) -> (list (or i64 str)) xs)\n       (def g ((x i64)) -> (pid (tuple i64 str)) !actors (self))\n       (list (len (f '(1 2))) (pidp (g 1)))",
 					[]any{2, true},
 					xaeMakeEnvCt(),
 				),

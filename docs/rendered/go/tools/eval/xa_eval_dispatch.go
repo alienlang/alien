@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 18 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 19 fns, 0 structs | 7 effectful]
 // effects: sys-exec=1, xa-jit-call=1, spawn=1, pmap=1, io=5
 package alien
 
@@ -756,9 +756,18 @@ func xaeDispatchStrbuf(bname AlSym, args []any, genv any) any {
 	}
 }
 
-// Top-level builtin dispatcher guarding leaf effectful and host-throwing builtins with xa-try while keeping recursion unclamped.
+// Top-level builtin dispatcher guarding leaf effectful and host-throwing builtins with xa-try while keeping recursion
+// unclamped. An effectful builtin first checks the running function's capability context (`xae-caps-check`).
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeDispatchBuiltin(bname any, argVals any, genv any) any {
+	xaeCapsCheck(bname, argVals, genv)
+	return xaeDispatchBuiltinGo(bname, argVals, genv)
+}
+
+// Builtin dispatch proper, after the capability check.
+// local
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeDispatchBuiltinGo(bname any, argVals any, genv any) any {
 	__xar_case_k := bname
 	switch __xar_case_k {
 	case alSym("funcall"):
@@ -782,7 +791,8 @@ func xaeDispatchBuiltin(bname any, argVals any, genv any) any {
 	case alSym("pmap"):
 		return xaeBPmap(argVals, genv)
 	case alSym("xa-try"):
-		return xaeBXaTry(argVals, genv)
+		v, ng := xaeBXaTry(argVals, genv)
+		return alValues(v, xaeGenvWithCaps(ng, xaeGenvCaps(genv)))
 	case alSym("pmap-vec"):
 		return xaeBPmapVec(argVals, genv)
 	case alSym("pfold"):
@@ -1158,6 +1168,7 @@ func xaeMakeEnvEx(isChild bool) []any {
 		0,
 		0,
 		nil,
+		xaeCapsAll(),
 	}
 }
 

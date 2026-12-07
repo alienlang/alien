@@ -2125,6 +2125,8 @@ export function xalXifValidMetaP(m: string): boolean {
                               );
                             } else if (al_truthy(xalT15MemberP(h, ["__xa_trait_meta2", "__xa_impl_meta2", "__xa_xif_feat"]))) {
                               return xalXifValidMeta2P(h, m, f);
+                            } else if (al_truthy(xalXuHeadP(h))) {
+                              return xalXuValidP(h, m, f);
                             } else {
                               return null;
                             }
@@ -3805,6 +3807,8 @@ export function xalXifMetaName(m: string): unknown {
 export function xalXifMetaDupKey(m: string): unknown {
   if (al_truthy(xalT15MemberP(xalT15MetaHead(m), ["__xa_impl_meta2", "__xa_xif_feat"]))) {
     return null;
+  } else if (al_truthy(xalXuHeadP(xalT15MetaHead(m)))) {
+    return xalXuDupKey(m);
   } else {
     return xalXifMetaDupKey1(m);
   }
@@ -3850,6 +3854,10 @@ export function xalXifDupKindMsg(kind: string): string {
     return "Link error: duplicate impl of trait ";
   } else if (al_equal(kind, "tgen")) {
     return "Link error: duplicate constrained generic template ";
+  } else if (al_equal(kind, "pimpl")) {
+    return "Link error: duplicate parameterized impl template transport of trait ";
+  } else if (al_equal(kind, "tdef")) {
+    return "Link error: duplicate default method template of trait ";
   } else {
     return "Link error: duplicate struct/data type ";
   }
@@ -4335,7 +4343,7 @@ export function xalImportedDescs(names: XalStrlist, tname: string, acc: readonly
 /** Enforce that every module and struct/data/type name across the manifest is defined by at most one unit. */
 export function xalXifDupCheck(i: bigint, n: bigint, imap: XalIdxvecmap, paths: XalStrlist, seen: XalIntmap): unknown {
   if ((i >= n)) {
-    return xalT15OverlapCheck(0n, n, imap, paths, null);
+    return xalXuCoherence(n, imap, paths);
   } else {
     const r = xalXifDupMetas(al_at((imap.get(i) ?? null), 1n), i, paths, seen);
     if (al_truthy(r[0])) {

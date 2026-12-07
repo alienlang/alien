@@ -1653,16 +1653,17 @@ func xaXaoIfaceCore(forms0 any, ifm any, pins any, partial any, xmeP any) any {
 	gpubKeys := func() any { if (privmap == nil) { return nil }; return xaAvlKeysStk([]any{gpubSet}, nil) }()
 	udefs0 := xaXifPick(mforms, []any{"def", "defun"}, nil)
 	implDefs0 := xaXifPick(
-		xaTrmpIfaceAddInherited(mforms, xaTrmLowerImpls(mforms, nil)),
+		xaTrxuIfaceInh(mforms, ifm, xaTrmpIfaceAddInherited(mforms, xaTrmLowerImpls(mforms, nil))),
 		[]any{"def", "defun"},
 		nil,
 	)
 	implDefs := func() any { if (privmap == nil) { return implDefs0 }; return alHead(xaModFilterPubDefs(implDefs0, privmap, nil, nil)) }()
 	udefs := func() any { if (implDefs == nil) { return udefs0 }; return xaAppendFast(udefs0, implDefs) }()
-	tgen := xaTgxIfaceRecords(forms0b, ifm, pins, privmap, partial)
+	tgen0 := xaTgxIfaceRecords(forms0b, ifm, pins, privmap, partial)
+	tgen := xaTrxuPubRecs(tgen0, privmap, xaXifUdefsSigTypes(udefs, nil), nil)
 	sigTypes := func() any { if (privmap == nil) { return nil }; return xaXifCollectTypeSyms([]any{tgen}, xaXifUdefsSigTypes(udefs, nil)) }()
 	pubMetas := xaModFilterPubMetas(xaAppendFast(tmetas, sdmetas), privmap, gpubSet, gpubKeys, sigTypes, nil)
-	trmetas := xaXifPubTraitMetas(xaTrMetas(mforms), privmap, sigTypes, nil)
+	trmetas := xaXifPubTraitMetas(xaTrxuMetasInh(xaTrMetas(mforms), mforms, ifm, nil), privmap, sigTypes, nil)
 	metas0 := xaAppendFast(modMetas, xaAppendFast(pubMetas, xaAppendFast(trmetas, tgen)))
 	feat := func() any { if (alTruthy(xaTrmpHasMeta2P(trmetas)) || alTruthy(xaRecFormsUseP([]any{udefs, gdefs, metas0}))) { return []any{[]any{alSym("__xa_xif_feat"), "t15"}} }; return nil }()
 	metas := xaAppendFast(modMetas, xaAppendFast(pubMetas, xaAppendFast(xaAppendFast(feat, trmetas), tgen)))

@@ -1056,7 +1056,7 @@ func xaTrmpLowerImpl(f any, ctx any) any {
 		nil,
 		ctx,
 	)
-	_sdf := xaTrmpChkSeededDefaults(xaNthSafe(7, trec), alTail(lr), tdisp)
+	_sdf := xaTrmpChkSeededDefaults(xaNthSafe(7, trec), alTail(lr), tdisp, tlow, ctx)
 	inh := xaTrInheritMethods(
 		nth(2, trec),
 		alTail(lr),
@@ -2456,7 +2456,7 @@ func xaTrmpRwConc(hn any, args any, tlow any, tdisp any, trec any, tuple any, rt
 		return xaTrmpNoImpl(tdisp, tuple, ctx)
 	} else {
 		rec := alHead(pm)
-		_sd := xaTrmpChkNotSeeded(rec, tdisp)
+		_sd := xaTrmpChkNotSeeded(rec, tdisp, tlow, ctx)
 		ivars := nth(1, rec)
 		itys := xaTrEnvTys(ivars, alTail(pm), nil)
 		_el := xaTrChkImpls(ivars, itys, ctx)
@@ -2943,7 +2943,7 @@ func xaTrmpRwGeneric(hn any, args any, tys any, tps any, ctx any, st any) any {
 		_im := xaTrChkImpls(cps, tyargs, ctx)
 		_mu := xaTrmpChkGcons(mu, eqs, benv, tps, ctx, hn)
 		spec := xaTrSpecName(hn, xaTrCpComps(tyargs, cps, hn, nil))
-		st1 := xaTrEnqueue(hn, spec, idents, tyargs, nil, nil, st)
+		st1 := xaTrEnqueue(hn, spec, idents, tyargs, nil, xaTrxuGenOwner(hn, ctx), st)
 		return []any{alCons(alSym(spec), args), rty, st1}
 	}
 }
@@ -3793,21 +3793,30 @@ func xaTrmpSeedBinds(es any, acc any) any {
 	}
 }
 
-// Fails when a call would instantiate a parameterized impl seeded from a sibling unit (no template body here).
-func xaTrmpChkNotSeeded(rec any, tdisp any) any {
+// Fails when a call would instantiate a parameterized impl seeded from a sibling unit that published no template
+// (`__xa_pimpl_meta`) for it, with the sibling's refusal reason when it recorded one.
+func xaTrmpChkNotSeeded(rec any, tdisp any, tlow any, ctx any) any {
 	if (nth(4, rec) == nil) {
-		panic(alCat("Type error: ", alCat(tdisp, alCat(" ", alCat(nth(2, rec), " from a sibling unit is a template; instantiating it here needs template transport")))))
+		why := xaTrxuPimplRefusal(tlow, xaTrmpPatternsComp(nth(0, rec), nil), ctx)
+		if alTruthy(why) {
+			return xaTrxuRefused(tdisp, nth(2, rec), why)
+		} else {
+			panic(alCat("Type error: ", alCat(tdisp, alCat(" ", alCat(nth(2, rec), " from a sibling unit is a template; instantiating it here needs template transport")))))
+		}
 	} else {
 		return true
 	}
 }
 
-// Cross-unit default rule: an impl of a seeded trait must define every defaulted method itself.
-func xaTrmpChkSeededDefaults(dl any, seen any, tdisp any) any {
+// Cross-unit default rule: an impl of a seeded trait defines every defaulted method itself unless the trait's unit
+// published the default (`__xa_tdef_meta`, inherited through `xa-trxu-inherit-x`).
+func xaTrmpChkSeededDefaults(dl any, seen any, tdisp any, tlow any, ctx any) any {
 	if (pairp(dl) == nil) {
 		return true
-	} else if alTruthy(xaSbHasP(alHead(dl), seen)) {
-		return xaTrmpChkSeededDefaults(alTail(dl), seen, tdisp)
+	} else if (alTruthy(xaSbHasP(alHead(dl), seen)) ||
+		alTruthy(xaTrxuTdefKnownP(tlow, alHead(dl), ctx)) ||
+		alTruthy(xaSbHasP(alCat("tdn:", alCat(tlow, alCat("|", xaTrBaseName(alHead(dl))))), ctx))) {
+		return xaTrmpChkSeededDefaults(alTail(dl), seen, tdisp, tlow, ctx)
 	} else {
 		panic(alCat("Impl error: default method ", alCat(alHead(dl), alCat(" of trait ", alCat(tdisp, " is defined in another unit; define it in this impl")))))
 	}

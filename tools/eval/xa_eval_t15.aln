@@ -729,15 +729,9 @@
                (base (xae-base-name anm))
                (bnds (xae-t15-parse-assoc-bounds (cddr a) anm tname smap nil)))
           (cond
-            ((or (xae-sym-bang-p (cadr a)) (xae-t15-kw-sym-p base) (not (xae-qual-name-ok-p anm))
-                 (xae-user-type-name-clash-p (sym base)) (has tpset anm))
+            ((or (xae-sym-bang-p (cadr a)) (xae-t15-kw-sym-p base) (not (xae-qual-name-ok-p anm)))
              (xae-raise (cat "Trait error: invalid associated type name " anm " in trait " tname)))
-            ((or (has seen anm) (not (null (xae-trait-of-method anm smap)))
-                 (not (null (get smap (sym (cat "__trait_at:" anm)))))
-                 (not (null (get smap (sym (cat "__stype:" anm)))))
-                 (not (null (get smap (sym (cat "__dtype:" anm)))))
-                 (not (null (xae-lookup-alias anm smap))))
-             (xae-raise (cat "Trait error: associated type " anm " of trait " tname " collides with an existing name")))
+            ((not (xae-t15r-assoc-clash anm tname tpset smap seen)) nil)
             (t (xae-t15-parse-assocs (cdr aes) tname tps tpset smap (put seen anm t) (cons (vec anm bnds) acc)))))))))
 
 ;; Validates single-parameter trait bounds listed on `(:type Name Bound ...)`.
@@ -1015,7 +1009,7 @@
              (xae-raise (cat "Impl error: trait " tname " has no associated type " anm)))
             ((has acc anm)
              (xae-raise (cat "Impl error: duplicate binding for associated type " anm " in impl " tname)))
-            ((xae-t15-has-uniq-bang-p ty)
+            ((and (xae-t15r-chk-binding ty ty smap) (xae-t15-has-uniq-bang-p ty))
              (xae-raise (cat "Type error: associated type " anm " cannot be bound to a unique type")))
             (t
              (progn
@@ -1135,7 +1129,8 @@
     ((xae-t15-pat-pos-overlap-p (car ts1) (car ts2)) (xae-t15-pat-tuple-overlap-p (cdr ts1) (cdr ts2)))
     (t nil)))
 
-;; Checks that a new impl's pattern tuple does not overlap any previously registered impl of `tname`.
+;; Checks that a new impl's pattern tuple does not overlap any previously registered impl of `tname` (`key` is the
+;; new impl's target display, used only in the diagnostic).
 (def- xae-t15-chk-overlap (pats (key str) (tname str) smap) -> bool
   (xae-t15-chk-overlap-loop (get-or smap (sym (cat "__impl_pats:" tname)) nil) pats key tname))
 
@@ -1145,7 +1140,7 @@
     t
     (let ((e (car entries)))
       (if (xae-t15-pat-tuple-overlap-p pats (at e 1))
-        (xae-raise (cat "Impl error: overlapping impls of trait " tname " for " (at e 0) " and " key))
+        (xae-raise (cat "Impl error: overlapping impls of trait " tname " for " (xae-t15r-tgt-disp (at e 4)) " and " key))
         (xae-t15-chk-overlap-loop (cdr entries) pats key tname)))))
 
 ;; Formats a pattern tuple into a unique canonical key string (N = 1 constructor uses bare head for Wave-T11 parity).
@@ -1224,11 +1219,12 @@
                    (pinfo (xae-parse-params-with-reqs params-raw "impl" smap btp (map)))
                    (params (at pinfo 0))
                    (preqs (append (at pinfo 1) (at cinfo 0)))
-                   (clo (xae-make-clo-tr params body nil genv (cat tname ":" key ":" mnm)
+                   (clo (xae-make-clo-trc params body nil genv (cat tname ":" key ":" mnm)
                           preqs (at cinfo 1) (at cinfo 2)
                           (xae-opt-pts (xae-params-ptypes params-raw btp smap))
                           (if has-ret (xae-ret-marker rawret btp smap) nil)
-                          (at pinfo 2)))
+                          (at pinfo 2)
+                          (xae-caps-of-def after1 (map) nil (or has-ret (xae-caps-typed-params-p params-raw)) params-raw)))
                    (ng (xae-env-define-global (xae-impl-fn-sym tname key mnm) clo genv)))
               (xae-t15-install-impl-defs (cdr dfs) trec tname key btp abinds ng (put tbl (sym mnm) t)))))))))
 
@@ -1245,11 +1241,12 @@
                (ret-raw (xae-t15-subst-many (at rec 2) submap))
                (smap (xae-genv-structs genv))
                (pinfo (xae-parse-params-with-reqs params-raw "impl" smap btp (map)))
-               (clo (xae-make-clo-tr (at pinfo 0) (at dvec 1) nil genv (cat tname ":" key ":" mnm)
+               (clo (xae-make-clo-trc (at pinfo 0) (at dvec 1) nil genv (cat tname ":" key ":" mnm)
                       (at pinfo 1) nil nil
                       (xae-opt-pts (xae-params-ptypes params-raw btp smap))
                       (xae-ret-marker ret-raw btp smap)
-                      (at pinfo 2)))
+                      (at pinfo 2)
+                      (xae-caps-spec-mask (if (pairp (at dvec 0)) (car (at dvec 0)) nil) (map) t)))
                (ng (xae-env-define-global (xae-impl-fn-sym tname key mnm) clo genv)))
           (xae-t15-fill-defaults (cdr ms) tname key submap btp ng (put tbl (sym mnm) t)))))))
 
@@ -1281,10 +1278,11 @@
   (let* ((tys (xae-t15-chk-conc-targets targets tname smap nil))
          (key (xae-t15-tuple-key tys))
          (pats (xae-t15-conc-pats tys nil))
-         (_ov (xae-t15-chk-overlap pats key tname smap)))
+         (_ov (xae-t15-chk-overlap pats (xae-t15r-tgt-disp targets) tname smap)))
     (bind (abs dfs) (xae-t15-split-impl-items items nil nil)
       (let* ((abinds (xae-t15-parse-impl-assocs abs trec tname key (map) smap (map)))
-             (submap (xae-t15-build-submap (xae-t15-trec-tps trec) targets abinds (map))))
+             (submap (xae-t15-build-submap (xae-t15-trec-tps trec) targets abinds (map)))
+             (_sg (xae-t15r-chk-mp-sigs dfs trec tname (xae-t15r-tgt-disp targets) submap (map) smap)))
         (bind (tbl1 g1) (xae-t15-install-impl-defs dfs trec tname key (map) abinds genv (map))
           (bind (tbl2 g2) (xae-t15-fill-defaults (at trec 2) tname key submap (map) g1 tbl1)
             (let* ((_cm (xae-impl-chk-complete (at trec 2) tbl2 tname key))
@@ -1312,11 +1310,12 @@
        (let ((tpset (xae-tparam-set tps (map))))
          (bind (pats _seen) (xae-t15-parse-pat-tuple targets tpset tname smap (map) nil nil)
            (let* ((key (xae-t15-pat-key pats nil))
-                  (_ov (xae-t15-chk-overlap pats key tname smap))
+                  (_ov (xae-t15-chk-overlap pats (xae-t15r-tgt-disp targets) tname smap))
                   (_cv (xae-impl-par-chk-cons cns tname key smap)))
              (bind (abs dfs) (xae-t15-split-impl-items items nil nil)
-               (let* ((abinds (xae-t15-parse-impl-assocs abs trec tname key tpset smap (map)))
-                      (submap (xae-t15-build-submap (xae-t15-trec-tps trec) targets abinds (map))))
+               (let* ((abinds (xae-t15-parse-impl-assocs abs trec tname (xae-t15r-tgt-disp targets) tpset smap (map)))
+                      (submap (xae-t15-build-submap (xae-t15-trec-tps trec) targets abinds (map)))
+                      (_sg (xae-t15r-chk-mp-sigs dfs trec tname (xae-t15r-tgt-disp targets) submap tpset smap)))
                  (bind (tbl1 g1) (xae-t15-install-impl-defs dfs trec tname key tpset abinds genv (map))
                    (bind (tbl2 g2) (xae-t15-fill-defaults (at trec 2) tname key submap tpset g1 tbl1)
                      (let* ((_cm (xae-impl-chk-complete (at trec 2) tbl2 tname key))
@@ -1504,13 +1503,16 @@
                 (mm2 (xae-t15-reg-method-sigs ms tnm methods)))
            (xae-t15-collect-loop (cdr forms) smap (put traits tnm (vec tnm tps ms sup-es dflts)) impls mm2 fsigs)))
         ((and (equal h "impl") (pairp (cdr f)))
-         (let ((ni (xae-t15-scan-impl-rec (cdr f) smap impls)))
+         (let ((ni (xae-t15-scan-impl-rec (xae-t15r-chk-rec-targets (cdr f) smap) smap impls)))
            (xae-t15-collect-loop (cdr forms) smap traits ni methods fsigs)))
         ((and (or (equal h "struct") (equal h "defstruct")) (pairp (cdr f)) (symbolp (cadr f)) (not (null (cadr f))))
          (let* ((sn (string-downcase (str (cadr f))))
                 (mp (xae-split-mod-prefix sn))
                 (mk (cat (car mp) "make-" (cdr mp))))
-           (xae-t15-collect-loop (cdr forms) (put smap (sym (cat "__t15_ctor:" mk)) (sym sn)) traits impls methods fsigs)))
+           (xae-t15-collect-loop (cdr forms) (xae-t15r-reg-struct f (put smap (sym (cat "__t15_ctor:" mk)) (sym sn)))
+             traits impls methods fsigs)))
+        ((and (or (equal h "struct") (equal h "defstruct")) (pairp (cdr f)) (pairp (cadr f)))
+         (xae-t15-collect-loop (cdr forms) (xae-t15r-reg-struct f smap) traits impls methods fsigs))
         ((and (equal h "data") (pairp (cdr f)) (symbolp (cadr f)) (not (null (cadr f))))
          (let* ((dn (string-downcase (str (cadr f))))
                 (smap2 (xae-t15-reg-data-ctors (cddr f) dn smap)))
@@ -1652,7 +1654,7 @@
         ((equal h "impl")
          (let* ((isp (xae-t15-impl-par-form-p (cdr f)))
                 (items (if isp (cdr (cddr f)) (cddr f))))
-           (xae-t15-rec-audit-impl-items items ctx)))
+           (xae-t15-rec-audit-impl-items items (xae-t15r-ctx-ivs ctx (if isp (cadr f) nil)))))
         ((xae-impl-def-head-p (car f))
          (xae-t15-rec-audit-def f ctx))
         (t (progn (xae-t15-rec-expr-ty f (map) nil ctx) t))))))
@@ -1756,8 +1758,9 @@
         (xae-raise "Type error: (map ...) does not prove the keys of (record ...)"))
        ((or (eq act 'any) (eq act 'bare-map))
         (cond
-          ((or (eq ctx-kind 'let) (eq ctx-kind 'setq))
-           (xae-raise "Type error: cannot cast an untyped value into (record ...) at a let binder; pass it through a typed function parameter"))
+          ((or (eq ctx-kind 'let) (eq ctx-kind 'setq) (eq ctx-kind 'bind))
+           (xae-raise (cat "Type error: cannot cast an untyped value into (record ...) at a " (xae-t15r-binder-word ctx-kind)
+                           "; pass it through a typed function parameter")))
           ((not (null (at exp 3)))
            (xae-raise "Type error: cannot cast an untyped value into a record with a named row variable"))
           ((xae-t15-ty-has-eff-claim-p exp)
@@ -1773,19 +1776,19 @@
        (xae-raise (cat "Type error: expected " exp ", got " act))))
     (t t)))
 
-;; Checks record subtyping `act <: exp` per Section 4.3 (closed/open, required/optional, field covariance).
+;; Checks record subtyping `act <: exp` per Section 4.3 (closed/open, required/optional, field covariance), raising
+;; the first failure in the compiler's order (`xa-gtrec-why-rr`): optional-for-required, missing or open-ambiguous keys,
+;; extra keys of a closed expectation, an open actual into a closed expectation, then field types.
 (def- xae-t15-chk-rec-sub (act exp) -> bool
   (let* ((a-cl (at act 1))
          (a-fm (at act 2))
          (e-cl (at exp 1))
          (e-fm (at exp 2)))
-    (cond
-      ((and (not a-cl) e-cl)
-       (xae-raise "Type error: closed record does not accept an open record"))
-      (t
-       (progn
-         (xae-t15-chk-rec-exp-keys (map-keys e-fm) a-cl a-fm e-fm)
-         (if e-cl (xae-t15-chk-rec-no-extra (map-keys a-fm) e-fm) t))))))
+    (xae-t15r-chk-optreq (map-keys e-fm) a-fm e-fm)
+    (xae-t15r-chk-missing (map-keys e-fm) a-cl a-fm e-fm)
+    (if e-cl (xae-t15-chk-rec-no-extra (map-keys a-fm) e-fm) t)
+    (if (and e-cl (not a-cl)) (xae-raise "Type error: open record does not fit a closed record") t)
+    (xae-t15-chk-rec-exp-keys (map-keys e-fm) a-cl a-fm e-fm)))
 
 ;; Checks every expected key against actual record `a-fm` (requiredness, optional absent-on-open, field types).
 (def- xae-t15-chk-rec-exp-keys (ks a-cl a-fm e-fm) -> bool
@@ -1855,7 +1858,7 @@
 (def- xae-t15-rec-audit-def (f ctx) -> bool
   (let* ((smap (at ctx 0))
          (hinfo (xae-parse-fn-hdr (cadr f)))
-         (tpset (at hinfo 2))
+         (tpset (xae-t15r-def-tpset (at hinfo 2) ctx))
          (ps (nth 2 f))
          (env0 (xae-t15-bind-rec-params ps smap tpset (map)))
          (after (cdr (cddr f)))
@@ -1868,7 +1871,7 @@
     (let ((bty (xae-t15-rec-seq-ty body env0 want ctx)))
       (if (and (xae-t15-rec-ty-p want) (xae-t15-rec-ty-p bty))
         (xae-t15-chk-flow bty want 'boundary)
-        t))
+        (xae-t15r-chk-rigid-ret want body env0 tpset ctx)))
     t))
 
 ;; Records `vn -> rty` (or deletes `vn` when `rty` is nil) in the shadow-safe raw-type map stored inside `env`.
@@ -1986,6 +1989,7 @@
          ((and (or (equal h "list") (equal h "vec") (equal h "pvec")) (vecp want) (eq (at want 0) 'cont)
                (equal (at want 1) h) (xae-t15-rec-ty-p (at want 2)) (xae-t15-builtin-head-p h env ctx))
           (xae-t15-rec-cont-lit args env want ctx))
+         ((xae-t15r-static-hook-p h env ctx) (xae-t15r-static-hook h args env ctx))
          (t (xae-t15-rec-audit-call h args env ctx)))))))
 
 ;; True when a call head names the builtin itself: neither a local binding nor a user definition shadows it.
@@ -2027,7 +2031,7 @@
       (if (and (pairp v) (symbolp (car v)) (pairp (cdr v)))
         (let* ((vn (string-downcase (str (car v))))
                (want (xae-t15-static-ty (cadr v) (at ctx 0) (map))))
-          (xae-t15-chk-flow pty want 'let)
+          (xae-t15-chk-flow pty want 'bind)
           (xae-t15-rec-bind-vars (cdr vs) rest-ptys (xae-t15-env-put-raw (put env vn want) vn (cadr v)) ctx))
         (let ((vn (if (and (symbolp v) (not (null v))) (string-downcase (str v)) "")))
           (xae-t15-rec-bind-vars (cdr vs) rest-ptys

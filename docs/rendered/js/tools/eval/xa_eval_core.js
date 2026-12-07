@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 205 fns, 0 structs | 6 effectful]
+// [Alien pure view (js) | 208 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -365,15 +365,24 @@ function xaeGenvMarkHotIf(sym_2, genv) {
   }
 }
 
-/** Builds an interpreted closure carrying contracts, type guards, and optional &rest index in a uniform 13-slot vector. */
+/**
+ * Builds an interpreted closure carrying contracts, type guards, and optional &rest index in a uniform 14-slot vector
+ * whose last slot is the declared capability mask the call narrows the capability context to (-1: no narrowing).
+ */
 /** @param {XaeLenv} lenv @param {readonly unknown[]} genv @param {bigint} restIdx @returns {XaeCallable} */
-function xaeMakeCloTr(params, body, lenv, genv, name, reqs, ens, decs, ptypes, rt, restIdx) {
+function xaeMakeCloTrc(params, body, lenv, genv, name, reqs, ens, decs, ptypes, rt, restIdx, caps) {
   const f0 = xaeCloFlags(reqs, ens, decs, ptypes, rt, restIdx);
   const f1 = ((al_truthy(xaeAnyHotBiP(params)) || al_truthy(xaeLenvHasHotBiP(lenv, null))) ? (f0 | 32n) : f0);
-  const desc = [sym("xae-clo"), params, body, lenv, genv, name, reqs, ens, decs, ptypes, rt, f1, restIdx];
+  const desc = [sym("xae-clo"), params, body, lenv, genv, name, reqs, ens, decs, ptypes, rt, f1, restIdx, caps];
   return (() => {
     return desc;
   });
+}
+
+/** Builds an interpreted closure that keeps its caller's capability context (impl methods, accessors, wrappers). */
+/** @param {XaeLenv} lenv @param {readonly unknown[]} genv @param {bigint} restIdx @returns {XaeCallable} */
+function xaeMakeCloTr(params, body, lenv, genv, name, reqs, ens, decs, ptypes, rt, restIdx) {
+  return xaeMakeCloTrc(params, body, lenv, genv, name, reqs, ens, decs, ptypes, rt, restIdx, -1n);
 }
 
 /** Builds a non-variadic interpreted closure carrying contracts plus parameter/return runtime type guards. */
@@ -384,14 +393,30 @@ function xaeMakeCloT(params, body, lenv, genv, name, reqs, ens, decs, ptypes, rt
 
 /**
  * Builds an anonymous `lambda` closure: flags bit 3 (8) marks a typed lambda, whose parameter guards fail with compiled
- * code's lambda-specific message (a def may itself be named |<lambda>|, so the name cannot tell them apart).
+ * code's lambda-specific message (a def may itself be named |<lambda>|, so the name cannot tell them apart). A lambda
+ * keeps the capability context of whoever calls it, as its latent effects are charged to that caller.
  */
 /** @param {XaeLenv} lenv @param {readonly unknown[]} genv @param {bigint} restIdx @returns {XaeCallable} */
 function xaeMakeLamClo(params, body, lenv, genv, ptypes, rt, restIdx) {
   const f0 = xaeCloFlags(null, null, null, ptypes, rt, restIdx);
   const f1 = ((ptypes === null) ? f0 : (f0 | 8n));
   const f2 = ((al_truthy(xaeAnyHotBiP(params)) || al_truthy(xaeLenvHasHotBiP(lenv, null))) ? (f1 | 32n) : f1);
-  const desc = [sym("xae-clo"), params, body, lenv, genv, "<lambda>", null, null, null, ptypes, rt, f2, restIdx];
+  const desc = [
+    sym("xae-clo"),
+    params,
+    body,
+    lenv,
+    genv,
+    "<lambda>",
+    null,
+    null,
+    null,
+    ptypes,
+    rt,
+    f2,
+    restIdx,
+    -1n
+  ];
   return (() => {
     return desc;
   });
@@ -466,7 +491,7 @@ function xaeFuturep(v) {
 
 /**
  * genv slots: bindings, node, peers, crashed, child, structs, stash, env-id, depth, contracts,
- * pending return guards, future cache, barrier, try-depth, nest-try, arena-depth, hot-redef, map mode.
+ * pending return guards, future cache, barrier, try-depth, nest-try, arena-depth, hot-redef, map mode, capability context.
  * Reads the global symbol-to-value binding map from evaluator state.
  */
 // local
@@ -669,6 +694,22 @@ function xaeGenvWithNestTry(genv, nt) {
 /** @param {readonly unknown[]} genv @param {bigint} nad @returns {readonly unknown[]} */
 function xaeGenvWithArenaDepth(genv, nad) {
   return mapPut(genv, 15n, nad);
+}
+
+/**
+ * Reads the running function's capability context (slot 18): the compiler's capability bitmask (`xa-cap-one-mask`)
+ * of the effects the running user function may perform, with bit 256 marking a `!dyn` trust region (see
+ * `xae-caps-narrow` in tools/eval/xa_eval_caps.aln). A fresh environment allows every capability.
+ */
+/** @param {readonly unknown[]} genv @returns {bigint} */
+function xaeGenvCaps(genv) {
+  return al_vec_get_or(genv, 18n, xaeCapsAll());
+}
+
+/** Returns updated evaluator state with a replaced capability context. */
+/** @param {readonly unknown[]} genv @param {bigint} c @returns {readonly unknown[]} */
+function xaeGenvWithCaps(genv, c) {
+  return mapPut(genv, 18n, c);
 }
 
 /** Searches lexical bindings by symbol identity. Two entries per turn reduce loop overhead on misses. */
@@ -2581,7 +2622,8 @@ function xaeSnapClo(desc, sub) {
     al_vec_get_or(desc, 9n, null),
     rtWire,
     isLam,
-    al_vec_get_or(desc, 12n, -1n)
+    al_vec_get_or(desc, 12n, -1n),
+    al_vec_get_or(desc, 13n, -1n)
   ];
 }
 
@@ -2715,7 +2757,8 @@ function xaeSnapGenv(genv) {
     xaeGenvNode(genv),
     xaeGenvPeers(genv),
     xaeGenvStructs(genv),
-    xaeGenvCtr(genv)
+    xaeGenvCtr(genv),
+    xaeGenvCaps(genv)
   ];
 }
 
@@ -2762,7 +2805,7 @@ function xaeRestoreVal(sval, genv) {
     if (al_truthy(isLam)) {
       return xaeMakeLamClo(al_at(sval, 1n), al_at(sval, 2n), rlenv, genv, ptypes, rt, restIdx);
     } else {
-      return xaeMakeCloTr(al_at(sval, 1n), al_at(sval, 2n), rlenv, genv, al_at(sval, 4n), reqs, ens, null, ptypes, rt, restIdx);
+      return xaeMakeCloTrc(al_at(sval, 1n), al_at(sval, 2n), rlenv, genv, al_at(sval, 4n), reqs, ens, null, ptypes, rt, restIdx, al_vec_get_or(sval, 11n, -1n));
     }
   }
 }
@@ -2787,7 +2830,7 @@ function xaeActorEntry(fnSnap, args, genvSnap, spawnerPid) {
   const cg1 = xaeGenvWithNode(cg0, al_at(genvSnap, 1n));
   const cg2 = xaeGenvWithPeers(cg1, al_at(genvSnap, 2n));
   const cg3 = xaeGenvWithStructs(cg2, al_at(genvSnap, 3n));
-  const cg4 = xaeGenvWithCtr(cg3, al_at(genvSnap, 4n));
+  const cg4 = xaeGenvWithCaps(xaeGenvWithCtr(cg3, al_at(genvSnap, 4n)), al_vec_get_or(genvSnap, 5n, xaeCapsAll()));
   const smap = al_at(genvSnap, 0n);
   const cgenv = xaeRestoreGenvLoop(smap, mapKeys(smap), cg4);
   const fn = xaeRestoreVal(fnSnap, cgenv);

@@ -900,7 +900,7 @@ function xaeEvalDefForm(args: unknown, lenv: unknown, genv: unknown): unknown {
         ? cons(cons(sym("__xa_tscope"), cons(tpset, effset)), lenv)
         : lenv
     );
-    const clo = xaeMakeCloTr(
+    const clo = xaeMakeCloTrc(
       params,
       cbody,
       clenv,
@@ -911,7 +911,14 @@ function xaeEvalDefForm(args: unknown, lenv: unknown, genv: unknown): unknown {
       decs,
       xaeOptPts(xaeParamsPtypes(head(tail(args)), tpset, smap)),
       (al_truthy(hasRet) ? xaeRetMarker(head(rpair), tpset, smap) : null),
-      restIdx
+      restIdx,
+      xaeCapsOfDef(
+        after1,
+        effset,
+        al_at(hinfo, 3n),
+        (al_truthy(hasRet) ? hasRet : xaeCapsTypedParamsP(head(tail(args)))),
+        head(tail(args))
+      )
     );
     const ng0 = xaeEnvDefineGlobal(fname, clo, genv);
     const ng = xaeXatRegisterDef(fname, cns, head(tail(args)), tpset, hasRet, head(rpair), reqs, ens, decs, body, ng0);
@@ -1232,13 +1239,16 @@ function xaeEvalThreadD(args: unknown, lenv: unknown, genv: unknown, d: bigint):
   }
 }
 
-/** Run the evaluator catch boundary with synchronized depth and restore it on return. */
+/**
+ * Run the evaluator catch boundary with synchronized depth and restore it on return, together with the capability
+ * context (a `return-val` may unwind out of a callee that narrowed it).
+ */
 // local
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 function xaeEvalCatchReturnD(args: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
   const gSync = xaeSyncDepth(genv, d);
   const [v, ng1] = xaeEvalCatch(args, lenv, gSync);
-  return [v, xaeUnsyncDepth(genv, gSync, ng1)];
+  return [v, xaeGenvWithCaps(xaeUnsyncDepth(genv, gSync, ng1), xaeGenvCaps(genv))];
 }
 
 /** Declare an extern-c binding whose body reports unsupported foreign execution. */

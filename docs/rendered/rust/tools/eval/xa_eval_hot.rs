@@ -845,7 +845,7 @@ fn xae_eval_def_form(args: Val, lenv: Val, genv: Val) -> Val {
         } else {
             lenv
         };
-        let clo = xae_make_clo_tr(
+        let clo = xae_make_clo_trc(
             params,
             cbody,
             clenv,
@@ -856,7 +856,14 @@ fn xae_eval_def_form(args: Val, lenv: Val, genv: Val) -> Val {
             decs,
             xae_opt_pts(xae_params_ptypes(head(tail(args)), tpset, smap)),
             (if al_truthy(&(has_ret)) { xae_ret_marker(head(rpair), tpset, smap) } else { None }),
-            rest_idx
+            rest_idx,
+            xae_caps_of_def(
+                after1,
+                effset,
+                al_at(hinfo, 3),
+                (if al_truthy(&(has_ret)) { has_ret } else { xae_caps_typed_params_p(head(tail(args))) }),
+                head(tail(args))
+            )
         );
         let ng0 = xae_env_define_global(fname, clo, genv);
         let ng = xae_xat_register_def(fname, cns, head(tail(args)), tpset, has_ret, head(rpair), reqs, ens, decs, body, ng0);
@@ -1185,13 +1192,14 @@ fn xae_eval_thread_d(args: Val, lenv: Val, genv: Val, d: i64) -> Val {
     }
 }
 
-/// Run the evaluator catch boundary with synchronized depth and restore it on return.
+/// Run the evaluator catch boundary with synchronized depth and restore it on return, together with the capability
+/// context (a `return-val` may unwind out of a callee that narrowed it).
 // local
 // !caps: (!io !fs !net !exec !actors !jit !try)
 fn xae_eval_catch_return_d(args: Val, lenv: Val, genv: Val, d: i64) -> Val {
     let g_sync = xae_sync_depth(genv, d);
     let (v, ng1) = xae_eval_catch(args, lenv, g_sync);
-    (v, xae_unsync_depth(genv, g_sync, ng1))
+    (v, xae_genv_with_caps(xae_unsync_depth(genv, g_sync, ng1), xae_genv_caps(genv)))
 }
 
 /// Declare an extern-c binding whose body reports unsupported foreign execution.

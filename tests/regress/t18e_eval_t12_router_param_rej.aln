@@ -1,0 +1,9 @@
+;; regress: modes=eval,o1,o2,gc64k
+;; Wave-T18E: effect-laundering variant of `t12_vecn_eff_router_rej`. A bare `vec` PARAMETER forwarded into
+;; `(vec (Router !pure) N)` would let a pure function run an `!io` handler, so it is refused statically by the
+;; compiler and by `alien-eval` before anything runs.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") x)
+(def (pure-run N) ((rs (vec (Router !pure) N))) -> i64 (funcall (Router-h (vec-ref rs 0)) 41))
+(def launder ((v vec)) -> i64 (pure-run v))
+(def main () -> i64 !io (launder (vec (make-Router io-fn))))
