@@ -578,6 +578,49 @@
          "M2 solver + verifier agreement")
        (mix h 92002)))))
 
+;; Verify R81 fixes: subnormal f64 LSA verifier tolerance scaling and square 1e308 dual minimax recentering.
+(def- test-bugswarm-r81 ((lim nf/NetflowLimits) (h i64)) -> i64
+  (let* ((sub1 (f64-vec-from-list (list 1.0e-320 1.0e-319 1.0e-319 1.0e-320)))
+         (forged-sub1 (vec '__struct_exp.netflow_match/assignmentf64result 2.0e-319
+                        (i32-vec-from-list (list 1 0)) (i32-vec-from-list (list 1 0))
+                        (f64-vec-make 2 0.0) (f64-vec-make 2 0.0)))
+         (sub2 (f64-vec-from-list (list 5.0e-324 1.0e-323 1.0e-323 5.0e-324)))
+         (forged-sub2 (vec '__struct_exp.netflow_match/assignmentf64result 2.0e-323
+                        (i32-vec-from-list (list 1 0)) (i32-vec-from-list (list 1 0))
+                        (f64-vec-make 2 0.0) (f64-vec-make 2 0.0)))
+         (ext2 (f64-vec-from-list (list -1.0e308 1.0e308 -1.0e308 1.0e308)))
+         (ext3 (f64-vec-from-list (list -1.0e308 1.0e308 1.0e308
+                                        -1.0e308 1.0e308 1.0e308
+                                        1.0e308 -1.0e308 0.0))))
+    (expect (not (nm/netflow-verify-assignment-f64 forged-sub1 sub1 2 2 nil)) "R81 subnormal forged 10x worse rejected")
+    (expect (not (nm/netflow-verify-assignment-f64 forged-sub2 sub2 2 2 nil)) "R81 min-subnormal forged rejected")
+    (match (nm/netflow-linear-assignment-f64 sub1 2 2 nil lim)
+      ((r/Err e) (error (cat "R81 sub1 failed: " e)))
+      ((r/Ok ok)
+       (expect (and (f64= (nm/assignmentf64result-total-cost ok) 2.0e-320)
+                    (nm/netflow-verify-assignment-f64 ok sub1 2 2 nil)) "R81 sub1 optimal verified")))
+    (match (nm/netflow-linear-assignment-f64 sub2 2 2 nil lim)
+      ((r/Err e) (error (cat "R81 sub2 failed: " e)))
+      ((r/Ok ok)
+       (expect (and (f64= (nm/assignmentf64result-total-cost ok) 1.0e-323)
+                    (nm/netflow-verify-assignment-f64 ok sub2 2 2 nil)) "R81 sub2 optimal verified")))
+    (match (nm/netflow-linear-assignment-f64 ext2 2 2 nil lim)
+      ((r/Err e) (error (cat "R81 ext2 min failed: " e)))
+      ((r/Ok ok)
+       (expect (and (f64= (nm/assignmentf64result-total-cost ok) 0.0)
+                    (nm/netflow-verify-assignment-f64 ok ext2 2 2 nil)) "R81 ext2 min verified")))
+    (match (nm/netflow-linear-assignment-f64 ext2 2 2 t lim)
+      ((r/Err e) (error (cat "R81 ext2 max failed: " e)))
+      ((r/Ok ok)
+       (expect (and (f64= (nm/assignmentf64result-total-cost ok) 0.0)
+                    (nm/netflow-verify-assignment-f64 ok ext2 2 2 t)) "R81 ext2 max verified")))
+    (match (nm/netflow-linear-assignment-f64 ext3 3 3 nil lim)
+      ((r/Err e) (error (cat "R81 ext3 min failed: " e)))
+      ((r/Ok ok)
+       (expect (and (f64= (nm/assignmentf64result-total-cost ok) -1.0e308)
+                    (nm/netflow-verify-assignment-f64 ok ext3 3 3 nil)) "R81 ext3 min verified")
+       (mix h 93081)))))
+
 ;; Entry point returning a deterministic summary string hashed across all targets and heap sizes.
 (def main () -> str
   (let* ((lim (nf/netflow-default-limits))
@@ -588,6 +631,7 @@
          (h5 (test-bipartite 0 161803 lim h4))
          (h6 (test-lsa lim h5))
          (h7 (test-review-h1 lim h6))
-         (h8 (test-review-m2-m3 lim h7)))
-    (cat "NETFLOW_ORACLE_OK maxflow=64 sw=32 mincost=30+10neg blossom=58 bip=30 lsa=45 rev=16 hash=" (str h8)
+         (h8 (test-review-m2-m3 lim h7))
+         (h9 (test-bugswarm-r81 lim h8)))
+    (cat "NETFLOW_ORACLE_OK maxflow=64 sw=32 mincost=30+10neg blossom=58 bip=30 lsa=45 rev=23 hash=" (str h9)
       " ALL_TESTS_PASSED")))
