@@ -529,9 +529,12 @@
       (xav-amir-r10-readers (cdr fents) masks (if (xav-amir-reads-r10-p fn masks) (put acc fn t) acc)))))
 
 ;; True when `lbl` names the program's synthetic top-level entry, which the runtime start code calls by name
-;; (`xfn___air_top_init*`, or the XAO `xa_top_*` init of an object module).
+;; (`xfn___air_top_init*`, or the XAO `xa_top_*` / `xfn_xa_top_*` init of an object module).
 (def xav-amir-top-entry-lbl-p (lbl) -> bool
-  (and (stringp lbl) (or (fx>= (string-find lbl "__air_top_init" 0) 0) (string-eq-at lbl 0 "xa_top_"))))
+  (and (stringp lbl)
+       (or (fx>= (string-find lbl "__air_top_init" 0) 0)
+           (string-eq-at lbl 0 "xa_top_")
+           (string-eq-at lbl 0 "xfn_xa_top_"))))
 
 ;; True when `lbl` names an externally callable entry (`xfn:*` bare or object-prefixed, non-lambda `<objpfx>xfn_*`,
 ;; or C-ABI `alien_*`) whose entry or 0-capture static closure record another unit or C caller may invoke without a
