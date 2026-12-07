@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 267 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 268 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -612,7 +612,12 @@ pub fn xae_t12_preds_for(texpr: Val, smap: Val, tpset: Val, to: Val) -> Val {
     } else {
         let r = xae_t12_refine_of(texpr, smap, tpset);
         if r.is_none() {
-            xae_t15_rec_refine_preds(texpr, smap, tpset, to)
+            let rp = xae_t15_rec_refine_preds(texpr, smap, tpset, to);
+            if rp.is_none() {
+                xae_t12e_ctr_preds_for(texpr, smap, tpset, to, HashMap::new())
+            } else {
+                rp
+            }
         } else {
             xae_t12_lvl_preds(tail(r), head(r), to, None)
         }
@@ -2885,11 +2890,37 @@ pub fn xae_t12_alias_part(rawt: Val, smap: Val, tpset: Val, to: Val, ret: bool) 
         let r = (if (symbolp(rawt) && (!rawt.is_none())) { xae_t12_refine_of(rawt, smap, tpset) } else { (if (pairp(rawt) && al_truthy(&(xae_t12_refine_p(rawt, smap, tpset)))) { xae_t12_refine_of(head(rawt), smap, tpset) } else { None }) });
         if (!r.is_none()) {
             xae_t12_lvl_lets(tail(r), head(r), to, None, None)
+        } else if (!(xae_t12_recal_name(rawt, smap, tpset) == "")) {
+            xae_t12_rec_alias_part(rawt, smap, tpset, to)
         } else if (symbolp(rawt) && (!rawt.is_none())) {
             xae_t12_ctr_alias_part(rawt, smap, tpset, to)
         } else {
             None
         }
+    }
+}
+
+/// Every field predicate of the record a record alias names (`(type E (record (:port Pos)))` or
+/// `(type E (record (:port (i64 p (pos-p p)))))`, chained or generic), inline field specs included, plus any
+/// alias-contributed predicates of a generic record alias's type arguments. Mirrors `xae-t12-ctr-alias-part`.
+pub fn xae_t12_rec_alias_part(rawt: Val, smap: Val, tpset: Val, to: Val) -> Val {
+    let nm = xae_t12_recal_name(rawt, smap, tpset);
+    let rhs = (if (nm == "") { None } else { xae_t12_recal_rhs(nm, smap, 0) });
+    let arec = (if (nm == "") { None } else { xae_lookup_alias(nm, smap) });
+    let rtps = if ((!arec.is_none()) && pairp(al_at(arec, 0))) {
+        xae_tparam_set(al_at(arec, 0), tpset)
+    } else {
+        tpset
+    };
+    let own = if rhs.is_none() {
+        None
+    } else {
+        xae_t12_ctr_full_parts(vec![rhs], smap, rtps, to, None, map_put(HashMap::new(), nm, true), 0)
+    };
+    if pairp(rawt) {
+        append(own, xae_t12_alias_parts(tail(rawt), smap, tpset, to, None))
+    } else {
+        own
     }
 }
 
@@ -2910,18 +2941,21 @@ pub fn xae_t12_ctr_alias_part(rawt: Val, smap: Val, tpset: Val, to: Val) -> Val 
     }
 }
 
-/// The target the non-generic alias `nm` declares, followed through plain alias chains (16 hops), when it is a container
-/// or a nullable container whose elements may be refined; nil otherwise.
+/// The target the non-generic alias `nm` declares, followed through plain and nullable alias chains (16 hops), when it
+/// is a container or a nullable container whose elements may be refined; nil otherwise.
 pub fn xae_t12_ctr_alias_rhs(nm: String, smap: Val, n: i64) -> Val {
     let arec = (if (n > 16) { None } else { xae_lookup_alias(nm, smap) });
     if (arec.is_none() || (!(al_at(arec, 0)).is_none())) {
         None
-    } else if pairp(xae_t12_ctr_ref_elems(xae_t12_unwrap_opt(al_at(arec, 1)), smap)) {
-        al_at(arec, 1)
-    } else if (symbolp(al_at(arec, 1)) && (!(al_at(arec, 1)).is_none())) {
-        xae_t12_ctr_alias_rhs(string_downcase((al_at(arec, 1)).to_string()), smap, al_wrap((n + 1)))
     } else {
-        None
+        let u = xae_t12_unwrap_opt(al_at(arec, 1));
+        if pairp(xae_t12_ctr_ref_elems(u, smap)) {
+            al_at(arec, 1)
+        } else if (symbolp(u) && (!u.is_none())) {
+            xae_t12_ctr_alias_rhs(string_downcase(u.to_string()), smap, al_wrap((n + 1)))
+        } else {
+            None
+        }
     }
 }
 
@@ -2937,18 +2971,53 @@ pub fn xae_t12_ctr_full_parts(todo: Val, smap: Val, tpset: Val, to: Val, acc: Va
         if (symbolp(u) && (!u.is_none())) {
             let nm = string_downcase(u.to_string());
             let r = xae_t12_refine_of(u, smap, tpset);
-            let crhs = if (seen.contains_key(nm) || tpset.contains_key(nm)) {
+            let rnm = if ((!r.is_none()) || seen.contains_key(nm)) {
+                ""
+            } else {
+                xae_t12_recal_name(u, smap, tpset)
+            };
+            let crhs = if ((!r.is_none()) || (!(rnm == "")) || seen.contains_key(nm) || tpset.contains_key(nm)) {
                 None
             } else {
                 xae_t12_ctr_alias_rhs(nm, smap, 0)
             };
             if (!r.is_none()) {
                 xae_t12_ctr_full_parts(rest, smap, tpset, to, append(acc, xae_t12_lvl_lets(tail(r), head(r), to, None, None)), seen, al_wrap((n + 1)))
+            } else if (!(rnm == "")) {
+                let arec = xae_lookup_alias(rnm, smap);
+                let rtps = if ((!arec.is_none()) && pairp(al_at(arec, 0))) {
+                    xae_tparam_set(al_at(arec, 0), tpset)
+                } else {
+                    tpset
+                };
+                let acc1 = xae_t12_ctr_full_parts(vec![xae_t12_recal_rhs(rnm, smap, 0)], smap, rtps, to, acc, map_put(seen, rnm, true), al_wrap((n + 1)));
+                xae_t12_ctr_full_parts(rest, smap, tpset, to, acc1, map_put(seen, rnm, true), al_wrap((n + 1)))
             } else if (!crhs.is_none()) {
                 xae_t12_ctr_full_parts(cons(crhs, rest), smap, tpset, to, acc, map_put(seen, nm, true), al_wrap((n + 1)))
             } else {
                 xae_t12_ctr_full_parts(rest, smap, tpset, to, acc, seen, al_wrap((n + 1)))
             }
+        } else if (!(xae_t12_recal_name(u, smap, tpset) == "")) {
+            let rnm = xae_t12_recal_name(u, smap, tpset);
+            let acc1 = if seen.contains_key(rnm) {
+                acc
+            } else {
+                {
+                    let arec = xae_lookup_alias(rnm, smap);
+                    let rtps = if ((!arec.is_none()) && pairp(al_at(arec, 0))) {
+                        xae_tparam_set(al_at(arec, 0), tpset)
+                    } else {
+                        tpset
+                    };
+                    xae_t12_ctr_full_parts(vec![xae_t12_recal_rhs(rnm, smap, 0)], smap, rtps, to, acc, map_put(seen, rnm, true), al_wrap((n + 1)))
+                }
+            };
+            let acc2 = if pairp(u) {
+                append(acc1, xae_t12_alias_parts(tail(u), smap, tpset, to, None))
+            } else {
+                acc1
+            };
+            xae_t12_ctr_full_parts(rest, smap, tpset, to, acc2, map_put(seen, rnm, true), al_wrap((n + 1)))
         } else if al_truthy(&(xae_t12_refine_p(u, smap, tpset))) {
             xae_t12_ctr_full_parts(cons(head(u), rest), smap, tpset, to, append(
                 acc,
@@ -3943,7 +4012,16 @@ pub fn xae_t12_sc_push_sig(m: Val, env: Val, stk: Val, smap: Val) -> Val {
 pub fn xae_t12_sc_chk_node(x: Val, hs: String, env: Val, smap: Val) -> Val {
     let tps = tail(env);
     if (hs == "lambda") {
-        xae_t12_sc_chk_sig(xae_t12_nth_or(1, x), xae_t12_tail(2, x), smap, tps, 3)
+        let ps = xae_t12_nth_or(1, x);
+        let rest = xae_t12_tail(2, x);
+        let locals = xae_t12_fv_add_names(ps, head(env));
+        xae_t12_sc_chk_sig(ps, rest, smap, tps, 3);
+        xae_t12_hy_chk_binders(ps, locals, smap, tps, "lambda");
+        if al_truthy(&(xae_t12_arrow_p(rest))) {
+            xae_t12_hy_chk_ret(head(tail(rest)), map_put(locals, "__xa_lrr", true), smap, tps, "lambda")
+        } else {
+            true
+        }
     } else if ((hs == "let") || (hs == "par-let")) {
         xae_t12_sc_chk_let(xae_t12_nth_or(1, x), hs, head(env), smap, tps)
     } else if (hs == "let*") {
@@ -4183,17 +4261,22 @@ pub fn xae_t12_recal_name(u: Val, smap: Val, tpset: Val) -> String {
     }
 }
 
-/// The record form alias `nm` declares, followed through plain alias chains (16 hops) and as written, or nil.
+/// The record form alias `nm` declares, followed through plain and (for 0-arity aliases) nullable alias chains (16 hops)
+/// and as written, or nil.
 pub fn xae_t12_recal_rhs(nm: String, smap: Val, n: i64) -> Val {
     let arec = (if (n > 16) { None } else { xae_lookup_alias(nm, smap) });
     if arec.is_none() {
         None
-    } else if al_truthy(&(xae_t15_record_form_p(al_at(arec, 1)))) {
-        al_at(arec, 1)
-    } else if (symbolp(al_at(arec, 1)) && (!(al_at(arec, 1)).is_none())) {
-        xae_t12_recal_rhs(string_downcase((al_at(arec, 1)).to_string()), smap, al_wrap((n + 1)))
     } else {
-        None
+        let rhs = al_at(arec, 1);
+        let u = (if (al_at(arec, 0)).is_none() { xae_t12_unwrap_opt(rhs) } else { rhs });
+        if al_truthy(&(xae_t15_record_form_p(u))) {
+            u
+        } else if (symbolp(u) && (!u.is_none())) {
+            xae_t12_recal_rhs(string_downcase(u.to_string()), smap, al_wrap((n + 1)))
+        } else {
+            None
+        }
     }
 }
 
@@ -4209,17 +4292,20 @@ pub fn xae_t12_ctral_name(u: Val, smap: Val, tpset: Val) -> String {
 }
 
 /// The container or nullable `(? T)` form the non-generic alias `nm` declares (`xae-t12-ctr-form-p`), followed through
-/// plain alias chains (16 hops) and as written, or nil: the targets of the compiler's container alias table.
+/// plain and nullable alias chains (16 hops) and as written, or nil: the targets of the compiler's container alias table.
 pub fn xae_t12_ctral_rhs(nm: String, smap: Val, n: i64) -> Val {
     let arec = (if (n > 16) { None } else { xae_lookup_alias(nm, smap) });
     if (arec.is_none() || (!(al_at(arec, 0)).is_none())) {
         None
-    } else if al_truthy(&(xae_t12_ctr_form_p(al_at(arec, 1), smap))) {
-        al_at(arec, 1)
-    } else if (symbolp(al_at(arec, 1)) && (!(al_at(arec, 1)).is_none())) {
-        xae_t12_ctral_rhs(string_downcase((al_at(arec, 1)).to_string()), smap, al_wrap((n + 1)))
     } else {
-        None
+        let u = xae_t12_unwrap_opt(al_at(arec, 1));
+        if al_truthy(&(xae_t12_ctr_form_p(al_at(arec, 1), smap))) {
+            al_at(arec, 1)
+        } else if (symbolp(u) && (!u.is_none())) {
+            xae_t12_ctral_rhs(string_downcase(u.to_string()), smap, al_wrap((n + 1)))
+        } else {
+            None
+        }
     }
 }
 

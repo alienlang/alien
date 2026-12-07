@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 210 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 221 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1414,7 +1414,6 @@ def xae_t18b_parse_dyn_spec(spec):
         return xae_raise(("Type error: malformed dyn type (dyn " + xae_format_sexp(spec) + ")"))
 
 # Non-throwing version of `xae-t18b-parse-dyn-spec` for predicate and variance walkers; returns nil if malformed.
-# local
 def xae_t18b_try_parse_dyn_spec(spec):
     if (symbolp(spec) and (not (spec is None))):
         return [string_downcase(str(spec)), None, None]
@@ -2212,7 +2211,6 @@ def xae_t18b_match_pat(pat, cty, binds):
         return (None, binds)
 
 # Binds each pattern variable name in `vars` to the corresponding concrete type argument in `args`.
-# local
 def xae_t18b_zip_binds(vars, args, binds):
     if ((not pairp(vars)) or (not pairp(args))):
         return binds
@@ -2415,37 +2413,58 @@ def xae_t18b_smap_has_eff_trait_p(ks) -> bool:
     else:
         return xae_t18b_smap_has_eff_trait_p(tail(ks))
 
-# Scans forms for any `dyn`, `pack-dyn`, or quoted `|__struct_ dyn:...|` symbol.
+# Scans forms for any `dyn`, `pack-dyn`, or `|__struct_ dyn:...|` symbol (inside pairs or vectors).
 # local
 def xae_t18b_forms_mention_dyn_p(x) -> bool:
     if (symbolp(x) and (not (x is None))):
         low = string_downcase(str(x))
-        return (al_equal(low, "dyn") or al_equal(low, "pack-dyn"))
+        return (
+            True
+            if al_equal(low, "dyn")
+            else (True if al_equal(low, "pack-dyn") else xae_str_pfx_p(low, "__struct_ dyn:"))
+        )
+    elif vecp(x):
+        return xae_t18b_vec_mention_dyn_p(x, 0, al_len(x))
     elif pairp(x):
         if (symbolp(head(x)) and
             (not (head(x) is None)) and
             al_truthy((lambda h: (al_equal(h, "quote") or al_equal(h, "quasiquote")))(string_downcase(str(head(x)))))):
-            return (
-                (
-                    (
-                        (
-                            xae_str_pfx_p(string_downcase(str(head(tail(x)))), "__struct_ dyn:")
-                            if (not (head(tail(x)) is None))
-                            else None
-                        )
-                        if symbolp(head(tail(x)))
-                        else None
-                    )
-                    if pairp(tail(x))
-                    else None
-                )
-                if al_equal(string_downcase(str(head(x))), "quote")
-                else None
-            )
+            return xae_t18b_has_forged_dyn_p(tail(x))
         else:
             return al_or(xae_t18b_forms_mention_dyn_p(head(x)), lambda: xae_t18b_forms_mention_dyn_p(tail(x)))
     else:
         return None
+
+# Scans vector elements for `dyn`, `pack-dyn`, or `|__struct_ dyn:...|`.
+# local
+def xae_t18b_vec_mention_dyn_p(v, i: int, n: int) -> bool:
+    if (i >= n):
+        return None
+    elif al_truthy(xae_t18b_forms_mention_dyn_p(al_at(v, i))):
+        return True
+    else:
+        return xae_t18b_vec_mention_dyn_p(v, al_wrap((i + 1)), n)
+
+# True when `x` (symbol, vector, or pair tree) contains a forged `|__struct_ dyn:...|` tag symbol.
+def xae_t18b_has_forged_dyn_p(x) -> bool:
+    if (symbolp(x) and (not (x is None))):
+        return xae_str_pfx_p(string_downcase(str(x)), "__struct_ dyn:")
+    elif vecp(x):
+        return xae_t18b_vec_forged_dyn_p(x, 0, al_len(x))
+    elif pairp(x):
+        return al_or(xae_t18b_has_forged_dyn_p(head(x)), lambda: xae_t18b_has_forged_dyn_p(tail(x)))
+    else:
+        return None
+
+# Scans vector elements for a forged `|__struct_ dyn:...|` tag symbol.
+# local
+def xae_t18b_vec_forged_dyn_p(v, i: int, n: int) -> bool:
+    if (i >= n):
+        return None
+    elif al_truthy(xae_t18b_has_forged_dyn_p(al_at(v, i))):
+        return True
+    else:
+        return xae_t18b_vec_forged_dyn_p(v, al_wrap((i + 1)), n)
 
 # Collects function signatures, struct constructors/accessors, and ADT constructors into `#(smap fsigs sctors saccs)`.
 # local
@@ -2456,7 +2475,7 @@ def xae_t18b_collect_ctx(forms, smap):
 # local
 def xae_t18b_collect_ctx_loop(forms, smap, fsigs, sctors, saccs):
     if (not pairp(forms)):
-        return [smap, fsigs, sctors, saccs]
+        return [smap, fsigs, sctors, saccs, None]
     else:
         f = head(forms)
         h = (
@@ -2565,7 +2584,6 @@ def xae_t18b_audit_abind_tys(abinds, smap, tpset, effset) -> bool:
         return xae_t18b_audit_abind_tys(tail(abinds), smap, tpset, effset)
 
 # Infers a conservative raw surface type for expression `e` under `env`, `tpset`, and audit `ctx`.
-# local
 def xae_t18b_infer_ty(e, env, tpset, ctx):
     if (e is None):
         return None
@@ -2612,27 +2630,40 @@ def xae_t18b_infer_call(h: str, args, env, tpset, ctx):
             (not (t2 is None)) and
             al_equal(string_downcase(xae_format_sexp(t1)), string_downcase(xae_format_sexp(t2)))):
             return t1
+        elif ((not (t1 is None)) and (nth(2, args) is None)):
+            return [sym("?"), t1]
+        elif ((head(tail(args)) is None) and (not (t2 is None))):
+            return [sym("?"), t2]
         else:
             return None
-    elif (al_equal(h, "car") and pairp(args) and (tail(args) is None)):
-        lt = xae_t18b_infer_ty(head(args), env, tpset, ctx)
-        if (pairp(lt) and
-            symbolp(head(lt)) and
-            pairp(tail(lt)) and
-            (al_equal(string_downcase(str(head(lt))), "list") or
-                al_equal(string_downcase(str(head(lt))), "pair"))):
-            return head(tail(lt))
-        else:
+    elif (al_equal(h, "car") or
+        al_equal(h, "first") or
+        al_equal(h, "list-head-or") or
+        al_equal(h, "cadr") or
+        al_equal(h, "cdr") or
+        al_equal(h, "rest") or
+        al_equal(h, "cddr") or
+        al_equal(h, "at") or
+        al_equal(h, "vec-ref") or
+        al_equal(h, "vec-get-or") or
+        al_equal(h, "elt") or
+        al_equal(h, "nth") or
+        al_equal(h, "pvec-ref") or
+        al_equal(h, "pvec-get") or
+        al_equal(h, "pvec-get-or") or
+        al_equal(h, "get") or
+        al_equal(h, "map-get") or
+        al_equal(h, "get-or") or
+        al_equal(h, "map-get-or") or
+        al_equal(h, "vec-set") or
+        al_equal(h, "pvec-set") or
+        al_equal(h, "pvec-push") or
+        al_equal(h, "put") or
+        al_equal(h, "map-put")):
+        if (h in env):
             return None
-    elif ((al_equal(h, "at") or al_equal(h, "vec-ref")) and pairp(args)):
-        vt = xae_t18b_infer_ty(head(args), env, tpset, ctx)
-        if (pairp(vt) and
-            symbolp(head(vt)) and
-            pairp(tail(vt)) and
-            al_equal(xae_unbang_type_str(head(vt)), "vec")):
-            return head(tail(vt))
         else:
-            return None
+            return xae_t18b_infer_coll(h, args, env, tpset, ctx)
     elif (h in env):
         return None
     elif (h in al_at(ctx, 2)):
@@ -2650,7 +2681,114 @@ def xae_t18b_infer_call(h: str, args, env, tpset, ctx):
     else:
         return None
 
-# Infers the instantiated type of a struct or ADT constructor call `(make-Cached arg1 arg2)`.
+# Looks up the field type of keyword `klow` in a parsed `(record ...)` field list, wrapping optional fields when `wrap-opt`.
+def xae_t18b_rec_fty(fields, klow: str, wrap_opt: bool):
+    if (not pairp(fields)):
+        return None
+    elif al_equal(al_at(head(fields), 0), klow):
+        if (al_truthy(wrap_opt) and al_truthy(al_at(head(fields), 1))):
+            return [sym("?"), al_at(head(fields), 2)]
+        else:
+            return al_at(head(fields), 2)
+    else:
+        return xae_t18b_rec_fty(tail(fields), klow, wrap_opt)
+
+# Extracts a lowercase keyword string from a literal `':k` or `:k` expression, or "".
+# local
+def xae_t18b_lit_kw(e) -> str:
+    k = (
+        head(tail(e))
+        if (pairp(e) and
+            symbolp(head(e)) and
+            al_equal(string_downcase(str(head(e))), "quote") and
+            pairp(tail(e)) and
+            (tail(tail(e)) is None))
+        else e
+    )
+    if (symbolp(k) and (not (k is None)) and al_truthy(xae_t15_kw_sym_p(string_downcase(str(k))))):
+        return string_downcase(str(k))
+    else:
+        return ""
+
+# Infers element/container result type for standard collection read/update builtins after expanding aliases.
+# local
+def xae_t18b_infer_coll(h: str, args, env, tpset, ctx):
+    if (not pairp(args)):
+        return None
+    else:
+        ct0 = xae_t18b_infer_ty(head(args), env, tpset, ctx)
+        ct = (None if (ct0 is None) else xae_expand_type(ct0, al_at(ctx, 0), tpset, {}, {}))
+        ch = (
+            xae_unbang_type_str(head(ct))
+            if (pairp(ct) and symbolp(head(ct)) and (not (head(ct) is None)))
+            else ""
+        )
+        if (ct is None):
+            return None
+        elif (al_equal(h, "car") or
+            al_equal(h, "first") or
+            al_equal(h, "list-head-or") or
+            al_equal(h, "cadr")):
+            if ((al_equal(ch, "list") or al_equal(ch, "pair")) and pairp(tail(ct))):
+                return head(tail(ct))
+            else:
+                return None
+        elif (al_equal(h, "cdr") or al_equal(h, "rest") or al_equal(h, "cddr")):
+            if al_equal(ch, "list"):
+                return ct
+            elif (al_equal(ch, "pair") and pairp(tail(tail(ct)))):
+                return nth(2, ct)
+            else:
+                return None
+        elif (al_equal(h, "at") or
+            al_equal(h, "vec-ref") or
+            al_equal(h, "vec-get-or") or
+            al_equal(h, "elt") or
+            al_equal(h, "nth") or
+            al_equal(h, "pvec-ref") or
+            al_equal(h, "pvec-get") or
+            al_equal(h, "pvec-get-or")):
+            if ((al_equal(ch, "vec") or al_equal(ch, "vector") or al_equal(ch, "pvec") or al_equal(ch, "list")) and
+                pairp(tail(ct))):
+                return head(tail(ct))
+            elif ((al_equal(ch, "tuple") or al_equal(ch, "pair")) and
+                pairp(tail(args)) and
+                al_truthy(integerp(head(tail(args)))) and
+                (head(tail(args)) >= 0)):
+                slots = tail(ct)
+                if (head(tail(args)) < xae_proper_list_len_loop(slots, 0)):
+                    return nth(head(tail(args)), slots)
+                else:
+                    return None
+            else:
+                return None
+        elif (al_equal(h, "get") or
+            al_equal(h, "map-get") or
+            al_equal(h, "get-or") or
+            al_equal(h, "map-get-or")):
+            is_or = (al_equal(h, "get-or") or al_equal(h, "map-get-or"))
+            if (al_equal(ch, "map") and pairp(tail(tail(ct)))):
+                if al_truthy(is_or):
+                    return nth(2, ct)
+                else:
+                    return [sym("?"), nth(2, ct)]
+            elif (al_truthy(xae_t15_record_head_p(ch)) and pairp(tail(args))):
+                kw = xae_t18b_lit_kw(head(tail(args)))
+                if al_equal(kw, ""):
+                    return None
+                else:
+                    return xae_t18b_rec_fty(al_at(xae_t15_parse_record(ct), 1), kw, al_bool((not al_truthy(is_or))))
+            else:
+                return None
+        elif (al_equal(h, "vec-set") or
+            al_equal(h, "pvec-set") or
+            al_equal(h, "pvec-push") or
+            al_equal(h, "put") or
+            al_equal(h, "map-put")):
+            return ct0
+        else:
+            return None
+
 # local
 def xae_t18b_infer_ctor(crec, args, env, tpset, ctx):
     sn = al_at(crec, 0)
@@ -2987,10 +3125,113 @@ def xae_t18b_all_conc_tys_p(xs, tpset) -> bool:
     else:
         return xae_t18b_all_conc_tys_p(tail(xs), tpset)
 
-# Walks one expression checking `(pack-dyn ...)`, forged `(vec '|__struct_ dyn:...| ...)`, `:where` calls, and nested `(dyn ...)`.
+# Conservatively shadows pattern-bound variable symbols in `env` so a match arm body never inherits a shadowed outer type.
+# local
+def xae_t18b_shadow_pat(pat, env):
+    if (symbolp(pat) and (not (pat is None))):
+        s = string_downcase(str(pat))
+        if (al_equal(s, "_") or al_equal(s, "t") or al_equal(s, "nil") or al_truthy(xae_t15_kw_sym_p(s))):
+            return env
+        else:
+            return map_put(env, s, None)
+    elif (not (pairp(pat) and symbolp(head(pat)) and (not (head(pat) is None)))):
+        return env
+    else:
+        hn = string_downcase(str(head(pat)))
+        if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
+            return env
+        elif (al_equal(hn, ":") and pairp(tail(pat))):
+            return xae_t18b_shadow_pat(head(tail(pat)), env)
+        elif al_equal(hn, "record"):
+            it = xae_t18_rec_extract_items(tail(pat), None, None)
+            return xae_t18b_shadow_pat_list(tail(it), xae_t18b_shadow_pat_list(head(it), env))
+        else:
+            return xae_t18b_shadow_pat_list(tail(pat), env)
+
+# Applies `xae-t18b-shadow-pat` across a list of sub-patterns or binder symbols.
+# local
+def xae_t18b_shadow_pat_list(ps, env):
+    if (not pairp(ps)):
+        return env
+    else:
+        return xae_t18b_shadow_pat_list(tail(ps), xae_t18b_shadow_pat(head(ps), env))
+
+# Audits `if-some`/`when-some` bindings and branches in `xae-t18b-audit-expr`, peeling `(? T)` on bound values.
+# local
+def xae_t18b_audit_some(h: str, args, env, tpset, effset, cns, wcons, ctx) -> bool:
+    if (not (pairp(args) and pairp(tail(args)))):
+        return True
+    else:
+        sp = xae_t18_parse_some(h, args)
+        env2 = xae_t18b_audit_some_bnds(al_at(sp, 0), env, tpset, effset, cns, wcons, ctx)
+        if al_equal(h, "if-some"):
+            xae_t18b_audit_expr(al_at(sp, 1), env2, tpset, effset, cns, wcons, ctx)
+            if al_truthy(al_at(sp, 2)):
+                return xae_t18b_audit_expr(al_at(sp, 3), env, tpset, effset, cns, wcons, ctx)
+            else:
+                return True
+        else:
+            return xae_t18b_audit_exprs(al_at(sp, 1), env2, tpset, effset, cns, wcons, ctx)
+
+# Audits sequential `if-some`/`when-some` bindings and extends `env` with non-nil inferred or declared types.
+# local
+def xae_t18b_audit_some_bnds(bnds, env, tpset, effset, cns, wcons, ctx):
+    if (not pairp(bnds)):
+        return env
+    else:
+        b = head(bnds)
+        var = string_downcase(str(al_at(b, 0)))
+        dty = al_at(b, 1)
+        init = al_at(b, 2)
+        _a = (True if (dty is None) else xae_t18b_audit_ty_expr(dty, al_at(ctx, 0), tpset, effset))
+        _e = xae_t18b_audit_expr(init, env, tpset, effset, cns, wcons, ctx)
+        ity = (dty if (not (dty is None)) else xae_t18b_infer_ty(init, env, tpset, ctx))
+        nt = (
+            head(tail(ity))
+            if (pairp(ity) and
+                symbolp(head(ity)) and
+                (not (head(ity) is None)) and
+                al_equal(string_downcase(str(head(ity))), "?") and
+                pairp(tail(ity)))
+            else ity
+        )
+        return xae_t18b_audit_some_bnds(tail(bnds), map_put(env, var, nt), tpset, effset, cns, wcons, ctx)
+
+# Audits `if-match`/`when-match` scrutinee, pattern opacity, record defaults, and branches.
+# local
+def xae_t18b_audit_ifmatch(h: str, args, env, tpset, effset, cns, wcons, ctx) -> bool:
+    if (not (pairp(args) and pairp(tail(args)) and pairp(tail(tail(args))))):
+        return True
+    else:
+        sp = xae_t18_parse_ifmatch(h, args)
+        pat = al_at(sp, 0)
+        scrut = al_at(sp, 1)
+        _s = xae_t18b_audit_expr(scrut, env, tpset, effset, cns, wcons, ctx)
+        sty = xae_t18b_infer_ty(scrut, env, tpset, ctx)
+        _op = xae_t18b_chk_pat_opaque(pat, sty, 1, al_at(ctx, 0), tpset, ctx)
+        _df = xae_t18_walk_pat_dflts(
+            pat,
+            (lambda de: xae_t18b_audit_expr(de, env, tpset, effset, cns, wcons, ctx))
+        )
+        env2 = xae_t18b_shadow_pat(pat, env)
+        if al_equal(h, "if-match"):
+            xae_t18b_audit_expr(al_at(sp, 2), env2, tpset, effset, cns, wcons, ctx)
+            if al_truthy(al_at(sp, 3)):
+                return xae_t18b_audit_expr(al_at(sp, 4), env, tpset, effset, cns, wcons, ctx)
+            else:
+                return True
+        else:
+            return xae_t18b_audit_exprs(al_at(sp, 2), env2, tpset, effset, cns, wcons, ctx)
+
+# Walks one expression checking `(pack-dyn ...)`, forged `(vec '|__struct_ dyn:...| ...)`, opacity, `:where` calls, and nested `(dyn ...)`.
 # local
 def xae_t18b_audit_expr(e, env, tpset, effset, cns, wcons, ctx) -> bool:
-    if (not (pairp(e) and al_truthy(xae_proper_list_p(e)))):
+    if vecp(e):
+        if al_truthy(xae_t18b_has_forged_dyn_p(e)):
+            return xae_raise("Type error: dyn values are built only by pack-dyn")
+        else:
+            return True
+    elif (not (pairp(e) and al_truthy(xae_proper_list_p(e)))):
         return True
     else:
         hd = head(e)
@@ -2999,8 +3240,13 @@ def xae_t18b_audit_expr(e, env, tpset, effset, cns, wcons, ctx) -> bool:
             return xae_t18b_audit_exprs(e, env, tpset, effset, cns, wcons, ctx)
         else:
             h = string_downcase(str(hd))
-            if (al_equal(h, "quote") or al_equal(h, "quasiquote") or al_equal(h, "__xa_vec_lit")):
+            if (al_equal(h, "quote") or al_equal(h, "quasiquote")):
                 return True
+            elif al_equal(h, "__xa_vec_lit"):
+                if al_truthy(xae_t18b_has_forged_dyn_p(args)):
+                    return xae_raise("Type error: dyn values are built only by pack-dyn")
+                else:
+                    return True
             elif al_equal(h, "pack-dyn"):
                 return xae_t18b_audit_pack_dyn(args, env, tpset, effset, cns, wcons, ctx)
             elif (al_equal(h, "vec") and
@@ -3037,14 +3283,20 @@ def xae_t18b_audit_expr(e, env, tpset, effset, cns, wcons, ctx) -> bool:
                     return True
             elif al_equal(h, "match"):
                 if pairp(args):
-                    xae_t18b_audit_expr(head(args), env, tpset, effset, cns, wcons, ctx)
-                    return xae_t18b_audit_match_cls(tail(args), env, tpset, effset, cns, wcons, ctx)
+                    _s = xae_t18b_audit_expr(head(args), env, tpset, effset, cns, wcons, ctx)
+                    sty = xae_t18b_infer_ty(head(args), env, tpset, ctx)
+                    return xae_t18b_audit_match_cls(tail(args), sty, 1, env, tpset, effset, cns, wcons, ctx)
                 else:
                     return True
             elif al_equal(h, "recv-match"):
-                return xae_t18b_audit_match_cls(args, env, tpset, effset, cns, wcons, ctx)
+                return xae_t18b_audit_match_cls(args, None, 1, env, tpset, effset, cns, wcons, ctx)
+            elif (al_equal(h, "if-some") or al_equal(h, "when-some")):
+                return xae_t18b_audit_some(h, args, env, tpset, effset, cns, wcons, ctx)
+            elif (al_equal(h, "if-match") or al_equal(h, "when-match")):
+                return xae_t18b_audit_ifmatch(h, args, env, tpset, effset, cns, wcons, ctx)
             else:
                 xae_t18b_audit_exprs(args, env, tpset, effset, cns, wcons, ctx)
+                xae_t18b_chk_bi_opaque(h, args, env, tpset, ctx)
                 if ((not (h in env)) and (h in al_at(ctx, 1))):
                     return xae_t18b_audit_where_call(h, (al_at(ctx, 1)).get(h), args, env, tpset, ctx)
                 else:
@@ -3120,26 +3372,33 @@ def xae_t18b_audit_case_cls(cls, env, tpset, effset, cns, wcons, ctx) -> bool:
             True
         return xae_t18b_audit_case_cls(tail(cls), env, tpset, effset, cns, wcons, ctx)
 
-# Audits `match` / `recv-match` clause guards and bodies.
+# Audits `match` / `recv-match` clause patterns (for dyn opacity), record defaults, guards, and bodies.
 # local
-def xae_t18b_audit_match_cls(cls, env, tpset, effset, cns, wcons, ctx) -> bool:
+def xae_t18b_audit_match_cls(cls, sty, arm_idx: int, env, tpset, effset, cns, wcons, ctx) -> bool:
     if (not pairp(cls)):
         return True
     else:
         cl = head(cls)
         if pairp(cl):
+            pat = head(cl)
+            _op = xae_t18b_chk_pat_opaque(pat, sty, arm_idx, al_at(ctx, 0), tpset, ctx)
+            _df = xae_t18_walk_pat_dflts(
+                pat,
+                (lambda de: xae_t18b_audit_expr(de, env, tpset, effset, cns, wcons, ctx))
+            )
+            aenv = xae_t18b_shadow_pat(pat, env)
             rest = tail(cl)
             if (pairp(rest) and
                 symbolp(head(rest)) and
                 al_equal(string_downcase(str(head(rest))), ":when") and
                 pairp(tail(rest))):
-                xae_t18b_audit_expr(head(tail(rest)), env, tpset, effset, cns, wcons, ctx)
-                xae_t18b_audit_exprs(tail(tail(rest)), env, tpset, effset, cns, wcons, ctx)
+                xae_t18b_audit_expr(head(tail(rest)), aenv, tpset, effset, cns, wcons, ctx)
+                xae_t18b_audit_exprs(tail(tail(rest)), aenv, tpset, effset, cns, wcons, ctx)
             else:
-                xae_t18b_audit_exprs(rest, env, tpset, effset, cns, wcons, ctx)
+                xae_t18b_audit_exprs(rest, aenv, tpset, effset, cns, wcons, ctx)
         else:
             True
-        return xae_t18b_audit_match_cls(tail(cls), env, tpset, effset, cns, wcons, ctx)
+        return xae_t18b_audit_match_cls(tail(cls), sty, al_wrap((arm_idx + 1)), env, tpset, effset, cns, wcons, ctx)
 
 # Audits parameter type annotations in `((x T) ...)` for nested `(dyn ...)` types.
 # local
@@ -3178,12 +3437,14 @@ def xae_t18b_audit_def(f, extra_tpset, extra_effset, extra_cns, extra_wcons, ctx
         rem = (tail(after1) if al_truthy(has_cap) else after1)
         cinfo = xae_split_contracts_loop(rem, None, None, None)
         env0 = xae_t18b_bind_params_env(ps, {})
+        fnm = string_downcase(str(al_at(hinfo, 0)))
+        ctx1 = map_put(ctx, 4, fnm)
         xae_t18b_audit_param_tys(ps, smap, tpset, effset)
         if al_truthy(has_ret):
             xae_t18b_audit_ty_expr(head(tail(after)), smap, tpset, effset)
         else:
             True
-        return xae_t18b_audit_exprs(al_at(cinfo, 3), env0, tpset, effset, cns, wcons, ctx)
+        return xae_t18b_audit_exprs(al_at(cinfo, 3), env0, tpset, effset, cns, wcons, ctx1)
 
 # Audits one top-level form for Wave-T18B static rules (`dyn` object safety in decls, `pack-dyn`, `:where` effects).
 # local

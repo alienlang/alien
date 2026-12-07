@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 116 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 121 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -76,6 +76,105 @@ function xaTrxuPimplHeadP(h) {
 /** Tests whether a head names a default-method transport record or its refusal. */
 function xaTrxuTdefHeadP(h) {
   return xaStrIn(h, "__xa_tdef_meta", "__xa_tdef_none");
+}
+
+/**
+ * Records the variant field types of a sibling ADT from its `__xa_data_meta` (`vf:` entries, as a local `data`
+ * declaration does): slot 3 names each variant's fields, slot 6 keeps their raw types under the slot 5 type
+ * parameters. Pass B then types a sibling's variant arguments and wraps its nullary `(C)` at an expected instance
+ * (`xa-trdyn-null-wrap`); the checker still proves the callee a generated constructor. No `acc:` entry is added: a
+ * sibling accessor's result is instantiated from its interface stub (`xa-trxu-xf-ty`), never read as an open `a`.
+ */
+function xaTrxuSeedVfields(f, tlow, ctx) {
+  const vs = xaNthSafe(3n, f);
+  const raws = xaNthSafe(6n, f);
+  const tps = xaNthSafe(5n, f);
+  if (((pairp(vs) === null) ||
+    (pairp(raws) === null) ||
+    (xaProperListP(tps) === null) ||
+    (xaTrxuStrsP(tps) === null))) {
+    return ctx;
+  } else {
+    return xaTrxuNoteVfields(tlow, xaTrxuMetaVdecls(vs, raws, null), xaTrxuLows(tps, null), ctx);
+  }
+}
+
+/** `vf:<variant>` field records of rebuilt sibling variant declarations `(C (field T) ...)`. */
+function xaTrxuNoteVfields(tlow, vds, tvs, ctx) {
+  if ((vds === null)) {
+    return ctx;
+  } else {
+    return xaTrxuNoteVfields(tlow, tail(vds), tvs, xaTrmpNoteFields(("vf:" + stringDowncase(al_str(head(head(vds))))), tlow, tvs, tail(head(vds)), ctx));
+  }
+}
+
+/** Lowercased copies of the strings `xs`. */
+function xaTrxuLows(xs, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    return xaTrxuLows(tail(xs), cons(stringDowncase(head(xs)), acc));
+  }
+}
+
+/**
+ * Variant declarations `(C (field T) ...)` rebuilt from a data meta's descriptors `("c" tag (field ...) ...)` and raw
+ * variants `("c" T ...)`, pairing them by name; a variant whose field names and types disagree in count is skipped.
+ */
+function xaTrxuMetaVdecls(vs, raws, acc) {
+  if (((pairp(vs) === null) || (pairp(raws) === null))) {
+    return reverse(acc);
+  } else {
+    const v = head(vs);
+    const r = head(raws);
+    const ok = (
+      pairp(v)
+        ? (
+          stringp(head(v))
+            ? (
+              pairp(tail(v))
+                ? (
+                  pairp(r)
+                    ? (
+                      stringp(head(r))
+                        ? (
+                          al_equal(head(v), head(r))
+                            ? (
+                              al_truthy(xaProperListP(xaNthSafe(2n, v)))
+                                ? (
+                                  al_truthy(xaProperListP(tail(r)))
+                                    ? al_equal(xaListLen(xaNthSafe(2n, v)), xaListLen(tail(r)))
+                                    : null
+                                )
+                                : null
+                            )
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    return xaTrxuMetaVdecls(tail(vs), tail(raws), (
+      al_truthy(ok)
+        ? cons(cons(stringToSymbol(head(v)), xaTrxuZipFields(xaNthSafe(2n, v), tail(r), null)), acc)
+        : acc
+    ));
+  }
+}
+
+/** `(name type)` field entries from parallel name and raw type lists. */
+function xaTrxuZipFields(ns, ts, acc) {
+  if (((ns === null) || (ts === null))) {
+    return reverse(acc);
+  } else {
+    return xaTrxuZipFields(tail(ns), tail(ts), cons([head(ns), head(ts)], acc));
+  }
 }
 
 /** Tests whether a metadata form is any Wave-T18E transport record. */

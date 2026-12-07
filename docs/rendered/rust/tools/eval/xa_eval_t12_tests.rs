@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 25 fns, 0 structs | 25 effectful]
+// [Alien pure view (rust) | 26 fns, 0 structs | 26 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -39,7 +39,11 @@ pub fn xae_test_t12() -> Val {
                                                                                 if al_truthy(&(xae_test_t12_r71())) {
                                                                                     if al_truthy(&(xae_test_t12_r71_mod())) {
                                                                                         if al_truthy(&(xae_test_t12_r73())) {
-                                                                                            (if al_truthy(&(xae_test_t12_r73_mod())) { xae_test_t12_r74() } else { None })
+                                                                                            if al_truthy(&(xae_test_t12_r73_mod())) {
+                                                                                                (if al_truthy(&(xae_test_t12_r74())) { xae_test_t12_t21pc() } else { None })
+                                                                                            } else {
+                                                                                                None
+                                                                                            }
                                                                                         } else {
                                                                                             None
                                                                                         }
@@ -2344,6 +2348,186 @@ pub fn xae_test_t12_r74() -> Val {
                                     "cyclic type alias l",
                                     xae_make_env()
                                 )
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Suite 18 part 25 (T21 eval parity): lambda inline refinements, container-element refinements and write checks under
+/// --check-contracts, record-alias hygiene expansion, generic Cfg shadow, and vector literals in refinement predicates.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+pub fn xae_test_t12_t21pc() -> Val {
+    let pt = "(type Port (i64 p (and (>= p 1) (<= p 65535)))) (type Ports (vec Port))";
+    if al_truthy(&(xae_assert_run(
+            "t21-lam-inline-ok-and-trap",
+            concat(pt, " (def try1 (f) !try (at (xa-try f) 1))\n                  (let ((hi (lambda ((x Port (> x 1023))) (+ x 1)))\n                        (pos (lambda ((x i64 (> x 0)) (y i64)) (+ x y))))\n                    (list (try1 (lambda () (funcall hi 8080)))\n                          (try1 (lambda () (funcall hi 80)))\n                          (try1 (lambda () (funcall pos 1 2)))\n                          (try1 (lambda () (funcall pos 0 2)))))"),
+            vec![
+                8081,
+                "Type error: lambda parameter x failed refinement check",
+                3,
+                "Type error: lambda parameter x failed refinement check"
+            ],
+            xae_make_env()
+        ))) {
+        if al_truthy(&(xae_assert_err_msg(
+                "t21-ctr-list-param-trap",
+                concat(pt, " (def f ((xs (list Port))) -> i64 (len xs)) (f (list 80 0))"),
+                "Contract violation (requires) in f",
+                xae_make_env_ct()
+            ))) {
+            if al_truthy(&(xae_assert_err_msg(
+                    "t21-ctr-vec-param-trap",
+                    concat(pt, " (def f ((xs (vec Port))) -> i64 (len xs)) (f (vec 80 70000))"),
+                    "Contract violation (requires) in f",
+                    xae_make_env_ct()
+                ))) {
+                if al_truthy(&(xae_assert_err_msg(
+                        "t21-ctr-pvec-param-trap",
+                        concat(pt, " (def f ((xs (pvec Port))) -> i64 (pvec-len xs)) (f (pvec-push (pvec-empty) 0))"),
+                        "Contract violation (requires) in f",
+                        xae_make_env_ct()
+                    ))) {
+                    if al_truthy(&(xae_assert_err_msg(
+                            "t21-ctr-map-param-trap",
+                            concat(pt, " (def f ((m (map str Port))) -> i64 (len m)) (f (map \"a\" 0))"),
+                            "Contract violation (requires) in f",
+                            xae_make_env_ct()
+                        ))) {
+                        if al_truthy(&(xae_assert_err_msg(
+                                "t21-ctr-ret-trap",
+                                concat(pt, " (def mk ((n i64)) -> (list Port) (list 1 n)) (mk 0)"),
+                                "Contract violation (ensures) in mk",
+                                xae_make_env_ct()
+                            ))) {
+                            if al_truthy(&(xae_assert_err_msg(
+                                    "t21-ctr-write-vec-set",
+                                    concat(pt, " (def w ((xs (vec Port)) (v i64)) -> (vec i64) (vec-set xs 0 v)) (w (vec 80) 0)"),
+                                    "Contract violation: vec-set element written into xs failed refinement check",
+                                    xae_make_env_ct()
+                                ))) {
+                                if al_truthy(&(xae_assert_err_msg(
+                                        "t21-ctr-write-put-map",
+                                        concat(pt, " (def w ((m (map str Port)) (v i64)) -> (map str i64) (put m \"a\" v)) (w (map) 0)"),
+                                        "Contract violation: put element written into m failed refinement check",
+                                        xae_make_env_ct()
+                                    ))) {
+                                    if al_truthy(&(xae_assert_err_msg(
+                                            "t21-ctr-write-pvec-push",
+                                            concat(pt, " (def w ((xs (pvec Port)) (v i64)) -> (pvec i64) (pvec-push xs v)) (w (pvec-empty) 0)"),
+                                            "Contract violation: pvec-push element written into xs failed refinement check",
+                                            xae_make_env_ct()
+                                        ))) {
+                                        if al_truthy(&(xae_assert_run(
+                                                "t21-ctr-unchecked-no-trap",
+                                                concat(pt, " (def f ((xs (list Port))) -> i64 (len xs))\n                  (def w ((xs (vec Port)) (v i64)) -> (vec i64) (vec-set xs 0 v))\n                  (list (f (list 0)) (w (vec 80) 0))"),
+                                                vec![1, vec![0]],
+                                                xae_make_env()
+                                            ))) {
+                                            if al_truthy(&(xae_assert_err_msg(
+                                                    "t21-rec-alias-hyg-inline",
+                                                    "(def pos-p ((x i64)) -> bool (> x 0)) (type E (record (:port (i64 p (pos-p p)))))\n         (def f ((r E) (pos-p (fn (i64) bool))) -> i64 0) 0",
+                                                    "calls pos-p, which a local binding of the same name shadows there",
+                                                    xae_make_env()
+                                                ))) {
+                                                if al_truthy(&(xae_assert_err_msg(
+                                                        "t21-rec-alias-hyg-ref",
+                                                        "(def pos-p ((x i64)) -> bool (> x 0)) (type Pos (i64 p (pos-p p))) (type E (record (:port Pos)))\n         (def f ((r E) (pos-p (fn (i64) bool))) -> i64 0) 0",
+                                                        "calls pos-p, which a local binding of the same name shadows there",
+                                                        xae_make_env()
+                                                    ))) {
+                                                    if al_truthy(&(xae_assert_run(
+                                                            "t21-rec-alias-cfg-tparam-ok",
+                                                            "(def pos-p ((x i64)) -> bool (> x 0)) (type Pos (i64 p (pos-p p))) (type Cfg (record (:port Pos)))\n         (def (id Cfg) ((x Cfg) (pos-p i64)) -> Cfg x) (id 42 0)",
+                                                            42,
+                                                            xae_make_env()
+                                                        ))) {
+                                                        if al_truthy(&(xae_assert_run(
+                                                                "t21-veclit-in-ref-pred",
+                                                                "(type Len3 (i64 x (= x (len #(1 2 3))))) (def f ((n Len3)) -> i64 n) (f 3)",
+                                                                3,
+                                                                xae_make_env_ct()
+                                                            ))) {
+                                                            if al_truthy(&(xae_assert_err_msg(
+                                                                    "t21-opt-recal-hyg-def",
+                                                                    "(def ok-p ((n i64)) -> bool (> n 0)) (type Cfg (record (:p (i64 v (ok-p v))))) (type OptCfg (? Cfg))\n         (def f ((c OptCfg) (ok-p (fn (i64) bool))) -> i64 0) 0",
+                                                                    "refinement predicate expanded in def f calls ok-p",
+                                                                    xae_make_env()
+                                                                ))) {
+                                                                if al_truthy(&(xae_assert_err_msg(
+                                                                        "t21-opt-recal-hyg-lam",
+                                                                        "(def ok-p ((n i64)) -> bool (> n 0)) (type Cfg (record (:p (i64 v (ok-p v))))) (type OptCfg (? Cfg))\n         (let ((ok-p (lambda ((x i64)) -> bool t))) (funcall (lambda ((c OptCfg)) -> i64 0) nil))",
+                                                                        "refinement predicate expanded in lambda calls ok-p",
+                                                                        xae_make_env()
+                                                                    ))) {
+                                                                    if al_truthy(&(xae_assert_err_msg(
+                                                                            "t21-opt-recal-hyg-vec",
+                                                                            "(def ok-p ((n i64)) -> bool (> n 0)) (type Cfg (record (:p (i64 v (ok-p v))))) (type OptCfg (? Cfg))\n         (def f ((cs (vec OptCfg)) (ok-p (fn (i64) bool))) -> i64 (len cs)) 0",
+                                                                            "refinement predicate expanded in def f calls ok-p",
+                                                                            xae_make_env()
+                                                                        ))) {
+                                                                        if al_truthy(&(xae_assert_err_msg(
+                                                                                "t21-forbid-op-in-type-qq-vec",
+                                                                                "(type Bad (i64 x (vecp `#(1 ,(__xae_b_eq x 1))))) 0",
+                                                                                "Forbidden internal compiler op in user code: __xae_b_eq",
+                                                                                xae_make_env()
+                                                                            ))) {
+                                                                            xae_assert_err_msg(
+                                                                                "t21-forbid-op-in-type-veclit",
+                                                                                "(type Bad (i64 x (equal #((__xa_contract_fail \"boom\")) #(1)))) 0",
+                                                                                "Forbidden internal compiler op in user code: __xa_contract_fail",
+                                                                                xae_make_env()
+                                                                            )
+                                                                        } else {
+                                                                            None
+                                                                        }
+                                                                    } else {
+                                                                        None
+                                                                    }
+                                                                } else {
+                                                                    None
+                                                                }
+                                                            } else {
+                                                                None
+                                                            }
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             }

@@ -408,14 +408,18 @@
     "(def when-match-demo (v) (when-match (record (:k (: n i64)) &open) v (+ n 1)))\n"
     "(def if-some-short (a) (if-some ((x a) (y (error \"second-ran\"))) (+ x y) 'short))\n"))
 
-;; Mixed ADT + nil typed-match fixture (separated so Python 3.9 runs the core semantics without PEP 634 `match`).
+;; Mixed ADT + nil typed-match fixture, a parameterized `data` included (separated so Python 3.9 runs the core
+;; semantics without PEP 634 `match`).
 (def- xar-t18-st-adt-mix-src () -> str
   (cat
     "(data BoxA (Aa (v i64)))\n"
     "(data BoxB (Bb (v i64)))\n"
     "(def mk-aa ((v i64)) -> BoxA (Aa v))\n"
     "(def mk-bb ((v i64)) -> BoxB (Bb v))\n"
-    "(def adt-mix (x) (match x (nil 0) ((Aa n) n) ((Bb n) (+ n 10))))\n"))
+    "(def adt-mix (x) (match x (nil 0) ((Aa n) n) ((Bb n) (+ n 10))))\n"
+    "(data (BoxP a) (Pp (v a)) (Pe))\n"
+    "(def mk-pp ((v i64)) -> (BoxP i64) (Pp v))\n"
+    "(def adt-mix-p (x) (match x (nil 0) ((Pp n) (+ n 100)) (Pe 1)))\n"))
 
 ;; Python driver for Section 3 verifying phases, nil, strict bool, fix61, puns, binding forms, and mixed ADTs.
 (def- xar-t18-st-sem-py-drv () -> str
@@ -575,18 +579,22 @@
          (py-drv (cat "def _mf(fn):\n"
                       "    try: fn(); return 'noerr'\n"
                       "    except Exception as e: return 'mf' if 'Match failure' in str(e) else str(e)\n"
-                      "print(f'{adt_mix(None)}|{adt_mix(mk_aa(5))}|{adt_mix(mk_bb(7))}|{_mf(lambda: adt_mix(99))}')\n"))
+                      "print(f'{adt_mix(None)}|{adt_mix(mk_aa(5))}|{adt_mix(mk_bb(7))}|{_mf(lambda: adt_mix(99))}|'"
+                      "f'{adt_mix_p(None)}|{adt_mix_p(mk_pp(5))}|{_mf(lambda: adt_mix_p(99))}')\n"))
          (js-drv (cat "function _mf(fn) { try { fn(); return 'noerr'; } catch (e) { return String(e && e.message || e).includes('Match failure') ? 'mf' : 'other'; } }\n"
-                      "console.log([adtMix(null), adtMix(mkAa(5n)), adtMix(mkBb(7n)), _mf(() => adtMix(99n))].map(String).join('|'));\n"))
+                      "console.log([adtMix(null), adtMix(mkAa(5n)), adtMix(mkBb(7n)), _mf(() => adtMix(99n)),"
+                      " adtMixP(null), adtMixP(mkPp(5n)), _mf(() => adtMixP(99n))].map(String).join('|'));\n"))
          (ts-drv (cat "function _mf(fn: () => unknown): string { try { fn(); return 'noerr'; } catch (e: any) { return String(e && e.message || e).includes('Match failure') ? 'mf' : 'other'; } }\n"
-                      "console.log([adtMix(null), adtMix(mkAa(5n)), adtMix(mkBb(7n)), _mf(() => adtMix(99n))].map(String).join('|'));\n"))
-         (erl-expr "begin MF = fun(Fn) -> try Fn(), noerr catch error:match_failure -> mf end end, {alien_mod:adt_mix(nil), alien_mod:adt_mix(alien_mod:mk_aa(5)), alien_mod:adt_mix(alien_mod:mk_bb(7)), MF(fun() -> alien_mod:adt_mix(99) end)} end"))
+                      "console.log([adtMix(null), adtMix(mkAa(5n)), adtMix(mkBb(7n)), _mf(() => adtMix(99n)),"
+                      " adtMixP(null), adtMixP(mkPp(5n)), _mf(() => adtMixP(99n))].map(String).join('|'));\n"))
+         (erl-expr (cat "begin MF = fun(Fn) -> try Fn(), noerr catch error:match_failure -> mf end end, {alien_mod:adt_mix(nil), alien_mod:adt_mix(alien_mod:mk_aa(5)), alien_mod:adt_mix(alien_mod:mk_bb(7)), MF(fun() -> alien_mod:adt_mix(99) end), "
+                   "alien_mod:adt_mix_p(nil), alien_mod:adt_mix_p(alien_mod:mk_pp(5)), MF(fun() -> alien_mod:adt_mix_p(99) end)} end")))
     (and (xar-t18-st-no-markers-p py) (xar-t18-st-no-markers-p js)
          (xar-t18-st-no-markers-p ts) (xar-t18-st-no-markers-p erl)
-         (xar-st-run-py td "t18-adt-mix-py" py py-drv "0|5|17|mf")
-         (xar-st-run-js td "t18-adt-mix-js" js js-drv "0|5|17|mf")
-         (xar-st-run-ts td "t18_adt_mix_ts" ts ts-drv "0|5|17|mf")
-         (xar-st-run-erl td "t18-adt-mix-erl" erl erl-expr "{0,5,17,mf}"))))
+         (xar-st-run-py td "t18-adt-mix-py" py py-drv "0|5|17|mf|0|105|mf")
+         (xar-st-run-js td "t18-adt-mix-js" js js-drv "0|5|17|mf|0|105|mf")
+         (xar-st-run-ts td "t18_adt_mix_ts" ts ts-drv "0|5|17|mf|0|105|mf")
+         (xar-st-run-erl td "t18-adt-mix-erl" erl erl-expr "{0,5,17,mf,0,105,mf}"))))
 
 ;; Self-test 2: defaults-phase ordering, absent/present nil, strict bool, fix61, binding forms across py/js/ts/erl.
 (def- xar-t18-st-sem-dyn (td (is312 bool)) -> bool (!io !fs !exec)

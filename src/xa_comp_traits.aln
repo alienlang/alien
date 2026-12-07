@@ -1979,8 +1979,9 @@
             ((and (equal hn "__xa_data_meta") (stringp (nth 1 f)))
              (let ((low (string-downcase (nth 1 f))))
                (xa-tr-seed-loop (cdr forms)
-                 (xa-tr-seed-variants (if (pairp (cdr (cdr (cdr f)))) (nth 3 f) nil) low
-                   (xa-avl-put (cat "ty:" low) low ctx)))))
+                 (xa-trxu-seed-vfields f low
+                   (xa-tr-seed-variants (if (pairp (cdr (cdr (cdr f)))) (nth 3 f) nil) low
+                     (xa-avl-put (cat "ty:" low) low (xa-tr-collect-dmeta f ctx)))))))
             (t (xa-tr-seed-loop (cdr forms) ctx))))
         (xa-tr-seed-loop (cdr forms) ctx)))))
 

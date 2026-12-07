@@ -1177,12 +1177,19 @@ func xaeValidateExprTypes(expr any, smap any, tpset any, effset any) any {
 			} else if alEqual(hn, "lambda") {
 				if pairp(args) {
 					_ps := xaeParseLambdaBindParams(alHead(args), "lambda", smap, tpset, effset)
+					_pp := xaeT12eValidateLamPreds(alHead(args), smap, tpset, effset)
 					after := alTail(args)
 					hasRet := (pairp(after) && symbolp(alHead(after)) && alEqual(stringDowncase(alStr(alHead(after))), "->"))
 					if alTruthy(hasRet) {
 						if (pairp(alTail(after)) && pairp(alTail(alTail(after)))) {
-							xaeValidateRetTypeNobang(alHead(alTail(after)), smap, tpset, effset)
-							xaeCheckRetValuesArity(alHead(alTail(after)), smap, tpset)
+							rr := xaeT12eSplitLamRet(alHead(alTail(after)), smap, tpset)
+							xaeValidateRetTypeNobang(alHead(rr), smap, tpset, effset)
+							xaeCheckRetValuesArity(alHead(rr), smap, tpset)
+							if (alTail(rr) == nil) {
+								_ = true
+							} else {
+								xaeValidateExprTypes(alTail(rr), smap, tpset, effset)
+							}
 							return xaeValidateExprsTypes(alTail(alTail(after)), smap, tpset, effset)
 						} else {
 							return xaeRaise("lambda -> requires return type and body")
@@ -1982,7 +1989,11 @@ func xaeParseLambdaBindParamsLoop(xs any, who any, smap any, tpset any, effset a
 			symbolp(alHead(p)) &&
 			(!(alHead(p) == nil)) &&
 			pairp(alTail(p)) &&
-			(alTail(alTail(p)) == nil)) {
+			((alTail(alTail(p)) == nil) ||
+				(alEqual(who, "lambda") &&
+					pairp(alTail(alTail(p))) &&
+					(alTail(alTail(alTail(p))) == nil) &&
+					pairp(nth(2, p))))) {
 			nm := alHead(p)
 			key := stringDowncase(alStr(nm))
 			if alHas(seen, key) {

@@ -1099,12 +1099,18 @@ pub fn xa_trat_iface_meta_names(as_: Val, acc: Val) -> Val {
     }
 }
 
-/// Tests whether a type mentions a projection over a name of `atset`.
+/// Tests whether a type mentions a projection over a name of `atset`. The left side of a dyn binding
+/// `(= (Elem) T)` names an associated type, not a projection, so only its right side is scanned.
 pub fn xa_trat_iface_proj_p(stk: Val, atset: Val) -> Val {
     if stk.is_none() {
         None
     } else if pairp(head(stk)).is_none() {
         xa_trat_iface_proj_p(tail(stk), atset)
+    } else if (symbolp(head(head(stk))) &&
+        (head(head(stk)).to_string() == "=") &&
+        pairp(tail(head(stk))) &&
+        pairp(tail(tail(head(stk))))) {
+        xa_trat_iface_proj_p(cons(tail(tail(head(stk))), tail(stk)), atset)
     } else if (symbolp(head(head(stk))) &&
         (!head(head(stk)).is_none()) &&
         al_truthy(&(xa_sb_has_p(string_downcase(head(head(stk)).to_string()), atset)))) {

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 210 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 221 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1612,8 +1612,7 @@ pub fn xae_t18b_parse_dyn_spec(spec: Val) -> Val {
 }
 
 /// Non-throwing version of `xae-t18b-parse-dyn-spec` for predicate and variance walkers; returns nil if malformed.
-// local
-fn xae_t18b_try_parse_dyn_spec(spec: Val) -> Val {
+pub fn xae_t18b_try_parse_dyn_spec(spec: Val) -> Val {
     if (symbolp(spec) && (!spec.is_none())) {
         vec![string_downcase(spec.to_string()), None, None]
     } else if (pairp(spec) &&
@@ -2564,8 +2563,7 @@ fn xae_t18b_match_pat(pat: Val, cty: Val, binds: Val) -> Val {
 }
 
 /// Binds each pattern variable name in `vars` to the corresponding concrete type argument in `args`.
-// local
-fn xae_t18b_zip_binds(vars: Val, args: Val, binds: Val) -> Val {
+pub fn xae_t18b_zip_binds(vars: Val, args: Val, binds: Val) -> Val {
     if ((!pairp(vars)) || (!pairp(args))) {
         binds
     } else {
@@ -2804,12 +2802,18 @@ fn xae_t18b_smap_has_eff_trait_p(ks: Val) -> bool {
     }
 }
 
-/// Scans forms for any `dyn`, `pack-dyn`, or quoted `|__struct_ dyn:...|` symbol.
+/// Scans forms for any `dyn`, `pack-dyn`, or `|__struct_ dyn:...|` symbol (inside pairs or vectors).
 // local
 fn xae_t18b_forms_mention_dyn_p(x: Val) -> bool {
     if (symbolp(x) && (!x.is_none())) {
         let low = string_downcase(x.to_string());
-        ((low == "dyn") || (low == "pack-dyn"))
+        if (low == "dyn") {
+            true
+        } else {
+            (if (low == "pack-dyn") { true } else { xae_str_pfx_p(low, "__struct_ dyn:") })
+        }
+    } else if vecp(x) {
+        xae_t18b_vec_mention_dyn_p(x, 0, x.len())
     } else if pairp(x) {
         if (symbolp(head(x)) &&
             (!head(x).is_none()) &&
@@ -2817,28 +2821,49 @@ fn xae_t18b_forms_mention_dyn_p(x: Val) -> bool {
                 let h = string_downcase(head(x).to_string());
                 ((h == "quote") || (h == "quasiquote"))
             }))) {
-            if (string_downcase(head(x).to_string()) == "quote") {
-                if pairp(tail(x)) {
-                    if symbolp(head(tail(x))) {
-                        if (!head(tail(x)).is_none()) {
-                            xae_str_pfx_p(string_downcase(head(tail(x)).to_string()), "__struct_ dyn:")
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
+            xae_t18b_has_forged_dyn_p(tail(x))
         } else {
             al_or(xae_t18b_forms_mention_dyn_p(head(x)), || xae_t18b_forms_mention_dyn_p(tail(x)))
         }
     } else {
         None
+    }
+}
+
+/// Scans vector elements for `dyn`, `pack-dyn`, or `|__struct_ dyn:...|`.
+// local
+fn xae_t18b_vec_mention_dyn_p(v: Val, i: i64, n: i64) -> bool {
+    if (i >= n) {
+        None
+    } else if al_truthy(&(xae_t18b_forms_mention_dyn_p(al_at(v, i)))) {
+        true
+    } else {
+        xae_t18b_vec_mention_dyn_p(v, al_wrap((i + 1)), n)
+    }
+}
+
+/// True when `x` (symbol, vector, or pair tree) contains a forged `|__struct_ dyn:...|` tag symbol.
+pub fn xae_t18b_has_forged_dyn_p(x: Val) -> bool {
+    if (symbolp(x) && (!x.is_none())) {
+        xae_str_pfx_p(string_downcase(x.to_string()), "__struct_ dyn:")
+    } else if vecp(x) {
+        xae_t18b_vec_forged_dyn_p(x, 0, x.len())
+    } else if pairp(x) {
+        al_or(xae_t18b_has_forged_dyn_p(head(x)), || xae_t18b_has_forged_dyn_p(tail(x)))
+    } else {
+        None
+    }
+}
+
+/// Scans vector elements for a forged `|__struct_ dyn:...|` tag symbol.
+// local
+fn xae_t18b_vec_forged_dyn_p(v: Val, i: i64, n: i64) -> bool {
+    if (i >= n) {
+        None
+    } else if al_truthy(&(xae_t18b_has_forged_dyn_p(al_at(v, i)))) {
+        true
+    } else {
+        xae_t18b_vec_forged_dyn_p(v, al_wrap((i + 1)), n)
     }
 }
 
@@ -2852,7 +2877,7 @@ fn xae_t18b_collect_ctx(forms: Val, smap: Val) -> Val {
 // local
 fn xae_t18b_collect_ctx_loop(forms: Val, smap: Val, fsigs: Val, sctors: Val, saccs: Val) -> Val {
     if (!pairp(forms)) {
-        vec![smap, fsigs, sctors, saccs]
+        vec![smap, fsigs, sctors, saccs, None]
     } else {
         let f = head(forms);
         let h = if (pairp(f) && symbolp(head(f)) && (!head(f).is_none())) {
@@ -2978,8 +3003,7 @@ fn xae_t18b_audit_abind_tys(abinds: Val, smap: Val, tpset: Val, effset: Val) -> 
 }
 
 /// Infers a conservative raw surface type for expression `e` under `env`, `tpset`, and audit `ctx`.
-// local
-fn xae_t18b_infer_ty(e: Val, env: Val, tpset: Val, ctx: Val) -> Val {
+pub fn xae_t18b_infer_ty(e: Val, env: Val, tpset: Val, ctx: Val) -> Val {
     if e.is_none() {
         None
     } else if al_eq(e, true) {
@@ -3030,26 +3054,41 @@ fn xae_t18b_infer_call(h: String, args: Val, env: Val, tpset: Val, ctx: Val) -> 
             (!t2.is_none()) &&
             (string_downcase(xae_format_sexp(t1)) == string_downcase(xae_format_sexp(t2)))) {
             t1
+        } else if ((!t1.is_none()) && (nth(2, args)).is_none()) {
+            vec![sym("?"), t1]
+        } else if (head(tail(args)).is_none() && (!t2.is_none())) {
+            vec![sym("?"), t2]
         } else {
             None
         }
-    } else if ((h == "car") && pairp(args) && tail(args).is_none()) {
-        let lt = xae_t18b_infer_ty(head(args), env, tpset, ctx);
-        if (pairp(lt) &&
-            symbolp(head(lt)) &&
-            pairp(tail(lt)) &&
-            ((string_downcase(head(lt).to_string()) == "list") ||
-                (string_downcase(head(lt).to_string()) == "pair"))) {
-            head(tail(lt))
-        } else {
+    } else if ((h == "car") ||
+        (h == "first") ||
+        (h == "list-head-or") ||
+        (h == "cadr") ||
+        (h == "cdr") ||
+        (h == "rest") ||
+        (h == "cddr") ||
+        (h == "at") ||
+        (h == "vec-ref") ||
+        (h == "vec-get-or") ||
+        (h == "elt") ||
+        (h == "nth") ||
+        (h == "pvec-ref") ||
+        (h == "pvec-get") ||
+        (h == "pvec-get-or") ||
+        (h == "get") ||
+        (h == "map-get") ||
+        (h == "get-or") ||
+        (h == "map-get-or") ||
+        (h == "vec-set") ||
+        (h == "pvec-set") ||
+        (h == "pvec-push") ||
+        (h == "put") ||
+        (h == "map-put")) {
+        if env.contains_key(h) {
             None
-        }
-    } else if (((h == "at") || (h == "vec-ref")) && pairp(args)) {
-        let vt = xae_t18b_infer_ty(head(args), env, tpset, ctx);
-        if (pairp(vt) && symbolp(head(vt)) && pairp(tail(vt)) && (xae_unbang_type_str(head(vt)) == "vec")) {
-            head(tail(vt))
         } else {
-            None
+            xae_t18b_infer_coll(h, args, env, tpset, ctx)
         }
     } else if env.contains_key(h) {
         None
@@ -3070,7 +3109,126 @@ fn xae_t18b_infer_call(h: String, args: Val, env: Val, tpset: Val, ctx: Val) -> 
     }
 }
 
-/// Infers the instantiated type of a struct or ADT constructor call `(make-Cached arg1 arg2)`.
+/// Looks up the field type of keyword `klow` in a parsed `(record ...)` field list, wrapping optional fields when `wrap-opt`.
+pub fn xae_t18b_rec_fty(fields: Val, klow: String, wrap_opt: bool) -> Val {
+    if (!pairp(fields)) {
+        None
+    } else if (al_at(head(fields), 0) == klow) {
+        if (al_truthy(&(wrap_opt)) && al_truthy(&(al_at(head(fields), 1)))) {
+            vec![sym("?"), al_at(head(fields), 2)]
+        } else {
+            al_at(head(fields), 2)
+        }
+    } else {
+        xae_t18b_rec_fty(tail(fields), klow, wrap_opt)
+    }
+}
+
+/// Extracts a lowercase keyword string from a literal `':k` or `:k` expression, or "".
+// local
+fn xae_t18b_lit_kw(e: Val) -> String {
+    let k = if (pairp(e) &&
+            symbolp(head(e)) &&
+            (string_downcase(head(e).to_string()) == "quote") &&
+            pairp(tail(e)) &&
+            tail(tail(e)).is_none()) {
+        head(tail(e))
+    } else {
+        e
+    };
+    if (symbolp(k) && (!k.is_none()) && al_truthy(&(xae_t15_kw_sym_p(string_downcase(k.to_string()))))) {
+        string_downcase(k.to_string())
+    } else {
+        ""
+    }
+}
+
+/// Infers element/container result type for standard collection read/update builtins after expanding aliases.
+// local
+fn xae_t18b_infer_coll(h: String, args: Val, env: Val, tpset: Val, ctx: Val) -> Val {
+    if (!pairp(args)) {
+        None
+    } else {
+        let ct0 = xae_t18b_infer_ty(head(args), env, tpset, ctx);
+        let ct = if ct0.is_none() {
+            None
+        } else {
+            xae_expand_type(ct0, al_at(ctx, 0), tpset, HashMap::new(), HashMap::new())
+        };
+        let ch = if (pairp(ct) && symbolp(head(ct)) && (!head(ct).is_none())) {
+            xae_unbang_type_str(head(ct))
+        } else {
+            ""
+        };
+        if ct.is_none() {
+            None
+        } else if ((h == "car") || (h == "first") || (h == "list-head-or") || (h == "cadr")) {
+            if (((ch == "list") || (ch == "pair")) && pairp(tail(ct))) {
+                head(tail(ct))
+            } else {
+                None
+            }
+        } else if ((h == "cdr") || (h == "rest") || (h == "cddr")) {
+            if (ch == "list") {
+                ct
+            } else if ((ch == "pair") && pairp(tail(tail(ct)))) {
+                nth(2, ct)
+            } else {
+                None
+            }
+        } else if ((h == "at") ||
+            (h == "vec-ref") ||
+            (h == "vec-get-or") ||
+            (h == "elt") ||
+            (h == "nth") ||
+            (h == "pvec-ref") ||
+            (h == "pvec-get") ||
+            (h == "pvec-get-or")) {
+            if (((ch == "vec") || (ch == "vector") || (ch == "pvec") || (ch == "list")) && pairp(tail(ct))) {
+                head(tail(ct))
+            } else if (((ch == "tuple") || (ch == "pair")) &&
+                pairp(tail(args)) &&
+                al_truthy(&(integerp(head(tail(args))))) &&
+                (head(tail(args)) >= 0)) {
+                let slots = tail(ct);
+                if (head(tail(args)) < xae_proper_list_len_loop(slots, 0)) {
+                    nth(head(tail(args)), slots)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else if ((h == "get") || (h == "map-get") || (h == "get-or") || (h == "map-get-or")) {
+            let is_or = ((h == "get-or") || (h == "map-get-or"));
+            if ((ch == "map") && pairp(tail(tail(ct)))) {
+                if al_truthy(&(is_or)) {
+                    nth(2, ct)
+                } else {
+                    vec![sym("?"), nth(2, ct)]
+                }
+            } else if (al_truthy(&(xae_t15_record_head_p(ch))) && pairp(tail(args))) {
+                let kw = xae_t18b_lit_kw(head(tail(args)));
+                if (kw == "") {
+                    None
+                } else {
+                    xae_t18b_rec_fty(al_at(xae_t15_parse_record(ct), 1), kw, (!al_truthy(&(is_or))))
+                }
+            } else {
+                None
+            }
+        } else if ((h == "vec-set") ||
+            (h == "pvec-set") ||
+            (h == "pvec-push") ||
+            (h == "put") ||
+            (h == "map-put")) {
+            ct0
+        } else {
+            None
+        }
+    }
+}
+
 // local
 fn xae_t18b_infer_ctor(crec: Val, args: Val, env: Val, tpset: Val, ctx: Val) -> Val {
     let sn = al_at(crec, 0);
@@ -3466,10 +3624,132 @@ fn xae_t18b_all_conc_tys_p(xs: Val, tpset: Val) -> bool {
     }
 }
 
-/// Walks one expression checking `(pack-dyn ...)`, forged `(vec '|__struct_ dyn:...| ...)`, `:where` calls, and nested `(dyn ...)`.
+/// Conservatively shadows pattern-bound variable symbols in `env` so a match arm body never inherits a shadowed outer type.
+// local
+fn xae_t18b_shadow_pat(pat: Val, env: Val) -> Val {
+    if (symbolp(pat) && (!pat.is_none())) {
+        let s = string_downcase(pat.to_string());
+        if ((s == "_") || (s == "t") || (s == "nil") || al_truthy(&(xae_t15_kw_sym_p(s)))) {
+            env
+        } else {
+            map_put(env, s, None)
+        }
+    } else if (!(pairp(pat) && symbolp(head(pat)) && (!head(pat).is_none()))) {
+        env
+    } else {
+        let hn = string_downcase(head(pat).to_string());
+        if ((hn == "quote") || (hn == "__xa_vec_lit")) {
+            env
+        } else if ((hn == ":") && pairp(tail(pat))) {
+            xae_t18b_shadow_pat(head(tail(pat)), env)
+        } else if (hn == "record") {
+            let it = xae_t18_rec_extract_items(tail(pat), None, None);
+            xae_t18b_shadow_pat_list(tail(it), xae_t18b_shadow_pat_list(head(it), env))
+        } else {
+            xae_t18b_shadow_pat_list(tail(pat), env)
+        }
+    }
+}
+
+/// Applies `xae-t18b-shadow-pat` across a list of sub-patterns or binder symbols.
+// local
+fn xae_t18b_shadow_pat_list(ps: Val, env: Val) -> Val {
+    if (!pairp(ps)) {
+        env
+    } else {
+        xae_t18b_shadow_pat_list(tail(ps), xae_t18b_shadow_pat(head(ps), env))
+    }
+}
+
+/// Audits `if-some`/`when-some` bindings and branches in `xae-t18b-audit-expr`, peeling `(? T)` on bound values.
+// local
+fn xae_t18b_audit_some(h: String, args: Val, env: Val, tpset: Val, effset: Val, cns: Val, wcons: Val, ctx: Val) -> bool {
+    if (!(pairp(args) && pairp(tail(args)))) {
+        true
+    } else {
+        let sp = xae_t18_parse_some(h, args);
+        let env2 = xae_t18b_audit_some_bnds(al_at(sp, 0), env, tpset, effset, cns, wcons, ctx);
+        if (h == "if-some") {
+            xae_t18b_audit_expr(al_at(sp, 1), env2, tpset, effset, cns, wcons, ctx);
+            if al_truthy(&(al_at(sp, 2))) {
+                xae_t18b_audit_expr(al_at(sp, 3), env, tpset, effset, cns, wcons, ctx)
+            } else {
+                true
+            }
+        } else {
+            xae_t18b_audit_exprs(al_at(sp, 1), env2, tpset, effset, cns, wcons, ctx)
+        }
+    }
+}
+
+/// Audits sequential `if-some`/`when-some` bindings and extends `env` with non-nil inferred or declared types.
+// local
+fn xae_t18b_audit_some_bnds(bnds: Val, env: Val, tpset: Val, effset: Val, cns: Val, wcons: Val, ctx: Val) -> Val {
+    if (!pairp(bnds)) {
+        env
+    } else {
+        let b = head(bnds);
+        let var = string_downcase((al_at(b, 0)).to_string());
+        let dty = al_at(b, 1);
+        let init = al_at(b, 2);
+        let _a = (if dty.is_none() { true } else { xae_t18b_audit_ty_expr(dty, al_at(ctx, 0), tpset, effset) });
+        let _e = xae_t18b_audit_expr(init, env, tpset, effset, cns, wcons, ctx);
+        let ity = (if (!dty.is_none()) { dty } else { xae_t18b_infer_ty(init, env, tpset, ctx) });
+        let nt = if (pairp(ity) &&
+                symbolp(head(ity)) &&
+                (!head(ity).is_none()) &&
+                (string_downcase(head(ity).to_string()) == "?") &&
+                pairp(tail(ity))) {
+            head(tail(ity))
+        } else {
+            ity
+        };
+        xae_t18b_audit_some_bnds(tail(bnds), map_put(env, var, nt), tpset, effset, cns, wcons, ctx)
+    }
+}
+
+/// Audits `if-match`/`when-match` scrutinee, pattern opacity, record defaults, and branches.
+// local
+fn xae_t18b_audit_ifmatch(h: String, args: Val, env: Val, tpset: Val, effset: Val, cns: Val, wcons: Val, ctx: Val) -> bool {
+    if (!(pairp(args) && pairp(tail(args)) && pairp(tail(tail(args))))) {
+        true
+    } else {
+        let sp = xae_t18_parse_ifmatch(h, args);
+        let pat = al_at(sp, 0);
+        let scrut = al_at(sp, 1);
+        let _s = xae_t18b_audit_expr(scrut, env, tpset, effset, cns, wcons, ctx);
+        let sty = xae_t18b_infer_ty(scrut, env, tpset, ctx);
+        let _op = xae_t18b_chk_pat_opaque(pat, sty, 1, al_at(ctx, 0), tpset, ctx);
+        let _df = xae_t18_walk_pat_dflts(
+            pat,
+            (|de| {
+                xae_t18b_audit_expr(de, env, tpset, effset, cns, wcons, ctx)
+            })
+        );
+        let env2 = xae_t18b_shadow_pat(pat, env);
+        if (h == "if-match") {
+            xae_t18b_audit_expr(al_at(sp, 2), env2, tpset, effset, cns, wcons, ctx);
+            if al_truthy(&(al_at(sp, 3))) {
+                xae_t18b_audit_expr(al_at(sp, 4), env, tpset, effset, cns, wcons, ctx)
+            } else {
+                true
+            }
+        } else {
+            xae_t18b_audit_exprs(al_at(sp, 2), env2, tpset, effset, cns, wcons, ctx)
+        }
+    }
+}
+
+/// Walks one expression checking `(pack-dyn ...)`, forged `(vec '|__struct_ dyn:...| ...)`, opacity, `:where` calls, and nested `(dyn ...)`.
 // local
 fn xae_t18b_audit_expr(e: Val, env: Val, tpset: Val, effset: Val, cns: Val, wcons: Val, ctx: Val) -> bool {
-    if (!(pairp(e) && al_truthy(&(xae_proper_list_p(e))))) {
+    if vecp(e) {
+        if al_truthy(&(xae_t18b_has_forged_dyn_p(e))) {
+            xae_raise("Type error: dyn values are built only by pack-dyn")
+        } else {
+            true
+        }
+    } else if (!(pairp(e) && al_truthy(&(xae_proper_list_p(e))))) {
         true
     } else {
         let hd = head(e);
@@ -3478,8 +3758,14 @@ fn xae_t18b_audit_expr(e: Val, env: Val, tpset: Val, effset: Val, cns: Val, wcon
             xae_t18b_audit_exprs(e, env, tpset, effset, cns, wcons, ctx)
         } else {
             let h = string_downcase(hd.to_string());
-            if ((h == "quote") || (h == "quasiquote") || (h == "__xa_vec_lit")) {
+            if ((h == "quote") || (h == "quasiquote")) {
                 true
+            } else if (h == "__xa_vec_lit") {
+                if al_truthy(&(xae_t18b_has_forged_dyn_p(args))) {
+                    xae_raise("Type error: dyn values are built only by pack-dyn")
+                } else {
+                    true
+                }
             } else if (h == "pack-dyn") {
                 xae_t18b_audit_pack_dyn(args, env, tpset, effset, cns, wcons, ctx)
             } else if ((h == "vec") &&
@@ -3519,15 +3805,21 @@ fn xae_t18b_audit_expr(e: Val, env: Val, tpset: Val, effset: Val, cns: Val, wcon
                 }
             } else if (h == "match") {
                 if pairp(args) {
-                    xae_t18b_audit_expr(head(args), env, tpset, effset, cns, wcons, ctx);
-                    xae_t18b_audit_match_cls(tail(args), env, tpset, effset, cns, wcons, ctx)
+                    let _s = xae_t18b_audit_expr(head(args), env, tpset, effset, cns, wcons, ctx);
+                    let sty = xae_t18b_infer_ty(head(args), env, tpset, ctx);
+                    xae_t18b_audit_match_cls(tail(args), sty, 1, env, tpset, effset, cns, wcons, ctx)
                 } else {
                     true
                 }
             } else if (h == "recv-match") {
-                xae_t18b_audit_match_cls(args, env, tpset, effset, cns, wcons, ctx)
+                xae_t18b_audit_match_cls(args, None, 1, env, tpset, effset, cns, wcons, ctx)
+            } else if ((h == "if-some") || (h == "when-some")) {
+                xae_t18b_audit_some(h, args, env, tpset, effset, cns, wcons, ctx)
+            } else if ((h == "if-match") || (h == "when-match")) {
+                xae_t18b_audit_ifmatch(h, args, env, tpset, effset, cns, wcons, ctx)
             } else {
                 xae_t18b_audit_exprs(args, env, tpset, effset, cns, wcons, ctx);
+                xae_t18b_chk_bi_opaque(h, args, env, tpset, ctx);
                 if ((!env.contains_key(h)) && (al_at(ctx, 1)).contains_key(h)) {
                     xae_t18b_audit_where_call(h, (al_at(ctx, 1)).get(h), args, env, tpset, ctx)
                 } else {
@@ -3623,28 +3915,37 @@ fn xae_t18b_audit_case_cls(cls: Val, env: Val, tpset: Val, effset: Val, cns: Val
     }
 }
 
-/// Audits `match` / `recv-match` clause guards and bodies.
+/// Audits `match` / `recv-match` clause patterns (for dyn opacity), record defaults, guards, and bodies.
 // local
-fn xae_t18b_audit_match_cls(cls: Val, env: Val, tpset: Val, effset: Val, cns: Val, wcons: Val, ctx: Val) -> bool {
+fn xae_t18b_audit_match_cls(cls: Val, sty: Val, arm_idx: i64, env: Val, tpset: Val, effset: Val, cns: Val, wcons: Val, ctx: Val) -> bool {
     if (!pairp(cls)) {
         true
     } else {
         let cl = head(cls);
         if pairp(cl) {
+            let pat = head(cl);
+            let _op = xae_t18b_chk_pat_opaque(pat, sty, arm_idx, al_at(ctx, 0), tpset, ctx);
+            let _df = xae_t18_walk_pat_dflts(
+                pat,
+                (|de| {
+                    xae_t18b_audit_expr(de, env, tpset, effset, cns, wcons, ctx)
+                })
+            );
+            let aenv = xae_t18b_shadow_pat(pat, env);
             let rest = tail(cl);
             if (pairp(rest) &&
                 symbolp(head(rest)) &&
                 (string_downcase(head(rest).to_string()) == ":when") &&
                 pairp(tail(rest))) {
-                xae_t18b_audit_expr(head(tail(rest)), env, tpset, effset, cns, wcons, ctx);
-                xae_t18b_audit_exprs(tail(tail(rest)), env, tpset, effset, cns, wcons, ctx);
+                xae_t18b_audit_expr(head(tail(rest)), aenv, tpset, effset, cns, wcons, ctx);
+                xae_t18b_audit_exprs(tail(tail(rest)), aenv, tpset, effset, cns, wcons, ctx);
             } else {
-                xae_t18b_audit_exprs(rest, env, tpset, effset, cns, wcons, ctx);
+                xae_t18b_audit_exprs(rest, aenv, tpset, effset, cns, wcons, ctx);
             }
         } else {
             true;
         }
-        xae_t18b_audit_match_cls(tail(cls), env, tpset, effset, cns, wcons, ctx)
+        xae_t18b_audit_match_cls(tail(cls), sty, al_wrap((arm_idx + 1)), env, tpset, effset, cns, wcons, ctx)
     }
 }
 
@@ -3688,13 +3989,15 @@ fn xae_t18b_audit_def(f: Val, extra_tpset: Val, extra_effset: Val, extra_cns: Va
         let rem = (if al_truthy(&(has_cap)) { tail(after1) } else { after1 });
         let cinfo = xae_split_contracts_loop(rem, None, None, None);
         let env0 = xae_t18b_bind_params_env(ps, HashMap::new());
+        let fnm = string_downcase((al_at(hinfo, 0)).to_string());
+        let ctx1 = map_put(ctx, 4, fnm);
         xae_t18b_audit_param_tys(ps, smap, tpset, effset);
         if al_truthy(&(has_ret)) {
             xae_t18b_audit_ty_expr(head(tail(after)), smap, tpset, effset);
         } else {
             true;
         }
-        xae_t18b_audit_exprs(al_at(cinfo, 3), env0, tpset, effset, cns, wcons, ctx)
+        xae_t18b_audit_exprs(al_at(cinfo, 3), env0, tpset, effset, cns, wcons, ctx1)
     }
 }
 

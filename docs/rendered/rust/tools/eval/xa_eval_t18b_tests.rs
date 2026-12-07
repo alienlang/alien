@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 6 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 7 fns, 0 structs | 7 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -19,7 +19,11 @@ pub fn xae_test_t18b() -> Val {
     if al_truthy(&(xae_test_t18b_eff_traits())) {
         if al_truthy(&(xae_test_t18b_eff_errors())) {
             if al_truthy(&(xae_test_t18b_dyn_rt())) {
-                (if al_truthy(&(xae_test_t18b_dyn_diamond())) { xae_test_t18b_dyn_errors() } else { None })
+                if al_truthy(&(xae_test_t18b_dyn_diamond())) {
+                    (if al_truthy(&(xae_test_t18b_dyn_errors())) { xae_test_t18b_dyn_opacity() } else { None })
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -213,7 +217,7 @@ pub fn xae_test_t18b_eff_errors() -> Val {
 pub fn xae_test_t18b_dyn_rt() -> Val {
     if al_truthy(&(xae_assert_run(
             "t18b-dyn-total-and-print-parity",
-            "(trait (Source s !e)\n         (read-key ((x s) (k str)) -> (? str) !e))\n       (struct Mem (m (map str str)))\n       (struct Disk (dir str))\n       (impl (Source Mem)\n         (def read-key ((x Mem) (k str)) -> (? str) (get (Mem-m x) k)))\n       (impl (Source Disk !fs)\n         (def read-key ((x Disk) (k str)) -> (? str) !fs (cat (Disk-dir x) \"/\" k)))\n       (def total ((xs (list (dyn (Source !fs)))) (k str) (acc i64)) -> i64 !fs\n         (if (null xs) acc\n           (total (cdr xs) k (+ acc (len (or (read-key (car xs) k) \"\"))))))\n       (let* ((d1 (pack-dyn (Source !fs) (make-Mem (map \"k\" \"abc\"))))\n              (d2 (pack-dyn (Source !fs) (make-Disk \"/tmp\")))\n              (tot (total (list d1 d2) \"k\" 0)))\n         (list tot (len d1) (at d1 0) (format-sexp d1)))",
+            "(trait (Source s !e)\n         (read-key ((x s) (k str)) -> (? str) !e))\n       (struct Mem (m (map str str)))\n       (struct Disk (dir str))\n       (impl (Source Mem)\n         (def read-key ((x Mem) (k str)) -> (? str) (get (Mem-m x) k)))\n       (impl (Source Disk !fs)\n         (def read-key ((x Disk) (k str)) -> (? str) !fs (cat (Disk-dir x) \"/\" k)))\n       (def total ((xs (list (dyn (Source !fs)))) (k str) (acc i64)) -> i64 !fs\n         (if (null xs) acc\n           (total (cdr xs) k (+ acc (len (or (read-key (car xs) k) \"\"))))))\n       (def raw-len ((x any)) -> i64 (len x))\n       (def raw-at ((x any) (i i64)) -> any (at x i))\n       (let* ((d1 (pack-dyn (Source !fs) (make-Mem (map \"k\" \"abc\"))))\n              (d2 (pack-dyn (Source !fs) (make-Disk \"/tmp\")))\n              (tot (total (list d1 d2) \"k\" 0)))\n         (list tot (raw-len d1) (raw-at d1 0) (format-sexp d1)))",
             vec![
                 9,
                 3,
@@ -265,7 +269,7 @@ pub fn xae_test_t18b_dyn_rt() -> Val {
 pub fn xae_test_t18b_dyn_diamond() -> Val {
     xae_assert_run(
         "t18b-dyn-diamond-dfs-dedup",
-        "(trait (D s) (md ((x s)) -> i64))\n     (trait (B s) :super (D s) (mb ((x s)) -> i64))\n     (trait (C s) :super (D s) (mc ((x s)) -> i64))\n     (trait (A s) :super ((B s) (C s)) (ma ((x s)) -> i64))\n     (struct Val (v i64))\n     (impl (D Val) (def md ((x Val)) -> i64 (+ (Val-v x) 100)))\n     (impl (B Val) (def mb ((x Val)) -> i64 (+ (Val-v x) 20)))\n     (impl (C Val) (def mc ((x Val)) -> i64 (+ (Val-v x) 3)))\n     (impl (A Val) (def ma ((x Val)) -> i64 (+ (Val-v x) 1000)))\n     (let ((d (pack-dyn A (make-Val 1))))\n       (list (len d)\n             (ma d) (mb d) (md d) (mc d)\n             (funcall (at d 2) d)\n             (funcall (at d 3) d)\n             (funcall (at d 4) d)\n             (funcall (at d 5) d)))",
+        "(trait (D s) (md ((x s)) -> i64))\n     (trait (B s) :super (D s) (mb ((x s)) -> i64))\n     (trait (C s) :super (D s) (mc ((x s)) -> i64))\n     (trait (A s) :super ((B s) (C s)) (ma ((x s)) -> i64))\n     (struct Val (v i64))\n     (impl (D Val) (def md ((x Val)) -> i64 (+ (Val-v x) 100)))\n     (impl (B Val) (def mb ((x Val)) -> i64 (+ (Val-v x) 20)))\n     (impl (C Val) (def mc ((x Val)) -> i64 (+ (Val-v x) 3)))\n     (impl (A Val) (def ma ((x Val)) -> i64 (+ (Val-v x) 1000)))\n     (def raw-len ((x any)) -> i64 (len x))\n     (def raw-at ((x any) (i i64)) -> any (at x i))\n     (let ((d (pack-dyn A (make-Val 1))))\n       (list (raw-len d)\n             (ma d) (mb d) (md d) (mc d)\n             (funcall (raw-at d 2) d)\n             (funcall (raw-at d 3) d)\n             (funcall (raw-at d 4) d)\n             (funcall (raw-at d 5) d)))",
         vec![6, 1001, 21, 101, 4, 1001, 21, 101, 4],
         xae_make_env()
     )
@@ -395,6 +399,134 @@ pub fn xae_test_t18b_dyn_errors() -> Val {
                                                         } else {
                                                             None
                                                         }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Suite 20 part 6: static (dyn Trait) opacity checks on builtins, type patterns, record patterns, and legal container storage.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+pub fn xae_test_t18b_dyn_opacity() -> Val {
+    if al_truthy(&(xae_assert_err_msg(
+            "t18b-dyn-opaque-at",
+            "(trait (Show s) (sv ((x s)) -> i64)) (def f ((d (dyn Show))) -> any (at d 1)) 0",
+            "Type error in f: dyn values are opaque; call a trait method of show",
+            xae_make_env()
+        ))) {
+        if al_truthy(&(xae_assert_err_msg(
+                "t18b-dyn-opaque-vec-ref-len-equal-put-vec-set",
+                "(trait (Show s) (sv ((x s)) -> i64)) (def f ((d (dyn Show))) -> i64 (len d)) 0",
+                "Type error in f: dyn values are opaque; call a trait method of show",
+                xae_make_env()
+            ))) {
+            if al_truthy(&(xae_assert_err_msg(
+                    "t18b-dyn-opaque-equal",
+                    "(trait (Show s) (sv ((x s)) -> i64)) (def f ((a (dyn Show)) (b (dyn Show))) -> bool (equal a b)) 0",
+                    "Type error in f: dyn values are opaque; call a trait method of show",
+                    xae_make_env()
+                ))) {
+                if al_truthy(&(xae_assert_err_msg(
+                        "t18b-dyn-opaque-vec-set-target",
+                        "(trait (Show s) (sv ((x s)) -> i64)) (def f ((d (dyn Show))) -> any (vec-set d 0 1)) 0",
+                        "Type error in f: dyn values are opaque; call a trait method of show",
+                        xae_make_env()
+                    ))) {
+                    if al_truthy(&(xae_assert_err_msg(
+                            "t18b-dyn-opaque-put-key",
+                            "(trait (Show s) (sv ((x s)) -> i64)) (def f ((d (dyn Show))) -> any (put (map) d 1)) 0",
+                            "Type error in f: dyn values are opaque; call a trait method of show",
+                            xae_make_env()
+                        ))) {
+                        if al_truthy(&(xae_assert_err_msg(
+                                "t18b-dyn-opaque-tpat-vec",
+                                "(trait (Show s) (sv ((x s)) -> i64)) (def f ((d (dyn Show))) -> i64 (match d ((: v vec) 1) (_ 0))) 0",
+                                "Type error in f: dyn values are opaque; call a trait method of show",
+                                xae_make_env()
+                            ))) {
+                            if al_truthy(&(xae_assert_err_msg(
+                                    "t18b-dyn-opaque-rec-pat",
+                                    "(trait (Show s) (sv ((x s)) -> i64)) (def f ((d (dyn Show))) -> i64 (match d ((record (:a x)) x) (_ 0))) 0",
+                                    "can never match struct: dyn:show",
+                                    xae_make_env()
+                                ))) {
+                                if al_truthy(&(xae_assert_err_msg(
+                                        "t18b-dyn-opaque-tpat-dyn",
+                                        "(trait (Show s) (sv ((x s)) -> i64)) (def f ((v any)) -> i64 (match v ((: d (dyn Show)) 1) (_ 0))) 0",
+                                        "Match error: type pattern cannot test (dyn show); call a trait method instead",
+                                        xae_make_env()
+                                    ))) {
+                                    if al_truthy(&(xae_assert_err_msg(
+                                            "t18b-dyn-opaque-pvec-ref",
+                                            "(trait (Show s) (sv ((x s)) -> i64)) (def f ((pv (pvec (dyn Show)))) -> i64 (len (pvec-ref pv 0))) 0",
+                                            "Type error in f: dyn values are opaque; call a trait method of show",
+                                            xae_make_env()
+                                        ))) {
+                                        if al_truthy(&(xae_assert_err_msg(
+                                                "t18b-dyn-opaque-nested-cons",
+                                                "(trait (Show s) (sv ((x s)) -> i64)) (def f ((xs (list (dyn Show)))) -> i64 (match xs ((cons (: v vec) _) 1) (_ 0))) 0",
+                                                "Type error in f: dyn values are opaque; call a trait method of show",
+                                                xae_make_env()
+                                            ))) {
+                                            if al_truthy(&(xae_assert_err_msg(
+                                                    "t18b-dyn-opaque-nested-rec",
+                                                    "(trait (Show s) (sv ((x s)) -> i64)) (def f ((r (record (:d (dyn Show))))) -> i64 (match r ((record (:d (: v vec))) 1) (_ 0))) 0",
+                                                    "Type error in f: dyn values are opaque; call a trait method of show",
+                                                    xae_make_env()
+                                                ))) {
+                                                if al_truthy(&(xae_assert_err_msg(
+                                                        "t18b-dyn-opaque-veclit-pat",
+                                                        "(trait (Show s) (sv ((x s)) -> i64)) (def f ((d (dyn Show))) -> i64 (match d (#(a b c) 1) (_ 0))) 0",
+                                                        "Type error in f: dyn values are opaque; call a trait method of show",
+                                                        xae_make_env()
+                                                    ))) {
+                                                    if al_truthy(&(xae_assert_err_msg(
+                                                            "t18b-dyn-opaque-veclit-forged-tag",
+                                                            "(trait (Show s) (sv ((x s)) -> i64)) (def f ((d (dyn Show))) -> i64 (match d (#(|__struct_ dyn:show| _ _) 1) (_ 0))) 0",
+                                                            "Type error: dyn values are built only by pack-dyn",
+                                                            xae_make_env()
+                                                        ))) {
+                                                        xae_assert_run(
+                                                            "t18b-dyn-store-in-containers-ok",
+                                                            "(trait (Show s) (sv ((x s)) -> i64))\n       (struct Box (n i64))\n       (impl (Show Box) (def sv ((x Box)) -> i64 (Box-n x)))\n       (def run () -> i64\n         (let* ((d (pack-dyn Show (make-Box 7)))\n                (m (put (map \"k\" d) \"k2\" d))\n                (v (vec-set (vec d) 0 d))\n                (xs (list d)))\n           (+ (sv (car xs)) (+ (sv (at v 0)) (sv (get-or m \"k2\" d))))))\n       (run)",
+                                                            21,
+                                                            xae_make_env()
+                                                        )
                                                     } else {
                                                         None
                                                     }

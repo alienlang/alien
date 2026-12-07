@@ -873,7 +873,7 @@ func xaeT15MaybeRecP(texpr any, smap any, tpset any) bool {
 	}
 }
 
-// Extracts `--check-contracts` refinement predicates from a record type (including record-valued type aliases).
+// Extracts `--check-contracts` refinement predicates from a record type (including plain and nullable record aliases).
 func xaeT15RecRefinePreds(texpr any, smap any, tpset any, to_2 any) any {
 	if (!(alTruthy(xaeT15MaybeRecP(texpr, smap, tpset)))) {
 		return nil
@@ -882,6 +882,14 @@ func xaeT15RecRefinePreds(texpr any, smap any, tpset any, to_2 any) any {
 		if alTruthy(xaeT15RecordFormP(et)) {
 			rec := xaeT15ParseRecord(et)
 			return xaeT15RecFieldPreds(alAt(rec, 1), smap, tpset, to_2, nil)
+		} else if (alTruthy(xaeT12OptTypeP(et)) && alTruthy(xaeT15RecordFormP(xaeT12UnwrapOpt(et)))) {
+			rec := xaeT15ParseRecord(xaeT12UnwrapOpt(et))
+			fps := xaeT15RecFieldPreds(alAt(rec, 1), smap, tpset, to_2, nil)
+			if (fps == nil) {
+				return nil
+			} else {
+				return []any{[]any{alSym("if"), []any{alSym("null"), to_2}, true, xaeT12Conj(fps)}}
+			}
 		} else {
 			return nil
 		}

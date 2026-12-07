@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 116 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 121 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -55,6 +55,97 @@ def xa_trxu_pimpl_head_p(h):
 # Tests whether a head names a default-method transport record or its refusal.
 def xa_trxu_tdef_head_p(h):
     return xa_str_in(h, "__xa_tdef_meta", "__xa_tdef_none")
+
+# Records the variant field types of a sibling ADT from its `__xa_data_meta` (`vf:` entries, as a local `data`
+# declaration does): slot 3 names each variant's fields, slot 6 keeps their raw types under the slot 5 type
+# parameters. Pass B then types a sibling's variant arguments and wraps its nullary `(C)` at an expected instance
+# (`xa-trdyn-null-wrap`); the checker still proves the callee a generated constructor. No `acc:` entry is added: a
+# sibling accessor's result is instantiated from its interface stub (`xa-trxu-xf-ty`), never read as an open `a`.
+def xa_trxu_seed_vfields(f, tlow, ctx):
+    vs = xa_nth_safe(3, f)
+    raws = xa_nth_safe(6, f)
+    tps = xa_nth_safe(5, f)
+    if ((pairp(vs) is None) or
+        (pairp(raws) is None) or
+        (xa_proper_list_p(tps) is None) or
+        (xa_trxu_strs_p(tps) is None)):
+        return ctx
+    else:
+        return xa_trxu_note_vfields(tlow, xa_trxu_meta_vdecls(vs, raws, None), xa_trxu_lows(tps, None), ctx)
+
+# `vf:<variant>` field records of rebuilt sibling variant declarations `(C (field T) ...)`.
+def xa_trxu_note_vfields(tlow, vds, tvs, ctx):
+    if (vds is None):
+        return ctx
+    else:
+        return xa_trxu_note_vfields(tlow, tail(vds), tvs, xa_trmp_note_fields(
+            ("vf:" + string_downcase(str(head(head(vds))))),
+            tlow,
+            tvs,
+            tail(head(vds)),
+            ctx
+        ))
+
+# Lowercased copies of the strings `xs`.
+def xa_trxu_lows(xs, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        return xa_trxu_lows(tail(xs), cons(string_downcase(head(xs)), acc))
+
+# Variant declarations `(C (field T) ...)` rebuilt from a data meta's descriptors `("c" tag (field ...) ...)` and raw
+# variants `("c" T ...)`, pairing them by name; a variant whose field names and types disagree in count is skipped.
+def xa_trxu_meta_vdecls(vs, raws, acc):
+    if ((pairp(vs) is None) or (pairp(raws) is None)):
+        return reverse(acc)
+    else:
+        v = head(vs)
+        r = head(raws)
+        ok = (
+            (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        al_equal(xa_list_len(xa_nth_safe(2, v)), xa_list_len(tail(r)))
+                                        if al_truthy(xa_proper_list_p(tail(r)))
+                                        else None
+                                    )
+                                    if al_truthy(xa_proper_list_p(xa_nth_safe(2, v)))
+                                    else None
+                                )
+                                if al_equal(head(v), head(r))
+                                else None
+                            )
+                            if stringp(head(r))
+                            else None
+                        )
+                        if pairp(r)
+                        else None
+                    )
+                    if pairp(tail(v))
+                    else None
+                )
+                if stringp(head(v))
+                else None
+            )
+            if pairp(v)
+            else None
+        )
+        return xa_trxu_meta_vdecls(tail(vs), tail(raws), (
+            cons(cons(string_to_symbol(head(v)), xa_trxu_zip_fields(xa_nth_safe(2, v), tail(r), None)), acc)
+            if al_truthy(ok)
+            else acc
+        ))
+
+# `(name type)` field entries from parallel name and raw type lists.
+def xa_trxu_zip_fields(ns, ts, acc):
+    if ((ns is None) or (ts is None)):
+        return reverse(acc)
+    else:
+        return xa_trxu_zip_fields(tail(ns), tail(ts), cons([head(ns), head(ts)], acc))
 
 # Tests whether a metadata form is any Wave-T18E transport record.
 def xa_trxu_meta_p(m):

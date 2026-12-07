@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 131 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 132 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1373,7 +1373,9 @@ def xa_trdyn_eval_null(spec, rhs, env, kstk, state, dyn):
 # Tests whether `rhs` is a call `(C)`, `C` not lexically bound, whose checker type `ct` and the recorded type `dt`
 # are instances of one ADT and whose callee is that ADT's generated nullary constructor: no parameters and the
 # single body form `(__xa_vec_lit k)` (a tag-only vector no source can spell), `k` a tag of the same ADT. A user
-# definition replacing the constructor's name never matches.
+# definition replacing the constructor's name never matches. With no local body for `C` (none, or the body-less record
+# of an extern), a sibling unit's constructor qualifies when its interface stub carried that generated body
+# (`" ?xnull:<C>"`, `xa-xif-record-xnull`).
 def xa_trdyn_null_ok_p(rhs, ct, dt, env, state):
     tname = (
         nth(1, dt)
@@ -1388,10 +1390,13 @@ def xa_trdyn_null_ok_p(rhs, ct, dt, env, state):
                         (
                             (
                                 (
-                                    xa_trdyn_null_ctor_p(state[1].get(str(head(rhs))), tname, state[3])
-                                    if (not (state[1] is None))
-                                    else None
-                                )
+                                    lambda frec:
+                                        (
+                                            xa_trdyn_null_xctor_p(str(head(rhs)), tname, state[3])
+                                            if ((frec is None) or (pairp(frec) and al_equal(xa_list_len(frec), 4) and (nth(3, frec) is None)))
+                                            else xa_trdyn_null_ctor_p(frec, tname, state[3])
+                                        )
+                                )((None if (state[1] is None) else state[1].get(str(head(rhs)))))
                                 if (al_equal(ct, ("struct:" + tname)) or
                                     (pairp(ct) and al_equal(head(ct), "g") and al_equal(nth(1, ct), tname)))
                                 else None
@@ -1414,6 +1419,11 @@ def xa_trdyn_null_ok_p(rhs, ct, dt, env, state):
         if al_truthy(tname)
         else None
     )
+
+# Tests whether a sibling interface proved `nm` a generated nullary constructor whose tag belongs to ADT `tname`.
+def xa_trdyn_null_xctor_p(nm, tname, st0):
+    k = xa_sb_get_val((" ?xnull:" + string_downcase(nm)), st0)
+    return (numberp(k) and al_equal(xa_sb_get_val(("datatag:" + str(k)), st0), ("struct:" + tname)))
 
 # Tests whether a function record `(idx n params body)` is a generated nullary constructor of ADT `tname`.
 def xa_trdyn_null_ctor_p(frec, tname, st0):

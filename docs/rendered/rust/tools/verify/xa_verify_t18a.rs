@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 142 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 146 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2203,7 +2203,10 @@ pub fn xan_t18a_vc_match_pat(pat: Val, sv: Val, sk0: Val, env: Val, st: Val, gen
     } else if al_eq(head(pat), sym("__xt18a_ty")) {
         let ty = head(tail(head(tail(pat))));
         xan_let_ok(
-            (c(xan_t18a_ty_class(ty, genv)))(sp(xan_t18a_ty_split(c, ty, sv, sk0, st))),
+            (c(xan_t18a_ty_class(ty, genv)))(
+                cs(xan_t18a_bool_cases(sv, sk0, st)),
+                sp(xan_t18a_ty_split_sts(c, ty, sv, sk0, cs, None, None))
+            ),
             xan_t18a_ty_subs(nth(2, pat), al_at(sp, 0), env, genv, trust_inv, None, al_at(sp, 1))
         )
     } else if al_eq(head(pat), sym("__xt18a_srec")) {
@@ -2214,6 +2217,68 @@ pub fn xan_t18a_vc_match_pat(pat: Val, sv: Val, sk0: Val, env: Val, st: Val, gen
             cons(true, vec![al_at(r, 0), xan_append_fast(al_at(mv, 1), al_at(r, 1))])
         )
     }
+}
+
+/// Type pattern split over several states: `(cons t (vec matched-values fall-states))` as `xan-t18a-ty-split`.
+// local
+fn xan_t18a_ty_split_sts(c: Val, ty: Val, sv: Val, sk0: Val, sts: Val, macc: Val, facc: Val) -> Val {
+    if sts.is_none() {
+        cons(true, vec![macc, facc])
+    } else {
+        xan_let_ok(
+            (r(xan_t18a_ty_split(c, ty, sv, sk0, head(sts))))(),
+            xan_t18a_ty_split_sts(c, ty, sv, sk0, tail(sts), xan_append_fast(macc, al_at(r, 0)), xan_append_fast(facc, al_at(r, 1)))
+        )
+    }
+}
+
+/// Case split of a validated scrutinee with a `bool` member (a validated `bool` is exactly `t` or `nil`): the value is
+/// `t` (symbol tag), `nil` (null tag) or, when other members remain, neither (tagged by those members when each has a
+/// disjoint tag), so the `t` and `nil` arms of a typed match each close their half. An unvalidated value is not split.
+// local
+fn xan_t18a_bool_cases(sv: Val, sk0: Val, st: Val) -> Val {
+    let ms = (if al_truthy(&(xan_utd_p(sk0))) { None } else { xan_t18a_members(xan_t18a_base(sk0)) });
+    if (!(al_truthy(&(member(sym("bool"), ms))))) {
+        cons(true, vec![st])
+    } else {
+        let root = xan_vc_narrow_root_vid(sv, al_at(st, 1));
+        let others = xan_t18a_filter((|m| {
+            (!(al_eq(m, sym("bool"))))
+        }), ms);
+        let tags = xan_t18a_no_tags(others, xan_list_map(
+            (|m| {
+                sym("no")
+            }),
+            others
+        ), None);
+        let rest = xan_t18a_bool_ne(sv, root, st);
+        let rs = (if others.is_none() { None } else { (if tags.is_none() { vec![rest] } else { xan_list_map(
+            (|tg| {
+                xan_st_assert_val_tag_eq(rest, root, tg)
+            }),
+            tags
+        ) }) });
+        xan_vc_prune_states(
+            cons(
+                xan_t18a_bool_is(sv, root, xan_st_true_id(), 3, st),
+                cons(xan_t18a_bool_is(sv, root, xan_st_false_id(), 14, st), rs)
+            ),
+            None
+        )
+    }
+}
+
+/// State where the scrutinee (its narrowed view and root term alike, one runtime value) is the boolean term `b`.
+// local
+fn xan_t18a_bool_is(sv: Val, root: Val, b: i64, tag: i64, st: Val) -> Val {
+    xan_st_assert_val_tag_eq(xan_st_add_teq(xan_st_add_teq(st, sv, b), root, b), root, tag)
+}
+
+/// State where the scrutinee is neither `t` nor `nil`.
+// local
+fn xan_t18a_bool_ne(sv: Val, root: Val, st: Val) -> Val {
+    let s1 = xan_st_add_tne(xan_st_add_tne(st, sv, xan_st_true_id()), sv, xan_st_false_id());
+    xan_st_add_tne(xan_st_add_tne(s1, root, xan_st_true_id()), root, xan_st_false_id())
 }
 
 /// The inner pattern of a type pattern on every narrowed value.
