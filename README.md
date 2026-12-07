@@ -850,6 +850,33 @@ pub fn read_motd(ctx: os::Appctx) -> os::Osprog {
 
 ---
 
+## 8. Browser (AlienBrowser)
+
+**AlienBrowser (`lib/exp/browser/`)** is a pure-Alien, capability-isolated web and **AML (Alien Markup Language)** browser engine built for **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI (`touch_bridge.aln`), and zero-server `wasm32-web` embedding. All 31 core browser modules compile under `--caps none` (30 under `--caps none --strict-types`, plus `os_browser.aln` over `exp.os_ref`) with zero `!dyn` closures and zero ambient authority.
+
+- **AML-Native + Bounded Legacy Web over One Verified Core:** Renders S-expression `.aml` text and canonical CRC-32 `.amlb` binary slabs alongside fail-closed WHATWG HTML5 (`exp.html5`), CSS Selectors Level 4 (`exp.css_selector`), and a fuel-metered Legacy JS flat-register `JBC` bytecode compiler (`js_compile.aln`, 30x faster than AST walk) with transparent `js_vm` fallback. Dual-serve with **AlienWeb** and **AlienMVC** via `lib/exp/web/aml.aln` (`Accept` negotiation + `Vary: Accept`).
+- **Capability Isolation, Site-Partitioned H2/H3 Transport & Zero-Cap Viewers:** Enforces explicit per-document capability manifests (`(caps none)` = zero network, zero cookies, zero storage), DNS-rebind IP pinning, HTTP/2 (`acr_h2`) + HTTP/3 (`acr_h3`) + site-partitioned connection pooling (`acr_http_pool`), origin-partitioned HTTP caching (`ETag`/`304`), strict first-party cookies (zero third-party cookies, `__Host-`/`__Secure-`), O(N) SSE + fail-closed WS, anti-aliased TrueType `GlyphAtlas` (`exp.ttf`), native inline `<svg>` + bounded `Canvas2D` + inline runs/tables/z-index (`render_rich.aln`), native form widgets + one-shot `CAP_CLIPBOARD_W`, zero-cap sandboxed PDF viewing (`exp.pdf`), and `CAP_WASM` zero-import in-tab Wasm (`exp.wasm`).
+- **Formally Verified & Fuzz-Hardened:** Certified by **102 public Lean 4.36.0 `0 sorry` theorems** (`12` extracted from `verify_sec.aln` + `90` in [`verify_sec_theorems.lean`](lib/exp/browser/verify_sec_theorems.lean)), **186/186** adversarial security assertions, **1,000,000** hostile + differential fuzz trials, a 10-page real-world offline corpus, live loopback HTTP/2 + AlienMVC E2E gates, and a 9-export interactive `wasm32-web` canvas playground ([`examples/alien_browser/`](examples/alien_browser/README.md)).
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/browser/browser-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/browser/browser-1-light.svg"><img src="docs/assets/browser/browser-1-light.svg" alt="AlienBrowser: 720p Full-Fidelity Paint" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/browser/browser-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/browser/browser-2-light.svg"><img src="docs/assets/browser/browser-2-light.svg" alt="AlienBrowser: AML vs Legacy Pipeline" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/browser/browser-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/browser/browser-3-light.svg"><img src="docs/assets/browser/browser-3-light.svg" alt="AlienBrowser: Tab Isolation Recycle" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/browser/browser-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/browser/browser-4-light.svg"><img src="docs/assets/browser/browser-4-light.svg" alt="AlienBrowser: Sandboxed Reactive Update" width="390"></picture>
+</p>
+
+| AlienBrowser 200-Card 720p Pipeline (3-round median, 192-vCPU EPYC) | AlienBrowser (`-O2`) | Comparison | Result |
+|---|---:|---|---:|
+| **Full-Fidelity 720p Paint** *(rounded + 4-side borders + 3x5 glyphs)* | **268 us** (`3,731 FPS`) | Rust `-O3`: 276 us · Bun: 922 us · Node: 1,212 us | **Beats Rust `-O3`; 4.5x V8, 3.4x JSC** |
+| **Dirty-Tile Repaint** *(1/15 tile, spatial `TileGrid`)* | **24 us** (`41,667 FPS`) | Bun: 26 us · Node: 36 us · C/Rust flat: 11-12 us | **Beats Bun & Node at full fidelity** |
+| **Tab Isolation Recycle** *(20-domain AlienOS `DRAIN_SLOT`)* | **34 us** | Bun: 114 us · C `fork`: 301 us · Node: 390 us · Rust: 523 us | **#1 (3.4x-15.4x faster)** |
+| **Sandboxed Reactive Update** *(`AMLV1` vs JS VMs / JBC)* | **148 ns** | Node V8: 190 ns · Bun JSC: 247 ns · Legacy JBC: 1.9 us | **#1 vs JS VMs (JBC 30x over AST)** |
+| **AML (`.amlb`) vs Legacy Cold First Frame** *(Parse+Audit+Layout+720p)* | **536 us** (`.amlb` parse 118 us) | Legacy HTML5+CSS4: 1,207 us (parse 932 us) | **7.9x faster parse, 2.25x faster cold load** |
+
+**Deep links:** [AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md) · [Architecture Spec](docs/ALIEN-BROWSER-DESIGN.md) · [AML vs Legacy & 5-Engine Benchmarks](bench/browser/README.md) · [Interactive Wasm32 & AlienMVC Demos](examples/alien_browser/README.md) · [Lean 4 Security Proofs](lib/exp/browser/verify_sec_theorems.lean)
+
+---
+
 ## Quickstart
 
 On a machine with a prebuilt `build/alien-compiler` (or run `make bootstrap` once on a fresh Linux x86-64 or macOS Apple Silicon host):
@@ -880,7 +907,7 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
 - **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md):** Native HTTP/1.1, TLS 1.3 + HTTP/2, `ALNR` v1 RPC, `SafeHtml`, WebSockets/SSE, `wasm32` RPC, and live CDC.
 - **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md):** Compile-time MVC (`lib/exp/mvc/`, 23 modules) across Web, AlienTouch, Desktop, and AlienOS with 143 public Lean proofs.
 - **[AlienTouch Guide](docs/EXP-TOUCH.md):** Native iOS UIKit, Android View, and Web/PWA UI engine (`lib/exp/touch/`), `AMBC v1` hot reload, AOT C11/ARM64, and [`AlienPic`](examples/alienpic/README.md).
-- **[AlienBrowser Design](docs/ALIEN-BROWSER-DESIGN.md):** Verified browser engine (`lib/exp/browser/`, 30 modules) with sub-400 us paint, JBC JS, PDF, Wasm, and 74 Lean proofs.
+- **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & Legacy browser (`lib/exp/browser/`, 32 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)) with 268 us 720p paint, 24 us dirty-tile, JBC JS, H2/H3 SitePool, inline SVG/Canvas2D, AlienTouch bridge, PDF/Wasm, and 102 Lean proofs.
 - **[Alien-ML User Guide](docs/ML-GUIDE.md):** Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP training, quantized serving, and 352 proofs.
 - **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md):** AlienQL columnar lakehouse (`lib/exp/dw/`, 43 modules), Parquet/Arrow/Iceberg v2, 10B-row GPU OLAP, and 86 public Lean proofs.
 - **[AlienOS App API & SDK](docs/ALIEN-OS-API.md):** Zero-ambient-authority capability OS SDK (`--caps none`), [x86-64 KVM boot](docs/ALIEN-OS-BOOT.md), Wasm32 kernel, and [three-layer design](docs/ALIEN-OS-DESIGN.md).
@@ -904,8 +931,8 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
 - [`lib/`](lib/): Core libraries ([`macros.aln`](lib/macros.aln), [`result.aln`](lib/result.aln), [`result_io.aln`](lib/result_io.aln)), 51 ACR modules (`lib/acr_*.aln`), and [`lib/exp/`](lib/exp/README.md) (`580+` utilities).
   - Stack packages: [`db/`](lib/exp/db/), [`web/`](lib/exp/web/), [`mvc/`](lib/exp/mvc/), [`touch/`](lib/exp/touch/), [`ml/`](lib/exp/ml/), [`dw/`](lib/exp/dw/), and [`browser/`](lib/exp/browser/).
 - [`ext/`](ext/): Native host runtime adapters for Alien-ML (`ext/ml/`) and AlienTouch (`ext/touch/`).
-- [`examples/`](examples/): 6 core demos (`make examples`), 16 Alien-ML, 9 AlienTouch, AlienWeb, AlienOS (`examples/alien_os/`), and [`AlienPic`](examples/alienpic/README.md) (`examples/alienpic/`).
+- [`examples/`](examples/): 6 core demos (`make examples`), 16 Alien-ML, 9 AlienTouch, AlienWeb, AlienOS (`examples/alien_os/`), AlienBrowser ([`examples/alien_browser/`](examples/alien_browser/README.md)), and [`AlienPic`](examples/alienpic/README.md) (`examples/alienpic/`).
 - [`docs/`](docs/): Stack user guides, references, architecture specs, benchmark SVG/GIF assets ([`docs/assets/`](docs/assets/)), and auto-generated multi-language source views ([`docs/rendered/`](docs/rendered/)).
-- [`bench/`](bench/): 7-language Mini-Alien suite (`make bench`), 6-language ACR concurrency suite (`bench/acr/`), stack suites (`bench/db/`, `bench/web/`, `bench/touch/`, `bench/ml/`, `bench/dw/`, `bench/alien_os/`), and proof suites (`bench/verify/`).
+- [`bench/`](bench/): 7-language Mini-Alien suite (`make bench`), 6-language ACR concurrency suite (`bench/acr/`), stack suites (`bench/db/`, `bench/web/`, `bench/touch/`, `bench/ml/`, `bench/dw/`, `bench/alien_os/`, [`bench/browser/`](bench/browser/README.md)), and proof suites (`bench/verify/`).
 - [`tests/`](tests/): 24-phase compiler/runtime regression suite (`tests/regress/`) and per-pillar/subsystem test, fuzz, and chaos suites (`tests/{acr,browser,compiler,crypto,db,dw,ml,multi_target,mvc,touch,web}/`).
 - [`AGENTS.md`](AGENTS.md): Compiler invariants, coding best practices, file/function size caps, documentation routing, and review policy.
