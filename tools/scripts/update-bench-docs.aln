@@ -572,7 +572,7 @@
                                            "ML_HEADLINE"
                                            "HIGHLIGHTS_CONC"
                                            "HEADLINE_TABLE" "STEADY_SUMMARY"
-                                           "CONCURRENCY_SUMMARY" "ML_BENCH_SUMMARY"))
+                                           "ML_BENCH_SUMMARY"))
                                (cons (sh/path-join root "docs/benchmarks.md")
                                      (list "STEADY_SUMMARY" "STEADY_TABLE"
                                            "CONCURRENCY_TABLE" "CONCURRENCY_SUMMARY"
