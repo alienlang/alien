@@ -9,8 +9,8 @@
 ;;; 1. Read-only tables & lazy HW capability flag (tree-shaken when AEAD unused)
 ;;; ----------------------------------------------------------------------------
 
-;; Data definitions for AEAD and Keccak: lazy CPUID flag word, public AES Rcon, Keccak iota constants, and error
-;; strings.
+;; Data definitions for AEAD, Keccak and SHA-512: lazy CPUID flag words, public AES Rcon, Keccak iota constants,
+;; SHA-512 round constants and initial values, and error strings.
 (def xa-air-rt-w1d-aead-data ()
   (xa-append-fast '(
     (data "rt_d_aead_hw_flags" "raw" (0 0 0 0 0 0 0 0))
@@ -19,7 +19,7 @@
     (data "rt_d_aead_bad_blk" "string" "AES-128-ECB: block must be 16 bytes\n")
     (data "rt_d_aead_too_long" "string" "AEAD: plaintext exceeds the per-nonce length limit\n")
     (data "rt_d_aes_rcon" "raw" (1 2 4 8 16 32 64 128 27 54 0 0 0 0 0 0))
-  ) (xa-append-fast (xa-air-rt-w1d-keccak-data) (xa-air-rt-w1d-pq-data))))
+  ) (xa-append-fast (xa-air-rt-w1d-keccak-data) (xa-append-fast (xa-air-rt-w1d-pq-data) (xa-air-rt-w1d-sha512-data)))))
 
 ;; Keccak data: the 24 FIPS 202 iota round constants as little-endian 64-bit slots and the parameter error string.
 (def xa-air-rt-w1d-keccak-data ()
@@ -539,10 +539,12 @@
                         (xor (load i64 pa 8) (load i64 pb 8)))))
         (ret (if (== d 0) 1 0))))
 
-    ;; Use the same authenticated-open contract for hardware and portable GCM (`nr` = 10 or 14 rounds).
+    ;; Use the same authenticated-open contract for hardware and portable GCM (`nr` = 10 or 14 rounds); the HW leaf
+    ;; reads the capability flags from ctx word 9 (bit 3 selects its VAES + VPCLMULQDQ 8-block loop).
     (routine "rt_w1d_aes_gcm_dispatch" ((ctx ptr) (nr i64)) -> (i64)
       (attrs noguard)
-      (if (!= (and (call "rt_w1d_aead_hw_flags") 2) 0)
+      (store i64 ctx 72 (call "rt_w1d_aead_hw_flags"))
+      (if (!= (and (load i64 ctx 72) 2) 0)
         (if (== nr 14)
           (ret (call "rt_aead_aes256_gcm_hw" (ptr->i64 ctx)))
           (ret (call "rt_aead_aes128_gcm_hw" (ptr->i64 ctx)))))
@@ -593,7 +595,7 @@
           (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ 1 (shr (+ alen plen) 4))))
           (let* ((out val (call "rt_str_alloc" (+ plen 16)))
                  (op i64 (+ (- (val->i64 out) 2) 16))
-                 (ctx ptr (alloca 72)))
+                 (ctx ptr (alloca 80)))
             (store i64 ctx 0 (+ (- (val->i64 key) 2) 16))
             (store i64 ctx 8 (+ (- (val->i64 nonce) 2) 16))
             (store i64 ctx 16 (+ (- (val->i64 aad) 2) 16))
@@ -623,7 +625,7 @@
             (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ 1 (shr (+ alen clen) 4))))
             (let* ((out val (call "rt_str_alloc" clen))
                    (cp i64 (+ (- (val->i64 ct) 2) 16))
-                   (ctx ptr (alloca 72)))
+                   (ctx ptr (alloca 80)))
               (store i64 ctx 0 (+ (- (val->i64 key) 2) 16))
               (store i64 ctx 8 (+ (- (val->i64 nonce) 2) 16))
               (store i64 ctx 16 (+ (- (val->i64 aad) 2) 16))
@@ -652,15 +654,31 @@
       (tailcall "rt_w1d_aes_gcm_open_k" key nonce aad ct 32))
   ))
 
-;; ChaCha20-Poly1305 XOR dispatcher and seal/open builtin entrypoints.
+;; ChaCha20-Poly1305 hardware-leaf adapter and seal/open builtin entrypoints.
 (def- xa-air-rt-w1d-aead-cc-builtins ()
   '(
-    ;; Shared ChaCha20 XOR stream dispatcher: AVX2 4-block for 256-byte chunks + portable tail.
-    (routine "rt_w1d_chacha20_xor_dispatch" ((kp i64) (np i64) (inp i64) (ilen i64) (outp i64)) -> ()
+    ;; Run the fused ChaCha20-Poly1305 hardware leaf on the 88-byte ctx {key, nonce, aad, aad_len, in, in_len, out,
+    ;; tag, is_decrypt, otk, hw_flags} whose first 4 words the caller filled: returns 1, or 0 on an open tag mismatch
+    ;; (the leaf wipes the output). The one-time key block is wiped afterwards.
+    (routine "rt_w1d_cc_aead_hw" ((ctx ptr) (inp i64) (ilen i64) (outp i64) (isdec i64) (otk ptr)) -> (i64)
       (attrs noguard)
-      (let ((done i64 0)
-            (ctr i64 1))
-        (if (and (>= ilen 256) (!= (and (call "rt_w1d_aead_hw_flags") 4) 0))
+      (store i64 ctx 32 inp)
+      (store i64 ctx 40 ilen)
+      (store i64 ctx 48 outp)
+      (store i64 ctx 56 (if (== isdec 0) (+ outp ilen) (+ inp ilen)))
+      (store i64 ctx 64 isdec)
+      (store i64 ctx 72 (ptr->i64 otk))
+      (store i64 ctx 80 (call "rt_w1d_aead_hw_flags"))
+      (let ((rc i64 (call "rt_aead_chacha20_avx2" (ptr->i64 ctx))))
+        (store i64 otk 0 0) (store i64 otk 8 0) (store i64 otk 16 0) (store i64 otk 24 0)
+        (ret rc)))
+
+    ;; ChaCha20 XOR from counter 1 for the portable AEAD path: the AArch64 NEON keystream leaf (flags bit 5) takes the
+    ;; 256-byte multiples, the portable block function the rest.
+    (routine "rt_w1d_chacha20_xor_simd" ((kp i64) (np i64) (inp i64) (ilen i64) (outp i64)) -> ()
+      (attrs noguard)
+      (let ((done i64 0))
+        (if (and (>= ilen 256) (!= (and (call "rt_w1d_aead_hw_flags") 32) 0))
           (let ((ctx ptr (alloca 48)))
             (store i64 ctx 0 kp)
             (store i64 ctx 8 np)
@@ -668,10 +686,17 @@
             (store i64 ctx 24 inp)
             (store i64 ctx 32 ilen)
             (store i64 ctx 40 outp)
-            (set! done (call "rt_aead_chacha20_avx2" (ptr->i64 ctx)))
-            (set! ctr (+ 1 (shr done 6)))))
+            (set! done (call "rt_aead_chacha20_avx2" (ptr->i64 ctx)))))
         (if (< done ilen)
-          (call-void "rt_w1d_chacha20_xor_sw" kp np ctr (+ inp done) (- ilen done) (+ outp done)))))
+          (call-void "rt_w1d_chacha20_xor_sw" kp np (+ 1 (shr done 6)) (+ inp done) (- ilen done) (+ outp done)))))
+
+    ;; Fill the first 4 words of an AEAD ctx with the key, nonce and AAD pointers and the AAD length.
+    (routine "rt_w1d_cc_ctx_init" ((ctx ptr) (kp i64) (np i64) (ap i64) (alen i64)) -> ()
+      (attrs noguard)
+      (store i64 ctx 0 kp)
+      (store i64 ctx 8 np)
+      (store i64 ctx 16 ap)
+      (store i64 ctx 24 alen))
 
     ;; `bytes-chacha20-poly1305-seal(key, nonce, aad, plaintext) -> str(len(pt) + 16)`.
     (routine "rt_b_bytes_chacha20_poly1305_seal" ((key val) (nonce val) (aad val) (pt val)) -> (val)
@@ -696,8 +721,12 @@
                  (op i64 (+ (- (val->i64 out) 2) 16))
                  (otk ptr (alloca 64)))
             (call-void "rt_w1d_chacha20_block_sw" kp np 0 otk)
+            (if (!= (and (call "rt_w1d_aead_hw_flags") 4) 0)
+              (let ((ctx ptr (alloca 88)))
+                (call-void "rt_w1d_cc_ctx_init" ctx kp np ap alen)
+                (if (== (call "rt_w1d_cc_aead_hw" ctx pp plen op 0 otk) 1) (ret out) (ret (nil)))))
             (if (> plen 0)
-              (call-void "rt_w1d_chacha20_xor_dispatch" kp np pp plen op))
+              (call-void "rt_w1d_chacha20_xor_simd" kp np pp plen op))
             (call-void "rt_w1d_poly1305_aead" otk ap alen op plen (+ op plen))
             (ret out)))))
 
@@ -726,11 +755,15 @@
                    (otk ptr (alloca 64))
                    (tag ptr (alloca 16)))
               (call-void "rt_w1d_chacha20_block_sw" kp np 0 otk)
+              (if (!= (and (call "rt_w1d_aead_hw_flags") 4) 0)
+                (let ((ctx ptr (alloca 88)))
+                  (call-void "rt_w1d_cc_ctx_init" ctx kp np ap alen)
+                  (if (== (call "rt_w1d_cc_aead_hw" ctx cp clen op 1 otk) 1) (ret out) (ret (nil)))))
               (call-void "rt_w1d_poly1305_aead" otk ap alen cp clen (ptr->i64 tag))
               (if (!= (call "rt_w1d_aead_tag_eq" (ptr->i64 tag) (+ cp clen)) 1)
                 (ret (nil)))
               (if (> clen 0)
-                (call-void "rt_w1d_chacha20_xor_dispatch" kp np cp clen op))
+                (call-void "rt_w1d_chacha20_xor_simd" kp np cp clen op))
               (ret out))))))
   ))
 
@@ -1211,9 +1244,185 @@
 (def xa-air-rt-w1d-pq-ntt-routines ()
   (xa-append-fast (xa-air-rt-w1d-pq-ntt-sw) (xa-air-rt-w1d-pq-ntt-builtins)))
 
-;; Portable stubs for the 5 x86-64 HW leaf labels on targets without hand-written leaves (Apple, WASM, Windows).
+;;; ----------------------------------------------------------------------------
+;;; 6. SHA-512 / SHA-384 builtins (FIPS 180-4)
+;;; ----------------------------------------------------------------------------
+;;; `bytes-sha512` / `bytes-sha384` hash a whole string. The portable compressor is a 16-round unrolled scalar loop
+;;; over a rolling 16-word schedule; a lazily probed hardware leaf (`rt_sha512_blocks_hw`: AArch64 SHA512H/SHA512H2 when
+;;; AT_HWCAP bit 21 is set, x86-64 BMI2) takes whole blocks unless `ALIEN_NO_HW_SHA=1`. State: 8 host-order u64 words.
+
+;; FIPS 180-4 SHA-512 round constants K[0..79] as (low32 high32) halves (Stage-0 never builds a 64-bit literal).
+(def xa-air-rt-w1d-sha512-k-halves ()
+  '((3609767458 1116352408) (602891725 1899447441) (3964484399 3049323471) (2173295548 3921009573) (4081628472 961987163)
+    (3053834265 1508970993) (2937671579 2453635748) (3664609560 2870763221) (2734883394 3624381080) (1164996542 310598401)
+    (1323610764 607225278) (3590304994 1426881987) (4068182383 1925078388) (991336113 2162078206) (633803317 2614888103)
+    (3479774868 3248222580) (2666613458 3835390401) (944711139 4022224774) (2341262773 264347078) (2007800933 604807628)
+    (1495990901 770255983) (1856431235 1249150122) (3175218132 1555081692) (2198950837 1996064986) (3999719339 2554220882)
+    (766784016 2821834349) (2566594879 2952996808) (3203337956 3210313671) (1034457026 3336571891) (2466948901 3584528711)
+    (3758326383 113926993) (168717936 338241895) (1188179964 666307205) (1546045734 773529912) (1522805485 1294757372)
+    (2643833823 1396182291) (2343527390 1695183700) (1014477480 1986661051) (1206759142 2177026350) (344077627 2456956037)
+    (1290863460 2730485921) (3158454273 2820302411) (3505952657 3259730800) (106217008 3345764771) (3606008344 3516065817)
+    (1432725776 3600352804) (1467031594 4094571909) (851169720 275423344) (3100823752 430227734) (1363258195 506948616)
+    (3750685593 659060556) (3785050280 883997877) (3318307427 958139571) (3812723403 1322822218) (2003034995 1537002063)
+    (3602036899 1747873779) (1575990012 1955562222) (1125592928 2024104815) (2716904306 2227730452) (442776044 2361852424)
+    (593698344 2428436474) (3733110249 2756734187) (2999351573 3204031479) (3815920427 3329325298) (3928383900 3391569614)
+    (566280711 3515267271) (3454069534 3940187606) (4000239992 4118630271) (1914138554 116418474) (2731055270 174292421)
+    (3203993006 289380356) (320620315 460393269) (587496836 685471733) (1086792851 852142971) (365543100 1017036298)
+    (2618297676 1126000580) (3409855158 1288033470) (4234509866 1501505948) (987167468 1607167915) (1246189591 1816402316)))
+
+;; SHA-512 initial hash value H(0) as (low32 high32) halves.
+(def xa-air-rt-w1d-sha512-iv-halves ()
+  '((4089235720 1779033703) (2227873595 3144134277) (4271175723 1013904242) (1595750129 2773480762) (2917565137 1359893119)
+    (725511199 2600822924) (4215389547 528734635) (327033209 1541459225)))
+
+;; SHA-384 initial hash value H(0) as (low32 high32) halves.
+(def xa-air-rt-w1d-sha384-iv-halves ()
+  '((3238371032 3418070365) (914150663 1654270250) (812702999 2438529370) (4144912697 355462360) (4290775857 1731405415)
+    (1750603025 2394180231) (1694076839 3675008525) (3204075428 1203062813)))
+
+;; SHA-512 data: round constants, both initial hash values (little-endian u64 slots) and the lazy HW flag word.
+(def xa-air-rt-w1d-sha512-data ()
+  (list (list 'data "rt_d_sha512_k" "raw" (xa-air-rt-w1d-kk-rc-bytes (xa-air-rt-w1d-sha512-k-halves) nil))
+        (list 'data "rt_d_sha512_iv" "raw" (xa-air-rt-w1d-kk-rc-bytes (xa-air-rt-w1d-sha512-iv-halves) nil))
+        (list 'data "rt_d_sha384_iv" "raw" (xa-air-rt-w1d-kk-rc-bytes (xa-air-rt-w1d-sha384-iv-halves) nil))
+        '(data "rt_d_sha512_hw_flags" "raw" (0 0 0 0 0 0 0 0))))
+
+;; 64-bit rotate right of the expression `x` by the constant `n`.
+(def xa-air-rt-w1d-rotr64 (x n)
+  (list 'or (list 'shr x n) (list 'shl x (- 64 n))))
+
+;; Bindings producing the message word `w0` for round position `idx` (0..15): a big-endian block load, or with
+;; `is-sched` the schedule W[t] = s1(W[t-2]) + W[t-7] + s0(W[t-15]) + W[t-16] over the rolling 16-word buffer `wp`.
+(def xa-air-rt-w1d-sha512-w (idx is-sched)
+  (if is-sched
+    (list (list 'y15 'i64 (list 'load 'i64 'wp (* 8 (mod (+ idx 1) 16))))
+          (list 'y2 'i64 (list 'load 'i64 'wp (* 8 (mod (+ idx 14) 16))))
+          (list 'w0 'i64 (list '+ (list 'load 'i64 'wp (* 8 idx)) (list 'load 'i64 'wp (* 8 (mod (+ idx 9) 16)))
+                           (list 'xor (xa-air-rt-w1d-rotr64 'y15 1) (xa-air-rt-w1d-rotr64 'y15 8) '(shr y15 7))
+                           (list 'xor (xa-air-rt-w1d-rotr64 'y2 19) (xa-air-rt-w1d-rotr64 'y2 61) '(shr y2 6)))))
+    (list (list 'w0 'i64 (list 'bswap64 (list 'load 'i64 'bp (* 8 idx)))))))
+
+;; One unrolled SHA-512 round at position `idx` over the rotating state variable names `sv` (a..h).
+(def xa-air-rt-w1d-sha512-round-form (idx is-sched sv)
+  (let ((va (nth 0 sv)) (vb (nth 1 sv)) (vc (nth 2 sv)) (vd (nth 3 sv))
+        (ve (nth 4 sv)) (vf (nth 5 sv)) (vg (nth 6 sv)) (vh (nth 7 sv)))
+    (list 'let* (append (xa-air-rt-w1d-sha512-w idx is-sched)
+                        (list (list 't1 'i64 (list '+ vh (list 'xor (xa-air-rt-w1d-rotr64 ve 14)
+                                                           (xa-air-rt-w1d-rotr64 ve 18) (xa-air-rt-w1d-rotr64 ve 41))))))
+      (list 'store 'i64 'wp (* idx 8) 'w0)
+      (list 'set! 't1 (list '+ 't1 (list 'xor vg (list 'and ve (list 'xor vf vg))) (list 'load 'i64 'kp (* idx 8)) 'w0))
+      (list 'set! vd (list '+ vd 't1))
+      (list 'set! vh (list '+ 't1 (list 'xor (xa-air-rt-w1d-rotr64 va 28) (xa-air-rt-w1d-rotr64 va 34)
+                                    (xa-air-rt-w1d-rotr64 va 39))
+                       (list 'or (list 'and va vb) (list 'and vc (list 'or va vb))))))))
+
+;; 16 consecutive SHA-512 round forms from position `idx`, rotating the state variable names each round.
+(def xa-air-rt-w1d-sha512-rounds (idx is-sched sv acc)
+  (if (>= idx 16)
+    (reverse acc)
+    (xa-air-rt-w1d-sha512-rounds (+ idx 1) is-sched
+      (list (nth 7 sv) (nth 0 sv) (nth 1 sv) (nth 2 sv) (nth 3 sv) (nth 4 sv) (nth 5 sv) (nth 6 sv))
+      (cons (xa-air-rt-w1d-sha512-round-form idx is-sched sv) acc))))
+
+;; Portable `rt_w1d_sha512_block_sw(st, blk, kp)`: one 128-byte block, rounds 0..15 from the block then 4 x 16
+;; scheduled rounds, with the round constants at `kp`.
+(def xa-air-rt-w1d-sha512-block-routine ()
+  (let ((sv '(a b c d e f g h)))
+    (list 'routine "rt_w1d_sha512_block_sw" '((st ptr) (blk i64) (kp0 ptr)) '-> '()
+      '(attrs noguard)
+      (list 'let '((wp ptr (alloca 128)) (bp ptr (i64->ptr blk)) (kp ptr kp0)
+                   (a i64 (load i64 st 0)) (b i64 (load i64 st 8)) (c i64 (load i64 st 16)) (d i64 (load i64 st 24))
+                   (e i64 (load i64 st 32)) (f i64 (load i64 st 40)) (g i64 (load i64 st 48)) (h i64 (load i64 st 56))
+                   (rem i64 4))
+        (cons 'progn (xa-air-rt-w1d-sha512-rounds 0 nil sv nil))
+        (list 'while '(> rem 0)
+          (cons 'progn
+            (cons '(set! kp (ptr+ kp 128))
+              (append (xa-air-rt-w1d-sha512-rounds 0 t sv nil) (list '(set! rem (- rem 1)))))))
+        '(store i64 st 0 (+ (load i64 st 0) a)) '(store i64 st 8 (+ (load i64 st 8) b))
+        '(store i64 st 16 (+ (load i64 st 16) c)) '(store i64 st 24 (+ (load i64 st 24) d))
+        '(store i64 st 32 (+ (load i64 st 32) e)) '(store i64 st 40 (+ (load i64 st 40) f))
+        '(store i64 st 48 (+ (load i64 st 48) g)) '(store i64 st 56 (+ (load i64 st 56) h))))))
+
+;; SHA-512 multi-block driver, padding/finalization and the `bytes-sha512` / `bytes-sha384` builtin entrypoints.
+(def- xa-air-rt-w1d-sha512-drivers ()
+  '(
+    ;; Return the cached SHA-512 HW capability flags (calling `rt_sha512_hw_probe` once): bit 1 = HW compressor.
+    (routine "rt_w1d_sha512_hw_flags" () -> (i64)
+      (attrs noguard)
+      (let* ((p ptr (i64->ptr (val->i64 (data "rt_d_sha512_hw_flags"))))
+             (f i64 (load i64 p 0)))
+        (if (!= f 0) (ret f))
+        (let ((v i64 (call "rt_sha512_hw_probe" 0)))
+          (store i64 p 0 v)
+          (ret v))))
+
+    ;; Compress `n` consecutive 128-byte blocks at `blk` into `st` (hardware leaf when available).
+    (routine "rt_w1d_sha512_blocks" ((st ptr) (blk i64) (n i64)) -> ()
+      (attrs noguard)
+      (let ((kp ptr (i64->ptr (val->i64 (data "rt_d_sha512_k"))))
+            (i i64 0))
+        (if (and (> n 0) (!= (and (call "rt_w1d_sha512_hw_flags") 2) 0))
+          (if (== (call "rt_sha512_blocks_hw" (ptr->i64 st) blk n (ptr->i64 kp)) 1) (set! i n)))
+        (while (< i n)
+          (call-void "rt_w1d_sha512_block_sw" st (+ blk (shl i 7)) kp)
+          (set! i (+ i 1)))))
+
+    ;; Hash `mlen` bytes at `mp` and write the first `olen` digest bytes big-endian to `op`: 64 from the SHA-512
+    ;; initial value, 48 from the SHA-384 one. The stack state and padding block are wiped.
+    (routine "rt_w1d_sha512_raw" ((mp i64) (mlen i64) (op i64) (olen i64)) -> ()
+      (attrs noguard)
+      (let* ((iv ptr (i64->ptr (if (== olen 48) (val->i64 (data "rt_d_sha384_iv")) (val->i64 (data "rt_d_sha512_iv")))))
+             (scr ptr (alloca 320))
+             (st ptr scr)
+             (blk ptr (ptr+ scr 64))
+             (nfull i64 (shr mlen 7))
+             (rem i64 (and mlen 127))
+             (i i64 0))
+        (memcpy st iv 64)
+        (call-void "rt_w1d_sha512_blocks" st mp nfull)
+        (memset blk (trunc i8 0) 256)
+        (memcpy blk (i64->ptr (+ mp (shl nfull 7))) rem)
+        (store i8 blk rem (trunc i8 128))
+        (let ((nb i64 (if (>= rem 112) 2 1)))
+          (store i64 blk (- (shl nb 7) 16) (bswap64 (shr mlen 61)))
+          (store i64 blk (- (shl nb 7) 8) (bswap64 (shl mlen 3)))
+          (call-void "rt_w1d_sha512_blocks" st (ptr->i64 blk) nb))
+        (let ((o ptr (i64->ptr op)))
+          (while (< i olen)
+            (store i64 o i (bswap64 (load i64 st i)))
+            (set! i (+ i 8))))
+        (memset scr (trunc i8 0) 320)))
+
+    ;; Shared `bytes-sha512` / `bytes-sha384` body: validate the string, charge the sandbox, allocate and hash.
+    (routine "rt_w1d_sha512_str" ((s val) (olen i64)) -> (val)
+      (let ((ws i64 (val->i64 s)))
+        (if (!= (and ws 7) 2) (progn (call-void "rt_err_not_str") (ret (nil))))
+        (if (== (tc-load sandbox) 2)
+          (call-void "rt_w1d_sb_charge" (+ 1 (shr (load i64 (i64->ptr (- ws 2)) 8) 7))))
+        (let* ((out val (call "rt_str_alloc" olen))
+               (os i64 (- (val->i64 s) 2)))
+          (call-void "rt_w1d_sha512_raw" (+ os 16) (load i64 (i64->ptr os) 8) (+ (- (val->i64 out) 2) 16) olen)
+          (ret out))))
+
+    ;; `bytes-sha512(s) -> str(64)`: FIPS 180-4 SHA-512 digest.
+    (routine "rt_b_bytes_sha512" ((s val)) -> (val)
+      (tailcall "rt_w1d_sha512_str" s 64))
+
+    ;; `bytes-sha384(s) -> str(48)`: FIPS 180-4 SHA-384 digest (SHA-512 with its own IV, truncated).
+    (routine "rt_b_bytes_sha384" ((s val)) -> (val)
+      (tailcall "rt_w1d_sha512_str" s 48))
+  ))
+
+;; Complete SHA-512 / SHA-384 routine list merged into `xa-air-rt-w1d-aead-routines`.
+(def xa-air-rt-w1d-sha512-routines ()
+  (cons (xa-air-rt-w1d-sha512-block-routine) (xa-air-rt-w1d-sha512-drivers)))
+
+;; Portable stubs for the 7 x86-64 HW leaf labels on targets without hand-written leaves (Apple, WASM, Windows).
 (def xa-air-rt-w1d-aead-nonx64-stubs ()
   '(
+    (routine "rt_sha512_hw_probe" ((dummy i64)) -> (i64) (attrs noguard) (ret 1))
+    (routine "rt_sha512_blocks_hw" ((st i64) (blk i64) (n i64) (kp i64)) -> (i64) (attrs noguard) (ret 0))
     (routine "rt_aead_hw_probe" ((dummy i64)) -> (i64) (attrs noguard) (ret 1))
     (routine "rt_aead_aes128_ecb_hw" ((ctx i64)) -> (i64) (attrs noguard) (ret 0))
     (routine "rt_aead_aes128_gcm_hw" ((ctx i64)) -> (i64) (attrs noguard) (ret 0))
@@ -1222,14 +1431,19 @@
   ))
 
 ;; Linux AArch64 HW leaf stubs: the `a64-aead-hw` attribute makes the AArch64 backend replace each body with the
-;; hand-written AESE/AESMC + PMULL/PMULL2 leaf from `xa_comp_aead_a64.aln` (tree-shaken with the AEAD builtins).
+;; hand-written AESE/AESMC + PMULL/PMULL2, NEON ChaCha20 or SHA512H leaf from `xa_comp_aead_a64.aln` (tree-shaken
+;; with the builtins that call them).
 (def xa-air-rt-w1d-aead-a64-stubs ()
   '(
+    (routine "rt_sha512_hw_probe" ((dummy i64)) -> (i64) (attrs noguard noinline a64-aead-hw) (ret 1))
+    (routine "rt_sha512_blocks_hw" ((st i64) (blk i64) (n i64) (kp i64)) -> (i64)
+      (attrs noguard noinline a64-aead-hw)
+      (ret 0))
     (routine "rt_aead_hw_probe" ((dummy i64)) -> (i64) (attrs noguard noinline a64-aead-hw) (ret 1))
     (routine "rt_aead_aes128_ecb_hw" ((ctx i64)) -> (i64) (attrs noguard noinline a64-aead-hw) (ret 0))
     (routine "rt_aead_aes128_gcm_hw" ((ctx i64)) -> (i64) (attrs noguard noinline a64-aead-hw) (ret 0))
     (routine "rt_aead_aes256_gcm_hw" ((ctx i64)) -> (i64) (attrs noguard noinline a64-aead-hw) (ret 0))
-    (routine "rt_aead_chacha20_avx2" ((ctx i64)) -> (i64) (attrs noguard) (ret 0))
+    (routine "rt_aead_chacha20_avx2" ((ctx i64)) -> (i64) (attrs noguard noinline a64-aead-hw) (ret 0))
   ))
 
 ;; Complete AEAD routine list merged into `xa-air-rt-w1d-routines`.
@@ -1240,4 +1454,5 @@
         (xa-append-fast (xa-air-rt-w1d-aead-poly1305)
           (xa-append-fast (xa-air-rt-w1d-aead-aes-builtins)
             (xa-append-fast (xa-air-rt-w1d-aead-cc-builtins)
-              (xa-append-fast (xa-air-rt-w1d-keccak-routines) (xa-air-rt-w1d-pq-ntt-routines)))))))))
+              (xa-append-fast (xa-air-rt-w1d-keccak-routines)
+                (xa-append-fast (xa-air-rt-w1d-pq-ntt-routines) (xa-air-rt-w1d-sha512-routines))))))))))
