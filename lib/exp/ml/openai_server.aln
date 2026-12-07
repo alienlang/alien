@@ -21,7 +21,7 @@
   (import exp.ml.llama3_tokenizer :as l3t)
   (import exp.ml.structured_decode :as sd)
   (export oai-server-start! oai-server-run-main! oai-server-port oai-server-metrics oai-server-health
-          oai-server-leak-check oai-server-stop! oai-validate-chat-req oai-format-metrics)
+          oai-server-leak-check oai-server-stop! oai-validate-chat-req oai-format-metrics oai-json-object-regex)
 
   ;; ---------------------------------------------------------------------------
   ;; Small helpers & option accessors
@@ -100,10 +100,14 @@
   ;; OpenAI Request Validation & Error / Response Builders
   ;; ---------------------------------------------------------------------------
 
-  ;; Generic flat JSON object regex for response_format {"type": "json_object"}.
-  (def- json-object-regex () -> str
-    (cat "\\{\\\"[A-Za-z0-9_]{1,24}\\\":(\\\"[^\\\"\\\\\\r\\n]{0,64}\\\"|-?(0|[1-9][0-9]{0,9})(\\.[0-9]{1,6})?|true|false|null)"
-         "(,\\\"[A-Za-z0-9_]{1,24}\\\":(\\\"[^\\\"\\\\\\r\\n]{0,64}\\\"|-?(0|[1-9][0-9]{0,9})(\\.[0-9]{1,6})?|true|false|null)){0,7}\\}"))
+  ;; Generic flat JSON object regex for response_format {"type": "json_object"} (RFC 8259 ASCII + escapes + UTF-8).
+  (def oai-json-object-regex () -> str
+    (let* ((jch (cat "([\\x20-\\x21\\x23-\\x5b\\x5d-\\x7f]|\\\\[\"\\\\/bfnrt]|\\\\u[0-9a-fA-F]{4}"
+                     "|[\\xc2-\\xdf][\\x80-\\xbf]"
+                     "|\\xe0[\\xa0-\\xbf][\\x80-\\xbf]|[\\xe1-\\xec\\xee-\\xef][\\x80-\\xbf][\\x80-\\xbf]|\\xed[\\x80-\\x9f][\\x80-\\xbf]"
+                     "|\\xf0[\\x90-\\xbf][\\x80-\\xbf][\\x80-\\xbf]|[\\xf1-\\xf3][\\x80-\\xbf][\\x80-\\xbf][\\x80-\\xbf]|\\xf4[\\x80-\\x8f][\\x80-\\xbf][\\x80-\\xbf])"))
+           (kv (cat "\\\"[A-Za-z0-9_]+\\\":(\\\"" jch "*\\\"|-?(0|[1-9][0-9]*)(\\.[0-9]+)?|true|false|null)")))
+      (cat "\\{(|" kv "(," kv ")*)\\}")))
 
   ;; Builds an OpenAI-formatted JSON error HTTP response.
   (def- oai-error-resp ((status i64) (etype str) (code str) (msg str)) -> (map sym any)
@@ -245,8 +249,13 @@
            (gopt (map 'states st-h 'bitmask bm-h 'next 0 'row-map rm-h
                       'num-states cap-states 'err er-h 'advance nil)))
       (map 'bitmask bm-h 'states st-h 'row-map rm-h 'err er-h 'cap cap-states
-           'used 0 'v v 'words words 'cache (map) 'gopt gopt
+           'used 0 'v v 'words words 'cache (map) 'neg-cache (map) 'gopt gopt
            'handles (list bm-h st-h rm-h er-h))))
+
+  ;; Records a failed grammar key in the bounded negative cache (capped at 256 entries).
+  (def- gpool-neg-put ((gp any) (key str) (msg str)) -> any
+    (let ((nc (map-get-or gp 'neg-cache (map))))
+      (put gp 'neg-cache (put (if (fx>= (map-len nc) 256) (map) nc) key msg))))
 
   ;; Repeats integer x n times.
   (def- rep-i ((x i64) (n i64)) -> (list i64) (rep-i-go x n nil))
@@ -260,40 +269,45 @@
     (l3/l3-free-all! sess (get gp 'handles)))
 
   ;; Compiles (or fetches cached) response_format schema and uploads its bitmask into the GPU pool.
-  ;; Returns (list 'ok entry next-gp) or (list 'err msg gp).
+  ;; Negative-caches compile failures so repeated bad schemas fail in O(1).
+  ;; Returns (list 'ok entry next-gp) or (list 'err msg next-gp).
   (def- gpool-get-or-compile! ((sess rt/RtSession) (gp any) (sd-vocab any) (rf any)) -> (list any) (!io !fs !net !try)
     (let* ((key (nth 1 rf))
-           (hit (map-get-or (get gp 'cache) key nil)))
-      (if (not (null hit))
-        (list 'ok hit gp)
-        (let ((dr (if (eq (car rf) 'json-object)
-                    (sd/sd-compile-regex (json-object-regex))
-                    (sd/sd-compile-schema (nth 2 rf)))))
-          (if (eq (car dr) 'err)
-            (list 'err (cat "grammar compile failed: " (str (cdr dr))) gp)
-            (let* ((idx (sd/sd-index-dfa (cdr dr) sd-vocab))
-                   (ms (get idx 'num-states))
-                   (used (get gp 'used))
-                   (cap (get gp 'cap))
-                   (words (get gp 'words)))
-              (if (fx> (fx+ used ms) cap)
-                (list 'err "grammar state pool capacity exceeded" gp)
-                (let* ((bm-raw (pack-u32-i64v (get idx 'bitmask)))
-                       (nelem (fx* ms words))
-                       (ru (rt/rt-upload-bytes sess "u32" nelem bm-raw)))
-                  (if (eq (car ru) 'err)
-                    (list 'err (cat "grammar upload failed: " (str (cdr ru))) gp)
-                    (let* ((th (cdr ru))
-                           (cp-r (xa-try (lambda ()
-                                           (l3/l3-call! sess (jn (list "SV_COPY" (hoff (get gp 'bitmask) (fx* used words)) th nelem)))
-                                           (l3/l3-call! sess "SYNC"))))
-                           (_fr (rt/rt-free sess th)))
-                      (if (not (eq (at cp-r 0) 'ok))
-                        (list 'err (cat "grammar copy failed: " (str (at cp-r 1))) gp)
-                        (let* ((entry (map 'offset used 'num-states ms 'done-state (fx+ used (get idx 'done-state))
-                                           'next (get idx 'next) 'v (get idx 'v)))
-                               (gp1 (put (put gp 'used (fx+ used ms)) 'cache (put (get gp 'cache) key entry))))
-                          (list 'ok entry gp1)))))))))))))
+           (hit (map-get-or (get gp 'cache) key nil))
+           (neg (map-get-or (map-get-or gp 'neg-cache (map)) key nil)))
+      (cond
+        ((not (null hit)) (list 'ok hit gp))
+        ((not (null neg)) (list 'err neg gp))
+        (t
+         (let ((dr (if (eq (car rf) 'json-object)
+                     (sd/sd-compile-regex (oai-json-object-regex))
+                     (sd/sd-compile-schema (nth 2 rf)))))
+           (if (eq (car dr) 'err)
+             (let ((msg (cat "grammar compile failed: " (str (cdr dr)))))
+               (list 'err msg (gpool-neg-put gp key msg)))
+             (let* ((idx (sd/sd-index-dfa (cdr dr) sd-vocab))
+                    (ms (get idx 'num-states))
+                    (used (get gp 'used))
+                    (cap (get gp 'cap))
+                    (words (get gp 'words)))
+               (if (fx> (fx+ used ms) cap)
+                 (list 'err "grammar state pool capacity exceeded" gp)
+                 (let* ((bm-raw (pack-u32-i64v (get idx 'bitmask)))
+                        (nelem (fx* ms words))
+                        (ru (rt/rt-upload-bytes sess "u32" nelem bm-raw)))
+                   (if (eq (car ru) 'err)
+                     (list 'err (cat "grammar upload failed: " (str (cdr ru))) gp)
+                     (let* ((th (cdr ru))
+                            (cp-r (xa-try (lambda ()
+                                            (l3/l3-call! sess (jn (list "SV_COPY" (hoff (get gp 'bitmask) (fx* used words)) th nelem)))
+                                            (l3/l3-call! sess "SYNC"))))
+                            (_fr (rt/rt-free sess th)))
+                       (if (not (eq (at cp-r 0) 'ok))
+                         (list 'err (cat "grammar copy failed: " (str (at cp-r 1))) gp)
+                         (let* ((entry (map 'offset used 'num-states ms 'done-state (fx+ used (get idx 'done-state))
+                                            'next (get idx 'next) 'v (get idx 'v)))
+                                (gp1 (put (put gp 'used (fx+ used ms)) 'cache (put (get gp 'cache) key entry))))
+                           (list 'ok entry gp1))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Prometheus /metrics Formatter
@@ -404,11 +418,12 @@
                          (xa-try (lambda () (gpool-get-or-compile! (get st 'sess) (get st 'gpool) (get st 'sd-vocab) rf)))))
                (gr-res (if (eq (at gr-try 0) 'ok)
                          (at gr-try 1)
-                         (list 'err (cat "grammar error: " (str (at gr-try 1))) (get st 'gpool)))))
+                         (let ((msg (cat "grammar error: " (str (at gr-try 1)))))
+                           (list 'err msg (if (null rf) (get st 'gpool) (gpool-neg-put (get st 'gpool) (nth 1 rf) msg)))))))
           (if (eq (car gr-res) 'err)
             (progn
               (send reply-pid (list 'submit-err tag (nth 1 gr-res)))
-              st)
+              (put st 'gpool (nth 2 gr-res)))
             (let* ((gentry (nth 1 gr-res))
                    (gp1 (nth 2 gr-res))
                    (rid (get st 'next-id))
