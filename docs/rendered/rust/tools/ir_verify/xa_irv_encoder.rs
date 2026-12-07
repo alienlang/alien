@@ -361,6 +361,7 @@ pub fn xav_gen_r5_ops(ccs: XaiStrList, a0: Vec<Val>) -> Vec<Val> {
     let ti = vec![0, 1, 5, 12, 13, 15];
     let ds = vec![0, 1, -1, 127, -128, 128, -129, 65536, -65536];
     let ids = vec![0, -128, 127, 128, -129, 70000];
+    let vds = vec![0, 8, 127, 128, -128, -129, 4096];
     let __th_1 = a0;
     let __th_2 = xav_gen_cross(140, vec![ccs, regs16], __th_1);
     let __th_3 = xav_gen_cross(141, vec![regs16], __th_2);
@@ -382,8 +383,24 @@ pub fn xav_gen_r5_ops(ccs: XaiStrList, a0: Vec<Val>) -> Vec<Val> {
     let __th_19 = xav_gen_cross(120, vec![dst, vec![0, 4, 5, 12, 13], vec![1, 5, 12, 15], ids], __th_18);
     let __th_20 = xav_gen_cross(196, vec![vec![0, 7, 8, 15], vec![0, 4, 5, 12, 13], vec![1, 5, 12, 15], ids, vec![0, 1, 2, 3]], __th_19);
     let __th_21 = xav_gen_cross(197, vec![vec![0, 7, 8, 15], vec![0, 4, 5, 12, 13], vec![1, 5, 12, 15], ids, vec![0, 1, 2, 3]], __th_20);
-    let __th_22 = xav_gen_sse_mem(151, vec![0, 7, 8, 12, 15], vec![0, 4, 5, 12, 13], vec![0, 16, -16, 256], __th_21);
-    let __th_23 = xav_gen_rr_ops(vec![
+    let __th_22 = xav_gen_cross(210, vec![
+        vec![0, 7, 8, 15],
+        vec![0, 4, 5, 8, 12, 13],
+        vec![0, 1, 5, 8, 12, 13],
+        vds,
+        vec![0, 3],
+        vec![0, 1, 2, 3]
+    ], __th_21);
+    let __th_23 = xav_gen_cross(211, vec![
+        vec![0, 4, 5, 8, 12, 13],
+        vec![0, 1, 5, 8, 12, 13],
+        vec![0, 7, 8, 15],
+        vds,
+        vec![0, 3],
+        vec![0, 1, 2, 3]
+    ], __th_22);
+    let __th_24 = xav_gen_sse_mem(151, vec![0, 7, 8, 12, 15], vec![0, 4, 5, 12, 13], vec![0, 16, -16, 256], __th_23);
+    let __th_25 = xav_gen_rr_ops(vec![
         152,
         153,
         154,
@@ -410,20 +427,20 @@ pub fn xav_gen_r5_ops(ccs: XaiStrList, a0: Vec<Val>) -> Vec<Val> {
         206,
         208,
         209
-    ], vec![cons(0, 1), cons(0, 7), cons(7, 8), cons(8, 12), cons(12, 15), cons(15, 0)], __th_22);
-    let __th_24 = xav_gen_cross(155, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 14, 27, 177, 255]], __th_23);
-    let __th_25 = xav_gen_cross(157, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 4, 8, 12, 16, 255]], __th_24);
-    let __th_26 = xav_gen_cross(161, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 7, 8, 15]], __th_25);
-    let __th_27 = xav_gen_cross(162, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 7, 8, 15]], __th_26);
-    let __th_28 = xav_gen_cross(163, vec![regs16, regs16], __th_27);
-    let __th_29 = xav_gen_rr_ops(vec![164, 165, 166, 167, 168, 169, 170, 173], vec![cons(0, 1), cons(0, 7), cons(7, 8), cons(8, 12), cons(12, 15), cons(15, 0)], __th_28);
-    let __th_30 = xav_gen_sse_mem(171, vec![0, 7, 8, 12, 15], vec![0, 4, 5, 12, 13], vec![0, 16, -16, 256], __th_29);
-    let __th_31 = xav_gen_cross(172, vec![vec![0, 8, 15], vec![0, 7, 12], vec![0, 8, 15]], __th_30);
-    let __th_32 = xav_gen_cross(174, vec![vec![0, 8, 15], vec![0, 7, 12], vec![0, 8, 15]], __th_31);
-    let __th_33 = xav_gen_cross(175, vec![vec![0, 8, 15], vec![0, 7, 12], vec![0, 8, 15]], __th_32);
-    let __th_34 = xav_gen_cross(176, vec![vec![0, 8, 15], vec![0, 7, 12], vec![0, 8, 15]], __th_33);
-    let __th_35 = xav_gen_cross(177, vec![regs16], __th_34);
-    xav_gen_cross(178, vec![regs16], __th_35)
+    ], vec![cons(0, 1), cons(0, 7), cons(7, 8), cons(8, 12), cons(12, 15), cons(15, 0)], __th_24);
+    let __th_26 = xav_gen_cross(155, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 14, 27, 177, 255]], __th_25);
+    let __th_27 = xav_gen_cross(157, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 4, 8, 12, 16, 255]], __th_26);
+    let __th_28 = xav_gen_cross(161, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 7, 8, 15]], __th_27);
+    let __th_29 = xav_gen_cross(162, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 7, 8, 15]], __th_28);
+    let __th_30 = xav_gen_cross(163, vec![regs16, regs16], __th_29);
+    let __th_31 = xav_gen_rr_ops(vec![164, 165, 166, 167, 168, 169, 170, 173], vec![cons(0, 1), cons(0, 7), cons(7, 8), cons(8, 12), cons(12, 15), cons(15, 0)], __th_30);
+    let __th_32 = xav_gen_sse_mem(171, vec![0, 7, 8, 12, 15], vec![0, 4, 5, 12, 13], vec![0, 16, -16, 256], __th_31);
+    let __th_33 = xav_gen_cross(172, vec![vec![0, 8, 15], vec![0, 7, 12], vec![0, 8, 15]], __th_32);
+    let __th_34 = xav_gen_cross(174, vec![vec![0, 8, 15], vec![0, 7, 12], vec![0, 8, 15]], __th_33);
+    let __th_35 = xav_gen_cross(175, vec![vec![0, 8, 15], vec![0, 7, 12], vec![0, 8, 15]], __th_34);
+    let __th_36 = xav_gen_cross(176, vec![vec![0, 8, 15], vec![0, 7, 12], vec![0, 8, 15]], __th_35);
+    let __th_37 = xav_gen_cross(177, vec![regs16], __th_36);
+    xav_gen_cross(178, vec![regs16], __th_37)
 }
 
 /// Build exhaustive executable IR covering all 172 executable opcodes in 0..179 (excluding data pseudos 46..50 and

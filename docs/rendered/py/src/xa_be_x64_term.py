@@ -3041,7 +3041,11 @@ def xa_be_x64_try_vload_widen(ins0, ins1, ctx, st):
             fr = al_at(ctx, 4)
             opc = (134 if al_equal(nth(0, xa_be_x64_vec_info(xa_air_v_dst_type(head(d1s)))), "f64") else 171)
             dx = xa_be_x64_op_xmm_id(xa_be_x64_vreg_loc(xa_air_v_dst_name(head(d1s)), loc_map, vmap, fr))
-            ad = (None if (dx < 0) else xa_be_x64_v_addr(nth(0, rem0), nth(1, rem0), loc_map, vmap, fr, st))
+            ad = (
+                None
+                if (dx < 0)
+                else xa_be_x64_v_addr(nth(0, rem0), nth(1, rem0), tail(tail(rem0)), loc_map, vmap, fr, st)
+            )
             if (ad is None):
                 return None
             else:
@@ -3529,12 +3533,12 @@ def xa_be_x64_chk_one_inst(ins, idx, errs):
         if (not numberp(op)):
             return cons(("non-integer opcode at #" + str(idx)), errs)
         elif ((op < 0) or
-            (op > 209) or
+            (op > 211) or
             al_num_eq(op, 146) or
             al_num_eq(op, 147) or
             al_num_eq(op, 149) or
             al_num_eq(op, 182)):
-            return cons(("opcode out of range 0..209 at #" + str(idx)), errs)
+            return cons(("opcode out of range 0..211 at #" + str(idx)), errs)
         elif al_num_eq(op, 191):
             if ((tail(ins) is None) or
                 ((tail(tail(ins)) is None) and
@@ -3880,6 +3884,26 @@ def xa_be_x64_chk_one_inst_ext(ins, op, idx, errs):
             return cons(("illegal rsp SIB index at #" + str(idx)), errs)
         else:
             return errs
+    elif (al_num_eq(op, 210) or al_num_eq(op, 211)):
+        if (not (al_num_eq(xa_list_len(ins), 7) and
+            al_truthy(xa_be_x64_chk_reg_p(nth(1, ins))) and
+            al_truthy(xa_be_x64_chk_reg_p(nth(2, ins))) and
+            al_truthy(xa_be_x64_chk_reg_p(nth(3, ins))) and
+            numberp(nth(4, ins)) and
+            al_truthy(xa_be_x64_i32_fits(nth(4, ins))) and
+            numberp(nth(5, ins)) and
+            (not f64p(nth(5, ins))) and
+            (nth(5, ins) >= 0) and
+            (nth(5, ins) <= 3) and
+            numberp(nth(6, ins)) and
+            (not f64p(nth(6, ins))) and
+            (nth(6, ins) >= 0) and
+            (nth(6, ins) <= 3))):
+            return cons(("invalid SIB vector move operand at #" + str(idx)), errs)
+        elif al_num_eq(nth((2 if al_num_eq(op, 211) else 3), ins), 4):
+            return cons(("illegal rsp SIB index at #" + str(idx)), errs)
+        else:
+            return errs
     elif al_num_eq(op, 190):
         if (not (al_num_eq(xa_list_len(ins), 6) and
             al_truthy(xa_be_x64_chk_reg_p(nth(1, ins))) and
@@ -3945,10 +3969,10 @@ def xa_be_x64_chk_neg_rbp_p(ins):
             return (al_equal(nth(1, ins), 5) and (numberp(nth(2, ins)) and al_bool((nth(2, ins) < 0))))
         elif al_equal(__xar_case_k, 148):
             return (al_equal(nth(2, ins), 5) and (numberp(nth(5, ins)) and al_bool((nth(5, ins) < 0))))
-        elif al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 196) or al_equal(__xar_case_k, 197) or al_equal(__xar_case_k, 120):
+        elif al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 196) or al_equal(__xar_case_k, 197) or al_equal(__xar_case_k, 210) or al_equal(__xar_case_k, 120):
             t4 = tail(tail(tail(tail(ins))))
             return (al_equal(nth(2, ins), 5) and (pairp(t4) and (numberp(head(t4)) and al_bool((head(t4) < 0)))))
-        elif al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 188) or al_equal(__xar_case_k, 190):
+        elif al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 188) or al_equal(__xar_case_k, 190) or al_equal(__xar_case_k, 211):
             t4 = tail(tail(tail(tail(ins))))
             return (al_equal(nth(1, ins), 5) and (pairp(t4) and (numberp(head(t4)) and al_bool((head(t4) < 0)))))
         else:

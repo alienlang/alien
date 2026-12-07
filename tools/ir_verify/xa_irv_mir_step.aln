@@ -77,7 +77,7 @@
           ((and (fx> (map-len fpm0) 0) (has fpm0 39)) (del fpm0 39))
           (t fpm0))))))
 
-;; True when a register of an SSE SIB load (196 / 197; base `b`, index `i`) carries a frame, thread-context or local
+;; True when a register of an XMM SIB load (196 / 197 / 210; base `b`, index `i`) carries a frame, thread-context or local
 ;; code label mark: the load, at an offset no pass can bound, could move a protected word into an XMM register, which
 ;; no mark follows (op 95's XMM escape checks, for an unknown offset).
 (def xav-amir-xidx-taint-p ((fpm xai-fp-map) (rsp i64) (framed bool) (b i64) (i i64)) -> bool
@@ -152,7 +152,7 @@
                   (or (xav-amir-llbl-reg-p fpm base)
                       (xav-tc-handler-load-p (xav-fpm-tc-prov fpm base) disp width)))
              (values nil st (cat fn-name "@" (str idx) ": local code label escapes into an XMM register")))
-            ((and (or (fx= op 196) (fx= op 197)) (xav-amir-xidx-taint-p fpm rsp framed (xav-i2 ins) (xav-i3 ins)))
+            ((and (or (fx= op 196) (fx= op 197) (fx= op 210)) (xav-amir-xidx-taint-p fpm rsp framed (xav-i2 ins) (xav-i3 ins)))
              (values nil st (cat fn-name "@" (str idx) ": frame, thread-context or code-label word escapes into an XMM register")))
             ((and is-sib-wr (not (null be)))
              (values nil st (cat fn-name "@" (str idx) ": forbidden SIB store via " (xav-reg-name base))))
@@ -1397,7 +1397,7 @@
              (xav-amir-jtbl-bounds-err ins st tlbl (get jspan-map tlbl) fn-name idx)
              (cat fn-name "@" (str idx) ": jump-table load " tlbl " missing jump-table metadata")))
          "")))
-    ((and (or (fx= op 187) (fx= op 196) (fx= op 197)) (not (null lrip))
+    ((and (or (fx= op 187) (fx= op 196) (fx= op 197) (fx= op 210)) (not (null lrip))
           (or (xav-amir-jtbl-lrip-p lrip (xav-i2 ins)) (xav-amir-jtbl-lrip-p lrip (xav-i3 ins))))
      (cat fn-name "@" (str idx) ": unscaled SIB load from a jump table"))
     ((and (or (fx= op 7) (fx= op 8) (fx= op 9)) (equal (xav-i1 ins) "rt_tail_guard")
@@ -1957,7 +1957,7 @@
 
 ;; Analysis 0 (shape) fused with the label pre-passes in ONE traversal of the instruction stream `insts` of function
 ;; `fname` (each pass over the parsed dump is memory-bound, so one walk replaces four): every IR instruction must be a
-;; proper list headed by a fixnum opcode in 0..209, checked before any later pass reads an operand, so a malformed dump
+;; proper list headed by a fixnum opcode in 0..211, checked before any later pass reads an operand, so a malformed dump
 ;; (empty instruction, non-numeric or BigInt opcode, vector, dotted stream) is rejected with a diagnostic instead of
 ;; crashing. Each label `(0 lbl)` joins the dump's code labels `code-lbls`, the label owners `owners` (a string or
 ;; numeric label some function already defines, in its stream or as a metadata jump table, is `dup-err`, the first
@@ -1972,8 +1972,8 @@
      (let* ((ins (car insts))
             (alen (if (pairp ins) (xav-list-len ins) -1)))
        (cond
-         ((not (and (fx> alen 0) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 209)))
-          (values (cat fname "@" (str idx) ": malformed IR instruction (expected a proper list headed by an opcode 0..209): "
+         ((not (and (fx> alen 0) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 211)))
+          (values (cat fname "@" (str idx) ": malformed IR instruction (expected a proper list headed by an opcode 0..211): "
                        (str ins))
                   code-lbls owners dup-err ll))
          ((or (not (eq (car ins) 0)) (fx< alen 2))

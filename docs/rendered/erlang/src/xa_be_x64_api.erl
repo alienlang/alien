@@ -121,11 +121,11 @@ xa_be_x64_sh_slot_touch(Ins, Off, Groot) ->
             true -> use;
             false -> nil
         end;
-        AlCase_4 when AlCase_4 =:= 148; AlCase_4 =:= 40; AlCase_4 =:= 42; AlCase_4 =:= 44; AlCase_4 =:= 187; AlCase_4 =:= 196; AlCase_4 =:= 197; AlCase_4 =:= 120 -> case ((al_nth(2, Ins) =:= 5) orelse (al_nth(3, Ins) =:= 5)) of
+        AlCase_4 when AlCase_4 =:= 148; AlCase_4 =:= 40; AlCase_4 =:= 42; AlCase_4 =:= 44; AlCase_4 =:= 187; AlCase_4 =:= 196; AlCase_4 =:= 197; AlCase_4 =:= 210; AlCase_4 =:= 120 -> case ((al_nth(2, Ins) =:= 5) orelse (al_nth(3, Ins) =:= 5)) of
             true -> use;
             false -> nil
         end;
-        AlCase_5 when AlCase_5 =:= 41; AlCase_5 =:= 43; AlCase_5 =:= 45; AlCase_5 =:= 188; AlCase_5 =:= 190 -> case ((al_nth(1, Ins) =:= 5) orelse (al_nth(2, Ins) =:= 5)) of
+        AlCase_5 when AlCase_5 =:= 41; AlCase_5 =:= 43; AlCase_5 =:= 45; AlCase_5 =:= 188; AlCase_5 =:= 190; AlCase_5 =:= 211 -> case ((al_nth(1, Ins) =:= 5) orelse (al_nth(2, Ins) =:= 5)) of
             true -> use;
             false -> nil
         end;
@@ -4030,9 +4030,10 @@ xa_be_x64_ra_remat(AirFn0, FastRaP, CheckP, Target, NogcFns) ->
     xa_be_x64_ra_remat_ipra(AirFn0, FastRaP, CheckP, Target, NogcFns, nil).
 
 %% xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask). The
-%% function's product tags are legalized for GC-root rule R1 first (xa-air-l-r1w-fn).
+%% function's product tags are legalized for GC-root rule R1 first (xa-air-l-r1w-fn), then its vector offsets fold into
+%% SIB displacements (xa-be-x64-vsib-fold-fn).
 xa_be_x64_ra_remat_ipra(AirFn00, FastRaP, CheckP, Target, NogcFns, IpraM) ->
-    AirFn0 = xa_air_l_r1w_fn(AirFn00),
+    AirFn0 = xa_be_x64_vsib_fold_fn(xa_air_l_r1w_fn(AirFn00)),
     AirFn = case al_truthy(FastRaP) of
         true -> AirFn0;
         false -> xa_air_ra_remat_presplit(AirFn0, Target)

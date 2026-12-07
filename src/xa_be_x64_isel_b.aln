@@ -669,7 +669,8 @@
       (list ety lanes eb (fx* lanes eb)))
     (list "f64" 2 8 16)))
 
-;; Lower 128-bit (or sub-128-bit 4B/8B) vector memory loads into an XMM register or SIMD spill slot.
+;; Lower 128-bit (or sub-128-bit 4B/8B) vector memory loads into an XMM register or SIMD spill slot (a folded
+;; displacement, xa-be-x64-vsib-fold-fn, rides on the final load).
 (def xa-be-x64-emit-v-load (d0-xloc d0-ty rem loc-map vmap fr data-map st)
   (let* ((vi (xa-be-x64-vec-info d0-ty))
          (tb (nth 3 vi))
@@ -678,35 +679,37 @@
          (areg (xa-be-x64-pick-gpr-temp nil))
          (tmp0 (xa-be-x64-fr-tmp0 fr))
          (tmp1 (xa-be-x64-fr-tmp1 fr))
+         (d (xa-be-x64-v-ext-disp (cdr (cdr rem))))
          (s0 (if (fx< dx 0) (xa-be-x64-emit (list 98 5 tmp0 tx) st) st))
          (s1 (->> s0
                (xa-be-x64-emit (list 3 5 tmp1 areg))
                (xa-be-x64-emit-addr-add areg (nth 0 rem) (nth 1 rem) loc-map vmap fr data-map)
                (xa-be-x64-emit (cond
-                                 ((fx<= tb 4) (list 114 tx areg 0))
-                                 ((fx<= tb 8) (list 95 tx areg 0))
-                                 (t (list 97 tx areg 0))))
+                                 ((fx<= tb 4) (list 114 tx areg d))
+                                 ((fx<= tb 8) (list 95 tx areg d))
+                                 (t (list 97 tx areg d))))
                (xa-be-x64-emit (list 2 areg 5 tmp1))
                (xa-be-x64-store-xmm d0-xloc tx fr))))
     (if (fx< dx 0) (xa-be-x64-emit (list 97 tx 5 tmp0) s1) s1)))
 
-;; Lower 128-bit (or sub-128-bit 4B/8B) vector memory stores from an XMM operand.
+;; Lower 128-bit (or sub-128-bit 4B/8B) vector memory stores from an XMM operand (with any folded displacement).
 (def xa-be-x64-emit-v-store (vty rem loc-map vmap fr data-map st)
   (let* ((vi (xa-be-x64-vec-info vty))
          (tb (nth 3 vi))
          (tx (xa-be-x64-pick-xmm-temp nil))
          (areg (xa-be-x64-pick-gpr-temp nil))
          (tmp0 (xa-be-x64-fr-tmp0 fr))
-         (tmp1 (xa-be-x64-fr-tmp1 fr)))
+         (tmp1 (xa-be-x64-fr-tmp1 fr))
+         (d (xa-be-x64-v-ext-disp (cdr (cdr (cdr rem))))))
     (->> st
       (xa-be-x64-emit (list 98 5 tmp0 tx))
       (xa-be-x64-emit (list 3 5 tmp1 areg))
       (xa-be-x64-emit-addr-add areg (nth 0 rem) (nth 1 rem) loc-map vmap fr data-map)
       (xa-be-x64-load-op-xmm (nth 2 rem) tx loc-map vmap fr data-map)
       (xa-be-x64-emit (cond
-                        ((fx<= tb 4) (list 115 areg 0 tx))
-                        ((fx<= tb 8) (list 96 areg 0 tx))
-                        (t (list 98 areg 0 tx))))
+                        ((fx<= tb 4) (list 115 areg d tx))
+                        ((fx<= tb 8) (list 96 areg d tx))
+                        (t (list 98 areg d tx))))
       (xa-be-x64-emit (list 2 areg 5 tmp1))
       (xa-be-x64-emit (list 97 tx 5 tmp0)))))
 
@@ -1507,21 +1510,6 @@
 (def xa-be-x64-v-bytes (vty)
   (if (and (pairp vty) (eq (car vty) 'vec)) (nth 3 (xa-be-x64-vec-info vty)) 0))
 
-;; Resolve a register-resident SIMD address `base + off` (base in a GPR) to `(list base-reg disp st)`: an i32
-;; immediate offset folds into the displacement, a GPR offset is summed into scratch r11 with one lea. Returns nil
-;; when the base or offset is not register-resident, leaving the memory-staged lowering to handle it.
-(def xa-be-x64-v-addr (op-base op-off loc-map vmap fr st)
-  (let ((bg (xa-be-x64-sel-op-gpr op-base loc-map vmap fr)))
-    (cond
-      ((fx< bg 0) nil)
-      ((and (eq (xa-air-v-op-tag op-off) 'imm-i) (xa-be-x64-i32-fits (xa-air-v-op-arg1 op-off)))
-       (list bg (xa-air-v-op-arg1 op-off) st))
-      (t
-       (let ((og (xa-be-x64-sel-op-gpr op-off loc-map vmap fr)))
-         (if (or (fx< og 0) (fx= og 4))
-           nil
-           (list 11 0 (xa-be-x64-emit (list 148 11 bg og 0 0) st))))))))
-
 ;; Opcode of a register-resident vector binop: 3-operand VEX for 32-byte vectors (AVX/AVX2) and 2-address SSE2/SSE
 ;; for 16-byte vectors; nil for a lane type without a native form (the lane-emulation lowering handles it).
 (def xa-be-x64-v-binop-opc (opstr ety tb)
@@ -1662,18 +1650,22 @@
               (fl (xa-be-x64-v-float-p (nth 0 vi)))
               (tb (nth 3 vi))
               (dx (xa-be-x64-op-xmm-id d0-xloc))
-              (opc (cond ((fx= tb 32) (if fl 106 127)) ((fx= tb 16) (if fl 97 81)) (t nil)))
-              (ad (if (or (null opc) (fx< dx 0)) nil (xa-be-x64-v-addr (nth 0 rem) (nth 1 rem) loc-map vmap fr st))))
-         (if (null ad) nil (xa-be-x64-emit (list opc dx (nth 0 ad) (nth 1 ad)) (nth 2 ad)))))
+              (opc (cond ((fx= tb 32) (if fl 106 127)) ((fx= tb 16) (if fl 97 81)) (t nil))))
+         (if (or (null opc) (fx< dx 0))
+           nil
+           (let ((ad (xa-be-x64-v-mem-addr (nth 0 rem) (nth 1 rem) (cdr (cdr rem)) loc-map vmap fr st)))
+             (xa-be-x64-v-mem-emit ad opc dx (xa-be-x64-v-kind tb fl) nil)))))
       ((equal opstr "v.store")
        (let* ((vty (if has-ty (xa-air-v-op-arg1 (car args)) (xa-air-v-op-type (nth 2 rem) valtbl)))
               (vi (xa-be-x64-vec-info vty))
               (fl (xa-be-x64-v-float-p (nth 0 vi)))
               (tb (xa-be-x64-v-bytes vty))
               (sx (xa-be-x64-v-op-xid (nth 2 rem) loc-map vmap fr))
-              (opc (cond ((fx= tb 32) (if fl 107 128)) ((fx= tb 16) (if fl 98 151)) (t nil)))
-              (ad (if (or (null opc) (fx< sx 0)) nil (xa-be-x64-v-addr (nth 0 rem) (nth 1 rem) loc-map vmap fr st))))
-         (if (null ad) nil (xa-be-x64-emit (list opc (nth 0 ad) (nth 1 ad) sx) (nth 2 ad)))))
+              (opc (cond ((fx= tb 32) (if fl 107 128)) ((fx= tb 16) (if fl 98 151)) (t nil))))
+         (if (or (null opc) (fx< sx 0))
+           nil
+           (let ((ad (xa-be-x64-v-mem-addr (nth 0 rem) (nth 1 rem) (cdr (cdr (cdr rem))) loc-map vmap fr st)))
+             (xa-be-x64-v-mem-emit ad opc sx (xa-be-x64-v-kind tb fl) t)))))
       ((or (equal opstr "v.add") (equal opstr "v.sub") (equal opstr "v.mul") (equal opstr "v.min")
            (equal opstr "v.max") (equal opstr "v.cmpeq") (equal opstr "v.cmpgt") (equal opstr "v.or")
            (equal opstr "v.and") (equal opstr "v.xor") (equal opstr "v.div"))

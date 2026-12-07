@@ -2990,6 +2990,15 @@ pub fn xa_lean_inst_checks(ins: Val, va: Val, tbl: Val, acc: Val) -> Val {
         196 | 197 => {
             xa_lean_push_sib(op, nth(1, ins), nth(2, ins), nth(3, ins), nth(5, ins), nth(4, ins), acc)
         }
+        210 | 211 => {
+            if (!(numberp(nth(6, ins)) && (!(f64p(nth(6, ins)))) && (nth(6, ins) >= 0) && (nth(6, ins) <= 3))) {
+                xa_lean_push_invalid(op, acc)
+            } else if (op == 210) {
+                xa_lean_push_sib(210, nth(1, ins), nth(2, ins), nth(3, ins), nth(5, ins), nth(4, ins), acc)
+            } else {
+                xa_lean_push_sib(211, nth(3, ins), nth(1, ins), nth(2, ins), nth(5, ins), nth(4, ins), acc)
+            }
+        }
         190 => {
             if al_truthy(&(xa_be_x64_rmw_alu_p(nth(5, ins)))) {
                 xa_lean_push_sib(190, nth(3, ins), nth(1, ins), nth(2, ins), 0, nth(4, ins), acc)
@@ -3063,7 +3072,9 @@ pub fn xa_lean_collect_rt_vex_loop(insts: Val, pos: Val, vbase: Val, tbl: Val, a
             (op == 188) ||
             (op == 190) ||
             (op == 196) ||
-            (op == 197)) {
+            (op == 197) ||
+            (op == 210) ||
+            (op == 211)) {
             let va = al_wrap((vbase + pos));
             let nacc = xa_lean_inst_checks(ins, va, tbl, acc);
             xa_lean_collect_rt_vex_loop(tail(insts), al_wrap((pos + sz)), vbase, tbl, nacc)

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 82 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 94 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2164,6 +2164,103 @@ function xaBeX64EmitVSqrtMem(d0Xloc, srcOp, locMap, vmap, fr, dataMap, st) {
 }
 
 /**
+ * Address `base + off + disp` of a register-resident v.load / v.store (`ext`: nil or the `((imm-i disp))` tail
+ * xa-be-x64-vsib-fold-fn appends) as `(list base idx disp sc st)`: an immediate offset folds into disp (idx -1, a
+ * base+disp access), a GPR offset is the SIB index (an rsp index trades places with the base), and one spilled base
+ * or offset loads into scratch r11 first. nil when neither form applies (the memory-staged lowering takes over).
+ */
+function xaBeX64VMemAddr(opBase, opOff, ext, locMap, vmap, fr, st) {
+  const d0 = xaBeX64VExtDisp(ext);
+  const bVar = al_eq(xaAirVOpTag(opBase), sym("var"));
+  const bg = xaBeX64SelOpGpr(opBase, locMap, vmap, fr);
+  const og = xaBeX64SelOpGpr(opOff, locMap, vmap, fr);
+  const oimm = (al_eq(xaAirVOpTag(opOff), sym("imm-i")) ? (d0 + xaAirVOpArg1(opOff)) : null);
+  if ((!(oimm === null))) {
+    if ((!al_truthy(xaBeX64I32Fits(oimm)))) {
+      return null;
+    } else if ((bg >= 0n)) {
+      return [bg, -1n, oimm, 0n, st];
+    } else if (al_truthy(bVar)) {
+      return [11n, -1n, oimm, 0n, xaBeX64LoadOpGpr(opBase, 11n, locMap, vmap, fr, null, null, st)];
+    } else {
+      return null;
+    }
+  } else if ((!(al_eq(xaAirVOpTag(opOff), sym("var")) && al_truthy(xaBeX64I32Fits(d0))))) {
+    return null;
+  } else if (((bg >= 0n) && (og >= 0n))) {
+    if ((!(og === 4n))) {
+      return [bg, og, d0, 0n, st];
+    } else if ((!(bg === 4n))) {
+      return [og, bg, d0, 0n, st];
+    } else {
+      return null;
+    }
+  } else if (((og >= 0n) && al_truthy(bVar))) {
+    const st1 = xaBeX64LoadOpGpr(opBase, 11n, locMap, vmap, fr, null, null, st);
+    if ((og === 4n)) {
+      return [og, 11n, d0, 0n, st1];
+    } else {
+      return [11n, og, d0, 0n, st1];
+    }
+  } else if ((bg >= 0n)) {
+    return [bg, 11n, d0, 0n, xaBeX64LoadOpGpr(opOff, 11n, locMap, vmap, fr, null, null, st)];
+  } else {
+    return null;
+  }
+}
+
+/**
+ * SIB vector move kind (xa-enc-vsib-raw) of a `tb`-byte vector with float lanes `fl`: 0 movupd, 1 movdqu, 2 vmovupd,
+ * 3 vmovdqu.
+ */
+function xaBeX64VKind(tb, fl) {
+  return al_wrap((((tb === 32n) ? 2n : 0n) + (al_truthy(fl) ? 0n : 1n)));
+}
+
+/** Displacement of a folded vector address tail (nil or `((imm-i disp))`, see xa-be-x64-vsib-fold-fn), else 0. */
+function xaBeX64VExtDisp(ext) {
+  if (pairp(ext)) {
+    return xaAirVOpArg1(head(ext));
+  } else {
+    return 0n;
+  }
+}
+
+/**
+ * Emit a vector move of XMM/YMM register `x` for address `ad` (xa-be-x64-v-mem-addr): the base+disp opcode `opc`, or
+ * the SIB form of kind `k` (210 load, or 211 store when `st-p`; xa-enc-vsib-raw). nil when there is no address.
+ */
+function xaBeX64VMemEmit(ad, opc, x, k, stP) {
+  if ((ad === null)) {
+    return null;
+  } else if ((nth(1n, ad) < 0n)) {
+    return xaBeX64Emit(
+      (al_truthy(stP) ? [opc, nth(0n, ad), nth(2n, ad), x] : [opc, x, nth(0n, ad), nth(2n, ad)]),
+      nth(4n, ad)
+    );
+  } else if (al_truthy(stP)) {
+    return xaBeX64Emit([211n, nth(0n, ad), nth(1n, ad), x, nth(2n, ad), nth(3n, ad), k], nth(4n, ad));
+  } else {
+    return xaBeX64Emit([210n, x, nth(0n, ad), nth(1n, ad), nth(2n, ad), nth(3n, ad), k], nth(4n, ad));
+  }
+}
+
+/**
+ * Resolve a register-resident SIMD address (xa-be-x64-v-mem-addr) to `(list base-reg disp st)` for an op with only a
+ * base+disp memory form (the widening loads): a SIB address is first summed into scratch r11 with one lea.
+ */
+function xaBeX64VAddr(opBase, opOff, ext, locMap, vmap, fr, st) {
+  const ad = xaBeX64VMemAddr(opBase, opOff, ext, locMap, vmap, fr, st);
+  if ((ad === null)) {
+    return null;
+  } else if ((nth(1n, ad) < 0n)) {
+    return [nth(0n, ad), nth(2n, ad), nth(4n, ad)];
+  } else {
+    return [11n, 0n, xaBeX64Emit([148n, 11n, nth(0n, ad), nth(1n, ad), nth(3n, ad), nth(2n, ad)], nth(4n, ad))];
+  }
+}
+
+/**
  * Baseline SSE2 4-wide `i32` multiply (pmuludq + pshufd + punpckldq, zero SSE4.1): dx = ax * bx (mod 2^32).
  * Uses `dx` as the second working register when `dx` aliases neither input, so only `xmm15` (free scratch) is needed.
  */
@@ -2353,5 +2450,174 @@ function xaBeX64SimdFltLaneBinop(opc, ety, dA, dB, tx, t2, st) {
   const __th_3 = xaBeX64Emit([(al_truthy(f32P) ? 114n : 95n), t2, 5n, dB], __th_2);
   const __th_4 = xaBeX64Emit([opc, tx, t2], __th_3);
   return xaBeX64Emit([(al_truthy(f32P) ? 115n : 96n), 5n, dA, tx], __th_4);
+}
+
+/**
+ * Fold every `o = l.add x (i c)` (either operand order) or `o = l.sub x (i c)`, with o and x i64, into the v.load /
+ * v.store ops that take o as their byte offset when those are all of o's uses and sit in o's block: each then reads
+ * `[base + x + c]` (operands `base x (i c)`, a store's value before the tail; xa-be-x64-v-mem-addr) and o's add is
+ * gone. x is a raw word, never a GC root, and its live range only grows over o's, which disappears, so register
+ * pressure never rises. Runs right before MIR construction; the rebuilt value table keeps later def positions exact.
+ */
+function xaBeX64VsibFoldFn(fn) {
+  const blocks = xaAirFnBlocks(fn);
+  const nb = xaAirVNblks(blocks);
+  const nbs = (
+    (nb === 0n)
+      ? null
+      : xaBeX64VsfBlks(blocks, 0n, nb, xaAirFnValtbl(fn), xaBeX64CountFnUses(blocks, nb, null, 0n), null, null)
+  );
+  if ((nbs === null)) {
+    return fn;
+  } else {
+    return xaAirOptRebuildFnBi(fn, nbs, xaAirFnBlkidx(fn));
+  }
+}
+
+/** Blocks `blocks[b..)` with their vector addresses folded onto `acc`; nil when no block changed. */
+function xaBeX64VsfBlks(blocks, b, nb, valtbl, ucm, acc, chg) {
+  if ((b >= nb)) {
+    if (al_truthy(chg)) {
+      return xaAirListToVec(reverse(acc));
+    } else {
+      return null;
+    }
+  } else {
+    const blk = xaAirVBlkAt(blocks, b);
+    const insts = xaAirBlkInsts(blk);
+    const n = xaAirVNinsts(insts);
+    const fm = xaBeX64VsfPick(insts, 0n, n, valtbl, ucm, new Map(), new Map());
+    const ni = ((al_len(fm) === 0n) ? null : xaAirListToVec(xaBeX64VsfInsts(insts, 0n, n, fm, null)));
+    return xaBeX64VsfBlks(blocks, al_wrap((b + 1n)), nb, valtbl, ucm, cons(
+      (
+        (ni === null)
+          ? blk
+          : xaAirMkBlk(
+            xaAirBlkId(blk),
+            xaAirBlkName(blk),
+            xaAirBlkParams(blk),
+            ni,
+            xaAirBlkTerm(blk),
+            xaAirBlkAttrs(blk)
+          )
+      ),
+      acc
+    ), (al_truthy(chg) ? chg : al_bool((!(ni === null)))));
+  }
+}
+
+/**
+ * Fold candidate of `ins` as `(o x . c)`: `o = l.add x (i c)` (either order) or `o = l.sub x (i c)` (c negated)
+ * with o and x i64 and c within i32; nil for anything else.
+ */
+function xaBeX64VsfCand(ins, valtbl) {
+  const op = al_str(xaAirInstOp(ins));
+  const dsts = xaAirInstDsts(ins);
+  const a = xaAirInstArgs(ins);
+  if ((!((al_equal(op, "l.add") || al_equal(op, "l.sub")) &&
+    pairp(dsts) &&
+    (tail(dsts) === null) &&
+    al_equal(al_str(xaAirVDstType(head(dsts))), "i64") &&
+    pairp(a) &&
+    pairp(tail(a)) &&
+    (tail(tail(a)) === null)))) {
+    return null;
+  } else {
+    const swap = (al_equal(op, "l.add") && al_eq(xaAirVOpTag(head(a)), sym("imm-i")));
+    const xo = (al_truthy(swap) ? nth(1n, a) : head(a));
+    const co = (al_truthy(swap) ? head(a) : nth(1n, a));
+    const c = (al_eq(xaAirVOpTag(co), sym("imm-i")) ? xaAirVOpArg1(co) : null);
+    const d = ((!numberp(c)) ? null : (al_equal(op, "l.sub") ? (0n - c) : c));
+    if (((!(d === null)) &&
+      al_eq(xaAirVOpTag(xo), sym("var")) &&
+      al_truthy(xaBeX64I32Fits(d)) &&
+      al_equal(al_str(xaAirVValType(xaAirVOpArg1(xo), valtbl)), "i64"))) {
+      return cons(xaAirVDstName(head(dsts)), cons(xaAirVOpArg1(xo), d));
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * The offset variable of a v.load `((type T)) base off` or v.store `((type T)) base off val` with no folded
+ * displacement yet, or nil.
+ */
+function xaBeX64VsfOffVar(ins) {
+  const op = al_str(xaAirInstOp(ins));
+  const a = xaAirInstArgs(ins);
+  const rem = ((pairp(a) && al_eq(xaAirVOpTag(head(a)), sym("imm-type"))) ? tail(a) : a);
+  const k = (al_equal(op, "v.load") ? 2n : (al_equal(op, "v.store") ? 3n : 0n));
+  if (((k > 0n) && (xaListLen(rem) === k) && al_eq(xaAirVOpTag(nth(1n, rem)), sym("var")))) {
+    return xaAirVOpArg1(nth(1n, rem));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Scan insts[i..n) collecting fold candidates `cm` (o -> (x . c)) and their vector-offset use counts `km`, then keep
+ * the candidates (map o -> (x . c)) whose every use (function-wide count `ucm`) is such an offset in this block.
+ */
+function xaBeX64VsfPick(insts, i, n, valtbl, ucm, cm, km) {
+  if ((i >= n)) {
+    return xaBeX64VsfKeep(mapKeys(cm), cm, km, ucm, new Map());
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const cd = xaBeX64VsfCand(ins, valtbl);
+    const ov = xaBeX64VsfOffVar(ins);
+    return xaBeX64VsfPick(insts, al_wrap((i + 1n)), n, valtbl, ucm, ((cd === null) ? cm : mapPut(cm, head(cd), tail(cd))), (
+      ((!(ov === null)) && cm.has(ov))
+        ? mapPut(km, ov, al_wrap((1n + (km.has(ov) ? (km.get(ov) ?? null) : 0n))))
+        : km
+    ));
+  }
+}
+
+/** The candidates of `ks` whose vector-offset use count in `km` equals their whole use count in `ucm`. */
+function xaBeX64VsfKeep(ks, cm, km, ucm, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else if ((km.has(head(ks)) && al_equal((km.get(head(ks)) ?? null), xaBeX64UseCnt(ucm, head(ks))))) {
+    return xaBeX64VsfKeep(tail(ks), cm, km, ucm, mapPut(acc, head(ks), (cm.get(head(ks)) ?? null)));
+  } else {
+    return xaBeX64VsfKeep(tail(ks), cm, km, ucm, acc);
+  }
+}
+
+/**
+ * insts[i..n) as a list with the folded offsets `fm` applied: their defs dropped, each vector use rewritten to
+ * `base x ... (i c)`.
+ */
+function xaBeX64VsfInsts(insts, i, n, fm, acc) {
+  if ((i >= n)) {
+    return reverse(acc);
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const ds = xaAirInstDsts(ins);
+    const ov = xaBeX64VsfOffVar(ins);
+    if ((pairp(ds) && (tail(ds) === null) && fm.has(xaAirVDstName(head(ds))))) {
+      return xaBeX64VsfInsts(insts, al_wrap((i + 1n)), n, fm, acc);
+    } else if (((!(ov === null)) && fm.has(ov))) {
+      const xc = (fm.get(ov) ?? null);
+      const a = xaAirInstArgs(ins);
+      const tyP = al_eq(xaAirVOpTag(head(a)), sym("imm-type"));
+      const rem = (al_truthy(tyP) ? tail(a) : a);
+      const nrem = cons(head(rem), cons([sym("var"), head(xc)], append(tail(tail(rem)), [[sym("imm-i"), tail(xc)]])));
+      return xaBeX64VsfInsts(insts, al_wrap((i + 1n)), n, fm, cons(
+        xaAirMkInst(
+          ds,
+          xaAirInstOp(ins),
+          (al_truthy(tyP) ? cons(head(a), nrem) : nrem),
+          xaAirInstFacts(ins),
+          xaAirInstSrc(ins),
+          xaAirInstAttrs(ins)
+        ),
+        acc
+      ));
+    } else {
+      return xaBeX64VsfInsts(insts, al_wrap((i + 1n)), n, fm, cons(ins, acc));
+    }
+  }
 }
 
