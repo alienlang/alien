@@ -59,7 +59,8 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
 - **Highlights:**
   - AlienQL-only embedded & distributed engine; **1.6x-1.7x** PostgreSQL 17.2 TPCB throughput (**14,323 TPS** with `fsync`).
   - **2.5x-17x** faster embedded lookups & scans than RocksDB/SQLite3/LMDB (**7.7x** DuckDB on 1M agg, **48x-66x** `sql.js` in Wasm).
-  - **89.8 KiB** gzip lite Wasm and **316** public proofs (**306** Lean 4.36.0).
+  - **1.40x** faster 10M bulk ingest than LMDB with no WAL on either side (**2,119** vs `2,964 ms`), **3.72x** faster WAL-logged than RocksDB.
+  - **89.75 KiB** gzip lite Wasm and **366** public proofs (**356** Lean 4.36.0).
 
 <p>
   <a href="#3-web-alienweb">
@@ -303,26 +304,30 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 
 ## 2. Database (AlienDB)
 
-**AlienDB (`lib/db/`, 70 modules, 45,710 LOC)** scales from a zero-runtime embedded library (**89.8 KiB** gzip lite `wasm32`, or **191.0 KiB** gzip arm64 C-ABI) to multi-process `ALNR` TCP/mTLS clusters with 2PC, quorum replication, rolling membership, and HA Raft.
+**AlienDB (`lib/db/`, 73 modules, 46,997 LOC)** scales from a zero-runtime embedded library (**89.75 KiB** gzip lite `wasm32`, or **191.0 KiB** gzip arm64 C-ABI) to multi-process `ALNR` TCP/mTLS clusters with 2PC, quorum replication, rolling membership, and HA Raft.
 It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW, BM25, and `JSONB`/GIN storage (SQL is render-only for export).
 
 - **Embedded & distributed speed ([full tables](docs/ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)):**
   - **8.3x-17.2x** faster 500k PK lookups (**17.48 ms**) and **7.7x** faster 1M columnar agg than DuckDB (**1.03 ms**).
-  - **3.5x** faster 10M WAL load than RocksDB (**3,119** vs `10,908 ms`), **1.26x** faster 1M puts, and **1.11x-1.27x** faster durable WAL commits than LevelDB.
+  - **3.72x** faster 10M WAL-logged load than RocksDB (**2,897** vs `10,770 ms`) and **1.40x** faster 10M no-WAL bulk ingest than LMDB (**2,119** vs `2,964 ms`, both sides durable only at their `fdatasync` checkpoint).
+  - **1.26x** faster 1M puts than RocksDB and **1.11x-1.27x** faster durable WAL commits than LevelDB.
   - **2.23x-2.34x** faster JSONB `@>` than SQLite (**734 ns**), **55x** faster BM25 than FTS5, and **1.39x** faster vector search than `hnswlib`.
   - **1.59x-1.71x** PostgreSQL 17.2 TPCB (**14,323 TPS** with `fsync`) and **48x-66x** faster Wasm PK lookups than `sql.js` across Node and Bun.
 - **Machine-checked safety & crash resilience:**
-  - **316 public proofs** (**10** extracted + **306** sealed Lean 4.36.0 theorems, **0 `sorry`**; [`AlienDbSafety.lean`](bench/verify/db/AlienDbSafety.lean)).
-  - Covers MVCC/SI, WAL, 2PC, Cahill SSI, PITR, shard splits, group commit, quorum, optimizer, branch merges, Wasm WAL, and live HTAP deltas.
-  - Verified across **9,100** chaos-swarm trials (zero lingering processes), **4,700+** fuzz seeds, and live `kill -9` Raft/2PC/Jepsen runs.
+  - **366 public proofs** (**10** extracted + **356** sealed Lean 4.36.0 theorems, **0 `sorry`**; [`AlienDbSafety.lean`](bench/verify/db/AlienDbSafety.lean)).
+  - Covers MVCC/SI, WAL, 2PC, Cahill SSI, PITR, shard splits, group commit, quorum, optimizer, branch merges, Wasm WAL, live HTAP deltas, online vacuum, distributed joins, change streams, and encrypted backups.
+  - Verified across **12,600** chaos-swarm trials (zero lingering processes, real `strace` `EIO`/`ENOSPC`/`kill` faults), **4,700+** fuzz seeds, and live `kill -9` Raft/2PC/Jepsen runs.
 - **Engine capabilities:**
-  - Cost-based `aql_opt` optimizer (**515.6x** over a bad join order) and live Zero-ETL HTAP into AlienDW (**53.4x** faster than full rebuild for 100 mutations).
+  - Cost-based `aql_opt` optimizer (**515.6x** over a bad join order) and live Zero-ETL HTAP into AlienDW (**53.4x** faster than full rebuild for 100 mutations, **4.08 ms** end to end across 8 shards).
+  - Online vacuum (**78.7%** smaller file after deleting 80% of rows) and encrypted backups (ChaCha20-Poly1305 or AES-256-GCM-SIV, **~150 MB/s**).
   - **7.36 ns** O(1) copy-on-write `branch` forks (at **100k** rows) with time travel and 3-way merge.
   - HNSW/SQ8 vector search, BM25 full-text, `JSONB`/GIN, and live push streams (**1.53x-2.40x** PostgreSQL `LISTEN/NOTIFY`).
 - **Built for anything from mobile apps to web-scale services:**
-  - **Mobile & browser core:** **25-module** lite profile (**89.8 KiB** gzip `wasm32`, zero JS glue; **191.0 KiB** gzip arm64 C-ABI).
-  - **Opt-in extensions:** **45** modular extensions (`embed_wasm_wal`, `wasm_release`, `dw_htap_delta`, `dw_dist_htap`, `backup_enc`, `acr_dist_aql_alnr`, `ai_memory`, `jsonb_gin`, `aql_multi`).
-  - **Web-scale clusters:** Sharded `ALNR` TCP/mTLS with 2PC, Raft, rolling membership, online split/merge, and distributed AQL (**10.2x-15.2x** on 8 shards).
+  - **Mobile & browser core:** **25-module** lite profile (**89.75 KiB** gzip `wasm32`, zero JS glue; **191.0 KiB** gzip arm64 C-ABI).
+  - **Opt-in extensions:** **48** modular extensions (`embed_wasm_wal`, `wasm_release`, `pager_vacuum`, `dw_htap_delta`, `dw_dist_htap`, `backup_enc`, `acr_dist_aql_join`, `acr_dist_stream`, `ai_memory`, `jsonb_gin`, `aql_multi`).
+  - **Crash-safe browser persistence:** the Wasm WAL persists a 100-row commit **6.22x** faster than a `sql.js` export on Node (`6.2 KB` vs `278.5 KB` written).
+  - **Web-scale clusters:** Sharded `ALNR` TCP/mTLS with 2PC, Raft, rolling membership, online split/merge, distributed AQL (**10.2x-15.2x** on 8 shards), distributed joins, and live change streams (**130 µs** p50).
+  - **Cluster throughput:** **262.9k** async point ops/s and **6,330** `fsync` 2PC transfers/s on 8 shard processes.
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/db-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/db-1-light.svg"><img src="docs/assets/bench/db-1-light.svg" alt="AlienDB: 500k PK Lookup (ms)" width="390"></picture>
@@ -342,7 +347,7 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
   - **Pager 1M rows / 16 MiB (single-row load):** AlienDB **721.8 ms** (write buffer) vs RocksDB `906.5 ms`, LMDB `1,823.5 ms`, SQLite3 `2,173.5 ms`
   - **Pager 1M rows / 16 MiB (1M gets):** AlienDB **441.5 ms** (batch path) vs LMDB `825.5 ms`, SQLite3 `1,679.3 ms`, RocksDB `3,977.1 ms`
   - **Pager 1M (200k random updates):** AlienDB **131.0 ms** vs RocksDB `193.1 ms`, LMDB `579.0 ms`, SQLite3 `1,295.6 ms`
-  - **Pager 10M rows / 16 MiB (load):** AlienDB **3,119 ms** WAL-logged pool vs RocksDB `10,908 ms`; opt-in no-WAL **2,616 ms** vs LMDB `2,709 ms` (24 pooled rounds)
+  - **Pager 10M rows / 16 MiB (load):** AlienDB **2,897 ms** WAL-logged vs RocksDB `10,770 ms`; with no WAL on either side, opt-in no-WAL **2,119 ms** vs LMDB `2,964 ms` (`MDB_NOSYNC`, 9 paired rounds, all 9 won)
 - **Vector, Full-Text & JSONB**
   - **HNSW (10k x 128-d top-10):** AlienDB **23,528 QPS** vs `hnswlib` `16,866 QPS`
   - **BM25 (1-term top-10, 20k docs):** AlienDB **312,379 QPS** vs SQLite3 FTS5 `5,682 QPS`
@@ -352,7 +357,7 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
   - **`ALNR` RPC TPCB (16 clients, `fdatasync`):** AlienDB **14,323 TPS** vs PostgreSQL 17.2 `8,992` (PL/pgSQL) / `8,358` (SQL)
   - **`wasm32` 50k PK lookups (Node 24, 16 MiB nursery):** AlienDB **10.00 ms** vs `sql.js` `481.48 ms`
 
-*Identical datasets, 3- to 7-run medians. Other honest tradeoffs: LMDB leads the opt-in no-WAL 10M load in the full 7-arm run (`2,780` vs `2,798 ms`), the inline mmap modes use `620-622 MiB` VmHWM vs `170 MiB` for the pool, and with the default Wasm nursery the Node packed build trails `sql.js` (`20.4` vs `12.2 ms`) (see the User Guide).*
+*Identical datasets, 3- to 9-run medians. Other honest tradeoffs: the no-WAL mode is durable only at checkpoints (like LMDB with `MDB_NOSYNC`), the inline mmap modes use `618-621 MiB` VmHWM vs `168 MiB` for the pool, and with the default Wasm nursery the Node packed build trails `sql.js` (`12.66` vs `11.17 ms`) (see the User Guide).*
 
 </details>
 

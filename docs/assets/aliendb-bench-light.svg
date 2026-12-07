@@ -1,98 +1,107 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 1661" width="386" height="1661" role="img" aria-label="AlienDB Wave 13 Benchmark Scorecard">
-<title>AlienDB Wave 13 Benchmark Scorecard</title>
-<rect x="0.5" y="0.5" width="385" height="1660" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
-<text x="18.0" y="41.8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#1f2328" data-role="heading">AlienDB Wave 13 Scorecard</text>
-<text x="18.0" y="64.8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#57606a" data-role="note">Medians from bench/db/results_*.json</text>
-<text x="18.0" y="83.7" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#57606a" data-role="note">Wins and honest ceilings, same host per</text>
-<text x="18.0" y="102.6" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#57606a" data-role="note">table</text>
-<line x1="18.0" y1="112.6" x2="368.0" y2="112.6" stroke="#eaeef2" stroke-width="1"/>
-<rect x="12.0" y="122.6" width="362.0" height="353.9" rx="9" fill="#f0fdf4" stroke="#22c55e" stroke-width="1.6"/>
-<rect x="24.0" y="134.6" width="57.9" height="21.6" rx="5" fill="#dcfce7"/>
-<text x="52.9" y="150.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" font-weight="700" text-anchor="middle" fill="#15803d" data-role="badge">W13-1</text>
-<text x="24.0" y="182.6" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#1f2328" data-role="heading">Pager vs RocksDB &amp; LMDB</text>
-<circle cx="27.0" cy="202.3" r="2.6" fill="#22c55e"/>
-<text x="36.0" y="207.2" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#15803d" data-role="body">1M single-row puts (write buffer):</text>
-<text x="36.0" y="227.9" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#15803d" data-role="body">721.8 vs RocksDB 906.5 ms, 4/4 sweep</text>
-<circle cx="27.0" cy="246.7" r="2.6" fill="#22c55e"/>
-<text x="36.0" y="251.6" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">1M batch load: 710.9 ms buffered,</text>
-<text x="36.0" y="272.3" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">740.9 ms plain</text>
-<circle cx="27.0" cy="291.1" r="2.6" fill="#22c55e"/>
-<text x="36.0" y="296.0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">10M WAL-logged pool load: 3,118.9 vs</text>
-<text x="36.0" y="316.7" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">10,907.6 ms RocksDB (3.5x), 5/5</text>
-<circle cx="27.0" cy="335.5" r="2.6" fill="#22c55e"/>
-<text x="36.0" y="340.4" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">10M no-WAL ingest + fdatasync</text>
-<text x="36.0" y="361.1" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">checkpoint vs LMDB, 24 pooled</text>
-<text x="36.0" y="381.8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">rounds: 2,616 vs 2,709 ms load, 7/7,</text>
-<text x="36.0" y="402.5" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">622 vs 647 MiB</text>
-<text x="24.0" y="424.2" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#57606a" data-role="note">Paired 9 rounds: 2,560 vs 2,697 ms (8/9</text>
-<text x="24.0" y="442.8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#57606a" data-role="note">load wins), get 2% slower. Full 7-arm</text>
-<text x="24.0" y="461.4" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#57606a" data-role="note">run: 2,798 vs 2,780 ms load.</text>
-<rect x="12.0" y="486.4" width="362.0" height="312.5" rx="9" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.6"/>
-<rect x="24.0" y="498.4" width="57.9" height="21.6" rx="5" fill="#dbeafe"/>
-<text x="52.9" y="514.1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" font-weight="700" text-anchor="middle" fill="#1d4ed8" data-role="badge">W13-2</text>
-<text x="24.0" y="546.4" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#1f2328" data-role="heading">Wasm vs sql.js (16 MiB nursery)</text>
-<circle cx="27.0" cy="566.2" r="2.6" fill="#3b82f6"/>
-<text x="36.0" y="571.1" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#1d4ed8" data-role="body">5/5 sweep on Node 24.19.0 and Bun</text>
-<text x="36.0" y="591.8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#1d4ed8" data-role="body">1.3.11</text>
-<circle cx="27.0" cy="610.6" r="2.6" fill="#3b82f6"/>
-<text x="36.0" y="615.5" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">50k PK: 10.00 vs 481.5 ms Node,</text>
-<text x="36.0" y="636.2" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">13.78 vs 908.8 ms Bun</text>
-<circle cx="27.0" cy="655.0" r="2.6" fill="#3b82f6"/>
-<text x="36.0" y="659.9" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">Packed 10k build: 5.996 vs 13.081 ms</text>
-<text x="36.0" y="680.6" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">Node</text>
-<circle cx="27.0" cy="699.4" r="2.6" fill="#3b82f6"/>
-<text x="36.0" y="704.3" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">Lite wasm32: 101,462 B gzip (99.1</text>
-<text x="36.0" y="725.0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">KiB, under 100 KiB)</text>
-<text x="24.0" y="746.7" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#57606a" data-role="note">Default nursery: Node packed build loses</text>
-<text x="24.0" y="765.3" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#57606a" data-role="note">(20.4 vs 12.2 ms). Lookups run in one</text>
-<text x="24.0" y="783.9" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#57606a" data-role="note">Wasm batch call.</text>
-<rect x="12.0" y="808.9" width="362.0" height="270.2" rx="9" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.6"/>
-<rect x="24.0" y="820.9" width="57.9" height="21.6" rx="5" fill="#ede9fe"/>
-<text x="52.9" y="836.6" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" font-weight="700" text-anchor="middle" fill="#6d28d9" data-role="badge">W13-3</text>
-<text x="24.0" y="868.9" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#1f2328" data-role="heading">Distributed ALNR &amp; AQL</text>
-<circle cx="27.0" cy="888.7" r="2.6" fill="#8b5cf6"/>
-<text x="36.0" y="893.6" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#6d28d9" data-role="body">Async point 8x1: 203.7k ops/s (1.23x</text>
-<text x="36.0" y="914.3" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#6d28d9" data-role="body">Wave 12)</text>
-<circle cx="27.0" cy="933.1" r="2.6" fill="#8b5cf6"/>
-<text x="36.0" y="938.0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">fsync 1x1: 34.6k point ops/s, 15.4k</text>
-<text x="36.0" y="958.7" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">2PC/s</text>
-<circle cx="27.0" cy="977.5" r="2.6" fill="#8b5cf6"/>
-<text x="36.0" y="982.4" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">8-shard AQL q/s: scan 683 (10.7x),</text>
-<text x="36.0" y="1003.1" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">GROUP BY 361 (10.2x), top-10 783</text>
-<text x="36.0" y="1023.8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">(14.0x), RRF 465 (15.2x)</text>
-<text x="24.0" y="1045.5" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#57606a" data-role="note">0 parity mismatches vs the single-node</text>
-<text x="24.0" y="1064.1" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#57606a" data-role="note">answer. All shards share one host.</text>
-<rect x="12.0" y="1089.1" width="362.0" height="228.8" rx="9" fill="#f0fdfa" stroke="#14b8a6" stroke-width="1.6"/>
-<rect x="24.0" y="1101.1" width="57.9" height="21.6" rx="5" fill="#ccfbf1"/>
-<text x="52.9" y="1116.8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" font-weight="700" text-anchor="middle" fill="#0f766e" data-role="badge">W13-4</text>
-<text x="24.0" y="1149.1" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#1f2328" data-role="heading">Live HTAP into AlienDW</text>
-<circle cx="27.0" cy="1168.8" r="2.6" fill="#14b8a6"/>
-<text x="36.0" y="1173.8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#0f766e" data-role="body">100 mutations: 6.04 vs 233.9 ms full</text>
-<text x="36.0" y="1194.5" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#0f766e" data-role="body">rebuild (38.8x)</text>
-<circle cx="27.0" cy="1213.2" r="2.6" fill="#14b8a6"/>
-<text x="36.0" y="1218.2" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">1k: 8.26 vs 244.4 ms (29.6x). 5k:</text>
-<text x="36.0" y="1238.9" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">19.01 vs 223.1 ms (11.7x)</text>
-<circle cx="27.0" cy="1257.6" r="2.6" fill="#14b8a6"/>
-<text x="36.0" y="1262.6" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">10-stripe delta compaction: 0.58 ms</text>
-<text x="24.0" y="1284.2" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#57606a" data-role="note">100k rows, 2 DwStrDict columns,</text>
-<text x="24.0" y="1302.9" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#57606a" data-role="note">same-engine baseline.</text>
-<rect x="12.0" y="1327.9" width="362.0" height="253.6" rx="9" fill="#fef2f2" stroke="#ef4444" stroke-width="1.6"/>
-<rect x="24.0" y="1339.9" width="49.5" height="21.6" rx="5" fill="#fee2e2"/>
-<text x="48.7" y="1355.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" font-weight="700" text-anchor="middle" fill="#b91c1c" data-role="badge">GAPS</text>
-<text x="24.0" y="1387.9" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#1f2328" data-role="heading">Honest Ceilings</text>
-<circle cx="27.0" cy="1407.6" r="2.6" fill="#ef4444"/>
-<text x="36.0" y="1412.6" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">LMDB edges the no-WAL load in the</text>
-<text x="36.0" y="1433.3" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">full 7-arm run (2,780 vs 2,798 ms)</text>
-<circle cx="27.0" cy="1452.0" r="2.6" fill="#ef4444"/>
-<text x="36.0" y="1457.0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">Inline mmap modes use 620-622 MiB</text>
-<text x="36.0" y="1477.7" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">VmHWM vs 170 MiB in the pool</text>
-<circle cx="27.0" cy="1496.4" r="2.6" fill="#ef4444"/>
-<text x="36.0" y="1501.4" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">Lite C-ABI grew 7 KiB to 205.8 KiB</text>
-<text x="36.0" y="1522.1" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">gz (arm64 Darwin)</text>
-<circle cx="27.0" cy="1540.8" r="2.6" fill="#ef4444"/>
-<text x="36.0" y="1545.8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">Async 8x1 point missed the 215k</text>
-<text x="36.0" y="1566.5" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">goal; fsync 8x1 2PC is 4.26k/s</text>
-<text x="18.0" y="1610.4" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#57606a" data-role="note">Unchanged from Wave 12: ALNR beats</text>
-<text x="18.0" y="1629.3" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#57606a" data-role="note">PostgreSQL 17.2 8/8, wal_fast beats LevelDB</text>
-<text x="18.0" y="1648.2" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#57606a" data-role="note">1.23, jsonb_gin beats SQLite 3/3.</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 1789" width="386" height="1789" role="img" aria-label="AlienDB Wave 14 Benchmark Scorecard">
+<title>AlienDB Wave 14 Benchmark Scorecard</title>
+<rect x="0.5" y="0.5" width="385" height="1788" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
+<text x="18.0" y="41.0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#1f2328" data-role="heading">AlienDB Wave 14 Scorecard</text>
+<text x="18.0" y="63.5" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#57606a" data-role="note">Medians from bench/db/results_*.json</text>
+<text x="18.0" y="82.4" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#57606a" data-role="note">Wins and honest ceilings, same host per table</text>
+<line x1="18.0" y1="92.4" x2="368.0" y2="92.4" stroke="#eaeef2" stroke-width="1"/>
+<rect x="12.0" y="102.4" width="362.0" height="396.8" rx="9" fill="#f0fdf4" stroke="#22c55e" stroke-width="1.6"/>
+<rect x="24.0" y="114.4" width="57.5" height="21.6" rx="5" fill="#dcfce7"/>
+<text x="52.8" y="130.1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" font-weight="700" text-anchor="middle" fill="#15803d" data-role="badge">W14-1</text>
+<text x="24.0" y="163.0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#1f2328" data-role="heading">Pager vs LMDB &amp; RocksDB</text>
+<circle cx="27.0" cy="182.7" r="2.6" fill="#22c55e"/>
+<text x="36.0" y="187.7" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#15803d" data-role="body">10M no-WAL ingest vs LMDB 0.9.33:</text>
+<text x="36.0" y="208.4" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#15803d" data-role="body">2,119 vs 2,964 ms load (1.40x), 9/9</text>
+<text x="36.0" y="229.1" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#15803d" data-role="body">paired rounds</text>
+<circle cx="27.0" cy="247.8" r="2.6" fill="#22c55e"/>
+<text x="36.0" y="252.8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">Load + fdatasync checkpoint: 2,277 vs</text>
+<text x="36.0" y="273.5" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">3,074 ms (1.35x), 9/9; all 7 metrics won</text>
+<circle cx="27.0" cy="292.2" r="2.6" fill="#22c55e"/>
+<text x="36.0" y="297.2" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">10M WAL-logged load vs RocksDB 9.7.3:</text>
+<text x="36.0" y="317.9" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">2,897 vs 10,770 ms (3.72x), 5/5 rounds</text>
+<circle cx="27.0" cy="336.6" r="2.6" fill="#22c55e"/>
+<text x="36.0" y="341.6" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">1M write buffer single-row load: 791 / 730</text>
+<text x="36.0" y="362.3" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">ms vs RocksDB 994 / 880 ms, 4/4 sweeps</text>
+<circle cx="27.0" cy="381.0" r="2.6" fill="#22c55e"/>
+<text x="36.0" y="386.0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">Online vacuum, 80% deleted: 2,478,080 to</text>
+<text x="36.0" y="406.7" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">528,384 B (78.7% smaller)</text>
+<text x="24.0" y="429.3" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#57606a" data-role="note">No-WAL is durable at checkpoints only. 8-arm</text>
+<text x="24.0" y="448.0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#57606a" data-role="note">run: 2,142 vs 3,185 ms. Unbuffered 1M single-row</text>
+<text x="24.0" y="466.6" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#57606a" data-role="note">load lost campaign 2 to RocksDB (1,011 vs 880</text>
+<text x="24.0" y="485.2" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#57606a" data-role="note">ms).</text>
+<rect x="12.0" y="509.2" width="362.0" height="333.8" rx="9" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.6"/>
+<rect x="24.0" y="521.2" width="57.5" height="21.6" rx="5" fill="#dbeafe"/>
+<text x="52.8" y="536.9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" font-weight="700" text-anchor="middle" fill="#1d4ed8" data-role="badge">W14-2</text>
+<text x="24.0" y="569.8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#1f2328" data-role="heading">Edge: Wasm &amp; Lite Sizes</text>
+<circle cx="27.0" cy="589.5" r="2.6" fill="#3b82f6"/>
+<text x="36.0" y="594.5" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#1d4ed8" data-role="body">Stripped embed_lite_wasm: 91,904 B gz</text>
+<text x="36.0" y="615.2" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#1d4ed8" data-role="body">(89.75 KiB), 3.66x smaller than sql.js</text>
+<circle cx="27.0" cy="633.9" r="2.6" fill="#3b82f6"/>
+<text x="36.0" y="638.9" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">embed_lite_c: 191.0 KiB arm64 Darwin,</text>
+<text x="36.0" y="659.6" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">194.3 KiB AArch64 Linux</text>
+<circle cx="27.0" cy="678.3" r="2.6" fill="#3b82f6"/>
+<text x="36.0" y="683.3" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">16 MiB nursery: 5/5 vs sql.js on Node</text>
+<text x="36.0" y="704.0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">24.19.0 and Bun 1.3.11 (packed 6.86 vs</text>
+<text x="36.0" y="724.7" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">12.30 ms Node)</text>
+<circle cx="27.0" cy="743.4" r="2.6" fill="#3b82f6"/>
+<text x="36.0" y="748.4" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">embed_wasm_wal 100-row persist: 6.22x</text>
+<text x="36.0" y="769.1" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">Node, 5.36x Bun (6.2 vs 278.5 KB written)</text>
+<text x="24.0" y="791.8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#57606a" data-role="note">Default nursery: 4/5 Node (packed 12.66 vs 11.17</text>
+<text x="24.0" y="810.4" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#57606a" data-role="note">ms), 3/5 Bun. WAL cold reload is 61x-70x slower</text>
+<text x="24.0" y="829.0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#57606a" data-role="note">than opening a SQLite image.</text>
+<rect x="12.0" y="853.0" width="362.0" height="294.5" rx="9" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.6"/>
+<rect x="24.0" y="865.0" width="57.5" height="21.6" rx="5" fill="#ede9fe"/>
+<text x="52.8" y="880.7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" font-weight="700" text-anchor="middle" fill="#6d28d9" data-role="badge">W14-3</text>
+<text x="24.0" y="913.6" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#1f2328" data-role="heading">Distributed ALNR, Joins &amp; Streams</text>
+<circle cx="27.0" cy="933.3" r="2.6" fill="#8b5cf6"/>
+<text x="36.0" y="938.3" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#6d28d9" data-role="body">Async point 8x1: 262.9k ops/s (1.29x</text>
+<text x="36.0" y="959.0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#6d28d9" data-role="body">Wave 13)</text>
+<circle cx="27.0" cy="977.7" r="2.6" fill="#8b5cf6"/>
+<text x="36.0" y="982.7" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">fsync 2PC 8x1: 6,330/s (+49%); 2x3</text>
+<text x="36.0" y="1003.4" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">quorum 2PC 4,604/s</text>
+<circle cx="27.0" cy="1022.1" r="2.6" fill="#8b5cf6"/>
+<text x="36.0" y="1027.1" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">8 shards: broadcast join 401 QPS (8.1x),</text>
+<text x="36.0" y="1047.8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">co-partitioned agg 5,227 QPS (5.4x)</text>
+<circle cx="27.0" cy="1066.5" r="2.6" fill="#8b5cf6"/>
+<text x="36.0" y="1071.5" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">4-shard change stream: 4,000/4,000</text>
+<text x="36.0" y="1092.2" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">exactly once, p50 130 µs, p99 622 µs</text>
+<text x="24.0" y="1114.8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#57606a" data-role="note">SIDX eq drops with fan-out (79.6k to 27.7k QPS).</text>
+<text x="24.0" y="1133.5" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#57606a" data-role="note">0 parity mismatches; all shards share one host.</text>
+<rect x="12.0" y="1157.5" width="362.0" height="294.5" rx="9" fill="#f0fdfa" stroke="#14b8a6" stroke-width="1.6"/>
+<rect x="24.0" y="1169.5" width="57.5" height="21.6" rx="5" fill="#ccfbf1"/>
+<text x="52.8" y="1185.1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" font-weight="700" text-anchor="middle" fill="#0f766e" data-role="badge">W14-4</text>
+<text x="24.0" y="1218.1" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#1f2328" data-role="heading">HTAP &amp; Encrypted Backup</text>
+<circle cx="27.0" cy="1237.8" r="2.6" fill="#14b8a6"/>
+<text x="36.0" y="1242.8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#0f766e" data-role="body">100 mutations into 100k rows: 5.21 ms</text>
+<text x="36.0" y="1263.5" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#0f766e" data-role="body">end to end (53.4x vs full rebuild)</text>
+<circle cx="27.0" cy="1282.2" r="2.6" fill="#14b8a6"/>
+<text x="36.0" y="1287.2" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">Apply 0.335 ms (3.29x Wave 13); 1k</text>
+<text x="36.0" y="1307.9" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">mutations 6.73 ms (34.9x)</text>
+<circle cx="27.0" cy="1326.6" r="2.6" fill="#14b8a6"/>
+<text x="36.0" y="1331.6" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">8-shard dw_dist_htap CDC + GROUP BY:</text>
+<text x="36.0" y="1352.3" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">4.08 ms on 50k rows (4 shards 4.17 ms)</text>
+<circle cx="27.0" cy="1371.0" r="2.6" fill="#14b8a6"/>
+<text x="36.0" y="1376.0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">backup_enc: ~150 MB/s seal and open,</text>
+<text x="36.0" y="1396.7" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">ChaCha20-Poly1305 or AES-256-GCM-SIV</text>
+<text x="24.0" y="1419.3" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#57606a" data-role="note">Same-engine baselines. 100k-row multi-shard:</text>
+<text x="24.0" y="1437.9" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#57606a" data-role="note">5.40 / 5.86 ms.</text>
+<rect x="12.0" y="1461.9" width="362.0" height="313.1" rx="9" fill="#fef2f2" stroke="#ef4444" stroke-width="1.6"/>
+<rect x="24.0" y="1473.9" width="48.8" height="21.6" rx="5" fill="#fee2e2"/>
+<text x="48.4" y="1489.6" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" font-weight="700" text-anchor="middle" fill="#b91c1c" data-role="badge">GAPS</text>
+<text x="24.0" y="1522.5" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#1f2328" data-role="heading">Honest Ceilings</text>
+<circle cx="27.0" cy="1542.2" r="2.6" fill="#ef4444"/>
+<text x="36.0" y="1547.2" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">mmap modes use 618-621 MiB VmHWM vs</text>
+<text x="36.0" y="1567.9" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">168 MiB pool and RocksDB 47-50 MiB</text>
+<circle cx="27.0" cy="1586.6" r="2.6" fill="#ef4444"/>
+<text x="36.0" y="1591.6" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">Wasm WAL cold reload 128.0 vs 2.1 ms</text>
+<text x="36.0" y="1612.3" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">(Node); checkpoint ~7x slower than export</text>
+<circle cx="27.0" cy="1631.0" r="2.6" fill="#ef4444"/>
+<text x="36.0" y="1636.0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">Default Wasm nursery loses the packed</text>
+<text x="36.0" y="1656.7" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">build on Node and Bun</text>
+<circle cx="27.0" cy="1675.4" r="2.6" fill="#ef4444"/>
+<text x="36.0" y="1680.4" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">Distributed: one host, no external</text>
+<text x="36.0" y="1701.1" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#424a53" data-role="body">distributed baseline</text>
+<text x="24.0" y="1723.8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#57606a" data-role="note">Unchanged: ALNR beats PostgreSQL 17.2 8/8,</text>
+<text x="24.0" y="1742.4" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#57606a" data-role="note">wal_fast beats LevelDB 1.23, jsonb_gin beats</text>
+<text x="24.0" y="1761.0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#57606a" data-role="note">SQLite 3/3.</text>
 </svg>
