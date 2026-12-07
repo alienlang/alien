@@ -226,8 +226,10 @@
              (s (run-suite env "mvc_w6_mail_pure_test.aln" "-O1" r))
              (u (run-acr env dir "mvc_w6_storage_mail_acr_test" "-O2" s))
              (u1 (run-acr env dir "fuzz_wave6_adversarial_test" "-O2" u))
-             (failed (run-cli env u1))
-             (total (fx+ 33 (fx+ (len neg) (len wasm)))))
+             (u2 (run-acr env dir "mvc_p6_perf_test" "-O2" u1))
+             (u3 (run-acr env dir "mvc_p6_perf_test" "-O1" u2))
+             (failed (run-cli env u3))
+             (total (fx+ 35 (fx+ (len neg) (len wasm)))))
         (print (cat "AlienMVC: " (str (fx- total failed)) " passed, " (str failed) " failed"))
         (if (fx= failed 0) 0 1)))))
 
