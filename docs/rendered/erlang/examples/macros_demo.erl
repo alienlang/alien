@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 13 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 17 fns, 0 structs | 1 effectful]
 -module(alien_mod).
 -export([demo/0, al_toplevel/0]).
--export_type([scoremap/0, optscore/0, scorecard/0, parseout/0]).
+-export_type([scoremap/0, optscore/0, scorecard/0, parseout/0, jobreq/0, eventpayload/0, demoatom/0, demorow/0]).
 
 %% Map associating string keys with 64-bit integer scores for lookup demos.
 -type scoremap() :: #{string() => integer()}.
@@ -14,6 +14,18 @@
 
 %% Closed-union payload of a parse-positive result: the accepted score or its error message.
 -type parseout() :: integer() | string().
+
+%% Request record demonstrating Wave-T18A structural record patterns with an optional :timeout field.
+-type jobreq() :: #{':kind' := string(), ':path' := string(), ':timeout' => integer()}.
+
+%% Closed union matched exhaustively via nil, (: p T) type patterns, and open record patterns.
+-type eventpayload() :: integer() | atom() | jobreq() | nil.
+
+%% Strict element type for tagged demo summary rows (zero explicit 'any').
+-type demoatom() :: atom() | integer() | string() | list(integer()) | {atom(), parseout()} | nil.
+
+%% Strict top-level entry in the demo summary list.
+-type demorow() :: atom() | list(demoatom()).
 
 %% Increments a number by 1; used as a bare-symbol step in some-> demos.
 % local
@@ -116,8 +128,280 @@ lookup_pos_opt(M, Key) ->
         false -> result:none()
     end.
 
-%% Exercises all 16 standard macros from lib/macros.aln alongside T7 typed helpers and returns a tagged summary list.
-% -spec demo() -> list(any()).
+%% Routes a JobReq exhaustively using Wave-T18A structural record patterns and an :opt default.
+% local
+% -spec route_job(jobreq()) -> integer().
+route_job(Q) ->
+    _XarT18Tmp183 = Q,
+    _XarT18Tmp184 = is_map(_XarT18Tmp183),
+    _XarT18Tmp185 = case al_truthy(_XarT18Tmp184) of
+        true -> maps:get(':kind', _XarT18Tmp183, nil);
+        false -> nil
+    end,
+    _XarT18Tmp186 = case al_truthy(_XarT18Tmp184) of
+        true ->
+            case (_XarT18Tmp185 =:= nil orelse _XarT18Tmp185 =:= false) of
+                true -> is_map_key(':kind', _XarT18Tmp183);
+                false -> true
+            end;
+        false -> nil
+    end,
+    _XarT18Tmp187 = case (al_truthy(_XarT18Tmp184) andalso al_truthy(_XarT18Tmp186)) of
+        true ->
+            (_XarT18Tmp185 =:= "GET");
+        false -> nil
+    end,
+    _XarT18Tmp188 = case al_truthy(_XarT18Tmp187) of
+        true -> maps:get(':path', _XarT18Tmp183, nil);
+        false -> nil
+    end,
+    _XarT18Tmp189 = case al_truthy(_XarT18Tmp187) of
+        true ->
+            case (_XarT18Tmp188 =:= nil orelse _XarT18Tmp188 =:= false) of
+                true -> is_map_key(':path', _XarT18Tmp183);
+                false -> true
+            end;
+        false -> nil
+    end,
+    _XarT18Tmp190 = case al_truthy(_XarT18Tmp187) of true -> _XarT18Tmp189; false -> nil end,
+    _XarT18Tmp191 = case al_truthy(_XarT18Tmp190) of
+        true -> maps:get(':timeout', _XarT18Tmp183, nil);
+        false -> nil
+    end,
+    _XarT18Tmp192 = case al_truthy(_XarT18Tmp190) of
+        true ->
+            case (_XarT18Tmp191 =:= nil orelse _XarT18Tmp191 =:= false) of
+                true -> is_map_key(':timeout', _XarT18Tmp183);
+                false -> true
+            end;
+        false -> nil
+    end,
+    case (al_truthy(_XarT18Tmp190) andalso
+        (map_size(_XarT18Tmp183) =:= ((case al_truthy(_XarT18Tmp192) of
+            true -> 1;
+            false -> 0
+        end) + (1) + (1)))) of
+        true ->
+            _XarT18Tmp193 = case al_truthy(_XarT18Tmp192) of
+                true -> _XarT18Tmp191;
+                false -> 5000
+            end,
+            P = _XarT18Tmp188,
+            Tmo = _XarT18Tmp193,
+            (al_len(P) + Tmo);
+        false ->
+            _XarT18Tmp184_1 = is_map(_XarT18Tmp183),
+            _XarT18Tmp185_1 = case al_truthy(_XarT18Tmp184_1) of
+                true -> maps:get(':kind', _XarT18Tmp183, nil);
+                false -> nil
+            end,
+            _XarT18Tmp186_1 = case al_truthy(_XarT18Tmp184_1) of
+                true ->
+                    case (_XarT18Tmp185_1 =:= nil orelse _XarT18Tmp185_1 =:= false) of
+                        true -> is_map_key(':kind', _XarT18Tmp183);
+                        false -> true
+                    end;
+                false -> nil
+            end,
+            _XarT18Tmp187_1 = case al_truthy(_XarT18Tmp184_1) of true -> _XarT18Tmp186_1; false -> nil end,
+            _XarT18Tmp188_1 = case al_truthy(_XarT18Tmp187_1) of
+                true -> maps:get(':path', _XarT18Tmp183, nil);
+                false -> nil
+            end,
+            _XarT18Tmp189_1 = case al_truthy(_XarT18Tmp187_1) of
+                true ->
+                    case (_XarT18Tmp188_1 =:= nil orelse _XarT18Tmp188_1 =:= false) of
+                        true -> is_map_key(':path', _XarT18Tmp183);
+                        false -> true
+                    end;
+                false -> nil
+            end,
+            _XarT18Tmp190_1 = case al_truthy(_XarT18Tmp187_1) of true -> _XarT18Tmp189_1; false -> nil end,
+            _XarT18Tmp191_1 = case al_truthy(_XarT18Tmp190_1) of
+                true -> maps:get(':timeout', _XarT18Tmp183, nil);
+                false -> nil
+            end,
+            _XarT18Tmp192_1 = case al_truthy(_XarT18Tmp190_1) of
+                true ->
+                    case (_XarT18Tmp191_1 =:= nil orelse _XarT18Tmp191_1 =:= false) of
+                        true -> is_map_key(':timeout', _XarT18Tmp183);
+                        false -> true
+                    end;
+                false -> nil
+            end,
+            case (al_truthy(_XarT18Tmp190_1) andalso
+                (map_size(_XarT18Tmp183) =:= ((case al_truthy(_XarT18Tmp192_1) of
+                    true -> 1;
+                    false -> 0
+                end) + (1) + (1)))) of
+                true ->
+                    K = _XarT18Tmp185_1,
+                    al_len(K);
+                false -> erlang:error(match_failure)
+            end
+    end.
+
+%% Summarizes an EventPayload exhaustively via nil, (: p T) type patterns, and an open record pattern.
+% local
+% -spec describe_payload(eventpayload()) -> integer().
+describe_payload(V) ->
+    _XarT18Tmp183 = V,
+    case (_XarT18Tmp183 =:= nil orelse _XarT18Tmp183 =:= false) of
+        true -> 0;
+        false ->
+            case (is_integer(_XarT18Tmp183) andalso _XarT18Tmp183 >= -(1 bsl 60) andalso _XarT18Tmp183 < (1 bsl 60)) of
+                true ->
+                    N = _XarT18Tmp183,
+                    N;
+                false ->
+                    case (is_atom(_XarT18Tmp183) andalso _XarT18Tmp183 =/= nil andalso _XarT18Tmp183 =/= false) of
+                        true ->
+                            Tag = _XarT18Tmp183,
+                            al_len(al_str(Tag));
+                        false ->
+                            _XarT18Tmp184 = is_map(_XarT18Tmp183),
+                            _XarT18Tmp185 = case al_truthy(_XarT18Tmp184) of
+                                true -> maps:get(':path', _XarT18Tmp183, nil);
+                                false -> nil
+                            end,
+                            _XarT18Tmp186 = case al_truthy(_XarT18Tmp184) of
+                                true ->
+                                    case (_XarT18Tmp185 =:= nil orelse _XarT18Tmp185 =:= false) of
+                                        true -> is_map_key(':path', _XarT18Tmp183);
+                                        false -> true
+                                    end;
+                                false -> nil
+                            end,
+                            case (al_truthy(_XarT18Tmp184) andalso al_truthy(_XarT18Tmp186)) of
+                                true ->
+                                    P = _XarT18Tmp185,
+                                    al_len(P);
+                                false -> erlang:error(match_failure)
+                            end
+                    end
+            end
+    end.
+
+%% Exercises Wave-T18A record patterns, :opt defaults, typed union match, and if-some/when-some/if-match.
+% local
+% -spec demo_t18a(scoremap()) -> list(demoatom()).
+demo_t18a(Scores) ->
+    GetDflt = #{':kind' => "GET", ':path' => "/jobs"},
+    GetFast = #{':kind' => "GET", ':path' => "/jobs", ':timeout' => 75},
+    PostReq = #{':kind' => "POST", ':path' => "/jobs"},
+    PNil = nil,
+    PInt = 17,
+    PSym = hello,
+    PReq = GetDflt,
+    RDflt = route_job(GetDflt),
+    RFast = route_job(GetFast),
+    RPost = route_job(PostReq),
+    USum = ((describe_payload(PNil) + describe_payload(PInt)) + (describe_payload(PSym) + describe_payload(PReq))),
+    IsChain = begin
+        _XarT18Tmp183 = lookup_pos(Scores, "alpha"),
+        _XarT18Tmp184 = case (_XarT18Tmp183 =:= nil orelse _XarT18Tmp183 =:= false) of
+            true -> nil;
+            false ->
+                X = _XarT18Tmp183,
+                safe_half(X)
+        end,
+        case (_XarT18Tmp184 =:= nil orelse _XarT18Tmp184 =:= false) of
+            true -> 0;
+            false ->
+                Y = _XarT18Tmp184,
+                X_1 = _XarT18Tmp183,
+                (X_1 + Y)
+        end
+    end,
+    WsHit = begin
+        _XarT18Tmp183_1 = lookup_pos(Scores, "alpha"),
+        case (_XarT18Tmp183_1 =:= nil orelse _XarT18Tmp183_1 =:= false) of
+            true -> nil;
+            false ->
+                X_2 = _XarT18Tmp183_1,
+                (X_2 + 2)
+        end
+    end,
+    ImRec = begin
+        _XarT18Tmp183_2 = GetDflt,
+        _XarT18Tmp184_1 = is_map(_XarT18Tmp183_2),
+        _XarT18Tmp185 = case al_truthy(_XarT18Tmp184_1) of
+            true -> maps:get(':kind', _XarT18Tmp183_2, nil);
+            false -> nil
+        end,
+        _XarT18Tmp186 = case al_truthy(_XarT18Tmp184_1) of
+            true ->
+                case (_XarT18Tmp185 =:= nil orelse _XarT18Tmp185 =:= false) of
+                    true -> is_map_key(':kind', _XarT18Tmp183_2);
+                    false -> true
+                end;
+            false -> nil
+        end,
+        _XarT18Tmp187 = case (al_truthy(_XarT18Tmp184_1) andalso al_truthy(_XarT18Tmp186)) of
+            true ->
+                (_XarT18Tmp185 =:= "GET");
+            false -> nil
+        end,
+        _XarT18Tmp188 = case al_truthy(_XarT18Tmp187) of
+            true -> maps:get(':timeout', _XarT18Tmp183_2, nil);
+            false -> nil
+        end,
+        _XarT18Tmp189 = case al_truthy(_XarT18Tmp187) of
+            true ->
+                case (_XarT18Tmp188 =:= nil orelse _XarT18Tmp188 =:= false) of
+                    true -> is_map_key(':timeout', _XarT18Tmp183_2);
+                    false -> true
+                end;
+            false -> nil
+        end,
+        case al_truthy(_XarT18Tmp187) of
+            true ->
+                _XarT18Tmp190 = case al_truthy(_XarT18Tmp189) of
+                    true -> _XarT18Tmp188;
+                    false -> 250
+                end,
+                Tmo = _XarT18Tmp190,
+                Tmo;
+            false -> 0
+        end
+    end,
+    ImTy = begin
+        _XarT18Tmp183_3 = PInt,
+        case (is_integer(_XarT18Tmp183_3) andalso _XarT18Tmp183_3 >= -(1 bsl 60) andalso _XarT18Tmp183_3 < (1 bsl 60)) of
+            true ->
+                N = _XarT18Tmp183_3,
+                (N * 2);
+            false -> 0
+        end
+    end,
+    [
+        t18a,
+        'route-dflt',
+        RDflt,
+        'route-fast',
+        RFast,
+        'route-post',
+        RPost,
+        'union-sum',
+        USum,
+        'if-some',
+        IsChain,
+        'when-some',
+        score_or(WsHit, 0),
+        'if-match-rec',
+        ImRec,
+        'if-match-ty',
+        ImTy
+    ].
+
+%% Widens any DemoAtom value uniformly so heterogeneous summary rows check under --strict-types.
+% local
+% -spec da(demoatom()) -> demoatom().
+da(X) ->
+    X.
+
+%% Exercises all 16 standard macros from lib/macros.aln alongside Wave-T7/T9A/T18A typed forms.
+% -spec demo() -> list(demorow()).
 demo() ->
     Scores = #{"alpha" => 10, "beta" => 0},
     A = when_((3 > 2), 10, 11),
@@ -154,28 +438,42 @@ demo() ->
         {values, Q, R} = split_score(Boosted),
         (Q + R)
     end,
-    [
-        'macros-ok',
-        ['when', A, unless, B, 'if-let', C, 'when-let', D],
-        [thread, E, doto, F, 'let-ok', G, 'cond-let', H],
-        ['some-ok', I, 'some-nil', J, as, K, 'cond', L, 'and-let', M],
-        [
-            newtype,
-            Nt,
-            'let-result',
-            result:result_unwrap_or(Lr, 0),
-            'let-some',
-            result:option_unwrap_or(Ls, 0),
-            'do-with',
-            result:option_unwrap_or(Dw, 0)
-        ],
-        ['card-label', al_at(Card, 0), boosted, Boosted, 'split-sum', SplitSum]
-    ].
+    R1 = [da('when'), da(A), da(unless), da(B), da('if-let'), da(C), da('when-let'), da(D)],
+    R2 = [thread, E, doto, F, 'let-ok', G, 'cond-let', H],
+    R3 = [
+        da('some-ok'),
+        da(I),
+        da('some-nil'),
+        da(J),
+        da(as),
+        da(K),
+        da('cond'),
+        da(L),
+        da('and-let'),
+        da(M)
+    ],
+    R4 = [
+        da(newtype),
+        da(Nt),
+        da('let-result'),
+        da(result:result_unwrap_or(Lr, 0)),
+        da('let-some'),
+        da(result:option_unwrap_or(Ls, 0)),
+        da('do-with'),
+        da(result:option_unwrap_or(Dw, 0))
+    ],
+    R5 = ['card-label', al_at(Card, 0), boosted, Boosted, 'split-sum', SplitSum],
+    R6 = demo_t18a(Scores),
+    ['macros-ok', R1, R2, R3, R4, R5, R6].
 
 al_toplevel() ->
     newtype(score, i64).
 
 %% Alien semantics helpers
+
+al_truthy(nil) -> false;
+al_truthy(false) -> false;
+al_truthy(_) -> true.
 
 al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
     Q = A div B,
@@ -212,6 +510,18 @@ al_map_get_or(M, K, D) when is_map(M) ->
     end;
 al_map_get_or(_, _, _) -> erlang:error(badarg).
 
+al_len(nil) -> 0;
+al_len({al_vec, L}) -> length(L);
+al_len(M) when is_map(M) -> map_size(M);
+al_len(L) when is_list(L) -> length(L);
+al_len(B) when is_binary(B) -> byte_size(B).
+
 al_cons(H, nil) -> [H];
 al_cons(H, T) -> [H | T].
+
+al_str(X) when is_integer(X) -> integer_to_list(X);
+al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
+al_str(X) when is_atom(X) -> atom_to_list(X);
+al_str(X) when is_list(X) -> X;
+al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
 
