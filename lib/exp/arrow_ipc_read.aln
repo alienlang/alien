@@ -182,33 +182,90 @@
     (let ((p (fx+ (m/buf-off b) (fx* i w))))
       (if (fx= w 4) (let ((x (bytes-u32-at (m/buf-src b) p))) (if (fx>= x 2147483648) -1 x)) (m/u60-at (m/buf-src b) p))))
 
-  ;; Checks int32 offsets i..n at p: each below 2^31, nondecreasing and at most limit; returns the last or -1.
-  (def- offsets32 ((s str) (p i64) (i i64) (n i64) (prev i64) (limit i64)) -> i64
-    (if (fx> i n) prev
-      (let ((x (bytes-u32-at s (fx+ p (fxshl i 2)))))
-        (if (or (fx< x prev) (fx> x limit) (fx>= x 2147483648)) -1 (offsets32 s p (fx+ i 1) n x limit)))))
+  ;; Checks remaining int32 offsets at byte offsets q..qend (step 4): nondecreasing and at most lim.
+  (def- offsets32-tail ((s str) (q i64) (qend i64) (prev i64) (lim i64)) -> i64
+    (if (fx>= q qend) prev
+      (let ((x (bytes-u32-at s q)))
+        (if (or (fx< x prev) (fx> x lim)) -1 (offsets32-tail s (fx+ q 4) qend x lim)))))
 
-  ;; Checks int64 offsets i..n at p the same way.
-  (def- offsets64 ((s str) (p i64) (i i64) (n i64) (prev i64) (limit i64)) -> i64
-    (if (fx> i n) prev
-      (let ((x (m/u60-at s (fx+ p (fxshl i 3)))))
-        (if (or (fx< x prev) (fx> x limit)) -1 (offsets64 s p (fx+ i 1) n x limit)))))
+  ;; Checks 8 int32 offsets per iteration via branchless sign-bit OR; prev and lim <= 2^31 - 1 and unsigned u32 loads
+  ;; x0..x7 <= 2^32 - 1 keep all differences inside 61-bit fixnums, so a single sign check proves prev <= x0 <= ... <= x7 <= lim.
+  (def- offsets32-fast ((s str) (q i64) (qstop i64) (qend i64) (prev i64) (lim i64)) -> i64
+    (if (fx>= q qstop) (offsets32-tail s q qend prev lim)
+      (let* ((x0 (bytes-u32-at s q)) (x1 (bytes-u32-at s (fx+ q 4)))
+             (x2 (bytes-u32-at s (fx+ q 8))) (x3 (bytes-u32-at s (fx+ q 12)))
+             (x4 (bytes-u32-at s (fx+ q 16))) (x5 (bytes-u32-at s (fx+ q 20)))
+             (x6 (bytes-u32-at s (fx+ q 24))) (x7 (bytes-u32-at s (fx+ q 28)))
+             (bad (fxor (fx- x0 prev)
+                    (fxor (fx- x1 x0)
+                      (fxor (fx- x2 x1)
+                        (fxor (fx- x3 x2)
+                          (fxor (fx- x4 x3)
+                            (fxor (fx- x5 x4)
+                              (fxor (fx- x6 x5)
+                                (fxor (fx- x7 x6) (fx- lim x7)))))))))))
+        (if (fx< bad 0) -1 (offsets32-fast s (fx+ q 32) qstop qend x7 lim)))))
+
+  ;; Checks int32 offsets 0..n at p: each below 2^31, nondecreasing and at most limit; returns the last or -1.
+  (def- offsets32 ((s str) (p i64) (n i64) (limit i64)) -> i64
+    (let* ((lim (if (fx< limit 2147483647) limit 2147483647))
+           (qend (fx+ p (fxshl (fx+ n 1) 2)))
+           (qstop (fx- qend 28)))
+      (if (fx< lim 0) -1 (offsets32-fast s p qstop qend 0 lim))))
+
+  ;; Checks remaining int64 offsets at byte offsets q..qend (step 8): nondecreasing and at most limit.
+  (def- offsets64-tail ((s str) (q i64) (qend i64) (prev i64) (limit i64)) -> i64
+    (if (fx>= q qend) prev
+      (let ((x (m/u60-at s q)))
+        (if (or (fx< x prev) (fx> x limit)) -1 (offsets64-tail s (fx+ q 8) qend x limit)))))
+
+  ;; Checks 4 int64 offsets per iteration via branchless sign-bit OR; ORing x0..x3 catches any -1 sentinel from
+  ;; u60-at, and when all x0..x3 >= 0 every difference lies in [-(2^60 - 1), 2^60 - 1] without fixnum overflow.
+  (def- offsets64-fast ((s str) (q i64) (qstop i64) (qend i64) (prev i64) (limit i64)) -> i64
+    (if (fx>= q qstop) (offsets64-tail s q qend prev limit)
+      (let* ((x0 (m/u60-at s q)) (x1 (m/u60-at s (fx+ q 8)))
+             (x2 (m/u60-at s (fx+ q 16))) (x3 (m/u60-at s (fx+ q 24)))
+             (bad (fxor (fxor (fxor x0 x1) (fxor x2 x3))
+                    (fxor (fx- x0 prev)
+                      (fxor (fx- x1 x0)
+                        (fxor (fx- x2 x1)
+                          (fxor (fx- x3 x2) (fx- limit x3))))))))
+        (if (fx< bad 0) -1 (offsets64-fast s (fx+ q 32) qstop qend x3 limit)))))
+
+  ;; Checks int64 offsets 0..n at p: nondecreasing, below 2^60 and at most limit; returns the last or -1.
+  (def- offsets64 ((s str) (p i64) (n i64) (limit i64)) -> i64
+    (let* ((qend (fx+ p (fxshl (fx+ n 1) 3)))
+           (qstop (fx- qend 24)))
+      (if (fx< limit 0) -1 (offsets64-fast s p qstop qend 0 limit))))
 
   ;; Validates the offsets of n entries (w bytes wide) against limit: n + 1 offsets, or none at all for n = 0.
   (def- check-offsets ((o m/Buf) (n i64) (w i64) (limit i64) (what str)) -> (r/Result bool str)
     (cond ((and (fx= n 0) (fx= (m/buf-len o) 0)) (r/Ok t))
           ((fx> n (fx- (fx/ (m/buf-len o) w) 1)) (r/Err (cat "arrow: " what " offsets buffer too short")))
-          ((fx< (if (fx= w 4) (offsets32 (m/buf-src o) (m/buf-off o) 0 n 0 limit) (offsets64 (m/buf-src o) (m/buf-off o) 0 n 0 limit)) 0)
+          ((fx< (if (fx= w 4) (offsets32 (m/buf-src o) (m/buf-off o) n limit) (offsets64 (m/buf-src o) (m/buf-off o) n limit)) 0)
            (r/Err (cat "arrow: " what " offsets are decreasing or out of range")))
           (t (r/Ok t))))
 
   ;; Number of entries in a dictionary's chunks.
   (def- dict-total ((d m/Dict)) -> i64 (m/dict-count d))
 
+  ;; Fast 4x-unrolled validator for dense 32-bit dictionary indices in [0, count) (count <= 2^31 - 1).
+  (def- indices32-dense ((s str) (q i64) (qstop i64) (qend i64) (count i64)) -> bool
+    (cond ((fx>= q qstop)
+           (if (fx>= q qend) t
+             (and (fx< (bytes-u32-at s q) count) (indices32-dense s (fx+ q 4) qstop qend count))))
+          (t (let* ((x0 (bytes-u32-at s q)) (x1 (bytes-u32-at s (fx+ q 4)))
+                    (x2 (bytes-u32-at s (fx+ q 8))) (x3 (bytes-u32-at s (fx+ q 12))))
+               (and (fx< x0 count) (fx< x1 count) (fx< x2 count) (fx< x3 count)
+                    (indices32-dense s (fx+ q 16) qstop qend count))))))
+
   ;; True when every non-null index of a dictionary-encoded array lies in [0, count).
   (def- indices-ok? ((a m/Array) (w i64) (signed bool) (count i64) (i i64) (n i64)) -> bool
     (let ((s (m/buf-src (m/array-b1 a))) (base (m/buf-off (m/array-b1 a))) (v (m/array-validity a)) (nn (fx= (m/array-nulls a) 0)))
-      (indices-loop s base w signed count v nn i n)))
+      (if (and nn (fx= w 4) (fx= i 0) (fx<= count 2147483647))
+        (let ((qend (fx+ base (fxshl n 2))))
+          (indices32-dense s base (fx- qend 12) qend count))
+        (indices-loop s base w signed count v nn i n))))
 
   ;; Scans indices i..n-1 (skipping null entries).
   (def- indices-loop ((s str) (base i64) (w i64) (signed bool) (count i64) (v m/Buf) (nn bool) (i i64) (n i64)) -> bool

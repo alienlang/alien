@@ -100,9 +100,13 @@
   ;; 2^k as an exact integer.
   (def- expt2 ((k i64) (acc int)) -> int (if (fx<= k 0) acc (expt2 (fx- k 1) (* acc 2))))
 
-  ;; Appends the low w bytes of x little-endian.
+  ;; Appends the low w bytes of x little-endian using inline strbuf stores (zero temporary string allocation).
   (def- push-int! ((b !strbuf) (x int) (w i64)) -> !strbuf
-    (if (fx= w 8) (strbuf-push-str! b (bytes-u64 x)) (strbuf-push-slice! b (bytes-u32 x) 0 w)))
+    (case w
+      ((1) (strbuf-push-byte! b (mod x 256)))
+      ((2) (strbuf-push-u16! b x))
+      ((4) (strbuf-push-u32! b x))
+      (else (strbuf-push-u64! b x))))
 
   ;; Packs integers of w bytes, refusing values that do not fit.
   (def- pack-ints ((xs (list int)) (w i64) (signed bool) (b !strbuf)) -> (r/Result str str)
@@ -158,12 +162,12 @@
                       (q2 (if (or (fx> rem half) (and (fx= rem half) (fx= (fxand q 1) 1))) (fx+ q 1) q)))
                  (fxor sign (if (fx>= e 1009) (fx+ (fxshl (fx- e 1008) 10) (fx- q2 1024)) q2)))))))
 
-  ;; Appends one float value at the given precision.
+  ;; Appends one float value at the given precision using inline stores for non-NaN floats and canonical quiet NaNs.
   (def- push-float! ((b !strbuf) (x f64) (p i64) (tab f64-vec)) -> !strbuf
     (case p
-      ((0) (bind ((lo i64) (hi i64)) (num/f64-bits tab x) (strbuf-push-slice! b (bytes-u32 (half-of hi lo)) 0 2)))
-      ((1) (strbuf-push-str! b (bytes-u32 (num/f32-bits tab x))))
-      (else (bind ((lo i64) (hi i64)) (num/f64-bits tab x) (strbuf-push-str! (strbuf-push-str! b (bytes-u32 lo)) (bytes-u32 hi))))))
+      ((0) (bind ((lo i64) (hi i64)) (num/f64-bits tab x) (strbuf-push-u16! b (half-of hi lo))))
+      ((1) (if (f64= x x) (strbuf-push-f32! b x) (strbuf-push-u32! b 2143289344)))
+      (else (if (f64= x x) (strbuf-push-f64! b x) (strbuf-push-u64! b 9221120237041090560)))))
 
   ;; Packs a list of doubles.
   (def- pack-floats ((xs (list f64)) (p i64) (tab f64-vec) (b !strbuf)) -> str
@@ -661,18 +665,38 @@
   ;; True when a view covers its whole string.
   (def- whole? ((x m/Buf)) -> bool (and (fx= (m/buf-off x) 0) (fx= (m/buf-len x) (len (m/buf-src x)))))
 
-  ;; Copies pieces into parts of at most cap bytes each; left counts the bytes not yet emitted so every part buffer
-  ;; is allocated at its final size. A piece that is a whole string of at least big bytes becomes a part of its own
-  ;; without being copied; a larger-than-cap view is copied once into its own part.
-  (def- emit ((ps (list m/Buf)) (cap i64) (big i64) (left i64) (b !strbuf) (parts (list str))) -> (list str)
-    (if (null ps) (reverse (if (fx= (strbuf-len b) 0) parts (cons (strbuf-to-str b) parts)))
-      (let* ((x (car ps)) (n (m/buf-len x)) (own (and (fx>= n big) (whole? x))))
-        (cond ((fx= n 0) (emit (cdr ps) cap big left b parts))
-              ((and own (fx> (strbuf-len b) 0)) (emit ps cap big left (strbuf-new (if (fx< cap left) cap left)) (cons (strbuf-to-str b) parts)))
-              (own (emit (cdr ps) cap big (fx- left n) b (cons (m/buf-src x) parts)))
-              ((fx<= (fx+ (strbuf-len b) n) cap) (emit (cdr ps) cap big (fx- left n) (strbuf-push-slice! b (m/buf-src x) (m/buf-off x) (fx+ (m/buf-off x) n)) parts))
-              ((fx> (strbuf-len b) 0) (emit ps cap big left (strbuf-new (if (fx< cap left) cap left)) (cons (strbuf-to-str b) parts)))
-              (t (emit (cdr ps) cap big (fx- left n) b (cons (raw-of x) parts)))))))
+  ;; Measures the exact byte length of the next packed part (<= cap, stopping before an own >= big whole string).
+  (def- next-part-size ((ps (list m/Buf)) (cap i64) (big i64) (acc i64)) -> i64
+    (if (null ps) acc
+      (let* ((x (car ps)) (n (m/buf-len x)))
+        (cond ((fx= n 0) (next-part-size (cdr ps) cap big acc))
+              ((and (fx>= n big) (whole? x)) acc)
+              ((fx<= (fx+ acc n) cap) (next-part-size (cdr ps) cap big (fx+ acc n)))
+              (t acc)))))
+
+  ;; Fills one exact-sized part buffer from ps until full or an own whole-string piece, then freezes it in place
+  ;; (zero-copy rt_fbip_strbuf_to_str: b is consumed exclusively at return, never held live across strbuf-new).
+  (def- fill-part ((ps (list m/Buf)) (cap i64) (big i64) (used i64) (b !strbuf)) -> (pair str (list m/Buf))
+    (if (null ps) (cons (strbuf-to-str b) nil)
+      (let* ((x (car ps)) (n (m/buf-len x)))
+        (cond ((fx= n 0) (fill-part (cdr ps) cap big used b))
+              ((and (fx>= n big) (whole? x)) (cons (strbuf-to-str b) ps))
+              ((fx<= (fx+ used n) cap)
+               (fill-part (cdr ps) cap big (fx+ used n)
+                          (strbuf-push-slice! b (m/buf-src x) (m/buf-off x) (fx+ (m/buf-off x) n))))
+              (t (cons (strbuf-to-str b) ps))))))
+
+  ;; Copies pieces into exact-sized parts of at most cap bytes each; whole strings of at least big bytes become parts
+  ;; of their own without being copied, and every packed part freezes its builder in place with zero copy.
+  (def- emit ((ps (list m/Buf)) (cap i64) (big i64) (parts (list str))) -> (list str)
+    (if (null ps) (reverse parts)
+      (let* ((x (car ps)) (n (m/buf-len x)))
+        (cond ((fx= n 0) (emit (cdr ps) cap big parts))
+              ((and (fx>= n big) (whole? x)) (emit (cdr ps) cap big (cons (m/buf-src x) parts)))
+              ((fx> n cap) (emit (cdr ps) cap big (cons (raw-of x) parts)))
+              (t (let* ((plen (next-part-size ps cap big 0))
+                        (res (fill-part ps cap big 0 (strbuf-new plen))))
+                   (emit (cdr res) cap big (cons (car res) parts))))))))
 
   ;; End-of-stream marker.
   (def- eos () -> m/Buf (m/make-buf (cat (bytes-u32 4294967295) (bytes-u32 0)) 0 8))
@@ -688,19 +712,19 @@
       (r/Ok (cons (m/make-buf (cat "ARROW1" (sub z 0 2)) 0 8)
                   (msg-pieces (prog-msgs p) (list (eos) (m/make-buf footer 0 (len footer)) (m/make-buf (cat (bytes-u32 (len footer)) "ARROW1") 0 10)))))))
 
-  ;; Emits pieces as parts under the size limit: pieces gathered into parts of at most 32 MiB, except whole strings
-  ;; of 1 MiB or more (decompressed, compressed or built buffers), which become parts of their own without copying.
+  ;; Emits pieces as parts under the size limit: pieces gathered into exact-sized parts of at most 32 MiB, except whole
+  ;; strings of 1 MiB or more (decompressed, compressed or built buffers), which become parts of their own without copy.
   (def- to-parts ((ps (r/Result (list m/Buf) str)) (o Options)) -> (r/Result (list str) str)
     (ok-let ((xs ps))
       (if (fx> (pieces-size xs 0) (options-limit o)) (r/Err "arrow: output exceeds the size limit")
-        (let ((n (pieces-size xs 0))) (r/Ok (emit xs 33554432 1048576 n (strbuf-new (if (fx< n 33554432) n 33554432)) nil))))))
+        (r/Ok (emit xs 33554432 1048576 nil)))))
 
   ;; Emits pieces as one string (at most 64 MiB and the size limit).
   (def- to-string ((ps (r/Result (list m/Buf) str)) (o Options)) -> (r/Result str str)
     (ok-let ((xs ps))
       (let ((n (pieces-size xs 0)))
         (if (or (fx> n (options-limit o)) (fx> n 67108864)) (r/Err "arrow: output exceeds the size limit")
-          (let ((parts (emit xs 67108864 134217728 n (strbuf-new n) nil))) (r/Ok (if (fx= (len parts) 1) (car parts) (bytes-concat parts))))))))
+          (let ((parts (emit xs 67108864 134217728 nil))) (r/Ok (if (fx= (len parts) 1) (car parts) (bytes-concat parts))))))))
 
   ;; Writes a Streaming-format IPC buffer: schema, dictionary batches, record batches, end-of-stream marker.
   (def write-stream ((sc m/Schema) (bs (list m/Batch)) (o Options)) -> (r/Result str str) (to-string (stream-pieces sc bs o (zeros)) o))

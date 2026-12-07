@@ -451,7 +451,12 @@
              (val (if (fx>= enc 0) (fx+ st enc) (fx- e (fx- -2 enc)))))
         (fill-fixed-slots fcaps (put mem (fx+ (fx+ best 2) i) val) best st e (fx+ i 1) nc))))
 
-  ;; DFA search from pos: skips reverse DFA on fixed-length, skips BT on fixed-caps or one-pass capture DFAs.
+  ;; True when every entry in fcaps[i..n) is fixed (not -1), so capture extraction needs no automaton or BT.
+  (def- all-fixed-caps? ((fcaps i64-vec) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) (fx> n 0)) ((fx= (at fcaps i) -1) nil) (t (all-fixed-caps? fcaps (fx+ i 1) n))))
+
+  ;; DFA search from pos: skips reverse DFA on fixed-length or proven exact-start (mem[87] >= 0), and skips BT on
+  ;; full fixed-caps or early-exit one-pass capture DFAs.
   (def- dfa-search ((sr Srch) (mem !i32-vec) (pos i64) (noempty i64)) -> !i32-vec
     (let* ((x (srch-x sr))
            (d (srch-d sr))
@@ -462,8 +467,9 @@
       (if (fx< e 0)
         (put m1 2 0)
         (let* ((flen (srch-fixed-len sr))
-               ((m2 !i32-vec) (if (fx>= flen 0) m1 (dfa/dfa-match-start d s m1 e pos)))
-               (st (if (fx>= flen 0) (fx- e flen) (at m2 33))))
+               (est (if (fx>= flen 0) (fx- e flen) (at m1 87)))
+               ((m2 !i32-vec) (if (fx>= est 0) m1 (dfa/dfa-match-start d s m1 e pos)))
+               (st (if (fx>= est 0) est (at m2 33))))
           (cond
             ((fx< st 0) (fallback-pike x m2 best pos noempty nil))
             ((fx<= (vm-k x) 2) (put (put (put m2 2 1) best st) (fx+ best 1) e))
@@ -507,7 +513,7 @@
              (m (make-regexmatch st e (sub s st e) gdone s)))
         (find-all-loop sr mem s n best k empty-g e (if (fx= st e) e -1) (cons m acc)))))
 
-  ;; Direct zero-intermediate-list search loop building RegexMatch values straight from mem.
+  ;; Direct zero-intermediate-list search loop building RegexMatch values straight from mem (inlines 1-group copies).
   (def- find-all-loop ((sr Srch) (mem !i32-vec) (s str) (n i64) (best i64) (k i64) (empty-g i64-vec)
                        (pos i64) (noempty i64) (acc (list RegexMatch))) -> (list RegexMatch)
     (if (fx> pos n)
@@ -517,10 +523,24 @@
           (reverse acc)
           (let ((st (at mem1 best))
                 (e (at mem1 (fx+ best 1))))
-            (if (fx<= k 2)
-              (find-all-loop sr mem1 s n best k empty-g e (if (fx= st e) e -1)
-                             (cons (make-regexmatch st e (sub s st e) empty-g s) acc))
-              (find-all-groups sr mem1 s n best k empty-g st e 0 (fx- k 2) (i64-vec-make (fx- k 2) 0) acc)))))))
+            (cond
+              ((fx<= k 2)
+               (find-all-loop sr mem1 s n best k empty-g e (if (fx= st e) e -1)
+                              (cons (make-regexmatch st e (sub s st e) empty-g s) acc)))
+              ((fx= k 4)
+               (let* ((g0 (at mem1 (fx+ best 2))) (g1 (at mem1 (fx+ best 3)))
+                      (gv (put (put (i64-vec-make 2 0) 0 g0) 1 g1)))
+                 (find-all-loop sr mem1 s n best k empty-g e (if (fx= st e) e -1)
+                                (cons (make-regexmatch st e (sub s st e) gv s) acc))))
+              ((fx= k 8)
+               (let* ((g0 (at mem1 (fx+ best 2))) (g1 (at mem1 (fx+ best 3)))
+                      (g2 (at mem1 (fx+ best 4))) (g3 (at mem1 (fx+ best 5)))
+                      (g4 (at mem1 (fx+ best 6))) (g5 (at mem1 (fx+ best 7)))
+                      ((v0 !i64-vec) (put (put (put (i64-vec-make 6 0) 0 g0) 1 g1) 2 g2))
+                      (gv (put (put (put v0 3 g3) 4 g4) 5 g5)))
+                 (find-all-loop sr mem1 s n best k empty-g e (if (fx= st e) e -1)
+                                (cons (make-regexmatch st e (sub s st e) gv s) acc))))
+              (t (find-all-groups sr mem1 s n best k empty-g st e 0 (fx- k 2) (i64-vec-make (fx- k 2) 0) acc))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Pure-literal fast paths (zero DFA / Pike VM allocation)
@@ -559,7 +579,8 @@
        (let* ((fw (sx/compiled-fwd c))
               (d (dfa/dfa-of c))
               (ng (sx/compiled-ngroups c))
-              (fcaps (sx/compiled-fixed-caps c))
+              (raw-fcaps (sx/compiled-fixed-caps c))
+              (fcaps (if (all-fixed-caps? raw-fcaps 0 (len raw-fcaps)) raw-fcaps (i64-vec-make 0 0)))
               (op (if (and (fx> ng 0) (fx= (len fcaps) 0)) (dfa/onepass-compile d (sx/prog-m fw) ng) nil)))
          (r/Ok (make-regex pattern (sx/prog-code fw) (sx/prog-ctab fw) (sx/prog-m fw) ng
                            (sx/prog-pf fw) (sx/prog-pf1 fw) (sx/prog-anch fw) (sx/prog-lit fw)
