@@ -151,6 +151,7 @@
                    ((fx= c2 101) (equal op "l.eq"))
                    ((fx= c2 102) (equal op "l.fix.word"))
                    ((fx= c2 103) (or (equal op "l.gt") (equal op "l.ge")))
+                   ((fx= c2 105) (equal op "l.i64.to.ptr"))
                    ((fx= c2 108) (or (equal op "l.load.imm") (equal op "l.load")))
                    ((fx= c2 110) (equal op "l.ne"))
                    ((fx= c2 117) (equal op "l.ult"))
@@ -244,6 +245,13 @@
          (atag (xa-air-v-op-tag a))
          (btag (xa-air-v-op-tag b)))
     (cond
+      ((and (not hi) (equal op "l.i64.to.ptr"))
+       (if (and (pairp args) (null (cdr args)) (eq atag 'var))
+         (cond
+           ((null attrs) (cat "#l.i64.to.ptr|0|" (xa-air-v-op-arg1 a)))
+           ((equal attrs '(("cap" "ffi"))) (cat "#l.i64.to.ptr|ffi|" (xa-air-v-op-arg1 a)))
+           (t nil))
+         nil))
       ((and (pairp args) (null (cdr args)) (eq atag 'var) (or hi (not (xa-air-opt-gvn-arith-op-p op))))
        (cat op ":" (xa-air-v-op-arg1 a)))
       ((and hi (equal op "h.is") (eq atag 'imm-kind) (eq btag 'var))
@@ -2893,3 +2901,53 @@
            (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "privileged"))
            (fns (xa-air-l-fix-effects-opts fns1 priv-p)))
       (xa-air-ok (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod) fns (xa-air-mod-attrs lmod))))))
+
+;; Computes constant byte offset `k * sc + disp` when `idx` is a constant i64 and result fits signed 32-bit.
+(def- xa-air-opt-l-idx-const-disp (idx-op sc-op disp-op ci64-m)
+  (let ((kc (xa-air-opt-l-op-const-i64 idx-op ci64-m)))
+    (if (or (null kc) (not (eq (xa-air-v-op-tag sc-op) 'imm-i)))
+      nil
+      (let* ((k (cdr kc))
+             (sc (xa-air-v-op-arg1 sc-op))
+             (d (if (null disp-op) 0 (if (eq (xa-air-v-op-tag disp-op) 'imm-i) (xa-air-v-op-arg1 disp-op) nil))))
+        (if (or (null d) (not (numberp k)) (not (numberp sc)) (not (numberp d))
+                (< k -2147483648) (> k 2147483647) (< sc 1) (> sc 8))
+          nil
+          (let ((comb (+ (* k sc) d)))
+            (if (and (>= comb -2147483648) (<= comb 2147483647)) (cons t comb) nil)))))))
+
+;; Folds `(l.loadx (type T) base (i k) (i sc) [(i d)])` to `(l.load (type T) base (i k*sc+d))`.
+(def xa-air-opt-l-fold-loadx-inst (dsts args facts isrc attrs ci64-m)
+  (let ((n (xa-list-len args)))
+    (if (or (fx< n 4) (fx> n 5) (not (eq (xa-air-v-op-tag (nth 0 args)) 'imm-type)))
+      nil
+      (let ((c (xa-air-opt-l-idx-const-disp (nth 2 args) (nth 3 args) (if (fx= n 5) (nth 4 args) nil) ci64-m)))
+        (if (null c) nil
+          (xa-air-mk-inst dsts "l.load" (list (nth 0 args) (nth 1 args) (list 'imm-i (cdr c))) facts isrc attrs))))))
+
+;; Folds `(l.storex (type T) base (i k) (i sc) [(i d)] val)` to `(l.store (type T) base (i k*sc+d) val)`.
+(def xa-air-opt-l-fold-storex-inst (args facts isrc attrs ci64-m)
+  (let ((n (xa-list-len args)))
+    (if (or (fx< n 5) (fx> n 6) (not (eq (xa-air-v-op-tag (nth 0 args)) 'imm-type)))
+      nil
+      (let ((c (xa-air-opt-l-idx-const-disp (nth 2 args) (nth 3 args) (if (fx= n 6) (nth 4 args) nil) ci64-m))
+            (val-op (if (fx= n 6) (nth 5 args) (nth 4 args))))
+        (if (null c) nil
+          (xa-air-mk-inst nil "l.store" (list (nth 0 args) (nth 1 args) (list 'imm-i (cdr c)) val-op) facts isrc attrs))))))
+
+;; Handles void instructions in `xa-air-opt-l-sr-insts`: tracks f64 box stores, folds const-idx `l.storex` -> `l.store`.
+(def xa-air-opt-l-sr-void-inst (insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext tmp-id acc chg
+                                iop iargs ifacts isrc iattrs ins sub-chg fit61-m alloc-m fstore-m)
+  (let* ((opstr (if (stringp iop) iop (str iop)))
+         (nalloc (if (equal opstr "h.case") (put (if (null alloc-m) (map) alloc-m) "__hcase__" t) alloc-m))
+         (nfstore
+           (cond
+             ((equal opstr "l.store") (xa-air-opt-l-update-fstore iargs valtbl nalloc))
+             ((and (not (null fstore-m)) (xa-air-opt-l-sr-kills-mem-p ins)) nil)
+             (t fstore-m)))
+         (next (if (and (eq nfstore fstore-m) (eq nalloc alloc-m)) ext (list fit61-m nalloc nfstore)))
+         (sxf (if (equal opstr "l.storex") (xa-air-opt-l-fold-storex-inst iargs ifacts isrc iattrs ci64-m) nil))
+         (ins1 (if (null sxf) ins sxf))
+         (schg1 (or sub-chg (not (null sxf)))))
+    (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst next tmp-id
+      (xa-air-opt-l-sr-acc insts i ins1 acc chg schg1) (or chg schg1))))
