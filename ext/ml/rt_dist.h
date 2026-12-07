@@ -115,6 +115,7 @@ static bool rt_dtype_to_nccl(RtDtype dt, ncclDataType_t *out) {
  * ------------------------------------------------------------------------- */
 
 #define RT_P2P_AR_MAX_WORLD 8
+#define RT_NCCL_COMM_EV_SLOTS 8
 
 typedef struct {
     bool active;
@@ -162,6 +163,17 @@ typedef struct {
     uint32_t fx_os_bytes;
     uint32_t fx_os_tmask;
     uint32_t fx_os_two;
+    /* Dedicated high-priority NCCL communication stream & lightweight event handoff */
+    CUstream nccl_comm_stream;
+    CUevent nccl_ev_compute_ready;
+    CUevent nccl_ev_done[RT_NCCL_COMM_EV_SLOTS];
+    bool nccl_ev_done_recorded[RT_NCCL_COMM_EV_SLOTS];
+    int nccl_last_done_slot_plus1; /* 0 = none, 1..RT_NCCL_COMM_EV_SLOTS = last recorded slot + 1 */
+    bool nccl_compute_waited;      /* true after st->cu.stream waited on an event from nccl_comm_stream */
+    CUdeviceptr bf16_send_buf;
+    size_t bf16_send_cap;
+    CUdeviceptr bf16_recv_buf;
+    size_t bf16_recv_cap;
 } RtDistGroup;
 
 static bool rt_streams_comm_idle(RtState *st);
@@ -288,6 +300,9 @@ static void rt_p2p_ar_on_stream_free(CUstream stream);
 static void rt_p2p_ar_on_stream_sync(CUstream stream);
 static bool rt_p2p_ar_order_before_graph(RtState *st, CUstream stream, char *errcode, char *errbuf, size_t errsz);
 static void rt_p2p_ar_unload_mod(RtState *st);
+static void rt_nccl_comm_free_group(RtState *st, RtDistGroup *pg);
+static bool rt_nccl_comm_order_sync_op(RtState *st, RtDistGroup *pg,
+                                       char *errcode, char *errbuf, size_t errsz);
 
 typedef struct {
     char magic[8];
@@ -977,6 +992,7 @@ static void rt_dist_cleanup_all(RtState *st) {
         if (g_dist_groups[i].active) {
             char ec[64] = {0}, eb[256] = {0};
             (void)rt_p2p_ar_free_group(st, &g_dist_groups[i], true, 2000, ec, eb, sizeof(eb));
+            rt_nccl_comm_free_group(st, &g_dist_groups[i]);
             rt_dist_close_group(&g_dist_groups[i]);
         }
     }
@@ -1013,6 +1029,7 @@ static bool dist_nccl_wait(RtState *st, RtDistGroup *pg, const char *what,
 static bool dist_nccl_preflight(RtState *st, RtDistGroup *pg, const DistPreflight *local,
                                 bool check_meta1, int64_t *out_numels,
                                 char *errcode, char *errbuf, size_t errsz) {
+    if (!rt_nccl_comm_order_sync_op(st, pg, errcode, errbuf, errsz)) return false;
     if (rt_fx_enabled(st)) return rt_fx_exchange(st, pg, local, check_meta1, out_numels, NULL, NULL, errcode, errbuf, errsz);
     int W = pg->world_size;
     if (out_numels) out_numels[pg->rank] = local->meta1;
@@ -1527,6 +1544,7 @@ static bool rt_dist_destroy(RtState *st, int pg_id, char *errcode, char *errbuf,
     }
     char ec[64] = {0}, eb[256] = {0};
     (void)rt_p2p_ar_free_group(st, &g_dist_groups[pg_id], true, 0, ec, eb, sizeof(eb));
+    rt_nccl_comm_free_group(st, &g_dist_groups[pg_id]);
     rt_dist_close_group(&g_dist_groups[pg_id]);
     rt_p2p_ar_clear_ctrl(pg_id);
     return true;
