@@ -72,7 +72,7 @@ import acr_tls_psk
 
 import result as res
 
-import exp.crypto_mlkem as kem
+import crypto_mlkem as kem
 
 # Format a decimal length or HTTP status on the wire.
 def acr_tls_msg__number_to_string(n: int) -> str:

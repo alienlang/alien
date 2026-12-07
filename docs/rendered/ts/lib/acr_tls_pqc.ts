@@ -50,7 +50,7 @@ import * as acr_tls_crypto from "./acr_tls_crypto";
 
 import * as r from "./result";
 
-import * as mldsa from "./exp/crypto_mldsa";
+import * as mldsa from "./crypto_mldsa";
 
 export namespace acr_tls_pqc {
   // export: tls-record-seal, tls-record-open, tls-next-traffic, tls-mldsa-level, tls-mldsa-scheme-kind, tls-mldsa-sign, tls-mldsa-verify, tls-pqc-self-check

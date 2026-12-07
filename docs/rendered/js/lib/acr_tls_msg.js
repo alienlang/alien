@@ -81,7 +81,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // import result as res
 
-// import exp.crypto_mlkem as kem
+// import crypto_mlkem as kem
 
 /** Format a decimal length or HTTP status on the wire. */
 /** @param {bigint} n @returns {string} */

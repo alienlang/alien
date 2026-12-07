@@ -26,7 +26,7 @@ pub mod acr_tls_asn1 {
 
     use result as r;
 
-    use exp::x509_pqc as pqc;
+    use x509_pqc as pqc;
 
     /// Compare ASCII DNS names case-insensitively without allocating normalized copies.
     // local
@@ -719,7 +719,7 @@ pub mod acr_tls_asn1 {
         }
     }
 
-    /// Decode an ML-DSA PKCS #8 key (seed, expandedKey or both, checked by exp.x509_pqc) to (cons 'mldsaNN seed);
+    /// Decode an ML-DSA PKCS #8 key (seed, expandedKey or both, checked by x509_pqc) to (cons 'mldsaNN seed);
     /// nil for an expanded-only key, since TLS signing needs the 32-byte seed.
     // local
     fn parse_pkcs8_mldsa(der: String) -> Option<(Symbol, String)> {

@@ -32,38 +32,38 @@ quic_mldsa_server_config(Level, Xi, Alpn) ->
 % !caps: !fs-ro
 % -spec quic_new_mldsa_server_config(integer(), string()) -> acr_quic:quicconfig() | nil.
 quic_new_mldsa_server_config(Level, Alpn) ->
-    quic_mldsa_server_config(Level, exp_crypto_secret:csprng_bytes(32), Alpn).
+    quic_mldsa_server_config(Level, crypto_secret:csprng_bytes(32), Alpn).
 
 %% Best-effort mlock'ed SecretBuf holding a copy of a 32-byte (SHA-256) or 48-byte (SHA-384) 1-RTT traffic secret;
 %% the caller's str is not wiped.
 % !caps: (!ffi !fs-ro)
-% -spec quic_secret_vault(string()) -> exp_crypto_secret:secretbuf().
+% -spec quic_secret_vault(string()) -> crypto_secret:secretbuf().
 quic_secret_vault(Secret) ->
     case al_truthy(acr_quic_crypto:quic_secret_len_ok(Secret)) of
-        true -> exp_crypto_secret:secret_lock_bang(exp_crypto_secret:secret_from_bytes(Secret));
+        true -> crypto_secret:secret_lock_bang(crypto_secret:secret_from_bytes(Secret));
         false -> error("acr_quic_pqc: 1-RTT traffic secret must be 32 or 48 bytes")
     end.
 
 %% RFC 9001 Section 6.1 key update of a vaulted secret: the next-phase secret (same length and hash) in a new
 %% vault, after the previous phase is wiped, audited and unmapped; only the returned handle stays valid.
 % !caps: (!ffi !fs-ro)
-% -spec quic_ku_vault_next_bang(exp_crypto_secret:secretbuf()) -> exp_crypto_secret:secretbuf().
+% -spec quic_ku_vault_next_bang(crypto_secret:secretbuf()) -> crypto_secret:secretbuf().
 quic_ku_vault_next_bang(V) ->
-    Nx = quic_secret_vault(exp_crypto_secret:secret_with_bytes(V, fun(B) -> acr_quic_crypto:quic_ku_secret(B) end)),
-    _F = exp_crypto_secret:secret_free_bang(V),
+    Nx = quic_secret_vault(crypto_secret:secret_with_bytes(V, fun(B) -> acr_quic_crypto:quic_ku_secret(B) end)),
+    _F = crypto_secret:secret_free_bang(V),
     Nx.
 
 %% RFC 9001 Section 5.1 packet protection material (key iv hp) of a vaulted secret for cipher.
 % !caps: !ffi
-% -spec quic_vault_packet_keys(integer(), exp_crypto_secret:secretbuf()) -> list(string()).
+% -spec quic_vault_packet_keys(integer(), crypto_secret:secretbuf()) -> list(string()).
 quic_vault_packet_keys(Cipher, V) ->
-    exp_crypto_secret:secret_with_bytes(V, fun(B) -> acr_quic_crypto:quic_packet_keys(Cipher, B) end).
+    crypto_secret:secret_with_bytes(V, fun(B) -> acr_quic_crypto:quic_packet_keys(Cipher, B) end).
 
 %% Connection teardown: wipe, audit and unmap every vaulted secret; returns t.
 % !caps: !ffi
-% -spec quic_vault_scrub_all_bang(list(exp_crypto_secret:secretbuf())) -> boolean().
+% -spec quic_vault_scrub_all_bang(list(crypto_secret:secretbuf())) -> boolean().
 quic_vault_scrub_all_bang(Vs) ->
-    exp_crypto_secret:secret_free_all_bang(Vs).
+    crypto_secret:secret_free_all_bang(Vs).
 
 %% Alien semantics helpers
 

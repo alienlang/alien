@@ -1158,7 +1158,7 @@ pub fn xat_check_p16a(cli_bin: Val, comp: Val, td: Val) -> Val {
     )
 }
 
-/// Return the Phase 17A macro fixture: a module macro builds, from quoted lists (the exp.flac_frame shape), a loop over
+/// Return the Phase 17A macro fixture: a module macro builds, from quoted lists (the flac_frame shape), a loop over
 /// the module's hand-written `-> !i64-vec` helper; resolved at its expansion site, the helper updates in place.
 pub fn xat_p16a_mac_src() -> Val {
     string_join(

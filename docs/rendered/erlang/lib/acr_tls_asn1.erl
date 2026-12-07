@@ -753,14 +753,14 @@ parse_pkcs8_key(Der) ->
         end
     end.
 
-%% Decode an ML-DSA PKCS #8 key (seed, expandedKey or both, checked by exp.x509_pqc) to (cons 'mldsaNN seed);
+%% Decode an ML-DSA PKCS #8 key (seed, expandedKey or both, checked by x509_pqc) to (cons 'mldsaNN seed);
 %% nil for an expanded-only key, since TLS signing needs the 32-byte seed.
 % local
 % -spec parse_pkcs8_mldsa(string()) -> {atom(), string()} | nil.
 parse_pkcs8_mldsa(Der) ->
-    case exp_x509_pqc:mldsa_pkcs8_decode(Der) of
-        _ -> case (al_len(exp_x509_pqc:mldsaprivkey_seed(k)) =:= 32) of
-            true -> al_cons(exp_x509_pqc:mldsa_kind(exp_x509_pqc:mldsaprivkey_level(k)), exp_x509_pqc:mldsaprivkey_seed(k));
+    case x509_pqc:mldsa_pkcs8_decode(Der) of
+        _ -> case (al_len(x509_pqc:mldsaprivkey_seed(k)) =:= 32) of
+            true -> al_cons(x509_pqc:mldsa_kind(x509_pqc:mldsaprivkey_level(k)), x509_pqc:mldsaprivkey_seed(k));
             false -> nil
         end;
         _ -> nil;
@@ -1139,11 +1139,11 @@ x509_mldsa_alg_level(Buf, Alg) ->
     V = al_sub(Buf, al_nth(1, Alg), al_nth(2, Alg)),
     case (not (al_len(V) =:= 11)) of
         true -> 0;
-        false -> case (V =:= al_sub(exp_x509_pqc:mldsa_alg_id_der(44), 2, 13)) of
+        false -> case (V =:= al_sub(x509_pqc:mldsa_alg_id_der(44), 2, 13)) of
             true -> 44;
-            false -> case (V =:= al_sub(exp_x509_pqc:mldsa_alg_id_der(65), 2, 13)) of
+            false -> case (V =:= al_sub(x509_pqc:mldsa_alg_id_der(65), 2, 13)) of
                 true -> 65;
-                false -> case (V =:= al_sub(exp_x509_pqc:mldsa_alg_id_der(87), 2, 13)) of
+                false -> case (V =:= al_sub(x509_pqc:mldsa_alg_id_der(87), 2, 13)) of
                     true -> 87;
                     false -> 0
                 end
@@ -1162,7 +1162,7 @@ x509_signature_kind(Buf, Alg) ->
         false ->
             V = al_sub(Buf, al_nth(1, Oid), al_nth(2, Oid)),
             case (Lvl > 0) of
-                true -> exp_x509_pqc:mldsa_kind(Lvl);
+                true -> x509_pqc:mldsa_kind(Lvl);
                 false -> case (V =:= (bytes_byte(43) ++ bytes_byte(101) ++ bytes_byte(112))) of
                     true -> ed25519;
                     false -> case (V =:= (bytes_byte(42) ++ bytes_byte(134) ++ bytes_byte(72) ++ bytes_byte(206) ++ bytes_byte(61) ++ bytes_byte(4) ++ bytes_byte(3) ++ bytes_byte(2))) of
@@ -1234,8 +1234,8 @@ x509_parse_spki(Buf, Spki) ->
                 false ->
                     Ov = al_sub(Buf, al_nth(1, Oid), al_nth(2, Oid)),
                     case (Lvl > 0) of
-                        true -> case (al_len(Key) =:= exp_x509_pqc:mldsa_pk_len(Lvl)) of
-                            true -> make_x509publickey(exp_x509_pqc:mldsa_kind(Lvl), Key, 0);
+                        true -> case (al_len(Key) =:= x509_pqc:mldsa_pk_len(Lvl)) of
+                            true -> make_x509publickey(x509_pqc:mldsa_kind(Lvl), Key, 0);
                             false -> nil
                         end;
                         false -> case (Ov =:= (bytes_byte(43) ++ bytes_byte(101) ++ bytes_byte(112))) of

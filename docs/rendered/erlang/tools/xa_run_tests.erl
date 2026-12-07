@@ -37,7 +37,7 @@
 %% Immutable runner configuration map.
 -type xrt_cfg() :: #{string() => any()}.
 
-%% Convert a dynamic exp.sh ExecRes vector into a statically checked #(rc stdout stderr) tuple.
+%% Convert a dynamic sh ExecRes vector into a statically checked #(rc stdout stderr) tuple.
 % -spec xrt_as_cmd_res(list(any())) -> xrt_cmd_res().
 xrt_as_cmd_res(R) ->
     al_vec([al_at(R, 0), al_at(R, 1), al_at(R, 2)]).
@@ -90,8 +90,8 @@ xrt_safe_home_p(Home) ->
         (bytes_find_byte(Home, 0, 0) < 0) andalso
         (bytes_find_byte(Home, 0, 10) < 0) andalso
         (bytes_find_byte(Home, 0, 13) < 0) andalso
-        (not al_truthy(exp_str:ends_with(Home, "/.."))) andalso
-        (not al_truthy(exp_str:contains(Home, "/../")))).
+        (not al_truthy(str:ends_with(Home, "/.."))) andalso
+        (not al_truthy(str:contains(Home, "/../")))).
 
 %% Build the augmented PATH including rootless user tool directories.
 xrt_augment_path(Home, BasePath) ->
@@ -102,7 +102,7 @@ xrt_augment_path(Home, BasePath) ->
     case (not al_truthy(xrt_safe_home_p(Home))) of
         true -> Base;
         false ->
-            exp_str:join_nonempty(
+            str:join_nonempty(
                 [
                     (Home ++ "/.local/bin"),
                     (Home ++ "/.local/lean4/bin"),
@@ -121,9 +121,9 @@ xrt_repo_root_p(Dir) ->
         true ->
             case (al_len(Dir) > 0) of
                 true ->
-                    case al_truthy(exp_sh:file_p(exp_sh:path_join(Dir, "src/xa_ir_asm.aln"))) of
+                    case al_truthy(sh:file_p(sh:path_join(Dir, "src/xa_ir_asm.aln"))) of
                         true ->
-                            exp_sh:file_p(exp_sh:path_join(Dir, "tools/xa_cli.aln"));
+                            sh:file_p(sh:path_join(Dir, "tools/xa_cli.aln"));
                         false -> nil
                     end;
                 false -> nil
@@ -139,7 +139,7 @@ xrt_walk_up_repo(Dir, Depth) ->
         true -> nil;
         false -> case al_truthy(xrt_repo_root_p(Dir)) of
             true -> Dir;
-            false -> Parent = exp_sh:dirname(Dir),
+            false -> Parent = sh:dirname(Dir),
             case (Parent =:= Dir) of
                 true -> nil;
                 false -> xrt_walk_up_repo(Parent, al_wrap((Depth - 1)))
@@ -158,8 +158,8 @@ xrt_which_in_dirs(Name, Dirs) ->
             case ((al_len(D) =:= 0) orelse (not (al_at(D, 0) =:= 47))) of
                 true -> xrt_which_in_dirs(Name, al_cdr(Dirs));
                 false ->
-                    P = exp_sh:path_join(D, Name),
-                    case (al_truthy(exp_sh:file_p(P)) andalso al_truthy(exp_sh:exec_p(P))) of
+                    P = sh:path_join(D, Name),
+                    case (al_truthy(sh:file_p(P)) andalso al_truthy(sh:exec_p(P))) of
                         true -> P;
                         false -> xrt_which_in_dirs(Name, al_cdr(Dirs))
                     end
@@ -174,11 +174,11 @@ xrt_which_in_path(Name, SearchPath) ->
         (al_len(Name) =:= 0) orelse
         (Name =:= ".") orelse
         (Name =:= "..") orelse
-        al_truthy(exp_str:contains(Name, "/"))) of
+        al_truthy(str:contains(Name, "/"))) of
         true -> nil;
         false -> case ((not is_list(SearchPath)) orelse (al_len(SearchPath) =:= 0)) of
             true -> nil;
-            false -> xrt_which_in_dirs(Name, exp_str:split_char(SearchPath, ":"))
+            false -> xrt_which_in_dirs(Name, str:split_char(SearchPath, ":"))
         end
     end.
 
@@ -190,11 +190,11 @@ xrt_self_exe(Argv0, BasePath) ->
     case (is_list(Lnk) andalso
         (al_len(Lnk) > 1) andalso
         (al_at(Lnk, 0) =:= 47) andalso
-        al_truthy(exp_sh:file_p(Lnk))) of
+        al_truthy(sh:file_p(Lnk))) of
         true -> Lnk;
-        false -> case ((al_len(Argv0) > 0) andalso al_truthy(exp_str:contains(Argv0, "/"))) of
-            true -> Rp = exp_sh:realpath(Argv0),
-            case (is_list(Rp) andalso al_truthy(exp_sh:file_p(Rp))) of
+        false -> case ((al_len(Argv0) > 0) andalso al_truthy(str:contains(Argv0, "/"))) of
+            true -> Rp = sh:realpath(Argv0),
+            case (is_list(Rp) andalso al_truthy(sh:file_p(Rp))) of
                 true -> Rp;
                 false -> ""
             end;
@@ -214,11 +214,11 @@ xrt_self_exe(Argv0, BasePath) ->
 % -spec xrt_detect_repo_root(string() | nil, string(), string(), string() | nil) -> string().
 xrt_detect_repo_root(EnvRepo, CurDir, SelfExe, EnvScript) ->
     DSp = case ((not (EnvScript =:= nil orelse EnvScript =:= [])) andalso (al_len(EnvScript) > 0)) of
-        true -> exp_sh:dirname(EnvScript);
+        true -> sh:dirname(EnvScript);
         false -> ""
     end,
     D1 = case (al_len(SelfExe) > 0) of
-        true -> exp_sh:dirname(SelfExe);
+        true -> sh:dirname(SelfExe);
         false -> ""
     end,
     case ((not (EnvRepo =:= nil orelse EnvRepo =:= [])) andalso
@@ -268,15 +268,15 @@ xrt_plain_reg_file_p(Path) ->
 % !caps: !fs-ro
 xrt_filter_dir_files(AbsDir, RelDir, Entries, Pfx, Sfx, Excl, Acc) ->
     case (Entries =:= nil orelse Entries =:= []) of
-        true -> exp_str:sort_strings(Acc);
+        true -> str:sort_strings(Acc);
         false ->
             Nm = al_car(Entries),
             case ((al_len(Nm) > 0) andalso
                 (not (al_at(Nm, 0) =:= 46)) andalso
-                ((al_len(Pfx) =:= 0) orelse al_truthy(exp_str:starts_with(Nm, Pfx))) andalso
-                ((al_len(Sfx) =:= 0) orelse al_truthy(exp_str:ends_with(Nm, Sfx))) andalso
+                ((al_len(Pfx) =:= 0) orelse al_truthy(str:starts_with(Nm, Pfx))) andalso
+                ((al_len(Sfx) =:= 0) orelse al_truthy(str:ends_with(Nm, Sfx))) andalso
                 ((Excl =:= nil orelse Excl =:= []) orelse (not (Nm =:= Excl))) andalso
-                al_truthy(exp_sh:file_p(exp_sh:path_join(AbsDir, Nm)))) of
+                al_truthy(sh:file_p(sh:path_join(AbsDir, Nm)))) of
                 true ->
                     xrt_filter_dir_files(
                         AbsDir,
@@ -285,7 +285,7 @@ xrt_filter_dir_files(AbsDir, RelDir, Entries, Pfx, Sfx, Excl, Acc) ->
                         Pfx,
                         Sfx,
                         Excl,
-                        al_cons(exp_sh:path_join(RelDir, Nm), Acc)
+                        al_cons(sh:path_join(RelDir, Nm), Acc)
                     );
                 false -> xrt_filter_dir_files(AbsDir, RelDir, al_cdr(Entries), Pfx, Sfx, Excl, Acc)
             end
@@ -294,8 +294,8 @@ xrt_filter_dir_files(AbsDir, RelDir, Entries, Pfx, Sfx, Excl, Acc) ->
 %% List sorted repo-relative regular files under rel-dir matching optional prefix, suffix, and exclusion.
 % !caps: !fs-ro
 xrt_list_matching_files(RepoRoot, RelDir, Pfx, Sfx, Excl) ->
-    AbsDir = exp_sh:path_join(RepoRoot, RelDir),
-    case (not al_truthy(exp_sh:dir_p(AbsDir))) of
+    AbsDir = sh:path_join(RepoRoot, RelDir),
+    case (not al_truthy(sh:dir_p(AbsDir))) of
         true -> nil;
         false -> xrt_filter_dir_files(AbsDir, RelDir, sys_readdir(AbsDir), Pfx, Sfx, Excl, nil)
     end.
@@ -340,7 +340,7 @@ xrt_str_list_to_set(Xs, Acc) ->
         false -> xrt_str_list_to_set(al_cdr(Xs), al_put(Acc, al_car(Xs), true))
     end.
 
-%% Read requested environment variables directly from /proc/self/environ without forking, falling back to exp.sh/getenv-many.
+%% Read requested environment variables directly from /proc/self/environ without forking, falling back to sh/getenv-many.
 % local
 % !caps: (!fs-ro !exec !try)
 % -spec xrt_getenv_many(xrt_str_list()) -> #{string() => string()}.
@@ -350,7 +350,7 @@ xrt_getenv_many(Names) ->
         true ->
             Buf = al_at(R, 1),
             xrt_parse_proc_env_loop(Buf, 0, al_len(Buf), xrt_str_list_to_set(Names, #{}), #{});
-        false -> exp_sh:getenv_many(Names)
+        false -> sh:getenv_many(Names)
     end.
 
 %% Load runner environment variables without forking when procfs is available and construct the immutable config map.
@@ -391,7 +391,7 @@ xrt_build_config(Argv0) ->
         false -> nil
     end,
     Repo = xrt_detect_repo_root(EnvRepo, Cur, SelfExe, EnvScript),
-    ScriptPath = exp_str:join_nonempty([exp_sh:path_join(Repo, "build"), AugPath], ":"),
+    ScriptPath = str:join_nonempty([sh:path_join(Repo, "build"), AugPath], ":"),
     CcVal = case maps:is_key("CC", Envm) of
         true -> maps:get("CC", Envm, nil);
         false -> "cc"
@@ -419,7 +419,7 @@ xrt_build_config(Argv0) ->
     NeedCd = (not (Cur =:= Repo)),
     #{"repo" => Repo, "cwd" => Cur, "need-cd" => NeedCd, "self-exe" => SelfExe, "home" => Home, "aug-path" => AugPath, "script-path" => ScriptPath, "cc" => CcVal, "make" => MakeVal, "full-a64" => FullA64, "deps-done" => DepsDone, "has-env-jobs" => HasEnvJobs, "env-jobs" => EnvJobs, "has-omp-env" => HasOmpEnv}.
 
-%% Declare CLI option specs parsed by exp.cli (keeping jobs as string for strict 1..9999 validation).
+%% Declare CLI option specs parsed by cli (keeping jobs as string for strict 1..9999 validation).
 xrt_cli_specs() ->
     [
         ["jobs", str, "-j", nil, "Max parallel jobs (1..9999; default auto 1..8)"],
@@ -429,13 +429,13 @@ xrt_cli_specs() ->
         ["full", flag, nil, nil, "Include long fuzz and DST suites (web only)"]
     ].
 
-%% Format the concise usage string plus exp.cli option details.
+%% Format the concise usage string plus cli option details.
 xrt_usage_text(Prog) ->
     P = case (is_list(Prog) andalso (al_len(Prog) > 0)) of
         true -> Prog;
         false -> "alien-runner"
     end,
-    ("usage: " ++ P ++ " [-j N|--jobs N] [deps|test|web|examples|verify|all|fuzz|summary-selftest]\n\n" ++ exp_cli:format_usage(P, "Native Alien test, examples, and verification runner.", xrt_cli_specs())).
+    ("usage: " ++ P ++ " [-j N|--jobs N] [deps|test|web|examples|verify|all|fuzz|summary-selftest]\n\n" ++ cli:format_usage(P, "Native Alien test, examples, and verification runner.", xrt_cli_specs())).
 
 %% Scan past leading '0' bytes in an all-digit string, returning the index of the first non-zero digit.
 xrt_skip_zeros(Raw, I, N) ->
@@ -449,9 +449,9 @@ xrt_skip_zeros(Raw, I, N) ->
 
 %% Strictly validate a jobs string (digits only, 1..9999 after stripping leading zeros) without huge-int noise.
 xrt_validate_jobs(Raw) ->
-    case ((not is_list(Raw)) orelse (not al_truthy(exp_str:digits_p(Raw)))) of
+    case ((not is_list(Raw)) orelse (not al_truthy(str:digits_p(Raw)))) of
         true ->
-            exp_cli:err(
+            cli:err(
                 ("ERROR: invalid jobs value '" ++ case is_list(Raw) of
                     true -> Raw;
                     false -> ""
@@ -463,13 +463,13 @@ xrt_validate_jobs(Raw) ->
             Norm = al_sub(Raw, Nz, N),
             Nl = al_len(Norm),
             case (Nl > 4) of
-                true -> exp_cli:err(("ERROR: invalid jobs value '" ++ Raw ++ "' (expected positive integer 1..9999)"));
+                true -> cli:err(("ERROR: invalid jobs value '" ++ Raw ++ "' (expected positive integer 1..9999)"));
                 false -> case (Nl =:= 0) of
-                    true -> exp_cli:err(("ERROR: invalid jobs value '" ++ Raw ++ "' (expected positive integer >= 1)"));
+                    true -> cli:err(("ERROR: invalid jobs value '" ++ Raw ++ "' (expected positive integer >= 1)"));
                     false -> V = al_int(Norm),
                     case (V < 1) of
-                        true -> exp_cli:err(("ERROR: invalid jobs value '" ++ Raw ++ "' (expected positive integer >= 1)"));
-                        false -> exp_cli:ok(V)
+                        true -> cli:err(("ERROR: invalid jobs value '" ++ Raw ++ "' (expected positive integer >= 1)"));
+                        false -> cli:ok(V)
                     end
                 end
             end
@@ -478,9 +478,9 @@ xrt_validate_jobs(Raw) ->
 %% Strictly validate a --gc-size or --gc-thresh value (unsigned decimal integer 0..4294967296).
 xrt_validate_gc_opt(Flag, Raw) ->
     case (Raw =:= nil orelse Raw =:= []) of
-        true -> exp_cli:ok(nil);
-        false -> case ((not is_list(Raw)) orelse (not al_truthy(exp_str:digits_p(Raw)))) of
-            true -> exp_cli:err(
+        true -> cli:ok(nil);
+        false -> case ((not is_list(Raw)) orelse (not al_truthy(str:digits_p(Raw)))) of
+            true -> cli:err(
                 ("ERROR: invalid value '" ++ case is_list(Raw) of
                     true -> Raw;
                     false -> ""
@@ -490,13 +490,13 @@ xrt_validate_gc_opt(Flag, Raw) ->
             Nz = xrt_skip_zeros(Raw, 0, N),
             Norm = al_sub(Raw, Nz, N),
             case (al_len(Norm) =:= 0) of
-                true -> exp_cli:ok(0);
+                true -> cli:ok(0);
                 false -> case (al_len(Norm) > 10) of
-                    true -> exp_cli:err(("ERROR: invalid value '" ++ Raw ++ "' for '" ++ Flag ++ "' (expected integer 0..4294967296)"));
+                    true -> cli:err(("ERROR: invalid value '" ++ Raw ++ "' for '" ++ Flag ++ "' (expected integer 0..4294967296)"));
                     false -> V = al_int(Norm),
                     case (V > 4294967296) of
-                        true -> exp_cli:err(("ERROR: invalid value '" ++ Raw ++ "' for '" ++ Flag ++ "' (expected integer 0..4294967296)"));
-                        false -> exp_cli:ok(V)
+                        true -> cli:err(("ERROR: invalid value '" ++ Raw ++ "' for '" ++ Flag ++ "' (expected integer 0..4294967296)"));
+                        false -> cli:ok(V)
                     end
                 end
             end
@@ -506,12 +506,12 @@ xrt_validate_gc_opt(Flag, Raw) ->
 %% Reject `--gc-size=...` or `--gc-thresh=...` forms before `--` because ELF `_start` only accepts space-separated values.
 xrt_check_raw_gc_eq(Args) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> exp_cli:ok(true);
+        true -> cli:ok(true);
         false -> case (al_car(Args) =:= "--") of
-            true -> exp_cli:ok(true);
-            false -> case (al_truthy(exp_str:starts_with(al_car(Args), "--gc-size=")) orelse
-                al_truthy(exp_str:starts_with(al_car(Args), "--gc-thresh="))) of
-                true -> exp_cli:err(("ERROR: unsupported syntax '" ++ al_car(Args) ++ "' (use space-separated --gc-size N / --gc-thresh N)"));
+            true -> cli:ok(true);
+            false -> case (al_truthy(str:starts_with(al_car(Args), "--gc-size=")) orelse
+                al_truthy(str:starts_with(al_car(Args), "--gc-thresh="))) of
+                true -> cli:err(("ERROR: unsupported syntax '" ++ al_car(Args) ++ "' (use space-separated --gc-size N / --gc-thresh N)"));
                 false -> xrt_check_raw_gc_eq(al_cdr(Args))
             end
         end
@@ -528,12 +528,12 @@ xrt_parse_cpu_range_list(Parts, PrevHi, Acc) ->
                 false -> lists:reverse(Acc)
             end;
         false ->
-            Seg = exp_str:trim(al_car(Parts)),
-            Dash = exp_str:index_of(Seg, "-"),
+            Seg = str:trim(al_car(Parts)),
+            Dash = str:index_of(Seg, "-"),
             case (al_len(Seg) =:= 0) of
                 true -> nil;
                 false -> case (Dash < 0) of
-                    true -> case al_truthy(exp_str:digits_p(Seg)) of
+                    true -> case al_truthy(str:digits_p(Seg)) of
                         true ->
                             V = al_int(Seg),
                             case ((V >= 0) andalso (V =< 65536) andalso (V > PrevHi)) of
@@ -546,8 +546,8 @@ xrt_parse_cpu_range_list(Parts, PrevHi, Acc) ->
                     HiS = al_sub(Seg, al_wrap((Dash + 1)), al_len(Seg)),
                     case ((al_len(LoS) > 0) andalso
                         (al_len(HiS) > 0) andalso
-                        al_truthy(exp_str:digits_p(LoS)) andalso
-                        al_truthy(exp_str:digits_p(HiS))) of
+                        al_truthy(str:digits_p(LoS)) andalso
+                        al_truthy(str:digits_p(HiS))) of
                         true ->
                             Lo = al_int(LoS),
                             Hi = al_int(HiS),
@@ -609,7 +609,7 @@ xrt_intersect_cpu_ranges(A, B, Acc) ->
 xrt_extract_cpus_allowed(Txt) ->
     Key = "\nCpus_allowed_list:",
     Klen = al_len(Key),
-    P0 = case al_truthy(exp_str:starts_with(Txt, "Cpus_allowed_list:")) of
+    P0 = case al_truthy(str:starts_with(Txt, "Cpus_allowed_list:")) of
         true -> 18;
         false ->
             Hit = string_find(Txt, Key, 0),
@@ -626,7 +626,7 @@ xrt_extract_cpus_allowed(Txt) ->
                 true -> al_len(Txt);
                 false -> Nl
             end,
-            Val = exp_str:trim(al_sub(Txt, P0, End)),
+            Val = str:trim(al_sub(Txt, P0, End)),
             case (al_len(Val) > 0) of
                 true -> Val;
                 false -> nil
@@ -646,16 +646,16 @@ xrt_detect_affinity_cpus() ->
             case (AllowedS =:= nil orelse AllowedS =:= []) of
                 true -> -1;
                 false ->
-                    Allowed = xrt_parse_cpu_range_list(exp_str:split_char(AllowedS, ","), -1, nil),
+                    Allowed = xrt_parse_cpu_range_list(str:split_char(AllowedS, ","), -1, nil),
                     case (Allowed =:= nil orelse Allowed =:= []) of
                         true -> -1;
                         false ->
                             Ro = al_try(fun() -> read_file("/sys/devices/system/cpu/online") end),
                             Online = case ((is_tuple(Ro) andalso element(1, Ro) =:= al_vec) andalso (al_at(Ro, 0) =:= ok)) of
                                 true ->
-                                    Ot = exp_str:trim(al_at(Ro, 1)),
+                                    Ot = str:trim(al_at(Ro, 1)),
                                     case (al_len(Ot) > 0) of
-                                        true -> xrt_parse_cpu_range_list(exp_str:split_char(Ot, ","), -1, nil);
+                                        true -> xrt_parse_cpu_range_list(str:split_char(Ot, ","), -1, nil);
                                         false -> nil
                                     end;
                                 false -> nil
@@ -679,7 +679,7 @@ xrt_detect_jobs_with(HasOmpEnv) ->
     end,
     N = case (FastN > 0) of
         true -> FastN;
-        false -> exp_sh:nproc()
+        false -> sh:nproc()
     end,
     case (N < 1) of
         true -> 4;
@@ -689,7 +689,7 @@ xrt_detect_jobs_with(HasOmpEnv) ->
         end
     end.
 
-%% Auto-detect default parallel job count honoring process CPU affinity (falling back to exp.sh/nproc), clamped to 1..8.
+%% Auto-detect default parallel job count honoring process CPU affinity (falling back to sh/nproc), clamped to 1..8.
 % !caps: (!fs-ro !exec !try)
 xrt_detect_jobs() ->
     xrt_detect_jobs_with(nil).
@@ -715,11 +715,11 @@ xrt_valid_cmd_p(Cmd) ->
         (Cmd =:= "fuzz") orelse
         (Cmd =:= "summary-selftest")).
 
-%% System-path optional tools probed strictly via exp.sh/sys-which.
+%% System-path optional tools probed strictly via sh/sys-which.
 xrt_sys_tools() ->
     ["as", "ld", "objdump", "ldd", "python3", "node", "gcc"].
 
-%% PATH/user-dir optional tools probed via exp.sh/which (with specialized probes for lean and qemu-aarch64).
+%% PATH/user-dir optional tools probed via sh/which (with specialized probes for lean and qemu-aarch64).
 xrt_path_tools() ->
     ["rustc", "cargo", "lean", "make", "timeout", "qemu-aarch64", "go", "erlc", "erl"].
 
@@ -763,7 +763,7 @@ xrt_deps_sys_loop(Tools) ->
         true -> nil;
         false ->
             Tname = al_car(Tools),
-            Hit = exp_sh:sys_which(Tname),
+            Hit = sh:sys_which(Tname),
             case is_list(Hit) of
                 true -> print(("  found    " ++ Tname ++ ": " ++ Hit));
                 false -> print(("  MISSING  " ++ Tname ++ " (dependent checks will [SKIP]; checked /usr/bin, /bin, /usr/local/bin, ~/.local/bin)"))
@@ -793,8 +793,8 @@ xrt_deps_bins_loop(RepoRoot, Bins, MissingRev) ->
         true -> lists:reverse(MissingRev);
         false ->
             B = al_car(Bins),
-            P = exp_sh:path_join(RepoRoot, ("build/" ++ B)),
-            case (al_truthy(exp_sh:file_p(P)) andalso al_truthy(exp_sh:exec_p(P))) of
+            P = sh:path_join(RepoRoot, ("build/" ++ B)),
+            case (al_truthy(sh:file_p(P)) andalso al_truthy(sh:exec_p(P))) of
                 true -> xrt_deps_bins_loop(RepoRoot, al_cdr(Bins), MissingRev);
                 false ->
                     print(("  MISSING  build/" ++ B ++ " (REQUIRED: build it first, see Makefile)")),
@@ -853,7 +853,7 @@ xrt_emit_output(St, Text) ->
                 al_at(St, 1),
                 al_at(St, 2),
                 true,
-                xrt_emit_output_lines(exp_str:split_lines(Text), al_at(St, 4))
+                xrt_emit_output_lines(str:split_lines(Text), al_at(St, 4))
             ]);
             false -> xrt_write_stdout(Text),
             St
@@ -923,7 +923,7 @@ xrt_record_step(St, Label, Combined, Rc, DurStr, LogSave) ->
     St2 = xrt_emit_output(St1, Combined),
     Skips = case ((string_find(Combined, "[SKIP]", 0) >= 0) orelse
         (string_find(Combined, "elf_vs_gas=SKIPPED(", 0) >= 0)) of
-        true -> exp_testkit:skip_scan(Combined);
+        true -> testkit:skip_scan(Combined);
         false -> nil
     end,
     Nsk = al_len(Skips),
@@ -935,7 +935,7 @@ xrt_record_step(St, Label, Combined, Rc, DurStr, LogSave) ->
         true -> St3 = xrt_emit_line(St2, ("[FAIL] " ++ Label ++ " (rc=" ++ al_str(Rc) ++ ")")),
         al_vec([al_cons(Label, al_at(St3, 0)), al_at(St3, 1), al_at(St3, 2), al_at(St3, 3), al_at(St3, 4)]);
         false -> case (Nsk > 0) of
-            true -> Tools = exp_testkit:skip_tools(Skips),
+            true -> Tools = testkit:skip_tools(Skips),
             ToolsDisp = case (al_len(Tools) > 0) of
                 true -> Tools;
                 false -> "see [SKIP] lines"
@@ -1061,7 +1061,7 @@ xrt_def_keyword_p(Kw) ->
                                                                 _ ->
                                                                     case (al_len(Kw) >= 4) of
                                                                         true ->
-                                                                            case al_truthy(exp_str:starts_with(Kw, "def-")) of
+                                                                            case al_truthy(str:starts_with(Kw, "def-")) of
                                                                                 true ->
                                                                                     xrt_all_def_dash_p(Kw, 4, al_len(Kw));
                                                                                 false -> nil
@@ -1238,7 +1238,7 @@ xrt_collect_def_names_lines(Lines, St, Acc) ->
 % -spec xrt_drop_shebang(xrt_str_list()) -> xrt_str_list().
 xrt_drop_shebang(Lines) ->
     case ((not (Lines =:= nil orelse Lines =:= [])) andalso
-        al_truthy(exp_str:starts_with(al_car(Lines), "#!"))) of
+        al_truthy(str:starts_with(al_car(Lines), "#!"))) of
         true -> al_cdr(Lines);
         false -> Lines
     end.
@@ -1252,12 +1252,12 @@ xrt_collect_def_names_files(RootDir, RelFiles, Acc, Bad) ->
         true -> {values, Acc, Bad};
         false ->
             Rel = al_car(RelFiles),
-            Full = exp_sh:path_join(RootDir, Rel),
-            Src = case al_truthy(exp_sh:file_p(Full)) of
+            Full = sh:path_join(RootDir, Rel),
+            Src = case al_truthy(sh:file_p(Full)) of
                 true -> read_file(Full);
                 false -> ""
             end,
-            {values, Acc2, St} = xrt_collect_def_names_lines(xrt_drop_shebang(exp_str:split_lines(Src)), 0, Acc),
+            {values, Acc2, St} = xrt_collect_def_names_lines(xrt_drop_shebang(str:split_lines(Src)), 0, Acc),
             xrt_collect_def_names_files(
                 RootDir,
                 al_cdr(RelFiles),
@@ -1293,7 +1293,7 @@ xrt_find_sorted_dups(Xs, Prev, PrevDup, Allow, Acc) ->
 %% Compute sorted unique duplicate definition names from an unsorted list of extracted names.
 % -spec xrt_dup_names_only(xrt_str_list()) -> xrt_str_list().
 xrt_dup_names_only(Names) ->
-    xrt_find_sorted_dups(exp_str:sort_strings(Names), nil, nil, xrt_dup_defs_allow(), nil).
+    xrt_find_sorted_dups(str:sort_strings(Names), nil, nil, xrt_dup_defs_allow(), nil).
 
 %% Check each tools/*.aln file individually for duplicate top-level definitions and unterminated literals.
 % !caps: !fs-ro
@@ -1441,11 +1441,11 @@ xrt_parse_stage0_lists(Lines, Sec, SeenV, VmnRev, SeenN, NatRev) ->
         true -> {values, lists:reverse(VmnRev), lists:reverse(NatRev)};
         false ->
             Ln = al_car(Lines),
-            Sec2 = case al_truthy(exp_str:contains(Ln, "(def xat-stage0-vm-names")) of
+            Sec2 = case al_truthy(str:contains(Ln, "(def xat-stage0-vm-names")) of
                 true -> 1;
-                false -> case al_truthy(exp_str:contains(Ln, "(def xat-stage0-native-only-names")) of
+                false -> case al_truthy(str:contains(Ln, "(def xat-stage0-native-only-names")) of
                     true -> 2;
-                    false -> case al_truthy(exp_str:contains(Ln, "(def xat-stage0-builtins-map")) of
+                    false -> case al_truthy(str:contains(Ln, "(def xat-stage0-builtins-map")) of
                         true -> 0;
                         false -> Sec
                     end
@@ -1492,16 +1492,16 @@ xrt_filter_have(Names, Have, WantPresent, Acc) ->
 % !caps: !fs-ro
 % -spec xrt_stage0_map_check(string()) -> xrt_cmd_res().
 xrt_stage0_map_check(RepoRoot) ->
-    VmPath = exp_sh:path_join(RepoRoot, "tools/bootstrap/stage0_vm.c"),
-    StPath = exp_sh:path_join(RepoRoot, "tools/self_test/xa_st_core.aln"),
-    case (not al_truthy(exp_sh:file_p(VmPath))) of
+    VmPath = sh:path_join(RepoRoot, "tools/bootstrap/stage0_vm.c"),
+    StPath = sh:path_join(RepoRoot, "tools/self_test/xa_st_core.aln"),
+    case (not al_truthy(sh:file_p(VmPath))) of
         true -> al_vec([1, "", ("missing " ++ VmPath ++ "\n")]);
-        false -> case (not al_truthy(exp_sh:file_p(StPath))) of
+        false -> case (not al_truthy(sh:file_p(StPath))) of
             true -> al_vec([1, "", ("missing " ++ StPath ++ "\n")]);
             false -> VmSrc = read_file(VmPath),
-            Have = xrt_scan_vm_builtins_lines(exp_str:split_lines(VmSrc), #{}),
+            Have = xrt_scan_vm_builtins_lines(str:split_lines(VmSrc), #{}),
             StSrc = read_file(StPath),
-            {values, Vmn, Nat} = xrt_parse_stage0_lists(exp_str:split_lines(StSrc), 0, #{}, nil, #{}, nil),
+            {values, Vmn, Nat} = xrt_parse_stage0_lists(str:split_lines(StSrc), 0, #{}, nil, #{}, nil),
             Miss = xrt_filter_have(Vmn, Have, nil, nil),
             Both = xrt_filter_have(Nat, Have, true, nil),
             M1 = case (Miss =:= nil orelse Miss =:= []) of
@@ -1529,8 +1529,8 @@ xrt_stage0_map_check(RepoRoot) ->
 xrt_resolve_bin_in_path(Bin, SearchPath) ->
     case ((not is_list(Bin)) orelse (al_len(Bin) =:= 0)) of
         true -> nil;
-        false -> case al_truthy(exp_str:contains(Bin, "/")) of
-            true -> case (al_truthy(exp_sh:file_p(Bin)) andalso al_truthy(exp_sh:exec_p(Bin))) of
+        false -> case al_truthy(str:contains(Bin, "/")) of
+            true -> case (al_truthy(sh:file_p(Bin)) andalso al_truthy(sh:exec_p(Bin))) of
                 true -> Bin;
                 false -> nil
             end;
@@ -1542,7 +1542,7 @@ xrt_resolve_bin_in_path(Bin, SearchPath) ->
 % !caps: (!fs !exec)
 % -spec xrt_stage0_vm_selftest(string(), any(), string()) -> xrt_cmd_res().
 xrt_stage0_vm_selftest(RepoRoot, CcCmd, AugPath) ->
-    Parts0 = exp_str:split_ws(
+    Parts0 = str:split_ws(
         case is_list(CcCmd) of
             true -> CcCmd;
             false -> ""
@@ -1557,22 +1557,22 @@ xrt_stage0_vm_selftest(RepoRoot, CcCmd, AugPath) ->
     case (Resolved =:= nil orelse Resolved =:= []) of
         true -> al_vec([0, ("[SKIP] stage0_vm --self-test: " ++ CcBin ++ " not found\n"), ""]);
         false ->
-            S0d = exp_sh:mktemp_dir("alien-s0vm"),
+            S0d = sh:mktemp_dir("alien-s0vm"),
             case (S0d =:= nil orelse S0d =:= []) of
                 true -> al_vec([1, "", "stage0_vm_selftest: failed to create temp dir\n"]);
                 false ->
-                    OutBin = exp_sh:path_join(S0d, "stage0_vm"),
-                    SrcC = exp_sh:path_join(RepoRoot, "tools/bootstrap/stage0_vm.c"),
+                    OutBin = sh:path_join(S0d, "stage0_vm"),
+                    SrcC = sh:path_join(RepoRoot, "tools/bootstrap/stage0_vm.c"),
                     Envp = [al_cons("PATH", AugPath)],
                     CompileArgv = (al_cons(Resolved, al_cdr(Parts)) ++ ["-O2", "-std=c11", "-Wall", "-Wextra", "-o", OutBin, SrcC, "-lm"]),
-                    Cr = xrt_as_cmd_res(exp_sh:exec_env(Envp, CompileArgv, "")),
+                    Cr = xrt_as_cmd_res(sh:exec_env(Envp, CompileArgv, "")),
                     case (not (al_at(Cr, 0) =:= 0)) of
                         true ->
-                            exp_sh:rm_rf(S0d),
+                            sh:rm_rf(S0d),
                             Cr;
                         false ->
-                            Rr = xrt_as_cmd_res(exp_sh:exec_env(Envp, [OutBin, "--self-test"], "")),
-                            exp_sh:rm_rf(S0d),
+                            Rr = xrt_as_cmd_res(sh:exec_env(Envp, [OutBin, "--self-test"], "")),
+                            sh:rm_rf(S0d),
                             al_vec([
                                 al_at(Rr, 0),
                                 xrt_combine_output(xrt_combine_output(al_at(Cr, 1), al_at(Cr, 2)), al_at(Rr, 1)),
@@ -1778,16 +1778,16 @@ xrt_write_stub_modules(Dir, Mods) ->
         true -> nil;
         false ->
             M = al_car(Mods),
-            write_file(exp_sh:path_join(Dir, M), (";; " ++ M ++ "\n")),
+            write_file(sh:path_join(Dir, M), (";; " ++ M ++ "\n")),
             xrt_write_stub_modules(Dir, al_cdr(Mods))
     end.
 
 %% Compare two regular files byte-for-byte without nesting xa-try (caller provides error boundary).
 % !caps: !fs-ro
 xrt_files_eq_raw(P1, P2) ->
-    case al_truthy(exp_sh:file_p(P1)) of
+    case al_truthy(sh:file_p(P1)) of
         true ->
-            case al_truthy(exp_sh:file_p(P2)) of true -> (read_file(P1) =:= read_file(P2)); false -> nil end;
+            case al_truthy(sh:file_p(P2)) of true -> (read_file(P1) =:= read_file(P2)); false -> nil end;
         false -> nil
     end.
 
@@ -1797,34 +1797,34 @@ xrt_files_eq_raw(P1, P2) ->
 xrt_assemble_make_checks(RepoRoot, D, Out, Expected, Last, MakeParts, MakeResolved, ToResolved, AugPath) ->
     Envp = [al_cons("PATH", AugPath), ["MAKEFLAGS"], ["MFLAGS"], ["MAKELEVEL"]],
     MkArgv = (al_cons(MakeResolved, al_cdr(MakeParts)) ++ ["--no-print-directory", "-s", "-C", D, "assemble"]),
-    CpOk = exp_sh:cp_file(exp_sh:path_join(RepoRoot, "Makefile"), exp_sh:path_join(D, "Makefile")),
+    CpOk = sh:cp_file(sh:path_join(RepoRoot, "Makefile"), sh:path_join(D, "Makefile")),
     case (not al_truthy(CpOk)) of
         true -> al_vec([1, "", "assemble-atomicity: failed to copy Makefile\n"]);
         false ->
-            R1 = xrt_as_cmd_res(exp_sh:exec_env(Envp, MkArgv, "")),
+            R1 = xrt_as_cmd_res(sh:exec_env(Envp, MkArgv, "")),
             case (not (al_at(R1, 0) =:= 0)) of
                 true -> R1;
                 false -> case (not al_truthy(xrt_files_eq_raw(Out, Expected))) of
                     true -> al_vec([1, "", "assemble-atomicity: make assemble output mismatch\n"]);
                     false -> write_file(Out, "stale\n"),
-                    R2 = xrt_as_cmd_res(exp_sh:exec_env(Envp, MkArgv, "")),
+                    R2 = xrt_as_cmd_res(sh:exec_env(Envp, MkArgv, "")),
                     case (not (al_at(R2, 0) =:= 0)) of
                         true -> R2;
                         false -> case (not al_truthy(xrt_files_eq_raw(Out, Expected))) of
                             true -> al_vec([1, "", "assemble-atomicity: make assemble failed to rebuild stale output\n"]);
-                            false -> LastBak = exp_sh:path_join(D, "last-module"),
+                            false -> LastBak = sh:path_join(D, "last-module"),
                             case (not (al_truthy(sys_rename(Last, LastBak)) andalso al_truthy(sys_mkdir(Last)))) of
                                 true -> al_vec([1, "", "assemble-atomicity: failed to replace last module with directory\n"]);
                                 false ->
-                                    R3 = xrt_as_cmd_res(exp_sh:exec_env(Envp, MkArgv, "")),
+                                    R3 = xrt_as_cmd_res(sh:exec_env(Envp, MkArgv, "")),
                                     case (al_at(R3, 0) =:= 0) of
                                         true -> al_vec([1, "", "make assemble unexpectedly succeeded on directory module\n"]);
                                         false -> case (not al_truthy(xrt_files_eq_raw(Out, Expected))) of
                                             true -> al_vec([1, "", "assemble-atomicity: make assemble clobbered output on error\n"]);
-                                            false -> exp_sh:rm_rf(Last),
+                                            false -> sh:rm_rf(Last),
                                             SigSh = ("set -eu; d=\"$1\"; last=\"$2\"; out=\"$3\"; exp=\"$4\"; to_bin=\"$5\"; shift 5; " ++ "writer=\"\"; cleanup_sig() { [ -z \"$writer\" ] || { kill -TERM \"$writer\" 2>/dev/null || true; wait \"$writer\" 2>/dev/null || true; }; rm -f -- \"$last\"; }; " ++ "trap 'cleanup_sig' EXIT; trap 'cleanup_sig; trap - EXIT; exit 1' HUP INT TERM; " ++ "mkfifo \"$last\"; " ++ "\"$to_bin\" 10s \"$@\" > \"$d/interruption\" 2>&1 & writer=$!; " ++ "while :; do set -- \"$d/src\"/.xa_compiler_all.*; [ ! -s \"$1\" ] || break; " ++ "if ! kill -0 \"$writer\" 2>/dev/null; then cat \"$d/interruption\"; exit 1; fi; " ++ "sleep 0.05 2>/dev/null || sleep 1; done; " ++ "kill -TERM \"$writer\"; if wait \"$writer\" 2>/dev/null; then exit 1; fi; writer=\"\"; " ++ "rm -f -- \"$last\"; cmp \"$out\" \"$exp\""),
                                             SigArgv = (["/bin/sh", "-c", SigSh, "_", D, Last, Out, Expected, ToResolved] ++ MkArgv),
-                                            R4 = xrt_as_cmd_res(exp_sh:exec_env(Envp, SigArgv, "")),
+                                            R4 = xrt_as_cmd_res(sh:exec_env(Envp, SigArgv, "")),
                                             sys_rename(LastBak, Last),
                                             R4
                                         end
@@ -1851,67 +1851,67 @@ xrt_last_item(Xs) ->
 % !caps: (!fs !exec)
 % -spec xrt_assemble_atomicity_check(string(), any(), string()) -> xrt_cmd_res().
 xrt_assemble_atomicity_check(RepoRoot, MakeCmd, AugPath) ->
-    D = exp_sh:mktemp_dir("alien-asm"),
+    D = sh:mktemp_dir("alien-asm"),
     case (D =:= nil orelse D =:= []) of
         true -> al_vec([1, "", "assemble-atomicity: failed to create temp dir\n"]);
         false ->
-            SrcDir = exp_sh:path_join(D, "src"),
-            AlienBin = exp_sh:path_join(RepoRoot, "build/alien"),
-            Out = exp_sh:path_join(D, "src/xa_compiler_all.aln"),
-            Expected = exp_sh:path_join(D, "expected"),
+            SrcDir = sh:path_join(D, "src"),
+            AlienBin = sh:path_join(RepoRoot, "build/alien"),
+            Out = sh:path_join(D, "src/xa_compiler_all.aln"),
+            Expected = sh:path_join(D, "expected"),
             Mods = xrt_compiler_modules(),
             LastMod = xrt_last_item(Mods),
-            Last = exp_sh:path_join(D, LastMod),
-            LastBak = exp_sh:path_join(D, "last-module"),
-            OldLink = exp_sh:path_join(D, "old"),
+            Last = sh:path_join(D, LastMod),
+            LastBak = sh:path_join(D, "last-module"),
+            OldLink = sh:path_join(D, "old"),
             case (not al_truthy(sys_mkdir(SrcDir))) of
                 true ->
-                    exp_sh:rm_rf(D),
+                    sh:rm_rf(D),
                     al_vec([1, "", "assemble-atomicity: failed to create src dir\n"]);
                 false ->
                     xrt_write_stub_modules(D, Mods),
-                    R0 = xrt_as_cmd_res(exp_sh:exec_cmd([AlienBin, "--assemble", SrcDir], "")),
+                    R0 = xrt_as_cmd_res(sh:exec_cmd([AlienBin, "--assemble", SrcDir], "")),
                     case (not (al_at(R0, 0) =:= 0)) of
-                        true -> exp_sh:rm_rf(D),
+                        true -> sh:rm_rf(D),
                         R0;
-                        false -> case (not al_truthy(exp_sh:file_p(Out))) of
-                            true -> exp_sh:rm_rf(D),
+                        false -> case (not al_truthy(sh:file_p(Out))) of
+                            true -> sh:rm_rf(D),
                             al_vec([1, "", "assemble-atomicity: build/alien --assemble produced no output\n"]);
                             false -> write_file(Expected, read_file(Out)),
                             case (not (al_truthy(sys_rename(Last, LastBak)) andalso al_truthy(sys_mkdir(Last)))) of
                                 true ->
-                                    exp_sh:rm_rf(D),
+                                    sh:rm_rf(D),
                                     al_vec([1, "", "assemble-atomicity: failed to stage directory module\n"]);
                                 false ->
-                                    R1 = xrt_as_cmd_res(exp_sh:exec_cmd([AlienBin, "--assemble", SrcDir], "")),
+                                    R1 = xrt_as_cmd_res(sh:exec_cmd([AlienBin, "--assemble", SrcDir], "")),
                                     case (al_at(R1, 0) =:= 0) of
-                                        true -> exp_sh:rm_rf(D),
+                                        true -> sh:rm_rf(D),
                                         al_vec([1, "", "build/alien --assemble unexpectedly succeeded on directory module\n"]);
                                         false -> case (not al_truthy(xrt_files_eq_raw(Out, Expected))) of
-                                            true -> exp_sh:rm_rf(D),
+                                            true -> sh:rm_rf(D),
                                             al_vec([1, "", "assemble-atomicity: build/alien --assemble clobbered output on error\n"]);
-                                            false -> exp_sh:rm_rf(Last),
+                                            false -> sh:rm_rf(Last),
                                             case (not al_truthy(sys_rename(LastBak, Last))) of
                                                 true ->
-                                                    exp_sh:rm_rf(D),
+                                                    sh:rm_rf(D),
                                                     al_vec([1, "", "assemble-atomicity: failed to restore last module\n"]);
                                                 false ->
                                                     write_file(Out, "previous\n"),
-                                                    HlOk = exp_sh:hardlink(Out, OldLink),
+                                                    HlOk = sh:hardlink(Out, OldLink),
                                                     R2 = case al_truthy(HlOk) of
-                                                        true -> xrt_as_cmd_res(exp_sh:exec_cmd([AlienBin, "--assemble", SrcDir], ""));
+                                                        true -> xrt_as_cmd_res(sh:exec_cmd([AlienBin, "--assemble", SrcDir], ""));
                                                         false -> al_vec([1, "", "assemble-atomicity: hardlink failed\n"])
                                                     end,
                                                     case (not (al_at(R2, 0) =:= 0)) of
-                                                        true -> exp_sh:rm_rf(D),
+                                                        true -> sh:rm_rf(D),
                                                         R2;
-                                                        false -> case ((not al_truthy(exp_sh:file_p(OldLink))) orelse (not (read_file(OldLink) =:= "previous\n"))) of
-                                                            true -> exp_sh:rm_rf(D),
+                                                        false -> case ((not al_truthy(sh:file_p(OldLink))) orelse (not (read_file(OldLink) =:= "previous\n"))) of
+                                                            true -> sh:rm_rf(D),
                                                             al_vec([1, "", "assemble-atomicity: build/alien --assemble overwrote hardlink in place\n"]);
                                                             false -> case (not al_truthy(xrt_files_eq_raw(Out, Expected))) of
-                                                                true -> exp_sh:rm_rf(D),
+                                                                true -> sh:rm_rf(D),
                                                                 al_vec([1, "", "assemble-atomicity: hardlink replacement output mismatch\n"]);
-                                                                false -> Mp0 = exp_str:split_ws(
+                                                                false -> Mp0 = str:split_ws(
                                                                     case is_list(MakeCmd) of
                                                                         true -> MakeCmd;
                                                                         false -> ""
@@ -1927,7 +1927,7 @@ xrt_assemble_atomicity_check(RepoRoot, MakeCmd, AugPath) ->
                                                                 case ((not (Mres =:= nil orelse Mres =:= [])) andalso (not (Tres =:= nil orelse Tres =:= []))) of
                                                                     true ->
                                                                         Rm = xrt_assemble_make_checks(RepoRoot, D, Out, Expected, Last, Mp, Mres, Tres, AugPath),
-                                                                        exp_sh:rm_rf(D),
+                                                                        sh:rm_rf(D),
                                                                         Rm;
                                                                     false ->
                                                                         Sk = (case (Mres =:= nil orelse Mres =:= []) of
@@ -1937,7 +1937,7 @@ end ++ case (Tres =:= nil orelse Tres =:= []) of
     true -> "[SKIP] assemble-atomicity (make assemble checks): timeout not found\n";
     false -> ""
 end),
-                                                                        exp_sh:rm_rf(D),
+                                                                        sh:rm_rf(D),
                                                                         al_vec([0, Sk, ""])
                                                                 end
                                                             end
@@ -1954,7 +1954,7 @@ end),
 
 %% Build argv invoking a ported executable Alien script through build/alien-run.
 xrt_aln_script(RepoRoot, AlnRel, ExtraArgs) ->
-    [exp_sh:path_join(RepoRoot, "build/alien-run") | al_cons(AlnRel, ExtraArgs)].
+    [sh:path_join(RepoRoot, "build/alien-run") | al_cons(AlnRel, ExtraArgs)].
 
 %% Build argv invoking one of the kept POSIX shell scripts through /bin/sh.
 xrt_sh_script(ShRel, ExtraArgs) ->
@@ -1966,8 +1966,8 @@ xrt_sh_script(ShRel, ExtraArgs) ->
 xrt_exec_in_repo(RepoRoot, NeedCd, EnvPairs, Argv) ->
     xrt_as_cmd_res(
         case al_truthy(NeedCd) of
-            true -> exp_sh:exec_in_dir(RepoRoot, EnvPairs, Argv, "");
-            false -> exp_sh:exec_env(EnvPairs, Argv, "")
+            true -> sh:exec_in_dir(RepoRoot, EnvPairs, Argv, "");
+            false -> sh:exec_env(EnvPairs, Argv, "")
         end
     ).
 
@@ -1975,9 +1975,9 @@ xrt_exec_in_repo(RepoRoot, NeedCd, EnvPairs, Argv) ->
 % !caps: (!fs-ro !exec)
 % -spec xrt_verify_summary_selftest(string(), boolean(), string()) -> xrt_cmd_res().
 xrt_verify_summary_selftest(RepoRoot, NeedCd, ScriptPath) ->
-    AlnAbs = exp_sh:path_join(RepoRoot, "bench/verify/run_verify.aln"),
+    AlnAbs = sh:path_join(RepoRoot, "bench/verify/run_verify.aln"),
     Envp = [al_cons("PATH", ScriptPath)],
-    case (not al_truthy(exp_sh:file_p(AlnAbs))) of
+    case (not al_truthy(sh:file_p(AlnAbs))) of
         true -> al_vec([1, "", "[FAIL] bench/verify/run_verify.aln: file not found\n"]);
         false ->
             xrt_exec_in_repo(
@@ -1992,9 +1992,9 @@ xrt_verify_summary_selftest(RepoRoot, NeedCd, ScriptPath) ->
 % !caps: (!fs-ro !exec)
 % -spec xrt_run_verify_cmd(string(), boolean(), string(), xrt_str_list()) -> xrt_cmd_res().
 xrt_run_verify_cmd(RepoRoot, NeedCd, ScriptPath, ExtraArgs) ->
-    AlnAbs = exp_sh:path_join(RepoRoot, "bench/verify/run_verify.aln"),
+    AlnAbs = sh:path_join(RepoRoot, "bench/verify/run_verify.aln"),
     Envp = [al_cons("PATH", ScriptPath)],
-    case (not al_truthy(exp_sh:file_p(AlnAbs))) of
+    case (not al_truthy(sh:file_p(AlnAbs))) of
         true -> al_vec([1, "", "[FAIL] bench/verify/run_verify.aln: file not found\n"]);
         false ->
             xrt_exec_in_repo(
@@ -2025,7 +2025,7 @@ xrt_tcp_check(RepoRoot, NeedCd, ScriptPath, Kind, Be) ->
     case ((not (Be =:= "aarch64")) andalso al_null(xrt_which_in_path("python3", ScriptPath))) of
         true -> al_vec([0, ("[SKIP] " ++ LabelBase ++ " (" ++ Be ++ "): python3 not found\n"), ""]);
         false ->
-            Td = exp_sh:mktemp_dir(Pfx),
+            Td = sh:mktemp_dir(Pfx),
             case (Td =:= nil orelse Td =:= []) of
                 true -> al_vec([1, "", (LabelBase ++ ": failed to create temp dir\n")]);
                 false ->
@@ -2035,7 +2035,7 @@ xrt_tcp_check(RepoRoot, NeedCd, ScriptPath, Kind, Be) ->
                         [al_cons("PATH", ScriptPath), al_cons("TARGET", Be)],
                         xrt_sh_script(ShRel, [Td])
                     ),
-                    exp_sh:rm_rf(Td),
+                    sh:rm_rf(Td),
                     Res
             end
     end.
@@ -2044,12 +2044,12 @@ xrt_tcp_check(RepoRoot, NeedCd, ScriptPath, Kind, Be) ->
 % !caps: (!fs-ro !exec)
 % -spec xrt_temp_cmd(string(), boolean(), string(), xrt_str_list(), any()) -> xrt_cmd_res().
 xrt_temp_cmd(RepoRoot, NeedCd, Pfx, ArgvPrefix, EnvPairs) ->
-    Td = exp_sh:mktemp_dir(Pfx),
+    Td = sh:mktemp_dir(Pfx),
     case (Td =:= nil orelse Td =:= []) of
         true -> al_vec([1, "", (Pfx ++ ": failed to create temp dir\n")]);
         false ->
             Res = xrt_exec_in_repo(RepoRoot, NeedCd, EnvPairs, (ArgvPrefix ++ [Td])),
-            exp_sh:rm_rf(Td),
+            sh:rm_rf(Td),
             Res
     end.
 
@@ -2057,9 +2057,9 @@ xrt_temp_cmd(RepoRoot, NeedCd, Pfx, ArgvPrefix, EnvPairs) ->
 % !caps: (!fs !exec !try)
 % -spec xrt_run_remote_jit_elf(string(), boolean(), string(), string(), string()) -> xrt_cmd_res().
 xrt_run_remote_jit_elf(RepoRoot, NeedCd, ScriptPath, Bin, Work) ->
-    Ck = exp_sh:rand_hex(24),
+    Ck = sh:rand_hex(24),
     Env = [al_cons("PATH", ScriptPath), al_cons("ALIEN_NODE_COOKIE", Ck)],
-    SleepBin = exp_sh:sys_which("sleep"),
+    SleepBin = sh:sys_which("sleep"),
     case (SleepBin =:= nil orelse SleepBin =:= []) of
         true ->
             R = xrt_exec_in_repo(
@@ -2074,9 +2074,9 @@ xrt_run_remote_jit_elf(RepoRoot, NeedCd, ScriptPath, Bin, Work) ->
                 al_at(R, 2)
             ]);
         false ->
-            Comp = exp_sh:path_join(Work, "remote_jit_delayed_compiler"),
+            Comp = sh:path_join(Work, "remote_jit_delayed_compiler"),
             Wrapper = ("#!/bin/sh\n" ++ SleepBin ++ " 1 || exit $?\nexec build/alien-compiler \"$@\"\n"),
-            case al_truthy(exp_sh:write_atomic(Comp, Wrapper, 448)) of
+            case al_truthy(sh:write_atomic(Comp, Wrapper, 448)) of
                 true -> xrt_exec_in_repo(RepoRoot, NeedCd, Env, [Bin, "--call", "demo", "--args", format_sexp([Comp])]);
                 false -> al_vec([1, "", "remote_jit_tcp: failed to stage delayed compiler\n"])
             end
@@ -2086,7 +2086,7 @@ xrt_run_remote_jit_elf(RepoRoot, NeedCd, ScriptPath, Bin, Work) ->
 % !caps: (!fs-ro !exec)
 % -spec xrt_ex_remote_jit_cleanup(string(), boolean(), string(), string()) -> xrt_cmd_res().
 xrt_ex_remote_jit_cleanup(RepoRoot, NeedCd, ScriptPath, Bin) ->
-    Td = exp_sh:mktemp_dir("rjitfail"),
+    Td = sh:mktemp_dir("rjitfail"),
     case (Td =:= nil orelse Td =:= []) of
         true -> al_vec([1, "", "remote_jit_tcp cleanup: failed to create temp dir"]);
         false ->
@@ -2094,18 +2094,18 @@ xrt_ex_remote_jit_cleanup(RepoRoot, NeedCd, ScriptPath, Bin) ->
                 al_cons("PATH", ScriptPath),
                 al_cons("TMPDIR", Td),
                 al_cons("ALIEN_NODE_BIND", "127.0.0.1"),
-                al_cons("ALIEN_NODE_COOKIE", exp_sh:rand_hex(24))
+                al_cons("ALIEN_NODE_COOKIE", sh:rand_hex(24))
             ],
             R = xrt_exec_in_repo(
                 RepoRoot,
                 NeedCd,
                 Env,
-                [Bin, "--call", "demo", "--args", format_sexp([exp_sh:path_join(Td, "missing-compiler")])]
+                [Bin, "--call", "demo", "--args", format_sexp([sh:path_join(Td, "missing-compiler")])]
             ),
             Left = sys_readdir(Td),
-            Cleaned = exp_sh:rm_rf(Td),
+            Cleaned = sh:rm_rf(Td),
             case (not ((al_at(R, 0) =:= 1) andalso
-                al_truthy(exp_str:contains(al_at(R, 2), "Remote JIT server exited (rc=127):")))) of
+                al_truthy(str:contains(al_at(R, 2), "Remote JIT server exited (rc=127):")))) of
                 true -> al_vec([
                     1,
                     al_at(R, 1),
@@ -2127,7 +2127,7 @@ xrt_ex_remote_jit_cleanup(RepoRoot, NeedCd, ScriptPath, Bin) ->
 % -spec xrt_ex_remote_jit(string(), boolean(), string(), string()) -> xrt_cmd_res().
 xrt_ex_remote_jit(RepoRoot, NeedCd, ScriptPath, Work) ->
     Want = "(remote-jit-ok #<pid:1.1> (shipped-ast 2000000000000000000000000000000 4))",
-    Bin = exp_sh:path_join(Work, "ex_remote_jit"),
+    Bin = sh:path_join(Work, "ex_remote_jit"),
     Env0 = [al_cons("PATH", ScriptPath)],
     R1 = xrt_exec_in_repo(
         RepoRoot,
@@ -2139,12 +2139,12 @@ xrt_ex_remote_jit(RepoRoot, NeedCd, ScriptPath, Work) ->
         true -> R1;
         false ->
             R2 = xrt_run_remote_jit_elf(RepoRoot, NeedCd, ScriptPath, Bin, Work),
-            Out2 = exp_str:rstrip_nl(al_at(R2, 1)),
+            Out2 = str:rstrip_nl(al_at(R2, 1)),
             BaseOut = xrt_combine_output(al_at(R1, 1), (Out2 ++ "\n")),
             BaseErr = xrt_combine_output(al_at(R1, 2), al_at(R2, 2)),
             case (not (al_at(R2, 0) =:= 0)) of
                 true -> al_vec([al_at(R2, 0), xrt_combine_output(al_at(R1, 1), al_at(R2, 1)), BaseErr]);
-                false -> case (not al_truthy(exp_str:ends_with(Out2, Want))) of
+                false -> case (not al_truthy(str:ends_with(Out2, Want))) of
                     true -> al_vec([
                         1,
                         xrt_combine_output(al_at(R1, 1), ("FAIL: remote_jit_tcp unexpected output: " ++ Out2 ++ "\n")),
@@ -2164,7 +2164,7 @@ xrt_ex_remote_jit(RepoRoot, NeedCd, ScriptPath, Work) ->
 % !caps: (!fs-ro !exec)
 % -spec xrt_ex_tcp_actors(string(), boolean(), string(), string()) -> xrt_cmd_res().
 xrt_ex_tcp_actors(RepoRoot, NeedCd, ScriptPath, Work) ->
-    Bin = exp_sh:path_join(Work, "ex_tcp_actors"),
+    Bin = sh:path_join(Work, "ex_tcp_actors"),
     Env0 = [al_cons("PATH", ScriptPath)],
     R1 = xrt_exec_in_repo(
         RepoRoot,
@@ -2175,7 +2175,7 @@ xrt_ex_tcp_actors(RepoRoot, NeedCd, ScriptPath, Work) ->
     case (not (al_at(R1, 0) =:= 0)) of
         true -> R1;
         false ->
-            Env = [al_cons("ALIEN_NODE_BIND", "127.0.0.1") | al_cons(al_cons("ALIEN_NODE_COOKIE", exp_sh:rand_hex(24)), Env0)],
+            Env = [al_cons("ALIEN_NODE_BIND", "127.0.0.1") | al_cons(al_cons("ALIEN_NODE_COOKIE", sh:rand_hex(24)), Env0)],
             R2 = xrt_exec_in_repo(RepoRoot, NeedCd, Env, [Bin, "--call", "demo"]),
             case (not (al_at(R2, 0) =:= 0)) of
                 true -> R2;
@@ -2197,7 +2197,7 @@ xrt_ex_tcp_actors(RepoRoot, NeedCd, ScriptPath, Work) ->
                     Want = "(tcp-actors-ok 2000000000000000000000000000000 4)",
                     case (not (al_at(R3, 0) =:= 0)) of
                         true -> R3;
-                        false -> case (not ((exp_str:rstrip_nl(al_at(R2, 1)) =:= Want) andalso (exp_str:rstrip_nl(al_at(R3, 1)) =:= Want))) of
+                        false -> case (not ((str:rstrip_nl(al_at(R2, 1)) =:= Want) andalso (str:rstrip_nl(al_at(R3, 1)) =:= Want))) of
                             true -> al_vec([
                                 1,
                                 xrt_combine_output(al_at(R2, 1), al_at(R3, 1)),
@@ -2254,8 +2254,8 @@ xrt_fmt_check_batched(Files, Envp, Dir, OutAcc, ErrAcc, RcAcc) ->
             Argv = ["build/alien-fmt" | al_cons("--check", Batch)],
             R = xrt_as_cmd_res(
                 case (Dir =:= nil orelse Dir =:= []) of
-                    true -> exp_sh:exec_env(Envp, Argv, "");
-                    false -> exp_sh:exec_in_dir(Dir, Envp, Argv, "")
+                    true -> sh:exec_env(Envp, Argv, "");
+                    false -> sh:exec_in_dir(Dir, Envp, Argv, "")
                 end
             ),
             Rc2 = case (not (al_at(R, 0) =:= 0)) of
@@ -2286,13 +2286,13 @@ xrt_exec_job(Job) ->
         Tsecs = al_at(Pay, 3),
         xrt_as_cmd_res(
             case ((Dir =:= nil orelse Dir =:= []) andalso (Tsecs =:= nil orelse Tsecs =:= [])) of
-                true -> exp_sh:exec_env(Envp, Argv, "");
+                true -> sh:exec_env(Envp, Argv, "");
                 false -> case (Dir =:= nil orelse Dir =:= []) of
-                    true -> exp_sh:exec_timeout(Tsecs, Envp, Argv, "");
+                    true -> sh:exec_timeout(Tsecs, Envp, Argv, "");
                     false -> case (Tsecs =:= nil orelse Tsecs =:= []) of
-                        true -> exp_sh:exec_in_dir(Dir, Envp, Argv, "");
+                        true -> sh:exec_in_dir(Dir, Envp, Argv, "");
                         false -> ShArgv = ["/bin/sh" | ["-c" | ["CDPATH=; d=\"$1\"; case \"$d\" in -) d=\"./-\";; esac; cd -- \"$d\" && shift && exec -- \"$@\"" | ["_" | al_cons(Dir, Argv)]]]],
-                        exp_sh:exec_timeout(Tsecs, Envp, ShArgv, "")
+                        sh:exec_timeout(Tsecs, Envp, ShArgv, "")
                     end
                 end
             end
@@ -2373,7 +2373,7 @@ xrt_run_serial_list(St, Jobs) ->
         false -> xrt_run_serial_list(xrt_run_serial_step(St, al_car(Jobs)), al_cdr(Jobs))
     end.
 
-%% Test whether every job in jobs has kind 'cmd so the wave can delegate directly to exp.sh/run-parallel.
+%% Test whether every job in jobs has kind 'cmd so the wave can delegate directly to sh/run-parallel.
 % -spec xrt_all_cmd_jobs_p(list(xrt_job())) -> boolean().
 xrt_all_cmd_jobs_p(Jobs) ->
     case (Jobs =:= nil orelse Jobs =:= []) of
@@ -2384,7 +2384,7 @@ xrt_all_cmd_jobs_p(Jobs) ->
         end
     end.
 
-%% Convert a list of 'cmd jobs into exp.sh/run-parallel 5-element spec vectors #(id argv env-pairs cwd timeout-secs).
+%% Convert a list of 'cmd jobs into sh/run-parallel 5-element spec vectors #(id argv env-pairs cwd timeout-secs).
 % -spec xrt_jobs_to_sh_specs(list(xrt_job()), any()) -> any().
 xrt_jobs_to_sh_specs(Jobs, Acc) ->
     case (Jobs =:= nil orelse Jobs =:= []) of
@@ -2673,7 +2673,7 @@ xrt_run_wave_actors(St, MaxJobs, Jobs) ->
             xrt_record_actor_results(St, Jobs, 0, ResMap)
     end.
 
-%% Execute a wave of jobs with bounded concurrency (delegating pure-cmd waves to exp.sh/run-parallel).
+%% Execute a wave of jobs with bounded concurrency (delegating pure-cmd waves to sh/run-parallel).
 % !caps: (!io !fs !exec !actors !try)
 % -spec xrt_run_wave(xrt_state(), any(), list(xrt_job())) -> xrt_state().
 xrt_run_wave(St, MaxJobs, Jobs) ->
@@ -2687,7 +2687,7 @@ xrt_run_wave(St, MaxJobs, Jobs) ->
                 end
             ),
             Specs = xrt_jobs_to_sh_specs(Jobs, nil),
-            Results = exp_sh:run_parallel(Mj, Specs),
+            Results = sh:run_parallel(Mj, Specs),
             xrt_record_sh_results(St, Jobs, Results);
             false -> xrt_run_wave_actors(St, MaxJobs, Jobs)
         end
@@ -2703,15 +2703,15 @@ xrt_tool_shard_files_loop(RepoRoot, ToolsAbs, Entries, Acc) ->
             E = al_car(Entries),
             case ((E =:= ".") orelse
                 (E =:= "..") orelse
-                al_truthy(exp_str:starts_with(E, ".")) orelse
+                al_truthy(str:starts_with(E, ".")) orelse
                 (E =:= "cli") orelse
                 (E =:= "scripts") orelse
                 (E =:= "bootstrap") orelse
                 (E =:= "ci")) of
                 true -> xrt_tool_shard_files_loop(RepoRoot, ToolsAbs, al_cdr(Entries), Acc);
                 false ->
-                    SubAbs = exp_sh:path_join(ToolsAbs, E),
-                    case al_truthy(exp_sh:dir_p(SubAbs)) of
+                    SubAbs = sh:path_join(ToolsAbs, E),
+                    case al_truthy(sh:dir_p(SubAbs)) of
                         true ->
                             RelDir = ("tools/" ++ E),
                             xrt_tool_shard_files_loop(
@@ -2729,10 +2729,10 @@ xrt_tool_shard_files_loop(RepoRoot, ToolsAbs, Entries, Acc) ->
 % local
 % !caps: !fs-ro
 xrt_tool_shard_files(RepoRoot) ->
-    ToolsAbs = exp_sh:path_join(RepoRoot, "tools"),
-    case (not al_truthy(exp_sh:dir_p(ToolsAbs))) of
+    ToolsAbs = sh:path_join(RepoRoot, "tools"),
+    case (not al_truthy(sh:dir_p(ToolsAbs))) of
         true -> nil;
-        false -> xrt_tool_shard_files_loop(RepoRoot, ToolsAbs, exp_str:sort_strings(sys_readdir(ToolsAbs)), nil)
+        false -> xrt_tool_shard_files_loop(RepoRoot, ToolsAbs, str:sort_strings(sys_readdir(ToolsAbs)), nil)
     end.
 
 %% Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
@@ -2742,18 +2742,17 @@ xrt_fmt_check_files(RepoRoot) ->
     ToolFs = xrt_list_matching_files(RepoRoot, "tools", "xa_", ".aln", nil),
     ToolShardFs = xrt_tool_shard_files(RepoRoot),
     LibFs = xrt_list_matching_files(RepoRoot, "lib", "", ".aln", nil),
-    ExpFs = xrt_list_matching_files(RepoRoot, "lib/exp", "", ".aln", nil),
-    MlFs = xrt_list_matching_files(RepoRoot, "lib/exp/ml", "", ".aln", nil),
+    MlFs = xrt_list_matching_files(RepoRoot, "lib/ml", "", ".aln", nil),
     ExFs = xrt_list_matching_files(RepoRoot, "examples", "", ".aln", nil),
-    BenchFs = xa_run_tests_exp:xrt_fmt_check_bench_files(),
+    BenchFs = xa_run_tests_lib:xrt_fmt_check_bench_files(),
     ScriptFs = xrt_list_matching_files(RepoRoot, "tools/scripts", "", ".aln", nil),
-    TestFs = xa_run_tests_exp:xrt_fmt_check_test_files(),
-    append(SrcFs, ToolFs, ToolShardFs, LibFs, ExpFs, MlFs, ExFs, BenchFs, ScriptFs, TestFs).
+    TestFs = xa_run_tests_lib:xrt_fmt_check_test_files(),
+    append(SrcFs, ToolFs, ToolShardFs, LibFs, MlFs, ExFs, BenchFs, ScriptFs, TestFs).
 
-%% Turn pure experimental rows into ordinary runner command jobs, keeping submission order.
+%% Turn pure library rows into ordinary runner command jobs, keeping submission order.
 % local
-% -spec xrt_exp_cmd_jobs(string(), any(), any(), list(xa_run_tests_exp:xrtexpjobspec()), list(xrt_job())) -> list(xrt_job()).
-xrt_exp_cmd_jobs(Repo, EnvPairs, Cwd, Specs, Acc) ->
+% -spec xrt_lib_cmd_jobs(string(), any(), any(), list(xa_run_tests_lib:xrtlibjobspec()), list(xrt_job())) -> list(xrt_job()).
+xrt_lib_cmd_jobs(Repo, EnvPairs, Cwd, Specs, Acc) ->
     case (Specs =:= nil orelse Specs =:= []) of
         true -> lists:reverse(Acc);
         false ->
@@ -2766,10 +2765,10 @@ xrt_exp_cmd_jobs(Repo, EnvPairs, Cwd, Specs, Acc) ->
                 Cwd,
                 nil
             ),
-            xrt_exp_cmd_jobs(Repo, EnvPairs, Cwd, al_cdr(Specs), al_cons(Job, Acc))
+            xrt_lib_cmd_jobs(Repo, EnvPairs, Cwd, al_cdr(Specs), al_cons(Job, Acc))
     end.
 
-%% Add the experimental compression gates after the regular test wave.
+%% Add the library compression gates after the regular test wave.
 xrt_compression_jobs(Cfg) ->
     Repo = maps:get("repo", Cfg, nil),
     Wd = case al_truthy(maps:get("need-cd", Cfg, nil)) of
@@ -2777,7 +2776,7 @@ xrt_compression_jobs(Cfg) ->
         false -> nil
     end,
     Env = [al_cons("PATH", maps:get("script-path", Cfg, nil))],
-    xrt_exp_cmd_jobs(Repo, Env, Wd, xa_run_tests_exp:xrt_compression_manifest(), nil).
+    xrt_lib_cmd_jobs(Repo, Env, Wd, xa_run_tests_lib:xrt_compression_manifest(), nil).
 
 %% Adds P10-MT1/P11-MT1 multi-target ML and P12-C3 wasm32 optimization checks.
 xrt_mt_ml_jobs(Cfg) ->
@@ -3182,7 +3181,7 @@ xrt_wave1_jobs(Cfg, IrvLog) ->
     EnvS = [al_cons("PATH", ScriptPath)],
     EnvM5b = [al_cons("PATH", ScriptPath), al_cons("FULL_A64_COMPILER", maps:get("full-a64", Cfg, nil))],
     FmtFiles = xrt_fmt_check_files(Repo),
-    (xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ++ (xrt_exp_cmd_jobs(Repo, EnvS, Wd, xa_run_tests_exp:xrt_wave1_exp_jobs(), nil) ++ xrt_wave1_tool_jobs(Cfg, Repo, NeedCd, Wd, AugPath, ScriptPath, EnvS, IrvLog, FmtFiles))).
+    (xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ++ (xrt_lib_cmd_jobs(Repo, EnvS, Wd, xa_run_tests_lib:xrt_wave1_lib_jobs(), nil) ++ xrt_wave1_tool_jobs(Cfg, Repo, NeedCd, Wd, AugPath, ScriptPath, EnvS, IrvLog, FmtFiles))).
 
 %% Build the Wave 2 heavy suite job list (alien-test, alien-lean, alien-fuzz) with per-suite sub-job counts and a fresh cookie.
 % !caps: !fs-ro
@@ -3201,7 +3200,7 @@ xrt_wave2_jobs(Cfg, TestConfig, TestJobs, LeanJobs, FuzzJobs, LeanLog) ->
         al_cons("PATH", ScriptPath),
         al_cons("XDG_CONFIG_HOME", TestConfig),
         al_cons("ALIEN_XAO_KEY_FILE", ""),
-        al_cons("ALIEN_NODE_COOKIE", exp_sh:rand_hex(24))
+        al_cons("ALIEN_NODE_COOKIE", sh:rand_hex(24))
     ],
     [
         xrt_cmd_job(
@@ -3290,7 +3289,7 @@ xrt_darwin_test_body(St, Cfg) ->
 %% Run Wave 1 and Wave 2 test suites with CPU partitioning (3-way Wave 2 concurrency when jobs >= 6), returning updated runner state.
 % !caps: (!io !fs !exec !actors !try)
 xrt_do_linux_test_body(St, Cfg, Jobs, LeanLog, IrvLog) ->
-    TestConfig = exp_sh:mktemp_dir("alien-tcfg"),
+    TestConfig = sh:mktemp_dir("alien-tcfg"),
     case (TestConfig =:= nil orelse TestConfig =:= []) of
         true -> xrt_record_step(St, "test-config", "failed to create temp XDG_CONFIG_HOME dir\n", 1, "", "");
         false ->
@@ -3321,7 +3320,7 @@ xrt_do_linux_test_body(St, Cfg, Jobs, LeanLog, IrvLog) ->
                     end
                 end
             end,
-            exp_sh:rm_rf(TestConfig),
+            sh:rm_rf(TestConfig),
             St2
     end.
 
@@ -3402,12 +3401,12 @@ xrt_run_examples_work(St, Cfg, Work, Jobs) ->
 %% Clean example binaries on both passing and failing steps, keeping concurrent runs independent.
 % !caps: (!io !fs !exec !actors !try)
 xrt_do_examples_body(St, Cfg, Jobs) ->
-    Work = exp_sh:mktemp_dir("alien-examples"),
+    Work = sh:mktemp_dir("alien-examples"),
     case (Work =:= nil orelse Work =:= []) of
         true -> xrt_record_step(St, "examples workspace", "failed to create temp dir", 1, "", "");
         false ->
             Out = xrt_run_examples_work(St, Cfg, Work, Jobs),
-            case al_truthy(exp_sh:rm_rf(Work)) of
+            case al_truthy(sh:rm_rf(Work)) of
                 true -> Out;
                 false -> xrt_record_step(Out, "examples workspace", ("could not clean " ++ Work), 1, "", "")
             end
@@ -3415,13 +3414,13 @@ xrt_do_examples_body(St, Cfg, Jobs) ->
 
 %% Validate that a string is a decimal number matching ^[0-9]+(\.[0-9]+)?$.
 xrt_dec_num_str_p(Txt) ->
-    Dot = exp_str:index_of(Txt, "."),
+    Dot = str:index_of(Txt, "."),
     case (Dot < 0) of
-        true -> exp_str:digits_p(Txt);
+        true -> str:digits_p(Txt);
         false ->
-            case al_truthy(exp_str:digits_p(al_sub(Txt, 0, Dot))) of
+            case al_truthy(str:digits_p(al_sub(Txt, 0, Dot))) of
                 true ->
-                    exp_str:digits_p(al_sub(Txt, al_wrap((Dot + 1)), al_len(Txt)));
+                    str:digits_p(al_sub(Txt, al_wrap((Dot + 1)), al_len(Txt)));
                 false -> nil
             end
     end.
@@ -3430,9 +3429,9 @@ xrt_dec_num_str_p(Txt) ->
 xrt_lean_all_passed_line_p(Ln) ->
     Pfx = "SELF-TEST ALL PASSED in ",
     Sfx = " ms",
-    case al_truthy(exp_str:starts_with(Ln, Pfx)) of
+    case al_truthy(str:starts_with(Ln, Pfx)) of
         true ->
-            case al_truthy(exp_str:ends_with(Ln, Sfx)) of
+            case al_truthy(str:ends_with(Ln, Sfx)) of
                 true ->
                     begin
                         Start = al_len(Pfx),
@@ -3461,19 +3460,19 @@ xrt_lean_log_reusable_p(LogPath) ->
     case (not (al_truthy(xrt_plain_reg_file_p(LogPath)) andalso al_truthy(xrt_plain_reg_file_p(RcPath)))) of
         true -> nil;
         false ->
-            RcRaw = exp_sh:read_file_or(RcPath, nil),
-            case ((RcRaw =:= nil orelse RcRaw =:= []) orelse (not (exp_str:trim(RcRaw) =:= "0"))) of
+            RcRaw = sh:read_file_or(RcPath, nil),
+            case ((RcRaw =:= nil orelse RcRaw =:= []) orelse (not (str:trim(RcRaw) =:= "0"))) of
                 true -> nil;
                 false ->
-                    Body = exp_sh:read_file_or(LogPath, nil),
+                    Body = sh:read_file_or(LogPath, nil),
                     case is_list(Body) of
                         true ->
-                            case al_truthy(xrt_any_lean_all_passed_p(exp_str:split_lines(Body))) of
+                            case al_truthy(xrt_any_lean_all_passed_p(str:split_lines(Body))) of
                                 true ->
-                                    ((not al_truthy(exp_str:contains(Body, "[SKIP]"))) andalso
-                                        (not al_truthy(exp_str:contains(Body, "[FAIL]"))) andalso
-                                        (not al_truthy(exp_str:contains(Body, "SELF-TEST FAILED"))) andalso
-                                        (not al_truthy(exp_str:contains(Body, "SKIPPED CHECKS"))));
+                                    ((not al_truthy(str:contains(Body, "[SKIP]"))) andalso
+                                        (not al_truthy(str:contains(Body, "[FAIL]"))) andalso
+                                        (not al_truthy(str:contains(Body, "SELF-TEST FAILED"))) andalso
+                                        (not al_truthy(str:contains(Body, "SKIPPED CHECKS"))));
                                 false -> nil
                             end;
                         false -> nil
@@ -3488,14 +3487,14 @@ xrt_irv_log_reusable_p(LogPath) ->
     case (not (al_truthy(xrt_plain_reg_file_p(LogPath)) andalso al_truthy(xrt_plain_reg_file_p(RcPath)))) of
         true -> nil;
         false ->
-            RcRaw = exp_sh:read_file_or(RcPath, nil),
-            case ((RcRaw =:= nil orelse RcRaw =:= []) orelse (not (exp_str:trim(RcRaw) =:= "0"))) of
+            RcRaw = sh:read_file_or(RcPath, nil),
+            case ((RcRaw =:= nil orelse RcRaw =:= []) orelse (not (str:trim(RcRaw) =:= "0"))) of
                 true -> nil;
                 false ->
-                    Body = exp_sh:read_file_or(LogPath, nil),
+                    Body = sh:read_file_or(LogPath, nil),
                     (is_list(Body) andalso
-                        (not al_truthy(exp_str:contains(Body, "IR-VERIFY FAIL"))) andalso
-                        (not al_truthy(exp_str:contains(Body, "[FAIL]"))))
+                        (not al_truthy(str:contains(Body, "IR-VERIFY FAIL"))) andalso
+                        (not al_truthy(str:contains(Body, "[FAIL]"))))
             end
     end.
 
@@ -3523,7 +3522,7 @@ xrt_cmd_test(Cfg, Jobs) ->
 % !caps: (!io !fs-ro !exec)
 xrt_cmd_web(Cfg, Jobs, Opts) ->
     Repo = maps:get("repo", Cfg, nil),
-    Runner = exp_sh:path_join(Repo, "build/alien-run"),
+    Runner = sh:path_join(Repo, "build/alien-run"),
     Script = "tests/web/run_web_tests.aln",
     Args = append(
         ["--lib-dir", "lib", Script, "--jobs", al_str(xrt_cap16(Jobs))],
@@ -3536,7 +3535,7 @@ xrt_cmd_web(Cfg, Jobs, Opts) ->
             false -> nil
         end
     ),
-    case (not (al_truthy(exp_sh:file_p(Runner)) andalso al_truthy(exp_sh:exec_p(Runner)))) of
+    case (not (al_truthy(sh:file_p(Runner)) andalso al_truthy(sh:exec_p(Runner)))) of
         true ->
             print_err("[FAIL] web: build/alien-run not found or not executable"),
             1;
@@ -3592,14 +3591,14 @@ xrt_cmd_all(Cfg, Jobs) ->
     case (not (Drc =:= 0)) of
         true -> Drc;
         false ->
-            Vdir = exp_sh:mktemp_dir("alien-vlogs"),
+            Vdir = sh:mktemp_dir("alien-vlogs"),
             case (Vdir =:= nil orelse Vdir =:= []) of
                 true ->
                     print_err("FATAL: failed to create verify logs temp dir"),
                     1;
                 false ->
-                    LeanLog = exp_sh:path_join(Vdir, "alien_lean_selftest.log"),
-                    IrvLog = exp_sh:path_join(Vdir, "alien_ir_verify_selftest.log"),
+                    LeanLog = sh:path_join(Vdir, "alien_lean_selftest.log"),
+                    IrvLog = sh:path_join(Vdir, "alien_ir_verify_selftest.log"),
                     St1 = xrt_do_test_body(xrt_new_state(nil), Cfg, Jobs, LeanLog, IrvLog),
                     St2 = xrt_do_examples_body(St1, Cfg, Jobs),
                     Vargs1 = case al_truthy(xrt_lean_log_reusable_p(LeanLog)) of
@@ -3622,7 +3621,7 @@ xrt_cmd_all(Cfg, Jobs) ->
                         ])
                     ),
                     St3 = xrt_run_serial_step(St2, Vjob),
-                    exp_sh:rm_rf(Vdir),
+                    sh:rm_rf(Vdir),
                     al_car(xrt_summary(St3))
             end
     end.
@@ -3672,7 +3671,7 @@ xrt_has_exact_line_p(Lines, ExactStr) ->
 xrt_has_prefix_line_p(Lines, Pfx) ->
     case (Lines =:= nil orelse Lines =:= []) of
         true -> nil;
-        false -> case al_truthy(exp_str:starts_with(al_car(Lines), Pfx)) of
+        false -> case al_truthy(str:starts_with(al_car(Lines), Pfx)) of
             true -> true;
             false -> xrt_has_prefix_line_p(al_cdr(Lines), Pfx)
         end
@@ -3681,13 +3680,13 @@ xrt_has_prefix_line_p(Lines, Pfx) ->
 %% Test whether line matches `[PASS] <label> (<digits>s)`.
 xrt_pass_dur_line_p(Ln, Label) ->
     Pfx = ("[PASS] " ++ Label ++ " ("),
-    case al_truthy(exp_str:starts_with(Ln, Pfx)) of
+    case al_truthy(str:starts_with(Ln, Pfx)) of
         true ->
-            case al_truthy(exp_str:ends_with(Ln, "s)")) of
+            case al_truthy(str:ends_with(Ln, "s)")) of
                 true ->
                     begin
                         Mid = al_sub(Ln, al_len(Pfx), al_wrap((al_len(Ln) - 2))),
-                        exp_str:digits_p(Mid)
+                        str:digits_p(Mid)
                     end;
                 false -> nil
             end;
@@ -3707,13 +3706,13 @@ xrt_has_pass_dur_line_p(Lines, Label) ->
 %% Test whether line matches `[FAIL] <label> (rc=<positive-int>)`.
 xrt_fail_pos_rc_line_p(Ln, Label) ->
     Pfx = ("[FAIL] " ++ Label ++ " (rc="),
-    case al_truthy(exp_str:starts_with(Ln, Pfx)) of
+    case al_truthy(str:starts_with(Ln, Pfx)) of
         true ->
-            case al_truthy(exp_str:ends_with(Ln, ")")) of
+            case al_truthy(str:ends_with(Ln, ")")) of
                 true ->
                     begin
                         Mid = al_sub(Ln, al_len(Pfx), al_wrap((al_len(Ln) - 1))),
-                        V = exp_str:parse_pos_int(Mid),
+                        V = str:parse_pos_int(Mid),
                         (not (V =:= nil orelse V =:= []))
                     end;
                 false -> nil
@@ -3760,14 +3759,14 @@ xrt_st_bad_cli_loop(SelfExe, Cases, Fail) ->
             C = al_car(Cases),
             Desc = al_car(C),
             Argv = al_cons(SelfExe, al_cdr(C)),
-            Res = exp_sh:exec_cmd(Argv, ""),
+            Res = sh:exec_cmd(Argv, ""),
             Rc = al_at(Res, 0),
             Comb = xrt_combine_output(al_at(Res, 1), al_at(Res, 2)),
             _Th1 = Fail,
             _Th2 = xrt_st_check((Rc =:= 2), ("'" ++ Desc ++ "' must exit 2 (got " ++ al_str(Rc) ++ ")"), _Th1),
             _Th3 = xrt_st_check(
-                ((not al_truthy(exp_str:contains(Comb, "Illegal number"))) andalso
-                    (not al_truthy(exp_str:contains(Comb, "integer expression")))),
+                ((not al_truthy(str:contains(Comb, "Illegal number"))) andalso
+                    (not al_truthy(str:contains(Comb, "integer expression")))),
                 ("no arithmetic noise for '" ++ Desc ++ "'"),
                 _Th2
             ),
@@ -3783,7 +3782,7 @@ xrt_st_serial_cases(F) ->
         xrt_cmd_job("fake-clean", "", ["/bin/sh", "-c", "echo ok"], nil, nil, nil)
     ),
     R1 = xrt_summary(S1a),
-    L1 = exp_str:split_lines(xrt_captured_text(al_cdr(R1))),
+    L1 = str:split_lines(xrt_captured_text(al_cdr(R1))),
     F0 = xrt_st_check(xrt_has_exact_line_p(L1, "[PASS] fake-clean"), "case1 clean PASS", F),
     F1 = xrt_st_check(
         xrt_has_exact_line_p(L1, "all steps passed (0 checks skipped)"),
@@ -3818,7 +3817,7 @@ xrt_st_serial_cases(F) ->
         )
     ),
     R2 = xrt_summary(S2b),
-    L2 = exp_str:split_lines(xrt_captured_text(al_cdr(R2))),
+    L2 = str:split_lines(xrt_captured_text(al_cdr(R2))),
     F3 = xrt_st_check(
         xrt_has_prefix_line_p(L2, "[PASS-WITH-SKIPS] fake-ir (1 skipped: objdump"),
         "case2 ir skip not PASS",
@@ -3851,7 +3850,7 @@ xrt_st_serial_cases(F) ->
         xrt_cmd_job("fake-bad", "", ["/bin/sh", "-c", "exit 3"], nil, nil, nil)
     ),
     R3 = xrt_summary(S3a),
-    L3 = exp_str:split_lines(xrt_captured_text(al_cdr(R3))),
+    L3 = str:split_lines(xrt_captured_text(al_cdr(R3))),
     F10 = xrt_st_check(xrt_has_exact_line_p(L3, "[FAIL] fake-bad (rc=3)"), "case3 fail line", F9),
     xrt_st_check((al_car(R3) =:= 1), "case3 fail rc", F10).
 
@@ -3859,88 +3858,82 @@ xrt_st_serial_cases(F) ->
 % local
 % !caps: (!io !fs)
 xrt_st_dup_defs_cases(DdRoot, DdTools, DdSrc, F) ->
-    _M1 = exp_sh:mkdir_p(DdTools),
-    _M2 = exp_sh:mkdir_p(DdSrc),
-    _W1 = write_file(exp_sh:path_join(DdTools, "t.aln"), "(def a (x) 1)\n(defun b () 1)\n"),
-    _W2 = write_file(exp_sh:path_join(DdSrc, "xa_a.aln"), "(def q () 1)\n"),
-    _W3 = write_file(exp_sh:path_join(DdSrc, "xa_b.aln"), "(def r () 2)\n"),
-    _W4 = write_file(exp_sh:path_join(DdSrc, "xa_compiler_all.aln"), "(def q () 1)\n(def r () 2)\n"),
+    _M1 = sh:mkdir_p(DdTools),
+    _M2 = sh:mkdir_p(DdSrc),
+    _W1 = write_file(sh:path_join(DdTools, "t.aln"), "(def a (x) 1)\n(defun b () 1)\n"),
+    _W2 = write_file(sh:path_join(DdSrc, "xa_a.aln"), "(def q () 1)\n"),
+    _W3 = write_file(sh:path_join(DdSrc, "xa_b.aln"), "(def r () 2)\n"),
+    _W4 = write_file(sh:path_join(DdSrc, "xa_compiler_all.aln"), "(def q () 1)\n(def r () 2)\n"),
     Dd1 = xrt_dup_defs_check(DdRoot),
     F12 = xrt_st_check((al_at(Dd1, 0) =:= 0), "case3b dup_defs_check rejected a clean tree", F),
-    _W5 = write_file(
-        exp_sh:path_join(DdTools, "t.aln"),
-        "(def a (x) 1)\n(defun b () 1)\n(defmacro a (y) 2)\n"
-    ),
+    _W5 = write_file(sh:path_join(DdTools, "t.aln"), "(def a (x) 1)\n(defun b () 1)\n(defmacro a (y) 2)\n"),
     Dd2 = xrt_dup_defs_check(DdRoot),
     F13 = xrt_st_check(
         (not (al_at(Dd2, 0) =:= 0)),
         "case3b dup_defs_check missed a def/defmacro repeat in tools/",
         F12
     ),
-    _W6 = write_file(
-        exp_sh:path_join(DdTools, "t.aln"),
-        "(def (g a) ((x a)) -> a x)\n(defun-local g (x) x)\n"
-    ),
+    _W6 = write_file(sh:path_join(DdTools, "t.aln"), "(def (g a) ((x a)) -> a x)\n(defun-local g (x) x)\n"),
     Dd2b = xrt_dup_defs_check(DdRoot),
     F13b = xrt_st_check(
         (not (al_at(Dd2b, 0) =:= 0)),
         "case3b dup_defs_check missed generic def / defun-local repeat in tools/",
         F13
     ),
-    _W6b = write_file(exp_sh:path_join(DdTools, "t.aln"), "(def (g a) ((x a)) -> a x)\n"),
-    _W7 = write_file(exp_sh:path_join(DdSrc, "xa_b.aln"), "(def r () 2)\n(defun q () 2)\n"),
+    _W6b = write_file(sh:path_join(DdTools, "t.aln"), "(def (g a) ((x a)) -> a x)\n"),
+    _W7 = write_file(sh:path_join(DdSrc, "xa_b.aln"), "(def r () 2)\n(defun q () 2)\n"),
     Dd3 = xrt_dup_defs_check(DdRoot),
     F14a = xrt_st_check(
         (not (al_at(Dd3, 0) =:= 0)),
         "case3b dup_defs_check missed a cross-module repeat in src/",
         F13b
     ),
-    _W7b = write_file(exp_sh:path_join(DdSrc, "xa_b.aln"), "(def (q a) ((x a)) -> a x)\n"),
+    _W7b = write_file(sh:path_join(DdSrc, "xa_b.aln"), "(def (q a) ((x a)) -> a x)\n"),
     Dd3b = xrt_dup_defs_check(DdRoot),
     F14 = xrt_st_check(
         (not (al_at(Dd3b, 0) =:= 0)),
         "case3b dup_defs_check missed a generic cross-module repeat in src/",
         F14a
     ),
-    _W7c = write_file(exp_sh:path_join(DdSrc, "xa_b.aln"), "(def r () 2)\n"),
+    _W7c = write_file(sh:path_join(DdSrc, "xa_b.aln"), "(def r () 2)\n"),
     DdEmbed = (";; payload whose column-0 lines are string bytes\n" ++ "(def xa-c-embed () -> str\n" ++ "  \"(def q () 1)\n" ++ "(defun r () \\\"x\\\")\n" ++ "(def s () \\\"(\\\")\")\n" ++ ";; |bar| in a comment: \"quote\n" ++ "(def xa-c-sym () '|a\n" ++ "(def q () 2)|)\n" ++ "(def xa-c-after () 1)\n"),
-    _W7d = write_file(exp_sh:path_join(DdSrc, "xa_c.aln"), DdEmbed),
+    _W7d = write_file(sh:path_join(DdSrc, "xa_c.aln"), DdEmbed),
     Dd3c = xrt_dup_defs_check(DdRoot),
     F14c = xrt_st_check(
         (al_at(Dd3c, 0) =:= 0),
         "case3c dup_defs_check counted text inside a multi-line literal",
         F14
     ),
-    _W7e = write_file(exp_sh:path_join(DdSrc, "xa_c.aln"), (DdEmbed ++ "(def q () 9)\n")),
+    _W7e = write_file(sh:path_join(DdSrc, "xa_c.aln"), (DdEmbed ++ "(def q () 9)\n")),
     Dd3d = xrt_dup_defs_check(DdRoot),
     F14d = xrt_st_check(
         case (not (al_at(Dd3d, 0) =:= 0)) of
             true ->
-                exp_str:contains(al_at(Dd3d, 1), "\nq\n");
+                str:contains(al_at(Dd3d, 1), "\nq\n");
             false -> nil
         end,
         "case3d dup_defs_check missed a repeat after a multi-line literal",
         F14c
     ),
-    _W7f = write_file(exp_sh:path_join(DdSrc, "xa_c.aln"), "(def xa-c-bad () \"never closed\n(def q () 1)\n"),
+    _W7f = write_file(sh:path_join(DdSrc, "xa_c.aln"), "(def xa-c-bad () \"never closed\n(def q () 1)\n"),
     Dd3e = xrt_dup_defs_check(DdRoot),
     F14e = xrt_st_check(
         case (not (al_at(Dd3e, 0) =:= 0)) of
             true ->
-                exp_str:contains(al_at(Dd3e, 1), "unterminated string");
+                str:contains(al_at(Dd3e, 1), "unterminated string");
             false -> nil
         end,
         "case3e dup_defs_check accepted a file that ends inside a string literal",
         F14d
     ),
-    _W7g = write_file(exp_sh:path_join(DdSrc, "xa_c.aln"), DdEmbed),
+    _W7g = write_file(sh:path_join(DdSrc, "xa_c.aln"), DdEmbed),
     F14e.
 
 %% Run summary-selftest Cases 4-6b covering parallel wave throttling, ordering, LOG_SAVE_PATH, failures, SIGKILL, and mixed actors.
 % local
 % !caps: (!io !fs !exec !actors !try)
 xrt_st_wave_cases(Tdir, DdRoot, DdSrc, F) ->
-    P4Log = exp_sh:path_join(Tdir, "p4.log"),
+    P4Log = sh:path_join(Tdir, "p4.log"),
     S4a = xrt_run_wave(
         xrt_new_state(true),
         2,
@@ -3981,7 +3974,7 @@ xrt_st_wave_cases(Tdir, DdRoot, DdSrc, F) ->
         ]
     ),
     R4 = xrt_summary(S4a),
-    L4 = exp_str:split_lines(xrt_captured_text(al_cdr(R4))),
+    L4 = str:split_lines(xrt_captured_text(al_cdr(R4))),
     I4a = xrt_line_index(L4, ">>> fake-p1", 0),
     I4b = xrt_line_index(L4, ">>> fake-p2", 0),
     I4c = xrt_line_index(L4, ">>> fake-p3", 0),
@@ -4015,15 +4008,15 @@ xrt_st_wave_cases(Tdir, DdRoot, DdSrc, F) ->
         "case4 wave ordering broken",
         F22
     ),
-    P4Body = exp_sh:read_file_or(P4Log, nil),
-    P4Rc = exp_sh:read_file_or((P4Log ++ ".rc"), nil),
+    P4Body = sh:read_file_or(P4Log, nil),
+    P4Rc = sh:read_file_or((P4Log ++ ".rc"), nil),
     P4Ok = case is_list(P4Body) of
         true ->
             case is_list(P4Rc) of
                 true ->
-                    case al_truthy(xrt_has_exact_line_p(exp_str:split_lines(P4Body), "saved-line")) of
+                    case al_truthy(xrt_has_exact_line_p(str:split_lines(P4Body), "saved-line")) of
                         true ->
-                            (exp_str:trim(P4Rc) =:= "0");
+                            (str:trim(P4Rc) =:= "0");
                         false -> nil
                     end;
                 false -> nil
@@ -4055,7 +4048,7 @@ xrt_st_wave_cases(Tdir, DdRoot, DdSrc, F) ->
         ]
     ),
     R5 = xrt_summary(S5a),
-    L5 = exp_str:split_lines(xrt_captured_text(al_cdr(R5))),
+    L5 = str:split_lines(xrt_captured_text(al_cdr(R5))),
     I5a = xrt_line_index(L5, ">>> fake-ok1", 0),
     I5b = xrt_line_index(L5, ">>> fake-bad2", 0),
     I5c = xrt_line_index(L5, ">>> fake-ok3", 0),
@@ -4078,11 +4071,11 @@ xrt_st_wave_cases(Tdir, DdRoot, DdSrc, F) ->
         ]
     ),
     R6 = xrt_summary(S6a),
-    L6 = exp_str:split_lines(xrt_captured_text(al_cdr(R6))),
+    L6 = str:split_lines(xrt_captured_text(al_cdr(R6))),
     F31 = xrt_st_check(xrt_has_fail_pos_rc_line_p(L6, "fake-killed"), "case6 killed FAIL", F30),
     F32 = xrt_st_check(xrt_has_pass_dur_line_p(L6, "fake-ok6"), "case6 ok PASS", F31),
     F33 = xrt_st_check((al_car(R6) =:= 1), "case6 SIGKILLed job rc must be 1", F32),
-    _W8 = write_file(exp_sh:path_join(DdSrc, "xa_b.aln"), "(def r () 2)\n"),
+    _W8 = write_file(sh:path_join(DdSrc, "xa_b.aln"), "(def r () 2)\n"),
     S6b = xrt_run_wave(
         xrt_new_state(true),
         2,
@@ -4100,7 +4093,7 @@ xrt_st_wave_cases(Tdir, DdRoot, DdSrc, F) ->
         ]
     ),
     R6b = xrt_summary(S6b),
-    L6b = exp_str:split_lines(xrt_captured_text(al_cdr(R6b))),
+    L6b = str:split_lines(xrt_captured_text(al_cdr(R6b))),
     I6a = xrt_line_index(L6b, ">>> actor-cmd1", 0),
     I6b = xrt_line_index(L6b, ">>> actor-dup-clean", 0),
     I6c = xrt_line_index(L6b, ">>> actor-cmd2", 0),
@@ -4138,7 +4131,7 @@ xrt_st_cli_and_accounting_cases(SelfExe, F) ->
         ["--gc-size=65536" | ["--gc-size=65536", "deps"]]
     ],
     F35 = xrt_st_bad_cli_loop(SelfExe, BadCases, F),
-    R7Env = exp_sh:exec_env([al_cons("ALIEN_TEST_JOBS", "")], [SelfExe, "deps"], ""),
+    R7Env = sh:exec_env([al_cons("ALIEN_TEST_JOBS", "")], [SelfExe, "deps"], ""),
     F36 = xrt_st_check(
         (al_at(R7Env, 0) =:= 2),
         ("case7 empty ALIEN_TEST_JOBS must exit 2 (got " ++ al_str(al_at(R7Env, 0)) ++ ")"),
@@ -4166,21 +4159,21 @@ xrt_st_cli_and_accounting_cases(SelfExe, F) ->
 %% Comprehensive regression test of serial/parallel accounting, dup_defs, SIGKILL, LOG_SAVE_PATH, and CLI exit 2.
 % !caps: (!io !fs !exec !actors !try)
 xrt_cmd_summary_selftest(Cfg) ->
-    Tdir = exp_sh:mktemp_dir("alien-sst"),
+    Tdir = sh:mktemp_dir("alien-sst"),
     case (Tdir =:= nil orelse Tdir =:= []) of
         true ->
             print("[FAIL] summary-selftest: failed to create temp dir"),
             1;
         false ->
             SelfExe = maps:get("self-exe", Cfg, nil),
-            DdRoot = exp_sh:path_join(Tdir, "dd"),
-            DdTools = exp_sh:path_join(DdRoot, "tools"),
-            DdSrc = exp_sh:path_join(DdRoot, "src"),
+            DdRoot = sh:path_join(Tdir, "dd"),
+            DdTools = sh:path_join(DdRoot, "tools"),
+            DdSrc = sh:path_join(DdRoot, "src"),
             F1 = xrt_st_serial_cases(0),
             F2 = xrt_st_dup_defs_cases(DdRoot, DdTools, DdSrc, F1),
             F3 = xrt_st_wave_cases(Tdir, DdRoot, DdSrc, F2),
             F4 = xrt_st_cli_and_accounting_cases(SelfExe, F3),
-            exp_sh:rm_rf(Tdir),
+            sh:rm_rf(Tdir),
             case (F4 =:= 0) of
                 true ->
                     print("[PASS] alien-runner summary-selftest (serial+parallel clean/skip/fail/throttle/SIGKILL/CLI accounting)"),
@@ -4202,14 +4195,14 @@ xa_cli_main() ->
         false -> al_cdr(Argv)
     end,
     GcEqRes = xrt_check_raw_gc_eq(Args),
-    case (not al_truthy(exp_cli:ok_p(GcEqRes))) of
+    case (not al_truthy(cli:ok_p(GcEqRes))) of
         true ->
             print_err(al_cdr(GcEqRes)),
             print_err(xrt_usage_text(Prog)),
             2;
         false ->
-            Parsed = exp_cli:parse_args(Args, xrt_cli_specs()),
-            case (not al_truthy(exp_cli:ok_p(Parsed))) of
+            Parsed = cli:parse_args(Args, xrt_cli_specs()),
+            case (not al_truthy(cli:ok_p(Parsed))) of
                 true ->
                     print_err(("ERROR: " ++ al_cdr(Parsed))),
                     print_err(xrt_usage_text(Prog)),
@@ -4223,10 +4216,10 @@ xa_cli_main() ->
                         false ->
                             GcSzRes = xrt_validate_gc_opt("--gc-size", maps:get("gc-size", Opts, nil)),
                             GcThRes = xrt_validate_gc_opt("--gc-thresh", maps:get("gc-thresh", Opts, nil)),
-                            case (not al_truthy(exp_cli:ok_p(GcSzRes))) of
+                            case (not al_truthy(cli:ok_p(GcSzRes))) of
                                 true -> print_err(al_cdr(GcSzRes)),
                                 2;
-                                false -> case (not al_truthy(exp_cli:ok_p(GcThRes))) of
+                                false -> case (not al_truthy(cli:ok_p(GcThRes))) of
                                     true -> print_err(al_cdr(GcThRes)),
                                     2;
                                     false -> Pos = maps:get("_pos", Opts, nil),
@@ -4252,10 +4245,10 @@ xa_cli_main() ->
                                                         true -> xrt_validate_jobs(CliJobs);
                                                         false -> case al_truthy(maps:get("has-env-jobs", Cfg, nil)) of
                                                             true -> xrt_validate_jobs(maps:get("env-jobs", Cfg, nil));
-                                                            false -> exp_cli:ok(xrt_detect_jobs_with(maps:get("has-omp-env", Cfg, nil)))
+                                                            false -> cli:ok(xrt_detect_jobs_with(maps:get("has-omp-env", Cfg, nil)))
                                                         end
                                                     end,
-                                                    case (not al_truthy(exp_cli:ok_p(JobsRes))) of
+                                                    case (not al_truthy(cli:ok_p(JobsRes))) of
                                                         true ->
                                                             print_err(al_cdr(JobsRes)),
                                                             2;
