@@ -707,6 +707,14 @@
                        (list 1 v0 (cdr bnds) lastb env env))))
             (xa-typ-eval (nth 1 b0) env (cons fr kstk) state)))))))
 
+;; Legacy-pass view of a Wave-T18 pattern marker: a typed match chain (`__xa_mexh`) and a field default
+;; (`__xa_mdflt`) are typed as their wrapped code; every binder, probe and narrowing marker is unknown (0), since
+;; only the generic checker models narrowed pattern types.
+(def xa-typ-eval-mty-marker (args env kstk state)
+  (if (xa-mty-legacy-inner-p args)
+    (xa-typ-eval (nth 1 args) env kstk state)
+    (xa-typ-cont 0 kstk state)))
+
 ;; Legacy-pass view of an ADT `match` field-read marker (see `xa-gtyp-mfld-spec`): the accessor call `(acc v)`
 ;; whose type the binder takes when `v` is statically the variant's monomorphic ADT and `acc` is unshadowed, else nil.
 (def xa-typ-mfld-call (args env)
@@ -759,6 +767,7 @@
                 (xa-typ-eval (xa-typ-last-expr args) env kstk state)))
              ((equal hn "__xa_uniq")
               (cond
+                ((xa-mty-marker-spec args) (xa-typ-eval-mty-marker args env kstk state))
                 ((xa-typ-mfld-hint args env state) (xa-typ-cont (xa-typ-mfld-hint args env state) kstk state))
                 ((xa-typ-mfld-call args env) (xa-typ-eval (xa-typ-mfld-call args env) env kstk state))
                 ((and (pairp (cdr args)) (pairp (cdr (cdr args))) (xa-cc-copy-tag-p (nth 2 args)))
@@ -1612,6 +1621,10 @@
                       (xa-typ-chk-loop (xa-typ-chk-push-all0 args env rem) state))
                      ((equal hn "__xa_uniq")
                       (cond
+                        ((xa-mty-marker-spec args)
+                         (if (xa-mty-legacy-inner-p args)
+                           (xa-typ-chk-loop (cons (list (nth 1 args) env exp) rem) state)
+                           (xa-typ-chk-loop rem state)))
                         ((not (null (xa-gtyp-mfld-spec args)))
                          (if (xa-typ-chk-ret expr env exp state) (xa-typ-chk-loop rem state) nil))
                         ((and (pairp (cdr args)) (pairp (cdr (cdr args))) (xa-cc-copy-tag-p (nth 2 args)))

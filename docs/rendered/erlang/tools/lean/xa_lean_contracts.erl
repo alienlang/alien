@@ -3294,7 +3294,17 @@ xal_check_match_dups_loop(Stk, Tenv) ->
                                                 false ->
                                                     Hadt = xal_match_has_adt_p(Cls, Vmap),
                                                     xal_let_ok(
-                                                        (wfr(xal_check_adt_pat_wf(al_cdr(Er), Hadt, Vmap, Smap)))(exr(xal_match_exhaust_step(al_cdr(Er), Hadt, nil, nil, nil, nil, nil, nil, nil, #{}, nil, true, Tenv))),
+                                                        (wfr(
+                                                            case al_truthy(xal_t18a_typed_cls_p(Cls)) of
+                                                                true -> [true];
+                                                                false -> xal_check_adt_pat_wf(al_cdr(Er), Hadt, Vmap, Smap)
+                                                            end
+                                                        ))(exr(
+                                                            case al_truthy(xal_t18a_typed_cls_p(Cls)) of
+                                                                true -> [true];
+                                                                false -> xal_match_exhaust_step(al_cdr(Er), Hadt, nil, nil, nil, nil, nil, nil, nil, #{}, nil, true, Tenv)
+                                                            end
+                                                        )),
                                                         begin
                                                             Stk1_4 = al_cons(al_car(al_cdr(Expr)), Rem),
                                                             xal_let_ok(

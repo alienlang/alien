@@ -1658,31 +1658,46 @@ xae_mod_rw_expr(Expr, Lex, Env) ->
                                                             true -> [Hd | al_cons(xae_mod_rw_expr(al_car(Args), Lex, Env), xae_mod_rw_match_cls(al_cdr(Args), nil, Lex, Env, nil))];
                                                             false -> case ((Hn =:= "recv-match") andalso al_truthy(xae_mod_all_proper_pairs_p(Args))) of
                                                                 true -> al_cons(Hd, xae_mod_rw_match_cls(Args, true, Lex, Env, nil));
-                                                                false -> case ((Hn =:= "if") orelse
-                                                                    (Hn =:= "and") orelse
-                                                                    (Hn =:= "or") orelse
-                                                                    (Hn =:= "progn") orelse
-                                                                    (Hn =:= "catch-return") orelse
-                                                                    (Hn =:= "return-val") orelse
-                                                                    (Hn =:= "values") orelse
-                                                                    (Hn =:= "with-arena") orelse
-                                                                    (Hn =:= "future") orelse
-                                                                    (Hn =:= "->>") orelse
-                                                                    (Hn =:= "let") orelse
-                                                                    (Hn =:= "let*") orelse
-                                                                    (Hn =:= "par-let") orelse
-                                                                    (Hn =:= "mv-let") orelse
-                                                                    (Hn =:= "bind") orelse
-                                                                    (Hn =:= "lambda") orelse
-                                                                    (Hn =:= "case") orelse
-                                                                    (Hn =:= "cond") orelse
-                                                                    (Hn =:= "match") orelse
-                                                                    (Hn =:= "recv-match")) of
-                                                                    true -> al_cons(Hd, xae_mod_rw_exprs(Args, Lex, Env));
-                                                                    false -> case ((Hn =:= "setq") orelse (Hn =:= "defvar") orelse (Hn =:= "while")) of
-                                                                        true -> xae_raise(("Pure error: Alien is strictly pure; " ++ Hn ++ " is not supported"));
-                                                                        false -> Nhd = xae_mod_rw_csym(Hd, Lex, Env, xae_mfl_memq(Expr, al_at(Env, 8))),
-                                                                        al_cons(Nhd, xae_mod_rw_exprs(Args, Lex, Env))
+                                                                false -> case (((Hn =:= "if-some") orelse (Hn =:= "when-some")) andalso
+                                                                    (is_list(Args) andalso Args =/= []) andalso
+                                                                    al_pairp(al_cdr(Args))) of
+                                                                    true -> xae_t18_mod_rw_some(Hd, Hn, Args, Lex, Env);
+                                                                    false -> case (((Hn =:= "if-match") orelse (Hn =:= "when-match")) andalso
+                                                                        (is_list(Args) andalso Args =/= []) andalso
+                                                                        al_pairp(al_cdr(Args)) andalso
+                                                                        al_pairp(al_cdr(al_cdr(Args)))) of
+                                                                        true -> xae_t18_mod_rw_ifmatch(Hd, Hn, Args, Lex, Env);
+                                                                        false -> case ((Hn =:= "if") orelse
+                                                                            (Hn =:= "and") orelse
+                                                                            (Hn =:= "or") orelse
+                                                                            (Hn =:= "progn") orelse
+                                                                            (Hn =:= "catch-return") orelse
+                                                                            (Hn =:= "return-val") orelse
+                                                                            (Hn =:= "values") orelse
+                                                                            (Hn =:= "with-arena") orelse
+                                                                            (Hn =:= "future") orelse
+                                                                            (Hn =:= "->>") orelse
+                                                                            (Hn =:= "let") orelse
+                                                                            (Hn =:= "let*") orelse
+                                                                            (Hn =:= "par-let") orelse
+                                                                            (Hn =:= "mv-let") orelse
+                                                                            (Hn =:= "bind") orelse
+                                                                            (Hn =:= "lambda") orelse
+                                                                            (Hn =:= "case") orelse
+                                                                            (Hn =:= "cond") orelse
+                                                                            (Hn =:= "match") orelse
+                                                                            (Hn =:= "recv-match") orelse
+                                                                            (Hn =:= "if-some") orelse
+                                                                            (Hn =:= "when-some") orelse
+                                                                            (Hn =:= "if-match") orelse
+                                                                            (Hn =:= "when-match")) of
+                                                                            true -> al_cons(Hd, xae_mod_rw_exprs(Args, Lex, Env));
+                                                                            false -> case ((Hn =:= "setq") orelse (Hn =:= "defvar") orelse (Hn =:= "while")) of
+                                                                                true -> xae_raise(("Pure error: Alien is strictly pure; " ++ Hn ++ " is not supported"));
+                                                                                false -> Nhd = xae_mod_rw_csym(Hd, Lex, Env, xae_mfl_memq(Expr, al_at(Env, 8))),
+                                                                                al_cons(Nhd, xae_mod_rw_exprs(Args, Lex, Env))
+                                                                            end
+                                                                        end
                                                                     end
                                                                 end
                                                             end

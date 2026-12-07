@@ -227,8 +227,9 @@ xa_mac_has_match_loop(Stk) ->
                     Args = al_cdr(Expr),
                     case al_null(is_atom(Hd)) of
                         true -> xa_mac_has_match_loop(xa_rev_prepend_safe(Expr, Rem));
-                        false ->
-                            case Hd of
+                        false -> case al_truthy(xa_str_in(al_str(Hd), "if-some", "when-some", "if-match", "when-match")) of
+                            true -> true;
+                            false -> case Hd of
                                 AlCase_1 when AlCase_1 =:= match; AlCase_1 =:= bind; AlCase_1 =:= 'recv-match'; AlCase_1 =:= 'par-let'; AlCase_1 =:= future; AlCase_1 =:= '->>'; AlCase_1 =:= quasiquote; AlCase_1 =:= unquote; AlCase_1 =:= 'unquote-splicing' -> true;
                                 quote -> xa_mac_has_match_loop(Rem);
                                 map -> case al_truthy(xa_mac_even_len_p(Args)) of
@@ -270,6 +271,7 @@ xa_mac_has_match_loop(Stk) ->
                                         end
                                 end
                             end
+                        end
                     end
             end
     end.
@@ -1675,7 +1677,7 @@ xa_mac_data_build_vmeta_in(Tname, Vars, Base, Idx, Acc, Racc, Stbl, Tpset) ->
                             true -> string:lowercase(al_str(V));
                             false -> string:lowercase(al_str(al_car(V)))
                         end,
-                        case ((Vname =:= "nil") orelse (Vname =:= "t") orelse (Vname =:= "_")) of
+                        case al_truthy(xa_str_in(Vname, "nil", "t", "_", "record", ":")) of
                             true -> error(("Data error: reserved variant name " ++ Vname));
                             false ->
                                 Fspecs = case (is_list(V) andalso V =/= []) of

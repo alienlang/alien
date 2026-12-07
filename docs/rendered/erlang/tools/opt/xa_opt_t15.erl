@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 76 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 78 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xao_t15_space_name_p/1, xao_t15_kw_sym_p/1, xao_t15_rec_head_p/1, xao_t15_pimpl_shape_p/1, xao_t15_tvar_p/1, xao_t15_impl_head_ok_p/1, xao_t15_pimpl_form_p/1, xao_t15_cimpl_form_p/1, xao_t15_assoc_decl_p/1, xao_t15_trait_form_p/1, xao_t15_hdr_pre/1, xao_t15_hdr_where/1, xao_t15_hdr_has_where_p/1, xao_t15_constraint_ok_p/1, xao_t15_hdr_where_ok_p/1, xao_t15_max_rec_depth/0, xao_t15_rec_depth/2, xao_t15_rec_key_p/1, xao_t15_rec_field_types/4, xao_t15_rec_app_fields/3, xao_t15_assoc_key/1, xao_t15_assoc_name_p/2, xao_t15_decl_kind/3, xao_t15_reg_assoc/3, xao_t15_unsafe_forms_p/1, xao_t15_litget_names/0, xao_t15_lit_key_p/1, xao_t15_lit_key_name/1, xao_t15_litmap_entries/1, xao_t15_litget_step/4, xao_t15_binder_names/1, xao_t15_form_iv/2, xao_t15_lg_expr/4, xao_t15_form_shadow/2, xao_t15_lg_opaque_head_p/1, xao_t15_litget_body/4, xao_t15_litget_flag/0, xao_t15_litget_on_p/2, xao_t15_assoc_binding_p/1, xao_t15_drop_assoc_bindings/1]).
 
@@ -1034,19 +1034,34 @@ xao_t15_let_binders(Bs, Shadow) ->
         )
     end.
 
-%% Every symbol of a `match` pattern, entered as `'type`: it shadows a builtin of that name but is never trusted as
-%% a bound, already-evaluated variable (a pattern also holds constructor names and literals).
+%% Every symbol bound by a `match` pattern (including record puns and default binders), entered as `'type`:
+%% it shadows a builtin of that name without trusting it as a value.
 % local
 xao_t15_pat_syms(P, Shadow) ->
-    case ((is_list(P) andalso P =/= []) andalso (al_car(P) =:= quote)) of
+    xao_t15_add_type_syms(xao_collect_match_pat_vars(P, nil), Shadow).
+
+%% Marks a list of bound symbols as `'type` in `shadow` for the literal-get pass.
+% local
+xao_t15_add_type_syms(Vs, Shadow) ->
+    case (Vs =:= nil orelse Vs =:= []) of
         true -> Shadow;
-        false -> case (is_list(P) andalso P =/= []) of
-            true -> xao_t15_pat_syms(al_cdr(P), xao_t15_pat_syms(al_car(P), Shadow));
-            false -> case (al_truthy(xao_non_nil_sym_p(P)) andalso (not (P =:= true))) of
-                true -> al_put(Shadow, P, type);
-                false -> Shadow
-            end
-        end
+        false -> xao_t15_add_type_syms(al_cdr(Vs), al_put(Shadow, al_car(Vs), type))
+    end.
+
+%% Marks bound pattern symbols across all clauses of a `match` as `'type` in `shadow`.
+% local
+xao_t15_cls_pat_syms(Cls, Shadow) ->
+    case (not (is_list(Cls) andalso Cls =/= [])) of
+        true -> Shadow;
+        false ->
+            Cl = al_car(Cls),
+            xao_t15_cls_pat_syms(
+                al_cdr(Cls),
+                case (is_list(Cl) andalso Cl =/= []) of
+                    true -> xao_t15_pat_syms(al_car(Cl), Shadow);
+                    false -> Shadow
+                end
+            )
     end.
 
 %% Names a binding form introduces for its body (let binders, lambda / bind / mv-let parameters, match pattern
@@ -1059,7 +1074,7 @@ xao_t15_binder_names(E) ->
             false -> case al_truthy(member(al_car(E), [lambda, bind, 'mv-let'])) of
                 true -> xao_t15_param_names(al_car(al_cdr(E)), nil);
                 false -> case (al_car(E) =:= match) of
-                    true -> maps:keys(xao_t15_pat_syms(al_cdr(al_cdr(E)), #{}));
+                    true -> maps:keys(xao_t15_cls_pat_syms(al_cdr(al_cdr(E)), #{}));
                     false -> nil
                 end
             end
@@ -1277,7 +1292,7 @@ xao_t15_form_shadow(E, Shadow) ->
                     false -> Shadow
                 end;
                 false -> case (al_car(E) =:= match) of
-                    true -> xao_t15_pat_syms(al_cdr(al_cdr(E)), Shadow);
+                    true -> xao_t15_cls_pat_syms(al_cdr(al_cdr(E)), Shadow);
                     false -> Shadow
                 end
             end
@@ -1300,7 +1315,11 @@ xao_t15_lg_opaque_head_p(H) ->
                 import,
                 defvar,
                 defmacro,
-                'recv-match'
+                'recv-match',
+                'if-some',
+                'when-some',
+                'if-match',
+                'when-match'
             ]
         )))).
 

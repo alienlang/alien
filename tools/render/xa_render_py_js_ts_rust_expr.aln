@@ -215,6 +215,7 @@
          (args (if (pairp expr) (cdr expr) nil))
          (n (xar-proper-list-len args)))
     (cond
+      ((xar-t18-predicate-p expr) (xar-t18-expr expr env stbl lang))
       ((and (not local) (equal hn "not") (fx= n 1))
        (xar-not-str (xar-render-cond (car args) env stbl lang) lang))
       ((and (not local) (xar-str-eq2 hn "and" "or") (fx>= n 2))
@@ -329,7 +330,7 @@
 (def xar-helper-names ()
   (list "al_truthy" "al_bool" "al_num_eq" "al_or" "al_eq" "al_equal" "al_at" "al_vec_ref"
         "al_map_get_or" "al_map_fold" "al_vec_get_or" "al_list_head_or"
-        "al_div" "al_mod" "al_wrap" "al_len" "al_sub" "al_bytes" "al_int" "al_idx" "al_str" "sym"))
+        "al_div" "al_mod" "al_wrap" "al_len" "al_sub" "al_bytes" "al_int" "al_idx" "al_str" "sym" "raise_err"))
 
 ;; Scan rendered output for `<helper>(` occurrences to emit only the prelude helpers actually
 ;; referenced.
@@ -349,6 +350,7 @@
                 "    def __repr__(self): return self.name\n"
                 "_al_syms = {}\n"
                 "def sym(s): return _al_syms.setdefault(s, _AlSym(s))\n"))
+    ("raise_err" "class AlienError(RuntimeError): pass\ndef raise_err(message): raise AlienError(message)\n")
     ("al_truthy" "def al_truthy(x): return x is not None and x is not False  # only nil is false (0, \"\", [] are true)\n")
     ("al_bool" "def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)\n")
     ("al_num_eq" "def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)\n")
@@ -1198,7 +1200,7 @@
       (equal hn "import") (equal hn "export") (equal hn "setq") (equal hn "defvar")
       (equal hn "while") (equal hn "with-arena") (equal hn "catch-return")
       (equal hn "return-val") (equal hn "values") (equal hn "future")
-      (equal hn "map") (equal hn "->>")))
+      (equal hn "map") (equal hn "->>") (xar-t18-binding-p (sym hn))))
 
 ;; Validate that a `->>` step is a callable symbol or proper call list whose head is not a disallowed
 ;; special form.
@@ -1671,6 +1673,7 @@
 ;; builtin forms, and indirect calls.
 (def xar-render-expr (expr env stbl lang)
   (cond
+    ((xar-t18-marker-p expr) (xar-t18-expr expr env stbl lang))
     ((null expr) (xar-lit-nil lang))
     ((and (eq expr t) (null (get (xar-env-rmap env) "t"))) (xar-lit-true lang))
     ((numberp expr) (xar-render-int-lit expr lang))
@@ -1824,7 +1827,7 @@
         (if (equal sub t-lit) acc (cons sub acc))))))
 
 ;; Compile a struct or ADT variant test with all non-trivial field sub-conditions.
-(def- xar-pjtr-m-pat-struct-in (hn fields args scrut env stbl lang)
+(def xar-pjtr-m-pat-struct-in (hn fields args scrut env stbl lang)
   (let* ((kw (xar-stbl-kw stbl lang))
          (hdr
            (xar-lang-case lang

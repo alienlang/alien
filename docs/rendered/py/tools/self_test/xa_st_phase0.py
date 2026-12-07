@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 108 fns, 0 structs | 11 effectful]
+# [Alien pure view (python) | 117 fns, 0 structs | 13 effectful]
 # effects: sys-exec=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1418,6 +1418,122 @@ def xat_phase0_modlist_sync(root):
                 cons("tests/run_alien_s_num_selftest.aln", "compiler-modules")
             ])
 
+# Wave-T18 Stage-0 source guard: compiler modules may not use record or type patterns, the four optional binding
+# forms, `pack-dyn` or a borrow type (exact symbols, so `&rest` / `&open` never trip it). Returns nil or a message.
+# !caps: !fs-ro
+def xat_phase0_t18_selfcheck(root):
+    if (not al_truthy(xat_stat_exists(xat_path_join(root, "Makefile")))):
+        return None
+    else:
+        return xat_t18_mods_loop(root, xat_compiler_modules())
+
+# Scans each compiler module in turn for a Wave-T18 form.
+# local
+# !caps: !fs-ro
+def xat_t18_mods_loop(root, mods):
+    if (mods is None):
+        return None
+    else:
+        rel = ("src/" + head(mods) + ".aln")
+        hit = xat_t18_scan(xa_std_parse_lisp(read_file(xat_path_join(root, rel))), 0)
+        if (hit is None):
+            return xat_t18_mods_loop(root, tail(mods))
+        else:
+            return (rel + ": " + hit)
+
+# True for a symbol spelling one of the Wave-T18 forms or borrow types a compiler module may not use.
+# local
+def xat_t18_bad_sym_p(s: str) -> bool:
+    return xat_member_str_p(s, [
+        "if-some",
+        "when-some",
+        "if-match",
+        "when-match",
+        "pack-dyn",
+        "&vec",
+        "&map",
+        "&record",
+        "&strbuf",
+        "&i64-vec",
+        "&f64-vec",
+        "&f32-vec",
+        "&i32-vec",
+        "&u8-vec"
+    ])
+
+# True when `s` is `equal` to an element of `xs`.
+# local
+def xat_member_str_p(s: str, xs: list[str]) -> bool:
+    if (xs is None):
+        return None
+    elif al_equal(s, head(xs)):
+        return True
+    else:
+        return xat_member_str_p(s, tail(xs))
+
+# Lowercased head name of a list form, or "".
+# local
+def xat_t18_head(x):
+    if (pairp(x) and symbolp(head(x)) and (not (head(x) is None))):
+        return string_downcase(str(head(x)))
+    else:
+        return ""
+
+# True when a `match` clause list holds a record or type pattern at any depth of a clause pattern.
+# local
+def xat_t18_cls_rich_p(cls):
+    if (pairp(cls) is None):
+        return None
+    elif (pairp(head(cls)) and al_truthy(xat_t18_pat_rich_p([head(head(cls))]))):
+        return True
+    else:
+        return xat_t18_cls_rich_p(tail(cls))
+
+# Explicit-stack scan of patterns for a `record` or `:` head (quoted data skipped).
+# local
+def xat_t18_pat_rich_p(stk):
+    if (stk is None):
+        return None
+    elif (pairp(head(stk)) is None):
+        return xat_t18_pat_rich_p(tail(stk))
+    elif al_truthy(xat_member_str_p(xat_t18_head(head(stk)), ["record", ":"])):
+        return True
+    elif al_truthy(xat_member_str_p(xat_t18_head(head(stk)), ["quote", "__xa_vec_lit"])):
+        return xat_t18_pat_rich_p(tail(stk))
+    else:
+        return xat_t18_pat_rich_p(xat_t18_push(tail(head(stk)), tail(stk)))
+
+# Pushes the elements of a (possibly dotted) list.
+# local
+def xat_t18_push(xs, stk):
+    if pairp(xs):
+        return xat_t18_push(tail(xs), cons(head(xs), stk))
+    elif (xs is None):
+        return stk
+    else:
+        return cons(xs, stk)
+
+# Explicit-stack scan of forms: a banned symbol anywhere outside quoted data, or a rich `match` clause pattern.
+# local
+def xat_t18_scan(stk, n):
+    if (stk is None):
+        return None
+    elif symbolp(head(stk)):
+        if ((not (head(stk) is None)) and al_truthy(xat_t18_bad_sym_p(string_downcase(str(head(stk)))))):
+            return ("Wave-T18 form " + str(head(stk)) + " is not allowed in a Stage-0 compiler module")
+        else:
+            return xat_t18_scan(tail(stk), n)
+    elif (pairp(head(stk)) is None):
+        return xat_t18_scan(tail(stk), n)
+    elif al_truthy(xat_member_str_p(xat_t18_head(head(stk)), ["quote", "__xa_vec_lit"])):
+        return xat_t18_scan(tail(stk), n)
+    elif (al_equal(xat_t18_head(head(stk)), "match") and
+        pairp(tail(head(stk))) and
+        al_truthy(xat_t18_cls_rich_p(tail(tail(head(stk)))))):
+        return "a record or type pattern is not allowed in a Stage-0 compiler module"
+    else:
+        return xat_t18_scan(xat_t18_push(head(stk), tail(stk)), (n + 1))
+
 # Build size-ratchet text with the fixed caps, a waiver budget, and raw `(files ...)` / `(funcs ...)` entry text.
 # local
 def xat_sl_rt(maxw, files, funcs):
@@ -1802,7 +1918,7 @@ def xat_run_phase0(cfg):
                             al_truthy(rg_err))
                         else xat_phase0_modlist_sync(root)
                     )
-                    size_err = (
+                    t18_err = (
                         None
                         if (al_truthy(dups) or
                             al_truthy(w12_sc) or
@@ -1816,6 +1932,23 @@ def xat_run_phase0(cfg):
                             al_truthy(embed_err) or
                             al_truthy(rg_err) or
                             al_truthy(ml_err))
+                        else xat_phase0_t18_selfcheck(root)
+                    )
+                    size_err = (
+                        None
+                        if (al_truthy(dups) or
+                            al_truthy(w12_sc) or
+                            al_truthy(t7_sc) or
+                            al_truthy(t9a_sc) or
+                            al_truthy(t9b_sc) or
+                            al_truthy(t9c_sc) or
+                            al_truthy(t11_sc) or
+                            al_truthy(sl_sc) or
+                            al_truthy(obj_err) or
+                            al_truthy(embed_err) or
+                            al_truthy(rg_err) or
+                            al_truthy(ml_err) or
+                            al_truthy(t18_err))
                         else xat_phase0_size_lint(root)
                     )
                     sl_ms = xat_ms_since(t_sl)
@@ -1833,6 +1966,7 @@ def xat_run_phase0(cfg):
                             al_truthy(embed_err) or
                             al_truthy(rg_err) or
                             al_truthy(ml_err) or
+                            al_truthy(t18_err) or
                             al_truthy(size_err))
                         else xat_phase0_init_prefix(comp)
                     )
@@ -1861,6 +1995,8 @@ def xat_run_phase0(cfg):
                         return ("Phase 0 regress corpus lint: " + rg_err)
                     elif al_truthy(ml_err):
                         return ("Phase 0 compiler module-list parity: " + ml_err)
+                    elif al_truthy(t18_err):
+                        return ("Phase 0 Wave-T18 Stage-0 source guard: " + t18_err)
                     elif al_truthy(size_err):
                         return ("Phase 0 size ratchet (docs/REFACTORING-PLAN.md section 2): " + size_err)
                     elif stringp(ip):

@@ -51,6 +51,9 @@ This guide covers the complete syntax, type system, uniqueness and arena model, 
    - [Static Struct Encapsulation](#static-struct-encapsulation)
    - [Immutable Records (`struct`)](#immutable-records-struct)
    - [Algebraic Data Types (`data`) & Exhaustive `match`](#algebraic-data-types-data--exhaustive-match)
+   - [Record and Type Patterns](#record-and-type-patterns)
+   - [Exhaustive Typed `match`](#exhaustive-typed-match)
+   - [`if-some`, `when-some`, `if-match`, `when-match`](#if-some-when-some-if-match-when-match)
    - [Non-Generic `struct`/`data` with Generic, Parameterized, or `fn` Fields](#non-generic-structdata-with-generic-parameterized-or-fn-fields)
    - [Nominal `newtype` & Generic `do-with` Macros](#nominal-newtype--generic-do-with-macros)
 5. [Affine Uniqueness (`!T`) & Scoped Arenas (`with-arena`)](#affine-uniqueness-t--scoped-arenas-with-arena)
@@ -1061,6 +1064,8 @@ Rust and Erlang have no variadic calls, so a call to a variadic function packs i
 
 Effect arguments are erased in every target view because they have no value representation, while the `compact` view preserves the source spelling. Targets whose type system cannot carry a length (TypeScript, Go, C++20) keep it in a `/* len=N */` comment, Python uses `Annotated`, and Rust lowers a **literal** length-indexed vector to a native fixed-size array.
 
+**Wave-T18 Pillar A forms.** Record patterns render as a map-kind test plus key-presence tests (a default is computed only when its key is absent), type patterns as the target's runtime type test (`(: n i64)` keeps the 61-bit range: Python `type(v) is int and -(1 << 60) <= v < (1 << 60)`, so `bool` is excluded; JS/TS a `bigint` range test; Erlang `is_integer(V) andalso V >= -(1 bsl 60) andalso V < (1 bsl 60)`), a typed match falls through to the target's `Match failure` error, and `if-some` / `if-match` become the target's optional binding (`if let`, `?.let`, `case ... of nil`). A construct a view cannot express reports `render: <construct> is not supported in <target>` instead of emitting wrong code (Erlang string type patterns, erased universal-value arithmetic in Rust, Go, Swift and Kotlin). `alien-fmt` keeps a record pattern on one line when it fits (else one field per line) and `(: p T)` on one line.
+
 **Wave-T12 forms.** Three details are worth knowing when reading these views:
 
 - **A length variable is erased from the generic parameter list, not merely commented.** `(def (dot N) ((a (f64-vec N)) (b (f64-vec N))) -> f64 ...)` renders with `N` gone from the target's own type parameters, because leaving it would break every call site (Rust `E0282 type annotations needed`, Go `cannot infer N`); the length survives as `/* len=N */` or as Python's `Annotated[..., "N"]`. A header parameter counts as a length variable only when the signature uses it solely in length slots, so `(def (pick a N) ((xs (vec a N))) -> (vec a N) xs)` renders `func pick[A any](xs []A /* len=N */) []A /* len=N */` with the element parameter kept and `N` erased. Because an Alien `f64-vec` value renders as `Vec<f64>`, a symbolic length in Rust stays `Vec<f64> /* len=N */` rather than a `const N: usize` array, which no call site could satisfy.
@@ -1301,10 +1306,58 @@ pub fn score_result(opt: Option<Result<i64, String>>) -> i64 {
 - **`:when` guards** for conditional arms (guarded arms do not satisfy exhaustiveness on their own, so a fallback arm is required).
 - **Non-duplicating `or`-patterns** such as `(or (cons 'err _) (cons nil _) (vec 'err _))` (capped at `64` `or`-branches in sandboxed compilations).
 - **Static exhaustiveness checking** across nested ADT patterns and **O(1) grouped ADT jump tables** in codegen.
-- **Validated before anything runs**: foreign variants, duplicate arms, constructor field counts, binder and `or`-pattern rules, unreachable arms and exhaustiveness are checked statically in every mode, including functions and branches that never execute; `alien-eval` runs the same checks (for `recv-match` too) before evaluating, with identical diagnostics. A nested ADT field is a closed domain only through its declared field type or a typed, never-rebound scrutinee parameter; a type parameter, an untyped scrutinee, or a data name inside an alias body (which the alias pass wraps as `(struct Name)`) leaves it open, so such a match needs a wildcard arm.
+- **Validated before anything runs**: duplicate arms, constructor field counts, binder and `or`-pattern rules, unreachable arms and exhaustiveness are checked statically in every mode, including functions and branches that never execute; `alien-eval` runs the same checks (for `recv-match` too) before evaluating, with identical diagnostics. A nested ADT field is a closed domain only through its declared field type or a typed, never-rebound scrutinee parameter; a type parameter, an untyped scrutinee, or a data name inside an alias body (which the alias pass wraps as `(struct Name)`) leaves it open, so such a match needs a wildcard arm.
 - **Proper-list patterns only**: a dotted compound pattern such as `(cons a . b)` or `(Some . x)` is a compile error (`match: invalid pattern list`, or `match: invalid or pattern` for a dotted `or`).
 - **Typed ADT binders**: a variable bound by an ADT variant pattern takes the field's declared type, exactly as the generated accessor `(<Variant>-<field> v)` would type it: a monomorphic field type, a generic field instantiated by the matched value's type arguments (`(Ok v)` on a `(Result (or 'get 'post) str)` binds `v : (or 'get 'post)`, also when the scrutinee is a call or a nested field), and an effect-parameterized field keeps its effect (a callback bound out of a `(Box !io)` charges `!io` when called). So an exhaustive `case` on a closed-union binder needs no catch-all, and misusing a binder (`(string-length n)` for `n : i64`) is a static type error. For a generic ADT, the catch-all can be dropped only when the instantiation is visible to the mono pass too: the scrutinee is a typed, never-rebound parameter (or a nested field of one); a call result such as `(match (parse x) ...)` still types its binders, but a `case` on its union payload keeps a `t` arm. Binders cost nothing at run time: the type rides a marker that the checker reads and strips before code generation, so the generated code is byte-identical to an untyped binder. An untyped field, an `or`-pattern binder and a scrutinee of unknown type bind as before (the accessor's own erased typing).
 - **Lexically scoped binders**: every variable a pattern binds, at any nesting depth (for example `n` in `((Some (cons n _)) ...)`), shadows same-named functions and macros in its `:when` guard and arm body. Only a bare top-level `else` clause head is a catch-all; an `else` nested inside a pattern is an ordinary binder.
+
+### Record and Type Patterns
+
+Two pattern heads match structure and runtime type in any pattern position, nested inside `cons`, `list`, `vec`, struct, variant and `or` patterns and inside each other:
+
+```lisp
+(type Req (record (:method str) (:path str) (:timeout :opt i64)))
+
+(def route ((q Req)) -> i64
+  (match q
+    ((record (:method "GET") (:path p) (:timeout :opt tmo 5000)) (+ (len p) tmo))
+    ((record (:method m) (:path _) (:timeout :opt _)) (len m))))
+
+(def describe ((v (or i64 str (? Req)))) -> i64
+  (match v
+    (nil 0)
+    ((: n i64) n)
+    ((: s str) (len s))
+    ((record (:path p) &open) (len p))))
+```
+
+- **`(record fpat ... [&open])`** matches a map. A field `(:k p)` requires key `:k` and matches its value against `p`; `(:k)` is a pun for `(:k k)`; `(:k :opt p)` matches `p` against the value when present and against `nil` when absent; `(:k :opt x default)` binds `x` (a binder or `_`) to the value, or to `default` when the key is absent. A record pattern is closed unless it ends with `&open`: a closed pattern also requires the map to hold no keys beyond the listed ones. Keys are keyword symbols written bare; `(:t)` and `(:nil)` cannot be punned, `t` / `nil` never bind, and a pun or defaulted binder may not name a variant (as a pattern symbol it would test the variant), so write `(:none n)` instead of `(:none)` when a variant `None` exists.
+- **Two phases per arm**: every structural test of every record pattern in an arm (one map lookup per field, plus a `map-has` only for a `nil` value) runs before any default; then the defaults of absent keys run in written order, each at most once. A default is evaluated in the scope enclosing the `match` (pattern binders are not visible to it), a failing `:when` guard does not undo it, and a default may not appear inside an `or` pattern or on a refutable sub-pattern.
+- **`(: p T)`** tests the runtime type of the value and then matches `p`: `i64` is the 61-bit fixnum range (a BigInt is an `int` but never an `i64`), `bool` is strict (`t` or `nil`), records check every field type, unions and `(? T)` test each member, structs and ADTs test their header (`(struct S)` is the same test as `S`), and a container type such as `(vec i64)` tests the container kind only. A type parameter or an unknown name is `Match error: type pattern cannot test <T>`.
+
+### Exhaustive Typed `match`
+
+A `match` is **typed** when a top-level arm (or a top-level `or` alternative) is a record or type pattern, when a `nil` arm sits beside variant arms, or when its variant arms belong to two or more data types. A typed match raises `Match failure` when no arm matches, and the checker analyzes it over the scrutinee's static type (every other `match` is unchanged: an untyped non-ADT match still yields `nil`):
+
+- **Exhaustiveness**: every member of the scrutinee type must be covered, or the error names the missing case (`non-exhaustive match on <S>: missing int outside i64`, `missing nil`, `missing variant sq of sh`). A scrutinee typed `any` needs no exhaustiveness.
+- **Reachability**: an arm whose values are all matched by earlier unguarded arms is an error; a guarded arm covers nothing.
+- **Admissibility**: a type pattern is rejected when a value of another remaining member passes the same runtime test and the type is not exact: `(: v (vec i64))` against `(or Pt (vec i64))` needs a `Pt` arm first (a struct is a plain vector), and `(: m (map str i64))` against `(or Cfg (map str i64))` needs a `Cfg` arm first. Parameterized nominals, element-typed containers, signature-typed functions, refined aliases (also inside a record alias), row-variable records and every type carrying an effect claim are inexact and never admissible against `any`. A member is a subtype of such a type only when it is fully known: a bare `vec`, `list`, `map` or `fn` member, or one with an `any` element (`(vec any)`), is no subtype of `(vec str)`, and a `(vec i64)` member may hold an ADT tag, so it blocks an inexact ADT pattern. Every type pattern is checked at its own position, including a wildcard `(: _ T)` nested in a record field or an `or` alternative.
+- **Record rules**: a closed pattern that omits a required key, or lists a key a closed record lacks, can never match it; `(:k :opt nil)` covers a key an open record does not declare only when the record is closed; a single rigid record scrutinee reports `record pattern key <k> is not a key of <R>` and `key <k> is required in <R>; drop :opt`; a default must have the field's type.
+- **Binder types**: `(: x T)` binds the join of the remaining members that pass `T`, each clipped to `T` (`(: n num)` against `(or i64 str)` binds `n : i64`); a final binder arm binds the remaining members; a record field binder takes the field type of every record, `(map K V)` or `any` member the pattern can match, joined with effect claims kept (an `:opt` binder over a closed record lacking the key adds `nil`, so `(:b :opt b)` over `(or R1 R2)` binds `b : (? str)`); variant field binders keep their declared types under `(? D)` and `(or D ...)` scrutinees. `nil` arms and variants of several data types mix freely in a typed match.
+
+### `if-some`, `when-some`, `if-match`, `when-match`
+
+Four compiler builtins bind optional values without `(import macros)`:
+
+```lisp
+(if-some (s (lookup k)) (len s) 0)                 ; s is the non-nil value
+(if-some ((x a) ((y i64) (+ x b))) (list x y) 'none) ; later initializers see earlier binders, one else
+(if-match (record (:a (: x i64)) &open) v (* x 2) -1)
+(when-some (x e) body ...)                          ; else nil
+(when-match (cons a _) e body ...)                  ; else nil
+```
+
+`if-some` tests for non-`nil` (Alien's one false value, so this is the truthiness test of `lib/macros.aln` `if-let`, which is unchanged), narrows each binder to the non-`nil` part of its type, accepts typed binders `((x T) e)` checked at every placement, and keeps a single `else`. `if-match` is `(match e (pat then) (_ else))` with the binders scoped over `then` only and no reachability error on the fallback arm. The four names are reserved: they cannot be redefined as macros and are bad heads for `->>`.
 
 ### Non-Generic `struct`/`data` with Generic, Parameterized, or `fn` Fields
 

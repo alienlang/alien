@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 159 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 160 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -932,6 +932,15 @@ def xa_typ_eval_let(isstar, args, env, kstk, state):
             fr = ([2, v0, tail(bnds), lastb, env] if al_truthy(isstar) else [1, v0, tail(bnds), lastb, env, env])
             return xa_typ_eval(nth(1, b0), env, cons(fr, kstk), state)
 
+# Legacy-pass view of a Wave-T18 pattern marker: a typed match chain (`__xa_mexh`) and a field default
+# (`__xa_mdflt`) are typed as their wrapped code; every binder, probe and narrowing marker is unknown (0), since
+# only the generic checker models narrowed pattern types.
+def xa_typ_eval_mty_marker(args, env, kstk, state):
+    if al_truthy(xa_mty_legacy_inner_p(args)):
+        return xa_typ_eval(nth(1, args), env, kstk, state)
+    else:
+        return xa_typ_cont(0, kstk, state)
+
 # Legacy-pass view of an ADT `match` field-read marker (see `xa-gtyp-mfld-spec`): the accessor call `(acc v)`
 # whose type the binder takes when `v` is statically the variant's monomorphic ADT and `acc` is unshadowed, else nil.
 def xa_typ_mfld_call(args, env):
@@ -999,7 +1008,9 @@ def xa_typ_eval(expr, env, kstk, state):
                 else:
                     return xa_typ_eval(xa_typ_last_expr(args), env, kstk, state)
             elif al_equal(hn, "__xa_uniq"):
-                if al_truthy(xa_typ_mfld_hint(args, env, state)):
+                if al_truthy(xa_mty_marker_spec(args)):
+                    return xa_typ_eval_mty_marker(args, env, kstk, state)
+                elif al_truthy(xa_typ_mfld_hint(args, env, state)):
                     return xa_typ_cont(xa_typ_mfld_hint(args, env, state), kstk, state)
                 elif al_truthy(xa_typ_mfld_call(args, env)):
                     return xa_typ_eval(xa_typ_mfld_call(args, env), env, kstk, state)
@@ -2053,7 +2064,12 @@ def xa_typ_chk_loop(stk, state):
                         elif al_equal(hn, "__xa_contract_fail"):
                             return xa_typ_chk_loop(xa_typ_chk_push_all0(args, env, rem), state)
                         elif al_equal(hn, "__xa_uniq"):
-                            if (not (xa_gtyp_mfld_spec(args) is None)):
+                            if al_truthy(xa_mty_marker_spec(args)):
+                                if al_truthy(xa_mty_legacy_inner_p(args)):
+                                    return xa_typ_chk_loop(cons([nth(1, args), env, exp], rem), state)
+                                else:
+                                    return xa_typ_chk_loop(rem, state)
+                            elif (not (xa_gtyp_mfld_spec(args) is None)):
                                 if al_truthy(xa_typ_chk_ret(expr, env, exp, state)):
                                     return xa_typ_chk_loop(rem, state)
                                 else:

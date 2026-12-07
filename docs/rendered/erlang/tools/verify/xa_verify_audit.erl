@@ -3344,29 +3344,32 @@ xan_pat_collect_vars(Pat, Vmap, Smap, Seen, Ctx) ->
                 true -> Hd = al_car(Pat),
                 case ((Hd =:= quote) orelse (Hd =:= '__xa_vec_lit') orelse (Hd =:= '__xan_float')) of
                     true -> al_cons(true, Seen);
-                    false -> case (Hd =:= 'or') of
-                        true -> case al_null(al_cdr(Pat)) of
-                            true -> xan_err_cat("Match error: empty (or) pattern in ", Ctx);
-                            false -> xan_pat_check_or_alts(al_cdr(Pat), Vmap, Smap, Seen, Ctx, nil)
-                        end;
-                        false -> case (Hd =:= cons) of
-                            true -> case (not (xan_proper_list_len(al_cdr(Pat)) =:= 2)) of
-                                true -> xan_err_cat("Match error: cons pattern expects 2 args in ", Ctx);
-                                false -> xan_pat_collect_vars_list(al_cdr(Pat), Vmap, Smap, Seen, Ctx)
+                    false -> case al_truthy(xan_t18a_pat_head_p(Hd)) of
+                        true -> xan_pat_collect_vars_list(al_cdr(Pat), Vmap, Smap, Seen, Ctx);
+                        false -> case (Hd =:= 'or') of
+                            true -> case al_null(al_cdr(Pat)) of
+                                true -> xan_err_cat("Match error: empty (or) pattern in ", Ctx);
+                                false -> xan_pat_check_or_alts(al_cdr(Pat), Vmap, Smap, Seen, Ctx, nil)
                             end;
-                            false -> case maps:is_key(Hd, Vmap) of
-                                true -> Nf = xan_proper_list_len(al_at(maps:get(Hd, Vmap, nil), 2)),
-                                case (not (xan_proper_list_len(al_cdr(Pat)) =:= Nf)) of
-                                    true -> al_cons(nil, ("Match error: variant '" ++ al_str(Hd) ++ "' expects " ++ al_str(Nf) ++ " fields in " ++ Ctx));
+                            false -> case (Hd =:= cons) of
+                                true -> case (not (xan_proper_list_len(al_cdr(Pat)) =:= 2)) of
+                                    true -> xan_err_cat("Match error: cons pattern expects 2 args in ", Ctx);
                                     false -> xan_pat_collect_vars_list(al_cdr(Pat), Vmap, Smap, Seen, Ctx)
                                 end;
-                                false -> case maps:is_key(Hd, Smap) of
-                                    true -> Nf_1 = xan_proper_list_len(al_at(maps:get(Hd, Smap, nil), 1)),
-                                    case (not (xan_proper_list_len(al_cdr(Pat)) =:= Nf_1)) of
-                                        true -> al_cons(nil, ("Match error: struct '" ++ al_str(Hd) ++ "' expects " ++ al_str(Nf_1) ++ " fields in " ++ Ctx));
+                                false -> case maps:is_key(Hd, Vmap) of
+                                    true -> Nf = xan_proper_list_len(al_at(maps:get(Hd, Vmap, nil), 2)),
+                                    case (not (xan_proper_list_len(al_cdr(Pat)) =:= Nf)) of
+                                        true -> al_cons(nil, ("Match error: variant '" ++ al_str(Hd) ++ "' expects " ++ al_str(Nf) ++ " fields in " ++ Ctx));
                                         false -> xan_pat_collect_vars_list(al_cdr(Pat), Vmap, Smap, Seen, Ctx)
                                     end;
-                                    false -> al_cons(nil, ("Match error: unknown pattern constructor '" ++ al_str(Hd) ++ "' in " ++ Ctx))
+                                    false -> case maps:is_key(Hd, Smap) of
+                                        true -> Nf_1 = xan_proper_list_len(al_at(maps:get(Hd, Smap, nil), 1)),
+                                        case (not (xan_proper_list_len(al_cdr(Pat)) =:= Nf_1)) of
+                                            true -> al_cons(nil, ("Match error: struct '" ++ al_str(Hd) ++ "' expects " ++ al_str(Nf_1) ++ " fields in " ++ Ctx));
+                                            false -> xan_pat_collect_vars_list(al_cdr(Pat), Vmap, Smap, Seen, Ctx)
+                                        end;
+                                        false -> al_cons(nil, ("Match error: unknown pattern constructor '" ++ al_str(Hd) ++ "' in " ++ Ctx))
+                                    end
                                 end
                             end
                         end
@@ -3466,9 +3469,12 @@ end);
 xan_pat_irrefutable_p(Pat, Vmap) ->
     case (Pat =:= '_') of
         true -> true;
-        false -> case al_truthy(xan_name_sym_p(Pat)) of
-            true -> (not (maps:is_key(Pat, Vmap) andalso al_null(al_at(maps:get(Pat, Vmap, nil), 2))));
-            false -> nil
+        false -> case (Pat =:= '__xt18a_end') of
+            true -> nil;
+            false -> case al_truthy(xan_name_sym_p(Pat)) of
+                true -> (not (maps:is_key(Pat, Vmap) andalso al_null(al_at(maps:get(Pat, Vmap, nil), 2))));
+                false -> nil
+            end
         end
     end.
 
@@ -3622,7 +3628,11 @@ xan_expand_match_clauses(Cls, Acc) ->
             Sr = xan_split_match_clause(al_car(Cls)),
             case al_null(al_at(Sr, 0)) of
                 true -> al_cons(nil, "Match error: malformed match clause");
-                false -> xan_expand_match_clauses(al_cdr(Cls), xan_expand_or_items(al_at(Sr, 1), al_at(Sr, 2), nil, Acc))
+                false ->
+                    xan_expand_match_clauses(
+                        al_cdr(Cls),
+                        xan_expand_or_items(al_at(Sr, 1), xan_t18a_real_guard_p(al_at(Sr, 2), al_at(Sr, 3)), nil, Acc)
+                    )
             end
     end.
 
@@ -4485,139 +4495,146 @@ xan_audit_expr(Expr, Bnd, Ctx, Allowed, Effects, Dmap, Smap, Vmap, Tctx) ->
                     true -> al_cons(nil, ("Purity violation in " ++ Ctx ++ ": non-symbol call head"));
                     false -> case ((Hd =:= quote) orelse (Hd =:= '__xa_vec_lit') orelse (Hd =:= '__xan_float')) of
                         true -> [true];
-                        false -> case al_truthy(xan_impure_op_p(Hd)) of
-                            true -> al_cons(nil, ("Purity violation in " ++ Ctx ++ ": forbidden impure form (" ++ al_str(Hd) ++ " ...)"));
-                            false -> case maps:is_key(Hd, Bnd) of
-                                true -> al_cons(nil, ("Hygiene violation in " ++ Ctx ++ ": cannot call local variable '" ++ al_str(Hd) ++ "' in call-head position"));
-                                false -> case ((Hd =:= 'let') orelse (Hd =:= 'par-let') orelse (Hd =:= 'let*')) of
-                                    true -> case (xan_proper_list_len(Expr) < 3) of
-                                        true -> al_cons(nil, ("Malformed " ++ al_str(Hd) ++ " in " ++ Ctx));
-                                        false ->
-                                            xan_let_ok(
-                                                (br(
-                                                    xan_audit_let_binds(
-                                                        al_car(al_cdr(Expr)),
-                                                        Bnd,
-                                                        (Hd =:= 'let*'),
-                                                        #{},
-                                                        Ctx,
-                                                        Allowed,
-                                                        Effects,
-                                                        Dmap,
-                                                        Smap,
-                                                        Vmap,
-                                                        Tctx
-                                                    )
-                                                ))(),
-                                                xan_audit_expr_list(al_cdr(al_cdr(Expr)), br, Ctx, Allowed, Effects, Dmap, Smap, Vmap, Tctx)
-                                            )
-                                    end;
-                                    false -> case ((Hd =:= bind) orelse (Hd =:= 'mv-let')) of
-                                        true -> case (xan_proper_list_len(Expr) < 4) of
+                        false -> case al_truthy(xan_t18a_expr_head_p(Hd)) of
+                            true -> xan_audit_expr_list(al_cdr(Expr), Bnd, Ctx, Allowed, Effects, Dmap, Smap, Vmap, Tctx);
+                            false -> case al_truthy(xan_impure_op_p(Hd)) of
+                                true -> al_cons(nil, ("Purity violation in " ++ Ctx ++ ": forbidden impure form (" ++ al_str(Hd) ++ " ...)"));
+                                false -> case maps:is_key(Hd, Bnd) of
+                                    true -> al_cons(nil, ("Hygiene violation in " ++ Ctx ++ ": cannot call local variable '" ++ al_str(Hd) ++ "' in call-head position"));
+                                    false -> case ((Hd =:= 'let') orelse (Hd =:= 'par-let') orelse (Hd =:= 'let*')) of
+                                        true -> case (xan_proper_list_len(Expr) < 3) of
                                             true -> al_cons(nil, ("Malformed " ++ al_str(Hd) ++ " in " ++ Ctx));
                                             false ->
                                                 xan_let_ok(
-                                                    (bv(xan_parse_bind_specs(al_car(al_cdr(Expr)), (al_str(Hd) ++ " in " ++ Ctx))))(a__bt(xan_audit_typed_specs(al_at(bv, 1), Tctx, (al_str(Hd) ++ " binder"), Ctx))),
-                                                    begin
-                                                        Prod = al_nth(2, Expr),
-                                                        xan_let_ok(
-                                                            (pr(
-                                                                case ((is_list(Prod) andalso Prod =/= []) andalso
-                                                                    (al_car(Prod) =:= values) andalso
-                                                                    al_truthy(xan_proper_list_p(Prod))) of
-                                                                    true ->
-                                                                        case al_null(al_cdr(Prod)) of
-                                                                            true -> al_cons(nil, ("Malformed (values) in " ++ Ctx ++ ": requires at least 1 argument"));
-                                                                            false -> xan_audit_expr_list(al_cdr(Prod), Bnd, Ctx, Allowed, Effects, Dmap, Smap, Vmap, Tctx)
-                                                                        end;
-                                                                    false -> xan_audit_expr(Prod, Bnd, Ctx, Allowed, Effects, Dmap, Smap, Vmap, Tctx)
-                                                                end
-                                                            ))(),
-                                                            begin
-                                                                Nbnd = xan_mod_bind_syms(al_at(bv, 0), Bnd),
-                                                                xan_audit_expr_list(
-                                                                    al_cdr(al_cdr(al_cdr(Expr))),
-                                                                    Nbnd,
-                                                                    Ctx,
-                                                                    Allowed,
-                                                                    Effects,
-                                                                    Dmap,
-                                                                    Smap,
-                                                                    Vmap,
-                                                                    Tctx
-                                                                )
-                                                            end
+                                                    (br(
+                                                        xan_audit_let_binds(
+                                                            al_car(al_cdr(Expr)),
+                                                            Bnd,
+                                                            (Hd =:= 'let*'),
+                                                            #{},
+                                                            Ctx,
+                                                            Allowed,
+                                                            Effects,
+                                                            Dmap,
+                                                            Smap,
+                                                            Vmap,
+                                                            Tctx
                                                         )
-                                                    end
+                                                    ))(),
+                                                    xan_audit_expr_list(al_cdr(al_cdr(Expr)), br, Ctx, Allowed, Effects, Dmap, Smap, Vmap, Tctx)
                                                 )
                                         end;
-                                        false -> case (Hd =:= lambda) of
-                                            true -> xan_let_ok(
-                                                (lv(xan_audit_lambda_sig(Expr, Tctx, Ctx)))(),
-                                                case al_truthy(al_at(lv, 6)) of
-                                                    true -> al_cons(nil, ("Verification error in " ++ Ctx ++ ": variadic &rest lambda is not modeled in pure verification (fails closed)"));
-                                                    false ->
-                                                        Nbnd_1 = xan_mod_bind_syms(al_at(lv, 0), Bnd),
-                                                        xan_audit_expr_list(al_at(lv, 5), Nbnd_1, Ctx, Allowed, Effects, Dmap, Smap, Vmap, Tctx)
-                                                end
-                                            );
-                                            false -> case (Hd =:= values) of
-                                                true -> case (xan_proper_list_len(al_cdr(Expr)) < 1) of
-                                                    true -> al_cons(nil, ("Malformed (values) in " ++ Ctx ++ ": requires at least 1 argument"));
-                                                    false -> xan_audit_expr_list(al_cdr(Expr), Bnd, Ctx, Allowed, Effects, Dmap, Smap, Vmap, Tctx)
-                                                end;
-                                                false -> case (Hd =:= 'cond') of
-                                                    true -> xan_audit_cond_clauses(al_cdr(Expr), Bnd, Ctx, Allowed, Effects, Dmap, Smap, Vmap, Tctx);
-                                                    false -> case (Hd =:= 'case') of
-                                                        true -> case (xan_proper_list_len(Expr) < 2) of
-                                                            true -> xan_err_cat("Malformed case in ", Ctx);
-                                                            false ->
-                                                                xan_let_ok(
-                                                                    (dk(xan_case_validate_clauses(al_cdr(al_cdr(Expr)), nil, nil)))(sr(xan_audit_expr(al_car(al_cdr(Expr)), Bnd, Ctx, Allowed, Effects, Dmap, Smap, Vmap, Tctx))),
-                                                                    xan_audit_case_clauses(al_cdr(al_cdr(Expr)), Bnd, Ctx, Allowed, Effects, Dmap, Smap, Vmap, Tctx)
-                                                                )
-                                                        end;
-                                                        false -> case (Hd =:= match) of
+                                        false -> case ((Hd =:= bind) orelse (Hd =:= 'mv-let')) of
+                                            true -> case (xan_proper_list_len(Expr) < 4) of
+                                                true -> al_cons(nil, ("Malformed " ++ al_str(Hd) ++ " in " ++ Ctx));
+                                                false ->
+                                                    xan_let_ok(
+                                                        (bv(xan_parse_bind_specs(al_car(al_cdr(Expr)), (al_str(Hd) ++ " in " ++ Ctx))))(a__bt(xan_audit_typed_specs(al_at(bv, 1), Tctx, (al_str(Hd) ++ " binder"), Ctx))),
+                                                        begin
+                                                            Prod = al_nth(2, Expr),
+                                                            xan_let_ok(
+                                                                (pr(
+                                                                    case ((is_list(Prod) andalso Prod =/= []) andalso
+                                                                        (al_car(Prod) =:= values) andalso
+                                                                        al_truthy(xan_proper_list_p(Prod))) of
+                                                                        true ->
+                                                                            case al_null(al_cdr(Prod)) of
+                                                                                true -> al_cons(nil, ("Malformed (values) in " ++ Ctx ++ ": requires at least 1 argument"));
+                                                                                false -> xan_audit_expr_list(al_cdr(Prod), Bnd, Ctx, Allowed, Effects, Dmap, Smap, Vmap, Tctx)
+                                                                            end;
+                                                                        false -> xan_audit_expr(Prod, Bnd, Ctx, Allowed, Effects, Dmap, Smap, Vmap, Tctx)
+                                                                    end
+                                                                ))(),
+                                                                begin
+                                                                    Nbnd = xan_mod_bind_syms(al_at(bv, 0), Bnd),
+                                                                    xan_audit_expr_list(
+                                                                        al_cdr(al_cdr(al_cdr(Expr))),
+                                                                        Nbnd,
+                                                                        Ctx,
+                                                                        Allowed,
+                                                                        Effects,
+                                                                        Dmap,
+                                                                        Smap,
+                                                                        Vmap,
+                                                                        Tctx
+                                                                    )
+                                                                end
+                                                            )
+                                                        end
+                                                    )
+                                            end;
+                                            false -> case (Hd =:= lambda) of
+                                                true -> xan_let_ok(
+                                                    (lv(xan_audit_lambda_sig(Expr, Tctx, Ctx)))(),
+                                                    case al_truthy(al_at(lv, 6)) of
+                                                        true -> al_cons(nil, ("Verification error in " ++ Ctx ++ ": variadic &rest lambda is not modeled in pure verification (fails closed)"));
+                                                        false ->
+                                                            Nbnd_1 = xan_mod_bind_syms(al_at(lv, 0), Bnd),
+                                                            xan_audit_expr_list(al_at(lv, 5), Nbnd_1, Ctx, Allowed, Effects, Dmap, Smap, Vmap, Tctx)
+                                                    end
+                                                );
+                                                false -> case (Hd =:= values) of
+                                                    true -> case (xan_proper_list_len(al_cdr(Expr)) < 1) of
+                                                        true -> al_cons(nil, ("Malformed (values) in " ++ Ctx ++ ": requires at least 1 argument"));
+                                                        false -> xan_audit_expr_list(al_cdr(Expr), Bnd, Ctx, Allowed, Effects, Dmap, Smap, Vmap, Tctx)
+                                                    end;
+                                                    false -> case (Hd =:= 'cond') of
+                                                        true -> xan_audit_cond_clauses(al_cdr(Expr), Bnd, Ctx, Allowed, Effects, Dmap, Smap, Vmap, Tctx);
+                                                        false -> case (Hd =:= 'case') of
                                                             true -> case (xan_proper_list_len(Expr) < 2) of
-                                                                true -> xan_err_cat("Malformed match in ", Ctx);
+                                                                true -> xan_err_cat("Malformed case in ", Ctx);
                                                                 false ->
                                                                     xan_let_ok(
-                                                                        (sr(xan_audit_expr(al_car(al_cdr(Expr)), Bnd, Ctx, Allowed, Effects, Dmap, Smap, Vmap, Tctx)))(items(xan_expand_match_clauses(al_cdr(al_cdr(Expr)), nil))),
-                                                                        begin
-                                                                            HasAdt = xan_items_has_adt_p(items, Vmap),
-                                                                            xan_let_ok(
-                                                                                (exr(
-                                                                                    xan_check_match_exhaust(
-                                                                                        items,
-                                                                                        HasAdt,
-                                                                                        nil,
-                                                                                        nil,
-                                                                                        nil,
-                                                                                        nil,
-                                                                                        nil,
-                                                                                        nil,
-                                                                                        nil,
-                                                                                        #{},
-                                                                                        true,
-                                                                                        Dmap,
-                                                                                        Vmap,
-                                                                                        Ctx
-                                                                                    )
-                                                                                ))(),
-                                                                                xan_audit_match_clauses(al_cdr(al_cdr(Expr)), Bnd, Ctx, Allowed, Effects, Dmap, Smap, Vmap, Tctx)
-                                                                            )
-                                                                        end
+                                                                        (dk(xan_case_validate_clauses(al_cdr(al_cdr(Expr)), nil, nil)))(sr(xan_audit_expr(al_car(al_cdr(Expr)), Bnd, Ctx, Allowed, Effects, Dmap, Smap, Vmap, Tctx))),
+                                                                        xan_audit_case_clauses(al_cdr(al_cdr(Expr)), Bnd, Ctx, Allowed, Effects, Dmap, Smap, Vmap, Tctx)
                                                                     )
                                                             end;
-                                                            false -> case maps:is_key(Hd, Effects) of
-                                                                true -> al_cons(nil, ("Purity violation in " ++ Ctx ++ ": pure code cannot call effectful function " ++ al_str(Hd)));
-                                                                false -> case ((Hd =:= 'ffi-callback') andalso (not maps:is_key(Hd, Bnd))) of
-                                                                    true -> al_cons(nil, ("Purity violation in " ++ Ctx ++ ": ffi-callback is an opaque !ffi effect (static C callback address) and is not modeled in pure verification; annotate the function !ffi"));
-                                                                    false -> case (al_truthy(xan_pure_special_p(Hd)) orelse
-                                                                        al_truthy(xan_pure_builtin_p(Hd)) orelse
-                                                                        maps:is_key(Hd, Allowed)) of
-                                                                        true -> xan_audit_expr_list(al_cdr(Expr), Bnd, Ctx, Allowed, Effects, Dmap, Smap, Vmap, Tctx);
-                                                                        false -> al_cons(nil, ("Purity/verification error in " ++ Ctx ++ ": disallowed or unknown op (" ++ al_str(Hd) ++ " ...)"))
+                                                            false -> case (Hd =:= match) of
+                                                                true -> case (xan_proper_list_len(Expr) < 2) of
+                                                                    true -> xan_err_cat("Malformed match in ", Ctx);
+                                                                    false ->
+                                                                        xan_let_ok(
+                                                                            (sr(xan_audit_expr(al_car(al_cdr(Expr)), Bnd, Ctx, Allowed, Effects, Dmap, Smap, Vmap, Tctx)))(items(xan_expand_match_clauses(al_cdr(al_cdr(Expr)), nil))),
+                                                                            begin
+                                                                                HasAdt = xan_items_has_adt_p(items, Vmap),
+                                                                                xan_let_ok(
+                                                                                    (exr(
+                                                                                        case al_truthy(xan_t18a_typed_cls_p(al_cdr(al_cdr(Expr)))) of
+                                                                                            true -> [true];
+                                                                                            false ->
+                                                                                                xan_check_match_exhaust(
+                                                                                                    items,
+                                                                                                    HasAdt,
+                                                                                                    nil,
+                                                                                                    nil,
+                                                                                                    nil,
+                                                                                                    nil,
+                                                                                                    nil,
+                                                                                                    nil,
+                                                                                                    nil,
+                                                                                                    #{},
+                                                                                                    true,
+                                                                                                    Dmap,
+                                                                                                    Vmap,
+                                                                                                    Ctx
+                                                                                                )
+                                                                                        end
+                                                                                    ))(),
+                                                                                    xan_audit_match_clauses(al_cdr(al_cdr(Expr)), Bnd, Ctx, Allowed, Effects, Dmap, Smap, Vmap, Tctx)
+                                                                                )
+                                                                            end
+                                                                        )
+                                                                end;
+                                                                false -> case maps:is_key(Hd, Effects) of
+                                                                    true -> al_cons(nil, ("Purity violation in " ++ Ctx ++ ": pure code cannot call effectful function " ++ al_str(Hd)));
+                                                                    false -> case ((Hd =:= 'ffi-callback') andalso (not maps:is_key(Hd, Bnd))) of
+                                                                        true -> al_cons(nil, ("Purity violation in " ++ Ctx ++ ": ffi-callback is an opaque !ffi effect (static C callback address) and is not modeled in pure verification; annotate the function !ffi"));
+                                                                        false -> case (al_truthy(xan_pure_special_p(Hd)) orelse
+                                                                            al_truthy(xan_pure_builtin_p(Hd)) orelse
+                                                                            maps:is_key(Hd, Allowed)) of
+                                                                            true -> xan_audit_expr_list(al_cdr(Expr), Bnd, Ctx, Allowed, Effects, Dmap, Smap, Vmap, Tctx);
+                                                                            false -> al_cons(nil, ("Purity/verification error in " ++ Ctx ++ ": disallowed or unknown op (" ++ al_str(Hd) ++ " ...)"))
+                                                                        end
                                                                     end
                                                                 end
                                                             end

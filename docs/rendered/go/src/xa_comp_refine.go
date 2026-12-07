@@ -3240,7 +3240,7 @@ func xaRefDesugarIf(forms any, ifm any) any {
 	} else {
 		bt := xaRefBuildTabs(forms, ft)
 		top := xaRefRwTop(forms, nth(0, bt), nth(1, bt), nil)
-		return xaRefCtrAddHelpers(xaRefRwLams(top, nth(0, bt), nth(1, bt), nil))
+		return xaMpatRefMark(xaRefCtrAddHelpers(xaRefRwLams(top, nth(0, bt), nth(1, bt), nil)), nth(0, bt))
 	}
 }
 

@@ -1481,6 +1481,13 @@ def xae_mod_rw_expr(expr, lex, env):
                 )
             elif (al_equal(hn, "recv-match") and al_truthy(xae_mod_all_proper_pairs_p(args))):
                 return cons(hd, xae_mod_rw_match_cls(args, True, lex, env, None))
+            elif ((al_equal(hn, "if-some") or al_equal(hn, "when-some")) and pairp(args) and pairp(tail(args))):
+                return xae_t18_mod_rw_some(hd, hn, args, lex, env)
+            elif ((al_equal(hn, "if-match") or al_equal(hn, "when-match")) and
+                pairp(args) and
+                pairp(tail(args)) and
+                pairp(tail(tail(args)))):
+                return xae_t18_mod_rw_ifmatch(hd, hn, args, lex, env)
             elif (al_equal(hn, "if") or
                 al_equal(hn, "and") or
                 al_equal(hn, "or") or
@@ -1500,7 +1507,11 @@ def xae_mod_rw_expr(expr, lex, env):
                 al_equal(hn, "case") or
                 al_equal(hn, "cond") or
                 al_equal(hn, "match") or
-                al_equal(hn, "recv-match")):
+                al_equal(hn, "recv-match") or
+                al_equal(hn, "if-some") or
+                al_equal(hn, "when-some") or
+                al_equal(hn, "if-match") or
+                al_equal(hn, "when-match")):
                 return cons(hd, xae_mod_rw_exprs(args, lex, env))
             elif (al_equal(hn, "setq") or al_equal(hn, "defvar") or al_equal(hn, "while")):
                 return xae_raise(("Pure error: Alien is strictly pure; " + hn + " is not supported"))
