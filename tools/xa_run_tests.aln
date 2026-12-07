@@ -1795,6 +1795,7 @@
                          "bench/em_fdtd/run.aln" "bench/em_fdtd/alien_arm.aln"
                          "bench/gp_bo/run.aln" "bench/gp_bo/alien.aln"
                          "bench/spectral_pde/run.aln" "bench/spectral_pde/alien.aln"
+                         "bench/fmm_levelset/run.aln" "bench/fmm_levelset/alien.aln"
                          "bench/raytrace/run.aln" "bench/raytrace/raytrace_alien.aln"
                          "bench/vision/vision_alien.aln" "bench/vision/run.aln"
                          "bench/bio/alien_arm.aln" "bench/bio/run.aln"
@@ -1865,6 +1866,7 @@
                         "tests/exp_smt_test.aln" "tests/exp_smt_edge_test.aln" "tests/exp_cfd_test.aln" "tests/exp_cfd_edge_test.aln"
                         "tests/exp_gp_bo_test.aln" "tests/exp_gp_bo_edge_test.aln" "tests/exp_gp_bo_review_test.aln"
                         "tests/exp_spectral_pde_test.aln" "tests/exp_spectral_pde_edge_test.aln"
+                        "tests/exp_fmm_levelset_test.aln" "tests/exp_fmm_levelset_edge_test.aln"
                         "tests/exp_cfd_ns_regress_test.aln" "tests/exp_fvm_euler_test.aln" "tests/exp_fvm_euler_edge_test.aln"
                         "tests/exp_fdtd_test.aln" "tests/exp_fdtd_edge_test.aln"
                         "tests/exp_sparse_direct_test.aln" "tests/exp_sparse_direct_edge_test.aln"
@@ -2238,17 +2240,15 @@
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "graph_comm")) env-s wd nil)
     (xrt-cmd-job "exp-cfd-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cfd")) env-s wd nil)
-    (xrt-cmd-job "exp-fvm-euler-test" ""
-      (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "fvm_euler")) env-s wd nil)
-    (xrt-cmd-job "exp-fdtd-test" ""
-      (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "fdtd")) env-s wd nil)
-    (xrt-cmd-job "exp-combopt-test" ""
-      (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "combopt")) env-s wd nil)
+    (xrt-cmd-job "exp-fvm-euler-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "fvm_euler")) env-s wd nil)
+    (xrt-cmd-job "exp-fdtd-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "fdtd")) env-s wd nil)
+    (xrt-cmd-job "exp-combopt-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "combopt")) env-s wd nil)
     (xrt-cmd-job "exp-arrow-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "arrow")) env-s wd nil)
     (xrt-cmd-job "exp-pdf-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "pdf")) env-s wd nil)
     (xrt-cmd-job "exp-fft-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "fft")) env-s wd nil)
     (xrt-cmd-job "exp-gp-bo-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "gp_bo")) env-s wd nil)
     (xrt-cmd-job "exp-spectral-pde-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "spectral_pde")) env-s wd nil)
+    (xrt-cmd-job "exp-fmm-levelset-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "fmm_levelset")) env-s wd nil)
     (xrt-cmd-job "exp-tensor-decomp-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "tensor_decomp")) env-s wd nil)
     (xrt-cmd-job "exp-linalg-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "linalg")) env-s wd nil)
     (xrt-cmd-job "exp-autodiff-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "autodiff")) env-s wd nil)
