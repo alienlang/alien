@@ -23,7 +23,7 @@
 
   ;; Assigns inverse square root zero to isolates rather than dividing by zero.
   (def- inv-sqrt ((d f64-vec) (u i64) (n i64) (out !f64-vec)) -> f64-vec
-    (if (fx= u n) out
+    (if (fx>= u n) out
       (let* ((x (f64-vec-ref d u)) (a (if (f64= x 0.0) 0.0 (f64/ 1.0 (f64sqrt x)))))
         (inv-sqrt d (fx+ u 1) n (put out u a)))))
 
@@ -40,46 +40,72 @@
          (<= (fx* n (fx+ k 10)) (g/graphanalyticslimits-max-cells (g/graph-limits g)))))
 
   ;; Dot products use a fixed accumulation order rather than target-specific SIMD.
-  (def- dot ((a f64-vec) (b f64-vec) (u i64) (n i64) (sum f64)) -> f64
-    (if (fx= u n) sum
-      (dot a b (fx+ u 1) n (f64+ sum (f64* (f64-vec-ref a u) (f64-vec-ref b u))))))
+  (def- dot ((sum f64) (a f64-vec) (b f64-vec) (u i64) (n i64)) -> f64
+    (if (fx>= u n) sum
+      (dot (f64+ sum (f64* (f64-vec-ref a u) (f64-vec-ref b u))) a b (fx+ u 1) n)))
 
-  ;; Accumulates one sparse normalized adjacency row.
-  (def- apply-row ((k Kernel) (a f64-vec) (p i64) (end i64) (sum f64)) -> f64
-    (if (fx= p end) sum
-      (let* ((v (i32-vec-ref (kernel-adj k) p)) (w (kernel-w k))
-             (x (f64* (f64-vec-ref (kernel-inv k) v) (f64-vec-ref a v))))
-        (apply-row k a (fx+ p 1) end (f64+ sum (if (fx= (len w) 0) x (f64* (f64-vec-ref w p) x)))))))
+  ;; Accumulates one unweighted sparse normalized adjacency row with hoisted CSR vectors.
+  (def- apply-row-unit ((sum f64) (adj i32-vec) (inv f64-vec) (a f64-vec) (p i64) (end i64)) -> f64
+    (if (fx>= p end) sum
+      (let ((v (i32-vec-ref adj p)))
+        (apply-row-unit (f64+ sum (f64* (f64-vec-ref inv v) (f64-vec-ref a v))) adj inv a (fx+ p 1) end))))
 
-  ;; Applies I-L/2, making the desired Laplacian modes the largest nonnegative modes.
+  ;; Accumulates one weighted sparse normalized adjacency row with hoisted CSR vectors.
+  (def- apply-row-w ((sum f64) (adj i32-vec) (w f64-vec) (inv f64-vec) (a f64-vec) (p i64) (end i64)) -> f64
+    (if (fx>= p end) sum
+      (let* ((v (i32-vec-ref adj p)) (x (f64* (f64-vec-ref inv v) (f64-vec-ref a v))))
+        (apply-row-w (f64+ sum (f64* (f64-vec-ref w p) x)) adj w inv a (fx+ p 1) end))))
+
+  ;; Applies I-L/2 over hoisted CSR buffers, making the desired Laplacian modes largest.
+  (def- shifted-loop ((off i32-vec) (adj i32-vec) (w f64-vec) (inv f64-vec) (unit bool)
+                      (a f64-vec) (u i64) (n i64) (lo i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= u n) out
+      (let* ((hi (i32-vec-ref off (fx+ u 1))) (iu (f64-vec-ref inv u)) (x (f64-vec-ref a u))
+             (y (if (f64= iu 0.0) x
+                  (let ((s (if unit (apply-row-unit 0.0 adj inv a lo hi) (apply-row-w 0.0 adj w inv a lo hi))))
+                    (f64* 0.5 (f64+ x (f64* iu s)))))))
+        (shifted-loop off adj w inv unit a (fx+ u 1) n hi (put out u y)))))
+
+  ;; Applies I-L/2, hoisting Kernel fields out of the row loop.
   (def- shifted ((k Kernel) (a f64-vec) (u i64) (n i64) (out !f64-vec)) -> f64-vec
-    (if (fx= u n) out
-      (let* ((inv (f64-vec-ref (kernel-inv k) u)) (off (kernel-off k)) (x (f64-vec-ref a u))
-             (s (apply-row k a (i32-vec-ref off u) (i32-vec-ref off (fx+ u 1)) 0.0))
-             (y (if (f64= inv 0.0) x (f64* 0.5 (f64+ x (f64* inv s))))))
-        (shifted k a (fx+ u 1) n (put out u y)))))
+    (let ((w (kernel-w k)))
+      (shifted-loop (kernel-off k) (kernel-adj k) w (kernel-inv k) (fx= (len w) 0) a u n 0 out)))
 
   ;; Measures the residual of the original, unprojected eigenproblem.
-  (def- residual ((a f64-vec) (b f64-vec) (rho f64) (u i64) (n i64) (sum f64)) -> f64
-    (if (fx= u n) (f64* 2.0 (f64sqrt sum))
+  (def- residual ((sum f64) (rho f64) (a f64-vec) (b f64-vec) (u i64) (n i64)) -> f64
+    (if (fx>= u n) (f64* 2.0 (f64sqrt sum))
       (let ((x (f64- (f64-vec-ref b u) (f64* rho (f64-vec-ref a u)))))
-        (residual a b rho (fx+ u 1) n (f64+ sum (f64* x x))))))
+        (residual (f64+ sum (f64* x x)) rho a b (fx+ u 1) n))))
 
   ;; Copies a scaled vector, or subtracts a multiple of a second vector.
-  (def- combine ((a f64-vec) (b f64-vec) (ca f64) (cb f64) (u i64) (n i64) (out !f64-vec)) -> f64-vec
-    (if (fx= u n) out
+  (def- combine ((ca f64) (cb f64) (a f64-vec) (b f64-vec) (u i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= u n) out
       (let ((x (f64+ (f64* ca (f64-vec-ref a u)) (f64* cb (f64-vec-ref b u)))))
-        (combine a b ca cb (fx+ u 1) n (put out u x)))))
+        (combine ca cb a b (fx+ u 1) n (put out u x)))))
 
-  ;; Modified Gram-Schmidt deflation removes already computed eigenmodes.
-  (def- orthogonalize ((basis (vec f64-vec)) (a f64-vec) (j i64) (count i64) (n i64)) -> f64-vec
-    (if (fx= j count) a
-      (let* ((b (at basis j)) (w (dot a b 0 n 0.0)))
-        (orthogonalize basis (combine a b 1.0 (f64- 0.0 w) 0 n (f64-vec-make n 0.0)) (fx+ j 1) count n))))
+  ;; Computes dot(a, b) in CPS and transitions straight to in-place subtraction.
+  (def- dot-and-sub ((sum f64) (basis (vec f64-vec)) (b f64-vec) (j i64) (count i64) (u i64) (n i64) (a !f64-vec)) -> !f64-vec
+    (if (fx>= u n) (sub-scaled-u sum basis b j count 0 n a)
+      (dot-and-sub (f64+ sum (f64* (f64-vec-ref a u) (f64-vec-ref b u))) basis b j count (fx+ u 1) n a)))
 
-  ;; Reorthogonalizes to control loss of orthogonality near repeated eigenvalues.
+  ;; Subtracts w * b from a in place in a BCE- and writable-versioning-eligible loop.
+  (def- sub-scaled-u ((w f64) (basis (vec f64-vec)) (b f64-vec) (j i64) (count i64) (u i64) (n i64) (a !f64-vec)) -> !f64-vec
+    (if (fx>= u n) (orthogonalize-u basis (fx+ j 1) count n a)
+      (sub-scaled-u w basis b j count (fx+ u 1) n (f64-vec-set a u (f64- (f64-vec-ref a u) (f64* w (f64-vec-ref b u)))))))
+
+  ;; Modified Gram-Schmidt deflation removes already computed eigenmodes in place.
+  (def- orthogonalize-u ((basis (vec f64-vec)) (j i64) (count i64) (n i64) (a !f64-vec)) -> !f64-vec
+    (if (fx>= j count) a
+      (dot-and-sub 0.0 basis (at basis j) j count 0 n a)))
+
+  ;; Copies an immutable vector into a fresh unique buffer for in-place deflation.
+  (def- clone-f64 ((src f64-vec) (u i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= u n) out (clone-f64 src (fx+ u 1) n (put out u (f64-vec-ref src u)))))
+
+  ;; Reorthogonalizes in place with a single working copy to avoid per-mode allocations.
   (def- project ((a f64-vec) (basis (vec f64-vec)) (count i64) (n i64)) -> f64-vec
-    (orthogonalize basis (orthogonalize basis a 0 count n) 0 count n))
+    (if (fx= count 0) a
+      (orthogonalize-u basis 0 count n (orthogonalize-u basis 0 count n (clone-f64 a 0 n (f64-vec-make n 0.0))))))
 
   ;; Explicit fixed-size integer generator avoids seeding or floating-point platform dependencies.
   (def- rng ((s i64)) -> i64 (fxand (fx+ (fx* s 1664525) 1013904223) 4294967295))
@@ -111,20 +137,20 @@
 
   ;; Solves the projected equation more tightly than the final unprojected residual budget.
   (def- power ((k Kernel) (basis (vec f64-vec)) (count i64) (x f64-vec) (tol f64) (steps i64)) -> (r/Result Fiedler str)
-    (let* ((n (kernel-n k)) (norm (f64sqrt (dot x x 0 n 0.0))))
+    (let* ((n (kernel-n k)) (norm (f64sqrt (dot 0.0 x x 0 n))))
       (if (not (f64< 1e-15 norm)) (r/Err "graph: spectral iteration lost its search direction")
-        (let* ((v (combine x x (f64/ 1.0 norm) 0.0 0 n (f64-vec-make n 0.0)))
+        (let* ((v (combine (f64/ 1.0 norm) 0.0 x x 0 n (f64-vec-make n 0.0)))
                (next (shifted k v 0 n (f64-vec-make n 0.0)))
                (projected (project next basis count n))
-               (rho (f64/ (dot next v 0 n 0.0) (dot v v 0 n 0.0)))
-               (err (residual v projected rho 0 n 0.0)) (lam (f64* 2.0 (f64- 1.0 rho))))
+               (rho (f64/ (dot 0.0 next v 0 n) (dot 0.0 v v 0 n)))
+               (err (residual 0.0 rho v projected 0 n)) (lam (f64* 2.0 (f64- 1.0 rho))))
           (cond ((f64< err tol) (r/Ok (make-fiedler (if (f64< lam 0.0) 0.0 lam) v err)))
                 ((fx= steps 1) (r/Err "graph: spectral eigenpair did not converge"))
                 (t (power k basis count projected tol (fx- steps 1))))))))
 
   ;; Builds a nullspace indicator of one component, grouping surplus components in the last mode.
   (def- null-vector ((d f64-vec) (labels i32-vec) (id i64) (last bool) (u i64) (n i64) (a !f64-vec)) -> f64-vec
-    (if (fx= u n) a
+    (if (fx>= u n) a
       (let* ((c (i32-vec-ref labels u)) (w (f64-vec-ref d u))
              (x (if (or (fx= c id) (and last (fx> c id))) (if (f64= w 0.0) 1.0 (f64sqrt w)) 0.0)))
         (null-vector d labels id last (fx+ u 1) n (put a u x)))))
@@ -136,7 +162,7 @@
       (cond ((fx= j count) (finish-basis k vectors (min-i components count) count tol))
             ((fx< j components)
              (let* ((a (null-vector (kernel-degree k) labels j (fx= j (fx- count 1)) 0 n (f64-vec-make n 0.0)))
-                    (v (combine a a (f64/ 1.0 (f64sqrt (dot a a 0 n 0.0))) 0.0 0 n (f64-vec-make n 0.0))))
+                    (v (combine (f64/ 1.0 (f64sqrt (dot 0.0 a a 0 n))) 0.0 a a 0 n (f64-vec-make n 0.0))))
                (modes k labels components (fx+ j 1) count tol steps (put vectors j v))))
             (t (numeric-mode k labels components j count tol steps vectors)))))
 
@@ -145,7 +171,7 @@
                      (vectors (vec f64-vec))) -> (r/Result Basis str)
     (let* ((n (kernel-n k)) (guess (seed j 0 n (f64-vec-make n 0.0)))
            (x (project guess vectors j n))
-           (start (if (f64< (dot x x 0 n 0.0) 1e-12)
+           (start (if (f64< (dot 0.0 x x 0 n) 1e-12)
                     (let ((i (canonical-direction vectors j 0 n 0 2.0)))
                       (project (put (f64-vec-make n 0.0) i 1.0) vectors j n)) x))
            (target (f64/ tol (f64 (fx* 4 count)))) (inner (if (f64< target 6e-16) 6e-16 target)))
@@ -157,12 +183,12 @@
 
   ;; Copies the small vector of column handles while appending one completed column.
   (def- copy-mode ((a (vec f64-vec)) (j i64) (v f64-vec) (i i64) (n i64) (out (!vec f64-vec))) -> (!vec f64-vec)
-    (if (fx= i n) out (copy-mode a j v (fx+ i 1) n (put out i (if (fx= i j) v (at a i))))))
+    (if (fx>= i n) out (copy-mode a j v (fx+ i 1) n (put out i (if (fx= i j) v (at a i))))))
 
   ;; Packs one symmetric Rayleigh matrix column, using the original unprojected operator.
   (def- rayleigh-column ((basis (vec f64-vec)) (a f64-vec) (n i64) (base i64) (m i64) (j i64) (i i64) (h !f64-vec)) -> !f64-vec
     (if (fx> i j) h
-      (let* ((v (at basis (fx+ base i))) (ip (f64/ (dot v a 0 n 0.0) (if (fx= i j) (dot v v 0 n 0.0) 1.0)))
+      (let* ((v (at basis (fx+ base i))) (ip (f64/ (dot 0.0 v a 0 n) (if (fx= i j) (dot 0.0 v v 0 n) 1.0)))
              (x (f64* 2.0 (f64- (if (fx= i j) 1.0 0.0) ip))))
         (rayleigh-column basis a n base m j (fx+ i 1) (put (put h (fx+ (fx* j m) i) x) (fx+ (fx* i m) j) x)))))
 
@@ -229,7 +255,7 @@
           ((fx< i base) (certify-basis k basis q d order base (fx+ i 1) count tol (put out i (at basis i)) vals errs))
           (t (let* ((n (kernel-n k)) (m (len d)) (j (i32-vec-ref order (fx- i base))) (x (f64-vec-ref d j))
                     (v (if (fx= m 1) (at basis base) (ritz-vector basis q base m j 0 n (f64-vec-make n 0.0))))
-                    (a (shifted k v 0 n (f64-vec-make n 0.0))) (err (residual v a (f64- 1.0 (f64* 0.5 x)) 0 n 0.0)))
+                    (a (shifted k v 0 n (f64-vec-make n 0.0))) (err (residual 0.0 (f64- 1.0 (f64* 0.5 x)) v a 0 n)))
                (if (f64< err tol)
                  (certify-basis k basis q d order base (fx+ i 1) count tol (put out i v) (put vals i x) (put errs i err))
                  (r/Err "graph: refined spectral eigenpair failed residual check"))))))
