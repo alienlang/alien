@@ -19,7 +19,7 @@ Stock Alien keeps its default OS-thread actor runtime completely unchanged. Defa
 - **Tests & benchmarks**:
   - `tests/acr/` (`make test-acr`, `make test-acr-a64`, `tests/acr/run-acr-tests.aln`, `tests/acr/run-acr-a64-tests.aln`).
   - [`lib/acr_ref.aln`](../lib/acr_ref.aln) provides `(acr-make-ref)` (`!actors`): a positive, process-local reference for correlating actor replies without a mailbox round trip. It returns `nil` on the stock runtime. References are not unique across processes or restarts.
-  - [`bench/acr/`](../bench/acr/): `make bench-acr` runs the [harness](../bench/acr/run_acr_bench.aln) against the [actor workloads](../bench/acr/acr_vs_stock.aln). The [concurrency suite](../bench/acr/conc_bench/README.md) compares Alien ACR with Go, Erlang/BEAM, Node.js, C, and Rust. The [protocol and scale suite](../bench/acr/proto_bench/README.md) covers HTTPS, gRPC, Raft, live-actor scale, and an Alien-only QUIC/HTTP/3 showcase.
+  - [`bench/acr/`](../bench/acr/): `make bench-acr` runs the [harness](../bench/acr/run_acr_bench.aln) against the [actor workloads](../bench/acr/acr_vs_stock.aln). The [concurrency suite](../bench/acr/conc_bench/README.md) compares Alien ACR with Go, Erlang/BEAM, Node.js, C, and Rust. The [protocol and scale suite](../bench/acr/proto_bench/README.md) covers HTTPS (including TLS 1.3 resumption), gRPC, Raft, live-actor scale, and an Alien-only QUIC/HTTP/3 showcase.
 - **Actor-free fast-path delegation**: The driver can delegate standalone x86-64 `--file` builds to stock compilation if the [`xac-acr-source-actor-free-p`](../tools/alien_cli/xa_cli_compile.aln#L1355) sees no actor, import, parallelism, socket, or supported blocking-I/O markers (matched case-insensitively, because the reader folds symbol case). AArch64, `--acr-coop`, `--acr-workers`, and `--no-actor-fastpath` bypass delegation.
 - **Verification of runtime routines**: ACR Alien-S v2 runtime routines are lowered via `xa-air-rt-lower-routines`, verified by `xa-air-verify-mod-opts` (`privileged`), and linked against stock runtime routines shaken from merged user + ACR references without overriding stock runtime routines or x64 template table entries.
 
@@ -259,22 +259,23 @@ A separate `strace -f -c` sample of `udp_mshot 16 160 5` counted 11,425 `recvmms
 
 ### Six-language concurrency and HTTP/1.1 benchmark
 
-The [six-language concurrency scorecard](../bench/acr/conc_bench/README.md) on `7061532c1` (192-CPU Genoa, `W=4`, median of 5 runs, normal CPU scheduling) verified all **180 samples** with zero failures or skips.
+The [six-language concurrency results](../bench/acr/conc_bench/results.json) on `34878c955` (192 logical CPUs, `W=4`, five rounds) record checksum parity across all six workloads. See the [full concurrency table](concurrency-guide.md#8-measured-benchmark-results) for the language-by-language results.
 
-- **Actor workloads:** Alien leads the primary metrics at matched counts: ping-pong (**71.10 ns/hop**), ring (**119.36 ns/hop**, **12,288 KiB** peak RSS), 50,000-actor fan-out (**78.87 ms**, **0.89 KiB/actor**), and churn (**0.44 µs/actor**).
-- **HTTP/1.1 throughput:** Alien leads `http_ka` at **603,146.7 req/s** (beating C `epoll` `596,101.8` and Rust `447,095.8`). On `http_ka_varied`, Alien hits **642,358.9 req/s** (**1.40x** Rust `459,836.2`) and trails only C `epoll` (**668,526.9 req/s**) by 3.9%, for **5/6** wins overall.
+- **Actor workloads:** Alien leads the primary metrics at matched counts: ping-pong (**71.46 ns/hop**), ring (**130.25 ns/hop**; peak RSS **12,288 KiB**, higher than Go and C), 50,000-actor fan-out (**77.30 ms**, **0.89 KiB/actor**), and churn (**0.44 µs/actor**).
+- **HTTP/1.1 throughput:** Alien leads both repeated-request `http_ka` (**658,333.6 req/s**) and unique-request-ID `http_ka_varied` (**637,142.6 req/s**), ahead of C `epoll` (**598,508.8** and **570,460.6 req/s**, respectively).
 
 ### Protocol and actor scale benchmark
 
-The [Wave 12F protocol scorecard](../bench/acr/proto_bench/README.md) on `d8a53c549` has **140 checksum-verified samples** with no failures or skips. Alien used the default epoll backend.
+The [protocol scorecard](../bench/acr/proto_bench/README.md) has **155 checksum-verified samples** across ten default workloads and 31 implemented cells, with zero failures or skips. Alien used the default epoll backend.
 
-- **HTTPS:** Alien led keep-alive throughput at **219,547.48 req/s**, with peak server RSS down **31.4%** from Wave 11. It also led fresh TLS 1.3 handshakes at **2,546.88 req/s**, with Go at **2,328.68 req/s**.
-- **gRPC:** Alien led at **121,305.57 calls/s** over TLS and **139,365.95 calls/s** over h2c. TLS p99 was **763.05 µs** for Alien vs **2,170.51 µs** for Go.
-- **Raft:** Alien reached **85,031.03 commits/s**, ahead of Go (**70,694.65**) and Erlang (**63,764.53**) in the in-process benchmark.
-- **Scale:** Alien reached readiness fastest and used the least peak memory per actor at 100k, 250k, and 500k (**0.83**, **0.78**, and **0.71 KiB/actor**, respectively). Node.js was fastest in the release-to-sum phase at all three sizes.
-- **HTTP/3:** The Alien-only loopback showcase measured **12,560.84 GETs/s** and **3,328.13 8 KiB echoes/s**.
+- **HTTPS:** Alien measured **235,152.49 req/s** on keep-alive (+7.11% compared with the previous scorecard) and **3,756.73 req/s** on fresh TLS 1.3 handshakes (+47.50%).
+- **TLS 1.3 resumption:** `https-psk` measured **5,025.64 req/s** for Alien, **4,396.74** for Go, and **1,111.34** for Node.js. The native clients restrict key exchange to X25519. Every sample reports **256** resumed connections, checksum **32896**, and suite **4865** (`TLS_AES_128_GCM_SHA256`). Rates include the native client overhead.
+- **gRPC:** Alien measured **136,462.53 calls/s** over TLS and **143,213.70 calls/s** over h2c. TLS p99 was **731.19 µs** for Alien vs **2,105.90 µs** for Go.
+- **Raft:** Alien reached **94,171.29 commits/s**, Go **73,465.94**, and Erlang **63,369.90** in the in-process benchmark.
+- **Scale:** Alien used **0.78**, **0.75**, and **0.66 KiB/actor** in peak memory at 100k, 250k, and 500k.
+- **HTTP/3:** The Alien-only loopback showcase measured **24,686.71 GETs/s** and **6,700.86 8 KiB echoes/s**.
 
-The shared client offers hybrid `X25519MLKEM768` and `X25519` key shares, but the report does not record the negotiated group. HTTPS probes and the first gRPC/TLS connection recorded ChaCha20-Poly1305 for Alien and Go and AES-256-GCM for Node.js. These are stack-default results, not a cipher-matched comparison or an isolation of the cost of hybrid key exchange. A separate `https-psk` smoke check verified AES-128-GCM resumption in all three implemented arms and is not part of the default scorecard.
+The shared client for the other TLS workloads offers hybrid `X25519MLKEM768` and `X25519` key shares, but the report does not record the negotiated group. HTTPS probes and the first gRPC/TLS connection recorded ChaCha20-Poly1305 for Alien and Go and AES-256-GCM for Node.js. These are stack-default results, not a cipher-matched comparison or an isolation of the cost of hybrid key exchange.
 
 ### Head-to-head ACR vs. Stock OS-Thread Benchmark (`make bench-acr`, Linux x86-64, `-O2`)
 
