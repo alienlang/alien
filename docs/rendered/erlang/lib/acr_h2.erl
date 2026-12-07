@@ -1388,8 +1388,10 @@ h2_srv_reader_loop(Tr, Buf, MaxFrame, Coord, Credits) ->
             end
     end.
 
-%% Run one request on a pooled worker. The response is queued on the writer before the coordinator hears the
-%% worker is free (releasing the stream's slot); a large body asks to retire the worker (srv-small-job-p).
+%% Run one request on a pooled worker. Notify the coordinator before queueing the response on the writer so
+%% H2SrvWorkerDone is in the coordinator's FIFO mailbox before the peer can observe the response and send a
+%% follow-up request (the stream's open bit still holds its slot until the writer finishes); a large body asks
+%% to retire the worker (srv-small-job-p).
 % local
 % !caps: (!io !actors !e)
 % -spec srv_worker_run(fun((h2reqmap()) -> h2respmap()), pid(), pid(), integer(), h2reqmap()) -> boolean().
@@ -1439,8 +1441,8 @@ srv_worker_run(Handler, Writer, Coord, Sid, Req) ->
             Status = _XarT18Tmp853,
             Hdrs = _XarT18Tmp856,
             Body = _XarT18Tmp859,
-            (Writer ! h2wsendresp(Sid, Status, Hdrs, Body)),
             (Coord ! h2srvworkerdone(Sid, self(), srv_small_job_p(acr_h2_req_body(Req), Body))),
+            (Writer ! h2wsendresp(Sid, Status, Hdrs, Body)),
             true;
         false -> erlang:error(match_failure)
     end.

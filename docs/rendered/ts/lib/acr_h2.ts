@@ -1436,8 +1436,10 @@ export namespace acr_h2 {
   }
 
   /**
-   * Run one request on a pooled worker. The response is queued on the writer before the coordinator hears the
-   * worker is free (releasing the stream's slot); a large body asks to retire the worker (srv-small-job-p).
+   * Run one request on a pooled worker. Notify the coordinator before queueing the response on the writer so
+   * H2SrvWorkerDone is in the coordinator's FIFO mailbox before the peer can observe the response and send a
+   * follow-up request (the stream's open bit still holds its slot until the writer finishes); a large body asks
+   * to retire the worker (srv-small-job-p).
    */
   // local
   /** @caps (!io !actors !e) */
@@ -1468,8 +1470,8 @@ export namespace acr_h2 {
       const status = __xar_t18_tmp853;
       const hdrs = __xar_t18_tmp856;
       const body = __xar_t18_tmp859;
-      send(writer, h2wsendresp(sid, status, hdrs, body));
       send(coord, h2srvworkerdone(sid, self(), srvSmallJobP(acrH2ReqBody(req), body)));
+      send(writer, h2wsendresp(sid, status, hdrs, body));
       return true;
     } else {
       throw new Error("Match failure");
