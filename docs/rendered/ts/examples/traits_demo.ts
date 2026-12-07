@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 35 fns, 1 structs | 2 effectful]
+// [Alien pure view (ts) | 41 fns, 3 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 type AlRecord<T> = ReadonlyMap<symbol, T[keyof T]>;
@@ -7,6 +7,7 @@ function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
+const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 function al_equal(a: any, b: any): any { // equal: structural; returns true or null
   if (a === b) return true;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
@@ -62,6 +63,10 @@ export interface Ord<A = unknown> {
 /** Alien trait Show: statically monomorphized, zero runtime dispatch. */
 export interface Show<A = unknown> {
   show(x: A): string;
+}
+
+export interface ShowDyn {
+  show(): string;
 }
 
 /**
@@ -402,7 +407,129 @@ export function withTag(rec: ReadonlyMap<unknown, unknown>, tag: string): Readon
   return mapPut(rec, sym(":tag"), tag);
 }
 
-/** One generic sort, one generic clamp, an effect-polymorphic map, and the Wave-T15 demos. */
+/**
+ * Key-value source whose lookups perform effect !e: each impl binds !e, to !pure for an in-memory map or
+ * to a capability for an effectful source (the !fs-ro FileStore of examples/traits_fs_demo.aln).
+ */
+/** Alien trait Store: statically monomorphized, zero runtime dispatch. */
+// Effects: !e
+export interface Store<S = unknown> {
+  storeGet(x: S, k: string): string | null;
+}
+
+export interface StoreDyn {
+  storeGet(k: string): string | null;
+}
+
+/** Pure in-memory store. */
+export interface MemStore {
+  readonly m: ReadonlyMap<string, string>;
+}
+
+/** Overlay store: a pure top map consulted before a base store of any type and any effects. */
+export interface Layered<S> {
+  readonly top: ReadonlyMap<string, string>;
+  readonly base: S;
+}
+
+export function storeMemstoreStoreGet(x: MemStore, k: string): string | null {
+  return (memstoreM(x).get(k) ?? null);
+}
+
+/** Alien impl (Store memstore) */
+const Store_memstore: Store<MemStore> = { storeGet: storeMemstoreStoreGet };
+
+export function storeLayeredSStoreGet<S extends Store>(x: Layered<S>, k: string): string | null {
+  const h = (layeredTop(x).get(k) ?? null);
+  if (al_truthy(h)) {
+    return h;
+  } else {
+    return storeGet(layeredBase(x), k);
+  }
+}
+
+/** Alien impl (Store layered-s) */
+const Store_layered_s = <S extends Store>(): Store<Layered<S>> => ({ storeGet: storeLayeredSStoreGet });
+
+// Alien resolves this trait method statically; this view forwards to the impls.
+export function storeGet(x: any, k: any): any {
+  if ((x !== null && typeof x === "object" && !Array.isArray(x) && "m" in x && Object.keys(x).length === 1)) {
+    return storeMemstoreStoreGet(x, k);
+  }
+  return storeLayeredSStoreGet(x, k);
+}
+
+/**
+ * Effect-polymorphic lookup with a default: each specialization takes its store's effects, so the pure
+ * instances below run under --caps none and an effectful store requires its capability at the caller.
+ */
+/** @caps !e */
+export function fetchOr<A extends Store>(st: A, k: string, d: string): string {
+  const v = storeGet(st, k);
+  if (al_truthy(v)) {
+    return v;
+  } else {
+    return d;
+  }
+}
+
+/** Joins a heterogeneous list of (dyn Show) trait objects, each dispatched through its own pack's vtable. */
+// local
+function showDyns(xs: readonly ShowDyn[], acc: string): string {
+  if ((xs === null)) {
+    return acc;
+  } else {
+    return showDyns(tail(xs), (() => {
+      const s = head(xs).show();
+      if (al_equal(acc, "")) {
+        return s;
+      } else {
+        return (acc + "," + s);
+      }
+    })());
+  }
+}
+
+/** First store in a (dyn Store) chain holding k, or d; one loop serves packs of different concrete types. */
+// local
+function dynFetch(xs: readonly StoreDyn[], k: string, d: string): string {
+  if ((xs === null)) {
+    return d;
+  } else {
+    const v = head(xs).storeGet(k);
+    if (al_truthy(v)) {
+      return v;
+    } else {
+      return dynFetch(tail(xs), k, d);
+    }
+  }
+}
+
+/**
+ * The Wave-T18B rows: effect-polymorphic lookups on a pure and a layered store, then the same Show and
+ * Store traits used as runtime trait objects over heterogeneous element types.
+ */
+// local
+function t18bRows(): readonly string[] {
+  const mem: MemStore = makeMemstore(new Map<any, any>([["lang", "alien"], ["ed", "mem"]]));
+  const layered: Layered<MemStore> = makeLayered(new Map<any, any>([["ed", "top"]]), mem);
+  const shows: readonly ShowDyn[] = [
+    ((__d: bigint): ShowDyn => ({ show: () => Show_i64.show(__d) }))(42n),
+    ((__d: string): ShowDyn => ({ show: () => Show_str.show(__d) }))("fig"),
+    ((__d: Score): ShowDyn => ({ show: () => Show_score.show(__d) }))(makeScore("mu", 30n))
+  ];
+  const chain: readonly StoreDyn[] = [
+    ((__d: Layered<MemStore>): StoreDyn => ({ storeGet: (k: string) => Store_layered_s<MemStore>().storeGet(__d, k) }))(layered),
+    ((__d: MemStore): StoreDyn => ({ storeGet: (k: string) => Store_memstore.storeGet(__d, k) }))(mem)
+  ];
+  return [
+    ("fetch=" + fetchOr(mem, "lang", "?") + "/" + fetchOr(layered, "ed", "?") + "/" + fetchOr(layered, "zz", "-")),
+    ("dyn=" + showDyns(shows, "")),
+    ("chain=" + dynFetch(chain, "ed", "-") + "/" + dynFetch(chain, "lang", "-") + "/" + dynFetch(chain, "zz", "-"))
+  ];
+}
+
+/** One generic sort, one generic clamp, an effect-polymorphic map, and the Wave-T15 and Wave-T18B demos. */
 export function main(): readonly string[] {
   const clampedI64: readonly bigint[] = [clamp(42n, 0n, 10n), clamp(-7n, 0n, 10n), clamp(5n, 0n, 10n)];
   const clampedStr: readonly string[] = [clamp("pear", "fig", "kiwi"), clamp("ant", "fig", "kiwi")];
@@ -413,19 +540,22 @@ export function main(): readonly string[] {
   const convS: string = Convert_score_str.convert(makeScore("omega", 42n));
   const lead: Score = firstOr(Seq_list<Score>(), mergeSort(roster()), makeScore("none", 0n));
   const leadByte = firstOr(Seq_str, "Alien", 0n);
-  return [
-    render(mergeSort(nums())),
-    render(mergeSort(fruits())),
-    render(mergeSort(roster())),
-    render(clampedI64),
-    render(clampedStr),
-    render(clampedScore),
-    render(mapSorted(doublePts, roster())),
-    (convN + "/" + convS),
-    formatRec(rec1),
-    (show(lead) + "/" + al_str(Seq_list<Score>().seqLen(roster()))),
-    ("b0=" + al_str(leadByte) + "/len=" + al_str(Seq_str.seqLen("Alien")))
-  ];
+  return append(
+    [
+      render(mergeSort(nums())),
+      render(mergeSort(fruits())),
+      render(mergeSort(roster())),
+      render(clampedI64),
+      render(clampedStr),
+      render(clampedScore),
+      render(mapSorted(doublePts, roster())),
+      (convN + "/" + convS),
+      formatRec(rec1),
+      (show(lead) + "/" + al_str(Seq_list<Score>().seqLen(roster()))),
+      ("b0=" + al_str(leadByte) + "/len=" + al_str(Seq_str.seqLen("Alien")))
+    ],
+    t18bRows()
+  );
 }
 
 function scorerecGetTag(r: ScoreRec): string {

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 35 fns, 1 structs | 2 effectful]
+// [Alien pure view (rust) | 41 fns, 3 structs | 3 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -6,8 +6,17 @@ fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 
 /// Named record ordered by points first and tag second, showing traits over a user struct type.
+#[derive(Clone)]
 pub struct Score {
     pub tag: String,
     pub pts: i64,
@@ -26,7 +35,7 @@ pub trait Ord {
 /// Rendering of one type to a stable, human-readable string.
 // Alien trait Show: statically monomorphized, zero runtime dispatch.
 pub trait Show {
-    fn show(x: Self) -> String;
+    fn show(&self) -> String;
 }
 
 /// Three-way integer comparison normalized to -1/0/1, contracted so callers may rely on the sign
@@ -47,7 +56,8 @@ impl Ord for i64 {
 
 // Alien impl (Show i64)
 impl Show for i64 {
-    fn show(x: i64) -> String {
+    fn show(&self) -> String {
+        let x = self.clone();
         x.to_string()
     }
 }
@@ -81,7 +91,8 @@ impl Ord for String {
 
 // Alien impl (Show str)
 impl Show for String {
-    fn show(x: String) -> String {
+    fn show(&self) -> String {
+        let x = self.clone();
         x
     }
 }
@@ -105,14 +116,15 @@ pub fn cmp<A: Ord>(x: A, y: A) -> i64 {
 
 // Alien impl (Show score)
 impl Show for Score {
-    fn show(x: Score) -> String {
+    fn show(&self) -> String {
+        let x = self.clone();
         concat(score_tag(x), ":", score_pts(x).to_string())
     }
 }
 
 // Alien resolves trait method show statically; this view forwards through the trait bound.
 pub fn show<A: Show>(x: A) -> String {
-    A::show(x)
+    x.show()
 }
 
 /// Reverses one element list onto acc in a single tail-recursive pass, the loop every worker shares.
@@ -224,7 +236,7 @@ fn show_onto<A: Show + Clone>(xs: Vec<A>, acc: String) -> String {
     if xs.is_none() {
         acc
     } else {
-        show_onto(tail(xs), (if (acc == "") { A::show(head(xs)) } else { concat(acc, ",", A::show(head(xs))) }))
+        show_onto(tail(xs), (if (acc == "") { A::show(&head(xs)) } else { concat(acc, ",", A::show(&head(xs))) }))
     }
 }
 
@@ -346,7 +358,125 @@ pub fn with_tag(rec: HashMap<Val, Val> /* record {:tag: String} open */, tag: St
     map_put(rec, sym(":tag"), tag)
 }
 
-/// One generic sort, one generic clamp, an effect-polymorphic map, and the Wave-T15 demos.
+/// Key-value source whose lookups perform effect !e: each impl binds !e, to !pure for an in-memory map or
+/// to a capability for an effectful source (the !fs-ro FileStore of examples/traits_fs_demo.aln).
+// Alien trait Store: statically monomorphized, zero runtime dispatch.
+// Effects: !e
+pub trait Store {
+    fn store_get(&self, k: String) -> Option<String>;
+}
+
+/// Pure in-memory store.
+#[derive(Clone)]
+pub struct MemStore {
+    pub m: HashMap<String, String>,
+}
+
+pub fn make_memstore(m: HashMap<String, String>) -> MemStore {
+    MemStore { m }
+}
+
+/// Overlay store: a pure top map consulted before a base store of any type and any effects.
+#[derive(Clone)]
+pub struct Layered<S> {
+    pub top: HashMap<String, String>,
+    pub base: S,
+}
+
+pub fn make_layered<S>(top: HashMap<String, String>, base: S) -> Layered<S> {
+    Layered { top, base }
+}
+
+// Alien impl (Store memstore)
+impl Store for MemStore {
+    fn store_get(&self, k: String) -> Option<String> {
+        let x = self.clone();
+        memstore_m(x).get(k)
+    }
+}
+
+// Alien impl (Store layered-s)
+impl<S: Store + Clone> Store for Layered<S> {
+    fn store_get(&self, k: String) -> Option<String> {
+        let x = self.clone();
+        let h = layered_top(x).get(k);
+        if al_truthy(&(h)) {
+            h
+        } else {
+            S::store_get(&layered_base(x), k.clone())
+        }
+    }
+}
+
+// Alien resolves trait method store-get statically; this view forwards through the trait bound.
+pub fn store_get<S: Store>(x: S, k: String) -> Option<String> {
+    x.store_get(k)
+}
+
+/// Effect-polymorphic lookup with a default: each specialization takes its store's effects, so the pure
+/// instances below run under --caps none and an effectful store requires its capability at the caller.
+// !caps: !e
+pub fn fetch_or<A: Store + Clone>(st: A, k: String, d: String) -> String {
+    let v = A::store_get(&st, k.clone());
+    if al_truthy(&(v)) {
+        v
+    } else {
+        d
+    }
+}
+
+/// Joins a heterogeneous list of (dyn Show) trait objects, each dispatched through its own pack's vtable.
+// local
+fn show_dyns(xs: Vec<Box<dyn Show>>, acc: String) -> String {
+    if xs.is_none() {
+        acc
+    } else {
+        show_dyns(tail(xs), {
+            let s = head(xs).show();
+            if (acc == "") {
+                s
+            } else {
+                concat(acc, ",", s)
+            }
+        })
+    }
+}
+
+/// First store in a (dyn Store) chain holding k, or d; one loop serves packs of different concrete types.
+// local
+fn dyn_fetch(xs: Vec<Box<dyn Store>>, k: String, d: String) -> String {
+    if xs.is_none() {
+        d
+    } else {
+        let v = head(xs).store_get(k);
+        if al_truthy(&(v)) {
+            v
+        } else {
+            dyn_fetch(tail(xs), k, d)
+        }
+    }
+}
+
+/// The Wave-T18B rows: effect-polymorphic lookups on a pure and a layered store, then the same Show and
+/// Store traits used as runtime trait objects over heterogeneous element types.
+// local
+fn t18b_rows() -> Vec<String> {
+    let mem: MemStore = make_memstore(HashMap::from([("lang", "alien"), ("ed", "mem")]));
+    let layered: Layered<MemStore> = make_layered(HashMap::from([("ed", "top")]), mem);
+    let shows: Vec<Box<dyn Show>> = vec![
+        (Box::new(42) as Box<dyn Show>),
+        (Box::new("fig") as Box<dyn Show>),
+        (Box::new(make_score("mu", 30)) as Box<dyn Show>)
+    ];
+    let chain: Vec<Box<dyn Store>> = vec![(Box::new(layered) as Box<dyn Store>), (Box::new(mem) as Box<dyn Store>)];
+    vec![
+        concat("fetch=", fetch_or(mem, "lang", "?"), "/", fetch_or(layered, "ed", "?"), "/", fetch_or(layered, "zz", "-")),
+        concat("dyn=", show_dyns(shows, "")),
+        concat("chain=", dyn_fetch(chain, "ed", "-"), "/", dyn_fetch(chain, "lang", "-"), "/", dyn_fetch(chain, "zz", "-"))
+    ]
+}
+
+/// One generic sort, one generic clamp, an effect-polymorphic map, and the Wave-T15 and Wave-T18B demos.
 pub fn main() -> Vec<String> {
     let clamped_i64: Vec<i64> = vec![clamp(42, 0, 10), clamp(-7, 0, 10), clamp(5, 0, 10)];
     let clamped_str: Vec<String> = vec![clamp("pear", "fig", "kiwi"), clamp("ant", "fig", "kiwi")];
@@ -357,18 +487,21 @@ pub fn main() -> Vec<String> {
     let conv_s: String = <Score as Convert<String>>::convert(make_score("omega", 42));
     let lead: Score = first_or(merge_sort(roster()), make_score("none", 0));
     let lead_byte = first_or("Alien".to_string().to_string(), 0);
-    vec![
-        render(merge_sort(nums())),
-        render(merge_sort(fruits())),
-        render(merge_sort(roster())),
-        render(clamped_i64),
-        render(clamped_str),
-        render(clamped_score),
-        render(map_sorted(double_pts, roster())),
-        concat(conv_n, "/", conv_s),
-        format_rec(rec1),
-        concat(show(lead), "/", (<Vec<Score> as Seq>::seq_len(roster())).to_string()),
-        concat("b0=", lead_byte.to_string(), "/len=", (<String as Seq>::seq_len("Alien".to_string())).to_string())
-    ]
+    append(
+        vec![
+            render(merge_sort(nums())),
+            render(merge_sort(fruits())),
+            render(merge_sort(roster())),
+            render(clamped_i64),
+            render(clamped_str),
+            render(clamped_score),
+            render(map_sorted(double_pts, roster())),
+            concat(conv_n, "/", conv_s),
+            format_rec(rec1),
+            concat(show(lead), "/", (<Vec<Score> as Seq>::seq_len(roster())).to_string()),
+            concat("b0=", lead_byte.to_string(), "/len=", (<String as Seq>::seq_len("Alien".to_string())).to_string())
+        ],
+        t18b_rows()
+    )
 }
 

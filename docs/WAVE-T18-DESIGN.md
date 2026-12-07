@@ -1,31 +1,47 @@
 # Wave-T18 Design: Structural and Exhaustive Matching, Effect-Polymorphic Traits with `dyn` Existentials, and Zero-Cost Borrows
 
-Status: **v3**, closing every Round-1 and Round-2 review finding (Section 16 maps each one). Implementation: Pillar B
-(Sections 3 and 4) is implemented in the compiler modules `src/xa_comp_tref.aln` (the planned `xa_comp_traits_eff.aln`)
-and `src/xa_comp_trdyn.aln` (the planned `xa_comp_traits_dyn.aln`), with tool shards suffixed `_t18b`. The ground truth
-of Section 1 was verified against `main` at `5b491e922` (168 `COMPILER_MODULES`: 148 core + 20 ACR) and re-checked on
-`main` at `bce5cd48b`, the base of this revision (since `0d59b2b88`, the v2 base, four cited files changed:
-`src/xa_comp_mod_macro.aln`, `src/xa_comp_traits_mono.aln`, `src/xa_be_x64_api.aln`, `tools/eval/xa_eval_modules.aln`;
-every function this design names in them still exists, and their counts below are updated): the commits since `5b491e922` add three compiler modules
-(`src/xa_be_a64_peep.aln`, `src/xa_air_opt_loop_vec.aln`, `src/xa_air_opt_sroa.aln`, so the base count is 171 = 151
-core + 20 ACR) and the shared `T9C_MODULES` trait-body audit used by `alien-verify` and `alien-lean`
-(`tools/t9c/xa_t9c_types.aln`, `tools/t9c/xa_t9c_audit.aln`). Among the files this design cites they change only line
-counts, every function and file it names exists at `bce5cd48b`, and every line count and headroom figure below is
-taken at `bce5cd48b`. No cited function changed meaning, and every trait diagnostic quoted in Section 1.4 is
-unchanged. One in-review branch is a declared prerequisite of Pillar C2:
-`perf/air-fbip-if-join-unique-r16` at `18db3f48c` (parent `9247f4b86`), cited as such wherever it is used.
+Status: **SHIPPED**. Every pillar of this design and the Wave-T18 follow-ups are merged on `main`, and Wave-T19
+has ported the codebase to them (Section 13 records each porting outcome). The design text is v3, closing every
+Round-1 and Round-2 review finding (Section 16 maps each one).
+
+| Item | Commit on `main` | Scope |
+|---|---|---|
+| T18A | `e38088135`, T9C follow-up `dac8797f8` | Pillar A: record and type patterns, typed exhaustive `match`, `if-some` / `when-some` / `if-match` / `when-match` |
+| T18B | `0b7ba1365` | Pillar B: effect-polymorphic traits and object-safe `(dyn Trait)` existentials built with `pack-dyn` |
+| T18C | `9c5b29928` | Pillar C: read-only `(&T)` borrows with `XAO8`, branch-merge FBIP, heterogeneous-list negative-claim closure |
+| T18D | `6046ba522` | container-element refinements, inline `lambda` / `defun` refinements, cross-unit XIF1 predicates |
+| T18E | `031d5590b` | cross-unit parameterized impls and trait defaults, `alien-eval` T12 / T15 parity |
+| T18F1 | `2efdda55b` | x86-64 SSE SIB `movsd` / `movss`, plain-vector loop proofs, untyped `def-` record-kind inference |
+| T18F2 | `9a1899d2a` | unordered `map-fold`, single-pass HAMT `equal`, `--acr` macro-cache fix |
+| T19 Track 1 | `e8bc9f371` | record patterns, `:opt` defaults and `if-some` / `when-some` in the ACR, ML-serving and example sources |
+| T19 Track 2 | `6f128fd07` | read-only borrows and branch-merge FBIP joins across `lib/exp` |
+| T19 Track 3 | this revision | effect-trait and `dyn` showcases in `examples/`, the remaining Section 13 outcomes |
+
+Implementation notes: the five new compiler modules landed as `src/xa_comp_mpat.aln` (planned as `xa_comp_mac_pat`),
+`src/xa_comp_mty.aln` (`xa_comp_match_ty`), `src/xa_comp_tref.aln` (`xa_comp_traits_eff`), `src/xa_comp_trdyn.aln`
+(`xa_comp_traits_dyn`) and `src/xa_comp_borrow.aln`, with the Pillar B tool shards suffixed `_t18b`. The Pillar C2
+prerequisite walk of `18db3f48c` (`xa-air-l-uniq-walk`) is on `main` through `bc87b4c2d`. Pillar A binder types reach
+the checker through one more marker spec, `(__xa_msrc sdx ...)` (a static descriptor per `or` alternative), plus
+`(__xa_mdflt m k priors)` around each default, `(__xa_many)` around compiler probe reads and `(__xa_mchk sdx)` checking
+each type pattern at its own position (nested and wildcard ones included); the ADT matrix counts a nested record or
+type pattern as refutable.
+
+Design baseline: the ground truth of Section 1 was verified against `main` at `5b491e922` (168 `COMPILER_MODULES`:
+148 core + 20 ACR) and re-checked on `main` at `bce5cd48b`, the base of v3 (since `0d59b2b88`, the v2 base, four cited
+files changed: `src/xa_comp_mod_macro.aln`, `src/xa_comp_traits_mono.aln`, `src/xa_be_x64_api.aln`,
+`tools/eval/xa_eval_modules.aln`; every function this design names in them still exists, and their counts below are
+updated): the commits since `5b491e922` add three compiler modules (`src/xa_be_a64_peep.aln`,
+`src/xa_air_opt_loop_vec.aln`, `src/xa_air_opt_sroa.aln`, so the base count is 171 = 151 core + 20 ACR) and the
+shared `T9C_MODULES` trait-body audit used by `alien-verify` and `alien-lean` (`tools/t9c/xa_t9c_types.aln`,
+`tools/t9c/xa_t9c_audit.aln`). Among the files this design cites they change only line counts, every function and
+file it names exists at `bce5cd48b`, and every line count and headroom figure below is taken at `bce5cd48b`. No cited
+function changed meaning, and every trait diagnostic quoted in Section 1.4 is unchanged. At that base one in-review
+branch was a declared prerequisite of Pillar C2: `perf/air-fbip-if-join-unique-r16` at `18db3f48c` (parent
+`9247f4b86`), cited as such wherever it is used.
 Scope: Pillar A (record and type patterns in `match`, type-directed exhaustiveness, typed `if-some` / `if-match`),
 Pillar B (effect-polymorphic traits and object-safe `(dyn Trait)` existentials), Pillar C (read-only borrows
 `(&T)`, the branch-merge FBIP fix, and the heterogeneous-list negative-claim closure), plus the Stage-0 module plan,
 the per-tool parity plan, the test plan and the Wave-T19 porting targets.
-
-Implementation status: **Pillar A is implemented** (record and type patterns, typed `match`, the four binding forms,
-every Section 2.5.7 walker, and the per-tool parity of Section 10.1). Its two compiler modules are named
-`src/xa_comp_mpat.aln` (planned as `xa_comp_mac_pat`) and `src/xa_comp_mty.aln` (planned as `xa_comp_match_ty`), so
-`COMPILER_MODULES` holds 173 entries (153 core + 20 ACR) with Pillar A alone. Implementation notes: binder types
-reach the checker through one more marker spec, `(__xa_msrc sdx ...)` (a static descriptor per `or` alternative),
-plus `(__xa_mdflt m k priors)` around each default, `(__xa_many)` around compiler probe reads and `(__xa_mchk sdx)` checking each type pattern at its own position (nested and wildcard ones included); the ADT matrix
-counts a nested record or type pattern as refutable. Pillars B and C are tracked on their own branches.
 
 Every rule below was written against the code on that commit. Section 1 records the facts the design depends on,
 each verified by reading the code or by a live `build/alien*` run on the base build. Code sites are named by
@@ -240,7 +256,7 @@ function; line numbers are given only where they help a reviewer find a site and
   (`xa-o2-lin-*`, `xa-o2-vlin-*`, `xa-o2-mlin-*`, `xa-o2-rlin-*`); lowering consumes only its `mlin` / `rlin`
   tables (`xa-air-l-cmod-fbip-pnames-loop`), and its self-argument check (`xa-o2-mlin-self-arg-k`) does not see
   joins either.
-- `18db3f48c` (in review) replaces the body of `xa-air-l-uniq-expr-base` with an explicit-stack walk
+- `18db3f48c` (in review at the v3 base, on `main` through `bc87b4c2d`) replaces the body of `xa-air-l-uniq-expr-base` with an explicit-stack walk
   (`xa-air-l-uniq-walk` and helpers in `src/xa_air_lower_plan.aln`) through `if` / `cond` / `case` / `progn` /
   `let` / `let*`, requiring catch-all `cond` / `case` clauses, treating `error` / `__xa_contract_fail` /
   `return-val` as diverging and refusing `cc-borrow` reads as owners; it also adds old-space `!vec` reuse
@@ -1116,7 +1132,7 @@ packed updates through an ADT `match` (`rt_b_i64_vec_set`). A second, runtime ca
 
 ### 6.2 Prerequisite: `18db3f48c`
 
-Commit `18db3f48c` (`perf/air-fbip-if-join-unique-r16`, in review) fixes both causes with exactly the walk this
+Commit `18db3f48c` (`perf/air-fbip-if-join-unique-r16`, in review at the v3 base and on `main` through `bc87b4c2d`) fixes both causes with exactly the walk this
 design needs: `xa-air-l-uniq-expr-base` delegates to `xa-air-l-uniq-walk`, which accepts a join when every value arm
 yields the same unique kind, requires catch-all `cond` / `case` clauses, treats `error`, `__xa_contract_fail` and
 `return-val` as diverging, shadows `let` binders, never enters `lambda`, `with-arena`, `catch-return` or a
@@ -1648,6 +1664,38 @@ compile-time and runtime performance round.
 | `lib/exp/graphql_print.aln` (232 lines mentioning `!strbuf`), `lib/exp/browser/aml_bin_enc.aln` (150), `lib/exp/dns.aln` (148), `lib/exp/web/html.aln` (91) | read-only helpers take and return `!strbuf` or force a `let*` re-binding to keep in-place pushes | `&strbuf` parameters for the read-only helpers; separator pushes written through `if` joins (Section 6) |
 | `lib/exp/db/pager.aln` (267 lines mentioning unique vector types), `lib/exp/crypto_mlkem_ntt.aln` (160), `lib/exp/pathfind_road.aln` (143), `lib/exp/html5_dom.aln` (139), `lib/exp/html5_body.aln` (123), `lib/exp/graph.aln` (109) | readers either consume the `!vec` (forcing a copy or a `values` thread) or duplicate logic for shared and unique inputs | `(&vec T)` / `&i64-vec` reader helpers shared by both |
 | `examples/traits_demo.aln`, `examples/macros_demo.aln` | Wave-T9C / T11 / T15 showcases; `if-let` via `(import macros)` | an effect-trait and `dyn` section; a typed-match and `if-some` section, wired into `make examples` |
+
+### 13.1 Porting Status
+
+- **Track 1** (`e8bc9f371`): record patterns, `:opt` defaults and `if-some` / `when-some` in `lib/acr_http.aln`,
+  `lib/acr_h2.aln`, `lib/acr_observer.aln`, `lib/exp/ml/serve_gpu.aln` and `examples/ml/serve_llm.aln`, plus the
+  typed-match and `if-some` section of `examples/macros_demo.aln`. `lib/exp/mvc/app.aln` and `lib/exp/mvc/router.aln`
+  keep their `get` / `get-or` chains.
+- **Track 2** (`6f128fd07`): `&` reader parameters and branch-merge joins in `lib/exp/graph.aln`,
+  `lib/exp/pathfind_road.aln`, `lib/exp/search_limits.aln`, `lib/exp/graphql_print.aln`, `lib/exp/dns.aln` and
+  `lib/exp/web/html.aln`. The other borrow targets in the table above are not ported yet.
+- **Track 3**: `examples/traits_demo.aln` gains a Wave-T18B section (an effect-polymorphic `(trait (Store s !e))`
+  with a pure `MemStore`, an effect-preserving `(Layered s)` impl, the generic `fetch-or`, and heterogeneous
+  `(dyn Show)` and `(dyn Store)` lists) that still runs under `--strict-types --caps none`, `--sandbox` and
+  `--safe-jit`. The effectful `!fs-ro` `FileStore` instance lives in the companion `examples/traits_fs_demo.aln`,
+  because `--caps none` refuses every capability-declaring function in a module. `tests/regress/t19_traits_demos_ok`
+  runs both under their capability bounds.
+- **`lib/exp/prop.aln` stays on its closure record.** A `(trait (Candidate c))` / `(dyn Candidate)` port compiles
+  and keeps the suite digest in every mode, but it is not backward compatible. Every `dyn` type carries a definite
+  effect claim, so a `PropCase` (whose tree function returns the trait object) no longer accepts an untyped value,
+  and untyped callers such as `tools/scripts/alien-prop.aln` fail to compile. Packing a `(RoseCand a)` receiver
+  also needs a `:where (Candidate (RoseCand a))` template whose type argument every call site can infer. On the
+  property suite it allocated 0.05% fewer bytes and ran about 3% slower, so the closure record stays.
+- **`lib/exp/graph.aln`, `lib/exp/str.aln`, `lib/exp/ml/num_cast.aln` keep pure traits.** No impl wraps an
+  effectful source, and adding an effect parameter to an exported trait rejects the constraint shorthand
+  (`(c Seq)`, `(a Ord)`) that pure callers may use (rule 10 of Section 3.2). `Ord` (binary `Self`), `Convert` and
+  `Cast` (two type parameters) are not object safe, and no caller needs a heterogeneous `Seq` collection.
+- **Compiler follow-ups found by the `prop.aln` prototype** (`src/` was out of Track 3 scope): (1) a trait method
+  call on a value typed by an alias of a `dyn` type, `(type PropCand (dyn Candidate))`, is resolved as a static call
+  (`type  dyn:t does not implement trait t`); (2) inside a constrained template's check copy, and in a generic such as
+  `lseq-map` called from one with a `dyn` type argument, a nullary constructor such as `(LNil)` returned at `(LSeq (dyn T))` types
+  as `(LSeq any)` and is rejected; (3) `pack-dyn` of a receiver type with an unconstrained type variable is refused
+  outside a constrained template, even when a blanket impl covers every instance.
 
 ## 14. Documentation Updates
 
