@@ -2686,6 +2686,8 @@ function xrtFmtCheckBenchFiles(): unknown {
     "bench/pgm/run.aln",
     "bench/interp_rbf/alien_arm.aln",
     "bench/interp_rbf/run.aln",
+    "bench/tsa/alien_arm.aln",
+    "bench/tsa/run.aln",
     "bench/ssm/alien_arm.aln",
     "bench/ssm/run.aln",
     "bench/ecc/alien_arm.aln",
@@ -2858,6 +2860,9 @@ function xrtFmtCheckTestFiles(): unknown {
     "tests/exp_interp_rbf_test.aln",
     "tests/exp_interp_rbf_edge_test.aln",
     "tests/exp_interp_rbf_scale_test.aln",
+    "tests/exp_tsa_arima_garch_test.aln",
+    "tests/exp_tsa_arima_garch_edge_test.aln",
+    "tests/exp_tsa_scaling_test.aln",
     "tests/exp_ssm_kalman_test.aln",
     "tests/exp_ssm_kalman_edge_test.aln",
     "tests/exp_ssm_kalman_review_test.aln",
@@ -3375,6 +3380,7 @@ function xrtWave1ExpJobsA(repo: unknown, envS: unknown, wd: unknown): unknown {
 function xrtWave1ExpJobsB(repo: unknown, envS: unknown, wd: unknown): unknown {
   return [
     xrtCmdJob("exp-interp-rbf-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["interp_rbf"]), envS, wd, null),
+    xrtCmdJob("exp-tsa-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["tsa"]), envS, wd, null),
     xrtCmdJob("exp-ssm-kalman-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["ssm"]), envS, wd, null),
     xrtCmdJob("exp-ecc-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["ecc"]), envS, wd, null),
     xrtCmdJob("exp-geodesy-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["geodesy"]), envS, wd, null),
