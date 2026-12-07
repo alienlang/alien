@@ -8,6 +8,7 @@ pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only 
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
 impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }
 impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
@@ -1584,14 +1585,18 @@ pub fn xar_ty_mentions_tpset_p(ty: Val, tpset: Val) -> bool {
 /// Render a C++20 parameter type, wrapping `std::function<...>` in `std::type_identity_t<...>` when
 /// it references an enclosing template parameter so callers can pass lambdas directly.
 pub fn xar_cpp_render_param_type(ty: Val, kw: Val, env: Val, stbl: Val) -> String {
-    let base = xar_cpp_render_type(ty, kw, env, stbl);
-    let tpset = xar_eff_tpset(None, stbl);
-    if (al_truthy(&(xar_ty_is_fn_p(ty))) &&
-        (!tpset.is_none()) &&
-        al_truthy(&(xar_ty_mentions_tpset_p(ty, tpset)))) {
-        concat("std::type_identity_t<", base, ">")
+    if al_truthy(&(xar_t21_bor_type_p(ty))) {
+        xar_t21_bor_view_cpp(ty, kw, env, stbl)
     } else {
-        base
+        let base = xar_cpp_render_type(ty, kw, env, stbl);
+        let tpset = xar_eff_tpset(None, stbl);
+        if (al_truthy(&(xar_ty_is_fn_p(ty))) &&
+            (!tpset.is_none()) &&
+            al_truthy(&(xar_ty_mentions_tpset_p(ty, tpset)))) {
+            concat("std::type_identity_t<", base, ">")
+        } else {
+            base
+        }
     }
 }
 
