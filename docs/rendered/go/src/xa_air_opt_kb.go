@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 233 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 240 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2706,10 +2706,10 @@ func xaAirOptKbStReviewChecks(m0 any, mk any, m any) any {
 }
 
 // Known-bits self-test: abstract transfers agree with concrete words on every chain, the fixture module optimizes
-// to the expected shapes, and both the fixture and the optimized module pass the AIR verifier. Returns the failing
-// check names.
+// to the expected shapes, and both the fixture and the optimized module pass the AIR verifier; also runs the f64 and
+// non-imm32 constant CSE self-tests. Returns the failing check names.
 func xaAirOptKbSelftest() any {
-	return append(xaAirOptKbSelftestCore(), xaAirOptKbF64Selftest())
+	return append(xaAirOptKbSelftestCore(), append(xaAirOptKbF64Selftest(), xaAirOptCi64Selftest()))
 }
 
 // Known-bits fixture checks of xa-air-opt-kb-selftest (transfer agreement, fixture rewrites, review checks).
@@ -3213,11 +3213,12 @@ func xaAirOptCi64Pick(ks any, cntM any, valtbl any, id any, lim int64, km any) a
 	}
 }
 
-// Rewrites a block's instructions, materializing each chosen constant right before its first use.
+// Rewrites the instructions `insts[i..n)` onto `acc` (reversed), materializing each chosen constant right before its
+// first use.
 // local
 func xaAirOptCi64RwInsts(insts []any, i int64, n int64, valtbl any, km any, emitted any, acc any) any {
 	if (i >= n) {
-		return xaAirListToVec(reverse(acc))
+		return acc
 	} else {
 		ins := alVecRef(insts, i)
 		if (!(alTruthy(xaAirOptCi64InstOkP(ins, valtbl)))) {
@@ -3280,7 +3281,72 @@ func xaAirOptCi64RwInsts(insts []any, i int64, n int64, valtbl any, km any, emit
 	}
 }
 
-// Walks blocks `b..nb-1` materializing repeated intra-block non-imm32 `imm-i` constants (at most 2 per block).
+// True when `ins` ends a constant-sharing run: a call, an allocation, a barrier store or a region/safepoint AIR-H op
+// (xa-air-l-r1w-call-ins-p, except the code-free `h.const` and `h.refine`). A shared constant live across one would
+// take a callee-saved register or a spill and reload, which cost more than a second `movabs`, and alien-ir-verify
+// treats a raw spill slot left unscanned across a GC call as stale, so an `l.and` by a constant reloaded there no
+// longer proves the `tag0` of the fixnum it builds (R1 at a later GC root count).
+// local
+func xaAirOptCi64BarrierP(ins any) any {
+	o := alStr(xaAirInstOp(ins))
+	return alAnd(
+		(!(alEqual(o, "h.const"))),
+		func() any {
+			return alAnd((!(alEqual(o, "h.refine"))), func() any { return xaAirLR1wCallInsP(ins) })
+		},
+	)
+}
+
+// Index of the first instruction of `insts[i..n)` that ends a constant-sharing run (xa-air-opt-ci64-barrier-p), or `n`.
+// local
+func xaAirOptCi64RunEnd(insts []any, i int64, n int64) int64 {
+	if (i >= n) {
+		return n
+	} else if alTruthy(xaAirOptCi64BarrierP(alVecRef(insts, i))) {
+		return i
+	} else {
+		return xaAirOptCi64RunEnd(insts, alWrap((i + 1)), n)
+	}
+}
+
+// Rewrites `insts[i..n)` onto `acc` (reversed) one barrier-free run at a time, each run sharing only its own repeated
+// constants (at most 2, xa-air-opt-ci64-pick) and each barrier copied unchanged: `(acc id changed)`.
+// local
+func xaAirOptCi64Runs(insts []any, i int64, n int64, valtbl any, id any, acc any, chg any) any {
+	if (i >= n) {
+		return []any{acc, id, chg}
+	} else {
+		e := xaAirOptCi64RunEnd(insts, i, n)
+		cr := xaAirOptCi64Count(insts, i, e, valtbl, map[any]any{}, nil)
+		pr := xaAirOptCi64Pick(alTail(cr), alHead(cr), valtbl, id, 2, map[any]any{})
+		km := alHead(pr)
+		acc1 := xaAirOptCi64RwInsts(insts, i, e, valtbl, km, map[any]any{}, acc)
+		return xaAirOptCi64Runs(
+			insts,
+			alWrap((e + 1)),
+			n,
+			valtbl,
+			alTail(pr),
+			func() any { if (e < n) { return alCons(alVecRef(insts, e), acc1) }; return acc1 }(),
+			alOr(chg, func() any { return (alLen(km) > 0) }),
+		)
+	}
+}
+
+// True when some constant of `ks` occurs at least twice in `cnt-m` (xa-air-opt-ci64-count), so a run may share it.
+// local
+func xaAirOptCi64RepP(ks any, cntM any) any {
+	if (ks == nil) {
+		return nil
+	} else if (alGet(cntM, alHead(ks)) >= 2) {
+		return true
+	} else {
+		return xaAirOptCi64RepP(alTail(ks), cntM)
+	}
+}
+
+// Walks blocks `b..nb-1` materializing the non-imm32 `imm-i` constants repeated within one barrier-free run of a
+// block (xa-air-opt-ci64-runs), after a whole-block count rules out the blocks without a repeated constant.
 // local
 func xaAirOptCi64Blks(blocks []any, b int64, nb int64, valtbl any, id any, acc any, chg any) any {
 	if (b >= nb) {
@@ -3289,38 +3355,51 @@ func xaAirOptCi64Blks(blocks []any, b int64, nb int64, valtbl any, id any, acc a
 		blk := alVecRef(blocks, b)
 		insts := xaAirBlkInsts(blk)
 		ni := alLen(insts)
-		if (ni < 2) {
-			return xaAirOptCi64Blks(blocks, alWrap((b + 1)), nb, valtbl, id, alCons(blk, acc), chg)
-		} else {
-			cr := xaAirOptCi64Count(insts, 0, ni, valtbl, map[any]any{}, nil)
-			pr := xaAirOptCi64Pick(alTail(cr), alHead(cr), valtbl, id, 2, map[any]any{})
-			km := alHead(pr)
-			if (alLen(km) == 0) {
-				return xaAirOptCi64Blks(blocks, alWrap((b + 1)), nb, valtbl, alTail(pr), alCons(blk, acc), chg)
+		r := func() any {
+			if (ni < 2) {
+				return nil
 			} else {
-				ninsts := xaAirOptCi64RwInsts(insts, 0, ni, valtbl, km, map[any]any{}, nil)
-				return xaAirOptCi64Blks(
-					blocks,
-					alWrap((b + 1)),
-					nb,
-					valtbl,
-					alTail(pr),
-					alCons(xaAirMkBlk(
-						b,
-						xaAirBlkName(blk),
-						xaAirBlkParams(blk),
-						ninsts,
-						xaAirBlkTerm(blk),
-						xaAirBlkAttrs(blk),
-					), acc),
-					true,
-				)
+				cr := xaAirOptCi64Count(insts, 0, ni, valtbl, map[any]any{}, nil)
+				if alTruthy(xaAirOptCi64RepP(alTail(cr), alHead(cr))) {
+					return xaAirOptCi64Runs(insts, 0, ni, valtbl, id, nil, nil)
+				} else {
+					return nil
+				}
 			}
+		}()
+		if ((r == nil) || (!(alTruthy(nth(2, r))))) {
+			return xaAirOptCi64Blks(
+				blocks,
+				alWrap((b + 1)),
+				nb,
+				valtbl,
+				func() any { if (r == nil) { return id }; return nth(1, r) }(),
+				alCons(blk, acc),
+				chg,
+			)
+		} else {
+			return xaAirOptCi64Blks(
+				blocks,
+				alWrap((b + 1)),
+				nb,
+				valtbl,
+				nth(1, r),
+				alCons(xaAirMkBlk(
+					b,
+					xaAirBlkName(blk),
+					xaAirBlkParams(blk),
+					xaAirListToVec(reverse(nth(0, r))),
+					xaAirBlkTerm(blk),
+					xaAirBlkAttrs(blk),
+				), acc),
+				true,
+			)
 		}
 	}
 }
 
-// Intra-block CSE for repeated non-imm32 64-bit `imm-i` constants (max 2 per block), avoiding repeated `movabs`.
+// Intra-block CSE for non-imm32 64-bit `imm-i` constants repeated between two calls or safepoints (max 2 per run,
+// xa-air-opt-ci64-barrier-p), avoiding repeated `movabs` without keeping a constant live across a call.
 func xaAirOptLCseImm64Fn(fn any) any {
 	blocks := xaAirFnBlocks(fn)
 	nb := alLen(blocks)
@@ -3333,6 +3412,46 @@ func xaAirOptLCseImm64Fn(fn any) any {
 		} else {
 			return xaAirOptRebuildFnBi(fn, alHead(r), xaAirFnBlkidx(fn))
 		}
+	}
+}
+
+// AIR-L fixture of xa-air-opt-l-cse-imm64-fn: `ci_run` masks two words by 0x7FFFFFFF8 with no call between (one shared
+// constant), `ci_call` masks before and after a call (each use keeps its immediate).
+func xaAirOptCi64StSrc() any {
+	return alCat("(air-module ci64_st\n", "  (func ci_run ((x val (fix)) (y val (fix))) -> (val)\n", "    (attrs (effects read write alloc move hp trap div))\n", "    (block entry ((x val (fix)) (y val (fix)))\n", "      (= (w i64) (l.val.bits x))\n", "      (= (u i64) (l.val.bits y))\n", "      (= (a i64) (l.and w (i 34359738360)))\n", "      (= (b i64) (l.and u (i 34359738360)))\n", "      (= (c i64) (l.or a b))\n", "      (= (r val) (l.fix.word c) (attr tag0 t))\n", "      (ret r)))\n", "  (func ci_call ((x val (fix))) -> (val)\n", "    (attrs (effects read write alloc move hp trap div))\n", "    (block entry ((x val (fix)))\n", "      (= (w i64) (l.val.bits x))\n", "      (= (a i64) (l.and w (i 34359738360)))\n", "      (= (q val) (call (sym ci_run) x x))\n", "      (= (k i64) (l.val.bits q))\n", "      (= (b i64) (l.and k (i 34359738360)))\n", "      (= (c i64) (l.or a b))\n", "      (= (r val) (l.fix.word c) (attr tag0 t))\n", "      (ret r))))\n")
+}
+
+// xa-air-opt-l-cse-imm64-fn over a function list.
+func xaAirOptCi64StFns(fns any, acc any) any {
+	if (fns == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirOptCi64StFns(alTail(fns), alCons(xaAirOptLCseImm64Fn(alHead(fns)), acc))
+	}
+}
+
+// Non-imm32 constant CSE self-test: the call-free pair shares one materialized constant, the pair split by a call
+// shares none, and the rewritten module verifies. Returns the failing check names.
+func xaAirOptCi64Selftest() any {
+	pr := xaAirParseStr(xaAirOptCi64StSrc())
+	if alTruthy(xaAirErrP(pr)) {
+		return []any{"ci64-parse"}
+	} else {
+		m0 := alTail(pr)
+		m := xaAirMkMod(
+			xaAirModName(m0),
+			xaAirModData(m0),
+			xaAirOptCi64StFns(xaAirModFuncs(m0), nil),
+			xaAirModAttrs(m0),
+		)
+		return xaAirOptLicmStFails(
+			[]any{
+				xaAirOptKbStCheck((!(alHead(xaAirVerifyMod(m)) == nil)), "ci64-out-verify"),
+				xaAirOptKbStCheck((xaAirOptKbStOps(m, "ci_run", "l.add") == 1), "ci64-call-free-pair-shared"),
+				xaAirOptKbStCheck((xaAirOptKbStOps(m, "ci_call", "l.add") == 0), "ci64-no-constant-across-call"),
+			},
+			nil,
+		)
 	}
 }
 
