@@ -62,8 +62,37 @@
   (need (and (fx= total (get st "next_frame")) (fx= total (map-len (get st "frames")))) tag "physical inventory size")
   (check-frames (get st "domains") (get st "frames") 0 total 0 0 tag)
   (let ((caps (get st "caps")) (batch (k/os-cap-validities st)))
-    (check-caps st caps (map-keys caps) batch tag))
+    (check-caps st caps (map-keys caps) batch tag)
+    (need (fx<= (max-depth caps (map-keys caps) 0) 8) tag "delegation chain deeper than 8"))
+  (need (no-controls-vec-p (get st "audit") 0) tag "audit line carries a control byte")
+  (need (labels-clean-p (get st "frames") (map-keys (get st "frames"))) tag "frame label carries a control byte")
   st)
+
+;; Independent model of delegation depth: follow parents with no budget (kernel states are acyclic).
+(def- slot-depth ((caps (map str any)) (id str)) -> i64
+  (let ((p (get-or (get caps id) "parent" "")))
+    (if (equal p "") 0 (fx+ 1 (slot-depth caps p)))))
+
+;; Largest delegation depth over `ids`.
+(def- max-depth ((caps (map str any)) (ids (list str)) (best i64)) -> i64
+  (if (null ids) best
+    (max-depth caps (cdr ids) (let ((d (slot-depth caps (car ids)))) (if (fx> d best) d best)))))
+
+;; Independent byte check: no C0 control, DEL or 0xC2-prefixed C1 control anywhere in `s` from byte `i`.
+(def- no-controls-p ((s str) (i i64)) -> bool
+  (or (fx>= i (len s))
+      (let ((b (byte s i)))
+        (and (fx>= b 32) (not (fx= b 127))
+             (not (and (fx= b 194) (fx< (fx+ i 1) (len s)) (fx< (byte s (fx+ i 1)) 160)))
+             (no-controls-p s (fx+ i 1))))))
+
+;; Every audit line from index `i` is control-free.
+(def- no-controls-vec-p ((xs (vec any)) (i i64)) -> bool
+  (or (fx= i (len xs)) (and (no-controls-p (at xs i) 0) (no-controls-vec-p xs (fx+ i 1)))))
+
+;; Every frame label is control-free.
+(def- labels-clean-p ((frames (map str any)) (ids (list str))) -> bool
+  (or (null ids) (and (no-controls-p (get (get frames (car ids)) "label") 0) (labels-clean-p frames (cdr ids)))))
 
 ;; Apply a shell command with an independently specified frame count delta.
 (def- step ((st (map str any)) (cmd str) (delta i64) (prefix str) (tag str)) -> (map str any)
@@ -157,10 +186,13 @@
 
 ;; Check new slot provenance and the exact bitwise intersection against the pre-transition parent.
 (def- checked-grant ((st (map str any)) (parent str) (owner str) (mask i64) (tag str)) -> (map str any)
-  (let* ((allowed (may-use-p st parent 32))
+  (let* ((usable (may-use-p st parent 32))
+         (too-deep (and usable (fx>= (slot-depth (get st "caps") parent) 8)))
+         (allowed (and usable (not too-deep)))
          (i (get st "next_cap"))
          (after (step st (cat "grant " parent " " owner " " (str mask)) 0
-                  (if allowed "GRANT OK" "GRANT DENIED") tag)))
+                  (cond (too-deep "ERR_LIMIT: delegation depth 8") (allowed "GRANT OK") (t "GRANT DENIED")) tag)))
+    (need (or (not too-deep) (equal after st)) tag "depth-limited grant changed state")
     (if allowed
       (let ((old (get (get st "caps") parent)) (child (get (get after "caps") (cat "c" (str i)))))
         (need (and (fx= (get after "next_cap") (fx+ i 1)) (equal (get child "parent") parent)
@@ -171,7 +203,7 @@
 
 ;; Choose documented shell commands at seeded offsets from the live tables.
 (def- random-step ((st (map str any)) (seed i64)) -> (map str any)
-  (let* ((op (fxmod seed 16)) (tag (cat "seed=" (str seed) " op=" (str op)))
+  (let* ((op (fxmod seed 20)) (tag (cat "seed=" (str seed) " op=" (str op)))
          (pick (next-seed seed)) (dom (at #("shell" "nic" "ramfs" "uart" "sandbox") (fxmod pick 5)))
          (cid (cat "c" (str (fx+ (fxmod pick (fx- (get st "next_cap") 1)) 1))))
          (fid (cat "f" (str (fxmod pick (get st "next_frame")))))
@@ -192,22 +224,98 @@
       ((fx= op 12) (step st "write /tmp/check shell sample" 0 "" tag))
       ((fx= op 13) (step st (cat "check-cap " cid " 16") 0 "CAP CHECK" tag))
       ((fx= op 14) (checked-grant st cid dom (fxmod pick 256) tag))
+      ((fx= op 16) (deep-burst st dom pick 10 tag))
+      ((fx= op 17) (injected-step st pick tag))
+      ((fx= op 18) (label-step st dom pick tag))
+      ((fx= op 19) (hostile-snapshot-step st pick tag))
       (t
        (if (and (may-use-p st "c7" 8) (may-use-p st "c4" 16)
                 (equal (get (get (get st "frames") "f2") "owner") "shell"))
          (checked-move st "shell" "ramfs" "f2" tag)
          (step st "frames" 0 "PHYSICAL" tag))))))
 
+;; Grant from the newest slot `n` times so seeded chains run into the depth-8 limit (GRANT bit kept in every mask).
+(def- deep-burst ((st (map str any)) (dom str) (pick i64) (n i64) (tag str)) -> (map str any)
+  (if (fx= n 0) st
+    (deep-burst (checked-grant st (cat "c" (str (fx- (get st "next_cap") 1))) dom (fxor 32 (fxmod pick 256)) tag)
+                dom (next-seed pick) (fx- n 1) tag)))
+
+;; Unsafe byte sequences: C0, DEL, C1, ANSI CSI, U+061C, LRM, U+2028, LRO..RLO and LRI/PDI (all must be refused).
+(def- unsafe-seqs () -> (vec str)
+  (vec (bytes-byte 0) (bytes-byte 7) (cat (bytes-byte 27) "[2J") (bytes-byte 127) (cat (bytes-byte 194) (bytes-byte 133))
+       (cat (bytes-byte 216) (bytes-byte 156)) (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 142))
+       (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 168)) (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 173))
+       (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 174)) (cat (bytes-byte 226) (bytes-byte 129) (bytes-byte 166))
+       (cat (bytes-byte 226) (bytes-byte 129) (bytes-byte 169)) (bytes-byte 255)))
+
+;; Splice one unsafe sequence at a seeded offset of a real command: rejected, unchanged, and effect-free.
+(def- injected-step ((st (map str any)) (pick i64) (tag str)) -> (map str any)
+  (let* ((cmds #("write /tmp/n shell hello" "grant c1 sandbox 3" "crash nic" "alloc shell lbl data" "cat /etc/motd" "reset"))
+         (cmd (at cmds (fxmod pick 6))) (bad (at (unsafe-seqs) (fxmod (fx/ pick 7) 13)))
+         (cut (fxmod (fx/ pick 91) (fx+ (len cmd) 1)))
+         (r (shell/os-exec-cmd-fx st (cat (sub cmd 0 cut) bad (sub cmd cut (len cmd))))))
+    (need (and (starts-p (at r 1) "ERR_ARG:") (equal (at r 0) st) (fx= (len (at r 2)) 0)) tag "injected control accepted")
+    st))
+
+;; Allocate with a seeded label that is either display-safe (accepted) or carries an unsafe sequence (refused).
+(def- label-step ((st (map str any)) (dom str) (pick i64) (tag str)) -> (map str any)
+  (if (fx= (fxmod pick 3) 0)
+    (step st (cat "alloc " dom " lbl-" (at #("x" "é" "€" "𝄞") (fxmod (fx/ pick 3) 4)) " seeded") 1 "ALLOC" tag)
+    (let ((r (k/os-frame-alloc st dom (cat "l" (at (unsafe-seqs) (fxmod (fx/ pick 3) 13))) "x")))
+      (need (and (starts-p (at r 1) "ERR_ARG:") (equal (at r 0) st)) tag "unsafe label accepted")
+      st)))
+
+;; Apply one seeded corruption that no kernel transition can produce; the wire validator must refuse every one.
+(def- hostile-snapshot-step ((st (map str any)) (pick i64) (tag str)) -> (map str any)
+  (let* ((n (fx- (get st "next_cap") 1)) (cid (cat "c" (str (fx+ (fxmod (fx/ pick 11) n) 1))))
+         (fid (cat "f" (str (fxmod (fx/ pick 13) (get st "next_frame")))))
+         (c (get (get st "caps") cid)) (ep (get (get (get st "objects") (get c "obj_id")) "epoch"))
+         (bad (case (fxmod pick 10)
+                (0 (change-field st "caps" cid "rights" 256))
+                (1 (change-field st "caps" cid "parent" cid))
+                (2 (change-field st "frames" fid "label" (cat "x" (at (unsafe-seqs) (fxmod (fx/ pick 17) 13)))))
+                (3 (put st "audit" (vec (cat "[t=1] forged" (at (unsafe-seqs) (fxmod (fx/ pick 19) 13)) "[t=1] BOOT: line"))))
+                (4 (put st "next_cap" (fx+ n 2)))
+                (5 (change-field st "objects" "o1" "epoch" 0))
+                (6 (change-field st "caps" cid "obj_epoch" (fx+ ep 1)))
+                (7 (put st "fs" (put (get st "fs") "/etc/motd/x" "nested")))
+                (8 (change-field st "domains" "nic" "restarts" -1))
+                (else (deepest-plus-one st)))))
+    (need (not (wire/os-valid-snapshot-p bad)) tag "hostile snapshot mutation accepted")
+    st))
+
+;; Hang a new slot under the deepest existing one; at depth 8 the chain is too deep, below it the slot
+;; still breaks `next_cap` accounting, so the result is never a valid snapshot.
+(def- deepest-plus-one ((st (map str any))) -> (map str any)
+  (let* ((caps (get st "caps")) (ids (map-keys caps)) (p (deepest-id caps ids (car ids) -1))
+         (id (cat "c" (str (get st "next_cap"))))
+         (c (put (put (put (get caps p) "id" id) "parent" p) "rights" 0)))
+    (put (put st "caps" (put caps id (put (put c "active" (json/json-true)) "slot_epoch" 1)))
+         "next_cap" (if (fx>= (slot-depth caps p) 8) (fx+ (get st "next_cap") 1) (get st "next_cap")))))
+
+;; Slot ID with the greatest depth.
+(def- deepest-id ((caps (map str any)) (ids (list str)) (best str) (bd i64)) -> str
+  (if (null ids) best
+    (let ((d (slot-depth caps (car ids))))
+      (if (fx> d bd) (deepest-id caps (cdr ids) (car ids) d) (deepest-id caps (cdr ids) best bd)))))
+
+;; Count one executed hostile op (16..19) and whether a deep burst reached the depth-8 limit.
+(def- bump-stats ((stats (map str i64)) (op i64) (after (map str any))) -> (map str i64)
+  (let* ((k (cat "op" (str op))) (s1 (put stats k (fx+ (get-or stats k 0) 1)))
+         (caps (get after "caps")))
+    (if (and (fx= op 16) (fx= (max-depth caps (map-keys caps) 0) 8)) (put s1 "depth8" (fx+ (get-or s1 "depth8" 0) 1)) s1)))
+
 ;; Reboot each 64-step campaign so early revocations cannot starve all later successful operations.
-(def- campaign ((st (map str any)) (seed i64) (remaining i64)) -> i64
-  (if (fx= remaining 0) seed
-    (let ((next (random-step st seed)))
-      (campaign next (next-seed seed) (fx- remaining 1)))))
+(def- campaign ((st (map str any)) (seed i64) (remaining i64) (stats (map str i64))) -> (vec any)
+  (if (fx= remaining 0) (vec seed stats)
+    (let ((next (random-step st seed)) (op (fxmod seed 20)))
+      (campaign next (next-seed seed) (fx- remaining 1) (if (fx>= op 16) (bump-stats stats op next) stats)))))
 
 ;; Carry the deterministic PRNG across campaigns instead of repeating the same sequence after boot.
-(def- campaigns ((n i64) (seed i64)) -> i64
-  (if (fx= n 0) seed
-    (campaigns (fx- n 1) (campaign (checked (k/os-boot) 8 "campaign boot") seed 64))))
+(def- campaigns ((n i64) (seed i64) (stats (map str i64))) -> (vec any)
+  (if (fx= n 0) (vec seed stats)
+    (let ((r (campaign (checked (k/os-boot) 8 "campaign boot") seed 64 stats)))
+      (campaigns (fx- n 1) (at r 0) (at r 1)))))
 
 ;; Verify complete JSON preserves the snapshot and incomplete JSON fails parsing.
 (def- check-json-roundtrip ((st (map str any)) (tag str)) -> bool
@@ -401,9 +509,15 @@
   (let ((nfixed (fixed-transitions)))
     (snapshot-roundtrip-checks)
     (check-snapshot-fields)
-    (let ((last (campaigns 40 234217))
-          (nu (audit-utf8-checks (k/os-boot) (list "a" "é" "€" "𝄞") 0 0)))
-      (print (cat "[PASS] AlienOS properties: 2560 seeded commands, " (str nfixed)
+    (let* ((r (campaigns 64 234217 (map))) (last (at r 0)) (stats (at r 1))
+           (nu (audit-utf8-checks (k/os-boot) (list "a" "é" "€" "𝄞") 0 0))
+           (n-of (lambda (k) (str (get-or stats k 0)))))
+      (need (and (fx> (get-or stats "depth8" 0) 0) (fx> (get-or stats "op17" 0) 0) (fx> (get-or stats "op18" 0) 0)
+                 (fx> (get-or stats "op19" 0) 0))
+            "coverage" "seeded campaigns never reached a hostile op or the depth-8 limit")
+      (print (cat "[PASS] AlienOS properties: 4096 seeded commands (" (n-of "op16") " deep-grant bursts, "
+                  (n-of "depth8") " at the depth-8 limit; " (n-of "op17") " control/bidi injections; "
+                  (n-of "op18") " label probes; " (n-of "op19") " hostile snapshot mutations), " (str nfixed)
                   " fixed transitions (24 ring-wrap hops), "
                   "snapshot/RamFS schema & post-crash/post-revoke replay checks, "
                   (str nu) " multibyte audit truncations; seed=234217 final=" (str last)))))
