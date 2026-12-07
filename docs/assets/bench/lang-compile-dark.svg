@@ -7,37 +7,37 @@
   <text x="16.0" y="48.0" font-size="13.5" fill="#94a3b8">Cold compile (ms)</text>
   <text x="16.0" y="65.0" font-size="13.5" fill="#94a3b8">Linear scale · Lower is better</text>
   <text x="16.0" y="89.0" font-size="14.5" font-weight="700" fill="#f0f6fc">Alien -O1 (0 libc)</text>
-  <text x="370.0" y="89.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">42.9 ms</text>
+  <text x="370.0" y="89.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">42.4 ms</text>
   <rect x="16.0" y="96.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="96.0" width="6.3" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="16.0" y="96.0" width="6.2" height="11.0" rx="4" fill="#2dd4bf"/>
   <text x="16.0" y="127.0" font-size="14.5" font-weight="700" fill="#f0f6fc">Alien -O2 (0 libc)</text>
-  <text x="370.0" y="127.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">87.6 ms</text>
+  <text x="370.0" y="127.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">83.8 ms</text>
   <rect x="16.0" y="134.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="134.0" width="12.8" height="11.0" rx="4" fill="#5eead4"/>
+  <rect x="16.0" y="134.0" width="12.3" height="11.0" rx="4" fill="#5eead4"/>
   <text x="16.0" y="165.0" font-size="14.5" font-weight="600" fill="#94a3b8">Go</text>
-  <text x="370.0" y="165.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">69.2 ms</text>
+  <text x="370.0" y="165.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">76.1 ms</text>
   <rect x="16.0" y="172.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="172.0" width="10.1" height="11.0" rx="4" fill="#38bdf8"/>
+  <rect x="16.0" y="172.0" width="11.2" height="11.0" rx="4" fill="#38bdf8"/>
   <text x="16.0" y="203.0" font-size="14.5" font-weight="600" fill="#94a3b8">C -O0</text>
-  <text x="370.0" y="203.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">166.2 ms</text>
+  <text x="370.0" y="203.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">161.5 ms</text>
   <rect x="16.0" y="210.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="210.0" width="24.3" height="11.0" rx="4" fill="#64748b"/>
+  <rect x="16.0" y="210.0" width="23.7" height="11.0" rx="4" fill="#64748b"/>
   <text x="16.0" y="241.0" font-size="14.5" font-weight="600" fill="#94a3b8">Rust -O0</text>
-  <text x="370.0" y="241.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">515.9 ms</text>
+  <text x="370.0" y="241.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">547.6 ms</text>
   <rect x="16.0" y="248.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="248.0" width="75.4" height="11.0" rx="4" fill="#fbbf24"/>
+  <rect x="16.0" y="248.0" width="80.4" height="11.0" rx="4" fill="#fbbf24"/>
   <text x="16.0" y="279.0" font-size="14.5" font-weight="600" fill="#94a3b8">C -O2</text>
-  <text x="370.0" y="279.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">775.3 ms</text>
+  <text x="370.0" y="279.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">832.9 ms</text>
   <rect x="16.0" y="286.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="286.0" width="113.4" height="11.0" rx="4" fill="#94a3b8"/>
+  <rect x="16.0" y="286.0" width="122.3" height="11.0" rx="4" fill="#94a3b8"/>
   <text x="16.0" y="317.0" font-size="14.5" font-weight="600" fill="#94a3b8">Erlang (erlc)</text>
-  <text x="370.0" y="317.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">835.9 ms</text>
+  <text x="370.0" y="317.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">847.4 ms</text>
   <rect x="16.0" y="324.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="324.0" width="122.2" height="11.0" rx="4" fill="#f472b6"/>
+  <rect x="16.0" y="324.0" width="124.4" height="11.0" rx="4" fill="#f472b6"/>
   <text x="16.0" y="355.0" font-size="14.5" font-weight="600" fill="#94a3b8">Rust -O</text>
-  <text x="370.0" y="355.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">2,421.3 ms</text>
+  <text x="370.0" y="355.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">2,411.4 ms</text>
   <rect x="16.0" y="362.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
   <rect x="16.0" y="362.0" width="354.0" height="11.0" rx="4" fill="#f59e0b"/>
   <rect x="16.0" y="387.0" width="354.0" height="30.0" rx="6" fill="#0f3d3b" stroke="#14b8a6" stroke-width="0.9"/>
-  <text x="193.0" y="406.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">18.1x faster vs C -O2 · 56.4x vs Rust -O</text>
+  <text x="193.0" y="406.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">19.6x faster vs C -O2 · 56.9x vs Rust -O</text>
 </svg>
