@@ -1685,6 +1685,32 @@ static bool rt_cuda_half_legacy_fn(const RtState *st, RtDtype src, RtDtype dst, 
     return true;
 }
 
+/* Launches the legacy half-module kernel casting n elements of in_p into out_p (16-byte aligned device
+ * buffers): loads the module on demand, false with errcode / errbuf set on an unsupported pair or failure. */
+static bool rt_cuda_half_legacy_launch(RtState *st, RtDtype sdt, RtDtype ddt, CUdeviceptr in_p, CUdeviceptr out_p,
+                                       uint64_t n, char *errcode, char *errbuf, size_t errsz) {
+    CUfunction fn = NULL;
+    unsigned int vec_shift = 0u;
+    if (!rt_cuda_ensure_half_mod(st, errcode, errbuf, errsz)) return false;
+    if (!rt_cuda_half_legacy_fn(st, sdt, ddt, &fn, &vec_shift) || !fn) {
+        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "unsupported CUDA half cast dtypes");
+        return false;
+    }
+    void *params[3] = { &in_p, &out_p, &n };
+    unsigned int bx = 256u;
+    uint64_t work = (vec_shift > 0u) ? ((n >> vec_shift) > 0 ? (n >> vec_shift) : 1ULL) : n;
+    unsigned int gx = rt_cuda_grid_1d_capped(work, bx);
+    CUresult r = st->cu.cuLaunchKernel(fn, gx, 1u, 1u, bx, 1u, 1u, 0, st->cu.stream, params, NULL);
+    if (r != CUDA_SUCCESS) {
+        if (errcode) strcpy(errcode, "ERR_CUDA");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA half cast launch failed: %d", r);
+        return false;
+    }
+    st->cuda_launches++;
+    return true;
+}
+
 static bool rt_cuda_half_cast(RtState *st, RtDtype dst_dt, const RtSlot *src,
                               uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     if (!src || !src->is_cuda) {
@@ -1718,25 +1744,11 @@ static bool rt_cuda_half_cast(RtState *st, RtDtype dst_dt, const RtSlot *src,
     }
     if (n == 0) return true;
     /* Legacy fallback (ALIEN_ML_CUDA_CAST=0, f64 pairs, same-dtype 16-bit copies): the half module. */
-    if (!rt_cuda_ensure_half_mod(st, errcode, errbuf, errsz)) {
+    if (!rt_cuda_half_legacy_launch(st, src->dtype, dst_dt, in_p, out_p, n, errcode, errbuf, errsz)) {
         rt_free_slot_idx(st, out_slot);
         *out_h = 0;
         return false;
     }
-    (void)rt_cuda_half_legacy_fn(st, src->dtype, dst_dt, &fn, &vec_shift);
-    void *params[3] = { &in_p, &out_p, &n };
-    unsigned int bx = 256u;
-    uint64_t work = (vec_shift > 0u) ? ((n >> vec_shift) > 0 ? (n >> vec_shift) : 1ULL) : n;
-    unsigned int gx = rt_cuda_grid_1d_capped(work, bx);
-    CUresult r = st->cu.cuLaunchKernel(fn, gx, 1u, 1u, bx, 1u, 1u, 0, st->cu.stream, params, NULL);
-    if (r != CUDA_SUCCESS) {
-        rt_free_slot_idx(st, out_slot);
-        *out_h = 0;
-        if (errcode) strcpy(errcode, "ERR_CUDA");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA half cast launch failed: %d", r);
-        return false;
-    }
-    st->cuda_launches++;
     return true;
 }
 
