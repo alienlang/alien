@@ -4451,22 +4451,23 @@ def xav_a64_verify_s_lisp_rt(comp: str, s_path: str, td: str, tag: str, rt_tbls:
 def xav_a64_run_file_mode(cfg: XaiCfgMap, td: str, t0) -> int:
     comp = cfg.get("compiler")
     lp = cfg.get("file")
+    lbl = xav_file_label(cfg)
     if (not al_truthy(xav_file_exists_p(lp))):
         return xav_finish(td, t0, None, ("source file not found: " + lp))
     else:
         rt_tbls = xav_make_rt_tables_opts(cfg.get("strict-unpriv"))
         ok1, m1, af1, mf1, mi1 = xav_a64_verify_lisp_rt(comp, lp, td, "file_a64_o1", None, rt_tbls)
         if (ok1 is None):
-            return xav_finish(td, t0, None, (lp + " (AArch64 -O1): " + m1))
+            return xav_finish(td, t0, None, (lbl + " (AArch64 -O1): " + m1))
         else:
             ok2, m2, af2, mf2, mi2 = xav_a64_verify_lisp_rt(comp, lp, td, "file_a64_o2", True, rt_tbls)
             if (ok2 is None):
-                return xav_finish(td, t0, None, (lp + " (AArch64 -O2): " + m2))
+                return xav_finish(td, t0, None, (lbl + " (AArch64 -O2): " + m2))
             else:
                 return xav_finish(
                     td,
                     t0,
                     True,
-                    ("file=" + lp + " a64-o1(air_fns=" + str(af1) + ",mir_fns=" + str(mf1) + ",mir_insts=" + str(mi1) + ")" + " a64-o2(air_fns=" + str(af2) + ",mir_fns=" + str(mf2) + ",mir_insts=" + str(mi2) + ")")
+                    ("file=" + lbl + " a64-o1(air_fns=" + str(af1) + ",mir_fns=" + str(mf1) + ",mir_insts=" + str(mi1) + ")" + " a64-o2(air_fns=" + str(af2) + ",mir_fns=" + str(mf2) + ",mir_insts=" + str(mi2) + ")")
                 )
 
