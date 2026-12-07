@@ -9,7 +9,7 @@
        (xae-test-t12-len) (xae-test-t12-len-bad) (xae-test-t12-refine) (xae-test-t12-refine-bad)
        (xae-test-t12-fields) (xae-test-t12-vecset) (xae-test-t12-binder) (xae-test-t12-r63) (xae-test-t12-r65)
        (xae-test-t12-r65-decl) (xae-test-t12-r67) (xae-test-t12-r67-mod) (xae-test-t12-r69) (xae-test-t12-r71)
-       (xae-test-t12-r71-mod)))
+       (xae-test-t12-r71-mod) (xae-test-t12-r73) (xae-test-t12-r73-mod)))
 
 ;; Suite 18 part 1: a singleton symbol literal type guards its one inhabitant, widens into `sym`, and never
 ;; accepts a different symbol or a non-symbol (`sym` does not narrow into a singleton).
@@ -816,3 +816,83 @@
       "(module R2 (export Result Ok Err) (data (Result a e) (Ok (v a)) (Err (m e))))
        (import R2) (type Port (i64 p (> p 0))) (def f ((x i64)) -> (Port result) x) (f 5)"
       5 (xae-make-env-ct))))
+
+;; Suite 18 part 20 (Opus-2 R73): a nested `lambda`'s `(Alias pred)` return takes the free-variable check, a refined `let`
+;; in a record alias's field spec is enforced on a `let` binder, record alias cycles are rejected, and a record alias's
+;; field specs take the declaration's type-parameter check and the use-site hygiene check.
+(def xae-test-t12-r73 () (!io !fs !net !exec !actors !jit !try)
+  (let ((ev "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (even-p p)))
+             (type RecLet (record (:k (i64 p (let (((z Even) p)) t)))))"))
+    (and
+      (xae-assert-err-msg "t12-r73-recalias-lam-alias-ret-fv"
+        "(type Port (i64 n (> n 0)))
+         (type BadRec (record (:k (i64 p (fx> (funcall (lambda ((x i64)) -> (Port (= result y)) x) p) 0)))))
+         (def f ((r BadRec) (y i64)) -> i64 (get r ':k)) (f (map ':k 5) 99)"
+        "references free variable y" (xae-make-env))
+      (xae-assert-err-msg "t12-r73-alias-lam-alias-ret-fv"
+        "(type Port (i64 n (> n 0))) (type Bad (i64 p (fx> (funcall (lambda ((x i64)) -> (Port (= result y)) x) p) 0)))
+         (def f ((x Bad) (y i64)) -> i64 x) (f 5 99)"
+        "references free variable y" (xae-make-env))
+      (xae-assert-err-msg "t12-r73-reclet-let" (cat ev " (let (((r RecLet) (map ':k 3))) (get r ':k))")
+        "Contract violation (let) in let" (xae-make-env-ct))
+      (xae-assert-run "t12-r73-reclet-ok" (cat ev " (let (((r RecLet) (map ':k 4))) (get r ':k))") 4 (xae-make-env-ct))
+      (xae-assert-err-msg "t12-r73-recloop"
+        "(type RecLoop (record (:k (i64 p (let (((r RecLoop) (map ':k p))) t)))))
+         (def f ((r RecLoop)) -> i64 (get r ':k)) (f (map ':k 5))"
+        "may not name the refined type alias recloop" (xae-make-env-ct))
+      (xae-assert-err-msg "t12-r73-mutual"
+        "(type RecA (record (:k (i64 p (let (((a Bad) p)) t))))) (type Bad (i64 q (let (((r RecA) (map ':k q))) t)))
+         (def f ((r RecA)) -> i64 (get r ':k)) (f (map ':k 5))"
+        "refinement predicate of bad may not name the refined type alias reca" (xae-make-env-ct))
+      (xae-assert-err-msg "t12-r73-rece-let-hyg"
+        "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (even-p p)))
+         (type RecE (record (:k (i64 p (let (((a Even) p)) (> a 0))))))
+         (def f ((even-p (fn (i64) bool)) (x i64)) -> i64 (let (((r RecE) (map ':k x))) (get r ':k)))
+         (f (lambda ((n i64)) -> bool t) 3)"
+        "calls even-p, which a local binding" (xae-make-env-ct))
+      (xae-assert-err-msg "t12-r73-recg-tparam"
+        "(type (RecG a) (record (:k (i64 p (let (((b (i64 a (> a 0))) p)) (> b 0)))))) 5"
+        "Type i64 expects 0 type arguments, got 2" (xae-make-env))
+      (xae-assert-run "t12-r73-recg-ok"
+        "(type (RecG a) (record (:k (i64 p (let (((b (i64 q (> q 0))) p)) (> b 0)))) (:v a)))
+         (def f ((r (RecG i64))) -> i64 (get r ':k)) (f (map ':k 5 ':v 1))"
+        5 (xae-make-env-ct)))))
+
+;; Suite 18 part 21 (Opus-2 R73): behind a module macro template's hole head, a type mentioning `result` or a record
+;; field item stays a type and every wrapper item qualifies its spec's helper; an exported record alias over a private
+;; helper and a module `((? Port) result)` return beside a 0-arity `Result` are rejected.
+(def xae-test-t12-r73-mod () (!io !fs !net !exec !actors !jit !try)
+  (let ((dc "(def pos-p ((x i64)) -> bool t) (module M (export mk pos-p) (def pos-p ((x i64)) -> bool (> x 0))"))
+    (and
+      (xae-assert-run "t12-r73-tpl-hole-box-result"
+        "(module M (export mk Box make-Box Box-v Result make-Result Result-v) (struct Result (v i64)) (struct (Box a) (v a))
+           (defmacro mk (nm ty) `(def ,nm ((Box (? (Box Result)))) -> (,ty (Box Result)) Box)))
+         (import M :as ma) (ma/mk f ?) (let ((b (f (ma/make-Box (ma/make-Result 7))))) (ma/Result-v (ma/Box-v b)))"
+        7 (xae-make-env-ct))
+      (xae-assert-run "t12-r73-tpl-hole-i64-result"
+        "(module M (export mk pos-p) (def- i64 ((x i64)) -> i64 x) (def pos-p ((x i64)) -> bool (> x 0))
+           (defmacro mk (nm ty) `(def ,nm ((x (? i64))) -> (,ty (i64 result (pos-p result))) x)))
+         (import M :as ma) (ma/mk f ?) (f 5)"
+        5 (xae-make-env-ct))
+      (xae-assert-run "t12-r73-tpl-hole-field-item"
+        "(module M (export mk pos-p) (def- p ((x i64)) -> i64 x) (def pos-p ((x i64)) -> bool (> x 0))
+           (defmacro mk (nm ty) `(def ,nm ((x i64)) -> (,ty (:port (i64 p (pos-p p)))) (map ':port x))))
+         (import M :as ma) (ma/mk f record) (get (f 5) ':port)"
+        5 (xae-make-env-ct))
+      (xae-assert-err-msg "t12-r73-tpl-hole-values-decoy"
+        (cat dc " (defmacro mk (nm ty) `(def ,nm ((x i64)) -> (,ty (i64 p (pos-p p)) i64) (values x 1))))
+                 (import M :as ma) (ma/mk f values) (mv-let (a b) (f -5) a)")
+        "Contract violation (ensures) in f" (xae-make-env-ct))
+      (xae-assert-err-msg "t12-r73-tpl-hole-param-decoy"
+        (cat dc " (defmacro mk (nm ty) `(def ,nm ((x (,ty (i64 p (pos-p p))))) -> i64 (if (null x) 0 x))))
+                 (import M :as ma) (ma/mk f ?) (f -5)")
+        "Contract violation (requires) in f" (xae-make-env-ct))
+      (xae-assert-err-msg "t12-r73-mod-rec-export-private"
+        "(module M (export Cfg) (def- pos-p ((x i64)) -> bool (> x 0)) (type Cfg (record (:port (i64 p (pos-p p))))))
+         (import M :as ma) 5"
+        "exported refined type alias m/cfg calls private symbol pos-p" (xae-make-env))
+      (xae-assert-err-msg "t12-r73-mod-opt-result-0ary"
+        "(module M (export f Result make-Result) (struct Result (v i64)) (type Port (i64 p (> p 0)))
+           (def f ((x i64)) -> ((? Port) result) x))
+         (import M :as ma) (ma/f -5)"
+        "invalid type expression ((? m/port) m/result)" (xae-make-env-ct)))))

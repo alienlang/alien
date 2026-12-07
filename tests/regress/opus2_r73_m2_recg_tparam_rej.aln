@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R73 (R72 MED-2): a refinement binder nested in a generic record alias's field spec that names the alias's
+;; type parameter is rejected at the declaration, as the same spec in a generic definition is.
+(type (RecG a) (record (:k (i64 p (let (((b (i64 a (> a 0))) p)) (> b 0))))))
+(def main () -> i64 5)

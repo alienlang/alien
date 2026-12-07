@@ -65,7 +65,7 @@
              (res-is-tp (and (not (null fntps)) (not (null (xa-sb-has-p "result" fntps)))))
              (ment-res (and (null res-is-tp) (xa-ret-mentions-result-p p0))))
         (cond
-          ((and (pairp t0) (xa-ref-ret-pred-form-p p0 nil fntps))
+          ((and (pairp t0) (xa-ref-ret-pred-form-p p0 (xa-mod-result-tn env) fntps))
            (list (xa-mod-rw-type-lex t0 fntps env rlex) (xa-mod-rw-expr p0 rlex env)))
           ((xa-mod-ret-result-p t0 p0 env fntps) (list (xa-mod-rw-type t0 fntps env) (xa-mod-rw-expr p0 rlex env)))
           ((null (pairp p0)) (xa-mod-rw-type rawret fntps env))
@@ -97,6 +97,13 @@
         (null (xa-str-in (xa-ref-low t0) "values" "fn" "function" "struct" "?" "tuple" "record" "!record"))))
     (null (xa-sb-has-p "result" tpset))
     (not (equal (xa-mod-type-arity p0 env) 0))))
+
+;; The type arities `xa-ref-ret-pred-form-p` reads for a module or template return: `result` at arity 0 when a 0-arity
+;; type of that name is in scope (`xa-mod-type-arity`), else none. Read with none, a compound-head `((? Port) result)` or
+;; `((record ...) result)` beside a 0-arity `Result` compiled as a refinement inside a module, while the same return at
+;; top level is the invalid type it spells.
+(def xa-mod-result-tn (env)
+  (if (equal (xa-mod-type-arity 'result env) 0) (xa-avl-put "result" 0 nil) nil))
 
 ;; Qualifies field type annotations on a `struct`/`defstruct` or ADT variant while preserving generic type parameters.
 ;; Extra spec elements and an improper tail are kept verbatim, so the field validator still rejects them after expansion.
@@ -2527,9 +2534,13 @@
 ;; has every predicate rewritten as template code with `sc` and the binder in scope, so a predicate calling a module
 ;; helper is qualified like any other template call instead of staying a bare, unbound name. A spec is read through the
 ;; `(? T)` and `(values T ...)` wrappers and the field types of a `(record ...)` too (`xa-mtp-rec-items`), unless a hole
-;; stands for part of the element list.
+;; stands for part of the element list, and through each item after a hole head `(,ty T ...)`, which the hole may make
+;; any of those wrappers (`xa-mtp-hole-items`): read as plain types, `(,ty (i64 p (pos-p p)) i64)` with `,ty` = `values`,
+;; a parameter, typed `let` or record field `(,ty (i64 p (pos-p p)))` called a top-level `pos-p` at the use site.
 (def xa-mtp-rtype (texpr tpset mlex env sc)
   (cond
+    ((and (pairp texpr) (xa-proper-list-p texpr) (xa-mtp-hole-p (car texpr)) (xa-mtp-no-hole-tail-p (cdr texpr)))
+     (cons (xa-mtp-hole (car texpr) mlex env) (xa-mtp-hole-items (cdr texpr) tpset mlex env sc nil)))
     ((and (xa-mod-wrap-type-p texpr) (xa-mtp-no-hole-tail-p (cdr texpr)))
      (cons (car texpr) (xa-mtp-wrap-types (cdr texpr) tpset mlex env sc nil)))
     ((and (xa-rec-type-p texpr) (xa-proper-list-p texpr) (xa-mtp-no-hole-tail-p (cdr texpr)))
@@ -2538,6 +2549,19 @@
      (cons (xa-mtp-type (car texpr) tpset mlex env)
        (cons (nth 1 texpr) (xa-mtp-list (cdr (cdr texpr)) (xa-mtp-bind (nth 1 texpr) sc) mlex env tpset))))
     (t (xa-mtp-type texpr tpset mlex env))))
+
+;; Rewrites the items after a hole head `(,ty X ...)`: a keyword-headed `(:k T)` / `(:k :opt T)` record field item as
+;; `xa-mtp-rec-items` rewrites one (`,ty` may be `record`), any other item through `xa-mtp-rtype` under template scope
+;; `sc`.
+(def xa-mtp-hole-items (items tpset mlex env sc acc)
+  (if (null (pairp items))
+    (reverse acc)
+    (let ((a (car items)))
+      (xa-mtp-hole-items (cdr items) tpset mlex env sc
+        (cons (if (and (pairp a) (xa-proper-list-p a) (not (null (xa-rec-kw-name (car a)))))
+                (car (xa-mtp-rec-items (list a) tpset mlex env sc nil))
+                (xa-mtp-rtype a tpset mlex env sc))
+          acc)))))
 
 ;; Rewrites the items of a template record type: a `(:k T)` / `(:k :opt T)` field's type through `xa-mtp-rtype` under
 ;; template scope `sc`, every other part (a key, the `:opt` marker, a hole item, `&open` and its row) as a plain

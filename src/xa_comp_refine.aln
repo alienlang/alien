@@ -330,13 +330,25 @@
       (t (cons (cons bs sc) (xa-ref-fv-push-clauses (cdr (cdr e)) sc 2 tn rem))))))
 
 ;; Pushes the inline refinements of a `lambda` nested in an alias predicate: the `(x T pred)` slot of a parameter and
-;; every predicate of an inline spec `(Base b pred ...)` on a parameter or on the `->` return. The lambda pass lowers
-;; each into an always-on check run inside the lambda, so each is scanned like its body, a spec binder in scope on top
-;; of the lambda's own parameters (a free `y` in `(lambda ((a i64 (= a y))) ...)` read the use site's `y`).
+;; every predicate of an inline spec `(Base b pred ...)` on a parameter or on the `->` return, and the predicate of a
+;; two-element `(Alias pred)` return (`xa-ref-fv-push-lam-ret`). The lambda pass lowers each into an always-on check run
+;; inside the lambda, so each is scanned like its body, a spec binder in scope on top of the lambda's own parameters (a
+;; free `y` in `(lambda ((a i64 (= a y))) ...)` read the use site's `y`).
 (def xa-ref-fv-push-lam-refs (e nsc tn stk)
   (let ((sig (xa-split-defun-sig (cdr (cdr e)))))
     (xa-ref-fv-push-param-refs (xa-nth-safe 1 e) nsc tn
-      (if (nth 0 sig) (xa-ref-fv-push-spec (nth 1 sig) nsc tn stk) stk))))
+      (if (nth 0 sig) (xa-ref-fv-push-lam-ret (nth 1 sig) nsc tn stk) stk))))
+
+;; Pushes the code of a nested `lambda`'s `->` return: the predicate of a two-element `(Alias pred)` return over a 0-arity
+;; declared type, which the always-on return guard checks with `result` bound (`xa-ref-lam-ret-pred`), under `sc` plus
+;; `result`; any other return goes through `xa-ref-fv-push-spec`. Read only as a spec, `-> (Port (= result y))` inside a
+;; record alias's field spec left `y` unscanned, so every `--check-contracts` tier read the caller's `y`.
+(def xa-ref-fv-push-lam-ret (rawret sc tn stk)
+  (if (and (pairp rawret) (xa-proper-list-p rawret) (equal (xa-list-len rawret) 2) (symbolp (car rawret))
+        (not (null (car rawret))) (equal (xa-sb-get-val (xa-ref-low (car rawret)) tn) 0)
+        (xa-ref-ret-pred-form-p (nth 1 rawret) tn nil))
+    (cons (cons (nth 1 rawret) (xa-avl-put "result" t sc)) stk)
+    (xa-ref-fv-push-spec rawret sc tn stk)))
 
 ;; Pushes the predicates of a refinement spec `(Base b pred ...)`, read through any nullable `(? ...)` wrapper as the
 ;; desugaring reads it (`xa-ref-type-pred`), under the scope extended with its binder, and those of every field spec
@@ -701,15 +713,76 @@
 ;; The hygiene checks one walked node owes under its scope `env`: a refined `lambda`'s guards under its binders, and the
 ;; contract assertion of each refined typed `let` / `let*` / `par-let` / `bind` / `mv-let` binder under the binders in
 ;; scope where `xa-ref-lam-fix` places it. A function parameter named `even-p` was called by an `Even` binder's check.
+;; Under generic type parameters each such binder's and `lambda`'s types take `xa-ref-tp-chk-node` first.
 (def xa-ref-hy-chk-node (x hs env rtab tn)
+  (let ((_tp (if (null (cdr env)) t (xa-ref-tp-chk-node x hs (cdr env) rtab tn))))
+    (cond
+      ((and (equal hs "lambda") (xa-ref-lam-form-p x))
+       (xa-ref-hy-chk-lam x (xa-ref-fv-add-names (xa-nth-safe 1 x) (car env)) rtab tn (cdr env)))
+      ((xa-str-in hs "let" "par-let") (xa-ref-hy-chk-let-bnds (xa-nth-safe 1 x) hs (car env) rtab tn (cdr env)))
+      ((equal hs "let*") (xa-ref-hy-chk-seq-bnds (xa-nth-safe 1 x) (car env) rtab tn (cdr env)))
+      ((xa-str-in hs "bind" "mv-let")
+       (xa-ref-hy-chk-vars (xa-nth-safe 1 x) hs (xa-ref-fv-add-names (xa-nth-safe 1 x) (car env)) rtab tn (cdr env)))
+      (t t))))
+
+;; Rejects a typed binder or `lambda` signature whose refinement spec binds a name of the generic type parameters `tps`,
+;; with the arity diagnostic of the type application the compiler reads it as (`xa-ref-spec-kind`): a `lambda`'s
+;; parameter and return types (the head of a two-element `(T pred)` return) and each typed `let` / `let*` / `par-let`
+;; binder and `bind` / `mv-let` variable. alien-eval's declaration walk makes the same check (`xae-t12-sc-chk-node`), and
+;; inside a generic record alias's field spec nothing else did until a use expanded it.
+(def xa-ref-tp-chk-node (x hs tps rtab tn)
   (cond
     ((and (equal hs "lambda") (xa-ref-lam-form-p x))
-     (xa-ref-hy-chk-lam x (xa-ref-fv-add-names (xa-nth-safe 1 x) (car env)) rtab tn (cdr env)))
-    ((xa-str-in hs "let" "par-let") (xa-ref-hy-chk-let-bnds (xa-nth-safe 1 x) hs (car env) rtab tn (cdr env)))
-    ((equal hs "let*") (xa-ref-hy-chk-seq-bnds (xa-nth-safe 1 x) (car env) rtab tn (cdr env)))
-    ((xa-str-in hs "bind" "mv-let")
-     (xa-ref-hy-chk-vars (xa-nth-safe 1 x) hs (xa-ref-fv-add-names (xa-nth-safe 1 x) (car env)) rtab tn (cdr env)))
+     (let ((sig (xa-split-defun-sig (cdr (cdr x)))))
+       (and (xa-ref-tp-chk-specs (xa-nth-safe 1 x) tps rtab tn)
+         (or (null (nth 0 sig)) (xa-ref-tp-chk-type (xa-ref-tp-ret-head (nth 1 sig) tn tps) tps rtab tn)))))
+    ((xa-str-in hs "let" "let*" "par-let") (xa-ref-tp-chk-bnds (xa-nth-safe 1 x) tps rtab tn))
+    ((xa-str-in hs "bind" "mv-let") (xa-ref-tp-chk-specs (xa-nth-safe 1 x) tps rtab tn))
     (t t)))
+
+;; The type a `lambda` return refines: the head of a two-element `(T pred)` return with a predicate-shaped `pred`, else
+;; the return itself.
+(def xa-ref-tp-ret-head (rawret tn tps)
+  (if (and (pairp rawret) (xa-proper-list-p rawret) (equal (xa-list-len rawret) 2) (xa-ref-ret-pred-form-p (nth 1 rawret) tn tps))
+    (car rawret)
+    rawret))
+
+;; `xa-ref-tp-chk-type` over the type of every `(name T ...)` entry of a parameter or variable list.
+(def xa-ref-tp-chk-specs (ps tps rtab tn)
+  (cond
+    ((null (pairp ps)) t)
+    ((and (pairp (car ps)) (pairp (cdr (car ps))))
+     (and (xa-ref-tp-chk-type (nth 1 (car ps)) tps rtab tn) (xa-ref-tp-chk-specs (cdr ps) tps rtab tn)))
+    (t (xa-ref-tp-chk-specs (cdr ps) tps rtab tn))))
+
+;; `xa-ref-tp-chk-type` over the type of every typed binding `((name T) init)` of a `let` binding list.
+(def xa-ref-tp-chk-bnds (bs tps rtab tn)
+  (cond
+    ((null (pairp bs)) t)
+    ((xa-ref-typed-bnd-p (car bs))
+     (and (xa-ref-tp-chk-type (nth 1 (car (car bs))) tps rtab tn) (xa-ref-tp-chk-bnds (cdr bs) tps rtab tn)))
+    (t (xa-ref-tp-chk-bnds (cdr bs) tps rtab tn))))
+
+;; Rejects a type annotation, read through `(? ...)` and the field types of an inline record, that spells a refinement
+;; spec `(Base b pred ...)` over a non-parameter base whose binder `b` is in `tps`: "Type error: Type [alias] <base>
+;; expects 0 type arguments, got <n>", as the type checks reject it in a generic definition.
+(def xa-ref-tp-chk-type (texpr tps rtab tn)
+  (let ((u (car (xa-ref-unwrap-opt texpr 0))))
+    (cond
+      ((xa-rec-type-p u) (xa-ref-tp-chk-leaves (xa-ref-rec-leaves (list u) nil) tps rtab tn))
+      ((and (pairp u) (xa-proper-list-p u) (>= (xa-list-len u) 3) (xa-ref-base-ok-p (car u) tn)
+         (xa-ref-base-atomic-p (car u) tn)
+         (null (xa-sb-has-p (xa-ref-low2 (car u)) tps)) (xa-ref-preds-shape-p (cdr (cdr u)))
+         (symbolp (nth 1 u)) (not (null (nth 1 u))) (not (null (xa-sb-has-p (xa-ref-low (nth 1 u)) tps))))
+       (let ((b (xa-ref-low (car u))))
+         (error (cat "Type error: Type "
+                  (cat (if (or (xa-sb-has-p b rtab) (xa-sb-has-p b (xa-sb-get-val " ?recalias" rtab))) "alias " "")
+                    (cat b (cat " expects 0 type arguments, got " (str (- (xa-list-len u) 1)))))))))
+      (t t))))
+
+;; `xa-ref-tp-chk-type` over the field types of a record (`xa-ref-rec-leaves`), none of them a record.
+(def xa-ref-tp-chk-leaves (ts tps rtab tn)
+  (if (null ts) t (and (xa-ref-tp-chk-type (car ts) tps rtab tn) (xa-ref-tp-chk-leaves (cdr ts) tps rtab tn))))
 
 ;; True for a typed binding `((name T) init)`, the shape whose refinement `xa-ref-rw-let-bnds` checks.
 (def xa-ref-typed-bnd-p (b)
@@ -942,14 +1015,16 @@
     (t (xa-ref-hy-push-ctrs (cdr cs) env (cons (cons (car cs) env) stk)))))
 
 ;; Pushes the code of a `->` return annotation: an inline spec's predicates, read through any nullable `(? ...)`
-;; wrapper, under `env` plus its binder, an inline record's field specs (`xa-ref-hy-push-spec`), and the predicate of a
-;; two-element `(T pred)` return under `env` plus `result`, which the synthesized `ensures` (`lam` nil) or a lambda's
-;; `(Alias pred)` guard binds. A lambda's inline spec binds no `result`. A lambda's `-> (? (i64 q pred))` return was
-;; read as a `(T pred)` return, walking its spec as code without its binder, and a one-field `(record (:k T))` was too.
+;; wrapper, under `env` plus its binder, an inline record's or record alias's field specs (`xa-ref-hy-push-spec`), and
+;; the predicate of a two-element `(T pred)` return under `env` plus `result`, which the synthesized `ensures` (`lam`
+;; nil) or a lambda's `(Alias pred)` guard binds. A lambda's inline spec binds no `result`. A lambda's `-> (? (i64 q
+;; pred))` return was read as a `(T pred)` return, walking its spec as code without its binder, and a one-field
+;; `(record (:k T))` was too.
 (def xa-ref-hy-push-ret (rawret env tn lam stk)
   (let ((uw (xa-ref-unwrap-opt rawret 0)))
     (cond
-      ((or (equal (xa-ref-spec-kind (car uw) tn (cdr env)) 2) (xa-rec-type-p (car uw)))
+      ((or (equal (xa-ref-spec-kind (car uw) tn (cdr env)) 2) (xa-rec-type-p (car uw))
+           (not (null (xa-ref-recal-name (car uw) env tn))))
        (xa-ref-hy-push-spec (car uw) (if lam env (xa-ref-hy-env-put "result" env)) tn stk))
       ((and (equal (cdr uw) 0) (pairp rawret) (xa-proper-list-p rawret) (equal (xa-list-len rawret) 2))
        (cons (cons (nth 1 rawret) (xa-ref-hy-env-put "result" env)) stk))
@@ -957,17 +1032,52 @@
 
 ;; Pushes the predicates of an inline refinement spec `(Base b pred ...)`, read through any nullable `(? ...)` wrapper
 ;; as the desugaring reads it, under `env` plus its binder `b`, the `let` the desugaring wraps them in, and those of
-;; every field spec of an inline record under `env` (`xa-ref-rec-leaves`), where its record check runs; any other type
-;; annotation holds no code and pushes nothing. Stopping at `(? ...)` left a lambda parameter `(a (? (i64 q pred)))`'s
-;; predicate, and every refined lambda inside it, out of the check; stopping at a record left a nested `(let (((a
-;; Even) p)) ...)` in a typed `let` binder's `(record (:port (i64 p ...)))` free to call a local `even-p`.
+;; every field spec of an inline record under `env` (`xa-ref-rec-leaves`), where its record check runs, or of the record
+;; a record alias names (`xa-ref-hy-push-recal`); any other type annotation holds no code and pushes nothing. Stopping at
+;; `(? ...)` left a lambda parameter `(a (? (i64 q pred)))`'s predicate, and every refined lambda inside it, out of the
+;; check; stopping at a record left a nested `(let (((a Even) p)) ...)` in a typed `let` binder's `(record (:port (i64 p
+;; ...)))` free to call a local `even-p`.
 (def xa-ref-hy-push-spec (texpr env tn stk)
   (let ((u (car (xa-ref-unwrap-opt texpr 0))))
     (cond
       ((equal (xa-ref-spec-kind u tn (cdr env)) 2)
        (xa-ref-hy-push-list (cdr (cdr u)) (xa-ref-hy-env-put (xa-ref-low (nth 1 u)) env) stk))
       ((xa-rec-type-p u) (xa-ref-hy-push-leaves (xa-ref-rec-leaves (list u) nil) env tn stk))
+      ((not (null (xa-ref-recal-name u env tn))) (xa-ref-hy-push-recal (list u) nil env tn stk 0))
       (t stk))))
+
+;; Lowercased name of the record alias `u` names, plain `Cfg` or applied `(Cfg i64)`, in the record alias table the
+;; desugaring passes along in `tn` (`xa-rec-refine-target`), or nil; a type parameter of the scope names no alias.
+(def xa-ref-recal-name (u env tn)
+  (let ((ratab (xa-sb-get-val " ?recalias" tn))
+        (h (cond
+             ((and (symbolp u) (not (null u))) u)
+             ((and (pairp u) (xa-proper-list-p u) (symbolp (car u)) (not (null (car u))) (null (xa-rec-type-p u))) (car u))
+             (t nil))))
+    (if (or (null h) (null ratab) (not (null (xa-sb-has-p (xa-ref-low h) (cdr env))))
+          (null (xa-rec-refine-target u ratab)))
+      nil
+      (xa-ref-low h))))
+
+;; Pushes the field-spec code of the record a record alias names, as `xa-ref-hy-push-spec` pushes an inline record's:
+;; a binder typed with the alias has those specs checked at its own site, so each refined `let`, `bind` or `lambda` in
+;; them takes the hygiene and type-parameter checks there (`(let (((a Even) p)) ...)` in an alias's field spec called a
+;; parameter `even-p` of the definition whose binder the alias typed, in alien-eval). A record alias a field names is
+;; expanded in turn, each once (`seen`, at most 512 steps).
+(def xa-ref-hy-push-recal (todo seen env tn stk n)
+  (if (or (null todo) (> n 512))
+    stk
+    (let* ((u (car (xa-ref-unwrap-opt (car todo) 0)))
+           (nm (xa-ref-recal-name u env tn)))
+      (cond
+        ((and (not (null nm)) (null (xa-sb-has-p nm seen)))
+         (xa-ref-hy-push-recal
+           (xa-append-fast (xa-ref-rec-leaves (list (xa-rec-refine-target u (xa-sb-get-val " ?recalias" tn))) nil) (cdr todo))
+           (xa-avl-put nm t seen) env tn stk (+ n 1)))
+        ((and (null nm) (equal (xa-ref-spec-kind u tn (cdr env)) 2))
+         (xa-ref-hy-push-recal (cdr todo) seen env tn
+           (xa-ref-hy-push-list (cdr (cdr u)) (xa-ref-hy-env-put (xa-ref-low (nth 1 u)) env) stk) (+ n 1)))
+        (t (xa-ref-hy-push-recal (cdr todo) seen env tn stk (+ n 1)))))))
 
 ;; `xa-ref-hy-push-spec` over the field types of a record (`xa-ref-rec-leaves`), none of them a record.
 (def xa-ref-hy-push-leaves (ts env tn stk)
@@ -1687,24 +1797,102 @@
 
 ;; Scans one resolved alias level by level, so each level's predicates are checked with that level's own
 ;; binder exempted; returns the offending alias name or nil.
-(def xa-ref-self-hit-lvs (lvs rtab)
+(def xa-ref-self-hit-lvs (lvs fset)
   (if (null lvs)
     nil
-    (let ((hit (xa-ref-names-alias-loop (cdr (car lvs)) rtab (xa-ref-low (car (car lvs))))))
-      (if (null hit) (xa-ref-self-hit-lvs (cdr lvs) rtab) hit))))
+    (let ((hit (xa-ref-names-alias-loop (cdr (car lvs)) fset (xa-ref-low (car (car lvs))))))
+      (if (null hit) (xa-ref-self-hit-lvs (cdr lvs) fset) hit))))
 
-;; Rejects a refinement predicate that names a refined alias. Such a predicate is only meaningful as an
-;; annotation inside the predicate itself (a `lambda` binder, say), and expanding it would re-enter the very
-;; alias being expanded, so it fails closed instead of growing without bound.
-(def xa-ref-chk-no-self (names rtab)
+;; Rejects a refinement predicate that names a refined alias or a record alias (`fset`, the unit's refined and plain
+;; aliases plus `xa-ref-rec-alias-set`). Such a predicate is only meaningful as an annotation inside the predicate
+;; itself (a `lambda` binder, say), and expanding it would re-enter the very alias being expanded, so it fails closed
+;; instead of growing without bound: `(type Bad (i64 q (let (((r RecA) ...)) t)))` beside a record alias `RecA` naming
+;; `Bad` overflowed alien-eval's stack under `--check-contracts`. `rtab` holds each alias's resolved levels.
+(def xa-ref-chk-no-self (names rtab fset)
   (if (null names)
     t
     (let* ((nm (car names))
            (lvs (xa-sb-get-val nm rtab))
-           (hit (xa-ref-self-hit-lvs lvs rtab)))
+           (hit (xa-ref-self-hit-lvs lvs fset)))
       (if (null hit)
-        (xa-ref-chk-no-self (cdr names) rtab)
+        (xa-ref-chk-no-self (cdr names) rtab fset)
         (error (cat "Type error: refinement predicate of " (cat nm (cat " may not name the refined type alias " hit))))))))
+
+;; True for a record alias declaration `(type Name (record ...))`, generic `(type (Name a) ...)` included.
+(def xa-ref-rec-alias-form-p (f)
+  (and (pairp f) (symbolp (car f)) (equal (xa-ref-low2 (car f)) "type") (xa-proper-list-p f) (equal (xa-list-len f) 3)
+    (xa-rec-type-p (nth 2 f))))
+
+;; Lowercased name a `type` header declares, plain `Name` or generic `(Name a ...)`, or "" for any other shape.
+(def xa-ref-type-form-name (hdr)
+  (cond
+    ((and (symbolp hdr) (not (null hdr))) (xa-ref-low hdr))
+    ((and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr)))) (xa-ref-low (car hdr)))
+    (t "")))
+
+;; Lowercased names of the unit's record aliases, the names whose use expands a record's field contracts: every
+;; `(type Name (record ...))`, generic or not, and to a fixed point every alias whose target is one of them (`(type
+;; Cfg2 Cfg)`). nil when the unit declares none.
+(def xa-ref-rec-alias-set (forms)
+  (let ((seed (xa-ref-rec-alias-seed forms nil)))
+    (if (null seed) nil (xa-ref-rec-alias-fix forms seed 0))))
+
+;; The names of the record alias declarations among `forms` added to `acc`.
+(def xa-ref-rec-alias-seed (forms acc)
+  (cond
+    ((null forms) acc)
+    ((xa-ref-rec-alias-form-p (car forms))
+     (xa-ref-rec-alias-seed (cdr forms) (xa-avl-put (xa-ref-type-form-name (nth 1 (car forms))) t acc)))
+    (t (xa-ref-rec-alias-seed (cdr forms) acc))))
+
+;; Adds every alias whose symbol target is in `set` until a pass adds none (at most 64 passes, one per chain link).
+(def xa-ref-rec-alias-fix (forms set n)
+  (let ((r (xa-ref-rec-alias-step forms set 0)))
+    (if (or (equal (cdr r) 0) (> n 64)) (car r) (xa-ref-rec-alias-fix forms (car r) (+ n 1)))))
+
+;; One pass of `xa-ref-rec-alias-fix` as `(set . added-count)`.
+(def xa-ref-rec-alias-step (forms set added)
+  (if (null forms)
+    (cons set added)
+    (let* ((f (car forms))
+           (nm (if (and (pairp f) (symbolp (car f)) (equal (xa-ref-low2 (car f)) "type") (xa-proper-list-p f)
+                     (equal (xa-list-len f) 3) (symbolp (nth 2 f)) (not (null (nth 2 f)))
+                     (not (null (xa-sb-has-p (xa-ref-low (nth 2 f)) set))))
+                 (xa-ref-type-form-name (nth 1 f))
+                 "")))
+      (if (or (equal nm "") (not (null (xa-sb-has-p nm set))))
+        (xa-ref-rec-alias-step (cdr forms) set added)
+        (xa-ref-rec-alias-step (cdr forms) (xa-avl-put nm t set) (+ added 1))))))
+
+;; `fset` with every name of `ks` added, the names a refined alias's predicate may not mention.
+(def xa-ref-set-union (ks fset)
+  (if (null ks) fset (xa-ref-set-union (cdr ks) (xa-avl-put (car ks) t fset))))
+
+;; Rejects a record alias whose field spec predicates name a record alias (`rset`), itself included: each use expands
+;; those specs, so `(type L (record (:k (i64 p (let (((r L) (map ':k p))) t)))))` re-entered `L` and overflowed
+;; alien-eval's stack under `--check-contracts`. A refined alias stays nameable there (`(let (((z Even) p)) t)` checks
+;; `Even`), and a refined alias's predicate may name neither kind (`xa-ref-chk-no-self`), so no cycle runs through one.
+(def xa-ref-chk-rec-self (forms rset tn)
+  (cond
+    ((or (null forms) (null rset)) t)
+    ((xa-ref-rec-alias-form-p (car forms))
+     (let* ((f (car forms))
+            (hit (xa-ref-rec-self-hit (xa-ref-rec-leaves (list (nth 2 f)) nil) rset tn (xa-ref-hdr-tpset (nth 1 f)))))
+       (if (null hit)
+         (xa-ref-chk-rec-self (cdr forms) rset tn)
+         (error (cat "Type error: refinement predicate of " (cat (xa-ref-type-form-name (nth 1 f))
+           (cat " may not name the refined type alias " hit)))))))
+    (t (xa-ref-chk-rec-self (cdr forms) rset tn))))
+
+;; First name of `rset` that the predicates of a refinement spec among the field types `ts` mention, each spec's own
+;; binder exempted (`xa-ref-names-alias-loop`), or nil.
+(def xa-ref-rec-self-hit (ts rset tn tps)
+  (cond
+    ((null ts) nil)
+    ((equal (xa-ref-spec-kind (car ts) tn tps) 2)
+     (let ((hit (xa-ref-names-alias-loop (cdr (cdr (car ts))) rset (xa-ref-low (nth 1 (car ts))))))
+       (if (null hit) (xa-ref-rec-self-hit (cdr ts) rset tn tps) hit)))
+    (t (xa-ref-rec-self-hit (cdr ts) rset tn tps))))
 
 ;; Rewrites one `impl` member definition. Parameter refinements are desugared exactly as on a
 ;; top-level definition. A refined RETURN becomes a leading `ensures` instead of the `(T pred)` return slot:
@@ -1851,20 +2039,30 @@
 
 ;; Desugars every refinement type alias, refined parameter, return and struct/ADT field of a unit into the
 ;; inline refinement slots the rest of the pipeline already lowers, before type-alias expansion and therefore
-;; before contract lowering. Idempotent: a desugared unit declares no refined alias and is returned unchanged.
+;; before contract lowering. Idempotent: a desugared unit declares no refined alias and is returned unchanged. The
+;; record alias table rides in the walker's type names too (`tnr`), for the use-site walk of its field specs
+;; (`xa-ref-hy-push-recal`), and the lambda pass reads its records with their field specs lowered (`xa-ref-lower-ratab`).
 (def xa-ref-desugar (forms)
   (if (null (xa-ref-needs-p forms))
     forms
     (let* ((tnames (xa-ref-collect-vars forms (xa-ref-collect-tnames forms nil)))
            (col (xa-ref-collect-refs forms tnames nil nil nil))
            (rtab0 (xa-ref-resolve-all (nth 2 col) (nth 0 col) (nth 1 col) nil))
-           (_self (xa-ref-chk-no-self (nth 2 col) rtab0))
+           (rset (xa-ref-rec-alias-set forms))
+           (_self (xa-ref-chk-no-self (nth 2 col) rtab0 (xa-ref-set-union (xa-avl-keys-stk (list rset) nil) rtab0)))
+           (_rself (xa-ref-chk-rec-self forms rset tnames))
            (rtab1 (xa-ref-lower-lams (nth 2 col) rtab0 tnames nil))
            (ratab (xa-rec-collect-aliases forms nil))
            (rtab (if (null ratab) rtab1 (xa-avl-put " ?recalias" ratab rtab1)))
-           (_exp (xa-ref-chk-exported forms (nth 2 col) rtab))
+           (tnr (if (null ratab) tnames (xa-avl-put " ?recalias" ratab tnames)))
+           (_dec (xa-ref-chk-rec-decls forms rtab tnames))
+           (_exp (xa-ref-chk-exported forms (nth 2 col) rtab tnames))
+           (rtabl (if (null ratab)
+                    rtab1
+                    (xa-avl-put " ?recalias" (xa-ref-lower-ratab (xa-avl-keys-stk (list ratab) nil) ratab rtab1 tnames nil)
+                      rtab1)))
            (top (xa-ref-rw-top forms rtab tnames nil)))
-      (xa-ref-rw-lams top rtab tnames nil))))
+      (xa-ref-rw-lams top rtabl tnr nil))))
 
 ;; Lowers every refined `lambda` nested in an alias predicate once, up front, so each expansion carries the checks
 ;; the lambda pass gives any other lambda. The guards a refined `lambda` binder synthesizes are never walked again,
@@ -1882,12 +2080,73 @@
     (xa-ref-lower-lvs (cdr lvs) tnames
       (cons (cons (car (car lvs)) (xa-ref-lam-eval (cdr (car lvs)) nil tnames nil nil nil)) acc))))
 
+;; The record alias table with the field spec predicates of every record lowered up front, as `xa-ref-lower-lams` lowers
+;; a refined alias's, a generic alias's under its own type parameters. The lambda pass synthesizes a `let`, `bind` or
+;; `lambda` binder's record check from this table and never walks that check again, so `(let (((z Even) p)) t)` or a
+;; refined `lambda` in a record alias's field spec waived `Even` on such a binder. The definition contracts read the
+;; table as written: the lambda pass walks them afterwards. A record alias's predicates name no record alias
+;; (`xa-ref-chk-rec-self`), so `rtab1`, the lowered refined aliases, is all they need.
+(def xa-ref-lower-ratab (ks ratab rtab1 tnames acc)
+  (if (null ks)
+    acc
+    (let ((e (xa-sb-get-val (car ks) ratab)))
+      (xa-ref-lower-ratab (cdr ks) ratab rtab1 tnames
+        (xa-avl-put (car ks)
+          (cond
+            ((xa-rec-type-p e) (xa-ref-lower-rec e rtab1 tnames nil))
+            ((and (xa-rec-palias-p e) (xa-rec-type-p (nth 2 e)))
+             (list (nth 0 e) (nth 1 e) (xa-ref-lower-rec (nth 2 e) rtab1 tnames (xa-str-list-to-avl (nth 1 e) nil))))
+            (t e))
+          acc)))))
+
+;; A record type with every refinement spec among its field types, at any record depth and under `(? ...)`, lowered
+;; by the lambda pass under the spec's own scope; every other type is kept as it is (`xa-rec-strip-ref` shape).
+(def xa-ref-lower-rec (typ rtab tnames tps)
+  (let ((uw (xa-ref-unwrap-opt typ 0)))
+    (xa-ref-rewrap-opt (xa-ref-lower-rec-core (car uw) rtab tnames tps) (cdr uw))))
+
+;; `xa-ref-lower-rec` of a type with its `(? ...)` wrappers already peeled.
+(def xa-ref-lower-rec-core (typ rtab tnames tps)
+  (cond
+    ((xa-rec-type-p typ) (cons (car typ) (xa-ref-lower-rec-items (cdr typ) rtab tnames tps nil)))
+    ((equal (xa-ref-spec-kind typ tnames tps) 2)
+     (cons (car typ) (cons (nth 1 typ) (xa-ref-lam-eval (cdr (cdr typ)) rtab tnames tps nil nil))))
+    (t typ)))
+
+;; Lowers the field types of a record form's items (`(:k T)`, `(:k :opt T)`), keeping `&open` and its row.
+(def xa-ref-lower-rec-items (items rtab tnames tps acc)
+  (cond
+    ((null (pairp items)) (xa-rev-prepend acc items))
+    ((xa-rec-sym-is-p (car items) "&open") (xa-rev-prepend acc items))
+    ((and (pairp (car items)) (xa-proper-list-p (car items)) (equal (xa-list-len (car items)) 2))
+     (xa-ref-lower-rec-items (cdr items) rtab tnames tps
+       (cons (list (car (car items)) (xa-ref-lower-rec (nth 1 (car items)) rtab tnames tps)) acc)))
+    ((and (pairp (car items)) (xa-proper-list-p (car items)) (equal (xa-list-len (car items)) 3))
+     (xa-ref-lower-rec-items (cdr items) rtab tnames tps
+       (cons (list (car (car items)) (nth 1 (car items)) (xa-ref-lower-rec (nth 2 (car items)) rtab tnames tps)) acc)))
+    (t (xa-ref-lower-rec-items (cdr items) rtab tnames tps (cons (car items) acc)))))
+
+;; Audits the field specs of every record alias declaration under the alias's own scope, as alien-eval walks its
+;; declarations (`xae-t12-sc-push-decl`): each refined `let`, `bind` or `lambda` nested in them takes the hygiene and
+;; type-parameter checks (`xa-ref-hy-walk`), so `(type (R a) (record (:k (i64 p (let (((b (i64 a (> a 0))) p)) t)))))`
+;; fails at its declaration, as the same spec in a generic definition does, and not only where `(R (list i64))` expands
+;; it. `tn` carries no record alias table, so a field naming another record alias is left to that alias's own audit.
+(def xa-ref-chk-rec-decls (forms rtab tn)
+  (cond
+    ((null forms) t)
+    ((xa-ref-rec-alias-form-p (car forms))
+     (let ((_w (xa-ref-hy-walk (xa-ref-hy-push-spec (nth 2 (car forms)) (cons nil (xa-ref-hdr-tpset (nth 1 (car forms)))) tn nil)
+                 rtab tn)))
+       (xa-ref-chk-rec-decls (cdr forms) rtab tn)))
+    (t (xa-ref-chk-rec-decls (cdr forms) rtab tn))))
+
 ;; Rejects an exported refined alias whose predicate reaches a name its module keeps private. The predicate is
 ;; expanded at every use site, and code outside the module may not name a non-exported symbol, so exporting `Even`
-;; over a `def-` helper `even-p` compiled yet left `geo/Even` unusable everywhere outside `geo`.
-(def xa-ref-chk-exported (forms names rtab)
+;; over a `def-` helper `even-p` compiled yet left `geo/Even` unusable everywhere outside `geo`. An exported record
+;; alias takes the same check over the field specs its uses expand (`xa-ref-chk-exported-recs`).
+(def xa-ref-chk-exported (forms names rtab tn)
   (let ((pm (nth 1 (xa-mod-find-privmeta forms nil nil nil nil))))
-    (if (null pm) t (xa-ref-chk-exported-loop names rtab pm))))
+    (if (null pm) t (and (xa-ref-chk-exported-loop names rtab pm) (xa-ref-chk-exported-recs forms rtab tn pm)))))
 
 ;; Worker of `xa-ref-chk-exported` over the unit's alias names; a top-level or private alias is exempt.
 (def xa-ref-chk-exported-loop (names rtab pm)
@@ -1898,14 +2157,53 @@
            (hit (if (or (< sl 0) (not (null (xa-mod-priv-hit nm pm))))
                   nil
                   (xa-ref-priv-hit (list (xa-sb-get-val (car names) rtab)) pm))))
-      (if (null hit)
-        (xa-ref-chk-exported-loop (cdr names) rtab pm)
-        (let* ((pn (car hit))
-               (psl (xa-mod-last-slash pn 0 -1))
-               (mem (if (< psl 0) pn (sub pn (+ psl 1) (len pn)))))
-          (error
-            (cat "Module error: exported refined type alias " (cat nm (cat " calls private symbol " (cat mem
-              (cat " of module " (cat (cdr hit) (cat "; export " (cat mem " or keep the alias private"))))))))))))))
+      (if (null hit) (xa-ref-chk-exported-loop (cdr names) rtab pm) (xa-ref-exported-err nm hit)))))
+
+;; Raises the diagnostic for exported alias `nm` reaching the private `(name . module)` symbol `hit`.
+(def xa-ref-exported-err (nm hit)
+  (let* ((pn (car hit))
+         (psl (xa-mod-last-slash pn 0 -1))
+         (mem (if (< psl 0) pn (sub pn (+ psl 1) (len pn)))))
+    (error
+      (cat "Module error: exported refined type alias " (cat nm (cat " calls private symbol " (cat mem
+        (cat " of module " (cat (cdr hit) (cat "; export " (cat mem " or keep the alias private")))))))))))
+
+;; Rejects an exported record alias whose field specs reach a name its module keeps private (`xa-ref-rec-reach`), as
+;; `xa-ref-chk-exported-loop` rejects a refined alias: every use outside the module expands them, so `(type Cfg (record
+;; (:port (i64 p (pos-p p)))))` over a `def-` helper `pos-p` failed "symbol pos-p is not exported" in every single-unit
+;; build while `--xao-cache` and alien-eval called the private helper from outside the module.
+(def xa-ref-chk-exported-recs (forms rtab tn pm)
+  (cond
+    ((null forms) t)
+    ((xa-ref-rec-alias-form-p (car forms))
+     (let* ((f (car forms))
+            (nm (xa-ref-type-form-name (nth 1 f)))
+            (hit (if (or (< (xa-mod-last-slash nm 0 -1) 0) (not (null (xa-mod-priv-hit nm pm))))
+                   nil
+                   (xa-ref-priv-hit (xa-ref-rec-reach (list (nth 2 f)) nil rtab tn (xa-ref-hdr-tpset (nth 1 f)) nil 0) pm))))
+       (if (null hit) (xa-ref-chk-exported-recs (cdr forms) rtab tn pm) (xa-ref-exported-err nm hit))))
+    (t (xa-ref-chk-exported-recs (cdr forms) rtab tn pm))))
+
+;; The code a record type's check expands, as a list of predicate trees: the predicates of each refinement spec among
+;; its field types plus the levels of its refined alias base, the levels of each refined alias field type, and those of
+;; every record alias a field names (`xa-rec-refine-target`), each record alias expanded once (at most 512 steps).
+(def xa-ref-rec-reach (todo seen rtab tn tps acc n)
+  (if (or (null todo) (> n 512))
+    acc
+    (let* ((u (car (xa-ref-unwrap-opt (car todo) 0)))
+           (rt (if (xa-rec-type-p u) nil (xa-rec-refine-target u (xa-sb-get-val " ?recalias" rtab))))
+           (key (xa-ref-low2 (if (pairp u) (car u) u))))
+      (cond
+        ((xa-rec-type-p u)
+         (xa-ref-rec-reach (xa-append-fast (xa-ref-rec-leaves (list u) nil) (cdr todo)) seen rtab tn tps acc (+ n 1)))
+        ((and (not (null rt)) (not (null (xa-sb-has-p key seen)))) (xa-ref-rec-reach (cdr todo) seen rtab tn tps acc (+ n 1)))
+        ((not (null rt))
+         (xa-ref-rec-reach (xa-append-fast (xa-ref-rec-leaves (list rt) nil) (cdr todo)) (xa-avl-put key t seen) rtab tn tps acc
+           (+ n 1)))
+        ((equal (xa-ref-spec-kind u tn tps) 2)
+         (xa-ref-rec-reach (cdr todo) seen rtab tn tps (cons (cdr (cdr u)) (cons (xa-sb-get-val key rtab) acc)) (+ n 1)))
+        ((and (symbolp u) (not (null u))) (xa-ref-rec-reach (cdr todo) seen rtab tn tps (cons (xa-sb-get-val key rtab) acc) (+ n 1)))
+        (t (xa-ref-rec-reach (cdr todo) seen rtab tn tps acc (+ n 1)))))))
 
 ;; First symbol of a tree that the module privacy map marks private, as its `(name . module)` hit, or nil.
 (def xa-ref-priv-hit (stk pm)

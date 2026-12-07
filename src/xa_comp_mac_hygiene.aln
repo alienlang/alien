@@ -1422,23 +1422,25 @@
 ;; Mirrors `xa-mod-rw-ret-sig`: decides whether a 2-element `(T P)` template return spec is a refinement
 ;; `(Type (pred result ...))` rather than a generic type application, handling unquote holes cleanly. A compound
 ;; non-hole `T` (an inline spec, `(? spec)`) heads no type application, so a predicate-shaped `P` (a call form, a hole
-;; or `result`, `xa-ref-ret-pred-form-p`) makes it a refinement; tested after the hole arm, an unquoted `P` left the
-;; module helper in `-> ((i64 p (pos-p p)) ,pred)` bare. Behind a hole `T`, a call-form `P` is a refinement unless it
-;; reads as a type argument (`xa-mtp-type-call-p`), as alien-eval reads it: `-> (,ty (pos-p x))` qualifies `m/pos-p`.
-;; A one-field `(record (:k T))` is no `(T pred)`: its field rewritten as a predicate, `(:a Foo)` lost the module type.
-;; A bare `result` there is the predicate unless a type of that name can stand for it (`xa-mod-ret-result-p`).
+;; or `result` unless a 0-arity type of that name hides it, `xa-ref-ret-pred-form-p`) makes it a refinement; tested
+;; after the hole arm, an unquoted `P` left the module helper in `-> ((i64 p (pos-p p)) ,pred)` bare. Behind a hole `T`,
+;; a call-form `P` is a refinement unless it reads as a type argument (`xa-mtp-type-call-p`), as alien-eval reads it:
+;; `-> (,ty (pos-p x))` qualifies `m/pos-p`, while `(Box Result)`, `(i64 result ...)` or a record field item stay types
+;; even though they mention `result`. A one-field `(record (:k T))` is no `(T pred)`: its field rewritten as a predicate,
+;; `(:a Foo)` lost the module type. A bare `result` there is the predicate unless a type of that name can stand for it
+;; (`xa-mod-ret-result-p`).
 (def xa-mtp-ret-refined-p (rawret env tpset)
   (let* ((t0 (car rawret))
          (p0 (nth 1 rawret))
          (res-is-tp (and (not (null tpset)) (not (null (xa-sb-has-p "result" tpset)))))
          (ment-res (and (null res-is-tp) (xa-mtp-mentions-result-p (list p0)))))
     (cond
-      ((and (pairp t0) (null (xa-mtp-hole-p t0))) (xa-ref-ret-pred-form-p p0 nil tpset))
+      ((and (pairp t0) (null (xa-mtp-hole-p t0))) (xa-ref-ret-pred-form-p p0 (xa-mod-result-tn env) tpset))
       ((xa-mod-ret-result-p t0 p0 env tpset) t)
       ((xa-mtp-hole-p p0) nil)
       ((null (pairp p0)) nil)
       ((xa-mtp-hole-p t0)
-       (or ment-res (xa-ret-pred-head-ctx-p p0 (list 'env env)) (null (xa-mtp-type-call-p p0 env tpset))))
+       (or (xa-ret-pred-head-ctx-p p0 (list 'env env)) (null (xa-mtp-type-call-p p0 env tpset))))
       ((symbolp t0)
        (let ((ts (string-downcase (str t0))))
          (cond
@@ -1453,14 +1455,16 @@
 
 ;; True when the call form `p0` behind a hole return head `(,ty p0)` reads as a type argument, so `(,ty p0)` is the
 ;; type application it spells: its head is no symbol (a hole included), an `(or ...)` the predicate test declined (a
-;; union of types), a builtin or `!` unique type name, a quoted singleton, a type parameter, or a type the module sees.
+;; union of types), a builtin or `!` unique type name, `record`, a keyword (a `(:k T)` field item of `,ty` = `record`),
+;; a quoted singleton, a type parameter, or a type the module sees.
 (def xa-mtp-type-call-p (p0 env tpset)
   (let ((h (car p0)))
     (or (null (symbolp h)) (null h)
       (xa-ret-pred-head-sym-p h)
       (xa-sym-bang-p h)
       (xa-prim-type-name-p (string-downcase (str h)))
-      (xa-str-in (string-downcase (str h)) "quote" "opt")
+      (xa-str-in (string-downcase (str h)) "quote" "opt" "record")
+      (not (null (xa-rec-kw-name h)))
       (not (null (xa-sb-has-p (string-downcase (str h)) tpset)))
       (not (null (xa-mod-type-arity h env))))))
 
@@ -1468,8 +1472,8 @@
 ;; rewritten type plus a predicate scoped over params and `result`, otherwise a rewritten compound type. The type
 ;; heading a refinement goes through `xa-mtp-rtype` with that scope as well: rewritten as a plain type, the module
 ;; helper in `-> ((i64 p (pos-p p)) (< result 10))` stayed bare and called a top-level `pos-p` at the use site. So
-;; does the type argument behind a hole head, `(,ty T)`, which `,ty` may make the `(? T)` or `(values T)` wrapper a
-;; spec is read through: `-> (,ty (i64 p (pos-p p)))` left `pos-p` bare for `,ty` = `?`.
+;; does every type after a hole head, `(,ty T ...)` (`xa-mtp-rtype`), which `,ty` may make the `(? T)`, `(values T ...)`
+;; or `(record ...)` wrapper a spec is read through: `-> (,ty (i64 p (pos-p p)))` left `pos-p` bare for `,ty` = `?`.
 (def xa-mtp-ret (rawret sc mlex env tpset)
   (let ((two (and (pairp rawret) (xa-proper-list-p rawret) (pairp (cdr rawret)) (null (cdr (cdr rawret)))))
         (rsc (xa-avl-put "result" t sc)))
@@ -1477,8 +1481,6 @@
       ((xa-mtp-hole-p rawret) (xa-mtp-hole rawret mlex env))
       ((and two (xa-mtp-ret-refined-p rawret env tpset))
        (list (xa-mtp-rtype (car rawret) tpset mlex env rsc) (xa-mtp-expr-tp (nth 1 rawret) rsc mlex env tpset)))
-      ((and two (xa-mtp-hole-p (car rawret)))
-       (list (xa-mtp-hole (car rawret) mlex env) (xa-mtp-rtype (nth 1 rawret) tpset mlex env rsc)))
       (t (xa-mtp-rtype rawret tpset mlex env rsc)))))
 
 ;; Rewrites leading `requires`/`ensures`/`decreases` clauses of a template `def` body (putting `result` in scope
