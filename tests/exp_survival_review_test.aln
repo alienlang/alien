@@ -1,10 +1,12 @@
-;;; Regression oracles for false MLE convergence and dropped rare log-rank contrasts.
+;;; Regression oracles for false MLE convergence, scale-aware MLE stopping, and dropped rare log-rank contrasts.
 (import result :as r)
+(import macros)
 (import exp.survival_core :as c)
 (import exp.survival_cox :as cx)
 (import exp.survival_aft :as a)
 (import exp.survival_km :as km)
 (import exp.stats_num :as n)
+(import exp.ml.math_pure :as m)
 
 ;; Designs separated between levels, partially separated with a nuisance slope, and censored.
 (def- cox-separated? ((ties sym) (lim c/SurvivalLimits)) -> bool
@@ -72,7 +74,213 @@
          (g1 (weighted-labels? 2000 1.0 1998.0177565655339349 0.0 lim)))
     (if (and g2 g1) "H2_PASS" (cat "H2_FAIL FH(0,2), FH(0,1): " (format-sexp (list g2 g1))))))
 
-;; Keeps the outcome of both reproductions visible even on the pre-fix revision.
+;; Labels a rejected fit with the case that produced it.
+(def- (named t0) ((v (r/Result t0 str)) (label str)) -> (r/Result t0 str)
+  (match v ((r/Ok x) (r/Ok x)) ((r/Err e) (r/Err (cat label ": " e)))))
+
+;; Checks an absolute tolerance, naming the violated property with both values.
+(def- close ((x f64) (y f64) (tol f64) (label str)) -> (r/Result bool str)
+  (if (f64< (n/abs (f64- x y)) tol) (r/Ok t) (r/Err (cat label ": actual " (str x) ", expected " (str y)))))
+
+;; Preserves exact IEEE-754 bits for cross-target transcript parity.
+(def- ieee-word ((x f64)) -> int (f64->bits x))
+
+;; Advances the same full-period Lehmer generator used by the survival oracles.
+(def- lcg ((s i64)) -> i64 (fxmod (fx+ (fx* 48271 s) 11) 2147483647))
+
+;; Maps a generator state into the open unit interval.
+(def- unif ((s i64)) -> f64 (f64/ (f64+ (f64 s) 0.5) 2147483647.0))
+
+;; Draws proportional-hazards rows: T ~ Exp(exp(0.7 x)), independent Exp(0.3) censoring, x uniform on [-1/2, 1/2].
+(def- ph-rows ((ts !f64-vec) (es !i64-vec) (xs !f64-vec) (i i64) (size i64) (s i64))
+  -> (pair f64-vec (pair i64-vec f64-vec))
+  (if (fx= i size) (cons ts (cons es xs))
+    (let* ((s1 (lcg s)) (s2 (lcg s1)) (s3 (lcg s2)) (x (f64- (unif s1) 0.5))
+           (event (f64/ (f64- 0.0 (m/log (unif s2))) (m/exp (f64* 0.7 x))))
+           (censor (f64/ (f64- 0.0 (m/log (unif s3))) 0.3)) (seen? (f64< event censor)))
+      (ph-rows (f64-vec-set ts i (if seen? event censor)) (i64-vec-set es i (if seen? 1 0)) (f64-vec-set xs i x)
+        (fx+ i 1) size s3))))
+
+;; Returns the original-scale Cox coefficients of one fit.
+(def- cox-beta ((ts f64-vec) (es i64-vec) (xs f64-vec) (ties sym) (label str)) -> (r/Result f64-vec str)
+  (let-result ((f (named (cx/surv-cox-fit ts es xs 1 ties 0.0 (c/surv-default-limits)) label))
+               (s (cx/surv-cox-summary f)))
+    (r/Ok (at s 0))))
+
+;; Ordinary 5,000-row Cox fits used to exhaust 80 iterations once the full Newton step's gain fell below the
+;; 4-ulp objective tie, which a 5,000-term risk-set sum exceeds; both fits must match fixed Newton sweeps.
+(def- cox-mid-n () -> (r/Result (list int) str)
+  (let* ((d (ph-rows (f64-vec-make 5000 0.0) (i64-vec-make 5000 0) (f64-vec-make 5000 0.0) 0 5000 14))
+         (ts (car d)) (es (car (cdr d))) (xs (cdr (cdr d))) (l (c/surv-default-limits)))
+    (let-result ((ef (cox-beta ts es xs 'efron "Cox Efron n=5000"))
+                 (br (cox-beta ts es xs 'breslow "Cox Breslow n=5000"))
+                 (nw (named (cx/surv-cox-newton ts es xs (f64-vec-make 1 0.0) 'efron 0.0 12 l) "fixed Newton"))
+                 (sc (named (cx/surv-cox-evaluate ts es xs ef 'efron 0.0 l) "evaluate"))
+                 (_0 (close (f64-vec-ref ef 0) (f64-vec-ref nw 0) 1.0e-12 "Cox fit vs fixed Newton"))
+                 (_1 (close (f64-vec-ref br 0) (f64-vec-ref ef 0) 1.0e-12 "untied Breslow equals Efron"))
+                 (_2 (close (f64/ (f64-vec-ref sc 1) (f64sqrt (f64-vec-ref sc 2))) 0.0 1.0e-9 "standardized Cox score")))
+      (r/Ok (list (ieee-word (f64-vec-ref ef 0)) (ieee-word (f64-vec-ref sc 0)))))))
+
+;; Spreads 40 log times around log(1000) by sigma times a fixed unit-scale permutation pattern.
+(def- tight-times ((v !f64-vec) (i i64) (size i64) (sig f64)) -> f64-vec
+  (if (fx= i size) v
+    (let ((w (f64/ (f64- (f64 (fxmod (fx* i 7919) size)) 19.5) 11.5)))
+      (tight-times (f64-vec-set v i (f64* 1000.0 (m/exp (f64* sig w)))) (fx+ i 1) size sig))))
+
+;; Censors every fifth subject.
+(def- every-fifth ((v !i64-vec) (i i64) (size i64)) -> i64-vec
+  (if (fx= i size) v (every-fifth (i64-vec-set v i (if (fx= (fxmod i 5) 0) 0 1)) (fx+ i 1) size)))
+
+;; One covariate with seven equally spaced levels.
+(def- levels ((v !f64-vec) (i i64) (size i64)) -> f64-vec
+  (if (fx= i size) v (levels (f64-vec-set v i (f64 (fx- (fxmod (fx* i 31) 7) 3))) (fx+ i 1) size)))
+
+;; Fits one family by name.
+(def- fit-aft ((kind sym) (ts f64-vec) (e i64-vec) (x f64-vec) (p i64) (l c/SurvivalLimits)) -> (r/Result a/AftFit str)
+  (cond ((eq kind 'weibull) (a/surv-aft-weibull ts e x p l)) ((eq kind 'lognormal) (a/surv-aft-lognormal ts e x p l))
+        (t (a/surv-aft-loglogistic ts e x p l))))
+
+;; Returns [coefficients, standard errors, log likelihood] for one fit.
+(def- aft-summary ((kind sym) (ts f64-vec) (e i64-vec) (x f64-vec) (p i64) (label str)) -> (r/Result (vec f64-vec) str)
+  (let-result ((f (named (fit-aft kind ts e x p (c/surv-default-limits)) label))) (a/surv-aft-summary f)))
+
+;; A spread of sigma = 1e-4 or 1e-7 in log time is the 1e-2 problem rescaled: log sigma moves by exactly ln(ratio)
+;; and slopes by the ratio. Fits used to stall at |score| ~ 1e-6 > 8e-11, or were rejected as collapsed.
+(def- tight-case ((kind sym) (p i64) (sig f64) (tol f64)) -> (r/Result (list int) str)
+  (let* ((e (every-fifth (i64-vec-make 40 0) 0 40)) (x (if (fx= p 0) (f64-vec-make 0 0.0) (levels (f64-vec-make 40 0.0) 0 40)))
+         (last (fx+ p 1)) (ratio (f64/ sig 0.01)) (label (cat (str kind) " p=" (str p) " sigma=" (str sig))))
+    (let-result ((rs (aft-summary kind (tight-times (f64-vec-make 40 0.0) 0 40 0.01) e x p (cat label " (1e-2 reference)")))
+                 (gs (aft-summary kind (tight-times (f64-vec-make 40 0.0) 0 40 sig) e x p label))
+                 (_0 (close (f64- (f64-vec-ref (at gs 0) last) (f64-vec-ref (at rs 0) last)) (m/log ratio) tol
+                       (cat label " log sigma scale invariance")))
+                 (_1 (if (fx= p 0) (r/Ok t)
+                       (close (f64/ (f64-vec-ref (at gs 0) 1) ratio) (f64-vec-ref (at rs 0) 1) tol (cat label " slope scale invariance")))))
+      (r/Ok (list (ieee-word (f64-vec-ref (at gs 0) 0)) (ieee-word (f64-vec-ref (at gs 0) last)))))))
+
+;; Folds the twelve tight cases into one transcript, keeping the first failure.
+(def- tight-fold ((cases (list (r/Result (list int) str))) (acc (list int))) -> (r/Result (list int) str)
+  (cond ((null cases) (r/Ok acc))
+        (t (match (car cases) ((r/Err e) (r/Err e)) ((r/Ok w) (tight-fold (cdr cases) (append acc w)))))))
+
+;; Checks every family with and without a covariate at two extreme log-time spreads.
+(def- tight-all () -> (r/Result (list int) str)
+  (tight-fold (list (tight-case 'weibull 0 1.0e-4 1.0e-9) (tight-case 'weibull 1 1.0e-4 1.0e-9)
+                    (tight-case 'lognormal 0 1.0e-4 1.0e-9) (tight-case 'lognormal 1 1.0e-4 1.0e-9)
+                    (tight-case 'loglogistic 0 1.0e-4 1.0e-9) (tight-case 'loglogistic 1 1.0e-4 1.0e-9)
+                    (tight-case 'weibull 0 1.0e-7 1.0e-6) (tight-case 'weibull 1 1.0e-7 1.0e-6)
+                    (tight-case 'lognormal 0 1.0e-7 1.0e-6) (tight-case 'lognormal 1 1.0e-7 1.0e-6)
+                    (tight-case 'loglogistic 0 1.0e-7 1.0e-6) (tight-case 'loglogistic 1 1.0e-7 1.0e-6))
+    nil))
+
+;; The realistic Weibull case (shape ~113, times near 1000) against a 50-digit Newton MLE on the same doubles.
+(def- weibull-oracle () -> (r/Result (list int) str)
+  (let ((e (every-fifth (i64-vec-make 40 0) 0 40)))
+    (let-result ((s (aft-summary 'weibull (tight-times (f64-vec-make 40 0.0) 0 40 0.01) e (f64-vec-make 0 0.0) 0 "Weibull sigma 1e-2"))
+                 (_0 (close (f64-vec-ref (at s 0) 0) 6.9148371390700349 1.0e-12 "Weibull intercept vs Decimal MLE"))
+                 (_1 (close (f64-vec-ref (at s 0) 1) -4.7309538464846197 1.0e-9 "Weibull log sigma vs Decimal MLE"))
+                 (_2 (close (f64-vec-ref (at s 2) 0) -125.79325650152559 1.0e-9 "Weibull log likelihood vs Decimal MLE")))
+      (r/Ok (list (ieee-word (f64-vec-ref (at s 0) 0)) (ieee-word (f64-vec-ref (at s 0) 1)) (ieee-word (f64-vec-ref (at s 2) 0)))))))
+
+;; Exact power-of-two rescaling of 20 censored times with sigma near 0.05 and one covariate.
+(def- shifted-times ((v !f64-vec) (i i64) (size i64) (scale f64)) -> f64-vec
+  (if (fx= i size) v
+    (let ((y (f64+ (f64* 0.05 (f64/ (f64- (f64 (fxmod (fx* i 13) size)) 9.5) 5.77)) (f64* 0.02 (f64 (fx- (fxmod (fx* i 31) 7) 3))))))
+      (shifted-times (f64-vec-set v i (f64* scale (m/exp y))) (fx+ i 1) size scale))))
+
+;; Fitting t * 2^-990 must equal fitting t with the intercept moved by -990 ln 2 and the likelihood by 990 ln 2 per
+;; event. Without centering, |log t| / sigma ~ 1e4 amplified rounding past the absolute score tolerance.
+(def- shift-case ((kind sym)) -> (r/Result (list int) str)
+  (let ((e (every-fifth (i64-vec-make 20 0) 0 20)) (x (levels (f64-vec-make 20 0.0) 0 20))
+        (shift (f64* -990.0 0.69314718055994530942)) (label (cat (str kind) " shift")))
+    (let-result ((s0 (aft-summary kind (shifted-times (f64-vec-make 20 0.0) 0 20 1.0) e x 1 (cat label " unit times")))
+                 (s1 (aft-summary kind (shifted-times (f64-vec-make 20 0.0) 0 20 (bits->f64 148618787703226368)) e x 1
+                       (cat label " 2^-990 times")))
+                 (_0 (close (f64- (f64-vec-ref (at s1 0) 0) (f64-vec-ref (at s0 0) 0)) shift 1.0e-9 (cat label " intercept")))
+                 (_1 (close (f64-vec-ref (at s1 0) 1) (f64-vec-ref (at s0 0) 1) 1.0e-10 (cat label " slope")))
+                 (_2 (close (f64-vec-ref (at s1 0) 2) (f64-vec-ref (at s0 0) 2) 1.0e-10 (cat label " log sigma")))
+                 (_3 (close (f64- (f64-vec-ref (at s1 2) 0) (f64-vec-ref (at s0 2) 0)) (f64* -16.0 shift) 1.0e-8
+                       (cat label " Jacobian of 16 events"))))
+      (r/Ok (list (ieee-word (f64-vec-ref (at s1 0) 0)) (ieee-word (f64-vec-ref (at s1 0) 2)))))))
+
+;; Places the events evenly over [e^-1, e] in a permuted order; the remaining rows stay censored at 1.
+(def- damp-times ((v !f64-vec) (i i64) (count i64)) -> f64-vec
+  (if (fx= i count) v
+    (damp-times (f64-vec-set v i (m/exp (f64+ -1.0 (f64* 2.0 (f64/ (f64 (fxmod (fx* i 389) 1000)) 999.0))))) (fx+ i 1) count)))
+
+;; Marks the first count rows as failures.
+(def- damp-events ((v !i64-vec) (i i64) (count i64)) -> i64-vec
+  (if (fx= i count) v (damp-events (i64-vec-set v i 1) (fx+ i 1) count)))
+
+;; 1,000 spread events and 110,000 censors tied at the log-time center: the start's information is indefinite
+;; (smallest eigenvalue about -6.5e4), and one absolute shift ladder (1e-6 to 1e5 on every lane) ended at the
+;; iteration limit; per-lane damping must still fit.
+(def- damped-case () -> (r/Result (list int) str)
+  (let* ((size 111000) (l (c/surv-default-limits)) (x (f64-vec-make 0 0.0))
+         (ts (damp-times (f64-vec-make size 1.0) 0 1000)) (e (damp-events (i64-vec-make size 0) 0 1000)))
+    (let-result ((s (aft-summary 'weibull ts e x 0 "Weibull 111,000 rows"))
+                 (v (named (a/surv-aft-evaluate 'weibull ts e x (at s 0) l) "evaluate"))
+                 (_0 (close (f64/ (f64-vec-ref v 1) (f64sqrt (f64-vec-ref v 3))) 0.0 1.0e-8 "standardized location score"))
+                 (_1 (close (f64/ (f64-vec-ref v 2) (f64sqrt (f64-vec-ref v 6))) 0.0 1.0e-8 "standardized log-scale score")))
+      (r/Ok (list (ieee-word (f64-vec-ref (at s 0) 0)) (ieee-word (f64-vec-ref (at s 0) 1)))))))
+
+;; One covariate that is a large offset plus a unit-scale spread, rounded once to the offset's grid.
+(def- offset-design ((v !f64-vec) (i i64) (size i64) (offset f64)) -> f64-vec
+  (if (fx= i size) v
+    (offset-design (f64-vec-set v i (f64+ offset (f64/ (f64 (fxmod (fx* i 37) size)) 29.0))) (fx+ i 1) size offset)))
+
+;; Subtracts the offset back out; every lane lies in [offset, 2 offset], so each difference is exact (Sterbenz).
+(def- unshift ((x f64-vec) (v !f64-vec) (i i64) (offset f64)) -> f64-vec
+  (if (fx= i (f64-vec-len x)) v (unshift x (f64-vec-set v i (f64- (f64-vec-ref x i) offset)) (fx+ i 1) offset)))
+
+;; Paired times with ties for the translation cases.
+(def- offset-times ((v !f64-vec) (i i64) (size i64)) -> f64-vec
+  (if (fx= i size) v (offset-times (f64-vec-set v i (f64 (fx+ 1 (fxmod (fx* i 7) 12)))) (fx+ i 1) size)))
+
+;; Compares two equal-length vectors lane by lane relative to the larger magnitude.
+(def- same-lanes ((x f64-vec) (y f64-vec) (i i64) (tol f64) (label str)) -> (r/Result bool str)
+  (cond ((not (fx= (f64-vec-len x) (f64-vec-len y))) (r/Err (cat label ": length mismatch")))
+        ((fx= i (f64-vec-len x)) (r/Ok t))
+        (t (let* ((a (f64-vec-ref x i)) (b (f64-vec-ref y i)) (m (n/max-f 1.0 (n/max-f (n/abs a) (n/abs b)))))
+             (if (f64< (n/abs (f64- a b)) (f64* tol m)) (same-lanes x y (fx+ i 1) tol label)
+               (r/Err (cat label " lane " (str i) ": " (str a) " vs " (str b))))))))
+
+;; A covariate near 1.7e9 (a Unix time in seconds) with a unit spread is the same Cox model as its exact shift by
+;; 1.7e9 (Sterbenz): evaluation, fixed Newton, and scaled Schoenfeld residuals must agree. The raw information
+;; E[x^2] - E[x]^2 used to come out as 4096 instead of about 1.37.
+(def- offset-case () -> (r/Result (list int) str)
+  (let* ((size 30) (l (c/surv-default-limits)) (ts (offset-times (f64-vec-make size 0.0) 0 size))
+         (e (every-fifth (i64-vec-make size 0) 0 size)) (raw (offset-design (f64-vec-make size 0.0) 0 size 1.7e9))
+         (moved (unshift raw (f64-vec-make size 0.0) 0 1.7e9)) (b (f64-vec-make 1 0.8)))
+    (let-result ((v0 (named (cx/surv-cox-evaluate ts e raw b 'efron 0.0 l) "evaluate offset"))
+                 (v1 (named (cx/surv-cox-evaluate ts e moved b 'efron 0.0 l) "evaluate shifted"))
+                 (n0 (named (cx/surv-cox-newton ts e raw (f64-vec-make 1 0.0) 'breslow 0.0 8 l) "Newton offset"))
+                 (n1 (named (cx/surv-cox-newton ts e moved (f64-vec-make 1 0.0) 'breslow 0.0 8 l) "Newton shifted"))
+                 (f0 (named (cx/surv-cox-fit ts e raw 1 'efron 0.0 l) "fit offset"))
+                 (f1 (named (cx/surv-cox-fit ts e moved 1 'efron 0.0 l) "fit shifted"))
+                 (s0 (named (cx/surv-cox-schoenfeld f0 ts e raw l) "Schoenfeld offset"))
+                 (s1 (named (cx/surv-cox-schoenfeld f1 ts e moved l) "Schoenfeld shifted"))
+                 (_0 (same-lanes v0 v1 0 1.0e-12 "translated Cox evaluation"))
+                 (_1 (same-lanes n0 n1 0 1.0e-12 "translated fixed Newton"))
+                 (_2 (same-lanes (car s0) (car s1) 0 1.0e-10 "translated scaled Schoenfeld residuals"))
+                 (_3 (same-lanes (cdr s0) (cdr s1) 0 1.0e-10 "translated PH tests")))
+      (r/Ok (list (ieee-word (f64-vec-ref v0 2)) (ieee-word (f64-vec-ref n0 0)) (ieee-word (f64-vec-ref (cdr s0) 0)))))))
+
+;; Folds the scale sections into H3_PASS with their exact transcript words, or the first failure of each section.
+(def- scale-report ((names (list str)) (outs (list (r/Result (list int) str))) (ok bool) (acc str)) -> str
+  (if (null names) (cat (if ok "H3_PASS" "H3_FAIL") acc)
+    (match (car outs)
+      ((r/Ok w) (scale-report (cdr names) (cdr outs) ok (cat acc " " (car names) "=" (format-sexp w))))
+      ((r/Err e) (scale-report (cdr names) (cdr outs) nil (cat acc " " (car names) "=FAIL(" e ")"))))))
+
+;; Runs each scale section independently, so every reproduction stays visible on the pre-fix revision.
+(def scale-regression () -> str
+  (scale-report (list "cox" "tight" "weibull" "shift-ll" "shift-wb" "shift-ln" "damped" "offset")
+                (list (cox-mid-n) (tight-all) (weibull-oracle) (shift-case 'loglogistic) (shift-case 'weibull)
+                      (shift-case 'lognormal) (damped-case) (offset-case))
+                t ""))
+
+;; Keeps the outcome of all three reproductions visible even on the pre-fix revision.
 (def main () -> str
-  (let* ((h1 (separation-regression)) (h2 (weighted-regression)))
-    (cat h1 " " h2 (if (and (equal h1 "H1_PASS") (equal h2 "H2_PASS")) " ALL_TESTS_PASSED" ""))))
+  (let* ((h1 (separation-regression)) (h2 (weighted-regression)) (h3 (scale-regression)))
+    (cat h1 " " h2 " " h3
+         (if (and (equal h1 "H1_PASS") (equal h2 "H2_PASS") (equal (sub h3 0 7) "H3_PASS")) " ALL_TESTS_PASSED" ""))))
