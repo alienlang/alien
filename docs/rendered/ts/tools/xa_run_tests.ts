@@ -2682,6 +2682,10 @@ function xrtToolShardFiles(repoRoot: unknown): unknown {
 // local
 function xrtFmtCheckBenchFiles(): unknown {
   return [
+    "bench/sat/run.aln",
+    "bench/sat/sat_alien.aln",
+    "bench/sat/dlx_alien.aln",
+    "bench/sat/maxsat_alien.aln",
     "bench/pcloud/alien_arm.aln",
     "bench/pcloud/run.aln",
     "bench/pgm/alien_arm.aln",
@@ -3341,7 +3345,6 @@ function xrtWave1ExpJobsA(repo: unknown, envS: unknown, wd: unknown): unknown {
     xrtCmdJob("exp-webauth-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["webauth"]), envS, wd, null),
     xrtCmdJob("exp-wasm-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["wasm"]), envS, wd, null),
     xrtCmdJob("exp-archive-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["archive"]), envS, wd, null),
-    xrtCmdJob("exp-sat-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["sat"]), envS, wd, null),
     xrtCmdJob("exp-sql-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["sql"]), envS, wd, null),
     xrtCmdJob("exp-toml-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["toml"]), envS, wd, null),
     xrtCmdJob("exp-graph-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["graph"]), envS, wd, null),
@@ -3385,6 +3388,7 @@ function xrtWave1ExpJobsB(repo: unknown, envS: unknown, wd: unknown): unknown {
   return [
     xrtCmdJob("exp-interp-rbf-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["interp_rbf"]), envS, wd, null),
     xrtCmdJob("exp-tsa-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["tsa"]), envS, wd, null),
+    xrtCmdJob("exp-sat-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["sat"]), envS, wd, null),
     xrtCmdJob("exp-ssm-kalman-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["ssm"]), envS, wd, null),
     xrtCmdJob("exp-ecc-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["ecc"]), envS, wd, null),
     xrtCmdJob("exp-geodesy-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["geodesy"]), envS, wd, null),
