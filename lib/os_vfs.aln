@@ -45,7 +45,7 @@
   ;; Segment-exact containment: `path` equals `scope` or lies below `scope + "/"` (`/` contains all).
   (def os-vfs-under-p ((path str) (scope str)) -> bool
     (or (equal scope "/") (equal path scope)
-        (and (fx> (len path) (len scope)) (s/starts-with path scope) (fx= (byte path (len scope)) 47))))
+        (and (fx> (len path) (len scope)) (fx= (byte path (len scope)) 47) (string-eq-at path 0 scope))))
 
   ;; Validate and copy the manifest via affine `!map` FBIP; ancestors are checked against the whole
   ;; input when `max-dir >= min-len`, so rejection and byte accounting are order-independent.
@@ -60,16 +60,16 @@
   ;; Build a VFS from initial `{path: text}` contents, immutable prefixes and quotas; nil when invalid.
   ;; Rejects negative quotas, file-count overflow, non-canonical prefixes, or ancestor/file conflicts.
   ;; The returned map keeps the canonical 7-key layout (`files`, `immutable`, quotas, `used`, `rev`).
-  (def os-vfs-new ((init (map str any)) (immut (list any)) (qfile i64) (qtotal i64) (maxf i64)) -> (? (map str any))
-    (if (or (fx< qfile 0) (fx< qtotal 0) (fx> (map-len init) maxf) (not (all-canon-p immut))) nil
+  (def os-vfs-new ((init any) (immut any) (qfile any) (qtotal any) (maxf any)) -> (? (map str any))
+    (if (not (and (mapp init) (quota-p qfile) (quota-p qtotal) (quota-p maxf) (fx<= (map-len init) maxf) (all-canon-p immut))) nil
       (bind (ok files used) (init-files init qfile qtotal)
         (if ok
           (mk-vfs files immut qfile qtotal maxf used 1)
           nil))))
 
-  ;; True when every list element is a canonical non-root path.
-  (def- all-canon-p ((xs (list any))) -> bool
-    (or (null xs) (and (os-vfs-canon-p (car xs)) (not (equal (car xs) "/")) (all-canon-p (cdr xs)))))
+  ;; Reject an improper list or any element that is not a canonical non-root path.
+  (def- all-canon-p ((xs any)) -> bool
+    (or (null xs) (and (pairp xs) (os-vfs-canon-p (car xs)) (not (equal (car xs) "/")) (all-canon-p (cdr xs)))))
 
   ;; True when `path` lies under one of the immutable prefixes.
   (def os-vfs-immutable-p ((v (map str any)) (path str)) -> bool
@@ -92,22 +92,22 @@
     (s/sort-strings (map-keys (get v "files"))))
 
   ;; Reject the list-only root and non-canonical paths before any table lookup.
-  (def- path-err ((path str)) -> str
-    (cond ((not (os-vfs-canon-p path)) (y/os-err "ERR_PATH" (cat "non-canonical path " (s/trunc path 64 "..."))))
+  (def- path-err ((path any)) -> str
+    (cond ((not (os-vfs-canon-p path)) (y/os-err "ERR_PATH" "non-canonical path"))
           ((equal path "/") (y/os-err "ERR_ARG" "root is list-only"))
           (t "")))
 
   ;; Read a file: `#(ok text-or-error)`. Existing files in `files` are already validated canonical paths.
-  (def os-vfs-read ((v (map str any)) (path str)) -> (vec any)
-    (let ((f (get (get v "files") path)))
+  (def os-vfs-read ((v (map str any)) (path any)) -> (vec any)
+    (let ((f (file-at (get v "files") path)))
       (if (not (null f))
         (vec t (get f "data"))
         (let ((e (path-err path)))
           (vec nil (if (not (equal e "")) e (y/os-err "ERR_ENOENT" path)))))))
 
   ;; Stat a file: `#(ok {rev, size}-or-error)`. Existing files in `files` are already validated paths.
-  (def os-vfs-stat ((v (map str any)) (path str)) -> (vec any)
-    (let ((f (get (get v "files") path)))
+  (def os-vfs-stat ((v (map str any)) (path any)) -> (vec any)
+    (let ((f (file-at (get v "files") path)))
       (if (not (null f))
         (vec t (map "rev" (get f "rev") "size" (len (get f "data"))))
         (let ((e (path-err path)))
@@ -127,8 +127,8 @@
     (vec nil (y/os-err code detail) v))
 
   ;; CAS write: `#(ok new-rev-or-error vfs')`; the caller has already verified the boot id and slot.
-  (def os-vfs-write ((v (map str any)) (path str) (data str) (rev i64) (create bool)) -> (vec any)
-    (let* ((files (get v "files")) (f (get files path)))
+  (def os-vfs-write ((v (map str any)) (path any) (data str) (rev i64) (create bool)) -> (vec any)
+    (let* ((files (get v "files")) (f (file-at files path)))
       (if (and (not create) (not (null f)))
         (write-existing v files path f data rev)
         (let ((e (path-err path)))
@@ -156,7 +156,7 @@
                          (vec t nrev (if (fx= n 0) v1 (put v1 "used" (fx+ used n)))))))))))))))
 
   ;; List one directory level: `#(ok sorted-names-or-error)`; files are not directories.
-  (def os-vfs-list ((v (map str any)) (dir str)) -> (vec any)
+  (def os-vfs-list ((v (map str any)) (dir any)) -> (vec any)
     (let ((files (get v "files")))
       (cond ((not (os-vfs-canon-p dir)) (vec nil (y/os-err "ERR_PATH" "non-canonical directory")))
             ((has files dir) (vec nil (y/os-err "ERR_ARG" (cat dir " is a file"))))
@@ -254,17 +254,24 @@
   ;; Unordered fold checking whether any key in `files` starts with `path + "/"`.
   (def- dir-fold ((files (map str any)) (path str) (plen i64)) -> bool
     (map-fold (lambda ((hit bool) (k any) (_v any)) -> bool
-                (or hit (and (stringp k) (fx> (len k) plen) (s/starts-with k path) (fx= (byte k plen) 47))))
+                (or hit (and (fx> (len k) plen) (fx= (byte k plen) 47) (string-eq-at k 0 path))))
               nil files))
 
-  ;; Collect unique child names directly below `prefix` (which ends with `/`) without sorting all keys.
+  ;; Deduplicate one level's children; map-keys already orders the resulting byte strings.
   (def- child-names ((files (map str any)) (prefix str)) -> (list str)
     (let ((plen (len prefix)))
-      (s/sort-strings
-        (map-keys
-          (map-fold (lambda ((acc (map str bool)) (p any) (_v any)) -> (map str bool)
-                      (if (and (stringp p) (fx> (len p) plen) (s/starts-with p prefix))
-                        (let* ((sl (string-find p "/" plen)) (e (if (fx< sl 0) (len p) sl)))
-                          (put acc (sub p plen e) t))
-                        acc))
-                    (map) files))))))
+      (map-keys
+        (map-fold (lambda ((acc (map str bool)) (p str) (_v any)) -> (map str bool)
+                    (if (string-eq-at p 0 prefix)
+                      (let* ((sl (string-find p "/" plen)) (name (sub p plen (if (fx< sl 0) (len p) sl))))
+                        (if (has acc name) acc (put acc name t)))
+                      acc))
+                  (map) files))))
+
+  ;; A manifest quota is a non-negative fixnum; reject malformed runtime values before arithmetic.
+  (def- quota-p ((x any)) -> bool
+    (and (fixnump x) (fx>= x 0)))
+
+  ;; Reject non-strings and oversize paths before hashing. Hits are canonical by construction.
+  (def- file-at ((files (map str any)) (path any)) -> any
+    (if (and (stringp path) (fx<= (len path) 1024)) (get files path) nil)))
