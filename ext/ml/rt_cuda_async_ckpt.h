@@ -1039,6 +1039,7 @@ static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *verb, char *
         for (int i = RT_MAX_DIST_GROUPS - 1; i >= 0; --i) {
             if (g_dist_groups[i].active) {
                 rt_dist_abort_group(&g_dist_groups[i]);
+                rt_nccl_comm_free_group(st, &g_dist_groups[i]);
                 rt_dist_close_group(&g_dist_groups[i]);
                 closed++;
             }
