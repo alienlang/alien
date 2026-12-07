@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#070b14">
+<title>AlienTouch - Live Direct Wasm32 AOT Demo</title>
+<link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+<div class="page">
+  <header class="hdr">
+    <div class="brand">
+      <div class="logo" aria-hidden="true">AT</div>
+      <div>
+        <h1>AlienTouch Live Wasm32 AOT</h1>
+        <p>Pure Alien UI compiled directly to WebAssembly 1.0 (zero clang, zero bytecode VM)</p>
+      </div>
+    </div>
+    <div class="hdr-right">
+      <span class="badge" id="status-badge"><span class="dot"></span><span id="status-text">Loading Wasm...</span></span>
+      <nav class="nav-links" aria-label="Related links">
+        <a href="../alienpic/">AlienPic PWA</a>
+        <a href="../playground/">Playground</a>
+        <a href="https://github.com/yariv/alien" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <section class="switcher" aria-label="App selector">
+    <div class="seg" role="tablist" aria-label="Compiled Wasm32 AOT Apps">
+      <button type="button" role="tab" class="on" data-app="studio" aria-selected="true">AlienTouch Studio</button>
+      <button type="button" role="tab" data-app="pulse_feed" aria-selected="false">10k Pulse Feed</button>
+      <button type="button" role="tab" data-app="counter" aria-selected="false">Counter</button>
+    </div>
+    <div class="size-pill" id="size-pill">Core + App Wasm: <strong>loading...</strong></div>
+  </section>
+
+  <main class="workspace">
+    <section class="stage" aria-label="Interactive touch device">
+      <div class="device" id="device-frame">
+        <div class="statusbar">
+          <span>9:41</span>
+          <div class="notch" aria-hidden="true"></div>
+          <span id="platform-label">AOT</span>
+        </div>
+        <div class="screen" id="screen-box">
+          <div id="app" aria-live="polite"></div>
+        </div>
+        <div class="homebar" aria-hidden="true"><span></span></div>
+      </div>
+      <div class="device-controls">
+        <span>Bezel:</span>
+        <button type="button" class="mini-btn on" data-bezel="ios">iPhone</button>
+        <button type="button" class="mini-btn" data-bezel="android">Android</button>
+        <button type="button" class="mini-btn" id="btn-reset-app">Restart Wasm</button>
+      </div>
+      <div class="device-controls hidden" id="feed-jump-bar">
+        <span>Scroll 10k rows:</span>
+        <button type="button" class="mini-btn" data-jump="0">#0</button>
+        <button type="button" class="mini-btn" data-jump="2500">#2,500</button>
+        <button type="button" class="mini-btn" data-jump="5000">#5,000</button>
+        <button type="button" class="mini-btn" data-jump="9990">#9,990</button>
+      </div>
+    </section>
+
+    <section class="inspector" aria-label="Live engine telemetry">
+      <div class="card">
+        <div class="card-head">
+          <h2>Live Direct-AOT Engine Telemetry</h2>
+          <span class="size-pill" id="frame-badge">frame #0 · epoch 0</span>
+        </div>
+        <div class="kpis">
+          <div class="kpi">
+            <span class="kpi-label">Last AOT Turn</span>
+            <span class="kpi-val accent" id="kpi-latency">--</span>
+          </div>
+          <div class="kpi">
+            <span class="kpi-label">AMBP Patch</span>
+            <span class="kpi-val" id="kpi-bytes">--</span>
+          </div>
+          <div class="kpi">
+            <span class="kpi-label">Diff Ops</span>
+            <span class="kpi-val" id="kpi-ops">--</span>
+          </div>
+          <div class="kpi">
+            <span class="kpi-label">Live Nodes</span>
+            <span class="kpi-val" id="kpi-nodes">--</span>
+          </div>
+        </div>
+        <div class="op-pills" id="op-pills"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>In-Browser Wasm32 AOT Stress Benchmark</h2>
+          <button type="button" class="primary-btn" id="btn-bench">Run 500 AOT Turns</button>
+        </div>
+        <div class="bench-out" id="bench-out">
+          Click "Run 500 AOT Turns" to execute 500 real differential Wasm32 AOT tap turns locally on your CPU.
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>AMBP Patch Stream &amp; Alien Source</h2>
+          <div class="sub-tabs" role="tablist">
+            <button type="button" class="on" data-pane="log">AMBP Patch Log</button>
+            <button type="button" data-pane="src">Source (.aln)</button>
+          </div>
+        </div>
+        <div class="log-list" id="pane-log"></div>
+        <pre class="code-box hidden" id="pane-src">Loading source...</pre>
+      </div>
+    </section>
+  </main>
+</div>
+<script type="module" src="./touch_demo.mjs"></script>
+</body>
+</html>

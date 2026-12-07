@@ -1,0 +1,425 @@
+;;; touch_studio.aln -- Interactive AlienTouch Direct-Wasm32-AOT Showcase
+;;; Compiled straight from pure Alien (.aln) to WebAssembly 1.0 (.wasm) by
+;;; lib/exp/touch/aot_wasm32.aln (zero clang, zero bytecode VM).
+;;; Pure Mobile Profile (--strict-types, zero !dyn, AM_PROFILE_UI_V1 = 2).
+
+;; Compact AMSD v1 root state:
+;;   m  = #(tab dark accent count filter sheet taps feed_cat jump_idx jump_epoch)
+;;        tab: 0=Studio, 1=10k Feed
+;;        dark: 1=Dark, 0=Light
+;;        accent: 0=Emerald, 1=Cyan, 2=Indigo, 3=Amber
+;;   dn = toggled checklist task ids (default tasks 0..3; 0 & 1 start done)
+;;   ex = user-added checklist labels (capped at 4)
+;;   lk = liked 10k feed row ids
+;;   dr = live text input draft
+(struct State (m (vec i64)) (dn (list i64)) (ex (list str)) (lk (list i64)) (dr str))
+
+(def init () -> State
+  (make-State (vec 0 1 0 4 0 0 0 -1 0 0) (cons 0 (cons 1 nil)) nil nil ""))
+
+;; ---------------------------------------------------------------------------
+;; Pure Helpers
+;; ---------------------------------------------------------------------------
+
+(def has-id ((xs (list i64)) (id i64)) -> i64
+  (cond ((nilp xs) 0) ((= (car xs) id) 1) (t (has-id (cdr xs) id))))
+
+(def tog-id ((xs (list i64)) (id i64) (n i64) (hit bool) (acc (list i64))) -> (list i64)
+  (cond ((or (nilp xs) (<= n 0)) (if hit acc (cons id acc)))
+        ((= (car xs) id) (tog-id (cdr xs) id n t acc))
+        (t (tog-id (cdr xs) id (- n 1) hit (cons (car xs) acc)))))
+
+(def list-len-s ((xs (list str)) (acc i64)) -> i64
+  (if (nilp xs) acc (list-len-s (cdr xs) (+ acc 1))))
+
+(def nth-s ((xs (list str)) (i i64)) -> str
+  (cond ((nilp xs) "") ((<= i 0) (car xs)) (t (nth-s (cdr xs) (- i 1)))))
+
+(def take-s ((xs (list str)) (n i64)) -> (list str)
+  (if (or (nilp xs) (<= n 0)) nil (cons (car xs) (take-s (cdr xs) (- n 1)))))
+
+;; Theme palette: #(bg card card2 border fg muted accent)
+(def accent-rgba ((a i64)) -> i64
+  (case a
+    (1 42256383)
+    (2 1330046463)
+    (3 -646510849)
+    (t 227838207)))
+
+(def pal ((dk i64) (ac i64)) -> (vec i64)
+  (if (= dk 1)
+    (vec 185671935 286795775 506018815 859919871 -117768961 -1801209601 (accent-rgba ac))
+    (vec -235537921 -1 -488050433 -875175425 253176575 1196780031 (accent-rgba ac))))
+
+(def accent-name ((a i64)) -> str
+  (vec-get (vec "Emerald" "Cyan" "Indigo" "Amber") (mob-clamp a 0 3)))
+
+(def task-label ((ex (list str)) (id i64)) -> str
+  (if (< id 4)
+    (vec-get (vec "Compile .aln straight to Wasm32 (zero clang)"
+                  "Run differential AMBP reconciliation at 120Hz"
+                  "Scroll 10,000 virtualized LazyList rows"
+                  "Try Dark/Light + native modal sheet below") id)
+    (nth-s ex (- id 4))))
+
+(def cat-name ((c i64)) -> str
+  (vec-get (vec "Wasm32 AOT" "ARM64 M5" "AMBP Diff" "Lean 4 Proofs") (% c 4)))
+
+(def feed-title ((idx i64)) -> str
+  (vec-get (vec "Zero-clang direct .wasm codegen"
+                "Inline ARM64 bump allocator & kvecs"
+                "Atomic differential patch commit"
+                "41 zero-sorry Lean 4 safety proofs"
+                "Bounded O(viewport) LazyList window"
+                "Deterministic Q4 flexbox layout"
+                "Dead-stripped 32 KiB AOT runtime"
+                "Cross-platform iOS + Android + Web") (% idx 8)))
+
+(def count-done ((dn (list i64)) (i i64) (n i64) (acc i64)) -> i64
+  (if (>= i n) acc (count-done dn (+ i 1) n (+ acc (has-id dn i)))))
+
+;; ---------------------------------------------------------------------------
+;; Pure State Reducer
+;; ---------------------------------------------------------------------------
+
+(def bump-taps ((m (vec i64))) -> (vec i64)
+  (vec-set m 6 (+ (vec-get m 6) 1)))
+
+(def update ((s State) (ev Event))
+  (let* ((k (ev-kind ev))
+         (hid (ev-handler-id ev))
+         (m (State-m s))
+         (dn (State-dn s))
+         (ex (State-ex s))
+         (lk (State-lk s))
+         (dr (State-dr s)))
+    (match ev
+      ((EvNavPop _ _ _ _ _ _ _ _)
+       (cons (make-State (vec-set (bump-taps m) 5 0) dn ex lk dr) nil))
+      ((EvTextChange _ _ _ _ _ _ _ txt)
+       (cons (make-State m dn ex lk txt) nil))
+      (_
+       (if (= k 2)
+         (cond
+           ;; Tabs: 1=Studio, 2=10k Feed
+           ((= hid 1) (cons (make-State (vec-set (bump-taps m) 0 0) dn ex lk dr) nil))
+           ((= hid 2) (cons (make-State (vec-set (bump-taps m) 0 1) dn ex lk dr) nil))
+           ;; Theme toggle
+           ((= hid 3)
+            (let ((nd (if (= (vec-get m 1) 1) 0 1)))
+              (cons (make-State (vec-set (bump-taps m) 1 nd) dn ex lk dr) nil)))
+           ;; Native sheet open/close
+           ((= hid 4) (cons (make-State (vec-set (bump-taps m) 5 1) dn ex lk dr) nil))
+           ((= hid 5) (cons (make-State (vec-set (bump-taps m) 5 0) dn ex lk dr) nil))
+           ;; Counter stepper: 10=-5, 11=-1, 12=+1, 13=+5, 14=Reset
+           ((= hid 10) (cons (make-State (vec-set (bump-taps m) 3 (mob-clamp (- (vec-get m 3) 5) 0 10)) dn ex lk dr) nil))
+           ((= hid 11) (cons (make-State (vec-set (bump-taps m) 3 (mob-clamp (- (vec-get m 3) 1) 0 10)) dn ex lk dr) nil))
+           ((= hid 12) (cons (make-State (vec-set (bump-taps m) 3 (mob-clamp (+ (vec-get m 3) 1) 0 10)) dn ex lk dr) nil))
+           ((= hid 13) (cons (make-State (vec-set (bump-taps m) 3 (mob-clamp (+ (vec-get m 3) 5) 0 10)) dn ex lk dr) nil))
+           ((= hid 14) (cons (make-State (vec-set (bump-taps m) 3 0) dn ex lk dr) nil))
+           ;; Accent palette: 20..23
+           ((and (>= hid 20) (<= hid 23))
+            (cons (make-State (vec-set (bump-taps m) 2 (- hid 20)) dn ex lk dr) nil))
+           ;; Checklist filter: 30=All, 31=Open, 32=Done
+           ((and (>= hid 30) (<= hid 32))
+            (cons (make-State (vec-set (bump-taps m) 4 (- hid 30)) dn ex lk dr) nil))
+           ;; Add custom checklist task
+           ((= hid 41)
+            (if (str-eq dr "")
+              (cons s nil)
+              (cons (make-State (bump-taps m) dn (cons dr (take-s ex 3)) lk "") nil)))
+           ;; Toggle checklist item: 50..57
+           ((and (>= hid 50) (<= hid 57))
+            (cons (make-State (bump-taps m) (tog-id dn (- hid 50) 32 nil nil) ex lk dr) nil))
+           ;; 10k Feed category filters: 60=All, 61..64=cat 0..3
+           ((and (>= hid 60) (<= hid 64))
+            (let* ((nc (if (= hid 60) -1 (- hid 61)))
+                   (m1 (vec-set (bump-taps m) 7 nc))
+                   (m2 (vec-set m1 8 0))
+                   (m3 (vec-set m2 9 (+ (vec-get m 9) 1))))
+              (cons (make-State m3 dn ex lk dr) nil)))
+           ;; 10k Feed quick jumps: 70=#0, 71=#2500, 72=#5000, 73=#9990
+           ((and (>= hid 70) (<= hid 73))
+            (let* ((j (case hid (71 2500) (72 5000) (73 9990) (t 0)))
+                   (m1 (vec-set (bump-taps m) 8 j))
+                   (m2 (vec-set m1 9 (+ (vec-get m 9) 1))))
+              (cons (make-State m2 dn ex lk dr) nil)))
+           ;; 10k Feed row like toggle: 100000 + row_id
+           ((>= hid 100000)
+            (let ((rid (- hid 100000)))
+              (cons (make-State (bump-taps m) dn ex (tog-id lk rid 64 nil nil) dr) nil)))
+           (t (cons s nil)))
+         (cons s nil))))))
+
+;; ---------------------------------------------------------------------------
+;; Declarative UI Primitives (Q4 pixels: 16 = 1px)
+;; ---------------------------------------------------------------------------
+
+(def st-col ((h i64) (p i64) (gap i64) (grow i64))
+  (make-style -1 h 0 536870911 0 536870911 p p p p gap grow 1 (if (> grow 0) 0 -1) 3 0 255))
+
+(def st-row ((h i64) (p i64) (gap i64) (just i64))
+  (make-style -1 h 0 536870911 0 536870911 p p p p gap 0 1 -1 1 just 255))
+
+(def txt ((k i64) (fg i64) (sz i64) (wt i64) (s str))
+  (v-node 4 k (vec (make-prop 2 fg) (make-prop 3 sz) (make-prop 4 wt) (make-prop 14 2) (make-prop 100 s))
+          nil nil (default-style) nil))
+
+(def pill-btn ((k i64) (bg i64) (fg i64) (lbl str) (hid i64) (grow i64))
+  (v-node 5 k (vec (make-prop 1 bg) (make-prop 2 fg) (make-prop 3 208) (make-prop 4 700)
+                   (make-prop 5 160) (make-prop 27 180) (make-prop 28 3) (make-prop 100 lbl))
+          (vec (make-bind 2 hid)) nil
+          (make-style -1 576 0 536870911 0 536870911 64 112 64 112 0 grow 1 (if (> grow 0) 0 -1) 1 1 255) nil))
+
+(def chip-btn ((k i64) (act bool) (pl (vec i64)) (lbl str) (hid i64))
+  (v-node 5 k (vec (make-prop 1 (if act (vec-get pl 6) (vec-get pl 2)))
+                   (make-prop 2 (if act -1 (vec-get pl 4)))
+                   (make-prop 3 192) (make-prop 4 700)
+                   (make-prop 5 176) (make-prop 27 180) (make-prop 28 3) (make-prop 100 lbl))
+          (vec (make-bind 2 hid)) nil
+          (make-style -1 496 0 536870911 0 536870911 48 96 48 96 0 0 1 -1 1 1 255) nil))
+
+(def meter-bar ((k i64) (on bool) (pl (vec i64)))
+  (v-node 3 k (vec (make-prop 1 (if on (vec-get pl 6) (vec-get pl 2)))
+                   (make-prop 5 64) (make-prop 27 200) (make-prop 28 3))
+          nil nil
+          (make-style -1 160 0 536870911 0 536870911 0 0 0 0 0 1 1 0 3 0 255) nil))
+
+(def task-row ((id i64) (lbl str) (is-done bool) (pl (vec i64)))
+  (v-node 5 (+ 200 id)
+    (vec (make-prop 1 (if is-done (vec-get pl 2) (vec-get pl 1)))
+         (make-prop 2 (if is-done (vec-get pl 5) (vec-get pl 4)))
+         (make-prop 3 208) (make-prop 4 (if is-done 500 600))
+         (make-prop 5 160) (make-prop 6 16) (make-prop 7 (vec-get pl 3))
+         (make-prop 27 180) (make-prop 28 3)
+         (make-prop 100 (str-cat (if is-done "✓  " "○  ") lbl)))
+    (vec (make-bind 2 (+ 50 id))) nil
+    (make-style -1 640 0 536870911 0 536870911 80 144 80 144 0 0 1 -1 1 0 255) nil))
+
+(def build-tasks ((ex (list str)) (dn (list i64)) (flt i64) (pl (vec i64))
+                  (i i64) (n i64) (acc (vec VNode))) -> (vec VNode)
+  (if (>= i n)
+    acc
+    (let* ((is-done (= (has-id dn i) 1))
+           (show (cond ((= flt 0) t) ((= flt 1) (not is-done)) (t is-done)))
+           (next (if show (vec-push acc (task-row i (task-label ex i) is-done pl)) acc)))
+      (build-tasks ex dn flt pl (+ i 1) n next))))
+
+;; ---------------------------------------------------------------------------
+;; Screens: Studio Controls, 10k Virtualized LazyList & Native Modal Sheet
+;; ---------------------------------------------------------------------------
+
+(def render-studio ((s State) (pl (vec i64)))
+  (let* ((m (State-m s))
+         (ac (vec-get m 2))
+         (cnt (vec-get m 3))
+         (flt (vec-get m 4))
+         (taps (vec-get m 6))
+         (dn (State-dn s))
+         (ex (State-ex s))
+         (ntasks (+ 4 (list-len-s ex 0)))
+         (ndone (count-done dn 0 ntasks 0))
+         (task-nodes (build-tasks ex dn flt pl 0 ntasks (vec))))
+    (v-node 8 20 nil nil
+      (vec
+        (v-node 1 21 nil nil
+          (vec
+            ;; Card 1: Interactive Direct-Wasm32-AOT Counter & Progress Meter
+            (v-node 1 30
+              (vec (make-prop 1 (vec-get pl 1)) (make-prop 5 256)
+                   (make-prop 6 16) (make-prop 7 (vec-get pl 3))
+                   (make-prop 27 200) (make-prop 28 3))
+              nil
+              (vec
+                (v-node 2 31 nil nil
+                  (vec (txt 1 (vec-get pl 5) 192 700 "DIRECT WASM32 AOT STATE")
+                       (v-node 11 2 nil nil nil (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 1 1 0 0 0 255) nil)
+                       (txt 3 (vec-get pl 6) 192 700 (str-cat (int->str taps) " taps")))
+                  (st-row 320 0 64 0) nil)
+                (v-node 2 32 nil nil
+                  (vec (txt 1 (vec-get pl 4) 448 800 (str-cat (int->str cnt) " / 10"))
+                       (v-node 11 2 nil nil nil (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 1 1 0 0 0 255) nil)
+                       (txt 3 (vec-get pl 5) 208 600 (str-cat (accent-name ac) " accent")))
+                  (st-row 544 0 64 0) nil)
+                ;; 10-segment differential progress bar
+                (v-node 2 33 nil nil
+                  (vec (meter-bar 1 (>= cnt 1) pl) (meter-bar 2 (>= cnt 2) pl)
+                       (meter-bar 3 (>= cnt 3) pl) (meter-bar 4 (>= cnt 4) pl)
+                       (meter-bar 5 (>= cnt 5) pl) (meter-bar 6 (>= cnt 6) pl)
+                       (meter-bar 7 (>= cnt 7) pl) (meter-bar 8 (>= cnt 8) pl)
+                       (meter-bar 9 (>= cnt 9) pl) (meter-bar 10 (>= cnt 10) pl))
+                  (st-row 192 0 64 0) nil)
+                ;; Stepper controls
+                (v-node 2 34 nil nil
+                  (vec (pill-btn 1 (vec-get pl 2) (vec-get pl 4) "-5" 10 1)
+                       (pill-btn 2 (vec-get pl 2) (vec-get pl 4) "-1" 11 1)
+                       (pill-btn 3 (vec-get pl 6) -1 "+1" 12 1)
+                       (pill-btn 4 (vec-get pl 6) -1 "+5" 13 1)
+                       (pill-btn 5 (vec-get pl 2) (vec-get pl 5) "Reset" 14 1))
+                  (st-row 608 0 96 0) nil))
+              (st-col -1 192 128 0) nil)
+            ;; Card 2: Live Accent Palette Switcher
+            (v-node 1 40
+              (vec (make-prop 1 (vec-get pl 1)) (make-prop 5 256)
+                   (make-prop 6 16) (make-prop 7 (vec-get pl 3)))
+              nil
+              (vec
+                (txt 1 (vec-get pl 5) 192 700 "LIVE STYLE PATCH ACCENT")
+                (v-node 2 41 nil nil
+                  (vec (chip-btn 1 (= ac 0) pl "Emerald" 20)
+                       (chip-btn 2 (= ac 1) pl "Cyan" 21)
+                       (chip-btn 3 (= ac 2) pl "Indigo" 22)
+                       (chip-btn 4 (= ac 3) pl "Amber" 23))
+                  (st-row 512 0 80 0) nil))
+              (st-col -1 176 112 0) nil)
+            ;; Card 3: Interactive Checklist + Live TextInput
+            (v-node 1 50
+              (vec (make-prop 1 (vec-get pl 1)) (make-prop 5 256)
+                   (make-prop 6 16) (make-prop 7 (vec-get pl 3)))
+              nil
+              (vec
+                (v-node 2 51 nil nil
+                  (vec (txt 1 (vec-get pl 4) 240 700 "Interactive Checklist")
+                       (v-node 11 2 nil nil nil (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 1 1 0 0 0 255) nil)
+                       (txt 3 (vec-get pl 6) 192 700
+                            (str-cat (int->str ndone) (str-cat "/" (str-cat (int->str ntasks) " done")))))
+                  (st-row 352 0 64 0) nil)
+                (v-node 2 52 nil nil
+                  (vec (chip-btn 1 (= flt 0) pl "All" 30)
+                       (chip-btn 2 (= flt 1) pl "Open" 31)
+                       (chip-btn 3 (= flt 2) pl "Done" 32))
+                  (st-row 512 0 80 0) nil)
+                ;; Text input + Add button
+                (v-node 2 53 nil nil
+                  (vec (v-node 6 1
+                         (vec (make-prop 1 (vec-get pl 2)) (make-prop 2 (vec-get pl 4))
+                              (make-prop 3 224) (make-prop 5 160) (make-prop 16 1)
+                              (make-prop 100 (State-dr s))
+                              (make-prop 101 "Type a task and tap Add..."))
+                         (vec (make-bind 4 40)) nil
+                         (make-style -1 576 0 536870911 0 536870911 64 112 64 112 0 1 1 0 1 0 255) nil)
+                       (pill-btn 2 (vec-get pl 6) -1 "+ Add" 41 0))
+                  (st-row 608 0 96 0) nil)
+                (v-node 1 54 nil nil task-nodes (st-col -1 0 96 0) nil))
+              (st-col -1 176 128 0) nil))
+          (st-col -1 176 160 0) nil))
+      (st-col -1 0 0 1) nil)))
+
+(def render-feed ((s State) (pl (vec i64)))
+  (let* ((m (State-m s))
+         (cat (vec-get m 7))
+         (ji (vec-get m 8))
+         (je (vec-get m 9)))
+    (v-node 1 60 (vec (make-prop 1 (vec-get pl 0))) nil
+      (vec
+        (v-node 1 61 (vec (make-prop 1 (vec-get pl 1)) (make-prop 6 16) (make-prop 7 (vec-get pl 3))) nil
+          (vec
+            (v-node 2 62 nil nil
+              (vec (chip-btn 1 (= cat -1) pl "All 10k" 60)
+                   (chip-btn 2 (= cat 0) pl "Wasm" 61)
+                   (chip-btn 3 (= cat 1) pl "ARM64" 62)
+                   (chip-btn 4 (= cat 2) pl "AMBP" 63)
+                   (chip-btn 5 (= cat 3) pl "Lean 4" 64))
+              (st-row 512 0 64 0) nil)
+            (v-node 2 63 nil nil
+              (vec (txt 1 (vec-get pl 5) 176 700 "Jump:")
+                   (chip-btn 2 nil pl "#0" 70)
+                   (chip-btn 3 nil pl "#2,500" 71)
+                   (chip-btn 4 nil pl "#5,000" 72)
+                   (chip-btn 5 nil pl "#9,990" 73))
+              (st-row 512 0 64 0) nil))
+          (st-col -1 128 80 0) nil)
+        (v-lazy-list 64 (st-col -1 0 0 1) 42 10000 1248 2 4 ji je 0))
+      (st-col -1 0 0 1) nil)))
+
+(def render-sheet ((s State) (pl (vec i64)))
+  (let* ((m (State-m s))
+         (cnt (vec-get m 3))
+         (taps (vec-get m 6)))
+    (v-node 1 90 (vec (make-prop 1 (vec-get pl 1)) (make-prop 5 288)) nil
+      (vec
+        (v-node 2 91 nil nil
+          (vec (txt 1 (vec-get pl 4) 288 800 "Native AMBP Modal Sheet")
+               (v-node 11 2 nil nil nil (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 1 1 0 0 0 255) nil)
+               (pill-btn 3 (vec-get pl 6) -1 "Done" 5 0))
+          (st-row 608 0 64 0) nil)
+        (txt 92 (vec-get pl 5) 208 500
+             "Presented by AlienTouch view-tree + make-present directly from pure Alien compiled to WebAssembly 1.0 (zero clang, zero bytecode VM).")
+        (v-node 1 93 (vec (make-prop 1 (vec-get pl 2)) (make-prop 5 192)) nil
+          (vec (txt 1 (vec-get pl 4) 224 700 (str-cat "Live counter: " (str-cat (int->str cnt) " / 10")))
+               (txt 2 (vec-get pl 4) 224 700 (str-cat "Interactive taps handled: " (int->str taps)))
+               (txt 3 (vec-get pl 6) 208 700 "Core + App compiled with zero C compiler at app build time"))
+          (st-col -1 176 96 0) nil)
+        (pill-btn 94 (vec-get pl 6) -1 "Close Sheet" 5 0))
+      (st-col -1 240 160 1) nil)))
+
+(def view ((s State))
+  (let* ((m (State-m s))
+         (tab (vec-get m 0))
+         (dk (vec-get m 1))
+         (ac (vec-get m 2))
+         (sh (vec-get m 5))
+         (pl (pal dk ac))
+         (root
+           (v-node 1 1
+             (vec (make-prop 1 (vec-get pl 0))
+                  (make-prop 104 (if (= dk 1) "chrome:surface_dark" "chrome:surface_light")))
+             nil
+             (vec
+               ;; Top Header Bar
+               (v-node 2 2
+                 (vec (make-prop 1 (vec-get pl 1)) (make-prop 6 16) (make-prop 7 (vec-get pl 3))
+                      (make-prop 104 "chrome:nav"))
+                 nil
+                 (vec
+                   (txt 1 (vec-get pl 4) 272 800 "AlienTouch")
+                   (v-node 11 2 nil nil nil (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 1 1 0 0 0 255) nil)
+                   (chip-btn 3 nil pl (if (= dk 1) "☀ Light" "☾ Dark") 3)
+                   (chip-btn 4 t pl "Sheet" 4))
+                 (st-row 832 144 96 0) nil)
+               ;; Active Body Screen
+               (if (= tab 0) (render-studio s pl) (render-feed s pl))
+               ;; Bottom Native Tab Bar
+               (v-node 2 9
+                 (vec (make-prop 1 (vec-get pl 1)) (make-prop 6 16) (make-prop 7 (vec-get pl 3))
+                      (make-prop 104 "chrome:tabbar"))
+                 nil
+                 (vec (pill-btn 1 (if (= tab 0) (vec-get pl 6) (vec-get pl 2))
+                                (if (= tab 0) -1 (vec-get pl 4)) "Studio Controls" 1 1)
+                      (pill-btn 2 (if (= tab 1) (vec-get pl 6) (vec-get pl 2))
+                                (if (= tab 1) -1 (vec-get pl 4)) "10k Virtual Feed" 2 1))
+                 (st-row 832 128 112 0) nil))
+             (st-col -1 0 0 0) nil)))
+    (if (= sh 1)
+      (view-tree root (make-present 1 2 "About AlienTouch" (render-sheet s pl)))
+      root)))
+
+;; Virtualized 10,000-row card renderer executed directly in Wasm32 AOT
+(def render-row ((s State) (list-id i64) (idx i64))
+  (let* ((m (State-m s))
+         (pl (pal (vec-get m 1) (vec-get m 2)))
+         (cat (vec-get m 7))
+         (rid (if (< cat 0) idx (+ (* idx 4) cat)))
+         (liked (= (has-id (State-lk s) rid) 1))
+         (likes (+ 12 (+ (% (* rid 17) 89) (if liked 1 0)))))
+    (v-node 1 rid (vec (make-prop 1 (vec-get pl 0))) nil
+      (vec
+        (v-node 2 1
+          (vec (make-prop 1 (vec-get pl 1)) (make-prop 5 208)
+               (make-prop 6 16) (make-prop 7 (vec-get pl 3)))
+          nil
+          (vec
+            (v-node 1 2 nil nil
+              (vec (txt 1 (vec-get pl 6) 176 700 (str-cat "#" (str-cat (int->str rid) (str-cat " · " (cat-name rid)))))
+                   (txt 2 (vec-get pl 4) 224 700 (feed-title rid)))
+              (st-col -1 0 48 1) nil)
+            (v-node 5 3
+              (vec (make-prop 1 (if liked -518174465 (vec-get pl 2)))
+                   (make-prop 2 (if liked -1 (vec-get pl 4)))
+                   (make-prop 3 192) (make-prop 4 700)
+                   (make-prop 5 160) (make-prop 27 180) (make-prop 28 3)
+                   (make-prop 100 (str-cat (if liked "♥ " "♡ ") (int->str likes))))
+              (vec (make-bind 2 (+ 100000 rid))) nil
+              (make-style -1 544 0 536870911 0 536870911 64 112 64 112 0 0 1 -1 1 1 255) nil))
+          (st-row 1088 144 96 0) nil))
+      (st-col 1248 80 0 0) nil)))
