@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 113 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 115 fns, 0 structs | 0 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -321,10 +321,50 @@ pub fn xav_ubnd_step_inst(ins: Vec<Val>, ubnds: XaiIntIntMap, um: i64) -> (XaiIn
     }
 }
 
+/// Register equal to `r` at the bound's compare through a same-block copy (`s` the block start): scanning back from
+/// `i`, the nearest `mov x, r` or `mov r, x` when neither register is written between it and the compare (`wm`, the
+/// registers written so far), else -1. The x86-64 peephole forwards a scrutinee spill into a `mov rax, r11` and then
+/// reads the compare from r11 while the jump-table load still indexes with rax.
+// local
+fn xav_ubnd_copy_partner(imap: XaiInstVec, s: i64, i: i64, r: i64, wm: i64) -> i64 {
+    if (i < s) {
+        -1
+    } else {
+        let ins = al_at(imap, i);
+        let w = xav_gpr_write_superset(ins);
+        let d = xav_i1(ins);
+        let src = xav_i2(ins);
+        if ((head(ins) == 1) &&
+            al_truthy(&(fixnump(d))) &&
+            al_truthy(&(fixnump(src))) &&
+            (!(d == src)) &&
+            ((d == r) || (src == r))) {
+            let x = (if (d == r) { src } else { d });
+            if ((wm & (xav_bitm(r) | xav_bitm(x))) == 0) {
+                x
+            } else {
+                -1
+            }
+        } else if (!((w & xav_bitm(r)) == 0)) {
+            -1
+        } else {
+            xav_ubnd_copy_partner(imap, s, al_wrap((i - 1)), r, (wm | w))
+        }
+    }
+}
+
 /// Detect an adjacent `cmp-ri r, K` (`op 10`, `0 <= K < 2^31`) immediately followed by an unsigned conditional
 /// jump (`op 5|6`, cc in ae/a/b/be/e) ending block `[s, e)` with distinct taken and fallthrough blocks.
-/// Returns `(values target-blk reg exclusive-ubnd)`, or `(values -1 -1 0)` when no unsigned bound is proved.
+/// Returns `(values target-blk reg exclusive-ubnd partner)`, the same bound also holding for `partner` (a copy of `reg`
+/// at the compare, xav-ubnd-copy-partner; -1 when none), or `(values -1 -1 0 -1)` when no unsigned bound is proved.
 pub fn xav_ubnd_branch_edge(imap: XaiInstVec, s: i64, e: i64, l2b: XaiStrIntMap, fall_blk: i64) -> Val {
+    let (tb, r, k) = xav_ubnd_branch_edge0(imap, s, e, l2b, fall_blk);
+    (tb, r, k, (if (tb < 0) { -1 } else { xav_ubnd_copy_partner(imap, s, al_wrap((e - 3)), r, 0) }))
+}
+
+/// xav-ubnd-branch-edge without the copy partner: `(values target-blk reg exclusive-ubnd)` or `(values -1 -1 0)`.
+// local
+fn xav_ubnd_branch_edge0(imap: XaiInstVec, s: i64, e: i64, l2b: XaiStrIntMap, fall_blk: i64) -> Val {
     let i0 = al_wrap((e - 1));
     if (i0 < al_wrap((s + 1))) {
         (-1, -1, 0)

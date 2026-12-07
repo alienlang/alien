@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 82 fns, 0 structs | 23 effectful]
+// [Alien pure view (go) | 85 fns, 0 structs | 23 effectful]
 // effects: spawn=1
 package alien
 
@@ -4993,6 +4993,26 @@ func xavAirSlowfxPath() string {
 	return "tests/regress/r16_air_gcroot_r1_slowpath.aln"
 }
 
+// Regression source shared with the runtime corpus: a wide fixnum mask (no imm32 encoding) used on both sides of a
+// call in one block must not be shared through a raw spill slot across the GC call (xa-air-opt-l-cse-imm64-fn), or
+// the fixnum its `l.and` builds is unprovable and its GC root count is rejected at -O2.
+func xavAirC64Path() string {
+	return "tests/regress/opus_r107_c64_cse_call.aln"
+}
+
+// Regression source shared with the runtime corpus: untyped higher-order functions whose -O2 closure dispatch goes
+// through an entry-block copy of the closure guarded only after the call block's label must prove the closure's arity
+// (xav-amir-lbl-pred-idx), or their recursive calls fail the call-clobber checks.
+func xavAirHofPath() string {
+	return "tests/regress/opus_r107_hof_label_arity.aln"
+}
+
+// Regression source shared with the runtime corpus: an -O2 jump table whose spilled index the peephole forwards into
+// `mov rax, r11` before comparing r11 must be bounded through that copy (xav-ubnd-copy-partner).
+func xavAirJtcopyPath() string {
+	return "tests/regress/opus_r107_jtbl_index_copy.aln"
+}
+
 // Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression.
 func xavAirSelfTestTargets() XaiStrPairList {
 	return []any{
@@ -5595,6 +5615,9 @@ func xavAirReg3Tags() XaiStrList {
 		"reg_arena_hnd",
 		"reg_tcclo",
 		"reg_slowfx",
+		"reg_c64",
+		"reg_hof",
+		"reg_jtcopy",
 	}
 }
 
@@ -6152,6 +6175,15 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 		[]any{alSym("air"), "air:reg_slowfx:air", xavAirSlowfxPath(), "reg_slowfx_air", nil},
 		[]any{alSym("air"), "air:reg_slowfx:m4b", xavAirSlowfxPath(), "reg_slowfx_m4b", true},
 		[]any{alSym("air-o2"), "air:reg_slowfx:o2", xavAirSlowfxPath(), "reg_slowfx_air_o2"},
+		[]any{alSym("air"), "air:reg_c64:air", xavAirC64Path(), "reg_c64_air", nil},
+		[]any{alSym("air"), "air:reg_c64:m4b", xavAirC64Path(), "reg_c64_m4b", true},
+		[]any{alSym("air-o2"), "air:reg_c64:o2", xavAirC64Path(), "reg_c64_air_o2"},
+		[]any{alSym("air"), "air:reg_hof:air", xavAirHofPath(), "reg_hof_air", nil},
+		[]any{alSym("air"), "air:reg_hof:m4b", xavAirHofPath(), "reg_hof_m4b", true},
+		[]any{alSym("air-o2"), "air:reg_hof:o2", xavAirHofPath(), "reg_hof_air_o2"},
+		[]any{alSym("air"), "air:reg_jtcopy:air", xavAirJtcopyPath(), "reg_jtcopy_air", nil},
+		[]any{alSym("air"), "air:reg_jtcopy:m4b", xavAirJtcopyPath(), "reg_jtcopy_m4b", true},
+		[]any{alSym("air-o2"), "air:reg_jtcopy:o2", xavAirJtcopyPath(), "reg_jtcopy_air_o2"},
 		[]any{alSym("air"), "air:funcall_mv:air", xavAirFuncallMvPath(), "funcall_mv_air", nil},
 		[]any{alSym("air"), "air:funcall_mv:m4b", xavAirFuncallMvPath(), "funcall_mv_m4b", true},
 		[]any{alSym("air-o2"), "air:funcall_mv:o2", xavAirFuncallMvPath(), "funcall_mv_air_o2"},

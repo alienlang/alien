@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 45 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 51 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -251,10 +251,86 @@ fn xav_pol_pos_cases() -> Vec<Val> {
     ]
 }
 
+/// Jump-table fixture (Opus R107): `pre` leaves the index in rax, then `cmp r11, 2; jae` bounds r11 and the table load
+/// indexes with rax. The x86-64 peephole leaves this shape after forwarding a spilled switch scrutinee into
+/// `mov rax, r11` (mat_hyper -O2): rax is bounded only while it is a same-block copy of r11.
+// local
+fn xav_pol_jtbl_copy_dump(p: String, pre: Vec<Val>) -> Vec<Val> {
+    let f = concat("xfn_", p);
+    let jt = concat("xjtbl_", p);
+    let ja = concat("xjta_", p);
+    let jd = concat("xjtd_", p);
+    xav_pol_jtbl_dump(f, 0, append(
+        vec![vec![0, f], vec![18, 5], vec![1, 5, 4], vec![20, 0]],
+        append(
+            pre,
+            vec![
+                vec![10, 11, 2],
+                vec![5, "ae", jd],
+                vec![15, 11, jt],
+                vec![44, 11, 11, 0],
+                vec![60, 11],
+                vec![0, ja],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, jd],
+                vec![4, 0, 15],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]
+        )
+    ), vec![vec![jt, ja, jd]])
+}
+
+/// Jump-table index copies (Opus R107): the bound of a compared register also covers its same-block copy.
+// local
+fn xav_pol_pos_jtbl_copy_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "v1-pos-jtbl-copy-of-compared",
+            true,
+            xav_pol_jtbl_copy_dump("v1cp1", vec![vec![1, 11, 0], vec![36, 11, 3], vec![1, 0, 11]])
+        ],
+        vec![
+            "v1-pos-jtbl-compared-is-copy",
+            true,
+            xav_pol_jtbl_copy_dump("v1cp2", vec![vec![36, 0, 3], vec![1, 11, 0]])
+        ]
+    ]
+}
+
 /// Negative Phase V1.1 jump-table bounds fixtures: `(name strict-only-p dump expected-substr)`.
 // local
 fn xav_pol_neg_jtbl_cases() -> Vec<Val> {
     vec![
+        vec![
+            "v1-neg-jtbl-copy-index-rewritten",
+            None,
+            xav_pol_jtbl_copy_dump("v1cn1", vec![vec![1, 11, 0], vec![36, 11, 3], vec![1, 0, 11], vec![36, 0, 1]]),
+            "not proven in [0, 2)"
+        ],
+        vec![
+            "v1-neg-jtbl-copy-source-rewritten",
+            None,
+            xav_pol_jtbl_copy_dump("v1cn2", vec![vec![1, 11, 0], vec![36, 11, 3], vec![1, 0, 11], vec![11, 11, 1]]),
+            "not proven in [0, 2)"
+        ],
+        vec![
+            "v1-neg-jtbl-copy-before-join",
+            None,
+            xav_pol_jtbl_copy_dump("v1cn3", vec![
+                vec![1, 11, 0],
+                vec![36, 11, 3],
+                vec![10, 0, 0],
+                vec![5, "ne", 7201],
+                vec![1, 0, 11],
+                vec![0, 7201]
+            ]),
+            "not proven in [0, 2)"
+        ],
         vec![
             "v1-neg-jtbl-test-ri",
             None,
@@ -3323,6 +3399,62 @@ fn xav_pol_clo_add_rsp_push(p: String) -> Vec<Val> {
     ], -32, vec![vec![11, 4, 8], vec![18, 6]])
 }
 
+/// Label-crossing closure fixture (Opus R107): `<p>f` copies its closure rdi to r8, runs `pre` (whose paths reach the
+/// numeric label `lbl`), then at `lbl` guards rdi (closure tag, exact arity 0) and dispatches through the copy r8. It
+/// passes exactly when every path into `lbl` is the scanned one, so r8 still holds the guarded closure (-O2 untyped
+/// higher-order calls copy the closure in the entry block, before the label of the call block).
+// local
+fn xav_pol_clo_cross(p: String, pre: Vec<Val>, lbl: i64) -> Vec<Val> {
+    xav_pol_clo_fixture(p, 0, append(
+        vec![vec![18, 5], vec![1, 5, 4], vec![20, 0], vec![1, 8, 7]],
+        append(
+            pre,
+            vec![
+                vec![0, lbl],
+                vec![14, 10, 7, -4],
+                vec![13, 10, 7],
+                vec![5, "ne", "rt_type_err"],
+                vec![2, 10, 7, 12],
+                vec![10, 10, 0],
+                vec![5, "ne", "rt_type_err"],
+                vec![1, 10, 8],
+                vec![2, 0, 8, 4],
+                vec![59, 0],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]
+        )
+    ))
+}
+
+/// Tag check of r8 as a closure (tag 4), so the forward closure CFI accepts a later dispatch through it.
+// local
+fn xav_pol_clo_tag_r8() -> Vec<Val> {
+    vec![vec![14, 11, 8, -4], vec![13, 11, 7], vec![5, "ne", "rt_type_err"]]
+}
+
+/// r8 := another closure (a word loaded through rdi), tag-checked.
+// local
+fn xav_pol_clo_other_r8() -> Vec<Val> {
+    cons(vec![2, 8, 7, 7], xav_pol_clo_tag_r8())
+}
+
+/// xav-pol-clo-cross with the jump-table metadata `jtbls` on `<p>f`.
+// local
+fn xav_pol_clo_cross_jt(p: String, pre: Vec<Val>, lbl: i64, jtbls: Vec<Val>) -> Vec<Val> {
+    let d = xav_pol_clo_cross(p, pre, lbl);
+    let fs = nth(4, d);
+    vec![
+        nth(0, d),
+        nth(1, d),
+        nth(2, d),
+        nth(3, d),
+        vec![nth(0, fs), nth(1, fs), append(nth(2, fs), vec![jtbls])]
+    ]
+}
+
 /// Positive closure-arity regressions (Opus-2 R82): compiled dispatches whose arity guard tests a copy of the closure
 /// register, or a reload of the frame slot the dispatch reloads, take only their proven arguments.
 // local
@@ -3402,7 +3534,13 @@ fn xav_pol_pos_clo_cases() -> Vec<Val> {
                 vec![19, 5],
                 vec![21]
             ])
-        ]
+        ],
+        vec![
+            "clo-pos-label-single-jcc-pred",
+            true,
+            xav_pol_clo_cross("xfn_clop4", vec![vec![10, 7, 7], vec![5, "ne", 7101], vec![4, 0, 7], vec![1, 4, 5], vec![19, 5], vec![21]], 7101)
+        ],
+        vec!["clo-pos-label-fallthrough-only", true, xav_pol_clo_cross("xfn_clop5", None, 7102)]
     ]
 }
 
@@ -3524,6 +3662,98 @@ fn xav_pol_neg_clo_cases() -> Vec<Val> {
             true,
             xav_pol_clo_slot_clob("xfn_clon9", 0, vec![vec![18, 5], vec![1, 5, 4], vec![20, 0], vec![18, 7]], -16, vec![vec![11, 5, 0]]),
             "call-clobbered register passed in rcx to xfn_clon9f"
+        ],
+        vec![
+            "clo-neg-label-second-branch",
+            None,
+            xav_pol_clo_cross("xfn_clon10", append(
+                vec![vec![10, 7, 7], vec![5, "ne", 7110]],
+                append(
+                    xav_pol_clo_other_r8(),
+                    cons(vec![7, 7103], cons(vec![0, 7110], append(xav_pol_clo_tag_r8(), vec![vec![7, 7103]])))
+                )
+            ), 7103),
+            "call-clobbered register passed in rcx to xfn_clon10f"
+        ],
+        vec![
+            "clo-neg-label-branch-and-fallthrough",
+            None,
+            xav_pol_clo_cross("xfn_clon11", append(
+                xav_pol_clo_tag_r8(),
+                append(vec![vec![10, 7, 7], vec![5, "ne", 7104]], xav_pol_clo_other_r8())
+            ), 7104),
+            "call-clobbered register passed in rcx to xfn_clon11f"
+        ],
+        vec![
+            "clo-neg-label-jtbl-arm",
+            None,
+            xav_pol_clo_cross_jt("xfn_clon13", append(
+                xav_pol_clo_tag_r8(),
+                append(
+                    vec![vec![10, 7, 7], vec![5, "ne", 7106]],
+                    append(
+                        xav_pol_clo_other_r8(),
+                        vec![vec![4, 0, 1], vec![15, 11, "xjtbl_clon13"], vec![44, 11, 11, 0], vec![60, 11]]
+                    )
+                )
+            ), 7106, vec![vec!["xjtbl_clon13", ".L#7106", ".L#7106"]]),
+            "call-clobbered register passed in rcx to xfn_clon13f"
+        ],
+        vec![
+            "clo-neg-label-key-alias-branch",
+            None,
+            xav_pol_clo_cross("xfn_clon15", append(
+                xav_pol_clo_tag_r8(),
+                append(
+                    vec![vec![10, 7, 7], vec![5, "ne", 7108]],
+                    append(xav_pol_clo_other_r8(), vec![vec![7, ".L#7108"]])
+                )
+            ), 7108),
+            "call-clobbered register passed in rcx to xfn_clon15f"
+        ],
+        vec![
+            "clo-neg-label-lea-rip",
+            None,
+            xav_pol_clo_cross("xfn_clon14", append(
+                xav_pol_clo_tag_r8(),
+                append(
+                    vec![vec![10, 7, 7], vec![5, "ne", 7107]],
+                    append(
+                        xav_pol_clo_other_r8(),
+                        vec![vec![15, 11, 7107], vec![4, 0, 7], vec![1, 4, 5], vec![19, 5], vec![21]]
+                    )
+                )
+            ), 7107),
+            "call-clobbered register passed in rcx to xfn_clon14f"
+        ],
+        vec![
+            "clo-neg-label-guard-taken-edge",
+            None,
+            xav_pol_clo_fixture("xfn_clon12", 0, vec![
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![1, 8, 7],
+                vec![14, 10, 7, -4],
+                vec![13, 10, 7],
+                vec![5, "ne", "rt_type_err"],
+                vec![2, 10, 7, 12],
+                vec![10, 10, 0],
+                vec![5, "ne", 7105],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, 7105],
+                vec![1, 10, 8],
+                vec![2, 0, 8, 4],
+                vec![59, 0],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "call-clobbered register passed in rcx to xfn_clon12f"
         ]
     ]
 }
@@ -4715,7 +4945,10 @@ pub fn xav_run_v1_policy_tests(rt_a: Vec<Val>) -> Val {
             xav_pol_pos_v2_cases(),
             append(
                 xav_pol_pos_v3_cases(),
-                append(xav_pol_pos_arity_cases(), append(xav_pol_pos_clo_cases(), xav_pol_pos_s1_cases()))
+                append(
+                    xav_pol_pos_arity_cases(),
+                    append(xav_pol_pos_clo_cases(), append(xav_pol_pos_s1_cases(), xav_pol_pos_jtbl_copy_cases()))
+                )
             )
         )
     ));

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 113 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 115 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_rt_strict_unpriv_p/1, xav_make_rt_tables_opts/1, xav_amir_build_jspan_map/2, xav_ubnd_del_reg/3, xav_ubnd_del_mask/3, xav_ubnd_tighten/4, xav_ubnd_eq_p/4, xav_ubnd_merge/4, xav_ubnd_step_inst/3, xav_ubnd_branch_edge/5, xav_ubnd_mark_edges/5, xav_amir_jtbl_load_site/5, xav_amir_jtbl_bounds_err/6, xav_amir_rt_callable_p/1, xav_amir_rt_strict_unpriv_p/1, xav_amir_clo_strict_unpriv_p/1, xav_amir_strict_cross_unit_lbl_p/2, xav_amir_rt_variadic_p/1, xav_amir_check_mask_regs/10, xav_amir_call_prov_err/6, xav_amir_ret_prov_err/3, xav_amir_mv_need_mask/1, xav_amir_clob_spill_p/5, xav_amir_clob_dead_step/11, xav_amir_clob_slot_err/9, xav_amir_clob_dead_err/7, xav_amir_tg_clob_err/5, xav_cfi_has_p/3, xav_cfa_put/5, xav_cfb_put/6, xav_cfm_get/2, xav_cfm_put/3, xav_cfm_merge/2, xav_cfm_eq_p/2, xav_amir_st_cfie/5, xav_amir_st_cfi/4, xav_cfe_en_p/1, xav_amir_st_cfi_of/2, xav_amir_cfi_join/2, xav_amir_cfi_elig_p/2, xav_amir_cfi_mem_key/3, xav_amir_cfi_load_bits/3, xav_amir_cfi_store_map/3, xav_amir_cfi_regs/9, xav_amir_cfi_call/2, xav_amir_cfi_words/8, xav_amir_cfi_env_step/4, xav_amir_cfi_rt_kind/1, xav_amir_cfi_sink_err/3, xav_amir_clo_guard_info/6, xav_amir_mark_clo_edges/3, xav_amir_cfi_env_err/6, xav_amir_arity_need/1, xav_amir_fuel_tick_err/3, xav_amir_entry_edges_err/1]).
 
@@ -203,11 +203,56 @@ xav_ubnd_step_inst(Ins, Ubnds, Um) ->
         end
     end.
 
+%% Register equal to `r` at the bound's compare through a same-block copy (`s` the block start): scanning back from
+%% `i`, the nearest `mov x, r` or `mov r, x` when neither register is written between it and the compare (`wm`, the
+%% registers written so far), else -1. The x86-64 peephole forwards a scrutinee spill into a `mov rax, r11` and then
+%% reads the compare from r11 while the jump-table load still indexes with rax.
+% local
+% -spec xav_ubnd_copy_partner(xai_inst_vec(), integer(), integer(), integer(), integer()) -> integer().
+xav_ubnd_copy_partner(Imap, S, I, R, Wm) ->
+    case (I < S) of
+        true -> -1;
+        false ->
+            Ins = al_at(Imap, I),
+            W = xav_gpr_write_superset(Ins),
+            D = xav_i1(Ins),
+            Src = xav_i2(Ins),
+            case ((al_car(Ins) =:= 1) andalso
+                al_truthy(fixnump(D)) andalso
+                al_truthy(fixnump(Src)) andalso
+                (not (D =:= Src)) andalso
+                ((D =:= R) orelse (Src =:= R))) of
+                true -> X = case (D =:= R) of
+                    true -> Src;
+                    false -> D
+                end,
+                case ((Wm band (xav_bitm(R) bor xav_bitm(X))) =:= 0) of
+                    true -> X;
+                    false -> -1
+                end;
+                false -> case (not ((W band xav_bitm(R)) =:= 0)) of
+                    true -> -1;
+                    false -> xav_ubnd_copy_partner(Imap, S, al_wrap((I - 1)), R, (Wm bor W))
+                end
+            end
+    end.
+
 %% Detect an adjacent `cmp-ri r, K` (`op 10`, `0 <= K < 2^31`) immediately followed by an unsigned conditional
 %% jump (`op 5|6`, cc in ae/a/b/be/e) ending block `[s, e)` with distinct taken and fallthrough blocks.
-%% Returns `(values target-blk reg exclusive-ubnd)`, or `(values -1 -1 0)` when no unsigned bound is proved.
+%% Returns `(values target-blk reg exclusive-ubnd partner)`, the same bound also holding for `partner` (a copy of `reg`
+%% at the compare, xav-ubnd-copy-partner; -1 when none), or `(values -1 -1 0 -1)` when no unsigned bound is proved.
 % -spec xav_ubnd_branch_edge(xai_inst_vec(), integer(), integer(), xai_str_int_map(), integer()) -> any().
 xav_ubnd_branch_edge(Imap, S, E, L2b, FallBlk) ->
+    {values, Tb, R, K} = xav_ubnd_branch_edge0(Imap, S, E, L2b, FallBlk),
+    {values, Tb, R, K, case (Tb < 0) of
+    true -> -1;
+    false -> xav_ubnd_copy_partner(Imap, S, al_wrap((E - 3)), R, 0)
+end}.
+
+%% xav-ubnd-branch-edge without the copy partner: `(values target-blk reg exclusive-ubnd)` or `(values -1 -1 0)`.
+% local
+% -spec xav_ubnd_branch_edge0(xai_inst_vec(), integer(), integer(), xai_str_int_map(), integer()) -> any().
+xav_ubnd_branch_edge0(Imap, S, E, L2b, FallBlk) ->
     I0 = al_wrap((E - 1)),
     case (I0 < al_wrap((S + 1))) of
         true -> {values, -1, -1, 0};

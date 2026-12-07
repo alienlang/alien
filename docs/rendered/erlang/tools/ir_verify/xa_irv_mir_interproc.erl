@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 143 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 148 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_amir_top_entry_lbl_p/1, xav_env_ext_entry_p/1, xav_env_ext_call_p/1, xav_a64_fn_lbl_ok_p/2, xav_env_ungrounded/2, xav_sclo_lbl_p/1, xav_sclo_code_lbls/1, xav_sclo_err/5, xav_sclo_roots/7, xav_amir_compute_interproc/3, xav_env_unbounded/0, xav_a64_env_extents/3, xav_a64_arg_masks/1, xav_a64_alloc_roots/5, xav_amir_fn_same_unit_p/1, xav_a64_env_cfgs/2, xav_a64_env_roots/3, xav_a64_env_fix_rounds/4, xav_amir_compute_ipra/3]).
 
@@ -66,9 +66,10 @@ xav_amir_tg_target(Imap, I, Rem) ->
 %% straight-line code, `treg` must be last written by the code-pointer load `(2 treg clo 4)`, and `clo` (followed back
 %% through plain `mov` copies, never otherwise rewritten) must have passed the exact arity guard
 %% `(2 r clo 12) (10 r K) (5|6 "ne" ...)` whose fallthrough reaches the dispatch, proving `K` (0..6) arguments. The
-%% guard may also test a register copied to or from `clo` before it (xav-amir-clo-chk-scan), or a reload of the frame
-%% slot `clo` was reloaded from (xav-amir-clo-slot-scan).
-%% Anything else (no guard, no branch, another register, a call or label on the way) fails closed to all six (966).
+%% guard may also test a register copied to or from `clo` before it (xav-amir-clo-chk-scan), across a label the scanned
+%% path alone enters (xav-amir-lbl-pred-idx), or a reload of the frame slot `clo` was reloaded from
+%% (xav-amir-clo-slot-scan). Anything else (no guard, no branch, another register, a call, or a label another path may
+%% enter on the way) fails closed to all six (966).
 % local
 % -spec xav_amir_clo_arity_mask(xai_inst_vec(), integer(), integer()) -> integer().
 xav_amir_clo_arity_mask(Imap, I, Treg) ->
@@ -92,7 +93,7 @@ xav_amir_clo_tgt_scan(Imap, I, Rem, Treg) ->
                         (xav_i3(Ins) =:= 4) andalso
                         al_truthy(fixnump(xav_i2(Ins))) andalso
                         (not (xav_i2(Ins) =:= Treg))) of
-                        true -> xav_amir_clo_chk_scan(Imap, al_wrap((I - 1)), al_wrap((Rem - 1)), xav_i2(Ins), -1, 0);
+                        true -> xav_amir_clo_chk_scan(Imap, al_wrap((I - 1)), al_wrap((Rem - 1)), 2, xav_i2(Ins), -1, 0);
                         false -> 966
                     end
                 end
@@ -125,14 +126,127 @@ xav_amir_clo_guard_at(Imap, I) ->
         false -> nil
     end.
 
+%% True when `ins` never continues at the next instruction: a jmp, ret, jmp-r or call of a non-returning trap (the
+%% transfers xav-block-succs gives no fallthrough edge).
+% local
+% -spec xav_amir_no_fall_p(list()) -> boolean().
+xav_amir_no_fall_p(Ins) ->
+    Op = al_car(Ins),
+    case (Op =:= 7) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (Op =:= 8) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case (Op =:= 21) of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            case (Op =:= 60) of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    case (Op =:= 9) of true -> xav_trap_label_p(xav_i1(Ins)); false -> nil end
+                            end
+                    end
+            end
+    end.
+
+%% Number of operands in `xs` that may name the numeric label `lbl`: a number equal to it, its key string `key` (which
+%% xav-lbl-key resolves to the same label), or a nested list.
+% local
+% -spec xav_amir_lbl_opnd_refs(list(), integer(), string(), integer()) -> integer().
+xav_amir_lbl_opnd_refs(Xs, Lbl, Key, Acc) ->
+    case (not (is_list(Xs) andalso Xs =/= [])) of
+        true -> Acc;
+        false -> case (al_pairp(al_car(Xs)) orelse
+            (is_number(al_car(Xs)) andalso (al_car(Xs) == Lbl)) orelse
+            (al_car(Xs) =:= Key)) of
+            true -> xav_amir_lbl_opnd_refs(al_cdr(Xs), Lbl, Key, al_wrap((Acc + 1)));
+            false -> xav_amir_lbl_opnd_refs(al_cdr(Xs), Lbl, Key, Acc)
+        end
+    end.
+
+%% References to the numeric label `lbl` (key `key`, defined at `def-i`) in `imap[j..n)`: `(values count branch-idx
+%% jmp-r-p)`, with every operand outside the definition that may name it counted (xav-amir-lbl-opnd-refs), `branch-idx`
+%% a direct jcc or jmp targeting the number itself (-1 when none), and `jmp-r-p` true once the function has an
+%% indirect jump (whose jump-table metadata may name `lbl`). It stops early at a second reference or an indirect jump.
+% local
+% -spec xav_amir_lbl_refs(xai_inst_vec(), integer(), integer(), integer(), integer(), string(), integer(), integer(), boolean()) -> {integer(), integer(), boolean()}.
+xav_amir_lbl_refs(Imap, J, N, DefI, Lbl, Key, Cnt, Bi, Jr) ->
+    case ((J >= N) orelse al_truthy(Jr) orelse (Cnt > 1)) of
+        true -> {values, Cnt, Bi, Jr};
+        false ->
+            Ins = al_at(Imap, J),
+            Op = al_car(Ins),
+            K = case (J =:= DefI) of
+                true -> 0;
+                false -> xav_amir_lbl_opnd_refs(al_cdr(Ins), Lbl, Key, 0)
+            end,
+            Tgt = case ((Op =:= 5) orelse (Op =:= 6)) of
+                true -> xav_i2(Ins);
+                false -> case ((Op =:= 7) orelse (Op =:= 8)) of
+                    true -> xav_i1(Ins);
+                    false -> nil
+                end
+            end,
+            xav_amir_lbl_refs(
+                Imap,
+                al_wrap((J + 1)),
+                N,
+                DefI,
+                Lbl,
+                Key,
+                al_wrap((Cnt + K)),
+                case ((K =:= 1) andalso (Tgt =:= Lbl)) of
+                    true -> J;
+                    false -> Bi
+                end,
+                (Op =:= 60)
+            )
+    end.
+
+%% Largest function, in MIR instructions, whose labels a closure scan may cross: each crossing rescans the whole
+%% function (xav-amir-lbl-refs), so larger functions keep the fail-closed mask instead of a quadratic cost.
+% local
+% -spec xav_amir_lbl_cross_max() -> integer().
+xav_amir_lbl_cross_max() ->
+    4096.
+
+%% Index a backward closure scan continues at from the numeric label `(0 L)` at `i`, when the scanned path is the only
+%% one into it: `i - 1` when nothing names L and the previous instruction falls into it, or `p - 1` when the only
+%% reference is the direct jcc or jmp at `p` (its taken edge reaches L, so a guard ending at `p` proves nothing) and the
+%% previous instruction never falls through (xav-amir-no-fall-p). Any other reference (a second branch, a catch
+%% handler's lea-rip, a data word), an indirect jump anywhere in the function, a string label or a function longer
+%% than xav-amir-lbl-cross-max gives -1.
+% local
+% -spec xav_amir_lbl_pred_idx(xai_inst_vec(), integer()) -> integer().
+xav_amir_lbl_pred_idx(Imap, I) ->
+    Lbl = xav_i1(al_at(Imap, I)),
+    case ((I < 1) orelse (not al_truthy(fixnump(Lbl))) orelse (al_len(Imap) > xav_amir_lbl_cross_max())) of
+        true -> -1;
+        false ->
+            {values, Cnt, Bi, Jr} = xav_amir_lbl_refs(Imap, 0, al_len(Imap), I, Lbl, xav_lbl_key(Lbl), 0, -1, nil),
+            Nofall = xav_amir_no_fall_p(al_at(Imap, al_wrap((I - 1)))),
+            case al_truthy(Jr) of
+                true -> -1;
+                false -> case ((Cnt =:= 0) andalso (not al_truthy(Nofall))) of
+                    true -> al_wrap((I - 1));
+                    false -> case ((Cnt =:= 1) andalso (Bi >= 1) andalso al_truthy(Nofall)) of
+                        true -> al_wrap((Bi - 1));
+                        false -> -1
+                    end
+                end
+            end
+    end.
+
 %% Look backward for the arity guard of closure register `clo`, following plain `mov clo, src` copies to `src`; any
-%% other write to `clo`, a call or a label fails closed (966). A guard on another register `x` stays pending (`px`
-%% with arity `pk`; `px` -1 when none) and proves `pk` when the nearest earlier write to `clo` or `x` is the copy
+%% other write to `clo` or a call fails closed (966), and so does a label unless the scanned path is the only one into
+%% it (xav-amir-lbl-pred-idx; at most `nx` more labels). A guard on another register `x` stays pending (`px` with
+%% arity `pk`; `px` -1 when none) and proves `pk` when the nearest earlier write to `clo` or `x` is the copy
 %% `mov clo, x` or `mov x, clo`, so `x` held the closure at the guard (any other write to `x` drops it). A reload
 %% `(2 clo 5 off)` from a frame slot continues with that slot's guards (xav-amir-clo-slot-scan).
 % local
-% -spec xav_amir_clo_chk_scan(xai_inst_vec(), integer(), integer(), integer(), integer(), integer()) -> integer().
-xav_amir_clo_chk_scan(Imap, I, Rem, Clo, Px, Pk) ->
+% -spec xav_amir_clo_chk_scan(xai_inst_vec(), integer(), integer(), integer(), integer(), integer(), integer()) -> integer().
+xav_amir_clo_chk_scan(Imap, I, Rem, Nx, Clo, Px, Pk) ->
     case ((I < 2) orelse (Rem < 0)) of
         true -> 966;
         false ->
@@ -140,51 +254,63 @@ xav_amir_clo_chk_scan(Imap, I, Rem, Clo, Px, Pk) ->
             Op = al_car(Ins),
             W = xav_gpr_write_superset(Ins),
             G = xav_amir_clo_guard_at(Imap, I),
-            case ((Op =:= 0) orelse (Op =:= 9) orelse (Op =:= 59)) of
-                true -> 966;
-                false -> case ((Px >= 0) andalso
-                    (Op =:= 1) andalso
-                    (((xav_i1(Ins) =:= Clo) andalso (xav_i2(Ins) =:= Px)) orelse
-                        ((xav_i1(Ins) =:= Px) andalso (xav_i2(Ins) =:= Clo)))) of
-                    true -> xav_amir_arity_mask(Pk);
-                    false -> case ((is_list(G) andalso G =/= []) andalso
-                        (al_car(G) =:= Clo) andalso
-                        (not (xav_i1(al_at(Imap, al_wrap((I - 2)))) =:= Clo))) of
-                        true -> xav_amir_arity_mask(al_cdr(G));
+            case (Op =:= 0) of
+                true -> P = case (Nx > 0) of
+                    true -> xav_amir_lbl_pred_idx(Imap, I);
+                    false -> -1
+                end,
+                case (P < 0) of
+                    true -> 966;
+                    false -> xav_amir_clo_chk_scan(Imap, P, al_wrap((Rem - 1)), al_wrap((Nx - 1)), Clo, Px, Pk)
+                end;
+                false -> case ((Op =:= 9) orelse (Op =:= 59)) of
+                    true -> 966;
+                    false -> case ((Px >= 0) andalso
+                        (Op =:= 1) andalso
+                        (((xav_i1(Ins) =:= Clo) andalso (xav_i2(Ins) =:= Px)) orelse
+                            ((xav_i1(Ins) =:= Px) andalso (xav_i2(Ins) =:= Clo)))) of
+                        true -> xav_amir_arity_mask(Pk);
                         false -> case ((is_list(G) andalso G =/= []) andalso
-                            (not (al_car(G) =:= Clo)) andalso
+                            (al_car(G) =:= Clo) andalso
                             (not (xav_i1(al_at(Imap, al_wrap((I - 2)))) =:= Clo))) of
-                            true -> xav_amir_clo_chk_scan(Imap, al_wrap((I - 3)), al_wrap((Rem - 3)), Clo, al_car(G), al_cdr(G));
-                            false -> case ((W band xav_bitm(Clo)) =:= 0) of
-                                true -> xav_amir_clo_chk_scan(
-                                    Imap,
-                                    al_wrap((I - 1)),
-                                    al_wrap((Rem - 1)),
-                                    Clo,
-                                    case ((Px >= 0) andalso (not ((W band xav_bitm(Px)) =:= 0))) of
-                                        true -> -1;
-                                        false -> Px
-                                    end,
-                                    Pk
-                                );
-                                false -> case ((Op =:= 1) andalso (xav_i1(Ins) =:= Clo) andalso al_truthy(fixnump(xav_i2(Ins)))) of
+                            true -> xav_amir_arity_mask(al_cdr(G));
+                            false -> case ((is_list(G) andalso G =/= []) andalso
+                                (not (al_car(G) =:= Clo)) andalso
+                                (not (xav_i1(al_at(Imap, al_wrap((I - 2)))) =:= Clo))) of
+                                true -> xav_amir_clo_chk_scan(Imap, al_wrap((I - 3)), al_wrap((Rem - 3)), Nx, Clo, al_car(G), al_cdr(G));
+                                false -> case ((W band xav_bitm(Clo)) =:= 0) of
                                     true -> xav_amir_clo_chk_scan(
                                         Imap,
                                         al_wrap((I - 1)),
                                         al_wrap((Rem - 1)),
-                                        xav_i2(Ins),
-                                        case (xav_i2(Ins) =:= Px) of
+                                        Nx,
+                                        Clo,
+                                        case ((Px >= 0) andalso (not ((W band xav_bitm(Px)) =:= 0))) of
                                             true -> -1;
                                             false -> Px
                                         end,
                                         Pk
                                     );
-                                    false -> case ((Op =:= 2) andalso
-                                        (xav_i1(Ins) =:= Clo) andalso
-                                        (xav_i2(Ins) =:= 5) andalso
-                                        al_truthy(fixnump(xav_i3(Ins)))) of
-                                        true -> xav_amir_clo_slot_scan(Imap, al_wrap((I - 1)), al_wrap((Rem - 1)), xav_i3(Ins));
-                                        false -> 966
+                                    false -> case ((Op =:= 1) andalso (xav_i1(Ins) =:= Clo) andalso al_truthy(fixnump(xav_i2(Ins)))) of
+                                        true -> xav_amir_clo_chk_scan(
+                                            Imap,
+                                            al_wrap((I - 1)),
+                                            al_wrap((Rem - 1)),
+                                            Nx,
+                                            xav_i2(Ins),
+                                            case (xav_i2(Ins) =:= Px) of
+                                                true -> -1;
+                                                false -> Px
+                                            end,
+                                            Pk
+                                        );
+                                        false -> case ((Op =:= 2) andalso
+                                            (xav_i1(Ins) =:= Clo) andalso
+                                            (xav_i2(Ins) =:= 5) andalso
+                                            al_truthy(fixnump(xav_i3(Ins)))) of
+                                            true -> xav_amir_clo_slot_scan(Imap, al_wrap((I - 1)), al_wrap((Rem - 1)), xav_i3(Ins));
+                                            false -> 966
+                                        end
                                     end
                                 end
                             end

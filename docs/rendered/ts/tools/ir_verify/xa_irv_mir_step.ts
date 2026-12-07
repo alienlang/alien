@@ -2849,7 +2849,7 @@ function xavAmirBlkDesc(b: bigint, nb: bigint, bmap: XaiBlkVec, imap: XaiInstVec
     }
   }
 })();
-      const [ubBlk, ubReg, ubLim] = (al_truthy(needUbnd) ? xavUbndBranchEdge(imap, s, e, l2b, nb1) : [-1n, -1n, 0n]);
+      const [ubBlk, ubReg, ubLim, ubCopy] = (al_truthy(needUbnd) ? xavUbndBranchEdge(imap, s, e, l2b, nb1) : [-1n, -1n, 0n, -1n]);
       return [true, [
         s,
         e,
@@ -2882,7 +2882,8 @@ function xavAmirBlkDesc(b: bigint, nb: bigint, bmap: XaiBlkVec, imap: XaiInstVec
               return null;
             }
           })()
-        )
+        ),
+        ubCopy
       ]];
     }
   }
@@ -2932,10 +2933,15 @@ export function xavAmirWlLoop(wl: XaiIntList, nb: bigint, bmap: XaiBlkVec, imap:
         const nb1 = al_wrap((b + 1n));
         const fxEdges = xavAmirMakeEdgesFx(succs, outSt, nb1, al_at(desc, 7n), al_at(desc, 8n), al_at(desc, 11n), al_at(desc, 9n), al_at(desc, 10n), al_at(desc, 15n), al_at(desc, 16n), null);
         const ubBlk = al_at(desc, 12n);
-        const ubEdges0 = (
+        const ubEdges1 = (
           (ubBlk < 0n)
             ? fxEdges
             : xavUbndMarkEdges(fxEdges, ubBlk, al_at(desc, 13n), al_at(desc, 14n), null)
+        );
+        const ubEdges0 = (
+          ((ubBlk < 0n) || (al_at(desc, 18n) < 0n))
+            ? ubEdges1
+            : xavUbndMarkEdges(ubEdges1, ubBlk, al_at(desc, 18n), al_at(desc, 14n), null)
         );
         const ubEdges = ((al_at(desc, 17n) === null) ? ubEdges0 : xavAmirMarkCloEdges(ubEdges0, al_at(desc, 17n), null));
         const allEdges = (

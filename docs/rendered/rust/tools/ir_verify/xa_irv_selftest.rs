@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 82 fns, 0 structs | 23 effectful]
+// [Alien pure view (rust) | 85 fns, 0 structs | 23 effectful]
 // effects: spawn=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -5407,6 +5407,26 @@ pub fn xav_air_slowfx_path() -> String {
     "tests/regress/r16_air_gcroot_r1_slowpath.aln"
 }
 
+/// Regression source shared with the runtime corpus: a wide fixnum mask (no imm32 encoding) used on both sides of a
+/// call in one block must not be shared through a raw spill slot across the GC call (xa-air-opt-l-cse-imm64-fn), or
+/// the fixnum its `l.and` builds is unprovable and its GC root count is rejected at -O2.
+pub fn xav_air_c64_path() -> String {
+    "tests/regress/opus_r107_c64_cse_call.aln"
+}
+
+/// Regression source shared with the runtime corpus: untyped higher-order functions whose -O2 closure dispatch goes
+/// through an entry-block copy of the closure guarded only after the call block's label must prove the closure's arity
+/// (xav-amir-lbl-pred-idx), or their recursive calls fail the call-clobber checks.
+pub fn xav_air_hof_path() -> String {
+    "tests/regress/opus_r107_hof_label_arity.aln"
+}
+
+/// Regression source shared with the runtime corpus: an -O2 jump table whose spilled index the peephole forwards into
+/// `mov rax, r11` before comparing r11 must be bounded through that copy (xav-ubnd-copy-partner).
+pub fn xav_air_jtcopy_path() -> String {
+    "tests/regress/opus_r107_jtbl_index_copy.aln"
+}
+
 /// Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression.
 pub fn xav_air_self_test_targets() -> XaiStrPairList {
     vec![
@@ -5976,7 +5996,10 @@ pub fn xav_air_reg3_tags() -> XaiStrList {
         "reg_cr_loop",
         "reg_arena_hnd",
         "reg_tcclo",
-        "reg_slowfx"
+        "reg_slowfx",
+        "reg_c64",
+        "reg_hof",
+        "reg_jtcopy"
     ]
 }
 
@@ -6529,6 +6552,15 @@ pub fn xav_run_self_test(comp: String, td: String, verbose: Val, jobs: i64) -> V
         vec![sym("air"), "air:reg_slowfx:air", xav_air_slowfx_path(), "reg_slowfx_air", None],
         vec![sym("air"), "air:reg_slowfx:m4b", xav_air_slowfx_path(), "reg_slowfx_m4b", true],
         vec![sym("air-o2"), "air:reg_slowfx:o2", xav_air_slowfx_path(), "reg_slowfx_air_o2"],
+        vec![sym("air"), "air:reg_c64:air", xav_air_c64_path(), "reg_c64_air", None],
+        vec![sym("air"), "air:reg_c64:m4b", xav_air_c64_path(), "reg_c64_m4b", true],
+        vec![sym("air-o2"), "air:reg_c64:o2", xav_air_c64_path(), "reg_c64_air_o2"],
+        vec![sym("air"), "air:reg_hof:air", xav_air_hof_path(), "reg_hof_air", None],
+        vec![sym("air"), "air:reg_hof:m4b", xav_air_hof_path(), "reg_hof_m4b", true],
+        vec![sym("air-o2"), "air:reg_hof:o2", xav_air_hof_path(), "reg_hof_air_o2"],
+        vec![sym("air"), "air:reg_jtcopy:air", xav_air_jtcopy_path(), "reg_jtcopy_air", None],
+        vec![sym("air"), "air:reg_jtcopy:m4b", xav_air_jtcopy_path(), "reg_jtcopy_m4b", true],
+        vec![sym("air-o2"), "air:reg_jtcopy:o2", xav_air_jtcopy_path(), "reg_jtcopy_air_o2"],
         vec![sym("air"), "air:funcall_mv:air", xav_air_funcall_mv_path(), "funcall_mv_air", None],
         vec![sym("air"), "air:funcall_mv:m4b", xav_air_funcall_mv_path(), "funcall_mv_m4b", true],
         vec![sym("air-o2"), "air:funcall_mv:o2", xav_air_funcall_mv_path(), "funcall_mv_air_o2"],
