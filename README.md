@@ -150,8 +150,8 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
 
 - **Alternative to:** Chromium/Blink, WebKit, ambient-authority JS runtimes ([Details, code & benchmarks](#8-browser-alienbrowser) · [Guide](docs/ALIEN-BROWSER-GUIDE.md) · [Benchmarks](bench/browser/README.md) · [Demos](examples/alien_browser/README.md))
 - **Highlights:**
-  - Early-stage capability-isolated AML + Legacy Web engine; **168 us** 720p paint (**5,952 FPS**, **1.36x** C11 `-O3`, **1.73x** Rust `-O3`, **10.0x** V8).
-  - **13 us** dirty-tile (**2.23x-16.2x** faster), **354 us** cold first frame (**3.32x** faster than HTML5+CSS4), **167** public Lean 4 proofs.
+  - Early-stage capability-isolated AML + Legacy Web engine; **153 us** 720p paint (**6,536 FPS**, **1.73x** C11 `-O3`, **1.93x** Rust `-O3`, **10.7x** V8).
+  - **11 us** dirty-tile (**3.18x-18.5x** faster), **349 us** cold first frame (**3.38x** faster than HTML5+CSS4), **203** public Lean 4 proofs.
 
 > **Effortless Bug Prevention Across the Stack:** Pure, immutable defaults let short function contracts machine-check memory safety, races, overflow, injection, and invariants across **every input** with zero unproven gaps.
 > Learn **[Why Formal Verification?](docs/verification-and-security.md#why-formal-verification-and-why-lean-4)** and inspect **[real bugs caught in this repo](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)**.
