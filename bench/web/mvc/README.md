@@ -109,6 +109,14 @@ AlienMVC Phase 6B layered general-purpose, security-preserving library optimizat
 
 Architectural ceiling notes: on M1, keeping per-actor nursery at the default `64 KiB` (`ALIEN_ACR_NURSERY_KB=64`) still triggers periodic minor/major GC on 20 KB SSR pages (diagnostic probe with `ALIEN_ACR_NURSERY_KB=256` reaches `43.6k req/s` at identical `24.6 MB` RSS, a follow-up optimization opportunity in the ACR runtime); on M3, AlienMVC executes full MVCC persistent HAMT + `OrdTree` transactions vs Go's single lock-guarded slice; on M4, AlienMVC runs the full `defroutes`/`defcontroller`/`defschema`/CSRF/Changeset pipeline at 91% of raw manual `web`.
 
+### M3 Writer: Bulk PK-Order Append (Measured by A/B, Not Yet in `results.json`)
+
+The tables above are from the quiet sweep at load average 35. A later full sweep at load average 116 to 129 measured lower medians for every arm (M1 AlienMVC `13.2k`, M3 AlienMVC `94.0k` against Go `105.8k`), so `results.json` and the charts still hold the quiet sweep. The change below is measured only by interleaved pairs.
+
+- **Bottleneck.** M3 throughput stays flat between 32, 64 and 128 clients while the server uses about 2.4 of its 4 CPUs, so one serial stage limits it: the green-actor Writer. It yields after `ALIEN_ACR_BUDGET` reductions (default 2,000), then waits behind runnable connection actors. As a diagnostic only, a budget of 20,000 raised three M3 samples from 66k to 81k to between 108k and 122k req/s.
+- **Change.** Most of the Writer's reductions went to `OrdTree` insertion. Bulk auto-PK staging (`stage-unindexed-auto-puts`) inserted each new primary key into the PK order tree with its own AVL path copy, about 17 levels for 140,000 rows. It now appends the whole run with `db.btree/ord-append-asc`: one balanced build of the new keys and one AVL join along the tree's right spine, so the cost is O(k + log N) instead of O(k log N). A run that does not ascend strictly above every key already in the tree falls back to one insert per key, so the tree always holds the same keys. `tests/db/btree_append_test.aln` checks the height, balance, size and order of every node against repeated `ord-insert`. In the profile, the Writer's per-row loop fell from 9.2% to 5.2% of server samples.
+- **Interleaved pairs.** In four pairs at load average near 100, the M3 median rose from 85.6k to 112.0k req/s. In five more pairs at load near 115, it rose from 57.5k to 67.4k. The new build led in 8 of the 9 pairs. Session authentication, the CSRF check, strong parameters, changeset validation, the MVCC commit and the `303` redirect are unchanged. The `303` status line now also carries its standard reason phrase, `See Other`.
+
 ### Method & Caveats
 
 - **Per-arm storage & crypto differences (not identical internals)**:
@@ -133,4 +141,4 @@ PATH="$PWD/build:$PATH" ./bench/web/mvc/render_svg.aln
 PATH="$PWD/build:$PATH" ./bench/web/mvc/render_svg.aln --check
 ```
 
-Pass an output file path as the first argument to `run_mvc_bench.aln` to avoid overwriting `bench/web/mvc/results.json`.
+Pass `-- <path>` to `run_mvc_bench.aln` to avoid overwriting `bench/web/mvc/results.json` (`alien-run` forwards only the arguments after `--` to the script).
