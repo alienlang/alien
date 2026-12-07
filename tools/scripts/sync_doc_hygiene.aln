@@ -2,8 +2,8 @@
 ;;;
 ;;; Discovers all non-rendered Markdown docs and benchmark result JSONs across the
 ;;; repository, enforces docs/README.md index coverage, rejects prose em dashes
-;;; outside empty table cells, guards against OSS IP leaks, and flags stale
-;;; pre-migration CLI paths.
+;;; outside empty table cells, enforces zero Markdown tables in README.md,
+;;; guards against OSS IP leaks, and flags stale pre-migration CLI paths.
 
 (module sync_doc_hygiene
   (export sdh-discover-doc-files sdh-discover-bench-jsons sdh-check-orphan-docs
@@ -496,7 +496,48 @@
           (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-rename path 'EXP-MOBILE.md' (use 'EXP-TOUCH.md')") e9)
           e9))))
 
-  ;; Runs prose em-dash, OSS IP, and pre-migration path guards over one Markdown file's lines.
+  ;; Scans line[i..n) to check whether every byte is a Markdown table separator char (| - : space tab CR) with at least one | and -.
+  (def- sdh-md-table-sep-loop ((line str) (i i64) (n i64) (has-pipe bool) (has-dash bool)) -> bool
+    (if (fx>= i n)
+      (and has-pipe has-dash)
+      (let ((b (byte line i)))
+        (cond
+          ((fx= b 124) (sdh-md-table-sep-loop line (fx+ i 1) n t has-dash))
+          ((fx= b 45) (sdh-md-table-sep-loop line (fx+ i 1) n has-pipe t))
+          ((or (fx= b 58) (fx= b 32) (fx= b 9) (fx= b 13))
+           (sdh-md-table-sep-loop line (fx+ i 1) n has-pipe has-dash))
+          (t nil)))))
+
+  ;; Advances past leading spaces, tabs, and Markdown blockquote markers ('>') in line[i..n).
+  (def- sdh-skip-quote-prefix ((line str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte line i)))
+        (if (or (fx= b 32) (fx= b 9) (fx= b 62))
+          (sdh-skip-quote-prefix line (fx+ i 1) n)
+          i))))
+
+  ;; Scans line[pos..n) for an opening HTML <table> tag (case-insensitive, bounded by space/tab/>/'/').
+  (def- sdh-has-html-table-loop ((line str) (pos i64) (n i64)) -> bool
+    (let ((hit (sdh-ci-find-from line pos "<table")))
+      (if (fx< hit 0)
+        nil
+        (let ((after (fx+ hit 6)))
+          (if (or (fx>= after n)
+                  (let ((b (byte line after)))
+                    (or (fx= b 62) (fx= b 32) (fx= b 9) (fx= b 47) (fx= b 13))))
+            t
+            (sdh-has-html-table-loop line (fx+ hit 1) n))))))
+
+  ;; Returns t when line is a Markdown pipe-table delimiter row (incl. inside blockquotes) or an HTML <table> tag.
+  (def- sdh-line-is-md-table-sep-p ((line str)) -> bool
+    (let ((n (len line)))
+      (or (and (fx>= (bytes-find-byte line 0 124) 0)
+               (sdh-md-table-sep-loop line (sdh-skip-quote-prefix line 0 n) n nil nil))
+          (and (fx>= (bytes-find-byte line 0 60) 0)
+               (sdh-has-html-table-loop line 0 n)))))
+
+  ;; Runs prose em-dash, README table, OSS IP, and pre-migration path guards over one Markdown file's lines.
   (def- sdh-check-md-lines-loop ((doc-rel str) (lines (list str)) (ln i64) fence-state
                                  (ip-toks (list str)) (errs-rev (list str))) -> (list str)
     (if (null lines)
@@ -510,11 +551,15 @@
                    (cons (cat "[EM-DASH] " doc-rel ":" (str ln) ": prose em-dash (U+2014) outside empty table cell")
                          errs-rev)
                    errs-rev))
-             (e2 (sdh-check-ip-line doc-rel ln line ip-toks e1))
-             (e3 (if (or (not in-fence) in-shell)
-                   (sdh-check-stale-paths doc-rel ln line e2)
-                   e2)))
-        (sdh-check-md-lines-loop doc-rel (cdr lines) (fx+ ln 1) next-fence ip-toks e3))))
+             (e2 (if (and (not in-fence) (equal doc-rel "README.md") (sdh-line-is-md-table-sep-p line))
+                   (cons (cat "[README-TABLE] " doc-rel ":" (str ln) ": Markdown table separator in README.md (use nested bullets per AGENTS.md)")
+                         e1)
+                   e1))
+             (e3 (sdh-check-ip-line doc-rel ln line ip-toks e2))
+             (e4 (if (or (not in-fence) in-shell)
+                   (sdh-check-stale-paths doc-rel ln line e3)
+                   e3)))
+        (sdh-check-md-lines-loop doc-rel (cdr lines) (fx+ ln 1) next-fence ip-toks e4))))
 
   ;; Pure entry point auditing one Markdown document with extra caller-supplied forbidden tokens.
   (def sdh-check-md-hygiene-with ((doc-rel str) (lines (list str)) (extra-toks (list str))) -> (list str)
