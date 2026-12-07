@@ -275,7 +275,8 @@
            (ident (d/mat-sub (d/mat-eye n) (d/mat-mul gain h n p n)))
            (l (d/mat-mul (at m 2) ident n n n))
            (b (f64-vec-add a (d/mat-vec gain v n p)))
-           (cov (d/mat-symmetrize (f64-vec-add (sandwich ident p0 n n) (sandwich gain rr n p)) n))
+           (joseph (d/mat-symmetrize (f64-vec-add (sandwich ident p0 n n) (sandwich gain rr n p)) n))
+           (cov (if (zero-noise? (at m 5) p 0) (clean-cov joseph (joseph-envelope gain h p0 rr n p)) joseph))
            (quad (f64-vec-ref (d/mat-mul-t v alpha 1 p 1) 0))
            (ll (f64* -0.5 (f64+ (f64* (f64 count) 1.8378770664093453) (f64+ (logdet chol p 0 0.0) quad)))))
       (if (and (d/ctrl-finite? ll) (d/ctrl-vec-finite? b) (d/ctrl-vec-finite? cov) (d/ctrl-vec-finite? l)
@@ -328,7 +329,7 @@
           ((r/Err e) (r/Err e))
           ((r/Ok u)
            (if (not (step-shaped? u n p)) (r/Err "ssm: invalid intermediate filter shape")
-             (let* ((an (d/mat-vec f (at u 1) n n)) (pn (pred-cov f (at u 2) (at m 4) n)) (sum (f64+ ll (at u 0))))
+             (let* ((an (d/mat-vec f (at u 1) n n)) (pn (predict-cov m f (at u 2) n)) (sum (f64+ ll (at u 0))))
                (if (and (d/ctrl-finite? sum) (d/ctrl-vec-finite? an) (d/ctrl-vec-finite? pn))
                  (forward m y mask width steps (fx+ i 1) an pn hf p0 sum (pack-step out (fx* i width) n p a p0 u))
                  (r/Err "ssm: prediction overflow")))))))))
@@ -898,6 +899,34 @@
            (env (d/mat-mul (magnitudes f (f64-vec-make nn 0.0) 0) (magnitudes b (f64-vec-make nn 0.0) 0) n n n)))
       (if (d/ctrl-vec-finite? env) (drop-residue raw env n) (f64-vec-scale raw (f64/ 0.0 0.0)))))
 
+  ;; Zeroes each entry no larger than the rank tolerance of its rounding envelope.
+  (def- drop-entries ((v f64-vec) (env f64-vec) (out !f64-vec) (k i64)) -> f64-vec
+    (if (fx= k (f64-vec-len v)) out
+      (let* ((x (f64-vec-ref v k)) (keep (f64> (d/ctrl-abs x) (f64* 1.0e-10 (f64-vec-ref env k)))))
+        (drop-entries v env (f64-vec-set out k (if keep x 0.0)) (fx+ k 1)))))
+
+  ;; Noiseless channels need exact zeros where a covariance is only rounding noise; an overflowing envelope poisons.
+  (def- clean-cov ((v f64-vec) (env f64-vec)) -> f64-vec
+    (if (d/ctrl-vec-finite? env) (drop-entries v env (f64-vec-make (f64-vec-len v) 0.0) 0) (f64-vec-scale v (f64/ 0.0 0.0))))
+
+  ;; Bounds Joseph-update rounding by M |P| M' + |K| |R| |K|' with M = I + |K| |H|, which also covers I - K H.
+  (def- joseph-envelope ((gain f64-vec) (h f64-vec) (p0 f64-vec) (rr f64-vec) (n i64) (p i64)) -> f64-vec
+    (let* ((np (fx* n p)) (ak (magnitudes gain (f64-vec-make np 0.0) 0))
+           (mm (f64-vec-add (d/mat-eye n) (d/mat-mul ak (magnitudes h (f64-vec-make np 0.0) 0) n p n))))
+      (f64-vec-add (sandwich mm (magnitudes p0 (f64-vec-make (fx* n n) 0.0) 0) n n)
+        (sandwich ak (magnitudes rr (f64-vec-make (fx* p p) 0.0) 0) n p))))
+
+  ;; Predicts a covariance against |F| |P| |F|' + |Q|, so a variance the transition annihilates becomes exact zero.
+  (def- pred-cov-exact ((f f64-vec) (p0 f64-vec) (q f64-vec) (n i64)) -> f64-vec
+    (let ((nn (fx* n n)))
+      (clean-cov (pred-cov f p0 q n)
+        (f64-vec-add (sandwich (magnitudes f (f64-vec-make nn 0.0) 0) (magnitudes p0 (f64-vec-make nn 0.0) 0) n n)
+          (magnitudes q (f64-vec-make nn 0.0) 0)))))
+
+  ;; Only models with a noiseless channel pay for the residue envelopes; other paths are unchanged.
+  (def- predict-cov ((m SsmData) (f f64-vec) (p0 f64-vec) (n i64)) -> f64-vec
+    (if (zero-noise? (at m 5) (at m 1) 0) (pred-cov-exact f p0 (at m 4) n) (pred-cov f p0 (at m 4) n)))
+
   ;; Computes a componentwise backward-error bound on a diffuse observation row.
   (def- diffuse-tolerance ((h f64-vec) (scales f64-vec) (off i64) (n i64) (i i64) (tol f64)) -> f64
     (if (fx= i n) tol
@@ -937,18 +966,22 @@
       (t (clear-root b n rows col row i (fx+ j 1)))))
 
   ;; Mirrors scalar Schur or diffuse Joseph updates and writes exact zero for the conditioned coordinate.
-  (def- scalar-cov ((c f64-vec) (gain f64-vec) (col f64-vec) (s f64) (diffuse bool)
+  ;; With a noiseless channel, an entry within the rank tolerance of its rounding envelope is also exact zero.
+  (def- scalar-cov ((c f64-vec) (gain f64-vec) (col f64-vec) (s f64) (diffuse bool) (clean bool)
                     (rows i64) (z i64) (out !f64-vec) (i i64) (j i64)) -> f64-vec
     (cond
       ((fx= i rows) out)
-      ((fx> j i) (scalar-cov c gain col s diffuse rows z out (fx+ i 1) 0))
+      ((fx> j i) (scalar-cov c gain col s diffuse clean rows z out (fx+ i 1) 0))
       (t (let* ((k (fx+ (fx* i rows) j)) (kt (fx+ (fx* j rows) i))
                 (ki (f64-vec-ref gain i)) (kj (f64-vec-ref gain j)) (ci (f64-vec-ref col i)) (cj (f64-vec-ref col j))
                 (base (f64- (f64-vec-ref c k) (f64* ki cj)))
-                (v (cond ((or (fx= i z) (fx= j z)) 0.0)
-                     (diffuse (f64+ base (f64* kj (f64- (f64* ki s) ci))))
-                     (t base))))
-           (scalar-cov c gain col s diffuse rows z (f64-vec-set (f64-vec-set out k v) kt v) i (fx+ j 1))))))
+                (v0 (cond ((or (fx= i z) (fx= j z)) 0.0)
+                      (diffuse (f64+ base (f64* kj (f64- (f64* ki s) ci))))
+                      (t base)))
+                (env (f64+ (f64+ (d/ctrl-abs (f64-vec-ref c k)) (d/ctrl-abs (f64* ki cj)))
+                       (if diffuse (d/ctrl-abs (f64* kj (f64+ (d/ctrl-abs (f64* ki s)) (d/ctrl-abs ci)))) 0.0)))
+                (v (if (and clean (d/ctrl-finite? env) (not (f64> (d/ctrl-abs v0) (f64* 1.0e-10 env)))) 0.0 v0)))
+           (scalar-cov c gain col s diffuse clean rows z (f64-vec-set (f64-vec-set out k v) kt v) i (fx+ j 1))))))
 
   ;; Joint moments over (x, y), diffuse factor, and likelihood and pivot count accumulated so far.
   (type Joint (tuple f64-vec f64-vec f64-vec f64 f64 i64))
@@ -956,7 +989,7 @@
   ;; Resolves a diffuse pivot via an orthogonal column rotation, not a large finite prior.
   ;; Columns left as reflection residue, judged against the pre-pivot row magnitudes, become exact zeros.
   (def- diffuse-pivot ((j Joint) (design f64-vec) (brow f64-vec) (scale f64) (k i64) (z i64) (n i64) (rows i64) (v f64)
-                       (scales f64-vec)) -> Joint
+                       (scales f64-vec) (clean bool)) -> Joint
     (let* ((b (at j 2)) (c (at j 1)) (u (divide-row brow scale (f64-vec-make n 0.0) n 0))
            (norm (f64sqrt (inner u u n))) (sig (f64* scale norm))
            (unit (d/mat-scale u (f64/ 1.0 norm)))
@@ -968,15 +1001,15 @@
            (nn (fx* n n)) (env (row-envelope scales n (f64-vec-make nn 0.0) 0 nn))
            (newb (d/mat-mul design (drop-residue (ssm-slice rotated 0 nn) env n) rows n n))
            (c0 (ssm-slice c (fx* z rows) rows))
-           (newc (scalar-cov c gain c0 (f64-vec-ref c0 z) t rows z (f64-vec-make (fx* rows rows) 0.0) 0 0))
+           (newc (scalar-cov c gain c0 (f64-vec-ref c0 z) t clean rows z (f64-vec-make (fx* rows rows) 0.0) 0 0))
            (mean (f64-vec-add (at j 0) (d/mat-scale gain v)))
            (ll (f64- (at j 3) (f64+ 0.9189385332046727 (d/ctrl-fast-log sig)))))
       (vec mean newc newb ll (at j 4) (fx+ (at j 5) 1))))
 
   ;; Conditions a finite scalar pivot of the remaining joint Gaussian.
-  (def- finite-pivot ((j Joint) (c f64-vec) (s f64) (z i64) (rows i64) (v f64)) -> Joint
+  (def- finite-pivot ((j Joint) (c f64-vec) (s f64) (z i64) (rows i64) (v f64) (clean bool)) -> Joint
     (let* ((gain (divide-row c s (f64-vec-make rows 0.0) rows 0))
-           (newc (scalar-cov (at j 1) gain c s nil rows z (f64-vec-make (fx* rows rows) 0.0) 0 0))
+           (newc (scalar-cov (at j 1) gain c s nil clean rows z (f64-vec-make (fx* rows rows) 0.0) 0 0))
            (mean (f64-vec-add (at j 0) (d/mat-scale gain v)))
            (vnorm (f64/ v (f64sqrt s)))
            (base (f64- (at j 3) (f64* 0.5 (f64+ 1.8378770664093453 (d/ctrl-fast-log s)))))
@@ -995,7 +1028,7 @@
   ;; Advances scalar conditioning of the joint vector, preserving correlations in observation noise.
   (def- diffuse-observe ((j Joint) (m SsmData) (g f64-vec) (y f64-vec) (mask u8-vec) (off i64) (i i64)
                           (scales f64-vec) (floors f64-vec)) -> (r/Result Joint str)
-    (let* ((n (at m 0)) (p (at m 1)) (rows (fx+ n p)))
+    (let* ((n (at m 0)) (p (at m 1)) (rows (fx+ n p)) (clean (zero-noise? (at m 5) p 0)))
       (cond
         ((not (and (d/ctrl-finite? (at j 3)) (d/ctrl-finite? (at j 4)) (d/ctrl-vec-finite? (at j 0)) (d/ctrl-vec-finite? (at j 1))
                 (d/ctrl-vec-finite? (at j 2)))) (r/Err "ssm: diffuse update overflow"))
@@ -1008,12 +1041,12 @@
              (cond
                ((not (d/ctrl-finite? tol)) (r/Err "ssm: diffuse rank bound overflow"))
                ((f64> mag tol)
-                (let* ((next (diffuse-pivot j g brow mag k z n rows v scales))
+                (let* ((next (diffuse-pivot j g brow mag k z n rows v scales clean))
                        (new-scales (row-scales (at next 2) n (f64-vec-make n 0.0) 0)))
                   (diffuse-observe next m g y mask off (fx+ i 1) new-scales floors)))
                (t (let* ((c (ssm-slice (at j 1) (fx* z rows) rows)) (s (f64-vec-ref c z)) (floor (f64-vec-ref floors i)))
                     (if (and (d/ctrl-finite? floor) (f64> s floor))
-                      (diffuse-observe (finite-pivot j c s z rows v) m g y mask off (fx+ i 1) scales floors)
+                      (diffuse-observe (finite-pivot j c s z rows v clean) m g y mask off (fx+ i 1) scales floors)
                       (r/Err "ssm: singular finite innovation during diffuse filtering"))))))))))
 
   ;; Extracts the state principal block from the conditioned joint finite covariance.
@@ -1050,7 +1083,7 @@
                        (last (fx= (fx+ i 1) steps)))
                   (if (d/ctrl-vec-finite? pi)
                     (diffuse-loop m g y mask (fx+ i 1) steps (if last af (d/mat-vec f af n n))
-                      (if last cf (pred-cov f cf (at m 4) n)) (if last bf (predict-root f bf n)) hf c (at q 3) (at q 4) (at q 5) keep
+                      (if last cf (predict-cov m f cf n)) (if last bf (predict-root f bf n)) hf c (at q 3) (at q 4) (at q 5) keep
                       (if keep (blit means af (fx* i n) 0 n) means) (if keep (blit finite cf (fx* i nn) 0 nn) finite)
                       (if keep (blit diffuse pi (fx* i nn) 0 nn) diffuse))
                     (r/Err "ssm: diffuse covariance overflow"))))))))))
