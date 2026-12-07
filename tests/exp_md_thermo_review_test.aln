@@ -102,12 +102,158 @@
   (match (p/md-distance-squared (fv (-1.0e-320 0.0 0.0 1.0 0.0 0.0)) (f64-vec-make 3 1.0e70) 0 1)
     ((r/Err _) nil) ((r/Ok d) (f64= d 1.0))))
 
+;; CO2 + H2O VLE where Wilson has no RR bracket and trial-k used to collapse back to single-phase vapor.
+(def co2-water-vle () -> bool
+  (let* ((e (ok (te/thermo-eos 'pr (fv (304.128 7377300.0 0.22394 647.096 22064000.0 0.344)) (fv (0.0 0.20 0.20 0.0)))))
+         (z (fv (0.26322253070005114 0.7367774692999489))))
+    (match (te/thermo-flash-pt e 369.7479656756613 121294.622565094 z 400)
+      ((r/Err _) nil)
+      ((r/Ok f) (and (eq (te/thermoflash-kind f) 'two-phase)
+                     (physical? e 369.7479656756613 121294.622565094 z f))))))
+
+;; Symmetric binary with positive kij needs pure-corner and equimolar probes for LLE and azeotropic VLE.
+(def symmetric-lle-azeotrope () -> bool
+  (let* ((e (ok (te/thermo-eos 'pr (fv (500.0 4000000.0 0.20 500.0 4000000.0 0.20)) (fv (0.0 0.45 0.45 0.0)))))
+         (z1 (fv (0.5 0.5))) (z2 (fv (0.890345448630785 0.109654551369215))))
+    (and (match (te/thermo-flash-pt e 304.30316878683084 4549042.842206669 z1 400)
+           ((r/Err _) nil)
+           ((r/Ok f) (and (eq (te/thermoflash-kind f) 'two-phase)
+                          (physical? e 304.30316878683084 4549042.842206669 z1 f))))
+         (match (te/thermo-flash-pt e 427.4227834667185 2476228.341990493 z2 400)
+           ((r/Err _) nil)
+           ((r/Ok f) (and (eq (te/thermoflash-kind f) 'two-phase)
+                          (physical? e 427.4227834667185 2476228.341990493 z2 f)))))))
+
+;; A physical liquid root within B*(1 + 1e-14) must not be dropped as a duplicate of B.
+(def tight-liquid-root () -> bool
+  (let* ((e (ok (te/thermo-eos 'pr (fv (190.564 4599200.0 0.01142)) (fv (0.0)))))
+         (z (fv (1.0))))
+    (match (te/thermo-eos-solve e 1.9e-12 5.9e-7 z 'liquid)
+      ((r/Err _) nil)
+      ((r/Ok ph) (f64> (te/thermophase-z ph) (te/thermophase-b ph))))))
+
+;; Low-Tr pure saturation must resolve in-domain vapor pressures and reject sub-1e-80 Pa states.
+(def low-tr-saturation () -> bool
+  (let* ((dec (ok (te/thermo-eos 'pr (fv (617.7 2110000.0 0.489)) (fv (0.0)))))
+         (h2o (ok (te/thermo-eos 'pr (fv (647.096 22064000.0 0.344)) (fv (0.0)))))
+         (ultra (ok (te/thermo-eos 'pr (fv (774.5695813092918 11745432.914228048 0.1489908385160429)) (fv (0.0)))))
+         (z (fv (1.0))))
+    (and (match (te/thermo-vapor-pressure dec 123.54 200)
+           ((r/Err _) nil)
+           ((r/Ok ps)
+            (let ((l (ok (te/thermo-eos-solve dec 123.54 ps z 'liquid)))
+                  (v (ok (te/thermo-eos-solve dec 123.54 ps z 'vapor))))
+              (f64< (rm/f64-abs (f64- (f64-vec-ref (te/thermophase-log-phi l) 0)
+                                      (f64-vec-ref (te/thermophase-log-phi v) 0))) 1.0e-12))))
+         (match (te/thermo-vapor-pressure h2o 97.0644 200)
+           ((r/Err _) nil)
+           ((r/Ok ps)
+            (let ((l (ok (te/thermo-eos-solve h2o 97.0644 ps z 'liquid)))
+                  (v (ok (te/thermo-eos-solve h2o 97.0644 ps z 'vapor))))
+              (f64< (rm/f64-abs (f64- (f64-vec-ref (te/thermophase-log-phi l) 0)
+                                      (f64-vec-ref (te/thermophase-log-phi v) 0))) 1.0e-12))))
+         (match (te/thermo-vapor-pressure ultra 32.392721148447556 200)
+           ((r/Err _) nil)
+           ((r/Ok ps)
+            (let ((l (ok (te/thermo-eos-solve ultra 32.392721148447556 ps z 'liquid)))
+                  (v (ok (te/thermo-eos-solve ultra 32.392721148447556 ps z 'vapor))))
+              (and (f64> ps 1.0e-80)
+                   (f64< (rm/f64-abs (f64- (f64-vec-ref (te/thermophase-log-phi l) 0)
+                                           (f64-vec-ref (te/thermophase-log-phi v) 0))) 1.0e-11)))))
+         (r/err-p (te/thermo-vapor-pressure dec 30.0 200)))))
+
+;; Proven instability whose flash exceeds budget must return Err, never 'single; larger budget splits.
+(def proven-instability-fails-closed () -> bool
+  (let* ((ea (ok (te/thermo-eos 'pr (fv (456.1827755645643 4884585.543878505 0.13490122200043486
+                                         456.1827755645643 4884585.543878505 0.13490122200043486))
+                   (fv (0.0 0.45092921646300904 0.45092921646300904 0.0)))))
+         (za (fv (0.713009531565952 0.28699046843404796)))
+         (eb (ok (te/thermo-eos 'pr (fv (540.0549583490294 3664240.8086909885 0.3890260584057905
+                                         540.0549583490294 3664240.8086909885 0.3890260584057905))
+                   (fv (0.0 0.39131411234280133 0.39131411234280133 0.0)))))
+         (zb (fv (0.5587649495692553 0.44123505043074474))))
+    (and (r/err-p (te/thermo-flash-pt ea 404.0893906224588 6385874.823251115 za 400))
+         (match (te/thermo-flash-pt ea 404.0893906224588 6385874.823251115 za 1024)
+           ((r/Err _) nil)
+           ((r/Ok f) (and (eq (te/thermoflash-kind f) 'two-phase)
+                          (physical? ea 404.0893906224588 6385874.823251115 za f))))
+         (r/err-p (te/thermo-flash-pt eb 531.8861890412951 29141298.55597306 zb 400))
+         (match (te/thermo-flash-pt eb 531.8861890412951 29141298.55597306 zb 1024)
+           ((r/Err _) nil)
+           ((r/Ok f) (and (eq (te/thermoflash-kind f) 'two-phase)
+                          (physical? eb 531.8861890412951 29141298.55597306 zb f)))))))
+
+;; Vapor-feed symmetric binary should select the deep LLE split over a higher-Gibbs metastable VLE split.
+(def vapor-feed-lle-min-gibbs () -> bool
+  (let* ((e (ok (te/thermo-eos 'pr (fv (629.3167479387516 3206393.519963677 0.16059588962614463
+                                        629.3167479387516 3206393.519963677 0.16059588962614463))
+                  (fv (0.0 0.2751212799213631 0.2751212799213631 0.0)))))
+         (z (fv (0.5 0.5)))
+         (temp 297.70244676409663)
+         (pres 7615.438837591982))
+    (match (te/thermo-flash-pt e temp pres z 400)
+      ((r/Err _) nil)
+      ((r/Ok f)
+       (let* ((feed (ok (te/thermo-eos-solve e temp pres z 'stable)))
+              (g0 (gibbs z feed 0 0.0))
+              (beta (te/thermoflash-beta f))
+              (g1 (f64+ (f64* (f64- 1.0 beta) (gibbs (te/thermoflash-x f) (te/thermoflash-liquid f) 0 0.0))
+                        (f64* beta (gibbs (te/thermoflash-y f) (te/thermoflash-vapor f) 0 0.0)))))
+         (and (eq (te/thermoflash-kind f) 'two-phase)
+              (physical? e temp pres z f)
+              (f64< (f64- g1 g0) -0.35)))))))
+
+;; Verify that a regression fixture produces a physical two-phase split with lower Gibbs energy.
+(def- split-physical? ((e te/ThermoEos) (temp f64) (pres f64) (z f64-vec)) -> bool
+  (match (te/thermo-flash-pt e temp pres z 400)
+    ((r/Err _) nil)
+    ((r/Ok f) (and (eq (te/thermoflash-kind f) 'two-phase) (physical? e temp pres z f)))))
+
+;; Near-azeotropic, identical-component, two-cluster, and CO2/heavy-HC feeds must not be skipped by the screen.
+(def corner-screen-fresh () -> bool
+  (let* ((ea (ok (te/thermo-eos 'pr
+                   (fv (476.17846071756713 3686208.7597009838 0.6585688033689432
+                        481.5165649812542 3944154.563988593 0.7006262760566617))
+                   (fv (0.0 0.19664564340449933 0.19664564340449933 0.0)))))
+         (es (ok (te/thermo-eos 'srk
+                   (fv (464.4625695614826 2062306.2781116492 0.17345635467708162
+                        464.4625695614826 2062306.2781116492 0.17345635467708162))
+                   (fv (0.0 0.29173745936473794 0.29173745936473794 0.0)))))
+         (ec (ok (te/thermo-eos 'pr
+                   (fv (304.128 7377300.0 0.22394
+                        831.1166352976159 2714648.304944452 0.8081371442654466
+                        805.5403057249104 2506959.3487968044 0.38621737825629154))
+                   (fv (0.0 0.05750047587331866 0.11663013301898557
+                        0.05750047587331866 0.0 0.024947234292203285
+                        0.11663013301898557 0.024947234292203285 0.0)))))
+         (em (ok (te/thermo-eos 'pr
+                   (fv (690.1981829021448 7514808.451157746 0.5062992203409995
+                        691.8110338313047 8469400.060026608 0.5545414508188805
+                        649.0940276046512 5840575.517890113 0.13891372847352643
+                        698.9026540931943 5876183.553999227 0.13897401815848237
+                        698.6147484959827 5866691.397647359 0.14404265302557642
+                        639.4770975589363 6135508.49677736 0.1438442680762356))
+                   (fv (0.0 0.015636045353081416 0.6318784082911594 0.6318784082911594 0.6318784082911594 0.6318784082911594
+                        0.015636045353081416 0.0 0.6318784082911594 0.6318784082911594 0.6318784082911594 0.6318784082911594
+                        0.6318784082911594 0.6318784082911594 0.0 0.015636045353081416 0.015636045353081416 0.015636045353081416
+                        0.6318784082911594 0.6318784082911594 0.015636045353081416 0.0 0.015636045353081416 0.015636045353081416
+                        0.6318784082911594 0.6318784082911594 0.015636045353081416 0.015636045353081416 0.0 0.015636045353081416
+                        0.6318784082911594 0.6318784082911594 0.015636045353081416 0.015636045353081416 0.015636045353081416 0.0))))))
+    (and (split-physical? ea 389.56693277986784 763354.8179900573 (fv (0.32725998395743655 0.6727400160425634)))
+         (split-physical? es 412.05870315709575 1245196.8869530028 (fv (0.17595368049720522 0.8240463195027948)))
+         (split-physical? ec 248.909568076668 15059140.382526115 (fv (0.4355570571051576 0.446519805977645 0.11792313691719748)))
+         (split-physical? em 549.6178985133124 3495606.467895285
+           (fv (0.2214151179217932 0.13370648970506482 0.13886342645996413
+                0.17112023853137687 0.19326781177589297 0.14162691560590793))))))
+
 ;; Report each check separately so the old failure is distinguishable from a crash or compile failure.
 (def evidence () -> (list bool)
-  (list (metastable) (second-probe) (near-critical-probe) (torsion-collinear) (torsion-scale) (angle-collinear) (wrap-seam)))
+  (list (metastable) (second-probe) (near-critical-probe) (torsion-collinear) (torsion-scale) (angle-collinear)
+        (wrap-seam) (co2-water-vle) (symmetric-lle-azeotrope) (tight-liquid-root) (low-tr-saturation)
+        (proven-instability-fails-closed) (vapor-feed-lle-min-gibbs) (corner-screen-fresh)))
 
 ;; The full verdict is hashed across all four compiler/GC/target combinations.
 (def main () -> str
   (let ((x (evidence)))
-    (if (equal x (list t t t t t t t)) "MD_THERMO_REVIEW_OK ALL_TESTS_PASSED"
+    (if (equal x (list t t t t t t t t t t t t t t)) "MD_THERMO_REVIEW_OK ALL_TESTS_PASSED"
       (error (cat "MD/thermo review regression: " (str x))))))
