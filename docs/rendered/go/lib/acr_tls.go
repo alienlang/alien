@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 179 fns, 3 structs | 70 effectful]
+// [Alien pure view (go) | 177 fns, 3 structs | 70 effectful]
 // effects: spawn=3
 package acr_tls
 
@@ -88,7 +88,6 @@ func alAt(v any, i int64) any {
 		return nil
 	}
 }
-func alVecRef(v any, i int64) any { return alAt(v, i) }
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -280,16 +279,13 @@ func x25519Scalarmult(k string, u string) string {
 	}
 }
 
-// X25519 base-point multiplication (u = 9) through the birationally equivalent Ed25519 base point: the fixed-base
-// comb gives [k]B and u = (1 + y) / (1 - y) = (Z + Y) / (Z - Y), byte-identical to the ladder on u = 9.
+// X25519 base-point multiplication (u = 9) through the birationally equivalent Ed25519 base point: the flat-limb
+// fixed-base comb gives [k]B and u = (1 + y) / (1 - y) = (Z + Y) / (Z - Y), byte-identical to the ladder on u = 9.
 func x25519Base(k string) string {
 	if (!(alLen(k) == 32)) {
 		panic("X25519 requires 32-byte inputs")
 	} else {
-		pt := edScalarmultBase(x25519ClampScalar(k))
-		y := nth(1, pt)
-		z := nth(2, pt)
-		return fpToBytes(fpMul(fpAdd(z, y), fpInv(fpSub(z, y))))
+		return x25519BaseRaw(k)
 	}
 }
 
@@ -834,49 +830,16 @@ func edScalarmult(scalar string, tbl []int64 /* len=320 */, secret bool) []Field
 	return edWindowLoop(scalar, tbl, secret, 63, edIdentity())
 }
 
-// Add a comb entry (Niels y+x, y-x, 2dxy with z = 1) to an extended point in seven products. A negative digit
-// swaps y+x with y-x and negates 2dxy under masks, so the sign never selects a branch.
-// local
-func edCombMadd(p []Field, entry struct{ Head []Field; Tail int64 }) []Field {
-	n := entry.Head
-	neg := entry.Tail
-	ypx := nth(0, n)
-	ymx := nth(1, n)
-	t2d := nth(2, n)
-	qp := fpSelect(ypx, ymx, neg)
-	qm := fpSelect(ymx, ypx, neg)
-	qt := fpSelect(t2d, fpSub(fpSmall(0), t2d), neg)
-	x1 := nth(0, p)
-	y1 := nth(1, p)
-	z1 := nth(2, p)
-	a := fpMul(fpSub(y1, x1), qm)
-	b := fpMul(fpAdd(y1, x1), qp)
-	c := fpMul(nth(3, p), qt)
-	dd := fpAdd(z1, z1)
-	e := fpSub(b, a)
-	f := fpSub(dd, c)
-	g := fpAdd(dd, c)
-	h := fpAdd(b, a)
-	return []any{fpMul(e, f), fpMul(g, h), fpMul(f, g), fpMul(e, h)}
-}
-
-// Add the comb entries of digits i, i+2, .. 63 (row i/2 each) to acc.
-// local
-func edCombLoop(e []int64 /* len=64 */, i int64, acc []Field) []Field {
-	if (i > 63) {
-		return acc
-	} else {
-		return edCombLoop(e, alWrap((i + 2)), edCombMadd(acc, edCombEntry(alShr(i, 1), alVecRef(e, i))))
-	}
-}
-
-// Fixed-base [s]B for a 32-byte scalar below 2^255 from the precomputed comb: the odd digits, four doublings,
-// then the even digits (64 masked lookups and mixed additions, no secret-dependent branch or index).
+// Fixed-base [s]B for a 32-byte scalar below 2^255 from the flat-limb precomputed comb.
 // local
 func edScalarmultBase(s string) []Field {
-	e := edCombDigits(s)
-	odd := edCombLoop(e, 1, edIdentity())
-	return edCombLoop(e, 0, edPointDouble(edPointDouble(edPointDouble(edPointDouble(odd)))))
+	st := edCombMul5(s)
+	return []any{
+		makeField(alAt(st, 0), alAt(st, 1), alAt(st, 2), alAt(st, 3), alAt(st, 4)),
+		makeField(alAt(st, 5), alAt(st, 6), alAt(st, 7), alAt(st, 8), alAt(st, 9)),
+		makeField(alAt(st, 10), alAt(st, 11), alAt(st, 12), alAt(st, 13), alAt(st, 14)),
+		makeField(alAt(st, 15), alAt(st, 16), alAt(st, 17), alAt(st, 18), alAt(st, 19)),
+	}
 }
 
 // The masked and direct table walks and the fixed-base comb must agree, including the all-ones digit and
@@ -972,12 +935,12 @@ func edDecodePoint(s string) P {
 	return result
 }
 
-// Compute Ed25519 public key from seed with the constant-time base-point multiplication.
+// Compute Ed25519 public key from seed with the constant-time flat-limb base-point multiplication.
 // local
 func ed25519Pubkey(seed string) string {
 	expanded := edExpandSecret(seed)
 	a := alHead(expanded)
-	return edEncodePoint(edScalarmultBase(a))
+	return edBaseEncode5(a)
 }
 
 // Sign a message with Ed25519 (returns 64-byte signature) from a 32-byte seed.
@@ -998,10 +961,10 @@ func edSignCore(seed string, pub *string, msg string) string {
 	expanded := edExpandSecret(seed)
 	a := alHead(expanded)
 	prefix := alTail(expanded)
-	pub_2 := func() any { if (pub == nil) { return edEncodePoint(edScalarmultBase(a)) }; return pub }()
+	pub_2 := func() any { if (pub == nil) { return edBaseEncode5(a) }; return pub }()
 	rHash := sha512(alCat(prefix, msg))
 	rSc := edHashToScalar(rHash)
-	rEnc := edEncodePoint(edScalarmultBase(rSc))
+	rEnc := edBaseEncode5(rSc)
 	kHash := sha512(alCat(rEnc, pub_2, msg))
 	k := edHashToScalar(kHash)
 	sv := edScalarMuladdCt(rSc, k, a)

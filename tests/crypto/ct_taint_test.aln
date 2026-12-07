@@ -479,7 +479,8 @@
        "  (kem/ct-select-bytes (kem/ct-diff-mask ct ct2) kbar kprime))\n"
        "(def xa-cli-main () !io\n"
        "  (let ((k \"0123456789abcdef0123456789abcdef\") (n \"0123456789ab\"))\n"
-       "    (progn (print (f/ed-comb-entry 3 5)) (print (c/x25519 k k)) (print (c/chacha20-poly1305-seal k n k k))\n"
+       "    (progn (print (f/ed-comb-entry 3 5)) (print (f/x25519-base-raw k)) (print (f/ed-base-encode5 (f/x25519-clamp-scalar k)))
+           (print (c/x25519 k k)) (print (c/chacha20-poly1305-seal k n k k))\n"
        "           (print (c/poly1305-mac k k)) (print (c/chacha-qr-probe 1 2 3 4)) (print (hp/ghash-mul-probe 1 2 3 4 5 6 7 8))\n"
        "           (print (kem-fo-probe k k k k)) (print (dn/make-hint 1 2 95232)) (print (dsa/dsa-reject-probe k))\n"
        "           (print (dsa/dsa-hints-probe k)) (print (dsa/dsa-parts-probe k))\n"
@@ -533,7 +534,9 @@
 (def- cov-pass-specs () -> (list str)
   (list "exp.crypto_field25519/ed-comb-entry:1x" "exp.crypto_field25519/scalar-bit:0s"
         "exp.crypto_field25519/x25519-clamp-scalar:0s" "exp.crypto_field25519/x25519-raw:0s"
-        "exp.crypto_field25519/x25519-raw:0s,1s" "exp.crypto_field25519/fp5-mul:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x"
+        "exp.crypto_field25519/x25519-raw:0s,1s" "exp.crypto_field25519/x25519-base-raw:0s"
+        "exp.crypto_field25519/ed-base-encode5:0s"
+        "exp.crypto_field25519/fp5-mul:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x"
         "exp.crypto_field25519/fp5-sqr:0x,1x,2x,3x,4x" "exp.crypto_field25519/fp5-inv:0x,1x,2x,3x,4x"
         "exp.crypto/chacha20-qr-word:1x,2x,3x,4x" "chacha-qr-probe:0x,1x,2x,3x" "exp.crypto/chacha20-block-raw:0s"
         "exp.crypto/poly1305-clamp-limb:0x" "exp.crypto/poly1305-mulred-limb:1x,2x,3x,4x,5x,6x,7x,8x,9x,10x,11x,12x,13x,14x"
