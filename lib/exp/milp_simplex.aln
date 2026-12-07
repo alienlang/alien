@@ -429,12 +429,13 @@
       (let (((m MilpModel) (narrow model)))
         (and (fx= (len x) (len (at m 3))) (point-box? m x integer 0) (check-rows m x integer 0)))))
 
-  ;; Maps the terminal LP result and independently checks original-space feasibility and objective gap.
+  ;; Maps the terminal LP result and independently checks original-space feasibility and objective gap. The gap
+  ;; scale includes the standard objective, which certify-standard used before an offset cancelled its magnitude.
   (def- original-result ((m MilpModel) (o f64-vec) (s f64-vec) (r i32-vec) (rows i32-vec) (f f64-vec)
                         (result LpResult)) -> (res/Result LpResult str)
     (match result
       ((LpInfeasible) (res/Ok (LpInfeasible)))
-      ((LpOptimal z _ y _ d hint)
+      ((LpOptimal z v y _ d hint)
        (match (to-original z o s r nil)
          ((res/Err e) (res/Err e))
          ((res/Ok x)
@@ -444,7 +445,7 @@
              (let* ((obj (ex/dot-upper (at m 3) x)) (bound (ex/add-lower d (ex/dot-lower (at m 3) o)))
                     (gap (abs-f (f64- obj bound))))
                (if (and (primal-feasible? m x nil) (finite-f? obj) (finite-f? bound)
-                        (not (f64> gap (f64* 1e-9 (max-f 1.0 (abs-f obj))))))
+                        (not (f64> gap (f64* 1e-9 (max-f 1.0 (max-f (abs-f obj) (abs-f v)))))))
                  (match (reduced-costs (at m 1) (at m 3) dual)
                    ((res/Err e) (res/Err e))
                    ((res/Ok rc) (res/Ok (LpOptimal x obj dual rc (min-f obj bound) hint))))
