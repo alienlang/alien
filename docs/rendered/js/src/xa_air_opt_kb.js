@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 172 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 208 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2408,6 +2408,11 @@ function xaAirOptKbStReviewChecks(m0, mk, m) {
  * check names.
  */
 function xaAirOptKbSelftest() {
+  return append(xaAirOptKbSelftestCore(), xaAirOptKbF64Selftest());
+}
+
+/** Known-bits fixture checks of xa-air-opt-kb-selftest (transfer agreement, fixture rewrites, review checks). */
+function xaAirOptKbSelftestCore() {
   const tr = xaAirOptKbStChains(xaAirOptKbStChainList(), xaAirOptKbStWords(), null, xaAirOptKbStChains(xaAirOptKbStChainList(), xaAirOptKbStWords(), true, null));
   const pr = xaAirParseStr(xaAirOptKbStSrc());
   if (al_truthy(xaAirErrP(pr))) {
@@ -3409,6 +3414,748 @@ function xaAirOptLUnswitchFn(fn) {
         return xaAirOptLFnCore(xaAirOptRebuildFn(fn, allBlks));
       }
     }
+  }
+}
+
+/** Bit pattern of the binary64 constant 2.0, the multiplier that `l.fmul x 2.0` -> `l.fadd x x` removes. */
+function xaAirOptKbF64TwoBits() {
+  return 4611686018427387904n;
+}
+
+/** 2^52, the weight of the lowest biased-exponent bit of a binary64 pattern. */
+function xaAirOptKbF64P52() {
+  return 4503599627370496n;
+}
+
+/**
+ * Fields `(neg e m)` of a signed 64-bit binary64 pattern: the sign flag, the biased exponent 0..2047 and the 52
+ * significand bits.
+ */
+function xaAirOptKbF64Fields(b) {
+  const neg = al_bool((b < 0n));
+  const mag = (al_truthy(neg) ? (b + xaAirOptKbTwo63()) : b);
+  const e = al_div(mag, xaAirOptKbF64P52());
+  return [neg, e, (mag - (e * xaAirOptKbF64P52()))];
+}
+
+/**
+ * Exact binary64 value of a signed 64-bit pattern, or nil for a NaN pattern. Only power-of-two scaling of an integer
+ * below 2^53 is used (xa-be-a64-f64-ldexp), and every intermediate value is representable, so no step rounds.
+ */
+function xaAirOptKbF64OfBits(b) {
+  const fl = xaAirOptKbF64Fields(b);
+  const e = nth(1n, fl);
+  const m = nth(2n, fl);
+  if (((e === 2047n) && (!(m === 0n)))) {
+    return null;
+  } else {
+    const v = ((e === 2047n) ? f64("inf") : ((e === 0n) ? xaBeA64F64Ldexp(f64(m), -1074n) : xaBeA64F64Ldexp(f64((m + xaAirOptKbF64P52())), (e - 1075n))));
+    if (al_truthy(nth(0n, fl))) {
+      return (v * f64(-1n));
+    } else {
+      return v;
+    }
+  }
+}
+
+/**
+ * Pattern of 1/c for a constant pattern c = +-2^k with -1022 <= k <= 1022 (zero significand, biased exponent e in
+ * 1..2045, so 1/c = +-2^-k has biased exponent 2046 - e and is normal too), or nil for any other pattern.
+ */
+function xaAirOptKbF64RecipPow2(b) {
+  const fl = xaAirOptKbF64Fields(b);
+  const e = nth(1n, fl);
+  if (((!(nth(2n, fl) === 0n)) || (e < 1n) || (e > 2045n))) {
+    return null;
+  } else {
+    const r = ((2046n - e) * xaAirOptKbF64P52());
+    if (al_truthy(nth(0n, fl))) {
+      return (r - xaAirOptKbTwo63());
+    } else {
+      return r;
+    }
+  }
+}
+
+/** Pattern of a folded result, or nil when it is a NaN (whose sign is target-specific). */
+function xaAirOptKbF64Result(r) {
+  if ((r === r)) {
+    return xaBeA64F64ToBits(r);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Folds `l.fadd`/`l.fsub`/`l.fmul`/`l.fdiv` over two constant patterns with the compiler's IEEE-754 arithmetic, or
+ * nil when an operand or the result is a NaN.
+ */
+function xaAirOptKbF64Bin(opstr, ba, bb) {
+  const x = xaAirOptKbF64OfBits(ba);
+  const y = xaAirOptKbF64OfBits(bb);
+  if (((x === null) || (y === null))) {
+    return null;
+  } else if (al_equal(opstr, "l.fadd")) {
+    return xaAirOptKbF64Result((x + y));
+  } else if (al_equal(opstr, "l.fsub")) {
+    return xaAirOptKbF64Result((x - y));
+  } else if (al_equal(opstr, "l.fmul")) {
+    return xaAirOptKbF64Result((x * y));
+  } else {
+    return xaAirOptKbF64Result((x / y));
+  }
+}
+
+/**
+ * Folds `l.fsqrt` of a constant pattern (correctly rounded on every host; sqrt(-0) = -0), or nil for a NaN operand or
+ * a negative one (NaN result).
+ */
+function xaAirOptKbF64Sqrt(ba) {
+  const x = xaAirOptKbF64OfBits(ba);
+  if ((x === null)) {
+    return null;
+  } else {
+    return xaAirOptKbF64Result(f64sqrt(x));
+  }
+}
+
+/**
+ * Truth ('true or 'false) of `l.fcmp pred` over two non-NaN constant patterns, or nil for a NaN operand or an unknown
+ * predicate. With no NaN, every ordered and unordered predicate reduces to the plain comparison (x <= y is not y < x).
+ */
+function xaAirOptKbF64Cmp(pred, ba, bb) {
+  const x = xaAirOptKbF64OfBits(ba);
+  const y = xaAirOptKbF64OfBits(bb);
+  if (((x === null) || (y === null))) {
+    return null;
+  } else if ((al_equal(pred, "olt") || al_equal(pred, "lt"))) {
+    if ((x < y)) {
+      return sym("true");
+    } else {
+      return sym("false");
+    }
+  } else if ((al_equal(pred, "ogt") || al_equal(pred, "gt"))) {
+    if ((y < x)) {
+      return sym("true");
+    } else {
+      return sym("false");
+    }
+  } else if ((al_equal(pred, "ole") || al_equal(pred, "le"))) {
+    if ((y < x)) {
+      return sym("false");
+    } else {
+      return sym("true");
+    }
+  } else if ((al_equal(pred, "oge") || al_equal(pred, "ge"))) {
+    if ((x < y)) {
+      return sym("false");
+    } else {
+      return sym("true");
+    }
+  } else if ((al_equal(pred, "oeq") || al_equal(pred, "eq") || al_equal(pred, "ueq"))) {
+    if ((x === y)) {
+      return sym("true");
+    } else {
+      return sym("false");
+    }
+  } else if ((al_equal(pred, "one") || al_equal(pred, "une") || al_equal(pred, "ne"))) {
+    if ((x === y)) {
+      return sym("false");
+    } else {
+      return sym("true");
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Constant pattern of an operand under the constant map cm (an `f64` SSA name -> its pattern), or nil. */
+function xaAirOptKbF64Opnd(op, cm) {
+  if (al_eq(xaAirVOpTag(op), sym("var"))) {
+    return (cm.get(xaAirVOpArg1(op)) ?? null);
+  } else {
+    return null;
+  }
+}
+
+/** Pattern an instruction defines when it is an `f64` constant `(l.bitcast (type f64) (i BITS))`, or nil. */
+function xaAirOptKbF64ConstOf(ins, opstr) {
+  const args = xaAirInstArgs(ins);
+  const ds = xaAirInstDsts(ins);
+  if ((al_equal(opstr, "l.bitcast") &&
+    pairp(ds) &&
+    (tail(ds) === null) &&
+    al_equal(al_str(xaAirVDstType(head(ds))), "f64") &&
+    pairp(args) &&
+    pairp(tail(args)) &&
+    (tail(tail(args)) === null) &&
+    al_eq(xaAirVOpTag(head(args)), sym("imm-type")) &&
+    al_equal(al_str(xaAirVOpArg1(head(args))), "f64") &&
+    al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i")) &&
+    numberp(xaAirVOpArg1(nth(1n, args))) &&
+    (!(f64p(xaAirVOpArg1(nth(1n, args))))) &&
+    al_truthy(xaAirOptKbWordP(xaAirVOpArg1(nth(1n, args)))))) {
+    return xaAirVOpArg1(nth(1n, args));
+  } else {
+    return null;
+  }
+}
+
+/** True for the float ops this section rewrites. */
+function xaAirOptKbF64OpP(opstr) {
+  return (
+    al_equal(opstr, "l.fdiv") ||
+    (
+      al_equal(opstr, "l.fmul") ||
+      (
+        al_equal(opstr, "l.fadd") ||
+        (al_equal(opstr, "l.fsub") || (al_equal(opstr, "l.fsqrt") || al_equal(opstr, "l.fcmp")))
+      )
+    )
+  );
+}
+
+/**
+ * Scan of insts[i..n) adding every `f64` constant to cm and setting the flag once a rewritable float op appears;
+ * returns `(cm . flag)`.
+ */
+/** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n */
+function xaAirOptKbF64ScanInsts(insts, i, n, cm, flag) {
+  if ((i >= n)) {
+    return cons(cm, flag);
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op = xaAirInstOp(ins);
+    const opstr = (stringp(op) ? op : al_str(op));
+    const c = (
+      ((al_len(opstr) < 4n) || (!(al_at(opstr, 2n) === 98n)))
+        ? null
+        : xaAirOptKbF64ConstOf(ins, opstr)
+    );
+    return xaAirOptKbF64ScanInsts(insts, al_wrap((i + 1n)), n, ((c === null) ? cm : mapPut(cm, xaAirVDstName(head(xaAirInstDsts(ins))), c)), (
+      al_truthy(flag)
+        ? flag
+        : ((al_len(opstr) >= 5n) ? ((al_at(opstr, 2n) === 102n) ? xaAirOptKbF64OpP(opstr) : null) : null)
+    ));
+  }
+}
+
+/** xa-air-opt-kb-f64-scan-insts over blocks[b..nb). */
+/** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb */
+function xaAirOptKbF64Scan(blocks, b, nb, cm, flag) {
+  if ((b >= nb)) {
+    return cons(cm, flag);
+  } else {
+    const insts = xaAirBlkInsts(al_vec_ref(blocks, b));
+    const r = xaAirOptKbF64ScanInsts(insts, 0n, al_len(insts), cm, flag);
+    return xaAirOptKbF64Scan(blocks, al_wrap((b + 1n)), nb, head(r), tail(r));
+  }
+}
+
+/** `f64` constant instruction defining dsts as the pattern bits, keeping the replaced instruction's source. */
+function xaAirOptKbF64ConstInst(dsts, bits, isrc) {
+  return xaAirMkInst(dsts, "l.bitcast", [[sym("imm-type"), "f64"], [sym("imm-i"), bits]], null, isrc, null);
+}
+
+/**
+ * Rewrite of one binary `f64` op (dst d, operands a and b): a folded constant (outside loops, lp nil), `x / 2^k` as
+ * `x * 2^-k` (with a fresh constant from tmp) or `x * 2.0` as `x + x`. Returns `(acc cm tmp)` with the replacement
+ * prepended to the reversed list acc, or nil when the instruction stays.
+ */
+function xaAirOptKbF64RwBin(ins, opstr, d, a, b, cm, valtbl, tmp, acc, lp) {
+  const ca = xaAirOptKbF64Opnd(a, cm);
+  const cb = xaAirOptKbF64Opnd(b, cm);
+  const dsts = xaAirInstDsts(ins);
+  const isrc = xaAirInstSrc(ins);
+  const fv = ((al_truthy(lp) || (ca === null) || (cb === null)) ? null : xaAirOptKbF64Bin(opstr, ca, cb));
+  const rb = (
+    ((!(fv === null)) || (cb === null) || (!(al_equal(opstr, "l.fdiv"))))
+      ? null
+      : xaAirOptKbF64RecipPow2(cb)
+  );
+  if ((!(fv === null))) {
+    return [cons(xaAirOptKbF64ConstInst(dsts, fv, isrc), acc), mapPut(cm, d, fv), tmp];
+  } else if ((!(rb === null))) {
+    const fr = xaAirOptFreshVar("kf_", tmp, valtbl);
+    return [
+      cons(
+        xaAirMkInst(
+          dsts,
+          "l.fmul",
+          [a, [sym("var"), head(fr)]],
+          xaAirInstFacts(ins),
+          isrc,
+          xaAirInstAttrs(ins)
+        ),
+        cons(xaAirOptKbF64ConstInst([[head(fr), "f64"]], rb, isrc), acc)
+      ),
+      cm,
+      tail(fr)
+    ];
+  } else if ((!(al_equal(opstr, "l.fmul")))) {
+    return null;
+  } else if (((!(cb === null)) && (cb === xaAirOptKbF64TwoBits()))) {
+    return [
+      cons(xaAirMkInst(dsts, "l.fadd", [a, a], xaAirInstFacts(ins), isrc, xaAirInstAttrs(ins)), acc),
+      cm,
+      tmp
+    ];
+  } else if (((!(ca === null)) && (ca === xaAirOptKbF64TwoBits()))) {
+    return [
+      cons(xaAirMkInst(dsts, "l.fadd", [b, b], xaAirInstFacts(ins), isrc, xaAirInstAttrs(ins)), acc),
+      cm,
+      tmp
+    ];
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Rewrite of one instruction (see xa-air-opt-kb-f64-rw-bin; `l.fsqrt` folds outside loops, `l.fcmp` anywhere).
+ * Returns `(acc cm tmp)` or nil when the instruction stays.
+ */
+function xaAirOptKbF64Rw(ins, cm, valtbl, tmp, acc, lp) {
+  const ds = xaAirInstDsts(ins);
+  const dn = ((pairp(ds) && (tail(ds) === null)) ? xaAirVDstName(head(ds)) : null);
+  const dty = ((dn === null) ? "" : al_str(xaAirVDstType(head(ds))));
+  const op = xaAirInstOp(ins);
+  const opstr = (stringp(op) ? op : al_str(op));
+  const args = xaAirInstArgs(ins);
+  const na = xaListLen(args);
+  if (((dn === null) ||
+    (al_len(opstr) < 6n) ||
+    (!(al_at(opstr, 2n) === 102n)) ||
+    (!al_truthy(xaAirOptKbF64OpP(opstr))))) {
+    return null;
+  } else if (al_equal(opstr, "l.fcmp")) {
+    const tv = (
+      (al_equal(dty, "b1") &&
+        (na === 3n) &&
+        al_eq(xaAirVOpTag(head(args)), sym("imm-sym")) &&
+        (!(xaAirOptKbF64Opnd(nth(1n, args), cm) === null)) &&
+        (!(xaAirOptKbF64Opnd(nth(2n, args), cm) === null)))
+        ? xaAirOptKbF64Cmp(al_str(xaAirVOpArg1(head(args))), xaAirOptKbF64Opnd(nth(1n, args), cm), xaAirOptKbF64Opnd(nth(2n, args), cm))
+        : null
+    );
+    if ((tv === null)) {
+      return null;
+    } else {
+      return [
+        cons(xaAirOptLB1FoldInst(ds, xaAirInstSrc(ins), xaAirInstAttrs(ins), al_eq(tv, sym("true"))), acc),
+        cm,
+        tmp
+      ];
+    }
+  } else if ((!(al_equal(dty, "f64")))) {
+    return null;
+  } else if (al_equal(opstr, "l.fsqrt")) {
+    const ca = (((na === 1n) && (!al_truthy(lp))) ? xaAirOptKbF64Opnd(head(args), cm) : null);
+    const fv = ((ca === null) ? null : xaAirOptKbF64Sqrt(ca));
+    if ((fv === null)) {
+      return null;
+    } else {
+      return [cons(xaAirOptKbF64ConstInst(ds, fv, xaAirInstSrc(ins)), acc), mapPut(cm, dn, fv), tmp];
+    }
+  } else if ((na === 2n)) {
+    return xaAirOptKbF64RwBin(ins, opstr, dn, head(args), nth(1n, args), cm, valtbl, tmp, acc, lp);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Rewrites insts[i..n) under cm (lp: the block lies on a cycle); returns `(insts-or-nil cm tmp)`, the new vector
+ * being nil when nothing changed.
+ */
+/** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n */
+function xaAirOptKbF64RwInsts(insts, i, n, cm, valtbl, tmp, acc, chg, lp) {
+  if ((i >= n)) {
+    return [(al_truthy(chg) ? xaAirListToVec(reverse(acc)) : null), cm, tmp];
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const r = xaAirOptKbF64Rw(ins, cm, valtbl, tmp, acc, lp);
+    if ((r === null)) {
+      return xaAirOptKbF64RwInsts(insts, al_wrap((i + 1n)), n, cm, valtbl, tmp, cons(ins, acc), chg, lp);
+    } else {
+      return xaAirOptKbF64RwInsts(insts, al_wrap((i + 1n)), n, nth(1n, r), valtbl, nth(2n, r), head(r), true, lp);
+    }
+  }
+}
+
+/**
+ * True when insts[i..n) hold an `f64` arithmetic op or square root whose operands are all constants under cm (a
+ * fold candidate).
+ */
+/** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n */
+function xaAirOptKbF64CcP(insts, i, n, cm) {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const opstr = al_str(xaAirInstOp(ins));
+    const args = xaAirInstArgs(ins);
+    if ((al_truthy(xaAirOptKbF64OpP(opstr)) &&
+      (!(al_equal(opstr, "l.fcmp"))) &&
+      pairp(args) &&
+      (!(xaAirOptKbF64Opnd(head(args), cm) === null)) &&
+      ((tail(args) === null) || (!(xaAirOptKbF64Opnd(nth(1n, args), cm) === null))))) {
+      return true;
+    } else {
+      return xaAirOptKbF64CcP(insts, al_wrap((i + 1n)), n, cm);
+    }
+  }
+}
+
+/**
+ * Rewrites the reachable blocks in reverse post-order, so a constant folded in a dominator feeds its users; returns
+ * the block index -> rewritten block map. Arithmetic folds only in blocks off every cycle: inside a loop, LICM already
+ * computes an invariant constant expression once in the preheader, while a folded constant becomes an optional move
+ * that LICM's register-pressure budget may keep in the loop, rematerialized on every iteration.
+ */
+/** @param {readonly unknown[]} blocks */
+function xaAirOptKbF64RwBlks(rpo, blocks, blkidx, cm, valtbl, tmp, blksM) {
+  if ((rpo === null)) {
+    return blksM;
+  } else {
+    const b = head(rpo);
+    const blk = al_vec_ref(blocks, b);
+    const insts = xaAirBlkInsts(blk);
+    const lp = (
+      al_truthy(xaAirOptKbF64CcP(insts, 0n, al_len(insts), cm))
+        ? xaAirOptLicmSinkCycP(xaAirOptBlkSuccsOpt(blk, blkidx, null), b, -1n, new Map(), blocks, blkidx)
+        : null
+    );
+    const r = xaAirOptKbF64RwInsts(insts, 0n, al_len(insts), cm, valtbl, tmp, null, null, lp);
+    return xaAirOptKbF64RwBlks(tail(rpo), blocks, blkidx, nth(1n, r), valtbl, nth(2n, r), (
+      (head(r) === null)
+        ? blksM
+        : mapPut(blksM, head(rpo), xaAirMkBlk(
+          xaAirBlkId(blk),
+          xaAirBlkName(blk),
+          xaAirBlkParams(blk),
+          head(r),
+          xaAirBlkTerm(blk),
+          xaAirBlkAttrs(blk)
+        ))
+    ));
+  }
+}
+
+/**
+ * Exact f64 constant folding and strength reduction over one `loop-opt` function (see the section header): returns
+ * the rebuilt function, or fn itself when it has no `f64` constant feeding a rewritable float op.
+ */
+function xaAirOptKbF64Fn(fn) {
+  const blocks = xaAirFnBlocks(fn);
+  const nb = (vecp(blocks) ? al_len(blocks) : 0n);
+  const sc = (
+    ((nb === 0n) || (!(al_truthy(xaAirOptLicmTagP(xaAirFnAttrs(fn), "loop-opt")))))
+      ? null
+      : xaAirOptKbF64Scan(blocks, 0n, nb, new Map(), null)
+  );
+  if (((sc === null) || (tail(sc) === null) || (al_len(head(sc)) === 0n))) {
+    return fn;
+  } else {
+    const blkidx = xaAirFnBlkidx(fn);
+    const rpo = head(xaAirOptBlksRpoOpt(blocks, blkidx, xaAirOptHasHandlerP(blocks, 0n, nb)));
+    const bm = xaAirOptKbF64RwBlks(rpo, blocks, blkidx, head(sc), xaAirFnValtbl(fn), 0n, new Map());
+    if ((al_len(bm) === 0n)) {
+      return fn;
+    } else {
+      return xaAirOptRebuildFnBi(fn, xaAirOptHMergeBlks(blocks, 0n, nb, bm, null), blkidx);
+    }
+  }
+}
+
+/**
+ * Non-NaN bit patterns the f64 self-test round-trips: both zeros, the smallest and largest positive subnormals,
+ * the smallest normal, +-1.0, 0.1, 1e-300, 2^1023, +-DBL_MAX, both infinities and the smallest negative subnormal.
+ */
+function xaAirOptKbF64StPats() {
+  return [
+    0n,
+    -9223372036854775808n,
+    1n,
+    4503599627370495n,
+    4503599627370496n,
+    4607182418800017408n,
+    -4616189618054758400n,
+    4591870180066957722n,
+    118622047889322841n,
+    9214364837600034816n,
+    9218868437227405311n,
+    -4503599627370497n,
+    9218868437227405312n,
+    -4503599627370496n,
+    -9223372036854775807n
+  ];
+}
+
+/** NaN bit patterns (quiet, signaling, negative quiet, all ones): none may decode or fold. */
+function xaAirOptKbF64StNans() {
+  return [9221120237041090560n, 9218868437227405313n, -2251799813685248n, -1n];
+}
+
+/** Failing pattern of a list whose decode and re-encode is not the identity, or nil. */
+function xaAirOptKbF64StRt(ps) {
+  if ((ps === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const v = xaAirOptKbF64OfBits(head(ps));
+    return (al_bool((!(v === null))) && al_bool((xaBeA64F64ToBits(v) === head(ps))));
+  })())) {
+    return xaAirOptKbF64StRt(tail(ps));
+  } else {
+    return head(ps);
+  }
+}
+
+/** True when no pattern of the list decodes (all are NaNs). */
+function xaAirOptKbF64StNanP(ps) {
+  if ((ps === null)) {
+    return true;
+  } else if ((xaAirOptKbF64OfBits(head(ps)) === null)) {
+    return xaAirOptKbF64StNanP(tail(ps));
+  } else {
+    return null;
+  }
+}
+
+/** Pattern of +-2^k for -1074 <= k <= 1023 (negative when neg). */
+/** @param {bigint} k */
+function xaAirOptKbF64StPow2(k, neg) {
+  const m = (
+    (k >= -1022n)
+      ? (al_wrap((k + 1023n)) * xaAirOptKbF64P52())
+      : xaAirOptKbPow2(al_wrap((k + 1074n)))
+  );
+  if (al_truthy(neg)) {
+    return (m - xaAirOptKbTwo63());
+  } else {
+    return m;
+  }
+}
+
+/** True when, for every x pattern, x / c and x * c' have equal bits, x * 2 equals x + x, and c' is 1/c for c = +-2^k. */
+function xaAirOptKbF64StIdentP(xs, c, rc) {
+  if ((xs === null)) {
+    return true;
+  } else {
+    const x = xaAirOptKbF64OfBits(head(xs));
+    const cv = xaAirOptKbF64OfBits(c);
+    const rv = xaAirOptKbF64OfBits(rc);
+    return (
+      (xaBeA64F64ToBits((x / cv)) === xaBeA64F64ToBits((x * rv)))
+        ? (
+          (xaBeA64F64ToBits((x * f64(2n))) === xaBeA64F64ToBits((x + x)))
+            ? xaAirOptKbF64StIdentP(tail(xs), c, rc)
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/** True when every exponent k of ks (and -k) has a reciprocal pattern 2^-k that also satisfies the identities. */
+function xaAirOptKbF64StRecipP(ks, neg) {
+  if ((ks === null)) {
+    return true;
+  } else {
+    const c = xaAirOptKbF64StPow2(head(ks), neg);
+    const rc = xaAirOptKbF64RecipPow2(c);
+    return (
+      (!(rc === null))
+        ? (
+          (rc === xaAirOptKbF64StPow2(al_wrap((0n - head(ks))), neg))
+            ? (
+              al_truthy(xaAirOptKbF64StIdentP(xaAirOptKbF64StPats(), c, rc))
+                ? xaAirOptKbF64StRecipP(tail(ks), neg)
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/**
+ * Fixture functions of the f64 folding self-test: reducible and irreducible divisions, doubling, constant folds
+ * (finite, subnormal, overflowing, signed-zero) and NaN-producing operations that must stay, and a folded compare.
+ */
+function xaAirOptKbF64StSrc() {
+  return ("(air-module kbf_st\n" + "  (func kbf_div ((x f64)) -> (f64)\n" + "    (attrs loop-opt)\n" + "    (block entry ((x f64))\n" + "      (= (c2 f64) (l.bitcast (type f64) (i 4611686018427387904)))\n" + "      (= (q1 f64) (l.fdiv x c2))\n" + "      (= (cq f64) (l.bitcast (type f64) (i -4625196817309499392)))\n" + "      (= (q2 f64) (l.fdiv q1 cq))\n" + "      (= (c3 f64) (l.bitcast (type f64) (i 4613937818241073152)))\n" + "      (= (q3 f64) (l.fdiv q2 c3))\n" + "      (= (cb f64) (l.bitcast (type f64) (i 9214364837600034816)))\n" + "      (= (q4 f64) (l.fdiv q3 cb))\n" + "      (= (cs f64) (l.bitcast (type f64) (i 2251799813685248)))\n" + "      (= (q5 f64) (l.fdiv q4 cs))\n" + "      (= (cz f64) (l.bitcast (type f64) (i -9223372036854775808)))\n" + "      (= (q6 f64) (l.fdiv q5 cz))\n" + "      (= (q7 f64) (l.fdiv c2 q6))\n" + "      (ret q7)))\n" + "  (func kbf_mul ((x f64)) -> (f64)\n" + "    (attrs loop-opt)\n" + "    (block entry ((x f64))\n" + "      (= (c2 f64) (l.bitcast (type f64) (i 4611686018427387904)))\n" + "      (= (m1 f64) (l.fmul x c2))\n" + "      (= (m2 f64) (l.fmul c2 m1))\n" + "      (= (c3 f64) (l.bitcast (type f64) (i 4613937818241073152)))\n" + "      (= (m3 f64) (l.fmul m2 c3))\n" + "      (ret m3)))\n" + "  (func kbf_fold () -> (f64)\n" + "    (attrs loop-opt)\n" + "    (block entry ()\n" + "      (= (a f64) (l.bitcast (type f64) (i 4609434218613702656)))\n" + "      (= (b f64) (l.bitcast (type f64) (i 4611686018427387904)))\n" + "      (= (c f64) (l.bitcast (type f64) (i 4613937818241073152)))\n" + "      (= (p f64) (l.fmul b c))\n" + "      (= (s f64) (l.fadd a p))\n" + "      (= (o1 f64) (l.bitcast (type f64) (i 4591870180066957722)))\n" + "      (= (o2 f64) (l.bitcast (type f64) (i 4596373779694328218)))\n" + "      (= (o3 f64) (l.fadd o1 o2))\n" + "      (= (g f64) (l.bitcast (type f64) (i 4612248968380809216)))\n" + "      (= (sq f64) (l.fsqrt g))\n" + "      (= (d f64) (l.fdiv s sq))\n" + "      (= (e f64) (l.fsub d o3))\n" + "      (ret e)))\n" + "  (func kbf_edge () -> (f64)\n" + "    (attrs loop-opt)\n" + "    (block entry ()\n" + "      (= (mn f64) (l.bitcast (type f64) (i 4503599627370496)))\n" + "      (= (c4 f64) (l.bitcast (type f64) (i 4616189618054758400)))\n" + "      (= (sn f64) (l.fdiv mn c4))\n" + "      (= (h f64) (l.bitcast (type f64) (i 9094988921128908188)))\n" + "      (= (ov f64) (l.fmul h h))\n" + "      (= (nz f64) (l.bitcast (type f64) (i -9223372036854775808)))\n" + "      (= (zz f64) (l.fadd nz nz))\n" + "      (= (z f64) (l.bitcast (type f64) (i 0)))\n" + "      (= (nn f64) (l.fdiv z z))\n" + "      (= (iv f64) (l.bitcast (type f64) (i 9218868437227405312)))\n" + "      (= (ni f64) (l.fsub iv iv))\n" + "      (= (m1 f64) (l.bitcast (type f64) (i -4616189618054758400)))\n" + "      (= (sr f64) (l.fsqrt m1))\n" + "      (= (qn f64) (l.bitcast (type f64) (i 9221120237041090561)))\n" + "      (= (pn f64) (l.fadd qn z))\n" + "      (= (t1 f64) (l.fadd sn ov))\n" + "      (= (t2 f64) (l.fadd t1 zz))\n" + "      (= (t3 f64) (l.fadd t2 nn))\n" + "      (= (t4 f64) (l.fadd t3 ni))\n" + "      (= (t5 f64) (l.fadd t4 sr))\n" + "      (= (t6 f64) (l.fadd t5 pn))\n" + "      (ret t6)))\n" + "  (func kbf_cmp () -> (i64)\n" + "    (attrs loop-opt)\n" + "    (block entry ()\n" + "      (= (a f64) (l.bitcast (type f64) (i 4609434218613702656)))\n" + "      (= (b f64) (l.bitcast (type f64) (i 4611686018427387904)))\n" + "      (= (k1 b1) (l.fcmp (sym olt) a b))\n" + "      (= (k2 b1) (l.fcmp (sym oge) a b))\n" + "      (= (one i64) (l.add (i 1) (i 0)))\n" + "      (= (two i64) (l.add (i 2) (i 0)))\n" + "      (br k1 yes no))\n" + "    (block yes () (ret one))\n" + "    (block no () (ret two))))\n");
+}
+
+/** Number of instructions of function fname in module m whose op is op, after xa-air-opt-kb-f64-fn. */
+/** @returns {bigint} */
+function xaAirOptKbF64StOps(m, fname, op) {
+  const fn = xaAirOptLicmStFindFn(m, fname);
+  if ((fn === null)) {
+    return -1n;
+  } else {
+    const bs = xaAirFnBlocks(fn);
+    return xaAirOptKbStCountOp(bs, 0n, al_len(bs), op, 0n);
+  }
+}
+
+/** Constant pattern now defining dn in function fname of module m, or nil when dn is not an `f64` constant. */
+function xaAirOptKbF64StBits(m, fname, dn) {
+  const ins = xaAirOptKbStDef(m, fname, dn);
+  if ((ins === null)) {
+    return null;
+  } else {
+    return xaAirOptKbF64ConstOf(ins, al_str(xaAirInstOp(ins)));
+  }
+}
+
+/** True when an instruction of function fname multiplies by an `f64` constant of pattern bits. */
+function xaAirOptKbF64StMulByP(m, fname, bits) {
+  const fn = xaAirOptLicmStFindFn(m, fname);
+  return (
+    (!(fn === null))
+      ? xaAirOptKbF64StMulInstsP(xaAirBlkInsts(al_vec_ref(xaAirFnBlocks(fn), 0n)), 0n, m, fname, bits)
+      : null
+  );
+}
+
+/** xa-air-opt-kb-f64-st-mul-by-p over insts[i..]. */
+/** @param {readonly unknown[]} insts @param {bigint} i */
+function xaAirOptKbF64StMulInstsP(insts, i, m, fname, bits) {
+  if ((i >= al_len(insts))) {
+    return null;
+  } else if ((al_equal(al_str(xaAirInstOp(al_vec_ref(insts, i))), "l.fmul") &&
+    al_truthy((() => {
+      const a1 = nth(1n, xaAirInstArgs(al_vec_ref(insts, i)));
+      return (
+        al_eq(xaAirVOpTag(a1), sym("var")) &&
+        al_equal(xaAirOptKbF64StBits(m, fname, xaAirVOpArg1(a1)), bits)
+      );
+    })()))) {
+    return true;
+  } else {
+    return xaAirOptKbF64StMulInstsP(insts, al_wrap((i + 1n)), m, fname, bits);
+  }
+}
+
+/**
+ * f64 folding self-test: exact pattern decoding, the reciprocal rule and its identities on the host's own IEEE-754
+ * arithmetic (signed zeros, subnormals, DBL_MAX and infinities included), and the fixture's rewrites. Returns the
+ * failing check names.
+ */
+function xaAirOptKbF64Selftest() {
+  const pr = xaAirParseStr(xaAirOptKbF64StSrc());
+  const m0 = (al_truthy(xaAirErrP(pr)) ? null : tail(pr));
+  const m = (
+    (m0 === null)
+      ? null
+      : xaAirMkMod(
+        xaAirModName(m0),
+        xaAirModData(m0),
+        xaAirOptKbF64StFns(xaAirModFuncs(m0), null),
+        xaAirModAttrs(m0)
+      )
+  );
+  const ks = [1n, 2n, 3n, 100n, 1022n, 0n];
+  if ((m === null)) {
+    return ["kbf-parse"];
+  } else {
+    return xaAirOptLicmStFails(
+      [
+        xaAirOptKbStCheck(al_bool((xaAirOptKbF64StRt(xaAirOptKbF64StPats()) === null)), "kbf-roundtrip"),
+        xaAirOptKbStCheck(xaAirOptKbF64StNanP(xaAirOptKbF64StNans()), "kbf-nan-no-decode"),
+        xaAirOptKbStCheck((
+          al_truthy(xaAirOptKbF64StRecipP(ks, null))
+            ? (
+              al_truthy(xaAirOptKbF64StRecipP(ks, true))
+                ? (
+                  al_truthy(xaAirOptKbF64StRecipP([-1n, -3n, -100n, -1022n], null))
+                    ? xaAirOptKbF64StRecipP([-1n, -3n, -100n, -1022n], true)
+                    : null
+                )
+                : null
+            )
+            : null
+        ), "kbf-recip-identities"),
+        xaAirOptKbStCheck((
+          al_bool((xaAirOptKbF64RecipPow2(9214364837600034816n) === null)) &&
+          (
+            al_bool((xaAirOptKbF64RecipPow2(2251799813685248n) === null)) &&
+            (
+              al_bool((xaAirOptKbF64RecipPow2(4613937818241073152n) === null)) &&
+              (
+                al_bool((xaAirOptKbF64RecipPow2(-9223372036854775808n) === null)) &&
+                al_bool((xaAirOptKbF64RecipPow2(9218868437227405312n) === null))
+              )
+            )
+          )
+        ), "kbf-recip-rejects"),
+        xaAirOptKbStCheck(al_bool((!(head(xaAirVerifyMod(m0)) === null))), "kbf-fixture-verify"),
+        xaAirOptKbStCheck(al_bool((!(head(xaAirVerifyMod(m)) === null))), "kbf-out-verify"),
+        xaAirOptKbStCheck((
+          (xaAirOptKbF64StOps(m, "kbf_div", "l.fdiv") === 5n)
+            ? (
+              (xaAirOptKbF64StOps(m, "kbf_div", "l.fmul") === 2n)
+                ? (
+                  al_truthy(xaAirOptKbF64StMulByP(m, "kbf_div", 4602678819172646912n))
+                    ? xaAirOptKbF64StMulByP(m, "kbf_div", -4607182418800017408n)
+                    : null
+                )
+                : null
+            )
+            : null
+        ), "kbf-div-pow2"),
+        xaAirOptKbStCheck((
+          al_bool((xaAirOptKbF64StOps(m, "kbf_mul", "l.fadd") === 2n)) &&
+          al_bool((xaAirOptKbF64StOps(m, "kbf_mul", "l.fmul") === 1n))
+        ), "kbf-mul2-add"),
+        xaAirOptKbStCheck((
+          al_equal(xaAirOptKbF64StBits(m, "kbf_fold", "s"), 4620130267728707584n) &&
+          (
+            al_equal(xaAirOptKbF64StBits(m, "kbf_fold", "o3"), 4599075939470750516n) &&
+            (
+              al_equal(xaAirOptKbF64StBits(m, "kbf_fold", "sq"), 4609434218613702656n) &&
+              al_equal(xaAirOptKbF64StBits(m, "kbf_fold", "e"), 4616977747989548237n)
+            )
+          )
+        ), "kbf-fold-chain"),
+        xaAirOptKbStCheck((
+          al_equal(xaAirOptKbF64StBits(m, "kbf_edge", "sn"), 1125899906842624n) &&
+          (
+            al_equal(xaAirOptKbF64StBits(m, "kbf_edge", "ov"), 9218868437227405312n) &&
+            (
+              al_equal(xaAirOptKbF64StBits(m, "kbf_edge", "zz"), -9223372036854775808n) &&
+              (
+                al_bool((xaAirOptKbF64StBits(m, "kbf_edge", "nn") === null)) &&
+                (
+                  al_bool((xaAirOptKbF64StBits(m, "kbf_edge", "ni") === null)) &&
+                  (
+                    al_bool((xaAirOptKbF64StBits(m, "kbf_edge", "sr") === null)) &&
+                    al_bool((xaAirOptKbF64StBits(m, "kbf_edge", "pn") === null))
+                  )
+                )
+              )
+            )
+          )
+        ), "kbf-fold-edges"),
+        xaAirOptKbStCheck((
+          al_truthy(xaAirOptKbStFoldedP(m, "kbf_cmp", "k1"))
+            ? xaAirOptKbStFoldedP(m, "kbf_cmp", "k2")
+            : null
+        ), "kbf-fcmp-fold")
+      ],
+      null
+    );
+  }
+}
+
+/** xa-air-opt-kb-f64-fn over a function list. */
+function xaAirOptKbF64StFns(fns, acc) {
+  if ((fns === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirOptKbF64StFns(tail(fns), cons(xaAirOptKbF64Fn(head(fns)), acc));
   }
 }
 
