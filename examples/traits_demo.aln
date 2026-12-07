@@ -1,11 +1,15 @@
-;;; examples/traits_demo.aln -- Wave-T9C & Wave-T15 traits, associated types & structural records showcase
+;;; examples/traits_demo.aln -- Wave-T9C, Wave-T15 & Wave-T18B traits, associated types, records & dyn showcase
 ;;; Showcases: (trait (Ord a)) and (trait (Show a)) declarations, (impl ...) blocks for i64, str and
 ;;; a named (struct Score ...), one generic tail-recursive bottom-up merge sort reused at all three
 ;;; element types, a constrained (clamp (a Ord)), an effect-polymorphic (map-sorted (a Ord) !e),
 ;;; Wave-T15 multi-parameter (trait (Convert a b)), associated-type (trait (Seq c) (:type Elem)),
-;;; structural records with optional keys and row polymorphism, and inline ensures contracts. Every
-;;; trait call is monomorphized at compile time into a direct call to its impl, so the program carries
-;;; zero runtime dictionary or vtable overhead.
+;;; structural records with optional keys and row polymorphism, inline ensures contracts, and the
+;;; Wave-T18B effect-polymorphic (trait (Store s !e)) with an effect-preserving parameterized impl
+;;; and object-safe (dyn Trait) existentials built with pack-dyn. Every static trait call is
+;;; monomorphized at compile time into a direct call to its impl; only an explicit (dyn Trait) call
+;;; dispatches at run time, through one slot of its pack's inline vtable.
+;;; The effectful (!fs-ro) Store impl lives in examples/traits_fs_demo.aln, since --caps none refuses
+;;; any capability-declaring function in this module.
 ;;; Run: build/alien --strict-types --caps none --file examples/traits_demo.aln --run main
 
 ;; Named record ordered by points first and tag second, showing traits over a user struct type.
@@ -192,7 +196,60 @@
   -> (record (:tag str) &open r)
   (put rec ':tag tag))
 
-;; One generic sort, one generic clamp, an effect-polymorphic map, and the Wave-T15 demos.
+;; ---------------------------------------------------------------------------
+;; Wave-T18B showcase: effect-polymorphic traits and (dyn Trait) existentials
+;; ---------------------------------------------------------------------------
+
+;; Key-value source whose lookups perform effect !e: each impl binds !e, to !pure for an in-memory map or
+;; to a capability for an effectful source (the !fs-ro FileStore of examples/traits_fs_demo.aln).
+(trait (Store s !e)
+  (store-get ((x s) (k str)) -> (? str) !e))
+
+;; Pure in-memory store.
+(struct MemStore (m (map str str)))
+
+;; Overlay store: a pure top map consulted before a base store of any type and any effects.
+(struct (Layered s) (top (map str str)) (base s))
+
+(impl (Store MemStore)
+  ;; Plain map lookup, so this instance binds !e to !pure.
+  (def store-get ((x MemStore) (k str)) -> (? str) (get (MemStore-m x) k)))
+
+(impl (s !e :where (Store s !e)) (Store (Layered s) !e)
+  ;; Top map first, then the base store, so the instance has exactly the base's effects.
+  (def store-get ((x (Layered s)) (k str)) -> (? str) !e
+    (let ((h (get (Layered-top x) k))) (if h h (store-get (Layered-base x) k)))))
+
+;; Effect-polymorphic lookup with a default: each specialization takes its store's effects, so the pure
+;; instances below run under --caps none and an effectful store requires its capability at the caller.
+(def (fetch-or a !e :where (Store a !e)) ((st a) (k str) (d str)) -> str !e
+  (let ((v (store-get st k))) (if v v d)))
+
+;; Joins a heterogeneous list of (dyn Show) trait objects, each dispatched through its own pack's vtable.
+(def- show-dyns ((xs (list (dyn Show))) (acc str)) -> str
+  (if (null xs)
+    acc
+    (show-dyns (cdr xs) (let ((s (show (car xs)))) (if (equal acc "") s (cat acc "," s))))))
+
+;; First store in a (dyn Store) chain holding k, or d; one loop serves packs of different concrete types.
+(def- dyn-fetch ((xs (list (dyn Store))) (k str) (d str)) -> str
+  (if (null xs)
+    d
+    (let ((v (store-get (car xs) k))) (if v v (dyn-fetch (cdr xs) k d)))))
+
+;; The Wave-T18B rows: effect-polymorphic lookups on a pure and a layered store, then the same Show and
+;; Store traits used as runtime trait objects over heterogeneous element types.
+(def- t18b-rows () -> (list str)
+  (let* (((mem MemStore) (make-MemStore (map "lang" "alien" "ed" "mem")))
+         ((layered (Layered MemStore)) (make-Layered (map "ed" "top") mem))
+         ((shows (list (dyn Show)))
+          (list (pack-dyn Show 42) (pack-dyn Show "fig") (pack-dyn Show (make-Score "mu" 30))))
+         ((chain (list (dyn Store))) (list (pack-dyn Store layered) (pack-dyn Store mem))))
+    (list (cat "fetch=" (fetch-or mem "lang" "?") "/" (fetch-or layered "ed" "?") "/" (fetch-or layered "zz" "-"))
+          (cat "dyn=" (show-dyns shows ""))
+          (cat "chain=" (dyn-fetch chain "ed" "-") "/" (dyn-fetch chain "lang" "-") "/" (dyn-fetch chain "zz" "-")))))
+
+;; One generic sort, one generic clamp, an effect-polymorphic map, and the Wave-T15 and Wave-T18B demos.
 (def main () -> (list str)
   (let* (((clamped-i64 (list i64)) (list (clamp 42 0 10) (clamp -7 0 10) (clamp 5 0 10)))
          ((clamped-str (list str)) (list (clamp "pear" "fig" "kiwi") (clamp "ant" "fig" "kiwi")))
@@ -204,14 +261,16 @@
          ((conv-s str) (convert (make-Score "omega" 42)))
          ((lead Score) (first-or (merge-sort (roster)) (make-Score "none" 0)))
          (lead-byte (first-or "Alien" 0)))
-    (list (render (merge-sort (nums)))
-          (render (merge-sort (fruits)))
-          (render (merge-sort (roster)))
-          (render clamped-i64)
-          (render clamped-str)
-          (render clamped-score)
-          (render (map-sorted double-pts (roster)))
-          (cat conv-n "/" conv-s)
-          (format-rec rec1)
-          (cat (show lead) "/" (str (seq-len (roster))))
-          (cat "b0=" (str lead-byte) "/len=" (str (seq-len "Alien"))))))
+    (append
+      (list (render (merge-sort (nums)))
+            (render (merge-sort (fruits)))
+            (render (merge-sort (roster)))
+            (render clamped-i64)
+            (render clamped-str)
+            (render clamped-score)
+            (render (map-sorted double-pts (roster)))
+            (cat conv-n "/" conv-s)
+            (format-rec rec1)
+            (cat (show lead) "/" (str (seq-len (roster))))
+            (cat "b0=" (str lead-byte) "/len=" (str (seq-len "Alien"))))
+      (t18b-rows))))

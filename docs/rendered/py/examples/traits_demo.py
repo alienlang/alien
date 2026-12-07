@@ -1,6 +1,8 @@
-# [Alien pure view (python) | 35 fns, 1 structs | 2 effectful]
+# [Alien pure view (python) | 41 fns, 3 structs | 3 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
+from typing import Generic, TypeVar
+S = TypeVar("S")
 from typing import Protocol
 from typing import TypeVar
 A = TypeVar("A")
@@ -17,6 +19,7 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
     if a is b: return True
@@ -349,7 +352,93 @@ def first_or[C, ElemC](__xar_w0: Seq[C, ElemC], xs: C, d: ElemC) -> ElemC:
 def with_tag(rec: Annotated[dict[Any, Any], "record :tag str open"], tag: str) -> Annotated[dict[Any, Any], "record :tag str open"]:
     return map_put(rec, sym(":tag"), tag)
 
-# One generic sort, one generic clamp, an effect-polymorphic map, and the Wave-T15 demos.
+# Key-value source whose lookups perform effect !e: each impl binds !e, to !pure for an in-memory map or
+# to a capability for an effectful source (the !fs-ro FileStore of examples/traits_fs_demo.aln).
+# Alien trait Store: statically monomorphized, zero runtime dispatch.
+# Effects: !e
+class Store[S](Protocol):
+    def store_get(self, x: S, k: str) -> str | None: ...
+
+# Pure in-memory store.
+@dataclass(frozen=True)
+class MemStore:
+    m: dict[str, str]
+
+# Overlay store: a pure top map consulted before a base store of any type and any effects.
+@dataclass(frozen=True)
+class Layered(Generic[S]):
+    top: dict[str, str]
+    base: S
+
+def store_memstore_store_get(x: MemStore, k: str) -> str | None:
+    return memstore_m(x).get(k)
+
+# Alien impl (Store memstore)
+class Store_memstore:
+    store_get = staticmethod(store_memstore_store_get)
+
+def store_layered_s_store_get[S: Store](x: Layered[S], k: str) -> str | None:
+    h = layered_top(x).get(k)
+    if al_truthy(h):
+        return h
+    else:
+        return store_get(layered_base(x), k)
+
+# Alien impl (Store layered-s) requires S: Store
+class Store_layered_s[S: Store]:
+    store_get = staticmethod(store_layered_s_store_get)
+
+# Alien resolves this trait method statically; this view forwards to the impls.
+def store_get(x, k):
+    if isinstance(x, MemStore):
+        return store_memstore_store_get(x, k)
+    return store_layered_s_store_get(x, k)
+
+# Effect-polymorphic lookup with a default: each specialization takes its store's effects, so the pure
+# instances below run under --caps none and an effectful store requires its capability at the caller.
+# !caps: !e
+def fetch_or[A: Store](st: A, k: str, d: str) -> str:
+    v = store_get(st, k)
+    if al_truthy(v):
+        return v
+    else:
+        return d
+
+# Joins a heterogeneous list of (dyn Show) trait objects, each dispatched through its own pack's vtable.
+# local
+def show_dyns(xs: list[Show], acc: str) -> str:
+    if (xs is None):
+        return acc
+    else:
+        return show_dyns(tail(xs), (lambda s: (s if al_equal(acc, "") else (acc + "," + s)))(show(head(xs))))
+
+# First store in a (dyn Store) chain holding k, or d; one loop serves packs of different concrete types.
+# local
+def dyn_fetch(xs: list[Store], k: str, d: str) -> str:
+    if (xs is None):
+        return d
+    else:
+        v = store_get(head(xs), k)
+        if al_truthy(v):
+            return v
+        else:
+            return dyn_fetch(tail(xs), k, d)
+
+# The Wave-T18B rows: effect-polymorphic lookups on a pure and a layered store, then the same Show and
+# Store traits used as runtime trait objects over heterogeneous element types.
+# local
+def t18b_rows() -> list[str]:
+    mem: MemStore = make_memstore({"lang": "alien", "ed": "mem"})
+    layered: Layered[MemStore] = make_layered({"ed": "top"}, mem)
+    shows: list[Show] = [42, "fig", make_score("mu", 30)]
+    chain: list[Store] = [layered, mem]
+    return [
+        ("fetch=" + fetch_or(mem, "lang", "?") + "/" + fetch_or(layered, "ed", "?") + "/" + fetch_or(layered, "zz", "-")),
+        ("dyn=" + show_dyns(shows, "")),
+        ("chain=" + dyn_fetch(chain, "ed", "-") + "/" + dyn_fetch(chain, "lang", "-") + "/" + dyn_fetch(chain, "zz", "-"))
+    ]
+
+# One generic sort, one generic clamp, an effect-polymorphic map, and the Wave-T15 and Wave-T18B demos.
 def main() -> list[str]:
     clamped_i64: list[int] = [clamp(42, 0, 10), clamp(-7, 0, 10), clamp(5, 0, 10)]
     clamped_str: list[str] = [clamp("pear", "fig", "kiwi"), clamp("ant", "fig", "kiwi")]
@@ -360,17 +449,20 @@ def main() -> list[str]:
     conv_s: str = Convert_score_str.convert(make_score("omega", 42))
     lead: Score = first_or(Seq_list, merge_sort(roster()), make_score("none", 0))
     lead_byte = first_or(Seq_str, "Alien", 0)
-    return [
-        render(merge_sort(nums())),
-        render(merge_sort(fruits())),
-        render(merge_sort(roster())),
-        render(clamped_i64),
-        render(clamped_str),
-        render(clamped_score),
-        render(map_sorted(double_pts, roster())),
-        (conv_n + "/" + conv_s),
-        format_rec(rec1),
-        (show(lead) + "/" + str(Seq_list.seq_len(roster()))),
-        ("b0=" + str(lead_byte) + "/len=" + str(Seq_str.seq_len("Alien")))
-    ]
+    return append(
+        [
+            render(merge_sort(nums())),
+            render(merge_sort(fruits())),
+            render(merge_sort(roster())),
+            render(clamped_i64),
+            render(clamped_str),
+            render(clamped_score),
+            render(map_sorted(double_pts, roster())),
+            (conv_n + "/" + conv_s),
+            format_rec(rec1),
+            (show(lead) + "/" + str(Seq_list.seq_len(roster()))),
+            ("b0=" + str(lead_byte) + "/len=" + str(Seq_str.seq_len("Alien")))
+        ],
+        t18b_rows()
+    )
 
