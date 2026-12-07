@@ -73,9 +73,10 @@
     (cond ((f64> x 3.141592653589793) (wrap (f64- x 6.283185307179586)))
           ((f64< x -3.141592653589793) (wrap (f64+ x 6.283185307179586)))
           (t x)))
-  ;; For arbitrary finite headings, use the libm argument reducer outside the small range.
+  ;; For arbitrary finite headings, use the libm argument reducer outside the small range. A binary64
+  ;; full turn is one revolution here, so +-2pi itself wraps to an exact zero heading.
   (def- heading ((x f64)) -> f64
-    (if (f64< (mag x) 6.283185307179586) (f64* 1.0 (wrap x)) (atan2-k (m/sin x) (m/cos x))))
+    (if (le (mag x) 6.283185307179586) (f64* 1.0 (wrap x)) (atan2-k (m/sin x) (m/cos x))))
   ;; A tiny negative wrap residual represents zero turn, not a full revolution.
   (def- advance ((x f64)) -> f64
     (let ((z (wrap x)))
@@ -449,13 +450,16 @@
     (if (fx= i (if reverse? 6 2)) (shortest p reverse?)
       (let ((c (if (fx< i 2) (dubins-at p (fx* 3 i)) (rs-at p (fx- i 2)))))
         (if (straight? c) c (level-shortest p reverse? (fx+ i 1))))))
-  ;; Rotate and scale into the start frame so all analytic constructions use unit radius.
+  ;; Rotate and scale into the start frame so all analytic constructions use unit radius. A nonzero
+  ;; heading change within the 2e-15 zero-turn floor of advance is rounding in theta + 2k pi, not a
+  ;; turn; its sine would otherwise outweigh a hop far below the radius.
   (def- local-goal ((a f64-vec) (b f64-vec) (rho f64)) -> f64-vec
     (let* ((h (heading (f64-vec-ref a 2))) (s (m/sin h)) (c (m/cos h))
            (x (f64/ (f64- (f64-vec-ref b 0) (f64-vec-ref a 0)) rho))
-           (y (f64/ (f64- (f64-vec-ref b 1) (f64-vec-ref a 1)) rho)))
+           (y (f64/ (f64- (f64-vec-ref b 1) (f64-vec-ref a 1)) rho))
+           (phi (wrap (f64- (heading (f64-vec-ref b 2)) h))))
       (lanes (f64+ (f64* c x) (f64* s y)) (f64- (f64* c y) (f64* s x))
-        (wrap (f64- (heading (f64-vec-ref b 2)) h)))))
+        (if (or (f64= phi 0.0) (f64> (mag phi) 2.0e-15)) phi 0.0))))
   ;; Reuse goal trigonometry and the reversed problem frame across all signed generators.
   (def- goal-frame ((p f64-vec)) -> f64-vec
     (let* ((x (f64-vec-ref p 0)) (y (f64-vec-ref p 1)) (phi (f64-vec-ref p 2)) (s (m/sin phi)) (c (m/cos phi)))
