@@ -1423,6 +1423,12 @@ static void rt_bulk_upload(RtState *st, int fd, uint64_t id, char **toks, int nt
         rt_bulk_error(fd, id, "ERR_PARSE invalid bulk upload size or ticket");
         return;
     }
+    /* The overlap lane has no staged parts: a frame declared written only up to <upto> must not publish. */
+    if (overlap && upto < size) {
+        rt_bulk_stage_abort(st);
+        rt_bulk_error(fd, id, "ERR_PARSE overlap bulk upload takes no staged part");
+        return;
+    }
     if (!overlap && ulbuf_id == 0 && lane == RT_BULK_SHARED &&
         (upto < size || rt_bulk_stage_matches(st, &rt_bulk_pending, size, ticket, upto, into))) {
         rt_bulk_stage_part(st, fd, id, size, ticket, upto, into);
