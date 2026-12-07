@@ -2351,7 +2351,8 @@ func xaAirM4bTrampParSbIrC(acc any) any {
 }
 
 // Emit M4b x86-64 SHA-NI multi-block SHA-256 compressor trampoline `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
-// Frameless leaf: preserves all callee-saved registers and clobbers only rsi, rdx, r8, xmm0..xmm10.
+// Frameless leaf: preserves all callee-saved registers and clobbers only rsi, rdx, r8, xmm0..xmm10, which are zeroed
+// before return so no hash state or message words survive.
 func xaAirM4bTrampShaniIr(acc any) any {
 	return xaAsm(
 		xaRtCrc32cHwOnto(acc),
@@ -2382,6 +2383,17 @@ func xaAirM4bTrampShaniIr(acc any) any {
 		pshufdXxi(5, 5, 27),
 		movdquMx(7, 0, 4),
 		movdquMx(7, 16, 5),
+		pxorXx(0, 0),
+		pxorXx(1, 1),
+		pxorXx(2, 2),
+		pxorXx(3, 3),
+		pxorXx(4, 4),
+		pxorXx(5, 5),
+		pxorXx(6, 6),
+		pxorXx(7, 7),
+		pxorXx(8, 8),
+		pxorXx(9, 9),
+		pxorXx(10, 10),
 		label(".Lm4b_shani_ret"),
 		ret(),
 	)

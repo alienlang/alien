@@ -3568,15 +3568,18 @@ xav_run_self_test(Comp, Td, Verbose, Jobs) ->
                                                             true -> xav_print_lines(al_at(Ra64, 3));
                                                             false -> nil
                                                         end,
+                                                        Cl = xcl_selftest(),
                                                         case al_null(al_at(Ra64, 0)) of
                                                             true -> {values, nil, ("AArch64 MIR verification failed: " ++ al_str(al_at(Ra64, 4)))};
-                                                            false ->
-                                                                xav_st_gcd_summary(
+                                                            false -> case al_null(al_car(Cl)) of
+                                                                true -> {values, nil, ("CT leaf auditor unit failed: " ++ al_cdr(Cl))};
+                                                                false -> xav_st_gcd_summary(
                                                                     maps:get("gcd", Rmap, nil),
                                                                     maps:get("sh", Rmap, nil),
-                                                                    ("targets=5x2+6xO2 air_fns=" ++ al_str(Af) ++ " mir_fns=" ++ al_str(Mf) ++ " mir_insts=" ++ al_str(Mi) ++ " neg_rejected=" ++ al_str(al_at(RnAir, 1)) ++ "/" ++ al_str(al_at(RnAir, 2)) ++ " a64_neg=" ++ al_str(al_at(Ra64, 1)) ++ " " ++ al_str(al_at(Ra64, 4))),
+                                                                    ("targets=5x2+6xO2 air_fns=" ++ al_str(Af) ++ " mir_fns=" ++ al_str(Mf) ++ " mir_insts=" ++ al_str(Mi) ++ " neg_rejected=" ++ al_str(al_at(RnAir, 1)) ++ "/" ++ al_str(al_at(RnAir, 2)) ++ " a64_neg=" ++ al_str(al_at(Ra64, 1)) ++ " " ++ al_str(al_at(Ra64, 4)) ++ " ct_leaf_units=" ++ al_cdr(Cl)),
                                                                     al_at(Renc, 1)
                                                                 )
+                                                            end
                                                         end
                                                     end
                                             end
