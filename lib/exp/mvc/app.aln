@@ -1012,7 +1012,7 @@
       (if (and (fx> lease-rem 0) (open-gate-alive-p r))
         (let* ((had-eb (and (fx>= eoff 0) (fx<= (fx+ eoff 64) (len eb))))
                (n (serve-ka-held-arena action fd r dc slot seq k eb eoff prev-raw prev-head lease-rem (if (fx= lease-rem 255) 256 (if (fx< eoff 0) 64 256))))
-               (neoff (cond (had-eb (fx+ eoff (fx* (if (fx> n 0) n 0) 64))) ((fx= n 1) -1) (t (len eb)))))
+               (neoff (cond ((and had-eb (fx> n 0)) (fx+ eoff (fx* n 64))) ((and (not had-eb) (fx= n 1)) -1) (t (len eb)))))
           (cond
             ((fx> n 0)
              (let ((rem1 (fx- lease-rem n)))
