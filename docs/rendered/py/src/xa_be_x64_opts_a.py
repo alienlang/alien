@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 155 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 157 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2528,7 +2528,25 @@ def xa_be_x64_dss_mark_span(off, n, used_m):
     else:
         return xa_be_x64_dss_mark_span(al_wrap((off + 8)), al_wrap((n - 8)), (used_m if (off in used_m) else map_put(used_m, off, True)))
 
-# Scan IR for all read/address-taken `[rbp + off]` slots; returns `'bail` if any negative-rbp address escapes or is unaligned.
+# Mark the `[rbp - 8q]` save slot of one no-heap-regs header field `q` (`2..6`, `0` = none) in `used-m`.
+# local
+def xa_be_x64_dss_nhr_q(q, used_m):
+    if ((q >= 2) and (q <= 6)):
+        return map_put(used_m, al_wrap((0 - al_wrap((q << 3)))), True)
+    else:
+        return used_m
+
+# Mark the `r12`/`r13` save slots a `push-i` no-heap-regs header `0x5A5A5A00 | (q12 << 4) | q13` declares: on an error
+# trap rt_restore_heap_regs reloads `r12`/`r13` from them, so their saves stay live after the epilogue reload is folded.
+# local
+def xa_be_x64_dss_nhr_mark(h, used_m):
+    if (numberp(h) and al_num_eq((h & -256), 1515870720)):
+        return xa_be_x64_dss_nhr_q((h & 15), xa_be_x64_dss_nhr_q(((h >> 4) & 15), used_m))
+    else:
+        return used_m
+
+# Scan IR for all read/address-taken `[rbp + off]` slots (including the no-heap-regs header save slots, see
+# xa-be-x64-dss-nhr-mark); returns `'bail` if any negative-rbp address escapes or is unaligned.
 def xa_be_x64_dss_scan(xs, used_m):
     if (xs is None):
         return used_m
@@ -2536,7 +2554,9 @@ def xa_be_x64_dss_scan(xs, used_m):
         ins = head(xs)
         op = head(ins)
         __xar_case_k = op
-        if al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 143):
+        if al_equal(__xar_case_k, 20):
+            return xa_be_x64_dss_scan(tail(xs), xa_be_x64_dss_nhr_mark(nth(1, ins), used_m))
+        elif al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 143):
             if al_num_eq(nth(2, ins), 5):
                 off = nth(3, ins)
                 if (off < 0):

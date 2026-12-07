@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 90 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 91 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -2818,9 +2818,10 @@ export function xavAmirCopyEq(n: bigint, nb: bigint, bmap: XaiBlkVec, imap: XaiI
 }
 
 /**
- * rbp offset of the frame slot that a fixnum guard re-tests right after reloading it, `(2 tr 5 off) (13 tr 7) (5|6 ..)`
- * ending block `[s, e)`: on the guard's ZF=1 edge that slot holds the same proven fixnum as `tr` (applied only to a
- * slot holding a tagged value, so raw or uninitialized words stay raw). Nil otherwise.
+ * rbp offset of the frame slot that a fixnum guard tests right after reloading or spilling it, `(2 tr 5 off) (13 tr 7)
+ * (5|6 ..)` or `(3 5 off tr) (13 tr 7) (5|6 ..)` ending block `[s, e)`: on the guard's ZF=1 edge that slot holds the
+ * same proven fixnum as `tr` (applied only to a slot holding a tagged value, so raw or uninitialized words stay raw).
+ * Nil otherwise.
  */
 export function xavFxGuardSlot(imap: XaiInstVec, s: bigint, e: bigint): unknown {
   const i0 = al_wrap((e - 1n));
@@ -2829,16 +2830,11 @@ export function xavFxGuardSlot(imap: XaiInstVec, s: bigint, e: bigint): unknown 
   } else {
     const ins1 = al_at(imap, al_wrap((i0 - 1n)));
     const ins2 = al_at(imap, al_wrap((i0 - 2n)));
-    if (((head(ins1) === 13n) &&
-      (nth(2n, ins1) === 7n) &&
-      (head(ins2) === 2n) &&
-      (nth(1n, ins2) === nth(1n, ins1)) &&
-      (!(nth(1n, ins2) === 5n)) &&
-      (nth(2n, ins2) === 5n) &&
-      numberp(nth(3n, ins2)) &&
-      ((nth(3n, ins2) & 7n) === 0n) &&
-      (nth(3n, ins2) <= -16n))) {
-      return nth(3n, ins2);
+    const op2 = head(ins2);
+    const tr = (((head(ins1) === 13n) && (nth(2n, ins1) === 7n)) ? nth(1n, ins1) : -1n);
+    const off = (((tr < 0n) || (tr === 5n)) ? null : (((op2 === 2n) && (nth(1n, ins2) === tr) && (nth(2n, ins2) === 5n)) ? nth(3n, ins2) : (((op2 === 3n) && (nth(1n, ins2) === 5n) && (nth(3n, ins2) === tr)) ? nth(2n, ins2) : null)));
+    if ((numberp(off) && ((off & 7n) === 0n) && (off <= -16n))) {
+      return off;
     } else {
       return null;
     }
@@ -2943,31 +2939,62 @@ export function xavFxGuardEdge(imap: XaiInstVec, s: bigint, e: bigint, l2b: XaiS
 }
 
 /**
- * Identify a 64-bit fixnum-constant equality branch ending block `[s, e)`: `(28 r r)` (`testq r, r`, proving `r == 0`)
- * or `(10 r imm)` (`cmpq r, imm32` with `(imm & 7) == 0`, proving `r == sign_ext(imm32)`), followed by `(5|6 "e"|"ne" tgt)`.
- * On the ZF=1 successor edge (`z-blk`), `r` and every register proven equal to `r` (via `eq0` and intra-block copies)
- * hold a valid tagged fixnum, returning `(values z-blk mask)` (still subject to `xav-fx-vk-mask` R2-03 filtering).
+ * Zero-equality guard shape ending at the jcc `i0` of a block starting at `s`: `(values r pol copies-p)` with the
+ * guarded register `r` (-1 for no shape), the jcc polarity `pol` of its ZF=1-like edge ("e": the jcc target, "ne": the
+ * fallthrough) and whether registers proven equal to `r` share the proof. `(28 r r)` and `(10 r imm)` prove r == 0 or
+ * r == imm on ZF=1; `(140 cc r) (141 r)` (setcc and its zero extension, no flag write between them and the jcc) leave
+ * r = 0 exactly where cc is false: the fallthrough of a jcc on cc itself, or the target of one on its e/ne negation.
+ */
+// local
+function xavZeroGuardShape(imap: XaiInstVec, s: bigint, i0: bigint): [bigint, string, boolean] {
+  const cc0 = nth(1n, al_at(imap, i0));
+  const ins1 = al_at(imap, al_wrap((i0 - 1n)));
+  const op1 = head(ins1);
+  if (((op1 === 28n) && numberp(nth(1n, ins1)) && al_equal(nth(1n, ins1), nth(2n, ins1)))) {
+    return [nth(1n, ins1), cc0, true];
+  } else if (((op1 === 10n) &&
+    numberp(nth(1n, ins1)) &&
+    numberp(nth(2n, ins1)) &&
+    (!(f64p(nth(2n, ins1)))) &&
+    al_truthy(xavI32OkP(nth(2n, ins1))) &&
+    ((nth(2n, ins1) & 7n) === 0n))) {
+    return [nth(1n, ins1), cc0, true];
+  } else if (((op1 === 141n) && numberp(nth(1n, ins1)) && (al_wrap((i0 - 2n)) >= s))) {
+    const ins2 = al_at(imap, al_wrap((i0 - 2n)));
+    const r = nth(1n, ins1);
+    if ((!((head(ins2) === 140n) && stringp(nth(1n, ins2)) && al_equal(nth(2n, ins2), r)))) {
+      return [-1n, "", null];
+    } else if (al_equal(cc0, nth(1n, ins2))) {
+      return [r, "ne", null];
+    } else if (((al_equal(cc0, "e") && al_equal(nth(1n, ins2), "ne")) ||
+      (al_equal(cc0, "ne") && al_equal(nth(1n, ins2), "e")))) {
+      return [r, "e", null];
+    } else {
+      return [-1n, "", null];
+    }
+  } else {
+    return [-1n, "", null];
+  }
+}
+
+/**
+ * Identify a 64-bit fixnum-constant equality branch ending block `[s, e)` (xav-zero-guard-shape: `(28 r r)` proving
+ * `r == 0`, `(10 r imm)` with `(imm & 7) == 0` proving `r == sign_ext(imm32)`, or a zero-extended setcc proving
+ * `r == 0`), followed by `(5|6 "e"|"ne" tgt)`. On that successor edge (`z-blk`), `r` (and, for the compare shapes,
+ * every register proven equal to `r` via `eq0` and intra-block copies) holds a valid tagged fixnum, returning
+ * `(values z-blk mask)` (still subject to `xav-fx-vk-mask` R2-03 filtering).
  */
 export function xavZeroGuardEdge(imap: XaiInstVec, s: bigint, e: bigint, l2b: XaiStrIntMap, fallBlk: bigint, eq0: unknown): unknown {
   const i0 = al_wrap((e - 1n));
-  if ((i0 < al_wrap((s + 1n)))) {
+  if (((i0 < al_wrap((s + 1n))) ||
+    (!((head(al_at(imap, i0)) === 5n) || (head(al_at(imap, i0)) === 6n))))) {
     return [-1n, 0n];
   } else {
-    const ins0 = al_at(imap, i0);
-    const op0 = head(ins0);
-    const ins1 = al_at(imap, al_wrap((i0 - 1n)));
-    const op1 = head(ins1);
-    const r = (((op1 === 28n) && numberp(nth(1n, ins1)) && al_equal(nth(1n, ins1), nth(2n, ins1))) ? nth(1n, ins1) : (((op1 === 10n) &&
-      numberp(nth(1n, ins1)) &&
-      numberp(nth(2n, ins1)) &&
-      (!(f64p(nth(2n, ins1)))) &&
-      al_truthy(xavI32OkP(nth(2n, ins1))) &&
-      ((nth(2n, ins1) & 7n) === 0n)) ? nth(1n, ins1) : -1n));
-    if (((r < 0n) || (r >= 16n) || (!((op0 === 5n) || (op0 === 6n))))) {
+    const [r, cc, copiesP] = xavZeroGuardShape(imap, s, i0);
+    if (((r < 0n) || (r >= 16n))) {
       return [-1n, 0n];
     } else {
-      const cc = nth(1n, ins0);
-      const tgt = nth(2n, ins0);
+      const tgt = nth(2n, al_at(imap, i0));
       const tk = xavLblKey(tgt);
       const zBlk = (al_equal(cc, "ne") ? (
         (al_truthy(xavTrapLabelP(tgt)) || (l2b.has(tk) && (!((l2b.get(tk) ?? null) === fallBlk))))
@@ -2976,6 +3003,8 @@ export function xavZeroGuardEdge(imap: XaiInstVec, s: bigint, e: bigint, l2b: Xa
       ) : (al_equal(cc, "e") ? ((l2b.has(tk) && (!((l2b.get(tk) ?? null) === fallBlk))) ? (l2b.get(tk) ?? null) : -1n) : -1n));
       if ((zBlk < 0n)) {
         return [-1n, 0n];
+      } else if ((!al_truthy(copiesP))) {
+        return [zBlk, xavBitm(r)];
       } else {
         const vids = xavVidSimLoop(imap, s, al_wrap((i0 - 1n)), xavEqToVids(eq0, 0n, new Map()), 16n);
         const v1 = al_map_get_or(vids, r, r);

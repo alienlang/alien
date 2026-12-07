@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 55 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 58 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2326,6 +2326,64 @@ function xaBeX64CrfDemoteSelftest() {
     return true;
   } else {
     throw new Error("x64 selftest: CRF cs->r11 demotion regression");
+  }
+}
+
+/**
+ * Fixture: a framed allocation-free leaf after the forward peephole folded its epilogue reloads of the never-written
+ * `r12`/`r13`, behind a prologue `push-i hdr`. It saves `rbx` (reloaded), `r12`, `r13` and a scratch `rbx` copy at
+ * `-56` (never read), then guard-traps to rt_err_i64_val.
+ */
+// local
+function xaBeX64StDssNhrIr(hdr) {
+  return [
+    [0n, "f_nhr"],
+    [18n, 5n],
+    [1n, 5n, 4n],
+    [20n, hdr],
+    [12n, 4n, 56n],
+    [3n, 5n, -16n, 3n],
+    [3n, 5n, -40n, 12n],
+    [3n, 5n, -48n, 13n],
+    [3n, 5n, -56n, 3n],
+    [13n, 6n, 7n],
+    [5n, "ne", 1n],
+    [2n, 3n, 5n, -16n],
+    [1n, 4n, 5n],
+    [19n, 5n],
+    [21n],
+    [0n, 1n],
+    [1n, 7n, 6n],
+    [9n, "rt_err_i64_val"],
+    [75n]
+  ];
+}
+
+/** Dead-slot-store elimination over xa-be-x64-st-dss-nhr-ir `hdr`: the kept-store flags of slots -40, -48 and -56. */
+// local
+function xaBeX64StDssNhrKept(hdr) {
+  const ir = xaBeX64StDssNhrIr(hdr);
+  const out = xaBeX64DssFilter(ir, -8n, -1000000000n, xaBeX64DssScan(ir, new Map()), null);
+  return [
+    xaBeX64IrHasExactOpP(out, [3n, 5n, -40n, 12n]),
+    xaBeX64IrHasExactOpP(out, [3n, 5n, -48n, 13n]),
+    xaBeX64IrHasExactOpP(out, [3n, 5n, -56n, 3n])
+  ];
+}
+
+/**
+ * Selftest: dead-slot-store elimination keeps the `r12`/`r13` save slots a no-heap-regs header declares (an error trap
+ * makes rt_restore_heap_regs reload them, so dropping a save leaves it loading stale stack bytes into r12/r13), drops
+ * them under a plain `push-i 0` header, and still drops the unread scratch store in every case.
+ */
+function xaBeX64DssNhrSelftest() {
+  if ((al_equal(xaBeX64StDssNhrKept(1515870806n), [true, true, null]) &&
+    al_equal(xaBeX64StDssNhrKept(1515870800n), [true, null, null]) &&
+    al_equal(xaBeX64StDssNhrKept(1515870726n), [null, true, null]) &&
+    al_equal(xaBeX64StDssNhrKept(0n), [null, null, null]))) {
+    return true;
+  } else {
+    throw new Error("x64 selftest: no-heap-regs header save slot dropped by dead-slot-store elimination");
   }
 }
 
