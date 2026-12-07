@@ -99,11 +99,9 @@ fn xa_gtyp_apply_map_fold(hn: Val, args_orig: Val, arg_vals: Val, env: Val, stat
     }
 }
 
-/// Type inference and checking for higher-order builtins (`funcall`, `apply`, `pmap-vec`,
-/// `pmap`, `pfold`, `map-fold`); returns `nil` if unhandled. `apply` is routed through the same callee-type path as
-/// `funcall` (checked against the callee's own parameter list, since the spread list hides the arity), so an
-/// effectful callback extracted from a container still demands its capability instead of escaping unchecked;
-/// its arguments meet the parameters they fill first (`xa-gtyp-chk-apply-claims`).
+/// Type inference and checking for higher-order builtins (`funcall`, `apply`, strict `spawn`, `pmap-vec`,
+/// `pmap`, `pfold`, `map-fold`); returns `nil` if unhandled. `apply` and strict `spawn` route through
+/// `xa-gtyp-eval-apply-like`.
 pub fn xa_gtyp_eval_ho_bi_core(hn: Val, argc: Val, args_orig: Val, arg_vals: Val, env: Val, state: Val, dyn_: Val) -> Val {
     if ((hn == "map-fold") && (argc == 3)) {
         xa_gtyp_apply_map_fold(hn, args_orig, arg_vals, env, state, dyn_)
@@ -129,27 +127,10 @@ pub fn xa_gtyp_eval_ho_bi_core(hn: Val, argc: Val, args_orig: Val, arg_vals: Val
             vec!["g", "vec", vec![head(xa_gtyp_apply_vec_elem(args_orig, arg_vals, env, state, head(dyn_)))]],
             dyn_
         )
-    } else if ((hn == "apply") &&
-        pairp(arg_vals) &&
-        al_truthy(&({
-            let ft0 = xa_gtyp_deref(head(arg_vals), head(dyn_));
-            (pairp(ft0) && (head(ft0) == "fn"))
-        }))) {
-        let ft = xa_gtyp_deref(head(arg_vals), head(dyn_));
-        let _sl0 = if pairp(args_orig) {
-            xa_gtyp_chk_strict_lam_args(vec![head(args_orig)], None, state, dyn_)
-        } else {
-            true
-        };
-        let dyn1 = xa_gtyp_chk_apply_claims(
-            tail(arg_vals),
-            (if pairp(args_orig) { tail(args_orig) } else { None }),
-            nth(1, ft),
-            env,
-            state,
-            dyn_
-        );
-        xa_gtyp_call_fn_type("apply", ft, nth(1, ft), None, env, state, dyn1)
+    } else if ((hn == "apply") && pairp(arg_vals)) {
+        xa_gtyp_eval_apply_like("apply", args_orig, arg_vals, env, state, dyn_)
+    } else if ((hn == "spawn") && (argc == 2) && al_truthy(&(state[10])) && pairp(arg_vals)) {
+        xa_gtyp_eval_apply_like("spawn", args_orig, arg_vals, env, state, dyn_)
     } else if (((hn == "pmap-vec") || (hn == "pmap")) && (argc == 2)) {
         let ctor = (if (hn == "pmap-vec") { "vec" } else { "list" });
         let gid = tail(dyn_);
@@ -159,6 +140,7 @@ pub fn xa_gtyp_eval_ho_bi_core(hn: Val, argc: Val, args_orig: Val, arg_vals: Val
         let cexp = vec!["g", ctor, vec![ua]];
         let dyn1 = xa_gtyp_ho_het_chk(hn, nth(1, arg_vals), state, cons(head(dyn_), (gid + 2)));
         let dyn2 = xa_gtyp_chk_arg_pairs(hn, arg_vals, vec![fexp, cexp], state, dyn1);
+        let _pe = xa_gtyp_strict_pid_chk_erasure(hn, arg_vals, vec![fexp, cexp], state, dyn2);
         let _sl = xa_gtyp_chk_strict_lam_args(args_orig, vec![fexp, cexp], state, dyn2);
         let dyn3 = xa_gtyp_refine_lambda_args(hn, args_orig, arg_vals, vec![fexp, cexp], env, state, dyn2);
         let _wp = xa_gtyp_chk_worker_pure(hn, head(arg_vals), state, dyn3);
@@ -191,6 +173,7 @@ pub fn xa_gtyp_eval_ho_bi_core(hn: Val, argc: Val, args_orig: Val, arg_vals: Val
             (pairp(txs) && (head(txs) == "uv"))) { None } else { panic!("{}", concat("Type error in ", concat(state[0], concat(": argument to pfold expected vec/list/packed-vec, got ", xa_gtyp_fmt_eval(txs, head(dyn1), None))))) }) }) });
         let exps = vec![fexp, cexp, uacc, xexp];
         let dyn2 = xa_gtyp_chk_arg_pairs(hn, arg_vals, exps, state, dyn1);
+        let _pe = xa_gtyp_strict_pid_chk_erasure(hn, arg_vals, exps, state, dyn2);
         let _sl = xa_gtyp_chk_strict_lam_args(args_orig, exps, state, dyn2);
         let dyn3 = xa_gtyp_refine_lambda_args(hn, args_orig, arg_vals, exps, env, state, dyn2);
         let _wp = xa_gtyp_chk_workers_pure(hn, vec![nth(0, arg_vals), nth(1, arg_vals)], state, dyn3);
@@ -827,7 +810,8 @@ pub fn xa_gtyp_gen_union_eval(ms: Val, spec: Val, state: Val, dyn_: Val, acc: Va
         let dyn1 = cons(head(dyn_), tail(fr));
         let iptypes0 = xa_gtyp_raw_list(rawps, tmap1, st0, None);
         let iptypes = (if fneff.is_none() { iptypes0 } else { xa_gtyp_inst_eff_ptypes(iptypes0, fneff, None) });
-        let dyn2a = tail(xa_gtyp_arg_pairs_fit(av, iptypes, dyn1, 0));
+        let dyn2a = xa_gtyp_strict_pid_fix(hn, av, iptypes, state, tail(xa_gtyp_arg_pairs_fit(av, iptypes, dyn1, 0)));
+        let _pe = xa_gtyp_strict_pid_chk_erasure(hn, av, iptypes, state, dyn2a);
         let dyn2 = xa_gtyp_eff_tp_note_ref(hn, xa_gtyp_tmap_names(tmap1), tmap1, state, dyn2a);
         let emap = if fneff.is_none() {
             None
@@ -1086,6 +1070,7 @@ fn xa_gtyp_apcv_mono(hn: Val, args_orig: Val, arg_vals: Val, env: Val, state: Va
                     cons(arg_vals, dyn_)
                 };
                 let dyn2a = xa_gtyp_chk_arg_pairs(hn, head(la), iptypes, state, tail(la));
+                let _pe = xa_gtyp_strict_pid_chk_erasure(hn, head(la), iptypes, state, dyn2a);
                 let _sl = if al_truthy(&(state[10])) {
                     xa_gtyp_chk_strict_lam_args(args_orig, iptypes, state, dyn2a)
                 } else {
@@ -1140,7 +1125,9 @@ fn xa_gtyp_apcv_plain(hn: Val, args_orig: Val, arg_vals: Val, env: Val, state: V
         } else {
             cons(arg_vals, dyn_)
         };
-        xa_gtyp_chk_arg_pairs(hn, head(la), ptypes, state, tail(la))
+        let dn = xa_gtyp_chk_arg_pairs(hn, head(la), ptypes, state, tail(la));
+        let _pe = xa_gtyp_strict_pid_chk_erasure(hn, head(la), ptypes, state, dn);
+        dn
     } } else { (if (hasf.is_none() || (argc == par)) { xa_gtyp_chk_any_args(hn, arg_vals, state, dyn_) } else { dyn_ }) }) });
     if al_truthy(&(xa_gtyp_widened_p(grhit))) {
         cons(None, dyn1)
@@ -1205,6 +1192,7 @@ fn xa_gtyp_apcv_gen(hn: Val, args_orig: Val, arg_vals: Val, env: Val, state: Val
 // local
 fn xa_gtyp_apcv_gen_check(hn: Val, args_orig: Val, arg_vals: Val, env: Val, state: Val, dyn_: Val, argc: Val, rawps: Val, rawret: Val, fhit: Val, fneff: Val, tmap1: Val, iptypes0: Val, iptypes: Val, la: Val, grhit: Val, curfn: Val, ft2: Val, st0: Val, isinf: Val, grtbl: Val) -> Val {
     let dyn2a = xa_gtyp_chk_arg_pairs(hn, head(la), iptypes, state, tail(la));
+    let _pe = xa_gtyp_strict_pid_chk_erasure(hn, head(la), iptypes, state, dyn2a);
     let _sl = xa_gtyp_chk_strict_lam_args(args_orig, iptypes, state, dyn2a);
     let dyn2b = xa_gtyp_refine_lambda_args(hn, args_orig, arg_vals, iptypes, env, state, dyn2a);
     let dyn2 = xa_gtyp_eff_tp_note_ref(hn, xa_gtyp_tmap_names(tmap1), tmap1, state, dyn2b);
@@ -1763,7 +1751,9 @@ pub fn xa_gtyp_mfld_spec(args: Val) -> Val {
 /// Types an ADT `match` field binder exactly as the generated accessor call `(acc v)` would be typed, so the binder
 /// carries the variant's declared (instantiated, effect-parameterized) field type with zero runtime cost. A matched
 /// value whose static type is not the variant's ADT (`struct:T` / `("g" T ...)`) is passed as `any`, the accessor's
-/// own erased typing (an unknown effect charges `!dyn`); a locally shadowed accessor name leaves the binder `any`.
+/// own erased typing (an unknown effect charges `!dyn`); under `--strict-types`, rigid type parameters evaluate `rhs`
+/// directly (preserving opaque `<a#e>`) and non-ADT or shadowed-accessor scrutinees carrying typed `(pid M)` or rigid
+/// parameters bind a fresh opaque rigid type instead of `any`.
 pub fn xa_gtyp_eval_mfld(rhs: Val, spec: Val, env: Val, kstk: Val, state: Val, dyn_: Val) -> Val {
     let vs = if (pairp(rhs) && pairp(tail(rhs)) && symbolp(nth(1, rhs)) && (!(nth(1, rhs)).is_none())) {
         nth(1, rhs)
@@ -1779,7 +1769,23 @@ pub fn xa_gtyp_eval_mfld(rhs: Val, spec: Val, env: Val, kstk: Val, state: Val, d
         (pairp(vt) && ((head(vt) == "g") && (nth(1, vt) == tname)))
     );
     let shad = (!(xa_avl_get(acc, head(env))).is_none());
-    if (al_truthy(&(shad)) || vs.is_none()) {
+    let strict_p = state[10];
+    if (al_truthy(&(strict_p)) && pairp(vt) && (head(vt) == "tp")) {
+        xa_gtyp_eval(rhs, env, kstk, state, dyn_)
+    } else if (al_truthy(&(strict_p)) &&
+        (!vt.is_none()) &&
+        ((!al_truthy(&(adt_p))) || al_truthy(&(shad))) &&
+        (al_truthy(&(xa_gtyp_type_has_typed_pid_p(vt, head(dyn_)))) ||
+            al_truthy(&(xa_gtyp_type_has_tp_p(vt, head(dyn_)))))) {
+        let gid = tail(dyn_);
+        xa_gtyp_cont(
+            vec!["tp", cons(None, concat("#mf:", gid.to_string()))],
+            env,
+            kstk,
+            state,
+            cons(head(dyn_), (gid + 1))
+        )
+    } else if (al_truthy(&(shad)) || vs.is_none()) {
         xa_gtyp_cont(None, env, kstk, state, dyn_)
     } else {
         xa_gtyp_apply_call(acc, vec![vs], vec![(if al_truthy(&(adt_p)) { vt } else { None })], env, kstk, state, dyn_)

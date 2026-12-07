@@ -25,7 +25,7 @@
   (struct FlowCsr (head i32-vec) (to i32-vec) (rev i32-vec) (fwd-arc i32-vec))
 
   ;; Restore static type after an explicit runtime representation check.
-  (def- (narrow a b) ((x a)) -> b (at (vec 0 x) 1))
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
 
   ;; Maximum safe total capacity/cost sum (2^59) leaving headroom inside 61-bit fixnums.
   (def netflow-max-sum () -> i64 576460752303423488)

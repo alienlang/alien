@@ -42,7 +42,7 @@
 
 ;; Extract (status . body) from a gradual acr_http client response map, or (-1 . "").
 (def- (http-resp-parts r) ((resp r)) -> (pair i64 str)
-  (let ((m (if (fx= 0 1) 'resp resp)))
+  (let ((m (let ((k 1)) (vec-ref (vec 0 resp) k))))
     (if (mapp m)
       (cons (get m ':status) (get m ':body))
       (cons -1 ""))))
@@ -137,13 +137,13 @@
 
 ;; Deliver a synthetic runtime (:DOWN ref pid reason) notice to an actor handle in strict-types tests.
 (def- (send-raw-down m u) ((dst (pid m)) (ref i64) (dead (pid u)) (reason sym)) -> bool !actors
-  (let ((erased (if (fx= 0 1) 'dst dst)))
+  (let ((erased (let ((k 1)) (vec-ref (vec 0 dst) k))))
     (send erased (list ':DOWN ref dead reason))
     t))
 
 ;; Deliver a synthetic stale ObsReply directly to a caller's own mailbox in strict-types tests.
 (def- send-stale-reply ((rep obs/ObsReply)) -> bool !actors
-  (let ((me (if (fx= 0 1) 'me (self))))
+  (let ((me (self)))
     (send me rep)
     t))
 ;; Stalled dummy WS subscriber actor that never drains its mailbox until stopped via signal.

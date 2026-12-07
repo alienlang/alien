@@ -2282,11 +2282,17 @@ def xa_gtyp_or_nil_ok_p(ms):
     else:
         return xa_gtyp_or_nil_ok_p(tail(ms))
 
-# Tests whether any member of a closed union is statically known not to be a vector-like value, so an
-# un-narrowed union never reaches `vec-ref` / `vec-set`.
+# Tests whether any member of a closed union is statically known not to be a vector-like value (including an
+# unrefined or non-vec rigid `("tp" ...)` parameter), so an un-narrowed union never reaches `vec-ref` / `vec-set`.
 def xa_gtyp_or_non_vec_p(ms):
     if (ms is None):
         return None
+    elif (pairp(head(ms)) and
+        al_equal(head(head(ms)), "tp") and
+        (not al_truthy(xa_gtyp_vec_tp_p(head(ms)))) and
+        (not (stringp(xa_gtyp_tp_ref_kind(head(ms))) and
+            al_truthy(xa_typ_is_struct_p(xa_gtyp_tp_ref_kind(head(ms))))))):
+        return True
     elif al_truthy((
         lambda k:
             (al_bool((not (k is None))) and al_bool((xa_str_in(k, "vec", "tuple", "struct") is None)))
@@ -2362,6 +2368,24 @@ def xa_gtyp_or_non_len_p(ms):
 def xa_gtyp_or_non_idx_p(ms):
     if (ms is None):
         return None
+    elif (pairp(head(ms)) and
+        al_equal(head(head(ms)), "tp") and
+        (not al_truthy(xa_str_in(
+            xa_gtyp_tp_ref_kind(head(ms)),
+            "vec",
+            "str",
+            "pair",
+            "nil",
+            "slice",
+            "i64-vec",
+            "f64-vec",
+            "f32-vec",
+            "i32-vec",
+            "u8-vec"
+        ))) and
+        (not (stringp(xa_gtyp_tp_ref_kind(head(ms))) and
+            al_truthy(xa_typ_is_struct_p(xa_gtyp_tp_ref_kind(head(ms))))))):
+        return True
     elif al_truthy((
         lambda k:
             (
@@ -3033,7 +3057,7 @@ def xa_gtyp_fmt_eval_n(tp, subst, kstk, n):
         elif (pairp(d) and al_equal(head(d), "uv")):
             return xa_gtyp_fmt_cont_n("?", subst, kstk, n1)
         elif (pairp(d) and al_equal(head(d), "tp")):
-            return xa_gtyp_fmt_cont_n(nth(1, d), subst, kstk, n1)
+            return xa_gtyp_fmt_cont_n(xa_gtyp_tp_fmt_name(nth(1, d)), subst, kstk, n1)
         elif (pairp(d) and al_equal(head(d), "h")):
             return xa_gtyp_fmt_cont_n((nth(1, d) + " (heterogeneous)"), subst, kstk, n1)
         elif (pairp(d) and al_equal(head(d), "values")):

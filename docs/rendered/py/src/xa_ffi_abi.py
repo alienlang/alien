@@ -700,6 +700,8 @@ def xa_ffi_export_reserved_why(s, pal_imports):
         return "a libc/libSystem symbol the Alien runtime imports"
     elif al_truthy(xa_ffi_libc_reserved_p(s)):
         return "a core libc/loader symbol (a global definition would interpose it)"
+    elif ((al_len(s) >= 1) and al_num_eq(al_at(s, 0), 95) and (not al_equal(s, "_start"))):
+        return "a reserved C file-scope identifier (leading _)"
     else:
         return None
 

@@ -25,9 +25,9 @@
   ;; Recheck reader-visible shape and lanes before evaluation of any generated accessor.
   (def (delaunay-limits? a) ((l a)) -> bool
     (and (vecp l) (fx= (len l) 5) (equal (vec-ref l 0) '__struct_exp.delaunay_tri/delaunaylimits)
-         (fixnump (vec-ref l 1)) (fixnump (vec-ref l 2)) (fixnump (vec-ref l 3)) (fixnump (vec-ref l 4))
-         (cap? (vec-ref l 1) 2000000) (cap? (vec-ref l 2) 5592404)
-         (cap? (vec-ref l 3) 33554432) (cap? (vec-ref l 4) 33554432)))
+         (let ((n1 (vec-ref l 1)) (n2 (vec-ref l 2)) (n3 (vec-ref l 3)) (n4 (vec-ref l 4)))
+           (and (fixnump n1) (fixnump n2) (fixnump n3) (fixnump n4)
+                (cap? n1 2000000) (cap? n2 5592404) (cap? n3 33554432) (cap? n4 33554432)))))
   ;; Recover a typed policy after its exact reader-visible representation has been checked.
   (def- (as-limits a) ((x a)) -> DelaunayLimits (let ((v (if (eq 0 1) 0 x))) v))
   ;; Recover a mesh only after checking its aggregate shape and element representations.

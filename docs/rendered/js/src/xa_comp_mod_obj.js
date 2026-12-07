@@ -718,38 +718,29 @@ function xaObjIrInsertAfter(ir, pat, ins, acc) {
 
 /**
  * Emit minimal standalone `rt_lib_enter` stub for x86-64 non-`--lib` objects that define export-c or callback entries.
- * SysV reads the runtime-owned gs:[0]; tc-r15/Win64 return rt_sa_main_tc only when rsp lies inside the registered
- * main-thread stack [TC[504] - 64 KiB, rt_sa_main_sp_hi) and 0 otherwise (never trusts the caller's callee-saved r15).
+ * Delegates tc-r15/Win64 and SysV stubs to `xa_be_x64.aln` helpers.
  */
 function xaObjX64StandaloneCbEnterIr(tcR15P) {
   if (al_truthy(tcR15P)) {
-    return [
-      [0n, "rt_lib_enter"],
-      [16n, 0n, "rt_sa_main_tc"],
-      [10n, 0n, 0n],
-      [5n, "e", ".Lrt_sa_enter_fail"],
-      [16n, 1n, "rt_sa_main_sp_hi"],
-      [22n, 4n, 1n],
-      [5n, "ae", ".Lrt_sa_enter_fail"],
-      [2n, 1n, 0n, 504n],
-      [12n, 1n, 65536n],
-      [5n, "b", ".Lrt_sa_enter_ok"],
-      [22n, 4n, 1n],
-      [5n, "b", ".Lrt_sa_enter_fail"],
-      [0n, ".Lrt_sa_enter_ok"],
-      [21n],
-      [0n, ".Lrt_sa_enter_fail"],
-      [4n, 0n, 0n],
-      [21n]
-    ];
+    return xaBeX64StandaloneCbEnterTcr15Ir();
   } else {
-    return [[0n, "rt_lib_enter"], [70n, 0n, 0n], [1n, 2n, 0n], [21n]];
+    return xaBeX64StandaloneCbEnterSysvIr();
   }
 }
 
-/** Zero-initialized 8-byte-aligned standalone main-TC anchor slots (x86-64 IR data forms). */
+/** Zero-initialized 8-byte-aligned standalone main-TC anchor and live-thread list slots (x86-64 IR data forms). */
 function xaObjX64SaAnchorData() {
-  return [[50n], [0n, "rt_sa_main_tc"], [46n, 0n], [0n, "rt_sa_main_sp_hi"], [46n, 0n]];
+  return [
+    [50n],
+    [0n, "rt_sa_main_tc"],
+    [46n, 0n],
+    [0n, "rt_sa_main_sp_hi"],
+    [46n, 0n],
+    [0n, "rt_sa_thr_lock"],
+    [46n, 0n],
+    [0n, "rt_sa_thr_head"],
+    [46n, 0n]
+  ];
 }
 
 /** Zero-initialized 8-byte-aligned standalone main-TC anchor slots (AArch64 data forms). */
@@ -763,9 +754,9 @@ function xaObjA64SaAnchorData() {
   ];
 }
 
-/** Register the main TC (r15) and the C main frame rsp as the standalone anchor right after rt_init_main_tc (tc-r15/Win64). */
-function xaObjX64SaAnchorMain(mainIr) {
-  return xaObjIrInsertAfter(mainIr, [9n, "rt_init_main_tc"], [[17n, "rt_sa_main_tc", 15n], [17n, "rt_sa_main_sp_hi", 4n]], null);
+/** Register the main TC (`r15` under tc-r15/Win64, else `gs:[0]`) and the C main frame rsp right after rt_init_main_tc. */
+function xaObjX64SaAnchorMain(mainIr, tcR15P) {
+  return xaObjIrInsertAfter(mainIr, [9n, "rt_init_main_tc"], xaBeX64SaAnchorIns(tcR15P), null);
 }
 
 /** Register the main TC (x28) and the C main frame sp as the standalone anchor right after rt_init_main_tc (AArch64). */
@@ -818,21 +809,20 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
   const expIr = xaBeX64EmitExportCTrampsTd(exps, libPfx, tgtDesc, fnLblMap, libP, xaAirModFuncs(lmod), uIrs);
   const cbIr = xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, null), tgtDesc, fnLblMap);
   const saP = xaObjSaAnchorP(libP, exps, cbs);
-  const saSlotsP = (al_truthy(saP) ? (al_truthy(tcR15P) ? tcR15P : win64P) : null);
   const cbEnterIr = (al_truthy(saP) ? xaObjX64StandaloneCbEnterIr((al_truthy(tcR15P) ? tcR15P : win64P)) : null);
   const mainIr0 = (
     al_truthy(libP)
       ? null
       : xaBeX64EmitX64CMainTd(xaObjPickEntryLbl(fnLblMap), tgtDesc, nurseryBytes)
   );
-  const entryIr = (al_truthy(libP) ? xaBeX64EmitLibLifecycleWrappersTd(libPfx, tgtDesc) : (al_truthy(saSlotsP) ? xaObjX64SaAnchorMain(mainIr0) : mainIr0));
+  const entryIr = (al_truthy(libP) ? xaBeX64EmitLibLifecycleWrappersTd(libPfx, tgtDesc) : (al_truthy(saP) ? xaObjX64SaAnchorMain(mainIr0, (al_truthy(tcR15P) ? tcR15P : win64P)) : mainIr0));
   const codeAll = xaObjFlattenIrsRev([
     entryIr,
     cbEnterIr,
     expIr,
     cbIr,
     trampIr,
-    ((al_truthy(tcR15P) || al_truthy(win64P)) ? null : xaBeX64EmitPthreadStartTramp()),
+    ((al_truthy(tcR15P) || al_truthy(win64P)) ? null : xaBeX64EmitPthreadStartTramp(saP)),
     xaObjFlattenIrsRev(rtIrs, null),
     xaObjFlattenIrsRev(uIrs, null),
     initIr
@@ -844,7 +834,7 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
   );
   const rtBssLabels = tail(tail(rtSplit));
   const udata0 = xaBuildUserDataPooled(modf);
-  const udata = (al_truthy(saSlotsP) ? xaAppendFast(udata0, xaObjX64SaAnchorData()) : udata0);
+  const udata = (al_truthy(saP) ? xaAppendFast(udata0, xaObjX64SaAnchorData()) : udata0);
   const ncode = xaNormInsts(codeAll);
   const ndata = xaNormInsts(xaAppendFast(head(rtSplit), udata));
   const watch = xaObjStrSetLoop((al_truthy(libP) ? xaFfiLifecycleNames(libPfx) : ["main"]), xaObjStrSetLoop(xaObjExportCSyms(exps, null), new Map()));

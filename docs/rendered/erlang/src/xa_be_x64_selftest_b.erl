@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 49 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 54 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_tramp_nil_slots/3, xa_be_x64_tramp_save_tc/4, xa_be_x64_tramp_restore_tc/4, xa_be_x64_tramp_emit_gs_restore/3, xa_be_x64_tramp_save_gprs/3, xa_be_x64_tramp_save_fprs/3, xa_be_x64_tramp_leaf_chk_args/4, xa_be_x64_tramp_leaf_tag_args/3, xa_be_x64_tramp_load_alien_args/3, xa_be_x64_tramp_unmarshal_ret/4, xa_be_x64_emit_export_c_tramp_lbl_opts/3, xa_be_x64_emit_export_c_tramp_lbl/3, xa_be_x64_emit_export_c_tramp/2, xa_be_x64_emit_lib_lifecycle_wrappers/1, xa_be_x64_emit_pthread_start_tramp/0, xa_be_x64_emit_x64_c_main/2, xa_be_x64_compile_fn_td_nhr/10, xa_be_x64_compile_fn_td_nogc/9, xa_be_x64_compile_fn_td/8, xa_be_x64_param_fty/1, xa_be_x64_tramp_marshal_args_sysv/8, xa_be_x64_tramp_marshal_args_win64/4, xa_be_x64_tramp_unmarshal_ret_off/4, xa_be_x64_win64_save_xmms/2, xa_be_x64_win64_restore_xmms/2, xa_be_x64_emit_export_c_tramp_win64/4, xa_be_x64_tramp_sysv_entry_onto/5, xa_be_x64_tramp_sysv_exit_onto/7, xa_be_x64_tramp_sysv_catch_onto/6, xa_be_x64_emit_export_c_tramp_sysv_v2/5, xa_be_x64_count_param_tys/3, xa_be_x64_emit_export_c_tramp_lbl_td/4, xa_be_x64_tramp_catch_barrier_onto/2, xa_be_x64_tramp_clear_err_onto/2, xa_be_x64_peep_sext_selftest/0, xa_be_x64_peep_ctz_selftest/0, xa_be_x64_rot_selftest_src/0, xa_be_x64_rotate_selftest/0, xa_be_x64_nhr_harden_selftest/0, xa_be_x64_mmio_selftest_src/0, xa_be_x64_mmio_selftest/0]).
+-export([xa_be_x64_tramp_nil_slots/3, xa_be_x64_tramp_save_tc/4, xa_be_x64_tramp_restore_tc/4, xa_be_x64_tramp_emit_gs_restore/3, xa_be_x64_tramp_save_gprs/3, xa_be_x64_tramp_save_fprs/3, xa_be_x64_tramp_leaf_chk_args/4, xa_be_x64_tramp_leaf_tag_args/3, xa_be_x64_tramp_load_alien_args/3, xa_be_x64_tramp_unmarshal_ret/4, xa_be_x64_emit_export_c_tramp_lbl_opts/3, xa_be_x64_emit_export_c_tramp_lbl/3, xa_be_x64_emit_export_c_tramp/2, xa_be_x64_emit_lib_lifecycle_wrappers/1, xa_be_x64_emit_pthread_start_tramp/1, xa_be_x64_standalone_cb_enter_sysv_ir/0, xa_be_x64_standalone_cb_enter_tcr15_ir/0, xa_be_x64_sa_anchor_ins/1, xa_be_x64_emit_x64_c_main/2, xa_be_x64_compile_fn_td_nhr/10, xa_be_x64_compile_fn_td_nogc/9, xa_be_x64_compile_fn_td/8, xa_be_x64_param_fty/1, xa_be_x64_tramp_marshal_args_sysv/8, xa_be_x64_tramp_marshal_args_win64/4, xa_be_x64_tramp_unmarshal_ret_off/4, xa_be_x64_win64_save_xmms/2, xa_be_x64_win64_restore_xmms/2, xa_be_x64_emit_export_c_tramp_win64/4, xa_be_x64_tramp_sysv_entry_onto/5, xa_be_x64_tramp_sysv_exit_onto/7, xa_be_x64_tramp_sysv_catch_onto/6, xa_be_x64_emit_export_c_tramp_sysv_v2/5, xa_be_x64_count_param_tys/3, xa_be_x64_emit_export_c_tramp_lbl_td/4, xa_be_x64_tramp_catch_barrier_onto/2, xa_be_x64_tramp_clear_err_onto/2, xa_be_x64_peep_sext_selftest/0, xa_be_x64_peep_ctz_selftest/0, xa_be_x64_rot_selftest_src/0, xa_be_x64_rotate_selftest/0, xa_be_x64_nhr_harden_selftest/0, xa_be_x64_mmio_selftest_src/0, xa_be_x64_mmio_selftest/0]).
 
 %% Emit nil-fill (tagged 7) for all M counted GC slots [rbp-16 .. rbp-8*(M+1)] in one non-allocating block.
 xa_be_x64_tramp_nil_slots(Idx, M, Acc) ->
@@ -40,22 +40,26 @@ xa_be_x64_tramp_restore_tc(Offs, Idx, BaseOff, Acc) ->
             xa_be_x64_tramp_restore_tc(al_cdr(Offs), al_wrap((Idx + 1)), BaseOff, _Th3)
     end.
 
-%% Emit host gs: restoration sequence (restoring previous TC[70032] and host old_gs) using r10 = outer_c_rsp.
+%% Emit host gs: restoration sequence (restoring previous TC[70032] and host old_gs) using r10 = outer_c_rsp;
+%% skips wrgsbase / arch_prctl when old_gs == tc (already installed).
 xa_be_x64_tramp_emit_gs_restore(Lprctl, Ldone, Acc) ->
     _Th1 = Acc,
     _Th2 = al_cons([2, 11, 10, 128], _Th1),
     _Th3 = al_cons([71, 70032, 11], _Th2),
     _Th4 = al_cons([2, 6, 10, 112], _Th3),
-    _Th5 = al_cons([16, 11, "rt_has_fsgsbase"], _Th4),
-    _Th6 = al_cons([10, 11, 0], _Th5),
-    _Th7 = al_cons([5, "e", Lprctl], _Th6),
-    _Th8 = al_cons([178, 6], _Th7),
-    _Th9 = al_cons([7, Ldone], _Th8),
-    _Th10 = al_cons([0, Lprctl], _Th9),
-    _Th11 = al_cons([4, 0, 158], _Th10),
-    _Th12 = al_cons([4, 7, 4097], _Th11),
-    _Th13 = al_cons([53], _Th12),
-    al_cons([0, Ldone], _Th13).
+    _Th5 = al_cons([2, 11, 10, 120], _Th4),
+    _Th6 = al_cons([22, 6, 11], _Th5),
+    _Th7 = al_cons([5, "e", Ldone], _Th6),
+    _Th8 = al_cons([16, 11, "rt_has_fsgsbase"], _Th7),
+    _Th9 = al_cons([10, 11, 0], _Th8),
+    _Th10 = al_cons([5, "e", Lprctl], _Th9),
+    _Th11 = al_cons([178, 6], _Th10),
+    _Th12 = al_cons([7, Ldone], _Th11),
+    _Th13 = al_cons([0, Lprctl], _Th12),
+    _Th14 = al_cons([4, 0, 158], _Th13),
+    _Th15 = al_cons([4, 7, 4097], _Th14),
+    _Th16 = al_cons([53], _Th15),
+    al_cons([0, Ldone], _Th16).
 
 %% Save only the incoming C GPR argument registers (0..ngpr-1) into [rsp + 0..40].
 xa_be_x64_tramp_save_gprs(I, N, Acc) ->
@@ -452,78 +456,262 @@ xa_be_x64_emit_lib_lifecycle_wrappers(LibPfx) ->
         [21]
     ].
 
-%% Emit the C-ABI `rt_thr_pthread_start(desc)` start routine that Linux --lib/.o runtime threads (pool workers,
-%% actors, node readers) enter from pthread_create. desc is the {entry, arg, tc, host_gs} block rt_pal_spawn_thread
-%% wrote at the top of the thread's stack mapping. Saves the C callee-saved registers, records the creator's real
-%% host gs: base (desc+24; the gs: inherited through clone is the creator's Alien TC) in TC[70032], which call.ext
-%% restores around C calls, installs gs: = tc (wrgsbase or arch_prctl), loads hp/hl, defaults the stack guard,
-%% scrubs the root registers, runs entry(arg), restores the host gs:, and returns NULL to glibc so the thread exits
-%% through glibc (TLS destructors, stack accounting) and stays joinable.
-xa_be_x64_emit_pthread_start_tramp() ->
+%% Link a newly started standalone pthread's TC (`rbx`) into `rt_sa_thr_head` under `rt_sa_thr_lock`.
+% local
+xa_be_x64_pthread_sa_link_ir() ->
     [
-        [0, "rt_thr_pthread_start"],
-        [18, 3],
-        [18, 5],
-        [18, 12],
-        [18, 13],
-        [18, 14],
-        [18, 15],
-        [12, 4, 24],
-        [3, 4, 8, 7],
-        [2, 3, 7, 16],
-        [3, 3, 0, 3],
-        [2, 0, 7, 24],
-        [3, 3, 70032, 0],
-        [16, 11, "rt_has_fsgsbase"],
-        [10, 11, 0],
-        [5, "e", ".Lrt_thr_start_prctl"],
-        [178, 3],
-        [7, ".Lrt_thr_start_gs"],
-        [0, ".Lrt_thr_start_prctl"],
-        [4, 0, 158],
-        [4, 7, 4097],
-        [1, 6, 3],
-        [53],
-        [0, ".Lrt_thr_start_gs"],
-        [70, 12, 16],
-        [70, 13, 24],
-        [70, 0, 504],
+        [3, 3, 70088, 4],
+        [15, 11, "rt_sa_thr_lock"],
+        [0, ".Lrt_thr_sa_lk1"],
+        [4, 0, 1],
+        [73, 11, 0, 0],
+        [28, 0, 0],
+        [5, "e", ".Lrt_thr_sa_in"],
+        [75],
+        [7, ".Lrt_thr_sa_lk1"],
+        [0, ".Lrt_thr_sa_in"],
+        [16, 10, "rt_sa_thr_head"],
+        [3, 3, 70096, 10],
+        [142, 3, 70104, 0],
+        [28, 10, 10],
+        [5, "e", ".Lrt_thr_sa_h1"],
+        [3, 10, 70104, 3],
+        [0, ".Lrt_thr_sa_h1"],
+        [17, "rt_sa_thr_head", 3],
+        [142, 11, 0, 0]
+    ].
+
+%% Unlink an exiting standalone pthread's TC (`rbx`) from `rt_sa_thr_head` under `rt_sa_thr_lock`.
+% local
+xa_be_x64_pthread_sa_unlink_ir() ->
+    [
+        [15, 11, "rt_sa_thr_lock"],
+        [0, ".Lrt_thr_sa_lk2"],
+        [4, 0, 1],
+        [73, 11, 0, 0],
+        [28, 0, 0],
+        [5, "e", ".Lrt_thr_sa_out"],
+        [75],
+        [7, ".Lrt_thr_sa_lk2"],
+        [0, ".Lrt_thr_sa_out"],
+        [2, 10, 3, 70104],
+        [2, 9, 3, 70096],
+        [28, 10, 10],
+        [5, "e", ".Lrt_thr_sa_unh"],
+        [3, 10, 70096, 9],
+        [7, ".Lrt_thr_sa_unn"],
+        [0, ".Lrt_thr_sa_unh"],
+        [17, "rt_sa_thr_head", 9],
+        [0, ".Lrt_thr_sa_unn"],
+        [28, 9, 9],
+        [5, "e", ".Lrt_thr_sa_done"],
+        [3, 9, 70104, 10],
+        [0, ".Lrt_thr_sa_done"],
+        [142, 3, 70096, 0],
+        [142, 3, 70104, 0],
+        [142, 11, 0, 0]
+    ].
+
+%% Emit SysV x86-64 pthread start trampoline (`rt_thr_pthread_start(void *desc)`), registering/unlinking the thread in
+%% `rt_sa_thr_head` when `sa-p` (standalone object with export-c/ffi-callback) so standalone `rt_lib_enter` finds actors.
+xa_be_x64_emit_pthread_start_tramp(SaP) ->
+    xa_append_fast(
+        [
+            [0, "rt_thr_pthread_start"],
+            [18, 3],
+            [18, 5],
+            [18, 12],
+            [18, 13],
+            [18, 14],
+            [18, 15],
+            [12, 4, 24],
+            [3, 4, 8, 7],
+            [2, 3, 7, 16],
+            [3, 3, 0, 3],
+            [2, 0, 7, 24],
+            [3, 3, 70032, 0],
+            [16, 11, "rt_has_fsgsbase"],
+            [10, 11, 0],
+            [5, "e", ".Lrt_thr_start_prctl"],
+            [178, 3],
+            [7, ".Lrt_thr_start_gs"],
+            [0, ".Lrt_thr_start_prctl"],
+            [4, 0, 158],
+            [4, 7, 4097],
+            [1, 6, 3],
+            [53],
+            [0, ".Lrt_thr_start_gs"],
+            [70, 12, 16],
+            [70, 13, 24],
+            [70, 0, 504],
+            [10, 0, 0],
+            [5, "ne", ".Lrt_thr_start_slok"],
+            [1, 0, 4],
+            [12, 0, 262144],
+            [71, 504, 0],
+            [0, ".Lrt_thr_start_slok"]
+        ],
+        xa_append_fast(
+            case al_truthy(SaP) of
+                true -> xa_be_x64_pthread_sa_link_ir();
+                false -> nil
+            end,
+            xa_append_fast(
+                [
+                    [2, 10, 4, 8],
+                    [2, 0, 10, 0],
+                    [2, 7, 10, 8],
+                    [4, 5, 0],
+                    [4, 3, 7],
+                    [4, 14, 7],
+                    [4, 15, 7],
+                    [59, 0],
+                    [70, 3, 0]
+                ],
+                xa_append_fast(
+                    case al_truthy(SaP) of
+                        true -> xa_be_x64_pthread_sa_unlink_ir();
+                        false -> nil
+                    end,
+                    [
+                        [2, 6, 3, 70032],
+                        [16, 11, "rt_has_fsgsbase"],
+                        [10, 11, 0],
+                        [5, "e", ".Lrt_thr_end_prctl"],
+                        [178, 6],
+                        [7, ".Lrt_thr_end_gs"],
+                        [0, ".Lrt_thr_end_prctl"],
+                        [4, 0, 158],
+                        [4, 7, 4097],
+                        [53],
+                        [0, ".Lrt_thr_end_gs"],
+                        [11, 4, 24],
+                        [19, 15],
+                        [19, 14],
+                        [19, 13],
+                        [19, 12],
+                        [19, 5],
+                        [19, 3],
+                        [163, 0, 0],
+                        [21]
+                    ]
+                )
+            )
+        )
+    ).
+
+%% Emit SysV standalone `rt_lib_enter` stub: checks the main-thread stack anchor (`rt_sa_main_tc`/`rt_sa_main_sp_hi`)
+%% lock-free and falls back to live spawned threads in `rt_sa_thr_head` under `rt_sa_thr_lock`, returning `old_gs` in
+%% `rdx` and installing `gs: = tc` when needed (failing closed with 0 on foreign pthreads and before `main`).
+xa_be_x64_standalone_cb_enter_sysv_ir() ->
+    [
+        [0, "rt_lib_enter"],
+        [16, 0, "rt_sa_main_tc"],
         [10, 0, 0],
-        [5, "ne", ".Lrt_thr_start_slok"],
-        [1, 0, 4],
-        [12, 0, 262144],
-        [71, 504, 0],
-        [0, ".Lrt_thr_start_slok"],
-        [2, 10, 4, 8],
-        [2, 0, 10, 0],
-        [2, 7, 10, 8],
-        [4, 5, 0],
-        [4, 3, 7],
-        [4, 14, 7],
-        [4, 15, 7],
-        [59, 0],
-        [70, 3, 0],
-        [2, 6, 3, 70032],
+        [5, "e", ".Lrt_sa_enter_fail"],
+        [16, 1, "rt_sa_main_sp_hi"],
+        [22, 4, 1],
+        [5, "ae", ".Lrt_sa_enter_thr"],
+        [2, 1, 0, 504],
+        [12, 1, 65536],
+        [5, "b", ".Lrt_sa_enter_ok"],
+        [22, 4, 1],
+        [5, "ae", ".Lrt_sa_enter_ok"],
+        [0, ".Lrt_sa_enter_thr"],
+        [16, 0, "rt_sa_thr_head"],
+        [28, 0, 0],
+        [5, "e", ".Lrt_sa_enter_fail"],
+        [15, 11, "rt_sa_thr_lock"],
+        [0, ".Lrt_sa_enter_lk"],
+        [4, 1, 1],
+        [73, 11, 0, 1],
+        [28, 1, 1],
+        [5, "e", ".Lrt_sa_enter_scan"],
+        [75],
+        [7, ".Lrt_sa_enter_lk"],
+        [0, ".Lrt_sa_enter_scan"],
+        [16, 0, "rt_sa_thr_head"],
+        [0, ".Lrt_sa_enter_lp"],
+        [28, 0, 0],
+        [5, "e", ".Lrt_sa_enter_unlk_fail"],
+        [2, 1, 0, 70088],
+        [22, 4, 1],
+        [5, "ae", ".Lrt_sa_enter_nxt"],
+        [2, 1, 0, 504],
+        [12, 1, 65536],
+        [5, "b", ".Lrt_sa_enter_found"],
+        [22, 4, 1],
+        [5, "ae", ".Lrt_sa_enter_found"],
+        [0, ".Lrt_sa_enter_nxt"],
+        [2, 0, 0, 70096],
+        [7, ".Lrt_sa_enter_lp"],
+        [0, ".Lrt_sa_enter_found"],
+        [142, 11, 0, 0],
+        [0, ".Lrt_sa_enter_ok"],
         [16, 11, "rt_has_fsgsbase"],
         [10, 11, 0],
-        [5, "e", ".Lrt_thr_end_prctl"],
-        [178, 6],
-        [7, ".Lrt_thr_end_gs"],
-        [0, ".Lrt_thr_end_prctl"],
+        [5, "e", ".Lrt_sa_enter_prctl"],
+        [177, 2],
+        [22, 2, 0],
+        [5, "e", ".Lrt_sa_enter_ret"],
+        [178, 0],
+        [0, ".Lrt_sa_enter_ret"],
+        [21],
+        [0, ".Lrt_sa_enter_prctl"],
+        [1, 8, 0],
+        [12, 4, 16],
+        [4, 0, 158],
+        [4, 7, 4100],
+        [1, 6, 4],
+        [53],
+        [2, 2, 4, 0],
+        [22, 2, 8],
+        [5, "e", ".Lrt_sa_enter_prdone"],
         [4, 0, 158],
         [4, 7, 4097],
+        [1, 6, 8],
         [53],
-        [0, ".Lrt_thr_end_gs"],
-        [11, 4, 24],
-        [19, 15],
-        [19, 14],
-        [19, 13],
-        [19, 12],
-        [19, 5],
-        [19, 3],
+        [2, 2, 4, 0],
+        [0, ".Lrt_sa_enter_prdone"],
+        [1, 0, 8],
+        [11, 4, 16],
+        [21],
+        [0, ".Lrt_sa_enter_unlk_fail"],
+        [142, 11, 0, 0],
+        [0, ".Lrt_sa_enter_fail"],
         [163, 0, 0],
+        [163, 2, 2],
         [21]
     ].
+
+%% Emit tc-r15/Win64 standalone `rt_lib_enter` stub checking the registered main-thread stack range lock-free.
+xa_be_x64_standalone_cb_enter_tcr15_ir() ->
+    [
+        [0, "rt_lib_enter"],
+        [16, 0, "rt_sa_main_tc"],
+        [10, 0, 0],
+        [5, "e", ".Lrt_sa_enter_fail"],
+        [16, 1, "rt_sa_main_sp_hi"],
+        [22, 4, 1],
+        [5, "ae", ".Lrt_sa_enter_fail"],
+        [2, 1, 0, 504],
+        [12, 1, 65536],
+        [5, "b", ".Lrt_sa_enter_ok"],
+        [22, 4, 1],
+        [5, "b", ".Lrt_sa_enter_fail"],
+        [0, ".Lrt_sa_enter_ok"],
+        [21],
+        [0, ".Lrt_sa_enter_fail"],
+        [4, 0, 0],
+        [21]
+    ].
+
+%% Return the x86-64 IR instructions that store the main TC (`r15` under tc-r15/Win64, else `gs:[0]`) and main rsp.
+xa_be_x64_sa_anchor_ins(TcR15P) ->
+    case al_truthy(TcR15P) of
+        true -> [[17, "rt_sa_main_tc", 15], [17, "rt_sa_main_sp_hi", 4]];
+        false -> [[70, 0, 0], [17, "rt_sa_main_tc", 0], [17, "rt_sa_main_sp_hi", 4]]
+    end.
 
 %% Emit C-ABI main(argc, argv) wrapper for x86-64-linux --out-obj standalone (non---lib) executables.
 xa_be_x64_emit_x64_c_main(EntryFnLbl, NurseryBytes) ->
@@ -563,6 +751,8 @@ xa_be_x64_emit_x64_c_main(EntryFnLbl, NurseryBytes) ->
         [2, 6, 4, 24],
         [53],
         [0, ".Lx64_cmain_gs_ok"],
+        [2, 2, 4, 16],
+        [71, 70032, 2],
         [1, 0, 4],
         [12, 0, 6291456],
         [71, 504, 0],
@@ -1488,6 +1678,7 @@ xa_be_x64_emit_export_c_tramp_sysv_v2(CSym, AlienFn, Params, RetTy, TcR15P) ->
     LDnOk = (".Ltramp_dnok_" ++ CSym),
     LPrEr = (".Ltramp_prer_" ++ CSym),
     LDnEr = (".Ltramp_dner_" ++ CSym),
+    LGsKeep = (".Ltramp_gsk_" ++ CSym),
     A0Pre = begin
         _Th1 = [[0, CSym]],
         _Th2 = al_cons([18, 3], _Th1),
@@ -1534,12 +1725,15 @@ xa_be_x64_emit_export_c_tramp_sysv_v2(CSym, AlienFn, Params, RetTy, TcR15P) ->
             _Th3_2 = al_cons([3, 4, 120, 0], _Th2_3),
             _Th4_2 = al_cons([70, 11, 70032], _Th3_2),
             _Th5_2 = al_cons([3, 4, 128, 11], _Th4_2),
-            _Th6_1 = al_cons([71, 70032, 2], _Th5_2),
-            _Th7_1 = al_cons([70, 12, 70016], _Th6_1),
-            _Th8 = al_cons([70, 13, 70024], _Th7_1),
-            _Th9 = al_cons([4, 3, 7], _Th8),
-            _Th10 = al_cons([4, 14, 7], _Th9),
-            al_cons([4, 15, 7], _Th10)
+            _Th6_1 = al_cons([22, 2, 0], _Th5_2),
+            _Th7_1 = al_cons([5, "e", LGsKeep], _Th6_1),
+            _Th8 = al_cons([71, 70032, 2], _Th7_1),
+            _Th9 = al_cons([0, LGsKeep], _Th8),
+            _Th10 = al_cons([70, 12, 70016], _Th9),
+            _Th11 = al_cons([70, 13, 70024], _Th10),
+            _Th12 = al_cons([4, 3, 7], _Th11),
+            _Th13 = al_cons([4, 14, 7], _Th12),
+            al_cons([4, 15, 7], _Th13)
     end,
     A1 = begin
         _Th1_4 = A1b,

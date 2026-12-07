@@ -797,6 +797,8 @@ export function xaFfiExportReservedWhy(s: unknown, palImports: unknown): unknown
     return "a libc/libSystem symbol the Alien runtime imports";
   } else if (al_truthy(xaFfiLibcReservedP(s))) {
     return "a core libc/loader symbol (a global definition would interpose it)";
+  } else if (((al_len(s) >= 1n) && (al_at(s, 0n) === 95n) && (!(al_equal(s, "_start"))))) {
+    return "a reserved C file-scope identifier (leading _)";
   } else {
     return null;
   }

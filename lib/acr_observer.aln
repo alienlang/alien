@@ -731,13 +731,13 @@
 
   ;; Erase a caller's actor protocol parameter into ObsTargetPid for monitor-only storage.
   (def- (as-target-pid m) ((p (pid m))) -> ObsTargetPid
-    (let ((erased (if (fx= 0 1) 'p p)))
-      erased))
+    (let ((k 1))
+      (vec-ref (vec 0 p) k)))
 
   ;; Reinterpret an observed handle as a WsSubCmd key solely for map membership cleanup on DOWN.
   (def- as-ws-sub-key ((p ObsTargetPid)) -> (pid WsSubCmd)
-    (let ((erased (if (fx= 0 1) 'p p)))
-      erased))
+    (let ((k 1))
+      (vec-ref (vec 0 p) k)))
 
   ;; Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_demonitor) ref).
   ;; Calls (self) so stock -O2 leaf inlining never eliminates the direct call site.
@@ -1316,7 +1316,7 @@
   ;; Forward one client command to the live engine. List-shaped messages (stale DOWN notices for an old
   ;; engine, supervisor notices) are dropped so only ObsCmd values ever reach the engine mailbox.
   (def- (router-forward m) ((engine (pid ObsCmd)) (msg m)) -> bool !actors
-    (let ((erased (if (fx= 0 1) 'msg msg)))
+    (let ((erased (let ((k__ 1)) (vec-ref (vec 0 msg) k__))))
       (if (pairp erased)
         nil
         (progn (send engine erased) t))))

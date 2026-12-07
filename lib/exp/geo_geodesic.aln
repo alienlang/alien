@@ -659,7 +659,7 @@
   (struct GeoPolygonMeasure (area f64) (perimeter f64))
 
   ;; Narrow a boxed value only after checking its kind or shape.
-  (def- (narrow a b) ((x a)) -> b (vec-ref (vec 0 x) 1))
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
 
   ;; Auxiliary-sphere series parameter, stable as k^2 tends to zero.
   (def- series-eps ((k2 f64)) -> f64

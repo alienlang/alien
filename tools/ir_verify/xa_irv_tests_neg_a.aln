@@ -3,10 +3,6 @@
 ;;; Section 10: AIR Positive Suite & Negative Fault-Injection Tests
 ;;; ============================================================================
 
-;; Helper for AIR negative MIR cases: wraps insts in (xa-air-mir-dump "neg" nil nil ((fn-lbl meta-ngc 80 t insts)))
-(defmacro xav-amir-neg (name fn-lbl meta-ngc noguard &rest insts)
-  `(cons ,name (list 'xa-air-mir-dump "neg" nil nil (list (list ,fn-lbl ,meta-ngc 80 ,noguard (list ,@insts))))))
-
 ;; Helper for AIR negative MIR cases carrying explicit 6th-element jump-table target metadata.
 (defmacro xav-amir-neg-jtbl (name fn-lbl meta-ngc noguard jtbls &rest insts)
   `(cons ,name (list 'xa-air-mir-dump "neg" nil nil (list (list ,fn-lbl ,meta-ngc 80 ,noguard (list ,@insts) ,jtbls)))))

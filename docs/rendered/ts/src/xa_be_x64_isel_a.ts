@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 127 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 129 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3734,8 +3734,69 @@ export function xaBeX64EmitCallExtRaw(dsts: unknown, args: unknown, locMap: unkn
 }
 
 /**
+ * Emit pre-call host gs: swap for SysV call.ext (saving Alien TC at [rsp+fp-off+16] and skipping when host gs is 0
+ * under standalone --out-obj via [rsp+fp-off+24]); uses wrgsbase when available or clobber-safe arch_prctl otherwise.
+ */
+// local
+function xaBeX64EmitExtGsPre(fpOff: unknown, zeroSkipP: unknown, lpre: unknown, lcall: unknown, st: unknown): unknown {
+  const __th_1 = st;
+  const __th_2 = xaBeX64Emit([70n, 11n, 0n], __th_1);
+  const __th_3 = xaBeX64Emit([3n, 4n, al_wrap((fpOff + 16n)), 11n], __th_2);
+  const __th_4 = xaBeX64Emit([70n, 10n, 70032n], __th_3);
+  const __th_5 = xaBeX64EmitIf(zeroSkipP, [3n, 4n, al_wrap((fpOff + 24n)), 10n], __th_4);
+  const __th_6 = xaBeX64EmitIf(zeroSkipP, [28n, 10n, 10n], __th_5);
+  const __th_7 = xaBeX64EmitIf(zeroSkipP, [5n, "e", lcall], __th_6);
+  const __th_8 = xaBeX64Emit([16n, 11n, "rt_has_fsgsbase"], __th_7);
+  const __th_9 = xaBeX64Emit([10n, 11n, 0n], __th_8);
+  const __th_10 = xaBeX64Emit([5n, "e", lpre], __th_9);
+  const __th_11 = xaBeX64Emit([178n, 10n], __th_10);
+  const __th_12 = xaBeX64Emit([7n, lcall], __th_11);
+  const __th_13 = xaBeX64Emit([0n, lpre], __th_12);
+  const __th_14 = xaBeX64Emit([18n, 7n], __th_13);
+  const __th_15 = xaBeX64Emit([18n, 6n], __th_14);
+  const __th_16 = xaBeX64Emit([18n, 1n], __th_15);
+  const __th_17 = xaBeX64Emit([18n, 2n], __th_16);
+  const __th_18 = xaBeX64Emit([4n, 0n, 158n], __th_17);
+  const __th_19 = xaBeX64Emit([4n, 7n, 4097n], __th_18);
+  const __th_20 = xaBeX64Emit([1n, 6n, 10n], __th_19);
+  const __th_21 = xaBeX64Emit([53n], __th_20);
+  const __th_22 = xaBeX64Emit([19n, 2n], __th_21);
+  const __th_23 = xaBeX64Emit([19n, 1n], __th_22);
+  const __th_24 = xaBeX64Emit([19n, 6n], __th_23);
+  const __th_25 = xaBeX64Emit([19n, 7n], __th_24);
+  return xaBeX64Emit([0n, lcall], __th_25);
+}
+
+/**
+ * Emit post-call Alien gs: restore from [rsp+fp-off+16] (skipping when [rsp+fp-off+24] is 0 under standalone --out-obj),
+ * preserving return rax and xmm0 across wrgsbase or arch_prctl.
+ */
+// local
+function xaBeX64EmitExtGsPost(fpOff: unknown, zeroSkipP: unknown, lpost: unknown, ldone: unknown, st: unknown): unknown {
+  const __th_1 = st;
+  const __th_2 = xaBeX64EmitIf(zeroSkipP, [2n, 10n, 4n, al_wrap((fpOff + 24n))], __th_1);
+  const __th_3 = xaBeX64EmitIf(zeroSkipP, [28n, 10n, 10n], __th_2);
+  const __th_4 = xaBeX64EmitIf(zeroSkipP, [5n, "e", ldone], __th_3);
+  const __th_5 = xaBeX64Emit([2n, 10n, 4n, al_wrap((fpOff + 16n))], __th_4);
+  const __th_6 = xaBeX64Emit([16n, 11n, "rt_has_fsgsbase"], __th_5);
+  const __th_7 = xaBeX64Emit([10n, 11n, 0n], __th_6);
+  const __th_8 = xaBeX64Emit([5n, "e", lpost], __th_7);
+  const __th_9 = xaBeX64Emit([178n, 10n], __th_8);
+  const __th_10 = xaBeX64Emit([7n, ldone], __th_9);
+  const __th_11 = xaBeX64Emit([0n, lpost], __th_10);
+  const __th_12 = xaBeX64Emit([3n, 4n, al_wrap((fpOff + 24n)), 0n], __th_11);
+  const __th_13 = xaBeX64Emit([4n, 0n, 158n], __th_12);
+  const __th_14 = xaBeX64Emit([4n, 7n, 4097n], __th_13);
+  const __th_15 = xaBeX64Emit([1n, 6n, 10n], __th_14);
+  const __th_16 = xaBeX64Emit([53n], __th_15);
+  const __th_17 = xaBeX64Emit([2n, 0n, 4n, al_wrap((fpOff + 24n))], __th_16);
+  return xaBeX64Emit([0n, ldone], __th_17);
+}
+
+/**
  * Lower call.ext for target descriptor td: combined 16B frame (shadow + stack args + FP-segment node),
- * bypassing gs: save/restore under tc-r15 (Win64 and Android x86-64).
+ * bypassing gs: save/restore under tc-r15 (Win64 and Android x86-64). Standalone --out-obj SysV skips both swaps
+ * while the startup host gs: (TC[70032]) is 0 and swaps whenever it is non-zero, matching xa-be-x64-emit-call-ext.
  */
 export function xaBeX64EmitCallExtTd(dsts: unknown, args: unknown, locMap: unknown, vmap: unknown, fr: unknown, valtbl: unknown, dataMap: unknown, td: unknown, st: unknown): unknown {
   const cName = xaAirVCalleeName(args);
@@ -3750,7 +3811,9 @@ export function xaBeX64EmitCallExtTd(dsts: unknown, args: unknown, locMap: unkno
   const spillBytes = nth(2n, meta);
   const cmod = nth(2n, st);
   const libP = ((!(cmod === null)) ? xaCmodLibModeP(cmod) : null);
-  const swapGsP = (al_truthy(libP) ? al_bool((!al_truthy(tcR15P))) : null);
+  const outObjP = ((!(cmod === null)) ? xaCmodOutObjP(cmod) : null);
+  const swapGsP = (al_truthy((al_truthy(libP) ? libP : outObjP)) ? al_bool((!al_truthy(tcR15P))) : null);
+  const zeroSkipP = (al_truthy(swapGsP) ? al_bool((!al_truthy(libP))) : null);
   if ((xaListLen(cargs) > 16n)) {
     throw new Error(("x64 call.ext exceeds 16-parameter FFI v2 limit: " + cName));
   } else if (((!al_truthy(win64P)) && (!al_truthy(tcR15P)) && (spillBytes === 0n))) {
@@ -3782,52 +3845,18 @@ export function xaBeX64EmitCallExtTd(dsts: unknown, args: unknown, locMap: unkno
         const __th_6 = xaBeX64Emit([71n, 70056n, 11n], __th_5);
         const __th_7 = xaBeX64Emit([71n, 70016n, 12n], __th_6);
         const __th_8 = xaBeX64Emit([71n, 70024n, 13n], __th_7);
-        const __th_9 = xaBeX64Emit([70n, 11n, 0n], __th_8);
-        const __th_10 = xaBeX64Emit([3n, 4n, al_wrap((fpOff + 16n)), 11n], __th_9);
-        const __th_11 = xaBeX64Emit([70n, 10n, 70032n], __th_10);
-        const __th_12 = xaBeX64Emit([16n, 11n, "rt_has_fsgsbase"], __th_11);
-        const __th_13 = xaBeX64Emit([10n, 11n, 0n], __th_12);
-        const __th_14 = xaBeX64Emit([5n, "e", lpre], __th_13);
-        const __th_15 = xaBeX64Emit([178n, 10n], __th_14);
-        const __th_16 = xaBeX64Emit([7n, lcall], __th_15);
-        const __th_17 = xaBeX64Emit([0n, lpre], __th_16);
-        const __th_18 = xaBeX64Emit([18n, 7n], __th_17);
-        const __th_19 = xaBeX64Emit([18n, 6n], __th_18);
-        const __th_20 = xaBeX64Emit([18n, 1n], __th_19);
-        const __th_21 = xaBeX64Emit([18n, 2n], __th_20);
-        const __th_22 = xaBeX64Emit([4n, 0n, 158n], __th_21);
-        const __th_23 = xaBeX64Emit([4n, 7n, 4097n], __th_22);
-        const __th_24 = xaBeX64Emit([1n, 6n, 10n], __th_23);
-        const __th_25 = xaBeX64Emit([53n], __th_24);
-        const __th_26 = xaBeX64Emit([19n, 2n], __th_25);
-        const __th_27 = xaBeX64Emit([19n, 1n], __th_26);
-        const __th_28 = xaBeX64Emit([19n, 6n], __th_27);
-        const __th_29 = xaBeX64Emit([19n, 7n], __th_28);
-        return xaBeX64Emit([0n, lcall], __th_29);
+        return xaBeX64EmitExtGsPre(fpOff, zeroSkipP, lpre, lcall, __th_8);
       })();
       const st5 = ((nfixed > 0n) ? xaBeX64Emit([4n, 0n, nf], st4) : st4);
       const st6 = (() => {
         const __th_1 = st5;
         const __th_2 = xaBeX64Emit([9n, cName], __th_1);
-        const __th_3 = xaBeX64Emit([2n, 10n, 4n, al_wrap((fpOff + 16n))], __th_2);
-        const __th_4 = xaBeX64Emit([16n, 11n, "rt_has_fsgsbase"], __th_3);
-        const __th_5 = xaBeX64Emit([10n, 11n, 0n], __th_4);
-        const __th_6 = xaBeX64Emit([5n, "e", lpost], __th_5);
-        const __th_7 = xaBeX64Emit([178n, 10n], __th_6);
-        const __th_8 = xaBeX64Emit([7n, ldone], __th_7);
-        const __th_9 = xaBeX64Emit([0n, lpost], __th_8);
-        const __th_10 = xaBeX64Emit([3n, 4n, al_wrap((fpOff + 24n)), 0n], __th_9);
-        const __th_11 = xaBeX64Emit([4n, 0n, 158n], __th_10);
-        const __th_12 = xaBeX64Emit([4n, 7n, 4097n], __th_11);
-        const __th_13 = xaBeX64Emit([1n, 6n, 10n], __th_12);
-        const __th_14 = xaBeX64Emit([53n], __th_13);
-        const __th_15 = xaBeX64Emit([2n, 0n, 4n, al_wrap((fpOff + 24n))], __th_14);
-        const __th_16 = xaBeX64Emit([0n, ldone], __th_15);
-        const __th_17 = xaBeX64Emit([70n, 12n, 70016n], __th_16);
-        const __th_18 = xaBeX64Emit([70n, 13n, 70024n], __th_17);
-        const __th_19 = xaBeX64Emit([2n, 11n, 4n, fpOff], __th_18);
-        const __th_20 = xaBeX64Emit([71n, 70056n, 11n], __th_19);
-        return xaBeX64Emit([11n, 4n, tot], __th_20);
+        const __th_3 = xaBeX64EmitExtGsPost(fpOff, zeroSkipP, lpost, ldone, __th_2);
+        const __th_4 = xaBeX64Emit([70n, 12n, 70016n], __th_3);
+        const __th_5 = xaBeX64Emit([70n, 13n, 70024n], __th_4);
+        const __th_6 = xaBeX64Emit([2n, 11n, 4n, fpOff], __th_5);
+        const __th_7 = xaBeX64Emit([71n, 70056n, 11n], __th_6);
+        return xaBeX64Emit([11n, 4n, tot], __th_7);
       })();
       return xaBeX64EmitRecvCRet(dsts, locMap, vmap, fr, st6);
     } else {
@@ -3857,8 +3886,10 @@ export function xaBeX64EmitCallExtTd(dsts: unknown, args: unknown, locMap: unkno
 }
 
 /**
- * Lower call.ext: flush hp/hl, chain FP-segment node on stack into TC[70056], swap host gs: in --lib mode,
- * call external C symbol with SysV 16B alignment, then restore gs:, hp/hl, and TC[70056].
+ * Lower call.ext: flush hp/hl, chain FP-segment node on stack into TC[70056], swap host gs: in --out-obj/--lib mode,
+ * call external C symbol with SysV 16B alignment, then restore gs:, hp/hl, and TC[70056]. A standalone --out-obj
+ * skips both swaps while the host gs saved at startup (TC[70032]) is 0, the glibc default: C code that never set gs
+ * does not read it, and the two wrgsbase (or arch_prctl syscalls) would otherwise cost every call 35 to 500 ns.
  */
 export function xaBeX64EmitCallExt(dsts: unknown, args: unknown, locMap: unknown, vmap: unknown, fr: unknown, valtbl: unknown, dataMap: unknown, st: unknown): unknown {
   const cName = xaAirVCalleeName(args);
@@ -3869,11 +3900,13 @@ export function xaBeX64EmitCallExt(dsts: unknown, args: unknown, locMap: unknown
   const nf = tail(cnts);
   const cmod = nth(2n, st);
   const libP = ((!(cmod === null)) ? xaCmodLibModeP(cmod) : null);
+  const swapGsP = (al_truthy(libP) ? libP : ((!(cmod === null)) ? xaCmodOutObjP(cmod) : null));
+  const zeroSkipP = (al_truthy(swapGsP) ? al_bool((!al_truthy(libP))) : null);
   if (((ng > 6n) || (nf > 8n))) {
     throw new Error(("x64 call.ext exceeds v1 register-only C-ABI limit (max 6 GPR, 8 FPR): " + cName));
   } else {
     const st1 = xaBeX64EmitFixedArgsSetup(cargs, null, valtbl, locMap, vmap, fr, dataMap, st);
-    if (al_truthy(libP)) {
+    if (al_truthy(swapGsP)) {
       const lpreR = xaBeX64NewLbl(".Lext_prctl_pre_", st1);
       const lpre = head(lpreR);
       const lcallR = xaBeX64NewLbl(".Lext_call_", tail(lpreR));
@@ -3891,52 +3924,18 @@ export function xaBeX64EmitCallExt(dsts: unknown, args: unknown, locMap: unknown
         const __th_6 = xaBeX64Emit([71n, 70056n, 4n], __th_5);
         const __th_7 = xaBeX64Emit([71n, 70016n, 12n], __th_6);
         const __th_8 = xaBeX64Emit([71n, 70024n, 13n], __th_7);
-        const __th_9 = xaBeX64Emit([70n, 11n, 0n], __th_8);
-        const __th_10 = xaBeX64Emit([3n, 4n, 16n, 11n], __th_9);
-        const __th_11 = xaBeX64Emit([70n, 10n, 70032n], __th_10);
-        const __th_12 = xaBeX64Emit([16n, 11n, "rt_has_fsgsbase"], __th_11);
-        const __th_13 = xaBeX64Emit([10n, 11n, 0n], __th_12);
-        const __th_14 = xaBeX64Emit([5n, "e", lpre], __th_13);
-        const __th_15 = xaBeX64Emit([178n, 10n], __th_14);
-        const __th_16 = xaBeX64Emit([7n, lcall], __th_15);
-        const __th_17 = xaBeX64Emit([0n, lpre], __th_16);
-        const __th_18 = xaBeX64Emit([18n, 7n], __th_17);
-        const __th_19 = xaBeX64Emit([18n, 6n], __th_18);
-        const __th_20 = xaBeX64Emit([18n, 1n], __th_19);
-        const __th_21 = xaBeX64Emit([18n, 2n], __th_20);
-        const __th_22 = xaBeX64Emit([4n, 0n, 158n], __th_21);
-        const __th_23 = xaBeX64Emit([4n, 7n, 4097n], __th_22);
-        const __th_24 = xaBeX64Emit([1n, 6n, 10n], __th_23);
-        const __th_25 = xaBeX64Emit([53n], __th_24);
-        const __th_26 = xaBeX64Emit([19n, 2n], __th_25);
-        const __th_27 = xaBeX64Emit([19n, 1n], __th_26);
-        const __th_28 = xaBeX64Emit([19n, 6n], __th_27);
-        const __th_29 = xaBeX64Emit([19n, 7n], __th_28);
-        return xaBeX64Emit([0n, lcall], __th_29);
+        return xaBeX64EmitExtGsPre(0n, zeroSkipP, lpre, lcall, __th_8);
       })();
       const st3 = ((nfixed > 0n) ? xaBeX64Emit([4n, 0n, nf], st2) : st2);
       const st4 = (() => {
         const __th_1 = st3;
         const __th_2 = xaBeX64Emit([9n, cName], __th_1);
-        const __th_3 = xaBeX64Emit([2n, 10n, 4n, 16n], __th_2);
-        const __th_4 = xaBeX64Emit([16n, 11n, "rt_has_fsgsbase"], __th_3);
-        const __th_5 = xaBeX64Emit([10n, 11n, 0n], __th_4);
-        const __th_6 = xaBeX64Emit([5n, "e", lpost], __th_5);
-        const __th_7 = xaBeX64Emit([178n, 10n], __th_6);
-        const __th_8 = xaBeX64Emit([7n, ldone], __th_7);
-        const __th_9 = xaBeX64Emit([0n, lpost], __th_8);
-        const __th_10 = xaBeX64Emit([3n, 4n, 24n, 0n], __th_9);
-        const __th_11 = xaBeX64Emit([4n, 0n, 158n], __th_10);
-        const __th_12 = xaBeX64Emit([4n, 7n, 4097n], __th_11);
-        const __th_13 = xaBeX64Emit([1n, 6n, 10n], __th_12);
-        const __th_14 = xaBeX64Emit([53n], __th_13);
-        const __th_15 = xaBeX64Emit([2n, 0n, 4n, 24n], __th_14);
-        const __th_16 = xaBeX64Emit([0n, ldone], __th_15);
-        const __th_17 = xaBeX64Emit([70n, 12n, 70016n], __th_16);
-        const __th_18 = xaBeX64Emit([70n, 13n, 70024n], __th_17);
-        const __th_19 = xaBeX64Emit([2n, 11n, 4n, 0n], __th_18);
-        const __th_20 = xaBeX64Emit([71n, 70056n, 11n], __th_19);
-        return xaBeX64Emit([11n, 4n, 32n], __th_20);
+        const __th_3 = xaBeX64EmitExtGsPost(0n, zeroSkipP, lpost, ldone, __th_2);
+        const __th_4 = xaBeX64Emit([70n, 12n, 70016n], __th_3);
+        const __th_5 = xaBeX64Emit([70n, 13n, 70024n], __th_4);
+        const __th_6 = xaBeX64Emit([2n, 11n, 4n, 0n], __th_5);
+        const __th_7 = xaBeX64Emit([71n, 70056n, 11n], __th_6);
+        return xaBeX64Emit([11n, 4n, 32n], __th_7);
       })();
       return xaBeX64EmitRecvCRet(dsts, locMap, vmap, fr, st4);
     } else {

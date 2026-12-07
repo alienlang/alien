@@ -19,12 +19,6 @@ func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 func alUnquoteSplice(x any) any { return x }
 
-// Helper for AIR negative MIR cases: wraps insts in (xa-air-mir-dump "neg" nil nil ((fn-lbl meta-ngc 80 t insts)))
-// macro
-func xavAmirNeg(name any, fnLbl any, metaNgc any, noguard any, insts ...any) any {
-	return alQuasiquote(alList(alSym("cons"), alUnquote(name), alList(alSym("list"), alList(alSym("quote"), alSym("xa-air-mir-dump")), "neg", nil, nil, alList(alSym("list"), alList(alSym("list"), alUnquote(fnLbl), alUnquote(metaNgc), 80, alUnquote(noguard), alList(alSym("list"), alUnquoteSplice(insts)))))))
-}
-
 // Helper for AIR negative MIR cases carrying explicit 6th-element jump-table target metadata.
 // macro
 func xavAmirNegJtbl(name any, fnLbl any, metaNgc any, noguard any, jtbls any, insts ...any) any {

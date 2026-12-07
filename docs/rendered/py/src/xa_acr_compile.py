@@ -2318,7 +2318,7 @@ def xa_acr_compile_x64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nurser
                 if al_truthy(lib_p)
                 else xa_be_x64_emit_x64_c_main_td(xa_obj_pick_entry_lbl(fn_lbl_map), td1, nursery_bytes)
             )
-            entry_ir = (xa_acr_lib_shutdown_gate_x64(xa_be_x64_emit_lib_lifecycle_wrappers_td(pfx, td1), None) if al_truthy(lib_p) else (xa_obj_x64_sa_anchor_main(main_ir0) if al_truthy(sa_p) else main_ir0))
+            entry_ir = (xa_acr_lib_shutdown_gate_x64(xa_be_x64_emit_lib_lifecycle_wrappers_td(pfx, td1), None) if al_truthy(lib_p) else (xa_obj_x64_sa_anchor_main(main_ir0, True) if al_truthy(sa_p) else main_ir0))
             code_all = xa_obj_flatten_irs_rev(
                 [
                     entry_ir,

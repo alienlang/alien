@@ -2129,7 +2129,7 @@ xa_acr_compile_x64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) 
                     EntryIr = case al_truthy(LibP) of
                         true -> xa_acr_lib_shutdown_gate_x64(xa_be_x64_emit_lib_lifecycle_wrappers_td(Pfx, Td1), nil);
                         false -> case al_truthy(SaP) of
-                            true -> xa_obj_x64_sa_anchor_main(MainIr0);
+                            true -> xa_obj_x64_sa_anchor_main(MainIr0, true);
                             false -> MainIr0
                         end
                     end,

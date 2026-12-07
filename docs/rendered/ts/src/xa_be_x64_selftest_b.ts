@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 49 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 54 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -68,22 +68,28 @@ export function xaBeX64TrampRestoreTc(offs: unknown, idx: unknown, baseOff: unkn
   }
 }
 
-/** Emit host gs: restoration sequence (restoring previous TC[70032] and host old_gs) using r10 = outer_c_rsp. */
+/**
+ * Emit host gs: restoration sequence (restoring previous TC[70032] and host old_gs) using r10 = outer_c_rsp;
+ * skips wrgsbase / arch_prctl when old_gs == tc (already installed).
+ */
 export function xaBeX64TrampEmitGsRestore(lprctl: unknown, ldone: unknown, acc: unknown): unknown {
   const __th_1 = acc;
   const __th_2 = cons([2n, 11n, 10n, 128n], __th_1);
   const __th_3 = cons([71n, 70032n, 11n], __th_2);
   const __th_4 = cons([2n, 6n, 10n, 112n], __th_3);
-  const __th_5 = cons([16n, 11n, "rt_has_fsgsbase"], __th_4);
-  const __th_6 = cons([10n, 11n, 0n], __th_5);
-  const __th_7 = cons([5n, "e", lprctl], __th_6);
-  const __th_8 = cons([178n, 6n], __th_7);
-  const __th_9 = cons([7n, ldone], __th_8);
-  const __th_10 = cons([0n, lprctl], __th_9);
-  const __th_11 = cons([4n, 0n, 158n], __th_10);
-  const __th_12 = cons([4n, 7n, 4097n], __th_11);
-  const __th_13 = cons([53n], __th_12);
-  return cons([0n, ldone], __th_13);
+  const __th_5 = cons([2n, 11n, 10n, 120n], __th_4);
+  const __th_6 = cons([22n, 6n, 11n], __th_5);
+  const __th_7 = cons([5n, "e", ldone], __th_6);
+  const __th_8 = cons([16n, 11n, "rt_has_fsgsbase"], __th_7);
+  const __th_9 = cons([10n, 11n, 0n], __th_8);
+  const __th_10 = cons([5n, "e", lprctl], __th_9);
+  const __th_11 = cons([178n, 6n], __th_10);
+  const __th_12 = cons([7n, ldone], __th_11);
+  const __th_13 = cons([0n, lprctl], __th_12);
+  const __th_14 = cons([4n, 0n, 158n], __th_13);
+  const __th_15 = cons([4n, 7n, 4097n], __th_14);
+  const __th_16 = cons([53n], __th_15);
+  return cons([0n, ldone], __th_16);
 }
 
 /** Save only the incoming C GPR argument registers (0..ngpr-1) into [rsp + 0..40]. */
@@ -464,80 +470,266 @@ export function xaBeX64EmitLibLifecycleWrappers(libPfx: unknown): unknown {
   ];
 }
 
-/**
- * Emit the C-ABI `rt_thr_pthread_start(desc)` start routine that Linux --lib/.o runtime threads (pool workers,
- * actors, node readers) enter from pthread_create. desc is the {entry, arg, tc, host_gs} block rt_pal_spawn_thread
- * wrote at the top of the thread's stack mapping. Saves the C callee-saved registers, records the creator's real
- * host gs: base (desc+24; the gs: inherited through clone is the creator's Alien TC) in TC[70032], which call.ext
- * restores around C calls, installs gs: = tc (wrgsbase or arch_prctl), loads hp/hl, defaults the stack guard,
- * scrubs the root registers, runs entry(arg), restores the host gs:, and returns NULL to glibc so the thread exits
- * through glibc (TLS destructors, stack accounting) and stays joinable.
- */
-export function xaBeX64EmitPthreadStartTramp(): unknown {
+/** Link a newly started standalone pthread's TC (`rbx`) into `rt_sa_thr_head` under `rt_sa_thr_lock`. */
+// local
+function xaBeX64PthreadSaLinkIr(): unknown {
   return [
-    [0n, "rt_thr_pthread_start"],
-    [18n, 3n],
-    [18n, 5n],
-    [18n, 12n],
-    [18n, 13n],
-    [18n, 14n],
-    [18n, 15n],
-    [12n, 4n, 24n],
-    [3n, 4n, 8n, 7n],
-    [2n, 3n, 7n, 16n],
-    [3n, 3n, 0n, 3n],
-    [2n, 0n, 7n, 24n],
-    [3n, 3n, 70032n, 0n],
-    [16n, 11n, "rt_has_fsgsbase"],
-    [10n, 11n, 0n],
-    [5n, "e", ".Lrt_thr_start_prctl"],
-    [178n, 3n],
-    [7n, ".Lrt_thr_start_gs"],
-    [0n, ".Lrt_thr_start_prctl"],
-    [4n, 0n, 158n],
-    [4n, 7n, 4097n],
-    [1n, 6n, 3n],
-    [53n],
-    [0n, ".Lrt_thr_start_gs"],
-    [70n, 12n, 16n],
-    [70n, 13n, 24n],
-    [70n, 0n, 504n],
+    [3n, 3n, 70088n, 4n],
+    [15n, 11n, "rt_sa_thr_lock"],
+    [0n, ".Lrt_thr_sa_lk1"],
+    [4n, 0n, 1n],
+    [73n, 11n, 0n, 0n],
+    [28n, 0n, 0n],
+    [5n, "e", ".Lrt_thr_sa_in"],
+    [75n],
+    [7n, ".Lrt_thr_sa_lk1"],
+    [0n, ".Lrt_thr_sa_in"],
+    [16n, 10n, "rt_sa_thr_head"],
+    [3n, 3n, 70096n, 10n],
+    [142n, 3n, 70104n, 0n],
+    [28n, 10n, 10n],
+    [5n, "e", ".Lrt_thr_sa_h1"],
+    [3n, 10n, 70104n, 3n],
+    [0n, ".Lrt_thr_sa_h1"],
+    [17n, "rt_sa_thr_head", 3n],
+    [142n, 11n, 0n, 0n]
+  ];
+}
+
+/** Unlink an exiting standalone pthread's TC (`rbx`) from `rt_sa_thr_head` under `rt_sa_thr_lock`. */
+// local
+function xaBeX64PthreadSaUnlinkIr(): unknown {
+  return [
+    [15n, 11n, "rt_sa_thr_lock"],
+    [0n, ".Lrt_thr_sa_lk2"],
+    [4n, 0n, 1n],
+    [73n, 11n, 0n, 0n],
+    [28n, 0n, 0n],
+    [5n, "e", ".Lrt_thr_sa_out"],
+    [75n],
+    [7n, ".Lrt_thr_sa_lk2"],
+    [0n, ".Lrt_thr_sa_out"],
+    [2n, 10n, 3n, 70104n],
+    [2n, 9n, 3n, 70096n],
+    [28n, 10n, 10n],
+    [5n, "e", ".Lrt_thr_sa_unh"],
+    [3n, 10n, 70096n, 9n],
+    [7n, ".Lrt_thr_sa_unn"],
+    [0n, ".Lrt_thr_sa_unh"],
+    [17n, "rt_sa_thr_head", 9n],
+    [0n, ".Lrt_thr_sa_unn"],
+    [28n, 9n, 9n],
+    [5n, "e", ".Lrt_thr_sa_done"],
+    [3n, 9n, 70104n, 10n],
+    [0n, ".Lrt_thr_sa_done"],
+    [142n, 3n, 70096n, 0n],
+    [142n, 3n, 70104n, 0n],
+    [142n, 11n, 0n, 0n]
+  ];
+}
+
+/**
+ * Emit SysV x86-64 pthread start trampoline (`rt_thr_pthread_start(void *desc)`), registering/unlinking the thread in
+ * `rt_sa_thr_head` when `sa-p` (standalone object with export-c/ffi-callback) so standalone `rt_lib_enter` finds actors.
+ */
+export function xaBeX64EmitPthreadStartTramp(saP: unknown): unknown {
+  return xaAppendFast(
+    [
+      [0n, "rt_thr_pthread_start"],
+      [18n, 3n],
+      [18n, 5n],
+      [18n, 12n],
+      [18n, 13n],
+      [18n, 14n],
+      [18n, 15n],
+      [12n, 4n, 24n],
+      [3n, 4n, 8n, 7n],
+      [2n, 3n, 7n, 16n],
+      [3n, 3n, 0n, 3n],
+      [2n, 0n, 7n, 24n],
+      [3n, 3n, 70032n, 0n],
+      [16n, 11n, "rt_has_fsgsbase"],
+      [10n, 11n, 0n],
+      [5n, "e", ".Lrt_thr_start_prctl"],
+      [178n, 3n],
+      [7n, ".Lrt_thr_start_gs"],
+      [0n, ".Lrt_thr_start_prctl"],
+      [4n, 0n, 158n],
+      [4n, 7n, 4097n],
+      [1n, 6n, 3n],
+      [53n],
+      [0n, ".Lrt_thr_start_gs"],
+      [70n, 12n, 16n],
+      [70n, 13n, 24n],
+      [70n, 0n, 504n],
+      [10n, 0n, 0n],
+      [5n, "ne", ".Lrt_thr_start_slok"],
+      [1n, 0n, 4n],
+      [12n, 0n, 262144n],
+      [71n, 504n, 0n],
+      [0n, ".Lrt_thr_start_slok"]
+    ],
+    xaAppendFast(
+      (al_truthy(saP) ? xaBeX64PthreadSaLinkIr() : null),
+      xaAppendFast(
+        [
+          [2n, 10n, 4n, 8n],
+          [2n, 0n, 10n, 0n],
+          [2n, 7n, 10n, 8n],
+          [4n, 5n, 0n],
+          [4n, 3n, 7n],
+          [4n, 14n, 7n],
+          [4n, 15n, 7n],
+          [59n, 0n],
+          [70n, 3n, 0n]
+        ],
+        xaAppendFast(
+          (al_truthy(saP) ? xaBeX64PthreadSaUnlinkIr() : null),
+          [
+            [2n, 6n, 3n, 70032n],
+            [16n, 11n, "rt_has_fsgsbase"],
+            [10n, 11n, 0n],
+            [5n, "e", ".Lrt_thr_end_prctl"],
+            [178n, 6n],
+            [7n, ".Lrt_thr_end_gs"],
+            [0n, ".Lrt_thr_end_prctl"],
+            [4n, 0n, 158n],
+            [4n, 7n, 4097n],
+            [53n],
+            [0n, ".Lrt_thr_end_gs"],
+            [11n, 4n, 24n],
+            [19n, 15n],
+            [19n, 14n],
+            [19n, 13n],
+            [19n, 12n],
+            [19n, 5n],
+            [19n, 3n],
+            [163n, 0n, 0n],
+            [21n]
+          ]
+        )
+      )
+    )
+  );
+}
+
+/**
+ * Emit SysV standalone `rt_lib_enter` stub: checks the main-thread stack anchor (`rt_sa_main_tc`/`rt_sa_main_sp_hi`)
+ * lock-free and falls back to live spawned threads in `rt_sa_thr_head` under `rt_sa_thr_lock`, returning `old_gs` in
+ * `rdx` and installing `gs: = tc` when needed (failing closed with 0 on foreign pthreads and before `main`).
+ */
+export function xaBeX64StandaloneCbEnterSysvIr(): unknown {
+  return [
+    [0n, "rt_lib_enter"],
+    [16n, 0n, "rt_sa_main_tc"],
     [10n, 0n, 0n],
-    [5n, "ne", ".Lrt_thr_start_slok"],
-    [1n, 0n, 4n],
-    [12n, 0n, 262144n],
-    [71n, 504n, 0n],
-    [0n, ".Lrt_thr_start_slok"],
-    [2n, 10n, 4n, 8n],
-    [2n, 0n, 10n, 0n],
-    [2n, 7n, 10n, 8n],
-    [4n, 5n, 0n],
-    [4n, 3n, 7n],
-    [4n, 14n, 7n],
-    [4n, 15n, 7n],
-    [59n, 0n],
-    [70n, 3n, 0n],
-    [2n, 6n, 3n, 70032n],
+    [5n, "e", ".Lrt_sa_enter_fail"],
+    [16n, 1n, "rt_sa_main_sp_hi"],
+    [22n, 4n, 1n],
+    [5n, "ae", ".Lrt_sa_enter_thr"],
+    [2n, 1n, 0n, 504n],
+    [12n, 1n, 65536n],
+    [5n, "b", ".Lrt_sa_enter_ok"],
+    [22n, 4n, 1n],
+    [5n, "ae", ".Lrt_sa_enter_ok"],
+    [0n, ".Lrt_sa_enter_thr"],
+    [16n, 0n, "rt_sa_thr_head"],
+    [28n, 0n, 0n],
+    [5n, "e", ".Lrt_sa_enter_fail"],
+    [15n, 11n, "rt_sa_thr_lock"],
+    [0n, ".Lrt_sa_enter_lk"],
+    [4n, 1n, 1n],
+    [73n, 11n, 0n, 1n],
+    [28n, 1n, 1n],
+    [5n, "e", ".Lrt_sa_enter_scan"],
+    [75n],
+    [7n, ".Lrt_sa_enter_lk"],
+    [0n, ".Lrt_sa_enter_scan"],
+    [16n, 0n, "rt_sa_thr_head"],
+    [0n, ".Lrt_sa_enter_lp"],
+    [28n, 0n, 0n],
+    [5n, "e", ".Lrt_sa_enter_unlk_fail"],
+    [2n, 1n, 0n, 70088n],
+    [22n, 4n, 1n],
+    [5n, "ae", ".Lrt_sa_enter_nxt"],
+    [2n, 1n, 0n, 504n],
+    [12n, 1n, 65536n],
+    [5n, "b", ".Lrt_sa_enter_found"],
+    [22n, 4n, 1n],
+    [5n, "ae", ".Lrt_sa_enter_found"],
+    [0n, ".Lrt_sa_enter_nxt"],
+    [2n, 0n, 0n, 70096n],
+    [7n, ".Lrt_sa_enter_lp"],
+    [0n, ".Lrt_sa_enter_found"],
+    [142n, 11n, 0n, 0n],
+    [0n, ".Lrt_sa_enter_ok"],
     [16n, 11n, "rt_has_fsgsbase"],
     [10n, 11n, 0n],
-    [5n, "e", ".Lrt_thr_end_prctl"],
-    [178n, 6n],
-    [7n, ".Lrt_thr_end_gs"],
-    [0n, ".Lrt_thr_end_prctl"],
+    [5n, "e", ".Lrt_sa_enter_prctl"],
+    [177n, 2n],
+    [22n, 2n, 0n],
+    [5n, "e", ".Lrt_sa_enter_ret"],
+    [178n, 0n],
+    [0n, ".Lrt_sa_enter_ret"],
+    [21n],
+    [0n, ".Lrt_sa_enter_prctl"],
+    [1n, 8n, 0n],
+    [12n, 4n, 16n],
+    [4n, 0n, 158n],
+    [4n, 7n, 4100n],
+    [1n, 6n, 4n],
+    [53n],
+    [2n, 2n, 4n, 0n],
+    [22n, 2n, 8n],
+    [5n, "e", ".Lrt_sa_enter_prdone"],
     [4n, 0n, 158n],
     [4n, 7n, 4097n],
+    [1n, 6n, 8n],
     [53n],
-    [0n, ".Lrt_thr_end_gs"],
-    [11n, 4n, 24n],
-    [19n, 15n],
-    [19n, 14n],
-    [19n, 13n],
-    [19n, 12n],
-    [19n, 5n],
-    [19n, 3n],
+    [2n, 2n, 4n, 0n],
+    [0n, ".Lrt_sa_enter_prdone"],
+    [1n, 0n, 8n],
+    [11n, 4n, 16n],
+    [21n],
+    [0n, ".Lrt_sa_enter_unlk_fail"],
+    [142n, 11n, 0n, 0n],
+    [0n, ".Lrt_sa_enter_fail"],
     [163n, 0n, 0n],
+    [163n, 2n, 2n],
     [21n]
   ];
+}
+
+/** Emit tc-r15/Win64 standalone `rt_lib_enter` stub checking the registered main-thread stack range lock-free. */
+export function xaBeX64StandaloneCbEnterTcr15Ir(): unknown {
+  return [
+    [0n, "rt_lib_enter"],
+    [16n, 0n, "rt_sa_main_tc"],
+    [10n, 0n, 0n],
+    [5n, "e", ".Lrt_sa_enter_fail"],
+    [16n, 1n, "rt_sa_main_sp_hi"],
+    [22n, 4n, 1n],
+    [5n, "ae", ".Lrt_sa_enter_fail"],
+    [2n, 1n, 0n, 504n],
+    [12n, 1n, 65536n],
+    [5n, "b", ".Lrt_sa_enter_ok"],
+    [22n, 4n, 1n],
+    [5n, "b", ".Lrt_sa_enter_fail"],
+    [0n, ".Lrt_sa_enter_ok"],
+    [21n],
+    [0n, ".Lrt_sa_enter_fail"],
+    [4n, 0n, 0n],
+    [21n]
+  ];
+}
+
+/** Return the x86-64 IR instructions that store the main TC (`r15` under tc-r15/Win64, else `gs:[0]`) and main rsp. */
+export function xaBeX64SaAnchorIns(tcR15P: unknown): unknown {
+  if (al_truthy(tcR15P)) {
+    return [[17n, "rt_sa_main_tc", 15n], [17n, "rt_sa_main_sp_hi", 4n]];
+  } else {
+    return [[70n, 0n, 0n], [17n, "rt_sa_main_tc", 0n], [17n, "rt_sa_main_sp_hi", 4n]];
+  }
 }
 
 /** Emit C-ABI main(argc, argv) wrapper for x86-64-linux --out-obj standalone (non---lib) executables. */
@@ -578,6 +770,8 @@ export function xaBeX64EmitX64CMain(entryFnLbl: unknown, nurseryBytes: unknown):
     [2n, 6n, 4n, 24n],
     [53n],
     [0n, ".Lx64_cmain_gs_ok"],
+    [2n, 2n, 4n, 16n],
+    [71n, 70032n, 2n],
     [1n, 0n, 4n],
     [12n, 0n, 6291456n],
     [71n, 504n, 0n],
@@ -1379,6 +1573,7 @@ export function xaBeX64EmitExportCTrampSysvV2(cSym: unknown, alienFn: unknown, p
   const lDnOk = (".Ltramp_dnok_" + cSym);
   const lPrEr = (".Ltramp_prer_" + cSym);
   const lDnEr = (".Ltramp_dner_" + cSym);
+  const lGsKeep = (".Ltramp_gsk_" + cSym);
   const a0Pre = (() => {
     const __th_1 = [[0n, cSym]];
     const __th_2 = cons([18n, 3n], __th_1);
@@ -1413,12 +1608,15 @@ export function xaBeX64EmitExportCTrampSysvV2(cSym: unknown, alienFn: unknown, p
         const __th_3 = cons([3n, 4n, 120n, 0n], __th_2);
         const __th_4 = cons([70n, 11n, 70032n], __th_3);
         const __th_5 = cons([3n, 4n, 128n, 11n], __th_4);
-        const __th_6 = cons([71n, 70032n, 2n], __th_5);
-        const __th_7 = cons([70n, 12n, 70016n], __th_6);
-        const __th_8 = cons([70n, 13n, 70024n], __th_7);
-        const __th_9 = cons([4n, 3n, 7n], __th_8);
-        const __th_10 = cons([4n, 14n, 7n], __th_9);
-        return cons([4n, 15n, 7n], __th_10);
+        const __th_6 = cons([22n, 2n, 0n], __th_5);
+        const __th_7 = cons([5n, "e", lGsKeep], __th_6);
+        const __th_8 = cons([71n, 70032n, 2n], __th_7);
+        const __th_9 = cons([0n, lGsKeep], __th_8);
+        const __th_10 = cons([70n, 12n, 70016n], __th_9);
+        const __th_11 = cons([70n, 13n, 70024n], __th_10);
+        const __th_12 = cons([4n, 3n, 7n], __th_11);
+        const __th_13 = cons([4n, 14n, 7n], __th_12);
+        return cons([4n, 15n, 7n], __th_13);
       })()
   );
   const a1 = (() => {

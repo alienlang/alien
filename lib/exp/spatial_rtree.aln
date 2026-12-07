@@ -49,7 +49,7 @@
     (make-spatiallimits 1048576 1048576 262144 524288 4194304))
 
   ;; Unchecked type-erasing cast used only immediately after explicit runtime predicate checks.
-  (def- (narrow a b) ((x a)) -> b (vec-ref (vec 0 x) 1))
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
 
   ;; Safe shape predicate for SpatialLimits rejecting forged wrong-type structs with zero raises.
   (def- (limits-shape? a) ((raw a)) -> bool

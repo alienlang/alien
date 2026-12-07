@@ -644,7 +644,7 @@ def xa_gtyp_eval_packed_vecn(hn, argc, args_orig, arg_vals, env, state, dyn):
 # (a placeholder later overwritten) or a literal count of 0 leaves the element type unknown.
 def xa_gtyp_eval_vec_make(args_orig, arg_vals, state, dyn):
     dyn1 = xa_gtyp_chk_bi_args("vec-make", 2, arg_vals, 0, state, dyn)
-    er = xa_gtyp_eval_vec_elems(tail(arg_vals), dyn1)
+    er = xa_gtyp_eval_vec_elems(tail(arg_vals), dyn1, state[10])
     vt = head(er)
     et0 = (head(nth(2, vt)) if (pairp(vt) and al_equal(head(vt), "g")) else None)
     et = (None if (al_equal(et0, "nil") or al_equal(head(args_orig), 0)) else et0)
