@@ -1,6 +1,7 @@
 ;;; Scale regressions for the fitted saddle-point system, shape slopes and far-field kernels.
 (import result :as r)
 (import exp.interp_spline :as s)
+(import exp.interp_nd :as g)
 (import exp.interp_rbf :as b)
 
 ;; Records both the result of a check and the exact binary64 value being checked.
@@ -96,6 +97,101 @@
   (list (far-decay 'gaussian) (far-decay 'wendland-c2) (far-decay 'inverse-quadratic) (far-decay 'inverse-multiquadric)
         (far-linear 'linear) (far-linear 'multiquadric) (far-overflow)))
 
+;; 2^e by exact doubling or halving.
+(def- pow2 ((e i64) (acc f64)) -> f64
+  (cond ((fx> e 0) (pow2 (fx- e 1) (f64* acc 2.0))) ((fx< e 0) (pow2 (fx+ e 1) (f64* acc 0.5))) (t acc)))
+
+;; Power-of-two scaling is exact, so a fit on scaled data must reproduce the unit fit times sy/sx^k.
+(def- equivariant ((got (r/Result f64 str)) (unit (r/Result f64 str)) (factor f64)) -> Probe
+  (match unit
+    ((r/Err _) (make-probe nil 0.0))
+    ((r/Ok u) (let ((want (f64* u factor)))
+                (match got
+                  ((r/Ok v) (make-probe (near? (f64/ v want) 1.0 1.0e-15) v))
+                  ((r/Err _) (make-probe nil 0.0)))))))
+
+;; Nonuniform knots, local extrema and equal end samples (so the periodic fit applies too).
+(def- frame-x () -> f64-vec (f64-vec-from-list '(0.0 0.5 1.25 2.0 3.5 4.0 5.5)))
+
+;; Samples for frame-x.
+(def- frame-y () -> f64-vec (f64-vec-from-list '(0.25 1.0 -0.5 0.75 0.125 -1.0 0.25)))
+
+;; Node derivatives for the Hermite fit.
+(def- frame-d () -> f64-vec (f64-vec-from-list '(1.5 -0.25 0.5 -2.0 0.75 1.25 -0.5)))
+
+;; Fits one method to the fixture scaled by (sx, sy).
+(def- frame-fit ((method sym) (sx f64) (sy f64)) -> (r/Result s/Spline1D str)
+  (let ((x (scaled (frame-x) sx)) (y (scaled (frame-y) sy)) (l (s/interp-default-limits)))
+    (cond ((eq method 'pchip) (s/interp-pchip x y l))
+          ((or (eq method 'akima) (eq method 'makima)) (s/interp-akima x y method l))
+          ((eq method 'hermite) (s/hermite-spline x y (scaled (frame-d) (f64/ sy sx))))
+          (t (s/interp-cubic-spline x y method l)))))
+
+;; Compares orders 0 through kmax at one interior and one exterior coordinate, plus a definite integral.
+(def- frame-method ((method sym) (ex i64) (ey i64) (kmax i64)) -> (list Probe)
+  (let ((sx (pow2 ex 1.0)) (sy (pow2 ey 1.0)))
+    (match (frame-fit method 1.0 1.0)
+      ((r/Err _) (list (make-probe nil 0.0)))
+      ((r/Ok unit)
+       (match (frame-fit method sx sy)
+         ((r/Err _) (list (make-probe nil 0.0)))
+         ((r/Ok fit)
+          (cons (equivariant (s/interp-spline-integral fit (f64* 0.3 sx) (f64* 4.6 sx))
+                             (s/interp-spline-integral unit 0.3 4.6) (f64* sx sy))
+                (frame-orders fit unit (if (or (eq method 'akima) (eq method 'makima)) 2.7 6.1) sx sy ex ey 0 kmax))))))))
+
+;; One probe per derivative order at an interior coordinate and at an exterior or second interior one.
+(def- frame-orders ((fit s/Spline1D) (unit s/Spline1D) (far f64) (sx f64) (sy f64) (ex i64) (ey i64) (k i64) (kmax i64))
+    -> (list Probe)
+  (if (fx> k kmax) nil
+    (let ((f (pow2 (fx- ey (fx* k ex)) 1.0)))
+      (cons (equivariant (s/interp-spline-at fit (f64* 1.7 sx) k) (s/interp-spline-at unit 1.7 k) f)
+        (cons (equivariant (s/interp-spline-at fit (f64* far sx) k) (s/interp-spline-at unit far k) f)
+          (frame-orders fit unit far sx sy ex ey (fx+ k 1) kmax))))))
+
+;; Knots near 1e150 with unit samples used to underflow the cubic coefficient (silently wrong values), and knots
+;; near 1e-150 overflowed it (spurious Err); the moderate pairs are unchanged controls.
+(def- frame-checks () -> (list Probe)
+  (frame-all (list 'not-a-knot 'natural 'clamped 'periodic 'pchip 'akima 'makima 'hermite)
+    (list (vec 498 0 2) (vec -498 0 2) (vec -250 -498 3) (vec 300 498 3)) nil))
+
+;; Crosses every method with every scale pair.
+(def- frame-all ((methods (list sym)) (pairs (list (tuple i64 i64 i64))) (acc (list Probe))) -> (list Probe)
+  (if (null methods) acc
+    (frame-all (cdr methods) pairs (frame-pairs (car methods) pairs acc))))
+
+;; Appends one method's probes for every scale pair.
+(def- frame-pairs ((method sym) (pairs (list (tuple i64 i64 i64))) (acc (list Probe))) -> (list Probe)
+  (if (null pairs) acc
+    (let ((p (car pairs))) (frame-pairs method (cdr pairs) (append acc (frame-method method (at p 0) (at p 1) (at p 2)))))))
+
+;; Row-major samples for a 5 x 4 bicubic grid.
+(def- grid-values () -> f64-vec
+  (f64-vec-from-list '(0.5 -1.0 0.25 2.0 1.5 0.75 -0.5 1.0 -0.25 1.25 2.5 -1.5 0.125 -0.75 1.75 0.5 1.0 0.0 -2.0 0.625)))
+
+;; Evaluates one grid query, with coordinates scaled per axis.
+(def- grid-value ((gr g/InterpGrid) (x f64) (y f64) (sx f64)) -> (r/Result f64 str)
+  (g/interp-grid-at gr (f64-vec-from-list (list (f64* x sx) (f64* y sx))) (i64-vec-from-list '(0 0))))
+
+;; Mixed-partial fields of a grid near 1e150 with samples near 1e-150 underflowed (silently wrong values), and a
+;; grid near 1e-150 with samples near 1e150 overflowed its slope fields (spurious Err).
+(def- grid-checks () -> (list Probe)
+  (append (grid-pair 498 -498) (grid-pair -498 498)))
+
+;; Compares bicubic values at two interior points for one scale pair.
+(def- grid-pair ((ex i64) (ey i64)) -> (list Probe)
+  (let* ((sx (pow2 ex 1.0)) (sy (pow2 ey 1.0)) (l (s/interp-default-limits))
+         (x (f64-vec-from-list '(0.0 0.75 1.5 2.5 3.0))) (y (f64-vec-from-list '(0.0 1.0 1.75 3.0)))
+         (unit (g/interp-bicubic x y (grid-values) 'not-a-knot 'error l))
+         (fit (g/interp-bicubic (scaled x sx) (scaled y sx) (scaled (grid-values) sy) 'not-a-knot 'error l)))
+    (match unit
+      ((r/Err _) (list (make-probe nil 0.0)))
+      ((r/Ok u)
+       (match fit
+         ((r/Err _) (list (make-probe nil 0.0)))
+         ((r/Ok f) (list (equivariant (grid-value f 0.4 0.6 sx) (grid-value u 0.4 0.6 1.0) sy)
+                         (equivariant (grid-value f 2.2 2.4 sx) (grid-value u 2.2 2.4 1.0) sy))))))))
+
 ;; Counts failed checks and writes every computed value to the raw transcript.
 (def- collect ((xs (list Probe)) (fails i64) (raw str)) -> (pair i64 str)
   (if (null xs) (cons fails raw)
@@ -104,7 +200,9 @@
 
 ;; Reports each regression family without short-circuiting on the first failure.
 (def main () -> str
-  (let* ((a (collect (radial-checks) 0 "")) (b0 (collect (akima-checks) 0 "")) (c (collect (far-checks) 0 "")))
-    (cat (if (and (fx= (car a) 0) (fx= (car b0) 0) (fx= (car c) 0)) "ALL_TESTS_PASSED" "INTERP_SCALE_FAIL")
-         " radial=" (str (car a)) " akima=" (str (car b0)) " far=" (str (car c))
-         " raw=" (cat (cdr a) (cdr b0) (cdr c)))))
+  (let* ((a (collect (radial-checks) 0 "")) (b0 (collect (akima-checks) 0 "")) (c (collect (far-checks) 0 ""))
+         (d (collect (frame-checks) 0 "")) (e (collect (grid-checks) 0 "")))
+    (cat (if (and (fx= (car a) 0) (fx= (car b0) 0) (fx= (car c) 0) (fx= (car d) 0) (fx= (car e) 0))
+           "ALL_TESTS_PASSED" "INTERP_SCALE_FAIL")
+         " radial=" (str (car a)) " akima=" (str (car b0)) " far=" (str (car c)) " frame=" (str (car d))
+         " grid=" (str (car e)) " raw=" (cat (cdr a) (cdr b0) (cdr c) (cdr d) (cdr e)))))

@@ -234,7 +234,67 @@
   (def- finish-jacobian ((v f64-vec)) -> (r/Result f64-vec str)
     (if (vec-finite? v) (r/Ok v) (r/Err "stiff: nonfinite finite difference")))
 
-  ;; Evaluates all disjoint probe colors with the same base derivative.
+  ;; First row of column j that the dense or band layout stores.
+  (def- first-row ((j i64) (lo i64) (hi i64)) -> i64 (if (fx< lo 0) 0 (imax 0 (fx- j hi))))
+
+  ;; Last stored row of column j.
+  (def- last-row ((j i64) (lo i64) (n i64)) -> i64 (if (fx< lo 0) (fx- n 1) (imin (fx- n 1) (fx+ j lo))))
+
+  ;; True when no stored row changed by more than four ulps of its own magnitude: the probe was lost to rounding.
+  (def- lost-rows? ((fp f64-vec) (f0 f64-vec) (i i64) (last i64)) -> bool
+    (or (fx> i last)
+      (let ((a (f64-vec-ref f0 i)) (b (f64-vec-ref fp i)))
+        (and (f64-le (absf (f64- b a)) (f64* 8.881784197001252e-16 (maxf (absf a) (absf b))))
+          (lost-rows? fp f0 (fx+ i 1) last)))))
+
+  ;; Columns of one color whose probe was lost in every stored row.
+  (def- lost-columns ((fp f64-vec) (f0 f64-vec) (cols (list i64)) (lo i64) (hi i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (null cols) acc
+      (let ((j (car cols)))
+        (lost-columns fp f0 (cdr cols) lo hi n (if (lost-rows? fp f0 (first-row j lo hi) (last-row j lo n)) (cons j acc) acc)))))
+
+  ;; Lists the columns j, j+w, ... of one color.
+  (def- color-columns ((j i64) (w i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= j n) acc (color-columns (fx+ j w) w n (cons j acc))))
+
+  ;; Probes only the listed columns with the ordinary increment widened by the factor m.
+  (def- widened ((y f64-vec) (v !f64-vec) (cols (list i64)) (atol f64) (m f64)) -> f64-vec
+    (if (null cols) v
+      (let* ((j (car cols)) (x (f64-vec-ref y j))
+             (d (f64* (maxf 4.9406564584124654e-324 (f64* 1.4901161193847656e-8 (maxf (absf x) atol))) m))
+             (a (if (f64> x 1.0) (f64- x d) (f64+ x d))))
+        (widened y (f64-vec-set v j (if (fin? a) a (f64- x d))) (cdr cols) atol m))))
+
+  ;; Rewrites one column's stored rows from a probe, with scatter's quotient.
+  (def- scatter-column ((v !f64-vec) (yp f64-vec) (y f64-vec) (fp f64-vec) (f0 f64-vec) (j i64) (i i64) (last i64)
+                        (w i64) (lo i64)) -> !f64-vec
+    (if (fx> i last) v
+      (let ((d (f64- (f64-vec-ref yp j) (f64-vec-ref y j))))
+        (scatter-column (f64-vec-set v (jac-index i j w lo) (f64/ (f64- (f64-vec-ref fp i) (f64-vec-ref f0 i)) d))
+          yp y fp f0 j (fx+ i 1) last w lo))))
+
+  ;; Rewrites every listed column; columns of one color never share a stored row.
+  (def- scatter-columns ((v !f64-vec) (yp f64-vec) (y f64-vec) (fp f64-vec) (f0 f64-vec) (cols (list i64))
+                         (w i64) (lo i64) (hi i64) (n i64)) -> !f64-vec
+    (if (null cols) v
+      (let ((j (car cols)))
+        (scatter-columns (scatter-column v yp y fp f0 j (first-row j lo hi) (last-row j lo n) w lo) yp y fp f0 (cdr cols)
+          w lo hi n))))
+
+  ;; A probe scaled by a small state or by atol can vanish next to larger terms of the same RHS row (an algebraic
+  ;; sum y1 + y2 + y3 - 1 at y2 = 0, say), which silently zeroes a real derivative. Lost columns are probed again
+  ;; 2^16, 2^32 and then 2^48 times wider until a row resolves; a column keeps its last finite probe, so an exact
+  ;; zero column stays zero, and columns resolved by the ordinary probe never take this path.
+  (def- widen ((f Rhs) (time f64) (y f64-vec) (f0 f64-vec) (v !f64-vec) (cols (list i64)) (m f64)
+               (w i64) (lo i64) (hi i64) (n i64) (atol f64)) -> !f64-vec
+    (if (or (null cols) (f64> m 3.0e14)) v
+      (let ((yp (widened y (f64-vec-scale y 1.0) cols atol m)))
+        (match (finite-rhs f time yp)
+          ((r/Err _e) v)
+          ((r/Ok fp) (widen f time y f0 (scatter-columns v yp y fp f0 cols w lo hi n)
+                       (lost-columns fp f0 cols lo hi n nil) (f64* m 65536.0) w lo hi n atol))))))
+
+  ;; Evaluates all disjoint probe colors with the same base derivative, widening any lost probe.
   (def- color ((f Rhs) (time f64) (y f64-vec) (f0 f64-vec) (v !f64-vec) (j i64) (w i64) (lo i64) (hi i64) (n i64) (atol f64))
       -> (r/Result f64-vec str)
     (if (fx>= j (imin w n))
@@ -242,8 +302,11 @@
       (let ((yp (probe y (f64-vec-scale y 1.0) j w n atol)))
         (match (finite-rhs f time yp)
           ((r/Err e) (r/Err e))
-          ((r/Ok fp) (color f time y f0 (scatter v yp y fp f0 j (if (fx< lo 0) 0 (imax 0 (fx- j hi))) w lo hi n)
-             (fx+ j 1) w lo hi n atol))))))
+          ((r/Ok fp)
+           (let (((v1 !f64-vec) (scatter v yp y fp f0 j (first-row j lo hi) w lo hi n))
+                 (lost (lost-columns fp f0 (color-columns j w n nil) lo hi n nil)))
+             (color f time y f0 (if (null lost) v1 (widen f time y f0 v1 lost 65536.0 w lo hi n atol))
+               (fx+ j 1) w lo hi n atol)))))))
 
   ;; Validates dense (-1,-1) and banded layouts; every product fits in a fixnum.
   (def- layout-width ((n i64) (lo int) (hi int)) -> i64
