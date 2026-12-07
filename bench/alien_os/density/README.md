@@ -9,7 +9,9 @@
 
 [Raw rounds and measurements](../density_results.json) · [Full chart](../../../docs/assets/bench-os-density.svg) · [Runner](../run_density_bench.aln) · [AlienOS design](../../../docs/ALIEN-OS-DESIGN.md)
 
-On the recorded Genoa host, the matched 1,000-mailbox sweeps took **0.272 ms ACR vs 0.433 ms Go** with one worker, and **0.230 ms vs 0.325 ms** with four. This is sweep time only: Go reached READY faster, used lower PSS at both widths, and won the separate full-batch sweep. Hardware KVM reached READY in **23.73 ms** (`serial/1` sweep) vs **146.12 ms** for Linux processes (`batched/1000` sweep). These labels describe the sweep after READY, not launch. All 11 KVM rounds reported `prefault=on`.
+The linked parent JSON and chart are the W7-6b snapshot (`f2bfcb2e9`), captured before W8-5 introduced 32-endpoint ACR launch windows and direct `fd-pread` PSS sampling. In that historical run, matched sweeps took **0.272 ms ACR vs 0.433 ms Go** with one worker, and **0.230 ms vs 0.325 ms** with four. Go reached READY faster and used lower PSS than the cached ACR profile. Go also won the separate full-batch sweep, which used one ACR worker versus four Go workers. Hardware KVM reached READY in **23.73 ms** vs **146.12 ms** for Linux processes. KVM then ran a `serial/1` sweep while Linux ran a `batched/1000` sweep. All 11 KVM rounds reported `prefault=on`.
+
+The [equal-width comparison](#equal-width-acr-and-go) below repeats both sweep shapes with default and tuned settings.
 
 ## Reproduce
 
@@ -23,6 +25,68 @@ systemd-run --user --scope --quiet -p MemoryMax=2048M -p TasksMax=1400 -- \
 ```
 
 `systemd-run` is an optional way to cap aggregate memory and tasks. Use an equivalent cap if needed. Allow at least 1,000 additional processes or threads and over 1,000 open descriptors in the Linux coordinator. The runner caps address space per process, bounds subprocess time, and writes the JSON and a chart generated from those same medians to `WORK/results/` together. A compact run uses `3` rounds. The runner discards one complete warm-up round per workload, rotates the starting arm, and launches a fresh process per sample. The affinity is verified in Linux; it does not prove host exclusivity or physical vCPU placement. JSON preserves every retained sample and reports public tool and CPU metadata.
+
+## Equal-width ACR and Go
+
+Run the [software-only comparison](run_acr_go.aln) on the binaries from the main runner, without rebuilding or patching Go. The runner defaults to CPU `0` for one worker and `0-3` for four. `--cpu-base N` selects `N` and `N` through `N+3` instead. It rejects an unavailable or narrowed mask and records the verified affinity in the result. Set aside four consecutive CPUs allowed by your cpuset. To reproduce the published CPU placement, use `--cpu-base 36`:
+
+```sh
+set -- "$WORK"/density-build.*
+test "$#" -eq 1 && test -x "$1/density-acr" && test -x "$1/baseline-go" &&
+  timeout -k 5 120 taskset -c 36-39 ./bench/alien_os/density/run_acr_go.aln \
+    "$1/density-acr" "$1/baseline-go" 11 --cpu-base 36 > "$WORK/acr_go_results.json"
+```
+
+The executable arguments must be absolute paths without `=`. To run only the input and sample checks, pass `--self-test` instead. On hosts without CPUs `36-39`, you can build the software pair without the main runner:
+
+```sh
+export PATH="$PWD/build:$PATH"
+BIN=$(mktemp -d)
+SRC=bench/alien_os/density
+build/alien --acr -O2 --caps actors,io,fs --lib-dir lib --file "$SRC/actors.aln" --out-elf "$BIN/density-acr"
+CGO_ENABLED=0 GOTOOLCHAIN=local GOENV=off GOFLAGS= GOWORK=off go build -o "$BIN/baseline-go" "$SRC/baseline.go"
+```
+
+Use these two binaries in the comparison command and replace both `taskset` and `--cpu-base` values with your chosen range and its first CPU.
+
+- **Defaults:** Set only scheduler width (`ALIEN_ACR_WORKERS` or `GOMAXPROCS`). Default ACR workers may steal and migrate shards. `--allow-migration` records how many distinct shard threads the two probes actually saw without enforcing locality. A four-worker configuration need not use all four threads in a given sweep. Per-shard protocol and checksum checks are unchanged.
+- **Tuned ACR:** `ALIEN_ACR_TC_CACHE=0` (compact) or `1024` (hot). The reduction budget (`ALIEN_ACR_BUDGET`) is `200`, except four-worker compact handoffs use `16` to preempt the grant sender sooner. Only the tuned four-worker handoffs use `ALIEN_ACR_WORK_STEAL=0` and require four distinct, stable shard threads at the probes. The full-batch coordinator leaves stealing on so other workers can help with its run queue.
+- **Tuned Go:** `GOGC=off` is measured alongside unmodified Go at both widths. It changes only the GC setting, not the channels, checks, or barrier. Compare against Go defaults as well; turning off GC is not inherently an improvement.
+
+READY measures each implementation's launch, not Linux `exec` to READY or a matched spawn microbenchmark. The full-batch and one-worker handoff ACR samples start inside the green coordinator, after scheduler initialization. Four-worker handoff ACR starts in native main before its first spawn. Go starts after Go runtime startup. ACR sends grants asynchronously and, at four workers, drains readiness in windows of 32 per shard. Go uses unbuffered grants and, at four workers, waits on each endpoint's READY before proceeding to the next. This launch-pacing difference is included in READY; the timed handoff sweeps still use the same one-in-flight limit and checks.
+
+### Pinned rerun
+
+The [W8-5 equal-width matrix](acr_go_results.json) retains all 11 software rounds with exact flags, checksums, observed placement, and executable fingerprints. In this Genoa run, compact ACR had lower median READY and PSS than both Go profiles at both widths, with the launch-pacing difference above. Hot ACR beat both Go profiles on the matched sweeps and on the **one-worker full batch**. Go still won the **four-worker full batch**. Default four-worker ACR handoff saw three or four distinct shard threads at each probe; its sweep median was slower than Go's. No ACR profile won all three metrics at once.
+
+The main suite keeps the original unequal software worker widths for the full-batch control; the following medians use equal widths instead. The historical main-suite JSON and charts above are separate from this software-only matrix.
+
+<details>
+<summary>Median READY / PSS / sweep (ms / KiB / ms)</summary>
+
+**Matched handoffs**
+
+| Profile | 1 worker | 4 workers |
+| --- | --- | --- |
+| ACR default | 5.457 / 17212 / 0.371 | 11.114 / 17364 / 0.414 |
+| Go default | 1.514 / 5092 / 0.424 | 1.402 / 5372 / 0.380 |
+| ACR compact | 0.927 / 2256 / 1.222 | 1.336 / 2660 / 1.055 |
+| ACR hot | 5.538 / 17216 / 0.380 | 11.082 / 17556 / 0.221 |
+| Go `GOGC=off` | 1.489 / 5088 / 0.426 | 1.382 / 5372 / 0.382 |
+
+**Full batch**
+
+| Profile | 1 worker | 4 workers |
+| --- | --- | --- |
+| ACR default | 5.368 / 17212 / 0.341 | 9.952 / 17400 / 0.777 |
+| Go default | 1.407 / 5080 / 0.414 | 1.655 / 5244 / 0.572 |
+| ACR compact | 0.906 / 2256 / 0.797 | 1.462 / 3016 / 0.955 |
+| ACR hot | 5.318 / 17212 / 0.327 | 11.034 / 17400 / 0.768 |
+| Go `GOGC=off` | 1.472 / 5080 / 0.420 | 1.685 / 5296 / 0.543 |
+
+</details>
+
+The trade-off is resident execution state, not reserved stack size. The default cache leaves each actor's touched context, nursery and stack pages resident, and allows the scheduler to hand off directly between attached actors. Compact ACR saves a small parked image and recycles those pages. Its READY phase faults fewer pages, but each ping then pays to restore and park the receiver.
 
 ## Isolation boundaries
 
@@ -44,4 +108,4 @@ The test checks protocol outcomes, not adversarial safety of the whole runtime. 
 
 - **`density_matched_1` and `density_matched_4`**: Both runtimes start 1,000 distinct workers, install a generation-1 grant at each endpoint and wait for all readiness replies. They warm one complete sweep and time a second. One shard owns all 1,000 endpoints at width one; four live shards of 250 endpoints run at width four. Every shard has one ping in flight, validates the exact endpoint and phase token, and contributes to the global checksum `9716500` (the sum of tokens `9217..10216`). The coordinator releases all shards for a phase before waiting for their results. These are matched handoff measurements, not replacements for the full-batch density control. As with the original density control, PSS is snapshotted at the readiness barrier.
 
-The original density ACR row sets `ALIEN_ACR_TC_CACHE=0` to reclaim parked contexts aggressively. RPC, storm, and the matched density sweeps set `ALIEN_ACR_TC_CACHE=1024` to reduce repeat-wakeup cost, at a measurable PSS cost. The matched ACR arms set `ALIEN_ACR_BUDGET=200`. The four-worker arm uses native-main fan-out and `ALIEN_ACR_WORK_STEAL=0` to retain shard locality. The run is rejected unless each shard is on a different Linux scheduler thread before warmup and all shards are still on those threads after the timed sweep. The first probe reports with the warmup checksum rather than adding a separate pre-sweep handshake. Both probes are outside the measured sweep. Go keeps default `GOGC` and scheduler settings apart from `GOMAXPROCS`. None of these controls equates the isolation guarantees of the implementations.
+The main runner still uses `ALIEN_ACR_TC_CACHE=0` for full-batch ACR and `1024` for RPC, storm and matched ACR. The matched arms set `ALIEN_ACR_BUDGET=200`, and the four-worker arm uses native-main fan-out and disables stealing. Each ACR shard installs grants in windows of 32 so it can start multiple endpoints before draining READY without flooding the local run queue. It validates every READY token in the window, including duplicates and phase errors. The first placement probe reports with the warmup checksum; both probes are outside the timed sweep. The PSS snapshot reads `smaps_rollup` directly instead of starting a dirty-I/O pool for that one read. This does not change any endpoint's stack, nursery, state or lifetime. None of these controls equates the isolation guarantees of the implementations.
