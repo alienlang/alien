@@ -678,7 +678,12 @@
             (_cl (net/acr-tcp-close fd))
             (_st (app/mvc-drain-stop h 3000)))
        (and
+         (chk "seal-ka-pipe-p3-200" (has-sub (car p3) "HTTP/1.1 200 "))
+         (chk "seal-ka-pipe-p4-200" (has-sub (car p4) "HTTP/1.1 200 "))
+         (chk "seal-ka-pipe-p5-200" (has-sub (car p5) "HTTP/1.1 200 "))
          (chk "seal-ka-pipe-b3-nonempty" (has-sub b3 "\"n\":\""))
+         (chk "seal-ka-pipe-b4-nonempty" (has-sub b4 "\"n\":\""))
+         (chk "seal-ka-pipe-b5-nonempty" (has-sub b5 "\"n\":\""))
          (chk "seal-ka-pipe-b3-ne-b4" (not (equal b3 b4)))
          (chk "seal-ka-pipe-b3-ne-b5-no-entropy-replay" (not (equal b3 b5)))
          (chk "seal-ka-pipe-b4-ne-b5" (not (equal b4 b5))))))))
@@ -738,12 +743,18 @@
          (st-get (wt/webresp-status (ctl/mvc-dispatch-pure dcfg tbl r-get env ent "nonce0123456789ab" look act)))
          (st-je (wt/webresp-status (ctl/mvc-dispatch-pure dcfg tbl r-json-e env ent "nonce0123456789ab" look act)))
          (st-jb (wt/webresp-status (ctl/mvc-dispatch-pure dcfg tbl r-json-b env ent "nonce0123456789ab" look act)))
-         (st-me (wt/webresp-status (ctl/mvc-dispatch-pure dcfg tbl r-mp-e env ent "nonce0123456789ab" look act))))
+         (st-me (wt/webresp-status (ctl/mvc-dispatch-pure dcfg tbl r-mp-e env ent "nonce0123456789ab" look act)))
+         (mk-get (match (params/params-check-headers-mask r-get) ((res/Ok m) m) (_ -1)))
+         (mk-je (match (params/params-check-headers-mask r-json-e) ((res/Ok m) m) (_ -1)))
+         (st-ct0 (wt/webresp-status (ctl/mvc-dispatch-pure-pre-checked-ct dcfg tbl r-get env ent "nonce0123456789ab" nil nil look act)))
+         (st-ct1 (wt/webresp-status (ctl/mvc-dispatch-pure-pre-checked-ct dcfg tbl r-json-e env ent "nonce0123456789ab" nil t look act))))
     (and
       (chk "seal-bearer-get-empty-200" (fx= st-get 200))
       (chk "seal-bearer-json-reqempty-400" (fx= st-je 400))
       (chk "seal-bearer-json-reqbytes-empty-400" (fx= st-jb 400))
-      (chk "seal-bearer-bad-multipart-reqempty-400" (fx= st-me 400)))))
+      (chk "seal-bearer-bad-multipart-reqempty-400" (fx= st-me 400))
+      (chk "seal-header-mask-ct-bit" (and (fx= (fxand mk-get 8) 0) (not (fx= (fxand mk-je 8) 0))))
+      (chk "seal-bearer-prechecked-ct-parity" (and (fx= st-ct0 200) (fx= st-ct1 400))))))
 
 (def main () -> i64 (!io !actors !try !fs-ro !fs)
   (and
