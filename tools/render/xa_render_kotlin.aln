@@ -449,7 +449,7 @@
     ((null xs)
      (if (null acc)
        "emptyList()"
-       (xar-fmt-delim "listOf(" ")" (reverse acc) "    " nil 96)))
+       (xar-fmt-delim-packed "listOf(" ")" (reverse acc) "    " nil 96)))
     ((and (pairp xs) (not (and (symbolp (car xs)) (eq (car xs) '__xa_vec_lit))))
      (xar-kt-render-quote-list (cdr xs) (cons (xar-kt-render-quote (car xs)) acc)))
     (t (xar-kt-fold-cons acc (xar-kt-render-quote xs)))))
@@ -780,7 +780,7 @@
       ((fx= n 1) (car vals))
       ((fx= n 2) (cat "Pair(" (car vals) ", " (cadr vals) ")"))
       ((fx= n 3) (cat "Triple(" (car vals) ", " (cadr vals) ", " (nth 2 vals) ")"))
-      (t (xar-fmt-delim "listOf(" ")" vals "    " nil 96)))))
+      (t (xar-fmt-delim-packed "listOf(" ")" vals "    " nil 96)))))
 
 ;; Render a Kotlin array/list index expression as `Int` (`0` for literals, `idx.toInt()` for expressions).
 (def- xar-kt-render-idx-expr (e env stbl) -> str
@@ -791,7 +791,7 @@
 ;; Render a quasiquoted list into a Kotlin `listOf(...)` or `Pair` chain while threading quasiquote depth.
 (def- xar-kt-render-qq-list (xs env stbl (depth i64) acc) -> str
   (cond
-    ((null xs) (if (null acc) "emptyList()" (xar-fmt-delim "listOf(" ")" (reverse acc) "    " nil 96)))
+    ((null xs) (if (null acc) "emptyList()" (xar-fmt-delim-packed "listOf(" ")" (reverse acc) "    " nil 96)))
     ((pairp xs) (xar-kt-render-qq-list (cdr xs) env stbl depth (cons (xar-kt-render-qq (car xs) env stbl depth) acc)))
     (t (xar-kt-fold-cons acc (xar-kt-render-qq xs env stbl depth)))))
 
@@ -852,7 +852,7 @@
     ((and (equal hn "cdr") (fx= n 1)) (cat (xar-kt-wrap-recv (xar-kt-render-expr (car args) env stbl)) ".second"))
     ((and (or (equal hn "list") (equal hn "vec") (equal hn "__xa_vec_lit")) (fx= n 0)) "emptyList()")
     ((or (equal hn "list") (equal hn "vec") (equal hn "__xa_vec_lit"))
-     (xar-fmt-delim "listOf(" ")" (xar-kt-render-expr-list args env stbl nil) "    " nil 96))
+     (xar-fmt-delim-packed "listOf(" ")" (xar-kt-render-expr-list args env stbl nil) "    " nil 96))
     ((and (equal hn "make-map") (fx= n 0)) "emptyMap()")
     ((equal hn "map") (xar-kt-render-map-expr args env stbl))
     ((and (or (equal hn "vec-ref") (equal hn "at") (equal hn "i64-vec-ref") (equal hn "f64-vec-ref")
@@ -914,7 +914,7 @@
       ((equal hn "__xar_t18b_dyn_pack") (xar-t18b-kt-dyn-pack args env stbl))
       ((equal hn "__xar_t18b_dyn_call") (xar-t18b-kt-dyn-call args env stbl))
       ((and (not (xar-go-special-head-p hn)) (not (null (get (xar-env-rmap env) hn))))
-       (xar-fmt-delim (cat (xar-kt-env-lookup hn env stbl) "(") ")" (xar-kt-render-expr-list args env stbl nil) "    " nil 96))
+       (xar-fmt-delim-packed (cat (xar-kt-env-lookup hn env stbl) "(") ")" (xar-kt-render-expr-list args env stbl nil) "    " nil 96))
       ((equal hn "quote") (if (pairp args) (xar-kt-render-quote (car args)) "null"))
       ((equal hn "quasiquote") (if (pairp args) (xar-kt-render-qq (car args) env stbl 1) "null"))
       ((and (equal hn "unquote") (fx= n 1)) (xar-kt-render-expr (car args) env stbl))
@@ -955,7 +955,7 @@
            (let ((sa (xar-kt-try-struct-or-adt-call hn args n env stbl)))
              (if (not (null sa))
                sa
-               (xar-fmt-delim (cat (xar-kt-env-lookup hn env stbl) "(") ")"
+               (xar-fmt-delim-packed (cat (xar-kt-env-lookup hn env stbl) "(") ")"
                  (xar-kt-render-expr-list args env stbl nil) "    " nil 96)))))))))
 
 ;; Render any Alien expression in value position to an idiomatic Kotlin expression string.
@@ -979,10 +979,10 @@
          (xar-kt-env-lookup raw env stbl))))
     ((vecp expr)
      (let ((vals (xar-kt-render-expr-list (xar-vec-to-list expr) env stbl nil)))
-       (if (null vals) "emptyList()" (xar-fmt-delim "listOf(" ")" vals "    " nil 96))))
+       (if (null vals) "emptyList()" (xar-fmt-delim-packed "listOf(" ")" vals "    " nil 96))))
     ((pairp expr)
      (if (symbolp (car expr))
        (xar-kt-render-builtin-expr expr env stbl)
-       (xar-fmt-delim (cat (xar-kt-wrap-recv (xar-kt-render-expr (car expr) env stbl)) "(") ")"
+       (xar-fmt-delim-packed (cat (xar-kt-wrap-recv (xar-kt-render-expr (car expr) env stbl)) "(") ")"
          (xar-kt-render-expr-list (cdr expr) env stbl nil) "    " nil 96)))
     (t "null")))
