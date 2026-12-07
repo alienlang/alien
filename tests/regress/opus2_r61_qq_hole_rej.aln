@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Opus-2 R61 (Neon R60 HIGH-3) negative space: a quasiquote's depth-0 hole is code, a `,,` hole under a nested backquote
+;; included, so a refined lambda written there keeps its guard and is still checked against the local `even-p` its
+;; `Even` guard would call. alien-eval models no lambda guard.
+(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type Even (i64 p (even-p p)))
+(def main () -> i64
+  (let ((even-p 42))
+    (+ even-p (len `(a `(b ,,(funcall (lambda ((x Even)) -> i64 x) 4)))))))

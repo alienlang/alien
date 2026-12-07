@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R73 (R72 HIGH-3): a refined alias whose predicate names a record alias is rejected, so a record alias and a
+;; refined alias cannot expand each other without bound.
+(type RecA (record (:k (i64 p (let (((a Bad) p)) t)))))
+(type Bad (i64 q (let (((r RecA) (map ':k q))) t)))
+(def f ((r RecA)) -> i64 (get r ':k))
+(def main () -> i64 (f (map ':k 5)))

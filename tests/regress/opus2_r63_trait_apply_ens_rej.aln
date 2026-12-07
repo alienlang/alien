@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R63 (R62 MED-2): an `ensures` clause reading the function by value through `apply` is carried the same
+;; way, so the impl parameter `even-p` is rejected there too.
+(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(trait (C a) (mk ((x a) (g (fn (i64) bool))) -> i64 (ensures (apply even-p (list result)))))
+(impl (C i64) (def mk ((x i64) (even-p (fn (i64) bool))) -> i64 3))
+(def main () -> i64 (mk 1 (lambda ((n i64)) -> bool t)))
