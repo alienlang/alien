@@ -903,11 +903,16 @@ static void rt_cuda_mxfp4_shutdown(RtState *st);
 static void rt_kvx_cleanup(RtState *st);
 static void rt_mig_cleanup(RtState *st);
 static void rt_q3ep_cleanup(RtState *st);
+static void rt_q3vl_cleanup(RtState *st);
 static void rt_ds_cleanup(RtState *st);
 static void rt_km_cleanup(RtState *st);
 static void rt_l4_cleanup(RtState *st);
 static void rt_mx_cleanup(RtState *st);
 static void rt_mw_cleanup(RtState *st);
+static void rt_wh_shutdown(RtState *st);
+static void rt_tts_shutdown(RtState *st);
+static void rt_omni_shutdown(RtState *st);
+static void rt_ot_shutdown(RtState *st);
 
 static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
     pq_cleanup();
@@ -967,11 +972,16 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
     rt_kvx_cleanup(st);
     rt_mig_cleanup(st);
     rt_q3ep_cleanup(st);
+    rt_q3vl_cleanup(st);
     rt_ds_cleanup(st);
     rt_km_cleanup(st);
     rt_l4_cleanup(st);
     rt_mx_cleanup(st);
     rt_mw_cleanup(st);
+    rt_wh_shutdown(st);
+    rt_tts_shutdown(st);
+    rt_omni_shutdown(st);
+    rt_ot_shutdown(st);
     rt_os_cleanup_all(st);
     rt_cuda_mxfp4_shutdown(st);
     rt_cuda_shutdown(st);
@@ -1165,6 +1175,15 @@ static void send_ok_u64(int fd, uint64_t req_id, uint64_t val) {
 #include "rt_cuda_kimi_fp8.h"
 #include "rt_cuda_mla_fp8.h"
 #include "rt_cuda_moe_w4_tc.h"
+#include "rt_cuda_vlm.h"
+#include "rt_cuda_qwen3_vl_tp8.h"
+#include "rt_cuda_flux.h"
+#include "rt_cuda_whisper.h"
+#include "rt_cuda_video_dit.h"
+#include "rt_cuda_tts.h"
+#include "rt_cuda_omni.h"
+#include "rt_cuda_omni_talker.h"
+#include "rt_cuda_conv1d_direct.h"
 
 static int split_ws(char *s, char **toks, int max_toks) {
     int n = 0;
@@ -3548,6 +3567,10 @@ static bool rt_is_big_ext_verb(const char *verb) {
            strncmp(verb, "AWQ_", 4) == 0 ||
            strncmp(verb, "NVFP4_", 6) == 0 ||
            strncmp(verb, "G4_", 3) == 0 ||
+           strncmp(verb, "VLM_", 4) == 0 ||
+           strncmp(verb, "Q3VL_", 5) == 0 ||
+           strncmp(verb, "FX_", 3) == 0 ||
+           strncmp(verb, "VD_", 3) == 0 ||
            strncmp(verb, "ANN_", 4) == 0 ||
            strncmp(verb, "VITF_", 5) == 0;
 }
@@ -3578,6 +3601,10 @@ static int rt_try_ext_dispatch(RtState *st, const char *verb, char **toks, int n
         if (dr == 0) dr = rt_llama3_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
         if (dr == 0) dr = rt_cuda_qwen3_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
         if (dr == 0) dr = rt_cuda_awq_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
+        if (dr == 0) dr = rt_cuda_vlm_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
+        if (dr == 0) dr = rt_cuda_qwen3_vl_tp8_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
+        if (dr == 0) dr = rt_cuda_flux_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
+        if (dr == 0) dr = rt_cuda_video_dit_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
         if (dr == 0) dr = rt_cuda_deltanet_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
         if (dr == 0) dr = rt_cuda_nvfp4_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
         if (dr == 0) dr = rt_cuda_ann_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
@@ -3620,6 +3647,11 @@ static int rt_try_ext_dispatch(RtState *st, const char *verb, char **toks, int n
     if (dr == 0) dr = rt_cuda_qs_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_grammar_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_jagged_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+    if (dr == 0) dr = rt_cuda_whisper_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+    if (dr == 0) dr = rt_cuda_tts_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+    if (dr == 0) dr = rt_cuda_omni_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+    if (dr == 0) dr = rt_cuda_omni_talker_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+    if (dr == 0) dr = rt_cuda_conv1d_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     return dr;
 }
 
