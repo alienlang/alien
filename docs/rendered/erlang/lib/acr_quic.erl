@@ -1353,7 +1353,7 @@ on_ack(C, I, Rs, Now) ->
                     case (Acked =:= nil orelse Acked =:= []) of
                         true -> C;
                         false ->
-                            Af = acr_quic_tx:ack_fold(Sent, qconn_cc(C), Acked, Now),
+                            Af = acr_quic_tx:ack_fold(Sent, qconn_cc(C), Acked, Rs, Now),
                             Lp = sn_get(Sent, Largest),
                             Cc1 = case (Lp =:= nil orelse Lp =:= []) of
                                 true -> al_cdr(Af);
@@ -1562,7 +1562,7 @@ reset_local(C, Sid, Code) ->
                 false ->
                     maybe_gc(
                         queue_frame(
-                            put_stream(C, qstream_with_tx_pos(qstream_with_tx_buf(qstream_with_tx_reset(St, true), ""), 0)),
+                            put_stream(C, acr_quic_tx:stream_reset_tx(St)),
                             2,
                             {fresetstream, Sid, Code, qstream_tx_off(St)}
                         ),
@@ -1585,7 +1585,7 @@ abort_stream(C, Sid, Code) ->
                 true -> C;
                 false -> queue_frame(put_stream(C, qstream_with_rx_reset(St, -2)), 2, {fstopsending, Sid, Code})
             end,
-            case (al_truthy(qstream_tx_fin_sent(St)) andalso (qstream_tx_pos(St) >= al_len(qstream_tx_buf(St)))) of
+            case al_truthy(stream_tx_done(St)) of
                 true -> C1;
                 false -> reset_local(C1, Sid, Code)
             end
@@ -2199,7 +2199,7 @@ quic_debug_abort(Cfg, Sent, Abort, N) ->
         qconn_with_state(debug_conn(true, "", 0, Cfg, sha256("acr_quic debug")), 1),
         case al_truthy(Sent) of
             true -> qstream_with_tx_fin_sent(qstream_with_tx_off(St, 3), true);
-            false -> qstream_with_tx_buf(St, "GET")
+            false -> acr_quic_tx:stream_append_tx(St, "GET", true)
         end
     ),
     C1 = case al_truthy(Abort) of
