@@ -4337,18 +4337,19 @@ pub fn xa_air_opt_l_kind_guard_fold(fn_: Val) -> Val {
 /// Public AIR-L Entry Points
 /// Main AIR-L pipeline: kind-contradicted guard folding, strength reduction, jump threading, sandbox/pos constant
 /// folding, CFG/param simplification, availability GVN, consecutive same-condition diamond fusion, post-GVN CFG
-/// merge when edges changed, pruning, DCE, and alloc coalescing, then branchless f64 min/max fusion
-/// (xa-air-opt-l-fminmax-fn), natural-loop invariant code motion (xa-air-opt-licm-fn), on `-O2` (`loop-opt`)
-/// functions the counted-loop pass (xa-air-opt-loop-fn), and, last, writable-flag threading between chained in-place
-/// FBIP updates (xa-air-opt-pwf-fn, which must see the final CFG).
+/// merge when edges changed, pruning, DCE, and alloc coalescing, then on `-O2` (`loop-opt`) functions cold-path f64
+/// box sinking (xa-air-opt-licm-sink-fn), branchless f64 min/max fusion (xa-air-opt-l-fminmax-fn), natural-loop
+/// invariant code motion (xa-air-opt-licm-fn), on `loop-opt` functions the counted-loop pass (xa-air-opt-loop-fn),
+/// and, last, writable-flag threading between chained in-place FBIP updates (xa-air-opt-pwf-fn, final CFG).
 pub fn xa_air_opt_l_fn(fn0: Val) -> Val {
-    xa_air_opt_pwf_fn(xa_air_opt_l_cse_imm64_fn(xa_air_opt_loop_fn(xa_air_opt_licm_fn(xa_air_opt_l_fminmax_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_l_fn_core(fn0)))))))
+    xa_air_opt_pwf_fn(xa_air_opt_l_cse_imm64_fn(xa_air_opt_loop_fn(xa_air_opt_licm_fn(xa_air_opt_l_fminmax_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_fn_core(fn0))))))))
 }
 
-/// The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; the known-bits pass
-/// (xa-air-opt-kb-fn) runs first so strength reduction folds the branches it decides.
+/// The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; exact f64 constant folding and
+/// strength reduction (xa-air-opt-kb-f64-fn) and the known-bits pass (xa-air-opt-kb-fn) run first, so strength
+/// reduction folds the branches they decide.
 pub fn xa_air_opt_l_fn_core(fn0: Val) -> Val {
-    let fn_ = xa_air_opt_l_dom_prop_fn(xa_air_opt_kb_fn(xa_air_opt_l_kind_guard_fold(fn0)));
+    let fn_ = xa_air_opt_l_dom_prop_fn(xa_air_opt_kb_fn(xa_air_opt_kb_f64_fn(xa_air_opt_l_kind_guard_fold(fn0))));
     let blocks0 = xa_air_fn_blocks(fn_);
     let valtbl0 = xa_air_fn_valtbl(fn_);
     let blkidx0 = xa_air_fn_blkidx(fn_);

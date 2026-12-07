@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 133 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 188 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2677,5 +2677,1108 @@ func xaAirSbfFn(fn any) any {
 			return xaAirOptRebuildFn(fn, xaAirListToVec(xaAirSbfRwBlocks(blocks, 0, nb, dem, nil)))
 		}
 	}
+}
+
+// Occurrences of the names of want among the edge arguments args of block b into block tgt (from position k),
+// prepended to acc as `(name b (tgt . position))`.
+func xaAirPwfMemoOccArgs(args any, b int64, tgt any, k int64, want any, acc any) any {
+	if (args == nil) {
+		return acc
+	} else if (pairp(alHead(args)) &&
+		alEq(alHead(alHead(args)), alSym("var")) &&
+		alHas(want, nth(1, alHead(args)))) {
+		return xaAirPwfMemoOccArgs(
+			alTail(args),
+			b,
+			tgt,
+			alWrap((k + 1)),
+			want,
+			alCons([]any{nth(1, alHead(args)), b, alCons(tgt, k)}, acc),
+		)
+	} else {
+		return xaAirPwfMemoOccArgs(alTail(args), b, tgt, alWrap((k + 1)), want, acc)
+	}
+}
+
+// Occurrences of the names of want among operands ops of block b, prepended to acc as `(name b where)`: where is
+// the instruction index, `(target . position)` for an edge argument, -1 for another terminator operand and -2 for a
+// parameter fact.
+func xaAirPwfMemoOccOps(ops any, b int64, where any, want any, acc any) any {
+	if (ops == nil) {
+		return acc
+	} else {
+		op := alHead(ops)
+		if (!pairp(op)) {
+			return xaAirPwfMemoOccOps(alTail(ops), b, where, want, acc)
+		} else if alEq(alHead(op), alSym("var")) {
+			return xaAirPwfMemoOccOps(
+				alTail(ops),
+				b,
+				where,
+				want,
+				func() any { if alHas(want, nth(1, op)) { return alCons([]any{nth(1, op), b, where}, acc) }; return acc }(),
+			)
+		} else if alEq(alHead(op), alSym("blk-ref")) {
+			return xaAirPwfMemoOccOps(
+				alTail(ops),
+				b,
+				where,
+				want,
+				xaAirPwfMemoOccArgs(nth(2, op), b, nth(1, op), 0, want, acc),
+			)
+		} else if alEq(alHead(op), alSym("sw-arm")) {
+			return xaAirPwfMemoOccOps(alCons(nth(2, op), alTail(ops)), b, where, want, acc)
+		} else {
+			return xaAirPwfMemoOccOps(alTail(ops), b, where, want, acc)
+		}
+	}
+}
+
+// xa-air-pwf-memo-occ-ops over the operands and `len-of` facts of insts[i..n) of block b.
+func xaAirPwfMemoOccInsts(insts []any, i int64, n int64, b int64, want any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		ins := alVecRef(insts, i)
+		return xaAirPwfMemoOccInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			b,
+			want,
+			xaAirPwfMemoOccOps(
+				xaAirOptLicmSinkFactOps(xaAirInstFacts(ins), xaAirInstArgs(ins)),
+				b,
+				i,
+				want,
+				acc,
+			),
+		)
+	}
+}
+
+// Every occurrence (xa-air-pwf-memo-occ-ops) of the names of want in blocks[b..nb), as a name -> list map.
+func xaAirPwfMemoOcc(blocks []any, b int64, nb int64, want any, acc any) any {
+	if (b >= nb) {
+		return xaAirPwfMemoGroup(acc, map[any]any{})
+	} else {
+		blk := alVecRef(blocks, b)
+		insts := xaAirBlkInsts(blk)
+		term := xaAirBlkTerm(blk)
+		a1 := xaAirPwfMemoOccOps(xaAirOptLicmSinkPfactOps(xaAirBlkParams(blk), nil), b, -2, want, acc)
+		a2 := xaAirPwfMemoOccInsts(insts, 0, alLen(insts), b, want, a1)
+		return xaAirPwfMemoOcc(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			want,
+			func() any { if (term == nil) { return a2 }; return xaAirPwfMemoOccOps(xaAirTermArgs(term), b, -1, want, a2) }(),
+		)
+	}
+}
+
+// Groups occurrence records by name.
+func xaAirPwfMemoGroup(os any, acc any) any {
+	if (os == nil) {
+		return acc
+	} else {
+		return xaAirPwfMemoGroup(
+			alTail(os),
+			alPut(acc, alHead(alHead(os)), alCons(alHead(os), alGet(acc, alHead(alHead(os))))),
+		)
+	}
+}
+
+// Position of the parameter named v in the parameter list ps (from k), or -1.
+func xaAirPwfMemoPpos(ps any, v any, k int64) int64 {
+	if (ps == nil) {
+		return -1
+	} else if alEqual(xaAirVParamName(alHead(ps)), v) {
+		return k
+	} else {
+		return xaAirPwfMemoPpos(alTail(ps), v, alWrap((k + 1)))
+	}
+}
+
+// True when instruction ins is `(l.val.bits m)`, with m its only operand.
+func xaAirPwfMemoBitsOfP(ins any, m any) any {
+	args := xaAirInstArgs(ins)
+	return alAnd(
+		alEqual(xaAirOptLicmOpstr(xaAirInstOp(ins)), "l.val.bits"),
+		func() any {
+			return alAnd(
+				pairp(args),
+				func() any {
+					return alAnd((alTail(args) == nil), func() any { return xaAirOptLicmSinkVarIsP(alHead(args), m) })
+				},
+			)
+		},
+	)
+}
+
+// Classifies the occurrences os of memo parameter m (position k of the block named hn): `(x w keeps)` with x the block
+// of its single nil test `(= (W i64) (l.val.bits m))` (w = its index) and keeps the occurrences outside the test and
+// the self edges (into hn at k); nil when m has a second test or a parameter-fact read.
+func xaAirPwfMemoClassify(os any, m any, hn any, k int64, blocks []any, st any) any {
+	if (os == nil) {
+		return st
+	} else {
+		o := alHead(os)
+		where := nth(2, o)
+		if (pairp(where) && alEqual(alHead(where), hn) && (alTail(where) == k)) {
+			return xaAirPwfMemoClassify(alTail(os), m, hn, k, blocks, st)
+		} else if (numberp(where) &&
+			(where >= 0) &&
+			(nth(0, st) < 0) &&
+			alTruthy(xaAirPwfMemoBitsOfP(alVecRef(xaAirBlkInsts(alVecRef(blocks, nth(1, o))), where), m))) {
+			return xaAirPwfMemoClassify(alTail(os), m, hn, k, blocks, []any{nth(1, o), where, nth(2, st)})
+		} else if (numberp(where) && (where == -2)) {
+			return nil
+		} else {
+			return xaAirPwfMemoClassify(
+				alTail(os),
+				m,
+				hn,
+				k,
+				blocks,
+				[]any{nth(0, st), nth(1, st), alCons(o, nth(2, st))},
+			)
+		}
+	}
+}
+
+// Raw parameter position of the pure memo parameter at position k of header block h (see the section header), or -1.
+// The memo m is pure when it has no parameter fact (nil must fit it), it is read only by one nil test (see
+// xa-air-pwf-memo-test-pos) and by the not-nil arm of that test, and every edge passing it back into h passes the raw
+// parameter unchanged too (xa-air-pwf-memo-pairs-ok-p).
+func xaAirPwfMemoRawPos(h int64, k int64, blocks []any, blkidx any, unsafe any) int64 {
+	hb := alVecRef(blocks, h)
+	ps := xaAirBlkParams(hb)
+	m := func() any { if ((k < xaListLen(ps)) && (xaAirVParamFacts(nth(k, ps)) == nil)) { return xaAirVParamName(nth(k, ps)) }; return nil }()
+	cl := func() any {
+		if (m == nil) {
+			return nil
+		} else {
+			return xaAirPwfMemoClassify(
+				alGet(xaAirPwfMemoOcc(blocks, 0, alLen(blocks), alPut(map[any]any{}, m, true), nil), m),
+				m,
+				xaAirBlkName(hb),
+				k,
+				blocks,
+				[]any{-1, -1, nil},
+			)
+		}
+	}()
+	pr := func() any { if ((cl == nil) || (nth(0, cl) < 0) || (nth(2, cl) == nil) || pairp(alTail(nth(2, cl)))) { return -1 }; return xaAirPwfMemoTestPos(nth(0, cl), nth(1, cl), alHead(nth(2, cl)), m, ps, blocks, blkidx, unsafe) }()
+	if ((pr >= 0) &&
+		alTruthy(xaAirPwfMemoPairsOkP(
+			blocks,
+			0,
+			alLen(blocks),
+			xaAirBlkName(hb),
+			k,
+			pr,
+			m,
+			xaAirVParamName(nth(pr, ps)),
+		))) {
+		return pr
+	} else {
+		return -1
+	}
+}
+
+// True when every edge into the block named hn that passes the memo m at position k also passes the raw parameter
+// rn at position pr, checked over the terminators of blocks[b..nb): the memo then always boxes the current raw value,
+// or is nil.
+func xaAirPwfMemoPairsOkP(blocks []any, b int64, nb int64, hn any, k int64, pr int64, m any, rn any) any {
+	if (b >= nb) {
+		return true
+	} else if alTruthy(func() any {
+		term := xaAirBlkTerm(alVecRef(blocks, b))
+		return ((!(term == nil)) &&
+			(!(alTruthy(xaAirPwfMemoPairsOpsP(xaAirTermArgs(term), hn, k, pr, m, rn)))))
+	}()) {
+		return nil
+	} else {
+		return xaAirPwfMemoPairsOkP(blocks, alWrap((b + 1)), nb, hn, k, pr, m, rn)
+	}
+}
+
+// xa-air-pwf-memo-pairs-ok-p over the terminator operands ops (`blk-ref` targets, alone or in a `sw-arm`).
+func xaAirPwfMemoPairsOpsP(ops any, hn any, k int64, pr int64, m any, rn any) any {
+	if (ops == nil) {
+		return true
+	} else {
+		op := alHead(ops)
+		br := func() any {
+			if alEq(xaAirVOpTag(op), alSym("blk-ref")) {
+				return op
+			} else if (alEq(xaAirVOpTag(op), alSym("sw-arm")) && alEq(xaAirVOpTag(nth(2, op)), alSym("blk-ref"))) {
+				return nth(2, op)
+			} else {
+				return nil
+			}
+		}()
+		args := func() any { if ((!(br == nil)) && alEqual(nth(1, br), hn)) { return nth(2, br) }; return nil }()
+		return alAnd(
+			alOr(
+				(args == nil),
+				func() any {
+					return alOr(
+						(!(alTruthy(xaAirOptLicmSinkVarIsP(nth(k, args), m)))),
+						func() any {
+							return xaAirOptLicmSinkVarIsP(nth(pr, args), rn)
+						},
+					)
+				},
+			),
+			func() any {
+				return xaAirPwfMemoPairsOpsP(alTail(ops), hn, k, pr, m, rn)
+			},
+		)
+	}
+}
+
+// Raw parameter position for the nil test at index w of block x and the single other read kp of the memo m: the test
+// is `(= (W i64) (l.val.bits m))`, `(= (C b1) (l.eq W (i 7)))` and the terminator `br C T F` of x (W and C read
+// nowhere else), x lies off every cycle (it runs at most once per call), and the arms qualify
+// (xa-air-pwf-memo-arms); else -1.
+func xaAirPwfMemoTestPos(x int64, w int64, kp any, m any, ps any, blocks []any, blkidx any, unsafe any) int64 {
+	xb := alVecRef(blocks, x)
+	insts := xaAirBlkInsts(xb)
+	wn := xaAirVDstName(xaAirOptLicmSinkDst(alVecRef(insts, w)))
+	term := xaAirBlkTerm(xb)
+	targs := func() any { if (term == nil) { return nil }; return xaAirTermArgs(term) }()
+	cn := func() any { if ((!(wn == nil)) && (xaListLen(targs) == 3) && alEq(xaAirVOpTag(alHead(targs)), alSym("var"))) { return nth(1, alHead(targs)) }; return nil }()
+	ow := func() any { if (cn == nil) { return nil }; return xaAirPwfMemoOcc(blocks, 0, alLen(blocks), alPut(alPut(map[any]any{}, wn, true), cn, true), nil) }()
+	if ((cn == nil) || (!(alEqual(alStr(xaAirTermOp(term)), "br")))) {
+		return -1
+	} else if (!(alTruthy(xaAirPwfMemoEq7P(alGet(ow, wn), wn, cn, insts, x)))) {
+		return -1
+	} else if (!((xaListLen(alGet(ow, cn)) == 1) && alEqual(nth(2, alHead(alGet(ow, cn))), -1))) {
+		return -1
+	} else if alTruthy(xaAirOptLicmSinkCycP(xaAirOptBlkSuccsOpt(xb, blkidx, nil), x, -1, map[any]any{}, blocks, blkidx)) {
+		return -1
+	} else {
+		return xaAirPwfMemoArms(nth(1, targs), nth(2, targs), kp, m, ps, x, blocks, blkidx, unsafe)
+	}
+}
+
+// True when the only read of wn (occurrences os) is `(= (C b1) (l.eq wn (i 7)))` in block x, C named cn.
+func xaAirPwfMemoEq7P(os any, wn any, cn any, insts []any, x int64) any {
+	o := func() any { if (xaListLen(os) == 1) { return alHead(os) }; return nil }()
+	i := func() any { if ((!(o == nil)) && (nth(1, o) == x) && numberp(nth(2, o))) { return nth(2, o) }; return -1 }()
+	ins := func() any { if (i >= 0) { return alVecRef(insts, i) }; return nil }()
+	ds := func() any { if (ins == nil) { return nil }; return xaAirOptLicmSinkDst(ins) }()
+	args := func() any { if (ds == nil) { return nil }; return xaAirInstArgs(ins) }()
+	return alAnd(
+		(!(ds == nil)),
+		func() any {
+			return alAnd(
+				alEqual(xaAirVDstName(ds), cn),
+				func() any {
+					return alAnd(
+						alEqual(xaAirOptLicmOpstr(xaAirInstOp(ins)), "l.eq"),
+						func() any {
+							return alAnd(
+								(xaListLen(args) == 2),
+								func() any {
+									return alAnd(
+										xaAirOptLicmSinkVarIsP(alHead(args), wn),
+										func() any {
+											return xaAirOptLicmSinkImmIsP(nth(1, args), 7)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Raw parameter position for the arms of the nil test in block x: the nil arm tr (a `blk-ref` without arguments)
+// holds exactly the box triple of a raw `f64` parameter of the header (ps; its position is the result), runs its
+// allocation where no raw pointer bits are live (it is not in the set unsafe) and joins the not-nil arm fr like m's
+// other read kp does (xa-air-pwf-memo-join-p); else -1.
+func xaAirPwfMemoArms(tr any, fr any, kp any, m any, ps any, x int64, blocks []any, blkidx any, unsafe any) int64 {
+	t0 := func() any { if (alEq(xaAirVOpTag(tr), alSym("blk-ref")) && (nth(2, tr) == nil)) { return alGet(blkidx, nth(1, tr)) }; return nil }()
+	ti := func() any { if ((t0 == nil) || alHas(unsafe, t0)) { return nil }; return t0 }()
+	fi := func() any { if alEq(xaAirVOpTag(fr), alSym("blk-ref")) { return alGet(blkidx, nth(1, fr)) }; return nil }()
+	tb := func() any { if (ti == nil) { return nil }; return alVecRef(blocks, ti) }()
+	tis := func() any { if (tb == nil) { return nil }; return xaAirBlkInsts(tb) }()
+	bx := func() any { if ((!(tis == nil)) && (alLen(tis) == 3)) { return xaAirOptLicmSinkBoxAt(tis, 0, 3) }; return nil }()
+	xv := func() any { if (bx == nil) { return nil }; return nth(3, xaAirInstArgs(alVecRef(tis, 1))) }()
+	pr := func() any { if alEq(xaAirVOpTag(xv), alSym("var")) { return xaAirPwfMemoPpos(ps, nth(1, xv), 0) }; return -1 }()
+	if ((pr >= 0) &&
+		(!(fi == nil)) &&
+		alEqual(alStr(xaAirVParamType(nth(pr, ps))), "f64") &&
+		alTruthy(xaAirPwfMemoJoinP(xaAirBlkTerm(tb), alHead(bx), fr, fi, kp, m, x, blocks))) {
+		return pr
+	} else {
+		return -1
+	}
+}
+
+// True when the nil arm's terminator tterm joins the not-nil arm fr (block fi) as m's other read kp does: either kp
+// is m passed at position q of x's edge into fr and tterm jumps to fr with the same arguments but the box r at q, or
+// kp is `ret m`, the whole of fr (entered from x without arguments), and tterm returns r.
+func xaAirPwfMemoJoinP(tterm any, r any, fr any, fi int64, kp any, m any, x int64, blocks []any) any {
+	where := nth(2, kp)
+	top := func() any { if (tterm == nil) { return "" }; return alStr(xaAirTermOp(tterm)) }()
+	targs := func() any { if (tterm == nil) { return nil }; return xaAirTermArgs(tterm) }()
+	fb := alVecRef(blocks, fi)
+	fterm := xaAirBlkTerm(fb)
+	fargs := func() any { if (fterm == nil) { return nil }; return xaAirTermArgs(fterm) }()
+	if (pairp(where) &&
+		(nth(1, kp) == x) &&
+		alEqual(alHead(where), nth(1, fr)) &&
+		alEqual(top, "jump") &&
+		(xaListLen(targs) == 1) &&
+		alEq(xaAirVOpTag(alHead(targs)), alSym("blk-ref")) &&
+		alEqual(nth(1, alHead(targs)), nth(1, fr))) {
+		return xaAirPwfMemoSameArgs(nth(2, fr), nth(2, alHead(targs)), alTail(where), 0, m, r)
+	} else if (alEqual(where, -1) &&
+		(nth(1, kp) == fi) &&
+		(nth(2, fr) == nil) &&
+		alEqual(top, "ret") &&
+		(xaListLen(targs) == 1) &&
+		alTruthy(xaAirOptLicmSinkVarIsP(alHead(targs), r))) {
+		return alAnd(
+			(alLen(xaAirBlkInsts(fb)) == 0),
+			func() any {
+				return alAnd(
+					alEqual(alStr(xaAirTermOp(fterm)), "ret"),
+					func() any {
+						return alAnd((xaListLen(fargs) == 1), func() any { return xaAirOptLicmSinkVarIsP(alHead(fargs), m) })
+					},
+				)
+			},
+		)
+	} else {
+		return nil
+	}
+}
+
+// True when the edge argument lists xs (of the test block) and ys (of the nil arm) agree everywhere but at position
+// q (counting from k), where xs passes m and ys passes r.
+func xaAirPwfMemoSameArgs(xs any, ys any, q int64, k int64, m any, r any) any {
+	if ((xs == nil) && (ys == nil)) {
+		return true
+	} else if ((xs == nil) || (ys == nil)) {
+		return nil
+	} else if (k == q) {
+		return alAnd(
+			xaAirOptLicmSinkVarIsP(alHead(xs), m),
+			func() any {
+				return alAnd(
+					xaAirOptLicmSinkVarIsP(alHead(ys), r),
+					func() any {
+						return xaAirPwfMemoSameArgs(alTail(xs), alTail(ys), q, alWrap((k + 1)), m, r)
+					},
+				)
+			},
+		)
+	} else {
+		return alAnd(
+			alEqual(alHead(xs), alHead(ys)),
+			func() any {
+				return xaAirPwfMemoSameArgs(alTail(xs), alTail(ys), q, alWrap((k + 1)), m, r)
+			},
+		)
+	}
+}
+
+// True when every occurrence among os that lies in block b or s is an edge argument into block hn at position k.
+func xaAirPwfMemoOnlyP(os any, b int64, s int64, hn any, k int64) any {
+	if (os == nil) {
+		return true
+	} else if ((!(nth(1, alHead(os)) == b)) && (!(nth(1, alHead(os)) == s))) {
+		return xaAirPwfMemoOnlyP(alTail(os), b, s, hn, k)
+	} else if alTruthy(func() any {
+		w := nth(2, alHead(os))
+		return (pairp(w) && alEqual(alHead(w), hn) && (alTail(w) == k))
+	}()) {
+		return xaAirPwfMemoOnlyP(alTail(os), b, s, hn, k)
+	} else {
+		return nil
+	}
+}
+
+// Set of the blocks of the occurrence records os.
+func xaAirPwfMemoBlks(os any, acc any) any {
+	if (os == nil) {
+		return acc
+	} else {
+		return xaAirPwfMemoBlks(alTail(os), alPut(acc, nth(1, alHead(os)), true))
+	}
+}
+
+// True when a walk over successors from the blocks wl reaches a block of the set us without entering block b: the box
+// defined in b (read in us) is then still live where the walk starts (the header), so a nil memo there could give
+// one value two boxes. A path through b meets a fresh definition of the box instead.
+func xaAirPwfMemoLiveP(wl any, b int64, us any, seen any, blocks []any, blkidx any) any {
+	if (wl == nil) {
+		return nil
+	} else if ((alHead(wl) == b) || alHas(seen, alHead(wl))) {
+		return xaAirPwfMemoLiveP(alTail(wl), b, us, seen, blocks, blkidx)
+	} else if alHas(us, alHead(wl)) {
+		return true
+	} else {
+		return xaAirPwfMemoLiveP(
+			xaRevPrepend(xaAirOptBlkSuccsOpt(alVecRef(blocks, alHead(wl)), blkidx, nil), alTail(wl)),
+			b,
+			us,
+			alPut(seen, alHead(wl), true),
+			blocks,
+			blkidx,
+		)
+	}
+}
+
+// True when block b is the only predecessor in the list ps.
+func xaAirPwfMemoSolePredP(ps any, b int64) any {
+	if (ps == nil) {
+		return true
+	} else if (alHead(ps) == b) {
+		return xaAirPwfMemoSolePredP(alTail(ps), b)
+	} else {
+		return nil
+	}
+}
+
+// Memo-nil edges of box candidate c among its occurrences os (all occurrences: oc): `(s hn k r xr pr)` for each edge
+// argument r of block s at position k into block hn whose parameter there is a pure memo pairing the raw position pr
+// (cache mc: "h:k" -> pr), when s is r's block or its single successor, r has no other read in either, and r is dead
+// at hn (xa-air-pwf-memo-live-p). Prepended to acc; returns `(acc . mc)`.
+func xaAirPwfMemoCand(c any, os any, oc any, blocks []any, blkidx any, preds any, mc any, unsafe any, acc any) any {
+	if (os == nil) {
+		return alCons(acc, mc)
+	} else {
+		where := nth(2, alHead(os))
+		s := nth(1, alHead(os))
+		h := func() any { if pairp(where) { return alGet(blkidx, alHead(where)) }; return nil }()
+		key := func() any { if (h == nil) { return "" }; return alCat(alStr(h), alCat(":", alStr(alTail(where)))) }()
+		pr := func() any {
+			if (h == nil) {
+				return -1
+			} else if alHas(mc, key) {
+				return alGet(mc, key)
+			} else {
+				return xaAirPwfMemoRawPos(h, alTail(where), blocks, blkidx, unsafe)
+			}
+		}()
+		xop := nth(
+			3,
+			xaAirInstArgs(alVecRef(xaAirBlkInsts(alVecRef(blocks, nth(2, c))), alWrap((nth(3, c) + 1)))),
+		)
+		xr := func() any { if alEq(xaAirVOpTag(xop), alSym("var")) { return nth(1, xop) }; return nil }()
+		ok := alAnd(
+			(pr >= 0),
+			func() any {
+				return alAnd(
+					(!(xr == nil)),
+					func() any {
+						return alAnd(
+							alOr(
+								(s == nth(2, c)),
+								func() any {
+									return alAnd(
+										pairp(alGet(preds, s)),
+										func() any {
+											return xaAirPwfMemoSolePredP(alGet(preds, s), nth(2, c))
+										},
+									)
+								},
+							),
+							func() any {
+								return alAnd(
+									xaAirPwfMemoOnlyP(alGet(oc, nth(0, c)), nth(2, c), s, alHead(where), alTail(where)),
+									func() any {
+										return (!(alTruthy(xaAirPwfMemoLiveP(
+											[]any{h},
+											nth(2, c),
+											xaAirPwfMemoBlks(alGet(oc, nth(0, c)), map[any]any{}),
+											map[any]any{},
+											blocks,
+											blkidx,
+										))))
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		return xaAirPwfMemoCand(
+			c,
+			alTail(os),
+			oc,
+			blocks,
+			blkidx,
+			preds,
+			func() any { if (h == nil) { return mc }; return alPut(mc, key, pr) }(),
+			unsafe,
+			func() any { if alTruthy(ok) { return alCons([]any{s, alHead(where), alTail(where), nth(0, c), xr, pr}, acc) }; return acc }(),
+		)
+	}
+}
+
+// Memo-nil plan over the candidates: block -> list of its edges `(s hn k r xr pr)` (xa-air-pwf-memo-cand).
+func xaAirPwfMemoPlan(cands any, oc any, blocks []any, blkidx any, preds any, mc any, unsafe any, acc any) any {
+	if (cands == nil) {
+		return acc
+	} else {
+		r := xaAirPwfMemoCand(
+			alHead(cands),
+			alGet(oc, nth(0, alHead(cands))),
+			oc,
+			blocks,
+			blkidx,
+			preds,
+			mc,
+			unsafe,
+			nil,
+		)
+		return xaAirPwfMemoPlan(
+			alTail(cands),
+			oc,
+			blocks,
+			blkidx,
+			preds,
+			alTail(r),
+			unsafe,
+			xaAirPwfMemoAdd(alHead(r), acc),
+		)
+	}
+}
+
+// Adds the edges es to the plan acc, keyed by their block.
+func xaAirPwfMemoAdd(es any, acc any) any {
+	if (es == nil) {
+		return acc
+	} else {
+		return xaAirPwfMemoAdd(
+			alTail(es),
+			alPut(acc, alHead(alHead(es)), alCons(alHead(es), alGet(acc, alHead(alHead(es))))),
+		)
+	}
+}
+
+// args with position k replaced by v (from position i).
+func xaAirPwfMemoSetNth(args any, k int64, v any, i int64, acc any) any {
+	if (args == nil) {
+		return reverse(acc)
+	} else if (i == k) {
+		return xaAirPwfMemoSetNth(alTail(args), k, v, alWrap((i + 1)), alCons(v, acc))
+	} else {
+		return xaAirPwfMemoSetNth(alTail(args), k, v, alWrap((i + 1)), alCons(alHead(args), acc))
+	}
+}
+
+// Edge arguments args into block hn with each memo-nil edge of es that matches (its box at k, its raw value at pr)
+// passing the nil constant nv at k.
+func xaAirPwfMemoRwArgs(hn any, args any, es any, nv any) any {
+	if (es == nil) {
+		return args
+	} else if alTruthy(func() any {
+		e := alHead(es)
+		return alAnd(
+			alEqual(nth(1, e), hn),
+			func() any {
+				return alAnd(
+					xaAirOptLicmSinkVarIsP(nth(nth(2, e), args), nth(3, e)),
+					func() any {
+						return xaAirOptLicmSinkVarIsP(nth(nth(5, e), args), nth(4, e))
+					},
+				)
+			},
+		)
+	}()) {
+		return xaAirPwfMemoRwArgs(
+			hn,
+			xaAirPwfMemoSetNth(args, nth(2, alHead(es)), []any{alSym("var"), nv}, 0, nil),
+			alTail(es),
+			nv,
+		)
+	} else {
+		return xaAirPwfMemoRwArgs(hn, args, alTail(es), nv)
+	}
+}
+
+// Terminator operand op with the memo-nil edges es applied: a `blk-ref` (alone or as a `sw-arm` target) gets its
+// arguments rewritten (xa-air-pwf-memo-rw-args); any other operand is returned as is.
+func xaAirPwfMemoRwOp(op any, es any, nv any) any {
+	if alEq(xaAirVOpTag(op), alSym("blk-ref")) {
+		return []any{alSym("blk-ref"), nth(1, op), xaAirPwfMemoRwArgs(nth(1, op), nth(2, op), es, nv)}
+	} else if (alEq(xaAirVOpTag(op), alSym("sw-arm")) && alEq(xaAirVOpTag(nth(2, op)), alSym("blk-ref"))) {
+		br := nth(2, op)
+		return []any{
+			alSym("sw-arm"),
+			nth(1, op),
+			[]any{alSym("blk-ref"), nth(1, br), xaAirPwfMemoRwArgs(nth(1, br), nth(2, br), es, nv)},
+		}
+	} else {
+		return op
+	}
+}
+
+// Terminator operands ops with the memo-nil edges es applied (xa-air-pwf-memo-rw-op).
+func xaAirPwfMemoRwOps(ops any, es any, nv any, acc any) any {
+	if (ops == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirPwfMemoRwOps(alTail(ops), es, nv, alCons(xaAirPwfMemoRwOp(alHead(ops), es, nv), acc))
+	}
+}
+
+// Applies the memo-nil plan to blocks[b..nb): each planned block ends with a fresh `(h.const nil)` that its edges pass
+// (names from id, kept clear of valtbl). Returns the new block vector.
+func xaAirPwfMemoApply(blocks []any, b int64, nb int64, plan any, valtbl any, id int64, acc any) any {
+	if (b >= nb) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		blk := alVecRef(blocks, b)
+		es := alGet(plan, b)
+		if (es == nil) {
+			return xaAirPwfMemoApply(blocks, alWrap((b + 1)), nb, plan, valtbl, id, alCons(blk, acc))
+		} else {
+			fr := xaAirOptFreshVar("kn_", id, valtbl)
+			insts := xaAirBlkInsts(blk)
+			term := xaAirBlkTerm(blk)
+			nc := xaAirMkInst(
+				[]any{[]any{alHead(fr), "val"}},
+				"h.const",
+				[]any{[]any{alSym("imm-nil")}},
+				[]any{[]any{"tag", 7}},
+				nil,
+				nil,
+			)
+			ninsts := xaAirListToVec(xaAppendFast(xaAirOptLicmVecToList(insts, alWrap((alLen(insts) - 1)), nil), []any{nc}))
+			nterm := xaAirMkTerm(
+				xaAirTermOp(term),
+				xaAirPwfMemoRwOps(xaAirTermArgs(term), es, alHead(fr), nil),
+				xaAirTermSrc(term),
+				xaAirTermAttrs(term),
+			)
+			return xaAirPwfMemoApply(
+				blocks,
+				alWrap((b + 1)),
+				nb,
+				plan,
+				valtbl,
+				alTail(fr),
+				alCons(xaAirMkBlk(
+					xaAirBlkId(blk),
+					xaAirBlkName(blk),
+					xaAirBlkParams(blk),
+					ninsts,
+					nterm,
+					xaAirBlkAttrs(blk),
+				), acc),
+			)
+		}
+	}
+}
+
+// Name set of the boxes of the candidates.
+func xaAirPwfMemoNames(cands any, acc any) any {
+	if (cands == nil) {
+		return acc
+	} else {
+		return xaAirPwfMemoNames(alTail(cands), alPut(acc, nth(0, alHead(cands)), true))
+	}
+}
+
+// Blocks with the memo-nil edges of the candidates applied (see the section header), or blocks itself; no re-boxing
+// site may sit in a block of the set unsafe (xa-air-pwf-gc-unsafe).
+func xaAirPwfMemoRun(blocks []any, nb int64, cands any, blkidx any, valtbl any, unsafe any) any {
+	oc := xaAirPwfMemoOcc(blocks, 0, nb, xaAirPwfMemoNames(cands, map[any]any{}), nil)
+	plan := xaAirPwfMemoPlan(
+		cands,
+		oc,
+		blocks,
+		blkidx,
+		nth(0, xaAirOptBlksPri(blocks, blkidx)),
+		map[any]any{},
+		unsafe,
+		map[any]any{},
+	)
+	if (alLen(plan) == 0) {
+		return blocks
+	} else {
+		return xaAirPwfMemoApply(blocks, 0, nb, plan, valtbl, 0, nil)
+	}
+}
+
+// True when an operand is a variable of the taint set tm (a raw value that may hold moving-GC pointer bits).
+func xaAirPwfGcTaintedOpndP(op any, tm any) any {
+	return (alEq(xaAirVOpTag(op), alSym("var")) && alHas(tm, xaAirVOpArg1(op)))
+}
+
+// True when some operand of ops is tainted (xa-air-pwf-gc-tainted-opnd-p).
+func xaAirPwfGcAnyTaintedP(ops any, tm any) any {
+	if (ops == nil) {
+		return nil
+	} else if alTruthy(xaAirPwfGcTaintedOpndP(alHead(ops), tm)) {
+		return true
+	} else {
+		return xaAirPwfGcAnyTaintedP(alTail(ops), tm)
+	}
+}
+
+// True when a value of type ty is raw bits that a moving GC does not update: anything but `val` (rooted), `b1` and
+// `ptr` (which never crosses a block, rule P1).
+func xaAirPwfGcRawTyP(ty any) any {
+	s := alStr(ty)
+	return (!(alEqual(s, "val") || alEqual(s, "b1") || alEqual(s, "ptr")))
+}
+
+// True when an operand is an immediate within the low 3 tag bits (0..7).
+func xaAirPwfGcLowImmP(op any) any {
+	return (alEq(xaAirVOpTag(op), alSym("imm-i")) &&
+		numberp(xaAirVOpArg1(op)) &&
+		(xaAirVOpArg1(op) >= 0) &&
+		(xaAirVOpArg1(op) <= 7))
+}
+
+// True when instruction ins (opcode opstr) yields pointer bits: `l.val.bits` of a `val` not proven a non-pointer (by
+// its facts in valtbl or a definition in the set np), `l.ptr.to.i64`, the heap pointer or limit, or any other non-load
+// instruction with a tainted operand (set tm), except `(l.and w m)` with 0 <= m <= 7: an object moves to another
+// 8-aligned address, so its tag bits stay.
+func xaAirPwfGcTaintsP(ins any, opstr any, tm any, np any, valtbl any) any {
+	args := xaAirInstArgs(ins)
+	if alEqual(opstr, "l.val.bits") {
+		a := func() any { if pairp(args) { return alHead(args) }; return nil }()
+		return (alEq(xaAirVOpTag(a), alSym("var")) &&
+			(!(alHas(np, xaAirVOpArg1(a)))) &&
+			(!(alTruthy(xaAirOptLicmNonptrFactsP(xaAirOptLicmFactsOf(xaAirVOpArg1(a), valtbl))))))
+	} else if (alEqual(opstr, "l.ptr.to.i64") || alEqual(opstr, "l.hp.get") || alEqual(opstr, "l.hl.get")) {
+		return true
+	} else if (alTruthy(stringEqAt(opstr, 0, "l.load")) || alEqual(opstr, "l.tc.load")) {
+		return nil
+	} else if (alEqual(opstr, "l.and") &&
+		pairp(args) &&
+		pairp(alTail(args)) &&
+		(alTruthy(xaAirPwfGcLowImmP(alHead(args))) || alTruthy(xaAirPwfGcLowImmP(nth(1, args))))) {
+		return nil
+	} else {
+		return xaAirPwfGcAnyTaintedP(args, tm)
+	}
+}
+
+// tm with every raw-typed destination of ds added.
+func xaAirPwfGcTaintDsts(ds any, tm any) any {
+	if (ds == nil) {
+		return tm
+	} else if alTruthy(xaAirPwfGcRawTyP(xaAirVDstType(alHead(ds)))) {
+		return xaAirPwfGcTaintDsts(alTail(ds), alPut(tm, xaAirVDstName(alHead(ds)), true))
+	} else {
+		return xaAirPwfGcTaintDsts(alTail(ds), tm)
+	}
+}
+
+// Taint of the instructions insts[i..n) (see xa-air-pwf-gc-taints-p), added to tm.
+func xaAirPwfGcTaintInsts(insts []any, i int64, n int64, tm any, np any, valtbl any) any {
+	if (i >= n) {
+		return tm
+	} else {
+		ins := alVecRef(insts, i)
+		ds := xaAirInstDsts(ins)
+		return xaAirPwfGcTaintInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			func() any {
+				if (pairp(ds) &&
+					alTruthy(xaAirPwfGcTaintsP(ins, xaAirOptLicmOpstr(xaAirInstOp(ins)), tm, np, valtbl))) {
+					return xaAirPwfGcTaintDsts(ds, tm)
+				} else {
+					return tm
+				}
+			}(),
+			np,
+			valtbl,
+		)
+	}
+}
+
+// tm with each raw-typed parameter of ps added whose edge argument (args, in order) is tainted.
+func xaAirPwfGcTaintParams(ps any, args any, tm any) any {
+	if ((ps == nil) || (args == nil)) {
+		return tm
+	} else if (alTruthy(xaAirPwfGcRawTyP(xaAirVParamType(alHead(ps)))) &&
+		alTruthy(xaAirPwfGcTaintedOpndP(alHead(args), tm))) {
+		return xaAirPwfGcTaintParams(alTail(ps), alTail(args), alPut(tm, xaAirVParamName(alHead(ps)), true))
+	} else {
+		return xaAirPwfGcTaintParams(alTail(ps), alTail(args), tm)
+	}
+}
+
+// Taint of the block parameters fed by the edges among terminator operands ops (`blk-ref` and `sw-arm` targets).
+func xaAirPwfGcTaintEdges(ops any, tm any, blocks []any, blkidx any) any {
+	if (ops == nil) {
+		return tm
+	} else {
+		op := alHead(ops)
+		if alEq(xaAirVOpTag(op), alSym("blk-ref")) {
+			bi := alGet(blkidx, nth(1, op))
+			return xaAirPwfGcTaintEdges(
+				alTail(ops),
+				func() any { if (bi == nil) { return tm }; return xaAirPwfGcTaintParams(xaAirBlkParams(alVecRef(blocks, bi)), nth(2, op), tm) }(),
+				blocks,
+				blkidx,
+			)
+		} else if alEq(xaAirVOpTag(op), alSym("sw-arm")) {
+			return xaAirPwfGcTaintEdges(alCons(nth(2, op), alTail(ops)), tm, blocks, blkidx)
+		} else {
+			return xaAirPwfGcTaintEdges(alTail(ops), tm, blocks, blkidx)
+		}
+	}
+}
+
+// Set of the `val`s that non-pointer instructions (xa-air-opt-licm-nonptr-def-p) define in insts[i..n), added to acc.
+func xaAirPwfGcNpInsts(insts []any, i int64, n int64, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		ins := alVecRef(insts, i)
+		ds := xaAirOptLicmSinkDst(ins)
+		return xaAirPwfGcNpInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			func() any {
+				if ((!(ds == nil)) &&
+					alTruthy(xaAirOptLicmNonptrDefP(xaAirOptLicmOpstr(xaAirInstOp(ins)), xaAirInstArgs(ins)))) {
+					return alPut(acc, xaAirVDstName(ds), true)
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// xa-air-pwf-gc-np-insts over blocks[b..nb).
+func xaAirPwfGcNpBlks(blocks []any, b int64, nb int64, acc any) any {
+	if (b >= nb) {
+		return acc
+	} else {
+		insts := xaAirBlkInsts(alVecRef(blocks, b))
+		return xaAirPwfGcNpBlks(blocks, alWrap((b + 1)), nb, xaAirPwfGcNpInsts(insts, 0, alLen(insts), acc))
+	}
+}
+
+// One taint round over blocks[b..nb): instructions in order, then the edges into block parameters.
+func xaAirPwfGcTaintBlks(blocks []any, b int64, nb int64, tm any, np any, valtbl any, blkidx any) any {
+	if (b >= nb) {
+		return tm
+	} else {
+		blk := alVecRef(blocks, b)
+		insts := xaAirBlkInsts(blk)
+		tm1 := xaAirPwfGcTaintInsts(insts, 0, alLen(insts), tm, np, valtbl)
+		term := xaAirBlkTerm(blk)
+		return xaAirPwfGcTaintBlks(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			func() any { if (term == nil) { return tm1 }; return xaAirPwfGcTaintEdges(xaAirTermArgs(term), tm1, blocks, blkidx) }(),
+			np,
+			valtbl,
+			blkidx,
+		)
+	}
+}
+
+// Taint set of a function: the raw values that may hold moving-GC pointer bits, a fixpoint of
+// xa-air-pwf-gc-taint-blks (the set only grows); np is xa-air-pwf-gc-np-blks of the whole function.
+func xaAirPwfGcTaint(blocks []any, nb int64, np any, valtbl any, blkidx any, tm any) any {
+	tm1 := xaAirPwfGcTaintBlks(blocks, 0, nb, tm, np, valtbl, blkidx)
+	if (alLen(tm1) == alLen(tm)) {
+		return tm1
+	} else {
+		return xaAirPwfGcTaint(blocks, nb, np, valtbl, blkidx, tm1)
+	}
+}
+
+// Tainted operands among ops (edge arguments included) that the set def does not hold, added to the set acc.
+func xaAirPwfGcExposedOps(ops any, tm any, def any, acc any) any {
+	if (ops == nil) {
+		return acc
+	} else {
+		op := alHead(ops)
+		if (!pairp(op)) {
+			return xaAirPwfGcExposedOps(alTail(ops), tm, def, acc)
+		} else if alEq(alHead(op), alSym("var")) {
+			return xaAirPwfGcExposedOps(
+				alTail(ops),
+				tm,
+				def,
+				func() any { if (alHas(tm, nth(1, op)) && (!(alHas(def, nth(1, op))))) { return alPut(acc, nth(1, op), true) }; return acc }(),
+			)
+		} else if alEq(alHead(op), alSym("blk-ref")) {
+			return xaAirPwfGcExposedOps(xaRevPrepend(nth(2, op), alTail(ops)), tm, def, acc)
+		} else if alEq(alHead(op), alSym("sw-arm")) {
+			return xaAirPwfGcExposedOps(alCons(nth(2, op), alTail(ops)), tm, def, acc)
+		} else {
+			return xaAirPwfGcExposedOps(alTail(ops), tm, def, acc)
+		}
+	}
+}
+
+// Set of the destination names of ds added to acc.
+func xaAirPwfGcDefDsts(ds any, acc any) any {
+	if (ds == nil) {
+		return acc
+	} else {
+		return xaAirPwfGcDefDsts(alTail(ds), alPut(acc, xaAirVDstName(alHead(ds)), true))
+	}
+}
+
+// `(ub . db)` of a block from insts[i..n) and its terminator term: ub the tainted values it reads before any
+// definition in the block (its parameters count as read), db the names its instructions define.
+func xaAirPwfGcUbdb(insts []any, i int64, n int64, term any, tm any, ub any, db any) any {
+	if (i >= n) {
+		return alCons(func() any { if (term == nil) { return ub }; return xaAirPwfGcExposedOps(xaAirTermArgs(term), tm, db, ub) }(), db)
+	} else {
+		ins := alVecRef(insts, i)
+		return xaAirPwfGcUbdb(
+			insts,
+			alWrap((i + 1)),
+			n,
+			term,
+			tm,
+			xaAirPwfGcExposedOps(xaAirInstArgs(ins), tm, db, ub),
+			xaAirPwfGcDefDsts(xaAirInstDsts(ins), db),
+		)
+	}
+}
+
+// The members of the set s that the set db does not hold, added to acc (keys ks of s).
+func xaAirPwfGcMinus(ks any, db any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else if alHas(db, alHead(ks)) {
+		return xaAirPwfGcMinus(alTail(ks), db, acc)
+	} else {
+		return xaAirPwfGcMinus(alTail(ks), db, alPut(acc, alHead(ks), true))
+	}
+}
+
+// Union of the live-in sets lin of the blocks of the successor list ss, added to acc.
+func xaAirPwfGcOut(ss any, lin any, acc any) any {
+	if (ss == nil) {
+		return acc
+	} else {
+		s := alGet(lin, alHead(ss))
+		return xaAirPwfGcOut(
+			alTail(ss),
+			lin,
+			func() any { if (s == nil) { return acc }; return xaAirPwfGcMinus(mapKeys(s), map[any]any{}, acc) }(),
+		)
+	}
+}
+
+// Tainted values live at the top of block b, after its parameters: ub(b) and the values live out of b that b does
+// not define (ubdm: block -> `(ub . db)`, lin: block -> live-in set).
+func xaAirPwfGcTop(b int64, blocks []any, blkidx any, ubdm any, lin any) any {
+	ud := alGet(ubdm, b)
+	return xaAirPwfGcMinus(
+		mapKeys(xaAirPwfGcOut(xaAirOptBlkSuccsOpt(alVecRef(blocks, b), blkidx, nil), lin, map[any]any{})),
+		alTail(ud),
+		alHead(ud),
+	)
+}
+
+// One backward liveness round over the block list ord; returns `(lin . changed)`. A block's live-in set is its top
+// set (xa-air-pwf-gc-top) without its own parameters; the sets only grow.
+func xaAirPwfGcLiveRound(ord any, blocks []any, blkidx any, ubdm any, lin any, changed any) any {
+	if (ord == nil) {
+		return alCons(lin, changed)
+	} else {
+		b := alHead(ord)
+		top := xaAirPwfGcTop(b, blocks, blkidx, ubdm, lin)
+		in := xaAirPwfGcMinus(
+			mapKeys(top),
+			xaAirPwfGcParamSet(xaAirBlkParams(alVecRef(blocks, b)), map[any]any{}),
+			map[any]any{},
+		)
+		old := alGet(lin, b)
+		if (alLen(in) > func() any { if (old == nil) { return 0 }; return alLen(old) }()) {
+			return xaAirPwfGcLiveRound(alTail(ord), blocks, blkidx, ubdm, alPut(lin, b, in), true)
+		} else {
+			return xaAirPwfGcLiveRound(alTail(ord), blocks, blkidx, ubdm, lin, changed)
+		}
+	}
+}
+
+// Set of the names of a parameter list, added to acc.
+func xaAirPwfGcParamSet(ps any, acc any) any {
+	if (ps == nil) {
+		return acc
+	} else {
+		return xaAirPwfGcParamSet(alTail(ps), alPut(acc, xaAirVParamName(alHead(ps)), true))
+	}
+}
+
+// Fixpoint of xa-air-pwf-gc-live-round.
+func xaAirPwfGcLiveFix(ord any, blocks []any, blkidx any, ubdm any, lin any) any {
+	r := xaAirPwfGcLiveRound(ord, blocks, blkidx, ubdm, lin, nil)
+	if alTruthy(alTail(r)) {
+		return xaAirPwfGcLiveFix(ord, blocks, blkidx, ubdm, alHead(r))
+	} else {
+		return alHead(r)
+	}
+}
+
+// Block -> `(ub . db)` map (xa-air-pwf-gc-ubdb) of the blocks of the list ord.
+func xaAirPwfGcUbdm(ord any, blocks []any, tm any, acc any) any {
+	if (ord == nil) {
+		return acc
+	} else {
+		blk := alVecRef(blocks, alHead(ord))
+		insts := xaAirBlkInsts(blk)
+		return xaAirPwfGcUbdm(
+			alTail(ord),
+			blocks,
+			tm,
+			alPut(acc, alHead(ord), xaAirPwfGcUbdb(insts, 0, alLen(insts), xaAirBlkTerm(blk), tm, map[any]any{}, map[any]any{})),
+		)
+	}
+}
+
+// Set of the blocks of ord whose top (xa-air-pwf-gc-top) holds a live tainted value, added to acc.
+func xaAirPwfGcUnsafeSet(ord any, blocks []any, blkidx any, ubdm any, lin any, acc any) any {
+	if (ord == nil) {
+		return acc
+	} else {
+		return xaAirPwfGcUnsafeSet(
+			alTail(ord),
+			blocks,
+			blkidx,
+			ubdm,
+			lin,
+			func() any { if (alLen(xaAirPwfGcTop(alHead(ord), blocks, blkidx, ubdm, lin)) > 0) { return alPut(acc, alHead(ord), true) }; return acc }(),
+		)
+	}
+}
+
+// Blocks where a new allocation at the top would be a safepoint crossed by raw pointer bits (taint set tm): after a
+// moving GC there, such a value would still hold the object's old address. rpo is the reachable block order.
+func xaAirPwfGcUnsafe(rpo any, blocks []any, blkidx any, tm any) any {
+	ord := reverse(rpo)
+	ubdm := xaAirPwfGcUbdm(ord, blocks, tm, map[any]any{})
+	return xaAirPwfGcUnsafeSet(
+		ord,
+		blocks,
+		blkidx,
+		ubdm,
+		xaAirPwfGcLiveFix(ord, blocks, blkidx, ubdm, map[any]any{}),
+		map[any]any{},
+	)
 }
 

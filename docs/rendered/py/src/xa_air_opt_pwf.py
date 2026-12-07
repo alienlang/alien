@@ -1,4 +1,5 @@
-# [Alien pure view (python) | 133 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 188 fns, 0 structs | 0 effectful]
+from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2094,4 +2095,792 @@ def xa_air_sbf_fn(fn):
             return fn
         else:
             return xa_air_opt_rebuild_fn(fn, xa_air_list_to_vec(xa_air_sbf_rw_blocks(blocks, 0, nb, dem, None)))
+
+# Occurrences of the names of want among the edge arguments args of block b into block tgt (from position k),
+# prepended to acc as `(name b (tgt . position))`.
+def xa_air_pwf_memo_occ_args(args, b: int, tgt, k: int, want, acc):
+    if (args is None):
+        return acc
+    elif (pairp(head(args)) and al_eq(head(head(args)), sym("var")) and (nth(1, head(args)) in want)):
+        return xa_air_pwf_memo_occ_args(tail(args), b, tgt, al_wrap((k + 1)), want, cons([nth(1, head(args)), b, cons(tgt, k)], acc))
+    else:
+        return xa_air_pwf_memo_occ_args(tail(args), b, tgt, al_wrap((k + 1)), want, acc)
+
+# Occurrences of the names of want among operands ops of block b, prepended to acc as `(name b where)`: where is
+# the instruction index, `(target . position)` for an edge argument, -1 for another terminator operand and -2 for a
+# parameter fact.
+def xa_air_pwf_memo_occ_ops(ops, b: int, where, want, acc):
+    if (ops is None):
+        return acc
+    else:
+        op = head(ops)
+        if (not pairp(op)):
+            return xa_air_pwf_memo_occ_ops(tail(ops), b, where, want, acc)
+        elif al_eq(head(op), sym("var")):
+            return xa_air_pwf_memo_occ_ops(tail(ops), b, where, want, (cons([nth(1, op), b, where], acc) if (nth(1, op) in want) else acc))
+        elif al_eq(head(op), sym("blk-ref")):
+            return xa_air_pwf_memo_occ_ops(tail(ops), b, where, want, xa_air_pwf_memo_occ_args(nth(2, op), b, nth(1, op), 0, want, acc))
+        elif al_eq(head(op), sym("sw-arm")):
+            return xa_air_pwf_memo_occ_ops(cons(nth(2, op), tail(ops)), b, where, want, acc)
+        else:
+            return xa_air_pwf_memo_occ_ops(tail(ops), b, where, want, acc)
+
+# xa-air-pwf-memo-occ-ops over the operands and `len-of` facts of insts[i..n) of block b.
+def xa_air_pwf_memo_occ_insts(insts: list[Any], i: int, n: int, b: int, want, acc):
+    if (i >= n):
+        return acc
+    else:
+        ins = al_vec_ref(insts, i)
+        return xa_air_pwf_memo_occ_insts(insts, al_wrap((i + 1)), n, b, want, xa_air_pwf_memo_occ_ops(xa_air_opt_licm_sink_fact_ops(xa_air_inst_facts(ins), xa_air_inst_args(ins)), b, i, want, acc))
+
+# Every occurrence (xa-air-pwf-memo-occ-ops) of the names of want in blocks[b..nb), as a name -> list map.
+def xa_air_pwf_memo_occ(blocks: list[Any], b: int, nb: int, want, acc):
+    if (b >= nb):
+        return xa_air_pwf_memo_group(acc, {})
+    else:
+        blk = al_vec_ref(blocks, b)
+        insts = xa_air_blk_insts(blk)
+        term = xa_air_blk_term(blk)
+        a1 = xa_air_pwf_memo_occ_ops(xa_air_opt_licm_sink_pfact_ops(xa_air_blk_params(blk), None), b, -2, want, acc)
+        a2 = xa_air_pwf_memo_occ_insts(insts, 0, al_len(insts), b, want, a1)
+        return xa_air_pwf_memo_occ(blocks, al_wrap((b + 1)), nb, want, (a2 if (term is None) else xa_air_pwf_memo_occ_ops(xa_air_term_args(term), b, -1, want, a2)))
+
+# Groups occurrence records by name.
+def xa_air_pwf_memo_group(os, acc):
+    if (os is None):
+        return acc
+    else:
+        return xa_air_pwf_memo_group(tail(os), map_put(acc, head(head(os)), cons(head(os), acc.get(head(head(os))))))
+
+# Position of the parameter named v in the parameter list ps (from k), or -1.
+def xa_air_pwf_memo_ppos(ps, v, k: int) -> int:
+    if (ps is None):
+        return -1
+    elif al_equal(xa_air_v_param_name(head(ps)), v):
+        return k
+    else:
+        return xa_air_pwf_memo_ppos(tail(ps), v, al_wrap((k + 1)))
+
+# True when instruction ins is `(l.val.bits m)`, with m its only operand.
+def xa_air_pwf_memo_bits_of_p(ins, m):
+    args = xa_air_inst_args(ins)
+    return (
+        (
+            (xa_air_opt_licm_sink_var_is_p(head(args), m) if (tail(args) is None) else None)
+            if pairp(args)
+            else None
+        )
+        if al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(ins)), "l.val.bits")
+        else None
+    )
+
+# Classifies the occurrences os of memo parameter m (position k of the block named hn): `(x w keeps)` with x the block
+# of its single nil test `(= (W i64) (l.val.bits m))` (w = its index) and keeps the occurrences outside the test and
+# the self edges (into hn at k); nil when m has a second test or a parameter-fact read.
+def xa_air_pwf_memo_classify(os, m, hn, k: int, blocks: list[Any], st):
+    if (os is None):
+        return st
+    else:
+        o = head(os)
+        where = nth(2, o)
+        if (pairp(where) and al_equal(head(where), hn) and al_num_eq(tail(where), k)):
+            return xa_air_pwf_memo_classify(tail(os), m, hn, k, blocks, st)
+        elif (numberp(where) and
+            (where >= 0) and
+            (nth(0, st) < 0) and
+            al_truthy(xa_air_pwf_memo_bits_of_p(al_vec_ref(xa_air_blk_insts(al_vec_ref(blocks, nth(1, o))), where), m))):
+            return xa_air_pwf_memo_classify(tail(os), m, hn, k, blocks, [nth(1, o), where, nth(2, st)])
+        elif (numberp(where) and al_num_eq(where, -2)):
+            return None
+        else:
+            return xa_air_pwf_memo_classify(tail(os), m, hn, k, blocks, [nth(0, st), nth(1, st), cons(o, nth(2, st))])
+
+# Raw parameter position of the pure memo parameter at position k of header block h (see the section header), or -1.
+# The memo m is pure when it has no parameter fact (nil must fit it), it is read only by one nil test (see
+# xa-air-pwf-memo-test-pos) and by the not-nil arm of that test, and every edge passing it back into h passes the raw
+# parameter unchanged too (xa-air-pwf-memo-pairs-ok-p).
+def xa_air_pwf_memo_raw_pos(h: int, k: int, blocks: list[Any], blkidx, unsafe) -> int:
+    hb = al_vec_ref(blocks, h)
+    ps = xa_air_blk_params(hb)
+    m = (
+        xa_air_v_param_name(nth(k, ps))
+        if ((k < xa_list_len(ps)) and (xa_air_v_param_facts(nth(k, ps)) is None))
+        else None
+    )
+    cl = (
+        None
+        if (m is None)
+        else xa_air_pwf_memo_classify((xa_air_pwf_memo_occ(blocks, 0, al_len(blocks), map_put({}, m, True), None)).get(m), m, xa_air_blk_name(hb), k, blocks, [-1, -1, None])
+    )
+    pr = (
+        -1
+        if ((cl is None) or (nth(0, cl) < 0) or (nth(2, cl) is None) or pairp(tail(nth(2, cl))))
+        else xa_air_pwf_memo_test_pos(nth(0, cl), nth(1, cl), head(nth(2, cl)), m, ps, blocks, blkidx, unsafe)
+    )
+    if ((pr >= 0) and
+        al_truthy(xa_air_pwf_memo_pairs_ok_p(blocks, 0, al_len(blocks), xa_air_blk_name(hb), k, pr, m, xa_air_v_param_name(nth(pr, ps))))):
+        return pr
+    else:
+        return -1
+
+# True when every edge into the block named hn that passes the memo m at position k also passes the raw parameter
+# rn at position pr, checked over the terminators of blocks[b..nb): the memo then always boxes the current raw value,
+# or is nil.
+def xa_air_pwf_memo_pairs_ok_p(blocks: list[Any], b: int, nb: int, hn, k: int, pr: int, m, rn):
+    if (b >= nb):
+        return True
+    elif al_truthy((
+        lambda term:
+            (
+                al_bool((not (term is None))) and
+                al_bool((not al_truthy(xa_air_pwf_memo_pairs_ops_p(xa_air_term_args(term), hn, k, pr, m, rn))))
+            )
+    )(xa_air_blk_term(al_vec_ref(blocks, b)))):
+        return None
+    else:
+        return xa_air_pwf_memo_pairs_ok_p(blocks, al_wrap((b + 1)), nb, hn, k, pr, m, rn)
+
+# xa-air-pwf-memo-pairs-ok-p over the terminator operands ops (`blk-ref` targets, alone or in a `sw-arm`).
+def xa_air_pwf_memo_pairs_ops_p(ops, hn, k: int, pr: int, m, rn):
+    if (ops is None):
+        return True
+    else:
+        op = head(ops)
+        br = (op if al_eq(xa_air_v_op_tag(op), sym("blk-ref")) else (nth(2, op) if (al_eq(xa_air_v_op_tag(op), sym("sw-arm")) and
+            al_eq(xa_air_v_op_tag(nth(2, op)), sym("blk-ref"))) else None))
+        args = (nth(2, br) if ((not (br is None)) and al_equal(nth(1, br), hn)) else None)
+        return (
+            xa_air_pwf_memo_pairs_ops_p(tail(ops), hn, k, pr, m, rn)
+            if al_truthy((
+                True
+                if (args is None)
+                else (
+                    True
+                    if (not al_truthy(xa_air_opt_licm_sink_var_is_p(nth(k, args), m)))
+                    else xa_air_opt_licm_sink_var_is_p(nth(pr, args), rn)
+                )
+            ))
+            else None
+        )
+
+# Raw parameter position for the nil test at index w of block x and the single other read kp of the memo m: the test
+# is `(= (W i64) (l.val.bits m))`, `(= (C b1) (l.eq W (i 7)))` and the terminator `br C T F` of x (W and C read
+# nowhere else), x lies off every cycle (it runs at most once per call), and the arms qualify
+# (xa-air-pwf-memo-arms); else -1.
+def xa_air_pwf_memo_test_pos(x: int, w: int, kp, m, ps, blocks: list[Any], blkidx, unsafe) -> int:
+    xb = al_vec_ref(blocks, x)
+    insts = xa_air_blk_insts(xb)
+    wn = xa_air_v_dst_name(xa_air_opt_licm_sink_dst(al_vec_ref(insts, w)))
+    term = xa_air_blk_term(xb)
+    targs = (None if (term is None) else xa_air_term_args(term))
+    cn = (
+        nth(1, head(targs))
+        if ((not (wn is None)) and
+            al_num_eq(xa_list_len(targs), 3) and
+            al_eq(xa_air_v_op_tag(head(targs)), sym("var")))
+        else None
+    )
+    ow = (
+        None
+        if (cn is None)
+        else xa_air_pwf_memo_occ(blocks, 0, al_len(blocks), map_put(map_put({}, wn, True), cn, True), None)
+    )
+    if ((cn is None) or (not al_equal(str(xa_air_term_op(term)), "br"))):
+        return -1
+    elif (not al_truthy(xa_air_pwf_memo_eq7_p(ow.get(wn), wn, cn, insts, x))):
+        return -1
+    elif (not (al_num_eq(xa_list_len(ow.get(cn)), 1) and al_equal(nth(2, head(ow.get(cn))), -1))):
+        return -1
+    elif al_truthy(xa_air_opt_licm_sink_cyc_p(xa_air_opt_blk_succs_opt(xb, blkidx, None), x, -1, {}, blocks, blkidx)):
+        return -1
+    else:
+        return xa_air_pwf_memo_arms(nth(1, targs), nth(2, targs), kp, m, ps, x, blocks, blkidx, unsafe)
+
+# True when the only read of wn (occurrences os) is `(= (C b1) (l.eq wn (i 7)))` in block x, C named cn.
+def xa_air_pwf_memo_eq7_p(os, wn, cn, insts: list[Any], x: int):
+    o = (head(os) if al_num_eq(xa_list_len(os), 1) else None)
+    i = (nth(2, o) if ((not (o is None)) and al_num_eq(nth(1, o), x) and numberp(nth(2, o))) else -1)
+    ins = (al_vec_ref(insts, i) if (i >= 0) else None)
+    ds = (None if (ins is None) else xa_air_opt_licm_sink_dst(ins))
+    args = (None if (ds is None) else xa_air_inst_args(ins))
+    return (
+        (
+            (
+                (
+                    (
+                        xa_air_opt_licm_sink_imm_is_p(nth(1, args), 7)
+                        if al_truthy(xa_air_opt_licm_sink_var_is_p(head(args), wn))
+                        else None
+                    )
+                    if al_num_eq(xa_list_len(args), 2)
+                    else None
+                )
+                if al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(ins)), "l.eq")
+                else None
+            )
+            if al_equal(xa_air_v_dst_name(ds), cn)
+            else None
+        )
+        if (not (ds is None))
+        else None
+    )
+
+# Raw parameter position for the arms of the nil test in block x: the nil arm tr (a `blk-ref` without arguments)
+# holds exactly the box triple of a raw `f64` parameter of the header (ps; its position is the result), runs its
+# allocation where no raw pointer bits are live (it is not in the set unsafe) and joins the not-nil arm fr like m's
+# other read kp does (xa-air-pwf-memo-join-p); else -1.
+def xa_air_pwf_memo_arms(tr, fr, kp, m, ps, x: int, blocks: list[Any], blkidx, unsafe) -> int:
+    t0 = (
+        blkidx.get(nth(1, tr))
+        if (al_eq(xa_air_v_op_tag(tr), sym("blk-ref")) and (nth(2, tr) is None))
+        else None
+    )
+    ti = (None if ((t0 is None) or (t0 in unsafe)) else t0)
+    fi = (blkidx.get(nth(1, fr)) if al_eq(xa_air_v_op_tag(fr), sym("blk-ref")) else None)
+    tb = (None if (ti is None) else al_vec_ref(blocks, ti))
+    tis = (None if (tb is None) else xa_air_blk_insts(tb))
+    bx = (
+        xa_air_opt_licm_sink_box_at(tis, 0, 3)
+        if ((not (tis is None)) and al_num_eq(al_len(tis), 3))
+        else None
+    )
+    xv = (None if (bx is None) else nth(3, xa_air_inst_args(tis[1])))
+    pr = (xa_air_pwf_memo_ppos(ps, nth(1, xv), 0) if al_eq(xa_air_v_op_tag(xv), sym("var")) else -1)
+    if ((pr >= 0) and
+        (not (fi is None)) and
+        al_equal(str(xa_air_v_param_type(nth(pr, ps))), "f64") and
+        al_truthy(xa_air_pwf_memo_join_p(xa_air_blk_term(tb), head(bx), fr, fi, kp, m, x, blocks))):
+        return pr
+    else:
+        return -1
+
+# True when the nil arm's terminator tterm joins the not-nil arm fr (block fi) as m's other read kp does: either kp
+# is m passed at position q of x's edge into fr and tterm jumps to fr with the same arguments but the box r at q, or
+# kp is `ret m`, the whole of fr (entered from x without arguments), and tterm returns r.
+def xa_air_pwf_memo_join_p(tterm, r, fr, fi: int, kp, m, x: int, blocks: list[Any]):
+    where = nth(2, kp)
+    top = ("" if (tterm is None) else str(xa_air_term_op(tterm)))
+    targs = (None if (tterm is None) else xa_air_term_args(tterm))
+    fb = al_vec_ref(blocks, fi)
+    fterm = xa_air_blk_term(fb)
+    fargs = (None if (fterm is None) else xa_air_term_args(fterm))
+    if (pairp(where) and
+        al_num_eq(nth(1, kp), x) and
+        al_equal(head(where), nth(1, fr)) and
+        al_equal(top, "jump") and
+        al_num_eq(xa_list_len(targs), 1) and
+        al_eq(xa_air_v_op_tag(head(targs)), sym("blk-ref")) and
+        al_equal(nth(1, head(targs)), nth(1, fr))):
+        return xa_air_pwf_memo_same_args(nth(2, fr), nth(2, head(targs)), tail(where), 0, m, r)
+    elif (al_equal(where, -1) and
+        al_num_eq(nth(1, kp), fi) and
+        (nth(2, fr) is None) and
+        al_equal(top, "ret") and
+        al_num_eq(xa_list_len(targs), 1) and
+        al_truthy(xa_air_opt_licm_sink_var_is_p(head(targs), r))):
+        return (
+            (
+                (xa_air_opt_licm_sink_var_is_p(head(fargs), m) if al_num_eq(xa_list_len(fargs), 1) else None)
+                if al_equal(str(xa_air_term_op(fterm)), "ret")
+                else None
+            )
+            if al_num_eq(al_len(xa_air_blk_insts(fb)), 0)
+            else None
+        )
+    else:
+        return None
+
+# True when the edge argument lists xs (of the test block) and ys (of the nil arm) agree everywhere but at position
+# q (counting from k), where xs passes m and ys passes r.
+def xa_air_pwf_memo_same_args(xs, ys, q: int, k: int, m, r):
+    if ((xs is None) and (ys is None)):
+        return True
+    elif ((xs is None) or (ys is None)):
+        return None
+    elif al_num_eq(k, q):
+        return (
+            (
+                xa_air_pwf_memo_same_args(tail(xs), tail(ys), q, al_wrap((k + 1)), m, r)
+                if al_truthy(xa_air_opt_licm_sink_var_is_p(head(ys), r))
+                else None
+            )
+            if al_truthy(xa_air_opt_licm_sink_var_is_p(head(xs), m))
+            else None
+        )
+    else:
+        return (
+            xa_air_pwf_memo_same_args(tail(xs), tail(ys), q, al_wrap((k + 1)), m, r)
+            if al_equal(head(xs), head(ys))
+            else None
+        )
+
+# True when every occurrence among os that lies in block b or s is an edge argument into block hn at position k.
+def xa_air_pwf_memo_only_p(os, b: int, s: int, hn, k: int):
+    if (os is None):
+        return True
+    elif ((not al_num_eq(nth(1, head(os)), b)) and (not al_num_eq(nth(1, head(os)), s))):
+        return xa_air_pwf_memo_only_p(tail(os), b, s, hn, k)
+    elif al_truthy((
+        lambda w:
+            (pairp(w) and (al_equal(head(w), hn) and al_bool(al_num_eq(tail(w), k))))
+    )(nth(2, head(os)))):
+        return xa_air_pwf_memo_only_p(tail(os), b, s, hn, k)
+    else:
+        return None
+
+# Set of the blocks of the occurrence records os.
+def xa_air_pwf_memo_blks(os, acc):
+    if (os is None):
+        return acc
+    else:
+        return xa_air_pwf_memo_blks(tail(os), map_put(acc, nth(1, head(os)), True))
+
+# True when a walk over successors from the blocks wl reaches a block of the set us without entering block b: the box
+# defined in b (read in us) is then still live where the walk starts (the header), so a nil memo there could give
+# one value two boxes. A path through b meets a fresh definition of the box instead.
+def xa_air_pwf_memo_live_p(wl, b: int, us, seen, blocks: list[Any], blkidx):
+    if (wl is None):
+        return None
+    elif (al_num_eq(head(wl), b) or (head(wl) in seen)):
+        return xa_air_pwf_memo_live_p(tail(wl), b, us, seen, blocks, blkidx)
+    elif (head(wl) in us):
+        return True
+    else:
+        return xa_air_pwf_memo_live_p(xa_rev_prepend(xa_air_opt_blk_succs_opt(al_vec_ref(blocks, head(wl)), blkidx, None), tail(wl)), b, us, map_put(seen, head(wl), True), blocks, blkidx)
+
+# True when block b is the only predecessor in the list ps.
+def xa_air_pwf_memo_sole_pred_p(ps, b: int):
+    if (ps is None):
+        return True
+    elif al_num_eq(head(ps), b):
+        return xa_air_pwf_memo_sole_pred_p(tail(ps), b)
+    else:
+        return None
+
+# Memo-nil edges of box candidate c among its occurrences os (all occurrences: oc): `(s hn k r xr pr)` for each edge
+# argument r of block s at position k into block hn whose parameter there is a pure memo pairing the raw position pr
+# (cache mc: "h:k" -> pr), when s is r's block or its single successor, r has no other read in either, and r is dead
+# at hn (xa-air-pwf-memo-live-p). Prepended to acc; returns `(acc . mc)`.
+def xa_air_pwf_memo_cand(c, os, oc, blocks: list[Any], blkidx, preds, mc, unsafe, acc):
+    if (os is None):
+        return cons(acc, mc)
+    else:
+        where = nth(2, head(os))
+        s = nth(1, head(os))
+        h = (blkidx.get(head(where)) if pairp(where) else None)
+        key = ("" if (h is None) else (number_to_string(h) + (":" + number_to_string(tail(where)))))
+        pr = (-1 if (h is None) else (mc.get(key) if (key in mc) else xa_air_pwf_memo_raw_pos(h, tail(where), blocks, blkidx, unsafe)))
+        xop = nth(
+            3,
+            xa_air_inst_args(al_vec_ref(xa_air_blk_insts(al_vec_ref(blocks, nth(2, c))), al_wrap((nth(3, c) + 1))))
+        )
+        xr = (nth(1, xop) if al_eq(xa_air_v_op_tag(xop), sym("var")) else None)
+        ok = (
+            (
+                (
+                    (
+                        al_bool((not al_truthy(xa_air_pwf_memo_live_p([h], nth(2, c), xa_air_pwf_memo_blks(oc.get(nth(0, c)), {}), {}, blocks, blkidx))))
+                        if al_truthy(xa_air_pwf_memo_only_p(oc.get(nth(0, c)), nth(2, c), s, head(where), tail(where)))
+                        else None
+                    )
+                    if al_truthy((
+                        True
+                        if al_num_eq(s, nth(2, c))
+                        else (xa_air_pwf_memo_sole_pred_p(preds.get(s), nth(2, c)) if pairp(preds.get(s)) else None)
+                    ))
+                    else None
+                )
+                if (not (xr is None))
+                else None
+            )
+            if (pr >= 0)
+            else None
+        )
+        return xa_air_pwf_memo_cand(c, tail(os), oc, blocks, blkidx, preds, (mc if (h is None) else map_put(mc, key, pr)), unsafe, (cons([s, head(where), tail(where), nth(0, c), xr, pr], acc) if al_truthy(ok) else acc))
+
+# Memo-nil plan over the candidates: block -> list of its edges `(s hn k r xr pr)` (xa-air-pwf-memo-cand).
+def xa_air_pwf_memo_plan(cands, oc, blocks: list[Any], blkidx, preds, mc, unsafe, acc):
+    if (cands is None):
+        return acc
+    else:
+        r = xa_air_pwf_memo_cand(head(cands), oc.get(nth(0, head(cands))), oc, blocks, blkidx, preds, mc, unsafe, None)
+        return xa_air_pwf_memo_plan(tail(cands), oc, blocks, blkidx, preds, tail(r), unsafe, xa_air_pwf_memo_add(head(r), acc))
+
+# Adds the edges es to the plan acc, keyed by their block.
+def xa_air_pwf_memo_add(es, acc):
+    if (es is None):
+        return acc
+    else:
+        return xa_air_pwf_memo_add(tail(es), map_put(acc, head(head(es)), cons(head(es), acc.get(head(head(es))))))
+
+# args with position k replaced by v (from position i).
+def xa_air_pwf_memo_set_nth(args, k: int, v, i: int, acc):
+    if (args is None):
+        return reverse(acc)
+    elif al_num_eq(i, k):
+        return xa_air_pwf_memo_set_nth(tail(args), k, v, al_wrap((i + 1)), cons(v, acc))
+    else:
+        return xa_air_pwf_memo_set_nth(tail(args), k, v, al_wrap((i + 1)), cons(head(args), acc))
+
+# Edge arguments args into block hn with each memo-nil edge of es that matches (its box at k, its raw value at pr)
+# passing the nil constant nv at k.
+def xa_air_pwf_memo_rw_args(hn, args, es, nv):
+    if (es is None):
+        return args
+    elif al_truthy((
+        lambda e:
+            (
+                (
+                    xa_air_opt_licm_sink_var_is_p(nth(nth(5, e), args), nth(4, e))
+                    if al_truthy(xa_air_opt_licm_sink_var_is_p(nth(nth(2, e), args), nth(3, e)))
+                    else None
+                )
+                if al_equal(nth(1, e), hn)
+                else None
+            )
+    )(head(es))):
+        return xa_air_pwf_memo_rw_args(hn, xa_air_pwf_memo_set_nth(args, nth(2, head(es)), [sym("var"), nv], 0, None), tail(es), nv)
+    else:
+        return xa_air_pwf_memo_rw_args(hn, args, tail(es), nv)
+
+# Terminator operand op with the memo-nil edges es applied: a `blk-ref` (alone or as a `sw-arm` target) gets its
+# arguments rewritten (xa-air-pwf-memo-rw-args); any other operand is returned as is.
+def xa_air_pwf_memo_rw_op(op, es, nv):
+    if al_eq(xa_air_v_op_tag(op), sym("blk-ref")):
+        return [sym("blk-ref"), nth(1, op), xa_air_pwf_memo_rw_args(nth(1, op), nth(2, op), es, nv)]
+    elif (al_eq(xa_air_v_op_tag(op), sym("sw-arm")) and
+        al_eq(xa_air_v_op_tag(nth(2, op)), sym("blk-ref"))):
+        br = nth(2, op)
+        return [
+            sym("sw-arm"),
+            nth(1, op),
+            [sym("blk-ref"), nth(1, br), xa_air_pwf_memo_rw_args(nth(1, br), nth(2, br), es, nv)]
+        ]
+    else:
+        return op
+
+# Terminator operands ops with the memo-nil edges es applied (xa-air-pwf-memo-rw-op).
+def xa_air_pwf_memo_rw_ops(ops, es, nv, acc):
+    if (ops is None):
+        return reverse(acc)
+    else:
+        return xa_air_pwf_memo_rw_ops(tail(ops), es, nv, cons(xa_air_pwf_memo_rw_op(head(ops), es, nv), acc))
+
+# Applies the memo-nil plan to blocks[b..nb): each planned block ends with a fresh `(h.const nil)` that its edges pass
+# (names from id, kept clear of valtbl). Returns the new block vector.
+def xa_air_pwf_memo_apply(blocks: list[Any], b: int, nb: int, plan, valtbl, id: int, acc):
+    if (b >= nb):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        blk = al_vec_ref(blocks, b)
+        es = plan.get(b)
+        if (es is None):
+            return xa_air_pwf_memo_apply(blocks, al_wrap((b + 1)), nb, plan, valtbl, id, cons(blk, acc))
+        else:
+            fr = xa_air_opt_fresh_var("kn_", id, valtbl)
+            insts = xa_air_blk_insts(blk)
+            term = xa_air_blk_term(blk)
+            nc = xa_air_mk_inst([[head(fr), "val"]], "h.const", [[sym("imm-nil")]], [["tag", 7]], None, None)
+            ninsts = xa_air_list_to_vec(xa_append_fast(xa_air_opt_licm_vec_to_list(insts, al_wrap((al_len(insts) - 1)), None), [nc]))
+            nterm = xa_air_mk_term(
+                xa_air_term_op(term),
+                xa_air_pwf_memo_rw_ops(xa_air_term_args(term), es, head(fr), None),
+                xa_air_term_src(term),
+                xa_air_term_attrs(term)
+            )
+            return xa_air_pwf_memo_apply(blocks, al_wrap((b + 1)), nb, plan, valtbl, tail(fr), cons(
+                xa_air_mk_blk(
+                    xa_air_blk_id(blk),
+                    xa_air_blk_name(blk),
+                    xa_air_blk_params(blk),
+                    ninsts,
+                    nterm,
+                    xa_air_blk_attrs(blk)
+                ),
+                acc
+            ))
+
+# Name set of the boxes of the candidates.
+def xa_air_pwf_memo_names(cands, acc):
+    if (cands is None):
+        return acc
+    else:
+        return xa_air_pwf_memo_names(tail(cands), map_put(acc, nth(0, head(cands)), True))
+
+# Blocks with the memo-nil edges of the candidates applied (see the section header), or blocks itself; no re-boxing
+# site may sit in a block of the set unsafe (xa-air-pwf-gc-unsafe).
+def xa_air_pwf_memo_run(blocks: list[Any], nb: int, cands, blkidx, valtbl, unsafe):
+    oc = xa_air_pwf_memo_occ(blocks, 0, nb, xa_air_pwf_memo_names(cands, {}), None)
+    plan = xa_air_pwf_memo_plan(cands, oc, blocks, blkidx, nth(0, xa_air_opt_blks_pri(blocks, blkidx)), {}, unsafe, {})
+    if al_num_eq(al_len(plan), 0):
+        return blocks
+    else:
+        return xa_air_pwf_memo_apply(blocks, 0, nb, plan, valtbl, 0, None)
+
+# True when an operand is a variable of the taint set tm (a raw value that may hold moving-GC pointer bits).
+def xa_air_pwf_gc_tainted_opnd_p(op, tm):
+    return (al_eq(xa_air_v_op_tag(op), sym("var")) and al_bool((xa_air_v_op_arg1(op) in tm)))
+
+# True when some operand of ops is tainted (xa-air-pwf-gc-tainted-opnd-p).
+def xa_air_pwf_gc_any_tainted_p(ops, tm):
+    if (ops is None):
+        return None
+    elif al_truthy(xa_air_pwf_gc_tainted_opnd_p(head(ops), tm)):
+        return True
+    else:
+        return xa_air_pwf_gc_any_tainted_p(tail(ops), tm)
+
+# True when a value of type ty is raw bits that a moving GC does not update: anything but `val` (rooted), `b1` and
+# `ptr` (which never crosses a block, rule P1).
+def xa_air_pwf_gc_raw_ty_p(ty):
+    s = str(ty)
+    return al_bool((not (al_equal(s, "val") or al_equal(s, "b1") or al_equal(s, "ptr"))))
+
+# True when an operand is an immediate within the low 3 tag bits (0..7).
+def xa_air_pwf_gc_low_imm_p(op):
+    return (
+        al_eq(xa_air_v_op_tag(op), sym("imm-i")) and
+        (
+            numberp(xa_air_v_op_arg1(op)) and
+            (al_bool((xa_air_v_op_arg1(op) >= 0)) and al_bool((xa_air_v_op_arg1(op) <= 7)))
+        )
+    )
+
+# True when instruction ins (opcode opstr) yields pointer bits: `l.val.bits` of a `val` not proven a non-pointer (by
+# its facts in valtbl or a definition in the set np), `l.ptr.to.i64`, the heap pointer or limit, or any other non-load
+# instruction with a tainted operand (set tm), except `(l.and w m)` with 0 <= m <= 7: an object moves to another
+# 8-aligned address, so its tag bits stay.
+def xa_air_pwf_gc_taints_p(ins, opstr, tm, np, valtbl):
+    args = xa_air_inst_args(ins)
+    if al_equal(opstr, "l.val.bits"):
+        a = (head(args) if pairp(args) else None)
+        return (
+            al_eq(xa_air_v_op_tag(a), sym("var")) and
+            (
+                al_bool((not (xa_air_v_op_arg1(a) in np))) and
+                al_bool((not al_truthy(xa_air_opt_licm_nonptr_facts_p(xa_air_opt_licm_facts_of(xa_air_v_op_arg1(a), valtbl)))))
+            )
+        )
+    elif (al_equal(opstr, "l.ptr.to.i64") or al_equal(opstr, "l.hp.get") or al_equal(opstr, "l.hl.get")):
+        return True
+    elif (al_truthy(string_eq_at(opstr, 0, "l.load")) or al_equal(opstr, "l.tc.load")):
+        return None
+    elif (al_equal(opstr, "l.and") and
+        pairp(args) and
+        pairp(tail(args)) and
+        (al_truthy(xa_air_pwf_gc_low_imm_p(head(args))) or
+            al_truthy(xa_air_pwf_gc_low_imm_p(nth(1, args))))):
+        return None
+    else:
+        return xa_air_pwf_gc_any_tainted_p(args, tm)
+
+# tm with every raw-typed destination of ds added.
+def xa_air_pwf_gc_taint_dsts(ds, tm):
+    if (ds is None):
+        return tm
+    elif al_truthy(xa_air_pwf_gc_raw_ty_p(xa_air_v_dst_type(head(ds)))):
+        return xa_air_pwf_gc_taint_dsts(tail(ds), map_put(tm, xa_air_v_dst_name(head(ds)), True))
+    else:
+        return xa_air_pwf_gc_taint_dsts(tail(ds), tm)
+
+# Taint of the instructions insts[i..n) (see xa-air-pwf-gc-taints-p), added to tm.
+def xa_air_pwf_gc_taint_insts(insts: list[Any], i: int, n: int, tm, np, valtbl):
+    if (i >= n):
+        return tm
+    else:
+        ins = al_vec_ref(insts, i)
+        ds = xa_air_inst_dsts(ins)
+        return xa_air_pwf_gc_taint_insts(insts, al_wrap((i + 1)), n, (
+            xa_air_pwf_gc_taint_dsts(ds, tm)
+            if (pairp(ds) and
+                al_truthy(xa_air_pwf_gc_taints_p(ins, xa_air_opt_licm_opstr(xa_air_inst_op(ins)), tm, np, valtbl)))
+            else tm
+        ), np, valtbl)
+
+# tm with each raw-typed parameter of ps added whose edge argument (args, in order) is tainted.
+def xa_air_pwf_gc_taint_params(ps, args, tm):
+    if ((ps is None) or (args is None)):
+        return tm
+    elif (al_truthy(xa_air_pwf_gc_raw_ty_p(xa_air_v_param_type(head(ps)))) and
+        al_truthy(xa_air_pwf_gc_tainted_opnd_p(head(args), tm))):
+        return xa_air_pwf_gc_taint_params(tail(ps), tail(args), map_put(tm, xa_air_v_param_name(head(ps)), True))
+    else:
+        return xa_air_pwf_gc_taint_params(tail(ps), tail(args), tm)
+
+# Taint of the block parameters fed by the edges among terminator operands ops (`blk-ref` and `sw-arm` targets).
+def xa_air_pwf_gc_taint_edges(ops, tm, blocks: list[Any], blkidx):
+    if (ops is None):
+        return tm
+    else:
+        op = head(ops)
+        if al_eq(xa_air_v_op_tag(op), sym("blk-ref")):
+            bi = blkidx.get(nth(1, op))
+            return xa_air_pwf_gc_taint_edges(tail(ops), (
+                tm
+                if (bi is None)
+                else xa_air_pwf_gc_taint_params(xa_air_blk_params(al_vec_ref(blocks, bi)), nth(2, op), tm)
+            ), blocks, blkidx)
+        elif al_eq(xa_air_v_op_tag(op), sym("sw-arm")):
+            return xa_air_pwf_gc_taint_edges(cons(nth(2, op), tail(ops)), tm, blocks, blkidx)
+        else:
+            return xa_air_pwf_gc_taint_edges(tail(ops), tm, blocks, blkidx)
+
+# Set of the `val`s that non-pointer instructions (xa-air-opt-licm-nonptr-def-p) define in insts[i..n), added to acc.
+def xa_air_pwf_gc_np_insts(insts: list[Any], i: int, n: int, acc):
+    if (i >= n):
+        return acc
+    else:
+        ins = al_vec_ref(insts, i)
+        ds = xa_air_opt_licm_sink_dst(ins)
+        return xa_air_pwf_gc_np_insts(insts, al_wrap((i + 1)), n, (
+            map_put(acc, xa_air_v_dst_name(ds), True)
+            if ((not (ds is None)) and
+                al_truthy(xa_air_opt_licm_nonptr_def_p(xa_air_opt_licm_opstr(xa_air_inst_op(ins)), xa_air_inst_args(ins))))
+            else acc
+        ))
+
+# xa-air-pwf-gc-np-insts over blocks[b..nb).
+def xa_air_pwf_gc_np_blks(blocks: list[Any], b: int, nb: int, acc):
+    if (b >= nb):
+        return acc
+    else:
+        insts = xa_air_blk_insts(al_vec_ref(blocks, b))
+        return xa_air_pwf_gc_np_blks(blocks, al_wrap((b + 1)), nb, xa_air_pwf_gc_np_insts(insts, 0, al_len(insts), acc))
+
+# One taint round over blocks[b..nb): instructions in order, then the edges into block parameters.
+def xa_air_pwf_gc_taint_blks(blocks: list[Any], b: int, nb: int, tm, np, valtbl, blkidx):
+    if (b >= nb):
+        return tm
+    else:
+        blk = al_vec_ref(blocks, b)
+        insts = xa_air_blk_insts(blk)
+        tm1 = xa_air_pwf_gc_taint_insts(insts, 0, al_len(insts), tm, np, valtbl)
+        term = xa_air_blk_term(blk)
+        return xa_air_pwf_gc_taint_blks(blocks, al_wrap((b + 1)), nb, (
+            tm1
+            if (term is None)
+            else xa_air_pwf_gc_taint_edges(xa_air_term_args(term), tm1, blocks, blkidx)
+        ), np, valtbl, blkidx)
+
+# Taint set of a function: the raw values that may hold moving-GC pointer bits, a fixpoint of
+# xa-air-pwf-gc-taint-blks (the set only grows); np is xa-air-pwf-gc-np-blks of the whole function.
+def xa_air_pwf_gc_taint(blocks: list[Any], nb: int, np, valtbl, blkidx, tm):
+    tm1 = xa_air_pwf_gc_taint_blks(blocks, 0, nb, tm, np, valtbl, blkidx)
+    if al_num_eq(al_len(tm1), al_len(tm)):
+        return tm1
+    else:
+        return xa_air_pwf_gc_taint(blocks, nb, np, valtbl, blkidx, tm1)
+
+# Tainted operands among ops (edge arguments included) that the set def does not hold, added to the set acc.
+def xa_air_pwf_gc_exposed_ops(ops, tm, def_, acc):
+    if (ops is None):
+        return acc
+    else:
+        op = head(ops)
+        if (not pairp(op)):
+            return xa_air_pwf_gc_exposed_ops(tail(ops), tm, def_, acc)
+        elif al_eq(head(op), sym("var")):
+            return xa_air_pwf_gc_exposed_ops(tail(ops), tm, def_, (map_put(acc, nth(1, op), True) if ((nth(1, op) in tm) and (not (nth(1, op) in def_))) else acc))
+        elif al_eq(head(op), sym("blk-ref")):
+            return xa_air_pwf_gc_exposed_ops(xa_rev_prepend(nth(2, op), tail(ops)), tm, def_, acc)
+        elif al_eq(head(op), sym("sw-arm")):
+            return xa_air_pwf_gc_exposed_ops(cons(nth(2, op), tail(ops)), tm, def_, acc)
+        else:
+            return xa_air_pwf_gc_exposed_ops(tail(ops), tm, def_, acc)
+
+# Set of the destination names of ds added to acc.
+def xa_air_pwf_gc_def_dsts(ds, acc):
+    if (ds is None):
+        return acc
+    else:
+        return xa_air_pwf_gc_def_dsts(tail(ds), map_put(acc, xa_air_v_dst_name(head(ds)), True))
+
+# `(ub . db)` of a block from insts[i..n) and its terminator term: ub the tainted values it reads before any
+# definition in the block (its parameters count as read), db the names its instructions define.
+def xa_air_pwf_gc_ubdb(insts: list[Any], i: int, n: int, term, tm, ub, db):
+    if (i >= n):
+        return cons((ub if (term is None) else xa_air_pwf_gc_exposed_ops(xa_air_term_args(term), tm, db, ub)), db)
+    else:
+        ins = al_vec_ref(insts, i)
+        return xa_air_pwf_gc_ubdb(insts, al_wrap((i + 1)), n, term, tm, xa_air_pwf_gc_exposed_ops(xa_air_inst_args(ins), tm, db, ub), xa_air_pwf_gc_def_dsts(xa_air_inst_dsts(ins), db))
+
+# The members of the set s that the set db does not hold, added to acc (keys ks of s).
+def xa_air_pwf_gc_minus(ks, db, acc):
+    if (ks is None):
+        return acc
+    elif (head(ks) in db):
+        return xa_air_pwf_gc_minus(tail(ks), db, acc)
+    else:
+        return xa_air_pwf_gc_minus(tail(ks), db, map_put(acc, head(ks), True))
+
+# Union of the live-in sets lin of the blocks of the successor list ss, added to acc.
+def xa_air_pwf_gc_out(ss, lin, acc):
+    if (ss is None):
+        return acc
+    else:
+        s = lin.get(head(ss))
+        return xa_air_pwf_gc_out(tail(ss), lin, (acc if (s is None) else xa_air_pwf_gc_minus(map_keys(s), {}, acc)))
+
+# Tainted values live at the top of block b, after its parameters: ub(b) and the values live out of b that b does
+# not define (ubdm: block -> `(ub . db)`, lin: block -> live-in set).
+def xa_air_pwf_gc_top(b: int, blocks: list[Any], blkidx, ubdm, lin):
+    ud = ubdm.get(b)
+    return xa_air_pwf_gc_minus(map_keys(xa_air_pwf_gc_out(xa_air_opt_blk_succs_opt(al_vec_ref(blocks, b), blkidx, None), lin, {})), tail(ud), head(ud))
+
+# One backward liveness round over the block list ord; returns `(lin . changed)`. A block's live-in set is its top
+# set (xa-air-pwf-gc-top) without its own parameters; the sets only grow.
+def xa_air_pwf_gc_live_round(ord, blocks: list[Any], blkidx, ubdm, lin, changed):
+    if (ord is None):
+        return cons(lin, changed)
+    else:
+        b = head(ord)
+        top = xa_air_pwf_gc_top(b, blocks, blkidx, ubdm, lin)
+        in_ = xa_air_pwf_gc_minus(map_keys(top), xa_air_pwf_gc_param_set(xa_air_blk_params(al_vec_ref(blocks, b)), {}), {})
+        old = lin.get(b)
+        if (al_len(in_) > (0 if (old is None) else al_len(old))):
+            return xa_air_pwf_gc_live_round(tail(ord), blocks, blkidx, ubdm, map_put(lin, b, in_), True)
+        else:
+            return xa_air_pwf_gc_live_round(tail(ord), blocks, blkidx, ubdm, lin, changed)
+
+# Set of the names of a parameter list, added to acc.
+def xa_air_pwf_gc_param_set(ps, acc):
+    if (ps is None):
+        return acc
+    else:
+        return xa_air_pwf_gc_param_set(tail(ps), map_put(acc, xa_air_v_param_name(head(ps)), True))
+
+# Fixpoint of xa-air-pwf-gc-live-round.
+def xa_air_pwf_gc_live_fix(ord, blocks: list[Any], blkidx, ubdm, lin):
+    r = xa_air_pwf_gc_live_round(ord, blocks, blkidx, ubdm, lin, None)
+    if al_truthy(tail(r)):
+        return xa_air_pwf_gc_live_fix(ord, blocks, blkidx, ubdm, head(r))
+    else:
+        return head(r)
+
+# Block -> `(ub . db)` map (xa-air-pwf-gc-ubdb) of the blocks of the list ord.
+def xa_air_pwf_gc_ubdm(ord, blocks: list[Any], tm, acc):
+    if (ord is None):
+        return acc
+    else:
+        blk = al_vec_ref(blocks, head(ord))
+        insts = xa_air_blk_insts(blk)
+        return xa_air_pwf_gc_ubdm(tail(ord), blocks, tm, map_put(acc, head(ord), xa_air_pwf_gc_ubdb(insts, 0, al_len(insts), xa_air_blk_term(blk), tm, {}, {})))
+
+# Set of the blocks of ord whose top (xa-air-pwf-gc-top) holds a live tainted value, added to acc.
+def xa_air_pwf_gc_unsafe_set(ord, blocks: list[Any], blkidx, ubdm, lin, acc):
+    if (ord is None):
+        return acc
+    else:
+        return xa_air_pwf_gc_unsafe_set(tail(ord), blocks, blkidx, ubdm, lin, (
+            map_put(acc, head(ord), True)
+            if (al_len(xa_air_pwf_gc_top(head(ord), blocks, blkidx, ubdm, lin)) > 0)
+            else acc
+        ))
+
+# Blocks where a new allocation at the top would be a safepoint crossed by raw pointer bits (taint set tm): after a
+# moving GC there, such a value would still hold the object's old address. rpo is the reachable block order.
+def xa_air_pwf_gc_unsafe(rpo, blocks: list[Any], blkidx, tm):
+    ord = reverse(rpo)
+    ubdm = xa_air_pwf_gc_ubdm(ord, blocks, tm, {})
+    return xa_air_pwf_gc_unsafe_set(ord, blocks, blkidx, ubdm, xa_air_pwf_gc_live_fix(ord, blocks, blkidx, ubdm, {}), {})
 
