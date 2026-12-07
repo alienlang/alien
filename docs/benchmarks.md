@@ -625,6 +625,10 @@ Interleaved harnesses compare two compiler builds, or Alien against other langua
 - **[`bench/sat/differential.aln`](../bench/sat/differential.aln)**:
   - *Measures*: `sat` soundness across 1,013 instances at `-O1`, `-O2`, GC64K and AArch64 against the C comparator (optionally ASan+UBSan), the legacy API and a baseline revision, plus hostile DIMACS/DRAT fuzzing.
   - *Usage*: `bench/sat/differential.aln [--count N] [--sanitize] [--baseline-rev REV] [--fuzz N]`
+- **[`bench/slp_multistore_bench.aln`](../bench/slp_multistore_bench.aln)**:
+  - *Measures*: SLP loops that store two to four vectors per iteration (in-place complex multiply, a three-vector rotation, four outputs from one source, a 4x-unrolled two-vector update) and a one-store stencil whose invariant coefficient is the first operand (the commuted hoisted broadcast), over 4096-element `f64-vec`s.
+  - Prints kernel time only (the copies that restore unique vectors between repetitions are not timed) and the checksum bits, so two compiler builds can be compared directly.
+  - *Usage*: compile it with `build/alien -O2`, then run `--call main -- <cmul|rot3|four|unr2|bcast> [reps]`
 - **[`bench/strbuf_hoist_bench_run.aln`](../bench/strbuf_hoist_bench_run.aln)**:
   - *Measures*: `strbuf-push-byte!` and `strbuf-push-u56!` masking loops into fresh builders and a bulk append, each over 64 MiB of output from 64 KiB or 1 MiB payloads, ending in the consumed-builder `strbuf-to-str` ([`bench/strbuf_hoist_bench.aln`](../bench/strbuf_hoist_bench.aln)).
   - Reports kernel time, `--gc-stats` `ALLOC_BYTES`, and (with `perf`) user-mode instructions per arm; checksums cross-checked.
