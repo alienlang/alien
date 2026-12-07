@@ -1809,6 +1809,8 @@ function xaBeA64PeepRunR6G6(cfg: unknown, safeSlotMin: unknown, fpdEnv: unknown,
     case sym("v-sub"):
     case sym("v-mul"):
     case sym("v-mla"):
+    case sym("v-smin"):
+    case sym("v-smax"):
     case sym("v-cmeq"):
     case sym("v-cmgt"):
     case sym("v-fadd"):
@@ -1820,6 +1822,7 @@ function xaBeA64PeepRunR6G6(cfg: unknown, safeSlotMin: unknown, fpdEnv: unknown,
     case sym("v-orr"):
     case sym("v-and"):
     case sym("v-eor"):
+    case sym("v-bsl"):
     case sym("v-ushr"):
     case sym("v-usra"):
     case sym("v-addv"):
@@ -2803,6 +2806,8 @@ export function xaBeA64PeepLiveUd(ins: unknown, blUse: unknown, trapLive: unknow
     case sym("v-sub"):
     case sym("v-mul"):
     case sym("v-mla"):
+    case sym("v-smin"):
+    case sym("v-smax"):
     case sym("v-cmeq"):
     case sym("v-cmgt"):
     case sym("v-fadd"):
@@ -2814,6 +2819,7 @@ export function xaBeA64PeepLiveUd(ins: unknown, blUse: unknown, trapLive: unknow
     case sym("v-orr"):
     case sym("v-and"):
     case sym("v-eor"):
+    case sym("v-bsl"):
     case sym("v-rev32"):
     case sym("v-sha256h"):
     case sym("v-sha256h2"):

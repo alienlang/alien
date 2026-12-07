@@ -938,6 +938,7 @@ function xcaSimdSrcs(ins) {
     }
     case sym("v-mla"):
     case sym("v-fmla"):
+    case sym("v-bsl"):
     {
       return [xcaV(nth(2n, ins)), xcaV(nth(3n, ins)), xcaV(nth(4n, ins))];
     }
@@ -1031,12 +1032,18 @@ function xcaSimdDst(ins) {
       return nth(1n, ins);
     }
     case sym("v-add"):
+    case sym("v-sub"):
     case sym("v-mul"):
     case sym("v-mla"):
+    case sym("v-smin"):
+    case sym("v-smax"):
     case sym("v-cmeq"):
     case sym("v-cmgt"):
     case sym("v-orr"):
+    case sym("v-and"):
+    case sym("v-bsl"):
     case sym("v-fadd"):
+    case sym("v-fsub"):
     case sym("v-fmul"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
@@ -1746,11 +1753,16 @@ function xcaSimdOpP(op) {
         case sym("cnt-8b"):
         case sym("addv-8b"):
         case sym("v-add"):
+        case sym("v-sub"):
         case sym("v-mul"):
         case sym("v-mla"):
+        case sym("v-smin"):
+        case sym("v-smax"):
         case sym("v-cmeq"):
         case sym("v-cmgt"):
         case sym("v-orr"):
+        case sym("v-and"):
+        case sym("v-bsl"):
         case sym("v-mov"):
         case sym("v-sxtl"):
         case sym("v-ushr"):

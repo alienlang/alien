@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 52 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 53 fns, 0 structs | 4 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1673,14 +1673,44 @@ pub fn xaire_simd_lane_cmpgt(ety: String, a: Val, b: Val) -> Val {
     }
 }
 
-/// Applies a binary lane op (`v.add`, `v.mul`, `v.cmpeq`, `v.cmpgt`) pairwise across two SIMD lane lists.
+/// Computes single-lane SIMD min (`min-p = t`: a < b ? a : b) or max (`min-p = nil`: a > b ? a : b), matching SSE min/max.
+pub fn xaire_simd_lane_minmax(ety: String, a: Val, b: Val, min_p: bool) -> Val {
+    if ((ety == "f64") || (ety == "f32")) {
+        let fa = xaire_simd_lane_to_f64(ety, a);
+        let fb = xaire_simd_lane_to_f64(ety, b);
+        let take_a = if (fa == fa) {
+            (if (fb == fb) { (if al_truthy(&(min_p)) { (fa < fb) } else { (fa > fb) }) } else { None })
+        } else {
+            None
+        };
+        if al_truthy(&(take_a)) {
+            a
+        } else {
+            b
+        }
+    } else if al_truthy(&(min_p)) {
+        if (a < b) {
+            a
+        } else {
+            b
+        }
+    } else {
+        if (a > b) {
+            a
+        } else {
+            b
+        }
+    }
+}
+
+/// Applies a binary lane op (`v.add`, `v.mul`, `v.min`, `v.max`, `v.cmpeq`, `v.cmpgt`) pairwise across two SIMD lane lists.
 pub fn xaire_simd_map2(op: String, ety: String, xs: XaaeAnyList, ys: XaaeAnyList, acc: XaaeAnyList) -> XaaeAnyList {
     if (xs.is_none() || ys.is_none()) {
         reverse(acc)
     } else {
         let a = head(xs);
         let b = head(ys);
-        let r = (if (op == "v.add") { xaire_simd_lane_add(ety, a, b) } else { (if (op == "v.sub") { xaire_simd_lane_sub(ety, a, b) } else { (if (op == "v.mul") { xaire_simd_lane_mul(ety, a, b) } else { (if (op == "v.cmpgt") { xaire_simd_lane_cmpgt(ety, a, b) } else { xaire_simd_lane_cmpeq(ety, a, b) }) }) }) });
+        let r = (if (op == "v.add") { xaire_simd_lane_add(ety, a, b) } else { (if (op == "v.sub") { xaire_simd_lane_sub(ety, a, b) } else { (if (op == "v.mul") { xaire_simd_lane_mul(ety, a, b) } else { (if (op == "v.min") { xaire_simd_lane_minmax(ety, a, b, true) } else { (if (op == "v.max") { xaire_simd_lane_minmax(ety, a, b, None) } else { (if (op == "v.cmpgt") { xaire_simd_lane_cmpgt(ety, a, b) } else { xaire_simd_lane_cmpeq(ety, a, b) }) }) }) }) }) });
         xaire_simd_map2(op, ety, tail(xs), tail(ys), cons(r, acc))
     }
 }
@@ -2427,7 +2457,7 @@ pub fn xaire_eval_simd(inst: XaaeAnyList, st: XaaeState) -> Val {
                     )
                 }
             }
-            "v.add" | "v.sub" | "v.mul" | "v.cmpeq" | "v.cmpgt" | "v.or" | "v.and" | "v.xor" => {
+            "v.add" | "v.sub" | "v.mul" | "v.min" | "v.max" | "v.cmpeq" | "v.cmpgt" | "v.or" | "v.and" | "v.xor" => {
                 if (xaire_list_len(args) < 2) {
                     xaire_trap("arity", concat(op, " expects 2 vectors"))
                 } else {

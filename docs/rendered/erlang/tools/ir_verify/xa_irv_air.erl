@@ -1566,6 +1566,8 @@ xav_air_op_rows() ->
         ["v.add", 2, 2, nil],
         ["v.sub", 2, 2, nil],
         ["v.mul", 2, 2, nil],
+        ["v.min", 2, 2, nil],
+        ["v.max", 2, 2, nil],
         ["v.or", 2, 2, nil],
         ["v.and", 2, 2, nil],
         ["v.xor", 2, 2, nil],
@@ -3255,6 +3257,8 @@ xav_air_v_typing_err(Dsts, Op, Args, ValTy) ->
     case ((Op =:= "v.add") orelse
         (Op =:= "v.sub") orelse
         (Op =:= "v.mul") orelse
+        (Op =:= "v.min") orelse
+        (Op =:= "v.max") orelse
         (Op =:= "v.fma") orelse
         (Op =:= "v.cmpeq") orelse
         (Op =:= "v.cmpgt") orelse
