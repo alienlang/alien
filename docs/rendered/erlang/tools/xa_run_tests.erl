@@ -2759,6 +2759,8 @@ xrt_fmt_check_bench_files() ->
         "bench/bvp_colloc/run.aln",
         "bench/tomo_radon/alien_arm.aln",
         "bench/tomo_radon/run.aln",
+        "bench/struct_frame/alien_arm.aln",
+        "bench/struct_frame/run.aln",
         "bench/sat/run.aln",
         "bench/sat/sat_alien.aln",
         "bench/sat/dlx_alien.aln",
@@ -2984,6 +2986,8 @@ xrt_fmt_check_test_files() ->
         "tests/exp_bvp_colloc_test.aln",
         "tests/exp_bvp_colloc_edge_test.aln",
         "tests/exp_tomo_radon_test.aln",
+        "tests/exp_struct_frame_test.aln",
+        "tests/exp_struct_frame_edge_test.aln",
         "tests/exp_tomo_radon_edge_test.aln",
         "tests/exp_tomo_radon_review_test.aln",
         "tests/exp_specfn_test.aln",
@@ -4447,6 +4451,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-poly2d-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["poly2d"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-struct-frame-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["struct_frame"]),
             EnvS,
             Wd,
             nil
