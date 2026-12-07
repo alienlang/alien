@@ -573,6 +573,19 @@ func xctAddsub(a any, b any, subP bool) any {
 					rs2,
 					so,
 				)
+			} else if (alTruthy(xctKnownP(b)) &&
+				(xctKo(b) == 0) &&
+				(!alTruthy(xctS(b))) &&
+				(xctRs(b) == nil) &&
+				(xctSo(b) == nil)) {
+				return a
+			} else if ((!alTruthy(subP)) &&
+				alTruthy(xctKnownP(a)) &&
+				(xctKo(a) == 0) &&
+				(!alTruthy(xctS(a))) &&
+				(xctRs(a) == nil) &&
+				(xctSo(a) == nil)) {
+				return b
 			} else if ((!alTruthy(subP)) && alTruthy(xctHz(a)) && alTruthy(xctHz(b))) {
 				return xctWithNn(xctMk(alOr(xctS(a), func() any { return xctS(b) }), ((r ^ m) & m), r, nil, nil, rs2, so))
 			} else {
@@ -607,22 +620,28 @@ func xctTz(v any, i int64) int64 {
 	}
 }
 
-// Left shift by the constant k.
+// Left shift by the constant k (0 <= a < 2^16 shifted by k < 16 stays in [0, 2^31), non-negative and fixnum).
 func xctShlK(a any, k int64) any {
 	if (k <= 0) {
 		return a
 	} else if (k >= 16) {
 		return xctMk(xctS(a), 65535, 0, nil, nil, xctRs(a), nil)
 	} else {
-		return xctMk(
+		hzNn := alAnd(xctHz(a), func() any { return ((xctRs(a) == nil) && (xctSo(a) == nil)) })
+		r := xctMk(
 			xctS(a),
 			((alWrap(alShl(xctKz(a), k)) | xctLomask(k)) & 65535),
 			(alWrap(alShl(xctKo(a), k)) & 65535),
 			nil,
-			nil,
+			hzNn,
 			xctRs(a),
 			nil,
 		)
+		if alTruthy(hzNn) {
+			return xctWithNn(r)
+		} else {
+			return r
+		}
 	}
 }
 
@@ -1780,13 +1799,25 @@ func xctOpnd(c XaiCfgMap, x any) any {
 	}
 }
 
-// Value of SSA name n refined by a "t0:n" branch fact (the true edge of (x & 7) == 0): its low 3 bits are zero.
+// Value of SSA name n refined by dominating "t0:n" (tag-0 fixnum word) and "ub:n" (0 <= n < 2^16) branch facts.
 func xctTag0Refine(c XaiCfgMap, n string, v any) any {
-	if ((!(v == nil)) && alHas(alGet(c, "facts"), alCat("t0:", n))) {
-		r := xctMk(xctS(v), (xctKz(v) | 7), (xctKo(v) & 65528), xctHz(v), xctFx(v), xctRs(v), xctSo(v))
-		return xctWithPo(func() any { if alTruthy(xctNn(v)) { return xctWithNn(r) }; return r }(), xctPo(v))
-	} else {
+	if (v == nil) {
 		return v
+	} else {
+		f := alGet(c, "facts")
+		v1 := func() any {
+			if alHas(f, alCat("t0:", n)) {
+				r := xctMk(xctS(v), (xctKz(v) | 7), (xctKo(v) & 65528), xctHz(v), xctFx(v), xctRs(v), xctSo(v))
+				return xctWithPo(func() any { if alTruthy(xctNn(v)) { return xctWithNn(r) }; return r }(), xctPo(v))
+			} else {
+				return v
+			}
+		}()
+		if (alTruthy(xctNn(v1)) && (xctRs(v1) == nil) && (xctSo(v1) == nil) && alHas(f, alCat("ub:", n))) {
+			return xctWithNn(xctMk(xctS(v1), xctKz(v1), xctKo(v1), true, true, nil, nil))
+		} else {
+			return v1
+		}
 	}
 }
 
@@ -1988,9 +2019,12 @@ func xctEvalLoad(c XaiCfgMap, op string, dsts []any, args []any) any {
 	}
 }
 
-// True when an index operand is proven non-negative (by its value or by a dominating unsigned bounds check).
+// True when an index operand (or its block-local alias) is proven non-negative by its value or a dominating bounds check.
 func xctIdxNnP(c XaiCfgMap, x any, idx any) bool {
-	return (alTruthy(xctNn(idx)) || (symbolp(x) && (!(x == nil)) && alHas(alGet(c, "facts"), alStr(x))))
+	vn := xctVn(c, x)
+	return (alTruthy(xctNn(idx)) ||
+		(symbolp(x) && (!(x == nil)) && alHas(alGet(c, "facts"), alStr(x))) ||
+		((!(vn == nil)) && alHas(alGet(c, "facts"), vn)))
 }
 
 // Transfer and sink checks for l.store / l.storex / l.store.wb and ordered variants.
@@ -2057,15 +2091,15 @@ func xctEvalShift(c XaiCfgMap, op string, dst string, args []any) any {
 	}
 }
 
-// Abstract sum a + b, non-negative when one operand is non-negative and below a constant (a "ub:" branch fact)
-// and the other is a known constant below 2^16: their sum stays below 2^63, so it cannot wrap.
+// Abstract sum a + b, non-negative when one operand (or its block-local alias) is non-negative and below a constant
+// (a "ub:" branch fact) and the other is a known constant below 2^16: their sum stays below 2^63, so it cannot wrap.
 func xctAddNn(c XaiCfgMap, xa any, a any, xb any, b any) any {
 	r := xctAddsub(a, b, nil)
 	ubP := func(x any, v any) bool {
+		vn := xctVn(c, x)
 		return (alTruthy(xctNn(v)) &&
-			symbolp(x) &&
-			(!(x == nil)) &&
-			alHas(alGet(c, "facts"), alCat("ub:", alStr(x))))
+			((symbolp(x) && (!(x == nil)) && alHas(alGet(c, "facts"), alCat("ub:", alStr(x)))) ||
+				((!(vn == nil)) && alHas(alGet(c, "facts"), alCat("ub:", vn)))))
 	}
 	if ((alTruthy(ubP(xa, a)) && alTruthy(xctKnownP(b)) && alTruthy(xctNn(b))) ||
 		(alTruthy(ubP(xb, b)) && alTruthy(xctKnownP(a)) && alTruthy(xctNn(a)))) {
@@ -2127,7 +2161,7 @@ func xctEvalCmp(c XaiCfgMap, op string, dst string, args []any) any {
 		return c
 	} else {
 		same := ((!(va == nil)) && alEqual(va, vb))
-		c1 := func() any { if (symbolp(nth(0, args)) && (!(nth(0, args) == nil))) { return alPut(c, "cdefs", alPut(alGet(c, "cdefs"), dst, []any{alSub(op, 2, alLen(op)), alStr(nth(0, args)), b})) }; return c }()
+		c1 := func() any { if (symbolp(nth(0, args)) && (!(nth(0, args) == nil))) { return alPut(c, "cdefs", alPut(alGet(c, "cdefs"), dst, []any{alSub(op, 2, alLen(op)), alStr(nth(0, args)), b, va})) }; return c }()
 		return xctDef(c1, dst, xctBoolAv(xctCmpDecide(alSub(op, 2, alLen(op)), a, b, same), a, b))
 	}
 }
@@ -2658,25 +2692,38 @@ func xctBrFacts(c XaiCfgMap, condX any) struct{ Head []any; Tail []any } {
 	d := func() any { if (symbolp(condX) && (!(condX == nil)) && alHas(alGet(c, "bdefs"), alStr(condX))) { return alGet(alGet(c, "cdefs"), alStr(condX)) }; return nil }()
 	if (d == nil) {
 		return struct{ Head []any; Tail []any }{Head: nil, Tail: nil}
-	} else if (alEqual(alHead(d), "eq") &&
-		alTruthy(xctKnownP(nth(2, d))) &&
-		(xctKo(nth(2, d)) == 0) &&
-		alHas(alGet(c, "cdefs"), alCat("t7:", nth(1, d)))) {
-		return struct{ Head []any; Tail []any }{Head: []any{alCat("t0:", alGet(alGet(c, "cdefs"), alCat("t7:", nth(1, d))))}, Tail: nil}
-	} else if (!(alTruthy(xctNn(nth(2, d))))) {
-		return struct{ Head []any; Tail []any }{Head: nil, Tail: nil}
-	} else if (alEqual(alHead(d), "ult") || alEqual(alHead(d), "ule")) {
-		return struct{ Head []any; Tail []any }{Head: []any{nth(1, d)}, Tail: nil}
-	} else if (alEqual(alHead(d), "uge") || alEqual(alHead(d), "ugt")) {
-		return struct{ Head []any; Tail []any }{Head: nil, Tail: []any{nth(1, d)}}
-	} else if (!(alTruthy(xctKnownP(nth(2, d))))) {
-		return struct{ Head []any; Tail []any }{Head: nil, Tail: nil}
-	} else if (alEqual(alHead(d), "lt") || alEqual(alHead(d), "le")) {
-		return struct{ Head []any; Tail []any }{Head: []any{alCat("ub:", nth(1, d))}, Tail: nil}
-	} else if (alEqual(alHead(d), "ge") || alEqual(alHead(d), "gt")) {
-		return struct{ Head []any; Tail []any }{Head: nil, Tail: []any{alCat("ub:", nth(1, d))}}
 	} else {
-		return struct{ Head []any; Tail []any }{Head: nil, Tail: nil}
+		nm := nth(1, d)
+		va := nth(3, d)
+		both := func(pfx string) []any {
+			if ((!(va == nil)) && (!(alEqual(va, nm)))) {
+				return []any{alCat(pfx, nm), alCat(pfx, va)}
+			} else {
+				return []any{alCat(pfx, nm)}
+			}
+		}
+		if (alEqual(alHead(d), "eq") &&
+			alTruthy(xctKnownP(nth(2, d))) &&
+			(xctKo(nth(2, d)) == 0) &&
+			alHas(alGet(c, "cdefs"), alCat("t7:", nm))) {
+			return struct{ Head []any; Tail []any }{Head: []any{alCat("t0:", alGet(alGet(c, "cdefs"), alCat("t7:", nm)))}, Tail: nil}
+		} else if (!(alTruthy(xctNn(nth(2, d))))) {
+			return struct{ Head []any; Tail []any }{Head: nil, Tail: nil}
+		} else if (alEqual(alHead(d), "ult") || alEqual(alHead(d), "ule")) {
+			return struct{ Head []any; Tail []any }{Head: both(""), Tail: nil}
+		} else if (alEqual(alHead(d), "uge") || alEqual(alHead(d), "ugt")) {
+			return struct{ Head []any; Tail []any }{Head: nil, Tail: both("")}
+		} else if (!((alTruthy(xctKnownP(nth(2, d))) || alTruthy(xctHz(nth(2, d)))) &&
+			(!(alTruthy(xctS(nth(2, d))))) &&
+			(xctRs(nth(2, d)) == nil))) {
+			return struct{ Head []any; Tail []any }{Head: nil, Tail: nil}
+		} else if (alEqual(alHead(d), "lt") || alEqual(alHead(d), "le")) {
+			return struct{ Head []any; Tail []any }{Head: both("ub:"), Tail: nil}
+		} else if (alEqual(alHead(d), "ge") || alEqual(alHead(d), "gt")) {
+			return struct{ Head []any; Tail []any }{Head: nil, Tail: both("ub:")}
+		} else {
+			return struct{ Head []any; Tail []any }{Head: nil, Tail: nil}
+		}
 	}
 }
 
@@ -2915,8 +2962,9 @@ func xctGetParsed(c XaiCfgMap, name string) (any, any) {
 // once a function has many contexts, bounding recursion: the widened values range over a finite set.
 func xctWiden(v any) any {
 	p := xctPo(v)
+	r := xctMk(xctS(v), (xctKz(v) & 7), (xctKo(v) & 7), xctHz(v), xctFx(v), xctRs(v), xctSo(v))
 	return xctWithPo(
-		xctMk(xctS(v), (xctKz(v) & 7), (xctKo(v) & 7), nil, xctFx(v), xctRs(v), xctSo(v)),
+		func() any { if alTruthy(xctNn(v)) { return xctWithNn(r) }; return r }(),
 		func() any { if (numberp(p) && (p >= 0) && (p < 8)) { return p }; return nil }(),
 	)
 }

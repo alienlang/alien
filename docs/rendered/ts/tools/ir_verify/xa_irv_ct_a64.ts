@@ -405,12 +405,20 @@ export function xcaStepAlu(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint)
   );
   const r = (al_truthy(same) ? xctConst(0n) : xcaAlu2(fam, a, b));
   const st1 = ((al_truthy(ext) && (d === 31n)) ? xcbSet(st, 31n, r) : xcaWz(st, d, r, xcbFresh(idx)));
-  if ((al_eq(op, sym("adds-r")) || al_eq(op, sym("subs-r")))) {
-    return [c, xcbSetFlags(
-      st1,
+  if (al_eq(op, sym("subs-r"))) {
+    const va0 = ((n === 31n) ? null : xcbVn(st1, n));
+    const needVn = (al_bool((!(n === 31n))) && (al_bool((!(d === n))) && al_bool((va0 === null))));
+    const va = (al_truthy(needVn) ? xcbFresh(idx) : va0);
+    const st2 = (al_truthy(needVn) ? xcbSetVn(st1, n, a, va) : st1);
+    return [c, xcbSetFlagsXk(
+      st2,
       al_or(xctS(a), () => xctS(b)),
-      (al_eq(op, sym("subs-r")) ? xcbCmpSrc(a, b, same) : xcbArithSrc(r))
+      xcbCmpSrc(a, b, same),
+      ((va === null) ? null : cons(va, xctNn(b))),
+      xcbSmallK(b)
     ), 0n, null];
+  } else if (al_eq(op, sym("adds-r"))) {
+    return [c, xcbSetFlags(st1, al_or(xctS(a), () => xctS(b)), xcbArithSrc(r)), 0n, null];
   } else {
     return [c, st1, 0n, null];
   }
@@ -433,15 +441,21 @@ export function xcaStepAddi(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint
   const r = xcbSoImm(xctAddsub(a, b, subP), a, k);
   const st1 = (al_truthy(fl) ? xcaWz(st, d, r, xcbFresh(idx)) : ((d === 31n) ? xcbSet(st, 31n, r) : xcbSetVn(st, d, r, xcbFresh(idx))));
   if (al_truthy(fl)) {
-    return [c, xcbSetFlagsX(
-      st1,
+    const rn = nth(2n, ins);
+    const va0 = xcbVn(st1, rn);
+    const needVn = (
+      al_truthy(subP)
+        ? (al_bool((!(rn === 31n))) && (al_bool((!(d === rn))) && al_bool((va0 === null))))
+        : null
+    );
+    const va = (al_truthy(needVn) ? xcbFresh(idx) : va0);
+    const st2 = (al_truthy(needVn) ? xcbSetVn(st1, rn, a, va) : st1);
+    return [c, xcbSetFlagsXk(
+      st2,
       xctS(a),
       (al_truthy(subP) ? xcbCmpSrc(a, b, null) : xcbArithSrc(r)),
-      (
-        (al_truthy(subP) && (!(xcbVn(st, nth(2n, ins)) === null)))
-          ? cons(xcbVn(st, nth(2n, ins)), true)
-          : null
-      )
+      ((al_truthy(subP) && (!(va === null))) ? cons(va, true) : null),
+      (al_truthy(subP) ? xcbSmallK(b) : null)
     ), 0n, null];
   } else {
     return [c, st1, 0n, null];
@@ -677,11 +691,14 @@ export function xcaStepCmp(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint)
   } else if (al_truthy(xavStrStartsWithP(s, "tst"))) {
     return [c, xcbSetFlags(st, fs, xcaLogicSrc((al_truthy(same) ? a : xctAnd(a, b)))), 0n, null];
   } else {
+    const needVn = (al_bool((va === null)) && al_bool((!(n === 31n))));
+    const va1 = (al_truthy(needVn) ? xcbFresh(idx) : va);
+    const st1 = (al_truthy(needVn) ? xcbSetVn(st, n, a, va1) : st);
     return [c, xcbSetFlagsXk(
-      st,
+      st1,
       fs,
       xcbCmpSrc(a, b, same),
-      ((va === null) ? null : cons(va, xctNn(b))),
+      ((va1 === null) ? null : cons(va1, xctNn(b))),
       xcbSmallK(b)
     ), 0n, null];
   }

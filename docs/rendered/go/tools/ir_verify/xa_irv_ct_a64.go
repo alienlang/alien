@@ -510,12 +510,20 @@ func xcaStepAlu(c XaiCfgMap, st any, ins any, idx int64) any {
 		(alEqual(fam, "sub") || alEqual(fam, "eor")))
 	r := func() any { if alTruthy(same) { return xctConst(0) }; return xcaAlu2(fam, a, b) }()
 	st1 := func() any { if (alTruthy(ext) && (d == 31)) { return xcbSet(st, 31, r) }; return xcaWz(st, d, r, xcbFresh(idx)) }()
-	if (alEq(op, alSym("adds-r")) || alEq(op, alSym("subs-r"))) {
-		return alValues(c, xcbSetFlags(
-			st1,
+	if alEq(op, alSym("subs-r")) {
+		va0 := func() any { if (n == 31) { return nil }; return xcbVn(st1, n) }()
+		needVn := ((!(n == 31)) && (!(d == n)) && (va0 == nil))
+		va := func() any { if alTruthy(needVn) { return xcbFresh(idx) }; return va0 }()
+		st2 := func() any { if alTruthy(needVn) { return xcbSetVn(st1, n, a, va) }; return st1 }()
+		return alValues(c, xcbSetFlagsXk(
+			st2,
 			alOr(xctS(a), func() any { return xctS(b) }),
-			func() any { if alEq(op, alSym("subs-r")) { return xcbCmpSrc(a, b, same) }; return xcbArithSrc(r) }(),
+			xcbCmpSrc(a, b, same),
+			func() any { if (va == nil) { return nil }; return alCons(va, xctNn(b)) }(),
+			xcbSmallK(b),
 		), 0, nil)
+	} else if alEq(op, alSym("adds-r")) {
+		return alValues(c, xcbSetFlags(st1, alOr(xctS(a), func() any { return xctS(b) }), xcbArithSrc(r)), 0, nil)
 	} else {
 		return alValues(c, st1, 0, nil)
 	}
@@ -546,11 +554,17 @@ func xcaStepAddi(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 		}
 	}()
 	if alTruthy(fl) {
-		return c, xcbSetFlagsX(
-			st1,
+		rn := nth(2, ins)
+		va0 := xcbVn(st1, rn)
+		needVn := alAnd(subP, func() any { return ((!(rn == 31)) && (!(d == rn)) && (va0 == nil)) })
+		va := func() any { if alTruthy(needVn) { return xcbFresh(idx) }; return va0 }()
+		st2 := func() any { if alTruthy(needVn) { return xcbSetVn(st1, rn, a, va) }; return st1 }()
+		return c, xcbSetFlagsXk(
+			st2,
 			xctS(a),
 			func() any { if alTruthy(subP) { return xcbCmpSrc(a, b, nil) }; return xcbArithSrc(r) }(),
-			func() any { if (alTruthy(subP) && (!(xcbVn(st, nth(2, ins)) == nil))) { return alCons(xcbVn(st, nth(2, ins)), true) }; return nil }(),
+			func() any { if (alTruthy(subP) && (!(va == nil))) { return alCons(va, true) }; return nil }(),
+			func() any { if alTruthy(subP) { return xcbSmallK(b) }; return nil }(),
 		), 0, nil
 	} else {
 		return c, st1, 0, nil
@@ -844,11 +858,14 @@ func xcaStepCmp(c XaiCfgMap, st any, ins any, idx int64) any {
 			xcaLogicSrc(func() any { if alTruthy(same) { return a }; return xctAnd(a, b) }()),
 		), 0, nil)
 	} else {
+		needVn := ((va == nil) && (!(n == 31)))
+		va1 := func() any { if alTruthy(needVn) { return xcbFresh(idx) }; return va }()
+		st1 := func() any { if alTruthy(needVn) { return xcbSetVn(st, n, a, va1) }; return st }()
 		return alValues(c, xcbSetFlagsXk(
-			st,
+			st1,
 			fs,
 			xcbCmpSrc(a, b, same),
-			func() any { if (va == nil) { return nil }; return alCons(va, xctNn(b)) }(),
+			func() any { if (va1 == nil) { return nil }; return alCons(va1, xctNn(b)) }(),
 			xcbSmallK(b),
 		), 0, nil)
 	}

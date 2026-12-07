@@ -93,10 +93,15 @@ def xcb_flags_k(fl):
     else:
         return None
 
-# Value of b when it is a known public scalar constant below 2^16, else nil.
+# Value of b when it is a public scalar known to lie in [0, 2^16), else nil.
 def xcb_small_k(b):
-    if (al_truthy(xct_known_p(b)) and (not al_truthy(xct_s(b))) and (xct_rs(b) is None)):
-        return xct_ko(b)
+    if ((al_truthy(xct_known_p(b)) or al_truthy(xct_hz(b))) and
+        (not al_truthy(xct_s(b))) and
+        (xct_rs(b) is None)):
+        if al_truthy(xct_known_p(b)):
+            return xct_ko(b)
+        else:
+            return 65535
     else:
         return None
 
@@ -582,17 +587,20 @@ def xcb_step_shift_cl(c: XaiCfgMap, st, ins, idx: int):
 def xcb_step_cmp(c: XaiCfgMap, st, ins, idx: int):
     op = nth(0, ins)
     ri = (al_bool(al_num_eq(op, 10)) or al_bool(al_num_eq(op, 13)))
+    cmp_p = (al_bool(al_num_eq(op, 10)) or al_bool(al_num_eq(op, 22)))
     a = xcb_reg(st, nth(1, ins))
     b = (xct_const(nth(2, ins)) if al_truthy(ri) else xcb_reg(st, nth(2, ins)))
-    va = xcb_vn(st, nth(1, ins))
+    va0 = xcb_vn(st, nth(1, ins))
     vb = (None if al_truthy(ri) else xcb_vn(st, nth(2, ins)))
     same = (
         (al_bool((not al_truthy(ri))) and al_bool(al_num_eq(nth(1, ins), nth(2, ins)))) or
-        (al_bool((not (va is None))) and al_equal(va, vb))
+        (al_bool((not (va0 is None))) and al_equal(va0, vb))
     )
     s = al_or(xct_s(a), lambda: xct_s(b))
-    if (al_num_eq(op, 10) or al_num_eq(op, 22)):
-        return (c, xcb_set_flags_xk(st, s, xcb_cmp_src(a, b, same), (None if (va is None) else cons(va, xct_nn(b))), xcb_small_k(b)), 0, None)
+    va = (xcb_fresh(idx) if (al_truthy(cmp_p) and (va0 is None)) else va0)
+    st1 = (xcb_set_vn(st, nth(1, ins), a, va) if (al_truthy(cmp_p) and (va0 is None)) else st)
+    if al_truthy(cmp_p):
+        return (c, xcb_set_flags_xk(st1, s, xcb_cmp_src(a, b, same), cons(va, xct_nn(b)), xcb_small_k(b)), 0, None)
     else:
         return (c, xcb_set_flags(st, s, xcb_logic_src((a if al_truthy(same) else xct_and(a, b)))), 0, None)
 
@@ -718,7 +726,7 @@ def xcb_step_unary(c: XaiCfgMap, st, ins, idx: int):
         imm = nth(3, ins)
         no_ovf = ((al_bool((imm >= 0)) and al_bool((imm <= 8))) if al_truthy(xct_fx(a)) else None)
         res = (xct_shl_k(a, 3) if al_num_eq(imm, 8) else xct_mul(a, xct_const(imm)))
-        return (c, xcb_set_flags(xcb_set(st, nth(1, ins), res), al_or(al_at(xcb_flags(st), 0), lambda: xct_s(a)), (["no-ovf"] if al_truthy(no_ovf) else None)), 0, None)
+        return (c, xcb_set_flags(xcb_set(st, nth(1, ins), res), al_or(al_at(xcb_flags(st), 0), lambda: xct_s(a)), (["no-ovf"] if al_truthy(no_ovf) else (["pub-o"] if (not al_truthy(xct_s(a))) else None))), 0, None)
     elif al_num_eq(op, 69):
         a = xcb_reg(st, nth(2, ins))
         return (c, xcb_set_flags(xcb_set(st, nth(1, ins), xct_mk(xct_s(a), 65408, 0, True, True, None, None)), xct_s(a), None), 0, None)
@@ -1278,12 +1286,17 @@ def xcb_step_jcc(c: XaiCfgMap, st, ins, idx: int):
         if al_truthy(local)
         else None
     )
+    cc = xcb_cc(nth(1, ins))
+    pub_o = (
+        pairp(al_at(fl, 1)) and
+        (al_equal(head(al_at(fl, 1)), "pub-o") and (al_equal(cc, "o") or al_equal(cc, "no")))
+    )
     c1 = (
         xct_viol(c, (xcb_where(c, idx) + ": jcc " + str(nth(1, ins)) + " on secret RFLAGS (secret branch)"))
-        if ((dec < 0) and al_truthy(al_at(fl, 0)) and (not al_truthy(sel)))
+        if ((dec < 0) and al_truthy(al_at(fl, 0)) and (not al_truthy(pub_o)) and (not al_truthy(sel)))
         else c
     )
-    return xcb_jcc_out(c, c1, xcb_edge_states(st, xcb_cc(nth(1, ins)), fl), ins, idx, dec, tgt, local)
+    return xcb_jcc_out(c, c1, xcb_edge_states(st, cc, fl), ins, idx, dec, tgt, local)
 
 # (fallthrough-state . taken-state) of a conditional branch on canonical cc: unsigned non-negativity facts on the
 # fallthrough edge plus signed upper bounds (`xcb-ub-refine`) on the edge where x < K or x <= K holds.
