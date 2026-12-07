@@ -1285,7 +1285,7 @@ def xal_t9c_check_ret_match(cls: Any, stags: list[str], rkind: Any, tvenv: dict[
         return cons(True, True)
     else:
         sp = xal_split_match_clause(head(cls))
-        if (al_at(sp, 0) is None):
+        if ((al_at(sp, 0) is None) or al_eq(al_at(sp, 1), sym("__xt18a_end"))):
             return xal_t9c_check_ret_match(tail(cls), stags, rkind, tvenv, cenv, locs, amaps, tvmap, ctx, gname)
         else:
             ntv = xal_t9c_raw_tag_pat(al_at(sp, 1), stags, tvenv)

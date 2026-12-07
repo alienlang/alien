@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 59 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 60 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -91,6 +91,10 @@ def xa_word_builtin_info(name):
         return [4, "rt_b_bytes_chacha20_poly1305_open", "rt_clo_bytes_chacha20_poly1305_open"]
     elif al_equal(name, "bytes-keccak-f1600"):
         return [1, "rt_b_bytes_keccak_f1600", "rt_clo_bytes_keccak_f1600"]
+    elif al_equal(name, "bytes-sha512"):
+        return [1, "rt_b_bytes_sha512", "rt_clo_bytes_sha512"]
+    elif al_equal(name, "bytes-sha384"):
+        return [1, "rt_b_bytes_sha384", "rt_clo_bytes_sha384"]
     elif al_equal(name, "bytes-keccak-absorb"):
         return [3, "rt_b_bytes_keccak_absorb", "rt_clo_bytes_keccak_absorb"]
     elif al_equal(name, "bytes-keccak-sponge"):
@@ -160,6 +164,10 @@ def xa_word_keccak_p(hn, argc):
     else:
         return None
 
+# The one-argument SHA-2 builtins `(bytes-sha512 s)` and `(bytes-sha384 s)`.
+def xa_word_sha512_p(hn):
+    return xa_str_in(hn, "bytes-sha512", "bytes-sha384")
+
 # Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
 # f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
 # XXH64 low word, an int for XXH64, and for the IEEE-754 bit casts an int (`f64->bits`, a BigInt from 2^60 up) or an
@@ -188,6 +196,8 @@ def xa_word_ret_type(hn, argc):
     elif (al_equal(argc, 1) and al_equal(hn, "bits->f64")):
         return "f64"
     elif al_truthy(xa_word_keccak_p(hn, argc)):
+        return "str"
+    elif (al_equal(argc, 1) and al_truthy(xa_word_sha512_p(hn))):
         return "str"
     elif (al_equal(argc, 4) and al_equal(hn, "i64-vec-ntt")):
         return "i64-vec"
@@ -229,6 +239,8 @@ def xa_word_arg_type(hn, argc, idx):
             return "str"
         else:
             return 1
+    elif (al_equal(argc, 1) and al_truthy(xa_word_sha512_p(hn))):
+        return "str"
     elif (al_equal(argc, 4) and al_equal(hn, "i64-vec-ntt")):
         if al_equal(idx, 0):
             return "i64-vec"
@@ -267,7 +279,9 @@ def xa_word_rt_kind(rtn):
         "rt_fbip_strbuf_to_str",
         "rt_b_bytes_keccak_f1600",
         "rt_b_bytes_keccak_absorb",
-        "rt_b_bytes_keccak_sponge"
+        "rt_b_bytes_keccak_sponge",
+        "rt_b_bytes_sha512",
+        "rt_b_bytes_sha384"
     )):
         return "string"
     elif al_truthy(xa_str_in(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low")):
@@ -355,7 +369,7 @@ def xa_word_rt_arity2_p(rtn):
 
 # Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps, the IEEE-754 bit
 # casts, the inline FBIP ownership probes (AArch64 calls them; x86-64 expands `rt_w1d_in_nursery` and
-# `rt_w1d_vec_writable` inline), and the AEAD hardware leaf entrypoints.
+# `rt_w1d_vec_writable` inline), the AEAD hardware leaf entrypoints, the SHA-2 builtins and the SHA-512 HW probe.
 def xa_word_rt_arity1_p(rtn):
     return al_or(
         xa_word_rt_bits_p(rtn),
@@ -372,7 +386,10 @@ def xa_word_rt_arity1_p(rtn):
             "rt_aead_aes128_gcm_hw",
             "rt_aead_aes256_gcm_hw",
             "rt_aead_chacha20_avx2",
-            "rt_b_bytes_keccak_f1600"
+            "rt_b_bytes_keccak_f1600",
+            "rt_b_bytes_sha512",
+            "rt_b_bytes_sha384",
+            "rt_sha512_hw_probe"
         )
     )
 
@@ -385,7 +402,8 @@ def xa_word_ntt_rt_p(rtn):
 def xa_word_rt_arity3_p(rtn):
     return al_equal(rtn, "rt_b_bytes_keccak_absorb")
 
-# Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes and AEAD seal/open.
+# Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes, AEAD seal/open, the
+# Keccak sponge, the NTT and the SHA-512 hardware compressor.
 def xa_word_rt_arity4_p(rtn):
     return xa_str_in(
         rtn,
@@ -400,7 +418,8 @@ def xa_word_rt_arity4_p(rtn):
         "rt_b_bytes_chacha20_poly1305_open",
         "rt_b_bytes_keccak_sponge",
         "rt_b_i64_vec_ntt",
-        "rt_fbip_i64_vec_ntt"
+        "rt_fbip_i64_vec_ntt",
+        "rt_sha512_blocks_hw"
     )
 
 # True when both backend kits give runtime label `rtn` the fixed arity `n`.

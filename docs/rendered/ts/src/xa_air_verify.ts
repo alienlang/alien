@@ -2860,16 +2860,22 @@ export function xaAirVTypingVecAOpP(opstr: unknown): boolean {
           (
             al_equal(opstr, "v.mul") ||
             (
-              al_equal(opstr, "v.fma") ||
+              al_equal(opstr, "v.min") ||
               (
-                al_equal(opstr, "v.cmpeq") ||
+                al_equal(opstr, "v.max") ||
                 (
-                  al_equal(opstr, "v.cmpgt") ||
+                  al_equal(opstr, "v.fma") ||
                   (
-                    al_equal(opstr, "v.or") ||
+                    al_equal(opstr, "v.cmpeq") ||
                     (
-                      al_equal(opstr, "v.and") ||
-                      (al_equal(opstr, "v.xor") || (al_equal(opstr, "v.broadcast") || al_equal(opstr, "v.widen")))
+                      al_equal(opstr, "v.cmpgt") ||
+                      (
+                        al_equal(opstr, "v.or") ||
+                        (
+                          al_equal(opstr, "v.and") ||
+                          (al_equal(opstr, "v.xor") || (al_equal(opstr, "v.broadcast") || al_equal(opstr, "v.widen")))
+                        )
+                      )
                     )
                   )
                 )
@@ -2944,6 +2950,8 @@ export function xaAirVCheckInstTypingVecA(inst: unknown, valtbl: unknown, blocks
   } else if ((al_equal(opstr, "v.add") ||
     al_equal(opstr, "v.sub") ||
     al_equal(opstr, "v.mul") ||
+    al_equal(opstr, "v.min") ||
+    al_equal(opstr, "v.max") ||
     al_equal(opstr, "v.fma") ||
     al_equal(opstr, "v.cmpeq") ||
     al_equal(opstr, "v.cmpgt") ||

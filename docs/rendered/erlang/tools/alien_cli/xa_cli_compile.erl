@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 132 fns, 0 structs | 61 effectful]
+% [Alien pure view (erlang) | 138 fns, 0 structs | 61 effectful]
 % effects: sys-exec=14
 -module(alien_mod).
--export([xac_input_flags/1, xac_build_summary/4, xac_emit_build_ok/5, xac_build_staging_dir/1, xac_finish_build/6, xac_emit_build_fail/6, xac_build_xao/6, xac_air_full_prof_args/1, xac_air_dbg_args/2, xac_debug_info_err/1, xac_debug_bad_map/1, xac_debug_info_mode_err/1, xac_debug_maps/2, xac_abs_paths/3, xac_debug_import_paths/3, xac_debug_pair_paths/4, xac_str_insert/2, xac_str_lt_p/3, xac_debug_rt_names/3, xac_debug_rt_sources/3, xac_lisp_str_list/2, xac_debug_parts/2, xac_lisp_pair_list/2, xac_debug_spec/2, xac_debug_obj_flags/2, xac_debug_map_strs/2, xac_debug_push_each/3, xac_acr_opts_entry_p/1, xac_acr_opts_args/1, xac_run_elf_compile/3, xac_build_elf_as/6, xac_build_elf/5, xac_fast_eligible_p/1, xac_current_dir/0, xac_caller_path/2, xac_try_build_fast/3, xac_resolve_ext_bin/1, xac_run_built/5, xac_acr_obj_target_p/1, xac_acr_obj_kind/1, xac_apple_acr_obj_argv/3, xac_obj_compile_argv/3, xac_stock_obj_compile_argv/3, xac_prefix_link_args_loop/3, xac_find_host_bin/1, xac_android_clang_name/1, xac_ndk_env_probe/2, xac_find_android_clang/1, xac_find_win_linker/0, xac_llvm_ar_path_p/1, xac_find_apple_ar/0, xac_link_mode/1, xac_argv_quote_loop/2, xac_argv_to_cmdline/1, xac_preflight_link_tool/1, xac_wrap_link_args_loop/4, xac_build_win_link_argv/4, xac_build_host_link_argv/4, xac_staged_obj_name/1, xac_echo_cross_link_cmd/2, xac_do_compile_obj/3, xac_do_compile_with/4, xac_cleanup_opt_pair/1, xac_run_egraph_opt/3, xac_run_lean_on/5, xac_do_lean/3, xac_run_render_on/5, xac_do_render/3, xac_path_not_regular_p/1, xac_replace_all_loop/5, xac_replace_all/3, xac_do_fmt/3, xac_ensure_bundle_cached/2, xac_acr_no_needles_p/2, xac_acr_source_actor_free_p/1, xac_do_compile_file/5, xac_output_alias_st_p/3, xac_output_alias_p/2, xac_manifest_output_alias_loop/5, xac_build_output_alias_p/3, xac_dup_def_name/1, xac_dup_scan_forms/4, xac_dup_scan_files/3, xac_manifest_dup_paths/4, xac_manifest_dup_err/2, xac_top_def_name/1, xac_export_names_p/2, xac_run_shadow_scan/3, xac_run_shadowed_p/2, xac_validate_out_path/4, xac_validate_obj_outputs/2, xac_do_compile/3, xac_eval_limit_ok_p/1, xac_do_eval_fast/3, xac_probe_lean_exe/0, xac_count_byte_loop/4, xac_count_substr_loop/5, xac_count_substr/2, xac_count_lines/1, xac_lean_ident_start_p/1, xac_lean_ident_char_p/1, xac_lean_skip_char/3, xac_lean_forbidden_tok_p/1, xac_has_lean_warning_loop/3, xac_has_lean_warning_p/1, xac_lean_skip_line_comment/3, xac_lean_skip_block_comment/4, xac_lean_skip_str/3, xac_lean_skip_interp_str/3, xac_lean_count_hashes/4, xac_lean_match_hashes_p/4, xac_lean_skip_raw_str/4, xac_lean_scan_ident_end/3, xac_lc_first/1, xac_parse_lisp/1, xac_is_ws/1, xac_is_delim/1, xac_skip_comment/3, xac_skip_str_bytes/3]).
+-export([xac_input_flags/1, xac_build_summary/4, xac_emit_build_ok/5, xac_build_staging_dir/1, xac_finish_build/6, xac_emit_build_fail/6, xac_build_xao/6, xac_air_full_prof_args/1, xac_air_dbg_args/2, xac_debug_info_err/1, xac_debug_bad_map/1, xac_debug_info_mode_err/1, xac_debug_maps/2, xac_abs_paths/3, xac_debug_import_paths/3, xac_debug_pair_paths/4, xac_str_insert/2, xac_str_lt_p/3, xac_debug_rt_names/3, xac_debug_rt_sources/3, xac_lisp_str_list/2, xac_debug_parts/2, xac_lisp_pair_list/2, xac_debug_spec/2, xac_debug_obj_flags/2, xac_debug_map_strs/2, xac_debug_push_each/3, xac_acr_opts_entry_p/1, xac_acr_opts_args/1, xac_run_elf_compile/3, xac_build_elf_as/6, xac_build_elf/5, xac_fast_eligible_p/1, xac_current_dir/0, xac_caller_path/2, xac_try_build_fast/3, xac_resolve_ext_bin/1, xac_run_built/5, xac_acr_obj_target_p/1, xac_acr_obj_kind/1, xac_apple_acr_obj_argv/3, xac_obj_compile_argv/3, xac_stock_obj_compile_argv/3, xac_prefix_link_args_loop/3, xac_find_host_bin/1, xac_android_clang_name/1, xac_ndk_env_probe/2, xac_find_android_clang/1, xac_find_win_linker/0, xac_llvm_ar_path_p/1, xac_find_apple_ar/0, xac_link_mode/1, xac_argv_quote_loop/2, xac_argv_to_cmdline/1, xac_preflight_link_tool/1, xac_wrap_link_args_loop/4, xac_build_win_link_argv/4, xac_build_host_link_argv/4, xac_link_soname/1, xac_soname_err/1, xac_staged_obj_name/1, xac_echo_cross_link_cmd/2, xac_do_compile_obj/3, xac_do_compile_with/4, xac_cleanup_opt_pair/1, xac_run_egraph_opt/3, xac_run_lean_on/5, xac_do_lean/3, xac_run_render_on/5, xac_do_render/3, xac_path_not_regular_p/1, xac_replace_all_loop/5, xac_replace_all/3, xac_do_fmt/3, xac_ensure_bundle_cached/2, xac_acr_no_needles_p/2, xac_acr_source_actor_free_p/1, xac_do_compile_file/5, xac_output_alias_st_p/3, xac_output_alias_p/2, xac_manifest_output_alias_loop/5, xac_build_output_alias_p/3, xac_dup_def_name/1, xac_dup_scan_forms/4, xac_dup_scan_files/3, xac_manifest_dup_paths/4, xac_manifest_dup_err/2, xac_top_def_name/1, xac_export_names_p/2, xac_run_shadow_scan/3, xac_run_shadowed_p/2, xac_validate_out_path/4, xac_validate_obj_outputs/2, xac_do_compile/3, xac_eval_limit_ok_p/1, xac_do_eval_fast/3, xac_probe_lean_exe/0, xac_count_byte_loop/4, xac_count_substr_loop/5, xac_count_substr/2, xac_count_lines/1, xac_lean_ident_start_p/1, xac_lean_ident_char_p/1, xac_lean_skip_char/3, xac_lean_forbidden_tok_p/1, xac_has_lean_warning_loop/3, xac_has_lean_warning_p/1, xac_lean_skip_line_comment/3, xac_lean_skip_block_comment/4, xac_lean_skip_str/3, xac_lean_skip_interp_str/3, xac_lean_count_hashes/4, xac_lean_match_hashes_p/4, xac_lean_skip_raw_str/4, xac_lean_scan_ident_end/3, xac_lc_first/1, xac_parse_lisp/1, xac_is_ws/1, xac_is_delim/1, xac_skip_comment/3, xac_skip_str_bytes/3]).
 
 %% Build the compiler CLI input flags for either --aln-manifest or --aln-file-arg.
 % -spec xac_input_flags(xac_opts()) -> xac_strlist().
@@ -1421,8 +1421,8 @@ xac_build_host_link_argv(Opts, Tool, ObjPath, OutPath) ->
                     true -> Head = case al_truthy(Apple) of
                         true -> append([Tool, "-dynamiclib"], xac_darwin_link_arch_args(Opts), [ObjPath]);
                         false -> case al_truthy(Android) of
-                            true -> [Tool, "-shared", ObjPath];
-                            false -> [Tool, "-shared", ObjPath, "-pthread"]
+                            true -> ([Tool, "-shared", ObjPath] ++ xac_android_shared_args(Opts));
+                            false -> ([Tool, "-shared", ObjPath, "-pthread"] ++ xac_soname_args(Opts))
                         end
                     end,
                     append(
@@ -1455,6 +1455,96 @@ xac_build_host_link_argv(Opts, Tool, ObjPath, OutPath) ->
             end
         end
     end.
+
+%% Return the final path component of a POSIX path (the whole path when it has no slash).
+% local
+% -spec xac_path_basename(string()) -> string().
+xac_path_basename(Path) ->
+    al_sub(Path, al_wrap((xac_last_slash(Path, al_wrap((al_len(Path) - 1))) + 1)), al_len(Path)).
+
+%% Return t when every byte from i on is in the portable DT_SONAME set [A-Za-z0-9._+-] (no '/', ',', blanks or controls).
+% local
+% -spec xac_soname_chars_ok_p(string(), integer()) -> boolean().
+xac_soname_chars_ok_p(S, I) ->
+    case (I >= al_len(S)) of
+        true -> true;
+        false ->
+            C = al_at(S, I),
+            case (((C >= 48) andalso (C =< 57)) orelse
+                ((C >= 65) andalso (C =< 90)) orelse
+                ((C >= 97) andalso (C =< 122)) orelse
+                (C =:= 46) orelse
+                (C =:= 95) orelse
+                (C =:= 43) orelse
+                (C =:= 45)) of
+                true -> xac_soname_chars_ok_p(S, al_wrap((I + 1)));
+                false -> nil
+            end
+    end.
+
+%% DT_SONAME of an ELF --link-shared output: --soname when given, else the --link-shared basename on Android
+%% (Bionic's loader and Gradle jniLibs resolve libraries by soname); nil when the link sets no soname.
+% -spec xac_link_soname(xac_opts()) -> any().
+xac_link_soname(Opts) ->
+    Explicit = maps:get("soname", Opts, nil),
+    Dest = maps:get("link-shared", Opts, nil),
+    case (not (Explicit =:= nil orelse Explicit =:= [])) of
+        true -> Explicit;
+        false -> case ((not (Dest =:= nil orelse Dest =:= [])) andalso al_truthy(xac_android_target_p(Opts))) of
+            true -> xac_path_basename(Dest);
+            false -> nil
+        end
+    end.
+
+%% Diagnostic for an unusable --soname (or derived Android soname), or nil: it needs an ELF --link-shared output
+%% and 1..255 portable bytes other than "." and "..".
+% -spec xac_soname_err(xac_opts()) -> any().
+xac_soname_err(Opts) ->
+    So = xac_link_soname(Opts),
+    Explicit = (not al_null(maps:get("soname", Opts, nil))),
+    case (al_truthy(Explicit) andalso al_null(maps:get("link-shared", Opts, nil))) of
+        true -> "--soname requires --link-shared";
+        false -> case (al_truthy(Explicit) andalso
+            (al_truthy(xac_apple_target_p(Opts)) orelse
+                al_truthy(xac_windows_target_p(Opts)) orelse
+                al_truthy(xac_wasm_target_p(Opts)))) of
+            true -> "--soname applies only to ELF (Linux / Android) --link-shared outputs";
+            false -> case (So =:= nil orelse So =:= []) of
+                true -> nil;
+                false -> case ((al_len(So) =:= 0) orelse
+                    (al_len(So) > 255) orelse
+                    (So =:= ".") orelse
+                    (So =:= "..") orelse
+                    (not al_truthy(xac_soname_chars_ok_p(So, 0)))) of
+                    true -> ("invalid " ++ case al_truthy(Explicit) of
+    true -> "--soname";
+    false -> "Android soname derived from the --link-shared file name"
+end ++ " value: '" ++ So ++ "' (expected 1..255 bytes of [A-Za-z0-9._+-]" ++ case al_truthy(Explicit) of
+    true -> ")";
+    false -> "; pass --soname <name>)"
+end);
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% `-Xlinker -soname -Xlinker <name>` (the -Wl, form would split a name on commas), or nil without a soname.
+% local
+% -spec xac_soname_args(xac_opts()) -> xac_strlist().
+xac_soname_args(Opts) ->
+    So = xac_link_soname(Opts),
+    case (So =:= nil orelse So =:= []) of
+        true -> nil;
+        false -> ["-Xlinker", "-soname", "-Xlinker", So]
+    end.
+
+%% Android .so hardening flags: DT_SONAME, a non-executable PT_GNU_STACK and a hard link error on any text
+%% relocation (DF_TEXTREL), which Android 6.0+ refuses to load for 64-bit libraries.
+% local
+% -spec xac_android_shared_args(xac_opts()) -> xac_strlist().
+xac_android_shared_args(Opts) ->
+    (xac_soname_args(Opts) ++ ["-Wl,-z,noexecstack", "-Wl,-z,text"]).
 
 %% clang driver flags pinning a macOS link to arm64 and to the object's LC_BUILD_VERSION minos (--minos, else 14.0), so
 %% ld64 never warns that the object targets a newer macOS than the link; iOS links keep the toolchain defaults.
@@ -2931,19 +3021,22 @@ xac_validate_obj_outputs(Opts, Compiler) ->
     end,
     case (not (E6 =:= nil orelse E6 =:= [])) of
         true -> E6;
-        false -> case ((not (Hdr =:= nil orelse Hdr =:= [])) andalso
-            (not (Primary =:= nil orelse Primary =:= [])) andalso
-            ((Hdr =:= Primary) orelse al_truthy(xac_output_alias_p(Hdr, Primary)))) of
-            true -> "--emit-header path aliases the primary build output";
-            false -> case ((not (Mm =:= nil orelse Mm =:= [])) andalso
+        false -> case (not al_null(xac_soname_err(Opts))) of
+            true -> xac_soname_err(Opts);
+            false -> case ((not (Hdr =:= nil orelse Hdr =:= [])) andalso
                 (not (Primary =:= nil orelse Primary =:= [])) andalso
-                ((Mm =:= Primary) orelse al_truthy(xac_output_alias_p(Mm, Primary)))) of
-                true -> "--emit-modulemap path aliases the primary build output";
+                ((Hdr =:= Primary) orelse al_truthy(xac_output_alias_p(Hdr, Primary)))) of
+                true -> "--emit-header path aliases the primary build output";
                 false -> case ((not (Mm =:= nil orelse Mm =:= [])) andalso
-                    (not (Hdr =:= nil orelse Hdr =:= [])) andalso
-                    ((Mm =:= Hdr) orelse al_truthy(xac_output_alias_p(Mm, Hdr)))) of
-                    true -> "--emit-modulemap path aliases the --emit-header path";
-                    false -> nil
+                    (not (Primary =:= nil orelse Primary =:= [])) andalso
+                    ((Mm =:= Primary) orelse al_truthy(xac_output_alias_p(Mm, Primary)))) of
+                    true -> "--emit-modulemap path aliases the primary build output";
+                    false -> case ((not (Mm =:= nil orelse Mm =:= [])) andalso
+                        (not (Hdr =:= nil orelse Hdr =:= [])) andalso
+                        ((Mm =:= Hdr) orelse al_truthy(xac_output_alias_p(Mm, Hdr)))) of
+                        true -> "--emit-modulemap path aliases the --emit-header path";
+                        false -> nil
+                    end
                 end
             end
         end

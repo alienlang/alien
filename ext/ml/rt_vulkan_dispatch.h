@@ -14,17 +14,26 @@ typedef struct {
 
 typedef enum {
     RT_VK_ADD, RT_VK_SWIGLU, RT_VK_RMSNORM, RT_VK_SOFTMAX,
-    RT_VK_ROPE, RT_VK_GEMM, RT_VK_GEMV, RT_VK_Q8_GEMV
+    RT_VK_ROPE, RT_VK_GEMM, RT_VK_GEMV, RT_VK_Q8_GEMV,
+    RT_VK_EMBED, RT_VK_Q4_GEMV, RT_VK_SDPA
 } RtVulkanOp;
 
+/* Field use per op (inputs in[] follow the rt_vulkan_* binding order):
+ *   row/unary ops: m = rows, n = width; RoPE also k = positions and tb = inverse rotation
+ *   EMBED:  in = {table, ids}, m = T, n = D, k = V, g = RtVulkanIdKind
+ *   Q4:     in = {a, W, scales}, n = N, k = K, g = group size
+ *   SDPA:   in = {Q, K, V}, b/h/h_kv/kv_cap = B/H/H_kv/Sk_cap, m = Sq, n = Sk, k = D, scale, tb = causal */
 typedef struct {
     RtVulkanOp op;
     RtVulkanInput in[3];
     void *out;
     size_t out_bytes;
-    uint32_t m, n, k; /* row/unary ops use m=rows, n=width; RoPE also uses k=positions */
-    bool ta, tb;      /* RoPE uses tb for inverse rotation */
+    uint32_t m, n, k;
+    bool ta, tb;
     float eps;
+    uint32_t g;
+    uint32_t b, h, h_kv, kv_cap;
+    float scale;
 } RtVulkanJob;
 
 /* Submits synchronously; host output changes only on success. Owns and frees

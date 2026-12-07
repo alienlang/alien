@@ -1483,7 +1483,44 @@
                                            nil)))
                                (values t tot-f tot-i logs nil)))))))))))))))))
 
-;; Run the complete AArch64 MIR verifier self-test suite (positives + 257 negatives + real compiled dumps).
+;; Synthetic AArch64 CT-verifier SIMD taint cases: secret in vn (pos 3) or vm (pos 4) must taint public vd (pos 2)
+;; through v-smin/v-smax/v-sub/v-and and trip the cbz sink, and v-fsub must reject a secret operand as an FP sink.
+(def- xav-a64-ct-simd-cases () -> list
+  (list
+    (list "a64-ct-v-smin-vn" "xfn_ct_smin1" "secret"
+      '((lbl "xfn_ct_smin1") (fmov-dx 1 0) (v-movi0 2) (v-movi0 3) (v-smin s4 3 1 2) (fmov-xd 2 3) (cbz 2 "L1") (lbl "L1") (ret)))
+    (list "a64-ct-v-smin-vm" "xfn_ct_smin2" "secret"
+      '((lbl "xfn_ct_smin2") (fmov-dx 1 0) (v-movi0 2) (v-movi0 3) (v-smin s4 3 2 1) (fmov-xd 2 3) (cbz 2 "L1") (lbl "L1") (ret)))
+    (list "a64-ct-v-smax-vn" "xfn_ct_smax1" "secret"
+      '((lbl "xfn_ct_smax1") (fmov-dx 1 0) (v-movi0 2) (v-movi0 3) (v-smax s4 3 1 2) (fmov-xd 2 3) (cbz 2 "L1") (lbl "L1") (ret)))
+    (list "a64-ct-v-smax-vm" "xfn_ct_smax2" "secret"
+      '((lbl "xfn_ct_smax2") (fmov-dx 1 0) (v-movi0 2) (v-movi0 3) (v-smax s4 3 2 1) (fmov-xd 2 3) (cbz 2 "L1") (lbl "L1") (ret)))
+    (list "a64-ct-v-sub-vn" "xfn_ct_sub1" "secret"
+      '((lbl "xfn_ct_sub1") (fmov-dx 1 0) (v-movi0 2) (v-movi0 3) (v-sub s4 3 1 2) (fmov-xd 2 3) (cbz 2 "L1") (lbl "L1") (ret)))
+    (list "a64-ct-v-sub-vm" "xfn_ct_sub2" "secret"
+      '((lbl "xfn_ct_sub2") (fmov-dx 1 0) (v-movi0 2) (v-movi0 3) (v-sub s4 3 2 1) (fmov-xd 2 3) (cbz 2 "L1") (lbl "L1") (ret)))
+    (list "a64-ct-v-and-vn" "xfn_ct_and1" "secret"
+      '((lbl "xfn_ct_and1") (fmov-dx 1 0) (v-movi0 2) (v-movi0 3) (v-and b16 3 1 2) (fmov-xd 2 3) (cbz 2 "L1") (lbl "L1") (ret)))
+    (list "a64-ct-v-and-vm" "xfn_ct_and2" "secret"
+      '((lbl "xfn_ct_and2") (fmov-dx 1 0) (v-movi0 2) (v-movi0 3) (v-and b16 3 2 1) (fmov-xd 2 3) (cbz 2 "L1") (lbl "L1") (ret)))
+    (list "a64-ct-v-fsub-fp-sink" "xfn_ct_fsub1" "floating-point MIR opcode v-fsub"
+      '((lbl "xfn_ct_fsub1") (fmov-dx 1 0) (v-movi0 2) (v-movi0 3) (v-fsub s4 3 1 2) (ret)))))
+
+;; Run every AArch64 CT SIMD taint case via `xcb-check-mir`, asserting each rejects with its expected violation substring.
+(def- xav-a64-run-ct-simd-loop ((cases list) (rt-a list) (cnt i64)) -> (values bool i64 (? str))
+  (if (null cases)
+    (values t cnt nil)
+    (let* ((c (car cases)) (nm (nth 0 c)) (lbl (nth 1 c)) (want (nth 2 c)) (insts (nth 3 c))
+           (mir (list (list lbl 0 0 t insts))))
+      (bind (ok msg viols) (xcb-check-mir nil mir lbl (list 0) (map) nil rt-a "a64")
+        (let ((joined (bytes-concat (xav-list-fold (lambda ((acc list) v) -> list (cons (str v) (cons " " acc))) nil viols))))
+          (cond
+            (ok (values nil cnt (cat "A64 CT SIMD negative unexpectedly passed: " nm)))
+            ((not (xav-str-contains-p joined want))
+             (values nil cnt (cat "A64 CT SIMD wrong reason: " nm " (want \"" want "\", got \"" joined "\" / " msg ")")))
+            (t (xav-a64-run-ct-simd-loop (cdr cases) rt-a (fx+ cnt 1)))))))))
+
+;; Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
 ;; Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 (def xav-run-a64-selftest ((comp str) (td str) (rt-a list) verbose) -> vec (!fs !exec !try)
   (let ((rt-b (xav-make-rt-tables-opts t))
@@ -1507,7 +1544,10 @@
         (bind (okn nn errn) (xav-a64-run-neg-loop negs rt-a rt-b 0)
           (if (null okn)
             (vec nil nn np nil errn)
-            (bind (okr rf ri logs errr) (xav-a64-run-real-dumps comp td rt-a rt-b verbose)
-              (if (null okr)
-                (vec nil nn np logs errr)
-                (vec t nn np logs (cat "a64_fns=" (str rf) " a64_insts=" (str ri)))))))))))
+            (bind (okct nct errct) (xav-a64-run-ct-simd-loop (xav-a64-ct-simd-cases) rt-a 0)
+              (if (null okct)
+                (vec nil nn np nil errct)
+                (bind (okr rf ri logs errr) (xav-a64-run-real-dumps comp td rt-a rt-b verbose)
+                  (if (null okr)
+                    (vec nil nn np logs errr)
+                    (vec t (fx+ nn nct) np logs (cat "a64_fns=" (str rf) " a64_insts=" (str ri)))))))))))))

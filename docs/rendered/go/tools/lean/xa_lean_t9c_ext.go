@@ -1847,7 +1847,7 @@ func xalT9cCheckRetMatch(cls any, stags []string, rkind any, tvenv map[string]an
 		return struct{ Head bool; Tail any }{Head: true, Tail: true}
 	} else {
 		sp := xalSplitMatchClause(alHead(cls))
-		if (alAt(sp, 0) == nil) {
+		if ((alAt(sp, 0) == nil) || alEq(alAt(sp, 1), alSym("__xt18a_end"))) {
 			return xalT9cCheckRetMatch(alTail(cls), stags, rkind, tvenv, cenv, locs, amaps, tvmap, ctx, gname)
 		} else {
 			ntv := xalT9cRawTagPat(alAt(sp, 1), stags, tvenv)

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 88 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 89 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1839,6 +1839,18 @@ func xaBeA64VNeonMn(opstr any, ety any) any {
 		} else {
 			return alSym("v-mul")
 		}
+	} else if alEqual(opstr, "v.min") {
+		if (alTruthy(fl) || alEqual(ety, "i64")) {
+			return nil
+		} else {
+			return alSym("v-smin")
+		}
+	} else if alEqual(opstr, "v.max") {
+		if (alTruthy(fl) || alEqual(ety, "i64")) {
+			return nil
+		} else {
+			return alSym("v-smax")
+		}
 	} else if alEqual(opstr, "v.cmpeq") {
 		if alTruthy(fl) {
 			return alSym("v-fcmeq")
@@ -1880,6 +1892,61 @@ func xaBeA64VOpArr(opstr any, vty any) any {
 		}
 	} else {
 		return xaBeA64VArrOf(vty)
+	}
+}
+
+// Lower `v.min`/`v.max` on f32/f64/i64 lanes via NEON `fcmgt`/`cmgt` + `bsl` so float NaN and -0.0/+0.0 match
+// scalar `(if (< a b) a b)` / `(if (> a b) a b)` and x86-64 SSE `minps`/`minpd`/`maxps`/`maxpd` bit-for-bit.
+func xaBeA64EmitVNeonMinmax(minP any, vty any, d0Xloc any, opA any, opB any, locMap any, vmap any, fr any, dataMap any, st any) any {
+	vi := xaBeA64VecInfo(vty)
+	ety := nth(0, vi)
+	fl := (alEqual(ety, "f64") || alEqual(ety, "f32"))
+	cmpMn := func() any { if alTruthy(fl) { return alSym("v-fcmgt") }; return alSym("v-cmgt") }()
+	arr := xaBeA64VArrOf(vty)
+	barr := func() any { if (nth(3, vi) > 8) { return alSym("b16") }; return alSym("b8") }()
+	pa := xaBeA64VSrc(opA, 30, locMap, vmap, fr, dataMap, st)
+	pb := xaBeA64VSrc(opB, 31, locMap, vmap, fr, dataMap, alTail(pa))
+	ra := alHead(pa)
+	rb := alHead(pb)
+	dx := xaBeA64OpFprId(d0Xloc)
+	borrow := (((dx < 0) || (dx == ra) || (dx == rb)) &&
+		((ra == 30) || (rb == 30)) &&
+		((ra == 31) || (rb == 31)))
+	rm := func() any {
+		if ((dx >= 0) && (!(dx == ra)) && (!(dx == rb))) {
+			return dx
+		} else if ((!(ra == 30)) && (!(rb == 30))) {
+			return 30
+		} else if ((!(ra == 31)) && (!(rb == 31))) {
+			return 31
+		} else {
+			return xaBeA64PickFprTemp([]any{dx, 30, 31})
+		}
+	}()
+	s0 := func() any {
+		if alTruthy(borrow) {
+			__th_1 := alTail(pb)
+			__th_2 := xaBeA64Emit([]any{alSym("sub-i"), 31, 31, 16}, __th_1)
+			return xaBeA64Emit([]any{alSym("str-q"), rm, 31, 0}, __th_2)
+		} else {
+			return alTail(pb)
+		}
+	}()
+	s1 := func() any {
+		__th_1 := s0
+		__th_2 := xaBeA64Emit(
+			func() any { if alTruthy(minP) { return []any{cmpMn, arr, rm, rb, ra} }; return []any{cmpMn, arr, rm, ra, rb} }(),
+			__th_1,
+		)
+		__th_3 := xaBeA64Emit([]any{alSym("v-bsl"), barr, rm, ra, rb}, __th_2)
+		return xaBeA64VPut(d0Xloc, rm, fr, __th_3)
+	}()
+	if alTruthy(borrow) {
+		__th_1 := s1
+		__th_2 := xaBeA64Emit([]any{alSym("ldr-q"), rm, 31, 0}, __th_1)
+		return xaBeA64Emit([]any{alSym("add-i"), 31, 31, 16}, __th_2)
+	} else {
+		return s1
 	}
 }
 
@@ -2945,6 +3012,8 @@ func xaBeA64LowerInstOp(ins any, ipos any, airFn any, ctx any, st any, opstr any
 		} else if (alEqual(opstr, "v.add") ||
 			alEqual(opstr, "v.sub") ||
 			alEqual(opstr, "v.mul") ||
+			alEqual(opstr, "v.min") ||
+			alEqual(opstr, "v.max") ||
 			alEqual(opstr, "v.cmpeq") ||
 			alEqual(opstr, "v.cmpgt") ||
 			alEqual(opstr, "v.or") ||
@@ -2954,9 +3023,7 @@ func xaBeA64LowerInstOp(ins any, ipos any, airFn any, ctx any, st any, opstr any
 			opB := nth(1, args)
 			vty := xaAirVOpType(opA, valtbl)
 			mn := xaBeA64VNeonMn(opstr, nth(0, xaBeA64VecInfo(vty)))
-			if (mn == nil) {
-				return xaBeA64EmitVLaneOp(opstr, d0Xloc, vty, opA, opB, nil, locMap, vmap, fr, dataMap, st)
-			} else {
+			if (!(mn == nil)) {
 				return xaBeA64EmitVNeonBin(
 					mn,
 					xaBeA64VOpArr(opstr, vty),
@@ -2969,6 +3036,21 @@ func xaBeA64LowerInstOp(ins any, ipos any, airFn any, ctx any, st any, opstr any
 					dataMap,
 					st,
 				)
+			} else if (alEqual(opstr, "v.min") || alEqual(opstr, "v.max")) {
+				return xaBeA64EmitVNeonMinmax(
+					alEqual(opstr, "v.min"),
+					vty,
+					d0Xloc,
+					opA,
+					opB,
+					locMap,
+					vmap,
+					fr,
+					dataMap,
+					st,
+				)
+			} else {
+				return xaBeA64EmitVLaneOp(opstr, d0Xloc, vty, opA, opB, nil, locMap, vmap, fr, dataMap, st)
 			}
 		} else if alEqual(opstr, "v.fma") {
 			opA := nth(0, args)
