@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """Differential oracle: exp.crypto_safe RFC 8452 AES-256-GCM-SIV vs OpenSSL 3.5+ libcrypto (EVP AES-256-GCM-SIV).
 
-Python only drives the pure Alien test binary (tests/crypto/crypto_safe_test.aln, --caps none) and calls OpenSSL
+Python only drives the pure Alien test binary (tests/crypto/crypto_safe_suite.aln, --caps none) and calls OpenSSL
 libcrypto through ctypes as an independent external oracle; no Python crypto packages are used. Seeded random cases
 cover empty / partial / multi-block plaintexts and AAD, deliberate nonce reuse, and tamper rejection (a flipped
 ciphertext, tag or AAD byte must fail in both implementations), across -O1, -O2, GC64K and aarch64-linux
@@ -153,7 +153,7 @@ def main():
                 print(f"[SKIP] diff_gcm_siv_openssl {target} {opt}: qemu-aarch64 not found")
                 continue
             run(str(alien), opt, "--target", target, "--strict-types", "--caps", "none", "--lib-dir", "lib",
-                "--file", "tests/crypto/crypto_safe_test.aln", "--bin", str(binary))
+                "--file", "tests/crypto/crypto_safe_suite.aln", "--bin", str(binary))
             prefix = (qemu, str(binary)) if emulated else (str(binary),)
             check_mode(oss, prefix, args, f"{target} {opt}")
             if not emulated and opt == "-O2":
