@@ -59,8 +59,13 @@
   (defmacro prod-i (c s)
     `(let ((pi-s ,s)) (if (f64= pi-s 0.0) 0.0 (f64* ,c pi-s))))
 
-  ;; Rejects a domain error sentinel or nonfinite coefficients before chaining.
-  (def- dual-valid? ((x Dual)) -> bool (and (fin? (dual-val x)) (fin? (dual-dot x))))
+  ;; Rejects a domain error sentinel or nonfinite coefficients before chaining (lanes bound once, unboxed).
+  (def- dual-valid? ((x Dual)) -> bool
+    (let ((v (dual-val x)) (d (dual-dot x))) (and (fin? v) (fin? d))))
+
+  ;; Same finiteness test for an unchecked callback result, kept separate so kernel operands stay proven.
+  (def- dual-out-valid? ((y Dual)) -> bool
+    (let ((v (dual-val y)) (d (dual-dot y))) (and (fin? v) (fin? d))))
 
   ;; Invalid duals carry a quiet NaN without raising or silently repairing the value.
   (def- dual-invalid () -> Dual (make-dual (bits->f64 9221120237041090560) 0.0))
@@ -86,18 +91,23 @@
   ;; Applies a binary rule, including a checked fixed-exponent operation.
   (def dual-binary ((op sym) (x Dual) (y Dual)) -> Dual (dual-binary-i op x y))
 
-  ;; Hyper-dual validity protects unused branches from hiding a bad operand.
+  ;; Hyper-dual validity protects unused branches from hiding a bad operand (lanes bound once, unboxed).
   (def- hyper-valid? ((x HyperDual)) -> bool
-    (and (fin? (hyperdual-v x)) (fin? (hyperdual-d1 x))
-         (fin? (hyperdual-d2 x)) (fin? (hyperdual-d12 x))))
+    (let ((v (hyperdual-v x)) (a (hyperdual-d1 x)) (b (hyperdual-d2 x)) (c (hyperdual-d12 x)))
+      (and (fin? v) (fin? a) (fin? b) (fin? c))))
+
+  ;; Same finiteness test for an unchecked callback result, kept separate so kernel operands stay proven.
+  (def- hyper-out-valid? ((y HyperDual)) -> bool
+    (let ((v (hyperdual-v y)) (a (hyperdual-d1 y)) (b (hyperdual-d2 y)) (c (hyperdual-d12 y)))
+      (and (fin? v) (fin? a) (fin? b) (fin? c))))
 
   ;; Produces the same domain-failure sentinel as first-order mode.
   (def- hyper-invalid () -> HyperDual (make-hyperdual (bits->f64 9221120237041090560) 0.0 0.0 0.0))
 
-  ;; Avoids manufacturing NaN from zero partials or inactive directions.
-  (def- mixed ((partial f64) (a f64) (b f64)) -> f64
-    (if (or (f64= partial 0.0) (f64= a 0.0) (f64= b 0.0)) 0.0
-      (f64* (f64* partial a) b)))
+  ;; Body-only inline mixed product that avoids manufacturing NaN from zero partials or inactive directions.
+  (defmacro mixed (partial a b)
+    `(let ((mx-p ,partial) (mx-a ,a) (mx-b ,b))
+       (if (or (f64= mx-p 0.0) (f64= mx-a 0.0) (f64= mx-b 0.0)) 0.0 (f64* (f64* mx-p mx-a) mx-b))))
 
   ;; Propagates the first-order components and the mixed second derivative.
   (def- hyper-unary-i ((op sym) (x HyperDual)) -> HyperDual
@@ -297,10 +307,6 @@
   (def- dual-input ((x f64-vec) (dir f64-vec) (basis i64)) -> (vec Dual)
     (dual-seed x dir basis 0 (len x) (vec-make (len x) (make-dual 0.0 0.0))))
 
-  ;; Copies a base dual seed vector while overriding one active basis lane.
-  (def- copy-dual-vec ((base (vec Dual)) (i i64) (n i64) (out (!vec Dual))) -> (!vec Dual)
-    (if (fx= i n) out (copy-dual-vec base (fx+ i 1) n (put out i (at base i)))))
-
   ;; Fuses finiteness checking and primal extraction into one pass over callback outputs.
   (def- unpack-val-checked ((y (vec Dual)) (i i64) (m i64) (out !f64-vec)) -> (res/Result f64-vec str)
     (if (fx= i m) (res/Ok out)
@@ -335,12 +341,12 @@
         (if (fx= (len y) m) (unpack-val-checked y 0 m (f64-vec-make m 0.0))
           (res/Err "autodiff: invalid callback output")))))
 
-  ;; Evaluates one forward pass for each basis vector, keeping the output buffer affine.
+  ;; Evaluates one forward pass for each basis vector, keeping the output buffer affine; a functional put on the
+  ;; shared base builds each fresh seeded input with one bulk copy.
   (def- gradient ((f DualFn) (x f64-vec) (base (vec Dual)) (i i64) (n i64) (out !f64-vec)) -> (res/Result f64-vec str)
     (if (fx= i n) (res/Ok out)
-      (let* (((inp (!vec Dual)) (copy-dual-vec base 0 n (vec-make n (at base 0))))
-             (y (f (put inp i (make-dual (at x i) 1.0)))))
-        (if (dual-valid? y) (gradient f x base (fx+ i 1) n (f64-vec-set out i (dual-dot y)))
+      (let ((y (f (put base i (make-dual (at x i) 1.0)))))
+        (if (dual-out-valid? y) (gradient f x base (fx+ i 1) n (f64-vec-set out i (dual-dot y)))
           (res/Err "autodiff: nonfinite scalar output")))))
 
   ;; Computes a scalar gradient in n seed passes.
@@ -368,13 +374,13 @@
           (scatter-col f x base y j (fx+ i 1) m n (fx+ pos n) primal (f64-vec-set out pos t0))
           (res/Err "autodiff: invalid callback output")))))
 
-  ;; Assembles the Jacobian in n evaluations and captures their shared primal at column zero.
+  ;; Assembles the Jacobian in n evaluations and captures their shared primal at column zero (each seeded input is
+  ;; one functional put on the shared base).
   (def- columns ((f DualVecFn) (x f64-vec) (base (vec Dual)) (j i64) (m i64) (n i64)
                  (primal f64-vec) (out !f64-vec)) -> (res/Result AdJacobian str)
     (if (fx= j n)
       (res/Ok (make-adjacobian primal out))
-      (let* (((inp (!vec Dual)) (copy-dual-vec base 0 n (vec-make n (at base 0))))
-             (ys (f (put inp j (make-dual (at x j) 1.0)))))
+      (let ((ys (f (put base j (make-dual (at x j) 1.0)))))
         (cond
           ((not (fx= (len ys) m))
            (res/Err "autodiff: invalid callback output"))
@@ -426,17 +432,12 @@
       (hyper-base x dir use-dir (fx+ i 1) n
         (put out i (make-hyperdual (at x i) 0.0 (if use-dir (at dir i) 0.0) 0.0)))))
 
-  ;; Clones a reusable hyper-dual base vector without reallocating inactive entries.
-  (def- copy-hyper-vec ((base (vec HyperDual)) (i i64) (n i64) (out (!vec HyperDual))) -> (!vec HyperDual)
-    (if (fx= i n) out (copy-hyper-vec base (fx+ i 1) n (put out i (at base i)))))
-
-  ;; Evaluates one mixed Hessian entry reusing inactive entries from base.
-  (def- mixed-hess ((f HyperFn) (x f64-vec) (base (vec HyperDual)) (a i64) (b i64) (n i64)) -> HyperDual
-    (let (((inp (!vec HyperDual)) (copy-hyper-vec base 0 n (vec-make n (at base 0)))))
-      (if (fx= a b)
-        (f (put inp a (make-hyperdual (at x a) 1.0 1.0 0.0)))
-        (let (((inp1 (!vec HyperDual)) (put inp a (make-hyperdual (at x a) 1.0 0.0 0.0))))
-          (f (put inp1 b (make-hyperdual (at x b) 0.0 1.0 0.0)))))))
+  ;; Evaluates one mixed Hessian entry reusing inactive entries from base: functional puts on the shared base
+  ;; build the fresh seeded input with bulk copies instead of an element loop.
+  (def- mixed-hess ((f HyperFn) (x f64-vec) (base (vec HyperDual)) (a i64) (b i64)) -> HyperDual
+    (if (fx= a b)
+      (f (put base a (make-hyperdual (at x a) 1.0 1.0 0.0)))
+      (f (put (put base a (make-hyperdual (at x a) 1.0 0.0 0.0)) b (make-hyperdual (at x b) 0.0 1.0 0.0)))))
 
   ;; Fills only the upper triangle, mirroring each coefficient for exact symmetry.
   (def- hessian-loop ((f HyperFn) (x f64-vec) (base (vec HyperDual)) (n i64) (i i64) (j i64)
@@ -445,8 +446,8 @@
       ((fx= i n) (res/Ok out))
       ((fx= j n) (hessian-loop f x base n (fx+ i 1) (fx+ i 1) out))
       (t
-       (let ((y (mixed-hess f x base i j n)))
-         (if (not (hyper-valid? y)) (res/Err "autodiff: nonfinite Hessian coefficient")
+       (let ((y (mixed-hess f x base i j)))
+         (if (not (hyper-out-valid? y)) (res/Err "autodiff: nonfinite Hessian coefficient")
            (let* ((d (hyperdual-d12 y)) ((next !f64-vec) (f64-vec-set out (fx+ (fx* i n) j) d)))
              (hessian-loop f x base n i (fx+ j 1) (if (fx= i j) next (f64-vec-set next (fx+ (fx* j n) i) d)))))))))
 
@@ -461,9 +462,8 @@
   ;; Does not allocate a dense Hessian: each pass seeds one basis row and the whole direction.
   (def- hvp-loop ((f HyperFn) (x f64-vec) (v f64-vec) (base (vec HyperDual)) (i i64) (n i64) (out !f64-vec)) -> (res/Result f64-vec str)
     (if (fx= i n) (res/Ok out)
-      (let* (((inp (!vec HyperDual)) (copy-hyper-vec base 0 n (vec-make n (at base 0))))
-             (y (f (put inp i (make-hyperdual (at x i) 1.0 (at v i) 0.0)))))
-        (if (hyper-valid? y) (hvp-loop f x v base (fx+ i 1) n (f64-vec-set out i (hyperdual-d12 y)))
+      (let ((y (f (put base i (make-hyperdual (at x i) 1.0 (at v i) 0.0)))))
+        (if (hyper-out-valid? y) (hvp-loop f x v base (fx+ i 1) n (f64-vec-set out i (hyperdual-d12 y)))
           (res/Err "autodiff: nonfinite HVP coefficient")))))
 
   ;; Computes H*v without differencing or dense storage, using one pass per input.
