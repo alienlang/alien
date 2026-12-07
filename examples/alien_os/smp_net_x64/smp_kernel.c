@@ -533,8 +533,10 @@ static _Noreturn void kernel_trap(const u64 *f) {
 }
 void trap_dispatch(u64 *f) {
     u64 vec = f[F_VEC];
-    if (vec == VEC_TIMER) timer_tick(f, 1);
-    else if (vec == VEC_SHOOT) shoot_ipi();
+    if (vec == VEC_TIMER) {
+        if (__atomic_load_n(&percpu[cpu_id()].timer_on, __ATOMIC_ACQUIRE)) timer_tick(f, 1);
+        else lapic_eoi(LAPIC, LAPIC_LEN); /* drop a tick latched before the LVT mask */
+    } else if (vec == VEC_SHOOT) shoot_ipi();
     else if (vec == VEC_KICK) {
         ++percpu[cpu_id()].kicks;
         record_cpu_prot(&percpu[cpu_id()]);
@@ -805,7 +807,7 @@ static int wait_until(volatile const u64 *word, u64 at_least, u64 ms) {
 }
 static int wait_faulted(unsigned d, u64 ms) {
     u64 t0 = rdtsc();
-    while (*(volatile u32 *)(st + ST_DOM(d) + D_STATE) != DS_FAULTED)
+    while (__atomic_load_n((const volatile u32 *)(st + ST_DOM(d) + D_STATE), __ATOMIC_ACQUIRE) != DS_FAULTED)
         if (rdtsc() - t0 > ms * tsc_khz) return 0;
     return 1;
 }

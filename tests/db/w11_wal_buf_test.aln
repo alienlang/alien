@@ -9,6 +9,7 @@
 ;;;      write duplicate/torn frames and wal-db-recover succeeds cleanly with zero corruption.
 ;;;   6. Exclusive LOCK file rejects concurrent wal-db-open/wal-db-create, and wal-db-open reopens and continues writing.
 ;;;   7. st/db-snap-bulk-put-rows consistently rejects duplicate PKs on both empty and non-empty tables.
+;;;   8. wal-writer-open rejects negative and past-EOF file-off fail-closed with zero mmap-slot leaks.
 
 (import result :as res)
 (import exp.db.types :as dbt)
@@ -88,7 +89,7 @@
 (def- conflict-err-p ((e dbt/DbErr)) -> bool
   (match e ((dbt/DbErrConflict _) t) (_ nil)))
 
-;; Test 1: WalSyncAlways and WalSyncUnbuffered both leave 0 buffered bytes and write immediately to disk.
+;; Tests 1 & 2: WalSyncAlways and WalSyncUnbuffered both leave 0 buffered bytes and write immediately to disk.
 (def- test-immediate-modes ((mode wal/WalSyncMode) (tag str) (base i64)) -> i64 (!fs !fs-ro !exec !try)
   (let ((dir (mk-tmp-dir tag)))
     (match (wal/wal-db-create dir "0123456789abcdef" mode 10000)
@@ -114,7 +115,7 @@
                (let ((_c (assert-true (fx= (st/db-snap-count snap 1) 25) "recovered count != 25")))
                  (verify-rows-loop snap 0 25 base)))))))))))
 
-;; Test 2: WalSyncBuffered buffers up to 32 KiB, auto-flushes at 32 KiB, and sync=true override flushes immediately.
+;; Test 3: WalSyncBuffered buffers up to 32 KiB, auto-flushes at 32 KiB, and sync=true override flushes immediately.
 (def- test-buffered-threshold-and-override () -> i64 (!fs !fs-ro !exec !try)
   (let ((dir (mk-tmp-dir "buf_thresh")))
     (match (wal/wal-db-create dir "0123456789abcdef" (wal/WalSyncBuffered) 10000)
@@ -149,7 +150,7 @@
                     (let ((_c (assert-true (fx= (st/db-snap-count snap 1) 411) "override recovered count != 411")))
                       (verify-rows-loop snap 0 411 200))))))))))))))
 
-;; Test 3: Explicit wal-db-flush, wal-db-checkpoint, and wal-db-close flush cleanly with 100% exact replay.
+;; Test 4: Explicit wal-db-flush, wal-db-checkpoint, and wal-db-close flush cleanly with 100% exact replay.
 (def- test-flush-checkpoint-close () -> i64 (!fs !fs-ro !exec !try)
   (let ((dir (mk-tmp-dir "flush_ckpt_close")))
     (match (wal/wal-db-create dir "0123456789abcdef" (wal/WalSyncBuffered) 10000)
@@ -188,7 +189,7 @@
                                                      "close recovered count != 600")))
                                 (verify-rows-loop snap 0 600 300))))))))))))))))))))
 
-;; Test 4: Opus fd-reuse victim-file reproducer: 50 buffered commits -> forced wal-db-checkpoint failure
+;; Test 5: fd-reuse victim-file reproducer: 50 buffered commits -> forced wal-db-checkpoint failure
 ;; (ckpt.2.adbc is a directory) -> open a 23-byte victim file (reusing the closed wfd!) -> call wal-db-close
 ;; on the old stale handle db2 -> assert victim file is STILL 23 bytes AND its fd is STILL valid/readable!
 (def- test-checkpoint-failure-fencing () -> i64 (!fs !fs-ro !exec !try)
@@ -247,7 +248,7 @@
                                            "recover after failed checkpoint count != 50")))
                       (verify-rows-loop snap 0 50 400))))))))))))))
 
-;; Test 5: Exclusive LOCK rejects second writer; wal-db-create rejects existing MANIFEST even after close;
+;; Test 6: Exclusive LOCK rejects second writer; wal-db-create rejects existing MANIFEST even after close;
 ;; wal-db-open reopens and continues durable writes.
 (def- test-lock-and-reopen () -> i64 (!fs !fs-ro !exec !try)
   (let ((dir (mk-tmp-dir "lock_reopen")))
@@ -292,7 +293,7 @@
                                            "recover after reopen count != 50")))
                       (verify-rows-loop snap 0 50 500))))))))))))))
 
-;; Test 6: st/db-snap-bulk-put-rows rejects duplicate PKs consistently on BOTH empty and non-empty tables.
+;; Test 7: st/db-snap-bulk-put-rows rejects duplicate PKs consistently on BOTH empty and non-empty tables.
 (def- test-bulk-put-dup-consistency () -> i64
   (let ((s0 (st/db-empty-snap "0123456789abcdef")))
     (match (st/db-create-table s0 (test-schema))
@@ -323,6 +324,34 @@
                 ((res/Ok s3)
                  (assert-true (fx= (st/db-snap-count s3 1) 3) "non-empty unique bulk-put count != 3")))))))))))
 
+;; Loop helper calling wal-writer-open with an invalid offset rem times to prove immediate fencing and zero mmap leaks.
+(def- bad-off-open-loop ((fd i64) (off i64) (rem i64)) -> i64 (!fs !fs-ro)
+  (if (fx<= rem 0)
+    0
+    (let* ((w (wal/wal-writer-open fd off (wal/WalSyncBuffered) 32768))
+           (_a1 (assert-true (wal/wal-writer-fenced-p w) "wal-writer-open invalid file-off must be fenced"))
+           (_a2 (match (wal/wal-writer-append w "frame" nil)
+                  ((res/Ok _) (error "invalid file-off writer accepted append"))
+                  ((res/Err _) 0))))
+      (bad-off-open-loop fd off (fx- rem 1)))))
+
+;; Test 8: wal-writer-open rejects negative and past-EOF file-off fail-closed with zero mmap-slot leaks across 350 calls.
+(def- test-writer-open-bad-offset () -> i64 (!fs !fs-ro !exec)
+  (let* ((dir (mk-tmp-dir "bad_off"))
+         (path (cat dir "/wal.1.adbw"))
+         (_w (write-file path "012345678901234567890123456789012345"))
+         (fd (fd-open path 2 420))
+         (_a0 (assert-true (fx>= fd 0) "failed to open temp WAL file"))
+         (_lp1 (bad-off-open-loop fd -10 150))
+         (_lp2 (bad-off-open-loop fd 37 150))
+         (_lp3 (bad-off-open-loop fd 1099511627776 50))
+         (good (wal/wal-writer-open fd 36 (wal/WalSyncBuffered) 32768))
+         (_a3 (assert-true (not (wal/wal-writer-fenced-p good))
+                           "valid wal-writer-open failed after 350 invalid-offset calls (mmap leak)"))
+         (_cl (wal/wal-writer-close good))
+         (_rm (rm-tmp-dir dir)))
+    0))
+
 ;; Run all Wave 11-3 WAL durability, fencing, locking, reopen, and bulk-put tests.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((_t1 (test-immediate-modes (wal/WalSyncAlways) "sync_always" 100))
@@ -331,6 +360,7 @@
          (_t4 (test-flush-checkpoint-close))
          (_t5 (test-checkpoint-failure-fencing))
          (_t6 (test-lock-and-reopen))
-         (_t7 (test-bulk-put-dup-consistency)))
-    (print "[PASS] w11_wal_buf_test: sync=true, unbuffered, 32KiB buffered, checkpoint-fail fencing, LOCK+reopen, bulk-put dup consistency")
+         (_t7 (test-bulk-put-dup-consistency))
+         (_t8 (test-writer-open-bad-offset)))
+    (print "[PASS] w11_wal_buf_test: sync=true, unbuffered, 32KiB buffered, checkpoint-fail fencing, LOCK+reopen, bulk-put dup consistency, bad-offset fail-closed")
     0))
