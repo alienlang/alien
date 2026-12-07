@@ -103,7 +103,7 @@ pub fn xa_be_x64_bref_edge_movs(bref: Val, air_fn: Val, ctx: Val) -> Val {
                     vec![vec![sym("mov"), d, s]]
                 }
             } else {
-                let movs = xa_air_ra_resolve_parcopy(pairs, "r11");
+                let movs = xa_be_x64_resolve_parcopy_fr(pairs, fr);
                 if (pairp(movs) && al_eq(head(movs), sym("err"))) {
                     panic!("{}", concat("Edge parcopy error: ", nth(1, movs)));
                 } else {
