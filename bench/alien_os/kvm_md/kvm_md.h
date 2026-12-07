@@ -53,7 +53,11 @@
 #define KS_CHAN 0x3000 /* SMP request ring (+0) and reply ring (+0x200) */
 #define KS_SIZE 0x4000
 #define LEN_CAPS 256
-#define LEN_EP 224
+#define LEN_EP 232   /* ring, epoch header, then private receive result */
+#define EP_RESULT 224
+#define CH_RESULT 264 /* per-ring consumer result, separate from dequeue status */
+#define LEN_B_RESP_CTX (KS_EP_BA - KS_CAPS_B + LEN_EP)
+#define CAP0_A 0x100000000 /* generation 1, slot 0 */
 #define LEN_BM 1024
 #define LEN_MBOX 256
 #define LEN_CHAN 1024
@@ -64,6 +68,17 @@
 #define LEN_VQ 0x4000
 #define LEN_VIRTIO 0x200
 #define G_LAPIC 0xfee00000ULL
+/* Virtio queue memory layout (offsets in the vq slice): driver rings, the driver's private avail index
+ * and queue GPA, then the request header, status byte and the write and read sector buffers. */
+#define VQ_DESC 0
+#define VQ_AVAIL 128
+#define VQ_USED 256
+#define VQ_AI 512
+#define VQ_PA 520
+#define VQ_HDR 1024
+#define VQ_STATUS 1040
+#define VQ_WBUF 4096
+#define VQ_RBUF 4608
 
 /* Ring-3 window (per-domain PT index = (va >> 12) & 511). */
 #define U_BASE 0x40000000
@@ -105,9 +120,10 @@
 #define K_INVLPG_ARG 3  /* rax >= 0: invlpg the caller's a0 */
 #define K_INVLPG_FIX 4  /* invlpg the fixed VA in the descriptor's extra word */
 #define K_EXIT 5
-#define K_PF 6      /* fault: rax > 0 is a frame to zero, then iretq; rax < 0 is fatal */
-#define K_RESPAWN 7 /* fault: rax >= 0 rebuilt the domain; zero its frames, reset, return to peer */
+#define K_PF 6      /* fault: rax is a reserved frame to zero and publish, or a negative error */
+#define K_RESPAWN 7 /* fault: rax is the generation after preparing the replacement domain */
 #define K_BP_SKIP 8 /* fault floor: return from int3 (#BP) with iretq */
+#define K_SMP_REPLY 9 /* return status in rdx, and the reply in rax on success */
 
 /* TCB (user context saved on every kernel entry, plus scheduling and policy words). */
 #define T_RSP 0x00
@@ -128,7 +144,7 @@
 #define T_ERIP 0x78 /* entry rip/rsp a respawn restores */
 #define T_ERSP 0x80
 #define T_SWTCB 0x88 /* target TCB of this domain's IPC send */
-#define T_ZERO 0x90  /* pointer to the 3 frame addresses a respawn must zero */
+#define T_CAP0 0x90  /* current boot send handle, supplied in rsi on kernel return */
 #define TCB_SIZE 0x100
 
 /* Per-CPU block. */
@@ -152,6 +168,7 @@
 #define SYS_PROBE_PTE 8 /* TLB probe: retarget U_SHOOT's PTE without INVLPG */
 #define SYS_PROBE_INV 9 /* TLB probe: INVLPG U_SHOOT */
 #define SYS_PROBE_PTE_A 10 /* TLB probe: restore U_SHOOT's PTE to frame A without INVLPG */
+#define SYS_PROBE_VIO 11   /* virtio probe: a hostile Ring-0 driver submits malformed request `rdi` */
 #define NSYS 16
 #define SYS_EXIT 0x100
 #define SYS_ALIEN_TRAP 60 /* rt_prim_oob re-enters the stub from Ring 0 with rax=60, rdi=99 */

@@ -21,16 +21,7 @@
 #define CK_LEAF static inline __attribute__((always_inline)) CK_NOSSP
 #define CK_HANDLER static __attribute__((used, noinline)) CK_NOSSP
 
-/* Virtio queue memory layout (offsets in the vq slice) shared with the VMM device model. */
-#define VQ_DESC 0
-#define VQ_AVAIL 128
-#define VQ_USED 256
-#define VQ_AI 512
-#define VQ_PA 520
-#define VQ_HDR 1024
-#define VQ_STATUS 1040
-#define VQ_WBUF 4096
-#define VQ_RBUF 4608
+/* The virtio queue memory layout (VQ_* offsets in the vq slice) is in kvm_md.h. */
 #define POOL_BASE UINT64_C(0x2000000)
 #define DEMAND_LO INT64_C(0x40100000)
 #define DEMAND_HI INT64_C(0x40140000)
@@ -153,35 +144,56 @@ CK_LEAF int64_t c_ipc_ring_pop(uint8_t *ring, int64_t len) {
 }
 
 /* ---- Cross-address-space IPC ---- */
-CK_HANDLER int64_t c_sys_ep_send(int64_t msg, int64_t slot, const uint8_t *caps, int64_t lc, uint8_t *ep,
+CK_HANDLER int64_t c_sys_ep_send(int64_t msg, uint64_t handle, const uint8_t *caps, int64_t lc, uint8_t *ep,
                                  int64_t le) {
-    if (slot < 0 || slot > 7) return -1;
-    int64_t off = slot * 32;
+    uint32_t slot = (uint32_t)handle;
+    if (slot > 7) return -1;
+    int64_t off = (int64_t)slot * 32;
     if (lc < 32 || off > lc - 32) return -1;
-    if (ld16(caps, lc, off + 26) == 0) return -2;
-    if ((ld32(caps, lc, off + 16) & 1) == 0) return -3;
-    if (ld64(caps, lc, off) != ld32(ep, le, 216) || ld64(caps, lc, off + 8) != ld64(ep, le, 208)) return -4;
-    return c_ipc_ring_push(ep, le, msg, (uint64_t)slot, ld32(ep, le, 220), 8);
+    if (ld16(caps, lc, off + 26) != 1 || ld16(caps, lc, off + 24) != 1) return -2;
+    if ((ld32(caps, lc, off + 16) & CAP_SEND) == 0) return -3;
+    if (handle >> 32 != ld32(caps, lc, off + 20) || ld64(caps, lc, off) != ld32(ep, le, 216) ||
+        ld64(caps, lc, off + 8) != ld64(ep, le, 208)) return -4;
+    uint32_t head = ld32(ep, le, 0), tail = ld32(ep, le, 4);
+    if ((uint32_t)(tail - head) >= 8) return -5;
+    int64_t d = 16 + (tail & 7) * 24;
+    st64(ep, le, d, (uint64_t)msg);
+    st32(ep, le, d + 8, slot);
+    st32(ep, le, d + 12, ld32(ep, le, 220));
+    st64(ep, le, d + 16, UINT64_C(8) << 32);
+    st32(ep, le, 4, (uint32_t)(tail + 1));
+    return 0;
 }
 
 CK_HANDLER int64_t c_sys_ep_recv(int64_t a0, int64_t a1, uint8_t *ep, int64_t le, const uint8_t *p2, int64_t l2) {
     (void)a0, (void)a1, (void)p2, (void)l2;
-    return c_ipc_ring_pop(ep, le);
+    uint32_t head = ld32(ep, le, 0), tail = ld32(ep, le, 4);
+    if (head == tail) return -1;
+    if ((uint32_t)(tail - head) > 8) return -3;
+    st64(ep, le, EP_RESULT, ld64(ep, le, 16 + (head & 7) * 24));
+    st32(ep, le, 0, (uint32_t)(head + 1));
+    return 0;
+}
+
+/* Keeps the S1 narrowing trap probe independent of the wrapping K3 endpoint ring. */
+CK_HANDLER int64_t c_kmd_probe_u32(int64_t value, int64_t unused, uint8_t *ep, int64_t le) {
+    (void)unused;
+    st32(ep, le, 0, (uint64_t)value);
+    return 0;
 }
 
 /* ---- Memory management ---- */
 CK_HANDLER int64_t c_pf_demand(int64_t cr2, int64_t ev, uint8_t *bm, int64_t lb, uint8_t *pt, int64_t lp) {
     if (lp < 4096) return -6;
     if (((uint64_t)ev >> 32) != 14) return -1;
-    if ((ev & 5) != 4) return -2;
-    if (cr2 < DEMAND_LO || cr2 >= DEMAND_HI) return -3;
+    if (((uint32_t)ev & ~UINT32_C(2)) != 4) return -2;
+    if ((uint64_t)cr2 - DEMAND_LO >= DEMAND_HI - DEMAND_LO) return -3;
     int64_t off = (int64_t)(((uint64_t)cr2 >> 9) & 4088);
     if (ld64(pt, lp, off) & 1) return -4;
-    int64_t f = c_phys_alloc_frame(bm, lb);
+    if (lb != LEN_BM) return -5;
+    int64_t f = c_phys_alloc_frame(bm, LEN_BM);
     if (f < 0) return -5;
-    uint64_t pa = POOL_BASE + ((uint64_t)f << 12);
-    st64(pt, lp, off, c_pte_encode(pa, UPTE_FLAGS, 1));
-    return (int64_t)pa;
+    return (int64_t)(POOL_BASE + ((uint64_t)f << 12));
 }
 
 CK_HANDLER int64_t c_sys_unmap(int64_t va, int64_t a1, uint8_t *bm, int64_t lb, uint8_t *pt, int64_t lp) {
@@ -191,49 +203,83 @@ CK_HANDLER int64_t c_sys_unmap(int64_t va, int64_t a1, uint8_t *bm, int64_t lb, 
     int64_t off = (int64_t)(((uint64_t)va >> 9) & 4088);
     uint64_t pte = ld64(pt, lp, off);
     if ((pte & 513) != 513) return -2;
+    uint64_t fid = (c_pte_phys(pte) - POOL_BASE) >> 12;
+    if (lb != LEN_BM || fid >= POOL_FRAMES) return -3;
     st64(pt, lp, off, 0);
-    return c_phys_free_frame(bm, lb, (int64_t)((c_pte_phys(pte) - POOL_BASE) >> 12));
+    return c_phys_free_frame(bm, LEN_BM, (int64_t)fid);
+}
+
+/* The fixed user page table is private to the stopped vCPU. Remove every mapping before returning
+ * any owned frame; diagnose corrupt metadata without leaving subsequent entries mapped. */
+CK_LEAF int64_t c_dom_teardown(uint8_t *bm, uint8_t *dom, int64_t ld) {
+    int64_t bad = 0;
+    for (int64_t i = 0; i < 4096; i += 8) {
+        uint64_t pte = ld64(dom, ld, i);
+        if (!pte) continue;
+        st64(dom, ld, i, 0);
+        if ((pte & 513) == 513) {
+            uint64_t fid = (c_pte_phys(pte) - POOL_BASE) >> 12;
+            if (fid >= POOL_FRAMES) bad = -2;
+            else c_phys_free_frame(bm, LEN_BM, (int64_t)fid);
+        }
+    }
+    return bad;
+}
+
+/* Reserve all three frames or leave the post-teardown bitmap unchanged. */
+CK_LEAF int64_t c_dom_reserve(uint8_t *bm, uint8_t *dom, int64_t ld) {
+    int64_t fs = c_phys_alloc_frame(bm, LEN_BM);
+    if (fs < 0) return -3;
+    int64_t fd = c_phys_alloc_frame(bm, LEN_BM);
+    if (fd < 0) {
+        c_phys_free_frame(bm, LEN_BM, fs);
+        return -3;
+    }
+    int64_t fx = c_phys_alloc_frame(bm, LEN_BM);
+    if (fx < 0) {
+        c_phys_free_frame(bm, LEN_BM, fd);
+        c_phys_free_frame(bm, LEN_BM, fs);
+        return -3;
+    }
+    st64(dom, ld, 4144, POOL_BASE + ((uint64_t)fs << 12));
+    st64(dom, ld, 4152, POOL_BASE + ((uint64_t)fd << 12));
+    st64(dom, ld, 4160, POOL_BASE + ((uint64_t)fx << 12));
+    return 0;
 }
 
 CK_HANDLER int64_t c_dom_respawn(uint8_t *caps, int64_t lc, uint8_t *bm, int64_t lb, uint8_t *dom, int64_t ld) {
-    if (lc < 256 || ld < 4168) return -4;
-    for (int64_t off = 0; off <= 224; off += 32) { /* cap_revoke_slot on slots 0..7 */
+    if (lc < LEN_B_RESP_CTX || lb != LEN_BM || ld < 4168) return -4;
+    for (int64_t off = 0; off <= 224; off += 32) {
         uint64_t se = ld32(caps, lc, off + 20);
         st16(caps, lc, off + 26, 0);
         if (se < UINT32_MAX) st32(caps, lc, off + 20, se + 1);
     }
-    for (int64_t i = 0; i < 512; i += 8) {
-        uint64_t pte = ld64(dom, ld, i);
-        if (pte == 0) continue;
-        if ((pte & 513) == 513 &&
-            c_phys_free_frame(bm, lb, (int64_t)((c_pte_phys(pte) - POOL_BASE) >> 12)) < 0)
-            return -2;
-        st64(dom, ld, i, 0);
-    }
-    st64(dom, ld, 0, ld64(dom, ld, 4104));
-    st64(dom, ld, 8, ld64(dom, ld, 4112));
-    int64_t fs = c_phys_alloc_frame(bm, lb), fd = c_phys_alloc_frame(bm, lb), fx = c_phys_alloc_frame(bm, lb);
-    if (fs < 0 || fd < 0 || fx < 0) return -3;
-    uint64_t ps = POOL_BASE + ((uint64_t)fs << 12), pd = POOL_BASE + ((uint64_t)fd << 12),
-             px = POOL_BASE + ((uint64_t)fx << 12);
-    st64(dom, ld, 128, c_pte_encode(ps, UPTE_FLAGS, 1));
-    st64(dom, ld, 256, c_pte_encode(pd, UPTE_FLAGS, 1));
-    st64(dom, ld, 384, c_pte_encode(px, UPTE_FLAGS, 1));
-    st64(dom, ld, 4144, ps);
-    st64(dom, ld, 4152, pd);
-    st64(dom, ld, 4160, px);
-    st64(caps, lc, 0, ld64(dom, ld, 4120));
-    st64(caps, lc, 8, ld64(dom, ld, 4128));
-    st32(caps, lc, 16, ld64(dom, ld, 4136));
+    /* Both rings are quiescent. The supervisor owns the stable inbound endpoint; the outgoing
+     * endpoint is private to this domain's sending incarnation and gets a new epoch. */
+    st64(caps, lc, KS_EP_AB - KS_CAPS_B, 0);
+    st64(caps, lc, KS_EP_BA - KS_CAPS_B, 0);
+    st64(caps, lc, KS_EP_AB - KS_CAPS_B + EP_RESULT, 0);
+    st64(caps, lc, KS_EP_BA - KS_CAPS_B + EP_RESULT, 0);
+    st64(dom, ld, 4144, 0);
+    st64(dom, ld, 4152, 0);
+    st64(dom, ld, 4160, 0);
+    if (c_dom_teardown(bm, dom, ld) < 0) return -2;
+    uint64_t epoch = ld64(caps, lc, KS_EP_BA - KS_CAPS_B + 208), g = ld64(dom, ld, 4096);
+    if (epoch == UINT64_MAX || g >= INT64_MAX || ld32(caps, lc, 20) == UINT32_MAX) return -5;
+    if (c_dom_reserve(bm, dom, ld) < 0) return -3;
+    st64(caps, lc, KS_EP_BA - KS_CAPS_B + 208, epoch + 1);
+    st64(caps, lc, 0, ld32(caps, lc, KS_EP_BA - KS_CAPS_B + 216));
+    st64(caps, lc, 8, epoch + 1);
+    st32(caps, lc, 16, CAP_SEND);
     st16(caps, lc, 24, 1);
     st16(caps, lc, 26, 1);
-    uint64_t g = ld64(dom, ld, 4096) + 1;
-    st64(dom, ld, 4096, g);
-    return (int64_t)g;
+    st64(dom, ld, 4096, g + 1);
+    return (int64_t)(g + 1);
 }
 
 /* ---- Virtio-mmio block driver ---- */
 CK_LEAF int64_t c_blk_req(uint8_t *mmio, int64_t lm, uint8_t *vq, int64_t lv, int64_t pk) {
+    if (lm < 104 || lv < 1041) return -14;
     uint64_t pa = ld64(vq, lv, VQ_PA);
     int64_t ai = ld32(vq, lv, VQ_AI), wr = pk & 1, boff = wr ? VQ_WBUF : VQ_RBUF;
     st32(vq, lv, VQ_HDR, (uint64_t)wr);
@@ -322,8 +368,9 @@ CK_HANDLER int64_t c_sys_blk_init(int64_t a0, int64_t a1, uint8_t *mmio, int64_t
 /* ---- SMP: TLB shootdown and cross-core IPC over the xAPIC ---- */
 CK_HANDLER int64_t c_sys_tlb_shootdown(uint8_t *pte, int64_t lp, uint8_t *mbox, int64_t lb, uint8_t *lapic,
                                        int64_t ll) {
+    if (lp < 8 || lb < 80 || ll < 772) return -2;
     uint64_t seq = ld64(mbox, lb, 0) + 1;
-    uint64_t nw = (seq & 1) ? ld64(mbox, lb, 16) : ld64(mbox, lb, 8);
+    uint64_t nw = ld64(mbox, lb, 8 + (int64_t)((seq & 1) << 3));
     st64(pte, lp, 0, nw);
     io_st64(mbox, lb, 0, seq);
     FENCE_SEQ();
@@ -337,39 +384,41 @@ CK_HANDLER int64_t c_sys_tlb_shootdown(uint8_t *pte, int64_t lp, uint8_t *mbox, 
 
 CK_HANDLER int64_t c_ipi_tlb_ack(const uint8_t *target, int64_t lt, uint8_t *mbox, int64_t lb, uint8_t *lapic,
                                  int64_t ll) {
+    (void)lapic, (void)ll;
+    if (lt < 8 || lb < 80) return -2;
     uint64_t v = ld64(target, lt, 0), seq = io_ld64(mbox, lb, 0);
     st64(mbox, lb, 72, v);
     FENCE_REL();
     io_st64(mbox, lb, 64, seq);
-    io_st32(lapic, ll, 176, 0);
     return 0;
 }
 
 CK_LEAF int64_t c_chan_push(uint8_t *ch, int64_t lc, int64_t base, int64_t msg) {
     if (base < 0 || base > 512 || lc < 1024) return -1;
-    int64_t tail = (int64_t)ld64(ch, lc, base + 320), seen = (int64_t)ld64(ch, lc, base + 328);
-    if ((int64_t)((uint64_t)tail - (uint64_t)seen) >= 8) { /* wrapping difference, as in Alien-S */
-        seen = (int64_t)io_ld64(ch, lc, base + 256);
-        st64(ch, lc, base + 328, (uint64_t)seen);
-        if ((int64_t)((uint64_t)tail - (uint64_t)seen) >= 8) return -2;
+    uint64_t tail = ld64(ch, lc, base + 320), seen = ld64(ch, lc, base + 328);
+    if (tail - seen >= 8) {
+        seen = io_ld64(ch, lc, base + 256);
+        st64(ch, lc, base + 328, seen);
+        if (tail - seen >= 8) return -2;
     }
-    int64_t off = base + ((tail & 7) << 4);
+    int64_t off = base + (int64_t)((tail & 7) << 4);
     st64(ch, lc, off, (uint64_t)msg);
     FENCE_REL();
-    io_st64(ch, lc, off + 8, (uint64_t)tail + 1);
-    st64(ch, lc, base + 320, (uint64_t)tail + 1);
+    io_st64(ch, lc, off + 8, tail + 1);
+    st64(ch, lc, base + 320, tail + 1);
     return 0;
 }
 
 CK_LEAF int64_t c_chan_pop(uint8_t *ch, int64_t lc, int64_t base) {
     if (base < 0 || base > 512 || lc < 1024) return -2;
-    int64_t head = (int64_t)ld64(ch, lc, base + 256), off = base + ((head & 7) << 4);
-    if (io_ld64(ch, lc, off + 8) != (uint64_t)head + 1) return -1;
+    uint64_t head = ld64(ch, lc, base + 256);
+    int64_t off = base + (int64_t)((head & 7) << 4);
+    if (io_ld64(ch, lc, off + 8) != head + 1) return -1;
     FENCE_ACQ();
-    int64_t m = (int64_t)ld64(ch, lc, off);
+    st64(ch, lc, base + CH_RESULT, ld64(ch, lc, off));
     FENCE_REL();
-    io_st64(ch, lc, base + 256, (uint64_t)head + 1);
-    return m;
+    io_st64(ch, lc, base + 256, head + 1);
+    return 0;
 }
 
 CK_HANDLER int64_t c_sys_smp_call(int64_t msg, int64_t mode, uint8_t *ch, int64_t lc, uint8_t *lapic, int64_t ll) {
@@ -378,21 +427,19 @@ CK_HANDLER int64_t c_sys_smp_call(int64_t msg, int64_t mode, uint8_t *ch, int64_
         FENCE_SEQ();
         io_st32(lapic, ll, 768, 16449);
     }
-    for (int64_t k = 0; k < 100000000; ++k) {
-        int64_t r = c_chan_pop(ch, lc, 512);
-        if (r >= 0) return r;
-    }
+    for (int64_t k = 0; k < 100000000; ++k)
+        if (c_chan_pop(ch, lc, 512) == 0) return 0;
     return -2;
 }
 
 CK_HANDLER int64_t c_ipi_smp_serve(int64_t a0, int64_t a1, uint8_t *ch, int64_t lc, uint8_t *lapic, int64_t ll) {
-    (void)a0, (void)a1;
+    (void)a0, (void)a1, (void)lapic, (void)ll;
+    if (lc < 1024) return 0;
     int64_t n = 0;
-    for (int64_t m = c_chan_pop(ch, lc, 0); m >= 0; m = c_chan_pop(ch, lc, 0)) {
-        if (c_chan_push(ch, lc, 512, (int64_t)((uint64_t)m * 3 + 1)) < 0) return -1;
+    while (c_chan_pop(ch, lc, 0) == 0) {
+        if (c_chan_push(ch, lc, 512, (int64_t)(ld64(ch, lc, CH_RESULT) * 3 + 1)) < 0) return -1;
         ++n;
     }
-    io_st32(lapic, ll, 176, 0);
     return n;
 }
 
@@ -400,10 +447,9 @@ CK_HANDLER int64_t c_smp_poll_serve(int64_t a0, int64_t a1, uint8_t *ch, int64_t
                                     int64_t lq) {
     (void)a0, (void)a1;
     while (io_ld64(quit, lq, 0) == 0) {
-        int64_t m = c_chan_pop(ch, lc, 0);
-        if (m >= 0) {
-            if (c_chan_push(ch, lc, 512, (int64_t)((uint64_t)m * 3 + 1)) < 0) return -2;
-            return m;
+        if (c_chan_pop(ch, lc, 0) == 0) {
+            if (c_chan_push(ch, lc, 512, (int64_t)(ld64(ch, lc, CH_RESULT) * 3 + 1)) < 0) return -2;
+            return 0;
         }
     }
     return -1;
