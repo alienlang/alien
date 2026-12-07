@@ -1647,6 +1647,8 @@
     (xct-def-dsts c2 dsts r)))
 
 ;; Shared call logic for call/call.rt/tailcall/tailcall.rt: (values c result) with result nil when it never returns.
+;; A helper without a CT summary may still write public values through any pointer it reaches (an argument, or one
+;; stored in memory, such as `rt_b_vec_set`), so it drops every field slot: no exact slot value outlives the call.
 (def xct-do-call ((c xai-cfg-map) (op str) (args list) (dst str))
   (let* ((name (xct-sym-name (car args)))
          (avs (xct-opnds c (cdr args)))
@@ -1657,9 +1659,13 @@
       ((and (or (equal op "call") (equal op "tailcall")) (has (get c "fns") name)) (xct-call-fn c name avs))
       (t
        (bind (c2 r handled) (xct-rt-apply c name avs (cat (get c "fn") "@" dst) where)
-         (if (and (not handled) (xav-list-any-p (lambda (v) -> bool (xct-reach-secret-p c2 v)) avs))
-           (values (xct-viol c2 (cat where ": call to non-CT-summarized function " name " with secret input")) r)
-           (values c2 r)))))))
+         (cond
+           (handled (values c2 r))
+           ((xav-list-any-p (lambda (v) -> bool (xct-reach-secret-p c2 v)) avs)
+            (values (xct-viol c2 (cat where ": call to non-CT-summarized function " name " with secret input")) r))
+           (t (values (xav-list-fold (lambda ((acc xai-cfg-map) (id str)) -> xai-cfg-map (xct-fld-kill acc id))
+                                     c2 (map-keys (get c2 "fld")))
+                      r))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Level A terminators, block evaluation and fixpoint
