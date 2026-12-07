@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 157 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 158 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_l_return/5, xa_air_l_jump_result/5, xa_air_l_open_join_return/5, xa_air_l_res_to_vars/3, xa_air_l_pure_clo_ok_p/1, xa_air_l_clo_call_attrs/1, xa_air_l_is_case_default_p/1, xa_air_l_is_cond_default_p/3, xa_air_l_unwind_arenas_loop/3, xa_air_l_eval_seq/6, xa_air_l_cond_fixnum_and_sym/1, xa_air_l_cond_ref_sym/3, xa_air_l_known_opt_kind/3, xa_air_l_eval_cond/8, xa_air_l_eval_cond_at/8, xa_air_l_eval_cond_body/9, xa_air_l_cond_let_ok_p/3, xa_air_l_cond_let_binds_ok_p/2, xa_air_l_eval_cond_let/9, xa_air_l_eval_case_keys/7, xa_air_l_step_case_clause/9, xa_air_l_step_cond_clause/8, xa_air_l_ffi_inline_p/1, xa_air_l_emit_ffi_addr_ptr/1, xa_air_l_emit_ffi_addr_guard/5, xa_air_l_emit_ffi_val_guard/4, xa_air_l_emit_ffi_cold_join/5, xa_air_l_emit_ffi_scalar/3, xa_air_l_retguard_fact/1, xa_air_l_emit_call1_attrs/5, xa_air_l_emit_call1/4, xa_air_l_sacc_key/1, xa_air_l_sacc_note/3, xa_air_l_sacc_proven_p/4, xa_air_l_sacc_refine_field/3, xa_air_l_sacc_load/3, xa_air_l_emit_sacc_proven/4, xa_air_l_emit_sacc_checked/7, xa_air_l_emit_sacc_inline/4, xa_air_l_finish_args/6, xa_air_l_eval_args_last/7, xa_air_l_eval_args/6, xa_air_l_direct_callee_sym_p/3, xa_air_l_direct_callee_p/3, xa_air_l_arity_err/4, xa_air_l_plan_builtin_opts/8, xa_air_l_plan_builtin/7, xa_air_l_plan_call_opts/8, xa_air_l_plan_call/7, xa_air_l_eval_thread_step/7, xa_air_l_push_list_items/4, xa_air_l_push_cond_scan/2, xa_air_l_push_case_scan/2, xa_air_l_scan_setq_loop/2, xa_air_l_scan_setq_names/1, xa_air_l_push_bound_all/3, xa_air_l_push_let_bnd/4, xa_air_l_push_cond_bnd/3, xa_air_l_push_case_bnd/3, xa_air_l_collect_mkeys_loop/4, xa_air_l_union_mkeys_loop/3, xa_air_l_collect_setq_mkeys/3, xa_air_l_push_thread_bnd/3, xa_air_l_free_vars_loop/5, xa_air_l_seed_param_env_mut/5, xa_air_l_bind_body_params_mut/5, xa_air_l_emit_lam_caps_loop/5, xa_air_l_fresh_lam_name/3, xa_air_l_cap_vars_loop/2, xa_air_l_extract_lam_ret/1, xa_air_l_lower_lambda/4, xa_air_l_unbox_f64_loop/3, xa_air_l_store_raw_fields/5, xa_air_l_unwrap_tag_sym/1, xa_air_l_emit_raw_f64_struct/3, xa_air_l_unbox_i64_loop/3, xa_air_l_emit_raw_i64_struct/3, xa_air_l_emit_raw_known_f64_ref/3, xa_air_l_emit_raw_known_i64_ref/3, xa_air_l_known_raw_struct_nf/4, xa_air_l_known_struct_map/3, xa_air_l_uniq_param_map/3, xa_air_l_uniq_walk/4, xa_air_l_uniq_step/4, xa_air_l_uniq_sym_sh/4, xa_air_l_uniq_form_step/5, xa_air_l_uniq_bi_step/6, xa_air_l_uniq_cond_arms/5, xa_air_l_uniq_catch_all_p/4, xa_air_l_uniq_case_arms/3, xa_air_l_uniq_let_arm/3, xa_air_l_uniq_mvlet_arm/2, xa_air_l_uniq_plain_shadow/2, xa_air_l_uniq_let_shadow/3, xa_air_l_uniq_init_kind/1, xa_air_l_uniq_last/1, xa_air_l_emit_raw_checked_ref/4, xa_air_l_symcase_ascii_p/3, xa_air_l_symcase_byte_at/2, xa_air_l_symcase_key/3, xa_air_l_symcase_key3/4, xa_air_l_symcase_cands_loop/3, xa_air_l_symcase_clamp_cands_loop/3, xa_air_l_symcase_take/3, xa_air_l_symcase_pair_keys/5, xa_air_l_symcase_pair_keys3/6, xa_air_l_symcase_find_sels2/4, xa_air_l_symcase_find_sels1/3, xa_air_l_symcase_find_sels3/4, xa_air_l_symcase_find_sels/3, xa_air_l_symcase_next_pow2/2, xa_air_l_symcase_try_slots/5, xa_air_l_symcase_try_shifts/4, xa_air_l_symcase_try_mults/4, xa_air_l_symcase_try_ms/4, xa_air_l_symcase_solve/4, xa_air_l_symcase_prefix_slots/3, xa_air_l_symcase_prefix/2, xa_air_l_case_scan_keys/4, xa_air_l_case_scan_clauses/4, xa_air_l_case_filter_rem/4, xa_air_l_case_plan/1, xa_air_l_case_alloc_arms/4, xa_air_l_symcase_emit_byte/5, xa_air_l_symcase_emit_key/7, xa_air_l_symcase_build_slots/9, xa_air_l_symcase_emit_slot_blks/4, xa_air_l_symcase_emit_nonphf/5, xa_air_l_symcase_prefix_arms/8, xa_air_l_symcase_prefix_checks/5, xa_air_l_symcase_emit_prefix/7, xa_air_l_symcase_emit/6, xa_air_l_symcase_emit_phf/7, xa_air_l_case_fx_runs/2, xa_air_l_case_fx_merge/3, xa_air_l_case_fx_merge_pass/2, xa_air_l_case_fx_sort_loop/1, xa_air_l_case_fx_mk_arms/4, xa_air_l_case_fx_emit_bst/6, xa_air_l_case_fx_emit/7, xa_air_l_case_emit_rem_test/3, xa_air_l_case_emit_rem_chain/5, xa_air_l_step_sw_arm/10, xa_air_l_emit_case_plan/7, xa_air_l_emit_sb2_test/1, xa_air_l_emit_ffi_sb_gate/1, xa_air_l_emit_sb2_br/2]).
 
@@ -762,8 +762,24 @@ xa_air_l_emit_ffi_addr_ptr(Gr) ->
         al_cdr(Addr)
     ).
 
+%% Shared helper: from `(sum wp wo st)` produced by `xa-air-l-emit-ffi-addr-guard`, emit base `ptr`
+%% (`(l.i64.to.ptr (l.shr wp 3))`) and signed byte offset `(l.sar wo 3)` returning `(list ptr off st)`.
+% local
+xa_air_l_emit_ffi_base_off(Wp, Wo, St) ->
+    Base = xa_air_l_emit1("ffb", "i64", "l.shr", [[var, Wp], ['imm-i', 3]], St),
+    Ptr = xa_air_l_emit1_attrs(
+        "ffp",
+        "ptr",
+        "l.i64.to.ptr",
+        [[var, al_car(Base)]],
+        [["cap", "ffi"]],
+        al_cdr(Base)
+    ),
+    Off = xa_air_l_emit1("ffo", "i64", "l.sar", [[var, Wo], ['imm-i', 3]], al_cdr(Ptr)),
+    [al_car(Ptr), al_car(Off), al_cdr(Off)].
+
 %% Guard inline scalar FFI base pointer and offset as fixnums with `wp > 0` and non-wrapping sum; branch to
-%% `b-cold` on any edge case and leave the fast block open returning `(sum . st)`.
+%% `b-cold` on any edge case and leave the fast block open returning `(list sum wp wo st)`.
 xa_air_l_emit_ffi_addr_guard(Pv, Offv, AllowZeroSumP, BCold, St) ->
     Wpr = xa_air_l_emit1("fpw", "i64", "l.val.bits", [[var, Pv]], St),
     Wp = al_car(Wpr),
@@ -829,7 +845,7 @@ xa_air_l_emit_ffi_addr_guard(Pv, Offv, AllowZeroSumP, BCold, St) ->
         ),
         al_cdr(Bfast)
     ),
-    al_cons(Sum, xa_air_l_open_blk(al_car(Bfast), nil, nil, St4)).
+    [Sum, Wp, Wo, xa_air_l_open_blk(al_car(Bfast), nil, nil, St4)].
 
 %% Guard an inline FFI write value as a fixnum (and in `[0..255]` when `u8-p` is true), branching to
 %% `b-cold` on failure and returning `(wv . st)` in the open fast block.
@@ -884,7 +900,7 @@ xa_air_l_emit_ffi_i32(RtName, Pv, Offv, Vnames, BCold, BJoin, St0) ->
     case (RtName =:= "rt_ffi_write_i32") of
         true ->
             Gr = xa_air_l_emit_ffi_addr_guard(Pv, Offv, nil, BCold, St0),
-            Vr = xa_air_l_emit_ffi_val_guard(al_nth(2, Vnames), nil, BCold, al_cdr(Gr)),
+            Vr = xa_air_l_emit_ffi_val_guard(al_nth(2, Vnames), nil, BCold, al_nth(3, Gr)),
             Iv = xa_air_l_emit1("ffi", "i64", "l.sar", [[var, al_car(Vr)], ['imm-i', 3]], al_cdr(Vr)),
             Adj = xa_air_l_emit1("ffa", "i64", "l.add", [[var, al_car(Iv)], ['imm-i', 2147483648]], al_cdr(Iv)),
             Ok = xa_air_l_emit1("ffq", "b1", "l.ule", [[var, al_car(Adj)], ['imm-i', 6442450943]], al_cdr(Adj)),
@@ -898,11 +914,22 @@ xa_air_l_emit_ffi_i32(RtName, Pv, Offv, Vnames, BCold, BJoin, St0) ->
                 ),
                 al_cdr(Bok)
             ),
-            Ptr = xa_air_l_emit_ffi_addr_ptr(al_cons(al_car(Gr), xa_air_l_open_blk(al_car(Bok), nil, nil, St1))),
-            Wv = xa_air_l_emit1("ffw", "i32", "l.trunc", [['imm-type', "i32"], [var, al_car(Iv)]], al_cdr(Ptr)),
+            Bo = xa_air_l_emit_ffi_base_off(
+                al_nth(1, Gr),
+                al_nth(2, Gr),
+                xa_air_l_open_blk(al_car(Bok), nil, nil, St1)
+            ),
+            Wv = xa_air_l_emit1("ffw", "i32", "l.trunc", [['imm-type', "i32"], [var, al_car(Iv)]], al_nth(2, Bo)),
             Sts = xa_air_l_emit_0(
-                "l.store",
-                [['imm-type', "i32"], [var, al_car(Ptr)], ['imm-i', 0], [var, al_car(Wv)]],
+                "l.storex",
+                [
+                    ['imm-type', "i32"],
+                    [var, al_nth(0, Bo)],
+                    [var, al_nth(1, Bo)],
+                    ['imm-i', 1],
+                    ['imm-i', 0],
+                    [var, al_car(Wv)]
+                ],
                 al_cdr(Wv)
             ),
             Nr = xa_air_l_emit_nil(Sts),
@@ -913,13 +940,13 @@ xa_air_l_emit_ffi_i32(RtName, Pv, Offv, Vnames, BCold, BJoin, St0) ->
             xa_air_l_emit_ffi_cold_join(RtName, Vnames, BCold, BJoin, Stf);
         false ->
             Gr_1 = xa_air_l_emit_ffi_addr_guard(Pv, Offv, nil, BCold, St0),
-            Ptr_1 = xa_air_l_emit_ffi_addr_ptr(Gr_1),
+            Bo_1 = xa_air_l_emit_ffi_base_off(al_nth(1, Gr_1), al_nth(2, Gr_1), al_nth(3, Gr_1)),
             Wr = xa_air_l_emit1(
                 "ffw",
                 "i32",
-                "l.load",
-                [['imm-type', "i32"], [var, al_car(Ptr_1)], ['imm-i', 0]],
-                al_cdr(Ptr_1)
+                "l.loadx",
+                [['imm-type', "i32"], [var, al_nth(0, Bo_1)], [var, al_nth(1, Bo_1)], ['imm-i', 1], ['imm-i', 0]],
+                al_nth(2, Bo_1)
             ),
             Exop = case (RtName =:= "rt_ffi_read_i32") of
                 true -> "l.sext";
@@ -954,7 +981,14 @@ xa_air_l_emit_ffi_scalar(RtName, Vnames, St) ->
         true -> xa_air_l_emit_ffi_i32(RtName, Pv, Offv, Vnames, BCold, BJoin, St0);
         false -> case (RtName =:= "rt_ffi_ptr_add") of
             true -> Gr = xa_air_l_emit_ffi_addr_guard(Pv, Offv, true, BCold, St0),
-            Fwr = xa_air_l_emit1_attrs("ffx", "val", "l.fix.word", [[var, al_car(Gr)]], [["tag0", true]], al_cdr(Gr)),
+            Fwr = xa_air_l_emit1_attrs(
+                "ffx",
+                "val",
+                "l.fix.word",
+                [[var, al_car(Gr)]],
+                [["tag0", true]],
+                al_nth(3, Gr)
+            ),
             Stf = xa_air_l_close_blk(
                 xa_air_mk_term("jump", [['blk-ref', BJoin, [[var, al_car(Fwr)]]]], nil, nil),
                 al_cdr(Fwr)
@@ -962,13 +996,13 @@ xa_air_l_emit_ffi_scalar(RtName, Vnames, St) ->
             xa_air_l_emit_ffi_cold_join(RtName, Vnames, BCold, BJoin, Stf);
             false -> case ((RtName =:= "rt_ffi_read_i64") orelse (RtName =:= "rt_ffi_read_i64_fx")) of
                 true -> Gr_1 = xa_air_l_emit_ffi_addr_guard(Pv, Offv, nil, BCold, St0),
-                Ptr = xa_air_l_emit_ffi_addr_ptr(Gr_1),
+                Bo = xa_air_l_emit_ffi_base_off(al_nth(1, Gr_1), al_nth(2, Gr_1), al_nth(3, Gr_1)),
                 Raw = xa_air_l_emit1(
                     "ffv",
                     "i64",
-                    "l.load",
-                    [['imm-type', "i64"], [var, al_car(Ptr)], ['imm-i', 0]],
-                    al_cdr(Ptr)
+                    "l.loadx",
+                    [['imm-type', "i64"], [var, al_nth(0, Bo)], [var, al_nth(1, Bo)], ['imm-i', 1], ['imm-i', 0]],
+                    al_nth(2, Bo)
                 ),
                 Sh = xa_air_l_emit1("ffh", "i64", "l.shl", [[var, al_car(Raw)], ['imm-i', 3]], al_cdr(Raw)),
                 Chk = xa_air_l_emit1("ffk", "i64", "l.sar", [[var, al_car(Sh)], ['imm-i', 3]], al_cdr(Sh)),
@@ -998,12 +1032,19 @@ xa_air_l_emit_ffi_scalar(RtName, Vnames, St) ->
                 xa_air_l_emit_ffi_cold_join(RtName, Vnames, BCold, BJoin, Stf_1);
                 false -> case (RtName =:= "rt_ffi_write_i64") of
                     true -> Gr_2 = xa_air_l_emit_ffi_addr_guard(Pv, Offv, nil, BCold, St0),
-                    Vr = xa_air_l_emit_ffi_val_guard(al_nth(2, Vnames), nil, BCold, al_cdr(Gr_2)),
-                    Ptr_1 = xa_air_l_emit_ffi_addr_ptr(al_cons(al_car(Gr_2), al_cdr(Vr))),
-                    Iv = xa_air_l_emit1("ffi", "i64", "l.sar", [[var, al_car(Vr)], ['imm-i', 3]], al_cdr(Ptr_1)),
+                    Vr = xa_air_l_emit_ffi_val_guard(al_nth(2, Vnames), nil, BCold, al_nth(3, Gr_2)),
+                    Bo_1 = xa_air_l_emit_ffi_base_off(al_nth(1, Gr_2), al_nth(2, Gr_2), al_cdr(Vr)),
+                    Iv = xa_air_l_emit1("ffi", "i64", "l.sar", [[var, al_car(Vr)], ['imm-i', 3]], al_nth(2, Bo_1)),
                     Sts = xa_air_l_emit_0(
-                        "l.store",
-                        [['imm-type', "i64"], [var, al_car(Ptr_1)], ['imm-i', 0], [var, al_car(Iv)]],
+                        "l.storex",
+                        [
+                            ['imm-type', "i64"],
+                            [var, al_nth(0, Bo_1)],
+                            [var, al_nth(1, Bo_1)],
+                            ['imm-i', 1],
+                            ['imm-i', 0],
+                            [var, al_car(Iv)]
+                        ],
                         al_cdr(Iv)
                     ),
                     Nr = xa_air_l_emit_nil(Sts),
@@ -1014,13 +1055,13 @@ xa_air_l_emit_ffi_scalar(RtName, Vnames, St) ->
                     xa_air_l_emit_ffi_cold_join(RtName, Vnames, BCold, BJoin, Stf_2);
                     false -> case (RtName =:= "rt_ffi_read_u8") of
                         true -> Gr_3 = xa_air_l_emit_ffi_addr_guard(Pv, Offv, nil, BCold, St0),
-                        Ptr_2 = xa_air_l_emit_ffi_addr_ptr(Gr_3),
+                        Bo_2 = xa_air_l_emit_ffi_base_off(al_nth(1, Gr_3), al_nth(2, Gr_3), al_nth(3, Gr_3)),
                         Br = xa_air_l_emit1(
                             "ffb",
                             "i8",
-                            "l.load",
-                            [['imm-type', "i8"], [var, al_car(Ptr_2)], ['imm-i', 0]],
-                            al_cdr(Ptr_2)
+                            "l.loadx",
+                            [['imm-type', "i8"], [var, al_nth(0, Bo_2)], [var, al_nth(1, Bo_2)], ['imm-i', 1], ['imm-i', 0]],
+                            al_nth(2, Bo_2)
                         ),
                         Zr = xa_air_l_emit1("ffz", "i64", "l.zext", [['imm-type', "i64"], [var, al_car(Br)]], al_cdr(Br)),
                         Sh_1 = xa_air_l_emit1("ffh", "i64", "l.shl", [[var, al_car(Zr)], ['imm-i', 3]], al_cdr(Zr)),
@@ -1039,7 +1080,7 @@ xa_air_l_emit_ffi_scalar(RtName, Vnames, St) ->
                         xa_air_l_emit_ffi_cold_join(RtName, Vnames, BCold, BJoin, Stf_3);
                         false -> case (RtName =:= "rt_ffi_write_f64") of
                             true -> Gr_4 = xa_air_l_emit_ffi_addr_guard(Pv, Offv, nil, BCold, St0),
-                            Wvr = xa_air_l_emit1("fvw", "i64", "l.val.bits", [[var, al_nth(2, Vnames)]], al_cdr(Gr_4)),
+                            Wvr = xa_air_l_emit1("fvw", "i64", "l.val.bits", [[var, al_nth(2, Vnames)]], al_nth(3, Gr_4)),
                             Vtg = xa_air_l_emit1("fvt", "i64", "l.and", [[var, al_car(Wvr)], ['imm-i', 7]], al_cdr(Wvr)),
                             Vok1 = xa_air_l_emit1("fv1", "b1", "l.eq", [[var, al_car(Vtg)], ['imm-i', 5]], al_cdr(Vtg)),
                             Bv1 = xa_air_l_fresh_blk("ffvf_", al_cdr(Vok1)),
@@ -1091,11 +1132,18 @@ xa_air_l_emit_ffi_scalar(RtName, Vnames, St) ->
                                 )
                             ),
                             Payld = xa_air_l_emit1("fvf", "f64", "l.load", [['imm-type', "f64"], [var, al_car(Hp)], ['imm-i', 8]], St2o),
-                            Ptr_3 = xa_air_l_emit_ffi_addr_ptr(al_cons(al_car(Gr_4), al_cdr(Payld))),
+                            Bo_3 = xa_air_l_emit_ffi_base_off(al_nth(1, Gr_4), al_nth(2, Gr_4), al_cdr(Payld)),
                             Sts_1 = xa_air_l_emit_0(
-                                "l.store",
-                                [['imm-type', "f64"], [var, al_car(Ptr_3)], ['imm-i', 0], [var, al_car(Payld)]],
-                                al_cdr(Ptr_3)
+                                "l.storex",
+                                [
+                                    ['imm-type', "f64"],
+                                    [var, al_nth(0, Bo_3)],
+                                    [var, al_nth(1, Bo_3)],
+                                    ['imm-i', 1],
+                                    ['imm-i', 0],
+                                    [var, al_car(Payld)]
+                                ],
+                                al_nth(2, Bo_3)
                             ),
                             Nr_1 = xa_air_l_emit_nil(Sts_1),
                             Stf_4 = xa_air_l_close_blk(
@@ -1104,13 +1152,20 @@ xa_air_l_emit_ffi_scalar(RtName, Vnames, St) ->
                             ),
                             xa_air_l_emit_ffi_cold_join(RtName, Vnames, BCold, BJoin, Stf_4);
                             false -> Gr_5 = xa_air_l_emit_ffi_addr_guard(Pv, Offv, nil, BCold, St0),
-                            Vr_1 = xa_air_l_emit_ffi_val_guard(al_nth(2, Vnames), true, BCold, al_cdr(Gr_5)),
-                            Ptr_4 = xa_air_l_emit_ffi_addr_ptr(al_cons(al_car(Gr_5), al_cdr(Vr_1))),
-                            Iv_1 = xa_air_l_emit1("ffi", "i64", "l.shr", [[var, al_car(Vr_1)], ['imm-i', 3]], al_cdr(Ptr_4)),
+                            Vr_1 = xa_air_l_emit_ffi_val_guard(al_nth(2, Vnames), true, BCold, al_nth(3, Gr_5)),
+                            Bo_4 = xa_air_l_emit_ffi_base_off(al_nth(1, Gr_5), al_nth(2, Gr_5), al_cdr(Vr_1)),
+                            Iv_1 = xa_air_l_emit1("ffi", "i64", "l.shr", [[var, al_car(Vr_1)], ['imm-i', 3]], al_nth(2, Bo_4)),
                             Bv = xa_air_l_emit1("ffb", "i8", "l.trunc", [['imm-type', "i8"], [var, al_car(Iv_1)]], al_cdr(Iv_1)),
                             Sts_2 = xa_air_l_emit_0(
-                                "l.store",
-                                [['imm-type', "i8"], [var, al_car(Ptr_4)], ['imm-i', 0], [var, al_car(Bv)]],
+                                "l.storex",
+                                [
+                                    ['imm-type', "i8"],
+                                    [var, al_nth(0, Bo_4)],
+                                    [var, al_nth(1, Bo_4)],
+                                    ['imm-i', 1],
+                                    ['imm-i', 0],
+                                    [var, al_car(Bv)]
+                                ],
                                 al_cdr(Bv)
                             ),
                             Nr_2 = xa_air_l_emit_nil(Sts_2),
