@@ -212511,7 +212511,8 @@ mF U2 ^ !mF0 xA8w
     (xa-sb-put "rt_wasm_host_write" (list "i64"))
     (xa-sb-put "rt_wasm_host_read" (list "i64"))
     (xa-sb-put "rt_wasm_host_exit" nil)
-    (xa-sb-put "rt_wasm_clock_ns" (list "i64"))))
+    (xa-sb-put "rt_wasm_clock_ns" (list "i64"))
+    (xa-sb-put "rt_wasm_wall_ns" (list "i64"))))
 
 ;; Wasm emulation of the Linux syscalls the portable runtime issues, plus fail-closed reporting helpers.
 (def xa-be-wasm-rt-sys-routines ()
@@ -212641,10 +212642,10 @@ mF U2 ^ !mF0 xA8w
         (if (== (sar (shl ns 3) 3) ns) (ret (fix-word (shl ns 3))))
         (tailcall "rt_u64_to_val" ns)))
 
-    ;; Unix epoch seconds via WASI CLOCK_REALTIME (clock id 0), or -1 on error.
+    ;; Unix epoch seconds via WASI CLOCK_REALTIME (clock id 0), or -1 on error (always on hostless wasm32-unknown-unknown).
     (routine "rt_b_sys_wall_seconds" () -> (val)
       (call-void "rt_w1s_chk_cap" 1)
-      (let ((ns i64 (call "rt_wasm_clock_ns" 0)))
+      (let ((ns i64 (call "rt_wasm_wall_ns")))
         (if (< ns 0) (ret (fix-word -8)))
         (let ((sec i64 (sdiv ns 1000000000)))
           (if (and (>= sec 0) (== (sar (shl sec 3) 3) sec))
@@ -213384,6 +213385,7 @@ mF U2 ^ !mF0 xA8w
       (list "rt_wasm_host_read" (list "i64" "i64" "i64") (list "i64") (list 126 126 126) (list 126))
       (list "rt_wasm_host_exit" (list "i64") nil (list 126) nil)
       (list "rt_wasm_clock_ns" (list "i64") (list "i64") (list 126) (list 126))
+      (list "rt_wasm_wall_ns" nil (list "i64") nil (list 126))
       ;; Native-only sandbox/JIT/thread entry points: unreachable on wasm (those subsystems are capability-denied).
       (list "rt_sb_longjmp" (list "i64") nil (list 126) nil)
       (list "rt_jit_invoke_tramp" (list "i64" "i64" "i64" "i64" "i64" "i64" "i64") (list "val")
@@ -213530,6 +213532,14 @@ mF U2 ^ !mF0 xA8w
            (xa-be-wasm-asm nil
              (i32 (+ scr 48)) (i32 (+ scr 48)) (mem 41 3 0) (i64 1000) (op 124) (mem 55 3 0)
              (i32 (+ scr 48)) (mem 41 3 0)))))
+      ;; CLOCK_REALTIME ns for sys-wall-seconds: WASI clock 0, or -5 (no wall clock) on hostless builds.
+      ("rt_wasm_wall_ns"
+       (list nil
+         (if wasi
+           (xa-be-wasm-asm nil
+             (i32 0) (i64 1) (i32 (+ scr 48)) (call-fn "wasi_clock_time_get" mc)
+             (if 126) (i64 -5) (else) (i32 (+ scr 48)) (mem 41 3 0) (end))
+           (xa-obj-wasm-i64-const -5 nil))))
       ("rt_wasm_oob_trap" (list nil (xa-be-wasm-fatal-stub-body "rt_wasm_msg_oob" (len (xa-be-wasm-msg-oob)) mc)))
       ("rt_wasm_stack_trap" (list nil (xa-be-wasm-fatal-stub-body "rt_wasm_msg_stk" (len (xa-be-wasm-msg-stk)) mc)))
       ("rt_wasm_reset_state" (list (list 127) (xa-be-wasm-reset-state-body mc)))
