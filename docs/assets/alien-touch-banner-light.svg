@@ -19,6 +19,6 @@
     <path d="M 53 73 L 68 73" fill="none" stroke="#0f766e" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/>
     <path d="M 59 105 L 69 105" fill="none" stroke="#14b8a6" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/>
   </g>
-  <text x="118" y="61" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="40" font-weight="800" letter-spacing="2.6" fill="#1f2328">ALIENTOUCH</text>
+  <text x="118" y="61" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="40" font-weight="800" letter-spacing="2.6" fill="#1f2328">ALIEN TOUCH</text>
   <text x="120" y="96" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="500" letter-spacing="0.1" fill="#57606a">Native iOS UIKit, Android &amp; Web/PWA</text>
 </svg>
