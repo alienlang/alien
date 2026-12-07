@@ -1182,6 +1182,7 @@ static int rt_cublaslt_try_dispatch(RtState *st, const char *verb, char **toks, 
         cublasStatus_t status = lt->transform(lt->handle, lt->transpose, &alpha, first, hit->transpose_input,
                                               &beta, NULL, NULL, transposed, hit->first, st->cu.stream);
         if (status != CUBLAS_STATUS_SUCCESS) {
+            rt_cgraph_mark_failed(st);
             strcpy(errcode, "ERR_CUDA");
             snprintf(errbuf, errsz, "cublasLtMatrixTransform failed: status=%d", status);
             return -1;
@@ -1194,14 +1195,17 @@ static int rt_cublaslt_try_dispatch(RtState *st, const char *verb, char **toks, 
     if (status == CUBLAS_STATUS_SUCCESS)
         status = rt_lt_matmul(st, bufs, hit, first, a, out, &hit->algo, hit->workspace_size);
     if (status != CUBLAS_STATUS_SUCCESS) {
+        rt_cgraph_mark_failed(st);
         strcpy(errcode, "ERR_CUDA");
         snprintf(errbuf, errsz, "cublasLtMatmul failed: status=%d", status);
         return -1;
     }
     st->cublas_calls++;
     if (key.ep == RT_LT_SILU_BIAS &&
-        !rt_cr8_silu_inplace(st, d->dev_ptr, (int64_t)key.m * key.n, key.dtype, errcode, errbuf, errsz))
+        !rt_cr8_silu_inplace(st, d->dev_ptr, (int64_t)key.m * key.n, key.dtype, errcode, errbuf, errsz)) {
+        rt_cgraph_mark_failed(st);
         return -1;
+    }
     return 1;
 }
 

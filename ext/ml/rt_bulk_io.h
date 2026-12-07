@@ -1556,14 +1556,14 @@ static void rt_bulk_prefetch_output(RtState *st, CUdeviceptr src, size_t nbytes,
  * so a serving run needs no separate download round trip. The DMA lands in pinned staging when available.
  * On any failure the reply is left as the plain line and the client downloads the handle itself. */
 static uint32_t rt_bulk_shm_append_output(RtState *st, uint8_t *resp, uint32_t n, uint32_t cap) {
-    if (n < 6u || memcmp(resp, "OK ", 3) != 0 || resp[n - 1u] != '\n' || st->poisoned || st->cu.is_capturing) return n;
+    if (n > cap || n < 6u || memcmp(resp, "OK ", 3) != 0 || resp[n - 1u] != '\n' || st->poisoned || st->cu.is_capturing) return n;
     uint32_t i = 3u;
     while (i < n && resp[i] >= '0' && resp[i] <= '9') ++i;
     if (i == 3u || i >= n || resp[i] != ' ') return n;
     uint64_t h = 0;
     uint32_t d = ++i;
     while (i < n && resp[i] >= '0' && resp[i] <= '9' && h <= (UINT64_MAX - 9u) / 10u) h = h * 10u + (uint64_t)(resp[i++] - '0');
-    if (i == d || (resp[i] != ' ' && resp[i] != '\n')) return n;
+    if (i == d || i >= n || (resp[i] != ' ' && resp[i] != '\n')) return n;
     RtSlot *s = rt_lookup_handle(st, h);
     if (!s || s->nbytes > RT_BULK_DL_INLINE || s->nbytes > (size_t)cap - n) return n;
     if (rt_bulk_prefetch.bytes && rt_bulk_prefetch.h == h && rt_bulk_prefetch.bytes == s->nbytes && rt_bulk_stage.ptr) {

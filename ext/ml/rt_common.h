@@ -1251,8 +1251,14 @@ static inline bool rt_cgraph_uses_live(const RtState *st, RtGraphUses u) {
 
 #define RT_CUDA_ERROR_OUT_OF_MEMORY 2
 
-static const RtSlot *g_rt_l3_sem_slot;
-static bool g_rt_l3_sem_dirty = true;
+#if defined(__GNUC__) || defined(__clang__)
+#define RT_MAYBE_UNUSED __attribute__((unused))
+#else
+#define RT_MAYBE_UNUSED
+#endif
+
+RT_MAYBE_UNUSED static const RtSlot *g_rt_l3_sem_slot;
+RT_MAYBE_UNUSED static bool g_rt_l3_sem_dirty = true;
 
 static inline CUresult rt_cuda_retry_oom(RtState *st, CUdeviceptr *p, size_t alloc, CUresult r) {
     if (r != RT_CUDA_ERROR_OUT_OF_MEMORY || st->cu.is_capturing || st->cu_pool_len == 0) return r;
