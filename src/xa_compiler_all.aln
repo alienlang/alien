@@ -131818,13 +131818,16 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
 ;;; two-latch headers and xa-air-opt-lv-s-try for single-latch loops its families 1-5 miss).
 ;;;
 ;;; Source-unrolled two-latch loops (a 4x main arm plus a one-step remainder arm) and single-latch loops with offset
-;;; indices or deeper `+ - * /` and `f64` sqrt trees: stores to consecutive `f64`/`i64` elements whose values are
-;;; isomorphic trees of offset loads, invariants and vector-mappable ops become 128-bit SLP code (a single-latch loop
-;;; runs two iterations per vector step), other two-latch main arms without `f64` accumulators a check-free scalar
-;;; trace. One dispatch per loop entry hoists every bounds, writability and sandbox check with overflow-checked endpoint
-;;; arithmetic and tests pointer inequality; the vector loop exits into the untouched original loop, so every trip count
-;;; is bit-identical to -O1. Only `val` vector bases are vectorized, and a dispatch that hoists a writability probe is
-;;; an `lv-wdisp` block in front of an `lv-wfh` vector header, so ACR revocation (xa-air-opt-loop-unforce-fn) undoes it.
+;;; indices or deeper `+ - * /` and `f64` sqrt trees: stores to consecutive `f64`/`i64` elements of one to four distinct
+;;; vectors whose values are isomorphic trees of offset loads, invariants and vector-mappable ops become 128-bit SLP
+;;; code (a single-latch loop runs two iterations per vector step), other two-latch main arms without `f64`
+;;; accumulators a check-free scalar trace. One dispatch per loop entry hoists every bounds, writability and sandbox
+;;; check with overflow-checked endpoint arithmetic, tests pointer inequality between every stored vector and every
+;;; other stored or loaded vector, and broadcasts each invariant once (an `f64` add or mul with an invariant first
+;;; operand takes the hoisted broadcast second once the dispatch proves the scalar no NaN); the vector loop exits into
+;;; the untouched original loop, so every trip count is bit-identical to -O1. Only `val` vector bases are vectorized,
+;;; and a dispatch that hoists a writability probe is an `lv-wdisp` block in front of an `lv-wfh` vector header, so ACR
+;;; revocation (xa-air-opt-loop-unforce-fn) undoes it.
 
 ;;; ============================================================================
 ;;; 1. Unrolled Lane-Group Loops: Hot-Path Trace & SLP (Two-Latch Main Arms, Single-Latch Lanes)
@@ -131835,12 +131838,13 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
 ;;; walked along its hot path: every branch must be a bounds check `(l.ult I N)`, a `sandbox != 2` test or an
 ;;; `rt_w1d_vec_writable` probe whose other arm is cold. The walk yields a straight-line trace of one main-arm
 ;;; iteration. A new loop `X <= L - k` in front of the untouched original header runs either the SLP form of the trace
-;;; (stores grouped into consecutive lanes whose values are isomorphic trees of loads, invariants and `+ - *`, plus
-;;; `f64` divide and square root, emitted as 128-bit vector ops with every load before every store) or the trace itself
-;;; with all checks removed (not for loops that carry `f64` accumulators), then enters the original header with the live
-;;; state. The dispatch evaluates every check index at both IV endpoints with overflow-flagged arithmetic, so each
-;;; intermediate value is exact and monotone in the IV, probes writability once per stored vector, and requires pointer
-;;; inequality between the stored vector and every other vector an SLP body loads.
+;;; (stores grouped per vector into consecutive lanes whose values are isomorphic trees of loads, invariants and
+;;; `+ - *`, plus `f64` divide and square root, emitted as 128-bit vector ops with every load before every store) or the
+;;; trace itself with all checks removed (not for loops that carry `f64` accumulators), then enters the original header
+;;; with the live state. The dispatch evaluates every check index at both IV endpoints with overflow-flagged arithmetic,
+;;; so each intermediate value is exact and monotone in the IV, probes writability once per stored vector, and requires
+;;; pointer inequality between each stored vector and every other vector an SLP body loads or stores. A body of several
+;;; lane groups (and one with commuted broadcasts) must fit 14 XMM and, for several groups, 11 GPR values.
 
 ;; Normalized relation (rel . t-on-true) of a header comparison `cop` read as `A rel B` with A its first operand, or
 ;; its second when `swapped` (`(l.lt B A)` is `not (A <= B)`); nil for any other opcode.
@@ -132615,22 +132619,105 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
     ((and (fx< (nth 0 (car es)) pos) (fx= (nth 5 (car es)) c)) nil)
     (t (xa-air-opt-lv-slp-unwritten-p (cdr es) pos c))))
 
-;; Alias and coverage screen of the load leaves `ls`: every index must be one a hoisted bounds check proves (`chk`
-;; holds the checked index keys), a load from the stored vector `dterm` must use its root `droot` at a byte position
-;; aligned with the stores (c0 modulo 8) that no earlier trace store wrote; other vectors are collected (deduplicated)
-;; for the dispatch's pointer inequality tests. Returns (positions . src-operands) or nil.
-(def xa-air-opt-lv-slp-alias (ls es dterm droot (c0 i64) chk poss srcs)
+;; Same-vector screen of load leaf `x` against the lane group `gr` (#(g lanes dterm droot trees es c0 early)) whose
+;; vector it reads, every vector load running before every vector store: the load must use the group's root at a byte
+;; position aligned with its stores (c0 modulo 8) and, in a two-latch trace ('u), read an element no earlier store of
+;; the group wrote; in a single-latch trace ('s, `u` iterations per vector step, one store) the element the store of
+;; iteration t writes is read by iteration t + k only for k outside 1..u-1, and for k = 0 the load comes first.
+(def xa-air-opt-lv-ms-same-p (x gr mode (u i64))
+  (let* ((e (car (vec-ref gr 5)))
+         (dc (fx- (vec-ref gr 6) (nth 3 x)))
+         (k (fx/ dc 8)))
+    (and (equal (nth 2 x) (vec-ref gr 3)) (fx= (fxand dc 7) 0)
+         (if (eq mode 'u)
+           (xa-air-opt-lv-slp-unwritten-p (vec-ref gr 5) (nth 6 x) (nth 3 x))
+           (not (or (and (fx>= k 1) (fx< k u)) (and (fx= k 0) (fx> (nth 6 x) (nth 0 e)))))))))
+
+;; Vector pair list `ps` with the unordered pair (a . b) added unless present.
+(def xa-air-opt-lv-pair+ (a b ps)
+  (if (or (xa-air-opt-lv-mem-op-p (cons a b) ps) (xa-air-opt-lv-mem-op-p (cons b a) ps)) ps (cons (cons a b) ps)))
+
+;; Load leaf `x` against the lane groups `gs`: a group whose vector it reads must pass xa-air-opt-lv-ms-same-p, every
+;; other group's vector is paired with the load's vector for a dispatch inequality test. Returns the pairs or 'no.
+(def xa-air-opt-lv-ms-x (x gs mode (u i64) ps)
+  (cond
+    ((null gs) ps)
+    ((equal (nth 1 x) (vec-ref (car gs) 2))
+     (if (xa-air-opt-lv-ms-same-p x (car gs) mode u) (xa-air-opt-lv-ms-x x (cdr gs) mode u ps) 'no))
+    (t (xa-air-opt-lv-ms-x x (cdr gs) mode u
+         (xa-air-opt-lv-pair+ (list 'var (nth 1 (vec-ref (car gs) 2))) (list 'var (nth 1 (nth 1 x))) ps)))))
+
+;; Alias and coverage screen of the load leaves `ls` against the lane groups `gs` (xa-air-opt-lv-ms-x): in a two-latch
+;; trace every load index must be one a hoisted bounds check proves (`chk` holds the checked index keys), in a
+;; single-latch one every load must advance 8 bytes per iteration (IV raw step `c`). Returns (positions . pairs) or nil.
+(def xa-air-opt-lv-ms-alias (ls gs mode cx (c i64) (u i64) chk poss ps)
   (if (null ls)
-    (cons poss srcs)
+    (cons poss ps)
     (let* ((x (car ls))
-           (same (equal (nth 1 x) dterm))
-           (op (list 'var (nth 1 (nth 1 x)))))
-      (if (or (not (has chk (str (nth 7 x))))
-              (and same (not (and (equal (nth 2 x) droot) (fx= (fxand (fx- (nth 3 x) c0) 7) 0)
-                                  (xa-air-opt-lv-slp-unwritten-p es (nth 6 x) (nth 3 x))))))
-        nil
-        (xa-air-opt-lv-slp-alias (cdr ls) es dterm droot c0 chk (put poss (nth 6 x) t)
-          (if (or same (xa-air-opt-lv-mem-op-p op srcs)) srcs (cons op srcs)))))))
+           (ok (if (eq mode 'u) (has chk (str (nth 7 x))) (equal (xa-air-opt-lv-dv (nth 2 x) cx c 0) 8)))
+           (p2 (if ok (xa-air-opt-lv-ms-x x gs mode u ps) 'no)))
+      (if (eq p2 'no) nil (xa-air-opt-lv-ms-alias (cdr ls) gs mode cx c u chk (put poss (nth 6 x) t) p2)))))
+
+;; Inequality pairs `ps` extended with every pair of lane-group vectors (`rest` the groups after the first of `gs`):
+;; 'no when two groups store the same vector, which a dispatch could not order.
+(def xa-air-opt-lv-ms-gpairs (gs rest ps)
+  (cond
+    ((null gs) ps)
+    ((null rest) (xa-air-opt-lv-ms-gpairs (cdr gs) (if (pairp (cdr gs)) (cdr (cdr gs)) nil) ps))
+    ((equal (vec-ref (car gs) 2) (vec-ref (car rest) 2)) 'no)
+    (t (xa-air-opt-lv-ms-gpairs gs (cdr rest)
+         (xa-air-opt-lv-pair+ (list 'var (nth 1 (vec-ref (car gs) 2))) (list 'var (nth 1 (vec-ref (car rest) 2))) ps)))))
+
+;; Value trees of every lane group of `gs`, appended in group order.
+(def xa-air-opt-lv-ms-trees (gs acc)
+  (if (null gs) acc (xa-air-opt-lv-ms-trees (cdr gs) (append acc (vec-ref (car gs) 4)))))
+
+;; True when a load leaf of `ls` reads vector `dterm`.
+(def xa-air-opt-lv-ms-ld-p (ls dterm)
+  (cond ((null ls) nil) ((equal (nth 1 (car ls)) dterm) t) (t (xa-air-opt-lv-ms-ld-p (cdr ls) dterm))))
+
+;; Lane groups `gs` with field 7 set: true when a single-latch group's vector no later group's value trees load, so its
+;; stores may follow its own values at once (other vectors are proven distinct); two-latch groups store last.
+(def xa-air-opt-lv-ms-early (gs mode acc)
+  (if (null gs)
+    (reverse acc)
+    (let* ((gr (car gs))
+           (ok (and (eq mode 's)
+                    (not (xa-air-opt-lv-ms-ld-p (car (xa-air-opt-lv-vt-leaves (xa-air-opt-lv-ms-trees (cdr gs) nil) nil nil))
+                           (vec-ref gr 2))))))
+      (xa-air-opt-lv-ms-early (cdr gs) mode
+        (cons (vec (vec-ref gr 0) (vec-ref gr 1) (vec-ref gr 2) (vec-ref gr 3) (vec-ref gr 4) (vec-ref gr 5) (vec-ref gr 6) ok)
+              acc)))))
+
+;; Invariant first operands (deduplicated) of the `v.add`/`v.mul` nodes of the value trees in worklist `wl`: the body
+;; may commute such a node so its hoisted broadcast is the second operand once the dispatch proves the scalar no NaN
+;; (with at most one NaN operand, IEEE-754 `+` and `*` give the same bits in either order).
+(def xa-air-opt-lv-nn-scan (wl acc)
+  (cond
+    ((null wl) acc)
+    ((null (car wl)) (xa-air-opt-lv-nn-scan (cdr wl) acc))
+    ((eq (car (car wl)) 'o)
+     (let* ((x (car wl))
+            (a (nth 2 x))
+            (hit (and (or (equal (nth 1 x) "v.add") (equal (nth 1 x) "v.mul")) (eq (car a) 'i)
+                      (not (xa-air-opt-lv-mem-op-p (nth 1 a) acc)))))
+       (xa-air-opt-lv-nn-scan (cons (nth 2 x) (cons (nth 3 x) (cdr wl))) (if hit (cons (nth 1 a) acc) acc))))
+    ((eq (car (car wl)) 'u) (xa-air-opt-lv-nn-scan (cons (nth 2 (car wl)) (cdr wl)) acc))
+    (t (xa-air-opt-lv-nn-scan (cdr wl) acc))))
+
+;; Plan #(ety u groups pairs invs mode nn) of the lane groups `gs` (nil on failure) whose load leaves pass the alias
+;; and coverage screen (xa-air-opt-lv-ms-alias, `lds` the trace loads) and whose vectors are pairwise distinct: `pairs`
+;; are the vector pairs the dispatch proves unequal, `invs` the invariant leaves it broadcasts and `nn` the `f64`
+;; scalars a commuted add or mul needs proven NaN-free (xa-air-opt-lv-nn-scan).
+(def xa-air-opt-lv-ms-plan (gs ety (u i64) mode cx (c i64) chk lds)
+  (let* ((ts (if (null gs) nil (xa-air-opt-lv-ms-trees gs nil)))
+         (lv (if (null gs) nil (xa-air-opt-lv-vt-leaves ts nil nil)))
+         (gp (if (null gs) 'no (xa-air-opt-lv-ms-gpairs gs (cdr gs) nil)))
+         (al (if (eq gp 'no) nil (xa-air-opt-lv-ms-alias (car lv) gs mode cx c u chk (map) gp))))
+    (if (or (null al) (not (fx= (map-len (car al)) (map-len lds))))
+      nil
+      (vec ety u (xa-air-opt-lv-ms-early gs mode nil) (cdr al) (cdr lv) mode
+           (if (equal ety "f64") (xa-air-opt-lv-nn-scan ts nil) nil)))))
 
 ;; Map of the resolved index operands (as strings) of the bounds checks among `chks`.
 (def xa-air-opt-lv-slp-chk (chks pb m)
@@ -132654,28 +132741,48 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
     ((equal a (car xs)) t)
     (t (xa-air-opt-lv-mem-op-p a (cdr xs)))))
 
-;; SLP plan #(ety g lanes dterm droot srcs invs 'u) of a trace with walk state `ws`: its stores form one lane group of
-;; g = 2..16 (even) 8-byte lanes (xa-air-opt-lv-slp-lanes) whose value trees are isomorphic with loads advancing by
-;; lane, every trace load is such a leaf, every store and load index is a hoisted bounds-check index (so the dispatch
-;; proved it overflow-free) and the alias screen passes; `srcs` are the other loaded vectors and `invs` the invariant
-;; leaves to broadcast. Else nil.
+;; Store entries `es` (in trace order) partitioned by element type, vector, root, scale and displacement into lane-group
+;; candidates, in first-seen order (`keys` reversed), entries in trace order.
+(def xa-air-opt-lv-slp-part (es keys m)
+  (if (null es)
+    (xa-air-opt-lv-slp-part-out keys m nil)
+    (let* ((e (car es))
+           (k (str (list (nth 2 e) (nth 3 e) (nth 4 e) (nth 6 e) (nth 7 e)))))
+      (xa-air-opt-lv-slp-part (cdr es) (if (has m k) keys (cons k keys)) (put m k (cons e (get m k)))))))
+
+;; Partitions of `m` for the reversed key list `rk`, returned in first-seen order with entries in trace order.
+(def xa-air-opt-lv-slp-part-out (rk m acc)
+  (if (null rk) acc (xa-air-opt-lv-slp-part-out (cdr rk) m (cons (reverse (get m (car rk))) acc))))
+
+;; Lane groups #(g lanes dterm droot trees es c0 early) of the store partitions `ps` of a two-latch trace: each is
+;; g = 2..16 (even) 8-byte lanes of element type `ety` (xa-air-opt-lv-slp-lanes) whose value trees are isomorphic with
+;; loads advancing by lane. Returns the groups in order or nil.
+(def xa-air-opt-lv-slp-gbuild (ps cx ety lds acc)
+  (if (null ps)
+    (reverse acc)
+    (let* ((es (car ps))
+           (g (xa-list-len es))
+           (first (xa-air-opt-lv-slp-min (cdr es) (car es)))
+           (lanes (if (and (fx>= g 2) (fx<= g 16) (fx= (fxand g 1) 0) (equal (nth 2 first) ety))
+                    (xa-air-opt-lv-slp-lanes es first (nth 5 first) g (map))
+                    nil))
+           (t0 (if (null lanes) nil (xa-air-opt-lv-vt (nth 8 (get lanes 0)) cx ety lds 0)))
+           (ts (if (null t0) nil (xa-air-opt-lv-slp-trees lanes 1 g cx ety lds t0 (list t0)))))
+      (if (null ts)
+        nil
+        (xa-air-opt-lv-slp-gbuild (cdr ps) cx ety lds
+          (cons (vec g lanes (nth 3 first) (nth 4 first) ts es (nth 5 first) nil) acc))))))
+
+;; SLP plan (xa-air-opt-lv-ms-plan) of a two-latch trace with walk state `ws`: its stores form one to four lane groups
+;; over distinct vectors (one group per stored vector) of one element type, every store and load index is a hoisted
+;; bounds-check index (so the dispatch proved it overflow-free) and every trace load is a leaf of a value tree. Else nil.
 (def xa-air-opt-lv-slp-plan (ws cx)
   (let* ((es (xa-air-opt-lv-slp-ents (reverse (vec-ref ws 4)) cx nil))
-         (g (xa-list-len es))
-         (first (if (pairp es) (xa-air-opt-lv-slp-min (cdr es) (car es)) nil))
          (chk (xa-air-opt-lv-slp-chk (vec-ref ws 5) (vec-ref ws 1) (map)))
-         (lanes (if (and (pairp es) (fx>= g 2) (fx<= g 16) (fx= (fxand g 1) 0) (xa-air-opt-lv-slp-st-chk-p es chk))
-                  (xa-air-opt-lv-slp-lanes es first (nth 5 first) g (map))
-                  nil))
-         (ety (if (null first) "" (nth 2 first)))
-         (lds (vec-ref ws 3))
-         (t0 (if (null lanes) nil (xa-air-opt-lv-vt (nth 8 (get lanes 0)) cx ety lds 0)))
-         (ts (if (null t0) nil (xa-air-opt-lv-slp-trees lanes 1 g cx ety lds t0 (list t0))))
-         (lv (if (null ts) nil (xa-air-opt-lv-vt-leaves ts nil nil)))
-         (al (if (null ts) nil (xa-air-opt-lv-slp-alias (car lv) es (nth 3 first) (nth 4 first) (nth 5 first) chk (map) nil))))
-    (if (or (null al) (not (fx= (map-len (car al)) (map-len lds))))
-      nil
-      (vec ety g lanes (nth 3 first) (nth 4 first) (cdr al) (cdr lv) 'u))))
+         (ety (if (pairp es) (nth 2 (car es)) ""))
+         (ps (if (and (pairp es) (xa-air-opt-lv-slp-st-chk-p es chk)) (xa-air-opt-lv-slp-part es nil (map)) nil))
+         (gs (if (and (pairp ps) (fx<= (xa-list-len ps) 4)) (xa-air-opt-lv-slp-gbuild ps cx ety (vec-ref ws 3) nil) nil)))
+    (xa-air-opt-lv-ms-plan gs ety 0 'u cx 0 chk (vec-ref ws 3))))
 
 ;; Byte offset `idx * sc + off` of renamed element index `idx` (`sc` 1 or 8): returns (opnd . ms).
 (def xa-air-opt-lv-sv-boff (idx (sc i64) (off i64) env pb ms fx)
@@ -132706,22 +132813,38 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
          (if (null e) nil (cons (car e) (vec (vec-ref (cdr e) 0) (vec-ref (cdr e) 1) (put (vec-ref (cdr e) 2) (nth 1 r) (car e))))))))))
 
 ;; Unary- and binary-op case of xa-air-opt-lv-sv (operand order kept, so NaN payload selection matches the scalar
-;; op). An invariant first operand of a binary op is re-broadcast in the body (xa-air-opt-lv-sv-rebc).
+;; op). A commutable op whose first operand has a hoisted broadcast (xa-air-opt-lv-sv-comm-p) takes it as its second
+;; operand; any other invariant first operand of a binary op is re-broadcast in the body (xa-air-opt-lv-sv-rebc).
 (def xa-air-opt-lv-sv-op (r cx env bm lds vty ms (d i64))
   (let* ((ins (xa-air-opt-loop-def (nth 1 r) (vec-ref cx 1)))
          (args (if (null ins) nil (xa-air-inst-args ins)))
          (vop (if (null ins) nil (xa-air-opt-lv-map-vop (xa-air-opt-licm-opstr (xa-air-inst-op ins)) (nth 1 vty))))
          (un (equal vop "v.sqrt"))
          (ok (and (not (null vop)) (fx= (xa-list-len args) (if un 1 2))))
-         (rb (if (and ok (not un)) (xa-air-opt-lv-sv-rebc (nth 0 args) cx env bm vty ms) nil))
+         (cm (and ok (not un) (xa-air-opt-lv-sv-comm-p (nth 0 args) vop cx bm vty)))
+         (rb (if (and ok (not un) (not cm)) (xa-air-opt-lv-sv-rebc (nth 0 args) cx env bm vty ms) nil))
          (x (cond
               ((not ok) nil)
+              (cm (xa-air-opt-lv-sv (nth 1 args) cx env bm lds vty ms (fx+ d 1)))
               ((not (null rb)) rb)
               (t (xa-air-opt-lv-sv (nth 0 args) cx env bm lds vty ms (fx+ d 1)))))
-         (y (if (or (null x) un) x (xa-air-opt-lv-sv (nth 1 args) cx env bm lds vty (cdr x) (fx+ d 1)))))
+         (y (cond
+              ((or (null x) un) x)
+              (cm (xa-air-opt-lv-sv (nth 0 args) cx env bm lds vty (cdr x) (fx+ d 1)))
+              (t (xa-air-opt-lv-sv (nth 1 args) cx env bm lds vty (cdr x) (fx+ d 1))))))
     (if (null y)
       nil
       (xa-air-opt-loop-emit (cdr y) "lv_vo" vty vop (if un (list (car x)) (list (car x) (car y))) (vec-ref cx 1)))))
+
+;; True when the body may compute `a vop b` as `b vop a` with the hoisted broadcast of the invariant `a` (in `bm`, whose
+;; "cm" mark enables commuting) as the second operand: wrapping `i64` add and bitwise ops always commute, `f64` add and
+;; mul once the dispatch proved `a` no NaN (its "nn:" mark), since they then give the same bits in either order.
+(def xa-air-opt-lv-sv-comm-p (a vop cx bm vty)
+  (let ((key (str (xa-air-opt-lv-u-res a (vec-ref cx 3) 0))))
+    (and (has bm "cm") (has bm key)
+         (if (equal (nth 1 vty) "f64")
+           (and (or (equal vop "v.add") (equal vop "v.mul")) (has bm (cat "nn:" key)))
+           (or (equal vop "v.add") (equal vop "v.and") (equal vop "v.or") (equal vop "v.xor"))))))
 
 ;; In-body `v.broadcast` of an invariant first operand `a` that is a header parameter or an outside value: the backend's
 ;; two-address float ops refuse a destination tied to the second operand (it would swap the NaN payload order), and a
@@ -132763,36 +132886,67 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
 (def xa-air-opt-lv-put-ds (ds m)
   (if (null ds) m (xa-air-opt-lv-put-ds (cdr ds) (put m (nth 0 (car ds)) t))))
 
-;; SLP dispatch extras after the hoisted checks: `stored != src` raw-bit tests for every other loaded vector and one
-;; `v.broadcast` per invariant leaf (into the map `bm`, keyed by operand). Returns (list conds ms bm) or nil.
-(def xa-air-opt-lv-slp-pre (srcs invs dop cx vty ms conds bm)
+;; SLP dispatch extras after the hoisted checks: a raw-bit inequality test for every vector pair of `pairs` (each stored
+;; vector against every other stored or loaded vector), one `v.broadcast` per invariant leaf of `invs` (into the map
+;; `bm`, keyed by operand, its name marked "bc:"), and an ordered self-comparison per scalar of `nn` proving it no NaN
+;; (marked "nn:" in `bm`, so the body may commute its `f64` add and mul). Returns (list conds ms bm) or nil.
+(def xa-air-opt-lv-slp-pre (pairs invs nn cx vty ms conds bm)
   (let ((fx (vec-ref cx 1)))
     (cond
-      ((pairp srcs)
-       (let* ((rs (xa-air-opt-lv-ev (car srcs) cx nil ms nil 0))
-              (rd (if (or (null rs) (nth 3 rs)) nil (xa-air-opt-lv-ev dop cx nil (nth 1 rs) nil 0)))
-              (sb (if (or (null rd) (nth 3 rd)) nil
-                    (xa-air-opt-loop-emit (nth 1 rd) "lv_sb" "i64" "l.val.bits" (list (nth 0 rs)) fx)))
-              (db (if (null sb) nil (xa-air-opt-loop-emit (cdr sb) "lv_db" "i64" "l.val.bits" (list (nth 0 rd)) fx)))
-              (ne (if (null db) nil (xa-air-opt-loop-emit (cdr db) "lv_dj" "b1" "l.ne" (list (car db) (car sb)) fx))))
-         (if (null ne) nil (xa-air-opt-lv-slp-pre (cdr srcs) invs dop cx vty (cdr ne) (cons (car ne) conds) bm))))
+      ((pairp pairs)
+       (let* ((rd (xa-air-opt-lv-ev (car (car pairs)) cx nil ms nil 0))
+              (rs (if (or (null rd) (nth 3 rd)) nil (xa-air-opt-lv-ev (cdr (car pairs)) cx nil (nth 1 rd) nil 0)))
+              (db (if (or (null rs) (nth 3 rs)) nil
+                    (xa-air-opt-loop-emit (nth 1 rs) "lv_db" "i64" "l.val.bits" (list (nth 0 rd)) fx)))
+              (sb (if (null db) nil (xa-air-opt-loop-emit (cdr db) "lv_sb" "i64" "l.val.bits" (list (nth 0 rs)) fx)))
+              (ne (if (null sb) nil (xa-air-opt-loop-emit (cdr sb) "lv_dj" "b1" "l.ne" (list (car db) (car sb)) fx))))
+         (if (null ne) nil (xa-air-opt-lv-slp-pre (cdr pairs) invs nn cx vty (cdr ne) (cons (car ne) conds) bm))))
       ((pairp invs)
        (if (has bm (str (car invs)))
-         (xa-air-opt-lv-slp-pre nil (cdr invs) dop cx vty ms conds bm)
+         (xa-air-opt-lv-slp-pre nil (cdr invs) nn cx vty ms conds bm)
          (let* ((ri (xa-air-opt-lv-ev (car invs) cx nil ms nil 0))
                 (vb (if (or (null ri) (nth 3 ri)) nil
                       (xa-air-opt-loop-emit (nth 1 ri) "lv_vs" vty "v.broadcast" (list (list 'imm-type vty) (nth 0 ri)) fx))))
-           (if (null vb) nil (xa-air-opt-lv-slp-pre nil (cdr invs) dop cx vty (cdr vb) conds (put bm (str (car invs)) (car vb)))))))
+           (if (null vb)
+             nil
+             (xa-air-opt-lv-slp-pre nil (cdr invs) nn cx vty (cdr vb) conds
+               (put (put bm (str (car invs)) (car vb)) (cat "bc:" (nth 1 (car vb))) t))))))
+      ((pairp nn)
+       (let* ((key (str (car nn)))
+              (ri (if (has bm key) (xa-air-opt-lv-ev (car nn) cx nil ms nil 0) nil))
+              (ce (if (or (null ri) (nth 3 ri)) nil
+                    (xa-air-opt-loop-emit (nth 1 ri) "lv_nn" "b1" "l.fcmp" (list (list 'imm-sym "oeq") (nth 0 ri) (nth 0 ri)) fx))))
+         (if (null ce)
+           (xa-air-opt-lv-slp-pre nil nil (cdr nn) cx vty ms conds bm)
+           (xa-air-opt-lv-slp-pre nil nil (cdr nn) cx vty (cdr ce) (cons (car ce) conds) (put bm (cat "nn:" key) t)))))
       (t (list conds ms bm)))))
 
-;; Sub-group vector values (k from 0, two 8-byte lanes each) of the plan's lanes, then their `v.store`s: returns ms or nil.
+;; Sub-group vector values (sub-group index k from 0, two 8-byte lanes each) of every lane group of the plan with more
+;; than 2k lanes, the memo map fresh per index and shared by its groups (an SSA name always stands for the same two-lane
+;; vector: its own lane and the lane after it), then the stores no early group made. Returns ms or nil.
 (def xa-air-opt-lv-slp-groups (plan (k i64) cx env bm lds vty ms acc)
-  (let ((fx (vec-ref cx 1)))
-    (if (fx< (fx* k 2) (vec-ref plan 1))
-      (let* ((e (get (vec-ref plan 2) (fx* k 2)))
-             (v (xa-air-opt-lv-sv (nth 8 e) cx env bm lds vty (vec (vec-ref ms 0) (vec-ref ms 1) (map)) 0)))
-        (if (null v) nil (xa-air-opt-lv-slp-groups plan (fx+ k 1) cx env bm lds vty (cdr v) (cons (cons e (car v)) acc))))
-      (xa-air-opt-lv-slp-stores (reverse acc) cx env vty ms))))
+  (let ((r (xa-air-opt-lv-slp-gk (vec-ref plan 2) k cx env bm lds vty (vec (vec-ref ms 0) (vec-ref ms 1) (map)) acc nil)))
+    (cond
+      ((null r) nil)
+      ((nth 2 r) (xa-air-opt-lv-slp-groups plan (fx+ k 1) cx env bm lds vty (nth 0 r) (nth 1 r)))
+      (t (xa-air-opt-lv-slp-stores (reverse (nth 1 r)) cx env vty (nth 0 r))))))
+
+;; Sub-group k of each lane group of `gs`: its vector value (xa-air-opt-lv-sv), stored at once for an early group
+;; (xa-air-opt-lv-ms-early) or queued in `acc` for the final stores. Returns (list ms acc any), `any` true when some
+;; group has sub-group k, or nil.
+(def xa-air-opt-lv-slp-gk (gs (k i64) cx env bm lds vty ms acc any)
+  (cond
+    ((null gs) (list ms acc any))
+    ((fx>= (fx* k 2) (vec-ref (car gs) 0)) (xa-air-opt-lv-slp-gk (cdr gs) k cx env bm lds vty ms acc any))
+    (t
+     (let* ((e (get (vec-ref (car gs) 1) (fx* k 2)))
+            (v (xa-air-opt-lv-sv (nth 8 e) cx env bm lds vty ms 0)))
+       (cond
+         ((null v) nil)
+         ((vec-ref (car gs) 7)
+          (xa-air-opt-lv-slp-gk (cdr gs) k cx env bm lds vty
+            (xa-air-opt-lv-slp-stores (list (cons e (car v))) cx env vty (cdr v)) acc t))
+         (t (xa-air-opt-lv-slp-gk (cdr gs) k cx env bm lds vty (cdr v) (cons (cons e (car v)) acc) t)))))))
 
 ;; Emits the `v.store` of each (store-entry . vector) pair at its first lane's byte offset: returns ms.
 (def xa-air-opt-lv-slp-stores (evs cx env vty ms)
@@ -132862,7 +133016,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
          (ms (if (null plan) nil
                (xa-air-opt-lv-slp-groups plan 0 cx (vec-ref wc 0) bm (vec-ref wc 3) (list 'vec (vec-ref plan 0) 2)
                  (vec (xa-air-opt-lv-slp-keep (reverse (vec-ref wc 2)) (map) nil) (vec-ref wc 6) (map)) nil)))
-         (sv (and (not (null ms)) (eq (vec-ref plan 7) 's)))
+         (sv (and (not (null ms)) (eq (vec-ref plan 5) 's)))
          (in (if sv (xa-air-opt-lv-step-iv (nth 4 vh) iv (vec-ref plan 1) ms fx) nil))
          (ms2 (if sv (cdr in) ms))
          (args (if sv (xa-air-opt-lv-set-nth (nth 2 vh) (vec-ref iv 0) (car in) 0 nil) (vec-ref wc 9)))
@@ -132933,10 +133087,12 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
   (if (null ks) env (xa-air-opt-lv-u-env+ (cdr ks) m (put env (car ks) (get m (car ks))))))
 
 ;; Builds and assembles a trace or SLP rewrite: dispatch stages D1 (trip and limit) and D2 (writability probes,
-;; bounds checks hoisted over IV bits [X0, XL + span], SLP disjointness and broadcasts), the vector header
-;; `X <= XL` and the SLP or trace body. A D2 that hoists a writability probe is an `lv-wdisp` dispatch of an `lv-wfh`
-;; vector header, so ACR revocation sends it to the checked loop. Returns (new-fn . vhdr-name) or nil.
-(def xa-air-opt-lv-u-build (fn fx lp iv dk cx plan wa)
+;; bounds checks hoisted over IV bits [X0, XL + span], SLP disjointness, NaN tests and broadcasts), the vector header
+;; `X <= XL` and the SLP or trace body. `cm` lets the body commute add/mul over hoisted broadcasts; such a body, and any
+;; body of several lane groups, must fit the register budget (xa-air-opt-lv-press-ok-p). A D2 that hoists a
+;; writability probe is an `lv-wdisp` dispatch of an `lv-wfh` vector header, so ACR revocation sends it to the
+;; checked loop. Returns (new-fn . vhdr-name) or nil.
+(def xa-air-opt-lv-u-build (fn fx lp iv dk cx plan wa cm)
   (let* ((d1 (xa-air-opt-lv-u-d1 iv dk cx fx (if (null plan) 3 2)))
          (ms1 (if (null d1) nil (nth 3 d1)))
          (xs (cond
@@ -132949,8 +133105,8 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
          (sp (cond
                ((null hb) nil)
                ((null plan) (list (car hb) (cdr hb) (map)))
-               (t (xa-air-opt-lv-slp-pre (vec-ref plan 5) (vec-ref plan 6) (list 'var (nth 1 (vec-ref plan 3))) cx vty
-                    (cdr hb) (car hb) (map))))))
+               (t (xa-air-opt-lv-slp-pre (vec-ref plan 3) (vec-ref plan 4) (if cm (vec-ref plan 6) nil) cx vty
+                    (cdr hb) (car hb) (if cm (put (map) "cm" t) (map)))))))
     (if (null sp)
       nil
       (let* ((tk0 (vec-ref (nth 1 sp) 1))
@@ -132966,7 +133122,11 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
              (vh (xa-air-opt-lv-mk-vhdr lp iv fx (nth 1 d1) nil vb-nm nil (put (put (vec-ref ms2 1) d2-nm t) vb-nm t)))
              (env0 (xa-air-opt-lv-u-env+ (map-keys (nth 0 rsel)) (nth 0 rsel) (xa-air-opt-loop-am-from hps (nth 2 vh) (map))))
              (wc (xa-air-opt-lv-u-run lp iv fx env0 (nth 5 vh)))
-             (vb (if (null wc) nil (xa-air-opt-lv-u-body vb-nm vh wc plan cx (nth 2 sp) iv))))
+             (vb0 (if (null wc) nil (xa-air-opt-lv-u-body vb-nm vh wc plan cx (nth 2 sp) iv)))
+             (vb (if (or (null vb0) (null plan)
+                         (xa-air-opt-lv-press-ok-p vb0 vh (nth 2 sp) fx cm (pairp (cdr (vec-ref plan 2)))))
+                   vb0
+                   nil)))
         (if (null vb)
           nil
           (let* ((href (list 'blk-ref (vec-ref lp 5) dps))
@@ -132992,6 +133152,142 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
     ((null chks) nil)
     ((eq (car (car chks)) 'w) t)
     (t (xa-air-opt-lv-u-has-w-p (cdr chks)))))
+
+;; SLP rewrite of `plan`: with commuted hoisted broadcasts (xa-air-opt-lv-sv-comm-p) first, then, when that body would
+;; exceed the register budget, with in-body re-broadcasts. Returns (new-fn . vhdr-name) or nil.
+(def xa-air-opt-lv-u-slp (fn fx lp iv dk cx plan wa)
+  (let ((r (xa-air-opt-lv-u-build fn fx lp iv dk cx plan wa t)))
+    (if (null r) (xa-air-opt-lv-u-build fn fx lp iv dk cx plan wa nil) r)))
+
+;; True when the vector body `vb` under the vector header `vh` fits the register budget (xa-air-opt-lv-press): once
+;; `strict` (commuted broadcasts) or `multi` (several lane groups), at most 14 XMM values (x86-64 allocates 15), and
+;; with several lane groups at most 11 GPR values (all x86-64 allocates: a spilled vector base would force
+;; memory-staged vector accesses).
+(def xa-air-opt-lv-press-ok-p (vb vh bm fx strict multi)
+  (let ((p (xa-air-opt-lv-press vb vh bm fx)))
+    (and (or (not (or strict multi)) (fx<= (car p) 14)) (or (not multi) (fx<= (cdr p) 11)))))
+
+;; Peak register demand (xmm . gpr) of the vector body `vb` under the vector header `vh`, after the repeated pure
+;; computations the cleanup's GVN merges (xa-air-opt-lv-press-gvn, the header's included): every value the body reads
+;; but does not define (hoisted broadcasts, vector bases, header parameters, invariants) counts once as live around the
+;; whole loop, plus the most body values live at once (backward scan from the latch jump, dead values dropped), plus
+;; one GPR for the header's limit; vector and `f64` values count as XMM and every other value as GPR.
+(def xa-air-opt-lv-press (vb vh bm fx)
+  (let* ((hi (xa-air-blk-insts (nth 0 vh)))
+         (hg (xa-air-opt-lv-press-gvn hi 0 (vec-len hi) (map) (map) nil))
+         (bi (xa-air-blk-insts vb))
+         (g (xa-air-opt-lv-press-gvn bi 0 (vec-len bi) (nth 1 hg) (nth 2 hg) nil))
+         (insts (xa-air-list-to-vec (reverse (nth 0 g))))
+         (n (vec-len insts))
+         (bt (xa-air-opt-lv-press-defs insts 0 n (map)))
+         (pt (xa-air-opt-lv-press-ds (xa-air-blk-params (nth 0 vh)) (map)))
+         (ta (xa-air-term-args (xa-air-blk-term vb)))
+         (ja (if (xa-air-opt-loop-ref-p (car ta)) (xa-air-opt-subst-ops (nth 2 (car ta)) (nth 1 g) nil) nil))
+         (s0 (xa-air-opt-lv-press-use ja bt pt bm fx (vec (map) (map) (map) (map) 0 0)))
+         (s (xa-air-opt-lv-press-scan insts n bt pt bm fx s0)))
+    (cons (fx+ (vec-ref s 4) (map-len (vec-ref s 2))) (fx+ (fx+ (vec-ref s 5) (map-len (vec-ref s 3))) 1))))
+
+;; Instructions of insts[i..n) (renamed through `cn`) without the repeats of a pure single-result computation (same
+;; opcode, operands and attributes as an earlier one in `seen`), whose uses go to the first: returns
+;; (list reversed-insts cn seen).
+(def xa-air-opt-lv-press-gvn (insts (i i64) (n i64) cn seen acc)
+  (if (fx>= i n)
+    (list acc cn seen)
+    (let* ((si (xa-air-opt-subst-inst (vec-ref insts i) cn))
+           (ds (xa-air-inst-dsts si))
+           (op (xa-air-opt-licm-opstr (xa-air-inst-op si)))
+           (key (if (and (pairp ds) (null (cdr ds)) (eq (xa-air-opt-licm-op-class op) 'pure))
+                  (str (list op (xa-air-inst-args si) (xa-air-inst-attrs si)))
+                  nil))
+           (old (if (null key) nil (get seen key))))
+      (cond
+        ((not (null old)) (xa-air-opt-lv-press-gvn insts (fx+ i 1) n (put cn (nth 0 (car ds)) old) seen acc))
+        ((null key) (xa-air-opt-lv-press-gvn insts (fx+ i 1) n cn seen (cons si acc)))
+        (t (xa-air-opt-lv-press-gvn insts (fx+ i 1) n cn (put seen key (list 'var (nth 0 (car ds)))) (cons si acc)))))))
+
+;; Backward pressure scan over insts[0..i) from state #(lx lg ox og px pg), skipping instructions whose results are all
+;; dead: at each kept instruction its destinations are live together with every body value live after it (the peaks
+;; px / pg take the counts), then they die above their definition and its operands become live.
+(def xa-air-opt-lv-press-scan (insts (i i64) bt pt bm fx s)
+  (if (fx<= i 0)
+    s
+    (let* ((ins (vec-ref insts (fx- i 1)))
+           (ds (xa-air-opt-lv-press-dnames (xa-air-inst-dsts ins) nil)))
+      (if (and (pairp ds) (not (xa-air-opt-lv-press-live-p ds s)))
+        (xa-air-opt-lv-press-scan insts (fx- i 1) bt pt bm fx s)
+        (let* ((s1 (xa-air-opt-lv-press-use ds bt pt bm fx s))
+               (nx (map-len (vec-ref s1 0)))
+               (ng (map-len (vec-ref s1 1)))
+               (s2 (xa-air-opt-lv-press-kill ds (vec (vec-ref s1 0) (vec-ref s1 1) (vec-ref s1 2) (vec-ref s1 3)
+                                                   (if (fx> nx (vec-ref s1 4)) nx (vec-ref s1 4))
+                                                   (if (fx> ng (vec-ref s1 5)) ng (vec-ref s1 5))))))
+          (xa-air-opt-lv-press-scan insts (fx- i 1) bt pt bm fx (xa-air-opt-lv-press-use (xa-air-inst-args ins) bt pt bm fx s2)))))))
+
+;; True when a destination operand of `ds` is live in the body sets of scan state `s`.
+(def xa-air-opt-lv-press-live-p (ds s)
+  (cond
+    ((null ds) nil)
+    ((or (has (vec-ref s 0) (nth 1 (car ds))) (has (vec-ref s 1) (nth 1 (car ds)))) t)
+    (t (xa-air-opt-lv-press-live-p (cdr ds) s))))
+
+;; Scan state `s` after the operands `as` are read: body values (typed in `bt`) join the live sets lx (XMM) / lg
+;; (GPR), values from outside the body the whole-loop sets ox / og (classes from xa-air-opt-lv-press-of).
+(def xa-air-opt-lv-press-use (as bt pt bm fx s)
+  (cond
+    ((null as) s)
+    ((not (xa-air-opt-licm-var-p (car as))) (xa-air-opt-lv-press-use (cdr as) bt pt bm fx s))
+    (t
+     (let* ((nm (nth 1 (car as)))
+            (c (xa-air-opt-lv-press-of nm bt pt bm fx))
+            (j
+              (cond
+                ((eq c 'x) (if (has bt nm) 0 2))
+                ((has bt nm) 1)
+                (t 3))))
+       (xa-air-opt-lv-press-use (cdr as) bt pt bm fx (xa-air-opt-lv-ps-set s j (put (vec-ref s j) nm t)))))))
+
+;; Scan state `s` with the destination operands `ds` removed from the live body sets.
+(def xa-air-opt-lv-press-kill (ds s)
+  (if (null ds)
+    s
+    (let ((nm (nth 1 (car ds))))
+      (xa-air-opt-lv-press-kill (cdr ds)
+        (vec (if (has (vec-ref s 0) nm) (del (vec-ref s 0) nm) (vec-ref s 0))
+             (if (has (vec-ref s 1) nm) (del (vec-ref s 1) nm) (vec-ref s 1))
+             (vec-ref s 2) (vec-ref s 3) (vec-ref s 4) (vec-ref s 5))))))
+
+;; Pressure scan state `s` with field j (0..5) replaced by `v`.
+(def xa-air-opt-lv-ps-set (s (j i64) v)
+  (vec (if (fx= j 0) v (vec-ref s 0)) (if (fx= j 1) v (vec-ref s 1)) (if (fx= j 2) v (vec-ref s 2))
+       (if (fx= j 3) v (vec-ref s 3)) (if (fx= j 4) v (vec-ref s 4)) (if (fx= j 5) v (vec-ref s 5))))
+
+;; Operands `(var name)` of the destination list `ds`.
+(def xa-air-opt-lv-press-dnames (ds acc)
+  (if (null ds) (reverse acc) (xa-air-opt-lv-press-dnames (cdr ds) (cons (list 'var (nth 0 (car ds))) acc))))
+
+;; Type map (name -> type) of the destinations of insts[i..n), added to `m`.
+(def xa-air-opt-lv-press-defs (insts (i i64) (n i64) m)
+  (if (fx>= i n)
+    m
+    (xa-air-opt-lv-press-defs insts (fx+ i 1) n (xa-air-opt-lv-press-ds (xa-air-inst-dsts (vec-ref insts i)) m))))
+
+;; Type map `m` extended with the (name type ...) entries of a destination or parameter list.
+(def xa-air-opt-lv-press-ds (ds m)
+  (if (null ds) m (xa-air-opt-lv-press-ds (cdr ds) (put m (nth 0 (car ds)) (nth 1 (car ds))))))
+
+;; Register class ('x XMM or 'g GPR) of a value the vector body reads: its body type (`bt`), else its
+;; vector-header parameter type (`pt`), a hoisted broadcast (marked "bc:" in `bm`), else its function-wide type.
+(def xa-air-opt-lv-press-of (nm bt pt bm fx)
+  (xa-air-opt-lv-press-cls
+    (cond
+      ((has bt nm) (get bt nm))
+      ((has pt nm) (get pt nm))
+      ((has bm (cat "bc:" nm)) (list 'vec))
+      (t (xa-air-opt-licm-type-of nm (vec-ref fx 2))))))
+
+;; Register class of a value type: 'x for vector and floating-point types, else 'g (`b1` results live in GPRs too).
+(def xa-air-opt-lv-press-cls (ty)
+  (cond ((pairp ty) 'x) ((or (equal ty "f64") (equal ty "f32")) 'x) (t 'g)))
 
 ;; Per-iteration change of byte-position root `r` (a canonical form) when the IV's raw bits advance by `c`: c for those
 ;; bits (or an untagged IV itself), 0 for IV-free roots, sums and differences of changes, a change of 8k through an
@@ -133023,40 +133319,29 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
         (y (xa-air-opt-lv-dv (nth 2 r) cx c (fx+ d 1))))
     (if (and (numberp x) (numberp y)) (if (eq (car r) 'add) (fx+ x y) (fx- x y)) nil)))
 
-;; True when every load leaf of `ls` advances 8 bytes per iteration and, when it reads the stored vector `dterm`
-;; (whose store entry is `e`), shares its root with no conflict inside a `u`-iteration group: the element the store
-;; of iteration t writes is read by iteration t + k only for k outside 1..u-1, and in the same iteration (k = 0) the load
-;; comes first. Other vectors are collected into `srcs`. Returns (positions . srcs) or nil.
-(def xa-air-opt-lv-s-alias (ls e cx (c i64) (u i64) poss srcs)
-  (if (null ls)
-    (cons poss srcs)
-    (let* ((x (car ls))
-           (same (equal (nth 1 x) (nth 3 e)))
-           (dc (fx- (nth 5 e) (nth 3 x)))
-           (k (fx/ dc 8))
-           (op (list 'var (nth 1 (nth 1 x)))))
-      (if (or (not (equal (xa-air-opt-lv-dv (nth 2 x) cx c 0) 8))
-              (and same (or (not (equal (nth 2 x) (nth 4 e))) (not (fx= (fxand dc 7) 0))
-                            (and (fx>= k 1) (fx< k u)) (and (fx= k 0) (fx> (nth 6 x) (nth 0 e))))))
+;; One-lane groups #(u lanes dterm droot trees es c0 early) of the single-latch store entries `es`: each stores element
+;; type `ety` at a root advancing 8 bytes per iteration (IV raw step `c`) and has a value tree. Returns them or nil.
+(def xa-air-opt-lv-s-gbuild (es cx (c i64) (u i64) ety lds acc)
+  (if (null es)
+    (reverse acc)
+    (let* ((e (car es))
+           (t0 (if (and (equal (nth 2 e) ety) (equal (xa-air-opt-lv-dv (nth 4 e) cx c 0) 8))
+                 (xa-air-opt-lv-vt (nth 8 e) cx ety lds 0)
+                 nil)))
+      (if (null t0)
         nil
-        (xa-air-opt-lv-s-alias (cdr ls) e cx c u (put poss (nth 6 x) t)
-          (if (or same (xa-air-opt-lv-mem-op-p op srcs)) srcs (cons op srcs)))))))
+        (xa-air-opt-lv-s-gbuild (cdr es) cx c u ety lds
+          (cons (vec u (put (map) 0 e) (nth 3 e) (nth 4 e) (list t0) (list e) (nth 5 e) nil) acc))))))
 
-;; SLP plan #(ety u lanes dterm droot srcs invs 's) of a single-latch trace whose lanes are `u` consecutive iterations
-;; (IV raw step `c`): its one store is a raw 8-byte lane over an invariant vector advancing 8 bytes per iteration, its
-;; value tree's loads advance likewise (xa-air-opt-lv-s-alias), and every trace load is such a leaf. Else nil.
+;; SLP plan (xa-air-opt-lv-ms-plan) of a single-latch trace whose lanes are `u` consecutive iterations (IV raw step
+;; `c`): its one to four stores are raw 8-byte lanes of one element type over distinct invariant vectors, each a
+;; one-lane group advancing 8 bytes per iteration whose value tree's loads advance likewise, and every trace load is a
+;; leaf of such a tree. Else nil.
 (def xa-air-opt-lv-s-plan (ws cx (c i64) (u i64))
   (let* ((es (xa-air-opt-lv-slp-ents (reverse (vec-ref ws 4)) cx nil))
-         (e (if (and (pairp es) (null (cdr es))) (car es) nil))
-         (lds (vec-ref ws 3))
-         (t0 (if (and (not (null e)) (equal (xa-air-opt-lv-dv (nth 4 e) cx c 0) 8))
-               (xa-air-opt-lv-vt (nth 8 e) cx (nth 2 e) lds 0)
-               nil))
-         (lv (if (null t0) nil (xa-air-opt-lv-vt-leaves (list t0) nil nil)))
-         (al (if (null t0) nil (xa-air-opt-lv-s-alias (car lv) e cx c u (map) nil))))
-    (if (or (null al) (not (fx= (map-len (car al)) (map-len lds))))
-      nil
-      (vec (nth 2 e) u (put (map) 0 e) (nth 3 e) (nth 4 e) (cdr al) (cdr lv) 's))))
+         (ety (if (pairp es) (nth 2 (car es)) ""))
+         (gs (if (and (pairp es) (fx<= (xa-list-len es) 4)) (xa-air-opt-lv-s-gbuild es cx c u ety (vec-ref ws 3) nil) nil)))
+    (xa-air-opt-lv-ms-plan gs ety u 's cx c (map) (vec-ref ws 3))))
 
 ;; Attempts the iteration-lane SLP rewrite of a canonical single-latch loop (`lp`, `iv`) the other families miss
 ;; (offset indices, deeper `+ - * /` and `f64` sqrt trees, in-place maps): two iterations per 128-bit vector iteration
@@ -133076,7 +133361,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
              (dk (xa-air-opt-loop-disp lp2 fx (map)))
              (cx (vec lp2 fx (vec-ref dk 2) (vec-ref wa 1) (vec-ref iv 1) (vec-ref iv 2) hinv))
              (plan (if (fx= (map-len hinv) (fx- (xa-list-len hps) 1)) (xa-air-opt-lv-s-plan wa cx c 2) nil)))
-        (if (null plan) nil (xa-air-opt-lv-u-build fn fx lp2 iv2 dk cx plan wa))))))
+        (if (null plan) nil (xa-air-opt-lv-u-slp fn fx lp2 iv2 dk cx plan wa))))))
 
 ;; True when a header parameter other than the IV (index `pidx`) is a loop-carried `f64` (not in `hinv`): such a trace
 ;; is bound by its floating-point accumulator chains, which removing checks does not shorten, so trace mode would
@@ -133088,7 +133373,9 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
     (t (xa-air-opt-lv-u-facc-p (cdr hps) hinv pidx (fx+ k 1)))))
 
 ;; Attempts the hot-path trace / SLP rewrite of the two-latch loop headed by `h` (skipped under preemptive ACR, whose
-;; header polls are GC safepoints): returns (new-fn . vhdr-name), 'entry when the header first needs a preheader, or nil.
+;; header polls are GC safepoints): an SLP plan first, then (unless a single-group plan failed, as before) the scalar
+;; trace when a check is left to remove and no `f64` accumulator binds the loop. Returns (new-fn . vhdr-name), 'entry
+;; when the header first needs a preheader, or nil.
 (def xa-air-opt-lv-u-try (fn fx (h i64))
   (let* ((g (if (xa-air-opt-licm-tag-p (xa-air-fn-attrs fn) "acr-preempt") nil (xa-air-opt-lv-u-guard h fx)))
          (lp0 (if (null g) nil (xa-air-opt-lv-u-rec h g fx)))
@@ -133104,10 +133391,13 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
               (hinv (xa-air-opt-lv-u-hinv hps (vec-ref lp 6) 0 (vec-ref iv 0) (map)))
               (dk (xa-air-opt-loop-disp lp fx (map)))
               (cx (vec lp fx (vec-ref dk 2) (vec-ref wa 1) (vec-ref iv 1) (vec-ref iv 2) hinv))
-              (plan (if (fx= (map-len hinv) (fx- (xa-list-len hps) 1)) (xa-air-opt-lv-slp-plan wa cx) nil)))
-         (if (and (null plan) (or (null (vec-ref wa 5)) (xa-air-opt-lv-u-facc-p hps hinv (vec-ref iv 0) 0)))
-           nil
-           (xa-air-opt-lv-u-build fn fx lp iv dk cx plan wa)))))))
+              (plan (if (fx= (map-len hinv) (fx- (xa-list-len hps) 1)) (xa-air-opt-lv-slp-plan wa cx) nil))
+              (r (if (null plan) nil (xa-air-opt-lv-u-slp fn fx lp iv dk cx plan wa))))
+         (cond
+           ((not (null r)) r)
+           ((and (not (null plan)) (null (cdr (vec-ref plan 2)))) nil)
+           ((or (null (vec-ref wa 5)) (xa-air-opt-lv-u-facc-p hps hinv (vec-ref iv 0) 0)) nil)
+           (t (xa-air-opt-lv-u-build fn fx lp iv dk cx nil wa nil))))))))
 
 ;;; ============================================================================
 ;;; 2. Self-Test
@@ -133238,6 +133528,127 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
     "    (block done ()\n"
     "      (ret dv)))\n"))
 
+;; Single-latch fixture `name` over the `f64-vec` parameters a, b, c and count n: x = a[i], y = c[i], p = x * y, then
+;; the instruction text `tail` (stores and their values) before the IV step.
+(def xa-air-opt-lv-st-ms-fn (name tail)
+  (cat
+    "  (func " name " ((a val ((kind f64-vec))) (b val ((kind f64-vec))) (c val ((kind f64-vec))) (n i64)) -> (val)\n"
+    "    (attrs (effects read write trap div noreturn) loop-opt)\n"
+    "    (block entry ((a val ((kind f64-vec))) (b val ((kind f64-vec))) (c val ((kind f64-vec))) (n i64))\n"
+    "      (jump (hdr (i 0))))\n"
+    "    (block hdr ((i i64)) (attrs loop-header)\n"
+    "      (= (cc b1) (l.lt i n))\n"
+    "      (br cc body done))\n"
+    "    (block body ()\n"
+    "      (= (x f64) (l.loadx (type f64) a i (i 8) (i 11)))\n"
+    "      (= (y f64) (l.loadx (type f64) c i (i 8) (i 11)))\n"
+    "      (= (p f64) (l.fmul x y))\n"
+    tail
+    "      (= (i2 i64) (l.add i (i 1)))\n"
+    "      (jump (hdr i2)))\n"
+    "    (block done ()\n"
+    "      (ret a)))\n"))
+
+;; Single-latch fixture `name` computing d[i] = k OP (s[i + 1] - s[i]) over element type `ety` (`f64` or `i64`), `op`
+;; the scalar add/mul opcode: its invariant first operand k is a commuted hoisted broadcast in the SLP body.
+(def xa-air-opt-lv-st-bc-fn (name ety op)
+  (cat
+    "  (func " name " ((d val ((kind " ety "-vec))) (s val ((kind " ety "-vec))) (k " ety ") (n i64)) -> (val)\n"
+    "    (attrs (effects read write trap div noreturn) loop-opt)\n"
+    "    (block entry ((d val ((kind " ety "-vec))) (s val ((kind " ety "-vec))) (k " ety ") (n i64))\n"
+    "      (jump (hdr (i 0))))\n"
+    "    (block hdr ((i i64)) (attrs loop-header)\n"
+    "      (= (cc b1) (l.lt i n))\n"
+    "      (br cc body done))\n"
+    "    (block body ()\n"
+    "      (= (x0 " ety ") (l.loadx (type " ety ") s i (i 8) (i 11)))\n"
+    "      (= (x1 " ety ") (l.loadx (type " ety ") s i (i 8) (i 19)))\n"
+    "      (= (df " ety ") (" (if (equal ety "f64") "l.fsub" "l.sub") " x1 x0))\n"
+    "      (= (r " ety ") (" op " k df))\n"
+    "      (l.storex (type " ety ") d i (i 8) (i 11) r)\n"
+    "      (= (i2 i64) (l.add i (i 1)))\n"
+    "      (jump (hdr i2)))\n"
+    "    (block done ()\n"
+    "      (ret d)))\n"))
+
+;; Two-latch fixture `lv_mw2`: a 2x main arm probing the unique vectors dv and ev, bounds-checking both lanes of s, dv
+;; and ev, and storing dv[i + l] = s[i + l], ev[i + l] = s[i + l]^2 (two lane groups) before a one-lane remainder arm.
+(def xa-air-opt-lv-st-mw2 ()
+  (cat
+    "  (func lv_mw2 ((d val ((kind f64-vec))) (e val ((kind f64-vec))) (s val ((kind f64-vec))) (n i64)) -> (val)\n"
+    "    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\n"
+    "    (block entry ((d val ((kind f64-vec))) (e val ((kind f64-vec))) (s val ((kind f64-vec))) (n i64))\n"
+    "      (jump (hdr (i 0) d e)))\n"
+    "    (block hdr ((i i64) (dv val ((kind f64-vec))) (ev val ((kind f64-vec)))) (attrs loop-header)\n"
+    "      (= (i2 i64) (l.add i (i 2)))\n      (= (c b1) (l.le i2 n))\n      (br c mw rem))\n"
+    "    (block mw ()\n      (= (db i64) (l.val.bits dv))\n      (= (dp i64) (l.sub db (i 5)))\n"
+    "      (= (w i64) (call.rt (sym rt_w1d_vec_writable) dp))\n      (= (wc b1) (l.ne w (i 0)))\n      (br wc mx oob))\n"
+    "    (block mx ()\n      (= (eb i64) (l.val.bits ev))\n      (= (ep i64) (l.sub eb (i 5)))\n"
+    "      (= (w2 i64) (call.rt (sym rt_w1d_vec_writable) ep))\n      (= (wc2 b1) (l.ne w2 (i 0)))\n      (br wc2 mb oob))\n"
+    "    (block mb ()\n      (= (sl i64) (l.load (type i64) s (i 3)))\n      (= (dl i64) (l.load (type i64) dv (i 3)))\n"
+    "      (= (el i64) (l.load (type i64) ev (i 3)))\n      (= (i1 i64) (l.add i (i 1)))\n"
+    "      (= (k0 b1) (l.ult i sl))\n      (br k0 m1 oob))\n"
+    "    (block m1 () (= (k1 b1) (l.ult i1 sl)) (br k1 m2 oob))\n    (block m2 () (= (k2 b1) (l.ult i dl)) (br k2 m3 oob))\n"
+    "    (block m3 () (= (k3 b1) (l.ult i1 dl)) (br k3 m4 oob))\n    (block m4 () (= (k4 b1) (l.ult i el)) (br k4 m5 oob))\n"
+    "    (block m5 () (= (k5 b1) (l.ult i1 el)) (br k5 m6 oob))\n"
+    "    (block m6 ()\n      (= (x0 f64) (l.loadx (type f64) s i (i 8) (i 11)))\n"
+    "      (= (x1 f64) (l.loadx (type f64) s i1 (i 8) (i 11)))\n      (= (y0 f64) (l.fmul x0 x0))\n"
+    "      (= (y1 f64) (l.fmul x1 x1))\n      (l.storex (type f64) dv i (i 8) (i 11) x0)\n"
+    "      (l.storex (type f64) dv i1 (i 8) (i 11) x1)\n      (l.storex (type f64) ev i (i 8) (i 11) y0)\n"
+    "      (l.storex (type f64) ev i1 (i 8) (i 11) y1)\n      (jump (hdr i2 dv ev)))\n"
+    "    (block rem ()\n      (= (rc b1) (l.lt i n))\n      (br rc r1 done))\n"
+    "    (block r1 ()\n      (= (rl i64) (l.load (type i64) s (i 3)))\n      (= (rk b1) (l.ult i rl))\n      (br rk r2 oob))\n"
+    "    (block r2 ()\n      (= (y f64) (l.loadx (type f64) s i (i 8) (i 11)))\n      (= (rd i64) (l.load (type i64) dv (i 3)))\n"
+    "      (= (rk2 b1) (l.ult i rd))\n      (br rk2 r3 oob))\n"
+    "    (block r3 ()\n      (l.storex (type f64) dv i (i 8) (i 11) y)\n      (= (i3 i64) (l.add i (i 1)))\n"
+    "      (jump (hdr i3 dv ev)))\n"
+    "    (block oob () (attrs cold)\n      (trap (sym bounds)))\n"
+    "    (block done ()\n      (ret dv)))\n"))
+
+;; Multi-store and broadcast fixtures: `lv_ms2` stores a[i] = a[i] * c[i] and b[i] = a[i] + c[i] (two lane groups),
+;; `lv_msraw` reads a[i] back after storing it and `lv_mssame` stores vector a at two roots (both stay scalar), and
+;; `lv_bcf` / `lv_bci` scale or shift by an `f64` / `i64` invariant first operand.
+(def xa-air-opt-lv-st-ms-src ()
+  (cat
+    (xa-air-opt-lv-st-ms-fn "lv_ms2"
+      (cat "      (l.storex (type f64) a i (i 8) (i 11) p)\n      (= (q f64) (l.fadd x y))\n"
+           "      (l.storex (type f64) b i (i 8) (i 11) q)\n"))
+    (xa-air-opt-lv-st-ms-fn "lv_msraw"
+      (cat "      (l.storex (type f64) a i (i 8) (i 11) p)\n      (= (z f64) (l.loadx (type f64) a i (i 8) (i 11)))\n"
+           "      (= (q f64) (l.fadd z y))\n      (l.storex (type f64) b i (i 8) (i 11) q)\n"))
+    (xa-air-opt-lv-st-ms-fn "lv_mssame"
+      (cat "      (l.storex (type f64) a i (i 8) (i 11) p)\n      (= (q f64) (l.fadd x y))\n"
+           "      (= (j i64) (l.add i n))\n      (l.storex (type f64) a j (i 8) (i 11) q)\n"))
+    (xa-air-opt-lv-st-bc-fn "lv_bcf" "f64" "l.fmul")
+    (xa-air-opt-lv-st-bc-fn "lv_bci" "i64" "l.add")
+    (xa-air-opt-lv-st-mw2)))
+
+;; Over the instructions of blocks bs[b..nb) from instruction i: with `bc` nil the map (in `acc`) of the `v.broadcast`
+;; destinations, else the count (in `acc`) of `v.add` and `v.mul` instructions whose second operand is in the map `bc`.
+(def xa-air-opt-lv-st-bc-scan (bs (b i64) (nb i64) (i i64) bc acc)
+  (cond
+    ((fx>= b nb) acc)
+    ((fx>= i (vec-len (xa-air-blk-insts (vec-ref bs b)))) (xa-air-opt-lv-st-bc-scan bs (fx+ b 1) nb 0 bc acc))
+    (t
+     (let* ((ins (vec-ref (xa-air-blk-insts (vec-ref bs b)) i))
+            (op (xa-air-opt-licm-opstr (xa-air-inst-op ins)))
+            (as (xa-air-inst-args ins))
+            (a1 (if (fx= (xa-list-len as) 2) (nth 1 as) nil)))
+       (xa-air-opt-lv-st-bc-scan bs b nb (fx+ i 1) bc
+         (cond
+           ((null bc) (if (equal op "v.broadcast") (put acc (nth 0 (car (xa-air-inst-dsts ins))) t) acc))
+           ((and (or (equal op "v.add") (equal op "v.mul")) (xa-air-opt-licm-var-p a1) (has bc (nth 1 a1))) (fx+ acc 1))
+           (t acc)))))))
+
+;; Number of `v.add`/`v.mul` instructions of function `fname` in module `m` whose second operand is a `v.broadcast`
+;; result (a commuted invariant first operand), or -1 when the function is missing.
+(def xa-air-opt-lv-st-comm-n (m fname)
+  (let* ((fn (xa-air-opt-licm-st-find-fn m fname))
+         (bs (if (null fn) nil (xa-air-fn-blocks fn))))
+    (if (null fn)
+      -1
+      (xa-air-opt-lv-st-bc-scan bs 0 (vec-len bs) 0 (xa-air-opt-lv-st-bc-scan bs 0 (vec-len bs) 0 nil (map)) 0))))
+
 ;; Fixture `fname` of module `m` after ACR revocation (xa-air-opt-loop-unforce-fn), as a one-function module, or nil.
 (def xa-air-opt-lv-st-unforced (m fname)
   (let* ((fn (xa-air-opt-licm-st-find-fn m fname))
@@ -133252,12 +133663,15 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
 
 ;; Family-4 self-test (part of `xa-air-opt-selftest`): raw-pointer loops are never SLP-vectorized and stay
 ;; verifiable, a probed two-latch copy becomes SLP code and a reversed one a scalar trace, both behind an `lv-wdisp`
-;; dispatch of an `lv-wfh` header that ACR revocation removes, and a sqrt(x) / x two-latch map becomes one `v.sqrt`
-;; and one `v.div`; then the window self-test (xa-air-opt-bw-selftest). Returns nil or the failing check names.
+;; dispatch of an `lv-wfh` header that ACR revocation removes, a sqrt(x) / x two-latch map becomes one `v.sqrt` and
+;; one `v.div`, two-store loops become two lane groups unless a load reads a stored element back or one vector is
+;; stored at two roots, invariant first operands of add/mul are commuted onto hoisted broadcasts (an `f64` one after a
+;; NaN test); then the window self-test (xa-air-opt-bw-selftest). Returns nil or the failing check names.
 (def xa-air-opt-lv-selftest ()
   (let* ((src (cat "(air-module lv_st (attrs privileged)\n" (xa-air-opt-lv-st-ptr-src)
                 (xa-air-opt-lv-st-warm "lv_wcp2" nil nil) (xa-air-opt-lv-st-wrem) (xa-air-opt-lv-st-warm "lv_wrev2" t nil)
-                (xa-air-opt-lv-st-wrem) (xa-air-opt-lv-st-warm "lv_wdiv2" nil t) (xa-air-opt-lv-st-wrem) ")\n"))
+                (xa-air-opt-lv-st-wrem) (xa-air-opt-lv-st-warm "lv_wdiv2" nil t) (xa-air-opt-lv-st-wrem)
+                (xa-air-opt-lv-st-ms-src) ")\n"))
          (pr (xa-air-parse-str src)))
     (if (xa-air-err-p pr)
       (list (cat "lv-parse: " (str (cdr pr))))
@@ -133280,7 +133694,21 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
                                            (fx= (xa-air-opt-loop-st-n m "lv_wdiv2" "v.div") 1)
                                            (fx= (xa-air-opt-loop-st-n m "lv_wdiv2" "v.store") 1))
               "lv-wdiv2-slp")
-            (xa-air-opt-licm-st-check (xa-air-opt-lv-st-unforce-ok m "lv_wdiv2") "lv-wdiv2-unforce"))
+            (xa-air-opt-licm-st-check (xa-air-opt-lv-st-unforce-ok m "lv_wdiv2") "lv-wdiv2-unforce")
+            (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lv_ms2" "v.store") 2) "lv-ms2-slp")
+            (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lv_msraw" "v.store") 0) "lv-msraw-scalar")
+            (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lv_mssame" "v.store") 0) "lv-mssame-scalar")
+            (xa-air-opt-licm-st-check (and (fx= (xa-air-opt-loop-st-n m "lv_bcf" "l.fcmp") 1)
+                                           (fx= (xa-air-opt-lv-st-comm-n m "lv_bcf") 1))
+              "lv-bcf-commute")
+            (xa-air-opt-licm-st-check (and (fx= (xa-air-opt-loop-st-n m "lv_bci" "l.fcmp") 0)
+                                           (fx= (xa-air-opt-lv-st-comm-n m "lv_bci") 1))
+              "lv-bci-commute")
+            (xa-air-opt-licm-st-check (and (fx= (xa-air-opt-loop-st-n m "lv_mw2" "v.store") 2)
+                                           (fx= (xa-air-opt-loop-st-n m "lv_mw2" 'lv-wdisp) 1)
+                                           (fx= (xa-air-opt-loop-st-n m "lv_mw2" 'lv-wfh) 1))
+              "lv-mw2-slp")
+            (xa-air-opt-licm-st-check (xa-air-opt-lv-st-unforce-ok m "lv_mw2") "lv-mw2-unforce"))
           (xa-air-opt-bw-selftest))))))
 
 ;;; ============================================================================

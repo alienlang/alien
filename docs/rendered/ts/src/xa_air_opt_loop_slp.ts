@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 107 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 141 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1478,27 +1478,199 @@ export function xaAirOptLvSlpUnwrittenP(es: unknown, pos: bigint, c: bigint): un
 }
 
 /**
- * Alias and coverage screen of the load leaves `ls`: every index must be one a hoisted bounds check proves (`chk`
- * holds the checked index keys), a load from the stored vector `dterm` must use its root `droot` at a byte position
- * aligned with the stores (c0 modulo 8) that no earlier trace store wrote; other vectors are collected (deduplicated)
- * for the dispatch's pointer inequality tests. Returns (positions . src-operands) or nil.
+ * Same-vector screen of load leaf `x` against the lane group `gr` (#(g lanes dterm droot trees es c0 early)) whose
+ * vector it reads, every vector load running before every vector store: the load must use the group's root at a byte
+ * position aligned with its stores (c0 modulo 8) and, in a two-latch trace ('u), read an element no earlier store of
+ * the group wrote; in a single-latch trace ('s, `u` iterations per vector step, one store) the element the store of
+ * iteration t writes is read by iteration t + k only for k outside 1..u-1, and for k = 0 the load comes first.
  */
-export function xaAirOptLvSlpAlias(ls: unknown, es: unknown, dterm: unknown, droot: unknown, c0: bigint, chk: unknown, poss: unknown, srcs: unknown): unknown {
+export function xaAirOptLvMsSameP(x: unknown, gr: unknown, mode: unknown, u: bigint): unknown {
+  const e = head(al_vec_ref(gr, 5n));
+  const dc = al_wrap((al_vec_ref(gr, 6n) - nth(3n, x)));
+  const k = al_wrap(al_div(dc, 8n));
+  return (
+    al_equal(nth(2n, x), al_vec_ref(gr, 3n))
+      ? (
+        ((dc & 7n) === 0n)
+          ? (
+            al_eq(mode, sym("u"))
+              ? xaAirOptLvSlpUnwrittenP(al_vec_ref(gr, 5n), nth(6n, x), nth(3n, x))
+              : al_bool((!(((k >= 1n) && (k < u)) || ((k === 0n) && (nth(6n, x) > nth(0n, e))))))
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Vector pair list `ps` with the unordered pair (a . b) added unless present. */
+export function xaAirOptLvPairPlus(a: unknown, b: unknown, ps: unknown): unknown {
+  if ((al_truthy(xaAirOptLvMemOpP(cons(a, b), ps)) || al_truthy(xaAirOptLvMemOpP(cons(b, a), ps)))) {
+    return ps;
+  } else {
+    return cons(cons(a, b), ps);
+  }
+}
+
+/**
+ * Load leaf `x` against the lane groups `gs`: a group whose vector it reads must pass xa-air-opt-lv-ms-same-p, every
+ * other group's vector is paired with the load's vector for a dispatch inequality test. Returns the pairs or 'no.
+ */
+export function xaAirOptLvMsX(x: unknown, gs: unknown, mode: unknown, u: bigint, ps: unknown): unknown {
+  if ((gs === null)) {
+    return ps;
+  } else if (al_equal(nth(1n, x), al_vec_ref(head(gs), 2n))) {
+    if (al_truthy(xaAirOptLvMsSameP(x, head(gs), mode, u))) {
+      return xaAirOptLvMsX(x, tail(gs), mode, u, ps);
+    } else {
+      return sym("no");
+    }
+  } else {
+    return xaAirOptLvMsX(x, tail(gs), mode, u, xaAirOptLvPairPlus([sym("var"), nth(1n, al_vec_ref(head(gs), 2n))], [sym("var"), nth(1n, nth(1n, x))], ps));
+  }
+}
+
+/**
+ * Alias and coverage screen of the load leaves `ls` against the lane groups `gs` (xa-air-opt-lv-ms-x): in a two-latch
+ * trace every load index must be one a hoisted bounds check proves (`chk` holds the checked index keys), in a
+ * single-latch one every load must advance 8 bytes per iteration (IV raw step `c`). Returns (positions . pairs) or nil.
+ */
+export function xaAirOptLvMsAlias(ls: unknown, gs: unknown, mode: unknown, cx: unknown, c: bigint, u: bigint, chk: unknown, poss: unknown, ps: unknown): unknown {
   if ((ls === null)) {
-    return cons(poss, srcs);
+    return cons(poss, ps);
   } else {
     const x = head(ls);
-    const same = al_equal(nth(1n, x), dterm);
-    const op = [sym("var"), nth(1n, nth(1n, x))];
-    if (((!(chk.has(al_str(nth(7n, x))))) ||
-      (al_truthy(same) &&
-        (!(al_equal(nth(2n, x), droot) &&
-          ((al_wrap((nth(3n, x) - c0)) & 7n) === 0n) &&
-          al_truthy(xaAirOptLvSlpUnwrittenP(es, nth(6n, x), nth(3n, x)))))))) {
+    const ok = (
+      al_eq(mode, sym("u"))
+        ? al_bool(chk.has(al_str(nth(7n, x))))
+        : al_equal(xaAirOptLvDv(nth(2n, x), cx, c, 0n), 8n)
+    );
+    const p2 = (al_truthy(ok) ? xaAirOptLvMsX(x, gs, mode, u, ps) : sym("no"));
+    if (al_eq(p2, sym("no"))) {
       return null;
     } else {
-      return xaAirOptLvSlpAlias(tail(ls), es, dterm, droot, c0, chk, mapPut(poss, nth(6n, x), true), ((al_truthy(same) || al_truthy(xaAirOptLvMemOpP(op, srcs))) ? srcs : cons(op, srcs)));
+      return xaAirOptLvMsAlias(tail(ls), gs, mode, cx, c, u, chk, mapPut(poss, nth(6n, x), true), p2);
     }
+  }
+}
+
+/**
+ * Inequality pairs `ps` extended with every pair of lane-group vectors (`rest` the groups after the first of `gs`):
+ * 'no when two groups store the same vector, which a dispatch could not order.
+ */
+export function xaAirOptLvMsGpairs(gs: unknown, rest: unknown, ps: unknown): unknown {
+  if ((gs === null)) {
+    return ps;
+  } else if ((rest === null)) {
+    return xaAirOptLvMsGpairs(tail(gs), (pairp(tail(gs)) ? tail(tail(gs)) : null), ps);
+  } else if (al_equal(al_vec_ref(head(gs), 2n), al_vec_ref(head(rest), 2n))) {
+    return sym("no");
+  } else {
+    return xaAirOptLvMsGpairs(gs, tail(rest), xaAirOptLvPairPlus([sym("var"), nth(1n, al_vec_ref(head(gs), 2n))], [sym("var"), nth(1n, al_vec_ref(head(rest), 2n))], ps));
+  }
+}
+
+/** Value trees of every lane group of `gs`, appended in group order. */
+export function xaAirOptLvMsTrees(gs: unknown, acc: unknown): unknown {
+  if ((gs === null)) {
+    return acc;
+  } else {
+    return xaAirOptLvMsTrees(tail(gs), append(acc, al_vec_ref(head(gs), 4n)));
+  }
+}
+
+/** True when a load leaf of `ls` reads vector `dterm`. */
+export function xaAirOptLvMsLdP(ls: unknown, dterm: unknown): unknown {
+  if ((ls === null)) {
+    return null;
+  } else if (al_equal(nth(1n, head(ls)), dterm)) {
+    return true;
+  } else {
+    return xaAirOptLvMsLdP(tail(ls), dterm);
+  }
+}
+
+/**
+ * Lane groups `gs` with field 7 set: true when a single-latch group's vector no later group's value trees load, so its
+ * stores may follow its own values at once (other vectors are proven distinct); two-latch groups store last.
+ */
+export function xaAirOptLvMsEarly(gs: unknown, mode: unknown, acc: unknown): unknown {
+  if ((gs === null)) {
+    return reverse(acc);
+  } else {
+    const gr = head(gs);
+    const ok = (
+      al_eq(mode, sym("s")) &&
+      al_bool((!(al_truthy(xaAirOptLvMsLdP(head(xaAirOptLvVtLeaves(xaAirOptLvMsTrees(tail(gs), null), null, null)), al_vec_ref(gr, 2n))))))
+    );
+    return xaAirOptLvMsEarly(tail(gs), mode, cons(
+      [
+        al_vec_ref(gr, 0n),
+        al_vec_ref(gr, 1n),
+        al_vec_ref(gr, 2n),
+        al_vec_ref(gr, 3n),
+        al_vec_ref(gr, 4n),
+        al_vec_ref(gr, 5n),
+        al_vec_ref(gr, 6n),
+        ok
+      ],
+      acc
+    ));
+  }
+}
+
+/**
+ * Invariant first operands (deduplicated) of the `v.add`/`v.mul` nodes of the value trees in worklist `wl`: the body
+ * may commute such a node so its hoisted broadcast is the second operand once the dispatch proves the scalar no NaN
+ * (with at most one NaN operand, IEEE-754 `+` and `*` give the same bits in either order).
+ */
+export function xaAirOptLvNnScan(wl: unknown, acc: unknown): unknown {
+  if ((wl === null)) {
+    return acc;
+  } else if ((head(wl) === null)) {
+    return xaAirOptLvNnScan(tail(wl), acc);
+  } else if (al_eq(head(head(wl)), sym("o"))) {
+    const x = head(wl);
+    const a = nth(2n, x);
+    const hit = (
+      (al_equal(nth(1n, x), "v.add") || al_equal(nth(1n, x), "v.mul")) &&
+      (al_eq(head(a), sym("i")) && al_bool((!(al_truthy(xaAirOptLvMemOpP(nth(1n, a), acc))))))
+    );
+    return xaAirOptLvNnScan(cons(nth(2n, x), cons(nth(3n, x), tail(wl))), (al_truthy(hit) ? cons(nth(1n, a), acc) : acc));
+  } else if (al_eq(head(head(wl)), sym("u"))) {
+    return xaAirOptLvNnScan(cons(nth(2n, head(wl)), tail(wl)), acc);
+  } else {
+    return xaAirOptLvNnScan(tail(wl), acc);
+  }
+}
+
+/**
+ * Plan #(ety u groups pairs invs mode nn) of the lane groups `gs` (nil on failure) whose load leaves pass the alias
+ * and coverage screen (xa-air-opt-lv-ms-alias, `lds` the trace loads) and whose vectors are pairwise distinct: `pairs`
+ * are the vector pairs the dispatch proves unequal, `invs` the invariant leaves it broadcasts and `nn` the `f64`
+ * scalars a commuted add or mul needs proven NaN-free (xa-air-opt-lv-nn-scan).
+ */
+export function xaAirOptLvMsPlan(gs: unknown, ety: unknown, u: bigint, mode: unknown, cx: unknown, c: bigint, chk: unknown, lds: unknown): unknown {
+  const ts = ((gs === null) ? null : xaAirOptLvMsTrees(gs, null));
+  const lv = ((gs === null) ? null : xaAirOptLvVtLeaves(ts, null, null));
+  const gp = ((gs === null) ? sym("no") : xaAirOptLvMsGpairs(gs, tail(gs), null));
+  const al = (
+    al_eq(gp, sym("no"))
+      ? null
+      : xaAirOptLvMsAlias(head(lv), gs, mode, cx, c, u, chk, new Map(), gp)
+  );
+  if (((al === null) || (!(al_len(head(al)) === al_len(lds))))) {
+    return null;
+  } else {
+    return [
+      ety,
+      u,
+      xaAirOptLvMsEarly(gs, mode, null),
+      tail(al),
+      tail(lv),
+      mode,
+      (al_equal(ety, "f64") ? xaAirOptLvNnScan(ts, null) : null)
+    ];
   }
 }
 
@@ -1536,41 +1708,75 @@ export function xaAirOptLvMemOpP(a: unknown, xs: unknown): unknown {
 }
 
 /**
- * SLP plan #(ety g lanes dterm droot srcs invs 'u) of a trace with walk state `ws`: its stores form one lane group of
- * g = 2..16 (even) 8-byte lanes (xa-air-opt-lv-slp-lanes) whose value trees are isomorphic with loads advancing by
- * lane, every trace load is such a leaf, every store and load index is a hoisted bounds-check index (so the dispatch
- * proved it overflow-free) and the alias screen passes; `srcs` are the other loaded vectors and `invs` the invariant
- * leaves to broadcast. Else nil.
+ * Store entries `es` (in trace order) partitioned by element type, vector, root, scale and displacement into lane-group
+ * candidates, in first-seen order (`keys` reversed), entries in trace order.
+ */
+export function xaAirOptLvSlpPart(es: unknown, keys: unknown, m: unknown): unknown {
+  if ((es === null)) {
+    return xaAirOptLvSlpPartOut(keys, m, null);
+  } else {
+    const e = head(es);
+    const k = al_str([nth(2n, e), nth(3n, e), nth(4n, e), nth(6n, e), nth(7n, e)]);
+    return xaAirOptLvSlpPart(tail(es), (m.has(k) ? keys : cons(k, keys)), mapPut(m, k, cons(e, (m.get(k) ?? null))));
+  }
+}
+
+/** Partitions of `m` for the reversed key list `rk`, returned in first-seen order with entries in trace order. */
+export function xaAirOptLvSlpPartOut(rk: unknown, m: unknown, acc: unknown): unknown {
+  if ((rk === null)) {
+    return acc;
+  } else {
+    return xaAirOptLvSlpPartOut(tail(rk), m, cons(reverse((m.get(head(rk)) ?? null)), acc));
+  }
+}
+
+/**
+ * Lane groups #(g lanes dterm droot trees es c0 early) of the store partitions `ps` of a two-latch trace: each is
+ * g = 2..16 (even) 8-byte lanes of element type `ety` (xa-air-opt-lv-slp-lanes) whose value trees are isomorphic with
+ * loads advancing by lane. Returns the groups in order or nil.
+ */
+export function xaAirOptLvSlpGbuild(ps: unknown, cx: unknown, ety: unknown, lds: unknown, acc: unknown): unknown {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else {
+    const es = head(ps);
+    const g = xaListLen(es);
+    const first = xaAirOptLvSlpMin(tail(es), head(es));
+    const lanes = (
+      ((g >= 2n) && (g <= 16n) && ((g & 1n) === 0n) && al_equal(nth(2n, first), ety))
+        ? xaAirOptLvSlpLanes(es, first, nth(5n, first), g, new Map())
+        : null
+    );
+    const t0 = ((lanes === null) ? null : xaAirOptLvVt(nth(8n, (lanes.get(0n) ?? null)), cx, ety, lds, 0n));
+    const ts = ((t0 === null) ? null : xaAirOptLvSlpTrees(lanes, 1n, g, cx, ety, lds, t0, [t0]));
+    if ((ts === null)) {
+      return null;
+    } else {
+      return xaAirOptLvSlpGbuild(tail(ps), cx, ety, lds, cons([g, lanes, nth(3n, first), nth(4n, first), ts, es, nth(5n, first), null], acc));
+    }
+  }
+}
+
+/**
+ * SLP plan (xa-air-opt-lv-ms-plan) of a two-latch trace with walk state `ws`: its stores form one to four lane groups
+ * over distinct vectors (one group per stored vector) of one element type, every store and load index is a hoisted
+ * bounds-check index (so the dispatch proved it overflow-free) and every trace load is a leaf of a value tree. Else nil.
  */
 export function xaAirOptLvSlpPlan(ws: unknown, cx: unknown): unknown {
   const es = xaAirOptLvSlpEnts(reverse(al_vec_ref(ws, 4n)), cx, null);
-  const g = xaListLen(es);
-  const first = (pairp(es) ? xaAirOptLvSlpMin(tail(es), head(es)) : null);
   const chk = xaAirOptLvSlpChk(al_vec_ref(ws, 5n), al_vec_ref(ws, 1n), new Map());
-  const lanes = (
-    (pairp(es) &&
-      (g >= 2n) &&
-      (g <= 16n) &&
-      ((g & 1n) === 0n) &&
-      al_truthy(xaAirOptLvSlpStChkP(es, chk)))
-      ? xaAirOptLvSlpLanes(es, first, nth(5n, first), g, new Map())
+  const ety = (pairp(es) ? nth(2n, head(es)) : "");
+  const ps = (
+    (pairp(es) && al_truthy(xaAirOptLvSlpStChkP(es, chk)))
+      ? xaAirOptLvSlpPart(es, null, new Map())
       : null
   );
-  const ety = ((first === null) ? "" : nth(2n, first));
-  const lds = al_vec_ref(ws, 3n);
-  const t0 = ((lanes === null) ? null : xaAirOptLvVt(nth(8n, (lanes.get(0n) ?? null)), cx, ety, lds, 0n));
-  const ts = ((t0 === null) ? null : xaAirOptLvSlpTrees(lanes, 1n, g, cx, ety, lds, t0, [t0]));
-  const lv = ((ts === null) ? null : xaAirOptLvVtLeaves(ts, null, null));
-  const al = (
-    (ts === null)
-      ? null
-      : xaAirOptLvSlpAlias(head(lv), es, nth(3n, first), nth(4n, first), nth(5n, first), chk, new Map(), null)
+  const gs = (
+    (pairp(ps) && (xaListLen(ps) <= 4n))
+      ? xaAirOptLvSlpGbuild(ps, cx, ety, al_vec_ref(ws, 3n), null)
+      : null
   );
-  if (((al === null) || (!(al_len(head(al)) === al_len(lds))))) {
-    return null;
-  } else {
-    return [ety, g, lanes, nth(3n, first), nth(4n, first), tail(al), tail(lv), sym("u")];
-  }
+  return xaAirOptLvMsPlan(gs, ety, 0n, sym("u"), cx, 0n, chk, al_vec_ref(ws, 3n));
 }
 
 /** Byte offset `idx * sc + off` of renamed element index `idx` (`sc` 1 or 8): returns (opnd . ms). */
@@ -1629,7 +1835,8 @@ export function xaAirOptLvSv(a: unknown, cx: unknown, env: unknown, bm: unknown,
 
 /**
  * Unary- and binary-op case of xa-air-opt-lv-sv (operand order kept, so NaN payload selection matches the scalar
- * op). An invariant first operand of a binary op is re-broadcast in the body (xa-air-opt-lv-sv-rebc).
+ * op). A commutable op whose first operand has a hoisted broadcast (xa-air-opt-lv-sv-comm-p) takes it as its second
+ * operand; any other invariant first operand of a binary op is re-broadcast in the body (xa-air-opt-lv-sv-rebc).
  */
 export function xaAirOptLvSvOp(r: unknown, cx: unknown, env: unknown, bm: unknown, lds: unknown, vty: unknown, ms: unknown, d: bigint): unknown {
   const ins = xaAirOptLoopDef(nth(1n, r), al_vec_ref(cx, 1n));
@@ -1637,17 +1844,18 @@ export function xaAirOptLvSvOp(r: unknown, cx: unknown, env: unknown, bm: unknow
   const vop = ((ins === null) ? null : xaAirOptLvMapVop(xaAirOptLicmOpstr(xaAirInstOp(ins)), nth(1n, vty)));
   const un = al_equal(vop, "v.sqrt");
   const ok = (al_bool((!(vop === null))) && al_bool((xaListLen(args) === (al_truthy(un) ? 1n : 2n))));
+  const cm = (
+    al_truthy(ok)
+      ? ((!al_truthy(un)) ? xaAirOptLvSvCommP(nth(0n, args), vop, cx, bm, vty) : null)
+      : null
+  );
   const rb = (
-    (al_truthy(ok) && (!al_truthy(un)))
+    (al_truthy(ok) && (!al_truthy(un)) && (!al_truthy(cm)))
       ? xaAirOptLvSvRebc(nth(0n, args), cx, env, bm, vty, ms)
       : null
   );
-  const x = ((!al_truthy(ok)) ? null : ((!(rb === null)) ? rb : xaAirOptLvSv(nth(0n, args), cx, env, bm, lds, vty, ms, al_wrap((d + 1n)))));
-  const y = (
-    ((x === null) || al_truthy(un))
-      ? x
-      : xaAirOptLvSv(nth(1n, args), cx, env, bm, lds, vty, tail(x), al_wrap((d + 1n)))
-  );
+  const x = ((!al_truthy(ok)) ? null : (al_truthy(cm) ? xaAirOptLvSv(nth(1n, args), cx, env, bm, lds, vty, ms, al_wrap((d + 1n))) : ((!(rb === null)) ? rb : xaAirOptLvSv(nth(0n, args), cx, env, bm, lds, vty, ms, al_wrap((d + 1n))))));
+  const y = (((x === null) || al_truthy(un)) ? x : (al_truthy(cm) ? xaAirOptLvSv(nth(0n, args), cx, env, bm, lds, vty, tail(x), al_wrap((d + 1n))) : xaAirOptLvSv(nth(1n, args), cx, env, bm, lds, vty, tail(x), al_wrap((d + 1n)))));
   if ((y === null)) {
     return null;
   } else {
@@ -1660,6 +1868,31 @@ export function xaAirOptLvSvOp(r: unknown, cx: unknown, env: unknown, bm: unknow
       al_vec_ref(cx, 1n)
     );
   }
+}
+
+/**
+ * True when the body may compute `a vop b` as `b vop a` with the hoisted broadcast of the invariant `a` (in `bm`, whose
+ * "cm" mark enables commuting) as the second operand: wrapping `i64` add and bitwise ops always commute, `f64` add and
+ * mul once the dispatch proved `a` no NaN (its "nn:" mark), since they then give the same bits in either order.
+ */
+export function xaAirOptLvSvCommP(a: unknown, vop: unknown, cx: unknown, bm: unknown, vty: unknown): unknown {
+  const key = al_str(xaAirOptLvURes(a, al_vec_ref(cx, 3n), 0n));
+  return (
+    bm.has("cm")
+      ? (
+        bm.has(key)
+          ? (
+            al_equal(nth(1n, vty), "f64")
+              ? ((al_equal(vop, "v.add") || al_equal(vop, "v.mul")) && al_bool(bm.has(("nn:" + key))))
+              : (
+                al_equal(vop, "v.add") ||
+                (al_equal(vop, "v.and") || (al_equal(vop, "v.or") || al_equal(vop, "v.xor")))
+              )
+          )
+          : null
+      )
+      : null
+  );
 }
 
 /**
@@ -1746,41 +1979,43 @@ export function xaAirOptLvPutDs(ds: unknown, m: unknown): unknown {
 }
 
 /**
- * SLP dispatch extras after the hoisted checks: `stored != src` raw-bit tests for every other loaded vector and one
- * `v.broadcast` per invariant leaf (into the map `bm`, keyed by operand). Returns (list conds ms bm) or nil.
+ * SLP dispatch extras after the hoisted checks: a raw-bit inequality test for every vector pair of `pairs` (each stored
+ * vector against every other stored or loaded vector), one `v.broadcast` per invariant leaf of `invs` (into the map
+ * `bm`, keyed by operand, its name marked "bc:"), and an ordered self-comparison per scalar of `nn` proving it no NaN
+ * (marked "nn:" in `bm`, so the body may commute its `f64` add and mul). Returns (list conds ms bm) or nil.
  */
-export function xaAirOptLvSlpPre(srcs: unknown, invs: unknown, dop: unknown, cx: unknown, vty: unknown, ms: unknown, conds: unknown, bm: unknown): unknown {
+export function xaAirOptLvSlpPre(pairs: unknown, invs: unknown, nn: unknown, cx: unknown, vty: unknown, ms: unknown, conds: unknown, bm: unknown): unknown {
   const fx = al_vec_ref(cx, 1n);
-  if (pairp(srcs)) {
-    const rs = xaAirOptLvEv(head(srcs), cx, null, ms, null, 0n);
-    const rd = (
-      ((rs === null) || al_truthy(nth(3n, rs)))
-        ? null
-        : xaAirOptLvEv(dop, cx, null, nth(1n, rs), null, 0n)
-    );
-    const sb = (
+  if (pairp(pairs)) {
+    const rd = xaAirOptLvEv(head(head(pairs)), cx, null, ms, null, 0n);
+    const rs = (
       ((rd === null) || al_truthy(nth(3n, rd)))
         ? null
-        : xaAirOptLoopEmit(nth(1n, rd), "lv_sb", "i64", "l.val.bits", [nth(0n, rs)], fx)
+        : xaAirOptLvEv(tail(head(pairs)), cx, null, nth(1n, rd), null, 0n)
     );
     const db = (
-      (sb === null)
+      ((rs === null) || al_truthy(nth(3n, rs)))
         ? null
-        : xaAirOptLoopEmit(tail(sb), "lv_db", "i64", "l.val.bits", [nth(0n, rd)], fx)
+        : xaAirOptLoopEmit(nth(1n, rs), "lv_db", "i64", "l.val.bits", [nth(0n, rd)], fx)
     );
-    const ne = (
+    const sb = (
       (db === null)
         ? null
-        : xaAirOptLoopEmit(tail(db), "lv_dj", "b1", "l.ne", [head(db), head(sb)], fx)
+        : xaAirOptLoopEmit(tail(db), "lv_sb", "i64", "l.val.bits", [nth(0n, rs)], fx)
+    );
+    const ne = (
+      (sb === null)
+        ? null
+        : xaAirOptLoopEmit(tail(sb), "lv_dj", "b1", "l.ne", [head(db), head(sb)], fx)
     );
     if ((ne === null)) {
       return null;
     } else {
-      return xaAirOptLvSlpPre(tail(srcs), invs, dop, cx, vty, tail(ne), cons(head(ne), conds), bm);
+      return xaAirOptLvSlpPre(tail(pairs), invs, nn, cx, vty, tail(ne), cons(head(ne), conds), bm);
     }
   } else if (pairp(invs)) {
     if (bm.has(al_str(head(invs)))) {
-      return xaAirOptLvSlpPre(null, tail(invs), dop, cx, vty, ms, conds, bm);
+      return xaAirOptLvSlpPre(null, tail(invs), nn, cx, vty, ms, conds, bm);
     } else {
       const ri = xaAirOptLvEv(head(invs), cx, null, ms, null, 0n);
       const vb = (
@@ -1798,27 +2033,70 @@ export function xaAirOptLvSlpPre(srcs: unknown, invs: unknown, dop: unknown, cx:
       if ((vb === null)) {
         return null;
       } else {
-        return xaAirOptLvSlpPre(null, tail(invs), dop, cx, vty, tail(vb), conds, mapPut(bm, al_str(head(invs)), head(vb)));
+        return xaAirOptLvSlpPre(null, tail(invs), nn, cx, vty, tail(vb), conds, mapPut(mapPut(bm, al_str(head(invs)), head(vb)), ("bc:" + nth(1n, head(vb))), true));
       }
+    }
+  } else if (pairp(nn)) {
+    const key = al_str(head(nn));
+    const ri = (bm.has(key) ? xaAirOptLvEv(head(nn), cx, null, ms, null, 0n) : null);
+    const ce = (
+      ((ri === null) || al_truthy(nth(3n, ri)))
+        ? null
+        : xaAirOptLoopEmit(
+          nth(1n, ri),
+          "lv_nn",
+          "b1",
+          "l.fcmp",
+          [[sym("imm-sym"), "oeq"], nth(0n, ri), nth(0n, ri)],
+          fx
+        )
+    );
+    if ((ce === null)) {
+      return xaAirOptLvSlpPre(null, null, tail(nn), cx, vty, ms, conds, bm);
+    } else {
+      return xaAirOptLvSlpPre(null, null, tail(nn), cx, vty, tail(ce), cons(head(ce), conds), mapPut(bm, ("nn:" + key), true));
     }
   } else {
     return [conds, ms, bm];
   }
 }
 
-/** Sub-group vector values (k from 0, two 8-byte lanes each) of the plan's lanes, then their `v.store`s: returns ms or nil. */
+/**
+ * Sub-group vector values (sub-group index k from 0, two 8-byte lanes each) of every lane group of the plan with more
+ * than 2k lanes, the memo map fresh per index and shared by its groups (an SSA name always stands for the same two-lane
+ * vector: its own lane and the lane after it), then the stores no early group made. Returns ms or nil.
+ */
 export function xaAirOptLvSlpGroups(plan: unknown, k: bigint, cx: unknown, env: unknown, bm: unknown, lds: unknown, vty: unknown, ms: unknown, acc: unknown): unknown {
-  const fx = al_vec_ref(cx, 1n);
-  if ((al_wrap((k * 2n)) < al_vec_ref(plan, 1n))) {
-    const e = ((al_vec_ref(plan, 2n)).get(al_wrap((k * 2n))) ?? null);
-    const v = xaAirOptLvSv(nth(8n, e), cx, env, bm, lds, vty, [al_vec_ref(ms, 0n), al_vec_ref(ms, 1n), new Map()], 0n);
+  const r = xaAirOptLvSlpGk(al_vec_ref(plan, 2n), k, cx, env, bm, lds, vty, [al_vec_ref(ms, 0n), al_vec_ref(ms, 1n), new Map()], acc, null);
+  if ((r === null)) {
+    return null;
+  } else if (al_truthy(nth(2n, r))) {
+    return xaAirOptLvSlpGroups(plan, al_wrap((k + 1n)), cx, env, bm, lds, vty, nth(0n, r), nth(1n, r));
+  } else {
+    return xaAirOptLvSlpStores(reverse(nth(1n, r)), cx, env, vty, nth(0n, r));
+  }
+}
+
+/**
+ * Sub-group k of each lane group of `gs`: its vector value (xa-air-opt-lv-sv), stored at once for an early group
+ * (xa-air-opt-lv-ms-early) or queued in `acc` for the final stores. Returns (list ms acc any), `any` true when some
+ * group has sub-group k, or nil.
+ */
+export function xaAirOptLvSlpGk(gs: unknown, k: bigint, cx: unknown, env: unknown, bm: unknown, lds: unknown, vty: unknown, ms: unknown, acc: unknown, any: unknown): unknown {
+  if ((gs === null)) {
+    return [ms, acc, any];
+  } else if ((al_wrap((k * 2n)) >= al_vec_ref(head(gs), 0n))) {
+    return xaAirOptLvSlpGk(tail(gs), k, cx, env, bm, lds, vty, ms, acc, any);
+  } else {
+    const e = ((al_vec_ref(head(gs), 1n)).get(al_wrap((k * 2n))) ?? null);
+    const v = xaAirOptLvSv(nth(8n, e), cx, env, bm, lds, vty, ms, 0n);
     if ((v === null)) {
       return null;
+    } else if (al_truthy(al_vec_ref(head(gs), 7n))) {
+      return xaAirOptLvSlpGk(tail(gs), k, cx, env, bm, lds, vty, xaAirOptLvSlpStores([cons(e, head(v))], cx, env, vty, tail(v)), acc, true);
     } else {
-      return xaAirOptLvSlpGroups(plan, al_wrap((k + 1n)), cx, env, bm, lds, vty, tail(v), cons(cons(e, head(v)), acc));
+      return xaAirOptLvSlpGk(tail(gs), k, cx, env, bm, lds, vty, tail(v), cons(cons(e, head(v)), acc), true);
     }
-  } else {
-    return xaAirOptLvSlpStores(reverse(acc), cx, env, vty, ms);
   }
 }
 
@@ -1935,7 +2213,7 @@ export function xaAirOptLvUBody(vbNm: unknown, vh: unknown, wc: unknown, plan: u
       ? null
       : xaAirOptLvSlpGroups(plan, 0n, cx, al_vec_ref(wc, 0n), bm, al_vec_ref(wc, 3n), [sym("vec"), al_vec_ref(plan, 0n), 2n], [xaAirOptLvSlpKeep(reverse(al_vec_ref(wc, 2n)), new Map(), null), al_vec_ref(wc, 6n), new Map()], null)
   );
-  const sv = (al_bool((!(ms === null))) && al_eq(al_vec_ref(plan, 7n), sym("s")));
+  const sv = (al_bool((!(ms === null))) && al_eq(al_vec_ref(plan, 5n), sym("s")));
   const in_ = (al_truthy(sv) ? xaAirOptLvStepIv(nth(4n, vh), iv, al_vec_ref(plan, 1n), ms, fx) : null);
   const ms2 = (al_truthy(sv) ? tail(in_) : ms);
   const args = (
@@ -2073,11 +2351,13 @@ export function xaAirOptLvUEnvPlus(ks: unknown, m: unknown, env: unknown): unkno
 
 /**
  * Builds and assembles a trace or SLP rewrite: dispatch stages D1 (trip and limit) and D2 (writability probes,
- * bounds checks hoisted over IV bits [X0, XL + span], SLP disjointness and broadcasts), the vector header
- * `X <= XL` and the SLP or trace body. A D2 that hoists a writability probe is an `lv-wdisp` dispatch of an `lv-wfh`
- * vector header, so ACR revocation sends it to the checked loop. Returns (new-fn . vhdr-name) or nil.
+ * bounds checks hoisted over IV bits [X0, XL + span], SLP disjointness, NaN tests and broadcasts), the vector header
+ * `X <= XL` and the SLP or trace body. `cm` lets the body commute add/mul over hoisted broadcasts; such a body, and any
+ * body of several lane groups, must fit the register budget (xa-air-opt-lv-press-ok-p). A D2 that hoists a
+ * writability probe is an `lv-wdisp` dispatch of an `lv-wfh` vector header, so ACR revocation sends it to the
+ * checked loop. Returns (new-fn . vhdr-name) or nil.
  */
-export function xaAirOptLvUBuild(fn: unknown, fx: unknown, lp: unknown, iv: unknown, dk: unknown, cx: unknown, plan: unknown, wa: unknown): unknown {
+export function xaAirOptLvUBuild(fn: unknown, fx: unknown, lp: unknown, iv: unknown, dk: unknown, cx: unknown, plan: unknown, wa: unknown, cm: unknown): unknown {
   const d1 = xaAirOptLvUD1(iv, dk, cx, fx, ((plan === null) ? 3n : 2n));
   const ms1 = ((d1 === null) ? null : nth(3n, d1));
   const xs = ((d1 === null) ? null : ((al_vec_ref(iv, 13n) === 0n) ? cons(nth(1n, d1), [null, al_vec_ref(ms1, 1n), al_vec_ref(ms1, 2n)]) : xaAirOptLoopEmit(
@@ -2094,7 +2374,7 @@ export function xaAirOptLvUBuild(fn: unknown, fx: unknown, lp: unknown, iv: unkn
       : xaAirOptLvUHoist(al_vec_ref(wa, 5n), cx, nth(0n, d1), head(xs), tail(xs))
   );
   const vty = ((plan === null) ? null : [sym("vec"), al_vec_ref(plan, 0n), 2n]);
-  const sp = ((hb === null) ? null : ((plan === null) ? [head(hb), tail(hb), new Map()] : xaAirOptLvSlpPre(al_vec_ref(plan, 5n), al_vec_ref(plan, 6n), [sym("var"), nth(1n, al_vec_ref(plan, 3n))], cx, vty, tail(hb), head(hb), new Map())));
+  const sp = ((hb === null) ? null : ((plan === null) ? [head(hb), tail(hb), new Map()] : xaAirOptLvSlpPre(al_vec_ref(plan, 3n), al_vec_ref(plan, 4n), (al_truthy(cm) ? al_vec_ref(plan, 6n) : null), cx, vty, tail(hb), head(hb), (al_truthy(cm) ? mapPut(new Map(), "cm", true) : new Map()))));
   if ((sp === null)) {
     return null;
   } else {
@@ -2120,7 +2400,14 @@ export function xaAirOptLvUBuild(fn: unknown, fx: unknown, lp: unknown, iv: unkn
     );
     const env0 = xaAirOptLvUEnvPlus(mapKeys(nth(0n, rsel)), nth(0n, rsel), xaAirOptLoopAmFrom(hps, nth(2n, vh), new Map()));
     const wc = xaAirOptLvURun(lp, iv, fx, env0, nth(5n, vh));
-    const vb = ((wc === null) ? null : xaAirOptLvUBody(vbNm, vh, wc, plan, cx, nth(2n, sp), iv));
+    const vb0 = ((wc === null) ? null : xaAirOptLvUBody(vbNm, vh, wc, plan, cx, nth(2n, sp), iv));
+    const vb = (
+      ((vb0 === null) ||
+        (plan === null) ||
+        al_truthy(xaAirOptLvPressOkP(vb0, vh, nth(2n, sp), fx, cm, pairp(tail(al_vec_ref(plan, 2n))))))
+        ? vb0
+        : null
+    );
     if ((vb === null)) {
       return null;
     } else {
@@ -2172,6 +2459,224 @@ export function xaAirOptLvUHasWP(chks: unknown): unknown {
     return true;
   } else {
     return xaAirOptLvUHasWP(tail(chks));
+  }
+}
+
+/**
+ * SLP rewrite of `plan`: with commuted hoisted broadcasts (xa-air-opt-lv-sv-comm-p) first, then, when that body would
+ * exceed the register budget, with in-body re-broadcasts. Returns (new-fn . vhdr-name) or nil.
+ */
+export function xaAirOptLvUSlp(fn: unknown, fx: unknown, lp: unknown, iv: unknown, dk: unknown, cx: unknown, plan: unknown, wa: unknown): unknown {
+  const r = xaAirOptLvUBuild(fn, fx, lp, iv, dk, cx, plan, wa, true);
+  if ((r === null)) {
+    return xaAirOptLvUBuild(fn, fx, lp, iv, dk, cx, plan, wa, null);
+  } else {
+    return r;
+  }
+}
+
+/**
+ * True when the vector body `vb` under the vector header `vh` fits the register budget (xa-air-opt-lv-press): once
+ * `strict` (commuted broadcasts) or `multi` (several lane groups), at most 14 XMM values (x86-64 allocates 15), and
+ * with several lane groups at most 11 GPR values (all x86-64 allocates: a spilled vector base would force
+ * memory-staged vector accesses).
+ */
+export function xaAirOptLvPressOkP(vb: unknown, vh: unknown, bm: unknown, fx: unknown, strict: unknown, multi: unknown): unknown {
+  const p = xaAirOptLvPress(vb, vh, bm, fx);
+  return (
+    (al_bool((!(al_truthy(strict) || al_truthy(multi)))) || al_bool((head(p) <= 14n))) &&
+    (al_bool((!al_truthy(multi))) || al_bool((tail(p) <= 11n)))
+  );
+}
+
+/**
+ * Peak register demand (xmm . gpr) of the vector body `vb` under the vector header `vh`, after the repeated pure
+ * computations the cleanup's GVN merges (xa-air-opt-lv-press-gvn, the header's included): every value the body reads
+ * but does not define (hoisted broadcasts, vector bases, header parameters, invariants) counts once as live around the
+ * whole loop, plus the most body values live at once (backward scan from the latch jump, dead values dropped), plus
+ * one GPR for the header's limit; vector and `f64` values count as XMM and every other value as GPR.
+ */
+export function xaAirOptLvPress(vb: unknown, vh: unknown, bm: unknown, fx: unknown): unknown {
+  const hi = xaAirBlkInsts(nth(0n, vh));
+  const hg = xaAirOptLvPressGvn(hi, 0n, al_len(hi), new Map(), new Map(), null);
+  const bi = xaAirBlkInsts(vb);
+  const g = xaAirOptLvPressGvn(bi, 0n, al_len(bi), nth(1n, hg), nth(2n, hg), null);
+  const insts = xaAirListToVec(reverse(nth(0n, g)));
+  const n = al_len(insts);
+  const bt = xaAirOptLvPressDefs(insts, 0n, n, new Map());
+  const pt = xaAirOptLvPressDs(xaAirBlkParams(nth(0n, vh)), new Map());
+  const ta = xaAirTermArgs(xaAirBlkTerm(vb));
+  const ja = (
+    al_truthy(xaAirOptLoopRefP(head(ta)))
+      ? xaAirOptSubstOps(nth(2n, head(ta)), nth(1n, g), null)
+      : null
+  );
+  const s0 = xaAirOptLvPressUse(ja, bt, pt, bm, fx, [new Map(), new Map(), new Map(), new Map(), 0n, 0n]);
+  const s = xaAirOptLvPressScan(insts, n, bt, pt, bm, fx, s0);
+  return cons(
+    al_wrap((al_vec_ref(s, 4n) + al_len(al_vec_ref(s, 2n)))),
+    al_wrap((al_wrap((al_vec_ref(s, 5n) + al_len(al_vec_ref(s, 3n)))) + 1n))
+  );
+}
+
+/**
+ * Instructions of insts[i..n) (renamed through `cn`) without the repeats of a pure single-result computation (same
+ * opcode, operands and attributes as an earlier one in `seen`), whose uses go to the first: returns
+ * (list reversed-insts cn seen).
+ */
+export function xaAirOptLvPressGvn(insts: unknown, i: bigint, n: bigint, cn: unknown, seen: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return [acc, cn, seen];
+  } else {
+    const si = xaAirOptSubstInst(al_vec_ref(insts, i), cn);
+    const ds = xaAirInstDsts(si);
+    const op = xaAirOptLicmOpstr(xaAirInstOp(si));
+    const key = (
+      (pairp(ds) && (tail(ds) === null) && al_eq(xaAirOptLicmOpClass(op), sym("pure")))
+        ? al_str([op, xaAirInstArgs(si), xaAirInstAttrs(si)])
+        : null
+    );
+    const old = ((key === null) ? null : (seen.get(key) ?? null));
+    if ((!(old === null))) {
+      return xaAirOptLvPressGvn(insts, al_wrap((i + 1n)), n, mapPut(cn, nth(0n, head(ds)), old), seen, acc);
+    } else if ((key === null)) {
+      return xaAirOptLvPressGvn(insts, al_wrap((i + 1n)), n, cn, seen, cons(si, acc));
+    } else {
+      return xaAirOptLvPressGvn(insts, al_wrap((i + 1n)), n, cn, mapPut(seen, key, [sym("var"), nth(0n, head(ds))]), cons(si, acc));
+    }
+  }
+}
+
+/**
+ * Backward pressure scan over insts[0..i) from state #(lx lg ox og px pg), skipping instructions whose results are all
+ * dead: at each kept instruction its destinations are live together with every body value live after it (the peaks
+ * px / pg take the counts), then they die above their definition and its operands become live.
+ */
+export function xaAirOptLvPressScan(insts: unknown, i: bigint, bt: unknown, pt: unknown, bm: unknown, fx: unknown, s: unknown): unknown {
+  if ((i <= 0n)) {
+    return s;
+  } else {
+    const ins = al_vec_ref(insts, al_wrap((i - 1n)));
+    const ds = xaAirOptLvPressDnames(xaAirInstDsts(ins), null);
+    if ((pairp(ds) && (!(al_truthy(xaAirOptLvPressLiveP(ds, s)))))) {
+      return xaAirOptLvPressScan(insts, al_wrap((i - 1n)), bt, pt, bm, fx, s);
+    } else {
+      const s1 = xaAirOptLvPressUse(ds, bt, pt, bm, fx, s);
+      const nx = al_len(al_vec_ref(s1, 0n));
+      const ng = al_len(al_vec_ref(s1, 1n));
+      const s2 = xaAirOptLvPressKill(ds, [
+        al_vec_ref(s1, 0n),
+        al_vec_ref(s1, 1n),
+        al_vec_ref(s1, 2n),
+        al_vec_ref(s1, 3n),
+        ((nx > al_vec_ref(s1, 4n)) ? nx : al_vec_ref(s1, 4n)),
+        ((ng > al_vec_ref(s1, 5n)) ? ng : al_vec_ref(s1, 5n))
+      ]);
+      return xaAirOptLvPressScan(insts, al_wrap((i - 1n)), bt, pt, bm, fx, xaAirOptLvPressUse(xaAirInstArgs(ins), bt, pt, bm, fx, s2));
+    }
+  }
+}
+
+/** True when a destination operand of `ds` is live in the body sets of scan state `s`. */
+export function xaAirOptLvPressLiveP(ds: unknown, s: unknown): unknown {
+  if ((ds === null)) {
+    return null;
+  } else if (((al_vec_ref(s, 0n)).has(nth(1n, head(ds))) || (al_vec_ref(s, 1n)).has(nth(1n, head(ds))))) {
+    return true;
+  } else {
+    return xaAirOptLvPressLiveP(tail(ds), s);
+  }
+}
+
+/**
+ * Scan state `s` after the operands `as` are read: body values (typed in `bt`) join the live sets lx (XMM) / lg
+ * (GPR), values from outside the body the whole-loop sets ox / og (classes from xa-air-opt-lv-press-of).
+ */
+export function xaAirOptLvPressUse(as: unknown, bt: unknown, pt: unknown, bm: unknown, fx: unknown, s: unknown): unknown {
+  if ((as === null)) {
+    return s;
+  } else if ((!al_truthy(xaAirOptLicmVarP(head(as))))) {
+    return xaAirOptLvPressUse(tail(as), bt, pt, bm, fx, s);
+  } else {
+    const nm = nth(1n, head(as));
+    const c = xaAirOptLvPressOf(nm, bt, pt, bm, fx);
+    const j = (al_eq(c, sym("x")) ? (bt.has(nm) ? 0n : 2n) : (bt.has(nm) ? 1n : 3n));
+    return xaAirOptLvPressUse(tail(as), bt, pt, bm, fx, xaAirOptLvPsSet(s, j, mapPut(al_vec_ref(s, j), nm, true)));
+  }
+}
+
+/** Scan state `s` with the destination operands `ds` removed from the live body sets. */
+export function xaAirOptLvPressKill(ds: unknown, s: unknown): unknown {
+  if ((ds === null)) {
+    return s;
+  } else {
+    const nm = nth(1n, head(ds));
+    return xaAirOptLvPressKill(tail(ds), [
+      ((al_vec_ref(s, 0n)).has(nm) ? mapDel(al_vec_ref(s, 0n), nm) : al_vec_ref(s, 0n)),
+      ((al_vec_ref(s, 1n)).has(nm) ? mapDel(al_vec_ref(s, 1n), nm) : al_vec_ref(s, 1n)),
+      al_vec_ref(s, 2n),
+      al_vec_ref(s, 3n),
+      al_vec_ref(s, 4n),
+      al_vec_ref(s, 5n)
+    ]);
+  }
+}
+
+/** Pressure scan state `s` with field j (0..5) replaced by `v`. */
+export function xaAirOptLvPsSet(s: unknown, j: bigint, v: unknown): unknown {
+  return [
+    ((j === 0n) ? v : al_vec_ref(s, 0n)),
+    ((j === 1n) ? v : al_vec_ref(s, 1n)),
+    ((j === 2n) ? v : al_vec_ref(s, 2n)),
+    ((j === 3n) ? v : al_vec_ref(s, 3n)),
+    ((j === 4n) ? v : al_vec_ref(s, 4n)),
+    ((j === 5n) ? v : al_vec_ref(s, 5n))
+  ];
+}
+
+/** Operands `(var name)` of the destination list `ds`. */
+export function xaAirOptLvPressDnames(ds: unknown, acc: unknown): unknown {
+  if ((ds === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirOptLvPressDnames(tail(ds), cons([sym("var"), nth(0n, head(ds))], acc));
+  }
+}
+
+/** Type map (name -> type) of the destinations of insts[i..n), added to `m`. */
+export function xaAirOptLvPressDefs(insts: unknown, i: bigint, n: bigint, m: unknown): unknown {
+  if ((i >= n)) {
+    return m;
+  } else {
+    return xaAirOptLvPressDefs(insts, al_wrap((i + 1n)), n, xaAirOptLvPressDs(xaAirInstDsts(al_vec_ref(insts, i)), m));
+  }
+}
+
+/** Type map `m` extended with the (name type ...) entries of a destination or parameter list. */
+export function xaAirOptLvPressDs(ds: unknown, m: unknown): unknown {
+  if ((ds === null)) {
+    return m;
+  } else {
+    return xaAirOptLvPressDs(tail(ds), mapPut(m, nth(0n, head(ds)), nth(1n, head(ds))));
+  }
+}
+
+/**
+ * Register class ('x XMM or 'g GPR) of a value the vector body reads: its body type (`bt`), else its
+ * vector-header parameter type (`pt`), a hoisted broadcast (marked "bc:" in `bm`), else its function-wide type.
+ */
+export function xaAirOptLvPressOf(nm: unknown, bt: unknown, pt: unknown, bm: unknown, fx: unknown): unknown {
+  return xaAirOptLvPressCls((bt.has(nm) ? (bt.get(nm) ?? null) : (pt.has(nm) ? (pt.get(nm) ?? null) : (bm.has(("bc:" + nm)) ? [sym("vec")] : xaAirOptLicmTypeOf(nm, al_vec_ref(fx, 2n))))));
+}
+
+/** Register class of a value type: 'x for vector and floating-point types, else 'g (`b1` results live in GPRs too). */
+export function xaAirOptLvPressCls(ty: unknown): unknown {
+  if (pairp(ty)) {
+    return sym("x");
+  } else if ((al_equal(ty, "f64") || al_equal(ty, "f32"))) {
+    return sym("x");
+  } else {
+    return sym("g");
   }
 }
 
@@ -2251,54 +2756,42 @@ export function xaAirOptLvDv2(r: unknown, cx: unknown, c: bigint, d: bigint): un
 }
 
 /**
- * True when every load leaf of `ls` advances 8 bytes per iteration and, when it reads the stored vector `dterm`
- * (whose store entry is `e`), shares its root with no conflict inside a `u`-iteration group: the element the store
- * of iteration t writes is read by iteration t + k only for k outside 1..u-1, and in the same iteration (k = 0) the load
- * comes first. Other vectors are collected into `srcs`. Returns (positions . srcs) or nil.
+ * One-lane groups #(u lanes dterm droot trees es c0 early) of the single-latch store entries `es`: each stores element
+ * type `ety` at a root advancing 8 bytes per iteration (IV raw step `c`) and has a value tree. Returns them or nil.
  */
-export function xaAirOptLvSAlias(ls: unknown, e: unknown, cx: unknown, c: bigint, u: bigint, poss: unknown, srcs: unknown): unknown {
-  if ((ls === null)) {
-    return cons(poss, srcs);
+export function xaAirOptLvSGbuild(es: unknown, cx: unknown, c: bigint, u: bigint, ety: unknown, lds: unknown, acc: unknown): unknown {
+  if ((es === null)) {
+    return reverse(acc);
   } else {
-    const x = head(ls);
-    const same = al_equal(nth(1n, x), nth(3n, e));
-    const dc = al_wrap((nth(5n, e) - nth(3n, x)));
-    const k = al_wrap(al_div(dc, 8n));
-    const op = [sym("var"), nth(1n, nth(1n, x))];
-    if (((!(al_equal(xaAirOptLvDv(nth(2n, x), cx, c, 0n), 8n))) ||
-      (al_truthy(same) &&
-        ((!(al_equal(nth(2n, x), nth(4n, e)))) ||
-          (!((dc & 7n) === 0n)) ||
-          ((k >= 1n) && (k < u)) ||
-          ((k === 0n) && (nth(6n, x) > nth(0n, e))))))) {
+    const e = head(es);
+    const t0 = (
+      (al_equal(nth(2n, e), ety) && al_equal(xaAirOptLvDv(nth(4n, e), cx, c, 0n), 8n))
+        ? xaAirOptLvVt(nth(8n, e), cx, ety, lds, 0n)
+        : null
+    );
+    if ((t0 === null)) {
       return null;
     } else {
-      return xaAirOptLvSAlias(tail(ls), e, cx, c, u, mapPut(poss, nth(6n, x), true), ((al_truthy(same) || al_truthy(xaAirOptLvMemOpP(op, srcs))) ? srcs : cons(op, srcs)));
+      return xaAirOptLvSGbuild(tail(es), cx, c, u, ety, lds, cons([u, mapPut(new Map(), 0n, e), nth(3n, e), nth(4n, e), [t0], [e], nth(5n, e), null], acc));
     }
   }
 }
 
 /**
- * SLP plan #(ety u lanes dterm droot srcs invs 's) of a single-latch trace whose lanes are `u` consecutive iterations
- * (IV raw step `c`): its one store is a raw 8-byte lane over an invariant vector advancing 8 bytes per iteration, its
- * value tree's loads advance likewise (xa-air-opt-lv-s-alias), and every trace load is such a leaf. Else nil.
+ * SLP plan (xa-air-opt-lv-ms-plan) of a single-latch trace whose lanes are `u` consecutive iterations (IV raw step
+ * `c`): its one to four stores are raw 8-byte lanes of one element type over distinct invariant vectors, each a
+ * one-lane group advancing 8 bytes per iteration whose value tree's loads advance likewise, and every trace load is a
+ * leaf of such a tree. Else nil.
  */
 export function xaAirOptLvSPlan(ws: unknown, cx: unknown, c: bigint, u: bigint): unknown {
   const es = xaAirOptLvSlpEnts(reverse(al_vec_ref(ws, 4n)), cx, null);
-  const e = ((pairp(es) && (tail(es) === null)) ? head(es) : null);
-  const lds = al_vec_ref(ws, 3n);
-  const t0 = (
-    ((!(e === null)) && al_equal(xaAirOptLvDv(nth(4n, e), cx, c, 0n), 8n))
-      ? xaAirOptLvVt(nth(8n, e), cx, nth(2n, e), lds, 0n)
+  const ety = (pairp(es) ? nth(2n, head(es)) : "");
+  const gs = (
+    (pairp(es) && (xaListLen(es) <= 4n))
+      ? xaAirOptLvSGbuild(es, cx, c, u, ety, al_vec_ref(ws, 3n), null)
       : null
   );
-  const lv = ((t0 === null) ? null : xaAirOptLvVtLeaves([t0], null, null));
-  const al = ((t0 === null) ? null : xaAirOptLvSAlias(head(lv), e, cx, c, u, new Map(), null));
-  if (((al === null) || (!(al_len(head(al)) === al_len(lds))))) {
-    return null;
-  } else {
-    return [nth(2n, e), u, mapPut(new Map(), 0n, e), nth(3n, e), nth(4n, e), tail(al), tail(lv), sym("s")];
-  }
+  return xaAirOptLvMsPlan(gs, ety, u, sym("s"), cx, c, new Map(), al_vec_ref(ws, 3n));
 }
 
 /**
@@ -2351,7 +2844,7 @@ export function xaAirOptLvSTry(fn: unknown, fx: unknown, lp: unknown, iv: unknow
     if ((plan === null)) {
       return null;
     } else {
-      return xaAirOptLvUBuild(fn, fx, lp2, iv2, dk, cx, plan, wa);
+      return xaAirOptLvUSlp(fn, fx, lp2, iv2, dk, cx, plan, wa);
     }
   }
 }
@@ -2373,7 +2866,9 @@ export function xaAirOptLvUFaccP(hps: unknown, hinv: unknown, pidx: bigint, k: b
 
 /**
  * Attempts the hot-path trace / SLP rewrite of the two-latch loop headed by `h` (skipped under preemptive ACR, whose
- * header polls are GC safepoints): returns (new-fn . vhdr-name), 'entry when the header first needs a preheader, or nil.
+ * header polls are GC safepoints): an SLP plan first, then (unless a single-group plan failed, as before) the scalar
+ * trace when a check is left to remove and no `f64` accumulator binds the loop. Returns (new-fn . vhdr-name), 'entry
+ * when the header first needs a preheader, or nil.
  */
 export function xaAirOptLvUTry(fn: unknown, fx: unknown, h: bigint): unknown {
   const g = (al_truthy(xaAirOptLicmTagP(xaAirFnAttrs(fn), "acr-preempt")) ? null : xaAirOptLvUGuard(h, fx));
@@ -2400,12 +2895,16 @@ export function xaAirOptLvUTry(fn: unknown, fx: unknown, h: bigint): unknown {
     const dk = xaAirOptLoopDisp(lp, fx, new Map());
     const cx = [lp, fx, al_vec_ref(dk, 2n), al_vec_ref(wa, 1n), al_vec_ref(iv, 1n), al_vec_ref(iv, 2n), hinv];
     const plan = ((al_len(hinv) === al_wrap((xaListLen(hps) - 1n))) ? xaAirOptLvSlpPlan(wa, cx) : null);
-    if (((plan === null) &&
-      ((al_vec_ref(wa, 5n) === null) ||
-        al_truthy(xaAirOptLvUFaccP(hps, hinv, al_vec_ref(iv, 0n), 0n))))) {
+    const r = ((plan === null) ? null : xaAirOptLvUSlp(fn, fx, lp, iv, dk, cx, plan, wa));
+    if ((!(r === null))) {
+      return r;
+    } else if (((!(plan === null)) && (tail(al_vec_ref(plan, 2n)) === null))) {
+      return null;
+    } else if (((al_vec_ref(wa, 5n) === null) ||
+      al_truthy(xaAirOptLvUFaccP(hps, hinv, al_vec_ref(iv, 0n), 0n)))) {
       return null;
     } else {
-      return xaAirOptLvUBuild(fn, fx, lp, iv, dk, cx, plan, wa);
+      return xaAirOptLvUBuild(fn, fx, lp, iv, dk, cx, null, wa, null);
     }
   }
 }
@@ -2440,6 +2939,73 @@ export function xaAirOptLvStWrem(): unknown {
   return ("    (block rem ()\n" + "      (= (rc b1) (l.lt i n))\n" + "      (br rc r1 done))\n" + "    (block r1 ()\n" + "      (= (rl i64) (l.load (type i64) s (i 3)))\n" + "      (= (rk b1) (l.ult i rl))\n" + "      (br rk r2 oob))\n" + "    (block r2 ()\n" + "      (= (y f64) (l.loadx (type f64) s i (i 8) (i 11)))\n" + "      (= (rd i64) (l.load (type i64) dv (i 3)))\n" + "      (= (rk2 b1) (l.ult i rd))\n" + "      (br rk2 r3 oob))\n" + "    (block r3 ()\n" + "      (l.storex (type f64) dv i (i 8) (i 11) y)\n" + "      (= (i3 i64) (l.add i (i 1)))\n" + "      (jump (hdr i3 dv)))\n" + "    (block oob () (attrs cold)\n" + "      (trap (sym bounds)))\n" + "    (block done ()\n" + "      (ret dv)))\n");
 }
 
+/**
+ * Single-latch fixture `name` over the `f64-vec` parameters a, b, c and count n: x = a[i], y = c[i], p = x * y, then
+ * the instruction text `tail` (stores and their values) before the IV step.
+ */
+export function xaAirOptLvStMsFn(name: unknown, tail_2: unknown): unknown {
+  return ("  (func " + name + " ((a val ((kind f64-vec))) (b val ((kind f64-vec))) (c val ((kind f64-vec))) (n i64)) -> (val)\n" + "    (attrs (effects read write trap div noreturn) loop-opt)\n" + "    (block entry ((a val ((kind f64-vec))) (b val ((kind f64-vec))) (c val ((kind f64-vec))) (n i64))\n" + "      (jump (hdr (i 0))))\n" + "    (block hdr ((i i64)) (attrs loop-header)\n" + "      (= (cc b1) (l.lt i n))\n" + "      (br cc body done))\n" + "    (block body ()\n" + "      (= (x f64) (l.loadx (type f64) a i (i 8) (i 11)))\n" + "      (= (y f64) (l.loadx (type f64) c i (i 8) (i 11)))\n" + "      (= (p f64) (l.fmul x y))\n" + tail_2 + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2)))\n" + "    (block done ()\n" + "      (ret a)))\n");
+}
+
+/**
+ * Single-latch fixture `name` computing d[i] = k OP (s[i + 1] - s[i]) over element type `ety` (`f64` or `i64`), `op`
+ * the scalar add/mul opcode: its invariant first operand k is a commuted hoisted broadcast in the SLP body.
+ */
+export function xaAirOptLvStBcFn(name: unknown, ety: unknown, op: unknown): unknown {
+  return ("  (func " + name + " ((d val ((kind " + ety + "-vec))) (s val ((kind " + ety + "-vec))) (k " + ety + ") (n i64)) -> (val)\n" + "    (attrs (effects read write trap div noreturn) loop-opt)\n" + "    (block entry ((d val ((kind " + ety + "-vec))) (s val ((kind " + ety + "-vec))) (k " + ety + ") (n i64))\n" + "      (jump (hdr (i 0))))\n" + "    (block hdr ((i i64)) (attrs loop-header)\n" + "      (= (cc b1) (l.lt i n))\n" + "      (br cc body done))\n" + "    (block body ()\n" + "      (= (x0 " + ety + ") (l.loadx (type " + ety + ") s i (i 8) (i 11)))\n" + "      (= (x1 " + ety + ") (l.loadx (type " + ety + ") s i (i 8) (i 19)))\n" + "      (= (df " + ety + ") (" + (al_equal(ety, "f64") ? "l.fsub" : "l.sub") + " x1 x0))\n" + "      (= (r " + ety + ") (" + op + " k df))\n" + "      (l.storex (type " + ety + ") d i (i 8) (i 11) r)\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2)))\n" + "    (block done ()\n" + "      (ret d)))\n");
+}
+
+/**
+ * Two-latch fixture `lv_mw2`: a 2x main arm probing the unique vectors dv and ev, bounds-checking both lanes of s, dv
+ * and ev, and storing dv[i + l] = s[i + l], ev[i + l] = s[i + l]^2 (two lane groups) before a one-lane remainder arm.
+ */
+export function xaAirOptLvStMw2(): unknown {
+  return ("  (func lv_mw2 ((d val ((kind f64-vec))) (e val ((kind f64-vec))) (s val ((kind f64-vec))) (n i64)) -> (val)\n" + "    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\n" + "    (block entry ((d val ((kind f64-vec))) (e val ((kind f64-vec))) (s val ((kind f64-vec))) (n i64))\n" + "      (jump (hdr (i 0) d e)))\n" + "    (block hdr ((i i64) (dv val ((kind f64-vec))) (ev val ((kind f64-vec)))) (attrs loop-header)\n" + "      (= (i2 i64) (l.add i (i 2)))\n      (= (c b1) (l.le i2 n))\n      (br c mw rem))\n" + "    (block mw ()\n      (= (db i64) (l.val.bits dv))\n      (= (dp i64) (l.sub db (i 5)))\n" + "      (= (w i64) (call.rt (sym rt_w1d_vec_writable) dp))\n      (= (wc b1) (l.ne w (i 0)))\n      (br wc mx oob))\n" + "    (block mx ()\n      (= (eb i64) (l.val.bits ev))\n      (= (ep i64) (l.sub eb (i 5)))\n" + "      (= (w2 i64) (call.rt (sym rt_w1d_vec_writable) ep))\n      (= (wc2 b1) (l.ne w2 (i 0)))\n      (br wc2 mb oob))\n" + "    (block mb ()\n      (= (sl i64) (l.load (type i64) s (i 3)))\n      (= (dl i64) (l.load (type i64) dv (i 3)))\n" + "      (= (el i64) (l.load (type i64) ev (i 3)))\n      (= (i1 i64) (l.add i (i 1)))\n" + "      (= (k0 b1) (l.ult i sl))\n      (br k0 m1 oob))\n" + "    (block m1 () (= (k1 b1) (l.ult i1 sl)) (br k1 m2 oob))\n    (block m2 () (= (k2 b1) (l.ult i dl)) (br k2 m3 oob))\n" + "    (block m3 () (= (k3 b1) (l.ult i1 dl)) (br k3 m4 oob))\n    (block m4 () (= (k4 b1) (l.ult i el)) (br k4 m5 oob))\n" + "    (block m5 () (= (k5 b1) (l.ult i1 el)) (br k5 m6 oob))\n" + "    (block m6 ()\n      (= (x0 f64) (l.loadx (type f64) s i (i 8) (i 11)))\n" + "      (= (x1 f64) (l.loadx (type f64) s i1 (i 8) (i 11)))\n      (= (y0 f64) (l.fmul x0 x0))\n" + "      (= (y1 f64) (l.fmul x1 x1))\n      (l.storex (type f64) dv i (i 8) (i 11) x0)\n" + "      (l.storex (type f64) dv i1 (i 8) (i 11) x1)\n      (l.storex (type f64) ev i (i 8) (i 11) y0)\n" + "      (l.storex (type f64) ev i1 (i 8) (i 11) y1)\n      (jump (hdr i2 dv ev)))\n" + "    (block rem ()\n      (= (rc b1) (l.lt i n))\n      (br rc r1 done))\n" + "    (block r1 ()\n      (= (rl i64) (l.load (type i64) s (i 3)))\n      (= (rk b1) (l.ult i rl))\n      (br rk r2 oob))\n" + "    (block r2 ()\n      (= (y f64) (l.loadx (type f64) s i (i 8) (i 11)))\n      (= (rd i64) (l.load (type i64) dv (i 3)))\n" + "      (= (rk2 b1) (l.ult i rd))\n      (br rk2 r3 oob))\n" + "    (block r3 ()\n      (l.storex (type f64) dv i (i 8) (i 11) y)\n      (= (i3 i64) (l.add i (i 1)))\n" + "      (jump (hdr i3 dv ev)))\n" + "    (block oob () (attrs cold)\n      (trap (sym bounds)))\n" + "    (block done ()\n      (ret dv)))\n");
+}
+
+/**
+ * Multi-store and broadcast fixtures: `lv_ms2` stores a[i] = a[i] * c[i] and b[i] = a[i] + c[i] (two lane groups),
+ * `lv_msraw` reads a[i] back after storing it and `lv_mssame` stores vector a at two roots (both stay scalar), and
+ * `lv_bcf` / `lv_bci` scale or shift by an `f64` / `i64` invariant first operand.
+ */
+export function xaAirOptLvStMsSrc(): unknown {
+  return (xaAirOptLvStMsFn("lv_ms2", ("      (l.storex (type f64) a i (i 8) (i 11) p)\n      (= (q f64) (l.fadd x y))\n" + "      (l.storex (type f64) b i (i 8) (i 11) q)\n")) + xaAirOptLvStMsFn("lv_msraw", ("      (l.storex (type f64) a i (i 8) (i 11) p)\n      (= (z f64) (l.loadx (type f64) a i (i 8) (i 11)))\n" + "      (= (q f64) (l.fadd z y))\n      (l.storex (type f64) b i (i 8) (i 11) q)\n")) + xaAirOptLvStMsFn("lv_mssame", ("      (l.storex (type f64) a i (i 8) (i 11) p)\n      (= (q f64) (l.fadd x y))\n" + "      (= (j i64) (l.add i n))\n      (l.storex (type f64) a j (i 8) (i 11) q)\n")) + xaAirOptLvStBcFn("lv_bcf", "f64", "l.fmul") + xaAirOptLvStBcFn("lv_bci", "i64", "l.add") + xaAirOptLvStMw2());
+}
+
+/**
+ * Over the instructions of blocks bs[b..nb) from instruction i: with `bc` nil the map (in `acc`) of the `v.broadcast`
+ * destinations, else the count (in `acc`) of `v.add` and `v.mul` instructions whose second operand is in the map `bc`.
+ */
+export function xaAirOptLvStBcScan(bs: unknown, b: bigint, nb: bigint, i: bigint, bc: unknown, acc: unknown): unknown {
+  if ((b >= nb)) {
+    return acc;
+  } else if ((i >= al_len(xaAirBlkInsts(al_vec_ref(bs, b))))) {
+    return xaAirOptLvStBcScan(bs, al_wrap((b + 1n)), nb, 0n, bc, acc);
+  } else {
+    const ins = al_vec_ref(xaAirBlkInsts(al_vec_ref(bs, b)), i);
+    const op = xaAirOptLicmOpstr(xaAirInstOp(ins));
+    const as = xaAirInstArgs(ins);
+    const a1 = ((xaListLen(as) === 2n) ? nth(1n, as) : null);
+    return xaAirOptLvStBcScan(bs, b, nb, al_wrap((i + 1n)), bc, ((bc === null) ? (al_equal(op, "v.broadcast") ? mapPut(acc, nth(0n, head(xaAirInstDsts(ins))), true) : acc) : (((al_equal(op, "v.add") || al_equal(op, "v.mul")) &&
+      al_truthy(xaAirOptLicmVarP(a1)) &&
+      bc.has(nth(1n, a1))) ? al_wrap((acc + 1n)) : acc)));
+  }
+}
+
+/**
+ * Number of `v.add`/`v.mul` instructions of function `fname` in module `m` whose second operand is a `v.broadcast`
+ * result (a commuted invariant first operand), or -1 when the function is missing.
+ */
+export function xaAirOptLvStCommN(m: unknown, fname: unknown): unknown {
+  const fn = xaAirOptLicmStFindFn(m, fname);
+  const bs = ((fn === null) ? null : xaAirFnBlocks(fn));
+  if ((fn === null)) {
+    return -1n;
+  } else {
+    return xaAirOptLvStBcScan(bs, 0n, al_len(bs), 0n, xaAirOptLvStBcScan(bs, 0n, al_len(bs), 0n, null, new Map()), 0n);
+  }
+}
+
 /** Fixture `fname` of module `m` after ACR revocation (xa-air-opt-loop-unforce-fn), as a one-function module, or nil. */
 export function xaAirOptLvStUnforced(m: unknown, fname: unknown): unknown {
   const fn = xaAirOptLicmStFindFn(m, fname);
@@ -2469,11 +3035,13 @@ export function xaAirOptLvStUnforceOk(m: unknown, fname: unknown): unknown {
 /**
  * Family-4 self-test (part of `xa-air-opt-selftest`): raw-pointer loops are never SLP-vectorized and stay
  * verifiable, a probed two-latch copy becomes SLP code and a reversed one a scalar trace, both behind an `lv-wdisp`
- * dispatch of an `lv-wfh` header that ACR revocation removes, and a sqrt(x) / x two-latch map becomes one `v.sqrt`
- * and one `v.div`; then the window self-test (xa-air-opt-bw-selftest). Returns nil or the failing check names.
+ * dispatch of an `lv-wfh` header that ACR revocation removes, a sqrt(x) / x two-latch map becomes one `v.sqrt` and
+ * one `v.div`, two-store loops become two lane groups unless a load reads a stored element back or one vector is
+ * stored at two roots, invariant first operands of add/mul are commuted onto hoisted broadcasts (an `f64` one after a
+ * NaN test); then the window self-test (xa-air-opt-bw-selftest). Returns nil or the failing check names.
  */
 export function xaAirOptLvSelftest(): unknown {
-  const src = ("(air-module lv_st (attrs privileged)\n" + xaAirOptLvStPtrSrc() + xaAirOptLvStWarm("lv_wcp2", null, null) + xaAirOptLvStWrem() + xaAirOptLvStWarm("lv_wrev2", true, null) + xaAirOptLvStWrem() + xaAirOptLvStWarm("lv_wdiv2", null, true) + xaAirOptLvStWrem() + ")\n");
+  const src = ("(air-module lv_st (attrs privileged)\n" + xaAirOptLvStPtrSrc() + xaAirOptLvStWarm("lv_wcp2", null, null) + xaAirOptLvStWrem() + xaAirOptLvStWarm("lv_wrev2", true, null) + xaAirOptLvStWrem() + xaAirOptLvStWarm("lv_wdiv2", null, true) + xaAirOptLvStWrem() + xaAirOptLvStMsSrc() + ")\n");
   const pr = xaAirParseStr(src);
   if (al_truthy(xaAirErrP(pr))) {
     return [("lv-parse: " + al_str(tail(pr)))];
@@ -2512,7 +3080,38 @@ export function xaAirOptLvSelftest(): unknown {
           ),
           "lv-wdiv2-slp"
         ),
-        xaAirOptLicmStCheck(xaAirOptLvStUnforceOk(m, "lv_wdiv2"), "lv-wdiv2-unforce")
+        xaAirOptLicmStCheck(xaAirOptLvStUnforceOk(m, "lv_wdiv2"), "lv-wdiv2-unforce"),
+        xaAirOptLicmStCheck(al_bool((xaAirOptLoopStN(m, "lv_ms2", "v.store") === 2n)), "lv-ms2-slp"),
+        xaAirOptLicmStCheck(al_bool((xaAirOptLoopStN(m, "lv_msraw", "v.store") === 0n)), "lv-msraw-scalar"),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirOptLoopStN(m, "lv_mssame", "v.store") === 0n)),
+          "lv-mssame-scalar"
+        ),
+        xaAirOptLicmStCheck(
+          (
+            al_bool((xaAirOptLoopStN(m, "lv_bcf", "l.fcmp") === 1n)) &&
+            al_bool((xaAirOptLvStCommN(m, "lv_bcf") === 1n))
+          ),
+          "lv-bcf-commute"
+        ),
+        xaAirOptLicmStCheck(
+          (
+            al_bool((xaAirOptLoopStN(m, "lv_bci", "l.fcmp") === 0n)) &&
+            al_bool((xaAirOptLvStCommN(m, "lv_bci") === 1n))
+          ),
+          "lv-bci-commute"
+        ),
+        xaAirOptLicmStCheck(
+          (
+            al_bool((xaAirOptLoopStN(m, "lv_mw2", "v.store") === 2n)) &&
+            (
+              al_bool((xaAirOptLoopStN(m, "lv_mw2", sym("lv-wdisp")) === 1n)) &&
+              al_bool((xaAirOptLoopStN(m, "lv_mw2", sym("lv-wfh")) === 1n))
+            )
+          ),
+          "lv-mw2-slp"
+        ),
+        xaAirOptLicmStCheck(xaAirOptLvStUnforceOk(m, "lv_mw2"), "lv-mw2-unforce")
       ],
       xaAirOptBwSelftest()
     );
