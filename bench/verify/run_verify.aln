@@ -6261,6 +6261,15 @@
              (ok (rv-st-r53-units ok))
              (ok (rv-st-r55-units ok))
              (ok (rv-st-r59-units ok))
+             ;; make verify-wave6: the headline manifest accepts the full set, rejects a dropped obligation and leaves
+             ;; files without a manifest unconstrained.
+             (w6-label "AlienWebWave6Safety.lean")
+             (w6-req (rv-wave6-required-theorems))
+             (ok (rv-st-check ok (and (eq (car (rv-check-required-theorems w6-req w6-label)) 'ok)
+                                      (eq (car (rv-check-required-theorems (cdr w6-req) w6-label)) 'err)
+                                      (eq (car (rv-check-required-theorems nil w6-label)) 'err)
+                                      (eq (car (rv-check-required-theorems nil "Other.lean")) 'ok))
+                   "the Wave 6 headline-theorem manifest must accept the full set and reject a missing obligation"))
              ;; make verify-acr: an ACR file that audits nothing must make Lean print nothing; one that audits must
              ;; print exactly its reports (wrapped lists included) and no other line.
              (acr-two (list "A.t" "A.u"))
@@ -7935,6 +7944,59 @@
          (let ((axr (rv-parse-and-verify-axioms out (length audited) label audited)))
            (if (eq (car axr) 'ok) (cons 'ok (length audited)) axr)))))))
 
+;; Prefix every short theorem name in names with the namespace path prefix, keeping their order.
+(def rv-prefix-names (prefix names)
+  (if (null names)
+    nil
+    (cons (cat prefix (car names)) (rv-prefix-names prefix (cdr names)))))
+
+;; Fully-qualified headline obligations of the Wave 6 web proofs (docs/ALIEN-WEB-WAVE6-DESIGN.md §6.2, W6-M1..W6-M7).
+(def rv-wave6-required-theorems ()
+  (append
+    (rv-prefix-names "AlienWebWave6Safety.SsrfIpClassifierSoundness."
+      (list "blocks_loopback_v4" "blocks_loopback_v6" "test_gate_unlocks_only_loopback" "blocks_this_network"
+            "blocks_rfc1918_10" "blocks_rfc1918_172" "blocks_rfc1918_192" "blocks_cgnat" "blocks_link_local_v4"
+            "blocks_cloud_metadata" "blocks_multicast_v4" "blocks_broadcast" "blocks_unspecified_v6" "blocks_nat64"
+            "blocks_teredo" "blocks_6to4" "blocks_ula" "blocks_link_local_v6" "blocks_site_local"
+            "blocks_multicast_v6" "ssrf_ipv4_mapped_equiv" "extra_blocked_cidrs_mapped_equiv"
+            "ssrf_all_or_fail_sound" "ssrf_rejects_empty" "ssrf_rejects_over_16" "dial_refines_validated"
+            "no_second_dns" "allows_public_addresses"))
+    (rv-prefix-names "AlienWebWave6Safety.WebhookDualKeyReplaySoundness."
+      (list "frame_injective" "verify_implies_fresh_id_and_mac" "expired_always_rejected"
+            "future_skew_always_rejected" "rotation_continuity" "retirement_after_expiry_soundness"
+            "replay_rejected_after_accept" "verify_witness"))
+    (rv-prefix-names "AlienWebWave6Safety.TelemetryCardinalityBound."
+      (list "raw_method_excluded" "raw_status_excluded" "raw_path_excluded" "http_series_bounded"
+            "global_series_bounded" "series_witness"))
+    (rv-prefix-names "AlienWebWave6Safety.MailHeaderCrlfSafety."
+      (list "validated_email_crlf_free" "date_crlf_free" "msg_id_crlf_free" "ehlo_domain_crlf_free"
+            "http_auth_header_safe" "name_grammar" "reserved_case_folded" "bcc_never_in_data_headers"
+            "dot_stuff_transparency" "render_witness"))
+    (rv-prefix-names "AlienWebWave6Safety.UploadKeySymlinkContainment."
+      (list "content_key_no_traversal" "content_key_monotonic_nonreuse" "local_fs_flags_enforce_nofollow_excl"
+            "orphan_sweep_happens_before_sound" "key_witness"))
+    (rv-prefix-names "AlienWebWave6Safety.DrainStateMachineTermination."
+      (list "draining_rejects_503" "inflight_monotone_draining" "caps_sum" "caller_returns_bounded"
+            "teardown_within_shutdown_dl" "repo_before_revoke" "graceful_closes_listeners"
+            "late_handoff_rejected" "unconfirmed_step_forces_deadline" "unconfirmed_listener_close_forces_deadline"
+            "deadline_listeners_may_remain_active" "later_timeout_keeps_listeners_closed" "graceful_witness"))
+    (rv-prefix-names "AlienWebWave6Safety.UnifiedNonceAllocatorDisjointness."
+      (list "nonce_unique" "per_shard_monotonic" "shards_pairwise_disjoint" "exhaustion_fail_closed"
+            "wrong_epoch_tag_rejected" "abandoned_tail_burned" "no_restart_same_epoch" "slots_pairwise_disjoint"
+            "unified_nonces_96_unique" "cross_protocol_disjoint" "issue_witness"))))
+
+;; Headline obligations a domain proof file must keep declaring as public theorems, keyed by file name, so deleting or
+;; renaming a planned obligation fails `--verify-acr-file` closed instead of silently shrinking the audited set.
+(def rv-required-theorems (label)
+  (if (equal label "AlienWebWave6Safety.lean") (rv-wave6-required-theorems) nil))
+
+;; Check that every required headline theorem of label is among the public theorems pub: ('ok) or ('err . msg).
+(def rv-check-required-theorems (pub label)
+  (let ((missing (rv-find-missing-theorems (rv-required-theorems label) (rv-name-set pub (map)) nil)))
+    (if (null missing)
+      (cons 'ok nil)
+      (cons 'err (cat label ": missing required headline theorem(s): " (string-join missing ", "))))))
+
 ;; Detect positive timeout in seconds for `--verify-acr-file` from VERIFY_STEP_TIMEOUT (default 300).
 (def rv-detect-acr-timeout () !exec
   (let* ((raw (sh/getenv "VERIFY_STEP_TIMEOUT"))
@@ -8126,9 +8188,10 @@
              (g (rv-static-gate raw label t))
              (cov (if (eq (car g) 'ok)
                     (rv-check-audit-coverage (cdr g) label (not (null (at (cdr g) 2))))
-                    g)))
-        (if (not (eq (car cov) 'ok))
-          (progn (print-err (cat "[REJECT] " (cdr cov))) 1)
+                    g))
+             (rq (if (eq (car cov) 'ok) (rv-check-required-theorems (at (cdr g) 0) label) cov)))
+        (if (not (eq (car rq) 'ok))
+          (progn (print-err (cat "[REJECT] " (cdr rq))) 1)
           (let ((lean-bin (if (null lean-opt) (sh/find-lean) lean-opt)))
             (if (null lean-bin)
               (progn (print-err (cat "[REJECT] " label ": lean not found")) 1)

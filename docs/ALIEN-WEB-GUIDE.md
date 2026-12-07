@@ -696,6 +696,8 @@ PATH="$PWD/build:$PATH" ./bench/verify/run_verify.aln --verify-acr-file bench/ve
 
 The gate checks the file, runs Lean with warnings treated as errors, and audits axiom reports. A missing Lean binary is not a pass.
 
+The Wave 6 production-battery models (SSRF classifier, webhook dual-key replay, telemetry cardinality, mail header CRLF safety, upload key containment, drain termination and the unified nonce allocator; see [the Wave 6 design](ALIEN-WEB-WAVE6-DESIGN.md)) live in [`bench/verify/web/AlienWebWave6Safety.lean`](../bench/verify/web/AlienWebWave6Safety.lean) and run with `make verify-wave6`, which is part of `make verify`.
+
 ## Test Suites
 
 Run the consolidated AlienWeb suite via `make test-web` or `build/alien-runner web` (backed by [`tests/web/run_web_tests.aln`](../tests/web/run_web_tests.aln): **25** suites by default / `--fast`, **28** suites with `--full` adding the long fuzz and 20-seed DST stress suites, and `-j N` for parallel pure suites):
