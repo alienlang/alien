@@ -574,7 +574,9 @@
                                       "],[\"account_events\"," (str a-n) "],[\"engagement_events\"," (str e-n)
                                       "]],\"total_rows\":3,\"truncated\":false,\"rendered_sql\":\"\",\"rendered_params\":[],\"explain\":\"\"}")
                                  out-buf out-cap)))
-                            ((equal head "query")
+                            ((or (equal head "query") (equal head "with")
+                                 (equal head "union") (equal head "union-all")
+                                 (equal head "intersect") (equal head "except"))
                              (write-out (run-wh-query-sexp tables sx (dwsr/DialectDuckDb) nil) out-buf out-cap))
                             ((equal head "render-sql")
                              (cond
