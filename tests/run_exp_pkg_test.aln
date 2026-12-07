@@ -3,7 +3,7 @@
 ;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|dist_copula|survival|econ|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|fvm_euler|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|prox_opt|spatial|geodesy|milp|orbital] ...
 ;;;   orbital Pure Kepler, Lambert and zonal dynamics oracles; SHA-256 parity and 51,200 edge trials per heap mode.
 ;;;   (default: all)
-;;;   spatial Pure STR R-Tree brute-force parity, 54+ polygon boolean algebraic/grid oracles, Hilbert/Geohash, SHA-256 parity, and 51,200 edge/wide-int trials per mode.
+;;;   spatial Pure STR R-Tree brute-force parity, 54+ polygon boolean algebraic/grid oracles, Hilbert/Geohash, SHA-256 parity, R79 k-NN order regressions, and 51,200 edge/wide-int trials per mode.
 ;;;   nurbs Strict CAD oracles, exact transcript parity and 64,000 bounded validation trials per native heap mode.
 ;;;   gp_bo  Strict pure Gaussian process and Bayesian optimization oracles, SHA-256 target parity, and 51,200 invalid inputs per heap mode.
 ;;;   spectral_pde Fourier PDE soliton/vortex oracles, raw-field SHA-256 parity, extreme-scale regressions, and 56,000 bounded edge trials per heap mode.
@@ -2920,6 +2920,11 @@
     (run-pdf-compiles repo-dir alien tmp-dir (list "spatial_rtree" "spatial_bool_snap" "spatial_bool" "spatial"))
     (transcript-parity repo-dir alien tmp-dir "exp_spatial" "tests/exp_spatial_test.aln")
     (transcript-parity repo-dir alien tmp-dir "exp_spatial_review" "tests/exp_spatial_review_test.aln")
+    (run-modes repo-dir alien "exp_spatial R79 k-NN (dist, id) order across tiny-distance ranges"
+      "tests/exp_spatial_r79_regress_test.aln" (list "--strict-types" "--caps" "none")
+      "SPATIAL_R79_OK checks=6 ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64-marker repo-dir alien tmp-dir "exp_spatial_r79" "tests/exp_spatial_r79_regress_test.aln"
+      "SPATIAL_R79_OK checks=6 ALL_TESTS_PASSED")
     (run-peak-live-cases-rt repo-dir alien tmp-dir "exp_spatial 51,200 malformed/wide-int inputs"
       "tests/exp_spatial_edge_test.aln" (list "--strict-types" "--caps" "none") (list "main")
       "SPATIAL_EDGE_OK TRIALS=51200" (mem-limits 16777216 134217728 0) (list 'o2 'o2gc))))
@@ -4097,6 +4102,11 @@
     (run-catalog-count repo-dir)
     (scicomp-compiles repo-dir alien tmp-dir (list "bayes_core" "bayes_diagnostics" "bayes_nuts" "bayes_advi" "bayes_smc"))
     (transcript-parity repo-dir alien tmp-dir "exp_bayes_nuts" "tests/exp_bayes_nuts_test.aln")
+    (run-modes repo-dir alien "exp_bayes_nuts R79 Stan metric windows and tied/odd-length tail ESS"
+      "tests/exp_bayes_nuts_r79_regress_test.aln" (list "--strict-types" "--caps" "none")
+      "BAYES_R79_OK checks=6 ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64-marker repo-dir alien tmp-dir "exp_bayes_nuts_r79" "tests/exp_bayes_nuts_r79_regress_test.aln"
+      "BAYES_R79_OK checks=6 ALL_TESTS_PASSED")
     (run-bayes-edges repo-dir alien tmp-dir)))
 
 ;; Checks parity, bounded rejection, and all public and internal pure probability modules.
