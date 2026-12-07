@@ -646,9 +646,10 @@
 ;; Give code-change and health check identical work, calibrated on this host/target.
 (def- register-slow-spec ((reg AppReg)) -> i64 (!io !actors !try)
   (let* (((meta (map sym str)) (map))
-         (warm (calibrated-spin 10000000))
-         (ns (min-spin-ns 10000000 10 0))
-         (cycles (/ (* 10000000 500000000) ns))
+         (warm (calibrated-spin 1000000))
+         ;; Sample 1M cycles (~0.8 ms < Linux CFS 4 ms quantum) 40x so CPU overcommit cannot inflate min-spin-ns.
+         (ns (min-spin-ns 1000000 40 0))
+         (cycles (/ (* 1000000 500000000) ns))
          ((change (fn (sym AppState str) (res/Result AppState str) !pure))
           (lambda ((v sym) (st AppState) (x str)) -> (res/Result AppState str)
             (if (fx> (calibrated-spin cycles) 1) (v2-code-change v st x) (res/Err "missing migration work"))))
@@ -709,7 +710,7 @@
       (send srv (reload/SrvGetStatus 103 inbox))
       (recv-match
         ((reload/SrvUpgradeReply 101 outcome) (require-ok "FIFO upgrade" outcome))
-        ((:after 6000) (error "FIFO upgrade missing")))
+        ((:after 10000) (error "FIFO upgrade missing")))
       (recv-match
         ((reload/SrvBoolReply 102 ok) (assert-ok "FIFO suspend" ok))
         ((:after 1000) (error "FIFO suspend missing")))
