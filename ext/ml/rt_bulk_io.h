@@ -24,6 +24,15 @@
  * the blocking default stream synchronizes with) observes them, and a device fault poisons the
  * session at its next join. Once the client has created its own streams they join before replying,
  * as do all larger copies.
+ *
+ * CR7 download lanes: every DOWNLOAD_MULTI_ARENA first stamps a fresh nonzero sequence number into the
+ * 8 bytes before the frame (u64 LE at arena offset 0) and only then writes the frame, so a client that
+ * keeps the arena mapped across calls can tell whether a view still belongs to the newest download.
+ * The arena is registered with the driver, so its DMA runs at the pinned rate with no staging copy;
+ * when registration is unavailable (or ALIEN_ML_BULK_PIN_ARENA=0), downloads of at least
+ * RT_BULK_PIPE_MIN payload bytes go through two pinned staging pieces, copying one into the arena
+ * while the copy engine fills the other, instead of a synchronous pageable copy per tensor
+ * (ALIEN_ML_BULK_PIN_ARENA=pageable keeps that pageable copy, for benchmarks and tests only).
  */
 #define RT_BULK_INPUT "bulk-in.bin"
 #define RT_BULK_OUTPUT "bulk-out.bin"
@@ -42,6 +51,8 @@
 #define RT_BULK_SCATTER_CHUNK 8192u      /* bytes per scatter CTA, so large tensors spread out */
 #define RT_BULK_SCATTER_THREADS 256u
 #define RT_BULK_BATCH_MAX 4u             /* above this many small tensors, one scatter launch wins */
+#define RT_BULK_PIPE_MIN (256u * 1024u)  /* staged downloads into an unregistered arena start here */
+#define RT_BULK_PIPE_CHUNK (512u * 1024u) /* per staging piece (two in flight): best of 64 KiB..2 MiB on A100 */
 
 /* CUDA's optional cuMemcpyBatchAsync_v2 ABI, kept local to avoid an SDK dependency. */
 typedef struct {
@@ -79,6 +90,8 @@ typedef struct {
     unsigned next_slot;
     uint64_t seq, done_seq; /* records issued; newest record known complete on done_stream */
     CUstream done_stream;
+    CUevent pipe_ev[2]; /* completion of the staged download piece in each half */
+    int arena_pin;      /* ALIEN_ML_BULK_PIN_ARENA for downloads: 0 unread, 1 register, 2 stage, 3 pageable */
     bool ring_probed, ring_ok, probed;
 } RtBulkStage;
 
@@ -92,6 +105,7 @@ typedef struct {
 /* Keep hot upload pages separate from CPU cache lines invalidated by device writes. */
 static RtBulkArena rt_bulk_arena_in = {.fd = -1}, rt_bulk_arena_out = {.fd = -1};
 static uint64_t rt_bulk_ring_ticket;
+static uint64_t rt_bulk_dl_seq; /* last download stamp; monotonic for the daemon's lifetime */
 #define RT_BULK_ARENA_SIZE (RT_BULK_CAP + 65536u) /* room for a ticket and page alignment */
 #define RT_BULK_TABLE (8u + RT_BULK_COUNT * RT_BULK_DESC)
 
@@ -161,6 +175,8 @@ static void rt_bulk_cleanup(RtState *st) {
         }
         if (p->scatter_mod) (void)st->cu.cuModuleUnload(p->scatter_mod);
         if (p->stage_event) (void)st->cu.cuEventDestroy_v2(p->stage_event);
+        for (unsigned i = 0; i < 2u; ++i)
+            if (p->pipe_ev[i]) (void)st->cu.cuEventDestroy_v2(p->pipe_ev[i]);
     }
     rt_bulk_arena_close(&rt_bulk_arena_in, drained);
     rt_bulk_arena_close(&rt_bulk_arena_out, drained);
@@ -247,6 +263,11 @@ static bool rt_bulk_arena_pin(RtState *st, size_t want, bool upload) {
     if (want <= a->registered) return true;
     rt_bulk_cuda_probe(st);
     RtBulkStage *p = &rt_bulk_stage;
+    if (!p->arena_pin) {
+        const char *e = getenv("ALIEN_ML_BULK_PIN_ARENA");
+        p->arena_pin = !e ? 1 : strcmp(e, "0") == 0 ? 2 : strcmp(e, "pageable") == 0 ? 3 : 1;
+    }
+    if (!upload && p->arena_pin >= 2) return false;
     if (!p->reg || !p->unreg) return false;
     size_t cap = 16u * 1024u * 1024u;
     while (cap < want && cap < RT_BULK_CAP) cap *= 2u;
@@ -1166,6 +1187,60 @@ static bool rt_bulk_write_blob(RtState *st, const uint8_t *buf, size_t size) {
     return ok;
 }
 
+/* Wait for staged piece k (half k & 1), then copy it to its place in the arena. */
+static CUresult rt_bulk_pipe_drain(RtState *st, const uint8_t *stage, unsigned k, uint8_t *dst, size_t n) {
+    CUresult rc = st->cu.cuEventSynchronize(rt_bulk_stage.pipe_ev[k & 1u]);
+    if (rc == CUDA_SUCCESS) memcpy(dst, stage + (size_t)(k & 1u) * RT_BULK_PIPE_CHUNK, n);
+    return rc;
+}
+
+/* Double-buffered pinned D2H into an unregistered arena: piece k is copied out while piece k + 1 is in
+ * flight, and a half is refilled only after its previous piece was copied out. Returns NULL when done,
+ * RT_BULK_PIPE_NA when staging is unavailable (nothing was enqueued), or a V1 error after joining. */
+static const char RT_BULK_PIPE_NA[] = "-";
+static const char *rt_bulk_dl_pipe(RtState *st, const RtBulkBatch *b, uint8_t *buf) {
+    RtBulkStage *g = &rt_bulk_stage;
+    uint8_t *stage = rt_bulk_pin(st, 2u * RT_BULK_PIPE_CHUNK, false);
+    for (unsigned i = 0; stage && i < 2u; ++i) {
+        if (!g->pipe_ev[i] && st->cu.cuEventCreate(&g->pipe_ev[i], 2u) != CUDA_SUCCESS) g->pipe_ev[i] = NULL;
+        if (!g->pipe_ev[i]) stage = NULL;
+    }
+    if (!stage) return RT_BULK_PIPE_NA;
+    CUresult rc = CUDA_SUCCESS;
+    uint8_t *pend = NULL;
+    size_t pend_n = 0;
+    unsigned k = 0;
+    for (size_t i = 0; i < b->count && rc == CUDA_SUCCESS; ++i) {
+        const RtBulkEntry *e = &b->entries[i];
+        for (size_t off = 0; off < e->bytes && rc == CUDA_SUCCESS; off += RT_BULK_PIPE_CHUNK, ++k) {
+            size_t n = e->bytes - off < RT_BULK_PIPE_CHUNK ? e->bytes - off : RT_BULK_PIPE_CHUNK;
+            rc = st->cu.cuMemcpyDtoHAsync_v2(stage + (size_t)(k & 1u) * RT_BULK_PIPE_CHUNK, e->slot->dev_ptr + off, n,
+                                             st->cu.stream);
+            if (rc == CUDA_SUCCESS) rc = st->cu.cuEventRecord(g->pipe_ev[k & 1u], st->cu.stream);
+            if (rc == CUDA_SUCCESS && pend) rc = rt_bulk_pipe_drain(st, stage, k - 1u, pend, pend_n);
+            pend = buf + e->off + off;
+            pend_n = n;
+        }
+    }
+    if (rc == CUDA_SUCCESS && pend) rc = rt_bulk_pipe_drain(st, stage, k - 1u, pend, pend_n);
+    if (rc == CUDA_SUCCESS) return NULL;
+    /* Join before anyone may reuse the staging halves; a download never tears a tensor slot. */
+    if (rt_cuda_sync(st) != CUDA_SUCCESS || !rt_bulk_cuda_rejected(rc)) st->poisoned = true;
+    return st->poisoned ? "ERR_SESSION_POISONED bulk staged download failed" : "ERR_CUDA bulk staged download rejected";
+}
+
+/* Use the staged pipeline for a large device-only download into an unregistered arena. */
+static bool rt_bulk_dl_pipe_ok(const RtState *st, const RtBulkBatch *b) {
+    if (!st->is_cuda || !st->cu.cuMemcpyDtoHAsync_v2 || rt_bulk_stage.arena_pin == 3 ||
+        b->size - (8u + b->count * RT_BULK_DESC) < RT_BULK_PIPE_MIN)
+        return false;
+    for (size_t i = 0; i < b->count; ++i) {
+        const RtBulkEntry *e = &b->entries[i];
+        if (e->bytes && !(e->slot->is_cuda && e->slot->dev_ptr)) return false;
+    }
+    return true;
+}
+
 /* DMA into the arena, or publish a legacy blob only after all output copies have completed. */
 static void rt_bulk_download(RtState *st, int fd, uint64_t id, char **toks, int ntoks, bool shared) {
     uint64_t start = rt_bulk_now();
@@ -1186,9 +1261,16 @@ static void rt_bulk_download(RtState *st, int fd, uint64_t id, char **toks, int 
         rt_bulk_error(fd, id, "ERR_OOM bulk host buffer allocation failed");
         return;
     }
+    /* Retire every earlier view of the arena before any of its bytes change (see the header). */
+    if (shared) rt_bulk_put64(rt_bulk_arena_out.base, ++rt_bulk_dl_seq);
     rt_bulk_metadata(&b, buf);
     uint64_t parsed = rt_bulk_now();
-    err = rt_bulk_copy(st, &b, buf, false, pinned, false);
+    err = RT_BULK_PIPE_NA;
+    if (shared && !pinned && rt_bulk_dl_pipe_ok(st, &b)) {
+        err = rt_bulk_dl_pipe(st, &b, buf);
+        pinned = err != RT_BULK_PIPE_NA;
+    }
+    if (err == RT_BULK_PIPE_NA) err = rt_bulk_copy(st, &b, buf, false, pinned, false);
     uint64_t copied = rt_bulk_now();
     if (!err && !shared && !rt_bulk_write_blob(st, buf, b.size)) err = "ERR_IO writing bulk download blob failed";
     if (!shared && !pin) free(buf);
