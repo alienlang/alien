@@ -1825,7 +1825,9 @@
     (xrt-mk-job 'temp-cmd "p11-ra-loop-opt" ""
       (vec repo need-cd "p11rlo" (xrt-aln-script repo "tests/compiler/p11_ra_loop_opt_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p13-slp-divsqrt" ""
-      (vec repo need-cd "p13sds" (xrt-aln-script repo "tests/compiler/p13_slp_divsqrt_test.aln" nil) env-s))))
+      (vec repo need-cd "p13sds" (xrt-aln-script repo "tests/compiler/p13_slp_divsqrt_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p13-simd-lane-emul" ""
+      (vec repo need-cd "p13sle" (xrt-aln-script repo "tests/compiler/p13_simd_lane_emul_test.aln" nil) env-s))))
 
 ;; Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
 (def- xrt-wave1-tool-jobs (cfg repo need-cd wd aug-path script-path env-s irv-log fmt-files)
