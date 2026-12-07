@@ -1977,25 +1977,93 @@ export function xaBeX64EmitMemcpyImmBytes(off: unknown, rem: unknown, st: unknow
   }
 }
 
-/** Emit a fully unrolled 8B/4B/1B copy sequence for constant l.memcpy lengths <= 64 bytes. */
+/**
+ * Emit a load-all-before-store copy for constant l.memcpy <= 32B (using only rdi/rsi/rdx/rcx/r11 already
+ * clobbered by l.memcpy for overlap consistency), and unrolled 8B/4B/1B chunks for 33..64B.
+ */
 export function xaBeX64EmitMemcpyImm(off: unknown, rem: unknown, st: unknown): unknown {
-  const qr = xaBeX64EmitMemcpyImmQwords(off, rem, st);
-  const off1 = head(qr);
-  const st1 = tail(qr);
-  const rem1 = (rem & 7n);
-  const has4 = al_bool((rem1 >= 4n));
-  const st2 = (
-    al_truthy(has4)
-      ? (() => {
-        const __th_1 = st1;
-        const __th_2 = xaBeX64Emit([135n, 11n, 6n, off1], __th_1);
-        return xaBeX64Emit([136n, 7n, off1, 11n], __th_2);
-      })()
-      : st1
-  );
-  const off2 = (al_truthy(has4) ? al_wrap((off1 + 4n)) : off1);
-  const rem2 = (al_truthy(has4) ? al_wrap((rem1 - 4n)) : rem1);
-  return xaBeX64EmitMemcpyImmBytes(off2, rem2, st2);
+  if ((rem <= 0n)) {
+    return st;
+  } else if ((rem === 1n)) {
+    const __th_1 = st;
+    const __th_2 = xaBeX64Emit([38n, 11n, 6n, off], __th_1);
+    return xaBeX64Emit([39n, 7n, off, 11n], __th_2);
+  } else if ((rem <= 3n)) {
+    const s1 = (() => {
+      const __th_1 = st;
+      const __th_2 = xaBeX64Emit([38n, 11n, 6n, off], __th_1);
+      return xaBeX64Emit([38n, 1n, 6n, al_wrap((off + 1n))], __th_2);
+    })();
+    if ((rem === 2n)) {
+      const __th_1 = s1;
+      const __th_2 = xaBeX64Emit([39n, 7n, off, 11n], __th_1);
+      return xaBeX64Emit([39n, 7n, al_wrap((off + 1n)), 1n], __th_2);
+    } else {
+      const __th_1 = s1;
+      const __th_2 = xaBeX64Emit([38n, 2n, 6n, al_wrap((off + 2n))], __th_1);
+      const __th_3 = xaBeX64Emit([39n, 7n, off, 11n], __th_2);
+      const __th_4 = xaBeX64Emit([39n, 7n, al_wrap((off + 1n)), 1n], __th_3);
+      return xaBeX64Emit([39n, 7n, al_wrap((off + 2n)), 2n], __th_4);
+    }
+  } else if ((rem === 4n)) {
+    const __th_1 = st;
+    const __th_2 = xaBeX64Emit([135n, 11n, 6n, off], __th_1);
+    return xaBeX64Emit([136n, 7n, off, 11n], __th_2);
+  } else if ((rem <= 7n)) {
+    const t4 = al_wrap((off + al_wrap((rem - 4n))));
+    const __th_1 = st;
+    const __th_2 = xaBeX64Emit([135n, 11n, 6n, off], __th_1);
+    const __th_3 = xaBeX64Emit([135n, 1n, 6n, t4], __th_2);
+    const __th_4 = xaBeX64Emit([136n, 7n, off, 11n], __th_3);
+    return xaBeX64Emit([136n, 7n, t4, 1n], __th_4);
+  } else if ((rem === 8n)) {
+    const __th_1 = st;
+    const __th_2 = xaBeX64Emit([2n, 11n, 6n, off], __th_1);
+    return xaBeX64Emit([3n, 7n, off, 11n], __th_2);
+  } else if ((rem <= 16n)) {
+    const t8 = al_wrap((off + al_wrap((rem - 8n))));
+    const __th_1 = st;
+    const __th_2 = xaBeX64Emit([2n, 11n, 6n, off], __th_1);
+    const __th_3 = xaBeX64Emit([2n, 1n, 6n, t8], __th_2);
+    const __th_4 = xaBeX64Emit([3n, 7n, off, 11n], __th_3);
+    return xaBeX64Emit([3n, 7n, t8, 1n], __th_4);
+  } else if ((rem <= 24n)) {
+    const t8 = al_wrap((off + al_wrap((rem - 8n))));
+    const __th_1 = st;
+    const __th_2 = xaBeX64Emit([2n, 11n, 6n, off], __th_1);
+    const __th_3 = xaBeX64Emit([2n, 1n, 6n, al_wrap((off + 8n))], __th_2);
+    const __th_4 = xaBeX64Emit([2n, 2n, 6n, t8], __th_3);
+    const __th_5 = xaBeX64Emit([3n, 7n, off, 11n], __th_4);
+    const __th_6 = xaBeX64Emit([3n, 7n, al_wrap((off + 8n)), 1n], __th_5);
+    return xaBeX64Emit([3n, 7n, t8, 2n], __th_6);
+  } else if ((rem <= 32n)) {
+    const t8 = al_wrap((off + al_wrap((rem - 8n))));
+    const __th_1 = st;
+    const __th_2 = xaBeX64Emit([2n, 11n, 6n, off], __th_1);
+    const __th_3 = xaBeX64Emit([2n, 1n, 6n, al_wrap((off + 8n))], __th_2);
+    const __th_4 = xaBeX64Emit([2n, 2n, 6n, al_wrap((off + 16n))], __th_3);
+    const __th_5 = xaBeX64Emit([2n, 6n, 6n, t8], __th_4);
+    const __th_6 = xaBeX64Emit([3n, 7n, off, 11n], __th_5);
+    const __th_7 = xaBeX64Emit([3n, 7n, al_wrap((off + 8n)), 1n], __th_6);
+    const __th_8 = xaBeX64Emit([3n, 7n, al_wrap((off + 16n)), 2n], __th_7);
+    return xaBeX64Emit([3n, 7n, t8, 6n], __th_8);
+  } else {
+    const qr = xaBeX64EmitMemcpyImmQwords(off, rem, st);
+    const off1 = head(qr);
+    const st1 = tail(qr);
+    const rem1 = (rem & 7n);
+    const has4 = al_bool((rem1 >= 4n));
+    const st2 = (
+      al_truthy(has4)
+        ? (() => {
+          const __th_1 = st1;
+          const __th_2 = xaBeX64Emit([135n, 11n, 6n, off1], __th_1);
+          return xaBeX64Emit([136n, 7n, off1, 11n], __th_2);
+        })()
+        : st1
+    );
+    return xaBeX64EmitMemcpyImmBytes((al_truthy(has4) ? al_wrap((off1 + 4n)) : off1), (al_truthy(has4) ? al_wrap((rem1 - 4n)) : rem1), st2);
+  }
 }
 
 /** XMM register id of a vector var operand, or -1 (a spilled vreg or a constant). */
@@ -3240,8 +3308,6 @@ export function xaBeX64LowerInstOpLb(ins: unknown, ipos: unknown, airFn: unknown
     }
   } else if (al_equal(opstr, "l.bswap")) {
     const rD = ((xaBeX64OpGprId(d0Xloc) >= 0n) ? xaBeX64OpGprId(d0Xloc) : 11n);
-    const t0 = xaBeX64PickGprTemp([rD]);
-    const tmp0 = xaBeX64FrTmp0(fr);
     const dty = al_str(d0Ty);
     if (al_equal(dty, "i8")) {
       const __th_1 = st;
@@ -3262,29 +3328,10 @@ export function xaBeX64LowerInstOpLb(ins: unknown, ipos: unknown, airFn: unknown
       const __th_4 = xaBeX64WrapRegWidth(rD, "i32", true, __th_3);
       return xaBeX64StoreGpr(d0Xloc, rD, __th_4);
     } else {
-      if ((!(rD === 11n))) {
-        const __th_1 = st;
-        const __th_2 = xaBeX64LoadOpGpr(head(args), rD, locMap, vmap, fr, null, dataMap, __th_1);
-        const __th_3 = xaBeX64Emit([1n, 11n, rD], __th_2);
-        const __th_4 = xaBeX64Emit([138n, 11n], __th_3);
-        const __th_5 = xaBeX64Emit([34n, 11n, 32n], __th_4);
-        const __th_6 = xaBeX64Emit([35n, rD, 32n], __th_5);
-        const __th_7 = xaBeX64Emit([138n, rD], __th_6);
-        const __th_8 = xaBeX64Emit([25n, rD, 11n], __th_7);
-        return xaBeX64StoreGpr(d0Xloc, rD, __th_8);
-      } else {
-        const __th_1 = st;
-        const __th_2 = xaBeX64Emit([3n, 5n, tmp0, t0], __th_1);
-        const __th_3 = xaBeX64LoadOpGpr(head(args), rD, locMap, vmap, fr, null, dataMap, __th_2);
-        const __th_4 = xaBeX64Emit([1n, t0, rD], __th_3);
-        const __th_5 = xaBeX64Emit([138n, t0], __th_4);
-        const __th_6 = xaBeX64Emit([34n, t0, 32n], __th_5);
-        const __th_7 = xaBeX64Emit([35n, rD, 32n], __th_6);
-        const __th_8 = xaBeX64Emit([138n, rD], __th_7);
-        const __th_9 = xaBeX64Emit([25n, rD, t0], __th_8);
-        const __th_10 = xaBeX64Emit([2n, t0, 5n, tmp0], __th_9);
-        return xaBeX64StoreGpr(d0Xloc, rD, __th_10);
-      }
+      const __th_1 = st;
+      const __th_2 = xaBeX64LoadOpGpr(head(args), rD, locMap, vmap, fr, null, dataMap, __th_1);
+      const __th_3 = xaBeX64Emit([207n, rD], __th_2);
+      return xaBeX64StoreGpr(d0Xloc, rD, __th_3);
     }
   } else {
     throw new Error(("Unsupported AIR-L instruction in xa_be_x64: " + opstr));

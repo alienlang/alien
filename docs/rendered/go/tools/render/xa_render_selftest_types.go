@@ -3713,7 +3713,7 @@ func xarRunSelfTest() any {
 	} else {
 		_pf := xarPreflightTd(td)
 		t0 := sysTimeNs()
-		t18cOk := xarStT18cBorrows()
+		t18cOk := xarStT18cBorrows(td)
 		argv0 := alHead(sysArgv())
 		selfExe := func() any { if (stringp(argv0) && (stringFind(argv0, "/", 0) >= 0)) { return argv0 }; return "/proc/self/exe" }()
 		order := []any{

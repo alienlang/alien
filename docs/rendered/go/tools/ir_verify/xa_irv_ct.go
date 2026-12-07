@@ -1090,7 +1090,7 @@ func xcbStepRot(c XaiCfgMap, st any, ins any, idx int64) any {
 	op := nth(0, ins)
 	a := xcbReg(st, nth(1, ins))
 	st1 := xcbSet(st, nth(1, ins), xctMk(xctS(a), 0, 0, nil, true, nil, nil))
-	if ((op == 138) || ((nth(2, ins) & 31) == 0)) {
+	if ((op == 138) || (op == 207) || ((nth(2, ins) & 31) == 0)) {
 		return alValues(c, st1, 0, nil)
 	} else {
 		return alValues(c, xcbSetFlags(st1, alOr(alAt(xcbFlags(st), 0), func() any { return xctS(a) }), nil), 0, nil)
@@ -1962,7 +1962,7 @@ func xcbStep(c XaiCfgMap, st any, ins any, idx int64) any {
 		func(x int64) bool {
 			return (x == op)
 		},
-		[]any{52, 61, 62, 63, 64, 65, 66, 69, 77, 78, 189, 137, 138, 139},
+		[]any{52, 61, 62, 63, 64, 65, 66, 69, 77, 78, 189, 137, 138, 207, 139},
 	)) {
 		return xcbStepUnary(c, st, ins, idx)
 	} else if alTruthy(xavListAnyP(

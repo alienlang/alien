@@ -9,6 +9,7 @@ pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only 
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
 impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }
 impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
@@ -1521,6 +1522,11 @@ pub fn xav_rt_strict_noalloc_set() -> XaiStrSet {
         "rt_ffi_write_i32",
         "rt_ffi_write_i64",
         "rt_ffi_write_f64",
+        "rt_ffi_write_f32",
+        "rt_ffi_read_u32_be",
+        "rt_ffi_write_u32_be",
+        "rt_ffi_write_u64_be",
+        "rt_ffi_f64_dot_ptr_u",
         "rt_ffi_scan_copy_json_str",
         "rt_ffi_parse_i64_to",
         "rt_ffi_parse_f64_to",
@@ -2110,7 +2116,7 @@ fn xav_check_inst_operands(ins: Val, fn_name: String, idx: i64, op: Val, alen: i
                 concat(fn_name, "@", idx.to_string(), ": invalid mov-ripr operand")
             }
         }
-        18 | 19 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 138 => {
+        18 | 19 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 138 | 207 => {
             if ((alen == 2) && al_truthy(&(xav_reg_ok_p(xav_i1(ins))))) {
                 None
             } else {

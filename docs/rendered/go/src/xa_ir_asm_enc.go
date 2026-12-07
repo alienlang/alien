@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 241 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 242 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -270,6 +270,8 @@ func xaInstSize(ins any, pos any) any {
 		} else {
 			return 2
 		}
+	case 207:
+		return 3
 	case 4:
 		return xaMovriSize(nth(1, ins), nth(2, ins))
 	case 5:
@@ -929,6 +931,8 @@ func xaEncInstRawHigh(ins any, vaddr any, lbls any, acc any) any {
 		panic("xa-enc-inst-raw: op 182 is the Win64 page-probe pseudo-op, valid only in a Win64 object")
 	case 138:
 		return xaEncBswap32Raw(nth(1, ins), acc)
+	case 207:
+		return xaEncBswap64Raw(nth(1, ins), acc)
 	case 139:
 		return xaEncBsrRaw(nth(1, ins), nth(2, ins), acc)
 	case 134:
@@ -1221,6 +1225,12 @@ func xaEncBswap32Raw(dst any, acc any) any {
 	} else {
 		return alCons(xaPk2(15, alWrap((200 + xaRegLo(d)))), acc)
 	}
+}
+
+// Encode 64-bit byte-swap (REX.W [+ REX.B] 0x0F 0xC8+rd) for big-endian/hash conversions.
+func xaEncBswap64Raw(dst any, acc any) any {
+	d := xaChkReg16(dst, "bswap64")
+	return alCons(xaPk3(alWrap((72 + xaRegHi(d))), 15, alWrap((200 + xaRegLo(d)))), acc)
 }
 
 // mov r32,[m] (opc 139) / mov [m],r32 (opc 137): REX only for r8-r15
@@ -4861,7 +4871,7 @@ func xaObjX64UnwPreOkP(ins any) any {
 	switch __xar_case_k {
 	case 19:
 		return nil
-	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 187, 52, 56, 57, 58, 61, 62, 63, 64, 65, 66, 67, 69, 70, 77, 78, 189, 80, 84, 93, 120, 132, 135, 137, 138, 139, 141, 143, 145, 148, 163, 183:
+	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 187, 52, 56, 57, 58, 61, 62, 63, 64, 65, 66, 67, 69, 70, 77, 78, 189, 80, 84, 93, 120, 132, 135, 137, 138, 207, 139, 141, 143, 145, 148, 163, 183:
 		d := nth(1, ins)
 		return (!(alEqual(d, 4) || alEqual(d, 5)))
 	case 76:

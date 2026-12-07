@@ -1573,10 +1573,11 @@ func xaBeA64EmitJit(codeForms any, dataForms any, extTbl any, jitvbase any) any 
 	return []any{totbytes, dataoff, initaddr, expaddr, gsaddr, geaddr, chunks}
 }
 
-// `(qid . cm)` for the quote of data label `lbl`: one shared quote per `vec` label, normalized and registered on its first
-// reference so the out-of-line and every inlined `h.const` load the same object; `pair`/`map` data get one per reference.
+// `(qid . cm)` for the quote of data label `lbl`: one shared quote per `vec` or finite `f64` label so out-of-line
+// and every inlined `h.const` load the same `eq`-identical object; `pair`/`map` data get one per reference.
 func xaBeA64DataQuote(kind any, lbl any, payload any, cm any) any {
-	if alEqual(kind, "vec") {
+	if (alEqual(kind, "vec") ||
+		(alEqual(kind, "f64") && f64p(payload) && (xaBeA64FloatSpecialBits(alStr(payload)) == nil))) {
 		hit := xaCmodQuoteLblGet(lbl, payload, cm)
 		if (hit == nil) {
 			return xaCmodAddQuoteLbl(lbl, payload, xaBeA64NormQval(payload), cm)

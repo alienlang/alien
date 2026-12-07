@@ -10,11 +10,13 @@ pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only 
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
 impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }
 impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -1012,7 +1014,9 @@ fn xa_air_m4b_inline_thin_cands(names: Val, funs: Val, counts: Val, utbl: Val, p
         } else {
             None
         };
-        xa_air_m4b_inline_thin_cands(tail(names), funs, counts, utbl, privs, if (al_truthy(&(cost)) && (nth(1, cost) == 0) && (head(cost) <= 16)) {
+        xa_air_m4b_inline_thin_cands(tail(names), funs, counts, utbl, privs, if (al_truthy(&(cost)) &&
+                (nth(1, cost) == 0) &&
+                (head(cost) <= (if al_truthy(&(xa_sb_has_p(name, privs))) { 28 } else { 16 }))) {
             map_put(acc, name, (if al_truthy(&(xa_sb_has_p(name, privs))) { 0 } else { -1 }))
         } else {
             acc
@@ -1283,12 +1287,15 @@ fn xa_air_m4b_inline_plan_duals(names: Val, sigs: Val, acc: Val) -> Val {
     }
 }
 
-/// Thin AIR budget: a normalized inlinee of at most 8 instructions over at most 8 blocks (a getter, an `f64` min/max/abs,
-/// or a wrapper forwarding to its module's private kernel).
+/// Thin AIR budget: a normalized private `def-` inlinee of at most 20 instructions over at most 10 blocks (or an
+/// exported cross-module thin callee of at most 8 instructions over at most 8 blocks).
 // local
-fn xa_air_m4b_thin_fits_p(fn_: Val) -> Val {
+fn xa_air_m4b_thin_fits_p(fn_: Val, priv_p: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
-    ((blocks.len() <= 8) && (xa_air_opt_h_inline_count_insts_blks(blocks, 0, blocks.len(), 0) <= 8))
+    (
+        (blocks.len() <= (if al_truthy(&(priv_p)) { 10 } else { 8 })) &&
+        (xa_air_opt_h_inline_count_insts_blks(blocks, 0, blocks.len(), 0) <= (if al_truthy(&(priv_p)) { 20 } else { 8 }))
+    )
 }
 
 /// Split the normalized candidates `cands` (names `names`): thin ones join the thin set and inline under the per-caller
@@ -1300,8 +1307,9 @@ fn xa_air_m4b_inline_thin_split(names: Val, cands: Val, plan: Val, acc: Val, thi
     } else {
         let nm = head(names);
         let fn_ = cands.get(nm);
-        let tp = xa_air_m4b_thin_fits_p(fn_);
-        xa_air_m4b_inline_thin_split(tail(names), cands, plan, (if (al_truthy(&(tp)) || (plan.get(nm) > 0)) { map_put(acc, nm, fn_) } else { acc }), (if al_truthy(&(tp)) { map_put(thin, nm, true) } else { thin }))
+        let pv = plan.get(nm);
+        let tp = xa_air_m4b_thin_fits_p(fn_, (numberp(pv) && (pv >= 0)));
+        xa_air_m4b_inline_thin_split(tail(names), cands, plan, (if (al_truthy(&(tp)) || (numberp(pv) && (pv > 0))) { map_put(acc, nm, fn_) } else { acc }), (if al_truthy(&(tp)) { map_put(thin, nm, true) } else { thin }))
     }
 }
 
@@ -1317,25 +1325,25 @@ fn xa_air_m4b_inline_sub_map(names: Val, m: Val, keep: Val, acc: Val) -> Val {
     }
 }
 
-/// Collapse thin-to-thin chains (an exported wrapper forwarding to a thin kernel) once, keeping an expanded body only
-/// while it stays within twice the thin budget (16 instructions over 12 blocks), so a call site inlines the whole chain
-/// in one pass.
+/// Collapse thin-to-thin chains once, keeping an expanded body within the private (28/14) or exported (16/12) cap.
 // local
-fn xa_air_m4b_inline_thin_chain(names: Val, cands: Val, thin: Val, tcands: Val, acc: Val) -> Val {
+fn xa_air_m4b_inline_thin_chain(names: Val, cands: Val, thin: Val, tcands: Val, plan: Val, acc: Val) -> Val {
     if names.is_none() {
         acc
     } else {
         let nm = head(names);
         let fn_ = cands.get(nm);
+        let pv = plan.get(nm);
+        let priv_p = (numberp(pv) && (pv >= 0));
         let nf = if thin.contains_key(nm) {
             head(xa_air_m4b_inline_air_fns(vec![fn_], tcands, thin, None))
         } else {
             fn_
         };
         let nbs = xa_air_fn_blocks(nf);
-        xa_air_m4b_inline_thin_chain(tail(names), cands, thin, tcands, map_put(acc, nm, if ((!(al_eq(nf, fn_))) &&
-                (nbs.len() <= 12) &&
-                (xa_air_opt_h_inline_count_insts_blks(nbs, 0, nbs.len(), 0) <= 16)) {
+        xa_air_m4b_inline_thin_chain(tail(names), cands, thin, tcands, plan, map_put(acc, nm, if ((!(al_eq(nf, fn_))) &&
+                (nbs.len() <= (if al_truthy(&(priv_p)) { 14 } else { 12 })) &&
+                (xa_air_opt_h_inline_count_insts_blks(nbs, 0, nbs.len(), 0) <= (if al_truthy(&(priv_p)) { 28 } else { 16 }))) {
             nf
         } else {
             fn_
@@ -1354,7 +1362,7 @@ fn xa_air_m4b_inline_final_cands(cands0: Val, plan: Val) -> Val {
         ct
     } else {
         cons(
-            xa_air_m4b_inline_thin_chain(map_keys(cands), cands, thin, xa_air_m4b_inline_sub_map(map_keys(cands), cands, thin, HashMap::new()), HashMap::new()),
+            xa_air_m4b_inline_thin_chain(map_keys(cands), cands, thin, xa_air_m4b_inline_sub_map(map_keys(cands), cands, thin, HashMap::new()), plan, HashMap::new()),
             thin
         )
     }

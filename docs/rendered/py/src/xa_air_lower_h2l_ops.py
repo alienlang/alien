@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 97 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 104 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -498,6 +498,220 @@ def xa_air_h2l_emit_ffi_ptr_guard(p_op, off_op, kp, koff, fail, src, st):
             [["cap", "ffi"]],
             tail(sr)
         )
+
+# Guard inline FFI base pointer and byte offset as fixnums with `wp > 0` and `wp + wo > 0`, returning
+# `(list base-ptr off-i64 st)` in the open fast block so LICM hoists `base-ptr` and `l.loadx`/`l.storex` fold constants.
+# local
+def xa_air_h2l_emit_ffi_base_off(p_op, off_op, kp, koff, fail, src, st):
+    s0 = (st if al_truthy(kp) else xa_air_h2l_emit_fix_guard(p_op, fail, src, st))
+    wpr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [p_op], s0)
+    s1 = xa_air_h2l_guard("l.gt", [[sym("var"), head(wpr)], [sym("imm-i"), 0]], fail, src, tail(wpr))
+    s2 = (s1 if al_truthy(koff) else xa_air_h2l_emit_fix_guard(off_op, fail, src, s1))
+    wor = xa_air_h2l_emit_fresh("i64", "l.val.bits", [off_op], s2)
+    sumr = xa_air_h2l_emit_fresh("i64", "l.add", [[sym("var"), head(wpr)], [sym("var"), head(wor)]], tail(wor))
+    s3 = xa_air_h2l_guard("l.gt", [[sym("var"), head(sumr)], [sym("imm-i"), 0]], fail, src, tail(sumr))
+    br = xa_air_h2l_emit_fresh("i64", "l.shr", [[sym("var"), head(wpr)], [sym("imm-i"), 3]], s3)
+    pr = xa_air_h2l_emit_fresh_attrs(
+        "ptr",
+        "l.i64.to.ptr",
+        [[sym("var"), head(br)]],
+        [["cap", "ffi"]],
+        tail(br)
+    )
+    or1 = xa_air_h2l_emit_fresh("i64", "l.sar", [[sym("var"), head(wor)], [sym("imm-i"), 3]], tail(pr))
+    return [head(pr), head(or1), tail(or1)]
+
+# True for an `ffi-read-f64` / `ffi-read-f32` call lowered inline to an unboxed `f64` join.
+def xa_air_h2l_ffi_f64_read_p(cname, args, valtbl):
+    return (
+        (al_equal(cname, "rt_ffi_read_f64") or al_equal(cname, "rt_ffi_read_f32")) and
+        (
+            al_bool(al_num_eq(xa_list_len(args), 3)) and
+            (
+                al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val") and
+                al_equal(xa_air_v_op_type(nth(2, args), valtbl), "val")
+            )
+        )
+    )
+
+# True for an `ffi-write-f64` / `ffi-write-f32` call lowered inline as an unboxed `f64` consumer.
+def xa_air_h2l_ffi_f64_write_p(cname, args, valtbl):
+    return (
+        (al_equal(cname, "rt_ffi_write_f64") or al_equal(cname, "rt_ffi_write_f32")) and
+        (
+            al_bool(al_num_eq(xa_list_len(args), 4)) and
+            (
+                al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val") and
+                (
+                    al_equal(xa_air_v_op_type(nth(2, args), valtbl), "val") and
+                    al_equal(xa_air_v_op_type(nth(3, args), valtbl), "val")
+                )
+            )
+        )
+    )
+
+# True for an `ffi-f64-dot-ptr` call lowered through `rt_ffi_f64_dot_ptr_u` to an unboxed `f64`.
+def xa_air_h2l_ffi_f64_dot_p(cname, args, dst, valtbl):
+    return (
+        al_bool((not (dst is None))) and
+        (
+            al_equal(cname, "rt_ffi_f64_dot_ptr") and
+            (
+                al_bool(al_num_eq(xa_list_len(args), 4)) and
+                (
+                    al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val") and
+                    (
+                        al_equal(xa_air_v_op_type(nth(2, args), valtbl), "val") and
+                        al_equal(xa_air_v_op_type(nth(3, args), valtbl), "val")
+                    )
+                )
+            )
+        )
+    )
+
+# Lower `(ffi-read-f64 p off)` / `(ffi-read-f32 p off)` inline with canonical sandbox/address guards into an
+# unboxed `f64` join (`cvtss2sd`/`fcvt` widens f32), eliding heap boxing for f64 consumers.
+# local
+def xa_air_h2l_emit_ffi_f64_read(f32_p, args, orig_args, valtbl, blocks, kmap, dst, facts, attrs, st0):
+    src = xa_air_h2l_st_src(st0)
+    slow = xa_air_h2l_fresh_blk(st0)
+    fail = head(slow)
+    join = xa_air_h2l_fresh_blk(tail(slow))
+    sbm = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.tc.load",
+        [[sym("imm-type"), "i64"], [sym("imm-sym"), "sandbox"]],
+        tail(join)
+    )
+    sbc = xa_air_h2l_emit_fresh("b1", "l.eq", [[sym("var"), head(sbm)], [sym("imm-i"), 2]], tail(sbm))
+    sbo = xa_air_h2l_fresh_blk(tail(sbc))
+    s0 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    xa_air_h2l_open_blk(head(sbo), None, None, __th_2)
+            )(xa_air_h2l_close_blk(xa_air_h2l_br_term(head(sbc), fail, None, head(sbo), None, src), __th_1))
+    )(tail(sbo))
+    kp = xa_air_h2l_arg_fix_p(1, None, orig_args, args, kmap, valtbl, blocks)
+    koff = xa_air_h2l_arg_fix_p(2, None, orig_args, args, kmap, valtbl, blocks)
+    bo = xa_air_h2l_emit_ffi_base_off(nth(1, args), nth(2, args), kp, koff, fail, src, s0)
+    mty = ("f32" if al_truthy(f32_p) else "f64")
+    lr = xa_air_h2l_emit_fresh(
+        mty,
+        "l.loadx",
+        [
+            [sym("imm-type"), mty],
+            [sym("var"), nth(0, bo)],
+            [sym("var"), nth(1, bo)],
+            [sym("imm-i"), 1],
+            [sym("imm-i"), 0]
+        ],
+        nth(2, bo)
+    )
+    fr = (
+        xa_air_h2l_emit_fresh("f64", "l.cvt.f64.f32", [[sym("var"), head(lr)]], tail(lr))
+        if al_truthy(f32_p)
+        else lr
+    )
+    s1 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), [head(fr)], src), tail(fr))
+    s2 = xa_air_h2l_open_blk(fail, None, ["cold"], s1)
+    cattrs = ([["cap", "ffi"]] if (attrs is None) else attrs)
+    cv = xa_air_h2l_emit_fresh_attrs("val", "call.rt", args, cattrs, s2)
+    uv = xa_air_h2l_emit_fresh(
+        "f64",
+        "call.rt",
+        [[sym("imm-sym"), "rt_f64_unbox"], [sym("var"), head(cv)]],
+        tail(cv)
+    )
+    s3 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), [head(uv)], src), tail(uv))
+    fvr = xa_air_h2l_fresh_val(s3)
+    s4 = xa_air_h2l_open_blk(head(join), [[head(fvr), "f64", None]], None, tail(fvr))
+    return tail(xa_air_h2l_box_f64_to(head(fvr), dst, facts, None, s4))
+
+# Lower `(ffi-write-f64 p off v)` / `(ffi-write-f32 p off v)` inline, reading unboxed `f64` directly from
+# `f64-unbox-map` (re-boxing only on the cold fallback for sandbox/OOB/BigInt/non-f64 values).
+# local
+def xa_air_h2l_emit_ffi_f64_write(f32_p, args, orig_args, valtbl, blocks, kmap, dst, attrs, st0):
+    x_op = nth(3, args)
+    uv_x = xa_air_h2l_lookup_unboxed_f64(x_op, st0)
+    src = xa_air_h2l_st_src(st0)
+    slow = xa_air_h2l_fresh_blk(st0)
+    fail = head(slow)
+    join = xa_air_h2l_fresh_blk(tail(slow))
+    sbm = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.tc.load",
+        [[sym("imm-type"), "i64"], [sym("imm-sym"), "sandbox"]],
+        tail(join)
+    )
+    sbc = xa_air_h2l_emit_fresh("b1", "l.eq", [[sym("var"), head(sbm)], [sym("imm-i"), 2]], tail(sbm))
+    sbo = xa_air_h2l_fresh_blk(tail(sbc))
+    s0 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    xa_air_h2l_open_blk(head(sbo), None, None, __th_2)
+            )(xa_air_h2l_close_blk(xa_air_h2l_br_term(head(sbc), fail, None, head(sbo), None, src), __th_1))
+    )(tail(sbo))
+    kp = xa_air_h2l_arg_fix_p(1, None, orig_args, args, kmap, valtbl, blocks)
+    koff = xa_air_h2l_arg_fix_p(2, None, orig_args, args, kmap, valtbl, blocks)
+    bo = xa_air_h2l_emit_ffi_base_off(nth(1, args), nth(2, args), kp, koff, fail, src, s0)
+    kx = (True if (not (uv_x is None)) else xa_air_h2l_arg_kind_p(3, None, orig_args, args, kmap, "f64"))
+    fr = xa_air_h2l_unbox_f64_chk(x_op, kx, fail, src, nth(2, bo))
+    lane = (
+        xa_air_h2l_emit_fresh("f32", "l.cvt.f32.f64", [[sym("var"), head(fr)]], tail(fr))
+        if al_truthy(f32_p)
+        else fr
+    )
+    mty = ("f32" if al_truthy(f32_p) else "f64")
+    s1 = xa_air_h2l_emit_facts(
+        None,
+        "l.storex",
+        [
+            [sym("imm-type"), mty],
+            [sym("var"), nth(0, bo)],
+            [sym("var"), nth(1, bo)],
+            [sym("imm-i"), 1],
+            [sym("imm-i"), 0],
+            [sym("var"), head(lane)]
+        ],
+        None,
+        None,
+        tail(lane)
+    )
+    nr = xa_air_h2l_emit_fresh("val", "h.const", [[sym("imm-nil")]], s1)
+    s2 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), [head(nr)], src), tail(nr))
+    s3 = xa_air_h2l_open_blk(fail, None, ["cold"], s2)
+    cattrs = ([["cap", "ffi"]] if (attrs is None) else attrs)
+    ret = (
+        (
+            lambda bx:
+                xa_air_h2l_emit_fresh_attrs(
+                    "val",
+                    "call.rt",
+                    [nth(0, args), nth(1, args), nth(2, args), [sym("var"), head(bx)]],
+                    cattrs,
+                    tail(bx)
+                )
+        )(xa_air_h2l_box_f64_to(uv_x, None, None, None, s3))
+        if (not (uv_x is None))
+        else xa_air_h2l_emit_fresh_attrs("val", "call.rt", args, cattrs, s3)
+    )
+    s4 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), [head(ret)], src), tail(ret))
+    return xa_air_h2l_open_blk(head(join), [[dst, "val", None]], None, s4)
+
+# Lower `(ffi-f64-dot-ptr a b n)` through its zero-alloc raw-f64 entry `rt_ffi_f64_dot_ptr_u`.
+# local
+def xa_air_h2l_emit_ffi_f64_dot(args, dst, facts, attrs, st):
+    cattrs = ([["cap", "ffi"]] if (attrs is None) else attrs)
+    ur = xa_air_h2l_emit_fresh_attrs(
+        "f64",
+        "call.rt",
+        cons([sym("imm-sym"), "rt_ffi_f64_dot_ptr_u"], tail(args)),
+        cattrs,
+        st
+    )
+    return tail(xa_air_h2l_box_f64_to(head(ur), dst, facts, None, tail(ur)))
 
 # Inline constant-length (`0 <= klen <= 64`) `ffi-memcpy` / `ffi-copy-at` into `l.memcpy` with canonical
 # `(tc.load sandbox == 2)` and address guards, falling back to the cold runtime routine on edge cases.
@@ -3529,6 +3743,33 @@ def xa_air_h2l_inst_slow(ins, op, dsts, orig_args, args, facts, src, attrs, valt
         al_equal(d0ty, "f64") and
         al_truthy(xa_air_h2l_op_may_be_kind_p(nth(0, args), kmap, valtbl, blocks, "f64"))):
         return xa_air_h2l_lower_f64_unbox_op(orig_args, args, st0, kmap, dst, has_a0, ak0)
+    elif (al_equal(op, "call.rt") and
+        pairp(dsts) and
+        (tail(dsts) is None) and
+        ((d0ty is None) or al_equal(d0ty, "val")) and
+        pairp(args) and
+        al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-sym")) and
+        al_truthy((
+            lambda cn, ca:
+                (
+                    al_or(
+                        xa_air_h2l_ffi_f64_read_p(cn, args, valtbl),
+                        lambda: al_or(
+                            xa_air_h2l_ffi_f64_write_p(cn, args, valtbl),
+                            lambda: xa_air_h2l_ffi_f64_dot_p(cn, args, dst, valtbl)
+                        )
+                    )
+                    if ((ca is None) or al_equal(str(tail(ca)), "ffi"))
+                    else None
+                )
+        )(str(xa_air_v_op_arg1(nth(0, args))), xa_air_v_get_attr(attrs, "cap")))):
+        cn = str(xa_air_v_op_arg1(nth(0, args)))
+        if al_truthy(xa_air_h2l_ffi_f64_read_p(cn, args, valtbl)):
+            return xa_air_h2l_emit_ffi_f64_read(al_equal(cn, "rt_ffi_read_f32"), args, orig_args, valtbl, blocks, kmap, dst, facts, attrs, st0)
+        elif al_truthy(xa_air_h2l_ffi_f64_write_p(cn, args, valtbl)):
+            return xa_air_h2l_emit_ffi_f64_write(al_equal(cn, "rt_ffi_write_f32"), args, orig_args, valtbl, blocks, kmap, dst, attrs, st0)
+        else:
+            return xa_air_h2l_emit_ffi_f64_dot(args, dst, facts, attrs, st0)
     elif (al_equal(op, "call.rt") and
         pairp(dsts) and
         (tail(dsts) is None) and

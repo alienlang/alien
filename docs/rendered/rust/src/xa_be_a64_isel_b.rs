@@ -10,6 +10,7 @@ pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only 
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
 impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }
 impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
@@ -2436,36 +2437,89 @@ pub fn xa_be_a64_sel_arm_kind(op: Val, loc_map: Val, vmap: Val, fr: Val) -> Val 
     }
 }
 
-/// Emit an unrolled 16B (`ldp`/`stp`), 8B, 4B, 2B, 1B copy sequence for constant `l.memcpy` lengths <= 64 bytes.
+/// Emit a load-all-before-store copy for constant `l.memcpy` <= 32B (using only x0..x3/x16/x17 already clobbered by
+/// `l.memcpy` for cross-target overlap consistency), and unrolled 16B/8B/4B/2B/1B chunks for 33..64B.
 pub fn xa_be_a64_emit_memcpy_unroll(off: Val, rem: Val, st: Val) -> Val {
     if (rem <= 0) {
         st
-    } else if (rem >= 16) {
+    } else if (rem == 1) {
+        let __th_1 = st;
+        let __th_2 = xa_be_a64_emit(vec![sym("ldr-b"), 16, 1, off], __th_1);
+        xa_be_a64_emit(vec![sym("str-b"), 16, 0, off], __th_2)
+    } else if (rem == 2) {
+        let __th_1 = st;
+        let __th_2 = xa_be_a64_emit(vec![sym("ldur-h"), 16, 1, off], __th_1);
+        xa_be_a64_emit(vec![sym("stur-h"), 16, 0, off], __th_2)
+    } else if (rem == 3) {
+        let __th_1 = st;
+        let __th_2 = xa_be_a64_emit(vec![sym("ldur-h"), 16, 1, off], __th_1);
+        let __th_3 = xa_be_a64_emit(vec![sym("ldur-b"), 17, 1, al_wrap((off + 2))], __th_2);
+        let __th_4 = xa_be_a64_emit(vec![sym("stur-h"), 16, 0, off], __th_3);
+        xa_be_a64_emit(vec![sym("stur-b"), 17, 0, al_wrap((off + 2))], __th_4)
+    } else if (rem == 4) {
+        let __th_1 = st;
+        let __th_2 = xa_be_a64_emit(vec![sym("ldur-w"), 16, 1, off], __th_1);
+        xa_be_a64_emit(vec![sym("stur-w"), 16, 0, off], __th_2)
+    } else if (rem <= 7) {
+        let t4 = al_wrap((off + al_wrap((rem - 4))));
+        let __th_1 = st;
+        let __th_2 = xa_be_a64_emit(vec![sym("ldur-w"), 16, 1, off], __th_1);
+        let __th_3 = xa_be_a64_emit(vec![sym("ldur-w"), 17, 1, t4], __th_2);
+        let __th_4 = xa_be_a64_emit(vec![sym("stur-w"), 16, 0, off], __th_3);
+        xa_be_a64_emit(vec![sym("stur-w"), 17, 0, t4], __th_4)
+    } else if (rem == 8) {
+        let __th_1 = st;
+        let __th_2 = xa_be_a64_emit(vec![sym("ldr-x"), 16, 1, off], __th_1);
+        xa_be_a64_emit(vec![sym("str-x"), 16, 0, off], __th_2)
+    } else if (rem <= 15) {
+        let t8 = al_wrap((off + al_wrap((rem - 8))));
+        let __th_1 = st;
+        let __th_2 = xa_be_a64_emit(vec![sym("ldur-x"), 16, 1, off], __th_1);
+        let __th_3 = xa_be_a64_emit(vec![sym("ldur-x"), 17, 1, t8], __th_2);
+        let __th_4 = xa_be_a64_emit(vec![sym("stur-x"), 16, 0, off], __th_3);
+        xa_be_a64_emit(vec![sym("stur-x"), 17, 0, t8], __th_4)
+    } else if (rem == 16) {
+        let q = al_div(off, 8);
+        let __th_1 = st;
+        let __th_2 = xa_be_a64_emit(vec![sym("ldp-off"), 16, 17, 1, q], __th_1);
+        xa_be_a64_emit(vec![sym("stp-off"), 16, 17, 0, q], __th_2)
+    } else if (rem <= 24) {
+        let q = al_div(off, 8);
+        let t8 = al_wrap((off + al_wrap((rem - 8))));
+        let __th_1 = st;
+        let __th_2 = xa_be_a64_emit(vec![sym("ldp-off"), 16, 17, 1, q], __th_1);
+        let __th_3 = xa_be_a64_emit(
+            (if (rem == 24) { vec![sym("ldr-x"), 2, 1, t8] } else { vec![sym("ldur-x"), 2, 1, t8] }),
+            __th_2
+        );
+        let __th_4 = xa_be_a64_emit(vec![sym("stp-off"), 16, 17, 0, q], __th_3);
+        xa_be_a64_emit(
+            (if (rem == 24) { vec![sym("str-x"), 2, 0, t8] } else { vec![sym("stur-x"), 2, 0, t8] }),
+            __th_4
+        )
+    } else if (rem == 32) {
+        let q = al_div(off, 8);
+        let __th_1 = st;
+        let __th_2 = xa_be_a64_emit(vec![sym("ldp-off"), 16, 17, 1, q], __th_1);
+        let __th_3 = xa_be_a64_emit(vec![sym("ldp-off"), 2, 3, 1, al_wrap((q + 2))], __th_2);
+        let __th_4 = xa_be_a64_emit(vec![sym("stp-off"), 16, 17, 0, q], __th_3);
+        xa_be_a64_emit(vec![sym("stp-off"), 2, 3, 0, al_wrap((q + 2))], __th_4)
+    } else if (rem <= 31) {
+        let q = al_div(off, 8);
+        let t8 = al_wrap((off + al_wrap((rem - 8))));
+        let __th_1 = st;
+        let __th_2 = xa_be_a64_emit(vec![sym("ldp-off"), 16, 17, 1, q], __th_1);
+        let __th_3 = xa_be_a64_emit(vec![sym("ldr-x"), 2, 1, al_wrap((off + 16))], __th_2);
+        let __th_4 = xa_be_a64_emit(vec![sym("ldur-x"), 3, 1, t8], __th_3);
+        let __th_5 = xa_be_a64_emit(vec![sym("stp-off"), 16, 17, 0, q], __th_4);
+        let __th_6 = xa_be_a64_emit(vec![sym("str-x"), 2, 0, al_wrap((off + 16))], __th_5);
+        xa_be_a64_emit(vec![sym("stur-x"), 3, 0, t8], __th_6)
+    } else {
         let q = al_div(off, 8);
         let __th_1 = st;
         let __th_2 = xa_be_a64_emit(vec![sym("ldp-off"), 16, 17, 1, q], __th_1);
         let __th_3 = xa_be_a64_emit(vec![sym("stp-off"), 16, 17, 0, q], __th_2);
         xa_be_a64_emit_memcpy_unroll(al_wrap((off + 16)), al_wrap((rem - 16)), __th_3)
-    } else if (rem >= 8) {
-        let __th_1 = st;
-        let __th_2 = xa_be_a64_emit(vec![sym("ldr-x"), 16, 1, off], __th_1);
-        let __th_3 = xa_be_a64_emit(vec![sym("str-x"), 16, 0, off], __th_2);
-        xa_be_a64_emit_memcpy_unroll(al_wrap((off + 8)), al_wrap((rem - 8)), __th_3)
-    } else if (rem >= 4) {
-        let __th_1 = st;
-        let __th_2 = xa_be_a64_emit(vec![sym("ldr-w"), 16, 1, off], __th_1);
-        let __th_3 = xa_be_a64_emit(vec![sym("str-w"), 16, 0, off], __th_2);
-        xa_be_a64_emit_memcpy_unroll(al_wrap((off + 4)), al_wrap((rem - 4)), __th_3)
-    } else if (rem >= 2) {
-        let __th_1 = st;
-        let __th_2 = xa_be_a64_emit(vec![sym("ldr-h"), 16, 1, off], __th_1);
-        let __th_3 = xa_be_a64_emit(vec![sym("str-h"), 16, 0, off], __th_2);
-        xa_be_a64_emit_memcpy_unroll(al_wrap((off + 2)), al_wrap((rem - 2)), __th_3)
-    } else {
-        let __th_1 = st;
-        let __th_2 = xa_be_a64_emit(vec![sym("ldr-b"), 16, 1, off], __th_1);
-        let __th_3 = xa_be_a64_emit(vec![sym("str-b"), 16, 0, off], __th_2);
-        xa_be_a64_emit_memcpy_unroll(al_wrap((off + 1)), al_wrap((rem - 1)), __th_3)
     }
 }
 

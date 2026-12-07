@@ -10,6 +10,7 @@ pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only 
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
 impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }
 impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
@@ -433,7 +434,7 @@ pub fn xa_be_x64_leaf_mins_ok_p(ins: Val, lm: Val) -> Val {
         } else {
             None
         }
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 57, 58, 61, 62, 67, 137, 183, 138, 141]))) {
+    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 57, 58, 61, 62, 67, 137, 183, 138, 207, 141]))) {
         xa_be_x64_leaf_reg_ok_p(nth(1, ins))
     } else if (op == 148) {
         if al_truthy(&(xa_be_x64_leaf_reg_ok_p(nth(1, ins)))) {
@@ -603,6 +604,7 @@ pub fn xa_be_x64_leaf_flags_dead_p(xs: Val, live: Val, tails: Val, seen: Val) ->
         137,
         183,
         138,
+        207,
         139,
         141,
         145,
@@ -631,7 +633,7 @@ pub fn xa_be_x64_leaf_reads_reg_p(ins: Val, r: Val) -> Val {
         xa_be_x64_leaf_in_p(r, tail(tail(ins)))
     } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![57, 58, 67]))) {
         ((nth(1, ins) == r) || (r == 1))
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 61, 62, 137, 183, 138, 141]))) {
+    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 61, 62, 137, 183, 138, 207, 141]))) {
         (nth(1, ins) == r)
     } else {
         xa_be_x64_leaf_in_p(r, tail(ins))

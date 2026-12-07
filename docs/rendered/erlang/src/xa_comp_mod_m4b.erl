@@ -1103,7 +1103,12 @@ xa_air_m4b_inline_thin_cands(Names, Funs, Counts, Utbl, Privs, Acc) ->
                 Counts,
                 Utbl,
                 Privs,
-                case (al_truthy(Cost) andalso (al_nth(1, Cost) =:= 0) andalso (al_car(Cost) =< 16)) of
+                case (al_truthy(Cost) andalso
+                    (al_nth(1, Cost) =:= 0) andalso
+                    (al_car(Cost) =< case al_truthy(xa_sb_has_p(Name, Privs)) of
+                        true -> 28;
+                        false -> 16
+                    end)) of
                     true ->
                         al_put(Acc, Name, case al_truthy(xa_sb_has_p(Name, Privs)) of
                     true -> 0;
@@ -1428,13 +1433,19 @@ xa_air_m4b_inline_plan_duals(Names, Sigs, Acc) ->
             )
     end.
 
-%% Thin AIR budget: a normalized inlinee of at most 8 instructions over at most 8 blocks (a getter, an `f64` min/max/abs,
-%% or a wrapper forwarding to its module's private kernel).
+%% Thin AIR budget: a normalized private `def-` inlinee of at most 20 instructions over at most 10 blocks (or an
+%% exported cross-module thin callee of at most 8 instructions over at most 8 blocks).
 % local
-xa_air_m4b_thin_fits_p(Fn) ->
+xa_air_m4b_thin_fits_p(Fn, PrivP) ->
     Blocks = xa_air_fn_blocks(Fn),
-    ((al_len(Blocks) =< 8) andalso
-        (xa_air_opt_h_inline_count_insts_blks(Blocks, 0, al_len(Blocks), 0) =< 8)).
+    ((al_len(Blocks) =< case al_truthy(PrivP) of
+            true -> 10;
+            false -> 8
+        end) andalso
+        (xa_air_opt_h_inline_count_insts_blks(Blocks, 0, al_len(Blocks), 0) =< case al_truthy(PrivP) of
+            true -> 20;
+            false -> 8
+        end)).
 
 %% Split the normalized candidates `cands` (names `names`): thin ones join the thin set and inline under the per-caller
 %% thin cap, other ones stay only when the private screen picked them (plan count >= 1). Returns `(cands . thin)`.
@@ -1445,12 +1456,13 @@ xa_air_m4b_inline_thin_split(Names, Cands, Plan, Acc, Thin) ->
         false ->
             Nm = al_car(Names),
             Fn = maps:get(Nm, Cands, nil),
-            Tp = xa_air_m4b_thin_fits_p(Fn),
+            Pv = maps:get(Nm, Plan, nil),
+            Tp = xa_air_m4b_thin_fits_p(Fn, (is_number(Pv) andalso (Pv >= 0))),
             xa_air_m4b_inline_thin_split(
                 al_cdr(Names),
                 Cands,
                 Plan,
-                case (al_truthy(Tp) orelse (maps:get(Nm, Plan, nil) > 0)) of
+                case (al_truthy(Tp) orelse (is_number(Pv) andalso (Pv > 0))) of
                     true -> al_put(Acc, Nm, Fn);
                     false -> Acc
                 end,
@@ -1477,16 +1489,16 @@ xa_air_m4b_inline_sub_map(Names, M, Keep, Acc) ->
         end
     end.
 
-%% Collapse thin-to-thin chains (an exported wrapper forwarding to a thin kernel) once, keeping an expanded body only
-%% while it stays within twice the thin budget (16 instructions over 12 blocks), so a call site inlines the whole chain
-%% in one pass.
+%% Collapse thin-to-thin chains once, keeping an expanded body within the private (28/14) or exported (16/12) cap.
 % local
-xa_air_m4b_inline_thin_chain(Names, Cands, Thin, Tcands, Acc) ->
+xa_air_m4b_inline_thin_chain(Names, Cands, Thin, Tcands, Plan, Acc) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> Acc;
         false ->
             Nm = al_car(Names),
             Fn = maps:get(Nm, Cands, nil),
+            Pv = maps:get(Nm, Plan, nil),
+            PrivP = (is_number(Pv) andalso (Pv >= 0)),
             Nf = case maps:is_key(Nm, Thin) of
                 true -> al_car(xa_air_m4b_inline_air_fns([Fn], Tcands, Thin, nil));
                 false -> Fn
@@ -1497,9 +1509,16 @@ xa_air_m4b_inline_thin_chain(Names, Cands, Thin, Tcands, Acc) ->
                 Cands,
                 Thin,
                 Tcands,
+                Plan,
                 al_put(Acc, Nm, case ((not (Nf =:= Fn)) andalso
-                    (al_len(Nbs) =< 12) andalso
-                    (xa_air_opt_h_inline_count_insts_blks(Nbs, 0, al_len(Nbs), 0) =< 16)) of
+                    (al_len(Nbs) =< case al_truthy(PrivP) of
+                        true -> 14;
+                        false -> 12
+                    end) andalso
+                    (xa_air_opt_h_inline_count_insts_blks(Nbs, 0, al_len(Nbs), 0) =< case al_truthy(PrivP) of
+                        true -> 28;
+                        false -> 16
+                    end)) of
                     true -> Nf;
                     false -> Fn
                 end)
@@ -1521,6 +1540,7 @@ xa_air_m4b_inline_final_cands(Cands0, Plan) ->
     Cands,
     Thin,
     xa_air_m4b_inline_sub_map(maps:keys(Cands), Cands, Thin, #{}),
+    Plan,
     #{}
 ), Thin)
     end.

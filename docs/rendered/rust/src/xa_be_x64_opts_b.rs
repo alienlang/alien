@@ -9,11 +9,13 @@ pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only 
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
 impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }
 impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Prescan `xs` for `(150 224 0)` MV-marker clears and absence of `h.catch.enter` (`(71 208 _)`) or raw TC-base
@@ -710,7 +712,7 @@ pub fn xa_be_x64_rcs_def_mask(ins: Val, lbl_to_bid: Val) -> Val {
         9 | 59 => {
             4039
         }
-        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 19 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 187 | 56 | 61 | 62 | 69 | 70 | 77 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 183 | 138 | 139 | 141 | 143 | 148 | 163 => {
+        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 19 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 187 | 56 | 61 | 62 | 69 | 70 | 77 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 183 | 138 | 207 | 139 | 141 | 143 | 148 | 163 => {
             al_wrap((1 << (nth(1, ins) & 63)))
         }
         76 | 140 | 145 => {
@@ -847,7 +849,7 @@ pub fn xa_be_x64_rcs_subst_ins(ins: Val, remap_m: Val) -> Val {
                 vec![1, d, s]
             }
         }
-        18 | 19 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 138 | 141 => {
+        18 | 19 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 138 | 207 | 141 => {
             vec![op, xa_be_x64_rcs_r(nth(1, ins), remap_m)]
         }
         4 | 10 | 11 | 12 | 13 | 15 | 16 | 31 | 32 | 33 | 34 | 35 | 36 | 70 | 80 | 84 | 93 | 132 | 137 | 183 => {
@@ -1064,6 +1066,7 @@ pub fn xa_be_x64_rcs_can_strip_frame_p(xs: Val, seen_pro: Val) -> Val {
                 (op == 137) ||
                 (op == 183) ||
                 (op == 138) ||
+                (op == 207) ||
                 (op == 151)) {
                 if ((nth(1, ins) == 4) || (nth(1, ins) == 5)) {
                     None
@@ -1260,7 +1263,7 @@ pub fn xa_be_x64_sw_pure_info(ins: Val, allow_gsi_p: Val) -> Val {
         22 | 28 => {
             cons((al_wrap((1 << (nth(1, ins) & 63))) | al_wrap((1 << (nth(2, ins) & 63)))), 0)
         }
-        11 | 12 | 31 | 32 | 33 | 34 | 35 | 36 | 61 | 62 | 137 | 183 | 138 | 141 => {
+        11 | 12 | 31 | 32 | 33 | 34 | 35 | 36 | 61 | 62 | 137 | 183 | 138 | 207 | 141 => {
             let b = al_wrap((1 << (nth(1, ins) & 63)));
             cons(b, b)
         }
@@ -2595,7 +2598,7 @@ pub fn xa_be_x64_ccw_ins_gpr_mask(ins: Val) -> Val {
         0 | 5 | 6 | 7 | 8 | 51 | 191 | 150 => {
             0
         }
-        4 | 10 | 11 | 12 | 13 | 15 | 16 | 31 | 32 | 33 | 34 | 35 | 36 | 61 | 62 | 70 | 137 | 183 | 138 | 141 => {
+        4 | 10 | 11 | 12 | 13 | 15 | 16 | 31 | 32 | 33 | 34 | 35 | 36 | 61 | 62 | 70 | 137 | 183 | 138 | 207 | 141 => {
             al_wrap((1 << (nth(1, ins) & 63)))
         }
         17 | 71 | 79 | 92 | 140 => {
@@ -3391,7 +3394,7 @@ fn xa_be_x64_crf_any_spbp_p(args: Val, op: Val, p: Val) -> Val {
                     3 | 39 | 136 | 144 | 72 | 73 | 74 => {
                         ((p == 1) || (p == 3))
                     }
-                    4 | 10 | 11 | 12 | 13 | 31 | 32 | 33 | 34 | 35 | 36 | 57 | 58 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 137 | 138 | 141 | 142 | 183 => {
+                    4 | 10 | 11 | 12 | 13 | 31 | 32 | 33 | 34 | 35 | 36 | 57 | 58 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 137 | 138 | 207 | 141 | 142 | 183 => {
                         (p == 1)
                     }
                     15 | 16 | 17 => {
@@ -3499,7 +3502,7 @@ fn xa_be_x64_crf_args_cs_mask(args: Val, op: Val, p: Val, mask: Val) -> Val {
                         0
                     }
                 }
-                4 | 10 | 11 | 12 | 13 | 31 | 32 | 33 | 34 | 35 | 36 | 57 | 58 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 137 | 138 | 141 | 142 | 183 => {
+                4 | 10 | 11 | 12 | 13 | 31 | 32 | 33 | 34 | 35 | 36 | 57 | 58 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 137 | 138 | 207 | 141 | 142 | 183 => {
                     if (p == 1) {
                         1
                     } else {

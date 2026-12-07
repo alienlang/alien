@@ -8,11 +8,13 @@ pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only 
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
 impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }
 impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -616,11 +618,15 @@ pub fn xar_prelude_rust(used: Val) -> Val {
     } else {
         ""
     }, if used.contains_key("al_truthy") {
-        concat("pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value\n", "impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }\n", "impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None\n", "impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien\n", "impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }\n", "macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }\n", "alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);\n", "fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }\n")
+        concat("pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value\n", "impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }\n", "impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None\n", "impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien\n", "impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }\n", "impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }\n", "macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }\n", "alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);\n", "fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }\n")
     } else {
         ""
     }, if used.contains_key("al_or") {
         concat("fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand\n")
+    } else {
+        ""
+    }, if used.contains_key("al_vec_ref") {
+        concat("fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }\n")
     } else {
         ""
     }, if used.contains_key("al_div") {
@@ -1799,7 +1805,7 @@ fn xar_render_primitive_call(expr: Val, hd: Val, hn: String, args: Val, n: i64, 
             lang,
             concat("sum(", v, ")"),
             (if (hn == "i64-vec-sum") { concat(xar_wrap_recv(v), ".reduce((a, b) => a + b, 0n)") } else { (if al_truthy(&(xar_str_eq2(hn, "i32-vec-sum", "u8-vec-sum"))) { concat(xar_wrap_recv(v), ".reduce((a, b) => a + BigInt(b), 0n)") } else { concat(xar_wrap_recv(v), ".reduce((a, b) => a + b, 0)") }) }),
-            concat(xar_wrap_recv(v), ".iter().sum()")
+            (if (hn == "i64-vec-sum") { concat(xar_wrap_recv(v), ".iter().copied().sum::<i64>()") } else { (if (hn == "f64-vec-sum") { concat(xar_wrap_recv(v), ".iter().copied().sum::<f64>()") } else { (if (hn == "f32-vec-sum") { concat(xar_wrap_recv(v), ".iter().copied().sum::<f32>()") } else { concat(xar_wrap_recv(v), ".iter().map(|&x| x as i64).sum::<i64>()") }) }) })
         )
     } else if (al_truthy(&(xar_str_eq2(hn, "map-get", "get"))) && (n == 2)) {
         xar_t15_pjtr_render_get(args, env, stbl, lang)
@@ -1955,7 +1961,15 @@ fn xar_render_compound_call(expr: Val, hd: Val, hn: String, args: Val, n: i64, e
         };
         let vals0 = xar_render_expr_list(args, env, stbl, lang, None);
         let vals1 = if (lang == "rust") {
-            xar_rust_pack_args(vals0, xar_varfn_call_k(raw_hd, env, stbl, lang))
+            {
+                let vp = xar_rust_pack_args(vals0, xar_varfn_call_k(raw_hd, env, stbl, lang));
+                let bslots = xar_t21_rust_bor_slots(raw_hd, env, stbl);
+                if bslots.is_none() {
+                    vp
+                } else {
+                    xar_t21_rust_bor_call_args(args, vp, bslots, stbl, None)
+                }
+            }
         } else {
             vals0
         };
@@ -1996,7 +2010,15 @@ pub fn xar_render_builtin_expr(expr: Val, env: Val, stbl: Val, lang: Val) -> Val
     } else if ((!al_truthy(&(xar_special_head_p(hn)))) && (!xar_env_rmap(env).get(hn).is_none())) {
         let vals0 = xar_render_expr_list(args, env, stbl, lang, None);
         let vals1 = if (lang == "rust") {
-            xar_rust_pack_args(vals0, xar_varfn_call_k(hn, env, stbl, lang))
+            {
+                let vp = xar_rust_pack_args(vals0, xar_varfn_call_k(hn, env, stbl, lang));
+                let bslots = xar_t21_rust_bor_slots(hn, env, stbl);
+                if bslots.is_none() {
+                    vp
+                } else {
+                    xar_t21_rust_bor_call_args(args, vp, bslots, stbl, None)
+                }
+            }
         } else {
             vals0
         };

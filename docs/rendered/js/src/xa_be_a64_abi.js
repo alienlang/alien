@@ -878,7 +878,9 @@ function xaBeA64RtFixedArity1G2(rtName) {
         al_equal(rtName, "rt_b_map_get_sym_raw") ||
         al_equal(rtName, "rt_b_map_has_sym_raw"))) {
         return 2n;
-      } else if ((al_equal(rtName, "rt_b_bytes_find_byte") || al_equal(rtName, "rt_b_bytes_patch_u32"))) {
+      } else if ((al_equal(rtName, "rt_b_bytes_find_byte") ||
+        al_equal(rtName, "rt_b_bytes_patch_u32") ||
+        al_equal(rtName, "rt_ffi_f64_dot_ptr_u"))) {
         return 3n;
       } else if (al_equal(rtName, "rt_map_get_str_range")) {
         return 4n;
@@ -2516,7 +2518,14 @@ function xaBeA64LoadConstReg(op, reg, boxIntP, dataMap, st) {
         return xaBeA64Emit([sym("adr-ldr-x"), reg, lbl], st1);
       } else if (al_equal(kind, "f64")) {
         const s = (f64p(payload) ? f64ToStr(payload) : al_str(payload));
-        return xaBeA64LoadConstReg([sym("imm-f"), s], reg, boxIntP, dataMap, st);
+        if ((al_truthy(boxIntP) && f64p(payload) && (xaBeA64FloatSpecialBits(s) === null))) {
+          const pair = xaBeA64DataQuote(kind, a1, payload, nth(2n, st));
+          const lbl = xaObjSym("xq_", head(pair), tail(pair));
+          const st1 = [nth(0n, st), nth(1n, st), tail(pair)];
+          return xaBeA64Emit([sym("adr-ldr-x"), reg, lbl], st1);
+        } else {
+          return xaBeA64LoadConstReg([sym("imm-f"), s], reg, boxIntP, dataMap, st);
+        }
       } else if ((al_equal(kind, "u8-vec") || al_equal(kind, "i32-vec") || al_equal(kind, "i64-vec"))) {
         const lp = xaBeA64NewDataLbl("xba_dtv_", st);
         const lbl = head(lp);

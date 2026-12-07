@@ -4895,15 +4895,21 @@ static bool rt_cuda_op_tbe_bwd_adagrad(RtState *st, RtSlot *w, RtSlot *acc, cons
      * Overlapping malformed bags can insert more than rows_cap distinct rows: assign keeps the count
      * at min(claims, rows_cap) (excess rows get no slot) and the update kernel also bounds its slots
      * by rows_cap and its rows by R. */
-    size_t a_keys = 0, a_vals = 0, a_rows = 0, a_grads = 0, a_cnt = 0, total = 0, gbytes = 0;
+    size_t a_keys = 0, a_vals = 0, a_rows = 0, a_grads = 0, a_cnt = 0, total = 0, rcd = 0, gbytes = 0;
+    size_t kbytes = 0, rbytes = 0, kalign = 0, ralign = 0, galign = 0;
     size_t rc = (size_t)(rows_cap > 0 ? rows_cap : 1);
-    if (__builtin_mul_overflow(rc * (size_t)D, (size_t)4, &gbytes))
+    if (__builtin_mul_overflow(rc, (size_t)D, &rcd) || __builtin_mul_overflow(rcd, (size_t)4, &gbytes) ||
+        __builtin_mul_overflow((size_t)cap, (size_t)8, &kbytes) ||
+        __builtin_mul_overflow(rc, (size_t)8, &rbytes) ||
+        kbytes > SIZE_MAX - 255u || rbytes > SIZE_MAX - 255u || gbytes > SIZE_MAX - 255u)
         return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_RANGE", "TBE scratch size overflow");
-    a_vals = a_keys + (((size_t)cap * 8u + 255u) & ~(size_t)255u);
-    a_rows = a_vals + (((size_t)cap * 8u + 255u) & ~(size_t)255u);
-    a_grads = a_rows + ((rc * 8u + 255u) & ~(size_t)255u);
-    a_cnt = a_grads + ((gbytes + 255u) & ~(size_t)255u);
-    total = a_cnt + 256u;
+    kalign = (kbytes + 255u) & ~(size_t)255u;
+    ralign = (rbytes + 255u) & ~(size_t)255u;
+    galign = (gbytes + 255u) & ~(size_t)255u;
+    if (__builtin_add_overflow(a_keys, kalign, &a_vals) || __builtin_add_overflow(a_vals, kalign, &a_rows) ||
+        __builtin_add_overflow(a_rows, ralign, &a_grads) || __builtin_add_overflow(a_grads, galign, &a_cnt) ||
+        __builtin_add_overflow(a_cnt, (size_t)256u, &total) || total > (size_t)INT64_MAX)
+        return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_RANGE", "TBE scratch size overflow");
     if (!rt_cuda_ensure_plan_recsys_mod(st, errcode, errbuf, errsz)) return false;
     int cnt_slot = -1, tmp_slot = -1;
     uint64_t tmp_h = 0;

@@ -15,6 +15,8 @@
 ;;;    preemption give tokens and logits bit-identical to each request alone (zero interference), base requests equal
 ;;;    the LoRA-free engine; the radix cache shares prefixes only within one adapter (base vs adapter KV never
 ;;;    collide); 0 leaked blocks, handles and graphs.
+;;; D. prefill-first scheduling gives the decode-first tokens and logits bit for bit; a dense-prefill engine (bf16 weight
+;;;    cache) is bit-identical to the W4 path below dense-min and within bf16 weight rounding above it.
 ;;; Prints M11_SERVE_V2_PASSED on success.
 
 (import exp.str :as s)
@@ -478,6 +480,63 @@
                  (str (nth 1 leak)) "/" (str (nth 3 leak)) " blocks free")
             (and (fx> (sv/sched-get s1 'preemptions) 0) (all-true par) (fx= (length (sv/sched-get s1 'done)) 3) (car leak)))))
 
+;; ---------------------------------------------------------------------------
+;; D. Dense prefill weight cache and prefill-first scheduling
+;; ---------------------------------------------------------------------------
+
+;; (max |a - b| . max |a|) over the f32 values [i, n) of two raw logits rows.
+(def lg-diff (a b i n md ma)
+  (if (fx>= i n) (cons md ma)
+    (let* ((x (bits->f64 (u32-at a (fx* 4 i)))) (y (bits->f64 (u32-at b (fx* 4 i)))))
+      (lg-diff a b (fx+ i 1) n (if (f64> (fabs (f64- x y)) md) (fabs (f64- x y)) md) (if (f64> (fabs x) ma) (fabs x) ma)))))
+
+;; Runs requests on engine e under scheduler opts: the finished scheduler (leak-checked).
+(def run-opts (sess e opts rqs) (!io !fs-ro !net !try !dyn)
+  (let ((s (run-sched sess (submit-all (sv/sched-new e opts) rqs) -1 -1 100000)))
+    (if (not (car (sv/sched-leak-check s))) (error "FAILED: dense / prefill-first run leaked blocks") nil)
+    s))
+
+;; Section D: prefill-first scheduling cannot change a bit (batch invariance); a dense-prefill engine runs the W4 path
+;; bit for bit below dense-min and stays within bf16 weight-rounding distance on the cuBLASLt path above it.
+(def dense-pf! (sess md) (!io !fs-ro !net !try !dyn)
+  (let* ((eo (map 'max-seqs 8 'max-ctx 256 'tmax 128 'nblocks 160 'cb 4 'stochastic t))
+         (ep (must "plain engine" (sv/sv-engine-new! sess md eo)))
+         (ed (must "dense engine" (sv/sv-engine-new! sess md (put (put eo 'dense t) 'dense-min 96))))
+         (v (sv/sv-config-get (sv/sv-engine-get ep 'cfg) 'vocab))
+         (lens (list 100 120 64 140 90 30)) (arr (list 0 0 2 3 5 6)) (mx (list 6 5 8 4 6 7))
+         (temps (list 0.0 0.0 0.8 0.0 0.7 0.0))
+         (rqs (lmap (lambda (i) (req i (prompt (nth i lens) (fx+ 700 i) v) (nth i mx) (nth i arr) (nth i temps) 0.9 (fx+ 70 i) -1))
+                    (range 0 6)))
+         (big (map 'budget 128 'chunk 64 'prefix-cache t 'trace t))
+         (sdf (run-opts sess ep big rqs))
+         (spf (run-opts sess ep (put big 'prefill-first 8) rqs))
+         (pf-same (all-true (lmap (lambda (rq) (equal (result-of sdf (nth 0 rq)) (result-of spf (nth 0 rq)))) rqs)))
+         (small (map 'budget 64 'chunk 32 'prefix-cache t 'trace t))
+         (sps (run-opts sess ep small rqs))
+         (sds (run-opts sess ed small rqs))
+         (lo-same (all-true (lmap (lambda (rq) (equal (result-of sps (nth 0 rq)) (result-of sds (nth 0 rq)))) rqs)))
+         (one (map 'budget 128 'chunk 128 'prefix-cache nil 'trace t))
+         (g0 (filter-greedy rqs))
+         (sp1 (run-opts sess ep one g0))
+         (sd1 (run-opts sess ed one g0))
+         (dd (lmap (lambda (rq) (lg-diff (car (cdr (result-of sp1 (nth 0 rq)))) (car (cdr (result-of sd1 (nth 0 rq)))) 0 v 0.0 0.0)) g0))
+         (rel (max-rel dd 0.0)))
+    (sv/sv-engine-free! sess ep)
+    (sv/sv-engine-free! sess ed)
+    (check! (cat "prefill-first: 6 requests (arrivals over 7 steps, chunk 64, greedy + sampled) give the decode-first tokens and "
+                 "logits bit for bit") pf-same)
+    (check! "dense prefill: steps below dense-min (budget 64) run the W4 path: tokens + logits bit-identical to the plain engine"
+            lo-same)
+    (check! (cat "dense prefill: cuBLASLt steps (>= 96 tokens) first-token logits within " (str rel) " (max |diff| / max |logit|) of "
+                 "the W4 path on " (str (length g0)) " greedy prompts (bf16 weight rounding, < 0.05)")
+            (and (f64< rel 0.05) (fx> (length g0) 0)))))
+;; Greedy requests of rqs (temperature 0).
+(def filter-greedy (rqs)
+  (cond ((null rqs) nil) ((f64= (nth 4 (car rqs)) 0.0) (cons (car rqs) (filter-greedy (cdr rqs)))) (t (filter-greedy (cdr rqs)))))
+;; Max of md / ma over (md . ma) pairs.
+(def max-rel (ps acc)
+  (if (null ps) acc (max-rel (cdr ps) (let ((r (f64/ (car (car ps)) (cdr (car ps))))) (if (f64> r acc) r acc)))))
+
 ;; Loads synthetic adapters 0..2 (ranks 8/16/32) and overwrites their layer 0 with host-known A/B: list of records.
 (def load-adapters! (sess pool) (!io !fs-ro !net !try !dyn)
   (let* ((p0 (must "syn 0" (lr/lr-load-synthetic! sess pool 0 8 2.0 1001 0.05)))
@@ -529,6 +588,7 @@
           (lora-radix! sess e)
           (sv/sv-engine-free! sess e)
           (sv/sv-engine-free! sess e0)
+          (dense-pf! sess md)
           (let ((es (must "small engine" (sv/sv-engine-new! sess md (map 'max-seqs 4 'max-ctx 256 'tmax 32 'nblocks 14 'cb 2
                                                                          'stochastic t 'lora pool)))))
             (lora-preempt! sess es)

@@ -1416,6 +1416,7 @@ function xaUqEvalSetq(args, env, dead, uid, kstk, state) {
     if (symbolp(v)) {
       const vn = al_str(v);
       const hit = xaAvlGet(vn, xaUqEnvVars(env));
+      const _pchk = xaBorpChkSetq(vn, hit, kstk);
       if (((xaUqEnvAdepth(env) > 0n) && ((hit === null) || (nth(2n, tail(hit)) < xaUqEnvAdepth(env))))) {
         throw new Error("with-arena forbids mutating outer/global state");
       } else if (((!(hit === null)) && al_truthy(xaBorSlotP(nth(0n, tail(hit)))))) {
@@ -1512,6 +1513,8 @@ function xaUqEvalCall(hn, args, borrowP, env, dead, uid, kstk, state) {
     } else {
       return xaUqEvalFnArgs(args, 0n, null, hn, env, dead, uid, cons([sym("ret-shared")], kstk), state);
     }
+  } else if ((al_equal(hn, "__xa_par_run") && al_truthy(xaBorpShapeP(args)))) {
+    return xaBorpEval(args, env, dead, uid, kstk, state);
   } else if ((al_equal(hn, "__xa_par_run") || al_equal(hn, "__xa_future"))) {
     return xaUqEvalFnArgs(args, 0n, null, hn, env, dead, uid, cons([sym("ret-shared")], kstk), state);
   } else {
@@ -1814,6 +1817,8 @@ function xaUqCont(val, dead, uid, kstk, state) {
       const wenv = nth(2n, fr);
       const c = xaUqConsumeAny(val, wenv, dead, nth(3n, state));
       return xaUqEvalSeq(nth(1n, fr), wenv, tail(c), uid, cons([sym("drop-shared"), wenv], rem), state);
+    } else if (al_eq(kind, sym("par-branch"))) {
+      return xaBorpCont(fr, val, dead, uid, rem, state);
     } else if (al_eq(kind, sym("drop-shared"))) {
       const c = xaUqConsumeAny(val, nth(1n, fr), dead, nth(3n, state));
       return xaUqCont(xaBorDrop(val, xaNthSafe(2n, fr)), tail(c), uid, rem, state);

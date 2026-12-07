@@ -959,10 +959,11 @@
          (totbytes (+ dataoff datasz)))
     (list totbytes dataoff initaddr expaddr gsaddr geaddr chunks)))
 
-;; `(qid . cm)` for the quote of data label `lbl`: one shared quote per `vec` label, normalized and registered on its first
-;; reference so the out-of-line and every inlined `h.const` load the same object; `pair`/`map` data get one per reference.
+;; `(qid . cm)` for the quote of data label `lbl`: one shared quote per `vec` or finite `f64` label so out-of-line
+;; and every inlined `h.const` load the same `eq`-identical object; `pair`/`map` data get one per reference.
 (def xa-be-a64-data-quote (kind lbl payload cm)
-  (if (equal kind "vec")
+  (if (or (equal kind "vec")
+          (and (equal kind "f64") (f64p payload) (null (xa-be-a64-float-special-bits (f64->str payload)))))
     (let ((hit (xa-cmod-quote-lbl-get lbl payload cm)))
       (if (null hit) (xa-cmod-add-quote-lbl lbl payload (xa-be-a64-norm-qval payload) cm) (cons hit cm)))
     (xa-cmod-add-quote (xa-be-a64-norm-qval payload) cm)))
