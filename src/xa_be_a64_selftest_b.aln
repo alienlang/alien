@@ -30,6 +30,19 @@
     (append (list (list 'lbl "cmp0_fn") (list 'and-bm 9 10 0 0) (list 'cmp-i 9 0))
             tail)))
 
+;; Regression: the forward pass drops label 34's repeated `cmp x9, x23` (its only edge already set those flags), so
+;; the backward pass must keep `lsl + cmp + b.le 34` unfused: a swapped `cmp-r-lsl` would invert what 34's reader sees.
+(def xa-be-a64-shcmp-reuse-selftest ()
+  (let ((out (xa-be-a64-peephole
+               (list (list 'lbl "shcmp_reuse") (list 'ldur-x 4 19 3) (list 'ubfm 9 4 61 60) (list 'cmp-r 9 23)
+                     (list 'bcond "le" 34) (list 'movn 0 63 0) (list 'b 44) (list 'lbl 34) (list 'cmp-r 9 23)
+                     (list 'bcond "lt" 35) (list 'movn 0 31 0) (list 'b 44) (list 'lbl 35) (list 'movz 0 8 0)
+                     (list 'lbl 44) (list 'ret)))))
+    (if (and (not (xa-be-a64-ir-has-op-p out 'cmp-r-lsl)) (xa-be-a64-ir-has-exact-op-p out (list 'cmp-r 9 23))
+             (xa-be-a64-ir-has-exact-op-p out (list 'bcond "le" 34)))
+      t
+      (error (cat "a64 shifted-compare flag-reuse selftest failed: " (format-sexp out))))))
+
 ;; Regression: `and-bm d; cmp-i d 0` -> `tst-bm` clears C (cmp #0 leaves C=1), so it must not fire before a
 ;; carry-dependent reader (b.hi/b.ls/b.hs/b.lo, cset/csel) or a branch whose local target reads the flags.
 (def xa-be-a64-cmp0-tst-selftest ()
@@ -771,7 +784,7 @@
          (_adversarial-audit-regressions-bjoin-vals (xa-be-a64-selftest-adversarial-audit-regressions-bjoin cmod0 sb-tr-ir))
          (r15-ok (car _adversarial-audit-regressions-bjoin-vals))
          (adv-ok (nth 1 _adversarial-audit-regressions-bjoin-vals)))
-    (if (and (xa-be-a64-far-unconditional-selftest) (xa-be-a64-neon-selftest) (xa-be-a64-p4-codegen-selftest) (xa-be-a64-r2-codegen-selftest) (xa-be-a64-r3-codegen-selftest) (xa-be-a64-cmp0-tst-selftest) (xa-be-a64-r12-selftest) (null (car bad-chk)) (null (car bad-big)) (null (car bad-stl)) (null (car bad-ord)) m4b-ok lim-ok gate-ok rx-ok shift-ok r3-ok r4-ok r5-ok adv-ok)
+    (if (and (xa-be-a64-far-unconditional-selftest) (xa-be-a64-neon-selftest) (xa-be-a64-p4-codegen-selftest) (xa-be-a64-r2-codegen-selftest) (xa-be-a64-r3-codegen-selftest) (xa-be-a64-cmp0-tst-selftest) (xa-be-a64-shcmp-reuse-selftest) (xa-be-a64-r12-selftest) (null (car bad-chk)) (null (car bad-big)) (null (car bad-stl)) (null (car bad-ord)) m4b-ok lim-ok gate-ok rx-ok shift-ok r3-ok r4-ok r5-ok adv-ok)
       t
       (error (cat "a64 selftest failed: "
                (format-sexp (list 'm4b m4b-ok 'lim lim-ok 'gate gate-ok 'rx rx-ok 'shift shift-ok 'r3 r3-ok 'r4 r4-ok 'r5 r5-ok 'r15 r15-ok
