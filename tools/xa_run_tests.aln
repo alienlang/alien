@@ -1805,8 +1805,7 @@
                          "bench/prob/alien_arm.aln" "bench/prob/run.aln"
                          "bench/bayes_nuts/alien_arm.aln" "bench/bayes_nuts/run.aln"
                          "bench/spice/alien_arm.aln" "bench/spice/run.aln"
-                         "bench/quant/alien_arm.aln" "bench/quant/run.aln"
-                         "bench/html5/alien_arm.aln" "bench/html5/run.aln"
+                         "bench/quant/alien_arm.aln" "bench/quant/run.aln" "bench/html5/alien_arm.aln" "bench/html5/run.aln"
                          "bench/jsonschema/run.aln" "bench/jsonschema/alien_arm.aln" "bench/jsonschema/fixtures.aln"
                          "bench/datalog/fixtures.aln" "bench/datalog/datalog_alien.aln" "bench/datalog/run.aln"
                          "bench/geom3d/alien_arm.aln" "bench/geom3d/run.aln"
@@ -1847,7 +1846,7 @@
         "tests/exp_prox_opt_test.aln" "tests/exp_prox_opt_edge_test.aln" "tests/compiler/p10_phi_clo_sroa_test.aln" "tests/compiler/p11_ipa_ret_sroa_test.aln"
         "tests/compiler/p11_autovec_v4_wasm_simd_test.aln" "tests/compiler/p11_ra_loop_opt_test.aln"
         "tests/multi_target/p10_a64_codegen_w2_test.aln" "tests/multi_target/p10_mt_apple_android_ml_test.aln"
-        "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln"
+        "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln" "tests/compiler/p12_typefacts_debug_compat_test.aln"
         "tests/tooling_harness_check.aln" "tests/t2_cli_flags.aln" "tests/act2_oom_check.aln"
                         "tests/rt3_tls_check.aln" "tests/dwarf_debuginfo_test.aln"
                         "tests/run_alien_s_selftest.aln" "tests/run_alien_s_num_selftest.aln"
@@ -2107,7 +2106,8 @@
            (xrt-aln-script repo "tests/compiler/p11_autovec_v4_wasm_simd_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p11-ra-loop-opt" ""
       (vec repo need-cd "p11rlo"
-           (xrt-aln-script repo "tests/compiler/p11_ra_loop_opt_test.aln" nil) env-s))))
+           (xrt-aln-script repo "tests/compiler/p11_ra_loop_opt_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p12-typefacts-debug-compat" "" (vec repo need-cd "p12tdc" (xrt-aln-script repo "tests/compiler/p12_typefacts_debug_compat_test.aln" nil) env-s))))
 
 ;; Build Wave 1 exp-* jobs (first half) to stay under the 150-LOC function cap.
 (def- xrt-wave1-exp-jobs-a (repo env-s wd)

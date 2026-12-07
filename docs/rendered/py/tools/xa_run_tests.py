@@ -2618,6 +2618,7 @@ def xrt_fmt_check_test_files():
         "tests/multi_target/p10_a64_codegen_w2_test.aln",
         "tests/multi_target/p10_mt_apple_android_ml_test.aln",
         "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln",
+        "tests/compiler/p12_typefacts_debug_compat_test.aln",
         "tests/tooling_harness_check.aln",
         "tests/t2_cli_flags.aln",
         "tests/act2_oom_check.aln",
@@ -3107,6 +3108,13 @@ def xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b
             need_cd,
             "p11rlo",
             xrt_aln_script(repo, "tests/compiler/p11_ra_loop_opt_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "p12-typefacts-debug-compat", "", [
+            repo,
+            need_cd,
+            "p12tdc",
+            xrt_aln_script(repo, "tests/compiler/p12_typefacts_debug_compat_test.aln", None),
             env_s
         ])
     ]

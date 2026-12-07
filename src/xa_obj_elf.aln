@@ -694,6 +694,70 @@
       (xa-obj-elf-filter-locals (cdr defs) gseen
         (if (or (has gseen nm) (xa-obj-elf-private-lbl-p nm)) acc (cons d acc))))))
 
+;; True for a `func` symbol in .text that names a code entry (not a `.L*` block or private label).
+(def xa-obj-elf-entry-func-p (d)
+  (let ((nm (xa-obj-sym-name d)))
+    (and (fx= (xa-obj-elf-sym-type (xa-obj-sym-kind d)) 2) (fx= (xa-obj-elf-sec-shndx (xa-obj-sym-sec d)) 1)
+         (stringp nm) (not (and (fx>= (len nm) 1) (fx= (char-code-at nm 0) 46))))))
+
+;; Offsets of the code-entry `func` symbols of `defs`, prepended to `acc`.
+(def xa-obj-elf-func-offs (defs acc)
+  (cond
+    ((null defs) acc)
+    ((xa-obj-elf-entry-func-p (car defs)) (xa-obj-elf-func-offs (cdr defs) (cons (xa-obj-sym-off (car defs)) acc)))
+    (t (xa-obj-elf-func-offs (cdr defs) acc))))
+
+;; Merge two ascending integer lists, dropping duplicates.
+(def xa-obj-elf-merge-ints (a b acc)
+  (cond
+    ((null a) (xa-rev-prepend acc b))
+    ((null b) (xa-rev-prepend acc a))
+    ((< (car a) (car b)) (xa-obj-elf-merge-ints (cdr a) b (cons (car a) acc)))
+    ((> (car a) (car b)) (xa-obj-elf-merge-ints a (cdr b) (cons (car b) acc)))
+    (t (xa-obj-elf-merge-ints (cdr a) (cdr b) (cons (car a) acc)))))
+
+;; One pairwise merge pass over a list of ascending runs.
+(def xa-obj-elf-merge-runs (runs acc)
+  (cond
+    ((null runs) (reverse acc))
+    ((null (cdr runs)) (reverse (cons (car runs) acc)))
+    (t (xa-obj-elf-merge-runs (cdr (cdr runs)) (cons (xa-obj-elf-merge-ints (car runs) (car (cdr runs)) nil) acc)))))
+
+;; Bottom-up merge sort of a run list down to one ascending run.
+(def xa-obj-elf-sort-runs (runs)
+  (cond
+    ((null runs) nil)
+    ((null (cdr runs)) (car runs))
+    (t (xa-obj-elf-sort-runs (xa-obj-elf-merge-runs runs nil)))))
+
+;; Ascending, duplicate-free copy of the integer list `xs` (singleton runs merged bottom-up).
+(def xa-obj-elf-sort-ints (xs)
+  (xa-obj-elf-sort-runs (xa-obj-elf-singletons xs nil)))
+
+;; The singleton runs `((x) ...)` of list `xs`.
+(def xa-obj-elf-singletons (xs acc)
+  (if (null xs) acc (xa-obj-elf-singletons (cdr xs) (cons (list (car xs)) acc))))
+
+;; Map each offset of ascending list `starts` to the next one, the last to `end`.
+(def xa-obj-elf-next-map (starts end m)
+  (cond
+    ((null starts) m)
+    ((null (cdr starts)) (put m (car starts) end))
+    (t (xa-obj-elf-next-map (cdr starts) end (put m (car starts) (car (cdr starts)))))))
+
+;; `defs` with every zero-size code-entry `func` symbol sized up to the next code entry (or the end of .text), the
+;; extent its DWARF `DW_AT_high_pc` covers; sized symbols, objects and block labels are kept as they are.
+(def xa-obj-elf-size-funcs (defs nxt acc)
+  (if (null defs)
+    (reverse acc)
+    (let* ((d (car defs))
+           (nx (if (and (equal (xa-obj-sym-size d) 0) (xa-obj-elf-entry-func-p d)) (get nxt (xa-obj-sym-off d)) nil)))
+      (xa-obj-elf-size-funcs (cdr defs) nxt
+        (cons (if (and (numberp nx) (> nx (xa-obj-sym-off d)))
+                (xa-append-fast (list (nth 0 d) (nth 1 d) (nth 2 d) (- nx (xa-obj-sym-off d)) (nth 4 d)) (cdr (cdr (cdr (cdr (cdr d))))))
+                d)
+          acc)))))
+
 ;; Emit a standard ELF64 relocatable object (ET_REL) as one flat byte string from an ObjBundle (x86-64 or AArch64).
 ;; Sections, relocations, symbols, and strings stream into bounded string blocks to avoid per-byte cons OOM on large objects.
 (def xa-obj-elf-emit (bundle)
@@ -720,7 +784,9 @@
          (local-m (xa-obj-elf-index-locals local-defs text-sz data-sz bss-sz (map)))
          (gseen (xa-obj-elf-check-globals global-defs text-sz data-sz bss-sz (map)))
          (_ (xa-obj-elf-check-exts ext-syms gseen))
-         (emit-locals (xa-obj-elf-filter-locals local-defs gseen nil))
+         (nxt (xa-obj-elf-next-map (xa-obj-elf-sort-ints (xa-obj-elf-func-offs local-defs (xa-obj-elf-func-offs global-defs nil)))
+                text-sz (map)))
+         (emit-locals (xa-obj-elf-size-funcs (xa-obj-elf-filter-locals local-defs gseen nil) nxt nil))
          ;; Build .symtab and .strtab in bounded string blocks:
          ;; [0] STN_UNDEF, [1] .text, [2] .data, [3] .bss, [4..] locals, [first-global..] globals & undefs
          (str-st0 (list (map) 1 (list (bytes-byte 0)) 1 nil))
@@ -731,7 +797,7 @@
                  (xa-obj-elf-symblk-push 0 3 0 3 0 0))) ;; [3] .bss STT_SECTION
          (loc-r (xa-obj-elf-emit-def-syms-blk emit-locals 0 sym0 str-st0))
          (first-global (fx+ 4 (xa-list-len emit-locals)))
-         (glob-r (xa-obj-elf-emit-def-syms-blk global-defs 1 (car loc-r) (cdr loc-r)))
+         (glob-r (xa-obj-elf-emit-def-syms-blk (xa-obj-elf-size-funcs global-defs nxt nil) 1 (car loc-r) (cdr loc-r)))
          (ext-start (fx+ first-global (xa-list-len global-defs)))
          (ext-r (xa-obj-elf-emit-ext-syms-blk ext-syms ext-start (map) (car glob-r) (cdr glob-r)))
          (ext-idx-m (nth 0 ext-r))

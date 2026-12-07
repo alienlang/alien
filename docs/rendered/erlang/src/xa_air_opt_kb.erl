@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 208 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 233 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_kb_two64/0, xa_air_opt_kb_two63/0, xa_air_opt_kb_pow2/1, xa_air_opt_kb_wrap/1, xa_air_opt_kb_u64/1, xa_air_opt_kb_word_p/1, xa_air_opt_kb_bits_slow/3, xa_air_opt_kb_and/2, xa_air_opt_kb_or/2, xa_air_opt_kb_not/1, xa_air_opt_kb_sub_p/2, xa_air_opt_kb_shl/2, xa_air_opt_kb_sar/2, xa_air_opt_kb_shr/2, xa_air_opt_kb_cover/1, xa_air_opt_kb_cover_loop/2, xa_air_opt_kb_tz/1, xa_air_opt_kb_tz_loop/2, xa_air_opt_kb_high_mask/1, xa_air_opt_kb_shcount/1, xa_air_opt_kb_imm32_p/1, xa_air_opt_kb_src/1, xa_air_opt_kb_s/1, xa_air_opt_kb_m/1, xa_air_opt_kb_lo/1, xa_air_opt_kb_hi/1, xa_air_opt_kb_const/1, xa_air_opt_kb_k/1, xa_air_opt_kb_mk/5, xa_air_opt_kb_bf/2, xa_air_opt_kb_lo2/2, xa_air_opt_kb_hi2/2, xa_air_opt_kb_join/2, xa_air_opt_kb_opnd/2, xa_air_opt_kb_opnd_bf/2, xa_air_opt_kb_word/3, xa_air_opt_kb_and_c/2, xa_air_opt_kb_and_vv/2, xa_air_opt_kb_shl_c/2, xa_air_opt_kb_sar_c/2, xa_air_opt_kb_shr_c/2, xa_air_opt_kb_shift_var/2, xa_air_opt_kb_rng_addsub/3, xa_air_opt_kb_rng_mul/2, xa_air_opt_kb_arith/3, xa_air_opt_kb_orxor/3, xa_air_opt_kb_binop/4, xa_air_opt_kb_width/1, xa_air_opt_kb_ext/3, xa_air_opt_kb_load/2, xa_air_opt_kb_hconst/1, xa_air_opt_kb_xfer/6, xa_air_opt_kb_cmp_lt/3, xa_air_opt_kb_cmp_ult/3, xa_air_opt_kb_cmp_eq/2, xa_air_opt_kb_cmp/3, xa_air_opt_kb_attr_int/2, xa_air_opt_kb_mark_refs/3, xa_air_opt_kb_int_op_p/1, xa_air_opt_kb_imm_p/2, xa_air_opt_kb_const_form_p/2, xa_air_opt_kb_link_src/2, xa_air_opt_kb_cand_p/4, xa_air_opt_kb_step_l/8, xa_air_opt_kb_step_h/9, xa_air_opt_kb_insts/10, xa_air_opt_kb_arg_avs/5, xa_air_opt_kb_edge/7, xa_air_opt_kb_edges_all/7, xa_air_opt_kb_edges/8, xa_air_opt_kb_any_top_p/1, xa_air_opt_kb_join_heads/2, xa_air_opt_kb_tails/2, xa_air_opt_kb_params/3, xa_air_opt_kb_back_args/5, xa_air_opt_kb_spec_insts/5, xa_air_opt_kb_spec_scan/4, xa_air_opt_kb_back/5, xa_air_opt_kb_walk/13, xa_air_opt_kb_count_insts/5, xa_air_opt_kb_count/5, xa_air_opt_kb_sweep_insts/4, xa_air_opt_kb_sweep/5, xa_air_opt_kb_link_cost/2, xa_air_opt_kb_old_cost/4, xa_air_opt_kb_plan/3, xa_air_opt_kb_emit/6, xa_air_opt_kb_rw_int/6, xa_air_opt_kb_rw_insts/7, xa_air_opt_kb_rw_blks/7, xa_air_opt_kb_link_shape_p/2, xa_air_opt_kb_def_of/3, xa_air_opt_kb_near_ins/3, xa_air_opt_kb_op_of/1, xa_air_opt_kb_chain_p/3, xa_air_opt_kb_const_len_load_p/3, xa_air_opt_kb_range_op_p/1, xa_air_opt_kb_near_def/4, xa_air_opt_kb_near_av/5, xa_air_opt_kb_near_args/6, xa_air_opt_kb_tag_test_p/3, xa_air_opt_kb_def_av/3, xa_air_opt_kb_cmp_decided_p/5, xa_air_opt_kb_cmp_op_p/2, xa_air_opt_kb_scan_insts/6, xa_air_opt_kb_scan/5, xa_air_opt_kb_apply/6, xa_air_opt_kb_fn/1, xa_air_opt_kb_st_check/2, xa_air_opt_kb_st_conc/3, xa_air_opt_kb_st_abs/3, xa_air_opt_kb_st_run/3, xa_air_opt_kb_st_member_p/3, xa_air_opt_kb_st_chains/4, xa_air_opt_kb_st_xs/4, xa_air_opt_kb_st_chain_list/0, xa_air_opt_kb_st_words/0, xa_air_opt_kb_st_src/0, xa_air_opt_kb_st_src2/0, xa_air_opt_kb_st_src3/0, xa_air_opt_kb_st_src4/0, xa_air_opt_kb_st_long_links/3, xa_air_opt_kb_st_count_op/5, xa_air_opt_kb_st_count_insts/5, xa_air_opt_kb_st_ops/3, xa_air_opt_kb_st_kb_mod/1, xa_air_opt_kb_st_kb_fns/2, xa_air_opt_kb_st_def/3, xa_air_opt_kb_st_folded_p/3, xa_air_opt_kb_st_blk_reads_p/4, xa_air_opt_kb_st_blks_read_p/4, xa_air_opt_kb_st_insts_read_p/3, xa_air_opt_kb_st_has_var_p/2, xa_air_opt_kb_st_review_checks/3, xa_air_opt_kb_selftest/0, xa_air_opt_kb_selftest_core/0, xa_air_opt_l_xor64/2, xa_air_opt_l_eval_bin64/3, xa_air_opt_l_sr_record_bit_def/8, xa_air_opt_l_match_bit_reassoc/7, xa_air_opt_l_match_ctz_bit/5, xa_air_opt_l_cse_imm64_fn/1, xa_air_opt_l_unswitch_fn/1, xa_air_opt_kb_f64_two_bits/0, xa_air_opt_kb_f64_p52/0, xa_air_opt_kb_f64_fields/1, xa_air_opt_kb_f64_of_bits/1, xa_air_opt_kb_f64_recip_pow2/1, xa_air_opt_kb_f64_result/1, xa_air_opt_kb_f64_bin/3, xa_air_opt_kb_f64_sqrt/1, xa_air_opt_kb_f64_cmp/3, xa_air_opt_kb_f64_opnd/2, xa_air_opt_kb_f64_const_of/2, xa_air_opt_kb_f64_op_p/1, xa_air_opt_kb_f64_scan_insts/5, xa_air_opt_kb_f64_scan/5, xa_air_opt_kb_f64_const_inst/3, xa_air_opt_kb_f64_rw_bin/10, xa_air_opt_kb_f64_rw/6, xa_air_opt_kb_f64_rw_insts/9, xa_air_opt_kb_f64_cc_p/4, xa_air_opt_kb_f64_rw_blks/7, xa_air_opt_kb_f64_fn/1, xa_air_opt_kb_f64_st_pats/0, xa_air_opt_kb_f64_st_nans/0, xa_air_opt_kb_f64_st_rt/1, xa_air_opt_kb_f64_st_nan_p/1, xa_air_opt_kb_f64_st_pow2/2, xa_air_opt_kb_f64_st_ident_p/3, xa_air_opt_kb_f64_st_recip_p/2, xa_air_opt_kb_f64_st_src/0, xa_air_opt_kb_f64_st_ops/3, xa_air_opt_kb_f64_st_bits/3, xa_air_opt_kb_f64_st_mul_by_p/3, xa_air_opt_kb_f64_st_mul_insts_p/5, xa_air_opt_kb_f64_selftest/0, xa_air_opt_kb_f64_st_fns/2]).
+-export([xa_air_opt_kb_two64/0, xa_air_opt_kb_two63/0, xa_air_opt_kb_pow2/1, xa_air_opt_kb_wrap/1, xa_air_opt_kb_u64/1, xa_air_opt_kb_word_p/1, xa_air_opt_kb_bits_slow/3, xa_air_opt_kb_and/2, xa_air_opt_kb_or/2, xa_air_opt_kb_not/1, xa_air_opt_kb_sub_p/2, xa_air_opt_kb_shl/2, xa_air_opt_kb_sar/2, xa_air_opt_kb_shr/2, xa_air_opt_kb_cover/1, xa_air_opt_kb_cover_loop/2, xa_air_opt_kb_tz/1, xa_air_opt_kb_tz_loop/2, xa_air_opt_kb_high_mask/1, xa_air_opt_kb_shcount/1, xa_air_opt_kb_imm32_p/1, xa_air_opt_kb_src/1, xa_air_opt_kb_s/1, xa_air_opt_kb_m/1, xa_air_opt_kb_lo/1, xa_air_opt_kb_hi/1, xa_air_opt_kb_const/1, xa_air_opt_kb_k/1, xa_air_opt_kb_mk/5, xa_air_opt_kb_bf/2, xa_air_opt_kb_lo2/2, xa_air_opt_kb_hi2/2, xa_air_opt_kb_join/2, xa_air_opt_kb_opnd/2, xa_air_opt_kb_opnd_bf/2, xa_air_opt_kb_word/3, xa_air_opt_kb_and_c/2, xa_air_opt_kb_and_vv/2, xa_air_opt_kb_shl_c/2, xa_air_opt_kb_sar_c/2, xa_air_opt_kb_shr_c/2, xa_air_opt_kb_shift_var/2, xa_air_opt_kb_rng_addsub/3, xa_air_opt_kb_rng_mul/2, xa_air_opt_kb_arith/3, xa_air_opt_kb_orxor/3, xa_air_opt_kb_binop/4, xa_air_opt_kb_width/1, xa_air_opt_kb_ext/3, xa_air_opt_kb_load/2, xa_air_opt_kb_hconst/1, xa_air_opt_kb_xfer/6, xa_air_opt_kb_cmp_lt/3, xa_air_opt_kb_cmp_ult/3, xa_air_opt_kb_cmp_eq/2, xa_air_opt_kb_cmp/3, xa_air_opt_kb_attr_int/2, xa_air_opt_kb_mark_refs/3, xa_air_opt_kb_int_op_p/1, xa_air_opt_kb_imm_p/2, xa_air_opt_kb_const_form_p/2, xa_air_opt_kb_link_src/2, xa_air_opt_kb_cand_p/4, xa_air_opt_kb_step_l/8, xa_air_opt_kb_step_h/9, xa_air_opt_kb_insts/10, xa_air_opt_kb_arg_avs/5, xa_air_opt_kb_edge/7, xa_air_opt_kb_edges_all/7, xa_air_opt_kb_edges/8, xa_air_opt_kb_any_top_p/1, xa_air_opt_kb_join_heads/2, xa_air_opt_kb_tails/2, xa_air_opt_kb_params/3, xa_air_opt_kb_back_args/5, xa_air_opt_kb_spec_insts/5, xa_air_opt_kb_spec_scan/4, xa_air_opt_kb_back/5, xa_air_opt_kb_walk/13, xa_air_opt_kb_count_insts/5, xa_air_opt_kb_count/5, xa_air_opt_kb_sweep_insts/4, xa_air_opt_kb_sweep/5, xa_air_opt_kb_link_cost/2, xa_air_opt_kb_old_cost/4, xa_air_opt_kb_plan/3, xa_air_opt_kb_emit/6, xa_air_opt_kb_rw_int/6, xa_air_opt_kb_rw_insts/7, xa_air_opt_kb_rw_blks/7, xa_air_opt_kb_link_shape_p/2, xa_air_opt_kb_def_of/3, xa_air_opt_kb_near_ins/3, xa_air_opt_kb_op_of/1, xa_air_opt_kb_chain_p/3, xa_air_opt_kb_const_len_load_p/3, xa_air_opt_kb_range_op_p/1, xa_air_opt_kb_near_def/4, xa_air_opt_kb_near_av/5, xa_air_opt_kb_near_args/6, xa_air_opt_kb_tag_test_p/3, xa_air_opt_kb_def_av/3, xa_air_opt_kb_cmp_decided_p/5, xa_air_opt_kb_cmp_op_p/2, xa_air_opt_kb_scan_insts/6, xa_air_opt_kb_scan/5, xa_air_opt_kb_apply/6, xa_air_opt_kb_fn/1, xa_air_opt_kb_st_check/2, xa_air_opt_kb_st_conc/3, xa_air_opt_kb_st_abs/3, xa_air_opt_kb_st_run/3, xa_air_opt_kb_st_member_p/3, xa_air_opt_kb_st_chains/4, xa_air_opt_kb_st_xs/4, xa_air_opt_kb_st_chain_list/0, xa_air_opt_kb_st_words/0, xa_air_opt_kb_st_src/0, xa_air_opt_kb_st_src2/0, xa_air_opt_kb_st_src3/0, xa_air_opt_kb_st_src4/0, xa_air_opt_kb_st_long_links/3, xa_air_opt_kb_st_count_op/5, xa_air_opt_kb_st_count_insts/5, xa_air_opt_kb_st_ops/3, xa_air_opt_kb_st_kb_mod/1, xa_air_opt_kb_st_kb_fns/2, xa_air_opt_kb_st_def/3, xa_air_opt_kb_st_folded_p/3, xa_air_opt_kb_st_blk_reads_p/4, xa_air_opt_kb_st_blks_read_p/4, xa_air_opt_kb_st_insts_read_p/3, xa_air_opt_kb_st_has_var_p/2, xa_air_opt_kb_st_review_checks/3, xa_air_opt_kb_selftest/0, xa_air_opt_kb_selftest_core/0, xa_air_opt_l_xor64/2, xa_air_opt_l_eval_bin64/3, xa_air_opt_l_sr_record_bit_def/8, xa_air_opt_l_match_bit_reassoc/7, xa_air_opt_l_match_ctz_bit/5, xa_air_opt_l_cse_imm64_fn/1, xa_air_opt_l_unswitch_fn/1, xa_air_opt_kb_f64_two_bits/0, xa_air_opt_kb_f64_p52/0, xa_air_opt_kb_f64_fields/1, xa_air_opt_kb_f64_of_bits/1, xa_air_opt_kb_f64_recip_pow2/1, xa_air_opt_kb_f64_result/1, xa_air_opt_kb_f64_bin/3, xa_air_opt_kb_f64_sqrt/1, xa_air_opt_kb_f64_cmp/3, xa_air_opt_kb_f64_opnd/2, xa_air_opt_kb_f64_const_of/2, xa_air_opt_kb_f64_op_p/1, xa_air_opt_kb_f64_scan_insts/5, xa_air_opt_kb_f64_scan/5, xa_air_opt_kb_f64_const_inst/3, xa_air_opt_kb_f64_rw_bin/10, xa_air_opt_kb_f64_rw/6, xa_air_opt_kb_f64_rw_insts/9, xa_air_opt_kb_f64_cc_p/4, xa_air_opt_kb_f64_rw_blks/7, xa_air_opt_kb_f64_fn/1, xa_air_opt_kb_f64_st_pats/0, xa_air_opt_kb_f64_st_nans/0, xa_air_opt_kb_f64_st_rt/1, xa_air_opt_kb_f64_st_nan_p/1, xa_air_opt_kb_f64_st_pow2/2, xa_air_opt_kb_f64_st_ident_p/3, xa_air_opt_kb_f64_st_recip_p/2, xa_air_opt_kb_f64_st_src/0, xa_air_opt_kb_f64_st_ops/3, xa_air_opt_kb_f64_st_bits/3, xa_air_opt_kb_f64_st_mul_by_p/3, xa_air_opt_kb_f64_st_mul_insts_p/5, xa_air_opt_kb_f64_selftest/0, xa_air_opt_kb_f64_st_fns/2, xa_air_opt_kb_sp_key/1, xa_air_opt_kb_sp_km/1, xa_air_opt_kb_sp_put/3, xa_air_opt_kb_sp_take/3, xa_air_opt_kb_sp_add/7, xa_air_opt_kb_sp_mem_p/2, xa_air_opt_kb_sp_refs/2, xa_air_opt_kb_sp_refs1/2, xa_air_opt_kb_sp_succs/1, xa_air_opt_kb_sp_inst_refs/2, xa_air_opt_kb_sp_add_preds/3, xa_air_opt_kb_sp_cfg_add/3, xa_air_opt_kb_sp_new_blks/3, xa_air_opt_kb_sp_cfg/1, xa_air_opt_kb_sp_push/3, xa_air_opt_kb_sp_walk/7, xa_air_opt_kb_sp_dom_p/3, xa_air_opt_kb_sp_find_loop/5, xa_air_opt_kb_sp_find/5, xa_air_opt_kb_sp_opt_struct/1, xa_air_opt_kb_sp_call/6, xa_air_opt_kb_sp_call_done/4, xa_air_opt_kb_sp_narrow/4, xa_air_opt_kb_sp_shape/2, xa_air_opt_kb_sp_guard/4]).
 
 %% Modulus 2^64 of AIR-L integer arithmetic.
 xa_air_opt_kb_two64() ->
@@ -4683,6 +4683,495 @@ xa_air_opt_kb_f64_st_fns(Fns, Acc) ->
     case (Fns =:= nil orelse Fns =:= []) of
         true -> lists:reverse(Acc);
         false -> xa_air_opt_kb_f64_st_fns(al_cdr(Fns), al_cons(xa_air_opt_kb_f64_fn(al_car(Fns)), Acc))
+    end.
+
+%% Key of the struct shape proof list of SSA value `v` in the known-struct map.
+xa_air_opt_kb_sp_key(V) ->
+    (V ++ " sp").
+
+%% Known-struct map (FBIP slot 2) of lowering state `st`, or nil.
+xa_air_opt_kb_sp_km(St) ->
+    xa_air_l_nth_or_nil(xa_air_l_st_fbip(St), 2).
+
+%% Store `val` under key `k` of the known-struct map of `st`.
+xa_air_opt_kb_sp_put(K, Val, St) ->
+    xa_air_l_st_set_fbip_at(St, 2, xa_sb_put(K, Val, xa_air_opt_kb_sp_km(St))).
+
+%% First `n` elements of list `xs` (prepended to `acc` in reverse, then restored).
+% -spec xa_air_opt_kb_sp_take(any(), integer(), any()) -> any().
+xa_air_opt_kb_sp_take(Xs, N, Acc) ->
+    case ((not (is_list(Xs) andalso Xs =/= [])) orelse (N =< 0)) of
+        true -> lists:reverse(Acc);
+        false -> xa_air_opt_kb_sp_take(al_cdr(Xs), al_wrap((N - 1)), al_cons(al_car(Xs), Acc))
+    end.
+
+%% Record proof `(kind nf tag c f)` for SSA value `v`, keeping its 8 newest proofs.
+xa_air_opt_kb_sp_add(V, Kind, Nf, Tag, C, F, St) ->
+    case ((not is_list(V)) orelse (not is_number(Nf)) orelse (not is_list(Tag))) of
+        true -> St;
+        false ->
+            Old = xa_sb_get_val(xa_air_opt_kb_sp_key(V), xa_air_opt_kb_sp_km(St)),
+            xa_air_opt_kb_sp_put(
+                xa_air_opt_kb_sp_key(V),
+                al_cons([Kind, Nf, Tag, C, F], xa_air_opt_kb_sp_take(Old, 7, nil)),
+                St
+            )
+    end.
+
+%% True when the string `s` is a member of list `xs`.
+xa_air_opt_kb_sp_mem_p(S, Xs) ->
+    case (not (is_list(Xs) andalso Xs =/= [])) of
+        true -> nil;
+        false -> case (al_car(Xs) =:= S) of
+            true -> true;
+            false -> xa_air_opt_kb_sp_mem_p(S, al_cdr(Xs))
+        end
+    end.
+
+%% Block names the `blk-ref` operands of `args` name, directly or one level down (`sw-arm`), prepended to `acc`.
+xa_air_opt_kb_sp_refs(Args, Acc) ->
+    case (not (is_list(Args) andalso Args =/= [])) of
+        true -> Acc;
+        false ->
+            A = al_car(Args),
+            xa_air_opt_kb_sp_refs(
+                al_cdr(Args),
+                case (not (is_list(A) andalso A =/= [])) of
+                    true -> Acc;
+                    false -> case (al_car(A) =:= 'blk-ref') of
+                        true -> case is_list(al_nth(1, A)) of
+                            true -> al_cons(al_nth(1, A), Acc);
+                            false -> Acc
+                        end;
+                        false -> xa_air_opt_kb_sp_refs1(A, Acc)
+                    end
+                end
+            )
+    end.
+
+%% Block names of the `blk-ref` elements of the operand list `xs`, prepended to `acc`.
+xa_air_opt_kb_sp_refs1(Xs, Acc) ->
+    case (not (is_list(Xs) andalso Xs =/= [])) of
+        true -> Acc;
+        false -> case (al_pairp(al_car(Xs)) andalso
+            (al_car(al_car(Xs)) =:= 'blk-ref') andalso
+            is_list(al_nth(1, al_car(Xs)))) of
+            true -> xa_air_opt_kb_sp_refs1(al_cdr(Xs), al_cons(al_nth(1, al_car(Xs)), Acc));
+            false -> xa_air_opt_kb_sp_refs1(al_cdr(Xs), Acc)
+        end
+    end.
+
+%% Successor names of a finished block `(name params insts term attrs)`: its terminator's and instructions' block refs.
+xa_air_opt_kb_sp_succs(Fblk) ->
+    Term = al_nth(3, Fblk),
+    xa_air_opt_kb_sp_inst_refs(
+        al_nth(2, Fblk),
+        case (is_list(Term) andalso Term =/= []) of
+            true -> xa_air_opt_kb_sp_refs(xa_air_term_args(Term), nil);
+            false -> nil
+        end
+    ).
+
+%% Block refs of every instruction operand list in `insts`, prepended to `acc`.
+xa_air_opt_kb_sp_inst_refs(Insts, Acc) ->
+    case (not (is_list(Insts) andalso Insts =/= [])) of
+        true -> Acc;
+        false ->
+            xa_air_opt_kb_sp_inst_refs(
+                al_cdr(Insts),
+                xa_air_opt_kb_sp_refs(xa_air_inst_args(al_car(Insts)), Acc)
+            )
+    end.
+
+%% Add block `name` as a predecessor of every name in `ss` in map `pm`.
+xa_air_opt_kb_sp_add_preds(Ss, Name, Pm) ->
+    case (not (is_list(Ss) andalso Ss =/= [])) of
+        true -> Pm;
+        false ->
+            xa_air_opt_kb_sp_add_preds(
+                al_cdr(Ss),
+                Name,
+                al_put(Pm, al_car(Ss), al_cons(Name, maps:get(al_car(Ss), Pm, nil)))
+            )
+    end.
+
+%% Fold finished blocks `fbs` into `(pm . hm)`: predecessor map and handler-block set.
+xa_air_opt_kb_sp_cfg_add(Fbs, Pm, Hm) ->
+    case (not (is_list(Fbs) andalso Fbs =/= [])) of
+        true -> al_cons(Pm, Hm);
+        false ->
+            Fb = al_car(Fbs),
+            xa_air_opt_kb_sp_cfg_add(
+                al_cdr(Fbs),
+                xa_air_opt_kb_sp_add_preds(xa_air_opt_kb_sp_succs(Fb), al_car(Fb), Pm),
+                case al_truthy(xa_air_opt_kb_sp_mem_p("handler", al_nth(4, Fb))) of
+                    true -> al_put(Hm, al_car(Fb), true);
+                    false -> Hm
+                end
+            )
+    end.
+
+%% Blocks of the finished-block list `fbs` in front of the cell `head`, and whether `head` was reached: `(hit . new)`.
+xa_air_opt_kb_sp_new_blks(Fbs, Head, Acc) ->
+    case (Fbs =:= Head) of
+        true -> al_cons(true, Acc);
+        false -> case (not (is_list(Fbs) andalso Fbs =/= [])) of
+            true -> al_cons(nil, Acc);
+            false -> xa_air_opt_kb_sp_new_blks(al_cdr(Fbs), Head, al_cons(al_car(Fbs), Acc))
+        end
+    end.
+
+%% CFG summary `(head pm hm)` of the finished blocks of `st`, extended from the cached one: `(cfg . st)`.
+xa_air_opt_kb_sp_cfg(St) ->
+    Fbs = xa_air_l_st_fblks(St),
+    C = xa_sb_get_val(" sp-cfg", xa_air_opt_kb_sp_km(St)),
+    case ((is_list(C) andalso C =/= []) andalso (al_car(C) =:= Fbs)) of
+        true -> al_cons(C, St);
+        false ->
+            Nw = xa_air_opt_kb_sp_new_blks(
+                Fbs,
+                case (is_list(C) andalso C =/= []) of
+                    true -> al_car(C);
+                    false -> nil
+                end,
+                nil
+            ),
+            Keep = case (is_list(C) andalso C =/= []) of true -> al_car(Nw); false -> nil end,
+            R = xa_air_opt_kb_sp_cfg_add(
+                al_cdr(Nw),
+                case al_truthy(Keep) of
+                    true -> al_nth(1, C);
+                    false -> #{}
+                end,
+                case al_truthy(Keep) of
+                    true -> al_nth(2, C);
+                    false -> #{}
+                end
+            ),
+            Nc = [Fbs, al_car(R), al_cdr(R)],
+            al_cons(Nc, xa_air_opt_kb_sp_put(" sp-cfg", Nc, St))
+    end.
+
+%% Push the names `ps` onto worklist `wl`, skipping `skip`.
+xa_air_opt_kb_sp_push(Ps, Skip, Wl) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> Wl;
+        false -> case (al_car(Ps) =:= Skip) of
+            true -> xa_air_opt_kb_sp_push(al_cdr(Ps), Skip, Wl);
+            false -> xa_air_opt_kb_sp_push(al_cdr(Ps), Skip, al_cons(al_car(Ps), Wl))
+        end
+    end.
+
+%% Backward walk from worklist `wl`: true when every path from `entry` into it crosses the edge `c -> f` (any edge
+%% into `f` when `c` is nil); fails on `entry`, a handler, a block without predecessors or exhausted fuel.
+% -spec xa_air_opt_kb_sp_walk(any(), any(), any(), any(), any(), any(), integer()) -> any().
+xa_air_opt_kb_sp_walk(Wl, Vis, C, F, Pm, Hm, Fuel) ->
+    case (not (is_list(Wl) andalso Wl =/= [])) of
+        true -> true;
+        false -> case (Fuel =< 0) of
+            true -> nil;
+            false -> X = al_car(Wl),
+            case maps:is_key(X, Vis) of
+                true -> xa_air_opt_kb_sp_walk(al_cdr(Wl), Vis, C, F, Pm, Hm, Fuel);
+                false -> case maps:is_key(X, Hm) of
+                    true -> nil;
+                    false -> case (X =:= F) of
+                        true -> xa_air_opt_kb_sp_walk(
+                            case (C =:= nil orelse C =:= []) of
+                                true -> al_cdr(Wl);
+                                false -> xa_air_opt_kb_sp_push(maps:get(X, Pm, nil), C, al_cdr(Wl))
+                            end,
+                            al_put(Vis, X, true),
+                            C,
+                            F,
+                            Pm,
+                            Hm,
+                            al_wrap((Fuel - 1))
+                        );
+                        false -> case (X =:= "entry") of
+                            true -> nil;
+                            false -> case (not al_pairp(maps:get(X, Pm, nil))) of
+                                true -> nil;
+                                false -> xa_air_opt_kb_sp_walk(
+                                    xa_air_opt_kb_sp_push(maps:get(X, Pm, nil), nil, al_cdr(Wl)),
+                                    al_put(Vis, X, true),
+                                    C,
+                                    F,
+                                    Pm,
+                                    Hm,
+                                    al_wrap((Fuel - 1))
+                                )
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Whether proof scope `c`/`f` covers the open block of `st`: `(bool . st)`.
+xa_air_opt_kb_sp_dom_p(C, F, St) ->
+    B = xa_air_l_st_bname(St),
+    case (C =:= all) of
+        true -> al_cons(true, St);
+        false -> case ((not is_list(B)) orelse
+            (not is_list(F)) orelse
+            al_truthy(xa_air_opt_kb_sp_mem_p("handler", xa_air_l_st_battrs(St)))) of
+            true -> al_cons(nil, St);
+            false -> case ((C =:= nil orelse C =:= []) andalso (B =:= F)) of
+                true -> al_cons(true, St);
+                false -> Cr = xa_air_opt_kb_sp_cfg(St),
+                al_cons(xa_air_opt_kb_sp_walk([B], #{}, C, F, al_nth(1, al_car(Cr)), al_nth(2, al_car(Cr)), 256), al_cdr(Cr))
+            end
+        end
+    end.
+
+%% First proof in `ps` of kind `kind` (and shape `nf`/`tag` unless `nf` is nil) covering the open block: `(p . st)`.
+xa_air_opt_kb_sp_find_loop(Ps, Kind, Nf, Tag, St) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> al_cons(nil, St);
+        false ->
+            P = al_car(Ps),
+            case ((al_car(P) =:= Kind) andalso
+                ((Nf =:= nil orelse Nf =:= []) orelse ((al_nth(1, P) =:= Nf) andalso (al_nth(2, P) =:= Tag)))) of
+                true ->
+                    Dr = xa_air_opt_kb_sp_dom_p(al_nth(3, P), al_nth(4, P), St),
+                    case al_truthy(al_car(Dr)) of
+                        true -> al_cons(P, al_cdr(Dr));
+                        false -> xa_air_opt_kb_sp_find_loop(al_cdr(Ps), Kind, Nf, Tag, al_cdr(Dr))
+                    end;
+                false -> xa_air_opt_kb_sp_find_loop(al_cdr(Ps), Kind, Nf, Tag, St)
+            end
+    end.
+
+%% First proof of SSA value `v` of kind `kind` covering the open block, as `(proof-or-nil . st)`.
+xa_air_opt_kb_sp_find(V, Kind, Nf, Tag, St) ->
+    case is_list(V) of
+        true ->
+            xa_air_opt_kb_sp_find_loop(
+                xa_sb_get_val(xa_air_opt_kb_sp_key(V), xa_air_opt_kb_sp_km(St)),
+                Kind,
+                Nf,
+                Tag,
+                St
+            );
+        false -> al_cons(nil, St)
+    end.
+
+%% `(nf . tag)` of a nullable exact boxed struct guard descriptor `(opt (struct nf tag))`, else nil.
+xa_air_opt_kb_sp_opt_struct(Gk) ->
+    case ((is_list(Gk) andalso Gk =/= []) andalso (al_car(Gk) =:= opt)) of
+        true ->
+            D = xa_air_l_gk_opt_inner(Gk),
+            case ((is_list(D) andalso D =/= []) andalso
+                (al_car(D) =:= struct) andalso
+                is_number(al_nth(1, D)) andalso
+                is_list(al_nth(2, D))) of
+                true -> al_cons(al_nth(1, D), al_nth(2, D));
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% `xa-air-l-finish-args` for a planned call: a covering `st` proof proves an -O2 accessor's argument (a temporary
+%% `xa-air-l-sacc-key` entry), and an `sp-call` frame records the proofs the returning call yields.
+xa_air_opt_kb_sp_call(Ctag, Cdata, Vnames, Env, Kstk, St) ->
+    Cf = (Ctag =:= 'call-fn'),
+    Sacc = case al_truthy(Cf) of
+        true -> xa_air_l_nth_or_nil(Cdata, 8);
+        false -> nil
+    end,
+    Obj = case ((is_list(Sacc) andalso Sacc =/= []) andalso
+        (is_list(Vnames) andalso Vnames =/= []) andalso
+        al_null(al_cdr(Vnames)) andalso
+        is_list(al_car(Vnames))) of
+        true -> al_car(Vnames);
+        false -> nil
+    end,
+    Rgs = case al_truthy(Cf) of
+        true -> xa_air_l_nth_or_nil(Cdata, 5);
+        false -> nil
+    end,
+    Og = case ((is_list(Rgs) andalso Rgs =/= []) andalso al_null(al_cdr(Rgs))) of
+        true -> xa_air_opt_kb_sp_opt_struct(al_car(Rgs));
+        false -> nil
+    end,
+    case ((Obj =:= nil orelse Obj =:= []) andalso (Og =:= nil orelse Og =:= [])) of
+        true -> xa_air_l_finish_args(Ctag, Cdata, Vnames, Env, Kstk, St);
+        false ->
+            Nf = case (Obj =:= nil orelse Obj =:= []) of
+                true -> nil;
+                false -> al_nth(1, Sacc)
+            end,
+            Tag = case (Obj =:= nil orelse Obj =:= []) of
+                true -> nil;
+                false -> al_nth(2, Sacc)
+            end,
+            Pr = case ((Obj =:= nil orelse Obj =:= []) orelse al_truthy(xa_air_l_sacc_proven_p(Obj, Nf, Tag, St))) of
+                true -> al_cons(nil, St);
+                false -> xa_air_opt_kb_sp_find(Obj, st, Nf, Tag, St)
+            end,
+            Tmp = (not al_null(al_car(Pr))),
+            K = case (Obj =:= nil orelse Obj =:= []) of
+                true -> nil;
+                false -> xa_air_l_sacc_key(Obj)
+            end,
+            Prev = case al_truthy(Tmp) of
+                true -> xa_sb_get_val(K, xa_air_opt_kb_sp_km(St));
+                false -> nil
+            end,
+            St1 = case al_truthy(Tmp) of
+                true -> xa_air_opt_kb_sp_put(K, al_cons(Nf, Tag), al_cdr(Pr));
+                false -> al_cdr(Pr)
+            end,
+            xa_air_l_finish_args(
+                Ctag,
+                Cdata,
+                Vnames,
+                Env,
+                al_cons(['sp-call', Obj, Nf, Tag, Tmp, Og, Prev], Kstk),
+                St1
+            )
+    end.
+
+%% Resume after a call planned by xa-air-opt-kb-sp-call: drop its temporary accessor proof, then record that the
+%% accessor's argument is its struct where the call returned and that a `(? S)` guarded result is nil or an `S`.
+xa_air_opt_kb_sp_call_done(Vres, Fr, Rem, St) ->
+    Obj = al_nth(1, Fr),
+    Og = al_nth(5, Fr),
+    St1 = case al_truthy(al_nth(4, Fr)) of
+        true -> xa_air_opt_kb_sp_put(xa_air_l_sacc_key(Obj), al_nth(6, Fr), St);
+        false -> St
+    end,
+    B = xa_air_l_st_bname(St1),
+    Ok = ((al_car(Vres) =:= ok) andalso is_list(B)),
+    St2 = case (al_truthy(Ok) andalso is_list(Obj)) of
+        true -> xa_air_opt_kb_sp_add(Obj, st, al_nth(2, Fr), al_nth(3, Fr), nil, B, St1);
+        false -> St1
+    end,
+    St3 = case (al_truthy(Ok) andalso (is_list(Og) andalso Og =/= [])) of
+        true -> xa_air_opt_kb_sp_add(al_nth(1, Vres), ost, al_car(Og), al_cdr(Og), all, nil, St2);
+        false -> St2
+    end,
+    xa_air_l_cont(Vres, Rem, St3).
+
+%% Before the branch on `(h.null? v)` closes the open block: a covering `ost` proof of `v` becomes an `st` proof on
+%% the edge to the non-nil target `nn-b` (none when both targets coincide).
+xa_air_opt_kb_sp_narrow(V, NnB, NilB, St) ->
+    case ((not is_list(V)) orelse
+        (NnB =:= NilB) orelse
+        (not is_list(xa_air_l_st_bname(St))) orelse
+        al_null(xa_sb_get_val(xa_air_opt_kb_sp_key(V), xa_air_opt_kb_sp_km(St)))) of
+        true -> St;
+        false ->
+            Pr = xa_air_opt_kb_sp_find(V, ost, nil, nil, St),
+            case al_null(al_car(Pr)) of
+                true -> al_cdr(Pr);
+                false ->
+                    xa_air_opt_kb_sp_add(
+                        V,
+                        st,
+                        al_nth(1, al_car(Pr)),
+                        al_nth(2, al_car(Pr)),
+                        xa_air_l_st_bname(St),
+                        NnB,
+                        al_cdr(Pr)
+                    )
+            end
+    end.
+
+%% `(nf . tag)` when `e` is the synthesized boxed struct shape test `(and (__xa_plain_vec_p p) (__xa_b_fx=
+%% (__xa_b_vec-len p) K) (__xa_b_eq (__xa_b_vec-ref p 0) (quote TAG)))` of symbol `p` (nf = K - 1), else nil.
+xa_air_opt_kb_sp_shape(E, P) ->
+    case (al_truthy(xa_air_proper_list_p(E)) andalso
+        (xa_list_len(E) =:= 4) andalso
+        (al_car(E) =:= 'and')) of
+        true ->
+            A = al_nth(1, E),
+            B = al_nth(2, E),
+            C = al_nth(3, E),
+            case ((A =:= ['__xa_plain_vec_p', P]) andalso
+                al_truthy(xa_air_proper_list_p(B)) andalso
+                (xa_list_len(B) =:= 3) andalso
+                (al_car(B) =:= '__xa_b_fx=') andalso
+                (al_nth(1, B) =:= ['__xa_b_vec-len', P]) andalso
+                is_number(al_nth(2, B)) andalso
+                (not is_float(al_nth(2, B))) andalso
+                (al_nth(2, B) >= 1) andalso
+                al_truthy(xa_air_proper_list_p(C)) andalso
+                (xa_list_len(C) =:= 3) andalso
+                (al_car(C) =:= '__xa_b_eq') andalso
+                (al_nth(1, C) =:= ['__xa_b_vec-ref', P, 0]) andalso
+                al_truthy(xa_air_proper_list_p(al_nth(2, C))) andalso
+                (xa_list_len(al_nth(2, C)) =:= 2) andalso
+                (al_car(al_nth(2, C)) =:= quote) andalso
+                is_atom(al_nth(1, al_nth(2, C))) andalso
+                (not al_null(al_nth(1, al_nth(2, C))))) of
+                true -> al_cons(al_wrap((al_nth(2, B) - 1)), al_str(al_nth(1, al_nth(2, C))));
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Record the shape proof an `if` test `tst` gives its then block `thn-b`: `(or (__xa_b_null p) SHAPE)` proves the
+%% value of symbol `p` nil or the struct (`ost`), `SHAPE` alone proves the struct (`st`).
+xa_air_opt_kb_sp_guard(Tst, Env, ThnB, St) ->
+    Orp = case al_truthy(xa_air_proper_list_p(Tst)) of
+        true ->
+            case (xa_list_len(Tst) =:= 3) of
+                true ->
+                    case (al_car(Tst) =:= 'or') of
+                        true ->
+                            case al_truthy(xa_air_proper_list_p(al_nth(1, Tst))) of
+                                true ->
+                                    ((xa_list_len(al_nth(1, Tst)) =:= 2) andalso (al_car(al_nth(1, Tst)) =:= '__xa_b_null'));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
+    P = case al_truthy(Orp) of
+        true -> al_nth(1, al_nth(1, Tst));
+        false -> case (al_truthy(xa_air_proper_list_p(Tst)) andalso
+            (xa_list_len(Tst) =:= 4) andalso
+            al_pairp(al_nth(1, Tst))) of
+            true -> al_nth(1, al_nth(1, Tst));
+            false -> nil
+        end
+    end,
+    S = case (is_atom(P) andalso (not (P =:= nil orelse P =:= [])) andalso (not (P =:= true))) of
+        true ->
+            xa_air_opt_kb_sp_shape(
+                case al_truthy(Orp) of
+                    true -> al_nth(2, Tst);
+                    false -> Tst
+                end,
+                P
+            );
+        false -> nil
+    end,
+    V = case (S =:= nil orelse S =:= []) of
+        true -> nil;
+        false -> xa_sb_get_val(al_str(P), Env)
+    end,
+    case is_list(V) of
+        true ->
+            xa_air_opt_kb_sp_add(
+                V,
+                case al_truthy(Orp) of
+                    true -> ost;
+                    false -> st
+                end,
+                al_car(S),
+                al_cdr(S),
+                nil,
+                ThnB,
+                St
+            );
+        false -> St
     end.
 
 %% Alien semantics helpers

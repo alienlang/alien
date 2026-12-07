@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 208 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 233 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4071,6 +4071,385 @@ pub fn xa_air_opt_kb_f64_st_fns(fns: Val, acc: Val) -> Val {
         reverse(acc)
     } else {
         xa_air_opt_kb_f64_st_fns(tail(fns), cons(xa_air_opt_kb_f64_fn(head(fns)), acc))
+    }
+}
+
+/// Key of the struct shape proof list of SSA value `v` in the known-struct map.
+pub fn xa_air_opt_kb_sp_key(v: Val) -> Val {
+    concat(v, " sp")
+}
+
+/// Known-struct map (FBIP slot 2) of lowering state `st`, or nil.
+pub fn xa_air_opt_kb_sp_km(st: Val) -> Val {
+    xa_air_l_nth_or_nil(xa_air_l_st_fbip(st), 2)
+}
+
+/// Store `val` under key `k` of the known-struct map of `st`.
+pub fn xa_air_opt_kb_sp_put(k: Val, val: Val, st: Val) -> Val {
+    xa_air_l_st_set_fbip_at(st, 2, xa_sb_put(k, val, xa_air_opt_kb_sp_km(st)))
+}
+
+/// First `n` elements of list `xs` (prepended to `acc` in reverse, then restored).
+pub fn xa_air_opt_kb_sp_take(xs: Val, n: i64, acc: Val) -> Val {
+    if ((!pairp(xs)) || (n <= 0)) {
+        reverse(acc)
+    } else {
+        xa_air_opt_kb_sp_take(tail(xs), al_wrap((n - 1)), cons(head(xs), acc))
+    }
+}
+
+/// Record proof `(kind nf tag c f)` for SSA value `v`, keeping its 8 newest proofs.
+pub fn xa_air_opt_kb_sp_add(v: Val, kind: Val, nf: Val, tag: Val, c: Val, f: Val, st: Val) -> Val {
+    if ((!stringp(v)) || (!numberp(nf)) || (!stringp(tag))) {
+        st
+    } else {
+        let old = xa_sb_get_val(xa_air_opt_kb_sp_key(v), xa_air_opt_kb_sp_km(st));
+        xa_air_opt_kb_sp_put(xa_air_opt_kb_sp_key(v), cons(vec![kind, nf, tag, c, f], xa_air_opt_kb_sp_take(old, 7, None)), st)
+    }
+}
+
+/// True when the string `s` is a member of list `xs`.
+pub fn xa_air_opt_kb_sp_mem_p(s: Val, xs: Val) -> Val {
+    if (!pairp(xs)) {
+        None
+    } else if (head(xs) == s) {
+        true
+    } else {
+        xa_air_opt_kb_sp_mem_p(s, tail(xs))
+    }
+}
+
+/// Block names the `blk-ref` operands of `args` name, directly or one level down (`sw-arm`), prepended to `acc`.
+pub fn xa_air_opt_kb_sp_refs(args: Val, acc: Val) -> Val {
+    if (!pairp(args)) {
+        acc
+    } else {
+        let a = head(args);
+        xa_air_opt_kb_sp_refs(tail(args), (if (!pairp(a)) { acc } else { (if al_eq(head(a), sym("blk-ref")) { (if stringp(nth(1, a)) { cons(nth(1, a), acc) } else { acc }) } else { xa_air_opt_kb_sp_refs1(a, acc) }) }))
+    }
+}
+
+/// Block names of the `blk-ref` elements of the operand list `xs`, prepended to `acc`.
+pub fn xa_air_opt_kb_sp_refs1(xs: Val, acc: Val) -> Val {
+    if (!pairp(xs)) {
+        acc
+    } else if (pairp(head(xs)) && al_eq(head(head(xs)), sym("blk-ref")) && stringp(nth(1, head(xs)))) {
+        xa_air_opt_kb_sp_refs1(tail(xs), cons(nth(1, head(xs)), acc))
+    } else {
+        xa_air_opt_kb_sp_refs1(tail(xs), acc)
+    }
+}
+
+/// Successor names of a finished block `(name params insts term attrs)`: its terminator's and instructions' block refs.
+pub fn xa_air_opt_kb_sp_succs(fblk: Val) -> Val {
+    let term = nth(3, fblk);
+    xa_air_opt_kb_sp_inst_refs(nth(2, fblk), (if pairp(term) { xa_air_opt_kb_sp_refs(xa_air_term_args(term), None) } else { None }))
+}
+
+/// Block refs of every instruction operand list in `insts`, prepended to `acc`.
+pub fn xa_air_opt_kb_sp_inst_refs(insts: Val, acc: Val) -> Val {
+    if (!pairp(insts)) {
+        acc
+    } else {
+        xa_air_opt_kb_sp_inst_refs(tail(insts), xa_air_opt_kb_sp_refs(xa_air_inst_args(head(insts)), acc))
+    }
+}
+
+/// Add block `name` as a predecessor of every name in `ss` in map `pm`.
+pub fn xa_air_opt_kb_sp_add_preds(ss: Val, name: Val, pm: Val) -> Val {
+    if (!pairp(ss)) {
+        pm
+    } else {
+        xa_air_opt_kb_sp_add_preds(tail(ss), name, map_put(pm, head(ss), cons(name, pm.get(head(ss)))))
+    }
+}
+
+/// Fold finished blocks `fbs` into `(pm . hm)`: predecessor map and handler-block set.
+pub fn xa_air_opt_kb_sp_cfg_add(fbs: Val, pm: Val, hm: Val) -> Val {
+    if (!pairp(fbs)) {
+        cons(pm, hm)
+    } else {
+        let fb = head(fbs);
+        xa_air_opt_kb_sp_cfg_add(tail(fbs), xa_air_opt_kb_sp_add_preds(xa_air_opt_kb_sp_succs(fb), head(fb), pm), if al_truthy(&(xa_air_opt_kb_sp_mem_p("handler", nth(4, fb)))) {
+            map_put(hm, head(fb), true)
+        } else {
+            hm
+        })
+    }
+}
+
+/// Blocks of the finished-block list `fbs` in front of the cell `head`, and whether `head` was reached: `(hit . new)`.
+pub fn xa_air_opt_kb_sp_new_blks(fbs: Val, head_2: Val, acc: Val) -> Val {
+    if al_eq(fbs, head_2) {
+        cons(true, acc)
+    } else if (!pairp(fbs)) {
+        cons(None, acc)
+    } else {
+        xa_air_opt_kb_sp_new_blks(tail(fbs), head_2, cons(head(fbs), acc))
+    }
+}
+
+/// CFG summary `(head pm hm)` of the finished blocks of `st`, extended from the cached one: `(cfg . st)`.
+pub fn xa_air_opt_kb_sp_cfg(st: Val) -> Val {
+    let fbs = xa_air_l_st_fblks(st);
+    let c = xa_sb_get_val(" sp-cfg", xa_air_opt_kb_sp_km(st));
+    if (pairp(c) && al_eq(head(c), fbs)) {
+        cons(c, st)
+    } else {
+        let nw = xa_air_opt_kb_sp_new_blks(fbs, (if pairp(c) { head(c) } else { None }), None);
+        let keep = (if pairp(c) { head(nw) } else { None });
+        let r = xa_air_opt_kb_sp_cfg_add(tail(nw), (if al_truthy(&(keep)) { nth(1, c) } else { HashMap::new() }), (if al_truthy(&(keep)) { nth(2, c) } else { HashMap::new() }));
+        let nc = vec![fbs, head(r), tail(r)];
+        cons(nc, xa_air_opt_kb_sp_put(" sp-cfg", nc, st))
+    }
+}
+
+/// Push the names `ps` onto worklist `wl`, skipping `skip`.
+pub fn xa_air_opt_kb_sp_push(ps: Val, skip: Val, wl: Val) -> Val {
+    if (!pairp(ps)) {
+        wl
+    } else if (head(ps) == skip) {
+        xa_air_opt_kb_sp_push(tail(ps), skip, wl)
+    } else {
+        xa_air_opt_kb_sp_push(tail(ps), skip, cons(head(ps), wl))
+    }
+}
+
+/// Backward walk from worklist `wl`: true when every path from `entry` into it crosses the edge `c -> f` (any edge
+/// into `f` when `c` is nil); fails on `entry`, a handler, a block without predecessors or exhausted fuel.
+pub fn xa_air_opt_kb_sp_walk(wl: Val, vis: Val, c: Val, f: Val, pm: Val, hm: Val, fuel: i64) -> Val {
+    if (!pairp(wl)) {
+        true
+    } else if (fuel <= 0) {
+        None
+    } else {
+        let x = head(wl);
+        if vis.contains_key(x) {
+            xa_air_opt_kb_sp_walk(tail(wl), vis, c, f, pm, hm, fuel)
+        } else if hm.contains_key(x) {
+            None
+        } else if (x == f) {
+            xa_air_opt_kb_sp_walk((if c.is_none() { tail(wl) } else { xa_air_opt_kb_sp_push(pm.get(x), c, tail(wl)) }), map_put(vis, x, true), c, f, pm, hm, al_wrap((fuel - 1)))
+        } else if (x == "entry") {
+            None
+        } else if (!pairp(pm.get(x))) {
+            None
+        } else {
+            xa_air_opt_kb_sp_walk(xa_air_opt_kb_sp_push(pm.get(x), None, tail(wl)), map_put(vis, x, true), c, f, pm, hm, al_wrap((fuel - 1)))
+        }
+    }
+}
+
+/// Whether proof scope `c`/`f` covers the open block of `st`: `(bool . st)`.
+pub fn xa_air_opt_kb_sp_dom_p(c: Val, f: Val, st: Val) -> Val {
+    let b = xa_air_l_st_bname(st);
+    if al_eq(c, sym("all")) {
+        cons(true, st)
+    } else if ((!stringp(b)) ||
+        (!stringp(f)) ||
+        al_truthy(&(xa_air_opt_kb_sp_mem_p("handler", xa_air_l_st_battrs(st))))) {
+        cons(None, st)
+    } else if (c.is_none() && (b == f)) {
+        cons(true, st)
+    } else {
+        let cr = xa_air_opt_kb_sp_cfg(st);
+        cons(
+            xa_air_opt_kb_sp_walk(vec![b], HashMap::new(), c, f, nth(1, head(cr)), nth(2, head(cr)), 256),
+            tail(cr)
+        )
+    }
+}
+
+/// First proof in `ps` of kind `kind` (and shape `nf`/`tag` unless `nf` is nil) covering the open block: `(p . st)`.
+pub fn xa_air_opt_kb_sp_find_loop(ps: Val, kind: Val, nf: Val, tag: Val, st: Val) -> Val {
+    if (!pairp(ps)) {
+        cons(None, st)
+    } else {
+        let p = head(ps);
+        if (al_eq(head(p), kind) && (nf.is_none() || ((nth(1, p) == nf) && (nth(2, p) == tag)))) {
+            let dr = xa_air_opt_kb_sp_dom_p(nth(3, p), nth(4, p), st);
+            if al_truthy(&(head(dr))) {
+                cons(p, tail(dr))
+            } else {
+                xa_air_opt_kb_sp_find_loop(tail(ps), kind, nf, tag, tail(dr))
+            }
+        } else {
+            xa_air_opt_kb_sp_find_loop(tail(ps), kind, nf, tag, st)
+        }
+    }
+}
+
+/// First proof of SSA value `v` of kind `kind` covering the open block, as `(proof-or-nil . st)`.
+pub fn xa_air_opt_kb_sp_find(v: Val, kind: Val, nf: Val, tag: Val, st: Val) -> Val {
+    if stringp(v) {
+        xa_air_opt_kb_sp_find_loop(xa_sb_get_val(xa_air_opt_kb_sp_key(v), xa_air_opt_kb_sp_km(st)), kind, nf, tag, st)
+    } else {
+        cons(None, st)
+    }
+}
+
+/// `(nf . tag)` of a nullable exact boxed struct guard descriptor `(opt (struct nf tag))`, else nil.
+pub fn xa_air_opt_kb_sp_opt_struct(gk: Val) -> Val {
+    if (pairp(gk) && al_eq(head(gk), sym("opt"))) {
+        let d = xa_air_l_gk_opt_inner(gk);
+        if (pairp(d) && al_eq(head(d), sym("struct")) && numberp(nth(1, d)) && stringp(nth(2, d))) {
+            cons(nth(1, d), nth(2, d))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// `xa-air-l-finish-args` for a planned call: a covering `st` proof proves an -O2 accessor's argument (a temporary
+/// `xa-air-l-sacc-key` entry), and an `sp-call` frame records the proofs the returning call yields.
+pub fn xa_air_opt_kb_sp_call(ctag: Val, cdata: Val, vnames: Val, env: Val, kstk: Val, st: Val) -> Val {
+    let cf = al_eq(ctag, sym("call-fn"));
+    let sacc = (if al_truthy(&(cf)) { xa_air_l_nth_or_nil(cdata, 8) } else { None });
+    let obj = if (pairp(sacc) && pairp(vnames) && tail(vnames).is_none() && stringp(head(vnames))) {
+        head(vnames)
+    } else {
+        None
+    };
+    let rgs = (if al_truthy(&(cf)) { xa_air_l_nth_or_nil(cdata, 5) } else { None });
+    let og = if (pairp(rgs) && tail(rgs).is_none()) {
+        xa_air_opt_kb_sp_opt_struct(head(rgs))
+    } else {
+        None
+    };
+    if (obj.is_none() && og.is_none()) {
+        xa_air_l_finish_args(ctag, cdata, vnames, env, kstk, st)
+    } else {
+        let nf = (if obj.is_none() { None } else { nth(1, sacc) });
+        let tag = (if obj.is_none() { None } else { nth(2, sacc) });
+        let pr = if (obj.is_none() || al_truthy(&(xa_air_l_sacc_proven_p(obj, nf, tag, st)))) {
+            cons(None, st)
+        } else {
+            xa_air_opt_kb_sp_find(obj, sym("st"), nf, tag, st)
+        };
+        let tmp = (!head(pr).is_none());
+        let k = (if obj.is_none() { None } else { xa_air_l_sacc_key(obj) });
+        let prev = (if al_truthy(&(tmp)) { xa_sb_get_val(k, xa_air_opt_kb_sp_km(st)) } else { None });
+        let st1 = (if al_truthy(&(tmp)) { xa_air_opt_kb_sp_put(k, cons(nf, tag), tail(pr)) } else { tail(pr) });
+        xa_air_l_finish_args(
+            ctag,
+            cdata,
+            vnames,
+            env,
+            cons(vec![sym("sp-call"), obj, nf, tag, tmp, og, prev], kstk),
+            st1
+        )
+    }
+}
+
+/// Resume after a call planned by xa-air-opt-kb-sp-call: drop its temporary accessor proof, then record that the
+/// accessor's argument is its struct where the call returned and that a `(? S)` guarded result is nil or an `S`.
+pub fn xa_air_opt_kb_sp_call_done(vres: Val, fr: Val, rem: Val, st: Val) -> Val {
+    let obj = nth(1, fr);
+    let og = nth(5, fr);
+    let st1 = if al_truthy(&(nth(4, fr))) {
+        xa_air_opt_kb_sp_put(xa_air_l_sacc_key(obj), nth(6, fr), st)
+    } else {
+        st
+    };
+    let b = xa_air_l_st_bname(st1);
+    let ok = (al_eq(head(vres), sym("ok")) && stringp(b));
+    let st2 = if (al_truthy(&(ok)) && stringp(obj)) {
+        xa_air_opt_kb_sp_add(obj, sym("st"), nth(2, fr), nth(3, fr), None, b, st1)
+    } else {
+        st1
+    };
+    let st3 = if (al_truthy(&(ok)) && pairp(og)) {
+        xa_air_opt_kb_sp_add(nth(1, vres), sym("ost"), head(og), tail(og), sym("all"), None, st2)
+    } else {
+        st2
+    };
+    xa_air_l_cont(vres, rem, st3)
+}
+
+/// Before the branch on `(h.null? v)` closes the open block: a covering `ost` proof of `v` becomes an `st` proof on
+/// the edge to the non-nil target `nn-b` (none when both targets coincide).
+pub fn xa_air_opt_kb_sp_narrow(v: Val, nn_b: Val, nil_b: Val, st: Val) -> Val {
+    if ((!stringp(v)) ||
+        (nn_b == nil_b) ||
+        (!stringp(xa_air_l_st_bname(st))) ||
+        (xa_sb_get_val(xa_air_opt_kb_sp_key(v), xa_air_opt_kb_sp_km(st))).is_none()) {
+        st
+    } else {
+        let pr = xa_air_opt_kb_sp_find(v, sym("ost"), None, None, st);
+        if head(pr).is_none() {
+            tail(pr)
+        } else {
+            xa_air_opt_kb_sp_add(v, sym("st"), nth(1, head(pr)), nth(2, head(pr)), xa_air_l_st_bname(st), nn_b, tail(pr))
+        }
+    }
+}
+
+/// `(nf . tag)` when `e` is the synthesized boxed struct shape test `(and (__xa_plain_vec_p p) (__xa_b_fx=
+/// (__xa_b_vec-len p) K) (__xa_b_eq (__xa_b_vec-ref p 0) (quote TAG)))` of symbol `p` (nf = K - 1), else nil.
+pub fn xa_air_opt_kb_sp_shape(e: Val, p: Val) -> Val {
+    if (al_truthy(&(xa_air_proper_list_p(e))) && (xa_list_len(e) == 4) && al_eq(head(e), sym("and"))) {
+        let a = nth(1, e);
+        let b = nth(2, e);
+        let c = nth(3, e);
+        if ((a == vec![sym("__xa_plain_vec_p"), p]) &&
+            al_truthy(&(xa_air_proper_list_p(b))) &&
+            (xa_list_len(b) == 3) &&
+            al_eq(head(b), sym("__xa_b_fx=")) &&
+            (nth(1, b) == vec![sym("__xa_b_vec-len"), p]) &&
+            numberp(nth(2, b)) &&
+            (!(f64p(nth(2, b)))) &&
+            (nth(2, b) >= 1) &&
+            al_truthy(&(xa_air_proper_list_p(c))) &&
+            (xa_list_len(c) == 3) &&
+            al_eq(head(c), sym("__xa_b_eq")) &&
+            (nth(1, c) == vec![sym("__xa_b_vec-ref"), p, 0]) &&
+            al_truthy(&(xa_air_proper_list_p(nth(2, c)))) &&
+            (xa_list_len(nth(2, c)) == 2) &&
+            al_eq(head(nth(2, c)), sym("quote")) &&
+            symbolp(nth(1, nth(2, c))) &&
+            (!(nth(1, nth(2, c))).is_none())) {
+            cons(al_wrap((nth(2, b) - 1)), symbol_to_string(nth(1, nth(2, c))))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Record the shape proof an `if` test `tst` gives its then block `thn-b`: `(or (__xa_b_null p) SHAPE)` proves the
+/// value of symbol `p` nil or the struct (`ost`), `SHAPE` alone proves the struct (`st`).
+pub fn xa_air_opt_kb_sp_guard(tst: Val, env: Val, thn_b: Val, st: Val) -> Val {
+    let orp = if al_truthy(&(xa_air_proper_list_p(tst))) {
+        if (xa_list_len(tst) == 3) {
+            if al_eq(head(tst), sym("or")) {
+                if al_truthy(&(xa_air_proper_list_p(nth(1, tst)))) {
+                    ((xa_list_len(nth(1, tst)) == 2) && al_eq(head(nth(1, tst)), sym("__xa_b_null")))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let p = (if al_truthy(&(orp)) { nth(1, nth(1, tst)) } else { (if (al_truthy(&(xa_air_proper_list_p(tst))) && (xa_list_len(tst) == 4) && pairp(nth(1, tst))) { nth(1, nth(1, tst)) } else { None }) });
+    let s = if (symbolp(p) && (!p.is_none()) && (!(al_eq(p, true)))) {
+        xa_air_opt_kb_sp_shape((if al_truthy(&(orp)) { nth(2, tst) } else { tst }), p)
+    } else {
+        None
+    };
+    let v = (if s.is_none() { None } else { xa_sb_get_val(symbol_to_string(p), env) });
+    if stringp(v) {
+        xa_air_opt_kb_sp_add(v, (if al_truthy(&(orp)) { sym("ost") } else { sym("st") }), head(s), tail(s), None, thn_b, st)
+    } else {
+        st
     }
 }
 
