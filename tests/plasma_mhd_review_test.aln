@@ -81,6 +81,30 @@
     ((r/Err _) nil)
     ((r/Ok v) (and (near? (lane v 0) x 2.0e-14) (near? (f64/ (lane v 1) y) 1.0 tol)))))
 
+;; High-gamma + strong-B Vay pushes must avoid |v x tau|^2 - |tau|^2 cancellation in both push and trace.
+(def- hi-gamma-vay? ((p o/PlasmaParticle) (u f64) (b f64) (ux f64)) -> bool
+  (let ((s (fv 0.0 0.0 0.0 u 0.0 0.0)) (eb (fv 0.0 0.0 1.0 0.0 0.0 b)))
+    (match (o/plasma-vay-push s eb p 1.0)
+      ((r/Err _) nil)
+      ((r/Ok v)
+       (match (o/plasma-vay-trace s (lambda ((x f64) (y f64) (z f64)) -> f64-vec eb) p 1.0 1 (o/plasma-default-limits))
+         ((r/Err _) nil)
+         ((r/Ok tr)
+          (and (near? (f64/ (lane v 3) ux) 1.0 1.0e-14) (f64= (lane v 5) 1.0)
+               (f64= (lane v 3) (lane tr 9)) (f64= (lane v 4) (lane tr 10)) (f64= (lane v 5) (lane tr 11)))))))))
+
+;; Oblique high-gamma Vay pushes must drop the zero u.(v x tau) term and share one v.tau projection.
+(def- oblique-vay? ((p o/PlasmaParticle) (s f64-vec) (eb f64-vec) (ux f64) (uy f64) (uz f64)) -> bool
+  (match (o/plasma-vay-push s eb p 1.0)
+    ((r/Err _) nil)
+    ((r/Ok v)
+     (match (o/plasma-vay-trace s (lambda ((x f64) (y f64) (z f64)) -> f64-vec eb) p 1.0 1 (o/plasma-default-limits))
+       ((r/Err _) nil)
+       ((r/Ok tr)
+        (and (near? (f64/ (lane v 3) ux) 1.0 1.0e-14) (near? (f64/ (lane v 4) uy) 1.0 1.0e-14)
+             (near? (f64/ (lane v 5) uz) 1.0 1.0e-14)
+             (f64= (lane v 3) (lane tr 9)) (f64= (lane v 4) (lane tr 10)) (f64= (lane v 5) (lane tr 11))))))))
+
 ;; Show every individual witness on red and green; no early exit can conceal a failure behind another.
 (def main () -> str
   (match (o/plasma-particle 1.0 1.0 1.0)
@@ -94,8 +118,23 @@
             (l (and (strong-vay? p 1.0e8 -0.8735531932507983 0.9283141280037975 0.3848861174666759)
                     (strong-vay? p 1.0e18 -0.8735531727752988 0.9283142178858264 0.3848860536120956)
                     (strong-vay? p 1.0e75 -0.8735531727752989 0.9283142178858264 0.3848860536120955)))
+            (m (and (hi-gamma-vay? p 1.0e6 1.0e50 -1414213.562373095)
+                    (hi-gamma-vay? p 1.0e8 1.0e20 -141421353.40888268)
+                    (hi-gamma-vay? p 1.0e8 1.0e50 -141421356.23730952)
+                    (hi-gamma-vay? p 1.0e8 1.0e150 -141421356.23730952)))
+            (n (and (oblique-vay? p (fv 0.0 0.0 0.0 6.0e13 8.0e13 0.0) (fv 0.0 0.0 1.0 0.0 0.0 2.0e28)
+                      -71352426900161.19 -95136569200219.25 1.0)
+                    (oblique-vay? p (fv 0.0 0.0 0.0 -2.13916e14 4.77508e14 0.0)
+                      (fv 0.0 0.0 0.62758 0.0 0.0 8.0407e29)
+                      239105756845424.34 -533737129245797.62 0.62758)
+                    (oblique-vay? p (fv 0.0 0.0 0.0 6.10259e14 6.91411e13 -5.19682e14)
+                      (fv -1.37 0.87 -0.26 -6.8e145 -1.36e146 -9.8e145)
+                      -610375510157689.38 -69374120315365.67 519514088302169.5)
+                    (oblique-vay? p (fv 0.0 0.0 0.0 1.8e15 2.4e15 0.0) (fv 0.0 0.0 1.0 0.0 0.0 1.0e60)
+                      -2545584412271571.0 -3394112549695428.0 1.0)))
             (result (cat "tail=" (str a) " ion=" (str b) " neutral=" (str c) " electric=" (str e)
                       " scaled-u=" (str f) " scaled-B=" (str g) " cayley=" (str h) " subluminal=" (str i)
-                      " weak=" (str j) " subnormal=" (str k) " strong-vay=" (str l))))
-       (if (and a b c e f g h i j k l) (cat "PLASMA_REVIEW_OK " result " ALL_TESTS_PASSED")
+                      " weak=" (str j) " subnormal=" (str k) " strong-vay=" (str l)
+                      " hi-gamma-vay=" (str m) " oblique-vay=" (str n))))
+       (if (and a b c e f g h i j k l m n) (cat "PLASMA_REVIEW_OK " result " ALL_TESTS_PASSED")
          (cat "PLASMA_REVIEW_FAIL " result))))))
