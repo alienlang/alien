@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 77 fns, 2 structs | 0 effectful]
+// [Alien pure view (rust) | 74 fns, 2 structs | 0 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -113,9 +113,7 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_tls_crypto {
-    // export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, tls-cipher-hash-len, tls-hash, tls-th, tls-hmac, tls-traffic-key, tls-traffic-iv, tls-key-cipher, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, hkdf-extract-h, hkdf-expand-label-h, derive-secret-h, sha384-impl, hmac-sha384-impl, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-identity, ed-table-store, ed-table-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
-
-    use exp::crypto_field25519::*;
+    // export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, tls-cipher-hash-len, tls-hash, tls-th, tls-hmac, tls-traffic-key, tls-traffic-iv, tls-key-cipher, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, hkdf-extract-h, hkdf-expand-label-h, derive-secret-h, sha384-impl, hmac-sha384-impl, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
 
     use exp::crypto_scalar25519::*;
 
@@ -463,30 +461,6 @@ pub mod acr_tls_crypto {
         let k = (if (key.len() > 128) { sha384_impl(key) } else { key });
         let kb = concat(k, zero_bytes(al_wrap((128 - k.len()))));
         sha384_impl(concat(xor_const_bytes(kb, 92, 127, None), sha384_impl(concat(xor_const_bytes(kb, 54, 127, None), msg))))
-    }
-
-    /// Ed25519 identity point.
-    pub fn ed_identity() -> Vec<Field> {
-        vec![fp_small(0), fp_small(1), fp_small(1), fp_small(0)]
-    }
-
-    /// Copy the four 5-limb coordinates of one point into its 20-limb slot of a flat table.
-    pub fn ed_table_store(tbl: [i64; 320], pt: Vec<Field>, base: i64) -> [i64; 320] {
-        let tbl_2: [i64; 320] = ed_table_store_field(tbl, nth(0, pt), base);
-        let tbl_3: [i64; 320] = ed_table_store_field(tbl_2, nth(1, pt), al_wrap((base + 5)));
-        let tbl_4: [i64; 320] = ed_table_store_field(tbl_3, nth(2, pt), al_wrap((base + 10)));
-        ed_table_store_field(tbl_4, nth(3, pt), al_wrap((base + 15)))
-    }
-
-    /// Read [digit]P; secret digits use the full masked scan, public ones a direct index.
-    pub fn ed_table_entry(tbl: [i64; 320], digit: i64, secret: bool) -> Vec<Field> {
-        let m = ed_table_masks(digit, secret);
-        vec![
-            ed_table_coord(tbl, m, digit, 0),
-            ed_table_coord(tbl, m, digit, 5),
-            ed_table_coord(tbl, m, digit, 10),
-            ed_table_coord(tbl, m, digit, 15)
-        ]
     }
 
     /// Expand Ed25519 secret: returns (cons scalar prefix).
