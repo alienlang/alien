@@ -28,9 +28,9 @@
 (def ms-since ((t0 i64)) -> f64 !io
   (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0))
 
-;; Median of a list of f64.
+;; Median of a list of f64 (-1.0 for an empty list, since s/median-f64 returns (? f64)).
 (def med ((xs (list f64))) -> f64
-  (s/median-f64 xs))
+  (let ((m (s/median-f64 xs))) (if (null m) -1.0 m)))
 
 ;; Downloads n f32 samples of slot src through a right-sized staging slot (host copy of the audio).
 (def download-pcm! ((sess rt/RtSession) (src i64) (n i64)) -> i64 (!io !fs !fs-ro !net !try)

@@ -20,6 +20,10 @@
 (import exp.ml.llama3_70b_qlora :as ql70)
 (import exp.ml.llama3_70b_rl :as rl70)
 
+;; Median of per-step timings (-1.0 when no step ran, since s/median-f64 returns (? f64)).
+(def- med-ms ((xs (list f64))) -> f64
+  (let ((m (s/median-f64 xs))) (if (null m) -1.0 m)))
+
 ;; Raises a labelled error when a runtime result is not (ok . val).
 (def- must ((label str) (r (pair sym any))) -> any
   (if (eq (car r) 'ok) (cdr r) (error (cat "bench_llama3_70b_rl [" label "]: " (str (cdr r))))))
@@ -507,8 +511,8 @@
                                (prompts (synth-prompts p-loc plen (fx* dpr 777) nil))
                                (advs (rl70/rl70-expand-seq-adv (rl70/rl70-grpo-advantages (synth-rewards 0 b-loc nil) g) seq))
                                (res1 (grpo70-bench-loop! sess ro eng prompts g gen-n seq advs 0 warmup (fx+ warmup steps) nil nil nil nil))
-                               (ro-ms (s/median-f64 (nth 0 res1))) (ref-ms (s/median-f64 (nth 1 res1)))
-                               (pol-ms (s/median-f64 (nth 2 res1))) (tot-ms (s/median-f64 (nth 3 res1)))
+                               (ro-ms (med-ms (nth 0 res1))) (ref-ms (med-ms (nth 1 res1)))
+                               (pol-ms (med-ms (nth 2 res1))) (tot-ms (med-ms (nth 3 res1)))
                                (info (must "INFO" (rt/rt-info sess)))
                                (peak-gib (f64/ (f64 (info-int info "peak_bytes")) 1073741824.0))
                                (vram-gib (f64/ (f64 (fx- (info-int info "vram_total") (info-int info "vram_free"))) 1073741824.0))
@@ -582,8 +586,8 @@
                                (toks (synth-ids 0 m-loc (fx+ 71 (fx* dpr 500)) nil))
                                (tgts (synth-dpo-tgts b-loc seq (fx/ seq 4) (fx+ 71 (fx* dpr 500)) nil))
                                (res1 (dpo70-bench-loop! sess eng toks tgts 0 warmup (fx+ warmup steps) nil nil nil))
-                               (ref-ms (s/median-f64 (nth 0 res1))) (pol-ms (s/median-f64 (nth 1 res1)))
-                               (tot-ms (s/median-f64 (nth 2 res1)))
+                               (ref-ms (med-ms (nth 0 res1))) (pol-ms (med-ms (nth 1 res1)))
+                               (tot-ms (med-ms (nth 2 res1)))
                                (info (must "INFO" (rt/rt-info sess)))
                                (peak-gib (f64/ (f64 (info-int info "peak_bytes")) 1073741824.0))
                                (vram-gib (f64/ (f64 (fx- (info-int info "vram_total") (info-int info "vram_free"))) 1073741824.0))

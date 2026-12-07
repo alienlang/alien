@@ -16,6 +16,7 @@
 ;;; Prints M11_8GPU_4D_PARALLEL_PASSED on full certification.
 
 (import exp.str :as s)
+(import exp.sh :as sh)
 (import exp.ml.runtime :as rt)
 (import exp.ml.llm_pretrain_4gpu :as pt)
 (import exp.ml.fsdp2_8gpu :as f2)
