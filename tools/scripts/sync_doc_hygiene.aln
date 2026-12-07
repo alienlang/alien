@@ -438,6 +438,21 @@
          (sdh-has-bare-verify-acr-loop line (fx+ hit 11)))
         (t t))))
 
+  ;; Returns t when byte b is an ASCII alphanumeric or underscore identifier character.
+  (def- sdh-ident-byte-p ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122))
+        (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 48) (fx<= b 57))
+        (fx= b 95)))
+
+  ;; Scans line[pos..) for needle starting at a non-identifier boundary (so "ext/mobile/" never matches "next/mobile/").
+  (def- sdh-has-bounded-substr-loop ((line str) (needle str) (pos i64)) -> bool
+    (let ((hit (string-find line needle pos)))
+      (cond
+        ((fx< hit 0) nil)
+        ((or (fx= hit 0) (not (sdh-ident-byte-p (byte line (fx- hit 1))))) t)
+        (t (sdh-has-bounded-substr-loop line needle (fx+ hit 1))))))
+
   ;; Returns t when doc-rel is a root doc (README.md, AGENTS.md) or lives under docs/.
   (def- sdh-root-or-docs-p ((doc-rel str)) -> bool
     (or (equal doc-rel "README.md")
@@ -462,15 +477,24 @@
                           (sdh-has-bare-verify-acr-loop line 0))
                    (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-migration path 'verify/acr/' (missing 'bench/' prefix)") e3)
                    e3))
-             (e5 (if (fx>= (string-find line "lib/exp/mobile/" 0) 0)
+             (e5 (if (sdh-has-bounded-substr-loop line "lib/exp/mobile/" 0)
                    (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-rename path 'lib/exp/mobile/' (use 'lib/exp/touch/')") e4)
                    e4))
-             (e6 (if (fx>= (string-find line "bench/mobile/" 0) 0)
+             (e6 (if (sdh-has-bounded-substr-loop line "bench/mobile/" 0)
                    (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-rename path 'bench/mobile/' (use 'bench/touch/')") e5)
-                   e5)))
-        (if (fx>= (string-find line "tests/mobile/" 0) 0)
-          (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-rename path 'tests/mobile/' (use 'tests/touch/')") e6)
-          e6))))
+                   e5))
+             (e7 (if (sdh-has-bounded-substr-loop line "tests/mobile/" 0)
+                   (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-rename path 'tests/mobile/' (use 'tests/touch/')") e6)
+                   e6))
+             (e8 (if (sdh-has-bounded-substr-loop line "examples/mobile/" 0)
+                   (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-rename path 'examples/mobile/' (use 'examples/touch/')") e7)
+                   e7))
+             (e9 (if (sdh-has-bounded-substr-loop line "ext/mobile/" 0)
+                   (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-rename path 'ext/mobile/' (use 'ext/touch/')") e8)
+                   e8)))
+        (if (sdh-ci-contains line "exp-mobile.md")
+          (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-rename path 'EXP-MOBILE.md' (use 'EXP-TOUCH.md')") e9)
+          e9))))
 
   ;; Runs prose em-dash, OSS IP, and pre-migration path guards over one Markdown file's lines.
   (def- sdh-check-md-lines-loop ((doc-rel str) (lines (list str)) (ln i64) fence-state

@@ -150,9 +150,10 @@
         ((fx= (byte host 0) 91)
          (and (fx> n 2) (fx= (byte host (fx- n 1)) 93)
               (equal (wt/ascii-lower host) host)
-              (match (cidr/ip-parse (sub host 1 (fx- n 1)))
-                ((res/Ok ip) (fx= (cidr/ipaddr-width ip) 128))
-                ((res/Err _) nil))))
+              (let ((inner (sub host 1 (fx- n 1))))
+                (match (cidr/ip-parse inner)
+                  ((res/Ok ip) (and (fx= (cidr/ipaddr-width ip) 128) (equal inner (cidr/ip-format ip))))
+                  ((res/Err _) nil)))))
         (t
          (match (cidr/ip-parse host)
            ((res/Ok ip) (fx= (cidr/ipaddr-width ip) 32))
@@ -284,7 +285,7 @@
 
   ;; True iff origin is a canonical http:// origin pointing to a loopback literal (127.0.0.0/8, [::1]) or localhost.
   (def mvc-origin-is-loopback-http-p ((origin str)) -> bool
-    (if (or (fx= (len origin) 0) (has-ws-or-ctl-p origin 0 (len origin)))
+    (if (or (fx= (len origin) 0) (not (string-eq-at origin 0 "http://")) (has-ws-or-ctl-p origin 0 (len origin)))
       nil
       (match (wa/url-parse origin)
         ((res/Err _) nil)
@@ -298,8 +299,10 @@
                 (null (wa/url-query u))
                 (null (wa/url-fragment u))
                 (not (null host))
+                (canonical-host-p host)
                 (or (null port) (and (fx>= port 1) (fx<= port 65535)))
-                (or (equal (wt/ascii-lower host) "localhost")
+                (equal origin (cat "http://" host (if (null port) "" (cat ":" (str port)))))
+                (or (equal host "localhost")
                     (mvc-peer-is-loopback-p host))))))))
 
   ;; Tail-recursive header scan detecting any forwarding header on req.

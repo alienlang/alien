@@ -245,7 +245,12 @@ i64 csum_add(const u8 *net, i64 nl, i64 off, i64 n, i64 acc) {
     CHECK(off >= 0 && off <= NET_LEN && n >= 0 && n <= 4096 && off + n <= NET_LEN);
     i64 i = off, end = off + n;
     u64 s = (u64)acc;
-    while (i + 8 <= end) {
+    while (i + 16 <= end) {
+        u64 w0 = ld64(net, nl, i), w1 = ld64(net, nl, i + 8);
+        s += (w0 & 0xffffffffu) + (w0 >> 32) + (w1 & 0xffffffffu) + (w1 >> 32);
+        i += 16;
+    }
+    if (i + 8 <= end) {
         u64 w = ld64(net, nl, i);
         s += (w & 0xffffffffu) + (w >> 32);
         i += 8;
@@ -323,13 +328,16 @@ static i64 svc_cap_ok(const u8 *net, i64 nl, i64 slot, i64 rights) {
     if ((ld32(net, nl, off + 16) & (u64)rights) != (u64)rights) return 0;
     return 1;
 }
-static i64 udp_build(NET, i64 rb, i64 u, i64 tb, i64 rl) {
+static i64 udp_build(NET, i64 rb, i64 u, i64 tb, i64 rl, u64 our_ip, u64 peer_ip) {
     WIN(rb, 30);
     WIN(u, 4);
     WIN(tb, 42);
     NETLEN_OK();
     i64 ip = tb + 14, ou = tb + 34, ulen = rl + 8, tot = rl + 28;
     u64 id = (ld64(net, nl, H_IPID) + 1) & 0xffff;
+    u64 ulen_be = bs16((u64)ulen), tot_be = bs16((u64)tot), id_be = bs16(id);
+    u64 up_src = ld16(net, nl, u + 2), up_dst = ld16(net, nl, u);
+    u64 ip_pair = our_ip + peer_ip;
     st64(net, nl, H_IPID, id);
     st32(net, nl, tb, ld32(net, nl, rb + 6));
     st16(net, nl, tb + 4, ld16(net, nl, rb + 10));
@@ -337,20 +345,18 @@ static i64 udp_build(NET, i64 rb, i64 u, i64 tb, i64 rl) {
     st16(net, nl, tb + 10, ld16(net, nl, H_MAC + 4));
     st16(net, nl, tb + 12, 0x0008);
     st16(net, nl, ip, 0x0045);
-    st16(net, nl, ip + 2, bs16((u64)tot));
-    st16(net, nl, ip + 4, bs16(id));
+    st16(net, nl, ip + 2, tot_be);
+    st16(net, nl, ip + 4, id_be);
     st16(net, nl, ip + 6, 0x0040);
     st16(net, nl, ip + 8, 0x1140);
-    st16(net, nl, ip + 10, 0);
-    st32(net, nl, ip + 12, ld32(net, nl, H_IP));
-    st32(net, nl, ip + 16, ld32(net, nl, rb + 26));
-    st16(net, nl, ip + 10, (u64)csum_fold(csum_add(net, nl, ip, 20, 0)) ^ 0xffff);
-    st16(net, nl, ou, ld16(net, nl, u + 2));
-    st16(net, nl, ou + 2, ld16(net, nl, u));
-    st16(net, nl, ou + 4, bs16((u64)ulen));
-    st16(net, nl, ou + 6, 0);
-    i64 s0 = csum_add(net, nl, ip + 12, 8, (i64)(0x1100 + bs16((u64)ulen)));
-    u64 c = (u64)csum_fold(csum_add(net, nl, ou, ulen, s0)) ^ 0xffff;
+    st16(net, nl, ip + 10, (u64)csum_fold((i64)(4549u + tot_be + id_be + ip_pair)) ^ 0xffff);
+    st32(net, nl, ip + 12, our_ip);
+    st32(net, nl, ip + 16, peer_ip);
+    st16(net, nl, ou, up_src);
+    st16(net, nl, ou + 2, up_dst);
+    st16(net, nl, ou + 4, ulen_be);
+    i64 uhdr = (i64)(0x1100u + (ulen_be << 1) + ip_pair + up_src + up_dst);
+    u64 c = (u64)csum_fold(csum_add(net, nl, tb + 42, rl, uhdr)) ^ 0xffff;
     st16(net, nl, ou + 6, c == 0 ? 0xffff : c);
     return tot + 14;
 }
@@ -390,7 +396,9 @@ static i64 http_reply(NET, i64 p, i64 pl, i64 out) {
     i64 e = p + 4;
     while (e < end && ld8(net, nl, e) != ' ' && ld8(net, nl, e) != '\r' && ld8(net, nl, e) != '\n') ++e;
     i64 plen = e - (p + 4);
-    if (plen > 1024 || e + 8 > end || ld64(net, nl, e) != 0x2e312f5054544820ull) return http_bad(net, nl, out);
+    if (plen > 1024 || e + 11 > end || ld64(net, nl, e) != 0x2e312f5054544820ull) return http_bad(net, nl, out);
+    u64 minor = ld8(net, nl, e + 8);
+    if ((minor != '0' && minor != '1') || ld16(net, nl, e + 9) != 0x0a0du) return http_bad(net, nl, out);
     put_str(net, nl, out, http_ok_s, sizeof http_ok_s - 1);
     i64 h = out + (i64)sizeof http_ok_s - 1;
     i64 d = h + put_dec(net, nl, h, plen + 1);
@@ -455,13 +463,13 @@ static i64 udp_rx(NET, i64 rb, i64 ihl, i64 tot, i64 tb) {
     i64 ip = rb + 14, u = ip + ihl;
     WIN(u, 8);
     i64 ulen = (i64)ldbe16(net, nl, u + 4);
+    u64 peer_ip = ld32(net, nl, ip + 12), our_ip = ld32(net, nl, H_IP);
     if (ulen < 8 || ulen > tot - ihl) {
         CNT(net, nl, C_DOTHER);
         return 0;
     }
     if (ld16(net, nl, u + 6) != 0) {
-        i64 s0 = csum_add(net, nl, ip + 12, 8, (i64)(0x1100 + bs16((u64)ulen)));
-        i64 s1 = csum_add(net, nl, u, ulen, s0);
+        i64 s1 = csum_add(net, nl, u, ulen, (i64)(0x1100u + bs16((u64)ulen) + our_ip + peer_ip));
         if (csum_fold(s1) != 0xffff) {
             CNT(net, nl, C_DCSUM);
             return 0;
@@ -477,16 +485,17 @@ static i64 udp_rx(NET, i64 rb, i64 ihl, i64 tot, i64 tb) {
         return 0;
     }
     i64 rl = svc_run(net, nl, (i64)ld32(net, nl, pe + 4), u + 8, ulen - 8, tb + 42);
-    if (rl < 0) {
+    if (rl < 0 || rl > 1472) {
         CNT(net, nl, C_DOTHER);
         return 0;
     }
     st64(net, nl, pe + 8, ld64(net, nl, pe + 8) + 1);
-    return udp_build(net, nl, rb, u, tb, rl);
+    return udp_build(net, nl, rb, u, tb, rl, our_ip, peer_ip);
 }
 static i64 ip_rx(NET, i64 rb, i64 n, i64 tb) {
     NETLEN_OK();
     WIN(rb, 34);
+    WIN(tb, 42);
     i64 ip = rb + 14;
     u64 vihl = ld8(net, nl, ip);
     i64 ihl = (i64)((vihl & 15) << 2), tot = (i64)ldbe16(net, nl, ip + 2);
@@ -498,7 +507,14 @@ static i64 ip_rx(NET, i64 rb, i64 n, i64 tb) {
         CNT(net, nl, C_DOTHER);
         return 0;
     }
-    if (csum_fold(csum_add(net, nl, ip, ihl, 0)) != 0xffff) {
+    i64 isum;
+    if (ihl == 20) {
+        u64 w0 = ld64(net, nl, ip), w1 = ld64(net, nl, ip + 8);
+        isum = (i64)((w0 & 0xffffffffu) + (w0 >> 32) + (w1 & 0xffffffffu) + (w1 >> 32) + ld32(net, nl, ip + 16));
+    } else {
+        isum = csum_add(net, nl, ip, ihl, 0);
+    }
+    if (csum_fold(isum) != 0xffff) {
         CNT(net, nl, C_DCSUM);
         return 0;
     }
@@ -513,7 +529,7 @@ static i64 net_frame(NET, i64 rb, i64 n, i64 tb) {
     WIN(rb, 42);
     WIN(tb, 42);
     CNT(net, nl, C_RX);
-    if (n < 14) {
+    if (n < 14 || n > NET_FRAME_MAX) {
         CNT(net, nl, C_DETH);
         return 0;
     }
@@ -539,13 +555,7 @@ static i64 net_kick(u8 *m, i64 mn, const u8 *net, i64 nl, i64 q, i64 used) {
 static i64 net_one(NET, i64 id, i64 ln, i64 txav) {
     NETLEN_OK();
     CHECK((u64)id < NET_Q);
-    u64 tused = mld32(net, nl, NET_TXU) >> 16;
     i64 slot = txav & (NET_Q - 1), tb = NET_TXB + (slot << 11);
-    fence_acq();
-    if ((((u64)txav - tused) & 0xffff) >= NET_Q) {
-        CNT(net, nl, C_TXFULL);
-        return 0;
-    }
     i64 rl = net_frame(net, nl, NET_RXB + (id << 11) + 12, ln - 12, tb + 12);
     if (rl <= 0) return 0;
     st64(net, nl, tb, 0);
@@ -560,6 +570,7 @@ i64 net_poll(u8 *m, i64 mn, NET, i64 budget) {
     i64 last = (i64)ld64(net, nl, H_RXLAST);
     i64 n = (i64)(((mld32(net, nl, NET_RXU) >> 16) - (u64)last) & 0xffff);
     if (n == 0) return 0;
+    u64 tused = mld32(net, nl, NET_TXU) >> 16;
     fence_acq();
     if (n > NET_Q) return -2;
     if (n > budget) n = budget;
@@ -567,11 +578,19 @@ i64 net_poll(u8 *m, i64 mn, NET, i64 budget) {
     for (i64 k = 0; k < n; ++k) {
         i64 e = NET_RXU + 4 + (((last + k) & (NET_Q - 1)) << 3);
         u64 id = ld32(net, nl, e), ln = ld32(net, nl, e + 4);
-        if (id >= NET_Q || ln < 12 || ln > NET_BUF) return -3;
-        i64 q = net_one(net, nl, (i64)id, (i64)ln, txav);
-        if (q < 0) return q;
-        txav += q;
-        sent += q;
+        if (id >= NET_Q || ln < 12 || ln > NET_RX_MAX) return -3;
+        if ((((u64)txav - tused) & 0xffff) >= NET_Q) {
+            tused = mld32(net, nl, NET_TXU) >> 16;
+            fence_acq();
+        }
+        if ((((u64)txav - tused) & 0xffff) >= NET_Q) {
+            CNT(net, nl, C_TXFULL);
+        } else {
+            i64 q = net_one(net, nl, (i64)id, (i64)ln, txav);
+            if (q < 0) return q;
+            txav += q;
+            sent += q;
+        }
         st16(net, nl, NET_RXA + 4 + ((rxav & (NET_Q - 1)) << 1), id);
         ++rxav;
     }

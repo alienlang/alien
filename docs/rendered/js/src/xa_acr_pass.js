@@ -120,6 +120,8 @@ function xaAcrPHookInfo(nm) {
       return ["rt_acr_exit_signal", "actors", 2n];
     } else if (al_equal(b, "__acr_rt_demonitor")) {
       return ["rt_acr_demonitor", "actors", 1n];
+    } else if (al_equal(b, "__acr_rt_make_ref")) {
+      return ["rt_acr_make_ref", "actors", 0n];
     } else if (al_equal(b, "__acr_rt_monotonic_ns")) {
       return ["rt_acr_monotonic_ns", "io", 1n];
     } else if (al_equal(b, "__acr_rt_tcp_listen")) {

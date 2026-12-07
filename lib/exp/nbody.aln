@@ -107,12 +107,18 @@
   (def nbody-yoshida4 ((s NbodyState) (dt f64) (steps int) (eps f64) (theta f64) (lim tr/NbodyLimits)) -> (r/Result NbodyState str)
     (integrate s dt steps eps theta lim t))
 
+  ;; Scalar absolute value for intermediate underflow guards in diagnostics.
+  (def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
   ;; Sum kinetic energy in input order without an architecture-dependent SIMD reduction.
   (def- kinetic ((v f64-vec) (m f64-vec) (i i64) (j i64) (a f64)) -> f64
     (if (fx= i (len m)) a
-      (let ((x (f64-vec-ref v j)) (y (f64-vec-ref v (fx+ j 1))) (z (f64-vec-ref v (fx+ j 2))))
-        (kinetic v m (fx+ i 1) (fx+ j 3)
-                 (f64+ a (f64* (f64* 0.5 (f64-vec-ref m i)) (f64+ (f64+ (f64* x x) (f64* y y)) (f64* z z))))))))
+      (let* ((x (f64-vec-ref v j)) (y (f64-vec-ref v (fx+ j 1))) (z (f64-vec-ref v (fx+ j 2)))
+             (mi (f64-vec-ref m i)) (v2 (f64+ (f64+ (f64* x x) (f64* y y)) (f64* z z)))
+             (term (if (or (f64> v2 1.0e-300) (f64= mi 0.0) (and (f64= x 0.0) (f64= y 0.0) (f64= z 0.0)))
+                     (f64* (f64* mi v2) 0.5)
+                     (f64* 0.5 (f64+ (f64+ (f64* (f64* mi x) x) (f64* (f64* mi y) y)) (f64* (f64* mi z) z))))))
+        (kinetic v m (fx+ i 1) (fx+ j 3) (f64+ a term)))))
 
   ;; Add each unordered Plummer pair once, independent of the force backend.
   (def- energy-pairs ((q f64-vec) (m f64-vec) (e2 f64) (i i64) (j i64) (a f64)) -> f64
@@ -124,9 +130,13 @@
               (x (f64- (f64-vec-ref q v) (f64-vec-ref q u)))
               (y (f64- (f64-vec-ref q (fx+ v 1)) (f64-vec-ref q (fx+ u 1))))
               (z (f64- (f64-vec-ref q (fx+ v 2)) (f64-vec-ref q (fx+ u 2))))
-              (s (f64+ (f64+ (f64+ (f64* x x) (f64* y y)) (f64* z z)) e2)))
-         (energy-pairs q m e2 i (fx+ j 1)
-                       (f64- a (f64/ (f64* (f64-vec-ref m i) (f64-vec-ref m j)) (f64sqrt s))))))))
+              (s (f64+ (f64+ (f64+ (f64* x x) (f64* y y)) (f64* z z)) e2))
+              (mi (f64-vec-ref m i)) (mj (f64-vec-ref m j)) (prod (f64* mi mj))
+              (term (if (or (not (f64< prod 2.2250738585072014e-308)) (f64= mi 0.0) (f64= mj 0.0))
+                      (f64/ prod (f64sqrt s))
+                      (let ((hi (if (f64> mi mj) mi mj)) (lo (if (f64> mi mj) mj mi)))
+                        (f64* lo (f64/ hi (f64sqrt s)))))))
+         (energy-pairs q m e2 i (fx+ j 1) (f64- a term))))))
 
   ;; Return a finite scalar or a checked numerical overflow.
   (def- finite-result ((x f64)) -> (r/Result f64 str)
@@ -151,6 +161,13 @@
                              (energy-pairs (nbodystate-positions s) m (f64* eps eps) 0 1 0.0))))
       (r/Err "nbody: invalid state, softening or limits")))
 
+  ;; Compute mass*(a*b - c*d) without losing subnormal cross terms when mass > 1.
+  (def- cross-term ((mass f64) (a f64) (b f64) (c f64) (d f64)) -> f64
+    (let ((ab (f64* a b)) (cd (f64* c d)))
+      (if (or (f64> (absf ab) 1.0e-300) (f64> (absf cd) 1.0e-300) (not (f64> mass 1.0)))
+        (f64* mass (f64- ab cd))
+        (f64- (f64* (f64* mass a) b) (f64* (f64* mass c) d)))))
+
   ;; Accumulate translation or rotation generators about the coordinate origin.
   (def- moment ((q f64-vec) (v f64-vec) (m f64-vec) (angular bool) (i i64) (j i64)
                 (a f64) (b f64) (c f64)) -> f64-vec
@@ -159,9 +176,9 @@
         (if angular
           (let ((rx (f64-vec-ref q j)) (ry (f64-vec-ref q (fx+ j 1))) (rz (f64-vec-ref q (fx+ j 2))))
             (moment q v m angular (fx+ i 1) (fx+ j 3)
-                    (f64+ a (f64* mass (f64- (f64* ry z) (f64* rz w))))
-                    (f64+ b (f64* mass (f64- (f64* rz u) (f64* rx z))))
-                    (f64+ c (f64* mass (f64- (f64* rx w) (f64* ry u))))))
+                    (f64+ a (cross-term mass ry z rz w))
+                    (f64+ b (cross-term mass rz u rx z))
+                    (f64+ c (cross-term mass rx w ry u))))
           (moment q v m angular (fx+ i 1) (fx+ j 3) (f64+ a (f64* mass u)) (f64+ b (f64* mass w)) (f64+ c (f64* mass z)))))))
 
   ;; Share state validation and finite-output checking for the two vector diagnostics.

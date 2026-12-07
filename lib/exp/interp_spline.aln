@@ -10,17 +10,47 @@
 
 (module exp.interp_spline
   (export Spline1D spline1d-p spline1d-x spline1d-c spline1d-extrapolate
-          interp-max-knots node-slopes
+          interp-max-knots node-slopes interp-cubic-slopes
           cubic-spline cubic-spline-bc hermite-spline pchip akima makima
-          spline-eval spline-eval-vec spline-deriv spline-deriv-vec spline-integrate spline-find)
+          spline-eval spline-eval-vec spline-deriv spline-deriv-vec spline-integrate spline-find
+          InterpLimits interp-limits interp-default-limits interp-lane-cap interp-axis-valid?
+          interp-cubic-spline interp-pchip interp-akima interp-spline-at interp-spline-batch
+          interp-spline-antiderivative interp-spline-integral)
 
   (import result :as res)
 
-  ;; Piecewise cubic: knots x (n lanes) and 4 PPoly coefficients per interval (lanes 4i..4i+3: s^3, s^2, s, 1).
+  ;; The lane budget applies to each packed input and derived buffer, before allocation.
+  (struct InterpLimits (lanes int))
+
+  ;; Reads a raw slot only after its caller has established the vector extent.
+  (def- (slot shape field) ((v shape) (i i64)) -> field
+    (let ((j 1)) (vec-ref (vec-ref (vec 0 v) j) i)))
+
+  ;; Returns zero for malformed policies, including forged tags, types and wide values.
+  (def (interp-lane-cap a) ((limits a)) -> i64
+    (if (and (vecp limits) (fx= (len limits) 2) (eq (slot limits 0) '__struct_exp.interp_spline/interplimits))
+      (let ((n (slot limits 1))) (if (and (fixnump n) (fx> n 0) (fx<= n 33554432)) (fx+ n 0) 0))
+      0))
+
+  ;; Rejects over-wide or out-of-range policies without narrowing them to fixnums.
+  (def interp-limits ((lanes int)) -> (res/Result InterpLimits str)
+    (if (and (fixnump lanes) (fx> lanes 0) (fx<= lanes 33554432))
+      (res/Ok (make-interplimits lanes)) (res/Err "interp: invalid lane limit")))
+
+  ;; The default permits a 128^2 bicubic grid or a dense 400-center RBF fit.
+  (def interp-default-limits () -> InterpLimits (make-interplimits 1048576))
+
+  ;; Knots and PPoly coefficients (descending powers); mode controls behavior off the knot domain.
   (struct Spline1D
-    (x f64-vec)
-    (c f64-vec)
-    (extrapolate bool))
+    (knots f64-vec)
+    (coefs f64-vec)
+    (mode sym)
+    (limits InterpLimits)
+    (samples f64-vec))
+
+  ;; Backward-compatible test for ordinary end-polynomial extrapolation.
+  (def (spline1d-extrapolate a) ((sp a)) -> bool
+    (and (spline-valid? sp) (extrapolates? (slot sp 3))))
 
   ;; Largest knot count: 4 * (n - 1) coefficient lanes must fit the runtime vector cap.
   (def interp-max-knots () -> i64 8388609)
@@ -28,6 +58,13 @@
   ;; Returns t iff x is neither NaN nor an infinity.
   (def- finite-p ((x f64)) -> bool
     (f64= (f64- x x) 0.0))
+
+  ;; Fast finite certificate for a packed array, with a fallback if the reduction overflows.
+  (def- vec-finite? ((v f64-vec)) -> bool
+    (or (finite-p (f64-vec-sum v)) (all-finite v 0 (f64-vec-len v))))
+
+  ;; Both an ordinary cubic and a PCHIP continue the end polynomials outside the domain.
+  (def- extrapolates? ((mode sym)) -> bool (or (eq mode 'extrapolate) (eq mode 'pchip)))
 
   ;; Magnitude of x.
   (def- absf ((x f64)) -> f64
@@ -45,8 +82,36 @@
   (def- increasing ((x f64-vec) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
-      ((not (f64> (f64-vec-ref x i) (f64-vec-ref x (fx- i 1)))) nil)
+      ((let ((w (f64- (f64-vec-ref x i) (f64-vec-ref x (fx- i 1)))))
+         (not (and (finite-p w) (f64> w 0.0)))) nil)
       (t (increasing x (fx+ i 1) n))))
+
+  ;; Reads axis endpoints only after checking the extent, then certifies all interval widths.
+  (def interp-axis-valid? ((x f64-vec) (min-count int) (cap int)) -> bool
+    (let ((n (f64-vec-len x)))
+      (and (fixnump min-count) (fixnump cap) (fx>= n 2) (fx>= n min-count) (fx<= n cap)
+           (finite-p (f64-vec-ref x 0)) (increasing x 1 n))))
+
+  ;; Revalidate records before use; parse-lisp can synthesize their tagged vectors.
+  (def- (spline-valid? a) ((sp a)) -> bool
+    (and (vecp sp) (fx= (len sp) 6) (eq (slot sp 0) '__struct_exp.interp_spline/spline1d)
+         (let* ((x (slot sp 1)) (c (slot sp 2)) (mode (slot sp 3)) (cap (interp-lane-cap (slot sp 4))) (y (slot sp 5)))
+           (and (or (extrapolates? mode) (eq mode 'error) (eq mode 'periodic))
+                (f64-vecp x) (f64-vecp c) (f64-vecp y) (interp-axis-valid? x 2 cap)
+                (fx= (f64-vec-len y) (f64-vec-len x))
+                (or (not (eq mode 'periodic)) (and (fx>= (f64-vec-len x) 4)
+                  (finite-p (f64- (f64-vec-ref x (fx- (f64-vec-len x) 1)) (f64-vec-ref x 0)))
+                  (f64= (f64-vec-ref y 0) (f64-vec-ref y (fx- (f64-vec-len y) 1)))))
+                (fx= (f64-vec-len c) (fx* 4 (fx- (f64-vec-len x) 1)))
+                (fx<= (f64-vec-len c) cap) (vec-finite? c) (vec-finite? y)))))
+
+  ;; Legacy inspection returns an empty vector for a malformed record, not a raise.
+  (def (spline1d-x a) ((sp a)) -> f64-vec
+    (if (spline-valid? sp) (slot sp 1) (f64-vec-make 0 0.0)))
+
+  ;; Legacy coefficient inspection uses the same shape and extent checks as evaluation.
+  (def (spline1d-c a) ((sp a)) -> f64-vec
+    (if (spline-valid? sp) (slot sp 2) (f64-vec-make 0 0.0)))
 
   ;; Validates knots and values shared by every builder (min-n is the method's smallest knot count).
   (def- check-xy ((x f64-vec) (y f64-vec) (min-n i64)) -> (res/Result i64 str)
@@ -89,14 +154,14 @@
           (fx+ i 1) m))))
 
   ;; Builds a Spline1D from validated knots, values and node derivatives (Err on coefficient overflow).
-  (def- from-derivs ((x f64-vec) (y f64-vec) (d f64-vec) (extrap bool)) -> (res/Result Spline1D str)
+  (def- from-derivs ((x f64-vec) (y f64-vec) (d f64-vec) (mode sym)) -> (res/Result Spline1D str)
     (let* ((n (f64-vec-len x))
            (m (fx- n 1))
            (dx (widths x y (f64-vec-make m 0.0) 0 m))
            (sl (slopes y dx (f64-vec-make m 0.0) 0 m))
            (c (hermite-coefs y d dx sl (f64-vec-make (fx* 4 m) 0.0) 0 m)))
       (if (all-finite c 0 (fx* 4 m))
-        (res/Ok (make-spline1d x c extrap))
+        (res/Ok (make-spline1d x c mode (make-interplimits 33554432) y))
         (res/Err "interp: spline coefficients overflow"))))
 
   ;; Binary search for the largest i in [lo, hi] with x[i] <= v.
@@ -108,10 +173,10 @@
 
   ;; scipy find_interval: interval index for v (0 below the first knot, n - 2 at or above the last), trying the
   ;; hint and its successor before a binary search; -1 for NaN or (without extrapolation) an outside point.
-  (def spline-find ((x f64-vec) (v f64) (hint i64) (extrap bool)) -> i64
+  (def spline-find ((x f64-vec) (v f64) (hint int) (extrap bool)) -> i64
     (let ((n (f64-vec-len x)))
       (cond
-        ((not (f64= v v)) -1)
+        ((or (fx< n 2) (not (finite-p v)) (not (fixnump hint))) -1)
         ((or (f64< v (f64-vec-ref x 0)) (f64> v (f64-vec-ref x (fx- n 1))))
          (cond ((not extrap) -1) ((f64< v (f64-vec-ref x 0)) 0) (t (fx- n 2))))
         ((not (f64< v (f64-vec-ref x (fx- n 1)))) (fx- n 2))
@@ -133,42 +198,86 @@
         ((fx= order 3) (f64* 6.0 c0))
         (t 0.0))))
 
-  ;; Evaluates derivative `order` at v with an interval hint, returning (value . interval).
-  (def- eval-hint ((sp Spline1D) (v f64) (order i64) (hint i64)) -> (pair f64 i64)
-    (let* ((x (spline1d-x sp))
-           (i (spline-find x v hint (spline1d-extrapolate sp))))
-      (if (fx< i 0)
-        (cons (f64/ 0.0 0.0) hint)
-        (cons (poly-at (spline1d-c sp) i (f64- v (f64-vec-ref x i)) order) i))))
+  ;; Keeps periodic subtraction and conversion bounded even for extreme finite queries.
+  (def- period-split ((x f64-vec) (v f64)) -> (pair f64 f64)
+    (let* ((lo (f64-vec-ref x 0)) (hi (f64-vec-ref x (fx- (f64-vec-len x) 1)))
+           (h (f64- hi lo)) (offset (f64- v lo)) (ratio (f64/ offset h)))
+      (cond
+        ((and (not (f64< v lo)) (f64< v hi)) (cons v 0.0))
+        ((not (and (finite-p h) (f64> h 0.0) (f64< (absf ratio) 4503599627370496.0)))
+         (cons (f64/ 0.0 0.0) 0.0))
+        (t (let* ((tr (f64 (f64->int ratio))) (q (if (f64> tr ratio) (f64- tr 1.0) tr))
+                  (r (f64- offset (f64* q h))))
+             (cond ((f64< r 0.0) (cons (f64+ hi r) (f64- q 1.0)))
+                   ((not (f64< r h)) (cons (f64+ lo (f64- r h)) (f64+ q 1.0)))
+                   (t (cons (f64+ lo r) q))))))))
 
-  ;; Evaluates the spline at v (NaN for NaN input or, without extrapolation, outside the knots).
-  (def spline-eval ((sp Spline1D) (v f64)) -> f64
-    (car (eval-hint sp v 0 0)))
+  ;; Leaves ordinary extrapolation untouched and wraps periodic splines into one cycle.
+  (def- eval-coordinate ((x f64-vec) (mode sym) (v f64)) -> f64
+    (if (eq mode 'periodic) (car (period-split x v)) v))
 
-  ;; Evaluates derivative `order` (1 = slope, 2 = curvature, 3 = jerk, >3 = 0) at v.
-  (def spline-deriv ((sp Spline1D) (v f64) (order i64)) -> f64
-    (if (fx< order 0) (f64/ 0.0 0.0) (car (eval-hint sp v order 0))))
+  ;; Rounds an in-domain PCHIP value into its exact sample interval, never past either endpoint.
+  (def- pchip-value ((x f64-vec) (c f64-vec) (y f64-vec) (i i64) (q f64) (base f64)) -> f64
+    (let* ((j (fx+ i 1)) (last (f64-vec-ref x j)) (v (poly-at c i (f64- q base) 0)))
+      (if (or (f64< q base) (f64> q last) (not (finite-p v))) v
+        (let* ((a (f64-vec-ref y i)) (b (f64-vec-ref y j)) (up (f64< a b))
+               (lo (if up a b)) (hi (if up b a)))
+          (cond ((f64= q base) a) ((f64= q last) b) ((f64< v lo) lo) ((f64> v hi) hi) (t v))))))
 
-  ;; Batch evaluation loop carrying the interval hint between consecutive points (no per-point allocation).
-  (def- eval-loop ((sp Spline1D) (xs f64-vec) (out !f64-vec) (i i64) (order i64) (hint i64)) -> f64-vec
-    (if (fx>= i (f64-vec-len xs))
-      out
-      (let* ((v (f64-vec-ref xs i))
-             (x (spline1d-x sp))
-             (j (spline-find x v hint (spline1d-extrapolate sp))))
+  ;; Keeps derivatives analytic while clipping only final in-domain PCHIP value roundoff.
+  (def- interval-value ((x f64-vec) (c f64-vec) (y f64-vec) (mode sym) (q f64) (i i64) (order i64)) -> f64
+    (let ((base (f64-vec-ref x i)))
+      (if (and (fx= order 0) (eq mode 'pchip)) (pchip-value x c y i q base)
+        (poly-at c i (f64- q base) order))))
+
+  ;; Evaluates a validated spline; NaN is internal and converted to Err at checked boundaries.
+  (def- eval-one ((x f64-vec) (c f64-vec) (y f64-vec) (mode sym) (v f64) (order i64)) -> f64
+    (let* ((q (eval-coordinate x mode v)) (i (spline-find x q 0 (extrapolates? mode))))
+      (if (fx< i 0) (f64/ 0.0 0.0) (interval-value x c y mode q i order))))
+
+  ;; A nonnegative fixnum order is allowed; derivatives past degree three are zero.
+  (def (interp-spline-at a) ((sp a) (v f64) (order int)) -> (res/Result f64 str)
+    (if (and (fixnump order) (fx>= order 0) (finite-p v) (spline-valid? sp))
+      (let ((out (eval-one (slot sp 1) (slot sp 2) (slot sp 5) (slot sp 3) v (fx+ order 0))))
+        (if (finite-p out) (res/Ok out) (res/Err "interp: query outside domain or overflow")))
+      (res/Err "interp: invalid spline, coordinate or derivative order")))
+
+  ;; Carries the previous interval as a hint, avoiding search for adjacent sorted points.
+  (def- eval-loop ((x f64-vec) (c f64-vec) (y f64-vec) (mode sym) (xs f64-vec) (out !f64-vec)
+                   (i i64) (order i64) (hint i64)) -> f64-vec
+    (if (fx>= i (f64-vec-len xs)) out
+      (let* ((q (eval-coordinate x mode (f64-vec-ref xs i)))
+             (j (spline-find x q hint (extrapolates? mode))))
         (if (fx< j 0)
-          (eval-loop sp xs (f64-vec-set out i (f64/ 0.0 0.0)) (fx+ i 1) order hint)
-          (eval-loop sp xs (f64-vec-set out i (poly-at (spline1d-c sp) j (f64- v (f64-vec-ref x j)) order)) (fx+ i 1) order j)))))
+          (eval-loop x c y mode xs (f64-vec-set out i (f64/ 0.0 0.0)) (fx+ i 1) order hint)
+          (eval-loop x c y mode xs (f64-vec-set out i (interval-value x c y mode q j order))
+                     (fx+ i 1) order j)))))
 
-  ;; Evaluates the spline at every lane of xs (sorted batches walk the intervals in O(n + m)).
-  (def spline-eval-vec ((sp Spline1D) (xs f64-vec)) -> f64-vec
-    (eval-loop sp xs (f64-vec-make (f64-vec-len xs) 0.0) 0 0 0))
+  ;; Validates the spline once for a contiguous batch and rejects a nonfinite result atomically.
+  (def (interp-spline-batch a) ((sp a) (xs f64-vec) (order int)) -> (res/Result f64-vec str)
+    (if (and (fixnump order) (fx>= order 0) (spline-valid? sp)
+             (fx<= (f64-vec-len xs) (interp-lane-cap (slot sp 4))))
+      (let* ((n (f64-vec-len xs)) (out (eval-loop (slot sp 1) (slot sp 2) (slot sp 5) (slot sp 3) xs (f64-vec-make n 0.0) 0 (fx+ order 0) 0)))
+        (if (vec-finite? out) (res/Ok out) (res/Err "interp: query outside domain or overflow")))
+      (res/Err "interp: invalid spline, batch size or derivative order")))
 
-  ;; Evaluates derivative `order` at every lane of xs.
-  (def spline-deriv-vec ((sp Spline1D) (xs f64-vec) (order i64)) -> f64-vec
-    (if (fx< order 0)
-      (f64-vec-make (f64-vec-len xs) (f64/ 0.0 0.0))
-      (eval-loop sp xs (f64-vec-make (f64-vec-len xs) 0.0) 0 order 0)))
+  ;; Retains the historical NaN sentinel; new callers should use interp-spline-at.
+  (def (spline-deriv a) ((sp a) (v f64) (order int)) -> f64
+    (match (interp-spline-at sp v order) ((res/Ok out) out) ((res/Err _) (f64/ 0.0 0.0))))
+
+  ;; Legacy scalar value query with a NaN sentinel.
+  (def (spline-eval a) ((sp a) (v f64)) -> f64 (spline-deriv sp v 0))
+
+  ;; Legacy batch preserves a NaN per invalid coordinate and uses an empty sentinel for a bad record.
+  (def (spline-deriv-vec a) ((sp a) (xs f64-vec) (order int)) -> f64-vec
+    (if (and (spline-valid? sp) (fx<= (f64-vec-len xs) (interp-lane-cap (slot sp 4))))
+      (if (and (fixnump order) (fx>= order 0))
+        (eval-loop (slot sp 1) (slot sp 2) (slot sp 5) (slot sp 3) xs (f64-vec-make (f64-vec-len xs) 0.0) 0 (fx+ order 0) 0)
+        (f64-vec-make (f64-vec-len xs) (f64/ 0.0 0.0)))
+      (f64-vec-make 0 0.0)))
+
+  ;; Legacy value batch with one NaN per invalid coordinate.
+  (def (spline-eval-vec a) ((sp a) (xs f64-vec)) -> f64-vec (spline-deriv-vec sp xs 0))
 
   ;; Antiderivative of interval i's cubic from offset 0 to s.
   (def- poly-int ((c f64-vec) (i i64) (s f64)) -> f64
@@ -182,26 +291,39 @@
   (def- int-span ((x f64-vec) (c f64-vec) (i i64) (j i64) (acc f64)) -> f64
     (if (fx>= i j) acc (int-span x c (fx+ i 1) j (f64+ acc (poly-int c i (f64- (f64-vec-ref x (fx+ i 1)) (f64-vec-ref x i)))))))
 
-  ;; Exact integral over [a, b] (sign flips for b < a); Err for non-finite bounds or, without extrapolation,
-  ;; bounds outside the knots.
-  (def spline-integrate ((sp Spline1D) (a f64) (b f64)) -> (res/Result f64 str)
-    (let* ((x (spline1d-x sp))
-           (c (spline1d-c sp))
-           (lo (if (f64< b a) b a))
-           (hi (if (f64< b a) a b))
-           (sign (if (f64< b a) -1.0 1.0))
-           (ia (spline-find x lo 0 (spline1d-extrapolate sp)))
-           (ib (spline-find x hi 0 (spline1d-extrapolate sp))))
-      (cond
-        ((not (and (finite-p a) (finite-p b))) (res/Err "interp: integration bounds must be finite"))
-        ((or (fx< ia 0) (fx< ib 0)) (res/Err "interp: integration bounds outside the knots (extrapolation disabled)"))
-        (t
-         (let* ((xa (f64-vec-ref x ia))
-                (xb (f64-vec-ref x ib))
-                (v (if (fx= ia ib)
-                     (f64- (poly-int c ia (f64- hi xa)) (poly-int c ia (f64- lo xa)))
-                     (f64+ (f64- (int-span x c ia ib 0.0) (poly-int c ia (f64- lo xa))) (poly-int c ib (f64- hi xb))))))
-           (if (finite-p v) (res/Ok (f64* sign v)) (res/Err "interp: integral overflow")))))))
+  ;; Integrates between two coordinates already within the selected polynomial domain.
+  (def- definite ((x f64-vec) (c f64-vec) (lo f64) (hi f64) (ex bool)) -> f64
+    (let ((ia (spline-find x lo 0 ex)) (ib (spline-find x hi 0 ex)))
+      (if (or (fx< ia 0) (fx< ib 0)) (f64/ 0.0 0.0)
+        (let* ((a (poly-int c ia (f64- lo (f64-vec-ref x ia))))
+               (b (poly-int c ib (f64- hi (f64-vec-ref x ib)))))
+          (if (fx= ia ib) (f64- b a) (f64+ (f64- (int-span x c ia ib 0.0) a) b))))))
+
+  ;; Integrates a cyclic spline as a whole-period contribution and no more than two partial spans.
+  (def- periodic-definite ((x f64-vec) (c f64-vec) (lo f64) (hi f64)) -> f64
+    (let* ((a (period-split x lo)) (b (period-split x hi)) (turns (f64- (cdr b) (cdr a)))
+           (first (f64-vec-ref x 0)) (last (f64-vec-ref x (fx- (f64-vec-len x) 1))))
+      (if (f64= turns 0.0) (definite x c (car a) (car b) nil)
+        (let ((parts (f64+ (definite x c (car a) last nil) (definite x c first (car b) nil))))
+          (if (f64= turns 1.0) parts
+            (f64+ parts (f64* (f64- turns 1.0) (definite x c first last nil))))))))
+
+  ;; Exact bounded integral, including reversed intervals and periodic continuation.
+  (def (interp-spline-integral a) ((sp a) (a f64) (b f64)) -> (res/Result f64 str)
+    (if (not (and (finite-p a) (finite-p b) (spline-valid? sp))) (res/Err "interp: invalid spline or bounds")
+      (let* ((rev (f64< b a)) (lo (if rev b a)) (hi (if rev a b))
+             (x (slot sp 1)) (c (slot sp 2)) (mode (slot sp 3))
+             (v (if (eq mode 'periodic) (periodic-definite x c lo hi) (definite x c lo hi (extrapolates? mode)))))
+        (if (finite-p v) (res/Ok (if rev (f64- 0.0 v) v)) (res/Err "interp: bounds outside domain or overflow")))))
+
+  ;; The exact antiderivative has its integration constant fixed at the first knot.
+  (def (interp-spline-antiderivative a) ((sp a) (v f64)) -> (res/Result f64 str)
+    (if (spline-valid? sp) (interp-spline-integral sp (f64-vec-ref (slot sp 1) 0) v)
+      (res/Err "interp: invalid spline")))
+
+  ;; Backward-compatible name for exact integration.
+  (def (spline-integrate a) ((sp a) (a f64) (b f64)) -> (res/Result f64 str)
+    (interp-spline-integral sp a b))
 
   ;; ---------------------------------------------------------------------------
   ;; Cubic spline node slopes (scipy CubicSpline) via one Thomas solve
@@ -276,7 +398,7 @@
   ;; Node slopes of the scipy CubicSpline with boundary kinds lk/rk (0 not-a-knot, 1 first, 2 second derivative)
   ;; and values lv/rv on validated knots; n == 2 turns not-a-knot into the secant slope and n == 3 with both ends
   ;; not-a-knot gives the interpolating parabola.
-  (def node-slopes ((x f64-vec) (y f64-vec) (lk i64) (lv f64) (rk i64) (rv f64)) -> f64-vec
+  (def- node-slopes-core ((x f64-vec) (y f64-vec) (lk i64) (lv f64) (rk i64) (rv f64)) -> f64-vec
     (let* ((n (f64-vec-len x))
            (m (fx- n 1))
            (dx (widths x y (f64-vec-make m 0.0) 0 m))
@@ -300,17 +422,17 @@
 
   ;; Builds a cubic spline with boundary kinds lk/rk (0 not-a-knot, 1 first derivative, 2 second derivative)
   ;; and boundary values lv/rv (scipy CubicSpline with bc_type ((k, v), (k, v)) or 'not-a-knot').
-  (def cubic-spline-bc ((x f64-vec) (y f64-vec) (lk i64) (lv f64) (rk i64) (rv f64)) -> (res/Result Spline1D str)
+  (def cubic-spline-bc ((x f64-vec) (y f64-vec) (lk int) (lv f64) (rk int) (rv f64)) -> (res/Result Spline1D str)
     (match (check-xy x y 2)
       ((res/Err e) (res/Err e))
       ((res/Ok n)
        (cond
-         ((or (fx< lk 0) (fx> lk 2) (fx< rk 0) (fx> rk 2)) (res/Err "interp: boundary kind must be 0, 1 or 2"))
+         ((not (and (fixnump lk) (fixnump rk) (fx>= lk 0) (fx<= lk 2) (fx>= rk 0) (fx<= rk 2))) (res/Err "interp: boundary kind must be 0, 1 or 2"))
          ((not (and (finite-p lv) (finite-p rv))) (res/Err "interp: boundary values must be finite"))
          (t
-          (let ((d (node-slopes x y lk lv rk rv)))
+          (let ((d (node-slopes-core x y (fx+ lk 0) lv (fx+ rk 0) rv)))
             (if (all-finite d 0 n)
-              (from-derivs x y d t)
+              (from-derivs x y d 'extrapolate)
               (res/Err "interp: spline slope system overflow or singular"))))))))
 
   ;; Builds a cubic spline with bc 'not-a-knot (scipy default), 'natural (zero second derivatives) or 'clamped
@@ -328,7 +450,7 @@
       ((res/Err e) (res/Err e))
       ((res/Ok n)
        (if (and (fx= (f64-vec-len dydx) n) (all-finite dydx 0 n))
-         (from-derivs x y dydx t)
+         (from-derivs x y dydx 'extrapolate)
          (res/Err "interp: derivatives must be finite with one per knot")))))
 
   ;; ---------------------------------------------------------------------------
@@ -365,14 +487,14 @@
               (dx (widths x y (f64-vec-make m 0.0) 0 m))
               (sl (slopes y dx (f64-vec-make m 0.0) 0 m)))
          (if (fx= n 2)
-           (from-derivs x y (f64-vec-make 2 (f64-vec-ref sl 0)) t)
+           (from-derivs x y (f64-vec-make 2 (f64-vec-ref sl 0)) 'pchip)
            (let* ((d0 (pchip-interior dx sl (f64-vec-make n 0.0) 1 n))
                   (d1 (f64-vec-set d0 0 (pchip-edge (f64-vec-ref dx 0) (f64-vec-ref dx 1) (f64-vec-ref sl 0) (f64-vec-ref sl 1))))
                   (d2 (f64-vec-set d1 (fx- n 1)
                         (pchip-edge (f64-vec-ref dx (fx- m 1)) (f64-vec-ref dx (fx- m 2)) (f64-vec-ref sl (fx- m 1))
                                     (f64-vec-ref sl (fx- m 2))))))
              (if (all-finite d2 0 n)
-               (from-derivs x y d2 t)
+               (from-derivs x y d2 'pchip)
                (res/Err "interp: pchip derivative overflow"))))))))
 
   ;; Extended Akima slope array m (n + 3 lanes): secants in lanes 2..n, two linear extrapolations at each end.
@@ -403,14 +525,15 @@
       (let* ((w (akima-w m i mod-p)) (s (f64+ (car w) (cdr w))))
         (akima-max m (fx+ i 1) n mod-p (if (f64> s best) s best)))))
 
-  ;; Akima node derivatives: weighted slope where f1 + f2 is significant, else the mean of the outer slopes.
+  ;; Normalize the weights before multiplying by a slope so the products do not square its magnitude.
   (def- akima-d ((m f64-vec) (d !f64-vec) (i i64) (n i64) (mod-p bool) (thr f64)) -> f64-vec
     (if (fx>= i n)
       d
       (let* ((w (akima-w m i mod-p))
              (f12 (f64+ (car w) (cdr w)))
              (v (if (f64> f12 thr)
-                  (f64/ (f64+ (f64* (car w) (f64-vec-ref m (fx+ i 1))) (f64* (cdr w) (f64-vec-ref m (fx+ i 2)))) f12)
+                  (f64+ (f64* (f64/ (car w) f12) (f64-vec-ref m (fx+ i 1)))
+                        (f64* (f64/ (cdr w) f12) (f64-vec-ref m (fx+ i 2))))
                   (f64* 0.5 (f64+ (f64-vec-ref m (fx+ i 3)) (f64-vec-ref m i))))))
         (akima-d m (f64-vec-set d i v) (fx+ i 1) n mod-p thr))))
 
@@ -423,18 +546,106 @@
               (dx (widths x y (f64-vec-make m 0.0) 0 m))
               (sl (slopes y dx (f64-vec-make m 0.0) 0 m)))
          (if (fx= n 2)
-           (from-derivs x y (f64-vec-make 2 (f64-vec-ref sl 0)) nil)
+           (from-derivs x y (f64-vec-make 2 (f64-vec-ref sl 0)) 'error)
            (let* ((me (akima-ext sl n))
                   (thr (f64* 1.0e-9 (akima-max me 0 n mod-p 0.0)))
                   (d (akima-d me (f64-vec-make n 0.0) 0 n mod-p thr)))
              (if (all-finite d 0 n)
-               (from-derivs x y d nil)
+               (from-derivs x y d 'error)
                (res/Err "interp: akima derivative overflow"))))))))
 
   ;; Builds the Akima interpolant (scipy Akima1DInterpolator, method 'akima'); NaN outside the knots.
   (def akima ((x f64-vec) (y f64-vec)) -> (res/Result Spline1D str)
     (akima-impl x y nil))
 
-  ;; Builds the modified Akima (makima) interpolant (scipy method 'makima'); NaN outside the knots.
+  ;; Builds modified Akima (SciPy method 'makima'); the legacy query uses NaN outside the knots.
   (def makima ((x f64-vec) (y f64-vec)) -> (res/Result Spline1D str)
-    (akima-impl x y t)))
+    (akima-impl x y t))
+
+  ;; Positive extents certify every 1D allocation, including the coefficient and Akima buffers.
+  (def- (spline-budget? a) ((x f64-vec) (cap-policy a) (extra i64)) -> bool
+    (let ((n (f64-vec-len x)) (cap (interp-lane-cap cap-policy)))
+      (and (fx>= n 2) (fx<= (fx+ n extra) cap) (fx<= (fx- n 1) (fx/ cap 4)))))
+
+  ;; Remembers the validated policy for later checked batch allocations.
+  (def- (with-policy a) ((r (res/Result Spline1D str)) (limits a)) -> (res/Result Spline1D str)
+    (match r
+      ((res/Err e) (res/Err e))
+      ((res/Ok sp) (res/Ok (make-spline1d (spline1d-knots sp) (spline1d-coefs sp) (spline1d-mode sp)
+                             (make-interplimits (interp-lane-cap limits)) (spline1d-samples sp))))))
+
+  ;; Appends the first slope so adjacent endpoint polynomials share exactly the same derivative.
+  (def- close-cycle ((s f64-vec) (z f64-vec) (c f64) (out !f64-vec) (i i64) (m i64)) -> f64-vec
+    (if (fx= i m) (f64-vec-set out i (f64-vec-ref out 0))
+      (close-cycle s z c (f64-vec-set out i (f64- (f64-vec-ref s i) (f64* c (f64-vec-ref z i)))) (fx+ i 1) m)))
+
+  ;; Sherman-Morrison reduction of the two cyclic corner entries to two tridiagonal solves.
+  (def- periodic-slopes ((dx f64-vec) (sl f64-vec) (m i64)) -> f64-vec
+    (let* ((last (fx- m 1)) (h0 (f64-vec-ref dx 0)) (hl (f64-vec-ref dx last))
+           (beta (f64-vec-ref dx (fx- last 1))) (diag0 (f64* 2.0 (f64+ h0 hl))) (gamma (f64- 0.0 diag0))
+           (rows (interior-rows dx sl (f64-vec-make m 0.0) (f64-vec-make m 0.0)
+                   (f64-vec-make m 0.0) (f64-vec-make m 0.0) 1 (fx+ m 1)))
+           (ratio (f64/ h0 gamma))
+           (dg (f64-vec-set (f64-vec-set (at rows 1) 0 (f64- diag0 gamma)) last
+                 (f64- (f64-vec-ref (at rows 1) last) (f64* beta ratio))))
+           (sup (f64-vec-set (at rows 2) 0 hl))
+           (rhs (f64-vec-set (at rows 3) 0
+                   (f64* 3.0 (f64+ (f64* h0 (f64-vec-ref sl last)) (f64* hl (f64-vec-ref sl 0))))))
+           (u (f64-vec-set (f64-vec-set (f64-vec-make m 0.0) 0 gamma) last beta))
+           (s (thomas (at rows 0) dg sup rhs)) (z (thomas (at rows 0) dg sup u))
+           (c (f64/ (f64+ (f64-vec-ref s 0) (f64* ratio (f64-vec-ref s last)))
+                (f64+ (f64+ 1.0 (f64-vec-ref z 0)) (f64* ratio (f64-vec-ref z last))))))
+      (close-cycle s z c (f64-vec-make (fx+ m 1) 0.0) 0 m)))
+
+  ;; A periodic fit needs three independent intervals and identical endpoint values.
+  (def- periodic-spline ((x f64-vec) (y f64-vec)) -> (res/Result Spline1D str)
+    (match (check-xy x y 4)
+      ((res/Err e) (res/Err e))
+      ((res/Ok n)
+       (let ((m (fx- n 1)))
+         (if (not (and (f64= (f64-vec-ref y 0) (f64-vec-ref y m))
+                       (finite-p (f64- (f64-vec-ref x m) (f64-vec-ref x 0)))))
+           (res/Err "interp: periodic endpoints differ or period overflows")
+           (let* ((dx (widths x y (f64-vec-make m 0.0) 0 m))
+                  (sl (slopes y dx (f64-vec-make m 0.0) 0 m)) (d (periodic-slopes dx sl m))
+                  (c (hermite-coefs y d dx sl (f64-vec-make (fx* 4 m) 0.0) 0 m)))
+             (if (all-finite c 0 (f64-vec-len c))
+               (res/Ok (make-spline1d x c 'periodic (make-interplimits 33554432) y))
+               (res/Err "interp: periodic coefficient overflow"))))))))
+
+  ;; Node slopes let tensor builders reuse the same validated one-dimensional boundary system.
+  (def (interp-cubic-slopes a) ((x f64-vec) (y f64-vec) (bc sym) (limits a)) -> (res/Result f64-vec str)
+    (let ((cap (interp-lane-cap limits)) (n (f64-vec-len x)))
+      (if (not (and (interp-axis-valid? x 2 cap) (fx= (f64-vec-len y) n) (all-finite y 0 n)
+                    (or (eq bc 'not-a-knot) (eq bc 'natural) (eq bc 'clamped))))
+        (res/Err "interp: invalid axis, values, limit or spline boundary")
+        (let* ((k (cond ((eq bc 'natural) 2) ((eq bc 'clamped) 1) (t 0)))
+               (d (node-slopes-core x y k 0.0 k 0.0)))
+          (if (all-finite d 0 n) (res/Ok d) (res/Err "interp: spline slope system overflow"))))))
+
+  ;; Legacy explicit boundary slope helper returns an empty vector for unusable data.
+  (def node-slopes ((x f64-vec) (y f64-vec) (lk int) (lv f64) (rk int) (rv f64)) -> f64-vec
+    (if (and (fixnump lk) (fixnump rk) (fx>= lk 0) (fx<= lk 2) (fx>= rk 0) (fx<= rk 2)
+             (finite-p lv) (finite-p rv) (interp-axis-valid? x 2 (interp-max-knots))
+             (fx= (f64-vec-len x) (f64-vec-len y)) (all-finite y 0 (f64-vec-len y)))
+      (let ((d (node-slopes-core x y (fx+ lk 0) lv (fx+ rk 0) rv)))
+        (if (all-finite d 0 (f64-vec-len d)) d (f64-vec-make 0 0.0)))
+      (f64-vec-make 0 0.0)))
+
+  ;; Checked cubic spline entry point, with explicit packed-workspace budget.
+  (def (interp-cubic-spline a) ((x f64-vec) (y f64-vec) (bc sym) (limits a)) -> (res/Result Spline1D str)
+    (if (spline-budget? x limits 0)
+      (with-policy (if (eq bc 'periodic) (periodic-spline x y) (cubic-spline x y bc)) limits)
+      (res/Err "interp: cubic spline extent exceeds limit or is too short")))
+
+  ;; Checked monotone cubic entry point, with explicit packed-workspace budget.
+  (def (interp-pchip a) ((x f64-vec) (y f64-vec) (limits a)) -> (res/Result Spline1D str)
+    (if (spline-budget? x limits 0) (with-policy (pchip x y) limits)
+      (res/Err "interp: PCHIP extent exceeds limit or is too short")))
+
+  ;; Checked Akima/Makima entry point; extrapolation is rejected instead of returning NaN.
+  (def (interp-akima a) ((x f64-vec) (y f64-vec) (method sym) (limits a)) -> (res/Result Spline1D str)
+    (if (and (spline-budget? x limits (if (fx= (f64-vec-len x) 2) 0 3))
+             (or (eq method 'akima) (eq method 'makima)))
+      (with-policy (akima-impl x y (eq method 'makima)) limits)
+      (res/Err "interp: invalid Akima method or allocation extent"))))

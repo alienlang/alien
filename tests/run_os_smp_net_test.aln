@@ -209,16 +209,131 @@
                          (s/join-nonempty (firsts rej) ","))
                     (cat "unexpected rejection: " (cdr (car bad))))))))))
 
-;; Boot, scheduler and shootdown checks of one guest build.
+;; Read an unsigned 16-bit little-endian integer from buf at off.
+(def- u16-le ((buf str) (off i64)) -> i64
+  (fx+ (byte buf off) (fxshl (byte buf (fx+ off 1)) 8)))
+
+;; Read an unsigned 32-bit little-endian integer from buf at off.
+(def- u32-le ((buf str) (off i64)) -> i64
+  (fx+ (byte buf off)
+       (fx+ (fxshl (byte buf (fx+ off 1)) 8)
+            (fx+ (fxshl (byte buf (fx+ off 2)) 16)
+                 (fxshl (byte buf (fx+ off 3)) 24)))))
+
+;; Splice replacement bytes into buf starting at off without changing length.
+(def- patch-bytes ((buf str) (off i64) (rep str)) -> str
+  (cat (sub buf 0 off) rep (sub buf (fx+ off (len rep)) (len buf))))
+
+;; Find the file offset of the nth PT_LOAD program header (0-indexed), or -1.
+(def- find-load-phdr ((buf str) (phoff i64) (i i64) (n i64) (want i64) (seen i64)) -> i64
+  (if (fx>= i n) -1
+    (let ((off (fx+ phoff (fx* i 56))))
+      (if (fx= (u32-le buf off) 1)
+        (if (fx= seen want) off (find-load-phdr buf phoff (fx+ i 1) n want (fx+ seen 1)))
+        (find-load-phdr buf phoff (fx+ i 1) n want seen)))))
+
+;; Compiles and runs vnet_unit_test.c to verify VirtIO 1.2 status, ring disjointness, and descriptor checks.
+(def- check-vnet-unit ((work str)) -> sym (!fs-ro !exec !io)
+  (let ((cc (sh/which "cc"))
+        (src "examples/alien_os/smp_net_x64/vnet_unit_test.c"))
+    (cond
+      ((null cc) (skip "vmm_vnet.h VirtIO 1.2 unit tests" "cc not found"))
+      ((not (sh/exists-p src)) (report nil "vmm_vnet.h VirtIO 1.2 unit tests" (cat src " not found")))
+      (t
+       (let* ((bin (cat work "/vnet_unit_test"))
+              (b (sh/exec-timeout 60 nil
+                   (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" src "-o" bin) nil)))
+         (if (not (fx= (at b 0) 0))
+           (report nil "vmm_vnet.h VirtIO 1.2 unit tests" (cat "build failed: " (at b 2)))
+           (let ((r (sh/exec-timeout 30 nil (list bin) nil)))
+             (report (and (fx= (at r 0) 0) (fx>= (string-find (at r 1) "VNET-UNIT PASS" 0) 0))
+                     "vmm_vnet.h VirtIO 1.2 unit tests"
+                     (if (fx= (at r 0) 0) (s/trim (at r 1)) (cat "rc=" (str (at r 0)) " " (at r 2)))))))))))
+
+;; Verifies kvm_smp_net rejects one malformed kernel ELF image with its expected diagnostic before booting.
+(def- reject-bad-elf ((work str) (idx i64) (img str) (want str)) -> bool (!fs-ro !fs !exec)
+  (let* ((path (cat work "/bad-smp-" (str idx) ".elf"))
+         (_ (write-file path img))
+         (r (sh/exec-timeout 15 nil
+              (list (cat work "/kvm_smp_net") "--kernel" path "--cpus" "1" "--script-text" "halt\n") nil))
+         (err (at r 2)))
+    (and (fx= (at r 0) 1) (fx>= (string-find err "cannot load PVH ELF kernel" 0) 0)
+         (fx>= (string-find err want 0) 0))))
+
+;; Tests kvm_smp_net ELF64 loader rejection of W+X, PA 0 alias, filesz > memsz, and overlapping PT_LOAD.
+(def- check-vmm-elf ((work str)) -> sym (!fs-ro !fs !exec !io)
+  (let* ((raw (read-file (cat work "/smpnet-aos.elf")))
+         (phoff (u32-le raw 32))
+         (phnum (u16-le raw 56))
+         (p0 (find-load-phdr raw phoff 0 phnum 0 0))
+         (p1 (find-load-phdr raw phoff 0 phnum 1 0))
+         (z8 (cat (bytes-u32 0) (bytes-u32 0))))
+    (if (or (fx< p0 0) (fx< p1 0))
+      (report nil "kvm_smp_net ELF64 loader guards" "cannot locate first two PT_LOAD headers")
+      (let ((ok (and (reject-bad-elf work 0 (patch-bytes raw (fx+ p0 4) (bytes-u32 7)) "W+X PT_LOAD")
+                     (reject-bad-elf work 1 (patch-bytes raw (fx+ p0 24) z8) "below page 0x1000")
+                     (reject-bad-elf work 2 (patch-bytes raw (fx+ p0 40) (bytes-u32 1)) "filesz > memsz")
+                     (reject-bad-elf work 3 (patch-bytes raw p1 (sub raw p0 (fx+ p0 56))) "overlapping PT_LOAD"))))
+        (report ok "kvm_smp_net ELF64 loader guards" "W+X, PA 0, filesz>memsz, overlap rejected")))))
+
+;; Verifies live kernel isolation (CR0.TS|MP, SMEP/SMAP, W^X, EFER.SCE=0, page 0 unmapped) across all 4 vCPUs.
+(def- check-prot ((work str) (kind str)) -> sym (!fs-ro !exec !io)
+  (let* ((r (vmm work kind 4 nil "prot\nhalt\n"))
+         (line (line-with (at r 1) "prot "))
+         (ok (and (fx= (at r 0) 0) (fx>= (string-find line "prot ok " 0) 0)
+                  (equal (field line "cpus") "4") (equal (field line "cr0_ts") "1")
+                  (equal (field line "smep") "1") (equal (field line "smap") "1")
+                  (equal (field line "wx") "1") (equal (field line "no_sce") "1")
+                  (equal (field line "page0") "unmapped"))))
+    (report ok (cat kind " 4-vCPU kernel isolation (W^X, page0, CR0.TS, SMEP/SMAP)")
+            (if (fx= (len line) 0) (cat "rc=" (str (at r 0)) " " (at r 2)) line))))
+
+;; 4-vCPU concurrent stress: back-to-back 16-domain rapid preemption (200 us) and 192 TLB shootdowns.
+(def- check-smp-stress ((work str) (kind str)) -> sym (!fs-ro !exec !io)
+  (let* ((r (vmm work kind 4 nil "sched 150 15 200\nshoot 128\nsched 100 15 200\nshoot 64\nhalt\n"))
+         (out (at r 1))
+         (scheds (lines-with out "sched result="))
+         (shoots (lines-with out "shoot result="))
+         (ok (and (fx= (at r 0) 0) (fx= (length scheds) 2) (fx= (length shoots) 2)
+                  (equal (field (car scheds) "result") "ok") (fx> (ifield (car scheds) "min_count") 0)
+                  (fx> (ifield (car scheds) "spin_preempts") 20)
+                  (equal (field (nth 1 scheds) "result") "ok") (fx> (ifield (nth 1 scheds) "min_count") 0)
+                  (equal (field (car shoots) "result") "ok") (fx= (ifield (car shoots) "faults") 384)
+                  (fx<= (ifield (car shoots) "stale_max") 1)
+                  (equal (field (nth 1 shoots) "result") "ok") (fx= (ifield (nth 1 shoots) "faults") 192)
+                  (fx<= (ifield (nth 1 shoots) "stale_max") 1))))
+    (report ok (cat kind " 4-vCPU SMP preemption + shootdown stress")
+            (if ok "16 doms @ 200us + 192 shootdowns (576 faults) back-to-back"
+              (cat "rc=" (str (at r 0)) " " (at r 2))))))
+
+;; Runs n repeated wire-suite passes in `mode`; returns (ok . detail) with exact pass count or failure diagnostics.
+(def- repeat-net-loop ((work str) (mode str) (idx i64) (total i64) (want (list str))) -> pair (!fs-ro !exec)
+  (if (fx> idx total) (cons t (cat (str total) "/" (str total) " identical"))
+    (let* ((r (vmm work "aos" 2 (list "--net-test" "--net-mode" mode)
+                   "net\nnetcap revoke 80\nnet\nnetcap grant 80\nnet\nhalt\n"))
+           (out (at r 1))
+           (phases (lines-with out "WIRE phase="))
+           (dones (lines-with out "net done"))
+           (ok (and (fx= (at r 0) 0) (fx= (length phases) 3) (fx= (length dones) 3)
+                    (fx= (length (keep-lines phases "result=ok")) 3)
+                    (equal (fields phases "digest") want))))
+      (if ok (repeat-net-loop work mode (fx+ idx 1) total want)
+        (cons nil (cat "iter " (str idx) "/" (str total) " failed: rc=" (str (at r 0)) " " (s/trim (at r 2))))))))
+
+;; Boot, scheduler, isolation, shootdown and SMP stress checks of one guest build.
 (def- guest-checks ((work str) (kind str)) -> (list sym) (!fs-ro !exec !io)
   (let* ((b1 (check-boot work kind 1)) (b2 (check-boot work kind 2)) (b4 (check-boot work kind 4))
+         (pr (check-prot work kind))
          (s1 (check-sched work kind 1)) (s2 (check-sched work kind 2)) (s4 (check-sched work kind 4))
-         (t2 (check-shoot work kind 2)) (t4 (check-shoot work kind 4)))
-    (list b1 b2 b4 s1 s2 s4 t2 t4)))
+         (t2 (check-shoot work kind 2)) (t4 (check-shoot work kind 4))
+         (st (check-smp-stress work kind)))
+    (list b1 b2 b4 pr s1 s2 s4 t2 t4 st)))
 
 ;; Runs every check on an already built work directory; returns the statuses.
 (def- run-all ((work str)) -> (list sym) (!fs-ro !fs !exec !io)
   (let* ((v (check-verify work))
+         (vu (check-vnet-unit work))
+         (ve (check-vmm-elf work))
          (ga (guest-checks work "aos"))
          (gc (guest-checks work "c"))
          (an (check-net work "aos" "notify"))
@@ -228,8 +343,12 @@
          (d0 (cdr an))
          (same (report (and (not (null d0)) (equal (cdr ap) d0) (equal (cdr cn) d0) (equal (cdr cp) d0))
                        "identical wire reply digests (Alien-S vs C -O3, notify vs poll)" (s/join-nonempty d0 ",")))
+         (rp (if (null d0) (cons nil "skipped: baseline digest failed") (repeat-net-loop work "poll" 1 5 d0)))
+         (repp (report (car rp) "wire stdout-interleaving & stability stress (poll 5x)" (cdr rp)))
+         (rn (if (null d0) (cons nil "skipped: baseline digest failed") (repeat-net-loop work "notify" 1 3 d0)))
+         (repn (report (car rn) "wire stdout-interleaving & stability stress (notify 3x)" (cdr rn)))
          (tr (check-trap work)))
-    (append v ga gc (list (car an) (car ap) (car cn) (car cp) same tr))))
+    (append v (list vu ve) ga gc (list (car an) (car ap) (car cn) (car cp) same repp repn tr))))
 
 ;; Preflight, build into WORKDIR (or a fresh temporary directory), run, summarize; exit 0 only without failures.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)
@@ -250,7 +369,8 @@
               (st (cond
                     ((eq built 'fail) (list built))
                     ((not (sh/exists-p "/dev/kvm"))
-                     (cons built (append (check-verify work) (list (skip "KVM guest runs" "/dev/kvm not found")))))
+                     (cons built (append (check-verify work)
+                                         (list (check-vnet-unit work) (skip "KVM guest runs" "/dev/kvm not found")))))
                     (t (cons built (run-all work))))))
          (print (cat "smp-net: " (str (tally st 'pass)) " passed, " (str (tally st 'fail)) " failed, "
                      (str (tally st 'skip)) " skipped"))

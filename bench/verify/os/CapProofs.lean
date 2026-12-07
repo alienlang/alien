@@ -862,3 +862,319 @@ theorem cap_epoch_saturation_witness :
   ⟨by decide, by decide, by decide, by decide, by decide, by decide⟩
 
 end AlienOS
+
+namespace AlienOS
+
+/- Reference SDK slot epoch saturation only. These theorems use the closed
+   `RefSlotStep` projection, not `OSStep`, packed object epochs, or binary refinement. -/
+
+/-- Below the exact SDK ceiling, the successor is exact, with no bit-vector wrapping. -/
+theorem ref_slot_epoch_next_below {epoch : Nat} (h : epoch < refSlotEpochMax) :
+    refSlotEpochNext epoch = some (epoch + 1) := by
+  simp [refSlotEpochNext, h]
+
+/-- At or above the ceiling the counter helper fails, matching `os-ctr-next`'s -1 sentinel. -/
+theorem ref_slot_epoch_next_exhausted {epoch : Nat} (h : refSlotEpochMax ≤ epoch) :
+    refSlotEpochNext epoch = none := by
+  simp [refSlotEpochNext, Nat.not_lt.mpr h]
+
+/-- Revocation below the ceiling increments once, clears active, and retains the retirement bit. -/
+theorem ref_slot_deactivate_below (c : RefSlot) (h : c.epoch < refSlotEpochMax) :
+    refSlotDeactivate c = { c with epoch := c.epoch + 1, active := false } := by
+  simp [refSlotDeactivate, ref_slot_epoch_next_below h]
+
+/-- At the exact ceiling revocation retires without changing the saturated epoch. -/
+theorem ref_slot_deactivate_at_ceiling (c : RefSlot) (h : c.epoch = refSlotEpochMax) :
+    refSlotDeactivate c = { c with active := false, retired := true } := by
+  simp [refSlotDeactivate, refSlotEpochNext, h]
+
+/-- The penultimate epoch reaches the ceiling without premature retirement. -/
+theorem ref_slot_penultimate_boundary (oneshot : Bool) :
+    refSlotDeactivate { epoch := refSlotEpochMax - 1, active := true, retired := false, oneshot := oneshot } =
+      { epoch := refSlotEpochMax, active := false, retired := false, oneshot := oneshot } := by
+  simp [refSlotDeactivate, refSlotEpochNext, refSlotEpochMax]
+
+/-- A retired record rejects ordinary tokens regardless of its other fields. -/
+theorem ref_slot_retired_rejects_live (c : RefSlot) (h : c.retired = true) :
+    refSlotLive c = false := by
+  simp [refSlotLive, h]
+
+/-- Even an exactly matching reservation epoch cannot reactivate a retired one-shot slot. -/
+theorem ref_slot_retired_rejects_reservation (c : RefSlot) (h : c.retired = true)
+    (savedEpoch : Nat) : refSlotCommitAllowed c savedEpoch = false := by
+  simp [refSlotCommitAllowed, h]
+
+/-- Successful one-shot scope checking requires a successor, so consumption cannot retire. -/
+theorem ref_slot_successful_oneshot_below (c : RefSlot) (hone : c.oneshot = true)
+    (huse : refSlotUseAllowed c = true) : c.epoch < refSlotEpochMax := by
+  by_cases h : c.epoch < refSlotEpochMax
+  · exact h
+  · simp [refSlotUseAllowed, hone, refSlotEpochNext, h] at huse
+
+/-- The ceiling rejects one-shot use even when the slot is live and not yet retired. -/
+theorem ref_slot_ceiling_oneshot_rejected (c : RefSlot) (hone : c.oneshot = true)
+    (hmax : c.epoch = refSlotEpochMax) : refSlotUseAllowed c = false := by
+  simp [refSlotUseAllowed, hone, refSlotEpochNext, hmax]
+
+/-- Exact bounded behavior of the deactivation helper, including permanent saturation. -/
+theorem ref_slot_deactivate_preserves_bound (c : RefSlot) (h : c.epoch ≤ refSlotEpochMax) :
+    (refSlotDeactivate c).epoch ≤ refSlotEpochMax := by
+  by_cases hlt : c.epoch < refSlotEpochMax
+  · rw [ref_slot_deactivate_below c hlt]
+    simp only
+    omega
+  · have heq : c.epoch = refSlotEpochMax := by omega
+    rw [ref_slot_deactivate_at_ceiling c heq]
+    exact h
+
+/-- Revoking an issued slot at the ceiling establishes permanent retirement's initial condition. -/
+theorem ref_slot_revoke_establishes_retirement (s : RefSlotState) (id : Nat) (c : RefSlot)
+    (found : s.slots id = some c) (hissued : id < s.nextCap)
+    (hmax : c.epoch = refSlotEpochMax) :
+    RefSlotStep s (.revoke id) (refSlotPut s id (some (refSlotDeactivate c))) ∧
+      RefSlotRetiredAt (refSlotPut s id (some (refSlotDeactivate c))) id := by
+  refine ⟨RefSlotStep.revoke found, ?_⟩
+  refine ⟨hissued, ?_⟩
+  intro d hd
+  simp only [refSlotPut, ite_eq_left] at hd
+  cases hd
+  rw [ref_slot_deactivate_at_ceiling c hmax]
+  exact ⟨hmax, rfl, rfl⟩
+
+/-- Every succeeding operation preserves an issued retired id, including eviction and fresh mint. -/
+theorem ref_slot_retirement_step {s t : RefSlotState} {event : RefSlotEvent} {id : Nat}
+    (hret : RefSlotRetiredAt s id) (hop : RefSlotStep s event t) : RefSlotRetiredAt t id := by
+  rcases hret with ⟨hissued, hrecord⟩
+  cases hop with
+  | revoke found =>
+    rename_i k c
+    refine ⟨hissued, ?_⟩
+    intro d hd
+    by_cases hk : id = k
+    · subst k
+      have hc := hrecord c found
+      simp only [refSlotPut, ite_eq_left] at hd
+      cases hd
+      rw [ref_slot_deactivate_at_ceiling c hc.1]
+      exact ⟨hc.1, rfl, rfl⟩
+    · exact hrecord d (by simpa [refSlotPut, hk] using hd)
+  | use found allowed =>
+    rename_i k c
+    by_cases hone : c.oneshot = true
+    · have hne : id ≠ k := by
+        intro heq
+        subst k
+        have hc := hrecord c found
+        have hbelow := ref_slot_successful_oneshot_below c hone allowed
+        rw [hc.1] at hbelow
+        exact (Nat.lt_irrefl _) hbelow
+      simp only [hone, ↓reduceIte]
+      refine ⟨hissued, ?_⟩
+      intro d hd
+      exact hrecord d (by simpa [refSlotPut, hne] using hd)
+    · have hoff : c.oneshot = false := Bool.eq_false_iff.mpr hone
+      simpa [hoff, RefSlotRetiredAt] using (show RefSlotRetiredAt s id from ⟨hissued, hrecord⟩)
+  | evict found =>
+    rename_i k c
+    refine ⟨hissued, ?_⟩
+    intro d hd
+    by_cases hk : id = k
+    · simp [refSlotPut, hk] at hd
+    · exact hrecord d (by simpa [refSlotPut, hk] using hd)
+  | mint oneshot room fresh =>
+    have hne : id ≠ s.nextCap := Nat.ne_of_lt hissued
+    refine ⟨by simpa using Nat.lt_succ_of_lt hissued, ?_⟩
+    intro d hd
+    exact hrecord d (by simpa [refSlotPut, hne] using hd)
+  | commit => exact ⟨hissued, hrecord⟩
+
+/-- Permanent retirement over operational traces, not over arbitrary slot table rewrites. -/
+theorem ref_slot_retirement_trace {s t : RefSlotState} {events : List RefSlotEvent} {id : Nat}
+    (hret : RefSlotRetiredAt s id) (htrace : RefSlotTrace s events t) :
+    RefSlotRetiredAt t id := by
+  induction htrace with
+  | refl => exact hret
+  | step prior op ih => exact ref_slot_retirement_step ih op
+
+/-- Every old ordinary token and every reservation epoch fail after retirement, even after eviction. -/
+theorem ref_slot_retired_rejects_all_tokens (s : RefSlotState) (id : Nat)
+    (hret : RefSlotRetiredAt s id) :
+    refSlotTokenAccepted s id = false ∧
+      ∀ savedEpoch, refSlotReservationAccepted s id savedEpoch = false := by
+  cases hfound : s.slots id with
+  | none => simp [refSlotTokenAccepted, refSlotReservationAccepted, hfound]
+  | some c =>
+    have hc := hret.2 c hfound
+    simp [refSlotTokenAccepted, refSlotReservationAccepted, hfound,
+      ref_slot_retired_rejects_live c hc.2.1,
+      ref_slot_retired_rejects_reservation c hc.2.1]
+
+/-- Rejection holds at every reachable operational suffix state for every saved epoch. -/
+theorem ref_slot_retired_trace_rejects_all_tokens {s t : RefSlotState}
+    {events : List RefSlotEvent} {id : Nat} (hret : RefSlotRetiredAt s id)
+    (htrace : RefSlotTrace s events t) :
+    refSlotTokenAccepted t id = false ∧
+      ∀ savedEpoch, refSlotReservationAccepted t id savedEpoch = false :=
+  ref_slot_retired_rejects_all_tokens t id (ref_slot_retirement_trace hret htrace)
+
+end AlienOS
+
+namespace AlienOS
+
+/-- Non-vacuous six-event reference trace: reserve/consume at max-1, revoke at max,
+    quarantine the single pending transfer, revoke again, evict, and mint a different id.
+    The matching post-consumption epoch passes the local gate before revocation.
+    One reservation is created, committed once, then unpinned before eviction;
+    other handler guards and room are assumed. The active max-1 initial record is
+    a supplied boundary fixture, not claimed reachable from boot or ordinary mint.
+    No arbitrary slot overwrite occurs in the trace. -/
+theorem ref_slot_operational_saturation_witness :
+    let c0 : RefSlot :=
+      { epoch := refSlotEpochMax - 1, active := true, retired := false, oneshot := true }
+    let s0 : RefSlotState := { slots := fun k => if k = 7 then some c0 else none, nextCap := 8 }
+    let c1 := refSlotDeactivate c0
+    let s1 := refSlotPut s0 7 (some c1)
+    let c2 := refSlotDeactivate c1
+    let s2 := refSlotPut s1 7 (some c2)
+    let s3 := refSlotPut s2 7 (some (refSlotDeactivate c2))
+    let s4 := refSlotPut s3 7 none
+    let s5 : RefSlotState :=
+      { slots := (refSlotPut s4 s4.nextCap
+          (some { epoch := 1, active := true, retired := false, oneshot := false })).slots,
+        nextCap := s4.nextCap + 1 }
+    refSlotTokenAccepted s0 7 = true ∧
+    c1.epoch = refSlotEpochMax ∧ c1.retired = false ∧
+    refSlotTokenAccepted s1 7 = false ∧
+    refSlotReservationAccepted s1 7 refSlotEpochMax = true ∧
+    refSlotReservationAccepted s1 7 (refSlotEpochMax - 1) = false ∧
+    RefSlotRetiredAt s2 7 ∧
+    RefSlotTrace s0
+      [.use 7, .revoke 7, .commit 7 refSlotEpochMax false,
+       .revoke 7, .evict 7, .mint 8] s5 ∧
+    RefSlotRetiredAt s5 7 ∧
+    refSlotTokenAccepted s5 8 = true ∧
+    refSlotTokenAccepted s5 7 = false ∧
+    (∀ savedEpoch, refSlotReservationAccepted s5 7 savedEpoch = false) := by
+  intro c0 s0 c1 s1 c2 s2 s3 s4 s5
+  have huse : RefSlotStep s0 (.use 7) s1 :=
+    RefSlotStep.use (c := c0) (by simp [s0]) (by decide)
+  have hrevoke : RefSlotStep s1 (.revoke 7) s2 :=
+    RefSlotStep.revoke (c := c1) (by simp [s1, refSlotPut])
+  have hcommit2 : RefSlotStep s2 (.commit 7 refSlotEpochMax false) s2 :=
+    RefSlotStep.commit s2 7 refSlotEpochMax
+  have hrevoke2 : RefSlotStep s2 (.revoke 7) s3 :=
+    RefSlotStep.revoke (c := c2) (by simp [s2, refSlotPut])
+  have hevict : RefSlotStep s3 (.evict 7) s4 :=
+    RefSlotStep.evict (c := refSlotDeactivate c2) (by simp [s3, refSlotPut])
+  have hmint : RefSlotStep s4 (.mint 8) s5 :=
+    RefSlotStep.mint false (by decide) (by simp [s4, s3, s2, s1, s0, refSlotPut])
+  have hret : RefSlotRetiredAt s2 7 :=
+    (ref_slot_revoke_establishes_retirement s1 7 c1
+      (by simp [s1, refSlotPut]) (by decide) (by decide)).2
+  have hprefix := RefSlotTrace.step (RefSlotTrace.refl s0) huse
+  have htoRetired := RefSlotTrace.step hprefix hrevoke
+  have hsuffix := RefSlotTrace.step
+    (RefSlotTrace.step
+      (RefSlotTrace.step
+        (RefSlotTrace.step (RefSlotTrace.refl s2) hcommit2) hrevoke2) hevict) hmint
+  have hfinal := ref_slot_retirement_trace hret hsuffix
+  have hreject := ref_slot_retired_rejects_all_tokens s5 7 hfinal
+  refine ⟨by decide, by decide, by decide, by decide, by decide, by decide, hret,
+    ?_, hfinal, by decide, hreject⟩
+  exact RefSlotTrace.step
+    (RefSlotTrace.step
+      (RefSlotTrace.step
+        (RefSlotTrace.step htoRetired hcommit2) hrevoke2) hevict) hmint
+
+end AlienOS
+
+namespace AlienOS
+
+/-- Repeated authorized revokes form an operational trace up to the ceiling. This is
+    symbolic induction, not a precomputed list or an arbitrary overwrite of the slot. -/
+theorem ref_slot_revocation_prefix (n : Nat) (s : RefSlotState) (id : Nat) (c : RefSlot)
+    (found : s.slots id = some c) (bound : c.epoch + n ≤ refSlotEpochMax) :
+    ∃ events t, RefSlotTrace s events t ∧ events.length = n ∧ t.nextCap = s.nextCap ∧
+      t.slots id = some
+        { c with epoch := c.epoch + n, active := if n = 0 then c.active else false } ∧
+      ∀ k, k ≠ id → t.slots k = s.slots k := by
+  induction n with
+  | zero =>
+    refine ⟨[], s, RefSlotTrace.refl s, rfl, rfl, ?_, ?_⟩
+    · simpa using found
+    · intro k _; rfl
+  | succ n ih =>
+    have hbound : c.epoch + n ≤ refSlotEpochMax := by omega
+    obtain ⟨events, t, htrace, hlen, hnext, hfound, hothers⟩ := ih hbound
+    let d : RefSlot :=
+      { c with epoch := c.epoch + n, active := if n = 0 then c.active else false }
+    have hlt : d.epoch < refSlotEpochMax := by dsimp [d]; omega
+    let u := refSlotPut t id (some (refSlotDeactivate d))
+    refine ⟨events ++ [.revoke id], u,
+      RefSlotTrace.step htrace (RefSlotStep.revoke hfound), ?_, hnext, ?_, ?_⟩
+    · simp [hlen]
+    · simp only [u, refSlotPut, ite_eq_left]
+      rw [ref_slot_deactivate_below d hlt]
+      simp [d, Nat.add_assoc]
+    · intro k hk
+      simpa [u, refSlotPut, hk] using hothers k hk
+
+/-- A fresh epoch-1 mint really reaches permanent retirement through exactly max
+    authorized revocations (including stale own-slot revokes). Thus retirement and
+    its succeeding fresh mint are non-vacuous without assuming an active high epoch.
+    The empty single-boot fixture has next_cap=1; external authorization, table room,
+    and audit/resource guards remain the reference projection's assumptions. -/
+theorem ref_slot_mint_to_retirement_witness :
+    let s0 : RefSlotState := { slots := fun _ => none, nextCap := 1 }
+    ∃ minted retired final events,
+      RefSlotStep s0 (.mint 1) minted ∧
+      RefSlotTrace minted events retired ∧ events.length = refSlotEpochMax ∧
+      RefSlotRetiredAt retired 1 ∧
+      RefSlotStep retired (.mint 2) final ∧
+      RefSlotRetiredAt final 1 ∧
+      refSlotTokenAccepted final 2 = true ∧
+      refSlotTokenAccepted final 1 = false ∧
+      (∀ savedEpoch, refSlotReservationAccepted final 1 savedEpoch = false) := by
+  intro s0
+  let c : RefSlot := { epoch := 1, active := true, retired := false, oneshot := false }
+  let minted : RefSlotState :=
+    { slots := (refSlotPut s0 1 (some c)).slots, nextCap := 2 }
+  have hmint : RefSlotStep s0 (.mint 1) minted :=
+    RefSlotStep.mint false (by decide) rfl
+  have hfound : minted.slots 1 = some c := by simp [minted, refSlotPut]
+  obtain ⟨events, t, htrace, hlen, hnext, hmax, hothers⟩ :=
+    ref_slot_revocation_prefix (refSlotEpochMax - 1) minted 1 c hfound (by decide)
+  let d : RefSlot :=
+    { c with epoch := c.epoch + (refSlotEpochMax - 1), active := if refSlotEpochMax - 1 = 0 then c.active else false }
+  have hepoch : d.epoch = refSlotEpochMax := by decide
+  have hissued : 1 < t.nextCap := by rw [hnext]; decide
+  obtain ⟨hrevoke, hret⟩ :=
+    ref_slot_revoke_establishes_retirement t 1 d hmax hissued hepoch
+  let retired := refSlotPut t 1 (some (refSlotDeactivate d))
+  have hfresh : retired.slots retired.nextCap = none := by
+    have htwo := hothers 2 (by decide)
+    simpa [retired, refSlotPut, hnext, minted, s0] using htwo
+  let final : RefSlotState :=
+    { slots := (refSlotPut retired retired.nextCap
+        (some { epoch := 1, active := true, retired := false, oneshot := false })).slots,
+      nextCap := retired.nextCap + 1 }
+  have hn : retired.nextCap = 2 := hnext
+  have hmint2 : RefSlotStep retired (.mint 2) final := by
+    simpa only [final, hn] using
+      RefSlotStep.mint (s := retired) false (by rw [hn]; decide) hfresh
+  have hfinal := ref_slot_retirement_step hret hmint2
+  refine ⟨minted, retired, final, events ++ [.revoke 1], hmint,
+    RefSlotTrace.step htrace hrevoke, ?_, hret, hmint2, hfinal, ?_,
+    ref_slot_retired_rejects_all_tokens final 1 hfinal⟩
+  · simp [hlen, refSlotEpochMax]
+  · simp [final, refSlotTokenAccepted, refSlotPut, hn, refSlotLive]
+
+/-- An evicted record can pass the local live check but fail its external owner/object/ancestor
+    checks. Evicting any such record, or the retired record itself, preserves retirement. -/
+theorem ref_slot_retirement_after_eviction {s : RefSlotState} {retiredId victim : Nat} {c : RefSlot}
+    (hret : RefSlotRetiredAt s retiredId) (found : s.slots victim = some c) :
+    RefSlotStep s (.evict victim) (refSlotPut s victim none) ∧
+      RefSlotRetiredAt (refSlotPut s victim none) retiredId :=
+  ⟨RefSlotStep.evict found, ref_slot_retirement_step hret (RefSlotStep.evict found)⟩
+
+end AlienOS

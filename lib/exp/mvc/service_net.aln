@@ -4,6 +4,7 @@
   (import acr_tls :as tls)
   (import acr_http_parse :as hp)
   (import exp.web.types :as wt)
+  (import exp.web.tls_trust :as trust)
   (import exp.cidr :as cidr)
   (import result :as res)
   (export ServiceConn load-ca-or-system service-open-tls service-open-loopback service-loopback-p
@@ -13,9 +14,9 @@
   (data ServiceConn (PlainConn (fd i64)) (VerifiedConn (conn tls/TLSConnection)))
   (struct ServiceHttpReply (status i64) (headers hp/HttpHeaders) (body str))
 
-  ;; Empty config means the system trust store, never an unauthenticated TLS session.
+  ;; Empty config loads the system trust store; non-empty accepts inline PEM or a file path, failing closed to "".
   (def load-ca-or-system ((ca str)) -> str (!fs-ro !try)
-    (if (equal ca "") (tls/acr-tls-load-system-ca) ca))
+    (or (trust/load-ca-or-system ca) ""))
 
   ;; Compute the absolute deadline once for all application I/O on this attempt.
   (def service-deadline ((timeout i64)) -> i64 !io
