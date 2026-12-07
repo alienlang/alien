@@ -1,0 +1,392 @@
+;;; Real Carlson symmetric integrals, Legendre integrals and Jacobi functions.
+(module exp.specfn_elliptic
+  (import result :as r)
+  (import exp.stats_num :as n)
+  (import exp.ml.num :as ieee)
+  (import exp.ml.math_pure :as m)
+  (import exp.geo_ellipsoid :as g)
+  (export specfn-carlson-rf specfn-carlson-rd specfn-carlson-rj specfn-carlson-rc
+    specfn-ellipk specfn-ellipe specfn-ellipkinc specfn-ellipeinc specfn-ellippi specfn-ellipj)
+
+  ;; Prefer a finite error over a plausible number when duplication cannot resolve an input.
+  (def- invalid () -> f64 (f64/ 0.0 0.0))
+
+  ;; Measures convergence using the largest relative displacement.
+  (def- close3? ((x f64) (y f64) (z f64)) -> bool
+    (and (f64< (n/abs x) 0.0005) (f64< (n/abs y) 0.0005) (f64< (n/abs z) 0.0005)))
+
+  ;; Doubles as a single shared rounding point for the duplication update.
+  (def- quarter ((x f64) (lambda0 f64)) -> f64 (f64* 0.25 (f64+ x lambda0)))
+
+  ;; Forms the Carlson duplication increment from the three square roots.
+  (def- lambda3 ((x f64) (y f64) (z f64)) -> f64
+    (f64+ (f64* x (f64+ y z)) (f64* y z)))
+
+  ;; Evaluates the symmetric RF Taylor correction, including all terms of degree at most five.
+  (def- rf-correction ((x f64) (y f64) (z f64) (a f64)) -> f64
+    (let* ((e2 (f64- (f64* x y) (n/square z))) (e3 (f64* x (f64* y z)))
+           (f (f64+ -0.1 (f64- (f64/ e2 24.0) (f64* 0.06818181818181818 e3)))))
+      (f64/ (f64+ 1.0 (f64+ (f64* f e2) (f64/ e3 14.0))) (f64sqrt a))))
+
+  ;; Duplicates RF to bring the arguments together before using the local expansion.
+  (def- rf-dup ((x f64) (y f64) (z f64) (left i64)) -> f64
+    (let* ((a (f64/ (f64+ (f64+ x y) z) 3.0))
+           (dx (f64/ (f64- a x) a)) (dy (f64/ (f64- a y) a)) (dz (f64/ (f64- a z) a)))
+      (cond
+        ((close3? dx dy dz) (rf-correction dx dy dz a))
+        ((fx= left 0) (invalid))
+        (t (let ((l (lambda3 (f64sqrt x) (f64sqrt y) (f64sqrt z))))
+             (rf-dup (quarter x l) (quarter y l) (quarter z l) (fx- left 1)))))))
+
+  ;; Evaluates atan/atanh(sqrt(|q|))/sqrt(|q|) near q=0 without expensive transcendental calls.
+  (def- rc-local ((q f64) (k i64) (acc f64)) -> f64
+    (if (fx= k 0) (f64+ 1.0 (f64* q acc))
+      (rc-local q (fx- k 1) (f64+ (f64/ 1.0 (f64 (fx+ (fxshl k 1) 1))) (f64* q acc)))))
+
+  ;; RC with positive second argument. Work in square roots to avoid squaring huge ratios.
+  (def- rc-roots ((x f64) (y f64)) -> f64
+    (cond
+      ((f64= x y) (f64/ 1.0 y))
+      ((f64< (n/abs (f64- x y)) (f64* 0.015625 x))
+       (let* ((d (f64/ (f64- x y) x)) (q (f64* d (f64- 2.0 d))))
+         (f64/ (rc-local q 10 0.0) x)))
+      ((f64< x y)
+       (let* ((v (f64/ x y)) (z (f64sqrt (f64* (f64- 1.0 v) (f64+ 1.0 v)))))
+         (f64/ (f64/ (g/geo-atan2 z v) z) y)))
+      (t (let* ((v (f64/ y x)) (z (f64sqrt (f64* (f64- 1.0 v) (f64+ 1.0 v))))
+                (a (if (f64< z 0.5) (f64* 0.5 (log-one-plus (f64/ (f64* 2.0 z) (f64- 1.0 z))))
+                     (f64- (m/log (f64+ 1.0 z)) (if (f64> v 1e-300) (m/log v) (f64- (m/log y) (m/log x)))))))
+           (f64/ (f64/ a z) x)))))
+
+  ;; Retains small increments for RC near equal inputs.
+  (def- log-one-plus ((x f64)) -> f64
+    (let ((u (f64+ 1.0 x)))
+      (if (f64= u 1.0) x (f64* (m/log u) (f64/ x (f64- u 1.0))))))
+
+  ;; Uses RC(x,y) = RF(x,y,y); for a negative argument scale the two square roots
+  ;; rather than x and |y|, whose quotient may be below the binary64 range.
+  (def- rc-kernel ((x f64) (y f64)) -> f64
+    (cond
+      ((f64> y 0.0) (let ((a (rf x y y))) a))
+      ((f64= x 0.0) 0.0)
+      (t (let* ((u (f64sqrt x)) (v (f64sqrt (f64* -1.0 y)))
+                (a (n/max-f u v)) (b (f64/ (n/min-f u v) a))
+                (w (f64* a (f64sqrt (f64+ 1.0 (n/square b))))))
+           (f64* (f64/ u w) (rc-roots w v))))))
+
+  ;; The RJ Taylor correction also covers RD when the fourth argument equals the third.
+  (def- rj-correction ((x f64) (y f64) (z f64) (p f64) (a f64)) -> f64
+    (let* ((xyz (f64* x (f64* y z))) (aa (f64+ (f64* x y) (f64* z (f64+ x y))))
+           (pp (n/square p)) (b (f64- aa (f64* 3.0 pp))) (c (f64+ xyz (f64* (f64* 2.0 p) (f64- aa pp))))
+           (u (f64* b (f64+ -0.21428571428571427 (f64- (f64* 0.08823529411764706 b) (f64* 0.11538461538461539 c)))))
+           (v (f64* xyz (f64+ 0.16666666666666666 (f64* p (f64+ -0.2727272727272727 (f64* 0.11538461538461539 p))))))
+           (w (f64* p (f64- (f64* aa (f64- 0.3333333333333333 (f64* 0.13636363636363635 p))) (f64/ (f64* p pp) 3.0)))))
+      (f64/ (f64/ (f64+ 1.0 (f64+ u (f64+ v w))) a) (f64sqrt a))))
+
+  ;; Reuses the RJ expansion and adds back the accumulated positive differences.
+  (def- rj-final ((dx f64) (dy f64) (dz f64) (dp f64) (a f64) (fac f64) (sum f64)) -> f64
+    (f64+ (f64* 3.0 sum) (f64* fac (rj-correction dx dy dz dp a))))
+
+  ;; Divides both RC roots by p+lambda before they leave the exponent range.
+  (def- rj-wide-increment ((sx f64) (sy f64) (sz f64) (p f64) (pl f64) (fac f64)) -> f64
+    (let* ((lo (n/min-f sx (n/min-f sy sz))) (hi (n/max-f sx (n/max-f sy sz)))
+           (mid (n/max-f (n/min-f sx sy) (n/min-f (n/max-f sx sy) sz)))
+           (a (f64+ (f64* (f64/ p pl) (f64+ sx (f64+ sy sz)))
+                    (f64* lo (f64/ (f64* mid hi) pl)))))
+      (f64/ (f64* fac (rc-roots a (f64sqrt p))) pl)))
+
+  ;; Carlson duplication with a separate RD increment to avoid losing bits in RC(alpha,beta).
+  (def- rj-dup ((x f64) (y f64) (z f64) (p f64) (rd bool) (fac f64) (sum f64) (left i64)) -> f64
+    (let* ((a (f64* 0.2 (f64+ (f64+ (f64+ x y) z) (f64* 2.0 p))))
+           (dx (f64/ (f64- a x) a)) (dy (f64/ (f64- a y) a))
+           (dz (f64/ (f64- a z) a)) (dp (f64/ (f64- a p) a)))
+      (cond
+        ((and (close3? dx dy dz) (f64< (n/abs dp) 0.0005)) (rj-final dx dy dz dp a fac sum))
+        ((fx= left 0) (invalid))
+        (t (let* ((sx (f64sqrt x)) (sy (f64sqrt y)) (sz (f64sqrt z)) (l (lambda3 sx sy sz))
+                  (pl (f64+ p l))
+                  (delta (cond (rd (f64/ (f64/ fac sz) pl))
+                               ((or (f64< pl 1e-140) (f64> pl 1e140)) (rj-wide-increment sx sy sz p pl fac))
+                               (t (let* ((alpha (f64+ (f64* p (f64+ sx (f64+ sy sz))) (f64* sx (f64* sy sz))))
+                                  (beta (f64* (f64sqrt p) pl)))
+                             (f64* fac (rc-roots alpha beta)))))))
+             (rj-dup (quarter x l) (quarter y l) (quarter z l) (f64* 0.25 pl) rd
+               (f64* 0.25 fac) (f64+ sum delta) (fx- left 1)))))))
+
+  ;; Admits the positive real Carlson domain, including at most one zero.
+  (def- xyz? ((x f64) (y f64) (z f64)) -> bool
+    (and (n/finite? x) (n/finite? y) (n/finite? z)
+         (not (or (f64< x 0.0) (f64< y 0.0) (f64< z 0.0)))
+         (or (f64> x 0.0) (and (f64> y 0.0) (f64> z 0.0)))
+         (or (f64> y 0.0) (f64> z 0.0))))
+
+  ;; Treats exact zero as absent when determining a common scale.
+  (def- min-positive ((a f64) (b f64)) -> f64
+    (cond ((f64= a 0.0) b) ((f64= b 0.0) a) (t (let ((v (n/min-f a b))) v))))
+
+  ;; Includes subnormal powers of two in the exponent range.
+  (def- binary-exp ((x f64)) -> i64
+    (if (f64< x 2.2250738585072014e-308)
+      (fx- (n/pow2-exp (f64* 18446744073709551616.0 x)) 64)
+      (n/pow2-exp x)))
+
+  ;; Keeps the arguments normal even when dividing everything by the largest would
+  ;; underflow. A power of two preserves the input ratios and exact PV cancellations.
+  (def- scale-for ((lo f64) (hi f64)) -> f64
+    (cond
+      ((f64< lo (f64* hi 1e-280))
+       (n/scale2 1.0 (fx/ (fx+ (binary-exp lo) (binary-exp hi)) 2)))
+      ((or (f64< hi 1e-2) (f64> hi 1e2)) (n/scale2 1.0 (binary-exp hi)))
+      (t 1.0)))
+
+  ;; Computes RF with degree -1/2 homogeneity.
+  (def- rf ((x f64) (y f64) (z f64)) -> f64
+    (let ((s (scale-for (min-positive x (min-positive y z)) (n/max-f x (n/max-f y z)))))
+      (f64/ (rf-dup (f64/ x s) (f64/ y s) (f64/ z s) 64) (f64sqrt s))))
+
+  ;; Computes RD with degree -3/2 homogeneity.
+  (def- rd ((x f64) (y f64) (z f64)) -> f64
+    (let* ((s (scale-for (min-positive x (min-positive y z)) (n/max-f x (n/max-f y z)))) (q (f64/ z s)))
+      (f64/ (f64/ (rj-dup (f64/ x s) (f64/ y s) q q t 1.0 0.0 576) (f64sqrt s)) s)))
+
+  ;; Computes the exact low word of a rounded product (Dekker split).
+  (def- product-tail ((a f64) (b f64) (p f64)) -> f64
+    (let* ((ax (f64* a 134217729.0)) (bx (f64* b 134217729.0))
+           (ah (f64- ax (f64- ax a))) (bh (f64- bx (f64- bx b)))
+           (al (f64- a ah)) (bl (f64- b bh)))
+      (f64+ (f64+ (f64+ (f64- (f64* ah bh) p) (f64* ah bl)) (f64* al bh)) (f64* al bl))))
+
+  ;; Computes (q^2 - x*y)/q^2 without converting an exact product cancellation into roundoff.
+  (def- pv-discriminant ((x f64) (y f64) (q f64)) -> f64
+    (let* ((e (fx- 0 (binary-exp q))) (a (n/scale2 x e)) (b (n/scale2 y e)) (c (n/scale2 q e))
+           (ab (f64* a b)) (cc (n/square c))
+           (d (f64+ (f64- cc ab) (f64- (product-tail c c cc) (product-tail a b ab)))))
+      (f64/ d cc)))
+
+  ;; Regularizes the two halves of the principal value by t -> q^2/t.
+  ;; Rationalizing the difference cancels the pole exactly. t=q*exp(u), and the
+  ;; two lanes multiply 1 and (z/q)*(1-x*y/q^2), respectively, after integration.
+  (def- pv-sample ((a f64) (b f64) (qz f64) (lz f64) (u f64) (weight f64)) -> (values f64 f64)
+    (let* ((r (m/exp (f64* -1.0 u))) (w (m/exp (f64- u lz)))
+           (x (f64sqrt (f64* (f64* (f64+ 1.0 (f64* a r)) (f64+ 1.0 (f64* b r))) (f64+ 1.0 w))))
+           (y (f64sqrt (f64* (f64* (f64+ r a) (f64+ r b)) (f64+ 1.0 (f64* qz r)))))
+           (v (f64* weight (f64+ 1.0 r))) (den (f64+ x y))
+           (n0 (f64* v (f64+ (f64+ 1.0 (n/square r)) (f64* (f64+ a b) r)))))
+      (values (f64/ (f64/ (f64/ n0 x) y) den) (f64/ (f64/ (f64/ (f64* v r) x) y) den))))
+
+  ;; Eight-point Gauss-Legendre quadrature on a panel of width at most one.
+  (def- pv-panel ((a f64) (b f64) (qz f64) (lz f64) (center f64) (half f64) (k i64) (s f64) (v f64)) -> (values f64 f64)
+    (if (fx= k 4) (values s v)
+      (let* ((dx (case k ((0) 0.1834346424956498) ((1) 0.5255324099163290) ((2) 0.7966664774136267) (else 0.9602898564975363)))
+             (w (case k ((0) 0.3626837833783620) ((1) 0.3137066458778873) ((2) 0.2223810344533745) (else 0.1012285362903763)))
+             (h (f64* dx half)) (wh (f64* w half)))
+        (bind ((l0 f64) (l1 f64)) (pv-sample a b qz lz (f64- center h) wh)
+          (bind ((r0 f64) (r1 f64)) (pv-sample a b qz lz (f64+ center h) wh)
+            (pv-panel a b qz lz center half (fx+ k 1) (f64+ s (f64+ l0 r0)) (f64+ v (f64+ l1 r1))))))))
+
+  ;; Integrates the logarithmic coordinate with compensated sums; the far tail
+  ;; beyond log(z/q)+48 is below the rounding budget.
+  (def- pv-integrate ((a f64) (b f64) (qz f64) (lz f64) (u f64) (end f64)
+                    (s f64) (v f64) (es f64) (ev f64) (left i64)) -> (values f64 f64)
+    (if (or (not (f64< u end)) (fx= left 0)) (values s v)
+      (let* ((next (n/min-f (f64+ u 1.0) end)) (h (f64* 0.5 (f64- next u))))
+        (bind ((x f64) (y f64)) (pv-panel a b qz lz (f64+ u h) h 0 0.0 0.0)
+          (let* ((xs (f64- x es)) (ys (f64- y ev)) (ss (f64+ s xs)) (vv (f64+ v ys)))
+            (pv-integrate a b qz lz next end ss vv (f64- (f64- ss s) xs) (f64- (f64- vv v) ys) (fx- left 1)))))))
+
+  ;; Keeps the logarithmic three-root contribution even when the two-root limit is exactly zero.
+  (def- rj-pv-near ((x f64) (y f64) (z f64) (q f64)) -> f64
+    (let* ((lz (f64- (m/log z) (m/log q))) (d (pv-discriminant x y q)))
+      (bind ((s f64) (v f64)) (pv-integrate (f64/ x q) (f64/ y q) (f64/ q z) lz 0.0 (f64+ lz 48.0) 0.0 0.0 0.0 0.0 2048)
+        (f64* -1.5 (f64/ (f64+ (f64/ s z) (f64/ (f64* d v) q)) (f64sqrt z))))))
+
+  ;; When z dominates by 18 orders, integrate the limiting two-root principal value analytically.
+  ;; The omitted square-root factor changes the result by O(log(z/y) * max(y,q)/z) on the natural scale.
+  (def- rj-pv-separated ((x f64) (y f64) (z f64) (q f64)) -> f64
+    (let* ((d (f64+ y q)) (r (f64sqrt (f64/ (f64+ x q) d))) (u (f64sqrt (f64/ x y)))
+           (a (if (f64< (n/abs (f64- y q)) (f64* 0.25 q)) (log-one-plus (f64/ (f64- y q) q))
+                (f64- (m/log y) (m/log q))))
+           (b (if (f64< q (f64* 0.5 y))
+                (f64+ (log-one-plus (f64/ (f64* -1.0 q) d)) (f64+ (log-one-plus (f64/ x q))
+                  (f64* 2.0 (f64- (log-one-plus (f64/ u r)) (log-one-plus r)))))
+                (f64+ a (f64* 2.0 (m/log (f64/ (f64+ r u) (f64+ 1.0 r))))))))
+      (f64/ (f64/ (f64* 1.5 b) (f64sqrt (f64+ x q))) (f64* (f64sqrt d) (f64sqrt z)))))
+
+  ;; Transforms the fourth argument to a positive one via Carlson's PV identity (DLMF 19.20.14).
+  (def- rj-pv ((x f64) (y f64) (z f64) (p f64)) -> f64
+    (let* ((lo (n/min-f x (n/min-f y z)))
+           (hi (n/max-f x (n/max-f y z)))
+           (md (n/max-f (n/min-f x y) (n/min-f (n/max-f x y) z)))
+           (q (n/abs p))
+           (geom (f64/ (f64* (f64sqrt lo) (f64sqrt md)) q)))
+      (cond
+        ((and (f64< (n/max-f md q) (f64* 0.01 hi)) (f64< (n/abs (f64- geom 1.0)) 0.25)
+              (f64< (f64/ md q) 1e280)) (rj-pv-near lo md hi q))
+        ((f64< (n/max-f md q) (f64* 1e-18 hi)) (rj-pv-separated lo md hi q))
+        (t (let* ((a (f64+ md q)) (b (f64* (f64- hi md) (f64/ (f64- md lo) a))) (pt (f64+ md b))
+                  (rho (f64* (f64/ lo md) hi)) (tau (f64* p (f64/ pt md)))
+                  (d (f64- (rc-kernel rho tau) (rf-dup lo md hi 64))))
+             (f64/ (f64+ (if (f64= b 0.0) 0.0 (f64* b (rj-dup lo md hi pt nil 1.0 0.0 576))) (f64* 3.0 d)) a))))))
+
+  ;; At large positive p the relative deviation from 3*RF/p is at most
+  ;; pi/2*sqrt(max(x,y,z)/p), by bounding the missing tail with t^-1/2.
+  (def- rj ((x f64) (y f64) (z f64) (p f64)) -> f64
+    (let ((hi (n/max-f x (n/max-f y z))))
+      (if (f64< hi (f64* p 1e-34)) (f64/ (f64* 3.0 (rf x y z)) p)
+        (let* ((a (n/abs p)) (s (scale-for (min-positive a (min-positive x (min-positive y z))) (n/max-f a hi)))
+               (u (f64/ x s)) (v (f64/ y s)) (w (f64/ z s)) (q (f64/ p s)))
+          (f64/ (f64/ (if (f64> q 0.0) (rj-dup u v w q nil 1.0 0.0 576) (rj-pv u v w q)) (f64sqrt s)) s)))))
+
+  ;; Returns real RF; at most one input can be zero.
+  (def specfn-carlson-rf ((x f64) (y f64) (z f64)) -> (r/Result f64 str)
+    (if (xyz? x y z) (n/finite-result (rf x y z)) (r/Err "RF: expected nonnegative arguments, at most one zero")))
+
+  ;; Returns real RD; its third argument must be strictly positive.
+  (def specfn-carlson-rd ((x f64) (y f64) (z f64)) -> (r/Result f64 str)
+    (if (and (xyz? x y z) (f64> z 0.0)) (n/finite-result (rd x y z)) (r/Err "RD: invalid arguments")))
+
+  ;; Returns real RJ, using the Cauchy principal value for negative p.
+  (def specfn-carlson-rj ((x f64) (y f64) (z f64) (p f64)) -> (r/Result f64 str)
+    (if (and (xyz? x y z) (n/finite? p) (not (f64= p 0.0)))
+      (n/finite-result (rj x y z p)) (r/Err "RJ: invalid arguments or pole")))
+
+  ;; Returns real RC, including the Cauchy principal value for negative y.
+  (def specfn-carlson-rc ((x f64) (y f64)) -> (r/Result f64 str)
+    (if (and (n/finite? x) (n/finite? y) (not (f64< x 0.0)) (not (f64= y 0.0)))
+      (n/finite-result (rc-kernel x y)) (r/Err "RC: invalid arguments or pole")))
+
+  ;; Uses the parameter (not modulus) convention, including negative parameters.
+  (def- param? ((p f64)) -> bool (and (n/finite? p) (not (f64> p 1.0))))
+
+  ;; Computes K(m) without forming a rounded square root of the modulus.
+  (def- ellipk ((p f64)) -> f64 (let ((z (rf 0.0 (f64- 1.0 p) 1.0))) z))
+
+  ;; Computes E(m), with its integrable endpoint and a scaled limit for extreme negative m.
+  (def- ellipe ((p f64)) -> f64
+    (cond
+      ((f64= p 1.0) 1.0)
+      ((f64< p -1e16) (f64sqrt (f64- 1.0 p)))
+      (t (f64- (ellipk p) (f64* (f64/ p 3.0) (rd 0.0 (f64- 1.0 p) 1.0))))))
+
+  ;; Checks the complete first-kind domain, including the logarithmic pole.
+  (def specfn-ellipk ((p f64)) -> (r/Result f64 str)
+    (if (and (param? p) (f64< p 1.0)) (n/finite-result (ellipk p)) (r/Err "ellipk: expected finite m < 1")))
+
+  ;; Computes the complete second-kind integral on its real domain.
+  (def specfn-ellipe ((p f64)) -> (r/Result f64 str)
+    (if (param? p) (n/finite-result (ellipe p)) (r/Err "ellipe: expected finite m <= 1")))
+
+  ;; The reciprocal-characteristic identity adds Pi(h) and Pi(m/h) and subtracts
+  ;; F. Evaluate Pi(m/h)-F directly as RJ, avoiding a subtraction of O(F).
+  (def- pi-dual? ((p f64) (h f64)) -> bool
+    (and (f64< h -1.0) (f64< (f64/ p h) 0.25)))
+
+  ;; Uses the dual characteristic and the principal real arctangent on the reduced interval.
+  (def- pi-dual ((s f64) (c f64) (c2 f64) (y f64) (p f64) (h f64)) -> f64
+    (let* ((n0 (f64/ p h)) (s2 (n/square s)) (w (f64* (f64sqrt (f64- 1.0 h)) (f64sqrt (f64- 1.0 n0))))
+           (angle (f64/ (g/geo-atan2 (f64* w s) (f64* (n/abs c) (f64sqrt y))) w))
+           (d (if (f64= n0 0.0) 0.0
+                (f64* (f64* s (f64* s2 (f64/ n0 3.0))) (rj c2 y 1.0 (f64- 1.0 (f64* n0 s2)))))))
+      (f64- angle d)))
+
+  ;; Evaluates the reduced amplitude by the DLMF 19.25 Carlson identities.
+  (def- reduced ((s f64) (c f64) (p f64) (h f64) (kind i64)) -> f64
+    (let* ((s2 (n/square s)) (c2 (n/square c))
+           (y (if (f64> p 0.0) (f64+ c2 (f64* (f64- 1.0 p) s2)) (f64- 1.0 (f64* p s2))))
+           (f (rf c2 y 1.0)))
+      (cond
+        ((fx= kind 0) (f64* s f))
+        ((and (fx= kind 1) (f64< p 0.0) (f64> y 1e18))
+         ;; The relative correction to sqrt(-m)*(1-cos(phi)) is O(log(y)/y).
+         (f64* s (f64/ (f64* (n/abs s) (f64sqrt (f64* -1.0 p))) (f64+ 1.0 (n/abs c)))))
+        ((fx= kind 1) (f64* s (f64- f (f64* (f64* (f64/ p 3.0) s2) (rd c2 y 1.0)))))
+        ((pi-dual? p h) (pi-dual s c c2 y p h))
+        (t (let ((b (if (f64> h 0.0) (f64+ c2 (f64* (f64- 1.0 h) s2)) (f64- 1.0 (f64* h s2)))))
+             (if (f64= b 0.0) (invalid)
+               (f64* s (f64+ f (f64* (f64* (f64/ h 3.0) s2) (rj c2 y 1.0 b))))))))))
+
+  ;; Computes complete Pi without numerically substituting cos(pi/2) for zero.
+  (def- ellippi ((p f64) (h f64)) -> f64
+    (cond ((f64= h 1.0) (invalid))
+          ((pi-dual? p h) (pi-dual 1.0 0.0 0.0 (f64- 1.0 p) p h))
+          (t (f64+ (ellipk p) (f64* (f64/ h 3.0) (rj 0.0 (f64- 1.0 p) 1.0 (f64- 1.0 h)))))))
+
+  ;; Restores half-period contributions after a principal-amplitude evaluation.
+  (def- legendre-inc ((phi f64) (p f64) (h f64) (kind i64)) -> f64
+    (let* ((a (n/abs phi))
+           (s (m/sin a))
+           (c (m/cos a))
+           (turns (if (f64< a 1.5707963267948966) 0.0 (ieee/f64-floor (f64+ 0.5 (f64/ a 3.141592653589793)))))
+           (even (f64= turns (f64* 2.0 (ieee/f64-floor (f64* 0.5 turns)))))
+           (sg (if even 1.0 -1.0))
+           (sr (f64* sg s))
+           (cr (f64* sg c))
+           (local
+             (cond
+               ((and (fx= kind 1) (f64= p 1.0)) sr)
+               ((and (f64= p 1.0) (not (f64= turns 0.0))) (invalid))
+               (t (reduced sr cr p h kind))))
+           (v (if (f64= turns 0.0) local
+                (f64+ local (f64* (f64* 2.0 turns)
+                              (cond ((fx= kind 0) (ellipk p)) ((fx= kind 1) (ellipe p)) (t (ellippi p h))))))))
+      (if (f64< phi 0.0) (f64* -1.0 v) v)))
+
+  ;; Evaluates the incomplete first-kind integral using a periodic reduction.
+  (def specfn-ellipkinc ((phi f64) (p f64)) -> (r/Result f64 str)
+    (if (and (n/finite? phi) (param? p)) (n/finite-result (if (f64= p 0.0) phi (legendre-inc phi p 0.0 0)))
+      (r/Err "ellipkinc: invalid amplitude or parameter")))
+
+  ;; Evaluates the incomplete second-kind integral using a periodic reduction.
+  (def specfn-ellipeinc ((phi f64) (p f64)) -> (r/Result f64 str)
+    (if (and (n/finite? phi) (param? p)) (n/finite-result (if (f64= p 0.0) phi (legendre-inc phi p 0.0 1)))
+      (r/Err "ellipeinc: invalid amplitude or parameter")))
+
+  ;; Evaluates incomplete Pi(n; phi, m), taking a real principal value across simple poles.
+  (def specfn-ellippi ((h f64) (phi f64) (p f64)) -> (r/Result f64 str)
+    (if (and (n/finite? h) (n/finite? phi) (param? p) (f64< p 1.0))
+      (if (f64= h 0.0) (specfn-ellipkinc phi p) (n/finite-result (legendre-inc phi p h 2)))
+      (r/Err "ellippi: invalid characteristic, amplitude or parameter")))
+
+  ;; Descends the Landen transformations while unwinding the AGM recursion.
+  ;; Carry sine/cosine alongside the phase, keeping the smaller component accurate near a quarter period.
+  (def- jacobi-phase ((u f64) (a f64) (b f64) (pow2 f64) (left i64)) -> (values f64 f64 f64)
+    (let* ((aa (f64* 0.5 (f64+ a b))) (c (f64* 0.5 (f64- a b))))
+      (if (or (fx= left 0) (f64< (n/abs c) (f64* 1e-16 aa)))
+        (let ((phi (f64* (f64* pow2 u) aa))) (values (m/sin phi) (m/cos phi) phi))
+        (bind ((s f64) (co f64) (phi f64)) (jacobi-phase u aa (f64sqrt (f64* a b)) (f64* 2.0 pow2) (fx- left 1))
+          (let* ((k (f64/ c aa)) (h (f64* (f64/ a aa) (f64/ b aa)))
+                 (ks (f64* k s)) (kc (f64* k co)) (cv (f64sqrt (f64+ h (n/square kc))))
+                 (ph (f64* 0.5 (f64+ phi (g/geo-atan2 ks cv))))
+                 (cos2 (f64- (f64* co cv) (f64* ks s)))
+                 (sin2 (f64* s (if (f64< kc 0.0) (f64/ h (f64- cv kc)) (f64+ cv kc)))))
+            (if (f64< cos2 0.0)
+              (let ((sv (f64* (if (f64< (m/sin ph) 0.0) -1.0 1.0) (f64sqrt (f64* 0.5 (f64- 1.0 cos2))))))
+                (values sv (f64/ sin2 (f64* 2.0 sv)) ph))
+              (let ((cv1 (f64* (if (f64< (m/cos ph) 0.0) -1.0 1.0) (f64sqrt (f64* 0.5 (f64+ 1.0 cos2))))))
+                (values (f64/ sin2 (f64* 2.0 cv1)) cv1 ph))))))))
+
+  ;; Packs sn, cn, dn, and continuous am after checking every returned lane.
+  (def- jacobi-result ((s f64) (c f64) (d f64) (phi f64)) -> (r/Result f64-vec str)
+    (if (and (n/finite? s) (n/finite? c) (n/finite? d) (n/finite? phi))
+      (r/Ok (f64-vec-from-list (list s c d phi))) (r/Err "ellipj: unrepresentable phase")))
+
+  ;; Returns raw Jacobi components for a finite argument in the real parameter domain.
+  (def- jacobi-kernel ((u f64) (p f64)) -> (values f64 f64 f64 f64)
+    (cond
+      ((f64= p 0.0) (values (m/sin u) (m/cos u) 1.0 u))
+      ((f64= p 1.0)
+       (let* ((e (m/exp (f64* -1.0 (n/abs u)))) (d (f64/ (f64* 2.0 e) (f64+ 1.0 (n/square e)))) (s (m/tanh u)))
+         (values s d d (g/geo-atan2 s d))))
+      (t (let* ((d0 (f64sqrt (f64- 1.0 p))) (neg (f64< p 0.0)) (b (if neg (f64/ 1.0 d0) d0))
+                (arg (if neg (f64* u d0) u)))
+           (bind ((s f64) (c f64) (phi f64)) (jacobi-phase arg 1.0 b 1.0 32)
+             (let* ((sb (f64* b s)) (d (f64sqrt (f64+ (n/square c) (n/square sb)))))
+               (if neg (values (f64/ sb d) (f64/ c d) (f64/ 1.0 d)
+                         (f64+ phi (g/geo-atan2 (f64* (f64- b 1.0) (f64* s c)) (f64+ (n/square c) (f64* b (n/square s))))))
+                 (values s c d phi))))))))
+
+  ;; Evaluates Jacobi functions and their continuous amplitude, including negative parameters.
+  (def specfn-ellipj ((u f64) (p f64)) -> (r/Result f64-vec str)
+    (if (not (and (n/finite? u) (param? p))) (r/Err "ellipj: invalid argument or parameter")
+      (bind ((s f64) (c f64) (d f64) (phi f64)) (jacobi-kernel u p)
+        (jacobi-result s c d phi)))))
