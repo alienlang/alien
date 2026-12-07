@@ -27,8 +27,9 @@
 
   ;; True when two distinct paths in `xs` fold to the same key.
   (def- fold-collision-p ((xs (list str)) (seen (map str bool))) -> bool
-    (and (not (null xs))
-         (or (has seen (fold (car xs))) (fold-collision-p (cdr xs) (put seen (fold (car xs)) t)))))
+    (if (null xs) nil
+      (let ((key (fold (car xs))))
+        (or (has seen key) (fold-collision-p (cdr xs) (put seen key t))))))
 
   ;; Host-adapter topology: an `app` and a `worker` domain, a VFS, a channel and a sysinfo object.
   (def os-host-manifest ((files (map str any))) -> (map str any)
@@ -41,15 +42,20 @@
                              (map "obj" "o2" "owner" "worker" "rights" 24) (map "obj" "o5" "owner" "app" "rights" 33))
          "immutable_prefixes" (vec) "initial_vfs" files "quota_total" 4194304 "max_files" 256))
 
-  ;; Launch rows for the app (`main` in `app`, `worker` in `worker`) with the requested root rights.
-  (def- launch-rows ((kst (map str any)) (rights i64)) -> (list any)
-    (list (map "role" "main" "principal" (r/ref-principal-of kst "app")
-               "grants" (vec (map "name" "root" "kind" "dir" "slot" "c1" "mask" rights "path" "/host" "derive" t)
-                             (map "name" "tx" "kind" "tx" "slot" "c2" "mask" 8 "dst" "worker" "derive" t)
-                             (map "name" "inspect" "kind" "inspect" "slot" "c4" "mask" 1 "derive" t)
-                             (map "name" "clock" "kind" "clock" "mask" 5) (map "name" "console" "kind" "console" "mask" 2)))
-          (map "role" "worker" "principal" (r/ref-principal-of kst "worker")
-               "grants" (vec (map "name" "rx" "kind" "rx" "slot" "c3" "mask" 16) (map "name" "console" "kind" "console" "mask" 2)))))
+  ;; Bind only roles declared by the app so the scheduler never receives an undeclared principal.
+  (def- launch-rows ((kst (map str any)) (rights i64) (roles (list str))) -> (list any)
+    (append
+      (if (member "main" roles)
+        (list (map "role" "main" "principal" (r/ref-principal-of kst "app")
+                   "grants" (vec (map "name" "root" "kind" "dir" "slot" "c1" "mask" rights "path" "/host" "derive" t)
+                                 (map "name" "tx" "kind" "tx" "slot" "c2" "mask" 8 "dst" "worker" "derive" t)
+                                 (map "name" "inspect" "kind" "inspect" "slot" "c4" "mask" 1 "derive" t)
+                                 (map "name" "clock" "kind" "clock" "mask" 5) (map "name" "console" "kind" "console" "mask" 2))))
+        nil)
+      (if (member "worker" roles)
+        (list (map "role" "worker" "principal" (r/ref-principal-of kst "worker")
+                   "grants" (vec (map "name" "rx" "kind" "rx" "slot" "c3" "mask" 16) (map "name" "console" "kind" "console" "mask" 2))))
+        nil)))
 
   ;; Unique `/host/...` paths named by `vfs_write` effects, in first-write order.
   (def- written-paths ((fx (list any)) (seen (map str bool)) (acc (list str))) -> (list str)
@@ -63,26 +69,32 @@
   ;; Load
   ;; ---------------------------------------------------------------------------
 
-  ;; Classify walked files: `#(ok files-map report-or-error)`; at most 192 files, 64 KiB each, 4 MiB total.
+  ;; Return file bytes or a skip reason after advisory metadata and content-length checks.
+  (def- load-entry ((full str) (rel str)) -> (vec any) (!fs-ro !try)
+    (let* ((probe (xa-try (lambda () (sys-lstat full))))
+           (st (at probe 1)) (unreadable (cat "skipped unreadable " rel)))
+      (cond ((not (eq (at probe 0) 'ok)) (vec nil unreadable))
+            ((or (null st) (not (fx= (fxand (nth 2 st) 61440) 32768))) (vec nil (cat "skipped non-regular " rel)))
+            ((fx> (nth 0 st) 65536) (vec nil (cat "skipped oversized " rel)))
+            (t (let ((rd (xa-try (lambda () (read-file full)))))
+                 (cond ((not (eq (at rd 0) 'ok)) (vec nil unreadable))
+                       ((fx> (len (at rd 1)) 65536) (vec nil (cat "skipped oversized " rel)))
+                       (t rd)))))))
+
+  ;; Only accepted files count against the 192-file and 4 MiB mount limits.
   (def- load-loop ((paths (list any)) (root str) (files (map str any)) (rels (list str)) (total i64) (report (list str))) -> (vec any) (!fs-ro !try)
     (if (null paths)
       (if (fold-collision-p rels (map)) (vec nil (map) (list "ERR_PATH: case-fold collision in host tree"))
         (vec t files (reverse report)))
-      (let* ((full (car paths)) (rel (if (and (stringp full) (s/starts-with full (cat root "/"))) (sub full (fx+ (len root) 1) (len full)) ""))
+      (let* ((full (car paths)) (prefix (cat root "/"))
+             (rel (if (and (stringp full) (s/starts-with full prefix)) (sub full (len prefix) (len full)) ""))
              (mounted (cat "/host/" rel))
-             (canonical (v/os-vfs-canon-p mounted))
-             (st (if canonical (sys-lstat full) nil)))
-        (cond ((not canonical)
-               (load-loop (cdr paths) root files rels total (cons (cat "skipped non-canonical or non-ASCII name") report)))
-              ((or (null st) (not (fx= (fxand (nth 2 st) 61440) 32768)))
-               (load-loop (cdr paths) root files rels total (cons (cat "skipped non-regular " rel) report)))
-              ((fx> (nth 0 st) 65536) (load-loop (cdr paths) root files rels total (cons (cat "skipped oversized " rel) report)))
-              ((or (fx>= (map-len files) 192) (fx> (fx+ total (nth 0 st)) 4194304))
+             (rd (if (v/os-vfs-canon-p mounted) (load-entry full rel) (vec nil "skipped non-canonical or non-ASCII name")))
+             (val (at rd 1)))
+        (cond ((not (eq (at rd 0) 'ok)) (load-loop (cdr paths) root files rels total (cons val report)))
+              ((or (fx>= (map-len files) 192) (fx> (fx+ total (len val)) 4194304))
                (vec nil (map) (list "ERR_QUOTA: host tree exceeds 192 files or 4 MiB")))
-              (t (let ((rd (xa-try (lambda () (read-file full)))))
-                   (if (not (eq (at rd 0) 'ok))
-                     (load-loop (cdr paths) root files rels total (cons (cat "skipped unreadable " rel) report))
-                     (load-loop (cdr paths) root (put files mounted (at rd 1)) (cons rel rels) (fx+ total (len (at rd 1))) report))))))))
+              (t (load-loop (cdr paths) root (put files mounted val) (cons rel rels) (fx+ total (len val)) report))))))
 
   ;; Resolve `root` and load its files: `#(ok canonical-root files-map report)`.
   (def os-host-load ((root str)) -> (vec any) (!fs-ro !try)
@@ -97,40 +109,55 @@
   ;; Commit
   ;; ---------------------------------------------------------------------------
 
-  ;; True when a different entry of `dir` folds to the same name (case-insensitive volume alias).
-  (def- dir-alias-p ((dir str) (name str)) -> bool (!fs-ro !try)
-    (and (sh/dir-p dir) (alias-loop (sys-readdir dir) name)))
+  ;; A searchable but unreadable directory can report the same nil listing as an empty one.
+  (def- search-without-read-p ((mode i64)) -> bool
+    (or (fx= (fxand mode 320) 64) (fx= (fxand mode 40) 8) (fx= (fxand mode 5) 1)))
 
-  ;; Search directory entries for a case-fold alias.
-  (def- alias-loop ((xs (list any)) (name str)) -> bool
+  ;; Reject aliases or a listing whose emptiness cannot be verified, as in exp.fs_safe.
+  (def- dir-entry-err ((dir str) (name str)) -> str !fs-ro
+    (let ((ents (sys-readdir dir)))
+      (cond
+        ((null ents)
+         (let ((st (sys-lstat (cat dir "/."))))
+           (if (or (null st) (search-without-read-p (nth 2 st))) "cannot verify directory listing" "")))
+        ((alias-loop ents name (fold name))
+         "case-fold alias of an existing entry")
+        (t ""))))
+
+  ;; Search directory entries for a case-fold alias without folding the target repeatedly.
+  (def- alias-loop ((xs (list any)) (name str) (key str)) -> bool
     (and (not (null xs))
-         (or (and (stringp (car xs)) (not (equal (car xs) name)) (equal (fold (car xs)) (fold name)))
-             (alias-loop (cdr xs) name))))
+         (or (and (stringp (car xs)) (not (equal (car xs) name)) (equal (fold (car xs)) key))
+             (alias-loop (cdr xs) name key))))
 
   ;; Split a relative path into segments.
   (def- segs ((rel str)) -> (list str)
     (s/split-char rel "/"))
 
-  ;; Walk parent segments from the root: each must be non-hidden, not a case-fold alias, and either absent or a
-  ;; real directory (never a symlink); "" when acceptable, else the first problem.
-  (def- parents-err ((dir str) (ss (list str))) -> str (!fs-ro !try)
-    (if (null (cdr ss)) ""
-      (let* ((seg (car ss)) (p (cat dir "/" seg)) (st (sys-lstat p)))
-        (cond ((s/starts-with seg ".") "hidden path segment")
-              ((dir-alias-p dir seg) "case-fold alias of an existing entry")
-              ((null st) "")
-              ((not (fx= (fxand (nth 2 st) 61440) 16384)) "parent is not a real directory")
-              (t (parents-err p (cdr ss)))))))
+  ;; Check all components up front, including the tail below any not-yet-created directory.
+  (def- has-hidden-segment-p ((ss (list str))) -> bool
+    (and (not (null ss)) (or (s/starts-with (car ss) ".") (has-hidden-segment-p (cdr ss)))))
 
-  ;; Final target check: absent, or a regular non-symlink file that was loaded at start.
-  (def- target-err ((root str) (rel str) (loaded (map str any))) -> str (!fs-ro !try)
-    (let* ((ss (segs rel)) (name (car (reverse ss))) (sl (s/last-index-of rel "/"))
-           (dir (if (fx< sl 0) root (cat root "/" (sub rel 0 sl)))) (st (sys-lstat (cat root "/" rel))))
-      (cond ((s/starts-with name ".") "hidden path segment")
-            ((null st) (if (dir-alias-p dir name) "case-fold alias of an existing entry" ""))
-            ((not (fx= (fxand (nth 2 st) 61440) 32768)) "target is not a regular file")
-            ((not (has loaded (cat "/host/" rel))) "target exists on the host but was not loaded")
-            (t ""))))
+  ;; Require real directories along the path and allow an existing leaf only if it was loaded.
+  (def- path-entry-err ((dir str) (ss (list str)) (was-loaded bool)) -> str !fs-ro
+    (let* ((name (car ss)) (p (cat dir "/" name)))
+      (if (equal name "") "empty path segment"
+        (let ((e (dir-entry-err dir name)))
+          (if (not (equal e "")) e
+            (let ((st (sys-lstat p)))
+              (cond ((null st) "")
+                    ((not (null (cdr ss)))
+                     (if (fx= (fxand (nth 2 st) 61440) 16384) (path-entry-err p (cdr ss) was-loaded) "parent is not a real directory"))
+                    ((not (fx= (fxand (nth 2 st) 61440) 32768)) "target is not a regular file")
+                    ((not was-loaded) "target exists on the host but was not loaded")
+                    (t ""))))))))
+
+  ;; Treat a failed metadata probe as an error rather than permission to create or overwrite.
+  (def- check-path ((root str) (rel str) (was-loaded bool)) -> str (!fs-ro !try)
+    (let ((ss (segs rel)))
+      (if (has-hidden-segment-p ss) "hidden path segment"
+        (let ((r (xa-try (lambda () (path-entry-err root ss was-loaded)))))
+          (if (eq (at r 0) 'ok) (at r 1) "cannot verify path metadata")))))
 
   ;; Commit one file under the canonical root: a report line. Refuses hidden segments, symlinked or non-directory
   ;; parents, case-fold aliases, non-regular targets and host files that were not loaded (so a VFS create can
@@ -138,7 +165,7 @@
   (def- commit-one ((root str) (vpath str) (text str) (loaded (map str any))) -> str (!fs-ro !fs !try)
     (let* ((rel (sub vpath 6 (len vpath))) (sl (s/last-index-of rel "/"))
            (parent-rel (if (fx< sl 0) "" (sub rel 0 sl)))
-           (pe (parents-err root (segs rel))) (te (if (equal pe "") (target-err root rel loaded) pe)))
+           (te (check-path root rel (has loaded vpath))))
       (cond ((not (equal te "")) (cat "ERR_PATH: " rel ": " te))
             ((and (not (equal parent-rel "")) (not (sh/mkdir-p (cat root "/" parent-rel)))) (cat "ERR_PATH: " rel ": cannot create parent"))
             (t (let ((tc (fsafe/resolve-canonical root rel)))
@@ -164,7 +191,7 @@
       (if (not (at ld 0)) (vec 1 "" (at ld 3) (s/join-nonempty (at ld 3) "; "))
         (let* ((b (r/ref-boot 1 0 (os-host-manifest (at ld 2)))) (drv (l/os-ref-driver)))
           (if (not (at b 0)) (vec 1 "" (at ld 3) (at b 1))
-            (let ((la (os/os-launch drv (at b 1) (launch-rows (at b 1) rights))))
+            (let ((la (os/os-launch drv (at b 1) (launch-rows (at b 1) rights (os/appspec-roles spec)))))
               (if (not (at la 1)) (vec 1 "" (at ld 3) (at la 2))
                 (let* ((out (os/os-run drv (at la 0) (at la 2) spec args 10000))
                        (code (os/runout-code out))
