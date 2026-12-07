@@ -181,7 +181,8 @@
          (aml-src (make-aml-corpus 200))
          (html-src (make-html-corpus 200))
          (doc (match (ap/aml-parse-opts aml-src lims) ((res/Ok d) d) ((res/Err e) (error e))))
-         (amlb (match (ab/aml-encode-bin doc 1) ((res/Ok b) b) ((res/Err e) (error e))))
+         (amlb (match (ab/aml-encode-bin-v2 doc 1) ((res/Ok b) b) ((res/Err e) (error e))))
+         (amlb-v1 (match (ab/aml-encode-bin doc 1) ((res/Ok b) b) ((res/Err e) (error e))))
          (leg-doc (match (lh/legacy-parse-html html-src lims)
                     ((res/Ok ld) (match (lh/legacy-lower-to-aml-doc ld 1280 nil lims) ((res/Ok d) d) ((res/Err e) (error e))))
                     ((res/Err e) (error e))))
@@ -281,10 +282,10 @@
          (jbc-ns (/ (- tj1 tj0) 5000))
          (jfast-us (/ (- tj2 tj1) 1000000))
          (js-us (/ (- t11 t10) 200000)))
-    (print (cat "=== AlienBrowser V4 Benchmark Results: AML vs Legacy (200-card / ~1,000-node corpus) ===\n"
+    (print (cat "=== AlienBrowser V5 Benchmark Results: AML vs Legacy (200-card / ~1,000-node corpus) ===\n"
                 "  W1 Wire Size   : HTML+CSS=" (str (len html-src)) " B (gz " (str gz-html) " B)"
                 " | .aml=" (str (len aml-src)) " B (gz " (str gz-aml) " B)"
-                " | .amlb=" (str (len amlb)) " B (gz " (str gz-amlb) " B)\n"
+                " | .amlb-v2=" (str (len amlb)) " B (gz " (str gz-amlb) " B; v1=" (str (len amlb-v1)) " B)\n"
                 "  W1 Parse+Audit : .amlb=" (str amlb-us) " us | .aml=" (str aml-us)
                 " us | Legacy HTML5+CSS4=" (str html-us) " us\n"
                 "  W2 Grid Layout : AML=" (str lay-us) " us | Legacy=" (str leg-lay-us) " us\n"
