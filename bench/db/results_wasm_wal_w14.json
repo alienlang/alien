@@ -1,0 +1,285 @@
+{
+  "benchmark": "bench/db/bench_wasm_wal_vs_sqljs.mjs",
+  "node": {
+    "runtime": "node v24.19.0",
+    "sqljs_version": "1.17.0",
+    "wasm_target": "wasm32",
+    "nursery_bytes": 16777216,
+    "runs": 5,
+    "base_rows": 10000,
+    "replay_committed_frames": 1000,
+    "torn_tail_bytes": 27,
+    "filesystem_magic": "0x9123683e",
+    "methodology": {
+      "storage": "POSIX filesystem proxy, not OPFS or IndexedDB latency. Includes caller-buffer copies and sync calls; no power-loss test.",
+      "commit": "Persistence only: encode and fdatasync the WAL delta vs export and atomically publish the full SQLite image. Applying the transaction to the live DB is excluded on both sides.",
+      "reload": "Read and recover 1000 commits plus repair the torn tail, then verify a weighted balance query. SQLite reads its last atomically published image, opens it, and runs the same query.",
+      "checkpoint": "From already recovered state, encode and atomically publish generation 2 vs full SQLite export and publication. No old-generation deletion is timed."
+    },
+    "persist_100_row_commit": {
+      "alien_ms": 0.769,
+      "sqljs_ms": 4.785,
+      "sqljs_over_alien": 6.221,
+      "bytes": {
+        "wal_delta": 6228,
+        "sqlite_export": 278528
+      },
+      "samples_ms": [
+        [
+          0.769,
+          4.785
+        ],
+        [
+          0.758,
+          4.689
+        ],
+        [
+          0.779,
+          5.884
+        ],
+        [
+          0.738,
+          4.376
+        ],
+        [
+          0.782,
+          5.226
+        ]
+      ]
+    },
+    "persist_1000_row_commit": {
+      "alien_ms": 2.573,
+      "sqljs_ms": 4.794,
+      "sqljs_over_alien": 1.863,
+      "bytes": {
+        "wal_delta": 62028,
+        "sqlite_export": 303104
+      },
+      "samples_ms": [
+        [
+          4.363,
+          3.34
+        ],
+        [
+          2.573,
+          5.42
+        ],
+        [
+          4.079,
+          4.416
+        ],
+        [
+          2.265,
+          4.914
+        ],
+        [
+          2.387,
+          4.794
+        ]
+      ]
+    },
+    "reload_and_query": {
+      "alien_ms": 127.995,
+      "sqljs_ms": 2.099,
+      "sqljs_over_alien": 0.016,
+      "bytes": {
+        "wal_with_torn_tail": 710071,
+        "sqlite_export": 303104
+      },
+      "samples_ms": [
+        [
+          128.831,
+          2.166
+        ],
+        [
+          127.121,
+          2.558
+        ],
+        [
+          144.81,
+          2.084
+        ],
+        [
+          127.995,
+          1.798
+        ],
+        [
+          127.037,
+          2.099
+        ]
+      ]
+    },
+    "checkpoint": {
+      "alien_ms": 27.179,
+      "sqljs_ms": 3.9,
+      "sqljs_over_alien": 0.143,
+      "bytes": {
+        "wal_checkpoint": 682044,
+        "sqlite_export": 303104
+      },
+      "samples_ms": [
+        [
+          28.261,
+          4.802
+        ],
+        [
+          25.999,
+          3.334
+        ],
+        [
+          27.179,
+          3.787
+        ],
+        [
+          26.841,
+          3.9
+        ],
+        [
+          28.025,
+          5.993
+        ]
+      ]
+    }
+  },
+  "bun": {
+    "runtime": "bun 1.3.11",
+    "sqljs_version": "1.17.0",
+    "wasm_target": "wasm32",
+    "nursery_bytes": 16777216,
+    "runs": 5,
+    "base_rows": 10000,
+    "replay_committed_frames": 1000,
+    "torn_tail_bytes": 27,
+    "filesystem_magic": "0x9123683e",
+    "methodology": {
+      "storage": "POSIX filesystem proxy, not OPFS or IndexedDB latency. Includes caller-buffer copies and sync calls; no power-loss test.",
+      "commit": "Persistence only: encode and fdatasync the WAL delta vs export and atomically publish the full SQLite image. Applying the transaction to the live DB is excluded on both sides.",
+      "reload": "Read and recover 1000 commits plus repair the torn tail, then verify a weighted balance query. SQLite reads its last atomically published image, opens it, and runs the same query.",
+      "checkpoint": "From already recovered state, encode and atomically publish generation 2 vs full SQLite export and publication. No old-generation deletion is timed."
+    },
+    "persist_100_row_commit": {
+      "alien_ms": 0.729,
+      "sqljs_ms": 3.91,
+      "sqljs_over_alien": 5.363,
+      "bytes": {
+        "wal_delta": 6228,
+        "sqlite_export": 278528
+      },
+      "samples_ms": [
+        [
+          0.659,
+          4.027
+        ],
+        [
+          0.602,
+          3.736
+        ],
+        [
+          2.236,
+          3.722
+        ],
+        [
+          0.729,
+          3.91
+        ],
+        [
+          0.744,
+          34.871
+        ]
+      ]
+    },
+    "persist_1000_row_commit": {
+      "alien_ms": 2.376,
+      "sqljs_ms": 3.406,
+      "sqljs_over_alien": 1.433,
+      "bytes": {
+        "wal_delta": 62028,
+        "sqlite_export": 303104
+      },
+      "samples_ms": [
+        [
+          2.392,
+          5.899
+        ],
+        [
+          2.254,
+          3.248
+        ],
+        [
+          2.697,
+          6.913
+        ],
+        [
+          2.376,
+          3.406
+        ],
+        [
+          2.021,
+          3.248
+        ]
+      ]
+    },
+    "reload_and_query": {
+      "alien_ms": 152.767,
+      "sqljs_ms": 2.175,
+      "sqljs_over_alien": 0.014,
+      "bytes": {
+        "wal_with_torn_tail": 710071,
+        "sqlite_export": 303104
+      },
+      "samples_ms": [
+        [
+          152.767,
+          2.471
+        ],
+        [
+          155.706,
+          2.375
+        ],
+        [
+          147.953,
+          2.167
+        ],
+        [
+          156.217,
+          2.175
+        ],
+        [
+          147.102,
+          2.104
+        ]
+      ]
+    },
+    "checkpoint": {
+      "alien_ms": 28.886,
+      "sqljs_ms": 4.236,
+      "sqljs_over_alien": 0.147,
+      "bytes": {
+        "wal_checkpoint": 682044,
+        "sqlite_export": 303104
+      },
+      "samples_ms": [
+        [
+          32.219,
+          3.872
+        ],
+        [
+          28.886,
+          4.091
+        ],
+        [
+          28.204,
+          4.236
+        ],
+        [
+          37.789,
+          5.72
+        ],
+        [
+          27.371,
+          4.781
+        ]
+      ]
+    }
+  }
+}
