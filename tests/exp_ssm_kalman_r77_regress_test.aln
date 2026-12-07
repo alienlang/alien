@@ -1,5 +1,7 @@
 ;;; R77 regressions: diffuse rank decisions and noiseless innovations must ignore cancellation residue.
 ;;; R79 regressions: residue settling never discards a genuine diffuse direction or variance, and keeps P semidefinite.
+;;; R81 regressions: diffuse settling keeps variance a noisy channel contributed or the rounding majorant cannot explain,
+;;; and a near-collinear noiseless pair keeps the genuine variance of an unobserved correlated state.
 (import result :as r)
 (import exp.ssm_kalman :as k)
 
@@ -183,6 +185,99 @@
                              (u8-vec-from-list (list 1 0 1 0)) 2 lim)
                 1 2.170719596121167 (f64-vec-from-list (list 1.0049999986635518 0.0)) 2 2))))
 
+;; Diffuse run with the exact limit rank, and log density, final filtered mean and final finite variances each within
+;; its own absolute tolerance of the exact rational oracle (R80 review reproducers).
+(def- diffuse-near? ((res (r/Result k/SsmDiffuse str)) (rank i64) (ll f64) (lt f64) (mean (list f64)) (mt (list f64))
+                     (fin (list f64)) (ft (list f64)) (n i64) (steps i64)) -> bool
+  (match res
+    ((r/Err _) nil)
+    ((r/Ok z)
+     (and (= (at z 1) rank) (f64< (fabs (f64- (at z 0) ll)) lt)
+       (within? (at z 2) (f64-vec-from-list mean) (f64-vec-from-list mt) (fx* (fx- steps 1) n) 1 0 n)
+       (within? (at z 3) (f64-vec-from-list fin) (f64-vec-from-list ft) (fx* (fx- steps 1) (fx* n n)) (fx+ n 1) 0 n)))))
+
+;; Lane i of a strided span (off + i * stride) agrees with want[i] within tol[i].
+(def- within? ((got f64-vec) (want f64-vec) (tol f64-vec) (off i64) (stride i64) (i i64) (n i64)) -> bool
+  (or (fx= i n)
+    (and (f64< (fabs (f64- (f64-vec-ref got (fx+ off (fx* i stride))) (f64-vec-ref want i))) (f64-vec-ref tol i))
+      (within? got want tol off stride (fx+ i 1) n))))
+
+;; Fuzz case cid=198: a 1e-13 channel's variance must survive the next frame's noiseless diffuse pivot (exact limit).
+(def- noisy-survives ((lim k/SsmLimits)) -> bool
+  (let ((nan (f64/ 0.0 0.0)))
+    (match (k/ssm-model 3 2 (f64-vec-from-list (list -1.0 0.25 -0.25 -0.5 0.5 0.5 1.0 0.25 0.0))
+             (f64-vec-from-list (list -0.5 0.0 -0.5 -0.5 -1.0 0.5)) (f64-vec-make 9 0.0) (f64-vec-from-list (list 0.0 0.0 0.0 1.0e-13))
+             (f64-vec-from-list (list 0.0 -0.5 0.0)) (f64-vec-from-list (list 1.0 -0.25 1.0 -0.25 0.0625 -0.25 1.0 -0.25 1.0)) lim)
+      ((r/Err _) nil)
+      ((r/Ok m)
+       (diffuse-near? (k/ssm-kalman-diffuse m (f64-vec-from-list (list 3.25 3.75 4.0 3.75 4.5625 5.0 4.0 5.0 9.0))
+                        (f64-vec-from-list (list nan nan 2.0 -0.5 -2.0 0.0 nan -1.0)) (u8-vec-from-list (list 0 0 1 1 1 1 0 1)) 4 lim)
+         3 -351752000421114.3 3.5e12 (list -2.43628132238366 0.1372499473573384 2.0980627500526428) (list 0.01 0.01 0.02)
+         (list 2.038323857654243e-15 1.0781217098336493e-15 2.432512107812171e-14) (list 1.0e-16 1.0e-16 5.0e-16) 3 4)))))
+
+;; C1 and C2 model: noiseless x1, x2 with a 1e-13 (or noiseless) x1 - x2 channel; P_inf = [[1, 1], [1, 1]].
+(def- collinear ((lim k/SsmLimits) (noise (list f64))) -> (r/Result k/SsmModel str)
+  (k/ssm-model 2 3 (f64-vec-from-list (list 1.0 0.0 0.0 1.0)) (f64-vec-from-list (list 1.0 -1.0 1.0 0.0 0.0 1.0)) (f64-vec-make 4 0.0)
+    (f64-vec-from-list noise) (f64-vec-make 2 0.0) (f64-vec-from-list (list 1.0 0.0 0.0 1.0)) lim))
+
+;; C1: x2's 5e-14 variance from the noisy channel survives the x1 pivot, so the x2 channel is not singular.
+(def- noisy-before-pivot ((lim k/SsmLimits)) -> bool
+  (match (collinear lim (list 1.0e-13 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
+    ((r/Err _) nil)
+    ((r/Ok m)
+     (diffuse-near? (k/ssm-kalman-diffuse m (f64-vec-from-list (list 1.0 1.0 1.0 1.0)) (f64-vec-from-list (list 0.0 1.0 1.0000001))
+                      (u8-vec-make 3 1) 1 lim)
+       1 11.813413914508942 1.0e-3 (list 1.0 1.0000001) (list 1.0e-12 1.0e-12) (list 0.0 0.0) (list 1.0e-30 1.0e-30) 2 1))))
+
+;; C2: the same variance keeps a positive gain for the noisy x2 channel in the next frame (mean 1.000667, not 1).
+(def- noisy-gain ((lim k/SsmLimits)) -> bool
+  (let ((nan (f64/ 0.0 0.0)))
+    (match (collinear lim (list 1.0e-13 0.0 0.0 0.0 0.0 0.0 0.0 0.0 1.0e-13))
+      ((r/Err _) nil)
+      ((r/Ok m)
+       (diffuse-near? (k/ssm-kalman-diffuse m (f64-vec-from-list (list 1.0 1.0 1.0 1.0))
+                        (f64-vec-from-list (list 0.0 1.0 1.001 nan nan 1.001)) (u8-vec-from-list (list 1 1 1 0 0 1)) 2 lim)
+         1 -3333307.9713603687 7.0e3 (list 1.0 1.0006666666666666) (list 1.0e-12 1.0e-6) (list 0.0 3.333333333333278e-14)
+         (list 1.0e-30 3.0e-16) 2 2)))))
+
+;; C3 and C3b model: a 1e12 common prior with a genuine 0.3 difference variance and P_inf = [[1, 1], [1, 1]].
+(def- big-prior ((lim k/SsmLimits) (noise (list f64))) -> (r/Result k/SsmModel str)
+  (two lim (list 1.0 0.0 0.0 1.0) noise (list 1.0e12 1.0e12 1.0e12 (f64+ 1.0e12 0.3))))
+
+;; C3: the O(1) variance 0.3 next to 1e12 envelopes survives the noiseless x1 pivot (exact to 1e-9).
+(def- genuine-variance ((lim k/SsmLimits)) -> bool
+  (let ((nan (f64/ 0.0 0.0)))
+    (match (big-prior lim (list 0.0 0.0 0.0 1.0))
+      ((r/Err _) nil)
+      ((r/Ok m)
+       (diffuse-near? (k/ssm-kalman-diffuse m (f64-vec-from-list (list 1.0 1.0 1.0 1.0)) (f64-vec-from-list (list 1.0 2.0 nan 2.0))
+                        (u8-vec-from-list (list 1 1 0 1)) 2 lim)
+         1 -3.61680978623923 1.0e-9 (list 1.0 1.375038144644492) (list 1.0e-9 1.0e-9) (list 0.0 0.18751907232224596)
+         (list 1.0e-9 1.0e-9) 2 2)))))
+
+;; C3b: with both channels noiseless the x2 channel still sees the 0.3 variance (no singular-innovation error).
+(def- genuine-noiseless ((lim k/SsmLimits)) -> bool
+  (match (big-prior lim (list 0.0 0.0 0.0 0.0))
+    ((r/Err _) nil)
+    ((r/Ok m)
+     (diffuse-near? (k/ssm-kalman-diffuse m (f64-vec-from-list (list 1.0 1.0 1.0 1.0)) (f64-vec-from-list (list 1.0 2.0)) (u8-vec-make 2 1)
+                      1 lim)
+       1 -2.9023674812826528 1.0e-9 (list 1.0 2.0) (list 1.0e-9 1.0e-9) (list 0.0 0.0) (list 1.0e-30 1.0e-30) 2 1))))
+
+;; R80 HIGH-2: near-collinear noiseless channels (cond(S) ~ 4e13) pin x1 and x2; x3 keeps Var(x3 | x1, x2) = 0.01, so
+;; observing it next frame is regular. The solve's conditioning bounds the accuracy (exact ll 13.5652528558).
+(def- collinear-unobserved ((lim k/SsmLimits)) -> bool
+  (let ((nan (f64/ 0.0 0.0)))
+    (match (k/ssm-model 3 3 (f64-vec-from-list (list 1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0))
+             (f64-vec-from-list (list 1.0 1.0 0.0 1.0 (f64+ 1.0 3.0e-7) 0.0 0.0 0.0 1.0)) (f64-vec-make 9 0.0) (f64-vec-make 9 0.0)
+             (f64-vec-make 3 0.0) (f64-vec-from-list (list 1.0 0.0 0.7 0.0 1.0 -0.7 0.7 -0.7 0.99)) lim)
+      ((r/Err _) nil)
+      ((r/Ok m)
+       (match (k/ssm-kalman-filter m (f64-vec-from-list (list 1.0 1.0 nan nan nan 0.8)) (u8-vec-from-list (list 1 1 0 0 0 1)) 2 lim)
+         ((r/Err _) nil)
+         ((r/Ok z)
+          (and (f64< (fabs (f64- (f64-vec-ref (at z 1) 23) 0.01)) 5.0e-4) (f64< (fabs (f64- (at z 0) 13.565252855826516)) 0.25))))))))
+
 ;; Prints each family independently so a before/after build proves every regression.
 (def main () -> str
   (let* ((lim (k/ssm-default-limits))
@@ -200,10 +295,13 @@
          (np (noiseless-process lim))
          (nd (noiseless-diffuse lim))
          (r79 (list (untouched-column lim) (tiny-diffuse lim) (psd-prediction lim) (psd-innovation lim) (noisy-frames lim)
-                (noisy-diffuse lim))))
+                (noisy-diffuse lim)))
+         (r81 (list (noisy-survives lim) (noisy-before-pivot lim) (noisy-gain lim) (genuine-variance lim) (genuine-noiseless lim)
+                (collinear-unobserved lim))))
     (cat "SSM_R77 annihilated=" (str a) " annihilated-gap=" (str gap) " common-2=" (str two) " common-3=" (str three)
       " noiseless-gap=" (str ng) " noiseless-process=" (str np) " noiseless-diffuse=" (str nd) " r79-a1-a2-b1-b4=" (str r79)
-      (if (and a gap two three ng np nd (every? r79)) " SSM_R77_OK ALL_TESTS_PASSED" ""))))
+      " r81-cid198-c1-c2-c3-c3b-collinear=" (str r81)
+      (if (and a gap two three ng np nd (every? r79) (every? r81)) " SSM_R77_OK ALL_TESTS_PASSED" ""))))
 
 ;; True when every flag holds.
 (def- every? ((xs (list bool))) -> bool (or (null xs) (and (car xs) (every? (cdr xs)))))
