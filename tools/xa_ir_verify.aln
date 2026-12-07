@@ -27,6 +27,7 @@
     (print "  --arch <arch>       Target architecture for --file: x86-64 (default) or aarch64")
     (print "  --target <triple>   Alias for --arch: x86_64-linux or aarch64-linux")
     (print "  --air-file <dump>   Directly verify a dumped AIR, x86-64 MIR, or AArch64 MIR S-expression file")
+    (print "  --verify-elf-mir <elf>  Bind a closed packed x86-64 ELF to --air-file <mir> under strict MIR policy")
     (print "  --strict-unpriv     Enforce Tier B capability-free MIR policy (reject FFI, JIT, I/O, and effectful closures)")
     (print "  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check")
     (print "  --ct-check <fn>:<i,j,...>")
@@ -89,6 +90,7 @@
   (let* ((m (map))
          (m (put m "file" nil))
          (m (put m "air-file" nil))
+         (m (put m "elf-mir" nil))
          (m (put m "check-encoder" nil))
          (m (put m "self-test" nil))
          (m (put m "compiler" nil))
@@ -152,8 +154,11 @@
          (if (null rem) (cons nil "missing value for --file")
            (xav-parse-args-loop (cdr rem) (put cfg "file" (car rem)))))
         ((equal a "--air-file")
-         (if (null rem) (cons nil "missing value for --air-file")
+         (if (or (null rem) (get cfg "air-file")) (cons nil "expected one --air-file <dump>")
            (xav-parse-args-loop (cdr rem) (put cfg "air-file" (car rem)))))
+        ((equal a "--verify-elf-mir")
+         (if (or (null rem) (get cfg "elf-mir")) (cons nil "expected one --verify-elf-mir <elf>")
+           (xav-parse-args-loop (cdr rem) (put cfg "elf-mir" (car rem)))))
         ((equal a "--ct-check")
          (if (null rem) (cons nil "missing value for --ct-check")
            (xav-parse-args-loop (cdr rem) (put cfg "ct-specs" (xav-append-fast (get cfg "ct-specs") (list (car rem)))))))
@@ -234,7 +239,24 @@
            (let ((ok (xcb-run-file (get cfg "compiler") (get cfg "file") (cdr td-res) specs lvl dc (equal (get cfg "arch") "aarch64"))))
              (progn (xav-rm-rf (cdr td-res)) (if ok 0 1)))))))))
 
-;; Exported CLI entrypoint dispatching --air-file, --file, --check-encoder, and --self-test modes.
+;; Dispatch binary binding before the dump-only and CT modes so it cannot accidentally report their PASS.
+(def- xav-run-elf-mir-mode ((cfg xai-cfg-map) t0) -> i64 (!io !fs !exec !try)
+  (let ((elf (get cfg "elf-mir")) (mir (get cfg "air-file")) (comp (get cfg "compiler")))
+    (cond
+      ((or (null mir) (not (equal (get cfg "arch") "x86-64")) (get cfg "file")
+           (get cfg "check-encoder") (get cfg "self-test") (get cfg "ct-leaf")
+           (get cfg "ct-leaf-hex") (get cfg "ct-specs"))
+       (xav-err "--verify-elf-mir requires --air-file <x86-64 MIR dump> and no other verifier mode"))
+      ((not (xav-executable-p comp)) (xav-err (cat "encoder compiler not executable: " comp)))
+      (t
+       (let ((td (xav-mktemp-dir)))
+         (if (not (car td))
+           (xav-err (cdr td))
+           (let ((err (xav-elf-bind-files elf mir comp (cdr td))))
+             (xav-finish (cdr td) t0 (equal err "")
+               (if (equal err "") "packed ELF text and jump-table bytes match verified MIR" err)))))))))
+
+;; Exported CLI entrypoint dispatching dump, binary binding, source and self-test modes.
 (def xa-cli-main () (!io !fs !exec !actors !try)
   (let ((t0 (sys-time-ns))
         (pres (xav-parse-args-loop (cdr (sys-argv)) (xav-default-cfg))))
@@ -244,6 +266,7 @@
         (cond
           ((get cfg "help")
            (xav-print-help))
+          ((get cfg "elf-mir") (xav-run-elf-mir-mode cfg t0))
           ((not (null (get cfg "ct-leaf")))
            (if (not (xav-file-exists-p (get cfg "ct-leaf")))
              (xav-err (cat "ELF file not found: " (get cfg "ct-leaf")))
@@ -271,7 +294,10 @@
                      (cond
                        ((get cfg "self-test")
                         (bind (ok msg) (xav-run-self-test comp td (get cfg "verbose") (get cfg "jobs"))
-                          (xav-finish td t0 ok msg)))
+                          (let ((sip-err (if ok (xav-sip-selftest comp td) "")))
+                            (xav-finish td t0 (and ok (equal sip-err ""))
+                              (cond ((not ok) msg) ((equal sip-err "") (cat msg " elf_mir_binding=OK"))
+                                (t (cat "ELF/MIR binding self-test: " sip-err)))))))
                        ((get cfg "check-encoder")
                         (bind (ok msg) (xav-run-check-encoder comp td)
                           (xav-finish td t0 ok msg)))
