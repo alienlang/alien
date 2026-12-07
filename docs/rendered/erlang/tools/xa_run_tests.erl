@@ -2767,6 +2767,8 @@ xrt_fmt_check_bench_files() ->
         "bench/tsa/run.aln",
         "bench/nfilt/alien_arm.aln",
         "bench/nfilt/run.aln",
+        "bench/ntheory/alien_arm.aln",
+        "bench/ntheory/run.aln",
         "bench/ssm/alien_arm.aln",
         "bench/ssm/run.aln",
         "bench/ecc/alien_arm.aln",
@@ -3149,6 +3151,8 @@ xrt_fmt_check_test_files() ->
         "tests/exp_econ_causal_review_test.aln",
         "tests/exp_stats_test.aln",
         "tests/exp_stats_numeric_review_test.aln",
+        "tests/exp_ntheory_test.aln",
+        "tests/exp_ntheory_edge_test.aln",
         "tests/exp_sig_stats_test.aln",
         "tests/exp_sig_stats_edge_test.aln",
         "tests/exp_sig_stats_review_test.aln",
@@ -4166,6 +4170,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-dist-copula-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["dist_copula"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-ntheory-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["ntheory"]),
             EnvS,
             Wd,
             nil

@@ -1743,6 +1743,7 @@
         "bench/interp_rbf/alien_arm.aln" "bench/interp_rbf/run.aln"
         "bench/tsa/alien_arm.aln" "bench/tsa/run.aln"
         "bench/nfilt/alien_arm.aln" "bench/nfilt/run.aln"
+        "bench/ntheory/alien_arm.aln" "bench/ntheory/run.aln"
         "bench/ssm/alien_arm.aln" "bench/ssm/run.aln"
         "bench/ecc/alien_arm.aln" "bench/ecc/run.aln"
         "bench/orbital/alien_arm.aln" "bench/orbital/run.aln"
@@ -1909,7 +1910,7 @@
                         "tests/exp_git_test.aln" "tests/exp_git_scale_test.aln" "tests/exp_git_oracle_test.aln"
                         "tests/exp_survival_test.aln" "tests/exp_survival_edge_test.aln" "tests/exp_survival_review_test.aln"
                         "tests/exp_econ_causal_test.aln" "tests/exp_econ_causal_edge_test.aln" "tests/exp_econ_causal_review_test.aln"
-                        "tests/exp_stats_test.aln" "tests/exp_stats_numeric_review_test.aln"
+                        "tests/exp_stats_test.aln" "tests/exp_stats_numeric_review_test.aln" "tests/exp_ntheory_test.aln" "tests/exp_ntheory_edge_test.aln"
                         "tests/exp_sig_stats_test.aln" "tests/exp_sig_stats_edge_test.aln" "tests/exp_sig_stats_review_test.aln" "tests/exp_trees_test.aln"
                         "tests/exp_cheb_test.aln" "tests/exp_cheb_edge_test.aln" "tests/exp_cheb_review_test.aln"
                         "tests/exp_combopt_test.aln" "tests/exp_combopt_edge_test.aln" "tests/exp_combopt_milp_review_test.aln"
@@ -2228,6 +2229,8 @@
     (xrt-cmd-job "exp-milp-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "milp")) env-s wd nil)
     (xrt-cmd-job "exp-dist-copula-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "dist_copula")) env-s wd nil)
+    (xrt-cmd-job "exp-ntheory-test" ""
+      (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "ntheory")) env-s wd nil)
     (xrt-cmd-job "exp-stats-trees-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "stats" "trees")) env-s wd nil)
     (xrt-cmd-job "exp-sig-stats-test" ""
