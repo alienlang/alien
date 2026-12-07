@@ -274,10 +274,11 @@
         (estimate! w old (fx+ i 1) n (f64-vec-set out i
           (if (b/positive? v) (b/clamp v 1e-8 1e8) (f64-vec-ref old i)))))))
 
-  ;; Doubles successive slow windows, folding a short remainder into the last window.
+  ;; Doubles successive slow windows like Stan, folding the remainder into this window only when the
+  ;; following doubled window would not fit (a remainder of exactly two spans keeps its own window).
   (def- next-window ((w Window) (n i64)) -> Window
     (let* ((lo (window-hi w)) (stop (window-stop w)) (span (fx* 2 (fx- lo (window-lo w))))
-           (hi (if (fx>= (fx+ lo (fx* 3 span)) stop) stop (fx+ lo span))))
+           (hi (if (fx> (fx+ lo (fx* 3 span)) stop) stop (fx+ lo span))))
       (new-window lo hi stop n)))
 
   ;; Adapts only during warmup, freezing the averaged step for retained draws.
