@@ -42,21 +42,21 @@
   (def- guess? ((v f64-vec)) -> bool
     (and (fx= (len v) 4) (coordinate? (at v 0)) (coordinate? (at v 1)) (depth? (at v 2)) (coordinate? (at v 3))))
 
-  ;; Pack the upper triangle of J^T J and J^T r into a fixed row-major accumulator.
+  ;; Adds one product to an accumulator lane.
+  (defmacro acc (v i x) `(let (((v# !f64-vec) ,v)) (put v# ,i (f64+ (at v# ,i) ,x))))
+
+  ;; Pack the upper triangle of J^T J and J^T r for one Jacobian row into a fixed row-major accumulator.
   ;; Keeping the other triangle unused makes the arithmetic order independent of optimization mode.
-  (def- products ((v !f64-vec) (j f64-vec) (e f64) (i i64) (k i64)) -> !f64-vec
-    (cond ((fx= i 4) (put v 20 (f64+ (at v 20) (sq e))))
-          ((fx= k 4) (let* ((idx (fx+ 16 i)) (val (f64+ (at v idx) (f64* (at j i) e))))
-                       (products (put v idx val) j e (fx+ i 1) (fx+ i 1))))
-          (t (let* ((idx (fx+ (fx* 4 i) k)) (val (f64+ (at v idx) (f64* (at j i) (at j k)))))
-               (products (put v idx val) j e i (fx+ k 1))))))
+  (def- row-products ((v !f64-vec) (j0 f64) (j1 f64) (j2 f64) (j3 f64) (e f64)) -> !f64-vec
+    (acc (acc (acc (acc (acc (acc (acc (acc (acc (acc (acc (acc (acc (acc (acc v 0 (f64* j0 j0)) 1 (f64* j0 j1))
+      2 (f64* j0 j2)) 3 (f64* j0 j3)) 16 (f64* j0 e)) 5 (f64* j1 j1)) 6 (f64* j1 j2)) 7 (f64* j1 j3)) 17 (f64* j1 e))
+      10 (f64* j2 j2)) 11 (f64* j2 j3)) 18 (f64* j2 e)) 15 (f64* j3 j3)) 19 (f64* j3 e)) 20 (sq e)))
 
   ;; Detect collinearity and coplanarity independently of the observed travel times.
   (def- geometry ((s f64-vec) (i i64) (v !f64-vec)) -> f64-vec
     (if (fx= i (len s)) v
-      (let ((j (packed (f64- (at s i) (at s 0)) (f64- (at s (fx+ i 1)) (at s 1))
-                       (f64- (at s (fx+ i 2)) (at s 2)) 1.0)))
-        (geometry s (fx+ i 5) (products v j 0.0 0 0)))))
+      (geometry s (fx+ i 5) (row-products v (f64- (at s i) (at s 0)) (f64- (at s (fx+ i 1)) (at s 1))
+                              (f64- (at s (fx+ i 2)) (at s 2)) 1.0 0.0))))
 
   ;; Form one Geiger row from the travel time and its endpoint slowness derivatives.
   (def- (normal a) ((m f64-vec) (s f64-vec) (g f64-vec) (l a) (i i64) (v !f64-vec)) -> f64-vec
@@ -66,9 +66,8 @@
         (match (ray/seis-ray-traveltime m shear d (at g 2) (at s (fx+ i 2)) 'direct 0 l)
           ((r/Err _why) (f64-vec-make 0 0.0))
           ((r/Ok f) (let* ((p (at f 1)) (q (if (f64> d 0.0) (f64/ p d) 0.0))
-                           (j (packed (f64* q x) (f64* q y) (at f 2) 1.0))
                            (e (f64- (f64- (at s (fx+ i 3)) (at g 3)) (at f 0))))
-                      (normal m s g l (fx+ i 5) (products v j e 0 0))))))))
+                      (normal m s g l (fx+ i 5) (row-products v (f64* q x) (f64* q y) (at f 2) 1.0 e))))))))
 
   ;; Compute partial dot products of rows of the triangular factor.
   (def- ldot ((l &f64-vec) (i i64) (j i64) (k i64) (n i64) (u f64)) -> f64
