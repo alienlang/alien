@@ -66,18 +66,8 @@
               (s/finite-result (row-major cs 0 n ne (f64-vec-make ne 0.0))))))
          (r/Err "robo: invalid tip or Jacobian frame")))))
 
-  ;; Add one column's outer product to the lower triangle of the task-space Gram matrix.
-  (def- outer-add ((col f64-vec) (skip i64) (n i64) (i i64) (j i64) (out !f64-vec)) -> !f64-vec
-    (cond ((fx= i n) out)
-      ((fx> j i) (outer-add col skip n (fx+ i 1) 0 out))
-      (t (let* ((idx (fx+ (fx* i n) j))
-                (v (f64+ (f64-vec-ref out idx) (f64* (f64-vec-ref col (fx+ skip i)) (f64-vec-ref col (fx+ skip j))))))
-           (outer-add col skip n i (fx+ j 1) (f64-vec-set out idx v))))))
-  ;; Sum all eligible outer products; saturated joints may be excluded by the active set.
-  (def- gram ((cs Columns) (free i32-vec) (skip i64) (n i64) (i i64) (out !f64-vec)) -> !f64-vec
-    (cond ((fx= i (len cs)) out)
-      ((fx= (i32-vec-ref free i) 0) (gram cs free skip n (fx+ i 1) out))
-      (t (gram cs free skip n (fx+ i 1) (outer-add (at cs i) skip n 0 0 out)))))
+  ;; One-lane finite test (the lanes-finite? predicate) without boxing.
+  (defmacro fin? (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
   ;; Adds lanes (i, j..i) of col col' to the lower triangle of a 6x6 Gram block, unrolled at expansion time.
   (defmacro outer6 (out c i j)
     (cond ((= i 6) out)
@@ -117,34 +107,257 @@
                 (y (if trans (f64-vec-ref x i) (f64-vec-ref b i)))
                 (s (tri-dot l x n i (if trans (fx+ i 1) 0) (if trans n i) trans 0.0)))
            (tri-solve l b n (if trans (fx- i 1) (fx+ i 1)) trans (f64-vec-set x i (f64/ (f64- y s) diag)))))))
-  ;; Product of Cholesky diagonal entries is sqrt(det(J J^T)).
-  (def- diag-product ((l f64-vec) (n i64) (i i64) (acc f64)) -> f64
-    (if (fx= i n) acc (diag-product l n (fx+ i 1) (f64* acc (f64-vec-ref l (fx+ (fx* i n) i))))))
-  ;; Compare pivots to the largest squared column-derived row norm to classify numerical rank.
-  (def- diag-max ((a f64-vec) (n i64) (i i64) (acc f64)) -> f64
+  ;; Private unboxed absolute value preserving NaN.
+  (def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) (f64+ x 0.0)))
+  ;; Unboxed raw sum of squares along a strided slice of a borrowed matrix.
+  (def- slice-sq-raw ((a &f64-vec) (idx i64) (step i64) (left i64) (acc f64)) -> f64
+    (if (fx= left 0) acc
+      (let ((x (f64-vec-ref a idx))) (slice-sq-raw a (fx+ idx step) step (fx- left 1) (f64+ acc (f64* x x))))))
+  ;; Max-abs along a strided slice of a borrowed matrix (step=1 for rows, step=dim for columns).
+  (def- slice-max ((a &f64-vec) (idx i64) (step i64) (left i64) (acc f64)) -> f64
+    (if (fx= left 0) acc
+      (let ((v (absf (f64-vec-ref a idx))))
+        (slice-max a (fx+ idx step) step (fx- left 1) (if (f64> v acc) v acc)))))
+  ;; Scaled sum of squares along a strided slice of a borrowed matrix.
+  (def- slice-sq ((a &f64-vec) (idx i64) (step i64) (left i64) (sc f64) (acc f64)) -> f64
+    (if (fx= left 0) acc
+      (let ((t0 (f64/ (f64-vec-ref a idx) sc)))
+        (slice-sq a (fx+ idx step) step (fx- left 1) sc (f64+ acc (f64* t0 t0))))))
+  ;; Overflow/underflow-safe Euclidean 2-norm along a strided slice, fast-pathing normal magnitudes in one pass.
+  (def- slice-norm ((a &f64-vec) (idx i64) (step i64) (left i64)) -> f64
+    (let ((s (slice-sq-raw a idx step left 0.0)))
+      (if (and (f64> s 1.0e-100) (f64< s 1.0e100)) (f64sqrt s)
+        (let ((mx (slice-max a idx step left 0.0)))
+          (if (f64= mx 0.0) 0.0 (f64* mx (f64sqrt (slice-sq a idx step left mx 0.0))))))))
+  ;; Unboxed raw sum of squares over columns [c0..c1) of row-major n-by-dim matrix A.
+  (def- blk-sq-raw ((a &f64-vec) (n i64) (dim i64) (i i64) (c i64) (c0 i64) (c1 i64) (acc f64)) -> f64
+    (cond ((fx= i n) acc)
+      ((fx= c c1) (blk-sq-raw a n dim (fx+ i 1) c0 c0 c1 acc))
+      (t (let ((x (f64-vec-ref a (fx+ (fx* i dim) c))))
+           (blk-sq-raw a n dim i (fx+ c 1) c0 c1 (f64+ acc (f64* x x)))))))
+  ;; Maximum absolute value over columns [c0..c1) of row-major n-by-dim matrix A.
+  (def- blk-max ((a &f64-vec) (n i64) (dim i64) (i i64) (c i64) (c0 i64) (c1 i64) (acc f64)) -> f64
+    (cond ((fx= i n) acc)
+      ((fx= c c1) (blk-max a n dim (fx+ i 1) c0 c0 c1 acc))
+      (t (let ((v (absf (f64-vec-ref a (fx+ (fx* i dim) c)))))
+           (blk-max a n dim i (fx+ c 1) c0 c1 (if (f64> v acc) v acc))))))
+  ;; Scaled sum of squares over columns [c0..c1) of row-major n-by-dim matrix A.
+  (def- blk-sq ((a &f64-vec) (n i64) (dim i64) (i i64) (c i64) (c0 i64) (c1 i64) (sc f64) (acc f64)) -> f64
+    (cond ((fx= i n) acc)
+      ((fx= c c1) (blk-sq a n dim (fx+ i 1) c0 c0 c1 sc acc))
+      (t (let ((t0 (f64/ (f64-vec-ref a (fx+ (fx* i dim) c)) sc)))
+           (blk-sq a n dim i (fx+ c 1) c0 c1 sc (f64+ acc (f64* t0 t0)))))))
+  ;; Overflow-free, SO(3)-invariant Frobenius norm of columns [c0..c1) of A, fast-pathing normal magnitudes.
+  (def- blk-frob ((a &f64-vec) (n i64) (dim i64) (c0 i64) (c1 i64)) -> f64
+    (let ((s (blk-sq-raw a n dim 0 c0 c0 c1 0.0)))
+      (if (and (f64> s 1.0e-100) (f64< s 1.0e100)) (f64sqrt s)
+        (let ((mx (blk-max a n dim 0 c0 c0 c1 0.0)))
+          (if (f64= mx 0.0) 0.0 (f64* mx (f64sqrt (blk-sq a n dim 0 c0 c0 c1 mx 0.0))))))))
+  ;; Verify every entry in [0..stop) of A is finite.
+  (def- mat-fin? ((a &f64-vec) (i i64) (stop i64)) -> bool
+    (or (fx= i stop) (and (fin? (f64-vec-ref a i)) (mat-fin? a (fx+ i 1) stop))))
+  ;; Equilibrate A in place by angular (cols 0..2) and linear (cols 3..5 or 0..2) block norms.
+  (def- scale-at! ((a !f64-vec) (n i64) (dim i64) (isa f64) (isl f64) (i i64) (c i64)) -> !f64-vec
+    (cond ((fx= i n) a)
+      ((fx= c dim) (scale-at! a n dim isa isl (fx+ i 1) 0))
+      (t (let* ((p (fx+ (fx* i dim) c)) (inv (if (or (fx= dim 3) (fx>= c 3)) isl isa)))
+           (scale-at! (f64-vec-set a p (f64* (f64-vec-ref a p) inv)) n dim isa isl i (fx+ c 1))))))
+  ;; Divide A in place when reciprocal of scale would overflow/underflow.
+  (def- div-at! ((a !f64-vec) (n i64) (dim i64) (sa f64) (sl f64) (i i64) (c i64)) -> !f64-vec
+    (cond ((fx= i n) a)
+      ((fx= c dim) (div-at! a n dim sa sl (fx+ i 1) 0))
+      (t (let* ((p (fx+ (fx* i dim) c)) (sc (if (or (fx= dim 3) (fx>= c 3)) sl sa)))
+           (div-at! (f64-vec-set a p (f64/ (f64-vec-ref a p) sc)) n dim sa sl i (fx+ c 1))))))
+  ;; Count active ancestor joints along the path from tip to root.
+  (def- ancestor-count ((m s/RoboData) (cur i64) (acc i64)) -> i64
+    (if (fx< cur 0) acc
+      (let* ((k0 (at (at m 1) cur)) (kind (if (fixnump k0) k0 0))
+             (p0 (at (at m 0) cur)) (par (if (fixnump p0) p0 -1)))
+        (ancestor-count m par (if (fx> kind 0) (fx+ acc 1) acc)))))
+  ;; Write one world-frame joint screw directly into row r of flat n-by-dim matrix A with zero intermediate vectors.
+  (def- write-world-row! ((a !f64-vec) (row i64) (position bool) (pose (f64-vec 12)) (tp (f64-vec 12)) (kind i64)) -> !f64-vec
+    (let* ((k (fxmod (fx- kind 1) 3))
+           (w0 (f64-vec-ref pose k)) (w1 (f64-vec-ref pose (fx+ k 3))) (w2 (f64-vec-ref pose (fx+ k 6)))
+           (rev (fx< kind 4))
+           (d0 (f64- (f64-vec-ref tp 9) (f64-vec-ref pose 9)))
+           (d1 (f64- (f64-vec-ref tp 10) (f64-vec-ref pose 10)))
+           (d2 (f64- (f64-vec-ref tp 11) (f64-vec-ref pose 11)))
+           (l0 (if rev (f64- (f64* w1 d2) (f64* w2 d1)) w0))
+           (l1 (if rev (f64- (f64* w2 d0) (f64* w0 d2)) w1))
+           (l2 (if rev (f64- (f64* w0 d1) (f64* w1 d0)) w2)))
+      (if position
+        (let ((o (fx* row 3)))
+          (f64-vec-set (f64-vec-set (f64-vec-set a o l0) (fx+ o 1) l1) (fx+ o 2) l2))
+        (let ((o (fx* row 6)) (a0 (if rev w0 0.0)) (a1 (if rev w1 0.0)) (a2 (if rev w2 0.0)))
+          (f64-vec-set
+            (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set a o a0) (fx+ o 1) a1) (fx+ o 2) a2)
+              (fx+ o 3) l0) (fx+ o 4) l1) (fx+ o 5) l2)))))
+  ;; Populate rows of J^T directly along the tip's ancestor chain without allocating Columns or v3 scratch.
+  (def- fill-world-jt! ((m s/RoboData) (poses (vec f64-vec)) (tp (f64-vec 12)) (position bool)
+                        (cur i64) (row i64) (a !f64-vec)) -> !f64-vec
+    (if (fx< cur 0) a
+      (let* ((k0 (at (at m 1) cur)) (kind (if (fixnump k0) k0 0))
+             (p0 (at (at m 0) cur)) (par (if (fixnump p0) p0 -1)))
+        (if (fx> kind 0)
+          (fill-world-jt! m poses tp position par (fx+ row 1)
+            (write-world-row! a row position (unsafe-cast (at poses cur)) tp kind))
+          (fill-world-jt! m poses tp position par row a)))))
+  ;; Compute initial Euclidean norms of all n rows of A.
+  (def- fill-rnorms ((a &f64-vec) (n i64) (dim i64) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i n) out
+      (fill-rnorms a n dim (fx+ i 1) (f64-vec-set out i (slice-norm a (fx* i dim) 1 dim)))))
+  ;; Compute initial Euclidean norms of all dim columns of A.
+  (def- fill-cnorms ((a &f64-vec) (n i64) (dim i64) (c i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= c dim) out
+      (fill-cnorms a n dim (fx+ c 1) (f64-vec-set out c (slice-norm a c dim n)))))
+  ;; Swap two entries i and j in a mutable f64 vector.
+  (def- swap-elem! ((v !f64-vec) (i i64) (j i64)) -> !f64-vec
+    (if (fx= i j) v
+      (let ((vi (f64-vec-ref v i)) (vj (f64-vec-ref v j)))
+        (f64-vec-set (f64-vec-set v i vj) j vi))))
+  ;; Swap two rows r1 and r2 of A in columns [c..dim).
+  (def- swap-rows! ((a !f64-vec) (dim i64) (r1 i64) (r2 i64) (c i64)) -> !f64-vec
+    (if (or (fx= r1 r2) (fx= c dim)) a
+      (let* ((p1 (fx+ (fx* r1 dim) c)) (p2 (fx+ (fx* r2 dim) c))
+             (v1 (f64-vec-ref a p1)) (v2 (f64-vec-ref a p2)))
+        (swap-rows! (f64-vec-set (f64-vec-set a p1 v2) p2 v1) dim r1 r2 (fx+ c 1)))))
+  ;; Swap two columns c1 and c2 of A in rows [r..n).
+  (def- swap-cols! ((a !f64-vec) (n i64) (dim i64) (c1 i64) (c2 i64) (r i64)) -> !f64-vec
+    (if (or (fx= c1 c2) (fx= r n)) a
+      (let* ((p1 (fx+ (fx* r dim) c1)) (p2 (fx+ (fx* r dim) c2))
+             (v1 (f64-vec-ref a p1)) (v2 (f64-vec-ref a p2)))
+        (swap-cols! (f64-vec-set (f64-vec-set a p1 v2) p2 v1) n dim c1 c2 (fx+ r 1)))))
+  ;; Index of maximum entry in [i..stop) of a borrowed vector.
+  (def- argmax-vec ((v &f64-vec) (i i64) (stop i64) (bi i64) (bv f64)) -> i64
+    (if (fx= i stop) bi
+      (let ((x (f64-vec-ref v i)))
+        (if (f64> x bv) (argmax-vec v (fx+ i 1) stop i x) (argmax-vec v (fx+ i 1) stop bi bv)))))
+  ;; Index of minimum entry in [i..stop) of a borrowed vector.
+  (def- argmin-vec ((v &f64-vec) (i i64) (stop i64) (bi i64) (bv f64)) -> i64
+    (if (fx= i stop) bi
+      (let ((x (f64-vec-ref v i)))
+        (if (f64< x bv) (argmin-vec v (fx+ i 1) stop i x) (argmin-vec v (fx+ i 1) stop bi bv)))))
+  ;; Maximum value in [i..stop) of a borrowed vector.
+  (def- max-vec ((v &f64-vec) (i i64) (stop i64) (acc f64)) -> f64
+    (if (fx= i stop) acc
+      (let ((x (f64-vec-ref v i))) (max-vec v (fx+ i 1) stop (if (f64> x acc) x acc)))))
+  ;; Find column j in [k..dim) with largest remaining subcolumn 2-norm.
+  (def- best-col ((a &f64-vec) (n i64) (dim i64) (k i64) (j i64) (bj i64) (bn f64)) -> i64
+    (if (fx= j dim) bj
+      (let ((cn (slice-norm a (fx+ (fx* k dim) j) dim (fx- n k))))
+        (if (f64> cn bn) (best-col a n dim k (fx+ j 1) j cn) (best-col a n dim k (fx+ j 1) bj bn)))))
+  ;; Find row i in [k..n) with largest |A[i, k]| for graded Householder row pivoting.
+  (def- best-row ((a &f64-vec) (n i64) (dim i64) (k i64) (i i64) (bp i64) (bv f64)) -> i64
+    (if (fx= i n) bp
+      (let ((v (absf (f64-vec-ref a (fx+ (fx* i dim) k)))))
+        (if (f64> v bv) (best-row a n dim k (fx+ i 1) i v) (best-row a n dim k (fx+ i 1) bp bv)))))
+  ;; Scale active subcolumn A[k..n, k] in place by 1/ax to form the Householder vector without extra allocation.
+  (def- scale-col-hh! ((a !f64-vec) (dim i64) (k i64) (i i64) (n i64) (ax f64)) -> !f64-vec
+    (if (fx= i n) a
+      (let ((p (fx+ (fx* i dim) k)))
+        (scale-col-hh! (f64-vec-set a p (f64/ (f64-vec-ref a p) ax)) dim k (fx+ i 1) n ax))))
+  ;; Dot product of in-place Householder vector A[k..n, k] with active column j of A.
+  (def- hh-dot ((a &f64-vec) (dim i64) (k i64) (j i64) (i i64) (n i64) (acc f64)) -> f64
     (if (fx= i n) acc
-      (let ((d (f64-vec-ref a (fx+ (fx* i n) i)))) (diag-max a n (fx+ i 1) (if (f64> d acc) d acc)))))
-  ;; Yoshikawa volume for the full task or the three position rows; rank-deficient volume is zero.
+      (let ((r (fx* i dim)))
+        (hh-dot a dim k j (fx+ i 1) n (f64+ acc (f64* (f64-vec-ref a (fx+ r k)) (f64-vec-ref a (fx+ r j))))))))
+  ;; Subtract bd * A[i, k] from active column j of A for i in [k..n).
+  (def- hh-sub! ((a !f64-vec) (dim i64) (k i64) (j i64) (i i64) (n i64) (bd f64)) -> !f64-vec
+    (if (fx= i n) a
+      (let* ((r (fx* i dim)) (p (fx+ r j)) (v (f64- (f64-vec-ref a p) (f64* bd (f64-vec-ref a (fx+ r k))))))
+        (hh-sub! (f64-vec-set a p v) dim k j (fx+ i 1) n bd))))
+  ;; Apply in-place reflector (I - beta u u^T) to trailing columns j in [k+1..dim).
+  (def- hh-apply! ((a !f64-vec) (n i64) (dim i64) (k i64) (j i64) (beta f64)) -> !f64-vec
+    (if (fx= j dim) a
+      (let ((bd (f64* beta (hh-dot a dim k j k n 0.0))))
+        (hh-apply! (hh-sub! a dim k j k n bd) n dim k (fx+ j 1) beta))))
+  ;; Sort a short factor vector ascending in place before balanced multiplication.
+  (def- sort-asc! ((v !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i (fx- n 1)) v
+      (let* ((vi (f64-vec-ref v i)) (mi (argmin-vec v (fx+ i 1) n i vi)))
+        (sort-asc! (swap-elem! v i mi) (fx+ i 1) n))))
+  ;; Multiply sorted positive factors interleaving large and small ends to prevent premature overflow or underflow.
+  (def- pair-prod ((v &f64-vec) (lo i64) (hi i64) (acc f64)) -> f64
+    (cond
+      ((fx> lo hi) acc)
+      ((f64> acc 1.0)
+       (pair-prod v (fx+ lo 1) hi (f64* acc (f64-vec-ref v lo))))
+      (t (pair-prod v lo (fx- hi 1) (f64* acc (f64-vec-ref v hi))))))
+  ;; Append block-scale factors to |R_ii| diagonals and compute the balanced Yoshikawa product.
+  (def- manip-prod ((fac !f64-vec) (dim i64) (sa f64) (sl f64)) -> f64
+    (let* (((f1 !f64-vec)
+            (if (fx= dim 3)
+              (f64-vec-set (f64-vec-set (f64-vec-set fac 3 sl) 4 sl) 5 sl)
+              (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set fac 6 sa) 7 sa) 8 sa) 9 sl) 10 sl) 11 sl)))
+           (len2 (fx* dim 2))
+           ((fs !f64-vec) (sort-asc! f1 0 len2)))
+      (pair-prod fs 0 (fx- len2 1) 1.0)))
+  ;; Pivoted scaled Householder QR over A (n x dim) in place; returns balanced product or 0.0 when rank-deficient.
+  (def- qr-step ((a !f64-vec) (rn !f64-vec) (cn !f64-vec) (fac !f64-vec)
+                 (n i64) (dim i64) (sa f64) (sl f64) (k i64)) -> f64
+    (if (fx= k dim) (manip-prod fac dim sa sl)
+      (let* ((bj (best-col a n dim k k k -1.0))
+             ((a1 !f64-vec) (swap-cols! a n dim k bj k))
+             ((cn1 !f64-vec) (swap-elem! cn k bj))
+             (ak0 (absf (f64-vec-ref a1 (fx+ (fx* k dim) k))))
+             (bp (best-row a1 n dim k (fx+ k 1) k ak0))
+             ((a2 !f64-vec) (swap-rows! a1 dim k bp k))
+             ((rn1 !f64-vec) (swap-elem! rn k bp))
+             (ax (absf (f64-vec-ref a2 (fx+ (fx* k dim) k)))))
+        (if (f64= ax 0.0) 0.0
+          (let* (((a3 !f64-vec) (scale-col-hh! a2 dim k k n ax))
+                 (s (slice-sq-raw a3 (fx+ (fx* k dim) k) dim (fx- n k) 0.0))
+                 (sq (f64sqrt s)) (norm (f64* ax sq))
+                 (max-rn (max-vec rn1 k n 0.0)) (ck (f64-vec-ref cn1 k))
+                 (ref (if (f64< ck max-rn) ck max-rn)))
+            (if (not (and (f64> norm (f64* 1.0e-14 ref)) (fin? norm))) 0.0
+              (let (((fac1 !f64-vec) (f64-vec-set fac k norm)))
+                (if (fx= (fx+ k 1) dim) (manip-prod fac1 dim sa sl)
+                  (let* ((pk (fx+ (fx* k dim) k)) (u0 (f64-vec-ref a3 pk))
+                         ((a4 !f64-vec) (f64-vec-set a3 pk (if (f64< u0 0.0) (f64- u0 sq) (f64+ u0 sq))))
+                         (beta (f64/ 2.0 (slice-sq-raw a4 pk dim (fx- n k) 0.0)))
+                         ((a5 !f64-vec) (hh-apply! a4 n dim k (fx+ k 1) beta)))
+                    (qr-step a5 rn1 cn1 fac1 n dim sa sl (fx+ k 1)))))))))))
+  ;; Sort rows of A descending by initial row norm for graded stability and run pivoted Householder QR.
+  (def- sort-rows-qr ((a !f64-vec) (rn !f64-vec) (cn !f64-vec) (n i64) (dim i64) (sa f64) (sl f64) (i i64)) -> f64
+    (if (fx>= i (fx- n 1))
+      (qr-step a rn cn (f64-vec-make (fx* dim 2) 0.0) n dim sa sl 0)
+      (let* ((ri (f64-vec-ref rn i)) (bi (argmax-vec rn (fx+ i 1) n i ri))
+             ((a1 !f64-vec) (swap-rows! a dim i bi 0))
+             ((rn1 !f64-vec) (swap-elem! rn i bi)))
+        (sort-rows-qr a1 rn1 cn n dim sa sl (fx+ i 1)))))
+  ;; Yoshikawa volume via block-equilibrated pivoted Householder QR of J^T; rank-deficient volume is zero.
   (def (robo-manipulability a) ((model a) (q f64-vec) (tip int) (position bool)) -> (r/Result f64 str)
     (match (s/robo-model-data model)
       ((r/Err e) (r/Err e))
       ((r/Ok m)
        (if (and (fixnump tip) (fx>= tip 0) (fx< tip (len (at m 0))))
-         (match (d/robo-fk model q)
+         (match (fk-data m q)
            ((r/Err e) (r/Err e))
            ((r/Ok poses)
-            (let* ((cs (columns m poses tip 'world)) (dim (if position 3 6)) (k (fx* dim dim))
-                   (g (gram cs (i32-vec-make (len cs) 1) (if position 3 0) dim 0 (f64-vec-make k 0.0)))
-                   (l (chol g dim 0 0 0.0 (f64* 2.0e-15 (diag-max g dim 0 0.0)) (f64-vec-make k 0.0)))
-                   (x (if (fx= (f64-vec-len l) 0) 0.0 (diag-product l dim 0 1.0))))
-              (if (s/scalar-finite? x) (r/Ok x) (r/Err "robo: nonfinite manipulability")))))
+            (let* ((n (ancestor-count m tip 0)) (dim (if position 3 6)))
+              (if (fx< n dim)
+                (let (((chk !f64-vec) (fill-world-jt! m poses (unsafe-cast (at poses tip)) position tip 0 (f64-vec-make (fx* n dim) 0.0))))
+                  (if (mat-fin? chk 0 (fx* n dim)) (r/Ok 0.0) (r/Err "robo: nonfinite manipulability")))
+                (let (((a0 !f64-vec) (fill-world-jt! m poses (unsafe-cast (at poses tip)) position tip 0 (f64-vec-make (fx* n dim) 0.0))))
+                  (if (not (mat-fin? a0 0 (fx* n dim))) (r/Err "robo: nonfinite manipulability")
+                    (let* ((sa (if position 1.0 (blk-frob a0 n dim 0 3)))
+                           (sl (if position (blk-frob a0 n dim 0 3) (blk-frob a0 n dim 3 6))))
+                      (if (not (and (f64> sa 0.0) (f64> sl 0.0))) (r/Ok 0.0)
+                        (let* ((isa (f64/ 1.0 sa)) (isl (f64/ 1.0 sl))
+                               ((a1 !f64-vec)
+                                (if (and (fin? isa) (fin? isl))
+                                  (scale-at! a0 n dim isa isl 0 0)
+                                  (div-at! a0 n dim sa sl 0 0)))
+                               ((rn !f64-vec) (fill-rnorms a1 n dim 0 (f64-vec-make n 0.0)))
+                               ((cn !f64-vec) (fill-cnorms a1 n dim 0 (f64-vec-make dim 0.0)))
+                               (x (sort-rows-qr a1 rn cn n dim sa sl 0)))
+                          (if (fin? x) (r/Ok x) (r/Err "robo: nonfinite manipulability")))))))))))
          (r/Err "robo: invalid tip")))))
 
   ;; ---- Private forward kinematics over an admitted model (the robo-fk sweep without re-admitting the model) ----
   ;; These mirror the private kernels of exp.robo_dyn, which exports only the admitting robo-fk; the LM loop calls
   ;; them once per trial on the model robo-ik-solve already admitted.
-  ;; One-lane finite test (the lanes-finite? predicate) without boxing.
-  (defmacro fin? (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
   ;; Rotation row/column projection in the s/pose-rotate summation order.
   (defmacro r3 (p q r x y z) `(f64+ (f64+ (f64* ,p ,x) (f64* ,q ,y)) (f64* ,r ,z)))
   ;; Lane k of a fixed-shape vector named a (constant index, so no bounds test at run time).
