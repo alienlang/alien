@@ -44,8 +44,8 @@
   (or (equal s "vec") (equal s "vector") (equal s "list") (equal s "pvec") (equal s "map")
       (equal s "pair") (equal s "fn") (equal s "function") (equal s "?") (equal s "or")
       (equal s "tuple") (equal s "values") (equal s "future") (equal s "pid") (equal s "struct")
-      (equal s "quote") (equal s "i64-vec") (equal s "f64-vec") (equal s "f32-vec")
-      (equal s "i32-vec") (equal s "u8-vec")))
+      (equal s "quote") (equal s "record") (equal s "!record") (equal s "i64-vec") (equal s "f64-vec")
+      (equal s "f32-vec") (equal s "i32-vec") (equal s "u8-vec")))
 
 ;; Builtin scalar and container type names excluded as a T12 refinement binder.
 (def- xat9-builtin-type-name-p ((s str)) -> bool
@@ -54,28 +54,46 @@
       (equal s "string") (equal s "sym") (equal s "symbol") (equal s "num") (equal s "number")
       (equal s "any") (equal s "nil") (equal s "slice") (equal s "strbuf")))
 
-;; Collects all parameterized struct, data, and type-alias names (arity > 0) so refinements never misparse them.
+;; Records associated type names declared inside a trait body so projections are never mistaken for refinements.
+(def- xat9-trait-assocs ((ms any) (acc (map sym bool))) -> (map sym bool)
+  (cond
+    ((not (pairp ms)) acc)
+    ((and (symbolp (car ms)) (equal (string-downcase (str (car ms))) ":super") (pairp (cdr ms)))
+     (xat9-trait-assocs (cddr ms) acc))
+    ((and (pairp (car ms)) (symbolp (caar ms)) (equal (string-downcase (str (caar ms))) ":type")
+          (pairp (cdar ms)) (symbolp (cadr (car ms))) (not (null (cadr (car ms)))))
+     (xat9-trait-assocs (cdr ms) (put acc (cadr (car ms)) t)))
+    (t (xat9-trait-assocs (cdr ms) acc))))
+
+;; Collects parameterized struct, data, type-alias, and trait associated-type names so refinements never misparse them.
 (def- xat9-param-types ((forms any) (acc (map sym bool))) -> (map sym bool)
   (if (not (pairp forms))
     acc
     (let ((f (car forms)))
       (xat9-param-types (cdr forms)
-        (if (and (pairp f) (pairp (cdr f))
-                 (or (eq (car f) 'type) (eq (car f) 'struct) (eq (car f) 'defstruct) (eq (car f) 'data))
-                 (pairp (cadr f)) (car (cadr f)) (symbolp (car (cadr f))) (pairp (cdr (cadr f))))
-          (put acc (car (cadr f)) t)
-          acc)))))
+        (cond
+          ((and (pairp f) (pairp (cdr f))
+                (or (eq (car f) 'type) (eq (car f) 'struct) (eq (car f) 'defstruct) (eq (car f) 'data))
+                (pairp (cadr f)) (car (cadr f)) (symbolp (car (cadr f))) (pairp (cdr (cadr f))))
+           (put acc (car (cadr f)) t))
+          ((and (pairp f) (eq (car f) 'trait) (pairp (cdr f)))
+           (xat9-trait-assocs (cddr f) acc))
+          (t acc))))))
 
-;; Recognizes the Wave-T12 refinement shape `(Base binder pred1 ...)` over an atomic 0-arity base type.
+;; Recognizes Wave-T12 refinements `(Base binder pred1 ...)` and binderless return refinements `(Base pred1 ...)`.
 (def- xat9-refine-shape-p ((ty any) (ptypes (map sym bool))) -> bool
-  (and (pairp ty) (xat9-proper-list-p ty) (fx>= (xat9-list-len ty 0) 3)
+  (and (pairp ty) (xat9-proper-list-p ty)
        (symbolp (car ty)) (not (null (car ty))) (not (eq (car ty) t))
        (not (fx= (byte (str (car ty)) 0) 33))
+       (not (string-eq-at (str (car ty)) 0 "__xat9_"))
        (not (xat9-ctor-head-p (xat9-unbang-lc (car ty))))
        (not (has ptypes (car ty)))
-       (symbolp (cadr ty)) (not (null (cadr ty))) (not (eq (cadr ty) t))
-       (not (xat9-builtin-type-name-p (string-downcase (str (cadr ty)))))
-       (xat9-all-pairs-p (cddr ty))))
+       (let ((n (xat9-list-len ty 0)))
+         (or (and (fx>= n 3)
+                  (symbolp (cadr ty)) (not (null (cadr ty))) (not (eq (cadr ty) t))
+                  (not (xat9-builtin-type-name-p (string-downcase (str (cadr ty)))))
+                  (xat9-all-pairs-p (cddr ty)))
+             (and (fx>= n 2) (xat9-all-pairs-p (cdr ty)))))))
 
 ;; Collects symbol parameter names of a parameterized type alias header in positional order.
 (def- xat9-alias-params ((ps any) (acc (list sym))) -> (list sym)
@@ -247,13 +265,18 @@
     (let ((r (xat9-expand-b ty aliases ptypes shadow (map) (map) 4096)))
       (if (fx<= (cdr r) 0) '__xat9_budget_err (car r)))))
 
-;; Expands one type expression using the signature map's alias table and caller variable shadow set.
+;; Expands one type expression using the signature map's alias table, T15 projection context, and caller shadow set.
 (def- xat9-expand ((ty any) (sigs (map sym any)) (shadow (map sym bool))) -> any
-  (xat9-expand-raw ty (xat9-aliases sigs) (xat9-ptypes sigs) shadow))
+  (let* ((t15 (get-or sigs '__xat9_t15_ctx nil))
+         (t0 (if (vecp t15) (xat9-t15-fix-ty ty (at t15 0) (at t15 1) (at t15 2) 16) ty))
+         (e1 (xat9-expand-raw t0 (xat9-aliases sigs) (xat9-ptypes sigs) shadow)))
+    (if (and (vecp t15) (not (xat9-budget-err-p e1)))
+      (xat9-t15-fix-ty e1 (at t15 0) (at t15 1) (at t15 2) 16)
+      e1)))
 
 ;; Expands one source type annotation against `sigs`'s alias table while shadowing `shadow` type variables.
 (def xat9-expand-ann ((ty any) (sigs (map sym any)) (shadow (map sym bool))) -> any
-  (xat9-expand-raw ty (xat9-aliases sigs) (xat9-ptypes sigs) shadow))
+  (xat9-expand ty sigs shadow))
 
 ;; Parameter and field annotations in positional order, expanded under the declaration's alias table.
 (def- xat9-anns-exp ((ps any) (aliases (map sym any)) (ptypes (map sym bool)) (vs (map sym bool))
@@ -265,9 +288,10 @@
         (cons nil "Type alias expansion size limit exceeded")
         (xat9-anns-exp (cdr ps) aliases ptypes vs (cons et acc))))))
 
-;; Collects the type variables of a def/record header (symbols or string keys), excluding effect parameters.
+;; Collects the type variables of a def/record header before any `:where` clause, excluding effect parameters.
 (def xat9-vars ((ps any) (acc (map sym bool))) -> (map sym bool)
-  (if (not (pairp ps)) acc
+  (if (or (not (pairp ps)) (and (symbolp (car ps)) (equal (string-downcase (str (car ps))) ":where")))
+    acc
     (let* ((raw (xat9-name (car ps)))
            (nm (if (stringp raw) (sym raw) raw)))
       (xat9-vars (cdr ps)
@@ -332,19 +356,25 @@
               (xat9-field-sigs fs (str name) self vs nil aliases ptypes
                 (put sigs name (vec vs (cdr ar) self))))))))))
 
-;; Trait methods use the trait header's variable, not the calling generic's variable.
+;; Trait methods use the trait header's variable, skipping `:super` and `:type` clauses.
 (def- xat9-method-sigs ((ms any) (vs (map sym bool)) (aliases (map sym any))
                         (ptypes (map sym bool)) (sigs (map sym any))) -> (map sym any)
-  (if (or (not (pairp ms)) (has sigs '__xat9_alias_err)) sigs
-    (let* ((m (car ms))
-           (d (if (and (pairp m) (or (eq (car m) 'def) (eq (car m) 'def-))) (cdr m) m)))
-      (if (not (and (pairp d) (symbolp (car d)) (car d) (pairp (cdr d)) (pairp (cddr d))))
-        (xat9-method-sigs (cdr ms) vs aliases ptypes sigs)
-        (let ((ar (xat9-anns-exp (cadr d) aliases ptypes vs nil))
-              (rt (xat9-expand-raw (xat9-ret (cddr d)) aliases ptypes vs)))
-          (if (or (null (car ar)) (eq rt '__xat9_budget_err))
-            (put sigs '__xat9_alias_err "Type alias expansion size limit exceeded")
-            (xat9-method-sigs (cdr ms) vs aliases ptypes (put sigs (car d) (vec vs (cdr ar) rt t)))))))))
+  (cond
+    ((or (not (pairp ms)) (has sigs '__xat9_alias_err)) sigs)
+    ((and (symbolp (car ms)) (equal (string-downcase (str (car ms))) ":super") (pairp (cdr ms)))
+     (xat9-method-sigs (cddr ms) vs aliases ptypes sigs))
+    ((and (pairp (car ms)) (symbolp (caar ms)) (equal (string-downcase (str (caar ms))) ":type"))
+     (xat9-method-sigs (cdr ms) vs aliases ptypes sigs))
+    (t
+     (let* ((m (car ms))
+            (d (if (and (pairp m) (or (eq (car m) 'def) (eq (car m) 'def-))) (cdr m) m)))
+       (if (not (and (pairp d) (symbolp (car d)) (car d) (pairp (cdr d)) (pairp (cddr d))))
+         (xat9-method-sigs (cdr ms) vs aliases ptypes sigs)
+         (let ((ar (xat9-anns-exp (cadr d) aliases ptypes vs nil))
+               (rt (xat9-expand-raw (xat9-ret (cddr d)) aliases ptypes vs)))
+           (if (or (null (car ar)) (eq rt '__xat9_budget_err))
+             (put sigs '__xat9_alias_err "Type alias expansion size limit exceeded")
+             (xat9-method-sigs (cdr ms) vs aliases ptypes (put sigs (car d) (vec vs (cdr ar) rt t))))))))))
 
 ;; Walks top-level declarations to populate expanded source signatures, stopping early on any alias budget error.
 (def- xat9-signatures-loop ((forms any) (aliases (map sym any)) (ptypes (map sym bool))
@@ -908,23 +938,33 @@
       (xat9-free-vs-to-any (cdr ks) ps
         (if (or (has sol v) (xat9-has-var-p ps (put (map) v t))) sol (put sol v 'any))))))
 
-;; Resolves a declared call under work budget `bud`; short-circuits fixed-return callees in O(1) and maps
-;; unconstrained non-parameter callee type variables to gradual `any`.
-(def- xat9-call-type-b ((sig any) (args any) (env (map sym any)) (sigs (map sym any)) (bud i64)) -> (pair any i64)
-  (let ((vs (at sig 0)) (ret (at sig 2)))
+;; Resolves a declared call under work budget `bud`, specializing T15 trait methods and fixing open projections.
+(def- xat9-call-type-b ((h sym) (sig any) (args any) (env (map sym any)) (sigs (map sym any))
+                       (bud i64)) -> (pair any i64)
+  (let* ((csmap (get-or sigs '__xat9_t15_csigs nil))
+         (has-cs (and (mapp csmap) (has csmap h)))
+         (t15 (get-or sigs '__xat9_t15_ctx nil))
+         (vs (at sig 0))
+         (ret (at sig 2)))
     (cond
-      ((and (null ret) (fx= (len vs) 0)) (cons 'any bud))
-      ((xat9-fixed-ret-p sig) (cons ret bud))
+      ((and (not has-cs) (null ret) (fx= (len vs) 0)) (cons 'any bud))
+      ((and (not has-cs) (not (vecp t15)) (xat9-fixed-ret-p sig)) (cons ret bud))
       (t
        (let* ((ar (xat9-arg-types-b args env sigs nil bud))
               (ts (car ar))
               (b1 (cdr ar)))
          (if (or (fx<= b1 0) (xat9-budget-err-p ts))
            (cons (if (xat9-budget-err-p ts) ts '__xat9_type_budget_err) -1)
-           (let* ((ps (at sig 1))
-                  (sol0 (xat9-unify-list ps ts vs (map)))
-                  (sol (xat9-free-vs-to-any (map-keys vs) ps sol0)))
-             (cons (xat9-subst ret vs sol) b1))))))))
+           (let* ((asig (if has-cs (xat9-t15-pick-sig h sig ts nil sigs (xat9-shadow sigs)) sig))
+                  (avs (at asig 0))
+                  (aps (at asig 1))
+                  (aret (at asig 2))
+                  (sol0 (xat9-unify-list aps ts avs (map)))
+                  (sol (xat9-free-vs-to-any (map-keys avs) aps sol0))
+                  (sret (xat9-subst aret avs sol))
+                  (fret (if (and (vecp t15) (not (xat9-budget-err-p sret)))
+                          (xat9-t15-fix-ty sret (at t15 0) (at t15 1) (at t15 2) 16) sret)))
+             (cons fret b1))))))))
 
 ;; Extends the symbolic scope with formal binders (alias-expanded) or inferred producer components.
 (def xat9-bind-types ((ps any) (ts any) (env (map sym any)) (sigs (map sym any))
@@ -1751,7 +1791,7 @@
                 (let ((fr (xat9-type-b (car args) env sigs b1)))
                   (if (fx<= (cdr fr) 0) fr (cons (xat9-fn-ret (car fr)) (cdr fr))))))
              ((has env h) (cons (xat9-fn-ret (get env h)) b1))
-             ((and (has sigs h) (vecp (get sigs h))) (xat9-call-type-b (get sigs h) args env sigs b1))
+             ((and (has sigs h) (vecp (get sigs h))) (xat9-call-type-b h (get sigs h) args env sigs b1))
              (t (xat9-builtin-type-b h args env sigs b1)))))))))
 
 ;; Conservative source type inference for the audit only, bounded to 32768 steps so re-typing fails closed.
@@ -1780,3 +1820,127 @@
 (def xat9-slot-ok-p ((decl any) (e any) (env (map sym any)) (sigs (map sym any))) -> bool
   (let ((ty (xat9-type e env (put sigs '__xat9_strict_unk t))))
     (and (not (null ty)) (not (xat9-budget-err-p ty)) (not (xat9-has-unk-p ty)) (xat9-compatible-p decl ty))))
+
+;;; ---- Wave-T15 multi-parameter and associated-type trait helpers for T9C audit ----
+
+;; Encodes one byte as two lowercase hex characters for collision-free Skolem identifiers.
+(def- xat9-t15-hex2 ((b i64)) -> str
+  (let ((digits "0123456789abcdef")
+        (hi (fx/ b 16))
+        (lo (fxmod b 16)))
+    (cat (sub digits hi (fx+ hi 1)) (sub digits lo (fx+ lo 1)))))
+
+;; Z-encodes a lowercase string into an identifier-safe fragment matching `xa-tr-zenc` (`z` -> `zz`, `_` -> `z5f`).
+(def- xat9-t15-zenc ((s str) (i i64) (acc str)) -> str
+  (if (fx>= i (len s))
+    acc
+    (let ((b (byte s i)))
+      (xat9-t15-zenc s (fx+ i 1)
+        (cond
+          ((fx= b 122) (cat acc "zz"))
+          ((or (and (fx>= b 97) (fx<= b 121)) (and (fx>= b 48) (fx<= b 57))) (cat acc (sub s i (fx+ i 1))))
+          (t (cat acc (cat "z" (xat9-t15-hex2 b)))))))))
+
+;; Canonical lowercase key of a type expression for equality lookup and supertrait cycle detection.
+(def xat9-t15-ty-key ((ty any)) -> str
+  (cond
+    ((null ty) "nil")
+    ((symbolp ty) (string-downcase (str ty)))
+    ((pairp ty) (cat "(" (xat9-t15-ty-key-list ty "") ")"))
+    (t (str ty))))
+
+;; Space-joined canonical keys of a list of type expressions.
+(def- xat9-t15-ty-key-list ((xs any) (acc str)) -> str
+  (cond
+    ((null xs) acc)
+    ((not (pairp xs)) (cat acc (if (fx= (len acc) 0) "" " ") (xat9-t15-ty-key xs)))
+    (t (xat9-t15-ty-key-list (cdr xs)
+         (cat acc (if (fx= (len acc) 0) "" " ") (xat9-t15-ty-key (car xs)))))))
+
+;; Appends z-encoded projection arguments to build a deterministic Skolem name.
+(def- xat9-t15-skolem-args ((xs any) (acc str)) -> str
+  (if (not (pairp xs))
+    acc
+    (xat9-t15-skolem-args (cdr xs) (cat acc "_" (xat9-t15-zenc (xat9-t15-ty-key (car xs)) 0 "")))))
+
+;; Deterministic rigid Skolem symbol for an open associated-type projection `(Assoc args...)`.
+(def xat9-t15-skolem-sym ((alow str) (args any)) -> sym
+  (sym (cat "__xat_at_" (xat9-t15-zenc alow 0 "") (xat9-t15-skolem-args args ""))))
+
+;; Rewrites associated-type projections through equality constraints `eqs`, Skolemizing unfixed open projections.
+(def xat9-t15-fix-ty ((ty any) (eqs (map str any)) (aown (map str str)) (bvars (map sym bool)) (fuel i64)) -> any
+  (cond
+    ((or (fx<= fuel 0) (not (pairp ty))) ty)
+    ((eq (car ty) 'quote) ty)
+    (t
+     (let* ((h (car ty))
+            (args (xat9-t15-fix-list (cdr ty) eqs aown bvars fuel))
+            (alow (if (and h (symbolp h)) (string-downcase (str h)) "")))
+       (if (and (fx> (len alow) 0) (has aown alow) (pairp args))
+         (let ((k (xat9-t15-ty-key (cons h args))))
+           (cond
+             ((has eqs k) (xat9-t15-fix-ty (get eqs k) eqs aown bvars (fx- fuel 1)))
+             ((xat9-has-var-p args bvars) (xat9-t15-skolem-sym alow args))
+             (t (cons h args))))
+         (cons (xat9-t15-fix-ty h eqs aown bvars fuel) args))))))
+
+;; Rewrites each element of a type list through `xat9-t15-fix-ty`.
+(def- xat9-t15-fix-list ((xs any) (eqs (map str any)) (aown (map str str)) (bvars (map sym bool)) (fuel i64)) -> any
+  (cond
+    ((null xs) nil)
+    ((not (pairp xs)) (xat9-t15-fix-ty xs eqs aown bvars fuel))
+    (t (cons (xat9-t15-fix-ty (car xs) eqs aown bvars fuel)
+             (xat9-t15-fix-list (cdr xs) eqs aown bvars fuel)))))
+
+;; True when every element of `csps` is structurally compatible with the corresponding element of `dts`.
+(def- xat9-t15-compat-list-p ((csps any) (dts any)) -> bool
+  (cond
+    ((and (null csps) (null dts)) t)
+    ((or (not (pairp csps)) (not (pairp dts))) nil)
+    ((xat9-compatible-p (car csps) (car dts)) (xat9-t15-compat-list-p (cdr csps) (cdr dts)))
+    (t nil)))
+
+;; Filters specialized constraint signatures `csigs` to those whose parameter types accept `dts`.
+(def- xat9-t15-match-csigs ((csigs any) (dts any) (acc (list any))) -> (list any)
+  (if (not (pairp csigs))
+    (reverse acc)
+    (xat9-t15-match-csigs (cdr csigs) dts
+      (if (xat9-t15-compat-list-p (at (car csigs) 1) dts) (cons (car csigs) acc) acc))))
+
+;; Filters matching constraint signatures by expected return type compatibility.
+(def- xat9-t15-match-ret ((csigs any) (expected any) (acc (list any))) -> (list any)
+  (if (not (pairp csigs))
+    (reverse acc)
+    (xat9-t15-match-ret (cdr csigs) expected
+      (if (xat9-compatible-p expected (at (car csigs) 2)) (cons (car csigs) acc) acc))))
+
+;; True when every constraint signature in `csigs` carries the same return type as `r0`.
+(def- xat9-t15-same-ret-p ((csigs any) (r0 any)) -> bool
+  (or (not (pairp csigs)) (and (equal (at (car csigs) 2) r0) (xat9-t15-same-ret-p (cdr csigs) r0))))
+
+;; True when every actual argument in `dts` is a bare rigid caller type variable in `vars`.
+(def- xat9-t15-all-bare-vars-p ((dts any) (vars (map sym bool))) -> bool
+  (and (pairp dts)
+       (let ((d (car dts)))
+         (and (symbolp d) (has vars d)
+              (or (null (cdr dts)) (xat9-t15-all-bare-vars-p (cdr dts) vars))))))
+
+;; Selects the constraint-specialized trait method signature matching a call inside a T15 constrained generic.
+(def xat9-t15-pick-sig ((h sym) (sig any) (dts any) (expected any) (sigs (map sym any))
+                        (vars (map sym bool))) -> any
+  (let* ((csmap (get-or sigs '__xat9_t15_csigs nil))
+         (csigs (if (mapp csmap) (get-or csmap h nil) nil)))
+    (if (or (null csigs) (and (not (xat9-has-var-p dts vars)) (not (xat9-has-var-p expected vars))))
+      sig
+      (let ((ms (xat9-t15-match-csigs csigs dts nil)))
+        (cond
+          ((and (pairp ms) (null (cdr ms))) (car ms))
+          ((pairp ms)
+           (let ((rms (if expected (xat9-t15-match-ret ms expected nil) ms)))
+             (cond
+               ((and (pairp rms) (null (cdr rms))) (car rms))
+               ((null rms) (car ms))
+               ((xat9-t15-same-ret-p (cdr rms) (at (car rms) 2)) (car rms))
+               (t (vec (map) (at (car rms) 1) 'any t)))))
+          ((and (pairp csigs) (null (cdr csigs)) (xat9-t15-all-bare-vars-p dts vars)) (car csigs))
+          (t sig))))))
