@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 161 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 162 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2524,6 +2524,15 @@ func xaBeX64StageArgvOff(fr any, argc any) any {
 // Prepend one x86-64 IR instruction onto the hot code accumulator in codegen state.
 func xaBeX64Emit(ins any, st any) any {
 	return alCons(alCons(ins, alHead(st)), alTail(st))
+}
+
+// Prepend `ins` onto the hot code accumulator only when `p` holds (an optional step of an `->>` emission chain).
+func xaBeX64EmitIf(p any, ins any, st any) any {
+	if alTruthy(p) {
+		return xaBeX64Emit(ins, st)
+	} else {
+		return st
+	}
 }
 
 // Prepend one x86-64 IR instruction onto the out-of-line cold code accumulator.

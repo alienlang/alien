@@ -10147,7 +10147,16 @@ export function xavAirNegativeTests(): unknown {
       xavAirNegGroup39(),
       xavAirNegGroup40(),
       xavAirNegGroup41(),
-      xavAirNegGroup42()
+      xavAirNegGroup42(),
+      xavAirNegativeTestsR203(),
+      xavAirNegativeTestsR203SibXmm(),
+      xavAirNegativeTestsR65Xmm(),
+      xavAirNegativeTestsR65XpcTc(),
+      xavAirNegativeTestsR67Tc(),
+      xavAirNegativeTestsR69W10Ror(),
+      xavAirNegativeTestsR71RmwPartial(),
+      xavAirNegativeTestsR73Low1Low2(),
+      xavAirNegativeTestsR75Low2()
     ],
     null
   );

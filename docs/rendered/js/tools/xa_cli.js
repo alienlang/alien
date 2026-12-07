@@ -184,6 +184,7 @@ function xacCompilerModules() {
     "xa_comp_types_bipoly.aln",
     "xa_comp_types_apply.aln",
     "xa_comp_types_chk.aln",
+    "xa_comp_types_strict.aln",
     "xa_comp_o2.aln",
     "xa_comp_o2_rewrite.aln",
     "xa_comp_o2_fbip.aln",

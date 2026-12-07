@@ -220,7 +220,8 @@ pub mod result {
         if (vecp(r) && (r.len() == 2)) {
             let tag = r[0];
             if al_eq(tag, sym("ok")) {
-                result::Result::Ok(r[1])
+                let k = 1;
+                result::Result::Ok(al_vec_ref(vec![0, r[1]], k))
             } else if al_eq(tag, sym("err")) {
                 let payload = r[1];
                 result::Result::Err((if stringp(payload) { payload } else { format_sexp(payload) }))

@@ -841,16 +841,23 @@ def xav_is_gc_slot_p(framed: bool, nslots: int, off: int) -> bool:
 def xav_align_down_8(x: int) -> int:
     return (x & -8)
 
-# Taint every 8-byte GC slot in [gc-lo, -40] overlapping half-open byte range [lo, hi)
+# Taint every 8-byte GC slot in [gc-lo, -40] overlapping half-open byte range [lo, hi), keeping `'clob` and `'adr`.
 def xav_taint_gc_loop(slot: int, end_slot: int, rslots: XaiRslotsMap) -> XaiRslotsMap:
     if (slot > end_slot):
         return rslots
     else:
-        return xav_taint_gc_loop(al_wrap((slot + 8)), end_slot, (rslots if al_eq(xav_rs_get(rslots, slot), sym("clob")) else xav_rs_put(rslots, slot, True)))
+        return xav_taint_gc_loop(al_wrap((slot + 8)), end_slot, (
+            lambda tg:
+                (
+                    rslots
+                    if (al_eq(tg, sym("clob")) or al_eq(tg, sym("adr")))
+                    else xav_rs_put(rslots, slot, True)
+                )
+        )(xav_rs_get(rslots, slot)))
 
 # Taint 8-byte stack slots overlapped by a raw/partial/unaligned store over [lo, hi): fully covered slots become raw (t),
-# while a partially covered 'uninit slot stays 'uninit so its unwritten or stale bytes remain unreadable, and a
-# call-clobbered dead spill ('clob) stays 'clob (its untouched bytes still hold the dead value).
+# while a partially covered 'uninit or 'adr slot keeps its tag so unwritten bytes stay unreadable and address bytes keep
+# provenance, and a call-clobbered dead spill ('clob) always stays 'clob.
 def xav_taint_store_loop(slot: int, end_slot: int, lo: int, hi: int, rslots: XaiRslotsMap) -> XaiRslotsMap:
     if (slot > end_slot):
         return rslots
@@ -860,7 +867,8 @@ def xav_taint_store_loop(slot: int, end_slot: int, lo: int, hi: int, rslots: Xai
                 (
                     rslots
                     if (al_eq(tag, sym("clob")) or
-                        (((slot < lo) or (al_wrap((slot + 8)) > hi)) and al_eq(tag, sym("uninit"))))
+                        (((slot < lo) or (al_wrap((slot + 8)) > hi)) and
+                            (al_eq(tag, sym("uninit")) or al_eq(tag, sym("adr")))))
                     else xav_rs_put(rslots, slot, True)
                 )
         )(xav_rs_get(rslots, slot)))
@@ -874,8 +882,8 @@ def xav_taint_store_range(lo: int, hi: int, rslots: XaiRslotsMap) -> XaiRslotsMa
     else:
         return xav_taint_store_loop(xav_align_down_8(lo), xav_align_down_8(al_wrap((ahi - 1))), lo, hi, rslots)
 
-# Mark the 8-byte stack slots at rbp offsets from OFF down to END (step 8) 'uninit (unknown contents); with KEEP-RAW,
-# slots already known to hold raw values stay raw, and a call-clobbered dead spill ('clob) always stays 'clob.
+# Mark the 8-byte stack slots at rbp offsets from OFF down to END (step 8) 'uninit (unknown contents); `'clob` dead
+# spills and `'adr` address spills always keep their tag across slot reuse, and with KEEP-RAW plain raw slots stay raw.
 def xav_uninit_range_loop(off, end, rslots, keep_raw):
     if (off < end):
         return rslots
@@ -884,7 +892,9 @@ def xav_uninit_range_loop(off, end, rslots, keep_raw):
             lambda tag:
                 (
                     rslots
-                    if (al_eq(tag, sym("clob")) or (al_truthy(keep_raw) and al_eq(tag, True)))
+                    if (al_eq(tag, sym("clob")) or
+                        al_eq(tag, sym("adr")) or
+                        (al_truthy(keep_raw) and al_eq(tag, True)))
                     else xav_rs_put(rslots, off, sym("uninit"))
                 )
         )(xav_rs_get(rslots, off)), keep_raw)
@@ -906,7 +916,7 @@ def xav_frame_load_kind(roff: int, top: int, rslots: XaiRslotsMap, gc_p: bool) -
             return 3
     else:
         rtag = xav_rs_get(rslots, roff)
-        if (al_eq(rtag, sym("nfx")) or al_eq(rtag, sym("fx"))):
+        if (al_eq(rtag, sym("nfx")) or al_eq(rtag, sym("nfx-nil")) or al_eq(rtag, sym("fx"))):
             return 1
         elif al_eq(rtag, sym("uninit")):
             if al_truthy(gc_p):
@@ -1211,7 +1221,11 @@ def xav_update_vkind(ins: list[Any], prev_ins, prev_vk: int, prev_nfx: int, rsp:
             return (xav_vk_set(vk, dst, xav_frame_load_kind(roff, -40, rslots, xav_is_gc_slot_p(framed, nslots, roff))), rslots, xav_nfx_put(
                 nfx,
                 dst,
-                (al_bool(al_num_eq((roff & 7), 0)) and al_eq(xav_rs_get(rslots, roff), sym("nfx")))
+                (
+                    (lambda rt: (al_eq(rt, sym("nfx")) or al_eq(rt, sym("nfx-nil"))))(xav_rs_get(rslots, roff))
+                    if al_num_eq((roff & 7), 0)
+                    else None
+                )
             ))
         elif numberp(be):
             return (xav_vk_set(vk, dst, 2), rslots, xav_nfx_clr(nfx, dst))
@@ -1277,7 +1291,11 @@ def xav_update_vkind_mem(ins: list[Any], prev_ins, prev_vk: int, prev_nfx: int, 
         lk = (2 if al_eq(be, sym("raw")) else (xav_frame_load_kind(roff, -40, rslots, xav_is_gc_slot_p(framed, nslots, roff)) if al_truthy(fp) else (2 if numberp(be) else 3)))
         dk = (xav_vk_join1(lk, xav_vk_get(vk, 0)) if al_num_eq(op, 74) else lk)
         ln = (
-            (al_bool(al_num_eq((roff & 7), 0)) and al_eq(xav_rs_get(rslots, roff), sym("nfx")))
+            (
+                (lambda rt: (al_eq(rt, sym("nfx")) or al_eq(rt, sym("nfx-nil"))))(xav_rs_get(rslots, roff))
+                if al_num_eq((roff & 7), 0)
+                else None
+            )
             if al_truthy(fp)
             else None
         )

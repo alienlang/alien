@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 49 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 54 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -53,22 +53,26 @@ pub fn xa_be_x64_tramp_restore_tc(offs: Val, idx: Val, base_off: Val, acc: Val) 
     }
 }
 
-/// Emit host gs: restoration sequence (restoring previous TC[70032] and host old_gs) using r10 = outer_c_rsp.
+/// Emit host gs: restoration sequence (restoring previous TC[70032] and host old_gs) using r10 = outer_c_rsp;
+/// skips wrgsbase / arch_prctl when old_gs == tc (already installed).
 pub fn xa_be_x64_tramp_emit_gs_restore(lprctl: Val, ldone: Val, acc: Val) -> Val {
     let __th_1 = acc;
     let __th_2 = cons(vec![2, 11, 10, 128], __th_1);
     let __th_3 = cons(vec![71, 70032, 11], __th_2);
     let __th_4 = cons(vec![2, 6, 10, 112], __th_3);
-    let __th_5 = cons(vec![16, 11, "rt_has_fsgsbase"], __th_4);
-    let __th_6 = cons(vec![10, 11, 0], __th_5);
-    let __th_7 = cons(vec![5, "e", lprctl], __th_6);
-    let __th_8 = cons(vec![178, 6], __th_7);
-    let __th_9 = cons(vec![7, ldone], __th_8);
-    let __th_10 = cons(vec![0, lprctl], __th_9);
-    let __th_11 = cons(vec![4, 0, 158], __th_10);
-    let __th_12 = cons(vec![4, 7, 4097], __th_11);
-    let __th_13 = cons(vec![53], __th_12);
-    cons(vec![0, ldone], __th_13)
+    let __th_5 = cons(vec![2, 11, 10, 120], __th_4);
+    let __th_6 = cons(vec![22, 6, 11], __th_5);
+    let __th_7 = cons(vec![5, "e", ldone], __th_6);
+    let __th_8 = cons(vec![16, 11, "rt_has_fsgsbase"], __th_7);
+    let __th_9 = cons(vec![10, 11, 0], __th_8);
+    let __th_10 = cons(vec![5, "e", lprctl], __th_9);
+    let __th_11 = cons(vec![178, 6], __th_10);
+    let __th_12 = cons(vec![7, ldone], __th_11);
+    let __th_13 = cons(vec![0, lprctl], __th_12);
+    let __th_14 = cons(vec![4, 0, 158], __th_13);
+    let __th_15 = cons(vec![4, 7, 4097], __th_14);
+    let __th_16 = cons(vec![53], __th_15);
+    cons(vec![0, ldone], __th_16)
 }
 
 /// Save only the incoming C GPR argument registers (0..ngpr-1) into [rsp + 0..40].
@@ -447,78 +451,262 @@ pub fn xa_be_x64_emit_lib_lifecycle_wrappers(lib_pfx: Val) -> Val {
     ]
 }
 
-/// Emit the C-ABI `rt_thr_pthread_start(desc)` start routine that Linux --lib/.o runtime threads (pool workers,
-/// actors, node readers) enter from pthread_create. desc is the {entry, arg, tc, host_gs} block rt_pal_spawn_thread
-/// wrote at the top of the thread's stack mapping. Saves the C callee-saved registers, records the creator's real
-/// host gs: base (desc+24; the gs: inherited through clone is the creator's Alien TC) in TC[70032], which call.ext
-/// restores around C calls, installs gs: = tc (wrgsbase or arch_prctl), loads hp/hl, defaults the stack guard,
-/// scrubs the root registers, runs entry(arg), restores the host gs:, and returns NULL to glibc so the thread exits
-/// through glibc (TLS destructors, stack accounting) and stays joinable.
-pub fn xa_be_x64_emit_pthread_start_tramp() -> Val {
+/// Link a newly started standalone pthread's TC (`rbx`) into `rt_sa_thr_head` under `rt_sa_thr_lock`.
+// local
+fn xa_be_x64_pthread_sa_link_ir() -> Val {
     vec![
-        vec![0, "rt_thr_pthread_start"],
-        vec![18, 3],
-        vec![18, 5],
-        vec![18, 12],
-        vec![18, 13],
-        vec![18, 14],
-        vec![18, 15],
-        vec![12, 4, 24],
-        vec![3, 4, 8, 7],
-        vec![2, 3, 7, 16],
-        vec![3, 3, 0, 3],
-        vec![2, 0, 7, 24],
-        vec![3, 3, 70032, 0],
-        vec![16, 11, "rt_has_fsgsbase"],
-        vec![10, 11, 0],
-        vec![5, "e", ".Lrt_thr_start_prctl"],
-        vec![178, 3],
-        vec![7, ".Lrt_thr_start_gs"],
-        vec![0, ".Lrt_thr_start_prctl"],
-        vec![4, 0, 158],
-        vec![4, 7, 4097],
-        vec![1, 6, 3],
-        vec![53],
-        vec![0, ".Lrt_thr_start_gs"],
-        vec![70, 12, 16],
-        vec![70, 13, 24],
-        vec![70, 0, 504],
+        vec![3, 3, 70088, 4],
+        vec![15, 11, "rt_sa_thr_lock"],
+        vec![0, ".Lrt_thr_sa_lk1"],
+        vec![4, 0, 1],
+        vec![73, 11, 0, 0],
+        vec![28, 0, 0],
+        vec![5, "e", ".Lrt_thr_sa_in"],
+        vec![75],
+        vec![7, ".Lrt_thr_sa_lk1"],
+        vec![0, ".Lrt_thr_sa_in"],
+        vec![16, 10, "rt_sa_thr_head"],
+        vec![3, 3, 70096, 10],
+        vec![142, 3, 70104, 0],
+        vec![28, 10, 10],
+        vec![5, "e", ".Lrt_thr_sa_h1"],
+        vec![3, 10, 70104, 3],
+        vec![0, ".Lrt_thr_sa_h1"],
+        vec![17, "rt_sa_thr_head", 3],
+        vec![142, 11, 0, 0]
+    ]
+}
+
+/// Unlink an exiting standalone pthread's TC (`rbx`) from `rt_sa_thr_head` under `rt_sa_thr_lock`.
+// local
+fn xa_be_x64_pthread_sa_unlink_ir() -> Val {
+    vec![
+        vec![15, 11, "rt_sa_thr_lock"],
+        vec![0, ".Lrt_thr_sa_lk2"],
+        vec![4, 0, 1],
+        vec![73, 11, 0, 0],
+        vec![28, 0, 0],
+        vec![5, "e", ".Lrt_thr_sa_out"],
+        vec![75],
+        vec![7, ".Lrt_thr_sa_lk2"],
+        vec![0, ".Lrt_thr_sa_out"],
+        vec![2, 10, 3, 70104],
+        vec![2, 9, 3, 70096],
+        vec![28, 10, 10],
+        vec![5, "e", ".Lrt_thr_sa_unh"],
+        vec![3, 10, 70096, 9],
+        vec![7, ".Lrt_thr_sa_unn"],
+        vec![0, ".Lrt_thr_sa_unh"],
+        vec![17, "rt_sa_thr_head", 9],
+        vec![0, ".Lrt_thr_sa_unn"],
+        vec![28, 9, 9],
+        vec![5, "e", ".Lrt_thr_sa_done"],
+        vec![3, 9, 70104, 10],
+        vec![0, ".Lrt_thr_sa_done"],
+        vec![142, 3, 70096, 0],
+        vec![142, 3, 70104, 0],
+        vec![142, 11, 0, 0]
+    ]
+}
+
+/// Emit SysV x86-64 pthread start trampoline (`rt_thr_pthread_start(void *desc)`), registering/unlinking the thread in
+/// `rt_sa_thr_head` when `sa-p` (standalone object with export-c/ffi-callback) so standalone `rt_lib_enter` finds actors.
+pub fn xa_be_x64_emit_pthread_start_tramp(sa_p: Val) -> Val {
+    xa_append_fast(
+        vec![
+            vec![0, "rt_thr_pthread_start"],
+            vec![18, 3],
+            vec![18, 5],
+            vec![18, 12],
+            vec![18, 13],
+            vec![18, 14],
+            vec![18, 15],
+            vec![12, 4, 24],
+            vec![3, 4, 8, 7],
+            vec![2, 3, 7, 16],
+            vec![3, 3, 0, 3],
+            vec![2, 0, 7, 24],
+            vec![3, 3, 70032, 0],
+            vec![16, 11, "rt_has_fsgsbase"],
+            vec![10, 11, 0],
+            vec![5, "e", ".Lrt_thr_start_prctl"],
+            vec![178, 3],
+            vec![7, ".Lrt_thr_start_gs"],
+            vec![0, ".Lrt_thr_start_prctl"],
+            vec![4, 0, 158],
+            vec![4, 7, 4097],
+            vec![1, 6, 3],
+            vec![53],
+            vec![0, ".Lrt_thr_start_gs"],
+            vec![70, 12, 16],
+            vec![70, 13, 24],
+            vec![70, 0, 504],
+            vec![10, 0, 0],
+            vec![5, "ne", ".Lrt_thr_start_slok"],
+            vec![1, 0, 4],
+            vec![12, 0, 262144],
+            vec![71, 504, 0],
+            vec![0, ".Lrt_thr_start_slok"]
+        ],
+        xa_append_fast(
+            (if al_truthy(&(sa_p)) { xa_be_x64_pthread_sa_link_ir() } else { None }),
+            xa_append_fast(
+                vec![
+                    vec![2, 10, 4, 8],
+                    vec![2, 0, 10, 0],
+                    vec![2, 7, 10, 8],
+                    vec![4, 5, 0],
+                    vec![4, 3, 7],
+                    vec![4, 14, 7],
+                    vec![4, 15, 7],
+                    vec![59, 0],
+                    vec![70, 3, 0]
+                ],
+                xa_append_fast(
+                    (if al_truthy(&(sa_p)) { xa_be_x64_pthread_sa_unlink_ir() } else { None }),
+                    vec![
+                        vec![2, 6, 3, 70032],
+                        vec![16, 11, "rt_has_fsgsbase"],
+                        vec![10, 11, 0],
+                        vec![5, "e", ".Lrt_thr_end_prctl"],
+                        vec![178, 6],
+                        vec![7, ".Lrt_thr_end_gs"],
+                        vec![0, ".Lrt_thr_end_prctl"],
+                        vec![4, 0, 158],
+                        vec![4, 7, 4097],
+                        vec![53],
+                        vec![0, ".Lrt_thr_end_gs"],
+                        vec![11, 4, 24],
+                        vec![19, 15],
+                        vec![19, 14],
+                        vec![19, 13],
+                        vec![19, 12],
+                        vec![19, 5],
+                        vec![19, 3],
+                        vec![163, 0, 0],
+                        vec![21]
+                    ]
+                )
+            )
+        )
+    )
+}
+
+/// Emit SysV standalone `rt_lib_enter` stub: checks the main-thread stack anchor (`rt_sa_main_tc`/`rt_sa_main_sp_hi`)
+/// lock-free and falls back to live spawned threads in `rt_sa_thr_head` under `rt_sa_thr_lock`, returning `old_gs` in
+/// `rdx` and installing `gs: = tc` when needed (failing closed with 0 on foreign pthreads and before `main`).
+pub fn xa_be_x64_standalone_cb_enter_sysv_ir() -> Val {
+    vec![
+        vec![0, "rt_lib_enter"],
+        vec![16, 0, "rt_sa_main_tc"],
         vec![10, 0, 0],
-        vec![5, "ne", ".Lrt_thr_start_slok"],
-        vec![1, 0, 4],
-        vec![12, 0, 262144],
-        vec![71, 504, 0],
-        vec![0, ".Lrt_thr_start_slok"],
-        vec![2, 10, 4, 8],
-        vec![2, 0, 10, 0],
-        vec![2, 7, 10, 8],
-        vec![4, 5, 0],
-        vec![4, 3, 7],
-        vec![4, 14, 7],
-        vec![4, 15, 7],
-        vec![59, 0],
-        vec![70, 3, 0],
-        vec![2, 6, 3, 70032],
+        vec![5, "e", ".Lrt_sa_enter_fail"],
+        vec![16, 1, "rt_sa_main_sp_hi"],
+        vec![22, 4, 1],
+        vec![5, "ae", ".Lrt_sa_enter_thr"],
+        vec![2, 1, 0, 504],
+        vec![12, 1, 65536],
+        vec![5, "b", ".Lrt_sa_enter_ok"],
+        vec![22, 4, 1],
+        vec![5, "ae", ".Lrt_sa_enter_ok"],
+        vec![0, ".Lrt_sa_enter_thr"],
+        vec![16, 0, "rt_sa_thr_head"],
+        vec![28, 0, 0],
+        vec![5, "e", ".Lrt_sa_enter_fail"],
+        vec![15, 11, "rt_sa_thr_lock"],
+        vec![0, ".Lrt_sa_enter_lk"],
+        vec![4, 1, 1],
+        vec![73, 11, 0, 1],
+        vec![28, 1, 1],
+        vec![5, "e", ".Lrt_sa_enter_scan"],
+        vec![75],
+        vec![7, ".Lrt_sa_enter_lk"],
+        vec![0, ".Lrt_sa_enter_scan"],
+        vec![16, 0, "rt_sa_thr_head"],
+        vec![0, ".Lrt_sa_enter_lp"],
+        vec![28, 0, 0],
+        vec![5, "e", ".Lrt_sa_enter_unlk_fail"],
+        vec![2, 1, 0, 70088],
+        vec![22, 4, 1],
+        vec![5, "ae", ".Lrt_sa_enter_nxt"],
+        vec![2, 1, 0, 504],
+        vec![12, 1, 65536],
+        vec![5, "b", ".Lrt_sa_enter_found"],
+        vec![22, 4, 1],
+        vec![5, "ae", ".Lrt_sa_enter_found"],
+        vec![0, ".Lrt_sa_enter_nxt"],
+        vec![2, 0, 0, 70096],
+        vec![7, ".Lrt_sa_enter_lp"],
+        vec![0, ".Lrt_sa_enter_found"],
+        vec![142, 11, 0, 0],
+        vec![0, ".Lrt_sa_enter_ok"],
         vec![16, 11, "rt_has_fsgsbase"],
         vec![10, 11, 0],
-        vec![5, "e", ".Lrt_thr_end_prctl"],
-        vec![178, 6],
-        vec![7, ".Lrt_thr_end_gs"],
-        vec![0, ".Lrt_thr_end_prctl"],
+        vec![5, "e", ".Lrt_sa_enter_prctl"],
+        vec![177, 2],
+        vec![22, 2, 0],
+        vec![5, "e", ".Lrt_sa_enter_ret"],
+        vec![178, 0],
+        vec![0, ".Lrt_sa_enter_ret"],
+        vec![21],
+        vec![0, ".Lrt_sa_enter_prctl"],
+        vec![1, 8, 0],
+        vec![12, 4, 16],
+        vec![4, 0, 158],
+        vec![4, 7, 4100],
+        vec![1, 6, 4],
+        vec![53],
+        vec![2, 2, 4, 0],
+        vec![22, 2, 8],
+        vec![5, "e", ".Lrt_sa_enter_prdone"],
         vec![4, 0, 158],
         vec![4, 7, 4097],
+        vec![1, 6, 8],
         vec![53],
-        vec![0, ".Lrt_thr_end_gs"],
-        vec![11, 4, 24],
-        vec![19, 15],
-        vec![19, 14],
-        vec![19, 13],
-        vec![19, 12],
-        vec![19, 5],
-        vec![19, 3],
+        vec![2, 2, 4, 0],
+        vec![0, ".Lrt_sa_enter_prdone"],
+        vec![1, 0, 8],
+        vec![11, 4, 16],
+        vec![21],
+        vec![0, ".Lrt_sa_enter_unlk_fail"],
+        vec![142, 11, 0, 0],
+        vec![0, ".Lrt_sa_enter_fail"],
         vec![163, 0, 0],
+        vec![163, 2, 2],
         vec![21]
     ]
+}
+
+/// Emit tc-r15/Win64 standalone `rt_lib_enter` stub checking the registered main-thread stack range lock-free.
+pub fn xa_be_x64_standalone_cb_enter_tcr15_ir() -> Val {
+    vec![
+        vec![0, "rt_lib_enter"],
+        vec![16, 0, "rt_sa_main_tc"],
+        vec![10, 0, 0],
+        vec![5, "e", ".Lrt_sa_enter_fail"],
+        vec![16, 1, "rt_sa_main_sp_hi"],
+        vec![22, 4, 1],
+        vec![5, "ae", ".Lrt_sa_enter_fail"],
+        vec![2, 1, 0, 504],
+        vec![12, 1, 65536],
+        vec![5, "b", ".Lrt_sa_enter_ok"],
+        vec![22, 4, 1],
+        vec![5, "b", ".Lrt_sa_enter_fail"],
+        vec![0, ".Lrt_sa_enter_ok"],
+        vec![21],
+        vec![0, ".Lrt_sa_enter_fail"],
+        vec![4, 0, 0],
+        vec![21]
+    ]
+}
+
+/// Return the x86-64 IR instructions that store the main TC (`r15` under tc-r15/Win64, else `gs:[0]`) and main rsp.
+pub fn xa_be_x64_sa_anchor_ins(tc_r15_p: Val) -> Val {
+    if al_truthy(&(tc_r15_p)) {
+        vec![vec![17, "rt_sa_main_tc", 15], vec![17, "rt_sa_main_sp_hi", 4]]
+    } else {
+        vec![vec![70, 0, 0], vec![17, "rt_sa_main_tc", 0], vec![17, "rt_sa_main_sp_hi", 4]]
+    }
 }
 
 /// Emit C-ABI main(argc, argv) wrapper for x86-64-linux --out-obj standalone (non---lib) executables.
@@ -559,6 +747,8 @@ pub fn xa_be_x64_emit_x64_c_main(entry_fn_lbl: Val, nursery_bytes: Val) -> Val {
         vec![2, 6, 4, 24],
         vec![53],
         vec![0, ".Lx64_cmain_gs_ok"],
+        vec![2, 2, 4, 16],
+        vec![71, 70032, 2],
         vec![1, 0, 4],
         vec![12, 0, 6291456],
         vec![71, 504, 0],
@@ -1350,6 +1540,7 @@ pub fn xa_be_x64_emit_export_c_tramp_sysv_v2(c_sym: Val, alien_fn: Val, params: 
     let l_dn_ok = concat(".Ltramp_dnok_", c_sym);
     let l_pr_er = concat(".Ltramp_prer_", c_sym);
     let l_dn_er = concat(".Ltramp_dner_", c_sym);
+    let l_gs_keep = concat(".Ltramp_gsk_", c_sym);
     let a0_pre = {
         let __th_1 = vec![vec![0, c_sym]];
         let __th_2 = cons(vec![18, 3], __th_1);
@@ -1384,12 +1575,15 @@ pub fn xa_be_x64_emit_export_c_tramp_sysv_v2(c_sym: Val, alien_fn: Val, params: 
             let __th_3 = cons(vec![3, 4, 120, 0], __th_2);
             let __th_4 = cons(vec![70, 11, 70032], __th_3);
             let __th_5 = cons(vec![3, 4, 128, 11], __th_4);
-            let __th_6 = cons(vec![71, 70032, 2], __th_5);
-            let __th_7 = cons(vec![70, 12, 70016], __th_6);
-            let __th_8 = cons(vec![70, 13, 70024], __th_7);
-            let __th_9 = cons(vec![4, 3, 7], __th_8);
-            let __th_10 = cons(vec![4, 14, 7], __th_9);
-            cons(vec![4, 15, 7], __th_10)
+            let __th_6 = cons(vec![22, 2, 0], __th_5);
+            let __th_7 = cons(vec![5, "e", l_gs_keep], __th_6);
+            let __th_8 = cons(vec![71, 70032, 2], __th_7);
+            let __th_9 = cons(vec![0, l_gs_keep], __th_8);
+            let __th_10 = cons(vec![70, 12, 70016], __th_9);
+            let __th_11 = cons(vec![70, 13, 70024], __th_10);
+            let __th_12 = cons(vec![4, 3, 7], __th_11);
+            let __th_13 = cons(vec![4, 14, 7], __th_12);
+            cons(vec![4, 15, 7], __th_13)
         }
     };
     let a1 = {

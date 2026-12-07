@@ -748,7 +748,10 @@ xa_ffi_export_reserved_why(S, PalImports) ->
                         true -> "a libc/libSystem symbol the Alien runtime imports";
                         false -> case al_truthy(xa_ffi_libc_reserved_p(S)) of
                             true -> "a core libc/loader symbol (a global definition would interpose it)";
-                            false -> nil
+                            false -> case ((al_len(S) >= 1) andalso (al_at(S, 0) =:= 95) andalso (not (S =:= "_start"))) of
+                                true -> "a reserved C file-scope identifier (leading _)";
+                                false -> nil
+                            end
                         end
                     end
                 end

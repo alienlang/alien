@@ -83,7 +83,7 @@
          (check (close (s/cut-conductance y) 5e-23 1e-32) "exact sweep winner"))))
 
 ;; The typed graph name permits shape-correct records in both revisions of the regression.
-(def- (tagged-graph a) ((raw a)) -> g/AnalyticsGraph (vec-ref (vec 0 raw) 1))
+(def- (tagged-graph a) ((raw a)) -> g/AnalyticsGraph (let ((k 1)) (vec-ref (vec 0 raw) k)))
 
 ;; Rejects truncated graphs independently of the policy-cap check.
 (def main-h4-shape () -> bool

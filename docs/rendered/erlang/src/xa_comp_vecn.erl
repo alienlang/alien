@@ -677,7 +677,7 @@ xa_gtyp_eval_packed_vecn(Hn, Argc, ArgsOrig, ArgVals, Env, State, Dyn) ->
 %% (a placeholder later overwritten) or a literal count of 0 leaves the element type unknown.
 xa_gtyp_eval_vec_make(ArgsOrig, ArgVals, State, Dyn) ->
     Dyn1 = xa_gtyp_chk_bi_args("vec-make", 2, ArgVals, 0, State, Dyn),
-    Er = xa_gtyp_eval_vec_elems(al_cdr(ArgVals), Dyn1),
+    Er = xa_gtyp_eval_vec_elems(al_cdr(ArgVals), Dyn1, al_at(State, 10)),
     Vt = al_car(Er),
     Et0 = case ((is_list(Vt) andalso Vt =/= []) andalso (al_car(Vt) =:= "g")) of
         true -> al_car(al_nth(2, Vt));

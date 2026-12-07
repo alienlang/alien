@@ -884,6 +884,16 @@ xav_run_rslots_ubnd_unit_tests(RtA) ->
     F39 = xav_rs_put(0, -328, fx),
     C0 = xav_rs_put(0, -16, custom),
     C39 = xav_rs_put(0, -328, custom),
+    D0 = xav_rs_put(0, -16, adr),
+    D19 = xav_rs_put(0, -168, adr),
+    D39 = xav_rs_put(0, -328, adr),
+    Cl0 = xav_rs_put(0, -16, clob),
+    Cl19 = xav_rs_put(0, -168, clob),
+    N0 = xav_rs_put(0, -16, 'nfx-nil'),
+    N19 = xav_rs_put(0, -168, 'nfx-nil'),
+    N39 = xav_rs_put(0, -328, 'nfx-nil'),
+    T0 = xav_rs_put(0, -16, true),
+    T19 = xav_rs_put(0, -168, true),
     StPre = xav_amir_mk_st(-16, 0, 3, 4096, 0, 1515543125, 0, nil, 0, 0, #{}, al_put(#{}, 0, 2), 1, 0),
     {values, Okc, StPost, _Errc} = xav_amir_step_inst(
         [9, "rt_b_car"],
@@ -910,14 +920,33 @@ xav_run_rslots_ubnd_unit_tests(RtA) ->
         (xav_rs_get(xav_rslots_merge(A39, F39), -328) =:= true) andalso
         (xav_rs_get(xav_rslots_merge(A39, A39), -328) =:= alloc))) of
         true -> {values, nil, "rslots unit failed: slot 18/19/39 'alloc merge mismatch"};
-        false -> case (not ((xav_rs_get(C0, -16) =:= custom) andalso
-            al_truthy(xav_amir_rslots_has_gc_p(C0, true, true, 1)) andalso
-            al_null(xav_rs_get(xav_rslots_merge(F39, C39), -328)) andalso
-            al_null(xav_rs_get(xav_rslots_drop_fx(F19), -168)))) of
-            true -> {values, nil, "rslots unit failed: unknown tag overflow or drop-fx mismatch"};
-            false -> case (not (al_truthy(Okc) andalso (al_at(StPost, 12) =:= 0) andalso (al_len(al_at(StPost, 11)) =:= 0))) of
-                true -> {values, nil, "ubnd unit failed: standalone xav-amir-step-inst did not clear rax ubnd on call"};
-                false -> {values, true, nil}
+        false -> case (not (is_number(D0) andalso
+            is_number(N0) andalso
+            is_number(Cl0) andalso
+            (xav_rs_get(D0, -16) =:= adr) andalso
+            (xav_rs_get(N0, -16) =:= 'nfx-nil') andalso
+            (xav_rs_get(xav_rslots_merge(D0, T0), -16) =:= adr) andalso
+            (xav_rs_get(xav_rslots_merge(D19, T19), -168) =:= adr) andalso
+            (xav_rs_get(xav_rslots_merge(D0, Cl0), -16) =:= clob) andalso
+            (xav_rs_get(xav_rslots_merge(Cl19, D19), -168) =:= clob) andalso
+            (xav_rs_get(xav_rslots_merge(A19, D19), -168) =:= adr) andalso
+            (xav_rs_get(xav_rslots_merge(D39, F39), -328) =:= adr) andalso
+            (xav_rs_get(xav_rslots_merge(N0, 0), -16) =:= 'nfx-nil') andalso
+            (xav_rs_get(xav_rslots_merge(N19, F19), -168) =:= 'nfx-nil') andalso
+            (xav_rs_get(xav_rslots_merge(N39, F39), -328) =:= 'nfx-nil') andalso
+            al_truthy(xav_amir_rslots_has_gc_p(D0, true, true, 1)) andalso
+            al_truthy(xav_amir_rslots_has_gc_p(Cl0, true, true, 1)) andalso
+            (not al_truthy(xav_amir_rslots_has_gc_p(N0, true, true, 1))))) of
+            true -> {values, nil, "rslots unit failed: packed 'clob/'adr/'nfx-nil lattice or GC-slot check mismatch"};
+            false -> case (not ((xav_rs_get(C0, -16) =:= custom) andalso
+                al_truthy(xav_amir_rslots_has_gc_p(C0, true, true, 1)) andalso
+                al_null(xav_rs_get(xav_rslots_merge(F39, C39), -328)) andalso
+                al_null(xav_rs_get(xav_rslots_drop_fx(F19), -168)))) of
+                true -> {values, nil, "rslots unit failed: unknown tag overflow or drop-fx mismatch"};
+                false -> case (not (al_truthy(Okc) andalso (al_at(StPost, 12) =:= 0) andalso (al_len(al_at(StPost, 11)) =:= 0))) of
+                    true -> {values, nil, "ubnd unit failed: standalone xav-amir-step-inst did not clear rax ubnd on call"};
+                    false -> {values, true, nil}
+                end
             end
         end
     end.

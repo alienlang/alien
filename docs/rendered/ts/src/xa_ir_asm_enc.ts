@@ -4034,7 +4034,10 @@ function xaRtBssBufferP(lbl: unknown): unknown {
                       al_equal(lbl, "rt_mmap_tab") ||
                       (
                         al_equal(lbl, "rt_uring_tab") ||
-                        (al_equal(lbl, "rt_pal_futex_table") || al_equal(lbl, "rt_lib_init_errbuf"))
+                        (
+                          al_equal(lbl, "rt_pal_futex_table") ||
+                          (al_equal(lbl, "rt_lib_init_errbuf") || al_equal(lbl, "rt_lib_pool_thr"))
+                        )
                       )
                     )
                   )

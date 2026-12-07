@@ -2780,12 +2780,17 @@ function xaGtypOrNilOkP(ms) {
 }
 
 /**
- * Tests whether any member of a closed union is statically known not to be a vector-like value, so an
- * un-narrowed union never reaches `vec-ref` / `vec-set`.
+ * Tests whether any member of a closed union is statically known not to be a vector-like value (including an
+ * unrefined or non-vec rigid `("tp" ...)` parameter), so an un-narrowed union never reaches `vec-ref` / `vec-set`.
  */
 function xaGtypOrNonVecP(ms) {
   if ((ms === null)) {
     return null;
+  } else if ((pairp(head(ms)) &&
+    al_equal(head(head(ms)), "tp") &&
+    (!al_truthy(xaGtypVecTpP(head(ms)))) &&
+    (!(stringp(xaGtypTpRefKind(head(ms))) && al_truthy(xaTypIsStructP(xaGtypTpRefKind(head(ms)))))))) {
+    return true;
   } else if (al_truthy((() => {
     const k = xaGtypMemberKind(head(ms));
     return (al_bool((!(k === null))) && al_bool((xaStrIn(k, "vec", "tuple", "struct") === null)));
@@ -2872,6 +2877,23 @@ function xaGtypOrNonLenP(ms) {
 function xaGtypOrNonIdxP(ms) {
   if ((ms === null)) {
     return null;
+  } else if ((pairp(head(ms)) &&
+    al_equal(head(head(ms)), "tp") &&
+    (!(al_truthy(xaStrIn(
+      xaGtypTpRefKind(head(ms)),
+      "vec",
+      "str",
+      "pair",
+      "nil",
+      "slice",
+      "i64-vec",
+      "f64-vec",
+      "f32-vec",
+      "i32-vec",
+      "u8-vec"
+    )))) &&
+    (!(stringp(xaGtypTpRefKind(head(ms))) && al_truthy(xaTypIsStructP(xaGtypTpRefKind(head(ms)))))))) {
+    return true;
   } else if (al_truthy((() => {
     const k = xaGtypMemberKind(head(ms));
     return (
@@ -3671,7 +3693,7 @@ function xaGtypFmtEvalN(tp, subst, kstk, n) {
     } else if ((pairp(d) && al_equal(head(d), "uv"))) {
       return xaGtypFmtContN("?", subst, kstk, n1);
     } else if ((pairp(d) && al_equal(head(d), "tp"))) {
-      return xaGtypFmtContN(nth(1n, d), subst, kstk, n1);
+      return xaGtypFmtContN(xaGtypTpFmtName(nth(1n, d)), subst, kstk, n1);
     } else if ((pairp(d) && al_equal(head(d), "h"))) {
       return xaGtypFmtContN((nth(1n, d) + " (heterogeneous)"), subst, kstk, n1);
     } else if ((pairp(d) && al_equal(head(d), "values"))) {

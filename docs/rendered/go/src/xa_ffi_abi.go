@@ -891,6 +891,8 @@ func xaFfiExportReservedWhy(s any, palImports any) any {
 		return "a libc/libSystem symbol the Alien runtime imports"
 	} else if alTruthy(xaFfiLibcReservedP(s)) {
 		return "a core libc/loader symbol (a global definition would interpose it)"
+	} else if ((alLen(s) >= 1) && (alAt(s, 0) == 95) && (!(alEqual(s, "_start")))) {
+		return "a reserved C file-scope identifier (leading _)"
 	} else {
 		return nil
 	}

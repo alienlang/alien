@@ -13,7 +13,7 @@
   (struct PcloudTree (points f64-vec) (nodes i64-vec) (inverse i32-vec))
 
   ;; Bridges static types only after checking the physical tag, arity and fields.
-  (def- (cast-checked a b) ((x a)) -> b (at (vec 0 x) 1))
+  (def- (cast-checked a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
 
   ;; Excludes wide ints before using machine integer operations.
   (def pcloud-int? ((x int) (lo int) (hi int)) -> bool

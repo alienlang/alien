@@ -136,6 +136,7 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alList(xs ...any) []any { return xs }
 func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
@@ -164,6 +165,8 @@ func alDel(m any, k any) map[any]any {
 	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
+func alQuasiquote(x any) any { return x }
+func alUnquote(x any) any { return x }
 func alValues(xs ...any) []any { return xs }
 func alNarrow[T any](x any) T {
 	var zero T
@@ -186,6 +189,13 @@ func alNarrow[T any](x any) T {
 		if f, ok := x.(float64); ok { return any(&f).(T) }
 	}
 	return x.(T)
+}
+
+// Inline fast-path macro for `xav-amir-step-fpm-fast`: avoids a 10-arg call (4 `gs:[512..]` extra-args) on ~85% of
+// instructions where `fpm` is empty, `nhr-cs3 == 0`, and `ins` cannot introduce a frame/TC/code-label entry.
+// macro
+func xavAmirStepFpmInline(ins any, prevIns any, op any, rsp any, framed any, fpm any, l2b any, rmask any, wmask any, codeLbls any, nhrCs3 any) any {
+	return alQuasiquote(alList(alSym("if"), alList(alSym("and"), alList(alSym("fx="), alList(alSym("map-len"), alUnquote(fpm)), 0), alList(alSym("fx="), alUnquote(nhrCs3), 0), alList(alSym("not"), alList(alSym("or"), alList(alSym("fx="), alUnquote(op), 15), alList(alSym("fx="), alUnquote(op), 16), alList(alSym("fx="), alUnquote(op), 53), alList(alSym("fx="), alUnquote(op), 70), alList(alSym("fx="), alUnquote(op), 76), alList(alSym("fx="), alUnquote(op), 148), alList(alSym("and"), alList(alSym("fx="), alUnquote(op), 1), alList(alSym("let"), alList(alList(alSym("_s"), alList(alSym("xav-i2"), alUnquote(ins)))), alList(alSym("or"), alList(alSym("fx="), alSym("_s"), 4), alList(alSym("fx="), alSym("_s"), 5)))), alList(alSym("and"), alList(alSym("fx="), alUnquote(op), 14), alList(alSym("let"), alList(alList(alSym("_b"), alList(alSym("xav-i2"), alUnquote(ins)))), alList(alSym("or"), alList(alSym("fx="), alSym("_b"), 4), alList(alSym("fx="), alSym("_b"), 5)))), alList(alSym("and"), alList(alSym("not"), alList(alSym("fx="), alUnquote(wmask), 0)), alList(alSym("not"), alList(alSym("fx="), alList(alSym("fxand"), alUnquote(rmask), 48), 0)))))), alUnquote(fpm), alList(alSym("xav-amir-step-fpm-fast"), alUnquote(ins), alUnquote(prevIns), alUnquote(rsp), alUnquote(framed), alUnquote(fpm), alUnquote(l2b), alUnquote(rmask), alUnquote(wmask), alUnquote(codeLbls), alUnquote(nhrCs3))))
 }
 
 // Compute updated `fpm` across one instruction, bypassing all 5 provenance/label helpers in O(1) when `fpm` is empty
@@ -507,7 +517,6 @@ func xavAmirStepRegs(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 	width := (alShr(miBits, 10) & 63)
 	rerr := func() any {
 		if ((alLen(fpm) == 0) &&
-			(xavAmirEscapeSrc(ins) < 0) &&
 			(!((mkind == 3) ||
 				(mkind == 4) ||
 				(mkind == 5) ||
@@ -591,6 +600,7 @@ func xavAmirStepCs(ins []any, prevIns any, prevVk int64, prevAux int64, prevNfx 
 	rslots := alAt(st, 6)
 	soffs := alAt(st, 7)
 	aux := alAt(st, 8)
+	nfx := alAt(st, 9)
 	fpm := alAt(st, 10)
 	framed := xavFlagPm(flags, 1)
 	mkind := (miBits & 15)
@@ -811,27 +821,45 @@ func xavAmirStepCs(ins []any, prevIns any, prevVk int64, prevAux int64, prevNfx 
 				}
 			}
 		}()
-		aux1 := xavAmirFxSlotLoad(
-			xavAmirStepAux(ins, prevIns, prevAux, aux, vk, amask, wmask, alAt(st, 9)),
-			ins,
-			rsp,
-			framed,
-			rslots,
-			fpm,
-		)
-		fpm1 := xavAmirStepFpmFast(ins, prevIns, rsp, framed, fpm, l2b, rmask, wmask, codeLbls, nhrCs3)
-		cd1 := xavAmirClobDeadStep(
+		aux0 := func() any { if (wmask == 0) { return aux }; return xavAmirStepAux(ins, prevIns, prevAux, st, wmask) }()
+		aux1 := func() any { if ((op == 2) && alTruthy(framed) && (!(alEq(rslots, 0)))) { return xavAmirFxSlotLoad(aux0, ins, rsp, framed, rslots, fpm) }; return aux0 }()
+		fpm1 := xavAmirStepFpmInline(ins, prevIns, op, rsp, framed, fpm, l2b, rmask, wmask, codeLbls, nhrCs3)
+		nhrSeed := func() any { if (nhrCs0 == nhrCs3) { return 0 }; return (func() any { if (((nhrCs0 & 1) == 0) && (!((nhrCs3 & 1) == 0))) { return 4096 }; return 0 }() | func() any { if (((nhrCs0 & 2) == 0) && (!((nhrCs3 & 2) == 0))) { return 8192 }; return 0 }()) }()
+		cdIn := alAt(st, 13)
+		cd0 := func() any {
+			if (((cdIn & 2097151) == 0) && (!((op == 71) || (op == 150)))) {
+				return cdIn
+			} else {
+				return xavAmirClobDeadStep(
+					ins,
+					prevIns,
+					rsp,
+					framed,
+					rslots,
+					fpm,
+					cdIn,
+					alAt(st, 11),
+					alAt(st, 12),
+					rmask,
+					wmask,
+				)
+			}
+		}()
+		cd0b := func() any { if (nhrSeed == 0) { return cd0 }; return (cd0 | alWrap(alShl(nhrSeed, 21))) }()
+		cd1 := xavAmirAdrCdFast(
 			ins,
 			prevIns,
-			rsp,
-			framed,
-			rslots,
+			op,
+			mkind,
+			base,
+			st,
+			cd0b,
 			fpm,
-			alAt(st, 13),
-			alAt(st, 11),
-			alAt(st, 12),
+			amask,
+			aux,
 			rmask,
 			wmask,
+			codeLbls,
 		)
 		if ((op == 18) || (op == 20) || (op == 19)) {
 			return xavAmirStepPushPop(ins, st, fnName, idx, metaNgc, f4, soffs1, am1, b1, aux1, fpm1, cd1)
@@ -876,9 +904,12 @@ func xavAmirStepPushPop(ins []any, st XaiAmirSt, fnName string, idx int64, metaN
 	rsp := alAt(st, 0)
 	nslots := alAt(st, 1)
 	flags := alAt(st, 2)
+	amask := alAt(st, 3)
 	vk := alAt(st, 5)
 	rslots := alAt(st, 6)
+	aux := alAt(st, 8)
 	nfx := alAt(st, 9)
+	fpm := alAt(st, 10)
 	ubnds := alAt(st, 11)
 	um := alAt(st, 12)
 	framed := xavFlagPm(flags, 1)
@@ -944,10 +975,16 @@ func xavAmirStepPushPop(ins []any, st XaiAmirSt, fnName string, idx int64, metaN
 			nrslots := func() any {
 				if (alTruthy(framed) && (!alTruthy(isProSave)) && (poff <= -16)) {
 					rk := xavVkGet(vk, r)
-					if ((rk == 2) || (rk == 0)) {
+					if alTruthy(xavAmirAdrRegP(r, amask, aux, fpm, alAt(st, 13))) {
+						return xavRsPut(rslots, poff, alSym("adr"))
+					} else if ((rk == 2) || (rk == 0)) {
 						return xavRsPut(rslots, poff, true)
 					} else if alTruthy(xavNfxP(nfx, r)) {
-						return xavRsPut(rslots, poff, alSym("nfx"))
+						return xavRsPut(
+							rslots,
+							poff,
+							func() any { if ((!(alTruthy(xavCdNp60P(alAt(st, 13))))) || alTruthy(xavAmirNfxPtrP(nfx, alAt(st, 13), r))) { return alSym("nfx") }; return alSym("nfx-nil") }(),
+						)
 					} else {
 						return xavRsDel(rslots, poff)
 					}
@@ -1011,7 +1048,11 @@ func xavAmirStepPushPop(ins []any, st XaiAmirSt, fnName string, idx int64, metaN
 			nrslots := func() any {
 				if (alTruthy(framed) && (poff <= -16)) {
 					if alEqual(imm, 7) {
-						return xavRsPut(rslots, poff, alSym("nfx"))
+						return xavRsPut(
+							rslots,
+							poff,
+							func() any { if alTruthy(xavCdNp60P(alAt(st, 13))) { return alSym("nfx-nil") }; return alSym("nfx") }(),
+						)
 					} else if alEqual(alMod(imm, 8), 0) {
 						return xavRsDel(rslots, poff)
 					} else {
@@ -1058,16 +1099,18 @@ func xavAmirStepPushPop(ins []any, st XaiAmirSt, fnName string, idx int64, metaN
 			rtag := func() any { if (alTruthy(framed) && (poff <= -16)) { return xavRsGet(rslots, poff) }; return nil }()
 			nfl := func() any { if (r == 5) { return xavFlagClr(f4, 2623) }; return xavFlagClr(f4, 512) }()
 			nsoffs := func() any { if (r == 5) { return nil }; return soffs1 }()
-			nrslots := func() any { if alTruthy(framed) { return xavRsDel(rslots, poff) }; return rslots }()
+			nrslots := func() any { if (alTruthy(framed) && (!(alEq(rtag, alSym("adr"))))) { return xavRsDel(rslots, poff) }; return rslots }()
 			popVk := func() any {
 				if ((r == 5) || (!alTruthy(framed))) {
 					return 2
 				} else if (poff > -16) {
 					return 2
-				} else if (alEq(rtag, alSym("nfx")) || alEq(rtag, alSym("fx"))) {
+				} else if (alEq(rtag, alSym("nfx")) || alEq(rtag, alSym("nfx-nil")) || alEq(rtag, alSym("fx"))) {
 					return 1
 				} else if alEq(rtag, alSym("uninit")) {
-					if ((!(alTruthy(xavFlagPm(f4, 1024)))) || alTruthy(xavAmirIsGcSlotP(framed, hasPushi, nhi, poff))) {
+					if ((!(alTruthy(xavFlagPm(f4, 1024)))) ||
+						alTruthy(xavCdK57P(alAt(st, 13))) ||
+						alTruthy(xavAmirIsGcSlotP(framed, hasPushi, nhi, poff))) {
 						return 2
 					} else {
 						return 3
@@ -1081,7 +1124,12 @@ func xavAmirStepPushPop(ins []any, st XaiAmirSt, fnName string, idx int64, metaN
 			nnfx := xavNfxPut(
 				nfx,
 				r,
-				alAnd(framed, func() any { return ((!(r == 5)) && (poff <= -16) && alEq(rtag, alSym("nfx"))) }),
+				alAnd(
+					framed,
+					func() any {
+						return ((!(r == 5)) && (poff <= -16) && (alEq(rtag, alSym("nfx")) || alEq(rtag, alSym("nfx-nil"))))
+					},
+				),
 			)
 			return alValues(true, xavAmirMkSt(
 				nrsp,
@@ -1331,7 +1379,20 @@ func xavAmirStepCall(ins []any, st XaiAmirSt, fnName string, idx int64, metaNgc 
 		vk0 := xavVkClobberMaskLoop(vk, gset, 0)
 		vk1a := xavVkSet(vk0, 0, retVk)
 		vk1 := func() any { if (alTruthy(isUserCall) && (!(alEqual(tgt, "rt_b_funcall")))) { return xavVkSet(xavVkSet(xavVkSet(vk1a, 2, 1), 1, 1), 8, 1) }; return vk1a }()
-		nam := func() any { if alTruthy(isGcCall) { return func() any { if alTruthy(isAllocCall) { return 4097 }; return 4096 }() }; return ((am1 & 53256) | 4096) }()
+		r12NhrP := ((alLen(fpm) > 0) && (!((alMapGetOr(fpm, 39, 0) & 5) == 0)))
+		nam := func() any {
+			if alTruthy(isGcCall) {
+				if alTruthy(isAllocCall) {
+					return 4097
+				} else {
+					return 4096
+				}
+			} else if alTruthy(r12NhrP) {
+				return (am1 & 49160)
+			} else {
+				return ((am1 & 53256) | 4096)
+			}
+		}()
 		nb1 := func() any { if alTruthy(isGcCall) { return 0 }; return (b1 & 53256) }()
 		nauxFx := func() any {
 			csFx := (alShr(aux1, 16) & 49160)
@@ -1386,18 +1447,25 @@ func xavAmirStepCall(ins []any, st XaiAmirSt, fnName string, idx int64, metaNgc 
 
 // Post-call slot-13 word: a user call marks every caller-saved GPR it may leave behind (`gset`) dead and any other
 // call keeps the dead marks of registers it does not return (`gclr`); a multi-value count set or published before
-// the call turns bad, since the callee may leave rdx/rcx/r8 garbage under a still-valid marker.
+// the call turns bad; `cd.adr` clears clobbered GPRs, `cd.ptr60` clears clobbered GPRs + `rax` and sets bit 0 when
+// `tgt` returns a non-fixnum pointer, and sticky bit 20 / bits 53..55 (`k57..59`) are preserved.
 // local
 func xavAmirCallDeadCd(cd int64, tgt any, gset int64, gclr int64) int64 {
+	wcall := (gset | gclr)
 	c0 := xavCdDead(cd)
 	cprev := (c0 & ((gclr ^ 65535) & 65535))
 	c1 := func() any { if alTruthy(xavMvUserCallP(tgt)) { return (cprev | gset) }; return cprev }()
 	mv0 := xavCdMv(cd)
 	mv1 := func() any { if ((mv0 & 7) >= 2) { return (mv0 | 8) }; return 0 }()
-	if ((c1 == c0) && (mv1 == mv0)) {
+	a0 := xavCdAdr(cd)
+	a1 := (a0 & ((wcall ^ 65535) & 65535))
+	p0 := xavCdPtr60(cd)
+	pCl := (p0 & (((wcall | 1) ^ 65535) & 65535))
+	p1 := func() any { if (alTruthy(xavCdNp60P(cd)) && alTruthy(xavRtNonfxRetP(tgt))) { return (pCl | 1) }; return pCl }()
+	if ((c1 == c0) && (mv1 == mv0) && (a1 == a0) && (p1 == p0)) {
 		return cd
 	} else {
-		return xavCdPack(c1, mv1, cd)
+		return (c1 | (alWrap(alShl(mv1, 16)) | ((cd & 135107988822163456) | (alWrap(alShl(a1, 21)) | alWrap(alShl(p1, 37))))))
 	}
 }
 
@@ -1576,7 +1644,8 @@ func xavAmirStepCtl(ins []any, prevIns any, prevVk int64, prevAux int64, prevNfx
 			cm0 := xavCdDead(cd1)
 			cm1 := (cm0 & ((xavBitm(d) ^ 65535) & 65535))
 			cm2 := func() any { if ((xavCdDead(alAt(st, 13)) & xavBitm(s)) == 0) { return cm1 }; return (cm1 | xavBitm(d)) }()
-			ncd := func() any { if (cm2 == cm0) { return cd1 }; return xavCdPack(cm2, xavCdMv(cd1), cd1) }()
+			ncd0 := func() any { if (cm2 == cm0) { return cd1 }; return xavCdPack(cm2, xavCdMv(cd1), cd1) }()
+			ncd := func() any { if alTruthy(xavAmirAdrRegP(s, amask, aux, fpm, alAt(st, 13))) { return ncd0 }; return xavCdClrAdr(ncd0, xavBitm(d)) }()
 			return alValues(true, xavAmirMkSt(
 				rsp,
 				nslots,
@@ -1611,12 +1680,19 @@ func xavAmirStepCtl(ins []any, prevIns any, prevVk int64, prevAux int64, prevNfx
 	nfx,
 	codeLbls,
 	fpm,
-	xavCdDead(alAt(st, 13)),
+	alAt(st, 13),
 )
 			nfl := xavFlagClr(f4, 512)
-			rawLd := xavAmirRawLoadP(ins, rsp, framed, xavFlagPm(f4, 1024), rslots, aux1, fpm)
-			nvk := func() any { if alTruthy(rawLd) { return xavVkSet(nvk0, xavAmirLoadDst(ins), 2) }; return nvk0 }()
-			nnfx := func() any { if alTruthy(rawLd) { return xavNfxClr(nnfx0, xavAmirLoadDst(ins)) }; return nnfx0 }()
+			rawLd := alAnd(
+				((op == 2) || (op == 70) || (op == 44) || (op == 187) || (op == 72) || (op == 73) || (op == 74)),
+				func() any {
+					return xavAmirRawLoadP(ins, st, xavFlagPm(f4, 1024), aux1)
+				},
+			)
+			ldst := func() any { if alTruthy(rawLd) { return xavAmirLoadDst(ins) }; return -1 }()
+			nvk := func() any { if alTruthy(rawLd) { return xavVkSet(nvk0, ldst, 2) }; return nvk0 }()
+			nnfx := func() any { if alTruthy(rawLd) { return xavNfxClr(nnfx0, ldst) }; return nnfx0 }()
+			ncd := func() any { if alTruthy(rawLd) { return xavCdClrPtr60(cd1, xavBitm(ldst)) }; return cd1 }()
 			if ((nfl == flags) &&
 				(am1 == amask) &&
 				(b1 == alAt(st, 4)) &&
@@ -1626,10 +1702,10 @@ func xavAmirStepCtl(ins []any, prevIns any, prevVk int64, prevAux int64, prevNfx
 				(aux1 == aux) &&
 				(nnfx == nfx) &&
 				alEq(fpm1, fpm) &&
-				(cd1 == alAt(st, 13))) {
+				(ncd == alAt(st, 13))) {
 				return alValues(true, st, nil)
 			} else {
-				return alValues(true, xavAmirMkSt(rsp, nslots, nfl, am1, b1, nvk, nrslots, soffs1, aux1, nnfx, fpm1, ubnds, um, cd1), nil)
+				return alValues(true, xavAmirMkSt(rsp, nslots, nfl, am1, b1, nvk, nrslots, soffs1, aux1, nnfx, fpm1, ubnds, um, ncd), nil)
 			}
 		}
 	}
@@ -1650,21 +1726,21 @@ func xavVkFxMaskLoop(vk int64, mask int64, r int64) int64 {
 	}
 }
 
-// Drop from a fixnum-guard mask the registers R2-03 keeps raw even when their low bits are clear: rsp, rbp, r12, r13,
-// frame-derived copies (`fpm`, field 10), allocation-pointer copies (`amask`, field 3), untagged heap-object
-// pointers (`aux >> 32`, field 8) and local code labels or exact label addresses (fpm keys 36, 37: a 16-byte aligned
-// label passes the guard yet is never a value) of state `st`.
+// Drop from a fixnum-guard mask the registers R2-03 keeps raw even when their low bits are clear: rsp, rbp, unborrowed
+// r12/r13 (`xav-amir-fixed-adr-mask`), frame- and TC-derived copies (`fpm`, field 10), allocation-pointer copies
+// (`amask`, field 3), untagged heap-object pointers (`aux >> 32`, field 8), local code labels or exact label addresses
+// (fpm keys 36, 37), and extra address-provenance registers (`cd.adr`, slot 13 bits 21..36) of state `st`.
 func xavFxVkMask(mask int64, st XaiAmirSt) int64 {
 	fpm := alAt(st, 10)
-	deny := (12336 | ((alAt(st, 3) & 65535) | ((alShr(alAt(st, 8), 32) & 65535) | func() any { if (alLen(fpm) == 0) { return 0 }; return (alMapGetOr(fpm, 36, 0) | alMapGetOr(fpm, 37, 0)) }())))
+	deny := (xavAmirFixedAdrMask(fpm) | ((alAt(st, 3) & 65535) | ((alShr(alAt(st, 8), 32) & 65535) | (xavCdAdr(alAt(st, 13)) | func() any { if (alLen(fpm) == 0) { return 0 }; return (alMapGetOr(fpm, 36, 0) | alMapGetOr(fpm, 37, 0)) }()))))
 	return xavFxVkMaskLoop((mask & (deny ^ 65535)), fpm, 0)
 }
 
-// Clear the bits of `mask` whose register has a frame-pointer provenance entry in `fpm`.
+// Clear the bits of `mask` whose register has a frame-pointer or thread-context provenance entry in `fpm`.
 func xavFxVkMaskLoop(mask int64, fpm XaiFpMap, r int64) int64 {
 	if ((r >= 16) || (alLen(fpm) == 0)) {
 		return mask
-	} else if ((!((mask & xavBitm(r)) == 0)) && alHas(fpm, r)) {
+	} else if ((!((mask & xavBitm(r)) == 0)) && (alHas(fpm, r) || alHas(fpm, alWrap((r + 16))))) {
 		return xavFxVkMaskLoop((mask ^ xavBitm(r)), fpm, alWrap((r + 1)))
 	} else {
 		return xavFxVkMaskLoop(mask, fpm, alWrap((r + 1)))
@@ -1988,7 +2064,7 @@ func xavAmirExecBlk(idx int64, end int64, imap XaiInstVec, st XaiAmirSt, fnName 
 				xavFpmCatchChanged(f4),
 				nub,
 				num,
-				alAt(st, 13),
+				xavCdClrPtr60(alAt(st, 13), 3137),
 			)
 			nstc := xavAmirStCfi(
 				nst,
@@ -2040,13 +2116,14 @@ func xavAmirExecBlk(idx int64, end int64, imap XaiInstVec, st XaiAmirSt, fnName 
 		curVk := alAt(st, 5)
 		curAux := alAt(st, 8)
 		curNfx := alAt(st, 9)
-		if ((alLen(alAt(st, 10)) == 0) &&
-			(!(alTruthy(xavFlagPm(alAt(st, 2), 512)))) &&
+		if ((!(alTruthy(xavFlagPm(alAt(st, 2), 512)))) &&
 			((op == 0) ||
 				(op == 10) ||
 				(op == 13) ||
 				(op == 22) ||
 				(op == 28) ||
+				(op == 75) ||
+				(op == 191) ||
 				(((op == 5) || (op == 6)) && alHas(l2b, xavLblKey(xavI2(ins)))) ||
 				(((op == 7) || (op == 8)) && alHas(l2b, xavLblKey(xavI1(ins)))))) {
 			return xavAmirExecBlk(
@@ -2491,12 +2568,24 @@ func xavAmirMakeEdgesFx(succs XaiIntList, st XaiAmirSt, fallBlk int64, fxBlk int
 						(!(fvm == 0)) &&
 						(!(fxSlot == nil)) &&
 						alTruthy(xavFlagPm(fl0, 1)) &&
-						((rtag == nil) || alEq(rtag, alSym("nfx")) || alEq(rtag, alSym("fx")))) {
+						((rtag == nil) ||
+							alEq(rtag, alSym("nfx")) ||
+							alEq(rtag, alSym("nfx-nil")) ||
+							alEq(rtag, alSym("fx")))) {
 						return xavRsPut(alAt(st, 6), fxSlot, alSym("fx"))
 					} else {
 						return alAt(st, 6)
 					}
 				}()
+				ncd0 := func() any {
+					cd := alAt(st, 13)
+					if (alTruthy(doMv) && (!((cd & 262) == 0))) {
+						return (cd & (262 ^ -1))
+					} else {
+						return cd
+					}
+				}()
+				ncd := func() any { if alTruthy(doFx) { return xavCdClrPtr60(ncd0, fvm) }; return ncd0 }()
 				return xavAmirStCfiOf(
 					xavAmirMkSt(
 						alAt(st, 0),
@@ -2512,14 +2601,7 @@ func xavAmirMakeEdgesFx(succs XaiIntList, st XaiAmirSt, fallBlk int64, fxBlk int
 						alAt(st, 10),
 						alAt(st, 11),
 						alAt(st, 12),
-						func() any {
-							cd := alAt(st, 13)
-							if (alTruthy(doMv) && (!((cd & 262) == 0))) {
-								return (cd & (262 ^ -1))
-							} else {
-								return cd
-							}
-						}(),
+						ncd,
 					),
 					st,
 				)
@@ -3088,7 +3170,34 @@ func xavAmirVerifyFn(fent any, fnEntries XaiStrSet, rtTbls []any, codeLbls XaiSt
 		l2b := nth(4, idxRes)
 		llist := nth(5, idxRes)
 		needUbnd := nth(6, idxRes)
-		in0 := alPut(map[any]any{}, 0, xavAmirEntrySt())
+		needPtr60 := nth(7, idxRes)
+		in0 := alPut(map[any]any{}, 0, func() any {
+			if alTruthy(needPtr60) {
+				return xavAmirStCfi(
+					xavAmirMkSt(
+						0,
+						0,
+						0,
+						4096,
+						0,
+						1515543125,
+						0,
+						nil,
+						0,
+						0,
+						map[any]any{},
+						map[any]any{},
+						0,
+						72057594037927936,
+					),
+					2049,
+					1024,
+					nil,
+				)
+			} else {
+				return xavAmirEntrySt()
+			}
+		}())
 		if (flen == 6) {
 			jok, jerr, jtblMap, claimed := xavAmirBuildJtblMap(nth(5, fent), l2b, fnName, map[any]any{}, map[any]any{})
 			if (jok == nil) {

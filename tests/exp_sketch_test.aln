@@ -103,7 +103,7 @@
 
 ;; Feed deterministic streams to the reservoir without using any ambient randomness.
 (def- (offers a b) ((v a) (i i64) (end i64)) -> b
-  (if (fx= i end) (vec-ref (vec v 0) 0)
+  (if (fx= i end) (let ((k 0)) (vec-ref (vec v 0) k))
     (offers (ok (sk/reservoir-add v i)) (fx+ i 1) end)))
 
 ;; Equal seeds reproduce exact slot order and compatible reservoirs remain bounded after merge.

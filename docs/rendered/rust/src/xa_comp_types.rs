@@ -2627,11 +2627,17 @@ pub fn xa_gtyp_or_nil_ok_p(ms: Val) -> Val {
     }
 }
 
-/// Tests whether any member of a closed union is statically known not to be a vector-like value, so an
-/// un-narrowed union never reaches `vec-ref` / `vec-set`.
+/// Tests whether any member of a closed union is statically known not to be a vector-like value (including an
+/// unrefined or non-vec rigid `("tp" ...)` parameter), so an un-narrowed union never reaches `vec-ref` / `vec-set`.
 pub fn xa_gtyp_or_non_vec_p(ms: Val) -> Val {
     if ms.is_none() {
         None
+    } else if (pairp(head(ms)) &&
+        (head(head(ms)) == "tp") &&
+        (!al_truthy(&(xa_gtyp_vec_tp_p(head(ms))))) &&
+        (!(stringp(xa_gtyp_tp_ref_kind(head(ms))) &&
+            al_truthy(&(xa_typ_is_struct_p(xa_gtyp_tp_ref_kind(head(ms)))))))) {
+        true
     } else if al_truthy(&({
         let k = xa_gtyp_member_kind(head(ms));
         ((!k.is_none()) && (xa_str_in(k, "vec", "tuple", "struct")).is_none())
@@ -2712,6 +2718,24 @@ pub fn xa_gtyp_or_non_len_p(ms: Val) -> Val {
 pub fn xa_gtyp_or_non_idx_p(ms: Val) -> Val {
     if ms.is_none() {
         None
+    } else if (pairp(head(ms)) &&
+        (head(head(ms)) == "tp") &&
+        (!(al_truthy(&(xa_str_in(
+            xa_gtyp_tp_ref_kind(head(ms)),
+            "vec",
+            "str",
+            "pair",
+            "nil",
+            "slice",
+            "i64-vec",
+            "f64-vec",
+            "f32-vec",
+            "i32-vec",
+            "u8-vec"
+        ))))) &&
+        (!(stringp(xa_gtyp_tp_ref_kind(head(ms))) &&
+            al_truthy(&(xa_typ_is_struct_p(xa_gtyp_tp_ref_kind(head(ms)))))))) {
+        true
     } else if al_truthy(&({
         let k = xa_gtyp_member_kind(head(ms));
         (
@@ -3503,7 +3527,7 @@ pub fn xa_gtyp_fmt_eval_n(tp: Val, subst: Val, kstk: Val, n: Val) -> Val {
         } else if (pairp(d) && (head(d) == "uv")) {
             xa_gtyp_fmt_cont_n("?", subst, kstk, n1)
         } else if (pairp(d) && (head(d) == "tp")) {
-            xa_gtyp_fmt_cont_n(nth(1, d), subst, kstk, n1)
+            xa_gtyp_fmt_cont_n(xa_gtyp_tp_fmt_name(nth(1, d)), subst, kstk, n1)
         } else if (pairp(d) && (head(d) == "h")) {
             xa_gtyp_fmt_cont_n(concat(nth(1, d), " (heterogeneous)"), subst, kstk, n1)
         } else if (pairp(d) && (head(d) == "values")) {

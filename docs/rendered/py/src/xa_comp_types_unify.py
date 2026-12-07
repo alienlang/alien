@@ -377,17 +377,19 @@ def xa_gtyp_nom_tbl_claim_p(t0, key, subst):
         else None
     )
 
-# True when rigid type parameter `nm` is marked effect-carrying in `subst` (`" ?efftp"`, seeded by `xa-gtyp-init-dyn`
-# for the generic re-check `xa-gtyp-eff-tp-recheck` runs once a call instantiates it with a claiming type).
+# True when rigid type parameter `nm` (or the root of a derived opaque pair) is marked effect-carrying in `subst`
+# (`" ?efftp"`, seeded by `xa-gtyp-init-dyn` for the generic re-check `xa-gtyp-eff-tp-recheck` runs on claiming calls).
 def xa_gtyp_tp_marked_p(nm, subst):
     ms = (None if (subst is None) else subst.get(" ?efftp"))
-    return (xa_sb_has_p(nm, ms) if (not (ms is None)) else None)
+    root = xa_gtyp_tp_root_name(nm)
+    return ((xa_sb_has_p(root, ms) if (not al_equal(root, "")) else None) if (not (ms is None)) else None)
 
-# True when rigid type parameter `nm` is marked as owing a negative effect obligation (`" ?effntp"`): the re-check of
-# a generic a call instantiates with such a type, as `(launder pure-g)` of `(def (launder A) ((x A)) -> any x)`.
+# True when rigid type parameter `nm` (or the root of a derived opaque pair) is marked as owing a negative effect
+# obligation (`" ?effntp"`): the re-check of a generic a call instantiates with such a type, as `(launder pure-g)`.
 def xa_gtyp_tp_nmarked_p(nm, subst):
     ms = (None if (subst is None) else subst.get(" ?effntp"))
-    return (xa_sb_has_p(nm, ms) if (not (ms is None)) else None)
+    root = xa_gtyp_tp_root_name(nm)
+    return ((xa_sb_has_p(root, ms) if (not al_equal(root, "")) else None) if (not (ms is None)) else None)
 
 # Joins two field-use variances in the lattice `'none < ('cov, 'contra) < 'inv` (`'invt`, invariant for type parameters but effect-transparent, normalizes to `'inv` at the parameter).
 def xa_gtyp_var_join(v1, v2):
@@ -751,7 +753,7 @@ def xa_gtyp_res_tp_out_p(nm, stk, n):
         if (pairp(x) is None):
             return xa_gtyp_res_tp_out_p(nm, rem, (n + 1))
         elif al_equal(head(x), "tp"):
-            if ((not al_eq(pol, sym("neg"))) and al_equal(nth(1, x), nm)):
+            if ((not al_eq(pol, sym("neg"))) and al_equal(xa_gtyp_tp_root_name(nth(1, x)), nm)):
                 return True
             else:
                 return xa_gtyp_res_tp_out_p(nm, rem, (n + 1))
@@ -1136,9 +1138,9 @@ def xa_gtyp_push_all_to_one(xs, target, stk):
     else:
         return xa_gtyp_push_all_to_one(tail(xs), target, cons(cons(head(xs), target), stk))
 
-# Recognizes a rigid type parameter proven to be a vector in the current branch.
+# Tests whether a type term is a `vecp`-refined rigid type parameter `("tp" name "vec")`.
 def xa_gtyp_vec_tp_p(tp):
-    return (pairp(tp) and (al_equal(head(tp), "tp") and al_equal(xa_nth_safe(2, tp), "vec")))
+    return al_equal(xa_gtyp_tp_ref_kind(tp), "vec")
 
 # Tests if a type requires only the outer vector kind and makes no claim about its elements.
 def xa_gtyp_vec_any_p(tp, subst):
@@ -1153,7 +1155,7 @@ def xa_gtyp_vec_any_p(tp, subst):
         )
     )
 
-# Reports whether a type term contains any flow-refined rigid parameter `("tp" name "vec")` or a
+# Reports whether a type term contains any flow-refined rigid parameter `("tp" name kind)` or a
 # heterogeneous list type that records its element types.
 def xa_gtyp_has_vec_tp_p(stk):
     if (stk is None):
@@ -1163,7 +1165,7 @@ def xa_gtyp_has_vec_tp_p(stk):
         rem = tail(stk)
         if (not pairp(t0)):
             return xa_gtyp_has_vec_tp_p(rem)
-        elif al_truthy(xa_gtyp_vec_tp_p(t0)):
+        elif (not (xa_gtyp_tp_ref_kind(t0) is None)):
             return True
         elif (al_equal(head(t0), "g") or al_equal(head(t0), "m")):
             s1 = xa_rev_prepend(nth(2, t0), rem)
@@ -1193,13 +1195,13 @@ def xa_gtyp_has_vec_tp_p(stk):
         else:
             return xa_gtyp_has_vec_tp_p(rem)
 
-# Explicit-stack worker replacing every `("tp" name "vec")` with `("tp" name)` inside a compound type term and
-# dropping the recorded element types of heterogeneous lists, preserving `"fn"` effect annotations, `"?"` /
+# Explicit-stack worker replacing every flow-refined `("tp" name kind)` with `("tp" name)` inside a compound type
+# term and dropping the recorded element types of heterogeneous lists, preserving `"fn"` effect annotations, `"?"` /
 # `"values"` flags, and `"g"` / `"h"` vector literal slot lists.
 def xa_gtyp_strip_vec_tp_ev(t0, kstk):
     if (not pairp(t0)):
         return xa_gtyp_strip_vec_tp_cont(t0, kstk)
-    elif al_truthy(xa_gtyp_vec_tp_p(t0)):
+    elif (not (xa_gtyp_tp_ref_kind(t0) is None)):
         return xa_gtyp_strip_vec_tp_cont(["tp", nth(1, t0)], kstk)
     elif (al_equal(head(t0), "g") or al_equal(head(t0), "m")):
         as_ = nth(2, t0)
@@ -1310,7 +1312,7 @@ def xa_gtyp_strip_vec_tp_cont(val, kstk):
             else:
                 return xa_gtyp_strip_vec_tp_ev(head(rest), cons([8, nth(1, fr), ndone, tail(rest), nth(4, fr)], rem))
 
-# Strips flow-sensitive `"vec"` refinements from rigid `"tp"` parameters before storing into `subst` or containers,
+# Strips flow-sensitive predicate refinements from rigid `"tp"` parameters before storing into `subst` or containers,
 # together with the element types a heterogeneous list literal records: a type variable or container slot
 # may later hold other lists, which those element types would not cover. The obligations stay (slot 3).
 def xa_gtyp_strip_vec_tp(tp):
@@ -1321,7 +1323,7 @@ def xa_gtyp_strip_vec_tp(tp):
             return tp
         else:
             return xa_gtyp_strip_het_list(tp)
-    elif al_truthy(xa_gtyp_vec_tp_p(tp)):
+    elif (not (xa_gtyp_tp_ref_kind(tp) is None)):
         return ["tp", nth(1, tp)]
     elif al_truthy(xa_gtyp_has_vec_tp_p([tp])):
         return xa_gtyp_strip_vec_tp_ev(tp, None)
@@ -1918,6 +1920,8 @@ def xa_gtyp_init_dyn(st0, wlim, w):
         cl = xa_sb_get_val(" ?eclaims", st0)
         ncl = xa_sb_get_val(" ?enclaims", st0)
         tv = xa_sb_get_val(" ?tvar", st0)
+        pn = xa_sb_get_val(" ?pidnoms", st0)
+        fn = xa_sb_get_val(" ?fnnoms", st0)
         mk = xa_sb_get_val(" ?efftp", st0)
         nmk = xa_sb_get_val(" ?effntp", st0)
         ec = xa_sb_get_val(" ?effcov", st0)
@@ -1926,8 +1930,10 @@ def xa_gtyp_init_dyn(st0, wlim, w):
         s2 = (s1 if (cl is None) else xa_avl_put(" ?eclaims", cl, s1))
         s3 = (s2 if (tv is None) else xa_avl_put(" ?tvar", tv, s2))
         s4 = (s3 if (ec is None) else xa_avl_put(" ?effcov", ec, s3))
-        s5 = (s4 if (nmk is None) else xa_avl_put(" ?effntp", nmk, s4))
-        return cons((s5 if (mk is None) else xa_avl_put(" ?efftp", mk, s5)), gid)
+        s5 = (s4 if (pn is None) else xa_avl_put(" ?pidnoms", pn, s4))
+        s6 = (s5 if (fn is None) else xa_avl_put(" ?fnnoms", fn, s5))
+        s7 = (s6 if (nmk is None) else xa_avl_put(" ?effntp", nmk, s6))
+        return cons((s7 if (mk is None) else xa_avl_put(" ?efftp", mk, s7)), gid)
 
 # True when the substitution `subst` of a generic-checker run (`xa-gtyp-init-dyn`) belongs to a `--strict-types`
 # compile (`" ?strict_tc"` in the module table it holds under `" ?st0"`).
@@ -2124,83 +2130,102 @@ def xa_gtyp_eff_eq_p(e1, e2):
 # so every compound (`(? T)`, `(fn ...)` with its effects, `(tuple ...)`, `(vec ...)`, `(pair ...)`,
 # `(list ...)`, `(map ...)`, `(or ...)`, `(pid ...)`, `(future ...)`, structs and ADTs) is compared
 # recursively instead of unifying with a wider or nullable partner. Gradual `any`, `__err__` and unbound
-# `("uv" ...)` slots stay open so inference can still bind them.
+# `("uv" ...)` slots stay open so inference can still bind them; during `--strict-types` pid re-checking
+# (`" ?spid_rechk"`), an actual bare `pid` outside any nested `(pid M)` protocol also meets a rebound `(pid M)`.
 def xa_gtyp_inv_eq_loop(stk, subst):
     if (stk is None):
         return True
     else:
         pr = head(stk)
         rem = tail(stk)
-        a = xa_gtyp_deref(head(pr), subst)
-        b = xa_gtyp_deref(tail(pr), subst)
-        if ((a is None) or (b is None)):
-            return xa_gtyp_inv_eq_loop(rem, subst)
-        elif (al_equal(a, "__err__") or al_equal(b, "__err__")):
-            return xa_gtyp_inv_eq_loop(rem, subst)
-        elif ((pairp(a) and al_equal(head(a), "uv")) or (pairp(b) and al_equal(head(b), "uv"))):
-            return xa_gtyp_inv_eq_loop(rem, subst)
-        elif (stringp(a) and stringp(b)):
-            if al_equal(a, b):
-                return xa_gtyp_inv_eq_loop(rem, subst)
-            else:
-                return None
-        elif ((pairp(a) is None) or (pairp(b) is None)):
-            if al_equal(a, b):
-                return xa_gtyp_inv_eq_loop(rem, subst)
-            else:
-                return None
-        elif (al_truthy(xa_gtrec_term_p(a)) and al_truthy(xa_gtrec_term_p(b))):
-            r = xa_gtrec_inv_eq_push(a, b, subst, rem)
-            if al_eq(r, sym("fail")):
-                return None
-            else:
-                return xa_gtyp_inv_eq_loop(r, subst)
-        elif (al_equal(head(a), head(b)) is None):
-            return None
-        elif al_truthy(xa_gtyp_or_p(a)):
-            if (al_truthy(xa_gtyp_or_p(b)) and al_truthy(xa_gtyp_or_set_eq_p(nth(1, a), nth(1, b)))):
-                return xa_gtyp_inv_eq_loop(rem, subst)
-            else:
-                return None
-        elif al_equal(head(a), "?"):
-            return xa_gtyp_inv_eq_loop(cons(cons(nth(1, a), nth(1, b)), rem), subst)
-        elif al_equal(head(a), "u"):
-            return xa_gtyp_inv_eq_loop(cons(cons(nth(1, a), nth(1, b)), cons(cons(nth(2, a), nth(2, b)), rem)), subst)
-        elif al_equal(head(a), "tp"):
-            if al_equal(nth(1, a), nth(1, b)):
-                return xa_gtyp_inv_eq_loop(rem, subst)
-            else:
-                return None
-        elif al_equal(head(a), "eff"):
-            if al_truthy(xa_gtyp_eff_eq_p(a, b)):
-                return xa_gtyp_inv_eq_loop(rem, subst)
-            else:
-                return None
-        elif al_equal(head(a), "fn"):
-            if (al_equal(xa_list_len(nth(1, a)), xa_list_len(nth(1, b))) and
-                al_truthy(xa_gtyp_eff_eq_p(xa_gtyp_fn_eff(a), xa_gtyp_fn_eff(b)))):
-                return xa_gtyp_inv_eq_loop(xa_gtyp_push_pairs(nth(1, a), nth(1, b), cons(cons(nth(2, a), nth(2, b)), rem)), subst)
-            else:
-                return None
-        elif al_equal(head(a), "values"):
-            if al_equal(xa_list_len(nth(1, a)), xa_list_len(nth(1, b))):
-                return xa_gtyp_inv_eq_loop(xa_gtyp_push_pairs(nth(1, a), nth(1, b), rem), subst)
-            else:
-                return None
-        elif al_equal(head(a), "vn"):
-            if (al_equal(nth(1, a), nth(1, b)) and al_equal(nth(3, a), nth(3, b))):
-                return xa_gtyp_inv_eq_loop(cons(cons(nth(2, a), nth(2, b)), rem), subst)
-            else:
-                return None
-        elif (al_equal(head(a), "g") or al_equal(head(a), "m")):
-            if (al_equal(nth(1, a), nth(1, b)) and al_equal(xa_list_len(nth(2, a)), xa_list_len(nth(2, b)))):
-                return xa_gtyp_inv_eq_loop(xa_gtyp_push_pairs(nth(2, a), nth(2, b), rem), subst)
-            else:
-                return None
-        elif al_equal(a, b):
-            return xa_gtyp_inv_eq_loop(rem, subst)
+        if al_eq(head(pr), sym("xa-spid-restore")):
+            return xa_gtyp_inv_eq_loop(rem, xa_avl_put(" ?spid_rechk", tail(pr), subst))
         else:
-            return None
+            a = xa_gtyp_deref(head(pr), subst)
+            b = xa_gtyp_deref(tail(pr), subst)
+            if ((a is None) or (b is None)):
+                return xa_gtyp_inv_eq_loop(rem, subst)
+            elif (al_equal(a, "__err__") or al_equal(b, "__err__")):
+                return xa_gtyp_inv_eq_loop(rem, subst)
+            elif ((pairp(a) and al_equal(head(a), "uv")) or (pairp(b) and al_equal(head(b), "uv"))):
+                return xa_gtyp_inv_eq_loop(rem, subst)
+            elif ((not (subst.get(" ?spid_rechk") is None)) and
+                al_equal(a, "pid") and
+                pairp(b) and
+                al_equal(head(b), "g") and
+                al_equal(nth(1, b), "pid")):
+                return xa_gtyp_inv_eq_loop(rem, subst)
+            elif (stringp(a) and stringp(b)):
+                if al_equal(a, b):
+                    return xa_gtyp_inv_eq_loop(rem, subst)
+                else:
+                    return None
+            elif ((pairp(a) is None) or (pairp(b) is None)):
+                if al_equal(a, b):
+                    return xa_gtyp_inv_eq_loop(rem, subst)
+                else:
+                    return None
+            elif (al_truthy(xa_gtrec_term_p(a)) and al_truthy(xa_gtrec_term_p(b))):
+                r = xa_gtrec_inv_eq_push(a, b, subst, rem)
+                if al_eq(r, sym("fail")):
+                    return None
+                else:
+                    return xa_gtyp_inv_eq_loop(r, subst)
+            elif (al_equal(head(a), head(b)) is None):
+                return None
+            elif al_truthy(xa_gtyp_or_p(a)):
+                if (al_truthy(xa_gtyp_or_p(b)) and al_truthy(xa_gtyp_or_set_eq_p(nth(1, a), nth(1, b)))):
+                    return xa_gtyp_inv_eq_loop(rem, subst)
+                else:
+                    return None
+            elif al_equal(head(a), "?"):
+                return xa_gtyp_inv_eq_loop(cons(cons(nth(1, a), nth(1, b)), rem), subst)
+            elif al_equal(head(a), "u"):
+                return xa_gtyp_inv_eq_loop(cons(cons(nth(1, a), nth(1, b)), cons(cons(nth(2, a), nth(2, b)), rem)), subst)
+            elif al_equal(head(a), "tp"):
+                if al_equal(nth(1, a), nth(1, b)):
+                    return xa_gtyp_inv_eq_loop(rem, subst)
+                else:
+                    return None
+            elif al_equal(head(a), "eff"):
+                if al_truthy(xa_gtyp_eff_eq_p(a, b)):
+                    return xa_gtyp_inv_eq_loop(rem, subst)
+                else:
+                    return None
+            elif al_equal(head(a), "fn"):
+                if (al_equal(xa_list_len(nth(1, a)), xa_list_len(nth(1, b))) and
+                    al_truthy(xa_gtyp_eff_eq_p(xa_gtyp_fn_eff(a), xa_gtyp_fn_eff(b)))):
+                    return xa_gtyp_inv_eq_loop(xa_gtyp_push_pairs(nth(1, a), nth(1, b), cons(cons(nth(2, a), nth(2, b)), rem)), subst)
+                else:
+                    return None
+            elif al_equal(head(a), "values"):
+                if al_equal(xa_list_len(nth(1, a)), xa_list_len(nth(1, b))):
+                    return xa_gtyp_inv_eq_loop(xa_gtyp_push_pairs(nth(1, a), nth(1, b), rem), subst)
+                else:
+                    return None
+            elif al_equal(head(a), "vn"):
+                if (al_equal(nth(1, a), nth(1, b)) and al_equal(nth(3, a), nth(3, b))):
+                    return xa_gtyp_inv_eq_loop(cons(cons(nth(2, a), nth(2, b)), rem), subst)
+                else:
+                    return None
+            elif (al_equal(head(a), "g") or al_equal(head(a), "m")):
+                if (al_equal(nth(1, a), nth(1, b)) and al_equal(xa_list_len(nth(2, a)), xa_list_len(nth(2, b)))):
+                    if (al_equal(nth(1, a), "pid") and (not (subst.get(" ?spid_rechk") is None))):
+                        return xa_gtyp_inv_eq_loop(xa_gtyp_push_pairs(nth(2, a), nth(2, b), cons(cons(sym("xa-spid-restore"), True), rem)), xa_avl_put(" ?spid_rechk", None, subst))
+                    else:
+                        return xa_gtyp_inv_eq_loop(xa_gtyp_push_pairs(nth(2, a), nth(2, b), rem), subst)
+                else:
+                    return None
+            elif (al_equal(head(a), "h") and
+                al_equal(nth(1, a), nth(1, b)) and
+                pairp(xa_nth_safe(2, a)) and
+                pairp(xa_nth_safe(2, b)) and
+                al_equal(xa_list_len(nth(2, a)), xa_list_len(nth(2, b)))):
+                return xa_gtyp_inv_eq_loop(xa_gtyp_push_pairs(nth(2, a), nth(2, b), rem), subst)
+            elif al_equal(a, b):
+                return xa_gtyp_inv_eq_loop(rem, subst)
+            else:
+                return None
 
 # True when `tps` declares at least one effect parameter (a `"!e"` entry).
 def xa_gtyp_has_effparam_p(tps):
@@ -2461,7 +2486,11 @@ def xa_gtyp_inv_arg_mode_ok_p(mode, a, b, subst):
 def xa_gtyp_inv_args_ok_p(name, mode, as_, bs, subst, idx):
     if ((as_ is None) or (bs is None)):
         return True
-    elif al_truthy(xa_gtyp_inv_arg_mode_ok_p(xa_gtyp_inv_mode_at(name, mode, idx, subst), head(as_), head(bs), subst)):
+    elif al_truthy(xa_gtyp_inv_arg_mode_ok_p(xa_gtyp_inv_mode_at(name, mode, idx, subst), head(as_), head(bs), (
+        xa_avl_put(" ?spid_rechk", None, subst)
+        if (al_equal(name, "pid") and (not (subst.get(" ?spid_rechk") is None)))
+        else subst
+    ))):
         return xa_gtyp_inv_args_ok_p(name, mode, tail(as_), tail(bs), subst, (idx + 1))
     else:
         return None
@@ -2590,15 +2619,40 @@ def xa_gtyp_unify_one(t1, t2, dyn):
         res = xa_gtyp_unify_loop([cons(t1, t2)], head(dyn))
         return cons(head(res), cons(tail(res), tail(dyn)))
 
-# Directionally checks that actual type `ta` satisfies expected type `tk`: allows a `vecp`-refined rigid
-# parameter `("tp" a "vec")` to upcast to `"vec"`, `(vec any)`, or `(? vec)` without unifying in reverse.
+# Directionally checks that actual type `ta` satisfies expected type `tk`: scalar/safe-struct refined rigid parameters
+# upcast to `rk`, polymorphic container refinements (`pair`/`vec`/`map`/`pvec`/`future`) unify through an opaque
+# rigid-element structural view (preventing `any` erasure and concrete element forging), and `"fn"` matches only bare
+# `"fn"`, never unifying in reverse or letting a concrete value forge `a`.
 def xa_gtyp_compat_one(ta, tk, dyn):
     subst = head(dyn)
     da = xa_gtyp_deref(ta, subst)
     dk = xa_gtyp_deref(tk, subst)
     dk0 = (xa_gtyp_deref(nth(1, dk), subst) if (pairp(dk) and al_equal(head(dk), "?")) else dk)
-    if (al_truthy(xa_gtyp_vec_tp_p(da)) and al_truthy(xa_gtyp_vec_any_p(dk0, subst))):
-        return cons(True, dyn)
+    rk = xa_gtyp_tp_ref_kind(da)
+    if ((not (rk is None)) and
+        (not (dk0 is None)) and
+        (not (pairp(dk) and al_equal(head(dk), "uv"))) and
+        (not (pairp(dk0) and al_equal(head(dk0), "tp"))) and
+        (xa_gtyp_eff_cast_bad_p(dk, subst) is None) and
+        (xa_gtyp_type_has_typed_pid_p(dk, subst) is None)):
+        ur = xa_gtyp_unify_one(ta, tk, dyn)
+        if al_truthy(head(ur)):
+            return ur
+        elif al_truthy(xa_gtyp_tp_scalar_ref_p(rk)):
+            return xa_gtyp_unify_one(rk, dk, dyn)
+        elif al_equal(rk, "fn"):
+            if al_equal(dk0, "fn"):
+                return cons(True, dyn)
+            else:
+                return cons(None, dyn)
+        elif al_truthy(xa_gtyp_tp_poly_ref_p(rk)):
+            vw = xa_gtyp_tp_poly_view(da, dk0, xa_gtyp_subst_strict_p(subst))
+            if (vw is None):
+                return cons(None, dyn)
+            else:
+                return xa_gtyp_unify_one(vw, dk, dyn)
+        else:
+            return cons(None, dyn)
     else:
         return xa_gtyp_unify_one(ta, tk, dyn)
 

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 127 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 129 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4157,8 +4157,65 @@ func xaBeX64EmitCallExtRaw(dsts any, args any, locMap any, vmap any, fr any, val
 	return xaBeX64EmitCallExtRawTd(dsts, args, locMap, vmap, fr, valtbl, dataMap, nil, st)
 }
 
+// Emit pre-call host gs: swap for SysV call.ext (saving Alien TC at [rsp+fp-off+16] and skipping when host gs is 0
+// under standalone --out-obj via [rsp+fp-off+24]); uses wrgsbase when available or clobber-safe arch_prctl otherwise.
+// local
+func xaBeX64EmitExtGsPre(fpOff any, zeroSkipP any, lpre any, lcall any, st any) any {
+	__th_1 := st
+	__th_2 := xaBeX64Emit([]any{70, 11, 0}, __th_1)
+	__th_3 := xaBeX64Emit([]any{3, 4, alWrap((fpOff + 16)), 11}, __th_2)
+	__th_4 := xaBeX64Emit([]any{70, 10, 70032}, __th_3)
+	__th_5 := xaBeX64EmitIf(zeroSkipP, []any{3, 4, alWrap((fpOff + 24)), 10}, __th_4)
+	__th_6 := xaBeX64EmitIf(zeroSkipP, []any{28, 10, 10}, __th_5)
+	__th_7 := xaBeX64EmitIf(zeroSkipP, []any{5, "e", lcall}, __th_6)
+	__th_8 := xaBeX64Emit([]any{16, 11, "rt_has_fsgsbase"}, __th_7)
+	__th_9 := xaBeX64Emit([]any{10, 11, 0}, __th_8)
+	__th_10 := xaBeX64Emit([]any{5, "e", lpre}, __th_9)
+	__th_11 := xaBeX64Emit([]any{178, 10}, __th_10)
+	__th_12 := xaBeX64Emit([]any{7, lcall}, __th_11)
+	__th_13 := xaBeX64Emit([]any{0, lpre}, __th_12)
+	__th_14 := xaBeX64Emit([]any{18, 7}, __th_13)
+	__th_15 := xaBeX64Emit([]any{18, 6}, __th_14)
+	__th_16 := xaBeX64Emit([]any{18, 1}, __th_15)
+	__th_17 := xaBeX64Emit([]any{18, 2}, __th_16)
+	__th_18 := xaBeX64Emit([]any{4, 0, 158}, __th_17)
+	__th_19 := xaBeX64Emit([]any{4, 7, 4097}, __th_18)
+	__th_20 := xaBeX64Emit([]any{1, 6, 10}, __th_19)
+	__th_21 := xaBeX64Emit([]any{53}, __th_20)
+	__th_22 := xaBeX64Emit([]any{19, 2}, __th_21)
+	__th_23 := xaBeX64Emit([]any{19, 1}, __th_22)
+	__th_24 := xaBeX64Emit([]any{19, 6}, __th_23)
+	__th_25 := xaBeX64Emit([]any{19, 7}, __th_24)
+	return xaBeX64Emit([]any{0, lcall}, __th_25)
+}
+
+// Emit post-call Alien gs: restore from [rsp+fp-off+16] (skipping when [rsp+fp-off+24] is 0 under standalone --out-obj),
+// preserving return rax and xmm0 across wrgsbase or arch_prctl.
+// local
+func xaBeX64EmitExtGsPost(fpOff any, zeroSkipP any, lpost any, ldone any, st any) any {
+	__th_1 := st
+	__th_2 := xaBeX64EmitIf(zeroSkipP, []any{2, 10, 4, alWrap((fpOff + 24))}, __th_1)
+	__th_3 := xaBeX64EmitIf(zeroSkipP, []any{28, 10, 10}, __th_2)
+	__th_4 := xaBeX64EmitIf(zeroSkipP, []any{5, "e", ldone}, __th_3)
+	__th_5 := xaBeX64Emit([]any{2, 10, 4, alWrap((fpOff + 16))}, __th_4)
+	__th_6 := xaBeX64Emit([]any{16, 11, "rt_has_fsgsbase"}, __th_5)
+	__th_7 := xaBeX64Emit([]any{10, 11, 0}, __th_6)
+	__th_8 := xaBeX64Emit([]any{5, "e", lpost}, __th_7)
+	__th_9 := xaBeX64Emit([]any{178, 10}, __th_8)
+	__th_10 := xaBeX64Emit([]any{7, ldone}, __th_9)
+	__th_11 := xaBeX64Emit([]any{0, lpost}, __th_10)
+	__th_12 := xaBeX64Emit([]any{3, 4, alWrap((fpOff + 24)), 0}, __th_11)
+	__th_13 := xaBeX64Emit([]any{4, 0, 158}, __th_12)
+	__th_14 := xaBeX64Emit([]any{4, 7, 4097}, __th_13)
+	__th_15 := xaBeX64Emit([]any{1, 6, 10}, __th_14)
+	__th_16 := xaBeX64Emit([]any{53}, __th_15)
+	__th_17 := xaBeX64Emit([]any{2, 0, 4, alWrap((fpOff + 24))}, __th_16)
+	return xaBeX64Emit([]any{0, ldone}, __th_17)
+}
+
 // Lower call.ext for target descriptor td: combined 16B frame (shadow + stack args + FP-segment node),
-// bypassing gs: save/restore under tc-r15 (Win64 and Android x86-64).
+// bypassing gs: save/restore under tc-r15 (Win64 and Android x86-64). Standalone --out-obj SysV skips both swaps
+// while the startup host gs: (TC[70032]) is 0 and swaps whenever it is non-zero, matching xa-be-x64-emit-call-ext.
 func xaBeX64EmitCallExtTd(dsts any, args any, locMap any, vmap any, fr any, valtbl any, dataMap any, td any, st any) any {
 	cName := xaAirVCalleeName(args)
 	nfixed := xaAirVOpArg1(nth(1, args))
@@ -4172,7 +4229,9 @@ func xaBeX64EmitCallExtTd(dsts any, args any, locMap any, vmap any, fr any, valt
 	spillBytes := nth(2, meta)
 	cmod := nth(2, st)
 	libP := alAnd((!(cmod == nil)), func() any { return xaCmodLibModeP(cmod) })
-	swapGsP := alAnd(libP, func() any { return (!alTruthy(tcR15P)) })
+	outObjP := alAnd((!(cmod == nil)), func() any { return xaCmodOutObjP(cmod) })
+	swapGsP := alAnd(alOr(libP, func() any { return outObjP }), func() any { return (!alTruthy(tcR15P)) })
+	zeroSkipP := alAnd(swapGsP, func() any { return (!alTruthy(libP)) })
 	if (xaListLen(cargs) > 16) {
 		panic(alCat("x64 call.ext exceeds 16-parameter FFI v2 limit: ", cName))
 	} else if ((!alTruthy(win64P)) && (!alTruthy(tcR15P)) && (spillBytes == 0)) {
@@ -4204,52 +4263,18 @@ func xaBeX64EmitCallExtTd(dsts any, args any, locMap any, vmap any, fr any, valt
 				__th_6 := xaBeX64Emit([]any{71, 70056, 11}, __th_5)
 				__th_7 := xaBeX64Emit([]any{71, 70016, 12}, __th_6)
 				__th_8 := xaBeX64Emit([]any{71, 70024, 13}, __th_7)
-				__th_9 := xaBeX64Emit([]any{70, 11, 0}, __th_8)
-				__th_10 := xaBeX64Emit([]any{3, 4, alWrap((fpOff + 16)), 11}, __th_9)
-				__th_11 := xaBeX64Emit([]any{70, 10, 70032}, __th_10)
-				__th_12 := xaBeX64Emit([]any{16, 11, "rt_has_fsgsbase"}, __th_11)
-				__th_13 := xaBeX64Emit([]any{10, 11, 0}, __th_12)
-				__th_14 := xaBeX64Emit([]any{5, "e", lpre}, __th_13)
-				__th_15 := xaBeX64Emit([]any{178, 10}, __th_14)
-				__th_16 := xaBeX64Emit([]any{7, lcall}, __th_15)
-				__th_17 := xaBeX64Emit([]any{0, lpre}, __th_16)
-				__th_18 := xaBeX64Emit([]any{18, 7}, __th_17)
-				__th_19 := xaBeX64Emit([]any{18, 6}, __th_18)
-				__th_20 := xaBeX64Emit([]any{18, 1}, __th_19)
-				__th_21 := xaBeX64Emit([]any{18, 2}, __th_20)
-				__th_22 := xaBeX64Emit([]any{4, 0, 158}, __th_21)
-				__th_23 := xaBeX64Emit([]any{4, 7, 4097}, __th_22)
-				__th_24 := xaBeX64Emit([]any{1, 6, 10}, __th_23)
-				__th_25 := xaBeX64Emit([]any{53}, __th_24)
-				__th_26 := xaBeX64Emit([]any{19, 2}, __th_25)
-				__th_27 := xaBeX64Emit([]any{19, 1}, __th_26)
-				__th_28 := xaBeX64Emit([]any{19, 6}, __th_27)
-				__th_29 := xaBeX64Emit([]any{19, 7}, __th_28)
-				return xaBeX64Emit([]any{0, lcall}, __th_29)
+				return xaBeX64EmitExtGsPre(fpOff, zeroSkipP, lpre, lcall, __th_8)
 			}()
 			st5 := func() any { if (nfixed > 0) { return xaBeX64Emit([]any{4, 0, nf}, st4) }; return st4 }()
 			st6 := func() any {
 				__th_1 := st5
 				__th_2 := xaBeX64Emit([]any{9, cName}, __th_1)
-				__th_3 := xaBeX64Emit([]any{2, 10, 4, alWrap((fpOff + 16))}, __th_2)
-				__th_4 := xaBeX64Emit([]any{16, 11, "rt_has_fsgsbase"}, __th_3)
-				__th_5 := xaBeX64Emit([]any{10, 11, 0}, __th_4)
-				__th_6 := xaBeX64Emit([]any{5, "e", lpost}, __th_5)
-				__th_7 := xaBeX64Emit([]any{178, 10}, __th_6)
-				__th_8 := xaBeX64Emit([]any{7, ldone}, __th_7)
-				__th_9 := xaBeX64Emit([]any{0, lpost}, __th_8)
-				__th_10 := xaBeX64Emit([]any{3, 4, alWrap((fpOff + 24)), 0}, __th_9)
-				__th_11 := xaBeX64Emit([]any{4, 0, 158}, __th_10)
-				__th_12 := xaBeX64Emit([]any{4, 7, 4097}, __th_11)
-				__th_13 := xaBeX64Emit([]any{1, 6, 10}, __th_12)
-				__th_14 := xaBeX64Emit([]any{53}, __th_13)
-				__th_15 := xaBeX64Emit([]any{2, 0, 4, alWrap((fpOff + 24))}, __th_14)
-				__th_16 := xaBeX64Emit([]any{0, ldone}, __th_15)
-				__th_17 := xaBeX64Emit([]any{70, 12, 70016}, __th_16)
-				__th_18 := xaBeX64Emit([]any{70, 13, 70024}, __th_17)
-				__th_19 := xaBeX64Emit([]any{2, 11, 4, fpOff}, __th_18)
-				__th_20 := xaBeX64Emit([]any{71, 70056, 11}, __th_19)
-				return xaBeX64Emit([]any{11, 4, tot}, __th_20)
+				__th_3 := xaBeX64EmitExtGsPost(fpOff, zeroSkipP, lpost, ldone, __th_2)
+				__th_4 := xaBeX64Emit([]any{70, 12, 70016}, __th_3)
+				__th_5 := xaBeX64Emit([]any{70, 13, 70024}, __th_4)
+				__th_6 := xaBeX64Emit([]any{2, 11, 4, fpOff}, __th_5)
+				__th_7 := xaBeX64Emit([]any{71, 70056, 11}, __th_6)
+				return xaBeX64Emit([]any{11, 4, tot}, __th_7)
 			}()
 			return xaBeX64EmitRecvCRet(dsts, locMap, vmap, fr, st6)
 		} else {
@@ -4278,8 +4303,10 @@ func xaBeX64EmitCallExtTd(dsts any, args any, locMap any, vmap any, fr any, valt
 	}
 }
 
-// Lower call.ext: flush hp/hl, chain FP-segment node on stack into TC[70056], swap host gs: in --lib mode,
-// call external C symbol with SysV 16B alignment, then restore gs:, hp/hl, and TC[70056].
+// Lower call.ext: flush hp/hl, chain FP-segment node on stack into TC[70056], swap host gs: in --out-obj/--lib mode,
+// call external C symbol with SysV 16B alignment, then restore gs:, hp/hl, and TC[70056]. A standalone --out-obj
+// skips both swaps while the host gs saved at startup (TC[70032]) is 0, the glibc default: C code that never set gs
+// does not read it, and the two wrgsbase (or arch_prctl syscalls) would otherwise cost every call 35 to 500 ns.
 func xaBeX64EmitCallExt(dsts any, args any, locMap any, vmap any, fr any, valtbl any, dataMap any, st any) any {
 	cName := xaAirVCalleeName(args)
 	nfixed := xaAirVOpArg1(nth(1, args))
@@ -4289,11 +4316,18 @@ func xaBeX64EmitCallExt(dsts any, args any, locMap any, vmap any, fr any, valtbl
 	nf := alTail(cnts)
 	cmod := nth(2, st)
 	libP := alAnd((!(cmod == nil)), func() any { return xaCmodLibModeP(cmod) })
+	swapGsP := alOr(
+		libP,
+		func() any {
+			return alAnd((!(cmod == nil)), func() any { return xaCmodOutObjP(cmod) })
+		},
+	)
+	zeroSkipP := alAnd(swapGsP, func() any { return (!alTruthy(libP)) })
 	if ((ng > 6) || (nf > 8)) {
 		panic(alCat("x64 call.ext exceeds v1 register-only C-ABI limit (max 6 GPR, 8 FPR): ", cName))
 	} else {
 		st1 := xaBeX64EmitFixedArgsSetup(cargs, nil, valtbl, locMap, vmap, fr, dataMap, st)
-		if alTruthy(libP) {
+		if alTruthy(swapGsP) {
 			lpreR := xaBeX64NewLbl(".Lext_prctl_pre_", st1)
 			lpre := alHead(lpreR)
 			lcallR := xaBeX64NewLbl(".Lext_call_", alTail(lpreR))
@@ -4311,52 +4345,18 @@ func xaBeX64EmitCallExt(dsts any, args any, locMap any, vmap any, fr any, valtbl
 				__th_6 := xaBeX64Emit([]any{71, 70056, 4}, __th_5)
 				__th_7 := xaBeX64Emit([]any{71, 70016, 12}, __th_6)
 				__th_8 := xaBeX64Emit([]any{71, 70024, 13}, __th_7)
-				__th_9 := xaBeX64Emit([]any{70, 11, 0}, __th_8)
-				__th_10 := xaBeX64Emit([]any{3, 4, 16, 11}, __th_9)
-				__th_11 := xaBeX64Emit([]any{70, 10, 70032}, __th_10)
-				__th_12 := xaBeX64Emit([]any{16, 11, "rt_has_fsgsbase"}, __th_11)
-				__th_13 := xaBeX64Emit([]any{10, 11, 0}, __th_12)
-				__th_14 := xaBeX64Emit([]any{5, "e", lpre}, __th_13)
-				__th_15 := xaBeX64Emit([]any{178, 10}, __th_14)
-				__th_16 := xaBeX64Emit([]any{7, lcall}, __th_15)
-				__th_17 := xaBeX64Emit([]any{0, lpre}, __th_16)
-				__th_18 := xaBeX64Emit([]any{18, 7}, __th_17)
-				__th_19 := xaBeX64Emit([]any{18, 6}, __th_18)
-				__th_20 := xaBeX64Emit([]any{18, 1}, __th_19)
-				__th_21 := xaBeX64Emit([]any{18, 2}, __th_20)
-				__th_22 := xaBeX64Emit([]any{4, 0, 158}, __th_21)
-				__th_23 := xaBeX64Emit([]any{4, 7, 4097}, __th_22)
-				__th_24 := xaBeX64Emit([]any{1, 6, 10}, __th_23)
-				__th_25 := xaBeX64Emit([]any{53}, __th_24)
-				__th_26 := xaBeX64Emit([]any{19, 2}, __th_25)
-				__th_27 := xaBeX64Emit([]any{19, 1}, __th_26)
-				__th_28 := xaBeX64Emit([]any{19, 6}, __th_27)
-				__th_29 := xaBeX64Emit([]any{19, 7}, __th_28)
-				return xaBeX64Emit([]any{0, lcall}, __th_29)
+				return xaBeX64EmitExtGsPre(0, zeroSkipP, lpre, lcall, __th_8)
 			}()
 			st3 := func() any { if (nfixed > 0) { return xaBeX64Emit([]any{4, 0, nf}, st2) }; return st2 }()
 			st4 := func() any {
 				__th_1 := st3
 				__th_2 := xaBeX64Emit([]any{9, cName}, __th_1)
-				__th_3 := xaBeX64Emit([]any{2, 10, 4, 16}, __th_2)
-				__th_4 := xaBeX64Emit([]any{16, 11, "rt_has_fsgsbase"}, __th_3)
-				__th_5 := xaBeX64Emit([]any{10, 11, 0}, __th_4)
-				__th_6 := xaBeX64Emit([]any{5, "e", lpost}, __th_5)
-				__th_7 := xaBeX64Emit([]any{178, 10}, __th_6)
-				__th_8 := xaBeX64Emit([]any{7, ldone}, __th_7)
-				__th_9 := xaBeX64Emit([]any{0, lpost}, __th_8)
-				__th_10 := xaBeX64Emit([]any{3, 4, 24, 0}, __th_9)
-				__th_11 := xaBeX64Emit([]any{4, 0, 158}, __th_10)
-				__th_12 := xaBeX64Emit([]any{4, 7, 4097}, __th_11)
-				__th_13 := xaBeX64Emit([]any{1, 6, 10}, __th_12)
-				__th_14 := xaBeX64Emit([]any{53}, __th_13)
-				__th_15 := xaBeX64Emit([]any{2, 0, 4, 24}, __th_14)
-				__th_16 := xaBeX64Emit([]any{0, ldone}, __th_15)
-				__th_17 := xaBeX64Emit([]any{70, 12, 70016}, __th_16)
-				__th_18 := xaBeX64Emit([]any{70, 13, 70024}, __th_17)
-				__th_19 := xaBeX64Emit([]any{2, 11, 4, 0}, __th_18)
-				__th_20 := xaBeX64Emit([]any{71, 70056, 11}, __th_19)
-				return xaBeX64Emit([]any{11, 4, 32}, __th_20)
+				__th_3 := xaBeX64EmitExtGsPost(0, zeroSkipP, lpost, ldone, __th_2)
+				__th_4 := xaBeX64Emit([]any{70, 12, 70016}, __th_3)
+				__th_5 := xaBeX64Emit([]any{70, 13, 70024}, __th_4)
+				__th_6 := xaBeX64Emit([]any{2, 11, 4, 0}, __th_5)
+				__th_7 := xaBeX64Emit([]any{71, 70056, 11}, __th_6)
+				return xaBeX64Emit([]any{11, 4, 32}, __th_7)
 			}()
 			return xaBeX64EmitRecvCRet(dsts, locMap, vmap, fr, st4)
 		} else {

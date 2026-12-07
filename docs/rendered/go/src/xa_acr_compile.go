@@ -3520,7 +3520,7 @@ func xaAcrCompileX64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 				if alTruthy(libP) {
 					return xaAcrLibShutdownGateX64(xaBeX64EmitLibLifecycleWrappersTd(pfx, td1), nil)
 				} else if alTruthy(saP) {
-					return xaObjX64SaAnchorMain(mainIr0)
+					return xaObjX64SaAnchorMain(mainIr0, true)
 				} else {
 					return mainIr0
 				}

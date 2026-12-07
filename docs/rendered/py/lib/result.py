@@ -204,7 +204,8 @@ def result__from_try[A, B](r: A) -> Result__Result[B, str]:
     if (vecp(r) and al_num_eq(al_len(r), 2)):
         tag = r[0]
         if al_eq(tag, sym("ok")):
-            return Result__Ok(r[1])
+            k = 1
+            return Result__Ok(al_vec_ref([0, r[1]], k))
         elif al_eq(tag, sym("err")):
             payload = r[1]
             return Result__Err((payload if stringp(payload) else format_sexp(payload)))

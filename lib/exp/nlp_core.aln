@@ -44,7 +44,7 @@
   (def- lane-cap () -> i64 33554432)
 
   ;; Reifies a value whose representation was already checked.
-  (def- (narrow a b) ((x a)) -> b (at (vec 0 x) 1))
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
 
   ;; Positive infinity without a literal.
   (def inf-f64 () -> f64 (f64/ 1.0 0.0))
@@ -150,12 +150,13 @@
   ;; A parsed struct tag is not proof of field types, so every field is re-checked.
   (def- (limits-ok? a) ((x a)) -> bool
     (and (vecp x) (fx= (len x) 4) (eq (at x 0) '__struct_exp.nlp_core/nlplimits)
-      (fixnump (at x 1)) (fixnump (at x 2)) (fixnump (at x 3))
-      (fx> (at x 1) 0) (fx<= (at x 1) (lane-cap)) (fx>= (at x 2) 0) (fx<= (at x 2) (lane-cap))
-      (fx> (at x 3) 0) (fx<= (at x 3) (lane-cap))))
+      (let ((v1 (at x 1)) (v2 (at x 2)) (v3 (at x 3)))
+        (and (fixnump v1) (fixnump v2) (fixnump v3)
+          (fx> v1 0) (fx<= v1 (lane-cap)) (fx>= v2 0) (fx<= v2 (lane-cap))
+          (fx> v3 0) (fx<= v3 (lane-cap))))))
 
   ;; Largest workspace in lanes from a checked policy, or 0 for a malformed record.
-  (def (limits-cells a) ((x a)) -> i64 (if (and (vecp x) (limits-ok? x)) (at x 3) 0))
+  (def (limits-cells a) ((x a)) -> i64 (if (and (vecp x) (limits-ok? x)) (narrow (at x 3)) 0))
 
   ;; A positive finite tolerance below one and a positive fixnum iteration budget.
   (def nlp-options ((tol f64) (max-iter int)) -> (r/Result NlpOptions str)
@@ -165,14 +166,16 @@
 
   ;; Validates every options field of a possibly forged record.
   (def- (options-ok? a) ((x a)) -> bool
-    (and (vecp x) (fx= (len x) 3) (eq (at x 0) '__struct_exp.nlp_core/nlpoptions) (f64p (at x 1)) (fixnump (at x 2))
-      (finite? (f64 (at x 1))) (f64> (f64 (at x 1)) 0.0) (f64< (f64 (at x 1)) 1.0) (fx> (at x 2) 0) (fx<= (at x 2) 1000000)))
+    (and (vecp x) (fx= (len x) 3) (eq (at x 0) '__struct_exp.nlp_core/nlpoptions)
+      (let ((t1 (at x 1)) (m1 (at x 2)))
+        (and (f64p t1) (fixnump m1) (finite? (f64 t1)) (f64> (f64 t1) 0.0) (f64< (f64 t1) 1.0)
+          (fx> m1 0) (fx<= m1 1000000)))))
 
   ;; Tolerance of checked options, or 0.0 when malformed.
-  (def (options-tol a) ((x a)) -> f64 (if (and (vecp x) (options-ok? x)) (f64 (at x 1)) 0.0))
+  (def (options-tol a) ((x a)) -> f64 (if (and (vecp x) (options-ok? x)) (narrow (at x 1)) 0.0))
 
   ;; Iteration budget of checked options, or 0 when malformed.
-  (def (options-iters a) ((x a)) -> i64 (if (and (vecp x) (options-ok? x)) (at x 2) 0))
+  (def (options-iters a) ((x a)) -> i64 (if (and (vecp x) (options-ok? x)) (narrow (at x 2)) 0))
 
   ;; Placeholder derivative for problems built with finite differences; never called.
   (def- no-vec ((x f64-vec)) -> f64-vec (f64-vec-make 0 0.0))
@@ -210,19 +213,19 @@
   ;; Field-by-field check of a problem record, including forged tags and wide integers.
   (def- (problem-ok? a) ((x a)) -> bool
     (and (vecp x) (fx= (len x) 14) (eq (at x 0) '__struct_exp.nlp_core/nlpproblem)
-      (fixnump (at x 1)) (fixnump (at x 2)) (fixnump (at x 3)) (fixnump (at x 13))
-      (functionp (at x 4)) (functionp (at x 5)) (functionp (at x 6)) (functionp (at x 7)) (functionp (at x 8))
-      (functionp (at x 9)) (functionp (at x 10)) (f64-vecp (at x 11)) (f64-vecp (at x 12))
-      (fx>= (at x 13) 0) (fx<= (at x 13) 3)
-      (shape-ok? (at x 1) (at x 2) (at x 3) (at x 11) (at x 12))))
+      (let ((n (at x 1)) (meq (at x 2)) (mineq (at x 3)) (lo (at x 11)) (hi (at x 12)) (flags (at x 13)))
+        (and (fixnump n) (fixnump meq) (fixnump mineq) (fixnump flags)
+          (functionp (at x 4)) (functionp (at x 5)) (functionp (at x 6)) (functionp (at x 7)) (functionp (at x 8))
+          (functionp (at x 9)) (functionp (at x 10)) (f64-vecp lo) (f64-vecp hi)
+          (fx>= flags 0) (fx<= flags 3) (shape-ok? n meq mineq lo hi)))))
 
   ;; Adds an exact Lagrangian Hessian (used by the interior-point solver) to a checked problem.
   (def (nlp-with-hessian a) ((p a) (h HessFn)) -> (r/Result NlpProblem str)
     (if (and (vecp p) (problem-ok? p))
-      (let (((q NlpProblem) (narrow p)))
+      (let (((q NlpProblem) (narrow p)) ((flags i64) (narrow (at p 13))))
         (r/Ok (make-nlpproblem (nlpproblem-n q) (nlpproblem-meq q) (nlpproblem-mineq q) (nlpproblem-f q)
                 (nlpproblem-grad q) (nlpproblem-ceq q) (nlpproblem-jeq q) (nlpproblem-cin q) (nlpproblem-jin q)
-                h (nlpproblem-lo q) (nlpproblem-hi q) (fxor (at p 13) 2))))
+                h (nlpproblem-lo q) (nlpproblem-hi q) (fxor flags 2))))
       (r/Err "nlp: malformed problem")))
 
   ;; Checks dimensions before any allocation: the (n+m)^2 KKT matrix and the l1-elastic QP (n+2m variables, 3m+2n rows).
@@ -234,13 +237,14 @@
   (def (problem-parts a b) ((p a) (lim b)) -> (r/Result Parts str)
     (if (not (and (vecp p) (vecp lim) (problem-ok? p) (limits-ok? lim)))
       (r/Err "nlp: malformed problem or limits")
-      (let (((n i64) (at p 1)) ((meq i64) (at p 2)) ((mineq i64) (at p 3)) ((flags i64) (at p 13))
-               ((vars i64) (at lim 1)) ((cons i64) (at lim 2)) ((cells i64) (at lim 3)))
-           (if (not (fits? n (fx+ meq mineq) vars cons cells))
-             (r/Err "nlp: problem exceeds limits")
-             (let (((v Parts) (vec n meq mineq (at p 4) (at p 5) (at p 6) (at p 7) (at p 8) (at p 9) (at p 10)
-                                 (at p 11) (at p 12) (fx= (fxand flags 1) 1) (fx= (fxand flags 2) 2) cells)))
-               (r/Ok v))))))
+      (let (((n i64) (narrow (at p 1))) ((meq i64) (narrow (at p 2))) ((mineq i64) (narrow (at p 3)))
+            ((flags i64) (narrow (at p 13))) ((vars i64) (narrow (at lim 1)))
+            ((cons i64) (narrow (at lim 2))) ((cells i64) (narrow (at lim 3))))
+        (if (not (fits? n (fx+ meq mineq) vars cons cells))
+          (r/Err "nlp: problem exceeds limits")
+          (let (((v Parts) (narrow (vec n meq mineq (at p 4) (at p 5) (at p 6) (at p 7) (at p 8) (at p 9) (at p 10)
+                                     (at p 11) (at p 12) (fx= (fxand flags 1) 1) (fx= (fxand flags 2) 2) cells))))
+            (r/Ok v))))))
 
   ;; A boolean slot holds exactly t or nil.
   (def- (bool-slot? a) ((v a)) -> bool (or (eq v t) (eq v nil)))
@@ -248,12 +252,14 @@
   ;; Structural check of a possibly forged Parts tuple: slot types, n + m <= 5792 (so every dense workspace fits the
   ;; lane cap without fixnum wraparound) and bound lengths.
   (def- (parts-ok? a) ((p a)) -> bool
-    (and (vecp p) (fx= (len p) 15) (fixnump (at p 0)) (fixnump (at p 1)) (fixnump (at p 2)) (fixnump (at p 14))
-      (functionp (at p 3)) (functionp (at p 4)) (functionp (at p 5)) (functionp (at p 6)) (functionp (at p 7))
-      (functionp (at p 8)) (functionp (at p 9)) (f64-vecp (at p 10)) (f64-vecp (at p 11))
-      (bool-slot? (at p 12)) (bool-slot? (at p 13))
-      (fx> (at p 0) 0) (fx<= (at p 0) 5792) (fx>= (at p 1) 0) (fx<= (at p 1) 5792) (fx>= (at p 2) 0) (fx<= (at p 2) 5792)
-      (fx<= (fx+ (at p 0) (fx+ (at p 1) (at p 2))) 5792) (fx= (len (at p 10)) (at p 0)) (fx= (len (at p 11)) (at p 0))))
+    (and (vecp p) (fx= (len p) 15)
+      (let ((n (at p 0)) (meq (at p 1)) (mineq (at p 2)) (lo (at p 10)) (hi (at p 11)))
+        (and (fixnump n) (fixnump meq) (fixnump mineq) (fixnump (at p 14))
+          (functionp (at p 3)) (functionp (at p 4)) (functionp (at p 5)) (functionp (at p 6)) (functionp (at p 7))
+          (functionp (at p 8)) (functionp (at p 9)) (f64-vecp lo) (f64-vecp hi)
+          (bool-slot? (at p 12)) (bool-slot? (at p 13))
+          (fx> n 0) (fx<= n 5792) (fx>= meq 0) (fx<= meq 5792) (fx>= mineq 0) (fx<= mineq 5792)
+          (fx<= (fx+ n (fx+ meq mineq)) 5792) (fx= (len lo) n) (fx= (len hi) n)))))
 
   ;; Reifies parts that parts-ok? accepted.
   (def- (as-parts a) ((p a)) -> Parts (narrow p))
@@ -274,19 +280,19 @@
   (def- p-hi ((p Parts)) -> f64-vec (at p 11))
 
   ;; Variable count of checked parts, 0 when malformed.
-  (def (parts-n a) ((p a)) -> i64 (if (and (vecp p) (parts-ok? p)) (at p 0) 0))
+  (def (parts-n a) ((p a)) -> i64 (if (and (vecp p) (parts-ok? p)) (p-n (as-parts p)) 0))
 
   ;; Equality count of checked parts, 0 when malformed.
-  (def (parts-meq a) ((p a)) -> i64 (if (and (vecp p) (parts-ok? p)) (at p 1) 0))
+  (def (parts-meq a) ((p a)) -> i64 (if (and (vecp p) (parts-ok? p)) (p-meq (as-parts p)) 0))
 
   ;; Inequality count of checked parts, 0 when malformed.
-  (def (parts-mineq a) ((p a)) -> i64 (if (and (vecp p) (parts-ok? p)) (at p 2) 0))
+  (def (parts-mineq a) ((p a)) -> i64 (if (and (vecp p) (parts-ok? p)) (p-mineq (as-parts p)) 0))
 
   ;; Lower bounds of checked parts, empty when malformed.
-  (def (parts-lo a) ((p a)) -> f64-vec (if (and (vecp p) (parts-ok? p)) (at p 10) (f64-vec-make 0 0.0)))
+  (def (parts-lo a) ((p a)) -> f64-vec (if (and (vecp p) (parts-ok? p)) (p-lo (as-parts p)) (f64-vec-make 0 0.0)))
 
   ;; Upper bounds of checked parts, empty when malformed.
-  (def (parts-hi a) ((p a)) -> f64-vec (if (and (vecp p) (parts-ok? p)) (at p 11) (f64-vec-make 0 0.0)))
+  (def (parts-hi a) ((p a)) -> f64-vec (if (and (vecp p) (parts-ok? p)) (p-hi (as-parts p)) (f64-vec-make 0 0.0)))
 
   ;; True when checked parts carry an exact Lagrangian Hessian.
   (def (parts-exact-hess a) ((p a)) -> bool (and (vecp p) (parts-ok? p) (eq (at p 13) t)))
@@ -617,48 +623,52 @@
   ;; Checked result builder shared by both solvers; the KKT triple may be forged, so its shape is checked too.
   (def (nlp-result a) ((x f64-vec) (f f64) (le f64-vec) (li f64-vec) (zl f64-vec) (zu f64-vec) (k a) (iters int) (ok bool))
       -> (r/Result NlpResult str)
-    (if (and (vecp k) (fx= (len k) 3) (f64p (at k 0)) (f64p (at k 1)) (f64p (at k 2)) (fixnump iters)
-          (result-values-ok? x f le li zl zu (f64 (at k 0)) (f64 (at k 1)) (f64 (at k 2)) iters))
-      (r/Ok (make-nlpresult x f le li zl zu (f64 (at k 0)) (f64 (at k 1)) (f64 (at k 2)) iters ok))
+    (if (and (vecp k) (fx= (len k) 3))
+      (let ((k0 (at k 0)) (k1 (at k 1)) (k2 (at k 2)))
+        (if (and (f64p k0) (f64p k1) (f64p k2) (fixnump iters)
+              (result-values-ok? x f le li zl zu (f64 k0) (f64 k1) (f64 k2) iters))
+          (r/Ok (make-nlpresult x f le li zl zu (f64 k0) (f64 k1) (f64 k2) iters ok))
+          (r/Err "nlp: nonfinite result")))
       (r/Err "nlp: nonfinite result")))
 
   ;; Full invariant check of a possibly forged result record.
   (def- (result-ok? a) ((v a)) -> bool
     (and (vecp v) (fx= (len v) 12) (eq (at v 0) '__struct_exp.nlp_core/nlpresult)
-      (f64-vecp (at v 1)) (f64p (at v 2)) (f64-vecp (at v 3)) (f64-vecp (at v 4)) (f64-vecp (at v 5)) (f64-vecp (at v 6))
-      (f64p (at v 7)) (f64p (at v 8)) (f64p (at v 9)) (fixnump (at v 10)) (bool-slot? (at v 11))
-      (result-values-ok? (at v 1) (f64 (at v 2)) (at v 3) (at v 4) (at v 5) (at v 6) (f64 (at v 7)) (f64 (at v 8)) (f64 (at v 9))
-        (at v 10))))
+      (let ((x (at v 1)) (f (at v 2)) (le (at v 3)) (li (at v 4)) (zl (at v 5)) (zu (at v 6))
+            (kp (at v 7)) (kd (at v 8)) (kc (at v 9)) (it (at v 10)))
+        (and (f64-vecp x) (f64p f) (f64-vecp le) (f64-vecp li) (f64-vecp zl) (f64-vecp zu)
+          (f64p kp) (f64p kd) (f64p kc) (fixnump it) (bool-slot? (at v 11))
+          (result-values-ok? x (f64 f) le li zl zu (f64 kp) (f64 kd) (f64 kc) it)))))
 
   ;; Optimal point of a checked result, empty when malformed.
-  (def (nlp-result-x a) ((v a)) -> f64-vec (if (and (vecp v) (result-ok? v)) (at v 1) (f64-vec-make 0 0.0)))
+  (def (nlp-result-x a) ((v a)) -> f64-vec (if (and (vecp v) (result-ok? v)) (narrow (at v 1)) (f64-vec-make 0 0.0)))
 
   ;; Objective value of a checked result, NaN when malformed.
-  (def (nlp-result-f a) ((v a)) -> f64 (if (and (vecp v) (result-ok? v)) (f64 (at v 2)) (f64/ 0.0 0.0)))
+  (def (nlp-result-f a) ((v a)) -> f64 (if (and (vecp v) (result-ok? v)) (narrow (at v 2)) (f64/ 0.0 0.0)))
 
   ;; Equality multipliers (stationarity uses grad f - J^T lambda).
-  (def (nlp-result-lambda-eq a) ((v a)) -> f64-vec (if (and (vecp v) (result-ok? v)) (at v 3) (f64-vec-make 0 0.0)))
+  (def (nlp-result-lambda-eq a) ((v a)) -> f64-vec (if (and (vecp v) (result-ok? v)) (narrow (at v 3)) (f64-vec-make 0 0.0)))
 
   ;; Nonnegative inequality multipliers.
-  (def (nlp-result-lambda-ineq a) ((v a)) -> f64-vec (if (and (vecp v) (result-ok? v)) (at v 4) (f64-vec-make 0 0.0)))
+  (def (nlp-result-lambda-ineq a) ((v a)) -> f64-vec (if (and (vecp v) (result-ok? v)) (narrow (at v 4)) (f64-vec-make 0 0.0)))
 
   ;; Nonnegative lower-bound multipliers.
-  (def (nlp-result-lambda-lo a) ((v a)) -> f64-vec (if (and (vecp v) (result-ok? v)) (at v 5) (f64-vec-make 0 0.0)))
+  (def (nlp-result-lambda-lo a) ((v a)) -> f64-vec (if (and (vecp v) (result-ok? v)) (narrow (at v 5)) (f64-vec-make 0 0.0)))
 
   ;; Nonnegative upper-bound multipliers.
-  (def (nlp-result-lambda-hi a) ((v a)) -> f64-vec (if (and (vecp v) (result-ok? v)) (at v 6) (f64-vec-make 0 0.0)))
+  (def (nlp-result-lambda-hi a) ((v a)) -> f64-vec (if (and (vecp v) (result-ok? v)) (narrow (at v 6)) (f64-vec-make 0 0.0)))
 
   ;; Certified primal infeasibility.
-  (def (nlp-result-kkt-primal a) ((v a)) -> f64 (if (and (vecp v) (result-ok? v)) (f64 (at v 7)) (f64/ 0.0 0.0)))
+  (def (nlp-result-kkt-primal a) ((v a)) -> f64 (if (and (vecp v) (result-ok? v)) (narrow (at v 7)) (f64/ 0.0 0.0)))
 
   ;; Certified stationarity residual in objective units.
-  (def (nlp-result-kkt-dual a) ((v a)) -> f64 (if (and (vecp v) (result-ok? v)) (f64 (at v 8)) (f64/ 0.0 0.0)))
+  (def (nlp-result-kkt-dual a) ((v a)) -> f64 (if (and (vecp v) (result-ok? v)) (narrow (at v 8)) (f64/ 0.0 0.0)))
 
   ;; Certified complementarity residual in objective units.
-  (def (nlp-result-kkt-comp a) ((v a)) -> f64 (if (and (vecp v) (result-ok? v)) (f64 (at v 9)) (f64/ 0.0 0.0)))
+  (def (nlp-result-kkt-comp a) ((v a)) -> f64 (if (and (vecp v) (result-ok? v)) (narrow (at v 9)) (f64/ 0.0 0.0)))
 
   ;; Major iterations performed.
-  (def (nlp-result-iterations a) ((v a)) -> i64 (if (and (vecp v) (result-ok? v)) (at v 10) -1))
+  (def (nlp-result-iterations a) ((v a)) -> i64 (if (and (vecp v) (result-ok? v)) (narrow (at v 10)) -1))
 
   ;; True when the certified residuals met the tolerance.
   (def (nlp-result-converged a) ((v a)) -> bool (and (vecp v) (result-ok? v) (eq (at v 11) t))))

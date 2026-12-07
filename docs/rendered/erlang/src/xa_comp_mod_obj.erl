@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 121 fns, 0 structs | 11 effectful]
 -module(alien_mod).
--export([xa_obj_parse_ver_parts/5, xa_obj_parse_ver/1, xa_obj_export_fn_names/2, xa_obj_export_c_syms/2, xa_obj_cb_fn_names/2, xa_air_prep_cmod_mt/7, xa_air_prep_cmod_mt_stash/8, xa_obj_rt_extra_roots/3, xa_obj_rt_roots_for/4, xa_obj_allowed_exts/1, xa_obj_allowed_exts_td/2, xa_obj_str_set_loop/2, xa_obj_extern_c_syms/2, xa_obj_check_exts/2, xa_obj_check_extern_collisions/2, xa_obj_x64_check_dup_labels/3, xa_obj_a64_check_dup_labels/3, xa_obj_pair_key_set/2, xa_obj_a64_label_set/2, xa_obj_init_rt_roots/1, xa_obj_resolve_fn_lbl/2, xa_obj_pick_entry_lbl/1, xa_obj_x64_compile_fns_td/7, xa_obj_x64_compile_fns/5, xa_obj_flatten_irs_rev/2, xa_obj_x64_emit_tramps_td/5, xa_obj_x64_emit_tramps/4, xa_obj_x64_pro_r15/2, xa_obj_x64_epi_r15/1, xa_obj_x64_init_program_ir_opts/3, xa_obj_x64_init_program_ir/2, xa_obj_x64_collect_defs/2, xa_obj_x64_collect_exts/4, xa_obj_a64_compile_fns/6, xa_obj_a64_compile_fns_nhr/7, xa_obj_a64_emit_tramps_indexed/8, xa_obj_a64_emit_tramps_opts/6, xa_obj_a64_emit_tramps/5, xa_obj_a64_has_fn_p/2, xa_obj_a64_apple_pthread_swap/2, xa_obj_x64_android_pthread_swap/2, xa_obj_a64_darwin_main_roots/3, xa_obj_a64_strip_clone_loop/2, xa_obj_a64_rt_tramps/2, xa_obj_norm_cb_params_loop/2, xa_obj_norm_cbs_for_x64_loop/2, xa_obj_sa_anchor_p/3, xa_obj_ir_insert_after/4, xa_obj_x64_standalone_cb_enter_ir/1, xa_obj_x64_sa_anchor_data/0, xa_obj_a64_sa_anchor_data/0, xa_obj_x64_sa_anchor_main/1, xa_obj_a64_sa_anchor_main/1, xa_obj_finish_x64/11, xa_obj_a64_jit_roots/2, xa_obj_a64_irs_label_set/2, xa_obj_a64_jit_syms/5, xa_obj_a64_build_ir/12, xa_obj_a64_build_bundle/7, xa_obj_finish_a64/13, xa_obj_last_slash_loop/3, xa_obj_path_basename/1, xa_obj_strip_trail_us/1, xa_obj_sanitize_modname_loop/4, xa_obj_path_comps_loop/4, xa_obj_drop_common/2, xa_obj_dotdot_loop/2, xa_obj_join_comps/2, xa_obj_abs_path_p/1, xa_obj_norm_dots_loop/2, xa_obj_abs_comps/2, xa_obj_modmap_hdr_ref/3, xa_obj_safe_cwd/0, xa_obj_modname_ok_p/1, xa_obj_modmap_name/2, xa_compile_air_obj_opts/15, xa_obj_prep_lmod/14, xa_obj_finish_isa/7, xa_compile_air_obj_opts_stash/16, xa_compile_air_obj/13, xa_obj_cli_after_dd/1, xa_obj_split_lines_loop/5, xa_obj_read_forms_loop/2, xa_obj_cli_parse/2, xa_obj_main_nursery_bytes/1, xa_obj_main_nursery_bytes_td/2, xa_compile_air_obj_cli/0, xa_umac_std_def_names/2, xa_umac_scratch_roots/3, xa_umac_scratch_shake/3, xa_mpm_reject/1, xa_mpm_head/1, xa_mpm_split_body/3, xa_mpm_macro_names/2, xa_mpm_chk_export_syms/2, xa_mpm_chk_headers/2, xa_mpm_export_set/2, xa_mpm_put_syms/2, xa_mpm_def_names/2, xa_mpm_chk_exports_kept/3, xa_mpm_chk_no_decls/1, xa_mpm_body_prep/1, xa_mpm_body_post/2, xa_mpm_flat_prep/1, xa_mpm_flat_post/2, xa_mpm_sym_set_loop/2, xa_mpm_chk_wave_syms_loop/2, xa_mpm_run_waves/3, xa_mpm_flatten/1, xa_mpm_mg_span/1, xa_mpm_digits_end/3, xa_mpm_canon_loop/4, xa_mpm_tokens_eq/2, xa_mpm_alpha_eq/2, xa_mpm_unwrap/2, xa_mpm_chk_mod_shape/2, xa_mpm_chk_deps/1, xa_mpm_butlast/2, xa_mpm_last/1, xa_expand_module_private_macros_source/1]).
+-export([xa_obj_parse_ver_parts/5, xa_obj_parse_ver/1, xa_obj_export_fn_names/2, xa_obj_export_c_syms/2, xa_obj_cb_fn_names/2, xa_air_prep_cmod_mt/7, xa_air_prep_cmod_mt_stash/8, xa_obj_rt_extra_roots/3, xa_obj_rt_roots_for/4, xa_obj_allowed_exts/1, xa_obj_allowed_exts_td/2, xa_obj_str_set_loop/2, xa_obj_extern_c_syms/2, xa_obj_check_exts/2, xa_obj_check_extern_collisions/2, xa_obj_x64_check_dup_labels/3, xa_obj_a64_check_dup_labels/3, xa_obj_pair_key_set/2, xa_obj_a64_label_set/2, xa_obj_init_rt_roots/1, xa_obj_resolve_fn_lbl/2, xa_obj_pick_entry_lbl/1, xa_obj_x64_compile_fns_td/7, xa_obj_x64_compile_fns/5, xa_obj_flatten_irs_rev/2, xa_obj_x64_emit_tramps_td/5, xa_obj_x64_emit_tramps/4, xa_obj_x64_pro_r15/2, xa_obj_x64_epi_r15/1, xa_obj_x64_init_program_ir_opts/3, xa_obj_x64_init_program_ir/2, xa_obj_x64_collect_defs/2, xa_obj_x64_collect_exts/4, xa_obj_a64_compile_fns/6, xa_obj_a64_compile_fns_nhr/7, xa_obj_a64_emit_tramps_indexed/8, xa_obj_a64_emit_tramps_opts/6, xa_obj_a64_emit_tramps/5, xa_obj_a64_has_fn_p/2, xa_obj_a64_apple_pthread_swap/2, xa_obj_x64_android_pthread_swap/2, xa_obj_a64_darwin_main_roots/3, xa_obj_a64_strip_clone_loop/2, xa_obj_a64_rt_tramps/2, xa_obj_norm_cb_params_loop/2, xa_obj_norm_cbs_for_x64_loop/2, xa_obj_sa_anchor_p/3, xa_obj_ir_insert_after/4, xa_obj_x64_standalone_cb_enter_ir/1, xa_obj_x64_sa_anchor_data/0, xa_obj_a64_sa_anchor_data/0, xa_obj_x64_sa_anchor_main/2, xa_obj_a64_sa_anchor_main/1, xa_obj_finish_x64/11, xa_obj_a64_jit_roots/2, xa_obj_a64_irs_label_set/2, xa_obj_a64_jit_syms/5, xa_obj_a64_build_ir/12, xa_obj_a64_build_bundle/7, xa_obj_finish_a64/13, xa_obj_last_slash_loop/3, xa_obj_path_basename/1, xa_obj_strip_trail_us/1, xa_obj_sanitize_modname_loop/4, xa_obj_path_comps_loop/4, xa_obj_drop_common/2, xa_obj_dotdot_loop/2, xa_obj_join_comps/2, xa_obj_abs_path_p/1, xa_obj_norm_dots_loop/2, xa_obj_abs_comps/2, xa_obj_modmap_hdr_ref/3, xa_obj_safe_cwd/0, xa_obj_modname_ok_p/1, xa_obj_modmap_name/2, xa_compile_air_obj_opts/15, xa_obj_prep_lmod/14, xa_obj_finish_isa/7, xa_compile_air_obj_opts_stash/16, xa_compile_air_obj/13, xa_obj_cli_after_dd/1, xa_obj_split_lines_loop/5, xa_obj_read_forms_loop/2, xa_obj_cli_parse/2, xa_obj_main_nursery_bytes/1, xa_obj_main_nursery_bytes_td/2, xa_compile_air_obj_cli/0, xa_umac_std_def_names/2, xa_umac_scratch_roots/3, xa_umac_scratch_shake/3, xa_mpm_reject/1, xa_mpm_head/1, xa_mpm_split_body/3, xa_mpm_macro_names/2, xa_mpm_chk_export_syms/2, xa_mpm_chk_headers/2, xa_mpm_export_set/2, xa_mpm_put_syms/2, xa_mpm_def_names/2, xa_mpm_chk_exports_kept/3, xa_mpm_chk_no_decls/1, xa_mpm_body_prep/1, xa_mpm_body_post/2, xa_mpm_flat_prep/1, xa_mpm_flat_post/2, xa_mpm_sym_set_loop/2, xa_mpm_chk_wave_syms_loop/2, xa_mpm_run_waves/3, xa_mpm_flatten/1, xa_mpm_mg_span/1, xa_mpm_digits_end/3, xa_mpm_canon_loop/4, xa_mpm_tokens_eq/2, xa_mpm_alpha_eq/2, xa_mpm_unwrap/2, xa_mpm_chk_mod_shape/2, xa_mpm_chk_deps/1, xa_mpm_butlast/2, xa_mpm_last/1, xa_expand_module_private_macros_source/1]).
 
 %% Parse a dotted major.minor[.patch] Apple version string into packed Mach-O LC_BUILD_VERSION u32 (0 if nil/empty).
 xa_obj_parse_ver_parts(S, I, N, Cur, Parts) ->
@@ -729,49 +729,34 @@ xa_obj_ir_insert_after(Ir, Pat, Ins, Acc) ->
     end.
 
 %% Emit minimal standalone `rt_lib_enter` stub for x86-64 non-`--lib` objects that define export-c or callback entries.
-%% SysV reads the runtime-owned gs:[0]; tc-r15/Win64 return rt_sa_main_tc only when rsp lies inside the registered
-%% main-thread stack [TC[504] - 64 KiB, rt_sa_main_sp_hi) and 0 otherwise (never trusts the caller's callee-saved r15).
+%% Delegates tc-r15/Win64 and SysV stubs to `xa_be_x64.aln` helpers.
 xa_obj_x64_standalone_cb_enter_ir(TcR15P) ->
     case al_truthy(TcR15P) of
-        true ->
-            [
-                [0, "rt_lib_enter"],
-                [16, 0, "rt_sa_main_tc"],
-                [10, 0, 0],
-                [5, "e", ".Lrt_sa_enter_fail"],
-                [16, 1, "rt_sa_main_sp_hi"],
-                [22, 4, 1],
-                [5, "ae", ".Lrt_sa_enter_fail"],
-                [2, 1, 0, 504],
-                [12, 1, 65536],
-                [5, "b", ".Lrt_sa_enter_ok"],
-                [22, 4, 1],
-                [5, "b", ".Lrt_sa_enter_fail"],
-                [0, ".Lrt_sa_enter_ok"],
-                [21],
-                [0, ".Lrt_sa_enter_fail"],
-                [4, 0, 0],
-                [21]
-            ];
-        false -> [[0, "rt_lib_enter"], [70, 0, 0], [1, 2, 0], [21]]
+        true -> xa_be_x64_standalone_cb_enter_tcr15_ir();
+        false -> xa_be_x64_standalone_cb_enter_sysv_ir()
     end.
 
-%% Zero-initialized 8-byte-aligned standalone main-TC anchor slots (x86-64 IR data forms).
+%% Zero-initialized 8-byte-aligned standalone main-TC anchor and live-thread list slots (x86-64 IR data forms).
 xa_obj_x64_sa_anchor_data() ->
-    [[50], [0, "rt_sa_main_tc"], [46, 0], [0, "rt_sa_main_sp_hi"], [46, 0]].
+    [
+        [50],
+        [0, "rt_sa_main_tc"],
+        [46, 0],
+        [0, "rt_sa_main_sp_hi"],
+        [46, 0],
+        [0, "rt_sa_thr_lock"],
+        [46, 0],
+        [0, "rt_sa_thr_head"],
+        [46, 0]
+    ].
 
 %% Zero-initialized 8-byte-aligned standalone main-TC anchor slots (AArch64 data forms).
 xa_obj_a64_sa_anchor_data() ->
     [[align8], [lbl, "rt_sa_main_tc"], [u64, 0], [lbl, "rt_sa_main_sp_hi"], [u64, 0]].
 
-%% Register the main TC (r15) and the C main frame rsp as the standalone anchor right after rt_init_main_tc (tc-r15/Win64).
-xa_obj_x64_sa_anchor_main(MainIr) ->
-    xa_obj_ir_insert_after(
-        MainIr,
-        [9, "rt_init_main_tc"],
-        [[17, "rt_sa_main_tc", 15], [17, "rt_sa_main_sp_hi", 4]],
-        nil
-    ).
+%% Register the main TC (`r15` under tc-r15/Win64, else `gs:[0]`) and the C main frame rsp right after rt_init_main_tc.
+xa_obj_x64_sa_anchor_main(MainIr, TcR15P) ->
+    xa_obj_ir_insert_after(MainIr, [9, "rt_init_main_tc"], xa_be_x64_sa_anchor_ins(TcR15P), nil).
 
 %% Register the main TC (x28) and the C main frame sp as the standalone anchor right after rt_init_main_tc (AArch64).
 xa_obj_a64_sa_anchor_main(MainIr) ->
@@ -864,13 +849,8 @@ xa_obj_finish_x64(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Exps, Ext
     ),
     CbIr = xa_be_x64_emit_callback_tramps(xa_obj_norm_cbs_for_x64_loop(Cbs, nil), TgtDesc, FnLblMap),
     SaP = xa_obj_sa_anchor_p(LibP, Exps, Cbs),
-    SaSlotsP = case al_truthy(SaP) of
-        true ->
-            case TcR15P of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> Win64P end;
-        false -> nil
-    end,
     CbEnterIr = case al_truthy(SaP) of
-        true -> xa_obj_x64_standalone_cb_enter_ir(case TcR15P of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> Win64P end);
+        true -> xa_obj_x64_standalone_cb_enter_ir(case TcR15P of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> Win64P end);
         false -> nil
     end,
     MainIr0 = case al_truthy(LibP) of
@@ -879,8 +859,11 @@ xa_obj_finish_x64(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Exps, Ext
     end,
     EntryIr = case al_truthy(LibP) of
         true -> xa_be_x64_emit_lib_lifecycle_wrappers_td(LibPfx, TgtDesc);
-        false -> case al_truthy(SaSlotsP) of
-            true -> xa_obj_x64_sa_anchor_main(MainIr0);
+        false -> case al_truthy(SaP) of
+            true -> xa_obj_x64_sa_anchor_main(
+                MainIr0,
+                case TcR15P of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> Win64P end
+            );
             false -> MainIr0
         end
     end,
@@ -893,7 +876,7 @@ xa_obj_finish_x64(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Exps, Ext
             TrampIr,
             case (al_truthy(TcR15P) orelse al_truthy(Win64P)) of
                 true -> nil;
-                false -> xa_be_x64_emit_pthread_start_tramp()
+                false -> xa_be_x64_emit_pthread_start_tramp(SaP)
             end,
             xa_obj_flatten_irs_rev(RtIrs, nil),
             xa_obj_flatten_irs_rev(UIrs, nil),
@@ -908,7 +891,7 @@ xa_obj_finish_x64(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Exps, Ext
     ),
     RtBssLabels = al_cdr(al_cdr(RtSplit)),
     Udata0 = xa_build_user_data_pooled(Modf),
-    Udata = case al_truthy(SaSlotsP) of
+    Udata = case al_truthy(SaP) of
         true -> xa_append_fast(Udata0, xa_obj_x64_sa_anchor_data());
         false -> Udata0
     end,

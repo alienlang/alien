@@ -112,6 +112,13 @@ fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truth
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
+/// Inline fast-path macro for `xav-amir-step-fpm-fast`: avoids a 10-arg call (4 `gs:[512..]` extra-args) on ~85% of
+/// instructions where `fpm` is empty, `nhr-cs3 == 0`, and `ins` cannot introduce a frame/TC/code-label entry.
+// macro
+pub fn xav_amir_step_fpm_inline(ins: Val, prev_ins: Val, op: Val, rsp: Val, framed: Val, fpm: Val, l2b: Val, rmask: Val, wmask: Val, code_lbls: Val, nhr_cs3: Val) -> Val {
+    vec![sym("if"), vec![sym("and"), vec![sym("fx="), vec![sym("map-len"), fpm], 0], vec![sym("fx="), nhr_cs3, 0], vec![sym("not"), vec![sym("or"), vec![sym("fx="), op, 15], vec![sym("fx="), op, 16], vec![sym("fx="), op, 53], vec![sym("fx="), op, 70], vec![sym("fx="), op, 76], vec![sym("fx="), op, 148], vec![sym("and"), vec![sym("fx="), op, 1], vec![sym("let"), vec![vec![sym("_s"), vec![sym("xav-i2"), ins]]], vec![sym("or"), vec![sym("fx="), sym("_s"), 4], vec![sym("fx="), sym("_s"), 5]]]], vec![sym("and"), vec![sym("fx="), op, 14], vec![sym("let"), vec![vec![sym("_b"), vec![sym("xav-i2"), ins]]], vec![sym("or"), vec![sym("fx="), sym("_b"), 4], vec![sym("fx="), sym("_b"), 5]]]], vec![sym("and"), vec![sym("not"), vec![sym("fx="), wmask, 0]], vec![sym("not"), vec![sym("fx="), vec![sym("fxand"), rmask, 48], 0]]]]]], fpm, vec![sym("xav-amir-step-fpm-fast"), ins, prev_ins, rsp, framed, fpm, l2b, rmask, wmask, code_lbls, nhr_cs3]]
+}
+
 /// Compute updated `fpm` across one instruction, bypassing all 5 provenance/label helpers in O(1) when `fpm` is empty
 /// and `ins` cannot introduce a frame, TC, code-label, or no-heap-regs entry.
 // local
@@ -449,7 +456,6 @@ fn xav_amir_step_regs(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: i64,
     let base = ((mi_bits >> 4) & 15);
     let width = ((mi_bits >> 10) & 63);
     let rerr = if ((fpm.len() == 0) &&
-            (xav_amir_escape_src(ins) < 0) &&
             (!((mkind == 3) ||
                 (mkind == 4) ||
                 (mkind == 5) ||
@@ -514,6 +520,7 @@ fn xav_amir_step_cs(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: i64, p
     let rslots = al_at(st, 6);
     let soffs = al_at(st, 7);
     let aux = al_at(st, 8);
+    let nfx = al_at(st, 9);
     let fpm = al_at(st, 10);
     let framed = xav_flag_pm(flags, 1);
     let mkind = (mi_bits & 15);
@@ -679,27 +686,51 @@ fn xav_amir_step_cs(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: i64, p
                 }
             }
         };
-        let aux1 = xav_amir_fx_slot_load(
-            xav_amir_step_aux(ins, prev_ins, prev_aux, aux, vk, amask, wmask, al_at(st, 9)),
-            ins,
-            rsp,
-            framed,
-            rslots,
-            fpm
-        );
-        let fpm1 = xav_amir_step_fpm_fast(ins, prev_ins, rsp, framed, fpm, l2b, rmask, wmask, code_lbls, nhr_cs3);
-        let cd1 = xav_amir_clob_dead_step(
+        let aux0 = (if (wmask == 0) { aux } else { xav_amir_step_aux(ins, prev_ins, prev_aux, st, wmask) });
+        let aux1 = if ((op == 2) && al_truthy(&(framed)) && (!(al_eq(rslots, 0)))) {
+            xav_amir_fx_slot_load(aux0, ins, rsp, framed, rslots, fpm)
+        } else {
+            aux0
+        };
+        let fpm1 = xav_amir_step_fpm_inline(ins, prev_ins, op, rsp, framed, fpm, l2b, rmask, wmask, code_lbls, nhr_cs3);
+        let nhr_seed = if (nhr_cs0 == nhr_cs3) {
+            0
+        } else {
+            ((if (((nhr_cs0 & 1) == 0) && (!((nhr_cs3 & 1) == 0))) { 4096 } else { 0 }) | (if (((nhr_cs0 & 2) == 0) && (!((nhr_cs3 & 2) == 0))) { 8192 } else { 0 }))
+        };
+        let cd_in = al_at(st, 13);
+        let cd0 = if (((cd_in & 2097151) == 0) && (!((op == 71) || (op == 150)))) {
+            cd_in
+        } else {
+            xav_amir_clob_dead_step(
+                ins,
+                prev_ins,
+                rsp,
+                framed,
+                rslots,
+                fpm,
+                cd_in,
+                al_at(st, 11),
+                al_at(st, 12),
+                rmask,
+                wmask
+            )
+        };
+        let cd0b = (if (nhr_seed == 0) { cd0 } else { (cd0 | al_wrap((nhr_seed << 21))) });
+        let cd1 = xav_amir_adr_cd_fast(
             ins,
             prev_ins,
-            rsp,
-            framed,
-            rslots,
+            op,
+            mkind,
+            base,
+            st,
+            cd0b,
             fpm,
-            al_at(st, 13),
-            al_at(st, 11),
-            al_at(st, 12),
+            amask,
+            aux,
             rmask,
-            wmask
+            wmask,
+            code_lbls
         );
         if ((op == 18) || (op == 20) || (op == 19)) {
             xav_amir_step_push_pop(ins, st, fn_name, idx, meta_ngc, f4, soffs1, am1, b1, aux1, fpm1, cd1)
@@ -724,9 +755,12 @@ fn xav_amir_step_push_pop(ins: Vec<Val>, st: XaiAmirSt, fn_name: String, idx: i6
     let rsp = al_at(st, 0);
     let nslots = al_at(st, 1);
     let flags = al_at(st, 2);
+    let amask = al_at(st, 3);
     let vk = al_at(st, 5);
     let rslots = al_at(st, 6);
+    let aux = al_at(st, 8);
     let nfx = al_at(st, 9);
+    let fpm = al_at(st, 10);
     let ubnds = al_at(st, 11);
     let um = al_at(st, 12);
     let framed = xav_flag_pm(flags, 1);
@@ -778,10 +812,21 @@ fn xav_amir_step_push_pop(ins: Vec<Val>, st: XaiAmirSt, fn_name: String, idx: i6
             let nrslots = if (al_truthy(&(framed)) && (!al_truthy(&(is_pro_save))) && (poff <= -16)) {
                 {
                     let rk = xav_vk_get(vk, r);
-                    if ((rk == 2) || (rk == 0)) {
+                    if al_truthy(&(xav_amir_adr_reg_p(r, amask, aux, fpm, al_at(st, 13)))) {
+                        xav_rs_put(rslots, poff, sym("adr"))
+                    } else if ((rk == 2) || (rk == 0)) {
                         xav_rs_put(rslots, poff, true)
                     } else if al_truthy(&(xav_nfx_p(nfx, r))) {
-                        xav_rs_put(rslots, poff, sym("nfx"))
+                        xav_rs_put(
+                            rslots,
+                            poff,
+                            if ((!(al_truthy(&(xav_cd_np60_p(al_at(st, 13)))))) ||
+                                    al_truthy(&(xav_amir_nfx_ptr_p(nfx, al_at(st, 13), r)))) {
+                                sym("nfx")
+                            } else {
+                                sym("nfx-nil")
+                            }
+                        )
                     } else {
                         xav_rs_del(rslots, poff)
                     }
@@ -843,7 +888,11 @@ fn xav_amir_step_push_pop(ins: Vec<Val>, st: XaiAmirSt, fn_name: String, idx: i6
         } else {
             let nfl = xav_flag_clr(f4, 512);
             let nrslots = if (al_truthy(&(framed)) && (poff <= -16)) {
-                (if (imm == 7) { xav_rs_put(rslots, poff, sym("nfx")) } else { (if (al_mod(imm, 8) == 0) { xav_rs_del(rslots, poff) } else { xav_rs_put(rslots, poff, true) }) })
+                (if (imm == 7) { xav_rs_put(
+                    rslots,
+                    poff,
+                    (if al_truthy(&(xav_cd_np60_p(al_at(st, 13)))) { sym("nfx-nil") } else { sym("nfx") })
+                ) } else { (if (al_mod(imm, 8) == 0) { xav_rs_del(rslots, poff) } else { xav_rs_put(rslots, poff, true) }) })
             } else {
                 rslots
             };
@@ -880,8 +929,13 @@ fn xav_amir_step_push_pop(ins: Vec<Val>, st: XaiAmirSt, fn_name: String, idx: i6
             let rtag = (if (al_truthy(&(framed)) && (poff <= -16)) { xav_rs_get(rslots, poff) } else { None });
             let nfl = (if (r == 5) { xav_flag_clr(f4, 2623) } else { xav_flag_clr(f4, 512) });
             let nsoffs = (if (r == 5) { None } else { soffs1 });
-            let nrslots = (if al_truthy(&(framed)) { xav_rs_del(rslots, poff) } else { rslots });
-            let pop_vk = (if ((r == 5) || (!al_truthy(&(framed)))) { 2 } else { (if (poff > -16) { 2 } else { (if (al_eq(rtag, sym("nfx")) || al_eq(rtag, sym("fx"))) { 1 } else { (if al_eq(rtag, sym("uninit")) { if ((!(al_truthy(&(xav_flag_pm(f4, 1024))))) ||
+            let nrslots = if (al_truthy(&(framed)) && (!(al_eq(rtag, sym("adr"))))) {
+                xav_rs_del(rslots, poff)
+            } else {
+                rslots
+            };
+            let pop_vk = (if ((r == 5) || (!al_truthy(&(framed)))) { 2 } else { (if (poff > -16) { 2 } else { (if (al_eq(rtag, sym("nfx")) || al_eq(rtag, sym("nfx-nil")) || al_eq(rtag, sym("fx"))) { 1 } else { (if al_eq(rtag, sym("uninit")) { if ((!(al_truthy(&(xav_flag_pm(f4, 1024))))) ||
+                    al_truthy(&(xav_cd_k57_p(al_at(st, 13)))) ||
                     al_truthy(&(xav_amir_is_gc_slot_p(framed, has_pushi, nhi, poff)))) {
                 2
             } else {
@@ -891,7 +945,7 @@ fn xav_amir_step_push_pop(ins: Vec<Val>, st: XaiAmirSt, fn_name: String, idx: i6
                 nfx,
                 r,
                 if al_truthy(&(framed)) {
-                    ((!(r == 5)) && ((poff <= -16) && al_eq(rtag, sym("nfx"))))
+                    ((!(r == 5)) && ((poff <= -16) && (al_eq(rtag, sym("nfx")) || al_eq(rtag, sym("nfx-nil")))))
                 } else {
                     None
                 }
@@ -1154,11 +1208,8 @@ fn xav_amir_step_call(ins: Vec<Val>, st: XaiAmirSt, fn_name: String, idx: i64, m
         } else {
             vk1a
         };
-        let nam = if al_truthy(&(is_gc_call)) {
-            (if al_truthy(&(is_alloc_call)) { 4097 } else { 4096 })
-        } else {
-            ((am1 & 53256) | 4096)
-        };
+        let r12_nhr_p = ((fpm.len() > 0) && (!((al_map_get_or(fpm, 39, 0) & 5) == 0)));
+        let nam = (if al_truthy(&(is_gc_call)) { (if al_truthy(&(is_alloc_call)) { 4097 } else { 4096 }) } else { (if al_truthy(&(r12_nhr_p)) { (am1 & 49160) } else { ((am1 & 53256) | 4096) }) });
         let nb1 = (if al_truthy(&(is_gc_call)) { 0 } else { (b1 & 53256) });
         let naux_fx = {
             let cs_fx = ((aux1 >> 16) & 49160);
@@ -1215,18 +1266,29 @@ fn xav_amir_step_call(ins: Vec<Val>, st: XaiAmirSt, fn_name: String, idx: i64, m
 
 /// Post-call slot-13 word: a user call marks every caller-saved GPR it may leave behind (`gset`) dead and any other
 /// call keeps the dead marks of registers it does not return (`gclr`); a multi-value count set or published before
-/// the call turns bad, since the callee may leave rdx/rcx/r8 garbage under a still-valid marker.
+/// the call turns bad; `cd.adr` clears clobbered GPRs, `cd.ptr60` clears clobbered GPRs + `rax` and sets bit 0 when
+/// `tgt` returns a non-fixnum pointer, and sticky bit 20 / bits 53..55 (`k57..59`) are preserved.
 // local
 fn xav_amir_call_dead_cd(cd: i64, tgt: Val, gset: i64, gclr: i64) -> i64 {
+    let wcall = (gset | gclr);
     let c0 = xav_cd_dead(cd);
     let cprev = (c0 & ((gclr ^ 65535) & 65535));
     let c1 = (if al_truthy(&(xav_mv_user_call_p(tgt))) { (cprev | gset) } else { cprev });
     let mv0 = xav_cd_mv(cd);
     let mv1 = (if ((mv0 & 7) >= 2) { (mv0 | 8) } else { 0 });
-    if ((c1 == c0) && (mv1 == mv0)) {
+    let a0 = xav_cd_adr(cd);
+    let a1 = (a0 & ((wcall ^ 65535) & 65535));
+    let p0 = xav_cd_ptr60(cd);
+    let p_cl = (p0 & (((wcall | 1) ^ 65535) & 65535));
+    let p1 = if (al_truthy(&(xav_cd_np60_p(cd))) && al_truthy(&(xav_rt_nonfx_ret_p(tgt)))) {
+        (p_cl | 1)
+    } else {
+        p_cl
+    };
+    if ((c1 == c0) && (mv1 == mv0) && (a1 == a0) && (p1 == p0)) {
         cd
     } else {
-        xav_cd_pack(c1, mv1, cd)
+        (c1 | (al_wrap((mv1 << 16)) | ((cd & 135107988822163456) | (al_wrap((a1 << 21)) | al_wrap((p1 << 37))))))
     }
 }
 
@@ -1399,7 +1461,12 @@ fn xav_amir_step_ctl(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: i64, 
             let cm0 = xav_cd_dead(cd1);
             let cm1 = (cm0 & ((xav_bitm(d) ^ 65535) & 65535));
             let cm2 = (if ((xav_cd_dead(al_at(st, 13)) & xav_bitm(s)) == 0) { cm1 } else { (cm1 | xav_bitm(d)) });
-            let ncd = (if (cm2 == cm0) { cd1 } else { xav_cd_pack(cm2, xav_cd_mv(cd1), cd1) });
+            let ncd0 = (if (cm2 == cm0) { cd1 } else { xav_cd_pack(cm2, xav_cd_mv(cd1), cd1) });
+            let ncd = if al_truthy(&(xav_amir_adr_reg_p(s, amask, aux, fpm, al_at(st, 13)))) {
+                ncd0
+            } else {
+                xav_cd_clr_adr(ncd0, xav_bitm(d))
+            };
             (true, xav_amir_mk_st(
                 rsp,
                 nslots,
@@ -1434,12 +1501,18 @@ fn xav_amir_step_ctl(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: i64, 
     nfx,
     code_lbls,
     fpm,
-    xav_cd_dead(al_at(st, 13))
+    al_at(st, 13)
 );
             let nfl = xav_flag_clr(f4, 512);
-            let raw_ld = xav_amir_raw_load_p(ins, rsp, framed, xav_flag_pm(f4, 1024), rslots, aux1, fpm);
-            let nvk = (if al_truthy(&(raw_ld)) { xav_vk_set(nvk0, xav_amir_load_dst(ins), 2) } else { nvk0 });
-            let nnfx = (if al_truthy(&(raw_ld)) { xav_nfx_clr(nnfx0, xav_amir_load_dst(ins)) } else { nnfx0 });
+            let raw_ld = if ((op == 2) || (op == 70) || (op == 44) || (op == 187) || (op == 72) || (op == 73) || (op == 74)) {
+                xav_amir_raw_load_p(ins, st, xav_flag_pm(f4, 1024), aux1)
+            } else {
+                None
+            };
+            let ldst = (if al_truthy(&(raw_ld)) { xav_amir_load_dst(ins) } else { -1 });
+            let nvk = (if al_truthy(&(raw_ld)) { xav_vk_set(nvk0, ldst, 2) } else { nvk0 });
+            let nnfx = (if al_truthy(&(raw_ld)) { xav_nfx_clr(nnfx0, ldst) } else { nnfx0 });
+            let ncd = (if al_truthy(&(raw_ld)) { xav_cd_clr_ptr60(cd1, xav_bitm(ldst)) } else { cd1 });
             if ((nfl == flags) &&
                 (am1 == amask) &&
                 (b1 == al_at(st, 4)) &&
@@ -1449,10 +1522,10 @@ fn xav_amir_step_ctl(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: i64, 
                 (aux1 == aux) &&
                 (nnfx == nfx) &&
                 al_eq(fpm1, fpm) &&
-                (cd1 == al_at(st, 13))) {
+                (ncd == al_at(st, 13))) {
                 (true, st, None)
             } else {
-                (true, xav_amir_mk_st(rsp, nslots, nfl, am1, b1, nvk, nrslots, soffs1, aux1, nnfx, fpm1, ubnds, um, cd1), None)
+                (true, xav_amir_mk_st(rsp, nslots, nfl, am1, b1, nvk, nrslots, soffs1, aux1, nnfx, fpm1, ubnds, um, ncd), None)
             }
         }
     }
@@ -1469,21 +1542,21 @@ pub fn xav_vk_fx_mask_loop(vk: i64, mask: i64, r: i64) -> i64 {
     }
 }
 
-/// Drop from a fixnum-guard mask the registers R2-03 keeps raw even when their low bits are clear: rsp, rbp, r12, r13,
-/// frame-derived copies (`fpm`, field 10), allocation-pointer copies (`amask`, field 3), untagged heap-object
-/// pointers (`aux >> 32`, field 8) and local code labels or exact label addresses (fpm keys 36, 37: a 16-byte aligned
-/// label passes the guard yet is never a value) of state `st`.
+/// Drop from a fixnum-guard mask the registers R2-03 keeps raw even when their low bits are clear: rsp, rbp, unborrowed
+/// r12/r13 (`xav-amir-fixed-adr-mask`), frame- and TC-derived copies (`fpm`, field 10), allocation-pointer copies
+/// (`amask`, field 3), untagged heap-object pointers (`aux >> 32`, field 8), local code labels or exact label addresses
+/// (fpm keys 36, 37), and extra address-provenance registers (`cd.adr`, slot 13 bits 21..36) of state `st`.
 pub fn xav_fx_vk_mask(mask: i64, st: XaiAmirSt) -> i64 {
     let fpm = al_at(st, 10);
-    let deny = (12336 | ((al_at(st, 3) & 65535) | (((al_at(st, 8) >> 32) & 65535) | (if (fpm.len() == 0) { 0 } else { (al_map_get_or(fpm, 36, 0) | al_map_get_or(fpm, 37, 0)) }))));
+    let deny = (xav_amir_fixed_adr_mask(fpm) | ((al_at(st, 3) & 65535) | (((al_at(st, 8) >> 32) & 65535) | (xav_cd_adr(al_at(st, 13)) | (if (fpm.len() == 0) { 0 } else { (al_map_get_or(fpm, 36, 0) | al_map_get_or(fpm, 37, 0)) })))));
     xav_fx_vk_mask_loop((mask & (deny ^ 65535)), fpm, 0)
 }
 
-/// Clear the bits of `mask` whose register has a frame-pointer provenance entry in `fpm`.
+/// Clear the bits of `mask` whose register has a frame-pointer or thread-context provenance entry in `fpm`.
 pub fn xav_fx_vk_mask_loop(mask: i64, fpm: XaiFpMap, r: i64) -> i64 {
     if ((r >= 16) || (fpm.len() == 0)) {
         mask
-    } else if ((!((mask & xav_bitm(r)) == 0)) && fpm.contains_key(r)) {
+    } else if ((!((mask & xav_bitm(r)) == 0)) && (fpm.contains_key(r) || fpm.contains_key(al_wrap((r + 16))))) {
         xav_fx_vk_mask_loop((mask ^ xav_bitm(r)), fpm, al_wrap((r + 1)))
     } else {
         xav_fx_vk_mask_loop(mask, fpm, al_wrap((r + 1)))
@@ -1895,7 +1968,7 @@ pub fn xav_amir_exec_blk(idx: i64, end: i64, imap: XaiInstVec, st: XaiAmirSt, fn
                 xav_fpm_catch_changed(f4),
                 nub,
                 num,
-                al_at(st, 13)
+                xav_cd_clr_ptr60(al_at(st, 13), 3137)
             );
             let nstc = xav_amir_st_cfi(
                 nst,
@@ -1945,13 +2018,14 @@ pub fn xav_amir_exec_blk(idx: i64, end: i64, imap: XaiInstVec, st: XaiAmirSt, fn
         let cur_vk = al_at(st, 5);
         let cur_aux = al_at(st, 8);
         let cur_nfx = al_at(st, 9);
-        if (((al_at(st, 10)).len() == 0) &&
-            (!(al_truthy(&(xav_flag_pm(al_at(st, 2), 512))))) &&
+        if ((!(al_truthy(&(xav_flag_pm(al_at(st, 2), 512))))) &&
             ((op == 0) ||
                 (op == 10) ||
                 (op == 13) ||
                 (op == 22) ||
                 (op == 28) ||
+                (op == 75) ||
+                (op == 191) ||
                 (((op == 5) || (op == 6)) && l2b.contains_key(xav_lbl_key(xav_i2(ins)))) ||
                 (((op == 7) || (op == 8)) && l2b.contains_key(xav_lbl_key(xav_i1(ins)))))) {
             xav_amir_exec_blk(al_wrap((idx + 1)), end, imap, st, fn_name, meta_ngc, is_jtbl, jinfo, next_tail_k, l2b, rt_tbls, code_lbls, catch_edges, ins, cur_vk, cur_aux, cur_nfx, lrip, need_ubnd, jspan_map)
@@ -2350,11 +2424,23 @@ pub fn xav_amir_make_edges_fx(succs: XaiIntList, st: XaiAmirSt, fall_blk: i64, f
                         (!(fvm == 0)) &&
                         (!fx_slot.is_none()) &&
                         al_truthy(&(xav_flag_pm(fl0, 1))) &&
-                        (rtag.is_none() || al_eq(rtag, sym("nfx")) || al_eq(rtag, sym("fx")))) {
+                        (rtag.is_none() ||
+                            al_eq(rtag, sym("nfx")) ||
+                            al_eq(rtag, sym("nfx-nil")) ||
+                            al_eq(rtag, sym("fx")))) {
                     xav_rs_put(al_at(st, 6), fx_slot, sym("fx"))
                 } else {
                     al_at(st, 6)
                 };
+                let ncd0 = {
+                    let cd = al_at(st, 13);
+                    if (al_truthy(&(do_mv)) && (!((cd & 262) == 0))) {
+                        (cd & (262 ^ -1))
+                    } else {
+                        cd
+                    }
+                };
+                let ncd = (if al_truthy(&(do_fx)) { xav_cd_clr_ptr60(ncd0, fvm) } else { ncd0 });
                 xav_amir_st_cfi_of(
                     xav_amir_mk_st(
                         al_at(st, 0),
@@ -2370,14 +2456,7 @@ pub fn xav_amir_make_edges_fx(succs: XaiIntList, st: XaiAmirSt, fall_blk: i64, f
                         al_at(st, 10),
                         al_at(st, 11),
                         al_at(st, 12),
-                        {
-                            let cd = al_at(st, 13);
-                            if (al_truthy(&(do_mv)) && (!((cd & 262) == 0))) {
-                                (cd & (262 ^ -1))
-                            } else {
-                                cd
-                            }
-                        }
+                        ncd
                     ),
                     st
                 )
@@ -2851,7 +2930,32 @@ pub fn xav_amir_verify_fn(fent: Val, fn_entries: XaiStrSet, rt_tbls: Vec<Val>, c
         let l2b = nth(4, idx_res);
         let llist = nth(5, idx_res);
         let need_ubnd = nth(6, idx_res);
-        let in0 = map_put(HashMap::new(), 0, xav_amir_entry_st());
+        let need_ptr60 = nth(7, idx_res);
+        let in0 = map_put(HashMap::new(), 0, if al_truthy(&(need_ptr60)) {
+            xav_amir_st_cfi(
+                xav_amir_mk_st(
+                    0,
+                    0,
+                    0,
+                    4096,
+                    0,
+                    1515543125,
+                    0,
+                    None,
+                    0,
+                    0,
+                    HashMap::new(),
+                    HashMap::new(),
+                    0,
+                    72057594037927936
+                ),
+                2049,
+                1024,
+                None
+            )
+        } else {
+            xav_amir_entry_st()
+        });
         if (flen == 6) {
             let (jok, jerr, jtbl_map, claimed) = xav_amir_build_jtbl_map(nth(5, fent), l2b, fn_name, HashMap::new(), HashMap::new());
             if jok.is_none() {

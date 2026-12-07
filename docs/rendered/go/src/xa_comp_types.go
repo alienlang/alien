@@ -2941,11 +2941,16 @@ func xaGtypOrNilOkP(ms any) any {
 	}
 }
 
-// Tests whether any member of a closed union is statically known not to be a vector-like value, so an
-// un-narrowed union never reaches `vec-ref` / `vec-set`.
+// Tests whether any member of a closed union is statically known not to be a vector-like value (including an
+// unrefined or non-vec rigid `("tp" ...)` parameter), so an un-narrowed union never reaches `vec-ref` / `vec-set`.
 func xaGtypOrNonVecP(ms any) any {
 	if (ms == nil) {
 		return nil
+	} else if (pairp(alHead(ms)) &&
+		alEqual(alHead(alHead(ms)), "tp") &&
+		(!alTruthy(xaGtypVecTpP(alHead(ms)))) &&
+		(!(stringp(xaGtypTpRefKind(alHead(ms))) && alTruthy(xaTypIsStructP(xaGtypTpRefKind(alHead(ms))))))) {
+		return true
 	} else if alTruthy(func() any {
 		k := xaGtypMemberKind(alHead(ms))
 		return ((!(k == nil)) && (xaStrIn(k, "vec", "tuple", "struct") == nil))
@@ -3030,6 +3035,23 @@ func xaGtypOrNonLenP(ms any) any {
 func xaGtypOrNonIdxP(ms any) any {
 	if (ms == nil) {
 		return nil
+	} else if (pairp(alHead(ms)) &&
+		alEqual(alHead(alHead(ms)), "tp") &&
+		(!alTruthy(xaStrIn(
+			xaGtypTpRefKind(alHead(ms)),
+			"vec",
+			"str",
+			"pair",
+			"nil",
+			"slice",
+			"i64-vec",
+			"f64-vec",
+			"f32-vec",
+			"i32-vec",
+			"u8-vec",
+		))) &&
+		(!(stringp(xaGtypTpRefKind(alHead(ms))) && alTruthy(xaTypIsStructP(xaGtypTpRefKind(alHead(ms))))))) {
+		return true
 	} else if alTruthy(func() any {
 		k := xaGtypMemberKind(alHead(ms))
 		return ((!(k == nil)) &&
@@ -3904,7 +3926,7 @@ func xaGtypFmtEvalN(tp any, subst any, kstk any, n any) any {
 		} else if (pairp(d) && alEqual(alHead(d), "uv")) {
 			return xaGtypFmtContN("?", subst, kstk, n1)
 		} else if (pairp(d) && alEqual(alHead(d), "tp")) {
-			return xaGtypFmtContN(nth(1, d), subst, kstk, n1)
+			return xaGtypFmtContN(xaGtypTpFmtName(nth(1, d)), subst, kstk, n1)
 		} else if (pairp(d) && alEqual(alHead(d), "h")) {
 			return xaGtypFmtContN(alCat(nth(1, d), " (heterogeneous)"), subst, kstk, n1)
 		} else if (pairp(d) && alEqual(alHead(d), "values")) {

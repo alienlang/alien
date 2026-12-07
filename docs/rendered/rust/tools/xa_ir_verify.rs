@@ -16,10 +16,10 @@ fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// The --self-test usage line, counted from the live suites so it cannot drift: AIR/M4b targets, -O2 AIR targets,
-/// the AIR regress jobs (each xav-air-reg3-tags source air/m4b/-O2, reg_tailfall air/m4b), AIR negatives (including
-/// the 2 extra trailing-form and handler-omit checks), gcd units and stub-hoist pass units.
+/// the AIR regress jobs (each xav-air-reg3-tags source air/m4b/-O2, plus reg_gql and reg_tailfall air/m4b), AIR
+/// negatives (including the 2 extra trailing-form and handler-omit checks), gcd units and stub-hoist pass units.
 pub fn xav_self_test_usage() -> String {
-    concat("  --self-test         Run AIR/MIR (", xav_list_len(xav_air_self_test_targets()).to_string(), "x2+", xav_list_len(xav_air_o2_self_test_targets()).to_string(), "xO2 + ", (al_wrap((al_wrap((3 * xav_list_len(xav_air_reg3_tags()))) + 2))).to_string(), " regress + ", (al_wrap((xav_list_len(xav_air_negative_tests()) + 2))).to_string(), " neg), ", xav_list_len(xav_gcd_unit_cases()).to_string(), " gcd + ", xav_list_len(xav_sh_unit_cases()).to_string(), " stub-hoist units & encoder cross-check")
+    concat("  --self-test         Run AIR/MIR (", xav_list_len(xav_air_self_test_targets()).to_string(), "x2+", xav_list_len(xav_air_o2_self_test_targets()).to_string(), "xO2 + ", (al_wrap((al_wrap((3 * xav_list_len(xav_air_reg3_tags()))) + 4))).to_string(), " regress + ", (al_wrap((xav_list_len(xav_air_negative_tests()) + 2))).to_string(), " neg), ", xav_list_len(xav_gcd_unit_cases()).to_string(), " gcd + ", xav_list_len(xav_sh_unit_cases()).to_string(), " stub-hoist units & encoder cross-check")
 }
 
 /// Print CLI usage and option descriptions for alien-ir-verify.

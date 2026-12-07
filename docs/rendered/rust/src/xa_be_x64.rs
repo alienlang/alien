@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 161 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 162 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2670,6 +2670,15 @@ pub fn xa_be_x64_stage_argv_off(fr: Val, argc: Val) -> Val {
 /// Prepend one x86-64 IR instruction onto the hot code accumulator in codegen state.
 pub fn xa_be_x64_emit(ins: Val, st: Val) -> Val {
     cons(cons(ins, head(st)), tail(st))
+}
+
+/// Prepend `ins` onto the hot code accumulator only when `p` holds (an optional step of an `->>` emission chain).
+pub fn xa_be_x64_emit_if(p: Val, ins: Val, st: Val) -> Val {
+    if al_truthy(&(p)) {
+        xa_be_x64_emit(ins, st)
+    } else {
+        st
+    }
 }
 
 /// Prepend one x86-64 IR instruction onto the out-of-line cold code accumulator.

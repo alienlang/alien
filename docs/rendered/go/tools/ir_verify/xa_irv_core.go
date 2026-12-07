@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 101 fns, 0 structs | 13 effectful]
+// [Alien pure view (go) | 104 fns, 0 structs | 13 effectful]
 // effects: sys-exec=4
 package alien
 
@@ -839,9 +839,10 @@ func xavSetEqP[K any](a map[K]bool, b map[K]bool) bool {
 	return alEqual(a, b)
 }
 
-// Encode a known rslots tag (`nil`, `'fx`, `'nfx`, `'uninit`, `t`, `'alloc`, `'clob`) into a 3-bit code `0..6`,
-// or `-1` for any unknown tag (which routes to the overflow HAMT map losslessly). `'clob` (code 6) marks a frame
-// spill of a call-clobbered dead register: raw for GC purposes and the top of the join lattice.
+// Encode a live rslots tag (`nil`, `'fx`, `'nfx`, `'nfx-nil`, `'uninit`, `t`, `'clob`, `'adr`) into a 3-bit code
+// `0..7`, or `-1` for any other tag (such as legacy `'alloc`, which routes to the overflow HAMT map losslessly).
+// `'clob` (code 6) marks a frame spill of a call-clobbered dead register (top of the join lattice); `'adr` (code 7)
+// marks an R2-03 address spill right below `'clob`.
 // local
 func xavRsEnc(v any) int64 {
 	if (v == nil) {
@@ -850,20 +851,22 @@ func xavRsEnc(v any) int64 {
 		return 1
 	} else if alEq(v, alSym("nfx")) {
 		return 2
-	} else if alEq(v, alSym("uninit")) {
+	} else if alEq(v, alSym("nfx-nil")) {
 		return 3
-	} else if alEq(v, true) {
+	} else if alEq(v, alSym("uninit")) {
 		return 4
-	} else if alEq(v, alSym("alloc")) {
+	} else if alEq(v, true) {
 		return 5
 	} else if alEq(v, alSym("clob")) {
 		return 6
+	} else if alEq(v, alSym("adr")) {
+		return 7
 	} else {
 		return -1
 	}
 }
 
-// Decode a 3-bit rslots code `0..6` back to its symbolic/boolean tag.
+// Decode a 3-bit rslots code `0..7` back to its symbolic/boolean tag.
 // local
 func xavRsDec(c int64) any {
 	__xar_case_k := c
@@ -875,17 +878,19 @@ func xavRsDec(c int64) any {
 	case 2:
 		return alSym("nfx")
 	case 3:
+		return alSym("nfx-nil")
+	case 4:
 		return alSym("uninit")
-	case 5:
-		return alSym("alloc")
 	case 6:
 		return alSym("clob")
+	case 7:
+		return alSym("adr")
 	default:
 		return true
 	}
 }
 
-// Replace 3-bit lane `slot` (`0..18`, bits `0..56`, leaving bits `57..60` always zero) in word `w` with code `c` (`0..6`).
+// Replace 3-bit lane `slot` (`0..18`, bits `0..56`, leaving bits `57..60` always zero) in word `w` with code `c` (`0..7`).
 // local
 func xavRsSetLane(w int64, slot int64, c int64) int64 {
 	sh := alWrap((slot * 3))
@@ -1022,16 +1027,16 @@ func xavRsDel(rs XaiRslotsMap, off int64) XaiRslotsMap {
 func xavRsMergeCode(ca int64, cb int64) int64 {
 	if ((ca == 6) || (cb == 6)) {
 		return 6
+	} else if ((ca == 7) || (cb == 7)) {
+		return 7
+	} else if ((ca == 5) || (cb == 5)) {
+		return 5
 	} else if ((ca == 4) || (cb == 4)) {
 		return 4
-	} else if ((ca == 5) && (cb == 5)) {
-		return 5
-	} else if ((ca == 5) || (cb == 5)) {
-		return 4
-	} else if ((ca == 3) || (cb == 3)) {
-		return 3
 	} else if ((ca == 2) || (cb == 2)) {
 		return 2
+	} else if ((ca == 3) || (cb == 3)) {
+		return 3
 	} else if ((ca == 1) && (cb == 1)) {
 		return 1
 	} else {
@@ -1055,11 +1060,13 @@ func xavRsMergeWord(wa int64, wb int64, diff int64, sh int64) int64 {
 	}
 }
 
-// Join stack-slot taints. A call-clobbered dead spill (`'clob`) dominates; an allocation pointer survives only when
-// both paths agree.
+// Join stack-slot taints. A call-clobbered dead spill (`'clob`) dominates `'adr`, which dominates plain raw taint;
+// an allocation pointer survives only when both paths agree.
 func xavRslotsMergeVal(va any, vb any) any {
 	if (alEq(va, alSym("clob")) || alEq(vb, alSym("clob"))) {
 		return alSym("clob")
+	} else if (alEq(va, alSym("adr")) || alEq(vb, alSym("adr"))) {
+		return alSym("adr")
 	} else if (alEq(va, true) || alEq(vb, true)) {
 		return true
 	} else if (alEq(va, alSym("alloc")) && alEq(vb, alSym("alloc"))) {
@@ -1070,6 +1077,8 @@ func xavRslotsMergeVal(va any, vb any) any {
 		return alSym("uninit")
 	} else if (alEq(va, alSym("nfx")) || alEq(vb, alSym("nfx"))) {
 		return alSym("nfx")
+	} else if (alEq(va, alSym("nfx-nil")) || alEq(vb, alSym("nfx-nil"))) {
+		return alSym("nfx-nil")
 	} else if (alEq(va, alSym("fx")) && alEq(vb, alSym("fx"))) {
 		return alSym("fx")
 	} else {
@@ -1173,7 +1182,34 @@ func xavRslotsEqP(a XaiRslotsMap, b XaiRslotsMap) bool {
 	}
 }
 
-// Merge two compact bit-packed `rslots` values with zero allocation for <= 19-slot frames.
+// Fold overflow keys `ks` into `acc` using full `(xav-rs-get a k)` / `(xav-rs-get b k)` so mixed packed+overflow slots stay canonical.
+// local
+func xavRslotsMergeOvKeys(ks XaiIntList, a XaiRslotsMap, b XaiRslotsMap, acc XaiRslotsMap) XaiRslotsMap {
+	if (ks == nil) {
+		return acc
+	} else {
+		k := alHead(ks)
+		v := xavRslotsMergeVal(xavRsGet(a, k), xavRsGet(b, k))
+		return xavRslotsMergeOvKeys(alTail(ks), a, b, xavRsPut(acc, k, v))
+	}
+}
+
+// True when any overflow key in `ks` falls in the 38-slot packed range (`-312..-16`, 8-aligned; only synthetic legacy `'alloc` slots).
+// local
+func xavRsOvHasPackedP(ks XaiIntList) bool {
+	if (ks == nil) {
+		return nil
+	} else if alTruthy(func() any {
+		k := alHead(ks)
+		return ((k <= -16) && (k >= -312) && ((k & 7) == 0))
+	}()) {
+		return true
+	} else {
+		return xavRsOvHasPackedP(alTail(ks))
+	}
+}
+
+// Merge two compact bit-packed `rslots` values with zero allocation for <= 19-slot frames and shared-HAMT fast paths.
 func xavRslotsMerge(a XaiRslotsMap, b XaiRslotsMap) XaiRslotsMap {
 	if alEq(a, b) {
 		return a
@@ -1188,24 +1224,48 @@ func xavRslotsMerge(a XaiRslotsMap, b XaiRslotsMap) XaiRslotsMap {
 		ovb := func() any { if numberp(b) { return map[any]any{} }; return alTail(alTail(b)) }()
 		nw0 := func() any { if (w0a == w0b) { return w0a }; return xavRsMergeWord(w0a, w0b, (w0a ^ w0b), 0) }()
 		nw1 := func() any { if (w1a == w1b) { return w1a }; return xavRsMergeWord(w1a, w1b, (w1a ^ w1b), 0) }()
-		nov := xavRslotsOvMerge(ova, ovb)
-		if ((nw1 == 0) && (alLen(nov) == 0)) {
-			return nw0
-		} else if ((!numberp(a)) && (nw0 == w0a) && (nw1 == w1a) && alEq(nov, ova)) {
-			return a
+		if (alEq(ova, ovb) || ((alLen(ova) == 0) && (alLen(ovb) == 0))) {
+			if ((nw1 == 0) && (alLen(ova) == 0)) {
+				return nw0
+			} else if ((!numberp(a)) && (nw0 == w0a) && (nw1 == w1a)) {
+				return a
+			} else {
+				return alCons(nw0, alCons(nw1, ova))
+			}
 		} else {
-			return alCons(nw0, alCons(nw1, nov))
+			ka := func() any { if (alLen(ova) == 0) { return nil }; return mapKeys(ova) }()
+			kb := func() any { if (alLen(ovb) == 0) { return nil }; return mapKeys(ovb) }()
+			if (alTruthy(xavRsOvHasPackedP(ka)) || alTruthy(xavRsOvHasPackedP(kb))) {
+				base := func() any { if (nw1 == 0) { return nw0 }; return alCons(nw0, alCons(nw1, map[any]any{})) }()
+				r1 := func() any { if (ka == nil) { return base }; return xavRslotsMergeOvKeys(ka, a, b, base) }()
+				r2 := func() any { if (kb == nil) { return r1 }; return xavRslotsMergeOvKeys(kb, a, b, r1) }()
+				if alTruthy(xavRslotsEqP(a, r2)) {
+					return a
+				} else {
+					return r2
+				}
+			} else {
+				nov0 := func() any { if (ka == nil) { return ova }; return xavRslotsMergeLeft(ka, ova, ovb) }()
+				nov := func() any { if (kb == nil) { return nov0 }; return xavRslotsMergeRight(kb, ova, nov0, ovb) }()
+				if ((nw1 == 0) && (alLen(nov) == 0)) {
+					return nw0
+				} else if ((!numberp(a)) && (nw0 == w0a) && (nw1 == w1a) && alEq(nov, ova)) {
+					return a
+				} else {
+					return alCons(nw0, alCons(nw1, nov))
+				}
+			}
 		}
 	}
 }
 
-// True when any slot in 57-bit word `w` (starting at `slot`, bounded to `rem` lanes) is raw (`4/5/6`) below `hi` or `'uninit` (`3`) below `lo`.
+// True when any slot in 57-bit word `w` (starting at `slot`, bounded to `rem` lanes) is raw (`5/6/7`) below `hi` or `'uninit` (`4`) below `lo`.
 func xavRsWordBadP(w int64, slot int64, rem int64, lo int64, hi int64) bool {
 	if ((w == 0) || (rem <= 0) || (slot >= hi)) {
 		return nil
 	} else {
 		c := (w & 7)
-		if ((c >= 4) || ((c == 3) && (slot < lo))) {
+		if ((c >= 5) || ((c == 4) && (slot < lo))) {
 			return true
 		} else {
 			return xavRsWordBadP(alShr(w, 3), alWrap((slot + 1)), alWrap((rem - 1)), lo, hi)
@@ -2382,14 +2442,52 @@ func xavInstNeedsUbndP(ins []any, op int64) bool {
 	}
 }
 
-// Single-pass CFG builder: builds flat block-range vector `(cons start end)`, block count, `l2b`, label list, and `need-ubnd`
-// directly without intermediate `bstarts`, `l2i`, `i2b`, or `(map-keys l2i)` sorting.
-func xavIndexFnLoop(insts []any, idx int64, curStart int64, nb int64, prevTerm bool, bacc []any, l2b XaiStrIntMap, llist []any, needUbnd bool) []any {
+// True when MIR instruction `ins` (opcode `op`) can read `cd.ptr60` or distinguish `'nfx` from `'nfx-nil`
+// (`and-rr`, non-tag `and-ri`, lock RMW, GPR->XMM, XMM/YMM loads, `mov-ripr`, writable-TC `mov-gsr`, or `'tcb` base load `gs:[0]`).
+// local
+func xavInstNeedsPtr60P(ins []any, op int64) bool {
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 17, 26, 72, 73, 74, 79, 81, 92, 95, 97, 106, 111, 114, 121, 126, 127, 134, 171:
+		return true
+	case 31:
+		return (pairp(alTail(ins)) &&
+			(!(alEqual(xavI1(ins), 4))) &&
+			pairp(alTail(alTail(ins))) &&
+			alTruthy(func() any {
+				imm := xavI2(ins)
+				return (!(numberp(imm) && (imm >= 0) && (imm <= 7)))
+			}()))
+	case 70:
+		return (pairp(alTail(ins)) && pairp(alTail(alTail(ins))) && alEqual(xavI2(ins), 0))
+	case 71:
+		return (pairp(alTail(ins)) &&
+			alTruthy(func() any {
+				off := xavI1(ins)
+				return (numberp(off) &&
+					(((off < 232) && (alWrap((off + 8)) > 216)) || ((off < 336) && (alWrap((off + 8)) > 328))))
+			}()))
+	default:
+		return nil
+	}
+}
+
+// Single-pass CFG builder: builds flat block-range vector `(cons start end)`, block count, `l2b`, label list, and
+// packed need bits (bit 0 = `need-ubnd`, bit 1 = `need-ptr60`) without intermediate `bstarts`/`l2i`/`i2b` sorting.
+func xavIndexFnLoop(insts []any, idx int64, curStart int64, nb int64, prevTerm bool, bacc []any, l2b XaiStrIntMap, llist []any, nfBits int64) []any {
 	if (insts == nil) {
 		hasTail := (curStart < idx)
 		bacc2 := func() any { if alTruthy(hasTail) { return alCons(alCons(curStart, idx), bacc) }; return bacc }()
 		nb2 := func() any { if alTruthy(hasTail) { return alWrap((nb + 1)) }; return nb }()
-		return []any{idx, alApply(vec, reverse(bacc2)), nb2, l2b, reverse(llist), needUbnd}
+		return []any{
+			idx,
+			alApply(vec, reverse(bacc2)),
+			nb2,
+			l2b,
+			reverse(llist),
+			(!((nfBits & 1) == 0)),
+			(!((nfBits & 2) == 0)),
+		}
 	} else {
 		ins := alHead(insts)
 		op := alHead(ins)
@@ -2401,14 +2499,15 @@ func xavIndexFnLoop(insts []any, idx int64, curStart int64, nb int64, prevTerm b
 		l2b1 := func() any { if alTruthy(isLbl) { return alPut(l2b, xavLblKey(xavI1(ins)), nb1) }; return l2b }()
 		llist1 := func() any { if alTruthy(isLbl) { return alCons(xavI1(ins), llist) }; return llist }()
 		termP := xavIsTermInstP(ins)
-		nu1 := alOr(needUbnd, func() any { return xavInstNeedsUbndP(ins, op) })
-		return xavIndexFnLoop(alTail(insts), alWrap((idx + 1)), cs1, nb1, termP, bacc1, l2b1, llist1, nu1)
+		nf1 := func() any { if (((nfBits & 1) == 0) && alTruthy(xavInstNeedsUbndP(ins, op))) { return (nfBits | 1) }; return nfBits }()
+		nf2 := func() any { if (((nf1 & 2) == 0) && alTruthy(xavInstNeedsPtr60P(ins, op))) { return (nf1 | 2) }; return nf1 }()
+		return xavIndexFnLoop(alTail(insts), alWrap((idx + 1)), cs1, nb1, termP, bacc1, l2b1, llist1, nf2)
 	}
 }
 
-// Build O(1) instruction vector, flat block vector, block count, `l2b` map, label list, and `need-ubnd` in one pass.
+// Build O(1) instruction vector, flat block vector, block count, `l2b`, label list, `need-ubnd`, and `need-ptr60` in one pass.
 func xavIndexFn(insts []any) []any {
-	res := xavIndexFnLoop(insts, 0, 0, 0, nil, nil, map[any]any{}, nil, nil)
+	res := xavIndexFnLoop(insts, 0, 0, 0, nil, nil, map[any]any{}, nil, 0)
 	return []any{
 		nth(0, res),
 		alApply(vec, insts),
@@ -2417,6 +2516,7 @@ func xavIndexFn(insts []any) []any {
 		nth(3, res),
 		nth(4, res),
 		nth(5, res),
+		nth(6, res),
 	}
 }
 

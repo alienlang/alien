@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 49 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 54 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -148,22 +148,26 @@ func xaBeX64TrampRestoreTc(offs any, idx any, baseOff any, acc any) any {
 	}
 }
 
-// Emit host gs: restoration sequence (restoring previous TC[70032] and host old_gs) using r10 = outer_c_rsp.
+// Emit host gs: restoration sequence (restoring previous TC[70032] and host old_gs) using r10 = outer_c_rsp;
+// skips wrgsbase / arch_prctl when old_gs == tc (already installed).
 func xaBeX64TrampEmitGsRestore(lprctl any, ldone any, acc any) any {
 	__th_1 := acc
 	__th_2 := alCons([]any{2, 11, 10, 128}, __th_1)
 	__th_3 := alCons([]any{71, 70032, 11}, __th_2)
 	__th_4 := alCons([]any{2, 6, 10, 112}, __th_3)
-	__th_5 := alCons([]any{16, 11, "rt_has_fsgsbase"}, __th_4)
-	__th_6 := alCons([]any{10, 11, 0}, __th_5)
-	__th_7 := alCons([]any{5, "e", lprctl}, __th_6)
-	__th_8 := alCons([]any{178, 6}, __th_7)
-	__th_9 := alCons([]any{7, ldone}, __th_8)
-	__th_10 := alCons([]any{0, lprctl}, __th_9)
-	__th_11 := alCons([]any{4, 0, 158}, __th_10)
-	__th_12 := alCons([]any{4, 7, 4097}, __th_11)
-	__th_13 := alCons([]any{53}, __th_12)
-	return alCons([]any{0, ldone}, __th_13)
+	__th_5 := alCons([]any{2, 11, 10, 120}, __th_4)
+	__th_6 := alCons([]any{22, 6, 11}, __th_5)
+	__th_7 := alCons([]any{5, "e", ldone}, __th_6)
+	__th_8 := alCons([]any{16, 11, "rt_has_fsgsbase"}, __th_7)
+	__th_9 := alCons([]any{10, 11, 0}, __th_8)
+	__th_10 := alCons([]any{5, "e", lprctl}, __th_9)
+	__th_11 := alCons([]any{178, 6}, __th_10)
+	__th_12 := alCons([]any{7, ldone}, __th_11)
+	__th_13 := alCons([]any{0, lprctl}, __th_12)
+	__th_14 := alCons([]any{4, 0, 158}, __th_13)
+	__th_15 := alCons([]any{4, 7, 4097}, __th_14)
+	__th_16 := alCons([]any{53}, __th_15)
+	return alCons([]any{0, ldone}, __th_16)
 }
 
 // Save only the incoming C GPR argument registers (0..ngpr-1) into [rsp + 0..40].
@@ -551,77 +555,261 @@ func xaBeX64EmitLibLifecycleWrappers(libPfx any) any {
 	}
 }
 
-// Emit the C-ABI `rt_thr_pthread_start(desc)` start routine that Linux --lib/.o runtime threads (pool workers,
-// actors, node readers) enter from pthread_create. desc is the {entry, arg, tc, host_gs} block rt_pal_spawn_thread
-// wrote at the top of the thread's stack mapping. Saves the C callee-saved registers, records the creator's real
-// host gs: base (desc+24; the gs: inherited through clone is the creator's Alien TC) in TC[70032], which call.ext
-// restores around C calls, installs gs: = tc (wrgsbase or arch_prctl), loads hp/hl, defaults the stack guard,
-// scrubs the root registers, runs entry(arg), restores the host gs:, and returns NULL to glibc so the thread exits
-// through glibc (TLS destructors, stack accounting) and stays joinable.
-func xaBeX64EmitPthreadStartTramp() any {
+// Link a newly started standalone pthread's TC (`rbx`) into `rt_sa_thr_head` under `rt_sa_thr_lock`.
+// local
+func xaBeX64PthreadSaLinkIr() any {
 	return []any{
-		[]any{0, "rt_thr_pthread_start"},
-		[]any{18, 3},
-		[]any{18, 5},
-		[]any{18, 12},
-		[]any{18, 13},
-		[]any{18, 14},
-		[]any{18, 15},
-		[]any{12, 4, 24},
-		[]any{3, 4, 8, 7},
-		[]any{2, 3, 7, 16},
-		[]any{3, 3, 0, 3},
-		[]any{2, 0, 7, 24},
-		[]any{3, 3, 70032, 0},
-		[]any{16, 11, "rt_has_fsgsbase"},
-		[]any{10, 11, 0},
-		[]any{5, "e", ".Lrt_thr_start_prctl"},
-		[]any{178, 3},
-		[]any{7, ".Lrt_thr_start_gs"},
-		[]any{0, ".Lrt_thr_start_prctl"},
-		[]any{4, 0, 158},
-		[]any{4, 7, 4097},
-		[]any{1, 6, 3},
-		[]any{53},
-		[]any{0, ".Lrt_thr_start_gs"},
-		[]any{70, 12, 16},
-		[]any{70, 13, 24},
-		[]any{70, 0, 504},
+		[]any{3, 3, 70088, 4},
+		[]any{15, 11, "rt_sa_thr_lock"},
+		[]any{0, ".Lrt_thr_sa_lk1"},
+		[]any{4, 0, 1},
+		[]any{73, 11, 0, 0},
+		[]any{28, 0, 0},
+		[]any{5, "e", ".Lrt_thr_sa_in"},
+		[]any{75},
+		[]any{7, ".Lrt_thr_sa_lk1"},
+		[]any{0, ".Lrt_thr_sa_in"},
+		[]any{16, 10, "rt_sa_thr_head"},
+		[]any{3, 3, 70096, 10},
+		[]any{142, 3, 70104, 0},
+		[]any{28, 10, 10},
+		[]any{5, "e", ".Lrt_thr_sa_h1"},
+		[]any{3, 10, 70104, 3},
+		[]any{0, ".Lrt_thr_sa_h1"},
+		[]any{17, "rt_sa_thr_head", 3},
+		[]any{142, 11, 0, 0},
+	}
+}
+
+// Unlink an exiting standalone pthread's TC (`rbx`) from `rt_sa_thr_head` under `rt_sa_thr_lock`.
+// local
+func xaBeX64PthreadSaUnlinkIr() any {
+	return []any{
+		[]any{15, 11, "rt_sa_thr_lock"},
+		[]any{0, ".Lrt_thr_sa_lk2"},
+		[]any{4, 0, 1},
+		[]any{73, 11, 0, 0},
+		[]any{28, 0, 0},
+		[]any{5, "e", ".Lrt_thr_sa_out"},
+		[]any{75},
+		[]any{7, ".Lrt_thr_sa_lk2"},
+		[]any{0, ".Lrt_thr_sa_out"},
+		[]any{2, 10, 3, 70104},
+		[]any{2, 9, 3, 70096},
+		[]any{28, 10, 10},
+		[]any{5, "e", ".Lrt_thr_sa_unh"},
+		[]any{3, 10, 70096, 9},
+		[]any{7, ".Lrt_thr_sa_unn"},
+		[]any{0, ".Lrt_thr_sa_unh"},
+		[]any{17, "rt_sa_thr_head", 9},
+		[]any{0, ".Lrt_thr_sa_unn"},
+		[]any{28, 9, 9},
+		[]any{5, "e", ".Lrt_thr_sa_done"},
+		[]any{3, 9, 70104, 10},
+		[]any{0, ".Lrt_thr_sa_done"},
+		[]any{142, 3, 70096, 0},
+		[]any{142, 3, 70104, 0},
+		[]any{142, 11, 0, 0},
+	}
+}
+
+// Emit SysV x86-64 pthread start trampoline (`rt_thr_pthread_start(void *desc)`), registering/unlinking the thread in
+// `rt_sa_thr_head` when `sa-p` (standalone object with export-c/ffi-callback) so standalone `rt_lib_enter` finds actors.
+func xaBeX64EmitPthreadStartTramp(saP any) any {
+	return xaAppendFast(
+		[]any{
+			[]any{0, "rt_thr_pthread_start"},
+			[]any{18, 3},
+			[]any{18, 5},
+			[]any{18, 12},
+			[]any{18, 13},
+			[]any{18, 14},
+			[]any{18, 15},
+			[]any{12, 4, 24},
+			[]any{3, 4, 8, 7},
+			[]any{2, 3, 7, 16},
+			[]any{3, 3, 0, 3},
+			[]any{2, 0, 7, 24},
+			[]any{3, 3, 70032, 0},
+			[]any{16, 11, "rt_has_fsgsbase"},
+			[]any{10, 11, 0},
+			[]any{5, "e", ".Lrt_thr_start_prctl"},
+			[]any{178, 3},
+			[]any{7, ".Lrt_thr_start_gs"},
+			[]any{0, ".Lrt_thr_start_prctl"},
+			[]any{4, 0, 158},
+			[]any{4, 7, 4097},
+			[]any{1, 6, 3},
+			[]any{53},
+			[]any{0, ".Lrt_thr_start_gs"},
+			[]any{70, 12, 16},
+			[]any{70, 13, 24},
+			[]any{70, 0, 504},
+			[]any{10, 0, 0},
+			[]any{5, "ne", ".Lrt_thr_start_slok"},
+			[]any{1, 0, 4},
+			[]any{12, 0, 262144},
+			[]any{71, 504, 0},
+			[]any{0, ".Lrt_thr_start_slok"},
+		},
+		xaAppendFast(
+			func() any { if alTruthy(saP) { return xaBeX64PthreadSaLinkIr() }; return nil }(),
+			xaAppendFast(
+				[]any{
+					[]any{2, 10, 4, 8},
+					[]any{2, 0, 10, 0},
+					[]any{2, 7, 10, 8},
+					[]any{4, 5, 0},
+					[]any{4, 3, 7},
+					[]any{4, 14, 7},
+					[]any{4, 15, 7},
+					[]any{59, 0},
+					[]any{70, 3, 0},
+				},
+				xaAppendFast(
+					func() any { if alTruthy(saP) { return xaBeX64PthreadSaUnlinkIr() }; return nil }(),
+					[]any{
+						[]any{2, 6, 3, 70032},
+						[]any{16, 11, "rt_has_fsgsbase"},
+						[]any{10, 11, 0},
+						[]any{5, "e", ".Lrt_thr_end_prctl"},
+						[]any{178, 6},
+						[]any{7, ".Lrt_thr_end_gs"},
+						[]any{0, ".Lrt_thr_end_prctl"},
+						[]any{4, 0, 158},
+						[]any{4, 7, 4097},
+						[]any{53},
+						[]any{0, ".Lrt_thr_end_gs"},
+						[]any{11, 4, 24},
+						[]any{19, 15},
+						[]any{19, 14},
+						[]any{19, 13},
+						[]any{19, 12},
+						[]any{19, 5},
+						[]any{19, 3},
+						[]any{163, 0, 0},
+						[]any{21},
+					},
+				),
+			),
+		),
+	)
+}
+
+// Emit SysV standalone `rt_lib_enter` stub: checks the main-thread stack anchor (`rt_sa_main_tc`/`rt_sa_main_sp_hi`)
+// lock-free and falls back to live spawned threads in `rt_sa_thr_head` under `rt_sa_thr_lock`, returning `old_gs` in
+// `rdx` and installing `gs: = tc` when needed (failing closed with 0 on foreign pthreads and before `main`).
+func xaBeX64StandaloneCbEnterSysvIr() any {
+	return []any{
+		[]any{0, "rt_lib_enter"},
+		[]any{16, 0, "rt_sa_main_tc"},
 		[]any{10, 0, 0},
-		[]any{5, "ne", ".Lrt_thr_start_slok"},
-		[]any{1, 0, 4},
-		[]any{12, 0, 262144},
-		[]any{71, 504, 0},
-		[]any{0, ".Lrt_thr_start_slok"},
-		[]any{2, 10, 4, 8},
-		[]any{2, 0, 10, 0},
-		[]any{2, 7, 10, 8},
-		[]any{4, 5, 0},
-		[]any{4, 3, 7},
-		[]any{4, 14, 7},
-		[]any{4, 15, 7},
-		[]any{59, 0},
-		[]any{70, 3, 0},
-		[]any{2, 6, 3, 70032},
+		[]any{5, "e", ".Lrt_sa_enter_fail"},
+		[]any{16, 1, "rt_sa_main_sp_hi"},
+		[]any{22, 4, 1},
+		[]any{5, "ae", ".Lrt_sa_enter_thr"},
+		[]any{2, 1, 0, 504},
+		[]any{12, 1, 65536},
+		[]any{5, "b", ".Lrt_sa_enter_ok"},
+		[]any{22, 4, 1},
+		[]any{5, "ae", ".Lrt_sa_enter_ok"},
+		[]any{0, ".Lrt_sa_enter_thr"},
+		[]any{16, 0, "rt_sa_thr_head"},
+		[]any{28, 0, 0},
+		[]any{5, "e", ".Lrt_sa_enter_fail"},
+		[]any{15, 11, "rt_sa_thr_lock"},
+		[]any{0, ".Lrt_sa_enter_lk"},
+		[]any{4, 1, 1},
+		[]any{73, 11, 0, 1},
+		[]any{28, 1, 1},
+		[]any{5, "e", ".Lrt_sa_enter_scan"},
+		[]any{75},
+		[]any{7, ".Lrt_sa_enter_lk"},
+		[]any{0, ".Lrt_sa_enter_scan"},
+		[]any{16, 0, "rt_sa_thr_head"},
+		[]any{0, ".Lrt_sa_enter_lp"},
+		[]any{28, 0, 0},
+		[]any{5, "e", ".Lrt_sa_enter_unlk_fail"},
+		[]any{2, 1, 0, 70088},
+		[]any{22, 4, 1},
+		[]any{5, "ae", ".Lrt_sa_enter_nxt"},
+		[]any{2, 1, 0, 504},
+		[]any{12, 1, 65536},
+		[]any{5, "b", ".Lrt_sa_enter_found"},
+		[]any{22, 4, 1},
+		[]any{5, "ae", ".Lrt_sa_enter_found"},
+		[]any{0, ".Lrt_sa_enter_nxt"},
+		[]any{2, 0, 0, 70096},
+		[]any{7, ".Lrt_sa_enter_lp"},
+		[]any{0, ".Lrt_sa_enter_found"},
+		[]any{142, 11, 0, 0},
+		[]any{0, ".Lrt_sa_enter_ok"},
 		[]any{16, 11, "rt_has_fsgsbase"},
 		[]any{10, 11, 0},
-		[]any{5, "e", ".Lrt_thr_end_prctl"},
-		[]any{178, 6},
-		[]any{7, ".Lrt_thr_end_gs"},
-		[]any{0, ".Lrt_thr_end_prctl"},
+		[]any{5, "e", ".Lrt_sa_enter_prctl"},
+		[]any{177, 2},
+		[]any{22, 2, 0},
+		[]any{5, "e", ".Lrt_sa_enter_ret"},
+		[]any{178, 0},
+		[]any{0, ".Lrt_sa_enter_ret"},
+		[]any{21},
+		[]any{0, ".Lrt_sa_enter_prctl"},
+		[]any{1, 8, 0},
+		[]any{12, 4, 16},
+		[]any{4, 0, 158},
+		[]any{4, 7, 4100},
+		[]any{1, 6, 4},
+		[]any{53},
+		[]any{2, 2, 4, 0},
+		[]any{22, 2, 8},
+		[]any{5, "e", ".Lrt_sa_enter_prdone"},
 		[]any{4, 0, 158},
 		[]any{4, 7, 4097},
+		[]any{1, 6, 8},
 		[]any{53},
-		[]any{0, ".Lrt_thr_end_gs"},
-		[]any{11, 4, 24},
-		[]any{19, 15},
-		[]any{19, 14},
-		[]any{19, 13},
-		[]any{19, 12},
-		[]any{19, 5},
-		[]any{19, 3},
-		[]any{163, 0, 0},
+		[]any{2, 2, 4, 0},
+		[]any{0, ".Lrt_sa_enter_prdone"},
+		[]any{1, 0, 8},
+		[]any{11, 4, 16},
 		[]any{21},
+		[]any{0, ".Lrt_sa_enter_unlk_fail"},
+		[]any{142, 11, 0, 0},
+		[]any{0, ".Lrt_sa_enter_fail"},
+		[]any{163, 0, 0},
+		[]any{163, 2, 2},
+		[]any{21},
+	}
+}
+
+// Emit tc-r15/Win64 standalone `rt_lib_enter` stub checking the registered main-thread stack range lock-free.
+func xaBeX64StandaloneCbEnterTcr15Ir() any {
+	return []any{
+		[]any{0, "rt_lib_enter"},
+		[]any{16, 0, "rt_sa_main_tc"},
+		[]any{10, 0, 0},
+		[]any{5, "e", ".Lrt_sa_enter_fail"},
+		[]any{16, 1, "rt_sa_main_sp_hi"},
+		[]any{22, 4, 1},
+		[]any{5, "ae", ".Lrt_sa_enter_fail"},
+		[]any{2, 1, 0, 504},
+		[]any{12, 1, 65536},
+		[]any{5, "b", ".Lrt_sa_enter_ok"},
+		[]any{22, 4, 1},
+		[]any{5, "b", ".Lrt_sa_enter_fail"},
+		[]any{0, ".Lrt_sa_enter_ok"},
+		[]any{21},
+		[]any{0, ".Lrt_sa_enter_fail"},
+		[]any{4, 0, 0},
+		[]any{21},
+	}
+}
+
+// Return the x86-64 IR instructions that store the main TC (`r15` under tc-r15/Win64, else `gs:[0]`) and main rsp.
+func xaBeX64SaAnchorIns(tcR15P any) any {
+	if alTruthy(tcR15P) {
+		return []any{[]any{17, "rt_sa_main_tc", 15}, []any{17, "rt_sa_main_sp_hi", 4}}
+	} else {
+		return []any{[]any{70, 0, 0}, []any{17, "rt_sa_main_tc", 0}, []any{17, "rt_sa_main_sp_hi", 4}}
 	}
 }
 
@@ -663,6 +851,8 @@ func xaBeX64EmitX64CMain(entryFnLbl any, nurseryBytes any) any {
 		[]any{2, 6, 4, 24},
 		[]any{53},
 		[]any{0, ".Lx64_cmain_gs_ok"},
+		[]any{2, 2, 4, 16},
+		[]any{71, 70032, 2},
 		[]any{1, 0, 4},
 		[]any{12, 0, 6291456},
 		[]any{71, 504, 0},
@@ -1556,6 +1746,7 @@ func xaBeX64EmitExportCTrampSysvV2(cSym any, alienFn any, params any, retTy any,
 	lDnOk := alCat(".Ltramp_dnok_", cSym)
 	lPrEr := alCat(".Ltramp_prer_", cSym)
 	lDnEr := alCat(".Ltramp_dner_", cSym)
+	lGsKeep := alCat(".Ltramp_gsk_", cSym)
 	a0Pre := func() any {
 		__th_1 := []any{[]any{0, cSym}}
 		__th_2 := alCons([]any{18, 3}, __th_1)
@@ -1588,12 +1779,15 @@ func xaBeX64EmitExportCTrampSysvV2(cSym any, alienFn any, params any, retTy any,
 			__th_3 := alCons([]any{3, 4, 120, 0}, __th_2)
 			__th_4 := alCons([]any{70, 11, 70032}, __th_3)
 			__th_5 := alCons([]any{3, 4, 128, 11}, __th_4)
-			__th_6 := alCons([]any{71, 70032, 2}, __th_5)
-			__th_7 := alCons([]any{70, 12, 70016}, __th_6)
-			__th_8 := alCons([]any{70, 13, 70024}, __th_7)
-			__th_9 := alCons([]any{4, 3, 7}, __th_8)
-			__th_10 := alCons([]any{4, 14, 7}, __th_9)
-			return alCons([]any{4, 15, 7}, __th_10)
+			__th_6 := alCons([]any{22, 2, 0}, __th_5)
+			__th_7 := alCons([]any{5, "e", lGsKeep}, __th_6)
+			__th_8 := alCons([]any{71, 70032, 2}, __th_7)
+			__th_9 := alCons([]any{0, lGsKeep}, __th_8)
+			__th_10 := alCons([]any{70, 12, 70016}, __th_9)
+			__th_11 := alCons([]any{70, 13, 70024}, __th_10)
+			__th_12 := alCons([]any{4, 3, 7}, __th_11)
+			__th_13 := alCons([]any{4, 14, 7}, __th_12)
+			return alCons([]any{4, 15, 7}, __th_13)
 		}
 	}()
 	a1 := func() any {

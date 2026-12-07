@@ -1301,6 +1301,7 @@ func xatCompilerModules() any {
 		"xa_comp_types_bipoly",
 		"xa_comp_types_apply",
 		"xa_comp_types_chk",
+		"xa_comp_types_strict",
 		"xa_comp_o2",
 		"xa_comp_o2_rewrite",
 		"xa_comp_o2_fbip",

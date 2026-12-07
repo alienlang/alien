@@ -2719,7 +2719,10 @@ def xa_rt_bss_buffer_p(lbl):
                                             al_equal(lbl, "rt_mmap_tab") or
                                             (
                                                 al_equal(lbl, "rt_uring_tab") or
-                                                (al_equal(lbl, "rt_pal_futex_table") or al_equal(lbl, "rt_lib_init_errbuf"))
+                                                (
+                                                    al_equal(lbl, "rt_pal_futex_table") or
+                                                    (al_equal(lbl, "rt_lib_init_errbuf") or al_equal(lbl, "rt_lib_pool_thr"))
+                                                )
                                             )
                                         )
                                     )
