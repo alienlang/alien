@@ -4217,7 +4217,7 @@ xa_be_a64_chk_one_inst_g2(Ins, Idx, Errs, Op) ->
             true -> Errs;
             false -> al_cons(("invalid svc/brk imm at #" ++ al_str(Idx)), Errs)
         end;
-        AlCase_9 when AlCase_9 =:= 'v-add'; AlCase_9 =:= 'v-sub'; AlCase_9 =:= 'v-mul'; AlCase_9 =:= 'v-mla'; AlCase_9 =:= 'v-cmeq'; AlCase_9 =:= 'v-cmgt'; AlCase_9 =:= 'v-fadd'; AlCase_9 =:= 'v-fsub'; AlCase_9 =:= 'v-fmul'; AlCase_9 =:= 'v-fmla'; AlCase_9 =:= 'v-fcmeq'; AlCase_9 =:= 'v-fcmgt'; AlCase_9 =:= 'v-orr'; AlCase_9 =:= 'v-and'; AlCase_9 =:= 'v-eor' -> case (al_truthy(xa_be_a64_chk_v_arr_p(Op, al_nth(1, Ins))) andalso
+        AlCase_9 when AlCase_9 =:= 'v-add'; AlCase_9 =:= 'v-sub'; AlCase_9 =:= 'v-mul'; AlCase_9 =:= 'v-mla'; AlCase_9 =:= 'v-smin'; AlCase_9 =:= 'v-smax'; AlCase_9 =:= 'v-cmeq'; AlCase_9 =:= 'v-cmgt'; AlCase_9 =:= 'v-fadd'; AlCase_9 =:= 'v-fsub'; AlCase_9 =:= 'v-fmul'; AlCase_9 =:= 'v-fmla'; AlCase_9 =:= 'v-fcmeq'; AlCase_9 =:= 'v-fcmgt'; AlCase_9 =:= 'v-orr'; AlCase_9 =:= 'v-and'; AlCase_9 =:= 'v-eor'; AlCase_9 =:= 'v-bsl' -> case (al_truthy(xa_be_a64_chk_v_arr_p(Op, al_nth(1, Ins))) andalso
             al_truthy(xa_be_a64_chk_reg31_p(al_nth(2, Ins))) andalso
             al_truthy(xa_be_a64_chk_reg31_p(al_nth(3, Ins))) andalso
             al_truthy(xa_be_a64_chk_reg31_p(al_nth(4, Ins)))) of
@@ -4284,14 +4284,14 @@ xa_be_a64_chk_one_inst_g2(Ins, Idx, Errs, Op) ->
 xa_be_a64_chk_v_arr_p(Op, Arr) ->
     case Op of
         AlCase_1 when AlCase_1 =:= 'v-fadd'; AlCase_1 =:= 'v-fsub'; AlCase_1 =:= 'v-fmul'; AlCase_1 =:= 'v-fmla'; AlCase_1 =:= 'v-fcmeq'; AlCase_1 =:= 'v-fcmgt' -> ((Arr =:= s2) orelse (Arr =:= s4) orelse (Arr =:= d2));
-        AlCase_2 when AlCase_2 =:= 'v-mul'; AlCase_2 =:= 'v-mla' -> ((Arr =:= b8) orelse
+        AlCase_2 when AlCase_2 =:= 'v-mul'; AlCase_2 =:= 'v-mla'; AlCase_2 =:= 'v-smin'; AlCase_2 =:= 'v-smax' -> ((Arr =:= b8) orelse
             (Arr =:= b16) orelse
             (Arr =:= h4) orelse
             (Arr =:= h8) orelse
             (Arr =:= s2) orelse
             (Arr =:= s4));
         AlCase_3 when AlCase_3 =:= 'v-addv'; AlCase_3 =:= 'v-sminv'; AlCase_3 =:= 'v-smaxv' -> ((Arr =:= b8) orelse (Arr =:= b16) orelse (Arr =:= h4) orelse (Arr =:= h8) orelse (Arr =:= s4));
-        AlCase_4 when AlCase_4 =:= 'v-orr'; AlCase_4 =:= 'v-and'; AlCase_4 =:= 'v-eor' -> ((Arr =:= b8) orelse (Arr =:= b16));
+        AlCase_4 when AlCase_4 =:= 'v-orr'; AlCase_4 =:= 'v-and'; AlCase_4 =:= 'v-eor'; AlCase_4 =:= 'v-bsl' -> ((Arr =:= b8) orelse (Arr =:= b16));
         _ -> ((Arr =:= b8) orelse
             (Arr =:= b16) orelse
             (Arr =:= h4) orelse

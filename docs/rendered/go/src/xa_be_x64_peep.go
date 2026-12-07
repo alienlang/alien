@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 77 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 79 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1002,7 +1002,7 @@ func xaBeX64PeepFlagSinkP(op any) any {
 func xaBeX64PeepFlagTranspP(op any) any {
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 0, 1, 2, 3, 4, 14, 15, 16, 17, 18, 19, 20, 34, 35, 36, 38, 39, 40, 41, 42, 43, 44, 187, 45, 188, 51, 191, 56, 70, 71, 79, 80, 81, 92, 93, 94, 95, 96, 97, 98, 114, 115, 120, 135, 136, 141, 142, 143, 144, 145, 148, 150, 151, 152, 168, 180, 181, 192, 193, 194, 195, 196, 197:
+	case 0, 1, 2, 3, 4, 14, 15, 16, 17, 18, 19, 20, 34, 35, 36, 38, 39, 40, 41, 42, 43, 44, 187, 45, 188, 51, 191, 56, 70, 71, 79, 80, 81, 92, 93, 94, 95, 96, 97, 98, 114, 115, 120, 135, 136, 141, 142, 143, 144, 145, 148, 150, 151, 152, 168, 180, 181, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206:
 		return true
 	default:
 		return nil
@@ -4182,5 +4182,24 @@ func xaBeX64CollectFnArities(blks any, i any, n any, fnLblMap any, m any) any {
 			}
 		}
 	}
+}
+
+// Frame facts `fr` for xa-air-ra-resolve-parcopy-fp: nil when the function has SIMD values (their 16-byte XMM moves
+// go through the frame scratch), else `(list "xmm15")` when the RA target reserves the free FP scratch `xmm15` (SysV
+// and Android x86-64), or `(list nil)` (Win64, where `xmm15` is callee-saved and only `r11` may break FP cycles).
+func xaBeX64ParcopyFpo(fr any) any {
+	if alTruthy(xaBeX64FrHasSimd(fr)) {
+		return nil
+	} else if alTruthy(xaBeX64XmmFreeP(fr, 15)) {
+		return []any{"xmm15"}
+	} else {
+		return []any{nil}
+	}
+}
+
+// Resolves the x86-64 parallel copy `pairs` of a call, entry, result or syscall setup with the frame facts of `fr`, so
+// its cycles break through registers instead of frame scratch slots (xa-air-ra-resolve-parcopy-fp).
+func xaBeX64ResolveParcopyFr(pairs any, fr any) any {
+	return xaAirRaResolveParcopyFp(pairs, "r11", xaBeX64ParcopyFpo(fr))
 }
 

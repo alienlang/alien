@@ -1187,13 +1187,13 @@ pub fn xa_be_x64_simd_lane_step(opstr: Val, ety: Val, off: Val, tmp0: Val, tmp1:
                 let __th_2 = xa_be_x64_emit(vec![ld_ins, 11, 5, d_c], __th_1);
                 xa_be_x64_emit(vec![23, 0, 11], __th_2)
             }
-        } } else { (if (opstr == "v.cmpgt") { xa_be_x64_simd_int_cmpgt(ety, s2) } else { {
+        } } else { (if (opstr == "v.cmpgt") { xa_be_x64_simd_int_cmpgt(ety, s2) } else { (if ((opstr == "v.min") || (opstr == "v.max")) { xa_be_x64_simd_int_minmax(opstr, ety, s2) } else { {
             let __th_1 = s2;
             let __th_2 = xa_be_x64_emit(vec![22, 0, 11], __th_1);
             let __th_3 = xa_be_x64_emit(vec![4, 0, 0], __th_2);
             let __th_4 = xa_be_x64_emit(vec![4, 11, -1], __th_3);
             xa_be_x64_emit(vec![76, "e", 0, 11], __th_4)
-        } }) }) }) });
+        } }) }) }) }) });
         if (ety == "i8") {
             xa_be_x64_emit(vec![39, 5, d_a, 0], s3)
         } else if (ety == "i16") {
@@ -1312,17 +1312,17 @@ pub fn xa_be_x64_emit_v_lane_op(opstr: Val, d0_xloc: Val, vty: Val, op_a: Val, o
     }
 }
 
-/// Lower v.add, v.sub, v.mul, v.cmpeq, v.cmpgt using native SSE2 when available, else lane emulation.
+/// Lower v.add, v.sub, v.mul, v.min, v.max, v.cmpeq, v.cmpgt using native SSE2 when available, else lane emulation.
 pub fn xa_be_x64_emit_v_binop(opstr: Val, d0_xloc: Val, args: Val, valtbl: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
     let op_a = nth(0, args);
     let op_b = nth(1, args);
     let vty = xa_air_v_op_type(op_a, valtbl);
     let vi = xa_be_x64_vec_info(vty);
     let ety = nth(0, vi);
-    let lanes = nth(1, vi);
-    let opc = (if ((ety == "f64") && (lanes == 2)) { (if (opstr == "v.add") { 99 } else { (if (opstr == "v.sub") { 194 } else { (if (opstr == "v.mul") { 100 } else { 0 }) }) }) } else { (if ((ety == "i64") && (lanes == 2)) { (if (opstr == "v.add") { 192 } else { (if (opstr == "v.sub") { 193 } else { 0 }) }) } else { (if ((ety == "i8") && (lanes == 16)) { (if (opstr == "v.add") { 179 } else { (if (opstr == "v.cmpeq") { 82 } else { (if (opstr == "v.cmpgt") { 181 } else { 0 }) }) }) } else { 0 }) }) });
-    if (opc > 0) {
-        xa_be_x64_emit_xmm_binop_ex(opc, d0_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st, (if (ety == "f64") { "f64" } else { "i64" }), None, true)
+    let tb = nth(3, vi);
+    let opc = (if (tb == 16) { xa_be_x64_v_binop_opc_16(opstr, ety) } else { None });
+    if (!opc.is_none()) {
+        xa_be_x64_emit_xmm_binop_ex(opc, d0_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st, (if al_truthy(&(xa_be_x64_v_float_p(ety))) { ety } else { "i64" }), None, true)
     } else {
         xa_be_x64_emit_v_lane_op(opstr, d0_xloc, vty, op_a, op_b, None, loc_map, vmap, fr, data_map, st)
     }
@@ -2078,57 +2078,7 @@ pub fn xa_be_x64_v_binop_opc(opstr: Val, ety: Val, tb: Val) -> Val {
             None
         }
     } else if (tb == 16) {
-        if (opstr == "v.add") {
-            if (ety == "f64") {
-                99
-            } else if (ety == "f32") {
-                169
-            } else if (ety == "i32") {
-                154
-            } else if (ety == "i64") {
-                192
-            } else if (ety == "i8") {
-                179
-            } else {
-                None
-            }
-        } else if (opstr == "v.sub") {
-            if (ety == "f64") {
-                194
-            } else if (ety == "i64") {
-                193
-            } else {
-                None
-            }
-        } else if (opstr == "v.mul") {
-            if (ety == "f64") {
-                100
-            } else if (ety == "f32") {
-                170
-            } else {
-                None
-            }
-        } else if (opstr == "v.cmpeq") {
-            if (ety == "i8") {
-                82
-            } else {
-                None
-            }
-        } else if (opstr == "v.cmpgt") {
-            if (ety == "i8") {
-                181
-            } else {
-                None
-            }
-        } else if (opstr == "v.or") {
-            83
-        } else if (opstr == "v.and") {
-            195
-        } else if (opstr == "v.xor") {
-            168
-        } else {
-            None
-        }
+        xa_be_x64_v_binop_opc_16(opstr, ety)
     } else {
         None
     }
@@ -2149,7 +2099,13 @@ pub fn xa_be_x64_v_fast_binop(opstr: Val, args: Val, d0_xloc: Val, d0_ty: Val, v
     let dx = xa_be_x64_op_xmm_id(d0_xloc);
     let ax = xa_be_x64_v_op_xid(op_a, loc_map, vmap, fr);
     let bx = xa_be_x64_v_op_xid(op_b, loc_map, vmap, fr);
-    if (opc.is_none() || (dx < 0) || (ax < 0) || (bx < 0)) {
+    if ((dx < 0) || (ax < 0) || (bx < 0)) {
+        None
+    } else if ((tb == 16) && (ety == "i32") && (opstr == "v.mul")) {
+        xa_be_x64_v_fast_i32_mul(dx, ax, bx, fr, st)
+    } else if ((tb == 16) && (ety == "i32") && ((opstr == "v.min") || (opstr == "v.max"))) {
+        xa_be_x64_v_fast_i32_minmax((opstr == "v.min"), dx, ax, bx, fr, st)
+    } else if opc.is_none() {
         None
     } else if (tb == 32) {
         if al_eq(opc, sym("vpcmpgtb")) {
@@ -2171,6 +2127,8 @@ pub fn xa_be_x64_v_fast_binop(opstr: Val, args: Val, d0_xloc: Val, d0_ty: Val, v
         xa_be_x64_emit(vec![opc, dx, bx], __th_2)
     } else if ((opstr == "v.cmpgt") ||
         (opstr == "v.sub") ||
+        (opstr == "v.min") ||
+        (opstr == "v.max") ||
         (al_truthy(&(xa_be_x64_v_float_p(ety))) &&
             (!((opstr == "v.or") || (opstr == "v.and") || (opstr == "v.xor"))))) {
         None
@@ -2276,36 +2234,8 @@ pub fn xa_be_x64_v_fast_broadcast(src_op: Val, d0_xloc: Val, d0_ty: Val, loc_map
         } else {
             None
         }
-    } else if ((tb == 16) && (ety == "i8")) {
-        let sg = xa_be_x64_sel_op_gpr(src_op, loc_map, vmap, fr);
-        if (sg < 0) {
-            None
-        } else {
-            let __th_1 = st;
-            let __th_2 = xa_be_x64_emit(vec![1, 11, sg], __th_1);
-            let __th_3 = xa_be_x64_emit(vec![31, 11, 255], __th_2);
-            let __th_4 = xa_be_x64_emit(vec![77, 11, 11, 16843009], __th_3);
-            let __th_5 = xa_be_x64_emit(vec![79, dx, 11], __th_4);
-            xa_be_x64_emit(vec![155, dx, dx, 0], __th_5)
-        }
-    } else if ((tb == 16) && (ety == "f64")) {
-        let sx = xa_be_x64_v_op_xid(src_op, loc_map, vmap, fr);
-        if (sx < 0) {
-            None
-        } else if (sx == dx) {
-            xa_be_x64_emit(vec![101, dx, dx], st)
-        } else {
-            let __th_1 = st;
-            let __th_2 = xa_be_x64_emit(vec![152, dx, sx], __th_1);
-            xa_be_x64_emit(vec![101, dx, dx], __th_2)
-        }
-    } else if ((tb == 16) && (ety == "f32")) {
-        let sx = xa_be_x64_v_op_xid(src_op, loc_map, vmap, fr);
-        if (sx < 0) {
-            None
-        } else {
-            xa_be_x64_emit(vec![155, dx, sx, 0], st)
-        }
+    } else if (tb == 16) {
+        xa_be_x64_v_fast_broadcast_16(ety, src_op, dx, loc_map, vmap, fr, st)
     } else {
         None
     }
@@ -2358,6 +2288,8 @@ pub fn xa_be_x64_emit_v_fast(opstr: Val, args: Val, d0_xloc: Val, d0_ty: Val, va
     } else if ((opstr == "v.add") ||
         (opstr == "v.sub") ||
         (opstr == "v.mul") ||
+        (opstr == "v.min") ||
+        (opstr == "v.max") ||
         (opstr == "v.cmpeq") ||
         (opstr == "v.cmpgt") ||
         (opstr == "v.or") ||
@@ -4227,6 +4159,8 @@ pub fn xa_be_x64_lower_inst_op_v(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st:
     } else if ((opstr == "v.add") ||
         (opstr == "v.sub") ||
         (opstr == "v.mul") ||
+        (opstr == "v.min") ||
+        (opstr == "v.max") ||
         (opstr == "v.cmpeq") ||
         (opstr == "v.cmpgt")) {
         xa_be_x64_emit_v_binop(opstr, d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)

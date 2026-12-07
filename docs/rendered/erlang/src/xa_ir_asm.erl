@@ -251,51 +251,63 @@ xa_op_id_m2(Op) ->
                                                     true -> 184;
                                                     false -> case (Op =:= "maxsd-xx") of
                                                         true -> 185;
-                                                        false -> case (Op =:= "mulpd-xx") of
-                                                            true -> 100;
-                                                            false -> case (Op =:= "movsd-xx") of
-                                                                true -> 94;
-                                                                false -> case (Op =:= "movsd-xm") of
-                                                                    true -> 95;
-                                                                    false -> case (Op =:= "movsd-mx") of
-                                                                        true -> 96;
-                                                                        false -> case (Op =:= "movupd-xm") of
-                                                                            true -> 97;
-                                                                            false -> case (Op =:= "movupd-mx") of
-                                                                                true -> 98;
-                                                                                false -> case (Op =:= "movss-xm") of
-                                                                                    true -> 114;
-                                                                                    false -> case (Op =:= "movss-mx") of
-                                                                                        true -> 115;
-                                                                                        false -> case (Op =:= "mulss-xx") of
-                                                                                            true -> 119;
-                                                                                            false -> case (Op =:= "mulps-xx") of
-                                                                                                true -> 170;
-                                                                                                false -> case (Op =:= "movsxd-rx32") of
-                                                                                                    true -> 120;
-                                                                                                    false -> case (Op =:= "mov-rm32") of
-                                                                                                        true -> 135;
-                                                                                                        false -> case (Op =:= "mov-mr32") of
-                                                                                                            true -> 136;
-                                                                                                            false -> case (Op =:= "movzx-rb") of
-                                                                                                                true -> 141;
-                                                                                                                false -> case (Op =:= "mov-mi64") of
-                                                                                                                    true -> 142;
-                                                                                                                    false -> case (Op =:= "movsx-rm16") of
-                                                                                                                        true -> 143;
-                                                                                                                        false -> case (Op =:= "mov-mr16") of
-                                                                                                                            true -> 144;
-                                                                                                                            false -> case (Op =:= "movsx-rr") of
-                                                                                                                                true -> 145;
-                                                                                                                                false -> case (Op =:= "mov-gsi64") of
-                                                                                                                                    true -> 150;
-                                                                                                                                    false -> case (Op =:= "movdqu-mx") of
-                                                                                                                                        true -> 151;
-                                                                                                                                        false -> case (Op =:= "movdqa-xx") of
-                                                                                                                                            true -> 152;
-                                                                                                                                            false -> case (Op =:= "movdqu-xrip") of
-                                                                                                                                                true -> 180;
-                                                                                                                                                false -> xa_op_id_bad(Op)
+                                                        false -> case (Op =:= "minps-xx") of
+                                                            true -> 200;
+                                                            false -> case (Op =:= "minpd-xx") of
+                                                                true -> 201;
+                                                                false -> case (Op =:= "maxps-xx") of
+                                                                    true -> 202;
+                                                                    false -> case (Op =:= "maxpd-xx") of
+                                                                        true -> 203;
+                                                                        false -> case (Op =:= "mulpd-xx") of
+                                                                            true -> 100;
+                                                                            false -> case (Op =:= "movsd-xx") of
+                                                                                true -> 94;
+                                                                                false -> case (Op =:= "movsd-xm") of
+                                                                                    true -> 95;
+                                                                                    false -> case (Op =:= "movsd-mx") of
+                                                                                        true -> 96;
+                                                                                        false -> case (Op =:= "movupd-xm") of
+                                                                                            true -> 97;
+                                                                                            false -> case (Op =:= "movupd-mx") of
+                                                                                                true -> 98;
+                                                                                                false -> case (Op =:= "movss-xm") of
+                                                                                                    true -> 114;
+                                                                                                    false -> case (Op =:= "movss-mx") of
+                                                                                                        true -> 115;
+                                                                                                        false -> case (Op =:= "mulss-xx") of
+                                                                                                            true -> 119;
+                                                                                                            false -> case (Op =:= "mulps-xx") of
+                                                                                                                true -> 170;
+                                                                                                                false -> case (Op =:= "movsxd-rx32") of
+                                                                                                                    true -> 120;
+                                                                                                                    false -> case (Op =:= "mov-rm32") of
+                                                                                                                        true -> 135;
+                                                                                                                        false -> case (Op =:= "mov-mr32") of
+                                                                                                                            true -> 136;
+                                                                                                                            false -> case (Op =:= "movzx-rb") of
+                                                                                                                                true -> 141;
+                                                                                                                                false -> case (Op =:= "mov-mi64") of
+                                                                                                                                    true -> 142;
+                                                                                                                                    false -> case (Op =:= "movsx-rm16") of
+                                                                                                                                        true -> 143;
+                                                                                                                                        false -> case (Op =:= "mov-mr16") of
+                                                                                                                                            true -> 144;
+                                                                                                                                            false -> case (Op =:= "movsx-rr") of
+                                                                                                                                                true -> 145;
+                                                                                                                                                false -> case (Op =:= "mov-gsi64") of
+                                                                                                                                                    true -> 150;
+                                                                                                                                                    false -> case (Op =:= "movdqu-mx") of
+                                                                                                                                                        true -> 151;
+                                                                                                                                                        false -> case (Op =:= "movdqa-xx") of
+                                                                                                                                                            true -> 152;
+                                                                                                                                                            false -> case (Op =:= "movdqu-xrip") of
+                                                                                                                                                                true -> 180;
+                                                                                                                                                                false -> xa_op_id_bad(Op)
+                                                                                                                                                            end
+                                                                                                                                                        end
+                                                                                                                                                    end
+                                                                                                                                                end
                                                                                                                                             end
                                                                                                                                         end
                                                                                                                                     end
@@ -367,15 +379,27 @@ xa_op_id_p(Op) ->
                                                                 true -> 193;
                                                                 false -> case (Op =:= "pand-xx") of
                                                                     true -> 195;
-                                                                    false -> case (Op =:= "pshufd-xxi") of
-                                                                        true -> 155;
-                                                                        false -> case (Op =:= "pshufb-xx") of
-                                                                            true -> 156;
-                                                                            false -> case (Op =:= "palignr-xxi") of
-                                                                                true -> 157;
-                                                                                false -> case (Op =:= "pxor-xx") of
-                                                                                    true -> 168;
-                                                                                    false -> xa_op_id_bad(Op)
+                                                                    false -> case (Op =:= "psubd-xx") of
+                                                                        true -> 199;
+                                                                        false -> case (Op =:= "pcmpgtd-xx") of
+                                                                            true -> 204;
+                                                                            false -> case (Op =:= "pmuludq-xx") of
+                                                                                true -> 205;
+                                                                                false -> case (Op =:= "punpckldq-xx") of
+                                                                                    true -> 206;
+                                                                                    false -> case (Op =:= "pshufd-xxi") of
+                                                                                        true -> 155;
+                                                                                        false -> case (Op =:= "pshufb-xx") of
+                                                                                            true -> 156;
+                                                                                            false -> case (Op =:= "palignr-xxi") of
+                                                                                                true -> 157;
+                                                                                                false -> case (Op =:= "pxor-xx") of
+                                                                                                    true -> 168;
+                                                                                                    false -> xa_op_id_bad(Op)
+                                                                                                end
+                                                                                            end
+                                                                                        end
+                                                                                    end
                                                                                 end
                                                                             end
                                                                         end
@@ -424,17 +448,20 @@ xa_op_id_s(Op) ->
                                                 true -> 87;
                                                 false -> case (Op =:= "subpd-xx") of
                                                     true -> 194;
-                                                    false -> case (Op =:= "sqrtsd-xx") of
-                                                        true -> 90;
-                                                        false -> case (Op =:= "setcc") of
-                                                            true -> 140;
-                                                            false -> case (Op =:= "sha256rnds2-xx") of
-                                                                true -> 158;
-                                                                false -> case (Op =:= "sha256msg1-xx") of
-                                                                    true -> 159;
-                                                                    false -> case (Op =:= "sha256msg2-xx") of
-                                                                        true -> 160;
-                                                                        false -> xa_op_id_bad(Op)
+                                                    false -> case (Op =:= "subps-xx") of
+                                                        true -> 198;
+                                                        false -> case (Op =:= "sqrtsd-xx") of
+                                                            true -> 90;
+                                                            false -> case (Op =:= "setcc") of
+                                                                true -> 140;
+                                                                false -> case (Op =:= "sha256rnds2-xx") of
+                                                                    true -> 158;
+                                                                    false -> case (Op =:= "sha256msg1-xx") of
+                                                                        true -> 159;
+                                                                        false -> case (Op =:= "sha256msg2-xx") of
+                                                                            true -> 160;
+                                                                            false -> xa_op_id_bad(Op)
+                                                                        end
                                                                     end
                                                                 end
                                                             end
@@ -2046,7 +2073,7 @@ xa_peep_o2_fold_lea(Prev, Ins, Op2, Acc, Rem) ->
 xa_peep_op_modifies_reg_p(Ins, Reg) ->
     Op = al_car(Ins),
     case Op of
-        AlCase_1 when AlCase_1 =:= 3; AlCase_1 =:= 10; AlCase_1 =:= 13; AlCase_1 =:= 17; AlCase_1 =:= 22; AlCase_1 =:= 28; AlCase_1 =:= 39; AlCase_1 =:= 41; AlCase_1 =:= 43; AlCase_1 =:= 45; AlCase_1 =:= 188; AlCase_1 =:= 190; AlCase_1 =:= 71; AlCase_1 =:= 75; AlCase_1 =:= 136; AlCase_1 =:= 142; AlCase_1 =:= 144; AlCase_1 =:= 150; AlCase_1 =:= 79; AlCase_1 =:= 81; AlCase_1 =:= 82; AlCase_1 =:= 83; AlCase_1 =:= 85; AlCase_1 =:= 86; AlCase_1 =:= 87; AlCase_1 =:= 88; AlCase_1 =:= 89; AlCase_1 =:= 90; AlCase_1 =:= 91; AlCase_1 =:= 92; AlCase_1 =:= 94; AlCase_1 =:= 95; AlCase_1 =:= 96; AlCase_1 =:= 97; AlCase_1 =:= 98; AlCase_1 =:= 99; AlCase_1 =:= 100; AlCase_1 =:= 101; AlCase_1 =:= 102; AlCase_1 =:= 105; AlCase_1 =:= 106; AlCase_1 =:= 107; AlCase_1 =:= 108; AlCase_1 =:= 109; AlCase_1 =:= 110; AlCase_1 =:= 111; AlCase_1 =:= 112; AlCase_1 =:= 113; AlCase_1 =:= 114; AlCase_1 =:= 115; AlCase_1 =:= 116; AlCase_1 =:= 117; AlCase_1 =:= 118; AlCase_1 =:= 119; AlCase_1 =:= 121; AlCase_1 =:= 122; AlCase_1 =:= 123; AlCase_1 =:= 124; AlCase_1 =:= 125; AlCase_1 =:= 126; AlCase_1 =:= 127; AlCase_1 =:= 128; AlCase_1 =:= 129; AlCase_1 =:= 130; AlCase_1 =:= 131; AlCase_1 =:= 133; AlCase_1 =:= 134; AlCase_1 =:= 161; AlCase_1 =:= 162; AlCase_1 =:= 164; AlCase_1 =:= 165; AlCase_1 =:= 166; AlCase_1 =:= 167; AlCase_1 =:= 168; AlCase_1 =:= 169; AlCase_1 =:= 170; AlCase_1 =:= 171; AlCase_1 =:= 172; AlCase_1 =:= 173; AlCase_1 =:= 174; AlCase_1 =:= 175; AlCase_1 =:= 176; AlCase_1 =:= 178; AlCase_1 =:= 179; AlCase_1 =:= 180; AlCase_1 =:= 181; AlCase_1 =:= 184; AlCase_1 =:= 185; AlCase_1 =:= 192; AlCase_1 =:= 193; AlCase_1 =:= 194; AlCase_1 =:= 195; AlCase_1 =:= 196; AlCase_1 =:= 197 -> nil;
+        AlCase_1 when AlCase_1 =:= 3; AlCase_1 =:= 10; AlCase_1 =:= 13; AlCase_1 =:= 17; AlCase_1 =:= 22; AlCase_1 =:= 28; AlCase_1 =:= 39; AlCase_1 =:= 41; AlCase_1 =:= 43; AlCase_1 =:= 45; AlCase_1 =:= 188; AlCase_1 =:= 190; AlCase_1 =:= 71; AlCase_1 =:= 75; AlCase_1 =:= 136; AlCase_1 =:= 142; AlCase_1 =:= 144; AlCase_1 =:= 150; AlCase_1 =:= 79; AlCase_1 =:= 81; AlCase_1 =:= 82; AlCase_1 =:= 83; AlCase_1 =:= 85; AlCase_1 =:= 86; AlCase_1 =:= 87; AlCase_1 =:= 88; AlCase_1 =:= 89; AlCase_1 =:= 90; AlCase_1 =:= 91; AlCase_1 =:= 92; AlCase_1 =:= 94; AlCase_1 =:= 95; AlCase_1 =:= 96; AlCase_1 =:= 97; AlCase_1 =:= 98; AlCase_1 =:= 99; AlCase_1 =:= 100; AlCase_1 =:= 101; AlCase_1 =:= 102; AlCase_1 =:= 105; AlCase_1 =:= 106; AlCase_1 =:= 107; AlCase_1 =:= 108; AlCase_1 =:= 109; AlCase_1 =:= 110; AlCase_1 =:= 111; AlCase_1 =:= 112; AlCase_1 =:= 113; AlCase_1 =:= 114; AlCase_1 =:= 115; AlCase_1 =:= 116; AlCase_1 =:= 117; AlCase_1 =:= 118; AlCase_1 =:= 119; AlCase_1 =:= 121; AlCase_1 =:= 122; AlCase_1 =:= 123; AlCase_1 =:= 124; AlCase_1 =:= 125; AlCase_1 =:= 126; AlCase_1 =:= 127; AlCase_1 =:= 128; AlCase_1 =:= 129; AlCase_1 =:= 130; AlCase_1 =:= 131; AlCase_1 =:= 133; AlCase_1 =:= 134; AlCase_1 =:= 161; AlCase_1 =:= 162; AlCase_1 =:= 164; AlCase_1 =:= 165; AlCase_1 =:= 166; AlCase_1 =:= 167; AlCase_1 =:= 168; AlCase_1 =:= 169; AlCase_1 =:= 170; AlCase_1 =:= 171; AlCase_1 =:= 172; AlCase_1 =:= 173; AlCase_1 =:= 174; AlCase_1 =:= 175; AlCase_1 =:= 176; AlCase_1 =:= 178; AlCase_1 =:= 179; AlCase_1 =:= 180; AlCase_1 =:= 181; AlCase_1 =:= 184; AlCase_1 =:= 185; AlCase_1 =:= 192; AlCase_1 =:= 193; AlCase_1 =:= 194; AlCase_1 =:= 195; AlCase_1 =:= 196; AlCase_1 =:= 197; AlCase_1 =:= 198; AlCase_1 =:= 199; AlCase_1 =:= 200; AlCase_1 =:= 201; AlCase_1 =:= 202; AlCase_1 =:= 203; AlCase_1 =:= 204; AlCase_1 =:= 205; AlCase_1 =:= 206 -> nil;
         AlCase_2 when AlCase_2 =:= 1; AlCase_2 =:= 2; AlCase_2 =:= 4; AlCase_2 =:= 11; AlCase_2 =:= 12; AlCase_2 =:= 14; AlCase_2 =:= 15; AlCase_2 =:= 16; AlCase_2 =:= 23; AlCase_2 =:= 24; AlCase_2 =:= 25; AlCase_2 =:= 26; AlCase_2 =:= 27; AlCase_2 =:= 29; AlCase_2 =:= 30; AlCase_2 =:= 31; AlCase_2 =:= 32; AlCase_2 =:= 33; AlCase_2 =:= 34; AlCase_2 =:= 35; AlCase_2 =:= 36; AlCase_2 =:= 37; AlCase_2 =:= 38; AlCase_2 =:= 40; AlCase_2 =:= 42; AlCase_2 =:= 44; AlCase_2 =:= 187; AlCase_2 =:= 56; AlCase_2 =:= 57; AlCase_2 =:= 58; AlCase_2 =:= 61; AlCase_2 =:= 62; AlCase_2 =:= 67; AlCase_2 =:= 69; AlCase_2 =:= 70; AlCase_2 =:= 77; AlCase_2 =:= 78; AlCase_2 =:= 189; AlCase_2 =:= 80; AlCase_2 =:= 84; AlCase_2 =:= 93; AlCase_2 =:= 120; AlCase_2 =:= 132; AlCase_2 =:= 135; AlCase_2 =:= 137; AlCase_2 =:= 183; AlCase_2 =:= 138; AlCase_2 =:= 139; AlCase_2 =:= 141; AlCase_2 =:= 143; AlCase_2 =:= 148; AlCase_2 =:= 163; AlCase_2 =:= 177 -> (al_nth(1, Ins) =:= Reg);
         AlCase_3 when AlCase_3 =:= 76; AlCase_3 =:= 140; AlCase_3 =:= 145 -> (al_nth(2, Ins) =:= Reg);
         _ -> true
@@ -2880,7 +2907,7 @@ xa_gcd_regpos(Op) ->
         AlCase_8 when AlCase_8 =:= 196; AlCase_8 =:= 197 -> [3];
         AlCase_9 when AlCase_9 =:= 41; AlCase_9 =:= 43; AlCase_9 =:= 45; AlCase_9 =:= 188; AlCase_9 =:= 190 -> [2, 3];
         AlCase_10 when AlCase_10 =:= 76; AlCase_10 =:= 145 -> [2, 3];
-        AlCase_11 when AlCase_11 =:= 81; AlCase_11 =:= 82; AlCase_11 =:= 83; AlCase_11 =:= 85; AlCase_11 =:= 86; AlCase_11 =:= 87; AlCase_11 =:= 88; AlCase_11 =:= 89; AlCase_11 =:= 90; AlCase_11 =:= 91; AlCase_11 =:= 94; AlCase_11 =:= 95; AlCase_11 =:= 96; AlCase_11 =:= 97; AlCase_11 =:= 98; AlCase_11 =:= 99; AlCase_11 =:= 100; AlCase_11 =:= 101; AlCase_11 =:= 102; AlCase_11 =:= 106; AlCase_11 =:= 107; AlCase_11 =:= 108; AlCase_11 =:= 109; AlCase_11 =:= 110; AlCase_11 =:= 111; AlCase_11 =:= 112; AlCase_11 =:= 113; AlCase_11 =:= 114; AlCase_11 =:= 115; AlCase_11 =:= 116; AlCase_11 =:= 117; AlCase_11 =:= 118; AlCase_11 =:= 119; AlCase_11 =:= 121; AlCase_11 =:= 122; AlCase_11 =:= 123; AlCase_11 =:= 124; AlCase_11 =:= 125; AlCase_11 =:= 126; AlCase_11 =:= 127; AlCase_11 =:= 128; AlCase_11 =:= 129; AlCase_11 =:= 130; AlCase_11 =:= 131; AlCase_11 =:= 133; AlCase_11 =:= 134; AlCase_11 =:= 151; AlCase_11 =:= 152; AlCase_11 =:= 153; AlCase_11 =:= 154; AlCase_11 =:= 155; AlCase_11 =:= 156; AlCase_11 =:= 157; AlCase_11 =:= 158; AlCase_11 =:= 159; AlCase_11 =:= 160; AlCase_11 =:= 161; AlCase_11 =:= 162; AlCase_11 =:= 164; AlCase_11 =:= 165; AlCase_11 =:= 166; AlCase_11 =:= 167; AlCase_11 =:= 168; AlCase_11 =:= 169; AlCase_11 =:= 170; AlCase_11 =:= 171; AlCase_11 =:= 172; AlCase_11 =:= 173; AlCase_11 =:= 174; AlCase_11 =:= 175; AlCase_11 =:= 176; AlCase_11 =:= 179; AlCase_11 =:= 180; AlCase_11 =:= 181; AlCase_11 =:= 184; AlCase_11 =:= 185; AlCase_11 =:= 192; AlCase_11 =:= 193; AlCase_11 =:= 194; AlCase_11 =:= 195 -> nil;
+        AlCase_11 when AlCase_11 =:= 81; AlCase_11 =:= 82; AlCase_11 =:= 83; AlCase_11 =:= 85; AlCase_11 =:= 86; AlCase_11 =:= 87; AlCase_11 =:= 88; AlCase_11 =:= 89; AlCase_11 =:= 90; AlCase_11 =:= 91; AlCase_11 =:= 94; AlCase_11 =:= 95; AlCase_11 =:= 96; AlCase_11 =:= 97; AlCase_11 =:= 98; AlCase_11 =:= 99; AlCase_11 =:= 100; AlCase_11 =:= 101; AlCase_11 =:= 102; AlCase_11 =:= 106; AlCase_11 =:= 107; AlCase_11 =:= 108; AlCase_11 =:= 109; AlCase_11 =:= 110; AlCase_11 =:= 111; AlCase_11 =:= 112; AlCase_11 =:= 113; AlCase_11 =:= 114; AlCase_11 =:= 115; AlCase_11 =:= 116; AlCase_11 =:= 117; AlCase_11 =:= 118; AlCase_11 =:= 119; AlCase_11 =:= 121; AlCase_11 =:= 122; AlCase_11 =:= 123; AlCase_11 =:= 124; AlCase_11 =:= 125; AlCase_11 =:= 126; AlCase_11 =:= 127; AlCase_11 =:= 128; AlCase_11 =:= 129; AlCase_11 =:= 130; AlCase_11 =:= 131; AlCase_11 =:= 133; AlCase_11 =:= 134; AlCase_11 =:= 151; AlCase_11 =:= 152; AlCase_11 =:= 153; AlCase_11 =:= 154; AlCase_11 =:= 155; AlCase_11 =:= 156; AlCase_11 =:= 157; AlCase_11 =:= 158; AlCase_11 =:= 159; AlCase_11 =:= 160; AlCase_11 =:= 161; AlCase_11 =:= 162; AlCase_11 =:= 164; AlCase_11 =:= 165; AlCase_11 =:= 166; AlCase_11 =:= 167; AlCase_11 =:= 168; AlCase_11 =:= 169; AlCase_11 =:= 170; AlCase_11 =:= 171; AlCase_11 =:= 172; AlCase_11 =:= 173; AlCase_11 =:= 174; AlCase_11 =:= 175; AlCase_11 =:= 176; AlCase_11 =:= 179; AlCase_11 =:= 180; AlCase_11 =:= 181; AlCase_11 =:= 184; AlCase_11 =:= 185; AlCase_11 =:= 192; AlCase_11 =:= 193; AlCase_11 =:= 194; AlCase_11 =:= 195; AlCase_11 =:= 198; AlCase_11 =:= 199; AlCase_11 =:= 200; AlCase_11 =:= 201; AlCase_11 =:= 202; AlCase_11 =:= 203; AlCase_11 =:= 204; AlCase_11 =:= 205; AlCase_11 =:= 206 -> nil;
         _ -> unk
     end.
 
@@ -4275,6 +4302,15 @@ xa_gas_inst_high(Op, Ins) ->
         193 -> xa_gas_xx("  psubq ", al_nth(1, Ins), al_nth(2, Ins));
         194 -> xa_gas_xx("  subpd ", al_nth(1, Ins), al_nth(2, Ins));
         195 -> xa_gas_xx("  pand ", al_nth(1, Ins), al_nth(2, Ins));
+        198 -> xa_gas_xx("  subps ", al_nth(1, Ins), al_nth(2, Ins));
+        199 -> xa_gas_xx("  psubd ", al_nth(1, Ins), al_nth(2, Ins));
+        200 -> xa_gas_xx("  minps ", al_nth(1, Ins), al_nth(2, Ins));
+        201 -> xa_gas_xx("  minpd ", al_nth(1, Ins), al_nth(2, Ins));
+        202 -> xa_gas_xx("  maxps ", al_nth(1, Ins), al_nth(2, Ins));
+        203 -> xa_gas_xx("  maxpd ", al_nth(1, Ins), al_nth(2, Ins));
+        204 -> xa_gas_xx("  pcmpgtd ", al_nth(1, Ins), al_nth(2, Ins));
+        205 -> xa_gas_xx("  pmuludq ", al_nth(1, Ins), al_nth(2, Ins));
+        206 -> xa_gas_xx("  punpckldq ", al_nth(1, Ins), al_nth(2, Ins));
         186 -> case al_nth(1, Ins) of
             0 -> "  lfence\n";
             1 -> "  sfence\n";

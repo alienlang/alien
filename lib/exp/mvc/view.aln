@@ -1,7 +1,23 @@
-;;; Compile-time HTML DSL. Straight-line builder operations share a single flat let*.
+;;; Compile-time HTML DSL. defview/deflayout compile to one static exp.web.html direct program (adjacent static
+;;; markup fused at expansion time) streamed into a single !strbuf by html-dx-render; views using forms it does not
+;;; cover, and mvc-html, use builder programs whose straight-line operations share a single flat let*.
 (module exp.mvc.view
-  (export defview deflayout mvc-html mvc__fold-html mvc__with-live-root)
+  (export defview deflayout mvc-html mvc__fold-html mvc__with-live-root mvc__dx-loop mvc__dx-no-strs mvc__dx-no-kids)
   (import exp.web.html :as html)
+
+  ;; Frames of a direct-program repeat: one per item, in order.
+  (def- (dx-map a !e) ((xs (list a)) (f (fn (a) html/DxFrame !e)) (acc (list html/DxFrame))) -> (list html/DxFrame) !e
+    (if (null xs) (reverse acc) (dx-map (cdr xs) f (cons (funcall f (car xs)) acc))))
+
+  ;; Direct-program (:for ...) kid: the body frame of every item.
+  (def (mvc__dx-loop a !e) ((xs (list a)) (f (fn (a) html/DxFrame !e))) -> html/DxKid !e
+    (html/DxRep (dx-map xs f nil)))
+
+  ;; Empty operand strings of a direct-program frame.
+  (def mvc__dx-no-strs () -> (vec str) (vec))
+
+  ;; Empty kids of a direct-program frame.
+  (def mvc__dx-no-kids () -> (vec html/DxKid) (vec))
 
   (def (mvc__fold-html a !e) ((items (list a)) (acc html/SafeHtmlBuilder)
       (step (fn (a html/SafeHtmlBuilder) html/SafeHtmlBuilder !e))) -> html/SafeHtmlBuilder !e
@@ -203,6 +219,124 @@
       (let ((out (chain-binds steps init seed path 1 nil)))
         `(let* ,(car out) ,(cdr out)))))
 
+  ;; Direct-compiler frame state: program pieces, operand string and kid forms and condition bindings (all newest
+  ;; first), static open-element stack, deepest static nesting and the binding name prefix.
+  (def- dx-new (stack prefix) (list nil nil nil nil stack (len stack) prefix))
+
+  ;; State s with field k replaced by v.
+  (def- dx-set (s k v) (if (= k 0) (cons v (cdr s)) (cons (car s) (dx-set (cdr s) (- k 1) v))))
+
+  ;; Append program text p to state s.
+  (def- dx-prog (s p) (dx-set s 0 (cons p (nth 0 s))))
+
+  ;; Append an operand-string hole for form x: (state . hole-code-string).
+  (def- dx-hole (s x)
+    (cons (dx-set s 1 (cons x (nth 1 s))) (pc (len (nth 1 s)))))
+
+  ;; Append a kid form x: (state . kid-code-string).
+  (def- dx-add-kid (s x)
+    (cons (dx-set s 2 (cons x (nth 2 s))) (pc (len (nth 2 s)))))
+
+  ;; Push tag on the static stack, raising the deepest nesting.
+  (def- dx-push (s tag)
+    (let* ((st (cons tag (nth 4 s))) (s1 (dx-set s 4 st)))
+      (if (> (len st) (nth 5 s1)) (dx-set s1 5 (len st)) s1)))
+
+  ;; Frame constructor form of a finished state.
+  (def- dx-frame-form (s)
+    (let* ((strs (if (null (nth 1 s)) '(exp.mvc.view/mvc__dx-no-strs) (cons 'vec (reverse (nth 1 s)))))
+           (kids (if (null (nth 2 s)) '(exp.mvc.view/mvc__dx-no-kids) (cons 'vec (reverse (nth 2 s)))))
+           (call (list 'exp.web.html/html-dx-frame strs kids)))
+      (if (null (nth 3 s)) call (list 'let* (reverse (nth 3 s)) call))))
+
+  ;; Compile a nested body into a repeat kid: kid-form is given the body frame form. nil when unsupported.
+  (def- dx-nested (s steps wrap)
+    (let ((sub (dx-steps steps (dx-new (nth 4 s) (cat (nth 6 s) "_" (str (len (nth 2 s))))))))
+      (if (or (null sub) (not (equal (nth 4 sub) (nth 4 s)))) nil
+        (let* ((pr (dx-add-kid s (funcall wrap (dx-frame-form sub))))
+               (s1 (dx-prog (car pr) (cat "[" (cdr pr) (apply cat (reverse (nth 0 sub))) "]"))))
+          (if (> (nth 5 sub) (nth 5 s1)) (dx-set s1 5 (nth 5 sub)) s1)))))
+
+  ;; Compile a :branch: one 0/1-frame repeat per non-empty arm, the condition bound once in this frame under a name
+  ;; derived from the expansion's auto-gensym prefix, so it never shadows a view parameter.
+  (def- dx-branch (s step)
+    (let* ((g (sym (cat (nth 6 s) "-c" (str (len (nth 3 s))))))
+           (s1 (dx-set s 3 (cons (list g (nth 1 step)) (nth 3 s))))
+           (s2 (if (null (nth 2 step)) s1
+                 (dx-nested s1 (nth 2 step)
+                   (lambda (f) `(if ,g (exp.web.html/DxRep (list ,f)) (exp.web.html/DxRep nil)))))))
+      (cond ((null s2) nil)
+            ((null (nth 3 step)) s2)
+            (t (dx-nested s2 (nth 3 step)
+                 (lambda (f) `(if ,g (exp.web.html/DxRep nil) (exp.web.html/DxRep (list ,f)))))))))
+
+  ;; Inline literal of a string constant x (two length codes, then its bytes), or nil when x is not one.
+  (def- dx-inline (x)
+    (if (and (stringp x) (<= (len x) 8280)) (cat (pc (fx/ (len x) 91)) (pc (fxmod (len x) 91)) x) nil))
+
+  ;; Compile one attribute step with plain/URL opcode op ("a"/"u"; "s"/"S" for a string constant value) and name nm.
+  (def- dx-attr (s op nm v)
+    (let ((code (html/html-prog-attr-code nm)) (lit (dx-inline v)))
+      (cond ((< code 0) nil)
+            (lit (dx-prog s (cat (if (equal op "a") "s" "S") (pc code) lit)))
+            (t (let ((pr (dx-hole s v))) (dx-prog (car pr) (cat op (pc code) (cdr pr))))))))
+
+  ;; Compile one builder step into state s, or nil when the direct program does not cover it.
+  (def- dx-step (s step)
+    (let ((h (car step)) (args (cdr step)))
+      (cond
+        ((eq h ':branch) (dx-branch s step))
+        ((eq h ':bind)
+         (dx-nested s (nth 3 step) (lambda (f) `(exp.web.html/DxRep (list (,(nth 1 step) ,(nth 2 step) ,f))))))
+        ((eq h ':loop)
+         (dx-nested s (nth 3 step)
+           (lambda (f) `(exp.mvc.view/mvc__dx-loop ,(nth 2 step) (lambda (,(nth 1 step)) -> exp.web.html/DxFrame ,f)))))
+        ((not (symbolp h)) nil)
+        ((eq h (html-op "open"))
+         (let ((code (html/html-prog-tag-code (nth 1 (car args)))))
+           (if (< code 0) nil (dx-push (dx-prog s (cat "o" (pc code))) (nth 1 (car args))))))
+        ((eq h (html-op "end-open"))
+         (let ((st (nth 4 s)))
+           (dx-prog (if (and (pairp st) (html/html-void-tag-p (car st))) (dx-set s 4 (cdr st)) s) "e")))
+        ((eq h (html-op "close")) (if (null (nth 4 s)) nil (dx-prog (dx-set s 4 (cdr (nth 4 s))) "c")))
+        ((and (eq h (html-op "text")) (dx-inline (car args))) (dx-prog s (cat "x" (dx-inline (car args)))))
+        ((eq h (html-op "text")) (let ((pr (dx-hole s (car args)))) (dx-prog (car pr) (cat "t" (cdr pr)))))
+        ((eq h (html-op "int"))
+         (let ((pr (dx-hole s (list 'exp.web.html/html-int-text (car args))))) (dx-prog (car pr) (cat "t" (cdr pr)))))
+        ((eq h (html-op "attr")) (dx-attr s "a" (nth 1 (car args)) (nth 1 args)))
+        ((eq h (html-op "attr-url")) (dx-attr s "u" (nth 1 (car args)) (nth 1 args)))
+        ((eq h (html-op "attr-id")) (dx-attr s "a" 'id (car args)))
+        ((or (eq h (html-op "data")) (eq h (html-op "aria")))
+         (let* ((p1 (dx-hole s (car args))) (p2 (dx-hole (car p1) (nth 1 args))))
+           (dx-prog (car p2) (cat (if (eq h (html-op "data")) "d" "r") (cdr p1) (cdr p2)))))
+        ((eq h (html-op "doctype")) (dx-prog s "!"))
+        ((eq h (html-op "embed"))
+         (let ((pr (dx-add-kid s (list 'exp.web.html/DxDoc (car args))))) (dx-prog (car pr) (cat "m" (cdr pr)))))
+        (t nil))))
+
+  ;; Compile steps into s (nil when unsupported, or past 91 operands or kids in one frame).
+  (def- dx-steps (steps s)
+    (cond ((null s) nil)
+          ((or (> (len (nth 1 s)) 91) (> (len (nth 2 s)) 91)) nil)
+          ((null steps) s)
+          (t (dx-steps (cdr steps) (dx-step s (car steps))))))
+
+  ;; True iff steps contain a (:for ...) repeat at any level (sizes the output buffer).
+  (def- dx-loop-p (steps)
+    (and (pairp steps)
+         (or (eq (car (car steps)) ':loop)
+             (and (eq (car (car steps)) ':branch) (or (dx-loop-p (nth 2 (car steps))) (dx-loop-p (nth 3 (car steps)))))
+             (and (eq (car (car steps)) ':bind) (dx-loop-p (nth 3 (car steps))))
+             (dx-loop-p (cdr steps)))))
+
+  ;; A defview/deflayout body: one direct program when every form is covered, nesting stays below 128 and the
+  ;; elements balance; otherwise the builder-program document.
+  (def- direct-document (body seed content)
+    (let* ((steps (forms->steps body nil content)) (s (dx-steps steps (dx-new nil (cat (str seed) "-dx")))))
+      (if (and s (null (nth 4 s)) (< (nth 5 s) 127))
+        `(exp.web.html/html-dx-render ,(apply cat (reverse (nth 0 s))) ,(dx-frame-form s) ,(if (dx-loop-p steps) 8192 512))
+        (document body seed content))))
+
   (def- document (body seed content)
     `(exp.web.html/html-sb-finish
        ,(emit-chain (batch-steps (forms->steps body nil content) nil "" nil nil) '(exp.web.html/html-builder-new) seed "")))
@@ -211,9 +345,9 @@
     (document body `builder# nil))
 
   (defmacro defview (name params &rest body)
-    `(def ,name ,params -> exp.web.html/SafeHtml ,(document body `builder# nil)))
+    `(def ,name ,params -> exp.web.html/SafeHtml ,(direct-document body `builder# nil)))
 
   (defmacro deflayout (name params &rest body)
     (let ((content `content#))
       `(def ,name (,@params (,content exp.web.html/SafeHtml)) -> exp.web.html/SafeHtml
-         ,(document body `builder# content)))))
+         ,(direct-document body `builder# content)))))

@@ -1420,11 +1420,14 @@ xa_be_x64_simd_lane_step(Opstr, Ety, Off, Tmp0, Tmp1, Tmp2, Tx, T2, St) ->
                         end;
                         false -> case (Opstr =:= "v.cmpgt") of
                             true -> xa_be_x64_simd_int_cmpgt(Ety, S2);
-                            false -> _Th1_10 = S2,
-                            _Th2_10 = xa_be_x64_emit([22, 0, 11], _Th1_10),
-                            _Th3_8 = xa_be_x64_emit([4, 0, 0], _Th2_10),
-                            _Th4_8 = xa_be_x64_emit([4, 11, -1], _Th3_8),
-                            xa_be_x64_emit([76, "e", 0, 11], _Th4_8)
+                            false -> case ((Opstr =:= "v.min") orelse (Opstr =:= "v.max")) of
+                                true -> xa_be_x64_simd_int_minmax(Opstr, Ety, S2);
+                                false -> _Th1_10 = S2,
+                                _Th2_10 = xa_be_x64_emit([22, 0, 11], _Th1_10),
+                                _Th3_8 = xa_be_x64_emit([4, 0, 0], _Th2_10),
+                                _Th4_8 = xa_be_x64_emit([4, 11, -1], _Th3_8),
+                                xa_be_x64_emit([76, "e", 0, 11], _Th4_8)
+                            end
                         end
                     end
                 end
@@ -1543,49 +1546,19 @@ xa_be_x64_emit_v_lane_op(Opstr, D0Xloc, Vty, OpA, OpB, OpC, LocMap, Vmap, Fr, Da
         false -> xa_be_x64_mov_xloc(D0Xloc, al_cons('mem-simd', Tmp0), Fr, S6)
     end.
 
-%% Lower v.add, v.sub, v.mul, v.cmpeq, v.cmpgt using native SSE2 when available, else lane emulation.
+%% Lower v.add, v.sub, v.mul, v.min, v.max, v.cmpeq, v.cmpgt using native SSE2 when available, else lane emulation.
 xa_be_x64_emit_v_binop(Opstr, D0Xloc, Args, Valtbl, LocMap, Vmap, Fr, DataMap, St) ->
     OpA = al_nth(0, Args),
     OpB = al_nth(1, Args),
     Vty = xa_air_v_op_type(OpA, Valtbl),
     Vi = xa_be_x64_vec_info(Vty),
     Ety = al_nth(0, Vi),
-    Lanes = al_nth(1, Vi),
-    Opc = case ((Ety =:= "f64") andalso (Lanes =:= 2)) of
-        true -> case (Opstr =:= "v.add") of
-            true -> 99;
-            false -> case (Opstr =:= "v.sub") of
-                true -> 194;
-                false -> case (Opstr =:= "v.mul") of
-                    true -> 100;
-                    false -> 0
-                end
-            end
-        end;
-        false -> case ((Ety =:= "i64") andalso (Lanes =:= 2)) of
-            true -> case (Opstr =:= "v.add") of
-                true -> 192;
-                false -> case (Opstr =:= "v.sub") of
-                    true -> 193;
-                    false -> 0
-                end
-            end;
-            false -> case ((Ety =:= "i8") andalso (Lanes =:= 16)) of
-                true -> case (Opstr =:= "v.add") of
-                    true -> 179;
-                    false -> case (Opstr =:= "v.cmpeq") of
-                        true -> 82;
-                        false -> case (Opstr =:= "v.cmpgt") of
-                            true -> 181;
-                            false -> 0
-                        end
-                    end
-                end;
-                false -> 0
-            end
-        end
+    Tb = al_nth(3, Vi),
+    Opc = case (Tb =:= 16) of
+        true -> xa_be_x64_v_binop_opc_16(Opstr, Ety);
+        false -> nil
     end,
-    case (Opc > 0) of
+    case (not (Opc =:= nil orelse Opc =:= [])) of
         true ->
             xa_be_x64_emit_xmm_binop_ex(
                 Opc,
@@ -1597,8 +1570,8 @@ xa_be_x64_emit_v_binop(Opstr, D0Xloc, Args, Valtbl, LocMap, Vmap, Fr, DataMap, S
                 Fr,
                 DataMap,
                 St,
-                case (Ety =:= "f64") of
-                    true -> "f64";
+                case al_truthy(xa_be_x64_v_float_p(Ety)) of
+                    true -> Ety;
                     false -> "i64"
                 end,
                 nil,
@@ -2546,64 +2519,7 @@ xa_be_x64_v_binop_opc(Opstr, Ety, Tb) ->
             end
         end;
         false -> case (Tb =:= 16) of
-            true -> case (Opstr =:= "v.add") of
-                true -> case (Ety =:= "f64") of
-                    true -> 99;
-                    false -> case (Ety =:= "f32") of
-                        true -> 169;
-                        false -> case (Ety =:= "i32") of
-                            true -> 154;
-                            false -> case (Ety =:= "i64") of
-                                true -> 192;
-                                false -> case (Ety =:= "i8") of
-                                    true -> 179;
-                                    false -> nil
-                                end
-                            end
-                        end
-                    end
-                end;
-                false -> case (Opstr =:= "v.sub") of
-                    true -> case (Ety =:= "f64") of
-                        true -> 194;
-                        false -> case (Ety =:= "i64") of
-                            true -> 193;
-                            false -> nil
-                        end
-                    end;
-                    false -> case (Opstr =:= "v.mul") of
-                        true -> case (Ety =:= "f64") of
-                            true -> 100;
-                            false -> case (Ety =:= "f32") of
-                                true -> 170;
-                                false -> nil
-                            end
-                        end;
-                        false -> case (Opstr =:= "v.cmpeq") of
-                            true -> case (Ety =:= "i8") of
-                                true -> 82;
-                                false -> nil
-                            end;
-                            false -> case (Opstr =:= "v.cmpgt") of
-                                true -> case (Ety =:= "i8") of
-                                    true -> 181;
-                                    false -> nil
-                                end;
-                                false -> case (Opstr =:= "v.or") of
-                                    true -> 83;
-                                    false -> case (Opstr =:= "v.and") of
-                                        true -> 195;
-                                        false -> case (Opstr =:= "v.xor") of
-                                            true -> 168;
-                                            false -> nil
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end;
+            true -> xa_be_x64_v_binop_opc_16(Opstr, Ety);
             false -> nil
         end
     end.
@@ -2623,34 +2539,45 @@ xa_be_x64_v_fast_binop(Opstr, Args, D0Xloc, D0Ty, Valtbl, LocMap, Vmap, Fr, St) 
     Dx = xa_be_x64_op_xmm_id(D0Xloc),
     Ax = xa_be_x64_v_op_xid(OpA, LocMap, Vmap, Fr),
     Bx = xa_be_x64_v_op_xid(OpB, LocMap, Vmap, Fr),
-    case ((Opc =:= nil orelse Opc =:= []) orelse (Dx < 0) orelse (Ax < 0) orelse (Bx < 0)) of
+    case ((Dx < 0) orelse (Ax < 0) orelse (Bx < 0)) of
         true -> nil;
-        false -> case (Tb =:= 32) of
-            true -> case (Opc =:= vpcmpgtb) of
-                true -> xa_be_x64_emit([46, xa_be_x64_vpcmpgtb_q64(Dx, Ax, Bx)], St);
-                false -> case (Opc =:= vpcmpgtd) of
-                    true -> xa_be_x64_emit([46, xa_be_x64_vpcmpgtd_q64(Dx, Ax, Bx)], St);
-                    false -> case (Opc =:= vcmpeqpd) of
-                        true -> xa_be_x64_emit([46, xa_be_x64_vcmppd_q64(Dx, Ax, Bx, 0)], St);
-                        false -> case (Opc =:= vcmpgtpd) of
-                            true -> xa_be_x64_emit([46, xa_be_x64_vcmppd_q64(Dx, Bx, Ax, 1)], St);
-                            false -> xa_be_x64_emit([Opc, Dx, Ax, Bx], St)
+        false -> case ((Tb =:= 16) andalso (Ety =:= "i32") andalso (Opstr =:= "v.mul")) of
+            true -> xa_be_x64_v_fast_i32_mul(Dx, Ax, Bx, Fr, St);
+            false -> case ((Tb =:= 16) andalso (Ety =:= "i32") andalso ((Opstr =:= "v.min") orelse (Opstr =:= "v.max"))) of
+                true -> xa_be_x64_v_fast_i32_minmax((Opstr =:= "v.min"), Dx, Ax, Bx, Fr, St);
+                false -> case (Opc =:= nil orelse Opc =:= []) of
+                    true -> nil;
+                    false -> case (Tb =:= 32) of
+                        true -> case (Opc =:= vpcmpgtb) of
+                            true -> xa_be_x64_emit([46, xa_be_x64_vpcmpgtb_q64(Dx, Ax, Bx)], St);
+                            false -> case (Opc =:= vpcmpgtd) of
+                                true -> xa_be_x64_emit([46, xa_be_x64_vpcmpgtd_q64(Dx, Ax, Bx)], St);
+                                false -> case (Opc =:= vcmpeqpd) of
+                                    true -> xa_be_x64_emit([46, xa_be_x64_vcmppd_q64(Dx, Ax, Bx, 0)], St);
+                                    false -> case (Opc =:= vcmpgtpd) of
+                                        true -> xa_be_x64_emit([46, xa_be_x64_vcmppd_q64(Dx, Bx, Ax, 1)], St);
+                                        false -> xa_be_x64_emit([Opc, Dx, Ax, Bx], St)
+                                    end
+                                end
+                            end
+                        end;
+                        false -> case (Dx =:= Ax) of
+                            true -> xa_be_x64_emit([Opc, Dx, Bx], St);
+                            false -> case (not (Dx =:= Bx)) of
+                                true -> _Th1 = St,
+                                _Th2 = xa_be_x64_emit([152, Dx, Ax], _Th1),
+                                xa_be_x64_emit([Opc, Dx, Bx], _Th2);
+                                false -> case ((Opstr =:= "v.cmpgt") orelse
+                                    (Opstr =:= "v.sub") orelse
+                                    (Opstr =:= "v.min") orelse
+                                    (Opstr =:= "v.max") orelse
+                                    (al_truthy(xa_be_x64_v_float_p(Ety)) andalso
+                                        (not ((Opstr =:= "v.or") orelse (Opstr =:= "v.and") orelse (Opstr =:= "v.xor"))))) of
+                                    true -> nil;
+                                    false -> xa_be_x64_emit([Opc, Dx, Ax], St)
+                                end
+                            end
                         end
-                    end
-                end
-            end;
-            false -> case (Dx =:= Ax) of
-                true -> xa_be_x64_emit([Opc, Dx, Bx], St);
-                false -> case (not (Dx =:= Bx)) of
-                    true -> _Th1 = St,
-                    _Th2 = xa_be_x64_emit([152, Dx, Ax], _Th1),
-                    xa_be_x64_emit([Opc, Dx, Bx], _Th2);
-                    false -> case ((Opstr =:= "v.cmpgt") orelse
-                        (Opstr =:= "v.sub") orelse
-                        (al_truthy(xa_be_x64_v_float_p(Ety)) andalso
-                            (not ((Opstr =:= "v.or") orelse (Opstr =:= "v.and") orelse (Opstr =:= "v.xor"))))) of
-                        true -> nil;
-                        false -> xa_be_x64_emit([Opc, Dx, Ax], St)
                     end
                 end
             end
@@ -2768,38 +2695,9 @@ xa_be_x64_v_fast_broadcast(SrcOp, D0Xloc, D0Ty, LocMap, Vmap, Fr, St) ->
                                 false -> nil
                             end
                         end;
-                        false -> case ((Tb =:= 16) andalso (Ety =:= "i8")) of
-                            true -> Sg_2 = xa_be_x64_sel_op_gpr(SrcOp, LocMap, Vmap, Fr),
-                            case (Sg_2 < 0) of
-                                true -> nil;
-                                false ->
-                                    _Th1_4 = St,
-                                    _Th2_4 = xa_be_x64_emit([1, 11, Sg_2], _Th1_4),
-                                    _Th3_1 = xa_be_x64_emit([31, 11, 255], _Th2_4),
-                                    _Th4 = xa_be_x64_emit([77, 11, 11, 16843009], _Th3_1),
-                                    _Th5 = xa_be_x64_emit([79, Dx, 11], _Th4),
-                                    xa_be_x64_emit([155, Dx, Dx, 0], _Th5)
-                            end;
-                            false -> case ((Tb =:= 16) andalso (Ety =:= "f64")) of
-                                true -> Sx_1 = xa_be_x64_v_op_xid(SrcOp, LocMap, Vmap, Fr),
-                                case (Sx_1 < 0) of
-                                    true -> nil;
-                                    false -> case (Sx_1 =:= Dx) of
-                                        true -> xa_be_x64_emit([101, Dx, Dx], St);
-                                        false -> _Th1_5 = St,
-                                        _Th2_5 = xa_be_x64_emit([152, Dx, Sx_1], _Th1_5),
-                                        xa_be_x64_emit([101, Dx, Dx], _Th2_5)
-                                    end
-                                end;
-                                false -> case ((Tb =:= 16) andalso (Ety =:= "f32")) of
-                                    true -> Sx_2 = xa_be_x64_v_op_xid(SrcOp, LocMap, Vmap, Fr),
-                                    case (Sx_2 < 0) of
-                                        true -> nil;
-                                        false -> xa_be_x64_emit([155, Dx, Sx_2, 0], St)
-                                    end;
-                                    false -> nil
-                                end
-                            end
+                        false -> case (Tb =:= 16) of
+                            true -> xa_be_x64_v_fast_broadcast_16(Ety, SrcOp, Dx, LocMap, Vmap, Fr, St);
+                            false -> nil
                         end
                     end
                 end
@@ -2876,6 +2774,8 @@ xa_be_x64_emit_v_fast(Opstr, Args, D0Xloc, D0Ty, Valtbl, LocMap, Vmap, Fr, St) -
             false -> case ((Opstr =:= "v.add") orelse
                 (Opstr =:= "v.sub") orelse
                 (Opstr =:= "v.mul") orelse
+                (Opstr =:= "v.min") orelse
+                (Opstr =:= "v.max") orelse
                 (Opstr =:= "v.cmpeq") orelse
                 (Opstr =:= "v.cmpgt") orelse
                 (Opstr =:= "v.or") orelse
@@ -5543,6 +5443,8 @@ xa_be_x64_lower_inst_op_v(Ins, Ipos, AirFn, Ctx, St, Opstr, C0, C2, Args, Dsts, 
                     false -> case ((Opstr =:= "v.add") orelse
                         (Opstr =:= "v.sub") orelse
                         (Opstr =:= "v.mul") orelse
+                        (Opstr =:= "v.min") orelse
+                        (Opstr =:= "v.max") orelse
                         (Opstr =:= "v.cmpeq") orelse
                         (Opstr =:= "v.cmpgt")) of
                         true -> xa_be_x64_emit_v_binop(Opstr, D0Xloc, Args, Valtbl, LocMap, Vmap, Fr, DataMap, St);

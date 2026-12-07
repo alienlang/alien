@@ -382,7 +382,32 @@ pub fn xav_gen_r5_ops(ccs: XaiStrList, a0: Vec<Val>) -> Vec<Val> {
     let __th_20 = xav_gen_cross(196, vec![vec![0, 7, 8, 15], vec![0, 4, 5, 12, 13], vec![1, 5, 12, 15], ids, vec![0, 1, 2, 3]], __th_19);
     let __th_21 = xav_gen_cross(197, vec![vec![0, 7, 8, 15], vec![0, 4, 5, 12, 13], vec![1, 5, 12, 15], ids, vec![0, 1, 2, 3]], __th_20);
     let __th_22 = xav_gen_sse_mem(151, vec![0, 7, 8, 12, 15], vec![0, 4, 5, 12, 13], vec![0, 16, -16, 256], __th_21);
-    let __th_23 = xav_gen_rr_ops(vec![152, 153, 154, 156, 158, 159, 160, 179, 181, 184, 185, 192, 193, 194, 195], vec![cons(0, 1), cons(0, 7), cons(7, 8), cons(8, 12), cons(12, 15), cons(15, 0)], __th_22);
+    let __th_23 = xav_gen_rr_ops(vec![
+        152,
+        153,
+        154,
+        156,
+        158,
+        159,
+        160,
+        179,
+        181,
+        184,
+        185,
+        192,
+        193,
+        194,
+        195,
+        198,
+        199,
+        200,
+        201,
+        202,
+        203,
+        204,
+        205,
+        206
+    ], vec![cons(0, 1), cons(0, 7), cons(7, 8), cons(8, 12), cons(12, 15), cons(15, 0)], __th_22);
     let __th_24 = xav_gen_cross(155, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 14, 27, 177, 255]], __th_23);
     let __th_25 = xav_gen_cross(157, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 4, 8, 12, 16, 255]], __th_24);
     let __th_26 = xav_gen_cross(161, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 7, 8, 15]], __th_25);

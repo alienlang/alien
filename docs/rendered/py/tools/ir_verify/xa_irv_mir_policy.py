@@ -1082,7 +1082,9 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_bits_to_f64") or
             al_equal(nm, "rt_b_bytes_ascii_upcase") or
             al_equal(nm, "rt_b_bytes_ascii_downcase") or
-            al_equal(nm, "rt_b_bytes_keccak_f1600")):
+            al_equal(nm, "rt_b_bytes_keccak_f1600") or
+            al_equal(nm, "rt_b_bytes_sha512") or
+            al_equal(nm, "rt_b_bytes_sha384")):
             return 1
         elif (al_equal(nm, "rt_b_bytes_u32_at") or
             al_equal(nm, "rt_b_bytes_u64_at") or

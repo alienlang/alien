@@ -538,15 +538,16 @@
   (case op
     ((fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d scvtf-dx fcvtzs-xd
       fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fcvt-ds fcvt-sd
-      v-fadd v-fmul v-fmla v-fcmeq v-fcmgt v-fcvtl v-fcvtl2 v-faddp-d) t)
+      v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt v-fcvtl v-fcvtl2 v-faddp-d) t)
     (else nil)))
 
 ;; Source register keys read by an FP/SIMD instruction (destination included when it accumulates).
 (def xca-simd-srcs ((ins list)) -> list
   (let ((op (car ins)))
     (case op
-      ((v-add v-mul v-cmeq v-cmgt v-orr v-fadd v-fmul v-fcmeq v-fcmgt) (list (xca-v (nth 3 ins)) (xca-v (nth 4 ins))))
-      ((v-mla v-fmla) (list (xca-v (nth 2 ins)) (xca-v (nth 3 ins)) (xca-v (nth 4 ins))))
+      ((v-add v-sub v-mul v-smin v-smax v-cmeq v-cmgt v-orr v-and v-fadd v-fsub v-fmul v-fcmeq v-fcmgt)
+       (list (xca-v (nth 3 ins)) (xca-v (nth 4 ins))))
+      ((v-mla v-fmla v-bsl) (list (xca-v (nth 2 ins)) (xca-v (nth 3 ins)) (xca-v (nth 4 ins))))
       ((v-ushr v-addv v-sminv v-smaxv v-dup-elt) (list (xca-v (nth 3 ins))))
       (v-usra (list (xca-v (nth 2 ins)) (xca-v (nth 3 ins))))
       (v-dup-gpr (list (nth 3 ins)))
@@ -565,7 +566,7 @@
     (case op
       ((fcmp-d fcmp-s) -1)
       ((fmov-xd fmov-xs fcvtzs-xd v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s) (nth 1 ins))
-      ((v-add v-mul v-mla v-cmeq v-cmgt v-orr v-fadd v-fmul v-fmla v-fcmeq v-fcmgt v-ushr v-usra v-addv v-sminv v-smaxv
+      ((v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-orr v-and v-bsl v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt v-ushr v-usra v-addv v-sminv v-smaxv
         v-dup-gpr v-dup-elt) (xca-v (nth 2 ins)))
       (else (xca-v (nth 1 ins))))))
 
@@ -784,7 +785,7 @@
 (def xca-simd-op-p (op) -> bool
   (or (xca-float-op-p op)
       (case op
-        ((fmov-dd fmov-dx fmov-xd fmov-ss fmov-sx fmov-xs cnt-8b addv-8b v-add v-mul v-mla v-cmeq v-cmgt v-orr v-mov
+        ((fmov-dd fmov-dx fmov-xd fmov-ss fmov-sx fmov-xs cnt-8b addv-8b v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-orr v-and v-bsl v-mov
           v-sxtl v-ushr v-usra v-addv v-sminv v-smaxv v-addp-d v-dup-gpr v-dup-elt v-dup-s v-dup-d v-movi0
           v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s v-rev32 v-sha256h v-sha256h2 v-sha256su0
           v-sha256su1) t)
