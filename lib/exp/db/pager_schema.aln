@@ -19,6 +19,13 @@
 ;;; A crash may also keep a later WAL prefix (an eviction writes the records of finished pager operations); every
 ;;; update orders its steps (new index entries, the pk entry, then old entries) so any prefix only leaves index
 ;;; entries the loc check filters.
+;;; Covering indexes (pschema-add-covering-index, marked "v <slot>" in schema.aps) are kept exact instead: every put,
+;;; batch (overwrites and repeated pks included) and delete removes the entries it supersedes, so a query answers
+;;; from the index leaves alone (no primary key lookup; an exact-prefix range is one leaf-chain scan). A crash can still
+;;; leave a WAL prefix with a half-applied batch, so the first change after each commit stages a dirty marker (pager
+;;; key -1 = 1) and every commit point stages its reset (-1 = 0) first: an open that recovers the marker set rebuilds
+;;; the covering slots from the rows before returning. pschema-open-mmap also maps pager.db (exp.db.pager_mmap) and
+;;; heap.dat read-only, so lookups, scans and row reads skip the buffer pool and pread where the mapping is current.
 
 (module exp.db.pager_schema
   (export
@@ -26,9 +33,12 @@
     pschema-scan-range pschema-idx-create pschema-idx-lookup pschema-idx-range pschema-commit pschema-checkpoint
     pschema-close pschema-crash-close pschema-row pschema-jsonb pschema-val-jsonb pschema-ix-err pschema-ix-found
     pschema-ix-loc pschema-ix-count pschema-ix-next pschema-ix-fd pschema-max-pk PS-ERR-SCHEMA PS-ERR-TYPE
-    PS-ERR-PK PS-ERR-IO PS-ERR-CORRUPT PS-ERR-IDX PS-ERR-SIZE PS-ERR-PAGER)
+    PS-ERR-PK PS-ERR-IO PS-ERR-CORRUPT PS-ERR-IDX PS-ERR-SIZE PS-ERR-PAGER pschema-add-covering-index
+    pschema-index-eq-covering pschema-index-range-covering pschema-open-mmap pschema-row-at
+    pschema-ix-hmap pschema-ix-hmlen)
 
   (import exp.db.pager :as pg)
+  (import exp.db.pager_mmap :as mm)
   (import exp.db.types :as dbt)
   (import exp.db.jsonb :as jb)
   (import result :as res)
@@ -43,7 +53,7 @@
   ;; State index of a named register (pager layered-module words; the directory path is packed 7 bytes per word into words 16..63).
   (defmacro ux (name)
     (let ((e (assoc name '((magic 0) (hfd 1) (htail 2) (sync 3) (ncols 4) (types 5) (idx 6) (err 7) (found 8)
-                           (loc 9) (count 10) (next 11) (dlen 12) (dir 16)))))
+                           (loc 9) (count 10) (next 11) (dlen 12) (dirty 13) (hmh 14) (hml 15) (dir 16)))))
       (if (null e) (error (cat "ux: unknown register " (str name))) (+ 64 (car (cdr e))))))
 
   ;; Read state word i (a borrow of the affine state).
@@ -82,6 +92,10 @@
   (def pschema-ix-next () -> i64 75)
   ;; Register holding the heap file descriptor (the first argument of pschema-row).
   (def pschema-ix-fd () -> i64 65)
+  ;; Register holding the read-only heap.dat mapping handle of pschema-open-mmap (0 = none; see pschema-row-at).
+  (def pschema-ix-hmap () -> i64 78)
+  ;; Register holding the mapped heap.dat length in bytes.
+  (def pschema-ix-hmlen () -> i64 79)
   ;; Largest primary key (2^31 - 1).
   (def pschema-max-pk () -> i64 2147483647)
 
@@ -200,14 +214,15 @@
           ((fx= tag 3) (dec-vals s e end (fx- k 1) (cons (dbt/DbText (sub s (fx+ o 5) e)) acc)))
           (t (dec-vals s e end (fx- k 1) (cons (dbt/DbBytes (sub s (fx+ o 5) e)) acc)))))))
 
-  ;; Decode and check the record read at loc for pk: its length word and CRC32C must match and the payload must
-  ;; decode to exactly its value count. nil on any mismatch.
+  ;; Decode and check the record read at loc for pk (its first len + 8 bytes; a mapped read may carry a few trailing
+  ;; bytes): its length word and CRC32C must match and the payload must decode to exactly its value count. nil on any
+  ;; mismatch.
   (def- dec-record ((s str) (loc i64) (pk i64)) -> (? dbt/DbRow)
     (let ((ln (fxand loc 65535)))
-      (if (or (not (fx= (len s) (fx+ ln 8))) (fx< ln 10) (not (fx= (bytes-u32-at s 0) ln))
+      (if (or (fx< (len s) (fx+ ln 8)) (fx< ln 10) (not (fx= (bytes-u32-at s 0) ln))
               (not (fx= (bytes-u32-at s 4) (crc32c-str 0 s 8 ln))) (not (= (bytes-i64-at s 8) pk)))
         nil
-        (let ((vs (dec-vals s 18 (len s) (bytes-u16-at s 16) nil)))
+        (let ((vs (dec-vals s 18 (fx+ ln 8) (bytes-u16-at s 16) nil)))
           (if (null vs) nil (dbt/make-dbrow pk (apply vec vs)))))))
 
   ;; Read and decode the row at loc (from pschema-get, pschema-scan-range or an index query) for pk, or nil when the
@@ -217,6 +232,18 @@
            (r (xa-try (lambda () (fd-pread fd (fx+ ln 8) (fxshr loc 16))))))
       (if (and (eq (at r 0) 'ok) (fx> loc 0)) (dec-record (at r 1) loc pk) nil)))
 
+  ;; pschema-row through the heap mapping hm of hl bytes (the pschema-ix-hmap / pschema-ix-hmlen registers): a record
+  ;; inside the mapping is copied out with one bulk read instead of a pread; otherwise (no mapping, or a record past
+  ;; it) this is pschema-row on fd.
+  (def pschema-row-at ((hm i64) (hl i64) (fd i64) (loc i64) (pk i64)) -> (? dbt/DbRow) (!fs-ro !try)
+    (let* ((off (fxshr loc 16))
+           (nw (fxshr (fx+ (fxand loc 65535) 15) 3)))
+      (if (and (fx> hm 0) (fx> loc 0) (fx<= (fx+ off (fx* nw 8)) hl))
+        (dec-record (bytes-from-tvec (fd-mmap-read-i64-vec hm off nw) 0 nw) loc pk)
+        (pschema-row fd loc pk))))
+
+  ;; The row at loc for pk read through the state's heap mapping when there is one (a borrow of the state).
+  (defmacro st-row (st loc pk) `(pschema-row-at (rd ,st (ux hmh)) (rd ,st (ux hml)) (rd ,st (ux hfd)) ,loc ,pk))
   ;; Column value of a Jsonb document (stored as its AJNB bytes).
   (def pschema-jsonb ((j jb/Jsonb)) -> dbt/DbVal
     (dbt/DbBytes (jb/jsonb-raw j)))
@@ -264,6 +291,12 @@
   ;; Column indexed by slot s (1..7) of the packed index word, or -1 when the slot is free.
   (defmacro slot-col (idx s) `(fx- (fxand (fxshr ,idx (fx* (fx- ,s 1) 5)) 31) 1))
 
+  ;; True when slot s (1..7) of the packed index word is a covering index (bit 40 + s).
+  (defmacro cov-p (idx s) `(fx= (fxand (fxshr ,idx (fx+ 40 ,s)) 1) 1))
+
+  ;; Covering slot bits (slot s at bit s - 1) of the packed index word; 0 when no index is covering.
+  (defmacro cov-bits (idx) `(fxshr ,idx 41))
+
   ;; Slot (1..7) indexing column c, or 0 when c has no index.
   (def- col-slot ((idx i64) (c i64) (s i64)) -> i64
     (cond ((fx> s 7) 0) ((fx= (slot-col idx s) c) s) (t (col-slot idx c (fx+ s 1)))))
@@ -287,12 +320,19 @@
       sb
       (col-lines (strbuf-push-str! sb (cat "c " (str (pcol-type (car cols))) " " (pcol-name (car cols)) "\n")) (cdr cols))))
 
-  ;; Append one "i <slot> <col>" line per used slot from s.
+  ;; Append one "i <slot> <col>" line per used slot from s, then the covering lines.
   (def- idx-lines ((sb !strbuf) (idx i64) (s i64)) -> !strbuf
     (cond
-      ((fx> s 7) sb)
+      ((fx> s 7) (cov-lines sb idx 1))
       ((fx< (slot-col idx s) 0) (idx-lines sb idx (fx+ s 1)))
       (t (idx-lines (strbuf-push-str! sb (cat "i " (str s) " " (str (slot-col idx s)) "\n")) idx (fx+ s 1)))))
+
+  ;; Append one "v <slot>" line per covering slot from s.
+  (def- cov-lines ((sb !strbuf) (idx i64) (s i64)) -> !strbuf
+    (cond
+      ((fx> s 7) sb)
+      ((cov-p idx s) (cov-lines (strbuf-push-str! sb (cat "v " (str s) "\n")) idx (fx+ s 1)))
+      (t (cov-lines sb idx (fx+ s 1)))))
 
   ;; The newline-terminated lines of s from byte i (acc newest first); a final unterminated piece is dropped.
   (def- lines ((s str) (i i64) (acc (list str))) -> (list str)
@@ -310,10 +350,22 @@
          (fx+ (fx* (fx- (byte s i) 48) 10) (fx- (byte s (fx+ i 1)) 48)))
         (t -1))))
 
-  ;; Packed index word from "i <slot> <col>" lines over ncols columns, or -1 when one is malformed or repeated.
+  ;; Packed index word from "i <slot> <col>" lines over ncols columns, then "v <slot>" lines marking used slots as
+  ;; covering, or -1 when a line is malformed or repeated.
   (def- parse-idx ((ls (list str)) (ncols i64) (acc i64)) -> i64
     (if (null ls)
       acc
+      (let* ((l (car ls))
+             (sv (if (and (fx= (len l) 3) (string-eq-at l 0 "v ")) (small-int l 2) -1)))
+        (cond
+          ((fx< sv 0) (parse-idx-line ls ncols acc))
+          ((or (fx< sv 1) (fx> sv 7) (fx< (slot-col acc sv) 0) (cov-p acc sv)) -1)
+          (t (parse-idx (cdr ls) ncols (fxor acc (fxshl 1 (fx+ 40 sv)))))))))
+
+  ;; parse-idx of an "i <slot> <col>" line (rejected after any "v" line, so covering bits always name used slots).
+  (def- parse-idx-line ((ls (list str)) (ncols i64) (acc i64)) -> i64
+    (if (fx> (cov-bits acc) 0)
+      -1
       (let* ((l (car ls))
              (s (if (and (fx>= (len l) 5) (string-eq-at l 0 "i ") (fx= (byte l 3) 32)) (small-int (sub l 2 3) 0) -1))
              (c (if (fx> s 0) (small-int l 4) -1)))
@@ -441,7 +493,7 @@
            ((s2 !i64-vec) (dir-pack (wr (wr s1 (ux types) types) (ux idx) (if (fx< idx 0) 0 idx)) dir 0)))
       (cond
         ((not pok) (sync-err s2))
-        ((fx= e 0) s2)
+        ((fx= e 0) (cov-recover s2))
         (t (let* ((_h (if (fx>= hfd 0) (fd-close hfd) 0))
                   (_p (pg/pager-crash-close s2)))
              (dead-state e))))))
@@ -449,19 +501,74 @@
   ;; The table directory packed into the registers at open (a borrow of the state).
   (defmacro st-dir (st) `(dir-unpack (dir-words ,st) (strbuf-new 400) 0 (rd ,st (ux dlen))))
 
-  ;; Make every staged change durable: the heap (fdatasync in sync mode) before the one WAL block of pg/pager-commit.
+  ;; Covering slots of the table (bit s - 1 for slot s), a borrow of the state.
+  (defmacro st-cov (st) `(cov-bits (rd ,st (ux idx))))
+
+  ;; Before the first change after a commit point of a table with a covering index: stage the dirty marker (pager key
+  ;; -1 = 1), so any WAL prefix holding part of the change also holds the marker.
+  (def- mark-dirty ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
+    (if (or (fx= (st-cov st) 0) (fx= (rd st (ux dirty)) 1) (errp st)) st (wr (pg/pager-put st -1 1) (ux dirty) 1)))
+
+  ;; At a commit point: stage the marker reset after every change it covers.
+  (def- mark-clean ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
+    (if (or (fx= (rd st (ux dirty)) 0) (errp st)) st (wr (pg/pager-put st -1 0) (ux dirty) 0)))
+
+  ;; Clear and rebuild every covering slot from s on from the stored rows.
+  (def- cov-rebuild ((st !i64-vec) (s i64)) -> !i64-vec (!fs !fs-ro !try)
+    (let ((idx (rd st (ux idx))))
+      (cond
+        ((or (fx> s 7) (errp st)) st)
+        ((cov-p idx s) (cov-rebuild (build-all (slot-clear st s (fxshl s 57)) s (slot-col idx s) 0) (fx+ s 1)))
+        (t (cov-rebuild st (fx+ s 1))))))
+
+  ;; After a successful open: a recovered dirty marker means a crash may have kept part of a change, so the covering
+  ;; slots are rebuilt from the rows and the marker reset is committed before the table is handed out.
+  (def- cov-recover ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
+    (if (fx= (st-cov st) 0)
+      st
+      (let* (((s1 !i64-vec) (pg/pager-get st -1))
+             (dirty (and (fx= (rd s1 (pg/pager-ix-found)) 1) (fx= (rd s1 (pg/pager-ix-val)) 1))))
+        (if dirty (pschema-commit (wr (cov-rebuild s1 1) (ux dirty) 1)) s1))))
+
+  ;; Map heap.dat read-only beside a mapped pager.db (pschema-open-mmap) once it holds bytes, growing the mapping to
+  ;; the heap tail when it has doubled (or whenever it grew, with force); a failed mapping leaves pread reads.
+  (def- heap-remap ((st !i64-vec) (force bool)) -> !i64-vec (!fs !fs-ro)
+    (let ((tail (rd st (ux htail)))
+          (hl (rd st (ux hml)))
+          (h (rd st (ux hmh))))
+      (if (or (errp st) (fx= (rd st (mm/pager-ix-mmap-handle)) 0) (fx<= tail hl) (and (not force) (fx<= tail (fx* 2 hl))))
+        st
+        (let* ((_u (if (fx> h 0) (fd-munmap h) 0))
+               (h2 (fd-mmap-ro (rd st (ux hfd)) tail 0)))
+          (if (fx> h2 0) (wr (wr st (ux hmh) h2) (ux hml) tail) (wr (wr st (ux hmh) 0) (ux hml) 0))))))
+
+  ;; Drop the heap mapping (before close).
+  (def- heap-unmap ((st !i64-vec)) -> !i64-vec !fs
+    (let* ((h (rd st (ux hmh)))
+           (_u (if (fx> h 0) (fd-munmap h) 0)))
+      (wr (wr st (ux hmh) 0) (ux hml) 0)))
+
+  ;; pschema-open with read-only mappings of pager.db (exp.db.pager_mmap, CRC32C-swept once) and heap.dat: lookups,
+  ;; scans, index queries and pschema-row-at then read pages and rows that are not in the pool straight from the
+  ;; mappings. Where fd-mmap-ro fails (-ENOSYS on the Apple PAL) this is exactly pschema-open.
+  (def pschema-open-mmap ((dir str) (cols (list PCol)) (frames i64) (sync i64)) -> !i64-vec (!fs !fs-ro !try)
+    (let (((s0 !i64-vec) (pschema-open dir cols frames sync)))
+      (if (or (not (fx= (rd s0 (ux magic)) 1)) (errp s0)) s0 (heap-remap (mm/pager-mmap-attach s0) t))))
+
+  ;; Make every staged change durable: the heap (fdatasync in sync mode) before the one WAL block of pg/pager-commit
+  ;; (which carries the dirty-marker reset of a table with a covering index).
   (def pschema-commit ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
     (cond
       ((errp st) st)
       ((and (fx= (rd st (ux sync)) 1) (fx< (fd-fdatasync (rd st (ux hfd))) 0)) (set-err st (PS-ERR-IO)))
-      (t (sync-err (pg/pager-commit st)))))
+      (t (heap-remap (sync-err (mm/pager-mmap-commit (mark-clean st))) nil))))
 
   ;; Checkpoint: fdatasync the heap, then pg/pager-checkpoint (WAL, dirty pages and meta page, all synced).
   (def pschema-checkpoint ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
     (cond
       ((errp st) st)
       ((fx< (fd-fdatasync (rd st (ux hfd))) 0) (set-err st (PS-ERR-IO)))
-      (t (sync-err (pg/pager-checkpoint st)))))
+      (t (heap-remap (sync-err (mm/pager-mmap-checkpoint (mark-clean st))) t))))
 
   ;; Checkpoint (heap first) and close every file; returns 0, a PS-ERR-* code, or the pager's error code.
   (def pschema-close ((st !i64-vec)) -> i64 (!fs !fs-ro !try)
@@ -472,11 +579,12 @@
     (if (fx= (rd st (ux err)) 0) (rd st (pg/pager-ix-err)) (rd st (ux err))))
 
   ;; pschema-close of an open state.
-  (def- close-open ((st !i64-vec)) -> i64 (!fs !fs-ro !try)
-    (let* ((hfd (rd st (ux hfd)))
+  (def- close-open ((st0 !i64-vec)) -> i64 (!fs !fs-ro !try)
+    (let* (((st !i64-vec) (heap-unmap (mark-clean st0)))
+           (hfd (rd st (ux hfd)))
            (e0 (rd st (ux err)))
            (hs (if (and (fx>= hfd 0) (fx= e0 0)) (fd-fdatasync hfd) 0))
-           (rc (pg/pager-close st))
+           (rc (mm/pager-mmap-close st))
            (_c (if (fx>= hfd 0) (fd-close hfd) 0)))
       (cond ((not (fx= e0 0)) e0) ((not (fx= rc 0)) rc) ((fx< hs 0) (PS-ERR-IO)) (t 0))))
 
@@ -485,7 +593,7 @@
     (if (fx= (rd st (ux magic)) 1)
       (let* ((hfd (rd st (ux hfd)))
              (e0 (rd st (ux err)))
-             (rc (pg/pager-crash-close st))
+             (rc (mm/pager-mmap-crash-close (heap-unmap st)))
              (_c (if (fx>= hfd 0) (fd-close hfd) 0)))
         (if (fx= e0 0) rc e0))
       (closed-rc st)))
@@ -577,9 +685,16 @@
 
   ;; Insert or overwrite every row of the batch (all checked first: one bad row applies nothing): the records are
   ;; appended with one heap write, then each index and the primary index take one pg/pager-put-batch. Overwritten
-  ;; rows keep any index entry whose key changed until it is filtered (its loc is no longer the row's); pschema-put
-  ;; removes them eagerly. The count register gets the number of new pks; durable at the next pschema-commit.
+  ;; rows keep any non-covering index entry whose key changed until it is filtered (its loc is no longer the row's);
+  ;; covering indexes are kept exact (see put-rows). The count register gets the number of new pks; durable at the
+  ;; next pschema-commit.
   (def pschema-put-batch ((st !i64-vec) (rows (vec dbt/DbRow))) -> !i64-vec (!fs !fs-ro !try)
+    (put-rows st rows t))
+
+  ;; pschema-put-batch. With a covering index and maint, a batch whose pks are not strictly ascending or that meets a
+  ;; stored pk takes cov-batch (entries from each pk's final row, superseded entries removed); a batch of fresh
+  ;; ascending pks (a load) needs no lookups. maint nil (pschema-put) leaves the removal to the caller.
+  (def- put-rows ((st !i64-vec) (rows (vec dbt/DbRow)) (maint bool)) -> !i64-vec (!fs !fs-ro !try)
     (let* ((n (len rows))
            (e (if (errp st) 0 (rows-check rows 0 n (rd st (ux ncols)) (rd st (ux types)))))
            (ps (if (fx= e 0) (payloads rows 0 n nil) nil)))
@@ -589,14 +704,80 @@
         ((fx= n 0) (wr st (ux count) 0))
         ((null ps) (set-err st (PS-ERR-SIZE)))
         (t
-         (let* ((tail (rd st (ux htail)))
+         (let* (((s0 !i64-vec) (mark-dirty st))
+                (tail (rd s0 (ux htail)))
                 (locs (plan-locs ps tail 0 nil))
-                ((s1 !i64-vec) (heap-put st ps locs))
+                ((s1 !i64-vec) (heap-put s0 ps locs))
                 (rl (vec-to-list rows))
-                ((s2 !i64-vec) (if (errp s1) s1 (idx-put-all s1 rl locs 1)))
-                ((s3 !i64-vec) (if (errp s2) s2 (pg/pager-put-batch s2 (i64-vec-from-list (map-pk rl nil)) (i64-vec-from-list locs))))
-                (new (rd s3 (pg/pager-ix-val))))
-           (sync-err (wr s3 (ux count) new)))))))
+                ((s2 !i64-vec) (if (and maint (fx> (st-cov s1) 0) (not (errp s1))) (cov-check s1 rl) (wr s1 (ux found) 0))))
+           (if (fx= (rd s2 (ux found)) 1) (cov-batch s2 rl locs) (put-plain s2 rl locs)))))))
+
+  ;; Stage the index entries of every row, then the primary batch; the count register gets the new pk count.
+  (def- put-plain ((st !i64-vec) (rl (list dbt/DbRow)) (locs (list i64))) -> !i64-vec (!fs !fs-ro !try)
+    (let* (((s2 !i64-vec) (if (errp st) st (idx-put-all st rl locs 1)))
+           ((s3 !i64-vec) (if (errp s2) s2 (pg/pager-put-batch s2 (i64-vec-from-list (map-pk rl nil)) (i64-vec-from-list locs))))
+           (new (rd s3 (pg/pager-ix-val))))
+      (sync-err (wr s3 (ux count) new))))
+
+  ;; Last pk of rows when their pks strictly ascend after prev, else -1.
+  (def- asc-last ((rl (list dbt/DbRow)) (prev i64)) -> i64
+    (cond
+      ((null rl) prev)
+      ((fx<= (dbt/dbrow-pk (car rl)) prev) -1)
+      (t (asc-last (cdr rl) (dbt/dbrow-pk (car rl))))))
+
+  ;; found = 1 when the batch rl needs covering upkeep: its pks do not strictly ascend, or a stored pk lies in their
+  ;; range (one primary scan with limit 1).
+  (def- cov-check ((st !i64-vec) (rl (list dbt/DbRow))) -> !i64-vec (!fs !fs-ro !try)
+    (let* ((lo (dbt/dbrow-pk (car rl)))
+           (hi (asc-last (cdr rl) lo)))
+      (if (fx< hi 0)
+        (wr st (ux found) 1)
+        (let* (((s1 !i64-vec) (mm/pager-mmap-scan st lo hi 1))
+               (n (rd s1 (pg/pager-ix-scan-n))))
+          (wr s1 (ux found) (if (fx> n 0) 1 0))))))
+
+  ;; Batch position of the last row of each pk in rl (from position i).
+  (def- last-pos ((rl (list dbt/DbRow)) (i i64) (m (map i64 i64))) -> (map i64 i64)
+    (if (null rl) m (last-pos (cdr rl) (fx+ i 1) (put m (dbt/dbrow-pk (car rl)) i))))
+
+  ;; The rows (and their locs) that are the final version of their pk, in batch order.
+  (def- finals ((rl (list dbt/DbRow)) (locs (list i64)) (i i64) (last (map i64 i64)) (fr (list dbt/DbRow))
+                (fl (list i64))) -> (pair (list dbt/DbRow) (list i64))
+    (cond
+      ((null rl) (cons (reverse fr) (reverse fl)))
+      ((fx= (get-or last (dbt/dbrow-pk (car rl)) -1) i) (finals (cdr rl) (cdr locs) (fx+ i 1) last (cons (car rl) fr) (cons (car locs) fl)))
+      (t (finals (cdr rl) (cdr locs) (fx+ i 1) last fr fl))))
+
+  ;; Covering upkeep of a batch with overwrites or repeated pks: index entries come from each pk's final row only, and
+  ;; after the primary batch every stored row it replaced loses the entries whose key changed (the pschema-put order).
+  (def- cov-batch ((st !i64-vec) (rl (list dbt/DbRow)) (locs (list i64))) -> !i64-vec (!fs !fs-ro !try)
+    (let ((fin (finals rl locs 0 (last-pos rl 0 (map)) nil nil)))
+      (cov-gather st (car fin) (car fin) (cdr fin) rl locs nil)))
+
+  ;; Read the stored row of every pk in rest (before the batch replaces it), pairing it with its final row, then
+  ;; cov-apply.
+  (def- cov-gather ((st !i64-vec) (fr (list dbt/DbRow)) (rest (list dbt/DbRow)) (fl (list i64)) (rl (list dbt/DbRow))
+                    (locs (list i64)) (olds (list (pair dbt/DbRow dbt/DbRow)))) -> !i64-vec (!fs !fs-ro !try)
+    (if (or (null rest) (errp st))
+      (cov-apply st fr fl rl locs olds)
+      (let* ((row (car rest))
+             (pk (dbt/dbrow-pk row)) ((s1 !i64-vec) (mm/pager-mmap-get st pk))
+             (old (if (fx= (rd s1 (pg/pager-ix-found)) 1) (st-row s1 (rd s1 (pg/pager-ix-val)) pk) nil)))
+        (cov-gather s1 fr (cdr rest) fl rl locs (if (null old) olds (cons (cons old row) olds))))))
+
+  ;; Stage the final rows' index entries, the primary batch, then drop the replaced rows' superseded entries.
+  (def- cov-apply ((st !i64-vec) (fr (list dbt/DbRow)) (fl (list i64)) (rl (list dbt/DbRow)) (locs (list i64))
+                   (olds (list (pair dbt/DbRow dbt/DbRow)))) -> !i64-vec (!fs !fs-ro !try)
+    (let* (((s1 !i64-vec) (if (errp st) st (idx-put-all st fr fl 1)))
+           ((s2 !i64-vec) (if (errp s1) s1 (pg/pager-put-batch s1 (i64-vec-from-list (map-pk rl nil)) (i64-vec-from-list locs))))
+           (new (rd s2 (pg/pager-ix-val)))
+           ((s3 !i64-vec) (drop-olds s2 olds)))
+      (sync-err (wr s3 (ux count) new))))
+
+  ;; idx-drop-old for every (stored row . its replacement) pair.
+  (def- drop-olds ((st !i64-vec) (olds (list (pair dbt/DbRow dbt/DbRow)))) -> !i64-vec (!fs !fs-ro !try)
+    (if (or (null olds) (errp st)) st (drop-olds (idx-drop-old st (car (car olds)) (cdr (car olds)) 1) (cdr olds))))
 
   ;; Primary keys of rows, in order.
   (def- map-pk ((rows (list dbt/DbRow)) (acc (list i64))) -> (list i64)
@@ -616,7 +797,7 @@
       ((errp st) st)
       ((or (fx< pk 0) (fx> pk (pschema-max-pk))) (wr (wr st (ux found) 0) (ux loc) 0))
       (t
-       (let* (((s1 !i64-vec) (pg/pager-get st pk))
+       (let* (((s1 !i64-vec) (mm/pager-mmap-get st pk))
               (f (rd s1 (pg/pager-ix-found)))
               (loc (if (fx= f 1) (rd s1 (pg/pager-ix-val)) 0)))
          (sync-err (wr (wr s1 (ux found) f) (ux loc) loc))))))
@@ -636,7 +817,7 @@
 
   ;; The stored row of pk after a pg/pager-get of it, or nil when it is absent (or its record does not check out).
   (defmacro old-row (st pk)
-    `(if (fx= (rd ,st (pg/pager-ix-found)) 1) (pschema-row (rd ,st (ux hfd)) (rd ,st (pg/pager-ix-val)) ,pk) nil))
+    `(if (fx= (rd ,st (pg/pager-ix-found)) 1) (st-row ,st (rd ,st (pg/pager-ix-val)) ,pk) nil))
 
   ;; Insert or overwrite one row; the found register is 1 for a new pk. The steps run in a crash-safe order: the new
   ;; row's index entries, then its pk entry, then removal of the old row's entries whose key changed, so the WAL
@@ -652,9 +833,9 @@
                 (new (rd s1 (ux count))))
            (wr s1 (ux found) new)))
         (t
-         (let* (((s1 !i64-vec) (pg/pager-get st pk))
+         (let* (((s1 !i64-vec) (mm/pager-mmap-get st pk))
                 (old (old-row s1 pk))
-                ((s2 !i64-vec) (pschema-put-batch s1 (vec row)))
+                ((s2 !i64-vec) (put-rows s1 (vec row) nil))
                 (new (rd s2 (ux count)))
                 ((s3 !i64-vec) (if (null old) s2 (idx-drop-old s2 old row 1))))
            (sync-err (wr s3 (ux found) new)))))))
@@ -666,7 +847,8 @@
       ((errp st) st)
       ((or (fx< pk 0) (fx> pk (pschema-max-pk))) (wr st (ux found) 0))
       (t
-       (let* (((s1 !i64-vec) (if (fx= (rd st (ux idx)) 0) (wr st (pg/pager-ix-found) 0) (pg/pager-get st pk)))
+       (let* (((s0 !i64-vec) (mark-dirty st))
+              ((s1 !i64-vec) (if (fx= (rd s0 (ux idx)) 0) (wr s0 (pg/pager-ix-found) 0) (mm/pager-mmap-get s0 pk)))
               (old (old-row s1 pk))
               ((s2 !i64-vec) (pg/pager-del s1 pk))
               (f (rd s2 (pg/pager-ix-found)))
@@ -683,7 +865,7 @@
         ((errp st) st)
         ((or (fx> l h) (fx= lim 0)) (wr (wr st (ux count) 0) (ux next) -1))
         (t
-         (let* (((s1 !i64-vec) (pg/pager-scan-range st l h lim))
+         (let* (((s1 !i64-vec) (mm/pager-mmap-scan st l h lim))
                 (n (rd s1 (pg/pager-ix-scan-n)))
                 (last (if (fx> n 0) (rd s1 (pg/pager-ix-scan-key (fx- n 1))) h)))
            (sync-err (wr (wr s1 (ux count) n) (ux next) (if (and (fx= n lim) (fx< last h)) (fx+ last 1) -1))))))))
@@ -719,7 +901,7 @@
       (pg/pager-put-batch st (i64-vec-from-list ks) (i64-vec-from-list vs))
       (let* ((pk (rd st (pg/pager-ix-scan-key i)))
              (loc (rd st (pg/pager-ix-scan-val i)))
-             (row (pschema-row (rd st (ux hfd)) loc pk))
+             (row (st-row st loc pk))
              (p (if (null row) -2 (val-prefix (at (dbt/dbrow-vals row) c)))))
         (cond
           ((fx= p -2) (set-err st (PS-ERR-CORRUPT)))
@@ -728,7 +910,7 @@
 
   ;; Index every stored row with pk >= from for slot s on column c, 1,024 rows per primary key scan.
   (def- build-all ((st !i64-vec) (s i64) (c i64) (from i64)) -> !i64-vec (!fs !fs-ro !try)
-    (let* (((s1 !i64-vec) (pg/pager-scan-range st from (pschema-max-pk) 1024))
+    (let* (((s1 !i64-vec) (mm/pager-mmap-scan st from (pschema-max-pk) 1024))
            (n (rd s1 (pg/pager-ix-scan-n)))
            (last (if (fx> n 0) (rd s1 (pg/pager-ix-scan-key (fx- n 1))) 0))
            ((s2 !i64-vec) (if (fx> n 0) (build-chunk s1 s c 0 n nil nil) s1)))
@@ -737,6 +919,16 @@
   ;; Create a secondary index on column c (i64, f64, str or bool) over the rows already stored, commit it, then
   ;; record it in schema.aps, so a crash before that leaves only entries the next build of the slot clears.
   (def pschema-idx-create ((st !i64-vec) (c i64)) -> !i64-vec (!fs !fs-ro !try)
+    (idx-create st c nil))
+
+  ;; pschema-idx-create of a covering index ("v <slot>" in schema.aps): built from the stored rows like any index, then
+  ;; kept exact by every change, so pschema-idx-lookup / pschema-idx-range (and the -covering forms) answer from the
+  ;; index leaves without a primary lookup per candidate.
+  (def pschema-add-covering-index ((st !i64-vec) (c i64)) -> !i64-vec (!fs !fs-ro !try)
+    (idx-create st c t))
+
+  ;; Build, commit and record an index on column c (covering when cov).
+  (def- idx-create ((st !i64-vec) (c i64) (cov bool)) -> !i64-vec (!fs !fs-ro !try)
     (let* ((idx (rd st (ux idx)))
            (s (free-slot idx 1))
            (ok (and (fx>= c 0) (fx< c (rd st (ux ncols))) (fx> s 0) (fx= (col-slot idx c 1) 0)
@@ -747,7 +939,8 @@
         (t
          (let* (((s1 !i64-vec) (build-all (slot-clear st s (fxshl s 57)) s c 0))
                 ((s2 !i64-vec) (pschema-commit s1))
-                (idx2 (fxor idx (fxshl (fx+ c 1) (fx* (fx- s 1) 5)))))
+                (idx1 (fxor idx (fxshl (fx+ c 1) (fx* (fx- s 1) 5))))
+                (idx2 (if cov (fxor idx1 (fxshl 1 (fx+ 40 s))) idx1)))
            (if (errp s2)
              s2
              (idx-persist (wr s2 (ux idx) idx2))))))))
@@ -769,16 +962,17 @@
       (t (keep-col-lines (cdr ls) sb))))
 
   ;; Shared index query state: slot s on column c (type tc), the value bounds lov <= v <= hiv, their prefixes plo /
-  ;; phi and the query's last index key khi.
-  (struct IQ (s i64) (c i64) (tc i64) (lov dbt/DbVal) (hiv dbt/DbVal) (plo i64) (phi i64) (khi i64))
+  ;; phi, the query's last index key khi and whether the slot is covering (its entries are exact: no liveness check).
+  (struct IQ (s i64) (c i64) (tc i64) (lov dbt/DbVal) (hiv dbt/DbVal) (plo i64) (phi i64) (khi i64) (cov bool))
 
-  ;; True when candidate (pk, loc) of prefix p is a live match: loc is still pk's current loc and, unless p lies
-  ;; strictly inside the prefix range or its bucket is exact, the stored value is within the bounds.
+  ;; True when candidate (pk, loc) of prefix p is a live match: loc is still pk's current loc (always, for a covering
+  ;; slot; else one primary lookup, from the cached leaf for a run of nearby pks) and, unless p lies strictly inside
+  ;; the prefix range or its bucket is exact, the stored value is within the bounds.
   (def- cand-ok ((st !i64-vec) (q IQ) (pk i64) (loc i64) (p i64)) -> !i64-vec (!fs !fs-ro !try)
-    (let* (((s1 !i64-vec) (pg/pager-get st pk))
+    (let* (((s1 !i64-vec) (if (iq-cov q) (wr (wr st (pg/pager-ix-found) 1) (pg/pager-ix-val) loc) (mm/pager-mmap-get st pk)))
            (live (and (fx= (rd s1 (pg/pager-ix-found)) 1) (fx= (rd s1 (pg/pager-ix-val)) loc)))
            (inner (or (exact-bucket-p (iq-tc q) p) (and (fx> p (iq-plo q)) (fx< p (iq-phi q)))))
-           (row (if (and live (not inner)) (pschema-row (rd s1 (ux hfd)) loc pk) nil))
+           (row (if (and live (not inner)) (st-row s1 loc pk) nil))
            (v (if (null row) (dbt/DbNull) (at (dbt/dbrow-vals row) (iq-c q))))
            (ok (and live (or inner (and (not (null row)) (fx>= (dbt/dbval-compare v (iq-lov q)) 0)
                                       (fx<= (dbt/dbval-compare v (iq-hiv q)) 0))))))
@@ -802,7 +996,7 @@
 
   ;; Scan index keys from..khi in chunks of 512 candidates until limit matches or the end of the range.
   (def- iq-run ((st !i64-vec) (q IQ) (from i64) (cnt i64) (limit i64)) -> !i64-vec (!fs !fs-ro !try)
-    (let* (((s1 !i64-vec) (pg/pager-scan-range st from (iq-khi q) 512))
+    (let* (((s1 !i64-vec) (mm/pager-mmap-scan st from (iq-khi q) 512))
            (n (rd s1 (pg/pager-ix-scan-n)))
            (last (if (fx> n 0) (rd s1 (pg/pager-ix-scan-key (fx- n 1))) 0))
            ((s2 !i64-vec) (cand-loop s1 q 0 n cnt limit))
@@ -841,12 +1035,49 @@
         (t
          (let* ((plo (val-prefix lo))
                 (phi (val-prefix hi))
-                (q (make-iq s c tc lo hi plo phi (ikey s phi (PKMASK))))
-                (k0 (if (fx< from (ikey s plo 0)) (ikey s plo 0) from))
-                ((s1 !i64-vec) (if (fx> k0 (iq-khi q)) (wr (wr st (ux count) 0) (ux next) -1) (iq-run st q k0 0 lim)))
-                (n (rd s1 (ux count))))
-           (sync-err (results-down s1 0 n)))))))
+                (cov (cov-p (rd st (ux idx)) s))
+                (q (make-iq s c tc lo hi plo phi (ikey s phi (PKMASK)) cov))
+                (k0 (if (fx< from (ikey s plo 0)) (ikey s plo 0) from)))
+           (cond
+             ((fx> k0 (iq-khi q)) (wr (wr st (ux count) 0) (ux next) -1))
+             ((and cov (exact-bucket-p tc plo) (exact-bucket-p tc phi)) (sync-err (iq-direct st k0 (iq-khi q) lim)))
+             (t (let* (((s1 !i64-vec) (iq-run st q k0 0 lim))
+                       (n (rd s1 (ux count))))
+                  (sync-err (results-down s1 0 n))))))))))
+
+  ;; A covering query whose prefix range holds only exact buckets: the index scan itself is the answer, so the scan
+  ;; buffer's (key, loc) pairs become (pk, loc) in place (count and next registers as pschema-idx-range).
+  (def- iq-direct ((st !i64-vec) (k0 i64) (khi i64) (lim i64)) -> !i64-vec (!fs !fs-ro !try)
+    (let* (((s1 !i64-vec) (mm/pager-mmap-scan st k0 khi lim))
+           (n (rd s1 (pg/pager-ix-scan-n)))
+           (last (if (fx> n 0) (rd s1 (pg/pager-ix-scan-key (fx- n 1))) 0))
+           ((s2 !i64-vec) (pk-strip s1 0 n)))
+      (wr (wr s2 (ux count) n) (ux next) (if (and (fx>= n lim) (fx< last khi)) (fx+ last 1) -1))))
+
+  ;; Replace the index keys of scan pairs i .. n-1 by their pks.
+  (def- pk-strip ((st !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n)
+      st
+      (let* ((o (pg/pager-ix-scan-key i))
+             (k (rd st o)))
+        (pk-strip (wr st o (fxand k (PKMASK))) (fx+ i 1) n))))
 
   ;; Rows whose column c equals v, as pschema-idx-range over [v, v].
   (def pschema-idx-lookup ((st !i64-vec) (c i64) (v dbt/DbVal) (limit i64) (from i64)) -> !i64-vec (!fs !fs-ro !try)
-    (pschema-idx-range st c v v limit from)))
+    (pschema-idx-range st c v v limit from))
+
+  ;; True when column c has a covering index (a borrow of the state).
+  (defmacro cov-col-p (st c) `(and (fx>= ,c 0) (fx< ,c 20) (cov-p (rd ,st (ux idx)) (col-slot (rd ,st (ux idx)) ,c 1))))
+
+  ;; pschema-idx-range on a covering index (PS-ERR-IDX when column c has none): answered from the index alone.
+  (def pschema-index-range-covering ((st !i64-vec) (c i64) (lo dbt/DbVal) (hi dbt/DbVal) (limit i64) (from i64))
+      -> !i64-vec (!fs !fs-ro !try)
+    (cond
+      ((errp st) st)
+      ((cov-col-p st c) (pschema-idx-range st c lo hi limit from))
+      (t (set-err st (PS-ERR-IDX)))))
+
+  ;; pschema-idx-lookup on a covering index (PS-ERR-IDX when column c has none).
+  (def pschema-index-eq-covering ((st !i64-vec) (c i64) (v dbt/DbVal) (limit i64) (from i64)) -> !i64-vec
+    (!fs !fs-ro !try)
+    (pschema-index-range-covering st c v v limit from)))
