@@ -6,6 +6,7 @@ PHDRS {
     note PT_NOTE FLAGS(4);
     ro PT_LOAD FLAGS(4);
     data PT_LOAD FLAGS(6);
+    cold PT_LOAD FLAGS(6);
     leaves PT_LOAD FLAGS(5);
 }
 SECTIONS {
@@ -22,10 +23,19 @@ SECTIONS {
     .data : { *(.data .data.*) } :data
     .bss (NOLOAD) : {
         . = ALIGN(4096);
-        *(.bss .bss.* COMMON)
+        *(.bss .bss.? .bss.?? .bss.??? .bss.[!c]* .bss.c[!o]* .bss.co[!l]* .bss.col[!d]* .bss.cold?* COMMON)
+        . = ALIGN(4096);
+        __hot_bss_end = .;
+    } :data
+    .bss.cold (NOLOAD) : {
+        __cold_bss_start = .;
+        *(.bss.cold)
         . = ALIGN(4096);
         __bss_end = .;
-    } :data
+    } :cold
+    ASSERT(__hot_bss_end == __cold_bss_start, "gap between hot and cold BSS")
+    ASSERT(__hot_bss_end - __kernel_ro_end <= 98304, "hot RW segment exceeds 96 KiB warm slot budget")
+    ASSERT(__bss_end > __cold_bss_start, ".bss.cold unexpectedly empty or absorbed into .bss")
     ASSERT(__bss_end <= 0x400000, "bootstrap data overlaps Alien-S leaves")
     /* Match the original VMA used to resolve the verified machine-code blob. */
     ASSERT(__alien_leaves_vma == 0x4000b0 || __alien_leaves_vma == 0x4000c0, "unexpected Alien-S leaves VMA")
