@@ -3223,7 +3223,7 @@ export function xrtCompressionJobs(cfg: unknown): unknown {
   ];
 }
 
-/** Adds the P10-MT1 Apple / Android / on-device ML (SDK-free Vulkan kernels, Android ELF, Mach-O) suite. */
+/** Adds the P10-MT1 and P11-MT1 multi-target ML suites (Android ELF, Apple Mach-O, WebAssembly, 15-kernel Vulkan). */
 export function xrtMtMlJobs(cfg: unknown): unknown {
   const repo = (cfg.get("repo") ?? null);
   const wd = (al_truthy((cfg.get("need-cd") ?? null)) ? repo : null);

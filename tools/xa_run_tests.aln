@@ -1979,7 +1979,7 @@
       (xrt-cmd-job "exp-lz4-test" ""
         (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "lz4")) env wd nil))))
 
-;; Adds the P10-MT1 Apple / Android / on-device ML (SDK-free Vulkan kernels, Android ELF, Mach-O) suite.
+;; Adds the P10-MT1 and P11-MT1 multi-target ML suites (Android ELF, Apple Mach-O, WebAssembly, 15-kernel Vulkan).
 (def xrt-mt-ml-jobs (cfg)
   (let* ((repo (get cfg "repo"))
          (wd (if (get cfg "need-cd") repo nil))

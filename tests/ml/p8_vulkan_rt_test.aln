@@ -59,7 +59,7 @@
     (expect-values! sess "rejected EMBED leaves output" e (list 4.0 5.0 0.0 1.0 9.0))
     (free-all! sess (list a w sc y q k v o tab ids bad e))))
 
-;; Tests all eleven kernels with the same FP64 expectations on CPU and Vulkan, plus a host fallback.
+;; Tests all fourteen daemon-wired kernels with the same FP64 expectations on CPU and Vulkan.
 (def- parity! ((sess rt/RtSession) (backend str)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((a (up sess (list 1.0 2.0 3.0 4.0 5.0 6.0)))
          (b (up sess (list 1.0 0.0 0.0 1.0 1.0 1.0)))
@@ -70,7 +70,8 @@
          (sc (up sess (list 0.5 2.0)))
          (y (up sess (list 0.0 0.0 19.0)))
          (c (up sess (list 0.0 0.0 0.0 0.0)))
-         (h (ok! (mtl/mtl-zeros sess "f16" 3))))
+         (h (ok! (mtl/mtl-zeros sess "f16" 3)))
+         (cp (up sess (list -1.0 -1.0 -1.0 -1.0 -1.0))))
     (check! "READY backend" (equal (rt/rtsession-backend sess) backend))
     (ok! (mtl/mtl-gemm! sess "f32" a b c 2 2 3 nil nil))
     (expect-values! sess "GEMM" c (list 4.0 5.0 10.0 11.0))
@@ -93,16 +94,18 @@
     (expect-values! sess "in-place add" x (list 6.0 8.0 2.0))
     (ok! (mtl/mtl-cast! sess x h 3))
     (ok! (mtl/mtl-cast! sess h y 3))
-    (expect-values! sess "CPU CAST consumes latest output" y (list 6.0 8.0 2.0))
+    (expect-values! sess "CAST f32->f16->f32 round-trip" y (list 6.0 8.0 2.0))
+    (ok! (mtl/mtl-copy! sess x cp (list 1 2 1 1 0 1 1 0 2)))
+    (expect-values! sess "strided COPY + untouched gaps and tail" cp (list -1.0 8.0 -1.0 2.0 -1.0))
     (check! "reject aliased GEMV destination" (eq (car (mtl/mtl-gemv! sess "f32" x a x 2 3 t)) 'err))
     (llm-parity! sess)
-    (free-all! sess (list a b x cosine sine w sc y c h))
+    (free-all! sess (list a b x cosine sine w sc y c h cp))
     (let ((info (ok! (mtl/mtl-info sess))))
       (check! "INFO backend" (equal (get-or info "backend" "") backend))
       (check! "no active slots" (equal (get-or info "active_handles" "") "0"))
       (if (equal backend "vulkan")
-        (check! "twelve dispatches with no active Vulkan buffers"
-          (and (equal (get-or info "vulkan_dispatches" "") "12")
+        (check! "fifteen dispatches with no active Vulkan buffers"
+          (and (equal (get-or info "vulkan_dispatches" "") "15")
                (equal (get-or info "vulkan_active_handles" "") "0")
                (equal (get-or info "vulkan_live_bytes" "") "0")))
         t))))
@@ -126,7 +129,7 @@
             nil))
         (ok! (rt/rt-stop sess))
         (check! "daemon and FFI agreement on availability" expect-live)
-        (print "[PASS] CPU and Vulkan daemon parity: eleven kernels, generic GEMM, host fallback, zero handles"))
+        (print "[PASS] CPU and Vulkan daemon parity: fourteen daemon kernels, generic GEMM, zero handles"))
       (progn
         (check! (str (cdr r)) (and (not expect-live) (s/contains (str (cdr r)) "ERR_NO_VULKAN UNAVAILABLE:")))
         (print "[SKIP] Live Vulkan daemon parity: no usable Vulkan device; CPU parity passed"))))
