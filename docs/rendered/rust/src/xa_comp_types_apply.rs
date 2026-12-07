@@ -963,7 +963,7 @@ pub fn xa_gtyp_apply_call_val(hn: Val, args_orig: Val, arg_vals0: Val, env: Val,
                 head(dyn_)
             ))) {
                 let _sl = xa_gtyp_chk_strict_lam_args(args_orig, None, state, dyn_);
-                xa_gtrec_op(hn, args_orig, arg_vals, state, dyn_)
+                xa_gtyp_rec_upd_keep_neg(hn, arg_vals, xa_gtrec_op(hn, args_orig, arg_vals, state, dyn_), state)
             } else if (al_truthy(&(xa_gtyp_std_poly_p(hn))) &&
                 (state[13].is_none() || (xa_sb_get_val(concat(" ?user_std:", hn), st0)).is_none()) &&
                 al_truthy(&(xa_gtyp_rawsig_untyped_p(ghit)))) {
@@ -1303,7 +1303,12 @@ fn xa_gtyp_apcv_bi(hn: Val, args_orig: Val, arg_vals: Val, env: Val, state: Val,
             state,
             dyn_
         );
-        xa_gtyp_eval_vecset(hn_2, args_orig, arg_vals, state, dyn_)
+        xa_gtyp_upd_keep_neg(
+            hn_2,
+            tail(arg_vals),
+            xa_gtyp_eval_vecset(hn_2, args_orig, arg_vals, state, dyn_),
+            state
+        )
     } else if ((hn_2 == "vec-make") && (argc == 2)) {
         let _sl = xa_gtyp_chk_strict_lam_args(args_orig, None, state, dyn_);
         xa_gtyp_eval_vec_make(args_orig, arg_vals, state, dyn_)
@@ -1466,6 +1471,13 @@ fn xa_gtyp_apcv_bi_slow(hn: Val, args_orig: Val, arg_vals: Val, env: Val, state:
             } else if al_truthy(&(xa_str_in(hn, "<", "<=", ">", ">=", "="))) {
                 let dyn2 = xa_gtyp_chk_num_ops(hn, arg_vals, state, dyn1);
                 cons("bool", dyn2)
+            } else if al_truthy(&(xa_str_in(hn, "assoc", "member"))) {
+                xa_gtyp_upd_keep_neg(
+                    hn,
+                    arg_vals,
+                    cons(xa_gtyp_norm_base(xa_typ_builtin_ret(hn, argc)), dyn1),
+                    state
+                )
             } else {
                 cons(xa_gtyp_norm_base(xa_typ_builtin_ret(hn, argc)), dyn1)
             }

@@ -454,9 +454,9 @@ fn xa_gtyp_eval_bi_poly_map(hn: Val, argc: Val, args_orig: Val, arg_vals: Val, s
     } else if ((hn == "map-put") && (argc == 3)) {
         let tm = xa_gtyp_deref(nth(0, arg_vals), head(dyn_));
         if (tm.is_none() || (tm == "map")) {
-            cons("map", dyn_)
+            xa_gtyp_upd_keep_neg(hn, tail(arg_vals), cons("map", dyn_), state)
         } else if (pairp(tm) && (head(tm) == "m") && (nth(1, tm) == "map") && (xa_list_len(nth(2, tm)) == 2)) {
-            xa_gtyp_put_inferred_map(nth(2, tm), nth(1, arg_vals), nth(2, arg_vals), dyn_)
+            xa_gtyp_put_inferred_map_chk(hn, nth(2, tm), nth(1, arg_vals), nth(2, arg_vals), state, dyn_)
         } else {
             let gid = tail(dyn_);
             let uk = vec!["uv", gid];
@@ -530,33 +530,29 @@ fn xa_gtyp_eval_bi_poly_map(hn: Val, argc: Val, args_orig: Val, arg_vals: Val, s
     } else if ((hn == "map-merge") && (argc == 2)) {
         let t0 = xa_gtyp_deref(nth(0, arg_vals), head(dyn_));
         let t1 = xa_gtyp_deref(nth(1, arg_vals), head(dyn_));
-        if (t0.is_none() ||
-            (t0 == "__err__") ||
-            (t0 == "map") ||
-            t1.is_none() ||
-            (t1 == "__err__") ||
-            (t1 == "map")) {
+        if ((t0 == "__err__") || (t1 == "__err__")) {
+            cons("__err__", dyn_)
+        } else if (t0.is_none() || (t0 == "map") || t1.is_none() || (t1 == "map")) {
             let gid = tail(dyn_);
             let m0 = vec!["g", "map", vec![vec!["uv", gid], vec!["uv", (gid + 1)]]];
             let m1 = vec!["g", "map", vec![vec!["uv", (gid + 2)], vec!["uv", (gid + 3)]]];
-            let __th_1 = cons(head(dyn_), (gid + 4));
-            let __th_2 = xa_gtyp_chk_arg_pairs(hn, arg_vals, vec![m0, m1], state, __th_1);
-            cons("map", __th_2)
+            xa_gtyp_upd_keep_neg(
+                hn,
+                vec![t0, t1],
+                {
+                    let __th_1 = cons(head(dyn_), (gid + 4));
+                    let __th_2 = xa_gtyp_chk_arg_pairs(hn, arg_vals, vec![m0, m1], state, __th_1);
+                    cons("map", __th_2)
+                },
+                state
+            )
         } else if (pairp(t0) &&
             (head(t0) == "m") &&
             (nth(1, t0) == "map") &&
             pairp(t1) &&
             (head(t1) == "m") &&
             (nth(1, t1) == "map")) {
-            let a0 = nth(2, t0);
-            let a1 = nth(2, t1);
-            let jk = xa_gtyp_join2_strict(nth(0, a0), nth(0, a1), dyn_, true);
-            let nk = (if head(jk).is_none() { "__het__" } else { head(jk) });
-            let dyn1 = tail(jk);
-            let jv = xa_gtyp_join2_strict(nth(1, a0), nth(1, a1), dyn1, true);
-            let nv = (if head(jv).is_none() { "__het__" } else { head(jv) });
-            let dyn2 = tail(jv);
-            cons(xa_gtyp_resolve_eval(vec!["m", "map", vec![nk, nv]], head(dyn2), None), dyn2)
+            xa_gtyp_merge_inferred_maps(hn, nth(2, t0), nth(2, t1), state, dyn_)
         } else {
             let gid = tail(dyn_);
             let uk = vec!["uv", gid];
@@ -572,7 +568,7 @@ fn xa_gtyp_eval_bi_poly_map(hn: Val, argc: Val, args_orig: Val, arg_vals: Val, s
             (t0 == "__err__") ||
             (t0 == "list") ||
             (pairp(t0) && (head(t0) == "h") && (nth(1, t0) == "list"))) {
-            cons("map", dyn_)
+            xa_gtyp_upd_keep_neg(hn, arg_vals, cons("map", dyn_), state)
         } else {
             let gid = tail(dyn_);
             let uk = vec!["uv", gid];
@@ -583,7 +579,7 @@ fn xa_gtyp_eval_bi_poly_map(hn: Val, argc: Val, args_orig: Val, arg_vals: Val, s
             let rk = xa_gtyp_resolve_eval(uk, head(dyn2), None);
             let rv = xa_gtyp_resolve_eval(uv, head(dyn2), None);
             if ((xa_gtyp_own_uv_or_nil(rk, gid)).is_none() || (xa_gtyp_own_uv_or_nil(rv, (gid + 1))).is_none()) {
-                cons("map", dyn2)
+                xa_gtyp_upd_keep_neg(hn, arg_vals, cons("map", dyn2), state)
             } else {
                 cons(vec!["g", "map", vec![rk, rv]], dyn2)
             }
