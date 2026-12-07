@@ -16,6 +16,7 @@
 
   (import result :as res)
   (import exp.json :as json)
+  (import exp.crypto :as crypto)
   (import exp.web.types :as wt)
   (import exp.web.html :as html)
 
@@ -53,7 +54,7 @@
                            (origin str) (now-unix i64)) -> bool
     (and (fx> (len (attachgrant-id g)) 0)
          (equal (attachgrant-principal g) principal)
-         (equal (attachgrant-session-id g) session-id)
+         (crypto/ct-eq (attachgrant-session-id g) session-id)
          (equal (attachgrant-view-id g) view-id)
          (equal (attachgrant-origin g) origin)
          (fx<= now-unix (attachgrant-exp-unix g))))

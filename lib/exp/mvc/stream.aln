@@ -29,6 +29,7 @@
 
   (import result :as res)
   (import acr_net :as net)
+  (import exp.crypto :as crypto)
   (import exp.json :as json)
   (import exp.uri :as uri)
   (import exp.web.types :as wt)
@@ -448,7 +449,7 @@
          (make-brkres (brokerst-with-grants st (del gm tok)) nil 0 "stream: grant expired"))
         ((not (and (fx= (streamattachgrant-uid g) (streamattachreq-uid rq))
                    (fx= (streamattachgrant-epoch g) (streamattachreq-epoch rq))
-                   (equal (streamattachgrant-sid g) (streamattachreq-sid rq))
+                   (crypto/ct-eq (streamattachgrant-sid g) (streamattachreq-sid rq))
                    (equal (streamattachgrant-channel g) (streamattachreq-channel rq))))
          (make-brkres st nil 0 "stream: grant binding mismatch"))
         (t
@@ -479,7 +480,7 @@
              (sb (get (chanstate-subs (chan-get st ch)) (car ks)))
              (hit (and (not (null sb))
                        (or (and (fx> uid 0) (fx= (streamsub-uid sb) uid) (fx< (streamsub-epoch sb) min-ep))
-                           (and (not (null rsid)) (equal (streamsub-sid sb) rsid))))))
+                           (and (not (null rsid)) (crypto/ct-eq (streamsub-sid sb) rsid))))))
         (revoke-matches st (cdr ks) uid min-ep rsid (if hit (cons (car ks) acc) acc)))))
 
   ;; Send SubRevoked to each subscriber in ids (best effort) and remove it.

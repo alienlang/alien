@@ -1973,7 +1973,7 @@ function acr_quic__onAppFrame(c, f) {
   if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrQuic__FPathResponse")) {
     const d = __xar_m.data;
     if (((al_len(qcc.qpathChallenge(acr_quic__qconnPath(c))) > 0n) &&
-      al_equal(d, qcc.qpathChallenge(acr_quic__qconnPath(c))))) {
+      al_truthy(ctEq(d, qcc.qpathChallenge(acr_quic__qconnPath(c)))))) {
       return acr_quic__qconnWithPath(c, qcc.pathClear(acr_quic__qconnPath(c)));
     } else {
       return c;
@@ -2262,7 +2262,7 @@ function acr_quic__hasPathResp(fs, want) {
     const __xar_m = head(fs);
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrQuic__FPathResponse")) {
       const d = __xar_m.data;
-      if (al_equal(d, want)) {
+      if (al_truthy(ctEq(d, want))) {
         return true;
       } else {
         return acr_quic__hasPathResp(tail(fs), want);
