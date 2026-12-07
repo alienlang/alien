@@ -413,8 +413,9 @@
     (fx* (if (fx>= nrels 65535) (fx+ nrels 1) nrels) 10)))
 
 ;; Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle (with optional 16th unwind field).
-(def xa-obj-coff-emit (bundle)
-  (let* ((text-payload (xa-obj-b-text bundle))
+(def xa-obj-coff-emit (bundle0)
+  (let* ((bundle (xa-obj-prune-bss-bundle bundle0))
+         (text-payload (xa-obj-b-text bundle))
          (text-sz (xa-obj-coff-payload-len text-payload))
          (data-payload (xa-obj-b-data bundle))
          (data-sz (xa-obj-coff-payload-len data-payload))

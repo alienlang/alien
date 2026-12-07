@@ -499,7 +499,8 @@ def xa_obj_coff_reloc_tbl_sz(nrels):
         return al_wrap(((al_wrap((nrels + 1)) if (nrels >= 65535) else nrels) * 10))
 
 # Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle (with optional 16th unwind field).
-def xa_obj_coff_emit(bundle):
+def xa_obj_coff_emit(bundle0):
+    bundle = xa_obj_prune_bss_bundle(bundle0)
     text_payload = xa_obj_b_text(bundle)
     text_sz = xa_obj_coff_payload_len(text_payload)
     data_payload = xa_obj_b_data(bundle)
