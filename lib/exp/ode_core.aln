@@ -103,9 +103,10 @@
       ((not (finite-p (f64-vec-ref v i))) nil)
       (t (scan-finite v (fx+ i 1) n))))
 
-  ;; Returns t iff every lane is finite (one SIMD sum on the fast path).
+  ;; Returns t iff every lane is finite: a direct scan for up to 16 lanes, otherwise one SIMD sum on the fast path.
   (def vec-finite-p ((v f64-vec)) -> bool
-    (or (finite-p (f64-vec-sum v)) (scan-finite v 0 (f64-vec-len v))))
+    (let ((n (f64-vec-len v)))
+      (if (fx<= n 16) (scan-finite v 0 n) (or (finite-p (f64-vec-sum v)) (scan-finite v 0 n)))))
 
   ;; Accepts a callback result only when it has n lanes, all finite.
   (def rhs-ok-p ((v f64-vec) (n i64)) -> bool
