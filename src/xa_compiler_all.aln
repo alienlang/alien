@@ -113061,8 +113061,11 @@ mF U2 ^ !mF0 xA8w
 ;; 2-pass cap in `xa-air-opt-h-inline-local-fns`). Rejects `ret-guard`/`handler`/`noinline`/`unique`/`caps`/
 ;; `safepoint` attrs (accepting only absent or `(cap ffi)` matching `xa-air-opt-h-inline-call-rt-ok-p`), `unique`
 ;; facts, `unique` dsts, and enforces immutable-data args. Enables fast-path / cold-slow-path helper inlining.
+;; Under the `keep-frames` data-kinds flag (`xa-air-opt-h-inline-mod`) it accepts none: the callee's frame is live
+;; across such a non-tail call, so cloning it would drop that frame from runtime backtraces.
 (def xa-air-opt-h-inline-dir-call-ok-p (opstr callee-name valtbl data-kinds args attrs facts dsts)
-  (and (or (equal opstr "call") (equal opstr "call.u"))
+  (and (null (get data-kinds 'keep-frames))
+       (or (equal opstr "call") (equal opstr "call.u"))
        (pairp args)
        (eq (xa-air-v-op-tag (car args)) 'imm-sym)
        (not (equal (str (xa-air-v-op-arg1 (car args))) callee-name))
@@ -114376,16 +114379,19 @@ mF U2 ^ !mF0 xA8w
     (if (fx= (map-len targets) 0) funcs
       (xa-air-opt-h-known-clo-fns funcs targets nil))))
 
-;; Specialize known scalar calls, local closures, IPA HOFs, inlining, and IPA return-value SROA.
+;; Specialize known scalar calls, local closures, IPA HOFs, inlining, and IPA return-value SROA. This is the x86-64 `-O2`
+;; M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls (dropping inlined frames from backtraces).
 (def xa-air-opt-h-inline-m4b-fns (funcs data-kinds)
   (xa-air-ipa-ret-sroa (xa-air-opt-h-inline-local-fns (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns (xa-air-opt-h-known-clo-local funcs) data-kinds) data-kinds) data-kinds) data-kinds))
 
 ;; Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, and IPA return-value SROA), sharing immutable data.
+;; Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an inlined callee never keeps a
+;; non-tail direct call, and every frame a runtime backtrace walks through such a call is still there.
 (def xa-air-opt-h-inline-mod (hmod)
   (if (not (and (pairp hmod) (eq (car hmod) 'air-mod)))
     hmod
     (let* ((funcs (xa-air-mod-funcs hmod))
-           (data-kinds (xa-air-opt-h-inline-build-data-kinds (xa-air-mod-data hmod) (map)))
+           (data-kinds (put (xa-air-opt-h-inline-build-data-kinds (xa-air-mod-data hmod) (map)) 'keep-frames t))
            (nfuns (xa-air-ipa-ret-sroa (xa-air-opt-h-inline-local-fns (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns funcs data-kinds) data-kinds) data-kinds) data-kinds)))
       (if (eq nfuns funcs)
         hmod
@@ -140623,6 +140629,31 @@ mF U2 ^ !mF0 xA8w
          (fx= (xa-air-opt-st-count-op ff "call") 0)
          (fx= (xa-air-opt-st-count-op ff "call.rt") 1))))
 
+;; Backtrace-frame regression: `xa-air-opt-h-inline-mod` (the default, JIT, AArch64 and ACR pipelines) keeps a callee
+;; whose non-tail direct call keeps its frame live (`kf_wrap` stays called, so `kf_wrap` shows in backtraces raised
+;; under `kf_slow`), still splices a tailcall-only fast path (`kf_tc`), while the x86-64 `-O2` M4b path inlines both.
+(def- xa-air-opt-st-keep-frames-p ()
+  (let* ((src (cat "(air-module kf "
+                   "(func kf_slow ((x val)) -> (val) (attrs noinline) (block entry ((x val)) (ret x))) "
+                   "(func kf_wrap ((x val)) -> (val) (block entry ((x val)) "
+                   "(= (r val) (call (sym kf_slow) x)) (= (c val) (h.cons x r)) (ret c))) "
+                   "(func kf_tc ((x val)) -> (val) (block entry ((x val)) (= (n b1) (h.null? x)) (br n fast cold)) "
+                   "(block fast () (ret x)) (block cold () (tailcall (sym kf_slow) x))) "
+                   "(func kf_caller ((x val)) -> (val val) (attrs (effects read write alloc move hp trap div)) "
+                   "(block entry ((x val)) (= (a val) (call (sym kf_wrap) x)) (= (b val) (call (sym kf_tc) x)) (ret a b))))"))
+         (p (xa-air-parse-str src))
+         (m1 (if (xa-air-err-p p) nil (xa-air-opt-h-inline-mod (cdr p))))
+         (f1 (if (null m1) nil (xa-air-opt-st-find-fn m1 "kf_caller")))
+         (fs2 (if (xa-air-err-p p) nil
+                (xa-air-opt-h-inline-m4b-fns (xa-air-mod-funcs (cdr p))
+                  (xa-air-opt-h-inline-build-data-kinds (xa-air-mod-data (cdr p)) (map)))))
+         (f2 (xa-air-opt-st-find-fn-loop fs2 "kf_caller")))
+    (and f1 f2
+         (fx= (xa-air-opt-st-count-callee f1 "kf_wrap") 1)
+         (fx= (xa-air-opt-st-count-callee f1 "kf_tc") 0)
+         (fx= (xa-air-opt-st-count-callee f2 "kf_wrap") 0)
+         (fx= (xa-air-opt-st-count-callee f2 "kf_tc") 0))))
+
 ;; W8A regression: `xa-air-opt-h-fn-slot-fix-build` proves every slot fix for a mv helper whose only `ret`
 ;; returns fixnum-fitting `imm-i` operands (soundness positive); a mixed-ret helper where one slot returns
 ;; `nil` leaves that slot unproven (soundness negative).
@@ -140829,6 +140860,7 @@ mF U2 ^ !mF0 xA8w
         (xa-air-opt-st-check (not (xa-air-opt-gvn-key-mem-p "l.and:7:wp")) "gvn-pure-l-and")
         (xa-air-opt-st-check (not (xa-air-opt-gvn-key-mem-p "l.load.imm:data:0:val:cst")) "gvn-pure-l-load-imm")
         (xa-air-opt-st-check (xa-air-opt-st-ffi-cap-isolated-p) "ffi-inline-cap-isolated")
+        (xa-air-opt-st-check (xa-air-opt-st-keep-frames-p) "h-inline-keep-frames")
         (xa-air-opt-st-check (xa-air-opt-h-inline-leaf-rt-p "rt_ffi_find_json_special") "h-inline-leaf-rt-ffi")
         (xa-air-opt-st-check (not (xa-air-opt-h-inline-leaf-rt-p "rt_sandbox_tick")) "h-inline-leaf-rt-not-tick")
         (xa-air-opt-st-check (not (xa-air-opt-h-inline-leaf-rt-p "rt_b_char_code_at")) "h-inline-leaf-rt-not-non-ffi")
