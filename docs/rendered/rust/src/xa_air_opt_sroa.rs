@@ -3907,7 +3907,7 @@ pub fn xa_air_sroa_bx_rt_p(rtn: Val) -> Val {
 
 /// Identity class of an instruction's variable operands: 'value when each is read only for its numeric value or kind,
 /// 'alias for `h.check` / `h.refine` (whose result is the operand itself), 'load for an `f64` payload read at tagged
-/// offset 3, or nil when an operand may escape or be compared by identity.
+/// offset 3, 'lane for a packed f64/f32 setter (its lane value stored raw), or nil when an operand may escape.
 pub fn xa_air_sroa_bx_use_class(opstr: Val, args: Val) -> Val {
     if ((opstr == "h.f64.unbox") ||
         (opstr == "h.is") ||
@@ -3926,6 +3926,11 @@ pub fn xa_air_sroa_bx_use_class(opstr: Val, args: Val) -> Val {
         al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) &&
         al_truthy(&(xa_air_sroa_bx_rt_p(xa_air_v_op_arg1(head(args)).to_string())))) {
         sym("value")
+    } else if ((opstr == "call.rt") &&
+        (xa_list_len(args) == 4) &&
+        al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) &&
+        al_truthy(&(xa_air_opt_fset_rt_p(xa_air_v_op_arg1(head(args)).to_string())))) {
+        sym("lane")
     } else if ((opstr == "h.check") || (opstr == "h.refine")) {
         sym("alias")
     } else if ((opstr == "l.load") &&
@@ -4151,7 +4156,7 @@ pub fn xa_air_sroa_bx_use_insts(insts: Val, i: Val, n: Val, st: Val) -> Val {
         let cls = xa_air_sroa_bx_use_class(opstr, args);
         let d0 = xa_air_sroa_dst1(ins);
         let w = (if (!(al_eq(cls, sym("alias")))) { None } else { (if (opstr == "h.refine") { xa_air_sroa_vname(head(args)) } else { xa_air_sroa_vname(nth(1, args)) }) });
-        let st1 = (if (al_eq(cls, sym("value")) || al_eq(cls, sym("load"))) { st } else { (if (al_eq(cls, sym("alias")) && (!d0.is_none()) && (!w.is_none())) { cons(head(st), xa_air_sroa_bx_dep(tail(st), d0, w)) } else { cons(xa_air_sroa_bx_bad_ops(args, head(st)), tail(st)) }) });
+        let st1 = (if (al_eq(cls, sym("value")) || al_eq(cls, sym("load"))) { st } else { (if al_eq(cls, sym("lane")) { cons(xa_air_sroa_bx_bad_ops(vec![nth(1, args), nth(2, args)], head(st)), tail(st)) } else { (if (al_eq(cls, sym("alias")) && (!d0.is_none()) && (!w.is_none())) { cons(head(st), xa_air_sroa_bx_dep(tail(st), d0, w)) } else { cons(xa_air_sroa_bx_bad_ops(args, head(st)), tail(st)) }) }) });
         xa_air_sroa_bx_use_insts(insts, al_wrap((i + 1)), n, if ((!d0.is_none()) && al_truthy(&(xa_air_sroa_bx_pinned_p(xa_air_inst_facts(ins))))) {
             cons(map_put(head(st1), d0, true), tail(st1))
         } else {
@@ -4557,13 +4562,15 @@ pub fn xa_air_sroa_bx_rw_blocks(blocks: Val, b: Val, nb: Val, ctx: Val, tb: Val,
 }
 
 /// Plans and applies the forwarding to a function whose scan `sc` found boxes and no region; `ctx` is
-/// `(bx ub al fs bps uop ra)`. Returns `fn` itself when nothing changes.
+/// `(bx ub al fs bps uop ra)`, `fs` also holding each join or loop parameter every edge feeds a proven `f64`
+/// (xa-air-opt-edge-fed-params). Returns `fn` itself when nothing changes.
 pub fn xa_air_sroa_bx_apply(fn_: Val, blocks: Val, nb: Val, sc: Val) -> Val {
     let us = xa_air_sroa_bx_uses(blocks, 0, nb, nth(5, sc), cons(HashMap::new(), HashMap::new()));
     let bad = xa_air_sroa_bx_close(xa_air_sroa_bx_seeds(map_keys(tail(us)), head(us), None), None, head(us), tail(us));
-    let ctx0 = vec![nth(0, sc), nth(1, sc), nth(2, sc), nth(3, sc), nth(5, sc), HashMap::new(), nth(6, sc)];
+    let fs = xa_air_opt_edge_fed_params(blocks, nb, nth(5, sc), nth(3, sc));
+    let ctx0 = vec![nth(0, sc), nth(1, sc), nth(2, sc), fs, nth(5, sc), HashMap::new(), nth(6, sc)];
     let pu = xa_air_sroa_bx_plan_ub(map_keys(nth(1, sc)), ctx0, HashMap::new(), HashMap::new());
-    let ctx = vec![nth(0, sc), nth(1, sc), nth(2, sc), nth(3, sc), nth(5, sc), tail(pu), nth(6, sc)];
+    let ctx = vec![nth(0, sc), nth(1, sc), nth(2, sc), fs, nth(5, sc), tail(pu), nth(6, sc)];
     let subst0 = xa_air_sroa_bx_plan_bx(map_keys(nth(0, sc)), ctx, bad, head(pu));
     let subst = xa_air_sroa_bx_flatten(map_keys(subst0), subst0, HashMap::new());
     let dd = xa_air_sroa_bx_dels(blocks, nb, ctx, subst);

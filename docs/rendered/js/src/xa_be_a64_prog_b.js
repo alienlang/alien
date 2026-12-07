@@ -1099,7 +1099,7 @@ function xaBeA64BuildElfFromCmod(cmod, prof) {
 
 /**
  * `cmod` naming the AArch64 Linux target when its options name none, so target checks made while lowering (such as
- * xa-air-l-dual-thin, which expects the x86-64 -O2 inliner only on x86-64) see the ISA being compiled.
+ * the raw `f64` argument register budget of xa-air-l-rcc-fp-cap) see the ISA being compiled.
  */
 function xaBeA64CmodWithTgt(cmod) {
   const mo = xaCmodMtOpts(cmod);
