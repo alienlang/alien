@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 245 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 247 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1764,18 +1764,14 @@ func xaAirOptLoopPropHdrs(rpo any, fx any, rm any, fm any, changed any) any {
 	}
 }
 
-// Propagates invariant vector/string `kind`, `fix`, and dominating `len-of` facts across nested loop headers.
-func xaAirOptLoopPropFacts(fn any) any {
-	fx := xaAirOptLoopFcx(fn)
-	if (fx == nil) {
+// Propagates invariant vector/string `kind`, `fix`, and dominating `len-of` facts across the nested loop headers of
+// `fn`, given its already built (non-nil) function context `fx`.
+func xaAirOptLoopPropFactsFx(fn any, fx any) any {
+	r := xaAirOptLoopPropHdrs(alVecRef(fx, 4), fx, map[any]any{}, map[any]any{}, nil)
+	if (!alTruthy(alTail(r))) {
 		return fn
 	} else {
-		r := xaAirOptLoopPropHdrs(alVecRef(fx, 4), fx, map[any]any{}, map[any]any{}, nil)
-		if (!alTruthy(alTail(r))) {
-			return fn
-		} else {
-			return xaAirOptOptRebuildOrNoop(fn, fx, alHead(r))
-		}
+		return xaAirOptOptRebuildOrNoop(fn, fx, alHead(r))
 	}
 }
 
@@ -4497,20 +4493,44 @@ func xaAirOptLoopTook(kind any, r any, hdrs any, fn any, fx any, done any, key a
 
 // Runs `kind` until no loop is left, the budget is spent or the function has grown past 600 blocks: (fn done count).
 func xaAirOptLoopPhase(kind any, fn any, done any, cnt int64, left int64) any {
-	fx := func() any { if ((left <= 0) || (alLen(xaAirFnBlocks(fn)) > 600)) { return nil }; return xaAirOptLoopFcx(fn) }()
+	r := xaAirOptLoopPhaseC(kind, fn, done, cnt, left, nil)
+	return []any{nth(0, r), nth(1, r), nth(2, r)}
+}
+
+// Function context of `fn` (xa-air-opt-loop-fcx), reusing `cache` `(fn0 . fx0)` when `fn` is still the very function
+// `fx0` was built for: a phase that rewrites nothing hands its context on, so a loop-carrying function whose loops no
+// phase transforms builds its CFG, RPO and dominator tables once instead of once per phase.
+func xaAirOptLoopFcxC(fn any, cache any) any {
+	if (pairp(cache) && alEq(alHead(cache), fn)) {
+		return alTail(cache)
+	} else {
+		return xaAirOptLoopFcx(fn)
+	}
+}
+
+// xa-air-opt-loop-phase threading the context cache `cache` (or nil): (fn done count cache), the returned cache
+// holding the context of the returned function when one was built for it.
+func xaAirOptLoopPhaseC(kind any, fn any, done any, cnt int64, left int64, cache any) any {
+	fx := func() any { if ((left <= 0) || (alLen(xaAirFnBlocks(fn)) > 600)) { return nil }; return xaAirOptLoopFcxC(fn, cache) }()
 	if (fx == nil) {
-		return []any{fn, done, cnt}
+		return []any{
+			fn,
+			done,
+			cnt,
+			func() any { if (pairp(cache) && alEq(alHead(cache), fn)) { return cache }; return nil }(),
+		}
 	} else {
 		r := xaAirOptLoopTry(kind, xaAirOptLicmHeaders(alVecRef(fx, 4), alVecRef(fx, 6), nil), fn, fx, done)
 		if (r == nil) {
-			return []any{fn, done, cnt}
+			return []any{fn, done, cnt, alCons(fn, fx)}
 		} else {
-			return xaAirOptLoopPhase(
+			return xaAirOptLoopPhaseC(
 				kind,
 				nth(0, r),
 				nth(1, r),
 				func() any { if alTruthy(nth(2, r)) { return alWrap((cnt + 1)) }; return cnt }(),
 				alWrap((left - 1)),
+				nil,
 			)
 		}
 	}
@@ -4518,19 +4538,28 @@ func xaAirOptLoopPhase(kind any, fn any, done any, cnt int64, left int64) any {
 
 // Runs nested fact propagation, BCE, 128-bit SIMD vectorization (skipped for functions marked `no-loop-vec`; every
 // target, wasm32 SIMD128 included, lowers the vector ops), multi-latch BCE (only when vectorization, whose two-latch trace and SLP forms
-// serve those loops better, rewrote nothing), strength-reduction and unrolling phases: returns (fn count).
+// serve those loops better, rewrote nothing), strength-reduction and unrolling phases: returns (fn count). Phases share
+// one function context while none of them rewrites the function (xa-air-opt-loop-fcx-c).
 func xaAirOptLoopPhases(fn any) any {
-	f0 := xaAirOptLoopPropFacts(fn)
-	p1 := xaAirOptLoopPhase(alSym("bce"), f0, map[any]any{}, 0, 6)
+	fx0 := xaAirOptLoopFcx(fn)
+	f0 := func() any { if (fx0 == nil) { return fn }; return xaAirOptLoopPropFactsFx(fn, fx0) }()
+	p1 := xaAirOptLoopPhaseC(
+		alSym("bce"),
+		f0,
+		map[any]any{},
+		0,
+		6,
+		func() any { if alEq(f0, fn) { return alCons(fn, fx0) }; return nil }(),
+	)
 	f1 := func() any { if (nth(2, p1) > 0) { return xaAirOptLFnCore(nth(0, p1)) }; return nth(0, p1) }()
 	noVec := xaAirOptLicmTagP(xaAirFnAttrs(f1), "no-loop-vec")
 	pv := func() any { if alTruthy(noVec) { return []any{f1, nth(1, p1), nth(2, p1)} }; return xaAirOptLoopVecPhase(f1, nth(1, p1), nth(2, p1), 4) }()
 	vd := (nth(2, pv) > nth(2, p1))
 	f2 := func() any { if alTruthy(vd) { return xaAirOptLFnCore(nth(0, pv)) }; return nth(0, pv) }()
-	pm := func() any { if alTruthy(vd) { return []any{f2, nth(1, pv), nth(2, pv)} }; return xaAirOptLoopPhase(alSym("mbce"), f2, nth(1, pv), nth(2, pv), 6) }()
+	pm := func() any { if alTruthy(vd) { return []any{f2, nth(1, pv), nth(2, pv), nil} }; return xaAirOptLoopPhaseC(alSym("mbce"), f2, nth(1, pv), nth(2, pv), 6, nth(3, p1)) }()
 	f3 := func() any { if (nth(2, pm) > nth(2, pv)) { return xaAirOptLFnCore(nth(0, pm)) }; return nth(0, pm) }()
-	p2 := xaAirOptLoopPhase(alSym("lsr"), f3, nth(1, pm), nth(2, pm), 6)
-	p3 := xaAirOptLoopPhase(alSym("unroll"), nth(0, p2), nth(1, p2), nth(2, p2), 6)
+	p2 := xaAirOptLoopPhaseC(alSym("lsr"), f3, nth(1, pm), nth(2, pm), 6, nth(3, pm))
+	p3 := xaAirOptLoopPhaseC(alSym("unroll"), nth(0, p2), nth(1, p2), nth(2, p2), 6, nth(3, p2))
 	return []any{nth(0, p3), nth(2, p3)}
 }
 

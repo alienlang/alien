@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 245 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 247 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1531,18 +1531,16 @@ function xaAirOptLoopPropHdrs(rpo, fx, rm, fm, changed) {
   }
 }
 
-/** Propagates invariant vector/string `kind`, `fix`, and dominating `len-of` facts across nested loop headers. */
-function xaAirOptLoopPropFacts(fn) {
-  const fx = xaAirOptLoopFcx(fn);
-  if ((fx === null)) {
+/**
+ * Propagates invariant vector/string `kind`, `fix`, and dominating `len-of` facts across the nested loop headers of
+ * `fn`, given its already built (non-nil) function context `fx`.
+ */
+function xaAirOptLoopPropFactsFx(fn, fx) {
+  const r = xaAirOptLoopPropHdrs(al_vec_ref(fx, 4n), fx, new Map(), new Map(), null);
+  if ((!al_truthy(tail(r)))) {
     return fn;
   } else {
-    const r = xaAirOptLoopPropHdrs(al_vec_ref(fx, 4n), fx, new Map(), new Map(), null);
-    if ((!al_truthy(tail(r)))) {
-      return fn;
-    } else {
-      return xaAirOptOptRebuildOrNoop(fn, fx, head(r));
-    }
+    return xaAirOptOptRebuildOrNoop(fn, fx, head(r));
   }
 }
 
@@ -3921,15 +3919,38 @@ function xaAirOptLoopTook(kind, r, hdrs, fn, fx, done, key) {
 /** Runs `kind` until no loop is left, the budget is spent or the function has grown past 600 blocks: (fn done count). */
 /** @param {bigint} cnt @param {bigint} left */
 function xaAirOptLoopPhase(kind, fn, done, cnt, left) {
-  const fx = (((left <= 0n) || (al_len(xaAirFnBlocks(fn)) > 600n)) ? null : xaAirOptLoopFcx(fn));
+  const r = xaAirOptLoopPhaseC(kind, fn, done, cnt, left, null);
+  return [nth(0n, r), nth(1n, r), nth(2n, r)];
+}
+
+/**
+ * Function context of `fn` (xa-air-opt-loop-fcx), reusing `cache` `(fn0 . fx0)` when `fn` is still the very function
+ * `fx0` was built for: a phase that rewrites nothing hands its context on, so a loop-carrying function whose loops no
+ * phase transforms builds its CFG, RPO and dominator tables once instead of once per phase.
+ */
+function xaAirOptLoopFcxC(fn, cache) {
+  if ((pairp(cache) && al_eq(head(cache), fn))) {
+    return tail(cache);
+  } else {
+    return xaAirOptLoopFcx(fn);
+  }
+}
+
+/**
+ * xa-air-opt-loop-phase threading the context cache `cache` (or nil): (fn done count cache), the returned cache
+ * holding the context of the returned function when one was built for it.
+ */
+/** @param {bigint} cnt @param {bigint} left */
+function xaAirOptLoopPhaseC(kind, fn, done, cnt, left, cache) {
+  const fx = (((left <= 0n) || (al_len(xaAirFnBlocks(fn)) > 600n)) ? null : xaAirOptLoopFcxC(fn, cache));
   if ((fx === null)) {
-    return [fn, done, cnt];
+    return [fn, done, cnt, ((pairp(cache) && al_eq(head(cache), fn)) ? cache : null)];
   } else {
     const r = xaAirOptLoopTry(kind, xaAirOptLicmHeaders(al_vec_ref(fx, 4n), al_vec_ref(fx, 6n), null), fn, fx, done);
     if ((r === null)) {
-      return [fn, done, cnt];
+      return [fn, done, cnt, cons(fn, fx)];
     } else {
-      return xaAirOptLoopPhase(kind, nth(0n, r), nth(1n, r), (al_truthy(nth(2n, r)) ? al_wrap((cnt + 1n)) : cnt), al_wrap((left - 1n)));
+      return xaAirOptLoopPhaseC(kind, nth(0n, r), nth(1n, r), (al_truthy(nth(2n, r)) ? al_wrap((cnt + 1n)) : cnt), al_wrap((left - 1n)), null);
     }
   }
 }
@@ -3937,11 +3958,13 @@ function xaAirOptLoopPhase(kind, fn, done, cnt, left) {
 /**
  * Runs nested fact propagation, BCE, 128-bit SIMD vectorization (skipped for functions marked `no-loop-vec`; every
  * target, wasm32 SIMD128 included, lowers the vector ops), multi-latch BCE (only when vectorization, whose two-latch trace and SLP forms
- * serve those loops better, rewrote nothing), strength-reduction and unrolling phases: returns (fn count).
+ * serve those loops better, rewrote nothing), strength-reduction and unrolling phases: returns (fn count). Phases share
+ * one function context while none of them rewrites the function (xa-air-opt-loop-fcx-c).
  */
 function xaAirOptLoopPhases(fn) {
-  const f0 = xaAirOptLoopPropFacts(fn);
-  const p1 = xaAirOptLoopPhase(sym("bce"), f0, new Map(), 0n, 6n);
+  const fx0 = xaAirOptLoopFcx(fn);
+  const f0 = ((fx0 === null) ? fn : xaAirOptLoopPropFactsFx(fn, fx0));
+  const p1 = xaAirOptLoopPhaseC(sym("bce"), f0, new Map(), 0n, 6n, (al_eq(f0, fn) ? cons(fn, fx0) : null));
   const f1 = ((nth(2n, p1) > 0n) ? xaAirOptLFnCore(nth(0n, p1)) : nth(0n, p1));
   const noVec = xaAirOptLicmTagP(xaAirFnAttrs(f1), "no-loop-vec");
   const pv = (
@@ -3953,12 +3976,12 @@ function xaAirOptLoopPhases(fn) {
   const f2 = (al_truthy(vd) ? xaAirOptLFnCore(nth(0n, pv)) : nth(0n, pv));
   const pm = (
     al_truthy(vd)
-      ? [f2, nth(1n, pv), nth(2n, pv)]
-      : xaAirOptLoopPhase(sym("mbce"), f2, nth(1n, pv), nth(2n, pv), 6n)
+      ? [f2, nth(1n, pv), nth(2n, pv), null]
+      : xaAirOptLoopPhaseC(sym("mbce"), f2, nth(1n, pv), nth(2n, pv), 6n, nth(3n, p1))
   );
   const f3 = ((nth(2n, pm) > nth(2n, pv)) ? xaAirOptLFnCore(nth(0n, pm)) : nth(0n, pm));
-  const p2 = xaAirOptLoopPhase(sym("lsr"), f3, nth(1n, pm), nth(2n, pm), 6n);
-  const p3 = xaAirOptLoopPhase(sym("unroll"), nth(0n, p2), nth(1n, p2), nth(2n, p2), 6n);
+  const p2 = xaAirOptLoopPhaseC(sym("lsr"), f3, nth(1n, pm), nth(2n, pm), 6n, nth(3n, pm));
+  const p3 = xaAirOptLoopPhaseC(sym("unroll"), nth(0n, p2), nth(1n, p2), nth(2n, p2), 6n, nth(3n, p2));
   return [nth(0n, p3), nth(2n, p3)];
 }
 

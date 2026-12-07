@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 78 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 84 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1179,9 +1179,41 @@ function xaAirIpaTopInitP(fn) {
   );
 }
 
+/**
+ * True when a block of `blocks` from `b` makes a closure (`h.clo.new`): every HOF specialization needs a known local
+ * closure argument (xa-air-ipa-clo-origin), so a caller without one is skipped before any call site is screened.
+ */
+/** @param {bigint} b @param {bigint} nb */
+function xaAirIpaBlksCloNewP(blocks, b, nb) {
+  if ((b >= nb)) {
+    return null;
+  } else if (al_truthy((() => {
+    const insts = xaAirBlkInsts(al_vec_ref(blocks, b));
+    return xaAirIpaInstsCloNewP(insts, 0n, al_len(insts));
+  })())) {
+    return true;
+  } else {
+    return xaAirIpaBlksCloNewP(blocks, al_wrap((b + 1n)), nb);
+  }
+}
+
+/** True when an instruction of `insts` from `i` is an `h.clo.new`. */
+/** @param {bigint} i @param {bigint} n */
+function xaAirIpaInstsCloNewP(insts, i, n) {
+  if ((i >= n)) {
+    return null;
+  } else if (al_equal(al_str(xaAirInstOp(al_vec_ref(insts, i))), "h.clo.new")) {
+    return true;
+  } else {
+    return xaAirIpaInstsCloNewP(insts, al_wrap((i + 1n)), n);
+  }
+}
+
 /** Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init`. */
 function xaAirIpaHofCaller(fn, st) {
-  if (((!al_truthy(xaAirIpaLoopOptP(fn))) || al_truthy(xaAirIpaTopInitP(fn)))) {
+  if (((!al_truthy(xaAirIpaLoopOptP(fn))) ||
+    al_truthy(xaAirIpaTopInitP(fn)) ||
+    (!(al_truthy(xaAirIpaBlksCloNewP(xaAirFnBlocks(fn), 0n, al_len(xaAirFnBlocks(fn)))))))) {
     return cons(fn, st);
   } else {
     const blocks = xaAirFnBlocks(fn);
@@ -1454,9 +1486,46 @@ function xaAirIpaRetScanBlks(blocks, b, nb, fn, useCnt, shape, ftys, rmap) {
   }
 }
 
+/**
+ * True when every terminator of `blocks` from `b` is a `jump` / `br` / `switch` / `trap`, or a `ret` of one variable
+ * its own block defines by `h.cons`, `h.vec.new` or `l.tag`: the use-count-free shape test xa-air-ipa-ret-scan-blks
+ * needs to pass, so the whole-function use count is only taken for a function that can still match.
+ */
+/** @param {bigint} b @param {bigint} nb */
+function xaAirIpaRetShapeP(blocks, b, nb) {
+  if ((b >= nb)) {
+    return true;
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const term = xaAirBlkTerm(blk);
+    const op = ((term === null) ? "" : al_str(xaAirTermOp(term)));
+    if ((al_equal(op, "jump") || al_equal(op, "br") || al_equal(op, "switch") || al_equal(op, "trap"))) {
+      return xaAirIpaRetShapeP(blocks, al_wrap((b + 1n)), nb);
+    } else if ((!(al_equal(op, "ret")))) {
+      return null;
+    } else {
+      const targs = xaAirTermArgs(term);
+      const insts = xaAirBlkInsts(blk);
+      const di = (
+        (pairp(targs) && (tail(targs) === null) && al_eq(xaAirVOpTag(head(targs)), sym("var")))
+          ? xaAirIpaFindDefIdx(insts, 0n, al_len(insts), xaAirVOpArg1(head(targs)))
+          : -1n
+      );
+      const dop = ((di < 0n) ? "" : al_str(xaAirInstOp(al_vec_ref(insts, di))));
+      if ((al_equal(dop, "h.cons") || al_equal(dop, "h.vec.new") || al_equal(dop, "l.tag"))) {
+        return xaAirIpaRetShapeP(blocks, al_wrap((b + 1n)), nb);
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
 /** Analyzes `fn` as a single-shape fresh-aggregate returner; returns `(shape ftys rmap)` or nil. */
 function xaAirIpaRetAnalyze(fn) {
-  if (((!(al_truthy(xaAirIpaCalleeOkP(fn, 600n)))) || (!(al_equal(xaAirFnRets(fn), ["val"]))))) {
+  if (((!(al_equal(xaAirFnRets(fn), ["val"]))) ||
+    (!(al_truthy(xaAirIpaRetShapeP(xaAirFnBlocks(fn), 0n, al_len(xaAirFnBlocks(fn)))))) ||
+    (!(al_truthy(xaAirIpaCalleeOkP(fn, 600n)))))) {
     return null;
   } else {
     const blocks = xaAirFnBlocks(fn);
@@ -1842,6 +1911,66 @@ function xaAirIpaRetSroa(funcs, dataKinds) {
     const fm = xaAirSroaFnMap(funcs, new Map());
     const st = [fm, rinfo, new Map(), 0n, 0n, null];
     return xaAirIpaRetSroaLoop(funcs, funcs, st, null, null);
+  }
+}
+
+/**
+ * The callee map of xa-air-opt-h-inline-build-cands over `new`, given the map `cands` it returned for the same-length,
+ * same-order `old` list: a pass that keeps a function `eq` keeps its candidacy (callee-ok-p reads only the function and
+ * `data-kinds`, and no pass changes a signature, so the return map is the same), so only rewritten functions are
+ * screened again. Returns `cands` itself when no function changed.
+ */
+function xaAirOptHInlineUpdateCands(old, new_, dataKinds, retsMap, cands) {
+  if (((old === null) || (new_ === null))) {
+    return cands;
+  } else if (al_eq(head(old), head(new_))) {
+    return xaAirOptHInlineUpdateCands(tail(old), tail(new_), dataKinds, retsMap, cands);
+  } else {
+    const fn = head(new_);
+    const nm = xaAirFnName(fn);
+    const r = xaAirOptHInlineBuildCandsLoop([fn], dataKinds, retsMap, new Map());
+    const nc = (r.has(nm) ? mapPut(cands, nm, (r.get(nm) ?? null)) : (cands.has(nm) ? mapDel(cands, nm) : cands));
+    return xaAirOptHInlineUpdateCands(tail(old), tail(new_), dataKinds, retsMap, nc);
+  }
+}
+
+/**
+ * True when a block of `blocks` from `b` holds a direct `call` to a `cand-map` name other than `self`: the only sites
+ * xa-air-opt-h-inline-insts can splice, so a caller without one skips the RPO walk and name seeding.
+ */
+/** @param {bigint} b @param {bigint} nb */
+function xaAirOptHInlineHasSiteP(blocks, b, nb, candMap, self) {
+  if ((b >= nb)) {
+    return null;
+  } else if (al_truthy((() => {
+    const insts = xaAirBlkInsts(al_vec_ref(blocks, b));
+    return xaAirOptHInlineInstsSiteP(insts, 0n, al_len(insts), candMap, self);
+  })())) {
+    return true;
+  } else {
+    return xaAirOptHInlineHasSiteP(blocks, al_wrap((b + 1n)), nb, candMap, self);
+  }
+}
+
+/** True when an instruction of `insts` from `i` is a direct `call` to a `cand-map` name other than `self`. */
+/** @param {bigint} i @param {bigint} n */
+function xaAirOptHInlineInstsSiteP(insts, i, n, candMap, self) {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const args = xaAirInstArgs(ins);
+    if ((al_equal(al_str(xaAirInstOp(ins)), "call") &&
+      pairp(args) &&
+      al_eq(xaAirVOpTag(head(args)), sym("imm-sym")) &&
+      al_truthy((() => {
+        const cn = al_str(xaAirVOpArg1(head(args)));
+        return (al_bool(candMap.has(cn)) && al_bool((!(al_equal(cn, self)))));
+      })()))) {
+      return true;
+    } else {
+      return xaAirOptHInlineInstsSiteP(insts, al_wrap((i + 1n)), n, candMap, self);
+    }
   }
 }
 

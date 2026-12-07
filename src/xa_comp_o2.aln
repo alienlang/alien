@@ -171,6 +171,8 @@
                      nil
                      (xa-o2-inline-ast-loop rem fname funs nn selfcnt ucnt)))
                   ((xa-o2-inline-banned-head-p hname) nil)
+                  ((and (or (equal hname "let") (equal hname "let*")) (fx>= (xa-o2-inline-shadow-idx (car args) fname 0) 0))
+                   (xa-o2-inline-ast-shadow (equal hname "let*") args rem fname funs nn selfcnt ucnt))
                   ((or (equal hname "let") (equal hname "let*"))
                    (let ((s1 (xa-push-mc-rhss (car args) rem)))
                      (xa-o2-inline-ast-loop (xa-rev-prepend (cdr args) s1) fname funs nn selfcnt ucnt)))
@@ -183,6 +185,26 @@
                   (t
                    (let ((nuc (if (null (xa-sb-get hname funs)) ucnt (+ ucnt 1))))
                      (xa-o2-inline-ast-loop (xa-rev-prepend args rem) fname funs nn selfcnt nuc)))))))))))))
+
+;; Index of the first `let`/`let*` binding of `bnds` from `i` whose variable is `fname`, or -1: a local that lexically
+;; shadows the inlinee's own name, so references to it in its scope are neither self-calls nor self-references.
+(def xa-o2-inline-shadow-idx (bnds fname (i i64))
+  (cond
+    ((not (pairp bnds)) -1)
+    ((and (pairp (car bnds)) (symbolp (xa-mac-bnd-var (car bnds))) (equal (str (xa-mac-bnd-var (car bnds))) fname)) i)
+    (t (xa-o2-inline-shadow-idx (cdr bnds) fname (fx+ i 1)))))
+
+;; xa-o2-inline-ast-loop step for a `let` (`seq` nil) or `let*` binding `fname` at xa-o2-inline-shadow-idx `k`: the
+;; initializers outside the shadow's scope (all of a `let`'s, a `let*`'s up to its shadowing binding) are scanned
+;; against `fname` with the rest of the stack, while the body and the later `let*` initializers are scanned first
+;; with a name no symbol matches, keeping the node, self-call and user-call budgets exact.
+(def xa-o2-inline-ast-shadow (seq args rem fname funs nn selfcnt ucnt)
+  (let* ((bnds (car args))
+         (sp (if seq (xa-take-drop bnds (fx+ (xa-o2-inline-shadow-idx bnds fname 0) 1) nil) (cons bnds nil)))
+         (r (xa-o2-inline-ast-loop (xa-push-mc-rhss (cdr sp) (cdr args)) "" funs nn selfcnt ucnt)))
+    (if (null r)
+      nil
+      (xa-o2-inline-ast-loop (xa-push-mc-rhss (car sp) rem) fname funs (nth 0 r) (nth 1 r) (nth 2 r)))))
 
 ;; Increments a function's external (non-self) call-site count in the `-O2` inline cost table.
 (def xa-o2-cc-inc (nm cnts)

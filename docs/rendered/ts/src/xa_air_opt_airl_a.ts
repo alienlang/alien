@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 149 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 150 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -41,10 +41,6 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
 }
 function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
-}
-function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
-  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
-  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
 function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
   const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
@@ -4022,7 +4018,10 @@ function xaAirOptLSbposInstsUse2P(insts: unknown, i: unknown, n: unknown, v1: un
   }
 }
 
-/** True when any name in `(name ...)` entry list `es` starts with `pfx` or equals `v1` or `v2`. */
+/**
+ * True when any name in `(name ...)` entry list `es` starts with `pfx` or equals `v1` or `v2` (allocation-free prefix
+ * test: this scan runs over every SSA definition once per sandbox-peeling candidate header).
+ */
 // local
 function xaAirOptLSbposEntriesHitP(es: unknown, pfx: unknown, pn: unknown, v1: unknown, v2: unknown): unknown {
   if ((es === null)) {
@@ -4031,7 +4030,7 @@ function xaAirOptLSbposEntriesHitP(es: unknown, pfx: unknown, pn: unknown, v1: u
     const nm = head(head(es));
     if ((al_equal(nm, v1) ||
       al_equal(nm, v2) ||
-      (stringp(nm) && (al_len(nm) >= pn) && al_equal(al_sub(nm, 0n, pn), pfx)))) {
+      (stringp(nm) && (al_len(nm) >= pn) && al_truthy(stringEqAt(nm, 0n, pfx))))) {
       return true;
     } else {
       return xaAirOptLSbposEntriesHitP(tail(es), pfx, pn, v1, v2);
@@ -4315,8 +4314,7 @@ function xaAirOptLSbposTrySplitLoop(rpo: unknown, blocks: unknown, preds: unknow
         (term === null) ||
         (!(al_equal(al_str(xaAirTermOp(term)), "br"))) ||
         blkidx.has(preName) ||
-        blkidx.has(trpName) ||
-        al_truthy(xaAirOptLSbposSsaClashP(blocks, 0n, nb, ppfx, al_len(ppfx), vSb2, vEq2)))) {
+        blkidx.has(trpName))) {
         return xaAirOptLSbposTrySplitLoop(tail(rpo), blocks, preds, inM, outM, blkidx, info, nb);
       } else {
         const i0 = al_vec_ref(insts, 0n);
@@ -4345,7 +4343,8 @@ function xaAirOptLSbposTrySplitLoop(rpo: unknown, blocks: unknown, preds: unknow
           (!(al_truthy(xaAirOptLSbposOpsUse2P(xaAirVOpArg2(btOp), vsb, veq)))) &&
           (!(al_truthy(xaAirOptLSbposOpsUse2P(xaAirVOpArg2(bfOp), vsb, veq)))) &&
           (!(al_truthy(xaAirOptLSbposUsedOtherP(blocks, 0n, nb, b, vsb, veq)))) &&
-          (!(xaAirOptLSbposPredSbMix(ps, b, blocks, outM, blkidx, info, null, null) === null)))) {
+          (!(xaAirOptLSbposPredSbMix(ps, b, blocks, outM, blkidx, info, null, null) === null)) &&
+          (!(al_truthy(xaAirOptLSbposSsaClashP(blocks, 0n, nb, ppfx, al_len(ppfx), vSb2, vEq2)))))) {
           const pp = xaAirOptLSbposMkPreParams(xaAirBlkParams(blk), ppfx, 0n, null, null);
           const pi0 = xaAirMkInst(
             [[vSb2, "i64"]],
@@ -4391,6 +4390,52 @@ function xaAirOptLSbposTrySplitLoop(rpo: unknown, blocks: unknown, preds: unknow
 }
 
 /**
+ * Blocks of `rpo` (in order) passing the cheap tests both sandbox peelings (try-split-loop / -hdr) require: non-entry,
+ * `sb == nil` entry state, >= 2 non-handler preds mixing `sb` states (pred-sb-mix), <= 8 insts ending in `br`. Both
+ * skip every other block, so walking only these finds the same first match without per-block name-clash scans.
+ */
+export function xaAirOptLSbposSplitCands(rpo: unknown, blocks: unknown, preds: unknown, inM: unknown, outM: unknown, blkidx: unknown, info: unknown, acc: unknown): unknown {
+  if ((rpo === null)) {
+    return reverse(acc);
+  } else {
+    const b = head(rpo);
+    const st = (inM.get(b) ?? null);
+    const ps = (preds.get(b) ?? null);
+    const blk = al_vec_ref(blocks, b);
+    const term = xaAirBlkTerm(blk);
+    const ok = (
+      al_bool((!(b === 0n))) &&
+      (
+        al_bool((!(st === null))) &&
+        (
+          al_bool((!(al_truthy(nth(0n, st))))) &&
+          (
+            al_bool((!(al_eq(ps, sym("handler"))))) &&
+            (
+              pairp(ps) &&
+              (
+                pairp(tail(ps)) &&
+                (
+                  al_bool((al_len(xaAirBlkInsts(blk)) <= 8n)) &&
+                  (
+                    al_bool((!(term === null))) &&
+                    (
+                      al_equal(al_str(xaAirTermOp(term)), "br") &&
+                      al_bool((!(xaAirOptLSbposPredSbMix(ps, b, blocks, outM, blkidx, info, null, null) === null)))
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    );
+    return xaAirOptLSbposSplitCands(tail(rpo), blocks, preds, inM, outM, blkidx, info, (al_truthy(ok) ? cons(b, acc) : acc));
+  }
+}
+
+/**
  * Forward dataflow pass folding dominated `sandbox == 2` and `wp > 0` guards to compile-time b1 constants,
  * plus W12C loop-header sandbox pre-check peeling when entry has `sb=nil` and back-edges prove `sb=t`.
  */
@@ -4421,11 +4466,16 @@ export function xaAirOptLSbPosCore(blocks: unknown, blkidx: unknown, rrOpt: unkn
           if ((al_len(blksM) > 0n)) {
             return cons(xaAirOptHMergeBlks(blocks, 0n, nb, blksM, null), true);
           } else {
-            const s1 = xaAirOptLSbposTrySplitLoop(rpo, blocks, preds, inM, outM, blkidx, info, nb);
+            const cands = xaAirOptLSbposSplitCands(rpo, blocks, preds, inM, outM, blkidx, info, null);
+            const s1 = (
+              (cands === null)
+                ? null
+                : xaAirOptLSbposTrySplitLoop(cands, blocks, preds, inM, outM, blkidx, info, nb)
+            );
             const sblks = (
-              (s1 === null)
-                ? xaAirOptLSbposTrySplitHdr(rpo, blocks, preds, inM, outM, blkidx, info, nb)
-                : s1
+              (al_truthy(s1) || (cands === null))
+                ? s1
+                : xaAirOptLSbposTrySplitHdr(cands, blocks, preds, inM, outM, blkidx, info, nb)
             );
             if ((sblks === null)) {
               return cons(blocks, null);

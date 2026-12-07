@@ -248,6 +248,11 @@ Alien-S v2 ──►  AIR-L (portable machine words, explicit traps/safepoints/e
 
 - **Fast `O(AST)` precheck & single-pass pipeline reuse**: validates the un-rewritten module once (preserving exact `-O1 == -O2` soundness), skips redundant post-rewrite capability/type re-checks, and reuses prechecked fixparams/types verbatim when rewriting makes zero changes.
 - **Cached per-function analysis & unified FBIP/BCE passes**: builds `(boxed cset mset)` once per function across precheck, `totaltbl`, `noalloc`, rewriting, FBIP, and BCE; unifies all four FBIP candidate seeders (`cons`, `vec`, `map`, `rev`) behind a single-pass op-mask pre-filter; uses self-excluding monotonic upper-bound pre-filtering in `totaltbl` before least-fixpoint rounds; rewrites functions on 4/8/16 parallel workers; and skips unrelated functions in fixparam, FBIP, and BCE call-site scanners via `O(AST)` symbol mention checks.
+- **No-op fast paths in the AIR passes** (output byte-identical, gated by [`tests/compiler/p12_compile_speed_inliner_test.aln`](../tests/compiler/p12_compile_speed_inliner_test.aln)):
+  - The AIR-H inliner rescreens only the callees a pass rewrote ([`xa-air-opt-h-inline-update-cands`](../src/xa_air_opt_ipa.aln)) and skips callers with no candidate call site.
+  - HOF specialization skips callers that make no closure, and return-value SROA takes its whole-function use count only for a function whose returns can still match.
+  - The loop phases share one CFG, RPO and dominator context while none of them rewrites the function, and sandbox loop peeling only walks loop headers with mixed sandbox states.
+- **Lexically scoped inline screen**: the private-inlinee AST screen ([`xa-o2-inline-ast-loop`](../src/xa_comp_o2.aln)) treats a `let`/`let*` local that shares the inlinee's own name as a shadow, so `(def- ok (x) (let ((ok ...)) ...))` is inlined and dropped like a fresh-named twin, while a true self-reference (an initializer outside the shadow's scope) still blocks it.
 
 | Category | `-O2` Passes & Techniques |
 |---|---|
