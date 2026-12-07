@@ -8,7 +8,7 @@
 ;;; circuit evaluation substitutes 48 bytes. Round keys are precomputed in the same plane layout.
 
 (module exp.crypto_aes_ct
-  (export aes-ct-key-schedule aes-ct-encrypt-block aes-ct-gcm-ctr aes-ct-sub-word
+  (export aes-ct-key-schedule aes-ct-encrypt-block aes-ct-gcm-ctr aes-ct-ctr32le aes-ct-sub-word
           aes128-ct-block aes256-ct-block aes128-ct-hp-mask)
 
   ;; ==========================================================================
@@ -315,6 +315,31 @@
       (error "crypto_aes_ct: aes-ct-gcm-ctr requires an expanded key, a 12-byte nonce and a valid range")
       (gcm-ctr-loop ks (bytes-u32-at nonce 0) (bytes-u32-at nonce 4) (bytes-u32-at nonce 8) data off end ctr
         (strbuf-new (fx- end off)))))
+
+  ;; Append the three RFC 8452 counter blocks ctr, ctr+1, ctr+2 (word 0 a wrapping little-endian 32-bit counter,
+  ;; words 1..3 fixed) encrypted and XORed with data[off..off+48).
+  (def- le-push3 ((buf !strbuf) (data str) (off i64) (ks i64-vec) (w1 i64) (w2 i64) (w3 i64) (ctr i64)) -> !strbuf
+    (push-blocks3 buf data off ks ctr w1 w2 w3 (fxand (fx+ ctr 1) 4294967295) w1 w2 w3
+      (fxand (fx+ ctr 2) 4294967295) w1 w2 w3))
+
+  ;; Little-endian counter loop: three blocks per circuit evaluation, then one partial batch from a zero source.
+  (def- ctr32le-loop ((ks i64-vec) (w1 i64) (w2 i64) (w3 i64) (data str) (off i64) (end i64) (ctr i64)
+                      (buf !strbuf)) -> str
+    (let ((rem (fx- end off)))
+      (cond
+        ((fx<= rem 0) (strbuf-to-str buf))
+        ((fx>= rem 48)
+         (let (((buf !strbuf) (le-push3 buf data off ks w1 w2 w3 ctr)))
+           (ctr32le-loop ks w1 w2 w3 data (fx+ off 48) end (fxand (fx+ ctr 3) 4294967295) buf)))
+        (t (tail-xor buf data off end (strbuf-to-str (le-push3 (strbuf-new 48) (zeros48) 0 ks w1 w2 w3 ctr)) 0)))))
+
+  ;; RFC 8452 AES-GCM-SIV CTR: XOR data with E(K, blk), E(K, blk + 1), ... where only the first four bytes of the
+  ;; 16-byte initial block blk increment, as a little-endian 32-bit counter wrapping mod 2^32. Errors on bad shapes.
+  (def aes-ct-ctr32le ((ks i64-vec) (blk str) (data str)) -> str
+    (if (or (not (ks-ok ks)) (not (fx= (len blk) 16)))
+      (error "crypto_aes_ct: aes-ct-ctr32le requires an expanded key and a 16-byte counter block")
+      (ctr32le-loop ks (bytes-u32-at blk 4) (bytes-u32-at blk 8) (bytes-u32-at blk 12) data 0 (len data)
+        (bytes-u32-at blk 0) (strbuf-new (len data)))))
 
   ;; One-shot AES-128 encryption of a 16-byte block under a 16-byte key.
   (def aes128-ct-block ((key str) (block str)) -> str
