@@ -1,6 +1,8 @@
 #ifndef ALIEN_ML_RT_CUDA_GRAPH_H
 #define ALIEN_ML_RT_CUDA_GRAPH_H
 
+#include "rt_dist_graph.h"
+
 #include "rt_common.h"
 
 /* Unified CUDA Graph lifecycle: combines monotonic non-reusable graph IDs and
@@ -323,6 +325,7 @@ static bool rt_cgraph_discard(RtState *st, int gid) {
             return false;
         }
     }
+    rt_dist_graph_release(st, gid);
     rt_cgraph_release_pinned_pool(st, gid);
     free(cg->owned);
     cg->owned = NULL;
@@ -330,6 +333,7 @@ static bool rt_cgraph_discard(RtState *st, int gid) {
     cg->cap_owned = 0;
     cg->id = 0;
     cg->failed_capture = false;
+    cg->engine_owned = false;
     cg->in_use = false;
     rt_cublaslt_reap_retired(st); /* rt_cublaslt.h: buffers of freed streams wait for the last graph. */
     return true;
@@ -351,30 +355,42 @@ static bool rt_cgraph_abort_capture(RtState *st) {
     if (er != CUDA_SUCCESS && er != RT_CUDA_ERROR_STREAM_CAPTURE_INVALIDATED) {
         st->poisoned = true;
     }
+    rt_dist_graph_note_abort(gid);
     (void)rt_cgraph_discard(st, gid);
     rt_cgraph_drain_deferred_frees(st, 0);
     return true;
 }
 
-static bool rt_cgraph_begin(RtState *st, char *errcode, char *errbuf, size_t errsz) {
+static bool rt_cgraph_begin_decl(RtState *st, int pg_id, char *errcode, char *errbuf, size_t errsz) {
+    if (pg_id >= 0 && !rt_dist_graph_decl_ok(pg_id, errcode, errbuf, errsz)) {
+        rt_dist_graph_note_decl_fail();
+        return false;
+    }
     if (!rt_cgraph_supported(st)) {
+        if (pg_id >= 0) rt_dist_graph_note_begin_fail(pg_id);
         return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "CUDA Graphs require CUDA Driver API support");
     }
     if (st->poisoned || st->cu.is_capturing) {
+        if (pg_id >= 0) rt_dist_graph_note_begin_fail(pg_id);
         return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CUDA Graph capture unavailable in this state");
     }
     int slot = 1;
     while (slot < RT_MAX_CGRAPHS && st->cgraphs[slot].in_use) ++slot;
     int serial = st->cu.cgraph_serial;
     if (slot == RT_MAX_CGRAPHS || serial > (INT_MAX - slot) / RT_MAX_CGRAPHS) {
+        if (pg_id >= 0) rt_dist_graph_note_begin_fail(pg_id);
         return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_OOM", "CUDA Graph table or id space exhausted");
     }
     if (!rt_streams_drain_all(st, false)) {
+        if (pg_id >= 0) rt_dist_graph_note_begin_fail(pg_id);
         return rt_cgraph_fail(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_TIMEOUT",
                               "CUDA sync before graph capture failed");
     }
+    rt_dist_graph_release(st, slot);
+    rt_dist_graph_clear_pending();
     CUresult r = st->cu.cuStreamBeginCapture_v2(st->cu.stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
     if (r != CUDA_SUCCESS) {
+        if (pg_id >= 0) rt_dist_graph_note_begin_fail(pg_id);
         if (errcode) strcpy(errcode, "ERR_CUDA");
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuStreamBeginCapture_v2 failed: %d", r);
         return false;
@@ -386,11 +402,17 @@ static bool rt_cgraph_begin(RtState *st, char *errcode, char *errbuf, size_t err
     st->cu.cgraph_serial = serial + 1;
     st->cu.is_capturing = true;
     st->cu.capturing_gid = slot;
+    if (pg_id >= 0) rt_dist_graph_declare(slot, pg_id);
     return true;
+}
+
+static inline bool rt_cgraph_begin(RtState *st, char *errcode, char *errbuf, size_t errsz) {
+    return rt_cgraph_begin_decl(st, -1, errcode, errbuf, errsz);
 }
 
 static int rt_cgraph_end(RtState *st, char *errcode, char *errbuf, size_t errsz) {
     if (!rt_cgraph_supported(st) || !st->cu.is_capturing) {
+        if (st && st->is_cuda && !st->cu.is_capturing) rt_dist_graph_join_pending(st, errbuf, errsz);
         rt_cgraph_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "no active CUDA Graph capture");
         return -1;
     }
@@ -398,12 +420,15 @@ static int rt_cgraph_end(RtState *st, char *errcode, char *errbuf, size_t errsz)
     RtCudaGraph *cg = &st->cgraphs[slot];
     int id = cg->id;
     bool failed = cg->failed_capture;
+    char pre_c[64] = {0}, pre_b[256] = {0};
+    const bool pre_ok = rt_dist_graph_pre_end(st, slot, pre_c, pre_b, sizeof(pre_b));
     CUgraph graph = NULL;
     CUresult r = st->cu.cuStreamEndCapture(st->cu.stream, &graph);
     st->cu.is_capturing = false;
     st->cu.capturing_gid = 0;
     if (r != CUDA_SUCCESS || !graph) {
         if (graph) (void)st->cu.cuGraphDestroy(graph);
+        (void)rt_dist_graph_end_verify(st, slot, false, errcode, errbuf, errsz);
         (void)rt_cgraph_discard(st, slot);
         rt_cgraph_drain_deferred_frees(st, 0);
         if (r != RT_CUDA_ERROR_STREAM_CAPTURE_INVALIDATED) st->poisoned = true;
@@ -413,6 +438,7 @@ static int rt_cgraph_end(RtState *st, char *errcode, char *errbuf, size_t errsz)
     }
     if (failed) {
         (void)st->cu.cuGraphDestroy(graph);
+        (void)rt_dist_graph_end_verify(st, slot, false, errcode, errbuf, errsz);
         (void)rt_cgraph_discard(st, slot);
         rt_cgraph_drain_deferred_frees(st, 0);
         rt_cgraph_fail(errcode, errbuf, errsz, "ERR_CUDA", "discarded incomplete CUDA Graph capture");
@@ -470,6 +496,12 @@ static int rt_cgraph_end(RtState *st, char *errcode, char *errbuf, size_t errsz)
     }
     st->cu_pool_len = 0;
     st->cu_pool_bytes = 0;
+    if (!rt_dist_graph_end_verify(st, slot, pre_ok, errcode, errbuf, errsz)) {
+        (void)rt_cgraph_discard(st, slot);
+        rt_cgraph_drain_deferred_frees(st, 0);
+        if (!errcode[0] && pre_c[0]) { strcpy(errcode, pre_c); snprintf(errbuf, errsz, "%s", pre_b); }
+        return -1;
+    }
     rt_cgraph_drain_deferred_frees(st, slot);
     return id;
 }
@@ -480,6 +512,10 @@ static int rt_cgraph_lookup_slot(RtState *st, int id) {
     if (slot <= 0 || slot >= RT_MAX_CGRAPHS) return 0;
     RtCudaGraph *cg = &st->cgraphs[slot];
     return (cg->in_use && cg->id == id) ? slot : 0;
+}
+
+static int rt_cgraph_lookup(RtState *st, int id) {
+    return rt_cgraph_lookup_slot(st, id);
 }
 
 static bool rt_cgraph_handles_live(RtState *st, RtCudaGraph *cg) {
@@ -501,9 +537,16 @@ static bool rt_cgraph_run(RtState *st, int id, bool do_sync, int repeat, bool pr
         return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid CUDA Graph id, repeat, or capture state");
     }
     RtCudaGraph *cg = &st->cgraphs[slot];
+    if (rt_dist_graph_run_refused(slot, errcode, errbuf, errsz)) return false;
     if (!rt_cuda_flash_validate_graph_slots(st, cg, errcode, errbuf, errsz)) return false;
     if (!rt_cgraph_handles_live(st, cg)) {
         return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "CUDA Graph capture handles must remain live");
+    }
+    if (rt_dist_graph_has(slot)) {
+        if (!do_sync) {
+            return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "distributed CUDA Graph replay requires sync=1");
+        }
+        return rt_dist_graph_run(st, slot, repeat, profile, NULL, NULL, errcode, errbuf, errsz);
     }
 
     if (do_sync) st->last_batch_ms = 0.0;
@@ -604,6 +647,7 @@ static void rt_cgraph_shutdown_all(RtState *st) {
     for (int g = 1; g < RT_MAX_CGRAPHS; ++g) {
         RtCudaGraph *cg = &st->cgraphs[g];
         if (!cg->in_use) continue;
+        rt_dist_graph_release(st, g);
         if (cg->exec && st->cu.cuGraphExecDestroy) (void)st->cu.cuGraphExecDestroy(cg->exec);
         for (int p = 0; p < cg->n_pinned_pool; ++p) {
             if (cg->pinned_pool[p].dev_ptr && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(cg->pinned_pool[p].dev_ptr);

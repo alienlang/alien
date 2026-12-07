@@ -1994,6 +1994,78 @@
       (run-marker-check repo-dir "m11 Pure-Alien OpenAI HTTP/SSE continuous-batching server (--acr, --require-gpu)"
         (list bin-path "--call" "main" "--" "--require-gpu") env "M11_OPENAI_SERVER_PASSED" tally))))
 
+;; Builds and runs a multi-GPU Wave 5+6 m11 ELF suite (SKIP if skip-marker appears on smaller hosts).
+(def- run-m11-elf-mgpu (repo-dir alien tmp-dir bin-name src label marker skip-marker env tally) (!io !fs !exec !try)
+  (let* ((bin-path (sh/path-join tmp-dir bin-name))
+         (comp (sh/exec-in-dir repo-dir nil (list alien "-O1" "--lib-dir" "lib" "--file" src "--out-elf" bin-path) "")))
+    (if (not (fx= (at comp 0) 0))
+      (progn (print (cat "[FAIL] " bin-name " build: exited non-zero (" (str (at comp 0)) ")"))
+             (let ((cout (cat (at comp 1) (at comp 2))))
+               (if (fx> (len cout) 0) (print (s/rstrip-nl cout)) nil))
+             (tally-fail tally))
+      (let* ((res (sh/exec-in-dir repo-dir env (list bin-path "--call" "main") ""))
+             (out (cat (at res 1) "\n" (at res 2))))
+        (cond
+          ((and (fx= (at res 0) 0) (s/contains out marker))
+           (print (cat "[PASS] " label))
+           (tally-pass tally))
+          ((and (fx> (len skip-marker) 0) (s/contains out skip-marker))
+           (print (cat "[SKIP] " label ": " skip-marker))
+           (tally-skip tally))
+          (t
+           (print (cat "[FAIL] " label ": exited " (str (at res 0)) " without " marker))
+           (print (s/rstrip-nl out))
+           (tally-fail tally)))))))
+
+;; Runs Wave 5+6 Slice 3 frontier LLM, MoE, & SSM serving suites (1-GPU -> 8-GPU).
+(def- run-w56-slice3-suites (repo-dir alien tmp-dir env tally) (!io !fs !fs-ro !exec !try)
+  (->> tally
+    (run-m11-elf-gpu repo-dir alien tmp-dir "m11_qwen3_moe_bin" "tests/ml/m11_qwen3_moe_serve_test.aln"
+      "m11 Qwen3 Dense (QK-Norm) + 128-Expert MoE W4A16 serving (--require-gpu)"
+      "M11_QWEN3_MOE_SERVE_PASSED" env)
+    (run-m11-elf-gpu repo-dir alien tmp-dir "m11_awq_gptq_bin" "tests/ml/m11_awq_gptq_test.aln"
+      "m11 AWQ & GPTQ W4A16 native serving kernels & engine (--require-gpu)"
+      "M11_AWQ_GPTQ_PASSED" env)
+    (run-m11-elf-gpu repo-dir alien tmp-dir "m11_qwen3_next_bin" "tests/ml/m11_qwen3_next_test.aln"
+      "m11 Qwen3-Next Hybrid Gated DeltaNet + Full Gated Attn + 512E MoE (--require-gpu)"
+      "M11_QWEN3_NEXT_PASSED" env)
+    (run-marker-check repo-dir "cuda native MXFP4 GptOss-120B kernels & engine (m11)"
+      (list alien "-O1" "--lib-dir" "lib" "--file" "tests/ml/m11_gpt_oss_120b_test.aln" "--run" "main")
+      env "M11_GPT_OSS_120B_TESTS_PASSED")
+    (run-marker-check repo-dir "cuda Mamba-2 SSD kernels & Nemotron-H serving (m11)"
+      (list alien "-O1" "--lib-dir" "lib" "--file" "tests/ml/m11_mamba2_test.aln" "--run" "main")
+      env "M11_MAMBA2_TESTS_PASSED")
+    (run-marker-check repo-dir "cuda native NVFP4 & Gemma-4 hybrid attention (m11)"
+      (list alien "-O2" "--lib-dir" "lib" "--file" "tests/ml/m11_gemma4_nvfp4_test.aln" "--run" "main")
+      env "M11_GEMMA4_NVFP4_TEST_PASS")
+    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_70b_turbo_bin" "tests/ml/m11_llama3_70b_turbo_test.aln"
+      "cuda Llama-3 70B TP=4 turbo: two-shot all-reduce, int8/fp8 KV, speculative verify (m11)"
+      "M11_LLAMA3_70B_TURBO_PASS" "4 CUDA GPUs required" env)
+    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_8gpu_mega_bin" "tests/ml/m11_8gpu_mega_serve_test.aln"
+      "cuda 8-GPU serving: 8-rank one/two-shot SHM all-reduce, TP=8 Llama-3 & Qwen3-MoE (m11)"
+      "M11_8GPU_MEGA_SERVE_PASSED" "8 CUDA GPUs required" env)
+    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_pd_disagg_bin" "tests/ml/m11_pd_disagg_70b_test.aln"
+      "cuda 8-GPU 4P+4D Prefill/Decode disaggregated Llama-3 70B serving (m11)"
+      "M11_PD_DISAGG_70B_PASS" "8 CUDA GPUs required" env)
+    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_cluster_migrate_bin" "tests/ml/m11_cluster_migrate_70b_test.aln"
+      "cuda 8-GPU live zero-downtime KV migration + 2x TP=4 speculative 70B cluster (m11)"
+      "M11_CLUSTER_MIGRATE_70B_PASS" "needs 8 GPUs" env)
+    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_deepseek_r1_bin" "tests/ml/m11_deepseek_r1_671b_test.aln"
+      "cuda DeepSeek-V3/R1 671B serving: MLA + sigmoid-grouped MoE, TP=8 / EP2xTP4 (m11)"
+      "M11_DEEPSEEK_R1_671B_PASSED" "M11_DEEPSEEK_R1_671B_SKIPPED" env)
+    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_llama4_mav_bin" "tests/ml/m11_llama4_maverick_test.aln"
+      "cuda Llama-4-Maverick 400B serving: iRoPE + sigmoid top-1 MoE, TP=8 / EP2xTP4 (m11)"
+      "M11_LLAMA4_MAVERICK_PASSED" "M11_LLAMA4_MAVERICK_SKIPPED" env)
+    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_kimi_k2_bin" "tests/ml/m11_kimi_k2_1t_test.aln"
+      "cuda Kimi-K2 1T serving: FP8->BF16/W4T on GPU, 384E MoE, TP=8 / EP2xTP4 (m11)"
+      "M11_KIMI_K2_1T_PASSED" "M11_KIMI_K2_1T_SKIPPED" env)
+    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_frontier_turbo_bin" "tests/ml/m11_frontier_2t_turbo_test.aln"
+      "cuda frontier turbo: FP8 latent MLA KV, MLA prefill, tensor-core W4 MoE (m11)"
+      "M11_FRONTIER_2T_TURBO_PASSED" "M11_FRONTIER_2T_TURBO_SKIPPED" env)
+    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_moe_w4_tc_bin" "tests/ml/m11_moe_w4_tc_test.aln"
+      "cuda tensor-core W4 MoE: zero-repack mma.sync grouped experts, tcmoe engines (m11)"
+      "M11_MOE_W4_TC_PASSED" "M11_MOE_W4_TC_SKIPPED" env)))
+
 ;; Runs Wave 5+6 physical GPU suites stacked over core ML & RecSys CUDA gates.
 (def- run-w56-gpu-suites (repo-dir alien tmp-dir tally) (!io !fs !fs-ro !exec !try)
   (let ((_tmp tmp-dir)
@@ -2020,7 +2092,8 @@
       (run-m11-elf-gpu repo-dir alien tmp-dir "m11_vision_foundation_bin" "tests/ml/m11_vision_foundation_test.aln"
         "m11 Pure-Alien Vision Foundation (CLIP-ViT-H-14 & DINOv2-reg4 + 1M-ANN)"
         "M11_VISION_FOUNDATION_PASSED" env)
-      (run-m11-openai-server repo-dir alien tmp-dir env))))
+      (run-m11-openai-server repo-dir alien tmp-dir env)
+      (run-w56-slice3-suites repo-dir alien tmp-dir env))))
 
 ;; Run the requested ML test section, returning the (pass fail skip) tally triple.
 (def run-section (repo-dir alien tmp-dir section) (!io !fs !fs-ro !exec !try)

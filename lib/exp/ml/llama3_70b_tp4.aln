@@ -1,14 +1,14 @@
-;;; Client for one rank of the Alien-ML Llama-3 W4A16 TP=4 decode engine.
+;;; Client for one rank of the Alien-ML Llama-3 W4A16 tensor-parallel decode engine (TP = 2, 4 or 8).
 ;;; Each rank needs its own CUDA session and membership in the same real NCCL group.
-;;; Call open, reset, run, and close on every rank. Attach the POSIX SHM ring with
-;;; rt-enable-fast-ipc! after starting the session to put decode commands on the shared ring.
-;;; Whole-step distributed graph capture is unavailable on this runtime; mode 1 falls back
-;;; to per-layer CUDA compute graphs with checked eager NCCL (mode_reason=distributed_graph_unavailable).
+;;; Call open, reset, run, and close on every rank. Attach S1 with rt-enable-fast-ipc!
+;;; after starting the session to put the short decode commands on the shared ring.
+;;; Attach and submit from the native main thread outside xa-try to use the S1 ring.
 
 (module exp.ml.llama3_70b_tp4
   (import exp.str :as s)
   (import exp.ml.runtime :as rt)
-  (export l3-open! l3-open-mode! l3-reset! l3-input! l3-run! l3-prefill-tokens! l3-logits! l3-info! l3-profile! l3-close!)
+  (export l3-open! l3-open-mode! l3-open-opts! l3-reset! l3-input! l3-run! l3-spec! l3-prefill-tokens! l3-logits! l3-info!
+          l3-profile! l3-close!)
 
   ;; Checks the V1 acknowledgement and preserves daemon or transport errors.
   (def- l3-request! ((sess rt/RtSession) (parts (list str))) -> (pair sym any) (!io !net !try)
@@ -36,22 +36,21 @@
           (cons 'err (cat "Llama-3 returned an invalid integer: " (car fields)))
           (l3-parse (cdr fields) (cons n acc))))))
 
-  ;; Enforces fixed record lengths and checks for a run header plus 1 to 16 tokens.
+  ;; Enforces fixed record lengths and checks for a run header plus 1 to 64 tokens (Wave 6 batch limit).
   (def- l3-result ((reply (pair sym any)) (fields i64)) -> (pair sym any)
     (if (eq (car reply) 'err)
       reply
       (let* ((parts (s/split-ws (cdr reply)))
              (n (length parts)))
-        (if (if (fx= fields 0) (and (fx>= n 5) (fx<= n 20)) (fx= n fields))
+        (if (if (fx= fields 0) (and (fx>= n 5) (fx<= n 68)) (fx= n fields))
           (l3-parse parts nil)
           (cons 'err "Llama-3 returned an unexpected result length")))))
 
-  ;; Materializes one rank's weights, paged KV, and CUDA compute graphs for graph mode `mode`:
-  ;; 0 eager, 1 automatic graph mode (falls back to per-layer compute graphs with checked eager NCCL
-  ;; because distributed whole-step graph replay is unavailable, surfaced via INFO llama3_mode_reason),
-  ;; 2 explicit per-layer compute graphs with checked eager NCCL. Collective: call on every rank.
-  ;; Use "fixture", an absolute HuggingFace checkpoint directory (config.json + model.safetensors[.index.json]),
-  ;; or the absolute shared prefix of packed shards.
+  ;; Materializes one rank's weights, paged KV, and the CUDA graphs of graph mode `mode`:
+  ;; 0 eager, 1 one whole-step graph with captured collectives when the group can capture them (per-layer
+  ;; graphs otherwise; agreed by every rank), 2 per-layer compute graphs with eager NCCL. Mode 1 and the
+  ;; step capture are collective: call it on every rank. Use "fixture", an absolute HuggingFace checkpoint
+  ;; directory (config.json + model.safetensors[.index.json]), or the absolute shared prefix of packed shards.
   (def l3-open-mode! ((sess rt/RtSession) (pg i64) (shape str) (batch i64) (capacity i64)
                       (mode i64) (weights str)) -> (pair sym any) (!io !net !try)
     (cond
@@ -60,7 +59,25 @@
       ((or (fx< mode 0) (fx> mode 2)) (cons 'err "Llama-3 graph mode must be 0, 1 or 2"))
       (t (l3-request! sess (list "LLAMA3_INIT" shape (str pg) (str batch) (str capacity) (str mode) weights)))))
 
-  ;; Opens with graphs (mode 1: falls back to per-layer compute graphs with checked NCCL) or eagerly (mode 0).
+  ;; Opens like l3-open-mode! with INIT options, a comma list of kv=bf16|int8|fp8 (paged KV dtype) and spec=R (speculative
+  ;; verify engine of width R = batch: rows are R consecutive positions of one sequence); "" keeps the defaults.
+  (def l3-open-opts! ((sess rt/RtSession) (pg i64) (shape str) (batch i64) (capacity i64)
+                      (mode i64) (weights str) (opts str)) -> (pair sym any) (!io !net !try)
+    (cond
+      ((equal opts "") (l3-open-mode! sess pg shape batch capacity mode weights))
+      ((not (equal (s/split-ws opts) (list opts))) (cons 'err "Llama-3 options must be one field"))
+      ((not (equal (s/split-ws weights) (list weights)))
+       (cons 'err "Llama-3 checkpoint prefix must be one nonempty field"))
+      ((or (fx< mode 0) (fx> mode 2)) (cons 'err "Llama-3 graph mode must be 0, 1 or 2"))
+      (t (l3-request! sess (list "LLAMA3_INIT" shape (str pg) (str batch) (str capacity) (str mode) weights opts)))))
+
+  ;; One speculative verify on a spec=R engine: rank 0 passes position p and R tokens (the last accepted token, then the
+  ;; R - 1 drafts); the other ranks pass placeholders. Returns (wall-us p t_0 .. t_{R-1} g_0 .. g_{R-1}) on every rank,
+  ;; where g_j is the target's greedy token after position p + j.
+  (def l3-spec! ((sess rt/RtSession) (p i64) (toks (list i64))) -> (pair sym any) (!io !net !try)
+    (l3-result (l3-request! sess (cons "LLAMA3_SPEC" (cons (str p) (l3-fields toks)))) (fx+ 2 (fx* 2 (length toks)))))
+
+  ;; Opens with graphs (mode 1: whole-step graph when possible) or eagerly (mode 0).
   (def l3-open! ((sess rt/RtSession) (pg i64) (shape str) (batch i64) (capacity i64)
                  (graphs bool) (weights str)) -> (pair sym any) (!io !net !try)
     (l3-open-mode! sess pg shape batch capacity (if graphs 1 0) weights))
@@ -73,9 +90,10 @@
   (def l3-input! ((sess rt/RtSession) (tokens (list i64))) -> (pair sym any) (!io !net !try)
     (l3-request! sess (cons "LLAMA3_INPUT" (l3-fields tokens))))
 
-  ;; Decodes on GPU and returns total wall us, layer-reduction us, peak device bytes, graph count
-  ;; (2 x layers per-layer compute graphs in modes 1/2, 0 eager), and the final sampled IDs. Each sampled
-  ;; ID feeds the next autoregressive iteration.
+  ;; Decodes on GPU and returns total wall µs, layer-reduction µs, peak device bytes, graph count
+  ;; (1 whole-step graph, 2 x layers per-layer graphs, 0 eager), and the final sampled IDs. Each sampled
+  ;; ID feeds the next autoregressive iteration. On the whole-step graph the reduction µs is the step GPU
+  ;; span minus the compute-only control (all communication).
   (def l3-run! ((sess rt/RtSession) (steps i64)) -> (pair sym any) (!io !net !try)
     (l3-result (l3-request! sess (list "LLAMA3_RUN" (str steps))) 0))
 
@@ -113,7 +131,8 @@
   (def l3-info! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
     (l3-result (l3-request! sess (list "LLAMA3_INFO")) 3))
 
-  ;; Returns GPU-span, layer-reduction, other NCCL, and noncollective us for the last run.
+  ;; Returns GPU-span, layer-reduction, other NCCL, and noncollective µs for the last run. On the
+  ;; whole-step graph: graph span, span minus the compute-only control (every collective), 0, and the control.
   (def l3-profile! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
     (l3-result (l3-request! sess (list "LLAMA3_PROFILE")) 4))
 

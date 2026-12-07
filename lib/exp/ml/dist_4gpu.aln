@@ -21,6 +21,8 @@
   (import exp.ml.exec_rt :as ex)
   (import exp.ml.dist :as dist)
   (export rt-dist-send rt-dist-recv rt-dist-sendrecv rt-dist-alltoall rt-dist-alltoall-into! rt-dist-split rt-dist-pg-info
+          rt-dist-fault! rt-dist-graph-enable! rt-dist-oneshot! rt-dist-twoshot! rt-dist-reducescatter-into
+          rt-cgraph-begin-group! rt-dist-graph-drain!
           p2p-send! p2p-recv! p2p-sendrecv! all-to-all!
           Mesh2D make-mesh2d mesh2d-p mesh2d-world mesh2d-tp mesh2d-dp
           mesh2d-tp-size mesh2d-dp-size mesh2d-tp-rank mesh2d-dp-rank
@@ -136,6 +138,37 @@
     -> (pair sym any) (!io !net !try)
     (d4-rpc-i64 sess (cat "DIST_ALLTOALL " (str pg-id) " " (str seq) " " (str in-h) " " (str dst-h))
                 "rt-dist-alltoall-into!"))
+
+  ;; Arms or clears a test-only communicator-init fault hook.
+  (def rt-dist-fault! ((sess rt/RtSession) (spec str)) -> (pair sym any) (!io !net !try)
+    (d4-rpc sess (cat "DIST_FAULT " spec)))
+
+  ;; Waits up to wait-ms for background drain of an aborted distributed CUDA Graph replay.
+  (def rt-dist-graph-drain! ((sess rt/RtSession) (wait-ms i64)) -> (pair sym any) (!io !net !try)
+    (let ((r (d4-rpc sess (cat "DIST_GRAPH_DRAIN " (str wait-ms)))))
+      (if (eq (car r) 'err) r (cons 'ok (equal (cdr r) "draining=0")))))
+
+  ;; Enables or disables verified collective capture inside CUDA Graphs on pg-id.
+  (def rt-dist-graph-enable! ((sess rt/RtSession) (pg-id i64) (on bool)) -> (pair sym any) (!io !net !try)
+    (d4-rpc sess (cat "DIST_GRAPH_ENABLE " (str pg-id) (if on " 1" " 0"))))
+
+  ;; Sets this rank's one-shot graph all-reduce byte threshold and transport on pg-id.
+  (def rt-dist-oneshot! ((sess rt/RtSession) (pg-id i64) (bytes i64) (transport str)) -> (pair sym any) (!io !net !try)
+    (d4-rpc sess (cat "DIST_ONESHOT " (str pg-id) " " (str bytes) (if (equal transport "") "" (cat " " transport)))))
+
+  ;; Sets this rank's two-shot graph all-reduce minimum bytes on pg-id.
+  (def rt-dist-twoshot! ((sess rt/RtSession) (pg-id i64) (bytes i64)) -> (pair sym any) (!io !net !try)
+    (d4-rpc sess (cat "DIST_TWOSHOT " (str pg-id) " " (str bytes))))
+
+  ;; Reduce-scatters in-h into pre-allocated out-h (capturable into a CUDA Graph).
+  (def rt-dist-reducescatter-into ((sess rt/RtSession) (pg-id i64) (seq i64) (op str) (in-h i64) (out-h i64))
+    -> (pair sym any) (!io !net !try)
+    (d4-rpc-i64 sess (cat "DIST_REDUCESCATTER " (str pg-id) " " (str seq) " " op " " (str in-h) " " (str out-h))
+                "rt-dist-reducescatter-into"))
+
+  ;; Starts a CUDA Graph capture declaring pg-id as its verification process group.
+  (def rt-cgraph-begin-group! ((sess rt/RtSession) (pg-id i64)) -> (pair sym any) (!io !net !try)
+    (d4-rpc sess (cat "CGRAPH_BEGIN " (str pg-id))))
 
   ;; Collective split of parent-pg into new-pg by color/key; returns (ok . (new-pg sub-rank sub-world)).
   (def rt-dist-split ((sess rt/RtSession) (parent-pg i64) (new-pg i64) (color i64) (key i64)) -> (pair sym any) (!io !net !try)
