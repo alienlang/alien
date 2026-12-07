@@ -537,6 +537,145 @@ theorem alienpic_ime_offered_height_monotone
   simp only [offeredHeight, Int.max_def]
   split <;> (try split) <;> (try split) <;> (try split) <;> (try split) <;> omega
 
+-- =============================================================================
+-- Wave 6 Theorems: ARM64 M4 Leaf Depth Elision, Zero-Slot Frames, Pow2 Mul/Mod,
+-- Branchless Clamp, iOS Bulk-Update Animation Guard & Multi-Device Convergence
+-- =============================================================================
+
+/-- Theorem 15 (ARM64 M4 Leaf Zero-Write Depth Elision Exactness):
+    For any leaf function (no non-self-tail MIR call), checking entry depth <= 255
+    admits the exact same states as (++depth <= 256) and preserves ctx->depth
+    identically upon return without touching memory. -/
+theorem arm64_m4_leaf_depth_elision_exact (d : Nat) :
+    (d ≤ 255 ↔ d + 1 ≤ 256) ∧
+    (d + 1 - 1 = d) := by
+  omega
+
+/-- ARM64 M4 zero-slot save area: 32B (FP/LR + x19/x20) when slots=0, 48B (+ x21/x22) when slots>0. -/
+def arm64M4SaveArea (slotsBytes regLocals : Nat) : Nat :=
+  (if slotsBytes == 0 then 32 else 48) + arm64RegSavePairs regLocals * 16
+
+def arm64M4FrameBytes (spillSlots regLocals : Nat) : Nat :=
+  let sb := arm64Align16 (spillSlots * 8)
+  sb + arm64M4SaveArea sb regLocals
+
+/-- Theorem 16 (ARM64 M4 Zero-Slot Frame Alignment & Coverage):
+    For any spillSlots and k <= 6 callee-saved locals, arm64M4FrameBytes is
+    always 16-byte SP-aligned, saves 16 bytes when spillSlots = 0, and covers
+    both the spill area and all required saved register pairs. -/
+theorem arm64_m4_zero_slot_frame_align16 (s k : Nat) (_hk : k ≤ 6) :
+    arm64M4FrameBytes s k % 16 = 0 ∧
+    arm64M4FrameBytes 0 k = 32 + arm64RegSavePairs k * 16 ∧
+    s * 8 + (if s == 0 then 32 else 48) + k * 8 ≤ arm64M4FrameBytes s k := by
+  simp only [arm64M4FrameBytes, arm64M4SaveArea, arm64RegSavePairs, arm64Align16]
+  by_cases hs : s = 0
+  · subst hs; simp; omega
+  · by_cases hm : (s * 8) % 16 = 0
+    · have hne : s * 8 ≠ 0 := by omega
+      have hbeq : (s * 8 == 0) = false := beq_false_of_ne hne
+      have hs0 : (s == 0) = false := beq_false_of_ne hs
+      simp [hm, hbeq, hs0]; omega
+    · have hmb : ((s * 8) % 16 == 0) = false := beq_false_of_ne hm
+      have hne : s * 8 + (16 - s * 8 % 16) ≠ 0 := by omega
+      have hbeq : (s * 8 + (16 - s * 8 % 16) == 0) = false := beq_false_of_ne hne
+      have hs0 : (s == 0) = false := beq_false_of_ne hs
+      simp [hmb, hbeq, hs0]; omega
+
+/-- Theorem 17 (ARM64 M4 Power-of-2 Multiply Zero 64-Bit Overflow):
+    For any valid 59-bit I_MOB integer v in [-2^58, 2^58 - 1] and shift k in [1, 4]
+    (factor 2, 4, 8, or 16), the intermediate product v * 2^k never overflows signed
+    64-bit arithmetic [-2^63, 2^63 - 1], so the 59-bit range check alone is exact. -/
+theorem arm64_m4_i59_pow2_mul_no_i64_ovf (v : Int) (k : Nat)
+    (hvLo : -(2 ^ 58 : Int) ≤ v) (hvHi : v ≤ (2 ^ 58 : Int) - 1)
+    (hkLo : 1 ≤ k) (hkHi : k ≤ 4) :
+    -(2 ^ 63 : Int) ≤ v * (2 ^ k : Int) ∧ v * (2 ^ k : Int) ≤ (2 ^ 63 : Int) - 1 := by
+  have hk_cases : k = 1 ∨ k = 2 ∨ k = 3 ∨ k = 4 := by omega
+  rcases hk_cases with rfl | rfl | rfl | rfl <;> omega
+
+/-- Branchless CNEG + AND(2^k - 1) + CNEG truncating remainder model. -/
+def arm64Pow2TruncMod (x : Int) (m : Nat) : Int :=
+  if x < 0 then -((Int.natAbs x % m : Nat) : Int)
+  else ((Int.natAbs x % m : Nat) : Int)
+
+/-- Theorem 18 (ARM64 M4 Branchless Power-of-2 Truncating Remainder Exactness):
+    For any integer x and positive modulus m = 2^k (m > 0), arm64Pow2TruncMod x m
+    equals exact Int.tmod x m and is strictly bounded in [-(m-1), m-1]. -/
+theorem arm64_m4_pow2_trunc_mod_exact (x : Int) (m : Nat) (hm : 0 < m) :
+    arm64Pow2TruncMod x m = Int.tmod x (m : Int) ∧
+    -((m : Int) - 1) ≤ arm64Pow2TruncMod x m ∧
+    arm64Pow2TruncMod x m ≤ (m : Int) - 1 := by
+  cases x with
+  | ofNat n =>
+    simp only [arm64Pow2TruncMod, Int.ofNat_eq_natCast, Int.natAbs_natCast]
+    have hge : ¬ ((n : Int) < 0) := by omega
+    simp only [hge, ↓reduceIte]
+    have hmod : n % m < m := Nat.mod_lt n hm
+    refine ⟨?_, by omega, by omega⟩
+    exact (Int.ofNat_tmod n m).symm
+  | negSucc n =>
+    simp only [arm64Pow2TruncMod, Int.natAbs_negSucc]
+    have hlt : Int.negSucc n < 0 := Int.negSucc_lt_zero n
+    simp only [hlt, ↓reduceIte]
+    have hmod : n.succ % m < m := Nat.mod_lt n.succ hm
+    refine ⟨?_, by omega, by omega⟩
+    change -((n.succ % m : Nat) : Int) = Int.negOfNat (n.succ % m)
+    cases h : (n.succ % m) <;> simp [Int.negOfNat] <;> omega
+
+/-- Branchless CMP + CSEL mob-clamp model matching aot_arm64_mir.aln. -/
+def arm64MobClamp (x lo hi : Int) : Int :=
+  let t1 := if x < lo then lo else x
+  if t1 > hi then hi else t1
+
+/-- Theorem 19 (ARM64 M4 Branchless mob-clamp Exactness & Tagged Order Preservation):
+    (1) Whenever lo <= hi, arm64MobClamp x lo hi lies in [lo, hi] and fixes in-range values.
+    (2) Tagged fixnum comparison (a * 8 < b * 8) is exact (matches untagged a < b). -/
+theorem arm64_m4_mob_clamp_exact (x lo hi a b : Int) (hLe : lo ≤ hi) :
+    lo ≤ arm64MobClamp x lo hi ∧
+    arm64MobClamp x lo hi ≤ hi ∧
+    (lo ≤ x ∧ x ≤ hi → arm64MobClamp x lo hi = x) ∧
+    ((a * 8 < b * 8) ↔ a < b) := by
+  simp only [arm64MobClamp]
+  split <;> (try split) <;> refine ⟨?_, ?_, ?_, ?_⟩ <;> omega
+
+/-- iOS AMUIKitHost bulk-update animation guard model (ext/touch/ios/AMUIKitHost.m). -/
+def iosShouldAnimate (suppress themeSwitch bulk mounted : Bool) (durMs : Int) : Bool :=
+  !(suppress || themeSwitch || bulk || !mounted || decide (durMs ≤ 0))
+
+/-- Theorem 20 (iOS Bulk-Update Animation Suppression Safety):
+    During any hot reload (bulk = true), per-node UIViewPropertyAnimators are
+    unconditionally suppressed; on normal mounted turns with durMs > 0 and no
+    theme switch, native spring animations remain enabled. -/
+theorem ios_bulk_update_animation_suppression_safe
+    (suppress themeSwitch mounted : Bool) (durMs : Int) :
+    iosShouldAnimate suppress themeSwitch true mounted durMs = false ∧
+    (durMs > 0 → iosShouldAnimate false false false true durMs = true) := by
+  constructor
+  · simp [iosShouldAnimate]
+  · intro h
+    have hd : decide (durMs ≤ 0) = false := by
+      simp [decide_eq_false_iff_not]; omega
+    simp [iosShouldAnimate, hd]
+
+/-- Apply a list of sequence numbers to a MvcSyncCursor. -/
+def mvcApplySeqs (c : MvcSyncCursor) : List Nat → MvcSyncCursor
+  | [] => c
+  | s :: rest => mvcApplySeqs (mvcCursorAdvance c s) rest
+
+/-- Theorem 21 (Multi-Device AlienPic SSE Convergence & Duplicate Idempotency):
+    Two independent device clients starting at {0, false} and ingesting contiguous
+    events [1, 2, 3] followed by arbitrary duplicate replay d <= 3 converge to the
+    exact same live cursor {3, false}. -/
+theorem multi_device_sse_convergence_idempotent (d : Nat) (hd : d ≤ 3) :
+    let c0 : MvcSyncCursor := { lastSeq := 0, resync := false }
+    let cBase := mvcApplySeqs c0 [1, 2, 3]
+    cBase = { lastSeq := 3, resync := false } ∧
+    mvcCursorAdvance cBase d = cBase := by
+  have hbase : mvcApplySeqs { lastSeq := 0, resync := false } [1, 2, 3] =
+      { lastSeq := 3, resync := false } := by decide
+  refine ⟨hbase, ?_⟩
+  rw [hbase]
+  exact (mvc_sync_cursor_monotonicity { lastSeq := 3, resync := false } d).2.1 hd
+
 #print axioms clamp_bounds
 #print axioms max_rows_nonneg
 #print axioms visible_order
@@ -561,5 +700,12 @@ theorem alienpic_ime_offered_height_monotone
 #print axioms diff_hot_reload_state_and_rollback_safety
 #print axioms mvc_sync_cursor_monotonicity
 #print axioms alienpic_ime_offered_height_monotone
+#print axioms arm64_m4_leaf_depth_elision_exact
+#print axioms arm64_m4_zero_slot_frame_align16
+#print axioms arm64_m4_i59_pow2_mul_no_i64_ovf
+#print axioms arm64_m4_pow2_trunc_mod_exact
+#print axioms arm64_m4_mob_clamp_exact
+#print axioms ios_bulk_update_animation_suppression_safe
+#print axioms multi_device_sse_convergence_idempotent
 
 end AlienTouch

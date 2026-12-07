@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 113 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 131 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_trdyn_reserved_name_p/1, xa_trdyn_head_p/2, xa_trdyn_name_p/1, xa_trdyn_ty_name/1, xa_trdyn_name_trait/1, xa_trdyn_spec_parse/1, xa_trdyn_spec_parse_x/2, xa_trdyn_chk_no_borrow/1, xa_trdyn_exp_binds/3, xa_trdyn_spec_args/4, xa_trdyn_has_dyn_p/1, xa_trdyn_spec_sets/4, xa_trdyn_binds_key/1, xa_trdyn_sort_binds/2, xa_trdyn_ins_bind/3, xa_trdyn_nom_name/2, xa_trdyn_nom_type/2, xa_trdyn_render_all/2, xa_trdyn_slot_order/2, xa_trdyn_order_loop/5, xa_trdyn_push_ms/3, xa_trdyn_unsafe/2, xa_trdyn_mentions_p/2, xa_trdyn_chk_safe/4, xa_trdyn_chk_supers/5, xa_trdyn_safe_try/4, xa_trdyn_methods_ok_p/5, xa_trdyn_chk_methods/6, xa_trdyn_method_why/5, xa_trdyn_bind_ty/3, xa_trdyn_bind_ty1/3, xa_trdyn_bind_tys/4, xa_trdyn_bind_of/2, xa_trdyn_unbound_assoc/3, xa_trdyn_proj_in/4, xa_trdyn_assoc_declared_p/2, xa_trdyn_collect/3, xa_trdyn_dyn_ty_p/2, xa_trdyn_pack_form_p/1, xa_trdyn_push_elems/2, xa_trdyn_chk_forge/1, xa_trdyn_gen_name_p/1, xa_trdyn_needs_p/2, xa_trdyn_forms_use_p/1, xa_trdyn_spec_type/2, xa_trdyn_metas/4, xa_trdyn_struct_meta/4, xa_trdyn_fn_kinds/2, xa_trdyn_field_types/5, xa_trdyn_method_fty/5, xa_trdyn_rw/2, xa_trdyn_rw_elems/3, xa_trdyn_rw1/2, xa_trdyn_pass_a/2, xa_trdyn_trait_names/3, xa_trdyn_trec_specs/3, xa_trdyn_trec_types/1, xa_trdyn_mrec_types/2, xa_trdyn_ptypes/2, xa_trdyn_rw_trec/2, xa_trdyn_rw_mrecs/3, xa_trdyn_rw_ps/3, xa_trdyn_rw_trecs/3, xa_trdyn_nom_info/2, xa_trdyn_note_noms/2, xa_trdyn_ty_sets/1, xa_trdyn_show/2, xa_trdyn_show_binds/2, xa_trdyn_show_sets/2, xa_trdyn_bad_recv_p/2, xa_trdyn_chk_pack_effs/7, xa_trdyn_chk_pack_binds/7, xa_trdyn_proj_bind/3, xa_trdyn_thunk_name/3, xa_trdyn_thunk_ps/3, xa_trdyn_thunk/7, xa_trdyn_thunks/8, xa_trdyn_thunk_forms/1, xa_trdyn_rw_pack/5, xa_trdyn_rw_pack_c/9, xa_trdyn_slot_of/3, xa_trdyn_recv_p/1, xa_trdyn_nominal/2, xa_trdyn_rw_call/5, xa_trdyn_mspec/1, xa_trdyn_mkind/1, xa_trdyn_rw_marker/3, xa_trdyn_raw/2, xa_trdyn_eval_marker/5, xa_trdyn_eval_pack/6, xa_trdyn_chk_recv/5, xa_trdyn_cty_name/1, xa_trdyn_cty_find/2, xa_trdyn_opaque_chk/3, xa_trdyn_bi_opaque/4, xa_trdyn_opaque_args/6, xa_trdyn_opaque_keys/4, xa_trdyn_eq_chk/3, xa_trdyn_thunk_fn_p/1, xa_trdyn_drop_thunks/2, xa_trdyn_keep_thunks/2, xa_trdyn_dynm_callee_p/1, xa_trdyn_stub_fix/3, xa_trdyn_reg_structs/3, xa_trdyn_post_alias/2, xa_trdyn_declared/2, xa_trdyn_canon/1, xa_trdyn_canon_elems/2, xa_trdyn_canon1/1, xa_trdyn_canon_args/2, xa_trdyn_pat_untestable/1, xa_trdyn_mty_opaque_p/2, xa_trdyn_mty_trait/1]).
+-export([xa_trdyn_reserved_name_p/1, xa_trdyn_head_p/2, xa_trdyn_name_p/1, xa_trdyn_ty_name/1, xa_trdyn_unref/1, xa_trdyn_name_trait/1, xa_trdyn_spec_parse/1, xa_trdyn_spec_parse_x/2, xa_trdyn_chk_no_borrow/1, xa_trdyn_exp_binds/3, xa_trdyn_spec_args/4, xa_trdyn_has_dyn_p/1, xa_trdyn_spec_sets/4, xa_trdyn_binds_key/1, xa_trdyn_sort_binds/2, xa_trdyn_ins_bind/3, xa_trdyn_nom_name/2, xa_trdyn_nom_type/2, xa_trdyn_render_all/2, xa_trdyn_slot_order/2, xa_trdyn_order_loop/5, xa_trdyn_push_ms/3, xa_trdyn_unsafe/2, xa_trdyn_mentions_p/2, xa_trdyn_has_nom_p/1, xa_trdyn_chk_safe/4, xa_trdyn_chk_supers/5, xa_trdyn_safe_try/4, xa_trdyn_methods_ok_p/5, xa_trdyn_chk_methods/6, xa_trdyn_method_why/5, xa_trdyn_bind_ty/3, xa_trdyn_bind_ty1/3, xa_trdyn_bind_tys/4, xa_trdyn_bind_of/2, xa_trdyn_unbound_assoc/3, xa_trdyn_proj_in/4, xa_trdyn_assoc_declared_p/2, xa_trdyn_collect/3, xa_trdyn_dyn_ty_p/2, xa_trdyn_pack_form_p/1, xa_trdyn_push_elems/2, xa_trdyn_chk_forge/1, xa_trdyn_gen_name_p/1, xa_trdyn_needs_p/2, xa_trdyn_forms_use_p/1, xa_trdyn_spec_type/2, xa_trdyn_metas/4, xa_trdyn_struct_meta/4, xa_trdyn_fn_kinds/2, xa_trdyn_field_types/5, xa_trdyn_method_fty/5, xa_trdyn_rw/2, xa_trdyn_rw_elems/3, xa_trdyn_rw1/2, xa_trdyn_pass_a/2, xa_trdyn_trait_names/3, xa_trdyn_trec_specs/3, xa_trdyn_trec_types/1, xa_trdyn_mrec_types/2, xa_trdyn_ptypes/2, xa_trdyn_rw_trec/2, xa_trdyn_rw_mrecs/3, xa_trdyn_rw_ps/3, xa_trdyn_rw_trecs/3, xa_trdyn_nom_info/2, xa_trdyn_note_noms/2, xa_trdyn_ty_sets/1, xa_trdyn_show/2, xa_trdyn_show_binds/2, xa_trdyn_show_sets/2, xa_trdyn_bad_recv_p/2, xa_trdyn_chk_pack_effs/7, xa_trdyn_chk_pack_binds/7, xa_trdyn_proj_bind/3, xa_trdyn_thunk_name/3, xa_trdyn_thunk_ps/3, xa_trdyn_thunk/7, xa_trdyn_thunks/8, xa_trdyn_thunk_forms/1, xa_trdyn_rw_pack/5, xa_trdyn_erasable_p/5, xa_trdyn_free_impls_p/3, xa_trdyn_cps_free_p/1, xa_trdyn_mark/1, xa_trdyn_marks/2, xa_trdyn_mark_p/1, xa_trdyn_unmark/1, xa_trdyn_some_mark_p/1, xa_trdyn_unmarks/2, xa_trdyn_disp_ty/4, xa_trdyn_marked_vars/3, xa_trdyn_unmark_env/2, xa_trdyn_rw_pack_c/9, xa_trdyn_slot_of/3, xa_trdyn_recv_p/1, xa_trdyn_nominal/2, xa_trdyn_rw_call/5, xa_trdyn_null_wrap/6, xa_trdyn_mspec/1, xa_trdyn_mkind/1, xa_trdyn_rw_marker/3, xa_trdyn_raw/2, xa_trdyn_eval_marker/5, xa_trdyn_eval_pack/6, xa_trdyn_eval_null/6, xa_trdyn_null_ok_p/5, xa_trdyn_null_ctor_p/3, xa_trdyn_chk_recv/5, xa_trdyn_cty_name/1, xa_trdyn_cty_find/2, xa_trdyn_opaque_chk/3, xa_trdyn_bi_opaque/4, xa_trdyn_opaque_args/6, xa_trdyn_opaque_keys/4, xa_trdyn_eq_chk/3, xa_trdyn_thunk_fn_p/1, xa_trdyn_drop_thunks/2, xa_trdyn_keep_thunks/2, xa_trdyn_dynm_callee_p/1, xa_trdyn_stub_fix/3, xa_trdyn_reg_structs/3, xa_trdyn_post_alias/2, xa_trdyn_declared/2, xa_trdyn_canon/1, xa_trdyn_canon_elems/2, xa_trdyn_canon1/1, xa_trdyn_canon_args/2, xa_trdyn_pat_untestable/1, xa_trdyn_mty_opaque_p/2, xa_trdyn_mty_trait/1]).
 
 %% Tests whether a lowercase name is one of the two Wave-T18 dyn names a definition, macro or type may not take.
 xa_trdyn_reserved_name_p(Nm) ->
@@ -17,18 +17,29 @@ xa_trdyn_head_p(X, Nm) ->
 xa_trdyn_name_p(Nm) ->
     (is_list(Nm) andalso (al_len(Nm) > 5) andalso (al_sub(Nm, 0, 5) =:= " dyn:")).
 
-%% Name of the dyn nominal a raw type denotes (`| dyn:t|` or `(| dyn:t| E ...)`), or nil.
+%% Name of the dyn nominal a raw type denotes (`| dyn:t|`, `(| dyn:t| E ...)` or the `(struct | dyn:t|)` reference
+%% alias expansion writes for `(type A (dyn T))`), or nil.
 xa_trdyn_ty_name(Ty) ->
-    H = case is_atom(Ty) of
-        true -> Ty;
-        false -> case ((is_list(Ty) andalso Ty =/= []) andalso is_atom(al_car(Ty))) of
-            true -> al_car(Ty);
+    U = xa_trdyn_unref(Ty),
+    H = case is_atom(U) of
+        true -> U;
+        false -> case ((is_list(U) andalso U =/= []) andalso is_atom(al_car(U))) of
+            true -> al_car(U);
             false -> nil
         end
     end,
     case (al_truthy(H) andalso al_truthy(xa_trdyn_name_p(string:lowercase(al_str(H))))) of
         true -> string:lowercase(al_str(H));
         false -> nil
+    end.
+
+%% Strips the `(struct X)` reference alias expansion wraps around a dyn nominal `X`, so an alias of a dyn type
+%% dispatches, packs and stays opaque exactly as the spelled `(dyn T)`; any other type is returned unchanged.
+xa_trdyn_unref(Ty) ->
+    case (al_truthy(xa_tr_struct_ref_p(Ty)) andalso
+        al_truthy(xa_trdyn_name_p(string:lowercase(al_str(al_nth(1, Ty)))))) of
+        true -> al_nth(1, Ty);
+        false -> Ty
     end.
 
 %% Trait of a dyn nominal name: the text after `" dyn:"` up to an optional `|` binding suffix.
@@ -218,6 +229,21 @@ xa_trdyn_mentions_p(Stk, Tp) ->
                 (string:lowercase(al_str(al_car(Stk))) =:= Tp)) of
                 true -> true;
                 false -> xa_trdyn_mentions_p(al_cdr(Stk), Tp)
+            end
+        end
+    end.
+
+%% Tests whether a type mentions a dyn nominal (`| dyn:t|`) at any depth.
+xa_trdyn_has_nom_p(Stk) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> nil;
+        false -> case al_pairp(al_car(Stk)) of
+            true -> xa_trdyn_has_nom_p([al_car(al_car(Stk)) | al_cons(al_cdr(al_car(Stk)), al_cdr(Stk))]);
+            false -> case (is_atom(al_car(Stk)) andalso
+                (not al_null(al_car(Stk))) andalso
+                al_truthy(xa_trdyn_name_p(string:lowercase(al_str(al_car(Stk)))))) of
+                true -> true;
+                false -> xa_trdyn_has_nom_p(al_cdr(Stk))
             end
         end
     end.
@@ -1089,7 +1115,13 @@ xa_trdyn_thunk(Ent, C, Dt, Nm, Binds, Ctx, St) ->
             Sigma = xa_tref_mk_sigma(xa_tref_trec_eps(Trec), xa_tref_inst_effs(al_car(Ent), [C], Ctx, 0), nil),
             Fty = xa_trdyn_method_fty(Ent, Dt, Binds, Ctx, Sigma),
             Ps = xa_trdyn_thunk_ps(al_cdr(al_nth(1, Fty)), 1, nil),
-            Recv = ['__xa_uniq', nil, ['__xa_b_vec-ref', '__xa_dyn_d', 1], nil, [quote, ['__xa_dynself', C, Dt]]],
+            Recv = [
+                '__xa_uniq',
+                nil,
+                ['__xa_b_vec-ref', '__xa_dyn_d', 1],
+                nil,
+                [quote, ['__xa_dynself', xa_trdyn_unmark(C), Dt, C]]
+            ],
             Body = [al_sym(al_nth(1, al_cdr(Ent))) | al_cons(Recv, xa_tr_binder_syms(Ps, nil))],
             Eff = al_nth(3, Fty),
             Tail = case al_truthy(xa_tref_pure_sym_p(Eff)) of
@@ -1146,15 +1178,178 @@ xa_trdyn_rw_pack(Args, Env, Tps, Ctx, St) ->
     case (al_truthy(xa_tr_abs_p(Tps)) andalso al_truthy(C) andalso al_truthy(xa_tr_ty_open_p(C, Tps))) of
         true -> _E = xa_trmp_chk_entailed(Tlow, Tdisp, [C], Tps, Ctx),
         [['__xa_uniq', nil, al_nth(0, Re), nil, [quote, ['__xa_dynabs', Nt]]], Nt, al_nth(2, Re)];
-        false -> case al_truthy(xa_trdyn_bad_recv_p(C, Tps)) of
-            true -> error(("Type error: pack-dyn needs a statically known receiver type for trait " ++ (Tdisp ++ "; annotate the operand")));
-            false -> xa_trdyn_rw_pack_c(Nt, Nm, Info, Tlow, Tdisp, al_nth(0, Re), C, Ctx, al_nth(2, Re))
+        false -> case al_truthy(xa_trdyn_erasable_p(C, al_nth(1, Info), Tlow, Tps, Ctx)) of
+            true -> xa_trdyn_rw_pack_c(Nt, Nm, Info, Tlow, Tdisp, al_nth(0, Re), xa_trdyn_mark(C), Ctx, al_nth(2, Re));
+            false -> case al_truthy(xa_trdyn_bad_recv_p(C, Tps)) of
+                true -> error(("Type error: pack-dyn needs a statically known receiver type for trait " ++ (Tdisp ++ "; annotate the operand")));
+                false -> xa_trdyn_rw_pack_c(Nt, Nm, Info, Tlow, Tdisp, al_nth(0, Re), C, Ctx, al_nth(2, Re))
+            end
+        end
+    end.
+
+%% Tests whether a pack receiver that mentions type variables of an unconstrained generic may pack through the one
+%% generic instance of a blanket impl (`xa-trdyn-mark`): outside a template's check copy, a structured receiver whose
+%% trait and every supertrait resolve through a blanket impl of its constructor with no element constraint (so no
+%% impl body or effect depends on its arguments), and no associated-type binding on the dyn spec (so no slot type
+%% mentions them).
+xa_trdyn_erasable_p(C, Binds, Tlow, Tps, Ctx) ->
+    case al_truthy(C) of
+        true ->
+            case (Binds =:= nil orelse Binds =:= []) of
+                true ->
+                    case al_null(xa_tr_abs_p(Tps)) of
+                        true ->
+                            case (is_list(C) andalso C =/= []) of
+                                true ->
+                                    case al_truthy(xa_proper_list_p(C)) of
+                                        true ->
+                                            case al_truthy(xa_tr_ty_open_p(C, Tps)) of
+                                                true ->
+                                                    case (not al_null(xa_tr_ty_head(C))) of
+                                                        true ->
+                                                            xa_trdyn_free_impls_p(al_cons(Tlow, xa_tr_all_supers(Tlow, Ctx)), xa_tr_ty_head(C), Ctx);
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% True when each trait has a blanket impl for constructor `head` whose element constraints are all empty.
+xa_trdyn_free_impls_p(Tls, Head, Ctx) ->
+    case (Tls =:= nil orelse Tls =:= []) of
+        true -> true;
+        false ->
+            Pr = xa_avl_get(("p:" ++ (al_car(Tls) ++ ("|" ++ Head))), Ctx),
+            case al_truthy(Pr) of
+                true ->
+                    case al_truthy(xa_trdyn_cps_free_p(al_nth(0, al_cdr(Pr)))) of
+                        true ->
+                            xa_trdyn_free_impls_p(al_cdr(Tls), Head, Ctx);
+                        false -> nil
+                    end;
+                false -> nil
+            end
+    end.
+
+%% True when no `(tvar trait ...)` element constraint of a blanket impl names a trait or effect.
+xa_trdyn_cps_free_p(Cps) ->
+    case (Cps =:= nil orelse Cps =:= []) of
+        true -> true;
+        false -> case (al_pairp(al_car(Cps)) andalso al_null(al_cdr(al_car(Cps)))) of
+            true -> xa_trdyn_cps_free_p(al_cdr(Cps));
+            false -> nil
+        end
+    end.
+
+%% The receiver of a free blanket impl's generic instance: every argument of the constructor application `c`
+%% replaced by the marker `__xat_any`, so the instance (`xa-tr-make-spec`) keeps the impl's type variables as its
+%% own header parameters instead of fixing them, and its name differs from every concrete instance.
+xa_trdyn_mark(C) ->
+    al_cons(al_car(C), xa_trdyn_marks(al_cdr(C), nil)).
+
+%% One `__xat_any` marker per element of a list.
+xa_trdyn_marks(Xs, Acc) ->
+    case al_null((is_list(Xs) andalso Xs =/= [])) of
+        true -> Acc;
+        false -> xa_trdyn_marks(al_cdr(Xs), al_cons('__xat_any', Acc))
+    end.
+
+%% Tests whether a type is the `__xat_any` marker.
+xa_trdyn_mark_p(X) ->
+    (is_atom(X) andalso
+        (not (X =:= nil orelse X =:= [])) andalso
+        (string:lowercase(al_str(X)) =:= "__xat_any")).
+
+%% The checker's view of a marked receiver: each `__xat_any` argument read as gradual `any` (identity otherwise).
+xa_trdyn_unmark(C) ->
+    case ((is_list(C) andalso C =/= []) andalso
+        al_truthy(xa_proper_list_p(C)) andalso
+        al_truthy(xa_trdyn_some_mark_p(al_cdr(C)))) of
+        true -> al_cons(al_car(C), xa_trdyn_unmarks(al_cdr(C), nil));
+        false -> C
+    end.
+
+%% Tests whether a list holds a `__xat_any` marker.
+xa_trdyn_some_mark_p(Xs) ->
+    case al_null((is_list(Xs) andalso Xs =/= [])) of
+        true -> nil;
+        false -> case al_truthy(xa_trdyn_mark_p(al_car(Xs))) of
+            true -> true;
+            false -> xa_trdyn_some_mark_p(al_cdr(Xs))
+        end
+    end.
+
+%% Each marker of a list replaced by `any`.
+xa_trdyn_unmarks(Xs, Acc) ->
+    case al_null((is_list(Xs) andalso Xs =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_trdyn_unmarks(
+                al_cdr(Xs),
+                al_cons(case al_truthy(xa_trdyn_mark_p(al_car(Xs))) of
+                    true -> any;
+                    false -> al_car(Xs)
+                end, Acc)
+            )
+    end.
+
+%% The receiver a blanket-impl method call dispatches on: outside a check copy, a structured receiver open in
+%% `tps` whose constructor's impl of `tlow` constrains no element goes to the impl's generic instance (marked);
+%% any other receiver is returned unchanged.
+xa_trdyn_disp_ty(Dty, Tlow, Tps, Ctx) ->
+    Pr = case ((is_list(Dty) andalso Dty =/= []) andalso
+        al_truthy(xa_proper_list_p(Dty)) andalso
+        al_null(xa_tr_abs_p(Tps)) andalso
+        al_truthy(xa_tr_ty_open_p(Dty, Tps)) andalso
+        (not al_null(xa_tr_ty_head(Dty)))) of
+        true -> xa_avl_get(("p:" ++ (Tlow ++ ("|" ++ xa_tr_ty_head(Dty)))), Ctx);
+        false -> nil
+    end,
+    case (al_truthy(Pr) andalso
+        al_truthy(xa_trdyn_cps_free_p(al_nth(0, al_cdr(Pr)))) andalso
+        (xa_list_len(al_nth(1, al_cdr(Pr))) =:= xa_list_len(al_cdr(Dty)))) of
+        true -> xa_trdyn_mark(Dty);
+        false -> Dty
+    end.
+
+%% Type variables of a blanket-impl template that an instance binds to the marker (its generic header parameters).
+xa_trdyn_marked_vars(Tvs, Benv, Acc) ->
+    case (Tvs =:= nil orelse Tvs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_truthy(begin
+            H = xa_avl_get(al_car(Tvs), Benv),
+            case al_truthy(H) of true -> xa_trdyn_mark_p(al_cdr(H)); false -> nil end
+        end) of
+            true -> xa_trdyn_marked_vars(al_cdr(Tvs), Benv, al_cons(al_car(Tvs), Acc));
+            false -> xa_trdyn_marked_vars(al_cdr(Tvs), Benv, Acc)
+        end
+    end.
+
+%% An instance substitution with each marker-bound type variable mapped to itself, so it stays generic.
+xa_trdyn_unmark_env(Tvs, Benv) ->
+    case (Tvs =:= nil orelse Tvs =:= []) of
+        true -> Benv;
+        false -> case al_truthy(begin
+            H = xa_avl_get(al_car(Tvs), Benv),
+            case al_truthy(H) of true -> xa_trdyn_mark_p(al_cdr(H)); false -> nil end
+        end) of
+            true -> xa_trdyn_unmark_env(al_cdr(Tvs), xa_avl_put(al_car(Tvs), al_sym(al_car(Tvs)), Benv));
+            false -> xa_trdyn_unmark_env(al_cdr(Tvs), Benv)
         end
     end.
 
 %% The concrete-receiver half of `xa-trdyn-rw-pack`.
 xa_trdyn_rw_pack_c(Nt, Nm, Info, Tlow, Tdisp, E, C, Ctx, St) ->
-    Cshow = xa_tr_ty_show(C),
+    Cshow = xa_tr_ty_show(xa_trdyn_unmark(C)),
     Spec = al_sub(xa_trdyn_show(Nt, Ctx), 1, (al_len(xa_trdyn_show(Nt, Ctx)) - 1)),
     _Im = case al_truthy(xa_trmp_has_impl_p(Tlow, [C], Ctx, 0)) of
         true -> true;
@@ -1186,7 +1381,7 @@ xa_trdyn_rw_pack_c(Nt, Nm, Info, Tlow, Tdisp, E, C, Ctx, St) ->
                 [
                     '__xa_dynpack',
                     Nt,
-                    C,
+                    xa_trdyn_unmark(C),
                     case al_truthy(xa_str_in_list_p("contra", xa_tref_trec_vars(Trec))) of
                         true -> nil;
                         false -> Dt
@@ -1224,7 +1419,7 @@ xa_trdyn_recv_p(Tys) ->
 %% sibling's transported template still spells in source form.
 xa_trdyn_nominal(X, Ctx) ->
     case (not al_null(xa_trdyn_ty_name(X))) of
-        true -> X;
+        true -> xa_trdyn_unref(X);
         false -> case (al_truthy(xa_trdyn_head_p(X, "dyn")) andalso al_pairp(al_cdr(X))) of
             true -> xa_trdyn_spec_type(al_nth(1, X), Ctx);
             false -> xa_trdyn_spec_type(X, Ctx)
@@ -1262,8 +1457,42 @@ xa_trdyn_rw_call(Hn, Args, Tys, Ctx, St) ->
         St
     ].
 
-%% The dyn marker spec `(__xa_dynpack ...)` / `(__xa_dynm ...)` / `(__xa_dynself ...)` / `(__xa_dynabs ...)` of a
-%% 4-slot `__xa_uniq` argument list `(nil X nil 'spec)`, or nil.
+%% Types a nullary variant of a generic ADT at its expected type (Wave-T20): the checker gives `(LNil)` the type
+%% `(LSeq any)`, which no dyn element or claiming type parameter accepts, so a call `(C)` whose expected type is
+%% `(Owner T ...)` mentioning a dyn nominal or an open type variable is wrapped in
+%% `(__xa_uniq nil (C) nil '(__xa_dynnull (Owner T ...)))`. Sound because a nullary variant holds no value, so it
+%% inhabits every instance. Otherwise returns the plain call's `(form type state)` built from the rewritten
+%% arguments `r0`.
+xa_trdyn_null_wrap(Hn, R0, E, Env, Tps, Ctx) ->
+    R = [
+        al_cons(al_car(E), al_nth(0, R0)),
+        xa_tr_call_ty(Hn, al_nth(1, R0), al_nth(0, R0), Tps, Ctx),
+        al_nth(2, R0)
+    ],
+    Vf = case (al_pairp(al_cdr(E)) orelse al_truthy(xa_tr_env_has_p(Hn, Env))) of
+        true -> nil;
+        false -> xa_avl_get(("vf:" ++ Hn), Ctx)
+    end,
+    W = case (Vf =:= nil orelse Vf =:= []) of
+        true -> nil;
+        false -> xa_trmp_unopt(xa_trmp_want_get(Tps))
+    end,
+    case (al_truthy(Vf) andalso
+        al_null(al_cdr(al_cdr(al_cdr(Vf)))) andalso
+        al_pairp(al_car(al_cdr(al_cdr(Vf)))) andalso
+        (is_list(W) andalso W =/= []) andalso
+        is_atom(al_car(W)) andalso
+        (string:lowercase(al_str(al_car(W))) =:= al_car(al_cdr(Vf))) andalso
+        (xa_list_len(al_cdr(W)) =:= xa_list_len(al_car(al_cdr(al_cdr(Vf))))) andalso
+        al_null(xa_trdyn_mentions_p([W], "__xat_w")) andalso
+        al_null(xa_trat_has_proj_p(W, Ctx)) andalso
+        (al_truthy(xa_tr_ty_open_p(W, Tps)) orelse al_truthy(xa_trdyn_has_nom_p([W])))) of
+        true -> [['__xa_uniq', nil, al_nth(0, R), nil, [quote, ['__xa_dynnull', W]]], W, al_nth(2, R)];
+        false -> R
+    end.
+
+%% The dyn marker spec `(__xa_dynpack ...)` / `(__xa_dynm ...)` / `(__xa_dynself ...)` / `(__xa_dynabs ...)` /
+%% `(__xa_dynnull ...)` of a 4-slot `__xa_uniq` argument list `(nil X nil 'spec)`, or nil.
 xa_trdyn_mspec(Args) ->
     case ((is_list(Args) andalso Args =/= []) andalso
         al_null(al_car(Args)) andalso
@@ -1284,7 +1513,8 @@ xa_trdyn_mspec(Args) ->
                     "__xa_dynpack",
                     "__xa_dynm",
                     "__xa_dynself",
-                    "__xa_dynabs"
+                    "__xa_dynabs",
+                    "__xa_dynnull"
                 ))) of
                 true -> al_nth(1, Q);
                 false -> nil
@@ -1297,7 +1527,8 @@ xa_trdyn_mkind(Spec) ->
     string:lowercase(al_str(al_car(Spec))).
 
 %% Pass B's local type of a dyn marker form (the form itself is already lowered): the packed nominal, the slot's
-%% `fn` type, the receiver type of a `__xa_dynself` read, or the abstract nominal.
+%% `fn` type, the receiver type of a `__xa_dynself` read (its marked dispatch type when it records one), the abstract
+%% nominal, or a nullary variant's expected type.
 xa_trdyn_rw_marker(Hd, Args, St) ->
     Spec = xa_trdyn_mspec(Args),
     K = xa_trdyn_mkind(Spec),
@@ -1307,7 +1538,10 @@ xa_trdyn_rw_marker(Hd, Args, St) ->
             true -> al_nth(1, Spec);
             false -> case (K =:= "__xa_dynm") of
                 true -> al_nth(2, Spec);
-                false -> al_nth(1, Spec)
+                false -> case ((K =:= "__xa_dynself") andalso al_pairp(al_cdr(al_cdr(al_cdr(Spec))))) of
+                    true -> al_nth(3, Spec);
+                    false -> al_nth(1, Spec)
+                end
             end
         end,
         St
@@ -1327,29 +1561,32 @@ xa_trdyn_eval_marker(Args, Env, Kstk, State, Dyn) ->
     Rhs = al_nth(1, Args),
     case (K =:= "__xa_dynpack") of
         true -> xa_trdyn_eval_pack(Spec, Rhs, Env, Kstk, State, Dyn);
-        false -> case (K =:= "__xa_dynm") of
-            true -> xa_gtyp_cont(
-                xa_trdyn_raw(al_nth(2, Spec), State),
-                Env,
-                Kstk,
-                State,
-                xa_trdyn_chk_recv(al_nth(1, Rhs), xa_trdyn_raw(al_nth(1, Spec), State), Env, State, Dyn)
-            );
-            false -> case (K =:= "__xa_dynself") of
+        false -> case (K =:= "__xa_dynnull") of
+            true -> xa_trdyn_eval_null(Spec, Rhs, Env, Kstk, State, Dyn);
+            false -> case (K =:= "__xa_dynm") of
                 true -> xa_gtyp_cont(
-                    xa_trdyn_raw(al_nth(1, Spec), State),
+                    xa_trdyn_raw(al_nth(2, Spec), State),
                     Env,
                     Kstk,
                     State,
-                    xa_trdyn_chk_recv(al_nth(1, Rhs), xa_trdyn_raw(al_nth(2, Spec), State), Env, State, Dyn)
+                    xa_trdyn_chk_recv(al_nth(1, Rhs), xa_trdyn_raw(al_nth(1, Spec), State), Env, State, Dyn)
                 );
-                false -> xa_gtyp_cont(
-                    xa_trdyn_raw(al_nth(1, Spec), State),
-                    Env,
-                    Kstk,
-                    State,
-                    al_cdr(xa_gtyp_eval(Rhs, Env, nil, State, Dyn))
-                )
+                false -> case (K =:= "__xa_dynself") of
+                    true -> xa_gtyp_cont(
+                        xa_trdyn_raw(al_nth(1, Spec), State),
+                        Env,
+                        Kstk,
+                        State,
+                        xa_trdyn_chk_recv(al_nth(1, Rhs), xa_trdyn_raw(al_nth(2, Spec), State), Env, State, Dyn)
+                    );
+                    false -> xa_gtyp_cont(
+                        xa_trdyn_raw(al_nth(1, Spec), State),
+                        Env,
+                        Kstk,
+                        State,
+                        al_cdr(xa_gtyp_eval(Rhs, Env, nil, State, Dyn))
+                    )
+                end
             end
         end
     end.
@@ -1371,6 +1608,90 @@ xa_trdyn_eval_pack(Spec, Rhs, Env, Kstk, State, Dyn) ->
         true -> xa_gtyp_cont(Nt, Env, Kstk, State, al_cdr(Ur));
         false -> error(("Type error in " ++ (al_at(State, 0) ++ (": pack-dyn: the receiver's dyn type " ++ (xa_gtyp_fmt_eval(Dt, al_car(D1), nil) ++ (" does not flow into " ++ xa_gtyp_fmt_eval(Nt, al_car(D1), nil)))))))
     end.
+
+%% A `__xa_dynnull` marker in the checker: the call is typed as usual, then re-checked to be an unshadowed nullary
+%% variant of the ADT the recorded type applies (`xa-trdyn-null-ok-p`); only then does it take the recorded type,
+%% so a marker on anything else keeps the call's own type and the ordinary checks apply.
+xa_trdyn_eval_null(Spec, Rhs, Env, Kstk, State, Dyn) ->
+    R = xa_gtyp_eval(Rhs, Env, nil, State, Dyn),
+    Dt = xa_trdyn_raw(al_nth(1, Spec), State),
+    Ct = xa_gtyp_deref(al_car(R), al_car(al_cdr(R))),
+    xa_gtyp_cont(
+        case al_truthy(xa_trdyn_null_ok_p(Rhs, Ct, Dt, Env, State)) of
+            true -> Dt;
+            false -> al_car(R)
+        end,
+        Env,
+        Kstk,
+        State,
+        al_cdr(R)
+    ).
+
+%% Tests whether `rhs` is a call `(C)`, `C` not lexically bound, whose checker type `ct` and the recorded type `dt`
+%% are instances of one ADT and whose callee is that ADT's generated nullary constructor: no parameters and the
+%% single body form `(__xa_vec_lit k)` (a tag-only vector no source can spell), `k` a tag of the same ADT. A user
+%% definition replacing the constructor's name never matches.
+xa_trdyn_null_ok_p(Rhs, Ct, Dt, Env, State) ->
+    Tname = case ((is_list(Dt) andalso Dt =/= []) andalso
+        (al_car(Dt) =:= "g") andalso
+        al_pairp(al_cdr(Dt)) andalso
+        is_list(al_nth(1, Dt))) of
+        true -> al_nth(1, Dt);
+        false -> nil
+    end,
+    case al_truthy(Tname) of
+        true ->
+            case (is_list(Rhs) andalso Rhs =/= []) of
+                true ->
+                    case is_atom(al_car(Rhs)) of
+                        true ->
+                            case (not al_null(al_car(Rhs))) of
+                                true ->
+                                    case al_null(al_cdr(Rhs)) of
+                                        true ->
+                                            case al_null(xa_avl_get(al_str(al_car(Rhs)), al_car(Env))) of
+                                                true ->
+                                                    case ((Ct =:= ("struct:" ++ Tname)) orelse
+                                                        ((is_list(Ct) andalso Ct =/= []) andalso (al_car(Ct) =:= "g") andalso (al_nth(1, Ct) =:= Tname))) of
+                                                        true ->
+                                                            case (not al_null(al_at(State, 1))) of
+                                                                true ->
+                                                                    xa_trdyn_null_ctor_p(maps:get(al_str(al_car(Rhs)), al_at(State, 1), nil), Tname, al_at(State, 3));
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Tests whether a function record `(idx n params body)` is a generated nullary constructor of ADT `tname`.
+xa_trdyn_null_ctor_p(Frec, Tname, St0) ->
+    B = case ((is_list(Frec) andalso Frec =/= []) andalso
+        (xa_list_len(Frec) =:= 4) andalso
+        al_null(al_nth(2, Frec)) andalso
+        al_pairp(al_nth(3, Frec)) andalso
+        al_null(al_cdr(al_nth(3, Frec)))) of
+        true -> al_car(al_nth(3, Frec));
+        false -> nil
+    end,
+    ((is_list(B) andalso B =/= []) andalso
+        is_atom(al_car(B)) andalso
+        (al_str(al_car(B)) =:= "__xa_vec_lit") andalso
+        al_pairp(al_cdr(B)) andalso
+        al_null(al_cdr(al_cdr(B))) andalso
+        is_number(al_nth(1, B)) andalso
+        (not is_float(al_nth(1, B))) andalso
+        (xa_sb_get_val(("datatag:" ++ al_str(al_nth(1, B))), St0) =:= ("struct:" ++ Tname))).
 
 %% Checks a marker's receiver expression against the type the marker records, like an argument against a
 %% parameter: its static type must unify with the expected one (an unknown type is absorbed). Returns the state.

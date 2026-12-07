@@ -242,11 +242,12 @@
   (def tok-fix-nul ((s str) (a i64) (b i64)) -> str
     (strbuf-to-str (nul-loop s a b (strbuf-new (fx+ (fx- b a) 8)))))
 
-  ;; Copies runs between NUL bytes, pushing U+FFFD for each NUL.
+  ;; Copies runs between NUL bytes, pushing U+FFFD for each NUL. The search stays inside [i, b), so a call costs
+  ;; O(b - a) even when no NUL follows in the rest of the input (one DOCTYPE identifier per call).
   (def- nul-loop ((s str) (i i64) (b i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i b) sb
-      (let* ((k (bytes-find-byte s i 0))
-             (j (if (or (fx< k 0) (fx> k b)) b k))
+      (let* ((k (bytes-find-byte-in s i b 0))
+             (j (if (fx< k 0) b k))
              ((sb1 !strbuf) (strbuf-push-slice! sb s i j)))
         (if (fx>= j b) sb1 (nul-loop s (fx+ j 1) b (ent/html-push-utf8 sb1 65533))))))
 
@@ -323,13 +324,14 @@
     (bind (_ nx) (gt-end s i n) (make-doctok name pub sys fq nx)))
 
   ;; Reads a quoted identifier opened at q, returning (values text end-offset abrupt?) where abrupt means a `>` or EOF
-  ;; cut it short.
+  ;; cut it short (13.2.5.58-59 and 13.2.5.64-65: `>` ends the token with force-quirks). The closing quote is only
+  ;; searched for before that `>`, so no scan runs past the token.
   (def- doc-quoted ((s str) (q i64) (n i64)) -> (values str i64 bool)
     (let* ((qc (byte s q))
            (gt (bytes-find-byte s (fx+ q 1) 62))
-           (close (bytes-find-byte s (fx+ q 1) qc))
-           (lim (if (fx< gt 0) n gt)))
-      (if (and (fx>= close 0) (fx< close lim))
+           (lim (if (fx< gt 0) n gt))
+           (close (bytes-find-byte-in s (fx+ q 1) lim qc)))
+      (if (fx>= close 0)
         (values (tok-fix-nul s (fx+ q 1) close) (fx+ close 1) nil)
         (values (tok-fix-nul s (fx+ q 1) lim) (if (fx< gt 0) n (fx+ gt 1)) t))))
 

@@ -1033,7 +1033,7 @@ dec_stream_loop(Tbl, Buf, Off) ->
 qpack_apply_decoder_stream(Tbl, Buf) ->
     dec_stream_loop(Tbl, Buf, 0).
 
-%% Fast-path static QPACK encoding for common HTTP/3 headers (zero vector allocation).
+%% Fast-path static QPACK encoding for common HTTP/3 headers (zero static-table linear scan).
 % local
 % -spec enc_field_fast(string(), string()) -> string().
 enc_field_fast(Name, Value) ->
@@ -1056,7 +1056,25 @@ enc_field_fast(Name, Value) ->
                                         true -> bytes_byte(196);
                                         false -> (bytes_byte(84) ++ qpack_encode_str(0, 7, Value, nil, nil))
                                     end;
-                                    false -> ""
+                                    false -> case ((Name =:= "x-content-type-options") andalso (Value =:= "nosniff")) of
+                                        true -> bytes_byte(253);
+                                        false -> case (Name =:= "content-type") of
+                                            true -> case (Value =:= "application/json") of
+                                                true -> bytes_byte(238);
+                                                false -> case (Value =:= "text/html; charset=utf-8") of
+                                                    true -> bytes_byte(244);
+                                                    false -> case (Value =:= "text/plain") of
+                                                        true -> bytes_byte(245);
+                                                        false -> case ((Value =:= "application/json; charset=utf-8") orelse (Value =:= "text/plain; charset=utf-8")) of
+                                                            true -> (bytes_byte(95) ++ bytes_byte(29) ++ qpack_encode_str(0, 7, Value, nil, nil));
+                                                            false -> ""
+                                                        end
+                                                    end
+                                                end
+                                            end;
+                                            false -> ""
+                                        end
+                                    end
                                 end
                             end
                         end

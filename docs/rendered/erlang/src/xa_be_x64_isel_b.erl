@@ -4198,17 +4198,30 @@ xa_be_x64_lower_inst_op_lb(Ins, Ipos, AirFn, Ctx, St, Opstr, C0, C2, Args, Dsts,
                         _Th3_3 = xa_be_x64_emit([138, RD], _Th2_4),
                         _Th4_1 = xa_be_x64_wrap_reg_width(RD, "i32", true, _Th3_3),
                         xa_be_x64_store_gpr(D0Xloc, RD, _Th4_1);
-                        false -> _Th1_5 = St,
-                        _Th2_5 = xa_be_x64_emit([3, 5, Tmp0_1, T0], _Th1_5),
-                        _Th3_4 = xa_be_x64_load_op_gpr(al_car(Args), RD, LocMap, Vmap, Fr, nil, DataMap, _Th2_5),
-                        _Th4_2 = xa_be_x64_emit([1, T0, RD], _Th3_4),
-                        _Th5_1 = xa_be_x64_emit([138, T0], _Th4_2),
-                        _Th6 = xa_be_x64_emit([34, T0, 32], _Th5_1),
-                        _Th7 = xa_be_x64_emit([35, RD, 32], _Th6),
-                        _Th8 = xa_be_x64_emit([138, RD], _Th7),
-                        _Th9 = xa_be_x64_emit([25, RD, T0], _Th8),
-                        _Th10 = xa_be_x64_emit([2, T0, 5, Tmp0_1], _Th9),
-                        xa_be_x64_store_gpr(D0Xloc, RD, _Th10)
+                        false -> case (not (RD =:= 11)) of
+                            true ->
+                                _Th1_5 = St,
+                                _Th2_5 = xa_be_x64_load_op_gpr(al_car(Args), RD, LocMap, Vmap, Fr, nil, DataMap, _Th1_5),
+                                _Th3_4 = xa_be_x64_emit([1, 11, RD], _Th2_5),
+                                _Th4_2 = xa_be_x64_emit([138, 11], _Th3_4),
+                                _Th5_1 = xa_be_x64_emit([34, 11, 32], _Th4_2),
+                                _Th6 = xa_be_x64_emit([35, RD, 32], _Th5_1),
+                                _Th7 = xa_be_x64_emit([138, RD], _Th6),
+                                _Th8 = xa_be_x64_emit([25, RD, 11], _Th7),
+                                xa_be_x64_store_gpr(D0Xloc, RD, _Th8);
+                            false ->
+                                _Th1_6 = St,
+                                _Th2_6 = xa_be_x64_emit([3, 5, Tmp0_1, T0], _Th1_6),
+                                _Th3_5 = xa_be_x64_load_op_gpr(al_car(Args), RD, LocMap, Vmap, Fr, nil, DataMap, _Th2_6),
+                                _Th4_3 = xa_be_x64_emit([1, T0, RD], _Th3_5),
+                                _Th5_2 = xa_be_x64_emit([138, T0], _Th4_3),
+                                _Th6_1 = xa_be_x64_emit([34, T0, 32], _Th5_2),
+                                _Th7_1 = xa_be_x64_emit([35, RD, 32], _Th6_1),
+                                _Th8_1 = xa_be_x64_emit([138, RD], _Th7_1),
+                                _Th9 = xa_be_x64_emit([25, RD, T0], _Th8_1),
+                                _Th10 = xa_be_x64_emit([2, T0, 5, Tmp0_1], _Th9),
+                                xa_be_x64_store_gpr(D0Xloc, RD, _Th10)
+                        end
                     end
                 end
             end;

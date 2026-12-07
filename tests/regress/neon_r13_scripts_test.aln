@@ -336,7 +336,8 @@
                 (cat "# Orphan\n\n"
                      "Run `./scripts/foo.aln` and `./bootstrap/stage0_vm.c`.\n"
                      "See `src_rendered/py/a.py` and `verify/acr/A.lean`.\n"
-                     "Old: `lib/exp/mobile/a.aln`, `bench/mobile/b.json`, `tests/mobile/c.aln`.\n")))
+                     "Old: `lib/exp/mobile/a.aln`, `bench/mobile/b.json`, `tests/mobile/c.aln`.\n"
+                     "More: `examples/mobile/d.aln`, `ext/mobile/e.c`, `exp-mobile.md`.\n")))
          (r-sp (r13-exec (list runner script "--root" repo "--check")))
          (sp-err (nth 2 r-sp))
          (_7 (r13-assert (and (fx= (nth 0 r-sp) 1)
@@ -346,10 +347,14 @@
                               (r13-contains sp-err "[STALE-PATH] docs/orphan.md:4: pre-migration path 'verify/acr/'")
                               (r13-contains sp-err "[STALE-PATH] docs/orphan.md:5: pre-rename path 'lib/exp/mobile/'")
                               (r13-contains sp-err "[STALE-PATH] docs/orphan.md:5: pre-rename path 'bench/mobile/'")
-                              (r13-contains sp-err "[STALE-PATH] docs/orphan.md:5: pre-rename path 'tests/mobile/'"))
-               "sync-doc-hygiene catches all 7 stale pre-migration and pre-rename paths"
+                              (r13-contains sp-err "[STALE-PATH] docs/orphan.md:5: pre-rename path 'tests/mobile/'")
+                              (r13-contains sp-err "[STALE-PATH] docs/orphan.md:6: pre-rename path 'examples/mobile/'")
+                              (r13-contains sp-err "[STALE-PATH] docs/orphan.md:6: pre-rename path 'ext/mobile/'")
+                              (r13-contains sp-err "[STALE-PATH] docs/orphan.md:6: pre-rename path 'EXP-MOBILE.md'"))
+               "sync-doc-hygiene catches all 10 stale pre-migration and pre-rename paths"
                (cat (nth 1 r-sp) sp-err)))
-         (_wc (write-file (cat repo "/docs/orphan.md") "# Orphan\n\nClean.\n"))
+         (_wc (write-file (cat repo "/docs/orphan.md")
+                "# Orphan\n\nClean: `next/mobile/app.ts` and `context/mobile/view.ts` stay allowed.\n"))
          (r-end (r13-exec (list runner script "--root" repo "--check")))
          (_8 (r13-assert (fx= (nth 0 r-end) 0)
                "sync-doc-hygiene returns exit 0 once violations are removed"
@@ -544,10 +549,11 @@
                   "docs/assets/bench-verification.svg docs/assets/bench-tokens.svg docs/assets/bench-code-and-binary.svg; do "
                   "  cmp -s \"$root/$f\" \"$dst/$f\" || { echo \"MISMATCH:$f\" >&2; exit 1; }; "
                   "done; "
-                  "for p in \"$root\"/docs/assets/bench/*.svg; do "
+                  "cnt=0; for p in \"$dst\"/docs/assets/bench/*.svg; do "
                   "  bn=$(basename \"$p\"); "
-                  "  cmp -s \"$p\" \"$dst/docs/assets/bench/$bn\" || { echo \"MISMATCH:docs/assets/bench/$bn\" >&2; exit 1; }; "
-                  "done")
+                  "  cmp -s \"$root/docs/assets/bench/$bn\" \"$p\" || { echo \"MISMATCH:docs/assets/bench/$bn\" >&2; exit 1; }; "
+                  "  cnt=$((cnt+1)); "
+                  "done; [ \"$cnt\" -eq 114 ] || { echo \"COUNT:$cnt\" >&2; exit 1; }")
              (list root copy-root)))
          (_4 (r13-assert (fx= (nth 0 r-cmp) 0) "update-bench-docs 130-file byte parity" (nth 2 r-cmp)))
          (r-chk2 (r13-exec (list runner script "--root" copy-root "--check")))

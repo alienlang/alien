@@ -2178,6 +2178,9 @@ function xaAirDroppedUserFns(names, kept, locals, st, acc) {
 /**
  * Check user defs the reachability shake dropped (`-O1` name/arity checks, static types, `--strict-types`) like
  * `--no-shake` and `--jit-aln`; an explicit `(export ...)` list drops unexported defs in every mode, so it is skipped.
+ * The type pass also covers every function the dropped defs reach (in source order), so their callees' inferred
+ * results and body-proven bottom slots (`" ?bot:<fn>"`) match the whole-module pass: without them `(Ok "x")` left
+ * its error slot `any`, which no effect-annotated function type admits.
  */
 function xaAirCheckDroppedUserFns(mod1u, mod1s) {
   const names = xaCmodXcmfunord(mod1u);
@@ -2191,9 +2194,12 @@ function xaAirCheckDroppedUserFns(mod1u, mod1s) {
     if ((dead === null)) {
       return true;
     } else {
-      const _pre = xaO2PreCheckDefunsWith(dead, xaCmodXcmfuns(mod1u), xaCmodXcmglobs(mod1u), null, new Map());
+      const funs = xaCmodXcmfuns(mod1u);
+      const _pre = xaO2PreCheckDefunsWith(dead, funs, xaCmodXcmglobs(mod1u), null, new Map());
+      const seed = xaShakeSeedNames(dead, funs, null, null);
+      const reach = xaShakeFilterOrd(names, xaShakeBfsLoop(tail(seed), funs, head(seed)), null);
       const v = tail(tail(tail(mod1u)));
-      const _ty = xaInferTypesModOpts(xaCmodWithV(mod1u, mapPut(mapPut(v, 1n, dead), 4n, null)), true, null);
+      const _ty = xaInferTypesModOpts(xaCmodWithV(mod1u, mapPut(mapPut(v, 1n, reach), 4n, null)), true, null);
       return true;
     }
   }

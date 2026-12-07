@@ -14,8 +14,11 @@
   ;; Holds normalized descending terms, all in one order and variable space.
   (struct MPoly (variables int) (order sym) (terms Terms))
 
-  ;; Derived from a valid public policy and a bounded ring descriptor.
-  (struct Ring (limits p/CasLimits) (vars i64) (lex bool) (deg i64) (cap i64) (steps i64))
+  ;; The policy's integer ceilings (caps0, -caps0, caps2) in cas_poly's Bounds layout.
+  (type Caps (tuple int int int))
+
+  ;; Derived from a valid public policy and a bounded ring descriptor; caps caches the policy's integer ceilings.
+  (struct Ring (limits p/CasLimits) (vars i64) (lex bool) (deg i64) (cap i64) (steps i64) (caps Caps))
 
   ;; Sugar remembers the homogenized degree of each basis or divisor row.
   (struct Entry (terms Terms) (sugar i64))
@@ -50,11 +53,64 @@
   ;; Views the terms of a fully validated polynomial.
   (def- (terms-of a) ((x a)) -> Terms (mpoly-terms (checked x)))
 
+  ;; Mirrors cas_poly's fits?: a fixnum always fits a ceiling of at least 2^122 (caps2 >= 2^60).
+  (def- cap-fits? ((v int) (c Caps)) -> bool
+    (cond ((and (fixnump v) (not (fixnump (at c 2)))) t) ((>= v 0) (<= v (at c 0))) (t (>= v (at c 1)))))
+
+  ;; Mirrors cas_poly's bounded-times: nil exactly when |a b| exceeds the ceiling, rejected before multiplying.
+  (def- cap-times ((a int) (b int) (c Caps)) -> (? int)
+    (cond ((and (fixnump a) (fixnump b) (not (fixnump (at c 2)))) (* a b))
+          ((or (= a 0) (= b 0)) 0)
+          ((= a 1) (if (cap-fits? b c) b nil)) ((= b 1) (if (cap-fits? a c) a nil))
+          (t (let ((aa (q/iabs-int a)) (bb (q/iabs-int b)))
+               (if (or (and (<= aa (at c 2)) (<= bb (at c 2))) (<= aa (/ (at c 0) bb))) (* a b) nil)))))
+
+  ;; Mirrors cas_poly's bounded-plus: opposite signs never grow, same signs must fit.
+  (def- cap-plus ((a int) (b int) (c Caps)) -> (? int)
+    (cond ((and (fixnump a) (fixnump b) (not (fixnump (at c 2)))) (+ a b))
+          ((or (and (>= a 0) (<= b 0)) (and (<= a 0) (>= b 0))
+               (and (<= (q/iabs-int a) (at c 2)) (<= (q/iabs-int b) (at c 2))))
+           (+ a b))
+          ((<= (q/iabs-int a) (- (at c 0) (q/iabs-int b))) (+ a b))
+          (t nil)))
+
+  ;; Lifts a checked integer step into a Result with cas_poly's bit-limit error.
+  (defmacro cap-let (name expr body)
+    (list 'let (list (list name expr))
+      (list 'if (list 'integerp name) body (list 'r/Err "cas: coefficient bit limit"))))
+
+  ;; Checked a + b on coefficients that every path here keeps canonical and in range (validated at the public
+  ;; boundary, preserved by these checked operations): the value and failure of p/rat-add without revalidating
+  ;; both operands. Integer operands skip the denominator gcds.
+  (def- rsum ((g Ring) (a p/Rat) (b p/Rat)) -> (r/Result p/Rat str)
+    (let ((c (ring-caps g)) (d1 (q/rat-den a)) (d2 (q/rat-den b)))
+      (if (and (fixnump d1) (fx= d1 1) (fixnump d2) (fx= d2 1))
+        (cap-let n (cap-plus (q/rat-num a) (q/rat-num b) c) (r/Ok (q/rat-from-int n)))
+        (let* ((g0 (q/igcd d1 d2)) (u (/ d1 g0)) (v (/ d2 g0)))
+          (cap-let x (cap-times (q/rat-num a) v c)
+            (cap-let y (cap-times (q/rat-num b) u c)
+              (cap-let n (cap-plus x y c)
+                (let ((h (q/igcd n g0)))
+                  (cap-let d (cap-times u (/ d2 h) c) (q/rat-make (/ n h) d))))))))))
+
+  ;; Checked a * b with cross-cancellation, the value and failure of p/rat-mul on canonical in-range operands.
+  (def- rtimes ((g Ring) (a p/Rat) (b p/Rat)) -> (r/Result p/Rat str)
+    (let ((c (ring-caps g)) (n1 (q/rat-num a)) (n2 (q/rat-num b)) (d1 (q/rat-den a)) (d2 (q/rat-den b)))
+      (cond ((or (= n1 0) (= n2 0)) (r/Ok (q/rat-zero)))
+            ((and (fixnump d1) (fx= d1 1) (fixnump d2) (fx= d2 1)) (cap-let n (cap-times n1 n2 c) (r/Ok (q/rat-from-int n))))
+            (t (let ((g1 (q/igcd n1 d2)) (h (q/igcd n2 d1)))
+                 (cap-let n (cap-times (/ n1 g1) (/ n2 h) c)
+                   (cap-let d (cap-times (/ d1 h) (/ d2 g1) c) (q/rat-make n d))))))))
+
+  ;; Checked a / b for a nonzero canonical divisor, the value and failure of p/rat-div.
+  (def- rquot ((g Ring) (a p/Rat) (b p/Rat)) -> (r/Result p/Rat str)
+    (ok-let ((inv (q/rat-inv b))) (rtimes g a inv)))
+
   ;; Validates the number of variables and the two supported well-orders.
   (def- (ring a b c) ((lim a) (n b) (order c)) -> (r/Result Ring str)
     (ok-let ((pol (p/cas-limits-view lim)))
       (if (and (fixnump n) (fx>= (checked n) 1) (fx<= (checked n) (at pol 2)) (or (eq order 'lex) (eq order 'grevlex)))
-        (r/Ok (make-ring (checked lim) (checked n) (eq order 'lex) (at pol 0) (at pol 1) (at pol 3)))
+        (r/Ok (make-ring (checked lim) (checked n) (eq order 'lex) (at pol 0) (at pol 1) (at pol 3) (at pol 5)))
         (r/Err "cas: invalid polynomial ring"))))
 
   ;; Checks the tag independently of projections, including on parsed vectors.
@@ -123,7 +179,7 @@
           ((null ys) (if (fx<= (length xs) left) (r/Ok (rev-terms acc xs)) (r/Err "cas: term limit")))
           (t (let* ((x (car xs)) (y (car ys)) (d (mcmp (car x) (car y) g)))
                (cond ((fx= d 0)
-                      (ok-let ((v (p/rat-add (ring-limits g) (cdr x) (cdr y))))
+                      (ok-let ((v (rsum g (cdr x) (cdr y))))
                         (cond ((q/rat-zero-p v) (merge-terms (cdr xs) (cdr ys) g left acc))
                               ((fx= left 0) (r/Err "cas: term limit"))
                               (t (merge-terms (cdr xs) (cdr ys) g (fx- left 1) (cons (cons (car x) v) acc))))))
@@ -185,7 +241,7 @@
     (if (null xs) (r/Ok (reverse acc))
       (let* ((x (car xs)) (j (fx- (ring-vars g) 1)))
         (if (fx> (fx+ degree (md (car x) j 0)) (ring-deg g)) (r/Err "cas: monomial degree limit")
-          (ok-let ((v (p/rat-mul (ring-limits g) (cdr x) c)))
+          (ok-let ((v (rtimes g (cdr x) c)))
             (translate (cdr xs) delta degree c g (cons (cons (mono-op (car x) delta j 0 nil) v) acc)))))))
 
   ;; Multiplies one monomial at a time so no Cartesian intermediate is allocated.
@@ -227,7 +283,7 @@
   (def- cancel-lead ((xs Terms) (row Entry) (g Ring) (j i64) (sug i64)) -> (r/Result (tuple Terms Term i64) str)
     (let* ((head (car xs)) (ys (entry-terms row)) (lead (car ys))
            (delta (mono-op (car head) (car lead) j 1 nil)) (dd (md delta j 0)) (s (fx+ dd (entry-sugar row))))
-      (ok-let ((c (p/rat-div (ring-limits g) (cdr head) (cdr lead)))
+      (ok-let ((c (rquot g (cdr head) (cdr lead)))
                (product (translate (cdr ys) delta dd (q/rat-neg c) g nil))
                (next (merge-terms (cdr xs) product g (ring-cap g) nil)))
         (r/Ok (vec next (cons delta c) (if (fx> s sug) s sug))))))
@@ -282,14 +338,14 @@
   (def- lcm-den ((xs Terms) (acc int) (g Ring)) -> (r/Result int str)
     (if (null xs) (r/Ok acc)
       (let* ((d (q/rat-den (cdr (car xs)))) (s (/ d (q/igcd d acc))))
-        (ok-let ((z (p/rat-mul (ring-limits g) (q/rat-from-int acc) (q/rat-from-int s))))
+        (ok-let ((z (rtimes g (q/rat-from-int acc) (q/rat-from-int s))))
           (lcm-den (cdr xs) (q/rat-num z) g)))))
 
   ;; Scales coefficients without building identity monomials.
   (def- scale-terms ((xs Terms) (c p/Rat) (g Ring) (acc Terms)) -> (r/Result Terms str)
     (if (null xs) (r/Ok (reverse acc))
       (let ((head (car xs)))
-        (ok-let ((z (p/rat-mul (ring-limits g) (cdr head) c)))
+        (ok-let ((z (rtimes g (cdr head) c)))
           (scale-terms (cdr xs) c g (cons (cons (car head) z) acc))))))
 
   ;; Numerator content is meaningful after the positive common denominator has been applied.
@@ -302,7 +358,7 @@
       (ok-let ((d (lcm-den xs 1 g)) (zs (if (= d 1) (r/Ok xs) (scale-terms xs (q/rat-from-int d) g nil))))
         (let ((c (content zs 0)))
           (if (= c 1) (r/Ok zs)
-            (ok-let ((inv (p/rat-make (ring-limits g) 1 c))) (scale-terms zs inv g nil)))))))
+            (ok-let ((inv (q/rat-make 1 c))) (scale-terms zs inv g nil)))))))
 
   ;; Computes a primitive S-polynomial. The shared leading monomial is canceled before either shift.
   (def- spoly ((xs Terms) (ys Terms) (lcm Mono) (g Ring) (k i64)) -> (r/Result Terms str)

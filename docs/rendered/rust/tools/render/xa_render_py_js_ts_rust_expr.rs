@@ -1288,13 +1288,16 @@ pub fn xar_render_compound_expr(expr: Val, env: Val, stbl: Val, lang: Val) -> Va
     let hd = head(expr);
     let args = tail(expr);
     let hn = hd.to_string();
-    if al_truthy(&(xar_pjtr_m_str_in(hn, "let", "par-let", "let*", "mv-let", "bind", "case", "match", "recv-match"))) {
+    if (al_truthy(&(xar_pjtr_m_str_in(hn, "let", "par-let", "let*", "mv-let", "bind", "case", "match", "recv-match"))) ||
+        al_truthy(&(xar_monadic_form_p(expr)))) {
         if al_truthy(&(xar_str_eq2(lang, "js", "ts"))) {
             let bstr = xar_render_stmts(vec![expr], "ret", 1, env, stbl, lang, None);
             concat("(() => {\n", bstr, "})()")
         } else if (lang == "rust") {
             let bstr = xar_render_stmts(vec![expr], "ret", 1, env, stbl, lang, None);
             concat("{\n", bstr, "}")
+        } else if al_truthy(&(xar_monadic_form_p(expr))) {
+            xar_py_monadic_expr(expr, env, stbl)
         } else if al_truthy(&(xar_str_eq2(hn, "let", "par-let"))) {
             xar_py_let_expr(head(args), tail(args), env, stbl)
         } else if (hn == "let*") {
@@ -1915,7 +1918,8 @@ fn xar_render_compound_call(expr: Val, hd: Val, hn: String, args: Val, n: i64, e
         } else {
             concat("(", string_join(vals, ", "), ")")
         }
-    } else if al_truthy(&(xar_pjtr_m_str_in(hn, "let", "par-let", "let*", "mv-let", "bind", "progn", "with-arena", "cond", "case", "match", "recv-match", "lambda", "error", "catch-return", "return-val"))) {
+    } else if (al_truthy(&(xar_pjtr_m_str_in(hn, "let", "par-let", "let*", "mv-let", "bind", "progn", "with-arena", "cond", "case", "match", "recv-match", "lambda", "error", "catch-return", "return-val"))) ||
+        al_truthy(&(xar_monadic_form_p(expr)))) {
         xar_render_compound_expr(expr, env, stbl, lang)
     } else if al_truthy(&(xar_pjtr_m_str_in(hn, "mmap-file", "f64-vec-axpy", "f64-vec-set", "f32-vec-set", "f32-vec-dot", "f32-vec-add", "f32-vec-scale", "i32-vec-set", "i32-vec-add", "i32-vec-dot", "u8-vec-set", "u8-vec-find", "xa-jit-sandbox-stats", "xa-jit-sandbox-isolated", "unix-listen", "unix-accept", "unix-connect", "unix-read-line", "unix-write", "unix-close"))) {
         xar_pjtr_m_call_list(xar_env_lookup_str(hn, env, lang), args, env, stbl, lang)

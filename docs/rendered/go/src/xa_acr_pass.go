@@ -200,6 +200,8 @@ func xaAcrPHookInfo(nm any) any {
 			return []any{"rt_acr_exit_signal", "actors", 2}
 		} else if alEqual(b, "__acr_rt_demonitor") {
 			return []any{"rt_acr_demonitor", "actors", 1}
+		} else if alEqual(b, "__acr_rt_make_ref") {
+			return []any{"rt_acr_make_ref", "actors", 0}
 		} else if alEqual(b, "__acr_rt_monotonic_ns") {
 			return []any{"rt_acr_monotonic_ns", "io", 1}
 		} else if alEqual(b, "__acr_rt_tcp_listen") {

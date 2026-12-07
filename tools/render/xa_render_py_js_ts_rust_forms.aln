@@ -769,6 +769,148 @@
     ((xar-stmt-needs-block-p (car xs) wrap-arena) t)
     (t (xar-stmts-any-need-block-p (cdr xs) wrap-arena))))
 
+;; Return true when B is a valid 2-element `(var expr)` binding pair with a binder symbol.
+(def- xar-monadic-pair-bnd-p (b) -> bool
+  (and (pairp b) (pairp (cdr b)) (null (cddr b))
+       (symbolp (car b)) (not (null (car b))) (not (eq (car b) t))))
+
+;; Return true when BNDS is a proper list of valid `(var expr)` binding pairs.
+(def- xar-monadic-pair-bnds-p (bnds) -> bool
+  (cond
+    ((null bnds) t)
+    ((and (pairp bnds) (xar-monadic-pair-bnd-p (car bnds)))
+     (xar-monadic-pair-bnds-p (cdr bnds)))
+    (t nil)))
+
+;; Parse `(let-result|let-some [(C1 C2)] ((v e) ...) body...)`, returning `(values ok bnds body)`.
+(def- xar-monadic-parse-adt-let (args)
+  (if (not (pairp args))
+    (values nil nil nil)
+    (let* ((a0 (car args))
+           (rem (cdr args))
+           (has-ctors (and (pairp a0) (pairp (cdr a0)) (null (cddr a0))
+                           (symbolp (car a0)) (not (null (car a0))) (not (eq (car a0) t))
+                           (symbolp (cadr a0)) (not (null (cadr a0))) (not (eq (cadr a0) t)))))
+      (cond
+        (has-ctors
+         (if (and (pairp rem) (pairp (cdr rem)) (xar-proper-list-p (cdr rem)) (xar-monadic-pair-bnds-p (car rem)))
+           (values t (car rem) (cdr rem))
+           (values nil nil nil)))
+        ((and (pairp rem) (xar-proper-list-p rem) (xar-monadic-pair-bnds-p a0)) (values t a0 rem))
+        (t (values nil nil nil))))))
+
+;; Parse bare or module-qualified `os-let`, `os-try`, `let-result`, or `let-some` forms into `(values kind pfx bnds body)`.
+(def- xar-monadic-parse (expr)
+  (if (not (and (pairp expr) (symbolp (car expr))))
+    (values "" "" nil nil)
+    (bind (pfx bare) (xar-bare-head (str (car expr)))
+      (let ((args (cdr expr)))
+        (cond
+          ((equal bare "os-let")
+           (if (and (pairp args) (pairp (cdr args)) (xar-proper-list-p (cdr args)) (xar-monadic-pair-bnds-p (car args)))
+             (values "os-let" pfx (car args) (cdr args))
+             (values "" "" nil nil)))
+          ((equal bare "os-try")
+           (if (and (pairp args) (pairp (cdr args)) (xar-proper-list-p (cdr args)) (xar-monadic-pair-bnd-p (car args)))
+             (values "os-try" pfx (list (car args)) (cdr args))
+             (values "" "" nil nil)))
+          ((xar-str-eq2 bare "let-result" "let-some")
+           (bind (ok bnds body) (xar-monadic-parse-adt-let args)
+             (if ok (values bare pfx bnds body) (values "" "" nil nil))))
+          (t (values "" "" nil nil)))))))
+
+;; Return true when EXPR is a structurally valid bare or qualified `os-let`/`os-try`/`let-result`/`let-some` form.
+(def xar-monadic-form-p (expr) -> bool
+  (bind (kind _pfx _bnds _body) (xar-monadic-parse expr)
+    (fx> (len kind) 0)))
+
+;; Format the optional module qualifier prefix (`os::` in Rust, `os.` in Py/JS/TS, or `""` if bare).
+(def- xar-monadic-qual ((pfx str) env (lang str)) -> str
+  (if (fx= (len pfx) 0)
+    ""
+    (let* ((al (if (null env) nil (xar-env-aliases env)))
+           (ts-al (if (and (equal lang "ts") (not (null al)))
+                    (get al (cat "__ts_alias_" (string-downcase pfx)))
+                    nil))
+           (q (if (not (null ts-al)) ts-al (xar-fmt-mod-path pfx lang (xar-env-kw env)))))
+      (cat q (if (equal lang "rust") "::" ".")))))
+
+;; Wrap one rendered monadic RHS expression for `os-let`, `os-try`, `let-result`, or `let-some`.
+(def- xar-monadic-wrap-rhs ((kind str) (qual str) (rstr str) (lang str)) -> str
+  (cond
+    ((equal kind "os-let")
+     (cat qual (if (xar-is-camel lang) "osStep(" "os_step(") rstr ")"))
+    ((equal kind "os-try")
+     (cat qual (if (xar-is-camel lang) "osTry(" "os_try(") rstr ")"))
+    ((equal lang "rust")
+     (let ((needs-p (or (and (fx>= (len rstr) 3) (string-eq-at rstr 0 "if "))
+                        (and (fx> (len rstr) 0) (fx= (at rstr 0) 45)))))
+       (if needs-p (cat "(" rstr ")?") (cat rstr "?"))))
+    ((equal kind "let-result")
+     (cat (if (xar-is-camel lang) "unwrapOk(" "unwrap_ok(") rstr ")"))
+    (t
+     (cat (if (xar-is-camel lang) "unwrapSome(" "unwrap_some(") rstr ")"))))
+
+;; Allocate a sequential monadic binder, keeping `_` unrenamed in Python/Rust while deduplicating in JS/TS.
+(def- xar-monadic-alloc-var (vsym env (lang str))
+  (let ((dedup (if (and (symbolp vsym) (equal (str vsym) "_") (not (xar-str-eq2 lang "js" "ts"))) nil t)))
+    (xar-env-alloc-wild vsym env lang dedup)))
+
+;; Emit the one-line explanatory comment heading a flattened monadic binding block.
+(def- xar-monadic-comment ((kind str) (pad str) (lang str)) -> str
+  (let ((pfx (if (equal lang "py") "# " "// ")))
+    (cond
+      ((equal kind "os-let")
+       (cat pad pfx "os-let: sequential kernel requests (exits 1 on capability denial)\n"))
+      ((equal kind "let-result")
+       (cat pad pfx "let-result: short-circuits on Err\n"))
+      ((equal kind "let-some")
+       (cat pad pfx "let-some: short-circuits on None\n"))
+      (t ""))))
+
+;; Sequentially bind monadic `(var rhs)` pairs in `env` at indentation level `lvl`.
+(def- xar-monadic-emit-loop (bnds (kind str) (qual str) (lvl i64) env stbl (lang str) acc)
+  (if (null bnds)
+    (values env (bytes-concat (reverse acc)))
+    (let* ((b (car bnds))
+           (vsym (car b))
+           (rhs (cadr b))
+           (rstr (xar-render-expr rhs env stbl lang))
+           (wrapped (xar-monadic-wrap-rhs kind qual rstr lang)))
+      (bind (nm env2) (xar-monadic-alloc-var vsym env lang)
+        (let* ((pad (xar-lang-indent lang lvl))
+               (line (xar-emit-let-line nm wrapped nil nil pad lang)))
+          (xar-monadic-emit-loop (cdr bnds) kind qual lvl env2 stbl lang (cons line acc)))))))
+
+;; Flatten `os-let`, `os-try`, `let-result`, or `let-some` into sequential statements at level `lvl`.
+(def- xar-render-monadic-stmt (expr mode (lvl i64) env stbl (lang str) acc)
+  (bind (kind pfx bnds body) (xar-monadic-parse expr)
+    (let* ((qual (xar-monadic-qual pfx env lang))
+           (pad (xar-lang-indent lang lvl))
+           (cmt (if (null bnds) "" (xar-monadic-comment kind pad lang))))
+      (bind (env2 bstr) (xar-monadic-emit-loop bnds kind qual lvl env stbl lang nil)
+        (let ((hdr (cat cmt bstr)))
+          (xar-render-stmts body mode lvl env2 stbl lang
+            (if (fx= (len hdr) 0) acc (cons hdr acc))))))))
+
+;; Lower expression-position monadic bindings in Python into nested immediately invoked lambdas.
+(def- xar-py-monadic-expr-loop (bnds (kind str) (qual str) body env stbl)
+  (if (null bnds)
+    (xar-render-progn-expr body env stbl "py")
+    (let* ((b (car bnds))
+           (vsym (car b))
+           (rhs (cadr b))
+           (rstr (xar-render-expr rhs env stbl "py"))
+           (wrapped (xar-monadic-wrap-rhs kind qual rstr "py")))
+      (bind (nm env2) (xar-env-alloc-wild vsym env "py" t)
+        (let ((inner (xar-py-monadic-expr-loop (cdr bnds) kind qual body env2 stbl)))
+          (xar-py-fmt-iife-lambda nm inner wrapped))))))
+
+;; Lower expression-position `os-let`/`os-try`/`let-result`/`let-some` in Python via nested lambdas.
+(def xar-py-monadic-expr (expr env stbl)
+  (bind (kind pfx bnds body) (xar-monadic-parse expr)
+    (xar-py-monadic-expr-loop bnds kind (xar-monadic-qual pfx env "py") body env stbl)))
+
 ;; Return true when a non-tail statement emits block-level local declarations that need `{ ... }`
 ;; scoping in brace-delimited targets (JS/TS/Rust/Go) to avoid duplicate bindings across siblings.
 (def xar-stmt-needs-block-p (expr wrap-arena)
@@ -777,7 +919,8 @@
       (cond
         ((or (equal hn "let") (equal hn "par-let") (equal hn "let*")
              (equal hn "mv-let") (equal hn "bind") (equal hn "->>")
-             (equal hn "match") (equal hn "case") (equal hn "recv-match"))
+             (equal hn "match") (equal hn "case") (equal hn "recv-match")
+             (xar-monadic-form-p expr))
          t)
         ((equal hn "progn") (xar-stmts-any-need-block-p (cdr expr) wrap-arena))
         ((and wrap-arena (equal hn "with-arena"))
@@ -946,6 +1089,8 @@
                          ((fx= (xar-proper-list-len vals) 0) "()")
                          (t (cat "(" (string-join vals ", ") ")")))))
                 (bytes-concat (reverse (cons (xar-emit-ret-str vstr mode lvl lang) acc)))))
+             ((and (null (get (xar-env-rmap env) hn)) (xar-monadic-form-p cur))
+              (xar-render-monadic-stmt cur mode lvl env stbl lang acc))
              (t
               (let ((estr (xar-render-expr cur env stbl lang)))
                 (bytes-concat (reverse (cons (xar-emit-ret-str estr mode lvl lang) acc))))))))

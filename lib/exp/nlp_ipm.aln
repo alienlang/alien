@@ -1,0 +1,619 @@
+;;; Primal-dual interior-point NLP solver: slack reformulation, monotone barrier schedule, inertia-corrected LDL^T and filter line search.
+(module exp.nlp_ipm
+  (import result :as r)
+  (import exp.nlp_core :as c)
+  (import exp.nlp_linalg :as la)
+  (import exp.ml.math_pure :as mp)
+  (export nlp-solve-ipm)
+
+  ;; Module-private scalar helpers keep the unboxed f64 calling convention on these hot paths.
+  ;; True for every finite double including +-DBL_MAX: x - x is exactly 0 then, and NaN for NaN or an infinity.
+  (def- finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; Absolute value that maps -0.0 to 0.0.
+  (def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) (f64+ x 0.0)))
+
+  ;; Larger of two doubles; a NaN first argument yields the second.
+  (def- maxf ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+  ;; Smaller of two doubles; a NaN first argument yields the second.
+  (def- minf ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
+
+  ;; Dot product of n lanes at the given offsets in index order (private, so the f64 result stays unboxed).
+  (def- dot ((a &f64-vec) (a0 i64) (b &f64-vec) (b0 i64) (n i64)) -> f64 (dot-from a a0 b b0 0 n 0.0))
+
+  ;; Accumulates a[a0+k] * b[b0+k] for k in [k, n).
+  (def- dot-from ((a &f64-vec) (a0 i64) (b &f64-vec) (b0 i64) (k i64) (n i64) (acc f64)) -> f64
+    (if (fx>= k n) acc
+      (dot-from a a0 b b0 (fx+ k 1) n (f64+ acc (f64* (f64-vec-ref a (fx+ a0 k)) (f64-vec-ref b (fx+ b0 k)))))))
+
+  ;; Fresh copy of n lanes of src starting at off.
+  (def- copy-v ((src &f64-vec) (off i64) (n i64)) -> !f64-vec (copy-into src off (f64-vec-make n 0.0) 0 n))
+
+  ;; Copies lanes [i, n) from offset off.
+  (def- copy-into ((src &f64-vec) (off i64) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) out (copy-into src off (f64-vec-set out i (f64-vec-ref src (fx+ off i))) (fx+ i 1) n)))
+
+  ;; z = A^T y for a row-major m*n matrix.
+  (def- mat-t ((a &f64-vec) (y &f64-vec) (m i64) (n i64)) -> !f64-vec (mat-t-into a y (f64-vec-make n 0.0) 0 m n))
+
+  ;; Fills lane j of A^T y by a sequential row scan.
+  (def- mat-t-into ((a &f64-vec) (y &f64-vec) (out !f64-vec) (j i64) (m i64) (n i64)) -> !f64-vec
+    (if (fx>= j n) out (mat-t-into a y (f64-vec-set out j (col-dot a y 0 j m n 0.0)) (fx+ j 1) m n)))
+
+  ;; Accumulates column j of A^T y.
+  (def- col-dot ((a &f64-vec) (y &f64-vec) (i i64) (j i64) (m i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i m) acc (col-dot a y (fx+ i 1) j m n (f64+ acc (f64* (f64-vec-ref a (fx+ (fx* i n) j)) (f64-vec-ref y i))))))
+
+  ;; Infinity norm (sum = nil) or l1 norm (sum = t) by a left-to-right scan.
+  (def- norm-from ((v &f64-vec) (i i64) (n i64) (acc f64) (sum bool)) -> f64
+    (if (fx>= i n) acc
+      (let ((a (absf (f64-vec-ref v i)))) (norm-from v (fx+ i 1) n (if sum (f64+ acc a) (maxf acc a)) sum))))
+
+  ;; Infinity norm.
+  (def- inf-norm ((v &f64-vec)) -> f64 (norm-from v 0 (f64-vec-len v) 0.0 nil))
+
+  ;; l1 norm.
+  (def- l1-norm ((v &f64-vec)) -> f64 (norm-from v 0 (f64-vec-len v) 0.0 t))
+
+  ;; Overflow-safe midpoint.
+  (def- mid ((a f64) (b f64)) -> f64 (f64+ (f64* 0.5 a) (f64* 0.5 b)))
+
+  ;; Evaluated primal point: x, slacks, objective, constraints [ceq; cin], gradient and Jacobian (empty until accepted).
+  (struct Pt (x f64-vec) (s f64-vec) (f f64) (cv f64-vec) (g f64-vec) (jac f64-vec))
+
+  ;; Dual variables: constraint multipliers [yE; yI], bound multipliers and slack multipliers.
+  (struct Du (y f64-vec) (zl f64-vec) (zu f64-vec) (v f64-vec))
+
+  ;; Constants: parts, objective scale, tolerance, budget, dimensions, filter bounds, and per-lane fixed flags and
+  ;; barrier bounds (computed once per solve).
+  (struct Env (p c/Parts) (sf f64) (tol f64) (maxit i64) (n i64) (meq i64) (mineq i64) (tmax f64) (tmin f64)
+    (fixed i64-vec) (bl f64-vec) (bu f64-vec) (lo f64-vec) (hi f64-vec))
+
+  ;; Iteration state: point, duals, barrier parameter, filter, last Hessian shift and counters.
+  (struct St (pt Pt) (du Du) (mu f64) (filter (list (pair f64 f64))) (dw f64) (k i64))
+
+  ;; Primal-dual search direction in all blocks.
+  (struct Dir (dx f64-vec) (ds f64-vec) (dy f64-vec) (dzl f64-vec) (dzu f64-vec) (dv f64-vec))
+
+  ;; Row-major entry index.
+  (def- ix ((i i64) (j i64) (n i64)) -> i64 (fx+ (fx* i n) j))
+
+  ;; A variable is fixed (held at its finite bound, outside the barrier) exactly when no finite double lies strictly
+  ;; inside its box: l = u, adjacent doubles, or [DBL_MAX, +inf] and [-inf, -DBL_MAX].
+  (def- fixed-lane? ((lo f64-vec) (hi f64-vec) (i i64)) -> bool
+    (let ((l (f64-vec-ref lo i)) (u (f64-vec-ref hi i)))
+      (cond ((and (finite? l) (finite? u)) (let ((m (mid l u))) (or (not (f64< l m)) (not (f64< m u)))))
+        ((finite? l) (f64= l 1.7976931348623157e308))
+        ((finite? u) (f64= u -1.7976931348623157e308))
+        (t nil))))
+
+  ;; Fixed flags (1 or 0) and barrier bounds, which are -inf/+inf for absent bounds and fixed lanes.
+  (def- barrier-bounds ((lo f64-vec) (hi f64-vec) (fl !i64-vec) (bl !f64-vec) (bu !f64-vec) (i i64))
+      -> (tuple i64-vec f64-vec f64-vec)
+    (if (fx>= i (f64-vec-len lo)) (let (((o (tuple i64-vec f64-vec f64-vec)) (vec fl bl bu))) o)
+      (let ((fx (fixed-lane? lo hi i)) (inf (c/inf-f64)))
+        (barrier-bounds lo hi (i64-vec-set fl i (if fx 1 0)) (f64-vec-set bl i (if fx (f64- 0.0 inf) (f64-vec-ref lo i)))
+          (f64-vec-set bu i (if fx inf (f64-vec-ref hi i))) (fx+ i 1)))))
+
+  ;; Whether variable i is fixed (precomputed).
+  (def- fixed? ((e Env) (i i64)) -> bool (fx= (i64-vec-ref (env-fixed e) i) 1))
+
+  ;; Barrier lower bound of variable i: -inf when absent or fixed.
+  (def- lo-of ((e Env) (i i64)) -> f64 (f64-vec-ref (env-bl e) i))
+
+  ;; Barrier upper bound of variable i: +inf when absent or fixed.
+  (def- hi-of ((e Env) (i i64)) -> f64 (f64-vec-ref (env-bu e) i))
+
+  ;; IPOPT bound push: moves x at least min(1e-2*max(1,|b|), 1e-2*(u-l)) inside each finite bound. When that push rounds
+  ;; back onto the bound or overflows, the midpoint toward the other bound (or toward +-DBL_MAX) is used, which is strictly
+  ;; inside because the lane is not fixed. Fixed lanes take their finite bound.
+  (def- push-into ((e Env) (x f64-vec) (out !f64-vec) (i i64)) -> !f64-vec
+    (if (fx>= i (env-n e)) out
+      (let* ((l (f64-vec-ref (env-lo e) i)) (u (f64-vec-ref (env-hi e) i)) (w (f64- u l)) (v (f64-vec-ref x i))
+             (big 1.7976931348623157e308)
+             (pl (if (finite? l) (minf (f64* 0.01 (maxf 1.0 (absf l))) (f64* 0.01 w)) 0.0))
+             (pu (if (finite? u) (minf (f64* 0.01 (maxf 1.0 (absf u))) (f64* 0.01 w)) 0.0))
+             (lp (let ((t1 (f64+ l pl))) (if (and (finite? t1) (f64< l t1)) t1 (mid l (if (finite? u) u big)))))
+             (up (let ((t2 (f64- u pu))) (if (and (finite? t2) (f64< t2 u)) t2 (mid (if (finite? l) l (f64- 0.0 big)) u))))
+             (a (if (finite? l) (maxf v lp) v)) (b (if (finite? u) (minf a up) a)))
+        (push-into e x (f64-vec-set out i (cond ((not (fixed? e i)) b) ((finite? l) l) (t u))) (fx+ i 1)))))
+
+  ;; Initial slacks max(cI(x), 1e-2 * max(1, |cI|)) keep every slack strictly positive.
+  (def- init-s ((cv f64-vec) (meq i64) (mineq i64) (out !f64-vec) (j i64)) -> !f64-vec
+    (if (fx>= j mineq) out
+      (let ((v (f64-vec-ref cv (fx+ meq j)))) (init-s cv meq mineq (f64-vec-set out j (maxf v (f64* 0.01 (maxf 1.0 (absf v))))) (fx+ j 1)))))
+
+  ;; Unit multipliers on finite barrier bounds, zero on absent or fixed ones.
+  (def- init-z ((e Env) (lower bool) (out !f64-vec) (i i64)) -> !f64-vec
+    (if (fx>= i (env-n e)) out (init-z e lower (f64-vec-set out i (if (finite? (if lower (lo-of e i) (hi-of e i))) 1.0 0.0)) (fx+ i 1))))
+
+  ;; Fixed lanes take the bound multipliers that zero their stationarity residual: zl = max(r, 0), zu = max(-r, 0).
+  (def- fixed-duals ((e Env) (pt Pt) (du Du)) -> Du
+    (let ((gl (grad-lag e pt (du-y du))) (n (env-n e)))
+      (make-du (du-y du) (patch-z e gl (du-zl du) 1.0 (f64-vec-make n 0.0) 0) (patch-z e gl (du-zu du) -1.0 (f64-vec-make n 0.0) 0) (du-v du))))
+
+  ;; Copies z, replacing fixed lanes by max(sign * r, 0).
+  (def- patch-z ((e Env) (gl f64-vec) (z f64-vec) (sign f64) (out !f64-vec) (i i64)) -> f64-vec
+    (if (fx>= i (env-n e)) out
+      (patch-z e gl z sign (f64-vec-set out i (if (fixed? e i) (maxf 0.0 (f64* sign (f64-vec-ref gl i))) (f64-vec-ref z i))) (fx+ i 1))))
+
+  ;; Objective and constraints at a trial point; gradient and Jacobian are filled on acceptance.
+  (def- trial ((e Env) (x f64-vec) (s f64-vec)) -> (r/Result Pt str)
+    (match (c/eval-obj (env-p e) x)
+      ((r/Err er) (r/Err er))
+      ((r/Ok f) (match (c/eval-cons (env-p e) x)
+                  ((r/Err er) (r/Err er))
+                  ((r/Ok cv) (r/Ok (make-pt x s f cv (f64-vec-make 0 0.0) (f64-vec-make 0 0.0))))))))
+
+  ;; Adds gradient and Jacobian to an accepted point.
+  (def- complete ((e Env) (pt Pt)) -> (r/Result Pt str)
+    (match (c/eval-grad (env-p e) (pt-x pt))
+      ((r/Err er) (r/Err er))
+      ((r/Ok g) (match (c/eval-jac (env-p e) (pt-x pt))
+                  ((r/Err er) (r/Err er))
+                  ((r/Ok j) (r/Ok (make-pt (pt-x pt) (pt-s pt) (pt-f pt) (pt-cv pt) g j)))))))
+
+  ;; l1 norm of [cE; cI - s].
+  (def- theta ((e Env) (pt Pt)) -> f64 (theta-from pt (env-meq e) 0 (f64-vec-len (pt-cv pt)) 0.0))
+
+  ;; Accumulates |cE_i| and |cI_j - s_j|.
+  (def- theta-from ((pt Pt) (meq i64) (i i64) (m i64) (acc f64)) -> f64
+    (if (fx>= i m) acc
+      (let ((v (if (fx< i meq) (f64-vec-ref (pt-cv pt) i) (f64- (f64-vec-ref (pt-cv pt) i) (f64-vec-ref (pt-s pt) (fx- i meq))))))
+        (theta-from pt meq (fx+ i 1) m (f64+ acc (absf v))))))
+
+  ;; Sum of logs of the distances to finite bounds and of the slacks.
+  (def- log-sum ((e Env) (pt Pt) (i i64) (acc f64)) -> f64
+    (if (fx>= i (env-n e)) (slack-logs (pt-s pt) 0 (f64-vec-len (pt-s pt)) acc)
+      (let* ((v (f64-vec-ref (pt-x pt) i)) (l (lo-of e i)) (u (hi-of e i))
+             (a (if (finite? l) (mp/log (f64- v l)) 0.0)) (b (if (finite? u) (mp/log (f64- u v)) 0.0)))
+        (log-sum e pt (fx+ i 1) (f64+ acc (f64+ a b))))))
+
+  ;; Adds the slack logarithms.
+  (def- slack-logs ((s f64-vec) (j i64) (m i64) (acc f64)) -> f64
+    (if (fx>= j m) acc (slack-logs s (fx+ j 1) m (f64+ acc (mp/log (f64-vec-ref s j))))))
+
+  ;; Barrier objective sf*f - mu * sum log(distances).
+  (def- phi ((e Env) (pt Pt) (mu f64)) -> f64 (f64- (f64* (env-sf e) (pt-f pt)) (f64* mu (log-sum e pt 0 0.0))))
+
+  ;; Directional derivative of the barrier objective along (dx, ds).
+  (def- dphi ((e Env) (pt Pt) (mu f64) (d Dir)) -> f64
+    (f64+ (f64* (env-sf e) (dot (pt-g pt) 0 (dir-dx d) 0 (env-n e))) (f64* mu (dbar e pt d 0 0.0))))
+
+  ;; Derivative of -sum log terms along the direction.
+  (def- dbar ((e Env) (pt Pt) (d Dir) (i i64) (acc f64)) -> f64
+    (if (fx>= i (env-n e)) (dslack (pt-s pt) (dir-ds d) 0 (f64-vec-len (pt-s pt)) acc)
+      (let* ((v (f64-vec-ref (pt-x pt) i)) (dx (f64-vec-ref (dir-dx d) i)) (l (lo-of e i)) (u (hi-of e i))
+             (a (if (finite? l) (f64/ (f64- 0.0 dx) (f64- v l)) 0.0)) (b (if (finite? u) (f64/ dx (f64- u v)) 0.0)))
+        (dbar e pt d (fx+ i 1) (f64+ acc (f64+ a b))))))
+
+  ;; Slack part of the barrier derivative.
+  (def- dslack ((s f64-vec) (ds f64-vec) (j i64) (m i64) (acc f64)) -> f64
+    (if (fx>= j m) acc (dslack s ds (fx+ j 1) m (f64- acc (f64/ (f64-vec-ref ds j) (f64-vec-ref s j))))))
+
+  ;; Primal Hessian shift Sigma_x = zl/(x-l) + zu/(u-x) for lane i.
+  (def- sigma-x ((e Env) (pt Pt) (du Du) (i i64)) -> f64
+    (let* ((v (f64-vec-ref (pt-x pt) i)) (l (lo-of e i)) (u (hi-of e i)))
+      (f64+ (if (finite? l) (f64/ (f64-vec-ref (du-zl du) i) (f64- v l)) 0.0)
+        (if (finite? u) (f64/ (f64-vec-ref (du-zu du) i) (f64- u v)) 0.0))))
+
+  ;; Barrier gradient in x minus J^T y: the condensed primal residual.
+  (def- rx ((e Env) (pt Pt) (du Du) (mu f64) (w !f64-vec) (i i64)) -> f64-vec
+    (if (fx>= i (env-n e)) w
+      (let* ((v (f64-vec-ref (pt-x pt) i)) (l (lo-of e i)) (u (hi-of e i))
+             (b (f64+ (if (finite? l) (f64/ (f64- 0.0 mu) (f64- v l)) 0.0) (if (finite? u) (f64/ mu (f64- u v)) 0.0))))
+        (rx e pt du mu (f64-vec-set w i (f64+ (f64-vec-ref w i) b)) (fx+ i 1)))))
+
+  ;; sf*g - J^T y without barrier terms.
+  (def- grad-lag ((e Env) (pt Pt) (y f64-vec)) -> !f64-vec
+    (f64-vec-axpy -1.0 (mat-t (pt-jac pt) y (fx+ (env-meq e) (env-mineq e)) (env-n e)) (f64-vec-scale (pt-g pt) (env-sf e))))
+
+  ;; Writes W + Sigma_x into the x block and the Jacobian into the constraint rows and columns.
+  (def- fill-k ((e Env) (pt Pt) (du Du) (w f64-vec) (k !f64-vec) (i i64) (j i64) (nn i64)) -> !f64-vec
+    (let ((n (env-n e)) (m (fx+ (env-meq e) (env-mineq e))))
+      (cond ((fx>= i n) (fill-j e (pt-jac pt) k 0 0 n m nn))
+        ((fx>= j n) (fill-k e pt du w k (fx+ i 1) 0 nn))
+        (t (fill-k e pt du w (f64-vec-set k (ix i j nn) (cond ((or (fixed? e i) (fixed? e j)) (if (fx= i j) 1.0 0.0))
+                                                             (t (f64+ (f64-vec-ref w (ix i j n)) (if (fx= i j) (sigma-x e pt du i) 0.0)))))
+             i (fx+ j 1) nn)))))
+
+  ;; Places J (m*n) below and its transpose to the right of the x block.
+  (def- fill-j ((e Env) (jac f64-vec) (k !f64-vec) (r i64) (j i64) (n i64) (m i64) (nn i64)) -> !f64-vec
+    (cond ((fx>= r m) k)
+      ((fx>= j n) (fill-j e jac k (fx+ r 1) 0 n m nn))
+      (t (let ((v (if (fixed? e j) 0.0 (f64-vec-ref jac (ix r j n)))))
+           (fill-j e jac (f64-vec-set (f64-vec-set k (ix (fx+ n r) j nn) v) (ix j (fx+ n r) nn) v) r (fx+ j 1) n m nn)))))
+
+  ;; Applies the shifts: +dw on the x diagonal, -dc on equality rows, -1/(Sigma_s+dw)-dc on inequality rows.
+  (def- shift ((e Env) (pt Pt) (du Du) (k !f64-vec) (dw f64) (dc f64) (i i64) (nn i64)) -> !f64-vec
+    (let ((n (env-n e)) (meq (env-meq e)))
+      (cond ((fx>= i nn) k)
+        ((fx< i n) (shift e pt du (f64-vec-set k (ix i i nn) (f64+ (f64-vec-ref k (ix i i nn)) (if (fixed? e i) 0.0 dw))) dw dc (fx+ i 1) nn))
+        ((fx< i (fx+ n meq)) (shift e pt du (f64-vec-set k (ix i i nn) (f64- 0.0 dc)) dw dc (fx+ i 1) nn))
+        (t (let* ((j (fx- i (fx+ n meq))) (ds (f64+ (sigma-s pt du j) dw)))
+             (shift e pt du (f64-vec-set k (ix i i nn) (f64- (f64/ -1.0 ds) dc)) dw dc (fx+ i 1) nn))))))
+
+  ;; Slack Hessian shift v/s.
+  (def- sigma-s ((pt Pt) (du Du) (j i64)) -> f64 (f64/ (f64-vec-ref (du-v du) j) (f64-vec-ref (pt-s pt) j)))
+
+  ;; Symmetric equilibration factors 1/sqrt(max_j |K_ij|): the congruence S K S keeps the inertia and bounds entries by 1.
+  (def- equil ((k f64-vec) (nn i64) (out !f64-vec) (i i64)) -> f64-vec
+    (if (fx>= i nn) out
+      (let ((m (row-max k i 0 nn 0.0))) (equil k nn (f64-vec-set out i (if (f64> m 0.0) (f64/ 1.0 (f64sqrt m)) 1.0)) (fx+ i 1)))))
+
+  ;; Largest magnitude in row i.
+  (def- row-max ((k &f64-vec) (i i64) (j i64) (nn i64) (acc f64)) -> f64
+    (if (fx>= j nn) acc (row-max k i (fx+ j 1) nn (maxf acc (absf (f64-vec-ref k (ix i j nn)))))))
+
+  ;; Applies S K S in place.
+  (def- congruence ((k !f64-vec) (sc f64-vec) (i i64) (j i64) (nn i64)) -> !f64-vec
+    (cond ((fx>= i nn) k)
+      ((fx>= j nn) (congruence k sc (fx+ i 1) 0 nn))
+      (t (congruence (f64-vec-set k (ix i j nn) (f64* (f64* (f64-vec-ref sc i) (f64-vec-ref sc j)) (f64-vec-ref k (ix i j nn)))) sc i (fx+ j 1) nn))))
+
+  ;; Equilibrated factorization with the requested shifts: (factor, scaling, status 0 correct / 1 wrong / 2 singular).
+  (def- try-factor ((e Env) (pt Pt) (du Du) (base f64-vec) (dw f64) (dc f64)) -> (r/Result (tuple la/Ldl f64-vec i64) str)
+    (let* ((m (fx+ (env-meq e) (env-mineq e))) (size (fx+ (env-n e) m))
+           (k (shift e pt du (copy-v base 0 (fx* size size)) dw 0.0 0 size)) (sc (equil k size (f64-vec-make size 0.0) 0)))
+      (match (la/ldl-factor (reg-dc (congruence (copy-v k 0 (fx* size size)) sc 0 0 size) (env-n e) size dc) size 1.0e-13)
+        ((r/Err er) (r/Err er))
+        ((r/Ok f) (let* ((in (la/ldl-inertia f)) (st (cond ((and (fx= (at in 0) (env-n e)) (fx= (at in 1) m)) 0) ((fx> (at in 2) 0) 2) (t 1)))
+                         ((o (tuple la/Ldl f64-vec i64)) (vec f sc st)))
+                    (r/Ok o))))))
+
+  ;; Subtracts dc from the constraint diagonal of the equilibrated matrix, so the original-coordinate shift is dc times
+  ;; each row's squared scale (rank loss in rows of any magnitude is regularized alike).
+  (def- reg-dc ((k !f64-vec) (i i64) (nn i64) (dc f64)) -> !f64-vec
+    (if (fx>= i nn) k (reg-dc (f64-vec-set k (ix i i nn) (f64- (f64-vec-ref k (ix i i nn)) dc)) (fx+ i 1) nn dc)))
+
+  ;; Solves K x = b through the equilibrated factor: x = S (S K S)^-1 S b.
+  (def- scaled-solve ((f la/Ldl) (sc f64-vec) (b f64-vec) (nn i64)) -> f64-vec
+    (f64-vec-mul sc (la/ldl-solve f (f64-vec-mul sc b) nn 1.0e-13)))
+
+  ;; Inertia correction (IPOPT IC): grow dw until the reduced Hessian is positive definite; dc handles rank loss.
+  (def- correct ((e Env) (pt Pt) (du Du) (base f64-vec) (mu f64) (dlast f64)) -> (r/Result (tuple la/Ldl f64-vec f64 f64) str)
+    (let ((dc0 (f64* 1.0e-8 (f64sqrt (f64sqrt mu)))) (dw0 (if (f64= dlast 0.0) 1.0e-4 (maxf 1.0e-20 (f64/ dlast 3.0)))))
+      (match (try-factor e pt du base 0.0 0.0)
+        ((r/Ok fr) (if (fx= (at fr 2) 0) (let (((o (tuple la/Ldl f64-vec f64 f64)) (vec (at fr 0) (at fr 1) 0.0 0.0))) (r/Ok o))
+                     (grow e pt du base (if (fx= (at fr 2) 2) dc0 0.0) dw0 dlast 0)))
+        ((r/Err _) (grow e pt du base dc0 dw0 dlast 0)))))
+
+  ;; Increases dw by 100x (first time) or 8x until the inertia is correct or dw exceeds 1e40; a persisting zero pivot
+  ;; instead raises dc tenfold (from 1e-8, up to 1e-2) at the same dw.
+  (def- grow ((e Env) (pt Pt) (du Du) (base f64-vec) (dc f64) (dw f64) (dlast f64) (k i64)) -> (r/Result (tuple la/Ldl f64-vec f64 f64) str)
+    (if (or (f64> dw 1.0e40) (fx> k 80)) (r/Err "nlp: inertia correction failed")
+      (let ((next (f64* dw (if (f64= dlast 0.0) 100.0 8.0))))
+        (match (try-factor e pt du base dw dc)
+          ((r/Err _) (grow e pt du base (maxf dc 1.0e-8) next dlast (fx+ k 1)))
+          ((r/Ok fr) (cond ((fx= (at fr 2) 0) (let (((o (tuple la/Ldl f64-vec f64 f64)) (vec (at fr 0) (at fr 1) dw dc))) (r/Ok o)))
+                       ((and (fx= (at fr 2) 2) (f64< dc 1.0e-2)) (grow e pt du base (maxf 1.0e-8 (f64* 10.0 dc)) dw dlast (fx+ k 1)))
+                       (t (grow e pt du base dc next dlast (fx+ k 1)))))))))
+
+  ;; Right-hand side [-rx; -cE; -(cI - s) - rs/Ds] of the condensed system.
+  (def- rhs ((e Env) (pt Pt) (du Du) (mu f64) (dw f64) (rxv f64-vec) (out !f64-vec) (i i64)) -> !f64-vec
+    (let ((n (env-n e)) (meq (env-meq e)) (m (fx+ (env-meq e) (env-mineq e))))
+      (cond ((fx>= i (fx+ n m)) out)
+        ((fx< i n) (rhs e pt du mu dw rxv (f64-vec-set out i (if (fixed? e i) 0.0 (f64- 0.0 (f64-vec-ref rxv i)))) (fx+ i 1)))
+        ((fx< i (fx+ n meq)) (rhs e pt du mu dw rxv (f64-vec-set out i (f64- 0.0 (f64-vec-ref (pt-cv pt) (fx- i n)))) (fx+ i 1)))
+        (t (let* ((j (fx- i (fx+ n meq))) (sj (f64-vec-ref (pt-s pt) j)) (rs (f64- (f64-vec-ref (du-y du) (fx+ meq j)) (f64/ mu sj)))
+                  (cres (f64- (f64-vec-ref (pt-cv pt) (fx+ meq j)) sj)))
+             (rhs e pt du mu dw rxv (f64-vec-set out i (f64- (f64- 0.0 cres) (f64/ rs (f64+ (sigma-s pt du j) dw)))) (fx+ i 1)))))))
+
+  ;; Recovers ds, dy and the bound-multiplier steps from the condensed solution (dx, -dyE, -dyI).
+  (def- recover ((e Env) (pt Pt) (du Du) (mu f64) (dw f64) (sol f64-vec)) -> Dir
+    (let* ((n (env-n e)) (meq (env-meq e)) (mi (env-mineq e)) (m (fx+ meq mi)) (dx (copy-v sol 0 n))
+           (dy (f64-vec-scale (copy-v sol n m) -1.0)) (ds (slack-step pt du mu dw sol n meq (f64-vec-make mi 0.0) 0 mi)))
+      (make-dir dx ds dy (zstep e pt du mu dx t (f64-vec-make n 0.0) 0) (zstep e pt du mu dx nil (f64-vec-make n 0.0) 0)
+        (vstep pt du mu ds (f64-vec-make mi 0.0) 0 mi))))
+
+  ;; ds = (-rs + q)/Ds with q = -dyI.
+  (def- slack-step ((pt Pt) (du Du) (mu f64) (dw f64) (sol f64-vec) (n i64) (meq i64) (out !f64-vec) (j i64) (mi i64)) -> f64-vec
+    (if (fx>= j mi) out
+      (let* ((sj (f64-vec-ref (pt-s pt) j)) (rs (f64- (f64-vec-ref (du-y du) (fx+ meq j)) (f64/ mu sj)))
+             (q (f64-vec-ref sol (fx+ n (fx+ meq j)))))
+        (slack-step pt du mu dw sol n meq (f64-vec-set out j (f64/ (f64- q rs) (f64+ (sigma-s pt du j) dw))) (fx+ j 1) mi))))
+
+  ;; Bound multiplier step: dzl = mu/(x-l) - zl - zl/(x-l) dx (lower) or dzu = mu/(u-x) - zu + zu/(u-x) dx (upper).
+  (def- zstep ((e Env) (pt Pt) (du Du) (mu f64) (dx f64-vec) (lower bool) (out !f64-vec) (i i64)) -> f64-vec
+    (if (fx>= i (env-n e)) out
+      (let* ((b (if lower (lo-of e i) (hi-of e i))) (v (f64-vec-ref (pt-x pt) i))
+             (z (f64-vec-ref (if lower (du-zl du) (du-zu du)) i)) (gap (if lower (f64- v b) (f64- b v)))
+             (d (f64-vec-ref dx i)) (sg (if lower (f64- 0.0 d) d)))
+        (zstep e pt du mu dx lower (f64-vec-set out i (if (finite? b) (f64+ (f64- (f64/ mu gap) z) (f64/ (f64* z sg) gap)) 0.0)) (fx+ i 1)))))
+
+  ;; Slack multiplier step dv = mu/s - v - (v/s) ds.
+  (def- vstep ((pt Pt) (du Du) (mu f64) (ds f64-vec) (out !f64-vec) (j i64) (mi i64)) -> f64-vec
+    (if (fx>= j mi) out
+      (let* ((sj (f64-vec-ref (pt-s pt) j)) (vj (f64-vec-ref (du-v du) j)))
+        (vstep pt du mu ds (f64-vec-set out j (f64- (f64- (f64/ mu sj) vj) (f64/ (f64* vj (f64-vec-ref ds j)) sj))) (fx+ j 1) mi))))
+
+  ;; Largest a in (0, 1] keeping v + a dv >= (1 - tau) v lane-wise (only lanes with finite gaps are passed).
+  (def- ftb-vec ((v f64-vec) (dv f64-vec) (tau f64) (i i64) (n i64) (a f64)) -> f64
+    (if (fx>= i n) a
+      (let ((d (f64-vec-ref dv i)) (x (f64-vec-ref v i)))
+        (ftb-vec v dv tau (fx+ i 1) n (if (f64< d 0.0) (minf a (f64/ (f64* (f64- 0.0 tau) x) d)) a)))))
+
+  ;; Fraction to the boundary for x against finite bounds.
+  (def- ftb-x ((e Env) (pt Pt) (dx f64-vec) (tau f64) (i i64) (a f64)) -> f64
+    (if (fx>= i (env-n e)) a
+      (let* ((v (f64-vec-ref (pt-x pt) i)) (d (f64-vec-ref dx i)) (l (lo-of e i)) (u (hi-of e i))
+             (a1 (if (and (finite? l) (f64< d 0.0)) (minf a (f64/ (f64* tau (f64- v l)) (f64- 0.0 d))) a))
+             (a2 (if (and (finite? u) (f64> d 0.0)) (minf a1 (f64/ (f64* tau (f64- u v)) d)) a1)))
+        (ftb-x e pt dx tau (fx+ i 1) a2))))
+
+  ;; Dual fraction to the boundary over zl, zu and v.
+  (def- ftb-dual ((du Du) (d Dir) (tau f64)) -> f64
+    (let ((n (f64-vec-len (du-zl du))))
+      (ftb-vec (du-v du) (dir-dv d) tau 0 (f64-vec-len (du-v du))
+        (ftb-vec (du-zu du) (dir-dzu d) tau 0 n (ftb-vec (du-zl du) (dir-dzl d) tau 0 n 1.0)))))
+
+  ;; x + a dx and s + a ds.
+  (def- move ((v f64-vec) (d f64-vec) (a f64)) -> f64-vec (f64-vec-axpy a d (copy-v v 0 (f64-vec-len v))))
+
+  ;; True when (th, ph) is acceptable to every filter entry.
+  (def- filter-ok? ((fl (list (pair f64 f64))) (th f64) (ph f64)) -> bool
+    (cond ((null fl) t) ((and (not (f64< th (car (car fl)))) (not (f64< ph (cdr (car fl))))) nil) (t (filter-ok? (cdr fl) th ph))))
+
+  ;; Wachter-Biegler acceptance: switching condition with Armijo, otherwise sufficient theta or phi progress.
+  (def- accept? ((e Env) (st St) (th0 f64) (ph0 f64) (gd f64) (a f64) (th f64) (ph f64)) -> (pair bool bool)
+    (if (not (and (finite? ph) (finite? th) (not (f64> th (env-tmax e))) (filter-ok? (st-filter st) th ph))) (cons nil nil)
+      (let ((switch (and (f64< gd 0.0) (f64> (f64* a (pow-pos (f64- 0.0 gd) 2.3)) (pow-pos th0 1.1)) (not (f64> th0 (env-tmin e))))))
+        (if switch (cons (not (f64> ph (f64+ ph0 (f64* 1.0e-8 (f64* a gd))))) t)
+          (cons (or (not (f64> th (f64* (f64- 1.0 1.0e-5) th0))) (not (f64> ph (f64- ph0 (f64* 1.0e-8 th0))))) nil)))))
+
+  ;; x^p for x >= 0 via exp(p log x); zero maps to zero.
+  (def- pow-pos ((x f64) (p f64)) -> f64 (if (f64> x 0.0) (mp/exp (f64* p (mp/log x))) 0.0))
+
+  ;; Smallest step before switching to restoration (IPOPT alpha_min with gamma_alpha = 0.05).
+  (def- alpha-min ((th f64) (gd f64)) -> f64
+    (if (f64< gd 0.0)
+      (f64* 0.05 (minf 1.0e-5 (minf (f64/ (f64* 1.0e-8 th) (f64- 0.0 gd)) (f64/ (pow-pos th 1.1) (pow-pos (f64- 0.0 gd) 2.3)))))
+      (f64* 0.05 1.0e-5)))
+
+  ;; Backtracking filter line search; returns the accepted point, step length and whether the filter grows.
+  (def- search ((e Env) (st St) (d Dir) (th0 f64) (ph0 f64) (gd f64) (a f64) (amin f64) (first bool)) -> (r/Result (tuple Pt f64 bool) str)
+    (if (not (and (f64> a amin) (f64> a 1.0e-16))) (r/Err "restore")
+      (let ((pt (st-pt st)))
+        (match (trial e (move (pt-x pt) (dir-dx d) a) (move (pt-s pt) (dir-ds d) a))
+          ((r/Err _) (search e st d th0 ph0 gd (f64* 0.5 a) amin nil))
+          ((r/Ok tp) (let* ((th (theta e tp)) (ph (phi e tp (st-mu st))) (ok (accept? e st th0 ph0 gd a th ph)))
+                       (if (car ok) (let (((o (tuple Pt f64 bool)) (vec tp a (not (cdr ok))))) (r/Ok o))
+                         (search e st d th0 ph0 gd (f64* 0.5 a) amin nil))))))))
+
+  ;; Keeps each bound multiplier within [mu/(k*gap), k*mu/gap] with k = 1e10 (IPOPT kappa_Sigma safeguard).
+  (def- clip-z ((zv f64-vec) (gaps f64-vec) (mu f64) (out !f64-vec) (i i64)) -> f64-vec
+    (if (fx>= i (f64-vec-len zv)) out
+      (let* ((z (f64-vec-ref zv i)) (g (f64-vec-ref gaps i)))
+        (clip-z zv gaps mu (f64-vec-set out i (if (finite? g) (maxf (minf z (f64/ (f64* 1.0e10 mu) g)) (f64/ mu (f64* 1.0e10 g))) 0.0)) (fx+ i 1)))))
+
+  ;; Distances to the finite lower (or upper) bounds; +inf where absent.
+  (def- gaps ((e Env) (x f64-vec) (lower bool) (out !f64-vec) (i i64)) -> f64-vec
+    (if (fx>= i (env-n e)) out
+      (let* ((b (if lower (lo-of e i) (hi-of e i))) (v (f64-vec-ref x i)))
+        (gaps e x lower (f64-vec-set out i (if (finite? b) (if lower (f64- v b) (f64- b v)) (c/inf-f64))) (fx+ i 1)))))
+
+  ;; Dual update: y moves with the primal step, bound duals with their own fraction-to-boundary step, then safeguarded.
+  (def- new-duals ((e Env) (du Du) (d Dir) (x f64-vec) (s f64-vec) (a f64) (az f64) (mu f64)) -> Du
+    (let ((n (env-n e)))
+      (make-du (move (du-y du) (dir-dy d) a)
+        (clip-z (move (du-zl du) (dir-dzl d) az) (gaps e x t (f64-vec-make n 0.0) 0) mu (f64-vec-make n 0.0) 0)
+        (clip-z (move (du-zu du) (dir-dzu d) az) (gaps e x nil (f64-vec-make n 0.0) 0) mu (f64-vec-make n 0.0) 0)
+        (clip-z (move (du-v du) (dir-dv d) az) s mu (f64-vec-make (f64-vec-len s) 0.0) 0))))
+
+  ;; Barrier subproblem error: stationarity, feasibility and centrality residuals at the current mu.
+  (def- barrier-error ((e Env) (pt Pt) (d0 Du) (mu f64)) -> f64
+    (let* ((n (env-n e)) (meq (env-meq e)) (du (fixed-duals e pt d0)) (gl (grad-lag e pt (du-y du)))
+           (st (stat-res gl (du-zl du) (du-zu du) 0 n 0.0))
+           (sv (slack-res (du-y du) (du-v du) (pt-s pt) meq mu 0 (env-mineq e) 0.0))
+           (cen (maxf (cent e (pt-x pt) (du-zl du) t mu 0 0.0) (cent e (pt-x pt) (du-zu du) nil mu 0 0.0))))
+      (maxf (maxf st sv) (maxf cen (theta-inf e pt)))))
+
+  ;; Infinity norm of [cE; cI - s].
+  (def- theta-inf ((e Env) (pt Pt)) -> f64 (theta-max-from pt (env-meq e) 0 (f64-vec-len (pt-cv pt)) 0.0))
+
+  ;; Accumulates max |cE_i| and |cI_j - s_j|.
+  (def- theta-max-from ((pt Pt) (meq i64) (i i64) (m i64) (acc f64)) -> f64
+    (if (fx>= i m) acc
+      (let ((v (if (fx< i meq) (f64-vec-ref (pt-cv pt) i) (f64- (f64-vec-ref (pt-cv pt) i) (f64-vec-ref (pt-s pt) (fx- i meq))))))
+        (theta-max-from pt meq (fx+ i 1) m (maxf acc (absf v))))))
+
+  ;; max |gl_i - zl_i + zu_i|.
+  (def- stat-res ((gl f64-vec) (zl f64-vec) (zu f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n) acc
+      (stat-res gl zl zu (fx+ i 1) n (maxf acc (absf (f64+ (f64- (f64-vec-ref gl i) (f64-vec-ref zl i)) (f64-vec-ref zu i)))))))
+
+  ;; max(|yI - v|, |s v - mu|).
+  (def- slack-res ((y f64-vec) (v f64-vec) (s f64-vec) (meq i64) (mu f64) (j i64) (mi i64) (acc f64)) -> f64
+    (if (fx>= j mi) acc
+      (let ((a (absf (f64- (f64-vec-ref y (fx+ meq j)) (f64-vec-ref v j)))) (b (absf (f64- (f64* (f64-vec-ref s j) (f64-vec-ref v j)) mu))))
+        (slack-res y v s meq mu (fx+ j 1) mi (maxf acc (maxf a b))))))
+
+  ;; max |gap_i z_i - mu| over finite bounds.
+  (def- cent ((e Env) (x f64-vec) (z f64-vec) (lower bool) (mu f64) (i i64) (acc f64)) -> f64
+    (if (fx>= i (env-n e)) acc
+      (let* ((b (if lower (lo-of e i) (hi-of e i))) (v (f64-vec-ref x i)))
+        (cent e x z lower mu (fx+ i 1)
+          (if (finite? b) (maxf acc (absf (f64- (f64* (if lower (f64- v b) (f64- b v)) (f64-vec-ref z i)) mu))) acc)))))
+
+  ;; Nonnegative part of the inequality multipliers, reported as lambda-ineq.
+  (def- ineq-mult ((y f64-vec) (meq i64) (mi i64) (out !f64-vec) (j i64)) -> f64-vec
+    (if (fx>= j mi) out (ineq-mult y meq mi (f64-vec-set out j (maxf 0.0 (f64-vec-ref y (fx+ meq j)))) (fx+ j 1))))
+
+  ;; Termination test: the certificate of the original problem, from scaled residuals and multipliers.
+  (def- done? ((e Env) (pt Pt) (d0 Du)) -> bool
+    (let* ((meq (env-meq e)) (mi (env-mineq e)) (du (fixed-duals e pt d0)) (sf (env-sf e))
+           (le (copy-v (du-y du) 0 meq)) (li (ineq-mult (du-y du) meq mi (f64-vec-make mi 0.0) 0))
+           (k (c/kkt-core (env-p e) (pt-x pt) (pt-cv pt) (f64-vec-scale (pt-g pt) sf) (pt-jac pt) le li (du-zl du) (du-zu du))))
+      (certified? (at k 0) (f64/ (at k 1) sf) (f64/ (at k 2) sf)
+        (f64/ (f64+ (f64+ (l1-norm le) (l1-norm li)) (f64+ (l1-norm (du-zl du)) (l1-norm (du-zu du)))) sf)
+        (fx+ (fx+ meq mi) (env-n e)) (env-tol e) sf)))
+
+  ;; IPOPT-style dual scale max(1, mean |multiplier| / 100) over the m + n multiplier slots (user units).
+  (def- dual-scale ((l1 f64) (cnt i64)) -> f64 (maxf 1.0 (f64/ l1 (f64* 100.0 (f64 cnt)))))
+
+  ;; Termination certificate on user-unit residuals: primal <= tol, dual and complementarity <= tol * dual-scale. The
+  ;; objective scale may only tighten the test (by max(1, sf)); a small sf from a steep start never loosens it.
+  (def- certified? ((prim f64) (dual f64) (comp f64) (l1 f64) (cnt i64) (tol f64) (sf f64)) -> bool
+    (let ((lim (f64/ (f64* tol (dual-scale l1 cnt)) (maxf 1.0 sf))))
+      (and (not (f64> prim tol)) (not (f64> dual lim)) (not (f64> comp lim)))))
+
+  ;; Monotone Fiacco-McCormick update mu <- max(mu_min, min(0.2 mu, mu^1.5)) while the subproblem is solved.
+  (def- update-mu ((e Env) (st St) (k i64)) -> St
+    (let* ((mu (st-mu st)) (mumin (f64* (f64* 0.1 (env-tol e)) (minf 1.0 (env-sf e)))))
+      (if (or (fx> k 40) (not (f64> mu mumin)) (f64> (barrier-error e (st-pt st) (st-du st) mu) (f64* 10.0 mu))) st
+        (update-mu e (make-st (st-pt st) (st-du st) (maxf mumin (minf (f64* 0.2 mu) (f64* mu (f64sqrt mu)))) nil (st-dw st) (st-k st)) (fx+ k 1)))))
+
+  ;; Primal barrier duals mu/gap on finite bounds and mu/s on slacks (centrality-consistent multipliers).
+  (def- primal-duals ((e Env) (pt Pt) (y f64-vec) (mu f64)) -> Du
+    (let ((n (env-n e)) (s (pt-s pt)))
+      (make-du y (central e (gaps e (pt-x pt) t (f64-vec-make n 0.0) 0) mu (f64-vec-make n 0.0) 0)
+        (central e (gaps e (pt-x pt) nil (f64-vec-make n 0.0) 0) mu (f64-vec-make n 0.0) 0)
+        (central e s mu (f64-vec-make (f64-vec-len s) 0.0) 0))))
+
+  ;; mu/gap lane-wise, zero where the gap is infinite.
+  (def- central ((e Env) (gv f64-vec) (mu f64) (out !f64-vec) (i i64)) -> f64-vec
+    (if (fx>= i (f64-vec-len gv)) out
+      (let ((g (f64-vec-ref gv i))) (central e gv mu (f64-vec-set out i (if (finite? g) (f64/ mu g) 0.0)) (fx+ i 1)))))
+
+  ;; Newton direction from the inertia-corrected condensed KKT system, plus the shift actually used. In restoration the
+  ;; objective is dropped and the barrier uses mu_r = max(mu, |c|_inf) with primal barrier duals (centering toward the interior).
+  (def- direction ((e Env) (st St) (w f64-vec) (restore bool)) -> (r/Result (pair Dir f64) str)
+    (let* ((pt (st-pt st)) (n (env-n e)) (m (fx+ (env-meq e) (env-mineq e))) (nn (fx+ n m))
+           (mu (if restore (maxf (st-mu st) (theta-inf e pt)) (st-mu st)))
+           (du (if restore (primal-duals e pt (f64-vec-make m 0.0) mu) (st-du st)))
+           (base (fill-k e pt du w (f64-vec-make (fx* nn nn) 0.0) 0 0 nn))
+           (rxv (rx e pt du mu (if restore (f64-vec-make n 0.0) (grad-lag e pt (du-y du))) 0)))
+      (match (correct e pt du base mu (st-dw st))
+        ((r/Err er) (r/Err er))
+        ((r/Ok fac) (let* ((dw (at fac 2)) (b (rhs e pt du mu dw rxv (f64-vec-make nn 0.0) 0))
+                           (sol (scaled-solve (at fac 0) (at fac 1) b nn)))
+                      (if (c/vfinite? sol) (r/Ok (cons (recover e pt du mu dw sol) dw)) (r/Err "nlp: nonfinite Newton step")))))))
+
+  ;; Hessian of the scaled Lagrangian at the current point (exact or by differences).
+  (def- hessian ((e Env) (pt Pt) (du Du)) -> (r/Result f64-vec str)
+    (c/eval-hess (env-p e) (pt-x pt) (env-sf e) (du-y du) (pt-g pt) (pt-jac pt)))
+
+  ;; One interior-point iteration: Newton step, filter line search, dual update; falls back to restoration.
+  (def- iterate ((e Env) (st St)) -> (r/Result St str)
+    (let ((pt (st-pt st)) (du (st-du st)) (mu (st-mu st)))
+      (match (hessian e pt du)
+        ((r/Err er) (r/Err er))
+        ((r/Ok w) (match (direction e st w nil)
+                    ((r/Err _) (restore e st (theta e pt) 0))
+                    ((r/Ok dr) (step e st (car dr) (cdr dr))))))))
+
+  ;; Line search along a Newton direction, then point completion and filter augmentation.
+  (def- step ((e Env) (st St) (d Dir) (dw f64)) -> (r/Result St str)
+    (let* ((pt (st-pt st)) (du (st-du st)) (mu (st-mu st)) (tau (maxf 0.995 (f64- 1.0 mu)))
+           (amax (ftb-vec (pt-s pt) (dir-ds d) tau 0 (f64-vec-len (pt-s pt)) (ftb-x e pt (dir-dx d) tau 0 1.0)))
+           (th0 (theta e pt)) (ph0 (phi e pt mu)) (gd (dphi e pt mu d)))
+      (match (search e st d th0 ph0 gd amax (alpha-min th0 gd) t)
+        ((r/Err _) (restore e st th0 0))
+        ((r/Ok acc) (match (complete e (at acc 0))
+                      ((r/Err er) (r/Err er))
+                      ((r/Ok np) (r/Ok (make-st np (new-duals e du d (pt-x np) (pt-s np) (at acc 1) (ftb-dual du d tau) mu) mu
+                                         (if (at acc 2) (cons (cons (f64* (f64- 1.0 1.0e-5) th0) (f64- ph0 (f64* 1.0e-8 th0))) (st-filter st)) (st-filter st))
+                                         dw (fx+ (st-k st) 1)))))))))
+
+  ;; Feasibility restoration: barrier-centered proximal Newton steps on [cE; cI - s] = 0 until theta drops 10% and the
+  ;; filter accepts; on exit the bound duals restart at mu/gap.
+  (def- restore ((e Env) (st St) (th-r f64) (k i64)) -> (r/Result St str)
+    (let* ((pt (st-pt st)) (th (theta e pt)) (mu (st-mu st)) (n (env-n e)))
+      (cond
+        ((and (fx> k 0) (or (not (f64> th (env-tol e))) (and (not (f64> th (f64* 0.9 th-r))) (filter-ok? (st-filter st) th (phi e pt mu)))))
+         (r/Ok (make-st pt (primal-duals e pt (du-y (st-du st)) mu) mu (st-filter st) (st-dw st) (st-k st))))
+        ((or (fx> k 200) (fx>= (st-k st) (env-maxit e))) (r/Err "nlp: restoration failed (locally infeasible)"))
+        ((fx= k 0) (match (recenter e pt)
+                     ((r/Err er) (r/Err er))
+                     ((r/Ok np) (restore e (make-st np (st-du st) mu (st-filter st) (st-dw st) (st-k st)) th-r 1))))
+        (t (let ((w (scaled-eye n (maxf 1.0e-8 (f64sqrt mu)) (f64-vec-make (fx* n n) 0.0) 0)))
+             (match (direction e st w t)
+               ((r/Err er) (r/Err er))
+               ((r/Ok dr) (restore-step e st (car dr) th th-r k))))))))
+
+  ;; Re-applies the initial bound push to x and the slacks so restoration starts away from every bound.
+  (def- recenter ((e Env) (pt Pt)) -> (r/Result Pt str)
+    (let ((x (push-into e (pt-x pt) (f64-vec-make (env-n e) 0.0) 0)))
+      (match (c/eval-cons (env-p e) x)
+        ((r/Err er) (r/Err er))
+        ((r/Ok cv) (match (trial e x (init-s cv (env-meq e) (env-mineq e) (f64-vec-make (env-mineq e) 0.0) 0))
+                     ((r/Err er) (r/Err er))
+                     ((r/Ok tp) (complete e tp)))))))
+
+  ;; Identity scaled by a positive proximal weight.
+  (def- scaled-eye ((n i64) (v f64) (out !f64-vec) (i i64)) -> f64-vec
+    (if (fx>= i n) out (scaled-eye n v (f64-vec-set out (ix i i n) v) (fx+ i 1))))
+
+  ;; Backtracks on theta alone; stagnation means a local minimizer of infeasibility.
+  (def- restore-step ((e Env) (st St) (d Dir) (th f64) (th-r f64) (k i64)) -> (r/Result St str)
+    (let* ((pt (st-pt st)) (mu (st-mu st)) (tau (maxf 0.995 (f64- 1.0 mu)))
+           (amax (ftb-vec (pt-s pt) (dir-ds d) tau 0 (f64-vec-len (pt-s pt)) (ftb-x e pt (dir-dx d) tau 0 1.0))))
+      (match (theta-search e pt d th amax)
+        ((r/Err er) (r/Err er))
+        ((r/Ok acc) (match (complete e (at acc 0))
+                      ((r/Err er) (r/Err er))
+                      ((r/Ok np) (let ((du (st-du st)))
+                                   (restore e (make-st np (new-duals e du d (pt-x np) (pt-s np) 0.0 0.0 mu) mu (st-filter st) (st-dw st) (fx+ (st-k st) 1))
+                                     th-r (fx+ k 1)))))))))
+
+  ;; Accepts the first a with theta(a) <= (1 - 1e-4 a) theta; fails below a = 1e-12.
+  (def- theta-search ((e Env) (pt Pt) (d Dir) (th f64) (a f64)) -> (r/Result (tuple Pt f64) str)
+    (if (not (f64> a 1.0e-12)) (r/Err "nlp: restoration failed (locally infeasible)")
+      (match (trial e (move (pt-x pt) (dir-dx d) a) (move (pt-s pt) (dir-ds d) a))
+        ((r/Err _) (theta-search e pt d th (f64* 0.5 a)))
+        ((r/Ok tp) (let ((tht (theta e tp)))
+                     (if (and (finite? tht) (c/vfinite? (pt-s tp)) (not (f64> tht (f64* (f64- 1.0 (f64* 1.0e-4 a)) th))))
+                       (let (((o (tuple Pt f64)) (vec tp a))) (r/Ok o))
+                       (theta-search e pt d th (f64* 0.5 a))))))))
+
+  ;; Main loop: termination test, barrier update, iteration; every pass advances the counter, so the budget bounds it.
+  (def- run ((e Env) (st St)) -> (r/Result St str)
+    (if (or (done? e (st-pt st) (st-du st)) (fx>= (st-k st) (env-maxit e))) (r/Ok st)
+      (match (iterate e (update-mu e st 0))
+        ((r/Err er) (r/Err er))
+        ((r/Ok s2) (run e (if (fx> (st-k s2) (st-k st)) s2 (make-st (st-pt s2) (st-du s2) (st-mu s2) (st-filter s2) (st-dw s2) (fx+ (st-k st) 1))))))))
+
+  ;; Certifies the final point in user units; infeasible endpoints are errors.
+  (def- finish ((e Env) (st St)) -> (r/Result c/NlpResult str)
+    (let* ((pt (st-pt st)) (du (fixed-duals e (st-pt st) (st-du st))) (sf (env-sf e)) (inv (f64/ 1.0 sf)) (meq (env-meq e)) (mi (env-mineq e))
+           (le (f64-vec-scale (copy-v (du-y du) 0 meq) inv)) (li (f64-vec-scale (ineq-mult (du-y du) meq mi (f64-vec-make mi 0.0) 0) inv))
+           (zl (f64-vec-scale (du-zl du) inv)) (zu (f64-vec-scale (du-zu du) inv))
+           (k (c/kkt-core (env-p e) (pt-x pt) (pt-cv pt) (pt-g pt) (pt-jac pt) le li zl zu)) (tol (env-tol e))
+           (ok (certified? (at k 0) (at k 1) (at k 2) (f64+ (f64+ (l1-norm le) (l1-norm li)) (f64+ (l1-norm zl) (l1-norm zu)))
+                 (fx+ (fx+ meq mi) (env-n e)) tol sf)))
+      (if (f64> (at k 0) tol) (r/Err "nlp: interior point did not find a feasible point (locally infeasible or budget exhausted)")
+        (c/nlp-result (pt-x pt) (pt-f pt) le li zl zu k (st-k st) ok))))
+
+  ;; Builds the starting state: interior x, positive slacks, unit bound duals, zero constraint multipliers, mu = 0.1.
+  (def- start ((p c/Parts) (x0 f64-vec) (tol f64) (maxit i64)) -> (r/Result (pair Env St) str)
+    (let* ((n (c/parts-n p)) (meq (c/parts-meq p)) (mi (c/parts-mineq p))
+           (bb (barrier-bounds (c/parts-lo p) (c/parts-hi p) (i64-vec-make n 0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) 0))
+           (e0 (make-env p 1.0 tol maxit n meq mi 1.0 1.0 (at bb 0) (at bb 1) (at bb 2) (c/parts-lo p) (c/parts-hi p)))
+           (x (push-into e0 x0 (f64-vec-make n 0.0) 0)))
+      (match (c/eval-cons p x)
+        ((r/Err er) (r/Err er))
+        ((r/Ok cv) (match (trial e0 x (init-s cv meq mi (f64-vec-make mi 0.0) 0))
+                     ((r/Err er) (r/Err er))
+                     ((r/Ok tp) (match (complete e0 tp)
+                                  ((r/Err er) (r/Err er))
+                                  ((r/Ok pt) (let* ((th (theta e0 pt)) (sf (c/obj-scale (inf-norm (pt-g pt))))
+                                                    (e (make-env p sf tol maxit n meq mi (f64* 1.0e4 (maxf 1.0 th)) (f64* 1.0e-4 (maxf 1.0 th)) (at bb 0) (at bb 1) (at bb 2)
+                                                          (c/parts-lo p) (c/parts-hi p)))
+                                                    (du (make-du (f64-vec-make (fx+ meq mi) 0.0) (init-z e t (f64-vec-make n 0.0) 0)
+                                                          (init-z e nil (f64-vec-make n 0.0) 0) (f64-vec-make mi 1.0))))
+                                               (r/Ok (cons e (make-st pt du 0.1 nil 0.0 0))))))))))))
+
+  ;; Solves min f s.t. ceq=0, cin>=0, lo<=x<=hi by a primal-dual barrier method from x0 (pushed inside the box).
+  (def (nlp-solve-ipm a b c) ((prob a) (x0 f64-vec) (opts b) (lim c)) -> (r/Result c/NlpResult str)
+    (match (c/problem-parts prob lim)
+      ((r/Err er) (r/Err er))
+      ((r/Ok p)
+       (let ((tol (c/options-tol opts)) (maxit (c/options-iters opts)) (n (c/parts-n p)))
+         (cond ((not (and (f64> tol 0.0) (fx> maxit 0))) (r/Err "nlp: malformed options"))
+           ((not (and (fx= (f64-vec-len x0) n) (c/vfinite? x0))) (r/Err "nlp: invalid starting point"))
+           (t (match (start p x0 tol maxit)
+                ((r/Err er) (r/Err er))
+                ((r/Ok es) (match (run (car es) (cdr es))
+                             ((r/Err er) (r/Err er))
+                             ((r/Ok fin) (finish (car es) fin))))))))))))

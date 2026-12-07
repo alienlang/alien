@@ -90,7 +90,7 @@
       -> (res/Result dwc/DwTable str)
     (dwpj/mvc-dw-filter-table-rows policy proj dw-tbl filter-owner-id consent-lookup erased-lookup))
 
-  ;; Structural AST check on bound DwPlan: strictly rejects PlanHashJoin, PlanAsofJoin,
+  ;; Structural AST check on bound DwPlan: strictly rejects joins, set-ops, CTEs,
   ;; and any PlanScan referencing a table other than expected-table.
   (def mvc-dw-plan-single-table-p ((pl dwp/DwPlan) (expected-table str)) -> bool
     (match pl
@@ -101,9 +101,13 @@
       ((dwp/PlanTopN inp _ _ _) (mvc-dw-plan-single-table-p inp expected-table))
       ((dwp/PlanSort inp _) (mvc-dw-plan-single-table-p inp expected-table))
       ((dwp/PlanLimit inp _ _) (mvc-dw-plan-single-table-p inp expected-table))
+      ((dwp/PlanDistinct inp) (mvc-dw-plan-single-table-p inp expected-table))
+      ((dwp/PlanWindow inp _) (mvc-dw-plan-single-table-p inp expected-table))
       ((dwp/PlanEmpty _) t)
       ((dwp/PlanHashJoin _ _ _ _ _ _ _) nil)
-      ((dwp/PlanAsofJoin _ _ _ _ _ _ _ _ _ _ _ _) nil)))
+      ((dwp/PlanAsofJoin _ _ _ _ _ _ _ _ _ _ _ _) nil)
+      ((dwp/PlanSetOp _ _ _) nil)
+      ((dwp/PlanWith _ _ _ _) nil)))
 
   ;; Open an in-memory privacy-filtered MvcWhView from a raw OLTP DbSnap.
   (def mvc-dw-view-open ((raw-snap st/DbSnap) (proj dwpj/DwProjectionSpec)

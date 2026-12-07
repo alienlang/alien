@@ -295,6 +295,61 @@
      (cat open "\n" (xar-fmt-delim-items-loop items unit trail nil) close))
     (t (cat open (string-join items ", ") close))))
 
+;; Scan bytes of a rendered token to reject whitespace, commas, semicolons, and bracket delimiters.
+(def- xar-simple-scalar-atom-loop ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((cc (at s i)))
+      (if (or (fx= cc 10) (fx= cc 13) (fx= cc 9) (fx= cc 32)
+              (fx= cc 40) (fx= cc 41) (fx= cc 44) (fx= cc 59)
+              (fx= cc 91) (fx= cc 93) (fx= cc 123) (fx= cc 125))
+        nil
+        (xar-simple-scalar-atom-loop s (fx+ i 1) n)))))
+
+;; True when S is a short (1..24 byte), single-line scalar token free of delimiters and whitespace.
+(def xar-simple-scalar-atom-p ((s str)) -> bool
+  (let ((n (len s)))
+    (and (fx> n 0) (fx<= n 24) (xar-simple-scalar-atom-loop s 0 n))))
+
+;; True when every rendered item in ITEMS satisfies `xar-simple-scalar-atom-p`.
+(def- xar-all-simple-scalar-atoms-p ((items xar-StrList)) -> bool
+  (cond
+    ((null items) t)
+    ((xar-simple-scalar-atom-p (car items)) (xar-all-simple-scalar-atoms-p (cdr items)))
+    (t nil)))
+
+;; Pack short scalar items onto indented lines up to PLIM columns per line, preserving commas and trailing-comma policy.
+(def- xar-fmt-delim-packed-loop ((items xar-StrList) (unit str) (trail bool) (plim i64) (ulen i64) (cur xar-StrList) (cur-len i64) (lines xar-StrList)) -> str
+  (if (null items)
+    (if (null cur)
+      (bytes-concat (reverse lines))
+      (let ((last-line (cat unit (string-join (reverse cur) ", ") (if trail ",\n" "\n"))))
+        (bytes-concat (reverse (cons last-line lines)))))
+    (let* ((it (car items))
+           (rem (cdr items))
+           (ilen (len it))
+           (comma-len (if (or (not (null rem)) trail) 1 0)))
+      (if (null cur)
+        (xar-fmt-delim-packed-loop rem unit trail plim ulen (cons it nil) (fx+ ulen ilen) lines)
+        (let ((cand-len (fx+ cur-len (fx+ 2 ilen))))
+          (if (fx<= (fx+ cand-len comma-len) plim)
+            (xar-fmt-delim-packed-loop rem unit trail plim ulen (cons it cur) cand-len lines)
+            (let ((line (cat unit (string-join (reverse cur) ", ") ",\n")))
+              (xar-fmt-delim-packed-loop rem unit trail plim ulen (cons it nil) (fx+ ulen ilen) (cons line lines)))))))))
+
+;; Format OPEN + ITEMS + CLOSE like `xar-fmt-delim`, packing 4+ short scalar items onto compact wrapped lines.
+(def xar-fmt-delim-packed ((open str) (close str) (items xar-StrList) (unit str) (trail bool) (limit i64)) -> str
+  (cond
+    ((null items) (cat open close))
+    ((and (null (cdr items)) (fx< (string-find (car items) "\n" 0) 0))
+     (cat open (car items) close))
+    ((not (xar-list-needs-wrap-p items (fx+ (len open) (len close)) limit))
+     (cat open (string-join items ", ") close))
+    ((and (fx>= (xar-proper-list-len items) 4) (xar-all-simple-scalar-atoms-p items))
+     (let ((plim (if (fx> limit 80) 80 limit)))
+       (cat open "\n" (xar-fmt-delim-packed-loop items unit trail plim (len unit) nil 0 nil) close)))
+    (t (cat open "\n" (xar-fmt-delim-items-loop items unit trail nil) close))))
+
 ;; Render wrapped binary-operator operands with trailing OP and no newline before `)` so Go ASI, JS/TS, Rust, Python, and Erlang all parse cleanly.
 (def xar-fmt-bin-chain-loop ((parts xar-StrList) (op str) (unit str) (first bool) (acc xar-StrList)) -> str
   (if (null parts)
@@ -867,6 +922,14 @@
           (fx< (bytes-find-byte raw 0 47) 0))
     -1
     (xar-last-slash-loop raw 0 n -1)))
+
+;; Split an optional `alias/` qualifier from head symbol HN, returning `(values prefix bare)` with `""` when unqualified.
+(def xar-bare-head ((hn str))
+  (let* ((n (len hn))
+         (sl (xar-core-m-sym-slash hn n)))
+    (if (and (fx> sl 0) (fx< (fx+ sl 1) n))
+      (values (sub hn 0 sl) (sub hn (fx+ sl 1) n))
+      (values "" hn))))
 
 ;; Split a dotted module path (e.g. `a.b.c`) into its component segment strings.
 (def xar-split-dot-loop ((s str) (i i64) (n i64) (start i64) (acc xar-StrList)) -> xar-StrList

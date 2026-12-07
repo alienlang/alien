@@ -329,6 +329,12 @@ static void rt_cuda_shutdown(RtState *st) {
             st->cu.cuModuleUnload(st->cu.flash.mod);
             st->cu.flash.mod = NULL;
         }
+        /* Split-K GQA decode scratch + module (rt_cuda_flash_attn.h). */
+        if (st->cu.splitk.scratch_O) st->cu.cuMemFree_v2(st->cu.splitk.scratch_O);
+        if (st->cu.splitk.scratch_M) st->cu.cuMemFree_v2(st->cu.splitk.scratch_M);
+        if (st->cu.splitk.scratch_S) st->cu.cuMemFree_v2(st->cu.splitk.scratch_S);
+        if (st->cu.splitk.mod) st->cu.cuModuleUnload(st->cu.splitk.mod);
+        memset(&st->cu.splitk, 0, sizeof(st->cu.splitk));
         if (st->cu.optim_mod) st->cu.cuModuleUnload(st->cu.optim_mod);
         if (st->cu.optim_ctx && st->cu.optim_ctx_free) st->cu.optim_ctx_free(st->cu.optim_ctx);
         st->cu.optim_mod = NULL; st->cu.optim_ctx = NULL;

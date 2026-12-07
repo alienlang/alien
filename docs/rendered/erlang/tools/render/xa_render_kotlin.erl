@@ -817,7 +817,7 @@ xar_kt_render_quote_list(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> case (Acc =:= nil orelse Acc =:= []) of
             true -> "emptyList()";
-            false -> xar_fmt_delim("listOf(", ")", lists:reverse(Acc), "    ", nil, 96)
+            false -> xar_fmt_delim_packed("listOf(", ")", lists:reverse(Acc), "    ", nil, 96)
         end;
         false -> case ((is_list(Xs) andalso Xs =/= []) andalso
             (not (is_atom(al_car(Xs)) andalso (al_car(Xs) =:= '__xa_vec_lit')))) of
@@ -1485,7 +1485,7 @@ xar_kt_render_values_expr(Vals) ->
                 true -> ("Pair(" ++ al_car(Vals) ++ ", " ++ al_car(al_cdr(Vals)) ++ ")");
                 false -> case (N =:= 3) of
                     true -> ("Triple(" ++ al_car(Vals) ++ ", " ++ al_car(al_cdr(Vals)) ++ ", " ++ al_nth(2, Vals) ++ ")");
-                    false -> xar_fmt_delim("listOf(", ")", Vals, "    ", nil, 96)
+                    false -> xar_fmt_delim_packed("listOf(", ")", Vals, "    ", nil, 96)
                 end
             end
         end
@@ -1507,7 +1507,7 @@ xar_kt_render_qq_list(Xs, Env, Stbl, Depth, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> case (Acc =:= nil orelse Acc =:= []) of
             true -> "emptyList()";
-            false -> xar_fmt_delim("listOf(", ")", lists:reverse(Acc), "    ", nil, 96)
+            false -> xar_fmt_delim_packed("listOf(", ")", lists:reverse(Acc), "    ", nil, 96)
         end;
         false -> case (is_list(Xs) andalso Xs =/= []) of
             true -> xar_kt_render_qq_list(
@@ -1621,7 +1621,7 @@ xar_kt_render_std_builtin(Hn, Args, N, Env, Stbl) ->
                                                 false -> case (((Hn =:= "list") orelse (Hn =:= "vec") orelse (Hn =:= "__xa_vec_lit")) andalso (N =:= 0)) of
                                                     true -> "emptyList()";
                                                     false -> case ((Hn =:= "list") orelse (Hn =:= "vec") orelse (Hn =:= "__xa_vec_lit")) of
-                                                        true -> xar_fmt_delim("listOf(", ")", xar_kt_render_expr_list(Args, Env, Stbl, nil), "    ", nil, 96);
+                                                        true -> xar_fmt_delim_packed("listOf(", ")", xar_kt_render_expr_list(Args, Env, Stbl, nil), "    ", nil, 96);
                                                         false -> case ((Hn =:= "make-map") andalso (N =:= 0)) of
                                                             true -> "emptyMap()";
                                                             false -> case (Hn =:= "map") of
@@ -1735,7 +1735,7 @@ xar_kt_render_builtin_expr(Expr, Env, Stbl) ->
                     true -> xar_t18b_kt_dyn_call(Args, Env, Stbl);
                     false -> case ((not al_truthy(xar_go_special_head_p(Hn))) andalso
                         (not al_null(maps:get(Hn, xar_env_rmap(Env), nil)))) of
-                        true -> xar_fmt_delim(
+                        true -> xar_fmt_delim_packed(
                             (xar_kt_env_lookup(Hn, Env, Stbl) ++ "("),
                             ")",
                             xar_kt_render_expr_list(Args, Env, Stbl, nil),
@@ -1825,7 +1825,7 @@ end ++ ")");
                                                                                         case (not (Sa =:= nil orelse Sa =:= [])) of
                                                                                             true -> Sa;
                                                                                             false ->
-                                                                                                xar_fmt_delim(
+                                                                                                xar_fmt_delim_packed(
                                                                                                     (xar_kt_env_lookup(Hn, Env, Stbl) ++ "("),
                                                                                                     ")",
                                                                                                     xar_kt_render_expr_list(Args, Env, Stbl, nil),
@@ -1891,13 +1891,13 @@ xar_kt_render_expr(Expr, Env, Stbl) ->
                                     true -> Vals = xar_kt_render_expr_list(xar_vec_to_list(Expr), Env, Stbl, nil),
                                     case (Vals =:= nil orelse Vals =:= []) of
                                         true -> "emptyList()";
-                                        false -> xar_fmt_delim("listOf(", ")", Vals, "    ", nil, 96)
+                                        false -> xar_fmt_delim_packed("listOf(", ")", Vals, "    ", nil, 96)
                                     end;
                                     false -> case (is_list(Expr) andalso Expr =/= []) of
                                         true -> case is_atom(al_car(Expr)) of
                                             true -> xar_kt_render_builtin_expr(Expr, Env, Stbl);
                                             false ->
-                                                xar_fmt_delim(
+                                                xar_fmt_delim_packed(
                                                     (xar_kt_wrap_recv(xar_kt_render_expr(al_car(Expr), Env, Stbl)) ++ "("),
                                                     ")",
                                                     xar_kt_render_expr_list(al_cdr(Expr), Env, Stbl, nil),

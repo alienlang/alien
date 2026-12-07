@@ -435,9 +435,187 @@
            (check "bound stop" (h3s/h3-server-stop s))
            4))))))
 
+;; Protocol for mapping worker PIDs to sequential integer IDs during pool-hygiene checks.
+(data PidRegMsg
+  (PidRegId (who (pid sym)) (reply (pid PidRegReply)))
+  (PidRegStop))
+
+;; Reply carrying the integer ID assigned to a worker PID.
+(data PidRegReply
+  (PidRegVal (id i64)))
+
+;; Look up who in pairs (pid . id), returning 0 when absent.
+(def- pid-lookup ((ps (list (pair (pid sym) i64))) (who (pid sym))) -> i64
+  (cond
+    ((null ps) 0)
+    ((equal (car (car ps)) who) (cdr (car ps)))
+    (t (pid-lookup (cdr ps) who))))
+
+;; Actor assigning deterministic sequential integer IDs to each distinct worker PID.
+(def- pid-reg-loop ((ps (list (pair (pid sym) i64))) (nxt i64)) -> sym !actors
+  (recv-match
+    ((PidRegId who reply)
+     (let ((cur (pid-lookup ps who)))
+       (if (fx> cur 0)
+         (progn (send reply (PidRegVal cur)) (pid-reg-loop ps nxt))
+         (progn (send reply (PidRegVal nxt)) (pid-reg-loop (cons (cons who nxt) ps) (fx+ nxt 1))))))
+    ((PidRegStop) 'stopped)))
+
+;; Ask reg for the integer ID of the current worker actor.
+(def- worker-id ((reg (pid PidRegMsg))) -> i64 !actors
+  (let (((me (pid sym)) (self))
+        ((rep (pid PidRegReply)) (self)))
+    (send reg (PidRegId me rep))
+    (recv-match ((PidRegVal id) id) ((:after 5000) 0))))
+
+;; Handler for M1 pool hygiene: /poison leaves both a self-message and a DOWN notice in its mailbox,
+;; /check verifies a zero-wait recv sees an empty mailbox, and /retire503 returns 503 with a stray message.
+(def- hygiene-handler ((reg (pid PidRegMsg)) (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (!io !actors)
+  (let ((path (wt/webreq-path req))
+        (wid (worker-id reg))
+        ((me (pid sym)) (self)))
+    (cond
+      ((equal path "/poison")
+       (let ((child (spawn (lambda () 'bye) nil)))
+         (monitor child)
+         (send me 'stray-leftover)
+         (recv-match ((:after 20) t))
+         (wt/resp-text 200 (str wid))))
+      ((equal path "/check")
+       (let ((seen (recv-match (_ "leaked") ((:after 0) "clean"))))
+         (wt/resp-text 200 (cat (str wid) ":" seen))))
+      ((equal path "/retire503")
+       (progn
+         (send me 'stray-503)
+         (wt/resp-text 503 (str wid))))
+      (t (wt/resp-text 404 "nope")))))
+
+;; Repeatedly poison and check the same H3 connection to verify worker reuse without mailbox leakage.
+(def- hygiene-rounds ((cl h3/H3Client) (n i64) (last-wid str)) -> str (!io !actors)
+  (if (fx<= n 0) last-wid
+    (let* ((r1 (h3s/h3-client-get cl "/poison" 20000))
+           (wid (body-of r1))
+           (r2 (h3s/h3-client-get cl "/check" 20000))
+           (chk (body-of r2)))
+      (check "hygiene poison 200" (fx= (status-of r1) 200))
+      (check "hygiene check 200" (fx= (status-of r2) 200))
+      (check (cat "hygiene pooled worker reused and clean, got " chk " want " wid ":clean")
+        (equal chk (cat wid ":clean")))
+      (hygiene-rounds cl (fx- n 1) wid))))
+
+;; M1 regression: pooled H3 workers drain leftover handler messages and DOWN notices between requests,
+;; and retire cleanly on 5xx responses without leaking state to subsequent requests.
+(def- run-pool-hygiene () -> i64 (!io !actors !fs-ro !try)
+  (let ((reg (spawn (lambda () (pid-reg-loop nil 1)) nil)))
+    (match (h3s/h3-server-start (h3s/h3-default-cfg)
+             (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (hygiene-handler reg req env)))
+      ((res/Err e) (error (cat "h3_server_test FAIL: hygiene start: " e)))
+      ((res/Ok s)
+       (let* ((cl (need "hygiene connect" (h3s/h3-client-connect "127.0.0.1" (h3s/h3-server-port s) (h3s/h3-server-pub s) 10000)))
+              (wid (hygiene-rounds cl 4 ""))
+              (r503 (h3s/h3-client-get cl "/retire503" 20000))
+              (rpost (h3s/h3-client-get cl "/check" 20000))
+              (post-body (body-of rpost))
+              (st (need "hygiene stats" (h3s/h3-server-stats s))))
+         (check "hygiene 503 status" (fx= (status-of r503) 503))
+         (check "hygiene 503 ran on pooled worker" (equal (body-of r503) wid))
+         (check "hygiene post-503 status" (fx= (status-of rpost) 200))
+         (check (cat "hygiene post-503 retired worker, got " post-body) (not (equal post-body (cat wid ":clean"))))
+         (check (cat "hygiene post-503 clean mailbox, got " post-body) (not (fx< (string-find post-body ":clean" 0) 0)))
+         (check "hygiene inflight drained" (fx= (h3s/h3stats-inflight st) 0))
+         (h3s/h3-client-close cl)
+         (check "hygiene stop" (h3s/h3-server-stop s))
+         (send reg (PidRegStop))
+         10)))))
+
+;; Synchronize with gate g by requesting a stats snapshot (optionally stopping g).
+(def- gate-snap ((g (pid h3s/H3wMsg)) (tag i64) (stop bool)) -> h3s/H3Stats !actors
+  (let (((me (pid h3s/H3wAck)) (self)))
+    (send g (if stop (h3s/H3wStop me tag) (h3s/H3wQuery me tag)))
+    (recv-match
+      ((h3s/H3wSnap tg st) :when (fx= tg tag) st)
+      ((:after 5000) (error "h3_server_test FAIL: gate-snap timeout")))))
+
+;; Run n acquire/done cycles on gate g for the calling actor, asserting every acquire succeeds.
+(def- gate-cycles ((g (pid h3s/H3wMsg)) (tag i64) (n i64)) -> bool !actors
+  (if (fx<= n 0) t
+    (let (((me (pid h3s/H3wAck)) (self)))
+      (send g (h3s/H3wAcquire me tag))
+      (let ((ok (recv-match ((h3s/H3wGrant tg gok _) :when (fx= tg tag) gok) ((:after 5000) nil))))
+        (check (cat "gate cycle acquire ok tag=" (str tag)) ok)
+        (send g (h3s/H3wDone me 200 nil t))
+        (gate-cycles g (fx+ tag 1) (fx- n 1))))))
+
+;; Wait for one actor spawned as a slot holder to acquire a slot, signal drv, then release on 'go.
+(def- gate-holder ((g (pid h3s/H3wMsg)) (tag i64) (drv (pid TMsg))) -> bool !actors
+  (let (((me (pid h3s/H3wAck)) (self)))
+    (send g (h3s/H3wAcquire me tag))
+    (let ((ok (recv-match ((h3s/H3wGrant tg gok _) :when (fx= tg tag) gok) ((:after 5000) nil))))
+      (send drv (TRes tag ok))
+      (recv-match ((:after 100) t))
+      (if ok (send g (h3s/H3wDone me 200 nil t)) nil)
+      ok)))
+
+;; Poll gate g until inflight == 0 and panics >= want-panics (or tries exhausted), avoiding monitor-order races.
+(def- await-gate-state ((g (pid h3s/H3wMsg)) (tag i64) (want-panics i64) (tries i64)) -> h3s/H3Stats !actors
+  (let ((st (gate-snap g tag nil)))
+    (if (or (fx<= tries 0) (and (fx= (h3s/h3stats-inflight st) 0) (fx>= (h3s/h3stats-panics st) want-panics)))
+      st
+      (progn (recv-match ((:after 10) t)) (await-gate-state g (fx+ tag 1) want-panics (fx- tries 1))))))
+
+;; M2 regression: an acquire timeout followed by H3wDone(..., held=nil) and/or worker DOWN must release
+;; the gate slot so subsequent requests never suffer permanent slot loss.
+(def- run-gate-timeout-leak () -> i64 !actors
+  (let* ((g1 (h3s/h3-gate-start 1))
+         ((me (pid h3s/H3wAck)) (self)))
+    ;; Simulate acquire timeout: send Acquire then Done(503, held=nil) without consuming the grant first.
+    (send g1 (h3s/H3wAcquire me 1))
+    (send g1 (h3s/H3wDone me 503 nil nil))
+    ;; Drain the late grant from our mailbox, then verify cap=1 still grants 3 subsequent requests.
+    (recv-match ((h3s/H3wGrant tg _ _) :when (fx= tg 1) t) ((:after 5000) nil))
+    (gate-cycles g1 2 3)
+    (let ((st1 (gate-snap g1 99 t)))
+      (check "gate1 inflight 0" (fx= (h3s/h3stats-inflight st1) 0))
+      (check "gate1 requests 4" (fx= (h3s/h3stats-requests st1) 4))
+      (check "gate1 busy 1" (fx= (h3s/h3stats-busy st1) 1))
+      (check "gate1 s2xx 3" (fx= (h3s/h3stats-s2xx st1) 3))
+      (check "gate1 panics 0" (fx= (h3s/h3stats-panics st1) 0)))
+    ;; Case 2 (cap=2): one worker times out and exits after Done(held=nil), another exits without Done.
+    (let* ((g2 (h3s/h3-gate-start 2))
+           (w1 (spawn (lambda ()
+                        (let (((wme (pid h3s/H3wAck)) (self)))
+                          (send g2 (h3s/H3wAcquire wme 10))
+                          (send g2 (h3s/H3wDone wme 503 nil nil))
+                          'retired)) nil))
+           (w2 (spawn (lambda ()
+                        (let (((wme (pid h3s/H3wAck)) (self)))
+                          (send g2 (h3s/H3wAcquire wme 11))
+                          (recv-match ((h3s/H3wGrant tg _ _) :when (fx= tg 11) t) ((:after 5000) nil))
+                          'crashed)) nil))
+           ((drv (pid TMsg)) (self)))
+      (monitor w1)
+      (monitor w2)
+      (recv-match ((list 'down p _) :when (or (equal p w1) (equal p w2)) t) ((:after 5000) nil))
+      (recv-match ((list 'down p _) :when (or (equal p w1) (equal p w2)) t) ((:after 5000) nil))
+      ;; Wait until g2 processes both DOWN notices before testing full cap=2 availability.
+      (let ((mid (await-gate-state g2 50 1 100)))
+        (check "gate2 drained after timeout+crash" (fx= (h3s/h3stats-inflight mid) 0))
+        (check "gate2 panic count 1" (fx= (h3s/h3stats-panics mid) 1)))
+      ;; Both slots of cap=2 must be simultaneously acquirable.
+      (spawn (lambda () (gate-holder g2 20 drv)) nil)
+      (spawn (lambda () (gate-holder g2 21 drv)) nil)
+      (let ((ok2 (await-lanes 2 0)))
+        (check "gate2 both cap=2 slots still available" (fx= ok2 2)))
+      (await-gate-state g2 200 1 100)
+      (let ((st2 (gate-snap g2 399 t)))
+        (check "gate2 final inflight 0" (fx= (h3s/h3stats-inflight st2) 0))
+        (check "gate2 peak 2" (fx= (h3s/h3stats-peak-inflight st2) 2))
+        (check "gate2 final panics 1" (fx= (h3s/h3stats-panics st2) 1))))
+    6))
+
 ;; Run every phase and print the PASS summary.
 (def xa-cli-main () -> i64 (!io !actors !fs-ro !try)
   (let* ((units (fx+ (test-alt-svc) (fx+ (test-early-data) (fx+ (test-fields) (fx+ (test-status-host-cfg) (fx+ (test-admit-finalize) (test-w4-framing)))))))
-         (reqs (fx+ (run-live) (run-bound))))
+         (reqs (fx+ (run-live) (fx+ (run-bound) (fx+ (run-pool-hygiene) (run-gate-timeout-leak))))))
     (print (cat "PASS h3_server_test: units=" (str units) " live-requests=" (str reqs)))
     0))

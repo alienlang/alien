@@ -610,21 +610,28 @@
                    (limits-bounds bits))))
       (r/Err "cas: invalid limits")))
 
-  ;; Checks magnitude without copying, negating or rendering an untrusted integer.
+  ;; Checks magnitude without copying, negating or rendering an untrusted integer. A fixnum always fits a ceiling of
+  ;; at least 2^122 (caps2 >= 2^60).
   (def- (fits? a) ((n a) (b Bounds)) -> bool
     (and (integerp n) (let (((v int) (checked n)))
-      (if (>= v 0) (<= v (vec-ref b 0)) (>= v (vec-ref b 1))))))
+      (cond ((and (fixnump v) (not (fixnump (vec-ref b 2)))) t)
+            ((>= v 0) (<= v (vec-ref b 0)))
+            (t (>= v (vec-ref b 1)))))))
 
-  ;; Rejects rather than allocating an over-budget integer product.
+  ;; Rejects rather than allocating an over-budget integer product. Two fixnums under a ceiling of at least 2^122
+  ;; (caps2 >= 2^60) always fit, which is exactly what the general test below concludes for them.
   (def- bounded-times ((a int) (b int) (caps Bounds)) -> (? int)
-    (cond ((or (= a 0) (= b 0)) 0)
+    (cond ((and (fixnump a) (fixnump b) (not (fixnump (vec-ref caps 2)))) (* a b))
+          ((or (= a 0) (= b 0)) 0)
           ((= a 1) (if (fits? b caps) b nil)) ((= b 1) (if (fits? a caps) a nil))
           (t (let ((aa (q/iabs-int a)) (bb (q/iabs-int b)))
                (if (or (and (<= aa (vec-ref caps 2)) (<= bb (vec-ref caps 2))) (<= aa (/ (vec-ref caps 0) bb))) (* a b) nil)))))
 
-  ;; Opposite signs cannot increase magnitude; same signs must fit before addition.
+  ;; Opposite signs cannot increase magnitude; same signs must fit before addition. Fixnums under caps2 >= 2^60
+  ;; take the half-width branch directly.
   (def- bounded-plus ((a int) (b int) (caps Bounds)) -> (? int)
     (cond
+      ((and (fixnump a) (fixnump b) (not (fixnump (vec-ref caps 2)))) (+ a b))
       ((or (and (>= a 0) (<= b 0)) (and (<= a 0) (>= b 0))
            (and (<= (q/iabs-int a) (vec-ref caps 2)) (<= (q/iabs-int b) (vec-ref caps 2))))
        (+ a b))
@@ -1059,14 +1066,111 @@
                  (ok-let ((rest (bareiss-rows-b (cdr p) (car p) prev b nil)))
                    (bareiss-b rest (vec-ref (car p) 0) (if swap? (not negative) negative) b)))))))
 
+  ;; Bit length of a nonnegative integer (0 for 0), stepping 60 bits at a time past the fixnum range.
+  (def- bit-length ((x int) (n i64)) -> i64
+    (cond ((= x 0) n) ((fixnump x) (bit-length (fxshr x 1) (fx+ n 1)))
+          (t (bit-length (/ x 1152921504606846976) (fx+ n 60)))))
+
+  ;; The sum of squares of a row's entries, its squared Euclidean norm.
+  (def- square-sum ((v (vec int)) (i i64) (acc int)) -> int
+    (if (fx= i (len v)) acc (square-sum v (fx+ i 1) (+ acc (* (vec-ref v i) (vec-ref v i))))))
+
+  ;; Hadamard preflight: every Bareiss entry is a minor of the Sylvester matrix, so its square is at most
+  ;; Sa^n Sb^m (the product of squared row norms), and every product or difference the checked loop forms is at
+  ;; most twice that. A bit-length bound below the policy width proves that no checked operation can reject.
+  (def- hadamard-fits? ((a (vec int)) (b (vec int)) (n i64) (m i64) (bits i64)) -> bool
+    (fx<= (fx+ (fx+ (fx* n (bit-length (square-sum a 0 0) 0)) (fx* m (bit-length (square-sum b 0 0) 0))) 1) bits))
+
+  ;; Copies one shifted coefficient row into the flat Sylvester matrix starting at index base.
+  (def- syl-put ((v (vec int)) (out (!vec int)) (base i64) (t0 i64)) -> (!vec int)
+    (if (fx= t0 (len v)) out (syl-put v (put out (fx+ base t0) (vec-ref v t0)) base (fx+ t0 1))))
+
+  ;; Row-major Sylvester matrix of dimension k = m + n with stride k + 1: n shifts of a, then m shifts of b. The extra
+  ;; last column flags a row as pending (1) until its first elimination; see flat-bareiss.
+  (def- syl-flat ((a (vec int)) (b (vec int)) (n i64) (k i64) (i i64) (out (!vec int))) -> (!vec int)
+    (if (fx= i k) out
+      (let* ((base (fx* i (fx+ k 1))) ((flagged (!vec int)) (put out (fx+ base k) 1)))
+        (syl-flat a b n k (fx+ i 1) (if (fx< i n) (syl-put a flagged (fx+ base i) 0) (syl-put b flagged (fx+ base (fx- i n)) 0))))))
+
+  ;; Exact zero test without a generic BigInt comparison: canonical integers in the fixnum range are fixnums.
+  (def- zero-int? ((x int)) -> bool (and (fixnump x) (fx= x 0)))
+
+  ;; The first logical row at or below r with a nonzero entry in column c, or -1 when the column is zero.
+  (def- flat-pivot ((mat (&vec int)) (perm &i64-vec) (c i64) (dim i64) (r i64)) -> i64
+    (cond ((fx= r dim) -1)
+          ((not (zero-int? (vec-ref mat (fx+ (fx* (i64-vec-ref perm r) (fx+ dim 1)) c)))) r)
+          (t (flat-pivot mat perm c dim (fx+ r 1)))))
+
+  ;; One Bareiss row update (piv x - r0 y) / prev over columns j..dim-1, in place. A zero operand skips its product
+  ;; and a zero result skips the exact division. With prev = 1 it is the division-free update of a pending row.
+  (def- flat-row ((mat (!vec int)) (row i64) (src i64) (j i64) (dim i64) (piv int) (r0 int) (prev int)) -> (!vec int)
+    (if (fx= j dim) mat
+      (let* ((x (vec-ref mat (fx+ row j))) (y (if (zero-int? r0) 0 (vec-ref mat (fx+ src j))))
+             (z (cond ((zero-int? y) (if (zero-int? x) 0 (* piv x))) ((zero-int? x) (- 0 (* r0 y))) (t (- (* piv x) (* r0 y))))))
+        (flat-row (put mat (fx+ row j) (if (or (zero-int? z) (eq prev 1)) z (/ z prev))) row src (fx+ j 1) dim piv r0 prev))))
+
+  ;; Multiplies columns j..dim-1 of one row by f in place.
+  (def- flat-scale ((mat (!vec int)) (row i64) (j i64) (dim i64) (f int)) -> (!vec int)
+    (if (fx= j dim) mat (flat-scale (put mat (fx+ row j) (* f (vec-ref mat (fx+ row j)))) row (fx+ j 1) dim f)))
+
+  ;; Eliminates column c from logical rows i..dim-1 against the pivot row c. A pending row (idle since the first step)
+  ;; holds its true entries divided by prev, so it stays untouched while its column entry is zero, and its first
+  ;; update piv x - r0 y needs no division because the prev factor cancels.
+  (def- flat-rows ((mat (!vec int)) (perm &i64-vec) (c i64) (i i64) (dim i64) (piv int) (prev int)) -> (!vec int)
+    (if (fx= i dim) mat
+      (let* ((w (fx+ dim 1)) (src (fx* (i64-vec-ref perm c) w)) (row (fx* (i64-vec-ref perm i) w))
+             (r0 (vec-ref mat (fx+ row c))) (pending (eq (vec-ref mat (fx+ row dim)) 1)))
+        (cond ((and pending (zero-int? r0)) (flat-rows mat perm c (fx+ i 1) dim piv prev))
+              (pending (let (((next (!vec int)) (flat-row (put mat (fx+ row dim) 0) row src (fx+ c 1) dim piv r0 1)))
+                         (flat-rows next perm c (fx+ i 1) dim piv prev)))
+              (t (let (((next (!vec int)) (flat-row mat row src (fx+ c 1) dim piv r0 prev)))
+                   (flat-rows next perm c (fx+ i 1) dim piv prev)))))))
+
+  ;; Exchanges two logical rows of the permutation.
+  (def- swap-rows ((perm !i64-vec) (i i64) (j i64)) -> !i64-vec
+    (let ((x (i64-vec-ref perm i)) (y (i64-vec-ref perm j))) (put (put perm i y) j x)))
+
+  ;; Brings a pending pivot row to its true entries (prev times the stored ones) and clears its flag.
+  (def- flat-ready ((mat (!vec int)) (row i64) (c i64) (dim i64) (prev int)) -> (!vec int)
+    (if (eq (vec-ref mat (fx+ row dim)) 1) (flat-scale (put mat (fx+ row dim) 0) row c dim prev) mat))
+
+  ;; In-place fraction-free Bareiss determinant with the same transpositions as bareiss-b: a zero pivot swaps in the
+  ;; first later row with a nonzero entry, and each swap flips the sign. Every true entry is the same minor bareiss-b
+  ;; computes; pending rows only defer the common factor.
+  (def- flat-bareiss ((mat (!vec int)) (perm !i64-vec) (c i64) (dim i64) (prev int) (negative bool)) -> int
+    (let ((r (flat-pivot mat perm c dim c)))
+      (cond ((fx< r 0) 0)
+            ((fx= c (fx- dim 1))
+             (let* ((row (fx* (i64-vec-ref perm c) (fx+ dim 1))) (v (vec-ref mat (fx+ row c)))
+                    (d (if (eq (vec-ref mat (fx+ row dim)) 1) (* prev v) v)))
+               (if negative (- 0 d) d)))
+            (t (let* ((swap (not (fx= r c))) ((p2 !i64-vec) (if swap (swap-rows perm c r) perm))
+                      (row (fx* (i64-vec-ref p2 c) (fx+ dim 1)))
+                      ((m1 (!vec int)) (flat-ready mat row c dim prev))
+                      (piv (vec-ref m1 (fx+ row c)))
+                      ((m2 (!vec int)) (flat-rows m1 p2 c (fx+ c 1) dim piv prev)))
+                 (flat-bareiss m2 p2 (fx+ c 1) dim piv (if swap (not negative) negative)))))))
+
+  ;; Identity permutation of logical rows.
+  (def- iota-rows ((v !i64-vec) (i i64)) -> !i64-vec
+    (if (fx= i (len v)) v (iota-rows (put v i i) (fx+ i 1))))
+
+  ;; The Sylvester determinant: the unchecked in-place path when the Hadamard preflight proves it cannot reach the
+  ;; policy ceiling, otherwise the checked elimination with its exact error behavior.
+  (def- sylvester-det ((a (vec int)) (b (vec int)) (m i64) (n i64) (l Policy)) -> (r/Result int str)
+    (let ((k (fx+ m n)))
+      (cond ((fx= k 0) (r/Ok 1))
+            ((hadamard-fits? a b n m (vec-ref l 4))
+             (r/Ok (flat-bareiss (syl-flat a b n k 0 (vec-make (fx* k (fx+ k 1)) 0)) (iota-rows (i64-vec-make k 0) 0) 0 k 1 nil)))
+            (t (bareiss-b (syl-matrix-b a b n (fx- k 1) (fx- k 1) nil) 1 nil (vec-ref l 5))))))
+
   ;; Corrects the determinant for the positive denominator clearing of each input.
   (def- resultant-b ((a Poly) (b Poly) (l Policy)) -> (r/Result Rat str)
     (let ((m (poly-deg a)) (n (poly-deg b)) (cap (vec-ref l 5)))
       (cond ((or (fx< m 0) (fx< n 0)) (r/Ok (q/rat-zero)))
             ((fx> (fx+ m n) 96) (r/Err "cas: Sylvester matrix work limit"))
             (t (ok-let ((aa (integral-b a cap)) (bb (integral-b b cap))
-                        (d (bareiss-b (syl-matrix-b (apply vec (cdr aa)) (apply vec (cdr bb)) n (fx- (fx+ m n) 1)
-                                        (fx- (fx+ m n) 1) nil) 1 nil cap)))
+                        (d (sylvester-det (apply vec (cdr aa)) (apply vec (cdr bb)) m n l)))
                  (if (= d 0) (r/Ok (q/rat-zero))
                    (ok-let ((da (rat-power-b (q/rat-from-int (car aa)) n cap))
                             (db (rat-power-b (q/rat-from-int (car bb)) m cap))
@@ -1151,15 +1255,34 @@
       (ok-let ((s (primitive-rem-b xs ys (length ys) b)))
         (sturm-prs-b ys (negate-ints-b s nil) b (cons (int-list-poly-b ys nil) acc)))))
 
-  ;; Strips repeated factors, then builds a signed, fraction-free Sturm sequence.
-  (def- sturm-chain-b ((p Poly) (l Policy)) -> (r/Result (list Poly) str)
+  ;; Strips repeated factors through the checked gcd and exact quotient, then builds the signed, fraction-free PRS.
+  (def- sturm-chain-full ((p Poly) (l Policy)) -> (r/Result (list Poly) str)
     (let ((b (vec-ref l 5)))
-      (cond ((poly-zero-p p) (r/Err "cas: zero polynomial has infinitely many roots"))
-            ((fx= (poly-deg p) 0) (r/Ok (list p)))
-            (t (ok-let ((d (deriv-b p l (poly-deg p) nil)) (g (gcd-checked-b p d l)) (sq (exact-quot-b p g l))
-                        (xs (primitive-ints-b sq b))
-                        (ds (deriv-b (int-list-poly-b xs nil) l (poly-deg sq) nil)) (ys (primitive-ints-b ds b)))
-                 (sturm-prs-b xs ys b (list (int-list-poly-b xs nil))))))))
+      (ok-let ((d (deriv-b p l (poly-deg p) nil)) (g (gcd-checked-b p d l)) (sq (exact-quot-b p g l))
+               (xs (primitive-ints-b sq b))
+               (ds (deriv-b (int-list-poly-b xs nil) l (poly-deg sq) nil)) (ys (primitive-ints-b ds b)))
+        (sturm-prs-b xs ys b (list (int-list-poly-b xs nil))))))
+
+  ;; The signed PRS of p itself, after the same checked derivative and primitive parts the full path forms first.
+  (def- direct-chain ((p Poly) (l Policy)) -> (r/Result (list Poly) str)
+    (let ((b (vec-ref l 5)))
+      (ok-let ((d (deriv-b p l (poly-deg p) nil)) (xs (primitive-ints-b p b)) (yd (primitive-ints-b d b))
+               (ds (deriv-b (int-list-poly-b xs nil) l (poly-deg p) nil)) (ys (primitive-ints-b ds b)))
+        (if (pairp yd) (sturm-prs-b xs ys b (list (int-list-poly-b xs nil))) (r/Err "cas: zero derivative")))))
+
+  ;; The last member of a nonempty chain.
+  (def- last-poly ((xs (list Poly))) -> Poly
+    (if (null (cdr xs)) (car xs) (last-poly (cdr xs))))
+
+  ;; The signed primitive PRS of (p, p') ends in their gcd, so a constant last member certifies that p is square-free:
+  ;; the full path would find gcd 1 (its fallback gcd PRS has the same magnitudes as this one), divide exactly by 1
+  ;; and build this same chain. Any other outcome, a failure included, reruns the full path unchanged.
+  (def- sturm-chain-b ((p Poly) (l Policy)) -> (r/Result (list Poly) str)
+    (cond ((poly-zero-p p) (r/Err "cas: zero polynomial has infinitely many roots"))
+          ((fx= (poly-deg p) 0) (r/Ok (list p)))
+          (t (match (direct-chain p l)
+               ((r/Ok chain) (if (fx= (poly-deg (last-poly chain)) 0) (r/Ok chain) (sturm-chain-full p l)))
+               ((r/Err _) (sturm-chain-full p l))))))
 
   ;; Builds a checked signed primitive Sturm chain whose first member is square-free.
   (def (cas-poly-sturm-chain a b) ((lim a) (p b)) -> (r/Result (list Poly) str)

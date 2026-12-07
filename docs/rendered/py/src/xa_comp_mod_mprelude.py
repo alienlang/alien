@@ -1889,6 +1889,9 @@ def xa_air_dropped_user_fns(names, kept, locals, st, acc):
 
 # Check user defs the reachability shake dropped (`-O1` name/arity checks, static types, `--strict-types`) like
 # `--no-shake` and `--jit-aln`; an explicit `(export ...)` list drops unexported defs in every mode, so it is skipped.
+# The type pass also covers every function the dropped defs reach (in source order), so their callees' inferred
+# results and body-proven bottom slots (`" ?bot:<fn>"`) match the whole-module pass: without them `(Ok "x")` left
+# its error slot `any`, which no effect-annotated function type admits.
 def xa_air_check_dropped_user_fns(mod1u, mod1s):
     names = xa_cmod_xcmfunord(mod1u)
     kept = xa_cmod_xcmfunord(mod1s)
@@ -1901,9 +1904,12 @@ def xa_air_check_dropped_user_fns(mod1u, mod1s):
         if (dead is None):
             return True
         else:
-            _pre = xa_o2_pre_check_defuns_with(dead, xa_cmod_xcmfuns(mod1u), xa_cmod_xcmglobs(mod1u), None, {})
+            funs = xa_cmod_xcmfuns(mod1u)
+            _pre = xa_o2_pre_check_defuns_with(dead, funs, xa_cmod_xcmglobs(mod1u), None, {})
+            seed = xa_shake_seed_names(dead, funs, None, None)
+            reach = xa_shake_filter_ord(names, xa_shake_bfs_loop(tail(seed), funs, head(seed)), None)
             v = tail(tail(tail(mod1u)))
-            _ty = xa_infer_types_mod_opts(xa_cmod_with_v(mod1u, map_put(map_put(v, 1, dead), 4, None)), True, None)
+            _ty = xa_infer_types_mod_opts(xa_cmod_with_v(mod1u, map_put(map_put(v, 1, reach), 4, None)), True, None)
             return True
 
 # Typecheck mode from process argv: `nil`, `t` (`--no-typecheck`) or `'strict` (`--strict-types`), rejecting both.

@@ -1959,7 +1959,8 @@ function xaXifScanUnit(forms, objid, items, ifm, privmap, mod) {
     xaAppendFast(ifm, xaXifPickDbasePins(items, null)),
     xaTgxPickItems(items, null),
     privmap,
-    true
+    true,
+    items
   );
   const linked = tail(xr);
   const xforms = xaTgxGlobalize(

@@ -891,30 +891,43 @@ AlienWeb beats every managed-runtime and framework arm on every workload (on W1:
 
 It beats Rust on W1 (1.01x, `p99` 318.6 vs. 402.9 us) and C on W4 (1.06x, with a lower `p99` than both C and Rust), and trails C on W1 and W8a and Rust on W4 and W8a (0.82x to 0.93x). AlienWeb peaks at 3.69 to 6.30 MB. Python is CPython 3.9.25, so treat it as a lower bound for newer Python.
 
-### Extended suite (median of 3)
+### Extended protocols & core sweep (`RUNS=5`, pinned)
 
-**Headline results:**
-- **TLS 1.3 + HTTP/2 (W2) & HTTP/3 (W2b):** W2 hits **34,742 req/s** (quiet `41,687`, **1.28x to 1.29x** Go 1.27 at **2.64x** less memory); W2b HTTP/3 + QUIC reaches **13,610 to 15,359 req/s**.
-- **Wasm RPC (W7) & 5k CDC (W5):** W7 hits **49,191 req/s** (quiet `60.9k`, **1.76x to 1.97x** Node.js at **31x+** less server memory); W5 5,000 subscribers reaches **773,544 deliveries/s** (**1.02x** Go, 44% lower p99).
-- **W5 1k & W6 MVCC:** W5 1k (`684,425` vs Go `744,369`, 45% lower p99) and W6 AlienDB MVCC (`85,611`, A/B `105k-114k` vs Go `92,664`, A/B `106,758`, 30% less memory).
+<p align="center">
+  <img src="assets/alienweb-protocols.svg" alt="AlienWeb Extended Protocol and Core HTTP/1.1 Benchmark Results (640px mobile-friendly)" width="640">
+</p>
+
+Pinned `RUNS=5` sweep (`W=4` workers, ran under ~180 1m background host load on 192 vCPUs where min/max ranges overlap on W2, W5, W6, and W3-vs-C, so ratios reflect in-sweep medians rather than noise-free statistical significance; byte-identical response checksums across arms except W4 Go, which emits equivalent HTML entities checked for determinism; full per-round samples in [`bench/web/results_protocols.json`](../bench/web/results_protocols.json), rendered via [`bench/web/render_svg.aln`](../bench/web/render_svg.aln)):
+
+- **Higher in-sweep median across all 5 extended arms + pure-Alien HTTP/3 (ranges overlap on W2/W5/W6 under ~180 host load):**
+  - **W2 (TLS 1.3 + HTTP/2 JSON):** **22,288 req/s** (**1.50x** Go 1.27 median at **2.07x** less memory: `7.05` vs. `14.60 MB`).
+  - **W2b (HTTP/3 + QUIC JSON):** **11,333 req/s** (peak `14,350`, `7.44 MB` server RSS with pooled H3 workers).
+  - **W5 (Live CDC fan-out):** **542,918 deliv/s** at 1,000 subscribers (**1.23x** Go median, 58% lower `p99`) and **591,250 deliv/s** at 5,000 subscribers (**1.11x** Go median; Go uses less RSS at 5k actors: `83.2` vs. `160.4 MB`).
+  - **W6 (Web + DB MVCC, 10k rows):** **53,213 req/s** (**1.12x** Go median at 19% less memory: `11.33` vs. `13.97 MB`).
+  - **W7 (`wasm32-web` Browser RPC):** **51,125 req/s** (**2.86x** Node.js JSON median at **24.9x** less server memory: `3.20` vs. `79.70 MB`).
+- **Core HTTP/1.1 & Binary RPC (same pinned sweep):** higher in-sweep medians than Bun (`1.35x` to `2.52x`), Go (`1.20x` to `13.08x`), and Node.js (`2.46x` to `4.89x`) on all four workloads, and higher in-sweep medians than minimal hand-written C `-O3` on W3 (**1.03x** median, overlapping min/max ranges) and W4 (**1.61x**).
 
 <details>
-<summary>Full extended suite benchmark table (median of 3)</summary>
+<summary>Full pinned extended &amp; core protocol table (RUNS=5)</summary>
 
-| Workload | Unit | AlienWeb | Baseline | AlienWeb vs. baseline |
+| Workload | Unit | AlienWeb | Reference baseline | AlienWeb vs. reference |
 |---|---|---:|---:|---:|
-| W2: TLS 1.3 + HTTP/2 JSON, 16 streams | req/s | **34,742** (quiet 41,687) | Go 1.27: 27,107 (quiet 32,405) | **1.28x to 1.29x** (2.64x less memory) |
-| W2b: HTTP/3 + QUIC JSON, 16 lanes (`h3_server`) | req/s | 13,610 to 15,359 | no Go arm (no QUIC library vendored) | |
-| W5: Live CDC, 1,000 subscribers (1:1 actors) | deliveries/s | 684,425 | Go 1.27: 744,369 | 0.92x (45% lower p99) |
-| W5: Live CDC, 5,000 subscribers (1:1 actors) | deliveries/s | **773,544** | Go 1.27: 760,033 | **1.02x** (44% lower p99) |
-| W6: AlienWeb + AlienDB MVCC (10k rows) | req/s | 85,611 (A/B 105k to 114k) | Go 1.27: 92,664 (A/B 106,758) | 0.92x (30% less memory) |
-| W7: `wasm32-web` ALNR RPC vs. Node JSON | req/s | **49,191** (quiet 60.9k) | Node.js: 27.9k (quiet 30.9k) | **1.76x to 1.97x** (31x+ less server memory) |
+| W2: TLS 1.3 + HTTP/2 JSON, 16 streams | req/s | **22,288** (`7.05 MB`) | Go 1.27: 14,864 (`14.60 MB`) | **1.50x** (2.07x less RSS) |
+| W2b: HTTP/3 + QUIC JSON, 16 lanes (`h3_server`) | req/s | **11,333** (`7.44 MB`) | pure-Alien client & server | pooled H3 workers |
+| W5: Live CDC, 1,000 subscribers (1:1 actors) | deliv/s | **542,918** (`48.7 MB`) | Go 1.27: 441,858 (`21.1 MB`) | **1.23x** (58% lower p99) |
+| W5: Live CDC, 5,000 subscribers (1:1 actors) | deliv/s | **591,250** (`160.4 MB`) | Go 1.27: 534,399 (`83.2 MB`) | **1.11x** (lower p99; Go lower RSS) |
+| W6: AlienWeb + AlienDB MVCC (10k rows) | req/s | **53,213** (`11.3 MB`) | Go 1.27: 47,452 (`14.0 MB`) | **1.12x** (19% less RSS) |
+| W7: `wasm32-web` ALNR RPC vs. Node JSON | req/s | **51,125** (`3.20 MB`) | Node.js: 17,870 (`79.7 MB`) | **2.86x** (24.9x less server RSS) |
+| W1: Dynamic JSON API (HTTP/1.1) | req/s | 254,062 (`5.90 MB`) | C -O3: 275,240 / Go: 116,658 | 0.92x C / **2.18x** Go / **1.55x** Bun |
+| W3: Typed Binary RPC (`ALNR` v1) | RPC/s | **295,752** (`4.25 MB`) | C -O3: 287,529 / Go: 247,210 | **1.03x** C / **1.20x** Go / **1.35x** Bun |
+| W4: Escaped SSR HTML (100-Row Table) | pages/s | **42,486** (`5.03 MB`) | C -O3: 26,447 / Go: 3,249 | **1.61x** C / **13.08x** Go / **2.52x** Bun |
+| W8a: HTTP/1.1 + 10k In-Memory KV | req/s | 216,344 (`6.89 MB`) | C -O3: 277,479 / Go: 98,725 | 0.78x C / **2.19x** Go / **1.41x** Bun |
 
 </details>
 
 Go emits different but equivalent HTML entities on W4 (as do Jinja2 and Ruby `CGI.escapeHTML`); each entity group is checked for run-to-run determinism. W8a exercises an in-memory KV lookup; W6 is the durable AlienDB plus lease-fence measurement.
 
-W2 overtook Go once pooled H2 handler workers replaced two spawns per stream. W5 at 5,000 subscribers still uses more memory than Go (160.5 vs. 88.5 MB). See the [remaining gaps](../bench/web/README.md#remaining-runtime-level-gaps).
+W2 overtook Go once pooled H2 handler workers, response HPACK caching, and batched writer events landed; W2b adopted the same pooled-worker design. W5 at 5,000 subscribers still uses more memory than Go (`160.4` vs. `83.2 MB`). See the [remaining gaps](../bench/web/README.md#remaining-runtime-level-gaps).
 
 ### TechEmpower-Style 5-Endpoint HTTP + AlienDB Benchmark & Starter API
 

@@ -18,7 +18,7 @@
   (export
     pager-mmap-open pager-mmap-attach pager-mmap-detach pager-mmap-remap pager-mmap-get pager-mmap-scan
     pager-mmap-commit pager-mmap-checkpoint pager-mmap-close pager-mmap-crash-close pager-ix-mmap-handle
-    pager-ix-mmap-pages pager-ix-mmap-served)
+    pager-ix-mmap-pages pager-ix-mmap-served pager-mmap-run pager-mmap-scan-mask)
 
   (import exp.db.pager :as pg)
   (import exp.db.pager_wb :as wb)
@@ -139,7 +139,8 @@
   ;; deeper than 30. A mapped page's header words come from one bulk read. The first WARM times a mapped internal page
   ;; is met the call falls back to the pool path, which caches that page (internal pages are few and hot, so they then
   ;; stay resident and are read from their frames); after that budget mapped internal pages are searched in place.
-  (def- mdesc ((st !i64-vec) (h i64) (np i64) (pid i64) (key i64) (depth i64) (lo i64) (hi i64)) -> !i64-vec (!fs-ro)
+  (def- mdesc ((st !i64-vec) (h i64) (np i64) (pid i64) (key i64) (depth i64) (lo i64) (hi i64) (run i64)) -> !i64-vec
+    (!fs-ro)
     (let* (((s1 !i64-vec) (page-ref st np pid))
            (p (rd s1 (mx ref))))
       (if (or (fx= p (NONE)) (fx> depth 30))
@@ -151,12 +152,13 @@
                (eb (fx+ 8 (fx* (fxand (fxshr w4 32) 65535) 2))))
           (cond
             ((and (fx< p 0) (not (hdr-ok-p w0 n w4))) (wr s1 (mx serv) 0))
+            ((and (fx= ty 2) (fx> run (FIXMIN))) (mleaf-run s1 h p eb n key run lo hi))
             ((fx= ty 2) (wr (wr (wr (wr (mleaf s1 h p eb n key lo hi) (mx serv) 1) (mx ref) p) (mx n) n) (mx eb) eb))
             ((and (fx= ty 1) (fx< p 0) (fx< (rd s1 (mx wc)) (WARM)))
              (let ((w (fx+ (rd s1 (mx wc)) 1))) (wr (wr s1 (mx wc) w) (mx serv) 0)))
             ((fx= ty 1)
              (let ((left (if (fx< p 0) (fxw (i64-vec-ref hv 5)) (rd s1 (fx+ p 5)))))
-               (mchild s1 h np p eb n key depth lo hi left)))
+               (mchild s1 h np p eb n key depth lo hi left run)))
             (t (wr s1 (mx serv) 0)))))))
 
   ;; Lower bound of key in leaf ref p into ix, with found / val set like pager-get. For a mapped leaf with an
@@ -188,7 +190,7 @@
   ;; separator bounds: for a mapped page with an interpolation guess, from one 16-entry bulk read when it brackets the
   ;; separator, else per word.
   (def- mchild ((st !i64-vec) (h i64) (np i64) (p i64) (eb i64) (n i64) (key i64) (depth i64) (lo i64) (hi i64)
-                (left i64)) -> !i64-vec (!fs-ro)
+                (left i64) (run i64)) -> !i64-vec (!fs-ro)
     (let* ((k1 (fx+ key 1))
            (hint (and (fx< p 0) (fx>= n 16) (fx< key (FIXMAX)) (fx<= lo k1) (fx< k1 hi) (fx>= lo -288230376151711744)
                       (fx<= hi 288230376151711744) (fx<= (fx- hi lo) 1125899906842624)))
@@ -201,18 +203,18 @@
         (let ((c (if (fx= i 0) left (fxw (i64-vec-ref wv (fx- (fx* j 2) 1)))))
               (clo (if (fx= i 0) lo (fxw (i64-vec-ref wv (fx* (fx- j 1) 2)))))
               (chi (if (fx< j 16) (fxw (i64-vec-ref wv (fx* j 2))) hi)))
-          (mdesc st h np c key (fx+ depth 1) clo (if (fx< i n) chi hi)))
-        (mchild-words st h np p eb n key depth lo hi))))
+          (mdesc st h np c key (fx+ depth 1) clo (if (fx< i n) chi hi) run))
+        (mchild-words st h np p eb n key depth lo hi run))))
 
   ;; mchild through per-word reads.
-  (def- mchild-words ((st !i64-vec) (h i64) (np i64) (p i64) (eb i64) (n i64) (key i64) (depth i64) (lo i64) (hi i64))
-      -> !i64-vec (!fs-ro)
+  (def- mchild-words ((st !i64-vec) (h i64) (np i64) (p i64) (eb i64) (n i64) (key i64) (depth i64) (lo i64) (hi i64)
+                      (run i64)) -> !i64-vec (!fs-ro)
     (let* (((s1 !i64-vec) (if (fx< key (FIXMAX)) (mlb st h p eb n (fx+ key 1) lo hi) (wr st (mx ix) n)))
            (i (rd s1 (mx ix)))
            (c (if (fx= i 0) (pw s1 h p 5) (pw s1 h p (fx+ eb (fx- (fx* i 2) 1)))))
            (clo (if (fx= i 0) lo (pw s1 h p (fx+ eb (fx* (fx- i 1) 2)))))
            (chi (if (fx< i n) (pw s1 h p (fx+ eb (fx* i 2))) hi)))
-      (mdesc s1 h np c key (fx+ depth 1) clo chi)))
+      (mdesc s1 h np c key (fx+ depth 1) clo chi run)))
 
   ;; True when the pager carries no error and pager.db is mapped (else every call takes the pool path).
   (defmacro mapped-p (st) `(and (fx> (rd ,st (mx h)) 0) (fx= (rd ,st (pg/pager-ix-err)) 0)))
@@ -224,13 +226,13 @@
       (wr (pg/pager-get st key) (mx serv) 0)
       (let* ((h (rd st (mx h)))
              (root (rd st (pg/pager-ix-root))) (np (rd st (mx np)))
-             ((s1 !i64-vec) (mdesc st h np root key 0 (FIXMIN) (FIXMAX))))
+             ((s1 !i64-vec) (mdesc st h np root key 0 (FIXMIN) (FIXMAX) (FIXMIN))))
         (if (fx= (rd s1 (mx serv)) 0) (pg/pager-get s1 key) s1))))
 
   ;; Visit entry words e .. end-1 (of the state for a resident leaf, p >= 0, else of the copied entry vector ev) while
   ;; key <= hi and fewer than limit rows were taken: serv = 1 when the scan is complete, 2 when this leaf ran out
   ;; (count and sum left in the scan-n and val registers either way), 0 on a word outside the fixnum range.
-  (def- mrun ((st !i64-vec) (ev i64-vec) (p i64) (e i64) (end i64) (hi i64) (limit i64) (cnt i64) (sum i64))
+  (def- mrun ((st !i64-vec) (ev i64-vec) (p i64) (e i64) (end i64) (hi i64) (limit i64) (cnt i64) (sum i64) (mask i64))
       -> !i64-vec
     (cond
       ((fx>= cnt limit) (wr (wr (wr st (pg/pager-ix-scan-n) cnt) (pg/pager-ix-val) sum) (mx serv) 1))
@@ -241,31 +243,32 @@
          (cond
            ((not (and (fixnump k) (fixnump v))) (wr st (mx serv) 0))
            ((fx> k hi) (wr (wr (wr st (pg/pager-ix-scan-n) cnt) (pg/pager-ix-val) sum) (mx serv) 1))
+           ((not (fx= (fxand k mask) mask)) (mrun st ev p (fx+ e 2) end hi limit cnt sum mask))
            ((fx< cnt (pg/pager-scan-max))
             (let ((o (pg/pager-ix-scan-key cnt)))
-              (mrun (wr (wr st o k) (fx+ o 1) v) ev p (fx+ e 2) end hi limit (fx+ cnt 1) (fx+ sum v))))
-           (t (mrun st ev p (fx+ e 2) end hi limit (fx+ cnt 1) (fx+ sum v))))))))
+              (mrun (wr (wr st o k) (fx+ o 1) v) ev p (fx+ e 2) end hi limit (fx+ cnt 1) (fx+ sum v) mask)))
+           (t (mrun st ev p (fx+ e 2) end hi limit (fx+ cnt 1) (fx+ sum v) mask)))))))
 
   ;; Scan leaf ref p from entry i (n entries from word eb), then follow right siblings (at most hops more leaves): a
   ;; mapped leaf is copied in bulk reads of at most chunk entries (doubling, so a short scan copies little).
   (def- mwalk ((st !i64-vec) (h i64) (np i64) (p i64) (i i64) (n i64) (eb i64) (hi i64) (limit i64) (hops i64)
-               (chunk i64)) -> !i64-vec (!fs-ro)
+               (chunk i64) (mask i64)) -> !i64-vec (!fs-ro)
     (let* ((cnt (rd st (pg/pager-ix-scan-n)))
-           (sum (rd st (pg/pager-ix-val))) (want (fx- limit cnt))
+           (sum (rd st (pg/pager-ix-val))) (want (if (fx> mask 0) (fx* (fx- limit cnt) 4) (fx- limit cnt)))
            (t0 (if (fx< (fx- n i) want) (fx- n i) want))
            (take (if (and (fx< p 0) (fx> t0 chunk)) chunk t0)) (mapped (and (fx< p 0) (fx> take 0)))
            (ev (if mapped (fd-mmap-read-i64-vec h (fx- (fx* (fx+ eb (fx* i 2)) 8) (fx+ p 1)) (fx* take 2)) (i64-vec-make 0 0)))
            (e0 (if (fx>= p 0) (fx+ p (fx+ eb (fx* i 2))) 0))
            (end (if (fx>= p 0) (fx+ e0 (fx* take 2)) (fx* take 2)))
-           ((s1 !i64-vec) (mrun st ev p e0 end hi limit cnt sum)))
+           ((s1 !i64-vec) (mrun st ev p e0 end hi limit cnt sum mask)))
       (cond
         ((not (fx= (rd s1 (mx serv)) 2)) s1)
-        ((fx< (fx+ i take) n) (mwalk s1 h np p (fx+ i take) n eb hi limit hops (fx* chunk 2)))
-        (t (mnext s1 h np p hi limit hops)))))
+        ((fx< (fx+ i take) n) (mwalk s1 h np p (fx+ i take) n eb hi limit hops (fx* chunk 2) mask))
+        (t (mnext s1 h np p hi limit hops mask)))))
 
   ;; Move an exhausted scan to the right sibling of leaf ref p (complete at the last leaf; serv = 0 for a sibling that
   ;; is neither resident nor mapped, is not a leaf, has a bad header, or past the hop budget).
-  (def- mnext ((st !i64-vec) (h i64) (np i64) (p i64) (hi i64) (limit i64) (hops i64)) -> !i64-vec (!fs-ro)
+  (def- mnext ((st !i64-vec) (h i64) (np i64) (p i64) (hi i64) (limit i64) (hops i64) (mask i64)) -> !i64-vec (!fs-ro)
     (let ((right (pw st h p 6)))
       (cond
         ((fx>= (rd st (pg/pager-ix-scan-n)) limit) (wr st (mx serv) 1))
@@ -280,7 +283,7 @@
                     (n (pw s1 h q 3)) (w4 (pw s1 h q 4)) (eb (fx+ 8 (fx* (fxand (fxshr w4 32) 65535) 2))))
                (if (or (not (fx= (fxshr w0 32) 2)) (and (fx< q 0) (not (hdr-ok-p w0 n w4))))
                  (wr s1 (mx serv) 0)
-                 (mwalk s1 h np q 0 n eb hi limit (fx- hops 1) 16)))))))))
+                 (mwalk s1 h np q 0 n eb hi limit (fx- hops 1) (if (fx> mask 0) 256 16) mask)))))))))
 
   ;; pager-scan-range through the mapping: the same scan-n register, value sum in val and first pager-scan-max (key,
   ;; value) pairs; serv = 1 when the mapping served it, else the pool path pg/pager-scan-range redid the whole scan.
@@ -289,12 +292,93 @@
       (wr (pg/pager-scan-range st lo hi limit) (mx serv) 0)
       (let* ((h (rd st (mx h)))
              (root (rd st (pg/pager-ix-root))) (np (rd st (mx np)))
-             ((s0 !i64-vec) (mdesc st h np root lo 0 (FIXMIN) (FIXMAX)))
+             ((s0 !i64-vec) (mdesc st h np root lo 0 (FIXMIN) (FIXMAX) (FIXMIN)))
              ((s1 !i64-vec) (wr (wr s0 (pg/pager-ix-scan-n) 0) (pg/pager-ix-val) 0))
              (ok (fx= (rd s1 (mx serv)) 1)) (p (rd s1 (mx ref))) (i (rd s1 (mx ix)))
              (n (rd s1 (mx n))) (eb (rd s1 (mx eb))) (hops (rd s1 (pg/pager-ix-npages)))
-             ((s2 !i64-vec) (if ok (mwalk s1 h np p i n eb hi limit hops 16) s1)))
+             ((s2 !i64-vec) (if ok (mwalk s1 h np p i n eb hi limit hops 16 0) s1)))
         (if (fx= (rd s2 (mx serv)) 1) s2 (pg/pager-scan-range s2 lo hi limit)))))
+
+  ;; pager-mmap-scan keeping only the keys k with (k & mask) = mask (limit counts kept pairs, at most pager-scan-max),
+  ;; such as the row heads of an exp.db.pager_schema inline table: serv = 1 when the mapping served it; serv = 0 (no
+  ;; mapping, or a page it cannot serve) leaves the scan buffer undefined for the caller's own fallback.
+  (def pager-mmap-scan-mask ((st !i64-vec) (lo i64) (hi i64) (limit i64) (mask i64)) -> !i64-vec (!fs !fs-ro !try)
+    (if (or (not (mapped-p st)) (fx> lo hi) (fx<= limit 0))
+      (wr st (mx serv) 0)
+      (let* ((h (rd st (mx h)))
+             (root (rd st (pg/pager-ix-root))) (np (rd st (mx np)))
+             ((s0 !i64-vec) (mdesc st h np root lo 0 (FIXMIN) (FIXMAX) (FIXMIN)))
+             ((s1 !i64-vec) (wr (wr s0 (pg/pager-ix-scan-n) 0) (pg/pager-ix-val) 0))
+             (ok (fx= (rd s1 (mx serv)) 1)) (p (rd s1 (mx ref))) (i (rd s1 (mx ix)))
+             (n (rd s1 (mx n))) (eb (rd s1 (mx eb))) (hops (rd s1 (pg/pager-ix-npages)))
+             (lim (if (fx> limit (pg/pager-scan-max)) (pg/pager-scan-max) limit)))
+        (if ok (mwalk s1 h np p i n eb hi lim hops (fx* lim 4) mask) s1))))
+
+  ;; Run lookup at a mapped leaf for mdesc (keys key..hi): one bulk read copies the 16 entries from
+  ;; just below the interpolation guess; when they bracket key and reach past hi (or end the leaf, which has no right
+  ;; sibling) the entries in key..hi go to the scan buffer with serv = 1 and the count in scan-n, else serv = 0 (the
+  ;; caller redoes the lookup as a scan). A resident leaf is read from its frame (frame-run).
+  (def- mleaf-run ((st !i64-vec) (h i64) (p i64) (eb i64) (n i64) (key i64) (hi i64) (lo i64) (hb i64)) -> !i64-vec
+    (!fs-ro)
+    (if (fx>= p 0) (frame-run st h p eb n key hi lo hb) (mapped-run st h p eb n key hi lo hb)))
+
+  ;; mleaf-run of a resident leaf at frame word p: the lower bound of key, then the frame entries up to hi; serv = 0
+  ;; only when they run to the leaf's end and it has a right sibling.
+  (def- frame-run ((st !i64-vec) (h i64) (p i64) (eb i64) (n i64) (key i64) (hi i64) (lo i64) (hb i64)) -> !i64-vec
+    (!fs-ro)
+    (let* (((s1 !i64-vec) (mlb st h p eb n key lo hb))
+           (i (rd s1 (mx ix)))
+           ((s2 !i64-vec) (frame-copy s1 (fx+ p (fx+ eb (fx* i 2))) (fx+ p (fx+ eb (fx* n 2))) hi 0))
+           (e (fx+ i (rd s2 (pg/pager-ix-scan-n)))))
+      (wr s2 (mx serv) (if (or (fx< e n) (fx= (rd s2 (fx+ p 6)) 0)) 1 0))))
+
+  ;; Copy the frame entries at words w .. end-1 with key <= hi to scan pairs cnt..; scan-n gets the count.
+  (def- frame-copy ((st !i64-vec) (w i64) (end i64) (hi i64) (cnt i64)) -> !i64-vec
+    (if (or (fx>= w end) (fx> (rd st w) hi) (fx>= cnt (pg/pager-scan-max)))
+      (wr st (pg/pager-ix-scan-n) cnt)
+      (let ((o (pg/pager-ix-scan-key cnt))
+            (k (rd st w))
+            (v (rd st (fx+ w 1))))
+        (frame-copy (wr (wr st o k) (fx+ o 1) v) (fx+ w 2) end hi (fx+ cnt 1)))))
+
+  ;; mleaf-run of a mapped leaf (one window read).
+  (def- mapped-run ((st !i64-vec) (h i64) (p i64) (eb i64) (n i64) (key i64) (hi i64) (lo i64) (hb i64)) -> !i64-vec
+    (!fs-ro)
+    (let* ((hint (and (fx< p 0) (fx>= n 16) (fx<= lo key) (fx< key hb) (fx>= lo -288230376151711744)
+                      (fx<= hb 288230376151711744) (fx<= (fx- hb lo) 1125899906842624)))
+           (g (if hint (fx/ (fx* (fx- key lo) n) (fx- hb lo)) 0))
+           (a (cond ((not hint) 0) ((fx> g (fx- n 13)) (fx- n 16)) ((fx> g 3) (fx- g 4)) (t 0)))
+           (wv (if hint (fd-mmap-read-i64-vec h (fx- (fx* (fx+ eb (fx* a 2)) 8) (fx+ p 1)) 32) (i64-vec-make 0 0)))
+           (j (if hint (win-lb wv 0 key) 16))
+           (ok (and hint (or (fx= a 0) (fx< (fxw (i64-vec-ref wv 0)) key)) (fx< j 16)))
+           ((s1 !i64-vec) (if ok (win-copy st wv j hi 0) (wr st (mx serv) 0)))
+           (e (if ok (fx+ j (rd s1 (pg/pager-ix-scan-n))) 0)))
+      (cond
+        ((not ok) s1)
+        ((fx< e 16) (wr s1 (mx serv) 1))
+        ((and (fx= (fx+ a 16) n) (fx= (pw s1 h p 6) 0)) (wr s1 (mx serv) 1))
+        (t (wr s1 (mx serv) 0)))))
+
+  ;; Copy window entries j.. with key <= hi to scan pairs cnt.. (stopping at the first larger key or the window end);
+  ;; scan-n gets the count.
+  (def- win-copy ((st !i64-vec) (wv i64-vec) (j i64) (hi i64) (cnt i64)) -> !i64-vec
+    (if (or (fx>= j 16) (fx> (fxw (i64-vec-ref wv (fx* j 2))) hi))
+      (wr st (pg/pager-ix-scan-n) cnt)
+      (let ((o (pg/pager-ix-scan-key cnt)))
+        (win-copy (wr (wr st o (fxw (i64-vec-ref wv (fx* j 2)))) (fx+ o 1) (fxw (i64-vec-ref wv (fx+ (fx* j 2) 1)))) wv
+                  (fx+ j 1) hi (fx+ cnt 1)))))
+
+  ;; Range read of the keys lo..hi (at most 1,024 of them, such as an exp.db.pager_schema inline row's 32): the scan
+  ;; buffer and scan-n get every pair as pager-mmap-scan leaves them, served by the descent's single window read of a
+  ;; mapped leaf when the pairs fit in it (serv = 1), else by pager-mmap-scan.
+  (def pager-mmap-run ((st !i64-vec) (lo i64) (hi i64)) -> !i64-vec (!fs !fs-ro !try)
+    (let ((lim (if (fx> (fx- hi lo) 1023) 1024 (fx+ (fx- hi lo) 1))))
+      (if (or (not (mapped-p st)) (fx> lo hi))
+        (pager-mmap-scan st lo hi lim)
+        (let* ((h (rd st (mx h)))
+               (root (rd st (pg/pager-ix-root))) (np (rd st (mx np)))
+               ((s1 !i64-vec) (mdesc st h np root lo 0 (FIXMIN) (FIXMAX) hi)))
+          (if (fx= (rd s1 (mx serv)) 1) s1 (pager-mmap-scan s1 lo hi lim))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Mapping lifecycle: attach (with a one-time CRC32C sweep), remap, detach, and the wrapped pager calls

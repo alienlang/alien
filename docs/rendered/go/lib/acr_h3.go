@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 136 fns, 12 structs | 48 effectful]
+// [Alien pure view (go) | 141 fns, 13 structs | 52 effectful]
 // effects: spawn=7
 package acr_h3
 
@@ -178,6 +178,7 @@ func alDel(m any, k any) map[any]any {
 	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
+func alRecv() any { return nil }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
@@ -592,6 +593,28 @@ func makeH3response(status int64, headers []struct{ Head string; Tail string }, 
 	return H3Response{Status: status, Headers: headers, Body: body}
 }
 
+// Command protocol for pooled per-connection HTTP/3 request worker actors.
+type H3WkCmd interface {
+	isH3WkCmd()
+}
+
+type H3WkRun struct {
+	Sid int64
+	Qon bool
+	Init string
+	InitFin bool
+}
+
+func (H3WkRun) isH3WkCmd() {}
+
+type H3WkPooled struct{}
+
+func (H3WkPooled) isH3WkCmd() {}
+
+type H3WkStop struct{}
+
+func (H3WkStop) isH3WkCmd() {}
+
 // Control protocol of HTTP/3 server and client helper actors. H3Charge asks a server connection
 // actor to reserve n buffered request-body bytes for the sending stream (n <= 0 releases, unanswered).
 type H3Ctl interface {
@@ -698,6 +721,14 @@ type H3Charge struct {
 }
 
 func (H3Charge) isH3Ctl() {}
+
+type H3WkDone struct {
+	W AlPid[H3WkCmd]
+	Sid int64
+	Reuse bool
+}
+
+func (H3WkDone) isH3Ctl() {}
 
 // Replies to H3Ctl RPCs.
 type H3Ack interface {
@@ -2037,15 +2068,15 @@ func h3QpackDoDec(c q.Quicconn, qctx H3QpackCtx, reply AlPid[H3Ack], tag int64, 
 	}
 }
 
-// RPC helper: encode fields for stream sid via owner's QPACK encoder stream.
+// RPC helper: encode fields for stream sid via owner's QPACK encoder stream; returns nil on 5 s timeout.
 // local
 // !caps: (!io !actors)
-func qpackRpcEnc(owner AlPid[H3Ctl], sid int64, fields []struct{ Head string; Tail string }) string {
+func qpackRpcEncOpt(owner AlPid[H3Ctl], sid int64, fields []struct{ Head string; Tail string }) *string {
 	tag := sysTimeNs()
 	send(owner, H3QpackEncReq{Reply: self(), Tag: tag, Sid: sid, Fields: fields})
 	__xar_msg := alRecvTimeout(5000) // recv-match
 	if __xar_msg == nil {
-		return qpackEncodeFieldSection(fields)
+		return nil
 	} else {
 		__xar_m := alAt(__xar_msg, 1)
 		if __xar_v, ok := __xar_m.(H3EncReply); ok {
@@ -2058,6 +2089,18 @@ func qpackRpcEnc(owner AlPid[H3Ctl], sid int64, fields []struct{ Head string; Ta
 			}
 		}
 		panic("non-exhaustive")
+	}
+}
+
+// RPC helper: encode fields for stream sid via owner's QPACK encoder stream, falling back to static encoding on timeout.
+// local
+// !caps: (!io !actors)
+func qpackRpcEnc(owner AlPid[H3Ctl], sid int64, fields []struct{ Head string; Tail string }) string {
+	blk := qpackRpcEncOpt(owner, sid, fields)
+	if (blk == nil) {
+		return qpackEncodeFieldSection(fields)
+	} else {
+		return blk
 	}
 }
 
@@ -2264,15 +2307,17 @@ func parseResponseOpt(wire string, sid int64, owner AlPid[H3Ctl], head bool, qpa
 	}
 }
 
-// Request stream actor: consume pre-delivered bytes (or read within the connection budget),
+// Serve one HTTP/3 request stream: consume pre-delivered bytes (or read within the connection budget),
 // release any reservation, run the handler and write the response with FIN asynchronously.
+// Skips the deadline clock read on the fast path where the complete request arrived in init.
 // local
 // !caps: (!io !actors !e)
-func requestActor(c q.Quicconn, sid int64, owner AlPid[H3Ctl], handler func(H3Request) H3Response, qpackOn bool, init string, initFin bool) AlSym {
-	deadline := alWrap((sysTimeNs() + 30000000000))
+func requestActor(c q.Quicconn, sid int64, owner AlPid[H3Ctl], handler func(H3Request) H3Response, qpackOn bool, init string, initFin bool) bool {
 	ilen := alLen(init)
+	fast := alAnd(initFin, func() any { return (ilen <= bodyQuantum()) })
+	deadline := func() any { if alTruthy(fast) { return 0 }; return alWrap((sysTimeNs() + 30000000000)) }()
 	rd := func() any {
-		if (alTruthy(initFin) && (ilen <= bodyQuantum())) {
+		if alTruthy(fast) {
 			return makeH3body(init, 0, nil)
 		} else if (ilen > 0) {
 			need := alWrap((ilen - bodyQuantum()))
@@ -2296,7 +2341,7 @@ func requestActor(c q.Quicconn, sid int64, owner AlPid[H3Ctl], handler func(H3Re
 	req := func() any { if ((wire == nil) || (code > 0)) { return nil }; return parseRequestOpt(wire, sid, owner, qpackOn) }()
 	if (code > 0) {
 		q.quicClose(c, code, "frame not allowed on request stream")
-		return alSym("error")
+		return nil
 	} else if (req == nil) {
 		if alTruthy(qpackOn) {
 			send(owner, H3QpackCancel{Sid: sid})
@@ -2307,16 +2352,129 @@ func requestActor(c q.Quicconn, sid int64, owner AlPid[H3Ctl], handler func(H3Re
 			func() any { if alTruthy(h3bodyRefused(rd)) { return 263 }; return 270 }(),
 		)
 		if (wire == nil) {
-			return drainUntil(c, sid, deadline)
-		} else {
-			return alSym("malformed")
+			drainUntil(
+				c,
+				sid,
+				func() any { if (deadline == 0) { return alWrap((sysTimeNs() + 30000000000)) }; return deadline }(),
+			)
 		}
+		return nil
 	} else {
 		resp := handler(req)
 		head := alEqual(h3requestMethod(req), "HEAD")
-		out := func() any { if alTruthy(qpackOn) { return responseWireBlk(resp, head, qpackRpcEnc(owner, sid, responseFields(resp))) }; return responseWire(resp, head) }()
+		encBlk := func() any { if alTruthy(qpackOn) { return qpackRpcEncOpt(owner, sid, responseFields(resp)) }; return nil }()
+		encOk := ((!alTruthy(qpackOn)) || (!(encBlk == nil)))
+		out := func() any {
+			if alTruthy(qpackOn) {
+				return responseWireBlk(
+					resp,
+					head,
+					func() any { if (encBlk == nil) { return qpackEncodeFieldSection(responseFields(resp)) }; return encBlk }(),
+				)
+			} else {
+				return responseWire(resp, head)
+			}
+		}()
 		q.quicStreamSendAsync(c, sid, out, true)
-		return alSym("served")
+		return (alTruthy(fast) && alTruthy(encOk) && (h3responseStatus(resp) < 500) && (alLen(out) <= 16384))
+	}
+}
+
+// Wait for the connection actor's pool verdict after H3WkDone, draining any stray messages left
+// behind by the handler or late RPC replies so the next request sees a clean mailbox.
+// local
+// !caps: (!io !actors)
+func workerVerdict(owner AlPid[H3Ctl], deadlineNs int64, remMs int64) bool {
+	if (remMs <= 0) {
+		return nil
+	} else {
+		__xar_msg := alRecvTimeout(remMs) // recv-match
+		if __xar_msg == nil {
+			return nil
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if _, ok := __xar_m.(H3WkPooled); ok {
+				return true
+			}
+			if _, ok := __xar_m.(H3WkStop); ok {
+				return nil
+			}
+			if (alIsPair(__xar_m) &&
+				(alHead(__xar_m) == alSym("down")) &&
+				(alIsPair(alTail(__xar_m)) &&
+					(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+				p := alHead(alTail(__xar_m))
+				_ = p
+				if alEqual(p, owner) {
+					return nil
+				}
+			}
+			return workerVerdict(owner, deadlineNs, alWrap(alDiv(alWrap((deadlineNs - sysTimeNs())), 1000000)))
+		}
+	}
+}
+
+// Pooled per-connection HTTP/3 request worker: serves small requests repeatedly without per-stream spawn/monitor.
+// Waits for the owner's pool verdict after each reusable request to drain stray mailbox messages before reuse.
+// local
+// !caps: (!io !actors !e)
+func requestWorkerLoop(c q.Quicconn, owner AlPid[H3Ctl], handler func(H3Request) H3Response) AlSym {
+	__xar_msg := alRecv() // recv-match
+	if __xar_v, ok := __xar_msg.(H3WkRun); ok {
+		sid := __xar_v.Sid
+		_ = sid
+		qon := __xar_v.Qon
+		_ = qon
+		init := __xar_v.Init
+		_ = init
+		fin := __xar_v.InitFin
+		_ = fin
+		reuse := requestActor(c, sid, owner, handler, qon, init, fin)
+		var me AlPid[H3WkCmd] = self()
+		send(owner, H3WkDone{W: me, Sid: sid, Reuse: reuse})
+		if (alTruthy(reuse) && alTruthy(workerVerdict(owner, alWrap((sysTimeNs() + 10000000000)), 10000))) {
+			return requestWorkerLoop(c, owner, handler)
+		} else {
+			return alSym("retired")
+		}
+	}
+	if _, ok := __xar_msg.(H3WkStop); ok {
+		return alSym("stopped")
+	}
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("down")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+		p := alHead(alTail(__xar_msg))
+		_ = p
+		if alEqual(p, owner) {
+			return alSym("orphaned")
+		}
+	}
+	return requestWorkerLoop(c, owner, handler)
+}
+
+// Send H3WkStop to every idle worker in ws.
+// local
+// !caps: !actors
+func stopIdleWorkers(ws []AlPid[H3WkCmd]) bool {
+	if (ws == nil) {
+		return true
+	} else {
+		send(alHead(ws), H3WkStop{})
+		return stopIdleWorkers(alTail(ws))
+	}
+}
+
+// Remove worker p from an idle worker list.
+// local
+func dropIdleWorker(ws []AlPid[H3WkCmd], p AlPid[H3WkCmd], acc []AlPid[H3WkCmd]) []AlPid[H3WkCmd] {
+	if (ws == nil) {
+		return reverse(acc)
+	} else if alEqual(alHead(ws), p) {
+		return dropIdleWorker(alTail(ws), p, acc)
+	} else {
+		return dropIdleWorker(alTail(ws), p, alCons(alHead(ws), acc))
 	}
 }
 
@@ -2381,9 +2539,9 @@ func budgetDrop(b H3Budget, p AlPid[H3Ack]) H3Budget {
 
 // Remove one entry from a request tracking map if present.
 // local
-func untrack(active map[AlPid[H3Ctl]]int64, p AlPid[H3Ctl]) map[AlPid[H3Ctl]]int64 {
+func untrack(active map[AlPid[H3WkCmd]]int64, p AlPid[H3WkCmd]) map[AlPid[H3WkCmd]]int64 {
 	if alHas(active, p) {
-		return alNarrow[map[AlPid[H3Ctl]]int64](alDel(active, p))
+		return alNarrow[map[AlPid[H3WkCmd]]int64](alDel(active, p))
 	} else {
 		return active
 	}
@@ -2393,7 +2551,7 @@ func untrack(active map[AlPid[H3Ctl]]int64, p AlPid[H3Ctl]) map[AlPid[H3Ctl]]int
 // being answered so uploads already in flight can complete during the drain.
 // local
 // !caps: (!io !actors)
-func connDrain(c q.Quicconn, active map[AlPid[H3Ctl]]int64, deadline int64, bud H3Budget) bool {
+func connDrain(c q.Quicconn, active map[AlPid[H3WkCmd]]int64, deadline int64, bud H3Budget) bool {
 	if ((alLen(mapKeys(active)) == 0) || (sysTimeNs() >= deadline)) {
 		return q.quicClose(c, 256, "server shutdown")
 	} else {
@@ -2402,6 +2560,16 @@ func connDrain(c q.Quicconn, active map[AlPid[H3Ctl]]int64, deadline int64, bud 
 			return connDrain(c, active, deadline, bud)
 		} else {
 			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(H3WkDone); ok {
+				w := __xar_v.W
+				_ = w
+				reuse := __xar_v.Reuse
+				_ = reuse
+				if alTruthy(reuse) {
+					send(w, H3WkStop{})
+				}
+				return connDrain(c, untrack(active, w), deadline, bud)
+			}
 			if (alIsPair(__xar_m) &&
 				(alHead(__xar_m) == alSym("down")) &&
 				(alIsPair(alTail(__xar_m)) &&
@@ -2428,62 +2596,101 @@ func connDrain(c q.Quicconn, active map[AlPid[H3Ctl]]int64, deadline int64, bud 
 	}
 }
 
-// Per-connection server actor: control stream, request dispatch, critical unidirectional stream
+// Per-connection server actor: control stream, pooled request worker dispatch, critical unidirectional stream
 // registration, QPACK dynamic table encoder/decoder streams, request-body budget, and graceful GOAWAY.
 // local
 // !caps: (!io !actors !e)
-func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, tag int64, active map[AlPid[H3Ctl]]int64, maxBidi int64, claimed []int64, bud H3Budget, qctx H3QpackCtx) AlSym {
+func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, tag int64, active map[AlPid[H3WkCmd]]int64, idle []AlPid[H3WkCmd], maxBidi int64, claimed []int64, bud H3Budget, qctx H3QpackCtx) AlSym {
 	__xar_msg := alRecvTimeout(60000) // recv-match
 	if __xar_msg == nil {
-		return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, qctx)
+		return serverConn(c, handler, ctlSid, tag, active, idle, maxBidi, claimed, bud, qctx)
 	} else {
 		__xar_m := alAt(__xar_msg, 1)
 		if false {
 			if (tg == tag) {
 				if (sid >= 0) {
 					me := self()
-					qon := (h3qpackctxLocalCap(qctx) > 0)
-					p := func() any {
-						if ((sid & 2) == 2) {
-							return spawn(
-								func() any {
-									return uniStream(c, sid, me, "", nil)
-								},
-								nil,
-							)
-						} else {
-							return spawn(
-								func() any {
-									return requestActor(c, sid, me, handler, qon, init, fin)
-								},
-								nil,
-							)
-						}
-					}()
-					ntag := sysTimeNs()
-					monitor(p)
-					q.quicAcceptStreamDataAsync(c, ntag, 1000)
-					return serverConn(
-						c,
-						handler,
-						ctlSid,
-						ntag,
-						func() any { if ((sid & 2) == 2) { return active }; return alPut(active, p, sid) }(),
-						func() any { if ((sid & 2) == 2) { return maxBidi }; return func() any { if (sid > maxBidi) { return sid }; return maxBidi }() }(),
-						claimed,
-						bud,
-						qctx,
-					)
+					ntag := alWrap((tag + 1))
+					_acc := q.quicAcceptStreamDataAsync(c, ntag, 1000)
+					if ((sid & 2) == 2) {
+						up := spawn(
+							func() any {
+								return uniStream(c, sid, me, "", nil)
+							},
+							nil,
+						)
+						monitor(up)
+						return serverConn(c, handler, ctlSid, ntag, active, idle, maxBidi, claimed, bud, qctx)
+					} else {
+						qon := (h3qpackctxLocalCap(qctx) > 0)
+						haveIdle := (!(idle == nil))
+						var w AlPid[H3WkCmd] = func() any {
+							if alTruthy(haveIdle) {
+								return alHead(idle)
+							} else {
+								var nw AlPid[H3WkCmd] = spawn(
+									func() any {
+										monitor(me)
+										return requestWorkerLoop(c, me, handler)
+									},
+									nil,
+								)
+								monitor(nw)
+								return nw
+							}
+						}()
+						idle1 := func() any { if alTruthy(haveIdle) { return alTail(idle) }; return idle }()
+						send(w, H3WkRun{Sid: sid, Qon: qon, Init: init, InitFin: fin})
+						return serverConn(
+							c,
+							handler,
+							ctlSid,
+							ntag,
+							alPut(active, w, sid),
+							idle1,
+							func() any { if (sid > maxBidi) { return sid }; return maxBidi }(),
+							claimed,
+							bud,
+							qctx,
+						)
+					}
 				} else {
 					if (!alTruthy(connOpen(c))) {
+						stopIdleWorkers(idle)
 						return alSym("closed")
 					} else {
-						ntag := sysTimeNs()
+						ntag := alWrap((tag + 1))
 						q.quicAcceptStreamDataAsync(c, ntag, 1000)
-						return serverConn(c, handler, ctlSid, ntag, active, maxBidi, claimed, bud, qctx)
+						return serverConn(c, handler, ctlSid, ntag, active, idle, maxBidi, claimed, bud, qctx)
 					}
 				}
 			}
+		}
+		if __xar_v, ok := __xar_m.(H3WkDone); ok {
+			w := __xar_v.W
+			_ = w
+			sid := __xar_v.Sid
+			_ = sid
+			reuse := __xar_v.Reuse
+			_ = reuse
+			qctx2 := func() any {
+				if (h3qpackctxBlocked(qctx) == nil) {
+					return qctx
+				} else {
+					r := dropBlockedSid(h3qpackctxBlocked(qctx), sid, nil, nil)
+					if alTruthy(alTail(r)) {
+						return h3QpackCancelSid(c, qctx, sid)
+					} else {
+						return qctx
+					}
+				}
+			}()
+			poolOk := alAnd(reuse, func() any { return (alLen(idle) < 32) })
+			idle1 := func() any { if alTruthy(poolOk) { return alCons(w, idle) }; return idle }()
+			if alTruthy(reuse) {
+				send(w, func() any { if alTruthy(poolOk) { return H3WkPooled{} }; return H3WkStop{} }())
+			}
+			return serverConn(c, handler, ctlSid, tag, untrack(active, w), idle1, maxBidi, claimed, bud, qctx2)
 		}
 		if __xar_v, ok := __xar_m.(H3Claim); ok {
 			reply := __xar_v.Reply
@@ -2500,6 +2707,7 @@ func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, 
 				ctlSid,
 				tag,
 				active,
+				idle,
 				maxBidi,
 				func() any { if (code == 0) { return alCons(ty, claimed) }; return claimed }(),
 				bud,
@@ -2517,6 +2725,7 @@ func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, 
 				ctlSid,
 				tag,
 				active,
+				idle,
 				maxBidi,
 				claimed,
 				bud,
@@ -2526,12 +2735,34 @@ func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, 
 		if __xar_v, ok := __xar_m.(H3QpackEncBytes); ok {
 			chunk := __xar_v.Data
 			_ = chunk
-			return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, h3QpackOnEnc(c, qctx, chunk))
+			return serverConn(
+				c,
+				handler,
+				ctlSid,
+				tag,
+				active,
+				idle,
+				maxBidi,
+				claimed,
+				bud,
+				h3QpackOnEnc(c, qctx, chunk),
+			)
 		}
 		if __xar_v, ok := __xar_m.(H3QpackDecBytes); ok {
 			chunk := __xar_v.Data
 			_ = chunk
-			return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, h3QpackOnDec(c, qctx, chunk))
+			return serverConn(
+				c,
+				handler,
+				ctlSid,
+				tag,
+				active,
+				idle,
+				maxBidi,
+				claimed,
+				bud,
+				h3QpackOnDec(c, qctx, chunk),
+			)
 		}
 		if __xar_v, ok := __xar_m.(H3QpackEncReq); ok {
 			reply := __xar_v.Reply
@@ -2548,6 +2779,7 @@ func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, 
 				ctlSid,
 				tag,
 				active,
+				idle,
 				maxBidi,
 				claimed,
 				bud,
@@ -2569,6 +2801,7 @@ func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, 
 				ctlSid,
 				tag,
 				active,
+				idle,
 				maxBidi,
 				claimed,
 				bud,
@@ -2584,6 +2817,7 @@ func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, 
 				ctlSid,
 				tag,
 				active,
+				idle,
 				maxBidi,
 				claimed,
 				bud,
@@ -2601,7 +2835,7 @@ func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, 
 			if (n > 0) {
 				send(reply, H3Ok{Tag: rtag, V: alHead(r)})
 			}
-			return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, alTail(r), qctx)
+			return serverConn(c, handler, ctlSid, tag, active, idle, maxBidi, claimed, alTail(r), qctx)
 		}
 		if (alIsPair(__xar_m) &&
 			(alHead(__xar_m) == alSym("down")) &&
@@ -2637,6 +2871,7 @@ func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, 
 				ctlSid,
 				tag,
 				untrack(active, p),
+				dropIdleWorker(idle, p, nil),
 				maxBidi,
 				claimed,
 				budgetDrop(bud, p),
@@ -2649,6 +2884,7 @@ func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, 
 			rtag := __xar_v.Tag
 			_ = rtag
 			goaway := func() any { if (maxBidi < 0) { return 0 }; return alWrap((maxBidi + 4)) }()
+			stopIdleWorkers(idle)
 			q.quicStreamSend(c, ctlSid, h3EncodeFrame(H3Goaway{Id: goaway}), nil)
 			connDrain(c, active, alWrap((sysTimeNs() + 5000000000)), bud)
 			send(reply, H3Ok{Tag: rtag, V: goaway})
@@ -2672,13 +2908,14 @@ func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, 
 					return 5000000000
 				}
 			}()
+			stopIdleWorkers(idle)
 			q.quicStreamSend(c, ctlSid, h3EncodeFrame(H3Goaway{Id: goaway}), nil)
 			connDrain(c, active, alWrap((sysTimeNs() + span)), bud)
 			send(reply, H3Ok{Tag: rtag, V: goaway})
 			return alSym("stopped")
 		}
 		if _, ok := __xar_m.(H3GoawaySeen); ok {
-			return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, qctx)
+			return serverConn(c, handler, ctlSid, tag, active, idle, maxBidi, claimed, bud, qctx)
 		}
 		panic("non-exhaustive")
 	}
@@ -2689,7 +2926,7 @@ func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, 
 // !caps: (!io !actors !e)
 func serverConnStart(c q.Quicconn, handler func(H3Request) H3Response, cap_2 int64, qcap int64, qblk int64) AlSym {
 	ctl := q.quicOpenStream(c, nil)
-	tag := sysTimeNs()
+	tag := 1
 	if (ctl < 0) {
 		q.quicClose(c, 259, "cannot open control stream")
 		return alSym("error")
@@ -2703,6 +2940,7 @@ func serverConnStart(c q.Quicconn, handler func(H3Request) H3Response, cap_2 int
 			ctl,
 			tag,
 			map[any]any{},
+			nil,
 			-1,
 			nil,
 			makeH3budget(cap_2, 0, map[any]any{}),

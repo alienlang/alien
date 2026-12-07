@@ -244,9 +244,43 @@
                    ((o6 !f64-vec) (f64-vec-set o5 (fx+ i (fx* 5 n)) khi)))
               (cpml-fill o6 (fx+ i 1) n pml sig-max kap-max alp-max dt)))))))
 
+  ;; Compute Roden-Gedney 2000 CPML triple from dimensionless (sig*dt, alp*dt) products for extreme scales.
+  (def- cpml-triple-dt ((xi f64) (sdt-max f64) (kap-max f64) (adt-max f64)) -> (values f64 f64 f64)
+    (if (not (f64> xi 0.0)) (values 0.0 0.0 1.0)
+      (let* ((xi3 (f64* xi (f64* xi xi)))
+             (sdt (f64* sdt-max xi3))
+             (kap (f64+ 1.0 (f64* (f64- kap-max 1.0) xi3)))
+             (adt (f64* adt-max (f64- 1.0 xi)))
+             (b (m/exp (f64- 0.0 (f64+ (f64/ sdt kap) adt))))
+             (den (f64+ (f64* sdt kap) (f64* (f64* kap kap) adt)))
+             (a (if (f64> den 0.0) (f64* (f64/ sdt den) (f64- b 1.0)) 0.0)))
+        (values b a (f64/ 1.0 kap)))))
+
+  ;; Fill packed 6*n CPML coefficients using dimensionless (sig*dt, alp*dt) products without scale overflow.
+  (def- cpml-fill-dt ((out !f64-vec) (i i64) (n i64) (pml i64) (sdt-max f64) (kap-max f64) (adt-max f64))
+      -> !f64-vec
+    (if (fx>= i n) out
+      (let* ((pf (f64 pml))
+             (xie (cond ((fx< i pml) (f64/ (f64 (fx- pml i)) pf))
+                    ((fx>= i (fx- n pml)) (f64/ (f64 (fx- i (fx- (fx- n 1) pml))) pf))
+                    (t 0.0)))
+             (xih (cond ((fx>= i (fx- n 1)) 0.0)
+                    ((fx< i pml) (f64/ (f64- pf (f64+ (f64 i) 0.5)) pf))
+                    ((fx>= i (fx- (fx- n 1) pml)) (f64/ (f64- (f64+ (f64 i) 0.5) (f64 (fx- (fx- n 1) pml))) pf))
+                    (t 0.0))))
+        (bind (be ae kei) (cpml-triple-dt xie sdt-max kap-max adt-max)
+          (bind (bh ah khi) (cpml-triple-dt xih sdt-max kap-max adt-max)
+            (let* (((o1 !f64-vec) (f64-vec-set out i be))
+                   ((o2 !f64-vec) (f64-vec-set o1 (fx+ i n) ae))
+                   ((o3 !f64-vec) (f64-vec-set o2 (fx+ i (fx* 2 n)) kei))
+                   ((o4 !f64-vec) (f64-vec-set o3 (fx+ i (fx* 3 n)) bh))
+                   ((o5 !f64-vec) (f64-vec-set o4 (fx+ i (fx* 4 n)) ah))
+                   ((o6 !f64-vec) (f64-vec-set o5 (fx+ i (fx* 5 n)) khi)))
+              (cpml-fill-dt o6 (fx+ i 1) n pml sdt-max kap-max adt-max)))))))
+
   ;; Build packed 6*n Roden-Gedney 2000 CPML coefficient vector for one absorbing axis (validated, zero raises).
   (def fdtd-cpml-coeffs ((n int) (pml int) (d f64) (dt f64) (c-ref f64)) -> f64-vec
-    (if (not (and (fixnump n) (fixnump pml) (fdtd-pos? d) (fdtd-pos? dt) (fdtd-pos? c-ref)))
+    (if (not (and (fixnump n) (fixnump pml) (fdtd-pos? d) (fdtd-pos? dt) (fdtd-finite? c-ref) (f64> c-ref 0.0)))
       (f64-vec-make 0 0.0)
       (let ((ni (to-i64 n)) (pi (to-i64 pml)))
         (if (or (fx< ni 4) (fx> ni 5592405) (fx<= pi 0) (fx> pi (fx/ (fx- ni 1) 2)))
@@ -254,9 +288,15 @@
           (let* ((kap-max 1.5)
                  (sig-max (f64/ (f64* (f64* 3.2 kap-max) c-ref) d))
                  (alp-max (f64/ (f64* 0.04 c-ref) d)))
-            (if (not (and (fdtd-pos? sig-max) (fdtd-nonneg? alp-max)))
-              (f64-vec-make 0 0.0)
-              (cpml-fill (f64-vec-make (fx* 6 ni) 0.0) 0 ni pi sig-max kap-max alp-max dt)))))))
+            (if (and (fdtd-pos? c-ref) (fdtd-pos? sig-max) (fdtd-nonneg? alp-max))
+              (cpml-fill (f64-vec-make (fx* 6 ni) 0.0) 0 ni pi sig-max kap-max alp-max dt)
+              (let* ((cd (f64* c-ref dt))
+                     (cour (if (and (fdtd-finite? cd) (f64> cd 0.0)) (f64/ cd d) (f64* (f64/ c-ref d) dt)))
+                     (sdt-max (f64* (f64* 3.2 kap-max) cour))
+                     (adt-max (f64* 0.04 cour)))
+                (if (and (fdtd-pos? sdt-max) (fdtd-nonneg? adt-max))
+                  (cpml-fill-dt (f64-vec-make (fx* 6 ni) 0.0) 0 ni pi sdt-max kap-max adt-max)
+                  (f64-vec-make 0 0.0)))))))))
 
   ;; Validate FdtdSource physical representation against forged parse-lisp structs.
   (def (fdtd-source-shape? a) ((raw a)) -> bool
@@ -412,11 +452,14 @@
                          (cx (fdtd-cpml-coeffs w px dx dt c-ref))
                          (cy (fdtd-cpml-coeffs h py dy dt c-ref))
                          ((lv FdtdLimits) (cast lim)))
-                    (r/Ok (make-maxwell2d nx ny dx dy dt c0 bc-x bc-y pml-width 0 0.0 any-sig eps ca cb
-                            (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0)
-                            (f64-vec-make (fx* (fx* 2 px) h) 0.0) (f64-vec-make (fx* (fx* 2 px) h) 0.0)
-                            (f64-vec-make (fx* (fx* 2 py) w) 0.0) (f64-vec-make (fx* (fx* 2 py) w) 0.0)
-                            cx cy lv)))))))))))
+                    (if (not (and (or (fx= px 0) (fx= (len cx) (fx* 6 w)))
+                                  (or (fx= py 0) (fx= (len cy) (fx* 6 h)))))
+                      (r/Err "maxwell2d: CPML coefficients out of representable range")
+                      (r/Ok (make-maxwell2d nx ny dx dy dt c0 bc-x bc-y pml-width 0 0.0 any-sig eps ca cb
+                              (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0)
+                              (f64-vec-make (fx* (fx* 2 px) h) 0.0) (f64-vec-make (fx* (fx* 2 px) h) 0.0)
+                              (f64-vec-make (fx* (fx* 2 py) w) 0.0) (f64-vec-make (fx* (fx* 2 py) w) 0.0)
+                              cx cy lv))))))))))))
 
   ;; Safe runtime shape check for Maxwell2D rejecting forged parse-lisp structs without raising.
   (def- (m2d-shape? a) ((raw a)) -> bool
@@ -1167,18 +1210,20 @@
              (w (to-i64 (maxwell2d-nx s)))
              (h (to-i64 (maxwell2d-ny s)))
              (n (fx* w h))
-             (ns (len sources)))
+             (ns (len sources))
+             (st0 (to-i64 (maxwell2d-step-count s))))
         (bind (mc ms) (fdtd-limits-budgets (maxwell2d-limits s))
           (cond
             ((not (and (fx>= nsteps 0) (fx<= nsteps ms) (fx>= nw-req 1) (fx<= nw-req 8)
+                       (fx<= (fx+ st0 nsteps) 1000000000000)
+                       (fdtd-nonneg? (f64* (f64 (fx+ st0 nsteps)) (maxwell2d-dt s)))
                        (sources-ok? sources w h 0 ns)))
-             (r/Err "maxwell2d: step budget, worker count, or source bounds invalid"))
+             (r/Err "maxwell2d: step budget, time range, worker count, or source bounds invalid"))
             ((fx= nsteps 0) (r/Ok s))
             (t
              (let* ((c (make-ctx2d-from s))
                     ((sv-ok (vec FdtdSource)) (cast sources))
                     (nw (if (fx< nw-req h) nw-req h))
-                    (st0 (to-i64 (maxwell2d-step-count s)))
                     (res
                       (if (fx<= nw 1)
                         (run-serial (clone-vec (maxwell2d-ez s)) (clone-vec (maxwell2d-hx s))
@@ -1203,15 +1248,18 @@
                (match res
                  ((r/Err e) (r/Err e))
                  ((r/Ok f)
-                  (let ((ez1 (fields2d-ez f)) (hx1 (fields2d-hx f)) (hy1 (fields2d-hy f)))
-                    (if (and (fdtd-all-in-scale? ez1 0 n) (fdtd-all-in-scale? hx1 0 n) (fdtd-all-in-scale? hy1 0 n))
+                  (let ((ez1 (fields2d-ez f)) (hx1 (fields2d-hx f)) (hy1 (fields2d-hy f))
+                        (pezx1 (fields2d-pez-x f)) (phyx1 (fields2d-phy-x f))
+                        (pezy1 (fields2d-pez-y f)) (phxy1 (fields2d-phx-y f)))
+                    (if (and (fdtd-all-in-scale? ez1 0 n) (fdtd-all-in-scale? hx1 0 n) (fdtd-all-in-scale? hy1 0 n)
+                             (fdtd-all-in-scale? pezx1 0 (len pezx1)) (fdtd-all-in-scale? phyx1 0 (len phyx1))
+                             (fdtd-all-in-scale? pezy1 0 (len pezy1)) (fdtd-all-in-scale? phxy1 0 (len phxy1)))
                       (let ((st1 (fx+ st0 nsteps)))
                         (r/Ok (make-maxwell2d (maxwell2d-nx s) (maxwell2d-ny s) (maxwell2d-dx s) (maxwell2d-dy s)
                                 (maxwell2d-dt s) (maxwell2d-c0 s) (maxwell2d-bc-x s) (maxwell2d-bc-y s)
                                 (maxwell2d-pml-width s) st1 (f64* (f64 st1) (maxwell2d-dt s))
                                 (maxwell2d-has-sigma s) (maxwell2d-eps s) (maxwell2d-ca s) (maxwell2d-cb s)
-                                ez1 hx1 hy1 (fields2d-pez-x f) (fields2d-phy-x f)
-                                (fields2d-pez-y f) (fields2d-phx-y f)
+                                ez1 hx1 hy1 pezx1 phyx1 pezy1 phxy1
                                 (maxwell2d-cpml-x s) (maxwell2d-cpml-y s) (maxwell2d-limits s))))
                       (r/Err "maxwell2d: numerical overflow during stepping"))))))))))))
 

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 228 fns, 26 structs | 131 effectful]
+// [Alien pure view (rust) | 230 fns, 26 structs | 133 effectful]
 // effects: spawn=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -649,6 +649,7 @@ pub mod acr_grpc {
         pub got_settings: bool,
         pub goaway_in: bool,
         pub wbuf: Vec<String>,
+        pub wbytes: i64,
         pub routes_dispatch: GsDisp,
         pub routes_paths: HashMap<String, i64>,
         pub opts: GrpcServerOpts,
@@ -662,8 +663,8 @@ pub mod acr_grpc {
         pub idle: Vec<Pid<GsWatchMsg>>,
     }
 
-    pub fn make_gsconn(tr: h2::H2transport, dec: h2::Hpackctx, enc: h2::Hpackctx, streams: HashMap<i64, GsStream>, last_sid: i64, cont_sid: i64, cont_chunks: Vec<String>, cont_es: bool, conn_recv_win: i64, conn_unacked: i64, conn_send_win: i64, peer_init_win: i64, peer_max_frame: i64, got_settings: bool, goaway_in: bool, wbuf: Vec<String>, routes_dispatch: GsDisp, routes_paths: HashMap<String, i64>, opts: GrpcServerOpts, peer_cert: String, preface_until: i64, cont_at: i64, progress_at: i64, activity: i64, rx_progress: i64, watchers: HashMap<Pid<GsWatchMsg>, i64>, idle: Vec<Pid<GsWatchMsg>>) -> GsConn {
-        GsConn { tr, dec, enc, streams, last_sid, cont_sid, cont_chunks, cont_es, conn_recv_win, conn_unacked, conn_send_win, peer_init_win, peer_max_frame, got_settings, goaway_in, wbuf, routes_dispatch, routes_paths, opts, peer_cert, preface_until, cont_at, progress_at, activity, rx_progress, watchers, idle }
+    pub fn make_gsconn(tr: h2::H2transport, dec: h2::Hpackctx, enc: h2::Hpackctx, streams: HashMap<i64, GsStream>, last_sid: i64, cont_sid: i64, cont_chunks: Vec<String>, cont_es: bool, conn_recv_win: i64, conn_unacked: i64, conn_send_win: i64, peer_init_win: i64, peer_max_frame: i64, got_settings: bool, goaway_in: bool, wbuf: Vec<String>, wbytes: i64, routes_dispatch: GsDisp, routes_paths: HashMap<String, i64>, opts: GrpcServerOpts, peer_cert: String, preface_until: i64, cont_at: i64, progress_at: i64, activity: i64, rx_progress: i64, watchers: HashMap<Pid<GsWatchMsg>, i64>, idle: Vec<Pid<GsWatchMsg>>) -> GsConn {
+        GsConn { tr, dec, enc, streams, last_sid, cont_sid, cont_chunks, cont_es, conn_recv_win, conn_unacked, conn_send_win, peer_init_win, peer_max_frame, got_settings, goaway_in, wbuf, wbytes, routes_dispatch, routes_paths, opts, peer_cert, preface_until, cont_at, progress_at, activity, rx_progress, watchers, idle }
     }
 
     /// Result of applying a SETTINGS payload: err is 0 or an HTTP/2 error code.
@@ -1053,7 +1054,10 @@ pub mod acr_grpc {
     // local
     // !caps: !e
     fn gs_push(st: GsConn, wire: String) -> GsConn {
-        gsconn_with_wbuf(st, cons(wire, gsconn_wbuf(st)))
+        gsconn_with_wbytes(
+            gsconn_with_wbuf(st, cons(wire, gsconn_wbuf(st))),
+            al_wrap((gsconn_wbytes(st) + wire.len()))
+        )
     }
 
     /// HPACK-encode pairs (advancing the encoder state in wire order) and queue the header frames.
@@ -1213,25 +1217,21 @@ pub mod acr_grpc {
         } else {
             let s = ss.get(sid);
             let w = gsstream_waiter(s);
-            let s1 = if ((!w.is_none()) && (gsstream_out_bytes(s) < gs_emit_bound())) {
-                {
-                    gs_ack(w, true);
-                    gsstream_with_waiter(s, None)
-                }
-            } else {
-                s
-            };
-            let st1 = gs_put(st, sid, s1);
-            let trl = gsstream_trailers(s1);
-            if (gsstream_out(s1).is_none() && (!trl.is_none())) {
+            let trl = gsstream_trailers(s);
+            if (gsstream_out(s).is_none() && (!trl.is_none())) {
+                gs_ack(w, true);
+                let st1 = (if w.is_none() { st } else { gs_put(st, sid, gsstream_with_waiter(s, None)) });
                 let st2 = gs_emit_headers(st1, sid, trl, true);
-                gs_drop(if al_truthy(&(gsstream_remote_closed(s1))) {
+                gs_drop(if al_truthy(&(gsstream_remote_closed(s))) {
                     st2
                 } else {
                     gs_push(st2, h2::acr_h2_frame_rst_stream(sid, 0))
                 }, sid)
+            } else if ((!w.is_none()) && (gsstream_out_bytes(s) < gs_emit_bound())) {
+                gs_ack(w, true);
+                gs_put(st, sid, gsstream_with_waiter(s, None))
             } else {
-                st1
+                st
             }
         }
     }
@@ -1244,11 +1244,12 @@ pub mod acr_grpc {
             make_gspass(st, progressed)
         } else {
             let sid = head(sids);
-            let ss = gsconn_streams(st);
-            if (!ss.contains_key(sid)) {
+            let s = al_map_get_or(gsconn_streams(st), sid, None);
+            if (s.is_none() ||
+                (gsstream_out(s).is_none() && gsstream_trailers(s).is_none() && gsstream_waiter(s).is_none())) {
                 gs_drain_pass(st, tail(sids), progressed)
             } else {
-                let r = gs_send_one(st, sid, ss.get(sid));
+                let r = gs_send_one(st, sid, s);
                 let st1 = gs_stream_tail(gspass_st(r), sid);
                 gs_drain_pass(st1, tail(sids), (if al_truthy(&(progressed)) { progressed } else { gspass_progressed(r) }))
             }
@@ -2531,6 +2532,17 @@ pub mod acr_grpc {
         }
     }
 
+    /// Reset the wire batch after a successful write without copying an already-empty state.
+    // local
+    // !caps: !e
+    fn gs_clear_out(st: GsConn) -> GsConn {
+        if gsconn_wbuf(st).is_none() {
+            st
+        } else {
+            gsconn_with_wbytes(gsconn_with_wbuf(st, None), 0)
+        }
+    }
+
     /// Flush the output buffer under budget ms (at least 1).
     // local
     // !caps: (!io !actors !try !e)
@@ -2541,6 +2553,15 @@ pub mod acr_grpc {
         } else {
             gs::gs_write_loop_impl(gsconn_tr(st), bytes_concat(reverse(wb)), 0, (if (ms < 1) { 1 } else { ms }))
         }
+    }
+
+    /// Try to deliver already queued frames on input failure without holding teardown behind a slow peer.
+    // local
+    // !caps: (!io !actors !try !e)
+    fn gs_input_closed(st: GsConn) -> Option<GsConn> {
+        gs_write_out_ms(st, 1000);
+        gs_shutdown(st);
+        None
     }
 
     /// Flush the output buffer: bounded by the preface deadline until SETTINGS arrived, then 10 s per chunk.
@@ -2713,31 +2734,34 @@ pub mod acr_grpc {
         }
     }
 
-    /// Handle protocol input, actor exits and timers while the coordinator owns the transport. seen is the
-    /// activity count at the last progress mark; an idle connection is closed with GOAWAY(NO_ERROR), and a
-    /// header block left unfinished (CONTINUATION pending) for 2 s is GOAWAY(PROTOCOL_ERROR).
+    /// Coalesce small writes across ready events in FIFO order, without waiting for more work. The
+    /// turn and byte caps bound control-frame delay; a full TLS plaintext record flushes immediately.
     // local
     // !caps: (!io !actors !e !try)
-    fn gs_loop(st: GsConn, reader: Pid<GsReadAck>, seen: i64) -> Symbol {
+    fn gs_loop(st: GsConn, reader: Pid<GsReadAck>, seen: i64, turn: i64) -> Symbol {
         let now = net::acr_monotonic_ns();
         let init = (!al_truthy(&(gsconn_got_settings(st))));
         let in_cont = (!(gsconn_cont_sid(st) == 0));
         let cont_until = (if al_truthy(&(in_cont)) { al_wrap((gsconn_cont_at(st) + 2000000000)) } else { 0 });
-        let s0 = gs_drain(gs_expire_due(st, map_keys(gsconn_streams(st)), now));
-        let busy = gs_busy_p(gsconn_streams(s0), map_keys(gsconn_streams(s0)));
-        let s = if (al_truthy(&(busy)) || (!(gsconn_activity(s0) == seen))) {
-            gsconn_with_progress_at(s0, now)
+        let s0 = gs_expire_due(st, map_keys(gsconn_streams(st)), now);
+        let sendable = gs_sendable_p(s0, map_keys(gsconn_streams(s0)));
+        let s1 = (if al_truthy(&(sendable)) { gs_drain(s0) } else { s0 });
+        let ss = gsconn_streams(s1);
+        let keys = map_keys(ss);
+        let busy = gs_busy_p(ss, keys);
+        let s = if (al_truthy(&(busy)) || (!(gsconn_activity(s1) == seen))) {
+            gsconn_with_progress_at(s1, now)
         } else {
-            s0
+            s1
         };
-        let ss = gsconn_streams(s);
         let idle_ns = gs_idle_ns(s);
         let idle_at = al_wrap((gsconn_progress_at(s) + idle_ns));
         let base_until = (if al_truthy(&(init)) { gsconn_preface_until(s) } else { idle_at });
-        let until = if al_truthy(&(gs_sendable_p(s, map_keys(ss)))) {
+        let batch = ((turn > 0) && ((gsconn_wbytes(s) > 0) && (gsconn_wbytes(s) < 16384)));
+        let until = if (al_truthy(&(batch)) || (al_truthy(&(sendable)) && al_truthy(&(gs_sendable_p(s, keys))))) {
             now
         } else {
-            gs_next_deadline(ss, map_keys(ss), (if al_truthy(&(in_cont)) { gc::imin(base_until, cont_until) } else { base_until }), idle_ns)
+            gs_next_deadline(ss, keys, (if al_truthy(&(in_cont)) { gc::imin(base_until, cont_until) } else { base_until }), idle_ns)
         };
         if (al_truthy(&(init)) && (now >= gsconn_preface_until(s))) {
             gs_shutdown(s);
@@ -2748,63 +2772,67 @@ pub mod acr_grpc {
         } else if ((!al_truthy(&(init))) && (!al_truthy(&(busy))) && (now >= idle_at)) {
             gs_fatal(s, 0, "idle timeout");
             sym("idle-timeout")
-        } else if (!al_truthy(&(gs_write_out(s)))) {
+        } else if ((!al_truthy(&(batch))) && (!al_truthy(&(gs_write_out(s))))) {
             gs_shutdown(s);
             sym("write-failed")
         } else {
-            let s1 = gsconn_with_wbuf(s, None);
-            let r = {
+            let s2: GsConn = (if al_truthy(&(batch)) { s } else { gs_clear_out(s) });
+            let r: Option<GsConn> = {
                 let __xar_msg = recv_timeout(gc::ms_until(until, net::acr_monotonic_ns())); // recv-match
                 match __xar_msg {
                     None => {
-                        s1
+                        if (!al_truthy(&(batch))) {
+                            s2
+                        } else if al_truthy(&(gs_write_out(s2))) {
+                            gs_clear_out(s2)
+                        } else {
+                            gs_shutdown(s2);
+                            None
+                        }
                     }
                     Some(__xar_m) => {
                         if matches!(__xar_m, acr_grpc::GsMsg::GsInFrame(..)) {
                             let frame = __xar_m.frame;
                             let at_ns = __xar_m.at_ns;
                             if al_truthy(&(gt::grpc_send(reader, acr_grpc::GsReadAck::GsReadNext))) {
-                                gs_on_frame(gs_check_deadlines(s1), frame, at_ns)
+                                gs_on_frame(gs_check_deadlines(s2), frame, at_ns)
                             } else {
-                                gs_shutdown(s1);
-                                None
+                                gs_input_closed(s2)
                             }
                         } else if matches!(__xar_m, acr_grpc::GsMsg::GsInEnd(..)) {
                             let code = __xar_m.code;
                             let detail = __xar_m.detail;
                             if (code == 0) {
-                                gs_shutdown(s1);
-                                None
+                                gs_input_closed(s2)
                             } else {
-                                gs_fatal(s1, code, detail)
+                                gs_fatal(s2, code, detail)
                             }
                         } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
                             (|p| (p == reader))(head(tail(__xar_m)))) {
                             let p = head(tail(__xar_m));
-                            gs_shutdown(s1);
-                            None
+                            gs_input_closed(s2)
                         } else if (is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) {
                             let p = head(tail(__xar_m));
-                            gs_watcher_down(s1, p)
+                            gs_watcher_down(s2, p)
                         } else if matches!(__xar_m, acr_grpc::GsMsg::GsEmit(..)) {
                             let sid = __xar_m.sid;
                             let data = __xar_m.data;
                             let reply_to = __xar_m.reply_to;
                             let token = __xar_m.token;
-                            gs_on_emit(gs_check_deadlines(s1), sid, data, reply_to, token)
+                            gs_on_emit(gs_check_deadlines(s2), sid, data, reply_to, token)
                         } else if matches!(__xar_m, acr_grpc::GsMsg::GsEmitCancel(..)) {
                             let sid = __xar_m.sid;
                             let token = __xar_m.token;
-                            gs_cancel_emit(s1, sid, token)
+                            gs_cancel_emit(s2, sid, token)
                         } else if matches!(__xar_m, acr_grpc::GsMsg::GsPull(..)) {
                             let sid = __xar_m.sid;
                             let reply_to = __xar_m.reply_to;
                             let token = __xar_m.token;
-                            gs_on_pull(gs_check_deadlines(s1), sid, reply_to, token)
+                            gs_on_pull(gs_check_deadlines(s2), sid, reply_to, token)
                         } else if matches!(__xar_m, acr_grpc::GsMsg::GsPullCancel(..)) {
                             let sid = __xar_m.sid;
                             let token = __xar_m.token;
-                            gs_cancel_pull(s1, sid, token)
+                            gs_cancel_pull(s2, sid, token)
                         } else if matches!(__xar_m, acr_grpc::GsMsg::GsFinish(..)) {
                             let sid = __xar_m.sid;
                             let status = __xar_m.status;
@@ -2812,12 +2840,12 @@ pub mod acr_grpc {
                             let payload = __xar_m.payload;
                             let unary = __xar_m.unary;
                             let md = __xar_m.trailers;
-                            gs_on_finish(gs_finished_by(gs_check_deadlines(s1), sid), sid, status, message, payload, unary, md)
+                            gs_on_finish(gs_finished_by(gs_check_deadlines(s2), sid), sid, status, message, payload, unary, md)
                         } else if matches!(__xar_m, acr_grpc::GsMsg::GsWatchIdle(..)) {
                             let w = __xar_m.w;
-                            gs_watcher_idle(s1, w)
+                            gs_watcher_idle(s2, w)
                         } else if matches!(__xar_m, acr_grpc::GsMsg::GsStop) {
-                            gs_fatal(s1, 0, "server shutdown")
+                            gs_fatal(s2, 0, "server shutdown")
                         } else {
                             None
                         }
@@ -2831,7 +2859,7 @@ pub mod acr_grpc {
                 gs_shutdown(r);
                 sym("goaway")
             } else {
-                gs_loop(r, reader, gsconn_activity(s))
+                gs_loop(r, reader, gsconn_activity(s), (if al_truthy(&(batch)) { al_wrap((turn - 1)) } else { 8 }))
             }
         }
     }
@@ -2870,6 +2898,7 @@ pub mod acr_grpc {
             None,
             None,
             vec![init],
+            init.len(),
             dispatch,
             paths,
             opts,
@@ -2883,7 +2912,7 @@ pub mod acr_grpc {
             None
         );
         monitor(reader);
-        gs_loop(st, reader, 0)
+        gs_loop(st, reader, 0, 0)
     }
 
     /// Live connections: coordinator pid to its transport (closed by the manager if the coordinator crashes).

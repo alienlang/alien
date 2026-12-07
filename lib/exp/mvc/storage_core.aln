@@ -72,10 +72,13 @@
         (and (or (and (fx>= b 32) (not (fx= b 127))) (fx= b 9) (fx= b 10) (fx= b 13))
              (text-bytes-p s (fx+ i 1))))))
 
-  ;; Skip leading ASCII whitespace for active-prefix screening.
+  ;; Skip leading ASCII whitespace and UTF-8 BOMs for active-prefix screening.
   (def- skip-space ((s str) (i i64)) -> i64
-    (if (and (fx< i (len s)) (member (byte s i) (list 9 10 12 13 32)))
-      (skip-space s (fx+ i 1)) i))
+    (let ((bom (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191))))
+      (cond
+        ((and (fx< i (len s)) (member (byte s i) (list 9 10 12 13 32))) (skip-space s (fx+ i 1)))
+        ((string-eq-at s i bom) (skip-space s (fx+ i 3)))
+        (t i))))
 
   ;; Refuse HTML/XML signatures conservatively, even when a tag delimiter is missing.
   (def- active-prefix-p ((s str) (xs (list str))) -> bool
@@ -87,8 +90,7 @@
       (cond
         ((not (null binary)) binary)
         ((and allow-plain-text (scan/valid-utf8-p bytes) (text-bytes-p bytes 0))
-         (let* ((bom (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191)))
-                (p (skip-space bytes (if (string-eq-at bytes 0 bom) 3 0)))
+         (let* ((p (skip-space bytes 0))
                 (end (if (fx< (fx+ p 10) (len bytes)) (fx+ p 10) (len bytes)))
                 (prefix (wt/ascii-lower (sub bytes p end))))
            (if (active-prefix-p prefix (list "<!--" "<!doctype" "<?xml" "<html" "<head" "<body" "<title"

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 203 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 207 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -316,7 +316,7 @@ def xa_air_opt_gvn_op_p(op, hi):
         else:
             return (
                 al_or(
-                    (al_equal(op, "l.and") if al_num_eq(c2, 97) else (al_equal(op, "l.eq") if al_num_eq(c2, 101) else (al_equal(op, "l.fix.word") if al_num_eq(c2, 102) else ((al_equal(op, "l.gt") or al_equal(op, "l.ge")) if al_num_eq(c2, 103) else ((al_equal(op, "l.load.imm") or al_equal(op, "l.load")) if al_num_eq(c2, 108) else (al_equal(op, "l.ne") if al_num_eq(c2, 110) else (al_equal(op, "l.ult") if al_num_eq(c2, 117) else (al_equal(op, "l.val.bits") if al_num_eq(c2, 118) else None)))))))),
+                    (al_equal(op, "l.and") if al_num_eq(c2, 97) else (al_equal(op, "l.eq") if al_num_eq(c2, 101) else (al_equal(op, "l.fix.word") if al_num_eq(c2, 102) else ((al_equal(op, "l.gt") or al_equal(op, "l.ge")) if al_num_eq(c2, 103) else (al_equal(op, "l.i64.to.ptr") if al_num_eq(c2, 105) else ((al_equal(op, "l.load.imm") or al_equal(op, "l.load")) if al_num_eq(c2, 108) else (al_equal(op, "l.ne") if al_num_eq(c2, 110) else (al_equal(op, "l.ult") if al_num_eq(c2, 117) else (al_equal(op, "l.val.bits") if al_num_eq(c2, 118) else None))))))))),
                     lambda: xa_air_opt_gvn_arith_op_p(op)
                 )
                 if al_num_eq(c0, 108)
@@ -446,7 +446,17 @@ def xa_air_opt_gvn_key(op, args, attrs, hi, valtbl):
     b = head(tail(args))
     atag = xa_air_v_op_tag(a)
     btag = xa_air_v_op_tag(b)
-    if (pairp(args) and
+    if ((not al_truthy(hi)) and al_equal(op, "l.i64.to.ptr")):
+        if (pairp(args) and (tail(args) is None) and al_eq(atag, sym("var"))):
+            if (attrs is None):
+                return ("#l.i64.to.ptr|0|" + xa_air_v_op_arg1(a))
+            elif al_equal(attrs, [["cap", "ffi"]]):
+                return ("#l.i64.to.ptr|ffi|" + xa_air_v_op_arg1(a))
+            else:
+                return None
+        else:
+            return None
+    elif (pairp(args) and
         (tail(args) is None) and
         al_eq(atag, sym("var")) and
         (al_truthy(hi) or (not al_truthy(xa_air_opt_gvn_arith_op_p(op))))):
@@ -3947,4 +3957,108 @@ def xa_air_opt_l_mod(lmod):
         priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(lmod), "privileged")
         fns = xa_air_l_fix_effects_opts(fns1, priv_p)
         return xa_air_ok(xa_air_mk_mod(xa_air_mod_name(lmod), xa_air_mod_data(lmod), fns, xa_air_mod_attrs(lmod)))
+
+# Computes constant byte offset `k * sc + disp` when `idx` is a constant i64 and result fits signed 32-bit.
+# local
+def xa_air_opt_l_idx_const_disp(idx_op, sc_op, disp_op, ci64_m):
+    kc = xa_air_opt_l_op_const_i64(idx_op, ci64_m)
+    if ((kc is None) or (not al_eq(xa_air_v_op_tag(sc_op), sym("imm-i")))):
+        return None
+    else:
+        k = tail(kc)
+        sc = xa_air_v_op_arg1(sc_op)
+        d = (
+            0
+            if (disp_op is None)
+            else (xa_air_v_op_arg1(disp_op) if al_eq(xa_air_v_op_tag(disp_op), sym("imm-i")) else None)
+        )
+        if ((d is None) or
+            (not numberp(k)) or
+            (not numberp(sc)) or
+            (not numberp(d)) or
+            (k < -2147483648) or
+            (k > 2147483647) or
+            (sc < 1) or
+            (sc > 8)):
+            return None
+        else:
+            comb = ((k * sc) + d)
+            if ((comb >= -2147483648) and (comb <= 2147483647)):
+                return cons(True, comb)
+            else:
+                return None
+
+# Folds `(l.loadx (type T) base (i k) (i sc) [(i d)])` to `(l.load (type T) base (i k*sc+d))`.
+def xa_air_opt_l_fold_loadx_inst(dsts, args, facts, isrc, attrs, ci64_m):
+    n = xa_list_len(args)
+    if ((n < 4) or (n > 5) or (not al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-type")))):
+        return None
+    else:
+        c = xa_air_opt_l_idx_const_disp(nth(2, args), nth(3, args), (nth(4, args) if al_num_eq(n, 5) else None), ci64_m)
+        if (c is None):
+            return None
+        else:
+            return xa_air_mk_inst(
+                dsts,
+                "l.load",
+                [nth(0, args), nth(1, args), [sym("imm-i"), tail(c)]],
+                facts,
+                isrc,
+                attrs
+            )
+
+# Folds `(l.storex (type T) base (i k) (i sc) [(i d)] val)` to `(l.store (type T) base (i k*sc+d) val)`.
+def xa_air_opt_l_fold_storex_inst(args, facts, isrc, attrs, ci64_m):
+    n = xa_list_len(args)
+    if ((n < 5) or (n > 6) or (not al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-type")))):
+        return None
+    else:
+        c = xa_air_opt_l_idx_const_disp(nth(2, args), nth(3, args), (nth(4, args) if al_num_eq(n, 6) else None), ci64_m)
+        val_op = (nth(5, args) if al_num_eq(n, 6) else nth(4, args))
+        if (c is None):
+            return None
+        else:
+            return xa_air_mk_inst(
+                None,
+                "l.store",
+                [nth(0, args), nth(1, args), [sym("imm-i"), tail(c)], val_op],
+                facts,
+                isrc,
+                attrs
+            )
+
+# Handles void instructions in `xa-air-opt-l-sr-insts`: tracks f64 box stores, folds const-idx `l.storex` -> `l.store`.
+def xa_air_opt_l_sr_void_inst(insts, i, n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext, tmp_id, acc, chg, iop, iargs, ifacts, isrc, iattrs, ins, sub_chg, fit61_m, alloc_m, fstore_m):
+    opstr = (iop if stringp(iop) else str(iop))
+    nalloc = (
+        map_put(({} if (alloc_m is None) else alloc_m), "__hcase__", True)
+        if al_equal(opstr, "h.case")
+        else alloc_m
+    )
+    nfstore = (xa_air_opt_l_update_fstore(iargs, valtbl, nalloc) if al_equal(opstr, "l.store") else (None if ((not (fstore_m is None)) and al_truthy(xa_air_opt_l_sr_kills_mem_p(ins))) else fstore_m))
+    next = (ext if (al_eq(nfstore, fstore_m) and al_eq(nalloc, alloc_m)) else [fit61_m, nalloc, nfstore])
+    sxf = (
+        xa_air_opt_l_fold_storex_inst(iargs, ifacts, isrc, iattrs, ci64_m)
+        if al_equal(opstr, "l.storex")
+        else None
+    )
+    ins1 = (ins if (sxf is None) else sxf)
+    schg1 = (sub_chg if al_truthy(sub_chg) else al_bool((not (sxf is None))))
+    return xa_air_opt_l_sr_insts(
+        insts,
+        al_wrap((i + 1)),
+        n,
+        valtbl,
+        blocks,
+        tag0_m,
+        ci64_m,
+        cb1_m,
+        not_b1_m,
+        def_m,
+        subst,
+        next,
+        tmp_id,
+        xa_air_opt_l_sr_acc(insts, i, ins1, acc, chg, schg1),
+        (chg if al_truthy(chg) else schg1)
+    )
 

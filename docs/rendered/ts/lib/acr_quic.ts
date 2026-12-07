@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 200 fns, 16 structs | 65 effectful]
+// [Alien pure view (ts) | 205 fns, 16 structs | 69 effectful]
 // effects: spawn=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2266,11 +2266,7 @@ export namespace acr_quic {
     }
   }
 
-  /**
-   * Test hook: an established connection with application keys whose application space has packets 0,
-   * step, 2*step, ... below n in flight (see debug-sent; the next packet number is n) processes frames as
-   * the payload of one packet at time now, then runs ptos PTO expiries.
-   */
+  /** Test hook: feed an ACK into an established connection with n/step packets in flight, then run PTOs. */
   export function quicDebugAcks(cfg: QuicConfig, n: bigint, step: bigint, fs: readonly QFrame[], now: bigint, ptos: bigint): readonly bigint[] {
     const k = quicDeriveKeys(sha256("acr_quic debug acks"));
     const c0 = installKeys(qconnWithState(debugConn(null, "", 0n, cfg, sha256("acr_quic debug")), 1n), 2n, k, k);
@@ -2309,10 +2305,7 @@ export namespace acr_quic {
     }
   }
 
-  /**
-   * Test hook: run 1-RTT migration datagrams against an established connection seeded with seed
-   * (peer 10.0.0.1:4433, cwnd=60000, srtt=20ms) and return (ip port cwnd srtt challenge probe-len).
-   */
+  /** Test hook: run 1-RTT migration on a seeded path; return (ip port cwnd srtt challenge probe-len). */
   export function quicDebugMig(cfg: QuicConfig, seed: string, ds: readonly [string, [string, bigint]][]): readonly string[] {
     const k = quicDeriveKeys(sha256("acr_quic debug mig"));
     const cc0 = qcongWithSrtt(qcongWithCwnd(qcc.cubicNewCong(), 60000n), 20000000n);
@@ -2390,10 +2383,7 @@ export namespace acr_quic {
     }
   }
 
-  /**
-   * Fill room bytes with STREAM frames round-robin across streams, honouring stream and connection
-   * credit; flow-blocked streams leave the queue until a MAX_DATA or MAX_STREAM_DATA arrives.
-   */
+  /** Pack STREAM frames round-robin; blocked streams rejoin on MAX_DATA or MAX_STREAM_DATA. */
   // local
   function fillStreams(c: QConn, room: bigint, acc: readonly QFrame[], tries: bigint): [QConn, readonly QFrame[]] {
     const q = qconnSendq(c);
@@ -3150,19 +3140,28 @@ export namespace acr_quic {
     return sym("closed");
   }
 
-  /** After any event: close handling, endpoint CID sync, transmission, call servicing, then wait. */
+  /** Advance transmission and timers before handling a message already dequeued by the send batcher. */
   // local
   /** @caps (!io !actors) */
-  function connStep(c: QConn): string {
+  function connStepNext(c: QConn, next: QMsg | null): string {
     const now = sysTimeNs();
     const c1 = syncEpCids(checkClose(c, now));
     const c2 = announce(flush(c1, now));
     const c3 = service(c2, now);
     if (((qconnState(c3) >= 2n) && (qconnLinger(c3) > 0n) && (now >= qconnLinger(c3)))) {
       return connExit(c3);
-    } else {
+    } else if ((next === null)) {
       return connLoop(c3);
+    } else {
+      return connOnMsg(c3, next);
     }
+  }
+
+  /** Run the normal connection progress step when no message has yet been dequeued. */
+  // local
+  /** @caps (!io !actors) */
+  function connStep(c: QConn): string {
+    return connStepNext(c, null);
   }
 
   /** Initiate an RFC 9001 Section 6.2 self-initiated Key Update when allowed; returns (conn . ok). */
@@ -3204,276 +3203,343 @@ export namespace acr_quic {
     }
   }
 
-  /** Open a bidi stream (unless app-goaway is set), buffer data, and optionally park a QRRpc waiter. */
+  /** Queue an RPC's final write and park its reader, or report that the stream cannot send. */
   // local
   /** @caps (!io !actors) */
-  function handleOpenRpc(c: QConn, reply: Pid<QReply>, tag: bigint, data: string, tmo: bigint): string {
-    if ((qconnAppGoaway(c) >= 0n)) {
-      send(reply, QRRpc(tag, -1n, "", null, null));
-      return connLoop(c);
+  function queueRpc(c: QConn, reply: Pid<QReply>, tag: bigint, sid: bigint, data: string, tmo: bigint): QConn {
+    const r = ((sid < 0n) ? cons(c, null) : apiSend(c, sid, data, true));
+    const c1 = r[0];
+    if (al_truthy(r[1])) {
+      return qconnWithReads(
+        c1,
+        append(qconnReads(c1), [makeQpend(reply, tag, sid, deadlineAfter(sysTimeNs(), tmo), true)])
+      );
     } else {
-      const ro = apiOpen(c, true);
-      if ((ro[1] < 0n)) {
-        send(reply, QRRpc(tag, -1n, "", null, null));
-        return connLoop(ro[0]);
-      } else {
-        const rs = apiSend(ro[0], ro[1], data, true);
-        if ((!al_truthy(rs[1]))) {
-          send(reply, QRRpc(tag, -1n, "", null, null));
-          return connLoop(rs[0]);
-        } else {
-          return connStep(qconnWithReads(
-            rs[0],
-            append(qconnReads(rs[0]), [makeQpend(reply, tag, ro[1], deadlineAfter(sysTimeNs(), tmo), true)])
-          ));
-        }
-      }
+      send(reply, QRRpc(tag, sid, "", null, null));
+      return c1;
+    }
+  }
+
+  /** Finish the burst immediately after a larger direct command rather than accumulating large copies. */
+  // local
+  function sendBurstLeft(data: string, left: bigint): bigint {
+    if ((al_len(data) > 3600n)) {
+      return 0n;
+    } else {
+      return al_wrap((left - 1n));
     }
   }
 
   /**
-   * Connection actor event loop (tail-recursive recv-match); now only sizes the wait, and every arm
-   * reads the clock again after waking so receive times, RTT samples and call deadlines stay live.
+   * Gather at most 16 slab-sized writes without waiting. Process received datagrams before servicing
+   * readers, so DATA already dequeued can satisfy a read whose deadline fell during the burst.
    */
   // local
   /** @caps (!io !actors) */
+  function connSendBurst(c: QConn, left: bigint): string {
+    if ((left <= 0n)) {
+      return connStep(c);
+    } else {
+      const __xar_msg = recvTimeout(0n); // recv-match
+      if (__xar_msg === null) {
+        return connStep(c);
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QSendAsync")) {
+          const sid = __xar_m.sid;
+          const data = __xar_m.data;
+          const fin = __xar_m.fin;
+          return connSendBurst(head(apiSend(c, sid, data, fin)), sendBurstLeft(data, left));
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QSendPart")) {
+          const sid = __xar_m.sid;
+          const data = __xar_m.data;
+          return connSendBurst(head(apiSend(c, sid, data, null)), sendBurstLeft(data, left));
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QOpenSendRecv")) {
+          const reply = __xar_m.reply;
+          const tag = __xar_m.tag;
+          const data = __xar_m.data;
+          const tmo = __xar_m.tmo;
+          return connSendBurst(openRpc(c, reply, tag, data, tmo), sendBurstLeft(data, left));
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QSendRecv")) {
+          const reply = __xar_m.reply;
+          const tag = __xar_m.tag;
+          const sid = __xar_m.sid;
+          const data = __xar_m.data;
+          const tmo = __xar_m.tmo;
+          return connSendBurst(queueRpc(c, reply, tag, sid, data, tmo), sendBurstLeft(data, left));
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QDgram")) {
+          const d = __xar_m.data;
+          const ip = __xar_m.ip;
+          const port = __xar_m.port;
+          return connStep(drainDgrams(onDgram(c, d, ip, port, sysTimeNs()), 0n));
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QDgrams")) {
+          const ds = __xar_m.items;
+          return connStep(drainDgrams(onDgrams(c, ds, sysTimeNs()), 0n));
+        }
+        if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+          return connStep(c);
+        }
+        const next = __xar_m;
+        return connStepNext(c, next);
+      }
+    }
+  }
+
+  /** Allocate a new bidirectional stream for a multiplexed RPC unless GOAWAY has frozen opens. */
+  // local
+  /** @caps (!io !actors) */
+  function openRpc(c: QConn, reply: Pid<QReply>, tag: bigint, data: string, tmo: bigint): QConn {
+    const r = ((qconnAppGoaway(c) >= 0n) ? cons(c, -1n) : apiOpen(c, true));
+    return queueRpc(r[0], reply, tag, r[1], data, tmo);
+  }
+
+  /** Wait for the first message or timer before starting another connection turn. */
+  // local
+  /** @caps (!io !actors) */
   function connLoop(c: QConn): string {
-    const now = sysTimeNs();
     const dl = nextDeadline(c);
     const ms = (
       (dl < 0n)
         ? 60000n
-        : imax(0n, imin(60000n, al_wrap(al_div(al_wrap((al_wrap((dl - now)) + 999999n)), 1000000n))))
+        : imax(0n, imin(60000n, al_wrap(al_div(al_wrap((al_wrap((dl - sysTimeNs())) + 999999n)), 1000000n))))
     );
     const __xar_msg = recvTimeout(ms); // recv-match
     if (__xar_msg === null) {
       return connStep(onTimer(c, sysTimeNs()));
     } else {
       const __xar_m = __xar_msg[1];
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QDgram")) {
-        const d = __xar_m.data;
-        const ip = __xar_m.ip;
-        const port = __xar_m.port;
-        return connStep(drainDgrams(onDgram(c, d, ip, port, sysTimeNs()), 0n));
+      if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+        return connLoop(c);
       }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QDgrams")) {
-        const ds = __xar_m.items;
-        return connStep(drainDgrams(onDgrams(c, ds, sysTimeNs()), 0n));
+      const msg = __xar_m;
+      return connOnMsg(c, msg);
+    }
+  }
+
+  /** Dispatch one connection command or network datagram, preserving the per-stream send order. */
+  // local
+  /** @caps (!io !actors) */
+  function connOnMsg(c: QConn, msg: QMsg): string {
+    const __xar_m = msg;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QDgram")) {
+      const d = __xar_m.data;
+      const ip = __xar_m.ip;
+      const port = __xar_m.port;
+      return connStep(drainDgrams(onDgram(c, d, ip, port, sysTimeNs()), 0n));
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QDgrams")) {
+      const ds = __xar_m.items;
+      return connStep(drainDgrams(onDgrams(c, ds, sysTimeNs()), 0n));
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QOpen")) {
+      const reply = __xar_m.reply;
+      const tag = __xar_m.tag;
+      const bidi = __xar_m.bidi;
+      const r = apiOpen(c, bidi);
+      send(reply, QRInt(tag, r[1]));
+      return connLoop(r[0]);
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QSend")) {
+      const reply = __xar_m.reply;
+      const tag = __xar_m.tag;
+      const sid = __xar_m.sid;
+      const data = __xar_m.data;
+      const fin = __xar_m.fin;
+      const r = apiSend(c, sid, data, fin);
+      send(reply, QRBool(tag, r[1]));
+      return connStep(r[0]);
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QSendAsync")) {
+      const sid = __xar_m.sid;
+      const data = __xar_m.data;
+      const fin = __xar_m.fin;
+      return connSendBurst(head(apiSend(c, sid, data, fin)), sendBurstLeft(data, 16n));
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QSendPart")) {
+      const sid = __xar_m.sid;
+      const data = __xar_m.data;
+      return connLoop(head(apiSend(c, sid, data, null)));
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QOpenSend")) {
+      const reply = __xar_m.reply;
+      const tag = __xar_m.tag;
+      const bidi = __xar_m.bidi;
+      const data = __xar_m.data;
+      const fin = __xar_m.fin;
+      const ro = apiOpen(c, bidi);
+      if ((ro[1] < 0n)) {
+        send(reply, QRInt(tag, -1n));
+        return connLoop(ro[0]);
+      } else {
+        const rs = apiSend(ro[0], ro[1], data, fin);
+        send(reply, QRInt(tag, (al_truthy(rs[1]) ? ro[1] : -1n)));
+        return connStep(rs[0]);
       }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QOpen")) {
-        const reply = __xar_m.reply;
-        const tag = __xar_m.tag;
-        const bidi = __xar_m.bidi;
-        const r = apiOpen(c, bidi);
-        send(reply, QRInt(tag, r[1]));
-        return connLoop(r[0]);
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QSend")) {
-        const reply = __xar_m.reply;
-        const tag = __xar_m.tag;
-        const sid = __xar_m.sid;
-        const data = __xar_m.data;
-        const fin = __xar_m.fin;
-        const r = apiSend(c, sid, data, fin);
-        send(reply, QRBool(tag, r[1]));
-        return connStep(r[0]);
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QSendAsync")) {
-        const sid = __xar_m.sid;
-        const data = __xar_m.data;
-        const fin = __xar_m.fin;
-        return connStep(head(apiSend(c, sid, data, fin)));
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QSendPart")) {
-        const sid = __xar_m.sid;
-        const data = __xar_m.data;
-        return connLoop(head(apiSend(c, sid, data, null)));
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QOpenSend")) {
-        const reply = __xar_m.reply;
-        const tag = __xar_m.tag;
-        const bidi = __xar_m.bidi;
-        const data = __xar_m.data;
-        const fin = __xar_m.fin;
-        const ro = apiOpen(c, bidi);
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QOpenBuf")) {
+      const reply = __xar_m.reply;
+      const tag = __xar_m.tag;
+      const data = __xar_m.data;
+      if ((qconnAppGoaway(c) >= 0n)) {
+        send(reply, QRInt(tag, -1n));
+        return connLoop(c);
+      } else {
+        const ro = apiOpen(c, true);
         if ((ro[1] < 0n)) {
           send(reply, QRInt(tag, -1n));
           return connLoop(ro[0]);
         } else {
-          const rs = apiSend(ro[0], ro[1], data, fin);
+          const rs = apiSend(ro[0], ro[1], data, null);
           send(reply, QRInt(tag, (al_truthy(rs[1]) ? ro[1] : -1n)));
-          return connStep(rs[0]);
-        }
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QOpenBuf")) {
-        const reply = __xar_m.reply;
-        const tag = __xar_m.tag;
-        const data = __xar_m.data;
-        if ((qconnAppGoaway(c) >= 0n)) {
-          send(reply, QRInt(tag, -1n));
-          return connLoop(c);
-        } else {
-          const ro = apiOpen(c, true);
-          if ((ro[1] < 0n)) {
-            send(reply, QRInt(tag, -1n));
-            return connLoop(ro[0]);
-          } else {
-            const rs = apiSend(ro[0], ro[1], data, null);
-            send(reply, QRInt(tag, (al_truthy(rs[1]) ? ro[1] : -1n)));
-            return connLoop(rs[0]);
-          }
-        }
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QSendRecv")) {
-        const reply = __xar_m.reply;
-        const tag = __xar_m.tag;
-        const sid = __xar_m.sid;
-        const data = __xar_m.data;
-        const tmo = __xar_m.tmo;
-        const rs = apiSend(c, sid, data, true);
-        if ((!al_truthy(rs[1]))) {
-          send(reply, QRRpc(tag, sid, "", null, null));
           return connLoop(rs[0]);
-        } else {
-          return connStep(qconnWithReads(
-            rs[0],
-            append(qconnReads(rs[0]), [makeQpend(reply, tag, sid, deadlineAfter(sysTimeNs(), tmo), true)])
-          ));
         }
       }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QOpenSendRecv")) {
-        const reply = __xar_m.reply;
-        const tag = __xar_m.tag;
-        const data = __xar_m.data;
-        const tmo = __xar_m.tmo;
-        return handleOpenRpc(c, reply, tag, data, tmo);
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QSetGoaway")) {
-        const reply = __xar_m.reply;
-        const tag = __xar_m.tag;
-        const id = __xar_m.id;
-        send(reply, QRBool(tag, true));
-        return connLoop(qconnWithAppGoaway(c, id));
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QRecv")) {
-        const reply = __xar_m.reply;
-        const tag = __xar_m.tag;
-        const sid = __xar_m.sid;
-        const tmo = __xar_m.tmo;
-        return handleRecv(c, reply, tag, sid, tmo);
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QReset")) {
-        const reply = __xar_m.reply;
-        const tag = __xar_m.tag;
-        const sid = __xar_m.sid;
-        const code = __xar_m.code;
-        const ok = (
-          al_bool((qconnState(c) === 1n)) &&
-          (
-            al_bool(qconnStreams(c).has(sid)) &&
-            al_bool((!(al_truthy(uniSid(sid)) && (!(al_truthy(localSid(c, sid)))))))
-          )
-        );
-        send(reply, QRBool(tag, ok));
-        return connStep((al_truthy(ok) ? resetLocal(c, sid, code) : c));
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QAcceptStream")) {
-        const reply = __xar_m.reply;
-        const tag = __xar_m.tag;
-        const tmo = __xar_m.tmo;
-        const ns = qconnNewStreams(c);
-        if ((!(ns === null))) {
-          send(reply, QRInt(tag, head(ns)));
-          return connLoop(qconnWithNewStreams(c, tail(ns)));
-        } else {
-          return connStep(qconnWithAccepts(
-            c,
-            append(qconnAccepts(c), [makeQpend(reply, tag, -1n, deadlineAfter(sysTimeNs(), tmo), null)])
-          ));
-        }
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QAcceptStreamData")) {
-        const reply = __xar_m.reply;
-        const tag = __xar_m.tag;
-        const tmo = __xar_m.tmo;
-        const ns = qconnNewStreams(c);
-        if ((!(ns === null))) {
-          const c1 = deliverAccept(qconnWithNewStreams(c, tail(ns)), makeQpend(reply, tag, -1n, 0n, true), head(ns));
-          if ((qspacePending(qconnSp2(c1)) === null)) {
-            return connLoop(c1);
-          } else {
-            return connStep(c1);
-          }
-        } else {
-          return connLoop(qconnWithAccepts(
-            c,
-            append(qconnAccepts(c), [makeQpend(reply, tag, -1n, deadlineAfter(sysTimeNs(), tmo), true)])
-          ));
-        }
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QWaitReady")) {
-        const reply = __xar_m.reply;
-        const tag = __xar_m.tag;
-        const tmo = __xar_m.tmo;
-        return connStep(qconnWithReadys(
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QSendRecv")) {
+      const reply = __xar_m.reply;
+      const tag = __xar_m.tag;
+      const sid = __xar_m.sid;
+      const data = __xar_m.data;
+      const tmo = __xar_m.tmo;
+      return connSendBurst(queueRpc(c, reply, tag, sid, data, tmo), sendBurstLeft(data, 16n));
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QOpenSendRecv")) {
+      const reply = __xar_m.reply;
+      const tag = __xar_m.tag;
+      const data = __xar_m.data;
+      const tmo = __xar_m.tmo;
+      return connSendBurst(openRpc(c, reply, tag, data, tmo), sendBurstLeft(data, 16n));
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QSetGoaway")) {
+      const reply = __xar_m.reply;
+      const tag = __xar_m.tag;
+      const id = __xar_m.id;
+      send(reply, QRBool(tag, true));
+      return connLoop(qconnWithAppGoaway(c, id));
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QRecv")) {
+      const reply = __xar_m.reply;
+      const tag = __xar_m.tag;
+      const sid = __xar_m.sid;
+      const tmo = __xar_m.tmo;
+      return handleRecv(c, reply, tag, sid, tmo);
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QReset")) {
+      const reply = __xar_m.reply;
+      const tag = __xar_m.tag;
+      const sid = __xar_m.sid;
+      const code = __xar_m.code;
+      const ok = (
+        al_bool((qconnState(c) === 1n)) &&
+        (
+          al_bool(qconnStreams(c).has(sid)) &&
+          al_bool((!(al_truthy(uniSid(sid)) && (!(al_truthy(localSid(c, sid)))))))
+        )
+      );
+      send(reply, QRBool(tag, ok));
+      return connStep((al_truthy(ok) ? resetLocal(c, sid, code) : c));
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QAcceptStream")) {
+      const reply = __xar_m.reply;
+      const tag = __xar_m.tag;
+      const tmo = __xar_m.tmo;
+      const ns = qconnNewStreams(c);
+      if ((!(ns === null))) {
+        send(reply, QRInt(tag, head(ns)));
+        return connLoop(qconnWithNewStreams(c, tail(ns)));
+      } else {
+        return connStep(qconnWithAccepts(
           c,
-          append(qconnReadys(c), [makeQpend(reply, tag, -1n, deadlineAfter(sysTimeNs(), tmo), null)])
+          append(qconnAccepts(c), [makeQpend(reply, tag, -1n, deadlineAfter(sysTimeNs(), tmo), null)])
         ));
       }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QClose")) {
-        const reply = __xar_m.reply;
-        const tag = __xar_m.tag;
-        const code = __xar_m.code;
-        const reason = __xar_m.reason;
-        if (((qconnState(c) >= 2n) || (!(qconnCloseReq(c) === null)))) {
-          send(reply, QRBool(tag, true));
-          return connStep(c);
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QAcceptStreamData")) {
+      const reply = __xar_m.reply;
+      const tag = __xar_m.tag;
+      const tmo = __xar_m.tmo;
+      const ns = qconnNewStreams(c);
+      if ((!(ns === null))) {
+        const c1 = deliverAccept(qconnWithNewStreams(c, tail(ns)), makeQpend(reply, tag, -1n, 0n, true), head(ns));
+        if ((qspacePending(qconnSp2(c1)) === null)) {
+          return connLoop(c1);
         } else {
-          return connStep(qconnWithCloseReason(
-            qconnWithCloseCode(
-              qconnWithCloseReq(c, makeQpend(reply, tag, -1n, deadlineAfter(sysTimeNs(), 2000n), null)),
-              code
-            ),
-            reason
-          ));
+          return connStep(c1);
         }
+      } else {
+        return connLoop(qconnWithAccepts(
+          c,
+          append(qconnAccepts(c), [makeQpend(reply, tag, -1n, deadlineAfter(sysTimeNs(), tmo), true)])
+        ));
       }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QMigrate")) {
-        const reply = __xar_m.reply;
-        const tag = __xar_m.tag;
-        const r = apiMigrate(c);
-        send(reply, QRBool(tag, r[1]));
-        return connStep(r[0]);
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QWaitReady")) {
+      const reply = __xar_m.reply;
+      const tag = __xar_m.tag;
+      const tmo = __xar_m.tmo;
+      return connStep(qconnWithReadys(
+        c,
+        append(qconnReadys(c), [makeQpend(reply, tag, -1n, deadlineAfter(sysTimeNs(), tmo), null)])
+      ));
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QClose")) {
+      const reply = __xar_m.reply;
+      const tag = __xar_m.tag;
+      const code = __xar_m.code;
+      const reason = __xar_m.reason;
+      if (((qconnState(c) >= 2n) || (!(qconnCloseReq(c) === null)))) {
+        send(reply, QRBool(tag, true));
+        return connStep(c);
+      } else {
+        return connStep(qconnWithCloseReason(
+          qconnWithCloseCode(
+            qconnWithCloseReq(c, makeQpend(reply, tag, -1n, deadlineAfter(sysTimeNs(), 2000n), null)),
+            code
+          ),
+          reason
+        ));
       }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QKeyUpdate")) {
-        const reply = __xar_m.reply;
-        const tag = __xar_m.tag;
-        const r = apiKeyUpdate(c);
-        send(reply, QRBool(tag, r[1]));
-        return connStep(r[0]);
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QKuInfo")) {
-        const reply = __xar_m.reply;
-        const tag = __xar_m.tag;
-        const ku = qconnKu(c);
-        send(reply, QRPair(tag, qtx.qkeyupTxPhase(ku), qtx.qkeyupUpdates(ku)));
-        return connLoop(c);
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QGsoInfo")) {
-        const reply = __xar_m.reply;
-        const tag = __xar_m.tag;
-        const g = qconnGso(c);
-        send(reply, QRPair(tag, qtx.qgsoBursts(g), qtx.qgsoPkts(g)));
-        return connLoop(c);
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QInfo")) {
-        const reply = __xar_m.reply;
-        const tag = __xar_m.tag;
-        send(reply, QRInfo(tag, statsOf(c)));
-        return connLoop(c);
-      }
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QMigrate")) {
+      const reply = __xar_m.reply;
+      const tag = __xar_m.tag;
+      const r = apiMigrate(c);
+      send(reply, QRBool(tag, r[1]));
+      return connStep(r[0]);
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QKeyUpdate")) {
+      const reply = __xar_m.reply;
+      const tag = __xar_m.tag;
+      const r = apiKeyUpdate(c);
+      send(reply, QRBool(tag, r[1]));
+      return connStep(r[0]);
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QKuInfo")) {
+      const reply = __xar_m.reply;
+      const tag = __xar_m.tag;
+      const ku = qconnKu(c);
+      send(reply, QRPair(tag, qtx.qkeyupTxPhase(ku), qtx.qkeyupUpdates(ku)));
       return connLoop(c);
     }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QGsoInfo")) {
+      const reply = __xar_m.reply;
+      const tag = __xar_m.tag;
+      const g = qconnGso(c);
+      send(reply, QRPair(tag, qtx.qgsoBursts(g), qtx.qgsoPkts(g)));
+      return connLoop(c);
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QInfo")) {
+      const reply = __xar_m.reply;
+      const tag = __xar_m.tag;
+      send(reply, QRInfo(tag, statsOf(c)));
+      return connLoop(c);
+    }
+    return connLoop(c);
   }
 
   /** Send pre-chunked datagram sublists to target as QDgram / QDgrams messages. */

@@ -684,21 +684,8 @@
            (alloc-m (nth 1 ext))
            (fstore-m (nth 2 ext)))
       (if (not (stringp d0))
-        (let* ((op iop)
-               (opstr (if (stringp op) op (str op)))
-               (nalloc (if (equal opstr "h.case")
-                         (put (if (null alloc-m) (map) alloc-m) "__hcase__" t)
-                         alloc-m))
-               (nfstore
-                 (cond
-                   ((equal opstr "l.store")
-                    (xa-air-opt-l-update-fstore iargs valtbl nalloc))
-                   ((and (not (null fstore-m)) (xa-air-opt-l-sr-kills-mem-p ins)) nil)
-                   (t fstore-m)))
-               (next (if (and (eq nfstore fstore-m) (eq nalloc alloc-m)) ext (list fit61-m nalloc nfstore)))
-               (nchg (or chg sub-chg)))
-          (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst next tmp-id
-            (xa-air-opt-l-sr-acc insts i ins acc chg sub-chg) nchg))
+        (xa-air-opt-l-sr-void-inst insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext tmp-id acc chg
+          iop iargs ifacts isrc iattrs ins sub-chg fit61-m alloc-m fstore-m)
         (let* ((op iop)
                (opstr (if (stringp op) op (str op)))
                (olen (len opstr))
@@ -752,6 +739,11 @@
             ((and (fx= c2 108) (equal opstr "l.load") (not (null fstore1)) (equal (str (xa-air-v-dst-type (car dsts))) "f64") (pairp args))
              (xa-air-opt-l-sr-f64-load insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1
                tmp-id acc chg acc-keep nchg-keep d0 args ins fit61-m fstore1))
+
+            ((and (fx= c2 108) (equal opstr "l.loadx") (pairp args))
+             (let ((lxf (xa-air-opt-l-fold-loadx-inst dsts args facts isrc attrs ci64-m)))
+               (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id
+                 (if (null lxf) acc-keep (xa-air-opt-l-sr-acc insts i lxf acc chg t)) (or nchg-keep (not (null lxf))))))
 
             ;; Unsigned i64 div/rem by positive constant
             ((and (fx= c2 117) (equal (str (xa-air-v-dst-type (car dsts))) "i64") (or (equal opstr "l.udiv") (equal opstr "l.urem"))
@@ -2711,13 +2703,13 @@
     (xa-air-opt-l-build-blkidx blocks (fx+ i 1) n (put acc (xa-air-blk-name (vec-ref blocks i)) i))))
 
 ;; Copies `blocks[0..nb)` into a list with `extra` appended.
-(def- xa-air-opt-l-append-blks (blocks i nb extra acc)
+(def xa-air-opt-l-append-blks (blocks i nb extra acc)
   (if (fx>= i nb)
     (xa-air-list-to-vec (xa-append-fast (reverse acc) extra))
     (xa-air-opt-l-append-blks blocks (fx+ i 1) nb extra (cons (vec-ref blocks i) acc))))
 
 ;; True when operand list `ops` references SSA name `v1` or `v2` (strictly tail-recursive worklist).
-(def- xa-air-opt-l-sbpos-ops-use2-p (ops v1 v2)
+(def xa-air-opt-l-sbpos-ops-use2-p (ops v1 v2)
   (if (null ops)
     nil
     (let* ((o (car ops))
@@ -2755,7 +2747,7 @@
     (t (xa-air-opt-l-sbpos-insts-def-hit-p insts (fx+ i 1) n pfx pn v1 v2))))
 
 ;; True when any block in `blocks[i..nb)` defines an SSA param/dst colliding with `pfx`/`v1`/`v2`.
-(def- xa-air-opt-l-sbpos-ssa-clash-p (blocks i nb pfx pn v1 v2)
+(def xa-air-opt-l-sbpos-ssa-clash-p (blocks i nb pfx pn v1 v2)
   (if (fx>= i nb)
     nil
     (let* ((blk (vec-ref blocks i))
@@ -2766,7 +2758,7 @@
         (xa-air-opt-l-sbpos-ssa-clash-p blocks (fx+ i 1) nb pfx pn v1 v2)))))
 
 ;; True when any block other than `skip-b` references `v1` or `v2`.
-(def- xa-air-opt-l-sbpos-used-other-p (blocks i nb skip-b v1 v2)
+(def xa-air-opt-l-sbpos-used-other-p (blocks i nb skip-b v1 v2)
   (cond
     ((fx>= i nb) nil)
     ((fx= i skip-b)
@@ -2796,7 +2788,7 @@
         (t nil)))))
 
 ;; True when block `lt-idx` unconditionally raises a Tier-1 sandbox capability trap when `sandbox == 2`.
-(def- xa-air-opt-l-sbpos-is-sbtrap-blk-p (blocks lt-idx)
+(def xa-air-opt-l-sbpos-is-sbtrap-blk-p (blocks lt-idx)
   (if (null lt-idx)
     nil
     (let* ((blk (vec-ref blocks lt-idx))
@@ -2814,7 +2806,7 @@
 
 ;; Inspects all incoming edges from `ps` into `dst-b`: returns `(cons has-t has-nil)` if every edge is `jump`/`br`
 ;; with computed exit state, else `nil`.
-(def- xa-air-opt-l-sbpos-pred-sb-mix (ps dst-b blocks out-m blkidx info has-t has-nil)
+(def xa-air-opt-l-sbpos-pred-sb-mix (ps dst-b blocks out-m blkidx info has-t has-nil)
   (if (null ps)
     (if (and has-t has-nil) (cons has-t has-nil) nil)
     (let* ((p (car ps))
@@ -2844,7 +2836,7 @@
         (t nil)))))
 
 ;; Builds fresh pre-check block params and forwarding var args mirroring `bparams`.
-(def- xa-air-opt-l-sbpos-mk-pre-params (bparams pfx k pacc aacc)
+(def xa-air-opt-l-sbpos-mk-pre-params (bparams pfx k pacc aacc)
   (if (null bparams)
     (cons (reverse pacc) (reverse aacc))
     (let* ((p (car bparams))
@@ -2856,7 +2848,7 @@
         (cons qp pacc) (cons (list 'var qnm) aacc)))))
 
 ;; Redirects `sb == nil` edges targeting `dst-b` inside predecessor `p` to `pre-name`.
-(def- xa-air-opt-l-sbpos-redir-preds (ps dst-b pre-name blocks out-m blkidx info blks-m)
+(def xa-air-opt-l-sbpos-redir-preds (ps dst-b pre-name blocks out-m blkidx info blks-m)
   (if (null ps)
     blks-m
     (let* ((p (car ps))
@@ -2983,7 +2975,6 @@
                          (blks-m (xa-air-opt-l-sbpos-rw-rpo rpo blocks in-m info (map) (map))))
                     (if (fx> (map-len blks-m) 0)
                       (cons (xa-air-opt-h-merge-blks blocks 0 nb blks-m nil) t)
-                      (let ((sblks (xa-air-opt-l-sbpos-try-split-loop rpo blocks preds in-m out-m blkidx info nb)))
-                        (if (null sblks)
-                          (cons blocks nil)
-                          (cons sblks t))))))))))))))
+                      (let* ((s1 (xa-air-opt-l-sbpos-try-split-loop rpo blocks preds in-m out-m blkidx info nb))
+                             (sblks (if (null s1) (xa-air-opt-l-sbpos-try-split-hdr rpo blocks preds in-m out-m blkidx info nb) s1)))
+                        (if (null sblks) (cons blocks nil) (cons sblks t))))))))))))))
