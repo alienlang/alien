@@ -2332,6 +2332,38 @@ func xavAirMirPosGroup04() []any {
 			[]any{7, "rt_unwind_return"},
 		),
 		xavAmirPos(
+			"air-mir-pos-r82-nhr-r12-generic-compares",
+			"xfn_r82_pos_1",
+			0,
+			true,
+			[]any{0, "xfn_r82_pos_1"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 1515870752},
+			[]any{12, 4, 24},
+			[]any{3, 5, -16, 12},
+			[]any{4, 12, 40},
+			[]any{4, 7, 8},
+			[]any{4, 6, 16},
+			[]any{9, "rt_b_ge"},
+			[]any{4, 7, 8},
+			[]any{4, 6, 16},
+			[]any{9, "rt_b_lt"},
+			[]any{4, 7, 8},
+			[]any{4, 6, 16},
+			[]any{9, "rt_b_le"},
+			[]any{4, 7, 8},
+			[]any{4, 6, 16},
+			[]any{9, "rt_b_gt"},
+			[]any{4, 7, 8},
+			[]any{4, 6, 16},
+			[]any{9, "rt_b_num_eq"},
+			[]any{35, 12, 3},
+			[]any{34, 12, 3},
+			[]any{1, 7, 12},
+			[]any{7, "rt_unwind_return"},
+		),
+		xavAmirPos(
 			"air-mir-pos-r71-ctl-fixnum-xchg",
 			"xfn_n3r71_pos_1",
 			2,
@@ -4694,7 +4726,7 @@ func xavStShapeErrors(rtTbls []any) *string {
 // check of xav-st-suite-integrity-err) turns into a self-test failure.
 // local
 func xavAirMirPosCount() int64 {
-	return 108
+	return 109
 }
 
 // First string of `xs` already in `seen` (a repeated fixture name), or nil.

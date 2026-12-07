@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 113 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 114 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1539,6 +1539,44 @@ fn xa_air_opt_st_ffi_cap_isolated_p() -> Val {
     }
 }
 
+/// Backtrace-frame regression: `xa-air-opt-h-inline-mod` (the default, JIT, AArch64 and ACR pipelines) keeps a callee
+/// whose non-tail direct call keeps its frame live (`kf_wrap` stays called, so `kf_wrap` shows in backtraces raised
+/// under `kf_slow`), still splices a tailcall-only fast path (`kf_tc`), while the x86-64 `-O2` M4b path inlines both.
+// local
+fn xa_air_opt_st_keep_frames_p() -> Val {
+    let src = concat("(air-module kf ", "(func kf_slow ((x val)) -> (val) (attrs noinline) (block entry ((x val)) (ret x))) ", "(func kf_wrap ((x val)) -> (val) (block entry ((x val)) ", "(= (r val) (call (sym kf_slow) x)) (= (c val) (h.cons x r)) (ret c))) ", "(func kf_tc ((x val)) -> (val) (block entry ((x val)) (= (n b1) (h.null? x)) (br n fast cold)) ", "(block fast () (ret x)) (block cold () (tailcall (sym kf_slow) x))) ", "(func kf_caller ((x val)) -> (val val) (attrs (effects read write alloc move hp trap div)) ", "(block entry ((x val)) (= (a val) (call (sym kf_wrap) x)) (= (b val) (call (sym kf_tc) x)) (ret a b))))");
+    let p = xa_air_parse_str(src);
+    let m1 = (if al_truthy(&(xa_air_err_p(p))) { None } else { xa_air_opt_h_inline_mod(tail(p)) });
+    let f1 = (if m1.is_none() { None } else { xa_air_opt_st_find_fn(m1, "kf_caller") });
+    let fs2 = if al_truthy(&(xa_air_err_p(p))) {
+        None
+    } else {
+        xa_air_opt_h_inline_m4b_fns(
+            xa_air_mod_funcs(tail(p)),
+            xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(tail(p)), HashMap::new())
+        )
+    };
+    let f2 = xa_air_opt_st_find_fn_loop(fs2, "kf_caller");
+    if al_truthy(&(f1)) {
+        if al_truthy(&(f2)) {
+            (
+                (xa_air_opt_st_count_callee(f1, "kf_wrap") == 1) &&
+                (
+                    (xa_air_opt_st_count_callee(f1, "kf_tc") == 0) &&
+                    (
+                        (xa_air_opt_st_count_callee(f2, "kf_wrap") == 0) &&
+                        (xa_air_opt_st_count_callee(f2, "kf_tc") == 0)
+                    )
+                )
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// W8A regression: `xa-air-opt-h-fn-slot-fix-build` proves every slot fix for a mv helper whose only `ret`
 /// returns fixnum-fitting `imm-i` operands (soundness positive); a mixed-ret helper where one slot returns
 /// `nil` leaves that slot unproven (soundness negative).
@@ -1836,6 +1874,7 @@ fn xa_air_opt_st_ffi_mv_checks() -> Val {
         xa_air_opt_st_check((!al_truthy(&(xa_air_opt_gvn_key_mem_p("l.and:7:wp")))), "gvn-pure-l-and"),
         xa_air_opt_st_check((!al_truthy(&(xa_air_opt_gvn_key_mem_p("l.load.imm:data:0:val:cst")))), "gvn-pure-l-load-imm"),
         xa_air_opt_st_check(xa_air_opt_st_ffi_cap_isolated_p(), "ffi-inline-cap-isolated"),
+        xa_air_opt_st_check(xa_air_opt_st_keep_frames_p(), "h-inline-keep-frames"),
         xa_air_opt_st_check(xa_air_opt_h_inline_leaf_rt_p("rt_ffi_find_json_special"), "h-inline-leaf-rt-ffi"),
         xa_air_opt_st_check((!al_truthy(&(xa_air_opt_h_inline_leaf_rt_p("rt_sandbox_tick")))), "h-inline-leaf-rt-not-tick"),
         xa_air_opt_st_check((!al_truthy(&(xa_air_opt_h_inline_leaf_rt_p("rt_b_char_code_at")))), "h-inline-leaf-rt-not-non-ffi"),

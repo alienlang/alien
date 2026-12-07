@@ -977,6 +977,13 @@ xav_air_mir_pos_group_04() ->
             [[0, "xfn_n3r69_pos_4"], [18, 5], [1, 5, 4], [20, 1515870752], [12, 4, 24], [3, 5, -16, 12], [4, 12, 40], [4, 7, 8], [4, 6, 16], [9, "rt_b_fxand"], [35, 12, 3], [34, 12, 3], [1, 7, 12], [7, "rt_unwind_return"]]
         ),
         xav_amir_pos(
+            "air-mir-pos-r82-nhr-r12-generic-compares",
+            "xfn_r82_pos_1",
+            0,
+            true,
+            [[0, "xfn_r82_pos_1"], [18, 5], [1, 5, 4], [20, 1515870752], [12, 4, 24], [3, 5, -16, 12], [4, 12, 40], [4, 7, 8], [4, 6, 16], [9, "rt_b_ge"], [4, 7, 8], [4, 6, 16], [9, "rt_b_lt"], [4, 7, 8], [4, 6, 16], [9, "rt_b_le"], [4, 7, 8], [4, 6, 16], [9, "rt_b_gt"], [4, 7, 8], [4, 6, 16], [9, "rt_b_num_eq"], [35, 12, 3], [34, 12, 3], [1, 7, 12], [7, "rt_unwind_return"]]
+        ),
+        xav_amir_pos(
             "air-mir-pos-r71-ctl-fixnum-xchg",
             "xfn_n3r71_pos_1",
             2,
@@ -2911,7 +2918,7 @@ xav_st_shape_errors(RtTbls) ->
 % local
 % -spec xav_air_mir_pos_count() -> integer().
 xav_air_mir_pos_count() ->
-    108.
+    109.
 
 %% First string of `xs` already in `seen` (a repeated fixture name), or nil.
 % local
