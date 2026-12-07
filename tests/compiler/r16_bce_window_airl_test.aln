@@ -1,0 +1,143 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/r16_bce_window_airl_test.aln -- straight-line bounds-check window coalescing gate (xa-air-opt-bw-fn)
+;;; Checks, in order:
+;;;   1. `alien --emit-air-l` on the r16_bce_window regress corpus: every listed window function (reads, in-place
+;;;      lane writes, straight-line and in loops) has fewer bounds comparisons (`l.ult`) on its hot path (non-cold
+;;;      blocks) at `-O2` than at `-O1`, at most the listed count, and a guard block, while the control (a window
+;;;      whose guard would save no compare) keeps its checks.
+;;;   2. `alien-ir-verify --file` on each corpus file for x86-64 and AArch64 (AIR-H/AIR-L CFG/SSA/P1 and MIR at -O1
+;;;      and -O2).
+;;; The value and error parity of the same corpus across o1, o2, gc64k, eval and a64 is the regress phase's job.
+;;; Missing optional tools print [SKIP]. Usage: [ALIEN=...] [IRV=...] ./tests/compiler/r16_bce_window_airl_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+
+;; Returns a non-empty environment variable value or the fallback.
+(def- env-or ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Joins a directory and a file name.
+(def- join-path ((dir str) (name str)) -> str
+  (cat dir (cat "/" name)))
+
+;; Prints one result line and returns 1 on failure, 0 otherwise.
+(def- report ((ok bool) (label str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+
+;; Text of the AIR-L function `name` (from its header to the next function header), or "".
+(def- func-text ((air str) (name str)) -> str
+  (let ((i (string-find air (cat "(func " (cat name " ")) 0)))
+    (if (fx< i 0)
+      ""
+      (let ((j (string-find air "\n  (func " (fx+ i 1))))
+        (sub air i (if (fx< j 0) (len air) j))))))
+
+;; Number of non-overlapping occurrences of `pat` in `text` from offset `i`.
+(def- count-sub ((text str) (pat str) (i i64) (n i64)) -> i64
+  (let ((j (string-find text pat i)))
+    (if (fx< j 0) n (count-sub text pat (fx+ j (len pat)) (fx+ n 1)))))
+
+;; Occurrences of `pat` in the blocks of function text `ft` from offset `i` that are not marked cold: each block runs
+;; from its `(block` header to the next one, and a cold block names `(attrs cold` on its next line.
+(def- hot-count ((ft str) (pat str) (i i64) (n i64)) -> i64
+  (let ((b (string-find ft "\n    (block " i)))
+    (if (fx< b 0)
+      n
+      (let* ((e0 (string-find ft "\n    (block " (fx+ b 1)))
+             (e (if (fx< e0 0) (len ft) e0))
+             (blk (sub ft b e))
+             (l2 (string-find blk "\n" 1))
+             (head (sub blk 0 (if (fx< l2 0) (len blk) (let ((l3 (string-find blk "\n" (fx+ l2 1)))) (if (fx< l3 0) (len blk) l3))))))
+        (hot-count ft pat e (if (fx>= (string-find head "(attrs cold" 0) 0) n (fx+ n (count-sub blk pat 0 0))))))))
+
+;; The corpus: `(file versioned keep)`, versioned entries `(fn max-hot-checks-at-O2)`, keep entries function names
+;; whose hot checks must not change.
+(def- corpus () -> list
+  (list
+    (list "r16_bce_window_f64.aln" (list (list "asc3" 2) (list "desc3" 1) (list "six" 2) (list "pt3" 2) (list "pv" 3))
+      (list "sparse"))
+    (list "r16_bce_window_narrow.aln"
+      (list (list "i3" 2) (list "u4" 2) (list "f3" 2) (list "l3" 2) (list "g3" 2) (list "c6" 2) (list "csr3" 3)) nil)
+    (list "r16_bce_window_order.aln" (list (list "divmid" 2) (list "typemid" 2) (list "copy3" 2) (list "set3" 2)) nil)
+    (list "r16_bce_window_trap.aln" (list (list "pt3" 2)) nil)
+    (list "r16_bce_window_loop.aln" (list (list "fill3" 2) (list "acc3" 6) (list "gsum" 2) (list "isum" 2)) nil)))
+
+;; Emits AIR-L for `src` at `opt` into the work directory and returns its text, or nil on failure.
+(def- emit-airl ((alien str) (opt str) (src str) (out str)) (!fs !exec)
+  (let ((r (sh/exec-cmd (list "timeout" "300" alien opt "--emit-air-l" "--file" src "--out" out) "")))
+    (if (fx= (at r 0) 0) (read-file out) nil)))
+
+;; Checks every versioned function of `fns`: fewer hot checks at -O2 than at -O1, at most its bound, and a guard block.
+(def- check-versioned ((file str) (fns list) (a1 str) (a2 str) (fails i64)) -> i64 !io
+  (if (null fns)
+    fails
+    (let* ((fn (car (car fns)))
+           (mx (nth 1 (car fns)))
+           (t2 (func-text a2 fn))
+           (n1 (hot-count (func-text a1 fn) "(l.ult " 0 0))
+           (n2 (hot-count t2 "(l.ult " 0 0))
+           (g (fx>= (string-find t2 "#g1 ()" 0) 0)))
+      (check-versioned file (cdr fns) a1 a2
+        (fx+ fails (report (and (fx> (len t2) 0) g (fx< n2 n1) (fx<= n2 mx))
+                     (cat file ": " fn " hot bounds checks -O1=" (str n1) " -O2=" (str n2))
+                     (cat "expected a guard block and at most " (str mx) " below -O1")))))))
+
+;; Checks that every function of `fns` keeps its hot checks at -O2 and has no guard block.
+(def- check-kept ((file str) (fns list) (a1 str) (a2 str) (fails i64)) -> i64 !io
+  (if (null fns)
+    fails
+    (let* ((fn (car fns))
+           (t2 (func-text a2 fn))
+           (n1 (hot-count (func-text a1 fn) "(l.ult " 0 0))
+           (n2 (hot-count t2 "(l.ult " 0 0)))
+      (check-kept file (cdr fns) a1 a2
+        (fx+ fails (report (and (fx> (len t2) 0) (fx= n1 n2) (fx< (string-find t2 "#g1 ()" 0) 0))
+                     (cat file ": " fn " keeps its " (str n2) " hot bounds checks") (cat "-O1=" (str n1))))))))
+
+;; Runs the AIR-L checks of one corpus entry.
+(def- check-ir ((alien str) (rdir str) (work str) (ent list)) -> i64 (!io !fs !exec)
+  (let* ((file (nth 0 ent))
+         (src (join-path rdir file))
+         (a1 (emit-airl alien "-O1" src (join-path work (cat file ".o1.airl"))))
+         (a2 (emit-airl alien "-O2" src (join-path work (cat file ".o2.airl")))))
+    (if (or (null a1) (null a2))
+      (report nil (cat file ": emit-air-l") "compile failed")
+      (check-kept file (nth 2 ent) a1 a2 (check-versioned file (nth 1 ent) a1 a2 0)))))
+
+;; Runs alien-ir-verify --file on one corpus entry for target `arch`.
+(def- check-irv ((irv str) (rdir str) (arch str) (ent list)) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (list "timeout" "900" irv "--file" (join-path rdir (nth 0 ent)) "--arch" arch) "")))
+    (report (fx= (at r 0) 0) (cat "alien-ir-verify --file " (nth 0 ent) " --arch " arch)
+      (s/trunc (cat (at r 1) (at r 2)) 600 "..."))))
+
+;; Sums the AIR-L check failures over the corpus entries `ents`.
+(def- check-ir-all ((alien str) (rdir str) (work str) (ents list) (n i64)) -> i64 (!io !fs !exec)
+  (if (null ents) n (check-ir-all alien rdir work (cdr ents) (fx+ n (check-ir alien rdir work (car ents))))))
+
+;; Sums the IR-verifier failures over the corpus entries `ents` for both targets.
+(def- check-irv-all ((irv str) (rdir str) (ents list) (n i64)) -> i64 (!io !exec)
+  (if (null ents)
+    n
+    (check-irv-all irv rdir (cdr ents)
+      (fx+ n (fx+ (check-irv irv rdir "x86-64" (car ents)) (check-irv irv rdir "aarch64" (car ents)))))))
+
+;; Entry point: runs every check and exits non-zero on any failure.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((args (cdr (sys-argv)))
+         (work (if (pairp args) (car args) "build/r16_bce_window_airl_test"))
+         (alien (env-or "ALIEN" "build/alien"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (rdir (env-or "REGRESS_DIR" "tests/regress"))
+         (_m (sh/mkdir-p work))
+         (f1 (check-ir-all alien rdir work (corpus) 0))
+         (f2 (if (sh/exec-p irv)
+               (check-irv-all irv rdir (corpus) 0)
+               (progn (print (cat "[SKIP] alien-ir-verify --file: " (cat irv " not found"))) 0)))
+         (fails (fx+ f1 f2)))
+    (if (fx= fails 0)
+      (progn (print "r16_bce_window_airl_test: PASS") 0)
+      (progn (print (cat "r16_bce_window_airl_test: FAIL (" (cat (str fails) " check(s))"))) 1))))
