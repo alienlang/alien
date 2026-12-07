@@ -1565,7 +1565,15 @@ func xaTrRwMethod1(hn any, args any, tys any, tps any, ctx any, st any) any {
 func xaTrRwBmethod(hn any, args any, tps any, ctx any, st any, tlow any, tdisp any, tp any, mrec any, dty any, rty any) any {
 	head := func() any { if (pairp(dty) && alTruthy(xaProperListP(dty))) { return xaTrTyHead(dty) }; return nil }()
 	pr := func() any { if (head == nil) { return nil }; return xaAvlGet(alCat("p:", alCat(tlow, alCat("|", head))), ctx) }()
-	_im := func() any { if (pr == nil) { return func() any { panic(alCat("Type error: type ", alCat(xaTrTyDispOf(dty, ctx), alCat(" does not implement trait ", tdisp)))) }() }; return true }()
+	_im := func() any {
+		if alTruthy(pr) {
+			return true
+		} else if (alTruthy(head) && alTruthy(xaTrxuPimplRefusal(tlow, xaTrZenc(head), ctx))) {
+			return xaTrxuRefused(tdisp, xaTrTyShow(dty), xaTrxuPimplRefusal(tlow, xaTrZenc(head), ctx))
+		} else {
+			panic(alCat("Type error: type ", alCat(xaTrTyDispOf(dty, ctx), alCat(" does not implement trait ", tdisp))))
+		}
+	}()
 	rec := alTail(pr)
 	targs := nth(1, rec)
 	tas := alTail(dty)
@@ -2642,7 +2650,8 @@ func xaTrPassB(forms any, ctx0 any) any {
 // Pass B over `forms` with Wave-T14 templates imported from sibling units (`extra`): their signatures join the
 // table, so calls in `forms` instantiate them, but they are neither rewritten nor given a check copy here (the
 // defining unit checked them), and only the instances reached from this unit's code are emitted.
-func xaTrPassBX(forms any, extra any, ctx0 any) any {
+func xaTrPassBX(forms00 any, extra any, ctx0 any) any {
+	forms := xaTrxuStripTdefs(forms00)
 	ctx := xaTrCollectSigs(
 		func() any { if (extra == nil) { return forms }; return xaAppendFast(forms, extra) }(),
 		xaTrCollectDmetas(forms, ctx0),
@@ -2850,10 +2859,10 @@ func xaExpandMacrosSeededX(forms0 any, ifm any, tgen any, privmap any, planP any
 		pre := xaExpandSeededPreB(forms0, ifm, (!(tgen == nil)))
 		res0 := alHead(pre)
 		pa := alTail(pre)
-		lk := func() any { if (alTruthy(planP) && alTruthy(pa)) { return alTail(xaTgxPlan(res0, privmap)) }; return nil }()
+		lk := func() any { if (alTruthy(planP) && alTruthy(pa)) { return alTail(xaTgxPlan(res0, privmap, alTail(pa))) }; return nil }()
 		imp := func() any { if (pa == nil) { return nil }; return xaTgxInject(res0, ifm, tgen) }()
 		return alCons(xaModEnforcePrivsOpts(
-			func() any { if (pa == nil) { return res0 }; return xaTrPassBX(res0, imp, alTail(pa)) }(),
+			func() any { if (pa == nil) { return res0 }; return xaTrPassBX(res0, imp, xaTrxuSeedB(tgen, alTail(pa))) }(),
 			nil,
 		), lk)
 	}

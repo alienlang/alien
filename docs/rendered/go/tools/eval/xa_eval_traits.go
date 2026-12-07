@@ -781,6 +781,7 @@ func xaeParseTraitHdr(hdr any, smap any) any {
 			return xaeRaise(alCat("Trait error: invalid type parameter ", tplow, " in trait ", low))
 		} else if (alTruthy(xaeSymBangP(alHead(hdr))) ||
 			alTruthy(xaeUserTypeNameClashP(alSym(xaeBaseName(low)))) ||
+			alTruthy(xaeT15KwSymP(xaeBaseName(low))) ||
 			(!alTruthy(xaeQualNameOkP(low)))) {
 			return xaeRaise(alCat("Trait error: invalid trait name ", low))
 		} else if (!(xaeLookupTrait(low, smap) == nil)) {
@@ -1838,9 +1839,11 @@ func xaeTypeUnstructList(xs any, acc any) any {
 }
 
 // Alias-expanded, struct-unwrapped form of one side of an impl signature check, the type the compiler's
-// xa-tr-exp-ty gives it. A malformed annotation comes back unexpanded (the expander leaves it to validation).
-func xaeImplSigType(texpr any, smap any) any {
-	return xaeTypeUnstruct(xaeExpandType(texpr, smap, map[any]any{}, map[any]any{}, map[any]any{}))
+// xa-tr-exp-ty gives it, with record fields in canonical key order (records are field-order insensitive). A
+// malformed annotation comes back unexpanded (the expander leaves it to validation). The variables of `tpset` (a
+// parameterized impl's own) shadow aliases of the same name, as in the compiler.
+func xaeImplSigType(texpr any, smap any, tpset any) any {
+	return xaeT15CanonTy(xaeTypeUnstruct(xaeExpandType(texpr, smap, tpset, map[any]any{}, map[any]any{})))
 }
 
 // Rejects an impl parameter or return type that is not the trait signature type with the type parameter bound
@@ -1851,12 +1854,28 @@ func xaeImplSigType(texpr any, smap any) any {
 // before any later parameter validation. An alias arity error in the annotation is raised by the expansion, as
 // in the compiler. `pre` names the offending position and `verb` carries the compiler's wording for it. Wave-T11
 // makes positively occurring effect arguments covariant: an impl return may narrow the trait's effects and an impl
-// parameter may widen them (xae-ty-flows-p), so only the unsound direction is the mismatch.
-func xaeImplChkType(actual any, expected any, pre string, verb string, tname string, ty string, tp string, tysym any, smap any, isRet bool) any {
-	want := xaeImplSigType(xaeSubstTparam(expected, tp, tysym), smap)
+// parameter may widen them (xae-ty-flows-p), so only the unsound direction is the mismatch. As in the compiler, the
+// trait type is alias-expanded with its own parameter shadowing aliases before the target is substituted, and the
+// impl's variables `btp` shadow aliases on the impl side.
+func xaeImplChkType(actual any, expected any, pre string, verb string, tname string, ty string, tp string, tysym any, smap any, isRet bool, btp any) any {
+	want := xaeImplSigType(
+		xaeSubstTparam(
+			xaeExpandType(
+				xaeT15rStripRefine(expected, smap, alPut(map[any]any{}, tp, true)),
+				smap,
+				alPut(map[any]any{}, tp, true),
+				map[any]any{},
+				map[any]any{},
+			),
+			tp,
+			tysym,
+		),
+		smap,
+		btp,
+	)
 	if (alTruthy(xaeTypeTreeProperP([]any{actual})) &&
 		alTruthy(func() any {
-			got := xaeImplSigType(actual, smap)
+			got := xaeImplSigType(xaeT15rStripRefine(actual, smap, btp), smap, btp)
 			if alTruthy(isRet) {
 				return xaeTyFlowsP(got, want, smap)
 			} else {
@@ -1872,7 +1891,7 @@ func xaeImplChkType(actual any, expected any, pre string, verb string, tname str
 // Checks each parameter type of an impl method against the substituted trait signature in declaration order.
 // A `(name type pred)` entry is an inline parameter refinement (Wave-T11): its type is checked here and the
 // predicate becomes a `requires` of the lowered method, exactly as it does on a plain typed `def`.
-func xaeImplChkParamTypes(ps any, sigs any, mlow string, tname string, ty string, tp string, tysym any, smap any) any {
+func xaeImplChkParamTypes(ps any, sigs any, mlow string, tname string, ty string, tp string, tysym any, smap any, btp any) any {
 	if ((!pairp(ps)) || (!pairp(sigs))) {
 		return true
 	} else if ((!pairp(alHead(ps))) ||
@@ -1895,8 +1914,9 @@ func xaeImplChkParamTypes(ps any, sigs any, mlow string, tname string, ty string
 			tysym,
 			smap,
 			nil,
+			btp,
 		)
-		return xaeImplChkParamTypes(alTail(ps), alTail(sigs), mlow, tname, ty, tp, tysym, smap)
+		return xaeImplChkParamTypes(alTail(ps), alTail(sigs), mlow, tname, ty, tp, tysym, smap, btp)
 	}
 }
 
@@ -2020,7 +2040,7 @@ func xaeImplBuildMethod(dform any, rec any, tname string, ty string, tysym any, 
 			treqs := xaeTraitCtrPreds(tctrs, "requires", binds, nil)
 			tens := xaeTraitCtrPreds(tctrs, "ensures", binds, nil)
 			_ar := xaeImplChkArity(params, rec, mlow, tname, ty)
-			_pt := xaeImplChkParamTypes(params, alAt(rec, 1), mlow, tname, ty, tp, tysym, smap)
+			_pt := xaeImplChkParamTypes(params, alAt(rec, 1), mlow, tname, ty, tp, tysym, smap, btp)
 			_rt := xaeImplChkType(
 				ret,
 				alHead(xaeSplitRetRefinement(alAt(rec, 2), smap, btp)),
@@ -2032,6 +2052,7 @@ func xaeImplBuildMethod(dform any, rec any, tname string, ty string, tysym any, 
 				tysym,
 				smap,
 				true,
+				btp,
 			)
 			_ec := func() any { if alTruthy(xaeEffSameP(xaeDefunCapSpec(alTail(alTail(after))), alAt(rec, 3))) { return true }; return xaeRaise(alCat("Impl error: method ", mlow, " of trait ", tname, " for ", ty, " declares effects that differ from the trait")) }()
 			pinfo := xaeParseParamsWithReqs(params, "impl method", smap, btp, map[any]any{})
@@ -2048,7 +2069,7 @@ func xaeImplBuildMethod(dform any, rec any, tname string, ty string, tysym any, 
 			_dv := xaeValidateExprsTypes(decs, smap, btp, map[any]any{})
 			sh0 := xaeXatShadowParams(params, map[any]any{}, btp, smap)
 			_au := xaeXatAuditDefParts(body, reqs, ens, decs, sh0, xaeXatDeclTyname(ret, btp, smap), smap, nil)
-			return xaeMakeCloTr(
+			return xaeMakeCloTrc(
 				alAt(pinfo, 0),
 				body,
 				func() any { if (alLen(btp) == 0) { return nil }; return []any{alCons(alSym("__xa_tscope"), alCons(btp, map[any]any{}))} }(),
@@ -2060,6 +2081,7 @@ func xaeImplBuildMethod(dform any, rec any, tname string, ty string, tysym any, 
 				xaeOptPts(xaeParamsPtypes(params, btp, smap)),
 				xaeRetMarker(ret, btp, smap),
 				-1,
+				xaeCapsSpecMask(xaeDefunCapSpec(alTail(alTail(after))), map[any]any{}, true),
 			)
 		}
 	}
@@ -2574,9 +2596,15 @@ func xaeImplChkComplete(ms any, tbl any, tname string, ty string) any {
 
 // Evaluates an `(impl (Trait Type) (def m ...) ...)` declaration: validates the target type, rejects duplicate or
 // unknown traits, checks every method against the trait signature, and registers the impl for dispatch. The
-// parameterized `(impl ((a Ord) ...) (Trait (Ctor a ...)) ...)` shape is handled by xae-eval-impl-par.
+// parameterized `(impl ((a Ord) ...) (Trait (Ctor a ...)) ...)` shape is handled by xae-eval-impl-par. A structural
+// record target is rejected first, with the compiler's wording, whichever shape the impl has.
 func xaeEvalImpl(args any, genv any) any {
-	if alTruthy(xaeT15ImplNeedsMpP(args, xaeGenvStructs(genv))) {
+	if alTruthy(func() any {
+		xaeT15rChkRecTargets(args, xaeGenvStructs(genv))
+		return nil
+	}()) {
+		return nil
+	} else if alTruthy(xaeT15ImplNeedsMpP(args, xaeGenvStructs(genv))) {
 		return xaeT15EvalImpl(args, genv)
 	} else if (alTruthy(xaeImplParFormP(args)) &&
 		(!(alTruthy(xaeImplPlainHdrP(alHead(args), xaeGenvStructs(genv)))))) {

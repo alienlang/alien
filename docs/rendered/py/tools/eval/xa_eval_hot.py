@@ -759,7 +759,7 @@ def xae_eval_def_form(args, lenv, genv):
             if ((not al_num_eq(al_len(tpset), 0)) or (not al_num_eq(al_len(effset), 0)))
             else lenv
         )
-        clo = xae_make_clo_tr(
+        clo = xae_make_clo_trc(
             params,
             cbody,
             clenv,
@@ -770,7 +770,14 @@ def xae_eval_def_form(args, lenv, genv):
             decs,
             xae_opt_pts(xae_params_ptypes(head(tail(args)), tpset, smap)),
             (xae_ret_marker(head(rpair), tpset, smap) if al_truthy(has_ret) else None),
-            rest_idx
+            rest_idx,
+            xae_caps_of_def(
+                after1,
+                effset,
+                al_at(hinfo, 3),
+                (has_ret if al_truthy(has_ret) else xae_caps_typed_params_p(head(tail(args)))),
+                head(tail(args))
+            )
         )
         ng0 = xae_env_define_global(fname, clo, genv)
         ng = xae_xat_register_def(fname, cns, head(tail(args)), tpset, has_ret, head(rpair), reqs, ens, decs, body, ng0)
@@ -1056,13 +1063,14 @@ def xae_eval_thread_d(args, lenv, genv, d: int):
         v0, ng1 = xae_eval_nt_d(head(args), lenv, genv, d)
         return xae_eval_thread_steps_d(tail(args), v0, lenv, ng1, d)
 
-# Run the evaluator catch boundary with synchronized depth and restore it on return.
+# Run the evaluator catch boundary with synchronized depth and restore it on return, together with the capability
+# context (a `return-val` may unwind out of a callee that narrowed it).
 # local
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_eval_catch_return_d(args, lenv, genv, d: int):
     g_sync = xae_sync_depth(genv, d)
     v, ng1 = xae_eval_catch(args, lenv, g_sync)
-    return (v, xae_unsync_depth(genv, g_sync, ng1))
+    return (v, xae_genv_with_caps(xae_unsync_depth(genv, g_sync, ng1), xae_genv_caps(genv)))
 
 # Declare an extern-c binding whose body reports unsupported foreign execution.
 # local

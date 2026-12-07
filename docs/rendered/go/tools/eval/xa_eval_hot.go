@@ -1029,7 +1029,7 @@ func xaeEvalDefForm(args any, lenv any, genv any) (any, any) {
 		}()
 		cbody := xaeTconWrapBody(body, xaeTconSpec(cns, alHead(alTail(args)), nil))
 		clenv := func() any { if ((!(alLen(tpset) == 0)) || (!(alLen(effset) == 0))) { return alCons(alCons(alSym("__xa_tscope"), alCons(tpset, effset)), lenv) }; return lenv }()
-		clo := xaeMakeCloTr(
+		clo := xaeMakeCloTrc(
 			params,
 			cbody,
 			clenv,
@@ -1041,6 +1041,13 @@ func xaeEvalDefForm(args any, lenv any, genv any) (any, any) {
 			xaeOptPts(xaeParamsPtypes(alHead(alTail(args)), tpset, smap)),
 			func() any { if alTruthy(hasRet) { return xaeRetMarker(alHead(rpair), tpset, smap) }; return nil }(),
 			restIdx,
+			xaeCapsOfDef(
+				after1,
+				effset,
+				alAt(hinfo, 3),
+				alOr(hasRet, func() any { return xaeCapsTypedParamsP(alHead(alTail(args))) }),
+				alHead(alTail(args)),
+			),
 		)
 		ng0 := xaeEnvDefineGlobal(fname, clo, genv)
 		ng := xaeXatRegisterDef(
@@ -1397,13 +1404,14 @@ func xaeEvalThreadD(args any, lenv any, genv any, d int64) any {
 	}
 }
 
-// Run the evaluator catch boundary with synchronized depth and restore it on return.
+// Run the evaluator catch boundary with synchronized depth and restore it on return, together with the capability
+// context (a `return-val` may unwind out of a callee that narrowed it).
 // local
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeEvalCatchReturnD(args any, lenv any, genv any, d int64) (any, any) {
 	gSync := xaeSyncDepth(genv, d)
 	v, ng1 := xaeEvalCatch(args, lenv, gSync)
-	return v, xaeUnsyncDepth(genv, gSync, ng1)
+	return v, xaeGenvWithCaps(xaeUnsyncDepth(genv, gSync, ng1), xaeGenvCaps(genv))
 }
 
 // Declare an extern-c binding whose body reports unsupported foreign execution.

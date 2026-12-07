@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k
+;; regress: modes=o1,o2,gc64k,eval
 ;; Wave-T15 review: a function type with a concrete effect list binds an associated type.
 (trait (Run a) (:type FnT) (run-it ((x a) (f FnT)) -> i64 (!io !fs)))
 (impl (Run i64)

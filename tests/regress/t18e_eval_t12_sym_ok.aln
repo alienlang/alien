@@ -1,0 +1,20 @@
+;; regress: modes=eval,o1,o2,gc64k
+;; Wave-T18E: accepted neighbours of the static singleton-symbol rejections. `(eq x 's)` / `(equal x 's)`
+;; narrowing (true and false branches, under `not`, `and` and earlier `cond` tests), a plain `sym` narrowed by
+;; equality, joins of one singleton, literal singletons through `let`, and singleton returns all run.
+(def only-get ((m 'get)) -> i64 1)
+(def only-post ((m 'post)) -> i64 2)
+(def pick ((m (or 'get 'post))) -> i64 (if (eq m 'get) (only-get m) (only-post m)))
+(def via-not ((m (or 'get 'post))) -> i64 (if (not (eq m 'post)) (only-get m) (only-post m)))
+(def via-cond ((m (or 'get 'post 'put))) -> i64
+  (cond ((equal m 'put) 30) ((eq m 'get) (only-get m)) (t (only-post m))))
+(def via-and ((m (or 'get 'post))) -> bool (and (eq m 'get) (> (only-get m) 0)))
+(def from-sym ((s sym)) -> i64 (if (eq s 'get) (only-get s) 0))
+(def join-one ((c i64)) -> i64 (only-get (if (> c 0) 'get 'get)))
+(def let-lit () -> i64 (let ((x 'post)) (only-post x)))
+(def ret-get ((s sym)) -> 'get (if (eq s 'get) s 'get))
+(def ret-union ((s sym)) -> (or 'get 'post) (if (eq s 'get) s 'post))
+(def main () -> i64
+  (+ (pick 'get) (* 10 (pick 'post)) (* 100 (via-not 'post)) (* 1000 (via-cond 'put))
+     (if (via-and 'get) 100000 0) (from-sym 'get) (join-one 3) (let-lit)
+     (if (and (eq (ret-get 'x) 'get) (eq (ret-union 'y) 'post)) 1000000 0)))

@@ -982,7 +982,7 @@ export function xaTrmpLowerImpl(f: unknown, ctx: unknown): unknown {
     null,
     ctx
   );
-  const _sdf = xaTrmpChkSeededDefaults(xaNthSafe(7n, trec), tail(lr), tdisp);
+  const _sdf = xaTrmpChkSeededDefaults(xaNthSafe(7n, trec), tail(lr), tdisp, tlow, ctx);
   const inh = xaTrInheritMethods(nth(2n, trec), tail(lr), tlow, null, tdisp, tycomp, tydisp, env, hps, ctx, null);
   const info = [tlow, tdisp, pats, targets, tydisp, ivars, binds, tycomp];
   return cons(
@@ -2230,7 +2230,7 @@ export function xaTrmpRwConc(hn: unknown, args: unknown, tlow: unknown, tdisp: u
     return xaTrmpNoImpl(tdisp, tuple_2, ctx);
   } else {
     const rec = head(pm);
-    const _sd = xaTrmpChkNotSeeded(rec, tdisp);
+    const _sd = xaTrmpChkNotSeeded(rec, tdisp, tlow, ctx);
     const ivars = nth(1n, rec);
     const itys = xaTrEnvTys(ivars, tail(pm), null);
     const _el = xaTrChkImpls(ivars, itys, ctx);
@@ -2681,7 +2681,7 @@ export function xaTrmpRwGeneric(hn: unknown, args: unknown, tys: unknown, tps: u
     const _im = xaTrChkImpls(cps, tyargs, ctx);
     const _mu = xaTrmpChkGcons(mu, eqs, benv, tps, ctx, hn);
     const spec = xaTrSpecName(hn, xaTrCpComps(tyargs, cps, hn, null));
-    const st1 = xaTrEnqueue(hn, spec, idents, tyargs, null, null, st);
+    const st1 = xaTrEnqueue(hn, spec, idents, tyargs, null, xaTrxuGenOwner(hn, ctx), st);
     return [cons(stringToSymbol(spec), args), rty, st1];
   }
 }
@@ -3473,21 +3473,34 @@ export function xaTrmpSeedBinds(es: unknown, acc: unknown): unknown {
   }
 }
 
-/** Fails when a call would instantiate a parameterized impl seeded from a sibling unit (no template body here). */
-export function xaTrmpChkNotSeeded(rec: unknown, tdisp: unknown): unknown {
+/**
+ * Fails when a call would instantiate a parameterized impl seeded from a sibling unit that published no template
+ * (`__xa_pimpl_meta`) for it, with the sibling's refusal reason when it recorded one.
+ */
+export function xaTrmpChkNotSeeded(rec: unknown, tdisp: unknown, tlow: unknown, ctx: unknown): unknown {
   if ((nth(4n, rec) === null)) {
-    throw new Error(("Type error: " + (tdisp + (" " + (nth(2n, rec) + " from a sibling unit is a template; instantiating it here needs template transport")))));
+    const why = xaTrxuPimplRefusal(tlow, xaTrmpPatternsComp(nth(0n, rec), null), ctx);
+    if (al_truthy(why)) {
+      return xaTrxuRefused(tdisp, nth(2n, rec), why);
+    } else {
+      throw new Error(("Type error: " + (tdisp + (" " + (nth(2n, rec) + " from a sibling unit is a template; instantiating it here needs template transport")))));
+    }
   } else {
     return true;
   }
 }
 
-/** Cross-unit default rule: an impl of a seeded trait must define every defaulted method itself. */
-export function xaTrmpChkSeededDefaults(dl: unknown, seen: unknown, tdisp: unknown): unknown {
+/**
+ * Cross-unit default rule: an impl of a seeded trait defines every defaulted method itself unless the trait's unit
+ * published the default (`__xa_tdef_meta`, inherited through `xa-trxu-inherit-x`).
+ */
+export function xaTrmpChkSeededDefaults(dl: unknown, seen: unknown, tdisp: unknown, tlow: unknown, ctx: unknown): unknown {
   if ((pairp(dl) === null)) {
     return true;
-  } else if (al_truthy(xaSbHasP(head(dl), seen))) {
-    return xaTrmpChkSeededDefaults(tail(dl), seen, tdisp);
+  } else if ((al_truthy(xaSbHasP(head(dl), seen)) ||
+    al_truthy(xaTrxuTdefKnownP(tlow, head(dl), ctx)) ||
+    al_truthy(xaSbHasP(("tdn:" + (tlow + ("|" + xaTrBaseName(head(dl))))), ctx)))) {
+    return xaTrmpChkSeededDefaults(tail(dl), seen, tdisp, tlow, ctx);
   } else {
     throw new Error(("Impl error: default method " + (head(dl) + (" of trait " + (tdisp + " is defined in another unit; define it in this impl")))));
   }

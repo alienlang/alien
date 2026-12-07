@@ -1007,18 +1007,20 @@
          ;; `__xat_impl_<trait>_<type>_<method>` names, so a sibling unit links and typechecks a trait call
          ;; through the same `S` stubs it gets for any other definition. A `def-` method stays private, exactly
          ;; as a module-private top-level definition does.
-         (impl-defs0 (xa-xif-pick (xa-trmp-iface-add-inherited mforms (xa-trm-lower-impls mforms nil)) (list "def" "defun") nil))
+         (impl-defs0 (xa-xif-pick (xa-trxu-iface-inh mforms ifm (xa-trmp-iface-add-inherited mforms (xa-trm-lower-impls mforms nil)))
+                       (list "def" "defun") nil))
          (impl-defs (if (null privmap) impl-defs0 (car (xa-mod-filter-pub-defs impl-defs0 privmap nil nil))))
          (udefs (if (null impl-defs) udefs0 (xa-append-fast udefs0 impl-defs)))
          ;; Wave-T14: the templates its public constrained generics reach, for callers in sibling units.
-         (tgen (xa-tgx-iface-records forms0b ifm pins privmap partial))
+         (tgen0 (xa-tgx-iface-records forms0b ifm pins privmap partial))
+         (tgen (xa-trxu-pub-recs tgen0 privmap (xa-xif-udefs-sig-types udefs nil) nil))
          (sig-types (if (null privmap) nil (xa-xif-collect-type-syms (list tgen) (xa-xif-udefs-sig-types udefs nil))))
          (pub-metas (xa-mod-filter-pub-metas (xa-append-fast tmetas sdmetas) privmap gpub-set gpub-keys sig-types nil))
          ;; Wave-T9C: a unit that declares a `trait` or provides an `impl` publishes one metadata record for
          ;; each, so a sibling unit's compile seeds its trait table (`xa-tr-seed-ctx`) and resolves trait-method
          ;; calls and constrained generics exactly as a whole-program build does, and so the linker sees one
          ;; owner per trait and per `(trait, type)` impl.
-         (trmetas (xa-xif-pub-trait-metas (xa-tr-metas mforms) privmap sig-types nil))
+         (trmetas (xa-xif-pub-trait-metas (xa-trxu-metas-inh (xa-tr-metas mforms) mforms ifm nil) privmap sig-types nil))
          (metas0 (xa-append-fast mod-metas (xa-append-fast pub-metas (xa-append-fast trmetas tgen))))
          ;; Wave-T15: an interface with meta2 trait records or record-typed signatures carries ONE
          ;; `(__xa_xif_feat "t15")` marker (Feature A and Feature B share it), placed before the trait records,

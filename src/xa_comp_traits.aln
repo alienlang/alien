@@ -910,9 +910,17 @@
     ((equal (xa-tr-base-name (nth 0 (car recs))) (xa-tr-base-name mlow)) (car recs))
     (t (xa-tr-find-method (cdr recs) mlow))))
 
+;; Lowercase names of a parameterized impl's type parameters, read from its lowered header parameters `hps` (`a` or
+;; `(a Trait ...)`), so the impl's method signatures expand aliases with those variables shadowing same-named aliases.
+(def xa-tr-hps-names (hps acc)
+  (cond
+    ((null (pairp hps)) (reverse acc))
+    ((pairp (car hps)) (xa-tr-hps-names (cdr hps) (cons (string-downcase (str (car (car hps)))) acc)))
+    (t (xa-tr-hps-names (cdr hps) (cons (string-downcase (str (car hps))) acc)))))
+
 ;; Validates that an impl method's declared parameters match the trait signature at the target type, both sides
-;; compared after type alias expansion.
-(def xa-tr-chk-params (ips tps tp tysym mdisp tdisp tydisp i ctx)
+;; compared after type alias expansion (the impl's type variables `tvs` shadowing aliases of the same name).
+(def xa-tr-chk-params (ips tps tp tysym mdisp tdisp tydisp i ctx tvs)
   (cond
     ((and (null ips) (null tps)) t)
     ((or (null ips) (null tps))
@@ -925,12 +933,12 @@
                    t
                    (error (cat "Impl error: method " (cat mdisp
                      (cat " of trait " (cat tdisp (cat " for " (cat tydisp " requires typed parameters")))))))))
-            (_ty (if (equal (xa-tr-ty-key (xa-tr-exp-ty (nth 1 ip) nil ctx)) (xa-tr-ty-key want))
+            (_ty (if (equal (xa-tr-ty-key (xa-tr-exp-ty (nth 1 ip) tvs ctx)) (xa-tr-ty-key want))
                    t
                    (error (cat "Impl error: parameter " (cat (str (car ip))
                      (cat " of method " (cat mdisp (cat " of trait " (cat tdisp
                        (cat " for " (cat tydisp (cat " must have type " (xa-tr-ty-show want))))))))))))))
-       (xa-tr-chk-params (cdr ips) (cdr tps) tp tysym mdisp tdisp tydisp (+ i 1) ctx)))))
+       (xa-tr-chk-params (cdr ips) (cdr tps) tp tysym mdisp tdisp tydisp (+ i 1) ctx tvs)))))
 
 ;; Generated name of one lowered impl method: the shared `__xat_impl_` contract for a concrete target, or the
 ;; `__xat_bimpl_` template name when `hps` names the type parameters of a parameterized impl.
@@ -981,9 +989,10 @@
                  (error (cat "Impl error: method " (cat mdisp (cat " of trait " (cat tdisp (cat " for " (cat tydisp
                    " may not name a parameter result (result names the return value in contracts)")))))))
                  t))
-         (_p (xa-tr-chk-params ips (nth 2 mrec) tp tysym mdisp tdisp tydisp 0 ctx))
+         (tvs (xa-tr-hps-names hps nil))
+         (_p (xa-tr-chk-params ips (nth 2 mrec) tp tysym mdisp tdisp tydisp 0 ctx tvs))
          (want (xa-tr-subst-tp (nth 3 mrec) tp tysym))
-         (_rt (if (equal (xa-tr-ty-key (xa-tr-exp-ty rawret nil ctx)) (xa-tr-ty-key want))
+         (_rt (if (equal (xa-tr-ty-key (xa-tr-exp-ty rawret tvs ctx)) (xa-tr-ty-key want))
                 t
                 (error (cat "Impl error: method " (cat mdisp
                   (cat " of trait " (cat tdisp (cat " for " (cat tydisp
@@ -1159,8 +1168,8 @@
     ((xa-sb-has-p (nth 0 (car recs)) seen)
      (xa-tr-inherit-methods (cdr recs) seen tlow tp tdisp tycomp tydisp tysym hps ctx acc))
     ((null (xa-nth-safe 7 (car recs)))
-     (error (cat "Impl error: impl of trait " (cat tdisp
-       (cat " for " (cat tydisp (cat " is missing method " (nth 1 (car recs)))))))))
+     (xa-tr-inherit-methods (cdr recs) seen tlow tp tdisp tycomp tydisp tysym hps ctx
+       (cons (xa-trxu-inherit-x (car recs) tlow tp tdisp tycomp tydisp tysym hps ctx) acc)))
     (t
      (xa-tr-inherit-methods (cdr recs) seen tlow tp tdisp tycomp tydisp tysym hps ctx
        (cons (xa-tr-default-def (car recs) tlow tp tycomp tysym hps ctx) acc)))))
@@ -1640,7 +1649,7 @@
          (r (xa-tr-lower-loop forms (xa-tr-collect-traits forms (xa-tr-collect-types forms ctx0)) nil))
          (_sup (xa-tr-chk-supers (xa-tr-impl-notes (cdr r)) (cdr r)))
          (_msup (xa-trmp-chk-supers (xa-trmp-notes (cdr r)) (cdr r))))
-    r))
+    (xa-trxu-pass-a-post forms r)))
 
 ;;; ---- separate-compilation metadata ----------------------------------------
 
@@ -1896,6 +1905,7 @@
             ((equal hn "__xa_impl_meta") (xa-tr-seed-loop (cdr forms) (xa-tr-seed-impl f ctx)))
             ((equal hn "__xa_trait_meta2") (xa-tr-seed-loop (cdr forms) (xa-trmp-seed-trait2 f ctx)))
             ((equal hn "__xa_impl_meta2") (xa-tr-seed-loop (cdr forms) (xa-trmp-seed-impl2 f ctx)))
+            ((xa-trxu-tdef-head-p hn) (xa-tr-seed-loop (cdr forms) (xa-trxu-seed-tdef f ctx)))
             ((and (equal hn "__xa_struct_meta") (stringp (nth 1 f)))
              (let ((low (string-downcase (nth 1 f))))
                (xa-tr-seed-loop (cdr forms)
@@ -2134,15 +2144,18 @@
 ;; Plans a unit's cross-unit templates from its forms before Pass B: `(records linked private)`, the published
 ;; records, every unit function they call and the private ones among those. Interface derivation and the unit's
 ;; own compile both call it on the same expansion, so the interface promises exactly the symbols the object defines.
-(def xa-tgx-plan (forms privmap)
+;; `ctx` is the unit's Pass A trait table, from which the Wave-T18E parameterized impls and default methods are
+;; planned too (`xa-trxu-plan-xu`).
+(def xa-tgx-plan (forms privmap ctx)
   (let* ((dtab (xa-tgx-def-table forms nil))
-         (roots (xa-tgx-pub-roots (xa-avl-keys-stk (list dtab) nil) dtab privmap nil)))
-    (if (null roots)
+         (roots (xa-tgx-pub-roots (xa-avl-keys-stk (list dtab) nil) dtab privmap nil))
+         (pr (xa-tgx-plan-roots roots dtab privmap nil nil nil))
+         (xu (xa-trxu-plan-xu forms dtab privmap ctx (nth 0 pr) (nth 1 pr))))
+    (if (and (null roots) (null (nth 0 xu)))
       (list nil nil nil)
-      (let* ((pr (xa-tgx-plan-roots roots dtab privmap nil nil nil))
-             (fks (xa-avl-keys-stk (list (nth 1 pr)) nil)))
-        (list (xa-append-fast (xa-tgx-records (xa-avl-keys-stk (list (nth 0 pr)) nil) dtab privmap nil)
-                (xa-tgx-none-records (nth 2 pr) nil))
+      (let ((fks (xa-avl-keys-stk (list (nth 2 xu)) nil)))
+        (list (xa-append-fast (xa-tgx-records (xa-avl-keys-stk (list (nth 1 xu)) nil) dtab privmap nil)
+                (xa-append-fast (xa-tgx-none-records (nth 2 pr) nil) (nth 0 xu)))
           fks (xa-tgx-private-fns fks dtab privmap nil))))))
 
 ;; Cheap gate: does a unit's source (a `module` body included) define any public constrained generic?
@@ -2153,6 +2166,7 @@
      (let ((hn (string-downcase (str (car (car forms))))))
        (cond
          ((and (xa-str-in hn "def" "defun") (xa-tr-cparam-hdr-p (nth 1 (car forms)))) t)
+         ((xa-trxu-maybe-form-p hn (car forms)) t)
          ((and (equal hn "module") (xa-proper-list-p (car forms)))
           (xa-tgx-maybe-p (xa-append-fast (cdr (cdr (car forms))) (cdr forms))))
          (t (xa-tgx-maybe-p (cdr forms))))))
@@ -2166,18 +2180,20 @@
     ((or (null plan-p) (null (xa-tgx-maybe-p forms))) (cons (xa-expand-macros-body forms 0) nil))
     (t
      (let ((pre (xa-expand-macros-pre-b forms 0)))
-       (cons (xa-expand-macros-post-b pre 0) (if (null (nth 1 pre)) nil (cdr (xa-tgx-plan (nth 0 pre) privmap))))))))
+       (cons (xa-expand-macros-post-b pre 0)
+         (if (null (nth 1 pre)) nil (cdr (xa-tgx-plan (nth 0 pre) privmap (cdr (nth 1 pre))))))))))
 
 ;; Expanded forms of a unit before Pass B for interface derivation, through the same front end its compile runs
-;; (`xa-expand-program-if`, module flattening, seeded or whole-program expansion), or nil when it uses no traits.
+;; (`xa-expand-program-if`, module flattening, seeded or whole-program expansion), paired with its Pass A trait
+;; table as `(forms . ctx)`, or nil when it uses no traits.
 (def xa-tgx-iface-pre-b (forms0 ifm pins) !jit
   (let* ((mf0 (xa-expand-program-if forms0 ifm))
          (mf (if (xa-mod-has-forms-p mf0) (xa-expand-modules-if mf0 ifm) mf0))
          (ifa (xa-append-fast ifm pins)))
     (cond
       ((and (null (xa-mac-top-needs-p mf)) (null (xa-tr-needs-p mf))) nil)
-      ((null ifa) (let ((pre (xa-expand-macros-pre-b mf 0))) (if (null (nth 1 pre)) nil (nth 0 pre))))
-      (t (let ((pre (xa-expand-seeded-pre-b mf ifa nil))) (if (null (cdr pre)) nil (car pre)))))))
+      ((null ifa) (let ((pre (xa-expand-macros-pre-b mf 0))) (if (null (nth 1 pre)) nil (cons (nth 0 pre) (cdr (nth 1 pre))))))
+      (t (let ((pre (xa-expand-seeded-pre-b mf ifa nil))) (if (null (cdr pre)) nil (cons (car pre) (cdr (cdr pre)))))))))
 
 ;; The `__xa_tgen_meta` records a unit publishes. Without sibling metas (interface phase 1, `partial`) a unit whose
 ;; templates need sibling declarations cannot expand yet: the attempt is trapped, and the unit publishes the
@@ -2194,7 +2210,7 @@
 ;; Untrapped body of `xa-tgx-iface-records`.
 (def xa-tgx-iface-records-core (forms0 ifm pins privmap) !jit
   (let ((pre (xa-tgx-iface-pre-b forms0 ifm pins)))
-    (if (null pre) nil (car (xa-tgx-plan pre privmap)))))
+    (if (null pre) nil (car (xa-tgx-plan (car pre) privmap (cdr pre))))))
 
 ;; Lowercase names of the published templates of a record list, the extra `T` triggers of their unit.
 (def xa-tgx-trigger-names (recs acc)
@@ -2210,13 +2226,15 @@
     (reverse acc)
     (let* ((it (car items))
            (m (if (and (xa-xif-item-kind-p it "xif-meta") (pairp (cdr it))) (nth 1 it) nil)))
-      (xa-tgx-pick-items (cdr items) (if (xa-tgx-meta-p m) (cons m acc) acc)))))
+      (xa-tgx-pick-items (cdr items) (if (or (xa-tgx-meta-p m) (xa-trxu-tdef-head-p (xa-trxu-head m))) (cons m acc) acc)))))
 
 ;; Tests whether a metadata form is a Wave-T14 record (`__xa_tgen_meta`, `__xa_tgen_none` or the
-;; `__xa_tgen_retry` marker), case-insensitively.
+;; `__xa_tgen_retry` marker) or a Wave-T18E parameterized-impl record, case-insensitively: the records that reach
+;; Pass B only, never the trait table seeding (`xa-xif-pick-item-metas`).
 (def xa-tgx-meta-p (m)
   (and (pairp m) (symbolp (car m)) (not (null (car m)))
-       (xa-str-in (string-downcase (str (car m))) "__xa_tgen_meta" "__xa_tgen_none" "__xa_tgen_retry")))
+       (or (xa-str-in (string-downcase (str (car m))) "__xa_tgen_meta" "__xa_tgen_none" "__xa_tgen_retry")
+           (xa-trxu-pimpl-head-p (string-downcase (str (car m)))))))
 
 ;; Tests whether a Wave-T14 record is a refusal (`__xa_tgen_none`).
 (def xa-tgx-none-p (m)
@@ -2273,12 +2291,14 @@
            (_c (if (and hit (null (xa-tgx-pub-p (cdr hit) (car names) nil))) (xa-tgx-chk-capture (car names) own) t)))
       (xa-tgx-chk-capture-all (cdr names) own))))
 
-;; Folds one template's link list into the private-name set, rejecting any linked name this unit redefines.
+;; Folds one template's link list into the private-name set, rejecting any linked name this unit redefines and any
+;; entry that claims a module function public which its module does not export (`xa-trxu-chk-pub-link`).
 (def xa-tgx-link-privs (ls own mods priv)
   (if (null (pairp ls))
     priv
     (let* ((e (car ls))
-           (_cap (xa-tgx-chk-capture (nth 0 e) own)))
+           (_cap (xa-tgx-chk-capture (nth 0 e) own))
+           (_pub (xa-trxu-chk-pub-link (nth 0 e) (nth 4 e) mods)))
       (xa-tgx-link-privs (cdr ls) own mods (if (xa-tgx-priv-p (nth 0 e) (nth 4 e) mods) (xa-avl-put (nth 0 e) t priv) priv)))))
 
 ;; Prepends the signature stubs of one template's link list onto `acc`.
@@ -2313,7 +2333,7 @@
   (if (null tgen)
     nil
     (let* ((own (xa-tgx-def-table forms nil))
-           (sp (xa-tgx-split-none tgen nil nil))
+           (sp (xa-tgx-split-none (xa-trxu-norm-recs tgen nil) nil nil))
            (used (xa-tgx-syms (list forms) nil))
            (_none (xa-tgx-chk-none (cdr sp) used))
            (r (xa-tgx-imports (car sp) own (xa-mod-ifm-mods ifm nil) nil nil))
@@ -2510,7 +2530,7 @@
 ;; lists of its imported templates name that no sibling `S` line already covers, so a linked private helper's unique
 ;; return, typed parameters and capability spec reach the unit's signature tables like any sibling function's.
 (def xa-tgx-ext-items (items)
-  (let ((recs (xa-tgx-pick-items items nil)))
+  (let ((recs (xa-trxu-norm-recs (xa-tgx-pick-items items nil) nil)))
     (if (null recs) items (xa-append-fast items (xa-tgx-link-sig-items recs (xa-tgx-sig-names items nil) nil)))))
 
 ;; Names the `xif-sig` items of an item list declare, as an AVL set.

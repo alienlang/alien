@@ -240,7 +240,7 @@ export function xaeTestT15Assoc(): unknown {
                     al_truthy(xaeAssertErrMsg(
                       "t15-assoc-namespace-collide",
                       "(struct Elem (v i64))\n       (trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64))",
-                      "collides with an existing name",
+                      "collides with type elem",
                       xaeMakeEnv()
                     ))
                       ? xaeAssertErrMsg(

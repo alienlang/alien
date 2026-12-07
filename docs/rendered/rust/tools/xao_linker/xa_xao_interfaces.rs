@@ -2071,6 +2071,8 @@ pub fn xal_xif_valid_meta_p(m: String) -> bool {
                                         }
                                     } else if al_truthy(&(xal_t15_member_p(h, vec!["__xa_trait_meta2", "__xa_impl_meta2", "__xa_xif_feat"]))) {
                                         xal_xif_valid_meta2_p(h, m, f)
+                                    } else if al_truthy(&(xal_xu_head_p(h))) {
+                                        xal_xu_valid_p(h, m, f)
                                     } else {
                                         None
                                     }
@@ -3712,6 +3714,8 @@ pub fn xal_xif_meta_name(m: String) -> Val {
 pub fn xal_xif_meta_dup_key(m: String) -> Val {
     if al_truthy(&(xal_t15_member_p(xal_t15_meta_head(m), vec!["__xa_impl_meta2", "__xa_xif_feat"]))) {
         None
+    } else if al_truthy(&(xal_xu_head_p(xal_t15_meta_head(m)))) {
+        xal_xu_dup_key(m)
     } else {
         xal_xif_meta_dup_key_1(m)
     }
@@ -3757,6 +3761,10 @@ pub fn xal_xif_dup_kind_msg(kind: String) -> String {
         "Link error: duplicate impl of trait "
     } else if (kind == "tgen") {
         "Link error: duplicate constrained generic template "
+    } else if (kind == "pimpl") {
+        "Link error: duplicate parameterized impl template transport of trait "
+    } else if (kind == "tdef") {
+        "Link error: duplicate default method template of trait "
     } else {
         "Link error: duplicate struct/data type "
     }
@@ -4232,7 +4240,7 @@ pub fn xal_imported_descs(names: XalStrlist, tname: String, acc: Vec<Val>) -> Ve
 /// Enforce that every module and struct/data/type name across the manifest is defined by at most one unit.
 pub fn xal_xif_dup_check(i: i64, n: i64, imap: XalIdxvecmap, paths: XalStrlist, seen: XalIntmap) -> Val {
     if (i >= n) {
-        xal_t15_overlap_check(0, n, imap, paths, None)
+        xal_xu_coherence(n, imap, paths)
     } else {
         let r = xal_xif_dup_metas(al_at(imap.get(i), 1), i, paths, seen);
         if al_truthy(&(head(r))) {

@@ -1205,17 +1205,10 @@ function xaeT15ParseAssocs(aes: unknown, tname: string, tps: unknown, tpset: unk
       const bnds = xaeT15ParseAssocBounds(tail(tail(a)), anm, tname, smap, null);
       if ((al_truthy(xaeSymBangP(head(tail(a)))) ||
         al_truthy(xaeT15KwSymP(base)) ||
-        (!al_truthy(xaeQualNameOkP(anm))) ||
-        al_truthy(xaeUserTypeNameClashP(stringToSymbol(base))) ||
-        tpset.has(anm))) {
+        (!al_truthy(xaeQualNameOkP(anm))))) {
         return xaeRaise(("Trait error: invalid associated type name " + anm + " in trait " + tname));
-      } else if ((seen.has(anm) ||
-        (!(xaeTraitOfMethod(anm, smap) === null)) ||
-        (!((smap.get(stringToSymbol(("__trait_at:" + anm))) ?? null) === null)) ||
-        (!((smap.get(stringToSymbol(("__stype:" + anm))) ?? null) === null)) ||
-        (!((smap.get(stringToSymbol(("__dtype:" + anm))) ?? null) === null)) ||
-        (!(xaeLookupAlias(anm, smap) === null)))) {
-        return xaeRaise(("Trait error: associated type " + anm + " of trait " + tname + " collides with an existing name"));
+      } else if ((!(al_truthy(xaeT15rAssocClash(anm, tname, tpset, smap, seen))))) {
+        return null;
       } else {
         return xaeT15ParseAssocs(tail(aes), tname, tps, tpset, smap, mapPut(seen, anm, true), cons([anm, bnds], acc));
       }
@@ -1631,7 +1624,7 @@ function xaeT15ParseImplAssocs(bs: unknown, trec: unknown, tname: string, key: s
         return xaeRaise(("Impl error: trait " + tname + " has no associated type " + anm));
       } else if (acc.has(anm)) {
         return xaeRaise(("Impl error: duplicate binding for associated type " + anm + " in impl " + tname));
-      } else if (al_truthy(xaeT15HasUniqBangP(ty))) {
+      } else if ((al_truthy(xaeT15rChkBinding(ty, ty, smap)) && al_truthy(xaeT15HasUniqBangP(ty)))) {
         return xaeRaise(("Type error: associated type " + anm + " cannot be bound to a unique type"));
       } else {
         xaeValidateTypeExpr(ty, smap, tpset, new Map(), null, null);
@@ -1808,7 +1801,10 @@ function xaeT15PatTupleOverlapP(ts1: unknown, ts2: unknown): boolean {
   }
 }
 
-/** Checks that a new impl's pattern tuple does not overlap any previously registered impl of `tname`. */
+/**
+ * Checks that a new impl's pattern tuple does not overlap any previously registered impl of `tname` (`key` is the
+ * new impl's target display, used only in the diagnostic).
+ */
 // local
 function xaeT15ChkOverlap(pats: unknown, key: string, tname: string, smap: unknown): boolean {
   return xaeT15ChkOverlapLoop(al_map_get_or(smap, stringToSymbol(("__impl_pats:" + tname)), null), pats, key, tname);
@@ -1822,7 +1818,7 @@ function xaeT15ChkOverlapLoop(entries: unknown, pats: unknown, key: string, tnam
   } else {
     const e = head(entries);
     if (al_truthy(xaeT15PatTupleOverlapP(pats, al_at(e, 1n)))) {
-      return xaeRaise(("Impl error: overlapping impls of trait " + tname + " for " + al_at(e, 0n) + " and " + key));
+      return xaeRaise(("Impl error: overlapping impls of trait " + tname + " for " + xaeT15rTgtDisp(al_at(e, 4n)) + " and " + key));
     } else {
       return xaeT15ChkOverlapLoop(tail(entries), pats, key, tname);
     }
@@ -1938,7 +1934,7 @@ function xaeT15InstallImplDefs(dfs: unknown, trec: unknown, tname: string, key: 
         const pinfo = xaeParseParamsWithReqs(paramsRaw, "impl", smap, btp, new Map());
         const params = al_at(pinfo, 0n);
         const preqs = append(al_at(pinfo, 1n), al_at(cinfo, 0n));
-        const clo = xaeMakeCloTr(
+        const clo = xaeMakeCloTrc(
           params,
           body,
           null,
@@ -1949,7 +1945,14 @@ function xaeT15InstallImplDefs(dfs: unknown, trec: unknown, tname: string, key: 
           al_at(cinfo, 2n),
           xaeOptPts(xaeParamsPtypes(paramsRaw, btp, smap)),
           (al_truthy(hasRet) ? xaeRetMarker(rawret, btp, smap) : null),
-          al_at(pinfo, 2n)
+          al_at(pinfo, 2n),
+          xaeCapsOfDef(
+            after1,
+            new Map(),
+            null,
+            (al_truthy(hasRet) ? hasRet : xaeCapsTypedParamsP(paramsRaw)),
+            paramsRaw
+          )
         );
         const ng = xaeEnvDefineGlobal(xaeImplFnSym(tname, key, mnm), clo, genv);
         return xaeT15InstallImplDefs(tail(dfs), trec, tname, key, btp, abinds, ng, mapPut(tbl, stringToSymbol(mnm), true));
@@ -1976,7 +1979,7 @@ function xaeT15FillDefaults(ms: unknown, tname: string, key: string, submap: unk
       const retRaw = xaeT15SubstMany(al_at(rec, 2n), submap);
       const smap = xaeGenvStructs(genv);
       const pinfo = xaeParseParamsWithReqs(paramsRaw, "impl", smap, btp, new Map());
-      const clo = xaeMakeCloTr(
+      const clo = xaeMakeCloTrc(
         al_at(pinfo, 0n),
         al_at(dvec, 1n),
         null,
@@ -1987,7 +1990,8 @@ function xaeT15FillDefaults(ms: unknown, tname: string, key: string, submap: unk
         null,
         xaeOptPts(xaeParamsPtypes(paramsRaw, btp, smap)),
         xaeRetMarker(retRaw, btp, smap),
-        al_at(pinfo, 2n)
+        al_at(pinfo, 2n),
+        xaeCapsSpecMask((pairp(al_at(dvec, 0n)) ? head(al_at(dvec, 0n)) : null), new Map(), true)
       );
       const ng = xaeEnvDefineGlobal(xaeImplFnSym(tname, key, mnm), clo, genv);
       return xaeT15FillDefaults(tail(ms), tname, key, submap, btp, ng, mapPut(tbl, stringToSymbol(mnm), true));
@@ -2033,10 +2037,11 @@ function xaeT15EvalImplConc(targets: unknown, items: unknown, trec: unknown, tna
   const tys = xaeT15ChkConcTargets(targets, tname, smap, null);
   const key = xaeT15TupleKey(tys);
   const pats = xaeT15ConcPats(tys, null);
-  const _ov = xaeT15ChkOverlap(pats, key, tname, smap);
+  const _ov = xaeT15ChkOverlap(pats, xaeT15rTgtDisp(targets), tname, smap);
   const [abs_2, dfs] = xaeT15SplitImplItems(items, null, null);
   const abinds = xaeT15ParseImplAssocs(abs_2, trec, tname, key, new Map(), smap, new Map());
   const submap = xaeT15BuildSubmap(xaeT15TrecTps(trec), targets, abinds, new Map());
+  const _sg = xaeT15rChkMpSigs(dfs, trec, tname, xaeT15rTgtDisp(targets), submap, new Map(), smap);
   const [tbl1, g1] = xaeT15InstallImplDefs(dfs, trec, tname, key, new Map(), abinds, genv, new Map());
   const [tbl2, g2] = xaeT15FillDefaults(al_at(trec, 2n), tname, key, submap, new Map(), g1, tbl1);
   const _cm = xaeImplChkComplete(al_at(trec, 2n), tbl2, tname, key);
@@ -2070,11 +2075,12 @@ function xaeT15EvalImplPar(tpdecls: unknown, targets: unknown, items: unknown, t
     const tpset = xaeTparamSet(tps, new Map());
     const [pats, _seen] = xaeT15ParsePatTuple(targets, tpset, tname, smap, new Map(), null, null);
     const key = xaeT15PatKey(pats, null);
-    const _ov = xaeT15ChkOverlap(pats, key, tname, smap);
+    const _ov = xaeT15ChkOverlap(pats, xaeT15rTgtDisp(targets), tname, smap);
     const _cv = xaeImplParChkCons(cns, tname, key, smap);
     const [abs_2, dfs] = xaeT15SplitImplItems(items, null, null);
-    const abinds = xaeT15ParseImplAssocs(abs_2, trec, tname, key, tpset, smap, new Map());
+    const abinds = xaeT15ParseImplAssocs(abs_2, trec, tname, xaeT15rTgtDisp(targets), tpset, smap, new Map());
     const submap = xaeT15BuildSubmap(xaeT15TrecTps(trec), targets, abinds, new Map());
+    const _sg = xaeT15rChkMpSigs(dfs, trec, tname, xaeT15rTgtDisp(targets), submap, tpset, smap);
     const [tbl1, g1] = xaeT15InstallImplDefs(dfs, trec, tname, key, tpset, abinds, genv, new Map());
     const [tbl2, g2] = xaeT15FillDefaults(al_at(trec, 2n), tname, key, submap, tpset, g1, tbl1);
     const _cm = xaeImplChkComplete(al_at(trec, 2n), tbl2, tname, key);
@@ -2362,7 +2368,7 @@ function xaeT15CollectLoop(forms: unknown, smap: unknown, traits: unknown, impls
       const mm2 = xaeT15RegMethodSigs(ms, tnm, methods);
       return xaeT15CollectLoop(tail(forms), smap, mapPut(traits, tnm, [tnm, tps, ms, supEs, dflts]), impls, mm2, fsigs);
     } else if ((al_equal(h, "impl") && pairp(tail(f)))) {
-      const ni = xaeT15ScanImplRec(tail(f), smap, impls);
+      const ni = xaeT15ScanImplRec(xaeT15rChkRecTargets(tail(f), smap), smap, impls);
       return xaeT15CollectLoop(tail(forms), smap, traits, ni, methods, fsigs);
     } else if (((al_equal(h, "struct") || al_equal(h, "defstruct")) &&
       pairp(tail(f)) &&
@@ -2371,7 +2377,9 @@ function xaeT15CollectLoop(forms: unknown, smap: unknown, traits: unknown, impls
       const sn = stringDowncase(al_str(head(tail(f))));
       const mp = xaeSplitModPrefix(sn);
       const mk = (head(mp) + "make-" + tail(mp));
-      return xaeT15CollectLoop(tail(forms), mapPut(smap, stringToSymbol(("__t15_ctor:" + mk)), stringToSymbol(sn)), traits, impls, methods, fsigs);
+      return xaeT15CollectLoop(tail(forms), xaeT15rRegStruct(f, mapPut(smap, stringToSymbol(("__t15_ctor:" + mk)), stringToSymbol(sn))), traits, impls, methods, fsigs);
+    } else if (((al_equal(h, "struct") || al_equal(h, "defstruct")) && pairp(tail(f)) && pairp(head(tail(f))))) {
+      return xaeT15CollectLoop(tail(forms), xaeT15rRegStruct(f, smap), traits, impls, methods, fsigs);
     } else if ((al_equal(h, "data") && pairp(tail(f)) && symbolp(head(tail(f))) && (!(head(tail(f)) === null)))) {
       const dn = stringDowncase(al_str(head(tail(f))));
       const smap2 = xaeT15RegDataCtors(tail(tail(f)), dn, smap);
@@ -2580,7 +2588,7 @@ function xaeT15RecAuditTop(f: unknown, ctx: unknown): boolean {
     } else if (al_equal(h, "impl")) {
       const isp = xaeT15ImplParFormP(tail(f));
       const items = (al_truthy(isp) ? tail(tail(tail(f))) : tail(tail(f)));
-      return xaeT15RecAuditImplItems(items, ctx);
+      return xaeT15RecAuditImplItems(items, xaeT15rCtxIvs(ctx, (al_truthy(isp) ? head(tail(f)) : null)));
     } else if (al_truthy(xaeImplDefHeadP(head(f)))) {
       return xaeT15RecAuditDef(f, ctx);
     } else {
@@ -2736,8 +2744,8 @@ function xaeT15ChkFlow(act: unknown, exp: unknown, ctxKind: string): boolean {
     } else if ((vecp(act) && al_eq(al_at(act, 0n), sym("map")))) {
       return xaeRaise("Type error: (map ...) does not prove the keys of (record ...)");
     } else if ((al_eq(act, sym("any")) || al_eq(act, sym("bare-map")))) {
-      if ((al_eq(ctxKind, sym("let")) || al_eq(ctxKind, sym("setq")))) {
-        return xaeRaise("Type error: cannot cast an untyped value into (record ...) at a let binder; pass it through a typed function parameter");
+      if ((al_eq(ctxKind, sym("let")) || al_eq(ctxKind, sym("setq")) || al_eq(ctxKind, sym("bind")))) {
+        return xaeRaise(("Type error: cannot cast an untyped value into (record ...) at a " + xaeT15rBinderWord(ctxKind) + "; pass it through a typed function parameter"));
       } else if ((!(al_at(exp, 3n) === null))) {
         return xaeRaise("Type error: cannot cast an untyped value into a record with a named row variable");
       } else if (al_truthy(xaeT15TyHasEffClaimP(exp))) {
@@ -2762,23 +2770,30 @@ function xaeT15ChkFlow(act: unknown, exp: unknown, ctxKind: string): boolean {
   }
 }
 
-/** Checks record subtyping `act <: exp` per Section 4.3 (closed/open, required/optional, field covariance). */
+/**
+ * Checks record subtyping `act <: exp` per Section 4.3 (closed/open, required/optional, field covariance), raising
+ * the first failure in the compiler's order (`xa-gtrec-why-rr`): optional-for-required, missing or open-ambiguous keys,
+ * extra keys of a closed expectation, an open actual into a closed expectation, then field types.
+ */
 // local
 function xaeT15ChkRecSub(act: unknown, exp: unknown): boolean {
   const aCl = al_at(act, 1n);
   const aFm = al_at(act, 2n);
   const eCl = al_at(exp, 1n);
   const eFm = al_at(exp, 2n);
-  if (((!al_truthy(aCl)) && al_truthy(eCl))) {
-    return xaeRaise("Type error: closed record does not accept an open record");
+  xaeT15rChkOptreq(mapKeys(eFm), aFm, eFm);
+  xaeT15rChkMissing(mapKeys(eFm), aCl, aFm, eFm);
+  if (al_truthy(eCl)) {
+    xaeT15ChkRecNoExtra(mapKeys(aFm), eFm);
   } else {
-    xaeT15ChkRecExpKeys(mapKeys(eFm), aCl, aFm, eFm);
-    if (al_truthy(eCl)) {
-      return xaeT15ChkRecNoExtra(mapKeys(aFm), eFm);
-    } else {
-      return true;
-    }
+    true;
   }
+  if ((al_truthy(eCl) && (!al_truthy(aCl)))) {
+    xaeRaise("Type error: open record does not fit a closed record");
+  } else {
+    true;
+  }
+  return xaeT15ChkRecExpKeys(mapKeys(eFm), aCl, aFm, eFm);
 }
 
 /** Checks every expected key against actual record `a-fm` (requiredness, optional absent-on-open, field types). */
@@ -2888,7 +2903,7 @@ function xaeT15InferMapLitLoop(args: unknown, env: unknown, wfmap: unknown, ctx:
 function xaeT15RecAuditDef(f: unknown, ctx: unknown): boolean {
   const smap = al_at(ctx, 0n);
   const hinfo = xaeParseFnHdr(head(tail(f)));
-  const tpset = al_at(hinfo, 2n);
+  const tpset = xaeT15rDefTpset(al_at(hinfo, 2n), ctx);
   const ps = nth(2n, f);
   const env0 = xaeT15BindRecParams(ps, smap, tpset, new Map());
   const after = tail(tail(tail(f)));
@@ -2903,7 +2918,7 @@ function xaeT15RecAuditDef(f: unknown, ctx: unknown): boolean {
     if ((al_truthy(xaeT15RecTyP(want)) && al_truthy(xaeT15RecTyP(bty)))) {
       xaeT15ChkFlow(bty, want, sym("boundary"));
     } else {
-      true;
+      xaeT15rChkRigidRet(want, body, env0, tpset, ctx);
     }
   }
   return true;
@@ -3098,6 +3113,8 @@ function xaeT15RecExprTy(e: unknown, env: unknown, want: unknown, ctx: unknown):
       al_truthy(xaeT15RecTyP(al_at(want, 2n))) &&
       al_truthy(xaeT15BuiltinHeadP(h, env, ctx)))) {
       return xaeT15RecContLit(args, env, want, ctx);
+    } else if (al_truthy(xaeT15rStaticHookP(h, env, ctx))) {
+      return xaeT15rStaticHook(h, args, env, ctx);
     } else {
       return xaeT15RecAuditCall(h, args, env, ctx);
     }
@@ -3164,7 +3181,7 @@ function xaeT15RecBindVars(vs: unknown, ptys: unknown, env: unknown, ctx: unknow
     if ((pairp(v) && symbolp(head(v)) && pairp(tail(v)))) {
       const vn = stringDowncase(al_str(head(v)));
       const want = xaeT15StaticTy(head(tail(v)), al_at(ctx, 0n), new Map());
-      xaeT15ChkFlow(pty, want, sym("let"));
+      xaeT15ChkFlow(pty, want, sym("bind"));
       return xaeT15RecBindVars(tail(vs), restPtys, xaeT15EnvPutRaw(mapPut(env, vn, want), vn, head(tail(v))), ctx);
     } else {
       const vn = ((symbolp(v) && (!(v === null))) ? stringDowncase(al_str(v)) : "");

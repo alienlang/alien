@@ -493,18 +493,24 @@
     (t (xa-trat-collect-projs (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) tps ctx seen acc))))
 
 ;; Adds each synthetic parameter of `projs` (not fixed by an equality constraint) to the abstract mode map with the
-;; bounds its associated type declares, returning `(mode-map . header-symbols)`.
+;; bounds its associated type declares, returning `(mode-map . header-symbols)`. A projection that normalized to a
+;; plain type (the binding of the parameterized impl a default method's check copy belongs to) needs none.
 (def xa-trat-add-skolems (projs tps ctx hs)
-  (if (null projs)
-    (cons tps (reverse hs))
-    (let* ((p (car projs))
-           (eh (xa-avl-get " ?eqs" tps))
-           (fixed (and eh (xa-trat-eq-lookup (xa-tr-ty-key p) (cdr eh))))
-           (nm (xa-trat-skolem-name p))
-           (bs (xa-trat-assoc-bounds (string-downcase (str (car p))) ctx)))
-      (if (or fixed (xa-str-in-list-p nm (xa-trat-sym-names hs nil)))
-        (xa-trat-add-skolems (cdr projs) tps ctx hs)
-        (xa-trat-add-skolems (cdr projs) (xa-avl-put nm bs tps) ctx (cons (sym nm) hs))))))
+  (cond
+    ((null projs) (cons tps (reverse hs)))
+    ((null (pairp (car projs))) (xa-trat-add-skolems (cdr projs) tps ctx hs))
+    (t (xa-trat-add-skolems-1 projs tps ctx hs))))
+
+;; One projection of `xa-trat-add-skolems`.
+(def xa-trat-add-skolems-1 (projs tps ctx hs)
+  (let* ((p (car projs))
+         (eh (xa-avl-get " ?eqs" tps))
+         (fixed (and eh (xa-trat-eq-lookup (xa-tr-ty-key p) (cdr eh))))
+         (nm (xa-trat-skolem-name p))
+         (bs (xa-trat-assoc-bounds (string-downcase (str (car p))) ctx)))
+    (if (or fixed (xa-str-in-list-p nm (xa-trat-sym-names hs nil)))
+      (xa-trat-add-skolems (cdr projs) tps ctx hs)
+      (xa-trat-add-skolems (cdr projs) (xa-avl-put nm bs tps) ctx (cons (sym nm) hs)))))
 
 ;; Lowercase names of a symbol list.
 (def xa-trat-sym-names (xs acc)
@@ -976,17 +982,18 @@
 
 ;; `CAP_EXPORT __xat_gid:<fn> <identity>` object lines for every compiler-generated (`__xat_`) function of a unit:
 ;; the generated-body identity the linker requires to agree before it folds two units' definitions of one
-;; generated symbol (carried in the CAP_EXPORT table under a name no function can take).
-(def xa-trmp-fmt-gen-idents (names funs sigs objid acc)
+;; generated symbol (carried in the CAP_EXPORT table under a name no function can take). `gctx` is the identity
+;; context of `xa-trxu-gid-ctx`, which gives the members of a recursive generated group their group identity.
+(def xa-trmp-fmt-gen-idents (names funs gctx objid acc)
   (if (null names)
     acc
     (let* ((nm (car names))
            (low (string-downcase nm))
            (hit (if (>= (string-find low "__xat_" 0) 0) (xa-sb-get nm funs) nil)))
-      (xa-trmp-fmt-gen-idents (cdr names) funs sigs objid
+      (xa-trmp-fmt-gen-idents (cdr names) funs gctx objid
         (if (null hit)
           acc
-          (cons (xa-cat5 "CAP_EXPORT " (xa-xao-esc (cat "__xat_gid:" low)) " " (str (xa-trmp-gid-of nm hit sigs objid)) "\n")
+          (cons (xa-cat5 "CAP_EXPORT " (xa-xao-esc (cat "__xat_gid:" low)) " " (str (xa-trxu-gid nm hit gctx objid)) "\n")
             acc))))))
 
 ;; Identity of one generated function: its arity, parameters and body, then its declared parameter and return
@@ -1002,7 +1009,8 @@
 
 ;; XAO1 CAP_EXPORT lines of a unit's public functions followed by its generated-body identities.
 (def xa-trmp-fmt-cap-gid (pubs mod objid acc)
-  (xa-trmp-fmt-gen-idents (xa-cmod-xcmfunord mod) (xa-cmod-xcmfuns mod) (xa-trmp-gid-sigs mod) objid
+  (xa-trmp-fmt-gen-idents (xa-cmod-xcmfunord mod) (xa-cmod-xcmfuns mod)
+    (xa-trxu-gid-ctx (xa-cmod-xcmfunord mod) (xa-cmod-xcmfuns mod) (xa-trmp-gid-sigs mod) objid) objid
     (xa-xao-fmt-cap-exports pubs mod acc)))
 
 ;; Function signature table of a unit (`xa-cmod-typtbl`), whose parameter and return types join each identity.
@@ -1011,19 +1019,20 @@
 
 ;; XAO7 CAP_EXPORT map of a unit: its public functions' capability masks plus its generated-body identities.
 (def xa-trmp-cexp-gid (pubs mod objid)
-  (xa-trmp-gen-ident-put (xa-cmod-xcmfunord mod) (xa-cmod-xcmfuns mod) (xa-trmp-gid-sigs mod) objid
+  (xa-trmp-gen-ident-put (xa-cmod-xcmfunord mod) (xa-cmod-xcmfuns mod)
+    (xa-trxu-gid-ctx (xa-cmod-xcmfunord mod) (xa-cmod-xcmfuns mod) (xa-trmp-gid-sigs mod) objid) objid
     (xa-xao6-collect-cexp pubs mod (map))))
 
 ;; Puts the generated-body identity of every compiler-generated (`__xat_`) function of a unit into an XAO7
 ;; CAP_EXPORT map under `__xat_gid:<fn>` (the binary-object twin of `xa-trmp-fmt-gen-idents`).
-(def xa-trmp-gen-ident-put (names funs sigs objid mp)
+(def xa-trmp-gen-ident-put (names funs gctx objid mp)
   (if (null names)
     mp
     (let* ((nm (car names))
            (low (string-downcase nm))
            (hit (if (>= (string-find low "__xat_" 0) 0) (xa-sb-get nm funs) nil)))
-      (xa-trmp-gen-ident-put (cdr names) funs sigs objid
-        (if (null hit) mp (put mp (cat "__xat_gid:" low) (xa-trmp-gid-of nm hit sigs objid)))))))
+      (xa-trmp-gen-ident-put (cdr names) funs gctx objid
+        (if (null hit) mp (put mp (cat "__xat_gid:" low) (xa-trxu-gid nm hit gctx objid)))))))
 
 ;; The part of a compiled function record that describes the function itself: its arity, parameters and body,
 ;; without the unit-local function index that leads the record.

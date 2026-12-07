@@ -62,9 +62,10 @@
 ;; a fresh with-arena budget (the 64-level limit is per task, not inherited from the caller's open scopes).
 (def xae-apply-task (fn args genv) (!io !fs !net !exec !actors !jit !try)
   (let ((b0 (xae-genv-barrier genv))
-        (a0 (xae-genv-arena-depth genv)))
-    (bind (v ng) (xae-apply-tail fn args (xae-genv-with-arena-depth (xae-genv-with-barrier genv t) 0))
-      (values v (xae-genv-with-arena-depth (xae-genv-with-barrier ng b0) a0)))))
+        (a0 (xae-genv-arena-depth genv))
+        (c0 (xae-genv-caps genv)))
+    (bind (v ng) (xae-apply-tail fn args (xae-genv-with-caps (xae-genv-with-arena-depth (xae-genv-with-barrier genv t) 0) 0))
+      (values v (xae-genv-with-caps (xae-genv-with-arena-depth (xae-genv-with-barrier ng b0) a0) c0)))))
 
 ;; Applies a parallel-task body in non-tail position under both the recursion-depth cap and task barrier.
 (def xae-apply-task-nt (fn args genv) (!io !fs !net !exec !actors !jit !try)
@@ -219,9 +220,11 @@
 ;; task with a fresh with-arena budget.
 (def xae-eval-par-let-bnds-d (bnds lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (let ((b0 (xae-genv-barrier genv))
-        (a0 (xae-genv-arena-depth genv)))
-    (bind (body-env ng) (xae-eval-let-bnds-d bnds lenv (xae-genv-with-arena-depth (xae-genv-with-barrier genv t) 0) d lenv nil "par-let")
-      (values body-env (xae-genv-with-arena-depth (xae-genv-with-barrier ng b0) a0)))))
+        (a0 (xae-genv-arena-depth genv))
+        (c0 (xae-genv-caps genv)))
+    (bind (body-env ng) (xae-eval-let-bnds-d bnds lenv
+                          (xae-genv-with-caps (xae-genv-with-arena-depth (xae-genv-with-barrier genv t) 0) 0) d lenv nil "par-let")
+      (values body-env (xae-genv-with-caps (xae-genv-with-arena-depth (xae-genv-with-barrier ng b0) a0) c0)))))
 
 ;; Evaluates a catch-return block, clearing the task barrier inside and restoring depth/type-check/barrier/arena state on exit.
 (def xae-eval-catch (body lenv genv) (!io !fs !net !exec !actors !jit !try)
@@ -437,11 +440,28 @@
        (bind (v ng) (xae-dispatch-builtin bname arg-vals g-sync)
          (values v (xae-unsync-depth genv g-sync ng)))))))
 
+;; Applies an interpreted closure under its narrowed capability context: when the closure's declared capabilities
+;; narrow the running context, the call runs in the narrowed context and the caller's is restored on return (a
+;; non-tail frame, at most one per distinct narrowing along a call chain since contexts only shrink); otherwise it
+;; stays a tail call.
+(def- xae-apply-clo-caps-d (desc arg-vals genv (d i64)) (!io !fs !net !exec !actors !jit !try)
+  (let* ((ctx (xae-genv-caps genv))
+         (nctx (xae-caps-narrow ctx (xae-caps-resolve (vec-get-or desc 13 -1) arg-vals genv))))
+    (if (fx= nctx ctx)
+      (xae-apply-clo-d desc arg-vals genv d)
+      (bind (res ng) (xae-apply-clo-d desc arg-vals (xae-genv-with-caps genv nctx) d)
+        (values res (xae-genv-with-caps ng ctx))))))
+
 ;; Tail-applies a decoded callable descriptor `desc` with explicit unboxed depth `d`.
 (def- xae-apply-desc-d (desc arg-vals genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (let ((kind (at desc 0)))
     (cond
-      ((eq kind 'xae-clo)
+      ((eq kind 'xae-clo) (xae-apply-clo-caps-d desc arg-vals genv d))
+      (t (xae-apply-desc-other-d kind desc arg-vals genv d)))))
+
+;; Applies an interpreted closure: binds parameters, runs guards and contracts, then evaluates the body.
+(def- xae-apply-clo-d (desc arg-vals genv (d i64)) (!io !fs !net !exec !actors !jit !try)
+  (progn
        (let* ((params (at desc 1))
               (body (at desc 2))
               (clenv (at desc 3))
@@ -460,7 +480,7 @@
                   (ptypes (at desc 9))
                   (rt (xae-t12-rt-lenvar (at desc 10) ptypes arg-vals))
                   (use-genv0 (if same-env genv
-                               (xae-genv-with-arena-depth
+                               (xae-genv-with-caps (xae-genv-with-arena-depth
                                  (xae-genv-with-nest-try
                                    (xae-genv-with-try-depth
                                      (xae-genv-with-barrier
@@ -468,7 +488,7 @@
                                        (xae-genv-barrier genv))
                                      (xae-genv-try-depth genv))
                                    (xae-genv-nest-try genv))
-                                 (xae-genv-arena-depth genv))))
+                                 (xae-genv-arena-depth genv)) (xae-genv-caps genv))))
                   (use-genv (if (and (not (fx= (fxand flags 32) 0)) (fx= (xae-genv-hot-redef use-genv0) 0))
                               (put use-genv0 16 1)
                               use-genv0))
@@ -511,7 +531,11 @@
                                          (xae-eval-seq-d body call-lenv ng2 d))
                          (let ((ens-lenv (xae-t12-bind-ens-results res call-lenv)))
                            (bind (_en ng4) (xae-check-contract-list ens ens-lenv ng3 "ensures" cname)
-                             (values res (if same-env (xae-unsync-depth use-genv g-sync ng4) genv))))))))))))))
+                             (values res (if same-env (xae-unsync-depth use-genv g-sync ng4) genv)))))))))))))))
+
+;; Tail-applies a builtin, raw constructor or trait dispatcher descriptor.
+(def- xae-apply-desc-other-d (kind desc arg-vals genv (d i64)) (!io !fs !net !exec !actors !jit !try)
+    (cond
       ((eq kind 'xae-builtin)
        (let ((bname (at desc 1)))
          (cond
@@ -569,7 +593,7 @@
                                        " defines no method " m))
                        (let ((_at (xae-trait-chk-arg-tys tr m ty arg-vals smap)))
                          (xae-apply-tail-d fn arg-vals genv d)))))))))))
-      (t (xae-raise "Not callable")))))
+      (t (xae-raise "Not callable"))))
 
 ;; Tail-applies builtins or interpreted closures with explicit unboxed depth `d` and single descriptor lookup.
 (def- xae-apply-tail-d (fn arg-vals genv (d i64)) (!io !fs !net !exec !actors !jit !try)
@@ -642,7 +666,8 @@
     (let ((desc (funcall fn)))
       (if (and (eq (at desc 0) 'xae-clo)
                (fx= (at desc 11) 0)
-               (eq (xae-genv-id (at desc 4)) (xae-genv-id genv)))
+               (eq (xae-genv-id (at desc 4)) (xae-genv-id genv))
+               (xae-caps-keeps-p (xae-genv-caps genv) (vec-get-or desc 13 -1)))
         (xae-call-plain-d desc args lenv genv d)
         (xae-eval-call-args-d desc args lenv genv d)))))
 

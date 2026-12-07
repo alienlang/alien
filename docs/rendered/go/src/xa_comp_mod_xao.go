@@ -2313,7 +2313,12 @@ func xaXaoChkIfitems(xs any) any {
 																								return alOr(
 																									alAnd(alEqual(mh, "__xa_tgen_none"), func() any { return xaTgxValidNoneP(m) }),
 																									func() any {
-																										return (alEqual(mh, "__xa_xif_feat") && alEqual(alTail(m), []any{"t15"}))
+																										return alOr(
+																											alAnd(xaTrxuMetaP(m), func() any { return xaTrxuValidMetaP(m) }),
+																											func() any {
+																												return (alEqual(mh, "__xa_xif_feat") && alEqual(alTail(m), []any{"t15"}))
+																											},
+																										)
 																									},
 																								)
 																							},

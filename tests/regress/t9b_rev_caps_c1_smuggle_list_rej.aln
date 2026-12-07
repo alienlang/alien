@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k
+;; regress: modes=o1,o2,gc64k,eval
 ;; Merge-review C1: an effect-polymorphic container of callbacks returned as `any` hides its effect, so the
 ;; untyped dynamic call that reads a callback back out of it must demand !dyn.
 (def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))

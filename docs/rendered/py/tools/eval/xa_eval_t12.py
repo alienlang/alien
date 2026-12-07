@@ -1453,8 +1453,10 @@ def xae_t12_chk_aliases(forms, smap, rtab):
         return xae_t12_chk_aliases(tail(forms), smap, rtab)
 
 # Runs the Wave-T12 static audits over a whole expanded program, after type declarations are prescanned and
-# every annotation has already been validated.
+# every annotation has already been validated. The singleton-symbol and length-variable flow checks
+# (`xae-t12s-program`, tools/eval/xa_eval_t12s.aln) run last.
 def xae_t12_static_program(forms, smap):
     xae_t12_chk_aliases(forms, smap, xae_t12_collect_ref_aliases(forms, smap, {}))
-    return xae_t12_walk_list(forms, {}, xae_t12_collect_noms(forms, {}, smap), smap, xae_t12_collect_fsigs(forms, {}))
+    xae_t12_walk_list(forms, {}, xae_t12_collect_noms(forms, {}, smap), smap, xae_t12_collect_fsigs(forms, {}))
+    return xae_t12s_program(forms, smap)
 

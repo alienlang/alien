@@ -362,7 +362,7 @@
         ((xae-known-type-sym-p (cadr hdr))
          (xae-raise (cat "Trait error: invalid type parameter " tplow " in trait " low)))
         ((or (xae-sym-bang-p (car hdr)) (xae-user-type-name-clash-p (sym (xae-base-name low)))
-             (not (xae-qual-name-ok-p low)))
+             (xae-t15-kw-sym-p (xae-base-name low)) (not (xae-qual-name-ok-p low)))
          (xae-raise (cat "Trait error: invalid trait name " low)))
         ((not (null (xae-lookup-trait low smap)))
          (xae-raise (cat "Trait error: duplicate trait " low)))
@@ -996,9 +996,11 @@
     (xae-rev-onto acc xs)))
 
 ;; Alias-expanded, struct-unwrapped form of one side of an impl signature check, the type the compiler's
-;; xa-tr-exp-ty gives it. A malformed annotation comes back unexpanded (the expander leaves it to validation).
-(def xae-impl-sig-type (texpr smap)
-  (xae-type-unstruct (xae-expand-type texpr smap (map) (map) (map))))
+;; xa-tr-exp-ty gives it, with record fields in canonical key order (records are field-order insensitive). A
+;; malformed annotation comes back unexpanded (the expander leaves it to validation). The variables of `tpset` (a
+;; parameterized impl's own) shadow aliases of the same name, as in the compiler.
+(def xae-impl-sig-type (texpr smap tpset)
+  (xae-t15-canon-ty (xae-type-unstruct (xae-expand-type texpr smap tpset (map) (map)))))
 
 ;; Rejects an impl parameter or return type that is not the trait signature type with the type parameter bound
 ;; to the impl's concrete type. Both sides are compared as the compiler's xa-tr-ty-key compares them, by the
@@ -1008,11 +1010,17 @@
 ;; before any later parameter validation. An alias arity error in the annotation is raised by the expansion, as
 ;; in the compiler. `pre` names the offending position and `verb` carries the compiler's wording for it. Wave-T11
 ;; makes positively occurring effect arguments covariant: an impl return may narrow the trait's effects and an impl
-;; parameter may widen them (xae-ty-flows-p), so only the unsound direction is the mismatch.
-(def xae-impl-chk-type (actual expected (pre str) (verb str) (tname str) (ty str) (tp str) tysym smap (is-ret bool))
-  (let ((want (xae-impl-sig-type (xae-subst-tparam expected tp tysym) smap)))
+;; parameter may widen them (xae-ty-flows-p), so only the unsound direction is the mismatch. As in the compiler, the
+;; trait type is alias-expanded with its own parameter shadowing aliases before the target is substituted, and the
+;; impl's variables `btp` shadow aliases on the impl side.
+(def xae-impl-chk-type (actual expected (pre str) (verb str) (tname str) (ty str) (tp str) tysym smap (is-ret bool) btp)
+  (let ((want (xae-impl-sig-type
+                (xae-subst-tparam
+                  (xae-expand-type (xae-t15r-strip-refine expected smap (put (map) tp t)) smap (put (map) tp t) (map) (map))
+                  tp tysym)
+                smap btp)))
     (if (and (xae-type-tree-proper-p (list actual))
-             (let ((got (xae-impl-sig-type actual smap)))
+             (let ((got (xae-impl-sig-type (xae-t15r-strip-refine actual smap btp) smap btp)))
                (if is-ret (xae-ty-flows-p got want smap) (xae-ty-flows-p want got smap))))
       t
       (xae-raise (cat "Impl error: " pre " of trait " tname " for " ty " " verb " "
@@ -1021,7 +1029,7 @@
 ;; Checks each parameter type of an impl method against the substituted trait signature in declaration order.
 ;; A `(name type pred)` entry is an inline parameter refinement (Wave-T11): its type is checked here and the
 ;; predicate becomes a `requires` of the lowered method, exactly as it does on a plain typed `def`.
-(def xae-impl-chk-param-types (ps sigs (mlow str) (tname str) (ty str) (tp str) tysym smap)
+(def xae-impl-chk-param-types (ps sigs (mlow str) (tname str) (ty str) (tp str) tysym smap btp)
   (cond
     ((or (not (pairp ps)) (not (pairp sigs))) t)
     ((or (not (pairp (car ps)))
@@ -1034,8 +1042,8 @@
      (progn
        (xae-impl-chk-type (cadr (car ps)) (cadr (car sigs))
          (cat "parameter " (string-downcase (str (car (car ps)))) " of method " mlow)
-         "must have type" tname ty tp tysym smap nil)
-       (xae-impl-chk-param-types (cdr ps) (cdr sigs) mlow tname ty tp tysym smap)))))
+         "must have type" tname ty tp tysym smap nil btp)
+       (xae-impl-chk-param-types (cdr ps) (cdr sigs) mlow tname ty tp tysym smap btp)))))
 
 ;; Tests whether a parameter list binds the name `result`, the name contracts give the return value: a trait or impl
 ;; method parameter so named would be read by every `ensures` clause instead of the return value.
@@ -1124,10 +1132,10 @@
                   (treqs (xae-trait-ctr-preds tctrs "requires" binds nil))
                   (tens (xae-trait-ctr-preds tctrs "ensures" binds nil))
                   (_ar (xae-impl-chk-arity params rec mlow tname ty))
-                  (_pt (xae-impl-chk-param-types params (at rec 1) mlow tname ty tp tysym smap))
+                  (_pt (xae-impl-chk-param-types params (at rec 1) mlow tname ty tp tysym smap btp))
                   (_rt (xae-impl-chk-type ret (car (xae-split-ret-refinement (at rec 2) smap btp))
                          (cat "method " mlow) "must return"
-                         tname ty tp tysym smap t))
+                         tname ty tp tysym smap t btp))
                   (_ec (if (xae-eff-same-p (xae-defun-cap-spec (cddr after)) (at rec 3))
                          t
                          (xae-raise (cat "Impl error: method " mlow " of trait " tname " for " ty
@@ -1147,10 +1155,10 @@
                   (sh0 (xae-xat-shadow-params params (map) btp smap))
                   (_au (xae-xat-audit-def-parts body reqs ens decs sh0
                          (xae-xat-decl-tyname ret btp smap) smap nil)))
-             (xae-make-clo-tr (at pinfo 0) body (if (fx= (len btp) 0) nil (list (cons '__xa_tscope (cons btp (map)))))
+             (xae-make-clo-trc (at pinfo 0) body (if (fx= (len btp) 0) nil (list (cons '__xa_tscope (cons btp (map)))))
                genv mlow reqs ens decs
                (xae-opt-pts (xae-params-ptypes params btp smap))
-               (xae-ret-marker ret btp smap) -1))))))))
+               (xae-ret-marker ret btp smap) -1 (xae-caps-spec-mask (xae-defun-cap-spec (cddr after)) (map) t)))))))))
 
 ;; Builds the method-name set of an impl and defines each method closure in the global binding map, rejecting
 ;; unknown method names and duplicate definitions.
@@ -1462,9 +1470,11 @@
 
 ;; Evaluates an `(impl (Trait Type) (def m ...) ...)` declaration: validates the target type, rejects duplicate or
 ;; unknown traits, checks every method against the trait signature, and registers the impl for dispatch. The
-;; parameterized `(impl ((a Ord) ...) (Trait (Ctor a ...)) ...)` shape is handled by xae-eval-impl-par.
+;; parameterized `(impl ((a Ord) ...) (Trait (Ctor a ...)) ...)` shape is handled by xae-eval-impl-par. A structural
+;; record target is rejected first, with the compiler's wording, whichever shape the impl has.
 (def xae-eval-impl (args genv)
   (cond
+    ((progn (xae-t15r-chk-rec-targets args (xae-genv-structs genv)) nil) nil)
     ((xae-t15-impl-needs-mp-p args (xae-genv-structs genv))
      (xae-t15-eval-impl args genv))
     ((and (xae-impl-par-form-p args) (not (xae-impl-plain-hdr-p (car args) (xae-genv-structs genv))))

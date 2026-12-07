@@ -1,0 +1,10 @@
+;; regress: modes=eval,o1,o2,gc64k
+;; Wave-T18E review: flows the compiler accepts and the static audit must not refuse. A `match` guard narrows
+;; its arm, `cond` clauses after an unconditional one are unreachable, and only the surviving definition of a
+;; name defined twice is checked.
+(def want ((x 'get)) -> i64 1)
+(def guard-run ((x sym)) -> i64 (match 0 (_ :when (eq x 'get) (want x)) (else 0)))
+(def mk2 () -> (f64-vec 2) (cond (t (f64-vec-make 2 0.0)) (t (f64-vec-make 3 0.0))))
+(def f () -> i64 (want 'post))
+(def f () -> i64 2)
+(def main () -> i64 (+ 1 (* 10 (guard-run 'get)) (* 1000 (f64-vec-len (mk2))) (* 10000 (f))))

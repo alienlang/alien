@@ -2287,6 +2287,7 @@
          ((let ((own (xae-xat-dvar-owner (sym h) smap)))
             (and (not (equal own "")) (equal (get smap (sym (cat "__typ_decl:" own))) 0)))
           (sym (xae-xat-dvar-owner (sym h) smap)))
+         ((xae-t15r-raw-hook-p h smap) (xae-t15r-raw-hook h args env ctx))
          ((equal h "list")
           (let ((u (xae-t15-uniform-raw-ty args env ctx nil))) (if (null u) nil (list 'list u))))
          ((or (equal h "len") (equal h "fx+") (equal h "fx-") (equal h "fx*") (equal h "fx/")

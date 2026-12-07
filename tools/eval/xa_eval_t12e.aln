@@ -1,0 +1,622 @@
+;;; xa_eval_t12e.aln -- Wave-T12 effect-claim flows for the alien-eval static audit (xa_eval_t12s.aln).
+;;; Effects are erased at run time, so the evaluator cannot see that a `(Router !pure)` holds an `!io` handler; the
+;;; compiler refuses such values statically. This module mirrors the part of that refusal it can decide with
+;;; certainty: a value whose effect is DEFINITELY non-empty (a constructor fed an effectful top-level function, a
+;;; `lambda` whose body performs an effect, or a declared effectful type, also inside a vector or list literal)
+;;; flowing into a `!pure` effect argument or a pure `fn` type, and a value whose static type is DEFINITELY gradual
+;;; `any` (a parameter declared `any` or left untyped on a definition) flowing into a type that makes a definite
+;;; positive effect claim. Inferred effects are lower bounds: a value is never assumed pure, so a missed effect can
+;;; only leave a program accepted, never refuse one the compiler accepts.
+
+;;; ============================================================================
+;;; Effect sets
+;;; ============================================================================
+
+;; Capability names a definite effect clause may carry (`!dyn` admits every effect, so it is never definite).
+(def xae-t12e-cap-name-p (s) -> bool
+  (and (stringp s)
+       (or (equal s "!io") (equal s "!fs-ro") (equal s "!fs-rw") (equal s "!fs") (equal s "!net") (equal s "!exec")
+           (equal s "!actors") (equal s "!jit") (equal s "!try") (equal s "!ffi"))))
+
+;; True when every element of a proper list is a capability name.
+(def xae-t12e-all-caps-p (xs) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    ((xae-t12e-cap-name-p (xae-t12s-nm (car xs))) (xae-t12e-all-caps-p (cdr xs)))
+    (t nil)))
+
+;; Lowercase capability names of a capability list.
+(def xae-t12e-cap-names (xs acc)
+  (if (not (pairp xs)) (xae-t12s-uniq (reverse acc) nil) (xae-t12e-cap-names (cdr xs) (cons (xae-t12s-nm (car xs)) acc))))
+
+;; Definite effect set of an effect clause or effect type argument: `!pure` is the empty set (nil), a capability
+;; or a non-empty capability list is its names; an effect variable, `!dyn`, `()` or anything else is `unk`.
+(def xae-t12e-eff-of (x)
+  (let ((nm (xae-t12s-nm x)))
+    (cond
+      ((equal nm "!pure") nil)
+      ((xae-t12e-cap-name-p nm) (list nm))
+      ((and (pairp x) (xae-proper-list-p x) (xae-t12e-all-caps-p x)) (xae-t12e-cap-names x nil))
+      (t 'unk))))
+
+;; Union of two effect name lists.
+(def xae-t12e-union (a b)
+  (xae-t12s-uniq (append a b) nil))
+
+;; Compiler-style display of an effect set: `()` when empty, the single name, or a parenthesized list.
+(def xae-t12e-eff-disp (effs) -> str
+  (cond
+    ((null effs) "()")
+    ((null (cdr effs)) (car effs))
+    (t (cat "(" (xae-t12e-join effs "") ")"))))
+
+;; Space-separated join of effect names.
+(def xae-t12e-join (xs (acc str)) -> str
+  (if (not (pairp xs)) acc (xae-t12e-join (cdr xs) (if (equal acc "") (car xs) (cat acc " " (car xs))))))
+
+;;; ============================================================================
+;;; Declared structs
+;;; ============================================================================
+
+;; Key under which the audit stores its struct table in its private copy of the declaration map.
+(def xae-t12e-skey () '__xa_t12s_structs)
+
+;; Struct table entry #(params fields) of a lowercase struct name, or nil (params are lowercase strings, `!e` kept).
+(def xae-t12e-struct (nm smap)
+  (let ((tbl (get smap (xae-t12e-skey))))
+    (if (null tbl) nil (get tbl nm))))
+
+;; Field type expressions of a struct form's field list, or `bad` when a field is not a plain `(name T ...)` spec.
+(def xae-t12e-field-tys (fs acc)
+  (cond
+    ((null fs) (reverse acc))
+    ((and (pairp fs) (pairp (car fs)) (xae-t12s-nm (car (car fs))) (pairp (cdr (car fs))) (xae-proper-list-p (car fs)))
+     (xae-t12e-field-tys (cdr fs) (cons (cadr (car fs)) acc)))
+    (t 'bad)))
+
+;; Lowercase names of a struct header's parameters.
+(def xae-t12e-hdr-params (ps acc)
+  (if (not (pairp ps)) (reverse acc) (xae-t12e-hdr-params (cdr ps) (cons (xae-t12s-nm (car ps)) acc))))
+
+;; Records one `struct` / `defstruct` form in the struct table; a malformed one, or a name declared twice, is
+;; recorded as `bad` so no check relies on it.
+(def xae-t12e-add-struct (f acc)
+  (let* ((hdr (cadr f))
+         (nm (if (pairp hdr) (xae-t12s-nm (car hdr)) (xae-t12s-nm hdr)))
+         (ps (if (pairp hdr) (xae-t12e-hdr-params (cdr hdr) nil) nil))
+         (fs (xae-t12e-field-tys (cddr f) nil)))
+    (cond
+      ((null nm) acc)
+      ((or (has acc nm) (eq fs 'bad) (not (xae-proper-list-p f))) (put acc nm 'bad))
+      (t (put acc nm (vec ps fs))))))
+
+;; Collects every top-level struct declaration (inside `progn`, `module` and `__xa_mod_top` wrappers).
+(def xae-t12e-collect-structs (forms acc)
+  (if (not (pairp forms))
+    acc
+    (let* ((f (car forms))
+           (hn (xae-t12s-hd f)))
+      (cond
+        ((and (or (equal hn "progn") (equal hn "module")) (xae-proper-list-p f))
+         (xae-t12e-collect-structs (cdr forms) (xae-t12e-collect-structs (cdr f) acc)))
+        ((and (equal hn "__xa_mod_top") (fx>= (xae-proper-list-len-loop f 0) 3))
+         (xae-t12e-collect-structs (cdr forms) (xae-t12e-collect-structs (list (nth 2 f)) acc)))
+        ((and (or (equal hn "struct") (equal hn "defstruct")) (pairp (cdr f)))
+         (xae-t12e-collect-structs (cdr forms) (xae-t12e-add-struct f acc)))
+        (t (xae-t12e-collect-structs (cdr forms) acc))))))
+
+;; The one effect parameter of a struct whose header declares exactly that (`(struct (Router !e) ...)`), or nil.
+(def xae-t12e-sole-eff-param (st)
+  (if (and (vecp st) (pairp (at st 0)) (null (cdr (at st 0))) (stringp (car (at st 0)))
+           (fx> (len (car (at st 0))) 1) (fx= (byte (car (at st 0)) 0) 33))
+    (car (at st 0))
+    nil))
+
+;;; ============================================================================
+;;; Static types with effects
+;;; ============================================================================
+
+;; Static type of an annotation the T12 table does not cover: `(S E)` on a struct whose only parameter is an effect
+;; parameter, with a definite effect argument, is `#(nom s effs)`; a `fn` type with a definite effect clause is
+;; `#(fnref effs)`; anything else is unknown.
+(def xae-t12e-app-sty (et (hd str) smap tpset)
+  (let ((n (xae-proper-list-len-loop (cdr et) 0)))
+    (cond
+      ((has tpset hd) nil)
+      ((and (or (equal hd "fn") (equal hd "function")) (fx= n 3))
+       (let ((ef (xae-t12e-eff-of (nth 3 et)))) (if (eq ef 'unk) nil (vec 'fnref ef))))
+      ((and (fx= n 1) (not (null (xae-t12e-sole-eff-param (xae-t12e-struct hd smap)))))
+       (let ((ef (xae-t12e-eff-of (cadr et)))) (if (eq ef 'unk) nil (vec 'nom hd ef))))
+      (t nil))))
+
+;; Display of a nominal effect type, `(router !io)`.
+(def xae-t12e-nom-disp (s) -> str
+  (cat "(" (at s 1) " " (xae-t12e-eff-disp (at s 2)) ")"))
+
+;; Lower bound on the effects a reference to top-level function `nm` carries (nil when none is known).
+(def xae-t12e-fn-effs ((nm str) cx)
+  (get-or (xae-t12s-cx-effmap cx) nm nil))
+
+;; Static type of a free symbol naming a top-level function with a known non-empty effect, or nil.
+(def xae-t12e-sym-sty ((nm str) cx)
+  (let ((ef (xae-t12e-fn-effs nm cx)))
+    (if (null ef) nil (vec 'fnref ef))))
+
+;; Static type of a `lambda` literal whose body definitely performs an effect, or nil.
+(def xae-t12e-lambda-sty (args env cx)
+  (if (not (pairp args))
+    nil
+    (let ((ef (xae-t12e-scan (xae-t12e-push-all (xae-t12s-body (cdr args)) (xae-t12s-bind-params (car args) env cx) nil)
+                             cx nil)))
+      (if (null ef) nil (vec 'fnref ef)))))
+
+;; Effects one constructor argument lends the struct's effect parameter `ep` through field type `fty`: a `fn`
+;; field whose effect clause is `ep` takes the argument's function effects, a `(S2 ep)` field its nominal effects.
+(def xae-t12e-field-effs (fty (ep str) s)
+  (cond
+    ((not (and (pairp fty) (xae-proper-list-p fty))) nil)
+    ((and (or (equal (xae-t12s-hd fty) "fn") (equal (xae-t12s-hd fty) "function"))
+          (fx= (xae-proper-list-len-loop fty 0) 4) (equal (xae-t12s-nm (nth 3 fty)) ep) (eq (xae-t12s-tag s) 'fnref))
+     (at s 1))
+    ((and (fx= (xae-proper-list-len-loop fty 0) 2) (equal (xae-t12s-nm (cadr fty)) ep) (eq (xae-t12s-tag s) 'nom)
+          (equal (xae-t12s-hd fty) (at s 1)))
+     (at s 2))
+    (t nil)))
+
+;; Union of the effects every constructor argument lends the effect parameter, a lower bound on the instance's.
+(def xae-t12e-ctor-effs (ftys args (ep str) env cx acc)
+  (if (or (not (pairp ftys)) (not (pairp args)))
+    acc
+    (xae-t12e-ctor-effs (cdr ftys) (cdr args) ep env cx
+      (xae-t12e-union acc (xae-t12e-field-effs (car ftys) ep (xae-t12s-sty (car args) env cx))))))
+
+;; Static type of `(make-S a ...)` for a struct whose only parameter is an effect parameter: `#(nom s effs)` with
+;; the effects its arguments lend that parameter (a lower bound), or nil for any other call.
+(def xae-t12e-ctor-sty ((hn str) args env cx)
+  (if (not (and (fx> (len hn) 5) (equal (sub hn 0 5) "make-")))
+    nil
+    (let* ((sn (sub hn 5 (len hn)))
+           (st (xae-t12e-struct sn (xae-t12s-cx-smap cx)))
+           (ep (xae-t12e-sole-eff-param st)))
+      (if (or (null ep) (fx> (get-or (xae-t12s-cx-counts cx) hn 0) 0)
+              (not (fx= (xae-proper-list-len-loop args 0) (xae-proper-list-len-loop (at st 1) 0))))
+        nil
+        (vec 'nom sn (xae-t12e-ctor-effs (at st 1) args ep env cx nil))))))
+
+;; Nominal element type shared by every element of a container literal, effects unioned, or nil when an element
+;; is not a nominal effect type of the same struct.
+(def xae-t12e-noms-join (xs env cx acc)
+  (if (not (pairp xs))
+    acc
+    (let ((s (xae-t12s-sty (car xs) env cx)))
+      (cond
+        ((not (eq (xae-t12s-tag s) 'nom)) nil)
+        ((null acc) (xae-t12e-noms-join (cdr xs) env cx s))
+        ((equal (at s 1) (at acc 1))
+         (xae-t12e-noms-join (cdr xs) env cx (vec 'nom (at s 1) (xae-t12e-union (at acc 2) (at s 2)))))
+        (t nil)))))
+
+;; Static type of a `(vec e ...)` / `(list e ...)` literal of nominal effect values: `#(vlit nom n)` or `#(llit nom)`
+;; (flow checks only: `car` of a heterogeneous list keeps its first element's type, never this join).
+(def xae-t12e-lit-sty ((hn str) args env cx)
+  (let ((j (if (pairp args) (xae-t12e-noms-join args env cx nil) nil)))
+    (cond
+      ((null j) nil)
+      ((equal hn "vec") (vec 'vlit j (xae-proper-list-len-loop args 0)))
+      (t (vec 'llit j)))))
+
+;;; ============================================================================
+;;; Effect inference (lower bounds)
+;;; ============================================================================
+
+;; Effects every call of a builtin performs, from the capability table the runtime check uses (`xae-bi-cap-name`,
+;; mirroring the compiler's `xa-op-required-cap`): `!io`, `!fs-rw`, ... or the parts of a composite such as `io+fs-ro`.
+(def xae-t12e-bi-effs ((hn str))
+  (let ((cn (xae-bi-cap-name hn)))
+    (if (null cn) nil (xae-t12e-cap-parts cn 0 0 nil))))
+
+;; Splits a capability name on `+` into `!`-prefixed effect names.
+(def xae-t12e-cap-parts ((cn str) (start i64) (i i64) acc)
+  (cond
+    ((fx>= i (len cn)) (reverse (cons (cat "!" (sub cn start i)) acc)))
+    ((fx= (byte cn i) 43) (xae-t12e-cap-parts cn (fx+ i 1) (fx+ i 1) (cons (cat "!" (sub cn start i)) acc)))
+    (t (xae-t12e-cap-parts cn start (fx+ i 1) acc))))
+
+;; Pushes every expression of a body onto the effect-scan worklist under scope `env`.
+(def xae-t12e-push-all (xs env rem)
+  (if (not (pairp xs)) rem (xae-t12e-push-all (cdr xs) env (cons (cons (car xs) env) rem))))
+
+;; Scope with every symbol of a binder list or pattern bound as an unknown local (over-shadowing only hides calls).
+(def xae-t12e-shadow (x env)
+  (xae-t12s-bind-all-syms (list x) env))
+
+;; Scope with the name of every `let` binding bound as an unknown local.
+(def xae-t12e-shadow-bnds (bnds env)
+  (if (not (pairp bnds))
+    env
+    (let ((nm (xae-t12s-bnd-name (car bnds))))
+      (xae-t12e-shadow-bnds (cdr bnds) (if (null nm) env (put env nm nil))))))
+
+;; Pushes every `let` binding initializer onto the effect-scan worklist under scope `env`.
+(def xae-t12e-push-inits (bnds env rem)
+  (if (not (pairp bnds))
+    rem
+    (xae-t12e-push-inits (cdr bnds) env
+      (if (and (pairp (car bnds)) (pairp (cdr (car bnds)))) (cons (cons (cadr (car bnds)) env) rem) rem))))
+
+;; Pushes the bodies of `case` clauses (never their unevaluated keys) onto the effect-scan worklist.
+(def xae-t12e-push-arms (cls env rem)
+  (if (not (pairp cls))
+    rem
+    (xae-t12e-push-arms (cdr cls) env (if (pairp (car cls)) (xae-t12e-push-all (cdr (car cls)) env rem) rem))))
+
+;; Effects the head call of one form performs itself: an unshadowed effectful builtin, a top-level function with a
+;; known effect, or `funcall` / `apply` of a local whose declared `fn` type carries one.
+(def xae-t12e-head-effs ((hn str) args env cx)
+  (cond
+    ((has env hn) nil)
+    ((xae-t12s-bi-p hn env cx)
+     (if (and (or (equal hn "funcall") (equal hn "apply")) (pairp args) (symbolp (car args)))
+       (let ((s (xae-t12s-sty (car args) env cx))) (if (eq (xae-t12s-tag s) 'fnref) (at s 1) nil))
+       (xae-t12e-bi-effs hn)))
+    (t (xae-t12e-fn-effs hn cx))))
+
+;; Worklist scan collecting a lower bound on the effects evaluating the queued `(expr . scope)` items performs.
+;; Bodies of `lambda`s an expression merely creates are latent and skipped, except a `lambda` applied directly by
+;; `funcall`; quoted data, `case` keys, nested definitions and pattern-binding forms are skipped too.
+(def xae-t12e-scan (stk cx acc)
+  (if (not (pairp stk))
+    acc
+    (let* ((e (car (car stk)))
+           (env (cdr (car stk)))
+           (rem (cdr stk))
+           (hn (xae-t12s-hd e)))
+      (cond
+        ((not (pairp e)) (xae-t12e-scan rem cx acc))
+        ((null hn) (xae-t12e-scan (xae-t12e-push-all e env rem) cx acc))
+        ((has env hn) (xae-t12e-scan (xae-t12e-push-all (cdr e) env rem) cx acc))
+        ((or (xae-t12s-opaque-p hn) (xae-t12s-def-head-p hn) (equal hn "lambda") (equal hn "match")
+             (equal hn "recv-match"))
+         (xae-t12e-scan rem cx acc))
+        ((and (or (equal hn "let") (equal hn "let*") (equal hn "par-let")) (pairp (cdr e)))
+         (let ((env2 (xae-t12e-shadow-bnds (cadr e) env)))
+           (xae-t12e-scan (xae-t12e-push-inits (cadr e) (if (equal hn "let*") env2 env) (xae-t12e-push-all (cddr e) env2 rem))
+                          cx acc)))
+        ((and (or (equal hn "bind") (equal hn "mv-let")) (pairp (cdr e)) (pairp (cddr e)))
+         (xae-t12e-scan (cons (cons (nth 2 e) env) (xae-t12e-push-all (cdr (cddr e)) (xae-t12e-shadow (cadr e) env) rem))
+                        cx acc))
+        ((or (equal hn "let") (equal hn "let*") (equal hn "par-let") (equal hn "bind") (equal hn "mv-let"))
+         (xae-t12e-scan rem cx acc))
+        ((equal hn "case")
+         (xae-t12e-scan (if (pairp (cdr e)) (cons (cons (cadr e) env) (xae-t12e-push-arms (cddr e) env rem)) rem) cx acc))
+        ((and (equal hn "funcall") (xae-t12s-bi-p hn env cx) (pairp (cdr e)) (equal (xae-t12s-hd (cadr e)) "lambda")
+              (pairp (cdr (cadr e))))
+         (xae-t12e-scan (xae-t12e-push-all (xae-t12s-body (cddr (cadr e)))
+                                           (xae-t12s-bind-params (cadr (cadr e)) env cx)
+                                           (xae-t12e-push-all (cddr e) env rem))
+                        cx acc))
+        (t (xae-t12e-scan (xae-t12e-push-all (cdr e) env rem) cx
+                          (xae-t12e-union acc (xae-t12e-head-effs hn (cdr e) env cx))))))))
+
+;; Top-level definitions in program order (inside `progn`, `module` and `__xa_mod_top` wrappers).
+(def xae-t12e-top-defs (forms acc)
+  (if (not (pairp forms))
+    acc
+    (let* ((f (car forms))
+           (hn (xae-t12s-hd f)))
+      (cond
+        ((and (or (equal hn "progn") (equal hn "module")) (xae-proper-list-p f))
+         (xae-t12e-top-defs (cdr forms) (xae-t12e-top-defs (cdr f) acc)))
+        ((and (equal hn "__xa_mod_top") (fx>= (xae-proper-list-len-loop f 0) 3))
+         (xae-t12e-top-defs (cdr forms) (xae-t12e-top-defs (list (nth 2 f)) acc)))
+        ((and (xae-t12s-def-head-p hn) (not (null (xae-t12s-def-name f))))
+         (xae-t12e-top-defs (cdr forms) (cons f acc)))
+        (t (xae-t12e-top-defs (cdr forms) acc))))))
+
+;; Effects one top-level definition's body definitely performs, under the current effect table; nil for a name
+;; defined more than once or a header with effect parameters (its effect depends on the call).
+(def xae-t12e-def-effs (f cx)
+  (let* ((hinfo (xae-parse-fn-hdr (cadr f)))
+         (nm (xae-t12s-def-name f)))
+    (if (or (fx> (get-or (xae-t12s-cx-counts cx) nm 0) 1) (not (null (at hinfo 3))))
+      nil
+      (let ((cx2 (vec (str (at hinfo 0)) (at hinfo 2) (xae-t12s-cx-sigs cx) (xae-t12s-cx-smap cx)
+                      (xae-t12s-cx-counts cx) (xae-t12s-cx-effmap cx))))
+        (xae-t12e-scan (xae-t12e-push-all (xae-t12s-body (cdr (cddr f))) (xae-t12s-bind-params (nth 2 f) (map) cx2) nil)
+                       cx2 nil)))))
+
+;; One round over the top-level definitions: returns (values effmap changed).
+(def xae-t12e-effs-round (defs cx effmap (changed bool))
+  (if (not (pairp defs))
+    (values effmap changed)
+    (let* ((cx1 (vec nil (map) (xae-t12s-cx-sigs cx) (xae-t12s-cx-smap cx) (xae-t12s-cx-counts cx) effmap))
+           (nm (xae-t12s-def-name (car defs)))
+           (old (get-or effmap nm nil))
+           (new (xae-t12e-union old (xae-t12e-def-effs (car defs) cx1))))
+      (if (fx= (xae-proper-list-len-loop new 0) (xae-proper-list-len-loop old 0))
+        (xae-t12e-effs-round (cdr defs) cx effmap changed)
+        (xae-t12e-effs-round (cdr defs) cx (put effmap nm new) t)))))
+
+;; Least fixpoint of the per-definition effect lower bounds across the call graph (bounded rounds; stopping early
+;; only leaves effects out, which never refuses a program).
+(def xae-t12e-effmap (defs cx effmap (rounds i64))
+  (if (fx<= rounds 0)
+    effmap
+    (bind (m2 changed) (xae-t12e-effs-round defs cx effmap nil)
+      (if changed (xae-t12e-effmap defs cx m2 (fx- rounds 1)) m2))))
+
+;;; ============================================================================
+;;; Positive effect claims
+;;; ============================================================================
+
+;; True when an annotation makes a definite POSITIVE effect claim that the compiler's `xa-gtyp-eff-claim-p` also
+;; sees: a definite effect argument of a declared struct, a `fn` type with a definite effect clause (or a claiming
+;; result), a builtin container, nullable or handle wrapping one, or a declared struct whose fields claim one.
+(def xae-t12e-claim-p (te tps cx (depth i64)) -> bool
+  (let ((et (xae-t12s-resolve te (xae-t12s-cx-smap cx) tps 32)))
+    (cond
+      ((or (fx<= depth 0) (null et)) nil)
+      ((symbolp et) (if (has tps (xae-t12s-nm et)) nil (xae-t12e-struct-claim-p (xae-t12s-nm et) cx depth)))
+      ((not (and (pairp et) (xae-proper-list-p et) (xae-t12s-nm (car et)))) nil)
+      ((has tps (xae-t12s-hd et)) nil)
+      (t (xae-t12e-claim-app-p et (xae-t12s-hd et) tps cx depth)))))
+
+;; `xae-t12e-claim-p` for a type constructor application.
+(def xae-t12e-claim-app-p (et (hd str) tps cx (depth i64)) -> bool
+  (let ((n (xae-proper-list-len-loop (cdr et) 0)))
+    (cond
+      ((or (equal hd "fn") (equal hd "function"))
+       (cond
+         ((fx= n 3) (or (not (eq (xae-t12e-eff-of (nth 3 et)) 'unk)) (xae-t12e-claim-p (nth 2 et) tps cx (fx- depth 1))))
+         ((fx= n 2) (xae-t12e-claim-p (nth 2 et) tps cx (fx- depth 1)))
+         (t nil)))
+      ((or (equal hd "vec") (equal hd "list") (equal hd "pvec") (equal hd "?") (equal hd "pid"))
+       (and (fx>= n 1) (xae-t12e-claim-p (cadr et) tps cx (fx- depth 1))))
+      ((equal hd "map") (and (fx= n 2) (xae-t12e-claim-p (nth 2 et) tps cx (fx- depth 1))))
+      ((vecp (xae-t12e-struct hd (xae-t12s-cx-smap cx)))
+       (or (xae-t12e-pos-eff-arg-p hd (cdr et) 0 (xae-t12s-cx-smap cx)) (xae-t12e-struct-claim-p hd cx depth)))
+      (t nil))))
+
+;; True when some definite effect argument (`!pure`, a capability or a capability list) of `(S a0 a1 ...)` sits at a
+;; parameter of struct `S` that occurs in a positive position of its fields: an effect parameter used only where the
+;; holder supplies values (a callback's parameter) makes no positive claim, as in the compiler's variance rule.
+(def xae-t12e-pos-eff-arg-p ((sn str) args (idx i64) smap) -> bool
+  (cond
+    ((not (pairp args)) nil)
+    ((and (or (symbolp (car args)) (pairp (car args))) (not (eq (xae-t12e-eff-of (car args)) 'unk))
+          (car (xae-t12e-param-pol sn idx smap 6)))
+     t)
+    (t (xae-t12e-pos-eff-arg-p sn (cdr args) (fx+ idx 1) smap))))
+
+;; Polarity of parameter `idx` of declared struct `sn` across its field types, as `(positive-p . negative-p)`: a field
+;; reads positively, a function type's parameters flip, its result and effect keep the polarity, builtin containers
+;; keep it, a nested declared struct applies its own parameter's polarity, and any other type constructor is not
+;; looked into (no occurrence). Depth-bounded; an unknown struct or index is `(nil . nil)`.
+(def xae-t12e-param-pol ((sn str) (idx i64) smap (depth i64))
+  (let ((st (xae-t12e-struct sn smap)))
+    (if (or (fx<= depth 0) (not (vecp st)) (fx>= idx (xae-proper-list-len-loop (at st 0) 0)))
+      (cons nil nil)
+      (xae-t12e-occ (xae-t12e-push-pol (at st 1) t nil) (nth idx (at st 0)) smap depth (cons nil nil)))))
+
+;; Pushes each type of a list onto the polarity worklist with polarity `pol`.
+(def xae-t12e-push-pol (xs (pol bool) rem)
+  (if (not (pairp xs)) rem (xae-t12e-push-pol (cdr xs) pol (cons (cons (car xs) pol) rem))))
+
+;; Pushes the arguments of a nested declared struct application, each with the polarity its parameter has there.
+(def xae-t12e-push-nested ((sn str) args (idx i64) (pol bool) smap (depth i64) rem)
+  (if (not (pairp args))
+    rem
+    (let* ((pp (xae-t12e-param-pol sn idx smap (fx- depth 1)))
+           (r1 (if (car pp) (cons (cons (car args) pol) rem) rem))
+           (r2 (if (cdr pp) (cons (cons (car args) (not pol)) r1) r1)))
+      (xae-t12e-push-nested sn (cdr args) (fx+ idx 1) pol smap depth r2))))
+
+;; Worklist of `(type . positive-p)` items accumulating whether parameter `target` occurs positively / negatively.
+(def xae-t12e-occ (stk target smap (depth i64) acc)
+  (if (not (pairp stk))
+    acc
+    (let* ((ty (car (car stk)))
+           (pol (cdr (car stk)))
+           (rem (cdr stk))
+           (hd (xae-t12s-hd ty)))
+      (cond
+        ((symbolp ty)
+         (xae-t12e-occ rem target smap depth
+           (if (equal (xae-t12s-nm ty) target) (if pol (cons t (cdr acc)) (cons (car acc) t)) acc)))
+        ((not (and (pairp ty) (xae-proper-list-p ty))) (xae-t12e-occ rem target smap depth acc))
+        ((null hd) (xae-t12e-occ (xae-t12e-push-pol ty pol rem) target smap depth acc))
+        ((or (equal hd "fn") (equal hd "function"))
+         (xae-t12e-occ (xae-t12e-push-pol (if (pairp (cdr ty)) (cddr ty) nil) pol
+                         (xae-t12e-push-pol (if (pairp (cdr ty)) (cadr ty) nil) (not pol) rem))
+                       target smap depth acc))
+        ((or (equal hd "vec") (equal hd "list") (equal hd "pvec") (equal hd "?") (equal hd "map") (equal hd "or"))
+         (xae-t12e-occ (xae-t12e-push-pol (cdr ty) pol rem) target smap depth acc))
+        ((vecp (xae-t12e-struct hd smap))
+         (xae-t12e-occ (xae-t12e-push-nested hd (cdr ty) 0 pol smap depth rem) target smap depth acc))
+        (t (xae-t12e-occ rem target smap depth acc))))))
+
+;; True when a declared struct's own field types make a definite positive claim (its own parameters claim nothing).
+(def xae-t12e-struct-claim-p (nm cx (depth i64)) -> bool
+  (let ((st (if (null nm) nil (xae-t12e-struct nm (xae-t12s-cx-smap cx)))))
+    (and (vecp st) (xae-t12e-fields-claim-p (at st 1) (xae-t12e-tpset (at st 0) (map)) cx (fx- depth 1)))))
+
+;; Set of a struct header's parameter names.
+(def xae-t12e-tpset (ps acc)
+  (if (not (pairp ps)) acc (xae-t12e-tpset (cdr ps) (if (null (car ps)) acc (put acc (car ps) t)))))
+
+;; True when some field type makes a definite positive claim.
+(def xae-t12e-fields-claim-p (ftys tps cx (depth i64)) -> bool
+  (cond
+    ((not (pairp ftys)) nil)
+    ((xae-t12e-claim-p (car ftys) tps cx depth) t)
+    (t (xae-t12e-fields-claim-p (cdr ftys) tps cx depth))))
+
+;;; ============================================================================
+;;; Flow checks
+;;; ============================================================================
+
+;; True when nominal source `s` (`#(nom n effs)`) with a non-empty effect lower bound meets a target that resolves
+;; to the same struct applied to `!pure`.
+(def xae-t12e-nom-pure-bad-p (te tps s cx) -> bool
+  (let ((et (xae-t12s-resolve te (xae-t12s-cx-smap cx) tps 32)))
+    (and (eq (xae-t12s-tag s) 'nom) (not (null (at s 2)))
+         (pairp et) (xae-proper-list-p et) (fx= (xae-proper-list-len-loop et 0) 2)
+         (equal (xae-t12s-hd et) (at s 1)) (not (has tps (at s 1))) (null (xae-t12e-eff-of (cadr et)))
+         (not (eq (xae-t12e-eff-of (cadr et)) 'unk))
+         (car (xae-t12e-param-pol (at s 1) 0 (xae-t12s-cx-smap cx) 6)))))
+
+;; Element type of a resolved `(vec T ...)` / `(list T)` target with head `hd`, or nil.
+(def xae-t12e-elem-of (te tps cx (hd str))
+  (let ((et (xae-t12s-resolve te (xae-t12s-cx-smap cx) tps 32)))
+    (if (and (pairp et) (xae-proper-list-p et) (equal (xae-t12s-hd et) hd) (pairp (cdr et))
+             (or (equal hd "vec") (null (cddr et))))
+      (cadr et)
+      nil)))
+
+;; Element type of a source container type: a vector or list literal's join, or a declared container's element.
+(def xae-t12e-src-elem (s)
+  (let ((tg (xae-t12s-tag s)))
+    (cond
+      ((or (eq tg 'vlit) (eq tg 'llit) (eq tg 'lst)) (at s 1))
+      ((and (eq tg 'bare) (fx> (len s) 3)) (at s 3))
+      ((and (eq tg 'vn) (fx> (len s) 4)) (at s 4))
+      (t nil))))
+
+;; Display of a source type for an effect-flow diagnostic, `(vec (router !io))` style.
+(def xae-t12e-src-disp (s) -> str
+  (let ((tg (xae-t12s-tag s)))
+    (cond
+      ((eq tg 'nom) (xae-t12e-nom-disp s))
+      ((eq tg 'vlit) (cat "(vec " (xae-t12e-nom-disp (at s 1)) ")"))
+      ((or (eq tg 'llit) (eq tg 'lst)) (cat "(list " (xae-t12e-src-disp (at s 1)) ")"))
+      ((eq tg 'any) "any")
+      (t (xae-t12s-disp s)))))
+
+;; True when a source value carrying a definite effect cannot flow into the target: a nominal effect value, or a
+;; vector / list whose nominal elements carry one, against the same struct applied to `!pure`.
+(def xae-t12e-eff-src-bad-p (te tps s cx) -> bool
+  (let ((tg (xae-t12s-tag s)))
+    (cond
+      ((eq tg 'nom) (xae-t12e-nom-pure-bad-p te tps s cx))
+      ((or (eq tg 'vlit) (eq tg 'bare) (eq tg 'vn))
+       (let ((el (xae-t12e-elem-of te tps cx "vec")))
+         (and (not (null el)) (xae-t12e-nom-pure-bad-p el tps (xae-t12e-src-elem s) cx))))
+      ((or (eq tg 'llit) (eq tg 'lst))
+       (let ((el (xae-t12e-elem-of te tps cx "list")))
+         (and (not (null el)) (xae-t12e-nom-pure-bad-p el tps (xae-t12e-src-elem s) cx))))
+      (t nil))))
+
+;; Display of a target annotation: call-site length and type parameters print as `_`, and a bare declared struct
+;; prints as `struct:<name>`, as in the compiler's diagnostics.
+(def xae-t12e-tgt-disp (te tps cx (call bool)) -> str
+  (let ((et (xae-t12s-resolve te (xae-t12s-cx-smap cx) tps 32)))
+    (cond
+      ((and (symbolp et) (not (has tps (xae-t12s-nm et))) (vecp (xae-t12e-struct (xae-t12s-nm et) (xae-t12s-cx-smap cx))))
+       (cat "struct:" (xae-t12s-nm et)))
+      ((null et) (xae-t12s-fmt te))
+      (call (xae-t12s-fmt (xae-t12s-subst et (xae-t12e-under-map (map-keys tps) (map)))))
+      (t (xae-t12s-fmt et)))))
+
+;; Maps each type parameter name to the `_` placeholder.
+(def xae-t12e-under-map (ks acc)
+  (if (not (pairp ks)) acc (xae-t12e-under-map (cdr ks) (put acc (car ks) '_))))
+
+;; Error text when source type `s` cannot flow into target annotation `te` for an effect reason, else nil: a value
+;; with a definite effect against a `!pure` claim, or a definitely-`any` value against any definite positive claim.
+(def xae-t12e-flow-bad (te tps s cx (call bool))
+  (cond
+    ((or (null te) (null s)) nil)
+    ((eq (xae-t12s-tag s) 'any)
+     (if (xae-t12e-claim-p te tps cx 8) (cat "expected " (xae-t12e-tgt-disp te tps cx call) ", got any") nil))
+    ((xae-t12e-eff-src-bad-p te tps s cx)
+     (cat "expected " (xae-t12e-tgt-disp te tps cx call) ", got " (xae-t12e-src-disp s)))
+    (t nil)))
+
+;; Definite effect set of a target that resolves to a `fn` type with a definite effect clause (nil for `!pure`),
+;; or `unk` for every other target.
+(def xae-t12e-fn-eff (te tps cx)
+  (let ((et (xae-t12s-resolve te (xae-t12s-cx-smap cx) tps 32)))
+    (if (and (pairp et) (xae-proper-list-p et) (or (equal (xae-t12s-hd et) "fn") (equal (xae-t12s-hd et) "function"))
+             (fx= (xae-proper-list-len-loop et 0) 4))
+      (xae-t12e-eff-of (nth 3 et))
+      'unk)))
+
+;; Checks one call argument of static type `s` against parameter annotation `te`. A `fn` parameter with a definite
+;; effect clause refuses a definitely-`any` value, and a pure one also a function with a definite effect, with the
+;; compiler's capability diagnostics; every other target goes through `xae-t12e-flow-bad`.
+(def xae-t12e-chk-arg ((callee str) te tps s cx)
+  (let ((fe (if (null te) 'unk (xae-t12e-fn-eff te tps cx))))
+    (cond
+      ((null te) t)
+      ((eq fe 'unk)
+       (let ((bad (xae-t12e-flow-bad te tps s cx t)))
+         (if (null bad) t (xae-t12s-fail cx (cat "argument to " callee " " bad)))))
+      ((eq (xae-t12s-tag s) 'any)
+       (xae-raise (cat "Capability error in " (xae-t12s-cx-fn cx) ": polymorphic or dynamic effect argument to " callee
+                       " exceeds expected " (xae-t12e-eff-disp fe))))
+      ((and (null fe) (eq (xae-t12s-tag s) 'fnref) (not (null (at s 1))))
+       (xae-raise (cat "Capability error in " (xae-t12s-cx-fn cx) ": argument to " callee " has effect "
+                       (xae-t12e-eff-disp (at s 1)) " exceeding expected ()")))
+      (t t))))
+
+;; Constructor signatures for structs without parameters: `make-<s>` takes the declared field types in order
+;; (a generic struct's fields mention its parameters, so its constructor is not checked this way).
+(def xae-t12e-ctor-sigs (ks smap counts sigs)
+  (if (not (pairp ks))
+    sigs
+    (let* ((st (xae-t12e-struct (car ks) smap))
+           (cn (cat "make-" (car ks))))
+      (xae-t12e-ctor-sigs (cdr ks) smap counts
+        (if (and (vecp st) (null (at st 0)) (not (has sigs cn)) (fx= (get-or counts cn 0) 0))
+          (put sigs cn (vec (map) (xae-t12s-param-stys (xae-t12e-pseudo-params (at st 1) nil) smap (map) nil)
+                            nil (xae-proper-list-len-loop (at st 1) 0) (at st 1)))
+          sigs)))))
+
+;; Field types as `(f T)` pseudo parameter specs, for `xae-t12s-param-stys`.
+(def xae-t12e-pseudo-params (ftys acc)
+  (if (not (pairp ftys)) (reverse acc) (xae-t12e-pseudo-params (cdr ftys) (cons (list 'f (car ftys)) acc))))
+
+;;; ============================================================================
+;;; Higher-order calls of known callees
+;;; ============================================================================
+
+;; Raw parameter annotations and type-parameter set of a callee form whose signature is certain: an unshadowed
+;; top-level definition (or generated constructor) name, or a `lambda` literal with a positional parameter list.
+(def xae-t12e-callee-ptes (f env cx)
+  (cond
+    ((symbolp f)
+     (let* ((nm (xae-t12s-nm f))
+            (sig (if (or (null nm) (has env nm)) nil (get (xae-t12s-cx-sigs cx) nm))))
+       (if (vecp sig) (cons (at sig 4) (at sig 0)) nil)))
+    ((and (equal (xae-t12s-hd f) "lambda") (not (has env "lambda")) (pairp (cdr f))
+          (not (xae-t12s-variadic-p (cadr f))))
+     (cons (xae-t12-raw-param-tys (cadr f) nil) (xae-t12s-cx-tps cx)))
+    (t nil)))
+
+;; Checks each argument against the matching parameter annotation for the effect-claim rules only.
+(def xae-t12e-chk-each ((callee str) ptes tps args env cx)
+  (if (or (not (pairp ptes)) (not (pairp args)))
+    t
+    (progn
+      (xae-t12e-chk-arg callee (car ptes) tps (xae-t12s-sty (car args) env cx) cx)
+      (xae-t12e-chk-each callee (cdr ptes) tps (cdr args) env cx))))
+
+;; Checks `(funcall f a ...)` of a callee with a certain signature against its parameters' effect claims, reporting
+;; the compiler's `argument to funcall` / `argument to apply` diagnostics.
+(def xae-t12e-chk-funcall ((callee str) f args env cx)
+  (let ((pr (xae-t12e-callee-ptes f env cx)))
+    (if (or (null pr) (not (fx= (xae-proper-list-len-loop (car pr) 0) (xae-proper-list-len-loop args 0))))
+      t
+      (xae-t12e-chk-each callee (car pr) (cdr pr) args env cx))))
+
+;; Checks `(apply f a ... (list b ...))` whose spread argument is a literal list, as the call it spreads into.
+(def xae-t12e-chk-apply (f rest env cx)
+  (let ((lst (xae-t12s-last rest)))
+    (if (and (equal (xae-t12s-hd lst) "list") (not (has env "list")) (xae-proper-list-p lst))
+      (xae-t12e-chk-funcall "apply" f (append (xae-t12e-butlast rest nil) (cdr lst)) env cx)
+      t)))
+
+;; All but the last element of a non-empty proper list.
+(def xae-t12e-butlast (xs acc)
+  (if (not (pairp (cdr xs))) (reverse acc) (xae-t12e-butlast (cdr xs) (cons (car xs) acc))))

@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,notc
+;; regress: modes=o1,o2,gc64k,eval,notc
 ;; Wave-T15: a two-parameter trait with two concrete impls; calls determined by the argument and the expected type.
 (trait (Convert a b)
   (convert ((x a)) -> b))

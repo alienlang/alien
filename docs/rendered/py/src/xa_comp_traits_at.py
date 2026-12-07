@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 111 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 112 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -682,20 +682,27 @@ def xa_trat_collect_projs(stk, tps, ctx, seen, acc):
         return xa_trat_collect_projs(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), tps, ctx, seen, acc)
 
 # Adds each synthetic parameter of `projs` (not fixed by an equality constraint) to the abstract mode map with the
-# bounds its associated type declares, returning `(mode-map . header-symbols)`.
+# bounds its associated type declares, returning `(mode-map . header-symbols)`. A projection that normalized to a
+# plain type (the binding of the parameterized impl a default method's check copy belongs to) needs none.
 def xa_trat_add_skolems(projs, tps, ctx, hs):
     if (projs is None):
         return cons(tps, reverse(hs))
+    elif (pairp(head(projs)) is None):
+        return xa_trat_add_skolems(tail(projs), tps, ctx, hs)
     else:
-        p = head(projs)
-        eh = xa_avl_get(" ?eqs", tps)
-        fixed = (xa_trat_eq_lookup(xa_tr_ty_key(p), tail(eh)) if al_truthy(eh) else None)
-        nm = xa_trat_skolem_name(p)
-        bs = xa_trat_assoc_bounds(string_downcase(str(head(p))), ctx)
-        if (al_truthy(fixed) or al_truthy(xa_str_in_list_p(nm, xa_trat_sym_names(hs, None)))):
-            return xa_trat_add_skolems(tail(projs), tps, ctx, hs)
-        else:
-            return xa_trat_add_skolems(tail(projs), xa_avl_put(nm, bs, tps), ctx, cons(string_to_symbol(nm), hs))
+        return xa_trat_add_skolems_1(projs, tps, ctx, hs)
+
+# One projection of `xa-trat-add-skolems`.
+def xa_trat_add_skolems_1(projs, tps, ctx, hs):
+    p = head(projs)
+    eh = xa_avl_get(" ?eqs", tps)
+    fixed = (xa_trat_eq_lookup(xa_tr_ty_key(p), tail(eh)) if al_truthy(eh) else None)
+    nm = xa_trat_skolem_name(p)
+    bs = xa_trat_assoc_bounds(string_downcase(str(head(p))), ctx)
+    if (al_truthy(fixed) or al_truthy(xa_str_in_list_p(nm, xa_trat_sym_names(hs, None)))):
+        return xa_trat_add_skolems(tail(projs), tps, ctx, hs)
+    else:
+        return xa_trat_add_skolems(tail(projs), xa_avl_put(nm, bs, tps), ctx, cons(string_to_symbol(nm), hs))
 
 # Lowercase names of a symbol list.
 def xa_trat_sym_names(xs, acc):
@@ -1446,15 +1453,16 @@ def xa_trmp_gen_ident(txt):
 
 # `CAP_EXPORT __xat_gid:<fn> <identity>` object lines for every compiler-generated (`__xat_`) function of a unit:
 # the generated-body identity the linker requires to agree before it folds two units' definitions of one
-# generated symbol (carried in the CAP_EXPORT table under a name no function can take).
-def xa_trmp_fmt_gen_idents(names, funs, sigs, objid, acc):
+# generated symbol (carried in the CAP_EXPORT table under a name no function can take). `gctx` is the identity
+# context of `xa-trxu-gid-ctx`, which gives the members of a recursive generated group their group identity.
+def xa_trmp_fmt_gen_idents(names, funs, gctx, objid, acc):
     if (names is None):
         return acc
     else:
         nm = head(names)
         low = string_downcase(nm)
         hit = (xa_sb_get(nm, funs) if (string_find(low, "__xat_", 0) >= 0) else None)
-        return xa_trmp_fmt_gen_idents(tail(names), funs, sigs, objid, (
+        return xa_trmp_fmt_gen_idents(tail(names), funs, gctx, objid, (
             acc
             if (hit is None)
             else cons(
@@ -1462,7 +1470,7 @@ def xa_trmp_fmt_gen_idents(names, funs, sigs, objid, acc):
                     "CAP_EXPORT ",
                     xa_xao_esc(("__xat_gid:" + low)),
                     " ",
-                    str(xa_trmp_gid_of(nm, hit, sigs, objid)),
+                    str(xa_trxu_gid(nm, hit, gctx, objid)),
                     "\n"
                 ),
                 acc
@@ -1489,7 +1497,7 @@ def xa_trmp_trait_meta_head_p(mh):
 
 # XAO1 CAP_EXPORT lines of a unit's public functions followed by its generated-body identities.
 def xa_trmp_fmt_cap_gid(pubs, mod, objid, acc):
-    return xa_trmp_fmt_gen_idents(xa_cmod_xcmfunord(mod), xa_cmod_xcmfuns(mod), xa_trmp_gid_sigs(mod), objid, xa_xao_fmt_cap_exports(pubs, mod, acc))
+    return xa_trmp_fmt_gen_idents(xa_cmod_xcmfunord(mod), xa_cmod_xcmfuns(mod), xa_trxu_gid_ctx(xa_cmod_xcmfunord(mod), xa_cmod_xcmfuns(mod), xa_trmp_gid_sigs(mod), objid), objid, xa_xao_fmt_cap_exports(pubs, mod, acc))
 
 # Function signature table of a unit (`xa-cmod-typtbl`), whose parameter and return types join each identity.
 def xa_trmp_gid_sigs(mod):
@@ -1501,22 +1509,18 @@ def xa_trmp_gid_sigs(mod):
 
 # XAO7 CAP_EXPORT map of a unit: its public functions' capability masks plus its generated-body identities.
 def xa_trmp_cexp_gid(pubs, mod, objid):
-    return xa_trmp_gen_ident_put(xa_cmod_xcmfunord(mod), xa_cmod_xcmfuns(mod), xa_trmp_gid_sigs(mod), objid, xa_xao6_collect_cexp(pubs, mod, {}))
+    return xa_trmp_gen_ident_put(xa_cmod_xcmfunord(mod), xa_cmod_xcmfuns(mod), xa_trxu_gid_ctx(xa_cmod_xcmfunord(mod), xa_cmod_xcmfuns(mod), xa_trmp_gid_sigs(mod), objid), objid, xa_xao6_collect_cexp(pubs, mod, {}))
 
 # Puts the generated-body identity of every compiler-generated (`__xat_`) function of a unit into an XAO7
 # CAP_EXPORT map under `__xat_gid:<fn>` (the binary-object twin of `xa-trmp-fmt-gen-idents`).
-def xa_trmp_gen_ident_put(names, funs, sigs, objid, mp):
+def xa_trmp_gen_ident_put(names, funs, gctx, objid, mp):
     if (names is None):
         return mp
     else:
         nm = head(names)
         low = string_downcase(nm)
         hit = (xa_sb_get(nm, funs) if (string_find(low, "__xat_", 0) >= 0) else None)
-        return xa_trmp_gen_ident_put(tail(names), funs, sigs, objid, (
-            mp
-            if (hit is None)
-            else map_put(mp, ("__xat_gid:" + low), xa_trmp_gid_of(nm, hit, sigs, objid))
-        ))
+        return xa_trmp_gen_ident_put(tail(names), funs, gctx, objid, (mp if (hit is None) else map_put(mp, ("__xat_gid:" + low), xa_trxu_gid(nm, hit, gctx, objid))))
 
 # The part of a compiled function record that describes the function itself: its arity, parameters and body,
 # without the unit-local function index that leads the record.

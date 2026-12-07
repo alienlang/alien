@@ -1667,9 +1667,11 @@ pub fn xae_t12_chk_aliases(forms: Val, smap: Val, rtab: Val) -> Val {
 }
 
 /// Runs the Wave-T12 static audits over a whole expanded program, after type declarations are prescanned and
-/// every annotation has already been validated.
+/// every annotation has already been validated. The singleton-symbol and length-variable flow checks
+/// (`xae-t12s-program`, tools/eval/xa_eval_t12s.aln) run last.
 pub fn xae_t12_static_program(forms: Val, smap: Val) -> Val {
     xae_t12_chk_aliases(forms, smap, xae_t12_collect_ref_aliases(forms, smap, HashMap::new()));
-    xae_t12_walk_list(forms, HashMap::new(), xae_t12_collect_noms(forms, HashMap::new(), smap), smap, xae_t12_collect_fsigs(forms, HashMap::new()))
+    xae_t12_walk_list(forms, HashMap::new(), xae_t12_collect_noms(forms, HashMap::new(), smap), smap, xae_t12_collect_fsigs(forms, HashMap::new()));
+    xae_t12s_program(forms, smap)
 }
 

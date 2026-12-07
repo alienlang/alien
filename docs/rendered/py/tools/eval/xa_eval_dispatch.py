@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 18 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 19 fns, 0 structs | 7 effectful]
 # effects: sys-exec=1, xa-jit-call=1, spawn=1, pmap=1, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -601,9 +601,17 @@ def xae_dispatch_strbuf(bname: str, args: list[Any], genv: Any):
     else:
         return xae_unwrap_guard_mv(r)
 
-# Top-level builtin dispatcher guarding leaf effectful and host-throwing builtins with xa-try while keeping recursion unclamped.
+# Top-level builtin dispatcher guarding leaf effectful and host-throwing builtins with xa-try while keeping recursion
+# unclamped. An effectful builtin first checks the running function's capability context (`xae-caps-check`).
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_dispatch_builtin(bname, arg_vals, genv):
+    xae_caps_check(bname, arg_vals, genv)
+    return xae_dispatch_builtin_go(bname, arg_vals, genv)
+
+# Builtin dispatch proper, after the capability check.
+# local
+# !caps: (!io !fs !net !exec !actors !jit !try)
+def xae_dispatch_builtin_go(bname, arg_vals, genv):
     __xar_case_k = bname
     if al_equal(__xar_case_k, sym("funcall")):
         return xae_b_funcall(arg_vals, genv)
@@ -626,7 +634,8 @@ def xae_dispatch_builtin(bname, arg_vals, genv):
     elif al_equal(__xar_case_k, sym("pmap")):
         return xae_b_pmap(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("xa-try")):
-        return xae_b_xa_try(arg_vals, genv)
+        v, ng = xae_b_xa_try(arg_vals, genv)
+        return (v, xae_genv_with_caps(ng, xae_genv_caps(genv)))
     elif al_equal(__xar_case_k, sym("pmap-vec")):
         return xae_b_pmap_vec(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("pfold")):
@@ -981,7 +990,8 @@ def xae_make_env_ex(is_child: bool) -> list[Any]:
         0,
         0,
         0,
-        None
+        None,
+        xae_caps_all()
     ]
 
 # Removes a list of keys from a map (used to strip impure builtins from macro environments).

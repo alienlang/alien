@@ -1362,6 +1362,7 @@
                                 (and (equal mh "__xa_tgen_meta")
                                      (xa-tgx-valid-meta-p m))
                                 (and (equal mh "__xa_tgen_none") (xa-tgx-valid-none-p m))
+                                (and (xa-trxu-meta-p m) (xa-trxu-valid-meta-p m))
                                 (and (equal mh "__xa_xif_feat") (equal (cdr m) (list "t15"))))))))
             (xa-xao-chk-ifitems (cdr xs))
             (error "Malformed XAO interface meta item")))

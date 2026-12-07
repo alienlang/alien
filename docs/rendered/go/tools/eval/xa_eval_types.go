@@ -3933,6 +3933,8 @@ func xaeT15InferCallRawTy(h string, args any, env any, ctx any) any {
 			return ((!(alEqual(own, ""))) && alEqual(alGet(smap, alSym(alCat("__typ_decl:", own))), 0))
 		}()) {
 			return alSym(xaeXatDvarOwner(alSym(h), smap))
+		} else if alTruthy(xaeT15rRawHookP(h, smap)) {
+			return xaeT15rRawHook(h, args, env, ctx)
 		} else if alEqual(h, "list") {
 			u := xaeT15UniformRawTy(args, env, ctx, nil)
 			if (u == nil) {
