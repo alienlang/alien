@@ -236,10 +236,15 @@ static inline __m512 rt_cfo_exp_neg_ps(__m512 d) {
 /* Stable logistic sigmoid; lanes with |g| > 87 saturate to exactly 0 or 1. */
 static inline __m512 rt_cfo_sigmoid_ps(__m512 g) {
     const __m512 one = _mm512_set1_ps(1.0f);
-    __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(g), _mm512_set1_epi32(0x7fffffff)));
+    const __m512i vabs = _mm512_set1_epi32(0x7fffffff);
+    const __m512i vinf = _mm512_set1_epi32(0x7f800000);
+    __m512i gi = _mm512_castps_si512(g);
+    __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(gi, vabs));
     __m512 e = rt_cfo_exp_neg_ps(_mm512_sub_ps(_mm512_setzero_ps(), ax));
     __m512 inv = _mm512_div_ps(one, _mm512_add_ps(one, e));
-    __mmask16 neg = _mm512_cmp_ps_mask(g, _mm512_setzero_ps(), _CMP_LT_OQ);
+    /* Sign bit from integer bits: Clang lowers _CMP_LT_OQ to signaling vcmpltps on NaN. */
+    __mmask16 neg = (__mmask16)(_mm512_cmplt_epi32_mask(gi, _mm512_setzero_si512())
+                                & ~rt_cfo_nan_mask_ps(g, vabs, vinf));
     return _mm512_mask_mov_ps(inv, neg, _mm512_mul_ps(e, inv));
 }
 #endif
