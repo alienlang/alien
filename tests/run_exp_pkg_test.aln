@@ -246,7 +246,8 @@
 ;;;   geodesy  Pure ellipsoid, geodesic and projection oracles, 4-mode SHA-256 parity, and 51,200 edge trials per heap size.
 ;;;   tsa     Exact ARIMA, GJR-GARCH, VAR and diagnostic oracles; four-mode SHA-256 and 51,200 edge trials.
 ;;;   nfilt   Nonlinear Gaussian, particle and interacting multiple-model filters.
-;;;   ssm     Gaussian filter, smoother, diffuse, forecast and fit oracles with 51,200 bounded edge trials per heap size.
+;;;   ssm     Gaussian filter, smoother, diffuse, forecast and fit oracles with 51,200 bounded edge trials per heap size,
+;;;           plus R77 diffuse-rank and noiseless-residue regressions in every mode and on AArch64.
 
 ;;;   xlsx  exp.xlsx, exp.xlsx_write and exp.xlsx_formula pure OOXML .xlsx reader/writer and formula DAG evaluator:
 ;;;         zero-caps strict compile checks, pure unit/round-trip/formula suite (tests/exp_xlsx_test.aln, --strict-types
@@ -5191,9 +5192,9 @@
     (scicomp-compiles repo-dir alien tmp-dir (list "ssm_kalman" "ssm_smoother" "ssm_fit"))
     (transcript-parity repo-dir alien tmp-dir "exp_ssm_kalman" "tests/exp_ssm_kalman_test.aln")
     (transcript-parity repo-dir alien tmp-dir "exp_ssm_kalman review regressions" "tests/exp_ssm_kalman_review_test.aln")
-    (run-modes repo-dir alien "exp_ssm R77 diffuse residue regressions" "tests/exp_ssm_kalman_r77_regress_test.aln"
+    (run-modes repo-dir alien "exp_ssm R77 diffuse and noiseless residue regressions" "tests/exp_ssm_kalman_r77_regress_test.aln"
       (list "--strict-types" "--caps" "none") "SSM_R77_OK" (all-modes))
-    (transcript-parity repo-dir alien tmp-dir "exp_ssm R77 diffuse residue regressions" "tests/exp_ssm_kalman_r77_regress_test.aln")
+    (transcript-parity repo-dir alien tmp-dir "exp_ssm R77 residue regressions" "tests/exp_ssm_kalman_r77_regress_test.aln")
     (ssm-edge repo-dir alien tmp-dir)))
 
 ;; Exercises parser forgeries, wide integers and a 50,000-particle bank under both native heap sizes.
