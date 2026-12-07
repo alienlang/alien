@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 26 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 27 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -10873,6 +10873,278 @@ func xavAirNegGroup44() []any {
 	}
 }
 
+// Negative suite group 45 (tail-call result typing: a raw `f64` or empty return cannot take the result of a
+// ret-guarded or tagged-val tail call, and direct and module-defined tailcall.rt callees must return the caller's types).
+// local
+func xavAirNegGroup45() []any {
+	return []any{
+		alCons("air-neg-tcclo-guard-raw-f64-ret", []any{
+			alSym("air-module"),
+			alSym("m"),
+			[]any{
+				alSym("func"),
+				alSym("f"),
+				[]any{[]any{alSym("c"), alSym("val")}, []any{alSym("x"), alSym("val")}},
+				alSym("->"),
+				[]any{alSym("f64")},
+				[]any{
+					alSym("block"),
+					alSym("entry"),
+					[]any{[]any{alSym("c"), alSym("val")}, []any{alSym("x"), alSym("val")}},
+					[]any{
+						alSym("tailcall.clo"),
+						alSym("c"),
+						alSym("x"),
+						[]any{alSym("attr"), alSym("ret-guard"), "f64"},
+						[]any{alSym("attr"), alSym("pure"), true},
+					},
+				},
+			},
+		}),
+		alCons("air-neg-tcclo-raw-f64-ret", []any{
+			alSym("air-module"),
+			alSym("m"),
+			[]any{
+				alSym("func"),
+				alSym("f"),
+				[]any{[]any{alSym("c"), alSym("val")}, []any{alSym("x"), alSym("val")}},
+				alSym("->"),
+				[]any{alSym("f64")},
+				[]any{
+					alSym("block"),
+					alSym("entry"),
+					[]any{[]any{alSym("c"), alSym("val")}, []any{alSym("x"), alSym("val")}},
+					[]any{alSym("tailcall.clo"), alSym("c"), alSym("x"), []any{alSym("attr"), alSym("pure"), true}},
+				},
+			},
+		}),
+		alCons("air-neg-tcrt-funcall-raw-f64-ret", []any{
+			alSym("air-module"),
+			alSym("m"),
+			[]any{
+				alSym("func"),
+				alSym("f"),
+				[]any{[]any{alSym("c"), alSym("val")}, []any{alSym("x"), alSym("val")}},
+				alSym("->"),
+				[]any{alSym("f64")},
+				[]any{
+					alSym("block"),
+					alSym("entry"),
+					[]any{[]any{alSym("c"), alSym("val")}, []any{alSym("x"), alSym("val")}},
+					[]any{alSym("tailcall.rt"), []any{alSym("sym"), alSym("rt_b_funcall")}, alSym("c"), alSym("x")},
+				},
+			},
+		}),
+		alCons("air-neg-tcrt-apply-guard-raw-f64-ret", []any{
+			alSym("air-module"),
+			alSym("m"),
+			[]any{
+				alSym("func"),
+				alSym("f"),
+				[]any{[]any{alSym("c"), alSym("val")}, []any{alSym("x"), alSym("val")}},
+				alSym("->"),
+				[]any{alSym("f64")},
+				[]any{
+					alSym("block"),
+					alSym("entry"),
+					[]any{[]any{alSym("c"), alSym("val")}, []any{alSym("x"), alSym("val")}},
+					[]any{
+						alSym("tailcall.rt"),
+						[]any{alSym("sym"), alSym("rt_b_apply")},
+						alSym("c"),
+						alSym("x"),
+						[]any{alSym("attr"), alSym("ret-guard"), "f64"},
+					},
+				},
+			},
+		}),
+		alCons("air-neg-tc-val-callee-raw-f64-ret", []any{
+			alSym("air-module"),
+			alSym("m"),
+			[]any{
+				alSym("func"),
+				alSym("g"),
+				[]any{[]any{alSym("y"), alSym("val")}},
+				alSym("->"),
+				[]any{alSym("val")},
+				[]any{
+					alSym("block"),
+					alSym("entry"),
+					[]any{[]any{alSym("y"), alSym("val")}},
+					[]any{alSym("ret"), alSym("y")},
+				},
+			},
+			[]any{
+				alSym("func"),
+				alSym("f"),
+				[]any{[]any{alSym("x"), alSym("val")}},
+				alSym("->"),
+				[]any{alSym("f64")},
+				[]any{
+					alSym("block"),
+					alSym("entry"),
+					[]any{[]any{alSym("x"), alSym("val")}},
+					[]any{alSym("tailcall"), []any{alSym("sym"), alSym("g")}, alSym("x")},
+				},
+			},
+		}),
+		alCons("air-neg-tc-raw-f64-callee-val-ret", []any{
+			alSym("air-module"),
+			alSym("m"),
+			[]any{
+				alSym("func"),
+				alSym("g"),
+				[]any{[]any{alSym("y"), alSym("f64")}},
+				alSym("->"),
+				[]any{alSym("f64")},
+				[]any{
+					alSym("block"),
+					alSym("entry"),
+					[]any{[]any{alSym("y"), alSym("f64")}},
+					[]any{alSym("ret"), alSym("y")},
+				},
+			},
+			[]any{
+				alSym("func"),
+				alSym("f"),
+				[]any{[]any{alSym("x"), alSym("f64")}},
+				alSym("->"),
+				[]any{alSym("val")},
+				[]any{
+					alSym("block"),
+					alSym("entry"),
+					[]any{[]any{alSym("x"), alSym("f64")}},
+					[]any{alSym("tailcall"), []any{alSym("sym"), alSym("g")}, alSym("x")},
+				},
+			},
+		}),
+		alCons("air-neg-tcrt-module-raw-f64-callee-val-ret", []any{
+			alSym("air-module"),
+			alSym("m"),
+			[]any{
+				alSym("func"),
+				alSym("rt_raw_f64"),
+				[]any{[]any{alSym("y"), alSym("f64")}},
+				alSym("->"),
+				[]any{alSym("f64")},
+				[]any{
+					alSym("block"),
+					alSym("entry"),
+					[]any{[]any{alSym("y"), alSym("f64")}},
+					[]any{alSym("ret"), alSym("y")},
+				},
+			},
+			[]any{
+				alSym("func"),
+				alSym("f"),
+				[]any{[]any{alSym("x"), alSym("f64")}},
+				alSym("->"),
+				[]any{alSym("val")},
+				[]any{
+					alSym("block"),
+					alSym("entry"),
+					[]any{[]any{alSym("x"), alSym("f64")}},
+					[]any{alSym("tailcall.rt"), []any{alSym("sym"), alSym("rt_raw_f64")}, alSym("x")},
+				},
+			},
+		}),
+		alCons("air-neg-tcrt-module-raw-i64-callee-f64-ret", []any{
+			alSym("air-module"),
+			alSym("m"),
+			[]any{
+				alSym("func"),
+				alSym("rt_raw_i64"),
+				[]any{[]any{alSym("y"), alSym("i64")}},
+				alSym("->"),
+				[]any{alSym("i64")},
+				[]any{
+					alSym("block"),
+					alSym("entry"),
+					[]any{[]any{alSym("y"), alSym("i64")}},
+					[]any{alSym("ret"), alSym("y")},
+				},
+			},
+			[]any{
+				alSym("func"),
+				alSym("f"),
+				[]any{[]any{alSym("x"), alSym("i64")}},
+				alSym("->"),
+				[]any{alSym("f64")},
+				[]any{
+					alSym("block"),
+					alSym("entry"),
+					[]any{[]any{alSym("x"), alSym("i64")}},
+					[]any{alSym("tailcall.rt"), []any{alSym("sym"), alSym("rt_raw_i64")}, alSym("x")},
+				},
+			},
+		}),
+		alCons("air-neg-tcrt-module-val2-callee-val-ret", []any{
+			alSym("air-module"),
+			alSym("m"),
+			[]any{
+				alSym("func"),
+				alSym("rt_val2"),
+				[]any{[]any{alSym("y"), alSym("val")}},
+				alSym("->"),
+				[]any{alSym("val"), alSym("val")},
+				[]any{
+					alSym("block"),
+					alSym("entry"),
+					[]any{[]any{alSym("y"), alSym("val")}},
+					[]any{alSym("ret"), alSym("y"), alSym("y")},
+				},
+			},
+			[]any{
+				alSym("func"),
+				alSym("f"),
+				[]any{[]any{alSym("x"), alSym("val")}},
+				alSym("->"),
+				[]any{alSym("val")},
+				[]any{
+					alSym("block"),
+					alSym("entry"),
+					[]any{[]any{alSym("x"), alSym("val")}},
+					[]any{alSym("tailcall.rt"), []any{alSym("sym"), alSym("rt_val2")}, alSym("x")},
+				},
+			},
+		}),
+		alCons("air-neg-tcclo-void-ret", []any{
+			alSym("air-module"),
+			alSym("m"),
+			[]any{
+				alSym("func"),
+				alSym("f"),
+				[]any{[]any{alSym("c"), alSym("val")}, []any{alSym("x"), alSym("val")}},
+				alSym("->"),
+				nil,
+				[]any{
+					alSym("block"),
+					alSym("entry"),
+					[]any{[]any{alSym("c"), alSym("val")}, []any{alSym("x"), alSym("val")}},
+					[]any{alSym("tailcall.clo"), alSym("c"), alSym("x"), []any{alSym("attr"), alSym("pure"), true}},
+				},
+			},
+		}),
+		alCons("air-neg-tcrt-funcall-void-ret", []any{
+			alSym("air-module"),
+			alSym("m"),
+			[]any{
+				alSym("func"),
+				alSym("f"),
+				[]any{[]any{alSym("c"), alSym("val")}, []any{alSym("x"), alSym("val")}},
+				alSym("->"),
+				nil,
+				[]any{
+					alSym("block"),
+					alSym("entry"),
+					[]any{[]any{alSym("c"), alSym("val")}, []any{alSym("x"), alSym("val")}},
+					[]any{alSym("tailcall.rt"), []any{alSym("sym"), alSym("rt_b_funcall")}, alSym("c"), alSym("x")},
+				},
+			},
+		}),
+	}
+}
+
 // Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 func xavAirNegativeTests() any {
 	return xavAmirCatSegs(
@@ -10930,6 +11202,7 @@ func xavAirNegativeTests() any {
 			xavAirNegativeTestsR75Low2(),
 			xavAirNegGroup43(),
 			xavAirNegGroup44(),
+			xavAirNegGroup45(),
 		},
 		nil,
 	)

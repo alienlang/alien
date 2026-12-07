@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 160 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 163 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
@@ -3371,10 +3371,52 @@ def xav_air_rt_returns_val_p(cn: str | None, sigm: dict[str, Any]) -> bool:
     else:
         return (al_bool((al_len(cn) >= 5)) and al_equal(al_sub(cn, 0, 5), "rt_b_"))
 
+# Whether a tailcall.rt target outside the module returns tagged values (xa-air-v-rt-tagged-val-name-p): a closure
+# dispatcher or an rt_b_* builtin other than rt_b_error, which never returns.
+# local
+def xav_air_rt_tagged_val_name_p(cn: str | None) -> bool:
+    return (
+        stringp(cn) and
+        (
+            al_bool((not al_equal(cn, "rt_b_error"))) and
+            (
+                al_equal(cn, "rt_call_clo") or
+                (
+                    al_equal(cn, "rt_call_clo_vec") or
+                    (al_bool((al_len(cn) >= 5)) and al_equal(al_sub(cn, 0, 5), "rt_b_"))
+                )
+            )
+        )
+    )
+
+# Results `crets` of an unguarded tail callee (a direct or module-defined tailcall.rt target) the caller can hand back
+# unchanged (xa-air-v-check-tailcall-rets): identical types, or no more vals than an all-val caller returns.
+# local
+def xav_air_tail_rets_err(op: str, cn, crets, frets) -> str | None:
+    if (al_truthy(xav_air_all_val_tys_p(crets)) and
+        al_truthy(xav_air_all_val_tys_p(frets)) and
+        (xav_list_len(crets) <= xav_list_len(frets))):
+        return None
+    elif al_equal(crets, frets):
+        return None
+    else:
+        return (op + " to " + xav_air_ty_name(cn) + " return types do not match the caller's result types")
+
+# Error for a closure or tagged-val runtime tail call unless the caller returns one or more vals.
+# local
+def xav_air_tail_val_ret_err(head_2: str, frets) -> str | None:
+    if (pairp(frets) and al_truthy(xav_air_all_val_tys_p(frets))):
+        return None
+    elif (frets is None):
+        return (head_2 + " requires an all-val caller return signature (the caller returns no values)")
+    else:
+        return (head_2 + " requires an all-val caller return signature")
+
 # Tail-call typing (xa-air-v-check-term-struct): a direct tail call names a module function, passes its parameter
-# types and returns the caller's result types (an all-val callee may return fewer than an all-val caller); a
-# closure tail call takes val callee/arguments and needs an all-val caller return signature; a `ret-guard` needs a
-# valid kind, a single-val caller and a val-returning target.
+# types and returns the caller's result types (an all-val callee may return fewer than an all-val caller), as does an
+# unguarded tailcall.rt to a module function; a closure tail call takes val callee/arguments and needs a caller that
+# returns one or more vals, as does a tailcall.rt to a tagged-val runtime target; a `ret-guard` needs a valid kind, a
+# single-val caller and a val-returning target.
 def xav_air_tailcall_types_err(op: str, args, cls, env: list[Any]) -> str | None:
     val_ty = al_at(env, 2)
     frets = al_at(env, 4)
@@ -3382,6 +3424,11 @@ def xav_air_tailcall_types_err(op: str, args, cls, env: list[Any]) -> str | None
     direct_p = (al_equal(op, "tailcall") or al_equal(op, "tailcall.u"))
     sig = xav_air_direct_sig(op, args, al_at(env, 1))
     cn = xav_air_callee_name(args)
+    rt_sig = (
+        al_map_get_or(al_at(env, 1), cn, None)
+        if (al_equal(op, "tailcall.rt") and (not (cn is None)))
+        else None
+    )
     if (al_truthy(head(rg)) and (not al_truthy(xav_air_ret_guard_kind_p(tail(rg))))):
         return ("Invalid ret-guard kind on " + op)
     elif (al_truthy(head(rg)) and
@@ -3393,27 +3440,31 @@ def xav_air_tailcall_types_err(op: str, args, cls, env: list[Any]) -> str | None
     elif al_truthy(direct_p):
         return al_or(
             xav_air_opnds_match_err(tail(args), head(sig), val_ty, (op + " argument"), 0, None),
-            lambda: ((
-                None
-                if al_truthy(xav_air_all_val_tys_p(tail(sig)))
-                else (op + " to " + xav_air_ty_name(cn) + " ret-guard callee must return val results")
-            ) if al_truthy(head(rg)) else (None if (al_truthy(xav_air_all_val_tys_p(tail(sig))) and
-                al_truthy(xav_air_all_val_tys_p(frets)) and
-                (xav_list_len(tail(sig)) <= xav_list_len(frets))) else (None if al_equal(tail(sig), frets) else (op + " to " + xav_air_ty_name(cn) + " return types do not match the caller's result types"))))
+            lambda: (
+                (
+                    None
+                    if al_truthy(xav_air_all_val_tys_p(tail(sig)))
+                    else (op + " to " + xav_air_ty_name(cn) + " ret-guard callee must return val results")
+                )
+                if al_truthy(head(rg))
+                else xav_air_tail_rets_err(op, cn, tail(sig), frets)
+            )
         )
     elif al_equal(op, "tailcall.clo"):
         return al_or(
             xav_air_opnds_in_err(args, "val", val_ty, op, 0),
-            lambda: (
-                None
-                if al_truthy(xav_air_all_val_tys_p(frets))
-                else "tailcall.clo requires an all-val caller return signature"
-            )
+            lambda: (None if al_truthy(head(rg)) else xav_air_tail_val_ret_err(op, frets))
         )
     elif (al_truthy(head(rg)) and
         al_equal(op, "tailcall.rt") and
         (not al_truthy(xav_air_rt_returns_val_p(cn, al_at(env, 1))))):
         return ("tailcall.rt ret-guard target must return tagged val: " + xav_air_ty_name(cn))
+    elif (al_truthy(head(rg)) or (not al_equal(op, "tailcall.rt"))):
+        return None
+    elif (not (rt_sig is None)):
+        return xav_air_tail_rets_err(op, cn, tail(rt_sig), frets)
+    elif al_truthy(xav_air_rt_tagged_val_name_p(cn)):
+        return xav_air_tail_val_ret_err(("tailcall.rt to " + xav_air_ty_name(cn)), frets)
     else:
         return None
 

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 26 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 27 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_air_negative_tests/0]).
 
@@ -10455,6 +10455,140 @@ xav_air_neg_group_44() ->
         ]]
     ].
 
+%% Negative suite group 45 (tail-call result typing: a raw `f64` or empty return cannot take the result of a
+%% ret-guarded or tagged-val tail call, and direct and module-defined tailcall.rt callees must return the caller's types).
+% local
+% -spec xav_air_neg_group_45() -> list().
+xav_air_neg_group_45() ->
+    [
+        al_cons("air-neg-tcclo-guard-raw-f64-ret", [
+            'air-module',
+            m,
+            [
+                func,
+                f,
+                [[c, val], [x, val]],
+                '->',
+                [f64],
+                [
+                    block,
+                    entry,
+                    [[c, val], [x, val]],
+                    ['tailcall.clo', c, x, [attr, 'ret-guard', "f64"], [attr, pure, true]]
+                ]
+            ]
+        ]),
+        al_cons("air-neg-tcclo-raw-f64-ret", [
+            'air-module',
+            m,
+            [
+                func,
+                f,
+                [[c, val], [x, val]],
+                '->',
+                [f64],
+                [block, entry, [[c, val], [x, val]], ['tailcall.clo', c, x, [attr, pure, true]]]
+            ]
+        ]),
+        al_cons("air-neg-tcrt-funcall-raw-f64-ret", [
+            'air-module',
+            m,
+            [
+                func,
+                f,
+                [[c, val], [x, val]],
+                '->',
+                [f64],
+                [block, entry, [[c, val], [x, val]], ['tailcall.rt', [sym, rt_b_funcall], c, x]]
+            ]
+        ]),
+        al_cons("air-neg-tcrt-apply-guard-raw-f64-ret", [
+            'air-module',
+            m,
+            [
+                func,
+                f,
+                [[c, val], [x, val]],
+                '->',
+                [f64],
+                [
+                    block,
+                    entry,
+                    [[c, val], [x, val]],
+                    ['tailcall.rt', [sym, rt_b_apply], c, x, [attr, 'ret-guard', "f64"]]
+                ]
+            ]
+        ]),
+        al_cons("air-neg-tc-val-callee-raw-f64-ret", [
+            'air-module',
+            m,
+            [func, g, [[y, val]], '->', [val], [block, entry, [[y, val]], [ret, y]]],
+            [func, f, [[x, val]], '->', [f64], [block, entry, [[x, val]], [tailcall, [sym, g], x]]]
+        ]),
+        al_cons("air-neg-tc-raw-f64-callee-val-ret", [
+            'air-module',
+            m,
+            [func, g, [[y, f64]], '->', [f64], [block, entry, [[y, f64]], [ret, y]]],
+            [func, f, [[x, f64]], '->', [val], [block, entry, [[x, f64]], [tailcall, [sym, g], x]]]
+        ]),
+        al_cons("air-neg-tcrt-module-raw-f64-callee-val-ret", [
+            'air-module',
+            m,
+            [func, rt_raw_f64, [[y, f64]], '->', [f64], [block, entry, [[y, f64]], [ret, y]]],
+            [
+                func,
+                f,
+                [[x, f64]],
+                '->',
+                [val],
+                [block, entry, [[x, f64]], ['tailcall.rt', [sym, rt_raw_f64], x]]
+            ]
+        ]),
+        al_cons("air-neg-tcrt-module-raw-i64-callee-f64-ret", [
+            'air-module',
+            m,
+            [func, rt_raw_i64, [[y, i64]], '->', [i64], [block, entry, [[y, i64]], [ret, y]]],
+            [
+                func,
+                f,
+                [[x, i64]],
+                '->',
+                [f64],
+                [block, entry, [[x, i64]], ['tailcall.rt', [sym, rt_raw_i64], x]]
+            ]
+        ]),
+        al_cons("air-neg-tcrt-module-val2-callee-val-ret", [
+            'air-module',
+            m,
+            [func, rt_val2, [[y, val]], '->', [val, val], [block, entry, [[y, val]], [ret, y, y]]],
+            [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['tailcall.rt', [sym, rt_val2], x]]]
+        ]),
+        al_cons("air-neg-tcclo-void-ret", [
+            'air-module',
+            m,
+            [
+                func,
+                f,
+                [[c, val], [x, val]],
+                '->',
+                nil,
+                [block, entry, [[c, val], [x, val]], ['tailcall.clo', c, x, [attr, pure, true]]]
+            ]
+        ]),
+        al_cons("air-neg-tcrt-funcall-void-ret", [
+            'air-module',
+            m,
+            [
+                func,
+                f,
+                [[c, val], [x, val]],
+                '->',
+                nil,
+                [block, entry, [[c, val], [x, val]], ['tailcall.rt', [sym, rt_b_funcall], c, x]]
+            ]
+        ])
+    ].
+
 %% Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 xav_air_negative_tests() ->
     xav_amir_cat_segs(
@@ -10511,8 +10645,14 @@ xav_air_negative_tests() ->
             xav_air_negative_tests_r73_low1_low2(),
             xav_air_negative_tests_r75_low2(),
             xav_air_neg_group_43(),
-            xav_air_neg_group_44()
+            xav_air_neg_group_44(),
+            xav_air_neg_group_45()
         ],
         nil
     ).
+
+%% Alien semantics helpers
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
 
