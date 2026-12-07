@@ -155,8 +155,8 @@
          (r/Err "control: closed-loop matrix is not Schur stable"))
         ((f64= nm 0.0) (r/Ok 0.0))
         ((f64< nm 1e-6) (r/Ok (sqrt-k nm k)))
-        ((and (fx>= k 32) (f64< nm 0.5)) (r/Ok (sqrt-k nm k)))
-        ((fx>= k 32) (r/Err "control: closed-loop matrix is not Schur stable (spectral radius >= 1)"))
+        ((and (fx>= k 44) (f64< nm 0.5)) (r/Ok (sqrt-k nm k)))
+        ((fx>= k 44) (r/Err "control: closed-loop matrix is not Schur stable (spectral radius >= 1)"))
         (t (let* ((nn (fx* n n))
                   (ft (trans-sq-into f (f64-vec-make nn 0.0) n 0 0 0)))
              (schur-loop (sq-mat-into f ft (f64-vec-make nn 0.0) n 0 0 0 0 0) n (fx+ k 1)))))))
@@ -177,6 +177,33 @@
               ((not (cn/ctrl-vec-finite? f)) (r/Err "control: Schur check matrix contains NaN or Inf"))
               (t (schur-loop f ni 0))))))))
 
+  ;; Certifies Hurwitz stability using Cayley shift alpha > 0 and Gelfand Schur verification.
+  (def- hurwitz-with-shift ((a f64-vec) (ni i64) (nn i64) (alpha f64)) -> bool
+    (if (not (and (ffin? alpha) (f64> alpha 0.0)))
+      nil
+      (let ((lhs (add-diag-loop a (f64- 0.0 alpha) (f64-vec-make nn 0.0) ni 0 0 0))
+            (rhs (add-diag-loop a alpha (f64-vec-make nn 0.0) ni 0 0 0)))
+        (match (cn/lu-solve-mat lhs rhs ni ni)
+          ((r/Err _) nil)
+          ((r/Ok fc)
+           (match (schur-loop fc ni 0)
+             ((r/Err _) nil)
+             ((r/Ok _) t)))))))
+
+  ;; Scans eigenvalues of A for an optimal geometric-mean Cayley shift (0.0 if any Re(lambda) >= 0).
+  (def- hurwitz-geom-shift ((re f64-vec) (im f64-vec) (i i64) (n i64) (min-neg f64) (max-mag f64)) -> f64
+    (if (fx>= i n)
+      (if (and (ffin? min-neg) (ffin? max-mag) (f64> min-neg 0.0) (f64> max-mag 0.0))
+        (f64* (f64sqrt min-neg) (f64sqrt max-mag))
+        0.0)
+      (let ((r0 (f64-vec-ref re i)) (m0 (cn/ctrl-hypot (f64-vec-ref re i) (f64-vec-ref im i))))
+        (if (or (not (ffin? r0)) (not (f64< r0 0.0)))
+          0.0
+          (let ((neg (f64- 0.0 r0)))
+            (hurwitz-geom-shift re im (fx+ i 1) n
+              (if (or (f64= min-neg 0.0) (f64< neg min-neg)) neg min-neg)
+              (fmax max-mag m0)))))))
+
   ;; Certifies continuous Hurwitz stability (all Re(lambda) < 0) via scale-invariant Cayley reduction to Schur.
   (def ctrl-hurwitz? ((a f64-vec) (n int) (limits ss/ControlLimits)) -> (r/Result bool str)
     (if (not (ss/ctrl-check-limits limits))
@@ -192,20 +219,20 @@
               ((or (fx< nn 0) (fx< aug 0)) (r/Err "control: Hurwitz check exceeds max-cells"))
               ((not (fx= (f64-vec-len a) nn)) (r/Err "control: Hurwitz check buffer length mismatch"))
               ((not (cn/ctrl-vec-finite? a)) (r/Err "control: Hurwitz check matrix contains NaN or Inf"))
-              (t (let* ((anm (cn/mat-norm-inf a ni ni))
-                        (alpha (if (f64> anm 0.0) anm 1.0))
-                        (lhs (add-diag-loop a (f64- 0.0 alpha) (f64-vec-make nn 0.0) ni 0 0 0))
-                        (rhs (add-diag-loop a alpha (f64-vec-make nn 0.0) ni 0 0 0)))
-                   (match (cn/lu-solve-mat lhs rhs ni ni)
-                     ((r/Err _) (r/Ok nil))
-                     ((r/Ok fc)
-                      (match (schur-loop fc ni 0)
-                        ((r/Err _) (r/Ok nil))
-                        ((r/Ok _) (r/Ok t)))))))))))))
+              (t
+               (let* ((anm (cn/mat-norm-inf a ni ni))
+                      (alpha (if (f64> anm 0.0) anm 1.0)))
+                 (cond
+                   ((hurwitz-with-shift a ni nn alpha) (r/Ok t))
+                   ((fx<= ni 256)
+                    (let* ((eigs (cn/mat-eig-parts a ni))
+                           (alpha2 (hurwitz-geom-shift (car eigs) (cdr eigs) 0 ni 0.0 0.0)))
+                      (r/Ok (if (f64> alpha2 0.0) (hurwitz-with-shift a ni nn alpha2) nil))))
+                   (t (r/Ok nil)))))))))))
 
   ;; Solves discrete Lyapunov equation X = F^T * X * F + Q for Schur-stable F via quadratic Smith doubling.
   (def- smith-lyap ((fk f64-vec) (xk f64-vec) (n i64) (iter i64)) -> (r/Result f64-vec str)
-    (if (fx>= iter 36)
+    (if (fx>= iter 48)
       (r/Err "control: Lyapunov polish did not converge")
       (let* ((ftx (cn/mat-t-mul fk xk n n n))
              (xn (cn/mat-symmetrize (cn/mat-add xk (cn/mat-mul ftx fk n n n)) n))
@@ -551,11 +578,28 @@
                   (r/Err "control: Cayley transform overflowed in CARE")
                   (sda-loop a0 g0 h0 n 0 mit))))))))))
 
-  ;; Runs one Kleinman-Newton continuous Lyapunov polish step via scale-invariant Cayley + Smith doubling.
+  ;; Checks whether any entry of the CARE residual exceeds 1e-11 relative to its local equation terms.
+  (def- care-entry-needs-polish? ((err-mat f64-vec) (atp f64-vec) (pa f64-vec) (pbk f64-vec) (q f64-vec)
+                                  (i i64) (nn i64)) -> bool
+    (if (fx>= i nn)
+      nil
+      (let ((e (fabs (f64-vec-ref err-mat i)))
+            (sc (f64+ (f64+ (fabs (f64-vec-ref atp i)) (fabs (f64-vec-ref pa i)))
+                      (f64+ (fabs (f64-vec-ref pbk i)) (fabs (f64-vec-ref q i))))))
+        (if (and (f64> sc 0.0) (f64> e (f64* 1e-11 sc)))
+          t
+          (care-entry-needs-polish? err-mat atp pa pbk q (fx+ i 1) nn)))))
+
+  ;; Runs one Kleinman-Newton continuous Lyapunov polish step via geometric-mean Cayley + Smith doubling.
   (def- care-newton-step ((acl f64-vec) (q f64-vec) (r f64-vec) (k f64-vec) (n i64) (m i64)) -> (r/Result f64-vec str)
     (let* ((nn (fx* n n))
            (anm (cn/mat-norm-inf acl n n))
-           (alpha (if (f64> anm 0.0) anm 1.0))
+           (alpha0 (if (f64> anm 0.0) anm 1.0))
+           (alpha (if (and (fx<= n 256) (f64> anm 0.0))
+                    (let* ((eigs (cn/mat-eig-parts acl n))
+                           (ag (hurwitz-geom-shift (car eigs) (cdr eigs) 0 n 0.0 0.0)))
+                      (if (f64> ag 0.0) ag alpha0))
+                    alpha0))
            (lhs (add-diag-loop acl (f64- 0.0 alpha) (f64-vec-make nn 0.0) n 0 0 0))
            (rhs (add-diag-loop acl alpha (f64-vec-make nn 0.0) n 0 0 0))
            (eye (cn/mat-eye n)))
@@ -594,13 +638,16 @@
                                  (f64+ qnm pnm)))
                    (rtol (fmax 1e-30 (f64* (f64* 1e4 (f64 n)) (f64* 2.220446049250313e-16 tscale))))
                    (ptol (fmax 1e-30 (f64* 1e-12 tscale)))
+                   (need-polish (and (fx> polish 0) (ffin? res)
+                                     (or (f64> res ptol)
+                                         (care-entry-needs-polish? err-mat atp pa pbk q 0 (fx* n n)))))
                    (acl (cn/mat-sub a (cn/mat-mul b k n m n))))
               (match (ctrl-hurwitz? acl n limits)
                 ((r/Err e) (r/Err e))
                 ((r/Ok ok)
                  (cond
                    ((not ok) (r/Err "control: closed-loop A - BK is not Hurwitz stable"))
-                   ((and (fx> polish 0) (ffin? res) (f64> res ptol))
+                   (need-polish
                     (match (care-newton-step acl q r k n m)
                       ((r/Err _)
                        (if (and (ffin? res) (not (f64> res rtol)))
@@ -626,8 +673,8 @@
               (anm (cn/mat-norm-inf a ni ni))
               (gnm (cn/mat-norm-inf g ni ni))
               (qnm (cn/mat-norm-inf qsym ni ni))
-              (gq (if (and (ffin? (f64* gnm qnm)) (f64> (f64* gnm qnm) 0.0))
-                    (f64sqrt (f64* gnm qnm))
+              (gq (if (and (ffin? gnm) (ffin? qnm) (f64> gnm 0.0) (f64> qnm 0.0))
+                    (f64* (f64sqrt gnm) (f64sqrt qnm))
                     0.0))
               (g0 (fmax (f64* 1.37 anm) gq))
               (gamma (if (f64> g0 0.0) g0 1.0))
