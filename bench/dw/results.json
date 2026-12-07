@@ -1,13 +1,13 @@
 {
   "schema_version": 1,
   "meta": {
-    "source": "bench/dw/ (commit efbd050e2)",
+    "source": "bench/dw/ (commit b7e096207)",
     "platform": "Linux x86-64 (AMD EPYC Genoa, cores 0-7)",
     "rows": 1000000,
     "metric": "p50_ms",
     "checksum_parity_verified": true,
-    "lean4_optimizer_proofs": 112,
-    "lean4_proofs_commit": "c61359c6d"
+    "lean4_optimizer_proofs": 132,
+    "lean4_proofs_commit": "b7e096207"
   },
   "workloads": {
     "q1_scan_agg_t1": {
@@ -38,7 +38,7 @@
       "threads": 1,
       "unit": "ms",
       "results": {
-        "aliendw": 2.31,
+        "aliendw": 2.08,
         "datafusion": 4.86,
         "duckdb": 5.32,
         "polars": 6.67
@@ -116,7 +116,7 @@
       "threads": 1,
       "unit": "ms",
       "results": {
-        "aliendw": 14.65,
+        "aliendw": 14.1,
         "polars": 49.46,
         "duckdb": 187.69
       }
@@ -137,7 +137,7 @@
       "threads": 1,
       "unit": "ms",
       "results": {
-        "aliendw": 5.1,
+        "aliendw": 4.57,
         "duckdb": 7.99,
         "datafusion": 9.89,
         "polars": 10.32,
