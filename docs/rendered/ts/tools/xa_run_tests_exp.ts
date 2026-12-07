@@ -11,6 +11,8 @@ export namespace xa_run_tests_exp {
   /** Formatter manifest for benchmark sources, in the runner's original order. */
   export function xrtFmtCheckBenchFiles(): readonly string[] {
     return [
+      "bench/mat_constit/alien_arm.aln",
+      "bench/mat_constit/run.aln",
       "bench/vib_rotor/alien_arm.aln",
       "bench/vib_rotor/run.aln",
       "bench/optics_ray/alien_arm.aln",
@@ -259,6 +261,8 @@ export namespace xa_run_tests_exp {
   // local
   function xrtFmtCheckTestFilesA(): readonly unknown[] {
     return [
+      "tests/exp_mat_constit_test.aln",
+      "tests/exp_mat_constit_edge_test.aln",
       "tests/exp_vib_rotor_test.aln",
       "tests/exp_vib_rotor_edge_test.aln",
       "tests/exp_vib_rotor_review_test.aln",
@@ -813,6 +817,7 @@ export namespace xa_run_tests_exp {
       pkgJob("exp-sharm-optics-test", ["sharm_optics"]),
       pkgJob("exp-mvg-test", ["mvg"]),
       pkgJob("exp-mplan-test", ["mplan"]),
+      pkgJob("exp-mat-constit-test", ["mat_constit"]),
       pkgJob("exp-manifold-test", ["manifold"]),
       pkgJob("exp-bvp-colloc-test", ["bvp_colloc"]),
       pkgJob("exp-specfn-test", ["specfn"]),
