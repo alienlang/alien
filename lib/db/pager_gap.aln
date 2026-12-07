@@ -12,13 +12,13 @@
 ;;; and WAL page image and every other reader sees the plain contiguous APG1 layout. Only the single-put path (lookup,
 ;;; overwrite, insert) and pager-get read a gapped leaf. The page-id hash directory and the in-page key searches of the
 ;;; pager also live here (pure state-word helpers that leave their result in the pager r2 register), with the hash and
-;;; entry layout of the bounded write buffer of pager-open-wb.
+;;; entry layout of the bounded write buffer of pager-open-wb and the node fill of pager-bulk-load (bulk-node).
 
 (module db.pager_gap
   (export
     set-count move-block move-up entry-insert entry-remove page-move page-center gap-close gap-insert dir-find dir-insert
     dir-delete lb-find ub-find lb-up lb-bounded stage-words stage-init stage-find stage-add stage-column stage-clear zero-range
-    fill-pairs)
+    fill-pairs bulk-node)
 
   ;; Read state word i (a borrow of the affine state).
   (defmacro rd (st i) `(i64-vec-ref ,st ,i))
@@ -28,7 +28,7 @@
 
   ;; Word offset of a named APG1 page header field inside a 512-word page (the pager's px subset used here).
   (defmacro px (name)
-    (let ((e (assoc name '((magic 0) (n 3) (free 4) (left 5)))))
+    (let ((e (assoc name '((magic 0) (n 3) (free 4) (left 5) (right 6)))))
       (if (null e) (error (cat "px: unknown page field " (str name))) (car (cdr e)))))
 
   ;; First slot of the page at b.
@@ -436,11 +436,48 @@
   ;; Store the pairs keys[j] -> vals[j] for j = ord[i] .. ord[e - 1] (j = i .. e - 1 when ord is empty) as consecutive
   ;; page entries from state word w (bulk-built leaves and sorted runs streamed into a leaf tail).
   (def fill-pairs ((st !i64-vec) (w i64) (keys i64-vec) (vals i64-vec) (ord i64-vec) (i i64) (e i64)) -> !i64-vec
-    (fill-loop st w keys vals ord i e))
+    (cond
+      ((fx= (i64-vec-len ord) 0) (fill-loop st w keys vals i e))
+      (t (fill-ord-loop st w keys vals ord i e))))
 
-  ;; The fill-pairs loop (module-private, so its self tail calls skip the exported entry checks).
-  (def- fill-loop ((st !i64-vec) (w i64) (keys i64-vec) (vals i64-vec) (ord i64-vec) (i i64) (e i64)) -> !i64-vec
+  ;; Store keys[j] -> vals[j] for j in [i, e) as consecutive page entries from word w.
+  (def- fill-loop ((st !i64-vec) (w i64) (keys i64-vec) (vals i64-vec) (i i64) (e i64)) -> !i64-vec
+    (if (fx>= i e) st (fill-loop (wr (wr st w (i64-vec-ref keys i)) (fx+ w 1) (i64-vec-ref vals i)) (fx+ w 2) keys vals (fx+ i 1) e)))
+
+  ;; Store keys[ord[i]] -> vals[ord[i]] for i in [i, e) as consecutive page entries from word w.
+  (def- fill-ord-loop ((st !i64-vec) (w i64) (keys i64-vec) (vals i64-vec) (ord i64-vec) (i i64) (e i64)) -> !i64-vec
     (if (fx>= i e)
       st
-      (let ((j (if (fx> (i64-vec-len ord) 0) (i64-vec-ref ord i) i)))
-        (fill-loop (wr (wr st w (i64-vec-ref keys j)) (fx+ w 1) (i64-vec-ref vals j)) (fx+ w 2) keys vals ord (fx+ i 1) e)))))
+      (let ((j (i64-vec-ref ord i)))
+        (fill-ord-loop (wr (wr st w (i64-vec-ref keys j)) (fx+ w 1) (i64-vec-ref vals j)) (fx+ w 2) keys vals ord (fx+ i 1) e))))
+
+  ;; Fill the initialized page at b as node k of level lvl of a pager-bulk-load tree: a leaf (lvl 1) takes its entries
+  ;; and right sibling, an internal page its leftmost child and separators over level lvl - 1 (pids from cbase);
+  ;; entries are centered.
+  (def bulk-node ((st !i64-vec) (b i64) (keys i64-vec) (vals i64-vec) (lv i64-vec) (lvl i64) (k i64) (cbase i64)
+                  (right i64)) -> !i64-vec
+    (let* ((cnt (i64-vec-ref lv (fx- lvl 1)))
+           (m (i64-vec-ref lv lvl)) (lo (fx/ (fx* k cnt) m)) (hi (fx/ (fx* (fx+ k 1) cnt) m))
+           (ne (if (fx= lvl 1) (fx- hi lo) (fx- (fx- hi lo) 1))) (ns (fxshr (fx- (MAXE) ne) 1))
+           (eb (fx+ b (fx+ 8 (fx* ns 2))))
+           ((s1 !i64-vec) (if (fx= lvl 1)
+                            (fill-loop (wr st (fx+ b (px right)) right) eb keys vals lo hi)
+                            (fill-int-loop (wr st (fx+ b (px left)) (fx+ cbase lo)) eb keys lv (fx- lvl 1) cbase (fx+ lo 1)
+                                           hi))))
+      (set-count s1 b ne ns)))
+
+  ;; Smallest key under node k of level lvl (level 0 is the entries themselves): node k of level l covers items
+  ;; [k * lv[l-1] / lv[l], (k+1) * lv[l-1] / lv[l]) of level l - 1, so its minimum is that of its first item.
+  (def- bulk-min ((keys i64-vec) (lv i64-vec) (lvl i64) (k i64)) -> i64
+    (if (fx= lvl 0)
+      (i64-vec-ref keys k)
+      (bulk-min keys lv (fx- lvl 1) (fx/ (fx* k (i64-vec-ref lv (fx- lvl 1))) (i64-vec-ref lv lvl)))))
+
+  ;; Store separators for children [i, hi) of bulk level clvl (pids cbase + i, keyed by their minimum keys) as entry
+  ;; words of a db.pager state from word e (the internal pages of bulk-node).
+  (def- fill-int-loop ((st !i64-vec) (e i64) (keys i64-vec) (lv i64-vec) (clvl i64) (cbase i64) (i i64) (hi i64))
+      -> !i64-vec
+    (if (fx>= i hi)
+      st
+      (let ((k (bulk-min keys lv clvl i)))
+        (fill-int-loop (i64-vec-set (i64-vec-set st e k) (fx+ e 1) (fx+ cbase i)) (fx+ e 2) keys lv clvl cbase (fx+ i 1) hi)))))
