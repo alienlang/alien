@@ -9,10 +9,10 @@
 ;;;      GEMM, TBE_FWD, FA2, PLAN_RUN, UPLOAD_MULTI/DOWNLOAD_MULTI, EXT_MULTI and CUDA Graphs,
 ;;;      plus interleaved latency/throughput benchmarks on live GPU.
 ;;;   3. Alien dual-transport driver linked via `--link-exe --link-lib alien_ml_rt` exercising
-;;;      lib/exp/ml/rt_ffi_gpu.aln (ffi-gpu-* and GpuTransport 'daemon vs 'ffi byte-exact parity).
+;;;      lib/ml/rt_ffi_gpu.aln (ffi-gpu-* and GpuTransport 'daemon vs 'ffi byte-exact parity).
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Reports a failed check and exits non-zero.
 (def- check! ((label str) (ok bool)) -> bool
@@ -180,13 +180,13 @@
                                      "" t)))))
       (and b1 b2 b3 b4 r-tsan r-acpu r-agpu))))
 
-;; Quoted Alien source for the --link-exe driver testing exp.ml.rt_ffi_gpu dual transport.
+;; Quoted Alien source for the --link-exe driver testing ml.rt_ffi_gpu dual transport.
 (def- alien-driver-forms () -> (list any)
   '(
-    (import exp.str :as s)
-    (import exp.ml.bin_codec :as bc)
-    (import exp.ml.runtime :as rt)
-    (import exp.ml.rt_ffi_gpu :as fg)
+    (import str :as s)
+    (import ml.bin_codec :as bc)
+    (import ml.runtime :as rt)
+    (import ml.rt_ffi_gpu :as fg)
 
     ;; Unwraps (ok . v) or aborts with context.
     (def- ok! ((lbl str) (r (pair sym any))) -> any
@@ -304,7 +304,7 @@
          (ld-path (prepend-ld lib-dir))
          (launcher (write-rt-launcher! tmp rt-bin ld-path))
          (_w (write-forms! drv-src (alien-driver-forms)))
-         (b-ok (run-step! "compile Alien --link-exe driver (exp.ml.rt_ffi_gpu)"
+         (b-ok (run-step! "compile Alien --link-exe driver (ml.rt_ffi_gpu)"
                           (list "build/alien" "--lib-dir" "lib" "--file" drv-src
                                 "--link-exe" drv-bin "--link-lib" "alien_ml_rt" "--link-dir" lib-dir)
                           nil "" nil))

@@ -1,6 +1,6 @@
 ;;; File I/O adapter around the pure codecs for equivalent benchmark arms.
-(import exp.bzip2 :as bz)
-(import exp.xz :as xz)
+(import bzip2 :as bz)
+(import xz :as xz)
 (import result :as res)
 
 ;; Reads and writes the exact bytes of one codec operation.

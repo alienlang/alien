@@ -3,9 +3,9 @@
 ;;; Compares ALIEN_ML_TOPK_FAST=0 (single-CTA radix baseline) vs ALIEN_ML_TOPK_FAST=1 (2-pass multi-CTA)
 ;;; inside a CUDA Graph on N=100,000 x B={1, 12} x K={10, 100}, reporting per-op GPU time in us.
 
-(import exp.ml.plan_opt_rt :as popt)
-(import exp.ml.runtime :as rt)
-(import exp.sh :as sh)
+(import ml.plan_opt_rt :as popt)
+(import ml.runtime :as rt)
+(import sh :as sh)
 
 ;; Unwraps a tagged (ok . v) result or raises an error.
 (def- ok! ((label str) (r (pair sym any))) -> any

@@ -1,0 +1,260 @@
+;;; VP8L entropy images, spatial prefix groups, color cache, and LZ77 pixel expansion.
+
+(module webp_pixels
+  (export Pixels pixels-data pixels-next decode-pixels ceil-shift pack-argb red green blue alpha
+          add-components subtract-components signed32-pixel)
+  (import result :as res)
+  (import webp_huffman :as h)
+  (import image_codec :as c)
+
+  ;; Decoded ARGB as signed packed dwords and cursor to the next bit.
+  (struct Pixels (data i32-vec) (next i64))
+
+  ;; Five prefix trees for a region, in wire order.
+  (struct Group (g h/Huff) (r h/Huff) (b h/Huff) (a h/Huff) (d h/Huff))
+
+  ;; Decode context after all prefix groups and meta image have been checked.
+  (struct Model (in h/BitInput) (width i64) (count i64) (shift i64) (stride i64) (meta i32-vec)
+                (groups (vec Group)) (cache-bits i64) (dmap str))
+
+  ;; The RFC uses ceil(width / 2^shift) for a packed or subsampled image.
+  (def ceil-shift ((n i64) (shift i64)) -> i64
+    (fxshr (fx+ n (fx- (fxshl 1 shift) 1)) shift))
+
+  ;; Packs four bytes in wire-model ARGB word order (not in-memory RGBA order).
+  (def pack-argb ((a i64) (r i64) (g i64) (b i64)) -> i64
+    (fxor (fxor (fxshl a 24) (fxshl r 16)) (fxor (fxshl g 8) b)))
+
+  ;; Extracts the red channel from either signed or unsigned packed ARGB.
+  (def red ((px i64)) -> i64 (fxand (fxshr px 16) 255))
+
+  ;; Extracts the green channel from either signed or unsigned packed ARGB.
+  (def green ((px i64)) -> i64 (fxand (fxshr px 8) 255))
+
+  ;; Extracts the blue channel from either signed or unsigned packed ARGB.
+  (def blue ((px i64)) -> i64 (fxand px 255))
+
+  ;; Extracts the alpha channel from either signed or unsigned packed ARGB.
+  (def alpha ((px i64)) -> i64 (fxand (fxshr px 24) 255))
+
+  ;; Narrows a packed word to the signed range expected by i32-vec-set.
+  (def signed32-pixel ((px i64)) -> i64 (c/signed32 (fxand px 4294967295)))
+
+  ;; Adds component bytes independently with modular overflow.
+  (def add-components ((x i64) (y i64)) -> i64
+    (let ((lo 16711935) (hi 4278255360))
+      (fxor (fxand (fx+ (fxand x lo) (fxand y lo)) lo) (fxand (fx+ (fxand x hi) (fxand y hi)) hi))))
+
+  ;; Subtracts component bytes independently without cross-lane borrows.
+  (def subtract-components ((x i64) (y i64)) -> i64
+    (add-components x (add-components (fxxor y 4294967295) 16843009)))
+
+  ;; Reads the five prefix trees; an incomplete group is never published.
+  (def- read-group ((in h/BitInput) (p i64) (greens i64)) -> (res/Result (pair Group i64) str)
+    (match (h/read-tree in p greens)
+      ((res/Err e) (res/Err e))
+      ((res/Ok g)
+       (match (h/read-tree in (cdr g) 256)
+         ((res/Err e) (res/Err e))
+         ((res/Ok r)
+          (match (h/read-tree in (cdr r) 256)
+            ((res/Err e) (res/Err e))
+            ((res/Ok b)
+             (match (h/read-tree in (cdr b) 256)
+               ((res/Err e) (res/Err e))
+               ((res/Ok a)
+                (match (h/read-tree in (cdr a) 40)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok d) (res/Ok (cons (make-group (car g) (car r) (car b) (car a) (car d)) (cdr d))))))))))))))
+
+  ;; Reads each declared group once; stream order is ascending group id.
+  (def- read-groups ((in h/BitInput) (p i64) (n i64) (greens i64) (acc (list Group)))
+                      -> (res/Result (pair (vec Group) i64) str)
+    (if (fx= n 0) (res/Ok (cons (apply vec (reverse acc)) p))
+      (match (read-group in p greens)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pair0) (read-groups in (cdr pair0) (fx- n 1) greens (cons (car pair0) acc))))))
+
+  ;; Gets the largest group id from the red and green channels of the entropy image.
+  (def- max-id ((meta i32-vec) (p i64) (n i64) (m i64)) -> i64
+    (if (fx= p n) m
+      (let ((v (fxand (fxshr (i32-vec-ref meta p) 8) 65535)))
+        (max-id meta (fx+ p 1) n (if (fx> v m) v m)))))
+
+  ;; Looks up the applicable prefix group for the first pixel of a literal, cache or match token.
+  (def- group-at ((m Model) (i i64)) -> Group
+    (let ((shift (model-shift m)))
+      (if (fx= shift 0) (at (model-groups m) 0)
+        (let* ((w (model-width m)) (y (fx/ i w)) (x (fx- i (fx* y w)))
+               (o (fx+ (fx* (fxshr y shift) (model-stride m)) (fxshr x shift)))
+               (id (fxand (fxshr (i32-vec-ref (model-meta m) o) 8) 65535)))
+          (at (model-groups m) id)))))
+
+  ;; RFC 9649 Figure 20, as bytes encoding (row * 16) + (8 - x).
+  (def- distance-map () -> str
+    (cat (bytes-u64 2965345648936159000) (bytes-u64 4122769722664426006) (bytes-u64 308544013365287701)
+         (bytes-u64 5352030306466810183) (bytes-u64 233118778607021092) (bytes-u64 3252542681793124695)
+         (bytes-u64 173455876438707268) (bytes-u64 3324336461776578919) (bytes-u64 4481762662019193940)
+         (bytes-u64 2238673102881358200) (bytes-u64 3396130242551770212) (bytes-u64 6796615060684897141)
+         (bytes-u64 7070669347558814720) (bytes-u64 8232684922434957422) (bytes-u64 8097612254669660542)))
+
+  ;; Converts a VP8L distance code into a raster distance, including narrow-image clamping.
+  (def- distance ((dmap str) (code i64) (w i64)) -> i64
+    (if (fx> code 120) (fx- code 120)
+      (let* ((v (byte dmap (fx- code 1)))
+             (d (fx+ (fx* (fxshr v 4) w) (fx- 8 (fxand v 15)))))
+        (if (fx< d 1) 1 d))))
+
+  ;; Converts one length/distance prefix plus its additional bits; cursor is packed above the value.
+  (def- prefix ((in h/BitInput) (p i64) (sym0 i64)) -> i64
+    (if (fx< sym0 4) (fxor (fxshl p 21) (fx+ sym0 1))
+      (let* ((bits (fxshr (fx- sym0 2) 1)) (extra (h/read-bits in p bits)))
+        (if (fx< extra 0) -1
+          (fxor (fxshl (fx+ p bits) 21) (fx+ (fxshl (fx+ 2 (fxand sym0 1)) bits) (fx+ extra 1)))))))
+
+  ;; Multiplies modulo 32 bits without overflowing 61-bit fixnums before selecting the high hash bits.
+  (def- hash ((argb i64) (bits i64)) -> i64
+    (let* ((lo (fx* (fxand argb 65535) 506832829))
+           (hi (fxshl (fxand (fx* (fxand (fxshr argb 16) 65535) 506832829) 65535) 16)))
+      (fxshr (fxand (fx+ lo hi) 4294967295) (fx- 32 bits))))
+
+  ;; Applies cache insertion to every emitted ARGB pixel, including copies and cached literals.
+  (def- cache-put ((cache !i32-vec) (v i64) (bits i64)) -> !i32-vec
+    (if (fx= bits 0) cache (i32-vec-set cache (hash v bits) v)))
+
+  ;; Fast self-tail-recursive loop for single-group no-cache images with constant alpha (zero helper calls).
+  (def- fast-pixels-const-a ((m Model) (s str) (safe-end i64) (tree Group) (g-lut i32-vec) (r-lut i32-vec)
+                             (b-lut i32-vec) (a-shifted i64) (p i64) (i i64) (n i64)
+                             (out !i32-vec) (cache !i32-vec)) -> (res/Result Pixels str)
+    (cond
+      ((fx= i n) (res/Ok (make-pixels out p)))
+      ((fx>= p safe-end) (pixel-loop m p i out cache))
+      (t (let* ((gw (fxshr (bytes-u56-at s (fxshr p 3)) (fxand p 7)))
+                (ge (i32-vec-ref g-lut (fxand gw 511))) (gn (fxand ge 15)))
+           (if (fx= gn 0) (pixel-loop m p i out cache)
+             (let ((sym0 (fxshr ge 4)) (q (fx+ p gn)))
+               (if (fx< sym0 256)
+                 (let* ((rw (fxshr gw gn)) (re (i32-vec-ref r-lut (fxand rw 511))) (rn (fxand re 15)))
+                   (if (fx= rn 0) (literal m tree q sym0 i out cache)
+                     (let* ((p2 (fx+ q rn)) (bw (fxshr rw rn))
+                            (be (i32-vec-ref b-lut (fxand bw 511))) (bn (fxand be 15)))
+                       (if (fx= bn 0) (literal m tree q sym0 i out cache)
+                         (let ((v (fxor a-shifted (fxor (fxshl (fxshr re 4) 16) (fxor (fxshl sym0 8) (fxshr be 4))))))
+                           (fast-pixels-const-a m s safe-end tree g-lut r-lut b-lut a-shifted
+                                                (fx+ p2 bn) (fx+ i 1) n (i32-vec-set out i v) cache))))))
+                 (read-match m tree q sym0 i out cache))))))))
+
+  ;; Fast single-symbol decode using inline 32-bit load and 9-bit LUT when at least 40 bits remain.
+  (def- fast-sym ((s str) (p i64) (one i64) (lut i32-vec)) -> i64
+    (if (fx>= one 0) (fxor (fxshl p 12) one)
+      (let* ((w (fxshr (bytes-u32-at s (fxshr p 3)) (fxand p 7)))
+             (e (i32-vec-ref lut (fxand w 511))) (nb (fxand e 15)))
+        (if (fx> nb 0) (fxor (fxshl (fx+ p nb) 12) (fxshr e 4)) -1))))
+
+  ;; Fast interior loop for the common single-group, no-cache case (zero cross-module calls per pixel).
+  (def- fast-pixels ((m Model) (s str) (safe-end i64) (tree Group) (g-one i64) (g-lut i32-vec)
+                     (r-one i64) (r-lut i32-vec) (b-one i64) (b-lut i32-vec) (a-one i64) (a-lut i32-vec)
+                     (p i64) (i i64) (n i64) (out !i32-vec) (cache !i32-vec)) -> (res/Result Pixels str)
+    (cond
+      ((fx= i n) (res/Ok (make-pixels out p)))
+      ((fx>= p safe-end) (pixel-loop m p i out cache))
+      (t (let ((gs (fast-sym s p g-one g-lut)))
+           (if (fx< gs 0) (pixel-loop m p i out cache)
+             (let ((sym0 (fxand gs 4095)) (q (fxshr gs 12)))
+               (if (fx< sym0 256)
+                 (let* ((rs (if (fx< q safe-end) (fast-sym s q r-one r-lut) -1))
+                        (bs (if (and (fx>= rs 0) (fx< (fxshr rs 12) safe-end)) (fast-sym s (fxshr rs 12) b-one b-lut) -1))
+                        (as (if (and (fx>= bs 0) (fx< (fxshr bs 12) safe-end)) (fast-sym s (fxshr bs 12) a-one a-lut) -1)))
+                   (if (fx< as 0) (literal m tree q sym0 i out cache)
+                     (let* ((px (fxor (fxor (fxshl (fxand as 255) 24) (fxshl (fxand rs 255) 16))
+                                      (fxor (fxshl sym0 8) (fxand bs 255))))
+                            (v (if (fx>= px 2147483648) (fx- px 4294967296) px)))
+                       (fast-pixels m s safe-end tree g-one g-lut r-one r-lut b-one b-lut a-one a-lut
+                                    (fxshr as 12) (fx+ i 1) n (i32-vec-set out i v) cache))))
+                 (read-match m tree q sym0 i out cache))))))))
+
+  ;; Copies a validated backward reference, with overlap resolved in scan order.
+  (def- copy-match ((m Model) (p i64) (i i64) (n i64) (dist i64) (out !i32-vec) (cache !i32-vec)) -> (res/Result Pixels str)
+    (if (fx= n 0) (dispatch-loop m p i out cache)
+      (let ((v (i32-vec-ref out (fx- i dist))))
+        (copy-match m p (fx+ i 1) (fx- n 1) dist (i32-vec-set out i v) (cache-put cache v (model-cache-bits m))))))
+
+  ;; Re-enters the fast single-group loop when applicable, otherwise resumes the general decoder.
+  (def- dispatch-loop ((m Model) (p i64) (i i64) (out !i32-vec) (cache !i32-vec)) -> (res/Result Pixels str)
+    (let* ((in (model-in m)) (safe (fx- (h/bitinput-end in) 56)))
+      (if (and (fx= (model-shift m) 0) (fx= (model-cache-bits m) 0) (fx< p safe))
+        (let* ((tr (at (model-groups m) 0)) (g (group-g tr)) (r (group-r tr)) (b (group-b tr)) (a (group-a tr))
+               (go (h/huff-single g)) (ro (h/huff-single r)) (bo (h/huff-single b)) (ao (h/huff-single a)))
+          ;; A fixed signed alpha lets the lower three channels use only masks and shifts.
+          (if (and (fx< go 0) (fx< ro 0) (fx< bo 0) (fx>= ao 0))
+            (fast-pixels-const-a m (h/bitinput-data in) safe tr (h/huff-lut g) (h/huff-lut r)
+                                 (h/huff-lut b) (fxshl (if (fx< ao 128) ao (fx- ao 256)) 24) p i (model-count m) out cache)
+            (fast-pixels m (h/bitinput-data in) safe tr go (h/huff-lut g) ro (h/huff-lut r)
+                         bo (h/huff-lut b) ao (h/huff-lut a) p i (model-count m) out cache)))
+        (pixel-loop m p i out cache))))
+
+  ;; Validates a reference's pixel bounds before reading anything from the output vector.
+  (def- read-match ((m Model) (tree Group) (p i64) (sym0 i64) (i i64) (out !i32-vec) (cache !i32-vec)) -> (res/Result Pixels str)
+    (let* ((in (model-in m)) (length0 (prefix in p (fx- sym0 256)))
+           (ds (if (fx< length0 0) -1 (h/read-symbol in (fxshr length0 21) (group-d tree))))
+           (value (if (fx< ds 0) -1 (prefix in (fxshr ds 12) (fxand ds 4095)))))
+      (if (fx< value 0) (res/Err "webp: truncated backward reference")
+        (let* ((n (fxand length0 2097151)) (d (distance (model-dmap m) (fxand value 2097151) (model-width m))))
+          (if (or (fx> d i) (fx> n (fx- (model-count m) i))) (res/Err "webp: invalid backward reference")
+            (copy-match m (fxshr value 21) i n d out cache))))))
+
+  ;; Reads the literal's remaining channels and publishes the pixel only if all three codes were valid.
+  (def- literal ((m Model) (tree Group) (p i64) (g i64) (i i64) (out !i32-vec) (cache !i32-vec)) -> (res/Result Pixels str)
+    (let* ((in (model-in m)) (r (h/read-symbol in p (group-r tree)))
+           (b (if (fx< r 0) -1 (h/read-symbol in (fxshr r 12) (group-b tree))))
+           (a (if (fx< b 0) -1 (h/read-symbol in (fxshr b 12) (group-a tree)))))
+      (if (fx< a 0) (res/Err "webp: truncated literal")
+        (let ((v (signed32-pixel (pack-argb (fxand a 255) (fxand r 255) g (fxand b 255)))))
+          (dispatch-loop m (fxshr a 12) (fx+ i 1) (i32-vec-set out i v) (cache-put cache v (model-cache-bits m)))))))
+
+  ;; VP8L terminates exactly at the configured pixel count, including zero-bit singleton runs.
+  (def- pixel-loop ((m Model) (p i64) (i i64) (out !i32-vec) (cache !i32-vec)) -> (res/Result Pixels str)
+    (if (fx= i (model-count m)) (res/Ok (make-pixels out p))
+      (let* ((tree (group-at m i)) (s (h/read-symbol (model-in m) p (group-g tree)))
+             (sym0 (fxand s 4095)) (q (fxshr s 12)))
+        (cond ((fx< s 0) (res/Err "webp: truncated pixel code"))
+              ((fx< sym0 256) (literal m tree q sym0 i out cache))
+              ((fx< sym0 280) (read-match m tree q sym0 i out cache))
+              (t (let ((v (i32-vec-ref cache (fx- sym0 280))))
+                   (pixel-loop m q (fx+ i 1) (i32-vec-set out i v) (cache-put cache v (model-cache-bits m)))))))))
+
+  ;; Checks group count against both configured limits and the minimum four bits per tree.
+  (def- with-meta ((in h/BitInput) (p i64) (w i64) (height i64) (shift i64) (meta i32-vec) (count i64)
+                   (cache i64) (limit i64)) -> (res/Result Pixels str)
+    (let ((cache-size (if (fx= cache 0) 0 (fxshl 1 cache))))
+      (if (or (fx> count limit) (fx> count 4096) (fx> (fx* count 20) (h/span-bits in p)))
+        (res/Err "webp: prefix groups exceed limits")
+        (match (read-groups in p count (fx+ 280 cache-size) nil)
+          ((res/Err e) (res/Err e))
+          ((res/Ok g)
+           (let* ((n (fx* w height)) (m (make-model in w n shift (ceil-shift w shift) meta (car g) cache (distance-map))))
+             (dispatch-loop m (cdr g) 0 (i32-vec-make n 0) (i32-vec-make cache-size 0))))))))
+
+  ;; Only the main image can introduce the extra entropy image. No recursive metadata is possible.
+  (def- decode-model ((in h/BitInput) (p i64) (w i64) (height i64) (main bool) (cache i64) (limit i64)) -> (res/Result Pixels str)
+    (let* ((flag (if main (h/read-bits in p 1) 0)) (q (if main (fx+ p 1) p)))
+      (cond ((fx< flag 0) (res/Err "webp: truncated prefix group header"))
+            ((fx= flag 0) (with-meta in q w height 0 (i32-vec-make 0 0) 1 cache limit))
+            (t (let ((shift (h/read-bits in q 3)))
+                 (if (fx< shift 0) (res/Err "webp: truncated entropy image size")
+                   (let* ((bits (fx+ shift 2)) (ew (ceil-shift w bits)) (eh (ceil-shift height bits)))
+                     (match (decode-pixels in (fx+ q 3) ew eh nil limit)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok pix)
+                        (let* ((meta (pixels-data pix)) (count (fx+ 1 (max-id meta 0 (fx* ew eh) 0))))
+                          (with-meta in (pixels-next pix) w height bits meta count cache limit)))))))))))
+
+  ;; Reads an image without transforms, caching only when the on-wire cache exponent is legal.
+  (def decode-pixels ((in h/BitInput) (p i64) (w i64) (height i64) (main bool) (limit i64)) -> (res/Result Pixels str)
+    (let ((flag (h/read-bits in p 1)) (q (fx+ p 1)))
+      (cond ((or (fx< flag 0) (fx<= w 0) (fx<= height 0) (fx> w (fx/ 8388608 height)))
+             (res/Err "webp: invalid image stream"))
+            ((fx= flag 0) (decode-model in q w height main 0 limit))
+            (t (let ((cache (h/read-bits in q 4)))
+                 (if (or (fx< cache 1) (fx> cache 11)) (res/Err "webp: invalid color cache size")
+                   (decode-model in (fx+ q 4) w height main cache limit))))))))

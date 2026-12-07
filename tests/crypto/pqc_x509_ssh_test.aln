@@ -1,4 +1,4 @@
-;;; tests/crypto/pqc_x509_ssh_test.aln -- ML-DSA X.509 (exp.x509_pqc) and SSH mlkem768x25519-sha256 (exp.ssh_pq)
+;;; tests/crypto/pqc_x509_ssh_test.aln -- ML-DSA X.509 (x509_pqc) and SSH mlkem768x25519-sha256 (ssh_pq)
 ;;;
 ;;; Pure checks: LAMPS AlgorithmIdentifier strictness, SPKI / PKCS#8 codecs, ML-DSA-44/65/87 certificate
 ;;; issuance + chain verification, SSH hybrid KEX round trips, RFC 4253 key derivation and tamper rejection.
@@ -7,16 +7,16 @@
 ;;; Prints PQC_X509_SSH_OK on success.
 
 (import result :as r)
-(import exp.crypto :as crypto)
-(import exp.pem :as pem)
-(import exp.x509_ext :as xext)
-(import exp.x509_pqc :as pqc)
-(import exp.x509 :as x509)
-(import exp.x509_verify :as xverify)
-(import exp.x509_crypto :as xc)
-(import exp.ssh_key :as ssh)
-(import exp.ssh_pq :as kex)
-(import exp.sh :as sh)
+(import crypto :as crypto)
+(import pem :as pem)
+(import x509_ext :as xext)
+(import x509_pqc :as pqc)
+(import x509 :as x509)
+(import x509_verify :as xverify)
+(import x509_crypto :as xc)
+(import ssh_key :as ssh)
+(import ssh_pq :as kex)
+(import sh :as sh)
 
 ;; ---------------------------------------------------------------------------
 ;; Shared helpers
@@ -78,7 +78,7 @@
 (def- now () -> i64 1800000000)
 
 ;; ---------------------------------------------------------------------------
-;; Section 1: pure exp.x509_pqc codecs
+;; Section 1: pure x509_pqc codecs
 ;; ---------------------------------------------------------------------------
 
 ;; Unwrap a seed-derived ML-DSA key or raise.

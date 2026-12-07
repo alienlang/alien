@@ -1,7 +1,7 @@
 # Fused Transformer kernel pack: parity tests and A100 benchmarks
 
 These files exercise `ext/ml/rt_cuda_xform_ops.h`, the runtime's built-in PTX 7.0 Transformer kernel
-pack, through the Alien client `lib/exp/ml/cuda_xform_ops.aln`.
+pack, through the Alien client `lib/ml/cuda_xform_ops.aln`.
 
 | File | Purpose |
 | --- | --- |

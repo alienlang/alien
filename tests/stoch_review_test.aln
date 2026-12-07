@@ -1,0 +1,368 @@
+;;; Regression tests for adversarial review findings H1, M1, M2, M4, L1, and L2 plus the R68/R69 numeric-range findings
+;;; (cancellation- and underflow-free moments, overflow-free kinetics, absorption, tau-leap event totals, ensemble and
+;;; hitting-time sums) under --caps none.
+(import stoch :as st)
+(import stoch_sde :as sde)
+(import stoch_ssa :as ssa)
+(import result :as r)
+
+;; Aborts native test execution on any failed regression check.
+(def- check ((ok bool) (msg str)) -> bool
+  (if ok t (error msg)))
+
+;; Unwraps an expected Ok result, preserving its diagnostic on failure.
+(def- (ok a) ((v (r/Result a str))) -> a
+  (match v ((r/Ok x) x) ((r/Err e) (error e))))
+
+;; True iff a Result is Err.
+(def- (err? a) ((v (r/Result a str))) -> bool
+  (match v ((r/Err _) t) ((r/Ok _) nil)))
+
+;; Checks H1: wide 64-bit values inside public i64-vec inputs return Err with zero raises.
+(def- test-h1 ((lim st/StochLimits)) -> bool
+  (let* ((net (ok (st/ssa-birth-death 1.0 1.0 lim)))
+         (w60 (i64-vec-set (i64-vec-make 1 0) 0 1152921504606846976))
+         (w62 (i64-vec-set (i64-vec-make 1 0) 0 4611686018427387904))
+         (wneg (i64-vec-set (i64-vec-make 1 0) 0 -9223372036854775808))
+         (z1 (i64-vec-make 1 0))
+         (dup-w (i64-vec-set (i64-vec-set (i64-vec-make 2 0) 0 4611686018427387904) 1 0))
+         (d2 (i64-vec-from-list (list 1 1))))
+    (check (and (err? (st/ssa-direct net w60 1.0 1 lim))
+                (err? (st/ssa-direct net w62 1.0 1 lim))
+                (err? (st/ssa-direct net wneg 1.0 1 lim))
+                (err? (st/ssa-next-reaction net w60 1.0 1 lim))
+                (err? (st/ssa-next-reaction net w62 1.0 1 lim))
+                (err? (st/ssa-next-reaction net wneg 1.0 1 lim))
+                (err? (st/ssa-tau-leap net w62 1.0 0.1 0.0 1 lim))
+                (err? (st/ssa-tau-leap net wneg 1.0 0.1 0.0 1 lim))
+                (err? (st/ssa-ensemble-par net w62 1.0 4 1 (st/ssa-method-direct) 1 lim))
+                (err? (st/ssa-ensemble-par net wneg 1.0 4 1 (st/ssa-method-next-reaction) 2 lim))
+                (err? (st/ssa-reaction (ssa/FirstOrder 1.0 0) z1 w60))
+                (err? (st/ssa-reaction (ssa/FirstOrder 1.0 0) z1 w62))
+                (err? (st/ssa-reaction (ssa/FirstOrder 1.0 0) z1 wneg))
+                (err? (st/ssa-reaction (ssa/FirstOrder 1.0 0) w62 z1))
+                (err? (st/ssa-reaction (ssa/FirstOrder 1.0 0) wneg z1))
+                (err? (st/ssa-reaction (ssa/ZeroOrder 1.0) dup-w d2)))
+           "H1: wide 64-bit values inside public i64-vec must return Err")))
+
+;; Checks M1: SdeCustom PlatenSRK perturbs only coordinate i, injecting zero spurious cross-derivative term.
+(def- test-m1 ((lim st/StochLimits)) -> bool
+  (let* ((m-off (st/sde-custom-model
+                  (f64-vec-from-list (list 1.0 0.0))
+                  (lambda ((_x f64-vec) (_t f64)) -> f64-vec (f64-vec-make 2 0.0))
+                  (lambda ((x f64-vec) (_t f64)) -> f64-vec (f64-vec-from-list (list 1.0 (f64-vec-ref x 0))))
+                  (lambda ((_x f64-vec) (_t f64)) -> f64-vec (f64-vec-make 2 0.0))
+                  (f64-vec-make 0 0.0)))
+         (tr-em (ok (st/sde-solve-nd m-off 0.0 0.0625 16 42 (st/sde-euler-maruyama) lim)))
+         (tr-mi (ok (st/sde-solve-nd m-off 0.0 0.0625 16 42 (st/sde-milstein) lim)))
+         (tr-sr (ok (st/sde-solve-nd m-off 0.0 0.0625 16 42 (st/sde-platen-srk) lim)))
+         (fe (st/sdetrajectory-final-state tr-em))
+         (fm (st/sdetrajectory-final-state tr-mi))
+         (fs (st/sdetrajectory-final-state tr-sr))
+         (m-diag (st/sde-custom-model
+                   (f64-vec-from-list (list 1.0 2.0))
+                   (lambda ((x f64-vec) (_t f64)) -> f64-vec
+                     (f64-vec-from-list (list (f64* 0.05 (f64-vec-ref x 0)) (f64* 0.03 (f64-vec-ref x 1)))))
+                   (lambda ((x f64-vec) (_t f64)) -> f64-vec
+                     (f64-vec-from-list (list (f64* 0.3 (f64-vec-ref x 0)) (f64* 0.4 (f64-vec-ref x 1)))))
+                   (lambda ((_x f64-vec) (_t f64)) -> f64-vec (f64-vec-from-list (list 0.3 0.4)))
+                   (f64-vec-make 0 0.0)))
+         (m-gbm (sde/SdeGbm (f64-vec-from-list (list 1.0 2.0)) (f64-vec-from-list (list 0.05 0.03))
+                            (f64-vec-from-list (list 0.3 0.4)) (f64-vec-make 0 0.0)))
+         (d-cust (st/sdetrajectory-final-state (ok (st/sde-solve-nd m-diag 0.0 0.01 50 99 (st/sde-platen-srk) lim))))
+         (d-gbm (st/sdetrajectory-final-state (ok (st/sde-solve-nd m-gbm 0.0 0.01 50 99 (st/sde-platen-srk) lim)))))
+    (check (and (f64= (f64-vec-ref fs 0) (f64-vec-ref fe 0))
+                (f64= (f64-vec-ref fs 1) (f64-vec-ref fe 1))
+                (f64= (f64-vec-ref fm 1) (f64-vec-ref fe 1))
+                (f64< (sde/stoch-abs (f64- (f64-vec-ref d-cust 0) (f64-vec-ref d-gbm 0))) 1.0e-13)
+                (f64< (sde/stoch-abs (f64- (f64-vec-ref d-cust 1) (f64-vec-ref d-gbm 1))) 1.0e-13))
+           "M1: SdeCustom PlatenSRK per-coordinate support avoids spurious off-diagonal term and matches diagonal GBM")))
+
+;; Accumulates centered sample variance / lambda over n draws of Poisson(lam).
+(def- pois-var-ratio ((i i64) (n i64) (lam f64) (rng st/StochRng) (s f64) (s2 f64)) -> f64
+  (if (fx= i n)
+    (let* ((mu (f64/ s (f64 n)))
+           (vr (f64/ (f64- s2 (f64* s mu)) (f64 (fx- n 1)))))
+      (f64/ vr lam))
+    (let* ((pr (ok (st/ssa-poisson-sample lam rng)))
+           (d (f64- (f64 (car pr)) lam)))
+      (pois-var-ratio (fx+ i 1) n lam (cdr pr) (f64+ s d) (f64+ s2 (f64* d d))))))
+
+;; Checks M2: cancellation-free Hormann PTRS matches exact Poisson variance through lambda = 1e14.
+(def- test-m2 () -> bool
+  (let* ((r5 (pois-var-ratio 0 80000 5.0e13 (ok (st/stoch-rng-seed 12345 0)) 0.0 0.0))
+         (r10 (pois-var-ratio 0 80000 1.0e14 (ok (st/stoch-rng-seed 12345 1)) 0.0 0.0)))
+    (check (and (f64> r5 0.985) (f64< r5 1.015) (f64> r10 0.985) (f64< r10 1.015))
+           "M2: Poisson PTRS variance/lambda remains exact through 1e14")))
+
+;; Checks M4: stoch-quantiles never overflows or produces NaN on extreme finite doubles.
+(def- test-m4 ((lim st/StochLimits)) -> bool
+  (let* ((q1 (ok (st/stoch-quantiles (f64-vec-from-list (list -1.0e308 1.0e308)) lim)))
+         (v21 (f64-vec-set (f64-vec-set (f64-vec-make 21 1.0e308) 0 -1.7e308) 1 -1.0e308))
+         (q2 (ok (st/stoch-quantiles v21 lim)))
+         (dm 1.7976931348623157e308)
+         (q3 (ok (st/stoch-quantiles (f64-vec-from-list (list dm dm)) lim))))
+    (check (and (sde/stoch-finite? (at q1 0)) (sde/stoch-finite? (at q1 1)) (sde/stoch-finite? (at q1 2))
+                (f64= (at q1 1) 0.0)
+                (sde/stoch-finite? (at q2 0)) (sde/stoch-finite? (at q2 1)) (sde/stoch-finite? (at q2 2))
+                (f64= (at q2 0) -1.0e308) (f64= (at q2 1) 1.0e308) (f64= (at q2 2) 1.0e308)
+                (f64= (at q3 0) dm) (f64= (at q3 1) dm) (f64= (at q3 2) dm))
+           "M4: stoch-quantiles avoids overflow/NaN on extreme finite doubles")))
+
+;; Checks L1 & L2: widened exported integer helpers never raise on BigInts, and Cholesky uses relative tolerances.
+(def- test-l1-l2 ((lim st/StochLimits)) -> bool
+  (let* ((big 4611686018427387904)
+         (nbig -9223372036854775808)
+         (huge 1267650600228229401496703205376)
+         (b0 (sde/stoch-xoshiro-seed-into! (i64-vec-make 12 7) big 0))
+         (b1 (sde/stoch-xoshiro-seed-into! (i64-vec-make 12 9) 1 huge))
+         (indef1 (st/stoch-cholesky (f64-vec-from-list (list 0.0 1.0e-11 1.0e-11 0.0)) 2 lim))
+         (indef2 (st/stoch-cholesky (f64-vec-from-list (list 1.0e-20 1.0e-11 1.0e-11 1.0e-20)) 2 lim))
+         (psd-sm (ok (st/stoch-cholesky (f64-vec-from-list (list 1.0e-20 1.0e-20 1.0e-20 1.0e-20)) 2 lim)))
+         (psd-z (ok (st/stoch-cholesky (f64-vec-from-list (list 0.0 0.0 0.0 0.0)) 2 lim))))
+    (check (and (not (sde/stoch-cap? 1 big))
+                (not (sde/stoch-cap? big 10))
+                (not (sde/stoch-mul-le? big 2 10))
+                (not (sde/stoch-mul-le? 2 nbig 10))
+                (not (sde/stoch-mul-le? 2 2 huge))
+                (f64= (sde/stoch-xoshiro-u01 big) 0.0)
+                (f64= (sde/stoch-xoshiro-u01 nbig) 0.0)
+                (f64> (sde/stoch-xoshiro-u01-pos huge) 0.0)
+                (fx= (i64-vec-ref b0 0) 7)
+                (fx= (i64-vec-ref b1 0) 9)
+                (err? indef1)
+                (err? indef2)
+                (f64< (sde/stoch-abs (f64- (f64-vec-ref psd-sm 0) 1.0e-10)) 1.0e-24)
+                (f64< (sde/stoch-abs (f64-vec-ref psd-sm 3)) 1.0e-17)
+                (f64= (f64-vec-ref psd-z 0) 0.0))
+           "L1/L2: widened helpers never raise on wide ints and Cholesky enforces relative PSD tolerance")))
+
+;; True iff a is within rel * |b| of the nonzero reference b.
+(def- rel? ((a f64) (b f64) (rel f64)) -> bool
+  (f64< (sde/stoch-abs (f64- a b)) (f64* rel (sde/stoch-abs b))))
+
+;; R68-M: 1 - exp(-k T) cancelled to 0 for small k T (birth-death mean 0 instead of k1 T = 1, GBM/OU/CIR variance 0)
+;; and mean^2 overflowed a representable GBM variance (Err for x0 = 1e160); expm1 forms are exact to a few ulps.
+(def- test-r68-moments () -> bool
+  (let* ((bd (ok (st/stoch-birth-death-moments 0 1.0 1.0e-17 1.0)))
+         (bd9 (ok (st/stoch-birth-death-moments 0 1.0 1.0e-9 1.0)))
+         (bd3 (ok (st/stoch-birth-death-moments 10 2.0 1.0e-12 3.0)))
+         (g (ok (st/stoch-gbm-moments 1.0 0.0 1.0e-10 1.0)))
+         (gbig (ok (st/stoch-gbm-moments 1.0e160 0.0 1.0e-10 1.0)))
+         (gexp (ok (st/stoch-gbm-moments 1.0e-300 710.0 0.0 1.0)))
+         (ou (ok (st/stoch-ou-moments 0.0 1.0e-17 0.0 1.0 1.0)))
+         (cir (ok (st/stoch-cir-moments 1.0 1.0e-17 1.0 1.0 1.0))))
+    (check (and (rel? (car bd) 1.0 1.0e-15) (rel? (cdr bd) 1.0 1.0e-15)
+                (rel? (car bd9) 0.9999999995 1.0e-15)
+                (rel? (car bd3) 15.999999999961 1.0e-14) (rel? (cdr bd3) 6.000000000021 1.0e-14)
+                (rel? (cdr g) 1.0e-20 1.0e-14) (rel? (cdr gbig) 1.0e300 1.0e-14)
+                (rel? (car gexp) 223399476.6161711 1.0e-13) (f64= (cdr gexp) 0.0)
+                (rel? (cdr ou) 1.0 1.0e-15) (rel? (cdr cir) 1.0 1.0e-15))
+           "R68-M: closed-form moments must not cancel for small rates or overflow mean^2")))
+
+;; Network with one reaction producing species 1 from a kinetics law on species 0.
+(def- one-rxn ((kin ssa/SsaKinetics) (lim st/StochLimits)) -> st/SsaNetwork
+  (ok (st/ssa-network 2 (vec (ok (st/ssa-reaction kin (i64-vec-make 1 1) (i64-vec-make 1 1)))) lim)))
+
+;; R68-K: Hill km^n overflowed (vmax*x^n/(inf + x^n) = NaN, Err) although the propensity is 1.526; Michaelis-Menten
+;; vmax*x overflowed (Err) although vmax*x/(km + x) ~ 1e300 is representable and simply exhausts max-events.
+(def- test-r68-kinetics ((lim st/StochLimits)) -> bool
+  (let* ((hill (one-rxn (ssa/Hill 1.0e69 2.0e19 16.0 0) lim))
+         (init (i64-vec-from-list (list 1000000000000000 0)))
+         (hd (ok (st/ssa-direct hill init 1000.0 41 lim)))
+         (hn (ok (st/ssa-next-reaction hill init 1000.0 42 lim)))
+         (small (ok (st/stoch-limits 16777216 256 1048576 1048576 65536 65536 1000)))
+         (mm (one-rxn (ssa/MichaelisMenten 1.0e300 1.0 0) lim))
+         (md (ok (st/ssa-direct mm (i64-vec-from-list (list 10000000000 0)) 1.0 43 small))))
+    (check (and (f64< (sde/stoch-abs (f64- (f64 (st/ssaresult-events hd)) 1525.88)) 240.0)
+                (f64< (sde/stoch-abs (f64- (f64 (st/ssaresult-events hn)) 1525.88)) 240.0)
+                (st/ssaresult-truncated md) (= (st/ssaresult-events md) 1000))
+           "R68-K: Hill and Michaelis-Menten propensities must not overflow when the propensity is finite")))
+
+;; R68-A: a positive but tiny total propensity (-log(u)/a0 = inf) was reported as an absorbing state by all
+;; three engines; the next event simply lies beyond t-end.
+(def- test-r68-absorbed ((lim st/StochLimits)) -> bool
+  (let* ((net (ok (st/ssa-birth-death 1.0e-310 0.0 lim))) (z (i64-vec-make 1 0))
+         (d (ok (st/ssa-direct net z 5.0 1 lim))) (n (ok (st/ssa-next-reaction net z 5.0 1 lim)))
+         (l (ok (st/ssa-tau-leap net z 5.0 0.1 0.0 1 lim))))
+    (check (and (not (st/ssaresult-absorbed d)) (not (st/ssaresult-absorbed n)) (not (st/ssaresult-absorbed l))
+                (f64= (st/ssaresult-final-time d) 5.0) (f64= (st/ssaresult-final-time n) 5.0)
+                (= (st/ssaresult-events d) 0) (= (st/ssaresult-events n) 0) (= (st/ssaresult-events l) 0))
+           "R68-A: positive propensity must not be reported as absorbed")))
+
+;; Fills a reaction vector with n copies of one validated reaction.
+(def- copies ((i i64) (n i64) (rx ssa/SsaReaction) (out (!vec ssa/SsaReaction))) -> (vec ssa/SsaReaction)
+  (if (fx= i n) out (copies (fx+ i 1) n rx (put out i rx))))
+
+;; R68-T: 12000 rate-1e14 channels summed one leap's Poisson counts past 2^60 and wrapped the fixnum event total
+;; to -1105843008649835130; a leap now fires at most 10^15 events (tau halves until it fits).
+(def- test-r68-tau-events ((lim st/StochLimits)) -> bool
+  (let* ((rx (ok (st/ssa-reaction (ssa/ZeroOrder 1.0e14) (i64-vec-make 0 0) (i64-vec-make 0 0))))
+         (net (ok (st/ssa-network 1 (copies 0 12000 rx (vec-make 12000 rx)) lim)))
+         (res (ok (st/ssa-tau-leap net (i64-vec-make 1 0) 1.0 1.0 0.0 7 lim))))
+    (check (and (fixnump (st/ssaresult-events res)) (> (st/ssaresult-events res) 100000000000000)
+                (<= (st/ssaresult-events res) 1000000000000000) (st/ssaresult-truncated res))
+           "R68-T: tau-leap event totals must not wrap")))
+
+;; R68-E: 1000 deterministic paths at 1.5e306 returned Err: the raw sum overflowed, and even at 1.5e300 the rounded
+;; mean's noise squared overflowed the zero variance; shifted power-of-two column units keep both exact.
+(def- test-r68-ensemble ((lim st/StochLimits)) -> bool
+  (let* ((ou (ok (st/stoch-ou 1.5e306 1.0 1.5e306 0.0)))
+         (cfg (ok (st/sde-ensemble-config 1000 4 0.01 0.0 5 (st/sde-euler-maruyama) 0.0 nil t 1)))
+         (s (ok (st/stoch-sde-ensemble ou cfg lim))))
+    (check (and (rel? (f64-vec-ref (st/ensemblestats-mean s) 0) 1.5e306 1.0e-15)
+                (f64= (f64-vec-ref (st/ensemblestats-variance s) 0) 0.0))
+           "R68-E: ensemble moments must not overflow for representable means")))
+
+;; True iff a is within tol * |b| of b (tol = 0 demands exact equality).
+(def- near? ((a f64) (b f64) (tol f64)) -> bool
+  (not (f64> (sde/stoch-abs (f64- a b)) (f64* tol (sde/stoch-abs b)))))
+
+;; True iff an Ok moment pair is (mean . var) to relative tolerance tol.
+(def- moments? ((v (r/Result (pair f64 f64) str)) (mean f64) (var f64) (tol f64)) -> bool
+  (match v ((r/Ok p) (and (near? (car p) mean tol) (near? (cdr p) var tol))) ((r/Err _) nil)))
+
+;; R69 HIGH-2: k T underflow collapsed (1 - e^(-k T)) / k to 0 instead of T (OU/CIR/birth-death variance and the
+;; birth-death mean, silent Ok 0), sigma^2 underflow zeroed a 1e260 GBM variance, and T = 0 gave inf * 0 in OU.
+;; References: 120-digit decimal evaluation at the exact double inputs.
+(def- test-r69-underflow () -> bool
+  (check (and (moments? (st/stoch-ou-moments 0.0 1.0e-160 0.0 1.0e100 1.0e-165) 0.0 1.0e35 1.0e-15)
+              (moments? (st/stoch-cir-moments 1.0e165 1.0e-160 1.0 1.0 1.0e-165) 1.0e165 0.9999999999999999 1.0e-15)
+              (moments? (st/stoch-birth-death-moments 0 1.0e200 1.0e-170 1.0e-170) 1.0e30 1.0e30 1.0e-15)
+              (moments? (st/stoch-birth-death-moments 0 1.0 5.0e-324 0.5) 0.5 0.5 0.0)
+              (moments? (st/stoch-gbm-moments 1.0e300 0.0 1.0e-170 1.0) 1.0e300 1.0e260 1.0e-15)
+              (moments? (st/stoch-ou-moments 3.0 1.0e308 5.0 1.0 0.0) 3.0 0.0 0.0)
+              (moments? (st/stoch-gbm-moments 1.0e300 0.0 1.0e200 0.0) 1.0e300 0.0 0.0)
+              (moments? (st/stoch-ou-moments 0.0 1.0e308 0.0 1.0e100 1.0) 0.0 5.0e-109 1.0e-15))
+         "R69 HIGH-2: moments must not flush or fail when k T or sigma^2 underflows, or at T = 0"))
+
+;; R69 MED-3: representable GBM/OU moments with extreme exponents returned Err (expm1(900) = inf, a one-split
+;; exp(1420) = inf, 0 * inf for an underflowed mean, sigma^2 = inf for sigma = 1e160, x0 - mu = inf). R70: the
+;; mean-reverting means mu + (x0 - mu) e^(-theta T) cancelled to 0 when e^(-theta T) rounds to 1 (true -1e70, 1e70).
+(def- test-r69-extremes () -> bool
+  (check (and (moments? (st/stoch-gbm-moments 1.0e-100 0.0 30.0 1.0) 1.0e-100 7.328814222307422e190 1.0e-14)
+              (moments? (st/stoch-gbm-moments 1.0e-310 1420.0 0.0 1.0) 4.9907326152379025e306 0.0 1.0e-14)
+              (moments? (st/stoch-gbm-moments 1.0 -750.0 40.0 1.0) 0.0 2.6881171418161356e43 1.0e-14)
+              (moments? (st/stoch-gbm-moments 1.0 0.0 1.0e160 1.0e-320) 1.0 1.7182515664924838 1.0e-14)
+              (moments? (st/stoch-ou-moments 1.0e308 1.0 -1.0e308 1.0 1.0)
+                        -2.6424111765711535e307 0.43233235838169365 1.0e-14)
+              (moments? (st/stoch-ou-moments 1.0 1.0e-30 -1.0e100 0.0 1.0) -1.0e70 0.0 1.0e-14)
+              (moments? (st/stoch-cir-moments 1.0 1.0e-30 1.0e100 0.0 1.0) 1.0e70 0.0 1.0e-14))
+         "R69 MED-3: extreme-exponent moments must stay representable and cancellation-free"))
+
+;; R70: an exponent formed as a rounded product (mu T, sigma^2 T, rate T near 700) cost |exponent| ulps of every
+;; e^(...) factor (relative errors 1.6e-14 to 3.4e-14 here); the products now carry their exact low words.
+(def- test-r70-exponents () -> bool
+  (check (and (moments? (st/stoch-gbm-moments 1.0 0.0 26.457513110645905 1.0) 1.0 1.0142320547349766e304 1.0e-15)
+              (moments? (st/stoch-gbm-moments 1.0e-300 7.000123 0.0 100.1) 20677.14786972707 0.0 1.0e-15)
+              (moments? (st/stoch-ou-moments 1.0 700.1234 0.0 0.0 1.0000001) 8.714456827291791e-305 0.0 1.0e-15)
+              (moments? (st/stoch-birth-death-moments 1000000000000000000 0.0 3.3 211.7)
+                        3.958512289422258e-286 3.958512289422258e-286 1.0e-15))
+         "R70: large exponents must keep the e^(...) factors accurate to a few ulps"))
+
+;; R71 HIGH-1: past s = sigma^2 T = 700 the GBM variance linearized e^delta as 1 + delta for the low word delta of
+;; 2 mu T + s, which reaches O(ulp(s)) when large 2 mu T and s cancel: negative variances (-46 for true 3.87e-21),
+;; 2 for e, 65 for e^64, and Ok 6154 for the unrepresentable e^6153. The exponent is now summed exactly.
+;; References: 1000-digit decimal evaluation at the exact double inputs.
+(def- test-r71-cancel () -> bool
+  (check (and (moments? (st/stoch-gbm-moments 1.0 -500000009000000064.0 1000000009.0 1.0) 0.0 3.873997628687187e-21
+                        4.5e-16)
+              (moments? (st/stoch-gbm-moments 1.0 -5000000100000000.0 100000001.0 1.0) 0.0 2.718281828459045 4.5e-16)
+              (moments? (st/stoch-gbm-moments 1.0 -500000008000000000.0 1000000008.0 1.0) 0.0 6.235149080811617e27
+                        4.5e-16)
+              (moments? (st/stoch-gbm-moments 1.0 -500020375031.78735 1000020.3748242202 100000.0)
+                        0.0 1.3968807176375048e-37 4.5e-16)
+              (moments? (st/stoch-gbm-moments 1.0 -500000009000000064.0 1000000009.0 0.3) 0.0 7.523982992164214e-7
+                        4.5e-16)
+              (err? (st/stoch-gbm-moments 1.0 -50000000030000000000.0 10000000003.0 1.0)))
+         "R71 HIGH-1: cancelling 2 mu T and sigma^2 T must give the exact GBM variance or fail closed"))
+
+;; R71 MED-1: when 2 mu T overflowed to -inf and sigma^2 T to +inf their f64 sum was NaN (spurious Err) although
+;; T (2 mu + sigma^2) is far below -4000 (true moments 0) or exactly 0 (variance x0^2); a dominant sigma^2 T fails.
+(def- test-r71-overflow () -> bool
+  (check (and (moments? (st/stoch-gbm-moments 1.0 -1.0e308 1.4142135623730951e154 1.0) 0.0 0.0 0.0)
+              (moments? (st/stoch-gbm-moments 2.771208434899787e-71 -6.845620840763372e210 1.1023747968367937e98
+                                              4.725585643620553e166) 0.0 0.0 0.0)
+              (moments? (st/stoch-gbm-moments 1.0 -2.0 2.0 1.0e308) 0.0 1.0 0.0)
+              (moments? (st/stoch-gbm-moments 3.0 -2.0 2.0 1.0e308) 0.0 9.0 0.0)
+              (err? (st/stoch-gbm-moments 1.0 -1.0e300 1.0e200 1.0e10)))
+         "R71 MED-1: overflowing 2 mu T and sigma^2 T must not make NaN of a representable GBM variance"))
+
+;; True iff an Ok moment pair is exactly (+0.0 . +0.0), sign bits included.
+(def- pos-zeros? ((v (r/Result (pair f64 f64) str))) -> bool
+  (match v ((r/Ok p) (and (= (f64->bits (car p)) 0) (= (f64->bits (cdr p)) 0))) ((r/Err _) nil)))
+
+;; R71 LOW-1: once |hi| >= 2^52 the low word of mu T or k T can exceed 1, so 1 + lo or 1 - lo turned the underflowed
+;; +0.0 of a non-negative moment into -0.0 (GBM mean and variance in every branch, CIR variance, birth-death moments).
+(def- test-r71-sign () -> bool
+  (check (and (= (f64->bits (car (ok (st/stoch-gbm-moments 1.0 -500000009000000064.0 1000000009.0 0.3)))) 0)
+              (pos-zeros? (st/stoch-gbm-moments 1.9643955623186476e163 -5.109381098194517e153 1.0e-10 0.7))
+              (pos-zeros? (st/stoch-gbm-moments 1.0 -2.334985142584811e32 1.0 3.3))
+              (pos-zeros? (st/stoch-gbm-moments 1.0e-300 -5.000000000059e25 10000000000059.0 1.0))
+              (= (f64->bits (cdr (ok (st/stoch-cir-moments 0.0 2.4163201503873687e123 0.0 1.0 0.3)))) 0)
+              (pos-zeros? (st/stoch-birth-death-moments 5 0.0 4.7888391553425614e275 2.970539749864851e-5)))
+         "R71 LOW-1: underflowed non-negative moments must be +0.0"))
+
+;; Network producing species 1 at a Hill rate catalysed by species 0 (whose count stays fixed).
+(def- hill-source ((vm f64) (km f64) (n f64) (lim st/StochLimits)) -> st/SsaNetwork
+  (ok (st/ssa-network 2 (vec (ok (st/ssa-reaction (ssa/Hill vm km n 0) (i64-vec-make 1 1) (i64-vec-make 1 1)))) lim)))
+
+;; True iff Direct and Next-Reaction see a live (non-absorbing) Hill source: no absorption by t-end, and an event
+;; count consistent with the propensity a over a horizon of about 40 expected events.
+(def- hill-live? ((net st/SsaNetwork) (a f64) (lim st/StochLimits)) -> bool
+  (let* ((z (i64-vec-from-list (list 1 0))) (d (ok (st/ssa-direct net z 1.0 3 lim)))
+         (n (ok (st/ssa-next-reaction net z 1.0 3 lim))) (l (ok (st/ssa-tau-leap net z 1.0 0.1 0.0 3 lim)))
+         (hz (f64/ 40.0 a)) (dl (ok (st/ssa-direct net z hz 5 lim))) (nl (ok (st/ssa-next-reaction net z hz 7 lim))))
+    (and (not (st/ssaresult-absorbed d)) (not (st/ssaresult-absorbed n)) (not (st/ssaresult-absorbed l))
+         (f64= (st/ssaresult-final-time d) 1.0) (f64= (st/ssaresult-final-time n) 1.0)
+         (not (st/ssaresult-absorbed dl)) (not (st/ssaresult-absorbed nl))
+         (> (st/ssaresult-events dl) 15) (< (st/ssaresult-events dl) 70)
+         (> (st/ssaresult-events nl) 15) (< (st/ssaresult-events nl) 70))))
+
+;; R69 MED-1: the Hill fallback q = (x / km)^n underflowed (1e-336, 1e-340) or went subnormal, so a positive
+;; propensity vmax q (1e-29, 1e-40, 1e-13) flushed to 0 and all three engines reported absorption.
+(def- test-r69-hill ((lim st/StochLimits)) -> bool
+  (check (and (hill-live? (hill-source 1.0e307 1.0e21 16.0 lim) 1.0e-29 lim)
+              (hill-live? (hill-source 1.0e300 1.0e170 2.0 lim) 1.0e-40 lim)
+              (hill-live? (hill-source 1.0e307 1.0e20 16.0 lim) 1.0e-13 lim))
+         "R69 MED-1: representable Hill propensities must not flush to an absorbing zero"))
+
+;; R69 LOW-2: hitting-time statistics summed raw times, so 1000 deterministic hits at 1.5e306 overflowed (Err);
+;; the OU first-passage censored mean overflowed the same way. Exact power-of-two units keep mean exact, variance 0.
+(def- test-r69-fpt ((lim st/StochLimits)) -> bool
+  (let* ((m (st/sde-custom-model (f64-vec-from-list (list -1.0))
+              (lambda ((_x f64-vec) (_t f64)) -> f64-vec (f64-vec-from-list (list 2.0)))
+              (lambda ((_x f64-vec) (_t f64)) -> f64-vec (f64-vec-from-list (list 0.0)))
+              (lambda ((_x f64-vec) (_t f64)) -> f64-vec (f64-vec-from-list (list 0.0)))
+              (f64-vec-make 0 0.0)))
+         (cfg (ok (st/sde-ensemble-config 1000 2 1.5e306 0.0 5 (st/sde-euler-maruyama) 0.0 t t 1)))
+         (s (ok (st/stoch-sde-ensemble m cfg lim)))
+         (f (ok (st/stoch-ou-first-passage-par -1.0 1.0e-306 1.0 0.0 0.0 t 1.0e306 2 1000 9 1 lim))))
+    (check (and (= (st/ensemblestats-hit-count s) 1000) (f64= (st/ensemblestats-mean-fpt s) 1.5e306)
+                (f64= (st/ensemblestats-fpt-variance s) 0.0)
+                (= (st/fptstats-hit-count f) 1000) (f64= (st/fptstats-mean-fpt f) 1.0e306)
+                (f64= (st/fptstats-fpt-variance f) 0.0) (rel? (st/fptstats-mean-censored f) 1.0e306 1.0e-13))
+           "R69 LOW-2: hitting-time statistics must not overflow for representable times")))
+
+;; Runs all adversarial review regressions under --caps none.
+(def main () -> str
+  (let ((lim (st/stoch-default-limits)))
+    (test-h1 lim)
+    (test-m1 lim)
+    (test-m2)
+    (test-m4 lim)
+    (test-l1-l2 lim)
+    (test-r68-moments)
+    (test-r68-kinetics lim)
+    (test-r68-absorbed lim)
+    (test-r68-tau-events lim)
+    (test-r68-ensemble lim)
+    (test-r69-underflow)
+    (test-r69-extremes)
+    (test-r70-exponents)
+    (test-r71-cancel)
+    (test-r71-overflow)
+    (test-r71-sign)
+    (test-r69-hill lim)
+    (test-r69-fpt lim)
+    "STOCH_REVIEW_OK H1=PASS M1=PASS M2=PASS M4=PASS L1=PASS L2=PASS"))

@@ -1,0 +1,259 @@
+;;; lib/san_probe.aln -- Opt-in sanitizer toolchain probe: finds a C compiler that compiles, links and runs a small
+;;; sanitized program, so a sanitizer gate skips only when no compiler can sanitize and still fails on real build errors.
+;;; Usage:
+;;;   (import san_probe :as sp)
+;;;   Compile with: build/alien --lib-dir lib --file app.aln ...
+
+(module san_probe
+  (import str :as s)
+  (import sh :as sh)
+  (export sanitizer-flags probe-sanitizer-cc probe-sanitizer-flags san-cc-or-skip!)
+
+  ;; Ordered list of strings for compiler paths, flags, and diagnostic lines.
+  (type StrList (list str))
+
+  ;; Probe outcome: `(ok . cc)` naming the compiler that built and ran the probe, or `(skip . reason)`.
+  (type SanProbe (pair sym str))
+
+  ;; Fatal-on-first-report -fsanitize flags of a sanitizer kind (asan, ubsan, asan-ubsan, tsan or msan), or nil for an
+  ;; unknown kind.
+  (def sanitizer-flags ((kind sym)) -> StrList
+    (cond
+      ((eq kind 'asan) (list "-fsanitize=address"))
+      ((eq kind 'ubsan) (list "-fsanitize=undefined" "-fno-sanitize-recover=undefined"))
+      ((eq kind 'asan-ubsan) (list "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"))
+      ((eq kind 'tsan) (list "-fsanitize=thread"))
+      ((eq kind 'msan) (list "-fsanitize=memory"))
+      (t nil)))
+
+  ;; Source of the probe program; with need-hdr it includes <sanitizer/asan_interface.h>, which some sanitizing
+  ;; toolchains (a clang without the compiler-rt headers) lack.
+  (def- san-probe-src ((need-hdr bool)) -> str
+    (cat (if need-hdr "#include <sanitizer/asan_interface.h>\n" "")
+         "#include <stddef.h>\n"
+         "int main(void) { volatile size_t z = 0; return (int)z; }\n"))
+
+  ;; First non-blank line of lines, trimmed and cut to 160 bytes for a one-line skip reason.
+  (def- first-diag-loop ((lines StrList)) -> str
+    (cond
+      ((null lines) "(no output)")
+      ((fx> (len (s/trim (car lines))) 0)
+       (let ((ln (s/trim (car lines))))
+         (if (fx<= (len ln) 160) ln (cat (sub ln 0 160) "..."))))
+      (t (first-diag-loop (cdr lines)))))
+
+  ;; First non-blank line of a diagnostic text, or "(no output)".
+  (def- first-diag-line ((text str)) -> str
+    (first-diag-loop (s/split-lines text)))
+
+  ;; Writes content to path through `sh -c` (umask 077, temp file renamed into place), returning t on success; a
+  ;; subprocess keeps the probe free of !fs and of raising writes.
+  (def- sh-write ((path str) (content str)) -> bool !exec
+    (fx= 0 (car (sys-exec (list "/bin/sh" "-c"
+                                "PATH=/usr/bin:/bin; umask 077 && cat > \"$1.tmp.$$\" && mv -f -- \"$1.tmp.$$\" \"$1\""
+                                "_" path)
+                          content))))
+
+  ;; Compiles (`cc -std=c11 <flags> src -o bin`), then runs the probe as dir/san_probe_<i>, a fresh name per candidate
+  ;; so a compiler that exits 0 without writing its output cannot reuse an earlier binary; "" on success, else a reason.
+  (def- san-try-cc ((cc str) (flags StrList) (need-hdr bool) (dir str) (i i64)) -> str (!fs-ro !exec)
+    (let* ((src (sh/path-join dir (cat "san_probe_" (str i) ".c")))
+           (bin (sh/path-join dir (cat "san_probe_" (str i))))
+           (wrote (sh-write src (san-probe-src need-hdr)))
+           (b (if wrote
+                (sh/exec-cmd (cons cc (cons "-std=c11" (append flags (list src "-o" bin)))) "")
+                (vec 1 "" "cannot write the probe source"))))
+      (cond
+        ((not (fx= (at b 0) 0)) (cat "build failed: " (first-diag-line (cat (at b 2) "\n" (at b 1)))))
+        ((not (sh/file-p bin)) "build exited 0 without writing the probe binary")
+        (t
+         (let ((r (sh/exec-timeout 60 nil (list bin) "")))
+           (if (fx= (at r 0) 0)
+             ""
+             (cat "probe binary exited " (str (at r 0)) ": " (first-diag-line (cat (at r 2) "\n" (at r 1))))))))))
+
+  ;; Drops the nil entries of xs, keeping order.
+  (def- keep-strings ((xs (list (? str))) (acc StrList)) -> StrList
+    (if (null xs)
+      (reverse acc)
+      (let ((x (car xs)))
+        (keep-strings (cdr xs) (if (stringp x) (cons x acc) acc)))))
+
+  ;; A sanitizer-compiler variable's value as an executable: a bare name through sh/which, a path only when
+  ;; sh/safe-exe-p accepts it (the ownership rule for explicitly named tools); nil when empty or rejected.
+  (def- env-san-cc ((v str)) -> (? str) (!fs-ro !exec)
+    (cond
+      ((fx= (len v) 0) nil)
+      ((fx< (s/index-of v "/") 0) (sh/which v))
+      (t (let ((ap (sh/abs-path v)))
+           (if (and (stringp ap) (sh/safe-exe-p ap)) ap nil)))))
+
+  ;; Resolves each set variable of names (ALIEN_ML_SAN_CC, then ALIEN_ML_SANITIZER_CC) into `(ccs . rejection-notes)`,
+  ;; both in priority order.
+  (def- env-san-ccs ((names StrList) (env (map str str)) (ccs StrList) (bad StrList)) -> (pair StrList StrList)
+    (!fs-ro !exec)
+    (if (null names)
+      (cons (reverse ccs) (reverse bad))
+      (let* ((nm (car names))
+             (v (get-or env nm ""))
+             (cc (env-san-cc v)))
+        (cond
+          ((fx= (len v) 0) (env-san-ccs (cdr names) env ccs bad))
+          ((null cc) (env-san-ccs (cdr names) env ccs (cons (cat nm "=" v ": not found or not a safe executable") bad)))
+          (t (env-san-ccs (cdr names) env (cons cc ccs) bad))))))
+
+  ;; Built-in candidates after the environment-named compilers: clang, gcc and cc as found by sh/which.
+  (def- default-san-candidates () -> StrList (!fs-ro !exec)
+    (keep-strings (list (sh/which "clang") (sh/which "gcc") (sh/which "cc")) nil))
+
+  ;; Probes each candidate in order, skipping one whose (realpath, name) was already tried (cc -> gcc stays distinct
+  ;; only by name), and returns `(ok . cc)` or `(skip . reason)` listing every failure.
+  (def- san-probe-loop ((ccs StrList) (flags StrList) (need-hdr bool) (dir str) (i i64) (seen (map str bool))
+                        (fails StrList)) -> SanProbe (!fs-ro !exec)
+    (if (null ccs)
+      (cons 'skip (cat "no C compiler compiles, links and runs " (string-join flags " ")
+                       (if need-hdr " with <sanitizer/asan_interface.h>" "")
+                       (if (null fails)
+                         " (no candidate: set ALIEN_ML_SAN_CC or install clang, gcc or cc)"
+                         (cat " (" (string-join (reverse fails) "; ") ")"))))
+      (let* ((cc (car ccs))
+             (rp (sh/realpath cc))
+             (k (cat (if (stringp rp) rp cc) "|" (sh/basename cc))))
+        (if (has seen k)
+          (san-probe-loop (cdr ccs) flags need-hdr dir i seen fails)
+          (let ((why (san-try-cc cc flags need-hdr dir i)))
+            (if (fx= (len why) 0)
+              (cons 'ok cc)
+              (san-probe-loop (cdr ccs) flags need-hdr dir (fx+ i 1) (put seen k t) (cons (cat cc ": " why) fails))))))))
+
+  ;; Runs the probe in a fresh temporary directory without the cache. ALIEN_ML_SAN_CC_ONLY=1 restricts the candidates
+  ;; to the environment-named compilers (pinning a toolchain, or simulating a host without sanitizer runtimes).
+  (def- san-probe-uncached ((flags StrList) (need-hdr bool) (env (map str str))) -> SanProbe (!fs-ro !exec)
+    (let* ((pinned (env-san-ccs (list "ALIEN_ML_SAN_CC" "ALIEN_ML_SANITIZER_CC") env nil nil))
+           (ccs (if (equal (get-or env "ALIEN_ML_SAN_CC_ONLY" "") "1")
+                  (car pinned)
+                  (append (car pinned) (default-san-candidates))))
+           (dir (sh/mktemp-dir "san-probe")))
+      (if (null dir)
+        (error "san_probe: cannot create a temporary directory for the sanitizer probe")
+        (let ((res (san-probe-loop ccs flags need-hdr dir 0 (map) (reverse (cdr pinned)))))
+          (sh/rm-rf dir)
+          res))))
+
+  ;; Field value after `<label>` on the matching line of /proc/self/status-style lines (nth field), or nil.
+  (def- status-field ((lines StrList) (label str) (nth-i i64)) -> (? str)
+    (cond
+      ((null lines) nil)
+      ((s/starts-with (car lines) label)
+       (let ((ws (s/split-ws (car lines))))
+         (if (fx> (len ws) nth-i) (nth nth-i ws) nil)))
+      (t (status-field (cdr lines) label nth-i))))
+
+  ;; Reads a procfs file of this process in-process (a subprocess would read its own), or "" without procfs.
+  (def- read-proc-self ((name str)) -> str !fs-ro
+    (let ((p (cat "/proc/self/" name)))
+      (if (null (sys-lstat p)) "" (read-file p))))
+
+  ;; This process's cache identity "<euid>/<pid>-<starttime>" (the start time tells a recycled pid apart), or nil.
+  (def- proc-self-key () -> (? str) !fs-ro
+    (let* ((st (read-proc-self "stat"))
+           (status (read-proc-self "status"))
+           (op (s/index-of st " ("))
+           (cp (s/last-index-of st ")"))
+           (fields (if (fx> cp op) (s/split-ws (sub st (fx+ cp 1) (len st))) nil))
+           (euid (status-field (s/split-lines status) "Uid:" 2)))
+      (if (or (fx<= op 0) (fx< (len fields) 20) (null euid))
+        nil
+        (cat euid "/" (sub st 0 op) "-" (nth 19 fields)))))
+
+  ;; True when c may appear in a cache file name as is.
+  (def- key-char-ok-p ((c i64)) -> bool
+    (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
+        (fx= c 44) (fx= c 45) (fx= c 46) (fx= c 61) (fx= c 95)))
+
+  ;; Cache key of a flag list: its bytes with every unsafe one mapped to `_`, cut to 120 bytes.
+  (def- flags-key-loop ((t0 str) (i i64) (n i64) (acc StrList)) -> str
+    (if (fx>= i n)
+      (string-join (reverse acc) "")
+      (flags-key-loop t0 (fx+ i 1) n (cons (if (key-char-ok-p (at t0 i)) (sub t0 i (fx+ i 1)) "_") acc))))
+
+  ;; True when /bin/sh confirms dir is a real directory (not a symlink) owned by euid with mode exactly 0700.
+  (def- private-dir-p ((dir str) (euid str)) -> bool !exec
+    (fx= 0 (car (sys-exec (list "/bin/sh" "-c"
+                                "PATH=/usr/bin:/bin; [ -d \"$1\" ] && [ ! -L \"$1\" ] && [ \"$(stat -c '%u:%a' -- \"$1\")\" = \"$2:700\" ]"
+                                "_" dir euid)
+                          ""))))
+
+  ;; Path of this process's cache entry for key under the private per-user directory ${TMPDIR:-/tmp}/alien-san-<euid>,
+  ;; created mode 0700 and used only when it is a real directory owned by this euid with exactly that mode; else nil.
+  (def- san-cache-path ((key str) (env (map str str))) -> (? str) (!fs-ro !exec)
+    (let ((pk (proc-self-key))
+          (tmp (get-or env "TMPDIR" "")))
+      (if (null pk)
+        nil
+        (let* ((slash (s/index-of pk "/"))
+               (euid (sub pk 0 slash))
+               (base (if (and (fx> (len tmp) 0) (fx= (at tmp 0) 47)) tmp "/tmp"))
+               (dir (sh/path-join base (cat "alien-san-" euid)))
+               (_mk (if (null (sys-lstat dir)) (sys-exec (list "mkdir" "-m" "700" "--" dir) "") nil)))
+          (if (private-dir-p dir euid)
+            (sh/path-join dir (cat "san-" (sub pk (fx+ slash 1) (len pk)) "-" key))
+            nil)))))
+
+  ;; Reads a cached outcome (an "ok" or "skip" line, then the payload) from a regular, non-symlink file; nil on a miss,
+  ;; a malformed entry, or a cached compiler that sh/safe-exe-p no longer accepts.
+  (def- san-cache-read ((path (? str))) -> (? SanProbe) (!fs-ro !exec)
+    (if (null path)
+      nil
+      (let* ((r (sys-exec (list "/bin/sh" "-c" "PATH=/usr/bin:/bin; [ ! -L \"$1\" ] && [ -f \"$1\" ] && cat -- \"$1\"" "_" path) ""))
+             (txt (cadr r))
+             (nl (if (fx= (car r) 0) (bytes-find-byte txt 0 10) -1))
+             (tag (if (fx< nl 0) "" (sub txt 0 nl)))
+             (payload (if (fx< nl 0) "" (s/trim (sub txt (fx+ nl 1) (len txt))))))
+        (cond
+          ((and (equal tag "ok") (fx> (len payload) 0) (fx= (at payload 0) 47) (sh/safe-exe-p payload)) (cons 'ok payload))
+          ((and (equal tag "skip") (fx> (len payload) 0)) (cons 'skip payload))
+          (t nil)))))
+
+  ;; Stores an outcome, first removing the entries of processes that have exited (no /proc/<pid>).
+  (def- san-cache-write ((path (? str)) (res SanProbe)) -> bool !exec
+    (if (null path)
+      nil
+      (let ((_prune (sys-exec (list "/bin/sh" "-c"
+                                    "PATH=/usr/bin:/bin; for f in \"$1\"/san-*; do [ -f \"$f\" ] || continue; p=${f##*/san-}; p=${p%%-*}; [ -d \"/proc/$p\" ] || rm -f -- \"$f\"; done"
+                                    "_" (sh/dirname path))
+                              "")))
+        (sh-write path (cat (if (eq (car res) 'ok) "ok" "skip") "\n" (cdr res) "\n")))))
+
+  ;; Finds a C compiler that compiles, links and runs a small program with flags (including
+  ;; <sanitizer/asan_interface.h> when need-hdr). Candidates, in order: $ALIEN_ML_SAN_CC, $ALIEN_ML_SANITIZER_CC (only
+  ;; these with ALIEN_ML_SAN_CC_ONLY=1), clang, gcc, cc. Cached per process; returns `(ok . cc)` or `(skip . reason)`.
+  (def probe-sanitizer-flags ((flags StrList) (need-hdr bool)) -> SanProbe (!fs-ro !exec)
+    (let* ((env (sh/getenv-many (list "ALIEN_ML_SAN_CC" "ALIEN_ML_SANITIZER_CC" "ALIEN_ML_SAN_CC_ONLY" "TMPDIR")))
+           (fs (string-join flags " "))
+           (path (san-cache-path (cat (flags-key-loop fs 0 (if (fx> (len fs) 120) 120 (len fs)) nil)
+                                      (if need-hdr "-hdr" ""))
+                                 env))
+           (hit (san-cache-read path)))
+      (if (not (null hit))
+        hit
+        (let ((res (san-probe-uncached flags need-hdr env)))
+          (san-cache-write path res)
+          res))))
+
+  ;; probe-sanitizer-flags for a sanitizer kind (asan, ubsan, asan-ubsan, tsan or msan); raises on an unknown kind so a
+  ;; typo never turns a gate into a permanent skip.
+  (def probe-sanitizer-cc ((kind sym) (need-asan-header bool)) -> SanProbe (!fs-ro !exec)
+    (let ((flags (sanitizer-flags kind)))
+      (if (null flags)
+        (error (cat "san_probe/probe-sanitizer-cc: unknown sanitizer kind " (str kind)))
+        (probe-sanitizer-flags flags need-asan-header))))
+
+  ;; Returns the compiler probe-sanitizer-cc finds for kind, or prints `[SKIP] <gate>: <reason>` and returns nil.
+  (def san-cc-or-skip! ((kind sym) (need-asan-header bool) (gate str)) -> (? str) (!io !fs-ro !exec)
+    (let ((p (probe-sanitizer-cc kind need-asan-header)))
+      (if (eq (car p) 'ok)
+        (cdr p)
+        (progn
+          (print (cat "[SKIP] " gate ": " (cdr p)))
+          nil)))))

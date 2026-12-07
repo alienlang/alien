@@ -9,7 +9,7 @@
 ;;;          when present, all under -Werror. On an AVX-512F host it then checks that the AVX-512F-only daemon
 ;;;          matches a native AVX-512 daemon and a scalar baseline daemon bit for bit on HNSW (L16 order:
 ;;;          search results and the saved graph) and IVF-Flat / flat (SEQ order: k-means centroids, which must
-;;;          also equal the pure exp.ml.ann reference, and search results) for L2 and IP, with dimensions that
+;;;          also equal the pure ml.ann reference, and search results) for L2 and IP, with dimensions that
 ;;;          end in full and in masked 16-lane tails.
 ;;;   R45-2: ext/ml/rt_neon_ops.h rt_neon_quantize_row_q8_s8 kept an underflowed zero scale for a nonzero row
 ;;;          whose max |x| is a tiny subnormal, so every element quantized to +-127 or to a NaN quotient, and
@@ -23,11 +23,11 @@
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m13_bug_swarm_opus2_r45_test.aln --run main
 ;;; Prints M13_BUG_SWARM_OPUS2_R45_ALL_PASSED on success.
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.ann :as ann)
-(import exp.ml.ann_rt :as art)
+(import str :as strx)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.ann :as ann)
+(import ml.ann_rt :as art)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and data helpers

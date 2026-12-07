@@ -1,8 +1,8 @@
 ;;; Native arm for the reproducible AD and nonlinear least-squares workloads.
-(import exp.autodiff :as ad)
-(import exp.autodiff_rev :as rev)
-(import exp.nlsq :as lm)
-(import exp.ml.math_pure :as math)
+(import autodiff :as ad)
+(import autodiff_rev :as rev)
+(import nlsq :as lm)
+(import ml.math_pure :as math)
 (import result :as res)
 
 ;; Converts any unexpected numerical failure into a failed benchmark.

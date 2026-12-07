@@ -1,14 +1,14 @@
 ;;; examples/touch/dev_ws_bridge.aln -- Loopback alien-dev-v1 WebSocket
 ;;; broadcaster spawned by examples/touch/touch_cli.aln dev --ws-port N.
 ;;;
-;;; Reuses lib/exp/web/dev_reload.aln (loopback 127.0.0.1 binding, fail-closed
+;;; Reuses lib/web/dev_reload.aln (loopback 127.0.0.1 binding, fail-closed
 ;;; Host/Origin allowlists, RFC 6455 Sec-WebSocket-Protocol: alien-dev-v1,
 ;;; monotonic [rev:u32 LE][ambc] binary frames, 1 KiB RX cap, Close 1000 stop).
 ;;;
 ;;; Usage: dev_ws_bridge <port> <ambc_path> <seq_path> <ready_path>
 
 (import result :as res)
-(import exp.web.dev_reload :as dr)
+(import web.dev_reload :as dr)
 
 (def- parse-uint-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
   (if (>= i n)

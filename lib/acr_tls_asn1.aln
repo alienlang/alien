@@ -1,7 +1,7 @@
 ;;; lib/acr_tls_asn1.aln -- Macro-free ASN.1/DER, PEM and X.509 v3 support for lib/acr_tls.aln
 ;;; RFC 6125 hostname/IP matching, base64/PEM decoding, SEC1/PKCS8 EC keys, DER TLV reading, X.509 certificate,
 ;;; SAN, NameConstraints, basicConstraints, EKU and keyUsage parsing and the path validation helpers.
-;;; ML-DSA-44/65/87 (FIPS 204) SPKI, signature algorithms and PKCS #8 keys come from exp.x509_pqc.
+;;; ML-DSA-44/65/87 (FIPS 204) SPKI, signature algorithms and PKCS #8 keys come from x509_pqc.
 ;;; Internal sub-module: import lib/acr_tls.aln (whose forwarding wrappers keep the public API) rather than this file.
 
 (module acr_tls_asn1
@@ -18,7 +18,7 @@
   (import acr_net)
   (import acr_tls_crypto)
   (import result :as r)
-  (import exp.x509_pqc :as pqc)
+  (import x509_pqc :as pqc)
 
   ;; ============================================================
   ;; 1. RFC 6125 hostname and IP matching, base64 and PEM
@@ -395,7 +395,7 @@
              nil)))
         (t nil))))
 
-  ;; Decode an ML-DSA PKCS #8 key (seed, expandedKey or both, checked by exp.x509_pqc) to (cons 'mldsaNN seed);
+  ;; Decode an ML-DSA PKCS #8 key (seed, expandedKey or both, checked by x509_pqc) to (cons 'mldsaNN seed);
   ;; nil for an expanded-only key, since TLS signing needs the 32-byte seed.
   (def- parse-pkcs8-mldsa ((der str)) -> (? (pair sym str))
     (match (pqc/mldsa-pkcs8-decode der)

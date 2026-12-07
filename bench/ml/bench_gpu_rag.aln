@@ -10,13 +10,13 @@
 ;;;   4. Live End-to-End Semantic RAG (Query -> Qwen3-Embedding-8B -> 1M-Vector IVF-SQ8 Top-32 ->
 ;;;      Qwen3-Reranker-8B Top-3) with all 3 components simultaneously resident on GPU!
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.sjson :as sj)
-(import exp.ml.runtime :as rt)
-(import exp.ml.safetensors :as st)
-(import exp.ml.llama3_serve :as l3)
-(import exp.ml.gpu_rag_serve :as rag)
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.llama3_serve :as l3)
+(import ml.gpu_rag_serve :as rag)
 
 ;; Unwraps an (ok . v) result or raises with context.
 (def must (name res)

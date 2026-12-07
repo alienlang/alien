@@ -2,7 +2,7 @@
 ;;; Verifies AArch64 NEON + SDOT kernels, Apple Silicon Metal backend guards/MSL
 ;;; shaders, and strict zero-warning x86-64 / AArch64 builds for Alien-ML.
 
-(import exp.sh :as sh)
+(import sh :as sh)
 
 ;; Runs a command under timeout and fails with stdout/stderr diagnostics on nonzero exit.
 (def- checked! ((timer str) (seconds str) (args (list str))) -> str !exec

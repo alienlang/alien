@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; Check the standalone density SVG against its published rounds and expanded handoff rows.
 (import density.density_chart :as chart)
-(import exp.sjson :as j)
-(import exp.str :as s)
+(import sjson :as j)
+(import str :as s)
 
 ;; Fail with the missing chart invariant rather than silently accepting stale output.
 (def- require ((ok bool) (message str)) -> nil

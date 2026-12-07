@@ -9,11 +9,11 @@
 ;;;   4. Zero-Copy 8x A100 VRAM Feature-Store Normalization (K22) -> Synchronous 8-GPU DDP ReLU MLP Training (K16)!
 
 (import result :as res)
-(import exp.ml.runtime :as rt)
-(import exp.dw.schema :as s)
-(import exp.dw.gpu_exec :as ge)
-(import exp.dw.gpu_multi :as gm)
-(import exp.dw.gpu_plan :as gp)
+(import ml.runtime :as rt)
+(import dw.schema :as s)
+(import dw.gpu_exec :as ge)
+(import dw.gpu_multi :as gm)
+(import dw.gpu_plan :as gp)
 
 (def- fill-packed4 ((i i64) (n i64) (out !i32-vec)) -> i32-vec
   (if (fx>= i n) out (fill-packed4 (fx+ i 1) n (i32-vec-set out i 305419896)))) ;; nibbles 8,7,6,5,4,3,2,1

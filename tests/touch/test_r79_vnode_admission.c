@@ -2,7 +2,7 @@
  * regressions in tests/touch/test_r79_vnode_admission.aln.
  *
  * am_vm.c am_rt_mk_vnode is the normative VNode admission (the am_vm and aot_c11 legs share it). The pure
- * exp.touch mirror (native_alien leg) skipped seven of its rules, so the same view diverged:
+ * touch mirror (native_alien leg) skipped seven of its rules, so the same view diverged:
  *   R79-1 duplicate prop ids or duplicate nonzero-handler event kinds on one node are AM_ERR_INVALID;
  *   R79-2 a handler-0 bind is dropped before that check (it never emits OP_BIND_EVENT), and more than 16 binds
  *         or 64 props are AM_ERR_INVALID even when they would be dropped;

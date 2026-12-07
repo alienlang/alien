@@ -6,12 +6,12 @@
 ;;; Pure: runs with --strict-types --caps none across -O1, -O2, GC64K and AArch64; main returns its marker.
 
 (import result :as res)
-(import exp.snappy :as snappy)
-(import exp.lzma :as lzma)
-(import exp.dw.schema :as s)
-(import exp.dw.column :as c)
-(import exp.dw.format :as f)
-(import exp.dw.exec_window :as ew)
+(import snappy :as snappy)
+(import lzma :as lzma)
+(import dw.schema :as s)
+(import dw.column :as c)
+(import dw.format :as f)
+(import dw.exec_window :as ew)
 
 ;; Raise on failed assertion with diagnostic label.
 (def- assert-true ((ok bool) (label str)) -> bool

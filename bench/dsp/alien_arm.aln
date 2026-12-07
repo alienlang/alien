@@ -10,9 +10,9 @@
 ;;; out_alien_<workload>.bin for the cross-language parity check.
 
 (import result :as res)
-(import exp.ml.math_pure :as mp)
-(import exp.ml.bin_codec :as bc)
-(import exp.dsp :as dsp)
+(import ml.math_pure :as mp)
+(import ml.bin_codec :as bc)
+(import dsp :as dsp)
 
 ;; Unwraps an Ok vector or raises.
 (def- okv ((x (res/Result f64-vec str))) -> f64-vec (match x ((res/Ok v) v) ((res/Err e) (error e))))

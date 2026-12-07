@@ -1,5 +1,5 @@
 ;;; CR7-W1 ABBA: CR6 CUDA fusion (A, ml-compile-fast-x with the CR7 extensions off) vs CR7 forward +
-;;; backward pointwise fusion (B, lib/exp/ml/cuda_fuse_bwd.aln) on RecSys forward and training graphs.
+;;; backward pointwise fusion (B, lib/ml/cuda_fuse_bwd.aln) on RecSys forward and training graphs.
 ;;; Build from the repo root:
 ;;;   build/alien -O2 --lib-dir lib --bin /tmp/bench-cr7 --file bench/ml/bench_cr7_bwd_fusion.aln
 ;;; Run under your device lock and timeout:
@@ -16,21 +16,21 @@
 ;;; three-way concat) and hstu-train (two jagged HSTU layers, MSE). --side a|b replays only one plan
 ;;; (2 x rounds replays, for Nsight Systems --cuda-graph-trace=node); --histogram 1 lists the rt-ops left.
 
-(import exp.ml.autograd :as ag)
-(import exp.ml.exec_rt :as xrt)
-(import exp.ml.fuse :as fu)
-(import exp.ml.fuse_rt :as fast)
-(import exp.ml.graph :as gr)
-(import exp.ml.nn :as nn)
-(import exp.ml.num :as num)
-(import exp.ml.ops :as ops)
-(import exp.ml.plan_opt_rt :as popt)
-(import exp.ml.recsys :as rec)
-(import exp.ml.recsys_models :as rm)
-(import exp.ml.runtime :as rt)
-(import exp.ml.tensor :as ten)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import ml.autograd :as ag)
+(import ml.exec_rt :as xrt)
+(import ml.fuse :as fu)
+(import ml.fuse_rt :as fast)
+(import ml.graph :as gr)
+(import ml.nn :as nn)
+(import ml.num :as num)
+(import ml.ops :as ops)
+(import ml.plan_opt_rt :as popt)
+(import ml.recsys :as rec)
+(import ml.recsys_models :as rm)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import sh :as sh)
+(import str :as s)
 
 ;; Ordered host feeds and a graph constructor that also accepts symbolic inputs.
 (struct Work (feeds (list ten/Tensor)) (graph (fn (any) any)))

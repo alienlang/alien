@@ -14,8 +14,8 @@
 ;;;
 ;;; Usage: build/alien-run --lib-dir lib tests/multi_target/w3b_leaf_collapse_test.aln
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 (def- w3b-check ((name str) (ok bool)) -> bool !io
   (if ok

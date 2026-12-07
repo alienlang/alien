@@ -1,4 +1,4 @@
-;;; tests/web/h3_server_test.aln -- AlienWeb HTTP/3 server (lib/exp/web/h3_server.aln) regressions
+;;; tests/web/h3_server_test.aln -- AlienWeb HTTP/3 server (lib/web/h3_server.aln) regressions
 ;;; Compile with: build/alien --acr --strict-types -O1|-O2 --lib-dir lib --file tests/web/h3_server_test.aln ...
 ;;; Pure units: Alt-Svc formatting and bounds, RFC 8470 early-data gate (425), RFC 9114 field validation,
 ;;; final-status fail-closed mapping, host allowlist, admission order and response finalization.
@@ -8,11 +8,11 @@
 
 (import result :as res)
 (import acr_h3 :as h3)
-(import exp.web.html :as html)
-(import exp.web.types :as wt)
-(import exp.web.router :as wr)
-(import exp.web.mw :as mw)
-(import exp.web.h3_server :as h3s)
+(import web.html :as html)
+(import web.types :as wt)
+(import web.router :as wr)
+(import web.mw :as mw)
+(import web.h3_server :as h3s)
 
 ;; Abort on the first failing check so a broken path can never print PASS.
 (def- check ((label str) (ok bool)) -> bool

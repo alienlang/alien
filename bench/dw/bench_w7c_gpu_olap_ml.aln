@@ -7,9 +7,9 @@
 ;;;      -> 10 live SGD training epochs directly in HBM2e (ZERO GPU->CPU->GPU feature bounce!)
 
 (import result :as res)
-(import exp.dw.schema :as s)
-(import exp.dw.gpu_exec :as ge)
-(import exp.dw.gpu_ml_bridge :as gml)
+(import dw.schema :as s)
+(import dw.gpu_exec :as ge)
+(import dw.gpu_ml_bridge :as gml)
 
 (def- ins-f64 ((x f64) (xs (list f64))) -> (list f64)
   (cond ((null xs) (list x)) ((f64< x (car xs)) (cons x xs)) (t (cons (car xs) (ins-f64 x (cdr xs))))))

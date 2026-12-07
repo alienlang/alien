@@ -1,4 +1,4 @@
-// Node baseline for bench/tsdb (port of tsdb_c.c): the exp.tsdb_gorilla chunk format (LSB-first Gorilla
+// Node baseline for bench/tsdb (port of tsdb_c.c): the tsdb_gorilla chunk format (LSB-first Gorilla
 // delta-of-delta timestamps and XOR values), decode + range aggregate, and the multi-series label query + rate +
 // 1-minute rollup. 64-bit value bits are handled as two uint32 halves; timestamps are exact doubles (< 2^53).
 // Usage: node tsdb_js.js <compress|decompress|query> <dir> <reps> [verify-out]

@@ -1,6 +1,6 @@
 ;;; tests/db/vector_w9_test.aln -- Wave 9 Track 2 vector tests:
 ;;;   1. Selectivity-aware filtered HNSW planner & Recall@10 at 1%, 5%, 20%, 50% + tombstones + skewed fallback
-;;;   2. AlienQL filtered k-NN (exp.db.aql aql-vec-knn-where: narrow, medium, and broad predicates)
+;;;   2. AlienQL filtered k-NN (db.aql aql-vec-knn-where: narrow, medium, and broad predicates)
 ;;;   3. Pure CompactVecIndex: SQ2, SQ8, and BQ1 across ALL 3 metrics (L2, Cosine, Inner Product)
 ;;;   4. Fail-closed compact-build validation (mismatched ids length, dim mismatch) + AV1M v1 codec &
 ;;;      corrupted header with recomputed valid CRC32C
@@ -9,13 +9,13 @@
 ;;;      duplicate candidate deduplication, truncated .f32 fail-closed, and atomic compact-save
 
 (import result :as res)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.db.vector :as vec)
-(import exp.db.aql :as aq)
-(import exp.db.aql_multi :as aqm)
-(import exp.db.vector_1m :as v1m)
-(import exp.db.vector_1m_io :as v1mio)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.vector :as vec)
+(import db.aql :as aq)
+(import db.aql_multi :as aqm)
+(import db.vector_1m :as v1m)
+(import db.vector_1m_io :as v1mio)
 
 ;; Assert condition holds or trap with message.
 (def- assert-true ((cond-val bool) (msg str)) -> i64 !io

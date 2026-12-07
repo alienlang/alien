@@ -5,9 +5,9 @@
 ;;; manifest.webmanifest + sw.js (exact SHA-256 RELEASE_MANIFEST), omitting
 ;;; am_web_dev_client.mjs and auditing every cold-shell gzip budget.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.touch.bc_emit :as bc)
+(import sh :as sh)
+(import str :as s)
+(import touch.bc_emit :as bc)
 
 ;; Abort build with diagnostic message if an invariant or budget fails.
 (def- need ((ok bool) (msg str)) -> bool

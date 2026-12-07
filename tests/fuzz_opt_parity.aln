@@ -8,8 +8,8 @@
 ;;; across -O1, -O2, -O1 GC64K, -O2 GC64K, AArch64 -O2 (qemu-aarch64), alien-eval,
 ;;; alien-ir-verify, and alien-air-eval.
 
-(import exp.sh :as sh)
-(import exp.cli :as cli)
+(import sh :as sh)
+(import cli :as cli)
 
 ;; Ordered list of generated source fragments or output strings.
 (type StrList (list str))

@@ -11,13 +11,13 @@
 ;;; rotates every round; the table shows medians. The C, Go, Node and Python arms are standard-library programs (a
 ;;; JSON Schema subset validator compiled to closures or a node tree, a structural diff/apply and the ten queries as
 ;;; native code). The third-party Python jsonschema and jsonpatch packages are timed as extra rows when importable.
-;;; The ASan+UBSan+LSan build of the C arm uses the first compiler exp.san_probe finds that links and runs sanitized
+;;; The ASan+UBSan+LSan build of the C arm uses the first compiler san_probe finds that links and runs sanitized
 ;;; code; set ALIEN_ML_SAN_CC to a sanitizer-capable compiler when the system ones lack the runtimes.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.bench :as stat)
-(import exp.san_probe :as sp)
+(import sh :as sh)
+(import str :as s)
+(import bench :as stat)
+(import san_probe :as sp)
 
 ;; Resolves an optional tool from an environment override, a fixed system path or PATH.
 (def- lookup ((env str) (name str)) -> (? str) (!fs-ro !exec)

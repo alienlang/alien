@@ -1,5 +1,5 @@
 ;;; examples/alien_browser/os_app_browser.aln -- AlienOS Tier-1 User-Space Browser App (`app-browser`)
-;;; Written strictly against the Tier-1 App API (`exp.os`, pure `--caps none`) matching `examples/alien_os/os_apps.aln`.
+;;; Written strictly against the Tier-1 App API (`os`, pure `--caps none`) matching `examples/alien_os/os_apps.aln`.
 ;;; Reads an `.aml` file via an attenuated read-only `DirCap`, parses + runs 4-gate security audit + encodes
 ;;; canonical `.amlb` v1, proves RO write denial & `../` traversal denial, and logs verified metrics to console.
 
@@ -7,13 +7,13 @@
   (export os-app-browser)
 
   (import result :as res)
-  (import exp.os :as os)
-  (import exp.browser.verify_sec :as vs)
-  (import exp.browser.limits :as lim)
-  (import exp.browser.sec_url :as u)
-  (import exp.browser.aml_parse :as ap)
-  (import exp.browser.aml_bin :as ab)
-  (import exp.browser.sec_validate :as sv)
+  (import os :as os)
+  (import browser.verify_sec :as vs)
+  (import browser.limits :as lim)
+  (import browser.sec_url :as u)
+  (import browser.aml_parse :as ap)
+  (import browser.aml_bin :as ab)
+  (import browser.sec_validate :as sv)
 
   ;; True when an AlienOS syscall failed with the expected error code.
   (def- denied-p ((r os/OsRes) (code str)) -> bool

@@ -8,9 +8,9 @@
 ;;;        [--gc-size <bytes>] [--acr] [--no-classes-jar] [--lib-dir <dir>] [--alien <path>] [--ndk <dir>]
 ;;;        [--emit-gradle <dir>] [--emit-sources <dir>] [--dry-run | --plan-only] [--help]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.sjson :as j)
+(import str :as s)
+(import sh :as sh)
+(import sjson :as j)
 
 ;; Print CLI usage to stderr and return exit code 2.
 (def usage () -> i64 !io

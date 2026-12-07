@@ -9,9 +9,9 @@
 ;;; host Linux syscall arms still run. ALIEN_KVM_BENCH_PROCS (default 3) independent VMM processes are pooled,
 ;;; since host page placement shifts in-guest medians by a few cycles from one process to the next.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.sjson :as j)
+(import sh :as sh)
+(import str :as s)
+(import sjson :as j)
 
 ;; Layer-0 workload names in the VMM's output order.
 (def- workloads () -> (list str)

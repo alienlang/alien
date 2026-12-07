@@ -13,9 +13,9 @@
     decode-sealed-test-stripe-checked table-col-max-str-lens)
 
   (import result :as res)
-  (import exp.dw.schema :as dws)
-  (import exp.dw.column :as dwc)
-  (import exp.dw.format :as dwf)
+  (import dw.schema :as dws)
+  (import dw.column :as dwc)
+  (import dw.format :as dwf)
 
   ;; Maximum rows permitted per ALNDW1 stripe (matches canonical format ceiling).
   (def WH-MAX-STRIPE-ROWS () -> i64 65536)

@@ -16,10 +16,10 @@
 ;;;   /tmp/loadgen_recsys --port 8080 --format recommend --query-dim 64 --k 64 --top-n 10 --num-dense 13
 
 (import acr_http :as http)
-(import exp.str :as strx)
-(import exp.cli :as cli)
-(import exp.ml.recsys_serve :as rs)
-(import exp.ml.serve_pool :as sp)
+(import str :as strx)
+(import cli :as cli)
+(import ml.recsys_serve :as rs)
+(import ml.serve_pool :as sp)
 
 ;; ---------------------------------------------------------------------------
 ;; Synthetic Payload Generation (JSON and application/x-alien-recsys Binary)

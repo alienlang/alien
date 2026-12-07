@@ -1,6 +1,6 @@
 # Alien Sparse, ODE and Interpolation Benchmark
 
-Checksum-verified comparison of pure `exp.sparse`, `exp.ode` and `exp.interp` (`-O2 --strict-types`, the library
+Checksum-verified comparison of pure `sparse`, `ode` and `interp` (`-O2 --strict-types`, the library
 modules themselves compile with `--caps none`) against C (`gcc -O3 -march=native`, OpenMP for the 8-core SpMV),
 Rust (`rustc -O -C target-cpu=native`), Go and Python/SciPy. Every native arm implements the same algorithm as the
 Alien library on the same inputs (Jacobi PCG, row-sequential CSR SpMV, RODAS3 with the same step controller, scipy's

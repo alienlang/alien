@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Python baseline for bench/tsdb (port of tsdb_c.c): the exp.tsdb_gorilla chunk format (LSB-first Gorilla
+"""Python baseline for bench/tsdb (port of tsdb_c.c): the tsdb_gorilla chunk format (LSB-first Gorilla
 delta-of-delta timestamps and XOR values), decode + range aggregate, and the multi-series label query + rate +
 1-minute rollup, in pure Python (the codec is bit-serial, so NumPy cannot vectorize it).
 Usage: python3 tsdb_py.py <compress|decompress|query> <dir> <reps> [verify-out]"""

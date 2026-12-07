@@ -5,7 +5,7 @@ package com.alien.touch;
  * loader and the deep-link ingress FIFO. Implements the HTTPS image URI
  * grammar, bundle:// cache-key normalization, lowercase ASCII asset-ID rule,
  * and the separate dot-free deep-link route grammar from
- * docs/EXP-TOUCH-WAVE3.md sections A.5.1 and A.5.4.
+ * docs/TOUCH-WAVE3.md sections A.5.1 and A.5.4.
  *
  * All methods are O(n) in URI length and have zero Android SDK dependencies.
  */

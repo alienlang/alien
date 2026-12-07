@@ -7,21 +7,21 @@
 ;;;   ALIEN_M11_EXPECT_NATIVE : 1 requires native BF16, 0 requires the portable GEMM path
 ;;;   ALIEN_M11_DLRM_REF_PY : optional absolute Python with PyTorch (set ALIEN_ML_THREADS too)
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.sjson :as json)
-(import exp.ml.num :as num)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.philox :as ph)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.optim :as opt)
-(import exp.ml.recsys :as rec)
-(import exp.ml.mixed_precision :as mp)
-(import exp.ml.runtime :as rt)
-(import exp.ml.plan_opt_rt :as popt)
-(import exp.ml.exec_rt :as ex)
+(import str :as strx)
+(import sh :as sh)
+(import sjson :as json)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.philox :as ph)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.optim :as opt)
+(import ml.recsys :as rec)
+(import ml.mixed_precision :as mp)
+(import ml.runtime :as rt)
+(import ml.plan_opt_rt :as popt)
+(import ml.exec_rt :as ex)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions, bit helpers, and deterministic generators
@@ -869,10 +869,10 @@
 ;; Runs Gate 5: 20-step DLRM training FP32 vs CPU BF16 AMP + --caps none purity check.
 (def test-gate-5-dlrm-amp! ((sess rt/RtSession) (tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (print "[Gate 5] CPU BF16 AMP DLRM (20-step loss curve vs FP32) + mixed_precision --caps none...")
-  ;; 5a. Verify lib/exp/ml/mixed_precision.aln stays 100% pure under --caps none
+  ;; 5a. Verify lib/ml/mixed_precision.aln stays 100% pure under --caps none
   (let* ((probe (sh/path-join tmpdir "caps_mp.aln"))
          (_w (write-file probe
-                         (cat "(import exp.ml.mixed_precision :as mp)\n(import exp.ml.tensor :as ten)\n"
+                         (cat "(import ml.mixed_precision :as mp)\n(import ml.tensor :as ten)\n"
                               "(def main () -> i64\n"
                               "  (let* ((x (ten/tensor-from-f32-list '(1 1) '(1.0)))\n"
                               "         (p (put (map) \"mlp.0.w\" x))\n"

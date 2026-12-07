@@ -2,10 +2,10 @@
 ;;; tests/run_alien_s_num_selftest.aln -- Isolated 6-stage verification for the portable numeric parse leaves
 ;;; Usage: [COMPILER=...] [ALIEN=...] [BASELINE_REF=...] ./tests/run_alien_s_num_selftest.aln [--use-compiler] [compiler-path]
 
-(import exp.str :as s)
-(import exp.cli :as cli)
-(import exp.sh :as sh)
-(import exp.testkit :as tk)
+(import str :as s)
+(import cli :as cli)
+(import sh :as sh)
+(import testkit :as tk)
 
 ;; Return a non-empty environment variable value or fallback when unset or empty.
 (def env-nonempty (name fallback) !exec

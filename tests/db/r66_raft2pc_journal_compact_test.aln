@@ -8,9 +8,9 @@
 ;;;   2. Thirty real transfers over two three-replica Raft groups keep the journal under 1 KiB with exact balances,
 ;;;      including an aborted last transaction and a journal replay after an interrupted commit.
 (import result :as res)
-(import exp.db.types :as dbt)
-(import exp.db.acr_2pc :as pc)
-(import exp.db.acr_raft_2pc :as ha)
+(import db.types :as dbt)
+(import db.acr_2pc :as pc)
+(import db.acr_raft_2pc :as ha)
 
 ;; Fail the current case with its coordinator error.
 (def- (ok a) ((r (res/Result a str))) -> a

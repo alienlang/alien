@@ -1,0 +1,648 @@
+;;; lib/ml/pytree_uniq.aln -- Static nested-PyTree !T donation analyzer and staged macro.
+;;;
+;;; 100% pure (--caps none). Provides deterministic nested PyTree flatten/unflatten
+;;; (maps, lists, vectors, pairs, Tensor leaves, static metadata), static and dynamic
+;;; linear donation ownership verification (rejecting ERR_DOUBLE_DONATE,
+;;; ERR_ALIAS_LIVE_INPUT, and ERR_USE_AFTER_DONATE), and the staged hygienic
+;;; (with-donated-pytree ...) defmacro.
+
+(module ml.pytree_uniq
+  (import ml.pytree_keys :as keys)
+  (import ml.tensor :as ten)
+  (export PyTreeDef make-pytreedef pytreedef-p
+          pytreedef-tag pytreedef-aux pytreedef-children pytreedef-leaf-count
+          DonationPlan make-donationplan donationplan-p
+          donationplan-donate-treedef donationplan-donate-leaves
+          donationplan-donate-paths donationplan-donate-keys
+          donationplan-donate-handles donationplan-live-keys
+          donationplan-consumed-keys
+          pytree-flatten pytree-flatten-with-paths
+          pytree-unflatten pytree-unflatten! pytree-treedef-eq-p
+          tensor-identity-key
+          plan-pytree-donation plan-pytree-donation!
+          plan-consume-donated plan-check-use plan-check-use-tree
+          analyze-donation-ast pytree-list
+          with-donated-pytree)
+
+  ;; Structural descriptor for a nested PyTree enabling exact leaf reconstruction.
+  (struct PyTreeDef
+    (tag sym)
+    (aux any)
+    (children (list PyTreeDef))
+    (leaf-count i64))
+
+  ;; Verified linear donation plan recording donated leaves, handles, live aliases, and consumed state.
+  (struct DonationPlan
+    (donate-treedef PyTreeDef)
+    (donate-leaves (list ten/Tensor))
+    (donate-paths (list str))
+    (donate-keys (list str))
+    (donate-handles (list i64))
+    (live-keys any)
+    (consumed-keys any))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Internal result, list, and canonical key-sorting helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Wraps value v in an ok result pair.
+  (def- mk-ok ((v any)) -> (pair sym any)
+    (cons 'ok v))
+
+  ;; Wraps error code and message in a structured err result pair.
+  (def- err-code ((code sym) (msg str)) -> (pair sym any)
+    (cons 'err (cons code msg)))
+
+  ;; Returns t iff xs is a proper nil-terminated list.
+  (def- proper-list-p ((xs any)) -> bool
+    (cond
+      ((null xs) t)
+      ((pairp xs) (proper-list-p (cdr xs)))
+      (t nil)))
+
+  ;; Joins a parent PyTree path prefix and a child segment with "/".
+  (def- join-path ((prefix str) (seg str)) -> str
+    (if (fx= (len prefix) 0)
+      seg
+      (cat prefix (cat "/" seg))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Nested PyTree flatten and unflatten
+  ;; ---------------------------------------------------------------------------
+
+  ;; Flattens map entries in sorted key order, returning (list orig-keys child-defs rev-acc leaf-count).
+  (def- flatten-map-loop ((m any) (entries (list (pair str any))) (path str)
+                          (orig-ks (list any)) (cdefs (list PyTreeDef))
+                          (acc (list (pair str ten/Tensor))) (cnt i64)) -> (list any)
+    (if (null entries)
+      (list (reverse orig-ks) (reverse cdefs) acc cnt)
+      (let* ((entry (car entries))
+             (orig-k (cdr entry))
+             (sub (flatten-node (get m orig-k) (join-path path (car entry)) acc))
+             (cdef (car sub))
+             (acc1 (cdr sub)))
+        (flatten-map-loop m (cdr entries) path
+                          (cons orig-k orig-ks)
+                          (cons cdef cdefs)
+                          acc1
+                          (fx+ cnt (pytreedef-leaf-count cdef))))))
+
+  ;; Flattens vector elements in index order, returning (list child-defs rev-acc leaf-count).
+  (def- flatten-vec-loop ((v any) (i i64) (n i64) (path str)
+                          (cdefs (list PyTreeDef))
+                          (acc (list (pair str ten/Tensor))) (cnt i64)) -> (list any)
+    (if (fx>= i n)
+      (list (reverse cdefs) acc cnt)
+      (let* ((sub (flatten-node (at v i) (join-path path (cat "v" (str i))) acc))
+             (cdef (car sub))
+             (acc1 (cdr sub)))
+        (flatten-vec-loop v (fx+ i 1) n path
+                          (cons cdef cdefs)
+                          acc1
+                          (fx+ cnt (pytreedef-leaf-count cdef))))))
+
+  ;; Flattens proper list elements in index order, returning (list child-defs rev-acc leaf-count).
+  (def- flatten-list-loop ((xs (list any)) (i i64) (path str)
+                           (cdefs (list PyTreeDef))
+                           (acc (list (pair str ten/Tensor))) (cnt i64)) -> (list any)
+    (if (null xs)
+      (list (reverse cdefs) acc cnt)
+      (let* ((sub (flatten-node (car xs) (join-path path (cat "l" (str i))) acc))
+             (cdef (car sub))
+             (acc1 (cdr sub)))
+        (flatten-list-loop (cdr xs) (fx+ i 1) path
+                           (cons cdef cdefs)
+                           acc1
+                           (fx+ cnt (pytreedef-leaf-count cdef))))))
+
+  ;; Flattens a single PyTree node, returning (cons PyTreeDef rev-leaves-with-paths).
+  (def- flatten-node ((x any) (path str) (acc (list (pair str ten/Tensor)))) -> (pair PyTreeDef (list (pair str ten/Tensor)))
+    (cond
+      ((ten/tensor-p x)
+       (cons (make-pytreedef 'tensor path nil 1)
+             (cons (cons path x) acc)))
+      ((null x)
+       (cons (make-pytreedef 'null nil nil 0) acc))
+      ((mapp x)
+       (let ((res (flatten-map-loop x (keys/pytree-map-entries x) path nil nil acc 0)))
+         (cons (make-pytreedef 'map (nth 0 res) (nth 1 res) (nth 3 res))
+               (nth 2 res))))
+      ((vecp x)
+       (let* ((n (len x))
+              (res (flatten-vec-loop x 0 n path nil acc 0)))
+         (cons (make-pytreedef 'vec n (nth 0 res) (nth 2 res))
+               (nth 1 res))))
+      ((pairp x)
+       (if (proper-list-p x)
+         (let* ((res (flatten-list-loop x 0 path nil acc 0)))
+           (cons (make-pytreedef 'list (length x) (nth 0 res) (nth 2 res))
+                 (nth 1 res)))
+         (let* ((sub0 (flatten-node (car x) (join-path path "p0") acc))
+                (d0 (car sub0))
+                (sub1 (flatten-node (cdr x) (join-path path "p1") (cdr sub0)))
+                (d1 (car sub1))
+                (cnt (fx+ (pytreedef-leaf-count d0) (pytreedef-leaf-count d1))))
+           (cons (make-pytreedef 'pair nil (list d0 d1) cnt)
+                 (cdr sub1)))))
+      (t
+       (cons (make-pytreedef 'const x nil 0) acc))))
+
+  ;; Strips path strings from (path . tensor) pairs, preserving order.
+  (def- strip-paths ((ps (list (pair str ten/Tensor))) (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null ps)
+      (reverse acc)
+      (strip-paths (cdr ps) (cons (cdr (car ps)) acc))))
+
+  ;; Flattens a nested PyTree into (cons (list (pair path Tensor)) PyTreeDef).
+  (def pytree-flatten-with-paths ((tree any)) -> (pair (list (pair str ten/Tensor)) PyTreeDef)
+    (let* ((res (flatten-node tree "" nil)))
+      (cons (reverse (cdr res)) (car res))))
+
+  ;; Flattens a nested PyTree into (cons (list Tensor) PyTreeDef) in canonical order.
+  (def pytree-flatten ((tree any)) -> (pair (list ten/Tensor) PyTreeDef)
+    (let* ((res (pytree-flatten-with-paths tree)))
+      (cons (strip-paths (car res) nil) (cdr res))))
+
+  ;; Unflattens map children in sorted key order, returning (ok (cons map remaining-leaves)).
+  (def- unflatten-map-loop ((ks (list any)) (cdefs (list PyTreeDef)) (leaves (list any)) (acc any)) -> (pair sym any)
+    (cond
+      ((and (null ks) (null cdefs)) (mk-ok (cons acc leaves)))
+      ((or (null ks) (null cdefs)) (cons 'err "pytree-unflatten: map key/child count mismatch"))
+      (t
+       (let ((r (unflatten-node (car cdefs) leaves)))
+         (if (not (eq (car r) 'ok))
+           r
+           (let* ((val (car (cdr r)))
+                  (rest (cdr (cdr r))))
+             (unflatten-map-loop (cdr ks) (cdr cdefs) rest (put acc (car ks) val))))))))
+
+  ;; Unflattens sequential children (list or vec), returning (ok (cons rev-elems remaining-leaves)).
+  (def- unflatten-seq-loop ((cdefs (list PyTreeDef)) (leaves (list any)) (acc (list any))) -> (pair sym any)
+    (if (null cdefs)
+      (mk-ok (cons (reverse acc) leaves))
+      (let ((r (unflatten-node (car cdefs) leaves)))
+        (if (not (eq (car r) 'ok))
+          r
+          (let* ((val (car (cdr r)))
+                 (rest (cdr (cdr r))))
+            (unflatten-seq-loop (cdr cdefs) rest (cons val acc)))))))
+
+  ;; Unflattens one PyTreeDef node from leaves, returning (ok (cons node remaining-leaves)).
+  (def- unflatten-node ((td PyTreeDef) (leaves (list any))) -> (pair sym any)
+    (let ((tag (pytreedef-tag td)))
+      (cond
+        ((eq tag 'tensor)
+         (if (null leaves)
+           (cons 'err "pytree-unflatten: not enough leaves")
+           (mk-ok (cons (car leaves) (cdr leaves)))))
+        ((eq tag 'null)
+         (mk-ok (cons nil leaves)))
+        ((eq tag 'const)
+         (mk-ok (cons (pytreedef-aux td) leaves)))
+        ((eq tag 'map)
+         (let ((keys (pytreedef-aux td)))
+           (if (proper-list-p keys)
+             (unflatten-map-loop keys (pytreedef-children td) leaves (map))
+             (cons 'err "pytree-unflatten: map keys must be a list"))))
+        ((or (eq tag 'list) (eq tag 'vec))
+         (let ((children (pytreedef-children td)))
+           (if (not (equal (pytreedef-aux td) (length children)))
+             (cons 'err "pytree-unflatten: sequence size/child count mismatch")
+             (let ((r (unflatten-seq-loop children leaves nil)))
+               (if (and (eq tag 'vec) (eq (car r) 'ok))
+                 (mk-ok (cons (apply vec (car (cdr r))) (cdr (cdr r))))
+                 r)))))
+        ((eq tag 'pair)
+         (let ((cs (pytreedef-children td)))
+           (if (not (fx= (length cs) 2))
+             (cons 'err "pytree-unflatten: pair requires exactly two children")
+             (let ((r0 (unflatten-node (car cs) leaves)))
+               (if (not (eq (car r0) 'ok))
+                 r0
+                 (let ((r1 (unflatten-node (cadr cs) (cdr (cdr r0)))))
+                   (if (not (eq (car r1) 'ok))
+                     r1
+                     (mk-ok (cons (cons (car (cdr r0)) (car (cdr r1))) (cdr (cdr r1)))))))))))
+        (t (cons 'err (cat "pytree-unflatten: unknown treedef tag: " (str tag)))))))
+
+  ;; Reconstructs a nested PyTree from a PyTreeDef and flat leaf list, returning (ok . tree) or (err . msg).
+  (def pytree-unflatten ((td PyTreeDef) (leaves (list any))) -> (pair sym any)
+    (let ((expected (pytreedef-leaf-count td))
+          (actual (length leaves)))
+      (if (not (fx= expected actual))
+        (cons 'err (cat "pytree-unflatten: leaf count mismatch: expected "
+                        (str expected) ", got " (str actual)))
+        (let ((r (unflatten-node td leaves)))
+          (cond
+            ((not (eq (car r) 'ok)) r)
+            ((not (null (cdr (cdr r))))
+             (cons 'err "pytree-unflatten: trailing unconsumed leaves"))
+            (t (mk-ok (car (cdr r)))))))))
+
+  ;; Reconstructs a nested PyTree from a PyTreeDef and flat leaf list, raising an error on mismatch.
+  (def pytree-unflatten! ((td PyTreeDef) (leaves (list any))) -> any
+    (let ((r (pytree-unflatten td leaves)))
+      (if (eq (car r) 'ok)
+        (cdr r)
+        (error (str (cdr r))))))
+
+  ;; Compares two lists of child PyTreeDefs for structural equality.
+  (def- treedef-children-eq-p ((a (list PyTreeDef)) (b (list PyTreeDef))) -> bool
+    (cond
+      ((and (null a) (null b)) t)
+      ((or (null a) (null b)) nil)
+      ((pytree-treedef-eq-p (car a) (car b))
+       (treedef-children-eq-p (cdr a) (cdr b)))
+      (t nil)))
+
+  ;; Returns t iff two PyTreeDefs have identical container tags, keys/aux, and child shapes.
+  (def pytree-treedef-eq-p ((a PyTreeDef) (b PyTreeDef)) -> bool
+    (and (eq (pytreedef-tag a) (pytreedef-tag b))
+         (fx= (pytreedef-leaf-count a) (pytreedef-leaf-count b))
+         (if (eq (pytreedef-tag a) 'tensor)
+           t
+           (equal (pytreedef-aux a) (pytreedef-aux b)))
+         (treedef-children-eq-p (pytreedef-children a) (pytreedef-children b))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Linear !T donation plan analyzer (dynamic handle & identity aliasing)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns a canonical buffer/identity key for tensor tx ("rt:<handle>" or "id:<lo>:<hi>").
+  (def tensor-identity-key ((tx ten/Tensor)) -> str
+    (if (ten/tensor-is-rt-p tx)
+      (cat "rt:" (str (ten/tensor-rt-handle tx)))
+      (let ((tid (ten/tensor-id tx)))
+        (cat "id:" (str (car tid)) ":" (str (cdr tid))))))
+
+  ;; Builds a map from canonical tensor identity key to path for all live input leaves.
+  (def- build-live-key-map ((ps (list (pair str ten/Tensor))) (acc any)) -> any
+    (if (null ps)
+      acc
+      (let* ((entry (car ps))
+             (p (car entry))
+             (k (tensor-identity-key (cdr entry))))
+        (if (has acc k)
+          (build-live-key-map (cdr ps) acc)
+          (build-live-key-map (cdr ps) (put acc k p))))))
+
+  ;; Validates every donated leaf against duplicate donation and live-input aliasing.
+  (def- check-donated-leaves-loop ((ps (list (pair str ten/Tensor)))
+                                   (live-map any)
+                                   (seen any)
+                                   (leaves-acc (list ten/Tensor))
+                                   (paths-acc (list str))
+                                   (keys-acc (list str))
+                                   (hs-acc (list i64))) -> (pair sym any)
+    (if (null ps)
+      (mk-ok (list (reverse leaves-acc) (reverse paths-acc) (reverse keys-acc) (reverse hs-acc)))
+      (let* ((entry (car ps))
+             (path (car entry))
+             (tx (cdr entry))
+             (k (tensor-identity-key tx)))
+        (cond
+          ((has seen k)
+           (err-code 'ERR_DOUBLE_DONATE
+                     (cat "ERR_DOUBLE_DONATE: leaf at '" path
+                          "' duplicates already-donated leaf at '" (get seen k)
+                          "' (" k ")")))
+          ((has live-map k)
+           (err-code 'ERR_ALIAS_LIVE_INPUT
+                     (cat "ERR_ALIAS_LIVE_INPUT: donated leaf at '" path
+                          "' aliases live input at '" (get live-map k)
+                          "' (" k ")")))
+          (t
+           (let ((hs1 (if (ten/tensor-is-rt-p tx)
+                        (cons (ten/tensor-rt-handle tx) hs-acc)
+                        hs-acc)))
+             (check-donated-leaves-loop (cdr ps) live-map (put seen k path)
+                                        (cons tx leaves-acc) (cons path paths-acc)
+                                        (cons k keys-acc) hs1)))))))
+
+  ;; Analyzes donate-tree against live-tree and returns (ok . DonationPlan) or (err (code . msg)).
+  ;; Rejects duplicate donated handles/IDs (ERR_DOUBLE_DONATE) and live aliasing (ERR_ALIAS_LIVE_INPUT).
+  (def plan-pytree-donation ((donate-tree any) (live-tree any)) -> (pair sym any)
+    (let* ((d-flat (pytree-flatten-with-paths donate-tree))
+           (d-ps (car d-flat))
+           (d-tdef (cdr d-flat))
+           (l-flat (pytree-flatten-with-paths live-tree))
+           (live-map (build-live-key-map (car l-flat) (map)))
+           (chk (check-donated-leaves-loop d-ps live-map (map) nil nil nil nil)))
+      (if (not (eq (car chk) 'ok))
+        chk
+        (let ((info (cdr chk)))
+          (mk-ok (make-donationplan d-tdef
+                                 (nth 0 info)
+                                 (nth 1 info)
+                                 (nth 2 info)
+                                 (nth 3 info)
+                                 live-map
+                                 (map)))))))
+
+  ;; Analyzes donate-tree against live-tree and unwraps DonationPlan or raises an error.
+  (def plan-pytree-donation! ((donate-tree any) (live-tree any)) -> DonationPlan
+    (let ((r (plan-pytree-donation donate-tree live-tree)))
+      (if (eq (car r) 'ok)
+        (cdr r)
+        (error (str (cdr (cdr r)))))))
+
+  ;; Populates consumed-keys map from parallel lists of donated keys and paths.
+  (def- mark-consumed-loop ((ks (list str)) (ps (list str)) (acc any)) -> any
+    (if (null ks)
+      acc
+      (mark-consumed-loop (cdr ks) (cdr ps) (put acc (car ks) (car ps)))))
+
+  ;; Returns an updated DonationPlan with all donated leaves marked as consumed.
+  (def plan-consume-donated ((plan DonationPlan)) -> DonationPlan
+    (let ((consumed (mark-consumed-loop (donationplan-donate-keys plan)
+                                        (donationplan-donate-paths plan)
+                                        (donationplan-consumed-keys plan))))
+      (make-donationplan (donationplan-donate-treedef plan)
+                         (donationplan-donate-leaves plan)
+                         (donationplan-donate-paths plan)
+                         (donationplan-donate-keys plan)
+                         (donationplan-donate-handles plan)
+                         (donationplan-live-keys plan)
+                         consumed)))
+
+  ;; Verifies that tensor tx has not already been consumed by plan, else returns ERR_USE_AFTER_DONATE.
+  (def plan-check-use ((plan DonationPlan) (tx ten/Tensor)) -> (pair sym any)
+    (let* ((k (tensor-identity-key tx))
+           (consumed (donationplan-consumed-keys plan)))
+      (if (has consumed k)
+        (err-code 'ERR_USE_AFTER_DONATE
+                  (cat "ERR_USE_AFTER_DONATE: tensor (" k ") was already donated at '"
+                       (get consumed k) "'"))
+        (mk-ok tx))))
+
+  ;; Verifies every leaf in tree against plan's consumed set, rejecting any use-after-donate.
+  (def- check-use-leaves-loop ((plan DonationPlan) (ps (list (pair str ten/Tensor)))) -> (pair sym any)
+    (if (null ps)
+      (mk-ok t)
+      (let* ((entry (car ps))
+             (r (plan-check-use plan (cdr entry))))
+        (if (not (eq (car r) 'ok))
+          r
+          (check-use-leaves-loop plan (cdr ps))))))
+
+  ;; Verifies that no leaf in tree references a handle/tensor consumed by plan.
+  (def plan-check-use-tree ((plan DonationPlan) (tree any)) -> (pair sym any)
+    (let ((flat (pytree-flatten-with-paths tree)))
+      (check-use-leaves-loop plan (car flat))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Static lexical AST donation analyzer (shared by API and staged defmacro)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns t iff xs is a proper nil-terminated list (sandbox-compact macro helper).
+  (def- pu-proper-list-p (xs)
+    (cond
+      ((null xs) t)
+      ((pairp xs) (pu-proper-list-p (cdr xs)))
+      (t nil)))
+
+  ;; Returns t iff s is a valid unqualified variable identifier symbol.
+  (def- pu-ident-p (s)
+    (if (or (null (symbolp s)) (null s) (eq s t) (eq s 'true) (eq s 'false))
+      nil
+      (let ((raw (str s)))
+        (and (> (len raw) 0)
+             (not (= (at raw 0) 58))
+             (not (= (at raw 0) 33))))))
+
+  ;; Returns t iff symbol s appears in symbol list xs.
+  (def- pu-sym-mem-p (s xs)
+    (cond
+      ((null xs) nil)
+      ((eq s (car xs)) t)
+      (t (pu-sym-mem-p s (cdr xs)))))
+
+  ;; Extracts parameter name symbols from a lambda parameter list (handling typed (x T) specs).
+  (def- pu-lambda-params (ps acc)
+    (if (null ps)
+      acc
+      (let ((p (car ps)))
+        (cond
+          ((symbolp p) (pu-lambda-params (cdr ps) (cons p acc)))
+          ((and (pairp p) (symbolp (car p))) (pu-lambda-params (cdr ps) (cons (car p) acc)))
+          (t (pu-lambda-params (cdr ps) acc))))))
+
+  ;; Returns the variable a let binding introduces, bare (x init) or typed ((x T) init), or nil if malformed.
+  (def- pu-binding-name (b)
+    (cond
+      ((not (and (pairp b) (pairp (cdr b)))) nil)
+      ((symbolp (car b)) (car b))
+      ((and (pairp (car b)) (symbolp (car (car b)))) (car (car b)))
+      (t nil)))
+
+  ;; Walks parallel let bindings, checking init forms under outer bound set and collecting new names.
+  ;; A binding of unknown shape is scanned whole, so a donated symbol inside it still counts as a use.
+  (def- pu-find-let-inits (bnds target bound acc-names)
+    (if (null bnds)
+      (cons nil acc-names)
+      (let* ((b (car bnds))
+             (name (pu-binding-name b)))
+        (cond
+          ((not (null name))
+           (if (pu-expr-uses-sym (cadr b) target bound)
+             (cons t acc-names)
+             (pu-find-let-inits (cdr bnds) target bound (cons name acc-names))))
+          ((pu-expr-uses-sym b target bound) (cons t acc-names))
+          (t (pu-find-let-inits (cdr bnds) target bound acc-names))))))
+
+  ;; Walks sequential let* bindings, extending bound set as each binding is introduced.
+  ;; A binding of unknown shape is scanned whole, so a donated symbol inside it still counts as a use.
+  (def- pu-find-let*-inits (bnds target bound)
+    (if (null bnds)
+      (cons nil bound)
+      (let* ((b (car bnds))
+             (name (pu-binding-name b)))
+        (cond
+          ((not (null name))
+           (if (pu-expr-uses-sym (cadr b) target bound)
+             (cons t bound)
+             (pu-find-let*-inits (cdr bnds) target (cons name bound))))
+          ((pu-expr-uses-sym b target bound) (cons t bound))
+          (t (pu-find-let*-inits (cdr bnds) target bound))))))
+
+  ;; Checks a list of AST forms for any free reference to target not shadowed by bound.
+  (def- pu-forms-use-sym (forms target bound)
+    (cond
+      ((null forms) nil)
+      ((pu-expr-uses-sym (car forms) target bound) t)
+      (t (pu-forms-use-sym (cdr forms) target bound))))
+
+  ;; Returns t iff symbol target appears free in AST form under lexical shadowed set bound.
+  (def- pu-expr-uses-sym (form target bound)
+    (cond
+      ((symbolp form)
+       (and (eq form target) (null (pu-sym-mem-p target bound))))
+      ((null (pairp form)) nil)
+      ((not (pu-proper-list-p form))
+       (or (pu-expr-uses-sym (car form) target bound)
+           (pu-expr-uses-sym (cdr form) target bound)))
+      (t
+       (let ((hd (car form))
+             (args (cdr form)))
+         (cond
+           ((eq hd 'quote) nil)
+           ((eq hd 'lambda)
+            (if (and (pairp args) (pu-proper-list-p (car args)))
+              (pu-forms-use-sym (cdr args) target (pu-lambda-params (car args) bound))
+              nil))
+           ((eq hd 'let)
+            (if (and (pairp args) (pu-proper-list-p (car args)))
+              (let ((res (pu-find-let-inits (car args) target bound bound)))
+                (if (car res)
+                  t
+                  (pu-forms-use-sym (cdr args) target (cdr res))))
+              nil))
+           ((eq hd 'let*)
+            (if (and (pairp args) (pu-proper-list-p (car args)))
+              (let ((res (pu-find-let*-inits (car args) target bound)))
+                (if (car res)
+                  t
+                  (pu-forms-use-sym (cdr args) target (cdr res))))
+              nil))
+           (t (pu-forms-use-sym form target bound)))))))
+
+  ;; Checks donate-syms for duplicate symbols, returning (err (ERR_DOUBLE_DONATE . msg)) on collision.
+  (def- pu-check-dup-donate (ds seen)
+    (if (null ds)
+      (cons 'ok seen)
+      (let ((s (car ds)))
+        (cond
+          ((null (pu-ident-p s))
+           (cons 'err (cons 'ERR_INVALID_DONATE (cat "invalid donated symbol: " (format-sexp s)))))
+          ((pu-sym-mem-p s seen)
+           (cons 'err (cons 'ERR_DOUBLE_DONATE
+                            (cat "ERR_DOUBLE_DONATE: symbol '" (str s) "' donated more than once"))))
+          (t (pu-check-dup-donate (cdr ds) (cons s seen)))))))
+
+  ;; Checks that no symbol in donate-syms appears in live-syms (rejecting ERR_ALIAS_LIVE_INPUT).
+  (def- pu-check-live-alias (ls donate-seen)
+    (if (null ls)
+      (cons 'ok t)
+      (let ((s (car ls)))
+        (cond
+          ((null (pu-ident-p s))
+           (cons 'err (cons 'ERR_INVALID_LIVE (cat "invalid live symbol: " (format-sexp s)))))
+          ((pu-sym-mem-p s donate-seen)
+           (cons 'err (cons 'ERR_ALIAS_LIVE_INPUT
+                            (cat "ERR_ALIAS_LIVE_INPUT: symbol '" (str s)
+                                 "' is both donated and live"))))
+          (t (pu-check-live-alias (cdr ls) donate-seen))))))
+
+  ;; Checks that no symbol in donate-syms appears free in after-forms (rejecting ERR_USE_AFTER_DONATE).
+  (def- pu-check-after-uses (ds after-forms)
+    (if (null ds)
+      (cons 'ok t)
+      (let ((s (car ds)))
+        (if (pu-forms-use-sym after-forms s nil)
+          (cons 'err (cons 'ERR_USE_AFTER_DONATE
+                           (cat "ERR_USE_AFTER_DONATE: donated symbol '" (str s)
+                                "' referenced after donation")))
+          (pu-check-after-uses (cdr ds) after-forms)))))
+
+  ;; Performs static linear donation checks over donated symbols, live symbols, and post-donation forms.
+  (def analyze-donation-ast ((donate-syms any) (live-syms any) (body-forms any) (after-forms any)) -> (pair sym any)
+    (cond
+      ((null (pu-proper-list-p donate-syms))
+       (err-code 'ERR_INVALID_DONATE "donate-syms must be a proper list"))
+      ((null donate-syms)
+       (err-code 'ERR_INVALID_DONATE "donate-syms must be non-empty"))
+      ((null (pu-proper-list-p live-syms))
+       (err-code 'ERR_INVALID_LIVE "live-syms must be a proper list"))
+      ((null (pu-proper-list-p body-forms))
+       (err-code 'ERR_INVALID_BODY "body-forms must be a proper list"))
+      ((null (pu-proper-list-p after-forms))
+       (err-code 'ERR_INVALID_AFTER "after-forms must be a proper list"))
+      (t
+       (let ((r1 (pu-check-dup-donate donate-syms nil)))
+         (if (not (eq (car r1) 'ok))
+           r1
+           (let ((r2 (pu-check-live-alias live-syms (cdr r1))))
+             (if (not (eq (car r2) 'ok))
+               r2
+               (pu-check-after-uses donate-syms after-forms))))))))
+
+  ;; Collects the :donate or :live trees of a with-donated-pytree expansion into one list. The macro
+  ;; emits this module-qualified call because a raw (list ...) would call any local binding named list.
+  (def pytree-list (&rest (trees (list any))) -> (list any)
+    trees)
+
+  ;; Parses keyword options (:donate, :live, :after) from a with-donated-pytree header tail.
+  (def- pu-parse-opts (opts don live aft has-don has-live has-aft)
+    (cond
+      ((null opts)
+       (if (null has-don)
+         (error "with-donated-pytree: missing required :donate (sym ...) option")
+         (list don live aft)))
+      ((null (cdr opts))
+       (error (cat "with-donated-pytree: missing value for option " (format-sexp (car opts)))))
+      (t
+       (let ((k (car opts))
+             (v (cadr opts))
+             (rest (cddr opts)))
+         (cond
+           ((eq k ':donate)
+            (if has-don
+              (error "with-donated-pytree: duplicate :donate option")
+              (pu-parse-opts rest v live aft t has-live has-aft)))
+           ((eq k ':live)
+            (if has-live
+              (error "with-donated-pytree: duplicate :live option")
+              (pu-parse-opts rest don v aft has-don t has-aft)))
+           ((eq k ':after)
+            (if has-aft
+              (error "with-donated-pytree: duplicate :after option")
+              (pu-parse-opts rest don live v has-don has-live t)))
+           (t (error (cat "with-donated-pytree: unknown option " (format-sexp k)))))))))
+
+  ;; Staged hygienic macro enforcing static and runtime linear !T PyTree donation invariants.
+  ;; Syntax: (with-donated-pytree (plan-var leaves-var treedef-var :donate (d ...) [:live (l ...)] [:after (f ...)]) body ...)
+  (defmacro with-donated-pytree (spec &rest body)
+    (if (or (null (pu-proper-list-p spec)) (< (length spec) 5))
+      (error "with-donated-pytree: expected (plan-var leaves-var treedef-var :donate (d ...) ...)")
+      (if (null body)
+        (error "with-donated-pytree: body cannot be empty")
+        (let* ((plan-var (nth 0 spec))
+               (leaves-var (nth 1 spec))
+               (treedef-var (nth 2 spec))
+               (_p1 (if (pu-ident-p plan-var) t (error "with-donated-pytree: invalid plan-var")))
+               (_p2 (if (pu-ident-p leaves-var) t (error "with-donated-pytree: invalid leaves-var")))
+               (_p3 (if (pu-ident-p treedef-var) t (error "with-donated-pytree: invalid treedef-var")))
+               (_p4 (if (or (eq plan-var leaves-var)
+                            (eq plan-var treedef-var)
+                            (eq leaves-var treedef-var))
+                      (error "with-donated-pytree: plan-var, leaves-var, and treedef-var must be distinct")
+                      t))
+               (parsed (pu-parse-opts (cddr (cdr spec)) nil nil nil nil nil nil))
+               (don-syms (nth 0 parsed))
+               (live-syms (nth 1 parsed))
+               (after-forms (nth 2 parsed))
+               (chk1 (if (and (pu-proper-list-p don-syms) (not (null don-syms)))
+                       (pu-check-dup-donate don-syms nil)
+                       (error "with-donated-pytree: :donate must be a non-empty list of symbols")))
+               (_c1 (if (eq (car chk1) 'ok) t (error (str (cdr (cdr chk1))))))
+               (chk2 (if (pu-proper-list-p live-syms)
+                       (pu-check-live-alias live-syms (cdr chk1))
+                       (error "with-donated-pytree: :live must be a list of symbols")))
+               (_c2 (if (eq (car chk2) 'ok) t (error (str (cdr (cdr chk2))))))
+               (chk3 (if (pu-proper-list-p after-forms)
+                       (pu-check-after-uses (cons plan-var (cons leaves-var don-syms)) after-forms)
+                       (error "with-donated-pytree: :after must be a list of forms")))
+               (_c3 (if (eq (car chk3) 'ok) t (error (str (cdr (cdr chk3))))))
+               (don-expr (if (= (length don-syms) 1) (car don-syms) `(pytree-list ,@don-syms)))
+               (live-expr (if (null live-syms) 'nil `(pytree-list ,@live-syms))))
+          (if (null after-forms)
+            `(let* ((,plan-var (plan-pytree-donation! ,don-expr ,live-expr))
+                    (,leaves-var (donationplan-donate-leaves ,plan-var))
+                    (,treedef-var (donationplan-donate-treedef ,plan-var)))
+               ,@body)
+            `(let ((pu_res#
+                     (let* ((,plan-var (plan-pytree-donation! ,don-expr ,live-expr))
+                            (,leaves-var (donationplan-donate-leaves ,plan-var))
+                            (,treedef-var (donationplan-donate-treedef ,plan-var)))
+                       (progn ,@body))))
+               ,@after-forms)))))))

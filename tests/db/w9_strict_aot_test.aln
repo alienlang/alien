@@ -1,7 +1,7 @@
 ;;; tests/db/w9_strict_aot_test.aln -- Wave 9 --strict-types AOT smoke test for the embedded AlienDB stack
-;;; Covers exp.db.store snapshots, exp.db.sql_render DDL with CHECK clauses and check-literal (rendering only),
-;;; exp.db.aql / exp.db.cidx AlienQL access paths and aggregates, exp.db.fts BM25 + AFTS codec, exp.db.jsonb
-;;; parse/operators/AJNB codec, exp.db.vector HNSW + flat search, and the file-backed exp.db.pager B+Tree.
+;;; Covers db.store snapshots, db.sql_render DDL with CHECK clauses and check-literal (rendering only),
+;;; db.aql / db.cidx AlienQL access paths and aggregates, db.fts BM25 + AFTS codec, db.jsonb
+;;; parse/operators/AJNB codec, db.vector HNSW + flat search, and the file-backed db.pager B+Tree.
 ;;; Every section but the pager is pure; xa-cli-main is the shell.
 ;;; Run with: build/alien --lib-dir lib --file tests/db/w9_strict_aot_test.aln --run xa-cli-main -O2 --strict-types
 ;;; AArch64 (zero clang): build/alien --target aarch64-linux -O2 --strict-types --lib-dir lib
@@ -9,15 +9,15 @@
 ;;; xa-cli-main returns 0 and prints W9_STRICT_AOT_OK when every check passes, else the number of failed checks.
 
 (import result :as res)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.db.sql_render :as sr)
-(import exp.db.aql :as aq)
-(import exp.db.cidx :as cx)
-(import exp.db.fts :as fts)
-(import exp.db.jsonb :as jb)
-(import exp.db.vector :as vec)
-(import exp.db.pager :as pg)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.sql_render :as sr)
+(import db.aql :as aq)
+(import db.cidx :as cx)
+(import db.fts :as fts)
+(import db.jsonb :as jb)
+(import db.vector :as vec)
+(import db.pager :as pg)
 
 ;; Failure count of one named check: 0 when ok holds, else 1 (the name documents the check; sections stay pure).
 (def- ck ((name str) (ok bool)) -> i64

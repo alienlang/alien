@@ -4,10 +4,10 @@
 ;;;   build/alien-run --lib-dir lib bench/acr/run_acr_bench.aln \
 ;;;     [--stock-compiler <path>] [--acr-compiler <path>] [--out-json <path>] [--out-md <path>]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.cli :as cli)
-(import exp.testkit :as tk)
+(import str :as s)
+(import sh :as sh)
+(import cli :as cli)
+(import testkit :as tk)
 
 (type StrList (list str))
 
@@ -272,7 +272,7 @@
                   fn-s200 fn-s1k fn-b200 fn-b1k fn-b10k fn-b100k
                   hg-stock hg-w1 hg-w4))))
 
-;; Return CLI option specifications for exp.cli/parse-args.
+;; Return CLI option specifications for cli/parse-args.
 (def- bench-cli-specs ()
   (list
     (list "acr-compiler" 'str nil "" "Optional override path to compiler (default: build/alien-compiler)")

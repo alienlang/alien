@@ -20,14 +20,14 @@
 ;;; Optional env:
 ;;;   ALIEN_ML_RT_BIN: daemon override (e.g. an ASan+UBSan or TSan build); built locally otherwise.
 
-(import exp.str :as strx)
-(import exp.sjson :as sjson)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.tensor :as ten)
-(import exp.ml.quant :as qnt)
-(import exp.ml.infer_model :as mdl)
-(import exp.ml.infer_engine :as eng)
+(import str :as strx)
+(import sjson :as sjson)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.quant :as qnt)
+(import ml.infer_model :as mdl)
+(import ml.infer_engine :as eng)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions and deterministic data

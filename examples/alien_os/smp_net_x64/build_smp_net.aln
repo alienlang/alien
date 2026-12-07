@@ -4,8 +4,8 @@
 ;; (45/45 x86-64 and 45/45 AArch64 leaves) and exact `.globl` export parity between the assembler wrapper and
 ;; both dumps. Usage: build_smp_net.aln WORKDIR [LEAF-MODE] | build_smp_net.aln --check-mir WORKDIR [VERIFIER]
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Keeps source paths relative to the checkout, independent of the output directory.
 (def- src ((name str)) -> str

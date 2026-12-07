@@ -7,24 +7,24 @@
 ;;;      and Compile-Time UDF JIT (1M rows) against DuckDB 2.0.1 / Polars 2.2.0 / PyArrow 26.0!
 
 (import result)
-(import exp.dw.schema)
-(import exp.dw.column)
-(import exp.dw.query_dsl)
-(import exp.dw.codec_arrow)
-(import exp.dw.codec_parquet)
-(import exp.dw.ml_bridge)
-(import exp.dw.server_wire)
+(import dw.schema)
+(import dw.column)
+(import dw.query_dsl)
+(import dw.codec_arrow)
+(import dw.codec_parquet)
+(import dw.ml_bridge)
+(import dw.server_wire)
 
 ;; Staged schema & compile-time UDF JIT query (fuses filter + nonlinear pricing UDF directly into -O2 loop!).
-(exp.dw.query_dsl/deftable m2b-ev-schema "events_1m"
-  (("ts" (exp.dw.schema/DwTsUs) nil)
-   ("uid" (exp.dw.schema/DwI64) nil)
-   ("reg" (exp.dw.schema/DwI32) nil)
-   ("qty" (exp.dw.schema/DwI32) nil)
-   ("amt" (exp.dw.schema/DwF64) nil))
+(dw.query_dsl/deftable m2b-ev-schema "events_1m"
+  (("ts" (dw.schema/DwTsUs) nil)
+   ("uid" (dw.schema/DwI64) nil)
+   ("reg" (dw.schema/DwI32) nil)
+   ("qty" (dw.schema/DwI32) nil)
+   ("amt" (dw.schema/DwF64) nil))
   (0))
 
-(exp.dw.query_dsl/defquery-udf-filter-agg m2b-udf-jit m2b-ev-schema 0 2 4 3 a q
+(dw.query_dsl/defquery-udf-filter-agg m2b-udf-jit m2b-ev-schema 0 2 4 3 a q
   (f64+ (f64* a (f64 q)) (f64* 0.05 (f64* a a))))
 
 ;; Fill one 2,048-row chunk for 1M-row M2b benchmark.
@@ -43,29 +43,29 @@
                      (i32-vec-set qty i q) (f64-vec-set amt i a)))))
 
 ;; Build chunks for one 62,500-row stripe.
-(def- build-ev-chunks ((base i64) (off i64) (tot i64) (acc (pvec exp.dw.column/DwChunk)))
-                      -> (pvec exp.dw.column/DwChunk)
+(def- build-ev-chunks ((base i64) (off i64) (tot i64) (acc (pvec dw.column/DwChunk)))
+                      -> (pvec dw.column/DwChunk)
   (if (fx>= off tot)
     acc
     (let* ((k (if (fx< (fx+ off 2048) tot) 2048 (fx- tot off)))
            (vs (fill-ev-chunk (fx+ base off) 0 k
                               (i64-vec-make k 0) (i64-vec-make k 0) (i32-vec-make k 0)
-                              (i32-vec-make k 0) (exp.dw.schema/dw-make-f64-vec-mut k 0.0)))
-           (cs (exp.dw.schema/dw-pvec-from-list
-                 (list (exp.dw.column/ChunkI64 (vec-ref vs 0) nil)
-                       (exp.dw.column/ChunkI64 (vec-ref vs 1) nil)
-                       (exp.dw.column/ChunkI32 (vec-ref vs 2) nil)
-                       (exp.dw.column/ChunkI32 (vec-ref vs 3) nil)
-                       (exp.dw.column/ChunkF64 (vec-ref vs 4) nil)))))
-      (build-ev-chunks base (fx+ off k) tot (pvec-push acc (exp.dw.column/make-dwchunk k cs))))))
+                              (i32-vec-make k 0) (dw.schema/dw-make-f64-vec-mut k 0.0)))
+           (cs (dw.schema/dw-pvec-from-list
+                 (list (dw.column/ChunkI64 (vec-ref vs 0) nil)
+                       (dw.column/ChunkI64 (vec-ref vs 1) nil)
+                       (dw.column/ChunkI32 (vec-ref vs 2) nil)
+                       (dw.column/ChunkI32 (vec-ref vs 3) nil)
+                       (dw.column/ChunkF64 (vec-ref vs 4) nil)))))
+      (build-ev-chunks base (fx+ off k) tot (pvec-push acc (dw.column/make-dwchunk k cs))))))
 
 ;; Build 16 stripes x 62,500 rows = 1,000,000 rows DwTable.
-(def- build-ev-1m ((sbbf-t i64-vec) (sc exp.dw.schema/DwSchema) (si i64) (ns i64)
-                   (acc (pvec exp.dw.column/DwStripe))) -> exp.dw.column/DwTable
+(def- build-ev-1m ((sbbf-t i64-vec) (sc dw.schema/DwSchema) (si i64) (ns i64)
+                   (acc (pvec dw.column/DwStripe))) -> dw.column/DwTable
   (if (fx>= si ns)
-    (exp.dw.column/dw-table-from-stripes sc acc)
+    (dw.column/dw-table-from-stripes sc acc)
     (let* ((chs (build-ev-chunks (fx* si 62500) 0 62500 (pvec-empty)))
-           (st (exp.dw.column/dw-stripe-from-chunks sbbf-t sc chs 0)))
+           (st (dw.column/dw-stripe-from-chunks sbbf-t sc chs 0)))
       (build-ev-1m sbbf-t sc (fx+ si 1) ns (pvec-push acc st)))))
 
 ;; Generate 100,000 x 64-dim f32 embeddings + ids + cats (with deterministic clustered structure!).
@@ -97,9 +97,9 @@
   (if (fx<= rem 0)
     (cons ts rows)
     (let* ((t0 (sys-time-ns))
-           (r (match (exp.dw.codec_arrow/dw-arrow-ipc-row-count bs)
+           (r (match (dw.codec_arrow/dw-arrow-ipc-row-count bs)
                 ((result/Ok n) n)
-                ((result/Err e) (error (exp.dw.schema/dw-err-msg e)))))
+                ((result/Err e) (error (dw.schema/dw-err-msg e)))))
            (ms (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0)))
       (bench-arrow-read sbbf-t bs (fx- rem 1) (cons ms ts) r))))
 
@@ -109,90 +109,90 @@
   (if (fx<= rem 0)
     (cons ts top1)
     (let* ((t0 (sys-time-ns))
-           (rs (exp.dw.ml_bridge/dw-ann-exact-simd-topk ids cats flat 64 2 2 q 10))
+           (rs (dw.ml_bridge/dw-ann-exact-simd-topk ids cats flat 64 2 2 q 10))
            (ms (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0)))
       (bench-ann-exact ids cats flat q (fx- rem 1) (cons ms ts) (car (car rs))))))
 
 ;; Timed loop for Hybrid IVF-Flat ANN_TOPK (100K x 64D, nlist=16, nprobe=4, cat == 2, Top-10).
-(def- bench-ann-ivf ((idx exp.dw.ml_bridge/DwAnnIvfIndex) (q f32-vec) (rem i64)
+(def- bench-ann-ivf ((idx dw.ml_bridge/DwAnnIvfIndex) (q f32-vec) (rem i64)
                      (ts (list f64)) (top1 i64)) -> (pair (list f64) i64) (!io)
   (if (fx<= rem 0)
     (cons ts top1)
     (let* ((t0 (sys-time-ns))
-           (rs (exp.dw.ml_bridge/dw-ann-ivf-topk-filtered idx 2 2 q 10 4))
+           (rs (dw.ml_bridge/dw-ann-ivf-topk-filtered idx 2 2 q 10 4))
            (ms (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0)))
       (bench-ann-ivf idx q (fx- rem 1) (cons ms ts) (car (car rs))))))
 
 ;; Timed loop for Compile-Time UDF JIT (1M rows).
-(def- bench-udf-jit ((dt exp.dw.column/DwTable) (rem i64) (ts (list f64)) (chk str)) -> (pair (list f64) str) (!io)
+(def- bench-udf-jit ((dt dw.column/DwTable) (rem i64) (ts (list f64)) (chk str)) -> (pair (list f64) str) (!io)
   (if (fx<= rem 0)
     (cons ts chk)
     (let* ((t0 (sys-time-ns))
            (v (match (m2b-udf-jit dt 200000 799999 3)
-                ((result/Ok x) x) ((result/Err e) (error (exp.dw.schema/dw-err-msg e)))))
+                ((result/Ok x) x) ((result/Err e) (error (dw.schema/dw-err-msg e)))))
            (ms (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0)))
       (bench-udf-jit dt (fx- rem 1) (cons ms ts) (cat (str (vec-ref v 0)) "," (str (vec-ref v 1)))))))
 
 ;; Entry point: live loopback wire server E2E + interop file export + Wave 3 (M2b) benchmarks.
 (def main () -> i64 (!io !fs !fs-ro !net !actors !try)
-  (let* ((sbbf-t (exp.dw.schema/dw-sbbf-make-table))
+  (let* ((sbbf-t (dw.schema/dw-sbbf-make-table))
          (sc (m2b-ev-schema))
          ;; 1. Live Wire Server E2E (Security boundary: rejects empty token EVEN on 127.0.0.1!)
-         (bad-cfg-rej (and (result/err-p (exp.dw.server_wire/dw-server-validate-cfg
-                                           (exp.dw.server_wire/make-dwservercfg "0.0.0.0" 9000 "short" 1048576)))
-                           (result/err-p (exp.dw.server_wire/dw-server-validate-cfg
-                                           (exp.dw.server_wire/make-dwservercfg "127.0.0.1" 9000 "" 1048576)))))
+         (bad-cfg-rej (and (result/err-p (dw.server_wire/dw-server-validate-cfg
+                                           (dw.server_wire/make-dwservercfg "0.0.0.0" 9000 "short" 1048576)))
+                           (result/err-p (dw.server_wire/dw-server-validate-cfg
+                                           (dw.server_wire/make-dwservercfg "127.0.0.1" 9000 "" 1048576)))))
          (small-dt (build-ev-1m sbbf-t sc 0 1 (pvec-empty)))
-         (small-tbl (exp.dw.column/dw-build-table-from-rows sbbf-t sc
-                      (exp.dw.schema/dw-pvec-from-list
-                        (list (exp.dw.schema/dw-pvec-from-list
-                                (list (exp.dw.schema/DwValI64 10) (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValI32 2)
-                                      (exp.dw.schema/DwValI32 3) (exp.dw.schema/DwValF64 15.5)))
-                              (exp.dw.schema/dw-pvec-from-list
-                                (list (exp.dw.schema/DwValI64 20) (exp.dw.schema/DwValI64 2) (exp.dw.schema/DwValI32 2)
-                                      (exp.dw.schema/DwValI32 4) (exp.dw.schema/DwValF64 24.5)))))
+         (small-tbl (dw.column/dw-build-table-from-rows sbbf-t sc
+                      (dw.schema/dw-pvec-from-list
+                        (list (dw.schema/dw-pvec-from-list
+                                (list (dw.schema/DwValI64 10) (dw.schema/DwValI64 1) (dw.schema/DwValI32 2)
+                                      (dw.schema/DwValI32 3) (dw.schema/DwValF64 15.5)))
+                              (dw.schema/dw-pvec-from-list
+                                (list (dw.schema/DwValI64 20) (dw.schema/DwValI64 2) (dw.schema/DwValI32 2)
+                                      (dw.schema/DwValI32 4) (dw.schema/DwValF64 24.5)))))
                       0))
-         (cat0 (exp.dw.server_wire/make-dwwirecatalog (put (make-map) "ev" small-tbl)
-                 (exp.dw.server_wire/make-dwservercfg "127.0.0.1" 0 "secret-token-123456" 33554432)))
-         (alnr-port (match (exp.dw.server_wire/dw-alnr-server-start cat0 4)
-                      ((result/Ok p) p) ((result/Err e) (error (exp.dw.schema/dw-err-msg e)))))
-         (r-unauth (match (exp.dw.server_wire/dw-alnr-client-call "127.0.0.1" alnr-port
-                            (exp.dw.server_wire/ALNR-OP-PING) "wrong" "")
+         (cat0 (dw.server_wire/make-dwwirecatalog (put (make-map) "ev" small-tbl)
+                 (dw.server_wire/make-dwservercfg "127.0.0.1" 0 "secret-token-123456" 33554432)))
+         (alnr-port (match (dw.server_wire/dw-alnr-server-start cat0 4)
+                      ((result/Ok p) p) ((result/Err e) (error (dw.schema/dw-err-msg e)))))
+         (r-unauth (match (dw.server_wire/dw-alnr-client-call "127.0.0.1" alnr-port
+                            (dw.server_wire/ALNR-OP-PING) "wrong" "")
                      ((result/Ok pr) (fx= (car pr) 1)) ((result/Err _) nil)))
-         (r-ping (match (exp.dw.server_wire/dw-alnr-client-call "127.0.0.1" alnr-port
-                          (exp.dw.server_wire/ALNR-OP-PING) "secret-token-123456" "")
+         (r-ping (match (dw.server_wire/dw-alnr-client-call "127.0.0.1" alnr-port
+                          (dw.server_wire/ALNR-OP-PING) "secret-token-123456" "")
                    ((result/Ok pr) (and (fx= (car pr) 0) (equal (cdr pr) "PONG"))) ((result/Err _) nil)))
-         (r-aql-a (match (exp.dw.server_wire/dw-alnr-client-call "127.0.0.1" alnr-port
-                           (exp.dw.server_wire/ALNR-OP-AQL-ARROW) "secret-token-123456"
+         (r-aql-a (match (dw.server_wire/dw-alnr-client-call "127.0.0.1" alnr-port
+                           (dw.server_wire/ALNR-OP-AQL-ARROW) "secret-token-123456"
                            "(query :from ev :select ((sum amt)))")
                     ((result/Ok pr)
                      (and (fx= (car pr) 0)
-                          (result/ok-p (exp.dw.codec_arrow/dw-arrow-ipc->table sbbf-t "res" (cdr pr)))))
+                          (result/ok-p (dw.codec_arrow/dw-arrow-ipc->table sbbf-t "res" (cdr pr)))))
                     ((result/Err _) nil)))
-         (r-pq (match (exp.dw.server_wire/dw-alnr-client-call "127.0.0.1" alnr-port
-                        (exp.dw.server_wire/ALNR-OP-EXPORT-PARQUET) "secret-token-123456" "ev")
+         (r-pq (match (dw.server_wire/dw-alnr-client-call "127.0.0.1" alnr-port
+                        (dw.server_wire/ALNR-OP-EXPORT-PARQUET) "secret-token-123456" "ev")
                  ((result/Ok pr)
                   (and (fx= (car pr) 0)
                        (let ((_w (write-file "/tmp/alien-dw-6ad9f1d1/m2b_interop.parquet" (cdr pr)))) t)))
                  ((result/Err _) nil)))
-         (http-port (match (exp.dw.server_wire/dw-http-server-start cat0 2)
-                      ((result/Ok p) p) ((result/Err e) (error (exp.dw.schema/dw-err-msg e)))))
-         (r-health (match (exp.dw.server_wire/dw-http-client-call "127.0.0.1" http-port
+         (http-port (match (dw.server_wire/dw-http-server-start cat0 2)
+                      ((result/Ok p) p) ((result/Err e) (error (dw.schema/dw-err-msg e)))))
+         (r-health (match (dw.server_wire/dw-http-client-call "127.0.0.1" http-port
                             "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-token-123456\r\n\r\n")
                      ((result/Ok s) (fx>= (string-find s "AlienDW" 0) 0)) ((result/Err _) nil)))
-         (r-haql (match (exp.dw.server_wire/dw-http-client-call "127.0.0.1" http-port
+         (r-haql (match (dw.server_wire/dw-http-client-call "127.0.0.1" http-port
                           "POST /query/aql HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-token-123456\r\nAccept: application/vnd.apache.arrow.stream\r\nContent-Length: 36\r\n\r\n(query :from ev :select ((sum amt)))")
                    ((result/Ok s) (fx>= (string-find s "application/vnd.apache.arrow.stream" 0) 0)) ((result/Err _) nil)))
          (_s_chk (print "WIRE_E2E_ALL_OK=" (and bad-cfg-rej r-unauth r-ping r-aql-a r-pq r-health r-haql)))
          ;; Export 62,500-row Arrow IPC File for PyArrow/DuckDB/Polars cross-interop!
-         (arrow-small (match (exp.dw.codec_arrow/dw-table->arrow-ipc-file small-dt nil)
-                        ((result/Ok b) b) ((result/Err e) (error (exp.dw.schema/dw-err-msg e)))))
+         (arrow-small (match (dw.codec_arrow/dw-table->arrow-ipc-file small-dt nil)
+                        ((result/Ok b) b) ((result/Err e) (error (dw.schema/dw-err-msg e)))))
          (_wa (write-file "/tmp/alien-dw-6ad9f1d1/m2b_interop.arrow" arrow-small))
          ;; 2. Build 1,000,000-row DwTable & benchmark Arrow IPC 1M-row read + UDF JIT!
          (dt-1m (build-ev-1m sbbf-t sc 0 16 (pvec-empty)))
          (tw0 (sys-time-ns))
-         (arrow-1m (match (exp.dw.codec_arrow/dw-table->arrow-ipc-file dt-1m nil)
-                     ((result/Ok b) b) ((result/Err e) (error (exp.dw.schema/dw-err-msg e)))))
+         (arrow-1m (match (dw.codec_arrow/dw-table->arrow-ipc-file dt-1m nil)
+                     ((result/Ok b) b) ((result/Err e) (error (dw.schema/dw-err-msg e)))))
          (aw-ms (f64/ (f64 (fx- (sys-time-ns) tw0)) 1000000.0))
          (_wa1m (write-file "/tmp/alien-dw-6ad9f1d1/m2b_1m.arrow" arrow-1m))
          (_ar-w (bench-arrow-read sbbf-t arrow-1m 1 nil 0))
@@ -210,7 +210,7 @@
          (_ae-w (bench-ann-exact (vec-ref ann-d 0) (vec-ref ann-d 1) (vec-ref ann-d 2) qvec 1 nil 0))
          (ae-res (bench-ann-exact (vec-ref ann-d 0) (vec-ref ann-d 1) (vec-ref ann-d 2) qvec 5 nil 0))
          (ae-p50 (nth 2 (sort-f64 (car ae-res) nil)))
-         (ivf-idx (exp.dw.ml_bridge/dw-ann-ivf-build (vec-ref ann-d 0) (vec-ref ann-d 1) (vec-ref ann-d 2) 64 64))
+         (ivf-idx (dw.ml_bridge/dw-ann-ivf-build (vec-ref ann-d 0) (vec-ref ann-d 1) (vec-ref ann-d 2) 64 64))
          (_ai-w (bench-ann-ivf ivf-idx qvec 1 nil 0))
          (ai-res (bench-ann-ivf ivf-idx qvec 7 nil 0))
          (ai-p50 (nth 3 (sort-f64 (car ai-res) nil))))

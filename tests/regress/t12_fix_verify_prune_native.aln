@@ -78,7 +78,7 @@
          " (def (fo N) ((v (i64-vec N))) -> i64 (lp v 0 (len v))))")
     "(module m.oks (export handle) (def handle ((m (or 'get 'post))) -> i64 (if (eq m 'get) 1 2)) (def ok ((x i64)) -> i64 (handle 'post)))"
     ;; V-10 kept for obligation-free entry helpers: an unreferenced plain-typed def (union alias return) and the
-    ;; recursive helper without `decreases` it alone uses are still pruned (lib/exp/ml/shape.aln relies on this)
+    ;; recursive helper without `decreases` it alone uses are still pruned (lib/ml/shape.aln relies on this)
     (cat "(module m.v10 (export L R rev-all ok) (type L (list i64)) (type R (or L str))"
          " (def- rev ((xs (list i64)) (acc (list i64))) -> (list i64) (if (null xs) acc (rev (cdr xs) (cons (car xs) acc))))"
          " (def rev-all ((xs L)) -> R (rev xs '()))"

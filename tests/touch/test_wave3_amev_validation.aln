@@ -8,12 +8,12 @@
 ;;;
 ;;; Expected to compile and run under `--caps io` (output only).
 
-(import exp.touch.proto_ids :as p)
-(import exp.touch.ui :as ui)
-(import exp.touch.layout :as lay)
-(import exp.touch.codec :as cod)
-(import exp.touch.reconcile :as rec)
-(import exp.touch.app :as app)
+(import touch.proto_ids :as p)
+(import touch.ui :as ui)
+(import touch.layout :as lay)
+(import touch.codec :as cod)
+(import touch.reconcile :as rec)
+(import touch.app :as app)
 (import result :as res)
 
 ;; Encode unsigned 16-bit integer as 2-byte little-endian string.

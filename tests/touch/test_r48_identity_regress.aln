@@ -1,4 +1,4 @@
-;;; tests/touch/test_r48_identity_regress.aln -- BugSwarm Round 48 (Opus-2) exp.touch regressions.
+;;; tests/touch/test_r48_identity_regress.aln -- BugSwarm Round 48 (Opus-2) touch regressions.
 ;;;
 ;;; R48-1: reconcile-trees accepted presentation stacks that am_layout.c lay_build_roots rejects. Two entries
 ;;;        with one screen id were reconciled against the same old entry, so the second entry reused the first
@@ -12,10 +12,10 @@
 ;;;        wire fields, aliasing other live ids on the host; am_vm.c rejects them, so they are now INVALID.
 ;;; Build with `--lib-dir lib --strict-types --caps io` and run `--call main` (exit 0 and a PASS line).
 
-(import exp.touch.proto_ids :as p)
-(import exp.touch.ui :as ui)
-(import exp.touch.layout :as lay)
-(import exp.touch.reconcile :as rec)
+(import touch.proto_ids :as p)
+(import touch.ui :as ui)
+(import touch.layout :as lay)
+(import touch.reconcile :as rec)
 (import result :as res)
 
 ;; Raises a labelled failure unless ok holds.
@@ -138,5 +138,5 @@
     (test-pres-ids)
     (test-nested-lazy)
     (test-u32-ids)
-    (print "[PASS] R48 exp.touch regressions: screen ids (DUP-KEY/INVALID), nested lazy rows and u32 field/list ids (INVALID)")
+    (print "[PASS] R48 touch regressions: screen ids (DUP-KEY/INVALID), nested lazy rows and u32 field/list ids (INVALID)")
     0))

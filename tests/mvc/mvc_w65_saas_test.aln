@@ -2,8 +2,8 @@
 ;;; Run: build/alien --acr --strict-types -O2 --lib-dir lib --file tests/mvc/mvc_w65_saas_test.aln --run main
 ;;; Returns 42 on full pass (wired into tests/mvc/run_mvc_tests.aln).
 ;;; Covers:
-;;;   1. Live plain H1 (exp.web.server) kernel WebReq.peer-addr + keep-alive + trusted/untrusted proxy CIDR
-;;;   2. Live TLS 1.3 H1 & TLS 1.3 H2 (exp.web.tls_split) kernel WebReq.peer-addr + trusted/untrusted proxy
+;;;   1. Live plain H1 (web.server) kernel WebReq.peer-addr + keep-alive + trusted/untrusted proxy CIDR
+;;;   2. Live TLS 1.3 H1 & TLS 1.3 H2 (web.tls_split) kernel WebReq.peer-addr + trusted/untrusted proxy
 ;;;   3. Live /metrics (MetricsAuthLoopbackOnly PASS, MetricsAuthCidrs 403 deny) & /mvc/_dev loopback checks
 ;;;   4. Live self-SIGTERM cooperative graceful drain + late-caller ShutdownDeadlineExpired preservation (LOW-1)
 ;;;   5. Full SaaS workflow (blob upload/download, outbox mail, signed webhook delivery, /metrics, new --prod)
@@ -14,38 +14,38 @@
 (import acr_tls :as tls)
 (import acr_grpc_tls :as gt)
 (import acr_h2 :as h2)
-(import exp.cidr :as cidr)
-(import exp.db.store :as db)
-(import exp.db.types :as dbt)
-(import exp.json :as json)
-(import exp.mvc.app :as app)
-(import exp.mvc.app_unified :as appu)
-(import exp.mvc.controller :as ctl)
-(import exp.mvc.core :as core)
-(import exp.mvc.mail :as mail)
-(import exp.mvc.mail_core :as mc)
-(import exp.mvc.migrate :as mig)
-(import exp.mvc.model :as mdl)
-(import exp.mvc.prod :as prod)
-(import exp.mvc.router :as rt)
-(import exp.mvc.storage :as storage)
-(import exp.mvc.storage_core :as sc)
-(import exp.mvc.stream :as stream)
-(import exp.mvc.telemetry :as tel)
-(import exp.mvc.telemetry_core :as tc)
-(import exp.mvc.test_acr :as http)
-(import exp.mvc.transport_core :as trc)
-(import exp.mvc.types :as mvc)
-(import exp.web.auth :as auth)
-(import exp.web.html :as html)
-(import exp.web.mw :as mw)
-(import exp.web.proxy :as proxy)
-(import exp.web.server :as srv)
-(import exp.web.tls_split :as tsplit)
-(import exp.web.types :as wt)
-(import exp.web.unified :as unified)
-(import exp.web.webhook :as wh)
-(import exp.web.webhook_core :as whc)
+(import cidr :as cidr)
+(import db.store :as db)
+(import db.types :as dbt)
+(import json :as json)
+(import mvc.app :as app)
+(import mvc.app_unified :as appu)
+(import mvc.controller :as ctl)
+(import mvc.core :as core)
+(import mvc.mail :as mail)
+(import mvc.mail_core :as mc)
+(import mvc.migrate :as mig)
+(import mvc.model :as mdl)
+(import mvc.prod :as prod)
+(import mvc.router :as rt)
+(import mvc.storage :as storage)
+(import mvc.storage_core :as sc)
+(import mvc.stream :as stream)
+(import mvc.telemetry :as tel)
+(import mvc.telemetry_core :as tc)
+(import mvc.test_acr :as http)
+(import mvc.transport_core :as trc)
+(import mvc.types :as mvc)
+(import web.auth :as auth)
+(import web.html :as html)
+(import web.mw :as mw)
+(import web.proxy :as proxy)
+(import web.server :as srv)
+(import web.tls_split :as tsplit)
+(import web.types :as wt)
+(import web.unified :as unified)
+(import web.webhook :as wh)
+(import web.webhook_core :as whc)
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Shared Test Assertions, Socket Leak Counter & Wire Helpers
@@ -142,7 +142,7 @@
          "|uflag=" (if (proxy/clientinfo-trusted-p c-untrust) "1" "0"))))
 
 ;; ---------------------------------------------------------------------------
-;; 2. Test 1: Live Plain H1 (exp.web.server) Peer-Addr + Keep-Alive + Proxy CIDR
+;; 2. Test 1: Live Plain H1 (web.server) Peer-Addr + Keep-Alive + Proxy CIDR
 ;; ---------------------------------------------------------------------------
 
 ;; Verify live plain H1 populates real 127.0.0.1:<port> peer-addr across keep-alive requests
@@ -179,7 +179,7 @@
       (chk "h1-peer-same-on-ka" (and (not (equal peer1 "")) (equal peer1 peer2)))
       (chk "h1-trusted-xff-honored" (has-sub both "|tip=203.0.113.42|tflag=1"))
       (chk "h1-untrusted-xff-ignored" (has-sub both "|uip=127.0.0.1|uflag=0"))
-      ;; L-5: IPv4-mapped IPv6 peer matches IPv4 CIDR consistently with exp.cidr/telemetry
+      ;; L-5: IPv4-mapped IPv6 peer matches IPv4 CIDR consistently with cidr/telemetry
       (let* ((req-m-ok (wt/make-webreq (wt/ProtoH1) "GET" "/p" "" "127.0.0.1"
                          (list (cons "x-forwarded-for" "203.0.113.55")) #() (wt/ReqEmpty)
                          "[::ffff:127.0.0.1]:54321" "" 0 ""))
@@ -196,7 +196,7 @@
       7)))
 
 ;; ---------------------------------------------------------------------------
-;; 3. Test 2: Live TLS 1.3 H1 & TLS 1.3 H2 (exp.web.tls_split) Peer-Addr + Proxy
+;; 3. Test 2: Live TLS 1.3 H1 & TLS 1.3 H2 (web.tls_split) Peer-Addr + Proxy
 ;; ---------------------------------------------------------------------------
 
 ;; Verify live TLS 1.3 H1 AND TLS 1.3 H2 both populate verified 127.0.0.1:<port> peer-addr

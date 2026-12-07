@@ -11,9 +11,9 @@
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_sdpa_inf_scale_trap_test.aln --run main
 
-(import exp.sh :as sh)
-(import exp.testkit :as tk)
-(import exp.ml.runtime :as rt)
+(import sh :as sh)
+(import testkit :as tk)
+(import ml.runtime :as rt)
 
 ;; Raises a descriptive error unless cond-val holds.
 (def- assert-true ((name str) (cond-val bool)) -> bool

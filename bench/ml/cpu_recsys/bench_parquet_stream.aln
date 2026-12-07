@@ -1,12 +1,12 @@
 #!/usr/bin/env alien-run
 ;;; Interleaved wall-clock benchmark of native streaming and PyArrow/NumPy/PyTorch.
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.ml.runtime :as rt)
-(import exp.ml.featprep :as fp)
-(import exp.ml.parquet :as pq)
-(import exp.ml.parquet_rt :as pr)
-(import exp.ml.tensor :as ten)
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime :as rt)
+(import ml.featprep :as fp)
+(import ml.parquet :as pq)
+(import ml.parquet_rt :as pr)
+(import ml.tensor :as ten)
 
 ;; Keeps runtime failures out of timing results.
 (def- must ((r (pair sym any))) -> any

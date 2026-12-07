@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;; Build and audit the freestanding AlienTouch browser VM. No SDK required.
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Construct the runtime vector that represents a typed tuple.
 (defmacro tuple (&rest items) (cons 'vec items))
@@ -348,10 +348,10 @@
 ;; depth constants, increment and guard order, and the validated-tree premise
 ;; before updating these digests (including when adopting the UI profile core).
 (def- bound-sources () -> (list (tuple str str))
-  (list (tuple "am_layout.c" "d1c5e8d19e51566c4bbbf25bfb20f1ce41f7bc21dd3a303e0aa66ad884307874")
-        (tuple "am_reconcile.c" "a38e8300e70082fdf5e1a4d50cbcff078b5a7f8ea464fd3facf43efbf190854e")
+  (list (tuple "am_layout.c" "804776917641ad2049ffdf25cddf4c4e5a2814613ad6ca9c55e451bdba0bf029")
+        (tuple "am_reconcile.c" "e98576d39f647007b2696017c2e63679becbe7955f15dd88e692419d70a164c5")
         (tuple "am_vm.c" "e80c00f109439584594895b70ff1c4443d042a62ef8b1dd463dd8369b81044ab")
-        (tuple "am_codec.c" "0e23d6e9282e11bb18348964741107722fba44d6c99d87e6d36786b06818073b")))
+        (tuple "am_codec.c" "f9d005c4c2dadfd45a595126a9984e61412a8ea2dcfe64e532d3a1062221fab1")))
 
 ;; Reject unreviewed source drift before relying on any finite recursion bound.
 (def- check-bound-sources ((core str) (pins (list (tuple str str)))) -> bool !fs-ro

@@ -1,12 +1,12 @@
 ;;; Representation and registration invariants for the pure static serving path.
 (import result :as res)
-(import exp.compress_bytes :as b)
-(import exp.deflate :as df)
-(import exp.web.types :as wt)
-(import exp.web.http_cond :as hc)
-(import exp.web.conditional :as cnd)
-(import exp.web.static_bundle :as sb)
-(import exp.web.compress_static :as cs)
+(import compress_bytes :as b)
+(import deflate :as df)
+(import web.types :as wt)
+(import web.http_cond :as hc)
+(import web.conditional :as cnd)
+(import web.static_bundle :as sb)
+(import web.compress_static :as cs)
 
 ;; Use test failures that name the serving invariant that changed.
 (def- chk ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " label))))

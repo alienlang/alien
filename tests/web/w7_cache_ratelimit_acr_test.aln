@@ -7,15 +7,15 @@
 (import result :as res)
 (import acr_net :as net)
 (import acr_supervisor :as sup)
-(import exp.webauth :as webauth)
-(import exp.web.types :as wt)
-(import exp.web.mw :as mw)
-(import exp.web.proxy :as proxy)
-(import exp.web.server :as srv)
-(import exp.web.cache_core :as cc)
-(import exp.web.cache :as wc)
-(import exp.web.ratelimit_core :as rlc)
-(import exp.web.ratelimit :as wrl)
+(import webauth :as webauth)
+(import web.types :as wt)
+(import web.mw :as mw)
+(import web.proxy :as proxy)
+(import web.server :as srv)
+(import web.cache_core :as cc)
+(import web.cache :as wc)
+(import web.ratelimit_core :as rlc)
+(import web.ratelimit :as wrl)
 
 ;; Assert ok with diagnostic label.
 (def- chk ((label str) (ok bool)) -> bool
@@ -327,7 +327,7 @@
       (if (fx= (fxmod i 3) 0) (sup/exit-actor p 'kill) nil)
       (spawn-churn-callers h done (fx+ i 1) n))))
 
-;; Verify supervisor-then-slot-call retirement (Sol R15 M1) and caller churn recovery on exp.web.cache.
+;; Verify supervisor-then-slot-call retirement (Sol R15 M1) and caller churn recovery on web.cache.
 (def- test-cache-slot-retirement-and-churn () -> bool (!io !actors !fs-ro !try)
   (let* ((cfg (cc/make-cachecfg 256 131072 1024 128 10 128 1000 60000 256))
          (sh (wc/make-cacheshellcfg 2 200 131072 nil 1000 512))
@@ -434,7 +434,7 @@
          (k-princ (match (rlc/rate-key-make (rlc/KeyPrincipal) "" "r:check-wrong" "princ_pol")
                     ((res/Ok x) x) (_ (error "kp"))))
          (wrong-st (wrl/rl-check! h (wrl/RlStageNetwork) k-princ))
-         ;; Live exp.web.server with REAL mw/mw-security-headers -> wrl/mw-ratelimit-preauth ->
+         ;; Live web.server with REAL mw/mw-security-headers -> wrl/mw-ratelimit-preauth ->
          ;; REAL mw/mw-jwt-auth -> wrl/mw-ratelimit-principal composed via wrl/rl-with-stack (zero !dyn)!
          (jwt-secret "super-secret-jwt-key-32-bytes-ok")
          (prof (mw/make-jwtprofile (mw/PinHs256) jwt-secret "test-iss" "test-aud" 3153600000))
@@ -476,7 +476,7 @@
          ;; Forced equal refs across concurrent rate-limiter callers (M4: 2 slots, 2 simultaneous callers x 4 waves)
          ((me-rlb (pid bool)) (self))
          (rl-eqref-ok (run-equal-ref-rl-waves h me-rlb 0 4))
-         ;; Supervisor-then-slot-call retirement on exp.web.ratelimit (Sol R15 M1)
+         ;; Supervisor-then-slot-call retirement on web.ratelimit (Sol R15 M1)
          (_ks (wrl/rl-test-kill-supervisor! h))
          (_sl1 (sleep-ms 20))
          (_kc0 (wrl/rl-test-kill-slot-call! h 0))

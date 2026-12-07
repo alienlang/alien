@@ -10,8 +10,8 @@
           os-domain-has-cap-p os-vec-take-last os-as-i64 os-as-str
           os-domain-specs os-object-specs os-root-cap-specs os-cap-validities os-valid-ramfs-p)
 
-  (import exp.json :as json)
-  (import exp.os_vfs :as v)
+  (import json :as json)
+  (import os_vfs :as v)
 
   ;; Coerce a JSON-compatible map value to fixnum i64 with fallback `defv` (rejects floats and BigInts).
   (def os-as-i64 ((v any) (defv i64)) -> i64

@@ -1,0 +1,81 @@
+;;; Bounded text and raster rendering for complete QR matrices.
+(module qr_render
+  (export qr-ascii qr-svg qr-png)
+  (import result :as res)
+  (import qr_layout :as q)
+  (import image :as img)
+  (import png :as png)
+
+  ;; Bounds geometry before performing any multiplication or rendering allocation.
+  (def- geometry? ((n i64) (m u8-vec) (scale int) (quiet int) (lim q/QrLimits)) -> bool
+    (and (fx>= n 21) (fx<= n 177) (fx= (len m) (fx* n n)) (fx<= (len m) (q/qrlimits-modules lim))
+         (fixnump scale) (fx>= scale 1) (fx<= scale 33554432)
+         (fixnump quiet) (fx>= quiet 0) (fx<= quiet 8192)))
+
+  ;; Reads a matrix module or the surrounding light quiet zone.
+  (def- dark? ((n i64) (m u8-vec) (x i64) (y i64)) -> bool
+    (and (fx>= x 0) (fx< x n) (fx>= y 0) (fx< y n) (fx= (u8-vec-ref m (fx+ (fx* y n) x)) 1)))
+
+  ;; Emits a terminal row using two columns per module and an LF per row.
+  (def- ascii ((n i64) (m u8-vec) (qz i64) (side i64) (x i64) (y i64) (out !strbuf)) -> str
+    (cond
+      ((fx= y side) (strbuf-to-str out))
+      ((fx= x side) (ascii n m qz side 0 (fx+ y 1) (strbuf-push-byte! out 10)))
+      (t (ascii n m qz side (fx+ x 1) y
+           (strbuf-push-str! out (if (dark? n m (fx- x qz) (fx- y qz)) "##" "  "))))))
+
+  ;; Computes exact ASCII output length and checks it before allocating the builder.
+  (def qr-ascii ((n i64) (m u8-vec) (quiet int) (lim q/QrLimits)) -> (res/Result str str)
+    (if (or (not (fixnump quiet)) (not (geometry? n m 1 quiet lim))) (res/Err "qr: invalid ASCII geometry")
+      (let* ((side (fx+ n (fx* quiet 2))) (bytes (fx* side (fx+ (fx* side 2) 1))))
+        (if (fx> bytes (q/qrlimits-bytes lim)) (res/Err "qr: ASCII exceeds byte limit")
+          (res/Ok (ascii n m quiet side 0 0 (strbuf-new bytes)))))))
+
+  ;; Emits one unit square per dark module without using opaque external fonts or assets.
+  (def- svg-squares ((n i64) (m u8-vec) (quiet i64) (p i64) (out !strbuf)) -> str
+    (cond
+      ((fx= p (len m)) (strbuf-to-str (strbuf-push-str! out "\"/></svg>")))
+      ((fx= (u8-vec-ref m p) 0) (svg-squares n m quiet (fx+ p 1) out))
+      (t (let* ((x (str (fx+ (fxmod p n) quiet))) (y (str (fx+ (fx/ p n) quiet)))
+                ((o1 !strbuf) (strbuf-push-str! (strbuf-push-byte! out 77) x))
+                ((o2 !strbuf) (strbuf-push-str! (strbuf-push-byte! o1 32) y)))
+           (svg-squares n m quiet (fx+ p 1) (strbuf-push-str! o2 "h1v1h-1z"))))))
+
+  ;; Counts the precise SVG path length without constructing path text.
+  (def- svg-size ((n i64) (m u8-vec) (quiet i64) (p i64) (total i64)) -> i64
+    (if (fx= p (len m)) total
+      (svg-size n m quiet (fx+ p 1)
+        (if (fx= (u8-vec-ref m p) 0) total
+          (fx+ total (fx+ 10 (fx+ (digits (fx+ (fxmod p n) quiet)) (digits (fx+ (fx/ p n) quiet)))))))))
+
+  ;; QR coordinates are in 0..8368, so four decimal digits always suffice.
+  (def- digits ((n i64)) -> i64 (cond ((fx< n 10) 1) ((fx< n 100) 2) ((fx< n 1000) 3) (t 4)))
+
+  ;; Bounds the SVG path before allocating its builder and preserves module-aligned geometry.
+  (def qr-svg ((n i64) (m u8-vec) (scale int) (quiet int) (lim q/QrLimits)) -> (res/Result str str)
+    (if (or (not (fixnump quiet)) (not (fixnump scale)) (not (geometry? n m scale quiet lim))) (res/Err "qr: invalid SVG geometry")
+      (let* ((side (fx+ n (fx* quiet 2))) (s (str side)) (px (str (fx* side scale)))
+             (header (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" px "\" height=\"" px
+                       "\" viewBox=\"0 0 " s " " s "\" shape-rendering=\"crispEdges\"><path fill=\"white\" d=\"M0 0h"
+                       s "v" s "H0z\"/><path d=\""))
+             (bytes (svg-size n m quiet 0 (fx+ 9 (len header)))))
+        (if (fx> bytes (q/qrlimits-bytes lim)) (res/Err "qr: SVG exceeds byte limit")
+          (res/Ok (svg-squares n m quiet 0 (strbuf-push-str! (strbuf-new bytes) header)))))))
+
+  ;; Rasterizes with integer module scaling, leaving the quiet zone opaque white.
+  (def- pixels ((n i64) (m u8-vec) (quiet i64) (scale i64) (side i64) (p i64) (out !u8-vec)) -> u8-vec
+    (if (fx= p (len out)) out
+      (let ((x (fx- (fx/ (fxmod p side) scale) quiet)) (y (fx- (fx/ (fx/ p side) scale) quiet)))
+        (pixels n m quiet scale side (fx+ p 1) (u8-vec-set out p (if (dark? n m x y) 0 255))))))
+
+  ;; Checks raster lanes and exact PNG size (stored DEFLATE) before allocating either buffer.
+  (def qr-png ((n i64) (m u8-vec) (scale int) (quiet int) (lim q/QrLimits)) -> (res/Result str str)
+    (if (or (not (fixnump quiet)) (not (fixnump scale)) (not (geometry? n m scale quiet lim))) (res/Err "qr: invalid PNG geometry")
+      (let ((side (fx* scale (fx+ n (fx* quiet 2)))))
+        (if (fx> side (fx/ (q/qrlimits-pixels lim) side)) (res/Err "qr: PNG exceeds pixel limit")
+          (let* ((pixels-count (fx* side side)) (raw (fx+ pixels-count side))
+                 (bytes (fx+ (fx+ raw 63) (fx* 5 (fx/ (fx+ raw 65534) 65535)))))
+            (if (fx> bytes (q/qrlimits-bytes lim)) (res/Err "qr: PNG exceeds byte limit")
+              (match (img/image-make side side 1 8 (pixels n m quiet scale side 0 (u8-vec-make pixels-count 0)))
+                ((res/Err e) (res/Err e))
+                ((res/Ok im) (png/png-encode-opts im 0 'none))))))))))

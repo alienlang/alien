@@ -6,8 +6,8 @@
 ;;; For W12 containment, build bench_jsonb_expr_sqlite.c against the SQLite 3.54.1 amalgamation
 ;;; and use --run containment --args '("/path/to/jsonb-sqlite")' instead.
 
-(import exp.db.jsonb :as jb)
-(import exp.db.jsonb_gin :as jg)
+(import db.jsonb :as jb)
+(import db.jsonb_gin :as jg)
 (import result :as res)
 
 ;; Use fixed-width text keys so the indexed byte order agrees with the fixture's numeric order.

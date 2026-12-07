@@ -1,6 +1,6 @@
-(import exp.protobuf :as pb)
-(import exp.msgpack :as mp)
-(import exp.cbor :as cb)
+(import protobuf :as pb)
+(import msgpack :as mp)
+(import cbor :as cb)
 (import result :as r)
 
 ;; Declares the benchmark's batch schema; no generated or specialized Alien codec is used.

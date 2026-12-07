@@ -16,17 +16,17 @@
 ;;; Run:
 ;;;   build/alien -O2 --lib-dir lib --file tests/ml/m12_recsys_perf_c4_test.aln --run main
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.sjson :as sjson)
-(import exp.ml.tensor :as ten)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.runtime :as rt)
-(import exp.ml.recsys :as rec)
-(import exp.ml.data :as mdata)
-(import exp.ml.recsys_serve :as rs)
-(import exp.ml.serve_quant :as sq)
-(import exp.ml.plan_opt_rt :as popt)
+(import str :as strx)
+(import sh :as sh)
+(import sjson :as sjson)
+(import ml.tensor :as ten)
+(import ml.bin_codec :as bc)
+(import ml.runtime :as rt)
+(import ml.recsys :as rec)
+(import ml.data :as mdata)
+(import ml.recsys_serve :as rs)
+(import ml.serve_quant :as sq)
+(import ml.plan_opt_rt :as popt)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions & Helpers
@@ -118,7 +118,7 @@
       ((strx/starts-with resp (cat "ERR " id " ")) (cons 'err (cat "rts-rpc: " resp)))
       (t (cons 'err (cat "rts-link: unexpected daemon reply: " resp))))))
 
-;; Wraps an exp.ml.runtime session as the shared serve_quant link.
+;; Wraps an ml.runtime session as the shared serve_quant link.
 (def- make-link ((sess rt/RtSession)) -> (sq/RtLink (!io !fs !fs-ro !net !try)) (!io !fs !fs-ro !net !try !dyn)
   (sq/make-rtlink
     (lambda ((cmd str) (tmo i64)) -> (pair sym any)

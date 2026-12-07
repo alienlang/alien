@@ -1,0 +1,206 @@
+;;; Regex-free, lossless byte spans for the GPT-2, cl100k and o200k split patterns.
+(module bpe_pretok
+  (export Pattern Gpt2 Cl100k O200k Raw next-piece pretokenize bytes-to-gpt2-unicode gpt2-unicode-to-bytes)
+  (import result :as res)
+  (import unicode_utf8 :as u)
+  (import unicode_data_prop :as prop)
+
+  ;; Chooses the original GPT-2 split, the modern tiktoken splits, or no split at all.
+  (data Pattern (Gpt2) (Cl100k) (O200k) (Raw))
+
+  ;; Packs width and category as printable ASCII (class code + 65), including CR and LF.
+  (defmacro ascii-classes ()
+    "BBBBBBBBBJzJJzBBBBBBBBBBBBBBBBBBJBBBBBBBBBBBBBBBRRRRRRRRRRBBBBBBBbbbbbbbbbbbbbbbbbbbbbbbbbbBBBBBBZZZZZZZZZZZZZZZZZZZZZZZZZZBBBBB")
+
+  ;; Packs the category in the high bits and the cursor increment in the low three bits.
+  ;; Categories: 0 other, 1 whitespace, 2 number, 3 lower, 4 upper/title, 5 uncased, 6 mark, 7 newline.
+  (def- classify ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) 0
+      (let ((b (byte s i)))
+        (if (fx< b 128)
+          (fx- (byte (ascii-classes) b) 65)
+          (let ((d (u/dec s i n)))
+            (if (fx< d 0) 1
+              (let* ((cp (fxshr d 3)) (gc (prop/gc-of cp))
+                     (k (cond ((fx= gc 5) 3) ((or (fx= gc 8) (fx= gc 9)) 4)
+                              ((or (fx= gc 6) (fx= gc 7)) 5) ((and (fx>= gc 10) (fx<= gc 12)) 6)
+                              ((and (fx>= gc 13) (fx<= gc 15)) 2)
+                              ((or (fx>= gc 27) (fx= cp 133)) 1) (t 0))))
+                (fxor (fxshl k 3) (fxand d 7)))))))))
+
+  ;; Collapses a packed class to the GPT-2 and cl100k four-way alphabet.
+  (def- group ((d i64)) -> i64
+    (let ((k (fxshr d 3)))
+      (cond ((or (fx= k 1) (fx= k 7)) 1) ((and (fx>= k 3) (fx<= k 5)) 3)
+            ((fx= k 2) 2) (t 0))))
+
+  ;; Scans one homogeneous letter, symbol, or number run, with optional short digit cap.
+  (def- run ((s str) (n i64) (i i64) (k i64) (left i64)) -> i64
+    (if (or (fx>= i n) (fx= left 0)) i
+      (let* ((d (classify s i n)) (g (group d)))
+        (if (fx= g k)
+          (run s n (fx+ i (fxand d 7)) k (fx- left 1)) i))))
+
+  ;; Scans a GPT-2 or cl100k letter run. The ASCII path reads one byte, then compares a folded range.
+  (def- letters ((s str) (n i64) (i i64)) -> i64
+    (if (fx>= i n) i
+      (let ((b (byte s i)))
+        (if (fx< b 128)
+          (let ((c (fxor b 32)))
+            (if (and (fx>= c 97) (fx<= c 122)) (letters s n (fx+ i 1)) i))
+          (let* ((d (classify s i n)) (k (fxshr d 3)))
+            (if (and (fx>= k 3) (fx<= k 5)) (letters s n (fx+ i (fxand d 7))) i))))))
+
+  ;; Advances over the punctuation alternative's trailing CR/LF (and slash for o200k).
+  (def- punct-tail ((s str) (n i64) (i i64) (o bool)) -> i64
+    (if (fx>= i n) i
+      (let ((b (byte s i)))
+        (if (or (fx= b 10) (fx= b 13) (and o (fx= b 47)))
+          (punct-tail s n (fx+ i 1) o) i))))
+
+  ;; Whitespace backtracking is bounded: retain the last scalar and the last newline during the scan.
+  (def- spaces ((s str) (n i64) (i i64) (start i64) (last i64) (nl i64) (mode i64)) -> i64
+    (let* ((d (classify s i n)) (end (fx+ i (fxand d 7))))
+      (cond ((and (fx< i n) (fx= (group d) 1))
+             (spaces s n end start i (if (fx= d 57) end nl) mode))
+            ((and (fx= i n) (fx< mode 2)) i)
+            ((and (fx> mode 0) (fx> nl start)) nl)
+            ((fx= i n) i)
+            ((fx> last start) last)
+            (t i))))
+
+  ;; Reads an ASCII letter for case-insensitive contraction alternatives.
+  (def- suffix-letter ((s str) (n i64) (i i64) (fold bool)) -> i64
+    (if (fx>= i n) -1
+      (let ((b (byte s i)))
+        (if (and fold (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))
+
+  ;; Returns the end of the first matching apostrophe suffix, or i if none matches.
+  (def- suffix ((s str) (n i64) (i i64) (fold bool)) -> i64
+    (if (or (fx>= i n) (not (fx= (byte s i) 39))) i
+      (let* ((j (fx+ i 1)) (k (fx+ i 2)) (a (suffix-letter s n j fold)) (b (suffix-letter s n k fold)))
+        (cond ((or (fx= a 115) (fx= a 116) (fx= a 109) (fx= a 100)) k)
+              ((and fold (fx= a 197) (fx= b 191)) (fx+ k 1))
+              ((or (and (fx= a 114) (fx= b 101)) (and (fx= a 118) (fx= b 101)) (and (fx= a 108) (fx= b 108)))
+               (fx+ k 1))
+              (t i)))))
+
+  ;; Implements GPT-2's contraction, optional ASCII space, and whitespace alternatives in order.
+  (def- gpt-next ((s str) (n i64) (i i64)) -> i64
+    (let ((apos (suffix s n i nil)))
+      (if (fx> apos i)
+        apos
+        (let* ((space (fx= (byte s i) 32))
+               (j (if space (fx+ i 1) i))
+               (d (classify s j n))
+               (k (group d)))
+          (cond
+            ((or (fx= j n) (fx= k 1)) (spaces s n i i i i 0))
+            ((fx= k 3) (letters s n (fx+ j (fxand d 7))))
+            (t (run s n (fx+ j (fxand d 7)) k -1)))))))
+
+  ;; Recalls the last lower-compatible point before a trailing run of capitals.
+  ;; A negative result records the end of an upper-only run for the second alternative.
+  (def- upper-run ((s str) (n i64) (i i64) (last i64)) -> i64
+    (let* ((d (classify s i n)) (k (fxshr d 3)) (j (fx+ i (fxand d 7))))
+      (cond ((fx= k 3) (lower-run s n j))
+            ((fx= k 4) (upper-run s n j last))
+            ((or (fx= k 5) (fx= k 6)) (upper-run s n j j))
+            ((fx>= last 0) last)
+            (t (fx- -1 i)))))
+
+  ;; Consumes the lower/uncased portion of the first o200k word alternative.
+  (def- lower-run ((s str) (n i64) (i i64)) -> i64
+    (let* ((d (classify s i n)) (k (fxshr d 3)))
+      (if (or (fx= k 3) (fx= k 5) (fx= k 6)) (lower-run s n (fx+ i (fxand d 7))) i)))
+
+  ;; A combining mark is eligible both as an optional prefix and as part of the word.
+  (def- o-word ((s str) (n i64) (i i64) (start i64) (k i64)) -> i64
+    (let* ((a (upper-run s n start -1))
+           (end (cond ((fx>= a 0) a) ((fx= k 6) (upper-run s n i -1)) (t (fx- -1 a)))))
+      (cond
+        ((fx> end start) (suffix s n end t))
+        ((and (fx= k 6) (fx> end i)) (suffix s n end t))
+        (t i))))
+
+  ;; cl100k's ASCII-heavy path: decide the current class before considering an optional prefix.
+  (def- cl-next ((s str) (n i64) (i i64)) -> i64
+    (let* ((b (byte s i)) (apos (if (fx= b 39) (suffix s n i t) i)))
+      (if (fx> apos i) apos
+        (let* ((d (if (fx< b 128) (fx- (byte (ascii-classes) b) 65) (classify s i n)))
+               (k (fxshr d 3)) (j (fx+ i (fxand d 7))))
+          (cond ((and (fx>= k 3) (fx<= k 5)) (letters s n j))
+                ((fx= k 2) (run s n j 2 2))
+                ((fx= k 7) (spaces s n j i i j 1))
+                (t (let* ((nd (classify s j n)) (sk (fxshr nd 3)))
+                     (cond ((and (fx>= sk 3) (fx<= sk 5)) (letters s n (fx+ j (fxand nd 7))))
+                           ((fx= k 1)
+                            (if (and (fx= b 32) (fx< j n) (or (fx= sk 0) (fx= sk 6)))
+                              (punct-tail s n (run s n j 0 -1) nil) (spaces s n j i i i 1)))
+                           (t (punct-tail s n (run s n j 0 -1) nil))))))))))
+
+  ;; Implements o200k's optional prefix and distinguishes a letter run from punctuation.
+  (def- o-next ((s str) (n i64) (i i64)) -> i64
+    (let* ((d (classify s i n)) (k (fxshr d 3))
+           (j (fx+ i (fxand d 7))) (word (and (fx>= k 3) (fx<= k 5)))
+           (skip (and (not word) (not (fx= k 7)) (not (fx= k 2))))
+           (start (if skip j i)) (sk (if skip (fxshr (classify s j n) 3) k))
+           (o-end (if (or (fx= k 6) (and (fx>= sk 3) (fx<= sk 6))) (o-word s n i start k) i)))
+      (cond ((fx> o-end i) o-end)
+            ((fx= k 2) (run s n j 2 2))
+            ((fx= k 7) (spaces s n j i i j 2))
+            ((fx= k 1)
+             (if (and (fx= (byte s i) 32) (fx< j n) (or (fx= sk 0) (fx= sk 6)))
+               (punct-tail s n (run s n j 0 -1) t) (spaces s n j i i i 2)))
+            (t (punct-tail s n (run s n j 0 -1) t)))))
+
+  ;; Finds the next nonempty piece, returns n at EOF, and returns -1 for an invalid half-open range.
+  (def next-piece ((p Pattern) (s str) (i i64) (n i64)) -> i64
+    (cond ((or (fx< i 0) (fx> i n) (fx> n (len s))) -1)
+          ((fx= i n) n)
+          (t (match p ((Gpt2) (gpt-next s n i)) ((Cl100k) (cl-next s n i))
+                      ((O200k) (o-next s n i)) ((Raw) n)))))
+
+  ;; Collects the original byte spans without slicing or transforming their contents.
+  (def- spans ((p Pattern) (s str) (i i64) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (fx>= i n) (reverse acc)
+      (let ((j (next-piece p s i n))) (spans p s j n (cons (cons i j) acc)))))
+
+  ;; Returns half-open byte spans; their concatenation always reconstructs the original string.
+  (def pretokenize ((p Pattern) (s str)) -> (list (pair i64 i64))
+    (spans p s 0 (len s) nil))
+
+  ;; GPT-2 preserves these Latin-1 ranges and moves all other octets above U+00FF.
+  (def- identity-byte? ((b i64)) -> bool
+    (or (and (fx>= b 33) (fx<= b 126)) (and (fx>= b 161) (fx<= b 172)) (and (fx>= b 174) (fx<= b 255))))
+
+  ;; Encodes one byte to its bijective GPT-2 Unicode scalar.
+  (def- mapped ((b i64)) -> i64
+    (cond ((identity-byte? b) b) ((fx<= b 32) (fx+ b 256)) ((fx<= b 160) (fx+ b 162)) (t 323)))
+
+  ;; Inverts the mapping or rejects a scalar outside its 256-value alphabet.
+  (def- unmapped ((cp i64)) -> i64
+    (cond ((identity-byte? cp) cp) ((and (fx>= cp 256) (fx<= cp 288)) (fx- cp 256))
+          ((and (fx>= cp 289) (fx<= cp 322)) (fx- cp 162)) ((fx= cp 323) 173) (t -1)))
+
+  ;; Writes each input octet as exactly one mapped Unicode scalar.
+  (def- map-bytes ((s str) (i i64) (n i64) (out !strbuf)) -> str
+    (if (fx= i n) (strbuf-to-str out)
+      (map-bytes s (fx+ i 1) n (u/push-cp out (mapped (byte s i))))))
+
+  ;; Converts arbitrary bytes to GPT-2's Unicode alphabet, within the runtime string bound.
+  (def bytes-to-gpt2-unicode ((s str)) -> (res/Result str str)
+    (let ((n (len s)))
+      (if (fx> n 33554432) (res/Err "bpe: byte mapping input too large")
+        (res/Ok (map-bytes s 0 n (strbuf-new n))))))
+
+  ;; Rejects unknown alphabet characters and ill-formed UTF-8 instead of losing bytes.
+  (def- unmap-bytes ((s str) (i i64) (n i64) (out !strbuf)) -> (res/Result str str)
+    (if (fx= i n) (res/Ok (strbuf-to-str out))
+      (let* ((d (u/dec s i n)) (b (if (fx< d 0) -1 (unmapped (fxshr d 3)))))
+        (if (fx< b 0) (res/Err "bpe: invalid GPT-2 byte alphabet")
+          (unmap-bytes s (fx+ i (fxand d 7)) n (strbuf-push-byte! out b))))))
+
+  ;; Inverts the GPT-2 alphabet without requiring the reconstructed octets to be UTF-8.
+  (def gpt2-unicode-to-bytes ((s str)) -> (res/Result str str)
+    (unmap-bytes s 0 (len s) (strbuf-new (len s)))))

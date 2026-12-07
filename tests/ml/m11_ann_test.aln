@@ -4,11 +4,11 @@
 ;;; (ALIEN_ML_RT=<daemon> or a compiled binary's --rt <daemon> selects e.g. an ASan build).
 ;;; Prints M11_ANN_ALL_PASSED on success.
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.ann :as ann)
-(import exp.ml.ann_rt :as art)
+(import str :as strx)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.ann :as ann)
+(import ml.ann_rt :as art)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and data helpers
@@ -113,15 +113,15 @@
   (strx/parse-int-strict (map-get-or (assert-ok "rt-info" (rt/rt-info sess)) "active_handles" "-1")))
 
 ;; ---------------------------------------------------------------------------
-;; Gate 1: --caps none probe of exp.ml.ann
+;; Gate 1: --caps none probe of ml.ann
 ;; ---------------------------------------------------------------------------
 
 ;; Compiles and runs a --caps none program exercising the pure ANN references.
 (def test-caps-none! (tmpdir) (!io !fs !fs-ro !exec)
-  (print "[Gate 1] --caps none probe of lib/exp/ml/ann.aln...")
+  (print "[Gate 1] --caps none probe of lib/ml/ann.aln...")
   (let* ((src (sh/path-join tmpdir "ann_caps_probe.aln"))
          (bin (sh/path-join tmpdir "ann_caps_probe"))
-         (code (cat "(import exp.ml.ann :as ann)\n"
+         (code (cat "(import ml.ann :as ann)\n"
                     "(def main () -> i64\n"
                     "  (let* ((x (f32-vec-from-list (list 0.0 0.0 1.0 0.0 5.0 5.0 6.0 5.0)))\n"
                     "         (c (ann/ann-kmeans x 4 2 2 3 7 'l2))\n"
@@ -134,7 +134,7 @@
          (_c (assert-eq (cat "caps-none compile: " (at comp 2)) 0 (at comp 0)))
          (run (sh/exec-cmd (list bin "--call" "main") "")))
     (assert-eq (cat "caps-none run: " (at run 2)) 0 (at run 0))
-    (print "  [OK] exp.ml.ann compiles and runs under --caps none")))
+    (print "  [OK] ml.ann compiles and runs under --caps none")))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 2: flat (exact) parity, ids, filters

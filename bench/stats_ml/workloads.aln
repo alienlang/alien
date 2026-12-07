@@ -1,10 +1,10 @@
 ;;; Alien arm of the pinned classical ML benchmark. Data generation is outside measured regions.
 (import result :as res)
-(import exp.stats_num :as n)
-(import exp.trees_num :as geo)
-(import exp.trees :as tml)
-(import exp.trees_kmeans :as km)
-(import exp.optim :as o)
+(import stats_num :as n)
+(import trees_num :as geo)
+(import trees :as tml)
+(import trees_kmeans :as km)
+(import optim :as o)
 
 ;; Turns an algorithm failure into a failed arm rather than a misleading time.
 (def (unwrap a) ((r (res/Result a str))) -> a

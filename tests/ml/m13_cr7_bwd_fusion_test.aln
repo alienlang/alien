@@ -1,4 +1,4 @@
-;;; CR7-W1: CUDA forward + autograd backward pointwise fusion (lib/exp/ml/cuda_fuse_bwd.aln).
+;;; CR7-W1: CUDA forward + autograd backward pointwise fusion (lib/ml/cuda_fuse_bwd.aln).
 ;;; From the repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m13_cr7_bwd_fusion_test.aln --bin /tmp/cr7-w1
 ;;;   /tmp/cr7-w1 --call main
@@ -14,23 +14,23 @@
 ;;; baseline bitwise and pure evaluation within tolerance, and the daemon plan has fewer ops.
 ;;; ALIEN_ML_RT_BIN selects a daemon (for example a sanitizer build); otherwise the cached build is used.
 
-(import exp.ml.fuse :as fu)
-(import exp.ml.fuse_rt :as frt)
-(import exp.ml.graph :as gr)
-(import exp.ml.exec_rt :as xrt)
-(import exp.ml.autograd :as ag)
-(import exp.ml.gpu_ir :as ir)
-(import exp.ml.ptx_emit :as ptx)
-(import exp.ml.simt_sim :as sim)
-(import exp.ml.plan_opt_rt :as popt)
-(import exp.ml.num :as num)
-(import exp.ml.ops :as ops)
-(import exp.ml.nn :as nn)
-(import exp.ml.recsys :as rec)
-(import exp.ml.runtime :as rt)
-(import exp.ml.tensor :as ten)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import ml.fuse :as fu)
+(import ml.fuse_rt :as frt)
+(import ml.graph :as gr)
+(import ml.exec_rt :as xrt)
+(import ml.autograd :as ag)
+(import ml.gpu_ir :as ir)
+(import ml.ptx_emit :as ptx)
+(import ml.simt_sim :as sim)
+(import ml.plan_opt_rt :as popt)
+(import ml.num :as num)
+(import ml.ops :as ops)
+(import ml.nn :as nn)
+(import ml.recsys :as rec)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import sh :as sh)
+(import str :as s)
 
 ;; One graph: feeds in input order, the graph function, whether its CR7 plan is pointwise-only (SIMT
 ;; gate), the rt-ops that must vanish, and whether pure evaluation is exact (no approximate exp2).

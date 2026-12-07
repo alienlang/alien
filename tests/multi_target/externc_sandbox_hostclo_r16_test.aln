@@ -15,8 +15,8 @@
 ;;; Usage: [BUILD=build] [LLD=/abs/ld.lld] ./tests/multi_target/externc_sandbox_hostclo_r16_test.aln
 ;;; Optional tools (each missing tool prints [SKIP]): cc, clang, ld.lld, qemu-aarch64.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; Fresh (pass fail skip) counter triple threaded through every check group.
 (def- es-st0 ()
@@ -51,7 +51,7 @@
          (bundled (if (fx= (at r 0) 0) (at r 1) nil)))
     (es-first-exec (list (sh/getenv "LLD") (sh/which "ld.lld") bundled))))
 
-;; Run argv, returning the exp.sh (rc stdout stderr) result.
+;; Run argv, returning the sh (rc stdout stderr) result.
 (def- es-run (argv) !exec
   (sh/exec-cmd argv ""))
 

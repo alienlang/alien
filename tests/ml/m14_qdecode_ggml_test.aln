@@ -1,6 +1,6 @@
 ;;; tests/ml/m14_qdecode_ggml_test.aln -- GGUF block-quantized (Q8_0 / Q4_0) inference regression suite
 ;;;
-;;; Verifies ext/ml/rt_qdecode.h, ext/ml/rt_qdecode_loop.h, lib/exp/ml/gguf.aln and lib/exp/ml/static_gen.aln
+;;; Verifies ext/ml/rt_qdecode.h, ext/ml/rt_qdecode_loop.h, lib/ml/gguf.aln and lib/ml/static_gen.aln
 ;;; (plus decode-sized PAGED_ATTN, which splits across KV heads, staying identical across thread counts):
 ;;;   1. QD_QUANTIZE emits exactly llama.cpp's reference GGUF blocks (quantize_row_q8_0_ref / q4_0_ref),
 ;;;      recomputed here in pure Alien (all-zero, outlier, and tie-heavy blocks included).
@@ -18,16 +18,16 @@
 ;;; Run from repo root:
 ;;;   build/alien -O2 --lib-dir lib --file tests/ml/m14_qdecode_ggml_test.aln --run main
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.runtime :as rt)
-(import exp.ml.quant :as qnt)
-(import exp.ml.infer_model :as mdl)
-(import exp.ml.static_plan :as sp)
-(import exp.ml.static_gen :as sg)
-(import exp.ml.gguf :as gg)
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.runtime :as rt)
+(import ml.quant :as qnt)
+(import ml.infer_model :as mdl)
+(import ml.static_plan :as sp)
+(import ml.static_gen :as sg)
+(import ml.gguf :as gg)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions and f32 emulation

@@ -8,9 +8,9 @@
 ;;; exactly boots on both (tests/touch/test_r79_aot_str_pool.c). Run from the repository root:
 ;;; build/alien-run --no-cache tests/touch/test_r79_aot_str_pool.aln SCRATCH_DIR
 
-(import exp.sh :as sh)
-(import exp.touch.bc_emit :as bc)
-(import exp.touch.aot_c11 :as aot)
+(import sh :as sh)
+(import touch.bc_emit :as bc)
+(import touch.aot_c11 :as aot)
 
 ;; Core C11 sources linked into the probe.
 (def- core-srcs () -> (list str)

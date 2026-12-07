@@ -1,7 +1,7 @@
-;;; tests/ml/fixtures/featprep_strict_caller.aln -- --strict-types external caller of exp.ml.featprep dense fitting
+;;; tests/ml/fixtures/featprep_strict_caller.aln -- --strict-types external caller of ml.featprep dense fitting
 ;;; Built and run by tests/ml/m10_ptx_hygiene_test.aln gate 3, which requires FEATPREP_STRICT_CALLER_OK.
 
-(import exp.ml.featprep :as fp)
+(import ml.featprep :as fp)
 
 ;; Returns the fitted dense parameters or raises the fit diagnostic, narrowing the union with stringp.
 (def- fitted-or-error ((v (or f64-vec str))) -> f64-vec

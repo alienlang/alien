@@ -1,4 +1,4 @@
-;;; tests/touch/test_r60_view_order_regress.aln -- BugSwarm R60 (Opus-3) exp.touch/C core whole-view admission order.
+;;; tests/touch/test_r60_view_order_regress.aln -- BugSwarm R60 (Opus-3) touch/C core whole-view admission order.
 ;;;
 ;;; The C core builds a view whole (am_rt_mk_str, AM_ERR_UTF8; am_rt_mk_vnode with vn_parse_style, AM_ERR_INVALID;
 ;;; children before their parent, the main tree first and then each presentation entry's title and root tree),
@@ -21,12 +21,12 @@
 ;;; must reproduce the C engine's status and AMBP hex (a patch over 256 bytes as "#<bytes>:<FNV-1a 32>") byte for byte.
 ;;; Build with `--lib-dir lib --strict-types --caps io` and run `--call main` (exit 0 and a PASS line).
 
-(import exp.touch.app :as app)
-(import exp.touch.codec :as cod)
-(import exp.touch.layout :as lay)
-(import exp.touch.proto_ids :as p)
-(import exp.touch.reconcile :as rec)
-(import exp.touch.ui :as ui)
+(import touch.app :as app)
+(import touch.codec :as cod)
+(import touch.layout :as lay)
+(import touch.proto_ids :as p)
+(import touch.reconcile :as rec)
+(import touch.ui :as ui)
 (import result :as res)
 
 ;; Render every byte as exactly two lowercase hex digits.
@@ -504,5 +504,5 @@
                                       (append (expected-shape)
                                               (append (expected-fill) (append (expected-style) (expected-lists))))))))
     (if (= fails 0)
-      (progn (print "[PASS] R60 exp.touch whole-view admission order == C core (84 cases, byte-identical)") 0)
+      (progn (print "[PASS] R60 touch whole-view admission order == C core (84 cases, byte-identical)") 0)
       (error (cat "FAIL R60: " (str fails) " frame(s) differ from the C core")))))

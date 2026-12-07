@@ -24,13 +24,13 @@
 ;;;        scratch dirty so the eager rerun re-zeroes it.
 ;;; Every child daemon is stopped even when a gate fails.
 ;;; ALIEN_M12_RT_BIN overrides the alien-ml-rt daemon (e.g. a sanitizer build).
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.exec_rt :as ex)
-(import exp.ml.recsys_sharded_4gpu :as rs4)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.exec_rt :as ex)
+(import ml.recsys_sharded_4gpu :as rs4)
 
 ;; Raises a tagged error unless ok holds.
 (def- check ((label str) (ok bool)) -> bool !io

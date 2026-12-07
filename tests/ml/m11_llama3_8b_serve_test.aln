@@ -15,13 +15,13 @@
 ;;; D. zero leaked handles, graphs, mappings and writers.
 ;;; Prints M11_ALL_TESTS_PASSED on success.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.runtime :as rt)
-(import exp.ml.safetensors :as st)
-(import exp.ml.llama3_serve :as l3)
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.llama3_serve :as l3)
 
 ;; Unwraps an (ok . v) result or raises a labelled failure.
 (def must (name res)

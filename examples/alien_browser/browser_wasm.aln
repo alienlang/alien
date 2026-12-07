@@ -10,29 +10,29 @@
 ;;;          --file examples/alien_browser/browser_wasm.aln --out-obj alien_browser.wasm
 
 (import result :as res)
-(import exp.json :as json)
-(import exp.raster :as r)
-(import exp.browser.verify_sec :as vs)
-(import exp.browser.limits :as lim)
-(import exp.browser.sec_url :as u)
-(import exp.browser.aml_parse :as ap)
-(import exp.browser.aml_bin :as ab)
-(import exp.browser.sec_validate :as sv)
-(import exp.browser.browser :as br)
-(import exp.browser.session :as sess)
-(import exp.browser.os_browser :as ob)
-(import exp.browser.paint :as pt)
-(import exp.browser.layout :as lay)
-(import exp.browser.glyph_atlas :as ga)
-(import exp.browser.pdf_view :as pv)
-(import exp.browser.aml_vm :as vm)
-(import exp.browser.a11y :as a11y)
-(import exp.browser.reader :as rdr)
-(import exp.browser.csp :as csp)
-(import exp.browser.storage :as bstor)
-(import exp.browser.aml_patch :as patch)
-(import exp.browser.browser_shell :as sh)
-(import exp.browser.net_cache :as nc)
+(import json :as json)
+(import raster :as r)
+(import browser.verify_sec :as vs)
+(import browser.limits :as lim)
+(import browser.sec_url :as u)
+(import browser.aml_parse :as ap)
+(import browser.aml_bin :as ab)
+(import browser.sec_validate :as sv)
+(import browser.browser :as br)
+(import browser.session :as sess)
+(import browser.os_browser :as ob)
+(import browser.paint :as pt)
+(import browser.layout :as lay)
+(import browser.glyph_atlas :as ga)
+(import browser.pdf_view :as pv)
+(import browser.aml_vm :as vm)
+(import browser.a11y :as a11y)
+(import browser.reader :as rdr)
+(import browser.csp :as csp)
+(import browser.storage :as bstor)
+(import browser.aml_patch :as patch)
+(import browser.browser_shell :as sh)
+(import browser.net_cache :as nc)
 
 ;; Write byte string into caller linear-memory buffer; returns len or (-1 - len) if resize needed.
 (def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -258,7 +258,7 @@
                        (n (u8-vec-len b2)))
                   (write-out (u8vec-to-str-go b2 0 n (strbuf-new n)) out-buf out-cap)))))))))))
 
-;; Render untrusted `.pdf` bytes zero-cap inside Wasm directly to PNG bytes via exp.browser.pdf_view.
+;; Render untrusted `.pdf` bytes zero-cap inside Wasm directly to PNG bytes via browser.pdf_view.
 (def browser-render-pdf-png ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (cond
     ((or (fx< in-len 0) (fx< out-cap 0) (fx> in-len 2097152) (ffi-ptr-null? in-ptr)) -1)

@@ -1,11 +1,11 @@
 #!/usr/bin/env alien-run
-;; Alien benchmark driver for exp.sql, exp.jsonpath, exp.graphql, and exp.diff.
-(import exp.sql :as sql)
-(import exp.jsonpath :as jp)
-(import exp.graphql :as gql)
-(import exp.diff :as df)
-(import exp.crypto :as crypto)
-(import exp.str :as s)
+;; Alien benchmark driver for sql, jsonpath, graphql, and diff.
+(import sql :as sql)
+(import jsonpath :as jp)
+(import graphql :as gql)
+(import diff :as df)
+(import crypto :as crypto)
+(import str :as s)
 (import result :as r)
 
 ;; Unwraps a Result or aborts the benchmark arm on error.

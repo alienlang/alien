@@ -2,7 +2,7 @@
 ;;; From the repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m13_cr8_topk_fusion_test.aln --bin /tmp/cr8-w1
 ;;;   /tmp/cr8-w1 --call main
-;;; Gates: (0) purity: exp.ml.fuse and exp.ml.cuda_fuse_bwd build and fuse under --caps none. (1) structure: on every graph the CR8 CUDA plan keeps each topk-values / topk-indices node as an
+;;; Gates: (0) purity: ml.fuse and ml.cuda_fuse_bwd build and fuse under --caps none. (1) structure: on every graph the CR8 CUDA plan keeps each topk-values / topk-indices node as an
 ;;; rt-op boundary, fuses every surrounding pointwise, gather and concat chain (gather, concat and pointwise
 ;;; rt-ops vanish), never needs more launches than the CR6 baseline, and on a realistic 2-stage
 ;;; 100K-item retrieve -> top-100 -> gather -> DCN rerank -> top-10 graph cuts launches by >= 35%.
@@ -19,20 +19,20 @@
 ;;; both daemons ml-plan-compile! never folds or bakes tensor-zeros / tensor-ones / tensor-full plan inputs.
 ;;; ALIEN_ML_RT_BIN selects a daemon (for example a sanitizer build); otherwise the cached build is used.
 
-(import exp.ml.fuse :as fu)
-(import exp.ml.fuse_rt :as frt)
-(import exp.ml.graph :as gr)
-(import exp.ml.exec_rt :as xrt)
-(import exp.ml.gpu_ir :as ir)
-(import exp.ml.ptx_emit :as ptx)
-(import exp.ml.simt_sim :as sim)
-(import exp.ml.plan_opt_rt :as popt)
-(import exp.ml.num :as num)
-(import exp.ml.ops :as ops)
-(import exp.ml.runtime :as rt)
-(import exp.ml.tensor :as ten)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import ml.fuse :as fu)
+(import ml.fuse_rt :as frt)
+(import ml.graph :as gr)
+(import ml.exec_rt :as xrt)
+(import ml.gpu_ir :as ir)
+(import ml.ptx_emit :as ptx)
+(import ml.simt_sim :as sim)
+(import ml.plan_opt_rt :as popt)
+(import ml.num :as num)
+(import ml.ops :as ops)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import sh :as sh)
+(import str :as s)
 
 ;; One graph: feeds in input order, the graph function (top-K function, inputs) -> outputs, the rt-ops
 ;; that must vanish from the CR8 plan, the number of op-topk nodes, whether the SIMT gate runs it, and an
@@ -240,12 +240,12 @@
 ;; Gate 0: purity of the fusion modules
 ;; ---------------------------------------------------------------------------
 
-;; Builds and runs a probe that fuses a top-K -> gather -> concat graph under --caps none: exp.ml.fuse and
-;; exp.ml.cuda_fuse_bwd stay effect-free (and need no !dyn), and the plan is topk-indices + one kernel.
+;; Builds and runs a probe that fuses a top-K -> gather -> concat graph under --caps none: ml.fuse and
+;; ml.cuda_fuse_bwd stay effect-free (and need no !dyn), and the plan is topk-indices + one kernel.
 (def- purity-gate! ((dir str)) -> bool (!io !fs !exec !try)
   (let* ((src (sh/path-join dir "probe_cr8_caps.aln")) (bin (sh/path-join dir "probe_cr8_caps"))
-         (code (cat "(import exp.ml.fuse :as fu)\n(import exp.ml.cuda_fuse_bwd :as cfb)\n(import exp.ml.graph :as gr)\n"
-                    "(import exp.ml.ops :as ops)\n(def xa-cli-main ()\n"
+         (code (cat "(import ml.fuse :as fu)\n(import ml.cuda_fuse_bwd :as cfb)\n(import ml.graph :as gr)\n"
+                    "(import ml.ops :as ops)\n(def xa-cli-main ()\n"
                     "  (let* ((g (gr/ml-capture \"probe\" 1 (lambda (xs) (let ((e (ops/t-embedding (car xs) "
                     "(gr/topk-indices (gr/op-topk (cadr xs) 3))))) (list (ops/t-concat (list e (ops/t-relu e)) 1)))) "
                     "(list (list \"t\" 'f32 '(16 4)) (list \"s\" 'f32 '(2 16))) nil))\n"
@@ -253,10 +253,10 @@
                     "    (if (and (eq (car p) 'ok) (fx= (fu/fusedplan-fused-launches (cdr p)) 2) (cfb/topk-op-p 'topk-values)) 0 1)))\n"))
          (_w (check "write probe" (sh/write-atomic src code 420)))
          (rb (sh/exec-cmd (list "./build/alien" "--caps" "none" "--lib-dir" "lib" "--file" src "--bin" bin) ""))
-         (_b (check (cat "--caps none build of exp.ml.fuse / exp.ml.cuda_fuse_bwd: " (at rb 2)) (fx= 0 (at rb 0))))
+         (_b (check (cat "--caps none build of ml.fuse / ml.cuda_fuse_bwd: " (at rb 2)) (fx= 0 (at rb 0))))
          (rr (sh/exec-cmd (list bin) "")))
     (check "--caps none probe: topk -> gather -> concat plan is topk-indices + 1 kernel" (fx= 0 (at rr 0)))
-    (print "[PASS] purity: exp.ml.fuse and exp.ml.cuda_fuse_bwd build and fuse under --caps none")
+    (print "[PASS] purity: ml.fuse and ml.cuda_fuse_bwd build and fuse under --caps none")
     t))
 
 ;; ---------------------------------------------------------------------------

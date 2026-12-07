@@ -5,8 +5,8 @@
 ;;;   3. Single-branch #267 TC-free leaf export-c trampoline (0/2/6 args, u64/i32/bool, BigInt & error fallback)
 ;;; Usage: ./tests/multi_target/w4a_simd_leaf_test.aln
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; Record one check result into a (pass . fail) pair and print its PASS/FAIL line.
 (def w4a-check ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io

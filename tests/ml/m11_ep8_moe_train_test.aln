@@ -14,16 +14,16 @@
 ;;; Cleanly skips multi-GPU EP sections on hosts with fewer than 8 GPUs.
 ;;; Prints M11_EP8_MOE_TRAIN_PASSED on success.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_xform_ops :as xf)
-(import exp.ml.llama3_serve :as l3)
-(import exp.ml.qwen3_serve :as q3)
-(import exp.ml.recsys_sharded_4gpu :as rs4)
-(import exp.ml.ep8_moe_train :as ep8)
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_xform_ops :as xf)
+(import ml.llama3_serve :as l3)
+(import ml.qwen3_serve :as q3)
+(import ml.recsys_sharded_4gpu :as rs4)
+(import ml.ep8_moe_train :as ep8)
 
 ;; Unwraps (ok . v) or aborts with context.
 (def must ((label str) (r (pair sym any))) -> any !io

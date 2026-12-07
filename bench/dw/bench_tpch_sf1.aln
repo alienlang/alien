@@ -2,9 +2,9 @@
 ;;; and ClickBench-style Web-Analytics (2M hits) benchmark suite (T=1 & T=8, bit-exact parity vs
 ;;; DuckDB 2.0.1, Polars 2.2.0, and Apache DataFusion 55.0.0).
 
-(import exp.dw.schema)
-(import exp.dw.column)
-(import exp.dw.exec_agg)
+(import dw.schema)
+(import dw.column)
+(import dw.exec_agg)
 
 ;; Exact 32-bit stateless mixer matching bench_tpch_rivals.py bit-for-bit.
 (def- mix32 ((idx i64) (seed i64)) -> i64
@@ -210,15 +210,15 @@
            (p2 (f64-vec-scatter-add2 gv dp cg 0 n 7)))
       (tpch-q1-stripes sts (fx+ si 1) hi
                        (q1-add-i64-7 (i64-vec-make 7 0) cnt c1 0)
-                       (q1-add-f64-7 (exp.dw.schema/dw-make-f64-vec-mut 7 0.0) sq (car p1) 0)
-                       (q1-add-f64-7 (exp.dw.schema/dw-make-f64-vec-mut 7 0.0) se (cdr p1) 0)
-                       (q1-add-f64-7 (exp.dw.schema/dw-make-f64-vec-mut 7 0.0) sd (car p2) 0)
-                       (q1-add-f64-7 (exp.dw.schema/dw-make-f64-vec-mut 7 0.0) sc (cdr p2) 0)))))
+                       (q1-add-f64-7 (dw.schema/dw-make-f64-vec-mut 7 0.0) sq (car p1) 0)
+                       (q1-add-f64-7 (dw.schema/dw-make-f64-vec-mut 7 0.0) se (cdr p1) 0)
+                       (q1-add-f64-7 (dw.schema/dw-make-f64-vec-mut 7 0.0) sd (car p2) 0)
+                       (q1-add-f64-7 (dw.schema/dw-make-f64-vec-mut 7 0.0) sc (cdr p2) 0)))))
 
 (def- tpch-q1-slice ((sts (pvec TpchLineStripe)) (lo i64) (hi i64)) -> Q1State
   (tpch-q1-stripes sts lo hi (i64-vec-make 7 0)
-                   (exp.dw.schema/dw-make-f64-vec-mut 7 0.0) (exp.dw.schema/dw-make-f64-vec-mut 7 0.0)
-                   (exp.dw.schema/dw-make-f64-vec-mut 7 0.0) (exp.dw.schema/dw-make-f64-vec-mut 7 0.0)))
+                   (dw.schema/dw-make-f64-vec-mut 7 0.0) (dw.schema/dw-make-f64-vec-mut 7 0.0)
+                   (dw.schema/dw-make-f64-vec-mut 7 0.0) (dw.schema/dw-make-f64-vec-mut 7 0.0)))
 
 (def- merge-q1-list ((xs (list Q1State)) (acc Q1State)) -> Q1State
   (if (null xs)
@@ -227,10 +227,10 @@
       (merge-q1-list (cdr xs)
                      (make-q1state
                        (q1-add-i64-7 (i64-vec-make 7 0) (q1state-cnt acc) (q1state-cnt b) 0)
-                       (q1-add-f64-7 (exp.dw.schema/dw-make-f64-vec-mut 7 0.0) (q1state-sq acc) (q1state-sq b) 0)
-                       (q1-add-f64-7 (exp.dw.schema/dw-make-f64-vec-mut 7 0.0) (q1state-se acc) (q1state-se b) 0)
-                       (q1-add-f64-7 (exp.dw.schema/dw-make-f64-vec-mut 7 0.0) (q1state-sd acc) (q1state-sd b) 0)
-                       (q1-add-f64-7 (exp.dw.schema/dw-make-f64-vec-mut 7 0.0) (q1state-sc acc) (q1state-sc b) 0))))))
+                       (q1-add-f64-7 (dw.schema/dw-make-f64-vec-mut 7 0.0) (q1state-sq acc) (q1state-sq b) 0)
+                       (q1-add-f64-7 (dw.schema/dw-make-f64-vec-mut 7 0.0) (q1state-se acc) (q1state-se b) 0)
+                       (q1-add-f64-7 (dw.schema/dw-make-f64-vec-mut 7 0.0) (q1state-sd acc) (q1state-sd b) 0)
+                       (q1-add-f64-7 (dw.schema/dw-make-f64-vec-mut 7 0.0) (q1state-sc acc) (q1state-sc b) 0))))))
 
 (def- tpch-q1-t1 ((sts (pvec TpchLineStripe))) -> Q1State
   (tpch-q1-slice sts 0 (pvec-len sts)))
@@ -382,7 +382,7 @@
          (lhi (bsearch-lok lok llo nli ohi))
          (rev (q3-probe-chunked lok (tpchlineitem-extprice li) (tpchlineitem-disc li)
                                 (tpchlineitem-shipdate li) oslot olo llo lhi
-                                (exp.dw.schema/dw-make-f64-vec-mut cnt 0.0))))
+                                (dw.schema/dw-make-f64-vec-mut cnt 0.0))))
     (q3-scan-top10 rev odts okeys 0 cnt nil 0 0.0)))
 
 (def- merge-q3-one ((ys (list (tuple f64 i64 i64))) (acc (list (tuple f64 i64 i64)))) -> (list (tuple f64 i64 i64))
@@ -569,7 +569,7 @@
   (if (fx>= i hi)
     (cons ks ss)
     (let* ((k (i64-vec-ref uid i))
-           (h (exp.dw.schema/dw-fast-hash-i64 k 0))
+           (h (dw.schema/dw-fast-hash-i64 k 0))
            (s0 (fxand (fxshr h 16) mask))
            (ck0 (i64-vec-ref ks s0)))
       (cond
@@ -650,7 +650,7 @@
   (if (fx>= i hi)
     (cb1-p2-shards-n rest p ks ss)
     (let* ((k (i64-vec-ref pks i))
-           (s0 (fxand (fxshr (exp.dw.schema/dw-fast-hash-i64 k 0) 16) 65535))
+           (s0 (fxand (fxshr (dw.schema/dw-fast-hash-i64 k 0) 16) 65535))
            (ck0 (i64-vec-ref ks s0)))
       (cond
         ((fx= ck0 k)
@@ -666,7 +666,7 @@
            (lo (i64-vec-ref offs p))
            (hi (i64-vec-ref offs (fx+ p 1)))
            (pr (cb1-ht-run (cb1shard-pks sh) (cb1shard-pvs sh) lo hi 65535
-                           (i64-vec-make 65536 -1) (exp.dw.schema/dw-make-f64-vec-mut 65536 0.0)))
+                           (i64-vec-make 65536 -1) (dw.schema/dw-make-f64-vec-mut 65536 0.0)))
            (tp (cb1-top10 (car pr) (cdr pr) 0 65536 nil 0 0.0)))
       (cb1-t1-parts-n sh (fx+ p 1) (merge-cb1-one tp acc)))))
 
@@ -716,7 +716,7 @@
                        (shard-ranges (cbhits-nrows h) 0 8 nil)))
          (parts (pmap (lambda ((p i64))
                         (let ((pr (cb1-p2-shards-n shards p (i64-vec-make 65536 -1)
-                                                   (exp.dw.schema/dw-make-f64-vec-mut 65536 0.0))))
+                                                   (dw.schema/dw-make-f64-vec-mut 65536 0.0))))
                           (cb1-top10 (car pr) (cdr pr) 0 65536 nil 0 0.0)))
                       (list 0 1 2 3 4 5 6 7))))
     (merge-cb1-tops parts nil)))
@@ -742,7 +742,7 @@
   (let ((pfx "https://shop.example/checkout/"))
     (cb2-loop (cbhits-url-offs h) (cbhits-url-bytes h) pfx (len pfx)
               (cbhits-region h) (cbhits-val h) 0 (cbhits-nrows h)
-              (i64-vec-make 1000 0) (exp.dw.schema/dw-make-f64-vec-mut 1000 0.0))))
+              (i64-vec-make 1000 0) (dw.schema/dw-make-f64-vec-mut 1000 0.0))))
 
 (def- add-i64v ((dst !i64-vec) (a i64-vec) (b i64-vec) (i i64) (n i64)) -> i64-vec
   (if (fx>= i n) dst (add-i64v (i64-vec-set dst i (fx+ (i64-vec-ref a i) (i64-vec-ref b i))) a b (fx+ i 1) n)))
@@ -755,7 +755,7 @@
     (cons gc gs)
     (fold-cb2 (cdr ps)
               (add-i64v (i64-vec-make 1000 0) gc (car (car ps)) 0 1000)
-              (add-f64v (exp.dw.schema/dw-make-f64-vec-mut 1000 0.0) gs (cdr (car ps)) 0 1000))))
+              (add-f64v (dw.schema/dw-make-f64-vec-mut 1000 0.0) gs (cdr (car ps)) 0 1000))))
 
 (def- cb-q2-t8 ((h CbHits)) -> (pair i64-vec f64-vec) (!actors)
   (let* ((pfx "https://shop.example/checkout/")
@@ -766,7 +766,7 @@
          (val (cbhits-val h))
          (parts (pmap (lambda ((rg (pair i64 i64)))
                         (cb2-loop offs bs pfx plen reg val (car rg) (cdr rg)
-                                  (i64-vec-make 1000 0) (exp.dw.schema/dw-make-f64-vec-mut 1000 0.0)))
+                                  (i64-vec-make 1000 0) (dw.schema/dw-make-f64-vec-mut 1000 0.0)))
                       (shard-ranges (cbhits-nrows h) 0 8 nil))))
     (fold-cb2 (cdr parts) (car (car parts)) (cdr (car parts)))))
 
@@ -801,7 +801,7 @@
   (if (fx>= j k)
     (cons ks dcnt)
     (let* ((kv (i64-vec-ref uid (i32-vec-ref sel j)))
-           (s0 (fxand (fxshr (exp.dw.schema/dw-fast-hash-i64 kv 0) 16) mask))
+           (s0 (fxand (fxshr (dw.schema/dw-fast-hash-i64 kv 0) 16) mask))
            (ck0 (i64-vec-ref ks s0)))
       (cond
         ((fx= ck0 kv) (cb3-ins-sel uid sel (fx+ j 1) k mask ks dcnt))
@@ -824,7 +824,7 @@
   (if (fx>= j k)
     (cb3-t1-chunks uid adv e hi ks dcnt)
     (let* ((kv (i64-vec-ref uid (i32-vec-ref sel j)))
-           (s0 (fxand (fxshr (exp.dw.schema/dw-fast-hash-i64 kv 0) 16) 524287))
+           (s0 (fxand (fxshr (dw.schema/dw-fast-hash-i64 kv 0) 16) 524287))
            (ck0 (i64-vec-ref ks s0)))
       (cond
         ((fx= ck0 kv) (cb3-t1-apply uid adv e hi sel (fx+ j 1) k ks dcnt))
@@ -852,7 +852,7 @@
     ((fx>= i hi) (vec tmp cnts k))
     ((fx< (i32-vec-ref adv i) 4)
      (let* ((kv (i64-vec-ref uid i))
-            (p (fxand (fxshr (exp.dw.schema/dw-fast-hash-i64 kv 0) 32) 7))
+            (p (fxand (fxshr (dw.schema/dw-fast-hash-i64 kv 0) 32) 7))
             ((t1 !i64-vec) (i64-vec-set tmp k kv))
             ((c1 !i64-vec) (i64-vec-set cnts p (fx+ (i64-vec-ref cnts p) 1))))
        (cb3-p1-filter uid adv (fx+ i 1) hi t1 c1 (fx+ k 1))))
@@ -862,7 +862,7 @@
   (if (fx>= i n)
     out
     (let* ((kv (i64-vec-ref tmp i))
-           (p (fxand (fxshr (exp.dw.schema/dw-fast-hash-i64 kv 0) 32) 7))
+           (p (fxand (fxshr (dw.schema/dw-fast-hash-i64 kv 0) 32) 7))
            (pos (i64-vec-ref cur p))
            ((c1 !i64-vec) (i64-vec-set cur p (fx+ pos 1)))
            ((o1 !i64-vec) (i64-vec-set out pos kv)))
@@ -904,7 +904,7 @@
   (if (fx>= i hi)
     (cb3-p2-shards rest p ks dcnt)
     (let* ((kv (i64-vec-ref pks i))
-           (s0 (fxand (fxshr (exp.dw.schema/dw-fast-hash-i64 kv 0) 16) 65535))
+           (s0 (fxand (fxshr (dw.schema/dw-fast-hash-i64 kv 0) 16) 65535))
            (ck0 (i64-vec-ref ks s0)))
       (cond
         ((fx= ck0 kv) (cb3-p2-run pks (fx+ i 1) hi rest p ks dcnt))
@@ -976,10 +976,10 @@
          (cu (gen-cust-loop 0 150000 (i64-vec-make 150000 0) (i32-vec-make 150000 0) (i32-vec-make 150000 0)))
          (ord (gen-ord-loop 0 1500000 (i64-vec-make 1500000 0) (i64-vec-make 1500000 0)
                             (i32-vec-make 1500000 0) (i32-vec-make 1500000 0) (i32-vec-make 1500000 0)
-                            (exp.dw.schema/dw-make-f64-vec-mut 1500000 0.0)))
-         (la (gen-line-a 0 6000000 (i64-vec-make 6000000 0) (exp.dw.schema/dw-make-f64-vec-mut 6000000 0.0)
-                         (exp.dw.schema/dw-make-f64-vec-mut 6000000 0.0) (exp.dw.schema/dw-make-f64-vec-mut 6000000 0.0)
-                         (exp.dw.schema/dw-make-f64-vec-mut 6000000 0.0)))
+                            (dw.schema/dw-make-f64-vec-mut 1500000 0.0)))
+         (la (gen-line-a 0 6000000 (i64-vec-make 6000000 0) (dw.schema/dw-make-f64-vec-mut 6000000 0.0)
+                         (dw.schema/dw-make-f64-vec-mut 6000000 0.0) (dw.schema/dw-make-f64-vec-mut 6000000 0.0)
+                         (dw.schema/dw-make-f64-vec-mut 6000000 0.0)))
          (lb (gen-line-b 0 6000000 (tpchorders-orderdate ord)
                          (i32-vec-make 6000000 0) (i32-vec-make 6000000 0) (i32-vec-make 6000000 0)
                          (i32-vec-make 6000000 0) (i32-vec-make 6000000 0) (i32-vec-make 6000000 0)))
@@ -988,7 +988,7 @@
          (sts (build-li-stripes li 0 6000000 (pvec-empty)))
          (hits (gen-hits-loop 0 2000000 (build-url-pool 0 (pvec-empty))
                               (i64-vec-make 2000000 0) (i32-vec-make 2000000 0) (i32-vec-make 2000000 0)
-                              (exp.dw.schema/dw-make-f64-vec-mut 2000000 0.0)
+                              (dw.schema/dw-make-f64-vec-mut 2000000 0.0)
                               (i64-vec-make 2000001 0) 0 (strbuf-new 80000000)))
          (_g (print "GEN_TPCH_SF1_ALN_MS=" (f64/ (f64 (fx- (sys-time-ns) g0)) 1000000.0)))
          (q1c1 (q1-chk (tpch-q1-t1 sts) 0 0 0 0.0 0.0))

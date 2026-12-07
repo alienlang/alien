@@ -9,8 +9,8 @@
 ;;; Run from repo root:
 ;;;   build/alien -O2 --lib-dir lib --file tests/ml/m10_isa_subset_build_test.aln --run main
 
-(import exp.sh :as sh)
-(import exp.testkit :as tk)
+(import sh :as sh)
+(import testkit :as tk)
 
 ;; Compiles the runtime translation unit with cc for one ISA subset into obj, returning t on a clean -Werror build.
 (def- build-ok? ((cc str) (cc-label str) (isa (list str)) (isa-label str) (obj str)) -> bool (!io !exec)

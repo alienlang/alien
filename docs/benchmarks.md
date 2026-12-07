@@ -20,7 +20,7 @@ Also includes stack suites (**AlienDB**, **AlienWeb** + TechEmpower HTTP+DB, **A
    - [5.2 192-vCPU AMD EPYC-Genoa Scale LLM Inference Scorecard](#52-192-vcpu-amd-epyc-genoa-scale-llm-inference-scorecard)
    - [5.3 Multi-GPU (4xA100-40GB PCIe) Collectives, TP2/TP4, DP4 FSDP & Zero-Copy DLPack Offload](#53-multi-gpu-4xa100-40gb-pcie-collectives-tp2tp4-dp4-fsdp--zero-copy-dlpack-offload)
    - [Stack Charts: NVIDIA A100 GPU, AlienDB, AlienWeb & AlienDW](#stack-charts-nvidia-a100-gpu-aliendb-alienweb--aliendw)
-     - [Built-in Cryptography (`exp.crypto`, PQC & Classical vs OpenSSL 3.5.9 & Go 1.27.3)](#built-in-cryptography-expcrypto-pqc--classical-vs-openssl-359--go-1273)
+     - [Built-in Cryptography (`crypto`, PQC & Classical vs OpenSSL 3.5.9 & Go 1.27.3)](#built-in-cryptography-crypto-pqc--classical-vs-openssl-359--go-1273)
 6. [Workload 5: Lean 4 Formal Verifiability](#6-workload-5-lean-4-formal-verifiability)
 7. [Token Efficiency, Code & Binary Footprint](#7-token-efficiency-code--binary-footprint)
    - [7.1 Agent Token Efficiency & Code Compactness](#71-agent-token-efficiency--code-compactness)
@@ -209,7 +209,7 @@ Verified bit-for-bit identical checksums across all 6 languages (`W=4` workers, 
 
 ## 5. Alien-ML Benchmarks (vs. PyTorch & Quantized Inference)
 
-Measured CPU training, fused kernel, and quantized LLM inference benchmarks for Alien-ML (`exp.ml`) compared against PyTorch MKL and across `FP32`/`Q8_0`/`Q8_VNNI`/`Q4_G32` decode modes.
+Measured CPU training, fused kernel, and quantized LLM inference benchmarks for Alien-ML (`ml`) compared against PyTorch MKL and across `FP32`/`Q8_0`/`Q8_VNNI`/`Q4_G32` decode modes.
 
 - **Memory metric note**: Alien-ML `peak_bytes` is the daemon tensor-pool peak, whereas PyTorch reports full-process RSS.
 - **Docs & runners**: [Alien-ML User Guide](ML-GUIDE.md), [`bench/ml/results.json`](../bench/ml/results.json), [`bench/ml/run_bench.aln`](../bench/ml/run_bench.aln), and [`bench/ml/bench_infer.aln`](../bench/ml/bench_infer.aln).
@@ -404,7 +404,7 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
 - **AlienTouch Live iOS 26.2 & Android 15 Iteration Suite**:
   - 60 FPS live captures comparing 1-line hot reload (`25.9 ms` iOS / `25.6 ms` Android vs `2.79 s` `swiftc` / `5.98 s` Android SDK), 10K scroll, and touch-to-frame latency.
   - Raw timings: [`iteration_timings_ios.json`](../bench/touch/iteration_timings_ios.json), [`iteration_timings_android.json`](../bench/touch/iteration_timings_android.json).
-  - Visuals & docs: [combined side-by-side capture GIF](assets/touch-iteration-combined.gif), [AlienTouch §10](EXP-TOUCH.md#10-live-60-fps-alienpic-showcase--high-fps-capture-pipeline).
+  - Visuals & docs: [combined side-by-side capture GIF](assets/touch-iteration-combined.gif), [AlienTouch §10](TOUCH.md#10-live-60-fps-alienpic-showcase--high-fps-capture-pipeline).
 - **AlienWeb TechEmpower-Style 5-Endpoint HTTP + AlienDB Suite**:
   - `/json`, `/db`, `/queries?queries=20`, `/fortunes`, and `/updates?queries=20` across AlienWeb + AlienDB, Go, Bun, Node.js, and Python + SQLite.
   - See [`bench/web/techempower/README.md`](../bench/web/techempower/README.md) and [`docs/assets/alienweb-benchmarks.svg`](assets/alienweb-benchmarks.svg).
@@ -441,7 +441,7 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/os-den-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/os-den-4-light.svg"><img src="assets/bench/os-den-4-light.svg" alt="AlienOS: 100-Domain Fault Storm Recovery" width="390"></picture>
 </p>
 
-#### Built-in Cryptography (`exp.crypto`, PQC & Classical vs OpenSSL 3.5.9 & Go 1.27.3)
+#### Built-in Cryptography (`crypto`, PQC & Classical vs OpenSSL 3.5.9 & Go 1.27.3)
 
 Measured on a single pinned AMD EPYC Genoa x86-64 core (`taskset -c 7`, 5 interleaved rounds, SHA-256 digest-matched before timing across all 16 OpenSSL and 15 Go workloads; raw JSON: [`bench/crypto/results.json`](../bench/crypto/results.json), methodology and full gap table: [`bench/crypto/README.md`](../bench/crypto/README.md), architecture and assurance matrix: [`docs/CRYPTOGRAPHY.md`](CRYPTOGRAPHY.md)):
 
@@ -617,11 +617,11 @@ Interleaved harnesses compare two compiler builds, or Alien against other langua
   - *Measures*: One `map-keys` call over keys that share an `n`-node graph.
   - *Usage*: compile it, then run `--call bench-deep --args '(8192)'`
 - **[`bench/sat/run.aln`](../bench/sat/run.aln)**:
-  - *Measures*: Pure CDCL SAT ([`exp.sat`](../lib/exp/README.md#expsat-sataln)) vs C `-O3`, Go, Node.js and Python implementations of the same search (identical conflict, decision and propagation counts) on 21 instances (3-SAT, pigeonhole, Tseitin, chessboard, Ramsey, Sudoku, N-Queens, coloring, multiplier miters).
+  - *Measures*: Pure CDCL SAT ([`sat`](../lib/README.md#sat-sataln)) vs C `-O3`, Go, Node.js and Python implementations of the same search (identical conflict, decision and propagation counts) on 21 instances (3-SAT, pigeonhole, Tseitin, chessboard, Ramsey, Sudoku, N-Queens, coloring, multiplier miters).
   - Every answer is certified before timing ([`bench/sat/README.md`](../bench/sat/README.md)).
   - *Usage*: `bench/sat/run.aln [--reps N] [--pin CPU] [--quick] [--baseline-rev REV]`
 - **[`bench/sat/differential.aln`](../bench/sat/differential.aln)**:
-  - *Measures*: `exp.sat` soundness across 1,013 instances at `-O1`, `-O2`, GC64K and AArch64 against the C comparator (optionally ASan+UBSan), the legacy API and a baseline revision, plus hostile DIMACS/DRAT fuzzing.
+  - *Measures*: `sat` soundness across 1,013 instances at `-O1`, `-O2`, GC64K and AArch64 against the C comparator (optionally ASan+UBSan), the legacy API and a baseline revision, plus hostile DIMACS/DRAT fuzzing.
   - *Usage*: `bench/sat/differential.aln [--count N] [--sanitize] [--baseline-rev REV] [--fuzz N]`
 - **[`bench/strbuf_hoist_bench_run.aln`](../bench/strbuf_hoist_bench_run.aln)**:
   - *Measures*: `strbuf-push-byte!` and `strbuf-push-u56!` masking loops into fresh builders and a bulk append, each over 64 MiB of output from 64 KiB or 1 MiB payloads, ending in the consumed-builder `strbuf-to-str` ([`bench/strbuf_hoist_bench.aln`](../bench/strbuf_hoist_bench.aln)).

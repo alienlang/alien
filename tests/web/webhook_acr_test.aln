@@ -3,12 +3,12 @@
 (import acr_net :as net)
 (import acr_tls :as tls)
 (import acr_tls_msg :as tls-msg)
-(import exp.crypto :as crypto)
-(import exp.web.proxy :as proxy)
-(import exp.web.server :as server)
-(import exp.web.types :as wt)
-(import exp.web.webhook_core :as core)
-(import exp.web.webhook :as wh)
+(import crypto :as crypto)
+(import web.proxy :as proxy)
+(import web.server :as server)
+(import web.types :as wt)
+(import web.webhook_core :as core)
+(import web.webhook :as wh)
 
 ;; Abort with the named invariant when a live fixture fails.
 (def- check ((label str) (ok bool)) -> bool

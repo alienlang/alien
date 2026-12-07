@@ -3,13 +3,13 @@
 ;;; The wire benchmark invokes `serve DIRECTORY` against its own private database.
 (import acr_net :as net)
 (import result :as res)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.db.storage :as disk)
-(import exp.db.branch :as br)
-(import exp.db.aql :as aq)
-(import exp.db.aql_opt :as opt)
-(import exp.db.acr_aql_stream :as stream)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.storage :as disk)
+(import db.branch :as br)
+(import db.aql :as aq)
+(import db.aql_opt :as opt)
+(import db.acr_aql_stream :as stream)
 
 ;; Fail with the storage or planner diagnostic rather than timing an invalid workload.
 (def- (db-ok a) ((r (res/Result a dbt/DbErr))) -> a

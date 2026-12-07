@@ -6,9 +6,9 @@
 ;;; `N` digest from every sample, and prints per-target medians and speedups. It never writes results.json.
 ;;;   ./build/alien-run --lib-dir lib bench/alien_os/sdk.aln --base-rev origin/main --rounds 11 --cpu 24
 
-(import exp.bench :as b)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import bench :as b)
+(import sh :as sh)
+(import str :as s)
 (export xa-cli-main)
 
 ;; Run a bounded external command and return trimmed stdout, aborting on failure.
@@ -31,16 +31,16 @@
     (progn (write-file (cat dst-dir "/" (car names)) (read-file (cat src-dir "/" (car names))))
            (copy-names src-dir dst-dir (cdr names)))))
 
-;; Write each baseline kernel module from `git show REV:lib/exp/<name>`.
+;; Write each baseline kernel module from `git show REV:lib/<name>`.
 (def- git-names ((rev str) (dst-dir str) (names (list str))) -> nil (!fs-ro !fs !exec)
   (if (null names) nil
     (progn (write-file (cat dst-dir "/" (car names))
-                       (cat (run 30 (list "git" "show" (cat rev ":lib/exp/" (car names)))) "\n"))
+                       (cat (run 30 (list "git" "show" (cat rev ":lib/" (car names)))) "\n"))
            (git-names rev dst-dir (cdr names)))))
 
 ;; Stage and build one arm: `#(native-elf wasm-module)`, the wasm module only when `node` is available.
 (def- build-arm ((dir str) (base bool) (opts (map str any)) (node (? str))) -> (vec any) (!fs-ro !fs !exec !io)
-  (let* ((exp-dir (cat dir "/lib/exp")) (cand-exp (cat (get opts "cand_lib") "/exp")))
+  (let* ((exp-dir (cat dir "/lib")) (cand-exp (cat (get opts "cand_lib") "/exp")))
     (if (not (sh/mkdir-p exp-dir)) (error (cat "failed to create " exp-dir)))
     (copy-names cand-exp exp-dir (support-modules))
     (cond ((not base) (copy-names cand-exp exp-dir (os-modules)))

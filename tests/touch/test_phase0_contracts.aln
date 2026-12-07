@@ -1,7 +1,7 @@
 ;;; tests/touch/test_phase0_contracts.aln -- Phase 0 Alien/C contract parity test
-;;; Verifies lib/exp/touch/proto_ids.aln constants and LazyList math match C headers.
+;;; Verifies lib/touch/proto_ids.aln constants and LazyList math match C headers.
 
-(import exp.touch.proto_ids :as p)
+(import touch.proto_ids :as p)
 
 ;; Assert condition ok holds or fail with msg.
 (def- assert-true ((ok bool) (msg str)) -> i64

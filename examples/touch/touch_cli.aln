@@ -1,10 +1,10 @@
 #!/usr/bin/env alien-run
-(import exp.touch.bc_emit :as bc)
-(import exp.touch.aot_c11 :as aot)
-(import exp.touch.aot_arm64 :as arm64)
-(import exp.touch.dev_server :as ds)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import touch.bc_emit :as bc)
+(import touch.aot_c11 :as aot)
+(import touch.aot_arm64 :as arm64)
+(import touch.dev_server :as ds)
+(import sh :as sh)
+(import str :as s)
 
 (type TouchOpts (map str str))
 (struct TouchWatch (pipe i64) (path str) (key str) (managed bool) (once bool) (web-dir str) (android-out str) (ws-dir str))

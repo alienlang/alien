@@ -3,20 +3,20 @@
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m12_bh7_pure_compiler_sim_test.aln --run main
 ;;;
 ;;; Covers:
-;;;   1. exp.ml.num u64-to-f32 / i64-to-f32: one RNE rounding (no f64 double rounding above 2^53).
+;;;   1. ml.num u64-to-f32 / i64-to-f32: one RNE rounding (no f64 double rounding above 2^53).
 ;;;   2. simt_sim (cast f32 <i64|u64>) matches PTX cvt.rn.f32.s64/u64 and C (float) bit for bit.
 ;;;   3. cpu_emit cp-async zero-fills the in-bounds smem slot on a global OOB, like ptx_emit and simt_sim.
 ;;;   4. air_ptx pins unanchored integer literals to i64 so gpu_fe never re-types them as wrapping i32.
 
-(import exp.str :as strx)
-(import exp.ml.num :as num)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.gpu_ir :as ir)
-(import exp.ml.gpu_fe :as fe)
-(import exp.ml.gpu_verify :as gv)
-(import exp.ml.simt_sim :as sim)
-(import exp.ml.cpu_emit :as ce)
-(import exp.ml.air_ptx :as ap)
+(import str :as strx)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.gpu_ir :as ir)
+(import ml.gpu_fe :as fe)
+(import ml.gpu_verify :as gv)
+(import ml.simt_sim :as sim)
+(import ml.cpu_emit :as ce)
+(import ml.air_ptx :as ap)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion helpers
@@ -49,7 +49,7 @@
   (assert-ok (cat name " verify") (gv/verify-kernel (assert-ok (cat name " parse") (fe/parse-kernel ast)))))
 
 ;; ---------------------------------------------------------------------------
-;; 1. exp.ml.num 64-bit integer to binary32 conversion
+;; 1. ml.num 64-bit integer to binary32 conversion
 ;; ---------------------------------------------------------------------------
 
 ;; Checks u64/i64 -> f32 against C (float) results, including ties and the f64 double-rounding traps.

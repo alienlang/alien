@@ -218,7 +218,6 @@
     (sys-mkdir (cat repo "/examples"))
     (sys-mkdir (cat repo "/examples/demo"))
     (sys-mkdir (cat repo "/lib"))
-    (sys-mkdir (cat repo "/lib/exp"))
     (sys-mkdir (cat repo "/tools"))
     (sys-mkdir (cat repo "/tools/sub"))
     (sys-mkdir (cat repo "/tests"))
@@ -255,7 +254,7 @@
     (write-file (cat repo "/docs/rendered/py/ignored.md") (cat "# Skip\n\nBad " em " host.corp.example\n"))
     (write-file (cat repo "/bench/sub/README.md") "# Bench Sub\n\nClean.\n")
     (write-file (cat repo "/examples/demo/README.md") "# Example Demo\n\nClean.\n")
-    (write-file (cat repo "/lib/exp/README.md") "# Lib Exp\n\nClean.\n")
+    (write-file (cat repo "/lib/README.md") "# Lib\n\nClean.\n")
     (write-file (cat repo "/tools/sub/README.md") "# Tools Sub\n\nClean.\n")
     (write-file (cat repo "/tests/sub/README.md") "# Tests Sub\n\nClean.\n")
     (write-file (cat repo "/ext/sub/README.md") "# Ext Sub\n\nClean.\n")
@@ -742,7 +741,7 @@
          (_d1 (sys-mkdir (cat mini "/src")))
          (_d2 (sys-mkdir (cat mini "/lib")))
          (_w1 (write-file (cat mini "/src/xa_demo.aln") "(def xa-demo (x) (+ x 10))\n"))
-         (_w2 (write-file (cat mini "/lib/util.aln") "(def util-id (x) x)\n"))
+         (_w2 (write-file (cat mini "/lib/result.aln") "(def util-id (x) x)\n"))
          ;; Cold render of 2 sources x 2 langs (py, go).
          (r-cold
            (r13-sh "cd \"$1\" && \"$2\" \"$3\" --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" --langs 'py go' -j 2"
@@ -776,15 +775,15 @@
                               (r13-contains got-py2 "99"))
                "render-src racy same-second same-size edit detected"
                (cat (nth 1 r-racy) (nth 2 r-racy) " py=" got-py2)))
-         ;; Prune stale rendered output and stamp after deleting lib/util.aln.
-         (_del (sys-unlink (cat mini "/lib/util.aln")))
+         ;; Prune stale rendered output and stamp after deleting lib/result.aln.
+         (_del (sys-unlink (cat mini "/lib/result.aln")))
          (r-prune
            (r13-sh "cd \"$1\" && \"$2\" \"$3\" --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" --langs 'py go' -j 2"
              (list mini runner script rbin out-dir stamp-dir)))
          (_5 (r13-assert (and (fx= (nth 0 r-prune) 0)
-                              (null (sys-lstat (cat out-dir "/py/lib/util.py")))
-                              (null (sys-lstat (cat out-dir "/go/lib/util.go")))
-                              (null (sys-lstat (cat stamp-dir "/lib__util.aln.sha256"))))
+                              (null (sys-lstat (cat out-dir "/py/lib/result.py")))
+                              (null (sys-lstat (cat out-dir "/go/lib/result.go")))
+                              (null (sys-lstat (cat stamp-dir "/lib__result.aln.sha256"))))
                "render-src prunes deleted source outputs and stamps"
                (cat (nth 1 r-prune) (nth 2 r-prune))))
          ;; Finding 1 regression: mid-render same-second same-size source edit crossing into T+1 must NOT cache stale digest.

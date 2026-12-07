@@ -2,8 +2,8 @@
 ;;; tests/rt3_tls_check.aln -- Verify TLS layout isolation across Tier-1 and Tier-2 sandboxes at deep catch-return depth
 ;;; Usage: [COMPILER=...] [CLI=...] ./tests/rt3_tls_check.aln [work-dir]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; Return a non-empty environment variable value or fallback when unset or empty.
 (def env-nonempty (name fallback) !exec

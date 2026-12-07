@@ -15,8 +15,8 @@
 ;;;      interleaves `ffi-read-u8` + `ffi-find-json-special` + `ffi-copy-at` on the same pointer.
 ;;; Usage: ./tests/multi_target/w5b_ffi_opt_test.aln
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Alien program that exercises the full inline-scalar FFI chain under a single `!ffi` caller.
 (def- w5b-source () -> str

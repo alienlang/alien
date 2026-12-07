@@ -1,7 +1,7 @@
 ;;; Run this ELF once per backend: native auto and ALIEN_NO_SHA_NI=1;
 ;;; QEMU -cpu max with ALIEN_A64_SHA2=1 and ALIEN_A64_SHA2=0 (unset ALIEN_NO_SHA_NI).
 ;;; Every run checks the same pinned transcript. See README.md for dispatch attestation.
-(import exp.crypto :as c)
+(import crypto :as c)
 
 ;; Use a non-periodic-at-block-boundaries binary pattern for the length sweep.
 (def- pattern ((buf !strbuf) (i i64)) -> str

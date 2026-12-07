@@ -1,0 +1,622 @@
+;;; lib/browser/os_browser.aln -- AlienOS Multi-Domain Browser Orchestrator over unmodified os_ref*
+;;; 100% pure (--caps none --strict-types), zero !dyn. Implements the exact 20-domain, 47-object manifest
+;;; (docs/ALIEN-BROWSER-DESIGN.md §2.1), trusted adapter per-principal 8-frame quota before os-alloc-frame,
+;;; NavigationPolicy vs TabPolicy authenticated admission, synchronous DRAIN_SLOT(u) (including chrome!) +
+;;; unpredictable nav_token pool recycling, chrome-brokered clipboard one-shot grants, kernel CAP_FLAG_ONESHOT
+;;; for CAP_FILE_OPEN, and frozen staged-transfer verification.
+
+(module browser.os_browser
+  (export NavResult make-navresult navresult-p
+          navresult-nav-id navresult-final-url navresult-final-origin navresult-content-type navresult-raw-sha256
+          CapRequest make-caprequest caprequest-p
+          caprequest-nav-id caprequest-raw-sha256 caprequest-canonical-sha256 caprequest-risk-tier
+          caprequest-cap-mask caprequest-storage-quota caprequest-net-origins caprequest-img-origins
+          caprequest-embed-origins
+          TabPolicy make-tabpolicy tabpolicy-p
+          tabpolicy-slot tabpolicy-gen tabpolicy-nav-token tabpolicy-origin tabpolicy-cap-mask
+          tabpolicy-storage-quota tabpolicy-net-origins tabpolicy-img-origins tabpolicy-embed-origins
+          tabpolicy-doc-sha256
+          ClipGrant make-clipgrant clipgrant-p
+          clipgrant-dom clipgrant-gen clipgrant-origin clipgrant-op clipgrant-arg-hash clipgrant-gesture-id clipgrant-used
+          BrowserOsState make-browserosstate browserosstate-p
+          browserosstate-kst browserosstate-policies browserosstate-inflight browserosstate-retired
+          browserosstate-next-nav-id browserosstate-next-gesture-id browserosstate-token-seed
+          browserosstate-clip-grants browserosstate-storage-used
+          browser-os-manifest browser-os-boot
+          RecycleOutcome RecycleOk RecycleRetired
+          os-browser-alloc-frame os-browser-release-frame os-browser-send-frame
+          os-browser-drain-slot os-browser-recycle-slot os-browser-recycle-slot-ext
+          os-browser-admit-nav os-browser-check-net-req os-browser-check-storage-put
+          os-browser-grant-clipboard os-browser-consume-clipboard
+          os-browser-derive-file-oneshot os-browser-staged-check
+          os-browser-storage-save-vfs os-browser-storage-load-vfs)
+
+  (import result :as res)
+  (import json :as json)
+  (import os_sys :as y)
+  (import os_ref :as r)
+  (import os_ref_life :as life)
+  (import os_vfs :as vfs)
+  (import browser.verify_sec :as vs)
+  (import browser.limits :as lim)
+  (import browser.sec_url :as u)
+  (import browser.aml_bin_enc :as enc)
+  (import browser.sec_validate :as sv)
+  (import browser.storage :as bstor)
+
+  ;; Authenticated top-level navigation metadata reported directly by `net` to `chrome`.
+  (struct NavResult
+    (nav-id i64)
+    (final-url str)
+    (final-origin u/Origin)
+    (content-type str)
+    (raw-sha256 str))
+
+  ;; Fixed-schema admission request emitted by untrusted zero-cap `validator` (never trusted for origin identity!).
+  (struct CapRequest
+    (nav-id i64)
+    (raw-sha256 str)
+    (canonical-sha256 str)
+    (risk-tier i64)
+    (cap-mask i64)
+    (storage-quota i64)
+    (net-origins (list str))
+    (img-origins (list str))
+    (embed-origins (list str)))
+
+  ;; Authoritative per-tab policy registered by `chrome` and enforced by `net`/`storage`/`decode`/`compositor`.
+  (struct TabPolicy
+    (slot str)
+    (gen i64)
+    (nav-token i64)
+    (origin u/Origin)
+    (cap-mask i64)
+    (storage-quota i64)
+    (net-origins (list str))
+    (img-origins (list str))
+    (embed-origins (list str))
+    (doc-sha256 str))
+
+  ;; Chrome-brokered one-shot clipboard grant bound to (dom, gen, origin, op, arg_hash, gesture_id).
+  (struct ClipGrant
+    (dom str)
+    (gen i64)
+    (origin str)
+    (op str)
+    (arg-hash str)
+    (gesture-id i64)
+    (used bool))
+
+  ;; Complete multi-domain AlienOS browser supervisor + adapter state.
+  (struct BrowserOsState
+    (kst (map str any))
+    (policies (map str TabPolicy))
+    (inflight (map str i64))
+    (retired (map str bool))
+    (next-nav-id i64)
+    (next-gesture-id i64)
+    (token-seed str)
+    (clip-grants (map str ClipGrant))
+    (storage-used (map str i64)))
+
+  ;; Manifest row helpers matching os_ref exact schema.
+  (def- mk-d ((n str) (sup str) (role str)) -> (map str any)
+    (map "name" n "sup" sup "role" role))
+
+  (def- mk-o ((id str) (kind str) (n str) (owner str)) -> (map str any)
+    (map "id" id "kind" kind "name" n "owner" owner))
+
+  (def- mk-ch ((id str) (n str) (owner str) (dsts (vec str))) -> (map str any)
+    (map "id" id "kind" "ipc-chan" "name" n "owner" owner "allowed_dst" dsts "max_bytes" 4096))
+
+  (def- mk-c ((obj str) (owner str) (rights i64) (prefix str)) -> (map str any)
+    (map "obj" obj "owner" owner "rights" rights "prefix" prefix))
+
+  ;; Build all 12 untrusted pool slot names: tab-0..tab-7 and embed-0..embed-3.
+  (def- pool-slots () -> (list str)
+    '("tab-0" "tab-1" "tab-2" "tab-3" "tab-4" "tab-5" "tab-6" "tab-7"
+      "embed-0" "embed-1" "embed-2" "embed-3"))
+
+  ;; Append domain rows for all 12 untrusted slots supervised directly by chrome.
+  (def- slot-doms ((ss (list str)) (acc (list (map str any)))) -> (list (map str any))
+    (if (null ss) (reverse acc) (slot-doms (cdr ss) (cons (mk-d (car ss) "chrome" "untrusted") acc))))
+
+  ;; Append 3 dedicated IPC channel objects per untrusted slot (36 objects total).
+  (def- slot-objs ((ss (list str)) (acc (list (map str any)))) -> (list (map str any))
+    (if (null ss)
+      (reverse acc)
+      (let* ((u (car ss))
+             (o1 (mk-ch (cat "ch-" u "-in") (cat u "-in") "chrome" (vec u)))
+             (o2 (mk-ch (cat "ch-" u "-comp") (cat u "-comp") "compositor" (vec "compositor")))
+             (o3 (mk-ch (cat "ch-" u "-svc") (cat u "-svc") "chrome" (vec "chrome" "net" "storage" "decode"))))
+        (slot-objs (cdr ss) (cons o3 (cons o2 (cons o1 acc)))))))
+
+  ;; Append default_caps for all 12 untrusted slots (14 rows/slot = 168 rows; total 192 <= 256).
+  (def- slot-caps ((ss (list str)) (acc (list (map str any)))) -> (list (map str any))
+    (if (null ss)
+      (reverse acc)
+      (let* ((u (car ss))
+             (cin (cat "ch-" u "-in"))
+             (ccomp (cat "ch-" u "-comp"))
+             (csvc (cat "ch-" u "-svc"))
+             (a1 (cons (mk-c cin u 16 "")
+                 (cons (mk-c cin "chrome" 8 "")
+                 (cons (mk-c cin "validator" 8 "")
+                 (cons (mk-c cin "net" 8 "")
+                 (cons (mk-c cin "storage" 8 "")
+                 (cons (mk-c cin "decode" 8 "")
+                 (cons (mk-c cin "compositor" 8 "")
+                 (cons (mk-c ccomp u 8 "")
+                 (cons (mk-c ccomp "compositor" 16 "")
+                 (cons (mk-c csvc u 8 "")
+                 (cons (mk-c csvc "chrome" 16 "")
+                 (cons (mk-c csvc "net" 16 "")
+                 (cons (mk-c csvc "storage" 16 "")
+                 (cons (mk-c csvc "decode" 16 "") acc))))))))))))))))
+        (slot-caps (cdr ss) a1))))
+
+  ;; Exact 20-domain, 47-object, 192-cap AlienOS Browser manifest fitting unmodified os_ref* ceilings.
+  (def browser-os-manifest () -> (map str any)
+    (let* ((ss (pool-slots))
+           (base-doms (list (mk-d "kernel" "" "microkernel") (mk-d "init" "kernel" "supervisor")
+                            (mk-d "chrome" "init" "supervisor") (mk-d "validator" "chrome" "service")
+                            (mk-d "decode" "chrome" "service") (mk-d "net" "chrome" "service")
+                            (mk-d "compositor" "chrome" "service") (mk-d "storage" "chrome" "service")))
+           (all-doms (apply vec (append base-doms (slot-doms ss nil))))
+           (base-objs (list (mk-o "vfs-root" "vfs" "root" "storage")
+                            (mk-o "clk-0" "clock" "mono" "kernel")
+                            (mk-o "sysinfo-0" "sysinfo" "sysinfo" "kernel")
+                            (mk-ch "ch-chrome-init" "chrome-init" "chrome" (vec "init" "chrome"))
+                            (mk-ch "ch-chrome-net" "chrome-net" "chrome" (vec "net" "chrome"))
+                            (mk-ch "ch-chrome-val" "chrome-val" "chrome" (vec "validator" "chrome"))
+                            (mk-ch "ch-chrome-dec" "chrome-dec" "chrome" (vec "decode" "chrome"))
+                            (mk-ch "ch-chrome-comp" "chrome-comp" "chrome" (vec "compositor" "chrome"))
+                            (mk-ch "ch-chrome-stor" "chrome-stor" "chrome" (vec "storage" "chrome"))
+                            (mk-ch "ch-net-val" "net-val" "net" (vec "validator" "net"))
+                            (mk-ch "ch-dec-comp" "dec-comp" "decode" (vec "compositor" "decode"))))
+           (all-objs (apply vec (append base-objs (slot-objs ss nil))))
+           (base-caps (list (mk-c "vfs-root" "init" 99 "/")
+                            (mk-c "vfs-root" "chrome" 99 "/chrome")
+                            (mk-c "vfs-root" "chrome" 33 "/")
+                            (mk-c "vfs-root" "storage" 99 "/origins")
+                            (mk-c "clk-0" "chrome" 5 "")
+                            (mk-c "sysinfo-0" "kernel" 33 "")
+                            (mk-c "sysinfo-0" "init" 33 "")
+                            (mk-c "sysinfo-0" "chrome" 33 "")
+                            (mk-c "ch-chrome-init" "chrome" 24 "") (mk-c "ch-chrome-init" "init" 24 "")
+                            (mk-c "ch-chrome-net" "chrome" 24 "") (mk-c "ch-chrome-net" "net" 24 "")
+                            (mk-c "ch-chrome-val" "chrome" 24 "") (mk-c "ch-chrome-val" "validator" 24 "")
+                            (mk-c "ch-chrome-dec" "chrome" 24 "") (mk-c "ch-chrome-dec" "decode" 24 "")
+                            (mk-c "ch-chrome-comp" "chrome" 24 "") (mk-c "ch-chrome-comp" "compositor" 24 "")
+                            (mk-c "ch-chrome-stor" "chrome" 24 "") (mk-c "ch-chrome-stor" "storage" 24 "")
+                            (mk-c "ch-net-val" "net" 24 "") (mk-c "ch-net-val" "validator" 24 "")
+                            (mk-c "ch-dec-comp" "decode" 24 "") (mk-c "ch-dec-comp" "compositor" 24 "")))
+           (all-caps (apply vec (append base-caps (slot-caps ss nil)))))
+      (map "domains" all-doms
+           "objects" all-objs
+           "default_caps" all-caps
+           "immutable_prefixes" (vec "/etc")
+           "initial_vfs" (map "/etc/browser-release" "AlienBrowser v1.0 on AlienOS"
+                              "/chrome/bookmarks.aml" "(aml 1 (head (title \"Bookmarks\") (caps none)) (view (page (h1 \"Bookmarks\"))))"
+                              "/origins/readme.txt" "origin-scoped storage root")
+           "framed_ro" (json/json-false)
+           "quota_file" 65536
+           "quota_total" 4194304
+           "max_files" 256
+           "restart_budget" 1000000)))
+
+  ;; Boot a fresh AlienOS Browser instance over os_ref.
+  (def browser-os-boot ((boot-id i64) (entropy-seed str)) -> (res/Result BrowserOsState str)
+    (let ((b (r/ref-boot boot-id 0 (browser-os-manifest))))
+      (if (not (at b 0))
+        (res/Err (str (at b 1)))
+        (res/Ok (make-browserosstate (at b 1) (map) (map) (map) 1 1 (sha256 (cat (str boot-id) ":" entropy-seed))
+                                     (map) (map))))))
+
+  ;; Find the active capability slot ID owned by `dom` targeting `obj-id` with required right bit.
+  (def- find-slot-loop ((kst (map str any)) (cids (list str)) (dom str) (obj-id str) (req-r i64)) -> str
+    (if (null cids)
+      ""
+      (let* ((cid (car cids))
+             (c (get (get kst "caps") cid)))
+        (if (and (equal (get c "owner") dom)
+                 (equal (get c "obj") obj-id)
+                 (get c "live")
+                 (not (= (fxand (get c "rights") req-r) 0)))
+          cid
+          (find-slot-loop kst (cdr cids) dom obj-id req-r)))))
+
+  (def- find-cap-slot ((kst (map str any)) (dom str) (obj-id str) (req-r i64)) -> str
+    (find-slot-loop kst (map-keys (get kst "caps")) dom obj-id req-r))
+
+  ;; Update BrowserOsState kernel state helper.
+  (def- with-kst ((bs BrowserOsState) (kst (map str any))) -> BrowserOsState
+    (make-browserosstate kst (browserosstate-policies bs) (browserosstate-inflight bs) (browserosstate-retired bs)
+      (browserosstate-next-nav-id bs) (browserosstate-next-gesture-id bs) (browserosstate-token-seed bs)
+      (browserosstate-clip-grants bs) (browserosstate-storage-used bs)))
+
+  ;; Trusted adapter frame allocation: enforces 8-frame per-principal quota BEFORE invoking os-alloc-frame!
+  (def os-browser-alloc-frame ((bs BrowserOsState) (dom str) (label str) (data str))
+      -> (res/Result (pair BrowserOsState str) str)
+    (let* ((kst (browserosstate-kst bs))
+           (cur (get-or (browserosstate-inflight bs) dom 0))
+           (is-untrusted (not (null (member dom (pool-slots))))))
+      (if (and is-untrusted (>= cur 8))
+        (res/Err "ERR_QUOTA: untrusted domain exceeded 8 in-flight frame quota")
+        (let* ((p (r/ref-principal-of kst dom))
+               (tr (life/ref-trap kst p "mem_alloc_pages" (vec 1 label data))))
+          (if (not (at tr 1))
+            (res/Err (str (at tr 2)))
+            (let* ((kst1 (at tr 0))
+                   (h (str (at tr 2)))
+                   (inf1 (put (browserosstate-inflight bs) dom (+ cur 1)))
+                   (bs1 (make-browserosstate kst1 (browserosstate-policies bs) inf1 (browserosstate-retired bs)
+                          (browserosstate-next-nav-id bs) (browserosstate-next-gesture-id bs)
+                          (browserosstate-token-seed bs) (browserosstate-clip-grants bs) (browserosstate-storage-used bs))))
+              (res/Ok (cons bs1 h))))))))
+
+  ;; Trusted adapter frame release: calls mem_unmap and reconciles per-principal quota atomically.
+  (def os-browser-release-frame ((bs BrowserOsState) (owner-dom str) (credit-dom str) (handle str))
+      -> (res/Result BrowserOsState str)
+    (let* ((kst (browserosstate-kst bs))
+           (p (r/ref-principal-of kst owner-dom))
+           (tr (life/ref-trap kst p "mem_unmap" (vec handle))))
+      (if (not (at tr 1))
+        (res/Err (str (at tr 2)))
+        (let* ((cur (get-or (browserosstate-inflight bs) credit-dom 0))
+               (nxt (if (> cur 0) (- cur 1) 0))
+               (inf1 (put (browserosstate-inflight bs) credit-dom nxt)))
+          (res/Ok (make-browserosstate (at tr 0) (browserosstate-policies bs) inf1 (browserosstate-retired bs)
+                    (browserosstate-next-nav-id bs) (browserosstate-next-gesture-id bs)
+                    (browserosstate-token-seed bs) (browserosstate-clip-grants bs) (browserosstate-storage-used bs)))))))
+
+  ;; Direct linear os-send-move over a dedicated channel (sender reuse traps with ERR_MOVED).
+  (def os-browser-send-frame ((bs BrowserOsState) (src-dom str) (chan-obj str) (handle str) (dst-dom str))
+      -> (res/Result BrowserOsState str)
+    (let* ((kst (browserosstate-kst bs))
+           (slot (find-cap-slot kst src-dom chan-obj 8)))
+      (if (= (len slot) 0)
+        (res/Err "ERR_RIGHTS: sender lacks S capability on channel")
+        (let* ((p (r/ref-principal-of kst src-dom))
+               (tr (life/ref-trap kst p "ipc_send_move" (vec slot handle dst-dom))))
+          (if (not (at tr 1))
+            (res/Err (str (at tr 2)))
+            (res/Ok (with-kst bs (at tr 0))))))))
+
+  ;; Drain all pending frames addressed to `svc-dom` on `chan-obj`, releasing every frame immediately.
+  (def- drain-one-chan ((kst (map str any)) (svc-dom str) (chan-obj str) (guard i64)) -> (map str any)
+    (if (<= guard 0)
+      kst
+      (let ((slot (find-cap-slot kst svc-dom chan-obj 16)))
+        (if (= (len slot) 0)
+          kst
+          (let* ((p (r/ref-principal-of kst svc-dom))
+                 (tr (life/ref-trap kst p "ipc_recv" (vec slot))))
+            (if (or (not (at tr 1)) (null (at tr 2)))
+              kst
+              (let* ((kst1 (at tr 0))
+                     (h (str (at tr 2)))
+                     (tr2 (life/ref-trap kst1 p "mem_unmap" (vec h))))
+                (drain-one-chan (if (at tr2 1) (at tr2 0) kst1) svc-dom chan-obj (- guard 1)))))))))
+
+  ;; Synchronous DRAIN_SLOT(u): chrome itself AND net/storage/decode/compositor drain all outbound channels
+  ;; (ch-u-svc, ch-u-comp) and release frames; resets per-slot inflight quota and purges TabPolicy.
+  (def os-browser-drain-slot ((bs BrowserOsState) (slot str)) -> BrowserOsState
+    (let* ((csvc (cat "ch-" slot "-svc"))
+           (ccomp (cat "ch-" slot "-comp"))
+           (k0 (browserosstate-kst bs))
+           (k1 (drain-one-chan k0 "chrome" csvc 65))
+           (k2 (drain-one-chan k1 "net" csvc 65))
+           (k3 (drain-one-chan k2 "storage" csvc 65))
+           (k4 (drain-one-chan k3 "decode" csvc 65))
+           (k5 (drain-one-chan k4 "compositor" ccomp 65))
+           (inf1 (put (browserosstate-inflight bs) slot 0))
+           (pols1 (del (browserosstate-policies bs) slot)))
+      (make-browserosstate k5 pols1 inf1 (browserosstate-retired bs)
+        (browserosstate-next-nav-id bs) (browserosstate-next-gesture-id bs)
+        (browserosstate-token-seed bs) (browserosstate-clip-grants bs) (browserosstate-storage-used bs))))
+
+  ;; Outcome of pool slot recycling preserving updated BrowserOsState even on permanent FAILED retirement (H5 fix).
+  (data RecycleOutcome
+    (RecycleOk (bs BrowserOsState))
+    (RecycleRetired (bs BrowserOsState) (reason str)))
+
+  ;; Recycle a pool slot cleanly: domain_begin_crash (bumps gen + reclaims ch-u-in/owned) -> DRAIN_SLOT(u) ->
+  ;; init-brokered domain_begin_recovery -> domain_finish_respawn, preserving retired state on FAILED!
+  (def os-browser-recycle-slot-ext ((bs BrowserOsState) (slot str)) -> (res/Result RecycleOutcome str)
+    (cond
+      ((null (member slot (pool-slots))) (res/Err "ERR_ARG: unknown pool slot"))
+      ((has (browserosstate-retired bs) slot) (res/Ok (RecycleRetired bs "slot already retired (FAILED)")))
+      (t
+       (let* ((k0 (browserosstate-kst bs))
+              (pc (r/ref-principal-of k0 "chrome"))
+              (tr1 (life/ref-trap k0 pc "domain_begin_crash" (vec slot))))
+         (if (not (at tr1 1))
+           (res/Err (str (at tr1 2)))
+           (let* ((bs1 (os-browser-drain-slot (with-kst bs (at tr1 0)) slot))
+                  (k1 (browserosstate-kst bs1))
+                  (pi (r/ref-principal-of k1 "init"))
+                  (tr2 (life/ref-trap k1 pi "domain_begin_recovery" (vec slot))))
+             (if (not (at tr2 1))
+               ;; Slot entered terminal FAILED: preserve drained + retired BrowserOsState cleanly!
+               (let ((bs-f (make-browserosstate k1 (browserosstate-policies bs1) (browserosstate-inflight bs1)
+                             (put (browserosstate-retired bs1) slot t) (browserosstate-next-nav-id bs1)
+                             (browserosstate-next-gesture-id bs1) (browserosstate-token-seed bs1)
+                             (browserosstate-clip-grants bs1) (browserosstate-storage-used bs1))))
+                 (res/Ok (RecycleRetired bs-f "ERR_FAILED_RETIRED: slot entered FAILED and was permanently retired")))
+               (let* ((k2 (at tr2 0))
+                      (tr3 (life/ref-trap k2 pi "domain_finish_respawn" (vec slot))))
+                 (if (not (at tr3 1))
+                   (let ((bs-f (make-browserosstate k2 (browserosstate-policies bs1) (browserosstate-inflight bs1)
+                                 (put (browserosstate-retired bs1) slot t) (browserosstate-next-nav-id bs1)
+                                 (browserosstate-next-gesture-id bs1) (browserosstate-token-seed bs1)
+                                 (browserosstate-clip-grants bs1) (browserosstate-storage-used bs1))))
+                     (res/Ok (RecycleRetired bs-f (str (at tr3 2)))))
+                   (res/Ok (RecycleOk (with-kst bs1 (at tr3 0)))))))))))))
+
+  ;; Compatibility wrapper returning Ok(BrowserOsState) on healthy respawn or Err on permanent retirement.
+  (def os-browser-recycle-slot ((bs BrowserOsState) (slot str)) -> (res/Result BrowserOsState str)
+    (match (os-browser-recycle-slot-ext bs slot)
+      ((res/Err e) (res/Err e))
+      ((res/Ok oc)
+       (match oc
+         ((RecycleOk bs1) (res/Ok bs1))
+         ((RecycleRetired _ reason) (res/Err reason))))))
+
+  ;; Convert first 7 raw bytes of 32-byte SHA-256 chain into an unpredictable positive 56-bit nav_token.
+  (def- raw7-to-i56 ((raw str) (i i64) (acc i64)) -> i64
+    (if (fx>= i 7)
+      (if (= acc 0) 1 acc)
+      (raw7-to-i56 raw (fx+ i 1) (+ (* acc 256) (byte raw i)))))
+
+  ;; Check whether a raw origin list contains any explicit non-:same-origin URL.
+  (def- has-explicit-origin? ((xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((not (equal (car xs) ":same-origin")) t)
+      (t (has-explicit-origin? (cdr xs)))))
+
+  ;; Check whether a raw origin list contains the symbolic :same-origin entry.
+  (def- has-same-origin-tok? ((xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal (car xs) ":same-origin") t)
+      (t (has-same-origin-tok? (cdr xs)))))
+
+  ;; Authenticated admission: chrome verifies slot membership, cap_mask/quota/origin-class consistency, and CapRequest
+  ;; match against net's authenticated NavResult (nav_id + raw_sha256), NEVER trusting validator for origin!
+  (def os-browser-admit-nav ((bs BrowserOsState) (slot str) (nav NavResult) (req CapRequest) (upol u/UrlPolicy))
+      -> (res/Result (pair BrowserOsState TabPolicy) str)
+    (let ((cm (caprequest-cap-mask req))
+          (sq (caprequest-storage-quota req))
+          (no-raw (caprequest-net-origins req)))
+      (cond
+        ((null (member slot (pool-slots))) (res/Err "ERR_ARG: admission target not in untrusted pool"))
+        ((not (= (navresult-nav-id nav) (caprequest-nav-id req)))
+         (res/Err "ERR_ADMIT: CapRequest nav_id mismatch against authenticated NavResult"))
+        ((not (equal (navresult-raw-sha256 nav) (caprequest-raw-sha256 req)))
+         (res/Err "ERR_ADMIT: CapRequest raw_sha256 mismatch against authenticated NavResult"))
+        ((or (< cm 0) (not (= (fxand cm (fxxor (lim/CAP-ALL-VALID) -1)) 0)))
+         (res/Err "ERR_ADMIT: invalid cap_mask bits in CapRequest"))
+        ((or (< sq 0) (> sq 67108864) (and (> sq 0) (= (fxand cm (lim/CAP-STORAGE)) 0)))
+         (res/Err "ERR_ADMIT: invalid storage_quota or missing CAP_STORAGE"))
+        ((and (has-explicit-origin? no-raw) (= (fxand cm (lim/CAP-NET-ALLOWLIST)) 0))
+         (res/Err "ERR_ADMIT: explicit net_origins without CAP_NET_ALLOWLIST"))
+        ((and (has-same-origin-tok? no-raw) (= (fxand cm (lim/CAP-NET-SAME-ORIGIN)) 0))
+         (res/Err "ERR_ADMIT: :same-origin net entry without CAP_NET_SAME_ORIGIN"))
+        ((and (not (null (caprequest-img-origins req))) (= (fxand cm (lim/CAP-IMG-ALLOWLIST)) 0))
+         (res/Err "ERR_ADMIT: img_origins without CAP_IMG_ALLOWLIST"))
+        ((and (not (null (caprequest-embed-origins req))) (= (fxand cm (lim/CAP-EMBED)) 0))
+         (res/Err "ERR_ADMIT: embed_origins without CAP_EMBED"))
+        (t
+         (match (os-browser-recycle-slot bs slot)
+           ((res/Err e) (res/Err e))
+           ((res/Ok bs1)
+            (let* ((orig (navresult-final-origin nav))
+                   (orig-s (u/origin-to-str orig))
+                   (net-raw (if (not (= (fxand cm (lim/CAP-NET-SAME-ORIGIN)) 0))
+                              (cons ":same-origin" no-raw)
+                              no-raw)))
+              (match (sv/resolve-origin-list net-raw orig-s upol)
+                ((res/Err e) (res/Err e))
+                ((res/Ok net-o)
+                 (match (sv/resolve-origin-list (caprequest-img-origins req) orig-s upol)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok img-o)
+                    (match (sv/resolve-origin-list (caprequest-embed-origins req) orig-s upol)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok emb-o)
+                       (let* ((kst (browserosstate-kst bs1))
+                              (gen (y/principal-gen (r/ref-principal-of kst slot)))
+                              (nid (browserosstate-next-nav-id bs1))
+                              (new-seed (sha256 (cat (browserosstate-token-seed bs1) ":" (str nid) ":" orig-s)))
+                              (ntok (raw7-to-i56 new-seed 0 0))
+                              (tp (make-tabpolicy slot gen ntok orig cm sq
+                                    net-o img-o emb-o (caprequest-canonical-sha256 req)))
+                              (bs2 (make-browserosstate kst (put (browserosstate-policies bs1) slot tp)
+                                     (browserosstate-inflight bs1) (browserosstate-retired bs1)
+                                     (+ nid 1) (browserosstate-next-gesture-id bs1) new-seed
+                                     (browserosstate-clip-grants bs1) (browserosstate-storage-used bs1))))
+                         (res/Ok (cons bs2 tp))))))))))))))))
+
+  ;; Authoritative runtime net enforcement in `net`: checks slot, gen, nav_token, mixed-content,
+  ;; exact per-direction cap_mask bit (cross-origin requires CAP_NET_ALLOWLIST; same-origin requires
+  ;; CAP_NET_SAME_ORIGIN), and per-class concrete origin allowlist.
+  (def os-browser-check-net-req ((bs BrowserOsState) (slot str) (gen i64) (nav-token i64)
+                                 (target-url str) (is-img bool) (upol u/UrlPolicy)) -> (res/Result u/SafeUrl str)
+    (let ((tp (get-or (browserosstate-policies bs) slot nil)))
+      (cond
+        ((null tp) (res/Err "ERR_POLICY: no active TabPolicy for slot"))
+        ((or (not (= (tabpolicy-gen tp) gen)) (not (= (tabpolicy-nav-token tp) nav-token)))
+         (res/Err "ERR_STALE: stale generation or nav_token rejected"))
+        ((and is-img (= (fxand (tabpolicy-cap-mask tp) (lim/CAP-IMG-ALLOWLIST)) 0))
+         (res/Err "ERR_CAP_DENIED: tab lacks CAP_IMG_ALLOWLIST"))
+        (t
+         (match (u/sec-url-parse target-url upol)
+           ((res/Err e) (res/Err e))
+           ((res/Ok su)
+             (match (u/sec-url-check-subresource (tabpolicy-origin tp) su upol)
+               ((res/Err e) (res/Err e))
+               ((res/Ok _)
+                 (let* ((same? (u/origin-same? (u/safeurl-origin su) (tabpolicy-origin tp)))
+                        (cm (tabpolicy-cap-mask tp))
+                        (cap-ok (cond
+                                  (is-img (not (= (fxand cm (lim/CAP-IMG-ALLOWLIST)) 0)))
+                                  (same? (not (= (fxand cm (lim/CAP-NET-SAME-ORIGIN)) 0)))
+                                  (t (not (= (fxand cm (lim/CAP-NET-ALLOWLIST)) 0)))))
+                        (orig-s (u/origin-to-str (u/safeurl-origin su)))
+                        (allowed (if is-img (tabpolicy-img-origins tp) (tabpolicy-net-origins tp))))
+                   (cond
+                     ((not cap-ok)
+                      (res/Err "ERR_CAP_DENIED: runtime request lacks required CAP_NET_SAME_ORIGIN/ALLOWLIST bit"))
+                     ((sv/origin-in-list? orig-s allowed) (res/Ok su))
+                     (t
+                      (res/Err "ERR_CAP_DENIED: runtime target origin outside TabPolicy allowlist"))))))))))))
+
+  ;; Authoritative runtime per-origin storage quota check (collapses all quota failures to indistinguishable ERR_QUOTA).
+  (def os-browser-check-storage-put ((bs BrowserOsState) (slot str) (gen i64) (nav-token i64) (nbytes i64))
+      -> (res/Result BrowserOsState str)
+    (let ((tp (get-or (browserosstate-policies bs) slot nil)))
+      (cond
+        ((null tp) (res/Err "ERR_POLICY: no active TabPolicy"))
+        ((or (not (= (tabpolicy-gen tp) gen)) (not (= (tabpolicy-nav-token tp) nav-token)))
+         (res/Err "ERR_STALE: stale generation or nav_token"))
+        ((= (fxand (tabpolicy-cap-mask tp) (lim/CAP-STORAGE)) 0)
+         (res/Err "ERR_RIGHTS: tab lacks CAP_STORAGE"))
+        (t
+         (let* ((okey (sha256 (u/origin-to-str (tabpolicy-origin tp))))
+                (used (get-or (browserosstate-storage-used bs) okey 0))
+                (lim-q (tabpolicy-storage-quota tp)))
+           (if (not (lim/budget-allow-add? used nbytes lim-q))
+             (res/Err "ERR_QUOTA: origin storage quota exceeded")
+             (let ((su1 (put (browserosstate-storage-used bs) okey (+ used nbytes))))
+               (res/Ok (make-browserosstate (browserosstate-kst bs) (browserosstate-policies bs)
+                         (browserosstate-inflight bs) (browserosstate-retired bs)
+                         (browserosstate-next-nav-id bs) (browserosstate-next-gesture-id bs)
+                         (browserosstate-token-seed bs) (browserosstate-clip-grants bs) su1)))))))))
+
+  ;; Chrome-brokered one-shot clipboard grant bound to (dom, gen, origin, op, arg_hash, gesture_id).
+  ;; Enforces CAP_CLIPBOARD_W / CAP_CLIPBOARD_R in active TabPolicy (H5 fix).
+  (def os-browser-grant-clipboard ((bs BrowserOsState) (slot str) (op str) (arg-hash str))
+      -> (res/Result (pair BrowserOsState str) str)
+    (let ((tp (get-or (browserosstate-policies bs) slot nil)))
+      (cond
+        ((null tp) (res/Err "ERR_POLICY: no active TabPolicy for clipboard grant"))
+        ((and (equal op "write") (= (fxand (tabpolicy-cap-mask tp) (lim/CAP-CLIPBOARD-W)) 0))
+         (res/Err "ERR_CAP_DENIED: tab lacks CAP_CLIPBOARD_W"))
+        ((and (equal op "read") (= (fxand (tabpolicy-cap-mask tp) (lim/CAP-CLIPBOARD-R)) 0))
+         (res/Err "ERR_CAP_DENIED: tab lacks CAP_CLIPBOARD_R"))
+        ((not (or (equal op "write") (equal op "read")))
+         (res/Err "ERR_ARG: clipboard op must be write or read"))
+        (t
+         (let* ((gid (browserosstate-next-gesture-id bs))
+                (gkey (cat "clip-" (str gid)))
+                (cg (make-clipgrant slot (tabpolicy-gen tp) (u/origin-to-str (tabpolicy-origin tp)) op arg-hash gid nil))
+                (bs1 (make-browserosstate (browserosstate-kst bs) (browserosstate-policies bs)
+                       (browserosstate-inflight bs) (browserosstate-retired bs)
+                       (browserosstate-next-nav-id bs) (+ gid 1) (browserosstate-token-seed bs)
+                       (put (browserosstate-clip-grants bs) gkey cg) (browserosstate-storage-used bs))))
+           (res/Ok (cons bs1 gkey)))))))
+
+  ;; Consume a chrome-brokered one-shot clipboard grant (verifies active TabPolicy + origin + gen + arg_hash; second use ERR_REVOKED).
+  (def os-browser-consume-clipboard ((bs BrowserOsState) (slot str) (gen i64) (op str) (arg-hash str) (gkey str))
+      -> (res/Result BrowserOsState str)
+    (let ((cg (get-or (browserosstate-clip-grants bs) gkey nil))
+          (tp (get-or (browserosstate-policies bs) slot nil)))
+      (cond
+        ((null cg) (res/Err "ERR_PERM: unknown clipboard grant"))
+        ((null tp) (res/Err "ERR_POLICY: no active TabPolicy"))
+        ((clipgrant-used cg) (res/Err "ERR_REVOKED: one-shot clipboard grant already consumed"))
+        ((or (not (equal (clipgrant-dom cg) slot)) (not (= (clipgrant-gen cg) gen))
+             (not (= (tabpolicy-gen tp) gen))
+             (not (equal (clipgrant-origin cg) (u/origin-to-str (tabpolicy-origin tp))))
+             (not (equal (clipgrant-op cg) op)) (not (equal (clipgrant-arg-hash cg) arg-hash)))
+         (res/Err "ERR_PERM: clipboard grant principal/origin/op/arg mismatch"))
+        (t
+         (let* ((cg2 (make-clipgrant (clipgrant-dom cg) (clipgrant-gen cg) (clipgrant-origin cg)
+                       (clipgrant-op cg) (clipgrant-arg-hash cg) (clipgrant-gesture-id cg) t))
+                (bs1 (make-browserosstate (browserosstate-kst bs) (browserosstate-policies bs)
+                       (browserosstate-inflight bs) (browserosstate-retired bs)
+                       (browserosstate-next-nav-id bs) (browserosstate-next-gesture-id bs)
+                       (browserosstate-token-seed bs) (put (browserosstate-clip-grants bs) gkey cg2)
+                       (browserosstate-storage-used bs))))
+           (res/Ok bs1))))))
+
+  ;; Derive a real AlienOS kernel CAP_FLAG_ONESHOT (flags=1, strips BOTH G=32 and K=64) VFS read slot for CAP_FILE_OPEN.
+  (def os-browser-derive-file-oneshot ((bs BrowserOsState) (target-slot str) (canon-path str))
+      -> (res/Result (pair BrowserOsState str) str)
+    (let* ((kst (browserosstate-kst bs))
+           (pslot (find-cap-slot kst "chrome" "vfs-root" 32)))
+      (if (= (len pslot) 0)
+        (res/Err "ERR_RIGHTS: chrome lacks G capability on vfs-root")
+        (let* ((pc (r/ref-principal-of kst "chrome"))
+               ;; Request R (1) with flags=1 (CAP_FLAG_ONESHOT) and exact path argument.
+               (tr (life/ref-trap kst pc "cap_derive" (vec pslot target-slot 1 1 canon-path canon-path))))
+          (if (not (at tr 1))
+            (res/Err (str (at tr 2)))
+            (res/Ok (cons (with-kst bs (at tr 0)) (str (at tr 2)))))))))
+
+  ;; Staged Worker transfer policy wrapper over verify_sec/sec-frame-step with full precondition guards (M5 fix):
+  ;; enforces pre-detach-only abort, confirmed-detach-only commit, and verified OP-STAGE-QUARANTINE (5 -> 6) on detach failure.
+  (def os-browser-staged-check ((frame-state i64) (owner-gen i64) (caller-gen i64)
+                                (postmsg-started bool) (detached bool) (want-abort bool)) -> (res/Result i64 str)
+    (cond
+      ((or (< frame-state 0) (> frame-state 6) (< owner-gen 0) (> owner-gen 1000000000)
+           (< caller-gen 0) (> caller-gen 1000000000))
+       (res/Err "ERR_ARG: staged check parameters outside verified kernel range"))
+      ((and want-abort postmsg-started)
+       (res/Err "ERR_STATE: ipc_abort_move strictly forbidden once external transfer has begun"))
+      (want-abort
+       (let ((s1 (vs/sec-frame-step frame-state owner-gen caller-gen (vs/OP-STAGE-ABORT))))
+         (if (< s1 0) (res/Err "ERR_STATE: invalid staged abort transition") (res/Ok s1))))
+      ((and postmsg-started (not detached))
+       (let* ((sq (vs/sec-frame-step frame-state owner-gen caller-gen (vs/OP-STAGE-QUARANTINE)))
+              (sr (if (= sq (vs/FRAME-QUARANTINED))
+                    (vs/sec-frame-step sq owner-gen caller-gen (vs/OP-CRASH-RECLAIM))
+                    sq)))
+         (res/Err (cat "ERR_DETACH_FAILED: quarantined(state=" (str sq) ")->reclaimed(state=" (str sr) ")"))))
+      (t
+       (let ((s1 (vs/sec-frame-step frame-state owner-gen caller-gen (vs/OP-STAGE-COMMIT-OK))))
+         (if (< s1 0) (res/Err "ERR_STATE: invalid staged commit transition") (res/Ok s1))))))
+
+  ;; Persist a StorageSnapshot to AlienOS VFS strictly beneath `/browser/profiles/<name>.alst` (chrome-only!).
+  (def os-browser-storage-save-vfs ((v (map str any)) (caller-dom str) (path str) (snap bstor/StorageSnapshot))
+      -> (res/Result (map str any) str)
+    (cond
+      ((not (equal caller-dom "chrome"))
+       (res/Err "ERR_RIGHTS: only trusted chrome domain may persist profile snapshots"))
+      ((or (not (bstor/storage-vfs-path-valid? path))
+           (not (vfs/os-vfs-canon-p path))
+           (not (vfs/os-vfs-under-p path "/browser/profiles")))
+       (res/Err "ERR_STORAGE_VFS_PATH: snapshot path must be /browser/profiles/<name>.alst"))
+      (t
+       (match (bstor/storage-encode-snapshot snap)
+         ((res/Err e) (res/Err e))
+         ((res/Ok blob)
+          (let* ((st-res (vfs/os-vfs-stat v path))
+                 (exists? (vec-ref st-res 0))
+                 (meta (if exists? (vec-ref st-res 1) nil))
+                 (rev (if (and exists? (mapp meta)) (get-or meta "rev" 0) 0))
+                 (wr (vfs/os-vfs-write v path blob rev (not exists?))))
+            (if (vec-ref wr 0)
+              (res/Ok (vec-ref wr 2))
+              (res/Err (cat "ERR_STORAGE_VFS_WRITE: " (str (vec-ref wr 1)))))))))))
+
+  ;; Load and CRC-verify a StorageSnapshot from AlienOS VFS strictly beneath `/browser/profiles/<name>.alst` (chrome-only!).
+  (def os-browser-storage-load-vfs ((v (map str any)) (caller-dom str) (path str))
+      -> (res/Result bstor/StorageSnapshot str)
+    (cond
+      ((not (equal caller-dom "chrome"))
+       (res/Err "ERR_RIGHTS: only trusted chrome domain may load profile snapshots"))
+      ((or (not (bstor/storage-vfs-path-valid? path))
+           (not (vfs/os-vfs-canon-p path))
+           (not (vfs/os-vfs-under-p path "/browser/profiles")))
+       (res/Err "ERR_STORAGE_VFS_PATH: snapshot path must be /browser/profiles/<name>.alst"))
+      (t
+       (let ((rd (vfs/os-vfs-read v path)))
+         (if (vec-ref rd 0)
+           (let ((raw (str (vec-ref rd 1))))
+             (if (fx> (len raw) 16777216)
+               (res/Err "ERR_STORAGE_SNAP: VFS snapshot exceeds 16 MiB ceiling")
+               (bstor/storage-decode-snapshot raw)))
+           (res/Err (cat "ERR_STORAGE_VFS_READ: " (str (vec-ref rd 1))))))))))

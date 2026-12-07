@@ -24,7 +24,7 @@
 ;;;       when total VRAM is below 120 GB (so the failure is guaranteed; [SKIP] on larger devices), in-place
 ;;;       mutation of a bound input; with --perf the perf report (TOPK_F32 B = 1..12, N = 100,000, K = 100 vs
 ;;;       the CPU path; multi-input DLRM-style and jagged HSTU PLAN_RUN staged vs bound).
-;;;   (6) --asan: ASan + UBSan -Werror daemon (the compiler exp.san_probe finds: ALIEN_ML_SAN_CC, ALIEN_ML_SANITIZER_CC,
+;;;   (6) --asan: ASan + UBSan -Werror daemon (the compiler san_probe finds: ALIEN_ML_SAN_CC, ALIEN_ML_SANITIZER_CC,
 ;;;       clang, gcc, cc; [SKIP] when none links the sanitizers) re-running gates (3) and (4), with the C harness built
 ;;;       by the same sanitizer compiler.
 ;;; Options, each a flag of the built binary or an environment variable set to 1: --skip-gpu
@@ -41,10 +41,10 @@
 ;;;   [ALIEN_ML_SKIP_GPU=1] build/alien -O1 --lib-dir lib --file tests/ml/m13_gpu_plan_perf_test.aln --run xa-cli-main
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m13_gpu_plan_perf_test.aln --out-elf /tmp/m13_perf &&
 ;;;     /tmp/m13_perf --call xa-cli-main -- --asan
-(import exp.ml.runtime :as rt)
-(import exp.sh :as sh)
-(import exp.san_probe :as sp)
-(import exp.str :as s)
+(import ml.runtime :as rt)
+(import sh :as sh)
+(import san_probe :as sp)
+(import str :as s)
 
 ;; Raises a tagged error when ok is false.
 (def- check ((label str) (ok bool)) -> bool !io
@@ -1272,7 +1272,7 @@
              (_s4 (expect-ok "stop" (rt/rt-stop gpub))))
         t))))
 
-;; Gate 6: ASan + UBSan -Werror daemon on the CPU and mock CUDA gates, built with the compiler exp.san_probe proves can
+;; Gate 6: ASan + UBSan -Werror daemon on the CPU and mock CUDA gates, built with the compiler san_probe proves can
 ;; build and run sanitized programs ([SKIP] when none can); a build error in the sanitized daemon fails.
 (def- asan-gate! ((dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let ((clang (let ((c (sp/san-cc-or-skip! 'asan-ubsan nil "ASan gate"))) (if (stringp c) c ""))))

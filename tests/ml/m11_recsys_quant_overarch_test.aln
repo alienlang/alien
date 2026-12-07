@@ -7,12 +7,12 @@
 ;;;   flock -o /tmp/alien-swarm/gpu1.lock env CUDA_VISIBLE_DEVICES=1 \
 ;;;     ./build/alien-run --lib-dir lib tests/ml/m11_recsys_quant_overarch_test.aln
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.runtime :as rt)
-(import exp.ml.recsys_quant_overarch :as rq)
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.runtime :as rt)
+(import ml.recsys_quant_overarch :as rq)
 
 ;; Raises a tagged failure if ok is false.
 (def- check ((label str) (ok bool)) -> bool !io

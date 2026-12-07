@@ -2,7 +2,7 @@
 (module density_acr_workers
   (export measure-density measure-density-one measure-density-four measure-storm)
   (import acr_supervisor :as sup)
-  (import exp.str :as s)
+  (import str :as s)
 
   ;; Reject incomplete or duplicate barrier events rather than reporting partial timings.
   (def- check ((condition bool) (message str)) -> nil

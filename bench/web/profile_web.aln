@@ -10,9 +10,9 @@
 ;;;   SKIP_PERF_REC=0     Set to 1 to skip perf record pass
 
 (import result :as res)
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.prof :as prof)
+(import sh :as sh)
+(import str :as s)
+(import prof :as prof)
 
 ;; ===========================================================================
 ;; Pure Parsing, Formatting & BTBL Symbolization Helpers
@@ -238,7 +238,7 @@
                                   "")))
              (if (fx= (at r3 0) 0) 0 (progn (print-err (at r3 2)) 1)))))))))
 
-;; Load BTBL symbol table from bench_web_alien directly via exp.prof/elf-symtab without aborting on failure.
+;; Load BTBL symbol table from bench_web_alien directly via prof/elf-symtab without aborting on failure.
 (def- load-btbl-syms ((work-dir str)) -> (vec (pair i64 str)) (!io !fs-ro !try)
   (let* ((bin (sh/path-join work-dir "bench_web_alien"))
          (img (sh/read-file-or bin nil)))

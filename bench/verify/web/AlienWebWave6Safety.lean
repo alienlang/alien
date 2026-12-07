@@ -7,7 +7,7 @@
 
 namespace AlienWebWave6Safety
 
-/-! ## W6-M1. SSRF IP classifier soundness (`lib/exp/web/webhook_core.aln`, `lib/exp/cidr.aln`)
+/-! ## W6-M1. SSRF IP classifier soundness (`lib/web/webhook_core.aln`, `lib/cidr.aln`)
 
 Addresses are naturals (IPv4 < 2^32, IPv6 < 2^128). The classifier is a first-match table of
 non-global CIDR blocks; anything unmatched is `global`. IPv4-mapped IPv6 (`::ffff:0:0/96`) is
@@ -518,9 +518,9 @@ theorem dial_witness :
 
 end SsrfIpClassifierSoundness
 
-/-! ## W6-M2. Webhook dual-key replay soundness (`lib/exp/web/webhook_core.aln`)
+/-! ## W6-M2. Webhook dual-key replay soundness (`lib/web/webhook_core.aln`)
 
-The signed message is `id "." decimal(t) "." payload`. HMAC-SHA256 and `exp.crypto/ct-eq` are
+The signed message is `id "." decimal(t) "." payload`. HMAC-SHA256 and `crypto/ct-eq` are
 boundary assumptions: `mac` is an arbitrary function and `ctEq` is byte equality. The theorems
 prove freshness and MAC authenticity of an accepted request; replay prevention across the
 freshness window and the retry/DLQ horizon is the receiver-side durable deduplication on
@@ -642,7 +642,7 @@ def liveKeys (ks : KeySet) (now : Nat) : List Bytes :=
     | some p => if now ≤ ks.previousExpires then [p] else []
     | none => []
 
--- Boundary: `exp.crypto/ct-eq` decides byte equality in constant time.
+-- Boundary: `crypto/ct-eq` decides byte equality in constant time.
 def ctEq (a b : Bytes) : Bool := a == b
 
 -- Eager `fxor`-style accumulation over every (tag, key) pair: no short-circuit on the first hit.
@@ -778,7 +778,7 @@ theorem verify_witness (mac : Bytes → Bytes → Bytes) :
 
 end WebhookDualKeyReplaySoundness
 
-/-! ## W6-M3. Telemetry cardinality bound (`lib/exp/mvc/telemetry_core.aln`, `lib/exp/web/otel.aln`)
+/-! ## W6-M3. Telemetry cardinality bound (`lib/mvc/telemetry_core.aln`, `lib/web/otel.aln`)
 
 Method and status are normalized BEFORE `otel-record-req`; the route label is the matched
 `RouteDoc.pattern` or `"__unmatched__"` and never the raw path. The `otel` HTTP table holds at most
@@ -1107,7 +1107,7 @@ theorem series_witness :
 
 end TelemetryCardinalityBound
 
-/-! ## W6-M4. Mail header CRLF safety (`lib/exp/mvc/mail_core.aln`)
+/-! ## W6-M4. Mail header CRLF safety (`lib/mvc/mail_core.aln`)
 
 Bytes are naturals. RFC 2047 encoding of a non-ASCII `Subject` is a boundary: `mail-render` receives
 already-folded segments, and the final universal check re-verifies EVERY rendered header line
@@ -1466,7 +1466,7 @@ theorem render_witness :
 
 end MailHeaderCrlfSafety
 
-/-! ## W6-M5. Upload key and symlink containment (`lib/exp/mvc/storage_core.aln`, `storage.aln`, `model.aln`)
+/-! ## W6-M5. Upload key and symlink containment (`lib/mvc/storage_core.aln`, `storage.aln`, `model.aln`)
 
 Keys are `(namespace, sha256-hex, gen-id)` with the path `<ns>/<sha[0..2]>/<sha[2..4]>/<sha>-<gen>`.
 `gen-id` is the 16-digit lowercase hex rendering of the atomic monotonic per-tenant `next-blob-gen`
@@ -1911,7 +1911,7 @@ theorem key_witness : keyOK ⟨bs "t-42", List.replicate 64 97, genId 5⟩ = tru
 
 end UploadKeySymlinkContainment
 
-/-! ## W6-M6. Drain state machine termination (`lib/exp/mvc/app_unified.aln`, `transport_core.aln`, ...)
+/-! ## W6-M6. Drain state machine termination (`lib/mvc/app_unified.aln`, `transport_core.aln`, ...)
 
 Discrete millisecond clock. The lifecycle machine `Running -> Draining -> Teardown` answers new requests
 with HTTP `503` in Phase A (`Draining`) and only lets `inflight` fall, up to `drain-grace-ms`; `tls_split`
@@ -2371,7 +2371,7 @@ theorem graceful_witness :
 
 end DrainStateMachineTermination
 
-/-! ## W6-M7. Unified nonce allocator disjointness (`lib/exp/mvc/app.aln`, `transport_core.aln`)
+/-! ## W6-M7. Unified nonce allocator disjointness (`lib/mvc/app.aln`, `transport_core.aln`)
 
 `GateCmd` hands disjoint `(UnifiedNonceGrant slot=65534 base count=4096 epoch-tag)` blocks to `K = 4`
 unexported `UnifiedNonceIssuer` shards; each shard dispenses `seq = next-seq` and advances it BEFORE

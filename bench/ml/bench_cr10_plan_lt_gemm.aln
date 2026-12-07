@@ -1,7 +1,7 @@
 ;;; bench/ml/bench_cr10_plan_lt_gemm.aln -- CR10-W1 A100 benchmark: POP_LT_GEMM plan op vs unfused GEMM epilogues.
 ;;;
 ;;; One CUDA daemon (ALIEN_ML_PLAN_CGRAPH=1: every PLAN_RUN step replays one auto-captured CUDA Graph) runs each
-;;; workload as an unfused plan and as the plan exp.ml.plan_lt_fuse rewrites into LT_GEMM ops, in ABBA rounds
+;;; workload as an unfused plan and as the plan ml.plan_lt_fuse rewrites into LT_GEMM ops, in ABBA rounds
 ;;; (median wall time per PLAN_RUN step, one RPC included). Every fused result is first checked against the
 ;;; unfused result (fail-closed, BF16 tolerance):
 ;;;   flagship  the CR8 Flagship-shaped BF16 infer stack (B 256 sequences of 128 tokens, D 256 = 4 heads x 64,
@@ -16,19 +16,19 @@
 ;;;      (steps per measurement, default 20), ALIEN_BENCH_PARTS (comma list of flagship, mlp; default all),
 ;;;      ALIEN_BENCH_OUT (optional JSON results path).
 
-(import exp.ml.runtime :as rt)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.mixed_precision :as mp)
-(import exp.ml.exec_rt :as xr)
-(import exp.ml.plan_lt_fuse :as plf)
-(import exp.ml.cuda_ln_warp :as lw)
-(import exp.ml.fuse_rt_util :as fru)
-(import exp.ml.gpu_ir :as ir)
-(import exp.ml.gpu_fe :as fe)
-(import exp.ml.gpu_verify :as gv)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.mixed_precision :as mp)
+(import ml.exec_rt :as xr)
+(import ml.plan_lt_fuse :as plf)
+(import ml.cuda_ln_warp :as lw)
+(import ml.fuse_rt_util :as fru)
+(import ml.gpu_ir :as ir)
+(import ml.gpu_fe :as fe)
+(import ml.gpu_verify :as gv)
+(import sh :as sh)
+(import str :as s)
 
 ;; Fails the benchmark with a label.
 (def- check ((label str) (pass bool)) -> bool

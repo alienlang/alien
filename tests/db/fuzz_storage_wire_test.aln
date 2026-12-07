@@ -2,11 +2,11 @@
 
 (import result :as res)
 (import acr_pg :as pg)
-(import exp.str :as text)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.db.wal :as wal)
-(import exp.testkit :as tk)
+(import str :as text)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.wal :as wal)
+(import testkit :as tk)
 
 ;; Advance the test PRNG while staying inside the signed i61 range.
 (def- rng ((s i64)) -> i64

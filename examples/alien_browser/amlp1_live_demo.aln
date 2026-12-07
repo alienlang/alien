@@ -11,14 +11,14 @@
 
 (import result :as res)
 (import acr_ws :as ws)
-(import exp.browser.verify_sec :as vs)
-(import exp.browser.limits :as lim)
-(import exp.browser.sec_url :as u)
-(import exp.browser.aml_ast :as ast)
-(import exp.browser.aml_parse :as ap)
-(import exp.browser.aml_patch :as patch)
-(import exp.browser.net_cache :as nc)
-(import exp.browser.net_live :as nl)
+(import browser.verify_sec :as vs)
+(import browser.limits :as lim)
+(import browser.sec_url :as u)
+(import browser.aml_ast :as ast)
+(import browser.aml_parse :as ap)
+(import browser.aml_patch :as patch)
+(import browser.net_cache :as nc)
+(import browser.net_live :as nl)
 
 (def- hex-ch ((n i64)) -> i64
   (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))

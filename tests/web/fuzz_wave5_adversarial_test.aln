@@ -1,5 +1,5 @@
 ;;; tests/web/fuzz_wave5_adversarial_test.aln -- Deterministic adversarial fuzz + regression suite for AlienWeb Wave 5
-;;; Seeded (xorshift64) fuzzing and hand-built hostile inputs against exp.web.{proxy,unified,openapi,oidc,upload,
+;;; Seeded (xorshift64) fuzzing and hand-built hostile inputs against web.{proxy,unified,openapi,oidc,upload,
 ;;; html,server}: trusted-proxy spoofing, hop-by-hop chains, RFC 9112 head smuggling, Alt-Svc injection, explorer
 ;;; XSS, OIDC algorithm confusion and clock-skew boundaries, multipart framing split at every byte, filename
 ;;; traversal, SafeHtml URL/escape differentials and the exact byte cap, plus live DrainCoord / ProxyPool leak checks.
@@ -9,15 +9,15 @@
 
 (import result :as res)
 (import acr_net :as net)
-(import exp.crypto :as crypto)
-(import exp.web.types :as wt)
-(import exp.web.html :as html)
-(import exp.web.upload :as up)
-(import exp.web.server :as srv)
-(import exp.web.proxy :as proxy)
-(import exp.web.unified :as uni)
-(import exp.web.openapi :as oa)
-(import exp.web.oidc :as oidc)
+(import crypto :as crypto)
+(import web.types :as wt)
+(import web.html :as html)
+(import web.upload :as up)
+(import web.server :as srv)
+(import web.proxy :as proxy)
+(import web.unified :as uni)
+(import web.openapi :as oa)
+(import web.oidc :as oidc)
 
 ;; Fail immediately with the probe label when a check does not hold.
 (def- chk ((label str) (ok bool)) -> bool
@@ -93,7 +93,7 @@
       (rand-str x1 (fx- k 1) tv (strbuf-push-str! sb (at tv (rng-pick x1 (len tv))))))))
 
 ;; ---------------------------------------------------------------------------
-;; 1. exp.web.proxy: strict IP/CIDR/authority parsing and trusted-proxy spoofing
+;; 1. web.proxy: strict IP/CIDR/authority parsing and trusted-proxy spoofing
 ;; ---------------------------------------------------------------------------
 
 ;; Synthetic proxied request from peer with headers hs.
@@ -238,7 +238,7 @@
       (fuzz-upstream-headers (cdr v1) (fx- n 1) tv (fx+ acc 1)))))
 
 ;; ---------------------------------------------------------------------------
-;; 2. exp.web.server: RFC 9112 head parsing (CL/TE desync, obs-fold, bare CR/LF, duplicate framing)
+;; 2. web.server: RFC 9112 head parsing (CL/TE desync, obs-fold, bare CR/LF, duplicate framing)
 ;; ---------------------------------------------------------------------------
 
 ;; Parse a raw request head (everything up to the first CRLFCRLF), or Err 400 when there is none.
@@ -322,7 +322,7 @@
       (fuzz-h1-heads (cdr v) (fx- n 1) tv (fx+ acc 1)))))
 
 ;; ---------------------------------------------------------------------------
-;; 3. exp.web.unified Alt-Svc formatting and exp.web.openapi explorer / client escaping
+;; 3. web.unified Alt-Svc formatting and web.openapi explorer / client escaping
 ;; ---------------------------------------------------------------------------
 
 ;; Alt-Svc bounds and the never-clobber rule (case-insensitive caller header wins).
@@ -374,7 +374,7 @@
       (fuzz-openapi (cdr u1) (fx- n 1) tv (fx+ acc 4)))))
 
 ;; ---------------------------------------------------------------------------
-;; 4. exp.web.oidc: algorithm confusion, header key material and exact clock-skew boundaries
+;; 4. web.oidc: algorithm confusion, header key material and exact clock-skew boundaries
 ;; ---------------------------------------------------------------------------
 
 ;; Base64url without padding.
@@ -461,7 +461,7 @@
     14))
 
 ;; ---------------------------------------------------------------------------
-;; 5. exp.web.upload: filename traversal, boundary framing and split-at-every-byte streaming
+;; 5. web.upload: filename traversal, boundary framing and split-at-every-byte streaming
 ;; ---------------------------------------------------------------------------
 
 ;; Hostile Content-Disposition filenames are reduced to a safe basename (never empty for a non-empty input).
@@ -606,7 +606,7 @@
       (fuzz-multipart (cdr fname) (fx- n 1) tv (fx+ acc 3)))))
 
 ;; ---------------------------------------------------------------------------
-;; 6. exp.web.html: URL/escape differentials, exact 16 MiB cap and fragment admission
+;; 6. web.html: URL/escape differentials, exact 16 MiB cap and fragment admission
 ;; ---------------------------------------------------------------------------
 
 ;; Decode the five entities the escapers emit (inverse of attribute escaping for the safety oracle).

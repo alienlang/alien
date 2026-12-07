@@ -110,7 +110,7 @@ type rpcOk struct {
 
 const versionMsg = `invalid or missing jsonrpc version (expected "2.0")`
 
-// rpcOne mirrors exp.jsonrpc frame validation for the fixture's shapes, then runs the method handler.
+// rpcOne mirrors jsonrpc frame validation for the fixture's shapes, then runs the method handler.
 func rpcOne(v any, buf *bytes.Buffer) bool {
 	frame, ok := v.(map[string]any)
 	if !ok {

@@ -1,7 +1,7 @@
 // tests/web/wasm_rpc_e2e.mjs -- Live E2E test: pure-Alien wasm32-web .wasm client calling live ACR HTTP ALNR v1 server
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { createAlienRpcWasmClient } from '../../lib/exp/web/wasm_bridge.mjs';
+import { createAlienRpcWasmClient } from '../../lib/web/wasm_bridge.mjs';
 
 const [wasmPath, baseUrl, schemaHash] = process.argv.slice(2);
 if (!wasmPath || !baseUrl || !schemaHash) {

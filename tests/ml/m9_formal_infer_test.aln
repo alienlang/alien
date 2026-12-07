@@ -2,10 +2,10 @@
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m9_formal_infer_test.aln --run main
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.sjson :as sjson)
-(import exp.ml.kv_pager :as kp)
+(import str :as strx)
+(import sh :as sh)
+(import sjson :as sjson)
+(import ml.kv_pager :as kp)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and test harness utilities
@@ -181,8 +181,8 @@
 ;; Require all 35 M9 theorems, including the VNNI bias law.
 (def test-formal-proofs! () -> any (!io !exec)
   (let* ((env-pairs (lean-env-pairs))
-         (t-kv (verify-proof-module! "lib/exp/ml/verify_paged_kv.aln" 18 env-pairs))
-         (t-inf (verify-proof-module! "lib/exp/ml/verify_infer.aln" 17 env-pairs))
+         (t-kv (verify-proof-module! "lib/ml/verify_paged_kv.aln" 18 env-pairs))
+         (t-inf (verify-proof-module! "lib/ml/verify_infer.aln" 17 env-pairs))
          (tot (fx+ t-kv t-inf)))
     (assert-eq "total M9 Lean theorems" 35 tot)
     (print (cat "  [PASS] M9 formal proofs verified: " (str tot)

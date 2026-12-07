@@ -9,10 +9,10 @@
 ;;; untouched (run make assemble afterwards; make templates does both); --check writes nothing and exits 1 when any
 ;;; committed shard is stale. src/xa_compiler_all.aln must be freshly assembled, since the generator compiles it.
 
-(import exp.str :as s)
-(import exp.cli :as cli)
-(import exp.sh :as sh)
-(import exp.testkit :as tk)
+(import str :as s)
+(import cli :as cli)
+(import sh :as sh)
+(import testkit :as tk)
 
 ;; Return the shard names in the order src/xa_air_rt_x64_tmpl.aln lists their tables; the generator's manifest must
 ;; agree, so adding or renaming a shard fails closed here instead of silently dropping routines.

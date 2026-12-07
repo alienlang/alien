@@ -7,14 +7,14 @@
 ;;; (B) A 4,500-op training-style plan: before = eager execution with the generated kernels (what a
 ;;;     plan above the former 2,048-op pool cap ran as), after = one captured CUDA Graph with tiled sums.
 ;;; Use ALIEN_ML_CR5_GPU=1 only inside an exclusive GPU allocation; --self-test runs (B) on the CPU daemon.
-(import exp.bench :as bench)
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.ml.num :as num)
-(import exp.ml.runtime :as rt)
-(import exp.ml.plan_opt_rt :as po)
-(import exp.ml.cuda_ops :as cops)
-(import exp.ml.gpu_ir :as ir)
+(import bench :as bench)
+(import sh :as sh)
+(import str :as s)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.plan_opt_rt :as po)
+(import ml.cuda_ops :as cops)
+(import ml.gpu_ir :as ir)
 
 ;; Stops on a daemon error instead of timing a failed call.
 (def- ok ((r (pair sym any))) -> any

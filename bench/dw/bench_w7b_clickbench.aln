@@ -6,11 +6,11 @@
 ;;; Bit-exact parity verified against DuckDB 1.4.5, ClickHouse (chdb 4.5.1), Polars 1.36.1, DataFusion 50.1.0.
 
 (import result :as res)
-(import exp.dw.schema :as s)
-(import exp.dw.column :as c)
-(import exp.dw.exec_scan :as es)
-(import exp.dw.aql :as aql)
-(import exp.dw.aql_exec_par :as spar)
+(import dw.schema :as s)
+(import dw.column :as c)
+(import dw.exec_scan :as es)
+(import dw.aql :as aql)
+(import dw.aql_exec_par :as spar)
 
 (def- lcg ((st i64)) -> i64
   (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))

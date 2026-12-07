@@ -14,7 +14,7 @@ Round-1 and Round-2 review finding (Section 16 maps each one).
 | T18F1 | `2efdda55b` | x86-64 SSE SIB `movsd` / `movss`, plain-vector loop proofs, untyped `def-` record-kind inference |
 | T18F2 | `9a1899d2a` | unordered `map-fold`, single-pass HAMT `equal`, `--acr` macro-cache fix |
 | T19 Track 1 | `e8bc9f371` | record patterns, `:opt` defaults and `if-some` / `when-some` in the ACR, ML-serving and example sources |
-| T19 Track 2 | `6f128fd07` | read-only borrows and branch-merge FBIP joins across `lib/exp` |
+| T19 Track 2 | `6f128fd07` | read-only borrows and branch-merge FBIP joins across `lib/` |
 | T19 Track 3 | this revision | effect-trait and `dyn` showcases in `examples/`, the remaining Section 13 outcomes |
 
 Implementation notes: the five new compiler modules landed as `src/xa_comp_mpat.aln` (planned as `xa_comp_mac_pat`),
@@ -167,7 +167,7 @@ function; line numbers are given only where they help a reviewer find a site and
   `xa-mac-thread-bad-head-p`, `xae-thread-bad-head-p`, `xaf-thread-bad-head-p`, `xao-thread-bad-head-p` and
   `is_thread_bad_head`.
 - `if-some`, `when-some`, `if-match` and `when-match` occur in no `.aln` or `.md` file outside two HTTP header
-  string tables (`"if-match"` in `lib/acr_h2_hpack.aln` and `lib/exp/hpack.aln`, string literals) and the renderer
+  string tables (`"if-match"` in `lib/acr_h2_hpack.aln` and `lib/hpack.aln`, string literals) and the renderer
   helper names `xar-render-if-match-*`, which are unrelated function names.
 
 ### 1.4 Traits and effects
@@ -369,7 +369,7 @@ compile-time error naming the missing atom.
 | pattern head `record` | `match: unknown pattern head: record` unless an ADT variant named `record` exists (structs cannot take the name: `record` is in `xa-builtin-type-name-p`) | Builtin record pattern. `xa-mac-data-build-vmeta-in` adds `record` to its reserved set (`Data error: reserved variant name record`). Zero variants of that name exist in the repository. |
 | pattern head `:` | unknown head; a variant named `:` compiles; a struct cannot (`invalid type name :`) | Builtin type pattern; `:` joins the reserved variant names. |
 | `(x i64)` | struct or variant `x` with binder `i64` | Unchanged. The type pattern is `(: x i64)`, never `(x i64)`. |
-| `is`, `the`, `as` | legal struct and variant names; `(def is ...)` exists in `lib/exp/sql_parse.aln` | Not used by this wave. |
+| `is`, `the`, `as` | legal struct and variant names; `(def is ...)` exists in `lib/sql_parse.aln` | Not used by this wave. |
 | `if-some`, `when-some`, `if-match`, `when-match`, `pack-dyn` | unused (Section 1.3; `pack-dyn` occurs nowhere) | Compiler builtins. Added to `xa-umac-reserved-p`, `xao-macro-reserved-p`, `s0_is_reserved_macro_name` and the five `->>` bad-head mirrors. |
 | `if-let`, `when-let` | opt-in `lib/macros.aln` macros | Unchanged. |
 
@@ -1664,35 +1664,35 @@ compile-time and runtime performance round.
 | Target | Today | Port |
 |---|---|---|
 | `lib/acr_http.aln` (records since Wave-T16, `(record (:method str) ...)` at its request types) | route matching reads `(get req ':method)` / `(get req ':path)` field by field (15 lines of `get` / `get-or` on `req` / `opts`) | record patterns with literal `:method` sub-patterns; typed exhaustive dispatch over the request record union |
-| `lib/acr_h2.aln`, `lib/acr_observer.aln`, `lib/exp/mvc/app.aln`, `lib/exp/mvc/router.aln`, `lib/exp/ml/serve_gpu.aln` | `(get req ':k)` / `(get-or opts ':k d)` chains (8, 5, 13, 6 and 4 lines) | record patterns with `:opt` defaults |
-| `lib/exp/prop.aln` | `PropCand` is a hand-written closure record (`(test (fn () Verdict))`, `(show (fn () str))`, `(kids ...)`) | a `(trait (Candidate c) ...)` and `(dyn Candidate)`, one allocation per candidate instead of one per field closure |
-| `lib/exp/graph.aln` `(trait (Seq c) ...)`, `lib/exp/str.aln` `(trait (Ord a) ...)` / `(Convert a b)`, `lib/exp/ml/num_cast.aln` `(trait (Cast a b) ...)` | pure traits only | effect parameters where an impl wraps an effectful source (file-backed sequences), `dyn` where heterogeneous collections are needed |
-| `lib/exp/graphql_print.aln` (232 lines mentioning `!strbuf`), `lib/exp/browser/aml_bin_enc.aln` (150), `lib/exp/dns.aln` (148), `lib/exp/web/html.aln` (91) | read-only helpers take and return `!strbuf` or force a `let*` re-binding to keep in-place pushes | `&strbuf` parameters for the read-only helpers; separator pushes written through `if` joins (Section 6) |
-| `lib/exp/db/pager.aln` (267 lines mentioning unique vector types), `lib/exp/crypto_mlkem_ntt.aln` (160), `lib/exp/pathfind_road.aln` (143), `lib/exp/html5_dom.aln` (139), `lib/exp/html5_body.aln` (123), `lib/exp/graph.aln` (109) | readers either consume the `!vec` (forcing a copy or a `values` thread) or duplicate logic for shared and unique inputs | `(&vec T)` / `&i64-vec` reader helpers shared by both |
+| `lib/acr_h2.aln`, `lib/acr_observer.aln`, `lib/mvc/app.aln`, `lib/mvc/router.aln`, `lib/ml/serve_gpu.aln` | `(get req ':k)` / `(get-or opts ':k d)` chains (8, 5, 13, 6 and 4 lines) | record patterns with `:opt` defaults |
+| `lib/prop.aln` | `PropCand` is a hand-written closure record (`(test (fn () Verdict))`, `(show (fn () str))`, `(kids ...)`) | a `(trait (Candidate c) ...)` and `(dyn Candidate)`, one allocation per candidate instead of one per field closure |
+| `lib/graph.aln` `(trait (Seq c) ...)`, `lib/str.aln` `(trait (Ord a) ...)` / `(Convert a b)`, `lib/ml/num_cast.aln` `(trait (Cast a b) ...)` | pure traits only | effect parameters where an impl wraps an effectful source (file-backed sequences), `dyn` where heterogeneous collections are needed |
+| `lib/graphql_print.aln` (232 lines mentioning `!strbuf`), `lib/browser/aml_bin_enc.aln` (150), `lib/dns.aln` (148), `lib/web/html.aln` (91) | read-only helpers take and return `!strbuf` or force a `let*` re-binding to keep in-place pushes | `&strbuf` parameters for the read-only helpers; separator pushes written through `if` joins (Section 6) |
+| `lib/db/pager.aln` (267 lines mentioning unique vector types), `lib/crypto_mlkem_ntt.aln` (160), `lib/pathfind_road.aln` (143), `lib/html5_dom.aln` (139), `lib/html5_body.aln` (123), `lib/graph.aln` (109) | readers either consume the `!vec` (forcing a copy or a `values` thread) or duplicate logic for shared and unique inputs | `(&vec T)` / `&i64-vec` reader helpers shared by both |
 | `examples/traits_demo.aln`, `examples/macros_demo.aln` | Wave-T9C / T11 / T15 showcases; `if-let` via `(import macros)` | an effect-trait and `dyn` section; a typed-match and `if-some` section, wired into `make examples` |
 
 ### 13.1 Porting Status
 
 - **Track 1** (`e8bc9f371`): record patterns, `:opt` defaults and `if-some` / `when-some` in `lib/acr_http.aln`,
-  `lib/acr_h2.aln`, `lib/acr_observer.aln`, `lib/exp/ml/serve_gpu.aln` and `examples/ml/serve_llm.aln`, plus the
-  typed-match and `if-some` section of `examples/macros_demo.aln`. `lib/exp/mvc/app.aln` and `lib/exp/mvc/router.aln`
+  `lib/acr_h2.aln`, `lib/acr_observer.aln`, `lib/ml/serve_gpu.aln` and `examples/ml/serve_llm.aln`, plus the
+  typed-match and `if-some` section of `examples/macros_demo.aln`. `lib/mvc/app.aln` and `lib/mvc/router.aln`
   keep their `get` / `get-or` chains.
-- **Track 2** (`6f128fd07`): `&` reader parameters and branch-merge joins in `lib/exp/graph.aln`,
-  `lib/exp/pathfind_road.aln`, `lib/exp/search_limits.aln`, `lib/exp/graphql_print.aln`, `lib/exp/dns.aln` and
-  `lib/exp/web/html.aln`. The other borrow targets in the table above are not ported yet.
+- **Track 2** (`6f128fd07`): `&` reader parameters and branch-merge joins in `lib/graph.aln`,
+  `lib/pathfind_road.aln`, `lib/search_limits.aln`, `lib/graphql_print.aln`, `lib/dns.aln` and
+  `lib/web/html.aln`. The other borrow targets in the table above are not ported yet.
 - **Track 3**: `examples/traits_demo.aln` gains a Wave-T18B section (an effect-polymorphic `(trait (Store s !e))`
   with a pure `MemStore`, an effect-preserving `(Layered s)` impl, the generic `fetch-or`, and heterogeneous
   `(dyn Show)` and `(dyn Store)` lists) that still runs under `--strict-types --caps none`, `--sandbox` and
   `--safe-jit`. The effectful `!fs-ro` `FileStore` instance lives in the companion `examples/traits_fs_demo.aln`,
   because `--caps none` refuses every capability-declaring function in a module. `tests/regress/t19_traits_demos_ok`
   runs both under their capability bounds.
-- **`lib/exp/prop.aln` stays on its closure record.** A `(trait (Candidate c))` / `(dyn Candidate)` port compiles
+- **`lib/prop.aln` stays on its closure record.** A `(trait (Candidate c))` / `(dyn Candidate)` port compiles
   and keeps the suite digest in every mode, but it is not backward compatible. Every `dyn` type carries a definite
   effect claim, so a `PropCase` (whose tree function returns the trait object) no longer accepts an untyped value,
   and untyped callers such as `tools/scripts/alien-prop.aln` fail to compile. Packing a `(RoseCand a)` receiver
   also needs a `:where (Candidate (RoseCand a))` template whose type argument every call site can infer. On the
   property suite it allocated 0.05% fewer bytes and ran about 3% slower, so the closure record stays.
-- **`lib/exp/graph.aln`, `lib/exp/str.aln`, `lib/exp/ml/num_cast.aln` keep pure traits.** No impl wraps an
+- **`lib/graph.aln`, `lib/str.aln`, `lib/ml/num_cast.aln` keep pure traits.** No impl wraps an
   effectful source, and adding an effect parameter to an exported trait rejects the constraint shorthand
   (`(c Seq)`, `(a Ord)`) that pure callers may use (rule 10 of Section 3.2). `Ord` (binary `Self`), `Convert` and
   `Cast` (two type parameters) are not object safe, and no caller needs a heterogeneous `Seq` collection.

@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-(import exp.sh :as sh)
+(import sh :as sh)
 
 ;; Explicit source list avoids linking any incidental files added under core/.
 (def- core-srcs () -> (list str)

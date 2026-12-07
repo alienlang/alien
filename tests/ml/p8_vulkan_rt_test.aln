@@ -1,10 +1,10 @@
 #!/usr/bin/env alien-run
 ;;; End-to-end Vulkan staging through the daemon and dlopen FFI, with CPU parity and missing-ICD checks.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.ml.runtime :as rt)
-(import exp.ml.metal_rt :as mtl)
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime :as rt)
+(import ml.metal_rt :as mtl)
 
 ;; Treats transport and server failures as test failures with the original diagnostic.
 (def- ok! ((r (pair sym any))) -> any

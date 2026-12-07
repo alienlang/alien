@@ -11,11 +11,11 @@
 ;;;   --mode bench --ckpt-dir DIR --batch B --seq S [--warmup 2] [--steps 5] [--lm-chunk 1024] [--graphs 1]
 ;;;       Benchmarks full 32L Llama-3.1-8B-Instruct W4A16 QLoRA training throughput (tok/s, ms/step, peak VRAM).
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.runtime :as rt)
-(import exp.ml.llama3_qlora :as ql)
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.llama3_qlora :as ql)
 
 ;; Raises a labelled error when a runtime result is not (ok . val).
 (def- must ((label str) (r (pair sym any))) -> any

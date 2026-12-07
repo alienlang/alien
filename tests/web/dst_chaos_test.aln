@@ -3,7 +3,7 @@
 ;;; disconnects, H2 handoffs, concurrent stop), LiveAdmissionController (mint/consume/bind/release/crash),
 ;;; CdcBroker (concurrent publishers, slow/crashing subscribers, stale resync acks, watermark recovery), and
 ;;; LeaseAuthority (acquire/add-reader/check/release/TTL/owner-crash/stop), asserting zero hangs, zero FD leaks,
-;;; and exact final accounting. Also self-checks the exp.web.proto session protocols (needs !actors caps).
+;;; and exact final accounting. Also self-checks the web.proto session protocols (needs !actors caps).
 ;;; Run under every DST scheduler seed:
 ;;;   for s in 1 42 1337 99999 314159; do
 ;;;     ALIEN_ACR_SIM_SEED=$s build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/dst_chaos_test.aln --run main
@@ -14,12 +14,12 @@
 (import acr_net :as net)
 (import acr_tls :as tls)
 (import acr_session :as sess)
-(import exp.web.types :as wt)
-(import exp.web.proto :as wp)
-(import exp.web.tls_split :as tsplit)
-(import exp.web.live :as live)
-(import exp.web.live_acr :as lacr)
-(import exp.web.data :as wdata)
+(import web.types :as wt)
+(import web.proto :as wp)
+(import web.tls_split :as tsplit)
+(import web.live :as live)
+(import web.live_acr :as lacr)
+(import web.data :as wdata)
 
 ;; Fail loudly with the violated invariant label.
 (def- chk ((label str) (ok bool)) -> bool
@@ -77,7 +77,7 @@
     ((:after 0) t)))
 
 ;; ---------------------------------------------------------------------------
-;; 1. Session protocol descriptors (exp.web.proto)
+;; 1. Session protocol descriptors (web.proto)
 ;; ---------------------------------------------------------------------------
 
 ;; All built-in protocols are dual-compatible and deadlock-free; mismatched or self-paired roles are rejected.
