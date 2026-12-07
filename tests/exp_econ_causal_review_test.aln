@@ -1,0 +1,85 @@
+;;; Numerical review regressions for separation, irrelevant instruments, and scale-sensitive statistics.
+(import result :as r)
+(import exp.econ_core :as e)
+(import exp.econ_causal :as c)
+(import exp.econ_scm :as scm)
+(import exp.econ_iv :as iv)
+(import exp.linalg_core :as m)
+
+;; Reject any accidental successful fit when the underlying statistic is undefined.
+(def- (rejected a) ((x (r/Result a str))) -> bool
+  (match x ((r/Err _) t) ((r/Ok _) nil)))
+
+;; A separable model has no unpenalized MLE even if the Newton decrement is tiny.
+(def separation () -> bool
+  (let* ((lim (e/econ-default-limits))
+         (x (f64-vec-from-list '(-2.0 -1.0 1.0 2.0)))
+         (y (f64-vec-from-list '(0.0 0.0 1.0 1.0)))
+         (q (f64-vec-from-list '(1.0 0.0 1.0 0.0 1.0 1.0 1.0 1.0)))
+         (z (f64-vec-from-list '(0.0 1.0 1.0 1.0))))
+    (and (rejected (c/econ-logit x y 1 0.0 1.0e-7 100 lim))
+         (rejected (c/econ-logit q z 2 0.0 1.0e-7 100 lim))
+         (r/ok-p (c/econ-logit x y 1 0.1 1.0e-7 100 lim))
+         (r/ok-p (c/econ-logit q z 2 0.1 1.0e-7 100 lim)))))
+
+;; Walsh columns have exactly zero sample relevance; roundoff is not identification.
+(def irrelevant () -> bool
+  (let* ((lim (e/econ-default-limits)) (empty (i64-vec-make 0 0))
+         (x (f64-vec-from-list '(1.0 1.0 1.0 -1.0 1.0 1.0 1.0 -1.0 1.0 1.0 1.0 -1.0 1.0 1.0 1.0 -1.0)))
+         (z (f64-vec-from-list '(1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 -1.0 1.0 1.0 -1.0
+                                 1.0 -1.0 1.0 1.0 -1.0 1.0 1.0 -1.0 -1.0 1.0 -1.0 -1.0)))
+         (y (f64-vec-from-list '(1.0 4.0 6.0 3.0 10.0 0.0 -2.0 5.0))))
+    (and (rejected (iv/econ-iv-2sls x y z 2 3 1 'hc0 empty lim))
+         (rejected (iv/econ-iv-gmm x y z 2 3 1 'hc0 empty lim))
+         (rejected (iv/econ-iv-liml x y z 2 3 1 0.0 'hc0 empty lim)))))
+
+;; Exact structural fits at several response scales leave no variance to studentize a J statistic.
+(def- perfect-at ((scale f64)) -> bool
+  (let* ((lim (e/econ-default-limits)) (empty (i64-vec-make 0 0))
+         (x (f64-vec-from-list '(1.0 1.0 1.0 2.0 1.0 -1.0 1.0 0.0 1.0 3.0 1.0 -4.0 1.0 6.0 1.0 5.0)))
+         (z (f64-vec-from-list '(1.0 1.0 3.0 1.0 2.0 0.0 1.0 -1.0 -2.0 1.0 0.0 0.0
+                                 1.0 3.0 2.0 1.0 -4.0 1.0 1.0 6.0 4.0 1.0 5.0 -3.0)))
+         (y (f64-vec-scale (f64-vec-from-list '(5.0 7.0 1.0 3.0 9.0 -5.0 15.0 13.0)) scale)))
+    (and (match (iv/econ-iv-2sls x y z 2 3 1 'hc1 empty lim)
+           ((r/Ok fit) (and (r/none-p (iv/econiv-j fit)) (r/none-p (iv/econiv-j-p fit))))
+           ((r/Err _) nil))
+         (match (iv/econ-iv-gmm x y z 2 3 1 'hc0 empty lim)
+           ((r/Ok _) nil)
+           ((r/Err err) (equal err "econ IV: singular GMM moment covariance"))))))
+
+;; Exercise both small and large response scales, in addition to ordinary units.
+(def perfect () -> bool
+  (and (perfect-at 1.0) (perfect-at 1.0e-8) (perfect-at 1.0e8)))
+
+;; The optimum of the same convex program is independent of the measurement unit.
+(def- scm-at ((scale f64)) -> bool
+  (let* ((x (f64-vec-scale (f64-vec-from-list '(1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0)) scale))
+         (y (f64-vec-scale (f64-vec-from-list '(0.25 0.125 0.625)) scale))
+         (v (f64-vec-scale (f64-vec-from-list '(0.5 -1.0 0.5)) scale)) (lim (e/econ-default-limits)))
+    (and (match (c/econ-synthetic-control x y 3 1.0e-12 100 lim)
+           ((r/Err _) nil)
+           ((r/Ok a)
+            (let ((w (scm/econsynthetic-weights a)))
+              (and (f64< (m/f64-abs (f64- (at w 0) 0.25)) 1.0e-12)
+                   (f64< (m/f64-abs (f64- (at w 1) 0.125)) 1.0e-12)
+                   (f64< (m/f64-abs (f64- (at w 2) 0.625)) 1.0e-12)
+                   (f64< (scm/econsynthetic-kkt a) 1.0e-12)))))
+         (match (c/econ-synthetic-control x v 3 1.0e-12 100 lim)
+           ((r/Err _) nil)
+           ((r/Ok a)
+            (let* ((w (scm/econsynthetic-weights a)) (rss (f64/ (f64/ (scm/econsynthetic-rss a) scale) scale)))
+              (and (f64< (m/f64-abs (f64- (at w 0) 0.5)) 1.0e-12) (f64= (at w 1) 0.0)
+                   (f64< (m/f64-abs (f64- (at w 2) 0.5)) 1.0e-12)
+                   (f64< (m/f64-abs (f64- rss 1.0)) 1.0e-12))))))))
+
+;; Include a region where unscaled squared gradients over- or under-shoot the tolerance.
+(def scaled-synthetic () -> bool
+  (and (scm-at 1.0e-10) (scm-at 1.0) (scm-at 1.0e8)))
+
+;; All native and emulated test modes require the same exact pass transcript.
+(def main () -> str
+  (cond ((not (separation)) (error "logit separation regression"))
+        ((not (irrelevant)) (error "IV relevance regression"))
+        ((not (perfect)) (error "IV zero structural variance regression"))
+        ((not (scaled-synthetic)) (error "synthetic-control scale regression"))
+        (t "ECON_REVIEW_OK separation irrelevant perfect scaled-synthetic ALL_TESTS_PASSED")))
