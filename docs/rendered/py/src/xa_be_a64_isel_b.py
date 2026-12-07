@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 88 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 89 fns, 0 structs | 1 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1692,6 +1692,16 @@ def xa_be_a64_v_neon_mn(opstr, ety):
             return None
         else:
             return sym("v-mul")
+    elif al_equal(opstr, "v.min"):
+        if (al_truthy(fl) or al_equal(ety, "i64")):
+            return None
+        else:
+            return sym("v-smin")
+    elif al_equal(opstr, "v.max"):
+        if (al_truthy(fl) or al_equal(ety, "i64")):
+            return None
+        else:
+            return sym("v-smax")
     elif al_equal(opstr, "v.cmpeq"):
         if al_truthy(fl):
             return sym("v-fcmeq")
@@ -1727,6 +1737,59 @@ def xa_be_a64_v_op_arr(opstr, vty):
             return sym("b8")
     else:
         return xa_be_a64_v_arr_of(vty)
+
+# Lower `v.min`/`v.max` on f32/f64/i64 lanes via NEON `fcmgt`/`cmgt` + `bsl` so float NaN and -0.0/+0.0 match
+# scalar `(if (< a b) a b)` / `(if (> a b) a b)` and x86-64 SSE `minps`/`minpd`/`maxps`/`maxpd` bit-for-bit.
+def xa_be_a64_emit_v_neon_minmax(min_p, vty, d0_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st):
+    vi = xa_be_a64_vec_info(vty)
+    ety = nth(0, vi)
+    fl = (al_equal(ety, "f64") or al_equal(ety, "f32"))
+    cmp_mn = (sym("v-fcmgt") if al_truthy(fl) else sym("v-cmgt"))
+    arr = xa_be_a64_v_arr_of(vty)
+    barr = (sym("b16") if (nth(3, vi) > 8) else sym("b8"))
+    pa = xa_be_a64_v_src(op_a, 30, loc_map, vmap, fr, data_map, st)
+    pb = xa_be_a64_v_src(op_b, 31, loc_map, vmap, fr, data_map, tail(pa))
+    ra = head(pa)
+    rb = head(pb)
+    dx = xa_be_a64_op_fpr_id(d0_xloc)
+    borrow = (
+        (al_bool((dx < 0)) or (al_bool(al_num_eq(dx, ra)) or al_bool(al_num_eq(dx, rb)))) and
+        (
+            (al_bool(al_num_eq(ra, 30)) or al_bool(al_num_eq(rb, 30))) and
+            (al_bool(al_num_eq(ra, 31)) or al_bool(al_num_eq(rb, 31)))
+        )
+    )
+    rm = (dx if ((dx >= 0) and (not al_num_eq(dx, ra)) and (not al_num_eq(dx, rb))) else (30 if ((not al_num_eq(ra, 30)) and (not al_num_eq(rb, 30))) else (31 if ((not al_num_eq(ra, 31)) and (not al_num_eq(rb, 31))) else xa_be_a64_pick_fpr_temp([dx, 30, 31]))))
+    s0 = (
+        (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        xa_be_a64_emit([sym("str-q"), rm, 31, 0], __th_2)
+                )(xa_be_a64_emit([sym("sub-i"), 31, 31, 16], __th_1))
+        )(tail(pb))
+        if al_truthy(borrow)
+        else tail(pb)
+    )
+    s1 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            xa_be_a64_v_put(d0_xloc, rm, fr, __th_3)
+                    )(xa_be_a64_emit([sym("v-bsl"), barr, rm, ra, rb], __th_2))
+            )(xa_be_a64_emit(
+                    ([cmp_mn, arr, rm, rb, ra] if al_truthy(min_p) else [cmp_mn, arr, rm, ra, rb]),
+                    __th_1
+                ))
+    )(s0)
+    if al_truthy(borrow):
+        __th_1 = s1
+        __th_2 = xa_be_a64_emit([sym("ldr-q"), rm, 31, 0], __th_1)
+        return xa_be_a64_emit([sym("add-i"), 31, 31, 16], __th_2)
+    else:
+        return s1
 
 # Lower `v.add`/`v.mul`/`v.cmpeq`/`v.or` as one NEON instruction vD = vA op vB (float lanes keep the a op b order,
 # so NaN-payload selection matches the scalar FADD/FMUL path); spilled operands stage in v30/v31.
@@ -2560,6 +2623,8 @@ def xa_be_a64_lower_inst_op(ins, ipos, air_fn, ctx, st, opstr, c0):
         elif (al_equal(opstr, "v.add") or
             al_equal(opstr, "v.sub") or
             al_equal(opstr, "v.mul") or
+            al_equal(opstr, "v.min") or
+            al_equal(opstr, "v.max") or
             al_equal(opstr, "v.cmpeq") or
             al_equal(opstr, "v.cmpgt") or
             al_equal(opstr, "v.or") or
@@ -2569,10 +2634,12 @@ def xa_be_a64_lower_inst_op(ins, ipos, air_fn, ctx, st, opstr, c0):
             op_b = nth(1, args)
             vty = xa_air_v_op_type(op_a, valtbl)
             mn = xa_be_a64_v_neon_mn(opstr, nth(0, xa_be_a64_vec_info(vty)))
-            if (mn is None):
-                return xa_be_a64_emit_v_lane_op(opstr, d0_xloc, vty, op_a, op_b, None, loc_map, vmap, fr, data_map, st)
-            else:
+            if (not (mn is None)):
                 return xa_be_a64_emit_v_neon_bin(mn, xa_be_a64_v_op_arr(opstr, vty), d0_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st)
+            elif (al_equal(opstr, "v.min") or al_equal(opstr, "v.max")):
+                return xa_be_a64_emit_v_neon_minmax(al_equal(opstr, "v.min"), vty, d0_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st)
+            else:
+                return xa_be_a64_emit_v_lane_op(opstr, d0_xloc, vty, op_a, op_b, None, loc_map, vmap, fr, data_map, st)
         elif al_equal(opstr, "v.fma"):
             op_a = nth(0, args)
             op_b = nth(1, args)

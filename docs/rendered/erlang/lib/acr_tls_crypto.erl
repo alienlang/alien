@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 90 fns, 2 structs | 0 effectful]
+% [Alien pure view (erlang) | 77 fns, 2 structs | 0 effectful]
 -module(acr_tls_crypto).
 -export([bytes_ct_eq/2, ascii_lower_byte/1, bytes_xor/2, bytes_u16_be/1, bytes_u24_be/1, bytes_u32_be/1, word64_be/1, u16_be_at/2, u24_be_at/2, decimal_to_le32/1, le32_decimal/1, u32/1, zero_bytes/1, tls_cipher_key_len/1, tls_cipher_hash_len/1, tls_hash/2, tls_th/2, tls_hmac/3, tls_traffic_key/2, tls_traffic_iv/2, tls_key_cipher/1, hkdf_extract_h/3, hkdf_extract_impl/2, hkdf_expand_impl/3, hkdf_expand_label_h/5, hkdf_expand_label_impl/4, derive_secret_h/4, derive_secret_impl/3, zero_key/0, tls13_derive_hs_secrets/3, tls13_derive_app_secrets/3, tls13_finished_verify/2, word64_add/2, sha512_impl/1, sha384_impl/1, hmac_sha384_impl/2, ed_identity/0, ed_table_store/3, ed_table_entry/3, ed_expand_secret/1, ed_hash_to_scalar/1, p256_decode_public/1, ecdsa_p256_verify_impl/3, p256_scalar_ok/1, ecdsa_p256_public_key_impl/1, ecdsa_p256_sign_impl/2, rsa_pss_sha256_verify_impl/4, rsa_pkcs1_sha256_verify_impl/4, der_wrap/2, der_seq/1, der_bitstring/1, ed25519_oid/0]).
 
@@ -306,262 +306,15 @@ word64_add(A, B) ->
     Lo = al_wrap((word64_lo(A) + word64_lo(B))),
     make_word64(u32(al_wrap((al_wrap((word64_hi(A) + word64_hi(B))) + (Lo bsr 32)))), u32(Lo)).
 
-%% Select y or z bitwise with x as the per-lane mask.
-% local
-% -spec choose32(integer(), integer(), integer()) -> integer().
-choose32(X, Y, Z) ->
-    (Z bxor (X band (Y bxor Z))).
-
-%% Take the majority of three bits in parallel across a lane.
-% local
-% -spec majority32(integer(), integer(), integer()) -> integer().
-majority32(X, Y, Z) ->
-    ((X band Y) bor ((X bor Y) band Z)).
-
-%% Read a 32-bit word in SHA-512's big-endian wire order.
-% local
-% -spec u32_be_at(string(), integer()) -> integer().
-u32_be_at(S, I) ->
-    (al_wrap((u16_be_at(S, I) bsl 16)) bor u16_be_at(S, al_wrap((I + 2)))).
-
-%% Emit one 32-bit lane (half 0 high, 1 low) of the 64-bit word hi:lo rotated right by n (shift when shr is true).
-%% Bits shifted past bit 31 are masked off, so the fixnum's own upper bits never matter.
-% @macro
-w64_rot(Hi, Lo, N, Half, Shr) ->
-    Swap = (N >= 32),
-    K = case al_truthy(Swap) of
-        true -> (N - 32);
-        false -> N
-    end,
-    A = case al_truthy(Swap) of
-        true -> Lo;
-        false -> Hi
-    end,
-    B = case al_truthy(Swap) of
-        true -> Hi;
-        false -> Lo
-    end,
-    case (al_truthy(Shr) andalso (Half == 0)) of
-        true -> [fxshr, Hi, N];
-        false -> case al_truthy(Shr) of
-            true -> [fxand, [fxor, [fxshr, Lo, N], [fxshl, Hi, (32 - N)]], 4294967295];
-            false -> case (Half == 0) of
-                true -> [fxand, [fxor, [fxshr, A, K], [fxshl, B, (32 - K)]], 4294967295];
-                false -> [fxand, [fxor, [fxshr, B, K], [fxshl, A, (32 - K)]], 4294967295]
-            end
-        end
-    end.
-
-%% Emit one lane of a SHA-512 sigma: the XOR of rotations r1 and r2 and a rotation (or, for the message schedule's
-%% lowercase sigmas, a shift) r3.
-% @macro
-w64_sigma(Hi, Lo, R1, R2, R3, Half, Shr) ->
-    [
-        fxxor,
-        [fxxor, ['w64-rot', Hi, Lo, R1, Half, nil], ['w64-rot', Hi, Lo, R2, Half, nil]],
-        ['w64-rot', Hi, Lo, R3, Half, Shr]
-    ].
-
-%% Emit a static byte string of 32-bit words, four little-endian bytes each, for indexed bytes-u32-at reads.
-% @macro
-u32_table_lit(Words) ->
-    Go = fun(Self, Ws, Acc) -> case (Ws =:= nil orelse Ws =:= []) of
-            true -> bytes_concat(lists:reverse(Acc));
-            false ->
-                W = al_car(Ws),
-                Self(Self, al_cdr(Ws), al_cons((bytes_byte(al_mod(W, 256)) ++ bytes_byte(al_mod(al_div(W, 256), 256)) ++ bytes_byte(al_mod(al_div(W, 65536), 256)) ++ bytes_byte(al_div(W, 16777216))), Acc))
-        end end,
-    Go(Go, Words, nil).
-
-%% SHA-512 round constants as (high, low) 32-bit word pairs.
-% local
-% -spec sha512_k() -> string().
-sha512_k() ->
-    u32_table_lit([1116352408, 3609767458, 1899447441, 602891725, 3049323471, 3964484399, 3921009573, 2173295548, 961987163, 4081628472, 1508970993, 3053834265, 2453635748, 2937671579, 2870763221, 3664609560, 3624381080, 2734883394, 310598401, 1164996542, 607225278, 1323610764, 1426881987, 3590304994, 1925078388, 4068182383, 2162078206, 991336113, 2614888103, 633803317, 3248222580, 3479774868, 3835390401, 2666613458, 4022224774, 944711139, 264347078, 2341262773, 604807628, 2007800933, 770255983, 1495990901, 1249150122, 1856431235, 1555081692, 3175218132, 1996064986, 2198950837, 2554220882, 3999719339, 2821834349, 766784016, 2952996808, 2566594879, 3210313671, 3203337956, 3336571891, 1034457026, 3584528711, 2466948901, 113926993, 3758326383, 338241895, 168717936, 666307205, 1188179964, 773529912, 1546045734, 1294757372, 1522805485, 1396182291, 2643833823, 1695183700, 2343527390, 1986661051, 1014477480, 2177026350, 1206759142, 2456956037, 344077627, 2730485921, 1290863460, 2820302411, 3158454273, 3259730800, 3505952657, 3345764771, 106217008, 3516065817, 3606008344, 3600352804, 1432725776, 4094571909, 1467031594, 275423344, 851169720, 430227734, 3100823752, 506948616, 1363258195, 659060556, 3750685593, 883997877, 3785050280, 958139571, 3318307427, 1322822218, 3812723403, 1537002063, 2003034995, 1747873779, 3602036899, 1955562222, 1575990012, 2024104815, 1125592928, 2227730452, 2716904306, 2361852424, 442776044, 2428436474, 593698344, 2756734187, 3733110249, 3204031479, 2999351573, 3329325298, 3815920427, 3391569614, 3928383900, 3515267271, 566280711, 3940187606, 3454069534, 4118630271, 4000239992, 116418474, 1914138554, 174292421, 2731055270, 289380356, 3203993006, 460393269, 320620315, 685471733, 587496836, 852142971, 1086792851, 1017036298, 365543100, 1126000580, 2618297676, 1288033470, 3409855158, 1501505948, 4234509866, 1607167915, 987167468, 1816402316, 1246189591]).
-
-%% SHA-512 initial hash values as (high, low) 32-bit word pairs.
-% local
-% -spec sha512_h0() -> string().
-sha512_h0() ->
-    u32_table_lit([1779033703, 4089235720, 3144134277, 2227873595, 1013904242, 4271175723, 2773480762, 1595750129, 1359893119, 2917565137, 2600822924, 725511199, 528734635, 4215389547, 1541459225, 327033209]).
-
-%% Pad message for SHA-512.
-% local
-% -spec sha512_pad(string()) -> string().
-sha512_pad(Msg) ->
-    Ml = al_len(Msg),
-    MlBits = (Ml * 8),
-    Padded = (Msg ++ bytes_byte(128)),
-    Pl = al_len(Padded),
-    Rem = al_mod(Pl, 128),
-    ZerosNeeded = case (al_int(Rem) > 112) of
-        true -> al_wrap((240 - al_int(Rem)));
-        false -> al_wrap((112 - al_int(Rem)))
-    end,
-    Padded_1 = (Padded ++ zero_bytes(ZerosNeeded)),
-    Padded_2 = (Padded_1 ++ bytes_u64(0) ++ bytes_u32_be(al_div(MlBits, 4294967296)) ++ bytes_u32_be(al_mod(MlBits, 4294967296))),
-    Padded_2.
-
-%% Fill the 80-word schedule in place as (high, low) lanes, the first 16 words loaded big-endian from the block.
-% local
-% -spec sha512_schedule(string(), integer(), integer(), list(integer())) -> list(integer()).
-sha512_schedule(Msg, Off, I, W) ->
-    case (I =:= 80) of
-        true -> W;
-        false -> case (I < 16) of
-            true -> P = al_wrap((Off + al_wrap((I * 8)))),
-            W_1 = al_put(W, al_wrap((I * 2)), u32_be_at(Msg, P)),
-            W_2 = al_put(W_1, al_wrap((al_wrap((I * 2)) + 1)), u32_be_at(Msg, al_wrap((P + 4)))),
-            sha512_schedule(Msg, Off, al_wrap((I + 1)), W_2);
-            false -> J = al_wrap((I * 2)),
-            Ah = al_at(W, al_wrap((J - 4))),
-            Al = al_at(W, al_wrap((J - 3))),
-            Bh = al_at(W, al_wrap((J - 30))),
-            Bl = al_at(W, al_wrap((J - 29))),
-            Lo = al_wrap((al_wrap((w64_sigma(Ah, Al, 19, 61, 6, 1, true) + al_at(W, al_wrap((J - 13))))) + al_wrap((w64_sigma(Bh, Bl, 1, 8, 7, 1, true) + al_at(W, al_wrap((J - 31))))))),
-            Hi = al_wrap((al_wrap((w64_sigma(Ah, Al, 19, 61, 6, 0, true) + al_at(W, al_wrap((J - 14))))) + al_wrap((al_wrap((w64_sigma(Bh, Bl, 1, 8, 7, 0, true) + al_at(W, al_wrap((J - 32))))) + (Lo bsr 32))))),
-            W_3 = al_put(W, J, u32(Hi)),
-            W_4 = al_put(W_3, al_wrap((J + 1)), u32(Lo)),
-            sha512_schedule(Msg, Off, al_wrap((I + 1)), W_4)
-        end
-    end.
-
-%% Run rounds i..79 on the working variables a..h held as (high, low) 32-bit lanes in locals, so a round allocates
-%% nothing; returns the final working variables.
-% local
-% -spec sha512_rounds(string(), list(integer()), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer()) -> list(integer()).
-sha512_rounds(K, W, I, Ah, Al, Bh, Bl, Ch, Cl, Dh, Dl, Eh, El, Fh, Fl, Gh, Gl, Hh, Hl) ->
-    case (I =:= 80) of
-        true -> al_vec([Ah, Al, Bh, Bl, Ch, Cl, Dh, Dl, Eh, El, Fh, Fl, Gh, Gl, Hh, Hl]);
-        false ->
-            T1l = al_wrap((al_wrap((al_wrap((Hl + w64_sigma(Eh, El, 14, 18, 41, 1, nil))) + choose32(El, Fl, Gl))) + al_wrap((bytes_u32_at(K, al_wrap((al_wrap((I * 8)) + 4))) + al_at(W, al_wrap((al_wrap((I * 2)) + 1))))))),
-            T1h = al_wrap((al_wrap((al_wrap((Hh + w64_sigma(Eh, El, 14, 18, 41, 0, nil))) + choose32(Eh, Fh, Gh))) + al_wrap((al_wrap((bytes_u32_at(K, al_wrap((I * 8))) + al_at(W, al_wrap((I * 2))))) + (T1l bsr 32))))),
-            T2l = al_wrap((w64_sigma(Ah, Al, 28, 34, 39, 1, nil) + majority32(Al, Bl, Cl))),
-            T2h = al_wrap((al_wrap((w64_sigma(Ah, Al, 28, 34, 39, 0, nil) + majority32(Ah, Bh, Ch))) + (T2l bsr 32))),
-            Nel = al_wrap((Dl + u32(T1l))),
-            Nal = al_wrap((u32(T1l) + u32(T2l))),
-            sha512_rounds(
-                K,
-                W,
-                al_wrap((I + 1)),
-                u32(al_wrap((al_wrap((T1h + T2h)) + (Nal bsr 32)))),
-                u32(Nal),
-                Ah,
-                Al,
-                Bh,
-                Bl,
-                Ch,
-                Cl,
-                u32(al_wrap((al_wrap((Dh + T1h)) + (Nel bsr 32)))),
-                u32(Nel),
-                Eh,
-                El,
-                Fh,
-                Fl,
-                Gh,
-                Gl
-            )
-    end.
-
-%% Add the working variables to the chaining state lane pair by lane pair, modulo 2^64.
-% local
-% -spec sha512_add(list(integer()), list(integer()), integer(), list(integer())) -> list(integer()).
-sha512_add(H, V, I, Out) ->
-    case (I =:= 16) of
-        true -> Out;
-        false ->
-            Lo = al_wrap((al_at(H, al_wrap((I + 1))) + al_at(V, al_wrap((I + 1))))),
-            Out_1 = al_put(Out, I, u32(al_wrap((al_wrap((al_at(H, I) + al_at(V, I))) + (Lo bsr 32))))),
-            Out_2 = al_put(Out_1, al_wrap((I + 1)), u32(Lo)),
-            sha512_add(H, V, al_wrap((I + 2)), Out_2)
-    end.
-
-%% Serialize the sixteen state lanes big-endian.
-% local
-% -spec sha512_out(list(integer()), integer(), list(string())) -> string().
-sha512_out(H, I, Acc) ->
-    case (I < 0) of
-        true -> bytes_concat(Acc);
-        false -> sha512_out(H, al_wrap((I - 1)), al_cons(bytes_u32_be(al_at(H, I)), Acc))
-    end.
-
-%% Compress each 128-byte block of the padded message into the state h.
-% local
-% -spec sha512_loop(string(), integer(), string(), list(integer())) -> string().
-sha512_loop(Msg, Off, K, H) ->
-    case (Off >= al_len(Msg)) of
-        true -> sha512_out(H, 15, nil);
-        false ->
-            W = sha512_schedule(Msg, Off, 0, al_vec(lists:duplicate(160, 0))),
-            sha512_loop(
-                Msg,
-                al_wrap((Off + 128)),
-                K,
-                sha512_add(
-                    H,
-                    sha512_rounds(
-                        K,
-                        W,
-                        0,
-                        al_at(H, 0),
-                        al_at(H, 1),
-                        al_at(H, 2),
-                        al_at(H, 3),
-                        al_at(H, 4),
-                        al_at(H, 5),
-                        al_at(H, 6),
-                        al_at(H, 7),
-                        al_at(H, 8),
-                        al_at(H, 9),
-                        al_at(H, 10),
-                        al_at(H, 11),
-                        al_at(H, 12),
-                        al_at(H, 13),
-                        al_at(H, 14),
-                        al_at(H, 15)
-                    ),
-                    0,
-                    al_vec(lists:duplicate(16, 0))
-                )
-            )
-    end.
-
-%% Initial state lanes read from the static table.
-% local
-% -spec sha512_init(string(), integer(), list(integer())) -> list(integer()).
-sha512_init(T0, I, V) ->
-    case (I =:= 16) of
-        true -> V;
-        false ->
-            V_1 = al_put(V, I, bytes_u32_at(T0, al_wrap((I * 4)))),
-            sha512_init(T0, al_wrap((I + 1)), V_1)
-    end.
-
-%% Compute the raw, 64-byte SHA-512 digest.
+%% Compute the raw, 64-byte SHA-512 digest (`bytes-sha512` runtime builtin).
 % -spec sha512_impl(string()) -> string().
 sha512_impl(Msg) ->
-    sha512_loop(
-        sha512_pad(Msg),
-        0,
-        sha512_k(),
-        sha512_init(sha512_h0(), 0, al_vec(lists:duplicate(16, 0)))
-    ).
+    bytes_sha512(Msg).
 
-%% SHA-384 initial hash values (FIPS 180-4 5.3.4) as (high, low) 32-bit word pairs.
-% local
-% -spec sha384_h0() -> string().
-sha384_h0() ->
-    u32_table_lit([3418070365, 3238371032, 1654270250, 914150663, 2438529370, 812702999, 355462360, 4144912697, 1731405415, 4290775857, 2394180231, 1750603025, 3675008525, 1694076839, 1203062813, 3204075428]).
-
-%% Compute the raw, 48-byte SHA-384 digest: SHA-512 compression from the SHA-384 IV, truncated.
+%% Compute the raw, 48-byte SHA-384 digest (`bytes-sha384` runtime builtin).
 % -spec sha384_impl(string()) -> string().
 sha384_impl(Msg) ->
-    al_sub(sha512_loop(
-    sha512_pad(Msg),
-    0,
-    sha512_k(),
-    sha512_init(sha384_h0(), 0, al_vec(lists:duplicate(16, 0)))
-), 0, 48).
+    bytes_sha384(Msg).
 
 %% XOR every byte of s with the constant c.
 % local
@@ -1122,8 +875,6 @@ al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
 
-al_vec(Xs) -> {al_vec, Xs}.
-
 al_at(nil, _) -> nil;
 al_at({al_vec, L}, I) ->
     Len = length(L),
@@ -1133,13 +884,6 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
-
-al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
-al_put({al_vec, L}, I, V) ->
-    Len = length(L),
-    K = case I < 0 of true -> Len + I; false -> I end,
-    {Prefix, [_ | Suffix]} = lists:split(K, L),
-    {al_vec, Prefix ++ [V | Suffix]}.
 
 al_len(nil) -> 0;
 al_len({al_vec, L}) -> length(L);

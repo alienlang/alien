@@ -207,9 +207,11 @@ function xaAirRtAddTrampLbls(m) {
   const __th_16 = xaSbPut("rt_aead_aes128_gcm_hw", ["rt_aead_aes128_gcm_hw", null, 1n], __th_15);
   const __th_17 = xaSbPut("rt_aead_aes256_gcm_hw", ["rt_aead_aes256_gcm_hw", null, 1n], __th_16);
   const __th_18 = xaSbPut("rt_aead_chacha20_avx2", ["rt_aead_chacha20_avx2", null, 1n], __th_17);
-  const __th_19 = xaSbPut("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", null, 1n], __th_18);
-  const __th_20 = xaSbPut("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", null, 5n], __th_19);
-  return xaSbPut("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", null, 5n], __th_20);
+  const __th_19 = xaSbPut("rt_sha512_hw_probe", ["rt_sha512_hw_probe", null, 1n], __th_18);
+  const __th_20 = xaSbPut("rt_sha512_blocks_hw", ["rt_sha512_blocks_hw", null, 4n], __th_19);
+  const __th_21 = xaSbPut("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", null, 1n], __th_20);
+  const __th_22 = xaSbPut("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", null, 5n], __th_21);
+  return xaSbPut("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", null, 5n], __th_22);
 }
 
 /** True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`). */
@@ -745,6 +747,8 @@ function xaAirRtBcloTable() {
     ["bytes_aes256_gcm_open", 4n],
     ["bytes_chacha20_poly1305_seal", 4n],
     ["bytes_chacha20_poly1305_open", 4n],
+    ["bytes_sha512", 1n],
+    ["bytes_sha384", 1n],
     ["bytes_keccak_f1600", 1n],
     ["bytes_keccak_absorb", 3n],
     ["bytes_keccak_sponge", 4n],
@@ -2084,6 +2088,8 @@ function xaAirRtJitSymsFrom(lmap) {
     "rt_aead_aes128_gcm_hw",
     "rt_aead_aes256_gcm_hw",
     "rt_aead_chacha20_avx2",
+    "rt_sha512_hw_probe",
+    "rt_sha512_blocks_hw",
     "rt_cons_slow",
     "rt_f64_xmm0_to_int",
     "rt_bytes_notstr",

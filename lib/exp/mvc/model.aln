@@ -30,11 +30,12 @@
     mvc-repo-default-cfg
     MvcRepo mvcrepo-p mvcrepo-num-readers mvc-repo-start mvc-repo-start-cfg mvc-repo-stop mvc-repo-stopped-p
     repo-get repo-get-at repo-batch-get repo-pk-scan-asc repo-index-eq repo-index-range-asc repo-index-range-desc
-    repo-count repo-compound-read repo-compound-read-at repo-write-batch repo-write-batch-sync
+    repo-count repo-compound-read repo-compound-read-at repo-read-packed repo-write-batch repo-write-batch-sync
     repo-revoke-sid! repo-bump-user-epoch! repo-set-user-role! repo-check-session-auth repo-prune-revoked-sids!
     repo-revoke-watermark repo-now-ms repo-set-test-clock-ms!
     repo-verify-fk-index snap-verify-fk-index repo-reader-stats repo-inject-fence-for-test!
     defmodel mvc__decode-opt mvc__decode-list mvc__decode-groups mvc__decode-map
+    mvc__decode-packed-opt mvc__decode-packed-list mvc__decode-packed-groups mvc__decode-packed-map
     mvc__create-tx! mvc__create! mvc__update-tx! mvc__update! mvc__destroy! mvc__collect-pks)
 
   (import result :as res)
@@ -47,6 +48,7 @@
   (import exp.mvc.changeset :as chg)
   (import exp.mvc.schema :as schema)
   (import exp.mvc.migrate :as mig)
+  (import exp.mvc.rowpack :as rp)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Pure Data-Only ADTs (Zero Closures Across ACR send)
@@ -121,8 +123,9 @@
   (def mvc-repo-default-cfg ((num-readers i64) (stream-revoke (? (pid StreamRevokeReq)))) -> MvcRepoCfg
     (make-mvcrepocfg num-readers stream-revoke nil 0 nil 0))
 
+  ;; Read results travel as RepPacked: chunk idx of total of one exp.mvc.rowpack-encoded (list ReadSubVal).
   (data RepoReply
-    (RepSubVal (ref i64) (v ReadSubVal)) (RepCompound (ref i64) (vs (list ReadSubVal)))
+    (RepPacked (ref i64) (idx i64) (total i64) (chunk str))
     (RepWrite (ref i64) (v WriteBatchResult)) (RepAuth (ref i64) (v SessionAuthOk))
     (RepStr (ref i64) (s str)) (RepStat (ref i64) (st ReaderStat))
     (RepBool (ref i64) (b bool)) (RepInt (ref i64) (n i64)) (RepErr (ref i64) (err core/RepoErr)))
@@ -329,6 +332,90 @@
 
   (def- exec-compound-loop ((snap st/DbSnap) (ops (list ReadSubOp)) (acc (list ReadSubVal))) -> (list ReadSubVal)
     (if (null ops) (reverse acc) (exec-compound-loop snap (cdr ops) (cons (exec-read-subop snap (car ops)) acc))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2b. Packed Read Replies (one flat string per reply instead of a DbRow object graph)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Append each key of g with its u32-counted packed child rows.
+  (def- pack-groups! ((sb !strbuf) (g (map i64 (list dbt/DbRow))) (ks (list i64))) -> !strbuf
+    (if (null ks) sb
+      (pack-groups! (rp/rowpack-push-rows! (strbuf-push-u64! sb (car ks)) (get-or g (car ks) nil)) g (cdr ks))))
+
+  ;; Append one ReadSubVal: a u8 kind (0 no row, 1 row, 2 rows, 3 count, 4 groups) and its payload.
+  (def- pack-subval! ((sb !strbuf) (v ReadSubVal)) -> !strbuf
+    (match v
+      ((ValOptRow r) (if (null r) (strbuf-push-byte! sb 0) (rp/rowpack-push-row! (strbuf-push-byte! sb 1) r)))
+      ((ValRows rs) (rp/rowpack-push-rows! (strbuf-push-byte! sb 2) rs))
+      ((ValCount c) (strbuf-push-u64! (strbuf-push-byte! sb 3) c))
+      ((ValGroupedRows g) (pack-groups! (strbuf-push-u32! (strbuf-push-byte! sb 4) (len g)) g (map-keys g)))))
+
+  ;; Append every ReadSubVal of vs in order.
+  (def- pack-subvals-loop! ((sb !strbuf) (vs (list ReadSubVal))) -> !strbuf
+    (if (null vs) sb (pack-subvals-loop! (pack-subval! sb (car vs)) (cdr vs))))
+
+  ;; Encode a reply as a u32 count followed by its packed ReadSubVals.
+  (def- pack-subvals ((vs (list ReadSubVal))) -> str
+    (strbuf-to-str (pack-subvals-loop! (strbuf-push-u32! (strbuf-new 4096) (len vs)) vs)))
+
+  ;; Decode k packed (i64 key, u32-counted rows) groups at p into acc, returning them with the offset just past them;
+  ;; Err on truncated or malformed bytes (every group consumes at least 12 bytes, so the walk always advances).
+  (def- unpack-groups ((s str) (p i64) (k i64) (acc (map i64 (list dbt/DbRow))))
+      -> (res/Result (pair (map i64 (list dbt/DbRow)) i64) str)
+    (cond
+      ((fx<= k 0) (res/Ok (cons acc p)))
+      ((not (rp/rowpack-i64-ok s p)) (res/Err "mvc: truncated packed group key"))
+      (t (match (rp/rowpack-read-rows s (fx+ p 8))
+           ((res/Err m) (res/Err m))
+           ((res/Ok pr) (unpack-groups s (cdr pr) (fx- k 1) (put acc (bytes-i64-at s p) (car pr))))))))
+
+  ;; Decode the ReadSubVal at p, returning it with the offset just past it; Err on truncated or malformed bytes.
+  (def- unpack-subval ((s str) (p i64)) -> (res/Result (pair ReadSubVal i64) str)
+    (let ((q (fx+ p 1)))
+      (if (or (fx< p 0) (fx>= p (len s))) (res/Err "mvc: truncated packed read reply")
+        (case (byte s p)
+          (0 (res/Ok (cons (ValOptRow nil) q)))
+          (1 (match (rp/rowpack-read-row s q)
+               ((res/Ok r) (res/Ok (cons (ValOptRow r) (rp/rowpack-row-end s q))))
+               ((res/Err m) (res/Err m))))
+          (2 (match (rp/rowpack-read-rows s q) ((res/Ok pr) (res/Ok (cons (ValRows (car pr)) (cdr pr)))) ((res/Err m) (res/Err m))))
+          (3 (if (rp/rowpack-i64-ok s q) (res/Ok (cons (ValCount (bytes-i64-at s q)) (fx+ q 8))) (res/Err "mvc: truncated packed count")))
+          (4 (if (fx> (fx+ q 4) (len s)) (res/Err "mvc: truncated packed groups")
+               (match (unpack-groups s (fx+ q 4) (bytes-u32-at s q) (map))
+                 ((res/Ok g) (res/Ok (cons (ValGroupedRows (car g)) (cdr g))))
+                 ((res/Err m) (res/Err m)))))
+          (else (res/Err "mvc: bad packed read reply"))))))
+
+  ;; Decode k consecutive ReadSubVals at p (in order); each one consumes at least one byte.
+  (def- unpack-subvals-loop ((s str) (p i64) (k i64) (acc (list ReadSubVal))) -> (res/Result (list ReadSubVal) str)
+    (if (fx<= k 0) (res/Ok (reverse acc))
+      (match (unpack-subval s p)
+        ((res/Err m) (res/Err m))
+        ((res/Ok pr) (unpack-subvals-loop s (cdr pr) (fx- k 1) (cons (car pr) acc))))))
+
+  ;; Decode a whole packed reply produced by pack-subvals (Err when it is truncated or malformed).
+  (def- unpack-subvals ((s str)) -> (res/Result (list ReadSubVal) str)
+    (if (fx< (len s) 4) (res/Err "mvc: truncated packed read reply") (unpack-subvals-loop s 4 (bytes-u32-at s 0) nil)))
+
+  ;; Payload bytes per packed reply message: each message then fits one pooled 4 KiB runtime message node, so
+  ;; replies never map or unmap transfer buffers (and never trigger cross-CPU TLB shootdowns).
+  (def- PACK-CHUNK-BYTES () -> i64 3840)
+
+  ;; Replies at least this large go as one zero-copy shared binary instead of many small messages.
+  (def- PACK-SHARED-BYTES () -> i64 131072)
+
+  ;; Send chunks i..total of packed reply s.
+  (def- send-chunks ((rto (pid RepoReply)) (ref i64) (s str) (i i64) (total i64)) -> bool !actors
+    (if (fx>= i total) t
+      (let* ((a (fx* i (PACK-CHUNK-BYTES))) (b (fx+ a (PACK-CHUNK-BYTES))))
+        (send rto (RepPacked ref i total (if (fx= total 1) s (sub s a (if (fx< b (len s)) b (len s))))))
+        (send-chunks rto ref s (fx+ i 1) total))))
+
+  ;; Reply to a read with the packed encoding of vs.
+  (def- send-read-vals ((rto (pid RepoReply)) (ref i64) (vs (list ReadSubVal))) -> bool !actors
+    (let* ((s (pack-subvals vs)) (n (len s)))
+      (send-chunks rto ref s 0
+        (if (fx>= n (PACK-SHARED-BYTES)) 1 (fx/ (fx+ n (fx- (PACK-CHUNK-BYTES) 1)) (PACK-CHUNK-BYTES))))))
 
   ;; Validate session auth against snap: rejects non-positive clock, revoked SID (checking abs-exp vs now-unix), and stale epoch.
   (def- snap-check-session-auth ((snap st/DbSnap) (uid i64) (cookie-ep i64) (sid str) (now-unix i64))
@@ -753,8 +840,8 @@
          (readerstate-with-al rs (car pr)))
         ((res/Ok pr)
          (match k
-           ((PendOne op) (send rto (RepSubVal ref (exec-read-subop snap op))))
-           ((PendMany ops) (send rto (RepCompound ref (exec-compound-loop snap ops nil))))
+           ((PendOne op) (send-read-vals rto ref (list (exec-read-subop snap op))))
+           ((PendMany ops) (send-read-vals rto ref (exec-compound-loop snap ops nil)))
            ((PendAuth uid cep sid now)
             (match (snap-check-session-auth snap uid cep sid now)
               ((res/Ok ok) (send rto (RepAuth ref ok)))
@@ -987,10 +1074,10 @@
     (recv-match
       ((WriterWriteBatch ref pre ops sm ruid rsid rto) (writer-loop (writer-exec-batch ws ref pre ops sm ruid rsid rto)))
       ((WriterRead ref op rto)
-       (send rto (RepSubVal ref (exec-read-subop (mig/diskdb-snap (writerstate-ddb ws)) op)))
+       (send-read-vals rto ref (list (exec-read-subop (mig/diskdb-snap (writerstate-ddb ws)) op)))
        (writer-loop ws))
       ((WriterCompoundRead ref ops rto)
-       (send rto (RepCompound ref (exec-compound-loop (mig/diskdb-snap (writerstate-ddb ws)) ops nil)))
+       (send-read-vals rto ref (exec-compound-loop (mig/diskdb-snap (writerstate-ddb ws)) ops nil))
        (writer-loop ws))
       ((WriterCheckAuth ref uid cep sid now rto)
        (match (snap-check-session-auth (mig/diskdb-snap (writerstate-ddb ws)) uid cep sid now)
@@ -1138,8 +1225,7 @@
       (if (fx<= left 0)
         (RepErr ref (core/RepoErrTimeout "repo request timeout"))
         (recv-match
-          ((RepSubVal r v) (if (fx= r ref) (RepSubVal r v) (await-repo-reply-loop ref dl-ms)))
-          ((RepCompound r vs) (if (fx= r ref) (RepCompound r vs) (await-repo-reply-loop ref dl-ms)))
+          ((RepPacked r i n c) (if (fx= r ref) (RepPacked r i n c) (await-repo-reply-loop ref dl-ms)))
           ((RepWrite r v) (if (fx= r ref) (RepWrite r v) (await-repo-reply-loop ref dl-ms)))
           ((RepAuth r v) (if (fx= r ref) (RepAuth r v) (await-repo-reply-loop ref dl-ms)))
           ((RepStr r s) (if (fx= r ref) (RepStr r s) (await-repo-reply-loop ref dl-ms)))
@@ -1152,16 +1238,58 @@
   (def- await-repo-reply ((ref i64) (timeout-ms i64)) -> RepoReply (!io !actors)
     (await-repo-reply-loop ref (fx+ (fx/ (net/acr-monotonic-ns) 1000000) timeout-ms)))
 
+  ;; Await the packed read reply for ref, reassembling its in-order chunks and draining late replies to other refs.
+  (def- await-read-loop ((ref i64) (dl-ms i64) (parts (list str)) (next i64))
+      -> (res/Result str core/RepoErr) (!io !actors)
+    (let ((left (fx- dl-ms (fx/ (net/acr-monotonic-ns) 1000000))))
+      (if (fx<= left 0)
+        (res/Err (core/RepoErrTimeout "repo request timeout"))
+        (recv-match
+          ((RepPacked r i total chunk)
+           (cond
+             ((not (fx= r ref)) (await-read-loop ref dl-ms parts next))
+             ((not (fx= i next)) (res/Err (core/RepoErrInternal "bad packed read order")))
+             ((fx< (fx+ i 1) total) (await-read-loop ref dl-ms (cons chunk parts) (fx+ i 1)))
+             ((null parts) (res/Ok chunk))
+             (t (res/Ok (bytes-concat (reverse (cons chunk parts)))))))
+          ((RepErr r e) (if (fx= r ref) (res/Err e) (await-read-loop ref dl-ms parts next)))
+          ((RepWrite _ _) (await-read-loop ref dl-ms parts next))
+          ((RepAuth _ _) (await-read-loop ref dl-ms parts next))
+          ((RepStr _ _) (await-read-loop ref dl-ms parts next))
+          ((RepStat _ _) (await-read-loop ref dl-ms parts next))
+          ((RepBool _ _) (await-read-loop ref dl-ms parts next))
+          ((RepInt _ _) (await-read-loop ref dl-ms parts next))
+          ((:after left) (res/Err (core/RepoErrTimeout "repo request timeout")))))))
+
+  ;; Send one read request (to a Reader, or the Writer when there are none) and await its packed reply bytes.
+  (def- repo-read-raw ((repo MvcRepo) (min-tx i64) (ops (list ReadSubOp)) (one bool))
+      -> (res/Result str core/RepoErr) (!io !actors)
+    (let ((ref (net/acr-monotonic-ns)) ((rep (pid RepoReply)) (self)))
+      (cond
+        ((and one (fx= (mvcrepo-num-readers repo) 0)) (send (mvcrepo-writer repo) (WriterRead ref (car ops) rep)))
+        (one (send (pick-reader repo ref) (ReaderExec ref min-tx (car ops) rep)))
+        ((fx= (mvcrepo-num-readers repo) 0) (send (mvcrepo-writer repo) (WriterCompoundRead ref ops rep)))
+        (t (send (pick-reader repo ref) (ReaderExecCompound ref min-tx ops rep))))
+      (await-read-loop ref (fx+ (fx/ ref 1000000) 5000) nil 0)))
+
+  ;; Send one read request and decode its packed reply into ReadSubVals.
+  (def- repo-read-vals ((repo MvcRepo) (min-tx i64) (ops (list ReadSubOp)) (one bool))
+      -> (res/Result (list ReadSubVal) core/RepoErr) (!io !actors)
+    (match (repo-read-raw repo min-tx ops one)
+      ((res/Ok s) (match (unpack-subvals s) ((res/Ok vs) (res/Ok vs)) ((res/Err m) (res/Err (core/RepoErrInternal m)))))
+      ((res/Err e) (res/Err e))))
+
+  ;; Execute one read op at min-tx and return its undecoded exp.mvc.rowpack reply (for typed packed-><name> decoders).
+  (def repo-read-packed ((repo MvcRepo) (min-tx i64) (op ReadSubOp)) -> (res/Result str core/RepoErr) (!io !actors)
+    (repo-read-raw repo min-tx (list op) t))
+
   (def- pick-reader ((repo MvcRepo) (ref i64)) -> (pid ReaderCmd)
     (at (mvcrepo-readers repo) (fxmod (fxand ref 1073741823) (mvcrepo-num-readers repo))))
 
   (def- repo-exec-read ((repo MvcRepo) (min-tx i64) (op ReadSubOp)) -> (res/Result ReadSubVal core/RepoErr) (!io !actors)
-    (let ((ref (net/acr-monotonic-ns)) ((rep (pid RepoReply)) (self)))
-      (if (fx= (mvcrepo-num-readers repo) 0)
-        (send (mvcrepo-writer repo) (WriterRead ref op rep))
-        (send (pick-reader repo ref) (ReaderExec ref min-tx op rep)))
-      (match (await-repo-reply ref 5000)
-        ((RepSubVal _ v) (res/Ok v)) ((RepErr _ e) (res/Err e)) (_ (res/Err (core/RepoErrInternal "bad read"))))))
+    (match (repo-read-vals repo min-tx (list op) t)
+      ((res/Ok vs) (if (null vs) (res/Err (core/RepoErrInternal "bad read")) (res/Ok (car vs))))
+      ((res/Err e) (res/Err e))))
 
   (def- unwrap-rows ((r (res/Result ReadSubVal core/RepoErr))) -> (res/Result (list dbt/DbRow) core/RepoErr)
     (res/result-and-then r (lambda ((v ReadSubVal)) -> (res/Result (list dbt/DbRow) core/RepoErr)
@@ -1187,12 +1315,7 @@
       (lambda ((v ReadSubVal)) -> (res/Result i64 core/RepoErr) (match v ((ValCount c) (res/Ok c)) (_ (res/Err (core/RepoErrInternal "bad count")))))))
 
   (def repo-compound-read-at ((repo MvcRepo) (ops (list ReadSubOp)) (min-tx i64)) -> (res/Result (list ReadSubVal) core/RepoErr) (!io !actors)
-    (let ((ref (net/acr-monotonic-ns)) ((rep (pid RepoReply)) (self)))
-      (if (fx= (mvcrepo-num-readers repo) 0)
-        (send (mvcrepo-writer repo) (WriterCompoundRead ref ops rep))
-        (send (pick-reader repo ref) (ReaderExecCompound ref min-tx ops rep)))
-      (match (await-repo-reply ref 5000)
-        ((RepCompound _ vs) (res/Ok vs)) ((RepErr _ e) (res/Err e)) (_ (res/Err (core/RepoErrInternal "bad compound"))))))
+    (repo-read-vals repo min-tx ops nil))
 
   (def repo-compound-read ((repo MvcRepo) (ops (list ReadSubOp))) -> (res/Result (list ReadSubVal) core/RepoErr) (!io !actors)
     (repo-compound-read-at repo ops 0))
@@ -1317,6 +1440,91 @@
       -> (res/Result (map i64 a) core/RepoErr) !e
     (res/result-and-then r (lambda ((rows (list dbt/DbRow))) -> (res/Result (map i64 a) core/RepoErr) (dec-map-loop rows dec (map)))))
 
+  ;; Kind byte of the single ReadSubVal of a packed reply: -1 for a valid empty reply (exactly a zero u32 count), -2
+  ;; for a truncated or malformed one (kinds 2 and 4 also need their u32 count inside s).
+  (def- packed-kind ((s str)) -> i64
+    (cond
+      ((fx< (len s) 4) -2)
+      ((fx= (bytes-u32-at s 0) 0) (if (fx= (len s) 4) -1 -2))
+      ((fx< (len s) 5) -2)
+      (t (let ((k (byte s 4))) (if (and (or (fx= k 2) (fx= k 4)) (fx< (len s) 9)) -2 k)))))
+
+  ;; End offset of the packed row at p when it advances strictly and stays inside s (p < end <= len(s)), else -1, so a
+  ;; corrupt end offset can never stall, rewind or overrun a row walk.
+  (def- packed-row-end ((s str) (p i64)) -> i64
+    (if (or (fx< p 0) (fx> (fx+ p 16) (len s))) -1
+      (let ((e (bytes-u32-at s (fx+ p 12)))) (if (and (fx> e p) (fx<= e (len s))) e -1))))
+
+  ;; Typed-decode k consecutive packed rows at p with dec, in order, returning them with the offset just past them.
+  (def- (dec-packed-rows a !e) ((s str) (p i64) (k i64) (dec (fn (str i64) (res/Result a str) !e)) (acc (list a)))
+      -> (res/Result (pair (list a) i64) core/RepoErr) !e
+    (if (fx<= k 0) (res/Ok (cons (reverse acc) p))
+      (let ((e (packed-row-end s p)))
+        (if (fx< e 0) (res/Err (core/RepoErrInternal "truncated packed row"))
+          (match (funcall dec s p)
+            ((res/Err m) (res/Err (core/RepoErrDecode m)))
+            ((res/Ok v) (dec-packed-rows s e (fx- k 1) dec (cons v acc))))))))
+
+  ;; Typed-decode a packed optional-row reply (kind 0 none, 1 row), failing NotFound on none.
+  (def (mvc__decode-packed-opt a !e) ((r (res/Result str core/RepoErr)) (dec (fn (str i64) (res/Result a str) !e)) (name str))
+      -> (res/Result a core/RepoErr) !e
+    (match r
+      ((res/Err e) (res/Err e))
+      ((res/Ok s)
+       (case (packed-kind s)
+         (0 (res/Err (core/RepoErrNotFound (cat name " not found"))))
+         (1 (match (funcall dec s 5) ((res/Ok v) (res/Ok v)) ((res/Err m) (res/Err (core/RepoErrDecode m)))))
+         (else (res/Err (core/RepoErrInternal "bad opt row")))))))
+
+  ;; Typed-decode a packed row-list reply (kind 2) in order.
+  (def (mvc__decode-packed-list a !e) ((r (res/Result str core/RepoErr)) (dec (fn (str i64) (res/Result a str) !e)))
+      -> (res/Result (list a) core/RepoErr) !e
+    (match r
+      ((res/Err e) (res/Err e))
+      ((res/Ok s)
+       (if (not (fx= (packed-kind s) 2)) (res/Err (core/RepoErrInternal "bad rows"))
+         (match (dec-packed-rows s 9 (bytes-u32-at s 5) dec nil) ((res/Ok pr) (res/Ok (car pr))) ((res/Err e) (res/Err e)))))))
+
+  ;; Typed-decode k packed (i64 key, u32-counted rows) groups at p into acc; each group consumes at least 12 bytes.
+  (def- (dec-packed-groups a !e) ((s str) (p i64) (k i64) (dec (fn (str i64) (res/Result a str) !e)) (acc (map i64 (list a))))
+      -> (res/Result (map i64 (list a)) core/RepoErr) !e
+    (cond
+      ((fx<= k 0) (res/Ok acc))
+      ((or (fx> (fx+ p 12) (len s)) (not (rp/rowpack-i64-ok s p))) (res/Err (core/RepoErrInternal "truncated packed group")))
+      (t (match (dec-packed-rows s (fx+ p 12) (bytes-u32-at s (fx+ p 8)) dec nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok pr) (dec-packed-groups s (cdr pr) (fx- k 1) dec (put acc (bytes-i64-at s p) (car pr))))))))
+
+  ;; Typed-decode a packed grouped-rows reply (kind 4). Only an exact empty reply decodes to an empty map; a truncated
+  ;; or malformed one is RepoErrInternal.
+  (def (mvc__decode-packed-groups a !e) ((r (res/Result str core/RepoErr)) (dec (fn (str i64) (res/Result a str) !e)))
+      -> (res/Result (map i64 (list a)) core/RepoErr) !e
+    (match r
+      ((res/Err e) (res/Err e))
+      ((res/Ok s)
+       (case (packed-kind s)
+         (-1 (res/Ok (map)))
+         (-2 (res/Err (core/RepoErrInternal "truncated grouped rows")))
+         (4 (dec-packed-groups s 9 (bytes-u32-at s 5) dec (map)))
+         (else (res/Err (core/RepoErrInternal "expected grouped rows")))))))
+
+  ;; Typed-decode k packed rows at p into acc keyed by row pk (framing and a fixnum pk checked first).
+  (def- (dec-packed-map a !e) ((s str) (p i64) (k i64) (dec (fn (str i64) (res/Result a str) !e)) (acc (map i64 a)))
+      -> (res/Result (map i64 a) core/RepoErr) !e
+    (if (fx<= k 0) (res/Ok acc)
+      (let ((e (packed-row-end s p)))
+        (if (or (fx< e 0) (not (rp/rowpack-i64-ok s p))) (res/Err (core/RepoErrInternal "truncated packed row"))
+          (match (funcall dec s p)
+            ((res/Err m) (res/Err (core/RepoErrDecode m)))
+            ((res/Ok v) (dec-packed-map s e (fx- k 1) dec (put acc (rp/rowpack-row-pk s p) v))))))))
+
+  ;; Typed-decode a packed row-list reply (kind 2) into a pk-keyed map.
+  (def (mvc__decode-packed-map a !e) ((r (res/Result str core/RepoErr)) (dec (fn (str i64) (res/Result a str) !e)))
+      -> (res/Result (map i64 a) core/RepoErr) !e
+    (match r
+      ((res/Err e) (res/Err e))
+      ((res/Ok s) (if (fx= (packed-kind s) 2) (dec-packed-map s 9 (bytes-u32-at s 5) dec (map)) (res/Err (core/RepoErrInternal "bad rows"))))))
+
   ;; Create one model row and return (created-model . committed-tx-id) for read-your-writes -find-at.
   (def (mvc__create-tx! a !e) ((repo MvcRepo) (tid i64) (tag sym) (auto-p bool) (cs (core/Changeset a))
                                (enc (fn (a) dbt/DbRow !e)) (get-pk (fn (a) i64 !e)) (set-pk (fn (a i64) a !e)) (set-ver (fn (a i64) a !e)))
@@ -1418,7 +1626,7 @@
     (if (null cols) nil
       (let* ((c (car cols)) (csym (nth 0 c)) (cstr (str csym)) (ty (nth 1 c)) (ik (nth 2 c))
              (kind (cond ((not (null ik)) ik) ((not (null (member csym uniq))) 'hash) (t nil)))
-             (ctor (dbval-ctor ty)) (ixname (cat n "_" cstr)) (dec (mksym "dbrow->" n)) (tid (mksym n "-table-id"))
+             (ctor (dbval-ctor ty)) (ixname (cat n "_" cstr)) (dec (mksym "packed->" n)) (tid (mksym n "-table-id"))
              (rest (gen-index-fns name n (cdr cols) uniq)))
         (cond
           ((null kind) rest)
@@ -1427,31 +1635,35 @@
              `((def ,(mksym n "-find-by-" cstr) ((mvc_r exp.mvc.model/MvcRepo) (mvc_v ,ty) (mvc_lim i64))
                    -> (result/Result (list ,name) exp.mvc.core/RepoErr) (!io !actors)
                  (let ((mvc_dv (,ctor mvc_v)))
-                   (exp.mvc.model/mvc__decode-list (exp.mvc.model/repo-index-range-asc mvc_r (,tid) ,ixname mvc_dv mvc_dv mvc_lim) ,dec)))
+                   (exp.mvc.model/mvc__decode-packed-list
+                     (exp.mvc.model/repo-read-packed mvc_r 0 (exp.mvc.model/SubIndexRangeAsc (,tid) ,ixname mvc_dv mvc_dv mvc_lim)) ,dec)))
                (def ,(mksym n "-range-" cstr) ((mvc_r exp.mvc.model/MvcRepo) (mvc_lo ,ty) (mvc_hi ,ty) (mvc_lim i64))
                    -> (result/Result (list ,name) exp.mvc.core/RepoErr) (!io !actors)
-                 (exp.mvc.model/mvc__decode-list (exp.mvc.model/repo-index-range-asc mvc_r (,tid) ,ixname (,ctor mvc_lo) (,ctor mvc_hi) mvc_lim) ,dec))
+                 (exp.mvc.model/mvc__decode-packed-list
+                   (exp.mvc.model/repo-read-packed mvc_r 0 (exp.mvc.model/SubIndexRangeAsc (,tid) ,ixname (,ctor mvc_lo) (,ctor mvc_hi) mvc_lim)) ,dec))
                (def ,(mksym n "-range-" cstr "-desc") ((mvc_r exp.mvc.model/MvcRepo) (mvc_lo ,ty) (mvc_hi ,ty) (mvc_lim i64))
                    -> (result/Result (list ,name) exp.mvc.core/RepoErr) (!io !actors)
-                 (exp.mvc.model/mvc__decode-list (exp.mvc.model/repo-index-range-desc mvc_r (,tid) ,ixname (,ctor mvc_lo) (,ctor mvc_hi) mvc_lim) ,dec)))
+                 (exp.mvc.model/mvc__decode-packed-list
+                   (exp.mvc.model/repo-read-packed mvc_r 0 (exp.mvc.model/SubIndexRangeDesc (,tid) ,ixname (,ctor mvc_lo) (,ctor mvc_hi) mvc_lim)) ,dec)))
              rest))
           (t
            (cons `(def ,(mksym n "-find-by-" cstr) ((mvc_r exp.mvc.model/MvcRepo) (mvc_v ,ty) (mvc_lim i64))
                       -> (result/Result (list ,name) exp.mvc.core/RepoErr) (!io !actors)
-                    (exp.mvc.model/mvc__decode-list (exp.mvc.model/repo-index-eq mvc_r (,tid) ,ixname (,ctor mvc_v) mvc_lim) ,dec))
+                    (exp.mvc.model/mvc__decode-packed-list
+                      (exp.mvc.model/repo-read-packed mvc_r 0 (exp.mvc.model/SubIndexEq (,tid) ,ixname (,ctor mvc_v) mvc_lim)) ,dec))
                  rest))))))
 
   (def- gen-has-many (name n pk-sym hm)
     (if (null hm) nil
       (let* ((h (car hm)) (aname (str (nth 0 h))) (cty (nth 1 h)) (cn (str cty)) (fk (str (nth 2 h)))
-             (pkget (mksym n "-" (str pk-sym))) (ctid (mksym cn "-table-id")) (cdec (mksym "dbrow->" cn)))
+             (pkget (mksym n "-" (str pk-sym))) (ctid (mksym cn "-table-id")) (cdec (mksym "packed->" cn)))
         (append
           `((def ,(mksym n "-preload-" aname) ((mvc_r exp.mvc.model/MvcRepo) (mvc_ps (list ,name)))
                 -> (result/Result (map i64 (list ,cty)) exp.mvc.core/RepoErr) (!io !actors)
               (let ((mvc_pks (exp.mvc.model/mvc__collect-pks mvc_ps ,pkget)))
                 (if (null mvc_pks) (result/Ok (map))
-                  (exp.mvc.model/mvc__decode-groups
-                    (exp.mvc.model/repo-compound-read mvc_r (list (exp.mvc.model/SubPreloadByFk (,ctid) ,fk mvc_pks 200)))
+                  (exp.mvc.model/mvc__decode-packed-groups
+                    (exp.mvc.model/repo-read-packed mvc_r 0 (exp.mvc.model/SubPreloadByFk (,ctid) ,fk mvc_pks 200))
                     ,cdec))))
             (def ,(mksym n "-verify-" aname "-fk-index") ((mvc_r exp.mvc.model/MvcRepo))
                 -> (result/Result str exp.mvc.core/RepoErr) (!io !actors)
@@ -1461,12 +1673,13 @@
   (def- gen-belongs-to (name n bt)
     (if (null bt) nil
       (let* ((b (car bt)) (aname (str (nth 0 b))) (pty (nth 1 b)) (pn (str pty)) (fk (str (nth 2 b)))
-             (fkget (mksym n "-" fk)) (ptid (mksym pn "-table-id")) (pdec (mksym "dbrow->" pn)))
+             (fkget (mksym n "-" fk)) (ptid (mksym pn "-table-id")) (pdec (mksym "packed->" pn)))
         (cons `(def ,(mksym n "-preload-" aname) ((mvc_r exp.mvc.model/MvcRepo) (mvc_cs (list ,name)))
                    -> (result/Result (map i64 ,pty) exp.mvc.core/RepoErr) (!io !actors)
                  (let ((mvc_pks (exp.mvc.model/mvc__collect-pks mvc_cs ,fkget)))
                    (if (null mvc_pks) (result/Ok (map))
-                     (exp.mvc.model/mvc__decode-map (exp.mvc.model/repo-batch-get mvc_r (,ptid) mvc_pks) ,pdec))))
+                     (exp.mvc.model/mvc__decode-packed-map
+                       (exp.mvc.model/repo-read-packed mvc_r 0 (exp.mvc.model/SubBatchGet (,ptid) mvc_pks)) ,pdec))))
               (gen-belongs-to name n (cdr bt))))))
 
   (def- gen-fk-check-forms (hm)
@@ -1476,16 +1689,17 @@
 
   (def- gen-crud-fns (name n pk-sym auto-p hm)
     (let* ((tid (mksym n "-table-id")) (sc (mksym n "-schema")) (uc (mksym n "-unique-cols"))
-           (enc (mksym n "->dbrow")) (dec (mksym "dbrow->" n)) (fks (gen-fk-check-forms hm))
+           (enc (mksym n "->dbrow")) (dec (mksym "packed->" n)) (fks (gen-fk-check-forms hm))
            (pkget (mksym n "-" (str pk-sym))) (pkset (mksym n "-with-" (str pk-sym))) (rvset (mksym n "-with-row-ver")))
       `((def ,(mksym n "-table-meta") () -> exp.mvc.model/TableMeta
           (exp.mvc.model/make-tablemeta (,sc) (,uc) (list ,@fks)))
         (def ,(mksym n "-find-at") ((mvc_r exp.mvc.model/MvcRepo) (mvc_id i64) (mvc_mtx i64)) -> (result/Result ,name exp.mvc.core/RepoErr) (!io !actors)
-          (exp.mvc.model/mvc__decode-opt (exp.mvc.model/repo-get-at mvc_r (,tid) mvc_id mvc_mtx) ,dec ,n))
+          (exp.mvc.model/mvc__decode-packed-opt (exp.mvc.model/repo-read-packed mvc_r mvc_mtx (exp.mvc.model/SubGet (,tid) mvc_id)) ,dec ,n))
         (def ,(mksym n "-find") ((mvc_r exp.mvc.model/MvcRepo) (mvc_id i64)) -> (result/Result ,name exp.mvc.core/RepoErr) (!io !actors)
           (,(mksym n "-find-at") mvc_r mvc_id 0))
         (def ,(mksym n "-paginate-after") ((mvc_r exp.mvc.model/MvcRepo) (mvc_after i64) (mvc_lim i64)) -> (result/Result (list ,name) exp.mvc.core/RepoErr) (!io !actors)
-          (exp.mvc.model/mvc__decode-list (exp.mvc.model/repo-pk-scan-asc mvc_r (,tid) mvc_after mvc_lim) ,dec))
+          (exp.mvc.model/mvc__decode-packed-list
+            (exp.mvc.model/repo-read-packed mvc_r 0 (exp.mvc.model/SubPkScanAsc (,tid) mvc_after mvc_lim)) ,dec))
         (def ,(mksym n "-count") ((mvc_r exp.mvc.model/MvcRepo)) -> (result/Result i64 exp.mvc.core/RepoErr) (!io !actors)
           (exp.mvc.model/repo-count mvc_r (,tid)))
         (def ,(mksym n "-create-tx!") ((mvc_r exp.mvc.model/MvcRepo) (mvc_cs (exp.mvc.core/Changeset ,name))) -> (result/Result (pair ,name i64) exp.mvc.core/RepoErr) (!io !actors)

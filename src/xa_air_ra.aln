@@ -1757,3 +1757,262 @@
     (if (null hl)
       nil
       (xa-air-ra-ld-groups (xa-air-ra-sort-car hl) posv (xa-air-ra-liv-preds-pv blks n) n (i64-vec-make (fx* 2 n) 0)))))
+
+;;; ----------------------------------------------------------------------------
+;;; 3c. Loop-Exit Calls as Cold Safepoints (x86-64 pre-allocation block hint)
+;;; ----------------------------------------------------------------------------
+;;; A raw value live through a loop and across a call on the path leaving it (a loop result used after a runtime call)
+;;; must sit in memory at that call, and with one location per value it would take a stack slot for its whole life:
+;;; the hot loop would reload and store it on every iteration, around its inline allocations too. Call blocks that no
+;;; loop contains but a loop reaches run at most once per invocation, so they are marked `cold`: x86-64 MIR turns their
+;;; calls into cold safepoints (xa-be-x64-mir-cold-call), the RA save plan stores and reloads the live caller-saved
+;;; registers around each such call, and the loop keeps its values in registers. Only a block that every path from the
+;;; entry reaches through a loop, and that reads a raw value from outside the exit region after its first call, gains:
+;;; a block a path reaches around the loop also runs on that path, a value computed after the loop would just trade a
+;;; callee-saved register for the save traffic, and a `val` already has callee-saved root registers. That traffic grows
+;;; with every further call a value crosses, so only such blocks are marked, and only when they hold at most two calls
+;;; in all. Blocks that can reach a loop are left
+;;; alone, as are functions with handlers or catch or arena regions (which never form cold safepoints).
+
+;; Block indices named by the `blk-ref` and `sw-arm` operands of `args` (`bm`: block name -> index), consed onto `acc`.
+(def xa-air-ra-xc-refs (args bm acc)
+  (if (null args)
+    acc
+    (let* ((a (car args))
+           (tag (xa-air-v-op-tag a))
+           (r (cond ((eq tag 'blk-ref) a) ((eq tag 'sw-arm) (xa-air-v-op-arg2 a)) (t nil)))
+           (id (if (and (pairp r) (eq (xa-air-v-op-tag r) 'blk-ref)) (get bm (xa-air-v-op-arg1 r)) nil)))
+      (xa-air-ra-xc-refs (cdr args) bm (if (null id) acc (cons id acc))))))
+
+;; True for the call ops x86-64 MIR turns into cold safepoints in a cold block (xa-be-x64-mir-cold-call).
+(def xa-air-ra-xc-call-op-p (op)
+  (or (equal op "call") (equal op "call.u") (equal op "call.rt") (equal op "call.clo")))
+
+;; Scans instructions [i, n) of a block: `(vec refs ncalls region-p)`, the block references of their operands consed
+;; onto `refs`, the number of calls added to `ncalls`, and whether a catch or arena region opens.
+(def xa-air-ra-xc-scan (insts i n bm refs ncalls region)
+  (if (fx>= i n)
+    (vec refs ncalls region)
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (op (str (xa-air-inst-op ins)))
+           (call-p (xa-air-ra-xc-call-op-p op)))
+      (xa-air-ra-xc-scan insts (fx+ i 1) n bm (xa-air-ra-xc-refs (xa-air-inst-args ins) bm refs)
+        (if call-p (fx+ ncalls 1) ncalls)
+        (or region (equal op "h.catch.enter") (equal op "h.arena.enter"))))))
+
+;; `(vec succs calls region-p)` of AIR blocks [i, n): successor index lists (a superset of the CFG edges: every block
+;; reference of the terminator and the instructions), per-block call counts (0 for a block ending in `trap` or
+;; `unreachable`, whose calls never resume), and whether a region or handler exists.
+(def xa-air-ra-xc-blocks (blocks i n bm succs calls region)
+  (if (fx>= i n)
+    (vec (xa-air-list-to-vec (reverse succs)) (reverse calls) region)
+    (let* ((blk (vec-ref blocks i))
+           (insts (xa-air-blk-insts blk))
+           (tm (xa-air-blk-term blk))
+           (sc (xa-air-ra-xc-scan insts 0 (xa-air-v-ninsts insts) bm
+                 (xa-air-ra-xc-refs (if (null tm) nil (xa-air-term-args tm)) bm nil) 0 nil))
+           (top (if (null tm) "trap" (str (xa-air-term-op tm))))
+           (trap-p (or (equal top "trap") (equal top "unreachable")))
+           (ba (xa-air-blk-attrs blk)))
+      (xa-air-ra-xc-blocks blocks (fx+ i 1) n bm (cons (vec-ref sc 0) succs) (cons (if trap-p 0 (vec-ref sc 1)) calls)
+        (or region (vec-ref sc 2) (and (pairp ba) (xa-air-v-has-attr-p ba "handler")))))))
+
+;; Adds block `b` to the predecessor list of each successor in `ss` (`preds`: index -> list, one entry per edge).
+(def xa-air-ra-xc-add-preds (ss b preds)
+  (if (null ss) preds (xa-air-ra-xc-add-preds (cdr ss) b (put preds (car ss) (cons b (get preds (car ss)))))))
+
+;; `(preds . degs)` of the successor vector `sv` from index i: predecessor lists and out-degrees by block index.
+(def xa-air-ra-xc-preds (sv i n preds degs)
+  (if (fx>= i n)
+    (cons preds degs)
+    (xa-air-ra-xc-preds sv (fx+ i 1) n (xa-air-ra-xc-add-preds (vec-ref sv i) i preds)
+      (put degs i (xa-list-len (vec-ref sv i))))))
+
+;; Lowers the out-degree of every predecessor in `ps` and queues the ones left with none: `(degs . q)`.
+(def xa-air-ra-xc-dec (ps degs q)
+  (if (null ps)
+    (cons degs q)
+    (let ((k (fx- (get degs (car ps)) 1)))
+      (xa-air-ra-xc-dec (cdr ps) (put degs (car ps) k) (if (fx= k 0) (cons (car ps) q) q)))))
+
+;; Peels from the successor-free blocks queued in `q` every block whose successors all peel: the result `b -> t` holds
+;; exactly the blocks that reach no cycle (and so belong to no loop).
+(def xa-air-ra-xc-peel (q preds degs done)
+  (cond
+    ((null q) done)
+    ((has done (car q)) (xa-air-ra-xc-peel (cdr q) preds degs done))
+    (t
+     (let ((r (xa-air-ra-xc-dec (get preds (car q)) degs (cdr q))))
+       (xa-air-ra-xc-peel (cdr r) preds (car r) (put done (car q) t))))))
+
+;; Block indices in [i, n) whose out-degree in `degs` is 0 (`want-p`) or with no `done` entry (otherwise).
+(def xa-air-ra-xc-pick (degs done want-p i n acc)
+  (cond
+    ((fx>= i n) acc)
+    ((if want-p (fx= (get degs i) 0) (not (has done i))) (xa-air-ra-xc-pick degs done want-p (fx+ i 1) n (cons i acc)))
+    (t (xa-air-ra-xc-pick degs done want-p (fx+ i 1) n acc))))
+
+;; Blocks reached from the worklist `wl` along the successor vector `sv`, added to `seen` (`b -> t`).
+(def xa-air-ra-xc-reach (wl sv seen)
+  (cond
+    ((null wl) seen)
+    ((has seen (car wl)) (xa-air-ra-xc-reach (cdr wl) sv seen))
+    (t (xa-air-ra-xc-reach (xa-rev-prepend (vec-ref sv (car wl)) (cdr wl)) sv (put seen (car wl) t)))))
+
+;; In-degree map `b -> k` of blocks [i, n) from the predecessor lists `preds`.
+(def xa-air-ra-xc-indeg (preds i n m)
+  (if (fx>= i n) m (xa-air-ra-xc-indeg preds (fx+ i 1) n (put m i (xa-list-len (get preds i))))))
+
+;; Forward peel from the predecessor-free blocks queued in `q`: every block whose predecessors all peel. The result
+;; `b -> t` holds exactly the blocks that no cycle reaches (the region ahead of every loop).
+(def xa-air-ra-xc-fpeel (q sv indeg acc)
+  (cond
+    ((null q) acc)
+    ((has acc (car q)) (xa-air-ra-xc-fpeel (cdr q) sv indeg acc))
+    (t
+     (let ((r (xa-air-ra-xc-dec (vec-ref sv (car q)) indeg (cdr q))))
+       (xa-air-ra-xc-fpeel (cdr r) sv (car r) (put acc (car q) t))))))
+
+;; The worklist `ks` followed by the successors (in `sv`) of each of its blocks.
+(def xa-air-ra-xc-with-succs (ks sv acc)
+  (if (null ks) acc (xa-air-ra-xc-with-succs (cdr ks) sv (cons (car ks) (xa-rev-prepend (vec-ref sv (car ks)) acc)))))
+
+;; Exit-region (`done`) blocks reached from the worklist `wl` along `sv` without leaving the exit region, added to `seen`.
+(def xa-air-ra-xc-reach-in (wl sv done seen)
+  (cond
+    ((null wl) seen)
+    ((or (has seen (car wl)) (not (has done (car wl)))) (xa-air-ra-xc-reach-in (cdr wl) sv done seen))
+    (t (xa-air-ra-xc-reach-in (xa-rev-prepend (vec-ref sv (car wl)) (cdr wl)) sv done (put seen (car wl) t)))))
+
+;; Exit-region blocks some path from the entry reaches without passing a loop: those reached, inside the exit region,
+;; from the blocks no cycle reaches (`preds`: predecessor lists, `sv`: successor vector).
+(def xa-air-ra-xc-bypass (sv preds n done)
+  (let ((ahead (xa-air-ra-xc-fpeel (xa-air-ra-xc-pick (xa-air-ra-xc-indeg preds 0 n (map)) nil t 0 n nil) sv
+                 (xa-air-ra-xc-indeg preds 0 n (map)) (map))))
+    (xa-air-ra-xc-reach-in (xa-air-ra-xc-with-succs (map-keys ahead) sv nil) sv done (map))))
+
+;; `(marks . ncalls)`: marks (`acc`: index -> t) each non-entry, not yet cold block of [i, n) with calls (`calls`, the
+;; per-block counts from index i) that reaches no cycle (`done`) and is reached only through one (`seen` holds it,
+;; `byp` does not), and their calls.
+(def xa-air-ra-xc-cands (blocks i n calls done seen byp acc k)
+  (if (fx>= i n)
+    (cons acc k)
+    (let* ((ba (xa-air-blk-attrs (vec-ref blocks i)))
+           (ok (and (fx> i 0) (fx> (car calls) 0) (has done i) (has seen i) (not (has byp i))
+                    (not (and (pairp ba) (xa-air-v-has-attr-p ba "cold"))))))
+      (xa-air-ra-xc-cands blocks (fx+ i 1) n (cdr calls) done seen byp (if ok (put acc i t) acc)
+        (if ok (fx+ k (car calls)) k)))))
+
+;; Adds the names of the (name type) entries `ps` (block parameters or instruction destinations) to the set `d`.
+(def xa-air-ra-xc-name-set (ps d)
+  (if (null ps) d (xa-air-ra-xc-name-set (cdr ps) (put d (xa-air-v-param-name (car ps)) t))))
+
+;; The set `d` plus every name defined in the `done` blocks of [i, n): the values the exit region computes itself.
+(def xa-air-ra-xc-region-defs (blocks i n done d)
+  (cond
+    ((fx>= i n) d)
+    ((not (has done i)) (xa-air-ra-xc-region-defs blocks (fx+ i 1) n done d))
+    (t
+     (let ((insts (xa-air-blk-insts (vec-ref blocks i))))
+       (xa-air-ra-xc-region-defs blocks (fx+ i 1) n done
+         (xa-air-ra-xc-inst-defs insts 0 (xa-air-v-ninsts insts)
+           (xa-air-ra-xc-name-set (xa-air-blk-params (vec-ref blocks i)) d)))))))
+
+;; The set `d` plus the destination names of instructions [i, n).
+(def xa-air-ra-xc-inst-defs (insts i n d)
+  (if (fx>= i n)
+    d
+    (xa-air-ra-xc-inst-defs insts (fx+ i 1) n (xa-air-ra-xc-name-set (xa-air-inst-dsts (xa-air-v-inst-at insts i)) d))))
+
+;; True when a name of `vs` is a raw (neither `val` nor SIMD) value from outside the exit region; `dv` is `(defs .
+;; valtbl)`, the names the region defines and the function's value table.
+(def xa-air-ra-xc-any-out-p (vs dv)
+  (cond
+    ((null vs) nil)
+    ((and (not (has (car dv) (car vs)))
+          (let* ((ty (xa-air-v-val-type (car vs) (cdr dv)))
+                 (r (xa-air-ra-norm-rep (if (null ty) "val" ty))))
+            (not (or (equal r "val") (equal r "simd")))))
+     t)
+    (t (xa-air-ra-xc-any-out-p (cdr vs) dv))))
+
+;; Index just past the first call among instructions [i, n), or n without one.
+(def xa-air-ra-xc-after-call (insts i n)
+  (cond
+    ((fx>= i n) n)
+    ((xa-air-ra-xc-call-op-p (str (xa-air-inst-op (xa-air-v-inst-at insts i)))) (fx+ i 1))
+    (t (xa-air-ra-xc-after-call insts (fx+ i 1) n))))
+
+;; True when block `blk` reads a raw value from outside the exit region (`dv`, xa-air-ra-xc-any-out-p) from
+;; instruction `i` on, or in its terminator.
+(def xa-air-ra-xc-blk-out-p (blk i dv)
+  (let ((insts (xa-air-blk-insts blk))
+        (tm (xa-air-blk-term blk)))
+    (or (xa-air-ra-xc-insts-out-p insts i (xa-air-v-ninsts insts) dv)
+        (and (not (null tm)) (xa-air-ra-xc-any-out-p (xa-air-v-term-vars tm) dv)))))
+
+;; True when an instruction of [i, n) reads a raw value from outside the exit region (`dv`).
+(def xa-air-ra-xc-insts-out-p (insts i n dv)
+  (cond
+    ((fx>= i n) nil)
+    ((xa-air-ra-xc-any-out-p (xa-air-v-inst-vars (xa-air-v-inst-at insts i)) dv) t)
+    (t (xa-air-ra-xc-insts-out-p insts (fx+ i 1) n dv))))
+
+;; True when an exit-region (`done`) block of the worklist `wl`, or one it reaches, reads a raw value from outside the
+;; exit region (`dv`).
+(def xa-air-ra-xc-reach-out-p (wl blocks sv done dv seen)
+  (cond
+    ((null wl) nil)
+    ((or (has seen (car wl)) (not (has done (car wl)))) (xa-air-ra-xc-reach-out-p (cdr wl) blocks sv done dv seen))
+    ((xa-air-ra-xc-blk-out-p (vec-ref blocks (car wl)) 0 dv) t)
+    (t (xa-air-ra-xc-reach-out-p (xa-rev-prepend (vec-ref sv (car wl)) (cdr wl)) blocks sv done dv (put seen (car wl) t)))))
+
+;; `(marks . ncalls)` restricted to the candidates `ks` (calls per block in the vector `cv`) after whose first call a
+;; raw value from outside the exit region (`dv`) is read, in the block or in exit blocks it reaches.
+(def xa-air-ra-xc-gainers (ks blocks sv done dv cv acc k)
+  (if (null ks)
+    (cons acc k)
+    (let* ((b (car ks))
+           (insts (xa-air-blk-insts (vec-ref blocks b)))
+           (g (or (xa-air-ra-xc-blk-out-p (vec-ref blocks b) (xa-air-ra-xc-after-call insts 0 (xa-air-v-ninsts insts)) dv)
+                  (xa-air-ra-xc-reach-out-p (vec-ref sv b) blocks sv done dv (map)))))
+      (xa-air-ra-xc-gainers (cdr ks) blocks sv done dv cv (if g (put acc b t) acc) (if g (fx+ k (vec-ref cv b)) k)))))
+
+;; Blocks [i, n) as a vector, with "cold" added to the attributes of the blocks marked in `mk`.
+(def xa-air-ra-xc-mark (blocks i n mk acc)
+  (if (fx>= i n)
+    (xa-air-list-to-vec (reverse acc))
+    (let ((blk (vec-ref blocks i)))
+      (xa-air-ra-xc-mark blocks (fx+ i 1) n mk
+        (cons (if (has mk i)
+                (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-insts blk)
+                  (xa-air-blk-term blk) (cons "cold" (xa-air-blk-attrs blk)))
+                blk)
+              acc)))))
+
+;; `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on x86-64 targets that pin `r12`, or
+;; `air-fn` itself when there are none, they hold more than two calls, or it has a handler, catch or arena region.
+(def xa-air-ra-xc-mark-exit-calls (air-fn target)
+  (let* ((blocks (xa-air-fn-blocks air-fn))
+         (n (if (vecp blocks) (vec-len blocks) 0)))
+    (if (or (fx< n 2) (not (equal (xa-air-ra-tgt-name target) "x86-64")) (not (xa-air-ra-tgt-is-pinned-p target "r12")))
+      air-fn
+      (let* ((bi (xa-air-ra-xc-blocks blocks 0 n (xa-air-ra-bridge-blk-map-loop blocks 0 n (map)) nil nil nil))
+             (pd (if (vec-ref bi 2) nil (xa-air-ra-xc-preds (vec-ref bi 0) 0 n (map) (map))))
+             (done (if (null pd) nil
+                     (xa-air-ra-xc-peel (xa-air-ra-xc-pick (cdr pd) nil t 0 n nil) (car pd) (cdr pd) (map))))
+             (cands (if (or (null done) (fx= (map-len done) n))
+                      (cons (map) 0)
+                      (xa-air-ra-xc-cands blocks 0 n (vec-ref bi 1) done
+                        (xa-air-ra-xc-reach (xa-air-ra-xc-pick nil done nil 0 n nil) (vec-ref bi 0) (map))
+                        (xa-air-ra-xc-bypass (vec-ref bi 0) (car pd) n done) (map) 0)))
+             (mk (if (fx= (map-len (car cands)) 0)
+                   cands
+                   (xa-air-ra-xc-gainers (map-keys (car cands)) blocks (vec-ref bi 0) done
+                     (cons (xa-air-ra-xc-region-defs blocks 0 n done (map)) (xa-air-fn-valtbl air-fn))
+                     (xa-air-list-to-vec (vec-ref bi 1)) (map) 0))))
+        (if (or (fx= (map-len (car mk)) 0) (fx> (cdr mk) 2))
+          air-fn
+          (xa-air-mk-fn (xa-air-fn-name air-fn) (xa-air-fn-params air-fn) (xa-air-fn-rets air-fn)
+            (xa-air-fn-effects air-fn) (xa-air-fn-caps air-fn) (xa-air-ra-xc-mark blocks 0 n (car mk) nil)
+            (xa-air-fn-valtbl air-fn) (xa-air-fn-valord air-fn) (xa-air-fn-blkidx air-fn) (xa-air-fn-attrs air-fn)))))))

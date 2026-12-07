@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 88 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 89 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1662,6 +1662,18 @@ export function xaBeA64VNeonMn(opstr: unknown, ety: unknown): unknown {
     } else {
       return sym("v-mul");
     }
+  } else if (al_equal(opstr, "v.min")) {
+    if ((al_truthy(fl) || al_equal(ety, "i64"))) {
+      return null;
+    } else {
+      return sym("v-smin");
+    }
+  } else if (al_equal(opstr, "v.max")) {
+    if ((al_truthy(fl) || al_equal(ety, "i64"))) {
+      return null;
+    } else {
+      return sym("v-smax");
+    }
   } else if (al_equal(opstr, "v.cmpeq")) {
     if (al_truthy(fl)) {
       return sym("v-fcmeq");
@@ -1703,6 +1715,54 @@ export function xaBeA64VOpArr(opstr: unknown, vty: unknown): unknown {
     }
   } else {
     return xaBeA64VArrOf(vty);
+  }
+}
+
+/**
+ * Lower `v.min`/`v.max` on f32/f64/i64 lanes via NEON `fcmgt`/`cmgt` + `bsl` so float NaN and -0.0/+0.0 match
+ * scalar `(if (< a b) a b)` / `(if (> a b) a b)` and x86-64 SSE `minps`/`minpd`/`maxps`/`maxpd` bit-for-bit.
+ */
+export function xaBeA64EmitVNeonMinmax(minP: unknown, vty: unknown, d0Xloc: unknown, opA: unknown, opB: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown): unknown {
+  const vi = xaBeA64VecInfo(vty);
+  const ety = nth(0n, vi);
+  const fl = (al_equal(ety, "f64") || al_equal(ety, "f32"));
+  const cmpMn = (al_truthy(fl) ? sym("v-fcmgt") : sym("v-cmgt"));
+  const arr = xaBeA64VArrOf(vty);
+  const barr = ((nth(3n, vi) > 8n) ? sym("b16") : sym("b8"));
+  const pa = xaBeA64VSrc(opA, 30n, locMap, vmap, fr, dataMap, st);
+  const pb = xaBeA64VSrc(opB, 31n, locMap, vmap, fr, dataMap, tail(pa));
+  const ra = head(pa);
+  const rb = head(pb);
+  const dx = xaBeA64OpFprId(d0Xloc);
+  const borrow = (
+    (al_bool((dx < 0n)) || (al_bool((dx === ra)) || al_bool((dx === rb)))) &&
+    (
+      (al_bool((ra === 30n)) || al_bool((rb === 30n))) &&
+      (al_bool((ra === 31n)) || al_bool((rb === 31n)))
+    )
+  );
+  const rm = (((dx >= 0n) && (!(dx === ra)) && (!(dx === rb))) ? dx : (((!(ra === 30n)) && (!(rb === 30n))) ? 30n : (((!(ra === 31n)) && (!(rb === 31n))) ? 31n : xaBeA64PickFprTemp([dx, 30n, 31n]))));
+  const s0 = (
+    al_truthy(borrow)
+      ? (() => {
+        const __th_1 = tail(pb);
+        const __th_2 = xaBeA64Emit([sym("sub-i"), 31n, 31n, 16n], __th_1);
+        return xaBeA64Emit([sym("str-q"), rm, 31n, 0n], __th_2);
+      })()
+      : tail(pb)
+  );
+  const s1 = (() => {
+    const __th_1 = s0;
+    const __th_2 = xaBeA64Emit((al_truthy(minP) ? [cmpMn, arr, rm, rb, ra] : [cmpMn, arr, rm, ra, rb]), __th_1);
+    const __th_3 = xaBeA64Emit([sym("v-bsl"), barr, rm, ra, rb], __th_2);
+    return xaBeA64VPut(d0Xloc, rm, fr, __th_3);
+  })();
+  if (al_truthy(borrow)) {
+    const __th_1 = s1;
+    const __th_2 = xaBeA64Emit([sym("ldr-q"), rm, 31n, 0n], __th_1);
+    return xaBeA64Emit([sym("add-i"), 31n, 31n, 16n], __th_2);
+  } else {
+    return s1;
   }
 }
 
@@ -2546,6 +2606,8 @@ export function xaBeA64LowerInstOp(ins: unknown, ipos: unknown, airFn: unknown, 
     } else if ((al_equal(opstr, "v.add") ||
       al_equal(opstr, "v.sub") ||
       al_equal(opstr, "v.mul") ||
+      al_equal(opstr, "v.min") ||
+      al_equal(opstr, "v.max") ||
       al_equal(opstr, "v.cmpeq") ||
       al_equal(opstr, "v.cmpgt") ||
       al_equal(opstr, "v.or") ||
@@ -2555,10 +2617,12 @@ export function xaBeA64LowerInstOp(ins: unknown, ipos: unknown, airFn: unknown, 
       const opB = nth(1n, args);
       const vty = xaAirVOpType(opA, valtbl);
       const mn = xaBeA64VNeonMn(opstr, nth(0n, xaBeA64VecInfo(vty)));
-      if ((mn === null)) {
-        return xaBeA64EmitVLaneOp(opstr, d0Xloc, vty, opA, opB, null, locMap, vmap, fr, dataMap, st);
-      } else {
+      if ((!(mn === null))) {
         return xaBeA64EmitVNeonBin(mn, xaBeA64VOpArr(opstr, vty), d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st);
+      } else if ((al_equal(opstr, "v.min") || al_equal(opstr, "v.max"))) {
+        return xaBeA64EmitVNeonMinmax(al_equal(opstr, "v.min"), vty, d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st);
+      } else {
+        return xaBeA64EmitVLaneOp(opstr, d0Xloc, vty, opA, opB, null, locMap, vmap, fr, dataMap, st);
       }
     } else if (al_equal(opstr, "v.fma")) {
       const opA = nth(0n, args);

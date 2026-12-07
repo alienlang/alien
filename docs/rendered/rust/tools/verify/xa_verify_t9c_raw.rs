@@ -1074,7 +1074,8 @@ pub fn xan_t9c_check_ret_match(cls: Val, stags: Val, rkind: Val, tvenv: Val, cen
         cons(true, None)
     } else {
         let c = head(cls);
-        if (!(pairp(c) && al_truthy(&(xan_proper_list_p(c))) && pairp(tail(c)))) {
+        if ((!(pairp(c) && al_truthy(&(xan_proper_list_p(c))) && pairp(tail(c)))) ||
+            al_eq(head(c), sym("__xt18a_end"))) {
             xan_t9c_check_ret_match(tail(cls), stags, rkind, tvenv, cenv, locs, gtvs, gt, ctx)
         } else {
             let r = xan_t9c_check_ret_tv(xan_t9c_last_expr(tail(c)), rkind, xan_t9c_tag_pat(head(c), stags, tvenv), xan_t9c_drop_pat_env(head(c), cenv), xan_t9c_add_pat_locals(head(c), locs), gtvs, gt, ctx);

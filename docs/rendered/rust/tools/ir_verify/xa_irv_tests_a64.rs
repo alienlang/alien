@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 31 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 33 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3643,7 +3643,188 @@ fn xav_a64_run_real_dumps(comp: String, td: String, rt_a: Vec<Val>, rt_b: Vec<Va
     }
 }
 
-/// Run the complete AArch64 MIR verifier self-test suite (positives + 257 negatives + real compiled dumps).
+/// Synthetic AArch64 CT-verifier SIMD taint cases: secret in vn (pos 3) or vm (pos 4) must taint public vd (pos 2)
+/// through v-smin/v-smax/v-sub/v-and and trip the cbz sink, and v-fsub must reject a secret operand as an FP sink.
+// local
+fn xav_a64_ct_simd_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-ct-v-smin-vn",
+            "xfn_ct_smin1",
+            "secret",
+            vec![
+                vec![sym("lbl"), "xfn_ct_smin1"],
+                vec![sym("fmov-dx"), 1, 0],
+                vec![sym("v-movi0"), 2],
+                vec![sym("v-movi0"), 3],
+                vec![sym("v-smin"), sym("s4"), 3, 1, 2],
+                vec![sym("fmov-xd"), 2, 3],
+                vec![sym("cbz"), 2, "L1"],
+                vec![sym("lbl"), "L1"],
+                vec![sym("ret")]
+            ]
+        ],
+        vec![
+            "a64-ct-v-smin-vm",
+            "xfn_ct_smin2",
+            "secret",
+            vec![
+                vec![sym("lbl"), "xfn_ct_smin2"],
+                vec![sym("fmov-dx"), 1, 0],
+                vec![sym("v-movi0"), 2],
+                vec![sym("v-movi0"), 3],
+                vec![sym("v-smin"), sym("s4"), 3, 2, 1],
+                vec![sym("fmov-xd"), 2, 3],
+                vec![sym("cbz"), 2, "L1"],
+                vec![sym("lbl"), "L1"],
+                vec![sym("ret")]
+            ]
+        ],
+        vec![
+            "a64-ct-v-smax-vn",
+            "xfn_ct_smax1",
+            "secret",
+            vec![
+                vec![sym("lbl"), "xfn_ct_smax1"],
+                vec![sym("fmov-dx"), 1, 0],
+                vec![sym("v-movi0"), 2],
+                vec![sym("v-movi0"), 3],
+                vec![sym("v-smax"), sym("s4"), 3, 1, 2],
+                vec![sym("fmov-xd"), 2, 3],
+                vec![sym("cbz"), 2, "L1"],
+                vec![sym("lbl"), "L1"],
+                vec![sym("ret")]
+            ]
+        ],
+        vec![
+            "a64-ct-v-smax-vm",
+            "xfn_ct_smax2",
+            "secret",
+            vec![
+                vec![sym("lbl"), "xfn_ct_smax2"],
+                vec![sym("fmov-dx"), 1, 0],
+                vec![sym("v-movi0"), 2],
+                vec![sym("v-movi0"), 3],
+                vec![sym("v-smax"), sym("s4"), 3, 2, 1],
+                vec![sym("fmov-xd"), 2, 3],
+                vec![sym("cbz"), 2, "L1"],
+                vec![sym("lbl"), "L1"],
+                vec![sym("ret")]
+            ]
+        ],
+        vec![
+            "a64-ct-v-sub-vn",
+            "xfn_ct_sub1",
+            "secret",
+            vec![
+                vec![sym("lbl"), "xfn_ct_sub1"],
+                vec![sym("fmov-dx"), 1, 0],
+                vec![sym("v-movi0"), 2],
+                vec![sym("v-movi0"), 3],
+                vec![sym("v-sub"), sym("s4"), 3, 1, 2],
+                vec![sym("fmov-xd"), 2, 3],
+                vec![sym("cbz"), 2, "L1"],
+                vec![sym("lbl"), "L1"],
+                vec![sym("ret")]
+            ]
+        ],
+        vec![
+            "a64-ct-v-sub-vm",
+            "xfn_ct_sub2",
+            "secret",
+            vec![
+                vec![sym("lbl"), "xfn_ct_sub2"],
+                vec![sym("fmov-dx"), 1, 0],
+                vec![sym("v-movi0"), 2],
+                vec![sym("v-movi0"), 3],
+                vec![sym("v-sub"), sym("s4"), 3, 2, 1],
+                vec![sym("fmov-xd"), 2, 3],
+                vec![sym("cbz"), 2, "L1"],
+                vec![sym("lbl"), "L1"],
+                vec![sym("ret")]
+            ]
+        ],
+        vec![
+            "a64-ct-v-and-vn",
+            "xfn_ct_and1",
+            "secret",
+            vec![
+                vec![sym("lbl"), "xfn_ct_and1"],
+                vec![sym("fmov-dx"), 1, 0],
+                vec![sym("v-movi0"), 2],
+                vec![sym("v-movi0"), 3],
+                vec![sym("v-and"), sym("b16"), 3, 1, 2],
+                vec![sym("fmov-xd"), 2, 3],
+                vec![sym("cbz"), 2, "L1"],
+                vec![sym("lbl"), "L1"],
+                vec![sym("ret")]
+            ]
+        ],
+        vec![
+            "a64-ct-v-and-vm",
+            "xfn_ct_and2",
+            "secret",
+            vec![
+                vec![sym("lbl"), "xfn_ct_and2"],
+                vec![sym("fmov-dx"), 1, 0],
+                vec![sym("v-movi0"), 2],
+                vec![sym("v-movi0"), 3],
+                vec![sym("v-and"), sym("b16"), 3, 2, 1],
+                vec![sym("fmov-xd"), 2, 3],
+                vec![sym("cbz"), 2, "L1"],
+                vec![sym("lbl"), "L1"],
+                vec![sym("ret")]
+            ]
+        ],
+        vec![
+            "a64-ct-v-fsub-fp-sink",
+            "xfn_ct_fsub1",
+            "floating-point MIR opcode v-fsub",
+            vec![
+                vec![sym("lbl"), "xfn_ct_fsub1"],
+                vec![sym("fmov-dx"), 1, 0],
+                vec![sym("v-movi0"), 2],
+                vec![sym("v-movi0"), 3],
+                vec![sym("v-fsub"), sym("s4"), 3, 1, 2],
+                vec![sym("ret")]
+            ]
+        ]
+    ]
+}
+
+/// Run every AArch64 CT SIMD taint case via `xcb-check-mir`, asserting each rejects with its expected violation substring.
+// local
+fn xav_a64_run_ct_simd_loop(cases: Vec<Val>, rt_a: Vec<Val>, cnt: i64) -> (bool, i64, Option<String>) {
+    if cases.is_none() {
+        (true, cnt, None)
+    } else {
+        let c = head(cases);
+        let nm = nth(0, c);
+        let lbl = nth(1, c);
+        let want = nth(2, c);
+        let insts = nth(3, c);
+        let mir = vec![vec![lbl, 0, 0, true, insts]];
+        let (ok, msg, viols) = xcb_check_mir(None, mir, lbl, vec![0], HashMap::new(), None, rt_a, "a64");
+        let joined = bytes_concat(
+            xav_list_fold(
+                (|acc: Vec<Val>, v| -> Vec<Val> {
+                    cons(v.to_string(), cons(" ", acc))
+                }),
+                None,
+                viols
+            )
+        );
+        if al_truthy(&(ok)) {
+            (None, cnt, concat("A64 CT SIMD negative unexpectedly passed: ", nm))
+        } else if (!(al_truthy(&(xav_str_contains_p(joined, want))))) {
+            (None, cnt, concat("A64 CT SIMD wrong reason: ", nm, " (want \"", want, "\", got \"", joined, "\" / ", msg, ")"))
+        } else {
+            xav_a64_run_ct_simd_loop(tail(cases), rt_a, al_wrap((cnt + 1)))
+        }
+    }
+}
+
+/// Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
 /// Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 // !caps: (!fs !exec !try)
 pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: Val) -> Vec<Val> {
@@ -3691,11 +3872,22 @@ pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: V
         if okn.is_none() {
             vec![None, nn, np, None, errn]
         } else {
-            let (okr, rf, ri, logs, errr) = xav_a64_run_real_dumps(comp, td, rt_a, rt_b, verbose);
-            if okr.is_none() {
-                vec![None, nn, np, logs, errr]
+            let (okct, nct, errct) = xav_a64_run_ct_simd_loop(xav_a64_ct_simd_cases(), rt_a, 0);
+            if okct.is_none() {
+                vec![None, nn, np, None, errct]
             } else {
-                vec![true, nn, np, logs, concat("a64_fns=", rf.to_string(), " a64_insts=", ri.to_string())]
+                let (okr, rf, ri, logs, errr) = xav_a64_run_real_dumps(comp, td, rt_a, rt_b, verbose);
+                if okr.is_none() {
+                    vec![None, nn, np, logs, errr]
+                } else {
+                    vec![
+                        true,
+                        al_wrap((nn + nct)),
+                        np,
+                        logs,
+                        concat("a64_fns=", rf.to_string(), " a64_insts=", ri.to_string())
+                    ]
+                }
             }
         }
     }

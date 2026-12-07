@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 73 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 78 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2356,5 +2356,232 @@ func xaBeX64EmitCallbackTramps(cbs any, tgtDesc any, fnLblMap any) any {
 	} else {
 		return xaBeX64EmitCallbackTrampsLoop(cbs, tgtDesc, fnLblMap, nil)
 	}
+}
+
+// Opcode of a 16-byte baseline SSE/SSE2 register-register vector binop, or nil when handled by a multi-op helper.
+func xaBeX64VBinopOpc16(opstr any, ety any) any {
+	if alEqual(opstr, "v.add") {
+		if alEqual(ety, "f64") {
+			return 99
+		} else if alEqual(ety, "f32") {
+			return 169
+		} else if alEqual(ety, "i32") {
+			return 154
+		} else if alEqual(ety, "i64") {
+			return 192
+		} else if alEqual(ety, "i8") {
+			return 179
+		} else {
+			return nil
+		}
+	} else if alEqual(opstr, "v.sub") {
+		if alEqual(ety, "f64") {
+			return 194
+		} else if alEqual(ety, "f32") {
+			return 198
+		} else if alEqual(ety, "i32") {
+			return 199
+		} else if alEqual(ety, "i64") {
+			return 193
+		} else {
+			return nil
+		}
+	} else if alEqual(opstr, "v.mul") {
+		if alEqual(ety, "f64") {
+			return 100
+		} else if alEqual(ety, "f32") {
+			return 170
+		} else {
+			return nil
+		}
+	} else if alEqual(opstr, "v.min") {
+		if alEqual(ety, "f32") {
+			return 200
+		} else if alEqual(ety, "f64") {
+			return 201
+		} else {
+			return nil
+		}
+	} else if alEqual(opstr, "v.max") {
+		if alEqual(ety, "f32") {
+			return 202
+		} else if alEqual(ety, "f64") {
+			return 203
+		} else {
+			return nil
+		}
+	} else if alEqual(opstr, "v.cmpeq") {
+		if alEqual(ety, "i8") {
+			return 82
+		} else {
+			return nil
+		}
+	} else if alEqual(opstr, "v.cmpgt") {
+		if alEqual(ety, "i8") {
+			return 181
+		} else if alEqual(ety, "i32") {
+			return 204
+		} else {
+			return nil
+		}
+	} else if alEqual(opstr, "v.or") {
+		return 83
+	} else if alEqual(opstr, "v.and") {
+		return 195
+	} else if alEqual(opstr, "v.xor") {
+		return 168
+	} else {
+		return nil
+	}
+}
+
+// Baseline SSE2 4-wide `i32` multiply (pmuludq + pshufd + punpckldq, zero SSE4.1): dx = ax * bx (mod 2^32).
+// Uses `dx` as the second working register when `dx` aliases neither input, so only `xmm15` (free scratch) is needed.
+func xaBeX64VFastI32Mul(dx any, ax any, bx any, fr any, st any) any {
+	reuseDx := ((!(dx == ax)) && (!(dx == bx)))
+	t0 := xaBeX64PickXmmTemp([]any{dx, ax, bx})
+	t1 := func() any { if alTruthy(reuseDx) { return dx }; return xaBeX64PickXmmTemp([]any{dx, ax, bx, t0}) }()
+	tmp0 := xaBeX64FrTmp0(fr)
+	tmp1 := xaBeX64FrTmp1(fr)
+	s0 := xaBeX64EmitXmmTmpSave(fr, 5, tmp0, t0, st)
+	s1 := func() any { if alTruthy(reuseDx) { return s0 }; return xaBeX64EmitXmmTmpSave(fr, 5, tmp1, t1, s0) }()
+	s2 := func() any {
+		__th_1 := s1
+		__th_2 := xaBeX64Emit([]any{155, t0, ax, 245}, __th_1)
+		__th_3 := xaBeX64Emit([]any{155, t1, bx, 245}, __th_2)
+		__th_4 := xaBeX64Emit([]any{205, t0, t1}, __th_3)
+		__th_5 := xaBeX64Emit([]any{152, t1, ax}, __th_4)
+		__th_6 := xaBeX64Emit([]any{205, t1, bx}, __th_5)
+		__th_7 := xaBeX64Emit([]any{155, t1, t1, 8}, __th_6)
+		__th_8 := xaBeX64Emit([]any{155, t0, t0, 8}, __th_7)
+		return xaBeX64Emit([]any{206, t1, t0}, __th_8)
+	}()
+	s3 := func() any {
+		if alTruthy(reuseDx) {
+			return s2
+		} else {
+			__th_1 := s2
+			__th_2 := xaBeX64Emit([]any{152, dx, t1}, __th_1)
+			return xaBeX64EmitXmmTmpRest(fr, t1, 5, tmp1, __th_2)
+		}
+	}()
+	return xaBeX64EmitXmmTmpRest(fr, t0, 5, tmp0, s3)
+}
+
+// Baseline SSE2 4-wide signed `i32` min (`min-p = t`) or max (`min-p = nil`) via pcmpgtd + pxor + pand (zero SSE4.1).
+// Commutes operands when `dx == bx` so only a single scratch register (`xmm15`, free) is needed with zero spills.
+func xaBeX64VFastI32Minmax(minP any, dx any, ax any, bx any, fr any, st any) any {
+	if (ax == bx) {
+		if (dx == ax) {
+			return st
+		} else {
+			return xaBeX64Emit([]any{152, dx, ax}, st)
+		}
+	} else {
+		a := func() any { if (dx == bx) { return bx }; return ax }()
+		b := func() any { if (dx == bx) { return ax }; return bx }()
+		t0 := xaBeX64PickXmmTemp([]any{dx, a, b})
+		tmp0 := xaBeX64FrTmp0(fr)
+		s0 := xaBeX64EmitXmmTmpSave(fr, 5, tmp0, t0, st)
+		s1 := func() any {
+			if alTruthy(minP) {
+				__th_1 := s0
+				__th_2 := xaBeX64Emit([]any{152, t0, b}, __th_1)
+				return xaBeX64Emit([]any{204, t0, a}, __th_2)
+			} else {
+				__th_1 := s0
+				__th_2 := xaBeX64Emit([]any{152, t0, a}, __th_1)
+				return xaBeX64Emit([]any{204, t0, b}, __th_2)
+			}
+		}()
+		s2 := func() any { if (dx == a) { return s1 }; return xaBeX64Emit([]any{152, dx, a}, s1) }()
+		s3 := func() any {
+			__th_1 := s2
+			__th_2 := xaBeX64Emit([]any{168, dx, b}, __th_1)
+			__th_3 := xaBeX64Emit([]any{195, dx, t0}, __th_2)
+			return xaBeX64Emit([]any{168, dx, b}, __th_3)
+		}()
+		return xaBeX64EmitXmmTmpRest(fr, t0, 5, tmp0, s3)
+	}
+}
+
+// Register-resident 16-byte `v.broadcast` for i8, i32, i64, f32, and f64 using baseline SSE2 instructions.
+func xaBeX64VFastBroadcast16(ety any, srcOp any, dx any, locMap any, vmap any, fr any, st any) any {
+	tag := xaAirVOpTag(srcOp)
+	if alEqual(ety, "i8") {
+		sg := xaBeX64SelOpGpr(srcOp, locMap, vmap, fr)
+		if (sg < 0) {
+			return nil
+		} else {
+			__th_1 := st
+			__th_2 := xaBeX64Emit([]any{1, 11, sg}, __th_1)
+			__th_3 := xaBeX64Emit([]any{31, 11, 255}, __th_2)
+			__th_4 := xaBeX64Emit([]any{77, 11, 11, 16843009}, __th_3)
+			__th_5 := xaBeX64Emit([]any{79, dx, 11}, __th_4)
+			return xaBeX64Emit([]any{155, dx, dx, 0}, __th_5)
+		}
+	} else if (alEqual(ety, "i32") || alEqual(ety, "i64")) {
+		sg := xaBeX64SelOpGpr(srcOp, locMap, vmap, fr)
+		shuf := func() any { if alEqual(ety, "i32") { return 0 }; return 68 }()
+		if (sg >= 0) {
+			__th_1 := st
+			__th_2 := xaBeX64Emit([]any{79, dx, sg}, __th_1)
+			return xaBeX64Emit([]any{155, dx, dx, shuf}, __th_2)
+		} else if (alEq(tag, alSym("var")) || alEq(tag, alSym("imm-i"))) {
+			__th_1 := st
+			__th_2 := xaBeX64LoadOpGpr(srcOp, 11, locMap, vmap, fr, nil, nil, __th_1)
+			__th_3 := xaBeX64Emit([]any{79, dx, 11}, __th_2)
+			return xaBeX64Emit([]any{155, dx, dx, shuf}, __th_3)
+		} else {
+			return nil
+		}
+	} else if alEqual(ety, "f64") {
+		sx := xaBeX64VOpXid(srcOp, locMap, vmap, fr)
+		if (sx >= 0) {
+			if (sx == dx) {
+				return xaBeX64Emit([]any{101, dx, dx}, st)
+			} else {
+				__th_1 := st
+				__th_2 := xaBeX64Emit([]any{152, dx, sx}, __th_1)
+				return xaBeX64Emit([]any{101, dx, dx}, __th_2)
+			}
+		} else if alEq(tag, alSym("var")) {
+			__th_1 := st
+			__th_2 := xaBeX64LoadOpXmm(srcOp, dx, locMap, vmap, fr, nil, __th_1)
+			return xaBeX64Emit([]any{101, dx, dx}, __th_2)
+		} else {
+			return nil
+		}
+	} else if alEqual(ety, "f32") {
+		sx := xaBeX64VOpXid(srcOp, locMap, vmap, fr)
+		if (sx >= 0) {
+			return xaBeX64Emit([]any{155, dx, sx, 0}, st)
+		} else if alEq(tag, alSym("var")) {
+			__th_1 := st
+			__th_2 := xaBeX64LoadOpXmmTyped(srcOp, "f32", dx, locMap, vmap, fr, nil, __th_1)
+			return xaBeX64Emit([]any{155, dx, dx, 0}, __th_2)
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Scalar lane emulation step for `v.min`/`v.max` on integer lanes (`rax`, `r11`) when a vector is spilled or 64-bit.
+func xaBeX64SimdIntMinmax(opstr any, ety any, st any) any {
+	s0 := func() any {
+		if alEqual(ety, "i32") {
+			__th_1 := st
+			__th_2 := xaBeX64Emit([]any{145, 32, 0, 0}, __th_1)
+			return xaBeX64Emit([]any{145, 32, 11, 11}, __th_2)
+		} else {
+			return st
+		}
+	}()
+	cc := func() any { if alEqual(opstr, "v.min") { return "g" }; return "l" }()
+	__th_1 := s0
+	__th_2 := xaBeX64Emit([]any{22, 0, 11}, __th_1)
+	return xaBeX64Emit([]any{76, cc, 0, 11}, __th_2)
 }
 

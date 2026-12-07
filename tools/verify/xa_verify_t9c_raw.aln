@@ -632,7 +632,7 @@
   (if (not (pairp cls))
     (cons t nil)
     (let ((c (car cls)))
-      (if (not (and (pairp c) (xan-proper-list-p c) (pairp (cdr c))))
+      (if (or (not (and (pairp c) (xan-proper-list-p c) (pairp (cdr c)))) (eq (car c) '__xt18a_end))
         (xan-t9c-check-ret-match (cdr cls) stags rkind tvenv cenv locs gtvs gt ctx)
         (let ((r (xan-t9c-check-ret-tv (xan-t9c-last-expr (cdr c)) rkind
                    (xan-t9c-tag-pat (car c) stags tvenv)

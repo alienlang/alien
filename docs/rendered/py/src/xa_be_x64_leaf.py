@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 73 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 78 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1793,4 +1793,226 @@ def xa_be_x64_emit_callback_tramps(cbs, tgt_desc, fn_lbl_map):
         return None
     else:
         return xa_be_x64_emit_callback_tramps_loop(cbs, tgt_desc, fn_lbl_map, None)
+
+# Opcode of a 16-byte baseline SSE/SSE2 register-register vector binop, or nil when handled by a multi-op helper.
+def xa_be_x64_v_binop_opc_16(opstr, ety):
+    if al_equal(opstr, "v.add"):
+        if al_equal(ety, "f64"):
+            return 99
+        elif al_equal(ety, "f32"):
+            return 169
+        elif al_equal(ety, "i32"):
+            return 154
+        elif al_equal(ety, "i64"):
+            return 192
+        elif al_equal(ety, "i8"):
+            return 179
+        else:
+            return None
+    elif al_equal(opstr, "v.sub"):
+        if al_equal(ety, "f64"):
+            return 194
+        elif al_equal(ety, "f32"):
+            return 198
+        elif al_equal(ety, "i32"):
+            return 199
+        elif al_equal(ety, "i64"):
+            return 193
+        else:
+            return None
+    elif al_equal(opstr, "v.mul"):
+        if al_equal(ety, "f64"):
+            return 100
+        elif al_equal(ety, "f32"):
+            return 170
+        else:
+            return None
+    elif al_equal(opstr, "v.min"):
+        if al_equal(ety, "f32"):
+            return 200
+        elif al_equal(ety, "f64"):
+            return 201
+        else:
+            return None
+    elif al_equal(opstr, "v.max"):
+        if al_equal(ety, "f32"):
+            return 202
+        elif al_equal(ety, "f64"):
+            return 203
+        else:
+            return None
+    elif al_equal(opstr, "v.cmpeq"):
+        if al_equal(ety, "i8"):
+            return 82
+        else:
+            return None
+    elif al_equal(opstr, "v.cmpgt"):
+        if al_equal(ety, "i8"):
+            return 181
+        elif al_equal(ety, "i32"):
+            return 204
+        else:
+            return None
+    elif al_equal(opstr, "v.or"):
+        return 83
+    elif al_equal(opstr, "v.and"):
+        return 195
+    elif al_equal(opstr, "v.xor"):
+        return 168
+    else:
+        return None
+
+# Baseline SSE2 4-wide `i32` multiply (pmuludq + pshufd + punpckldq, zero SSE4.1): dx = ax * bx (mod 2^32).
+# Uses `dx` as the second working register when `dx` aliases neither input, so only `xmm15` (free scratch) is needed.
+def xa_be_x64_v_fast_i32_mul(dx, ax, bx, fr, st):
+    reuse_dx = (al_bool((not al_num_eq(dx, ax))) and al_bool((not al_num_eq(dx, bx))))
+    t0 = xa_be_x64_pick_xmm_temp([dx, ax, bx])
+    t1 = (dx if al_truthy(reuse_dx) else xa_be_x64_pick_xmm_temp([dx, ax, bx, t0]))
+    tmp0 = xa_be_x64_fr_tmp0(fr)
+    tmp1 = xa_be_x64_fr_tmp1(fr)
+    s0 = xa_be_x64_emit_xmm_tmp_save(fr, 5, tmp0, t0, st)
+    s1 = (s0 if al_truthy(reuse_dx) else xa_be_x64_emit_xmm_tmp_save(fr, 5, tmp1, t1, s0))
+    s2 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    (
+                                        lambda __th_5:
+                                            (
+                                                lambda __th_6:
+                                                    (
+                                                        lambda __th_7:
+                                                            (lambda __th_8: xa_be_x64_emit([206, t1, t0], __th_8))(xa_be_x64_emit([155, t0, t0, 8], __th_7))
+                                                    )(xa_be_x64_emit([155, t1, t1, 8], __th_6))
+                                            )(xa_be_x64_emit([205, t1, bx], __th_5))
+                                    )(xa_be_x64_emit([152, t1, ax], __th_4))
+                            )(xa_be_x64_emit([205, t0, t1], __th_3))
+                    )(xa_be_x64_emit([155, t1, bx, 245], __th_2))
+            )(xa_be_x64_emit([155, t0, ax, 245], __th_1))
+    )(s1)
+    s3 = (
+        s2
+        if al_truthy(reuse_dx)
+        else (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        xa_be_x64_emit_xmm_tmp_rest(fr, t1, 5, tmp1, __th_2)
+                )(xa_be_x64_emit([152, dx, t1], __th_1))
+        )(s2)
+    )
+    return xa_be_x64_emit_xmm_tmp_rest(fr, t0, 5, tmp0, s3)
+
+# Baseline SSE2 4-wide signed `i32` min (`min-p = t`) or max (`min-p = nil`) via pcmpgtd + pxor + pand (zero SSE4.1).
+# Commutes operands when `dx == bx` so only a single scratch register (`xmm15`, free) is needed with zero spills.
+def xa_be_x64_v_fast_i32_minmax(min_p, dx, ax, bx, fr, st):
+    if al_num_eq(ax, bx):
+        if al_num_eq(dx, ax):
+            return st
+        else:
+            return xa_be_x64_emit([152, dx, ax], st)
+    else:
+        a = (bx if al_num_eq(dx, bx) else ax)
+        b = (ax if al_num_eq(dx, bx) else bx)
+        t0 = xa_be_x64_pick_xmm_temp([dx, a, b])
+        tmp0 = xa_be_x64_fr_tmp0(fr)
+        s0 = xa_be_x64_emit_xmm_tmp_save(fr, 5, tmp0, t0, st)
+        s1 = (
+            (
+                lambda __th_1:
+                    (lambda __th_2: xa_be_x64_emit([204, t0, a], __th_2))(xa_be_x64_emit([152, t0, b], __th_1))
+            )(s0)
+            if al_truthy(min_p)
+            else (
+                lambda __th_1:
+                    (lambda __th_2: xa_be_x64_emit([204, t0, b], __th_2))(xa_be_x64_emit([152, t0, a], __th_1))
+            )(s0)
+        )
+        s2 = (s1 if al_num_eq(dx, a) else xa_be_x64_emit([152, dx, a], s1))
+        s3 = (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        (lambda __th_3: xa_be_x64_emit([168, dx, b], __th_3))(xa_be_x64_emit([195, dx, t0], __th_2))
+                )(xa_be_x64_emit([168, dx, b], __th_1))
+        )(s2)
+        return xa_be_x64_emit_xmm_tmp_rest(fr, t0, 5, tmp0, s3)
+
+# Register-resident 16-byte `v.broadcast` for i8, i32, i64, f32, and f64 using baseline SSE2 instructions.
+def xa_be_x64_v_fast_broadcast_16(ety, src_op, dx, loc_map, vmap, fr, st):
+    tag = xa_air_v_op_tag(src_op)
+    if al_equal(ety, "i8"):
+        sg = xa_be_x64_sel_op_gpr(src_op, loc_map, vmap, fr)
+        if (sg < 0):
+            return None
+        else:
+            __th_1 = st
+            __th_2 = xa_be_x64_emit([1, 11, sg], __th_1)
+            __th_3 = xa_be_x64_emit([31, 11, 255], __th_2)
+            __th_4 = xa_be_x64_emit([77, 11, 11, 16843009], __th_3)
+            __th_5 = xa_be_x64_emit([79, dx, 11], __th_4)
+            return xa_be_x64_emit([155, dx, dx, 0], __th_5)
+    elif (al_equal(ety, "i32") or al_equal(ety, "i64")):
+        sg = xa_be_x64_sel_op_gpr(src_op, loc_map, vmap, fr)
+        shuf = (0 if al_equal(ety, "i32") else 68)
+        if (sg >= 0):
+            __th_1 = st
+            __th_2 = xa_be_x64_emit([79, dx, sg], __th_1)
+            return xa_be_x64_emit([155, dx, dx, shuf], __th_2)
+        elif (al_eq(tag, sym("var")) or al_eq(tag, sym("imm-i"))):
+            __th_1 = st
+            __th_2 = xa_be_x64_load_op_gpr(src_op, 11, loc_map, vmap, fr, None, None, __th_1)
+            __th_3 = xa_be_x64_emit([79, dx, 11], __th_2)
+            return xa_be_x64_emit([155, dx, dx, shuf], __th_3)
+        else:
+            return None
+    elif al_equal(ety, "f64"):
+        sx = xa_be_x64_v_op_xid(src_op, loc_map, vmap, fr)
+        if (sx >= 0):
+            if al_num_eq(sx, dx):
+                return xa_be_x64_emit([101, dx, dx], st)
+            else:
+                __th_1 = st
+                __th_2 = xa_be_x64_emit([152, dx, sx], __th_1)
+                return xa_be_x64_emit([101, dx, dx], __th_2)
+        elif al_eq(tag, sym("var")):
+            __th_1 = st
+            __th_2 = xa_be_x64_load_op_xmm(src_op, dx, loc_map, vmap, fr, None, __th_1)
+            return xa_be_x64_emit([101, dx, dx], __th_2)
+        else:
+            return None
+    elif al_equal(ety, "f32"):
+        sx = xa_be_x64_v_op_xid(src_op, loc_map, vmap, fr)
+        if (sx >= 0):
+            return xa_be_x64_emit([155, dx, sx, 0], st)
+        elif al_eq(tag, sym("var")):
+            __th_1 = st
+            __th_2 = xa_be_x64_load_op_xmm_typed(src_op, "f32", dx, loc_map, vmap, fr, None, __th_1)
+            return xa_be_x64_emit([155, dx, dx, 0], __th_2)
+        else:
+            return None
+    else:
+        return None
+
+# Scalar lane emulation step for `v.min`/`v.max` on integer lanes (`rax`, `r11`) when a vector is spilled or 64-bit.
+def xa_be_x64_simd_int_minmax(opstr, ety, st):
+    s0 = (
+        (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        xa_be_x64_emit([145, 32, 11, 11], __th_2)
+                )(xa_be_x64_emit([145, 32, 0, 0], __th_1))
+        )(st)
+        if al_equal(ety, "i32")
+        else st
+    )
+    cc = ("g" if al_equal(opstr, "v.min") else "l")
+    __th_1 = s0
+    __th_2 = xa_be_x64_emit([22, 0, 11], __th_1)
+    return xa_be_x64_emit([76, cc, 0, 11], __th_2)
 

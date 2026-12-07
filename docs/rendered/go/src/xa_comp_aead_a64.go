@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 31 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 55 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -10,6 +10,7 @@ type AlPair struct {
 }
 
 func alSym(s string) AlSym { return AlSym(s) }
+func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -51,6 +52,7 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
+func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -707,9 +709,10 @@ func xaA64aeStackStr(acc any, s any, off any) any {
 	}
 }
 
-// Emit `rt_aead_hw_probe(x0) -> flags` at label `lbl`: 1 = portable, 3 = AESE + PMULL usable. Walks the saved
-// envp (an exact `ALIEN_NO_HW_AEAD=1` forces 1) and then the auxv after it for AT_HWCAP (16) bits 3 (AES) and
-// 4 (PMULL). A zero `rt_cli_envp` (C-main embeddings) reports the portable path.
+// Emit `rt_aead_hw_probe(x0) -> flags` at label `lbl`: 1 = portable, bit 5 (32) = NEON ChaCha20 keystream leaf
+// (baseline Advanced SIMD), bit 1 (2) = AESE + PMULL usable. Walks the saved envp (an exact `ALIEN_NO_HW_AEAD=1`
+// forces 1) and then the auxv after it for AT_HWCAP (16) bits 3 (AES) and 4 (PMULL). A zero `rt_cli_envp` (C-main
+// embeddings) reports the portable path.
 // local
 func xaA64aeProbeIr(lbl any) any {
 	a0 := xaA64aeStackStr(
@@ -727,7 +730,7 @@ func xaA64aeProbeIr(lbl any) any {
 			__th_6 := alCons([]any{alSym("lbl"), ".La_aeadp_env"}, __th_5)
 			__th_7 := alCons([]any{alSym("ldr-x"), 10, 9, 0}, __th_6)
 			__th_8 := alCons([]any{alSym("add-i"), 9, 9, 8}, __th_7)
-			__th_9 := alCons([]any{alSym("cbz"), 10, ".La_aeadp_aux"}, __th_8)
+			__th_9 := alCons([]any{alSym("cbz"), 10, ".La_aeadp_aux0"}, __th_8)
 			__th_10 := alCons([]any{alSym("add-i"), 11, 31, 0}, __th_9)
 			__th_11 := alCons([]any{alSym("lbl"), ".La_aeadp_cmp"}, __th_10)
 			__th_12 := alCons([]any{alSym("ldr-b"), 12, 10, 0}, __th_11)
@@ -738,20 +741,510 @@ func xaA64aeProbeIr(lbl any) any {
 			__th_17 := alCons([]any{alSym("add-i"), 10, 10, 1}, __th_16)
 			__th_18 := alCons([]any{alSym("add-i"), 11, 11, 1}, __th_17)
 			__th_19 := alCons([]any{alSym("b"), ".La_aeadp_cmp"}, __th_18)
-			__th_20 := alCons([]any{alSym("lbl"), ".La_aeadp_aux"}, __th_19)
+			__th_20 := alCons([]any{alSym("lbl"), ".La_aeadp_aux0"}, __th_19)
+			__th_21 := alCons([]any{alSym("movz"), 0, 33, 0}, __th_20)
+			__th_22 := alCons([]any{alSym("lbl"), ".La_aeadp_aux"}, __th_21)
+			__th_23 := alCons([]any{alSym("ldr-x"), 10, 9, 0}, __th_22)
+			__th_24 := alCons([]any{alSym("ldr-x"), 11, 9, 8}, __th_23)
+			__th_25 := alCons([]any{alSym("add-i"), 9, 9, 16}, __th_24)
+			__th_26 := alCons([]any{alSym("cbz"), 10, ".La_aeadp_ret"}, __th_25)
+			__th_27 := alCons([]any{alSym("cmp-i"), 10, 16}, __th_26)
+			__th_28 := alCons([]any{alSym("bcond"), "ne", ".La_aeadp_aux"}, __th_27)
+			__th_29 := alCons([]any{alSym("tbz"), 11, 3, ".La_aeadp_ret"}, __th_28)
+			__th_30 := alCons([]any{alSym("tbz"), 11, 4, ".La_aeadp_ret"}, __th_29)
+			__th_31 := alCons([]any{alSym("movz"), 0, 35, 0}, __th_30)
+			__th_32 := alCons([]any{alSym("lbl"), ".La_aeadp_ret"}, __th_31)
+			__th_33 := alCons([]any{alSym("add-i"), 31, 31, 32}, __th_32)
+			__th_34 := alCons([]any{alSym("str-x"), 31, 28, 224}, __th_33)
+			return alCons([]any{alSym("ret")}, __th_34)
+		}(),
+	)
+}
+
+// Emit `x = rotl(x, n)` on 4 lanes through the temporary `t` (rotate by 16 is one REV32 on halfwords).
+// local
+func xaA64ccRot(acc any, x any, t any, n any) any {
+	if (n == 16) {
+		return alCons([]any{alSym("v-rev32-h"), x, x}, acc)
+	} else {
+		__th_1 := acc
+		__th_2 := alCons([]any{alSym("v-shl-s4"), t, x, n}, __th_1)
+		__th_3 := alCons([]any{alSym("v-sri-s4"), t, x, (32 - n)}, __th_2)
+		return alCons([]any{alSym("v-mov"), x, t}, __th_3)
+	}
+}
+
+// Emit `w[x] += w[y]` (4 lanes) for every quarter round in `qs`.
+// local
+func xaA64ccAdds(acc any, qs any, x any, y any) any {
+	if (qs == nil) {
+		return acc
+	} else {
+		return xaA64ccAdds(
+			alCons([]any{alSym("v-add"), alSym("s4"), nth(x, alHead(qs)), nth(x, alHead(qs)), nth(y, alHead(qs))}, acc),
+			alTail(qs),
+			x,
+			y,
+		)
+	}
+}
+
+// Emit `w[z] ^= w[x]` for every quarter round in `qs`.
+// local
+func xaA64ccEors(acc any, qs any, z any, x any) any {
+	if (qs == nil) {
+		return acc
+	} else {
+		return xaA64ccEors(
+			alCons([]any{alSym("v-eor"), nth(z, alHead(qs)), nth(z, alHead(qs)), nth(x, alHead(qs))}, acc),
+			alTail(qs),
+			z,
+			x,
+		)
+	}
+}
+
+// Rotate word `z` of every quarter round in `qs` by `n`, each through its own temporary from v`t`.
+// local
+func xaA64ccRots(acc any, qs any, z any, n any, t any) any {
+	if (qs == nil) {
+		return acc
+	} else {
+		return xaA64ccRots(xaA64ccRot(acc, nth(z, alHead(qs)), t, n), alTail(qs), z, n, (t + 1))
+	}
+}
+
+// Emit one ChaCha20 step `w[x] += w[y]; w[z] ^= w[x]; w[z] <<<= n` for every quarter round in `qs` (temporaries
+// v16..v19).
+// local
+func xaA64ccStep(acc any, qs any, x any, y any, z any, n any) any {
+	return xaA64ccRots(xaA64ccEors(xaA64ccAdds(acc, qs, x, y), qs, z, x), qs, z, n, 16)
+}
+
+// Emit the 4 quarter rounds `qs` (each (a b c d) word registers) interleaved step by step.
+// local
+func xaA64ccQr4(acc any, qs any) any {
+	a0 := xaA64ccStep(acc, qs, 0, 1, 3, 16)
+	a1 := xaA64ccStep(a0, qs, 2, 3, 1, 12)
+	a2 := xaA64ccStep(a1, qs, 0, 1, 3, 8)
+	return xaA64ccStep(a2, qs, 2, 3, 1, 7)
+}
+
+// Emit one double round: 4 column quarter rounds, then 4 diagonal ones.
+// local
+func xaA64ccDround(acc any) any {
+	return xaA64ccQr4(
+		xaA64ccQr4(
+			acc,
+			[]any{[]any{0, 4, 8, 12}, []any{1, 5, 9, 13}, []any{2, 6, 10, 14}, []any{3, 7, 11, 15}},
+		),
+		[]any{[]any{0, 5, 10, 15}, []any{1, 6, 11, 12}, []any{2, 7, 8, 13}, []any{3, 4, 9, 14}},
+	)
+}
+
+// Emit `[sp + off] = splat(w9)` through v16.
+// local
+func xaA64ccSplat(acc any, off any) any {
+	__th_1 := acc
+	__th_2 := alCons([]any{alSym("v-dup-gpr"), alSym("s4"), 16, 9}, __th_1)
+	return alCons([]any{alSym("str-q"), 16, 31, off}, __th_2)
+}
+
+// Emit the splats of the 32-bit words at `[base + 4 i]`, i = 0.., into frame slots from `off`.
+// local
+func xaA64ccSplatWords(acc any, base any, i any, n any, off any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		return xaA64ccSplatWords(
+			xaA64ccSplat(alCons([]any{alSym("ldr-w"), 9, base, (4 * i)}, acc), (off + (16 * i))),
+			base,
+			(i + 1),
+			n,
+			off,
+		)
+	}
+}
+
+// Emit the sigma constant splats into frame slots 0..3.
+// local
+func xaA64ccSigma(acc any, ws any, i any) any {
+	if (ws == nil) {
+		return acc
+	} else {
+		return xaA64ccSigma(
+			xaA64ccSplat(xaBeA64EmitImm64Onto(9, alHead(ws), acc), (16 * i)),
+			alTail(ws),
+			(i + 1),
+		)
+	}
+}
+
+// Emit the frame setup: sigma, key, counter lanes (c, c + 1, c + 2, c + 3), nonce and the counter step (x15 = ctx).
+// local
+func xaA64ccSetup(acc any) any {
+	a0 := xaA64ccSigma(acc, []any{1634760805, 857760878, 2036477234, 1797285236}, 0)
+	a1 := xaA64ccSplatWords(alCons([]any{alSym("ldr-x"), 10, 15, 0}, a0), 10, 0, 8, 64)
+	a2 := func() any {
+		__th_1 := a1
+		__th_2 := alCons([]any{alSym("ldr-w"), 9, 15, 16}, __th_1)
+		__th_3 := alCons([]any{alSym("v-dup-gpr"), alSym("s4"), 16, 9}, __th_2)
+		__th_4 := alCons([]any{alSym("v-movi0"), 17}, __th_3)
+		__th_5 := alCons([]any{alSym("movz"), 10, 1, 0}, __th_4)
+		__th_6 := alCons([]any{alSym("v-ins-s"), 17, 10, 1}, __th_5)
+		__th_7 := alCons([]any{alSym("movz"), 10, 2, 0}, __th_6)
+		__th_8 := alCons([]any{alSym("v-ins-s"), 17, 10, 2}, __th_7)
+		__th_9 := alCons([]any{alSym("movz"), 10, 3, 0}, __th_8)
+		__th_10 := alCons([]any{alSym("v-ins-s"), 17, 10, 3}, __th_9)
+		__th_11 := alCons([]any{alSym("v-add"), alSym("s4"), 16, 16, 17}, __th_10)
+		return alCons([]any{alSym("str-q"), 16, 31, 192}, __th_11)
+	}()
+	a3 := xaA64ccSplatWords(alCons([]any{alSym("ldr-x"), 10, 15, 8}, a2), 10, 0, 3, 208)
+	return xaA64ccSplat(alCons([]any{alSym("movz"), 9, 4, 0}, a3), 256)
+}
+
+// Emit `v_i (+)= [sp + 16 i]` for words i..15: a load when `add` is nil, else a feed-forward add through v16.
+// local
+func xaA64ccWords(acc any, i any, add any) any {
+	if (i > 15) {
+		return acc
+	} else {
+		return xaA64ccWords(
+			func() any {
+				if alTruthy(add) {
+					__th_1 := acc
+					__th_2 := alCons([]any{alSym("ldr-q"), 16, 31, (16 * i)}, __th_1)
+					return alCons([]any{alSym("v-add"), alSym("s4"), i, i, 16}, __th_2)
+				} else {
+					return alCons([]any{alSym("ldr-q"), i, 31, (16 * i)}, acc)
+				}
+			}(),
+			(i + 1),
+			add,
+		)
+	}
+}
+
+// Emit the XOR + store of block rows v(20 + b), b = 0..3, at byte offset `64 b + off`.
+// local
+func xaA64ccOutRows(acc any, off any, b any) any {
+	if (b > 3) {
+		return acc
+	} else {
+		return xaA64ccOutRows(
+			func() any {
+				__th_1 := acc
+				__th_2 := alCons([]any{alSym("ldr-q"), 24, 10, (off + (64 * b))}, __th_1)
+				__th_3 := alCons([]any{alSym("v-eor"), 24, 24, (20 + b)}, __th_2)
+				return alCons([]any{alSym("str-q"), 24, 11, (off + (64 * b))}, __th_3)
+			}(),
+			off,
+			(b + 1),
+		)
+	}
+}
+
+// Emit the transpose of words 4g..4g+3 into 4 block rows and their XOR into `[x11 + 64 b + 16 g]` from `[x10 ..]`.
+// local
+func xaA64ccOutGroup(acc any, g any) any {
+	w := (4 * g)
+	off := (16 * g)
+	a0 := func() any {
+		__th_1 := acc
+		__th_2 := alCons([]any{alSym("v-zip1-s4"), 16, w, (w + 1)}, __th_1)
+		__th_3 := alCons([]any{alSym("v-zip2-s4"), 17, w, (w + 1)}, __th_2)
+		__th_4 := alCons([]any{alSym("v-zip1-s4"), 18, (w + 2), (w + 3)}, __th_3)
+		__th_5 := alCons([]any{alSym("v-zip2-s4"), 19, (w + 2), (w + 3)}, __th_4)
+		__th_6 := alCons([]any{alSym("v-zip1-d"), 20, 16, 18}, __th_5)
+		__th_7 := alCons([]any{alSym("v-zip2-d"), 21, 16, 18}, __th_6)
+		__th_8 := alCons([]any{alSym("v-zip1-d"), 22, 17, 19}, __th_7)
+		return alCons([]any{alSym("v-zip2-d"), 23, 17, 19}, __th_8)
+	}()
+	return xaA64ccOutRows(a0, off, 0)
+}
+
+// Emit zero stores of v16 over the 288-byte frame from `[sp + off]`.
+// local
+func xaA64ccWipe(acc any, off any) any {
+	if (off >= 288) {
+		return acc
+	} else {
+		return xaA64ccWipe(alCons([]any{alSym("str-q"), 16, 31, off}, acc), (off + 16))
+	}
+}
+
+// Emit `rt_aead_chacha20_avx2` (AArch64 NEON keystream contract) at label `lbl`.
+// local
+func xaA64ccIr(lbl any) any {
+	a0 := func() any {
+		__th_1 := []any{[]any{alSym("lbl"), lbl}}
+		__th_2 := alCons([]any{alSym("ldr-x"), 12, 0, 32}, __th_1)
+		__th_3 := alCons([]any{alSym("cmp-i"), 12, 256}, __th_2)
+		__th_4 := alCons([]any{alSym("bcond"), "lo", ".La_cc_zero"}, __th_3)
+		__th_5 := alCons([]any{alSym("ldr-x"), 9, 0, 16}, __th_4)
+		__th_6 := alCons([]any{alSym("movz"), 10, 1, 2}, __th_5)
+		__th_7 := alCons([]any{alSym("cmp-r"), 9, 10}, __th_6)
+		__th_8 := alCons([]any{alSym("bcond"), "hs", ".La_cc_zero"}, __th_7)
+		__th_9 := alCons([]any{alSym("sub-r"), 10, 10, 9}, __th_8)
+		__th_10 := alCons([]any{alSym("ubfm"), 10, 10, 58, 57}, __th_9)
+		__th_11 := alCons([]any{alSym("cmp-r"), 12, 10}, __th_10)
+		__th_12 := alCons([]any{alSym("bcond"), "hi", ".La_cc_zero"}, __th_11)
+		__th_13 := alCons([]any{alSym("sub-i"), 31, 31, 352}, __th_12)
+		__th_14 := alCons([]any{alSym("stp-d-off"), 8, 9, 31, 36}, __th_13)
+		__th_15 := alCons([]any{alSym("stp-d-off"), 10, 11, 31, 38}, __th_14)
+		__th_16 := alCons([]any{alSym("stp-d-off"), 12, 13, 31, 40}, __th_15)
+		__th_17 := alCons([]any{alSym("stp-d-off"), 14, 15, 31, 42}, __th_16)
+		return alCons([]any{alSym("mov-rr"), 15, 0}, __th_17)
+	}()
+	a1 := func() any {
+		__th_1 := xaA64ccSetup(a0)
+		__th_2 := alCons([]any{alSym("ldr-x"), 10, 15, 24}, __th_1)
+		__th_3 := alCons([]any{alSym("ldr-x"), 11, 15, 40}, __th_2)
+		__th_4 := alCons([]any{alSym("movz"), 13, 0, 0}, __th_3)
+		__th_5 := alCons([]any{alSym("lbl"), ".La_cc_lp"}, __th_4)
+		__th_6 := alCons([]any{alSym("cmp-i"), 12, 256}, __th_5)
+		return alCons([]any{alSym("bcond"), "lo", ".La_cc_done"}, __th_6)
+	}()
+	a2 := func() any {
+		__th_1 := xaA64ccDround(
+			func() any {
+				__th_1 := xaA64ccWords(a1, 0, nil)
+				__th_2 := alCons([]any{alSym("movz"), 14, 10, 0}, __th_1)
+				return alCons([]any{alSym("lbl"), ".La_cc_rnd"}, __th_2)
+			}(),
+		)
+		__th_2 := alCons([]any{alSym("sub-i"), 14, 14, 1}, __th_1)
+		return alCons([]any{alSym("cbnz"), 14, ".La_cc_rnd"}, __th_2)
+	}()
+	a3 := xaA64ccOutGroup(
+		xaA64ccOutGroup(xaA64ccOutGroup(xaA64ccOutGroup(xaA64ccWords(a2, 0, true), 0), 1), 2),
+		3,
+	)
+	a4 := func() any {
+		__th_1 := a3
+		__th_2 := alCons([]any{alSym("ldr-q"), 16, 31, 192}, __th_1)
+		__th_3 := alCons([]any{alSym("ldr-q"), 17, 31, 256}, __th_2)
+		__th_4 := alCons([]any{alSym("v-add"), alSym("s4"), 16, 16, 17}, __th_3)
+		__th_5 := alCons([]any{alSym("str-q"), 16, 31, 192}, __th_4)
+		__th_6 := alCons([]any{alSym("add-i"), 10, 10, 256}, __th_5)
+		__th_7 := alCons([]any{alSym("add-i"), 11, 11, 256}, __th_6)
+		__th_8 := alCons([]any{alSym("sub-i"), 12, 12, 256}, __th_7)
+		__th_9 := alCons([]any{alSym("add-i"), 13, 13, 256}, __th_8)
+		__th_10 := alCons([]any{alSym("b"), ".La_cc_lp"}, __th_9)
+		__th_11 := alCons([]any{alSym("lbl"), ".La_cc_done"}, __th_10)
+		return alCons([]any{alSym("v-movi0"), 16}, __th_11)
+	}()
+	return reverse(
+		func() any {
+			__th_1 := xaA64aeZeroVregs(
+				xaA64ccWipe(a4, 0),
+				[]any{0, 1, 2, 3, 4, 5, 6, 7, 17, 18, 19, 20, 21, 22, 23, 24},
+			)
+			__th_2 := alCons([]any{alSym("ldp-d-off"), 8, 9, 31, 36}, __th_1)
+			__th_3 := alCons([]any{alSym("ldp-d-off"), 10, 11, 31, 38}, __th_2)
+			__th_4 := alCons([]any{alSym("ldp-d-off"), 12, 13, 31, 40}, __th_3)
+			__th_5 := alCons([]any{alSym("ldp-d-off"), 14, 15, 31, 42}, __th_4)
+			__th_6 := alCons([]any{alSym("add-i"), 31, 31, 352}, __th_5)
+			__th_7 := alCons([]any{alSym("mov-rr"), 0, 13}, __th_6)
+			__th_8 := alCons([]any{alSym("str-x"), 31, 28, 224}, __th_7)
+			__th_9 := alCons([]any{alSym("ret")}, __th_8)
+			__th_10 := alCons([]any{alSym("lbl"), ".La_cc_zero"}, __th_9)
+			__th_11 := alCons([]any{alSym("movz"), 0, 0, 0}, __th_10)
+			__th_12 := alCons([]any{alSym("str-x"), 31, 28, 224}, __th_11)
+			return alCons([]any{alSym("ret")}, __th_12)
+		}(),
+	)
+}
+
+// Rotating working-state register roles (i0 i1 i2 i3 i4) of double round `d` (period 5).
+// local
+func xaA64aeSha512Roles(d any) any {
+	return nth(
+		alMod(d, 5),
+		[]any{
+			[]any{0, 1, 2, 3, 4},
+			[]any{3, 0, 4, 2, 1},
+			[]any{2, 3, 1, 4, 0},
+			[]any{4, 2, 0, 1, 3},
+			[]any{1, 4, 3, 0, 2},
+		},
+	)
+}
+
+// Message register holding words 2(d + k) and 2(d + k) + 1.
+// local
+func xaA64aeSha512Wreg(d any, k any) any {
+	return (24 + alMod((d + k), 8))
+}
+
+// Emit double round `d` (rounds 2d, 2d + 1): add K + W, SHA512H / SHA512H2, and for d < 32 the SHA512SU0 / SHA512SU1
+// expansion of the message pair used 8 double rounds later (K table base in x4).
+// local
+func xaA64aeSha512Dround(acc any, d any) any {
+	r := xaA64aeSha512Roles(d)
+	i0 := nth(0, r)
+	i1 := nth(1, r)
+	i2 := nth(2, r)
+	i3 := nth(3, r)
+	i4 := nth(4, r)
+	w0 := xaA64aeSha512Wreg(d, 0)
+	w1 := xaA64aeSha512Wreg(d, 1)
+	w2 := xaA64aeSha512Wreg(d, 7)
+	w3 := xaA64aeSha512Wreg(d, 4)
+	w4 := xaA64aeSha512Wreg(d, 5)
+	su := (d < 32)
+	a0 := func() any {
+		__th_1 := acc
+		__th_2 := alCons([]any{alSym("ldr-q"), 16, 4, (16 * d)}, __th_1)
+		__th_3 := alCons([]any{alSym("v-add"), alSym("d2"), 5, 16, w0}, __th_2)
+		__th_4 := alCons([]any{alSym("v-ext"), 6, i2, i3, 8}, __th_3)
+		__th_5 := alCons([]any{alSym("v-ext"), 5, 5, 5, 8}, __th_4)
+		__th_6 := alCons([]any{alSym("v-ext"), 7, i1, i2, 8}, __th_5)
+		return alCons([]any{alSym("v-add"), alSym("d2"), i3, i3, 5}, __th_6)
+	}()
+	a1 := func() any {
+		if alTruthy(su) {
+			__th_1 := a0
+			__th_2 := alCons([]any{alSym("v-ext"), 5, w3, w4, 8}, __th_1)
+			return alCons([]any{alSym("v-sha512su0"), w0, w1}, __th_2)
+		} else {
+			return a0
+		}
+	}()
+	a2 := alCons([]any{alSym("v-sha512h"), i3, 6, 7}, a1)
+	a3 := func() any { if alTruthy(su) { return alCons([]any{alSym("v-sha512su1"), w0, w2, 5}, a2) }; return a2 }()
+	__th_1 := a3
+	__th_2 := alCons([]any{alSym("v-add"), alSym("d2"), i4, i1, i3}, __th_1)
+	return alCons([]any{alSym("v-sha512h2"), i3, i1, i0}, __th_2)
+}
+
+// Emit double rounds d..39.
+// local
+func xaA64aeSha512Drounds(acc any, d any) any {
+	if (d > 39) {
+		return acc
+	} else {
+		return xaA64aeSha512Drounds(xaA64aeSha512Dround(acc, d), (d + 1))
+	}
+}
+
+// Load message pair i..7 from `[x1 + 16 i]` into v(24 + i) and byte-reverse each 64-bit word.
+// local
+func xaA64aeLoadWq(acc any, i any) any {
+	if (i > 7) {
+		return acc
+	} else {
+		return xaA64aeLoadWq(
+			func() any {
+				__th_1 := acc
+				__th_2 := alCons([]any{alSym("ldr-q"), (24 + i), 1, (16 * i)}, __th_1)
+				return alCons([]any{alSym("v-rev64"), (24 + i), (24 + i)}, __th_2)
+			}(),
+			(i + 1),
+		)
+	}
+}
+
+// Emit `movi vN.2d, #0` for each register in `regs`.
+// local
+func xaA64aeZeroVregs(acc any, regs any) any {
+	if (regs == nil) {
+		return acc
+	} else {
+		return xaA64aeZeroVregs(alCons([]any{alSym("v-movi0"), alHead(regs)}, acc), alTail(regs))
+	}
+}
+
+// Emit `rt_sha512_blocks_hw` at label `lbl`; the scratch vector registers are zeroed before return.
+// local
+func xaA64aeSha512Ir(lbl any) any {
+	a0 := func() any {
+		__th_1 := []any{[]any{alSym("lbl"), lbl}}
+		__th_2 := alCons([]any{alSym("ldr-q"), 20, 0, 0}, __th_1)
+		__th_3 := alCons([]any{alSym("ldr-q"), 21, 0, 16}, __th_2)
+		__th_4 := alCons([]any{alSym("ldr-q"), 22, 0, 32}, __th_3)
+		__th_5 := alCons([]any{alSym("ldr-q"), 23, 0, 48}, __th_4)
+		__th_6 := alCons([]any{alSym("mov-rr"), 4, 3}, __th_5)
+		return alCons([]any{alSym("lbl"), ".La_sha512_blk"}, __th_6)
+	}()
+	a1 := xaA64aeLoadWq(a0, 0)
+	a2 := func() any {
+		__th_1 := a1
+		__th_2 := alCons([]any{alSym("add-i"), 1, 1, 128}, __th_1)
+		__th_3 := alCons([]any{alSym("v-mov"), 0, 20}, __th_2)
+		__th_4 := alCons([]any{alSym("v-mov"), 1, 21}, __th_3)
+		__th_5 := alCons([]any{alSym("v-mov"), 2, 22}, __th_4)
+		return alCons([]any{alSym("v-mov"), 3, 23}, __th_5)
+	}()
+	a3 := func() any {
+		__th_1 := xaA64aeSha512Drounds(a2, 0)
+		__th_2 := alCons([]any{alSym("v-add"), alSym("d2"), 20, 20, 0}, __th_1)
+		__th_3 := alCons([]any{alSym("v-add"), alSym("d2"), 21, 21, 1}, __th_2)
+		__th_4 := alCons([]any{alSym("v-add"), alSym("d2"), 22, 22, 2}, __th_3)
+		__th_5 := alCons([]any{alSym("v-add"), alSym("d2"), 23, 23, 3}, __th_4)
+		__th_6 := alCons([]any{alSym("sub-i"), 2, 2, 1}, __th_5)
+		__th_7 := alCons([]any{alSym("cbnz"), 2, ".La_sha512_blk"}, __th_6)
+		__th_8 := alCons([]any{alSym("str-q"), 20, 0, 0}, __th_7)
+		__th_9 := alCons([]any{alSym("str-q"), 21, 0, 16}, __th_8)
+		__th_10 := alCons([]any{alSym("str-q"), 22, 0, 32}, __th_9)
+		return alCons([]any{alSym("str-q"), 23, 0, 48}, __th_10)
+	}()
+	return reverse(
+		func() any {
+			__th_1 := xaA64aeZeroVregs(
+				a3,
+				[]any{0, 1, 2, 3, 4, 5, 6, 7, 16, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31},
+			)
+			__th_2 := alCons([]any{alSym("movz"), 0, 1, 0}, __th_1)
+			__th_3 := alCons([]any{alSym("str-x"), 31, 28, 224}, __th_2)
+			return alCons([]any{alSym("ret")}, __th_3)
+		}(),
+	)
+}
+
+// Emit `rt_sha512_hw_probe(x0) -> flags` at label `lbl`: 1 = portable, 3 = SHA512H usable. Walks the saved envp (an
+// exact `ALIEN_NO_HW_SHA=1` forces 1) and then the auxv after it for AT_HWCAP (16) bit 21 (SHA512).
+// local
+func xaA64aeShaProbeIr(lbl any) any {
+	a0 := xaA64aeStackStr(
+		alCons([]any{alSym("sub-i"), 31, 31, 32}, []any{[]any{alSym("lbl"), lbl}}),
+		"ALIEN_NO_HW_SHA=1",
+		0,
+	)
+	return reverse(
+		func() any {
+			__th_1 := a0
+			__th_2 := alCons([]any{alSym("adr-lbl"), 9, "rt_cli_envp"}, __th_1)
+			__th_3 := alCons([]any{alSym("ldr-x"), 9, 9, 0}, __th_2)
+			__th_4 := alCons([]any{alSym("movz"), 0, 1, 0}, __th_3)
+			__th_5 := alCons([]any{alSym("cbz"), 9, ".La_shap_ret"}, __th_4)
+			__th_6 := alCons([]any{alSym("lbl"), ".La_shap_env"}, __th_5)
+			__th_7 := alCons([]any{alSym("ldr-x"), 10, 9, 0}, __th_6)
+			__th_8 := alCons([]any{alSym("add-i"), 9, 9, 8}, __th_7)
+			__th_9 := alCons([]any{alSym("cbz"), 10, ".La_shap_aux"}, __th_8)
+			__th_10 := alCons([]any{alSym("add-i"), 11, 31, 0}, __th_9)
+			__th_11 := alCons([]any{alSym("lbl"), ".La_shap_cmp"}, __th_10)
+			__th_12 := alCons([]any{alSym("ldr-b"), 12, 10, 0}, __th_11)
+			__th_13 := alCons([]any{alSym("ldr-b"), 13, 11, 0}, __th_12)
+			__th_14 := alCons([]any{alSym("cmp-r"), 12, 13}, __th_13)
+			__th_15 := alCons([]any{alSym("bcond"), "ne", ".La_shap_env"}, __th_14)
+			__th_16 := alCons([]any{alSym("cbz"), 13, ".La_shap_ret"}, __th_15)
+			__th_17 := alCons([]any{alSym("add-i"), 10, 10, 1}, __th_16)
+			__th_18 := alCons([]any{alSym("add-i"), 11, 11, 1}, __th_17)
+			__th_19 := alCons([]any{alSym("b"), ".La_shap_cmp"}, __th_18)
+			__th_20 := alCons([]any{alSym("lbl"), ".La_shap_aux"}, __th_19)
 			__th_21 := alCons([]any{alSym("ldr-x"), 10, 9, 0}, __th_20)
 			__th_22 := alCons([]any{alSym("ldr-x"), 11, 9, 8}, __th_21)
 			__th_23 := alCons([]any{alSym("add-i"), 9, 9, 16}, __th_22)
-			__th_24 := alCons([]any{alSym("cbz"), 10, ".La_aeadp_ret"}, __th_23)
+			__th_24 := alCons([]any{alSym("cbz"), 10, ".La_shap_ret"}, __th_23)
 			__th_25 := alCons([]any{alSym("cmp-i"), 10, 16}, __th_24)
-			__th_26 := alCons([]any{alSym("bcond"), "ne", ".La_aeadp_aux"}, __th_25)
-			__th_27 := alCons([]any{alSym("tbz"), 11, 3, ".La_aeadp_ret"}, __th_26)
-			__th_28 := alCons([]any{alSym("tbz"), 11, 4, ".La_aeadp_ret"}, __th_27)
-			__th_29 := alCons([]any{alSym("movz"), 0, 3, 0}, __th_28)
-			__th_30 := alCons([]any{alSym("lbl"), ".La_aeadp_ret"}, __th_29)
-			__th_31 := alCons([]any{alSym("add-i"), 31, 31, 32}, __th_30)
-			__th_32 := alCons([]any{alSym("str-x"), 31, 28, 224}, __th_31)
-			return alCons([]any{alSym("ret")}, __th_32)
+			__th_26 := alCons([]any{alSym("bcond"), "ne", ".La_shap_aux"}, __th_25)
+			__th_27 := alCons([]any{alSym("tbz"), 11, 21, ".La_shap_ret"}, __th_26)
+			__th_28 := alCons([]any{alSym("movz"), 0, 3, 0}, __th_27)
+			__th_29 := alCons([]any{alSym("lbl"), ".La_shap_ret"}, __th_28)
+			__th_30 := alCons([]any{alSym("add-i"), 31, 31, 32}, __th_29)
+			__th_31 := alCons([]any{alSym("str-x"), 31, 28, 224}, __th_30)
+			return alCons([]any{alSym("ret")}, __th_31)
 		}(),
 	)
 }
@@ -766,6 +1259,12 @@ func xaA64AeadLeafIr(fname any, lbl any) any {
 		return xaA64aeGcmIr(lbl, 10, ".La_g128")
 	} else if alEqual(fname, "rt_aead_aes256_gcm_hw") {
 		return xaA64aeGcmIr(lbl, 14, ".La_g256")
+	} else if alEqual(fname, "rt_aead_chacha20_avx2") {
+		return xaA64ccIr(lbl)
+	} else if alEqual(fname, "rt_sha512_hw_probe") {
+		return xaA64aeShaProbeIr(lbl)
+	} else if alEqual(fname, "rt_sha512_blocks_hw") {
+		return xaA64aeSha512Ir(lbl)
 	} else {
 		panic(alCat("xa-a64-aead-leaf-ir: unknown AEAD leaf ", fname))
 	}

@@ -1206,13 +1206,13 @@ export function xaBeX64SimdLaneStep(opstr: unknown, ety: unknown, off: unknown, 
         const __th_2 = xaBeX64Emit([ldIns, 11n, 5n, dC], __th_1);
         return xaBeX64Emit([23n, 0n, 11n], __th_2);
       }
-    })() : (al_equal(opstr, "v.cmpgt") ? xaBeX64SimdIntCmpgt(ety, s2) : (() => {
+    })() : (al_equal(opstr, "v.cmpgt") ? xaBeX64SimdIntCmpgt(ety, s2) : ((al_equal(opstr, "v.min") || al_equal(opstr, "v.max")) ? xaBeX64SimdIntMinmax(opstr, ety, s2) : (() => {
       const __th_1 = s2;
       const __th_2 = xaBeX64Emit([22n, 0n, 11n], __th_1);
       const __th_3 = xaBeX64Emit([4n, 0n, 0n], __th_2);
       const __th_4 = xaBeX64Emit([4n, 11n, -1n], __th_3);
       return xaBeX64Emit([76n, "e", 0n, 11n], __th_4);
-    })()))));
+    })())))));
     if (al_equal(ety, "i8")) {
       return xaBeX64Emit([39n, 5n, dA, 0n], s3);
     } else if (al_equal(ety, "i16")) {
@@ -1331,17 +1331,17 @@ export function xaBeX64EmitVLaneOp(opstr: unknown, d0Xloc: unknown, vty: unknown
   }
 }
 
-/** Lower v.add, v.sub, v.mul, v.cmpeq, v.cmpgt using native SSE2 when available, else lane emulation. */
+/** Lower v.add, v.sub, v.mul, v.min, v.max, v.cmpeq, v.cmpgt using native SSE2 when available, else lane emulation. */
 export function xaBeX64EmitVBinop(opstr: unknown, d0Xloc: unknown, args: unknown, valtbl: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown): unknown {
   const opA = nth(0n, args);
   const opB = nth(1n, args);
   const vty = xaAirVOpType(opA, valtbl);
   const vi = xaBeX64VecInfo(vty);
   const ety = nth(0n, vi);
-  const lanes = nth(1n, vi);
-  const opc = ((al_equal(ety, "f64") && (lanes === 2n)) ? (al_equal(opstr, "v.add") ? 99n : (al_equal(opstr, "v.sub") ? 194n : (al_equal(opstr, "v.mul") ? 100n : 0n))) : ((al_equal(ety, "i64") && (lanes === 2n)) ? (al_equal(opstr, "v.add") ? 192n : (al_equal(opstr, "v.sub") ? 193n : 0n)) : ((al_equal(ety, "i8") && (lanes === 16n)) ? (al_equal(opstr, "v.add") ? 179n : (al_equal(opstr, "v.cmpeq") ? 82n : (al_equal(opstr, "v.cmpgt") ? 181n : 0n))) : 0n)));
-  if ((opc > 0n)) {
-    return xaBeX64EmitXmmBinopEx(opc, d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st, (al_equal(ety, "f64") ? "f64" : "i64"), null, true);
+  const tb = nth(3n, vi);
+  const opc = ((tb === 16n) ? xaBeX64VBinopOpc16(opstr, ety) : null);
+  if ((!(opc === null))) {
+    return xaBeX64EmitXmmBinopEx(opc, d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st, (al_truthy(xaBeX64VFloatP(ety)) ? ety : "i64"), null, true);
   } else {
     return xaBeX64EmitVLaneOp(opstr, d0Xloc, vty, opA, opB, null, locMap, vmap, fr, dataMap, st);
   }
@@ -2104,57 +2104,7 @@ export function xaBeX64VBinopOpc(opstr: unknown, ety: unknown, tb: unknown): unk
       return null;
     }
   } else if ((tb === 16n)) {
-    if (al_equal(opstr, "v.add")) {
-      if (al_equal(ety, "f64")) {
-        return 99n;
-      } else if (al_equal(ety, "f32")) {
-        return 169n;
-      } else if (al_equal(ety, "i32")) {
-        return 154n;
-      } else if (al_equal(ety, "i64")) {
-        return 192n;
-      } else if (al_equal(ety, "i8")) {
-        return 179n;
-      } else {
-        return null;
-      }
-    } else if (al_equal(opstr, "v.sub")) {
-      if (al_equal(ety, "f64")) {
-        return 194n;
-      } else if (al_equal(ety, "i64")) {
-        return 193n;
-      } else {
-        return null;
-      }
-    } else if (al_equal(opstr, "v.mul")) {
-      if (al_equal(ety, "f64")) {
-        return 100n;
-      } else if (al_equal(ety, "f32")) {
-        return 170n;
-      } else {
-        return null;
-      }
-    } else if (al_equal(opstr, "v.cmpeq")) {
-      if (al_equal(ety, "i8")) {
-        return 82n;
-      } else {
-        return null;
-      }
-    } else if (al_equal(opstr, "v.cmpgt")) {
-      if (al_equal(ety, "i8")) {
-        return 181n;
-      } else {
-        return null;
-      }
-    } else if (al_equal(opstr, "v.or")) {
-      return 83n;
-    } else if (al_equal(opstr, "v.and")) {
-      return 195n;
-    } else if (al_equal(opstr, "v.xor")) {
-      return 168n;
-    } else {
-      return null;
-    }
+    return xaBeX64VBinopOpc16(opstr, ety);
   } else {
     return null;
   }
@@ -2177,7 +2127,13 @@ export function xaBeX64VFastBinop(opstr: unknown, args: unknown, d0Xloc: unknown
   const dx = xaBeX64OpXmmId(d0Xloc);
   const ax = xaBeX64VOpXid(opA, locMap, vmap, fr);
   const bx = xaBeX64VOpXid(opB, locMap, vmap, fr);
-  if (((opc === null) || (dx < 0n) || (ax < 0n) || (bx < 0n))) {
+  if (((dx < 0n) || (ax < 0n) || (bx < 0n))) {
+    return null;
+  } else if (((tb === 16n) && al_equal(ety, "i32") && al_equal(opstr, "v.mul"))) {
+    return xaBeX64VFastI32Mul(dx, ax, bx, fr, st);
+  } else if (((tb === 16n) && al_equal(ety, "i32") && (al_equal(opstr, "v.min") || al_equal(opstr, "v.max")))) {
+    return xaBeX64VFastI32Minmax(al_equal(opstr, "v.min"), dx, ax, bx, fr, st);
+  } else if ((opc === null)) {
     return null;
   } else if ((tb === 32n)) {
     if (al_eq(opc, sym("vpcmpgtb"))) {
@@ -2199,6 +2155,8 @@ export function xaBeX64VFastBinop(opstr: unknown, args: unknown, d0Xloc: unknown
     return xaBeX64Emit([opc, dx, bx], __th_2);
   } else if ((al_equal(opstr, "v.cmpgt") ||
     al_equal(opstr, "v.sub") ||
+    al_equal(opstr, "v.min") ||
+    al_equal(opstr, "v.max") ||
     (al_truthy(xaBeX64VFloatP(ety)) &&
       (!(al_equal(opstr, "v.or") || al_equal(opstr, "v.and") || al_equal(opstr, "v.xor")))))) {
     return null;
@@ -2304,36 +2262,8 @@ export function xaBeX64VFastBroadcast(srcOp: unknown, d0Xloc: unknown, d0Ty: unk
     } else {
       return null;
     }
-  } else if (((tb === 16n) && al_equal(ety, "i8"))) {
-    const sg = xaBeX64SelOpGpr(srcOp, locMap, vmap, fr);
-    if ((sg < 0n)) {
-      return null;
-    } else {
-      const __th_1 = st;
-      const __th_2 = xaBeX64Emit([1n, 11n, sg], __th_1);
-      const __th_3 = xaBeX64Emit([31n, 11n, 255n], __th_2);
-      const __th_4 = xaBeX64Emit([77n, 11n, 11n, 16843009n], __th_3);
-      const __th_5 = xaBeX64Emit([79n, dx, 11n], __th_4);
-      return xaBeX64Emit([155n, dx, dx, 0n], __th_5);
-    }
-  } else if (((tb === 16n) && al_equal(ety, "f64"))) {
-    const sx = xaBeX64VOpXid(srcOp, locMap, vmap, fr);
-    if ((sx < 0n)) {
-      return null;
-    } else if ((sx === dx)) {
-      return xaBeX64Emit([101n, dx, dx], st);
-    } else {
-      const __th_1 = st;
-      const __th_2 = xaBeX64Emit([152n, dx, sx], __th_1);
-      return xaBeX64Emit([101n, dx, dx], __th_2);
-    }
-  } else if (((tb === 16n) && al_equal(ety, "f32"))) {
-    const sx = xaBeX64VOpXid(srcOp, locMap, vmap, fr);
-    if ((sx < 0n)) {
-      return null;
-    } else {
-      return xaBeX64Emit([155n, dx, sx, 0n], st);
-    }
+  } else if ((tb === 16n)) {
+    return xaBeX64VFastBroadcast16(ety, srcOp, dx, locMap, vmap, fr, st);
   } else {
     return null;
   }
@@ -2384,6 +2314,8 @@ export function xaBeX64EmitVFast(opstr: unknown, args: unknown, d0Xloc: unknown,
   } else if ((al_equal(opstr, "v.add") ||
     al_equal(opstr, "v.sub") ||
     al_equal(opstr, "v.mul") ||
+    al_equal(opstr, "v.min") ||
+    al_equal(opstr, "v.max") ||
     al_equal(opstr, "v.cmpeq") ||
     al_equal(opstr, "v.cmpgt") ||
     al_equal(opstr, "v.or") ||
@@ -4235,6 +4167,8 @@ export function xaBeX64LowerInstOpV(ins: unknown, ipos: unknown, airFn: unknown,
   } else if ((al_equal(opstr, "v.add") ||
     al_equal(opstr, "v.sub") ||
     al_equal(opstr, "v.mul") ||
+    al_equal(opstr, "v.min") ||
+    al_equal(opstr, "v.max") ||
     al_equal(opstr, "v.cmpeq") ||
     al_equal(opstr, "v.cmpgt"))) {
     return xaBeX64EmitVBinop(opstr, d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st);

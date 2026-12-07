@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 59 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 60 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -77,6 +77,10 @@ pub fn xa_word_builtin_info(name: Val) -> Val {
         vec![4, "rt_b_bytes_chacha20_poly1305_open", "rt_clo_bytes_chacha20_poly1305_open"]
     } else if (name == "bytes-keccak-f1600") {
         vec![1, "rt_b_bytes_keccak_f1600", "rt_clo_bytes_keccak_f1600"]
+    } else if (name == "bytes-sha512") {
+        vec![1, "rt_b_bytes_sha512", "rt_clo_bytes_sha512"]
+    } else if (name == "bytes-sha384") {
+        vec![1, "rt_b_bytes_sha384", "rt_clo_bytes_sha384"]
     } else if (name == "bytes-keccak-absorb") {
         vec![3, "rt_b_bytes_keccak_absorb", "rt_clo_bytes_keccak_absorb"]
     } else if (name == "bytes-keccak-sponge") {
@@ -157,6 +161,11 @@ pub fn xa_word_keccak_p(hn: Val, argc: Val) -> Val {
     }
 }
 
+/// The one-argument SHA-2 builtins `(bytes-sha512 s)` and `(bytes-sha384 s)`.
+pub fn xa_word_sha512_p(hn: Val) -> Val {
+    xa_str_in(hn, "bytes-sha512", "bytes-sha384")
+}
+
 /// Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
 /// f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
 /// XXH64 low word, an int for XXH64, and for the IEEE-754 bit casts an int (`f64->bits`, a BigInt from 2^60 up) or an
@@ -186,6 +195,8 @@ pub fn xa_word_ret_type(hn: Val, argc: Val) -> Val {
     } else if ((argc == 1) && (hn == "bits->f64")) {
         "f64"
     } else if al_truthy(&(xa_word_keccak_p(hn, argc))) {
+        "str"
+    } else if ((argc == 1) && al_truthy(&(xa_word_sha512_p(hn)))) {
         "str"
     } else if ((argc == 4) && (hn == "i64-vec-ntt")) {
         "i64-vec"
@@ -233,6 +244,8 @@ pub fn xa_word_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
         } else {
             1
         }
+    } else if ((argc == 1) && al_truthy(&(xa_word_sha512_p(hn)))) {
+        "str"
     } else if ((argc == 4) && (hn == "i64-vec-ntt")) {
         if (idx == 0) {
             "i64-vec"
@@ -276,7 +289,9 @@ pub fn xa_word_rt_kind(rtn: Val) -> Val {
         "rt_fbip_strbuf_to_str",
         "rt_b_bytes_keccak_f1600",
         "rt_b_bytes_keccak_absorb",
-        "rt_b_bytes_keccak_sponge"
+        "rt_b_bytes_keccak_sponge",
+        "rt_b_bytes_sha512",
+        "rt_b_bytes_sha384"
     ))) {
         "string"
     } else if al_truthy(&(xa_str_in(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low"))) {
@@ -373,7 +388,7 @@ pub fn xa_word_rt_arity2_p(rtn: Val) -> Val {
 
 /// Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps, the IEEE-754 bit
 /// casts, the inline FBIP ownership probes (AArch64 calls them; x86-64 expands `rt_w1d_in_nursery` and
-/// `rt_w1d_vec_writable` inline), and the AEAD hardware leaf entrypoints.
+/// `rt_w1d_vec_writable` inline), the AEAD hardware leaf entrypoints, the SHA-2 builtins and the SHA-512 HW probe.
 pub fn xa_word_rt_arity1_p(rtn: Val) -> Val {
     al_or(
         xa_word_rt_bits_p(rtn),
@@ -390,7 +405,10 @@ pub fn xa_word_rt_arity1_p(rtn: Val) -> Val {
             "rt_aead_aes128_gcm_hw",
             "rt_aead_aes256_gcm_hw",
             "rt_aead_chacha20_avx2",
-            "rt_b_bytes_keccak_f1600"
+            "rt_b_bytes_keccak_f1600",
+            "rt_b_bytes_sha512",
+            "rt_b_bytes_sha384",
+            "rt_sha512_hw_probe"
         )
     )
 }
@@ -406,7 +424,8 @@ pub fn xa_word_rt_arity3_p(rtn: Val) -> Val {
     (rtn == "rt_b_bytes_keccak_absorb")
 }
 
-/// Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes and AEAD seal/open.
+/// Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes, AEAD seal/open, the
+/// Keccak sponge, the NTT and the SHA-512 hardware compressor.
 pub fn xa_word_rt_arity4_p(rtn: Val) -> Val {
     xa_str_in(
         rtn,
@@ -421,7 +440,8 @@ pub fn xa_word_rt_arity4_p(rtn: Val) -> Val {
         "rt_b_bytes_chacha20_poly1305_open",
         "rt_b_bytes_keccak_sponge",
         "rt_b_i64_vec_ntt",
-        "rt_fbip_i64_vec_ntt"
+        "rt_fbip_i64_vec_ntt",
+        "rt_sha512_blocks_hw"
     )
 }
 
