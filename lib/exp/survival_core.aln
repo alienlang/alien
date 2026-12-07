@@ -8,7 +8,7 @@
   (import exp.ml.num :as ieee)
   (export SurvivalLimits surv-limits surv-default-limits limits-cap limits-iterations fit-budget?
     valid-data? valid-design? time-order block-end block-start dot-row
-    log1p softplus inverse-info maximize standard-design initial-vector fixed-newton symmetric-info column-means
+    log1p softplus inverse-info maximize standard-design initial-vector fixed-newton symmetric-info anchor-design
     center-design)
 
   ;; Stores caller-selectable per-vector and optimization work ceilings.
@@ -418,15 +418,44 @@
         (standard-columns x (f64-vec-make end 0.0) (f64-vec-make (fx* 2 p) 0.0) p 0 end (f64 rows) constant?))
       (r/Err "survival: invalid design")))
 
-  ;; Collects every column mean.
-  (def- mean-columns ((x f64-vec) (out !f64-vec) (p i64) (j i64) (end i64) (rows f64)) -> f64-vec
-    (if (fx= j p) out (mean-columns x (f64-vec-set out j (column-mean x p j end rows)) p (fx+ j 1) end rows)))
+  ;; Finds a row of the earliest failure (-1 if none); rows censored before it never enter a failure's risk set.
+  (def- first-failure ((ts f64-vec) (e i64-vec) (i i64) (n i64) (best i64)) -> i64
+    (if (fx= i n) best
+      (first-failure ts e (fx+ i 1) n
+        (if (and (fx= (i64-vec-ref e i) 1) (or (fx< best 0) (f64< (f64-vec-ref ts i) (f64-vec-ref ts best)))) i best))))
 
-  ;; Gives the column means of a row-major design, or no centers for an invalid shape.
-  (def column-means ((x f64-vec) (rows int) (p int)) -> f64-vec
-    (if (and (fixnump rows) (fixnump p) (fx> rows 0) (fx> p 0) (fx<= p 512) (fx= (f64-vec-len x) (fx* rows p)))
-      (mean-columns x (f64-vec-make p 0.0) p 0 (f64-vec-len x) (f64 rows))
-      (f64-vec-make 0 0.0)))
+  ;; Gives a column's anchor: over rows at or after time t0 (row r, lane i), the endpoint nearest zero when all those
+  ;; values share one strict sign, else 0.0 (found at the first sign change). Shifting by it moves none of them away
+  ;; from zero, and an offset column lands on [0, spread] exactly (Sterbenz) whatever its outliers or the rows
+  ;; censored before t0.
+  (def- column-anchor ((x f64-vec) (ts f64-vec) (p i64) (r i64) (i i64) (end i64) (t0 f64) (lo f64) (hi f64)) -> f64
+    (cond
+      ((not (or (f64> lo 0.0) (f64< hi 0.0))) 0.0)
+      ((fx>= i end) (if (f64> lo 0.0) lo hi))
+      ((f64< (f64-vec-ref ts r) t0) (column-anchor x ts p (fx+ r 1) (fx+ i p) end t0 lo hi))
+      (t (let ((v (f64-vec-ref x i)))
+           (column-anchor x ts p (fx+ r 1) (fx+ i p) end t0 (if (f64< v lo) v lo) (if (f64> v hi) v hi))))))
+
+  ;; Collects every column anchor, seeding each scan with the earliest failure's row r0.
+  (def- anchors ((x f64-vec) (ts f64-vec) (out !f64-vec) (p i64) (j i64) (end i64) (r0 i64)) -> f64-vec
+    (if (fx= j p) out
+      (let ((v (f64-vec-ref x (fx+ (fx* r0 p) j))))
+        (anchors x ts (f64-vec-set out j (column-anchor x ts p 0 j end (f64-vec-ref ts r0) v v)) p (fx+ j 1) end r0))))
+
+  ;; Reports whether any column has a nonzero anchor.
+  (def- moved? ((mu f64-vec) (j i64) (p i64)) -> bool
+    (and (fx< j p) (or (not (f64= (f64-vec-ref mu j) 0.0)) (moved? mu (fx+ j 1) p))))
+
+  ;; Cox partial likelihoods, scores and information are translation invariant, but an offset cancels in
+  ;; E[x^2] - E[x]^2. Unlike a mean that one outlier drags, the column anchors remove an offset without moving any
+  ;; row of a failure's risk set away from zero; a design that needs no translation is returned without a copy.
+  (def anchor-design ((ts f64-vec) (e i64-vec) (x f64-vec) (p int)) -> f64-vec
+    (let ((n (f64-vec-len ts)))
+      (if (not (and (fixnump p) (fx> p 0) (fx> n 0) (fx= (i64-vec-len e) n) (fx= (f64-vec-len x) (fx* n p)))) x
+        (let ((r0 (first-failure ts e 0 n -1)))
+          (if (fx< r0 0) x
+            (let ((mu (anchors x ts (f64-vec-make p 0.0) p 0 (f64-vec-len x) r0)))
+              (if (moved? mu 0 p) (center-design x mu p) x)))))))
 
   ;; Subtracts one center down a strided design column.
   (def- shift-column ((x f64-vec) (out !f64-vec) (p i64) (i i64) (end i64) (center f64)) -> !f64-vec
