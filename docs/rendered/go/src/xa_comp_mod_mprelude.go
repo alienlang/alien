@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 152 fns, 0 structs | 27 effectful]
+// [Alien pure view (go) | 153 fns, 0 structs | 27 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2808,6 +2808,20 @@ func xaAirLamOwner(fname any) any {
 	}
 }
 
+// Extract the originating source function name from an AIR function's `(ipa-owner ...)` attribute or lifted-lambda name.
+func xaAirFnBtOwner(afn any) any {
+	a := xaAirVGetAttr(xaAirFnAttrs(afn), "ipa-owner")
+	io := func() any { if (pairp(a) && stringp(alTail(a))) { return alTail(a) }; return nil }()
+	lo := func() any { if (!(io == nil)) { return xaAirLamOwner(io) }; return nil }()
+	if stringp(lo) {
+		return lo
+	} else if stringp(io) {
+		return io
+	} else {
+		return xaAirLamOwner(xaAirFnName(afn))
+	}
+}
+
 // Assign `(xfn_lam_*, xclo_lam_*, arity)` entries in `fn-lbl-map` for lambda functions lifted by AIR lowering.
 func xaAirRegLiftedLamsPfxLoop(funcs any, fnLblMap any, objpfx any, idx any) any {
 	if (funcs == nil) {
@@ -2816,7 +2830,7 @@ func xaAirRegLiftedLamsPfxLoop(funcs any, fnLblMap any, objpfx any, idx any) any
 		afn := alHead(funcs)
 		fname := xaAirFnName(afn)
 		if (xaSbGet(fname, fnLblMap) == nil) {
-			owner := xaAirLamOwner(fname)
+			owner := xaAirFnBtOwner(afn)
 			ohit := func() any { if (owner == nil) { return nil }; return xaSbGet(owner, fnLblMap) }()
 			ofid := func() any { if ((!(ohit == nil)) && pairp(alTail(alTail(alTail(alTail(ohit)))))) { return nth(3, alTail(ohit)) }; return nil }()
 			flbl := xaCat3(objpfx, "xfn_lam_", alStr(idx))

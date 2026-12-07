@@ -677,7 +677,8 @@
   (if (null funcs)
     (cons (reverse non-acc) (reverse top-acc))
     (let ((afn (car funcs)))
-      (if (xa-air-top-fn-p (xa-air-fn-name afn) top-fn funs)
+      (if (or (xa-air-top-fn-p (xa-air-fn-name afn) top-fn funs)
+              (equal (xa-air-fn-bt-owner afn) top-fn))
         (xa-air-split-top-fn (cdr funcs) top-fn funs non-acc (cons afn top-acc))
         (xa-air-split-top-fn (cdr funcs) top-fn funs (cons afn non-acc) top-acc)))))
 

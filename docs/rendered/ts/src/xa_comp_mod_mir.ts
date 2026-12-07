@@ -1051,7 +1051,7 @@ export function xaAirSplitTopFn(funcs: unknown, topFn: unknown, funs: unknown, n
     return cons(reverse(nonAcc), reverse(topAcc));
   } else {
     const afn = head(funcs);
-    if (al_truthy(xaAirTopFnP(xaAirFnName(afn), topFn, funs))) {
+    if ((al_truthy(xaAirTopFnP(xaAirFnName(afn), topFn, funs)) || al_equal(xaAirFnBtOwner(afn), topFn))) {
       return xaAirSplitTopFn(tail(funcs), topFn, funs, nonAcc, cons(afn, topAcc));
     } else {
       return xaAirSplitTopFn(tail(funcs), topFn, funs, cons(afn, nonAcc), topAcc);

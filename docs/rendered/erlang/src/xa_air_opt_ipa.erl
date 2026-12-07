@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 74 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 77 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_ipa_loop_opt_p/1, xa_air_ipa_has_handler_p/3, xa_air_ipa_callee_ok_p/2, xa_air_ipa_call_ok_p/2, xa_air_ipa_clone_attrs_loop/3, xa_air_ipa_fresh_name/3, xa_air_ipa_val_caps_ok_p/2, xa_air_ipa_ops_all_val_p/2, xa_air_ipa_ops_ref_p/2, xa_air_ipa_ops_ref_except_p/4, xa_air_ipa_repeat/3, xa_air_ipa_get_cnt/2, xa_air_ipa_clo_origin/3, xa_air_ipa_add_inc_ops/2, xa_air_ipa_collect_inc/4, xa_air_ipa_edges_all_in_p/3, xa_air_ipa_seed_bp/5, xa_air_ipa_seed_blks/5, xa_air_ipa_prune_bp/5, xa_air_ipa_alias_gfp/4, xa_air_ipa_hof_aliases/2, xa_air_ipa_hof_cls_inst/10, xa_air_ipa_hof_cls_insts/12, xa_air_ipa_hof_edge_ok_p/3, xa_air_ipa_hof_branch_ok_p/4, xa_air_ipa_hof_cls_term/12, xa_air_ipa_has_invoke_p/2, xa_air_ipa_hof_scan_blks/13, xa_air_ipa_hof_analyze/3, xa_air_ipa_drop_alias_params/3, xa_air_ipa_drop_alias_args/4, xa_air_ipa_hof_rw_blk_ref/6, xa_air_ipa_hof_rw_term_ops/7, xa_air_ipa_hof_rw_insts/10, xa_air_ipa_hof_rw_blks/14, xa_air_ipa_hof_clone/6, xa_air_ipa_pick_hof_arg/5, xa_air_ipa_get_lam_tgt/4, xa_air_ipa_get_hof_spec/7, xa_air_ipa_hof_rw_call/4, xa_air_ipa_hof_rw_tail/4, xa_air_ipa_hof_caller_insts/8, xa_air_ipa_hof_caller_blks/8, xa_air_ipa_drop_dead_clo_insts/6, xa_air_ipa_drop_dead_clo_blks/6, xa_air_ipa_hof_caller/2, xa_air_ipa_spec_hof_loop/5, xa_air_ipa_spec_hof/2, xa_air_ipa_find_def_idx/4, xa_air_ipa_const_sym_of/2, xa_air_ipa_scan_raw_stores/10, xa_air_ipa_slots_list/4, xa_air_ipa_match_raw_ret/5, xa_air_ipa_match_ret_blk/3, xa_air_ipa_ret_scan_blks/8, xa_air_ipa_ret_analyze/1, xa_air_ipa_drop_inst_idxs/5, xa_air_ipa_ret_clone_blks/5, xa_air_ipa_ret_clone/4, xa_air_ipa_var_escapes_insts_p/4, xa_air_ipa_var_escapes_p/4, xa_air_ipa_fresh_dsts/5, xa_air_ipa_emit_raw_stores/5, xa_air_ipa_emit_recon/7, xa_air_ipa_get_ret_spec/4, xa_air_ipa_ret_caller_insts/12, xa_air_ipa_ret_caller_blks/10, xa_air_ipa_ret_caller/2, xa_air_ipa_build_ret_info/2, xa_air_ipa_ret_sroa_loop/5, xa_air_ipa_ret_sroa/2, xa_air_ipa_st_src_a/0, xa_air_ipa_st_src_b/0, xa_air_ipa_selftest/0]).
+-export([xa_air_ipa_loop_opt_p/1, xa_air_ipa_has_handler_p/3, xa_air_ipa_callee_ok_p/2, xa_air_ipa_call_ok_p/2, xa_air_ipa_origin_name/1, xa_air_ipa_strip_clone_attrs/2, xa_air_ipa_clone_attrs/3, xa_air_ipa_drop_bmask/2, xa_air_ipa_fresh_name/3, xa_air_ipa_val_caps_ok_p/2, xa_air_ipa_ops_all_val_p/2, xa_air_ipa_ops_ref_p/2, xa_air_ipa_ops_ref_except_p/4, xa_air_ipa_repeat/3, xa_air_ipa_get_cnt/2, xa_air_ipa_clo_origin/3, xa_air_ipa_add_inc_ops/2, xa_air_ipa_collect_inc/4, xa_air_ipa_edges_all_in_p/3, xa_air_ipa_seed_bp/5, xa_air_ipa_seed_blks/5, xa_air_ipa_prune_bp/5, xa_air_ipa_alias_gfp/4, xa_air_ipa_hof_aliases/2, xa_air_ipa_hof_cls_inst/10, xa_air_ipa_hof_cls_insts/12, xa_air_ipa_hof_edge_ok_p/3, xa_air_ipa_hof_branch_ok_p/4, xa_air_ipa_hof_cls_term/12, xa_air_ipa_has_invoke_p/2, xa_air_ipa_hof_scan_blks/13, xa_air_ipa_hof_analyze/3, xa_air_ipa_drop_alias_params/3, xa_air_ipa_drop_alias_args/4, xa_air_ipa_hof_rw_blk_ref/6, xa_air_ipa_hof_rw_term_ops/7, xa_air_ipa_hof_rw_insts/10, xa_air_ipa_hof_rw_blks/14, xa_air_ipa_hof_clone/7, xa_air_ipa_pick_hof_arg/5, xa_air_ipa_get_lam_tgt/5, xa_air_ipa_get_hof_spec/8, xa_air_ipa_hof_rw_call/4, xa_air_ipa_hof_rw_tail/4, xa_air_ipa_hof_caller_insts/8, xa_air_ipa_hof_caller_blks/8, xa_air_ipa_drop_dead_clo_insts/6, xa_air_ipa_drop_dead_clo_blks/6, xa_air_ipa_hof_caller/2, xa_air_ipa_spec_hof_loop/5, xa_air_ipa_spec_hof/2, xa_air_ipa_find_def_idx/4, xa_air_ipa_const_sym_of/2, xa_air_ipa_scan_raw_stores/10, xa_air_ipa_slots_list/4, xa_air_ipa_match_raw_ret/5, xa_air_ipa_match_ret_blk/3, xa_air_ipa_ret_scan_blks/8, xa_air_ipa_ret_analyze/1, xa_air_ipa_drop_inst_idxs/5, xa_air_ipa_ret_clone_blks/5, xa_air_ipa_ret_clone/5, xa_air_ipa_var_escapes_insts_p/4, xa_air_ipa_var_escapes_p/4, xa_air_ipa_fresh_dsts/5, xa_air_ipa_emit_raw_stores/5, xa_air_ipa_emit_recon/7, xa_air_ipa_get_ret_spec/5, xa_air_ipa_ret_caller_insts/12, xa_air_ipa_ret_caller_blks/10, xa_air_ipa_ret_caller/2, xa_air_ipa_build_ret_info/2, xa_air_ipa_ret_sroa_loop/5, xa_air_ipa_ret_sroa/2, xa_air_ipa_st_src_a/0, xa_air_ipa_st_src_b/0, xa_air_ipa_selftest/0]).
 
 %% True when `fn` carries the `-O2` `loop-opt` attribute.
 xa_air_ipa_loop_opt_p(Fn) ->
@@ -43,23 +43,69 @@ xa_air_ipa_call_ok_p(Ins, Vt) ->
         (not al_truthy(xa_air_v_has_fact_p(Facts, "consuming"))) andalso
         (not al_truthy(xa_air_opt_h_inline_dsts_unique_p(xa_air_inst_dsts(Ins), Vt)))).
 
-%% Returns `attrs` without `entry`/`ffi-export` and with `loop-opt` present.
-xa_air_ipa_clone_attrs_loop(Attrs, Acc, HasLo) ->
+%% Returns the originating source function name of `fn`, preserving any existing `ipa-owner` attribute.
+xa_air_ipa_origin_name(Fn) ->
+    A = xa_air_v_get_attr(xa_air_fn_attrs(Fn), "ipa-owner"),
+    case ((is_list(A) andalso A =/= []) andalso is_list(al_cdr(A))) of
+        true -> al_cdr(A);
+        false -> xa_air_fn_name(Fn)
+    end.
+
+%% Strips `entry`, `ffi-export`, and `ipa-owner` attributes from `attrs` for a specialized clone.
+xa_air_ipa_strip_clone_attrs(Attrs, Acc) ->
     case (Attrs =:= nil orelse Attrs =:= []) of
-        true -> case al_truthy(HasLo) of
-            true -> lists:reverse(Acc);
-            false -> al_cons("loop-opt", lists:reverse(Acc))
-        end;
-        false -> case ((al_car(Attrs) =:= "entry") orelse
-            (al_car(Attrs) =:= "ffi-export") orelse
-            (al_pairp(al_car(Attrs)) andalso
-                ((al_car(al_car(Attrs)) =:= "entry") orelse (al_car(al_car(Attrs)) =:= "ffi-export")))) of
-            true -> xa_air_ipa_clone_attrs_loop(al_cdr(Attrs), Acc, HasLo);
-            false -> case ((al_car(Attrs) =:= "loop-opt") orelse
-                (al_pairp(al_car(Attrs)) andalso (al_car(al_car(Attrs)) =:= "loop-opt"))) of
-                true -> xa_air_ipa_clone_attrs_loop(al_cdr(Attrs), al_cons(al_car(Attrs), Acc), true);
-                false -> xa_air_ipa_clone_attrs_loop(al_cdr(Attrs), al_cons(al_car(Attrs), Acc), HasLo)
+        true -> lists:reverse(Acc);
+        false -> case al_truthy(begin
+            A = al_car(Attrs),
+            case (A =:= "entry") of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case (A =:= "ffi-export") of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            case (is_list(A) andalso A =/= []) of
+                                true ->
+                                    begin
+                                        K = al_str(al_car(A)),
+                                        ((K =:= "entry") orelse (K =:= "ffi-export") orelse (K =:= "ipa-owner"))
+                                    end;
+                                false -> nil
+                            end
+                    end
             end
+        end) of
+            true -> xa_air_ipa_strip_clone_attrs(al_cdr(Attrs), Acc);
+            false -> xa_air_ipa_strip_clone_attrs(al_cdr(Attrs), al_cons(al_car(Attrs), Acc))
+        end
+    end.
+
+%% Builds clone function attributes from `attrs`, `caller-attrs`, and originating source name `own`:
+%% strips `entry`/`ffi-export`, copies `loop-opt`/`no-loop-vec`/`acr-preempt` from `caller-attrs`, and attaches `ipa-owner`.
+xa_air_ipa_clone_attrs(Attrs, CallerAttrs, Own) ->
+    Base = xa_air_ipa_strip_clone_attrs(Attrs, nil),
+    A1 = case al_truthy(xa_air_opt_licm_tag_p(Base, "loop-opt")) of
+        true -> Base;
+        false -> al_cons("loop-opt", Base)
+    end,
+    A2 = case (al_truthy(xa_air_opt_licm_tag_p(CallerAttrs, "no-loop-vec")) andalso
+        (not al_truthy(xa_air_opt_licm_tag_p(A1, "no-loop-vec")))) of
+        true -> al_cons("no-loop-vec", A1);
+        false -> A1
+    end,
+    A3 = case (al_truthy(xa_air_opt_licm_tag_p(CallerAttrs, "acr-preempt")) andalso
+        (not al_truthy(xa_air_opt_licm_tag_p(A2, "acr-preempt")))) of
+        true -> al_cons("acr-preempt", A2);
+        false -> A2
+    end,
+    al_cons(['ipa-owner', Own], A3).
+
+%% Drops any `(bmask ...)` attribute from `attrs` (argument positions change when HOF calls are specialized).
+xa_air_ipa_drop_bmask(Attrs, Acc) ->
+    case (Attrs =:= nil orelse Attrs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (al_pairp(al_car(Attrs)) andalso (al_str(al_car(al_car(Attrs))) =:= "bmask")) of
+            true -> xa_air_ipa_drop_bmask(al_cdr(Attrs), Acc);
+            false -> xa_air_ipa_drop_bmask(al_cdr(Attrs), al_cons(al_car(Attrs), Acc))
         end
     end.
 
@@ -745,7 +791,7 @@ xa_air_ipa_hof_rw_insts(Insts, I, N, B, Sites, LamTgt, NewName, CapVars, Idx, Ac
                             al_cons(['imm-sym', NewName], xa_append_fast(CapVars, xa_air_sroa_drop_nth(al_cdr(Args), Idx, nil))),
                             xa_air_inst_facts(Ins),
                             xa_air_inst_src(Ins),
-                            xa_air_inst_attrs(Ins)
+                            xa_air_ipa_drop_bmask(xa_air_inst_attrs(Ins), nil)
                         );
                         false -> Ins
                     end
@@ -832,8 +878,8 @@ xa_air_ipa_hof_rw_blks(Blocks, B, Nb, Blkidx, EntryName, Pre, CapVars, Idx, LamT
     end.
 
 %% Clones `hof` specialized for parameter `idx` -> direct calls to `lam-tgt` with `ncaps` leading capture params.
-% -spec xa_air_ipa_hof_clone(any(), integer(), any(), any(), integer(), any()) -> any().
-xa_air_ipa_hof_clone(Hof, Idx, NewName, LamTgt, Ncaps, An) ->
+% -spec xa_air_ipa_hof_clone(any(), integer(), any(), any(), integer(), any(), any()) -> any().
+xa_air_ipa_hof_clone(Hof, Idx, NewName, LamTgt, Ncaps, An, CallerAttrs) ->
     Blocks = xa_air_fn_blocks(Hof),
     Nb = al_len(Blocks),
     Blkidx = xa_air_fn_blkidx(Hof),
@@ -857,7 +903,7 @@ xa_air_ipa_hof_clone(Hof, Idx, NewName, LamTgt, Ncaps, An) ->
         nil
     ),
     Nparams = xa_append_fast(Pre, xa_air_sroa_drop_nth(xa_air_fn_params(Hof), Idx, nil)),
-    Nattrs = xa_air_ipa_clone_attrs_loop(xa_air_fn_attrs(Hof), nil, nil),
+    Nattrs = xa_air_ipa_clone_attrs(xa_air_fn_attrs(Hof), CallerAttrs, xa_air_ipa_origin_name(Hof)),
     xa_air_opt_rebuild_fn(
         xa_air_mk_fn(
             NewName,
@@ -913,8 +959,8 @@ xa_air_ipa_pick_hof_arg(Cargs, Idx, Caller, Hof, Fm) ->
 
 %% Obtains or builds the unpacked lambda target for `(lam-name lfn nc)` in HOF pass state `st`.
 %% State `st` is `(fm lam-cache hof-cache per-cnt tot-cnt next-id new-fns)`. Returns `(tgt-name . st2)` or nil.
-% -spec xa_air_ipa_get_lam_tgt(any(), any(), integer(), any()) -> any().
-xa_air_ipa_get_lam_tgt(Lname, Lfn, Nc, St) ->
+% -spec xa_air_ipa_get_lam_tgt(any(), any(), integer(), any(), any()) -> any().
+xa_air_ipa_get_lam_tgt(Lname, Lfn, Nc, CallerAttrs, St) ->
     case (Nc =:= 0) of
         true -> al_cons(Lname, St);
         false ->
@@ -941,7 +987,7 @@ xa_air_ipa_get_lam_tgt(Lname, Lfn, Nc, St) ->
                                 xa_air_fn_valtbl(Ef0),
                                 xa_air_fn_valord(Ef0),
                                 xa_air_fn_blkidx(Ef0),
-                                xa_air_ipa_clone_attrs_loop(xa_air_fn_attrs(Ef0), nil, nil)
+                                xa_air_ipa_clone_attrs(xa_air_fn_attrs(Ef0), CallerAttrs, xa_air_ipa_origin_name(Lfn))
                             ),
                             St2 = [
                                 al_put(al_nth(0, St), Enm, Ef),
@@ -959,8 +1005,8 @@ xa_air_ipa_get_lam_tgt(Lname, Lfn, Nc, St) ->
 
 %% Obtains or builds the specialized HOF clone for `(hof idx lname lfn nc an)` within clone budgets (<=4/callee, <=24/mod).
 %% Returns `(spec-name . st2)` or nil.
-% -spec xa_air_ipa_get_hof_spec(any(), integer(), any(), any(), integer(), any(), any()) -> any().
-xa_air_ipa_get_hof_spec(Hof, Idx, Lname, Lfn, Nc, An, St) ->
+% -spec xa_air_ipa_get_hof_spec(any(), integer(), any(), any(), integer(), any(), any(), any()) -> any().
+xa_air_ipa_get_hof_spec(Hof, Idx, Lname, Lfn, Nc, An, CallerAttrs, St) ->
     Hname = xa_air_fn_name(Hof),
     Hcache = al_nth(2, St),
     Hkey = (Hname ++ ("x01" ++ (al_str(Idx) ++ ("x01" ++ (Lname ++ ("x01" ++ al_str(Nc))))))),
@@ -973,7 +1019,7 @@ xa_air_ipa_get_hof_spec(Hof, Idx, Lname, Lfn, Nc, An, St) ->
             case ((Pc >= 4) orelse (Tc >= 24)) of
                 true -> nil;
                 false ->
-                    Lr = xa_air_ipa_get_lam_tgt(Lname, Lfn, Nc, St),
+                    Lr = xa_air_ipa_get_lam_tgt(Lname, Lfn, Nc, CallerAttrs, St),
                     case (Lr =:= nil orelse Lr =:= []) of
                         true -> nil;
                         false ->
@@ -982,7 +1028,7 @@ xa_air_ipa_get_hof_spec(Hof, Idx, Lname, Lfn, Nc, An, St) ->
                             Fr = xa_air_ipa_fresh_name("hof", al_nth(5, St1), al_nth(0, St1)),
                             Snm = al_car(Fr),
                             Nid = al_cdr(Fr),
-                            Sfn = xa_air_ipa_hof_clone(Hof, Idx, Snm, Ltgt, Nc, An),
+                            Sfn = xa_air_ipa_hof_clone(Hof, Idx, Snm, Ltgt, Nc, An, CallerAttrs),
                             St2 = [
                                 al_put(al_nth(0, St1), Snm, Sfn),
                                 al_nth(1, St1),
@@ -1040,6 +1086,7 @@ xa_air_ipa_hof_rw_call(Ins, Caller, CallerCaps, St) ->
                                 al_nth(2, Pick),
                                 al_nth(4, Pick),
                                 al_nth(5, Pick),
+                                xa_air_fn_attrs(Caller),
                                 St
                             ),
                             case (Sr =:= nil orelse Sr =:= []) of
@@ -1053,7 +1100,7 @@ xa_air_ipa_hof_rw_call(Ins, Caller, CallerCaps, St) ->
                                         Nargs,
                                         xa_air_inst_facts(Ins),
                                         xa_air_inst_src(Ins),
-                                        xa_air_inst_attrs(Ins)
+                                        xa_air_ipa_drop_bmask(xa_air_inst_attrs(Ins), nil)
                                     ),
                                     [Nins, al_cdr(Sr), true]
                             end
@@ -1105,6 +1152,7 @@ xa_air_ipa_hof_rw_tail(Term, Caller, CallerCaps, St) ->
                                         al_nth(2, Pick),
                                         al_nth(4, Pick),
                                         al_nth(5, Pick),
+                                        xa_air_fn_attrs(Caller),
                                         St
                                     ),
                                     case (Sr =:= nil orelse Sr =:= []) of
@@ -1282,13 +1330,13 @@ xa_air_ipa_hof_caller(Fn, St) ->
             end
     end.
 
-%% Iterates Pass A across all module functions, returning rewritten funcs + newly cloned HOF/lambda helpers.
+%% Iterates Pass A across all module functions, returning `(funcs . final-st)`.
 xa_air_ipa_spec_hof_loop(Fs, Orig, St, Acc, Chg) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true ->
             case (not al_truthy(Chg)) of
-                true -> Orig;
-                false -> xa_append_fast(lists:reverse(Acc), lists:reverse(al_nth(6, St)))
+                true -> al_cons(Orig, St);
+                false -> al_cons(xa_append_fast(lists:reverse(Acc), lists:reverse(al_nth(6, St))), St)
             end;
         false ->
             Fn = al_car(Fs),
@@ -1303,17 +1351,19 @@ xa_air_ipa_spec_hof_loop(Fs, Orig, St, Acc, Chg) ->
             )
     end.
 
-%% Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds for nested HOFs).
+%% Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total).
 xa_air_ipa_spec_hof(Funcs, DataKinds) ->
     Fm = xa_air_sroa_fn_map(Funcs, #{}),
     St = [Fm, #{}, #{}, #{}, 0, 0, nil],
-    R1 = xa_air_ipa_spec_hof_loop(Funcs, Funcs, St, nil, nil),
+    P1 = xa_air_ipa_spec_hof_loop(Funcs, Funcs, St, nil, nil),
+    R1 = al_car(P1),
+    St1 = al_cdr(P1),
     case (R1 =:= Funcs) of
         true -> Funcs;
         false ->
             Fm2 = xa_air_sroa_fn_map(R1, #{}),
-            St2 = [Fm2, #{}, #{}, #{}, 0, 0, nil],
-            xa_air_ipa_spec_hof_loop(R1, R1, St2, nil, nil)
+            St2 = [Fm2, al_nth(1, St1), al_nth(2, St1), al_nth(3, St1), al_nth(4, St1), al_nth(5, St1), nil],
+            al_car(xa_air_ipa_spec_hof_loop(R1, R1, St2, nil, nil))
     end.
 
 %% Finds the instruction index defining SSA variable `nm` in `insts`, or -1.
@@ -1364,62 +1414,60 @@ xa_air_ipa_scan_raw_stores(Insts, I, End, Pnm, Nf, Fn, SymNm, Slots, Dels, Scnt)
             PUsed = xa_air_ipa_ops_ref_p(Args, al_put(#{}, Pnm, true)),
             case (not al_truthy(PUsed)) of
                 true -> xa_air_ipa_scan_raw_stores(Insts, al_wrap((I + 1)), End, Pnm, Nf, Fn, SymNm, Slots, Dels, Scnt);
-                false ->
-                    case (not ((Op =:= "l.store") andalso
-                        (xa_list_len(Args) =:= 4) andalso
-                        (xa_air_v_op_tag(al_nth(1, Args)) =:= var) andalso
-                        (xa_air_v_op_arg1(al_nth(1, Args)) =:= Pnm))) of
-                        true -> nil;
-                        false ->
-                            Sty = xa_air_sroa_imm_type(al_nth(0, Args)),
-                            Off = xa_air_sroa_imm_int(al_nth(2, Args)),
-                            ValOp = al_nth(3, Args),
-                            case ((Sty =:= "val") andalso
-                                (not (Off =:= nil orelse Off =:= [])) andalso
-                                (Off =:= 8) andalso
-                                (SymNm =:= nil orelse SymNm =:= [])) of
-                                true -> Sn = xa_air_ipa_const_sym_of(ValOp, Fn),
-                                case (Sn =:= nil orelse Sn =:= []) of
-                                    true -> nil;
-                                    false ->
-                                        xa_air_ipa_scan_raw_stores(
-                                            Insts,
-                                            al_wrap((I + 1)),
-                                            End,
-                                            Pnm,
-                                            Nf,
-                                            Fn,
-                                            Sn,
-                                            Slots,
-                                            al_put(Dels, I, true),
-                                            al_wrap((Scnt + 1))
-                                        )
-                                end;
-                                false -> case ((Sty =:= "i64") andalso
-                                    (not (Off =:= nil orelse Off =:= [])) andalso
-                                    (Off >= 16) andalso
-                                    (al_mod(al_wrap((Off - 16)), 8) =:= 0)) of
-                                    true -> Slot = al_wrap(al_div(al_wrap((Off - 16)), 8)),
-                                    case ((Slot < 0) orelse (Slot >= Nf) orelse maps:is_key(Slot, Slots)) of
-                                        true -> nil;
-                                        false ->
-                                            xa_air_ipa_scan_raw_stores(
-                                                Insts,
-                                                al_wrap((I + 1)),
-                                                End,
-                                                Pnm,
-                                                Nf,
-                                                Fn,
-                                                SymNm,
-                                                al_put(Slots, Slot, ValOp),
-                                                al_put(Dels, I, true),
-                                                al_wrap((Scnt + 1))
-                                            )
-                                    end;
-                                    false -> nil
-                                end
-                            end
+                false -> case (not ((Op =:= "l.store") andalso
+                    (xa_list_len(Args) =:= 4) andalso
+                    (xa_air_v_op_tag(al_nth(1, Args)) =:= var) andalso
+                    (xa_air_v_op_arg1(al_nth(1, Args)) =:= Pnm))) of
+                    true -> nil;
+                    false -> Sty = xa_air_sroa_imm_type(al_nth(0, Args)),
+                    Off = xa_air_sroa_imm_int(al_nth(2, Args)),
+                    ValOp = al_nth(3, Args),
+                    case ((Sty =:= "val") andalso
+                        (not (Off =:= nil orelse Off =:= [])) andalso
+                        (Off =:= 8) andalso
+                        (SymNm =:= nil orelse SymNm =:= [])) of
+                        true -> Sn = xa_air_ipa_const_sym_of(ValOp, Fn),
+                        case (Sn =:= nil orelse Sn =:= []) of
+                            true -> nil;
+                            false ->
+                                xa_air_ipa_scan_raw_stores(
+                                    Insts,
+                                    al_wrap((I + 1)),
+                                    End,
+                                    Pnm,
+                                    Nf,
+                                    Fn,
+                                    Sn,
+                                    Slots,
+                                    al_put(Dels, I, true),
+                                    al_wrap((Scnt + 1))
+                                )
+                        end;
+                        false -> case ((Sty =:= "i64") andalso
+                            (not (Off =:= nil orelse Off =:= [])) andalso
+                            (Off >= 16) andalso
+                            (al_mod(al_wrap((Off - 16)), 8) =:= 0)) of
+                            true -> Slot = al_wrap(al_div(al_wrap((Off - 16)), 8)),
+                            case ((Slot < 0) orelse (Slot >= Nf) orelse maps:is_key(Slot, Slots)) of
+                                true -> nil;
+                                false ->
+                                    xa_air_ipa_scan_raw_stores(
+                                        Insts,
+                                        al_wrap((I + 1)),
+                                        End,
+                                        Pnm,
+                                        Nf,
+                                        Fn,
+                                        SymNm,
+                                        al_put(Slots, Slot, ValOp),
+                                        al_put(Dels, I, true),
+                                        al_wrap((Scnt + 1))
+                                    )
+                            end;
+                            false -> nil
+                        end
                     end
+                end
             end
     end.
 
@@ -1648,10 +1696,10 @@ xa_air_ipa_ret_clone_blks(Blocks, B, Nb, Rmap, Acc) ->
     end.
 
 %% Clones `fn` into an unboxed multi-return function `new-name` returning `ftys`.
-xa_air_ipa_ret_clone(Fn, NewName, Ftys, Rmap) ->
+xa_air_ipa_ret_clone(Fn, NewName, Ftys, Rmap, CallerAttrs) ->
     Blocks = xa_air_fn_blocks(Fn),
     Nblks = xa_air_ipa_ret_clone_blks(Blocks, 0, al_len(Blocks), Rmap, nil),
-    Nattrs = xa_air_ipa_clone_attrs_loop(xa_air_fn_attrs(Fn), nil, nil),
+    Nattrs = xa_air_ipa_clone_attrs(xa_air_fn_attrs(Fn), CallerAttrs, xa_air_ipa_origin_name(Fn)),
     xa_air_opt_rebuild_fn(
         xa_air_mk_fn(
             NewName,
@@ -1803,29 +1851,27 @@ xa_air_ipa_emit_recon(Shape, RDst, Fvars, Src, Used, Cnt, Acc) ->
     end.
 
 %% Obtains or builds the unboxed multi-return clone of `helper` in state `st = (fm ret-info rcache tot next-id new-fns)`.
-xa_air_ipa_get_ret_spec(Hname, Hfn, Info, St) ->
+xa_air_ipa_get_ret_spec(Hname, Hfn, Info, CallerAttrs, St) ->
     Rcache = al_nth(2, St),
     Hit = maps:get(Hname, Rcache, nil),
     case (not (Hit =:= nil orelse Hit =:= [])) of
         true -> al_cons(Hit, St);
-        false ->
-            case (al_nth(3, St) >= 24) of
-                true -> nil;
-                false ->
-                    Fr = xa_air_ipa_fresh_name("ret", al_nth(4, St), al_nth(0, St)),
-                    Snm = al_car(Fr),
-                    Nid = al_cdr(Fr),
-                    Sfn = xa_air_ipa_ret_clone(Hfn, Snm, al_nth(1, Info), al_nth(2, Info)),
-                    St2 = [
-                        al_put(al_nth(0, St), Snm, Sfn),
-                        al_nth(1, St),
-                        al_put(Rcache, Hname, Snm),
-                        al_wrap((al_nth(3, St) + 1)),
-                        Nid,
-                        al_cons(Sfn, al_nth(5, St))
-                    ],
-                    al_cons(Snm, St2)
-            end
+        false -> case (al_nth(3, St) >= 24) of
+            true -> nil;
+            false -> Fr = xa_air_ipa_fresh_name("ret", al_nth(4, St), al_nth(0, St)),
+            Snm = al_car(Fr),
+            Nid = al_cdr(Fr),
+            Sfn = xa_air_ipa_ret_clone(Hfn, Snm, al_nth(1, Info), al_nth(2, Info), CallerAttrs),
+            St2 = [
+                al_put(al_nth(0, St), Snm, Sfn),
+                al_nth(1, St),
+                al_put(Rcache, Hname, Snm),
+                al_wrap((al_nth(3, St) + 1)),
+                Nid,
+                al_cons(Sfn, al_nth(5, St))
+            ],
+            al_cons(Snm, St2)
+        end
     end.
 
 %% Rewrites eligible fresh-aggregate return calls in one caller block.
@@ -1896,7 +1942,7 @@ xa_air_ipa_ret_caller_insts(Insts, I, N, Caller, CallerCaps, Cblocks, Cnb, St, U
                         Chg
                     );
                 false ->
-                    Sr = xa_air_ipa_get_ret_spec(Hname, Hfn, Info, St),
+                    Sr = xa_air_ipa_get_ret_spec(Hname, Hfn, Info, xa_air_fn_attrs(Caller), St),
                     case (Sr =:= nil orelse Sr =:= []) of
                         true ->
                             xa_air_ipa_ret_caller_insts(
@@ -2103,7 +2149,8 @@ xa_air_ipa_st_src_b() ->
     Nolo = "    (attrs (effects read write alloc move hp trap div))\n",
     ("  (func mk_pt_loop ((a i64) (b i64)) -> (val)\n" ++ Lo ++ "    (block entry ((a i64) (b i64))\n      (jump lp a b (i 2)))\n" ++ "    (block lp ((x i64) (y i64) (k i64))\n      (attrs loop-header)\n" ++ "      (= (z b1) (l.eq k (i 0)))\n      (br z dn bd))\n" ++ "    (block bd ()\n      (= (x1 i64) (l.add x (i 1)))\n      (= (y1 i64) (l.add y (i 2)))\n" ++ "      (= (k1 i64) (l.sub k (i 1)))\n      (jump lp x1 y1 k1))\n" ++ "    (block dn ()\n      (= (s val) (h.const (sym __struct_pt)))\n" ++ "      (= (p ptr) (l.alloc (i 32) (i 8344)))\n      (l.store (type val) p (i 8) s)\n" ++ "      (l.store (type i64) p (i 16) x)\n      (l.store (type i64) p (i 24) y)\n" ++ "      (= (r val) (l.tag p (i 5)))\n      (ret r)))\n" ++ "  (func mk_pair_loop ((a val) (b val)) -> (val)\n" ++ Lo ++ "    (block entry ((a val) (b val))\n      (jump lp a b (i 1)))\n" ++ "    (block lp ((x val) (y val) (k i64))\n      (attrs loop-header)\n" ++ "      (= (z b1) (l.eq k (i 0)))\n      (br z dn bd))\n" ++ "    (block bd ()\n      (= (k1 i64) (l.sub k (i 1)))\n      (jump lp y x k1))\n" ++ "    (block dn ()\n      (= (c val) (h.cons x y))\n      (ret c)))\n" ++ "  (func mk_mixed ((f b1) (a val) (b val)) -> (val)\n" ++ Lo ++ "    (block entry ((f b1) (a val) (b val))\n      (br f t1 t2))\n" ++ "    (block t1 ()\n      (= (c val) (h.cons a b))\n      (ret c))\n" ++ "    (block t2 ()\n      (= (v val) (h.vec.new a b))\n      (ret v)))\n" ++ "  (func use_pt ((a i64) (b i64)) -> (val)\n" ++ Lo ++ "    (block entry ((a i64) (b i64))\n      (= (r val) (call (sym mk_pt_loop) a b))\n" ++ "      (= (x i64) (l.load (type i64) r (i 11)))\n      (= (y i64) (l.load (type i64) r (i 19)))\n" ++ "      (= (z i64) (l.add x y))\n      (= (zv val) (l.fix.word z))\n      (ret zv)))\n" ++ "  (func use_pair ((a val) (b val)) -> (val)\n" ++ Lo ++ "    (block entry ((a val) (b val))\n      (= (r val) (call (sym mk_pair_loop) a b))\n" ++ "      (= (x val) (h.car r))\n      (ret x)))\n" ++ "  (func use_pt_esc ((a i64) (b i64)) -> (val)\n" ++ Lo ++ "    (block entry ((a i64) (b i64))\n      (= (r val) (call (sym mk_pt_loop) a b))\n      (ret r)))\n" ++ "  (func use_pt_noattr ((a i64) (b i64)) -> (val)\n" ++ Nolo ++ "    (block entry ((a i64) (b i64))\n      (= (r val) (call (sym mk_pt_loop) a b))\n" ++ "      (= (x i64) (l.load (type i64) r (i 11)))\n      (= (xv val) (l.fix.word x))\n      (ret xv)))\n" ++ "  (func use_mixed ((f b1) (a val) (b val)) -> (val)\n" ++ Lo ++ "    (block entry ((f b1) (a val) (b val))\n      (= (r val) (call (sym mk_mixed) f a b))\n      (ret r))))\n").
 
-%% Runs the IPA self-test: checks HOF specialization, return-value SROA, gating, arity safety, and AIR verifier.
+%% Runs the IPA self-test: checks HOF specialization, return-value SROA, gating, arity safety, `ipa-owner`,
+%% mode-attr propagation (`no-loop-vec`, `acr-preempt`), `bmask` stripping, and AIR verifier.
 %% Returns nil on success or a list of failing check names.
 xa_air_ipa_selftest() ->
     Pr = xa_air_parse_str(("(air-module st_ipa\n" ++ (xa_air_ipa_st_src_a() ++ xa_air_ipa_st_src_b()))),
@@ -2117,6 +2164,11 @@ xa_air_ipa_selftest() ->
             M = xa_air_mk_mod(xa_air_mod_name(M0), xa_air_mod_data(M0), F3, xa_air_mod_attrs(M0)),
             V0 = xa_air_verify_mod(M0),
             V1 = xa_air_verify_mod(M),
+            H1 = xa_air_opt_licm_st_find_fn(M, "__ipa_hof_1"),
+            L0 = xa_air_opt_licm_st_find_fn(M, "__ipa_lam_0"),
+            R0 = xa_air_opt_licm_st_find_fn(M, "__ipa_ret_0"),
+            Ma = xa_air_ipa_clone_attrs(["entry"], ["loop-opt", "no-loop-vec", "acr-preempt"], "orig_fn"),
+            Bm = xa_air_ipa_drop_bmask([["bmask", 3], ["pure", true]], nil),
             xa_air_opt_licm_st_fails(
                 [
                     xa_air_opt_licm_st_check((not al_null(al_car(V0))), "ipa-fixture-verify"),
@@ -2166,6 +2218,36 @@ xa_air_ipa_selftest() ->
                     xa_air_opt_licm_st_check(
                         al_null(xa_air_opt_licm_st_find_fn(M, "__ipa_ret_2")),
                         "ipa-ret-mixed-not-cloned"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        ((not (H1 =:= nil orelse H1 =:= [])) andalso
+                            (xa_air_v_get_attr(xa_air_fn_attrs(H1), "ipa-owner") =:= al_cons(true, "hof_loop")) andalso
+                            (not (L0 =:= nil orelse L0 =:= [])) andalso
+                            (xa_air_v_get_attr(xa_air_fn_attrs(L0), "ipa-owner") =:= al_cons(true, "lam_cap")) andalso
+                            (not (R0 =:= nil orelse R0 =:= [])) andalso
+                            (xa_air_v_get_attr(xa_air_fn_attrs(R0), "ipa-owner") =:= al_cons(true, "mk_pt_loop"))),
+                        "ipa-owner-attrs"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        case al_truthy(xa_air_opt_licm_tag_p(Ma, "loop-opt")) of
+                            true ->
+                                case al_truthy(xa_air_opt_licm_tag_p(Ma, "no-loop-vec")) of
+                                    true ->
+                                        case al_truthy(xa_air_opt_licm_tag_p(Ma, "acr-preempt")) of
+                                            true ->
+                                                ((not al_truthy(xa_air_opt_licm_tag_p(Ma, "entry"))) andalso
+                                                    (xa_air_v_get_attr(Ma, "ipa-owner") =:= al_cons(true, "orig_fn")));
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end,
+                        "ipa-clone-mode-attrs"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        (al_null(xa_air_v_get_attr(Bm, "bmask")) andalso (not al_null(xa_air_v_get_attr(Bm, "pure")))),
+                        "ipa-drop-bmask"
                     )
                 ],
                 nil

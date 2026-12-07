@@ -322,15 +322,14 @@ export function xaCompileXaoAirX64CoreFmt(forms0: unknown, objid: unknown, extal
   const topFn = xaAirPickTopFnPfx(xaCmodXcmfuns(mod1ty), fnLblMapExt, ("xa_top_" + objid), 0n);
   const lr = xaAirLLowerModCmodOpts(mod1ty, topFn, [("xao_" + objid), true, extSigs]);
   const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
-  const hfuncs0 = xaAirModFuncs(hmod);
   const modData = xaAirModData(hmod);
   const fnLblMapLoc = xaAirBuildFnLblMap(mod1ty, topFn);
   const fnLblMap0 = xaXaoA64OverlayMap(mapKeys(fnLblMapLoc), fnLblMapLoc, fnLblMapExt);
-  const fnLblMap = xaAirRegLiftedLamsPfxLoop(hfuncs0, fnLblMap0, objid, 0n);
-  const cmod0b = xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, mod1ty);
   const dataMap = xaAirBuildDataMapLoop(modData, new Map());
   const lmod = xaAirOptCompileHmod(null, hmod);
   const lfuncs = xaAirModFuncs(lmod);
+  const fnLblMap = xaAirRegLiftedLamsPfxLoop(lfuncs, fnLblMap0, objid, 0n);
+  const cmod0b = xaAirEmitLamClos(lfuncs, fnLblMap, topFn, mod1ty);
   const fSp = xaAirSplitTopFn(lfuncs, topFn, xaCmodXcmfuns(cmod0b), null, null);
   const uRes = xaAirXaoX64CompilePar(head(fSp), modData, fnLblMap, dataMap, cmod0b);
   const uPl = (al_truthy(xaAirErrP(uRes)) ? (() => { throw new Error(tail(uRes)); })() : tail(uRes));

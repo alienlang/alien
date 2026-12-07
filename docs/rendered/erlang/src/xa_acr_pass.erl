@@ -2027,12 +2027,12 @@ xa_acr_fr_seq(Cmod0, TopFn, FnLblMap0, ParP, PreemptP, JitMsg) ->
                 true -> error(al_cdr(Lr));
                 false -> al_cdr(Lr)
             end,
-            Hfuncs0 = xa_air_mod_funcs(Hmod),
             ModData_1 = xa_air_mod_data(Hmod),
-            FnLblMap_1 = xa_air_reg_lifted_lams_loop(Hfuncs0, FnLblMap0, 0),
-            Cmod0b_1 = xa_air_emit_lam_clos(Hfuncs0, FnLblMap_1, TopFn, Cmod0),
             DataMap_1 = xa_air_build_data_map_loop(ModData_1, #{}),
             Lmod_1 = xa_air_opt_compile_hmod(nil, Hmod),
+            Lfuncs_1 = xa_air_mod_funcs(Lmod_1),
+            FnLblMap_1 = xa_air_reg_lifted_lams_loop(Lfuncs_1, FnLblMap0, 0),
+            Cmod0b_1 = xa_air_emit_lam_clos(Lfuncs_1, FnLblMap_1, TopFn, Cmod0),
             [FnLblMap_1, Cmod0b_1, DataMap_1, Lmod_1]
     end,
     FnLblMap_2 = al_nth(0, ResPr),

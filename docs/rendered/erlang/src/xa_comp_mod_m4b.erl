@@ -2971,12 +2971,12 @@ xa_air_m4b_stage1_user_mt_opts(Forms, CapsStr, Shk, Pure, O2, MtOpts, PreemptP) 
                 true -> error(al_cdr(Lr));
                 false -> al_cdr(Lr)
             end,
-            Hfuncs0 = xa_air_mod_funcs(Hmod),
             ModData_1 = xa_air_mod_data(Hmod),
-            FnLblMap_1 = xa_air_reg_lifted_lams_loop(Hfuncs0, FnLblMap0, 0),
-            Cmod0b_1 = xa_air_emit_lam_clos(Hfuncs0, FnLblMap_1, TopFn, Cmod0),
             DataMap_1 = xa_air_build_data_map_loop(ModData_1, #{}),
             Lmod_1 = xa_air_opt_compile_hmod(nil, Hmod),
+            Lfuncs_1 = xa_air_mod_funcs(Lmod_1),
+            FnLblMap_1 = xa_air_reg_lifted_lams_loop(Lfuncs_1, FnLblMap0, 0),
+            Cmod0b_1 = xa_air_emit_lam_clos(Lfuncs_1, FnLblMap_1, TopFn, Cmod0),
             [FnLblMap_1, Cmod0b_1, DataMap_1, Lmod_1]
     end,
     FnLblMap_2 = al_nth(0, ResPr),
@@ -4492,8 +4492,6 @@ xa_air_m4b_finish_hmod(Cmod0, TopFn, Prof, InlineP, NoInl, Hmod) ->
     FnLblMap0 = xa_air_build_fn_lbl_map(Cmod0, TopFn),
     Hfuncs0 = xa_air_mod_funcs(Hmod),
     ModData = xa_air_mod_data(Hmod),
-    FnLblMap = xa_air_reg_lifted_lams_loop(Hfuncs0, FnLblMap0, 0),
-    Cmod0b = xa_air_emit_lam_clos(Hfuncs0, FnLblMap, TopFn, Cmod0),
     DataMap = xa_air_build_data_map_loop(ModData, #{}),
     Hfuncs1 = case al_truthy(InlineP) of
         true -> xa_air_opt_h_inline_m4b_fns(Hfuncs0, xa_air_opt_h_inline_build_data_kinds(ModData, #{}));
@@ -4508,13 +4506,16 @@ xa_air_m4b_finish_hmod(Cmod0, TopFn, Prof, InlineP, NoInl, Hmod) ->
         Hmod1,
         case InlineP of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> NoInl end
     ),
+    Lfuncs0 = xa_air_mod_funcs(Lmod0),
+    FnLblMap = xa_air_reg_lifted_lams_loop(Lfuncs0, FnLblMap0, 0),
+    Cmod0b = xa_air_emit_lam_clos(Lfuncs0, FnLblMap, TopFn, Cmod0),
     Lmod = case (Prof =:= nil orelse Prof =:= []) of
         true -> Lmod0;
         false ->
             xa_air_mk_mod(
                 xa_air_mod_name(Lmod0),
                 xa_air_mod_data(Lmod0),
-                xa_air_attach_prof_fids_loop(xa_air_mod_funcs(Lmod0), xa_cmod_xcmfuns(Cmod0b), TopFn, nil),
+                xa_air_attach_prof_fids_loop(Lfuncs0, xa_cmod_xcmfuns(Cmod0b), TopFn, nil),
                 xa_air_mod_attrs(Lmod0)
             )
     end,
