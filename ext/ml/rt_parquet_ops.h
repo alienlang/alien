@@ -479,7 +479,7 @@ static PqStatus pq_footer(PqReader *r) {
         if (id == 1) version = pq_int(&c, t, PT_I32);
         else if (id == 2) {
             if (schema) return PQ_INVALID;
-            PqStatus s = pq_schema(r, &c, t);
+            s = pq_schema(r, &c, t);
             if (s != PQ_OK) return s;
             schema = true;
         } else if (id == 3) rows = pq_int(&c, t, PT_I64);
@@ -503,7 +503,7 @@ static PqStatus pq_footer(PqReader *r) {
                     else pq_skip(&c, gt, 0, false);
                 }
                 if (c.bad || nr < 0 || !cols.p) return PQ_INVALID;
-                PqStatus s = pq_group(r, (uint64_t)nr, cols, 0);
+                s = pq_group(r, (uint64_t)nr, cols, 0);
                 if (s != PQ_OK) return s;
             }
             groups = true;

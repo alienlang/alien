@@ -15,7 +15,8 @@
   (import exp.json_scan :as js)
   (import exp.ml.runtime :as rt)
   (export st-pct-encode st-open! st-open-index! st-close! st-list! st-info! st-load! st-load-into!
-          st-load-quant-w4! st-stat! st-save-begin! st-save-add! st-save-commit! st-save-abort! st-save!
+          st-load-slice-into! st-load-quant-w4! st-load-quant-w4-slice! st-stat!
+          st-save-begin! st-save-add! st-save-commit! st-save-abort! st-save!
           st-shape-spec st-header-json st-frame st-encoded-size st-encode-raw st-write-raw! st-dtype-size)
 
   ;; Generates a positive per-RPC request id from the monotonic clock.
@@ -189,6 +190,12 @@
   (def st-load-into! ((sess rt/RtSession) (fid i64) (name str) (dst i64) (off i64)) -> (pair sym any) (!io !net !try)
     (rpc! sess (cat "SAFETENSORS_LOAD_INTO " (str fid) " " (st-pct-encode name) " " (str dst) " " (str off))))
 
+  ;; Loads a 2-D slice [r0:r0+nr, c0:c0+nc] of a tensor into a same-dtype CUDA slot.
+  (def st-load-slice-into! ((sess rt/RtSession) (fid i64) (name str) (dst i64) (r0 i64) (nr i64) (c0 i64) (nc i64))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (list "SAFETENSORS_LOAD_SLICE_INTO" (str fid) (st-pct-encode name) (str dst)
+                                  (str r0) (str nr) (str c0) (str nc)) " ")))
+
   ;; Quantizes 2-D tensors (rows concatenated, shared K) into a W4T packed u32 slot and f32 scales
   ;; [N, K/group]; codes is 0 or a u32 [N, ceil(K/8)] slot that keeps the row-major INT4 codes.
   (def st-load-quant-w4! ((sess rt/RtSession) (fid i64) (packed i64) (scales i64) (codes i64) (group i64)
@@ -196,6 +203,12 @@
     (rpc! sess (string-join (append (list "SAFETENSORS_LOAD_QUANT_W4" (str fid) (str packed) (str scales) (str codes)
                                           (str group))
                                     (map-pct names)) " ")))
+
+  ;; Stream-quantizes a 2-D slice [r0:r0+nr, c0:c0+nc] directly into row-major S18 INT4 codes and f32 scales.
+  (def st-load-quant-w4-slice! ((sess rt/RtSession) (fid i64) (codes i64) (scales i64) (group i64)
+                                (r0 i64) (nr i64) (c0 i64) (nc i64) (name str)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (list "SAFETENSORS_LOAD_QUANT_W4_SLICE" (str fid) (str codes) (str scales)
+                                  (str group) (str r0) (str nr) (str c0) (str nc) (st-pct-encode name)) " ")))
 
   ;; Percent-encodes every name.
   (def- map-pct ((xs (list str))) -> (list str)
