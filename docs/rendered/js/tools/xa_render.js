@@ -204,7 +204,7 @@ function xarRunRenderFile(opts) {
           const [out, df, st, ef, lines] = (
           al_equal(lang, "compact")
             ? xarRenderCompactSrc(src, tail(pres), opts)
-            : xarRenderProgramSrc(src, tail(pres), lang, wantAnn)
+            : xarRenderProgramSrc(src, xarT18cEraseForms(tail(pres), null), lang, wantAnn)
         );
           return [out, df, st, ef, lines];
         })

@@ -155,7 +155,7 @@ pub fn xar_run_render_file(opts: HashMap<Val, Val>) -> i64 {
                     let (out, df, st, ef, lines) = if (lang == "compact") {
                     xar_render_compact_src(src, tail(pres), opts)
                 } else {
-                    xar_render_program_src(src, tail(pres), lang, want_ann)
+                    xar_render_program_src(src, xar_t18c_erase_forms(tail(pres), None), lang, want_ann)
                 };
                     vec![out, df, st, ef, lines]
                 })

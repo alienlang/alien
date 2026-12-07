@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T18 C3: closed element types keep their recorded types: reads are unaffected.
+;; A function owing an effect obligation (its callers must pass a pure callback) and an effectful callback.
+(def pure-g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 41))
+(def io-cb ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+;; Reads the closed elements back.
+(def main () -> any (list (car (cdr (list 1 "a" (quote b)))) (nth 2 (list 1 "a" (quote b))) (len (list 1 pure-g))))

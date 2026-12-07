@@ -184,6 +184,7 @@ export function xacCompilerModules(): XacStrlist {
     "xa_comp_o2_noalloc.aln",
     "xa_comp_caps.aln",
     "xa_comp_caps_check.aln",
+    "xa_comp_borrow.aln",
     "xa_comp_effclaim.aln",
     "xa_comp_sym.aln",
     "xa_comp_vecn.aln",

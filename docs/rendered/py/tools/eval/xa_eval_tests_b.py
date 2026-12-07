@@ -67,6 +67,8 @@ def xae_run_suite_by_name(nm):
         return xae_test_t15()
     elif al_equal(nm, "t18"):
         return xae_test_t18()
+    elif al_equal(nm, "t18c"):
+        return xae_test_t18c()
     elif al_equal(nm, "parity"):
         return xae_test_parity()
     else:
@@ -2967,7 +2969,7 @@ def xae_run_all_suites(suites: XaeStrList, passed: XaeStrList, failed: XaeStrLis
         else:
             return xae_run_all_suites(tail(suites), passed, cons(nm, failed))
 
-# Runs all 20 built-in reference-evaluator verification suites for CLI --self-test (parity last).
+# Runs all 21 built-in reference-evaluator verification suites for CLI --self-test (parity last).
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_run_self_test() -> int:
     return xae_run_all_suites([
@@ -2990,6 +2992,7 @@ def xae_run_self_test() -> int:
         "t12",
         "t15",
         "t18",
+        "t18c",
         "parity"
     ], None, None)
 

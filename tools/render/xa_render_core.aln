@@ -1602,6 +1602,14 @@
 ;; Strip a leading `!` uniqueness sigil from a type-name string, returning `(values had-bang
 ;; base-name)`.
 (def xar-strip-bang (s)
-  (if (and (fx> (len s) 1) (fx= (at s 0) 33))
-    (values t (sub s 1 (len s)))
-    (values nil s)))
+  (cond
+    ((and (fx> (len s) 1) (fx= (at s 0) 33)) (values t (sub s 1 (len s))))
+    ;; Wave-T18: a read-only borrow `&vec` / `&strbuf` ... renders as its base type in every view.
+    ((xar-t18c-bor-head-p s) (values nil (sub s 1 (len s))))
+    (t (values nil s))))
+
+;; True for an exact Wave-T18 borrow head name (`&vec`, `&strbuf` ...), never a prefix (`&rest` is not a borrow).
+(def xar-t18c-bor-head-p (s) -> bool
+  (and (stringp s)
+       (or (equal s "&vec") (equal s "&map") (equal s "&record") (equal s "&strbuf") (equal s "&i64-vec")
+           (equal s "&f64-vec") (equal s "&f32-vec") (equal s "&i32-vec") (equal s "&u8-vec"))))

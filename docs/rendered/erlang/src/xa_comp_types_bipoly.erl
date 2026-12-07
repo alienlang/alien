@@ -4318,8 +4318,9 @@ xa_gtyp_chk_claim_arg(Ta, Tk, State, Dyn) ->
 %% `xa-gtyp-chk-apply-claims` for the spread list of type `lt` and source form `lo` against the parameters `ps` it
 %% fills: `nil` fills nothing, a literal `(list e1 ... en)` fills them in order (each element typed on its own), a
 %% `(pair A B)` fills one with `A` and the rest from `B`, a `(list E)` fills each with `E`, a heterogeneous list of
-%% recorded element types may put any of them anywhere, a union or `(? L)` may be any of its lists, and any other list
-%% holds elements of unknown type.
+%% recorded element types may put any of them anywhere, an element-less one owing obligations (slot 3) may put any of
+%% them or an unknown value anywhere, a union or `(? L)` may be any of its lists, and any other list holds elements of
+%% unknown type.
 xa_gtyp_chk_apply_rest_claims(Lt, Lo, Ps, Env, State, Dyn) ->
     case ((Ps =:= nil orelse Ps =:= []) orelse (Lt =:= "nil")) of
         true -> Dyn;
@@ -4356,7 +4357,12 @@ xa_gtyp_chk_apply_rest_claims(Lt, Lo, Ps, Env, State, Dyn) ->
                                 (al_nth(1, Lt) =:= "list") andalso
                                 al_pairp(xa_nth_safe(2, Lt))) of
                                 true -> xa_gtyp_chk_apply_same_claims(al_nth(2, Lt), Ps, State, Dyn);
-                                false -> xa_gtyp_chk_apply_same_claims([nil], Ps, State, Dyn)
+                                false -> case ((is_list(Lt) andalso Lt =/= []) andalso
+                                    (al_car(Lt) =:= "h") andalso
+                                    al_pairp(xa_gtyp_het_obl(Lt))) of
+                                    true -> xa_gtyp_chk_apply_same_claims(al_cons(nil, xa_gtyp_het_obl(Lt)), Ps, State, Dyn);
+                                    false -> xa_gtyp_chk_apply_same_claims([nil], Ps, State, Dyn)
+                                end
                             end
                         end
                     end

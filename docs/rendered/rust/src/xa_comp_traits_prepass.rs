@@ -1005,7 +1005,8 @@ pub fn xa_scan_record_fntparams(fname: Val, fntparams: Val, mod_: Val) -> Val {
     }
 }
 
-/// Extracts per-parameter `!T` uniqueness base types from a `defun` parameter list for affine ownership checking.
+/// Extracts per-parameter uniqueness slots from a `defun` parameter list for affine ownership checking: a base string
+/// for `!T`, `(bor . base)` for a `&T` borrow (Wave-T18), else nil.
 pub fn xa_parse_param_uniques(ps: Val, uacc: Val, hasu: Val) -> Val {
     if ps.is_none() {
         cons(reverse(uacc), hasu)
@@ -1013,11 +1014,8 @@ pub fn xa_parse_param_uniques(ps: Val, uacc: Val, hasu: Val) -> Val {
         let p = head(ps);
         if (pairp(p) && pairp(tail(p))) {
             let rawt = nth(1, p);
-            if al_truthy(&(xa_type_is_unique_p(rawt))) {
-                xa_parse_param_uniques(tail(ps), cons(xa_type_unique_base(rawt), uacc), true)
-            } else {
-                xa_parse_param_uniques(tail(ps), cons(None, uacc), hasu)
-            }
+            let slot = xa_bor_param_slot(rawt);
+            xa_parse_param_uniques(tail(ps), cons(slot, uacc), (if al_truthy(&(hasu)) { hasu } else { (!slot.is_none()) }))
         } else {
             xa_parse_param_uniques(tail(ps), cons(None, uacc), hasu)
         }
@@ -1460,6 +1458,7 @@ pub fn xa_scan_defun(f: Val, isloc: Val, rem: Val, mod_: Val) -> Val {
     } else {
         None
     };
+    let _bret = (if al_truthy(&(head(sig))) { xa_bor_chk_not_here(rawret) } else { true });
     let cres = (if al_truthy(&(nth(2, sig))) { xa_parse_fn_cap_spec_in(nth(3, sig), fneffset) } else { None });
     let cspec = (if cres.is_none() { None } else { nth(0, cres) });
     let fneffdecl = (if cres.is_none() { None } else { nth(1, cres) });

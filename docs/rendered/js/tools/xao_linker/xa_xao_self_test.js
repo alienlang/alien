@@ -1695,6 +1695,7 @@ function xalRunSelfTest() {
     failIf(xalRunSelfTestSigs())(
       failIf(xalStUniqLinkChecks()),
       failIf(xalStCapLinkChecks()),
+      failIf(xalStT18cBorrowChecks()),
       rtText(xalBytesOf([232n, 0n, 0n, 0n, 0n, 232n, 0n, 0n, 0n, 0n, 72n, 137n, 199n, 184n, 60n, 0n, 0n, 0n, 15n, 5n])),
       rtCdata(bytesConcat([bytesU64(10n), bytesU64(0n)])),
       mockRt(

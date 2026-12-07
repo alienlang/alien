@@ -744,7 +744,7 @@ func xalCompileOneXaoNt(cmd XalStrlist, outXao2 string, label string, cacheDir s
 			return alCat("Compiler produced empty .xao for ", label)
 		} else {
 			raw := readFile(tmpXao1)
-			if ((alLen(raw) >= 92) && alTruthy(stringEqAt(raw, 0, "XAO7"))) {
+			if (((alLen(raw) >= 92) && alTruthy(stringEqAt(raw, 0, "XAO7"))) || alTruthy(xalT18cXao8P(raw))) {
 				xalDecodeXao2(raw)
 				if (alTruthy(sysRename(tmpXao1, outXao2)) &&
 					alTruthy(xalAtomicWriteTs(
@@ -1659,12 +1659,14 @@ func xalMergeTopOrdBin(tbin string, pos int64, n int64, gmap XalIntmap, umap Xal
 			n,
 			alPut(gmap, nm, ar),
 			func() any { if alHas(umap, nm) { return alDel(umap, nm) }; return umap }(),
-			func() any { if alHas(cmap, nm) { return alDel(cmap, nm) }; return cmap }(),
+			xalT18cDelBor(func() any { if alHas(cmap, nm) { return alDel(cmap, nm) }; return cmap }(), nm),
 		)
 	}
 }
 
-// Fold every unit's packed public definitions, !unique masks, and capability masks into the global signature maps.
+// Fold every unit's packed public definitions, !unique masks, and capability masks into the global signature maps. A
+// unit's Wave-T18 borrow masks ride in the capability map under the reserved `" ?b <name>"` keys (no symbol starts
+// with a space), so the extern channel needs no fourth map.
 func xalMergeAllSigsLoop(sums XalVeclist, gmap XalIntmap, umap XalIntmap, cmap XalIntmap) (any, any, any) {
 	if (sums == nil) {
 		return gmap, umap, cmap
@@ -1675,8 +1677,9 @@ func xalMergeAllSigsLoop(sums XalVeclist, gmap XalIntmap, umap XalIntmap, cmap X
 		cpbin := alAt(sum, 9)
 		gm1, um1, cm1 := xalMergeTopOrdBin(tbin, 0, alLen(tbin), gmap, umap, cmap)
 		um2 := func() any { if (alLen(ubin) == 0) { return um1 }; return xalUnpackU64MapLoop(ubin, 0, alLen(ubin), um1) }()
-		cm2 := func() any { if (alLen(cpbin) == 0) { return cm1 }; return xalUnpackU64MapLoop(cpbin, 0, alLen(cpbin), cm1) }()
-		return xalMergeAllSigsLoop(alTail(sums), gm1, um2, cm2)
+		__th_1 := func() any { if (alLen(cpbin) == 0) { return cm1 }; return xalUnpackU64MapLoop(cpbin, 0, alLen(cpbin), cm1) }()
+		__th_2 := xalT18cMergeBor(xalT18cSumBor(sum), __th_1)
+		return xalMergeAllSigsLoop(alTail(sums), gm1, um2, __th_2)
 	}
 }
 
@@ -1685,7 +1688,8 @@ func xalMergeAllSigs(sums XalVeclist, gmap XalIntmap, umap XalIntmap, cmap XalIn
 	return xalMergeAllSigsLoop(sums, gmap, umap, cmap)
 }
 
-// Encode an extern signature entry as arity, (arity . umask), or (arity umask . cmask) depending on nonzero masks.
+// Encode an extern signature entry as arity, (arity . umask), (arity umask . cmask) or, with a Wave-T18 borrow mask,
+// (arity umask cmask . bmask) depending on nonzero masks.
 func xalExtSigVal(sym string, ar int64, umap XalIntmap, cmap XalIntmap) any {
 	um := func() any {
 		u := alMapGetOr(umap, sym, 0)
@@ -1703,7 +1707,10 @@ func xalExtSigVal(sym string, ar int64, umap XalIntmap, cmap XalIntmap) any {
 			return 0
 		}
 	}()
-	if (cm > 0) {
+	bm := xalT18cBorOf(cmap, sym)
+	if (bm > 0) {
+		return alCons(ar, alCons(um, alCons(cm, bm)))
+	} else if (cm > 0) {
 		return alCons(ar, alCons(um, cm))
 	} else if (um > 0) {
 		return alCons(ar, um)
