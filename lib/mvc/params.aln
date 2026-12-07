@@ -4,7 +4,7 @@
     params-parse-multipart params-parse-json params-parse-body params-body-kind
     params-get-scalar params-get-multi ctx-query-param ctx-body-param
     ctx-query-param-multi ctx-body-param-multi params-effective-method
-    params-check-headers params-error-status)
+    params-check-headers params-check-headers-mask params-error-status)
   (import result :as res)
   (import mvc.core :as core)
   (import mvc.types :as mvc)
@@ -250,9 +250,9 @@
                  (cond ((equal lo "sec-fetch-site") 4) ((equal lo "content-length") 16) (t 0))))))
       (else 0)))
 
-  ;; Scan request headers for duplicate singleton fields using a 7-bit mask (zero heap allocation).
-  (def- check-headers ((hs (list (pair str str))) (seen i64)) -> (res/Result bool core/ParamErr)
-    (if (null hs) (res/Ok t)
+  ;; Scan request headers for duplicate singleton fields using a 7-bit mask (bit 8 = content-type, zero heap allocation).
+  (def- check-headers ((hs (list (pair str str))) (seen i64)) -> (res/Result i64 core/ParamErr)
+    (if (null hs) (res/Ok seen)
       (let* ((raw (car (car hs))) (bit (singleton-bit raw)))
         (cond
           ((fx= bit 0) (check-headers (cdr hs) seen))
@@ -260,5 +260,12 @@
            (res/Err (core/make-paramerr 'duplicate-header (wt/ascii-lower raw) "duplicate singleton header")))
           (t (check-headers (cdr hs) (fxor seen bit)))))))
 
+  ;; Validate singleton headers and return the observed 7-bit header mask (bit 8 indicates Content-Type presence).
+  (def params-check-headers-mask ((req wt/WebReq)) -> (res/Result i64 core/ParamErr)
+    (check-headers (wt/webreq-headers req) 0))
+
+  ;; Validate that no singleton request header appears more than once.
   (def params-check-headers ((req wt/WebReq)) -> (res/Result bool core/ParamErr)
-    (check-headers (wt/webreq-headers req) 0)))
+    (match (check-headers (wt/webreq-headers req) 0)
+      ((res/Ok _) (res/Ok t))
+      ((res/Err e) (res/Err e)))))
