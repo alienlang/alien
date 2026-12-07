@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 7 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 8 fns, 0 structs | 2 effectful]
 -module(alien_mod).
 -export([xav_sip_selftest/2]).
 
@@ -72,6 +72,7 @@ xav_sip_test_flip(S, I) ->
 xav_sip_test_binding(Elf, Dump, Comp, Td) ->
     Text = xav_elf_bind_form(xav_sip_test_flip(Elf, 192), Dump, Comp, Td),
     Data = xav_elf_bind_form(xav_sip_test_flip(Elf, al_wrap((al_len(Elf) - 8))), Dump, Comp, Td),
+    Dead = xav_elf_bind_form(Elf, xav_sip_test_dead_dump(), Comp, Td),
     FirstTable = xav_elf_bind_form(xav_sip_test_flip(Elf, al_wrap((al_len(Elf) - 24))), Dump, Comp, Td),
     case (not (Text =:= "ELF text differs from re-encoded MIR")) of
         true -> ("text mutation: " ++ Text);
@@ -79,13 +80,16 @@ xav_sip_test_binding(Elf, Dump, Comp, Td) ->
             true -> ("second table mutation: " ++ Data);
             false -> case (not (FirstTable =:= "ELF jump-table data differs from the MIR manifest")) of
                 true -> ("first table mutation: " ++ FirstTable);
-                false -> case (xav_elf_bind_bytes(xav_sip_test_flip(Elf, 128), Elf) =:= "") of
-                    true -> "accepted a modified PT_LOAD offset";
-                    false -> case (xav_elf_bind_bytes((Elf ++ "extra"), Elf) =:= "") of
-                        true -> "accepted trailing file bytes";
-                        false -> case (xav_elf_bind_bytes(xav_sip_test_flip(Elf, 176), Elf) =:= "") of
-                            true -> "accepted modified padding";
-                            false -> xav_elf_bind_form(Elf, Dump, Comp, Td)
+                false -> case (string_find(Dead, "unreachable instruction", 0) < 0) of
+                    true -> ("unreachable gadget block: " ++ Dead);
+                    false -> case (xav_elf_bind_bytes(xav_sip_test_flip(Elf, 128), Elf) =:= "") of
+                        true -> "accepted a modified PT_LOAD offset";
+                        false -> case (xav_elf_bind_bytes((Elf ++ "extra"), Elf) =:= "") of
+                            true -> "accepted trailing file bytes";
+                            false -> case (xav_elf_bind_bytes(xav_sip_test_flip(Elf, 176), Elf) =:= "") of
+                                true -> "accepted modified padding";
+                                false -> xav_elf_bind_form(Elf, Dump, Comp, Td)
+                            end
                         end
                     end
                 end
@@ -167,6 +171,38 @@ xav_sip_test_count_dump(Bounded) ->
                 nil
             ],
             ["xfn_sip_count", 1, 0, true, Body, nil]
+        ]
+    ].
+
+%% A block no control path reaches is checked for opcode and label bounds only, so its bytes must never be bound.
+% local
+% -spec xav_sip_test_dead_dump() -> list().
+xav_sip_test_dead_dump() ->
+    [
+        'xa-air-mir-dump',
+        "dead-test",
+        nil,
+        nil,
+        [
+            [
+                "xfn_sip_dead",
+                0,
+                0,
+                true,
+                [
+                    [0, "xfn_sip_dead"],
+                    [4, 0, 7],
+                    [21],
+                    [0, ".Lsip_dead"],
+                    [4, 0, 4198408],
+                    [3, 0, 0, 1],
+                    [4, 11, 4194496],
+                    [60, 11],
+                    [71, 208, 0],
+                    [21]
+                ],
+                nil
+            ]
         ]
     ].
 
