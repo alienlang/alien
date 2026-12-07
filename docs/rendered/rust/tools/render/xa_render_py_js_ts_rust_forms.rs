@@ -1027,12 +1027,17 @@ fn xar_monadic_parse_adt_let(args: Val) -> Val {
             )
         );
         if al_truthy(&(has_ctors)) {
-            if (pairp(rem) && pairp(tail(rem)) && al_truthy(&(xar_monadic_pair_bnds_p(head(rem))))) {
+            if (pairp(rem) &&
+                pairp(tail(rem)) &&
+                al_truthy(&(xar_proper_list_p(tail(rem)))) &&
+                al_truthy(&(xar_monadic_pair_bnds_p(head(rem))))) {
                 (true, head(rem), tail(rem))
             } else {
                 (None, None, None)
             }
-        } else if (pairp(rem) && al_truthy(&(xar_monadic_pair_bnds_p(a0)))) {
+        } else if (pairp(rem) &&
+            al_truthy(&(xar_proper_list_p(rem))) &&
+            al_truthy(&(xar_monadic_pair_bnds_p(a0)))) {
             (true, a0, rem)
         } else {
             (None, None, None)
@@ -1049,13 +1054,19 @@ fn xar_monadic_parse(expr: Val) -> Val {
         let (pfx, bare) = xar_bare_head(head(expr).to_string());
         let args = tail(expr);
         if (bare == "os-let") {
-            if (pairp(args) && pairp(tail(args)) && al_truthy(&(xar_monadic_pair_bnds_p(head(args))))) {
+            if (pairp(args) &&
+                pairp(tail(args)) &&
+                al_truthy(&(xar_proper_list_p(tail(args)))) &&
+                al_truthy(&(xar_monadic_pair_bnds_p(head(args))))) {
                 ("os-let", pfx, head(args), tail(args))
             } else {
                 ("", "", None, None)
             }
         } else if (bare == "os-try") {
-            if (pairp(args) && pairp(tail(args)) && al_truthy(&(xar_monadic_pair_bnd_p(head(args))))) {
+            if (pairp(args) &&
+                pairp(tail(args)) &&
+                al_truthy(&(xar_proper_list_p(tail(args)))) &&
+                al_truthy(&(xar_monadic_pair_bnd_p(head(args))))) {
                 ("os-try", pfx, vec![head(args)], tail(args))
             } else {
                 ("", "", None, None)
