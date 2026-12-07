@@ -1,0 +1,35 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; What R97 keeps accepting: module traits with associated types, default methods and supertraits, a module's impls of
+;; its own and of another module's trait (calling its own private helper), macro-generated unqualified traits and
+;; impls inside a module and at top level, and plain top-level ones.
+(module ma
+  (export Ord cmp le Item Sz size a-get)
+  (trait (Ord a) (:type Item) (cmp ((x a) (y a)) -> i64) (def le ((x a) (y a)) -> bool (<= (cmp x y) 0)))
+  (impl (Ord i64) (:type Item i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+  (trait (Sz a) (size ((x a)) -> i64))
+  (impl (Sz str) (def size ((x str)) -> i64 (len x)))
+  (def a-get () (list (le 1 2) (cmp 5 3) (size "abc"))))
+(module mb
+  (export Show show Box get-item b-get)
+  (import ma)
+  (trait (Show a) (show ((x a)) -> str))
+  (trait (Box a) :super (Show a) (get-item ((x a)) -> i64))
+  (impl (Show i64) (def show ((x i64)) -> str "n"))
+  (impl (Box i64) (def get-item ((x i64)) -> i64 (+ x 1)))
+  (impl (ma/Sz i64) (def size ((x i64)) -> i64 (helper x)))
+  (def- helper ((x i64)) -> i64 (+ x 100))
+  (def b-get () (list (ma/size 7) (get-item 4) (show 1))))
+(module mk
+  (export gen-trait)
+  (defmacro gen-trait ()
+    '(progn (trait (Tag a) (tag ((x a)) -> str)) (impl (Tag i64) (def tag ((x i64)) -> str "i64")))))
+(module mc (export c-get) (import mk) (gen-trait) (def c-get () (tag 3)))
+(defmacro top-trait ()
+  '(progn (trait (Name a) (name ((x a)) -> str)) (impl (Name i64) (def name ((x i64)) -> str "int"))))
+(top-trait)
+(trait (Tw a) (tw ((x a)) -> i64))
+(impl (Tw i64) (def tw ((x i64)) -> i64 (* 2 x)))
+(import ma)
+(import mb)
+(import mc)
+(def main () (list (a-get) (b-get) (c-get) (name 1) (tw 4)))
