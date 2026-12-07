@@ -1,0 +1,112 @@
+;;; State, cross-state and disturbance posterior moments without inverses of state covariances.
+(module exp.ssm_smoother
+  (import result :as r)
+  (import exp.control_num :as d)
+  (import exp.ssm_kalman :as k)
+  (export SsmSmooth SsmDisturbance ssm-rts-smooth ssm-disturbance-smooth)
+
+  ;; Log likelihood, time-major smoothed states, state covariances, and lag-one covariances.
+  (type SsmSmooth (tuple f64 f64-vec f64-vec f64-vec))
+
+  ;; Process mean/covariance, observation mean/covariance, and Cov(v[t], x[t] | Y), including missing lanes.
+  (type SsmDisturbance (tuple f64-vec f64-vec f64-vec f64-vec f64-vec))
+
+  ;; Writes a complete contiguous block into its checked time-major destination.
+  (def- copy ((dst !f64-vec) (src f64-vec) (off i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx= i n) dst
+      (copy (f64-vec-set dst (fx+ off i) (f64-vec-ref src i)) src off (fx+ i 1) n)))
+
+  ;; Copies a private packed range whose shape was checked at the SSM boundary.
+  (def- slice-into ((x f64-vec) (off i64) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx= i n) out
+      (slice-into x off (f64-vec-set out i (f64-vec-ref x (fx+ off i))) (fx+ i 1) n)))
+
+  ;; Makes a contiguous matrix or vector block from a checked trajectory.
+  (def- slice-lanes ((x f64-vec) (at0 i64) (n i64)) -> f64-vec
+    (slice-into x at0 (f64-vec-make n 0.0) 0 n))
+
+  ;; Computes X' N X, with rows indexed by the information state.
+  (def- quadratic ((x f64-vec) (info f64-vec) (rows i64) (cols i64)) -> f64-vec
+    (d/mat-t-mul x (d/mat-mul info x rows rows cols) cols rows cols))
+
+  ;; Packed finite state results, with lag index t representing Cov(x[t+1], x[t] | Y).
+  (def- states ((m k/SsmData) (tape f64-vec) (width i64) (i i64) (last i64) (ll f64)
+                (score f64-vec) (info f64-vec) (left f64-vec)
+                (means !f64-vec) (covs !f64-vec) (lags !f64-vec)) -> (r/Result SsmSmooth str)
+    (if (fx< i 0) (let (((z SsmSmooth) (vec ll means covs lags))) (r/Ok z))
+      (let* ((n (at m 0)) (nn (fx* n n)) (off (fx* i width)) (aoff (fx+ off (fx+ n nn)))
+             (poff (fx+ aoff n)) (loff (fx+ poff nn)) (goff (fx+ loff nn))
+             (p0 (slice-lanes tape (fx+ off n) nn))
+             (b (slice-lanes tape aoff n)) (v (slice-lanes tape poff nn))
+             (l (slice-lanes tape loff nn)) (g (slice-lanes tape goff n)) (u (slice-lanes tape (fx+ goff n) nn))
+             (r0 (f64-vec-add g (d/mat-t-vec l score n n)))
+             (n0 (d/mat-symmetrize (f64-vec-add u (quadratic l info n n)) n))
+             (fac (d/mat-sub (d/mat-eye n) (d/mat-mul p0 n0 n n n)))
+             (fv (d/mat-mul (at m 2) v n n n))
+             (mean (if (fx= i last) b (f64-vec-add b (d/mat-t-vec fv score n n))))
+             (cov (if (fx= i last) v (d/mat-symmetrize (d/mat-sub v (quadratic fv info n n)) n)))
+             (lag (if (fx= i last) (f64-vec-make 0 0.0) (d/mat-mul left fv n n n))))
+        (if (and (d/ctrl-vec-finite? mean) (d/ctrl-vec-finite? cov) (d/ctrl-vec-finite? lag)
+              (d/ctrl-vec-finite? r0) (d/ctrl-vec-finite? n0) (d/ctrl-vec-finite? fac))
+          (states m tape width (fx- i 1) last ll r0 n0 fac (copy means mean (fx* i n) 0 n)
+            (copy covs cov (fx* i nn) 0 nn) (copy lags lag (fx* i nn) 0 (f64-vec-len lag)))
+          (r/Err "ssm: state smoother overflow")))))
+
+  ;; Slices the tape after the forward pass has validated the full packed length.
+  (def- tape-width ((n i64) (p i64)) -> i64
+    (fx+ (fx* 3 n) (fx+ (fx* 4 (fx* n n)) (fx+ (fx* n p) (fx+ (fx* p p) p)))))
+
+  ;; Returns the RTS posterior using the equivalent De Jong-Koopman r,N recursion.
+  (def (ssm-rts-smooth m l) ((model m) (y f64-vec) (mask u8-vec) (steps int) (limits l)) -> (r/Result SsmSmooth str)
+    (match (k/ssm-kalman-filter model y mask steps limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok f)
+       (match (k/ssm-model-data model limits)
+         ((r/Err e) (r/Err e))
+         ((r/Ok m)
+          (let* ((n (at m 0)) (nn (fx* n n)) (t0 (d/ctrl-lane steps)) (last (fx- t0 1)))
+            (states m (at f 1) (tape-width n (at m 1)) last last (at f 0)
+              (f64-vec-make n 0.0) (f64-vec-make nn 0.0) (d/mat-eye n)
+              (f64-vec-make (fx* t0 n) 0.0) (f64-vec-make (fx* t0 nn) 0.0)
+              (f64-vec-make (fx* (if (fx> t0 0) last 0) nn) 0.0))))))))
+
+  ;; At time t, r_next and N_next describe future observations conditional on x[t+1].
+  ;; The full R maps precision embedded in observed lanes into both observed and missing channels.
+  (def- shocks ((m k/SsmData) (tape f64-vec) (width i64) (i i64) (score f64-vec) (info f64-vec)
+                (wm !f64-vec) (wc !f64-vec) (vm !f64-vec) (vc !f64-vec) (cross !f64-vec)) -> (r/Result SsmDisturbance str)
+    (if (fx< i 0) (let (((z SsmDisturbance) (vec wm wc vm vc cross))) (r/Ok z))
+      (let* ((n (at m 0)) (p (at m 1)) (q (at m 4)) (rr (at m 5)) (nn (fx* n n)) (pp (fx* p p))
+             (loff (fx+ (fx* i width) (fx+ (fx* 2 n) (fx* 2 nn))))
+             (goff (fx+ loff nn)) (uoff (fx+ goff n)) (koff (fx+ uoff nn)) (woff (fx+ koff (fx* n p)))
+             (l (slice-lanes tape loff nn)) (g (slice-lanes tape goff n)) (u (slice-lanes tape uoff nn))
+             (kp (d/mat-mul (at m 2) (slice-lanes tape koff (fx* n p)) n n p))
+             (w (slice-lanes tape woff pp)) (alpha (slice-lanes tape (fx+ woff pp) p))
+             (wt (d/mat-vec q score n n)) (vw (d/mat-symmetrize (d/mat-sub q (quadratic q info n n)) n))
+             (innov (d/mat-sub alpha (d/mat-t-vec kp score n p)))
+             (iv (f64-vec-add w (quadratic kp info n p)))
+             (vt (d/mat-vec rr innov p p)) (vv (d/mat-symmetrize (d/mat-sub rr (quadratic rr iv p p)) p))
+             (v (slice-lanes tape (fx- loff nn) nn)) (fv (d/mat-mul (at m 2) v n n n))
+             (vx (d/mat-mul rr (d/mat-sub (d/mat-t-mul kp (d/mat-mul info fv n n n) p n n)
+                                                  (d/mat-trans (slice-lanes tape koff (fx* n p)) n p)) p p n))
+             (r0 (f64-vec-add g (d/mat-t-vec l score n n))) (n0 (d/mat-symmetrize (f64-vec-add u (quadratic l info n n)) n)))
+        (if (and (d/ctrl-vec-finite? wt) (d/ctrl-vec-finite? vw) (d/ctrl-vec-finite? vt) (d/ctrl-vec-finite? vv)
+              (d/ctrl-vec-finite? vx) (d/ctrl-vec-finite? r0) (d/ctrl-vec-finite? n0))
+          (shocks m tape width (fx- i 1) r0 n0 (copy wm wt (fx* i n) 0 n) (copy wc vw (fx* i nn) 0 nn)
+            (copy vm vt (fx* i p) 0 p) (copy vc vv (fx* i pp) 0 pp) (copy cross vx (fx* i (fx* p n)) 0 (fx* p n)))
+          (r/Err "ssm: disturbance smoother overflow")))))
+
+  ;; Returns E[w[t] | Y], Var[w[t] | Y], E[v[t] | Y] and Var[v[t] | Y].
+  ;; The last process shock leads outside the series and therefore retains its prior.
+  (def (ssm-disturbance-smooth m l) ((model m) (y f64-vec) (mask u8-vec) (steps int) (limits l)) -> (r/Result SsmDisturbance str)
+    (match (k/ssm-kalman-filter model y mask steps limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok f)
+       (match (k/ssm-model-data model limits)
+         ((r/Err e) (r/Err e))
+         ((r/Ok m)
+          (let* ((n (at m 0)) (p (at m 1)) (nn (fx* n n)) (pp (fx* p p)) (t0 (d/ctrl-lane steps)))
+            (shocks m (at f 1) (tape-width n p) (fx- t0 1) (f64-vec-make n 0.0) (f64-vec-make nn 0.0)
+              (f64-vec-make (fx* t0 n) 0.0) (f64-vec-make (fx* t0 nn) 0.0)
+              (f64-vec-make (fx* t0 p) 0.0) (f64-vec-make (fx* t0 pp) 0.0)
+              (f64-vec-make (fx* t0 (fx* p n)) 0.0))))))))
+)
