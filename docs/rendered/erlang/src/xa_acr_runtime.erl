@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 47 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 50 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_acr_rt_data_ir/0, xa_acr_rt_data_labels/0, xa_acr_rt_reloc_targets/0, xa_acr_x64_poll_ir/0, xa_acr_rt_asm_ir/0, xa_acr_rt_asm_ir_r15/0, xa_acr_rt_asm_roots/0, xa_acr_rt_stock_asm_refs/0, xa_acr_rt_forms/0, xa_acr_rt_expected_sigs/0, xa_acr_rt_manifest/0, xa_acr_rt_bclo_fn_lbls/1, xa_acr_selftest_runtime/0]).
 
@@ -1778,7 +1778,11 @@ xa_acr_rt_abi_send() ->
                             [
                                 'if',
                                 ['and', ['!=', dst_node, my_node], ['!=', dst_node, 0]],
-                                [tailcall, "rt_acr_node_send_remote", raw_pid, dst_node, msg]
+                                [
+                                    impl,
+                                    ['acr-no-node', ['call-void', "rt_fatal_str", [data, "acr_d_node_msg_no_peer"]], [ret, [nil]]],
+                                    [portable, [tailcall, "rt_acr_node_send_remote", raw_pid, dst_node, msg]]
+                                ]
                             ],
                             [
                                 'let',
@@ -3009,27 +3013,37 @@ xa_acr_rt_abi_monitor() ->
                         ]
                     ],
                     [
-                        'let*',
+                        'let',
+                        [[ref, i64, [xadd, i64, ['i64->ptr', ['sym-addr', "acr_rmon_next_ref"]], 0, 1]]],
                         [
-                            [my_lid, i64, ['and', [load, i64, ['i64->ptr', self_act], 0], 4294967295]],
-                            [ref, i64, [xadd, i64, ['i64->ptr', ['sym-addr', "acr_rmon_next_ref"]], 0, 1]],
-                            [peer, i64, [call, "rt_w2p_peer_lookup", dst_node]]
-                        ],
-                        [
-                            'if',
-                            ['or', ['==', peer, 0], ['<', ['load-acq', i64, ['i64->ptr', peer], 8], 0]],
+                            impl,
+                            ['acr-no-node', ['call-void', "rt_acr_deliver_rmon_down", self_act, ref, raw_pid, 3]],
                             [
-                                progn,
-                                ['call-void', "rt_acr_deliver_rmon_down", self_act, ref, raw_pid, 3],
-                                [ret, ['fix-word', [shl, ref, 3]]]
+                                portable,
+                                [
+                                    'let*',
+                                    [
+                                        [my_lid, i64, ['and', [load, i64, ['i64->ptr', self_act], 0], 4294967295]],
+                                        [peer, i64, [call, "rt_w2p_peer_lookup", dst_node]]
+                                    ],
+                                    [
+                                        'if',
+                                        ['or', ['==', peer, 0], ['<', ['load-acq', i64, ['i64->ptr', peer], 8], 0]],
+                                        [
+                                            progn,
+                                            ['call-void', "rt_acr_deliver_rmon_down", self_act, ref, raw_pid, 3],
+                                            [ret, ['fix-word', [shl, ref, 3]]]
+                                        ]
+                                    ],
+                                    ['call-void', "rt_acr_reactor_ensure"],
+                                    [
+                                        'let',
+                                        [[rc, i64, [call, "rt_acr_node_send_mon_req", raw_pid, dst_node, peer, my_node, my_lid, ref]]],
+                                        ['if', ['<', rc, 0], [progn, ['call-void', "rt_gc_oom"], [ret, [nil]]]],
+                                        ['if', ['==', rc, 0], ['call-void', "rt_acr_deliver_rmon_down", self_act, ref, raw_pid, 3]]
+                                    ]
+                                ]
                             ]
-                        ],
-                        ['call-void', "rt_acr_reactor_ensure"],
-                        [
-                            'let',
-                            [[rc, i64, [call, "rt_acr_node_send_mon_req", raw_pid, dst_node, peer, my_node, my_lid, ref]]],
-                            ['if', ['<', rc, 0], [progn, ['call-void', "rt_gc_oom"], [ret, [nil]]]],
-                            ['if', ['==', rc, 0], ['call-void', "rt_acr_deliver_rmon_down", self_act, ref, raw_pid, 3]]
                         ],
                         [ret, ['fix-word', [shl, ref, 3]]]
                     ]
@@ -3043,6 +3057,71 @@ xa_acr_rt_abi_monitor() ->
 xa_acr_rt_abi_routines() ->
     (xa_acr_rt_abi_park_gc_move() ++ xa_acr_rt_abi_park_evac() ++ xa_acr_rt_abi_park_restore() ++ xa_acr_rt_abi_park_timers() ++ xa_acr_rt_abi_mailbox_recv() ++ xa_acr_rt_abi_self() ++ xa_acr_rt_abi_make_ref() ++ xa_acr_rt_abi_spawn() ++ xa_acr_rt_abi_send() ++ xa_acr_rt_abi_move_detach() ++ xa_acr_rt_abi_move_old_space() ++ xa_acr_rt_abi_move_adopt() ++ xa_acr_rt_abi_recv() ++ xa_acr_rt_abi_recv_timeout() ++ xa_acr_rt_abi_monitor()).
 
+%% Wrap the exit-signal cancellation site, which can only have work once the reactor is reachable.
+%% Each pending cell is a singleton visit task or nil to join two rebuilt children.
+% local
+xa_acr_rt_gate_cancel(Pending, Done, Hits) ->
+    case (Pending =:= nil orelse Pending =:= []) of
+        true ->
+            case (Hits =:= 1) of
+                true -> al_car(Done);
+                false -> error("ACR force-exit reactor hook changed")
+            end;
+        false ->
+            Task = al_car(Pending),
+            Rest = al_cdr(Pending),
+            X = al_car(Task),
+            case (Task =:= nil orelse Task =:= []) of
+                true -> xa_acr_rt_gate_cancel(
+                    Rest,
+                    al_cons(al_cons(al_car(al_cdr(Done)), al_car(Done)), al_cdr(al_cdr(Done))),
+                    Hits
+                );
+                false -> case (X =:= ['if', ['!=', marked, 0], ['call-void', "rt_acr_reactor_cancel_actor", target]]) of
+                    true -> xa_acr_rt_gate_cancel(
+                        Rest,
+                        al_cons([impl, ['acr-no-reactor', [progn]], [portable, X]], Done),
+                        al_wrap((Hits + 1))
+                    );
+                    false -> case (is_list(X) andalso X =/= []) of
+                        true -> xa_acr_rt_gate_cancel([[al_car(X)] | [[al_cdr(X)] | al_cons(nil, Rest)]], Done, Hits);
+                        false -> xa_acr_rt_gate_cancel(Rest, al_cons(X, Done), Hits)
+                    end
+                end
+            end
+    end.
+
+%% Preserve the demonitor header and capability check; without a transport no remote registration can exist.
+% local
+xa_acr_rt_gate_demonitor(Xs, N, Head) ->
+    case (N =:= 0) of
+        true -> xa_rev_prepend(Head, [[impl, ['acr-no-node', [ret, ['$alien:sym:true']]], al_cons(portable, Xs)]]);
+        false -> xa_acr_rt_gate_demonitor(al_cdr(Xs), al_wrap((N - 1)), al_cons(al_car(Xs), Head))
+    end.
+
+%% Attach compile-time gates to the two passive observers supplied by the supervision runtime.
+% local
+xa_acr_rt_gate_links(Fs, Acc) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            F = al_car(Fs),
+            Nm = xa_air_rt_routine_name(F),
+            xa_acr_rt_gate_links(
+                al_cdr(Fs),
+                al_cons(case (Nm =:= "rt_acr_otp_force_exit") of
+                    true -> xa_acr_rt_gate_cancel([[F]], nil, 0);
+                    false -> case (Nm =:= "rt_acr_demonitor") of
+                        true -> case (al_nth(5, F) =:= ['call-void', "rt_w1s_chk_cap", 32]) of
+                            true -> xa_acr_rt_gate_demonitor(F, 6, nil);
+                            false -> error("ACR demonitor capability guard changed")
+                        end;
+                        false -> F
+                    end
+                end, Acc)
+            )
+    end.
+
 %% Return the complete list of trusted Alien-S v2 (data ...) and (routine ...) forms for the ACR runtime.
 xa_acr_rt_forms() ->
     xa_acr_rt_concat(
@@ -3052,7 +3131,7 @@ xa_acr_rt_forms() ->
             xa_acr_rt_core_routines(),
             xa_acr_rt_sched_routines(),
             xa_acr_rt_abi_routines(),
-            xa_acr_links_routines(),
+            xa_acr_rt_gate_links(xa_acr_links_routines(), nil),
             [xa_air_rt_w1s_rt_gc_run_form_for(true)]
         ]
     ).

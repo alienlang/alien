@@ -2779,6 +2779,7 @@ xa_acr_dio_dispatch_stat_and_poll() ->
             ['==', op, 9],
             [
                 impl,
+                ['acr-no-reactor', [progn]],
                 [
                     apple,
                     [

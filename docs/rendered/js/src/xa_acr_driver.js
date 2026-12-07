@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 118 fns, 0 structs | 28 effectful]
+// [Alien pure view (js) | 127 fns, 0 structs | 28 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6,6 +6,7 @@ const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === /
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
@@ -921,10 +922,136 @@ function xaAcrScanA64AsmRefs(insts, acc) {
   }
 }
 
+/** Preserve the original ISA/PAL impl chain, adding only the disabled ACR feature arms. */
+// local
+function xaAcrFeatureTarget(target, nodeP, reactorP) {
+  if ((al_truthy(nodeP) && al_truthy(reactorP))) {
+    return target;
+  } else {
+    const td = (stringp(target) ? xaTgtLookup(target) : target);
+    const chain = xaAirRtTargetChain(target);
+    const r = (al_truthy(reactorP) ? chain : cons("acr-no-reactor", chain));
+    return [
+      nth(0n, td),
+      nth(1n, td),
+      nth(2n, td),
+      nth(3n, td),
+      nth(4n, td),
+      nth(5n, td),
+      nth(6n, td),
+      (al_truthy(nodeP) ? r : cons("acr-no-node", r))
+    ];
+  }
+}
+
+/** Detect any visited routine from the reactor manifest, including UDP, Unix, signals and probe hooks. */
+// local
+function xaAcrReachedReactorP(sigs, visited) {
+  return (
+    pairp(sigs)
+      ? al_or(xaSbHasP(head(head(sigs)), visited), () => xaAcrReachedReactorP(tail(sigs), visited))
+      : null
+  );
+}
+
+/** Stock node builtin labels may also be roots (e.g. address-taken aliases). */
+// local
+function xaAcrStockNodeRefP(refs) {
+  return (
+    pairp(refs)
+      ? (
+        al_equal(head(refs), "rt_b_node_listen")
+          ? true
+          : (
+            al_equal(head(refs), "rt_b_node_connect")
+              ? true
+              : (
+                al_equal(head(refs), "rt_clo_node_listen")
+                  ? true
+                  : (al_equal(head(refs), "rt_clo_node_connect") ? true : xaAcrStockNodeRefP(tail(refs)))
+              )
+          )
+      )
+      : null
+  );
+}
+
+/** Recognize any node routine or remote registration endpoint, even without a node builtin root. */
+// local
+function xaAcrReachedNodeP(names) {
+  return (
+    pairp(names)
+      ? al_or(
+        xaAcrPStartsWithP(head(names), "rt_acr_node_"),
+        () => (
+          al_equal(head(names), "rt_acr_rmon_add")
+            ? true
+            : (al_equal(head(names), "rt_acr_rwatch_attach") ? true : xaAcrReachedNodeP(tail(names)))
+        )
+      )
+      : null
+  );
+}
+
 /**
- * Pre-shake optional ACR Alien-S v2 routine forms and static .data bclo records before lowering.
- * Returns (list kept-rforms kept-data-norm visited) containing every routine reachable from user code,
- * bclo refs, handwritten ASM stubs, and non-bclo static .data relocations.
+ * Probe the closed call graph without passive scheduler/actor hooks. Re-enable features reached by any
+ * independent root, then rescan for their newly exposed dependencies. Each feature can only be added.
+ */
+// local
+function xaAcrFeatureReach(roots, aliases, bodies, target, nodeP, reactorP) {
+  const td = xaAcrFeatureTarget(target, nodeP, reactorP);
+  const seen = xaAirRtRawWorklist(roots, new Map(), aliases, bodies, td, new Map());
+  const node1 = (al_truthy(nodeP) ? nodeP : xaAcrReachedNodeP(mapKeys(seen)));
+  const reactor1 = (
+    al_truthy(reactorP)
+      ? reactorP
+      : (al_truthy(node1) ? node1 : xaAcrReachedReactorP(xaAcrReactorExpectedSigs(), seen))
+  );
+  if ((al_equal(node1, nodeP) && al_equal(reactor1, reactorP))) {
+    return cons(seen, td);
+  } else {
+    return xaAcrFeatureReach(roots, aliases, bodies, target, node1, reactor1);
+  }
+}
+
+/** Index reactor syscall stubs as graph leaves, so unused assembly does not escape AIR pruning. */
+// local
+function xaAcrReactorAsmLeaves(roots, m) {
+  if ((roots === null)) {
+    return m;
+  } else {
+    const nm = head(head(roots));
+    return xaAcrReactorAsmLeaves(tail(roots), xaSbPut(nm, nm, m));
+  }
+}
+
+/** Include the legacy epoll stub, reachable from the dirty-I/O dispatcher with the reactor enabled. */
+// local
+function xaAcrOptionalAsmLeaves(m) {
+  return xaAcrReactorAsmLeaves(xaAcrReactorAsmRoots(true), xaSbPut("rt_acr_sys_epoll_wait", "rt_acr_sys_epoll_wait", m));
+}
+
+/** Omit unreferenced syscall stub bodies. The x86-64 sigreturn failure label is local to its stub. */
+// local
+function xaAcrPruneAsmLeaves(ir, lblOp, leaves, visited, keep, acc) {
+  if ((ir === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(ir);
+    const label = (al_equal(head(ins), lblOp) ? nth(1n, ins) : null);
+    const keep1 = (((label === null) || al_equal(label, "rt_acr_signal_return_failed")) ? keep : (al_truthy(xaSbHasP(label, leaves)) ? xaSbHasP(label, visited) : true));
+    return xaAcrPruneAsmLeaves(tail(ir), lblOp, leaves, visited, keep1, (al_truthy(keep1) ? cons(ins, acc) : acc));
+  }
+}
+
+/** Closed ELF images retain only reachable optional syscall stubs. */
+function xaAcrShakeAsm(ir, lblOp, shaken) {
+  return xaAcrPruneAsmLeaves(ir, lblOp, xaAcrOptionalAsmLeaves(new Map()), nth(2n, shaken), true, null);
+}
+
+/**
+ * Pre-shake optional ACR routines and builtin closure records from lowered AIR, ASM and relocations.
+ * Return (kept-rforms kept-data-norm visited optional-target); stock lowering keeps its original target.
  */
 function xaAcrShakeOptBundle(optRforms, dataNorm, asmRefs, userRefs, fnLblMap, target) {
   const ds = xaAcrScanDataBclos(dataNorm, new Map(), null);
@@ -934,12 +1061,14 @@ function xaAcrShakeOptBundle(optRforms, dataNorm, asmRefs, userRefs, fnLblMap, t
   const bodyM = nth(0n, maps);
   const aliasM0 = nth(1n, maps);
   const aliasM1 = xaAcrAddBcloAliases(mapKeys(bcloM), bcloM, aliasM0, aliasM0);
-  const aliasM = xaAcrAddFnlblAliases(mapKeys(fnLblMap), fnLblMap, aliasM0, aliasM1);
+  const aliasM = xaAcrOptionalAsmLeaves(xaAcrAddFnlblAliases(mapKeys(fnLblMap), fnLblMap, aliasM0, aliasM1));
   const wl0 = xaRevPrepend(asmRefs, xaRevPrepend(extraRelocs, userRefs));
-  const visited = xaAirRtRawWorklist(wl0, new Map(), aliasM, bodyM, target, new Map());
+  const nodeP = (pairp(target) ? true : xaAcrStockNodeRefP(wl0));
+  const reach = xaAcrFeatureReach(wl0, aliasM, bodyM, target, nodeP, nodeP);
+  const visited = head(reach);
   const keptRforms = xaAirRtRawFilterForms(optRforms, visited, null);
   const keptData = xaAcrShakeDataNorm(dataNorm, visited, aliasM0, null);
-  return [keptRforms, keptData, visited];
+  return [keptRforms, keptData, visited, tail(reach)];
 }
 
 /**

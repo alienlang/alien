@@ -1378,7 +1378,11 @@
               ;; [cap-acr-node] dispatch remote PIDs to rt_acr_node_send_remote. Node 0 is the local alias every
               ;; pid minted before node-listen carries, so it stays local after this node takes its id.
               (if (and (!= dst_node my_node) (!= dst_node 0))
-                (tailcall "rt_acr_node_send_remote" raw_pid dst_node msg))
+                (impl
+                  (acr-no-node
+                    (call-void "rt_fatal_str" (data "acr_d_node_msg_no_peer"))
+                    (ret (nil)))
+                  (portable (tailcall "rt_acr_node_send_remote" raw_pid dst_node msg))))
               (let ((mw i64 (val->i64 msg))
                     (pair_buf i64 (ptr->i64 (alloca 16)))
                     (imm i64 1)
@@ -2006,19 +2010,22 @@
                 (ret (true)))))
           ;; Remote PID: allocate unique ref, atomically register (ref, conn_gen) under peer write lock,
           ;; and send MON_REQ via the non-blocking epoll-reactor peer transport.
-          (let* ((my_lid i64 (and (load i64 (i64->ptr self_act) 0) 4294967295))
-                 (ref i64 (xadd i64 (i64->ptr (sym-addr "acr_rmon_next_ref")) 0 1))
-                 (peer i64 (call "rt_w2p_peer_lookup" dst_node)))
-            (if (or (== peer 0) (< (load-acq i64 (i64->ptr peer) 8) 0))
-              (progn
-                (call-void "rt_acr_deliver_rmon_down" self_act ref raw_pid 3)
-                (ret (fix-word (shl ref 3)))))
-            (call-void "rt_acr_reactor_ensure")
-            (let ((rc i64 (call "rt_acr_node_send_mon_req" raw_pid dst_node peer my_node my_lid ref)))
-              (if (< rc 0)
-                (progn (call-void "rt_gc_oom") (ret (nil))))
-              (if (== rc 0)
-                (call-void "rt_acr_deliver_rmon_down" self_act ref raw_pid 3)))
+          (let ((ref i64 (xadd i64 (i64->ptr (sym-addr "acr_rmon_next_ref")) 0 1)))
+            (impl
+              (acr-no-node (call-void "rt_acr_deliver_rmon_down" self_act ref raw_pid 3))
+              (portable
+                (let* ((my_lid i64 (and (load i64 (i64->ptr self_act) 0) 4294967295))
+                       (peer i64 (call "rt_w2p_peer_lookup" dst_node)))
+                  (if (or (== peer 0) (< (load-acq i64 (i64->ptr peer) 8) 0))
+                    (progn
+                      (call-void "rt_acr_deliver_rmon_down" self_act ref raw_pid 3)
+                      (ret (fix-word (shl ref 3)))))
+                  (call-void "rt_acr_reactor_ensure")
+                  (let ((rc i64 (call "rt_acr_node_send_mon_req" raw_pid dst_node peer my_node my_lid ref)))
+                    (if (< rc 0)
+                      (progn (call-void "rt_gc_oom") (ret (nil))))
+                    (if (== rc 0)
+                      (call-void "rt_acr_deliver_rmon_down" self_act ref raw_pid 3))))))
             (ret (fix-word (shl ref 3)))))))))
 
 ;; Return Alien-S v2 routines implementing the 7 ACR actor ABI entries and mailbox recv engine.
@@ -2040,6 +2047,44 @@
     ,@(xa-acr-rt-abi-recv-timeout)
     ,@(xa-acr-rt-abi-monitor)))
 
+;; Wrap the exit-signal cancellation site, which can only have work once the reactor is reachable.
+;; Each pending cell is a singleton visit task or nil to join two rebuilt children.
+(def- xa-acr-rt-gate-cancel (pending done hits)
+  (if (null pending)
+    (if (fx= hits 1) (car done) (error "ACR force-exit reactor hook changed"))
+    (let* ((task (car pending)) (rest (cdr pending)) (x (car task)))
+      (cond
+        ((null task)
+         (xa-acr-rt-gate-cancel rest (cons (cons (cadr done) (car done)) (cdr (cdr done))) hits))
+        ((equal x '(if (!= marked 0) (call-void "rt_acr_reactor_cancel_actor" target)))
+         (xa-acr-rt-gate-cancel rest (cons (list 'impl '(acr-no-reactor (progn)) (list 'portable x)) done)
+           (fx+ hits 1)))
+        ((pairp x)
+         (xa-acr-rt-gate-cancel (cons (list (car x)) (cons (list (cdr x)) (cons nil rest))) done hits))
+        (t (xa-acr-rt-gate-cancel rest (cons x done) hits))))))
+
+;; Preserve the demonitor header and capability check; without a transport no remote registration can exist.
+(def- xa-acr-rt-gate-demonitor (xs n head)
+  (if (fx= n 0)
+    (xa-rev-prepend head
+      (list (list 'impl '(acr-no-node (ret (true))) (cons 'portable xs))))
+    (xa-acr-rt-gate-demonitor (cdr xs) (fx- n 1) (cons (car xs) head))))
+
+;; Attach compile-time gates to the two passive observers supplied by the supervision runtime.
+(def- xa-acr-rt-gate-links (fs acc)
+  (if (null fs)
+    (reverse acc)
+    (let* ((f (car fs)) (nm (xa-air-rt-routine-name f)))
+      (xa-acr-rt-gate-links (cdr fs)
+        (cons (cond
+                ((equal nm "rt_acr_otp_force_exit") (xa-acr-rt-gate-cancel (list (list f)) nil 0))
+                ((equal nm "rt_acr_demonitor")
+                 (if (equal (nth 5 f) '(call-void "rt_w1s_chk_cap" 32))
+                   (xa-acr-rt-gate-demonitor f 6 nil)
+                   (error "ACR demonitor capability guard changed")))
+                (t f))
+          acc)))))
+
 ;; Return the complete list of trusted Alien-S v2 (data ...) and (routine ...) forms for the ACR runtime.
 (def xa-acr-rt-forms ()
   (xa-acr-rt-concat
@@ -2048,7 +2093,7 @@
       (xa-acr-rt-core-routines)
       (xa-acr-rt-sched-routines)
       (xa-acr-rt-abi-routines)
-      (xa-acr-links-routines)
+      (xa-acr-rt-gate-links (xa-acr-links-routines) nil)
       (list (xa-air-rt-w1s-rt-gc-run-form-for t)))))
 
 ;; Return signature allowlist entries for fresh-TC, capture-pool, old-gen slab pool, and Linux vDSO helpers.

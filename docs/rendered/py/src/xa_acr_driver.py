@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 118 fns, 0 structs | 28 effectful]
+# [Alien pure view (python) | 127 fns, 0 structs | 28 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -10,6 +10,7 @@ def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -783,9 +784,123 @@ def xa_acr_scan_a64_asm_refs(insts, acc):
         else:
             return xa_acr_scan_a64_asm_refs(tail(insts), acc)
 
-# Pre-shake optional ACR Alien-S v2 routine forms and static .data bclo records before lowering.
-# Returns (list kept-rforms kept-data-norm visited) containing every routine reachable from user code,
-# bclo refs, handwritten ASM stubs, and non-bclo static .data relocations.
+# Preserve the original ISA/PAL impl chain, adding only the disabled ACR feature arms.
+# local
+def xa_acr_feature_target(target, node_p, reactor_p):
+    if (al_truthy(node_p) and al_truthy(reactor_p)):
+        return target
+    else:
+        td = (xa_tgt_lookup(target) if stringp(target) else target)
+        chain = xa_air_rt_target_chain(target)
+        r = (chain if al_truthy(reactor_p) else cons("acr-no-reactor", chain))
+        return [
+            nth(0, td),
+            nth(1, td),
+            nth(2, td),
+            nth(3, td),
+            nth(4, td),
+            nth(5, td),
+            nth(6, td),
+            (r if al_truthy(node_p) else cons("acr-no-node", r))
+        ]
+
+# Detect any visited routine from the reactor manifest, including UDP, Unix, signals and probe hooks.
+# local
+def xa_acr_reached_reactor_p(sigs, visited):
+    return (
+        al_or(
+            xa_sb_has_p(head(head(sigs)), visited),
+            lambda: xa_acr_reached_reactor_p(tail(sigs), visited)
+        )
+        if pairp(sigs)
+        else None
+    )
+
+# Stock node builtin labels may also be roots (e.g. address-taken aliases).
+# local
+def xa_acr_stock_node_ref_p(refs):
+    return (
+        (
+            True
+            if al_equal(head(refs), "rt_b_node_listen")
+            else (
+                True
+                if al_equal(head(refs), "rt_b_node_connect")
+                else (
+                    True
+                    if al_equal(head(refs), "rt_clo_node_listen")
+                    else (True if al_equal(head(refs), "rt_clo_node_connect") else xa_acr_stock_node_ref_p(tail(refs)))
+                )
+            )
+        )
+        if pairp(refs)
+        else None
+    )
+
+# Recognize any node routine or remote registration endpoint, even without a node builtin root.
+# local
+def xa_acr_reached_node_p(names):
+    return (
+        al_or(
+            xa_acr_p_starts_with_p(head(names), "rt_acr_node_"),
+            lambda: (
+                True
+                if al_equal(head(names), "rt_acr_rmon_add")
+                else (True if al_equal(head(names), "rt_acr_rwatch_attach") else xa_acr_reached_node_p(tail(names)))
+            )
+        )
+        if pairp(names)
+        else None
+    )
+
+# Probe the closed call graph without passive scheduler/actor hooks. Re-enable features reached by any
+# independent root, then rescan for their newly exposed dependencies. Each feature can only be added.
+# local
+def xa_acr_feature_reach(roots, aliases, bodies, target, node_p, reactor_p):
+    td = xa_acr_feature_target(target, node_p, reactor_p)
+    seen = xa_air_rt_raw_worklist(roots, {}, aliases, bodies, td, {})
+    node1 = (node_p if al_truthy(node_p) else xa_acr_reached_node_p(map_keys(seen)))
+    reactor1 = (
+        reactor_p
+        if al_truthy(reactor_p)
+        else (node1 if al_truthy(node1) else xa_acr_reached_reactor_p(xa_acr_reactor_expected_sigs(), seen))
+    )
+    if (al_equal(node1, node_p) and al_equal(reactor1, reactor_p)):
+        return cons(seen, td)
+    else:
+        return xa_acr_feature_reach(roots, aliases, bodies, target, node1, reactor1)
+
+# Index reactor syscall stubs as graph leaves, so unused assembly does not escape AIR pruning.
+# local
+def xa_acr_reactor_asm_leaves(roots, m):
+    if (roots is None):
+        return m
+    else:
+        nm = head(head(roots))
+        return xa_acr_reactor_asm_leaves(tail(roots), xa_sb_put(nm, nm, m))
+
+# Include the legacy epoll stub, reachable from the dirty-I/O dispatcher with the reactor enabled.
+# local
+def xa_acr_optional_asm_leaves(m):
+    return xa_acr_reactor_asm_leaves(xa_acr_reactor_asm_roots(True), xa_sb_put("rt_acr_sys_epoll_wait", "rt_acr_sys_epoll_wait", m))
+
+# Omit unreferenced syscall stub bodies. The x86-64 sigreturn failure label is local to its stub.
+# local
+def xa_acr_prune_asm_leaves(ir, lbl_op, leaves, visited, keep, acc):
+    if (ir is None):
+        return reverse(acc)
+    else:
+        ins = head(ir)
+        label = (nth(1, ins) if al_equal(head(ins), lbl_op) else None)
+        keep1 = (keep if ((label is None) or al_equal(label, "rt_acr_signal_return_failed")) else (xa_sb_has_p(label, visited) if al_truthy(xa_sb_has_p(label, leaves)) else True))
+        return xa_acr_prune_asm_leaves(tail(ir), lbl_op, leaves, visited, keep1, (cons(ins, acc) if al_truthy(keep1) else acc))
+
+# Closed ELF images retain only reachable optional syscall stubs.
+def xa_acr_shake_asm(ir, lbl_op, shaken):
+    return xa_acr_prune_asm_leaves(ir, lbl_op, xa_acr_optional_asm_leaves({}), nth(2, shaken), True, None)
+
+# Pre-shake optional ACR routines and builtin closure records from lowered AIR, ASM and relocations.
+# Return (kept-rforms kept-data-norm visited optional-target); stock lowering keeps its original target.
 def xa_acr_shake_opt_bundle(opt_rforms, data_norm, asm_refs, user_refs, fn_lbl_map, target):
     ds = xa_acr_scan_data_bclos(data_norm, {}, None)
     bclo_m = head(ds)
@@ -794,12 +909,14 @@ def xa_acr_shake_opt_bundle(opt_rforms, data_norm, asm_refs, user_refs, fn_lbl_m
     body_m = nth(0, maps)
     alias_m0 = nth(1, maps)
     alias_m1 = xa_acr_add_bclo_aliases(map_keys(bclo_m), bclo_m, alias_m0, alias_m0)
-    alias_m = xa_acr_add_fnlbl_aliases(map_keys(fn_lbl_map), fn_lbl_map, alias_m0, alias_m1)
+    alias_m = xa_acr_optional_asm_leaves(xa_acr_add_fnlbl_aliases(map_keys(fn_lbl_map), fn_lbl_map, alias_m0, alias_m1))
     wl0 = xa_rev_prepend(asm_refs, xa_rev_prepend(extra_relocs, user_refs))
-    visited = xa_air_rt_raw_worklist(wl0, {}, alias_m, body_m, target, {})
+    node_p = (True if pairp(target) else xa_acr_stock_node_ref_p(wl0))
+    reach = xa_acr_feature_reach(wl0, alias_m, body_m, target, node_p, node_p)
+    visited = head(reach)
     kept_rforms = xa_air_rt_raw_filter_forms(opt_rforms, visited, None)
     kept_data = xa_acr_shake_data_norm(data_norm, visited, alias_m0, None)
-    return [kept_rforms, kept_data, visited]
+    return [kept_rforms, kept_data, visited, tail(reach)]
 
 # Compile user-forms with a validated optional manifest via sequential M4b Stage 1, untouched stock Stage 2,
 # live-lowered optional routines (zero x64 template lookup), Stage 3 user emission, and extended .data ELF finish.
