@@ -1017,34 +1017,42 @@
                        (cons (list (list buf '!strbuf) (list 'strbuf-push-u32! buf word)) acc)))))))
       (go go 0 init-words nil)))
 
-  ;; Emit one ChaCha20 double-round (4 column + 4 diagonal quarter-rounds) with single-eval XOR before each rotate.
+  ;; Rebind the word variables a b c d to one RFC 8439 2.1 quarter round (single-eval XOR before each rotate),
+  ;; then evaluate body; shared by the double round and the chacha20-qr-word Lean extraction root.
+  (defmacro chacha20-qr (a b c d body)
+    (let ((rot (lambda (v r)
+                 (list 'fxand (list 'fxor (list 'fxshl v r) (list 'fxshr v (- 32 r))) 4294967295))))
+      (list 'let*
+        (list
+          (list a (list 'fxand (list 'fx+ a b) 4294967295))
+          (list 'qrx (list 'fxxor d a))
+          (list d (rot 'qrx 16))
+          (list c (list 'fxand (list 'fx+ c d) 4294967295))
+          (list 'qrx (list 'fxxor b c))
+          (list b (rot 'qrx 12))
+          (list a (list 'fxand (list 'fx+ a b) 4294967295))
+          (list 'qrx (list 'fxxor d a))
+          (list d (rot 'qrx 8))
+          (list c (list 'fxand (list 'fx+ c d) 4294967295))
+          (list 'qrx (list 'fxxor b c))
+          (list b (rot 'qrx 7)))
+        body)))
+
+  ;; Emit one ChaCha20 double-round (4 column + 4 diagonal chacha20-qr quarter-rounds) around body.
   (defmacro chacha20-double-round (body)
     (let* ((xsym (lambda (i) (sym (cat "x" (str i)))))
-           (rot (lambda (v r)
-                  (list 'fxand (list 'fxor (list 'fxshl v r) (list 'fxshr v (- 32 r))) 4294967295)))
-           (qr (lambda (a b c d)
-                 (let ((xa (xsym a)) (xb (xsym b)) (xc (xsym c)) (xd (xsym d)))
-                   (list
-                     (list xa (list 'fxand (list 'fx+ xa xb) 4294967295))
-                     (list 'qrx (list 'fxxor xd xa))
-                     (list xd (rot 'qrx 16))
-                     (list xc (list 'fxand (list 'fx+ xc xd) 4294967295))
-                     (list 'qrx (list 'fxxor xb xc))
-                     (list xb (rot 'qrx 12))
-                     (list xa (list 'fxand (list 'fx+ xa xb) 4294967295))
-                     (list 'qrx (list 'fxxor xd xa))
-                     (list xd (rot 'qrx 8))
-                     (list xc (list 'fxand (list 'fx+ xc xd) 4294967295))
-                     (list 'qrx (list 'fxxor xb xc))
-                     (list xb (rot 'qrx 7))))))
            (quads '((0 4 8 12) (1 5 9 13) (2 6 10 14) (3 7 11 15)
                     (0 5 10 15) (1 6 11 12) (2 7 8 13) (3 4 9 14)))
-           (gather (lambda (self qs acc)
-                     (if (null qs) acc
-                       (let ((q (car qs)))
-                         (self self (cdr qs)
-                           (append acc (qr (car q) (nth 1 q) (nth 2 q) (nth 3 q)))))))))
-      (list 'let* (gather gather quads nil) body)))
+           (nest (lambda (self qs)
+                   (if (null qs) body
+                     (let ((q (car qs)))
+                       (list 'chacha20-qr (xsym (car q)) (xsym (nth 1 q)) (xsym (nth 2 q)) (xsym (nth 3 q))
+                         (self self (cdr qs))))))))
+      (nest nest quads)))
+
+  ;; Word i (0..3 for a, b, c, d) of one quarter round on u32 words: the Lean extraction root pinning chacha20-qr.
+  (def- chacha20-qr-word ((i i64) (a i64) (b i64) (c i64) (d i64)) -> i64
+    (chacha20-qr a b c d (cond ((fx= i 0) a) ((fx= i 1) b) ((fx= i 2) c) (t d))))
 
   ;; Single self-tail-recursive ChaCha20 streaming loop: runs all full 64-byte blocks and 20 rounds in one frame
   ;; with zero per-block calls, zero TLS overflow traffic, and L1i-resident single double-round body.

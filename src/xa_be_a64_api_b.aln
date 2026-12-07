@@ -1769,6 +1769,13 @@
          (let ((r (nth 1 ins)) (k (nth 2 ins)) (br (car r1)))
            (xa-be-a64-post-peep-loop (cddr r1) lbl-m lin-m call-use-m single-ret-p
              (cons br (cons (list 'subs-i r r k) acc)))))
+        ;; (5) `(add-i d s 1)` / `(neg-r d s)` / `(mvn-r d s)` + `(csel dst a b cc)` -> `csinc`/`csneg`/`csinv`.
+        ((and (or (eq op 'add-i) (eq op 'neg-r) (eq op 'mvn-r)) (pairp r1) (eq (car (car r1)) 'csel)
+              (not (null (xa-be-a64-peep-fold-csel-op ins (car r1))))
+              (or (equal (nth 1 (car r1)) (nth 1 ins))
+                  (xa-be-a64-pp-dead-after-p (nth 1 ins) (cdr r1) lbl-m lin-m call-use-m single-ret-p 12)))
+         (xa-be-a64-post-peep-loop (cdr r1) lbl-m lin-m call-use-m single-ret-p
+           (cons (xa-be-a64-peep-fold-csel-op ins (car r1)) acc)))
         (t (xa-be-a64-post-peep-loop r1 lbl-m lin-m call-use-m single-ret-p (cons ins acc)))))))
 
 ;; Count `(cons all-refs uncond-b-refs)` per label across an AArch64 IR list (including inline data label refs).
@@ -1927,11 +1934,15 @@
          (xa-be-a64-compact-strip-loop r1 pro-seen acc))
         (t (xa-be-a64-compact-strip-loop r1 pro-seen (cons ins acc)))))))
 
-;; Compact empty 16-byte frames in spill-free GC-free `no-tc` + `noguard` leaves down to bare `stp/mov x29,sp ... ldp/ret`.
-(def- xa-be-a64-compact-raw-frame (ir no-tc-p noguard-p has-fp ipra-lbl-m)
-  (if (and no-tc-p noguard-p (not has-fp) (xa-be-a64-compact-scan ir ipra-lbl-m 0))
-    (xa-be-a64-compact-strip-loop ir nil nil)
-    ir))
+;; Compact empty 16-byte frames in spill-free GC-free `no-tc` + `noguard` leaves: elide the entire `x29`/`x30`
+;; frame for pure zero-call leaves, or strip the empty 16B slot down to bare `stp/mov x29,sp ... ldp/ret`.
+(def- xa-be-a64-compact-raw-frame (ir no-tc-p noguard-p counted-p has-fp ipra-lbl-m)
+  (let ((ir0 (xa-be-a64-elide-pure-leaf-frame ir no-tc-p noguard-p counted-p has-fp)))
+    (if (not (eq ir0 ir))
+      ir0
+      (if (and no-tc-p noguard-p (not counted-p) (not has-fp) (xa-be-a64-compact-scan ir ipra-lbl-m 0))
+        (xa-be-a64-compact-strip-loop ir nil nil)
+        ir))))
 
 ;; True when no block in `blks` forwards multi-value returns via tailcall or `h.catch-ret`.
 (def- xa-be-a64-no-mv-fwd-blks-p (blks i n)
@@ -2104,7 +2115,7 @@
              (new-cmod (cdr sw-res))
              (n-gc-slots (xa-be-a64-fr-n-tot fr))
              (tot-bytes (xa-be-a64-fr-tot-below fr))
-             (ir-list (xa-be-a64-compact-raw-frame ir-pp no-tc-p noguard-p has-fp ipra-lbl-m))
+             (ir-list (xa-be-a64-compact-raw-frame ir-pp no-tc-p noguard-p (xa-be-a64-fr-counted-p fr) has-fp ipra-lbl-m))
              (min-guard (if (xa-be-a64-fr-frameless-p fr) 0 (fx+ tot-bytes 16)))
              (chk (if check-p
                     (xa-be-a64-check-ir-full ir-list (xa-be-a64-fr-counted-p fr) n-gc-slots noguard-p min-guard)

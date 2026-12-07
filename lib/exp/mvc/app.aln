@@ -812,9 +812,10 @@
   (data WorkCmd (WorkReq (ref i64) (head srv/H1Head) (prefix str) (slot i64) (seq i64) (raw str) (ka bool)) (WorkStop))
 
   ;; A worker is retired after this many requests or response bytes, whichever comes first: a fresh worker heap is
-  ;; cheaper than collecting a long-lived one, while the runtime copy into each new worker stays amortized.
+  ;; cheaper than collecting a long-lived one, while the runtime copy into each new worker stays amortized (256 KiB
+  ;; keeps a full 20 KB SSR page from respawning the worker and recopying the runtime every third request).
   (def- WORKER-REQS () -> i64 64)
-  (def- WORKER-BYTES () -> i64 65536)
+  (def- WORKER-BYTES () -> i64 262144)
 
   ;; Serve finite requests for one connection until stopped. Linked to the connection, so a forced stop of the
   ;; connection also cancels an in-flight action; a trapped action is reported, never interpreted as success.

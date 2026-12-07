@@ -740,79 +740,35 @@ xa_be_a64_peep_bwd_fuse2(Ins, Ins1, DDead1, Rest, FlagM, FtFdead) ->
 % local
 xa_be_a64_peep_bwd_fuse2_g2(Ins, Ins1, DDead1, Rest, FlagM, FtFdead, Op, Op1, D) ->
     case Op of
-        'neg-r' -> S = al_nth(2, Ins),
-        case ((Op1 =:= csel) andalso
-            (not (D =:= S)) andalso
-            (S < 31) andalso
-            (xa_be_a64_cc_code(al_nth(4, Ins1)) < 14) andalso
-            (al_truthy(DDead1) orelse (al_nth(1, Ins1) =:= D))) of
-            true ->
-                Dst = al_nth(1, Ins1),
-                A = al_nth(2, Ins1),
-                B = al_nth(3, Ins1),
-                Cc = al_nth(4, Ins1),
-                case ((A =:= D) andalso (B =:= S)) of
-                    true -> [csneg, Dst, S, S, xa_be_a64_invert_cc(Cc)];
-                    false -> case ((A =:= S) andalso (B =:= D)) of
-                        true -> [csneg, Dst, S, S, Cc];
-                        false -> nil
-                    end
-                end;
+        'neg-r' -> case ((Op1 =:= csel) andalso (al_truthy(DDead1) orelse (al_nth(1, Ins1) =:= D))) of
+            true -> xa_be_a64_peep_fold_csel_op(Ins, Ins1);
             false -> nil
         end;
-        'mvn-r' -> S_1 = al_nth(2, Ins),
-        case ((Op1 =:= 'and-r') andalso
-            (S_1 < 31) andalso
-            (al_truthy(DDead1) orelse (al_nth(1, Ins1) =:= D))) of
-            true -> Dst_1 = al_nth(1, Ins1),
-            A_1 = al_nth(2, Ins1),
-            B_1 = al_nth(3, Ins1),
-            case ((A_1 =:= D) andalso (not (B_1 =:= D)) andalso (B_1 < 31)) of
-                true -> ['bic-r', Dst_1, B_1, S_1];
-                false -> case ((B_1 =:= D) andalso (not (A_1 =:= D)) andalso (A_1 < 31)) of
-                    true -> ['bic-r', Dst_1, A_1, S_1];
+        'mvn-r' -> S = al_nth(2, Ins),
+        case ((Op1 =:= 'and-r') andalso (S < 31) andalso (al_truthy(DDead1) orelse (al_nth(1, Ins1) =:= D))) of
+            true -> Dst = al_nth(1, Ins1),
+            A = al_nth(2, Ins1),
+            B = al_nth(3, Ins1),
+            case ((A =:= D) andalso (not (B =:= D)) andalso (B < 31)) of
+                true -> ['bic-r', Dst, B, S];
+                false -> case ((B =:= D) andalso (not (A =:= D)) andalso (A < 31)) of
+                    true -> ['bic-r', Dst, A, S];
                     false -> nil
                 end
             end;
-            false -> case ((Op1 =:= csel) andalso
-                (not (D =:= S_1)) andalso
-                (S_1 < 31) andalso
-                (xa_be_a64_cc_code(al_nth(4, Ins1)) < 14) andalso
-                (al_truthy(DDead1) orelse (al_nth(1, Ins1) =:= D))) of
-                true -> Dst_2 = al_nth(1, Ins1),
-                A_2 = al_nth(2, Ins1),
-                B_2 = al_nth(3, Ins1),
-                Cc_1 = al_nth(4, Ins1),
-                case ((A_2 =:= D) andalso (B_2 =:= S_1)) of
-                    true -> [csinv, Dst_2, S_1, S_1, xa_be_a64_invert_cc(Cc_1)];
-                    false -> case ((A_2 =:= S_1) andalso (B_2 =:= D)) of
-                        true -> [csinv, Dst_2, S_1, S_1, Cc_1];
-                        false -> nil
-                    end
-                end;
+            false -> case ((Op1 =:= csel) andalso (al_truthy(DDead1) orelse (al_nth(1, Ins1) =:= D))) of
+                true -> xa_be_a64_peep_fold_csel_op(Ins, Ins1);
                 false -> nil
             end
         end;
-        AlCase_1 when AlCase_1 =:= 'add-i'; AlCase_1 =:= 'sub-i' -> case ((Op =:= 'add-i') andalso
-            (al_nth(3, Ins) =:= 1) andalso
+        AlCase_1 when AlCase_1 =:= 'add-i'; AlCase_1 =:= 'sub-i' -> Cf = case ((Op =:= 'add-i') andalso
             (Op1 =:= csel) andalso
-            (not (D =:= al_nth(2, Ins))) andalso
-            (al_nth(2, Ins) < 31) andalso
-            (xa_be_a64_cc_code(al_nth(4, Ins1)) < 14) andalso
             (al_truthy(DDead1) orelse (al_nth(1, Ins1) =:= D))) of
-            true ->
-                Dst_3 = al_nth(1, Ins1),
-                S_2 = al_nth(2, Ins),
-                A_3 = al_nth(2, Ins1),
-                B_3 = al_nth(3, Ins1),
-                Cc_2 = al_nth(4, Ins1),
-                case ((A_3 =:= D) andalso (B_3 =:= S_2)) of
-                    true -> [csinc, Dst_3, S_2, S_2, xa_be_a64_invert_cc(Cc_2)];
-                    false -> case ((A_3 =:= S_2) andalso (B_3 =:= D)) of
-                        true -> [csinc, Dst_3, S_2, S_2, Cc_2];
-                        false -> xa_be_a64_peep_bwd_fold_add_mem(Ins, Ins1, DDead1)
-                    end
-                end;
+            true -> xa_be_a64_peep_fold_csel_op(Ins, Ins1);
+            false -> nil
+        end,
+        case (not (Cf =:= nil orelse Cf =:= [])) of
+            true -> Cf;
             false -> xa_be_a64_peep_bwd_fold_add_mem(Ins, Ins1, DDead1)
         end;
         AlCase_2 when AlCase_2 =:= 'add-r'; AlCase_2 =:= 'add-r-lsl' -> Rn = al_nth(2, Ins),
@@ -920,7 +876,7 @@ xa_be_a64_peep_bwd_fuse2_g2(Ins, Ins1, DDead1, Rest, FlagM, FtFdead, Op, Op1, D)
         Rn_2 = al_nth(2, Ins),
         case ((Sk =:= nil orelse Sk =:= []) orelse (not (Rn_2 < 31))) of
             true -> nil;
-            false -> case ((al_car(Sk) =:= lsr) andalso
+            false -> case (((al_car(Sk) =:= lsr) orelse (al_car(Sk) =:= asr)) andalso
                 (Op1 =:= 'and-bm') andalso
                 (al_nth(2, Ins1) =:= D) andalso
                 (al_nth(3, Ins1) =:= 0) andalso
@@ -957,17 +913,17 @@ xa_be_a64_peep_bwd_fuse2_g2(Ins, Ins1, DDead1, Rest, FlagM, FtFdead, Op, Op1, D)
                                 al_cdr(Sk)
                             ];
                             false -> case ((Op1 =:= 'tst-r') andalso al_truthy(DDead1)) of
-                                true -> A_4 = al_nth(1, Ins1),
-                                B_4 = al_nth(2, Ins1),
+                                true -> A_1 = al_nth(1, Ins1),
+                                B_1 = al_nth(2, Ins1),
                                 Top = case al_car(Sk) of
                                     lsl -> 'tst-r-lsl';
                                     lsr -> 'tst-r-lsr';
                                     _ -> 'tst-r-asr'
                                 end,
-                                case ((B_4 =:= D) andalso (not (A_4 =:= D)) andalso (A_4 < 31)) of
-                                    true -> [Top, A_4, Rn_2, al_cdr(Sk)];
-                                    false -> case ((A_4 =:= D) andalso (not (B_4 =:= D)) andalso (B_4 < 31)) of
-                                        true -> [Top, B_4, Rn_2, al_cdr(Sk)];
+                                case ((B_1 =:= D) andalso (not (A_1 =:= D)) andalso (A_1 < 31)) of
+                                    true -> [Top, A_1, Rn_2, al_cdr(Sk)];
+                                    false -> case ((A_1 =:= D) andalso (not (B_1 =:= D)) andalso (B_1 < 31)) of
+                                        true -> [Top, B_1, Rn_2, al_cdr(Sk)];
                                         false -> nil
                                     end
                                 end;
@@ -976,13 +932,13 @@ xa_be_a64_peep_bwd_fuse2_g2(Ins, Ins1, DDead1, Rest, FlagM, FtFdead, Op, Op1, D)
                                     (not (al_truthy(DDead1) orelse (al_nth(1, Ins1) =:= D)))) of
                                     true -> nil;
                                     false ->
-                                        Dst_4 = al_nth(1, Ins1),
-                                        A_5 = al_nth(2, Ins1),
-                                        B_5 = al_nth(3, Ins1),
-                                        case ((B_5 =:= D) andalso (not (A_5 =:= D)) andalso (A_5 < 31)) of
-                                            true -> [Mop, Dst_4, A_5, Rn_2, al_cdr(Sk)];
-                                            false -> case ((not (Op1 =:= 'sub-r')) andalso (A_5 =:= D) andalso (not (B_5 =:= D)) andalso (B_5 < 31)) of
-                                                true -> [Mop, Dst_4, B_5, Rn_2, al_cdr(Sk)];
+                                        Dst_1 = al_nth(1, Ins1),
+                                        A_2 = al_nth(2, Ins1),
+                                        B_2 = al_nth(3, Ins1),
+                                        case ((B_2 =:= D) andalso (not (A_2 =:= D)) andalso (A_2 < 31)) of
+                                            true -> [Mop, Dst_1, A_2, Rn_2, al_cdr(Sk)];
+                                            false -> case ((not (Op1 =:= 'sub-r')) andalso (A_2 =:= D) andalso (not (B_2 =:= D)) andalso (B_2 < 31)) of
+                                                true -> [Mop, Dst_1, B_2, Rn_2, al_cdr(Sk)];
                                                 false -> nil
                                             end
                                         end

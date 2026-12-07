@@ -304,7 +304,47 @@
         (fuzz-loop (fx- rem 1) s1)
         (cat "SPARSE_DIRECT_EDGE_FAIL seed=" (str s1))))))
 
-;; Entry point: runs wide-int sweep, fill-bomb pre-alloc rejections, crafted suite, and 52,000 fuzz trials.
+;; Lists m references to v.
+(def- copies ((v f64-vec) (m i64) (acc (list f64-vec))) -> (list f64-vec)
+  (if (fx<= m 0) acc (copies v (fx- m 1) (cons v acc))))
+
+;; True iff every column k < m of xs equals s1 byte for byte.
+(def- cols-equal? ((xs (vec f64-vec)) (s1 f64-vec) (k i64) (m i64)) -> bool
+  (cond
+    ((fx>= k m) t)
+    ((equal (bytes-from-tvec (vec-ref xs k) 0 (f64-vec-len s1)) (bytes-from-tvec s1 0 (f64-vec-len s1)))
+     (cols-equal? xs s1 (fx+ k 1) m))
+    (t nil)))
+
+;; Solves m copies of b through the batched multi-RHS path and compares every column with the single solve s1.
+(def- multi-matches? ((fac sd/SparseCholFactor) (b f64-vec) (s1 f64-vec) (m i64)) -> bool
+  (match (sd/sparse-chol-solve-multi fac (apply vec (copies b m nil)))
+    ((r/Err _) nil)
+    ((r/Ok xs) (and (fx= (len xs) m) (cols-equal? xs s1 0 m)))))
+
+;; Review regression: caller-built factors may repeat a row index inside a column (rows 1, 1 below the diagonal of
+;; column 0, both as a leading pair and after a distinct row); the batched solve must apply them as sequential
+;; updates exactly like the single-RHS solve, for 2 and 3 right-hand sides.
+(def- check-dup-rows () -> bool
+  (let* ((perm2 (i32-vec-from-list (list 0 1)))
+         (f2 (sd/make-sparsecholfactor 2 perm2 perm2
+               (sc/make-cscmatrix 2 2 (i32-vec-from-list (list 0 3 4)) (i32-vec-from-list (list 0 1 1 1))
+                 (f64-vec-from-list (list 1.0 2.0 3.0 1.0))) 4 'none))
+         (b2 (f64-vec-from-list (list 1.0 10.0)))
+         (perm3 (i32-vec-from-list (list 0 1 2)))
+         (f3 (sd/make-sparsecholfactor 3 perm3 perm3
+               (sc/make-cscmatrix 3 3 (i32-vec-from-list (list 0 4 6 7)) (i32-vec-from-list (list 0 2 1 1 1 2 2))
+                 (f64-vec-from-list (list 1.0 0.5 2.0 3.0 1.0 0.25 1.0))) 7 'none))
+         (b3 (f64-vec-from-list (list 1.0 10.0 -3.0))))
+    (and (match (sd/sparse-chol-solve f2 b2)
+           ((r/Err _) nil)
+           ((r/Ok s1) (and (multi-matches? f2 b2 s1 2) (multi-matches? f2 b2 s1 3))))
+         (match (sd/sparse-chol-solve f3 b3)
+           ((r/Err _) nil)
+           ((r/Ok s1) (and (multi-matches? f3 b3 s1 2) (multi-matches? f3 b3 s1 3)))))))
+
+;; Entry point: runs wide-int sweep, fill-bomb pre-alloc rejections, crafted suite, duplicate-row factors, and
+;; 52,000 fuzz trials.
 (def main () -> str
   (let ((a4 (small-spd4))
         (r43 (small-rect43))
@@ -314,4 +354,5 @@
       ((not (check-all-wides a4 r43 wides)) "SPARSE_DIRECT_EDGE_FAIL wide-ints")
       ((not (check-fill-bombs)) "SPARSE_DIRECT_EDGE_FAIL fill-bombs")
       ((not (check-crafted a4 r43)) "SPARSE_DIRECT_EDGE_FAIL crafted")
+      ((not (check-dup-rows)) "SPARSE_DIRECT_EDGE_FAIL dup-rows")
       (t (fuzz-loop 52000 13379)))))
