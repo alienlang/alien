@@ -6746,23 +6746,24 @@ function xavA64VerifySLispRt(comp, sPath, td, tag, rtTbls) {
 function xavA64RunFileMode(cfg, td, t0) {
   const comp = (cfg.get("compiler") ?? null);
   const lp = (cfg.get("file") ?? null);
+  const lbl = xavFileLabel(cfg);
   if ((!al_truthy(xavFileExistsP(lp)))) {
     return xavFinish(td, t0, null, ("source file not found: " + lp));
   } else {
     const rtTbls = xavMakeRtTablesOpts((cfg.get("strict-unpriv") ?? null));
     const [ok1, m1, af1, mf1, mi1] = xavA64VerifyLispRt(comp, lp, td, "file_a64_o1", null, rtTbls);
     if ((ok1 === null)) {
-      return xavFinish(td, t0, null, (lp + " (AArch64 -O1): " + m1));
+      return xavFinish(td, t0, null, (lbl + " (AArch64 -O1): " + m1));
     } else {
       const [ok2, m2, af2, mf2, mi2] = xavA64VerifyLispRt(comp, lp, td, "file_a64_o2", true, rtTbls);
       if ((ok2 === null)) {
-        return xavFinish(td, t0, null, (lp + " (AArch64 -O2): " + m2));
+        return xavFinish(td, t0, null, (lbl + " (AArch64 -O2): " + m2));
       } else {
         return xavFinish(
           td,
           t0,
           true,
-          ("file=" + lp + " a64-o1(air_fns=" + al_str(af1) + ",mir_fns=" + al_str(mf1) + ",mir_insts=" + al_str(mi1) + ")" + " a64-o2(air_fns=" + al_str(af2) + ",mir_fns=" + al_str(mf2) + ",mir_insts=" + al_str(mi2) + ")")
+          ("file=" + lbl + " a64-o1(air_fns=" + al_str(af1) + ",mir_fns=" + al_str(mf1) + ",mir_insts=" + al_str(mi1) + ")" + " a64-o2(air_fns=" + al_str(af2) + ",mir_fns=" + al_str(mf2) + ",mir_insts=" + al_str(mi2) + ")")
         );
       }
     }
