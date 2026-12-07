@@ -2476,7 +2476,9 @@
     (run-modes repo-dir alien "dw_r78 dw.gpu_plan drivers on the CPU backend" "tests/dw/dw_r78_gpu_plan_cpu_test.aln" nil
       "DW_R78_CPU_OK ALL_TESTS_PASSED" (all-modes))
     (run-dw-a64-default repo-dir alien tmp-dir "dw_r78_cpu" "tests/dw/dw_r78_gpu_plan_cpu_test.aln"
-      "DW_R78_CPU_OK ALL_TESTS_PASSED")))
+      "DW_R78_CPU_OK ALL_TESTS_PASSED")
+    (run-modes repo-dir alien "dw.dist_net loopback RPC & Iceberg dir round-trip"
+      "tests/dw/dw_dist_net_test.aln" (list "--acr") "DW_DIST_NET_OK ALL_TESTS_PASSED" (list 'o2))))
 
 ;; Section png: zero-caps strict compile of png, pure suite across all modes and AArch64, plus fixture/bomb/H2/M-A scale gate.
 (def run-png ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)

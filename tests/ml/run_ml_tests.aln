@@ -202,18 +202,32 @@
 ;; Run the M0 suite: --caps none purity check on all 4 M0 modules plus m0_num_test across all modes.
 (def run-m0 (repo-dir alien tmp-dir tally) (!io !fs !exec !try)
   (let* ((probe-path (sh/path-join tmp-dir "m0_pure_probe.aln"))
-         (wr (sh/write-atomic probe-path (m0-pure-probe-src) 384))
-         (t1 (if (not wr)
-               (progn
-                 (print (cat "[FAIL] m0 pure probe write failed: " probe-path))
-                 (tally-fail tally))
-               (run-marker-check repo-dir
-                 "m0 pure --caps none (num + bin_codec + math_pure + philox)"
-                 (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" probe-path "--run" "main")
-                 nil
-                 "M0_PURE_CAPS_NONE_OK"
-                 tally))))
-    (run-modes repo-dir alien "m0_num_test" "tests/ml/m0_num_test.aln" nil "M0_ALL_TESTS_PASSED" (ml-modes) t1)))
+         (wr (sh/write-atomic probe-path (m0-pure-probe-src) 384)))
+    (->>
+      (if (not wr)
+        (progn
+          (print (cat "[FAIL] m0 pure probe write failed: " probe-path))
+          (tally-fail tally))
+        (run-marker-check repo-dir
+          "m0 pure --caps none (num + bin_codec + math_pure + philox)"
+          (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" probe-path "--run" "main")
+          nil
+          "M0_PURE_CAPS_NONE_OK"
+          tally))
+      (run-modes repo-dir
+        alien
+        "m0_num_test"
+        "tests/ml/m0_num_test.aln"
+        nil
+        "M0_ALL_TESTS_PASSED"
+        (ml-modes))
+      (run-modes repo-dir
+        alien
+        "ml_num_cast_test"
+        "tests/ml/ml_num_cast_test.aln"
+        (list "--strict-types" "--caps" "io")
+        "ML_NUM_CAST_PASSED"
+        (ml-modes)))))
 
 ;; Build a pure --caps none probe source importing all 5 M1a modules.
 (def m1a-pure-probe-src () -> str
@@ -1674,7 +1688,6 @@
                          (list "--lib-dir" "lib" "--file" "tests/ml/m13_serve_gpu_test.aln" "--run" "xa-cli-main"))))
       (run-serve-gpu-modes repo-dir alien args (cdr modes)
         (run-marker-check repo-dir (cat "m13_serve_gpu_test " (mode-label m)) argv env "M13_SERVE_GPU_PASSED" tally)))))
-
 
 ;; Give the parent a disabled graph environment so live runs prove the test enables capture itself.
 (def- run-fp8-recsys ((repo-dir str) (alien str) (marker str) (modes (list any)) (env (list any)) (tally (list i64)))
