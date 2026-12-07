@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 181 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 177 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -456,21 +456,6 @@ func xaAirOptHEqEdgeFacts(fm any, carcdrM any, aOp any, bOp any) any {
 	}
 }
 
-// Records the branch-condition descriptor of an `h.eq` result (keyed by its own SSA name, like the h.is and h.null?
-// descriptors) so its true edge can share facts between the operands.
-func xaAirOptHNoteCondSrc(condM any, opstr any, d0 any, args any) any {
-	if (stringp(d0) &&
-		(alLen(opstr) == 4) &&
-		alEqual(opstr, "h.eq") &&
-		pairp(args) &&
-		pairp(alTail(args)) &&
-		(alEq(xaAirVOpTag(nth(0, args)), alSym("var")) || alEq(xaAirVOpTag(nth(1, args)), alSym("var")))) {
-		return alPut(condM, d0, []any{alSym("eq"), nth(0, args), nth(1, args)})
-	} else {
-		return condM
-	}
-}
-
 // Maps known call.rt runtime primitive names to their statically guaranteed return kind/fixnum fact.
 func xaAirOptHRtProvenFact(rtn any) any {
 	if (!(xaAirRtSimdFact(rtn) == nil)) {
@@ -816,20 +801,6 @@ func xaAirOptHInterPredsMeta(rpreds any, exits any, cur any) any {
 	}
 }
 
-// Classifies checks and tests only when their operand spines support the specialized paths.
-// local
-func xaAirOptHFactsInstClass(opstr any, dsts any, args any) any {
-	if (alEqual(opstr, "h.check") && pairp(dsts) && pairp(args) && pairp(alTail(args))) {
-		return alSym("check")
-	} else if (alEqual(opstr, "h.is") && pairp(dsts) && pairp(args) && pairp(alTail(args))) {
-		return alSym("is")
-	} else if (alEqual(opstr, "h.null?") && pairp(dsts) && pairp(args)) {
-		return alSym("null")
-	} else {
-		return nil
-	}
-}
-
 // Drops a redundant variable check by redirecting its uses to the first dominating checked value, if any.
 // local
 func xaAirOptHFactsCheckSubst(subst any, chkM any, d0 any, xOp any, kind any) any {
@@ -851,36 +822,6 @@ func xaAirOptHFactsCheckSource(xvar any, kf any, carcdrM any, fm any) any {
 		}
 	} else {
 		return fm
-	}
-}
-
-// Returns a predicate's proven boolean result, or 'unknown when the facts cannot fold it.
-// local
-func xaAirOptHFactsTestTruth(class any, xf any, kind any) any {
-	if alEq(class, alSym("is")) {
-		if alTruthy(xaAirOptHFactsSatisfyP(xf, kind)) {
-			return true
-		} else if alTruthy(xaAirOptHFactsDisjointP(xf, kind)) {
-			return nil
-		} else {
-			return alSym("unknown")
-		}
-	} else if alTruthy(xaAirOptHFactsIsNilP(xf)) {
-		return true
-	} else if alTruthy(xaAirOptHFactsNonNilP(xf)) {
-		return nil
-	} else {
-		return alSym("unknown")
-	}
-}
-
-// Records the variable tested by an unfolded predicate so its outgoing edges can learn different facts.
-// local
-func xaAirOptHFactsTestSource(class any, condM any, d0 any, xOp any, kind any) any {
-	if alEq(xaAirVOpTag(xOp), alSym("var")) {
-		return alPut(condM, d0, func() any { if alEq(class, alSym("is")) { return []any{alSym("is"), kind, xaAirVOpArg1(xOp)} }; return []any{alSym("null"), xaAirVOpArg1(xOp)} }())
-	} else {
-		return condM
 	}
 }
 
@@ -1037,7 +978,7 @@ func xaAirOptHFactsInsts(insts []any, i int64, n int64, fm any, chkM any, condM 
 		npreFm := func() any { if alTruthy(isCe) { return fm }; return preFm }()
 		npreChk := func() any { if alTruthy(isCe) { return chkM }; return preChk }()
 		nhasCe := alOr(hasCe, func() any { return isCe })
-		class := xaAirOptHFactsInstClass(opstr, dsts, args)
+		class := xaAirOptHFactsInstClass(opstr, dsts, args, condM)
 		if alEq(class, alSym("check")) {
 			kind := xaAirVOpArg1(nth(0, args))
 			xOp := nth(1, args)
@@ -1119,9 +1060,9 @@ func xaAirOptHFactsInsts(insts []any, i int64, n int64, fm any, chkM any, condM 
 				)
 			}
 		} else if alTruthy(class) {
-			isKind := alEq(class, alSym("is"))
-			kind := func() any { if alTruthy(isKind) { return xaAirVOpArg1(nth(0, args)) }; return nil }()
-			xOp := func() any { if alTruthy(isKind) { return nth(1, args) }; return nth(0, args) }()
+			spec := xaAirOptHFactsTestSpec(class, opstr, args, condM)
+			kind := alTail(spec)
+			xOp := alHead(spec)
 			xf := xaAirOptHOpFacts(xOp, fm)
 			truth := xaAirOptHFactsTestTruth(class, xf, kind)
 			if alEq(truth, alSym("unknown")) {
