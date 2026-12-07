@@ -211,7 +211,7 @@
 
   ;; Rebracket the nearest root at a perturbed frequency using bounded geometric expansion.
   ;; Do not clip onto the half-space cutoff, which is not an admissible mode.
-  (def- nearby ((p Search) (c f64) (width f64) (n i64)) -> f64
+  (def- nearby-step ((p Search) (c f64) (width f64) (scale f64) (n i64)) -> f64
     (let* ((lo (search-lo p)) (hi (search-hi p)) (x (f64- c width)) (y (f64+ c width))
            (a (if (f64< lo x) x lo)) (b (if (f64< y hi) y (f64- hi (f64* 2e-16 hi))))
            (fa (evaluate p a)) (fb (evaluate p b)))
@@ -219,7 +219,40 @@
             ((f64= fa 0.0) a) ((f64= fb 0.0) b)
             ((opposite? fa fb) (refine p a b fa fb))
             ((fx= n 0) (f64/ 0.0 0.0))
-            (t (nearby p c (f64* 4.0 width) (fx- n 1))))))
+            (t (nearby-step p c (f64* scale width) scale (fx- n 1))))))
+
+  ;; Convert a finite phase-speed slope dc/df into group velocity U = c / (1 - (f/c) dc/df).
+  (def- group-from-slope ((f f64) (c f64) (dcdf f64)) -> f64
+    (f64/ c (f64- 1.0 (f64* (f64/ f c) dcdf))))
+
+  ;; Evaluate one refined finite-difference group-velocity stencil at frequency step df.
+  ;; Returns (values kind U) with kind 0=central, 1=forward, 2=backward, -1=unresolved.
+  (def- group-step ((m f64-vec) (love bool) (f f64) (lo f64) (hi f64) (c f64) (df f64)) -> (values i64 f64)
+    (let* ((up (f64+ f df)) (down (f64- f df)) (width (f64* 2e-8 c)))
+      (if (not (f64< down up)) (values -1 (f64/ 0.0 0.0))
+        (let ((a (nearby-step (make-search m love up lo hi) c width 2.0 18))
+              (b (nearby-step (make-search m love down lo hi) c width 2.0 18)))
+          (cond ((and (finite? a) (finite? b))
+                 (values 0 (group-from-slope f c (f64/ (f64- a b) (f64- up down)))))
+                ((and (finite? a) (f64< f up))
+                 (values 1 (group-from-slope f c (f64/ (f64- a c) (f64- up f)))))
+                ((and (finite? b) (f64< down f))
+                 (values 2 (group-from-slope f c (f64/ (f64- c b) (f64- f down)))))
+                (t (values -1 (f64/ 0.0 0.0))))))))
+
+  ;; Fallback group velocity for steep Airy transitions and near-cutoff modes where the default step misses.
+  ;; Require h vs h/2 stencil agreement within 1e-6 relative (same stencil kind) before Richardson combining; fail closed otherwise.
+  (def- group-refined ((m f64-vec) (love bool) (f f64) (lo f64) (hi f64) (c f64)) -> f64
+    (let ((h (f64* 2.5e-7 f)))
+      (bind ((k1 i64) (u1 f64)) (group-step m love f lo hi c h)
+        (if (or (fx< k1 0) (not (and (finite? u1) (f64> u1 0.0)))) (f64/ 0.0 0.0)
+          (bind ((k2 i64) (u2 f64)) (group-step m love f lo hi c (f64* 0.5 h))
+            (if (and (fx= k1 k2) (finite? u2) (f64> u2 0.0)
+                     (not (f64> (mag (f64- u1 u2)) (f64* 1e-6 u2))))
+              (if (fx= k1 0)
+                (f64+ u2 (f64/ (f64- u2 u1) 3.0))
+                (f64+ u2 (f64- u2 u1)))
+              (f64/ 0.0 0.0)))))))
 
   ;; Differentiate the phase root, not the secular amplitude. Normalizing an evanescent
   ;; lid can flatten both sides of a buried mode even while preserving the correct sign.
@@ -228,9 +261,11 @@
            (lo (search-lo p)) (hi (search-hi p)) (df (f64* 4e-6 f))
            (up (f64+ f df)) (down (f64- f df)) (width (f64* 2e-8 c)))
       (if (not (f64< down up)) (f64/ 0.0 0.0)
-        (let ((a (nearby (make-search m love up lo hi) c width 6))
-              (b (nearby (make-search m love down lo hi) c width 6)))
-          (f64/ c (f64- 1.0 (f64* (f64/ f c) (f64/ (f64- a b) (f64- up down)))))))))
+        (let ((a (nearby-step (make-search m love up lo hi) c width 4.0 6))
+              (b (nearby-step (make-search m love down lo hi) c width 4.0 6)))
+          (if (and (finite? a) (finite? b))
+            (group-from-slope f c (f64/ (f64- a b) (f64- up down)))
+            (group-refined m love f lo hi c))))))
 
   ;; Solve each frequency independently by mode number rather than guessing across discontinuous bands.
   (def- solve ((m f64-vec) (love bool) (fs f64-vec) (i i64) (lo f64) (hi f64)
