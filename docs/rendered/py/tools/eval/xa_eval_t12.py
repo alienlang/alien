@@ -2119,15 +2119,16 @@ def xae_t12_fv_push_lam_refs(ps, rest, sc, smap, stk):
             pairp(tail(rest)))
         else None
     )
-    s1 = (stk if (rr is None) else (cons(cons(head(tail(rr)), map_put(sc, "result", True)), stk) if (pairp(rr) and
+    s1 = (stk if (rr is None) else (xae_t12_fv_push_spec(head(rr), sc, smap, cons(cons(head(tail(rr)), map_put(sc, "result", True)), stk)) if (pairp(rr) and
         al_truthy(xae_proper_list_p(rr)) and
         al_num_eq(xae_proper_list_len_loop(rr, 0), 2) and
-        symbolp(head(rr)) and
-        (not (head(rr) is None)) and
-        al_truthy((
-            lambda ar:
-                (al_bool((not (ar is None))) and al_bool(al_num_eq(ar, 0)))
-        )(xae_lookup_tdecl_arity(string_downcase(str(head(rr))), smap))) and
+        (pairp(head(rr)) or
+            (symbolp(head(rr)) and
+                (not (head(rr) is None)) and
+                al_truthy((
+                    lambda ar:
+                        (al_bool((not (ar is None))) and al_bool(al_num_eq(ar, 0)))
+                )(xae_lookup_tdecl_arity(string_downcase(str(head(rr))), smap))))) and
         al_truthy(xae_t12_ret_pred_form_p(head(tail(rr)), smap, {}))) else xae_t12_fv_push_spec(rr, sc, smap, stk)))
     return xae_t12_fv_push_param_refs(ps, sc, smap, s1)
 

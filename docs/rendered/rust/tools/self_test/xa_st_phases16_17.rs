@@ -3017,9 +3017,9 @@ pub fn xat_p16e_reject_cases_at(opt_flag: Val, opt_lbl: Val) -> Val {
         ],
         vec![
             concat("p16e_rej_parlet_capu_", opt_lbl),
-            "(def f ((v !vec)) (par-let ((a (at v 0)) (b 1)) (+ a b)))\n",
+            "(def f ((v !vec)) (par-let ((a (len (list v))) (b 1)) (+ a b)))\n",
             vec![opt_flag],
-            vec!["Uniqueness error"],
+            vec!["cannot consume or update the outer unique variable"],
             concat("Phase16E-rej-parlet-capuniq-", opt_lbl)
         ],
         vec![

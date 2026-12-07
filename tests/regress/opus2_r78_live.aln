@@ -30,16 +30,20 @@
 (def- r78-rej ((nm str) (prog str) (c str) (ev str)) -> (list str)
   (list nm prog c c c c c ev ev c "*" "*" c c c c))
 
-;; A case returning `v` unchecked and trapping with `msg` in every compiled `--check-contracts` tier; alien-eval, which
-;; checks no container elements, returns `v` in both of its tiers.
+;; A case returning `v` unchecked and trapping with `msg` in every compiled and evaluated `--check-contracts` tier.
 (def- r78-cc ((nm str) (prog str) (v str) (msg str)) -> (list str)
-  (list nm prog (cat "=" v) msg msg msg msg (cat "=" v) (cat "=" v) (cat "=" v) "*" "*" (cat "=" v) (cat "=" v)
-    (cat "=ret=" (cat v " exit=0")) msg))
+  (let ((emsg (cond
+                ((string-eq-at msg 0 "Contract violation: requires ")
+                 (cat "Contract violation (requires) " (sub msg 29 (len msg))))
+                ((string-eq-at msg 0 "Contract violation: ensures ")
+                 (cat "Contract violation (ensures) " (sub msg 28 (len msg))))
+                (t msg))))
+    (list nm prog (cat "=" v) msg msg msg msg (cat "=" v) emsg (cat "=" v) "*" "*" (cat "=" v) (cat "=" v)
+      (cat "=ret=" (cat v " exit=0")) msg)))
 
-;; A case whose always-on `lambda` return guard traps with `msg` in every compiled tier; alien-eval, which models no
-;; lambda guards, returns `v` in both of its tiers.
+;; A case whose always-on `lambda` return guard traps with `msg` in every compiled and evaluated tier.
 (def- r78-lam ((nm str) (prog str) (v str) (msg str)) -> (list str)
-  (list nm prog msg msg msg msg msg (cat "=" v) (cat "=" v) msg "*" "*" msg msg msg msg))
+  (list nm prog msg msg msg msg msg msg msg msg "*" "*" msg msg msg msg))
 
 ;; The module prelude: a private helper `lim` that a parameter or local of the same name must hide.
 (def- r78-lim () -> str

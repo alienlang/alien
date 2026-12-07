@@ -52,7 +52,7 @@
       (list "lam-ctr-hyg"
         (cat ev "(def f ((even-p (fn (i64) bool)) (xs (vec i64))) -> i64 (funcall (lambda ((v (vec Even))) -> i64 (len v)) xs))
 (def main () -> i64 (f (lambda ((n i64)) -> bool t) (vec 1 3)))")
-        hy hy hy hy hy "=2" "=2" hy "*" "*" hy hy hy hy)
+        hy hy hy hy hy hy hy hy "*" "*" hy hy hy hy)
       (r74-same "ctr-hyg-ok"
         (cat ev "(type Evens (list Even))
 (def f ((ev (fn (i64) bool)) (v (vec Even)) (w Evens)) -> i64 (+ (len v) (len w)))
@@ -66,7 +66,7 @@
       "(type BadRec (record (:k (i64 p (fx> (funcall (lambda ((x i64)) -> ((i64 q (> q 0)) (= result y)) x) p) 0)))))
 (def f ((r BadRec) (y i64)) -> i64 (get r ':k))
 (def main () -> i64 (f (map ':k 5) 99))"
-      "references free variable y" "references free variable y||invalid type expression")
+      "references free variable y" "references free variable y")
     (r74-rej "fv-inline-lam-binder"
       "(type BadRec (record (:k (i64 p (fx> (funcall (lambda ((x i64 (> x y))) -> i64 x) p) 0)))))
 (def f ((r BadRec) (y i64)) -> i64 (get r ':k))
@@ -117,13 +117,13 @@
         (cat ev "(def f ((v (vec Even))) -> i64 (len v))
 (def main () -> i64 (f (vec 2 3)))")
         "=2" "Contract violation: requires in f" "Contract violation: requires in f" "Contract violation: requires in f"
-        "Contract violation: requires in f" "=2" "=2" "=2" "*" "*" "=2" "=2" "=ret=2 exit=0" "Contract violation: requires in f")
+        "Contract violation: requires in f" "=2" "Contract violation (requires) in f" "=2" "*" "*" "=2" "=2" "=ret=2 exit=0" "Contract violation: requires in f")
       (list "reclet-in-ctr"
         (cat ev "(type RecLet (record (:k (i64 p (let (((z Even) p)) t)))))
 (def f ((v (list RecLet))) -> i64 (len v))
 (def main () -> i64 (f (list (map ':k 3))))")
         "=1" "let binder z failed refinement check" "let binder z failed refinement check"
-        "let binder z failed refinement check" "let binder z failed refinement check" "=1" "=1" "=1" "*" "*" "=1" "=1"
+        "let binder z failed refinement check" "let binder z failed refinement check" "=1" "Contract violation (let) in let" "=1" "*" "*" "=1" "=1"
         "=ret=1 exit=0" "let binder z failed refinement check")
       (r74-same "nested-list-ret-ok"
         "(def f ((x i64)) -> (list (i64 p (> p 0))) (list x))

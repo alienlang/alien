@@ -256,8 +256,8 @@
 (def main () -> i64 (funcall (ma/mk) 50))"
       "lambda return failed refinement check" "lambda return failed refinement check"
       "lambda return failed refinement check" "lambda return failed refinement check"
-      "lambda return failed refinement check" "m/pos expects 0 type arguments, got 1"
-      "m/pos expects 0 type arguments, got 1" "lambda return failed refinement check" "*" "*")
+      "lambda return failed refinement check" "lambda return failed refinement check"
+      "lambda return failed refinement check" "lambda return failed refinement check" "*" "*")
     (r69-same "l1-tpl-lam-i64-result"
       "(module m
   (export mk)

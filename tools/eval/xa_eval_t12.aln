@@ -1436,11 +1436,13 @@
                nil))
          (s1 (cond
                ((null rr) stk)
-               ((and (pairp rr) (xae-proper-list-p rr) (fx= (xae-proper-list-len-loop rr 0) 2) (symbolp (car rr))
-                     (not (null (car rr)))
-                     (let ((ar (xae-lookup-tdecl-arity (string-downcase (str (car rr))) smap))) (and (not (null ar)) (fx= ar 0)))
+               ((and (pairp rr) (xae-proper-list-p rr) (fx= (xae-proper-list-len-loop rr 0) 2)
+                     (or (pairp (car rr))
+                         (and (symbolp (car rr)) (not (null (car rr)))
+                              (let ((ar (xae-lookup-tdecl-arity (string-downcase (str (car rr))) smap)))
+                                (and (not (null ar)) (fx= ar 0)))))
                      (xae-t12-ret-pred-form-p (cadr rr) smap (map)))
-                (cons (cons (cadr rr) (put sc "result" t)) stk))
+                (xae-t12-fv-push-spec (car rr) sc smap (cons (cons (cadr rr) (put sc "result" t)) stk)))
                (t (xae-t12-fv-push-spec rr sc smap stk)))))
     (xae-t12-fv-push-param-refs ps sc smap s1)))
 
