@@ -3434,6 +3434,7 @@ function xarRunSelfTest() {
   } else {
     const _pf = xarPreflightTd(td);
     const t0 = sysTimeNs();
+    const t18cOk = xarStT18cBorrows();
     const argv0 = head(sysArgv());
     const selfExe = ((stringp(argv0) && (stringFind(argv0, "/", 0n) >= 0n)) ? argv0 : "/proc/self/exe");
     const order = [
@@ -3493,8 +3494,9 @@ function xarRunSelfTest() {
     const pids = xarStSpawnWorkers(self(), selfExe, td, 6n, null);
     const [rem, pend, active] = xarStDispatchInit(pids, order, 0n, new Map());
     const rmap = xarStPoolLoop(rem, pend, 6n, new Map(), active);
-    const [allOk, nskip] = xarStCollect(1n, 52n, td, rmap, true, 0n);
+    const [allOk0, nskip] = xarStCollect(1n, 52n, td, rmap, true, 0n);
     const ms = xarFormatMs((sysTimeNs() - t0));
+    const allOk = (al_truthy(allOk0) ? t18cOk : null);
     print(("SUMMARY: " + (al_truthy(allOk) ? "all checks PASS" : "FAIL present") + "; SKIP=" + al_str(nskip) + " optional-tool checks skipped (not counted as PASS)"));
     xarRmTempDir(td);
     print(("SELF-TEST " + (al_truthy(allOk) ? "ALL PASSED" : "FAILED") + " in " + ms + " ms"));

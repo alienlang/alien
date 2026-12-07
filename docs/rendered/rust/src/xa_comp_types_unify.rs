@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 169 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 170 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -129,7 +129,7 @@ pub fn xa_gtyp_eff_claim_pol_p(stk: Val, subst: Val, n: Val) -> Val {
             }
         } else if (head(t0) == "h") {
             let lits = xa_nth_safe(2, t0);
-            xa_gtyp_eff_claim_pol_p((if pairp(lits) { xa_gtyp_claim_push_pol(lits, pos, rem) } else { rem }), subst, (n + 1))
+            xa_gtyp_eff_claim_pol_p(xa_gtyp_claim_push_pol(xa_gtyp_het_obl(t0), pos, (if pairp(lits) { xa_gtyp_claim_push_pol(lits, pos, rem) } else { rem })), subst, (n + 1))
         } else if ((head(t0) == "or") || (head(t0) == "values")) {
             xa_gtyp_eff_claim_pol_p(xa_gtyp_claim_push_pol(nth(1, t0), pos, rem), subst, (n + 1))
         } else if (head(t0) == "?") {
@@ -1369,10 +1369,10 @@ pub fn xa_gtyp_strip_vec_tp_ev(t0: Val, kstk: Val) -> Val {
             xa_gtyp_strip_vec_tp_ev(head(as_), cons(vec![0, head(t0), nth(1, t0), None, tail(as_), lits], kstk))
         }
     } else if ((head(t0) == "h") && (nth(1, t0) == "list")) {
-        xa_gtyp_strip_vec_tp_cont(vec!["h", "list"], kstk)
+        xa_gtyp_strip_vec_tp_cont(xa_gtyp_strip_het_list(t0), kstk)
     } else if ((head(t0) == "h") && pairp(xa_nth_safe(2, t0))) {
         let lits = nth(2, t0);
-        xa_gtyp_strip_vec_tp_ev(head(lits), cons(vec![8, nth(1, t0), None, tail(lits)], kstk))
+        xa_gtyp_strip_vec_tp_ev(head(lits), cons(vec![8, nth(1, t0), None, tail(lits), xa_gtyp_het_obl(t0)], kstk))
     } else if ((head(t0) == "values") && pairp(nth(1, t0))) {
         let ts = nth(1, t0);
         let expl = xa_nth_safe(2, t0);
@@ -1476,9 +1476,9 @@ pub fn xa_gtyp_strip_vec_tp_cont(val: Val, kstk: Val) -> Val {
             let ndone = cons(val, nth(2, fr));
             let rest = nth(3, fr);
             if rest.is_none() {
-                xa_gtyp_strip_vec_tp_cont(vec!["h", nth(1, fr), reverse(ndone)], rem)
+                xa_gtyp_strip_vec_tp_cont(xa_gtyp_mk_h(nth(1, fr), reverse(ndone), nth(4, fr)), rem)
             } else {
-                xa_gtyp_strip_vec_tp_ev(head(rest), cons(vec![8, nth(1, fr), ndone, tail(rest)], rem))
+                xa_gtyp_strip_vec_tp_ev(head(rest), cons(vec![8, nth(1, fr), ndone, tail(rest), nth(4, fr)], rem))
             }
         }
     }
@@ -1486,7 +1486,7 @@ pub fn xa_gtyp_strip_vec_tp_cont(val: Val, kstk: Val) -> Val {
 
 /// Strips flow-sensitive `"vec"` refinements from rigid `"tp"` parameters before storing into `subst` or containers,
 /// together with the element types a heterogeneous list literal records: a type variable or container slot
-/// may later hold other lists, which those element types would not cover.
+/// may later hold other lists, which those element types would not cover. The obligations stay (slot 3).
 pub fn xa_gtyp_strip_vec_tp(tp: Val) -> Val {
     if (!pairp(tp)) {
         tp
@@ -1494,7 +1494,7 @@ pub fn xa_gtyp_strip_vec_tp(tp: Val) -> Val {
         if tail(tail(tp)).is_none() {
             tp
         } else {
-            vec!["h", "list"]
+            xa_gtyp_strip_het_list(tp)
         }
     } else if al_truthy(&(xa_gtyp_vec_tp_p(tp))) {
         vec!["tp", nth(1, tp)]
@@ -1503,6 +1503,12 @@ pub fn xa_gtyp_strip_vec_tp(tp: Val) -> Val {
     } else {
         tp
     }
+}
+
+/// Element-less form of a heterogeneous list type `h` for a type-variable or container slot: its recorded element
+/// types go, but the obligations it owes stay as slot 3 (`xa-gtyp-het-own-obl`).
+pub fn xa_gtyp_strip_het_list(h: Val) -> Val {
+    xa_gtyp_mk_h("list", None, xa_gtyp_het_own_obl(h, None))
 }
 
 /// Explicit-stack HM + gradual + subtyping unifier (`car` = actual, `cdr` = expected) supporting `any`, `"nil"`,
@@ -1823,7 +1829,8 @@ fn xa_gtyp_unify_str_h(t1: Val, t2: Val, rem: Val, subst: Val, n: Val) -> Val {
 }
 
 /// `unify-loop-n` `h` / `g` arm: vec-literal into tuple pushes per-slot pairs, a monomorphic element covers an
-/// `(or A B ...)` destination, and the compatible path checks each literal slot.
+/// `(or A B ...)` destination, and the compatible path checks each literal slot. A literal owing a negative effect
+/// obligation never meets an `any` element slot (`(list any)`, `(pair any any)`, `(vec any)`), which would erase it.
 // local
 fn xa_gtyp_unify_h_g(t1: Val, t2: Val, rem: Val, subst: Val, n: Val) -> Val {
     if ((nth(1, t1) == "vec") && (nth(1, t2) == "tuple")) {
@@ -1839,6 +1846,8 @@ fn xa_gtyp_unify_h_g(t1: Val, t2: Val, rem: Val, subst: Val, n: Val) -> Val {
     } else if al_truthy(&(xa_gtyp_het_compat_g_p(t1, t2, subst))) {
         if pairp(xa_nth_safe(3, t2)) {
             xa_gtyp_unify_lit_slots(xa_nth_safe(2, t1), nth(3, t2), t2, rem, subst, n)
+        } else if al_truthy(&(xa_gtyp_eff_claim_neg_p(t1, subst))) {
+            cons(None, subst)
         } else {
             xa_gtyp_unify_loop_n(rem, subst, n)
         }
@@ -3078,11 +3087,15 @@ pub fn xa_gtyp_bot_fill_ev(a: Val, e: Val, subst: Val, kstk: Val, n: Val, cm: Va
         let ls = nth(2, de);
         let as_ = xa_gtyp_bot_fill_hlits(de, da);
         if pairp(as_) {
-            xa_gtyp_bot_fill_ev(head(as_), head(ls), subst, cons(vec![5, nth(1, de), None, tail(as_), tail(ls)], kstk), n1, cm)
+            xa_gtyp_bot_fill_ev(head(as_), head(ls), subst, cons(vec![5, nth(1, de), None, tail(as_), tail(ls), xa_gtyp_het_obl(de)], kstk), n1, cm)
         } else if (al_truthy(&(cm)) && (!da.is_none())) {
             xa_gtyp_bot_fill_cont(da, subst, kstk, n1, cm)
         } else {
-            xa_gtyp_bot_fill_cont((if al_truthy(&(cm)) { de } else { vec!["h", nth(1, de)] }), subst, kstk, n1, cm)
+            xa_gtyp_bot_fill_cont(if al_truthy(&(cm)) {
+                de
+            } else {
+                xa_gtyp_mk_h(nth(1, de), None, xa_gtyp_het_own_obl(de, subst))
+            }, subst, kstk, n1, cm)
         }
     } else if (al_truthy(&(cm)) && (!da.is_none())) {
         xa_gtyp_bot_fill_cont(da, subst, kstk, n1, cm)
@@ -3145,9 +3158,9 @@ pub fn xa_gtyp_bot_fill_cont(val: Val, subst: Val, kstk: Val, n: Val, cm: Val) -
             let as_ = nth(3, fr);
             let es = nth(4, fr);
             if pairp(es) {
-                xa_gtyp_bot_fill_ev(head(as_), head(es), subst, cons(vec![5, nth(1, fr), ndone, tail(as_), tail(es)], rem), n, cm)
+                xa_gtyp_bot_fill_ev(head(as_), head(es), subst, cons(vec![5, nth(1, fr), ndone, tail(as_), tail(es), nth(5, fr)], rem), n, cm)
             } else {
-                xa_gtyp_bot_fill_cont(vec!["h", nth(1, fr), reverse(ndone)], subst, rem, n, cm)
+                xa_gtyp_bot_fill_cont(xa_gtyp_mk_h(nth(1, fr), reverse(ndone), nth(5, fr)), subst, rem, n, cm)
             }
         } else {
             let ndone = cons(val, nth(4, fr));

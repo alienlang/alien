@@ -2317,7 +2317,7 @@ pub fn xae_sym_set_loop(stk: Vec<Val>, acc: XaeStrSet) -> XaeStrSet {
 /// compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_eval_program(forms0: Val, genv: Val) -> Val {
-    let forms = xae_norm_f64_lits(forms0);
+    let forms = xae_t18c_erase_forms(xae_norm_f64_lits(forms0), None);
     let _pgdm = xae_mac_chk_progn_defmacro(xae_mac_tag_forms(forms, None, None));
     let _nxam = (if al_truthy(&(xae_has_defmacro_p(forms))) { xae_mac_chk_no_xam(forms) } else { true });
     let hasmac = xae_has_defmacro_p(forms);

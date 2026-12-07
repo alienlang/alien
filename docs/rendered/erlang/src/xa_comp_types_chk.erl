@@ -3322,65 +3322,68 @@ xa_strict_check_raw_type_loop(Stk, St0, Ctx, What) ->
             Rem = al_cdr(Stk),
             case (T0 =:= nil orelse T0 =:= []) of
                 true -> xa_strict_check_raw_type_loop(Rem, St0, Ctx, What);
-                false -> case (not al_null(xa_eff_token_name(T0))) of
-                    true -> xa_strict_check_raw_type_loop(Rem, St0, Ctx, What);
-                    false -> case is_atom(T0) of
-                        true -> Raws = string:lowercase(al_str(T0)),
-                        Low = case al_truthy(xa_type_is_unique_p(T0)) of
-                            true -> xa_type_unique_base(T0);
-                            false -> Raws
-                        end,
-                        case ((Low =:= "any") orelse (Low =:= "t")) of
-                            true -> error(("Strict type error in " ++ (Ctx ++ (": explicit '" ++ (Low ++ ("' is forbidden in " ++ What))))));
-                            false -> case (Low =:= "pid") of
-                                true -> error(("Strict type error in " ++ (Ctx ++ (": bare pid requires a message type argument (pid M) in " ++ What))));
-                                false -> case al_truthy(xa_str_in(Low, "vec", "vector", "list", "map", "pair", "pvec", "fn", "function", "future", "tuple")) of
-                                    true -> error(("Strict type error in " ++ (Ctx ++ (": unparameterized container '" ++ (Low ++ ("' is forbidden in " ++ What))))));
-                                    false -> case al_truthy(begin
-                                        Tm = case (St0 =:= nil orelse St0 =:= []) of
-                                            true -> nil;
-                                            false -> xa_sb_get_val((" ?typmeta:" ++ Low), St0)
-                                        end,
-                                        ((not (Tm =:= nil orelse Tm =:= [])) andalso (al_nth(0, Tm) > 0))
-                                    end) of
-                                        true -> error(("Strict type error in " ++ (Ctx ++ (": unparameterized generic type '" ++ (Low ++ ("' is forbidden in " ++ What))))));
-                                        false -> xa_strict_check_raw_type_loop(Rem, St0, Ctx, What)
+                false -> case al_truthy(xa_bor_type_p(T0)) of
+                    true -> xa_strict_check_raw_type_loop(al_cons(xa_bor_erase(T0), Rem), St0, Ctx, What);
+                    false -> case (not al_null(xa_eff_token_name(T0))) of
+                        true -> xa_strict_check_raw_type_loop(Rem, St0, Ctx, What);
+                        false -> case is_atom(T0) of
+                            true -> Raws = string:lowercase(al_str(T0)),
+                            Low = case al_truthy(xa_type_is_unique_p(T0)) of
+                                true -> xa_type_unique_base(T0);
+                                false -> Raws
+                            end,
+                            case ((Low =:= "any") orelse (Low =:= "t")) of
+                                true -> error(("Strict type error in " ++ (Ctx ++ (": explicit '" ++ (Low ++ ("' is forbidden in " ++ What))))));
+                                false -> case (Low =:= "pid") of
+                                    true -> error(("Strict type error in " ++ (Ctx ++ (": bare pid requires a message type argument (pid M) in " ++ What))));
+                                    false -> case al_truthy(xa_str_in(Low, "vec", "vector", "list", "map", "pair", "pvec", "fn", "function", "future", "tuple")) of
+                                        true -> error(("Strict type error in " ++ (Ctx ++ (": unparameterized container '" ++ (Low ++ ("' is forbidden in " ++ What))))));
+                                        false -> case al_truthy(begin
+                                            Tm = case (St0 =:= nil orelse St0 =:= []) of
+                                                true -> nil;
+                                                false -> xa_sb_get_val((" ?typmeta:" ++ Low), St0)
+                                            end,
+                                            ((not (Tm =:= nil orelse Tm =:= [])) andalso (al_nth(0, Tm) > 0))
+                                        end) of
+                                            true -> error(("Strict type error in " ++ (Ctx ++ (": unparameterized generic type '" ++ (Low ++ ("' is forbidden in " ++ What))))));
+                                            false -> xa_strict_check_raw_type_loop(Rem, St0, Ctx, What)
+                                        end
                                     end
                                 end
-                            end
-                        end;
-                        false -> case ((is_list(T0) andalso T0 =/= []) andalso is_atom(al_car(T0))) of
-                            true -> Hs = string:lowercase(al_str(al_car(T0))),
-                            case (Hs =:= "fn") of
-                                true ->
-                                    Args = al_cdr(T0),
-                                    Fps = case (is_list(Args) andalso Args =/= []) of
-                                        true -> al_car(Args);
-                                        false -> nil
-                                    end,
-                                    Fret = case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
-                                        true -> al_nth(1, Args);
-                                        false -> nil
-                                    end,
-                                    S1 = case al_truthy(xa_proper_list_p(Fps)) of
-                                        true -> xa_rev_prepend(Fps, Rem);
-                                        false -> Rem
-                                    end,
-                                    xa_strict_check_raw_type_loop(al_cons(Fret, S1), St0, Ctx, What);
-                                false ->
-                                    xa_strict_check_raw_type_loop(
-                                        case al_truthy(xa_proper_list_p(al_cdr(T0))) of
-                                            true -> xa_rev_prepend(al_cdr(T0), Rem);
-                                            false -> al_cons(al_cdr(T0), Rem)
-                                        end,
-                                        St0,
-                                        Ctx,
-                                        What
-                                    )
                             end;
-                            false -> case (is_list(T0) andalso T0 =/= []) of
-                                true -> xa_strict_check_raw_type_loop([al_car(T0) | al_cons(al_cdr(T0), Rem)], St0, Ctx, What);
-                                false -> xa_strict_check_raw_type_loop(Rem, St0, Ctx, What)
+                            false -> case ((is_list(T0) andalso T0 =/= []) andalso is_atom(al_car(T0))) of
+                                true -> Hs = string:lowercase(al_str(al_car(T0))),
+                                case (Hs =:= "fn") of
+                                    true ->
+                                        Args = al_cdr(T0),
+                                        Fps = case (is_list(Args) andalso Args =/= []) of
+                                            true -> al_car(Args);
+                                            false -> nil
+                                        end,
+                                        Fret = case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                                            true -> al_nth(1, Args);
+                                            false -> nil
+                                        end,
+                                        S1 = case al_truthy(xa_proper_list_p(Fps)) of
+                                            true -> xa_rev_prepend(Fps, Rem);
+                                            false -> Rem
+                                        end,
+                                        xa_strict_check_raw_type_loop(al_cons(Fret, S1), St0, Ctx, What);
+                                    false ->
+                                        xa_strict_check_raw_type_loop(
+                                            case al_truthy(xa_proper_list_p(al_cdr(T0))) of
+                                                true -> xa_rev_prepend(al_cdr(T0), Rem);
+                                                false -> al_cons(al_cdr(T0), Rem)
+                                            end,
+                                            St0,
+                                            Ctx,
+                                            What
+                                        )
+                                end;
+                                false -> case (is_list(T0) andalso T0 =/= []) of
+                                    true -> xa_strict_check_raw_type_loop([al_car(T0) | al_cons(al_cdr(T0), Rem)], St0, Ctx, What);
+                                    false -> xa_strict_check_raw_type_loop(Rem, St0, Ctx, What)
+                                end
                             end
                         end
                     end

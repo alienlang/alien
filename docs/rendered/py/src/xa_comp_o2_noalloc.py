@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 163 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 168 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2254,11 +2254,12 @@ def xa_o2_fbip_seed_all(names, mod, funs, hasexps, expset, fseed, do_c, do_r, mr
                         if al_truthy(need_v)
                         else v0
                     )
+                    bmset = (xa_o2_borrow_mset(fn, params, mod, mset) if (al_truthy(need_m) or al_truthy(need_r)) else mset)
                     nm = (
                         (
                             lambda fres:
                                 (m0 if (fres is None) else xa_sb_put(fn, [0, 0, tail(fres)], m0))
-                        )(xa_o2_mlin_init_flags(fn, arity, params, 0, params, body, mset, cset, None, funs, None))
+                        )(xa_o2_mlin_init_flags(fn, arity, params, 0, params, body, bmset, cset, None, funs, None))
                         if al_truthy(need_m)
                         else m0
                     )
@@ -2266,7 +2267,7 @@ def xa_o2_fbip_seed_all(names, mod, funs, hasexps, expset, fseed, do_c, do_r, mr
                         (
                             lambda fres:
                                 (r0 if (fres is None) else xa_sb_put(fn, [0, 0, tail(fres)], r0))
-                        )(xa_o2_rlin_init_flags(fn, arity, params, 0, params, body, mset, cset, None, None))
+                        )(xa_o2_rlin_init_flags(fn, arity, params, 0, params, body, bmset, cset, None, None))
                         if al_truthy(need_r)
                         else r0
                     )
@@ -2925,29 +2926,114 @@ def xa_o2_str_in_list_p(s: str, xs: XaCompAnaStrList) -> bool:
     else:
         return xa_o2_str_in_list_p(s, tail(xs))
 
-# Queries whether a function parameter is certified for FBIP in-place HAMT map updates in `lintbl`.
+# Queries whether a function parameter is certified for FBIP in-place HAMT map updates in `lintbl` (never a `&`
+# borrow parameter, whose caller still owns the map).
 def xa_o2_param_mlin_p(fname, pname, mod):
     mtbl = xa_lintbl_map(xa_cmod_lintbl(mod))
     if (mtbl is None):
         return None
     else:
         hit = xa_sb_get_val(fname, mtbl)
-        if (hit is None):
-            return None
-        else:
-            return xa_o2_str_in_list_p(pname, hit)
+        return (
+            (
+                al_bool((xa_o2_param_borrow_p(fname, pname, mod) is None))
+                if al_truthy(xa_o2_str_in_list_p(pname, hit))
+                else None
+            )
+            if (not (hit is None))
+            else None
+        )
 
-# Queries whether a function parameter is certified for FBIP in-place destructive `reverse` in `lintbl`.
+# Queries whether a function parameter is certified for FBIP in-place destructive `reverse` in `lintbl` (never a `&`
+# borrow parameter).
 def xa_o2_param_rlin_p(fname, pname, mod):
     rtbl = xa_lintbl_rev(xa_cmod_lintbl(mod))
     if (rtbl is None):
         return None
     else:
         hit = xa_sb_get_val(fname, rtbl)
-        if (hit is None):
-            return None
-        else:
-            return xa_o2_str_in_list_p(pname, hit)
+        return (
+            (
+                al_bool((xa_o2_param_borrow_p(fname, pname, mod) is None))
+                if al_truthy(xa_o2_str_in_list_p(pname, hit))
+                else None
+            )
+            if (not (hit is None))
+            else None
+        )
+
+# True when a declared raw parameter type is a `&` borrow (Wave-T18): a symbol named exactly one of the borrow
+# container types, or a list headed by one. Whole names only, so `&rest`, `&open` and other markers never match.
+def xa_o2_borrow_rawt_p(rawt):
+    h = (head(rawt) if pairp(rawt) else rawt)
+    return (
+        (
+            xa_str_in(
+                string_downcase(str(h)),
+                "&vec",
+                "&map",
+                "&record",
+                "&strbuf",
+                "&i64-vec",
+                "&f64-vec",
+                "&f32-vec",
+                "&i32-vec",
+                "&u8-vec"
+            )
+            if (not (h is None))
+            else None
+        )
+        if symbolp(h)
+        else None
+    )
+
+# Element `i` of a list, or nil past its end (or for a non-list).
+def xa_o2_nth_or_nil(xs, i):
+    if (pairp(xs) is None):
+        return None
+    elif (i <= 0):
+        return head(xs)
+    else:
+        return xa_o2_nth_or_nil(tail(xs), (i - 1))
+
+# Index of the parameter named `pname` in `params` from `i`, or -1.
+def xa_o2_param_index(params, pname, i):
+    if (pairp(params) is None):
+        return -1
+    elif al_equal(str(head(params)), pname):
+        return i
+    else:
+        return xa_o2_param_index(tail(params), pname, (i + 1))
+
+# True when parameter `pname` of module function `fname` is a `&` borrow: its uniqueness slot is `(bor . base)`, or
+# its raw type (kept under `" ?gfn:<name>"` in generic modules) is a borrow type (xa-o2-borrow-rawt-p).
+def xa_o2_param_borrow_p(fname, pname, mod):
+    frec = xa_sb_get_val(fname, xa_cmod_xcmfuns(mod))
+    idx = (xa_o2_param_index(nth(2, frec), pname, 0) if pairp(frec) else -1)
+    uh = xa_uq_utbl_get(fname, xa_cmod_utbl(mod))
+    slot = (xa_o2_nth_or_nil(head(tail(uh)), idx) if (pairp(uh) and pairp(tail(uh))) else None)
+    tt = xa_cmod_typtbl(mod)
+    st = (head(tail(tt)) if pairp(tt) else None)
+    gf = (None if (st is None) else xa_sb_get_val((" ?gfn:" + fname), st))
+    return (
+        (
+            True
+            if (pairp(slot) and al_eq(head(slot), sym("bor")))
+            else (xa_o2_borrow_rawt_p(xa_o2_nth_or_nil(head(gf), idx)) if pairp(gf) else None)
+        )
+        if (idx >= 0)
+        else None
+    )
+
+# `mset` extended with every `&` borrow parameter of `fname` (xa-o2-param-borrow-p), so the HAMT map and `reverse`
+# linear-ownership seeds (xa-o2-mlin-init-flags, xa-o2-rlin-init-flags) never take a borrowed parameter as a candidate.
+def xa_o2_borrow_mset(fname, params, mod, mset):
+    if (pairp(params) is None):
+        return mset
+    elif al_truthy(xa_o2_param_borrow_p(fname, str(head(params)), mod)):
+        return xa_o2_borrow_mset(fname, tail(params), mod, xa_avl_put(str(head(params)), True, mset))
+    else:
+        return xa_o2_borrow_mset(fname, tail(params), mod, mset)
 
 # Enforces static `--caps` permission for a builtin during `-O2` precheck to match `-O1` codegen rejections.
 def xa_o2_pre_cap_guard(hname, cspec):

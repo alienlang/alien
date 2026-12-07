@@ -2537,6 +2537,7 @@ export function xaMacRwBndTypeIn(b: unknown, stbl: unknown): unknown {
           })()
       );
       const _chk = xaNormTypeValIn(rawt, stbl, null, fntp, true);
+      const _bchk = xaBorChkNotHere(rawt);
       const utyp = (al_truthy(xaTypeIsUniqueP(rawt)) ? xaTypeUniqueBase(rawt) : null);
       return cons(utyp, rawt);
     }

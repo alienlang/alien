@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 C3: the obligation survives a let binding of the literal.
+;; A function owing an effect obligation (its callers must pass a pure callback) and an effectful callback.
+(def pure-g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 41))
+(def io-cb ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+;; Reads pure-g out of a let-bound literal.
+(def main () -> any (!io !dyn) (let ((xs (list 1 pure-g))) (funcall (car (cdr xs)) io-cb)))

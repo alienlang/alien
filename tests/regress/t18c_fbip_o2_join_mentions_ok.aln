@@ -1,0 +1,26 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T18 C2: a self-call join whose test, key, value or `let` right-hand side mentions the map parameter (or the
+;; accumulator) is not linear: the `-O2` inference keeps the copying routine and every value matches `-O1`.
+
+;; The join test reads the map.
+(def- m-test (m i n)
+  (if (>= i n) m (m-test (if (map-has m (fxmod i 10)) m (map-put m (fxmod i 10) i)) (+ i 1) n)))
+
+;; The put value reads the map.
+(def- m-val (m i n)
+  (if (>= i n) m (m-val (if (= (fxand i 1) 0) m (map-put m i (map-len m))) (+ i 1) n)))
+
+;; A `let` right-hand side keeps the map alive across the update.
+(def- m-let (m i n acc)
+  (if (>= i n) (list (map-len m) acc) (m-let (let ((old m)) (map-put m i (map-len old))) (+ i 1) n (+ acc 1))))
+
+;; The accumulator join test reads the accumulator.
+(def- r-test (xs acc)
+  (if (null xs) (reverse acc) (r-test (cdr xs) (if (null acc) (cons (car xs) acc) acc))))
+
+;; Every case, summarized.
+(def main ()
+  (let ((a (m-test (make-map) 0 30))
+        (b (m-val (make-map) 0 9))
+        (c (m-let (make-map) 0 6 0)))
+    (list (map-len a) (map-get a 7) (map-len b) (map-get b 7) c (r-test (list 4 5 6) nil))))

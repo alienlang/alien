@@ -2499,7 +2499,7 @@ function xaeSymSetLoop(stk, acc) {
  */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 function xaeEvalProgram(forms0, genv) {
-  const forms = xaeNormF64Lits(forms0);
+  const forms = xaeT18cEraseForms(xaeNormF64Lits(forms0), null);
   const _pgdm = xaeMacChkPrognDefmacro(xaeMacTagForms(forms, null, null));
   const _nxam = (al_truthy(xaeHasDefmacroP(forms)) ? xaeMacChkNoXam(forms) : true);
   const hasmac = xaeHasDefmacroP(forms);

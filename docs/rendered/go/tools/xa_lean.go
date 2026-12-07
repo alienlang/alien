@@ -245,7 +245,12 @@ func xalRunSelfTestIn(opts map[string]any, tmpDir string) int64 {
 	allOk := alAnd(
 		xalStPreludeOpaque(),
 		func() any {
-			return func() any { if ((leanBin == nil) || (njobs <= 1)) { return xalRunSelfTestSerial(leanBin, tmpDir) }; return xalRunSelfTestParallel(leanBin, tmpDir, njobs, threads) }()
+			return alAnd(
+				xalStT18cLeanErasure(),
+				func() any {
+					return func() any { if ((leanBin == nil) || (njobs <= 1)) { return xalRunSelfTestSerial(leanBin, tmpDir) }; return xalRunSelfTestParallel(leanBin, tmpDir, njobs, threads) }()
+				},
+			)
 		},
 	)
 	ms := xalFormatMs((sysTimeNs() - t0))
@@ -447,7 +452,7 @@ func xalRunExtractFile(opts map[string]any) int64 {
 			modName := alMapGetOr(opts, "module", "AlienExtracted")
 			outPath := alMapGetOr(opts, "out", nil)
 			wantStats := alMapGetOr(opts, "stats", nil)
-			ok, res, dcnt, lcnt := xalTranslateProgramRoots(alTail(pres), modName, nil, roots)
+			ok, res, dcnt, lcnt := xalTranslateProgramRoots(xalT18cLeanEraseForms(alTail(pres), nil), modName, nil, roots)
 			if (ok == nil) {
 				return xalErr(res)
 			} else {

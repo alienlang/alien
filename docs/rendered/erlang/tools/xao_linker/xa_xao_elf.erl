@@ -239,11 +239,24 @@ xal_flush_mod_refs(Mst) ->
 % -spec xal_rec_form_def(integer(), string(), integer(), integer(), integer(), list(), xal_intmap(), xal_intmap(), list(xal_strintpair())) -> any().
 xal_rec_form_def(Kind, Name, Pc, Umask, Cmask, Mst, Defuns, Ldefuns, TopOrd) ->
     CurMod = al_at(Mst, 0),
-    Mst0 = al_put(al_put(al_put(Mst, 7, 0), 8, 0), 10, 0),
+    Bmask = al_at(Mst, 14),
+    Mst0 = al_put(al_put(al_put(al_put(Mst, 7, 0), 8, 0), 10, 0), 14, 0),
     case (al_len(CurMod) =:= 0) of
-        true -> xal_rec_defun(al_vec([Kind, Name, Pc]), Umask, Cmask, Defuns, Ldefuns, TopOrd, Mst0);
+        true ->
+            xal_rec_defun(
+                al_vec([Kind, Name, Pc]),
+                Umask,
+                Cmask,
+                Defuns,
+                Ldefuns,
+                TopOrd,
+                case (Kind =:= 1) of
+                    true -> al_put(Mst0, 15, xal_put_nonzero_mask(al_at(Mst0, 15), Name, Bmask));
+                    false -> Mst0
+                end
+            );
         false ->
-            Nm2 = al_put(al_put(Mst0, 2, al_cons(al_vec([Kind, Name, Pc, Umask, Cmask]), al_at(Mst0, 2))), 3, al_put(al_at(Mst0, 3), Name, true)),
+            Nm2 = al_put(al_put(Mst0, 2, al_cons(al_vec([Kind, Name, Pc, Umask, Cmask, Bmask]), al_at(Mst0, 2))), 3, al_put(al_at(Mst0, 3), Name, true)),
             {values, Defuns, Ldefuns, TopOrd, Nm2}
     end.
 
@@ -283,9 +296,15 @@ xal_finish_scan_decls(U2, C2, Mst) ->
         true -> Drev1;
         false -> xal_push_mask_decls_loop("!c:", xal_sort_str_list(Ckeys), C2, Drev1)
     end,
-    case (Drev2 =:= nil orelse Drev2 =:= []) of
+    B2 = al_at(Mst, 15),
+    Bkeys = maps:keys(B2),
+    Drev3 = case (Bkeys =:= nil orelse Bkeys =:= []) of
+        true -> Drev2;
+        false -> xal_push_mask_decls_loop("!b:", xal_sort_str_list(Bkeys), B2, Drev2)
+    end,
+    case (Drev3 =:= nil orelse Drev3 =:= []) of
         true -> "";
-        false -> xal_hash16(bytes_concat(lists:reverse(Drev2)))
+        false -> xal_hash16(bytes_concat(lists:reverse(Drev3)))
     end.
 
 %% Check whether the signature scanner state is currently inspecting a defun's return-type or capability header.
@@ -735,8 +754,9 @@ xal_scan_close(S, I, N, Depth, Hst, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd, R
                 al_at(Mst, 11)
             ),
             Tr2 = xal_flush_mod_refs(Mst),
-            Nmst = al_put(al_put(al_put(al_put(al_put(al_put(al_put(al_put(al_put(al_put(Mst, 0, ""), 1, #{}), 2, nil), 7, 0), 8, 0), 9, U2), 10, 0), 11, C2), 12, Tr2), 13, #{}),
-            xal_scan_loop(S, al_wrap((I + 1)), N, 0, nil, 0, 0, "", 0, D2, Ld2, To2, Refs, Nmst);
+            _Th1 = xal_t18c_mod_bor(CurMod, al_at(Mst, 1), al_at(Mst, 2), al_at(Mst, 15)),
+            _Th2 = al_put(al_put(al_put(al_put(al_put(al_put(al_put(al_put(al_put(al_put(al_put(Mst, 0, ""), 1, #{}), 2, nil), 7, 0), 8, 0), 9, U2), 10, 0), 11, C2), 12, Tr2), 13, #{}), 15, _Th1),
+            xal_scan_loop(S, al_wrap((I + 1)), N, 0, nil, 0, 0, "", 0, D2, Ld2, To2, Refs, _Th2);
             false -> case ((Depth =:= al_wrap((Bdepth + 2))) andalso (Hst =:= 16)) of
                 true -> xal_scan_loop(
                     S,
@@ -790,7 +810,7 @@ xal_scan_close(S, I, N, Depth, Hst, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd, R
                         );
                         false -> case ((Depth =:= al_wrap((Bdepth + 1))) andalso
                             ((Hst =:= 9) orelse (Hst =:= 10) orelse (Hst =:= 12) orelse (Hst =:= 17))) of
-                            true -> {values, D2_1, Ld2_1, To2_1, Nmst_1} = xal_rec_form_def(Hkind, Hname, Pc, al_at(Mst, 7), 0, Mst, Defuns, Ldefuns, TopOrd),
+                            true -> {values, D2_1, Ld2_1, To2_1, Nmst} = xal_rec_form_def(Hkind, Hname, Pc, al_at(Mst, 7), 0, Mst, Defuns, Ldefuns, TopOrd),
                             xal_scan_loop(
                                 S,
                                 al_wrap((I + 1)),
@@ -805,7 +825,7 @@ xal_scan_close(S, I, N, Depth, Hst, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd, R
                                 Ld2_1,
                                 To2_1,
                                 Refs,
-                                Nmst_1
+                                Nmst
                             );
                             false -> case ((Depth =:= al_wrap((Bdepth + 2))) andalso ((Hst =:= 13) orelse (Hst =:= 14))) of
                                 true -> Cm = case (Hst =:= 14) of
@@ -831,7 +851,7 @@ xal_scan_close(S, I, N, Depth, Hst, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd, R
                                             al_put(Mst, 10, Cm)
                                         );
                                     false ->
-                                        {values, D2_2, Ld2_2, To2_2, Nmst_2} = xal_rec_form_def(Hkind, Hname, Pc, al_at(Mst, 7), 0, Mst, Defuns, Ldefuns, TopOrd),
+                                        {values, D2_2, Ld2_2, To2_2, Nmst_1} = xal_rec_form_def(Hkind, Hname, Pc, al_at(Mst, 7), 0, Mst, Defuns, Ldefuns, TopOrd),
                                         xal_scan_loop(
                                             S,
                                             al_wrap((I + 1)),
@@ -846,12 +866,12 @@ xal_scan_close(S, I, N, Depth, Hst, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd, R
                                             Ld2_2,
                                             To2_2,
                                             Refs,
-                                            Nmst_2
+                                            Nmst_1
                                         )
                                 end;
                                 false -> Nd = al_wrap((Depth - 1)),
                                 InDecl = ((Hst =:= 6) orelse (Hst =:= 7) orelse (Hst =:= 8)),
-                                Nmst_3 = case al_truthy(InDecl) of
+                                Nmst_2 = case al_truthy(InDecl) of
                                     true -> xal_push_decl_tok(Mst, ")");
                                     false -> Mst
                                 end,
@@ -885,7 +905,7 @@ xal_scan_close(S, I, N, Depth, Hst, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd, R
                                     Ldefuns,
                                     TopOrd,
                                     Refs,
-                                    Nmst_3
+                                    Nmst_2
                                 )
                             end
                         end
@@ -1162,7 +1182,7 @@ xal_scan_atom_head(S, E, N, Depth, Hst, Hkind, Hname, Pc, Defuns, Ldefuns, TopOr
                             Ldefuns,
                             TopOrd,
                             Nrefs,
-                            al_put(al_put(al_put(MstTr, 7, 0), 8, 0), 10, 0)
+                            al_put(al_put(al_put(al_put(MstTr, 7, 0), 8, 0), 10, 0), 14, 0)
                         )
                 end;
                 false -> case (Hst =:= 3) of
@@ -1234,7 +1254,22 @@ xal_scan_atom_head(S, E, N, Depth, Hst, Hkind, Hname, Pc, Defuns, Ldefuns, TopOr
                                         false -> MstTr
                                     end
                                 end,
-                                xal_scan_loop(S, E, N, Depth, nil, 4, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd, Nrefs, Nmst)
+                                xal_scan_loop(
+                                    S,
+                                    E,
+                                    N,
+                                    Depth,
+                                    nil,
+                                    4,
+                                    Hkind,
+                                    Hname,
+                                    Pc,
+                                    Defuns,
+                                    Ldefuns,
+                                    TopOrd,
+                                    Nrefs,
+                                    al_put(Nmst, 14, xal_t18c_scan_bor_bit(MstTr, al_wrap((Depth - Bdepth)), Pc, IsSym, Tok))
+                                )
                         end;
                         false -> case (Hst =:= 5) of
                             true -> case (al_truthy(IsSym) andalso (not (Tok =:= "nil")) andalso (not (Tok =:= "t"))) of
@@ -1409,7 +1444,8 @@ xal_scan_loop(S, I, N, Depth, Tq, Hst, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd
                         al_at(Mst, 9),
                         al_at(Mst, 11)
                     ),
-                    Dh16 = xal_finish_scan_decls(U2, C2, Mst),
+                    Mstb = al_put(Mst, 15, xal_t18c_mod_bor(CurMod, al_at(Mst, 1), al_at(Mst, 2), al_at(Mst, 15))),
+                    Dh16 = xal_finish_scan_decls(U2, C2, Mstb),
                     Tr2 = xal_flush_mod_refs(Mst),
                     al_vec([
                         D2,
@@ -1422,7 +1458,8 @@ xal_scan_loop(S, I, N, Depth, Tq, Hst, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd
                         Dh16,
                         U2,
                         C2,
-                        Tr2
+                        Tr2,
+                        al_at(Mstb, 15)
                     ]);
                 false ->
                     U2_1 = al_at(Mst, 9),
@@ -1439,7 +1476,8 @@ xal_scan_loop(S, I, N, Depth, Tq, Hst, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd
                         Dh16_1,
                         U2_1,
                         C2_1,
-                        al_at(Mst, 12)
+                        al_at(Mst, 12),
+                        al_at(Mst, 15)
                     ])
             end;
         false ->
@@ -1570,7 +1608,7 @@ xal_scan_sigs(Src) ->
         #{},
         nil,
         #{},
-        al_vec(["", #{}, nil, #{}, #{}, #{}, nil, 0, 0, #{}, 0, #{}, #{}, #{}])
+        al_vec(["", #{}, nil, #{}, #{}, #{}, nil, 0, 0, #{}, 0, #{}, #{}, #{}, 0, #{}])
     ).
 
 %% Pack ordered (name . arity) public definitions into binary [u32 slen, name, u32 arity] records.
@@ -1660,19 +1698,20 @@ xal_pack_imports_loop(Keys, SelfMods, Acc) ->
             end
     end.
 
-%% Compact cached signature summary vec (11 slots: top-ord, ext-cands, imports, decls-h16, uniq-bin, cap-bin, pruned-refs):
+%% Compact cached signature summary vec (12 slots: top-ord, ext-cands, imports, decls-h16, uniq-bin, cap-bin, pruned-refs, bor-bin):
 %% 0:size 1:mtime 2:sig-entry-hash 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin 10:pruned-refs-bin
+%% 11:bor-bin (Wave-T18 exported `&` borrow masks)
 %% Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
 % -spec xal_sig_scanner_ver() -> string().
 xal_sig_scanner_ver() ->
-    "xsg8-scan-v7".
+    "xsg8-scan-v8".
 
 %% Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries.
 % -spec xal_sig_entry_hash(string()) -> string().
 xal_sig_entry_hash(SrcHash16) ->
     xal_hash16_multi([xal_sig_scanner_ver(), SrcHash16]).
 
-%% Scan a source file inside a temporary arena and pack its 11-slot XSG8 cached signature summary vector.
+%% Scan a source file inside a temporary arena and pack its 12-slot XSG8 cached signature summary vector.
 % -spec xal_scan_summary(string(), any(), any(), string()) -> list().
 xal_scan_summary(Src, Sz, Mt, Hash16) ->
     % with-arena
@@ -1693,7 +1732,20 @@ xal_scan_summary(Src, Sz, Mt, Hash16) ->
     Cbin = xal_pack_ext_cands_loop(RefKeys, Defuns, Ldefuns, ModRaw, al_at(Sig, 10), nil),
     Pbin = xal_pack_pruned_refs_loop(RefKeys, Defuns, Ldefuns, ModRaw, al_at(Sig, 10), nil),
     Ibin = xal_pack_imports_loop(xal_sort_str_list(maps:keys(Imports)), SelfMods, nil),
-    al_vec([Sz, Mt, xal_sig_entry_hash(Hash16), HasStd, Tbin, Cbin, Ibin, Dbin, Ubin, CbinCaps, Pbin]).
+    al_vec([
+        Sz,
+        Mt,
+        xal_sig_entry_hash(Hash16),
+        HasStd,
+        Tbin,
+        Cbin,
+        Ibin,
+        Dbin,
+        Ubin,
+        CbinCaps,
+        Pbin,
+        xal_pack_u64_map(al_at(Sig, 11))
+    ]).
 
 %% Binary Sig Cache (_sigs_v8.bin, magic "XSG8": zero-decode-loop O(1) entry slicing!)
 %% Serialize sorted signature cache map entries into the XSG8 binary blob.
@@ -1718,6 +1770,7 @@ xal_enc_sig_entries(Keys, Cmap, Acc) ->
             Ubin = al_at(Ent, 8),
             Cpbin = al_at(Ent, 9),
             Pbin = al_at(Ent, 10),
+            Bbin = xal_t18c_sum_bor(Ent),
             A1 = [P | al_cons(bytes_u32(al_len(P)), Acc)],
             _Th1 = [bytes_u32(Hstd) | [H16 | [bytes_u64(Mt) | al_cons(bytes_u64(Sz), A1)]]],
             _Th2 = al_cons(bytes_u32(al_len(Tbin)), _Th1),
@@ -1734,7 +1787,9 @@ xal_enc_sig_entries(Keys, Cmap, Acc) ->
             _Th13 = al_cons(Cpbin, _Th12),
             _Th14 = al_cons(bytes_u32(al_len(Pbin)), _Th13),
             _Th15 = al_cons(Pbin, _Th14),
-            xal_enc_sig_entries(al_cdr(Keys), Cmap, _Th15)
+            _Th16 = al_cons(bytes_u32(al_len(Bbin)), _Th15),
+            _Th17 = al_cons(Bbin, _Th16),
+            xal_enc_sig_entries(al_cdr(Keys), Cmap, _Th17)
     end.
 
 %% Atomically write and HMAC-sign the _sigs_v8.bin (XSG8) signature cache file.
@@ -1789,12 +1844,16 @@ xal_dec_sig_entries(Buf, Pos, N, Rem, Cmap) ->
             P0 = al_wrap((Cp1 + 4)),
             Pbin = xal_read_slice_at(Buf, P0, Pl, "XSG8 pruned-refs"),
             P2 = al_wrap((P0 + Pl)),
+            Bl = xal_read_u32_at(Buf, P2),
+            B0 = al_wrap((P2 + 4)),
+            Bbin = xal_read_slice_at(Buf, B0, Bl, "XSG8 borrows"),
+            B1 = al_wrap((B0 + Bl)),
             xal_dec_sig_entries(
                 Buf,
-                P2,
+                B1,
                 N,
                 al_wrap((Rem - 1)),
-                al_put(Cmap, P, al_vec([Sz, Mt, H16, Hstd, Tbin, Cbin, Ibin, Dbin, Ubin, Cpbin, Pbin]))
+                al_put(Cmap, P, al_vec([Sz, Mt, H16, Hstd, Tbin, Cbin, Ibin, Dbin, Ubin, Cpbin, Pbin, Bbin]))
             )
         end
     end.
@@ -1813,7 +1872,12 @@ xal_load_sig_cache(Key, CachePath) ->
                 false -> Cnt = xal_read_u32_at(Buf, 4),
                 case ((Cnt < 0) orelse (Cnt > 1000000)) of
                     true -> error("Invalid XSG8 sig cache entry count");
-                    false -> xal_dec_sig_entries(Buf, 8, al_len(Buf), Cnt, #{})
+                    false ->
+                        R = al_try(fun() -> xal_dec_sig_entries(Buf, 8, al_len(Buf), Cnt, #{}) end),
+                        case (al_at(R, 0) =:= ok) of
+                            true -> al_at(R, 1);
+                            false -> #{}
+                        end
                 end
             end
         end
@@ -1833,9 +1897,26 @@ xal_fmt_extern_items(Xs, Acc) ->
                 true ->
                     Ar = al_car(V),
                     Rest = al_cdr(V),
-                    case (is_list(Rest) andalso Rest =/= []) of
-                        true -> bytes_concat(["(", Nm, " ", al_str(Ar), " ", al_str(al_car(Rest)), " . ", al_str(al_cdr(Rest)), ")"]);
-                        false -> bytes_concat(["(", Nm, " ", al_str(Ar), " . ", al_str(Rest), ")"])
+                    case ((is_list(Rest) andalso Rest =/= []) andalso al_pairp(al_cdr(Rest))) of
+                        true -> bytes_concat(
+                            [
+                                "(",
+                                Nm,
+                                " ",
+                                al_str(Ar),
+                                " ",
+                                al_str(al_car(Rest)),
+                                " ",
+                                al_str(al_car(al_cdr(Rest))),
+                                " . ",
+                                al_str(al_cdr(al_cdr(Rest))),
+                                ")"
+                            ]
+                        );
+                        false -> case (is_list(Rest) andalso Rest =/= []) of
+                            true -> bytes_concat(["(", Nm, " ", al_str(Ar), " ", al_str(al_car(Rest)), " . ", al_str(al_cdr(Rest)), ")"]);
+                            false -> bytes_concat(["(", Nm, " ", al_str(Ar), " . ", al_str(Rest), ")"])
+                        end
                     end;
                 false -> bytes_concat(["(", Nm, " . ", al_str(V), ")"])
             end,
@@ -4897,7 +4978,11 @@ xal_link_xao_objects_with_thresh_staged(Objs, OutElf, BssSize, Workers, VeneerTh
                                 case xal_verify_uniq_links(iobjs) of
                                     AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                                     _ ->
-                                        xal_verify_cap_links(iobjs)
+                                        case xal_verify_borrow_links(iobjs) of
+                                            AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                            _ ->
+                                                xal_verify_cap_links(iobjs)
+                                        end
                                 end
                         end
                     ), tlay(xal_p1_layout_text(iobjs, 'is-a64', VeneerThresh)), fail_if(al_at(tlay, 12)), toffs_map(al_at(tlay, 0)), init_syms(al_at(tlay, 1)), init_off(al_at(tlay, 2)), sym_va1(al_at(tlay, 4)), rt_iobjs(al_at(tlay, 5)), nonrt_iobjs(al_at(tlay, 6)), obj_vmaps(al_at(tlay, 7)), obj_vlists(al_at(tlay, 8)), init_vmap(al_at(tlay, 9)), init_vlist(al_at(tlay, 10)), codeend(al_at(tlay, 11)), dataoff(
@@ -5251,6 +5336,11 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_try(Thunk) ->
+    try {al_vec, [ok, Thunk()]}
+    catch _:Reason -> {al_vec, [err, Reason]}
+    end.
 
 al_pairp([_ | _]) -> true;
 al_pairp(_) -> false.

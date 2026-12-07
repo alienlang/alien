@@ -3334,6 +3334,7 @@ pub fn xar_run_self_test() -> Val {
     } else {
         let _pf = xar_preflight_td(td);
         let t0 = sys_time_ns();
+        let t18c_ok = xar_st_t18c_borrows();
         let argv0 = head(sys_argv());
         let self_exe = (if (stringp(argv0) && (string_find(argv0, "/", 0) >= 0)) { argv0 } else { "/proc/self/exe" });
         let order = vec![
@@ -3393,8 +3394,9 @@ pub fn xar_run_self_test() -> Val {
         let pids = xar_st_spawn_workers(self_(), self_exe, td, 6, None);
         let (rem, pend, active) = xar_st_dispatch_init(pids, order, 0, HashMap::new());
         let rmap = xar_st_pool_loop(rem, pend, 6, HashMap::new(), active);
-        let (all_ok, nskip) = xar_st_collect(1, 52, td, rmap, true, 0);
+        let (all_ok0, nskip) = xar_st_collect(1, 52, td, rmap, true, 0);
         let ms = xar_format_ms((sys_time_ns() - t0));
+        let all_ok = (if al_truthy(&(all_ok0)) { t18c_ok } else { None });
         print(concat("SUMMARY: ", (if al_truthy(&(all_ok)) { "all checks PASS" } else { "FAIL present" }), "; SKIP=", nskip.to_string(), " optional-tool checks skipped (not counted as PASS)"));
         xar_rm_temp_dir(td);
         print(concat("SELF-TEST ", (if al_truthy(&(all_ok)) { "ALL PASSED" } else { "FAILED" }), " in ", ms, " ms"));

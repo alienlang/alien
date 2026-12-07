@@ -1972,6 +1972,7 @@
        (if (equal vk "vec")
          (xa-gtyp-raw-eval (nth 1 pr) tmap st0 (cons (list 10 vk vn) kstk))
          (xa-gtyp-raw-cont (xa-gtyp-mk-vn vk (xa-vecn-packed-elem vk) vn) tmap st0 kstk))))
+    ((xa-bor-type-p rawt) (xa-gtyp-raw-eval (xa-bor-erase rawt) tmap st0 kstk))
     ((xa-rec-type-p rawt) (xa-gtrec-raw-start rawt tmap st0 kstk))
     ((xa-type-is-unique-p rawt)
      (let ((ubase (xa-type-unique-base rawt)))
@@ -2248,7 +2249,7 @@
          (xa-gtyp-resolve-ev (car args) subst (cons (list 0 (car d) (nth 1 d) nil (cdr args) lits) kstk) (+ n 1))))
       ((and (pairp d) (equal (car d) "h") (pairp (xa-nth-safe 2 d)))
        (let ((lits (nth 2 d)))
-         (xa-gtyp-resolve-ev (car lits) subst (cons (list 8 (nth 1 d) nil (cdr lits)) kstk) (+ n 1))))
+         (xa-gtyp-resolve-ev (car lits) subst (cons (list 8 (nth 1 d) nil (cdr lits) (xa-gtyp-het-obl d)) kstk) (+ n 1))))
       ((and (pairp d) (equal (car d) "values") (pairp (nth 1 d)))
        (let ((ts (nth 1 d))
              (expl (xa-nth-safe 2 d)))
@@ -2332,8 +2333,8 @@
          (let ((ndone (cons val (nth 2 fr)))
                (todo (nth 3 fr)))
            (if (null todo)
-             (xa-gtyp-resolve-cont (list "h" (nth 1 fr) (reverse ndone)) subst rem n)
-             (xa-gtyp-resolve-ev (car todo) subst (cons (list 8 (nth 1 fr) ndone (cdr todo)) rem) n))))))))
+             (xa-gtyp-resolve-cont (xa-gtyp-mk-h (nth 1 fr) (reverse ndone) (nth 4 fr)) subst rem n)
+             (xa-gtyp-resolve-ev (car todo) subst (cons (list 8 (nth 1 fr) ndone (cdr todo) (nth 4 fr)) rem) n))))))))
 
 ;; Deeply resolves every type term in a list under `subst`.
 (def xa-gtyp-resolve-list (xs subst acc)
@@ -2513,13 +2514,45 @@
       (t nil))))
 
 ;; Type of a heterogeneous `(list ...)` literal: `("h" "list" ds)` records its distinct element types `ds` so
-;; the literal can still flow into a closed-union element type such as `(list (or i64 str))`. It stays the
-;; element-less `("h" "list")` past `xa-gtyp-or-lim` distinct types or when an element type is not closed
+;; the literal can still flow into a closed-union element type such as `(list (or i64 str))`. It stays
+;; element-less past `xa-gtyp-or-lim` distinct types or when an element type is not closed
 ;; (`xa-gtyp-het-closed-p`), so `ds` never holds a variable, skolem or function type that the instantiation,
-;; generalization, erasure and effect-binding walkers would have to rewrite.
+;; generalization, erasure and effect-binding walkers would have to rewrite. An element-less literal still records
+;; the resolved element types owing a negative effect claim as `("h" "list" nil obl)`, so the list owes them too.
 (def xa-gtyp-mk-het-list (ts subst)
   (let ((ds (xa-gtyp-het-distinct ts subst nil 0)))
-    (if (null ds) (list "h" "list") (list "h" "list" ds))))
+    (if (null ds) (xa-gtyp-mk-h "list" nil (xa-gtyp-het-obl-collect ts subst nil)) (list "h" "list" ds))))
+
+;; Heterogeneous container type `("h" ctor ds obl)` with recorded element types `ds` and obligated element types
+;; `obl` (`xa-gtyp-mk-het-list`), dropping empty trailing slots so a list owing nothing keeps its old shape.
+(def xa-gtyp-mk-h (ctor ds obl)
+  (cond
+    ((pairp obl) (list "h" ctor (if (pairp ds) ds nil) obl))
+    ((pairp ds) (list "h" ctor ds))
+    (t (list "h" ctor))))
+
+;; Obligation slot (slot 3) of a heterogeneous type: the element types owing a negative effect claim, else nil.
+(def xa-gtyp-het-obl (h)
+  (let ((o (xa-nth-safe 3 h)))
+    (if (pairp o) o nil)))
+
+;; Distinct resolved element types of `ts` that owe a negative effect claim at any depth (`xa-gtyp-eff-claim-neg-p`,
+;; which reads a nested obligated list through its slot 3), appended to `acc`.
+(def xa-gtyp-het-obl-collect (ts subst acc)
+  (if (null ts)
+    (reverse acc)
+    (let ((d (xa-gtyp-deref (car ts) subst)))
+      (if (xa-gtyp-eff-claim-neg-p d subst)
+        (let ((r (xa-gtyp-resolve-eval d subst nil)))
+          (xa-gtyp-het-obl-collect (cdr ts) subst (if (xa-gtyp-or-member-p r acc) acc (cons r acc))))
+        (xa-gtyp-het-obl-collect (cdr ts) subst acc)))))
+
+;; Union of two obligation slots (`xa-gtyp-het-obl`), keeping the order of `a` then the new members of `b`.
+(def xa-gtyp-het-obl-union (a b)
+  (cond
+    ((null b) a)
+    ((xa-gtyp-or-member-p (car b) a) (xa-gtyp-het-obl-union a (cdr b)))
+    (t (xa-gtyp-het-obl-union (xa-append-fast a (list (car b))) (cdr b)))))
 
 ;; Collects the distinct (`equal`) dereferenced element types of a heterogeneous list literal, or `nil` once
 ;; more than `xa-gtyp-or-lim` of them turn up or one of them is not closed.
@@ -2550,6 +2583,7 @@
          (let* ((s1 (xa-rev-prepend (nth 2 t0) rem))
                 (lits (xa-nth-safe 3 t0)))
            (xa-gtyp-het-closed-p (if (pairp lits) (xa-rev-prepend lits s1) s1) subst (+ n 1))))
+        ((and (equal (car t0) "h") (pairp (xa-gtyp-het-obl t0))) nil)
         ((equal (car t0) "h")
          (let ((lits (xa-nth-safe 2 t0)))
            (xa-gtyp-het-closed-p (if (pairp lits) (xa-rev-prepend lits rem) rem) subst (+ n 1))))
@@ -2579,11 +2613,16 @@
     (xa-gtyp-or-elem-type-p (xa-gtyp-deref (car (nth 2 g)) subst) subst)))
 
 ;; Branch join of two heterogeneous list types: the result records the element types of both sides, or none
-;; when either side records none.
+;; when either side records none; then it owes the obligations of both sides (slot 3, or a side's own recorded
+;; obligated element types).
 (def xa-gtyp-het-list-join (h1 h2 subst)
   (if (and (xa-gtyp-het-list-elems-p h1) (xa-gtyp-het-list-elems-p h2))
     (xa-gtyp-mk-het-list (xa-append-fast (nth 2 h1) (nth 2 h2)) subst)
-    (list "h" "list")))
+    (xa-gtyp-mk-h "list" nil (xa-gtyp-het-obl-union (xa-gtyp-het-own-obl h1 subst) (xa-gtyp-het-own-obl h2 subst)))))
+
+;; Obligations a heterogeneous type owes: its slot 3, or the obligated members of its recorded element types.
+(def xa-gtyp-het-own-obl (h subst)
+  (xa-gtyp-het-obl-union (xa-gtyp-het-obl h) (xa-gtyp-het-obl-collect (xa-gtyp-het-elems h) subst nil)))
 
 ;; Element types a heterogeneous literal type `("h" ctor elems)` carries (one per literal slot or distinct closed
 ;; set from `xa-gtyp-mk-het-list`), or `nil` when it carries none (an `append` result or non-closed element).

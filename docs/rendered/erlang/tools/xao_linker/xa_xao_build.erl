@@ -3212,12 +3212,16 @@ xal_dup_sym_fn(Sym) ->
     false -> 5
 end, al_len(Sym))).
 
-%% Two definers of one COMDAT symbol must export the same capability and uniqueness masks for it.
+%% Two definers of one COMDAT symbol must export the same capability, uniqueness and (Wave-T18) borrow masks for it.
 % -spec xal_comdat_agree_p(string(), list(), list()) -> boolean().
 xal_comdat_agree_p(Sym, A, B) ->
     Fn = xal_dup_sym_fn(Sym),
-    ((maps:get(Fn, xal_unpack_u64_map(al_at(A, 18)), nil) =:= maps:get(Fn, xal_unpack_u64_map(al_at(B, 18)), nil)) andalso
-        (maps:get(Fn, xal_unpack_u64_map(al_at(A, 16)), nil) =:= maps:get(Fn, xal_unpack_u64_map(al_at(B, 16)), nil))).
+    case al_truthy(xal_t18c_comdat_bor_agree_p(Fn, A, B)) of
+        true ->
+            ((maps:get(Fn, xal_unpack_u64_map(al_at(A, 18)), nil) =:= maps:get(Fn, xal_unpack_u64_map(al_at(B, 18)), nil)) andalso
+                (maps:get(Fn, xal_unpack_u64_map(al_at(A, 16)), nil) =:= maps:get(Fn, xal_unpack_u64_map(al_at(B, 16)), nil)));
+        false -> nil
+    end.
 
 %% Wave-T15 (Section 3.6): two definers of one COMDAT symbol fold only when both record a generated-body identity
 %% for it and the identities are equal; a missing or differing identity is a link error, never a fold. The compiler

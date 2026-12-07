@@ -1171,3 +1171,69 @@
            (xae-xat-audit-form expr (map) smap nil)
            "")
          (xae-eval-nt expr nil genv))))))
+
+;;; ---- Wave-T18 Pillar C: `&` borrow parameter types
+;;; A borrow qualifier is static (the compiler checks its rules and erases it); alien-eval enforces no affine rules
+;;; (as for `!`), so it validates the base type and erases `&` from every top-level and module `def` / `def-` parameter
+;;; before the pipeline runs. A borrow type anywhere else stays and is rejected as an unknown type.
+
+;; True for an exact borrow head name (lowercased), never a prefix: `&rest` and `&open` are not borrows.
+(def xae-t18c-bor-head-p ((s str)) -> bool
+  (or (equal s "&vec") (equal s "&map") (equal s "&record") (equal s "&strbuf") (equal s "&i64-vec")
+      (equal s "&f64-vec") (equal s "&f32-vec") (equal s "&i32-vec") (equal s "&u8-vec")))
+
+;; The base type of a borrow type (`(&vec T)` -> `(vec T)`, `&strbuf` -> `strbuf`); any other type unchanged.
+(def xae-t18c-erase-type (ty)
+  (cond
+    ((and (symbolp ty) (not (null ty)) (xae-t18c-bor-head-p (string-downcase (str ty))))
+     (sym (sub (str ty) 1 (len (str ty)))))
+    ((and (pairp ty) (symbolp (car ty)) (not (null (car ty))) (xae-t18c-bor-head-p (string-downcase (str (car ty)))))
+     (cons (sym (sub (str (car ty)) 1 (len (str (car ty))))) (cdr ty)))
+    (t ty)))
+
+;; A parameter list with the top-level type of every `(name Type ...)` parameter erased.
+(def xae-t18c-erase-params (ps acc)
+  (if (not (pairp ps))
+    (xae-rev-append-tail acc ps)
+    (let ((p (car ps)))
+      (xae-t18c-erase-params (cdr ps)
+        (cons (if (and (pairp p) (pairp (cdr p))) (cons (car p) (cons (xae-t18c-erase-type (car (cdr p))) (cdr (cdr p)))) p)
+              acc)))))
+
+;; Reverses `acc` in front of an (improper) tail.
+(def xae-rev-append-tail (acc tail)
+  (if (null acc) tail (xae-rev-append-tail (cdr acc) (cons (car acc) tail))))
+
+;; One top-level form with borrow parameter types erased: a `def` / `def-` (or long-form alias) has its parameter list
+;; rewritten, a `(module ...)` has its body rewritten, anything else is unchanged.
+(def xae-t18c-erase-form (f)
+  (if (not (and (pairp f) (symbolp (car f)) (not (null (car f))) (pairp (cdr f))))
+    f
+    (let ((h (string-downcase (str (car f)))))
+      (cond
+        ((and (or (equal h "def") (equal h "def-") (equal h "defun") (equal h "defun-local")) (pairp (cdr (cdr f))))
+         (cons (car f) (cons (car (cdr f)) (cons (xae-t18c-erase-params (car (cdr (cdr f))) nil) (cdr (cdr (cdr f)))))))
+        ((equal h "module") (cons (car f) (cons (car (cdr f)) (xae-t18c-erase-forms (cdr (cdr f)) nil))))
+        (t f)))))
+
+;; Every top-level form with borrow parameter types erased (`xae-eval-program` runs it first).
+(def xae-t18c-erase-forms (forms acc)
+  (if (not (pairp forms))
+    (xae-rev-append-tail acc forms)
+    (xae-t18c-erase-forms (cdr forms) (cons (xae-t18c-erase-form (car forms)) acc))))
+
+;; Wave-T18 evaluator suite ("t18c"): `&` borrow parameters (top level, `def-`, inside a module, `&record`) are
+;; validated, erased and evaluated with value semantics, including a lent value read after an update of its owner.
+(def xae-test-t18c () (!io !fs !net !exec !actors !jit !try)
+  (and
+    (xae-assert-run "t18c-borrow-params"
+      "(def rd ((v (&vec i64)) (s &strbuf) (m (&map str i64)) (p &i64-vec)) -> i64
+         (+ (len v) (+ (strbuf-len s) (+ (map-get-or m \"k\" 0) (i64-vec-ref p 0)))))
+       (def- two ((a (&vec i64)) (b (&vec i64))) -> i64 (+ (len a) (len b)))
+       (module mb (export run) (def run ((r (&record (:a i64)))) -> i64 (get r ':a)))
+       (import mb :as m)
+       (let* ((v (vec 1 2 3)) (n (rd v (strbuf-push-str! (strbuf-new 4) \"ab\") (map \"k\" 5) (i64-vec-make 2 7)))
+              (w (vec-set v 0 9)))
+         (list n (two v w) (at v 0) (at w 0) (m/run (map ':a 4))))"
+      (list 17 6 1 9 4)
+      (xae-make-env))))

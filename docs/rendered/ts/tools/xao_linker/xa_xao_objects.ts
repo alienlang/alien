@@ -1950,7 +1950,9 @@ export function xalBuildObjFull(objId: string, initSym: unknown, isRt: boolean, 
     null,
     (al_truthy(isA64) ? true : null),
     ((btbl === null) ? "" : xalPackBtblLoop(btbl, cmap, clen, null)),
-    userTextEnd
+    userTextEnd,
+    "",
+    ""
   ]);
 }
 
@@ -2022,10 +2024,14 @@ export function xalEncodeXao2(obj: readonly unknown[]): string {
   );
   const ute = ((al_len(obj) > 24n) ? al_at(obj, 24n) : null);
   const uteU32 = ((ute === null) ? 4294967295n : ute);
+  const be = xalT18cObjBexp(obj);
+  const bc = xalT18cObjBchk(obj);
+  const is8 = (al_bool((al_len(be) > 0n)) || al_bool((al_len(bc) > 0n)));
+  const secs8 = (al_truthy(is8) ? xalRevAppend(reverse(secs), [be, bc]) : secs);
   return bytesConcat(
     cons(
-      "XAO7",
-      cons(bytesU32(flags), xalRevAppend(xalU32LensRev(secs, null), cons(bytesU32(uteU32), secs)))
+      (al_truthy(is8) ? "XAO8" : "XAO7"),
+      cons(bytesU32(flags), xalRevAppend(xalU32LensRev(secs8, null), cons(bytesU32(uteU32), secs8)))
     )
   );
 }
@@ -2158,21 +2164,28 @@ function xalXao7Slices(raw: string, pv: readonly unknown[], i: bigint, end: bigi
   }
 }
 
-/** Validate XAO7 magic, section lengths, user_text_end, and alignment, and slice a cached binary into a 25-slot XaoObject. */
+/**
+ * Validate XAO7 / XAO8 magic, section lengths, user_text_end, and alignment, and slice a cached binary into a 27-slot
+ * XaoObject. An `XAO8` object (Wave-T18) carries two more sections, the borrow masks `bexp` / `bchk` (slots 25 and
+ * 26); an `XAO7` object decodes with both empty.
+ */
 export function xalDecodeXao2(raw: string): unknown {
   const n = al_len(raw);
-  if (((n < 92n) || (!(al_truthy(stringEqAt(raw, 0n, "XAO7")))))) {
+  const is8 = xalT18cXao8P(raw);
+  const hdr = (al_truthy(is8) ? 100n : 92n);
+  const last = (al_truthy(is8) ? 22n : 20n);
+  if (((n < hdr) || (!(al_truthy(is8) || al_truthy(stringEqAt(raw, 0n, "XAO7")))))) {
     throw new Error("Invalid XAO7 magic or truncated header");
   } else {
     const flags = bytesU32At(raw, 4n);
     const isA64 = al_bool((!((flags & 16n) === 0n)));
-    const pv = xalXao7Bounds(raw, xalXao7SecNames(), 8n, 92n, null);
+    const pv = xalXao7Bounds(raw, (al_truthy(is8) ? xalT18cXao8SecNames() : xalXao7SecNames()), 8n, hdr, null);
     const lId = al_wrap((al_at(pv, 1n) - al_at(pv, 0n)));
     const lTb = al_wrap((al_at(pv, 3n) - al_at(pv, 2n)));
     const lCb = al_wrap((al_at(pv, 6n) - al_at(pv, 5n)));
     const lTr = al_wrap((al_at(pv, 11n) - al_at(pv, 10n)));
     const lCr = al_wrap((al_at(pv, 12n) - al_at(pv, 11n)));
-    const uteRaw = bytesU32At(raw, 88n);
+    const uteRaw = bytesU32At(raw, al_wrap((hdr - 4n)));
     const ute = ((uteRaw === 4294967295n) ? null : uteRaw);
     if ((!((flags & -32n) === 0n))) {
       throw new Error("Malformed XAO7 flags");
@@ -2182,7 +2195,7 @@ export function xalDecodeXao2(raw: string): unknown {
       throw new Error("Malformed XAO7 AArch64 .text length (not a multiple of 4)");
     } else if (((!((lTr & 7n) === 0n)) || (!((lCr & 7n) === 0n)))) {
       throw new Error("Malformed XAO7 relocation table length");
-    } else if ((!(al_at(pv, 20n) === n))) {
+    } else if ((!(al_at(pv, last) === n))) {
       throw new Error("Corrupted XAO7 payload length mismatch");
     } else if (((!(ute === null)) &&
       ((ute < 0n) || (ute > lTb) || (al_truthy(isA64) && (!((ute & 3n) === 0n)))))) {
@@ -2191,6 +2204,8 @@ export function xalDecodeXao2(raw: string): unknown {
       throw new Error("Malformed XAO7 cchk section");
     } else if ((!(al_truthy(xalValidateBtblBin(raw, al_at(pv, 19n), al_at(pv, 20n), lCb))))) {
       throw new Error("Malformed XAO7 btbl section");
+    } else if ((al_truthy(is8) && (!(al_truthy(xalT18cBorSecsOk(raw, pv)))))) {
+      throw new Error("Malformed XAO8 borrow-mask section");
     } else {
       return [vec(...(cons(
         xalSliceOpt(raw, al_at(pv, 0n), al_at(pv, 1n)),
@@ -2203,7 +2218,9 @@ export function xalDecodeXao2(raw: string): unknown {
               al_bool((!((flags & 8n) === 0n))),
               isA64,
               xalSliceOpt(raw, al_at(pv, 19n), al_at(pv, 20n)),
-              ute
+              ute,
+              (al_truthy(is8) ? xalSliceOpt(raw, al_at(pv, 20n), al_at(pv, 21n)) : ""),
+              (al_truthy(is8) ? xalSliceOpt(raw, al_at(pv, 21n), al_at(pv, 22n)) : "")
             ])
           )
         )
@@ -2507,7 +2524,9 @@ export function xalSerializeXao1(obj: readonly unknown[]): string {
   const a14b = xalSerBtblLoop(bt, 0n, al_len(bt), a14);
   const a14t = ((ute === null) ? a14b : cons(("USER_TEXT_END " + al_str(ute) + "\n"), a14b));
   const a14u = xalSerUniqLinesLoop("UNIQ_EXPORT", ue, 0n, al_len(ue), a14t);
-  const a14c = xalSerUniqLinesLoop("UNIQ_CHECKED", uc, 0n, al_len(uc), a14u);
+  const a14c0 = xalSerUniqLinesLoop("UNIQ_CHECKED", uc, 0n, al_len(uc), a14u);
+  const a14bx = xalSerUniqLinesLoop("UNIQ_BORROW", xalT18cObjBexp(obj), 0n, al_len(xalT18cObjBexp(obj)), a14c0);
+  const a14c = xalSerUniqLinesLoop("UNIQ_BORROW_CHECKED", xalT18cObjBchk(obj), 0n, al_len(xalT18cObjBchk(obj)), a14bx);
   const a14ce = xalSerUniqLinesLoop("CAP_EXPORT", ce, 0n, al_len(ce), a14c);
   const a14cc = xalSerUniqLinesLoop("CAP_CHECKED", cc, 0n, al_len(cc), a14ce);
   const a14ee = (al_truthy(ee) ? cons("EFF_ESCAPE 1\n", a14cc) : a14cc);
@@ -2831,7 +2850,7 @@ export function xalXao1Finish(st: readonly unknown[], sawEnd: boolean): unknown 
   } else {
     const obj0 = xalBuildObjFull(objId, initSym, null, tb, tdefs, trels, gb, gdefs, mb, mdefs, cb, cdefs, crels, exps, isA64, btbl, ute);
     const obj1 = mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(obj0, 16n, xalPackU64Map(al_at(st, 17n))), 17n, xalPackU64Map(al_at(st, 18n))), 18n, xalPackU64Map(al_at(st, 19n))), 19n, xalPackU64Map(al_at(st, 20n))), 20n, al_at(st, 21n)), 21n, al_at(st, 22n));
-    return [obj1, null];
+    return [mapPut(mapPut(obj1, 25n, xalPackU64Map(al_at(st, 30n))), 26n, xalPackU64Map(al_at(st, 31n))), null];
   }
 }
 
@@ -3020,6 +3039,10 @@ export function xalXao1Line(text: string, l0: bigint, l1: bigint, lineno: bigint
     return xalXao1MaskLine(text, r0, l1, lineno, st, 17n, tag, true, null);
   } else if (al_equal(tag, "UNIQ_CHECKED")) {
     return xalXao1MaskLine(text, r0, l1, lineno, st, 18n, tag, null, null);
+  } else if (al_equal(tag, "UNIQ_BORROW")) {
+    return xalXao1MaskLine(text, r0, l1, lineno, st, 30n, tag, true, null);
+  } else if (al_equal(tag, "UNIQ_BORROW_CHECKED")) {
+    return xalXao1MaskLine(text, r0, l1, lineno, st, 31n, tag, null, null);
   } else if (al_equal(tag, "CAP_EXPORT")) {
     return xalXao1MaskLine(text, r0, l1, lineno, st, 19n, tag, true, null);
   } else if (al_equal(tag, "CAP_CHECKED")) {
@@ -3120,7 +3143,9 @@ export function xalParseXao1(text: string): unknown {
     null,
     null,
     null,
-    null
+    null,
+    new Map(),
+    new Map()
   ]);
     return [obj, err];
   })();

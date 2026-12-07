@@ -916,19 +916,25 @@ end, Dead);
     end.
 
 %% Joins uniqueness ownership results across control-flow branches: preserves `'ufresh` only when both
-%% reachable branches yield the same `!T`.
+%% reachable branches yield the same `!T`; a borrowed (`ubor`) arm makes the whole join borrowed.
 xa_uq_join_vals(V1, V2) ->
-    case (V1 =:= err) of
-        true -> V2;
-        false -> case (V2 =:= err) of
-            true -> V1;
-            false -> case ((is_list(V1) andalso V1 =/= []) andalso
-                (is_list(V2) andalso V2 =/= []) andalso
-                (al_car(V1) =:= ufresh) andalso
-                (al_car(V2) =:= ufresh) andalso
-                (al_nth(1, V1) =:= al_nth(1, V2))) of
-                true -> V1;
-                false -> shared
+    case al_truthy(xa_bor_val_p(V1)) of
+        true -> V1;
+        false -> case al_truthy(xa_bor_val_p(V2)) of
+            true -> V2;
+            false -> case (V1 =:= err) of
+                true -> V2;
+                false -> case (V2 =:= err) of
+                    true -> V1;
+                    false -> case ((is_list(V1) andalso V1 =/= []) andalso
+                        (is_list(V2) andalso V2 =/= []) andalso
+                        (al_car(V1) =:= ufresh) andalso
+                        (al_car(V2) =:= ufresh) andalso
+                        (al_nth(1, V1) =:= al_nth(1, V2))) of
+                        true -> V1;
+                        false -> shared
+                    end
+                end
             end
         end
     end.
@@ -1103,7 +1109,7 @@ xa_uq_eval_ro_upd(Hn, Args, Tidx, Env, Dead, Uid, Kstk, State) ->
         true -> Kstk;
         false -> al_cons(['chk-borrows', Bs], Kstk)
     end,
-    K2 = al_cons(['ro-upd-done', Env, xa_air_l_ro_upd_base(Hn)], K3),
+    K2 = al_cons(['ro-upd-done', Env, xa_air_l_ro_upd_base(Hn), Hn], K3),
     xa_uq_eval_ro_args_loop(Ro, Env, Dead, Uid, al_cons(['ro-upd-target', Targ, Env], K2), State).
 
 %% Maps an in-place container updater (`*-vec-set`, `f64-vec-axpy`, `map-put`, `map-del`, `put`) to the `!T`
@@ -1166,8 +1172,12 @@ xa_uq_sym_readable_ent(Nm, BorrowP, Env, Dead) ->
         false ->
             Ent = al_cdr(Hit),
             Ubase = al_nth(0, Ent),
-            case (Ubase =:= nil orelse Ubase =:= []) of
-                true -> shared;
+            case ((Ubase =:= nil orelse Ubase =:= []) orelse al_truthy(xa_bor_slot_p(Ubase))) of
+                true ->
+                    case (Ubase =:= nil orelse Ubase =:= []) of
+                        true -> shared;
+                        false -> xa_bor_read(Nm, Ubase, al_nth(3, Ent), BorrowP, Env)
+                    end;
                 false ->
                     Vbld = al_nth(1, Ent),
                     Vbad = al_nth(2, Ent),
@@ -1188,11 +1198,12 @@ end ++ Nm));
             end
     end.
 
-%% Tests whether a function's parameter-uniqueness list contains at least one `!T` parameter.
+%% Tests whether a function's parameter-uniqueness list contains at least one `!T` parameter (a base string; a
+%% `(bor . base)` borrow slot never counts, so a borrowing function stays first-class and host-callable).
 xa_uq_any_nonnull_p(Xs) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> nil;
-        false -> case al_null(al_null(al_car(Xs))) of
+        false -> case is_list(al_car(Xs)) of
             true -> true;
             false -> xa_uq_any_nonnull_p(al_cdr(Xs))
         end
@@ -1415,8 +1426,8 @@ xa_uq_eval_form(Hn, Args, BorrowP, Env, Dead, Uid, Kstk, State) ->
                                                                 xa_uq_cont(shared, Dead, Uid, Kstk, State);
                                                                 false -> case ((Hn =:= "catch-return") orelse (Hn =:= "return-val") orelse (Hn =:= "values")) of
                                                                     true -> case (Hn =:= "return-val") of
-                                                                        true -> xa_uq_eval_fn_args(Args, 0, nil, nil, Env, Dead, Uid, al_cons(['ret-err'], Kstk), State);
-                                                                        false -> xa_uq_eval_fn_args(Args, 0, nil, nil, Env, Dead, Uid, al_cons(['drop-shared', Env], Kstk), State)
+                                                                        true -> xa_uq_eval_fn_args(Args, 0, nil, Hn, Env, Dead, Uid, al_cons(['ret-err'], Kstk), State);
+                                                                        false -> xa_uq_eval_fn_args(Args, 0, nil, Hn, Env, Dead, Uid, al_cons(['drop-shared', Env], Kstk), State)
                                                                     end;
                                                                     false -> xa_uq_eval_call(Hn, Args, BorrowP, Env, Dead, Uid, Kstk, State)
                                                                 end
@@ -1662,22 +1673,26 @@ xa_uq_eval_setq(Args, Env, Dead, Uid, Kstk, State) ->
                 case ((xa_uq_env_adepth(Env) > 0) andalso
                     ((Hit =:= nil orelse Hit =:= []) orelse (al_nth(2, al_cdr(Hit)) < xa_uq_env_adepth(Env)))) of
                     true -> error("with-arena forbids mutating outer/global state");
-                    false -> case ((not (Hit =:= nil orelse Hit =:= [])) andalso (not al_null(al_nth(0, al_cdr(Hit))))) of
-                        true -> error(("Uniqueness error: cannot assign to unique variable " ++ Vn));
-                        false -> case al_pairp(al_cdr(Args)) of
-                            true -> xa_uq_eval(al_nth(1, Args), nil, Env, Dead, Uid, al_cons(['drop-shared', Env], Kstk), State);
-                            false -> xa_uq_cont(shared, Dead, Uid, Kstk, State)
+                    false -> case ((not (Hit =:= nil orelse Hit =:= [])) andalso al_truthy(xa_bor_slot_p(al_nth(0, al_cdr(Hit))))) of
+                        true -> xa_bor_err_slot(Vn, al_nth(0, al_cdr(Hit)), "be assigned");
+                        false -> case ((not (Hit =:= nil orelse Hit =:= [])) andalso (not al_null(al_nth(0, al_cdr(Hit))))) of
+                            true -> error(("Uniqueness error: cannot assign to unique variable " ++ Vn));
+                            false -> case al_pairp(al_cdr(Args)) of
+                                true -> xa_uq_eval(al_nth(1, Args), nil, Env, Dead, Uid, al_cons(['drop-shared', Env, setq], Kstk), State);
+                                false -> xa_uq_cont(shared, Dead, Uid, Kstk, State)
+                            end
                         end
                     end
                 end;
                 false -> case al_pairp(al_cdr(Args)) of
-                    true -> xa_uq_eval(al_nth(1, Args), nil, Env, Dead, Uid, al_cons(['drop-shared', Env], Kstk), State);
+                    true -> xa_uq_eval(al_nth(1, Args), nil, Env, Dead, Uid, al_cons(['drop-shared', Env, setq], Kstk), State);
                     false -> xa_uq_cont(shared, Dead, Uid, Kstk, State)
                 end
             end
     end.
 
-%% Evaluates call arguments left-to-right in the uniqueness checker, validating each `!T` parameter slot via `call-arg`.
+%% Evaluates call arguments left-to-right in the uniqueness checker, validating each `!T` parameter slot via `call-arg`;
+%% a bare symbol lent to a `&` borrow slot is read in borrow mode, so a lent `!T` variable stays owned.
 xa_uq_eval_fn_args(Args, Idx, Pu, Fname, Env, Dead, Uid, Kstk, State) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> xa_uq_cont(shared, Dead, Uid, Kstk, State);
@@ -1692,7 +1707,7 @@ xa_uq_eval_fn_args(Args, Idx, Pu, Fname, Env, Dead, Uid, Kstk, State) ->
             end,
             xa_uq_eval(
                 al_car(Args),
-                nil,
+                case al_truthy(xa_bor_slot_p(Pt)) of true -> is_atom(al_car(Args)); false -> nil end,
                 Env,
                 Dead,
                 Uid,
@@ -1759,14 +1774,14 @@ xa_uq_eval_ro_args(Args, Env, Dead, Uid, Kstk, State) ->
 %% read-only borrows, updaters, and fresh constructors.
 xa_uq_eval_call(Hn, Args, BorrowP, Env, Dead, Uid, Kstk, State) ->
     case (Hn =:= "__xa_par_vec") of
-        true -> xa_uq_eval_fn_args(Args, 0, nil, nil, Env, Dead, Uid, al_cons(['ret-fresh', "vec"], Kstk), State);
+        true -> xa_uq_eval_fn_args(Args, 0, nil, Hn, Env, Dead, Uid, al_cons(['ret-fresh', "vec"], Kstk), State);
         false -> case (Hn =:= "__xa_par_ref") of
             true -> case (xa_list_len(Args) =:= 2) of
                 true -> xa_uq_eval_ro_args(Args, Env, Dead, Uid, Kstk, State);
-                false -> xa_uq_eval_fn_args(Args, 0, nil, nil, Env, Dead, Uid, al_cons(['ret-shared'], Kstk), State)
+                false -> xa_uq_eval_fn_args(Args, 0, nil, Hn, Env, Dead, Uid, al_cons(['ret-shared'], Kstk), State)
             end;
             false -> case ((Hn =:= "__xa_par_run") orelse (Hn =:= "__xa_future")) of
-                true -> xa_uq_eval_fn_args(Args, 0, nil, nil, Env, Dead, Uid, al_cons(['ret-shared'], Kstk), State);
+                true -> xa_uq_eval_fn_args(Args, 0, nil, Hn, Env, Dead, Uid, al_cons(['ret-shared'], Kstk), State);
                 false -> IsBi = xa_bi_alias_p(Hn),
                 Bhn = case al_truthy(IsBi) of
                     true -> xa_bi_name(Hn);
@@ -1777,7 +1792,7 @@ xa_uq_eval_call(Hn, Args, BorrowP, Env, Dead, Uid, Kstk, State) ->
                 case ((IsBi =:= nil orelse IsBi =:= []) andalso (not al_null(xa_sb_has_p(Hn, Vars)))) of
                     true ->
                         _Chk = xa_uq_sym_readable_ent(Hn, nil, Env, Dead),
-                        xa_uq_eval_fn_args(Args, 0, nil, nil, Env, Dead, Uid, al_cons(['ret-shared'], Kstk), State);
+                        xa_uq_eval_fn_args(Args, 0, nil, Bhn, Env, Dead, Uid, al_cons(['ret-shared'], Kstk), State);
                     false ->
                         Stypes = xa_nth_safe(4, State),
                         case (((Bhn =:= "map-get-or") orelse (Bhn =:= "get-or") orelse (Bhn =:= "vec-get-or")) andalso
@@ -1823,17 +1838,32 @@ xa_uq_eval_call(Hn, Args, BorrowP, Env, Dead, Uid, Kstk, State) ->
                                             true -> nil;
                                             false -> al_cdr(al_cdr(Uhit))
                                         end,
-                                        xa_uq_eval_fn_args(Args, 0, Pu, Hn, Env, Dead, Uid, al_cons(['ret-fn', Ru], Kstk), State);
+                                        Bs_1 = xa_bor_collect_lent(Args, Pu, Env, nil),
+                                        K1_1 = al_cons(['ret-fn', Ru], Kstk),
+                                        xa_uq_eval_fn_args(
+                                            Args,
+                                            0,
+                                            Pu,
+                                            Hn,
+                                            Env,
+                                            Dead,
+                                            Uid,
+                                            case (Bs_1 =:= nil orelse Bs_1 =:= []) of
+                                                true -> K1_1;
+                                                false -> al_cons(['chk-borrows', Bs_1], K1_1)
+                                            end,
+                                            State
+                                        );
                                     false ->
                                         Argc = xa_list_len(Args),
                                         case ((Bhn =:= "error") orelse (Bhn =:= "__xa_contract_fail")) of
-                                            true -> xa_uq_eval_fn_args(Args, 0, nil, nil, Env, Dead, Uid, al_cons(['ret-err'], Kstk), State);
+                                            true -> xa_uq_eval_fn_args(Args, 0, nil, Bhn, Env, Dead, Uid, al_cons(['ret-err'], Kstk), State);
                                             false -> case ((Argc =:= 2) andalso (Bhn =:= "vec-make")) of
                                                 true -> xa_uq_eval_fn_args(
                                                     [al_car(Args)],
                                                     0,
                                                     nil,
-                                                    nil,
+                                                    Bhn,
                                                     Env,
                                                     Dead,
                                                     Uid,
@@ -1841,7 +1871,7 @@ xa_uq_eval_call(Hn, Args, BorrowP, Env, Dead, Uid, Kstk, State) ->
                                                     State
                                                 );
                                                 false -> case al_truthy(xa_uq_apply_vec_p(Bhn, Args, Env, State)) of
-                                                    true -> xa_uq_eval_fn_args(Args, 0, nil, nil, Env, Dead, Uid, al_cons(['ret-fresh', "vec"], Kstk), State);
+                                                    true -> xa_uq_eval_fn_args(Args, 0, nil, Bhn, Env, Dead, Uid, al_cons(['ret-fresh', "vec"], Kstk), State);
                                                     false -> case (((Argc =:= 1) andalso al_truthy(xa_uq_ro_1arg_p(Bhn))) orelse
                                                         ((Argc =:= 2) andalso al_truthy(xa_uq_ro_2arg_p(Bhn))) orelse
                                                         ((Argc =:= 3) andalso
@@ -1861,14 +1891,14 @@ xa_uq_eval_call(Hn, Args, BorrowP, Env, Dead, Uid, Kstk, State) ->
                                                                         true ->
                                                                             case al_truthy(xa_uq_fresh_ro_p(Bhn, Argc)) of
                                                                                 true -> xa_uq_eval_ro_args(Args, Env, Dead, Uid, al_cons(['ret-fresh', Fprod], Kstk), State);
-                                                                                false -> xa_uq_eval_fn_args(Args, 0, nil, nil, Env, Dead, Uid, al_cons(['ret-fresh', Fprod], Kstk), State)
+                                                                                false -> xa_uq_eval_fn_args(Args, 0, nil, Bhn, Env, Dead, Uid, al_cons(['ret-fresh', Fprod], Kstk), State)
                                                                             end;
                                                                         false ->
                                                                             _Qchk = case (((Bhn =:= "funcall") orelse (Bhn =:= "apply")) andalso (is_list(Args) andalso Args =/= [])) of
                                                                                 true -> xa_uq_chk_quote_fn(al_car(Args), Env, State);
                                                                                 false -> true
                                                                             end,
-                                                                            xa_uq_eval_fn_args(Args, 0, nil, nil, Env, Dead, Uid, al_cons(['ret-shared'], Kstk), State)
+                                                                            xa_uq_eval_fn_args(Args, 0, nil, Bhn, Env, Dead, Uid, al_cons(['ret-shared'], Kstk), State)
                                                                     end
                                                             end
                                                         end
@@ -1966,11 +1996,14 @@ xa_uq_cont_vmk(Kind, Fr, Val, Dead, Uid, Rem, State) ->
             al_cons(['vmk-chk', al_nth(2, Fr), Plain], Rem),
             State
         );
-        false -> case ((is_list(Val) andalso Val =/= []) andalso
-            ((al_car(Val) =:= uvar) orelse ((al_car(Val) =:= ufresh) andalso al_null(al_nth(2, Fr))))) of
-            true -> error(("Uniqueness error: vec-make cannot replicate unique value !" ++ (al_str(al_nth(1, Val)) ++ " into every slot")));
-            false -> C_1 = xa_uq_consume_any(Val, al_nth(1, Fr), Dead, al_nth(3, State)),
-            xa_uq_cont([ufresh, "vec"], al_cdr(C_1), Uid, Rem, State)
+        false -> case al_truthy(xa_bor_val_p(Val)) of
+            true -> xa_bor_err(Val, "be stored in vec-make");
+            false -> case ((is_list(Val) andalso Val =/= []) andalso
+                ((al_car(Val) =:= uvar) orelse ((al_car(Val) =:= ufresh) andalso al_null(al_nth(2, Fr))))) of
+                true -> error(("Uniqueness error: vec-make cannot replicate unique value !" ++ (al_str(al_nth(1, Val)) ++ " into every slot")));
+                false -> C_1 = xa_uq_consume_any(Val, al_nth(1, Fr), Dead, al_nth(3, State)),
+                xa_uq_cont([ufresh, "vec"], al_cdr(C_1), Uid, Rem, State)
+            end
         end
     end.
 
@@ -1981,6 +2014,10 @@ xa_uq_eval_upd(Hn, Args, Argc, Tidx, Env, Dead, Uid, Kstk, State) ->
     case is_atom(Targ) of
         true -> _Fchk = xa_uq_chk_fn_val(Targ, Env, State),
         _Alive = xa_uq_sym_readable_ent(al_str(Targ), nil, Env, Dead),
+        _Bchk = case al_truthy(xa_bor_val_p(_Alive)) of
+            true -> xa_bor_err(_Alive, ("be updated by " ++ Hn));
+            false -> true
+        end,
         case (Hn =:= "f64-vec-axpy") of
             true ->
                 xa_uq_eval(
@@ -1997,7 +2034,7 @@ xa_uq_eval_upd(Hn, Args, Argc, Tidx, Env, Dead, Uid, Kstk, State) ->
                     al_cdr(Args),
                     0,
                     nil,
-                    nil,
+                    Hn,
                     Env,
                     Dead,
                     Uid,
@@ -2042,6 +2079,10 @@ xa_uq_cont(Val, Dead, Uid, Kstk, State) ->
                 false -> case (Kind =:= 'uniq-cast') of
                     true -> Ubase = al_nth(1, Fr),
                     Msg = ("Uniqueness error: non-unique value bound to !" ++ Ubase),
+                    _Bchk = case al_truthy(xa_bor_val_p(Val)) of
+                        true -> xa_bor_err(Val, ("be bound to the unique binder " ++ xa_bor_cast_binder(Rem)));
+                        false -> true
+                    end,
                     C_1 = xa_uq_consume_to_uniq(Val, Ubase, Msg, al_nth(2, Fr), Dead),
                     xa_uq_cont(al_car(C_1), al_cdr(C_1), Uid, Rem, State);
                     false -> case (Kind =:= 'let-bnd') of
@@ -2060,7 +2101,13 @@ xa_uq_cont(Val, Dead, Uid, Kstk, State) ->
                             true -> al_car(al_cdr(Rhs));
                             false -> nil
                         end,
-                        Ndone = al_cons([Vn, Ubase_1], Done),
+                        Ndone = al_cons([
+    Vn,
+    case al_truthy(xa_bor_val_p(Val)) of
+        true -> xa_bor_alias_slot(Val);
+        false -> Ubase_1
+    end
+], Done),
                         case (Btodo =:= nil orelse Btodo =:= []) of
                             true ->
                                 Pr = xa_uq_bind_let_list(
@@ -2097,20 +2144,40 @@ xa_uq_cont(Val, Dead, Uid, Kstk, State) ->
                                 true -> al_car(al_cdr(Rhs_1));
                                 false -> nil
                             end,
-                            Ent = [Ubase_2, xa_uq_env_ldepth(Env_1), xa_uq_env_adepth(Env_1), Uid],
+                            Ent = [
+                                case al_truthy(xa_bor_val_p(Val)) of
+                                    true -> xa_bor_alias_slot(Val);
+                                    false -> Ubase_2
+                                end,
+                                xa_uq_env_ldepth(Env_1),
+                                xa_uq_env_adepth(Env_1),
+                                Uid
+                            ],
                             Nenv = xa_uq_env_set_vars(Env_1, xa_avl_put(Vn_1, Ent, xa_uq_env_vars(Env_1))),
                             xa_uq_eval_letstar(Btodo_1, Body_1, Nenv, al_cdr(C_3), (Uid + 1), Rem, State);
                             false -> case (Kind =:= mvlet) of
                                 true -> Env_2 = al_nth(3, Fr),
                                 C_4 = xa_uq_consume_any(Val, Env_2, Dead, al_nth(3, State)),
                                 Pnames = xa_pure_param_names(al_nth(1, Fr), nil),
-                                Pr_1 = xa_uq_bind_shared_list(
-                                    Pnames,
-                                    xa_uq_env_vars(Env_2),
-                                    xa_uq_env_ldepth(Env_2),
-                                    xa_uq_env_adepth(Env_2),
-                                    Uid
-                                ),
+                                Pr_1 = case al_truthy(xa_bor_val_p(Val)) of
+                                    true ->
+                                        xa_bor_bind_alias_list(
+                                            Pnames,
+                                            xa_uq_env_vars(Env_2),
+                                            xa_uq_env_ldepth(Env_2),
+                                            xa_uq_env_adepth(Env_2),
+                                            Uid,
+                                            xa_bor_alias_slot(Val)
+                                        );
+                                    false ->
+                                        xa_uq_bind_shared_list(
+                                            Pnames,
+                                            xa_uq_env_vars(Env_2),
+                                            xa_uq_env_ldepth(Env_2),
+                                            xa_uq_env_adepth(Env_2),
+                                            Uid
+                                        )
+                                end,
                                 xa_uq_eval_seq(
                                     al_nth(2, Fr),
                                     xa_uq_env_set_vars(Env_2, al_car(Pr_1)),
@@ -2127,7 +2194,7 @@ xa_uq_cont(Val, Dead, Uid, Kstk, State) ->
                                         xa_uq_eval_seq(al_nth(1, Fr), Wenv, al_cdr(C_5), Uid, al_cons(['drop-shared', Wenv], Rem), State);
                                         false -> case (Kind =:= 'drop-shared') of
                                             true -> C_6 = xa_uq_consume_any(Val, al_nth(1, Fr), Dead, al_nth(3, State)),
-                                            xa_uq_cont(shared, al_cdr(C_6), Uid, Rem, State);
+                                            xa_uq_cont(xa_bor_drop(Val, xa_nth_safe(2, Fr)), al_cdr(C_6), Uid, Rem, State);
                                             false -> xa_uq_cont2(Kind, Fr, Val, Dead, Uid, Rem, State)
                                         end
                                     end
@@ -2208,8 +2275,8 @@ xa_uq_cont2(Kind, Fr, Val, Dead, Uid, Rem, State) ->
                                 false -> xa_uq_dead_join(al_cdr(Ntdead), Rootuids, Accdead)
                             end,
                             Naccval = case (Accdead =:= nil orelse Accdead =:= []) of
-                                true -> shared;
-                                false -> xa_uq_join_vals(Accval, shared)
+                                true -> xa_bor_tv(Val);
+                                false -> xa_uq_join_vals(Accval, xa_bor_tv(Val))
                             end,
                             xa_uq_eval_cond(Rest, Env_3, Ntdead, Rootuids, Naccdead, Naccval, Uid, Rem, State)
                     end;
@@ -2286,6 +2353,10 @@ xa_uq_cont3(Kind, Fr, Val, Dead, Uid, Rem, State) ->
             true -> al_cons(Val, Dead);
             false -> xa_uq_consume_any(Val, Env, Dead, al_nth(3, State))
         end,
+        Rem2 = case ((Isand =:= nil orelse Isand =:= []) andalso al_truthy(xa_bor_val_p(Val))) of
+            true -> al_cons(['bor-join', Val], Rem);
+            false -> Rem
+        end,
         case al_null(al_cdr(Rest)) of
             true ->
                 xa_uq_eval(
@@ -2295,12 +2366,12 @@ xa_uq_cont3(Kind, Fr, Val, Dead, Uid, Rem, State) ->
                     al_cdr(C),
                     Uid,
                     case al_truthy(BorrowP) of
-                        true -> Rem;
-                        false -> al_cons(['drop-shared', Env], Rem)
+                        true -> Rem2;
+                        false -> al_cons(['drop-shared', Env, andor], Rem2)
                     end,
                     State
                 );
-            false -> xa_uq_eval_andor(Isand, Rest, BorrowP, Env, al_cdr(C), Uid, Rem, State)
+            false -> xa_uq_eval_andor(Isand, Rest, BorrowP, Env, al_cdr(C), Uid, Rem2, State)
         end;
         false -> case (Kind =:= 'call-arg') of
             true -> Pt = al_nth(1, Fr),
@@ -2309,7 +2380,11 @@ xa_uq_cont3(Kind, Fr, Val, Dead, Uid, Rem, State) ->
             Rpu = al_nth(4, Fr),
             Fname = al_nth(5, Fr),
             Env_1 = al_nth(6, Fr),
-            C_1 = case (Pt =:= nil orelse Pt =:= []) of
+            _Bchk = case al_truthy(xa_bor_val_p(Val)) of
+                true -> xa_bor_call_arg(Val, Pt, Idx, Fname);
+                false -> true
+            end,
+            C_1 = case ((Pt =:= nil orelse Pt =:= []) orelse al_truthy(xa_bor_slot_p(Pt))) of
                 true -> xa_uq_consume_any(Val, Env_1, Dead, al_nth(3, State));
                 false ->
                     Emsg = case (Pt =:= "!any") of
@@ -2330,7 +2405,11 @@ xa_uq_cont3(Kind, Fr, Val, Dead, Uid, Rem, State) ->
                     false -> case (Kind =:= 'ro-upd-target') of
                         true -> xa_uq_eval(al_nth(1, Fr), nil, al_nth(2, Fr), Dead, Uid, Rem, State);
                         false -> case (Kind =:= 'ro-upd-done') of
-                            true -> C_3 = xa_uq_consume_any(Val, al_nth(1, Fr), Dead, al_nth(3, State)),
+                            true -> _Bchk_1 = case al_truthy(xa_bor_val_p(Val)) of
+                                true -> xa_bor_err(Val, ("be updated by " ++ al_nth(3, Fr)));
+                                false -> true
+                            end,
+                            C_3 = xa_uq_consume_any(Val, al_nth(1, Fr), Dead, al_nth(3, State)),
                             Wasu = (al_pairp(al_car(C_3)) andalso (al_car(al_car(C_3)) =:= ufresh)),
                             xa_uq_cont(
                                 case al_truthy(Wasu) of
@@ -2344,23 +2423,26 @@ xa_uq_cont3(Kind, Fr, Val, Dead, Uid, Rem, State) ->
                             );
                             false -> case (Kind =:= 'ret-shared') of
                                 true -> xa_uq_cont(shared, Dead, Uid, Rem, State);
-                                false -> case (Kind =:= 'ret-err') of
-                                    true -> xa_uq_cont(err, Dead, Uid, Rem, State);
-                                    false -> case (Kind =:= 'ret-fresh') of
-                                        true -> xa_uq_cont([ufresh, al_nth(1, Fr)], Dead, Uid, Rem, State);
-                                        false -> case (Kind =:= 'ret-fn') of
-                                            true -> Ru = al_nth(1, Fr),
-                                            xa_uq_cont(
-                                                case (Ru =:= nil orelse Ru =:= []) of
-                                                    true -> shared;
-                                                    false -> [ufresh, Ru]
-                                                end,
-                                                Dead,
-                                                Uid,
-                                                Rem,
-                                                State
-                                            );
-                                            false -> xa_uq_cont4(Kind, Fr, Val, Dead, Uid, Rem, State)
+                                false -> case (Kind =:= 'bor-join') of
+                                    true -> xa_uq_cont(xa_uq_join_vals(al_nth(1, Fr), Val), Dead, Uid, Rem, State);
+                                    false -> case (Kind =:= 'ret-err') of
+                                        true -> xa_uq_cont(err, Dead, Uid, Rem, State);
+                                        false -> case (Kind =:= 'ret-fresh') of
+                                            true -> xa_uq_cont([ufresh, al_nth(1, Fr)], Dead, Uid, Rem, State);
+                                            false -> case (Kind =:= 'ret-fn') of
+                                                true -> Ru = al_nth(1, Fr),
+                                                xa_uq_cont(
+                                                    case (Ru =:= nil orelse Ru =:= []) of
+                                                        true -> shared;
+                                                        false -> [ufresh, Ru]
+                                                    end,
+                                                    Dead,
+                                                    Uid,
+                                                    Rem,
+                                                    State
+                                                );
+                                                false -> xa_uq_cont4(Kind, Fr, Val, Dead, Uid, Rem, State)
+                                            end
                                         end
                                     end
                                 end
@@ -2442,11 +2524,19 @@ xa_uq_cont4(Kind, Fr, Val, Dead, Uid, Rem, State) ->
                     );
                     false -> case (Kind =:= 'upd-cmpd-axpy3') of
                         true -> C_3 = xa_uq_consume_any(Val, al_nth(1, Fr), Dead, al_nth(3, State)),
+                        _Bchk = case al_truthy(xa_bor_val_p(Val)) of
+                            true -> xa_bor_err(Val, "be updated by f64-vec-axpy");
+                            false -> true
+                        end,
                         xa_uq_cont([ufresh, "f64-vec"], al_cdr(C_3), Uid, Rem, State);
                         false -> case (Kind =:= 'upd-cmpd-target') of
                             true -> Hn_1 = al_nth(1, Fr),
                             Rest = al_nth(2, Fr),
                             Env_4 = al_nth(3, Fr),
+                            _Bchk_1 = case al_truthy(xa_bor_val_p(Val)) of
+                                true -> xa_bor_err(Val, ("be updated by " ++ Hn_1));
+                                false -> true
+                            end,
                             C_4 = xa_uq_consume_any(Val, Env_4, Dead, al_nth(3, State)),
                             V0 = al_car(C_4),
                             Resbase = case ((is_list(V0) andalso V0 =/= []) andalso (al_car(V0) =:= ufresh)) of
@@ -2457,7 +2547,7 @@ xa_uq_cont4(Kind, Fr, Val, Dead, Uid, Rem, State) ->
                                 Rest,
                                 0,
                                 nil,
-                                nil,
+                                Hn_1,
                                 Env_4,
                                 al_cdr(C_4),
                                 Uid,
@@ -2673,9 +2763,13 @@ xa_uq_check_funs_fast(Names, Funs, Utbl, Globs, Stypes, SawHasu, HasuMap, Upset)
                     case (Need =:= nil orelse Need =:= []) of
                         true -> xa_uq_check_funs_fast(al_cdr(Names), Funs, Utbl, Globs, Stypes, SawHasu, HasuMap, Upset);
                         false ->
-                            Bp = xa_uq_bind_params(Params, Pu, nil, 1),
+                            Bp = xa_uq_bind_params(Params, xa_bor_env_pu(Pu, Fn, nil), nil, 1),
                             Env0 = [al_car(Bp), 0, 0, 0],
                             Res = xa_uq_eval_seq(Body, Env0, [nil], al_cdr(Bp), nil, [Funs, Utbl, Globs, Fn, Stypes]),
+                            _Bret = case al_truthy(xa_bor_val_p(al_nth(0, Res))) of
+                                true -> xa_bor_err(al_nth(0, Res), "be returned");
+                                false -> true
+                            end,
                             _Rchk = case (Ru =:= nil orelse Ru =:= []) of
                                 true -> true;
                                 false ->
@@ -2829,7 +2923,9 @@ xa_uq_build_tbl_loop(Ks, Globs, Funs, Utbl) ->
 xa_uq_build_tbl(Funs, Utbl, Globs) ->
     case ((Globs =:= nil orelse Globs =:= []) orelse al_truthy(xa_sb_has_p(" ?no_xu", Utbl))) of
         true -> Utbl;
-        false -> xa_uq_build_tbl_loop(maps:keys(Globs), Globs, Funs, Utbl)
+        false ->
+            Ks = maps:keys(Globs),
+            xa_bor_build_ext(Ks, Globs, Funs, Utbl, xa_uq_build_tbl_loop(Ks, Globs, Funs, Utbl))
     end.
 
 %% Fallback scan checking whether any entry in `utbl` holds a non-nil uniqueness signature.

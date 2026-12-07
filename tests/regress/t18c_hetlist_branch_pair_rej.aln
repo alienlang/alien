@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 C3 review: a branch join of an obligated list with a bare list inside a pair keeps the obligation
+;; (xa-gtyp-join-het-keep).
+;; A function owing an effect obligation (its callers must pass a pure callback) and an effectful callback.
+(def pure-g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 41))
+(def io-cb ((x i64)) -> i64 !io (print "ESCAPED!") (+ x 1))
+
+;; Joins (cons pure-g obligated-list) with (cons pure-g xs) and reads pure-g out of the tail.
+(def exploit ((c bool) (xs list)) -> i64 (!io !dyn)
+  (let* ((p (if c (cons pure-g (list 1 pure-g)) (cons pure-g xs)))
+         (l (cdr p)))
+    (funcall (cadr l) io-cb)))
+
+;; Takes the obligated branch.
+(def main () -> i64 (!io !dyn) (exploit t (list 1 2)))

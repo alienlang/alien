@@ -8,7 +8,7 @@
 %% T9B effects & length vecs, T9C traits/impls/constrained generics, T11 exact int/num, module traits & traits v2,
 %% T12 singleton symbol unions & exhaustive case, polymorphic length-indexed vectors, refinement aliases,
 %% T15 multi-parameter traits, associated types and typed structural records,
-%% T18D container-element refinements and open records, T18A record/type patterns).
+%% T18D container-element refinements and open records, T18A record/type patterns), plus the Wave-T18 `&` borrow erasure suite.
 % !caps: (!io !try)
 xan_run_self_test() ->
     T0 = sys_time_ns(),
@@ -42,6 +42,7 @@ xan_run_self_test() ->
     P28 = xan_st_t15_traits_records(),
     P29 = xan_st_t18_container_ref_open_rec(),
     P30 = xan_st_t18a_patterns(),
+    Pt18c = xan_st_t18c_borrows(),
     Ok = case al_truthy(P1) of
         true ->
             case al_truthy(P2) of
@@ -98,7 +99,11 @@ xan_run_self_test() ->
                                                                                                                                                                                                                         true ->
                                                                                                                                                                                                                             case al_truthy(P28) of
                                                                                                                                                                                                                                 true ->
-                                                                                                                                                                                                                                    case al_truthy(P29) of true -> P30; false -> nil end;
+                                                                                                                                                                                                                                    case al_truthy(P29) of
+                                                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                                                            case al_truthy(P30) of true -> Pt18c; false -> nil end;
+                                                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                                                    end;
                                                                                                                                                                                                                                 false -> nil
                                                                                                                                                                                                                             end;
                                                                                                                                                                                                                         false -> nil

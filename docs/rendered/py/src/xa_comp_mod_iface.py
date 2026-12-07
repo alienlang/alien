@@ -1386,14 +1386,17 @@ def xa_xif_record_xu(name, pu, mod):
 # Check whether any raw type expression in worklist `stk` uses a parameterized container or generic type.
 # A Wave-T9B length-indexed vector (`(f64-vec 16)` .. `(u8-vec 16)`, and their `!`-unique spellings) counts:
 # its fixed length is part of the signature a sibling unit must see, so the raw form has to be recorded.
-# `(vec T N)` needs no entry of its own, as `vec` is already a parameterized head.
+# `(vec T N)` needs no entry of its own, as `vec` is already a parameterized head. A Wave-T18 `&` borrow type counts
+# too, so an importer learns the borrow slot from the raw signature.
 def xa_xif_raw_has_param_p(stk, stypes):
     if (stk is None):
         return None
     else:
         x = head(stk)
         rem = tail(stk)
-        if (pairp(x) and symbolp(head(x)) and pairp(tail(x))):
+        if al_truthy(xa_bor_type_p(x)):
+            return True
+        elif (pairp(x) and symbolp(head(x)) and pairp(tail(x))):
             hs = string_downcase(str(head(x)))
             if (al_equal(hs, "vec") or
                 al_equal(hs, "!vec") or
@@ -1488,7 +1491,8 @@ def xa_xif_apply_sig_if(name, stub0, ifm, mod):
     fntpset = (None if (fntps is None) else xa_str_list_to_avl(fntps, None))
     effset = (None if (fneff is None) else xa_str_list_to_avl(fneff, None))
     rawparams = nth(2, stub)
-    pu = xa_parse_param_uniques(rawparams, None, None)
+    pu0 = xa_parse_param_uniques(rawparams, None, None)
+    pu = cons(xa_bor_cap60(head(pu0), 0, None), tail(pu0))
     params = xa_xif_sanitize_params(rawparams, stypes, fntpset, name, None)
     pr = xa_parse_typed_params_tp(params, stypes, fntpset, None, None, None, None, None)
     sig = xa_split_defun_sig(tail(tail(tail(stub))))
@@ -1527,7 +1531,11 @@ def xa_xif_apply_sig_if(name, stub0, ifm, mod):
             )
         )
     )
-    mod1 = xa_xif_record_xu(name, head(pu), xa_scan_record_fnmeta(sname, cons(tail(pu), head(pu)), runiq, None, mod))
+    mod1 = xa_bor_record_xb(
+        name,
+        head(pu),
+        xa_xif_record_xu(name, head(pu), xa_scan_record_fnmeta(sname, cons(tail(pu), head(pu)), runiq, None, mod))
+    )
     mod2 = xa_xif_put_extft(name, nth(1, pr), rtype, nth(2, pr), mod1)
     mod3 = (
         mod2

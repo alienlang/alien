@@ -964,6 +964,7 @@ def xat_compiler_modules():
         "xa_comp_o2_noalloc",
         "xa_comp_caps",
         "xa_comp_caps_check",
+        "xa_comp_borrow",
         "xa_comp_effclaim",
         "xa_comp_sym",
         "xa_comp_vecn",

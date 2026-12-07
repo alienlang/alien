@@ -1719,6 +1719,8 @@
            (intarg (cdr (car stk)))
            (rem (cdr stk)))
       (cond
+        ((and (null intarg) (xa-bor-type-p expr))
+         (xa-is-type-expr-loop (cons (cons (xa-bor-erase expr) nil) rem) stbl isstypes tpset allow_alltp strict))
         ((symbolp expr)
          (let ((s (string-downcase (str expr))))
            (cond
@@ -1849,6 +1851,9 @@
         ((symbolp expr)
          (let ((s (string-downcase (str expr))))
            (cond
+             ((xa-bor-head-p s)
+              (let ((_bb (if intarg (error (xa-bor-pos-msg)) (xa-bor-base expr))))
+                (xa-norm-type-validate-core rem stbl isstypes tpset allow_alltp partial pending)))
              ((and (> (len s) 0) (equal (at s 0) 33))
               (cond
                 ((not (null (xa-eff-token-name expr)))
@@ -1908,6 +1913,9 @@
          (td (xa-lookup-tdecl-info hs stbl isstypes))
          (got (xa-list-len args)))
     (cond
+      ((xa-bor-type-p expr)
+       (let ((_bb (if intarg (error (xa-bor-pos-msg)) (xa-bor-base expr))))
+         (xa-norm-type-validate-core (cons (cons (xa-bor-erase expr) nil) rem) stbl isstypes tpset allow_alltp partial pending)))
       ((xa-rec-type-p expr)
        (xa-norm-type-validate-rec expr intarg rem stbl isstypes tpset allow_alltp partial pending))
       ((xa-sym-type-quote-p expr)
@@ -2101,6 +2109,7 @@
     (cond
       ((or (null resolved) (null typ)) 0)
       ((or (equal typ 0) (equal typ 1)) typ)
+      ((xa-bor-type-p typ) (xa-norm-type-in (xa-bor-erase typ) stbl isstypes tpset allow_alltp))
       ((not (null (xa-vecn-parse typ)))
        (let ((pr (xa-vecn-parse typ)))
          (xa-vecn-desc (nth 0 pr) (xa-vecn-norm-len pr typ stbl isstypes tpset allow_alltp))))

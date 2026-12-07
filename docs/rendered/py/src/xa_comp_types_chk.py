@@ -2231,6 +2231,8 @@ def xa_strict_check_raw_type_loop(stk, st0, ctx, what):
         rem = tail(stk)
         if (t0 is None):
             return xa_strict_check_raw_type_loop(rem, st0, ctx, what)
+        elif al_truthy(xa_bor_type_p(t0)):
+            return xa_strict_check_raw_type_loop(cons(xa_bor_erase(t0), rem), st0, ctx, what)
         elif (not (xa_eff_token_name(t0) is None)):
             return xa_strict_check_raw_type_loop(rem, st0, ctx, what)
         elif symbolp(t0):

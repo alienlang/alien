@@ -1097,22 +1097,107 @@
          (cons t (cons (list (nth 1 args) nil active shad nil) rem)))
         (t nil)))))
 
-;; Recognizes pass-through (`0`) or in-place updatable (`1`: `map-put`/`put`) self-TCO arguments for HAMT map FBIP.
-(def xa-o2-mlin-self-arg-k (ak active shad funs)
+;; Explicit-stack walk of a self-call argument of an `-O2` linear candidate `active` over `(expr . shad)` items:
+;; accepts the parameter itself, an update chain on it (`mode` `'m`: `put`/`map-put` target slot 0; `'r`: the `cons`
+;; tail) and joins of those (`if`, catch-all `cond`/`case`, `let`/`let*`, `progn`, diverging arms). Returns
+;; `(kind . checks)`, kind 1 when some arm updates and 0 when every arm passes the parameter through, `checks` every
+;; other subexpression (tests, keys, values, binder right-hand sides, diverging arms) the caller's linearity scan
+;; proves never mentions `active`; nil when the argument has any other shape.
+(def xa-o2-join-arg-walk (stk mode active funs upd checks)
+  (if (null stk)
+    (cons (if upd 1 0) checks)
+    (let* ((e (car (car stk)))
+           (sh (cdr (car stk))))
+      (cond
+        ((symbolp e) (if (xa-o2-is-var-p e active) (xa-o2-join-arg-walk (cdr stk) mode active funs upd checks) nil))
+        ((not (and (pairp e) (symbolp (car e)) (not (null (car e))) (xa-proper-list-p e)))
+         nil)
+        (t
+         (let ((r (xa-o2-join-form-step (str (car e)) (cdr e) sh mode active funs)))
+           (if (null r)
+             nil
+             (xa-o2-join-arg-walk (xa-append-fast (car r) (cdr stk)) mode active funs (or upd (nth 1 r))
+               (xa-append-fast (nth 2 r) checks)))))))))
+
+;; One xa-o2-join-arg-walk step for the form `(hn . args)`: `(arms upd-p checks)`, or nil for a shape it rejects (a
+;; two-armed `if` or a `cond`/`case` without a catch-all falls through to nil, which is no linear value). `funs` is the
+;; module function table, or `'none` when unknown, in which case a shadowable `error` never counts as diverging.
+(def xa-o2-join-form-step (hn args sh mode active funs)
+  (let ((argc (xa-list-len args)))
+    (cond
+      ((equal hn "if")
+       (if (equal argc 3) (list (list (cons (nth 1 args) sh) (cons (nth 2 args) sh)) nil (list (car args))) nil))
+      ((equal hn "progn")
+       (if (> argc 0) (list (list (cons (xa-o2-join-last args) sh)) nil (xa-o2-join-butlast args nil)) nil))
+      ((equal hn "cond") (xa-o2-join-cond args sh funs nil nil))
+      ((equal hn "case") (if (> argc 1) (xa-o2-join-case (cdr args) sh nil (list (car args))) nil))
+      ((or (equal hn "let") (equal hn "let*")) (xa-o2-join-let args sh active))
+      ((or (equal hn "return-val") (equal hn "__xa_b_error")) (list nil nil args))
+      ((or (xa-sb-has-p hn sh) (eq funs 'none) (not (null (xa-sb-get hn funs))))
+       (if (and (eq mode 'r) (equal hn "cons") (equal argc 2) (null (xa-sb-has-p hn sh)))
+         (list (list (cons (nth 1 args) sh)) t (list (car args)))
+         nil))
+      ((or (equal hn "error") (equal hn "__xa_contract_fail")) (list nil nil args))
+      ((and (eq mode 'm) (equal argc 3) (or (equal hn "put") (equal hn "map-put")))
+       (list (list (cons (car args) sh)) t (cdr args)))
+      ((and (eq mode 'r) (equal argc 2) (equal hn "cons")) (list (list (cons (nth 1 args) sh)) t (list (car args))))
+      (t nil))))
+
+;; `cond` step: every clause needs a body and the last test must be a catch-all, else nil. Returns the last body forms
+;; as arms and the tests plus the other body forms as checks.
+(def xa-o2-join-cond (cls sh funs arms checks)
   (cond
-    ((xa-o2-is-var-p ak active) (cons 0 nil))
-    ((or (null (pairp ak)) (null (symbolp (car ak)))) nil)
-    (t
-     (let* ((op (str (car ak)))
-            (args (cdr ak)))
-       (cond
-         ((or (not (null (xa-sb-has-p op shad))) (not (null (xa-sb-get op funs))))
-          nil)
-         ((not (equal (xa-list-len args) 3)) nil)
-         ((and (or (equal op "map-put") (equal op "put"))
-            (xa-o2-is-var-p (car args) active))
-          (cons 1 (list (nth 1 args) (nth 2 args))))
-         (t nil))))))
+    ((not (and (pairp cls) (pairp (car cls)) (xa-proper-list-p (car cls)) (pairp (cdr (car cls))))) nil)
+    ((pairp (cdr cls))
+     (xa-o2-join-cond (cdr cls) sh funs (cons (cons (xa-o2-join-last (cdr (car cls))) sh) arms)
+       (cons (car (car cls)) (xa-o2-join-butlast (cdr (car cls)) checks))))
+    ((xa-typ-cond-catch-all-p (car (car cls)) sh (if (eq funs 'none) nil funs))
+     (list (cons (cons (xa-o2-join-last (cdr (car cls))) sh) arms) nil (xa-o2-join-butlast (cdr (car cls)) checks)))
+    (t nil)))
+
+;; `case` step: every clause needs a body and the last head must be a `t`/`else` default, else nil. Clause keys are
+;; data, so only the key expression (already in `checks`) and the non-final body forms are checks.
+(def xa-o2-join-case (cls sh arms checks)
+  (cond
+    ((not (and (pairp cls) (pairp (car cls)) (xa-proper-list-p (car cls)) (pairp (cdr (car cls))))) nil)
+    ((pairp (cdr cls))
+     (xa-o2-join-case (cdr cls) sh (cons (cons (xa-o2-join-last (cdr (car cls))) sh) arms)
+       (xa-o2-join-butlast (cdr (car cls)) checks)))
+    ((xa-case-is-def-head-p (car (car cls)))
+     (list (cons (cons (xa-o2-join-last (cdr (car cls))) sh) arms) nil (xa-o2-join-butlast (cdr (car cls)) checks)))
+    (t nil)))
+
+;; `let`/`let*` step: the body's last form is the arm (its binders shadow operator names), the right-hand sides and
+;; the other body forms are checks; nil for a malformed binding or one that rebinds `active`.
+(def xa-o2-join-let (args sh active)
+  (if (and (pairp args) (pairp (cdr args)) (xa-proper-list-p (car args)) (xa-o2-join-bnds-ok-p (car args) active))
+    (let ((nsh (xa-sym-set-add-list (xa-o2-let-bnd-names (car args) nil) sh)))
+      (list (list (cons (xa-o2-join-last (cdr args)) nsh)) nil
+        (xa-o2-collect-rhss (car args) (xa-o2-join-butlast (cdr args) nil))))
+    nil))
+
+;; True when every binding of a walked `let` is `(name rhs)` with a symbol name other than `active`.
+(def xa-o2-join-bnds-ok-p (bnds active)
+  (cond
+    ((null bnds) t)
+    ((and (pairp (car bnds)) (symbolp (car (car bnds))) (not (null (car (car bnds)))) (pairp (cdr (car bnds)))
+          (null (cdr (cdr (car bnds)))) (not (xa-o2-is-var-p (car (car bnds)) active)))
+     (xa-o2-join-bnds-ok-p (cdr bnds) active))
+    (t nil)))
+
+;; Last element of a non-empty proper list.
+(def xa-o2-join-last (xs)
+  (if (pairp (cdr xs)) (xa-o2-join-last (cdr xs)) (car xs)))
+
+;; Every element but the last of a non-empty proper list, prepended in reverse onto `acc`.
+(def xa-o2-join-butlast (xs acc)
+  (if (pairp (cdr xs)) (xa-o2-join-butlast (cdr xs) (cons (car xs) acc)) acc))
+
+;; Recognizes a pass-through (`0`) or in-place updating (`1`: a `map-put`/`put` chain) self-TCO argument for HAMT map
+;; FBIP, also through joins (xa-o2-join-arg-walk): `(kind . checks)`, `checks` being the expressions that may not
+;; mention the map, or nil.
+(def xa-o2-mlin-self-arg-k (ak active shad funs)
+  (xa-o2-join-arg-walk (list (cons ak shad)) 'm active funs nil nil))
 
 ;; Explicit-stack FBIP HAMT map linearity checker proving a map parameter never aliases and has an in-place
 ;; `map-put` self-TCO.
@@ -1233,7 +1318,7 @@
                              (let* ((kind (car akres))
                                     (nreuse (if (equal kind 1) t has-reuse))
                                     (s1 (xa-o2-mlin-push-other-args args 0 k active shad rem))
-                                    (s2 (if (equal kind 0) s1 (xa-o2-mlin-push-nontail (cdr akres) active shad nil s1))))
+                                    (s2 (xa-o2-mlin-push-nontail (cdr akres) active shad nil s1)))
                                (xa-o2-mlin-loop s2 fname arity k funs nreuse))))))
                       (t
                        (xa-o2-mlin-loop (xa-o2-mlin-push-nontail args active shad canread rem) fname arity k funs has-reuse))))))))))))))
@@ -1458,15 +1543,6 @@
                (nshad (xa-avl-put v0 t shad)))
           (xa-o2-rlin-letstar-step (cdr bnds) lbody tail nact nshad (cons (list (nth 1 b0) nil active shad) rem)))))))
 
-;; Recognizes `(cons elem active)` accumulator extension in a self-TCO call.
-(def xa-o2-rlin-cons-of-p (expr active shad)
-  (and (pairp expr)
-    (symbolp (car expr))
-    (equal (str (car expr)) "cons")
-    (null (xa-sb-has-p "cons" shad))
-    (equal (xa-list-len (cdr expr)) 2)
-    (xa-o2-is-var-p (nth 2 expr) active)))
-
 ;; Recognizes `(reverse active)` in tail position for in-place destructive list reversal.
 (def xa-o2-rlin-rev-of-p (expr active shad)
   (and (pairp expr)
@@ -1605,19 +1681,8 @@
                  ((and (equal hn fname) (null (xa-sb-has-p hn shad)))
                   (if (or (null tail) (not (equal (xa-list-len args) arity)))
                     nil
-                    (let* ((ak (nth k args))
-                           (others (xa-o2-rlin-other-args args 0 k nil)))
-                      (cond
-                        ((xa-o2-is-var-p ak active)
-                         (if (xa-exprs-use-var-p others active)
-                           nil
-                           (xa-o2-rlin-loop (xa-o2-rlin-push-nontail others active shad rem) fname arity k has-rev)))
-                        ((xa-o2-rlin-cons-of-p ak active shad)
-                         (let ((e (nth 1 ak)))
-                           (if (or (xa-exprs-use-var-p (list e) active) (xa-exprs-use-var-p others active))
-                             nil
-                             (xa-o2-rlin-loop (xa-o2-rlin-push-nontail (cons e others) active shad rem) fname arity k has-rev))))
-                        (t nil)))))
+                    (let ((chk (xa-o2-rlin-self-checks (nth k args) (xa-o2-rlin-other-args args 0 k nil) active shad)))
+                      (if (eq chk 'bad) nil (xa-o2-rlin-loop (xa-o2-rlin-push-nontail chk active shad rem) fname arity k has-rev)))))
                  (t
                   (xa-o2-rlin-loop (xa-o2-rlin-push-nontail args active shad rem) fname arity k has-rev)))))))))))
 
@@ -1694,9 +1759,19 @@
                (vn (str (xa-mac-bnd-var b))))
           (xa-o2-rlin-scan-letstar (cdr bnds) (xa-avl-put vn t shad) (xa-avl-put vn t lshad) s1))))))
 
-;; Tests whether a self-call passes accumulator `pn` directly or via `(cons _ pn)`.
+;; Tests whether a self-call passes accumulator `pn` directly, via `(cons _ pn)` or through a join of those
+;; (xa-o2-join-arg-walk).
 (def xa-o2-rlin-self-pass-p (arg pn shad)
-  (or (xa-o2-is-var-p arg pn) (xa-o2-rlin-cons-of-p arg pn shad)))
+  (not (null (xa-o2-join-arg-walk (list (cons arg shad)) 'r pn 'none nil nil))))
+
+;; Expressions of an `rlin` self-call that may not mention the accumulator `active` (the other arguments and the
+;; accumulator argument's join checks), or `'bad` when the accumulator argument has another shape or one mentions it.
+(def xa-o2-rlin-self-checks (ak others active shad)
+  (let ((jr (xa-o2-join-arg-walk (list (cons ak shad)) 'r active 'none nil nil)))
+    (if (null jr)
+      'bad
+      (let ((chk (xa-append-fast (cdr jr) others)))
+        (if (xa-exprs-use-var-p chk active) 'bad chk)))))
 
 ;; Intersects self-call arguments against `rlin` flags, accepting fresh spines or unshadowed `pn`/`(cons _
 ;; pn)` pass-through.
