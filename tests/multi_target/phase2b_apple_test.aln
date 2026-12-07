@@ -404,6 +404,8 @@
 ;; Darwin program reaching the JIT code buffer (C1: no MAP_32BIT, 64 KiB AArch64 alignment).
 (def p2b-audit-jit-src () -> str
   (cat
+    "(def xa-jit-compile (forms syms base) (list forms syms base))\n"
+    "(def xa-jit-compile-sandbox (forms syms base caps) (list forms syms base caps))\n"
     "(def xa-cli-main () (!io !jit)\n"
     "  (print (xa-jit-call \"(def jf () 42)\" \"jf\" nil))\n"
     "  0)\n"))
