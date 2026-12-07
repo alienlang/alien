@@ -354,11 +354,10 @@
             (t
              (let* ((payload (sub buf 9 (fx+ 9 plen)))
                     (rest (if (fx= blen (fx+ 9 plen)) "" (sub buf (fx+ 9 plen) blen)))
-                    (frame (make-h2frame ftype flags sid payload))
-                    (verr (hp/validate-h2-frame frame)))
-               (if (null verr)
-                 (H2FrameOk frame rest)
-                 (H2FrameErr (car verr) (cdr verr))))))))))
+                    (frame (make-h2frame ftype flags sid payload)))
+               (if-some (verr (hp/validate-h2-frame frame))
+                 (H2FrameErr (car verr) (cdr verr))
+                 (H2FrameOk frame rest)))))))))
 
   ;; Build a SETTINGS frame from a list of (setting-id . value) pairs.
   (def acr-h2-frame-settings ((pairs (list (pair i64 i64)))) -> str
@@ -530,26 +529,25 @@
     (let ((n (len data)))
       (if (fx= n 0)
         t
-        (let ((wrote (transport-write tr data timeout-ms)))
+        (if-some (wrote (transport-write tr data timeout-ms))
           (cond
-            ((null wrote) nil)
             ((fx<= wrote 0) nil)
             ((fx>= wrote n) t)
-            (t (transport-write-all tr (sub data wrote n) timeout-ms)))))))
+            (t (transport-write-all tr (sub data wrote n) timeout-ms)))
+          nil))))
 
   ;; Gather short transport reads without recopying the accumulated prefix on every read.
   (def- transport-read-more ((tr H2Transport) (rem i64) (timeout-ms i64) (chunks (list str))) -> H2ExactRes (!io !actors)
-    (let ((chunk (transport-read tr (hp/fx-max 4096 rem) timeout-ms)))
-      (if (null chunk)
-        (H2ExactEof)
-        (let ((n (len chunk)))
-          (cond
-            ((fx= n 0) (H2ExactEof))
-            ((fx< n rem) (transport-read-more tr (fx- rem n) timeout-ms (cons chunk chunks)))
-            (t
-             (let ((last (if (fx= n rem) chunk (sub chunk 0 rem))))
-               (H2ExactOk (if (null chunks) last (bytes-concat (reverse (cons last chunks))))
-                 (if (fx= n rem) "" (sub chunk rem n))))))))))
+    (if-some (chunk (transport-read tr (hp/fx-max 4096 rem) timeout-ms))
+      (let ((n (len chunk)))
+        (cond
+          ((fx= n 0) (H2ExactEof))
+          ((fx< n rem) (transport-read-more tr (fx- rem n) timeout-ms (cons chunk chunks)))
+          (t
+           (let ((last (if (fx= n rem) chunk (sub chunk 0 rem))))
+             (H2ExactOk (if (null chunks) last (bytes-concat (reverse (cons last chunks))))
+               (if (fx= n rem) "" (sub chunk rem n)))))))
+      (H2ExactEof)))
 
   ;; Read exactly need bytes, keeping any overread separate from the concatenated payload.
   (def- transport-read-exact ((tr H2Transport) (buf str) (need i64) (timeout-ms i64)) -> H2ExactRes (!io !actors)
@@ -566,43 +564,43 @@
 
   ;; Return the :method string from an HTTP/2 request record.
   (def acr-h2-req-method ((req H2ReqMap)) -> str
-    (get req ':method))
+    (match req ((record (:method m) &open) m)))
 
   ;; Return the :path string from an HTTP/2 request record.
   (def acr-h2-req-path ((req H2ReqMap)) -> str
-    (get req ':path))
+    (match req ((record (:path p) &open) p)))
 
   ;; Return the :scheme string from an HTTP/2 request record.
   (def acr-h2-req-scheme ((req H2ReqMap)) -> str
-    (get req ':scheme))
+    (match req ((record (:scheme s) &open) s)))
 
   ;; Return the :authority string from an HTTP/2 request record.
   (def acr-h2-req-authority ((req H2ReqMap)) -> str
-    (get req ':authority))
+    (match req ((record (:authority a) &open) a)))
 
   ;; Return the :headers map from an HTTP/2 request record.
   (def acr-h2-req-headers ((req H2ReqMap)) -> (map str str)
-    (get req ':headers))
+    (match req ((record (:headers h) &open) h)))
 
   ;; Return the :body string from an HTTP/2 request record.
   (def acr-h2-req-body ((req H2ReqMap)) -> str
-    (get req ':body))
+    (match req ((record (:body b) &open) b)))
 
   ;; Return the :status code from an HTTP/2 response record.
   (def acr-h2-resp-status ((resp H2RespMap)) -> i64
-    (get resp ':status))
+    (match resp ((record (:status s) &open) s)))
 
   ;; Return the :headers map from an HTTP/2 response record.
   (def acr-h2-resp-headers ((resp H2RespMap)) -> (map str str)
-    (get resp ':headers))
+    (match resp ((record (:headers h) &open) h)))
 
   ;; Return the :body string from an HTTP/2 response record.
   (def acr-h2-resp-body ((resp H2RespMap)) -> str
-    (get resp ':body))
+    (match resp ((record (:body b) &open) b)))
 
   ;; Return the request trailer fields (kept apart from :headers so trailers never override them).
   (def acr-h2-req-trailers ((req H2ReqMap)) -> (map str str)
-    (get req ':trailers))
+    (match req ((record (:trailers tr) &open) tr)))
 
   ;; Build an HTTP/2 request record from decoded pseudo-headers, regular headers, trailers, and body.
   (def- make-req-map ((method str) (path str) (scheme str) (authority str)
@@ -680,11 +678,11 @@
             (ev (car evs)))
         (cond
           ((fx< ev 0)
-           (if (not (null so)) (send so (H2SrvCtlAck)) nil)
-           (if (not (null co)) (send co (H2CliCtlAck)) nil))
+           (when-some (s so) (send s (H2SrvCtlAck)))
+           (when-some (c co) (send c (H2CliCtlAck))))
           (t
-           (if (not (null so)) (send so (H2SrvWriterEv (fx/ ev 2) (fxand ev 1))) nil)
-           (if (not (null co)) (send co (H2CliWriterEv (fx/ ev 2) (fxand ev 1))) nil)))
+           (when-some (s so) (send s (H2SrvWriterEv (fx/ ev 2) (fxand ev 1))))
+           (when-some (c co) (send c (H2CliWriterEv (fx/ ev 2) (fxand ev 1))))))
         (writer-emit-evs ws (cdr evs)))))
 
   ;; Close the transport exactly once (waking the reader) and drop all send state and unsent bytes;
@@ -903,11 +901,10 @@
            (match (transport-read-exact tr buf1 plen -1)
              ((H2ExactEof) (make-readframeres 'eof nil 0 "" ""))
              ((H2ExactOk payload buf2)
-              (let* ((frame (make-h2frame ftype flags sid payload))
-                     (verr (hp/validate-h2-frame frame)))
-                (if (null verr)
-                  (make-readframeres 'ok frame 0 "" buf2)
-                  (make-readframeres 'err nil (car verr) (cdr verr) ""))))))))))
+              (let ((frame (make-h2frame ftype flags sid payload)))
+                (if-some (verr (hp/validate-h2-frame frame))
+                  (make-readframeres 'err nil (car verr) (cdr verr) "")
+                  (make-readframeres 'ok frame 0 "" buf2))))))))))
 
   ;; Reader actor for a client connection: pushes decoded frames to the client coordinator, never more
   ;; than acr-h2-reader-window ahead of it.
@@ -959,11 +956,11 @@
   ;; worker is free (releasing the stream's slot); a large body asks to retire the worker (srv-small-job-p).
   (def- (srv-worker-run !e) ((handler (fn (H2ReqMap) H2RespMap !e)) (writer (pid H2WriterCmd))
                              (coord (pid H2SrvCoordMsg)) (sid i64) (req H2ReqMap)) -> bool (!io !actors !e)
-    (let* ((resp (funcall handler req))
-           (body (get resp ':body)))
-      (send writer (H2WSendResp sid (get resp ':status) (get resp ':headers) body))
-      (send coord (H2SrvWorkerDone sid (self) (srv-small-job-p (get req ':body) body)))
-      t))
+    (match (funcall handler req)
+      ((record (:status status) (:headers hdrs) (:body body) &open)
+       (send writer (H2WSendResp sid status hdrs body))
+       (send coord (H2SrvWorkerDone sid (self) (srv-small-job-p (acr-h2-req-body req) body)))
+       t)))
 
   ;; Pooled handler worker of one connection (like an HTTP/1.1 keep-alive connection actor), one stream at a time;
   ;; only clean completions of unreset streams are reused. It exits on a stop, a missing verdict, coordinator exit,
@@ -1001,8 +998,9 @@
   (def- (srv-dispatch !e) ((ss H2SrvState) (sid i64) (method str) (path str) (scheme str) (authority str)
                            (headers (map str str)) (trailers (map str str)) (body str)
                            (handler (fn (H2ReqMap) H2RespMap !e))) -> H2SrvState (!io !actors !e)
-    (let* ((pooled (srv-worker-take ss))
-           (w (if (null pooled) (spawn-srv-worker handler (h2srvstate-writer ss)) pooled)))
+    (let ((w (if-some (pooled (srv-worker-take ss))
+               pooled
+               (spawn-srv-worker handler (h2srvstate-writer ss)))))
       (send w (H2WkRun sid method path scheme authority headers trailers body))
       (h2srvstate-with-active (srv-drop-stream (srv-worker-assign ss w sid) sid)
         (active-set (h2srvstate-active ss) sid 2))))
@@ -1237,12 +1235,11 @@
       ((H2SrvWorkerIdleExit w)
        (h2-srv-coord-loop (srv-worker-idle-exit ss w) handler))
       ((H2SrvInFrame frame)
-       (let ((r (srv-on-frame ss frame handler)))
-         (if (null r)
-           (progn
-             (srv-stop-workers ss)
-             'closed)
-           (h2-srv-coord-loop (srv-grant-credit r) handler))))))
+       (if-some (r (srv-on-frame ss frame handler))
+         (h2-srv-coord-loop (srv-grant-credit r) handler)
+         (progn
+           (srv-stop-workers ss)
+           'closed)))))
 
   ;; Run the HTTP/2 server protocol over a connected transport with explicit receive body and
   ;; concurrent-stream bounds (advertised as SETTINGS_MAX_CONCURRENT_STREAMS).
@@ -1312,17 +1309,15 @@
   ;; Start a multiplexed HTTP/2 (h2c) server with explicit max request body and max concurrent streams.
   (def (acr-h2-start-opts !e) ((port i64) (handler (fn (H2ReqMap) H2RespMap !e))
                                (max-body i64) (max-streams i64)) -> (? H2Server) (!io !actors !e)
-    (let ((lp (net/acr-tcp-listen-opt port)))
-      (if (null lp)
-        nil
-        (let* ((lfd (car lp))
-               (bport (cdr lp))
-               (mgr (spawn (lambda ()
-                      (let* ((mself (self))
-                             (acc (spawn (lambda () (h2-accept-loop lfd mself)) nil)))
-                        (h2-srv-mgr-loop handler lfd max-body max-streams acc (map))))
-                      nil)))
-          (make-h2server lfd bport mgr)))))
+    (when-some (lp (net/acr-tcp-listen-opt port))
+      (let* ((lfd (car lp))
+             (bport (cdr lp))
+             (mgr (spawn (lambda ()
+                    (let* ((mself (self))
+                           (acc (spawn (lambda () (h2-accept-loop lfd mself)) nil)))
+                      (h2-srv-mgr-loop handler lfd max-body max-streams acc (map))))
+                    nil)))
+        (make-h2server lfd bport mgr))))
 
   ;; Start a multiplexed HTTP/2 (h2c) server on port (0 for ephemeral) with handler and default bounds.
   (def (acr-h2-start !e) ((port i64) (handler (fn (H2ReqMap) H2RespMap !e))) -> (? H2Server) (!io !actors !e)
@@ -1373,9 +1368,9 @@
                                (cself (pid H2ClientCmd))) -> bool !actors
     (if (null ks)
       t
-      (let* ((w (get waiters (car ks)))
-             (rt (h2pingwait-reply-to w)))
-        (if (not (null rt)) (send rt (H2PingAns cself (h2pingwait-token w) nil)) nil)
+      (let ((w (get waiters (car ks))))
+        (when-some (rt (h2pingwait-reply-to w))
+          (send rt (H2PingAns cself (h2pingwait-token w) nil)))
         (fail-all-ping-waiters waiters (cdr ks) cself))))
 
   ;; Fail every stream, queued request, and PING waiter of a client connection.
@@ -1419,10 +1414,8 @@
 
   ;; Reserve credit for one control reply and queue it.
   (def- cli-send-ctl ((cs H2CliState) (wire str)) -> (? H2CliState) !actors
-    (let ((res (cli-ctl-reserve cs)))
-      (if (null res)
-        nil
-        (cli-ctl-emit res wire))))
+    (when-some (res (cli-ctl-reserve cs))
+      (cli-ctl-emit res wire)))
 
   ;; Count one consumed frame and refill the reader's credit window in batches.
   (def- cli-grant-credit ((cs H2CliState)) -> H2CliState !actors
@@ -1598,24 +1591,22 @@
                   (h2clistate-peer-max-frame cs) (h2clistate-peer-max-streams cs)))))
       (if (not (hp/h2settingsvals-ok sv))
         (cli-fatal cs (hp/h2settingsvals-err-code sv) "invalid peer SETTINGS")
-        (let ((acked (cli-ctl-reserve cs)))
-          (if (null acked)
-            nil
-            (let ((writer (h2clistate-writer acked)))
-              ;; RFC 9113 Section 6.5: apply the settings before acknowledging them (see srv-on-settings).
-              (send writer (H2WPeerSettings (hp/h2settingsvals-max-frame sv) (hp/h2settingsvals-init-win sv)
-                             (hp/h2settingsvals-hdr-tbl sv)))
-              (cli-ctl-emit acked (acr-h2-frame-settings-ack))
-              (cli-dispatch
-                (h2clistate-with-got-settings
-                  (h2clistate-with-peer-max-streams
-                    (h2clistate-with-peer-hdr-tbl
-                      (h2clistate-with-peer-init-win
-                        (h2clistate-with-peer-max-frame acked (hp/h2settingsvals-max-frame sv))
-                        (hp/h2settingsvals-init-win sv))
-                      (hp/h2settingsvals-hdr-tbl sv))
-                    (hp/h2settingsvals-max-streams sv))
-                  t))))))))
+        (when-some (acked (cli-ctl-reserve cs))
+          (let ((writer (h2clistate-writer acked)))
+            ;; RFC 9113 Section 6.5: apply the settings before acknowledging them (see srv-on-settings).
+            (send writer (H2WPeerSettings (hp/h2settingsvals-max-frame sv) (hp/h2settingsvals-init-win sv)
+                           (hp/h2settingsvals-hdr-tbl sv)))
+            (cli-ctl-emit acked (acr-h2-frame-settings-ack))
+            (cli-dispatch
+              (h2clistate-with-got-settings
+                (h2clistate-with-peer-max-streams
+                  (h2clistate-with-peer-hdr-tbl
+                    (h2clistate-with-peer-init-win
+                      (h2clistate-with-peer-max-frame acked (hp/h2settingsvals-max-frame sv))
+                      (hp/h2settingsvals-init-win sv))
+                    (hp/h2settingsvals-hdr-tbl sv))
+                  (hp/h2settingsvals-max-streams sv))
+                t)))))))
 
   ;; Fail streams above last-sid on GOAWAY, cancelling their outbound uploads in the writer.
   (def- fail-streams-after-goaway ((cs H2CliState) (ks (list i64)) (last-sid i64) (res H2Result)) -> H2CliState !actors
@@ -1649,9 +1640,9 @@
          (cli-send-ctl cs (acr-h2-frame-ping payload t)))
         ((not (has pings payload)) cs)
         (t
-         (let* ((w (get pings payload))
-                (rt (h2pingwait-reply-to w)))
-           (if (not (null rt)) (send rt (H2PingAns (self) (h2pingwait-token w) payload)) nil)
+         (let ((w (get pings payload)))
+           (when-some (rt (h2pingwait-reply-to w))
+             (send rt (H2PingAns (self) (h2pingwait-token w) payload)))
            (h2clistate-with-pings cs (del pings payload)))))))
 
   ;; Dispatch one validated incoming frame on a client connection; nil ends the connection.
@@ -1825,10 +1816,9 @@
          (cli-fail-everything cs (H2Err detail))
          'proto-err)
         ((H2CliInFrame frame)
-         (let ((r (cli-on-frame cs frame)))
-           (if (null r)
-             'closed
-             (h2-cli-coord-loop (cli-grant-credit r))))))))
+         (if-some (r (cli-on-frame cs frame))
+           (h2-cli-coord-loop (cli-grant-credit r))
+           'closed)))))
 
   ;; Establish an HTTP/2 client connection over a transport with an explicit response body bound;
   ;; the coordinator owns its writer (to receive stream lifecycle events) and reader.
@@ -1864,10 +1854,8 @@
 
   ;; Connect a cleartext HTTP/2 (h2c) client to host:port with an explicit response body bound.
   (def acr-h2-connect-opts ((host str) (port i64) (max-body i64)) -> (? H2Client) (!io !actors)
-    (let ((fd (net/acr-tcp-connect-opt host port 10000)))
-      (if (null fd)
-        nil
-        (acr-h2-connect-transport-opts (acr-h2-tcp-transport fd) (cat host ":" (str port)) "http" max-body))))
+    (when-some (fd (net/acr-tcp-connect-opt host port 10000))
+      (acr-h2-connect-transport-opts (acr-h2-tcp-transport fd) (cat host ":" (str port)) "http" max-body)))
 
   ;; Connect a cleartext HTTP/2 (h2c) client to host:port over ACR non-blocking TCP.
   (def acr-h2-connect ((host str) (port i64)) -> (? H2Client) (!io !actors)
