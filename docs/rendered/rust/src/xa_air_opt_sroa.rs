@@ -1,4 +1,6 @@
-// [Alien pure view (rust) | 101 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 248 fns, 0 structs | 0 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1124,14 +1126,38 @@ pub fn xa_air_sroa_classify_edge(bname: Val, args: Val, j: Val, ctx: Val, good: 
         let nm = xa_air_sroa_vname(head(args));
         let rn = (if nm.is_none() { None } else { (nth(1, ctx)).get(nm) });
         let pn = xa_air_sroa_param_name_at(ctx, bname, j);
-        let ok = (
-            rn.is_none() ||
-            (
-                (!good.contains_key(rn)) ||
-                ((!pn.is_none()) && ((nth(4, ctx)).contains_key(pn) && ((nth(1, ctx)).get(pn) == rn)))
-            )
-        );
+        let ok = if rn.is_none() {
+            true
+        } else {
+            if (!good.contains_key(rn)) {
+                true
+            } else {
+                if ((!pn.is_none()) && (nth(4, ctx)).contains_key(pn) && ((nth(1, ctx)).get(pn) == rn)) {
+                    true
+                } else {
+                    xa_air_sroa_grp_edge_p(ctx, good, pn, rn)
+                }
+            }
+        };
         xa_air_sroa_classify_edge(bname, tail(args), al_wrap((j + 1)), ctx, good, (if al_truthy(&(ok)) { bad } else { map_put(bad, rn, true) }))
+    }
+}
+
+/// True when root `rn` may flow into active phi-group parameter `pn`: a parameter or feeding root of the same group.
+pub fn xa_air_sroa_grp_edge_p(ctx: Val, good: Val, pn: Val, rn: Val) -> Val {
+    let gid = (if pn.is_none() { None } else { (nth(6, ctx)).get(pn) });
+    if (!gid.is_none()) {
+        if good.contains_key(pn) {
+            if ((nth(6, ctx)).get(rn) == gid) {
+                true
+            } else {
+                xa_air_sroa_int_in_p(gid, (nth(7, ctx)).get(rn))
+            }
+        } else {
+            None
+        }
+    } else {
+        None
     }
 }
 
@@ -1205,10 +1231,63 @@ pub fn xa_air_sroa_solve(ctx: Val, good: Val, fuel: i64) -> Val {
     let reach = xa_air_sroa_reach(vec![xa_air_blk_name(blocks[0])], blocks, nth(3, ctx), nth(2, cs), HashMap::new());
     let cr = xa_air_sroa_classify(blocks, 0, nb, ctx, good, cs, reach, HashMap::new(), HashMap::new());
     let dr = xa_air_sroa_drop_bad(nth(5, ctx), nth(0, cr), good, None);
-    if (al_truthy(&(tail(dr))) && (fuel > 0) && (head(dr).len() > 0)) {
-        xa_air_sroa_solve(ctx, head(dr), al_wrap((fuel - 1)))
+    let gp = xa_air_sroa_grp_prop(map_keys(nth(8, ctx)), nth(8, ctx), head(dr), None);
+    let chg = al_or(tail(dr), || tail(gp));
+    if (al_truthy(&(chg)) && (fuel > 0) && (head(gp).len() > 0)) {
+        xa_air_sroa_solve(ctx, head(gp), al_wrap((fuel - 1)))
     } else {
-        vec![(if al_truthy(&(tail(dr))) { HashMap::new() } else { good }), cs, reach, nth(1, cr)]
+        vec![(if al_truthy(&(chg)) { HashMap::new() } else { good }), cs, reach, nth(1, cr)]
+    }
+}
+
+/// Drops every parameter of a phi group that has a parameter or feeding root outside the active set. Returns
+/// `(good . removed-any)`.
+pub fn xa_air_sroa_grp_prop(gids: Val, gmem: Val, good: Val, chg: Val) -> Val {
+    if gids.is_none() {
+        cons(good, chg)
+    } else {
+        let m = gmem.get(head(gids));
+        let dead = (
+            (!(al_truthy(&(xa_air_sroa_all_in_p(head(m), good))))) ||
+            (!(al_truthy(&(xa_air_sroa_all_in_p(tail(m), good)))))
+        );
+        let live = xa_air_sroa_any_in_p(head(m), good);
+        if (al_truthy(&(dead)) && al_truthy(&(live))) {
+            xa_air_sroa_grp_prop(tail(gids), gmem, xa_air_sroa_del_all(head(m), good), true)
+        } else {
+            xa_air_sroa_grp_prop(tail(gids), gmem, good, chg)
+        }
+    }
+}
+
+/// True when the set `s` holds every name of `xs`.
+pub fn xa_air_sroa_all_in_p(xs: Val, s: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if (!s.contains_key(head(xs))) {
+        None
+    } else {
+        xa_air_sroa_all_in_p(tail(xs), s)
+    }
+}
+
+/// True when the set `s` holds some name of `xs`.
+pub fn xa_air_sroa_any_in_p(xs: Val, s: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if s.contains_key(head(xs)) {
+        true
+    } else {
+        xa_air_sroa_any_in_p(tail(xs), s)
+    }
+}
+
+/// Removes every name of `xs` from the set `s`.
+pub fn xa_air_sroa_del_all(xs: Val, s: Val) -> Val {
+    if xs.is_none() {
+        s
+    } else {
+        xa_air_sroa_del_all(tail(xs), (if s.contains_key(head(xs)) { map_del(s, head(xs)) } else { s }))
     }
 }
 
@@ -1234,6 +1313,8 @@ pub fn xa_air_sroa_plan(names: Val, ctx: Val, good: Val, acts: Val, tbl: Val) ->
 pub fn xa_air_sroa_plan_dels(keys: Val, act: Val) -> Val {
     if keys.is_none() {
         act
+    } else if head(keys).is_none() {
+        xa_air_sroa_plan_dels(tail(keys), act)
     } else {
         xa_air_sroa_plan_dels(tail(keys), map_put(act, head(keys), sym("del")))
     }
@@ -1292,37 +1373,64 @@ pub fn xa_air_sroa_int_in_p(j: Val, xs: Val) -> Val {
     }
 }
 
-/// Substitutes operands, dropping the arguments of removed parameters inside block references.
-pub fn xa_air_sroa_subst_ops(ops: Val, subst: Val, drop: Val, acc: Val) -> Val {
+/// Substitutes operands under the plan `tbl`, dropping or expanding the arguments of removed or split parameters.
+pub fn xa_air_sroa_subst_ops(ops: Val, tbl: Val, acc: Val) -> Val {
     if ops.is_none() {
         reverse(acc)
     } else {
         let op = head(ops);
         let tag = (if pairp(op) { head(op) } else { None });
-        xa_air_sroa_subst_ops(tail(ops), subst, drop, cons(
-            (if al_eq(tag, sym("var")) { xa_air_sroa_resolve(op, subst, 64) } else { (if al_eq(tag, sym("blk-ref")) { xa_air_sroa_subst_blk_ref(op, subst, drop) } else { (if (al_eq(tag, sym("sw-arm")) && al_eq(xa_air_v_op_tag(nth(2, op)), sym("blk-ref"))) { vec![sym("sw-arm"), nth(1, op), xa_air_sroa_subst_blk_ref(nth(2, op), subst, drop)] } else { op }) }) }),
+        xa_air_sroa_subst_ops(tail(ops), tbl, cons(
+            (if al_eq(tag, sym("var")) { xa_air_sroa_resolve(op, nth(1, tbl), 64) } else { (if al_eq(tag, sym("blk-ref")) { xa_air_sroa_subst_blk_ref(op, tbl) } else { (if (al_eq(tag, sym("sw-arm")) && al_eq(xa_air_v_op_tag(nth(2, op)), sym("blk-ref"))) { vec![sym("sw-arm"), nth(1, op), xa_air_sroa_subst_blk_ref(nth(2, op), tbl)] } else { op }) }) }),
             acc
         ))
     }
 }
 
-/// Block reference with the arguments of its target's removed parameters dropped and the rest substituted.
-pub fn xa_air_sroa_subst_blk_ref(op: Val, subst: Val, drop: Val) -> Val {
+/// Block reference with the arguments of its target's removed parameters dropped, split ones expanded, rest substituted.
+pub fn xa_air_sroa_subst_blk_ref(op: Val, tbl: Val) -> Val {
     vec![
         sym("blk-ref"),
         nth(1, op),
-        xa_air_sroa_drop_args(nth(2, op), 0, drop.get(nth(1, op)), subst, None)
+        xa_air_sroa_drop_args(nth(2, op), 0, (nth(3, tbl)).get(nth(1, op)), (nth(4, tbl)).get(nth(1, op)), tbl, None)
     ]
 }
 
-/// Block-reference argument list without the dropped indices, the rest substituted.
-pub fn xa_air_sroa_drop_args(args: Val, j: Val, dj: Val, subst: Val, acc: Val) -> Val {
+/// Block-reference argument list without the dropped indices `dj`, split indices `sp` expanded, the rest substituted.
+pub fn xa_air_sroa_drop_args(args: Val, j: Val, dj: Val, sp: Val, tbl: Val, acc: Val) -> Val {
+    let se = (if args.is_none() { None } else { xa_air_sroa_assq(j, sp) });
     if args.is_none() {
         reverse(acc)
     } else if al_truthy(&(xa_air_sroa_int_in_p(j, dj))) {
-        xa_air_sroa_drop_args(tail(args), al_wrap((j + 1)), dj, subst, acc)
+        xa_air_sroa_drop_args(tail(args), al_wrap((j + 1)), dj, sp, tbl, acc)
+    } else if (!se.is_none()) {
+        xa_air_sroa_drop_args(tail(args), al_wrap((j + 1)), dj, sp, tbl, xa_air_sroa_expand(head(args), tail(se), tbl, acc))
     } else {
-        xa_air_sroa_drop_args(tail(args), al_wrap((j + 1)), dj, subst, cons(xa_air_sroa_resolve(head(args), subst, 64), acc))
+        xa_air_sroa_drop_args(tail(args), al_wrap((j + 1)), dj, sp, tbl, cons(xa_air_sroa_resolve(head(args), nth(1, tbl), 64), acc))
+    }
+}
+
+/// Entry `(j . specs)` of a split list, or nil.
+pub fn xa_air_sroa_assq(j: Val, sp: Val) -> Val {
+    if sp.is_none() {
+        None
+    } else if (head(head(sp)) == j) {
+        head(sp)
+    } else {
+        xa_air_sroa_assq(j, tail(sp))
+    }
+}
+
+/// Pushes the field operands (spec order) of the root an argument into a split parameter aliases onto `acc`.
+pub fn xa_air_sroa_expand(op: Val, specs: Val, tbl: Val, acc: Val) -> Val {
+    if specs.is_none() {
+        acc
+    } else {
+        let ctx = nth(5, tbl);
+        let r = (nth(0, ctx)).get((nth(1, ctx)).get(xa_air_sroa_vname(op)));
+        let k = nth(0, head(specs));
+        let f = (if (k == -1) { nth(0, xa_air_sroa_r_elems(r)) } else { (if (k == -2) { nth(1, xa_air_sroa_r_elems(r)) } else { tail(xa_air_sroa_r_slots(r).get(k)) }) });
+        xa_air_sroa_expand(op, tail(specs), tbl, cons(xa_air_sroa_resolve(f, nth(1, tbl), 64), acc))
     }
 }
 
@@ -1376,7 +1484,7 @@ pub fn xa_air_sroa_rw_insts(insts: Val, i: Val, n: Val, b: Val, tbl: Val, acc: V
                 xa_air_mk_inst(
                     xa_air_inst_dsts(ins),
                     xa_air_inst_op(ins),
-                    xa_air_sroa_subst_ops(xa_air_inst_args(ins), subst, nth(3, tbl), None),
+                    xa_air_sroa_subst_ops(xa_air_inst_args(ins), tbl, None),
                     xa_air_sroa_facts(xa_air_inst_facts(ins), subst, nth(2, tbl), None),
                     xa_air_inst_src(ins),
                     xa_air_inst_attrs(ins)
@@ -1387,15 +1495,18 @@ pub fn xa_air_sroa_rw_insts(insts: Val, i: Val, n: Val, b: Val, tbl: Val, acc: V
     }
 }
 
-/// Block parameters without the dropped indices, the `len-of` facts of the rest renamed like instruction facts.
-pub fn xa_air_sroa_rw_params(ps: Val, j: Val, dj: Val, tbl: Val, acc: Val) -> Val {
+/// Block parameters without the dropped indices, split ones replaced by their field parameters, the `len-of` facts of
+/// the rest renamed like instruction facts.
+pub fn xa_air_sroa_rw_params(ps: Val, j: Val, dj: Val, sp: Val, tbl: Val, acc: Val) -> Val {
     if ps.is_none() {
         reverse(acc)
     } else if al_truthy(&(xa_air_sroa_int_in_p(j, dj))) {
-        xa_air_sroa_rw_params(tail(ps), al_wrap((j + 1)), dj, tbl, acc)
+        xa_air_sroa_rw_params(tail(ps), al_wrap((j + 1)), dj, sp, tbl, acc)
+    } else if (!(xa_air_sroa_assq(j, sp)).is_none()) {
+        xa_air_sroa_rw_params(tail(ps), al_wrap((j + 1)), dj, sp, tbl, xa_air_sroa_spec_params(tail(xa_air_sroa_assq(j, sp)), acc))
     } else {
         let p = head(ps);
-        xa_air_sroa_rw_params(tail(ps), al_wrap((j + 1)), dj, tbl, cons(
+        xa_air_sroa_rw_params(tail(ps), al_wrap((j + 1)), dj, sp, tbl, cons(
             if (pairp(tail(p)) && pairp(tail(tail(p)))) {
                 vec![nth(0, p), nth(1, p), xa_air_sroa_facts(nth(2, p), nth(1, tbl), nth(2, tbl), None)]
             } else {
@@ -1420,14 +1531,14 @@ pub fn xa_air_sroa_rw_blocks(blocks: Val, b: Val, nb: Val, reach: Val, cb: Val, 
             let term = xa_air_opt_cfold_term(xa_air_blk_term(blk), cb);
             let nterm = xa_air_mk_term(
                 xa_air_term_op(term),
-                xa_air_sroa_subst_ops(xa_air_term_args(term), nth(1, tbl), nth(3, tbl), None),
+                xa_air_sroa_subst_ops(xa_air_term_args(term), tbl, None),
                 xa_air_term_src(term),
                 xa_air_term_attrs(term)
             );
             let nblk = xa_air_mk_blk(
                 xa_air_blk_id(blk),
                 bname,
-                xa_air_sroa_rw_params(xa_air_blk_params(blk), 0, (nth(3, tbl)).get(bname), tbl, None),
+                xa_air_sroa_rw_params(xa_air_blk_params(blk), 0, (nth(3, tbl)).get(bname), (nth(4, tbl)).get(bname), tbl, None),
                 xa_air_list_to_vec(xa_air_sroa_rw_insts(insts, 0, insts.len(), b, tbl, None)),
                 nterm,
                 xa_air_blk_attrs(blk)
@@ -1455,9 +1566,20 @@ pub fn xa_air_sroa_all_good(names: Val, good: Val) -> Val {
     }
 }
 
-/// One SROA round over a function: discovery, aliasing, the escape fixed point and the rewrite. Returns `fn` itself when
-/// no root survives.
-pub fn xa_air_sroa_round(fn_: Val) -> Val {
+/// One SROA round over a function, retried on a loop-versioned copy when nothing changes (extending the guard tails of
+/// this pass invocation only when `tails-ok`). Returns `fn` itself when no root survives.
+pub fn xa_air_sroa_round(fn_: Val, tails_ok: Val) -> Val {
+    let r = xa_air_sroa_round_core(fn_);
+    if al_eq(r, fn_) {
+        xa_air_sroa_version_try(fn_, tails_ok)
+    } else {
+        r
+    }
+}
+
+/// One SROA round without loop versioning: discovery, aliasing, loop-carried phi groups, the escape fixed point and
+/// the rewrite. Returns `fn` itself when no root survives.
+pub fn xa_air_sroa_round_core(fn_: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     let nb = blocks.len();
     let disc = xa_air_sroa_discover(blocks, nb);
@@ -1466,37 +1588,2187 @@ pub fn xa_air_sroa_round(fn_: Val) -> Val {
         fn_
     } else {
         let cfg = xa_air_sroa_cfg_loop(blocks, 0, nb, HashMap::new(), HashMap::new());
-        let af = xa_air_sroa_alias_fix(blocks, head(cfg), tail(cfg), nth(2, disc), xa_air_sroa_seed_alias(names, HashMap::new()), HashMap::new(), 8);
+        let af0 = xa_air_sroa_alias_fix(blocks, head(cfg), tail(cfg), nth(2, disc), xa_air_sroa_seed_alias(names, HashMap::new()), HashMap::new(), 8);
+        let gx = xa_air_sroa_gx(blocks, nb, cfg, head(af0), disc);
+        let af = if (nth(5, gx)).is_none() {
+            af0
+        } else {
+            xa_air_sroa_alias_fix(blocks, head(cfg), tail(cfg), nth(2, disc), xa_air_sroa_seed_alias(nth(1, gx), HashMap::new()), HashMap::new(), 8)
+        };
         let blkidx = xa_air_sroa_blkidx(blocks, 0, nb, HashMap::new());
-        let ctx = vec![nth(0, disc), head(af), blocks, blkidx, tail(af), names];
-        let sv = xa_air_sroa_solve(ctx, xa_air_sroa_all_good(names, HashMap::new()), al_wrap((xa_list_len(names) + 1)));
-        let good = nth(0, sv);
-        if (good.len() == 0) {
+        let ctx = vec![nth(0, gx), head(af), blocks, blkidx, tail(af), nth(1, gx), nth(2, gx), nth(3, gx), nth(4, gx)];
+        let sv = xa_air_sroa_solve(ctx, xa_air_sroa_all_good(nth(1, gx), HashMap::new()), al_wrap((2 * al_wrap((xa_list_len(nth(1, gx)) + 1)))));
+        if ((nth(0, sv)).len() == 0) {
             fn_
         } else {
-            let t0 = xa_air_sroa_plan(names, ctx, good, nth(3, sv), vec![HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new()]);
-            let dd = xa_air_sroa_plan_aliases(map_keys(head(af)), ctx, good, HashMap::new(), HashMap::new());
-            let tbl = vec![nth(0, t0), nth(1, t0), head(dd), tail(dd)];
-            xa_air_opt_rebuild_fn(
-                fn_,
-                xa_air_sroa_rw_blocks(blocks, 0, nb, nth(2, sv), nth(2, nth(1, sv)), tbl, None)
-            )
+            xa_air_sroa_apply(fn_, blocks, nb, ctx, af, gx, sv)
         }
     }
 }
 
+/// Rewrites `fn` under the solved active set `sv`: deletions, field substitutions, dropped and split parameters.
+pub fn xa_air_sroa_apply(fn_: Val, blocks: Val, nb: Val, ctx: Val, af: Val, gx: Val, sv: Val) -> Val {
+    let good = nth(0, sv);
+    let t0 = xa_air_sroa_plan(nth(5, ctx), ctx, good, nth(3, sv), vec![HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new()]);
+    let dd = xa_air_sroa_plan_aliases(map_keys(head(af)), ctx, good, HashMap::new(), HashMap::new());
+    let tbl = vec![
+        nth(0, t0),
+        nth(1, t0),
+        head(dd),
+        tail(dd),
+        xa_air_sroa_plan_split(nth(5, gx), good, HashMap::new()),
+        ctx
+    ];
+    xa_air_opt_rebuild_fn(
+        fn_,
+        xa_air_sroa_rw_blocks(blocks, 0, nb, nth(2, sv), nth(2, nth(1, sv)), tbl, None)
+    )
+}
+
+/// Split table of the surviving group parameters `(p bname j specs)`: block name -> list of `(j . specs)`.
+pub fn xa_air_sroa_plan_split(ps: Val, good: Val, spl: Val) -> Val {
+    if ps.is_none() {
+        spl
+    } else {
+        let e = head(ps);
+        xa_air_sroa_plan_split(tail(ps), good, if good.contains_key(nth(0, e)) {
+            map_put(spl, nth(1, e), cons(cons(nth(2, e), nth(3, e)), spl.get(nth(1, e))))
+        } else {
+            spl
+        })
+    }
+}
+
+/// Field parameters `(name type)` of one split parameter's specs `((slot type name) ...)`, pushed onto `acc`.
+pub fn xa_air_sroa_spec_params(specs: Val, acc: Val) -> Val {
+    if specs.is_none() {
+        acc
+    } else {
+        xa_air_sroa_spec_params(tail(specs), cons(vec![nth(2, head(specs)), nth(1, head(specs)), None], acc))
+    }
+}
+
+/// Records the `h.const` symbol or fixnum operand of each destination of one block's instructions into `cvm`.
+pub fn xa_air_sroa_cv_insts(insts: Val, i: Val, n: Val, cvm: Val) -> Val {
+    if (i >= n) {
+        cvm
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let d0 = xa_air_sroa_dst1(ins);
+        let args = xa_air_inst_args(ins);
+        let a0 = (if pairp(args) { head(args) } else { None });
+        let ok = (
+            (!d0.is_none()) &&
+            (
+                (xa_air_inst_op(ins).to_string() == "h.const") &&
+                (pairp(a0) && (al_eq(head(a0), sym("imm-sym")) || (!xa_air_sroa_imm_int(a0).is_none())))
+            )
+        );
+        xa_air_sroa_cv_insts(insts, al_wrap((i + 1)), n, (if al_truthy(&(ok)) { map_put(cvm, d0, a0) } else { cvm }))
+    }
+}
+
+/// Symbol and fixnum constants of every `h.const` destination of a function.
+pub fn xa_air_sroa_cv_scan(blocks: Val, b: Val, nb: Val, cvm: Val) -> Val {
+    if (b >= nb) {
+        cvm
+    } else {
+        let insts = xa_air_blk_insts(al_vec_ref(blocks, b));
+        xa_air_sroa_cv_scan(blocks, al_wrap((b + 1)), nb, xa_air_sroa_cv_insts(insts, 0, insts.len(), cvm))
+    }
+}
+
+/// Constant immediate a field operand stands for (a symbol or fixnum immediate, or an `h.const` of one), or nil.
+pub fn xa_air_sroa_op_const(op: Val, cvm: Val) -> Val {
+    let tag = (if pairp(op) { head(op) } else { None });
+    if al_eq(tag, sym("var")) {
+        cvm.get(nth(1, op))
+    } else if al_eq(tag, sym("imm-sym")) {
+        op
+    } else if (!xa_air_sroa_imm_int(op).is_none()) {
+        op
+    } else {
+        None
+    }
+}
+
+/// Adds the names one block defines (parameters and destinations) to the set `s`.
+pub fn xa_air_sroa_defs_insts(insts: Val, i: Val, n: Val, s: Val) -> Val {
+    if (i >= n) {
+        s
+    } else {
+        xa_air_sroa_defs_insts(insts, al_wrap((i + 1)), n, xa_air_sroa_defs_dsts(xa_air_inst_dsts(al_vec_ref(insts, i)), s))
+    }
+}
+
+/// Adds the destination names of `ds` (or block parameters) to the set `s`.
+pub fn xa_air_sroa_defs_dsts(ds: Val, s: Val) -> Val {
+    if ds.is_none() {
+        s
+    } else {
+        xa_air_sroa_defs_dsts(tail(ds), map_put(s, nth(0, head(ds)), true))
+    }
+}
+
+/// Every SSA name the blocks define (rebuilt here because an inliner may leave the value table stale).
+pub fn xa_air_sroa_defnames(blocks: Val, b: Val, nb: Val, s: Val) -> Val {
+    if (b >= nb) {
+        s
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let insts = xa_air_blk_insts(blk);
+        xa_air_sroa_defnames(blocks, al_wrap((b + 1)), nb, xa_air_sroa_defs_insts(insts, 0, insts.len(), xa_air_sroa_defs_dsts(xa_air_blk_params(blk), s)))
+    }
+}
+
+/// Adds the terminator edges of `ops` leaving block `b` to `inc` as `target -> list of (b . args)`.
+pub fn xa_air_sroa_inc_edges(ops: Val, b: Val, inc: Val) -> Val {
+    if ops.is_none() {
+        inc
+    } else {
+        let op = head(ops);
+        let tag = (if pairp(op) { head(op) } else { None });
+        if al_eq(tag, sym("blk-ref")) {
+            xa_air_sroa_inc_edges(tail(ops), b, map_put(inc, nth(1, op), cons(cons(b, nth(2, op)), inc.get(nth(1, op)))))
+        } else if al_eq(tag, sym("sw-arm")) {
+            xa_air_sroa_inc_edges(cons(nth(2, op), tail(ops)), b, inc)
+        } else {
+            xa_air_sroa_inc_edges(tail(ops), b, inc)
+        }
+    }
+}
+
+/// Terminator edges into every block with their source block index.
+pub fn xa_air_sroa_inc_src(blocks: Val, b: Val, nb: Val, inc: Val) -> Val {
+    if (b >= nb) {
+        inc
+    } else {
+        xa_air_sroa_inc_src(blocks, al_wrap((b + 1)), nb, xa_air_sroa_inc_edges(xa_air_term_args(xa_air_blk_term(al_vec_ref(blocks, b))), b, inc))
+    }
+}
+
+/// True when every incoming edge `(src . args)` of `es` carries exactly `n` arguments.
+pub fn xa_air_sroa_src_lens_p(es: Val, n: Val) -> Val {
+    if es.is_none() {
+        true
+    } else if (!(xa_list_len(tail(head(es))) == n)) {
+        None
+    } else {
+        xa_air_sroa_src_lens_p(tail(es), n)
+    }
+}
+
+/// Adds the unaliased `val` parameters of one block to the candidates `cand` (name -> (block . index)).
+pub fn xa_air_sroa_gc_params(ps: Val, j: Val, bname: Val, alias: Val, cand: Val) -> Val {
+    if ps.is_none() {
+        cand
+    } else {
+        let nm = xa_air_v_param_name(head(ps));
+        xa_air_sroa_gc_params(tail(ps), al_wrap((j + 1)), bname, alias, if ((xa_air_v_param_type(head(ps)).to_string() == "val") && (!alias.contains_key(nm))) {
+            map_put(cand, nm, cons(bname, j))
+        } else {
+            cand
+        })
+    }
+}
+
+/// Candidate phi parameters: unaliased `val` parameters of blocks eligible for aliasing with uniform incoming edges.
+pub fn xa_air_sroa_gc_blocks(blocks: Val, b: Val, nb: Val, inc: Val, badt: Val, alias: Val, cand: Val) -> Val {
+    if (b >= nb) {
+        cand
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let bname = xa_air_blk_name(blk);
+        let ps = xa_air_blk_params(blk);
+        let es = inc.get(bname);
+        xa_air_sroa_gc_blocks(blocks, al_wrap((b + 1)), nb, inc, badt, alias, if (ps.is_none() ||
+                es.is_none() ||
+                badt.contains_key(bname) ||
+                (!(al_truthy(&(xa_air_sroa_src_lens_p(es, xa_list_len(ps))))))) {
+            cand
+        } else {
+            xa_air_sroa_gc_params(ps, 0, bname, alias, cand)
+        })
+    }
+}
+
+/// Class of an incoming argument of a candidate: 'param (a candidate), 'root (an alias of a discovered root), 'ext (a
+/// variable passed by a source block of the set `ext-ok`, or by any block when it is `t`), or nil.
+pub fn xa_air_sroa_arg_class(op: Val, src: Val, alias: Val, roots: Val, cand: Val, ext_ok: Val) -> Val {
+    let nm = xa_air_sroa_vname(op);
+    if nm.is_none() {
+        None
+    } else if cand.contains_key(nm) {
+        sym("param")
+    } else if (alias.contains_key(nm) && roots.contains_key(alias.get(nm))) {
+        sym("root")
+    } else if ((!ext_ok.is_none()) && (al_eq(ext_ok, true) || ext_ok.contains_key(src))) {
+        sym("ext")
+    } else {
+        None
+    }
+}
+
+/// True when argument `j` of every incoming edge of `es` classifies.
+pub fn xa_air_sroa_gc_args_ok(es: Val, j: Val, alias: Val, roots: Val, cand: Val, ext_ok: Val) -> Val {
+    if es.is_none() {
+        true
+    } else if (xa_air_sroa_arg_class(nth(j, tail(head(es))), head(head(es)), alias, roots, cand, ext_ok)).is_none() {
+        None
+    } else {
+        xa_air_sroa_gc_args_ok(tail(es), j, alias, roots, cand, ext_ok)
+    }
+}
+
+/// One greatest-fixed-point sweep dropping candidates with an unclassifiable incoming argument. Returns (cand . changed).
+pub fn xa_air_sroa_gc_sweep(names: Val, inc: Val, alias: Val, roots: Val, cand: Val, ext_ok: Val, chg: Val) -> Val {
+    if names.is_none() {
+        cons(cand, chg)
+    } else {
+        let pj = cand.get(head(names));
+        if (pj.is_none() ||
+            al_truthy(&(xa_air_sroa_gc_args_ok(inc.get(head(pj)), tail(pj), alias, roots, cand, ext_ok)))) {
+            xa_air_sroa_gc_sweep(tail(names), inc, alias, roots, cand, ext_ok, chg)
+        } else {
+            xa_air_sroa_gc_sweep(tail(names), inc, alias, roots, map_del(cand, head(names)), ext_ok, true)
+        }
+    }
+}
+
+/// Coinductive candidate set: sweeps until stable, or no candidate when `fuel` runs out first.
+pub fn xa_air_sroa_gc_fix(names: Val, inc: Val, alias: Val, roots: Val, cand: Val, ext_ok: Val, fuel: i64) -> Val {
+    let r = xa_air_sroa_gc_sweep(names, inc, alias, roots, cand, ext_ok, None);
+    if (!al_truthy(&(tail(r)))) {
+        head(r)
+    } else if (fuel > 0) {
+        xa_air_sroa_gc_fix(names, inc, alias, roots, head(r), ext_ok, al_wrap((fuel - 1)))
+    } else {
+        HashMap::new()
+    }
+}
+
+/// Appends `(p . q)` for every incoming argument `j` of `es` that names a candidate `q`.
+pub fn xa_air_sroa_gc_pairs_es(es: Val, j: Val, p: Val, cand: Val, acc: Val) -> Val {
+    if es.is_none() {
+        acc
+    } else {
+        let q = xa_air_sroa_vname(nth(j, tail(head(es))));
+        xa_air_sroa_gc_pairs_es(tail(es), j, p, cand, (if ((!q.is_none()) && cand.contains_key(q)) { cons(cons(p, q), acc) } else { acc }))
+    }
+}
+
+/// Parameter flow pairs `(p . q)`: candidate `q` passed into candidate `p`.
+pub fn xa_air_sroa_gc_pairs(names: Val, inc: Val, cand: Val, acc: Val) -> Val {
+    if names.is_none() {
+        acc
+    } else {
+        let pj = cand.get(head(names));
+        xa_air_sroa_gc_pairs(tail(names), inc, cand, if pj.is_none() {
+            acc
+        } else {
+            xa_air_sroa_gc_pairs_es(inc.get(head(pj)), tail(pj), head(names), cand, acc)
+        })
+    }
+}
+
+/// Initial component labels: the k-th name gets label k.
+pub fn xa_air_sroa_lab_init(names: Val, k: i64, lab: Val) -> Val {
+    if names.is_none() {
+        lab
+    } else {
+        xa_air_sroa_lab_init(tail(names), al_wrap((k + 1)), map_put(lab, head(names), k))
+    }
+}
+
+/// One label sweep: both ends of each pair take the smaller label. Returns (lab . changed).
+pub fn xa_air_sroa_lab_sweep(pairs: Val, lab: Val, chg: Val) -> Val {
+    if pairs.is_none() {
+        cons(lab, chg)
+    } else {
+        let p = head(head(pairs));
+        let q = tail(head(pairs));
+        let a = lab.get(p);
+        let b = lab.get(q);
+        if (a == b) {
+            xa_air_sroa_lab_sweep(tail(pairs), lab, chg)
+        } else if (a < b) {
+            xa_air_sroa_lab_sweep(tail(pairs), map_put(lab, q, a), true)
+        } else {
+            xa_air_sroa_lab_sweep(tail(pairs), map_put(lab, p, b), true)
+        }
+    }
+}
+
+/// Connected-component labels of the flow pairs (bounded sweeps; an unconverged split only forms smaller groups).
+pub fn xa_air_sroa_lab_fix(pairs: Val, lab: Val, fuel: i64) -> Val {
+    let r = xa_air_sroa_lab_sweep(pairs, lab, None);
+    if (al_truthy(&(tail(r))) && (fuel > 0)) {
+        xa_air_sroa_lab_fix(pairs, head(r), al_wrap((fuel - 1)))
+    } else {
+        head(r)
+    }
+}
+
+/// Surviving candidates grouped by label: label -> list of names.
+pub fn xa_air_sroa_lab_groups(names: Val, lab: Val, cand: Val, acc: Val) -> Val {
+    if names.is_none() {
+        acc
+    } else if (!cand.contains_key(head(names))) {
+        xa_air_sroa_lab_groups(tail(names), lab, cand, acc)
+    } else {
+        let l = lab.get(head(names));
+        xa_air_sroa_lab_groups(tail(names), lab, cand, map_put(acc, l, cons(head(names), acc.get(l))))
+    }
+}
+
+/// Feeding roots of argument `j` of the edges `es` (a set) and whether an entry value feeds it. Returns (fs . ext).
+pub fn xa_air_sroa_gf_es(es: Val, j: Val, alias: Val, roots: Val, cand: Val, fs: Val, ext: Val) -> Val {
+    if es.is_none() {
+        cons(fs, ext)
+    } else {
+        let op = nth(j, tail(head(es)));
+        let cl = xa_air_sroa_arg_class(op, head(head(es)), alias, roots, cand, true);
+        xa_air_sroa_gf_es(tail(es), j, alias, roots, cand, (if al_eq(cl, sym("root")) { map_put(fs, alias.get(xa_air_sroa_vname(op)), true) } else { fs }), (if al_truthy(&(ext)) { ext } else { al_eq(cl, sym("ext")) }))
+    }
+}
+
+/// Feeding roots and entry-value flag of the parameters `ps` of one group. Returns (fs . ext).
+pub fn xa_air_sroa_gf(ps: Val, inc: Val, alias: Val, roots: Val, cand: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        acc
+    } else {
+        let pj = cand.get(head(ps));
+        xa_air_sroa_gf(tail(ps), inc, alias, roots, cand, xa_air_sroa_gf_es(inc.get(head(pj)), tail(pj), alias, roots, cand, head(acc), tail(acc)))
+    }
+}
+
+/// True when every slot of `keys` has the same type in slot maps `a` and `b`.
+pub fn xa_air_sroa_slots_match(keys: Val, a: Val, b: Val) -> Val {
+    if keys.is_none() {
+        true
+    } else if (!(b.contains_key(head(keys)) && (head(a.get(head(keys))) == head(b.get(head(keys)))))) {
+        None
+    } else {
+        xa_air_sroa_slots_match(tail(keys), a, b)
+    }
+}
+
+/// True when every feeding root of `fs` has the kind, pointer tag, header and slot layout of `r0`.
+pub fn xa_air_sroa_shapes_ok(fs: Val, roots: Val, r0: Val) -> Val {
+    if fs.is_none() {
+        true
+    } else {
+        let r = roots.get(head(fs));
+        if (xa_air_sroa_r_kind(r) == xa_air_sroa_r_kind(r0)) {
+            if (xa_air_sroa_r_tag(r) == xa_air_sroa_r_tag(r0)) {
+                if (xa_air_sroa_r_hdr(r) == xa_air_sroa_r_hdr(r0)) {
+                    if (xa_air_sroa_r_slots(r).len() == xa_air_sroa_r_slots(r0).len()) {
+                        if al_truthy(&(xa_air_sroa_slots_match(map_keys(xa_air_sroa_r_slots(r0)), xa_air_sroa_r_slots(r0), xa_air_sroa_r_slots(r)))) {
+                            xa_air_sroa_shapes_ok(tail(fs), roots, r0)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Constant of slot `k` agreed on by every feeding root of `fs`, or nil.
+pub fn xa_air_sroa_slot_const(fs: Val, roots: Val, k: Val, cvm: Val, c: Val) -> Val {
+    if fs.is_none() {
+        c
+    } else {
+        let x = xa_air_sroa_op_const(tail(xa_air_sroa_r_slots(roots.get(head(fs))).get(k)), cvm);
+        if (x.is_none() || ((!c.is_none()) && (!(x == c)))) {
+            None
+        } else {
+            xa_air_sroa_slot_const(tail(fs), roots, k, cvm, x)
+        }
+    }
+}
+
+/// Splits the slots of the group shape into `(consts . fields)`: consts maps a slot to `(type . immediate)`, fields lists
+/// the varying `(slot . type)` in slot order.
+pub fn xa_air_sroa_slot_split(keys: Val, r0: Val, fs: Val, roots: Val, cvm: Val, consts: Val, fields: Val) -> Val {
+    if keys.is_none() {
+        cons(consts, reverse(fields))
+    } else {
+        let k = head(keys);
+        let ty = head(xa_air_sroa_r_slots(r0).get(k));
+        let c = xa_air_sroa_slot_const(fs, roots, k, cvm, None);
+        if c.is_none() {
+            xa_air_sroa_slot_split(tail(keys), r0, fs, roots, cvm, consts, cons(cons(k, ty), fields))
+        } else {
+            xa_air_sroa_slot_split(tail(keys), r0, fs, roots, cvm, map_put(consts, k, cons(ty, c)), fields)
+        }
+    }
+}
+
+/// True when block `bname` lies on a CFG cycle (it is reachable from one of its successors).
+pub fn xa_air_sroa_on_cycle_p(bname: Val, blocks: Val, blkidx: Val) -> Val {
+    let bi = blkidx.get(bname);
+    (
+        (!bi.is_none()) &&
+        (xa_air_sroa_reach(xa_air_sroa_succ_names(al_vec_ref(blocks, bi), HashMap::new()), blocks, blkidx, HashMap::new(), HashMap::new())).contains_key(bname)
+    )
+}
+
+/// True when some parameter of `ps` belongs to a block on a CFG cycle (the group is loop-carried).
+pub fn xa_air_sroa_loop_grp_p(ps: Val, cand: Val, blocks: Val, blkidx: Val) -> Val {
+    if ps.is_none() {
+        None
+    } else if al_truthy(&(xa_air_sroa_on_cycle_p(head(cand.get(head(ps))), blocks, blkidx))) {
+        true
+    } else {
+        xa_air_sroa_loop_grp_p(tail(ps), cand, blocks, blkidx)
+    }
+}
+
+/// One phi group `(ps fs fields consts r0 ext)` from a component `ps`, or nil without a uniformly shaped feeding root, a
+/// parameter on a CFG cycle, or (unless `ext-ok`) with an entry value feeding it.
+pub fn xa_air_sroa_mk_group(ps: Val, bx: Val, inc: Val, alias: Val, roots: Val, cand: Val, cvm: Val, ext_ok: Val) -> Val {
+    let fe = xa_air_sroa_gf(ps, inc, alias, roots, cand, cons(HashMap::new(), None));
+    let fs = map_keys(head(fe));
+    let r0 = (if fs.is_none() { None } else { roots.get(head(fs)) });
+    if (r0.is_none() ||
+        (al_truthy(&(tail(fe))) && (!al_truthy(&(ext_ok)))) ||
+        (!(al_truthy(&(xa_air_sroa_shapes_ok(fs, roots, r0))))) ||
+        (!(al_truthy(&(xa_air_sroa_loop_grp_p(ps, cand, head(bx), tail(bx))))))) {
+        None
+    } else {
+        let sp = if (xa_air_sroa_r_kind(r0) == "pair") {
+            cons(HashMap::new(), vec![cons(-1, "val"), cons(-2, "val")])
+        } else {
+            xa_air_sroa_slot_split(map_keys(xa_air_sroa_r_slots(r0)), r0, fs, roots, cvm, HashMap::new(), None)
+        };
+        if (xa_list_len(tail(sp)) > 16) {
+            None
+        } else {
+            vec![ps, fs, tail(sp), head(sp), r0, tail(fe)]
+        }
+    }
+}
+
+/// Builds the groups of every component label of `labs`.
+pub fn xa_air_sroa_mk_groups(labs: Val, gm: Val, bx: Val, inc: Val, alias: Val, roots: Val, cand: Val, cvm: Val, ext_ok: Val, acc: Val) -> Val {
+    if labs.is_none() {
+        acc
+    } else {
+        let g = xa_air_sroa_mk_group(gm.get(head(labs)), bx, inc, alias, roots, cand, cvm, ext_ok);
+        xa_air_sroa_mk_groups(tail(labs), gm, bx, inc, alias, roots, cand, cvm, ext_ok, (if g.is_none() { acc } else { cons(g, acc) }))
+    }
+}
+
+/// Phi groups of a function: candidate parameters every incoming edge feeds with a root alias or another candidate
+/// (greatest fixed point), split into connected components. Returns `(cand . groups)`.
+pub fn xa_air_sroa_groups(blocks: Val, nb: Val, inc: Val, badt: Val, alias: Val, roots: Val, cvm: Val, ext_ok: Val) -> Val {
+    let cand0 = xa_air_sroa_gc_blocks(blocks, 0, nb, inc, badt, alias, HashMap::new());
+    let names = map_keys(cand0);
+    let n = al_wrap((xa_list_len(names) + 1));
+    if names.is_none() {
+        cons(cand0, None)
+    } else {
+        let cand = xa_air_sroa_gc_fix(names, inc, alias, roots, cand0, ext_ok, n);
+        let pairs = xa_air_sroa_gc_pairs(names, inc, cand, None);
+        let lab = xa_air_sroa_lab_fix(pairs, xa_air_sroa_lab_init(names, 0, HashMap::new()), n);
+        let gm = xa_air_sroa_lab_groups(names, lab, cand, HashMap::new());
+        cons(
+            cand,
+            xa_air_sroa_mk_groups(map_keys(gm), gm, cons(blocks, xa_air_sroa_blkidx(blocks, 0, nb, HashMap::new())), inc, alias, roots, cand, cvm, ext_ok, None)
+        )
+    }
+}
+
+/// Field specs `((slot type name) ...)` of group parameter `p` with fresh names. Returns (specs . taken).
+pub fn xa_air_sroa_fnames(fields: Val, p: Val, vt: Val, taken: Val, k: i64, acc: Val) -> Val {
+    if fields.is_none() {
+        cons(reverse(acc), taken)
+    } else {
+        let nm = xa_air_opt_licm_fresh(p, "_sr", k, vt, taken);
+        xa_air_sroa_fnames(tail(fields), p, vt, map_put(taken, nm, true), al_wrap((k + 1)), cons(vec![head(head(fields)), tail(head(fields)), nm], acc))
+    }
+}
+
+/// Slot map of a group parameter's root record: the constants plus one field variable per spec.
+pub fn xa_air_sroa_spec_slots(specs: Val, slots: Val) -> Val {
+    if specs.is_none() {
+        slots
+    } else {
+        xa_air_sroa_spec_slots(tail(specs), map_put(slots, nth(0, head(specs)), cons(nth(1, head(specs)), vec![sym("var"), nth(2, head(specs))])))
+    }
+}
+
+/// Root record of a group parameter: the group shape read through its field variables (no defining instruction).
+pub fn xa_air_sroa_pseudo_root(r0: Val, consts: Val, specs: Val) -> Val {
+    if (xa_air_sroa_r_kind(r0) == "pair") {
+        xa_air_sroa_mk_root("pair", 1, None, HashMap::new(), vec![vec![sym("var"), nth(2, nth(0, specs))], vec![sym("var"), nth(2, nth(1, specs))]], None, None, None)
+    } else {
+        xa_air_sroa_mk_root(xa_air_sroa_r_kind(r0), xa_air_sroa_r_tag(r0), xa_air_sroa_r_hdr(r0), xa_air_sroa_spec_slots(specs, consts), None, None, None, None)
+    }
+}
+
+/// Adds the parameters of group `g` (number `gid`) to the extension `(roots names gmap gfeed gmem psplit taken)`.
+pub fn xa_air_sroa_gx_params(ps: Val, g: Val, gid: Val, cand: Val, vt: Val, gx: Val) -> Val {
+    if ps.is_none() {
+        gx
+    } else {
+        let p = head(ps);
+        let fr = xa_air_sroa_fnames(nth(2, g), p, vt, nth(6, gx), 0, None);
+        let pj = cand.get(p);
+        xa_air_sroa_gx_params(tail(ps), g, gid, cand, vt, vec![
+            map_put(nth(0, gx), p, xa_air_sroa_pseudo_root(nth(4, g), nth(3, g), head(fr))),
+            cons(p, nth(1, gx)),
+            map_put(nth(2, gx), p, gid),
+            nth(3, gx),
+            nth(4, gx),
+            cons(vec![p, head(pj), tail(pj), head(fr)], nth(5, gx)),
+            tail(fr)
+        ])
+    }
+}
+
+/// Records group `gid` as a group of each feeding root of `fs`.
+pub fn xa_air_sroa_gx_feed(fs: Val, gid: Val, gfeed: Val) -> Val {
+    if fs.is_none() {
+        gfeed
+    } else {
+        xa_air_sroa_gx_feed(tail(fs), gid, map_put(gfeed, head(fs), cons(gid, gfeed.get(head(fs)))))
+    }
+}
+
+/// Adds every group of `gs` to the extension.
+pub fn xa_air_sroa_gx_loop(gs: Val, gid: i64, cand: Val, vt: Val, gx: Val) -> Val {
+    if gs.is_none() {
+        gx
+    } else {
+        let g = head(gs);
+        let gx1 = xa_air_sroa_gx_params(nth(0, g), g, gid, cand, vt, gx);
+        xa_air_sroa_gx_loop(tail(gs), al_wrap((gid + 1)), cand, vt, vec![
+            nth(0, gx1),
+            nth(1, gx1),
+            nth(2, gx1),
+            xa_air_sroa_gx_feed(nth(1, g), gid, nth(3, gx1)),
+            map_put(nth(4, gx1), gid, cons(nth(0, g), nth(1, g))),
+            nth(5, gx1),
+            nth(6, gx1)
+        ])
+    }
+}
+
+/// Phi-group extension of the discovered roots: `(roots names gmap gfeed gmem psplit taken)`, where group parameters
+/// become roots of their own read through fresh field variables.
+pub fn xa_air_sroa_gx(blocks: Val, nb: Val, cfg: Val, alias: Val, disc: Val) -> Val {
+    let gr = xa_air_sroa_groups(blocks, nb, xa_air_sroa_inc_src(blocks, 0, nb, HashMap::new()), tail(cfg), alias, nth(0, disc), xa_air_sroa_cv_scan(blocks, 0, nb, HashMap::new()), None);
+    let gx0 = vec![
+        nth(0, disc),
+        nth(1, disc),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        None,
+        HashMap::new()
+    ];
+    if tail(gr).is_none() {
+        gx0
+    } else {
+        xa_air_sroa_gx_loop(tail(gr), 0, head(gr), xa_air_sroa_defnames(blocks, 0, nb, HashMap::new()), gx0)
+    }
+}
+
+/// Gives a function whose entry block is a loop header a fresh parameter-passing entry block (`fn` when it is not).
+pub fn xa_air_sroa_entry_split(fn_: Val) -> Val {
+    let blocks = xa_air_fn_blocks(fn_);
+    let nb = blocks.len();
+    let inc = head(xa_air_sroa_cfg_loop(blocks, 0, nb, HashMap::new(), HashMap::new()));
+    if (!inc.contains_key(xa_air_blk_name(blocks[0]))) {
+        fn_
+    } else {
+        xa_air_opt_rebuild_fn(
+            fn_,
+            xa_air_list_to_vec(
+                xa_air_opt_licm_entry_pre(
+                    xa_air_opt_licm_vec_to_list(blocks, al_wrap((nb - 1)), None),
+                    None,
+                    xa_air_sroa_blkidx(blocks, 0, nb, HashMap::new()),
+                    xa_air_sroa_defnames(blocks, 0, nb, HashMap::new())
+                )
+            )
+        )
+    }
+}
+
+/// Versioned group parameters of the groups `gs` fed by an entry value: block name -> (index -> group).
+pub fn xa_air_sroa_vp_map(gs: Val, cand: Val, vp: Val) -> Val {
+    if gs.is_none() {
+        vp
+    } else {
+        xa_air_sroa_vp_map(tail(gs), cand, if al_truthy(&(nth(5, head(gs)))) {
+            xa_air_sroa_vp_params(nth(0, head(gs)), head(gs), cand, vp)
+        } else {
+            vp
+        })
+    }
+}
+
+/// Adds each parameter of group `g` to the versioning map.
+pub fn xa_air_sroa_vp_params(ps: Val, g: Val, cand: Val, vp: Val) -> Val {
+    if ps.is_none() {
+        vp
+    } else {
+        let pj = cand.get(head(ps));
+        let m = vp.get(head(pj));
+        xa_air_sroa_vp_params(tail(ps), g, cand, map_put(vp, head(pj), map_put((if m.is_none() { HashMap::new() } else { m }), tail(pj), g)))
+    }
+}
+
+/// Versioning plan `(vp alias roots tails)` of a function, or nil when no group needs a guard or the function has
+/// handlers or instruction-level block targets. Unknown values may enter from the entry block or from the
+/// tail of an earlier version guard (`tails`: block index -> failure edge).
+pub fn xa_air_sroa_vplan(fn_: Val, tails_ok: Val) -> Val {
+    let blocks = xa_air_fn_blocks(fn_);
+    let nb = blocks.len();
+    let disc = xa_air_sroa_discover(blocks, nb);
+    let cfg = xa_air_sroa_cfg_loop(blocks, 0, nb, HashMap::new(), HashMap::new());
+    if ((nth(1, disc)).is_none() || (!(tail(cfg).len() == 1))) {
+        None
+    } else {
+        let af = xa_air_sroa_alias_fix(blocks, head(cfg), tail(cfg), nth(2, disc), xa_air_sroa_seed_alias(nth(1, disc), HashMap::new()), HashMap::new(), 8);
+        let inc = xa_air_sroa_inc_src(blocks, 0, nb, HashMap::new());
+        let tails = if al_truthy(&(tails_ok)) {
+            xa_air_sroa_vg_tails(blocks, 1, nb, inc, HashMap::new())
+        } else {
+            HashMap::new()
+        };
+        let gr = xa_air_sroa_groups(blocks, nb, inc, tail(cfg), head(af), nth(0, disc), xa_air_sroa_cv_scan(blocks, 0, nb, HashMap::new()), map_put(tails, 0, true));
+        let vp = xa_air_sroa_vp_map(tail(gr), head(gr), HashMap::new());
+        if (vp.len() == 0) {
+            None
+        } else {
+            vec![vp, head(af), nth(0, disc), tails]
+        }
+    }
+}
+
+/// True when every instruction of `insts` is a side-effect-free guard or copy operation of a version guard chain.
+pub fn xa_air_sroa_vg_pure_p(insts: Val, i: i64, n: i64) -> Val {
+    if (i >= n) {
+        true
+    } else {
+        let op = (xa_air_inst_op(al_vec_ref(insts, i))).to_string();
+        if ((op == "l.load") ||
+                (op == "h.refine") ||
+                (op == "h.is") ||
+                (op == "h.const") ||
+                (op == "h.car") ||
+                (op == "h.cdr") ||
+                (op == "l.eq") ||
+                (op == "h.eq") ||
+                (op == "l.alloc") ||
+                (op == "l.store") ||
+                (op == "l.tag") ||
+                (op == "h.cons") ||
+                (op == "h.vec.new") ||
+                (op == "l.add")) {
+            xa_air_sroa_vg_pure_p(insts, al_wrap((i + 1)), n)
+        } else {
+            None
+        }
+    }
+}
+
+/// Failure edge of a version guard tail: block `b` named `sroa_vg*` ending in a jump, with one predecessor ending in a
+/// guard `br` to it, both holding only guard and copy instructions. Returns the failure edge or nil.
+pub fn xa_air_sroa_vg_tail(blocks: Val, b: Val, inc: Val) -> Val {
+    let blk = al_vec_ref(blocks, b);
+    let bn = xa_air_blk_name(blk);
+    let es = inc.get(bn);
+    let pb = (if (pairp(es) && tail(es).is_none()) { al_vec_ref(blocks, head(head(es))) } else { None });
+    let pt = (if pb.is_none() { None } else { xa_air_blk_term(pb) });
+    let pa = (if pt.is_none() { None } else { xa_air_term_args(pt) });
+    if ((bn.len() > 7) &&
+        ((&bn[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "sroa_vg") &&
+        (xa_air_term_op(xa_air_blk_term(blk)).to_string() == "jump") &&
+        (!pt.is_none()) &&
+        (xa_air_term_op(pt).to_string() == "br") &&
+        (xa_list_len(pa) == 3) &&
+        (nth(1, nth(1, pa)) == bn) &&
+        al_eq(xa_air_v_op_tag(nth(2, pa)), sym("blk-ref")) &&
+        (!(nth(1, nth(2, pa)) == bn)) &&
+        al_truthy(&(xa_air_sroa_vg_pure_p(xa_air_blk_insts(blk), 0, xa_air_blk_insts(blk).len()))) &&
+        al_truthy(&(xa_air_sroa_vg_pure_p(xa_air_blk_insts(pb), 0, xa_air_blk_insts(pb).len())))) {
+        nth(2, pa)
+    } else {
+        None
+    }
+}
+
+/// Version guard tails of blocks `b`..: block index -> failure edge.
+pub fn xa_air_sroa_vg_tails(blocks: Val, b: Val, nb: Val, inc: Val, acc: Val) -> Val {
+    if (b >= nb) {
+        acc
+    } else {
+        let f = xa_air_sroa_vg_tail(blocks, b, inc);
+        xa_air_sroa_vg_tails(blocks, al_wrap((b + 1)), nb, inc, (if f.is_none() { acc } else { map_put(acc, b, f) }))
+    }
+}
+
+/// Second chance for a function the plain round left unchanged: versions its loops whose phi groups an unknown entry
+/// value also feeds, kept only when SROA then replaces every guard-built copy.
+pub fn xa_air_sroa_version_try(fn_: Val, tails_ok: Val) -> Val {
+    let d = xa_air_sroa_discover(xa_air_fn_blocks(fn_), xa_air_fn_blocks(fn_).len());
+    if (nth(1, d)).is_none() {
+        fn_
+    } else {
+        let fn1 = xa_air_sroa_entry_split(fn_);
+        let vx = xa_air_sroa_vplan(fn1, tails_ok);
+        if vx.is_none() {
+            fn_
+        } else {
+            let b1 = xa_air_fn_blocks(fn1);
+            let full = xa_air_sroa_ve_any_p(xa_air_term_args(xa_air_blk_term(b1[0])), vx);
+            let vr = (if (!al_truthy(&(full))) { xa_air_sroa_chain_extend(fn1, vx) } else { (if (xa_air_sroa_n_insts(b1, 0, b1.len(), 0) <= 400) { xa_air_sroa_version(fn1, vx) } else { None }) });
+            let r = (if vr.is_none() { fn_ } else { xa_air_sroa_round_core(head(vr)) });
+            let bs = xa_air_fn_blocks(r);
+            if ((!vr.is_none()) &&
+                (!(al_eq(r, head(vr)))) &&
+                (!(al_truthy(&(xa_air_sroa_any_in_p(tail(vr), xa_air_sroa_defnames(bs, 0, bs.len(), HashMap::new()))))))) {
+                r
+            } else {
+                fn_
+            }
+        }
+    }
+}
+
+/// Names an instruction list defines, pushed onto `acc`.
+pub fn xa_air_sroa_insts_defs(insts: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        xa_air_sroa_insts_defs(insts, al_wrap((i + 1)), n, xa_air_sroa_dst_names(xa_air_inst_dsts(al_vec_ref(insts, i)), acc))
+    }
+}
+
+/// Destination (or parameter) names of `ds`, pushed onto `acc`.
+pub fn xa_air_sroa_dst_names(ds: Val, acc: Val) -> Val {
+    if ds.is_none() {
+        acc
+    } else {
+        xa_air_sroa_dst_names(tail(ds), cons(nth(0, head(ds)), acc))
+    }
+}
+
+/// Renaming map entries `name -> (var fresh)` for the names `ns`. Returns (vm . taken).
+pub fn xa_air_sroa_cl_names(ns: Val, vt: Val, vm: Val, taken: Val) -> Val {
+    if ns.is_none() {
+        cons(vm, taken)
+    } else {
+        let nn = xa_air_opt_licm_fresh(head(ns), "_ov", 0, vt, taken);
+        xa_air_sroa_cl_names(tail(ns), vt, map_put(vm, head(ns), vec![sym("var"), nn]), map_put(taken, nn, true))
+    }
+}
+
+/// Clone maps of blocks `b`.. (block and SSA names to fresh `_ov` names). Returns (vm bm bi taken).
+pub fn xa_air_sroa_cl_maps(blocks: Val, b: Val, nb: Val, vt: Val, bi: Val, vm: Val, bm: Val, taken: Val) -> Val {
+    if (b >= nb) {
+        vec![vm, bm, bi, taken]
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let insts = xa_air_blk_insts(blk);
+        let bn = xa_air_opt_licm_fresh_blk(concat(xa_air_blk_name(blk), "_ov"), 0, bi);
+        let r = xa_air_sroa_cl_names(xa_air_sroa_insts_defs(insts, 0, insts.len(), xa_air_sroa_dst_names(xa_air_blk_params(blk), None)), vt, vm, taken);
+        xa_air_sroa_cl_maps(blocks, al_wrap((b + 1)), nb, vt, map_put(bi, bn, true), head(r), map_put(bm, xa_air_blk_name(blk), bn), tail(r))
+    }
+}
+
+/// Variable operands renamed through `vm`.
+pub fn xa_air_sroa_cl_vars(ops: Val, vm: Val, acc: Val) -> Val {
+    if ops.is_none() {
+        reverse(acc)
+    } else {
+        let r = (if al_eq(xa_air_v_op_tag(head(ops)), sym("var")) { vm.get(nth(1, head(ops))) } else { None });
+        xa_air_sroa_cl_vars(tail(ops), vm, cons((if r.is_none() { head(ops) } else { r }), acc))
+    }
+}
+
+/// Block reference retargeted through `bm` with renamed arguments.
+pub fn xa_air_sroa_cl_ref(op: Val, vm: Val, bm: Val) -> Val {
+    let n = bm.get(nth(1, op));
+    vec![
+        sym("blk-ref"),
+        (if n.is_none() { nth(1, op) } else { n }),
+        xa_air_sroa_cl_vars(nth(2, op), vm, None)
+    ]
+}
+
+/// Operands renamed through the clone maps (block references and switch arms included).
+pub fn xa_air_sroa_cl_ops(ops: Val, vm: Val, bm: Val, acc: Val) -> Val {
+    if ops.is_none() {
+        reverse(acc)
+    } else {
+        let op = head(ops);
+        let tag = (if pairp(op) { head(op) } else { None });
+        xa_air_sroa_cl_ops(tail(ops), vm, bm, cons(
+            (if al_eq(tag, sym("var")) { head(xa_air_sroa_cl_vars(vec![op], vm, None)) } else { (if al_eq(tag, sym("blk-ref")) { xa_air_sroa_cl_ref(op, vm, bm) } else { (if (al_eq(tag, sym("sw-arm")) && al_eq(xa_air_v_op_tag(nth(2, op)), sym("blk-ref"))) { vec![sym("sw-arm"), nth(1, op), xa_air_sroa_cl_ref(nth(2, op), vm, bm)] } else { op }) }) }),
+            acc
+        ))
+    }
+}
+
+/// Renamed destinations or parameters: the name from `vm`, the type and the facts (`len-of` renamed) kept.
+pub fn xa_air_sroa_cl_dsts(ds: Val, vm: Val, acc: Val) -> Val {
+    if ds.is_none() {
+        reverse(acc)
+    } else {
+        let d = head(ds);
+        let nn = nth(1, vm.get(nth(0, d)));
+        let rest = if (pairp(tail(d)) && pairp(tail(tail(d)))) {
+            vec![nth(1, d), xa_air_sroa_facts(nth(2, d), vm, HashMap::new(), None)]
+        } else {
+            tail(d)
+        };
+        xa_air_sroa_cl_dsts(tail(ds), vm, cons(cons(nn, rest), acc))
+    }
+}
+
+/// Renamed copy of an instruction vector.
+pub fn xa_air_sroa_cl_insts(insts: Val, i: Val, n: Val, vm: Val, bm: Val, acc: Val) -> Val {
+    if (i >= n) {
+        xa_air_list_to_vec(reverse(acc))
+    } else {
+        let ins = al_vec_ref(insts, i);
+        xa_air_sroa_cl_insts(insts, al_wrap((i + 1)), n, vm, bm, cons(
+            xa_air_mk_inst(
+                xa_air_sroa_cl_dsts(xa_air_inst_dsts(ins), vm, None),
+                xa_air_inst_op(ins),
+                xa_air_sroa_cl_ops(xa_air_inst_args(ins), vm, bm, None),
+                xa_air_sroa_facts(xa_air_inst_facts(ins), vm, HashMap::new(), None),
+                xa_air_inst_src(ins),
+                xa_air_inst_attrs(ins)
+            ),
+            acc
+        ))
+    }
+}
+
+/// Renamed copies of blocks `b`.. (the original loop version a failed entry guard runs).
+pub fn xa_air_sroa_cl_blocks(blocks: Val, b: Val, nb: Val, vm: Val, bm: Val, acc: Val) -> Val {
+    if (b >= nb) {
+        reverse(acc)
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let term = xa_air_blk_term(blk);
+        let insts = xa_air_blk_insts(blk);
+        xa_air_sroa_cl_blocks(blocks, al_wrap((b + 1)), nb, vm, bm, cons(
+            xa_air_mk_blk(
+                -1,
+                bm.get(xa_air_blk_name(blk)),
+                xa_air_sroa_cl_dsts(xa_air_blk_params(blk), vm, None),
+                xa_air_sroa_cl_insts(insts, 0, insts.len(), vm, bm, None),
+                xa_air_mk_term(
+                    xa_air_term_op(term),
+                    xa_air_sroa_cl_ops(xa_air_term_args(term), vm, bm, None),
+                    xa_air_term_src(term),
+                    xa_air_term_attrs(term)
+                ),
+                xa_air_blk_attrs(blk)
+            ),
+            acc
+        ))
+    }
+}
+
+/// Guard builder state `(vt taken bi cnt blocks records cur-name cur-insts)`: fresh SSA name `<base><n>`.
+pub fn xa_air_sroa_vg_fresh(base: Val, st: Val) -> Val {
+    let nm = xa_air_opt_licm_fresh(base, "", nth(3, st), nth(0, st), nth(1, st));
+    cons(
+        nm,
+        vec![
+            nth(0, st),
+            map_put(nth(1, st), nm, true),
+            nth(2, st),
+            al_wrap((nth(3, st) + 1)),
+            nth(4, st),
+            nth(5, st),
+            nth(6, st),
+            nth(7, st)
+        ]
+    )
+}
+
+/// Fresh guard block name; returns (name . st).
+pub fn xa_air_sroa_vg_fresh_blk(st: Val) -> Val {
+    let nm = xa_air_opt_licm_fresh_blk("sroa_vg", nth(3, st), nth(2, st));
+    cons(
+        nm,
+        vec![
+            nth(0, st),
+            nth(1, st),
+            map_put(nth(2, st), nm, true),
+            al_wrap((nth(3, st) + 1)),
+            nth(4, st),
+            nth(5, st),
+            nth(6, st),
+            nth(7, st)
+        ]
+    )
+}
+
+/// Appends an instruction to the current guard block.
+pub fn xa_air_sroa_vg_emit(ins: Val, st: Val) -> Val {
+    vec![
+        nth(0, st),
+        nth(1, st),
+        nth(2, st),
+        nth(3, st),
+        nth(4, st),
+        nth(5, st),
+        nth(6, st),
+        cons(ins, nth(7, st))
+    ]
+}
+
+/// Emits `(= (<fresh> ty) (op args...))`; returns (var . st).
+pub fn xa_air_sroa_vg_def(base: Val, ty: Val, op: Val, args: Val, st: Val) -> Val {
+    let nr = xa_air_sroa_vg_fresh(base, st);
+    cons(
+        vec![sym("var"), head(nr)],
+        xa_air_sroa_vg_emit(xa_air_mk_inst(vec![vec![head(nr), ty]], op, args, None, None, None), tail(nr))
+    )
+}
+
+/// Ends the current guard block with `term` and opens block `next` (nil for none).
+pub fn xa_air_sroa_vg_close(term: Val, next: Val, st: Val) -> Val {
+    let blk = xa_air_mk_blk(-1, nth(6, st), None, xa_air_list_to_vec(reverse(nth(7, st))), term, None);
+    vec![nth(0, st), nth(1, st), nth(2, st), nth(3, st), cons(blk, nth(4, st)), nth(5, st), next, None]
+}
+
+/// Ends the current guard block with `br cnd next fail` and continues in a fresh block `next`.
+pub fn xa_air_sroa_vg_br(cnd: Val, fail: Val, st: Val) -> Val {
+    let nr = xa_air_sroa_vg_fresh_blk(st);
+    xa_air_sroa_vg_close(xa_air_mk_term("br", vec![cnd, vec![sym("blk-ref"), head(nr), None], fail], None, None), head(nr), tail(nr))
+}
+
+/// Emits one equality check per constant slot of `keys` on the refined entry value `ur`, failing to `fail`.
+pub fn xa_air_sroa_vg_consts(keys: Val, consts: Val, ur: Val, fail: Val, st: Val) -> Val {
+    if keys.is_none() {
+        st
+    } else {
+        let c = consts.get(head(keys));
+        let ty = head(c);
+        let x = xa_air_sroa_vg_def("sroa_vf", ty, "l.load", vec![vec![sym("imm-type"), ty], ur, vec![sym("imm-i"), head(keys)]], st);
+        let e = if (ty == "val") {
+            {
+                let y = xa_air_sroa_vg_def("sroa_vc", "val", "h.const", vec![tail(c)], tail(x));
+                xa_air_sroa_vg_def("sroa_vk", "b1", "h.eq", vec![head(x), head(y)], tail(y))
+            }
+        } else {
+            xa_air_sroa_vg_def("sroa_vk", "b1", "l.eq", vec![head(x), tail(c)], tail(x))
+        };
+        xa_air_sroa_vg_consts(tail(keys), consts, ur, fail, xa_air_sroa_vg_br(head(e), fail, tail(e)))
+    }
+}
+
+/// Loads the varying fields of the refined entry value `ur`. Returns (slot -> (type . var) . st).
+pub fn xa_air_sroa_vg_loads(fields: Val, ur: Val, st: Val, vals: Val) -> Val {
+    if fields.is_none() {
+        cons(vals, st)
+    } else {
+        let k = head(head(fields));
+        let ty = tail(head(fields));
+        let x = xa_air_sroa_vg_def("sroa_vf", ty, "l.load", vec![vec![sym("imm-type"), ty], ur, vec![sym("imm-i"), k]], st);
+        xa_air_sroa_vg_loads(tail(fields), ur, tail(x), map_put(vals, k, cons(ty, head(x))))
+    }
+}
+
+/// Operand `(type . op)` of slot `k` for the copy: a loaded field, an `h.const` of a `val` constant or the immediate.
+pub fn xa_air_sroa_vg_slot_op(k: Val, vals: Val, consts: Val, st: Val) -> Val {
+    let v = vals.get(k);
+    let c = consts.get(k);
+    if (!v.is_none()) {
+        cons(v, st)
+    } else if (head(c) == "val") {
+        let r = xa_air_sroa_vg_def("sroa_vc", "val", "h.const", vec![tail(c)], st);
+        cons(cons("val", head(r)), tail(r))
+    } else {
+        cons(c, st)
+    }
+}
+
+/// Emits the initializing stores of a raw copy `p` for the slots `keys`.
+pub fn xa_air_sroa_vg_stores(keys: Val, p: Val, vals: Val, consts: Val, st: Val) -> Val {
+    if keys.is_none() {
+        st
+    } else {
+        let o = xa_air_sroa_vg_slot_op(head(keys), vals, consts, st);
+        xa_air_sroa_vg_stores(tail(keys), p, vals, consts, xa_air_sroa_vg_emit(xa_air_mk_inst(
+            None,
+            "l.store",
+            vec![
+                vec![sym("imm-type"), head(head(o))],
+                p,
+                vec![sym("imm-i"), al_wrap((head(keys) + 5))],
+                tail(head(o))
+            ],
+            None,
+            None,
+            None
+        ), tail(o)))
+    }
+}
+
+/// Emits the elements `k`.. of a boxed vector copy and the `h.vec.new`. Returns (var . st).
+pub fn xa_air_sroa_vg_vec(n: Val, k: Val, vals: Val, consts: Val, st: Val, acc: Val) -> Val {
+    if (k >= n) {
+        xa_air_sroa_vg_def("sroa_vr", "val", "h.vec.new", reverse(acc), st)
+    } else {
+        let o = xa_air_sroa_vg_slot_op(al_wrap((11 + al_wrap((k * 8)))), vals, consts, st);
+        xa_air_sroa_vg_vec(n, al_wrap((k + 1)), vals, consts, tail(o), cons(tail(head(o)), acc))
+    }
+}
+
+/// Emits a fresh record of group `g`'s shape holding the fields of the refined entry value `ur`. Returns (var . st).
+pub fn xa_air_sroa_vg_build(ur: Val, g: Val, st: Val) -> Val {
+    let r0 = nth(4, g);
+    let ld = xa_air_sroa_vg_loads(nth(2, g), ur, st, HashMap::new());
+    if (nth(5, r0)).is_none() {
+        xa_air_sroa_vg_vec(xa_air_sroa_vec_len(r0), 0, head(ld), nth(3, g), tail(ld), None)
+    } else {
+        let hdr = xa_air_sroa_r_hdr(r0);
+        let p = xa_air_sroa_vg_def("sroa_vp", "ptr", "l.alloc", vec![vec![sym("imm-i"), al_wrap(al_div(hdr, 256))], vec![sym("imm-i"), hdr]], tail(ld));
+        let s1 = xa_air_sroa_vg_stores(map_keys(xa_air_sroa_r_slots(r0)), head(p), head(ld), nth(3, g), tail(p));
+        xa_air_sroa_vg_def("sroa_vr", "val", "l.tag", vec![head(p), vec![sym("imm-i"), 5]], s1)
+    }
+}
+
+/// Emits the guard and copy of entry value `u` for group `g`: kind and exact header tests, constant slot checks, field
+/// loads and a fresh record of the group shape, any failed test jumping to `fail`. Returns (var . st).
+pub fn xa_air_sroa_vg_ext(u: Val, g: Val, fail: Val, st: Val) -> Val {
+    let r0 = nth(4, g);
+    let k = xa_air_sroa_r_kind(r0);
+    let c1 = xa_air_sroa_vg_def("sroa_vk", "b1", "h.is", vec![vec![sym("imm-kind"), k], u], st);
+    let ur = xa_air_sroa_vg_def("sroa_vu", "val", "h.refine", vec![u, vec![sym("imm-fact"), vec!["kind", k]]], xa_air_sroa_vg_br(head(c1), fail, tail(c1)));
+    if (k == "pair") {
+        let a = xa_air_sroa_vg_def("sroa_vf", "val", "h.car", vec![head(ur)], tail(ur));
+        let d = xa_air_sroa_vg_def("sroa_vf", "val", "h.cdr", vec![head(ur)], tail(a));
+        xa_air_sroa_vg_def("sroa_vr", "val", "h.cons", vec![head(a), head(d)], tail(d))
+    } else {
+        let h = xa_air_sroa_vg_def("sroa_vh", "i64", "l.load", vec![
+            vec![sym("imm-type"), "i64"],
+            head(ur),
+            vec![sym("imm-i"), al_wrap((0 - xa_air_sroa_r_tag(r0)))]
+        ], tail(ur));
+        let c2 = xa_air_sroa_vg_def("sroa_vk", "b1", "l.eq", vec![head(h), vec![sym("imm-i"), xa_air_sroa_r_hdr(r0)]], tail(h));
+        let s3 = xa_air_sroa_vg_consts(map_keys(nth(3, g)), nth(3, g), head(ur), fail, xa_air_sroa_vg_br(head(c2), fail, tail(c2)));
+        xa_air_sroa_vg_build(head(ur), g, s3)
+    }
+}
+
+/// Entry-value positions `(j . group)` of one entry edge: versioned parameters fed a variable that aliases no root.
+pub fn xa_air_sroa_ve_exts(args: Val, j: i64, gm: Val, vx: Val, acc: Val) -> Val {
+    if args.is_none() {
+        reverse(acc)
+    } else {
+        let g = (if gm.is_none() { None } else { gm.get(j) });
+        let nm = xa_air_sroa_vname(head(args));
+        let ext = (
+            (!g.is_none()) &&
+            (
+                (!nm.is_none()) &&
+                (!((nth(1, vx)).contains_key(nm) && (nth(2, vx)).contains_key((nth(1, vx)).get(nm))))
+            )
+        );
+        xa_air_sroa_ve_exts(tail(args), al_wrap((j + 1)), gm, vx, (if al_truthy(&(ext)) { cons(cons(j, g), acc) } else { acc }))
+    }
+}
+
+/// Guards and copies every entry value of `ex`. Returns (index -> copy var . st), recording the copies in `st`.
+pub fn xa_air_sroa_vg_exts(ex: Val, args: Val, fail: Val, st: Val, subs: Val) -> Val {
+    if ex.is_none() {
+        cons(subs, st)
+    } else {
+        let j = head(head(ex));
+        let r = xa_air_sroa_vg_ext(nth(j, args), tail(head(ex)), fail, st);
+        let s1 = tail(r);
+        xa_air_sroa_vg_exts(tail(ex), args, fail, vec![
+            nth(0, s1),
+            nth(1, s1),
+            nth(2, s1),
+            nth(3, s1),
+            nth(4, s1),
+            cons(nth(1, head(r)), nth(5, s1)),
+            nth(6, s1),
+            nth(7, s1)
+        ], map_put(subs, j, head(r)))
+    }
+}
+
+/// Edge arguments with the guarded positions replaced by their copies.
+pub fn xa_air_sroa_ve_subargs(args: Val, j: i64, subs: Val, acc: Val) -> Val {
+    if args.is_none() {
+        reverse(acc)
+    } else {
+        let r = subs.get(j);
+        xa_air_sroa_ve_subargs(tail(args), al_wrap((j + 1)), subs, cons((if r.is_none() { head(args) } else { r }), acc))
+    }
+}
+
+/// Routes one edge through a guard chain when it feeds an unknown value to a versioned parameter: success copies the
+/// value and continues into the loop, failure takes `bm` (a fixed edge, or the clone of the target under the map `bm`).
+/// Returns (edge . st).
+pub fn xa_air_sroa_ve_edge(ref_: Val, vx: Val, bm: Val, st: Val) -> Val {
+    let ex = xa_air_sroa_ve_exts(nth(2, ref_), 0, (nth(0, vx)).get(nth(1, ref_)), vx, None);
+    if ex.is_none() {
+        cons(ref_, st)
+    } else {
+        let nr = xa_air_sroa_vg_fresh_blk(st);
+        let s0 = tail(nr);
+        let s1 = vec![nth(0, s0), nth(1, s0), nth(2, s0), nth(3, s0), nth(4, s0), nth(5, s0), head(nr), None];
+        let gr = xa_air_sroa_vg_exts(ex, nth(2, ref_), (if mapp(bm) { vec![sym("blk-ref"), bm.get(nth(1, ref_)), nth(2, ref_)] } else { bm }), s1, HashMap::new());
+        let jt = xa_air_mk_term(
+            "jump",
+            vec![vec![sym("blk-ref"), nth(1, ref_), xa_air_sroa_ve_subargs(nth(2, ref_), 0, head(gr), None)]],
+            None,
+            None
+        );
+        cons(vec![sym("blk-ref"), head(nr), None], xa_air_sroa_vg_close(jt, None, tail(gr)))
+    }
+}
+
+/// Rewrites the entry terminator operands edge by edge. Returns (ops . st).
+pub fn xa_air_sroa_ve_ops(ops: Val, vx: Val, bm: Val, st: Val, acc: Val) -> Val {
+    if ops.is_none() {
+        cons(reverse(acc), st)
+    } else {
+        let op = head(ops);
+        let tag = (if pairp(op) { head(op) } else { None });
+        if al_eq(tag, sym("blk-ref")) {
+            let r = xa_air_sroa_ve_edge(op, vx, bm, st);
+            xa_air_sroa_ve_ops(tail(ops), vx, bm, tail(r), cons(head(r), acc))
+        } else if (al_eq(tag, sym("sw-arm")) && al_eq(xa_air_v_op_tag(nth(2, op)), sym("blk-ref"))) {
+            let r = xa_air_sroa_ve_edge(nth(2, op), vx, bm, st);
+            xa_air_sroa_ve_ops(tail(ops), vx, bm, tail(r), cons(vec![sym("sw-arm"), nth(1, op), head(r)], acc))
+        } else {
+            xa_air_sroa_ve_ops(tail(ops), vx, bm, st, cons(op, acc))
+        }
+    }
+}
+
+/// True when some edge of `ops` feeds an unknown value to a versioned parameter.
+pub fn xa_air_sroa_ve_any_p(ops: Val, vx: Val) -> Val {
+    if ops.is_none() {
+        None
+    } else if (al_eq(xa_air_v_op_tag(head(ops)), sym("blk-ref")) &&
+        pairp(xa_air_sroa_ve_exts(nth(2, head(ops)), 0, (nth(0, vx)).get(nth(1, head(ops))), vx, None))) {
+        true
+    } else if al_eq(xa_air_v_op_tag(head(ops)), sym("sw-arm")) {
+        xa_air_sroa_ve_any_p(cons(nth(2, head(ops)), tail(ops)), vx)
+    } else {
+        xa_air_sroa_ve_any_p(tail(ops), vx)
+    }
+}
+
+/// Extends the guard tails of an already versioned function: each tail edge feeding unknown values (fields an earlier
+/// copy loaded) to versioned parameters gets its own guard chain failing to the tail's failure edge. Returns
+/// (fn . copy-names).
+pub fn xa_air_sroa_chain_extend(fn_: Val, vx: Val) -> Val {
+    let blocks = xa_air_fn_blocks(fn_);
+    let nb = blocks.len();
+    let st0 = vec![
+        xa_air_sroa_defnames(blocks, 0, nb, HashMap::new()),
+        HashMap::new(),
+        xa_air_sroa_blkidx(blocks, 0, nb, HashMap::new()),
+        0,
+        None,
+        None,
+        None,
+        None
+    ];
+    let r = xa_air_sroa_ce_blocks(blocks, 0, nb, vx, st0, None);
+    cons(
+        xa_air_opt_rebuild_fn(fn_, xa_air_list_to_vec(xa_append_fast(head(r), reverse(nth(4, tail(r)))))),
+        nth(5, tail(r))
+    )
+}
+
+/// Blocks with every guard tail terminator routed through new guard chains. Returns (blocks . st).
+pub fn xa_air_sroa_ce_blocks(blocks: Val, b: Val, nb: Val, vx: Val, st: Val, acc: Val) -> Val {
+    if (b >= nb) {
+        cons(reverse(acc), st)
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let f = (nth(3, vx)).get(b);
+        let term = xa_air_blk_term(blk);
+        let er = (if f.is_none() { None } else { xa_air_sroa_ve_ops(xa_air_term_args(term), vx, f, st, None) });
+        xa_air_sroa_ce_blocks(blocks, al_wrap((b + 1)), nb, vx, (if er.is_none() { st } else { tail(er) }), cons(
+            if er.is_none() {
+                blk
+            } else {
+                xa_air_mk_blk(
+                    xa_air_blk_id(blk),
+                    xa_air_blk_name(blk),
+                    xa_air_blk_params(blk),
+                    xa_air_blk_insts(blk),
+                    xa_air_mk_term(xa_air_term_op(term), head(er), xa_air_term_src(term), xa_air_term_attrs(term)),
+                    xa_air_blk_attrs(blk)
+                )
+            },
+            acc
+        ))
+    }
+}
+
+/// Loop-versioned copy of `fn` under plan `vx`: the entry block, its guard chains, the blocks to optimize and a renamed
+/// original copy behind every failed guard. Returns (fn . copy-names).
+pub fn xa_air_sroa_version(fn_: Val, vx: Val) -> Val {
+    let blocks = xa_air_fn_blocks(fn_);
+    let nb = blocks.len();
+    let vt = xa_air_sroa_defnames(blocks, 0, nb, HashMap::new());
+    let cm = xa_air_sroa_cl_maps(blocks, 1, nb, vt, xa_air_sroa_blkidx(blocks, 0, nb, HashMap::new()), HashMap::new(), HashMap::new(), HashMap::new());
+    let e = blocks[0];
+    let term = xa_air_blk_term(e);
+    let er = xa_air_sroa_ve_ops(xa_air_term_args(term), vx, nth(1, cm), vec![vt, nth(3, cm), nth(2, cm), 0, None, None, None, None], None);
+    let ne = xa_air_mk_blk(
+        0,
+        xa_air_blk_name(e),
+        xa_air_blk_params(e),
+        xa_air_blk_insts(e),
+        xa_air_mk_term(xa_air_term_op(term), head(er), xa_air_term_src(term), xa_air_term_attrs(term)),
+        xa_air_blk_attrs(e)
+    );
+    let ob = xa_air_sroa_cl_blocks(blocks, 1, nb, nth(0, cm), nth(1, cm), None);
+    let body = tail(xa_air_opt_licm_vec_to_list(blocks, al_wrap((nb - 1)), None));
+    cons(
+        xa_air_opt_rebuild_fn(
+            fn_,
+            xa_air_list_to_vec(cons(ne, xa_append_fast(body, xa_append_fast(reverse(nth(4, tail(er))), ob))))
+        ),
+        nth(5, tail(er))
+    )
+}
+
+/// Name -> function index of a module's functions.
+pub fn xa_air_sroa_fn_map(fns: Val, m: Val) -> Val {
+    if fns.is_none() {
+        m
+    } else {
+        xa_air_sroa_fn_map(tail(fns), map_put(m, xa_air_fn_name(head(fns)), head(fns)))
+    }
+}
+
+/// True when every attribute of a closure call site is semantic-free for a direct call: `pure`, `cap` (the inliner checks
+/// the callee's capabilities) or a `ret-guard` of `any`.
+pub fn xa_air_sroa_clo_attrs_ok(attrs: Val) -> Val {
+    if attrs.is_none() {
+        true
+    } else if (!pairp(head(attrs))) {
+        None
+    } else if ((head(head(attrs)) == "pure") || (head(head(attrs)) == "cap")) {
+        xa_air_sroa_clo_attrs_ok(tail(attrs))
+    } else if ((head(head(attrs)) == "ret-guard") && (nth(1, head(attrs)) == "any")) {
+        xa_air_sroa_clo_attrs_ok(tail(attrs))
+    } else {
+        None
+    }
+}
+
+/// True when every parameter spec of `ps` has type `val`.
+pub fn xa_air_sroa_all_val_p(ps: Val) -> Val {
+    if ps.is_none() {
+        true
+    } else if (!(xa_air_v_param_type(head(ps)).to_string() == "val")) {
+        None
+    } else {
+        xa_air_sroa_all_val_p(tail(ps))
+    }
+}
+
+/// True when `fn` can stand behind a devirtualized closure: one `val` result, `val` parameters, no instrumentation or
+/// special entry attribute and no variadic result.
+pub fn xa_air_sroa_lam_ok_p(fn_: Val) -> Val {
+    if (!fn_.is_none()) {
+        if (xa_air_fn_rets(fn_) == vec!["val"]) {
+            if (!al_truthy(&(xa_air_opt_h_inline_fn_forbidden_attr_p(fn_)))) {
+                if al_truthy(&(xa_air_sroa_all_val_p(xa_air_fn_params(fn_)))) {
+                    (xa_list_len(xa_air_blk_params(xa_air_fn_blocks(fn_)[0])) == xa_list_len(xa_air_fn_params(fn_)))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Collects `l.clo.self` results of one block's instructions into the set `s`.
+pub fn xa_air_sroa_self_insts(insts: Val, i: Val, n: Val, s: Val) -> Val {
+    if (i >= n) {
+        s
+    } else {
+        let ins = al_vec_ref(insts, i);
+        xa_air_sroa_self_insts(insts, al_wrap((i + 1)), n, if ((xa_air_inst_op(ins).to_string() == "l.clo.self") && (!xa_air_sroa_dst1(ins).is_none())) {
+            map_put(s, xa_air_sroa_dst1(ins), true)
+        } else {
+            s
+        })
+    }
+}
+
+/// Environment rewrite of one block of a lambda: capture loads become cap parameters (`subst`), `l.clo.self` and those
+/// loads are deleted (`dels`). Returns `(subst dels)` or nil when the closure itself is used any other way.
+pub fn xa_air_sroa_env_insts(insts: Val, i: Val, n: Val, b: Val, selfs: Val, ncaps: Val, cps: Val, st: Val) -> Val {
+    if (i >= n) {
+        st
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let args = xa_air_inst_args(ins);
+        let hit = ((xa_air_sroa_count_refs(args, selfs, HashMap::new())).len() > 0);
+        let off = (if (xa_list_len(args) == 3) { xa_air_sroa_imm_int(nth(2, args)) } else { None });
+        let k = (if off.is_none() { -1 } else { al_wrap(al_div(al_wrap((off - 36)), 8)) });
+        let cap_p = if al_truthy(&(hit)) {
+            (
+                (op == "l.load") &&
+                (
+                    (xa_air_sroa_imm_type(head(args)) == "val") &&
+                    (
+                        selfs.contains_key(xa_air_sroa_vname(nth(1, args))) &&
+                        (
+                            (!off.is_none()) &&
+                            (
+                                (off >= 36) &&
+                                ((al_mod(al_wrap((off - 36)), 8) == 0) && ((k < ncaps) && (!xa_air_sroa_dst1(ins).is_none())))
+                            )
+                        )
+                    )
+                )
+            )
+        } else {
+            None
+        };
+        if (op == "l.clo.self") {
+            xa_air_sroa_env_insts(insts, al_wrap((i + 1)), n, b, selfs, ncaps, cps, vec![nth(0, st), map_put(nth(1, st), xa_air_sroa_key(b, i), true)])
+        } else if (!al_truthy(&(hit))) {
+            xa_air_sroa_env_insts(insts, al_wrap((i + 1)), n, b, selfs, ncaps, cps, st)
+        } else if al_truthy(&(cap_p)) {
+            xa_air_sroa_env_insts(insts, al_wrap((i + 1)), n, b, selfs, ncaps, cps, vec![
+                map_put(nth(0, st), xa_air_sroa_dst1(ins), vec![sym("var"), nth(k, cps)]),
+                map_put(nth(1, st), xa_air_sroa_key(b, i), true)
+            ])
+        } else {
+            None
+        }
+    }
+}
+
+/// Environment rewrite over every block of a lambda (terminators may not use the closure). Returns `(subst dels)` or nil.
+pub fn xa_air_sroa_env_blocks(blocks: Val, b: Val, nb: Val, selfs: Val, ncaps: Val, cps: Val, st: Val) -> Val {
+    if (st.is_none() || (b >= nb)) {
+        st
+    } else if ((xa_air_sroa_count_refs(xa_air_term_args(xa_air_blk_term(al_vec_ref(blocks, b))), selfs, HashMap::new())).len() > 0) {
+        None
+    } else {
+        let insts = xa_air_blk_insts(al_vec_ref(blocks, b));
+        xa_air_sroa_env_blocks(blocks, al_wrap((b + 1)), nb, selfs, ncaps, cps, xa_air_sroa_env_insts(insts, 0, insts.len(), b, selfs, ncaps, cps, st))
+    }
+}
+
+/// Instructions of one block without the keys of `dels`.
+pub fn xa_air_sroa_keep_insts(insts: Val, i: Val, n: Val, b: Val, dels: Val, acc: Val) -> Val {
+    if (i >= n) {
+        xa_air_list_to_vec(reverse(acc))
+    } else {
+        xa_air_sroa_keep_insts(insts, al_wrap((i + 1)), n, b, dels, (if dels.contains_key(xa_air_sroa_key(b, i)) { acc } else { cons(al_vec_ref(insts, i), acc) }))
+    }
+}
+
+/// Blocks without the deleted instructions; the entry block gets `pre` prepended to its parameters.
+pub fn xa_air_sroa_env_rebuild(blocks: Val, b: Val, nb: Val, dels: Val, pre: Val, acc: Val) -> Val {
+    if (b >= nb) {
+        xa_air_list_to_vec(reverse(acc))
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let insts = xa_air_blk_insts(blk);
+        xa_air_sroa_env_rebuild(blocks, al_wrap((b + 1)), nb, dels, pre, cons(
+            xa_air_mk_blk(
+                xa_air_blk_id(blk),
+                xa_air_blk_name(blk),
+                (if (b == 0) { xa_append_fast(pre, xa_air_blk_params(blk)) } else { xa_air_blk_params(blk) }),
+                xa_air_sroa_keep_insts(insts, 0, insts.len(), b, dels, None),
+                xa_air_blk_term(blk),
+                xa_air_blk_attrs(blk)
+            ),
+            acc
+        ))
+    }
+}
+
+/// Fresh parameter specs `(name val nil)` for `n` captured values.
+pub fn xa_air_sroa_cap_params(n: Val, k: i64, vt: Val, taken: Val, acc: Val) -> Val {
+    if (k >= n) {
+        reverse(acc)
+    } else {
+        let nm = xa_air_opt_licm_fresh("sroa_cap", "", k, vt, taken);
+        xa_air_sroa_cap_params(n, al_wrap((k + 1)), vt, map_put(taken, nm, true), cons(vec![nm, "val", None], acc))
+    }
+}
+
+/// Builds the function `name` taking `pre` (fresh parameter specs) before the parameters of `fn`, over `blocks`.
+pub fn xa_air_sroa_mk_like(fn_: Val, name: Val, pre: Val, blocks: Val) -> Val {
+    xa_air_opt_rebuild_fn(
+        xa_air_mk_fn(
+            name,
+            xa_append_fast(pre, xa_air_fn_params(fn_)),
+            xa_air_fn_rets(fn_),
+            xa_air_fn_effects(fn_),
+            xa_air_fn_caps(fn_),
+            blocks,
+            HashMap::new(),
+            None,
+            HashMap::new(),
+            xa_air_fn_attrs(fn_)
+        ),
+        blocks
+    )
+}
+
+/// Environment-unpacked copy `name` of lambda `fn` for `ncaps` captures: the captures become leading parameters and every
+/// capture load reads them, or nil when the lambda uses its closure any other way.
+pub fn xa_air_sroa_env_fn(fn_: Val, ncaps: Val, name: Val) -> Val {
+    let blocks = xa_air_fn_blocks(fn_);
+    let nb = blocks.len();
+    let selfs = xa_air_sroa_self_scan(blocks, 0, nb, HashMap::new());
+    let vt = xa_air_sroa_defnames(blocks, 0, nb, HashMap::new());
+    let pre = xa_air_sroa_cap_params(ncaps, 0, vt, HashMap::new(), None);
+    let cps = xa_air_sroa_dst_names(reverse(pre), None);
+    let st = xa_air_sroa_env_blocks(blocks, 0, nb, selfs, ncaps, cps, vec![HashMap::new(), HashMap::new()]);
+    if st.is_none() {
+        None
+    } else {
+        let bs = xa_air_sroa_env_rebuild(blocks, 0, nb, nth(1, st), pre, None);
+        xa_air_sroa_mk_like(fn_, name, pre, xa_air_opt_apply_subst_blks(bs, 0, nb, nth(0, st), None))
+    }
+}
+
+/// `l.clo.self` results of every block.
+pub fn xa_air_sroa_self_scan(blocks: Val, b: Val, nb: Val, s: Val) -> Val {
+    if (b >= nb) {
+        s
+    } else {
+        let insts = xa_air_blk_insts(al_vec_ref(blocks, b));
+        xa_air_sroa_self_scan(blocks, al_wrap((b + 1)), nb, xa_air_sroa_self_insts(insts, 0, insts.len(), s))
+    }
+}
+
+/// Data kinds under which an unpacked lambda or specialized higher-order function is checked as an inline candidate.
+pub fn xa_air_sroa_clo_kinds(dk: Val) -> Val {
+    map_put(map_put(dk, sym("rt-ok"), true), sym("trap-ok"), true)
+}
+
+/// Fresh module-unique name `<base>__sroa_env<k>`.
+pub fn xa_air_sroa_clo_name(base: Val, fm: Val, pend: Val, k: i64) -> Val {
+    let nm = concat(base, concat("__sroa_env", number_to_string(k)));
+    if (fm.contains_key(nm) || pend.contains_key(nm)) {
+        xa_air_sroa_clo_name(base, fm, pend, al_wrap((k + 1)))
+    } else {
+        nm
+    }
+}
+
+/// Local closure roots of one block: `name -> (target nparams caps)` for each `h.clo.new` of a known lambda.
+pub fn xa_air_sroa_clo_insts(insts: Val, i: Val, n: Val, fm: Val, roots: Val) -> Val {
+    if (i >= n) {
+        roots
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let args = xa_air_inst_args(ins);
+        let d0 = xa_air_sroa_dst1(ins);
+        let tgt = if ((!d0.is_none()) &&
+                (xa_air_inst_op(ins).to_string() == "h.clo.new") &&
+                pairp(args) &&
+                al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) {
+            fm.get((nth(1, head(args))).to_string())
+        } else {
+            None
+        };
+        let ok = if (!tgt.is_none()) {
+            if al_truthy(&(xa_air_sroa_lam_ok_p(tgt))) {
+                (
+                    (!al_truthy(&(xa_air_v_is_consuming_p(ins)))) &&
+                    (!(al_truthy(&(xa_air_v_has_fact_p(xa_air_inst_facts(ins), "unique")))))
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        xa_air_sroa_clo_insts(insts, al_wrap((i + 1)), n, fm, if al_truthy(&(ok)) {
+            map_put(roots, d0, vec![xa_air_fn_name(tgt), xa_list_len(xa_air_fn_params(tgt)), tail(args)])
+        } else {
+            roots
+        })
+    }
+}
+
+/// Local closure roots of a function.
+pub fn xa_air_sroa_clo_roots(blocks: Val, b: Val, nb: Val, fm: Val, roots: Val) -> Val {
+    if (b >= nb) {
+        roots
+    } else {
+        let insts = xa_air_blk_insts(al_vec_ref(blocks, b));
+        xa_air_sroa_clo_roots(blocks, al_wrap((b + 1)), nb, fm, xa_air_sroa_clo_insts(insts, 0, insts.len(), fm, roots))
+    }
+}
+
+/// Aliases each parameter of the components `labs` fed by exactly one closure root. Returns (alias . pmap).
+pub fn xa_air_sroa_clo_alias_grps(labs: Val, gm: Val, inc: Val, alias: Val, roots: Val, cand: Val, pmap: Val) -> Val {
+    if labs.is_none() {
+        cons(alias, pmap)
+    } else {
+        let ps = gm.get(head(labs));
+        let fe = xa_air_sroa_gf(ps, inc, alias, roots, cand, cons(HashMap::new(), None));
+        let fs = map_keys(head(fe));
+        if (pairp(fs) && tail(fs).is_none() && (!al_truthy(&(tail(fe))))) {
+            xa_air_sroa_clo_alias_grps(tail(labs), gm, inc, xa_air_sroa_clo_alias_ps(ps, head(fs), alias), roots, cand, xa_air_sroa_clo_pmap(ps, cand, pmap))
+        } else {
+            xa_air_sroa_clo_alias_grps(tail(labs), gm, inc, alias, roots, cand, pmap)
+        }
+    }
+}
+
+/// Maps every name of `ps` to root `rn`.
+pub fn xa_air_sroa_clo_alias_ps(ps: Val, rn: Val, alias: Val) -> Val {
+    if ps.is_none() {
+        alias
+    } else {
+        xa_air_sroa_clo_alias_ps(tail(ps), rn, map_put(alias, head(ps), rn))
+    }
+}
+
+/// Records the `(block . index)` of every parameter of `ps`.
+pub fn xa_air_sroa_clo_pmap(ps: Val, cand: Val, pmap: Val) -> Val {
+    if ps.is_none() {
+        pmap
+    } else {
+        xa_air_sroa_clo_pmap(tail(ps), cand, map_put(pmap, head(ps), cand.get(head(ps))))
+    }
+}
+
+/// Aliases of the closure roots through block parameters every edge feeds with one closure (greatest fixed point, so a
+/// closure carried unchanged around a loop stays known). Returns (alias . pmap).
+pub fn xa_air_sroa_clo_alias(blocks: Val, nb: Val, badt: Val, roots: Val) -> Val {
+    let alias = xa_air_sroa_seed_alias(map_keys(roots), HashMap::new());
+    let inc = xa_air_sroa_inc_src(blocks, 0, nb, HashMap::new());
+    let cand0 = xa_air_sroa_gc_blocks(blocks, 0, nb, inc, badt, alias, HashMap::new());
+    let names = map_keys(cand0);
+    let n = al_wrap((xa_list_len(names) + 1));
+    if names.is_none() {
+        cons(alias, HashMap::new())
+    } else {
+        let cand = xa_air_sroa_gc_fix(names, inc, alias, roots, cand0, None, n);
+        let pairs = xa_air_sroa_gc_pairs(names, inc, cand, None);
+        let gm = xa_air_sroa_lab_groups(names, xa_air_sroa_lab_fix(pairs, xa_air_sroa_lab_init(names, 0, HashMap::new()), n), cand, HashMap::new());
+        xa_air_sroa_clo_alias_grps(map_keys(gm), gm, inc, alias, roots, cand, HashMap::new())
+    }
+}
+
+/// Site of a closure use at operand `pos` of instruction `ins`, or nil when it escapes: 'fc (`rt_b_funcall`), 'clo
+/// (`call.clo`) with the target's arity, or `(hof . name)` (the closure passed to a known function).
+pub fn xa_air_sroa_clo_site(ins: Val, pos: Val, info: Val, fm: Val, fname: Val) -> Val {
+    let op = xa_air_inst_op(ins).to_string();
+    let args = xa_air_inst_args(ins);
+    let dsts = xa_air_inst_dsts(ins);
+    let one = (pairp(dsts) && (tail(dsts).is_none() && (xa_air_v_dst_type(head(dsts)).to_string() == "val")));
+    let aok = xa_air_sroa_clo_attrs_ok(xa_air_inst_attrs(ins));
+    let n = xa_list_len(args);
+    if (!(al_truthy(&(one)) && al_truthy(&(aok)))) {
+        None
+    } else if ((op == "call.rt") &&
+        (pos == 1) &&
+        (xa_air_v_callee_name(args) == "rt_b_funcall") &&
+        (al_wrap((n - 2)) == nth(1, info))) {
+        sym("fc")
+    } else if ((op == "call.clo") && (pos == 0) && (al_wrap((n - 1)) == nth(1, info))) {
+        sym("clo")
+    } else if ((op == "call") &&
+        (pos >= 1) &&
+        xa_air_inst_attrs(ins).is_none() &&
+        al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) &&
+        fm.contains_key(xa_air_v_callee_name(args)) &&
+        (!(xa_air_v_callee_name(args) == fname))) {
+        vec![sym("hof"), xa_air_v_callee_name(args), pos]
+    } else {
+        None
+    }
+}
+
+/// Classifies the closure uses of one block's instructions. Returns `(bad sites)`, sites mapping a root to `(key . site)`.
+pub fn xa_air_sroa_clo_cls_insts(insts: Val, i: Val, n: Val, b: Val, cctx: Val, st: Val) -> Val {
+    if (i >= n) {
+        st
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let good = nth(0, cctx);
+        let hits = xa_air_sroa_alias_args(xa_air_inst_args(ins), 0, nth(4, cctx), good, None);
+        let rn = (if (pairp(hits) && tail(hits).is_none()) { tail(head(hits)) } else { None });
+        let s = if rn.is_none() {
+            None
+        } else {
+            xa_air_sroa_clo_site(ins, head(head(hits)), good.get(rn), nth(2, cctx), nth(3, cctx))
+        };
+        xa_air_sroa_clo_cls_insts(insts, al_wrap((i + 1)), n, b, cctx, (if hits.is_none() { st } else { (if s.is_none() { vec![xa_air_sroa_mark_bad(hits, nth(0, st)), nth(1, st)] } else { vec![
+            nth(0, st),
+            map_put(nth(1, st), rn, cons(cons(xa_air_sroa_key(b, i), s), (nth(1, st)).get(rn)))
+        ] }) }))
+    }
+}
+
+/// Classifies a terminator: a `tailcall.clo` of a closure with matching arity is a 'tail site (keyed -1-b); other
+/// operands escape unless they are edges into a parameter aliasing the same closure.
+pub fn xa_air_sroa_clo_cls_term(term: Val, b: Val, cctx: Val, st: Val) -> Val {
+    let args = xa_air_term_args(term);
+    let good = nth(0, cctx);
+    let hits = xa_air_sroa_alias_args(args, 0, nth(4, cctx), good, None);
+    let rn = if (pairp(hits) && tail(hits).is_none() && (head(head(hits)) == 0)) {
+        tail(head(hits))
+    } else {
+        None
+    };
+    if ((!rn.is_none()) &&
+        (xa_air_term_op(term).to_string() == "tailcall.clo") &&
+        al_truthy(&(xa_air_sroa_clo_attrs_ok(xa_air_term_attrs(term)))) &&
+        (al_wrap((xa_list_len(args) - 1)) == nth(1, good.get(rn)))) {
+        vec![
+            nth(0, st),
+            map_put(nth(1, st), rn, cons(cons(al_wrap((-1 - b)), sym("tail")), (nth(1, st)).get(rn)))
+        ]
+    } else {
+        vec![xa_air_sroa_classify_term(args, nth(4, cctx), good, nth(0, st)), nth(1, st)]
+    }
+}
+
+/// Classifies the closure uses of every block. Returns `(bad sites)`.
+pub fn xa_air_sroa_clo_cls(blocks: Val, b: Val, nb: Val, cctx: Val, st: Val) -> Val {
+    if (b >= nb) {
+        st
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let insts = xa_air_blk_insts(blk);
+        let s1 = xa_air_sroa_clo_cls_insts(insts, 0, insts.len(), b, cctx, st);
+        xa_air_sroa_clo_cls(blocks, al_wrap((b + 1)), nb, cctx, xa_air_sroa_clo_cls_term(xa_air_blk_term(blk), b, cctx, s1))
+    }
+}
+
+/// Closure analysis of a function: `(roots alias pmap bad sites)` for the closure roots `roots`.
+pub fn xa_air_sroa_clo_analyze(fn_: Val, roots: Val, fm: Val) -> Val {
+    let blocks = xa_air_fn_blocks(fn_);
+    let nb = blocks.len();
+    let cfg = xa_air_sroa_cfg_loop(blocks, 0, nb, HashMap::new(), HashMap::new());
+    let ap = xa_air_sroa_clo_alias(blocks, nb, tail(cfg), roots);
+    let ectx = vec![
+        None,
+        head(ap),
+        blocks,
+        xa_air_sroa_blkidx(blocks, 0, nb, HashMap::new()),
+        tail(ap),
+        None,
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new()
+    ];
+    let cl = xa_air_sroa_clo_cls(blocks, 0, nb, vec![roots, head(ap), fm, xa_air_fn_name(fn_), ectx], vec![HashMap::new(), HashMap::new()]);
+    vec![roots, head(ap), tail(ap), nth(0, cl), nth(1, cl)]
+}
+
+/// First closure root of `rns` free of escapes with at least one site, or nil.
+pub fn xa_air_sroa_clo_pick(rns: Val, an: Val) -> Val {
+    if rns.is_none() {
+        None
+    } else if ((!(nth(3, an)).contains_key(head(rns))) && pairp((nth(4, an)).get(head(rns)))) {
+        head(rns)
+    } else {
+        xa_air_sroa_clo_pick(tail(rns), an)
+    }
+}
+
+/// First higher-order site `(key . (hof . name))` among `sites`, or nil.
+pub fn xa_air_sroa_clo_hof_site(sites: Val) -> Val {
+    if sites.is_none() {
+        None
+    } else if pairp(tail(head(sites))) {
+        head(sites)
+    } else {
+        xa_air_sroa_clo_hof_site(tail(sites))
+    }
+}
+
+/// Instruction at key `key` of a block vector.
+pub fn xa_air_sroa_inst_at(blocks: Val, key: Val) -> Val {
+    al_vec_ref(xa_air_blk_insts(al_vec_ref(blocks, al_wrap(al_div(key, 1048576)))), al_mod(key, 1048576))
+}
+
+/// List `xs` without its element at index `k`.
+pub fn xa_air_sroa_drop_nth(xs: Val, k: i64, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else if (k == 0) {
+        xa_append_fast(reverse(acc), tail(xs))
+    } else {
+        xa_air_sroa_drop_nth(tail(xs), al_wrap((k - 1)), cons(head(xs), acc))
+    }
+}
+
+/// Variable operands of parameter specs.
+pub fn xa_air_sroa_param_vars(ps: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        reverse(acc)
+    } else {
+        xa_air_sroa_param_vars(tail(ps), cons(vec![sym("var"), nth(0, head(ps))], acc))
+    }
+}
+
+/// Direct call of a devirtualized closure site: `(call (sym tgt) caps... rest...)` with the site's results and facts.
+pub fn xa_air_sroa_clo_call(ins: Val, tgt: Val, caps: Val, rest: Val) -> Val {
+    xa_air_mk_inst(
+        xa_air_inst_dsts(ins),
+        "call",
+        cons(vec![sym("imm-sym"), tgt], xa_append_fast(caps, rest)),
+        xa_air_inst_facts(ins),
+        xa_air_inst_src(ins),
+        None
+    )
+}
+
+/// Instruction replacements of the direct sites `sites` (key -> inst) for target `tgt` and captured operands `caps`.
+pub fn xa_air_sroa_clo_reps(sites: Val, blocks: Val, tgt: Val, caps: Val, reps: Val) -> Val {
+    if sites.is_none() {
+        reps
+    } else {
+        let k = head(head(sites));
+        let s = tail(head(sites));
+        let ins = (if (k < 0) { None } else { xa_air_sroa_inst_at(blocks, k) });
+        let args = (if ins.is_none() { None } else { xa_air_inst_args(ins) });
+        xa_air_sroa_clo_reps(tail(sites), blocks, tgt, caps, (if al_eq(s, sym("fc")) { map_put(reps, k, xa_air_sroa_clo_call(ins, tgt, caps, tail(tail(args)))) } else { (if al_eq(s, sym("clo")) { map_put(reps, k, xa_air_sroa_clo_call(ins, tgt, caps, tail(args))) } else { reps }) }))
+    }
+}
+
+/// Terminator replacements of the tail sites (block -> (extra-inst . term)): a direct `tailcall` when `spec`, else a
+/// direct call returning its result. Returns (treps . taken).
+pub fn xa_air_sroa_clo_treps(sites: Val, blocks: Val, tgt: Val, caps: Val, spec: Val, vt: Val, taken: Val, treps: Val) -> Val {
+    if sites.is_none() {
+        cons(treps, taken)
+    } else {
+        let k = head(head(sites));
+        let b = al_wrap((-1 - k));
+        let term = (if (k < 0) { xa_air_blk_term(al_vec_ref(blocks, b)) } else { None });
+        let rest = (if term.is_none() { None } else { tail(xa_air_term_args(term)) });
+        let cargs = cons(vec![sym("imm-sym"), tgt], xa_append_fast(caps, rest));
+        let nm = if (term.is_none() || al_truthy(&(spec))) {
+            None
+        } else {
+            xa_air_opt_licm_fresh("sroa_ct", "", b, vt, taken)
+        };
+        xa_air_sroa_clo_treps(tail(sites), blocks, tgt, caps, spec, vt, (if nm.is_none() { taken } else { map_put(taken, nm, true) }), (if term.is_none() { treps } else { (if al_truthy(&(spec)) { map_put(treps, b, cons(None, xa_air_mk_term("tailcall", cargs, xa_air_term_src(term), None))) } else { map_put(treps, b, cons(
+            xa_air_mk_inst(vec![vec![nm, "val"]], "call", cargs, None, xa_air_term_src(term), None),
+            xa_air_mk_term("ret", vec![vec![sym("var"), nm]], xa_air_term_src(term), None)
+        )) }) }))
+    }
+}
+
+/// Dropped alias parameters of closure root `rn`: block name -> indices.
+pub fn xa_air_sroa_clo_drop(ps: Val, alias: Val, pmap: Val, rn: Val, drop: Val) -> Val {
+    if ps.is_none() {
+        drop
+    } else {
+        let pj = pmap.get(head(ps));
+        xa_air_sroa_clo_drop(tail(ps), alias, pmap, rn, if (alias.get(head(ps)) == rn) {
+            map_put(drop, head(pj), cons(tail(pj), drop.get(head(pj))))
+        } else {
+            drop
+        })
+    }
+}
+
+/// Instructions of one block under the replacements `reps`, reversed onto `acc`.
+pub fn xa_air_sroa_clo_rw_insts(insts: Val, i: Val, n: Val, b: Val, reps: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        let r = reps.get(xa_air_sroa_key(b, i));
+        xa_air_sroa_clo_rw_insts(insts, al_wrap((i + 1)), n, b, reps, cons((if r.is_none() { al_vec_ref(insts, i) } else { r }), acc))
+    }
+}
+
+/// Rewrites every block for closure devirtualization: replaced instructions and terminators, alias parameters and
+/// their edge arguments dropped.
+pub fn xa_air_sroa_clo_rw(blocks: Val, b: Val, nb: Val, reps: Val, treps: Val, drop: Val, acc: Val) -> Val {
+    if (b >= nb) {
+        xa_air_list_to_vec(reverse(acc))
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let bname = xa_air_blk_name(blk);
+        let insts = xa_air_blk_insts(blk);
+        let tr = treps.get(b);
+        let tbl = vec![HashMap::new(), HashMap::new(), HashMap::new(), drop, HashMap::new(), None];
+        let ri = xa_air_sroa_clo_rw_insts(insts, 0, insts.len(), b, reps, None);
+        let t0 = xa_air_blk_term(blk);
+        let term = if tr.is_none() {
+            xa_air_mk_term(
+                xa_air_term_op(t0),
+                xa_air_sroa_subst_ops(xa_air_term_args(t0), tbl, None),
+                xa_air_term_src(t0),
+                xa_air_term_attrs(t0)
+            )
+        } else {
+            tail(tr)
+        };
+        xa_air_sroa_clo_rw(blocks, al_wrap((b + 1)), nb, reps, treps, drop, cons(
+            xa_air_mk_blk(
+                xa_air_blk_id(blk),
+                bname,
+                xa_air_sroa_rw_params(xa_air_blk_params(blk), 0, drop.get(bname), None, tbl, None),
+                xa_air_list_to_vec(reverse((if ((!tr.is_none()) && (!head(tr).is_none())) { cons(head(tr), ri) } else { ri }))),
+                term,
+                xa_air_blk_attrs(blk)
+            ),
+            acc
+        ))
+    }
+}
+
+/// Devirtualized blocks of closure root `rn` under analysis `an`: every site calls `tgt` with `caps` directly (tail sites
+/// as a direct tailcall when `spec`), alias parameters dropped, plus the extra dropped parameters `drop0`.
+pub fn xa_air_sroa_clo_apply(blocks: Val, an: Val, rn: Val, tgt: Val, caps: Val, spec: Val, drop0: Val) -> Val {
+    let sites = (nth(4, an)).get(rn);
+    let nb = blocks.len();
+    let tr = xa_air_sroa_clo_treps(sites, blocks, tgt, caps, spec, xa_air_sroa_defnames(blocks, 0, nb, HashMap::new()), HashMap::new(), HashMap::new());
+    xa_air_sroa_clo_rw(blocks, 0, nb, xa_air_sroa_clo_reps(sites, blocks, tgt, caps, HashMap::new()), head(tr), xa_air_sroa_clo_drop(map_keys(nth(2, an)), nth(1, an), nth(2, an), rn, drop0), None)
+}
+
+/// True when no block of `blocks` ends in a direct or unknown tail call.
+pub fn xa_air_sroa_no_tail_p(blocks: Val, b: i64, nb: i64) -> Val {
+    if (b >= nb) {
+        true
+    } else if al_truthy(&({
+        let op = (xa_air_term_op(xa_air_blk_term(al_vec_ref(blocks, b)))).to_string();
+        ((op == "tailcall") || ((op == "tailcall.u") || (op == "tailcall.clo")))
+    })) {
+        None
+    } else {
+        xa_air_sroa_no_tail_p(blocks, al_wrap((b + 1)), nb)
+    }
+}
+
+/// True when a site list holds a tail site.
+pub fn xa_air_sroa_has_tail_p(sites: Val) -> Val {
+    if sites.is_none() {
+        None
+    } else if al_eq(tail(head(sites)), sym("tail")) {
+        true
+    } else {
+        xa_air_sroa_has_tail_p(tail(sites))
+    }
+}
+
+/// Specialization `name` of higher-order function `h` for a closure passed as its parameter `idx`: the parameter becomes
+/// leading capture parameters and every call of it a direct call of `tgt`. Nil when `h` uses the closure otherwise.
+pub fn xa_air_sroa_hof_spec(h: Val, idx: Val, tgt: Val, nparams: Val, ncaps: Val, name: Val, fm: Val) -> Val {
+    let blocks = xa_air_fn_blocks(h);
+    let nb = blocks.len();
+    let e = blocks[0];
+    let p = nth(idx, xa_air_blk_params(e));
+    let v = (if p.is_none() { None } else { xa_air_v_param_name(p) });
+    let roots = if v.is_none() {
+        HashMap::new()
+    } else {
+        map_put(HashMap::new(), v, vec![tgt, nparams, None])
+    };
+    let an = if (v.is_none() || (!al_truthy(&(xa_air_sroa_lam_ok_p(h))))) {
+        None
+    } else {
+        xa_air_sroa_clo_analyze(h, roots, fm)
+    };
+    let sites = (if an.is_none() { None } else { (nth(4, an)).get(v) });
+    if (an.is_none() ||
+        (nth(3, an)).contains_key(v) ||
+        sites.is_none() ||
+        (!xa_air_sroa_clo_hof_site(sites).is_none())) {
+        None
+    } else {
+        let pre = xa_air_sroa_cap_params(ncaps, 0, xa_air_sroa_defnames(blocks, 0, nb, HashMap::new()), HashMap::new(), None);
+        let bs = xa_air_sroa_clo_apply(blocks, an, v, tgt, xa_air_sroa_param_vars(pre, None), true, map_put(HashMap::new(), xa_air_blk_name(e), vec![idx]));
+        let bs2 = xa_air_sroa_env_rebuild(bs, 0, nb, HashMap::new(), pre, None);
+        xa_air_opt_rebuild_fn(
+            xa_air_mk_fn(
+                name,
+                xa_append_fast(pre, xa_air_sroa_drop_nth(xa_air_fn_params(h), idx, None)),
+                xa_air_fn_rets(h),
+                xa_air_fn_effects(h),
+                xa_air_fn_caps(h),
+                bs2,
+                HashMap::new(),
+                None,
+                HashMap::new(),
+                xa_air_fn_attrs(h)
+            ),
+            bs2
+        )
+    }
+}
+
+/// True when an operand list names one of the functions of `pend` by symbol.
+pub fn xa_air_sroa_names_pend_p(ops: Val, pend: Val) -> Val {
+    if ops.is_none() {
+        None
+    } else if (al_eq(xa_air_v_op_tag(head(ops)), sym("imm-sym")) &&
+        pend.contains_key((nth(1, head(ops))).to_string())) {
+        true
+    } else {
+        xa_air_sroa_names_pend_p(tail(ops), pend)
+    }
+}
+
+/// True when some instruction of `insts` names a function of `pend`.
+pub fn xa_air_sroa_insts_pend_p(insts: Val, i: i64, n: i64, pend: Val) -> Val {
+    if (i >= n) {
+        None
+    } else if al_truthy(&(xa_air_sroa_names_pend_p(xa_air_inst_args(al_vec_ref(insts, i)), pend))) {
+        true
+    } else {
+        xa_air_sroa_insts_pend_p(insts, al_wrap((i + 1)), n, pend)
+    }
+}
+
+/// True when some block still refers to a function of `pend` (an unpacked lambda the inliner did not splice).
+pub fn xa_air_sroa_refs_pend_p(blocks: Val, b: i64, nb: i64, pend: Val) -> Val {
+    if (b >= nb) {
+        None
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        al_or(
+            xa_air_sroa_insts_pend_p(xa_air_blk_insts(blk), 0, xa_air_blk_insts(blk).len(), pend),
+            || al_or(
+                xa_air_sroa_names_pend_p(xa_air_term_args(xa_air_blk_term(blk)), pend),
+                || xa_air_sroa_refs_pend_p(blocks, al_wrap((b + 1)), nb, pend)
+            )
+        )
+    }
+}
+
+/// Instructions of one block without the unused `h.clo.new` of the devirtualized closures `names`.
+pub fn xa_air_sroa_dead_clo_insts(insts: Val, i: i64, n: i64, names: Val, uses: Val, acc: Val) -> Val {
+    if (i >= n) {
+        xa_air_list_to_vec(reverse(acc))
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let d0 = xa_air_sroa_dst1(ins);
+        let dead = (
+            (!d0.is_none()) &&
+            (
+                names.contains_key(d0) &&
+                ((xa_air_inst_op(ins).to_string() == "h.clo.new") && (!uses.contains_key(d0)))
+            )
+        );
+        xa_air_sroa_dead_clo_insts(insts, al_wrap((i + 1)), n, names, uses, (if al_truthy(&(dead)) { acc } else { cons(ins, acc) }))
+    }
+}
+
+/// Blocks without the unused allocations of the devirtualized closures.
+pub fn xa_air_sroa_dead_clo_blks(blocks: Val, b: i64, nb: i64, names: Val, uses: Val, acc: Val) -> Val {
+    if (b >= nb) {
+        xa_air_list_to_vec(reverse(acc))
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        xa_air_sroa_dead_clo_blks(blocks, al_wrap((b + 1)), nb, names, uses, cons(
+            xa_air_mk_blk(
+                xa_air_blk_id(blk),
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
+                xa_air_sroa_dead_clo_insts(xa_air_blk_insts(blk), 0, xa_air_blk_insts(blk).len(), names, uses, None),
+                xa_air_blk_term(blk),
+                xa_air_blk_attrs(blk)
+            ),
+            acc
+        ))
+    }
+}
+
+/// Devirtualizes the higher-order site `site` of closure `rn` (unpacked lambda `ename`): the callee is specialized for
+/// the closure and inlined. Returns the new function, or nil when specialization or inlining fails.
+pub fn xa_air_sroa_clo_hof(fn_: Val, an: Val, rn: Val, site: Val, ename: Val, fm: Val, dk: Val, pend: Val) -> Val {
+    let info = (nth(0, an)).get(rn);
+    let hname = nth(1, tail(site));
+    let pos = nth(2, tail(site));
+    let sname = xa_air_sroa_clo_name(hname, fm, pend, 0);
+    let hc = xa_air_sroa_hof_spec(fm.get(hname), al_wrap((pos - 1)), ename, nth(1, info), xa_list_len(nth(2, info)), sname, fm);
+    if (hc.is_none() ||
+        (!(al_truthy(&(xa_air_opt_h_inline_callee_ok_p(hc, xa_air_sroa_clo_kinds(dk))))))) {
+        None
+    } else {
+        let blocks = xa_air_fn_blocks(fn_);
+        let ins = xa_air_sroa_inst_at(blocks, head(site));
+        let call = xa_air_sroa_clo_call(ins, sname, nth(2, info), xa_air_sroa_drop_nth(tail(xa_air_inst_args(ins)), al_wrap((pos - 1)), None));
+        let bs = xa_air_sroa_clo_rw(blocks, 0, blocks.len(), map_put(HashMap::new(), head(site), call), HashMap::new(), HashMap::new(), None);
+        let fn2 = xa_air_opt_h_inline_fn(
+            xa_air_opt_rebuild_fn(fn_, bs),
+            map_put(HashMap::new(), sname, hc),
+            HashMap::new()
+        );
+        let b2 = xa_air_fn_blocks(fn2);
+        if al_truthy(&(xa_air_sroa_refs_pend_p(b2, 0, b2.len(), map_put(HashMap::new(), sname, true)))) {
+            None
+        } else {
+            fn2
+        }
+    }
+}
+
+/// One devirtualization step for closure `rn`: its unpacked lambda `ef` replaces either one higher-order site
+/// (specialized and inlined) or every direct site. Returns the new function, or nil when the step is not possible.
+pub fn xa_air_sroa_clo_step(fn_: Val, an: Val, rn: Val, ef: Val, fm: Val, dk: Val, pend: Val) -> Val {
+    let sites = (nth(4, an)).get(rn);
+    let hs = xa_air_sroa_clo_hof_site(sites);
+    let ename = xa_air_fn_name(ef);
+    let eb = xa_air_fn_blocks(ef);
+    if (!(al_truthy(&(xa_air_opt_h_inline_callee_ok_p(ef, xa_air_sroa_clo_kinds(dk)))))) {
+        None
+    } else if (al_truthy(&(xa_air_sroa_has_tail_p(sites))) &&
+        (!(al_truthy(&(xa_air_sroa_no_tail_p(eb, 0, eb.len())))))) {
+        None
+    } else if (!hs.is_none()) {
+        xa_air_sroa_clo_hof(fn_, an, rn, hs, ename, fm, dk, pend)
+    } else {
+        xa_air_opt_rebuild_fn(
+            fn_,
+            xa_air_sroa_clo_apply(xa_air_fn_blocks(fn_), an, rn, ename, nth(2, (nth(0, an)).get(rn)), None, HashMap::new())
+        )
+    }
+}
+
+/// Devirtualizes the local closures of `fn` one step at a time (bounded by `fuel`; closures in `skip` failed). Returns
+/// `(fn pend names)`: the unpacked lambdas still to inline and the devirtualized closure names.
+pub fn xa_air_sroa_clo_iter(fn_: Val, fm: Val, dk: Val, pend: Val, names: Val, skip: Val, fuel: i64) -> Val {
+    let blocks = xa_air_fn_blocks(fn_);
+    let roots = xa_air_sroa_del_all(map_keys(skip), xa_air_sroa_clo_roots(blocks, 0, blocks.len(), fm, HashMap::new()));
+    let an = (if (roots.len() == 0) { None } else { xa_air_sroa_clo_analyze(fn_, roots, fm) });
+    let rn = (if an.is_none() { None } else { xa_air_sroa_clo_pick(map_keys(roots), an) });
+    if (rn.is_none() || (fuel <= 0)) {
+        vec![fn_, pend, names]
+    } else {
+        let info = roots.get(rn);
+        let ename = xa_air_sroa_clo_name(nth(0, info), fm, pend, 0);
+        let ef = xa_air_sroa_env_fn(fm.get(nth(0, info)), xa_list_len(nth(2, info)), ename);
+        let fn2 = (if ef.is_none() { None } else { xa_air_sroa_clo_step(fn_, an, rn, ef, fm, dk, pend) });
+        if fn2.is_none() {
+            xa_air_sroa_clo_iter(fn_, fm, dk, pend, names, map_put(skip, rn, true), al_wrap((fuel - 1)))
+        } else {
+            xa_air_sroa_clo_iter(fn2, fm, dk, map_put(pend, ename, ef), map_put(names, rn, true), skip, al_wrap((fuel - 1)))
+        }
+    }
+}
+
+/// Devirtualizes the escape-free local closures of one `-O2` (`loop-opt`) function: every unpacked lambda is inlined and
+/// the dead closure allocations dropped, or `fn` is returned unchanged when any unpacked call would remain.
+pub fn xa_air_sroa_clo_fn(fn_: Val, fm: Val, dk: Val) -> Val {
+    if (!(al_truthy(&(xa_air_opt_licm_tag_p(xa_air_fn_attrs(fn_), "loop-opt"))))) {
+        fn_
+    } else {
+        let blocks = xa_air_fn_blocks(fn_);
+        let roots = xa_air_sroa_clo_roots(blocks, 0, blocks.len(), fm, HashMap::new());
+        if (roots.len() == 0) {
+            fn_
+        } else {
+            let r = xa_air_sroa_clo_iter(fn_, fm, dk, HashMap::new(), HashMap::new(), HashMap::new(), 8);
+            if ((nth(1, r)).len() == 0) {
+                fn_
+            } else {
+                let fn2 = xa_air_opt_h_inline_fn(nth(0, r), nth(1, r), HashMap::new());
+                let b2 = xa_air_fn_blocks(fn2);
+                let nb = b2.len();
+                if al_truthy(&(xa_air_sroa_refs_pend_p(b2, 0, nb, nth(1, r)))) {
+                    fn_
+                } else {
+                    xa_air_opt_rebuild_fn(
+                        fn2,
+                        xa_air_sroa_dead_clo_blks(b2, 0, nb, nth(2, r), xa_air_opt_count_uses_blks(b2, 0, nb, HashMap::new()), None)
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Applies `xa-air-sroa-clo-fn` across `fs`, preserving the list identity `orig` when nothing changes.
+pub fn xa_air_sroa_clo_fns_loop(fs: Val, orig: Val, fm: Val, dk: Val, acc: Val, chg: Val) -> Val {
+    if fs.is_none() {
+        if al_truthy(&(chg)) {
+            reverse(acc)
+        } else {
+            orig
+        }
+    } else {
+        let nf = xa_air_sroa_clo_fn(head(fs), fm, dk);
+        xa_air_sroa_clo_fns_loop(tail(fs), orig, fm, dk, cons(nf, acc), (if al_truthy(&(chg)) { chg } else { (!(al_eq(nf, head(fs)))) }))
+    }
+}
+
+/// Module entry of closure devirtualization, run before the AIR-H inliner: escape-free local closures of `-O2` functions
+/// become direct inlined calls of their lambdas (captures passed as values), and their allocations disappear.
+pub fn xa_air_sroa_clo_fns(fns: Val, dk: Val) -> Val {
+    xa_air_sroa_clo_fns_loop(fns, fns, xa_air_sroa_fn_map(fns, HashMap::new()), (if dk.is_none() { HashMap::new() } else { dk }), None, None)
+}
+
 /// Repeats SROA rounds (bounded by `fuel`) so a record that only escaped into another record's fields (`Point` inside
-/// `Rect`) is replaced once its container is gone.
-pub fn xa_air_sroa_fn_loop(fn_: Val, fuel: i64) -> Val {
+/// `Rect`) is replaced once its container is gone. Guard tails become extensible once this invocation versions a
+/// function that had none, so no other pass can have retargeted their failure edges.
+pub fn xa_air_sroa_fn_loop(fn_: Val, fuel: i64, tails_ok: Val) -> Val {
     if (fuel <= 0) {
         fn_
     } else {
-        let r = xa_air_sroa_round(fn_);
+        let r = xa_air_sroa_round(fn_, tails_ok);
         if al_eq(r, fn_) {
             fn_
         } else {
-            xa_air_sroa_fn_loop(r, al_wrap((fuel - 1)))
+            xa_air_sroa_fn_loop(r, al_wrap((fuel - 1)), if al_truthy(&(tails_ok)) {
+                tails_ok
+            } else {
+                (if (!al_truthy(&(xa_air_sroa_has_vg_p(fn_)))) { xa_air_sroa_has_vg_p(r) } else { None })
+            })
         }
+    }
+}
+
+/// True when some block of `fn` is a loop-version guard block (`sroa_vg*`).
+pub fn xa_air_sroa_has_vg_p(fn_: Val) -> Val {
+    let bi = xa_air_sroa_blkidx(xa_air_fn_blocks(fn_), 0, xa_air_fn_blocks(fn_).len(), HashMap::new());
+    xa_air_sroa_vg_name_in_p(map_keys(bi))
+}
+
+/// True when some name of `ns` starts with `sroa_vg`.
+pub fn xa_air_sroa_vg_name_in_p(ns: Val) -> Val {
+    if ns.is_none() {
+        None
+    } else if ((head(ns).len() > 7) &&
+        ((&head(ns)[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "sroa_vg")) {
+        true
+    } else {
+        xa_air_sroa_vg_name_in_p(tail(ns))
     }
 }
 
@@ -1504,7 +3776,7 @@ pub fn xa_air_sroa_fn_loop(fn_: Val, fuel: i64) -> Val {
 /// other functions (the runtime, `-O1` code) unchanged.
 pub fn xa_air_opt_sroa_fn(fn_: Val) -> Val {
     if al_truthy(&(xa_air_opt_licm_tag_p(xa_air_fn_attrs(fn_), "loop-opt"))) {
-        xa_air_sroa_fn_loop(fn_, 4)
+        xa_air_sroa_fn_loop(fn_, 6, None)
     } else {
         fn_
     }
@@ -1629,6 +3901,31 @@ pub fn xa_air_sroa_st_src_c() -> Val {
     concat("  (func sroa_case ((a val) (b val) (x val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n", "    (block entry ((a val) (b val) (x val))\n      (= (c val) (h.cons a b))\n", "      (h.case x (((i 1) (t1 c))) (default (t1 c)))\n      (jump (t1 c)))\n", "    (block t1 ((p val))\n      (= (y val) (h.car p))\n      (ret y)))\n", "  (func sroa_big ((a i64) (b i64)) -> (val)\n    (attrs (effects read write alloc move hp trap div) loop-opt)\n", "    (block entry ((a i64) (b i64))\n      (= (s val) (h.const (sym __struct_pt)))\n", "      (= (p ptr) (l.alloc (i 32) (i 8344)))\n      (l.store (type val) p (i 8) s)\n", "      (l.store (type i64) p (i 16) (i 4611686018427387904))\n      (l.store (type i64) p (i 24) b)\n", "      (= (r val) (l.tag p (i 5)))\n      (= (x i64) (l.load (type i64) r (i 11)))\n", "      (= (e b1) (l.eq x (i 4611686018427387904)))\n      (br e y n))\n", "    (block y ()\n      (= (av val) (l.fix.word a))\n      (ret av))\n", "    (block n ()\n      (= (bv val) (l.fix.word b))\n      (ret bv))))\n")
 }
 
+/// Self-test fixture text allocating a raw `pt` struct `r<sfx>` from `x<sfx>` and `y<sfx>`.
+pub fn xa_air_sroa_st_pt(sfx: Val) -> Val {
+    concat("      (= (s", sfx, " val) (h.const (sym __struct_pt)))\n      (= (p", sfx, " ptr) (l.alloc (i 32) (i 8344)))\n", "      (l.store (type val) p", sfx, " (i 8) s", sfx, ")\n      (l.store (type i64) p", sfx, " (i 16) x", sfx, ")\n", "      (l.store (type i64) p", sfx, " (i 24) y", sfx, ")\n      (= (r", sfx, " val) (l.tag p", sfx, " (i 5)))\n")
+}
+
+/// Self-test fixture functions, part 4: loop-carried phi groups. A raw `pt` struct and a pair accumulator (replaced), the
+/// pair returned at loop exit (kept), two struct shapes merged around the loop (kept) and an unknown entry struct
+/// (loop-versioned: only the original copy behind the failed guard allocates).
+pub fn xa_air_sroa_st_src_d() -> Val {
+    let pt = xa_air_sroa_st_pt("1");
+    let pt0 = xa_air_sroa_st_pt("0");
+    let hd = concat("    (block hd ((q val) (k i64))\n      (= (kq b1) (h.is (kind raw-i64-struct) q))\n      (br kq ok slow))\n", "    (block ok ()\n      (= (q2 val) (h.refine q (fact (kind raw-i64-struct))))\n", "      (= (x i64) (l.load (type i64) q2 (i 11)))\n      (= (y i64) (l.load (type i64) q2 (i 19)))\n", "      (= (c b1) (l.lt k n))\n      (br c bd ex))\n", "    (block slow ()\n      (= (one val) (h.const (i 1)))\n", "      (= (e val) (call.rt (sym rt_b_vec_ref) q one))\n      (ret e))\n", "    (block ex ()\n      (= (z i64) (l.add x y))\n      (= (zv val) (l.fix.word z))\n      (ret zv))\n", "    (block bd ()\n      (= (x1 i64) (l.add x (i 1)))\n      (= (y1 i64) (l.add y k))\n");
+    let attrs = "    (attrs (effects read write alloc move hp trap div) loop-opt)\n";
+    let cons_hd = concat("    (block hd ((p val) (k i64))\n      (= (x val) (h.car p))\n      (= (y val) (h.cdr p))\n", "      (= (z b1) (l.eq k (i 0)))\n      (br z ex bd))\n", "    (block bd ()\n      (= (c1 val) (h.cons y x))\n      (= (k1 i64) (l.sub k (i 1)))\n      (jump hd c1 k1))\n");
+    concat("  (func phi_pt ((a i64) (n i64)) -> (val)\n", attrs, "    (block entry ((a i64) (n i64))\n", "      (= (x0 i64) (l.add a (i 0)))\n      (= (y0 i64) (l.add a (i 1)))\n", pt0, "      (jump hd r0 (i 0)))\n", hd, pt, "      (= (k1 i64) (l.add k (i 1)))\n      (jump hd r1 k1)))\n", "  (func phi_mixed ((a i64) (n i64)) -> (val)\n", attrs, "    (block entry ((a i64) (n i64))\n", "      (= (x0 i64) (l.add a (i 0)))\n      (= (y0 i64) (l.add a (i 1)))\n", pt0, "      (jump hd r0 (i 0)))\n", hd, "      (= (p2 ptr) (l.alloc (i 24) (i 6296)))\n      (l.store (type val) p2 (i 8) s0)\n", "      (l.store (type i64) p2 (i 16) y1)\n      (= (r2 val) (l.tag p2 (i 5)))\n", "      (= (k1 i64) (l.add k (i 1)))\n      (jump hd r2 k1)))\n", "  (func phi_ver ((q0 val) (n i64)) -> (val)\n", attrs, "    (block entry ((q0 val) (n i64))\n      (jump hd q0 (i 0)))\n", hd, pt, "      (= (k1 i64) (l.add k (i 1)))\n      (jump hd r1 k1)))\n", "  (func phi_cons ((a val) (b val) (n i64)) -> (val)\n", attrs, "    (block entry ((a val) (b val) (n i64))\n", "      (= (c val) (h.cons a b))\n      (jump hd c n))\n", cons_hd, "    (block ex ()\n      (ret x)))\n", "  (func phi_esc ((a val) (b val) (n i64)) -> (val)\n", attrs, "    (block entry ((a val) (b val) (n i64))\n", "      (= (c val) (h.cons a b))\n      (jump hd c n))\n", cons_hd, "    (block ex ()\n      (ret p)))\n")
+}
+
+/// Self-test fixture functions, part 5: local closures. Called through `rt_b_funcall`, through `call.clo` in a loop, by a
+/// tail call and through a known higher-order function (all devirtualized and inlined), returned or stored (kept), and
+/// in a function without `loop-opt` (untouched).
+pub fn xa_air_sroa_st_src_e() -> Val {
+    let attrs = "    (attrs (effects read write alloc move hp trap div) loop-opt)\n";
+    concat("  (func clo_lam ((x val)) -> (val)\n    (attrs (effects read trap))\n    (block entry ((x val))\n", "      (= (s val) (l.clo.self))\n      (= (cp val) (l.load (type val) s (i 36)))\n", "      (= (y val) (h.fx.add x cp))\n      (ret y)))\n", "  (func clo_ap ((f val) (x val)) -> (val)\n    (attrs (effects read write alloc move hp trap div))\n", "    (block entry ((f val) (x val))\n      (= (r val) (call.rt (sym rt_b_funcall) f x))\n      (ret r)))\n", "  (func clo_fc ((a val) (k val)) -> (val)\n", attrs, "    (block entry ((a val) (k val))\n", "      (= (c val) (h.clo.new (sym clo_lam) k))\n      (= (r val) (call.rt (sym rt_b_funcall) c a))\n      (ret r)))\n", "  (func clo_noattr ((a val) (k val)) -> (val)\n    (attrs (effects read write alloc move hp trap div))\n", "    (block entry ((a val) (k val))\n", "      (= (c val) (h.clo.new (sym clo_lam) k))\n      (= (r val) (call.rt (sym rt_b_funcall) c a))\n      (ret r)))\n", "  (func clo_loop ((a val) (k val) (n i64)) -> (val)\n", attrs, "    (block entry ((a val) (k val) (n i64))\n", "      (jump hd a (i 0)))\n    (block hd ((acc val) (i i64))\n      (= (z b1) (l.lt i n))\n      (br z bd ex))\n", "    (block bd ()\n      (= (c val) (h.clo.new (sym clo_lam) k))\n      (= (r val) (call.clo c acc) (attr pure t))\n", "      (= (i1 i64) (l.add i (i 1)))\n      (jump hd r i1))\n    (block ex ()\n      (ret acc)))\n", "  (func clo_tail ((a val) (k val)) -> (val)\n", attrs, "    (block entry ((a val) (k val))\n", "      (= (c val) (h.clo.new (sym clo_lam) k))\n      (tailcall.clo c a (attr pure t))))\n", "  (func clo_hof ((a val) (k val)) -> (val)\n", attrs, "    (block entry ((a val) (k val))\n", "      (= (c val) (h.clo.new (sym clo_lam) k))\n      (= (r val) (call (sym clo_ap) c a))\n      (ret r)))\n", "  (func clo_esc ((a val) (k val)) -> (val)\n", attrs, "    (block entry ((a val) (k val))\n", "      (= (c val) (h.clo.new (sym clo_lam) k))\n      (= (r val) (call.rt (sym rt_b_funcall) c a))\n      (ret c)))\n", "  (func clo_st ((a val) (k val)) -> (val)\n", attrs, "    (block entry ((a val) (k val))\n", "      (= (c val) (h.clo.new (sym clo_lam) k))\n      (= (r val) (call.clo c a) (attr pure t))\n      (= (p val) (h.cons r c))\n", "      (ret p)))\n")
+}
+
 /// Number of instructions with opcode `op` over all blocks of a function.
 pub fn xa_air_sroa_st_count(blocks: Val, b: Val, nb: Val, op: Val, acc: Val) -> Val {
     if (b >= nb) {
@@ -1685,12 +3982,12 @@ pub fn xa_air_sroa_st_map(fns: Val, acc: Val) -> Val {
 /// function without `loop-opt` is untouched, and the rewritten module passes the AIR verifier. Returns nil on success or
 /// the failing check names.
 pub fn xa_air_sroa_selftest() -> Val {
-    let pr = xa_air_parse_str(concat("(air-module st_sroa\n", concat(xa_air_sroa_st_src_a(), concat(xa_air_sroa_st_src_b(), xa_air_sroa_st_src_c()))));
+    let pr = xa_air_parse_str(concat("(air-module st_sroa\n", concat(xa_air_sroa_st_src_a(), concat(xa_air_sroa_st_src_b(), concat(xa_air_sroa_st_src_d(), concat(xa_air_sroa_st_src_e(), xa_air_sroa_st_src_c()))))));
     if al_truthy(&(xa_air_err_p(pr))) {
         vec![concat("sroa-parse: ", tail(pr).to_string())]
     } else {
         let m0 = tail(pr);
-        let fns = xa_air_sroa_st_map(xa_air_mod_funcs(m0), None);
+        let fns = xa_air_sroa_st_map(xa_air_sroa_clo_fns(xa_air_mod_funcs(m0), HashMap::new()), None);
         let m = xa_air_mk_mod(xa_air_mod_name(m0), xa_air_mod_data(m0), fns, xa_air_mod_attrs(m0));
         let v0 = xa_air_verify_mod(m0);
         let v1 = xa_air_verify_mod(m);
@@ -1748,7 +4045,70 @@ pub fn xa_air_sroa_selftest() -> Val {
                         None
                     },
                     "sroa-big-imm-not-folded"
-                )
+                ),
+                xa_air_opt_licm_st_check(
+                    (
+                        (xa_air_sroa_st_n(m, "phi_pt", "l.alloc") == 0) &&
+                        (xa_air_sroa_st_n(m, "phi_pt", "call.rt") == 0)
+                    ),
+                    "sroa-phi-pt-loop-replaced"
+                ),
+                xa_air_opt_licm_st_check(
+                    (xa_air_sroa_st_n(m, "phi_cons", "h.cons") == 0),
+                    "sroa-phi-cons-loop-replaced"
+                ),
+                xa_air_opt_licm_st_check((xa_air_sroa_st_n(m, "phi_esc", "h.cons") == 2), "sroa-phi-escaping-kept"),
+                xa_air_opt_licm_st_check(
+                    (xa_air_sroa_st_n(m, "phi_mixed", "l.alloc") == 2),
+                    "sroa-phi-mixed-shape-kept"
+                ),
+                xa_air_opt_licm_st_check(
+                    (
+                        (xa_air_sroa_st_n(m, "phi_ver", "l.alloc") == 1) &&
+                        (xa_air_sroa_st_n(m, "phi_ver", "h.is") == 2)
+                    ),
+                    "sroa-phi-entry-versioned"
+                ),
+                xa_air_opt_licm_st_check(
+                    (
+                        (xa_air_sroa_st_n(m, "clo_fc", "h.clo.new") == 0) &&
+                        (
+                            (xa_air_sroa_st_n(m, "clo_fc", "call.rt") == 0) &&
+                            (xa_air_sroa_st_n(m, "clo_fc", "h.fx.add") == 1)
+                        )
+                    ),
+                    "sroa-clo-funcall-devirt"
+                ),
+                xa_air_opt_licm_st_check(
+                    (
+                        (xa_air_sroa_st_n(m, "clo_loop", "h.clo.new") == 0) &&
+                        (xa_air_sroa_st_n(m, "clo_loop", "call.clo") == 0)
+                    ),
+                    "sroa-clo-loop-devirt"
+                ),
+                xa_air_opt_licm_st_check(
+                    (
+                        (xa_air_sroa_st_n(m, "clo_tail", "h.clo.new") == 0) &&
+                        (xa_air_sroa_st_n(m, "clo_tail", "h.fx.add") == 1)
+                    ),
+                    "sroa-clo-tail-devirt"
+                ),
+                xa_air_opt_licm_st_check(
+                    (
+                        (xa_air_sroa_st_n(m, "clo_hof", "h.clo.new") == 0) &&
+                        (xa_air_sroa_st_n(m, "clo_hof", "call") == 0)
+                    ),
+                    "sroa-clo-hof-devirt"
+                ),
+                xa_air_opt_licm_st_check(
+                    (xa_air_sroa_st_n(m, "clo_noattr", "h.clo.new") == 1),
+                    "sroa-clo-no-attr-untouched"
+                ),
+                xa_air_opt_licm_st_check(
+                    (xa_air_sroa_st_n(m, "clo_esc", "h.clo.new") == 1),
+                    "sroa-clo-returned-kept"
+                ),
+                xa_air_opt_licm_st_check((xa_air_sroa_st_n(m, "clo_st", "h.clo.new") == 1), "sroa-clo-stored-kept")
             ],
             None
         )
