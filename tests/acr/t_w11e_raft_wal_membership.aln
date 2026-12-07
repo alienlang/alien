@@ -315,10 +315,13 @@
     (check "h3 uncommitted remove-voter times out" (not (raft/raft-remove-voter-on c l victim 200)))
     (check "h3 old leader has 2 voters before crash" (fx= (len (raft/raft-node-voters c l)) 2))
     (check "h3 kill old leader" (raft/raft-kill-node c l))
-    (check "h3 restart old leader" (raft/raft-restart-node c l))
-    (sleep-ms 50)
-    (check "h3 heal" (raft/raft-heal c))
+    ;; Let the isolated majority elect a new leader at a higher term and commit y before healing l,
+    ;; so l's WAL-recovered uncommitted cfg-rem at the older term cannot legally win a post-heal
+    ;; election under Raft §5.4.1 and must roll back to (0 1 2).
     (check "h3 new majority commits y" (raft/raft-kv-put c "y" "2" 4000))
+    (check "h3 restart old leader" (raft/raft-restart-node c l))
+    (check "h3 old leader recovered 2 voters after restart" (fx= (len (raft/raft-node-voters c l)) 2))
+    (check "h3 heal" (raft/raft-heal c))
     (check "h3 old leader caught up to y" (await-node-kv c l "y" "2" 4000))
     (check "h3 old leader rolled back to (0 1 2)" (equal (raft/raft-node-voters c l) (list 0 1 2)))
     (check "h3 stop" (raft/raft-cluster-stop c))
