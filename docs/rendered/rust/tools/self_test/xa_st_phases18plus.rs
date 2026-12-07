@@ -4906,7 +4906,7 @@ pub fn xat_run_regress(cfg: Val, td: Val) -> Val {
     }
 }
 
-/// Construct the default test-runner configuration map (paths, jobs=6, all 24 phases).
+/// Construct the default test-runner configuration map (paths, jobs=16, all 24 phases).
 pub fn xat_default_cfg() -> Val {
     let m = HashMap::new();
     let m_2 = map_put(m, "dir", "src");
@@ -4916,12 +4916,13 @@ pub fn xat_default_cfg() -> Val {
     let m_6 = map_put(m_5, "cli", "build/alien");
     let m_7 = map_put(m_6, "regress-dir", "tests/regress");
     let m_8 = map_put(m_7, "only", -1);
-    let m_9 = map_put(m_8, "jobs", 6);
-    let m_10 = map_put(m_9, "phases", None);
-    let m_11 = map_put(m_10, "worker", None);
-    let m_12 = map_put(m_11, "skip-out", "");
-    let m_13 = map_put(m_12, "summary-out", "");
-    let m_14 = map_put(m_13, "work-dir", "");
-    m_14
+    let m_9 = map_put(m_8, "jobs", 16);
+    let m_10 = map_put(m_9, "skip-bootstrap", None);
+    let m_11 = map_put(m_10, "phases", None);
+    let m_12 = map_put(m_11, "worker", None);
+    let m_13 = map_put(m_12, "skip-out", "");
+    let m_14 = map_put(m_13, "summary-out", "");
+    let m_15 = map_put(m_14, "work-dir", "");
+    m_15
 }
 
