@@ -1910,7 +1910,8 @@ pub fn xa_xif_scan_unit(forms: Val, objid: Val, items: Val, ifm: Val, privmap: V
         xa_append_fast(ifm, xa_xif_pick_dbase_pins(items, None)),
         xa_tgx_pick_items(items, None),
         privmap,
-        true
+        true,
+        items
     );
     let linked = tail(xr);
     let xforms = xa_tgx_globalize(
