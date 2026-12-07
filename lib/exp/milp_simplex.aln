@@ -429,9 +429,28 @@
       (let (((m MilpModel) (narrow model)))
         (and (fx= (len x) (len (at m 3))) (point-box? m x integer 0) (check-rows m x integer 0)))))
 
-  ;; Maps the terminal LP result and independently checks original-space feasibility and objective gap.
-  (def- original-result ((m MilpModel) (o f64-vec) (s f64-vec) (r i32-vec) (rows i32-vec) (f f64-vec)
-                        (result LpResult)) -> (res/Result LpResult str)
+  ;; The original-space gap test: a finite objective and bound within 1e-9 * max(1, |obj|).
+  (def- original-gap? ((obj f64) (bound f64)) -> bool
+    (and (finite-f? obj) (finite-f? bound) (not (f64> (abs-f (f64- obj bound)) (f64* 1e-9 (max-f 1.0 (abs-f obj)))))))
+
+  ;; The original-space lower bound d + shift when it passes the gap test against obj. certify-standard measured its
+  ;; gap against the standard objective, which an objective offset can cancel, so a bound that fails is replaced by
+  ;; the refined, then the exact rational, dual bound of the same basis before the result fails closed.
+  (def- original-bound ((obj f64) (shift f64) (d f64) (a f64-vec) (b f64-vec) (c f64-vec) (y f64-vec) (hint t0/Hint))
+                       -> (? f64)
+    (let ((base (ex/add-lower d shift)))
+      (if (original-gap? obj base) base
+        (let* ((refined (t0/refined-bound a b c y hint))
+               (tight (if (null refined) (f64 "nan") (ex/add-lower (f64 refined) shift))))
+          (if (original-gap? obj tight) tight
+            (let* ((rational (t0/basis-bound a b c hint))
+                   (exact (if (null rational) (f64 "nan") (ex/add-lower (f64 rational) shift))))
+              (if (original-gap? obj exact) exact nil)))))))
+
+  ;; Maps the terminal LP result and independently checks original-space feasibility and objective gap against the
+  ;; standard form (a, b, c) that produced it.
+  (def- original-result ((m MilpModel) (a f64-vec) (b f64-vec) (c f64-vec) (o f64-vec) (s f64-vec) (r i32-vec)
+                         (rows i32-vec) (f f64-vec) (result LpResult)) -> (res/Result LpResult str)
     (match result
       ((LpInfeasible) (res/Ok (LpInfeasible)))
       ((LpOptimal z _ y _ d hint)
@@ -441,14 +460,12 @@
           (match (original-dual y rows f (len (at m 2)))
             ((res/Err e) (res/Err e))
             ((res/Ok dual)
-             (let* ((obj (ex/dot-upper (at m 3) x)) (bound (ex/add-lower d (ex/dot-lower (at m 3) o)))
-                    (gap (abs-f (f64- obj bound))))
-               (if (and (primal-feasible? m x nil) (finite-f? obj) (finite-f? bound)
-                        (not (f64> gap (f64* 1e-9 (max-f 1.0 (abs-f obj))))))
+             (let* ((obj (ex/dot-upper (at m 3) x))
+                    (bound (if (primal-feasible? m x nil) (original-bound obj (ex/dot-lower (at m 3) o) d a b c y hint) nil)))
+               (if (null bound) (res/Err "milp: original LP certificate failed")
                  (match (reduced-costs (at m 1) (at m 3) dual)
                    ((res/Err e) (res/Err e))
-                   ((res/Ok rc) (res/Ok (LpOptimal x obj dual rc (min-f obj bound) hint))))
-                 (res/Err "milp: original LP certificate failed"))))))))
+                   ((res/Ok rc) (res/Ok (LpOptimal x obj dual rc (min-f obj (f64 bound)) hint)))))))))))
       ((LpUnbounded z d)
        (match (to-original z o s r nil)
          ((res/Err e) (res/Err e))
@@ -473,4 +490,4 @@
             ((Form a b c _ o s r rows f)
              (match (lp-solve-standard a b c limits nil)
                ((res/Err e) (res/Err e))
-               ((res/Ok v) (original-result (narrow m) o s r rows f v)))))))))))
+               ((res/Ok v) (original-result (narrow m) a b c o s r rows f v)))))))))))
