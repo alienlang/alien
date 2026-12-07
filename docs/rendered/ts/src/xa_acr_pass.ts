@@ -456,6 +456,12 @@ function xaAcrPRewriteActorRt(nm: unknown): unknown {
     return "rt_acr_io_append_file";
   } else if (al_equal(nm, "rt_b_bytes_write_file")) {
     return "rt_acr_io_bytes_write_file";
+  } else if (al_equal(nm, "rt_b_fd_flock")) {
+    return "rt_acr_io_fd_flock";
+  } else if (al_equal(nm, "rt_b_fd_fdatasync")) {
+    return "rt_acr_io_fd_fdatasync";
+  } else if (al_equal(nm, "rt_b_fd_fsync_dir")) {
+    return "rt_acr_io_fd_fsync_dir";
   } else if (al_equal(nm, "rt_b_sys_stat")) {
     return "rt_acr_io_sys_stat";
   } else if (al_equal(nm, "rt_b_sys_mkdir")) {
@@ -570,6 +576,21 @@ function xaAcrPRewriteActorClo(nm: unknown): unknown {
     al_equal(s, "rt_b_bytes_write_file") ||
     al_equal(s, "rt_clo_bytes_write_file"))) {
     return "__acr_b_bytes_write_file";
+  } else if ((al_equal(s, "fd-flock") ||
+    al_equal(s, "fd_flock") ||
+    al_equal(s, "rt_b_fd_flock") ||
+    al_equal(s, "rt_clo_fd_flock"))) {
+    return "__acr_b_fd_flock";
+  } else if ((al_equal(s, "fd-fdatasync") ||
+    al_equal(s, "fd_fdatasync") ||
+    al_equal(s, "rt_b_fd_fdatasync") ||
+    al_equal(s, "rt_clo_fd_fdatasync"))) {
+    return "__acr_b_fd_fdatasync";
+  } else if ((al_equal(s, "fd-fsync-dir") ||
+    al_equal(s, "fd_fsync_dir") ||
+    al_equal(s, "rt_b_fd_fsync_dir") ||
+    al_equal(s, "rt_clo_fd_fsync_dir"))) {
+    return "__acr_b_fd_fsync_dir";
   } else if ((al_equal(s, "sys-stat") ||
     al_equal(s, "sys_stat") ||
     al_equal(s, "rt_b_sys_stat") ||

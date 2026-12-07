@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 36 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 39 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -44,6 +44,52 @@ function xavA64Dump2(fname: string, insts: readonly unknown[]): readonly unknown
 // local
 function xavA64JtblDump(fname: string, insts: readonly unknown[], jtbls: readonly unknown[]): readonly unknown[] {
   return [sym("xa-air-a64-mir-dump"), "a64-test", null, null, [[fname, 0n, 32n, true, insts, jtbls]]];
+}
+
+/** Drive the shared ACR policy through the AArch64 verifier's direct call path. */
+// local
+function xavA64AcrCall(tgt: string): readonly unknown[] {
+  return xavA64Dump("xfn_a64_acr_policy", append(
+    [
+      [sym("lbl"), "xfn_a64_acr_policy"],
+      [sym("stp-pre"), 29n, 30n, 31n, -2n],
+      [sym("mov-rr"), 29n, 31n]
+    ],
+    cons(
+      [sym("bl"), tgt],
+      [[sym("mov-rr"), 31n, 29n], [sym("ldp-post"), 29n, 30n, 31n, 2n], [sym("ret")]]
+    )
+  ));
+}
+
+/** Check AArch64 label admission only. The shared policy test asserts the arity table separately. */
+// local
+function xavA64AcrPos(specs: readonly [string, bigint][], acc: readonly unknown[]): readonly unknown[] {
+  if ((specs === null)) {
+    return acc;
+  } else {
+    const tgt = head(specs)[0];
+    return xavA64AcrPos(tail(specs), cons([("a64-acr-public-" + tgt), null, xavA64AcrCall(tgt)], acc));
+  }
+}
+
+/** Check that AArch64 cannot call the same internal labels rejected on x86-64. */
+// local
+function xavA64AcrNeg(targets: readonly string[], acc: readonly unknown[]): readonly unknown[] {
+  if ((targets === null)) {
+    return acc;
+  } else {
+    const tgt = head(targets);
+    return xavA64AcrNeg(tail(targets), cons(
+      [
+        ("a64-acr-internal-" + tgt),
+        null,
+        xavA64AcrCall(tgt),
+        ("non-user-callable runtime routine: " + tgt)
+      ],
+      acc
+    ));
+  }
 }
 
 /** Positive AArch64 MIR fixtures `(name strict-also-p dump)`. */
@@ -4534,7 +4580,7 @@ function xavA64RunCtSimdLoop(cases: readonly unknown[], rtA: readonly unknown[],
 /** @caps (!fs !exec !try) */
 export function xavRunA64Selftest(comp: string, td: string, rtA: readonly unknown[], verbose: unknown): readonly unknown[] {
   const rtB = xavMakeRtTablesOpts(true);
-  const negs = append(
+  const negs = xavA64AcrNeg(xavPolAcrInternal(), append(
     xavA64NegPrivCases(),
     append(
       xavA64NegFrameCases(),
@@ -4573,11 +4619,11 @@ export function xavRunA64Selftest(comp: string, td: string, rtA: readonly unknow
         )
       )
     )
-  );
-  const poss = append(
+  ));
+  const poss = xavA64AcrPos(xavPolAcrPublic(), append(
     xavA64PosCases(),
     append(xavA64B4PosCases(), append(xavA64W6PosCases(), xavA64W7FuelPosCases()))
-  );
+  ));
   const [okp, np, errp] = xavA64RunPosLoop(poss, rtA, rtB, 0n);
   if ((okp === null)) {
     return [null, 0n, np, null, errp];

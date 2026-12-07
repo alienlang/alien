@@ -356,7 +356,9 @@
                      (list "--" "2000" "500") w2 90 verbose))
               (t14a (run-a64-case t13 acr-comp qemu work-dir "t11_dirty_io_nonblocking" "O1" o1
                       (list "--" "20" "100") w1 90 verbose))
-              (t14 (run-a64-case t14a acr-comp qemu work-dir "t31_acr_shm_ring_dio" "O1" o1 nil w1 90 verbose))
+              (t14b (run-a64-case t14a acr-comp qemu work-dir "t_w12a_dio_flock_mir" "O2" o2
+                      (list "--gc-size" "65536") w1 60 verbose))
+              (t14 (run-a64-case t14b acr-comp qemu work-dir "t31_acr_shm_ring_dio" "O1" o1 nil w1 90 verbose))
               (t15 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                      (run-a64-lib-case t14 acr-comp alien-cli qemu "t12_links_supervisor" "2" 90 verbose)
                      t14))

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 36 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 39 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -47,6 +47,55 @@ function xavA64Dump2(fname, insts) {
 /** @param {string} fname @param {readonly unknown[]} insts @param {readonly unknown[]} jtbls @returns {readonly unknown[]} */
 function xavA64JtblDump(fname, insts, jtbls) {
   return [sym("xa-air-a64-mir-dump"), "a64-test", null, null, [[fname, 0n, 32n, true, insts, jtbls]]];
+}
+
+/** Drive the shared ACR policy through the AArch64 verifier's direct call path. */
+// local
+/** @param {string} tgt @returns {readonly unknown[]} */
+function xavA64AcrCall(tgt) {
+  return xavA64Dump("xfn_a64_acr_policy", append(
+    [
+      [sym("lbl"), "xfn_a64_acr_policy"],
+      [sym("stp-pre"), 29n, 30n, 31n, -2n],
+      [sym("mov-rr"), 29n, 31n]
+    ],
+    cons(
+      [sym("bl"), tgt],
+      [[sym("mov-rr"), 31n, 29n], [sym("ldp-post"), 29n, 30n, 31n, 2n], [sym("ret")]]
+    )
+  ));
+}
+
+/** Check AArch64 label admission only. The shared policy test asserts the arity table separately. */
+// local
+/** @param {readonly [string, bigint][]} specs @param {readonly unknown[]} acc @returns {readonly unknown[]} */
+function xavA64AcrPos(specs, acc) {
+  if ((specs === null)) {
+    return acc;
+  } else {
+    const tgt = head(head(specs));
+    return xavA64AcrPos(tail(specs), cons([("a64-acr-public-" + tgt), null, xavA64AcrCall(tgt)], acc));
+  }
+}
+
+/** Check that AArch64 cannot call the same internal labels rejected on x86-64. */
+// local
+/** @param {readonly string[]} targets @param {readonly unknown[]} acc @returns {readonly unknown[]} */
+function xavA64AcrNeg(targets, acc) {
+  if ((targets === null)) {
+    return acc;
+  } else {
+    const tgt = head(targets);
+    return xavA64AcrNeg(tail(targets), cons(
+      [
+        ("a64-acr-internal-" + tgt),
+        null,
+        xavA64AcrCall(tgt),
+        ("non-user-callable runtime routine: " + tgt)
+      ],
+      acc
+    ));
+  }
 }
 
 /** Positive AArch64 MIR fixtures `(name strict-also-p dump)`. */
@@ -4567,7 +4616,7 @@ function xavA64RunCtSimdLoop(cases, rtA, cnt) {
 /** @param {string} comp @param {string} td @param {readonly unknown[]} rtA @caps (!fs !exec !try) @returns {readonly unknown[]} */
 function xavRunA64Selftest(comp, td, rtA, verbose) {
   const rtB = xavMakeRtTablesOpts(true);
-  const negs = append(
+  const negs = xavA64AcrNeg(xavPolAcrInternal(), append(
     xavA64NegPrivCases(),
     append(
       xavA64NegFrameCases(),
@@ -4606,11 +4655,11 @@ function xavRunA64Selftest(comp, td, rtA, verbose) {
         )
       )
     )
-  );
-  const poss = append(
+  ));
+  const poss = xavA64AcrPos(xavPolAcrPublic(), append(
     xavA64PosCases(),
     append(xavA64B4PosCases(), append(xavA64W6PosCases(), xavA64W7FuelPosCases()))
-  );
+  ));
   const [okp, np, errp] = xavA64RunPosLoop(poss, rtA, rtB, 0n);
   if ((okp === null)) {
     return [null, 0n, np, null, errp];

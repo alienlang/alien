@@ -6,10 +6,10 @@
 ;;;   - Two isolated bounded dirty I/O worker pools (ALIEN_ACR_DIRTY_WORKERS base, default 2, 1..16 each):
 ;;;     * Fast lane (cap 32, max 24 blocking SHM waits): regular-file read-file, write-file, append-file,
 ;;;       bytes-write-file, sys-stat, sys-lstat, sys-mkdir, sys-rename, sys-unlink, sys-readlink,
-;;;       sys-getcwd, sys-readdir, and shm-ring-call (OP 20), never HOL-blocked by slow subprocesses or FIFOs
+;;;       sys-getcwd, sys-readdir, fd-fdatasync, fd-fsync-dir, and shm-ring-call (OP 20)
 ;;;     * Slow lane (cap 64, max 56 blocking waits): epoll_wait_fd, read-line, sys-exec,
 ;;;       proc-spawn, proc-write, proc-read-line, proc-wait, non-regular read-file streams (OP 21),
-;;;       and unblocking slow-lane write-file/append-file/bytes-write-file streams (OP 22)
+;;;       unblocking slow-lane write-file/append-file/bytes-write-file streams (OP 22), and contended fd-flock
 ;;;   - Zero-mmap small-read fast path: read-file (<= 4 KiB regular, zero-stat, or slow-lane stream) and
 ;;;     sys-readdir (<= 4 KiB packed names) write directly into caller-pinned stack scratch buffers,
 ;;;     escalating to mmap only when payloads exceed 4 KiB
@@ -47,7 +47,7 @@
 ;;; 2. Static .data Globals & Builtin Closures
 ;;; ============================================================================
 
-;; Emit forward normalized x86-64 .data IR for dirty I/O pool state and 8 FS closures.
+;; Emit forward normalized .data IR for dirty I/O pool state and first-class builtin closures.
 (def xa-acr-dio-data-ir ()
   (reverse
     (->>
@@ -67,7 +67,21 @@
         (quad-data 0)
         (label "acr_dio_q_futex")
         (quad-data 0)
-        ;; Elastic pool accounting: configured base size, queued jobs (under q_lock), running jobs, and workers
+        ;; Deferred flock FIFOs (5 ms and 25 ms), count, and owner, all protected by acr_dio_q_lock.
+        (label "acr_dio_d_head")
+        (quad-data 0)
+        (label "acr_dio_d_tail")
+        (quad-data 0)
+        (label "acr_dio_d_backoff_head")
+        (quad-data 0)
+        (label "acr_dio_d_backoff_tail")
+        (quad-data 0)
+        (label "acr_dio_deferred")
+        (quad-data 0)
+        ;; 0 = unowned; wid+1 drains due retries, -(wid+1) owns the timer.
+        (label "acr_dio_retry_owner")
+        (quad-data 0)
+        ;; Elastic pool accounting: base size, ready jobs (under q_lock), running jobs, and workers
         ;; currently blocked waiting on an idle subprocess pipe or stdin (rt_acr_dio_wait_fd).
         (label "acr_dio_base")
         (quad-data 0)
@@ -78,7 +92,7 @@
         (label "acr_dio_slow")
         (quad-data 0)
         ;; Running jobs that may wait indefinitely on external readiness (read-line, proc-read-line,
-        ;; proc-wait, OP 21 read-file stream), capped at 56 so 8 of the 64 workers always stay free for
+        ;; proc-wait, read-file stream), capped at 56 so 8 of the 64 workers always stay free for
         ;; unblocking jobs (proc-write and OP 22 write-file/append-file/bytes-write-file streams).
         (label "acr_dio_readers")
         (quad-data 0)
@@ -149,12 +163,17 @@
       (xa-rt-data-bclo "rt_acr_clo_io_sys_readlink" "rt_acr_io_sys_readlink" 1)
       (xa-rt-data-bclo "rt_acr_clo_io_sys_getcwd" "rt_acr_io_sys_getcwd" 0)
       (xa-rt-data-bclo "rt_acr_clo_io_sys_readdir" "rt_acr_io_sys_readdir" 1)
-      (xa-rt-data-bclo "rt_acr_clo_io_shm_ring_call" "rt_acr_io_shm_ring_call" 3))))
+      (xa-rt-data-bclo "rt_acr_clo_io_shm_ring_call" "rt_acr_io_shm_ring_call" 3)
+      (xa-rt-data-bclo "rt_acr_clo_io_fd_flock" "rt_acr_io_fd_flock" 2)
+      (xa-rt-data-bclo "rt_acr_clo_io_fd_fdatasync" "rt_acr_io_fd_fdatasync" 1)
+      (xa-rt-data-bclo "rt_acr_clo_io_fd_fsync_dir" "rt_acr_io_fd_fsync_dir" 1))))
 
 ;; Return the exact list of static .data labels defined by xa-acr-dio-data-ir.
 (def xa-acr-dio-data-labels ()
   (list "acr_dio_inited" "acr_dio_init_lock" "acr_dio_nworkers"
     "acr_dio_q_lock" "acr_dio_q_head" "acr_dio_q_tail" "acr_dio_q_futex"
+    "acr_dio_d_head" "acr_dio_d_tail" "acr_dio_d_backoff_head" "acr_dio_d_backoff_tail"
+    "acr_dio_deferred" "acr_dio_retry_owner"
     "acr_dio_base" "acr_dio_queued" "acr_dio_running" "acr_dio_slow"
     "acr_dio_readers" "acr_dio_stdin_mode"
     "acr_dio_proc_refs"
@@ -171,7 +190,8 @@
     "rt_acr_clo_io_proc_read_line" "rt_acr_clo_io_proc_wait"
     "rt_acr_clo_io_sys_lstat" "rt_acr_clo_io_sys_readlink"
     "rt_acr_clo_io_sys_getcwd" "rt_acr_clo_io_sys_readdir"
-    "rt_acr_clo_io_shm_ring_call"))
+    "rt_acr_clo_io_shm_ring_call" "rt_acr_clo_io_fd_flock"
+    "rt_acr_clo_io_fd_fdatasync" "rt_acr_clo_io_fd_fsync_dir"))
 
 ;; Return the exact quad-label relocation targets referenced by xa-acr-dio-data-ir.
 (def xa-acr-dio-reloc-targets ()
@@ -184,7 +204,8 @@
     "rt_acr_io_proc_read_line" "rt_acr_io_proc_wait"
     "rt_acr_io_sys_lstat" "rt_acr_io_sys_readlink"
     "rt_acr_io_sys_getcwd" "rt_acr_io_sys_readdir"
-    "rt_acr_io_shm_ring_call"))
+    "rt_acr_io_shm_ring_call" "rt_acr_io_fd_flock"
+    "rt_acr_io_fd_fdatasync" "rt_acr_io_fd_fsync_dir"))
 
 ;;; ============================================================================
 ;;; 3. Handwritten x86-64 Syscall Stubs for epoll_create1/ctl/wait & eventfd2
@@ -234,6 +255,10 @@
 ;;;                       21=read-file slow-lane stream (arg0 = open nonblocking fd, arg1 = scratch)
 ;;;                       22=write-file/append-file/bytes-write-file slow-lane stream (arg0 = fd or -1,
 ;;;                          arg1 = buf, arg2 = len, arg3 = mode|65536 or mode, +96 = cpath, +104 = oflags)
+;;;                       23=fd-flock (arg0 = borrowed fd, arg1 = op with LOCK_NB,
+;;;                          arg2 = st_dev, arg3 = st_ino, +96 = monotonic retry deadline,
+;;;                          +104 = short retry count (saturates at 4))
+;;;                       24=fd-fdatasync (arg0 = borrowed fd), 25=fd-fsync-dir (arg0 = detached path)
 ;;;   +24: arg0     (i64) cpath1 or fd
 ;;;   +32: arg1     (i64) cpath2 / data_buf / events_mask
 ;;;   +40: arg2     (i64) data_len / timeout_ms
@@ -1046,19 +1071,82 @@
               (set! wst (load i64 (i64->ptr job) 56))))
           (tailcall "rt_w1s_shm_call_finish" (sar (val->i64 h) 3) idx wst))))))
 
-;; Collect actor-side wrappers in their original declaration order.
+;; Emit the fd job submission helper and actor-side fast paths.
+(def- xa-acr-dio-abi-fd ()
+  '(
+    ;; Submit a scalar fd job. Borrow the original descriptor until completion: closing even a duplicate
+    ;; would release process-owned POSIX record locks on the inode. The caller must keep the fd alive.
+    (routine "rt_acr_dio_fd_job" ((act i64) (op i64) (arg0 i64) (arg1 i64)) -> (val)
+      (let ((job i64 (ptr->i64 (alloca 128))))
+        (store i64 (i64->ptr job) 16 op)
+        (store i64 (i64->ptr job) 24 arg0)
+        (store i64 (i64->ptr job) 32 arg1)
+        (if (== op 23)
+          (progn
+            (if (!= (call "rt_acr_dio_flock_identity" job arg0 1) 0) (ret (fix-word (shl -9 3))))
+            (store i64 (i64->ptr job) 104 0))
+          (progn
+            (store i64 (i64->ptr job) 40 0)
+            (store i64 (i64->ptr job) 48 0)))
+        (call-void "rt_acr_dio_submit_and_wait" act job)
+        ;; The worker has stopped borrowing the fd and the job is unpublished. Deliver a pending
+        ;; kill before returning to user code, just as the actor receive path does.
+        (if (and (== op 23) (== (load-acq i64 (i64->ptr act) 192) 2))
+          (call-void "rt_fatal_str" (data "acr_d_msg_killed")))
+        (ret (fix-word (shl (load i64 (i64->ptr job) 56) 3)))))
+
+    ;; Keep native calls, unlocks, and explicit LOCK_NB on the stock path. Only a contended SH/EX parks.
+    ;; TC+122888 is zero on native main, unlike rt_acr_current_actor which creates a main descriptor.
+    (routine "rt_acr_io_fd_flock" ((fd_v val) (op_v val)) -> (val)
+      (let ((act i64 (load i64 (i64->ptr (+ (tc-load base) 122888)) 0))
+            (opw i64 (val->i64 op_v)))
+        (if (or (== act 0) (and (!= opw 8) (!= opw 16)))
+          (tailcall "rt_b_fd_flock" fd_v op_v))
+        (let* ((nb i64 (or opw 32))
+               (probe val (call "rt_b_fd_flock" fd_v (fix-word nb))))
+          ;; The stock check validates fd and capability before returning EWOULDBLOCK.
+          (if (!= (val->i64 probe) (shl -11 3)) (ret probe))
+          (tailcall "rt_acr_dio_fd_job" act 23 (sar (val->i64 fd_v) 3) (sar nb 3)))))
+
+    ;; Offload file sync on a borrowed fd; retain the stock ENOSYS path on Apple.
+    (routine "rt_acr_io_fd_fdatasync" ((fd_v val)) -> (val)
+      (impl
+        (apple (tailcall "rt_b_fd_fdatasync" fd_v))
+        (portable
+          (let ((act i64 (load i64 (i64->ptr (+ (tc-load base) 122888)) 0)))
+            (if (== act 0) (tailcall "rt_b_fd_fdatasync" fd_v))
+            (call-void "rt_w1s_chk_cap" 4)
+            (if (!= (and (val->i64 fd_v) 7) 0)
+              (progn (call-void "rt_err_not_num") (ret (nil))))
+            (let ((fd i64 (sar (val->i64 fd_v) 3)))
+              (if (u> fd 2147483647) (ret (fix-word (shl -9 3))))
+              (tailcall "rt_acr_dio_fd_job" act 24 fd 0))))))
+
+    ;; Detach the path for the Linux worker; on Apple preserve stock path errors and ENOSYS.
+    (routine "rt_acr_io_fd_fsync_dir" ((path val)) -> (val)
+      (impl
+        (apple (tailcall "rt_b_fd_fsync_dir" path))
+        (portable
+          (let ((act i64 (load i64 (i64->ptr (+ (tc-load base) 122888)) 0)))
+            (if (== act 0) (tailcall "rt_b_fd_fsync_dir" path))
+            (call-void "rt_w1s_chk_cap" 4)
+            (call-void "rt_w1s_str_check_no_nul" path)
+            (let* ((obj i64 (- (val->i64 path) 2))
+                   (scratch i64 (ptr->i64 (alloca 4096))))
+              (let-mv ((buf i64) (cap i64))
+                  (call "rt_acr_dio_detach_cstr" (+ obj 16) (load i64 (i64->ptr obj) 8) scratch)
+                (if (== buf 0) (ret (fix-word (shl -12 3))))
+                (let ((res val (call "rt_acr_dio_fd_job" act 25 buf 0)))
+                  (call-void "rt_acr_dio_free_buf" buf cap)
+                  (ret res))))))))))
+
+;; Collect actor-side wrappers in declaration order for both runtime manifests.
 (def- xa-acr-dio-abi-routines ()
-  (xa-append-fast (xa-acr-dio-abi-read)
-    (xa-append-fast (xa-acr-dio-abi-write)
-      (xa-append-fast (xa-acr-dio-abi-bytes-write)
-        (xa-append-fast (xa-acr-dio-abi-metadata)
-          (xa-append-fast (xa-acr-dio-abi-paths)
-            (xa-append-fast (xa-acr-dio-abi-directory)
-              (xa-append-fast (xa-acr-dio-abi-read-line)
-                (xa-append-fast (xa-acr-dio-abi-exec)
-                  (xa-append-fast (xa-acr-dio-abi-proc-input)
-                    (xa-append-fast (xa-acr-dio-abi-proc-output)
-                      (xa-acr-dio-abi-shm))))))))))))
+  (xa-acr-dio-concat
+    (list (xa-acr-dio-abi-read) (xa-acr-dio-abi-write) (xa-acr-dio-abi-bytes-write)
+      (xa-acr-dio-abi-metadata) (xa-acr-dio-abi-paths) (xa-acr-dio-abi-directory)
+      (xa-acr-dio-abi-read-line) (xa-acr-dio-abi-exec) (xa-acr-dio-abi-proc-input)
+      (xa-acr-dio-abi-proc-output) (xa-acr-dio-abi-shm) (xa-acr-dio-abi-fd))))
 
 ;; Return the complete list of trusted Alien-S v2 forms for the ACR dirty I/O module.
 (def xa-acr-dio-forms ()
@@ -1103,18 +1191,28 @@
     (list "rt_acr_dio_exec_proc_read_line" (list "i64") nil)
     (list "rt_acr_dio_exec_proc_wait" (list "i64") nil)
     (list "rt_acr_dio_exec_write_slow" (list "i64") nil)
+    (list "rt_acr_dio_flock_identity" (list "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_dio_flock_wait" (list "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_dio_sync_dir" (list "i64") (list "i64"))
+    (list "rt_acr_dio_exec_fd" (list "i64" "i64" "i64" "i64") nil)
     (list "rt_acr_dio_exec_job" (list "i64") nil)
     (list "rt_acr_dio_op_is_fast" (list "i64") (list "i64"))
     (list "rt_acr_dio_spawn_worker" (list "i64" "i64") (list "i64"))
     (list "rt_acr_dio_maybe_grow" nil nil)
+    (list "rt_acr_dio_blocked_maybe_grow" nil nil)
     (list "rt_acr_dio_fast_maybe_grow" nil nil)
     (list "rt_acr_dio_job_blocking" (list "i64") (list "i64"))
     (list "rt_acr_dio_cancel_job" (list "i64") nil)
-    (list "rt_acr_dio_worker_loop" (list "i64") nil)
+    (list "rt_acr_dio_append_locked" (list "i64" "i64" "i64") nil)
+    (list "rt_acr_dio_unlink_locked" (list "i64" "i64" "i64" "i64") nil)
+    (list "rt_acr_dio_retry_head_locked" nil (list "i64" "i64" "i64"))
+    (list "rt_acr_dio_defer_flock" (list "i64") (list "i64"))
+    (list "rt_acr_dio_worker_loop" (list "i64" "i64") nil)
     (list "rt_acr_dio_worker_entry" (list "i64") nil)
     (list "rt_acr_dio_fast_worker_entry" (list "i64") nil)
     (list "rt_acr_dio_ensure" nil nil)
     (list "rt_acr_dio_fast_ensure" nil nil)
+    (list "rt_acr_dio_enqueue" (list "i64" "i64") nil)
     (list "rt_acr_dio_submit_and_wait" (list "i64" "i64") nil)
     (list "rt_acr_epoll_wait_fd" (list "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_io_read_file" (list "val") (list "val"))
@@ -1137,7 +1235,11 @@
     (list "rt_acr_io_proc_write" (list "val" "val") (list "val"))
     (list "rt_acr_io_proc_read_line" (list "val") (list "val"))
     (list "rt_acr_io_proc_wait" (list "val") (list "val"))
-    (list "rt_acr_io_shm_ring_call" (list "val" "val" "val") (list "val"))))
+    (list "rt_acr_io_shm_ring_call" (list "val" "val" "val") (list "val"))
+    (list "rt_acr_dio_fd_job" (list "i64" "i64" "i64" "i64") (list "val"))
+    (list "rt_acr_io_fd_flock" (list "val" "val") (list "val"))
+    (list "rt_acr_io_fd_fdatasync" (list "val") (list "val"))
+    (list "rt_acr_io_fd_fsync_dir" (list "val") (list "val"))))
 
 ;;; ============================================================================
 ;;; 5. Builtin Closure Map & Combined Manifest Helpers
@@ -1164,7 +1266,10 @@
     (xa-sb-put "__acr_b_sys_readlink" (list "rt_acr_io_sys_readlink" "rt_acr_clo_io_sys_readlink" 1))
     (xa-sb-put "__acr_b_sys_getcwd" (list "rt_acr_io_sys_getcwd" "rt_acr_clo_io_sys_getcwd" 0))
     (xa-sb-put "__acr_b_sys_readdir" (list "rt_acr_io_sys_readdir" "rt_acr_clo_io_sys_readdir" 1))
-    (xa-sb-put "__acr_b_shm_ring_call" (list "rt_acr_io_shm_ring_call" "rt_acr_clo_io_shm_ring_call" 3))))
+    (xa-sb-put "__acr_b_shm_ring_call" (list "rt_acr_io_shm_ring_call" "rt_acr_clo_io_shm_ring_call" 3))
+    (xa-sb-put "__acr_b_fd_flock" (list "rt_acr_io_fd_flock" "rt_acr_clo_io_fd_flock" 2))
+    (xa-sb-put "__acr_b_fd_fdatasync" (list "rt_acr_io_fd_fdatasync" "rt_acr_clo_io_fd_fdatasync" 1))
+    (xa-sb-put "__acr_b_fd_fsync_dir" (list "rt_acr_io_fd_fsync_dir" "rt_acr_clo_io_fd_fsync_dir" 1))))
 
 ;; Construct the combined ACR runtime + dirty I/O manifest for compilation & verification.
 (def xa-acr-dio-combined-manifest ()

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 103 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 102 fns, 0 structs | 0 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -583,116 +583,10 @@ fn xav_amir_rt_core_allow_p(lbl: String) -> bool {
     }
 }
 
-/// Public ACR runtime entrypoints emitted by `src/xa_acr_pass.aln` for `--acr` user MIR: the exact audited
-/// node/recv/tcp names (excluding the internal raw-pointer TCP, node frame, mailbox, scheduler, slab, uring,
-/// reactor, ctx, tc and desc helpers such as rt_acr_tcp_read_core or rt_acr_recv_mbox_impl).
+/// Only names in the public ACR arity table are callable. Family prefixes are dispatch keys, not grants.
 // local
 fn xav_amir_rt_acr_allow_p(lbl: String) -> bool {
-    if (lbl.len() < 10) {
-        None
-    } else {
-        match al_at(lbl, 7) {
-            100 => {
-                (lbl == "rt_acr_demonitor")
-            }
-            101 => {
-                ((lbl == "rt_acr_exit_signal") || (lbl == "rt_acr_epoll_wait_fd"))
-            }
-            102 => {
-                ((lbl == "rt_acr_future") || (lbl == "rt_acr_force"))
-            }
-            105 => {
-                string_eq_at(lbl, 0, "rt_acr_io_")
-            }
-            108 => {
-                (lbl == "rt_acr_link")
-            }
-            109 => {
-                ((lbl == "rt_acr_monitor") || (lbl == "rt_acr_monotonic_ns"))
-            }
-            110 => {
-                ((lbl == "rt_acr_node_connect") || (lbl == "rt_acr_node_listen"))
-            }
-            112 => {
-                (
-                    (lbl == "rt_acr_poll") ||
-                    (
-                        (lbl == "rt_acr_pid_alive") ||
-                        (
-                            (lbl == "rt_acr_pmap") ||
-                            ((lbl == "rt_acr_pmap_vec") || ((lbl == "rt_acr_pfold") || (lbl == "rt_acr_par_run")))
-                        )
-                    )
-                )
-            }
-            114 => {
-                (
-                    (lbl == "rt_acr_recv") ||
-                    (
-                        (lbl == "rt_acr_recv_timeout") ||
-                        (
-                            (lbl == "rt_acr_recv_mbox_raw") ||
-                            ((lbl == "rt_acr_recv_f64_vec") || (lbl == "rt_acr_recv_i64_vec"))
-                        )
-                    )
-                )
-            }
-            115 => {
-                (
-                    (lbl == "rt_acr_spawn") ||
-                    ((lbl == "rt_acr_send") || ((lbl == "rt_acr_send_move") || (lbl == "rt_acr_self")))
-                )
-            }
-            116 => {
-                (if (lbl == "rt_acr_trap_exit") { true } else { xav_amir_rt_acr_tcp_allow_p(lbl) })
-            }
-            117 => {
-                al_or(
-                    string_eq_at(lbl, 0, "rt_acr_udp_"),
-                    || al_or(string_eq_at(lbl, 0, "rt_acr_unix_"), || (lbl == "rt_acr_unlink"))
-                )
-            }
-            _ => {
-                None
-            }
-        }
-    }
-}
-
-/// Exact public ACR TCP entrypoints (IPv4 and IPv6) emitted by `src/xa_acr_pass.aln`.
-// local
-fn xav_amir_rt_acr_tcp_allow_p(lbl: String) -> bool {
-    (
-        (lbl == "rt_acr_tcp_accept") ||
-        (
-            (lbl == "rt_acr_tcp_close") ||
-            (
-                (lbl == "rt_acr_tcp_connect") ||
-                (
-                    (lbl == "rt_acr_tcp_listen") ||
-                    (
-                        (lbl == "rt_acr_tcp_listen_reuseport") ||
-                        (
-                            (lbl == "rt_acr_tcp_owner_cas") ||
-                            (
-                                (lbl == "rt_acr_tcp_read") ||
-                                (
-                                    (lbl == "rt_acr_tcp_sendfile") ||
-                                    (
-                                        (lbl == "rt_acr_tcp_write") ||
-                                        (
-                                            (lbl == "rt_acr_tcp6_connect") ||
-                                            ((lbl == "rt_acr_tcp6_listen") || (lbl == "rt_acr_tcp6_listen_reuseport"))
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+    (xav_amir_rt_arity_acr(lbl) >= 0)
 }
 
 /// Tier A FFI allowlist: the exact `rt_ffi_*` entrypoints the compiler emits for user MIR (src/xa_comp_mac.aln,
@@ -1917,7 +1811,8 @@ fn xav_amir_rt_arity_ffi(nm: String) -> i64 {
     }
 }
 
-/// Exact SysV GPR arity (`0..5`, or `-1` if unknown) for Tier A `rt_acr_*` helpers.
+/// Public ACR entrypoints emitted by the ACR pass and their exact SysV GPR arities (`0..6`).
+/// Return -1 for everything else, including raw reactor, dirty worker, and UDP buffer helpers.
 // local
 fn xav_amir_rt_arity_acr(nm: String) -> i64 {
     if (nm.len() < 9) {
@@ -1934,13 +1829,16 @@ fn xav_amir_rt_arity_acr(nm: String) -> i64 {
             (nm == "rt_acr_io_sys_readdir") ||
             (nm == "rt_acr_io_sys_readlink") ||
             (nm == "rt_acr_io_sys_stat") ||
-            (nm == "rt_acr_io_sys_unlink")) {
+            (nm == "rt_acr_io_sys_unlink") ||
+            (nm == "rt_acr_io_fd_fdatasync") ||
+            (nm == "rt_acr_io_fd_fsync_dir")) {
             1
         } else if ((nm == "rt_acr_io_append_file") ||
             (nm == "rt_acr_io_proc_write") ||
             (nm == "rt_acr_io_sys_exec") ||
             (nm == "rt_acr_io_sys_rename") ||
-            (nm == "rt_acr_io_write_file")) {
+            (nm == "rt_acr_io_write_file") ||
+            (nm == "rt_acr_io_fd_flock")) {
             2
         } else if ((nm == "rt_acr_io_bytes_write_file") || (nm == "rt_acr_io_shm_ring_call")) {
             3
@@ -1974,7 +1872,7 @@ fn xav_amir_rt_arity_acr(nm: String) -> i64 {
             2
         } else if ((nm == "rt_acr_udp_recv_from") || (nm == "rt_acr_udp_recv_gro")) {
             3
-        } else if ((nm == "rt_acr_udp_recv_batch") || (nm == "rt_acr_udp_gro_split")) {
+        } else if (nm == "rt_acr_udp_recv_batch") {
             4
         } else if ((nm == "rt_acr_udp_send_batch") || (nm == "rt_acr_udp_send_to")) {
             5
@@ -1997,11 +1895,15 @@ fn xav_amir_rt_arity_acr(nm: String) -> i64 {
         } else {
             -1
         }
-    } else if ((nm == "rt_acr_poll") || (nm == "rt_acr_recv") || (nm == "rt_acr_self")) {
+    } else if ((nm == "rt_acr_poll") ||
+        (nm == "rt_acr_recv") ||
+        (nm == "rt_acr_self") ||
+        (nm == "rt_acr_sys_time_ns")) {
         0
     } else if ((nm == "rt_acr_demonitor") ||
         (nm == "rt_acr_force") ||
         (nm == "rt_acr_future") ||
+        (nm == "rt_acr_recv_deadline") ||
         (nm == "rt_acr_link") ||
         (nm == "rt_acr_monitor") ||
         (nm == "rt_acr_monotonic_ns") ||
@@ -2022,7 +1924,7 @@ fn xav_amir_rt_arity_acr(nm: String) -> i64 {
         (nm == "rt_acr_send_move") ||
         (nm == "rt_acr_spawn")) {
         2
-    } else if ((nm == "rt_acr_epoll_wait_fd") || (nm == "rt_acr_node_connect")) {
+    } else if (nm == "rt_acr_node_connect") {
         3
     } else if (nm == "rt_acr_pfold") {
         4

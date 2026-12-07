@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 27 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 33 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_run_v1_policy_tests/1]).
 
@@ -13,6 +13,96 @@ xav_pol_jtbl_dump(Fname, Ngc, Insts, Jtbls) ->
 % -spec xav_pol_dump(string(), integer(), list()) -> list().
 xav_pol_dump(Fname, Ngc, Insts) ->
     ['xa-air-mir-dump', "v1pol", nil, nil, [[Fname, Ngc, 80, true, Insts]]].
+
+%% Pin representative public ACR labels and their argument counts for both MIR backends.
+% local
+% -spec xav_pol_acr_public() -> list({string(), integer()}).
+xav_pol_acr_public() ->
+    [
+        ["rt_acr_io_fd_flock" | 2],
+        ["rt_acr_io_fd_fdatasync" | 1],
+        ["rt_acr_io_fd_fsync_dir" | 1],
+        ["rt_acr_udp_send_gso" | 6],
+        ["rt_acr_udp_recv_gro" | 3],
+        ["rt_acr_unix_read_line" | 1],
+        ["rt_acr_recv_deadline" | 1],
+        ["rt_acr_sys_time_ns" | 0]
+    ].
+
+%% Cover the former wildcard families as well as other internal ACR namespaces.
+% local
+% -spec xav_pol_acr_internal() -> list(string()).
+xav_pol_acr_internal() ->
+    [
+        "rt_acr_udp_cqe",
+        "rt_acr_udp_ring_dispose",
+        "rt_acr_udp_reclaim",
+        "rt_acr_udp_gro_split",
+        "rt_acr_io_fake",
+        "rt_acr_unix_fake",
+        "rt_acr_zc_cqe",
+        "rt_acr_upb_recycle_locked",
+        "rt_acr_dio_flock_wait",
+        "rt_acr_epoll_wait_fd"
+    ].
+
+%% Initialize the fixture's declared argument registers. The direct table assertion below pins arity.
+% local
+% -spec xav_pol_acr_args(list(integer()), integer(), list()) -> list().
+xav_pol_acr_args(Regs, N, Acc) ->
+    case (N =:= 0) of
+        true -> lists:reverse(Acc);
+        false -> xav_pol_acr_args(al_cdr(Regs), al_wrap((N - 1)), al_cons([4, al_car(Regs), 0], Acc))
+    end.
+
+%% Build a framed x86-64 call fixture after a call that clobbers the argument registers.
+% local
+% -spec xav_pol_acr_call(string(), integer()) -> list().
+xav_pol_acr_call(Tgt, Arity) ->
+    xav_pol_dump(
+        "xfn_acr_policy",
+        0,
+        ([[0, "xfn_acr_policy"], [18, 5], [1, 5, 4], [20, 0], [9, "rt_acr_self"]] ++ (xav_pol_acr_args([7, 6, 2, 1, 8, 9], Arity, nil) ++ [[9, Tgt], [1, 4, 5], [19, 5], [21]]))
+    ).
+
+%% Check public call admission and assert the arity table separately.
+% local
+% -spec xav_pol_acr_pos(list({string(), integer()}), list()) -> list().
+xav_pol_acr_pos(Specs, Acc) ->
+    case (Specs =:= nil orelse Specs =:= []) of
+        true -> Acc;
+        false ->
+            Spec = al_car(Specs),
+            Tgt = al_car(Spec),
+            Arity = al_cdr(Spec),
+            case (not (xav_amir_rt_arity_acr(Tgt) =:= Arity)) of
+                true -> error(("wrong public ACR arity: " ++ Tgt));
+                false ->
+                    xav_pol_acr_pos(
+                        al_cdr(Specs),
+                        al_cons([("acr-public-" ++ Tgt), nil, xav_pol_acr_call(Tgt, Arity)], Acc)
+                    )
+            end
+    end.
+
+%% Reject every internal callee at the target policy, not due to malformed instructions.
+% local
+% -spec xav_pol_acr_neg(list(string()), list()) -> list().
+xav_pol_acr_neg(Targets, Acc) ->
+    case (Targets =:= nil orelse Targets =:= []) of
+        true -> Acc;
+        false ->
+            Tgt = al_car(Targets),
+            xav_pol_acr_neg(
+                al_cdr(Targets),
+                al_cons([
+                    ("acr-internal-" ++ Tgt),
+                    nil,
+                    xav_pol_acr_call(Tgt, 6),
+                    ("non-user-callable runtime routine: " ++ Tgt)
+                ], Acc)
+            )
+    end.
 
 %% Positive Phase V1 policy fixtures: every case MUST pass Tier A (and those marked strict MUST pass Tier B too).
 % local
@@ -3179,8 +3269,14 @@ xav_pol_neg_arity_cases() ->
 % -spec xav_run_v1_policy_tests(list()) -> any().
 xav_run_v1_policy_tests(RtA) ->
     RtB = xav_make_rt_tables_opts(true),
-    Poss = (xav_pol_pos_cases() ++ (xav_pol_pos_v2_cases() ++ (xav_pol_pos_v3_cases() ++ xav_pol_pos_arity_cases()))),
-    Negs = (xav_pol_neg_jtbl_cases() ++ (xav_pol_neg_call_cases() ++ (xav_pol_neg_v2_jtbl_cases() ++ (xav_pol_neg_v2_policy_cases() ++ (xav_pol_neg_v3_cases() ++ xav_pol_neg_arity_cases()))))),
+    Poss = xav_pol_acr_pos(
+        xav_pol_acr_public(),
+        (xav_pol_pos_cases() ++ (xav_pol_pos_v2_cases() ++ (xav_pol_pos_v3_cases() ++ xav_pol_pos_arity_cases())))
+    ),
+    Negs = xav_pol_acr_neg(
+        xav_pol_acr_internal(),
+        (xav_pol_neg_jtbl_cases() ++ (xav_pol_neg_call_cases() ++ (xav_pol_neg_v2_jtbl_cases() ++ (xav_pol_neg_v2_policy_cases() ++ (xav_pol_neg_v3_cases() ++ xav_pol_neg_arity_cases())))))
+    ),
     {values, Oku, Erru} = xav_run_rslots_ubnd_unit_tests(RtA),
     case (Oku =:= nil orelse Oku =:= []) of
         true -> {values, nil, 0, 0, Erru};
