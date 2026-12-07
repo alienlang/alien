@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 149 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1396,6 +1396,54 @@ func xaBeX64PeepFoldLeasibLoad(ins any, ins1 any) any {
 		}
 	} else {
 		return nil
+	}
+}
+
+// Return true when `(1 d s)` immediately precedes `(7 tgt)`, `(8 tgt)`, or `(0 tgt)` (past markers) whose
+// precomputed `pred-m` entry relies on that copy edge (including post-`subst-ins` `copy-root` sources), so
+// rewriting `(1 d s)` to `(4 d sc)` would break R1 copy tracking.
+// local
+func xaBeX64PeepPredCopyP(d int64, s int64, xs any, copyM any, backM any) any {
+	if ((xs == nil) || (!vecp(backM)) || (alLen(backM) <= 1)) {
+		return nil
+	} else if alTruthy(func() any {
+		op := alHead(alHead(xs))
+		return ((op == 51) || (op == 191))
+	}()) {
+		return xaBeX64PeepPredCopyP(d, s, alTail(xs), copyM, backM)
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		pm := alVecRef(backM, 1)
+		return alAnd(
+			(!(pm == nil)),
+			func() any {
+				return alAnd(
+					((op == 7) || (op == 8) || (op == 0)),
+					func() any {
+						return func() any {
+							fact := alGet(pm, alHead(alTail(ins)))
+							return alAnd(
+								pairp(fact),
+								func() any {
+									return alAnd(
+										alEq(alHead(fact), alSym("copy")),
+										func() any {
+											return func() any {
+												fd := alHead(alTail(fact))
+												fs := alTail(alTail(fact))
+												return (((fd == d) && ((fs == s) || (xaBeX64PeepCopyRoot(fs, copyM, 4) == s))) ||
+													((op == 0) && (fs == d) && ((fd == s) || (xaBeX64PeepCopyRoot(fd, copyM, 4) == s))))
+											}()
+										},
+									)
+								},
+							)
+						}()
+					},
+				)
+			},
+		)
 	}
 }
 
@@ -3627,7 +3675,8 @@ func xaBeX64PeepArm1(ins any, r1 any, refM any, safeSlotMin any, hasJtblP any, c
 		(!(d == 5)) &&
 		numberp(sc) &&
 		alTruthy(xaBeX64I32Fits(sc)) &&
-		(!(alTruthy(xaBeX64PeepFeedsFxGuardP(d, r1, 4))))) {
+		(!(alTruthy(xaBeX64PeepFeedsFxGuardP(d, r1, 4)))) &&
+		(!(alTruthy(xaBeX64PeepPredCopyP(d, s, r1, copyM, backM))))) {
 		return xaBeX64PeepRunEx(
 			alCons([]any{4, d, sc}, r1),
 			refM,
