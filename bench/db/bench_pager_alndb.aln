@@ -11,6 +11,9 @@
 ;;; rows (pager-put-batch for the 10,000-row loads, the key-sorted pager-update-batch for the 1,000-row updates), the
 ;;; same per-commit batching as the RocksDB baseline's WriteBatch; every row is WAL-logged either way and each commit
 ;;; is one OS write.
+;;; A third scattered run opens the pager with exp.db.pager_mmap (pager-mmap-open: pager.db mapped read-only, the
+;;; same 16 MiB pool for writes): batch load, a checkpoint that remaps the grown file (timed on its own), then gets and
+;;; scans through pager-mmap-get / pager-mmap-scan (the LMDB-style read path) and the same update batches.
 ;;; Reported separately on a second fresh database (never substituted for the scattered load above): bulk, the same
 ;;; 1,000,000 rows handed already sorted to pager-bulk-load (bottom-up, 95%-full leaves, every page WAL-logged as a
 ;;; compact image, one commit), a checkpoint writing every page to pager.db (timed on its own), then the same
@@ -22,6 +25,7 @@
 ;;; dirty-page evictions).
 
 (import exp.db.pager :as pg)
+(import exp.db.pager_mmap :as mm)
 
 ;; Buffer-pool frames: 4,096 x 4 KiB = 16 MiB.
 (def- pool-frames () -> i64 4096)
@@ -97,6 +101,23 @@
            (v (if (fx= (i64-vec-ref s1 (pg/pager-ix-found)) 1) (i64-vec-ref s1 (pg/pager-ix-val)) 0)))
       (get-loop s1 (fx+ i 1) cnt n (fx+ acc v)))))
 
+;; get-loop through the read-only mapping (pager-mmap-get).
+(def- mget-loop ((st !i64-vec) (i i64) (cnt i64) (n i64) (acc i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= i cnt)
+    (i64-vec-set st (pg/pager-ix-scan-n) acc)
+    (let* (((s1 !i64-vec) (mm/pager-mmap-get st (probe-key i n)))
+           (v (if (fx= (i64-vec-ref s1 (pg/pager-ix-found)) 1) (i64-vec-ref s1 (pg/pager-ix-val)) 0)))
+      (mget-loop s1 (fx+ i 1) cnt n (fx+ acc v)))))
+
+;; scan-loop through the read-only mapping (pager-mmap-scan).
+(def- mscan-loop ((st !i64-vec) (i i64) (cnt i64) (n i64) (acc i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= i cnt)
+    (i64-vec-set st (pg/pager-ix-scan-n) acc)
+    (let* ((lo (fxmod (probe-key i n) (fx- n 100)))
+           ((s1 !i64-vec) (mm/pager-mmap-scan st lo (fx+ lo 99) 100))
+           (v (i64-vec-ref s1 (pg/pager-ix-val))))
+      (mscan-loop s1 (fx+ i 1) cnt n (fx+ acc v)))))
+
 ;; Scan phase: cnt scans of 100 keys from a random start, summing every returned value.
 (def- scan-loop ((st !i64-vec) (i i64) (cnt i64) (n i64) (acc i64)) -> !i64-vec (!fs !fs-ro !try)
   (if (fx>= i cnt)
@@ -167,6 +188,37 @@
          (rc (pg/pager-close s4r)))
     (make-phases (fx- t1 t0) (fx- t3 t2) (fx- t5 t4) (fx- t7 t6) pages ht err rc getchk)))
 
+;; Mapped run on a fresh pager in dir: batch load, a remapping checkpoint (timed separately), then gets lookups and
+;; 10,000 scans through the mapping and 200,000 batched updates, printing a line per phase, then close it.
+(def- run-mmap ((dir str) (n i64) (gets i64)) -> Phases (!io !fs !fs-ro !try)
+  (let* (((s0 !i64-vec) (mm/pager-mmap-open dir (pool-frames) 0))
+         (t0 (sys-time-ns))
+         ((s1 !i64-vec) (load-batch-loop s0 0 n))
+         (t1 (sys-time-ns))
+         ((s1r !i64-vec) (report "load" (fx- t1 t0) n (i64-vec-ref s1 (pg/pager-ix-rows)) s1))
+         (tc0 (sys-time-ns))
+         ((s1c !i64-vec) (mm/pager-mmap-checkpoint s1r))
+         (tc1 (sys-time-ns))
+         ((s1m !i64-vec) (report "ckpt+remap" (fx- tc1 tc0) 0 (i64-vec-ref s1c (mm/pager-ix-mmap-pages)) s1c))
+         (t2 (sys-time-ns))
+         ((s2 !i64-vec) (mget-loop s1m 0 gets n 0))
+         (t3 (sys-time-ns))
+         (getchk (i64-vec-ref s2 (pg/pager-ix-scan-n)))
+         ((s2r !i64-vec) (report "get" (fx- t3 t2) gets getchk s2))
+         (t4 (sys-time-ns))
+         ((s3 !i64-vec) (mscan-loop s2r 0 10000 n 0))
+         (t5 (sys-time-ns))
+         ((s3r !i64-vec) (report "scan10kx100" (fx- t5 t4) 10000 (i64-vec-ref s3 (pg/pager-ix-scan-n)) s3))
+         (t6 (sys-time-ns))
+         ((s4 !i64-vec) (update-batch-loop s3r 0 200000 n))
+         (t7 (sys-time-ns))
+         ((s4r !i64-vec) (report "update200k" (fx- t7 t6) 200000 (i64-vec-ref s4 (pg/pager-ix-rows)) s4))
+         (pages (i64-vec-ref s4r (pg/pager-ix-npages)))
+         (ht (i64-vec-ref s4r (pg/pager-ix-height)))
+         (err (if (fx> (i64-vec-ref s4r (mm/pager-ix-mmap-handle)) 0) (i64-vec-ref s4r (pg/pager-ix-err)) -1))
+         (rc (mm/pager-mmap-close s4r)))
+    (make-phases (fx- t1 t0) (fx- t3 t2) (fx- t5 t4) (fx- t7 t6) pages ht err rc getchk)))
+
 ;; Sorted input vectors for the bulk phase: keys 0..n-1 with their initial values (built before the timer starts).
 (def- sorted-keys ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
   (if (fx>= i n) v (sorted-keys (i64-vec-set v i i) (fx+ i 1) n)))
@@ -209,6 +261,7 @@
   (let* ((dir (scratch-dir))
          (p (if (fx= (len dir) 0) (error "mktemp -d failed") (run-phases (cat dir "/db") 1000000 1000000 nil)))
          (pb (if (fx= (len dir) 0) (error "mktemp -d failed") (run-phases (cat dir "/dbb") 1000000 1000000 t)))
+         (pm (if (fx= (len dir) 0) (error "mktemp -d failed") (run-mmap (cat dir "/dbm") 1000000 1000000)))
          (bp (if (fx= (len dir) 0) (error "mktemp -d failed") (run-bulk (cat dir "/bulk") 1000000 1000000)))
          (_rm (sys-exec (list "rm" "-rf" "--" dir) "")))
     (progn
@@ -226,11 +279,16 @@
                   (fmt-ms (phases-update pb)) " ms | pages=" (str (phases-pages pb)) " ("
                   (str (fx/ (fx* (phases-pages pb) 4) 1024)) " MiB) height=" (str (phases-height pb)) " err="
                   (str (phases-err pb))))
+      (print (cat "AlienDB Pager mmap (-O2, 16 MiB pool for writes, pager.db mapped read-only, put-batch / update-batch per commit) | load1M="
+                  (fmt-ms (phases-load pm)) " ms | get1M=" (fmt-ms (phases-get pm)) " ms | scan10kx100=" (fmt-ms (phases-scan pm))
+                  " ms | update200k=" (fmt-ms (phases-update pm)) " ms | pages=" (str (phases-pages pm)) " height="
+                  (str (phases-height pm)) " err=" (str (phases-err pm))))
       (if (and (fx= (phases-rc p) 0) (fx= (phases-rc pb) 0) (fx= (phases-err pb) 0) (fx= (bulkphases-rc bp) 0)
                (fx= (bulkphases-err bp) 0) (fx= (bulkphases-chk bp) (phases-getchk p))
-               (fx= (phases-getchk pb) (phases-getchk p)))
+               (fx= (phases-getchk pb) (phases-getchk p)) (fx= (phases-rc pm) 0) (fx= (phases-err pm) 0)
+               (fx= (phases-getchk pm) (phases-getchk p)))
         0
-        (let ((_ (print "FAIL: a bulk-loaded or batch-loaded get checksum differs from the scattered-load one"))) 1)))))
+        (let ((_ (print "FAIL: a bulk-, batch- or mmap-run get checksum differs from the scattered-load one"))) 1)))))
 
 ;; Larger-than-pool scaling run over n rows (default 2,000,000) in the same 16 MiB pool: per-phase throughput, the
 ;; dataset / pool ratio, and a leak probe (the lowest free fd before the open and after the close must match, so no
