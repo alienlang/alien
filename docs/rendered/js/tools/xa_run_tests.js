@@ -2720,6 +2720,8 @@ function xrtToolShardFiles(repoRoot) {
 // local
 function xrtFmtCheckBenchFiles() {
   return [
+    "bench/poly2d/alien_arm.aln",
+    "bench/poly2d/run.aln",
     "bench/gopt/alien_arm.aln",
     "bench/gopt/run.aln",
     "bench/manifold/alien_arm.aln",
@@ -2734,10 +2736,6 @@ function xrtFmtCheckBenchFiles() {
     "bench/specfn/run.aln",
     "bench/quad_nd/alien_arm.aln",
     "bench/quad_nd/run.aln",
-    "bench/sat/run.aln",
-    "bench/sat/sat_alien.aln",
-    "bench/sat/dlx_alien.aln",
-    "bench/sat/maxsat_alien.aln",
     "bench/pcloud/alien_arm.aln",
     "bench/pcloud/run.aln",
     "bench/robo/alien_arm.aln",
@@ -2920,6 +2918,9 @@ function xrtFmtCheckBenchFiles() {
 // local
 function xrtFmtCheckTestFiles() {
   return [
+    "tests/exp_poly2d_bool_test.aln",
+    "tests/exp_poly2d_bool_edge_test.aln",
+    "tests/exp_poly2d_offset_regress_test.aln",
     "tests/exp_gopt_cmaes_test.aln",
     "tests/exp_gopt_cmaes_edge_test.aln",
     "tests/exp_manifold_tsne_test.aln",
@@ -3512,6 +3513,7 @@ function xrtWave1ExpJobsB(repo, envS, wd) {
     xrtCmdJob("exp-geom3d-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["geom3d"]), envS, wd, null),
     xrtCmdJob("exp-delaunay-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["delaunay"]), envS, wd, null),
     xrtCmdJob("exp-hull3d-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["hull3d"]), envS, wd, null),
+    xrtCmdJob("exp-poly2d-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["poly2d"]), envS, wd, null),
     xrtCmdJob("exp-pcloud-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["pcloud"]), envS, wd, null),
     xrtCmdJob("exp-orbital-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["orbital"]), envS, wd, null),
     xrtCmdJob("exp-pgm-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["pgm"]), envS, wd, null),

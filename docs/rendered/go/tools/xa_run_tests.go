@@ -2867,6 +2867,8 @@ func xrtToolShardFiles(repoRoot any) any {
 // local
 func xrtFmtCheckBenchFiles() any {
 	return []any{
+		"bench/poly2d/alien_arm.aln",
+		"bench/poly2d/run.aln",
 		"bench/gopt/alien_arm.aln",
 		"bench/gopt/run.aln",
 		"bench/manifold/alien_arm.aln",
@@ -2881,10 +2883,6 @@ func xrtFmtCheckBenchFiles() any {
 		"bench/specfn/run.aln",
 		"bench/quad_nd/alien_arm.aln",
 		"bench/quad_nd/run.aln",
-		"bench/sat/run.aln",
-		"bench/sat/sat_alien.aln",
-		"bench/sat/dlx_alien.aln",
-		"bench/sat/maxsat_alien.aln",
 		"bench/pcloud/alien_arm.aln",
 		"bench/pcloud/run.aln",
 		"bench/robo/alien_arm.aln",
@@ -3067,6 +3065,9 @@ func xrtFmtCheckBenchFiles() any {
 // local
 func xrtFmtCheckTestFiles() any {
 	return []any{
+		"tests/exp_poly2d_bool_test.aln",
+		"tests/exp_poly2d_bool_edge_test.aln",
+		"tests/exp_poly2d_offset_regress_test.aln",
 		"tests/exp_gopt_cmaes_test.aln",
 		"tests/exp_gopt_cmaes_edge_test.aln",
 		"tests/exp_manifold_tsne_test.aln",
@@ -4465,6 +4466,14 @@ func xrtWave1ExpJobsB(repo any, envS any, wd any) any {
 			"exp-hull3d-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"hull3d"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-poly2d-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"poly2d"}),
 			envS,
 			wd,
 			nil,
