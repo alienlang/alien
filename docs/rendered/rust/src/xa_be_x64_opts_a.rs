@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 155 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 157 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2989,7 +2989,29 @@ pub fn xa_be_x64_dss_mark_span(off: Val, n: Val, used_m: Val) -> Val {
     }
 }
 
-/// Scan IR for all read/address-taken `[rbp + off]` slots; returns `'bail` if any negative-rbp address escapes or is unaligned.
+/// Mark the `[rbp - 8q]` save slot of one no-heap-regs header field `q` (`2..6`, `0` = none) in `used-m`.
+// local
+fn xa_be_x64_dss_nhr_q(q: Val, used_m: Val) -> Val {
+    if ((q >= 2) && (q <= 6)) {
+        map_put(used_m, al_wrap((0 - al_wrap((q << 3)))), true)
+    } else {
+        used_m
+    }
+}
+
+/// Mark the `r12`/`r13` save slots a `push-i` no-heap-regs header `0x5A5A5A00 | (q12 << 4) | q13` declares: on an error
+/// trap rt_restore_heap_regs reloads `r12`/`r13` from them, so their saves stay live after the epilogue reload is folded.
+// local
+fn xa_be_x64_dss_nhr_mark(h: Val, used_m: Val) -> Val {
+    if (numberp(h) && ((h & -256) == 1515870720)) {
+        xa_be_x64_dss_nhr_q((h & 15), xa_be_x64_dss_nhr_q(((h >> 4) & 15), used_m))
+    } else {
+        used_m
+    }
+}
+
+/// Scan IR for all read/address-taken `[rbp + off]` slots (including the no-heap-regs header save slots, see
+/// xa-be-x64-dss-nhr-mark); returns `'bail` if any negative-rbp address escapes or is unaligned.
 pub fn xa_be_x64_dss_scan(xs: Val, used_m: Val) -> Val {
     if xs.is_none() {
         used_m
@@ -2997,6 +3019,9 @@ pub fn xa_be_x64_dss_scan(xs: Val, used_m: Val) -> Val {
         let ins = head(xs);
         let op = head(ins);
         match op {
+            20 => {
+                xa_be_x64_dss_scan(tail(xs), xa_be_x64_dss_nhr_mark(nth(1, ins), used_m))
+            }
             2 | 38 | 135 | 143 => {
                 if (nth(2, ins) == 5) {
                     let off = nth(3, ins);

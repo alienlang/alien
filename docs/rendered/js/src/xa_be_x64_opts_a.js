@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 155 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 157 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3914,7 +3914,33 @@ function xaBeX64DssMarkSpan(off, n, usedM) {
   }
 }
 
-/** Scan IR for all read/address-taken `[rbp + off]` slots; returns `'bail` if any negative-rbp address escapes or is unaligned. */
+/** Mark the `[rbp - 8q]` save slot of one no-heap-regs header field `q` (`2..6`, `0` = none) in `used-m`. */
+// local
+function xaBeX64DssNhrQ(q, usedM) {
+  if (((q >= 2n) && (q <= 6n))) {
+    return mapPut(usedM, al_wrap((0n - al_wrap((q << 3n)))), true);
+  } else {
+    return usedM;
+  }
+}
+
+/**
+ * Mark the `r12`/`r13` save slots a `push-i` no-heap-regs header `0x5A5A5A00 | (q12 << 4) | q13` declares: on an error
+ * trap rt_restore_heap_regs reloads `r12`/`r13` from them, so their saves stay live after the epilogue reload is folded.
+ */
+// local
+function xaBeX64DssNhrMark(h, usedM) {
+  if ((numberp(h) && ((h & -256n) === 1515870720n))) {
+    return xaBeX64DssNhrQ((h & 15n), xaBeX64DssNhrQ(((h >> 4n) & 15n), usedM));
+  } else {
+    return usedM;
+  }
+}
+
+/**
+ * Scan IR for all read/address-taken `[rbp + off]` slots (including the no-heap-regs header save slots, see
+ * xa-be-x64-dss-nhr-mark); returns `'bail` if any negative-rbp address escapes or is unaligned.
+ */
 function xaBeX64DssScan(xs, usedM) {
   if ((xs === null)) {
     return usedM;
@@ -3922,6 +3948,10 @@ function xaBeX64DssScan(xs, usedM) {
     const ins = head(xs);
     const op = head(ins);
     switch (op) {
+      case 20n:
+      {
+        return xaBeX64DssScan(tail(xs), xaBeX64DssNhrMark(nth(1n, ins), usedM));
+      }
       case 2n:
       case 38n:
       case 135n:

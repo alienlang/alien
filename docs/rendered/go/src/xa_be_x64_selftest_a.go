@@ -2006,6 +2006,7 @@ func xaBeX64Selftest() any {
 	_mmioCheck := xaBeX64MmioSelftest()
 	_crfDemoteCheck := xaBeX64CrfDemoteSelftest()
 	_nhrHardenCheck := xaBeX64NhrHardenSelftest()
+	_dssNhrCheck := xaBeX64DssNhrSelftest()
 	_wordAbiCheck := xaWordAbiSelftest()
 	abiVec := xaBeX64RtAbi("rt_b_vec")
 	abiCons := xaBeX64RtAbi("rt_b_cons")
