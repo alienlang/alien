@@ -2217,13 +2217,6 @@ fn xa_acr_lib_gate_routines() -> Val {
             vec![
                 sym("store-rel"),
                 sym("i64"),
-                vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_end"]],
-                0,
-                0
-            ],
-            vec![
-                sym("store-rel"),
-                sym("i64"),
                 vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_batches"]],
                 0,
                 0

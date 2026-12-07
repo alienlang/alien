@@ -11,9 +11,10 @@
     specfn-jacobi specfn-hermite specfn-laguerre specfn-gauss)
 
   ;; Expands ascending polynomial coefficients into a left-nested typed Horner chain (1 live accumulator, zero spills).
+  ;; The accumulator leads each product (acc x = x acc), so its dying register takes the product without a copy.
   (defmacro horner (x &rest cs)
     (let ((go (lambda (self co)
-                (if (null (cdr co)) (car co) `(f64+ (f64* ,x ,(self self (cdr co))) ,(car co))))))
+                (if (null (cdr co)) (car co) `(f64+ (f64* ,(self self (cdr co)) ,x) ,(car co))))))
       (go go cs)))
 
   ;; The scalar helpers below mirror stats_num bit for bit as raw f64 calls: its exported helpers take boxed
@@ -34,23 +35,33 @@
         0.044502314814814814 -0.02598471487360376 0.01563563253233392 -0.009616892024299432 0.006014543252956118)))))
 
   ;; Applies Halley to w*exp(w) - x. This residual is well scaled around zero. Stops once |step| <= 2e-16 |v|.
-  (def- halley-w ((x f64) (w f64) (left i64)) -> f64
+  ;; The step is a pure function of w, so a v equal to the previous input wp (a rounding-level 2-cycle that never
+  ;; meets the tolerance) fixes every remaining iterate: the value at left = 0 is w for odd left, else v. A NaN wp
+  ;; disables the test on entry, and a nonzero v makes the numeric match a bitwise one.
+  (def- halley-w ((x f64) (w f64) (left i64) (wp f64)) -> f64
     (let* ((a (f64+ 1.0 w)) (r0 (f64- w (f64* x (m/exp (f64* -1.0 w)))))
            (step (f64/ r0 (f64- a (f64* (f64/ (f64+ w 2.0) (f64* 2.0 a)) r0)))) (v (f64- w step))
            (ns (f64- 0.0 step)) (as (if (f64> step ns) step ns))
            (nv (f64- 0.0 v)) (av (if (f64> v nv) v nv))
            (tol (f64* 2e-16 av)))
-      (if (or (fx= left 0) (f64< as tol) (f64= as tol)) v (halley-w x v (fx- left 1)))))
+      (cond
+        ((or (fx= left 0) (f64< as tol) (f64= as tol)) v)
+        ((and (f64= v wp) (not (f64= v 0.0))) (if (fx= (fxand left 1) 1) w v))
+        (t (halley-w x v (fx- left 1) w)))))
 
   ;; Uses w+log(|w|)=log(|x|) so the lower branch and huge positive inputs never overflow exp. Stops once
-  ;; |step| <= 2e-16 |z|. Keeps |w| inline in the m/log argument so w stays an unboxed raw f64 parameter.
-  (def- log-halley-w ((lx f64) (w f64) (left i64)) -> f64
+  ;; |step| <= 2e-16 |z|. Keeps |w| inline in the m/log argument so w stays an unboxed raw f64 parameter. A z equal
+  ;; to the previous input wp is the same exact 2-cycle shortcut as halley-w's (NaN wp on entry).
+  (def- log-halley-w ((lx f64) (w f64) (left i64) (wp f64)) -> f64
     (let* ((a (f64+ w 1.0)) (d (f64+ (f64- w lx) (m/log (if (f64< w 0.0) (f64- 0.0 w) w))))
            (step (f64/ (f64* w d) (f64+ a (f64/ d (f64* 2.0 a))))) (z (f64- w step))
            (ns (f64- 0.0 step)) (as (if (f64> step ns) step ns))
            (nz (f64- 0.0 z)) (az (if (f64> z nz) z nz))
            (tol (f64* 2e-16 az)))
-      (if (or (fx= left 0) (f64< as tol) (f64= as tol)) z (log-halley-w lx z (fx- left 1)))))
+      (cond
+        ((or (fx= left 0) (f64< as tol) (f64= as tol)) z)
+        ((and (f64= z wp) (not (f64= z 0.0))) (if (fx= (fxand left 1) 1) w z))
+        (t (log-halley-w lx z (fx- left 1) w)))))
 
   ;; Constructs a seed on the correct branch, reducing branch-point cancellation with a split constant.
   (def- lambert-kernel ((x f64) (lower bool)) -> f64
@@ -61,10 +72,10 @@
        (branch-w (f64- (f64+ x 0.36787944117144233) 1.2428753672788363e-17) (if lower -1.0 1.0)))
       (lower
        (let* ((lx (m/log (f64* -1.0 x))) (w (f64- lx (m/log (f64* -1.0 lx)))))
-         (log-halley-w lx w 40)))
-      ((f64< x 2.0) (halley-w x (if (f64< x -0.3) -0.7 (f64/ x (f64+ 1.0 (fabs x)))) 40))
+         (log-halley-w lx w 40 (f64/ 0.0 0.0))))
+      ((f64< x 2.0) (halley-w x (if (f64< x -0.3) -0.7 (f64/ x (f64+ 1.0 (fabs x)))) 40 (f64/ 0.0 0.0)))
       (t (let* ((lx (m/log x)) (w (if (f64< lx 2.0) 1.0 (f64- lx (m/log lx)))))
-           (log-halley-w lx w 40)))))
+           (log-halley-w lx w 40 (f64/ 0.0 0.0))))))
 
   ;; Rejects out-of-domain arguments before evaluating a real branch.
   (def- lambert ((x f64) (lower bool)) -> (r/Result f64 str)

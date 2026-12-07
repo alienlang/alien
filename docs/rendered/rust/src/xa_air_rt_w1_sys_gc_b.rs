@@ -1022,31 +1022,52 @@ fn xa_air_rt_w1s_rt_gc_run_path_b_form(acr_pool_p: Val) -> Val {
 // local
 fn xa_air_rt_w1s_acr_grow_young() -> Val {
     vec![
-        sym("if"),
+        sym("let"),
         vec![
-            sym("and"),
-            vec![sym("=="), sym("alt_s"), 0],
-            vec![sym("u>="), sym("nsz"), 16384],
             vec![
-                sym("or"),
-                vec![sym("u>="), sym("used_n"), vec![sym("shr"), sym("nsz"), 1]],
+                sym("large"),
+                sym("i64"),
                 vec![
-                    sym("and"),
-                    vec![sym("u>="), sym("maj_req"), vec![sym("shr"), sym("nsz"), 1]],
-                    vec![sym("u<="), sym("maj_req"), 131072]
+                    sym("if"),
+                    vec![
+                        sym("and"),
+                        vec![sym("u>="), sym("maj_req"), vec![sym("shr"), sym("nsz"), 1]],
+                        vec![sym("u<="), sym("maj_req"), 131072]
+                    ],
+                    1,
+                    0
                 ]
             ]
         ],
         vec![
-            sym("let"),
-            vec![vec![sym("next"), sym("i64"), vec![sym("call"), "rt_acr_nursery_grow", sym("ns"), sym("nsz")]]],
+            sym("if"),
             vec![
-                sym("if"),
-                vec![sym("!="), sym("next"), 0],
+                sym("and"),
+                vec![sym("=="), sym("alt_s"), 0],
+                vec![sym("u>="), sym("nsz"), 16384],
                 vec![
-                    sym("progn"),
-                    vec![sym("set!"), sym("ns"), sym("next")],
-                    vec![sym("set!"), sym("ne"), vec![sym("tc-load"), sym("nursery-end")]]
+                    sym("or"),
+                    vec![sym("u>="), sym("used_n"), vec![sym("shr"), sym("nsz"), 1]],
+                    vec![sym("!="), sym("large"), 0]
+                ]
+            ],
+            vec![
+                sym("let"),
+                vec![
+                    vec![
+                        sym("next"),
+                        sym("i64"),
+                        vec![sym("call"), "rt_acr_nursery_grow", sym("ns"), sym("nsz"), sym("large")]
+                    ]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("!="), sym("next"), 0],
+                    vec![
+                        sym("progn"),
+                        vec![sym("set!"), sym("ns"), sym("next")],
+                        vec![sym("set!"), sym("ne"), vec![sym("tc-load"), sym("nursery-end")]]
+                    ]
                 ]
             ]
         ]

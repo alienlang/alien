@@ -914,31 +914,42 @@ def xa_air_rt_w1s_rt_gc_run_path_b_form(acr_pool_p):
 # local
 def xa_air_rt_w1s_acr_grow_young():
     return [
-        sym("if"),
+        sym("let"),
         [
-            sym("and"),
-            [sym("=="), sym("alt_s"), 0],
-            [sym("u>="), sym("nsz"), 16384],
             [
-                sym("or"),
-                [sym("u>="), sym("used_n"), [sym("shr"), sym("nsz"), 1]],
+                sym("large"),
+                sym("i64"),
                 [
-                    sym("and"),
-                    [sym("u>="), sym("maj_req"), [sym("shr"), sym("nsz"), 1]],
-                    [sym("u<="), sym("maj_req"), 131072]
+                    sym("if"),
+                    [
+                        sym("and"),
+                        [sym("u>="), sym("maj_req"), [sym("shr"), sym("nsz"), 1]],
+                        [sym("u<="), sym("maj_req"), 131072]
+                    ],
+                    1,
+                    0
                 ]
             ]
         ],
         [
-            sym("let"),
-            [[sym("next"), sym("i64"), [sym("call"), "rt_acr_nursery_grow", sym("ns"), sym("nsz")]]],
+            sym("if"),
             [
-                sym("if"),
-                [sym("!="), sym("next"), 0],
+                sym("and"),
+                [sym("=="), sym("alt_s"), 0],
+                [sym("u>="), sym("nsz"), 16384],
+                [sym("or"), [sym("u>="), sym("used_n"), [sym("shr"), sym("nsz"), 1]], [sym("!="), sym("large"), 0]]
+            ],
+            [
+                sym("let"),
+                [[sym("next"), sym("i64"), [sym("call"), "rt_acr_nursery_grow", sym("ns"), sym("nsz"), sym("large")]]],
                 [
-                    sym("progn"),
-                    [sym("set!"), sym("ns"), sym("next")],
-                    [sym("set!"), sym("ne"), [sym("tc-load"), sym("nursery-end")]]
+                    sym("if"),
+                    [sym("!="), sym("next"), 0],
+                    [
+                        sym("progn"),
+                        [sym("set!"), sym("ns"), sym("next")],
+                        [sym("set!"), sym("ne"), [sym("tc-load"), sym("nursery-end")]]
+                    ]
                 ]
             ]
         ]

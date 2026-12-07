@@ -61,14 +61,12 @@ public final class AlienLayoutViewGroup extends ViewGroup {
         return surfaceHeightPx;
     }
 
-    /** Reset surface bounds and clipping flags before returning to the view recycle pool. */
-    void resetForPool() {
-        this.surfaceWidthPx = -1;
-        this.surfaceHeightPx = -1;
-        this.logicalBaseYQ4 = 0L;
-        this.windowOriginYQ4 = 0L;
-        setClipChildren(false);
-        setClipToPadding(false);
+    /** Drop any surface override before reusing this group as an ordinary layout node. */
+    void resetSurfaceBoundsForPool() {
+        surfaceWidthPx = -1;
+        surfaceHeightPx = -1;
+        logicalBaseYQ4 = 0L;
+        windowOriginYQ4 = 0L;
     }
 
     /** Assign exact child pixel bounds computed from Alien q4 coordinates. */

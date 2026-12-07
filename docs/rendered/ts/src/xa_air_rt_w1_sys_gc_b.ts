@@ -953,31 +953,46 @@ function xaAirRtW1sRtGcRunPathBForm(acrPoolP: unknown): unknown {
 // local
 function xaAirRtW1sAcrGrowYoung(): unknown {
   return [
-    sym("if"),
+    sym("let"),
     [
-      sym("and"),
-      [sym("=="), sym("alt_s"), 0n],
-      [sym("u>="), sym("nsz"), 16384n],
       [
-        sym("or"),
-        [sym("u>="), sym("used_n"), [sym("shr"), sym("nsz"), 1n]],
+        sym("large"),
+        sym("i64"),
         [
-          sym("and"),
-          [sym("u>="), sym("maj_req"), [sym("shr"), sym("nsz"), 1n]],
-          [sym("u<="), sym("maj_req"), 131072n]
+          sym("if"),
+          [
+            sym("and"),
+            [sym("u>="), sym("maj_req"), [sym("shr"), sym("nsz"), 1n]],
+            [sym("u<="), sym("maj_req"), 131072n]
+          ],
+          1n,
+          0n
         ]
       ]
     ],
     [
-      sym("let"),
-      [[sym("next"), sym("i64"), [sym("call"), "rt_acr_nursery_grow", sym("ns"), sym("nsz")]]],
+      sym("if"),
       [
-        sym("if"),
-        [sym("!="), sym("next"), 0n],
+        sym("and"),
+        [sym("=="), sym("alt_s"), 0n],
+        [sym("u>="), sym("nsz"), 16384n],
         [
-          sym("progn"),
-          [sym("set!"), sym("ns"), sym("next")],
-          [sym("set!"), sym("ne"), [sym("tc-load"), sym("nursery-end")]]
+          sym("or"),
+          [sym("u>="), sym("used_n"), [sym("shr"), sym("nsz"), 1n]],
+          [sym("!="), sym("large"), 0n]
+        ]
+      ],
+      [
+        sym("let"),
+        [[sym("next"), sym("i64"), [sym("call"), "rt_acr_nursery_grow", sym("ns"), sym("nsz"), sym("large")]]],
+        [
+          sym("if"),
+          [sym("!="), sym("next"), 0n],
+          [
+            sym("progn"),
+            [sym("set!"), sym("ns"), sym("next")],
+            [sym("set!"), sym("ne"), [sym("tc-load"), sym("nursery-end")]]
+          ]
         ]
       ]
     ]

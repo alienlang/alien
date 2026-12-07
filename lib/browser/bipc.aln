@@ -60,9 +60,14 @@
              (hi24 (fxor (fxor b4 (fxshl b5 8)) (fxshl b6 16))))
         (fxor lo (fxshl hi24 32)))))
 
+  ;; The zero sha256_prefix of ABORT/CREDIT_ACK frames: 8 NUL bytes, built with bytes-byte because string literals
+  ;; have no \x escape ("\x00" reads as the 3 bytes "x00").
+  (def- zero8 () -> str
+    (let ((z (bytes-byte 0))) (cat z z z z z z z z)))
+
   ;; Check whether an 8-byte string is all zeros.
   (def- is-zero8? ((s str)) -> bool
-    (equal s "\x00\x00\x00\x00\x00\x00\x00\x00"))
+    (equal s (zero8)))
 
   ;; Push exact 40-byte BIPC header + payload bytes into a single <= 4,096 B frame string.
   (def- pack-bipc-frame ((stream-id i64) (nav-token i64) (seq i64) (total-chunks i64)
@@ -115,13 +120,11 @@
   (def bipc-encode-credit-ack ((stream-id i64) (nav-token i64) (credit-delta i64)) -> (res/Result str str)
     (if (or (<= credit-delta 0) (> credit-delta 8))
       (res/Err "ERR_BIPC: credit_delta must be in 1..8")
-      (res/Ok (pack-bipc-frame stream-id nav-token 0 1 (BIPC-FLAG-CREDIT-ACK) credit-delta
-                               "\x00\x00\x00\x00\x00\x00\x00\x00" ""))))
+      (res/Ok (pack-bipc-frame stream-id nav-token 0 1 (BIPC-FLAG-CREDIT-ACK) credit-delta (zero8) ""))))
 
   ;; Encode a 40-byte BIPC ABORT control frame.
   (def bipc-encode-abort ((stream-id i64) (nav-token i64)) -> str
-    (pack-bipc-frame stream-id nav-token 0 1 (BIPC-FLAG-ABORT) 0
-                     "\x00\x00\x00\x00\x00\x00\x00\x00" ""))
+    (pack-bipc-frame stream-id nav-token 0 1 (BIPC-FLAG-ABORT) 0 (zero8) ""))
 
   ;; Decode and strictly validate a single BIPC v1 frame.
   (def bipc-decode-frame ((raw str)) -> (res/Result BipcFrame str)
