@@ -42,7 +42,44 @@
   ;; Markdown Builders (1-4): Highlights, Headline Table, Steady Summary
   ;; ===========================================================================
 
-  ;; Collects positive compile speedup ratios other/al for all valid (al, other) pairs.
+  ;; Computes finite positive ratio num/den strictly below 1e9, or nil if invalid or overflowing.
+  (def- safe-ratio (num den)
+    (if (and (pos-f64-p num) (pos-f64-p den))
+      (let ((r (f64/ num den)))
+        (if (and (f64-finite-p r) (f64> r 0.0) (f64< r 1.0e9)) r nil))
+      nil))
+
+  ;; Computes finite positive ratio num/den from positive exact ints via int->finite-f64-opt, or nil on overflow.
+  (def- safe-int-ratio (num den)
+    (if (and (pos-int-p num) (pos-int-p den))
+      (safe-ratio (int->finite-f64-opt num) (int->finite-f64-opt den))
+      nil))
+
+  ;; Computes finite non-negative ratio num/den from non-negative num and positive den exact ints, or nil on overflow.
+  (def- safe-nonneg-int-ratio (num den)
+    (if (and (not (null num)) (>= num 0) (pos-int-p den))
+      (let ((nf (int->finite-f64-opt num))
+            (df (int->finite-f64-opt den)))
+        (if (and (not (null nf)) (not (null df)) (f64> df 0.0))
+          (let ((r (f64/ nf df)))
+            (if (and (f64-finite-p r) (f64< r 1.0e9)) r nil))
+          nil))
+      nil))
+
+  ;; Formats a non-negative integer via fmt-k-exact, falling back to fmt-int-compact on f64 overflow.
+  (def- safe-fmt-k-exact (n)
+    (if (null (int->finite-f64-opt n))
+      (fmt-int-compact n)
+      (fmt-k-exact n)))
+
+  ;; Formats a positive byte count via fmt-bytes-si, falling back to compact bytes on f64 overflow.
+  (def- safe-fmt-bytes-si (n compact)
+    (cond
+      ((not (pos-int-p n)) "n/a")
+      ((null (int->finite-f64-opt n)) (cat (fmt-int-compact n) " B"))
+      (t (fmt-bytes-si n compact))))
+
+  ;; Collects positive finite compile speedup ratios other/al for all valid (al, other) pairs.
   (def- collect-compile-ratios (al-list other-list acc)
     (if (null al-list)
       (reverse acc)
@@ -52,25 +89,35 @@
             (collect-compile-ratios-inner al other-list acc)
             acc)))))
 
-  ;; Inner loop computing other/al ratios against a single Alien compile time al.
+  ;; Inner loop computing finite other/al ratios against a single Alien compile time al.
   (def- collect-compile-ratios-inner (al others acc)
     (if (null others)
       acc
-      (let ((o (car others)))
+      (let ((r (safe-ratio (car others) al)))
         (collect-compile-ratios-inner al (cdr others)
-          (if (pos-f64-p o) (cons (f64/ o al) acc) acc)))))
+          (if (null r) acc (cons r acc))))))
 
-  ;; Collects steady-state speedup ratios target/alien_o2 across workloads where both arms are positive.
+  ;; Returns finite compile ratios peer/al for every positive Alien tier when all tiers beat peer by >= 1.05, else nil.
+  (def- compile-peer-sweep-ratios (al-list peer-ms)
+    (let ((valid-als (lfilter-map (lambda (v) (if (pos-f64-p v) v nil)) al-list)))
+      (if (or (null valid-als) (not (pos-f64-p peer-ms)))
+        nil
+        (let ((rs (collect-compile-ratios valid-als (list peer-ms) nil)))
+          (if (and (fx= (length rs) (length valid-als))
+                   (f64-ge (list-min-f64 rs) 1.05))
+            rs
+            nil)))))
+
+  ;; Collects finite steady-state speedup ratios target/alien_o2 across workloads where both arms are positive.
   (def- collect-vm-ratios (results workloads arm acc)
     (if (null workloads)
       (reverse acc)
       (let* ((w (car workloads))
              (tv (get-workload-ms results w arm))
-             (av (get-workload-ms results w "alien_o2")))
+             (av (get-workload-ms results w "alien_o2"))
+             (r (safe-ratio tv av)))
         (collect-vm-ratios results (cdr workloads) arm
-          (if (and (pos-f64-p tv) (pos-f64-p av))
-            (cons (f64/ tv av) acc)
-            acc)))))
+          (if (null r) acc (cons r acc))))))
 
   ;; Formats a list of items as "a", "a and b", or "a, b, and c".
   (def- join-comma-and (xs)
@@ -88,19 +135,32 @@
         (cat lo "x")
         (cat lo "x" (u-ndash) hi "x"))))
 
-  ;; Builds the auto-generated concise HIGHLIGHTS_SPEED bullet for README.md.
+  ;; Classifies Alien -O2 vs arm across workloads into #(all label) for a >= 1.05x sweep, #(some label) for partial wins, or nil.
+  (def- speed-peer-entry (results workloads arm label show-span)
+    (let ((ratios (collect-vm-ratios results workloads arm nil)))
+      (cond
+        ((and (fx= (length ratios) (length workloads)) (f64-ge (list-min-f64 ratios) 1.05))
+         (vec 'all (if show-span (cat label " (" (fmt-ratio-span-1 ratios) ")") label)))
+        ((and (not (null ratios)) (f64-ge (list-max-f64 ratios) 1.05))
+         (let ((wins (length (lfilter-map (lambda (r) (if (f64-ge r 1.05) r nil)) ratios))))
+           (vec 'some (cat label " (" (str wins) "/" (str (length ratios)) " workloads, up to "
+                           (fmt1 (list-max-f64 ratios)) "x)"))))
+        (t nil))))
+
+  ;; Builds the auto-generated concise HIGHLIGHTS_SPEED bullet for README.md (<= 220 chars).
   (def build-highlights-speed (results)
     (let* ((c-a1 (get-compile-ms results "alien_pure"))
            (c-a2 (get-compile-ms results "alien_o2"))
            (c-c2 (get-compile-ms results "c_o2"))
            (c-ro (get-compile-ms results "rust_o"))
-           (comp-ratios (collect-compile-ratios (list c-a1 c-a2) (list c-c2 c-ro) nil))
+           (c2-rs (compile-peer-sweep-ratios (list c-a1 c-a2) c-c2))
+           (ro-rs (compile-peer-sweep-ratios (list c-a1 c-a2) c-ro))
+           (comp-ratios (append c2-rs ro-rs))
            (comp-peers (keep-some
-                         (list (if (pos-f64-p c-c2) "C `-O2`" nil)
-                               (if (pos-f64-p c-ro) "Rust `-O`" nil))))
+                         (list (if (null c2-rs) nil "C `-O2`")
+                               (if (null ro-rs) nil "Rust `-O`"))))
            (comp-part (if (and (not (null comp-ratios))
-                               (not (null comp-peers))
-                               (f64> (list-min-f64 comp-ratios) 1.0))
+                               (not (null comp-peers)))
                         (let ((cold-note (if (pos-f64-p c-a1)
                                            (cat " (~" (s/fmt-commas (round-even-int c-a1)) " ms cold)")
                                            "")))
@@ -108,29 +168,28 @@
                                (string-join comp-peers " / ") cold-note))
                         "Compiles directly to static zero-libc ELF64"))
            (w3 (list "parse_audit" "eval_symbolic" "parallel_batch"))
-           (rust-ratios (collect-vm-ratios results w3 "rust_o" nil))
-           (node-ratios (collect-vm-ratios results w3 "node" nil))
-           (go-ratios (collect-vm-ratios results w3 "go" nil))
-           (c-ratios (collect-vm-ratios results w3 "c_o2" nil))
-           (rt3 (if (and (not (null c-ratios)) (f64> (list-max-f64 c-ratios) 1.05))
-                  (list (cat "`gcc -O2` by up to **" (fmt2 (list-max-f64 c-ratios)) "x**"))
-                  nil))
-           (rt2 (if (and (not (null go-ratios)) (f64> (list-max-f64 go-ratios) 1.05))
-                  (cons (cat "Go by up to **" (fmt2 (list-max-f64 go-ratios)) "x**") rt3)
-                  rt3))
-           (rt1 (if (and (not (null node-ratios)) (f64> (list-max-f64 node-ratios) 1.05))
-                  (cons (cat "Node.js by up to **" (fmt2 (list-max-f64 node-ratios)) "x**") rt2)
-                  rt2))
-           (rt-wins (if (and (not (null rust-ratios)) (f64> (list-max-f64 rust-ratios) 1.05))
-                      (cons (cat "`rustc -O` by up to **" (fmt2 (list-max-f64 rust-ratios)) "x**") rt1)
-                      rt1)))
-      (if (null rt-wins)
-        (cat "- **Fast Compilation & Native Speed**: " comp-part
-             ", with an `-O2` optimizing tier for native steady-state workloads"
-             " ([compile & runtime benchmarks](#1-language)).")
-        (cat "- **Fast Compilation & Native Speed**: " comp-part
-             "; in steady-state runtime, `-O2` beats " (join-comma-and rt-wins)
-             " ([compile & runtime benchmarks](#1-language))."))))
+           (entries (keep-some
+                      (list (speed-peer-entry results w3 "c_o2" "C `-O2`" nil)
+                            (speed-peer-entry results w3 "rust_o" "Rust `-O`" t)
+                            (speed-peer-entry results w3 "go" "Go" nil)
+                            (speed-peer-entry results w3 "node" "Node" nil)
+                            (speed-peer-entry results w3 "erlang" "Erlang" nil)
+                            (speed-peer-entry results w3 "python" "Python" nil))))
+           (all-wins (lfilter-map (lambda (e) (if (eq (at e 0) 'all) (at e 1) nil)) entries))
+           (some-wins (lfilter-map (lambda (e) (if (eq (at e 0) 'some) (at e 1) nil)) entries)))
+      (cond
+        ((and (not (null all-wins)) (null some-wins))
+         (cat "- **Fast Compilation & Native Speed**: " comp-part
+              "; beats " (join-comma-and all-wins) " on [Mini-Alien runtime](#1-language)."))
+        ((not (null all-wins))
+         (cat "- **Fast Compilation & Native Speed**: " comp-part
+              "; beats " (join-comma-and all-wins) " across [Mini-Alien runtime](#1-language)."))
+        ((not (null some-wins))
+         (cat "- **Fast Compilation & Native Speed**: " comp-part
+              "; beats " (join-comma-and some-wins) " on [Mini-Alien runtime](#1-language)."))
+        (t
+         (cat "- **Fast Compilation & Native Speed**: " comp-part
+              ", with an `-O2` tier for [Mini-Alien runtime](#1-language).")))))
 
   ;; Collects positive integer metric values for all non-Alien languages in a list.
   (def- collect-other-code-ints (results langs primary fallback acc)
@@ -140,59 +199,58 @@
         (collect-other-code-ints results (cdr langs) primary fallback
           (if (pos-int-p v) (cons v acc) acc)))))
 
-  ;; Collects (label . ratio) pairs for systems languages present with token counts exceeding a-tok.
-  (def- collect-sys-tok-entries (results specs a-tok acc)
+  ;; Collects #(label val ratio) vectors for systems languages present with finite metric ratios >= 1.05 over a-val.
+  (def- collect-sys-metric-entries (results specs a-val primary fallback acc)
     (if (null specs)
       (reverse acc)
       (let* ((sp (car specs))
-             (tv (get-code-int results (car sp) "code_est_llm_tokens" "est_llm_tokens")))
-        (collect-sys-tok-entries results (cdr specs) a-tok
-          (if (and (pos-int-p a-tok) (pos-int-p tv) (> tv a-tok))
-            (cons (cons (cdr sp) (f64/ (f64 tv) (f64 a-tok))) acc)
+             (v (get-code-int results (car sp) primary fallback))
+             (r (safe-int-ratio v a-val)))
+        (collect-sys-metric-entries results (cdr specs) a-val primary fallback
+          (if (and (not (null r)) (f64-ge r 1.05))
+            (cons (vec (cdr sp) v r) acc)
             acc)))))
 
-  ;; Builds the auto-generated HIGHLIGHTS_TOKENS bullet tying zero syntax overhead to token cost and compile speed.
+  ;; Formats a non-empty integer list as a single safe-fmt-k-exact value or "lo-hi" en-dash range.
+  (def- fmt-k-span (vals)
+    (let ((lo (safe-fmt-k-exact (s/min-i64 vals)))
+          (hi (safe-fmt-k-exact (s/max-i64 vals))))
+      (if (equal lo hi) lo (cat lo (u-ndash) hi))))
+
+  ;; Builds the concise auto-generated HIGHLIGHTS_TOKENS bullet tying tokens, LOC, and compile speed (<= 220 chars).
   (def build-highlights-tokens (results)
     (let* ((a-tok (get-code-int results "alien" "code_est_llm_tokens" "est_llm_tokens"))
-           (py-tok (get-code-int results "python" "code_est_llm_tokens" "est_llm_tokens"))
+           (a-loc (get-code-int results "alien" "code_loc" "loc"))
            (others (list "python" "erlang" "node" "go" "rust" "c"))
            (other-toks (collect-other-code-ints results others "code_est_llm_tokens" "est_llm_tokens" nil))
-           (sys-specs (list (cons "node" "Node.js") (cons "go" "Go") (cons "rust" "Rust") (cons "c" "C11")))
-           (sys-entries (collect-sys-tok-entries results sys-specs a-tok nil))
-           (sys-names (lmap car sys-entries))
-           (sys-ratios (lmap cdr sys-entries))
-           (lang-cnt (fx+ 1 (length other-toks)))
+           (is-lowest (and (pos-int-p a-tok) (not (null other-toks)) (< a-tok (s/min-i64 other-toks))))
+           (sys-specs (list (cons "go" "Go") (cons "rust" "Rust") (cons "c" "C")))
+           (tok-entries (collect-sys-metric-entries results sys-specs a-tok "code_est_llm_tokens" "est_llm_tokens" nil))
+           (loc-entries (collect-sys-metric-entries results sys-specs a-loc "code_loc" "loc" nil))
            (c-a1 (get-compile-ms results "alien_pure"))
-           (comp-part-ing (if (pos-f64-p c-a1)
-                            (cat " and keeping cold compiles around **~"
-                                 (s/fmt-commas (round-even-int c-a1)) " ms**")
-                            ""))
-           (comp-part-fin (if (pos-f64-p c-a1)
-                            (cat " and keep cold compiles around **~"
-                                 (s/fmt-commas (round-even-int c-a1)) " ms**")
-                            "")))
+           (cold-part (if (pos-f64-p c-a1)
+                        (cat " with ~" (s/fmt-commas (round-even-int c-a1)) " ms cold compiles")
+                        "")))
       (cond
-        ((and (pos-int-p a-tok)
-              (not (null other-toks))
-              (< a-tok (s/min-i64 other-toks))
-              (not (null sys-ratios)))
-         (let* ((py-note (if (and (pos-int-p py-tok) (> py-tok a-tok))
-                           ", including Python"
-                           ""))
-                (fewest-note (if (> lang-cnt 2)
-                               (cat " (fewest of all " (str lang-cnt) " benchmarked languages" py-note ")")
-                               ""))
-                (cmp-names (join-comma-and sys-names)))
-           (cat "- **Zero Syntax Overhead & Lowest Token Cost**: Pure S-expression ASTs eliminate parser ceremony and ownership boilerplate, using **"
-                (fmt-ratio-span-1 sys-ratios) " fewer LLM tokens** than " cmp-names
-                fewest-note comp-part-ing
-                " ([token charts](docs/benchmarks.md#7-token-efficiency-code--binary-footprint), [compile benchmarks](#1-language)).")))
+        ((and (pos-int-p a-tok) (not (null tok-entries)))
+         (let* ((title (if is-lowest "Lowest Token Cost" "Compact Footprint"))
+                (tok-names (lmap (lambda (e) (at e 0)) tok-entries))
+                (tok-vals (lmap (lambda (e) (at e 1)) tok-entries))
+                (tok-ratios (lmap (lambda (e) (at e 2)) tok-entries))
+                (loc-names (lmap (lambda (e) (at e 0)) loc-entries))
+                (loc-ratios (lmap (lambda (e) (at e 2)) loc-entries))
+                (loc-seg (if (and (not (null loc-ratios)) (equal loc-names tok-names))
+                           (cat " and **" (fmt-ratio-span-1 loc-ratios) " fewer LOC**")
+                           "")))
+           (cat "- **Zero Syntax Overhead & " title "**: Pure S-expression ASTs use **"
+                (fmt-ratio-span-1 tok-ratios) " fewer LLM tokens** (`"
+                (safe-fmt-k-exact a-tok) "` vs `" (fmt-k-span tok-vals) "`)"
+                loc-seg " than " (join-comma-and tok-names) cold-part ".")))
         ((pos-int-p a-tok)
          (cat "- **Zero Syntax Overhead & Compact Footprint**: Pure S-expression ASTs keep `mini_alien` to **`"
-              (s/fmt-commas a-tok) "` est. LLM tokens** with zero ownership boilerplate" comp-part-fin
-              " ([token charts](docs/benchmarks.md#7-token-efficiency-code--binary-footprint))."))
+              (safe-fmt-k-exact a-tok) "` LLM tokens**" cold-part "."))
         (t
-         "- **Zero Syntax Overhead & Compact Footprint**: Pure S-expression ASTs, polymorphic defaults, and GC avoid parser ceremony and ownership boilerplate ([token charts](docs/benchmarks.md#7-token-efficiency-code--binary-footprint))."))))
+         "- **Zero Syntax Overhead & Compact Footprint**: Pure S-expression ASTs, polymorphic defaults, and GC avoid parser ceremony and ownership boilerplate."))))
 
   ;; Formats one millisecond cell with 1 decimal and "ms", or "n/a".
   (def- single-ms-1 (v)
@@ -206,7 +264,7 @@
         "n/a"
         (let* ((p3 (if (and (stringp bin-str) (fx> (len bin-str) 0)) (list bin-str) nil))
                (p2 (if (not (null cloc)) (cons (cat (s/fmt-commas cloc) " LOC") p3) p3))
-               (parts (if (not (null tok)) (cons (cat (fmt-k-exact tok) " tok") p2) p2))
+               (parts (if (not (null tok)) (cons (cat (safe-fmt-k-exact tok) " tok") p2) p2))
                (txt (string-join parts " / ")))
           (if bold (cat "**" txt "**") txt)))))
 
@@ -272,13 +330,13 @@
                        (if (< hi-b 1000000)
                          (cat (fmt0 (f64/ (f64 lo-b) 1000.0)) (u-ndash)
                               (fmt0 (f64/ (f64 hi-b) 1000.0)) " KB")
-                         (cat (fmt-bytes-si lo-b t) (u-ndash) (fmt-bytes-si hi-b t)))))
-                    ((pos-int-p a1-b) (fmt-bytes-si a1-b t))
-                    ((pos-int-p a2-b) (fmt-bytes-si a2-b t))
+                         (cat (safe-fmt-bytes-si lo-b t) (u-ndash) (safe-fmt-bytes-si hi-b t)))))
+                    ((pos-int-p a1-b) (safe-fmt-bytes-si a1-b t))
+                    ((pos-int-p a2-b) (safe-fmt-bytes-si a2-b t))
                     (t nil)))
            (opt-bin (lambda (arm compact)
                       (let ((b (get-compile-bytes results arm)))
-                        (if (pos-int-p b) (fmt-bytes-si b compact) nil)))))
+                        (if (pos-int-p b) (safe-fmt-bytes-si b compact) nil)))))
       (string-join
         (list
           (cat "| Metric (Compile & Runtime Separate) | **Alien `-O1` / `-O2`** | C `-O0` / `-O2` | Rust `-O0` / `-O` | Go (`"
@@ -319,111 +377,136 @@
                                     (vec "python" nil nil))))))
         "\n")))
 
-  ;; Builds the STEADY_SUMMARY narrative paragraph shared by README.md and docs/benchmarks.md.
-  (def build-steady-summary (results)
-    (let* ((pa-a2 (get-workload-ms results "parse_audit" "alien_o2"))
-           (pa-ro (get-workload-ms results "parse_audit" "rust_o"))
-           (pa-c2 (get-workload-ms results "parse_audit" "c_o2"))
-           (pa-go (get-workload-ms results "parse_audit" "go"))
-           (ev-a2 (get-workload-ms results "eval_symbolic" "alien_o2"))
-           (ev-go (get-workload-ms results "eval_symbolic" "go"))
-           (pb-a2 (get-workload-ms results "parallel_batch" "alien_o2"))
+  ;; Counts how many elements in rs satisfy pred.
+  (def- count-ratios-loop (rs pred acc)
+    (if (null rs)
+      acc
+      (count-ratios-loop (cdr rs) pred (if (funcall pred (car rs)) (fx+ acc 1) acc))))
+
+  ;; Formats one compiled rival comparison clause for STEADY_SUMMARY into #(kind text) or nil when absent.
+  (def- steady-compiled-peer (results w3 arm label detail)
+    (let ((ratios (collect-vm-ratios results w3 arm nil)))
+      (if (null ratios)
+        nil
+        (let* ((m (length ratios))
+               (wins (count-ratios-loop ratios (lambda (r) (f64-ge r 1.05)) 0))
+               (losses (count-ratios-loop ratios (lambda (r) (f64-le (f64* r 1.05) 1.0)) 0)))
+          (cond
+            ((fx= wins m)
+             (vec 'beat (cat label " by **" (fmt-ratio-span-1 ratios) "**" detail)))
+            ((and (fx= wins 0) (fx= losses m))
+             (vec 'trail label))
+            ((and (fx= wins 0) (fx= losses 0))
+             (vec 'parity label))
+            ((fx= wins 0)
+             (vec 'mix (cat "trails " label " on " (str losses) "/" (str m)
+                            (if (fx= m 1) " workload" " workloads"))))
+            ((fx> losses 0)
+             (vec 'mix (cat "wins " (str wins) "/" (str m) " workloads vs " label
+                            " (up to **" (fmt1 (list-max-f64 ratios)) "x**; trails on "
+                            (str losses) ")")))
+            (t
+             (vec 'mix (cat "wins " (str wins) "/" (str m) " workloads vs " label
+                            " (up to **" (fmt1 (list-max-f64 ratios)) "x**)"))))))))
+
+  ;; Builds Bullet 1 of STEADY_SUMMARY comparing Alien -O2 against compiled rivals (Rust, C, Go).
+  (def- steady-compiled-bullet (results w3 corpus-phrase)
+    (let* ((pb-a2 (get-workload-ms results "parallel_batch" "alien_o2"))
            (pb-ro (get-workload-ms results "parallel_batch" "rust_o"))
-           (pb-c2 (get-workload-ms results "parallel_batch" "c_o2"))
-           (pb-go (get-workload-ms results "parallel_batch" "go"))
-           (c-a1 (get-compile-ms results "alien_pure"))
+           (pb-r (safe-ratio pb-ro pb-a2))
+           (rust-det (if (and (not (null pb-r)) (f64-ge pb-r 1.05))
+                       (cat " (`" (fmt1 pb-a2) "` vs `" (fmt1 pb-ro) " ms` on `parallel-batch`)")
+                       ""))
+           (entries (keep-some
+                      (list (steady-compiled-peer results w3 "rust_o" "`rustc -O`" rust-det)
+                            (steady-compiled-peer results w3 "c_o2" "`gcc -O2`" "")
+                            (steady-compiled-peer results w3 "go" "Go" ""))))
+           (beats (lfilter-map (lambda (e) (if (eq (at e 0) 'beat) (at e 1) nil)) entries))
+           (mixes (lfilter-map (lambda (e) (if (eq (at e 0) 'mix) (at e 1) nil)) entries))
+           (parities (lfilter-map (lambda (e) (if (eq (at e 0) 'parity) (at e 1) nil)) entries))
+           (trails (lfilter-map (lambda (e) (if (eq (at e 0) 'trail) (at e 1) nil)) entries))
+           (segs (keep-some
+                   (append
+                     (list (if (null beats) nil (cat "beats " (join-comma-and beats))))
+                     (append mixes
+                             (list (if (null parities) nil (cat "runs alongside " (join-comma-and parities)))
+                                   (if (null trails) nil (cat "trails " (join-comma-and trails)))))))))
+      (if (null segs)
+        nil
+        (cat "- **Compiled rivals (" corpus-phrase "):** Alien `-O2` " (string-join segs "; ") "."))))
+
+  ;; Builds Bullet 2 of STEADY_SUMMARY comparing Alien -O2 against Node.js, Erlang/BEAM, and Python.
+  (def- steady-vm-bullet (results w3)
+    (let* ((mk (lambda (arm label)
+                 (let ((rs (collect-vm-ratios results w3 arm nil)))
+                   (if (and (not (null rs)) (f64-ge (list-min-f64 rs) 1.05))
+                     (cat label " by **" (fmt-ratio-span-1 rs) "**")
+                     nil))))
+           (bits (keep-some
+                   (list (funcall mk "node" "Node.js")
+                         (funcall mk "erlang" "Erlang/BEAM")
+                         (funcall mk "python" "Python")))))
+      (if (null bits)
+        nil
+        (cat "- **Managed & dynamic rivals:** Beats " (join-comma-and bits)
+             " across steady-state workloads."))))
+
+  ;; Formats one single-peer cold-compile speedup clause from finite >= 1.05 ratios via fmt-ratio-span-1, or nil.
+  (def- steady-compile-peer-clause (c-a1 c-a2 peer-ms label)
+    (let* ((r1 (safe-ratio peer-ms c-a1))
+           (r2 (safe-ratio peer-ms c-a2))
+           (ok1 (and (not (null r1)) (f64-ge r1 1.05)))
+           (ok2 (and (not (null r2)) (f64-ge r2 1.05)))
+           (rs (keep-some (list (if ok1 r1 nil) (if ok2 r2 nil)))))
+      (cond
+        ((null rs) nil)
+        ((and ok1 ok2)
+         (cat "**" (fmt-ratio-span-1 rs) "** faster than " label))
+        (ok1
+         (cat "**" (fmt-ratio-span-1 rs) "** faster than " label " (`-O1`)"))
+        (t
+         (cat "**" (fmt-ratio-span-1 rs) "** faster than " label " (`-O2`)")))))
+
+  ;; Builds Bullet 3 of STEADY_SUMMARY summarizing cold compile speed vs C, Rust, Go, and Erlang.
+  (def- steady-compile-bullet (results)
+    (let* ((c-a1 (get-compile-ms results "alien_pure"))
            (c-a2 (get-compile-ms results "alien_o2"))
            (c-c2 (get-compile-ms results "c_o2"))
            (c-ro (get-compile-ms results "rust_o"))
            (c-go (get-compile-ms results "go"))
            (c-erl (get-compile-ms results "erlang"))
-           (pa-kv (parse-out-kv (get-workload-out results "parse_audit")))
+           (c2-rs (compile-peer-sweep-ratios (list c-a1 c-a2) c-c2))
+           (ro-rs (compile-peer-sweep-ratios (list c-a1 c-a2) c-ro))
+           (comp-ratios (append c2-rs ro-rs))
+           (comp-peers (keep-some
+                         (list (if (null c2-rs) nil "C `-O2`")
+                               (if (null ro-rs) nil "Rust `-O`"))))
+           (cr-seg (if (and (not (null comp-ratios)) (not (null comp-peers)))
+                     (cat "**" (fmt-ratio-span-1 comp-ratios) " faster** than "
+                          (string-join comp-peers " / "))
+                     nil))
+           (go-seg (steady-compile-peer-clause c-a1 c-a2 c-go "Go"))
+           (erl-seg (steady-compile-peer-clause c-a1 c-a2 c-erl "Erlang `erlc`"))
+           (comp-bits (keep-some (list cr-seg go-seg erl-seg))))
+      (if (null comp-bits)
+        nil
+        (cat "- **Cold compile speed:** Compiles " (join-comma-and comp-bits) "."))))
+
+  ;; Builds the mobile-friendly 3-bullet STEADY_SUMMARY shared by README.md and docs/benchmarks.md.
+  (def build-steady-summary (results)
+    (let* ((pa-kv (parse-out-kv (get-workload-out results "parse_audit")))
            (pa-nodes (j/jget-int pa-kv "nodes" 0))
            (corpus-phrase (if (> pa-nodes 0)
                             (cat "`" (fmt-count-short pa-nodes) "`-node corpus")
                             "Mini-Alien corpus"))
-           (rw1 (if (and (pos-f64-p pb-a2) (pos-f64-p pb-ro) (f64> pb-ro pb-a2))
-                  (list (cat "**" (fmt2 (f64/ pb-ro pb-a2)) "x** on `parallel-batch` (`"
-                             (fmt1 pb-a2) "` vs `" (fmt1 pb-ro) " ms`, zero-copy `pmap` + `with-arena`)"))
-                  nil))
-           (rust-wins (if (and (pos-f64-p pa-a2) (pos-f64-p pa-ro) (f64> pa-ro pa-a2))
-                        (cons (cat "**" (fmt2 (f64/ pa-ro pa-a2)) "x** on `parse-audit` (`"
-                                   (fmt1 pa-a2) "` vs `" (fmt1 pa-ro) " ms`)")
-                              rw1)
-                        rw1))
            (w3 (list "parse_audit" "eval_symbolic" "parallel_batch"))
-           (node-ratios (collect-vm-ratios results w3 "node" nil))
-           (erl-ratios (collect-vm-ratios results w3 "erlang" nil))
-           (py-ratios (collect-vm-ratios results w3 "python" nil))
-           (vb2 (if (and (not (null py-ratios)) (f64> (list-min-f64 py-ratios) 1.0))
-                  (list (cat "Python by **" (fmt1 (list-min-f64 py-ratios)) "x" (u-ndash)
-                             (fmt1 (list-max-f64 py-ratios)) "x**"))
-                  nil))
-           (vb1 (if (and (not (null erl-ratios)) (f64> (list-min-f64 erl-ratios) 1.0))
-                  (cons (cat "Erlang/BEAM by **" (fmt1 (list-min-f64 erl-ratios)) "x" (u-ndash)
-                             (fmt1 (list-max-f64 erl-ratios)) "x**")
-                        vb2)
-                  vb2))
-           (vm-bits (if (and (not (null node-ratios)) (f64> (list-min-f64 node-ratios) 1.0))
-                      (cons (cat "Node.js by **" (fmt1 (list-min-f64 node-ratios)) "x" (u-ndash)
-                                 (fmt1 (list-max-f64 node-ratios)) "x**")
-                            vb1)
-                      vb1))
-           (cl-vm (if (null vm-bits) nil (list (cat "beats " (join-oxford vm-bits)))))
-           (cl-go (if (and (pos-f64-p ev-a2) (pos-f64-p ev-go) (f64> ev-go ev-a2))
-                    (let* ((base-s (cat "beats Go by **" (fmt2 (f64/ ev-go ev-a2))
-                                        "x** on `eval-symbolic` (`" (fmt1 ev-a2)
-                                        "` vs `" (fmt1 ev-go) " ms`)"))
-                           (go-s (if (and (pos-f64-p pb-a2) (pos-f64-p pb-go)
-                                          (f64-le (f64/ (f64-abs (f64- pb-a2 pb-go))
-                                                        (f64-max pb-a2 pb-go))
-                                                  0.05)
-                                          (pos-f64-p pa-go))
-                                   (cat base-s " (matching Go on `parallel-batch` at `"
-                                        (fmt1 pb-a2) "` vs `" (fmt1 pb-go)
-                                        " ms`, while Go leads `parse-audit` at `"
-                                        (fmt1 pa-go) " ms`)")
-                                   base-s)))
-                      (cons go-s cl-vm))
-                    cl-vm))
-           (cl-rust (if (null rust-wins)
-                      cl-go
-                      (cons (cat "beats `rustc -O` by " (string-join rust-wins " and ")) cl-go)))
-           (clauses (if (and (pos-f64-p pa-c2) (pos-f64-p pb-c2) (pos-f64-p pa-a2) (pos-f64-p pb-a2))
-                      (let ((c2p (cond
-                                   ((and (f64< pa-a2 pa-c2) (f64< pb-a2 pb-c2))
-                                    (cat "beats `gcc -O2` (`" (fmt1 pa-c2) "` / `" (fmt1 pb-c2) " ms`)"))
-                                   ((and (f64-ge pa-a2 pa-c2) (f64-ge pb-a2 pb-c2))
-                                    (cat "trails `gcc -O2` (`" (fmt1 pa-c2) "` / `" (fmt1 pb-c2) " ms`)"))
-                                   (t (cat "runs alongside `gcc -O2` (`" (fmt1 pa-c2) "` / `" (fmt1 pb-c2) " ms`)")))))
-                        (append cl-rust (list (if (null cl-rust) c2p (cat "and " c2p)))))
-                      cl-rust))
-           (comp-ratios (collect-compile-ratios (list c-a1 c-a2) (list c-c2 c-ro) nil))
-           (cb3 (if (and (pos-f64-p c-a1) (pos-f64-p c-erl) (f64> c-erl c-a1))
-                  (list (if (and (pos-f64-p c-a2) (f64> c-erl c-a2))
-                          (cat "**" (fmt1 (f64/ c-erl c-a2)) "x" (u-ndash)
-                               (fmt1 (f64/ c-erl c-a1)) "x** faster than Erlang `erlc`")
-                          (cat "**" (fmt1 (f64/ c-erl c-a1)) "x** faster than Erlang `erlc` (`-O1`)")))
-                  nil))
-           (cb2 (if (and (pos-f64-p c-a1) (pos-f64-p c-go) (f64> c-go c-a1))
-                  (cons (if (and (pos-f64-p c-a2) (f64> c-go c-a2))
-                          (cat "**" (fmt1 (f64/ c-go c-a2)) "x" (u-ndash)
-                               (fmt1 (f64/ c-go c-a1)) "x** faster than Go")
-                          (cat "**" (fmt1 (f64/ c-go c-a1)) "x** faster than Go (`-O1`)"))
-                        cb3)
-                  cb3))
-           (comp-bits (if (and (not (null comp-ratios)) (f64> (list-min-f64 comp-ratios) 1.0))
-                        (cons (cat "**" (fmt1 (list-min-f64 comp-ratios)) "x" (u-ndash)
-                                   (fmt1 (list-max-f64 comp-ratios)) "x faster** than C `-O2` / Rust `-O`")
-                              cb2)
-                        cb2))
-           (comp-clause (if (null comp-bits)
-                          ""
-                          (cat ", while compiling " (join-oxford comp-bits)))))
-      (if (null clauses)
+           (bullets (keep-some
+                      (list (steady-compiled-bullet results w3 corpus-phrase)
+                            (steady-vm-bullet results w3)
+                            (steady-compile-bullet results)))))
+      (if (null bullets)
         (cat "Runtime summary for the " corpus-phrase " is unavailable.")
-        (cat "In runtime comparison on the " corpus-phrase
-             ", Alien `-O2` " (string-join clauses ", ") comp-clause "."))))
+        (string-join bullets "\n"))))
 
   ;; ===========================================================================
   ;; Markdown Builders (5-8): Steady, Verif, Token, and Code Tables
@@ -437,14 +520,33 @@
         (let ((txt (cat (fmt2c v) " ms")))
           (if bold (cat "**" txt "**") txt)))))
 
-  ;; Collects verified workload stdout bullets for STEADY_TABLE.
+  ;; Tests whether byte b is printable ASCII (32..126) excluding Markdown, HTML, and escape breakers (` | < > \).
+  (def- steady-out-safe-byte-p (b)
+    (and (fx>= b 32) (fx<= b 126)
+         (not (fx= b 96)) (not (fx= b 124))
+         (not (fx= b 60)) (not (fx= b 62)) (not (fx= b 92))))
+
+  ;; Tail-recursively verifies every byte in s[i..n) satisfies steady-out-safe-byte-p.
+  (def- steady-out-safe-loop (s i n)
+    (cond
+      ((fx>= i n) t)
+      ((steady-out-safe-byte-p (byte s i)) (steady-out-safe-loop s (fx+ i 1) n))
+      (t nil)))
+
+  ;; Validates workload stdout text before Markdown code-span interpolation (non-blank printable ASCII <= 256 B, no ` | < > \).
+  (def- steady-out-safe-p (s)
+    (and (stringp s) (not (s/blank-p s))
+         (fx> (len s) 0) (fx<= (len s) 256)
+         (steady-out-safe-loop s 0 (len s))))
+
+  ;; Collects verified workload stdout bullets for STEADY_TABLE, dropping any unsafe stdout strings.
   (def- collect-steady-outs (results specs acc)
     (if (null specs)
       (reverse acc)
       (let* ((sp (car specs))
              (o (get-workload-out results (car sp))))
         (collect-steady-outs results (cdr specs)
-          (if (fx> (len o) 0)
+          (if (steady-out-safe-p o)
             (cons (cat "- `" (cdr sp) "`: `" o "`") acc)
             acc)))))
 
@@ -684,13 +786,13 @@
                             (+ al-ext-loc al-ploc)
                             al-tloc0))
                  (r-hw0 (valid-pos-float (jget-raw ratios "c_vs_alien_handwritten_loc")))
-                 (r-hw (if (and (null r-hw0) (not (null c-ploc)) (pos-int-p al-ploc))
-                         (f64/ (f64 c-ploc) (f64 al-ploc))
-                         r-hw0))
+                 (r-hw (if (and (not (null r-hw0)) (f64< r-hw0 1.0e9))
+                         r-hw0
+                         (if (null r-hw0) (safe-nonneg-int-ratio c-ploc al-ploc) nil)))
                  (r-hw-code0 (valid-pos-float (jget-raw ratios "c_vs_alien_handwritten_code_loc")))
-                 (r-hw-code (if (and (null r-hw-code0) (not (null c-pcode)) (pos-int-p al-pcode))
-                              (f64/ (f64 c-pcode) (f64 al-pcode))
-                              r-hw-code0))
+                 (r-hw-code (if (and (not (null r-hw-code0)) (f64< r-hw-code0 1.0e9))
+                              r-hw-code0
+                              (if (null r-hw-code0) (safe-nonneg-int-ratio c-pcode al-pcode) nil)))
                  (al-ext-cell (cond
                                 ((and (not (null ext-ms)) (not (null al-ext-loc)))
                                  (cat "**" (fmt2 ext-ms) " ms** *(" (s/fmt-commas al-ext-loc) " LOC auto)*"))
@@ -715,8 +817,9 @@
                               "n/a"))
                  (al-tloc-cell (if (not (null al-tloc)) (cat (s/fmt-commas al-tloc) " LOC") "n/a"))
                  (c-tloc-cell (if (not (null c-ploc)) (cat (s/fmt-commas c-ploc) " LOC") "n/a"))
-                 (tloc-ratio-cell (if (and (not (null c-ploc)) (pos-int-p al-tloc))
-                                    (cat (fmt2 (f64/ (f64 c-ploc) (f64 al-tloc))) "x")
+                 (tloc-r (safe-nonneg-int-ratio c-ploc al-tloc))
+                 (tloc-ratio-cell (if (not (null tloc-r))
+                                    (cat (fmt2 tloc-r) "x")
                                     "n/a"))
                  (hyp-label (if (not (null al-total))
                               (cat "Side-condition hypotheses (" (str al-total) " thms)")
@@ -730,8 +833,12 @@
                                (if (= al-hyps 0)
                                  (if (> c-hyps 0) (cat "**0 vs " (s/fmt-commas c-hyps) "**") "0 vs 0")
                                  (let* ((rh0 (valid-pos-float (jget-raw ratios "c_vs_alien_hypotheses")))
-                                        (rh (if (null rh0) (f64/ (f64 c-hyps) (f64 al-hyps)) rh0)))
-                                   (if (f64> rh 1.0) (cat "**" (fmt1 rh) "x**") (cat (fmt1 rh) "x"))))
+                                        (rh (if (and (not (null rh0)) (f64< rh0 1.0e9))
+                                              rh0
+                                              (if (null rh0) (safe-nonneg-int-ratio c-hyps al-hyps) nil))))
+                                   (if (null rh)
+                                     "n/a"
+                                     (if (f64> rh 1.0) (cat "**" (fmt1 rh) "x**") (cat (fmt1 rh) "x")))))
                                "n/a"))
                  (al-kern-cell (if (and (not (null al-proved)) (not (null al-total)) (not (null al-sorry)))
                                  (let ((st (if (and (= al-proved al-total) (= al-sorry 0)) "PASS" "PARTIAL"))
@@ -828,12 +935,13 @@
              (lex (get-code-int results lkey "code_lex_tokens" "lex_tokens"))
              (gz (get-code-int results lkey "code_gzip_bytes" nil))
              (cloc-s0 (if (null cloc) "n/a" (s/fmt-commas cloc)))
-             (cbytes-s0 (if (null cbytes) "n/a" (fmt-bytes-si cbytes nil)))
+             (cbytes-s0 (if (null cbytes) "n/a" (safe-fmt-bytes-si cbytes nil)))
              (tok-s0 (if (null tok) "n/a" (s/fmt-commas tok)))
              (lex-s (if (null lex) "n/a" (s/fmt-commas lex)))
-             (gz-s0 (if (null gz) "n/a" (fmt-bytes-si gz nil)))
-             (ratio-s0 (if (and (not (null tok)) (pos-int-p a-tok))
-                         (cat (fmt2 (f64/ (f64 tok) (f64 a-tok))) "x")
+             (gz-s0 (if (null gz) "n/a" (safe-fmt-bytes-si gz nil)))
+             (ratio-v (safe-nonneg-int-ratio tok a-tok))
+             (ratio-s0 (if (not (null ratio-v))
+                         (cat (fmt2 ratio-v) "x")
                          "n/a"))
              (cloc-s (if is-bold (cat "**" cloc-s0 "**") cloc-s0))
              (cbytes-s (if is-bold (cat "**" cbytes-s0 "**") cbytes-s0))
@@ -932,7 +1040,7 @@
                       (t "n/a")))
              (bsz0 (cond
                      (is-interp "n/a")
-                     (has-c (fmt-bytes-si (get-compile-bytes results arm-key) nil))
+                     (has-c (safe-fmt-bytes-si (get-compile-bytes results arm-key) nil))
                      (t "n/a")))
              (ldd0 (cond
                      (is-py py-ldd)
@@ -943,7 +1051,7 @@
              (sbytes (get-code-int results lang-key "bytes" nil))
              (toks (get-code-int results lang-key "est_llm_tokens" nil))
              (loc-s0 (if (null loc) "n/a" (s/fmt-commas loc)))
-             (sbytes-s0 (if (null sbytes) "n/a" (fmt-bytes-si sbytes nil)))
+             (sbytes-s0 (if (null sbytes) "n/a" (safe-fmt-bytes-si sbytes nil)))
              (toks-s0 (if (null toks) "n/a" (cat "~" (s/fmt-commas toks))))
              (c-med (if is-bold (cat "**" c-med0 "**") c-med0))
              (bsz (if is-bold (cat "**" bsz0 "**") bsz0))
@@ -1049,10 +1157,11 @@
 
   ;; Formats a compact speedup ratio for prose: integer "85x" once 2-decimal rounding reaches 10.00, else "2.47x".
   (def- conc-fmt-speedup (num den)
-    (let ((r (f64/ num den)))
-      (if (f64-ge (round-even-f64 r 2) 10.0)
-        (cat (fmt0 r) "x")
-        (cat (fmt2 r) "x"))))
+    (let ((r (safe-ratio num den)))
+      (cond
+        ((null r) "n/a")
+        ((f64-ge (round-even-f64 r 2) 10.0) (cat (fmt0 r) "x"))
+        (t (cat (fmt2 r) "x")))))
 
   ;; Highest positive req/s of workload wkey across the six languages.
   (def- conc-http-best (conc wkey)
@@ -1172,8 +1281,24 @@
                nil)))
       (string-join (append rows chk-note) "\n")))
 
-  ;; Builds the pingpong narrative clause for CONCURRENCY_SUMMARY, or nil when absent.
-  (def- conc-summary-pingpong (conc)
+  ;; Formats an optional C/Rust lower-is-better speedup span (e.g. "**139x-146x** C/Rust") when either arm is beaten.
+  (def- conc-cr-span (al c-val r-val use-dec1)
+    (let* ((c-ok (and (pos-f64-p c-val) (conc-beats-p c-val al) (f64< (f64/ c-val al) 1.0e9)))
+           (r-ok (and (pos-f64-p r-val) (conc-beats-p r-val al) (f64< (f64/ r-val al) 1.0e9)))
+           (fmt-fn (lambda (v) (if use-dec1 (cat (fmt1 (f64/ v al)) "x") (ml-fmt-x2 (f64/ v al))))))
+      (cond
+        ((and c-ok r-ok)
+         (let ((lo-s (funcall fmt-fn (f64-min c-val r-val)))
+               (hi-s (funcall fmt-fn (f64-max c-val r-val))))
+           (if (equal lo-s hi-s)
+             (cat "**" lo-s "** C/Rust")
+             (cat "**" lo-s (u-ndash) hi-s "** C/Rust"))))
+        (c-ok (cat "**" (funcall fmt-fn c-val) "** C"))
+        (r-ok (cat "**" (funcall fmt-fn r-val) "** Rust"))
+        (t nil))))
+
+  ;; Builds Bullet 1 (setup and ping-pong) for CONCURRENCY_SUMMARY, or nil when pingpong is absent.
+  (def- conc-summary-pingpong (conc setup-tag)
     (let* ((pp-a (get-conc-float conc "pingpong" "alien" "ns_per_hop"))
            (pp-g (get-conc-float conc "pingpong" "go" "ns_per_hop"))
            (pp-n (get-conc-float conc "pingpong" "node" "ns_per_hop"))
@@ -1183,16 +1308,15 @@
            (pp-rss (get-conc-nonneg-int conc "pingpong" "alien" "vmhwm_kb")))
       (if (not (pos-f64-p pp-a))
         nil
-        (let* ((pp-wins (lfilter-map
-                          (lambda (pr)
-                            (if (conc-beats-p (car pr) pp-a)
-                              (cat "**" (conc-fmt-speedup (car pr) pp-a) "** faster than " (cdr pr))
-                              nil))
-                          (list (cons pp-g "Go") (cons pp-n "Node.js") (cons pp-e "Erlang")
-                                (cons pp-c "C pthreads") (cons pp-r "Rust `std`"))))
-               (pp-rss-s (if (pos-int-p pp-rss)
-                           (cat ", at `" (fmt-bytes-si (* pp-rss 1000) nil) "` VmHWM")
-                           ""))
+        (let* ((peer-wins (lfilter-map
+                            (lambda (pr)
+                              (if (conc-beats-p (car pr) pp-a)
+                                (cat "**" (ml-fmt-x2 (f64/ (car pr) pp-a)) "** " (cdr pr))
+                                nil))
+                            (list (cons pp-g "Go") (cons pp-n "Node.js") (cons pp-e "Erlang"))))
+               (cr-seg (conc-cr-span pp-a pp-c pp-r nil))
+               (all-wins (if (null cr-seg) peer-wins (append peer-wins (list cr-seg))))
+               (rss-s (if (pos-int-p pp-rss) (cat "`" (safe-fmt-bytes-si (* pp-rss 1000) nil) "` VmHWM") nil))
                (pp-leads (and (or (pos-f64-p pp-g) (pos-f64-p pp-n) (pos-f64-p pp-e)
                                   (pos-f64-p pp-c) (pos-f64-p pp-r))
                               (or (null pp-g) (f64< pp-a pp-g))
@@ -1200,16 +1324,18 @@
                               (or (null pp-e) (f64< pp-a pp-e))
                               (or (null pp-c) (f64< pp-a pp-c))
                               (or (null pp-r) (f64< pp-a pp-r))))
-               (win-s (if (null pp-wins) "" (cat " (" (join-oxford pp-wins) pp-rss-s ")"))))
-          (cat (if pp-leads "leads `pingpong` at **" "runs `pingpong` at **")
-               (conc-fmt-ns pp-a) "/hop**" win-s)))))
+               (detail (conc-fmt-paren (if (null all-wins) nil (string-join all-wins ", "))
+                                       (keep-some (list rss-s)))))
+          (cat "- **Ping-pong " setup-tag ":** "
+               (if pp-leads "Leads at **" "Runs at **")
+               (conc-fmt-ns pp-a) "/hop**" detail ".")))))
 
-  ;; Builds the HTTP/1.1 keep-alive narrative clause for CONCURRENCY_SUMMARY, or nil when absent.
+  ;; Builds Bullet 3 (HTTP/1.1 keep-alive) for CONCURRENCY_SUMMARY, or nil when absent.
   (def- conc-summary-http (conc)
     (let* ((ht-a (get-conc-float conc "http_ka" "alien" "req_per_sec"))
-           (ht-n (get-conc-float conc "http_ka" "node" "req_per_sec"))
            (ht-g (get-conc-float conc "http_ka" "go" "req_per_sec"))
-           (ht-e (get-conc-float conc "http_ka" "erl" "req_per_sec")))
+           (ht-e (get-conc-float conc "http_ka" "erl" "req_per_sec"))
+           (ht-n (get-conc-float conc "http_ka" "node" "req_per_sec")))
       (if (not (pos-f64-p ht-a))
         nil
         (let* ((ht-wins (lfilter-map
@@ -1217,95 +1343,60 @@
                             (if (conc-beats-p ht-a (car pr))
                               (cat "**" (fmt-ratio ht-a (car pr) 2) "** " (cdr pr))
                               nil))
-                          (list (cons ht-n "Node.js") (cons ht-g "Go `net/http`") (cons ht-e "Erlang"))))
-               (win-s (if (null ht-wins) ""
-                        (cat " (" (join-oxford ht-wins)
-                             " with full actor-per-connection isolation)"))))
-          (cat "delivers **" (conc-fmt-rps ht-a) "** on HTTP/1.1 keep-alive" win-s)))))
+                          (list (cons ht-g "Go `net/http`") (cons ht-e "Erlang") (cons ht-n "Node.js"))))
+               (win-s (if (null ht-wins) "" (cat " (" (string-join ht-wins ", ") ")"))))
+          (cat "- **HTTP/1.1 keep-alive:** Delivers **" (conc-fmt-rps ht-a) "**" win-s
+               " with actor-per-connection isolation.")))))
 
-  ;; Builds the combined ring and churn narrative clause for CONCURRENCY_SUMMARY, or nil when both are absent.
-  (def- conc-summary-ring-churn (conc)
+  ;; Formats the ring segment for CONCURRENCY_SUMMARY, or nil when ring is absent.
+  (def- conc-summary-ring-seg (conc)
     (let* ((rg-a (get-conc-float conc "ring" "alien" "ns_per_hop"))
            (rg-g (get-conc-float conc "ring" "go" "ns_per_hop"))
-           (rg-e (get-conc-float conc "ring" "erl" "ns_per_hop"))
            (rg-n (get-conc-float conc "ring" "node" "ns_per_hop"))
-           (ch-a (get-conc-float conc "churn" "alien" "us_per_actor"))
+           (rg-e (get-conc-float conc "ring" "erl" "ns_per_hop")))
+      (if (not (pos-f64-p rg-a))
+        nil
+        (let* ((vs-go (cond
+                        ((conc-beats-p rg-g rg-a) (cat "**" (ml-fmt-x2 (f64/ rg-g rg-a)) "** Go"))
+                        ((and (pos-f64-p rg-g) (f64> rg-g rg-a)) "matching Go")
+                        ((and (pos-f64-p rg-g) (f64-ge rg-a rg-g))
+                         (let ((pct (f64* (f64/ (f64- rg-a rg-g) rg-g) 100.0)))
+                           (if (and (f64-finite-p pct) (f64-le pct 50.5))
+                             (let ((gap (round-even-int pct)))
+                               (cond
+                                 ((= gap 0) "matching Go")
+                                 ((and (>= gap 1) (<= gap 50)) (cat "within " (str gap) "% of Go"))
+                                 (t nil)))
+                             nil)))
+                        (t nil)))
+               (vs-n (if (conc-beats-p rg-n rg-a) (cat "**" (ml-fmt-x2 (f64/ rg-n rg-a)) "** Node.js") nil))
+               (vs-e (if (conc-beats-p rg-e rg-a) (cat "**" (ml-fmt-x2 (f64/ rg-e rg-a)) "** Erlang") nil))
+               (bits (keep-some (list vs-go vs-n vs-e))))
+          (cat "`ring` at **" (conc-fmt-ns rg-a) "/hop**"
+               (if (null bits) "" (cat " (" (string-join bits ", ") ")")))))))
+
+  ;; Formats the churn segment for CONCURRENCY_SUMMARY, or nil when churn is absent.
+  (def- conc-summary-churn-seg (conc)
+    (let* ((ch-a (get-conc-float conc "churn" "alien" "us_per_actor"))
            (ch-e (get-conc-float conc "churn" "erl" "us_per_actor"))
            (ch-c (get-conc-float conc "churn" "c" "us_per_actor"))
-           (ch-r (get-conc-float conc "churn" "rust" "us_per_actor"))
-           (rg-beats-erl (and (pos-f64-p rg-a) (pos-f64-p rg-e)
-                              (f64> (round-even-f64 rg-e 1) (round-even-f64 rg-a 1))))
-           (rg-beats-node (and (pos-f64-p rg-a) (pos-f64-p rg-n) (conc-beats-p rg-n rg-a)))
-           (ch-beats-erl (and (pos-f64-p ch-a) (pos-f64-p ch-e)
-                              (f64> (round-even-f64 ch-e 2) (round-even-f64 ch-a 2))))
-           (rc-has-rg (pos-f64-p rg-a))
-           (rc-has-ch (pos-f64-p ch-a))
-           (erl-in-verb (cond
-                          ((and rc-has-rg rc-has-ch) (and rg-beats-erl ch-beats-erl))
-                          (rc-has-rg rg-beats-erl)
-                          (rc-has-ch ch-beats-erl)
-                          (t nil)))
-           (rg-part (if rc-has-rg
-                      (let* ((vs-erl (if rg-beats-erl
-                                       (cat "`" (fmt1 rg-a) "` vs "
-                                            (if erl-in-verb "" "Erlang ")
-                                            "`" (fmt1 rg-e) " ns/hop`")
-                                       (cat "`" (fmt1 rg-a) " ns/hop`")))
-                             (vs-node (if rg-beats-node
-                                        (cat ", **" (conc-fmt-speedup rg-n rg-a) "** faster than Node.js")
-                                        ""))
-                             (vs-go (cond
-                                      ((conc-beats-p rg-g rg-a)
-                                       (cat ", **" (conc-fmt-speedup rg-g rg-a) "** faster than Go"))
-                                      ((and (pos-f64-p rg-g) (f64> rg-g rg-a))
-                                       ", matching Go")
-                                      ((and (pos-f64-p rg-g) (f64-ge rg-a rg-g))
-                                       (let ((pct (f64* (f64/ (f64- rg-a rg-g) rg-g) 100.0)))
-                                         (if (and (f64-finite-p pct) (f64-le pct 50.5))
-                                           (let ((gap (round-even-int pct)))
-                                             (cond
-                                               ((= gap 0) ", matching Go")
-                                               ((and (>= gap 1) (<= gap 50))
-                                                (cat ", within " (str gap) "% of Go"))
-                                               (t "")))
-                                           "")))
-                                      (t ""))))
-                        (cat "`ring` (" vs-erl vs-node vs-go ")"))
-                      nil))
-           (ch-part (if rc-has-ch
-                      (let* ((vs-erl (if ch-beats-erl
-                                       (cat "`" (fmt2 ch-a) "` vs "
-                                            (if erl-in-verb "" "Erlang ")
-                                            "`" (fmt2 ch-e) " us/actor`")
-                                       (cat "`" (fmt2 ch-a) " us/actor`")))
-                             (c-win (and (pos-f64-p ch-c)
-                                         (let ((r (f64/ ch-c ch-a)))
-                                           (and (f64-finite-p r) (f64-ge r 1.051) (f64< r 1.0e9)))))
-                             (r-win (and (pos-f64-p ch-r)
-                                         (let ((r (f64/ ch-r ch-a)))
-                                           (and (f64-finite-p r) (f64-ge r 1.051) (f64< r 1.0e9)))))
-                             (vs-cr (cond
-                                      ((and c-win r-win)
-                                       (let* ((lo-s (fmt1 (f64/ (f64-min ch-c ch-r) ch-a)))
-                                              (hi-s (fmt1 (f64/ (f64-max ch-c ch-r) ch-a))))
-                                         (if (equal lo-s hi-s)
-                                           (cat ", **" lo-s "x** faster than C/Rust")
-                                           (cat ", **" lo-s "x" (u-ndash) hi-s "x** faster than C/Rust"))))
-                                      (c-win
-                                       (cat ", **" (fmt1 (f64/ ch-c ch-a)) "x** faster than C"))
-                                      (r-win
-                                       (cat ", **" (fmt1 (f64/ ch-r ch-a)) "x** faster than Rust"))
-                                      (t ""))))
-                        (cat "`churn` (" vs-erl vs-cr ")"))
-                      nil)))
-      (cond
-        ((and rc-has-rg rc-has-ch)
-         (cat (if erl-in-verb "beats Erlang on both " "runs ") rg-part " and " ch-part))
-        (rc-has-rg (cat (if erl-in-verb "beats Erlang on " "runs ") rg-part))
-        (rc-has-ch (cat (if erl-in-verb "beats Erlang on " "runs ") ch-part))
-        (t nil))))
+           (ch-r (get-conc-float conc "churn" "rust" "us_per_actor")))
+      (if (not (pos-f64-p ch-a))
+        nil
+        (let* ((vs-e (if (conc-beats-p ch-e ch-a) (cat "**" (ml-fmt-x2 (f64/ ch-e ch-a)) "** Erlang") nil))
+               (vs-cr (conc-cr-span ch-a ch-c ch-r t))
+               (bits (keep-some (list vs-e vs-cr))))
+          (cat "`churn` at **" (conc-fmt-us ch-a) "/actor**"
+               (if (null bits) "" (cat " (" (string-join bits ", ") ")")))))))
 
-  ;; Builds the fanout scalability narrative clause for CONCURRENCY_SUMMARY, or nil when absent.
+  ;; Builds Bullet 2 (ring and actor churn) for CONCURRENCY_SUMMARY, or nil when both are absent.
+  (def- conc-summary-ring-churn (conc)
+    (let ((segs (keep-some (list (conc-summary-ring-seg conc) (conc-summary-churn-seg conc)))))
+      (if (null segs)
+        nil
+        (cat "- **Ring & actor churn:** " (string-join segs "; ") "."))))
+
+  ;; Builds Bullet 4 (fanout scalability) for CONCURRENCY_SUMMARY, or nil when absent.
   (def- conc-summary-fanout (conc workers)
     (let* ((fn-n (get-conc-nonneg-int conc "fanout" "alien" "n"))
            (fn-kpa-a (get-conc-float conc "fanout" "alien" "kb_per_actor"))
@@ -1320,40 +1411,33 @@
                       nil)))
       (if (not (pos-int-p fn-n))
         nil
-        (let* ((os-clause
-                 (cond
-                   ((and (pos-int-p fn-c-os) (pos-int-p fn-r-os))
-                    (if (= fn-c-os fn-r-os)
-                      (cat "where C/Rust hit OS-thread limits at `" (s/fmt-commas fn-c-os) "`")
-                      (cat "where C/Rust hit OS-thread limits at `"
-                           (s/fmt-commas fn-c-os) "`/`" (s/fmt-commas fn-r-os) "`")))
-                   ((pos-int-p fn-c-os)
-                    (cat "where C hits OS-thread limits at `" (s/fmt-commas fn-c-os) "`"))
-                   ((pos-int-p fn-r-os)
-                    (cat "where Rust hits OS-thread limits at `" (s/fmt-commas fn-r-os) "`"))
-                   (t nil)))
+        (let* ((kpa-s (if (pos-f64-p fn-kpa-a) (cat " at `" (fmt2 fn-kpa-a) " KB/actor`") ""))
                (rss-clause
                  (cond
                    ((and (pos-f64-p fn-kpa-a) (pos-f64-p fn-kpa-g) (pos-f64-p fn-kpa-n) (pos-f64-p fn-kpa-e))
-                    (cat "Go, Node.js, and Erlang use `" (fmt2 fn-kpa-g) "`, `"
-                         (fmt2 fn-kpa-n) "`, and `" (fmt2 fn-kpa-e)
-                         " KB/actor` vs Alien's `" (fmt2 fn-kpa-a) " KB/actor` guarded stacks"))
+                    (cat "vs Go `" (fmt2 fn-kpa-g) "`, Node.js `" (fmt2 fn-kpa-n)
+                         "`, Erlang `" (fmt2 fn-kpa-e) " KB/actor`"))
                    ((and (pos-f64-p fn-kpa-a) (pos-f64-p fn-kpa-g) (pos-f64-p fn-kpa-e))
-                    (cat "Go and Erlang use `" (fmt2 fn-kpa-g) "` and `"
-                         (fmt2 fn-kpa-e) " KB/actor` vs Alien's `" (fmt2 fn-kpa-a)
-                         " KB/actor` guarded stacks"))
+                    (cat "vs Go `" (fmt2 fn-kpa-g) "`, Erlang `" (fmt2 fn-kpa-e) " KB/actor`"))
                    (t nil)))
-               (fn-paren
+               (os-clause
                  (cond
-                   ((and (not (null os-clause)) (not (null rss-clause)))
-                    (cat " (" os-clause ", while " rss-clause ")"))
-                   ((not (null os-clause)) (cat " (" os-clause ")"))
-                   ((not (null rss-clause)) (cat " (" rss-clause ")"))
-                   (t ""))))
-          (cat "scales to `" (s/fmt-commas fn-n) "` simultaneously live actors on "
-               (str workers) " workers" fn-paren)))))
+                   ((and (pos-int-p fn-c-os) (pos-int-p fn-r-os))
+                    (if (= fn-c-os fn-r-os)
+                      (cat "C/Rust hit OS-thread limits at `" (s/fmt-commas fn-c-os) "`")
+                      (cat "C/Rust hit OS-thread limits at `"
+                           (s/fmt-commas fn-c-os) "`/`" (s/fmt-commas fn-r-os) "`")))
+                   ((pos-int-p fn-c-os)
+                    (cat "C hits OS-thread limits at `" (s/fmt-commas fn-c-os) "`"))
+                   ((pos-int-p fn-r-os)
+                    (cat "Rust hits OS-thread limits at `" (s/fmt-commas fn-r-os) "`"))
+                   (t nil)))
+               (parens (keep-some (list rss-clause os-clause)))
+               (p-str (if (null parens) "" (cat " (" (string-join parens "; ") ")"))))
+          (cat "- **Fanout scale-up:** Scales to `" (s/fmt-commas fn-n) "` live actors on "
+               (str workers) " workers" kpa-s p-str ".")))))
 
-  ;; Builds the CONCURRENCY_SUMMARY narrative paragraph shared by README.md and docs/benchmarks.md.
+  ;; Builds the mobile-friendly bulleted CONCURRENCY_SUMMARY shared by README.md and docs/benchmarks.md.
   (def build-concurrency-summary (conc)
     (let* ((meta (j/jget-map conc "meta" (map)))
            (workers-v (valid-nonneg-int (jget-raw meta "workers")))
@@ -1361,16 +1445,20 @@
            (runs-v (valid-nonneg-int (jget-raw meta "runs_per_cell")))
            (runs (if (pos-int-p runs-v) runs-v 3))
            (chk-ok (conc-checksums-verified-p conc))
-           (clauses (keep-some (list (conc-summary-pingpong conc)
-                                     (conc-summary-http conc)
-                                     (conc-summary-ring-churn conc)
-                                     (conc-summary-fanout conc workers)))))
-      (if (null clauses)
+           (setup-inner (cat "`W=" (str workers) "` workers, median of " (str runs) " runs"
+                             (if chk-ok ", verified checksums" "")))
+           (setup-tag (cat "(" setup-inner ")"))
+           (b-pp (conc-summary-pingpong conc setup-tag))
+           (rest (keep-some (list (conc-summary-ring-churn conc)
+                                  (conc-summary-http conc)
+                                  (conc-summary-fanout conc workers))))
+           (bullets (cond
+                      ((not (null b-pp)) (cons b-pp rest))
+                      ((not (null rest)) (cons (cat "- **Setup:** " setup-inner ".") rest))
+                      (t nil))))
+      (if (null bullets)
         "Concurrency benchmark summary is unavailable (run `./bench/acr/conc_bench/run_conc_bench.sh` to populate)."
-        (cat "On `W=" (str workers) "` workers (median of " (str runs)
-             " runs, zero external packages"
-             (if chk-ok ", verified identical checksums" "")
-             "), Alien ACR (`--acr -O2`) " (join-oxford clauses) "."))))
+        (string-join bullets "\n"))))
 
   ;; Checks whether language lk has a measured metric (or fanout OS-thread-limit record) on workload spec sp.
   (def- conc-spec-lang-present-p (conc sp lk)
@@ -1456,7 +1544,37 @@
            (parts (keep-some (list lead-seg m-str))))
       (if (null parts) "" (cat " (" (string-join parts "; ") ")"))))
 
-  ;; Builds the auto-generated HIGHLIGHTS_CONC bullet for README.md from bench/acr/conc_bench/results.json.
+  ;; Accumulates Alien-vs-peer win ratios across specs, returning "Label **lo-hi**" only when Alien wins every comparable workload.
+  (def- conc-peer-win-loop (conc specs peer wins losses ratios)
+    (if (null specs)
+      (if (and (> wins 0) (= losses 0) (not (null ratios)))
+        (ml-fmt-ratio-range ratios)
+        nil)
+      (let* ((sp (car specs))
+             (wkey (at sp 0))
+             (fkey (at sp 1))
+             (hi (at sp 2))
+             (skip-os (at sp 3))
+             (al-res (get-conc-result conc wkey "alien"))
+             (ov-res (get-conc-result conc wkey peer))
+             (al-os (and skip-os (eq (jget-bool-tri al-res "os_thread_limit") 'true)))
+             (ov-os (and skip-os (eq (jget-bool-tri ov-res "os_thread_limit") 'true)))
+             (av (if al-os nil (get-conc-float conc wkey "alien" fkey)))
+             (ov (if ov-os nil (get-conc-float conc wkey peer fkey))))
+        (if (and (pos-f64-p av) (pos-f64-p ov))
+          (let ((beats (if hi (conc-beats-p av ov) (conc-beats-p ov av)))
+                (r (if hi (f64/ av ov) (f64/ ov av))))
+            (if (and beats (f64-finite-p r) (f64< r 1.0e9))
+              (conc-peer-win-loop conc (cdr specs) peer (fx+ wins 1) losses (cons r ratios))
+              (conc-peer-win-loop conc (cdr specs) peer wins (fx+ losses 1) ratios)))
+          (conc-peer-win-loop conc (cdr specs) peer wins losses ratios)))))
+
+  ;; Formats a concise peer win-range clause like "Go **1.2x-2.8x**" when Alien sweeps all comparable ACR workloads.
+  (def- conc-peer-win-range (conc specs peer label)
+    (let ((span (conc-peer-win-loop conc specs peer 0 0 nil)))
+      (if (null span) nil (cat label " **" span "**"))))
+
+  ;; Builds the concise auto-generated HIGHLIGHTS_CONC bullet for README.md (<= 220 chars).
   (def build-highlights-conc (conc)
     (let* ((specs (list (vec "pingpong" "ns_per_hop" nil nil "`pingpong`")
                         (vec "ring" "ns_per_hop" nil nil "`ring`")
@@ -1469,43 +1587,42 @@
            (trailed (at tally 2))
            (measured (at tally 3))
            (lcnt (conc-count-langs conc measured (list "alien" "go" "erl" "node" "c" "rust") 0))
-           (bench-noun (if (= tot 1) "concurrency benchmark" "concurrency benchmarks"))
            (lang-s (if (> lcnt 1) (cat " across " (str lcnt) " languages") ""))
            (pp-a (get-conc-float conc "pingpong" "alien" "ns_per_hop"))
            (ht-a (get-conc-float conc "http_ka" "alien" "req_per_sec"))
            (fn-n (get-conc-nonneg-int conc "fanout" "alien" "n"))
-           (fn-kpa (get-conc-float conc "fanout" "alien" "kb_per_actor"))
-           (m-parts (keep-some
-                      (list
-                        (if (pos-f64-p pp-a) (cat "**" (conc-fmt-ns pp-a) "/hop** ping-pong") nil)
-                        (if (pos-f64-p ht-a) (cat "**" (conc-fmt-rps ht-a) "** HTTP/1.1 keep-alive") nil)
-                        (if (pos-int-p fn-n)
-                          (cat "**" (s/fmt-commas fn-n) "** live actors"
-                               (if (pos-f64-p fn-kpa) (cat " at **" (fmt2 fn-kpa) " KB/actor**") ""))
-                          nil))))
-           (m-paren (conc-fmt-paren nil m-parts))
-           (tail "unifying zero-copy fork-join (`par-let`/`pmap`/`pfold`), distributed actors, and opt-in ACR networking (TLS 1.3, HTTP/1.1/2/3, QUIC, WebSocket, gRPC, Raft, CRDTs; [Concurrency Guide](docs/concurrency-guide.md), [concurrency benchmarks](#1-language)).")
-           (lead
-             (cond
-               ((and (> tot 0) (= wins tot))
-                (cat "Wins **" (str wins) "/" (str tot) "** " bench-noun lang-s m-paren ", "))
-               ((and (> tot 0) (> wins 0))
-                (let ((t-seg (if (null trailed) nil (cat "trailing on " (join-comma-and trailed)))))
-                  (cat "Wins **" (str wins) "/" (str tot) "** " bench-noun lang-s
-                       (conc-fmt-paren t-seg m-parts) ", ")))
-               ((and (> tot 0) (not (null trailed)))
-                (let ((l-seg (if (> lcnt 1) (cat (str lcnt) " languages") nil)))
-                  (cat "Trails on " (join-comma-and trailed) " across " (str tot) " " bench-noun
-                       (conc-fmt-paren l-seg m-parts) ", ")))
-               ((> tot 0)
-                (cat "Matches baselines on **" (str tot) "** " bench-noun lang-s m-paren ", "))
-               ((not (null m-parts))
-                (cat "Runs ACR green actors" m-paren ", "))
-               (t "Unifies "))))
-      (if (equal lead "Unifies ")
-        (cat "- **Lock-Free Parallelism & Green Actors (`--acr`)**: " lead
-             (sub tail 9 (len tail)))
-        (cat "- **Lock-Free Parallelism & Green Actors (`--acr`)**: " lead tail))))
+           (m-core (keep-some
+                     (list (if (pos-f64-p pp-a) (cat "**" (conc-fmt-ns pp-a) "/hop** ping-pong") nil)
+                           (if (pos-f64-p ht-a) (cat "**" (conc-fmt-rps ht-a) "** HTTP/1.1") nil))))
+           (m-parts (if (and (null m-core) (pos-int-p fn-n))
+                      (list (cat "**" (s/fmt-commas fn-n) "** live actors"))
+                      m-core))
+           (peer-wins (keep-some
+                        (list (conc-peer-win-range conc specs "go" "Go")
+                              (conc-peer-win-range conc specs "erl" "Erlang")
+                              (conc-peer-win-range conc specs "node" "Node"))))
+           (beat-seg (if (null peer-wins) nil (cat "beats " (join-comma-and peer-wins))))
+           (m-str (if (null m-parts) nil (string-join m-parts ", ")))
+           (mk-paren (lambda (lead-seg)
+                       (let ((ps (keep-some (list lead-seg m-str beat-seg))))
+                         (if (null ps) "" (cat " (" (string-join ps "; ") ")")))))
+           (pfx "- **Lock-Free Parallelism & Green Actors (`--acr`)**: "))
+      (cond
+        ((and (> tot 0) (= wins tot))
+         (cat pfx "Wins **" (str wins) "/" (str tot) "**" lang-s (funcall mk-paren nil) "."))
+        ((and (> tot 0) (> wins 0))
+         (let ((t-seg (if (null trailed) nil (cat "trailing on " (join-comma-and trailed)))))
+           (cat pfx "Wins **" (str wins) "/" (str tot) "**" lang-s (funcall mk-paren t-seg) ".")))
+        ((and (> tot 0) (not (null trailed)))
+         (cat pfx "Trails on " (join-comma-and trailed) " across " (str tot)
+              (if (= tot 1) " benchmark" " benchmarks") (funcall mk-paren nil) "."))
+        ((> tot 0)
+         (cat pfx "Matches baselines on **" (str tot) "**"
+              (if (= tot 1) " benchmark" " benchmarks") lang-s (funcall mk-paren nil) "."))
+        ((not (null m-parts))
+         (cat pfx "Runs ACR green actors" (funcall mk-paren nil) "."))
+        (t
+         (cat pfx "Unifies zero-copy fork-join (`par-let`/`pmap`/`pfold`), green actors, and ACR networking ([Concurrency Guide](docs/concurrency-guide.md)).")))))
 
   ;; ===========================================================================
   ;; Markdown Builders (11-12): Alien-ML Benchmark Tables & Summary
@@ -1518,6 +1635,7 @@
       ((= bytes 0) "0 B")
       ((< bytes 1024) (cat (s/fmt-commas bytes) " B"))
       ((< bytes 10240) (cat (fmt1 (f64/ (int->finite-f64 bytes) 1024.0)) " KiB"))
+      ((null (int->finite-f64-opt bytes)) (cat (fmt-int-compact bytes) " B"))
       (t (ml-fmt-mib (bytes-to-mib bytes)))))
 
   ;; Wraps cell text in Markdown bold markers when cond is true and text is not "n/a".
@@ -1550,7 +1668,7 @@
              (cond
                ((not (null cx0)) cx0)
                ((and (pos-int-p lb) (pos-int-p fp32-b))
-                (f64/ (int->finite-f64 fp32-b) (int->finite-f64 lb)))
+                (safe-int-ratio fp32-b lb))
                (t nil)))
            (tps-win (conc-near-p tps best-tps))
            (stor-win (and (pos-int-p lb) (pos-int-p min-lb) (pos-int-p fp32-b)
@@ -1560,7 +1678,9 @@
                      (cat (fmt2 ttft) " ms TTFT / " (fmt2 tpot) " ms TPOT (" tps-str ")")
                      "n/a"))
            (stor (if (pos-int-p lb)
-                   (let* ((kbs (ml-fmt-kib lb))
+                   (let* ((kbs (if (null (int->finite-f64-opt lb))
+                                 (cat (fmt-int-compact lb) " B")
+                                 (ml-fmt-kib lb)))
                           (raw (if (and (pos-f64-p cx) (f64< cx 1.0e9))
                                  (cat kbs " (" (fmt2 cx) "x)")
                                  kbs)))
@@ -1569,7 +1689,11 @@
            (note2 (cond
                     ((not (null note)) note)
                     ((and (pos-int-p lb) (pos-int-p fp32-b) (< lb fp32-b))
-                     (let ((pct (fmt-pct-better (int->finite-f64 lb) (int->finite-f64 fp32-b))))
+                     (let* ((lbf (int->finite-f64-opt lb))
+                            (fpf (int->finite-f64-opt fp32-b))
+                            (pct (if (and (not (null lbf)) (not (null fpf)))
+                                   (fmt-pct-better lbf fpf)
+                                   nil)))
                        (if (null pct) "Quantized weights" (cat pct " smaller linear weights"))))
                     (t "n/a"))))
       (cat "| " (ml-bold-if label stor-win) " | " metric " | " stor " | " note2 " |")))
@@ -1615,7 +1739,11 @@
   (def- ml-inf-speedup-cell (base cand win)
     (if (and (pos-f64-p base) (pos-f64-p cand))
       (let ((r (f64/ base cand)))
-        (if win (cat "**" (ml-fmt-x2 r) " faster**") (cat (fmt2 r) "x")))
+        (cond
+          ((or (not (f64-finite-p r)) (not (f64> r 0.0))) "n/a")
+          (win (cat "**" (ml-fmt-x2 r) " faster**"))
+          ((f64-ge (round-even-f64 r 0) 1.0e9) (conc-fmt-sci r "x"))
+          (t (cat (fmt2 r) "x"))))
       "n/a"))
 
   ;; Formats an ML latency cell with optional parenthesized secondary metric (e.g. GFLOP/s or tok/s).
@@ -1834,7 +1962,87 @@
         ((not (null d1)) (cat "With " (string-join d1 ", ") ", "))
         (t ""))))
 
-  ;; Builds the concise factual ML_BENCH_SUMMARY paragraph (Alien-ML vs PyTorch only) for README.md, docs/benchmarks.md, and docs/ML-GUIDE.md.
+  ;; Formats the compact ML hardware/thread/leak parenthetical tag, or "" when all fields are absent.
+  (def- ml-meta-parens (cpu threads zero-leaks)
+    (let* ((p3 (if zero-leaks (list "`0` leaked handles") nil))
+           (p2 (if (not (null threads)) (cons (cat "`" (str threads) "` threads") p3) p3))
+           (parts (if (fx> (len cpu) 0) (cons (cat "`" cpu "`") p2) p2)))
+      (if (null parts) "" (cat " (" (string-join parts ", ") ")"))))
+
+  ;; Builds Bullet 1 (graph compile speed) of ML_BENCH_SUMMARY, or nil when no compile plans won.
+  (def- ml-summary-compile-bullet (c-tally pt-lbl meta-s)
+    (let ((c-valid-n (at c-tally 0))
+          (c-win-n (at c-tally 1))
+          (c-win-pairs (at c-tally 4)))
+      (if (null c-win-pairs)
+        nil
+        (let ((comp-obj (cond
+                          ((and (fx= c-win-n c-valid-n) (fx= c-win-n 1)) "a graph plan")
+                          ((fx= c-win-n c-valid-n) "graph plans")
+                          (t (cat (str c-win-n) " of " (str c-valid-n) " graph plans")))))
+          (cat "- **Graph compile" meta-s ":** Compiles " comp-obj " **"
+               (ml-fmt-ratio-range (ml-pairs-ratios c-win-pairs)) " faster** than " pt-lbl
+               " (" (ml-fmt-ms-range (lmap car c-win-pairs)) " vs "
+               (ml-fmt-ms-range (lmap cdr c-win-pairs)) ").")))))
+
+  ;; Builds Bullet 2 (GEMM and fused RMSNorm+GELU blocks) of ML_BENCH_SUMMARY, or nil when absent.
+  (def- ml-summary-kern-bullet (al-g-ms pt-g-ms al-g-gf pt-g-gf al-fe pt-fe al-ff pt-ff pt-lbl meta-s)
+    (let* ((gemm-r (safe-ratio pt-g-ms al-g-ms))
+           (gemm-s (if (and (not (null gemm-r)) (f64-ge gemm-r 1.05)) (ml-fmt-x2 gemm-r) "n/a"))
+           (gemm-fast (not (equal gemm-s "n/a")))
+           (gemm-par (and (pos-f64-p al-g-ms) (pos-f64-p pt-g-ms)
+                          (not (null gemm-r))
+                          (f64-le al-g-ms (f64* pt-g-ms 1.05))
+                          (f64-le pt-g-ms (f64* al-g-ms 1.05))))
+           (gemm-gf-tag (if (and (pos-f64-p al-g-gf) (pos-f64-p pt-g-gf))
+                          (cat " (`" (fmt0 al-g-gf) "` vs `" (fmt0 pt-g-gf) " GF/s`)")
+                          (cat " (`" (ml-fmt-ms-num al-g-ms) "` vs `" (ml-fmt-ms-num pt-g-ms) " ms`)")))
+           (cl-gemm (cond
+                      (gemm-fast
+                       (cat "`256x256` GEMM **" gemm-s " faster**" gemm-gf-tag))
+                      (gemm-par (cat "at parity with " pt-lbl " on `256x256` GEMM" gemm-gf-tag))
+                      (t nil)))
+           (ff-r (safe-ratio pt-ff al-ff))
+           (ff-s (if (and (conc-beats-p pt-ff al-ff) (not (null ff-r)) (f64-ge ff-r 1.05))
+                   (ml-fmt-x2 ff-r) "n/a"))
+           (fe-r (safe-ratio pt-fe al-fe))
+           (fe-s (if (and (conc-beats-p pt-fe al-fe) (not (null fe-r)) (f64-ge fe-r 1.05))
+                   (ml-fmt-x2 fe-r) "n/a"))
+           (cl-fuse (cond
+                      ((not (equal ff-s "n/a"))
+                       (cat "fused RMSNorm+GELU **" ff-s " faster** (`"
+                            (ml-fmt-ms-num al-ff) "` vs `" (ml-fmt-ms-num pt-ff) " ms`)"))
+                      ((not (equal fe-s "n/a"))
+                       (cat "unfused eager RMSNorm+GELU **" fe-s " faster** (`"
+                            (ml-fmt-ms-num al-fe) "` vs `" (ml-fmt-ms-num pt-fe) " ms`)"))
+                      (t nil)))
+           (clauses (keep-some (list cl-gemm cl-fuse))))
+      (if (null clauses)
+        nil
+        (cat "- **GEMM & fused blocks" meta-s ":** Runs " (ml-join-clauses clauses) "."))))
+
+  ;; Builds Bullet 3 (MiniGPT training step and GPT-2 KV decode) of ML_BENCH_SUMMARY, or nil when absent.
+  (def- ml-summary-train-bullet (al-step pt-step al-kv pt-kv meta-s)
+    (let* ((step-r (safe-ratio pt-step al-step))
+           (step-s (if (and (conc-beats-p pt-step al-step) (not (null step-r)) (f64-ge step-r 1.05))
+                     (ml-fmt-x2 step-r) "n/a"))
+           (cl-step (if (not (equal step-s "n/a"))
+                      (cat "MiniGPT training step **" step-s
+                           " faster** (`" (ml-fmt-ms-num al-step) "` vs `" (ml-fmt-ms-num pt-step) " ms`)")
+                      nil))
+           (kv-r (safe-ratio pt-kv al-kv))
+           (kv-s (if (and (conc-beats-p pt-kv al-kv) (not (null kv-r)) (f64-ge kv-r 1.05))
+                   (ml-fmt-x2 kv-r) "n/a"))
+           (cl-kv (if (not (equal kv-s "n/a"))
+                    (cat "GPT-2 KV decode **" kv-s
+                         " faster** (`" (ml-fmt-ms-num al-kv) "` vs `" (ml-fmt-ms-num pt-kv) " ms/tok`)")
+                    nil))
+           (clauses (keep-some (list cl-step cl-kv))))
+      (if (null clauses)
+        nil
+        (cat "- **Training & KV decode" meta-s ":** Runs " (ml-join-clauses clauses) "."))))
+
+  ;; Builds the mobile-friendly bulleted ML_BENCH_SUMMARY (Alien-ML vs PyTorch) for README.md, docs/benchmarks.md, and docs/ML-GUIDE.md.
   (def build-ml-summary (ml)
     (let-ml-train ml
       ((al-c1 pt-c1 "cold_compile_plan" "first_cold_ms")
@@ -1853,48 +2061,14 @@
              (pt-ver (get-ml-meta-str ml "pytorch_version" ""))
              (pt-lbl (if (fx> (len pt-ver) 0) (cat "PyTorch `" pt-ver "`") "PyTorch"))
              (zero-leaks (ml-zero-leaks-p ml))
+             (meta-s (ml-meta-parens cpu threads zero-leaks))
              (c-tally (ml-p2-tally-loop (list (cons al-c1 pt-c1) (cons al-cm pt-cm) (cons al-fc pt-fc)) 0 0 0 0 nil))
-             (c-valid-n (at c-tally 0))
-             (c-win-n (at c-tally 1))
-             (c-win-pairs (at c-tally 4))
-             (cl-comp (if (not (null c-win-pairs))
-                        (let ((comp-obj
-                                (cond
-                                  ((and (fx= c-win-n c-valid-n) (fx= c-win-n 1)) "a graph plan")
-                                  ((fx= c-win-n c-valid-n) "graph plans")
-                                  (t (cat (str c-win-n) " of " (str c-valid-n) " graph plans")))))
-                          (cat "compiles " comp-obj " **" (ml-fmt-ratio-range (ml-pairs-ratios c-win-pairs))
-                               " faster** than " pt-lbl " (" (ml-fmt-ms-range (lmap car c-win-pairs))
-                               " vs " (ml-fmt-ms-range (lmap cdr c-win-pairs)) ")"))
-                        nil))
-             (cl-step (if (and (conc-beats-p pt-step al-step) (f64-ge (f64/ pt-step al-step) 1.05))
-                        (cat "runs the MiniGPT training step **" (ml-fmt-x2 (f64/ pt-step al-step))
-                             " faster** (`" (ml-fmt-ms-num al-step) "` vs `" (ml-fmt-ms-num pt-step) " ms`)")
-                        nil))
-             (ff-wins (and (conc-beats-p pt-ff al-ff) (f64-ge (f64/ pt-ff al-ff) 1.05)))
-             (fe-wins (and (conc-beats-p pt-fe al-fe) (f64-ge (f64/ pt-fe al-fe) 1.05)))
-             (cl-fuse (cond
-                        (ff-wins
-                         (cat "runs fused RMSNorm+GELU **" (ml-fmt-x2 (f64/ pt-ff al-ff)) " faster** (`"
-                              (ml-fmt-ms-num al-ff) "` vs `" (ml-fmt-ms-num pt-ff) " ms`)"))
-                        (fe-wins
-                         (cat "runs unfused eager RMSNorm+GELU **" (ml-fmt-x2 (f64/ pt-fe al-fe)) " faster** (`"
-                              (ml-fmt-ms-num al-fe) "` vs `" (ml-fmt-ms-num pt-fe) " ms`)"))
-                        (t nil)))
-             (gemm-fast (and (pos-f64-p al-g-ms) (pos-f64-p pt-g-ms) (f64-ge (f64/ pt-g-ms al-g-ms) 1.05)))
-             (gemm-par (and (pos-f64-p al-g-ms) (pos-f64-p pt-g-ms)
-                            (f64-le al-g-ms (f64* pt-g-ms 1.05))
-                            (f64-le pt-g-ms (f64* al-g-ms 1.05))))
-             (gemm-gf-tag (if (and (pos-f64-p al-g-gf) (pos-f64-p pt-g-gf))
-                            (cat " (`" (fmt0 al-g-gf) "` vs `" (fmt0 pt-g-gf) " GF/s`)")
-                            (cat " (`" (ml-fmt-ms-num al-g-ms) "` vs `" (ml-fmt-ms-num pt-g-ms) " ms`)")))
-             (cl-gemm (cond
-                        (gemm-fast
-                         (cat "runs `256x256` single GEMM **" (ml-fmt-x2 (f64/ pt-g-ms al-g-ms))
-                              " faster**" gemm-gf-tag))
-                        (gemm-par (cat "matches " pt-lbl " on `256x256` single GEMM" gemm-gf-tag))
-                        (t nil)))
-             (train-clauses (keep-some (list cl-comp cl-step cl-fuse cl-gemm)))
+             (b-comp (ml-summary-compile-bullet c-tally pt-lbl meta-s))
+             (b-kern (ml-summary-kern-bullet al-g-ms pt-g-ms al-g-gf pt-g-gf al-fe pt-fe al-ff pt-ff pt-lbl
+                       (if (null b-comp) meta-s "")))
+             (b-train (ml-summary-train-bullet al-step pt-step al-kv pt-kv
+                        (if (and (null b-comp) (null b-kern)) meta-s "")))
+             (bullets (keep-some (list b-comp b-kern b-train)))
              (all-vals (list al-c1 pt-c1 al-cm pt-cm al-fc pt-fc al-fe pt-fe al-ff pt-ff
                              al-g-ms pt-g-ms al-gb-ms pt-gb-ms al-kv pt-kv al-step pt-step
                              al-g-gf pt-g-gf))
@@ -1904,9 +2078,9 @@
         (cond
           ((not has-any)
            "ML benchmark summary is unavailable (run `bench/ml` to populate).")
-          ((null train-clauses)
+          ((null bullets)
            (cat prefix "Alien-ML benchmarks ran with no speedups over " pt-lbl "; see the chart above for full per-workload numbers."))
-          (t (cat prefix "Alien-ML " (ml-join-clauses train-clauses) "."))))))
+          (t (string-join bullets "\n"))))))
 
   ;; Builds the Alien-only quantized inference summary block (ML_INFER_SUMMARY) for docs/ML-GUIDE.md and docs/benchmarks.md.
   (def build-ml-infer-summary (ml)
@@ -1933,11 +2107,17 @@
            (inf-parts
              (keep-some
                (list
-                 (if (and (pos-int-p b-fp32) (pos-int-p b-q4) (> b-fp32 b-q4))
-                   (cat "shrinks linear weights by **"
-                        (fmt1 (f64/ (int->finite-f64 b-fp32) (int->finite-f64 b-q4)))
-                        "x** with `Q4_G32` (`" (ml-fmt-kib b-q4) "` vs `" (ml-fmt-kib b-fp32) "`)")
-                   nil)
+                 (let ((q4-r (safe-int-ratio b-fp32 b-q4)))
+                   (if (and (pos-int-p b-fp32) (pos-int-p b-q4) (> b-fp32 b-q4)
+                            (not (null q4-r)) (f64-ge q4-r 1.05))
+                     (cat "shrinks linear weights by **"
+                          (fmt1 q4-r)
+                          "x** with `Q4_G32` (`"
+                          (if (null (int->finite-f64-opt b-q4)) (cat (fmt-int-compact b-q4) " B") (ml-fmt-kib b-q4))
+                          "` vs `"
+                          (if (null (int->finite-f64-opt b-fp32)) (cat (fmt-int-compact b-fp32) " B") (ml-fmt-kib b-fp32))
+                          "`)")
+                     nil))
                  (if (conc-beats-p rc-cold rc-warm)
                    (cat "accelerates warm TTFT by **" (ml-fmt-x2 (f64/ rc-cold rc-warm))
                         "** with radix prefix caching (`" (fmt2 rc-warm) "` vs `" (fmt2 rc-cold) " ms`)")
@@ -1987,22 +2167,19 @@
            (be-part (if (fx> (len be) 0) (cat " (" be ")") "")))
       (cat "**vs PyTorch" ver-part be-part ":**")))
 
-  ;; Formats one lower-is-better Alien-vs-PyTorch headline clause using conc-beats-p, or nil when absent or extreme.
-  (def- ml-headline-item (al pt label)
-    (if (and (pos-f64-p al) (pos-f64-p pt))
-      (let ((r-al (f64/ pt al))
-            (r-pt (f64/ al pt)))
-        (cond
-          ((conc-beats-p pt al)
-           (cat (ml-fmt-x2 r-al) " faster " label))
-          ((conc-beats-p al pt)
-           (cat "PyTorch " (ml-fmt-x2 r-pt) " faster on " label))
-          ((and (f64-finite-p r-al) (f64-finite-p r-pt) (f64< r-al 1.0051) (f64< r-pt 1.0051))
-           (cat "parity on " label))
-          (t nil)))
-      nil))
+  ;; Joins short category labels with commas and an ampersand: "A", "A & B", or "A, B & C".
+  (def- ml-join-amp (parts)
+    (cond
+      ((null parts) "")
+      ((null (cdr parts)) (car parts))
+      ((null (cddr parts)) (cat (car parts) " & " (cadr parts)))
+      (t (cat (string-join (list-init parts) ", ") " & " (list-last parts)))))
 
-  ;; Builds the compact single-line ML_HEADLINE callout vs PyTorch for the README Alien-ML section.
+  ;; Tests whether at least one (alien . pytorch) pair in pairs records an Alien win via conc-beats-p.
+  (def- ml-cat-won-p (pairs)
+    (> (at (ml-p2-tally-loop pairs 0 0 0 0 nil) 1) 0))
+
+  ;; Builds the tight single-line range ML_HEADLINE callout vs PyTorch for README.md (<= 190 chars).
   (def build-ml-headline (ml)
     (let-ml-train ml
       ((al-g pt-g "gemm_f32_256" "median_ms")
@@ -2011,22 +2188,52 @@
        (al-ff pt-ff "fused_rmsnorm_gelu_block" "fused_median_ms")
        (al-kv pt-kv "gpt2_kv_decode" "kv_ms_per_tok")
        (al-st pt-st "minigpt_step_small" "median_ms")
-       (al-c1 pt-c1 "cold_compile_plan" "first_cold_ms"))
+       (al-c1 pt-c1 "cold_compile_plan" "first_cold_ms")
+       (al-cm pt-cm "cold_compile_plan" "median_ms")
+       (al-fc pt-fc "fused_rmsnorm_gelu_block" "compile_ms"))
       (let* ((lead (ml-headline-lead ml))
-             (it-gb (ml-headline-item al-gb pt-gb "batch-8 GEMM"))
-             (it-fe (ml-headline-item al-fe pt-fe "eager RMSNorm+GELU block"))
-             (items
-               (keep-some
-                 (list
-                   (ml-headline-item al-g pt-g (if (null it-gb) "GEMM" "single GEMM"))
-                   it-gb
-                   it-fe
-                   (ml-headline-item al-ff pt-ff (if (null it-fe) "fused RMSNorm+GELU block" "fused block"))
-                   (ml-headline-item al-kv pt-kv "GPT-2 KV decode")
-                   (ml-headline-item al-st pt-st "MiniGPT train step")
-                   (ml-headline-item al-c1 pt-c1 "cold graph-plan compile")))))
-        (if (null items)
+             (gemm-ps (list (cons al-g pt-g) (cons al-gb pt-gb)))
+             (fuse-ps (list (cons al-fe pt-fe) (cons al-ff pt-ff)))
+             (kv-ps (list (cons al-kv pt-kv)))
+             (st-ps (list (cons al-st pt-st)))
+             (rt-tally (ml-p2-tally-loop (append gemm-ps (append fuse-ps (append kv-ps st-ps))) 0 0 0 0 nil))
+             (rt-tot (at rt-tally 0))
+             (rt-wins (at rt-tally 1))
+             (rt-win-ps (at rt-tally 4))
+             (cats (keep-some
+                     (list (if (ml-cat-won-p gemm-ps) "GEMM" nil)
+                           (if (ml-cat-won-p fuse-ps) "fused blocks" nil)
+                           (if (ml-cat-won-p kv-ps) "KV decode" nil)
+                           (if (ml-cat-won-p st-ps) "MiniGPT" nil))))
+             (rt-seg (cond
+                       ((and (> rt-wins 0) (fx= rt-wins rt-tot))
+                        (cat "**" (ml-fmt-ratio-range-2 (ml-pairs-ratios rt-win-ps))
+                             " faster** across " (ml-join-amp cats)))
+                       ((> rt-wins 0)
+                        (cat "**" (ml-fmt-ratio-range-2 (ml-pairs-ratios rt-win-ps))
+                             " faster** on " (str rt-wins) "/" (str rt-tot)
+                             " ops (" (ml-join-amp cats) ")"))
+                       ((> rt-tot 0)
+                        (cat "parity or trailing on " (str rt-tot)
+                             (if (= rt-tot 1) " runtime op" " runtime ops")))
+                       (t nil)))
+             (c-tally (ml-p2-tally-loop (list (cons al-c1 pt-c1) (cons al-cm pt-cm) (cons al-fc pt-fc)) 0 0 0 0 nil))
+             (c-tot (at c-tally 0))
+             (c-wins (at c-tally 1))
+             (c-win-ps (at c-tally 4))
+             (c-seg (cond
+                      ((and (> c-wins 0) (fx= c-wins c-tot))
+                       (cat "**" (ml-fmt-ratio-range (ml-pairs-ratios c-win-ps)) " faster** graph compile"))
+                      ((> c-wins 0)
+                       (cat "**" (ml-fmt-ratio-range (ml-pairs-ratios c-win-ps))
+                            " faster** on " (str c-wins) "/" (str c-tot) " compile plans"))
+                      ((and (= rt-tot 0) (> c-tot 0))
+                       (cat "parity or trailing on " (str c-tot)
+                            (if (= c-tot 1) " compile plan" " compile plans")))
+                      (t nil)))
+             (segs (keep-some (list rt-seg c-seg))))
+        (if (null segs)
           (cat lead " Benchmark results unavailable (run `bench/ml` to populate; [details](#5-machine-learning-alien-ml)).")
-          (cat lead " " (string-join items ", ") " ([details](#5-machine-learning-alien-ml)).")))))
+          (cat lead " " (string-join segs "; ") " ([details](#5-machine-learning-alien-ml)).")))))
 
 )
