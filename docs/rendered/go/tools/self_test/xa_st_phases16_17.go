@@ -3526,9 +3526,9 @@ func xatP16eRejectCasesAt(optFlag any, optLbl any) any {
 		},
 		[]any{
 			alCat("p16e_rej_parlet_capu_", optLbl),
-			"(def f ((v !vec)) (par-let ((a (at v 0)) (b 1)) (+ a b)))\n",
+			"(def f ((v !vec)) (par-let ((a (len (list v))) (b 1)) (+ a b)))\n",
 			[]any{optFlag},
-			[]any{"Uniqueness error"},
+			[]any{"cannot consume or update the outer unique variable"},
 			alCat("Phase16E-rej-parlet-capuniq-", optLbl),
 		},
 		[]any{
