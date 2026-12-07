@@ -62,6 +62,19 @@
               (t (update x gain (fx+ i 1) (if (fx= j p) 0 j) level trend total (fx+ count 1)
                    (f64-vec-set season phase next-season)))))))))
 
+  ;; The additive seasonal case of update (p > 0) with the gains as parameters: the same operations in the same order,
+  ;; with its four finiteness tests folded into one exact sum of x - x differences (zero only when all are finite).
+  (def- update-add ((x f64-vec) (a f64) (gb f64) (gg f64) (i i64) (phase i64) (mu f64) (b f64) (sse f64) (count i64)
+                    (season !f64-vec)) -> (res/Result Fit str)
+    (if (fx= i (f64-vec-len x)) (res/Ok (make-fit mu b season sse count))
+      (let* ((p (f64-vec-len season)) (base (f64+ mu b)) (seasonal (f64-vec-ref season phase))
+             (err (f64- (f64-vec-ref x i) (f64+ base seasonal))) (level-delta (f64* a err)) (level (f64+ base level-delta))
+             (trend (f64+ b (f64* gb level-delta))) (total (f64+ sse (f64* err err)))
+             (next (f64+ seasonal (f64* gg (f64- err level-delta)))) (j (fx+ phase 1)))
+        (if (f64= (f64+ (f64+ (f64- level level) (f64- trend trend)) (f64+ (f64- total total) (f64- next next))) 0.0)
+          (update-add x a gb gg (fx+ i 1) (if (fx= j p) 0 j) level trend total (fx+ count 1) (f64-vec-set season phase next))
+          (res/Err "smoothing: numerical overflow")))))
+
   ;; Propagates the additive innovation impulse response. Relative-scale multiplicative intervals are approximate.
   (def- emit ((fit Fit) (gain Gains) (phase i64) (i i64) (scale f64) (multiplier f64) (v f64)
               (mid !f64-vec) (lo !f64-vec) (hi !f64-vec)) -> (res/Result Forecast str)
@@ -171,7 +184,8 @@
   (def- check-lanes ((x f64-vec) (g Gains) (p i64) (h i64) (z f64) (n i64) (base f64) (trend f64) (i i64)
                      (season !f64-vec)) -> (res/Result Forecast str)
     (if (fx= i p)
-      (match (update x g 0 0 (f64- base trend) trend 0.0 0 season)
+      (match (if (gains-mult g) (update x g 0 0 (f64- base trend) trend 0.0 0 season)
+               (update-add x (gains-a g) (gains-b g) (gains-g g) 0 0 (f64- base trend) trend 0.0 0 season))
         ((res/Err e) (res/Err e)) ((res/Ok fit) (forecast fit g n h z)))
       (let ((s (f64-vec-ref season i)))
         (if (and (num/finite? s) (or (not (gains-mult g)) (f64> s 0.0)))
