@@ -22,7 +22,8 @@
     MvcProdHandle
     mvc-prod-port mvc-prod-origin mvc-prod-h3-pub mvc-prod-repo mvc-prod-broker mvc-prod-unified
     mvc-prod-telemetry mvc-prod-storage mvc-prod-mail-transport mvc-prod-webhooks mvc-prod-stopped-p
-    mvc-serve-prod mvc-serve-prod-ext mvc-prod-drain-stop mvc-prod-await-stop mvc-prod-start-mail-jobs)
+    mvc-serve-prod mvc-serve-prod-ex mvc-serve-prod-ext mvc-serve-prod-ext-ex
+    mvc-prod-drain-stop mvc-prod-await-stop mvc-prod-start-mail-jobs)
 
   (import result :as res)
   (import acr_net :as net)
@@ -282,7 +283,8 @@
   ;; Dispatch one HTTP request across /metrics, /mvc/_dev*, optional pre-MVC hook (uploads/webhooks), or MVC actions.
   ;; Performs zero actor RPCs when telemetry is disabled and zero per-request cell RPCs on all application routes
   ;; (and zero cell RPCs even on /metrics and /mvc/_dev* in fixed-port production mode).
-  (def- dispatch-prod-req ((cfg MvcProdCfg) (th (? tel/TelemetryHandle)) (ocell (? (pid OriginCellCmd)))
+  (def- dispatch-prod-req ((cfg MvcProdCfg) (ex app/MvcExtOpts) (th (? tel/TelemetryHandle))
+                           (ocell (? (pid OriginCellCmd)))
                            (mt (? mail/MailTransport)) (rt app/MvcRuntimeHandle)
                            (before-mvc (fn (app/MvcRuntimeHandle wt/WebReq wt/ReqEnv) (? wt/WebResp)
                                            (!io !actors !try !fs-ro !fs)))
@@ -290,7 +292,7 @@
                            (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (!io !actors !try !fs-ro !fs)
     (if (null th)
       (let ((pre (funcall before-mvc rt req env)))
-        (if (not (null pre)) pre (app/mvc-runtime-dispatch-unified rt action req env)))
+        (if (not (null pre)) pre (app/mvc-runtime-dispatch-unified-ex rt ex action req env)))
       (let* ((path (wt/webreq-path req))
              (tcfg (tel/telemetryhandle-cfg th))
              (mpath (tc/telemetrycfg-metrics-path tcfg)))
@@ -305,7 +307,7 @@
            (let* ((t0 (net/acr-monotonic-ns))
                   (trace (tel/telemetry-extract-trace th req t0))
                   (pre (funcall before-mvc rt req env))
-                  (resp0 (if (not (null pre)) pre (app/mvc-runtime-dispatch-unified rt action req env)))
+                  (resp0 (if (not (null pre)) pre (app/mvc-runtime-dispatch-unified-ex rt ex action req env)))
                   (dur-us (fx/ (fx- (net/acr-monotonic-ns) t0) 1000)))
              (tel/telemetry-emit-http! th (wt/webreq-method req) path (wt/webresp-status resp0) dur-us
                (otel/tracecontext-trace-id trace) (otel/tracecontext-parent-id trace))
@@ -339,12 +341,14 @@
   ;; 4. Public Production Boot, Shutdown & Mail Outbox Helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Boot a Wave 6.5 production stack with an optional pre-MVC hook for binary multipart uploads or raw webhooks.
-  (def mvc-serve-prod-ext ((cfg MvcProdCfg) (routes router/MvcRoutes)
-                           (before-mvc (fn (app/MvcRuntimeHandle wt/WebReq wt/ReqEnv) (? wt/WebResp)
-                                           (!io !actors !try !fs-ro !fs)))
-                           (action (fn (app/MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs)))
-                           (jobs (fn (app/MvcJobsCfg mdl/MvcRepo) (? (pid sup/SupCtl)) (!io !actors !try !fs-ro !fs))))
+  ;; Boot a Wave 6.5/7 production stack with MvcExtOpts and an optional pre-MVC hook for binary uploads or public routes.
+  ;; Note: before-mvc executes BEFORE MvcExtOpts (rate-gate, body-decode, resp-filter, resp-encode), so any hook returning
+  ;; a response bypasses MvcExtOpts and must call mvc.ratelimit/mvc-rate-gate-check and security headers explicitly.
+  (def mvc-serve-prod-ext-ex ((cfg MvcProdCfg) (ex app/MvcExtOpts) (routes router/MvcRoutes)
+                              (before-mvc (fn (app/MvcRuntimeHandle wt/WebReq wt/ReqEnv) (? wt/WebResp)
+                                              (!io !actors !try !fs-ro !fs)))
+                              (action (fn (app/MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs)))
+                              (jobs (fn (app/MvcJobsCfg mdl/MvcRepo) (? (pid sup/SupCtl)) (!io !actors !try !fs-ro !fs))))
       -> (res/Result MvcProdHandle str) (!io !actors !try !fs-ro !fs)
     (match (init-storage (mvcprodcfg-storage cfg))
       ((res/Err e) (res/Err e))
@@ -363,14 +367,14 @@
                    (need-ocell (and (not (null (mvcprodcfg-telemetry cfg)))
                                     (fx= (unified/unifiedservercfg-port ucfg) 0)))
                    (ocell (if need-ocell (spawn (lambda () -> bool (origin-cell-loop nil)) nil) nil)))
-              (match (appu/mvc-serve-unified-wrapped (mvcprodcfg-app-cfg cfg) (mvcprodcfg-transport cfg)
+              (match (appu/mvc-serve-unified-wrapped-ex (mvcprodcfg-app-cfg cfg) ex (mvcprodcfg-transport cfg)
                        (mvcprodcfg-enable-os-signals cfg) routes
                        (let (((init-th (? tel/TelemetryHandle)) nil)) init-th)
                        (lambda ((rt0 app/MvcRuntimeHandle)) -> (res/Result (? tel/TelemetryHandle) str)
                          (boot-pre-listen-telemetry cfg rt0))
                        (lambda ((th0 (? tel/TelemetryHandle)) (rt app/MvcRuntimeHandle)
                                 (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
-                         (dispatch-prod-req cfg th0 ocell mt rt before-mvc action req env))
+                         (dispatch-prod-req cfg ex th0 ocell mt rt before-mvc action req env))
                        jobs
                        (lambda ((th0 (? tel/TelemetryHandle)) (_rt app/MvcRuntimeHandle)
                                 (_port i64) (origin str)) -> (res/Result (? tel/TelemetryHandle) str)
@@ -387,14 +391,31 @@
                 ((res/Ok uh-th)
                  (res/Ok (make-mvcprodhandle (car uh-th) (cdr uh-th) st mt whp)))))))))))
 
+  ;; Boot a Wave 6.5 production stack with an optional pre-MVC hook for binary multipart uploads or raw webhooks.
+  ;; Hook responses bypass MVC dispatch and MvcExtOpts; prefer mvc-serve-prod-ex when no pre-MVC hook is needed.
+  (def mvc-serve-prod-ext ((cfg MvcProdCfg) (routes router/MvcRoutes)
+                           (before-mvc (fn (app/MvcRuntimeHandle wt/WebReq wt/ReqEnv) (? wt/WebResp)
+                                           (!io !actors !try !fs-ro !fs)))
+                           (action (fn (app/MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs)))
+                           (jobs (fn (app/MvcJobsCfg mdl/MvcRepo) (? (pid sup/SupCtl)) (!io !actors !try !fs-ro !fs))))
+      -> (res/Result MvcProdHandle str) (!io !actors !try !fs-ro !fs)
+    (mvc-serve-prod-ext-ex cfg (app/mvc-ext-none) routes before-mvc action jobs))
+
+  ;; Boot a Wave 7 production stack with MvcExtOpts and full rollback on error.
+  (def mvc-serve-prod-ex ((cfg MvcProdCfg) (ex app/MvcExtOpts) (routes router/MvcRoutes)
+                          (action (fn (app/MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs)))
+                          (jobs (fn (app/MvcJobsCfg mdl/MvcRepo) (? (pid sup/SupCtl)) (!io !actors !try !fs-ro !fs))))
+      -> (res/Result MvcProdHandle str) (!io !actors !try !fs-ro !fs)
+    (mvc-serve-prod-ext-ex cfg ex routes
+      (lambda ((_rt app/MvcRuntimeHandle) (_req wt/WebReq) (_env wt/ReqEnv)) -> (? wt/WebResp) nil)
+      action jobs))
+
   ;; Boot a full Wave 6.5 production AlienMVC stack from one declarative MvcProdCfg with full rollback on error.
   (def mvc-serve-prod ((cfg MvcProdCfg) (routes router/MvcRoutes)
                        (action (fn (app/MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs)))
                        (jobs (fn (app/MvcJobsCfg mdl/MvcRepo) (? (pid sup/SupCtl)) (!io !actors !try !fs-ro !fs))))
       -> (res/Result MvcProdHandle str) (!io !actors !try !fs-ro !fs)
-    (mvc-serve-prod-ext cfg routes
-      (lambda ((_rt app/MvcRuntimeHandle) (_req wt/WebReq) (_env wt/ReqEnv)) -> (? wt/WebResp) nil)
-      action jobs))
+    (mvc-serve-prod-ex cfg (app/mvc-ext-none) routes action jobs))
 
   ;; Perform two-phase graceful drain of the unified server and stop all owned Wave 6.5 auxiliary services
   ;; strictly once, preserving the exact terminal ShutdownOutcome across repeated and concurrent callers.
