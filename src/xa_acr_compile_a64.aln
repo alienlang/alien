@@ -792,7 +792,7 @@
               ;; Live-lower only reachable optional Alien-S v2 ACR routines for AArch64.
               (merged-sigs (xa-acr-merge-map opt-sigs (nth 2 stock-raw)))
               (merged-lbls (xa-acr-merge-map opt-lbls (nth 3 stock-raw)))
-              (opt-fns0 (xa-air-rt-lower-routines opt-rforms "aarch64" merged-sigs))
+              (opt-fns0 (xa-air-rt-lower-routines opt-rforms (nth 3 shaken) merged-sigs))
               (opt-fns (xa-air-l-fix-effects-opts opt-fns0 t))
               (_asm-ok (xa-acr-a64-check-asm-calls opt-fns (xa-acr-man-asm-roots man)))
               (opt-lmod (xa-air-mk-mod (xa-acr-man-name man) opt-data opt-fns (list "privileged")))
@@ -843,7 +843,8 @@
                   (cmod2 (xa-be-a64-cmod-reset-code (nth 1 opt-pl)))
                   ;; Stream AArch64 handwritten ASM IR chunk.
                   (asm-chunk (xa-be-a64-stream-finish-chunk
-                               (xa-be-a64-stream-add-fn-ir a64-asm-ir 0 (xa-be-a64-stream-new 0 nil))))
+                               (xa-be-a64-stream-add-fn-ir (xa-acr-shake-asm a64-asm-ir 'lbl shaken) 0
+                                 (xa-be-a64-stream-new 0 nil))))
                   ;; Synthesize init program and trampoline prefix chunk.
                   (ipr (xa-be-a64-init-program-ir cmod2 top-fn fn-lbl-map))
                   (modf (car ipr))

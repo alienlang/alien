@@ -5481,6 +5481,7 @@ func xaAcrDioDispatchStatAndPoll() any {
 			[]any{alSym("=="), alSym("op"), 9},
 			[]any{
 				alSym("impl"),
+				[]any{alSym("acr-no-reactor"), []any{alSym("progn")}},
 				[]any{
 					alSym("apple"),
 					[]any{

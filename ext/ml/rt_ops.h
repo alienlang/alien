@@ -2615,6 +2615,11 @@ static bool rt_op_ew_ternary_where(RtState *st, const RtSlot *cond, const RtSlot
 /* 6. Cast */
 static bool rt_op_cast(RtState *st, RtDtype dst_dt, const RtSlot *in, uint64_t *out_h,
                        char *errcode, char *errbuf, size_t errsz) {
+    /* CR9-W1: a resident 16-bit CAST (PLAN_RUN's POP_CAST lands here) runs the CUDA cast kernels, the same
+     * path as the eager CAST verb, so plans and CUDA Graph replays match the CPU bit for bit. */
+    if (st->is_cuda && in && in->is_cuda &&
+        (dst_dt == DT_BF16 || dst_dt == DT_F16 || in->dtype == DT_BF16 || in->dtype == DT_F16))
+        return rt_cuda_half_cast(st, dst_dt, in, out_h, errcode, errbuf, errsz);
     if (st->is_cuda || (in && in->is_cuda))
         return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
     if (!in || !rt_is_std_dtype(in->dtype) || !rt_is_std_dtype(dst_dt))

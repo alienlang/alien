@@ -1901,6 +1901,7 @@
     ((equal hn "ffi-read-zigzag-array") (list 5 5 "rt_ffi_read_zigzag_array" "ffi"))
     ((equal hn "ffi-write-leb128") (list 4 4 "rt_ffi_write_leb128" "ffi"))
     ((equal hn "ffi-write-zigzag") (list 4 4 "rt_ffi_write_zigzag" "ffi"))
+    ((equal hn "ffi-write-i64-dec") (list 4 4 "rt_ffi_write_i64_dec" "ffi"))
     ((equal hn "ffi-write-zigzag-from") (list 5 5 "rt_ffi_write_zigzag_from" "ffi"))
     ((equal hn "ffi-write-zigzag-array") (list 5 5 "rt_ffi_write_zigzag_array" "ffi"))
     ((equal hn "ffi-read-f64-vec")       (list 2 2  "rt_ffi_read_f64_vec" "ffi"))

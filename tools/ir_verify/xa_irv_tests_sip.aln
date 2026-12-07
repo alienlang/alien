@@ -1,0 +1,76 @@
+;;; Regression tests for the binary binding and strict MIR boundary, without executing fixture machine code.
+
+;; Two verified user functions with distinct tables, including a two-slot table with distinct local targets.
+(def- xav-sip-test-dump () -> list
+  '(xa-air-mir-dump "binding-test" nil nil
+    (("xfn_sip_entry" 0 0 t
+      ((0 "xfn_sip_entry") (18 5) (1 5 4) (20 0) (9 "xfn_sip_leaf")
+       (4 1 0) (15 10 "xjtbl_sip") (44 11 10 1) (60 11)
+       (0 "xjta_sip") (4 0 7) (7 50) (0 "xjtd_sip") (4 0 15)
+       (0 50) (1 4 5) (19 5) (21))
+      (("xjtbl_sip" "xjta_sip" "xjtd_sip")))
+     ("xfn_sip_leaf" 0 0 t
+      ((0 "xfn_sip_leaf") (4 1 0) (15 10 "xjtbl_sip_leaf") (44 11 10 1) (60 11)
+       (0 "xjta_sip_leaf") (4 0 7) (21))
+      (("xjtbl_sip_leaf" "xjta_sip_leaf"))))))
+
+;; Change one byte without changing layout, to distinguish content failures from parse failures.
+(def- xav-sip-test-flip ((s str) (i i64)) -> str
+  (cat (sub s 0 i) (bytes-byte (fxxor (at s i) 1)) (sub s (fx+ i 1) (len s))))
+
+;; Exercise exact binding even when all files still have valid PT_LOAD headers.
+(def- xav-sip-test-binding ((elf str) dump (comp str) (td str)) -> str (!fs !exec)
+  (let ((text (xav-elf-bind-form (xav-sip-test-flip elf 192) dump comp td))
+        (data (xav-elf-bind-form (xav-sip-test-flip elf (fx- (len elf) 8)) dump comp td))
+        (first-table (xav-elf-bind-form (xav-sip-test-flip elf (fx- (len elf) 24)) dump comp td)))
+    (cond
+      ((not (equal text "ELF text differs from re-encoded MIR")) (cat "text mutation: " text))
+      ((not (equal data "ELF jump-table data differs from the MIR manifest")) (cat "second table mutation: " data))
+      ((not (equal first-table "ELF jump-table data differs from the MIR manifest")) (cat "first table mutation: " first-table))
+      ((equal (xav-elf-bind-bytes (xav-sip-test-flip elf 128) elf) "") "accepted a modified PT_LOAD offset")
+      ((equal (xav-elf-bind-bytes (cat elf "extra") elf) "") "accepted trailing file bytes")
+      ((equal (xav-elf-bind-bytes (xav-sip-test-flip elf 176) elf) "") "accepted modified padding")
+      (t (xav-elf-bind-form elf dump comp td)))))
+
+;; The caller relies on the callee's checked return ABI. A local frame address must not reach its rax.
+(def- xav-sip-test-return-dump () -> list
+  '(xa-air-mir-dump "return-test" nil nil
+    (("xfn_sip_caller" 0 0 t
+      ((0 "xfn_sip_caller") (18 5) (1 5 4) (20 0) (9 "xfn_sip_bad_result") (1 4 5) (19 5) (21)) nil)
+     ("xfn_sip_bad_result" 0 0 t
+      ((0 "xfn_sip_bad_result") (18 5) (1 5 4) (20 0) (14 0 5 -8) (1 4 5) (19 5) (21)) nil))))
+
+;; An unrestricted user argument cannot serve as the count of a staged runtime frame window.
+(def- xav-sip-test-count-dump ((bounded bool)) -> list
+  (let ((body (append '((0 "xfn_sip_count") (18 5) (1 5 4) (20 1) (12 4 8) (142 5 -16 7))
+                      (if bounded '((31 7 1)) nil)
+                      '((14 6 5 -16) (9 "rt_b_vec") (1 4 5) (19 5) (21)))))
+    (list 'xa-air-mir-dump "count-test" nil nil
+      (list '("xfn_sip_forward_count" 0 0 t
+              ((0 "xfn_sip_forward_count") (18 5) (1 5 4) (20 0)
+               (9 "xfn_sip_count") (1 4 5) (19 5) (21)) nil)
+            (list "xfn_sip_count" 1 0 t body nil)))))
+
+;; Require a negative to fail at the intended verifier check, not an unrelated shape or encoder error.
+(def- xav-sip-test-mir-err (dump (diagnostic str)) -> str
+  (bind (ok msg _af _mf _mi) (xav-verify-air-form-rt dump (xav-make-rt-tables-opts t))
+    (if (and (not ok) (fx>= (string-find msg diagnostic 0) 0)) "" (cat "expected " diagnostic ": " msg))))
+
+;; Generate the candidate with independent ordered relocations, then test strict MIR and full-image binding.
+(def xav-sip-selftest ((comp str) (td str)) -> str (!fs !exec)
+  (let* ((dump (xav-sip-test-dump)) (fns (nth 4 dump))
+         (code (cons '(0 "_start") (append (nth 4 (car fns)) (nth 4 (cadr fns)))))
+         (data '((0 "xjtbl_sip") (47 "xjta_sip") (47 "xjtd_sip") (0 "xjtbl_sip_leaf") (47 "xjta_sip_leaf")))
+         (out (xav-path-join td "elf-bind-fixture"))
+         (err-ret (xav-sip-test-mir-err (xav-sip-test-return-dump) "frame pointer passed in rax to <return>"))
+         (err-count (xav-sip-test-mir-err (xav-sip-test-count-dump nil) "staged-array count in rdi")))
+    (cond
+      ((not (equal err-ret "")) err-ret)
+      ((not (equal err-count "")) err-count)
+      (t
+       (bind (ok-count msg-count _af _mf _mi)
+         (xav-verify-air-form-rt (xav-sip-test-count-dump t) (xav-make-rt-tables-opts t))
+         (if (not ok-count)
+           (cat "bounded dynamic staged count: " msg-count)
+           (bind (ok msg) (xav-elf-encode comp td code data out)
+             (if ok (xav-sip-test-binding (read-file out) dump comp td) msg))))))))

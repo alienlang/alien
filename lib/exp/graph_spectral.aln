@@ -44,38 +44,56 @@
     (if (fx>= u n) sum
       (dot (f64+ sum (f64* (f64-vec-ref a u) (f64-vec-ref b u))) a b (fx+ u 1) n)))
 
-  ;; Accumulates one unweighted sparse normalized adjacency row with hoisted CSR vectors.
-  (def- apply-row-unit ((sum f64) (adj i32-vec) (inv f64-vec) (a f64-vec) (p i64) (end i64)) -> f64
+  ;; Precomputes scaled vector t[v] = inv[v] * a[v] once per SpMV (100% bit-exact, halves inner-loop loads).
+  (def- scale-inv-a ((inv f64-vec) (a &f64-vec) (u i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= u n) out
+      (scale-inv-a inv a (fx+ u 1) n (f64-vec-set out u (f64* (f64-vec-ref inv u) (f64-vec-ref a u))))))
+
+  ;; Accumulates one unweighted sparse normalized adjacency row using pre-scaled t[v] = inv[v] * a[v].
+  (def- apply-row-unit ((sum f64) (adj i32-vec) (tvec &f64-vec) (p i64) (end i64)) -> f64
+    (if (fx>= p end) sum
+      (apply-row-unit (f64+ sum (f64-vec-ref tvec (i32-vec-ref adj p))) adj tvec (fx+ p 1) end)))
+
+  ;; Accumulates one weighted sparse normalized adjacency row using pre-scaled t[v] = inv[v] * a[v].
+  (def- apply-row-w ((sum f64) (adj i32-vec) (w f64-vec) (tvec &f64-vec) (p i64) (end i64)) -> f64
     (if (fx>= p end) sum
       (let ((v (i32-vec-ref adj p)))
-        (apply-row-unit (f64+ sum (f64* (f64-vec-ref inv v) (f64-vec-ref a v))) adj inv a (fx+ p 1) end))))
+        (apply-row-w (f64+ sum (f64* (f64-vec-ref w p) (f64-vec-ref tvec v))) adj w tvec (fx+ p 1) end))))
 
-  ;; Accumulates one weighted sparse normalized adjacency row with hoisted CSR vectors.
-  (def- apply-row-w ((sum f64) (adj i32-vec) (w f64-vec) (inv f64-vec) (a f64-vec) (p i64) (end i64)) -> f64
-    (if (fx>= p end) sum
-      (let* ((v (i32-vec-ref adj p)) (x (f64* (f64-vec-ref inv v) (f64-vec-ref a v))))
-        (apply-row-w (f64+ sum (f64* (f64-vec-ref w p) x)) adj w inv a (fx+ p 1) end))))
-
-  ;; Applies I-L/2 over hoisted CSR buffers, making the desired Laplacian modes largest.
-  (def- shifted-loop ((off i32-vec) (adj i32-vec) (w f64-vec) (inv f64-vec) (unit bool)
-                      (a f64-vec) (u i64) (n i64) (lo i64) (out !f64-vec)) -> f64-vec
+  ;; Applies I-L/2 over hoisted CSR buffers and pre-scaled tvec, writing into unique out in place.
+  (def- shifted-loop ((off i32-vec) (adj i32-vec) (w f64-vec) (inv f64-vec) (tvec &f64-vec) (unit bool)
+                      (a &f64-vec) (u i64) (n i64) (lo i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= u n) out
       (let* ((hi (i32-vec-ref off (fx+ u 1))) (iu (f64-vec-ref inv u)) (x (f64-vec-ref a u))
              (y (if (f64= iu 0.0) x
-                  (let ((s (if unit (apply-row-unit 0.0 adj inv a lo hi) (apply-row-w 0.0 adj w inv a lo hi))))
+                  (let ((s (if unit (apply-row-unit 0.0 adj tvec lo hi) (apply-row-w 0.0 adj w tvec lo hi))))
                     (f64* 0.5 (f64+ x (f64* iu s)))))))
-        (shifted-loop off adj w inv unit a (fx+ u 1) n hi (put out u y)))))
+        (shifted-loop off adj w inv tvec unit a (fx+ u 1) n hi (f64-vec-set out u y)))))
+
+  ;; Applies I-L/2 into unique out reusing caller scratch tmp for inv[v] * a[v] (zero per-iter allocations).
+  (def- shifted-into ((k Kernel) (a &f64-vec) (n i64) (tmp &f64-vec) (out !f64-vec)) -> !f64-vec
+    (let ((w (kernel-w k)))
+      (shifted-loop (kernel-off k) (kernel-adj k) w (kernel-inv k) tmp (fx= (len w) 0) a 0 n 0 out)))
 
   ;; Applies I-L/2, hoisting Kernel fields out of the row loop.
   (def- shifted ((k Kernel) (a f64-vec) (u i64) (n i64) (out !f64-vec)) -> f64-vec
-    (let ((w (kernel-w k)))
-      (shifted-loop (kernel-off k) (kernel-adj k) w (kernel-inv k) (fx= (len w) 0) a u n 0 out)))
+    (let* ((w (kernel-w k)) (tvec (scale-inv-a (kernel-inv k) a 0 n (f64-vec-make n 0.0))))
+      (shifted-loop (kernel-off k) (kernel-adj k) w (kernel-inv k) tvec (fx= (len w) 0) a u n 0 out)))
 
-  ;; Measures the residual of the original, unprojected eigenproblem.
-  (def- residual ((sum f64) (rho f64) (a f64-vec) (b f64-vec) (u i64) (n i64)) -> f64
+  ;; Measures the residual of the original, unprojected eigenproblem over borrowed vectors.
+  (def- residual ((sum f64) (rho f64) (a &f64-vec) (b &f64-vec) (u i64) (n i64)) -> f64
     (if (fx>= u n) (f64* 2.0 (f64sqrt sum))
       (let ((x (f64- (f64-vec-ref b u) (f64* rho (f64-vec-ref a u)))))
         (residual (f64+ sum (f64* x x)) rho a b (fx+ u 1) n))))
+
+  ;; Dot product over borrowed vectors in fixed accumulation order (100% bit-exact).
+  (def- dot-b ((sum f64) (a &f64-vec) (b &f64-vec) (u i64) (n i64)) -> f64
+    (if (fx>= u n) sum
+      (dot-b (f64+ sum (f64* (f64-vec-ref a u) (f64-vec-ref b u))) a b (fx+ u 1) n)))
+
+  ;; Normalizes src into dst in place without allocating a fresh vector each power iteration.
+  (def- scale-into ((c f64) (src &f64-vec) (u i64) (n i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= u n) dst (scale-into c src (fx+ u 1) n (f64-vec-set dst u (f64* c (f64-vec-ref src u))))))
 
   ;; Copies a scaled vector, or subtracts a multiple of a second vector.
   (def- combine ((ca f64) (cb f64) (a f64-vec) (b f64-vec) (u i64) (n i64) (out !f64-vec)) -> f64-vec
@@ -135,18 +153,27 @@
         (if (f64< s low) (canonical-direction b count (fx+ u 1) n u s)
           (canonical-direction b count (fx+ u 1) n best low)))))
 
+  ;; Zero-allocation projected power iteration reusing three flat !f64-vec workspaces (v, nxt, tmp).
+  (def- power-loop ((k Kernel) (basis (vec f64-vec)) (count i64) (x !f64-vec) (v !f64-vec) (tmp !f64-vec)
+                    (tol f64) (steps i64)) -> (r/Result Fiedler str)
+    (let* ((n (kernel-n k)) (norm (f64sqrt (dot-b 0.0 x x 0 n))))
+      (if (not (f64< 1e-15 norm)) (r/Err "graph: spectral iteration lost its search direction")
+        (let* (((v1 !f64-vec) (scale-into (f64/ 1.0 norm) x 0 n v))
+               ((t1 !f64-vec) (scale-inv-a (kernel-inv k) v1 0 n tmp))
+               ((nxt !f64-vec) (shifted-into k v1 n t1 x))
+               (rho (f64/ (dot-b 0.0 nxt v1 0 n) (dot-b 0.0 v1 v1 0 n)))
+               ((proj !f64-vec) (if (fx= count 0) nxt
+                                  (orthogonalize-u basis 0 count n (orthogonalize-u basis 0 count n nxt))))
+               (err (residual 0.0 rho v1 proj 0 n)) (lam (f64* 2.0 (f64- 1.0 rho))))
+          (cond ((f64< err tol) (r/Ok (make-fiedler (if (f64< lam 0.0) 0.0 lam) v1 err)))
+                ((fx= steps 1) (r/Err "graph: spectral eigenpair did not converge"))
+                (t (power-loop k basis count proj v1 t1 tol (fx- steps 1))))))))
+
   ;; Solves the projected equation more tightly than the final unprojected residual budget.
   (def- power ((k Kernel) (basis (vec f64-vec)) (count i64) (x f64-vec) (tol f64) (steps i64)) -> (r/Result Fiedler str)
-    (let* ((n (kernel-n k)) (norm (f64sqrt (dot 0.0 x x 0 n))))
-      (if (not (f64< 1e-15 norm)) (r/Err "graph: spectral iteration lost its search direction")
-        (let* ((v (combine (f64/ 1.0 norm) 0.0 x x 0 n (f64-vec-make n 0.0)))
-               (next (shifted k v 0 n (f64-vec-make n 0.0)))
-               (projected (project next basis count n))
-               (rho (f64/ (dot 0.0 next v 0 n) (dot 0.0 v v 0 n)))
-               (err (residual 0.0 rho v projected 0 n)) (lam (f64* 2.0 (f64- 1.0 rho))))
-          (cond ((f64< err tol) (r/Ok (make-fiedler (if (f64< lam 0.0) 0.0 lam) v err)))
-                ((fx= steps 1) (r/Err "graph: spectral eigenpair did not converge"))
-                (t (power k basis count projected tol (fx- steps 1))))))))
+    (let ((n (kernel-n k)))
+      (power-loop k basis count (clone-f64 x 0 n (f64-vec-make n 0.0))
+        (f64-vec-make n 0.0) (f64-vec-make n 0.0) tol steps)))
 
   ;; Builds a nullspace indicator of one component, grouping surplus components in the last mode.
   (def- null-vector ((d f64-vec) (labels i32-vec) (id i64) (last bool) (u i64) (n i64) (a !f64-vec)) -> f64-vec

@@ -4720,6 +4720,7 @@ fn xa_acr_dio_dispatch_stat_and_poll() -> Val {
             vec![sym("=="), sym("op"), 9],
             vec![
                 sym("impl"),
+                vec![sym("acr-no-reactor"), vec![sym("progn")]],
                 vec![
                     sym("apple"),
                     vec![

@@ -1741,9 +1741,11 @@
         (store i64 (i64->ptr job) 56 rc)
         (store i64 (i64->ptr job) 88 0)
         (ret)))
-    ;; OP 9: epoll_wait_fd (Linux epoll_create1/ctl/wait; Apple libSystem poll)
+    ;; OP 9 is submitted only by the standalone dirty-I/O manifest's legacy fd wait.
+    ;; Bundled ACR uses the reactor instead; omit this path when the reactor is absent.
     (if (== op 9)
       (impl
+        (acr-no-reactor (progn))
         (apple
           (let ((pfd_i i64 (ptr->i64 (alloca 8))))
             (store i32 (i64->ptr pfd_i) 0 (trunc i32 arg0))

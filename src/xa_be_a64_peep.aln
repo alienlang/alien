@@ -36,24 +36,42 @@
       ((xa-air-hex-imm-p a1) (xa-be-a64-parse-hex-i64 a1))
       (t (xa-be-a64-f64-to-bits (f64 a1))))))
 
-;; Materialize f64 bits into FPR `freg` with the shortest sequence: `movi` for +0.0, one `fmov #imm8`, a data-pool
-;; `adrp`+`add`+`ldr d` through GPR `tmp` when the move-wide form needs >= 3 insns, else move-wide into `tmp` + `fmov`.
+;; Scan reversed cmod data list `xs` (up to `lim` items) for an immutable 8B `xba_dfk_` pool entry matching `bits`.
+(def- xa-be-a64-find-f64-pool-lbl (xs bits lim)
+  (if (or (null xs) (fx<= lim 0))
+    nil
+    (let ((d0 (car xs))
+          (r1 (cdr xs)))
+      (if (and (pairp d0) (eq (car d0) 46) (equal (cadr d0) bits)
+               (pairp r1) (pairp (car r1)) (eq (car (car r1)) 0) (stringp (cadr (car r1)))
+               (let ((p (string-find (cadr (car r1)) "xba_dfk_" 0))) (and (numberp p) (fx>= p 0)))
+               (pairp (cdr r1)) (equal (car (cdr r1)) '(50)))
+        (cadr (car r1))
+        (xa-be-a64-find-f64-pool-lbl r1 bits (fx- lim 1))))))
+
+;; Materialize f64 bits into FPR `freg` with the shortest sequence: `movi` for +0.0, one `fmov #imm8`, a deduplicated
+;; data-pool `adrp`+`add`+`ldr d` through GPR `tmp` when move-wide needs >= 3 insns, else move-wide + `fmov`.
 (def xa-be-a64-emit-f64-bits-fpr (bits freg tmp st)
   (let ((imm8 (xa-be-a64-fmov-imm8 bits)))
     (cond
       ((equal bits 0) (xa-be-a64-emit (list 'v-movi0 freg) st))
       ((fx>= imm8 0) (xa-be-a64-emit (list 'fmov-di freg imm8) st))
       ((fx>= (xa-list-len (xa-be-a64-emit-imm64-onto tmp bits nil)) 3)
-       (let* ((lp (xa-be-a64-new-data-lbl "xba_dfk_" st))
-              (lbl (car lp))
-              (st1 (cdr lp))
-              (cm1 (->> (nth 2 st1)
-                     (xa-cmod-emit-data (list 50))
-                     (xa-cmod-emit-data (list 0 lbl))
-                     (xa-cmod-emit-data (list 46 bits)))))
-         (->> (list (nth 0 st1) (nth 1 st1) cm1)
-           (xa-be-a64-emit (list 'adr-lbl tmp lbl))
-           (xa-be-a64-emit-load-off 'd freg tmp 0 17))))
+       (let ((hit (xa-be-a64-find-f64-pool-lbl (xa-cmod-xcmdata (nth 2 st)) bits 512)))
+         (if (not (null hit))
+           (->> st
+             (xa-be-a64-emit (list 'adr-lbl tmp hit))
+             (xa-be-a64-emit-load-off 'd freg tmp 0 17))
+           (let* ((lp (xa-be-a64-new-data-lbl "xba_dfk_" st))
+                  (lbl (car lp))
+                  (st1 (cdr lp))
+                  (cm1 (->> (nth 2 st1)
+                         (xa-cmod-emit-data (list 50))
+                         (xa-cmod-emit-data (list 0 lbl))
+                         (xa-cmod-emit-data (list 46 bits)))))
+             (->> (list (nth 0 st1) (nth 1 st1) cm1)
+               (xa-be-a64-emit (list 'adr-lbl tmp lbl))
+               (xa-be-a64-emit-load-off 'd freg tmp 0 17))))))
       (t
        (->> st
          (xa-be-a64-emit-imm64 tmp bits)

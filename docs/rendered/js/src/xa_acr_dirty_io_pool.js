@@ -4311,6 +4311,7 @@ function xaAcrDioDispatchStatAndPoll() {
       [sym("=="), sym("op"), 9n],
       [
         sym("impl"),
+        [sym("acr-no-reactor"), [sym("progn")]],
         [
           sym("apple"),
           [

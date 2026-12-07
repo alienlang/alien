@@ -487,19 +487,46 @@
       (print (cat file ": raw=" (str raw) " gzip=" (str gz) " stack=" (str stack) " bytes"))
       0)))
 
+;; Stage the AOT-only core build (am_vm bytecode verifier/interpreter dead-stripped via -DAM_WASM_AOT_ONLY).
+(def- build-aot-core ((web str) (out-dir str) (tmp str) (tools (tuple str str)) (gzip str)) -> i64 (!fs-ro !fs !io !exec !try)
+  (let* ((core (cat (sh/dirname web) "/core")) (cc (at tools 0)) (ld (at tools 1))
+         (engine (list "am_codec.c" "am_layout.c" "am_reconcile.c" "am_runtime.c" "am_vm.c"))
+         (src (cons (cat web "/am_wasm_aot_exports.c") (prefix-names (cat core "/") engine)))
+         (flags (list cc "--target=wasm32" "-std=c11" "-Oz" "-flto" "-ffreestanding" "-fno-builtin"
+                      "-ffunction-sections" "-fdata-sections" "-Wall" "-Wextra" "-Werror"
+                      "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES" "-DALIEN_TOUCH_RELEASE"
+                      "-DAM_WASM_AOT_ONLY" (cat "-I" core)))
+         (file "alien_touch_core.wasm")
+         (wasm (cat tmp "/" file)))
+    (check-bound-sources core (bound-sources))
+    (let ((objects (compile-files src flags tmp nil)))
+      (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
+                             "--strip-debug" "--lto-O3" "-o" wasm) objects)))
+    (check-bound-sources core (bound-sources))
+    (let* ((bytes (read-file wasm)) (raw (len bytes)) (gz (len (command (list gzip "-6nc" wasm)))))
+      (need (and (>= raw 8) (equal (sub bytes 1 4) "asm") (= (byte bytes 0) 0)) "bad Wasm header")
+      (need (<= raw (* 1024 85)) "AOT core raw size budget exceeded")
+      (need (<= gz (* 1024 38)) "AOT core gzip size budget exceeded")
+      (need (sh/mkdir-p out-dir) "cannot create output directory")
+      (need (sh/write-atomic (cat out-dir "/" file) bytes 420) "could not publish AOT core Wasm")
+      (print (cat file ": raw=" (str raw) " gzip=" (str gz) " bytes"))
+      0)))
+
 ;; CLI uses the script location so it can build from outside the repo root.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((args (cdr (sys-argv))) (script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
          (web (sh/dirname script)))
-    (if (not (and (includes (len args) '(1 3)) (includes (car args) '("--release" "--dev"))
+    (if (not (and (includes (len args) '(1 3)) (includes (car args) '("--release" "--dev" "--aot-core"))
                   (or (= (len args) 1) (equal (car (cdr args)) "--out-dir"))))
-      (progn (print-err "usage: build_wasm.aln (--release|--dev) [--out-dir DIR]") 2)
+      (progn (print-err "usage: build_wasm.aln (--release|--dev|--aot-core) [--out-dir DIR]") 2)
       (let* ((preferred (sh/getenv-or "ALIEN_WASM_CLANG" ""))
              (override (if (equal preferred "") (sh/getenv-or "CLANG" "") preferred))
              (tools (find-toolchain (if (equal override "") '("clang" "clang.par") (list override))))
-             (gzip (executable "gzip")) (dev (equal (car args) "--dev"))
+             (gzip (executable "gzip")) (mode (car args))
              (out-dir (if (= (len args) 3) (car (cdr (cdr args))) "build/wasm")))
         (cond
           ((equal (at tools 0) "") (print-err "[SKIP] Wasm build: clang with wasm-ld not found") 1)
           ((not gzip) (print-err "[SKIP] Wasm build: gzip not found") 1)
-          (t (sh/with-temp-dir "alien-wasm" (lambda ((tmp str)) (build web out-dir tmp tools gzip dev)))))))))
+          ((equal mode "--aot-core")
+           (sh/with-temp-dir "alien-wasm-aot" (lambda ((tmp str)) (build-aot-core web out-dir tmp tools gzip))))
+          (t (sh/with-temp-dir "alien-wasm" (lambda ((tmp str)) (build web out-dir tmp tools gzip (equal mode "--dev"))))))))))

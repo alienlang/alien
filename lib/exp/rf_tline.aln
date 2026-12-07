@@ -15,6 +15,34 @@
   ;; Shares the ordered comparison in reverse.
   (defmacro f64>= (a b) `(f64<= ,b ,a))
 
+  ;; Magnitude in the stats_num convention: only a negative lane is negated, so -0.0 and NaN pass unchanged.
+  (defmacro fabs (x) `(let ((v# ,x)) (if (f64< v# 0.0) (f64- 0.0 v#) v#)))
+
+  ;; Larger operand in the stats_num convention: the second one wins ties and unordered pairs.
+  (defmacro fmax (x y) `(let ((a# ,x) (b# ,y)) (if (f64> a# b#) a# b#)))
+
+  ;; True only for a finite lane: x - x is +0.0 exactly when x is finite.
+  (defmacro fin? (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
+
+  ;; Real part of (a+ib)(c+id) in the operation order of mul.
+  (defmacro cre (a b c d) `(f64- (f64* ,a ,c) (f64* ,b ,d)))
+
+  ;; Imaginary part of (a+ib)(c+id) in the operation order of mul.
+  (defmacro cim (a b c d) `(f64+ (f64* ,a ,d) (f64* ,b ,c)))
+
+  ;; Binds the scaled denominator of quot for (br, bi): m is its max-magnitude scale, (u, v) the scaled lanes
+  ;; and q their squared norm, so several quotients by one denominator share one scaling.
+  (defmacro with-den (br bi m u v q body)
+    `(let* ((,m (fmax (fabs ,br) (fabs ,bi))) (,u (f64/ ,br ,m)) (,v (f64/ ,bi ,m))
+            (,q (f64+ (f64* ,u ,u) (f64* ,v ,v))))
+       ,body))
+
+  ;; Binds (re, im) to quot of (ar, ai) by a denominator bound by with-den, in quot's operation order.
+  (defmacro with-quot (ar ai m u v q re im body)
+    `(let* ((x# (f64/ ,ar ,m)) (y# (f64/ ,ai ,m))
+            (,re (f64/ (f64+ (f64* x# ,u) (f64* y# ,v)) ,q)) (,im (f64/ (f64- (f64* y# ,u) (f64* x# ,v)) ,q)))
+       ,body))
+
   ;; Complex intermediates stay private; coefficient pairs cross the public boundary as packed lanes.
   (struct C (x f64) (y f64))
 
@@ -54,7 +82,7 @@
     (report (f64-vec-from-list (list (c-x c) (c-y c)))))
 
   ;; Validates a finite positive physical quantity.
-  (def- positive? ((x f64)) -> bool (and (num/finite? x) (f64> x 0.0)))
+  (def- positive? ((x f64)) -> bool (and (fin? x) (f64> x 0.0)))
 
   ;; Computes the Smith chart reflection of a load in ohms.
   (def rf-z-to-gamma ((re f64) (im f64) (z0 f64)) -> (r/Result f64-vec str)
@@ -89,15 +117,10 @@
       (f64* x (f64+ 1.0 (f64* x (f64+ -0.5 (f64* x (f64+ 0.16666666666666666 (f64* x -0.041666666666666664)))))))
       (f64- 1.0 loss)))
 
-  ;; Forms 1-exp(-2*(a+j*b)) without cancellation in either component.
-  (def- one-minus-p2 ((a f64) (b f64)) -> C
-    (let* ((x (f64* 2.0 a)) (loss (math/exp (f64* -1.0 x))) (s (math/sin b)) (c (math/cos b)))
-      (make-c (f64+ (one-loss x loss) (f64* loss (f64* 2.0 (num/square s)))) (f64* loss (f64* 2.0 (f64* s c))))))
-
   ;; Accepts the passive decaying wave and a phase in the binary64 reduction domain.
   (def- line? ((a f64) (b f64) (length0 f64) (zc f64) (xc f64)) -> bool
-    (and (num/finite? a) (num/finite? b) (num/finite? length0) (positive? zc) (num/finite? xc)
-         (f64>= a 0.0) (f64>= length0 0.0) (f64<= (num/abs (f64* b length0)) 1e13)))
+    (and (fin? a) (fin? b) (fin? length0) (positive? zc) (fin? xc)
+         (f64>= a 0.0) (f64>= length0 0.0) (f64<= (fabs (f64* b length0)) 1e13)))
 
   ;; Preserves exactly zero resistance for a lossless real-Zc line terminated by a pure reactance.
   (def- reactive-zin ((xl f64) (zc f64) (phase f64)) -> (r/Result f64-vec str)
@@ -124,18 +147,37 @@
               (c1 (make-c (f64/ (c-x c0) m) (f64/ (c-y c0) m))) (l1 (make-c (f64/ (c-x load) m) (f64/ (c-y load) m))))
          (pair-result (mul c0 (quot (add (mul l1 p) (mul c1 q)) (add (mul c1 p) (mul l1 q)))))))))
 
-  ;; Returns the reciprocal, symmetric two-port for a uniform line with equal real wave references.
+  ;; Packs the symmetric two-port [S11, S21, S21, S11] of a line once all four lanes are finite.
+  (def- line-pack ((ar f64) (ai f64) (br f64) (bi f64)) -> (r/Result f64-vec str)
+    (if (f64= (f64+ (f64+ (f64- ar ar) (f64- ai ai)) (f64+ (f64- br br) (f64- bi bi))) 0.0)
+      (r/Ok (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+              (f64-vec-set (f64-vec-make 8 0.0) 0 ar) 1 ai) 2 br) 3 bi) 4 br) 5 bi) 6 ar) 7 ai))
+      (r/Err "rf: non-finite line or matching result")))
+
+  ;; Forms S11 = g*q/den and S21 = f*p/den with den = f + g^2*q, both quotients sharing one scaled denominator.
+  (def- line-waves ((gr f64) (gi f64) (fr f64) (fi f64) (pr f64) (pi f64) (qr f64) (qi f64)) -> (r/Result f64-vec str)
+    (let* ((ggr (cre gr gi gr gi)) (ggi (cim gr gi gr gi))
+           (dr (f64+ fr (cre ggr ggi qr qi))) (di (f64+ fi (cim ggr ggi qr qi)))
+           (gqr (cre gr gi qr qi)) (gqi (cim gr gi qr qi)) (fpr (cre fr fi pr pi)) (fpi (cim fr fi pr pi)))
+      (with-den dr di m u v q
+        (with-quot gqr gqi m u v q ar ai
+          (with-quot fpr fpi m u v q br bi (line-pack ar ai br bi))))))
+
+  ;; Returns the reciprocal, symmetric two-port for a uniform line with equal real wave references. The phase
+  ;; factors are evaluated once, and every lane repeats the complex formulas in their original operation order.
   (def rf-line-s ((zc f64) (xc f64) (alpha f64) (beta f64) (length0 f64) (z0 f64)) -> (r/Result f64-vec str)
     (if (not (and (line? alpha beta length0 zc xc) (positive? z0))) (r/Err "rf: invalid line or reference")
       (let* ((a (f64* alpha length0)) (b (f64* beta length0)) (loss (math/exp (f64* -1.0 a)))
-             (p (make-c (f64* loss (math/cos b)) (f64* -1.0 (f64* loss (math/sin b)))))
-             (m (num/max-f z0 (num/max-f zc (num/abs xc)))) (x (f64/ zc m)) (y (f64/ xc m)) (u (f64/ z0 m))
-             (d (make-c (f64+ x u) y)) (g (quot (make-c (f64- x u) y) d))
-             (f (quot (make-c (f64* (f64* 4.0 u) x) (f64* (f64* 4.0 u) y)) (mul d d)))
-             (q (one-minus-p2 a b)) (den (add f (mul (mul g g) q)))
-             (s11 (quot (mul g q) den)) (s21 (quot (mul f p) den)))
-        (report (f64-vec-from-list (list (c-x s11) (c-y s11) (c-x s21) (c-y s21)
-                                    (c-x s21) (c-y s21) (c-x s11) (c-y s11)))))))
+             (c (math/cos b)) (s (math/sin b)) (pr (f64* loss c)) (pi (f64* -1.0 (f64* loss s)))
+             (m (fmax z0 (fmax zc (fabs xc)))) (x (f64/ zc m)) (y (f64/ xc m)) (u (f64/ z0 m))
+             (dr (f64+ x u)) (nr (f64- x u)) (w (f64* 4.0 u)) (fr0 (f64* w x)) (fi0 (f64* w y))
+             (x2 (f64* 2.0 a)) (loss2 (math/exp (f64* -1.0 x2)))
+             (qr (f64+ (one-loss x2 loss2) (f64* loss2 (f64* 2.0 (f64* s s))))) (qi (f64* loss2 (f64* 2.0 (f64* s c))))
+             (ddr (cre dr y dr y)) (ddi (cim dr y dr y)))
+        (with-den dr y m1 u1 v1 q1
+          (with-quot nr y m1 u1 v1 q1 gr gi
+            (with-den ddr ddi m2 u2 v2 q2
+              (with-quot fr0 fi0 m2 u2 v2 q2 fr fi (line-waves gr gi fr fi pr pi qr qi))))))))
 
   ;; Keeps normalized synthesis calculations out of squared-overflow and underflow regimes.
   (def- matchable? ((rl f64) (xl f64) (z0 f64)) -> bool

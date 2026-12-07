@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 150 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 155 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -759,6 +759,7 @@ func xaObjWasmEmit(spec any) any {
 	elems := xaObjWasmSpecGet(spec, alSym("elems"))
 	datas := xaObjWasmSpecGet(spec, alSym("datas"))
 	names := xaObjWasmSpecGet(spec, alSym("names"))
+	_ = func() any { if (xaObjWasmLen(names) > alWrap((xaObjWasmLen(imports) + xaObjWasmLen(funcs)))) { return func() any { panic("wasm name section: function index out of range") }() }; return true }()
 	customs := xaObjWasmSpecGet(spec, alSym("customs"))
 	a0 := xaObjWasmBs([]any{0, 97, 115, 109, 1, 0, 0, 0}, nil)
 	a1 := xaObjWasmSection(
@@ -1362,30 +1363,8 @@ func xaObjWasmPpRw(xs any, lp any, d any, w any, pend any, lc any, cs any, acc a
 						acc,
 					)
 				}
-			} else if (op == 33) {
-				r := xaObjWasmPpUleb(alTail(xs), 0, 1)
-				return xaObjWasmPpRw(
-					alTail(r),
-					lp,
-					d,
-					w,
-					alHead(r),
-					alAnd(lc, func() any { return (pend < 0) }),
-					cs,
-					xaObjWasmPpFlush(pend, acc),
-				)
-			} else if (op == 34) {
-				r := xaObjWasmPpUleb(alTail(xs), 0, 1)
-				return xaObjWasmPpRw(
-					alTail(r),
-					lp,
-					d,
-					w,
-					-1,
-					nil,
-					cs,
-					xaObjWasmPpLop(34, alHead(r), xaObjWasmPpFlush(pend, acc)),
-				)
+			} else if ((op == 33) || (op == 34)) {
+				return xaObjWasmPpRwSet(op, xaObjWasmPpUleb(alTail(xs), 0, 1), lp, d, w, pend, lc, cs, acc)
 			} else if ((op == 69) && alTruthy(lc) && (pend < 0)) {
 				return xaObjWasmPpRw(
 					alTail(xs),
@@ -1401,6 +1380,28 @@ func xaObjWasmPpRw(xs any, lp any, d any, w any, pend any, lc any, cs any, acc a
 				return xaObjWasmPpRwOp(op, alTail(xs), lp, d, w, cs, xaObjWasmPpFlush(pend, acc))
 			}
 		}
+	}
+}
+
+// Elide write-only locals while preserving the producer and its stack effect.
+func xaObjWasmPpRwSet(op any, r any, lp any, d any, w any, pend any, lc any, cs any, acc any) any {
+	v := alHead(r)
+	a := xaObjWasmPpFlush(pend, acc)
+	if ((alGet(nth(0, lp), v) == nil) && (alGet(nth(2, lp), v) == nil)) {
+		return xaObjWasmPpRw(
+			alTail(r),
+			lp,
+			d,
+			w,
+			-1,
+			nil,
+			cs,
+			func() any { if (op == 33) { return xaObjWasmDrop(a) }; return a }(),
+		)
+	} else if (op == 33) {
+		return xaObjWasmPpRw(alTail(r), lp, d, w, v, alAnd(lc, func() any { return (pend < 0) }), cs, a)
+	} else {
+		return xaObjWasmPpRw(alTail(r), lp, d, w, -1, nil, cs, xaObjWasmPpLop(34, v, a))
 	}
 }
 
@@ -1847,6 +1848,63 @@ func xaObjWasmPpShake(fs any, nimp any, roots any) any {
 	}
 }
 
+// Mark signature indices referenced by surviving functions or imports.
+func xaObjWasmPpTypeUses(recs any, col any, m any) any {
+	if (recs == nil) {
+		return m
+	} else {
+		return xaObjWasmPpTypeUses(alTail(recs), col, alPut(m, nth(col, alHead(recs)), true))
+	}
+}
+
+// Retain live signatures, recording the old-to-new index map in declaration order.
+func xaObjWasmPpTypePlan(types any, uses any, i any, j any, m any, acc any) any {
+	if (types == nil) {
+		return alCons(reverse(acc), m)
+	} else if (!(alHas(uses, i))) {
+		return xaObjWasmPpTypePlan(alTail(types), uses, alWrap((i + 1)), j, m, acc)
+	} else {
+		return xaObjWasmPpTypePlan(
+			alTail(types),
+			uses,
+			alWrap((i + 1)),
+			alWrap((j + 1)),
+			alPut(m, i, j),
+			alCons(alHead(types), acc),
+		)
+	}
+}
+
+// Rewrite imports or defined functions, preserving all non-signature fields.
+func xaObjWasmPpTypeRecs(recs any, importsP any, m any, acc any) any {
+	if (recs == nil) {
+		return reverse(acc)
+	} else {
+		r := alHead(recs)
+		return xaObjWasmPpTypeRecs(
+			alTail(recs),
+			importsP,
+			m,
+			alCons(func() any { if alTruthy(importsP) { return []any{alHead(r), nth(1, r), alGet(m, nth(2, r))} }; return alCons(alGet(m, alHead(r)), alTail(r)) }(), acc),
+		)
+	}
+}
+
+// Compact backend signatures after shaking; call_indirect and tags reserve indices 0 and 1.
+func xaObjWasmPpTypes(types any, imports any, funcs any) any {
+	uses := xaObjWasmPpTypeUses(
+		imports,
+		2,
+		xaObjWasmPpTypeUses(funcs, 0, alPut(alPut(map[any]any{}, 0, true), 1, true)),
+	)
+	plan := xaObjWasmPpTypePlan(types, uses, 0, 0, map[any]any{}, nil)
+	return []any{
+		alHead(plan),
+		xaObjWasmPpTypeRecs(imports, true, alTail(plan), nil),
+		xaObjWasmPpTypeRecs(funcs, nil, alTail(plan), nil),
+	}
+}
+
 // Forward bytes of one post-processed body (all locals parameters) with identity call numbering (trap function 7).
 func xaObjWasmPpRun(body any, rv any) any {
 	r := xaObjWasmPpBody(body, 64, nil, rv, 7)
@@ -1886,6 +1944,11 @@ func xaObjWasmPpSelftest() any {
 		nil,
 		0,
 	)
+	ts := xaObjWasmPpTypes(
+		[]any{alSym("closure"), alSym("tag"), alSym("dead"), alSym("live")},
+		[]any{[]any{"env", "f", 3}},
+		[]any{[]any{3, nil, nil}},
+	)
 	return xaObjWasmPpCheck(
 		[]any{
 			[]any{
@@ -1922,11 +1985,20 @@ func xaObjWasmPpSelftest() any {
 			[]any{"shake-calls", nth(2, alHead(alHead(sh))), []any{16, 2}},
 			[]any{"shake-import", nth(2, nth(1, alHead(sh))), []any{16, 0}},
 			[]any{"shake-dead", alGet(alTail(sh), 2), nil},
+			[]any{
+				"compact-types-keeps-implicit-indices",
+				ts,
+				[]any{
+					[]any{alSym("closure"), alSym("tag"), alSym("live")},
+					[]any{[]any{"env", "f", 2}},
+					[]any{[]any{2, nil, nil}},
+				},
+			},
 			[]any{"relocal-decls", nth(2, rl), []any{126, 127}},
 			[]any{
 				"relocal-body",
 				xaObjWasmPpFix(nth(0, rl), map[any]any{}, nth(3, rl), nil),
-				[]any{32, 1, 32, 1, 124, 32, 2, 26, 34, 0, 26},
+				[]any{32, 1, 32, 1, 124, 32, 2, 26, 26},
 			},
 			[]any{
 				"spg-add",
@@ -1965,8 +2037,8 @@ func xaObjWasmPpSelftest() any {
 			},
 			[]any{
 				"spg-neg-tee",
-				xaObjWasmPpRun([]any{32, 0, 33, 1, 66, 5, 34, 2, 32, 1, 124, 26}, nil),
-				[]any{32, 0, 33, 1, 66, 5, 34, 2, 32, 1, 124, 26},
+				xaObjWasmPpRun([]any{32, 0, 33, 1, 66, 5, 34, 2, 32, 1, 124, 32, 2, 124, 26}, nil),
+				[]any{32, 0, 33, 1, 66, 5, 34, 2, 32, 1, 124, 32, 2, 124, 26},
 			},
 			[]any{
 				"simd-const",
@@ -2068,7 +2140,7 @@ func xaObjWasmPpCopySelftest() any {
 func xaObjWasmPpSelftestCli() any {
 	bad := xaAppendFast(xaObjWasmPpSelftest(), xaObjWasmPpCopySelftest())
 	if (bad == nil) {
-		print("[PASS] wasm body post-pass self-test (34 cases)")
+		print("[PASS] wasm body post-pass self-test (35 cases)")
 		return 0
 	} else {
 		panic(alCat("wasm body post-pass self-test failed: ", formatSexp(bad)))

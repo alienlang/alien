@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 13 fns, 0 structs | 7 effectful]
+# [Alien pure view (python) | 14 fns, 0 structs | 8 effectful]
 # effects: sys-exec=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -44,6 +44,7 @@ def xav_print_help():
     print("  --arch <arch>       Target architecture for --file: x86-64 (default) or aarch64")
     print("  --target <triple>   Alias for --arch: x86_64-linux or aarch64-linux")
     print("  --air-file <dump>   Directly verify a dumped AIR, x86-64 MIR, or AArch64 MIR S-expression file")
+    print("  --verify-elf-mir <elf>  Bind a closed packed x86-64 ELF to --air-file <mir> under strict MIR policy")
     print("  --strict-unpriv     Enforce Tier B capability-free MIR policy (reject FFI, JIT, I/O, and effectful closures)")
     print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check")
     print("  --ct-check <fn>:<i,j,...>")
@@ -121,21 +122,22 @@ def xav_default_cfg() -> XaiCfgMap:
     m = {}
     m_2 = map_put(m, "file", None)
     m_3 = map_put(m_2, "air-file", None)
-    m_4 = map_put(m_3, "check-encoder", None)
-    m_5 = map_put(m_4, "self-test", None)
-    m_6 = map_put(m_5, "compiler", None)
-    m_7 = map_put(m_6, "jobs", 8)
-    m_8 = map_put(m_7, "verbose", None)
-    m_9 = map_put(m_8, "strict-unpriv", None)
-    m_10 = map_put(m_9, "arch", "x86-64")
-    m_11 = map_put(m_10, "help", None)
-    m_12 = map_put(m_11, "ct-specs", None)
-    m_13 = map_put(m_12, "ct-declass", None)
-    m_14 = map_put(m_13, "ct-level", "both")
-    m_15 = map_put(m_14, "ct-leaf", None)
-    m_16 = map_put(m_15, "ct-leaf-hex", None)
-    m_17 = map_put(m_16, "leaves", None)
-    return m_17
+    m_4 = map_put(m_3, "elf-mir", None)
+    m_5 = map_put(m_4, "check-encoder", None)
+    m_6 = map_put(m_5, "self-test", None)
+    m_7 = map_put(m_6, "compiler", None)
+    m_8 = map_put(m_7, "jobs", 8)
+    m_9 = map_put(m_8, "verbose", None)
+    m_10 = map_put(m_9, "strict-unpriv", None)
+    m_11 = map_put(m_10, "arch", "x86-64")
+    m_12 = map_put(m_11, "help", None)
+    m_13 = map_put(m_12, "ct-specs", None)
+    m_14 = map_put(m_13, "ct-declass", None)
+    m_15 = map_put(m_14, "ct-level", "both")
+    m_16 = map_put(m_15, "ct-leaf", None)
+    m_17 = map_put(m_16, "ct-leaf-hex", None)
+    m_18 = map_put(m_17, "leaves", None)
+    return m_18
 
 # Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits.
 def xav_parse_pos_int_loop(s: str, i: int, n: int, acc: int):
@@ -195,10 +197,15 @@ def xav_parse_args_loop(args: XaiStrList, cfg: XaiCfgMap) -> tuple[bool, Any]:
             else:
                 return xav_parse_args_loop(tail(rem), map_put(cfg, "file", head(rem)))
         elif al_equal(a, "--air-file"):
-            if (rem is None):
-                return cons(None, "missing value for --air-file")
+            if ((rem is None) or al_truthy(cfg.get("air-file"))):
+                return cons(None, "expected one --air-file <dump>")
             else:
                 return xav_parse_args_loop(tail(rem), map_put(cfg, "air-file", head(rem)))
+        elif al_equal(a, "--verify-elf-mir"):
+            if ((rem is None) or al_truthy(cfg.get("elf-mir"))):
+                return cons(None, "expected one --verify-elf-mir <elf>")
+            else:
+                return xav_parse_args_loop(tail(rem), map_put(cfg, "elf-mir", head(rem)))
         elif al_equal(a, "--ct-check"):
             if (rem is None):
                 return cons(None, "missing value for --ct-check")
@@ -311,7 +318,33 @@ def xav_run_ct_mode(cfg: XaiCfgMap, t0) -> int:
             else:
                 return 1
 
-# Exported CLI entrypoint dispatching --air-file, --file, --check-encoder, and --self-test modes.
+# Dispatch binary binding before the dump-only and CT modes so it cannot accidentally report their PASS.
+# local
+# !caps: (!io !fs !exec !try)
+def xav_run_elf_mir_mode(cfg: XaiCfgMap, t0) -> int:
+    elf = cfg.get("elf-mir")
+    mir = cfg.get("air-file")
+    comp = cfg.get("compiler")
+    if ((mir is None) or
+        (not al_equal(cfg.get("arch"), "x86-64")) or
+        al_truthy(cfg.get("file")) or
+        al_truthy(cfg.get("check-encoder")) or
+        al_truthy(cfg.get("self-test")) or
+        al_truthy(cfg.get("ct-leaf")) or
+        al_truthy(cfg.get("ct-leaf-hex")) or
+        al_truthy(cfg.get("ct-specs"))):
+        return xav_err("--verify-elf-mir requires --air-file <x86-64 MIR dump> and no other verifier mode")
+    elif (not al_truthy(xav_executable_p(comp))):
+        return xav_err(("encoder compiler not executable: " + comp))
+    else:
+        td = xav_mktemp_dir()
+        if (not al_truthy(head(td))):
+            return xav_err(tail(td))
+        else:
+            err = xav_elf_bind_files(elf, mir, comp, tail(td))
+            return xav_finish(tail(td), t0, al_equal(err, ""), ("packed ELF text and jump-table bytes match verified MIR" if al_equal(err, "") else err))
+
+# Exported CLI entrypoint dispatching dump, binary binding, source and self-test modes.
 # !caps: (!io !fs !exec !actors !try)
 def xa_cli_main():
     t0 = sys_time_ns()
@@ -322,6 +355,8 @@ def xa_cli_main():
         cfg = xav_fill_defaults(tail(pres))
         if al_truthy(cfg.get("help")):
             return xav_print_help()
+        elif al_truthy(cfg.get("elf-mir")):
+            return xav_run_elf_mir_mode(cfg, t0)
         elif (not (cfg.get("ct-leaf") is None)):
             if (not al_truthy(xav_file_exists_p(cfg.get("ct-leaf")))):
                 return xav_err(("ELF file not found: " + cfg.get("ct-leaf")))
@@ -357,7 +392,8 @@ def xa_cli_main():
                     td = tail(td_res)
                     if al_truthy(cfg.get("self-test")):
                         ok, msg = xav_run_self_test(comp, td, cfg.get("verbose"), cfg.get("jobs"))
-                        return xav_finish(td, t0, ok, msg)
+                        sip_err = (xav_sip_selftest(comp, td) if al_truthy(ok) else "")
+                        return xav_finish(td, t0, (al_equal(sip_err, "") if al_truthy(ok) else None), (msg if (not al_truthy(ok)) else ((msg + " elf_mir_binding=OK") if al_equal(sip_err, "") else ("ELF/MIR binding self-test: " + sip_err))))
                     elif al_truthy(cfg.get("check-encoder")):
                         ok, msg = xav_run_check_encoder(comp, td)
                         return xav_finish(td, t0, ok, msg)

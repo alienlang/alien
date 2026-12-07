@@ -8,7 +8,7 @@
           round-even-f64 nice-axis-max nice-axis-max-opt fmt-tick lmap lfilter-map keep-some
           md-row fmt-pct-vs-list list-last list-init
           list-min-f64 list-max-f64 sort-by join-oxford valid-nonneg-float valid-pos-float
-          valid-nonneg-int pos-f64-p pos-int-p jget-raw jget-bool-tri fmt-ms fmt-bytes-si
+          valid-nonneg-int pos-f64-p pos-int-p jget-raw jget-bool-tri fmt-ms fmt-bytes-si safe-fmt-bytes-si
           fmt-count-short fmt-k-exact fmt-ratio fmt-pct-better fmt-pair-ms ascii-digit-p
           ascii-lower-byte scan-digits parse-out-kv get-compile-ms get-compile-min-ms
           get-compile-bytes get-compile-ldd get-go-version-short get-erlang-label get-py-short
@@ -618,6 +618,13 @@
         ((>= b 1000000) (cat (fmt-f64-dec (f64/ (int->finite-f64 b) 1000000.0) 2 nil) " MB"))
         (compact (cat (fmt-f64-dec (f64/ (int->finite-f64 b) 1000.0) 0 nil) " KB"))
         (t (cat (fmt-f64-dec (f64/ (int->finite-f64 b) 1000.0) 1 nil) " KB")))))
+
+  ;; Formats a positive byte count via fmt-bytes-si, falling back to compact bytes on f64 overflow.
+  (def safe-fmt-bytes-si (n compact)
+    (cond
+      ((not (pos-int-p n)) "n/a")
+      ((null (int->finite-f64-opt n)) (cat (fmt-int-compact n) " B"))
+      (t (fmt-bytes-si n compact))))
 
   ;; Formats an integer count compactly as "1.04M", "50k", or plain digits.
   (def fmt-count-short (n)

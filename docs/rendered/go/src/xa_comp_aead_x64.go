@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 197 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 226 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -300,14 +300,23 @@ func xaAeadLe(v any, n any) any {
 	}
 }
 
-// ModRM [+ SIB] + displacement bytes for `[base + disp]` with ModRM.reg = `reg` (disp8 when it fits, else disp32;
-// an rsp/r12 base takes the SIB byte 0x24, and rbp/r13 never use the displacement-free mod 00 form).
+// ModRM [+ SIB] + displacement bytes for `[base + disp]` with ModRM.reg = `reg` (disp8 = disp / `sc` when that is
+// exact and fits, else disp32; `sc` is the EVEX disp8*N scale, 1 otherwise; an rsp/r12 base takes the SIB byte 0x24,
+// and rbp/r13 never use the displacement-free mod 00 form).
+// local
+func xaAeadMemopn(reg any, base any, disp any, sc any) any {
+	rm := alMod(base, 8)
+	q := alDiv(disp, sc)
+	n := func() any { if (((q * sc) == disp) && (q >= -128) && (q <= 127)) { return 1 }; return 4 }()
+	m := (func() any { if (n == 1) { return 64 }; return 128 }() + (alMod(reg, 8) * 8) + rm)
+	d := func() any { if (n == 1) { return xaAeadLe(q, 1) }; return xaAeadLe(disp, 4) }()
+	return alCons(m, func() any { if (rm == 4) { return alCons(36, d) }; return d }())
+}
+
+// ModRM [+ SIB] + displacement bytes for `[base + disp]` (legacy, VEX and GPR forms: unscaled disp8).
 // local
 func xaAeadMemop(reg any, base any, disp any) any {
-	rm := alMod(base, 8)
-	n := func() any { if ((disp >= -128) && (disp <= 127)) { return 1 }; return 4 }()
-	m := (func() any { if (n == 1) { return 64 }; return 128 }() + (alMod(reg, 8) * 8) + rm)
-	return alCons(m, func() any { if (rm == 4) { return alCons(36, xaAeadLe(disp, n)) }; return xaAeadLe(disp, n) }())
+	return xaAeadMemopn(reg, base, disp, 1)
 }
 
 // Emit a REX.W general-purpose instruction with opcode bytes `opcs`, ModRM.reg `reg`, a `[base + disp]` operand
@@ -462,6 +471,83 @@ func xaAeadVprold(acc any, dst any, src any, imm any) any {
 	)
 }
 
+// EVEX prefix bytes (62 P0 P1 P2, unmasked, no broadcast) for vector length `ll` (0 xmm, 1 ymm, 2 zmm), `pp`, map
+// `mm`, W bit `w`, second source `v` and ModRM.reg `reg` (registers 0..31); `rm` is a register, or a base GPR when
+// `mem` (EVEX.X stays set).
+// local
+func xaAeadEvp(ll any, pp any, mm any, w any, v any, reg any, rm any, mem any) any {
+	return []any{
+		98,
+		(func() any { if ((reg & 8) == 0) { return 128 }; return 0 }() + func() any { if (alTruthy(mem) || (rm < 16)) { return 64 }; return 0 }() + func() any { if ((rm & 8) == 0) { return 32 }; return 0 }() + func() any { if (reg < 16) { return 16 }; return 0 }() + mm),
+		((w * 128) + ((15 - (v & 15)) * 8) + 4 + pp),
+		((ll * 32) + func() any { if (v < 16) { return 8 }; return 0 }()),
+	}
+}
+
+// Emit an EVEX register-form instruction (fields as in `xa-aead-evp`); `imm` < 0 omits imm8.
+// local
+func xaAeadEv(acc any, ll any, pp any, mm any, w any, v any, opc any, reg any, rm any, imm any) any {
+	return xaAeadEmitBytes(
+		acc,
+		append(
+			xaAeadEvp(ll, pp, mm, w, v, reg, rm, nil),
+			alCons(opc, alCons(xaAeadModrm(reg, rm), func() any { if (imm < 0) { return nil }; return []any{imm} }())),
+		),
+	)
+}
+
+// As `xa-aead-ev` with a `[base + disp]` operand whose disp8 is compressed by the memory operand size `n`.
+// local
+func xaAeadEvm(acc any, ll any, pp any, mm any, w any, v any, opc any, reg any, base any, disp any, n any, imm any) any {
+	return xaAeadEmitBytes(
+		acc,
+		append(
+			xaAeadEvp(ll, pp, mm, w, v, reg, base, true),
+			alCons(opc, append(
+				xaAeadMemopn(reg, base, disp, n),
+				func() any { if (imm < 0) { return nil }; return []any{imm} }(),
+			)),
+		),
+	)
+}
+
+// Emit a 512-bit EVEX.66 register-form `dst <- a op b` in map `mm` with W bit `w` (vpxord, vpaddd, vpshufb, vaesenc,
+// vpclmulqdq, vpternlogq, vshufi64x2).
+// local
+func xaAeadZ3(acc any, mm any, w any, opc any, dst any, a any, b any, imm any) any {
+	return xaAeadEv(acc, 2, 1, mm, w, a, opc, dst, b, imm)
+}
+
+// Emit `vmovdqu64 zmm, [base + disp]`.
+// local
+func xaAeadZld(acc any, z any, base any, disp any) any {
+	return xaAeadEvm(acc, 2, 2, 1, 1, 0, 111, z, base, disp, 64, -1)
+}
+
+// Emit `vmovdqu64 [base + disp], zmm`.
+// local
+func xaAeadZst(acc any, base any, disp any, z any) any {
+	return xaAeadEvm(acc, 2, 2, 1, 1, 0, 127, z, base, disp, 64, -1)
+}
+
+// Emit `vpxord zmm_dst, zmm_a, zmm_b`.
+// local
+func xaAeadZxor(acc any, dst any, a any, b any) any {
+	return xaAeadZ3(acc, 1, 0, 239, dst, a, b, -1)
+}
+
+// Emit `vpclmulqdq zmm_dst, zmm_a, zmm_b, imm8`.
+// local
+func xaAeadZclmul(acc any, dst any, a any, b any, imm any) any {
+	return xaAeadZ3(acc, 3, 0, 68, dst, a, b, imm)
+}
+
+// Emit `vbroadcasti32x4 zmm, [rsp + off]` (the 16 bytes into all 4 lanes).
+// local
+func xaAeadZbcast(acc any, z any, off any) any {
+	return xaAeadEvm(acc, 2, 1, 2, 0, 0, 90, z, 4, off, 16, -1)
+}
+
 // Emit BMI2 `mulx hi, lo, src` (hi:lo = rdx * src, flags untouched).
 // local
 func xaAeadMulx(acc any, hi any, lo any, src any) any {
@@ -523,14 +609,14 @@ func xaAeadWipeFrame(acc any, off any, n any) any {
 }
 
 // Emit `rt_aead_hw_probe(rdi=dummy) -> rax=flags` (bit layout above; 1 = portable only).
-// `ALIEN_NO_HW_AEAD=1` forces 1 and `ALIEN_NO_HW_AEAD=2` clears bits 3 and 4 (the 4-block AES-NI and AVX2 leaves),
-// so tests can check every leaf against the portable code bit-for-bit on one host.
+// `ALIEN_NO_HW_AEAD=1` forces 1, `ALIEN_NO_HW_AEAD=2` clears bits 3, 4 and 6 (the 4-block AES-NI and AVX2 leaves) and
+// `ALIEN_NO_HW_AEAD=3` clears bit 6 (the 8-block ymm loops), so tests check every leaf bit-for-bit on one host.
 // local
 func xaRtAeadProbeOnto(acc any) any {
 	return xaAsm(
 		acc,
 		label("rt_aead_hw_probe"),
-		xorRr(7, 7),
+		movRi(7, -1),
 		movRrip(8, "rt_cli_envp"),
 		cmpRi(8, 0),
 		jcc("e", ".Laead_probe_cpuid"),
@@ -570,9 +656,13 @@ func xaRtAeadProbeOnto(acc any) any {
 		movzxRm8(0, 9, 0),
 		cmpRi(0, 49),
 		jcc("e", ".Laead_env_sw"),
+		movRi(7, -65),
+		cmpRi(0, 51),
+		jcc("e", ".Laead_env_none"),
+		movRi(7, -1),
 		cmpRi(0, 50),
 		jcc("ne", ".Laead_env_lp"),
-		movRi(7, 1),
+		movRi(7, -89),
 		jmp(".Laead_env_none"),
 		label(".Laead_env_sw"),
 		addRi(4, 24),
@@ -630,11 +720,13 @@ func xaRtAeadProbeOnto(acc any) any {
 		cmpRi(11, 230),
 		jcc("ne", ".Laead_probe_done"),
 		orRi(8, 16),
+		testRi(3, 1073741824),
+		jcc("e", ".Laead_probe_done"),
+		testRi(8, 8),
+		jcc("e", ".Laead_probe_done"),
+		orRi(8, 64),
 		label(".Laead_probe_done"),
-		testRr(7, 7),
-		jcc("e", ".Laead_probe_ret"),
-		andRi(8, -25),
-		label(".Laead_probe_ret"),
+		andRr(8, 7),
 		xorRr(11, 11),
 		pop(3),
 		movRr(0, 8),
@@ -1084,15 +1176,20 @@ func xaAeadYround(acc any, r any, nr any) any {
 	}
 }
 
-// Emit AES rounds r..nr on ymm0..ymm3, each followed by the next `k` instructions of the forward list `g` (the
-// stitched GHASH), so the AES and carry-less multiply pipes overlap; any leftover instructions follow the last round.
+// Emit AES rounds r..nr on ymm0..ymm3 (zmm0..zmm3 when `z`), each followed by the next `k` instructions of the
+// forward list `g` (the stitched GHASH), so the AES and carry-less multiply pipes overlap; any leftover instructions
+// follow the last round.
 // local
-func xaAeadYstitch(acc any, r any, nr any, g any, k any) any {
-	pr := xaAeadPushN(xaAeadYround(acc, r, nr), g, k)
+func xaAeadYstitch(acc any, r any, nr any, g any, k any, z any) any {
+	pr := xaAeadPushN(
+		func() any { if alTruthy(z) { return xaAeadZround(acc, r, nr) }; return xaAeadYround(acc, r, nr) }(),
+		g,
+		k,
+	)
 	if (r == nr) {
 		return alHead(xaAeadPushN(alHead(pr), alTail(pr), 1000000))
 	} else {
-		return xaAeadYstitch(alHead(pr), (r + 1), nr, alTail(pr), k)
+		return xaAeadYstitch(alHead(pr), (r + 1), nr, alTail(pr), k, z)
 	}
 }
 
@@ -1101,7 +1198,7 @@ func xaAeadYstitch(acc any, r any, nr any, g any, k any) any {
 func xaAeadYencGhash(acc any, nr any) any {
 	g := reverse(xaAeadYghash8(nil, 4, 5, 8, 9))
 	k := alDiv((alLen(g) + nr), (nr + 1))
-	return xaAeadYstitch(acc, 0, nr, g, k)
+	return xaAeadYstitch(acc, 0, nr, g, k, nil)
 }
 
 // Emit the 4 next counter-block pairs into ymm0..ymm3 (byte-swapped to big-endian) and advance ymm11 by 8.
@@ -1181,7 +1278,7 @@ func xaAeadHpair(acc any, loSrc any, hiSrc any, dst any) any {
 // H pairs, counter steps and the ymm byte-swap mask (label prefix `p`).
 // local
 func xaAeadVaesSetup(acc any, nr any, p any) any {
-	a0 := xaAsm(acc, movRm(0, 8, 72), testRi(0, 8), jcc("e", alCat(p, "_novaes")))
+	a0 := xaAsm(acc, movRm(0, 8, 72), andRi(0, 72), cmpRi(0, 8), jcc("ne", alCat(p, "_novaes")))
 	a1 := xaAsm(xaAeadGhashMul(a0), movdquMx(4, 1248, 10))
 	a2 := xaAsm(xaAeadGhashMul(a1), movdquMx(4, 1264, 10))
 	a3 := xaAsm(xaAeadGhashMul(a2), movdquMx(4, 1280, 10))
@@ -1226,8 +1323,9 @@ func xaAeadVaesCtr(acc any, nr any, p any) any {
 			xaAsm(
 				acc,
 				movRm(0, 8, 72),
-				testRi(0, 8),
-				jcc("e", alCat(p, "_bulk4")),
+				andRi(0, 72),
+				cmpRi(0, 8),
+				jcc("ne", alCat(p, "_bulk4")),
 				cmpRi(1, 128),
 				jcc("b", alCat(p, "_bulk4")),
 				vzeroupper(),
@@ -1261,6 +1359,451 @@ func xaAeadVaesCtr(acc any, nr any, p any) any {
 		movdquXm(8, 4, 320),
 		movdquXm(9, 4, 384),
 	)
+}
+
+// Add the 4 carry-less products of the byte-swapped ciphertext zmm(4 + j) (X folded into lane 0 when `xin` and
+// j = 0) by the H quad at `[rsp + q + 64 j]` to lo zmm8 / hi zmm9 / middle zmm14 (`first` initializes them; zmm12
+// temporary, `c` consumed). AES-128 (`nr` = 10) keeps Q0..Q3 in zmm27..zmm30, otherwise the quad is loaded into zmm11.
+// local
+func xaAeadZghashAcc(acc any, j any, first any, nr any, q any, xin any) any {
+	c := (4 + j)
+	h := func() any { if ((nr == 10) && (q == 1344)) { return (27 + j) }; return 11 }()
+	a0 := xaAeadZ3(acc, 2, 0, 0, c, c, 31, -1)
+	a1 := func() any { if (alTruthy(xin) && (j == 0)) { return xaAeadZxor(a0, c, c, 10) }; return a0 }()
+	a2 := func() any { if (h == 11) { return xaAeadZld(a1, 11, 4, (q + (64 * j))) }; return a1 }()
+	if alTruthy(first) {
+		return xaAeadZxor(
+			xaAeadZclmul(
+				xaAeadZclmul(xaAeadZclmul(xaAeadZclmul(a2, 8, c, h, 0), 9, c, h, 17), 14, c, h, 1),
+				c,
+				c,
+				h,
+				16,
+			),
+			14,
+			14,
+			c,
+		)
+	} else {
+		a3 := xaAeadZxor(xaAeadZclmul(a2, 12, c, h, 0), 8, 8, 12)
+		a4 := xaAeadZxor(xaAeadZclmul(a3, 12, c, h, 17), 9, 9, 12)
+		return xaAeadZ3(xaAeadZclmul(xaAeadZclmul(a4, 12, c, h, 1), c, c, h, 16), 3, 1, 37, 14, 12, c, 150)
+	}
+}
+
+// Fold the middle zmm `mid` into zmm `lo` / `hi` and reduce every 128-bit lane into `hi` with the constant at
+// `[rsp + 1600]` (two folds, as in `xa-aead-ghash-reduce`; temporary `t`).
+// local
+func xaAeadZreduce(acc any, lo any, hi any, mid any, t any) any {
+	a0 := xaAeadEv(xaAeadEv(acc, 2, 1, 1, 0, t, 115, 7, mid, 8), 2, 1, 1, 0, mid, 115, 3, mid, 8)
+	a1 := xaAeadEvm(
+		xaAeadZxor(xaAeadZxor(a0, lo, lo, t), hi, hi, mid),
+		2,
+		1,
+		3,
+		0,
+		lo,
+		68,
+		t,
+		4,
+		1600,
+		64,
+		0,
+	)
+	a2 := xaAeadEvm(
+		xaAeadZxor(xaAeadEv(a1, 2, 1, 1, 0, 0, 112, lo, lo, 78), lo, lo, t),
+		2,
+		1,
+		3,
+		0,
+		lo,
+		68,
+		t,
+		4,
+		1600,
+		64,
+		0,
+	)
+	return xaAeadZ3(xaAeadEv(a2, 2, 1, 1, 0, 0, 112, lo, lo, 78), 3, 1, 37, hi, lo, t, 150)
+}
+
+// zmm `dst` = zmm `a` * zmm `h` lane-wise, reduced (`a` and `h` kept; temporaries `lo`, `mid`, `t`).
+// local
+func xaAeadZmulr(acc any, dst any, a any, h any, lo any, mid any, t any) any {
+	a0 := xaAeadZclmul(
+		xaAeadZclmul(xaAeadZclmul(xaAeadZclmul(acc, lo, a, h, 0), dst, a, h, 17), mid, a, h, 1),
+		t,
+		a,
+		h,
+		16,
+	)
+	return xaAeadZreduce(xaAeadZxor(a0, mid, mid, t), lo, dst, mid, t)
+}
+
+// Emit one 16-block GHASH part over the big-endian block quads zmm4..zmm7 with the H quads at `[rsp + q]`: `init`
+// starts new lo / hi / middle sums, `xin` folds X into the first block, and `red` reduces and folds the 4 lanes into
+// xmm10 (X).
+// local
+func xaAeadZghashPart(acc any, nr any, q any, xin any, init any, red any) any {
+	a0 := xaAeadZghashAcc(
+		xaAeadZghashAcc(
+			xaAeadZghashAcc(xaAeadZghashAcc(acc, 0, init, nr, q, xin), 1, nil, nr, q, xin),
+			2,
+			nil,
+			nr,
+			q,
+			xin,
+		),
+		3,
+		nil,
+		nr,
+		q,
+		xin,
+	)
+	if alTruthy(red) {
+		return xaAeadXvpxor(
+			xaAeadVextracti128(
+				xaAeadVx(
+					xaAeadEv(xaAeadZreduce(a0, 8, 9, 14, 12), 2, 1, 3, 1, 0, 59, 9, 12, 1),
+					1,
+					1,
+					1,
+					9,
+					239,
+					9,
+					12,
+					-1,
+				),
+				12,
+				9,
+				1,
+			),
+			10,
+			9,
+			12,
+		)
+	} else {
+		return a0
+	}
+}
+
+// Emit AES round group `r` (0 = whitening XOR, `nr` = vaesenclast) on zmm0..zmm3 with round key zmm(16 + r).
+// local
+func xaAeadZround(acc any, r any, nr any) any {
+	k := (16 + r)
+	o := func() any {
+		if (r == 0) {
+			return 239
+		} else if (r == nr) {
+			return 221
+		} else {
+			return 220
+		}
+	}()
+	m := func() any { if (r == 0) { return 1 }; return 2 }()
+	return xaAeadZ3(
+		xaAeadZ3(
+			xaAeadZ3(xaAeadZ3(acc, m, 0, o, 0, 0, k, -1), m, 0, o, 1, 1, k, -1),
+			m,
+			0,
+			o,
+			2,
+			2,
+			k,
+			-1,
+		),
+		m,
+		0,
+		o,
+		3,
+		3,
+		k,
+		-1,
+	)
+}
+
+// Emit the next 16 byte-swapped counter blocks into zmm0..zmm3 and advance zmm13 by 16.
+// local
+func xaAeadZctr(acc any) any {
+	a0 := xaAeadZ3(xaAeadZ3(acc, 1, 0, 254, 1, 13, 15, -1), 2, 0, 0, 0, 13, 31, -1)
+	a1 := xaAeadZ3(xaAeadZ3(a0, 1, 0, 254, 2, 1, 15, -1), 2, 0, 0, 1, 1, 31, -1)
+	a2 := xaAeadZ3(xaAeadZ3(a1, 1, 0, 254, 3, 2, 15, -1), 2, 0, 0, 2, 2, 31, -1)
+	return xaAeadZ3(xaAeadZ3(a2, 1, 0, 254, 13, 3, 15, -1), 2, 0, 0, 3, 3, 31, -1)
+}
+
+// Emit `zmm(d_i) = zmm_i ^ [rsi + 64 i]; [rdx + 64 i] = zmm(d_i)` for the 4 keystream quads into registers `ds`,
+// then `rsi += 256; rdx += 256; rcx -= 256` once `ds` is exhausted.
+// local
+func xaAeadZxorOut(acc any, ds any, i any) any {
+	if (ds == nil) {
+		return xaAsm(acc, addRi(6, 256), addRi(2, 256), subRi(1, 256))
+	} else {
+		return xaAeadZxorOut(
+			xaAeadZst(
+				xaAeadEvm(acc, 2, 1, 1, 0, i, 239, alHead(ds), 6, (64 * i), 64, -1),
+				2,
+				(64 * i),
+				alHead(ds),
+			),
+			alTail(ds),
+			(i + 1),
+		)
+	}
+}
+
+// Emit one 256-byte iteration: the next 16 counter blocks, `nr` AES rounds stitched with the reverse instruction
+// list `g` (a GHASH part, or nil), and the output XOR into registers `ds`.
+// local
+func xaAeadZstep(acc any, nr any, g any, ds any) any {
+	gl := reverse(g)
+	return xaAeadZxorOut(
+		xaAeadYstitch(xaAeadZctr(acc), 0, nr, gl, alDiv((alLen(gl) + nr), (nr + 1)), true),
+		ds,
+		0,
+	)
+}
+
+// Load the 4 ciphertext quads at `[rsi]` into zmm4..zmm7.
+// local
+func xaAeadZld4(acc any) any {
+	return xaAeadZld(xaAeadZld(xaAeadZld(xaAeadZld(acc, 4, 6, 0), 5, 6, 64), 6, 6, 128), 7, 6, 192)
+}
+
+// Broadcast round keys rk[r..nr] into zmm(16 + r).
+// local
+func xaAeadZrkLoop(acc any, r any, nr any) any {
+	if (r > nr) {
+		return acc
+	} else {
+		return xaAeadZrkLoop(xaAeadZbcast(acc, (16 + r), (16 * r)), (r + 1), nr)
+	}
+}
+
+// Emit `vinserti32x4 zmm_dst, zmm_src, [rsp + off], imm8`.
+// local
+func xaAeadZinsM(acc any, dst any, src any, off any, imm any) any {
+	return xaAeadEvm(acc, 2, 1, 3, 0, src, 56, dst, 4, off, 16, imm)
+}
+
+// Compute the H quads in registers and store them: Q3 (zmm0) = H^4'..H^1', Q2 (zmm2) = Q3 * H^4,
+// Q1 (zmm4) = Q3 * H^8 and Q0 (zmm8) = Q2 * H^8, then Q4..Q7 = Q0..Q3 * H^16 (3 dependent multiply levels); AES-128
+// also copies Q0..Q3 into zmm27..zmm30.
+// local
+func xaAeadZhpow(acc any, nr any) any {
+	a0 := xaAeadZinsM(
+		xaAeadZinsM(xaAeadZinsM(xaAeadZbcast(acc, 0, 368), 0, 0, 352, 1), 0, 0, 336, 2),
+		0,
+		0,
+		320,
+		3,
+	)
+	a1 := xaAeadZmulr(xaAeadZbcast(a0, 1, 368), 2, 0, 1, 3, 5, 6)
+	a2 := xaAeadZmulr(
+		xaAeadZmulr(xaAeadZ3(a1, 3, 1, 67, 3, 2, 2, 0), 4, 0, 3, 5, 6, 7),
+		8,
+		2,
+		3,
+		9,
+		12,
+		14,
+	)
+	a3 := xaAeadZmulr(
+		xaAeadZmulr(xaAeadZ3(a2, 3, 1, 67, 15, 8, 8, 0), 1, 8, 15, 3, 5, 6),
+		7,
+		4,
+		15,
+		9,
+		12,
+		14,
+	)
+	a4 := xaAeadZmulr(xaAeadZmulr(a3, 3, 2, 15, 5, 6, 9), 5, 0, 15, 6, 12, 14)
+	a5 := xaAeadZst(xaAeadZst(xaAeadZst(xaAeadZst(a4, 4, 1344, 8), 4, 1408, 4), 4, 1472, 2), 4, 1536, 0)
+	a6 := xaAeadZst(xaAeadZst(xaAeadZst(xaAeadZst(a5, 4, 1664, 1), 4, 1728, 7), 4, 1792, 3), 4, 1856, 5)
+	if (nr == 10) {
+		return xaAeadEv(
+			xaAeadEv(
+				xaAeadEv(xaAeadEv(a6, 2, 1, 1, 1, 0, 111, 27, 8, -1), 2, 1, 1, 1, 0, 111, 28, 4, -1),
+				2,
+				1,
+				1,
+				1,
+				0,
+				111,
+				29,
+				2,
+				-1,
+			),
+			2,
+			1,
+			1,
+			1,
+			0,
+			111,
+			30,
+			0,
+			-1,
+		)
+	} else {
+		return a6
+	}
+}
+
+// Fill the zmm frame: the counters xmm11 + 1..4 into the lanes of zmm13 (built in xmm0..xmm3), round keys,
+// byte-swap mask, reduction constant, H quads and the counter step (zmm15).
+// local
+func xaAeadZsetup(acc any, nr any) any {
+	a0 := xaAeadVxm(
+		xaAeadVxm(
+			xaAeadVxm(xaAeadVxm(acc, 0, 1, 1, 11, 254, 0, 4, 304, -1), 0, 1, 1, 0, 254, 1, 4, 304, -1),
+			0,
+			1,
+			1,
+			1,
+			254,
+			2,
+			4,
+			304,
+			-1,
+		),
+		0,
+		1,
+		1,
+		2,
+		254,
+		3,
+		4,
+		304,
+		-1,
+	)
+	a1 := xaAeadEv(
+		xaAeadEv(xaAeadEv(a0, 2, 1, 3, 0, 0, 56, 13, 1, 1), 2, 1, 3, 0, 13, 56, 13, 2, 2),
+		2,
+		1,
+		3,
+		0,
+		13,
+		56,
+		13,
+		3,
+		3,
+	)
+	a2 := xaAeadZbcast(xaAeadZrkLoop(xaAsm(a1, movdquMx(4, 1312, 6)), 0, nr), 31, 1312)
+	a3 := xaAeadZst(xaAeadZbcast(xaAsm(a2, movdquMx(4, 256, 7)), 12, 256), 4, 1600, 12)
+	return xaAeadZbcast(xaAeadStoreU32s(xaAeadZhpow(a3, nr), 0, 256, []any{4, 0, 0, 0}), 15, 256)
+}
+
+// Store zmm16 (zero) over the `n` 64-byte frame slots from `[rsp + off]`.
+// local
+func xaAeadZwipeSlots(acc any, off any, n any) any {
+	if (n == 0) {
+		return acc
+	} else {
+		return xaAeadZwipeSlots(xaAeadZst(acc, 4, off, 16), (off + 64), (n - 1))
+	}
+}
+
+// Zero zmm`i`..zmm31 (vzeroupper does not reach them).
+// local
+func xaAeadZwipeRegs(acc any, i any) any {
+	if (i > 31) {
+		return acc
+	} else {
+		return xaAeadZwipeRegs(xaAeadZxor(acc, i, i, i), (i + 1))
+	}
+}
+
+// Leave the zmm path: last used counter into xmm11, clear the upper register state, reload the xmm constants
+// (mask, reduction constant, H^1' and its middle) and wipe zmm16..zmm31 and the H-derived frame slots.
+// local
+func xaAeadZexit(acc any) any {
+	a0 := xaAeadVxm(xaAeadEv(acc, 2, 1, 3, 0, 0, 57, 13, 11, 0), 0, 1, 1, 11, 250, 11, 4, 304, -1)
+	a1 := xaAsm(
+		a0,
+		vzeroupper(),
+		movdquXm(6, 4, 1312),
+		movdquXm(7, 4, 1600),
+		movdquXm(8, 4, 320),
+		movdquXm(9, 4, 384),
+	)
+	return xaAeadZwipeRegs(
+		xaAeadZwipeSlots(xaAeadZwipeSlots(xaAeadZxor(a1, 16, 16, 16), 1344, 4), 1664, 4),
+		17,
+	)
+}
+
+// Emit the 16-block CTR loops for flags bit 6 with at least 256 bytes, entered like `xa-aead-vaes-ctr` and leaving
+// fewer than 256 bytes. Seal hashes each iteration's ciphertext (zmm4..zmm7) during the next one: the first 16
+// blocks of each 32-block group by Q4..Q7, the second by Q0..Q3 with the reduction; a pending group half is flushed
+// after the loop. Open hashes the 32 blocks it is decrypting per two iterations, a last 16 by Q0..Q3.
+// local
+func xaAeadZaesCtr(acc any, nr any, p any) any {
+	a0 := xaAsm(
+		acc,
+		movRm(0, 8, 72),
+		testRi(0, 64),
+		jcc("e", alCat(p, "_z_skip")),
+		cmpRi(1, 256),
+		jcc("b", alCat(p, "_z_skip")),
+		vzeroupper(),
+	)
+	a1 := xaAsm(
+		xaAeadZstep(
+			xaAsm(xaAeadZsetup(a0, nr), cmpRi(9, 0), jcc("ne", alCat(p, "_zo"))),
+			nr,
+			nil,
+			[]any{4, 5, 6, 7},
+		),
+		label(alCat(p, "_zs1")),
+		cmpRi(1, 256),
+		jcc("b", alCat(p, "_zf1")),
+	)
+	a2 := xaAsm(
+		xaAeadZstep(a1, nr, xaAeadZghashPart(nil, nr, 1664, true, true, nil), []any{4, 5, 6, 7}),
+		cmpRi(1, 256),
+		jcc("b", alCat(p, "_zf2")),
+	)
+	a3 := xaAsm(
+		xaAeadZstep(a2, nr, xaAeadZghashPart(nil, nr, 1344, nil, nil, true), []any{4, 5, 6, 7}),
+		jmp(alCat(p, "_zs1")),
+		label(alCat(p, "_zf1")),
+	)
+	a4 := xaAsm(
+		xaAeadZghashPart(a3, nr, 1344, true, true, true),
+		jmp(alCat(p, "_zx")),
+		label(alCat(p, "_zf2")),
+	)
+	a5 := xaAsm(
+		xaAeadZghashPart(a4, nr, 1344, nil, nil, true),
+		jmp(alCat(p, "_zx")),
+		label(alCat(p, "_zo")),
+		cmpRi(1, 512),
+		jcc("b", alCat(p, "_zo1")),
+	)
+	a6 := xaAeadZstep(
+		xaAeadZld4(a5),
+		nr,
+		xaAeadZghashPart(nil, nr, 1664, true, true, nil),
+		[]any{0, 1, 2, 3},
+	)
+	a7 := xaAsm(
+		xaAeadZstep(
+			xaAeadZld4(a6),
+			nr,
+			xaAeadZghashPart(nil, nr, 1344, nil, nil, true),
+			[]any{0, 1, 2, 3},
+		),
+		jmp(alCat(p, "_zo")),
+		label(alCat(p, "_zo1")),
+		cmpRi(1, 256),
+		jcc("b", alCat(p, "_zx")),
+	)
+	a8 := xaAeadZstep(
+		xaAeadZld4(a7),
+		nr,
+		xaAeadZghashPart(nil, nr, 1344, true, true, true),
+		[]any{0, 1, 2, 3},
+	)
+	return xaAsm(xaAeadZexit(xaAsm(a8, label(alCat(p, "_zx")))), label(alCat(p, "_z_skip")))
 }
 
 // Emit the 4-block (64 B per iteration) AES-CTR + aggregated GHASH bulk loop with `nr` rounds and label prefix `p`.
@@ -1433,11 +1976,39 @@ func xaAeadGcmSetupOnto(acc any, nr any, p any) any {
 	return xaAsm(xaAeadGhashPartial(a9, alCat(p, "_aad")), label(alCat(p, "_aad_done")), movRm(8, 4, 272))
 }
 
-// Zero the 1312-byte GCM frame (round keys, H powers, keystream and tag scratch) and xmm0..xmm15 before return
-// (legacy SSE only, so the AES-NI path never needs AVX; the VAES loop already ran vzeroupper).
+// Zero the first 1312 bytes of the GCM frame (round keys, H powers, keystream and tag scratch) and xmm0..xmm15
+// before return (legacy SSE only, so the AES-NI path never needs AVX; the VAES loops already ran vzeroupper and the
+// zmm loop wiped zmm16..zmm31 and its frame slots).
 // local
 func xaAeadGcmWipe(acc any) any {
 	return xaAeadZeroXmms(xaAeadWipe16(xaAsm(acc, pxorXx(1, 1)), 0, 82), 0)
+}
+
+// Zero the first 1312 frame bytes with 512-bit stores, then every zmm0..zmm15 (`vzeroall`), when flags bit 6 is set
+// (r8 = ctx), else run `xa-aead-gcm-wipe`; label prefix `p`.
+// local
+func xaAeadGcmWipeAny(acc any, p any) any {
+	a0 := xaAsm(acc, movRm(9, 8, 72), testRi(9, 64), jcc("e", alCat(p, "_wsse")))
+	return xaAsm(
+		xaAeadGcmWipe(
+			xaAsm(
+				xaAeadVzeroall(xaAeadYst(xaAeadZwipeFrame(xaAeadZxor(a0, 0, 0, 0), 0, 20), 4, 1280, 0)),
+				jmp(alCat(p, "_wdone")),
+				label(alCat(p, "_wsse")),
+			),
+		),
+		label(alCat(p, "_wdone")),
+	)
+}
+
+// Store `n` zero zmm words (zmm0 must be zero) from `[rsp + off]`.
+// local
+func xaAeadZwipeFrame(acc any, off any, n any) any {
+	if (n == 0) {
+		return acc
+	} else {
+		return xaAeadZwipeFrame(xaAeadZst(acc, 4, off, 0), (off + 64), (n - 1))
+	}
 }
 
 // Emit AES-NI/PCLMULQDQ GCM `name` with `nr` rounds and local label prefix `p`, one pass over the payload. Seal
@@ -1445,7 +2016,7 @@ func xaAeadGcmWipe(acc any) any {
 // on mismatch. Return 1 on success, 0 on tag mismatch.
 // local
 func xaRtAeadGcmOnto(acc any, nr any, name any, p any) any {
-	a0 := xaAsm(acc, label(name), subRi(4, 1312), movMr(4, 272, 7), movRm(7, 7, 0))
+	a0 := xaAsm(acc, label(name), subRi(4, 1920), movMr(4, 272, 7), movRm(7, 7, 0))
 	a11 := xaAsm(
 		xaAeadGcmSetupOnto(a0, nr, p),
 		movRm(8, 4, 272),
@@ -1454,7 +2025,11 @@ func xaRtAeadGcmOnto(acc any, nr any, name any, p any) any {
 		movRm(2, 8, 48),
 		movRm(9, 8, 64),
 	)
-	a13 := xaAeadGcmTailOnto(xaAeadGcmBulk4Onto(xaAeadVaesCtr(a11, nr, p), nr, p), nr, p)
+	a13 := xaAeadGcmTailOnto(
+		xaAeadGcmBulk4Onto(xaAeadVaesCtr(xaAeadZaesCtr(a11, nr, p), nr, p), nr, p),
+		nr,
+		p,
+	)
 	a14 := xaAsm(
 		a13,
 		label(alCat(p, "_payload_done")),
@@ -1469,7 +2044,7 @@ func xaRtAeadGcmOnto(acc any, nr any, name any, p any) any {
 		pxorXx(10, 0),
 	)
 	a15 := xaAeadGhashMul(a14)
-	return xaAsm(
+	a16 := xaAsm(
 		a15,
 		pshufbXx(10, 6),
 		movdquXm(0, 4, 240),
@@ -1495,10 +2070,9 @@ func xaRtAeadGcmOnto(acc any, nr any, name any, p any) any {
 		label(alCat(p, "_success")),
 		movRi(0, 1),
 		label(alCat(p, "_exit")),
-		xaAeadGcmWipe,
-		addRi(4, 1312),
-		ret(),
+		movRm(8, 4, 272),
 	)
+	return xaAsm(xaAeadGcmWipeAny(a16, p), addRi(4, 1920), ret())
 }
 
 // Emit the AES-128-GCM leaf `rt_aead_aes128_gcm_hw` (10 rounds).

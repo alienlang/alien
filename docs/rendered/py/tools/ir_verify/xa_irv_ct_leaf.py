@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 126 fns, 0 structs | 5 effectful]
+# [Alien pure view (python) | 128 fns, 0 structs | 5 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
@@ -1791,37 +1791,110 @@ def xcl_vex_build(n: int, f: int, mr, o: int, l: int, v: int, wq: int, zp: bool)
     else:
         return xcl_eop(n, 0, mr, [e], wq, None, True, None, [al_wrap((16 + g))], "vmovd")
 
-# EVEX (62 at q): only the register-form VL <= 256 unmasked immediate shift / rotate group 0F 72 (vprold, vprord,
-# vpsrld, vpsrad, vpslld) is modeled; everything else fails closed.
+# EVEX (62 at q): unmasked, no broadcast / rounding, L'L <= 2 (xmm, ymm, zmm) and registers 0..31; the high key of a
+# vector register covers all of its bits above 127. Only the opcodes of `xcl-evex-form` are modeled (fail closed).
 def xcl_x86_evex(code: str, p0: int, q: int, end: int):
-    if (al_wrap((q + 6)) >= end):
+    if (al_wrap((q + 5)) >= end):
         return xcl_bad(0, "truncated")
     else:
         e0 = al_at(code, al_wrap((q + 1)))
         e1 = al_at(code, al_wrap((q + 2)))
         e2 = al_at(code, al_wrap((q + 3)))
-        o = al_at(code, al_wrap((q + 4)))
-        m = al_at(code, al_wrap((q + 5)))
+        w = (e1 >> 7)
         ll = ((e2 >> 5) & 3)
-        ext = ((m >> 3) & 7)
-        dst = ((((e1 >> 3) & 15) ^ 15) | (16 if al_num_eq((e2 & 8), 0) else 0))
-        src = ((m & 7) | ((8 if al_num_eq((e0 & 32), 0) else 0) | (16 if al_num_eq((e0 & 64), 0) else 0)))
-        l = (1 if al_num_eq(ll, 1) else 0)
-        n = al_wrap((al_wrap((q - p0)) + 7))
-        if (al_num_eq((e0 & 15), 1) and
-            al_num_eq((e1 & 7), 5) and
-            al_num_eq((e2 & 151), 0) and
-            (ll <= 1) and
-            al_num_eq(o, 114) and
-            al_num_eq((m >> 6), 3) and
-            al_truthy(member(ext, [0, 1, 2, 4, 6]))):
-            return vec_set(
-                xcl_ins(n, 0, xcl_vk(dst, l), xcl_vk(src, l), None, -1, "evex shift/rotate"),
-                8,
-                (None if al_num_eq(l, 1) else [al_wrap((48 + dst))])
-            )
+        v = ((((e1 >> 3) & 15) ^ 15) | (16 if al_num_eq((e2 & 8), 0) else 0))
+        rx = (320 | (al_wrap((w << 3)) | ((4 if al_num_eq((e0 & 128), 0) else 0) | ((2 if al_num_eq((e0 & 64), 0) else 0) | (1 if al_num_eq((e0 & 32), 0) else 0)))))
+        if ((not al_num_eq((e0 & 12), 0)) or
+            al_num_eq((e1 & 4), 0) or
+            (not al_num_eq((e2 & 151), 0)) or
+            (ll > 2)):
+            return xcl_bad(al_wrap((al_wrap((q - p0)) + 5)), "unmodeled EVEX instruction (masking, broadcast, rounding or reserved bits)")
         else:
-            return xcl_bad(al_wrap((al_wrap((q - p0)) + 5)), "unmodeled EVEX instruction")
+            return xcl_evex_op(code, p0, al_wrap((q + 4)), end, rx, (e0 & 3), (e1 & 3), ll, v, e0)
+
+# EVEX operand form of (map, pp, opcode) as in `xcl-vex-form` (1 rvm, 2 rm, 3 vmi shift, 4 mr) and the memory operand
+# size for vector length ll: (pair form size), form 0 = unmodeled. Full-vector operands have size 16 << ll; the
+# 128 / 256-bit broadcast, insert and extract forms have their fixed tuple size.
+def xcl_evex_form(mm: int, pp: int, o: int, ll: int) -> tuple[int, int]:
+    fv = al_wrap((16 << (ll & 63)))
+    if (al_num_eq(mm, 1) and al_num_eq(pp, 1)):
+        if al_truthy(member(o, [239, 254, 212, 219, 235, 223, 108, 109, 98, 106, 244, 250, 251])):
+            return cons(1, fv)
+        elif (al_num_eq(o, 111) or al_num_eq(o, 112)):
+            return cons(2, fv)
+        elif al_truthy(member(o, [113, 114, 115])):
+            return cons(3, fv)
+        elif al_num_eq(o, 127):
+            return cons(4, fv)
+        else:
+            return cons(0, 0)
+    elif (al_num_eq(mm, 1) and al_num_eq(pp, 2)):
+        if al_num_eq(o, 111):
+            return cons(2, fv)
+        elif al_num_eq(o, 127):
+            return cons(4, fv)
+        else:
+            return cons(0, 0)
+    elif (al_num_eq(mm, 2) and al_num_eq(pp, 1)):
+        if al_truthy(member(o, [0, 220, 221, 222, 223, 64])):
+            return cons(1, fv)
+        elif (al_num_eq(o, 90) and (ll > 0)):
+            return cons(2, 16)
+        else:
+            return cons(0, 0)
+    elif (al_num_eq(mm, 3) and al_num_eq(pp, 1)):
+        if al_truthy(member(o, [68, 37, 67, 3, 15])):
+            return cons(1, fv)
+        elif al_num_eq(o, 56):
+            return cons(1, 16)
+        elif al_num_eq(o, 58):
+            return cons(1, 32)
+        elif al_num_eq(o, 57):
+            return cons(4, 16)
+        elif al_num_eq(o, 59):
+            return cons(4, 32)
+        else:
+            return cons(0, 0)
+    else:
+        return cons(0, 0)
+
+# EVEX instruction at opcode byte q: extend ModRM.reg by EVEX.R' and a register rm by EVEX.X, scale a disp8 by the
+# memory operand size, build through `xcl-vex-build`, then set the exact memory width; vpternlog also reads its
+# destination.
+def xcl_evex_op(code: str, p0: int, q: int, end: int, rx: int, mm: int, pp: int, ll: int, v: int, e0: int):
+    o = al_at(code, q)
+    n1 = al_wrap((al_wrap((q - p0)) + 1))
+    fs = xcl_evex_form(mm, pp, o, ll)
+    f = head(fs)
+    nm = tail(fs)
+    mr0 = xcl_modrm(code, al_wrap((q + 1)), end, rx)
+    if (al_num_eq(f, 0) or
+        (mr0 is None) or
+        (al_num_eq(mm, 2) and al_num_eq(o, 90) and al_num_eq(al_at(mr0, 1), 3))):
+        return xcl_bad(n1, ("unmodeled EVEX opcode map " + str(mm) + " 0x" + xcl_hex(o)))
+    else:
+        r3 = al_bool(al_num_eq(al_at(mr0, 1), 3))
+        m0 = al_at(mr0, 4)
+        l = (1 if (ll > 0) else 0)
+        g = (al_at(mr0, 2) | (16 if al_num_eq((e0 & 16), 0) else 0))
+        e = ((al_at(mr0, 3) | (16 if al_num_eq((e0 & 64), 0) else 0)) if al_truthy(r3) else al_at(mr0, 3))
+        mem = (
+            vec_set(m0, 2, al_wrap((al_at(m0, 2) * nm)))
+            if ((not al_truthy(r3)) and al_num_eq(al_at(mr0, 1), 1))
+            else m0
+        )
+        isz = (1 if (al_num_eq(mm, 3) or (al_num_eq(mm, 1) and (o >= 112) and (o <= 115))) else 0)
+        n = al_wrap((n1 + al_wrap((al_at(mr0, 0) + isz))))
+        if (al_wrap((p0 + n)) > end):
+            return xcl_bad(0, "truncated")
+        else:
+            ins = xcl_vex_build(n, f, [al_at(mr0, 0), al_at(mr0, 1), g, e, mem], o, l, v, 4, (al_bool(al_num_eq(f, 1)) and (al_bool(al_num_eq(mm, 1)) and al_bool(al_num_eq(o, 239)))))
+            im = al_at(ins, 4)
+            ins1 = (ins if (im is None) else vec_set(ins, 4, xcl_memw(im, nm, al_at(im, 4))))
+            if (al_num_eq(mm, 3) and al_num_eq(o, 37)):
+                return vec_set(ins1, 3, xav_append_fast(xcl_vk(g, l), al_at(ins1, 3)))
+            else:
+                return ins1
 
 # Lowercase hexadecimal rendering of a non-negative integer.
 def xcl_hex(n: int) -> str:
