@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 157 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 158 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -647,8 +647,24 @@ def xa_air_l_emit_ffi_addr_ptr(gr):
         tail(addr)
     )
 
+# Shared helper: from `(sum wp wo st)` produced by `xa-air-l-emit-ffi-addr-guard`, emit base `ptr`
+# (`(l.i64.to.ptr (l.shr wp 3))`) and signed byte offset `(l.sar wo 3)` returning `(list ptr off st)`.
+# local
+def xa_air_l_emit_ffi_base_off(wp, wo, st):
+    base = xa_air_l_emit1("ffb", "i64", "l.shr", [[sym("var"), wp], [sym("imm-i"), 3]], st)
+    ptr = xa_air_l_emit1_attrs(
+        "ffp",
+        "ptr",
+        "l.i64.to.ptr",
+        [[sym("var"), head(base)]],
+        [["cap", "ffi"]],
+        tail(base)
+    )
+    off = xa_air_l_emit1("ffo", "i64", "l.sar", [[sym("var"), wo], [sym("imm-i"), 3]], tail(ptr))
+    return [head(ptr), head(off), tail(off)]
+
 # Guard inline scalar FFI base pointer and offset as fixnums with `wp > 0` and non-wrapping sum; branch to
-# `b-cold` on any edge case and leave the fast block open returning `(sum . st)`.
+# `b-cold` on any edge case and leave the fast block open returning `(list sum wp wo st)`.
 def xa_air_l_emit_ffi_addr_guard(pv, offv, allow_zero_sum_p, b_cold, st):
     wpr = xa_air_l_emit1("fpw", "i64", "l.val.bits", [[sym("var"), pv]], st)
     wp = head(wpr)
@@ -711,7 +727,7 @@ def xa_air_l_emit_ffi_addr_guard(pv, offv, allow_zero_sum_p, b_cold, st):
         ),
         tail(bfast)
     )
-    return cons(sum_2, xa_air_l_open_blk(head(bfast), None, None, st4))
+    return [sum_2, wp, wo, xa_air_l_open_blk(head(bfast), None, None, st4)]
 
 # Guard an inline FFI write value as a fixnum (and in `[0..255]` when `u8-p` is true), branching to
 # `b-cold` on failure and returning `(wv . st)` in the open fast block.
@@ -764,7 +780,7 @@ def xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, st):
 def xa_air_l_emit_ffi_i32(rt_name, pv, offv, vnames, b_cold, b_join, st0):
     if al_equal(rt_name, "rt_ffi_write_i32"):
         gr = xa_air_l_emit_ffi_addr_guard(pv, offv, None, b_cold, st0)
-        vr = xa_air_l_emit_ffi_val_guard(nth(2, vnames), None, b_cold, tail(gr))
+        vr = xa_air_l_emit_ffi_val_guard(nth(2, vnames), None, b_cold, nth(3, gr))
         iv = xa_air_l_emit1("ffi", "i64", "l.sar", [[sym("var"), head(vr)], [sym("imm-i"), 3]], tail(vr))
         adj = xa_air_l_emit1(
             "ffa",
@@ -790,17 +806,24 @@ def xa_air_l_emit_ffi_i32(rt_name, pv, offv, vnames, b_cold, b_join, st0):
             ),
             tail(bok)
         )
-        ptr = xa_air_l_emit_ffi_addr_ptr(cons(head(gr), xa_air_l_open_blk(head(bok), None, None, st1)))
+        bo = xa_air_l_emit_ffi_base_off(nth(1, gr), nth(2, gr), xa_air_l_open_blk(head(bok), None, None, st1))
         wv = xa_air_l_emit1(
             "ffw",
             "i32",
             "l.trunc",
             [[sym("imm-type"), "i32"], [sym("var"), head(iv)]],
-            tail(ptr)
+            nth(2, bo)
         )
         sts = xa_air_l_emit_0(
-            "l.store",
-            [[sym("imm-type"), "i32"], [sym("var"), head(ptr)], [sym("imm-i"), 0], [sym("var"), head(wv)]],
+            "l.storex",
+            [
+                [sym("imm-type"), "i32"],
+                [sym("var"), nth(0, bo)],
+                [sym("var"), nth(1, bo)],
+                [sym("imm-i"), 1],
+                [sym("imm-i"), 0],
+                [sym("var"), head(wv)]
+            ],
             tail(wv)
         )
         nr = xa_air_l_emit_nil(sts)
@@ -811,13 +834,19 @@ def xa_air_l_emit_ffi_i32(rt_name, pv, offv, vnames, b_cold, b_join, st0):
         return xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf)
     else:
         gr = xa_air_l_emit_ffi_addr_guard(pv, offv, None, b_cold, st0)
-        ptr = xa_air_l_emit_ffi_addr_ptr(gr)
+        bo = xa_air_l_emit_ffi_base_off(nth(1, gr), nth(2, gr), nth(3, gr))
         wr = xa_air_l_emit1(
             "ffw",
             "i32",
-            "l.load",
-            [[sym("imm-type"), "i32"], [sym("var"), head(ptr)], [sym("imm-i"), 0]],
-            tail(ptr)
+            "l.loadx",
+            [
+                [sym("imm-type"), "i32"],
+                [sym("var"), nth(0, bo)],
+                [sym("var"), nth(1, bo)],
+                [sym("imm-i"), 1],
+                [sym("imm-i"), 0]
+            ],
+            nth(2, bo)
         )
         exop = ("l.sext" if al_equal(rt_name, "rt_ffi_read_i32") else "l.zext")
         xr = xa_air_l_emit1("ffz", "i64", exop, [[sym("imm-type"), "i64"], [sym("var"), head(wr)]], tail(wr))
@@ -858,7 +887,7 @@ def xa_air_l_emit_ffi_scalar(rt_name, vnames, st):
             "l.fix.word",
             [[sym("var"), head(gr)]],
             [["tag0", True]],
-            tail(gr)
+            nth(3, gr)
         )
         stf = xa_air_l_close_blk(
             xa_air_mk_term("jump", [[sym("blk-ref"), b_join, [[sym("var"), head(fwr)]]]], None, None),
@@ -867,13 +896,19 @@ def xa_air_l_emit_ffi_scalar(rt_name, vnames, st):
         return xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf)
     elif (al_equal(rt_name, "rt_ffi_read_i64") or al_equal(rt_name, "rt_ffi_read_i64_fx")):
         gr = xa_air_l_emit_ffi_addr_guard(pv, offv, None, b_cold, st0)
-        ptr = xa_air_l_emit_ffi_addr_ptr(gr)
+        bo = xa_air_l_emit_ffi_base_off(nth(1, gr), nth(2, gr), nth(3, gr))
         raw = xa_air_l_emit1(
             "ffv",
             "i64",
-            "l.load",
-            [[sym("imm-type"), "i64"], [sym("var"), head(ptr)], [sym("imm-i"), 0]],
-            tail(ptr)
+            "l.loadx",
+            [
+                [sym("imm-type"), "i64"],
+                [sym("var"), nth(0, bo)],
+                [sym("var"), nth(1, bo)],
+                [sym("imm-i"), 1],
+                [sym("imm-i"), 0]
+            ],
+            nth(2, bo)
         )
         sh = xa_air_l_emit1("ffh", "i64", "l.shl", [[sym("var"), head(raw)], [sym("imm-i"), 3]], tail(raw))
         chk = xa_air_l_emit1("ffk", "i64", "l.sar", [[sym("var"), head(sh)], [sym("imm-i"), 3]], tail(sh))
@@ -903,12 +938,19 @@ def xa_air_l_emit_ffi_scalar(rt_name, vnames, st):
         return xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf)
     elif al_equal(rt_name, "rt_ffi_write_i64"):
         gr = xa_air_l_emit_ffi_addr_guard(pv, offv, None, b_cold, st0)
-        vr = xa_air_l_emit_ffi_val_guard(nth(2, vnames), None, b_cold, tail(gr))
-        ptr = xa_air_l_emit_ffi_addr_ptr(cons(head(gr), tail(vr)))
-        iv = xa_air_l_emit1("ffi", "i64", "l.sar", [[sym("var"), head(vr)], [sym("imm-i"), 3]], tail(ptr))
+        vr = xa_air_l_emit_ffi_val_guard(nth(2, vnames), None, b_cold, nth(3, gr))
+        bo = xa_air_l_emit_ffi_base_off(nth(1, gr), nth(2, gr), tail(vr))
+        iv = xa_air_l_emit1("ffi", "i64", "l.sar", [[sym("var"), head(vr)], [sym("imm-i"), 3]], nth(2, bo))
         sts = xa_air_l_emit_0(
-            "l.store",
-            [[sym("imm-type"), "i64"], [sym("var"), head(ptr)], [sym("imm-i"), 0], [sym("var"), head(iv)]],
+            "l.storex",
+            [
+                [sym("imm-type"), "i64"],
+                [sym("var"), nth(0, bo)],
+                [sym("var"), nth(1, bo)],
+                [sym("imm-i"), 1],
+                [sym("imm-i"), 0],
+                [sym("var"), head(iv)]
+            ],
             tail(iv)
         )
         nr = xa_air_l_emit_nil(sts)
@@ -919,13 +961,19 @@ def xa_air_l_emit_ffi_scalar(rt_name, vnames, st):
         return xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf)
     elif al_equal(rt_name, "rt_ffi_read_u8"):
         gr = xa_air_l_emit_ffi_addr_guard(pv, offv, None, b_cold, st0)
-        ptr = xa_air_l_emit_ffi_addr_ptr(gr)
+        bo = xa_air_l_emit_ffi_base_off(nth(1, gr), nth(2, gr), nth(3, gr))
         br = xa_air_l_emit1(
             "ffb",
             "i8",
-            "l.load",
-            [[sym("imm-type"), "i8"], [sym("var"), head(ptr)], [sym("imm-i"), 0]],
-            tail(ptr)
+            "l.loadx",
+            [
+                [sym("imm-type"), "i8"],
+                [sym("var"), nth(0, bo)],
+                [sym("var"), nth(1, bo)],
+                [sym("imm-i"), 1],
+                [sym("imm-i"), 0]
+            ],
+            nth(2, bo)
         )
         zr = xa_air_l_emit1("ffz", "i64", "l.zext", [[sym("imm-type"), "i64"], [sym("var"), head(br)]], tail(br))
         sh = xa_air_l_emit1("ffh", "i64", "l.shl", [[sym("var"), head(zr)], [sym("imm-i"), 3]], tail(zr))
@@ -944,7 +992,7 @@ def xa_air_l_emit_ffi_scalar(rt_name, vnames, st):
         return xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf)
     elif al_equal(rt_name, "rt_ffi_write_f64"):
         gr = xa_air_l_emit_ffi_addr_guard(pv, offv, None, b_cold, st0)
-        wvr = xa_air_l_emit1("fvw", "i64", "l.val.bits", [[sym("var"), nth(2, vnames)]], tail(gr))
+        wvr = xa_air_l_emit1("fvw", "i64", "l.val.bits", [[sym("var"), nth(2, vnames)]], nth(3, gr))
         vtg = xa_air_l_emit1("fvt", "i64", "l.and", [[sym("var"), head(wvr)], [sym("imm-i"), 7]], tail(wvr))
         vok1 = xa_air_l_emit1("fv1", "b1", "l.eq", [[sym("var"), head(vtg)], [sym("imm-i"), 5]], tail(vtg))
         bv1 = xa_air_l_fresh_blk("ffvf_", tail(vok1))
@@ -1002,11 +1050,18 @@ def xa_air_l_emit_ffi_scalar(rt_name, vnames, st):
             [[sym("imm-type"), "f64"], [sym("var"), head(hp)], [sym("imm-i"), 8]],
             st2o
         )
-        ptr = xa_air_l_emit_ffi_addr_ptr(cons(head(gr), tail(payld)))
+        bo = xa_air_l_emit_ffi_base_off(nth(1, gr), nth(2, gr), tail(payld))
         sts = xa_air_l_emit_0(
-            "l.store",
-            [[sym("imm-type"), "f64"], [sym("var"), head(ptr)], [sym("imm-i"), 0], [sym("var"), head(payld)]],
-            tail(ptr)
+            "l.storex",
+            [
+                [sym("imm-type"), "f64"],
+                [sym("var"), nth(0, bo)],
+                [sym("var"), nth(1, bo)],
+                [sym("imm-i"), 1],
+                [sym("imm-i"), 0],
+                [sym("var"), head(payld)]
+            ],
+            nth(2, bo)
         )
         nr = xa_air_l_emit_nil(sts)
         stf = xa_air_l_close_blk(
@@ -1016,13 +1071,20 @@ def xa_air_l_emit_ffi_scalar(rt_name, vnames, st):
         return xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf)
     else:
         gr = xa_air_l_emit_ffi_addr_guard(pv, offv, None, b_cold, st0)
-        vr = xa_air_l_emit_ffi_val_guard(nth(2, vnames), True, b_cold, tail(gr))
-        ptr = xa_air_l_emit_ffi_addr_ptr(cons(head(gr), tail(vr)))
-        iv = xa_air_l_emit1("ffi", "i64", "l.shr", [[sym("var"), head(vr)], [sym("imm-i"), 3]], tail(ptr))
+        vr = xa_air_l_emit_ffi_val_guard(nth(2, vnames), True, b_cold, nth(3, gr))
+        bo = xa_air_l_emit_ffi_base_off(nth(1, gr), nth(2, gr), tail(vr))
+        iv = xa_air_l_emit1("ffi", "i64", "l.shr", [[sym("var"), head(vr)], [sym("imm-i"), 3]], nth(2, bo))
         bv = xa_air_l_emit1("ffb", "i8", "l.trunc", [[sym("imm-type"), "i8"], [sym("var"), head(iv)]], tail(iv))
         sts = xa_air_l_emit_0(
-            "l.store",
-            [[sym("imm-type"), "i8"], [sym("var"), head(ptr)], [sym("imm-i"), 0], [sym("var"), head(bv)]],
+            "l.storex",
+            [
+                [sym("imm-type"), "i8"],
+                [sym("var"), nth(0, bo)],
+                [sym("var"), nth(1, bo)],
+                [sym("imm-i"), 1],
+                [sym("imm-i"), 0],
+                [sym("var"), head(bv)]
+            ],
             tail(bv)
         )
         nr = xa_air_l_emit_nil(sts)

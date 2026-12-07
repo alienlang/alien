@@ -270,9 +270,9 @@
             (if (not ren)
               (progn (xa-try (lambda () (sys-unlink tmp)))
                      (res/Err "telemetry: failed to atomically install dev token file"))
-              (let ((st (sys-stat path)))
+              (let ((st (sys-lstat path)))
                 (fd-fsync-dir dir)
-                (if (and (not (null st)) (fx= (fxand (nth 2 st) 511) 384))
+                (if (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768) (fx= (fxand (nth 2 st) 511) 384))
                   (res/Ok t)
                   (progn (xa-try (lambda () (sys-unlink path)))
                          (res/Err "telemetry: dev token file mode verification failed"))))))))))
@@ -844,48 +844,50 @@
                         (tls-or-mgmt-listener-p bool)) -> (res/Result TelemetryHandle str) (!io !actors !try !fs-ro !fs)
     (let ((origin-loopback-p (tc/mvc-origin-is-loopback-http-p canonical-origin))
           (tproxy-empty-p (telemetry-trusted-proxy-empty-p tproxy)))
-      (res/result-and-then (telemetry-check-runtime-mbox)
-        (lambda ((_ bool)) -> (res/Result TelemetryHandle str)
-          (res/result-and-then (tc/telemetry-cfg-validate cfg has-transport-peer-p origin-loopback-p
-                                 tproxy-empty-p tls-or-mgmt-listener-p)
-            (lambda ((_ bool)) -> (res/Result TelemetryHandle str)
-              (res/result-and-then (init-dev-token cfg dev-token-path)
-                (lambda ((dev-tok str)) -> (res/Result TelemetryHandle str)
-                  (let* ((st0 (tc/telemetry-state-new cfg routes))
-                         (wall-off (wsrv/web-wall-clock-offset-s))
-                         (t0-ms (now-ms))
-                         ((ctl (pid CtlCmd)) (spawn (lambda () -> bool
-                                                      (progn (sup/trap-exit t)
-                                                             (ctl-loop st0 (tc/reader-totals-zero) 0 0 0 0))) nil))
-                         ((credits (pid CreditCmd)) (spawn (lambda () -> bool
-                                                             (progn (sup/trap-exit t)
-                                                                    (credit-loop 0 0 0 (tc/TEL-MAX-INFLIGHT-BATCHES)
-                                                                      (tc/telemetrycfg-max-pending-events cfg)
-                                                                      (tc/telemetrycfg-max-pending-bytes cfg)
-                                                                      (map) 0 ctl nil t0-ms))) nil))
-                         ((sgate (pid ScrapeGateCmd)) (spawn (lambda () -> bool
+      (if (and (tc/telemetrycfg-dev-mode cfg) (fx= (len (wt/trim-ows runtime-host)) 0))
+        (res/Err "telemetry: dev-mode requires non-empty runtime-host")
+        (res/result-and-then (telemetry-check-runtime-mbox)
+          (lambda ((_ bool)) -> (res/Result TelemetryHandle str)
+            (res/result-and-then (tc/telemetry-cfg-validate cfg has-transport-peer-p origin-loopback-p
+                                   tproxy-empty-p tls-or-mgmt-listener-p)
+              (lambda ((_ bool)) -> (res/Result TelemetryHandle str)
+                (res/result-and-then (init-dev-token cfg dev-token-path)
+                  (lambda ((dev-tok str)) -> (res/Result TelemetryHandle str)
+                    (let* ((st0 (tc/telemetry-state-new cfg routes))
+                           (wall-off (wsrv/web-wall-clock-offset-s))
+                           (t0-ms (now-ms))
+                           ((ctl (pid CtlCmd)) (spawn (lambda () -> bool
+                                                        (progn (sup/trap-exit t)
+                                                               (ctl-loop st0 (tc/reader-totals-zero) 0 0 0 0))) nil))
+                           ((credits (pid CreditCmd)) (spawn (lambda () -> bool
                                                                (progn (sup/trap-exit t)
-                                                                      (scrape-gate-loop 0
-                                                                        (tc/telemetrycfg-max-concurrent-scrapes cfg)
-                                                                        (map) (map)))) nil))
-                         ((ingest (pid IngestCmd)) (spawn (lambda () -> bool
-                                                            (progn (sup/trap-exit t)
-                                                                   (ingest-loop st0 ctl credits nil t0-ms))) nil))
-                         ((direct (pid DirectCmd)) (spawn (lambda () -> bool
-                                                            (progn (sup/trap-exit t)
-                                                                   (direct-loop
-                                                                     (tc/producer-ring-new (tc/telemetrycfg-producer-ring-max-bytes cfg))
-                                                                     (tc/telemetrycfg-producer-batch-cap cfg)
-                                                                     (tc/TEL-DEFAULT-PRODUCER-BATCH-BYTES)
-                                                                     credits ingest 0))) nil))
-                         ((poller (pid PollerCmd)) (spawn (lambda () -> bool
-                                                            (progn (sup/trap-exit t)
-                                                                   (poller-run-once repo broker ctl wall-off 0)
-                                                                   (poller-loop repo broker ctl
-                                                                     (tc/telemetrycfg-stats-poll-interval-ms cfg) wall-off 0))) nil)))
-                    (res/Ok (make-telemetryhandle cfg canonical-origin runtime-host dev-tok
-                              (if (tc/telemetrycfg-dev-mode cfg) dev-token-path "")
-                              credits sgate ctl ingest direct poller)))))))))))
+                                                                      (credit-loop 0 0 0 (tc/TEL-MAX-INFLIGHT-BATCHES)
+                                                                        (tc/telemetrycfg-max-pending-events cfg)
+                                                                        (tc/telemetrycfg-max-pending-bytes cfg)
+                                                                        (map) 0 ctl nil t0-ms))) nil))
+                           ((sgate (pid ScrapeGateCmd)) (spawn (lambda () -> bool
+                                                                 (progn (sup/trap-exit t)
+                                                                        (scrape-gate-loop 0
+                                                                          (tc/telemetrycfg-max-concurrent-scrapes cfg)
+                                                                          (map) (map)))) nil))
+                           ((ingest (pid IngestCmd)) (spawn (lambda () -> bool
+                                                              (progn (sup/trap-exit t)
+                                                                     (ingest-loop st0 ctl credits nil t0-ms))) nil))
+                           ((direct (pid DirectCmd)) (spawn (lambda () -> bool
+                                                              (progn (sup/trap-exit t)
+                                                                     (direct-loop
+                                                                       (tc/producer-ring-new (tc/telemetrycfg-producer-ring-max-bytes cfg))
+                                                                       (tc/telemetrycfg-producer-batch-cap cfg)
+                                                                       (tc/TEL-DEFAULT-PRODUCER-BATCH-BYTES)
+                                                                       credits ingest 0))) nil))
+                           ((poller (pid PollerCmd)) (spawn (lambda () -> bool
+                                                              (progn (sup/trap-exit t)
+                                                                     (poller-run-once repo broker ctl wall-off 0)
+                                                                     (poller-loop repo broker ctl
+                                                                       (tc/telemetrycfg-stats-poll-interval-ms cfg) wall-off 0))) nil)))
+                      (res/Ok (make-telemetryhandle cfg canonical-origin runtime-host dev-tok
+                                (if (tc/telemetrycfg-dev-mode cfg) dev-token-path "")
+                                credits sgate ctl ingest direct poller))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. Per-Worker 64 KiB Producer Ring & Direct-Batched Emitters
@@ -1185,15 +1187,18 @@
       ((wt/ReqEmpty) nil)
       ((wt/ReqBytes b) (fx> (len b) 0))))
 
-  ;; Handle POST /mvc/_dev/auth: empty body, same-origin check, ct-eq X-Mvc-Dev-Token -> HttpOnly SameSite=Strict cookie.
+  ;; Handle POST /mvc/_dev/auth: empty body, Host/same-origin checks, ct-eq X-Mvc-Dev-Token -> HttpOnly SameSite=Strict cookie.
   (def telemetry-handle-dev-auth ((h TelemetryHandle) (req wt/WebReq)) -> wt/WebResp (!io !actors !try)
-    (let ((cfg (telemetryhandle-cfg h)))
+    (let ((cfg (telemetryhandle-cfg h))
+          (rhost (telemetryhandle-runtime-host h)))
       (cond
         ((not (tc/telemetrycfg-dev-mode cfg))
          (wt/resp-text 404 "Not Found"))
         ((not (equal (wt/webreq-method req) "POST"))
          (tc/telemetry-dev-security-headers
            (wt/resp-with-header (wt/resp-text 405 "Method Not Allowed") "allow" "POST")))
+        ((not (tc/telemetry-dev-host-ok-p rhost req))
+         (tc/telemetry-dev-security-headers (wt/resp-text 400 "Invalid Host")))
         ((not (tc/telemetry-dev-allowed-p cfg req))
          (tc/telemetry-dev-security-headers (wt/resp-text 403 "Forbidden")))
         ((not (tc/telemetry-dev-origin-ok-p req (telemetryhandle-canonical-origin h)))
@@ -1215,6 +1220,7 @@
   (def telemetry-handle-dev ((h TelemetryHandle) (routes (vec core/RouteDoc)) (migs (list tc/MigrationSnap))
                              (mailbox (? tc/MailPreviewHandle)) (req wt/WebReq)) -> wt/WebResp (!io !actors !try)
     (let ((cfg (telemetryhandle-cfg h))
+          (rhost (telemetryhandle-runtime-host h))
           (path (wt/webreq-path req))
           (m (wt/webreq-method req)))
       (cond
@@ -1227,6 +1233,8 @@
         ((not (or (equal m "GET") (equal m "HEAD")))
          (tc/telemetry-dev-security-headers
            (wt/resp-with-header (wt/resp-text 405 "Method Not Allowed") "allow" "GET, HEAD")))
+        ((not (tc/telemetry-dev-host-ok-p rhost req))
+         (tc/telemetry-dev-security-headers (wt/resp-text 400 "Invalid Host")))
         ((not (tc/telemetry-dev-allowed-p cfg req))
          (tc/telemetry-dev-security-headers (wt/resp-text 403 "Forbidden")))
         ((not (tc/telemetry-dev-token-valid-p req (telemetryhandle-dev-token h)))

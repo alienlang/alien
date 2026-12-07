@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 45 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 46 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -255,6 +255,8 @@ function xaAcrRtDataSharedIr(acc) {
     quadData(0n),
     label("acr_rmon_next_ref"),
     quadData(1n),
+    label("acr_next_ref"),
+    quadData(1n),
     label("acr_rmon_fl_lock"),
     quadData(0n),
     label("acr_rmon_fl_head"),
@@ -471,6 +473,7 @@ function xaAcrRtDataLabels() {
     "acr_rmon_lock",
     "acr_rmon_head",
     "acr_rmon_next_ref",
+    "acr_next_ref",
     "acr_rmon_fl_lock",
     "acr_rmon_fl_head",
     "acr_rwatch_lock",
@@ -805,6 +808,7 @@ function xaAcrRtDataForms() {
       "Actor operation called from non-actor native thread\n"
     ],
     [sym("data"), "acr_d_msg_id_ovf", "string", "ACR local actor ID space exhausted\n"],
+    [sym("data"), "acr_d_msg_ref_ovf", "string", "ACR request reference space exhausted\n"],
     [sym("data"), "acr_d_msg_mbox_full", "string", "ACR actor mailbox capacity exceeded\n"],
     [
       sym("data"),
@@ -1897,6 +1901,48 @@ function xaAcrRtAbiSelf() {
         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("p")], 0n, 4168n],
         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("p")], 8n, sym("raw")],
         [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5n]]]
+      ]
+    ]
+  ];
+}
+
+/** Emit a process-wide correlation reference allocator that saturates rather than recycling ids. */
+// local
+function xaAcrRtAbiMakeRef() {
+  return [
+    [
+      sym("routine"),
+      "rt_acr_make_ref",
+      null,
+      sym("->"),
+      [sym("val")],
+      [sym("call-void"), "rt_w1s_chk_cap", 32n],
+      [
+        sym("let*"),
+        [
+          [sym("word"), sym("i64"), [sym("sym-addr"), "acr_next_ref"]],
+          [sym("next"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("word")], 0n]]
+        ],
+        [
+          sym("while"),
+          [sym("<="), sym("next"), 1152921504606846975n],
+          [
+            sym("let-mv"),
+            [[sym("old"), sym("i64")], [sym("ok"), sym("b1")]],
+            [
+              sym("cas"),
+              sym("i64"),
+              [sym("i64->ptr"), sym("word")],
+              0n,
+              sym("next"),
+              [sym("+"), sym("next"), 1n]
+            ],
+            [sym("if"), sym("ok"), [sym("ret"), [sym("fix-word"), [sym("shl"), sym("next"), 3n]]]],
+            [sym("set!"), sym("next"), sym("old")]
+          ]
+        ],
+        [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_msg_ref_ovf"]],
+        [sym("ret"), [null]]
       ]
     ]
   ];
@@ -4184,7 +4230,7 @@ function xaAcrRtAbiMonitor() {
 /** Return Alien-S v2 routines implementing the 7 ACR actor ABI entries and mailbox recv engine. */
 // local
 function xaAcrRtAbiRoutines() {
-  return [...xaAcrRtAbiParkGcMove(), ...xaAcrRtAbiParkEvac(), ...xaAcrRtAbiParkRestore(), ...xaAcrRtAbiParkTimers(), ...xaAcrRtAbiMailboxRecv(), ...xaAcrRtAbiSelf(), ...xaAcrRtAbiSpawn(), ...xaAcrRtAbiSend(), ...xaAcrRtAbiMoveDetach(), ...xaAcrRtAbiMoveOldSpace(), ...xaAcrRtAbiMoveAdopt(), ...xaAcrRtAbiRecv(), ...xaAcrRtAbiRecvTimeout(), ...xaAcrRtAbiMonitor()];
+  return [...xaAcrRtAbiParkGcMove(), ...xaAcrRtAbiParkEvac(), ...xaAcrRtAbiParkRestore(), ...xaAcrRtAbiParkTimers(), ...xaAcrRtAbiMailboxRecv(), ...xaAcrRtAbiSelf(), ...xaAcrRtAbiMakeRef(), ...xaAcrRtAbiSpawn(), ...xaAcrRtAbiSend(), ...xaAcrRtAbiMoveDetach(), ...xaAcrRtAbiMoveOldSpace(), ...xaAcrRtAbiMoveAdopt(), ...xaAcrRtAbiRecv(), ...xaAcrRtAbiRecvTimeout(), ...xaAcrRtAbiMonitor()];
 }
 
 /** Return the complete list of trusted Alien-S v2 (data ...) and (routine ...) forms for the ACR runtime. */
@@ -4379,6 +4425,7 @@ function xaAcrRtExpectedSigs() {
         ["rt_acr_arm_pending_locked", ["i64", "i64", "i64", "i64"], ["i64", "i64"]],
         ["rt_acr_recv_mbox_impl", ["i64"], ["val", "i64"]],
         ["rt_acr_self", null, ["val"]],
+        ["rt_acr_make_ref", null, ["val"]],
         ["rt_acr_spawn", ["val", "val"], ["val"]],
         ["rt_acr_send", ["val", "val"], ["val"]],
         ["rt_acr_mv_detach", ["val"], ["i64"]],

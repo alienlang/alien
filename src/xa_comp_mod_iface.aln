@@ -1296,7 +1296,7 @@
          (_nchk (xa-mod-chk-nested-modimp forms))
          (mforms (if (xa-mod-has-forms-p forms) (xa-expand-modules-if forms ifm) forms))
          (xr (xa-expand-macros-seeded-x mforms (xa-append-fast ifm (xa-xif-pick-dbase-pins items nil))
-               (xa-tgx-pick-items items nil) privmap t))
+               (xa-tgx-pick-items items nil) privmap t items))
          ;; Wave-T14: the private functions this unit's published templates call become linkable symbols.
          (linked (cdr xr))
          (xforms (xa-tgx-globalize (xa-mod-localize-priv-defs (car xr) privmap nil) (xa-tgx-union (nth 1 linked) nil) nil))

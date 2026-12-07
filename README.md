@@ -56,18 +56,18 @@ Alien is a pure, zero-libc native language compiling S-expression ASTs through *
 Green actors, gradual-to-strict types, machine-checked proofs, and 9-language rendering come built in.
 
 <!-- BENCH:HIGHLIGHTS_SPEED:START -->
-- **Fast Compilation & Native Speed**: Compiles **11.5x–67.3x faster** than C `-O2` / Rust `-O` (~36 ms cold); beats C `-O2`, Rust `-O` (2.0x–6.4x), Go, Node, Erlang, and Python on [Mini-Alien runtime](#1-language).
+- **Fast Compilation & Native Speed**: Compiles **9.9x–56.9x faster** than C `-O2` / Rust `-O` (~42 ms cold); beats C `-O2`, Rust `-O` (1.9x–5.8x), Go, Node, Erlang, and Python on [Mini-Alien runtime](#1-language).
 <!-- BENCH:HIGHLIGHTS_SPEED:END -->
 <!-- BENCH:HIGHLIGHTS_TOKENS:START -->
-- **Zero Syntax Overhead & Lowest Token Cost**: Pure S-expression ASTs use **1.5x–1.9x fewer LLM tokens** (`12.0k` vs `18.3k–22.5k`) and **2.0x–2.5x fewer LOC** than Go, Rust, and C with ~36 ms cold compiles.
+- **Zero Syntax Overhead & Lowest Token Cost**: Pure S-expression ASTs use **1.5x–1.9x fewer LLM tokens** (`12.0k` vs `18.3k–22.5k`) and **2.0x–2.5x fewer LOC** than Go, Rust, and C with ~42 ms cold compiles.
 <!-- BENCH:HIGHLIGHTS_TOKENS:END -->
 <!-- BENCH:HIGHLIGHTS_CONC:START -->
-- **Lock-Free Parallelism & Green Actors (`--acr`)**: Wins **5/5** across 6 languages (**61.4 ns/hop** ping-pong, **469.6k req/s** HTTP/1.1; beats Go **1.2x–2.8x**, Erlang **2.5x–6.5x**, and Node **1.3x–5.3x**).
+- **Lock-Free Parallelism & Green Actors (`--acr`)**: Wins **5/5** across 6 languages (**73.7 ns/hop** ping-pong, **671.2k req/s** HTTP/1.1; beats Go **1.2x–3.4x**, Erlang **2.9x–7.7x**, and Node **1.1x–5.3x**).
 <!-- BENCH:HIGHLIGHTS_CONC:END -->
 - **Machine-Checked Safety & Self-Hosting:** Zero static hazards (vs 146 in Rust, 968 in C11) via `--verify-native` and automatic proofs ([bugs caught](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)).
   - Targets [10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant) with a 179-module compiler (`159` core + `20` ACR) certified at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart).
 
-The headline ACR win count covers the four actor workloads and repeated-request HTTP/1.1. Across all six workloads, Alien led five; C led the unique-request-ID variant.
+The headline ACR win count covers the four actor workloads and repeated-request HTTP/1.1; on the sixth workload (`http_ka_varied`, unique `X-Request-Id` per request), Alien also edges Rust by ~1% and leads C `epoll` by 9.7%.
 
 **Start here:** **[Language Intro & Walkthroughs](docs/language-intro.md)** (full examples, execution/checking continuum, compiler architecture, and Quickstart).
 
@@ -142,21 +142,21 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 </p>
 
 <!-- BENCH:STEADY_SUMMARY:START -->
-- **Compiled rivals (`2.28M`-node corpus):** Alien `-O2` beats `rustc -O` by **2.0x–6.4x** (`26.4` vs `168.3 ms` on `parallel-batch`), `gcc -O2` by **1.2x–2.8x**, and Go by **1.1x–3.1x**.
-- **Managed & dynamic rivals:** Beats Node.js by **2.2x–9.9x**, Erlang/BEAM by **6.5x–17.7x**, and Python by **18.7x–47.1x** across steady-state workloads.
-- **Cold compile speed:** Compiles **11.5x–67.3x faster** than C `-O2` / Rust `-O`, **1.9x** faster than Go (`-O1`), and **11.9x–23.7x** faster than Erlang `erlc`.
+- **Compiled rivals (`2.44M`-node corpus):** Alien `-O2` beats `rustc -O` by **1.9x–5.8x** (`25.9` vs `151.6 ms` on `parallel-batch`), `gcc -O2` by **1.3x–2.7x**, and Go by **1.2x–3.2x**.
+- **Managed & dynamic rivals:** Beats Node.js by **2.2x–9.7x**, Erlang/BEAM by **6.7x–16.4x**, and Python by **19.6x–47.3x** across steady-state workloads.
+- **Cold compile speed:** Compiles **9.9x–56.9x faster** than C `-O2` / Rust `-O`, **1.8x** faster than Go (`-O1`), and **10.1x–20.0x** faster than Erlang `erlc`.
 <!-- BENCH:STEADY_SUMMARY:END -->
 
 **ACR benchmarks:** [Six-language concurrency and HTTP/1.1](bench/acr/conc_bench/README.md) · [Four-language protocol and scale suite](bench/acr/proto_bench/README.md).
 
 <!-- BENCH:CONCURRENCY_SUMMARY:START -->
-- **Ping-pong (`W=4` workers, median of 5 runs, verified checksums):** Leads at **61.4 ns/hop** (**2.51x** Go, **3.20x** Node.js, **3.62x** Erlang, **139x–146x** C/Rust; `1.35 MB` VmHWM).
-- **Ring & actor churn:** `ring` at **130.9 ns/hop** (**1.39x** Go, **2.55x** Node.js, **2.69x** Erlang); `churn` at **0.51 us/actor** (**6.51x** Erlang, **45.9x–74.2x** C/Rust).
-- **HTTP/1.1 keep-alive:** Delivers **469.6k req/s** (**2.75x** Go `net/http`, **2.47x** Erlang, **5.29x** Node.js) with actor-per-connection isolation.
-- **Fanout scale-up:** Scales to `50,000` live actors on 4 workers at `1.59 KB/actor` (vs Go `2.79`, Node.js `3.65`, Erlang `3.91 KB/actor`; C/Rust hit OS-thread limits at `1,000`).
+- **Ping-pong (`W=4` workers, median of 5 runs, verified checksums):** Leads at **73.7 ns/hop** (**2.28x** Go, **2.11x** Node.js, **5.22x** Erlang, **85x–88x** C/Rust; `1.54 MB` VmHWM).
+- **Ring & actor churn:** `ring` at **125.5 ns/hop** (**1.70x** Go, **2.44x** Node.js, **4.65x** Erlang); `churn` at **0.44 us/actor** (**7.73x** Erlang, **50.6x–59.5x** C/Rust).
+- **HTTP/1.1 keep-alive:** Delivers **671.2k req/s** (**3.36x** Go `net/http`, **2.87x** Erlang, **5.35x** Node.js) with actor-per-connection isolation.
+- **Fanout scale-up:** Scales to `50,000` live actors on 4 workers at `1.60 KB/actor` (vs Go `2.80`, Node.js `3.61`, Erlang `4.03 KB/actor`; C/Rust hit OS-thread limits at `1,000`).
 <!-- BENCH:CONCURRENCY_SUMMARY:END -->
 
-- **Protocol & TLS scale (`b429e9642`):** 320/320 concurrency + protocol checksums passed (`183k req/s` HTTPS keep-alive, `99.4k` gRPC/TLS, `1.59 KiB/actor` at 500k actors; C led unique-ID HTTP/1.1 `452k` vs `427k`; [scorecards](bench/acr/conc_bench/README.md)).
+- **Protocol & TLS scale (`b429e9642` / Wave 12B `8a54bab3f`):** 180/180 concurrency (`8a54bab3f`, leading all 6/6 including unique-ID HTTP/1.1 at `580.0k req/s`, within ~1% over Rust `574.4k` and +9.7% over C `528.6k`) and 140/140 protocol checksums passed (`b429e9642`: `183k req/s` HTTPS keep-alive, `99.4k` gRPC/TLS, `1.59 KiB/actor` at 500k actors; [scorecards](bench/acr/conc_bench/README.md)).
 - **Test & proof coverage:** [ACR runners](docs/ACR.md#test-gates-make-test-acr-make-test-acr-a64) configure **656 x86-64** and **169 AArch64** checks (configured cases, not pass totals); see [ACR Lean proofs](bench/verify/acr/README.md).
 
 <details>
@@ -165,11 +165,11 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 <!-- BENCH:HEADLINE_TABLE:START -->
 | Metric (Compile & Runtime Separate) | **Alien `-O1` / `-O2`** | C `-O0` / `-O2` | Rust `-O0` / `-O` | Go (`go1.27.3`) | Node.js (v24) | Erlang (BEAM OTP 26) | Python (CPython 3.12) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **Cold Compile** | **35.5 / 70.8 ms** | 158.2 / 816.1 ms | 528.5 / 2,392.6 ms | 69.2 ms | n/a | 844.3 ms | n/a |
-| **Runtime:** `parse-audit` (`2.28M` nodes) | **208.6 / 133.0 ms** | 365.5 / 158.3 ms | 1,152.1 / 325.8 ms | 149.0 ms | 292.3 ms | 867.9 ms | 2,491.6 ms |
-| **Runtime:** `eval-symbolic` (`50k` TCO + HAMT) | **10.2 / 9.3 ms** | 21.8 / 12.6 ms | 72.8 / 18.6 ms | 21.7 ms | 92.5 ms | 164.5 ms | 382.5 ms |
-| **Runtime:** `parallel-batch` (`72` files, `6.13M` nodes) | **32.8 / 26.4 ms** | 215.9 / 74.6 ms | 524.2 / 168.3 ms | 82.8 ms | 246.9 ms | 413.5 ms | 1,242.0 ms |
-| **Runtime:** `live-codegen` (`20` fns x `50k`)<sup>1</sup> | **21.7 ms** *(1-shot 34.8)* | 646.8 / 652.4 ms | 3,069.7 / 3,153.6 ms | 6,534.5 ms | 49.3 ms | 284.4 ms | 132.4 ms |
+| **Cold Compile** | **42.4 / 83.8 ms** | 161.5 / 832.9 ms | 547.6 / 2,411.4 ms | 76.1 ms | n/a | 847.4 ms | n/a |
+| **Runtime:** `parse-audit` (`2.44M` nodes) | **215.2 / 131.6 ms** | 387.2 / 165.6 ms | 1,210.5 / 321.8 ms | 157.0 ms | 292.8 ms | 885.3 ms | 2,577.3 ms |
+| **Runtime:** `eval-symbolic` (`50k` TCO + HAMT) | **10.2 / 9.8 ms** | 22.3 / 12.6 ms | 73.2 / 18.9 ms | 20.7 ms | 91.0 ms | 161.4 ms | 386.5 ms |
+| **Runtime:** `parallel-batch` (`72` files, `6.13M` nodes) | **30.3 / 25.9 ms** | 203.7 / 70.0 ms | 489.5 / 151.6 ms | 84.2 ms | 251.5 ms | 421.0 ms | 1,226.9 ms |
+| **Runtime:** `live-codegen` (`20` fns x `50k`)<sup>1</sup> | **22.9 ms** *(1-shot 33.1)* | 691.2 / 670.5 ms | 3,120.0 / 3,198.2 ms | 6,794.2 ms | 50.1 ms | 289.5 ms | 137.8 ms |
 | **Lean 4 Verify** (7 thms / hyps / hazards) | **103 LOC / 1 / 0** | 514 LOC / 53 / 968 | manual / 146 | no verifier / 342 | no verifier / 526 | no verifier / 2 | no verifier / 106 |
 | **Code Tokens / LOC / Binary** | **12.0k tok / 1,177 LOC / 355–385 KB** | 22.5k tok / 2,558 LOC / 66 KB | 22.1k tok / 2,327 LOC / 10.78 MB | 18.3k tok / 2,969 LOC / 5.65 MB | 17.5k tok / 1,754 LOC | 15.5k tok / 1,498 LOC / 38 KB | 12.3k tok / 1,356 LOC |
 <!-- BENCH:HEADLINE_TABLE:END -->
@@ -558,7 +558,7 @@ fun view(s: State): Any? {
 **Alien-ML (`lib/exp/ml/`, 138 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
 
 <!-- BENCH:ML_HEADLINE:START -->
-**vs PyTorch 2.15.0 (CPU):** **1.57x–2.64x faster** across GEMM, fused blocks, KV decode & MiniGPT; **2,128x–33,579x faster** graph compile ([details](#5-machine-learning-alien-ml)).
+**vs PyTorch 2.15.0 (CPU):** **1.96x–2.89x faster** across GEMM, fused blocks, KV decode & MiniGPT; **651x–17,485x faster** graph compile ([details](#5-machine-learning-alien-ml)).
 <!-- BENCH:ML_HEADLINE:END -->
 
 - **NVIDIA A100 single- & multi-GPU performance:**
@@ -621,9 +621,9 @@ def loss_and_grads(params, x, target):
 </p>
 
 <!-- BENCH:ML_BENCH_SUMMARY:START -->
-- **Graph compile (`AMD EPYC-Genoa Processor`, `8` threads, `0` leaked handles):** Compiles graph plans **2,128x–33,579x faster** than PyTorch `2.15.0+cpu` (`0.027`–`0.098 ms` vs `57.0`–`2,938 ms`).
-- **GEMM & fused blocks:** Runs `256x256` GEMM **2.56x faster** (`982` vs `384 GF/s`) and fused RMSNorm+GELU **1.98x faster** (`0.016` vs `0.032 ms`).
-- **Training & KV decode:** Runs MiniGPT training step **2.64x faster** (`1.84` vs `4.85 ms`) and GPT-2 KV decode **2.52x faster** (`0.106` vs `0.266 ms/tok`).
+- **Graph compile (`AMD EPYC-Genoa Processor`, `8` threads, `0` leaked handles):** Compiles graph plans **651x–17,485x faster** than PyTorch `2.15.0+cpu` (`0.027`–`0.093 ms` vs `56.0`–`1,620 ms`).
+- **GEMM & fused blocks:** Runs `256x256` GEMM **2.53x faster** (`1041` vs `411 GF/s`) and fused RMSNorm+GELU **2.36x faster** (`0.014` vs `0.033 ms`).
+- **Training & KV decode:** Runs MiniGPT training step **2.89x faster** (`1.52` vs `4.39 ms`) and GPT-2 KV decode **2.68x faster** (`0.104` vs `0.278 ms/tok`).
 <!-- BENCH:ML_BENCH_SUMMARY:END -->
 
 <p align="center">
@@ -716,7 +716,7 @@ It integrates natively with direct-on-disk `io_uring` Parquet pushdown, Arrow/Ic
 - **Zero ambient authority by construction:** Apps compile under `--caps none` with explicit typed capabilities (`DirCap`, `FileCap`, `TxCap`/`RxCap`, `FrameCap`, `ClockCap`, `ConsoleCap`), rights attenuation, and linear IPC frames (`ERR_MOVED`).
   - Identical app code runs across the pure reference kernel (`exp.os_ref`), zero-import Wasm32 kernel, and scoped POSIX adapter (`exp.os_host`).
 - **Bootable x86-64 SMP + `virtio-net` & Wasm32 kernels:** Ring-3 ELF64 + CRC32 `AlienFS` PVH/Multiboot2 guest restores in **203.5 us** selective dirty-page warm KVM (`761.5 us` full warm / `1.67 ms` cold; [Boot Guide](docs/ALIEN-OS-BOOT.md), [SMP + Net](docs/ALIEN-OS-SMP-NET.md)); `464 KB` zero-import Wasm32 kernel runs 10 domains in the [Playground](examples/alienpic/playground/README.md).
-  - **Formally verified & hardened:** **164 public (199 total)** Init-only Lean 4.36.0 microkernel proofs + **22** pure contracts / **93** extracted theorems (`0 sorry`; [Formal Proofs](docs/ALIEN-OS-FORMAL.md)), **1,068** negative MIR exploit tests (`776` x86-64 + `292` AArch64), 16/16 bounds trap probes, and a 200k-step differential fuzzer.
+  - **Formally verified & hardened:** **164 public (199 total)** Init-only Lean 4.36.0 microkernel proofs + **22** pure contracts / **93** extracted theorems (`0 sorry`; [Formal Proofs](docs/ALIEN-OS-FORMAL.md)), **1,078** negative MIR exploit tests (`776` x86-64 + `302` AArch64), 16/16 bounds trap probes, and a 200k-step differential fuzzer.
 
 **Start here:** **[AlienOS App API & SDK](docs/ALIEN-OS-API.md)** · **[x86-64 KVM Boot](docs/ALIEN-OS-BOOT.md)** · **[SMP + VirtIO-Net](docs/ALIEN-OS-SMP-NET.md)** · **[Lean 4 Proofs](docs/ALIEN-OS-FORMAL.md)** · **[Design](docs/ALIEN-OS-DESIGN.md)**
 
@@ -724,7 +724,7 @@ It integrates natively with direct-on-disk `io_uring` Parquet pushdown, Arrow/Ic
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-os-arch-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-os-arch.svg">
-    <img src="docs/assets/alien-os-arch.svg" alt="AlienOS three-layer capability microkernel architecture" width="680">
+    <img src="docs/assets/alien-os-arch.svg" alt="AlienOS three-layer capability microkernel architecture" width="460">
   </picture>
 </p>
 
@@ -914,7 +914,7 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
 - [`src/`](src/): 179 Stage-0 compiler sources (`159` core + `20` ACR `xa_acr_*.aln`: frontend, AIR, Alien-S runtime/PAL, object writers, x86-64/AArch64/`wasm32` backends, stdlib) + assembled [`xa_compiler_all.aln`](src/xa_compiler_all.aln).
 - [`tools/`](tools/): 15 self-hosted native tools (`alien`, `alien-link`, `alien-opt`, `alien-lean`, `alien-verify`, `alien-fmt`, `alien-ir-verify`, `alien-render`, `alien-eval`, `alien-air-eval`, `alien-fuzz`, `alien-test`, `alien-run`, `alien-runner`, `alien-mvc`).
   - Also holds [`tools/scripts/`](tools/scripts/), sharded tool sources, CI workflows ([`tools/ci/`](tools/ci/)), and the one-time C11 bootstrapper ([`tools/bootstrap/`](tools/bootstrap/)).
-- [`lib/`](lib/): Core libraries ([`macros.aln`](lib/macros.aln), [`result.aln`](lib/result.aln), [`result_io.aln`](lib/result_io.aln)), 51 ACR modules (`lib/acr_*.aln`), and [`lib/exp/`](lib/exp/README.md) (`580+` utilities).
+- [`lib/`](lib/): Core libraries ([`macros.aln`](lib/macros.aln), [`result.aln`](lib/result.aln), [`result_io.aln`](lib/result_io.aln)), 53 ACR modules (`lib/acr_*.aln`), and [`lib/exp/`](lib/exp/README.md) (`580+` utilities).
   - Stack packages: [`db/`](lib/exp/db/), [`web/`](lib/exp/web/), [`mvc/`](lib/exp/mvc/), [`touch/`](lib/exp/touch/), [`ml/`](lib/exp/ml/), [`dw/`](lib/exp/dw/), and [`browser/`](lib/exp/browser/).
 - [`ext/`](ext/): Native host runtime adapters for Alien-ML (`ext/ml/`) and AlienTouch (`ext/touch/`).
 - [`examples/`](examples/): 6 core demos (`make examples`), 16 Alien-ML, 9 AlienTouch, AlienWeb, AlienOS (`examples/alien_os/`), AlienBrowser ([`examples/alien_browser/`](examples/alien_browser/README.md)), and [`AlienPic`](examples/alienpic/README.md) (`examples/alienpic/`).

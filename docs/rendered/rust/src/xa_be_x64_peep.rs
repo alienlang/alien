@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 79 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 83 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1573,12 +1573,37 @@ fn xa_be_x64_peep_dead_after_p(d: Val, xs: Val, fuel: i64) -> Val {
             } else {
                 xa_be_x64_peep_dead_after_p(d, tail(xs), al_wrap((fuel - 1)))
             }
-        } else if ((op == 1) && (head(tail(ins)) == d) && (!(nth(2, ins) == d))) {
-            true
-        } else if ((op == 14) && (head(tail(ins)) == d) && (!(nth(2, ins) == d))) {
-            true
-        } else if ((op == 148) && (head(tail(ins)) == d) && (!(nth(2, ins) == d)) && (!(nth(3, ins) == d))) {
-            true
+        } else if ((op == 1) || (op == 2) || (op == 14) || (op == 38) || (op == 135) || (op == 143)) {
+            if ((head(tail(ins)) == d) && (!(nth(2, ins) == d))) {
+                true
+            } else if (nth(2, ins) == d) {
+                None
+            } else {
+                xa_be_x64_peep_dead_after_p(d, tail(xs), al_wrap((fuel - 1)))
+            }
+        } else if ((op == 40) || (op == 42) || (op == 44) || (op == 148) || (op == 187)) {
+            if ((head(tail(ins)) == d) && (!(nth(2, ins) == d)) && (!(nth(3, ins) == d))) {
+                true
+            } else if ((nth(2, ins) == d) || (nth(3, ins) == d)) {
+                None
+            } else {
+                xa_be_x64_peep_dead_after_p(d, tail(xs), al_wrap((fuel - 1)))
+            }
+        } else if ((op == 10) ||
+            (op == 11) ||
+            (op == 12) ||
+            (op == 13) ||
+            (op == 31) ||
+            (op == 32) ||
+            (op == 33) ||
+            (op == 34) ||
+            (op == 35) ||
+            (op == 36)) {
+            if ((head(tail(ins)) == d) || (!(numberp(nth(2, ins))))) {
+                None
+            } else {
+                xa_be_x64_peep_dead_after_p(d, tail(xs), al_wrap((fuel - 1)))
+            }
         } else if ((op == 39) || (op == 136) || (op == 144) || (op == 3)) {
             if ((head(tail(ins)) == d) || (nth(3, ins) == d)) {
                 None
@@ -1762,6 +1787,163 @@ pub fn xa_be_x64_peep_arm_189(ins: Val, r1: Val, ref_m: Val, safe_slot_min: Val,
     }
 }
 
+/// Fold `(34 d k)` (`shl d, k`, k in 1..3) + optional `(11 d imm)` / `(14 t d imm)` + optional independent
+/// stack reload `(2 tmp 5 off)` + `(148 dst b idx 0 disp2)` into one scaled `lea-sib` `(148 dst b d k disp)`
+/// when `d` (and `t`) and flags are dead after the `lea-sib`. Returns `(cons emitted-list rest)` or nil.
+// local
+fn xa_be_x64_peep_fold_shl_leasib(ins: Val, r1: Val, ref_m: Val) -> Val {
+    let d = head(tail(ins));
+    let k = nth(2, ins);
+    if (r1.is_none() || (!numberp(k)) || (k < 1) || (k > 3) || (d == 4) || (d == 5)) {
+        None
+    } else {
+        let ins1 = head(r1);
+        let op1 = head(ins1);
+        if ((op1 == 148) && (nth(4, ins1) == 0)) {
+            let dst = nth(1, ins1);
+            let b = nth(2, ins1);
+            let i = nth(3, ins1);
+            let disp = nth(5, ins1);
+            let other = (if ((i == d) && (!(b == d))) { b } else { (if ((b == d) && (!(i == d))) { i } else { -1 }) });
+            let r2 = tail(r1);
+            if ((other >= 0) &&
+                (!((other == 5) && (disp < 0))) &&
+                ((dst == d) || al_truthy(&(xa_be_x64_peep_dead_after_p(d, r2, 8)))) &&
+                al_truthy(&(xa_be_x64_peep_flags_dead_next_p(r2, tail(ref_m), 16)))) {
+                cons(vec![vec![148, dst, other, d, k, disp]], r2)
+            } else {
+                None
+            }
+        } else if (pairp(tail(r1)) &&
+            (((op1 == 11) && (head(tail(ins1)) == d)) ||
+                ((op1 == 14) && (nth(2, ins1) == d) && (!(head(tail(ins1)) == 4)) && (!(head(tail(ins1)) == 5))))) {
+            let treg = head(tail(ins1));
+            let imm = (if (op1 == 11) { nth(2, ins1) } else { nth(3, ins1) });
+            let m1 = head(tail(r1));
+            let skip_ld = (
+                (head(m1) == 2) &&
+                (
+                    (nth(2, m1) == 5) &&
+                    (
+                        (!(head(tail(m1)) == d)) &&
+                        ((!(head(tail(m1)) == treg)) && (pairp(tail(tail(r1))) && (head(head(tail(tail(r1)))) == 148)))
+                    )
+                )
+            );
+            let ins2 = (if al_truthy(&(skip_ld)) { head(tail(tail(r1))) } else { m1 });
+            let r3 = (if al_truthy(&(skip_ld)) { tail(tail(tail(r1))) } else { tail(tail(r1)) });
+            if (!((head(ins2) == 148) && (nth(4, ins2) == 0))) {
+                None
+            } else {
+                let dst = nth(1, ins2);
+                let b = nth(2, ins2);
+                let i = nth(3, ins2);
+                let sum_2 = (imm + nth(5, ins2));
+                let other = (if ((i == treg) && (!(b == treg)) && (!(b == d))) { b } else { (if ((b == treg) && (!(i == treg)) && (!(i == d))) { i } else { -1 }) });
+                if ((other >= 0) &&
+                    al_truthy(&(xa_be_x64_i32_fits(sum_2))) &&
+                    (!((other == 5) && (sum_2 < 0))) &&
+                    ((!al_truthy(&(skip_ld))) || ((!(head(tail(m1)) == other)) && (!(head(tail(m1)) == dst)))) &&
+                    ((dst == d) || al_truthy(&(xa_be_x64_peep_dead_after_p(d, r3, 8)))) &&
+                    ((treg == d) || (dst == treg) || al_truthy(&(xa_be_x64_peep_dead_after_p(treg, r3, 8)))) &&
+                    al_truthy(&(xa_be_x64_peep_flags_dead_next_p(r3, tail(ref_m), 16)))) {
+                    cons(
+                        if al_truthy(&(skip_ld)) {
+                            vec![m1, vec![148, dst, other, d, k, sum_2]]
+                        } else {
+                            vec![vec![148, dst, other, d, k, sum_2]]
+                        },
+                        r3
+                    )
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// True when `(31 d 65535)` immediately after `(143 d base disp)` is dead because `d` only feeds a 16-bit/8-bit
+/// store `(144/39 sb sd d)` (with `sb != d`) across up to 2 pure address instructions, then `d` and flags are dead.
+// local
+fn xa_be_x64_peep_u16_store_dead_mask_p(d: Val, xs: Val, ref_m: Val, fuel: i64) -> Val {
+    if (xs.is_none() || (fuel <= 0)) {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if (((op == 144) || (op == 39)) && (nth(3, ins) == d) && (!(nth(1, ins) == d))) {
+            if al_truthy(&(xa_be_x64_peep_dead_after_p(d, tail(xs), 10))) {
+                xa_be_x64_peep_flags_dead_next_p(tail(xs), tail(ref_m), 32)
+            } else {
+                None
+            }
+        } else if (((op == 14) || (op == 148)) &&
+            (!(nth(1, ins) == d)) &&
+            (!(nth(2, ins) == d)) &&
+            ((op == 14) || (!(nth(3, ins) == d)))) {
+            xa_be_x64_peep_u16_store_dead_mask_p(d, tail(xs), ref_m, al_wrap((fuel - 1)))
+        } else {
+            None
+        }
+    }
+}
+
+/// `(143 d base disp)` arm: drop dead `(31 d 65535)` mask when `d` only feeds a 16-bit/8-bit store.
+// local
+fn xa_be_x64_peep_arm_143(ins: Val, r1: Val, ref_m: Val, safe_slot_min: Val, has_jtbl_p: Val, copy_m: Val, and_m: Val, slot_m: Val, const_m: Val, last_flags: Val, back_m: Val, edge_cm: Val, acc: Val) -> Val {
+    let d = head(tail(ins));
+    let drop_mask = if (!(d == 4)) {
+        if (!(d == 5)) {
+            if pairp(r1) {
+                if (head(head(r1)) == 31) {
+                    if (head(tail(head(r1))) == d) {
+                        if (nth(2, head(r1)) == 65535) {
+                            xa_be_x64_peep_u16_store_dead_mask_p(d, tail(r1), ref_m, 3)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let cm1 = (if copy_m.is_none() { None } else { xa_be_x64_peep_al_del_copy(d, copy_m, None) });
+    let am1 = (if and_m.is_none() { None } else { xa_be_x64_peep_al_del_and(d, and_m, None) });
+    let sm1 = (if slot_m.is_none() { None } else { xa_be_x64_peep_al_del_slot_reg(d, slot_m, None) });
+    let km1 = (if const_m.is_none() { None } else { xa_be_x64_peep_al_del_const(d, const_m, None) });
+    let lf1 = xa_be_x64_peep_flags_on_def(last_flags, d);
+    xa_be_x64_peep_run_ex((if al_truthy(&(drop_mask)) { tail(r1) } else { r1 }), ref_m, safe_slot_min, has_jtbl_p, cm1, am1, sm1, km1, lf1, back_m, edge_cm, cons(ins, acc))
+}
+
+/// `(34 d k)` arm: fold shift + optional add/lea + optional stack reload + scale-0 `lea-sib` into one scaled `lea-sib`.
+// local
+fn xa_be_x64_peep_arm_34(ins: Val, r1: Val, ref_m: Val, safe_slot_min: Val, has_jtbl_p: Val, copy_m: Val, and_m: Val, slot_m: Val, const_m: Val, last_flags: Val, back_m: Val, edge_cm: Val, acc: Val) -> Val {
+    let fl = xa_be_x64_peep_fold_shl_leasib(ins, r1, ref_m);
+    if (!fl.is_none()) {
+        xa_be_x64_peep_run_ex(xa_append_fast(head(fl), tail(fl)), ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, acc)
+    } else {
+        let d = head(tail(ins));
+        let cm1 = (if copy_m.is_none() { None } else { xa_be_x64_peep_al_del_copy(d, copy_m, None) });
+        let am1 = (if and_m.is_none() { None } else { xa_be_x64_peep_al_del_and(d, and_m, None) });
+        let sm1 = (if slot_m.is_none() { None } else { xa_be_x64_peep_al_del_slot_reg(d, slot_m, None) });
+        let km1 = (if const_m.is_none() { None } else { xa_be_x64_peep_al_del_const(d, const_m, None) });
+        xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, cm1, am1, sm1, km1, None, back_m, edge_cm, cons(ins, acc))
+    }
+}
+
 /// Continuation of `xa-be-x64-peep-run-ex-tail`: remaining opcode arms.
 pub fn xa_be_x64_peep_run_ex_tail_b(ins: Val, op: Val, r1: Val, ref_m: Val, safe_slot_min: Val, has_jtbl_p: Val, copy_m: Val, and_m: Val, slot_m: Val, const_m: Val, last_flags: Val, back_m: Val, edge_cm: Val, acc: Val) -> Val {
     match op {
@@ -1873,7 +2055,10 @@ pub fn xa_be_x64_peep_run_ex_tail_b(ins: Val, op: Val, r1: Val, ref_m: Val, safe
         11 | 12 => {
             xa_be_x64_peep_arm_11_12(ins, op, r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, acc)
         }
-        16 | 38 | 40 | 42 | 44 | 187 | 56 | 70 | 80 | 84 | 93 | 120 | 132 | 135 | 141 | 143 => {
+        143 => {
+            xa_be_x64_peep_arm_143(ins, r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, acc)
+        }
+        16 | 38 | 40 | 42 | 44 | 187 | 56 | 70 | 80 | 84 | 93 | 120 | 132 | 135 | 141 => {
             let d = head(tail(ins));
             let cm1 = (if copy_m.is_none() { None } else { xa_be_x64_peep_al_del_copy(d, copy_m, None) });
             let am1 = (if and_m.is_none() { None } else { xa_be_x64_peep_al_del_and(d, and_m, None) });
@@ -1909,7 +2094,10 @@ pub fn xa_be_x64_peep_run_ex_tail_b(ins: Val, op: Val, r1: Val, ref_m: Val, safe
         189 => {
             xa_be_x64_peep_arm_189(ins, r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, acc)
         }
-        23 | 24 | 29 | 30 | 34 | 35 | 36 | 37 | 57 | 58 | 61 | 62 | 67 | 69 | 78 | 137 | 183 | 138 | 139 | 163 => {
+        34 => {
+            xa_be_x64_peep_arm_34(ins, r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, acc)
+        }
+        23 | 24 | 29 | 30 | 35 | 36 | 37 | 57 | 58 | 61 | 62 | 67 | 69 | 78 | 137 | 183 | 138 | 139 | 163 => {
             let d = head(tail(ins));
             let cm1 = (if copy_m.is_none() { None } else { xa_be_x64_peep_al_del_copy(d, copy_m, None) });
             let am1 = (if and_m.is_none() { None } else { xa_be_x64_peep_al_del_and(d, and_m, None) });
@@ -2025,6 +2213,38 @@ pub fn xa_be_x64_peep_arm_1(ins: Val, r1: Val, ref_m: Val, safe_slot_min: Val, h
         xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, acc)
     } else if (!fcl.is_none()) {
         xa_be_x64_peep_run_ex(cons(fcl, tail(r1)), ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, acc)
+    } else if ((!(d == 4)) &&
+        (!(d == 5)) &&
+        (!(d == 11)) &&
+        (!(s == 4)) &&
+        (!(s == 5)) &&
+        (!(s == 11)) &&
+        (!(d == s)) &&
+        pairp(r1) &&
+        (head(head(r1)) == 2) &&
+        (head(tail(head(r1))) == 11) &&
+        (nth(2, head(r1)) == 5) &&
+        pairp(tail(r1)) &&
+        al_truthy(&({
+            let i2 = head(tail(r1));
+            if ((head(i2) == 23) ||
+                    (head(i2) == 25) ||
+                    (head(i2) == 26) ||
+                    (head(i2) == 27) ||
+                    (head(i2) == 37)) {
+                if (head(tail(i2)) == d) {
+                    (if (nth(2, i2) == 11) { xa_be_x64_peep_dead_after_p(11, tail(tail(r1)), 10) } else { None })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }))) {
+        let ld = head(r1);
+        let alu = head(tail(r1));
+        let r3 = tail(tail(r1));
+        xa_be_x64_peep_run_ex(cons(vec![2, d, 5, nth(3, ld)], cons(vec![head(alu), d, s], r3)), ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, acc)
     } else if ((s == 11) &&
         (!(d == 4)) &&
         (!(d == 5)) &&

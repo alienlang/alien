@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 47 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 49 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -93,28 +93,48 @@ def xa_be_x64_tramp_save_fprs(i, n, acc):
 
 # Accumulate 61-bit fixnum range failures for i64/int/u64/c-ptr leaf-entry C arguments into r11 without
 # branching per argument; all C argument registers remain intact until the single guard branch completes.
-def xa_be_x64_tramp_leaf_chk_args(params, gi, lslow, acc):
+# local
+def xa_be_x64_tramp_leaf_cnt_i64(params, n):
+    if (params is None):
+        return n
+    else:
+        fty = xa_be_x64_param_fty(head(params))
+        return xa_be_x64_tramp_leaf_cnt_i64(tail(params), (al_wrap((n + 1)) if (al_equal(fty, "i64") or al_equal(fty, "int")) else n))
+
+# local
+def xa_be_x64_tramp_leaf_chk_loop(params, gi, use_bias, lslow, acc):
     if (params is None):
         return acc
     else:
         fty = xa_be_x64_param_fty(head(params))
         reg = nth(gi, [7, 6, 2, 1, 8, 9])
-        if (al_equal(fty, "i64") or al_equal(fty, "int")):
+        if (al_truthy(use_bias) and (al_equal(fty, "i64") or al_equal(fty, "int"))):
+            __th_1 = acc
+            __th_2 = cons([148, 0, reg, 10, 0, 0], __th_1)
+            __th_3 = cons([35, 0, 61], __th_2)
+            __th_4 = cons([25, 11, 0], __th_3)
+            return xa_be_x64_tramp_leaf_chk_loop(tail(params), al_wrap((gi + 1)), use_bias, lslow, __th_4)
+        elif (al_equal(fty, "i64") or al_equal(fty, "int")):
             __th_1 = acc
             __th_2 = cons([1, 0, reg], __th_1)
             __th_3 = cons([34, 0, 3], __th_2)
             __th_4 = cons([36, 0, 3], __th_3)
             __th_5 = cons([27, 0, reg], __th_4)
             __th_6 = cons([25, 11, 0], __th_5)
-            return xa_be_x64_tramp_leaf_chk_args(tail(params), al_wrap((gi + 1)), lslow, __th_6)
+            return xa_be_x64_tramp_leaf_chk_loop(tail(params), al_wrap((gi + 1)), use_bias, lslow, __th_6)
         elif (al_equal(fty, "u64") or al_equal(fty, "c-ptr")):
             __th_1 = acc
             __th_2 = cons([1, 0, reg], __th_1)
             __th_3 = cons([35, 0, 60], __th_2)
             __th_4 = cons([25, 11, 0], __th_3)
-            return xa_be_x64_tramp_leaf_chk_args(tail(params), al_wrap((gi + 1)), lslow, __th_4)
+            return xa_be_x64_tramp_leaf_chk_loop(tail(params), al_wrap((gi + 1)), use_bias, lslow, __th_4)
         else:
-            return xa_be_x64_tramp_leaf_chk_args(tail(params), al_wrap((gi + 1)), lslow, acc)
+            return xa_be_x64_tramp_leaf_chk_loop(tail(params), al_wrap((gi + 1)), use_bias, lslow, acc)
+
+def xa_be_x64_tramp_leaf_chk_args(params, gi, lslow, acc):
+    use_bias = (al_bool(al_num_eq(gi, 0)) and al_bool((xa_be_x64_tramp_leaf_cnt_i64(params, 0) >= 2)))
+    acc0 = (cons([4, 10, 1152921504606846976], acc) if al_truthy(use_bias) else acc)
+    return xa_be_x64_tramp_leaf_chk_loop(params, gi, use_bias, lslow, acc0)
 
 # Tag range-checked leaf-entry C scalar arguments in place in the SysV GPRs (rdi..r9) exactly as the general
 # trampoline marshals them: integers become x << 3 fixnums (i32 sign- and u32 zero-extended from the low 32 bits),

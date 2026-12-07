@@ -4,7 +4,6 @@
   (import exp.stiff_core :as s)
   (import exp.ode_core :as oc)
   (import exp.ml.math_pure :as m)
-  (import exp.ml.num :as n)
   (export stiff-bdf stiff-bdf-jac stiff-bdf-band stiff-bdf-band-jac)
 
   ;; D[i] stores the i-th backward difference rather than the last i raw endpoints.
@@ -22,14 +21,72 @@
   ;; Accepted steps, rejected steps, Jacobian builds, and factor builds.
   (type Counts (tuple i64 i64 i64 i64))
 
-  ;; Computes x + a*y in a single deterministic affine pass.
-  (def- combine-loop ((x f64-vec) (a f64) (y f64-vec) (v !f64-vec) (i i64) (n i64)) -> f64-vec
-    (if (fx= i n) v
-      (combine-loop x a y (f64-vec-set v i (f64+ (f64-vec-ref x i) (f64* a (f64-vec-ref y i)))) (fx+ i 1) n)))
+  ;; IEEE finiteness (x - x is zero exactly for finite x), as exp.ode_core/finite-p. The scalar leaves are
+  ;; private macros, so hot loops spend no call or cross-module boxing on them.
+  (defmacro fin? (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
+
+  ;; Magnitude with exp.ode_core/absf semantics (negative zero is returned unchanged).
+  ;; A bare argument symbol is returned through x - 0 (an exact identity, signed zero included) so that a parameter
+  ;; never escapes into a value position, which would cost it the unboxed calling convention.
+  (defmacro absf (x)
+    (if (symbolp x) `(if (f64< ,x 0.0) (f64- 0.0 ,x) (f64- ,x 0.0))
+      `(let ((v# ,x)) (if (f64< v# 0.0) (f64- 0.0 v#) v#))))
+
+  ;; Larger value with exp.ode_core/maxf semantics: b when either is NaN.
+  (defmacro maxf (a b)
+    `(let ((a# ,(if (symbolp a) `(f64- ,a 0.0) a)) (b# ,(if (symbolp b) `(f64- ,b 0.0) b))) (if (f64> a# b#) a# b#)))
+
+  ;; Smaller value with exp.ode_core/minf semantics: b when either is NaN.
+  (defmacro minf (a b)
+    `(let ((a# ,(if (symbolp a) `(f64- ,a 0.0) a)) (b# ,(if (symbolp b) `(f64- ,b 0.0) b))) (if (f64< a# b#) a# b#)))
+
+  ;; Reads a boxed record field as a proven f64 through the exact identity x - 0, so private callees keep their
+  ;; unboxed calling convention.
+  (defmacro raw (x) `(f64- ,x 0.0))
+
+  ;; Inclusive IEEE comparison; false when either operand is NaN.
+  (defmacro f64-le (a b) `(let ((a# ,a) (b# ,b)) (or (f64< a# b#) (f64= a# b#))))
+
+  ;; Inclusive IEEE comparison; false when either operand is NaN.
+  (defmacro f64-ge (a b) `(let ((a# ,a) (b# ,b)) (or (f64> a# b#) (f64= a# b#))))
+
+  ;; Scans lanes [i, n) for a NaN or an infinity (x - x is zero exactly for finite x).
+  (def- finite-from? ((v f64-vec) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t)
+      ((let ((x (f64-vec-ref v i))) (f64= (f64- x x) 0.0)) (finite-from? v (fx+ i 1) n))
+      (t nil)))
+
+  ;; Every lane is finite: short vectors are scanned directly, longer ones take one SIMD sum first and scan
+  ;; only when the sum is not finite (it may overflow even though every lane is finite).
+  (def- vec-finite? ((v f64-vec)) -> bool
+    (let ((n (f64-vec-len v)))
+      (if (fx<= n 16) (finite-from? v 0 n) (or (fin? (f64-vec-sum v)) (finite-from? v 0 n)))))
+
+  ;; Sum of squared lane ratios e/s with s = atol + rtol*max(|y|,|y1|), where 0/0 counts as zero.
+  (def- sq-ratios ((e f64-vec) (y f64-vec) (y1 f64-vec) (rtol f64) (atol f64) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx= i n) acc
+      (let* ((u (f64-vec-ref y i)) (w (f64-vec-ref y1 i))
+             (au (if (f64< u 0.0) (f64- 0.0 u) u)) (aw (if (f64< w 0.0) (f64- 0.0 w) w))
+             (s (f64+ atol (f64* (if (f64> au aw) au aw) rtol)))
+             (a (f64-vec-ref e i)) (q (if (and (f64= a 0.0) (f64= s 0.0)) 0.0 (f64/ a s))))
+        (sq-ratios e y y1 rtol atol (fx+ i 1) n (f64+ acc (f64* q q))))))
+
+  ;; exp.ode_core/err-norm without its scale buffer; a sum outside the safe range defers to its rescaled path.
+  (def- err-norm ((e f64-vec) (y f64-vec) (y1 f64-vec) (rtol f64) (atol f64)) -> f64
+    (let* ((n (f64-vec-len e)) (ss (sq-ratios e y y1 rtol atol 0 n 0.0)))
+      (if (or (and (fin? ss) (f64> ss 1.0e-280)) (f64= ss 0.0)) (f64/ (f64sqrt ss) (f64sqrt (f64 n)))
+        (oc/err-norm e y y1 rtol atol))))
+
+  ;; Computes x + a*y in a single deterministic affine pass; the bound on the fresh output's own length lets
+  ;; the loop vectorizer emit 2-wide lanes with the same operation order.
+  (def- combine-loop ((x f64-vec) (a f64) (y f64-vec) (v !f64-vec) (i i64)) -> f64-vec
+    (if (fx< i (f64-vec-len v))
+      (combine-loop x a y (f64-vec-set v i (f64+ (f64-vec-ref x i) (f64* a (f64-vec-ref y i)))) (fx+ i 1))
+      v))
 
   ;; Avoids target-specific FMA contraction in adaptive decisions and the raw transcript.
   (def- combine ((x f64-vec) (a f64) (y f64-vec)) -> f64-vec
-    (let ((n (f64-vec-len x))) (combine-loop x a y (f64-vec-make n 0.0) 0 n)))
+    (combine-loop x a y (f64-vec-make (f64-vec-len x) 0.0) 0))
 
   ;; Harmonic sums are the leading coefficients of BDF orders 1..5.
   (def- harmonic ((k i64)) -> f64
@@ -107,46 +164,47 @@
   (type Corrected (tuple f64-vec f64-vec i64))
 
   ;; Forms c*f - psi - delta without ever dividing by h.
-  (def- residual ((f f64-vec) (psi f64-vec) (d f64-vec) (c f64) (v !f64-vec) (i i64) (n i64)) -> f64-vec
-    (if (fx= i n) v
-      (residual f psi d c (f64-vec-set v i (f64- (f64- (f64* c (f64-vec-ref f i)) (f64-vec-ref psi i)) (f64-vec-ref d i))) (fx+ i 1) n)))
+  (def- residual ((f f64-vec) (psi f64-vec) (d f64-vec) (c f64) (v !f64-vec) (i i64)) -> f64-vec
+    (if (fx< i (f64-vec-len v))
+      (residual f psi d c (f64-vec-set v i (f64- (f64- (f64* c (f64-vec-ref f i)) (f64-vec-ref psi i)) (f64-vec-ref d i))) (fx+ i 1))
+      v))
 
   ;; Uses the fixed-point contraction estimate to avoid oversolving the implicit equation.
   (def- correct ((p Problem) (time f64) (fac Factor) (psi f64-vec) (y f64-vec) (d f64-vec) (prev f64) (k i64))
       -> (r/Result (r/Option Corrected) str)
     (let* ((o (at p 6)) (rtol (at o 0)) (atol (at o 1))
            (tol (s/newton-tolerance rtol)))
-      (if (not (oc/vec-finite-p y)) (r/Ok (r/None))
+      (if (not (vec-finite? y)) (r/Ok (r/None))
         (match (s/finite-rhs (at p 0) time y)
           ((r/Err e) (r/Err e))
           ((r/Ok f)
-           (let* ((n (f64-vec-len y)) (b (residual f psi d (car fac) (f64-vec-make n 0.0) 0 n)))
+           (let* ((n (f64-vec-len y)) (b (residual f psi d (car fac) (f64-vec-make n 0.0) 0)))
              (match (s/lu-solve (cdr fac) b (at p 4) (at p 5) 1)
                ((r/Err _e) (r/Ok (r/None)))
                ((r/Ok dy)
-                (let* ((q (oc/err-norm dy y y rtol atol)) (rate (if (fx= k 1) 0.0 (f64/ q prev)))
+                (let* ((q (err-norm dy y y rtol atol)) (rate (if (fx= k 1) 0.0 (f64/ q prev)))
                        (y1 (combine y 1.0 dy)) (d1 (combine d 1.0 dy)))
                   (cond
-                    ((not (and (oc/finite-p q) (oc/vec-finite-p y1) (oc/vec-finite-p d1))) (r/Ok (r/None)))
-                    ((or (f64= q 0.0) (and (fx> k 1) (f64< rate 1.0) (n/f64-le (f64* rate q) (f64* tol (f64- 1.0 rate)))))
+                    ((not (and (fin? q) (vec-finite? y1) (vec-finite? d1))) (r/Ok (r/None)))
+                    ((or (f64= q 0.0) (and (fx> k 1) (f64< rate 1.0) (f64-le (f64* rate q) (f64* tol (f64- 1.0 rate)))))
                      (let (((out Corrected) (vec y1 d1 k))) (r/Ok (r/Some out))))
-                    ((or (fx= k 8) (and (fx> k 2) (n/f64-ge rate 1.0))) (r/Ok (r/None)))
+                    ((or (fx= k 8) (and (fx> k 2) (f64-ge rate 1.0))) (r/Ok (r/None)))
                     (t (correct p time fac psi y1 d1 q (fx+ k 1)))))))))))))
 
   ;; The BDF LTE constant is 1/(order+1), applied to the highest corrected difference.
   (def- error-norm ((e f64-vec) (k i64) (base f64-vec) (y f64-vec) (o s/Controls)) -> f64
-    (f64/ (oc/err-norm e base y (at o 0) (at o 1)) (f64 (fx+ k 1))))
+    (f64/ (err-norm e base y (at o 0) (at o 1)) (f64 (fx+ k 1))))
 
   ;; Converts an LTE estimate into the asymptotic change in admissible step length.
   (def- proposal ((e f64) (k i64)) -> f64
-    (if (oc/finite-p e) (m/pow (oc/maxf e 1.0e-16) (f64/ -1.0 (f64 (fx+ k 1)))) 0.0))
+    (if (fin? e) (m/pow (maxf e 1.0e-16) (f64/ -1.0 (f64 (fx+ k 1)))) 0.0))
 
   ;; Compares truncation estimates at q-1, q and q+1 only after enough unchanged steps.
   (def- choose-order ((d History) (k i64) (e f64) (o s/Controls)) -> (pair i64 f64)
     (let* ((y (at d 0)) (mid (proposal e k))
            (lo (if (fx> k 1) (proposal (error-norm (at d k) (fx- k 1) y y o) (fx- k 1)) 0.0))
            (hi (if (fx< k 5) (proposal (error-norm (at d (fx+ k 2)) (fx+ k 1) y y o) (fx+ k 1)) 0.0)))
-      (cond ((and (f64> lo mid) (n/f64-ge lo hi)) (cons (fx- k 1) lo))
+      (cond ((and (f64> lo mid) (f64-ge lo hi)) (cons (fx- k 1) lo))
         ((f64> hi mid) (cons (fx+ k 1) hi))
         (t (cons k mid)))))
 
@@ -159,15 +217,15 @@
         (let* ((next (history-update d k (at sol 1) y)) (age (if (fx>= iters 5) -1 (fx+ 1 (at st 7))))
                (choice (if (fx>= eqs (fx+ k 1)) (choose-order next k e o) (cons k 1.0)))
                (factor (if (fx>= eqs (fx+ k 1))
-                         (oc/maxf 0.5 (oc/minf (if rejected 1.0 4.0) (f64* 0.88 (cdr choice)))) 1.0))
-               (held (and (fx= k (car choice)) (n/f64-ge factor 0.95) (f64< factor 1.15)))
-               (h1 (s/next-step o (if held (oc/absf h) (f64* (oc/absf h) factor))))
-               (eq1 (if (and (fx= k (car choice)) (f64= h1 (oc/absf h))) eqs 0)))
+                         (maxf 0.5 (minf (if rejected 1.0 4.0) (f64* 0.88 (cdr choice)))) 1.0))
+               (held (and (fx= k (car choice)) (f64-ge factor 0.95) (f64< factor 1.15)))
+               (h1 (s/next-step o (if held (absf h) (f64* (absf h) factor))))
+               (eq1 (if (and (fx= k (car choice)) (f64= h1 (absf h))) eqs 0)))
           (bdf-loop p (vec time next h (car choice) eq1 h1 (at st 6) age (r/Some fac)) ct1 nil)))))
 
   ;; Keeps the last accepted polynomial on error, shrinking its spacing only at the next trial.
   (def- rejected-step ((p Problem) (st State) (ct Counts) (h f64) (ratio f64)) -> (r/Result s/StiffRun str)
-    (bdf-loop p (vec (at st 0) (at st 1) (at st 2) (at st 3) 0 (f64* (oc/absf h) ratio) (at st 6) (at st 7) (r/None))
+    (bdf-loop p (vec (at st 0) (at st 1) (at st 2) (at st 3) 0 (f64* (absf h) ratio) (at st 6) (at st 7) (r/None))
       (vec (at ct 0) (fx+ 1 (at ct 1)) (at ct 2) (at ct 3)) t))
 
   ;; Gives a stale Jacobian one refresh before decreasing the step.
@@ -179,7 +237,7 @@
   ;; Forms the corrector, error estimate and next history without committing a rejected trial.
   (def- trial ((p Problem) (st State) (ct Counts) (time f64) (h f64) (rejected bool)) -> (r/Result s/StiffRun str)
     (let* ((k (at st 3)) (old (at st 2)) (ratio (f64/ h old))
-           (spacing-changed (f64> (oc/absf (f64- ratio 1.0)) 1.0e-3))
+           (spacing-changed (f64> (absf (f64- ratio 1.0)) 1.0e-3))
            (d (rescale (at st 1) ratio k)) (y (at d 0)) (n (f64-vec-len y)) (zero (f64-vec-make n 0.0))
            (pred (sum-differences d 1 k nil y)) (psi (sum-differences d 1 k t zero))
            (eqs (if spacing-changed 1 (fx+ (at st 4) 1)))
@@ -195,8 +253,8 @@
               ((r/None) (retry-newton p st ct1 h rejected))
               ((r/Some sol)
                (let ((e (error-norm (at sol 1) k y (at sol 0) (at p 6))))
-                 (if (and (oc/finite-p e) (n/f64-le e 1.0)) (accepted p st ct1 time h eqs d sol fac e rejected)
-                   (rejected-step p st ct1 h (oc/maxf 0.2 (oc/minf 0.8 (f64* 0.8 (proposal e k)))))))))))))))
+                 (if (and (fin? e) (f64-le e 1.0)) (accepted p st ct1 time h eqs d sol fac e rejected)
+                   (rejected-step p st ct1 h (maxf 0.2 (minf 0.8 (f64* 0.8 (proposal e k)))))))))))))))
 
   ;; Bounds attempts, detects clock underflow and refreshes the Jacobian at an accepted point.
   (def- bdf-loop ((p Problem) (st State) (ct Counts) (rejected bool)) -> (r/Result s/StiffRun str)

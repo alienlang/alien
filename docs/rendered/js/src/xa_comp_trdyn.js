@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 113 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 131 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -66,13 +66,29 @@ function xaTrdynNameP(nm) {
   return (stringp(nm) && (al_bool((al_len(nm) > 5n)) && al_equal(al_sub(nm, 0n, 5n), " dyn:")));
 }
 
-/** Name of the dyn nominal a raw type denotes (`| dyn:t|` or `(| dyn:t| E ...)`), or nil. */
+/**
+ * Name of the dyn nominal a raw type denotes (`| dyn:t|`, `(| dyn:t| E ...)` or the `(struct | dyn:t|)` reference
+ * alias expansion writes for `(type A (dyn T))`), or nil.
+ */
 function xaTrdynTyName(ty) {
-  const h = (symbolp(ty) ? ty : ((pairp(ty) && symbolp(head(ty))) ? head(ty) : null));
+  const u = xaTrdynUnref(ty);
+  const h = (symbolp(u) ? u : ((pairp(u) && symbolp(head(u))) ? head(u) : null));
   if ((al_truthy(h) && al_truthy(xaTrdynNameP(stringDowncase(al_str(h)))))) {
     return stringDowncase(al_str(h));
   } else {
     return null;
+  }
+}
+
+/**
+ * Strips the `(struct X)` reference alias expansion wraps around a dyn nominal `X`, so an alias of a dyn type
+ * dispatches, packs and stays opaque exactly as the spelled `(dyn T)`; any other type is returned unchanged.
+ */
+function xaTrdynUnref(ty) {
+  if ((al_truthy(xaTrStructRefP(ty)) && al_truthy(xaTrdynNameP(stringDowncase(al_str(nth(1n, ty))))))) {
+    return nth(1n, ty);
+  } else {
+    return ty;
   }
 }
 
@@ -270,6 +286,21 @@ function xaTrdynMentionsP(stk, tp) {
     return true;
   } else {
     return xaTrdynMentionsP(tail(stk), tp);
+  }
+}
+
+/** Tests whether a type mentions a dyn nominal (`| dyn:t|`) at any depth. */
+function xaTrdynHasNomP(stk) {
+  if ((stk === null)) {
+    return null;
+  } else if (pairp(head(stk))) {
+    return xaTrdynHasNomP(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))));
+  } else if ((symbolp(head(stk)) &&
+    (!(head(stk) === null)) &&
+    al_truthy(xaTrdynNameP(stringDowncase(al_str(head(stk))))))) {
+    return true;
+  } else {
+    return xaTrdynHasNomP(tail(stk));
   }
 }
 
@@ -1082,7 +1113,7 @@ function xaTrdynThunk(ent, c, dt, nm, binds, ctx, st) {
       null,
       [sym("__xa_b_vec-ref"), sym("__xa_dyn_d"), 1n],
       null,
-      [sym("quote"), [sym("__xa_dynself"), c, dt]]
+      [sym("quote"), [sym("__xa_dynself"), xaTrdynUnmark(c), dt, c]]
     ];
     const body = cons(stringToSymbol(nth(1n, tail(ent))), cons(recv, xaTrBinderSyms(ps, null)));
     const eff = nth(3n, fty);
@@ -1149,6 +1180,8 @@ function xaTrdynRwPack(args, env, tps, ctx, st) {
       nt,
       nth(2n, re)
     ];
+  } else if (al_truthy(xaTrdynErasableP(c, nth(1n, info), tlow, tps, ctx))) {
+    return xaTrdynRwPackC(nt, nm, info, tlow, tdisp, nth(0n, re), xaTrdynMark(c), ctx, nth(2n, re));
   } else if (al_truthy(xaTrdynBadRecvP(c, tps))) {
     throw new Error(("Type error: pack-dyn needs a statically known receiver type for trait " + (tdisp + "; annotate the operand")));
   } else {
@@ -1156,9 +1189,181 @@ function xaTrdynRwPack(args, env, tps, ctx, st) {
   }
 }
 
+/**
+ * Tests whether a pack receiver that mentions type variables of an unconstrained generic may pack through the one
+ * generic instance of a blanket impl (`xa-trdyn-mark`): outside a template's check copy, a structured receiver whose
+ * trait and every supertrait resolve through a blanket impl of its constructor with no element constraint (so no
+ * impl body or effect depends on its arguments), and no associated-type binding on the dyn spec (so no slot type
+ * mentions them).
+ */
+function xaTrdynErasableP(c, binds, tlow, tps, ctx) {
+  return (
+    al_truthy(c)
+      ? (
+        (binds === null)
+          ? (
+            (xaTrAbsP(tps) === null)
+              ? (
+                pairp(c)
+                  ? (
+                    al_truthy(xaProperListP(c))
+                      ? (
+                        al_truthy(xaTrTyOpenP(c, tps))
+                          ? (
+                            (!(xaTrTyHead(c) === null))
+                              ? xaTrdynFreeImplsP(cons(tlow, xaTrAllSupers(tlow, ctx)), xaTrTyHead(c), ctx)
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** True when each trait has a blanket impl for constructor `head` whose element constraints are all empty. */
+function xaTrdynFreeImplsP(tls, head_2, ctx) {
+  if ((tls === null)) {
+    return true;
+  } else {
+    const pr = xaAvlGet(("p:" + (head(tls) + ("|" + head_2))), ctx);
+    return (
+      al_truthy(pr)
+        ? (
+          al_truthy(xaTrdynCpsFreeP(nth(0n, tail(pr))))
+            ? xaTrdynFreeImplsP(tail(tls), head_2, ctx)
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/** True when no `(tvar trait ...)` element constraint of a blanket impl names a trait or effect. */
+function xaTrdynCpsFreeP(cps) {
+  if ((cps === null)) {
+    return true;
+  } else if ((pairp(head(cps)) && (tail(head(cps)) === null))) {
+    return xaTrdynCpsFreeP(tail(cps));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * The receiver of a free blanket impl's generic instance: every argument of the constructor application `c`
+ * replaced by the marker `__xat_any`, so the instance (`xa-tr-make-spec`) keeps the impl's type variables as its
+ * own header parameters instead of fixing them, and its name differs from every concrete instance.
+ */
+function xaTrdynMark(c) {
+  return cons(head(c), xaTrdynMarks(tail(c), null));
+}
+
+/** One `__xat_any` marker per element of a list. */
+function xaTrdynMarks(xs, acc) {
+  if ((pairp(xs) === null)) {
+    return acc;
+  } else {
+    return xaTrdynMarks(tail(xs), cons(sym("__xat_any"), acc));
+  }
+}
+
+/** Tests whether a type is the `__xat_any` marker. */
+function xaTrdynMarkP(x) {
+  return (symbolp(x) && (al_bool((!(x === null))) && al_equal(stringDowncase(al_str(x)), "__xat_any")));
+}
+
+/** The checker's view of a marked receiver: each `__xat_any` argument read as gradual `any` (identity otherwise). */
+function xaTrdynUnmark(c) {
+  if ((pairp(c) && al_truthy(xaProperListP(c)) && al_truthy(xaTrdynSomeMarkP(tail(c))))) {
+    return cons(head(c), xaTrdynUnmarks(tail(c), null));
+  } else {
+    return c;
+  }
+}
+
+/** Tests whether a list holds a `__xat_any` marker. */
+function xaTrdynSomeMarkP(xs) {
+  if ((pairp(xs) === null)) {
+    return null;
+  } else if (al_truthy(xaTrdynMarkP(head(xs)))) {
+    return true;
+  } else {
+    return xaTrdynSomeMarkP(tail(xs));
+  }
+}
+
+/** Each marker of a list replaced by `any`. */
+function xaTrdynUnmarks(xs, acc) {
+  if ((pairp(xs) === null)) {
+    return reverse(acc);
+  } else {
+    return xaTrdynUnmarks(tail(xs), cons((al_truthy(xaTrdynMarkP(head(xs))) ? sym("any") : head(xs)), acc));
+  }
+}
+
+/**
+ * The receiver a blanket-impl method call dispatches on: outside a check copy, a structured receiver open in
+ * `tps` whose constructor's impl of `tlow` constrains no element goes to the impl's generic instance (marked);
+ * any other receiver is returned unchanged.
+ */
+function xaTrdynDispTy(dty, tlow, tps, ctx) {
+  const pr = (
+    (pairp(dty) &&
+      al_truthy(xaProperListP(dty)) &&
+      (xaTrAbsP(tps) === null) &&
+      al_truthy(xaTrTyOpenP(dty, tps)) &&
+      (!(xaTrTyHead(dty) === null)))
+      ? xaAvlGet(("p:" + (tlow + ("|" + xaTrTyHead(dty)))), ctx)
+      : null
+  );
+  if ((al_truthy(pr) &&
+    al_truthy(xaTrdynCpsFreeP(nth(0n, tail(pr)))) &&
+    al_equal(xaListLen(nth(1n, tail(pr))), xaListLen(tail(dty))))) {
+    return xaTrdynMark(dty);
+  } else {
+    return dty;
+  }
+}
+
+/** Type variables of a blanket-impl template that an instance binds to the marker (its generic header parameters). */
+function xaTrdynMarkedVars(tvs, benv, acc) {
+  if ((tvs === null)) {
+    return reverse(acc);
+  } else if (al_truthy((() => {
+    const h = xaAvlGet(head(tvs), benv);
+    return (al_truthy(h) ? xaTrdynMarkP(tail(h)) : null);
+  })())) {
+    return xaTrdynMarkedVars(tail(tvs), benv, cons(head(tvs), acc));
+  } else {
+    return xaTrdynMarkedVars(tail(tvs), benv, acc);
+  }
+}
+
+/** An instance substitution with each marker-bound type variable mapped to itself, so it stays generic. */
+function xaTrdynUnmarkEnv(tvs, benv) {
+  if ((tvs === null)) {
+    return benv;
+  } else if (al_truthy((() => {
+    const h = xaAvlGet(head(tvs), benv);
+    return (al_truthy(h) ? xaTrdynMarkP(tail(h)) : null);
+  })())) {
+    return xaTrdynUnmarkEnv(tail(tvs), xaAvlPut(head(tvs), stringToSymbol(head(tvs)), benv));
+  } else {
+    return xaTrdynUnmarkEnv(tail(tvs), benv);
+  }
+}
+
 /** The concrete-receiver half of `xa-trdyn-rw-pack`. */
 function xaTrdynRwPackC(nt, nm, info, tlow, tdisp, e, c, ctx, st) {
-  const cshow = xaTrTyShow(c);
+  const cshow = xaTrTyShow(xaTrdynUnmark(c));
   const spec = al_sub((xaTrdynShow(nt, ctx)), 1n, (al_len(xaTrdynShow(nt, ctx)) - 1n));
   const _im = (al_truthy(xaTrmpHasImplP(tlow, [c], ctx, 0n)) ? true : xaTrmpNoImpl(tdisp, [c], ctx));
   const trec = xaTrmpTrec(tlow, ctx);
@@ -1176,7 +1381,12 @@ function xaTrdynRwPackC(nt, nm, info, tlow, tdisp, e, c, ctx, st) {
       null,
       [
         sym("quote"),
-        [sym("__xa_dynpack"), nt, c, (al_truthy(xaStrInListP("contra", xaTrefTrecVars(trec))) ? null : dt)]
+        [
+          sym("__xa_dynpack"),
+          nt,
+          xaTrdynUnmark(c),
+          (al_truthy(xaStrInListP("contra", xaTrefTrecVars(trec))) ? null : dt)
+        ]
       ]
     ],
     nt,
@@ -1210,7 +1420,7 @@ function xaTrdynRecvP(tys) {
  */
 function xaTrdynNominal(x, ctx) {
   if ((!(xaTrdynTyName(x) === null))) {
-    return x;
+    return xaTrdynUnref(x);
   } else if ((al_truthy(xaTrdynHeadP(x, "dyn")) && pairp(tail(x)))) {
     return xaTrdynSpecType(nth(1n, x), ctx);
   } else {
@@ -1266,8 +1476,40 @@ function xaTrdynRwCall(hn, args, tys, ctx, st) {
 }
 
 /**
- * The dyn marker spec `(__xa_dynpack ...)` / `(__xa_dynm ...)` / `(__xa_dynself ...)` / `(__xa_dynabs ...)` of a
- * 4-slot `__xa_uniq` argument list `(nil X nil 'spec)`, or nil.
+ * Types a nullary variant of a generic ADT at its expected type (Wave-T20): the checker gives `(LNil)` the type
+ * `(LSeq any)`, which no dyn element or claiming type parameter accepts, so a call `(C)` whose expected type is
+ * `(Owner T ...)` mentioning a dyn nominal or an open type variable is wrapped in
+ * `(__xa_uniq nil (C) nil '(__xa_dynnull (Owner T ...)))`. Sound because a nullary variant holds no value, so it
+ * inhabits every instance. Otherwise returns the plain call's `(form type state)` built from the rewritten
+ * arguments `r0`.
+ */
+function xaTrdynNullWrap(hn, r0, e, env, tps, ctx) {
+  const r = [cons(head(e), nth(0n, r0)), xaTrCallTy(hn, nth(1n, r0), nth(0n, r0), tps, ctx), nth(2n, r0)];
+  const vf = ((pairp(tail(e)) || al_truthy(xaTrEnvHasP(hn, env))) ? null : xaAvlGet(("vf:" + hn), ctx));
+  const w = ((vf === null) ? null : xaTrmpUnopt(xaTrmpWantGet(tps)));
+  if ((al_truthy(vf) &&
+    (tail(tail(tail(vf))) === null) &&
+    pairp(head(tail(tail(vf)))) &&
+    pairp(w) &&
+    symbolp(head(w)) &&
+    al_equal(stringDowncase(al_str(head(w))), head(tail(vf))) &&
+    al_equal(xaListLen(tail(w)), xaListLen(head(tail(tail(vf))))) &&
+    (xaTrdynMentionsP([w], "__xat_w") === null) &&
+    (xaTratHasProjP(w, ctx) === null) &&
+    (al_truthy(xaTrTyOpenP(w, tps)) || al_truthy(xaTrdynHasNomP([w]))))) {
+    return [
+      [sym("__xa_uniq"), null, nth(0n, r), null, [sym("quote"), [sym("__xa_dynnull"), w]]],
+      w,
+      nth(2n, r)
+    ];
+  } else {
+    return r;
+  }
+}
+
+/**
+ * The dyn marker spec `(__xa_dynpack ...)` / `(__xa_dynm ...)` / `(__xa_dynself ...)` / `(__xa_dynabs ...)` /
+ * `(__xa_dynnull ...)` of a 4-slot `__xa_uniq` argument list `(nil X nil 'spec)`, or nil.
  */
 function xaTrdynMspec(args) {
   if ((pairp(args) &&
@@ -1288,7 +1530,8 @@ function xaTrdynMspec(args) {
         "__xa_dynpack",
         "__xa_dynm",
         "__xa_dynself",
-        "__xa_dynabs"
+        "__xa_dynabs",
+        "__xa_dynnull"
       )))) {
       return nth(1n, q);
     } else {
@@ -1306,14 +1549,15 @@ function xaTrdynMkind(spec) {
 
 /**
  * Pass B's local type of a dyn marker form (the form itself is already lowered): the packed nominal, the slot's
- * `fn` type, the receiver type of a `__xa_dynself` read, or the abstract nominal.
+ * `fn` type, the receiver type of a `__xa_dynself` read (its marked dispatch type when it records one), the abstract
+ * nominal, or a nullary variant's expected type.
  */
 function xaTrdynRwMarker(hd, args, st) {
   const spec = xaTrdynMspec(args);
   const k = xaTrdynMkind(spec);
   return [
     cons(hd, args),
-    (al_equal(k, "__xa_dynabs") ? nth(1n, spec) : (al_equal(k, "__xa_dynm") ? nth(2n, spec) : nth(1n, spec))),
+    (al_equal(k, "__xa_dynabs") ? nth(1n, spec) : (al_equal(k, "__xa_dynm") ? nth(2n, spec) : ((al_equal(k, "__xa_dynself") && pairp(tail(tail(tail(spec))))) ? nth(3n, spec) : nth(1n, spec)))),
     st
   ];
 }
@@ -1335,6 +1579,8 @@ function xaTrdynEvalMarker(args, env, kstk, state, dyn) {
   const rhs = nth(1n, args);
   if (al_equal(k, "__xa_dynpack")) {
     return xaTrdynEvalPack(spec, rhs, env, kstk, state, dyn);
+  } else if (al_equal(k, "__xa_dynnull")) {
+    return xaTrdynEvalNull(spec, rhs, env, kstk, state, dyn);
   } else if (al_equal(k, "__xa_dynm")) {
     return xaGtypCont(
       xaTrdynRaw(nth(2n, spec), state),
@@ -1379,6 +1625,107 @@ function xaTrdynEvalPack(spec, rhs, env, kstk, state, dyn) {
   } else {
     throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": pack-dyn: the receiver's dyn type " + (xaGtypFmtEval(dt, head(d1), null) + (" does not flow into " + xaGtypFmtEval(nt, head(d1), null)))))));
   }
+}
+
+/**
+ * A `__xa_dynnull` marker in the checker: the call is typed as usual, then re-checked to be an unshadowed nullary
+ * variant of the ADT the recorded type applies (`xa-trdyn-null-ok-p`); only then does it take the recorded type,
+ * so a marker on anything else keeps the call's own type and the ordinary checks apply.
+ */
+function xaTrdynEvalNull(spec, rhs, env, kstk, state, dyn) {
+  const r = xaGtypEval(rhs, env, null, state, dyn);
+  const dt = xaTrdynRaw(nth(1n, spec), state);
+  const ct = xaGtypDeref(head(r), head(tail(r)));
+  return xaGtypCont(
+    (al_truthy(xaTrdynNullOkP(rhs, ct, dt, env, state)) ? dt : head(r)),
+    env,
+    kstk,
+    state,
+    tail(r)
+  );
+}
+
+/**
+ * Tests whether `rhs` is a call `(C)`, `C` not lexically bound, whose checker type `ct` and the recorded type `dt`
+ * are instances of one ADT and whose callee is that ADT's generated nullary constructor: no parameters and the
+ * single body form `(__xa_vec_lit k)` (a tag-only vector no source can spell), `k` a tag of the same ADT. A user
+ * definition replacing the constructor's name never matches.
+ */
+function xaTrdynNullOkP(rhs, ct, dt, env, state) {
+  const tname = (
+    (pairp(dt) && al_equal(head(dt), "g") && pairp(tail(dt)) && stringp(nth(1n, dt)))
+      ? nth(1n, dt)
+      : null
+  );
+  return (
+    al_truthy(tname)
+      ? (
+        pairp(rhs)
+          ? (
+            symbolp(head(rhs))
+              ? (
+                (!(head(rhs) === null))
+                  ? (
+                    (tail(rhs) === null)
+                      ? (
+                        (xaAvlGet(al_str(head(rhs)), head(env)) === null)
+                          ? (
+                            (al_equal(ct, ("struct:" + tname)) ||
+                              (pairp(ct) && al_equal(head(ct), "g") && al_equal(nth(1n, ct), tname)))
+                              ? (
+                                (!(al_vec_ref(state, 1n) === null))
+                                  ? xaTrdynNullCtorP(((al_vec_ref(state, 1n)).get(al_str(head(rhs))) ?? null), tname, al_vec_ref(state, 3n))
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Tests whether a function record `(idx n params body)` is a generated nullary constructor of ADT `tname`. */
+function xaTrdynNullCtorP(frec, tname, st0) {
+  const b = (
+    (pairp(frec) &&
+      al_equal(xaListLen(frec), 4n) &&
+      (nth(2n, frec) === null) &&
+      pairp(nth(3n, frec)) &&
+      (tail(nth(3n, frec)) === null))
+      ? head(nth(3n, frec))
+      : null
+  );
+  return (
+    pairp(b) &&
+    (
+      symbolp(head(b)) &&
+      (
+        al_equal(al_str(head(b)), "__xa_vec_lit") &&
+        (
+          pairp(tail(b)) &&
+          (
+            al_bool((tail(tail(b)) === null)) &&
+            (
+              numberp(nth(1n, b)) &&
+              (
+                al_bool((!(f64p(nth(1n, b))))) &&
+                al_equal(xaSbGetVal(("datatag:" + al_str(nth(1n, b))), st0), ("struct:" + tname))
+              )
+            )
+          )
+        )
+      )
+    )
+  );
 }
 
 /**
