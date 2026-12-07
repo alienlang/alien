@@ -122,6 +122,40 @@
               t
               (progn (print (cat "  t21b-borrows cpp run: got=" (xar-trim (cadr rr)) " want=" want)) nil))))))))
 
+;; C++20 fixture whose borrowed element types carry their own record/length comments inside template arguments.
+(def- xar-t21b-cpp-nested-src () -> str
+  (cat
+    "(def- mk-k ((k i64)) -> (record (:k i64)) (map ':k k))\n"
+    "(def- nrec ((rs (&vec (record (:k i64))))) -> i64 (+ (len rs) (get (vec-ref rs 0) ':k)))\n"
+    "(def- nrec1 ((r (&record (:k i64)))) -> i64 (get r ':k))\n"
+    "(def- nopt ((os (&vec (? (record (:k i64)))))) -> i64 (len os))\n"
+    "(def- nlen ((vv (&vec (vec i64 3)))) -> i64 (len vv))\n"
+    "(def- nkey ((m (&map (record (:k i64)) i64))) -> i64 (len m))\n"
+    "(def- nfns ((fs (&vec (fn ((record (:k i64))) i64)))) -> i64 (len fs))\n"
+    "(def- nfix ((v (&vec i64 3))) -> i64 (len v))\n"
+    "(def run-bor () -> i64\n"
+    "  (let* (((rs (vec (record (:k i64)))) (vec (mk-k 5) (mk-k 6))))\n"
+    "    (+ (nrec rs) (nrec1 (mk-k 3)))))\n"))
+
+;; A borrowed C++20 parameter is `const T&` around the whole type: the `&` goes before a top-level trailing comment
+;; only, never into a nested `std::vector<AlMap /* record */>` argument (which formed `std::vector<AlMap&>`).
+(def- xar-t21b-chk-cpp-nested (td) -> bool (!io !fs !exec)
+  (let* ((src (xar-t21b-cpp-nested-src))
+         (cpp (xar-st-m-rs src (cdr (xar-parse-lisp src)) "cpp" nil))
+         (shape-ok (and (xar-has-all cpp
+                          "const std::vector<AlMap /* record {:k: int64_t} */>& rs"
+                          "const AlMap& /* record {:k: int64_t} */ r"
+                          "const std::vector<std::optional<AlMap /* record {:k: int64_t} */>>& os"
+                          "const std::vector<std::vector<int64_t> /* len=3 */>& vv"
+                          "const std::unordered_map<AlMap /* record {:k: int64_t} */, int64_t>& m"
+                          "const std::vector<std::function<int64_t(AlMap /* record {:k: int64_t} */)>>& fs"
+                          "const std::vector<int64_t>& /* len=3 */ v")
+                        (not (xar-str-contains-p cpp "AlMap& /* record {:k: int64_t} */>"))
+                        (not (xar-str-contains-p cpp "AlMap& /* record {:k: int64_t} */)"))
+                        (not (xar-str-contains-p cpp "int64_t>& /* len=3 */>")))))
+    (if (not shape-ok) (print "  t21b-borrows cpp nested: a borrow `&` landed inside a template argument") nil)
+    (and shape-ok (xar-t21b-run-cpp td cpp "10"))))
+
 ;; Syntax/type-check the live Swift and Kotlin borrow views when their optional compilers exist, else emit `[SKIP]`.
 (def- xar-t21b-check-swift-kotlin (td (sw str) (kt str)) -> bool (!io !fs !exec)
   (let* ((swb (xar-which-cached "swiftc" td))
@@ -205,8 +239,9 @@
                   (xar-st-m-rs sl fl "cpp" nil) (xar-st-m-rs sl fl "go" nil)
                   (xar-st-m-rs sl fl "erl" nil) (xar-st-m-rs sl fl "swift" nil)
                   (xar-st-m-rs sl fl "kotlin" nil)))
-         (ok (and p-ok s-ok tc-ok)))
+         (nest-ok (xar-t21b-chk-cpp-nested td))
+         (ok (and p-ok s-ok tc-ok nest-ok)))
     (xar-st-report "t21b-borrow-views (9 views + compact + live toolchains)" ok
       (if ok
-        "all 9 idiomatic &T views, compact round-trip, Rust &arg/re-lend/slice-idx, and live toolchains OK"
-        (cat "primary=" (str p-ok) " secondary=" (str s-ok) " toolchains=" (str tc-ok))))))
+        "all 9 idiomatic &T views, compact round-trip, Rust &arg/re-lend/slice-idx, nested C++ const&, and live toolchains OK"
+        (cat "primary=" (str p-ok) " secondary=" (str s-ok) " toolchains=" (str tc-ok) " cpp-nested=" (str nest-ok))))))
