@@ -141,15 +141,23 @@
               (make-widgetstate fid (fx- cp 1) t (put fs fid ff1) (widgetstate-scroll-y ws)
                 (widgetstate-selection ws) (widgetstate-dark-mode ws) (widgetstate-clip-grant-active ws))))))))
 
-  ;; Move text caret horizontally by `delta` (-1 left, +1 right), clamped to [0, len].
+  ;; Overflow-safe clamping addition of `delta` onto `base` in `[0, hi]` (prevents 61-bit fixnum wrap).
+  (def- sat-clamp-add ((base i64) (delta i64) (hi i64)) -> i64
+    (let ((b (cond ((fx< base 0) 0) ((fx> base hi) hi) (t base))))
+      (cond
+        ((fx<= hi 0) 0)
+        ((fx> delta 0) (if (fx>= delta (fx- hi b)) hi (fx+ b delta)))
+        ((fx< delta 0) (if (fx<= delta (fx- 0 b)) 0 (fx+ b delta)))
+        (t b))))
+
+  ;; Move text caret horizontally by `delta` (-1 left, +1 right), clamped to [0, len] without overflow wrap.
   (def widget-key-move ((ws WidgetState) (delta i64)) -> WidgetState
     (let* ((fid (widgetstate-focused-id ws))
            (fs (widgetstate-fields ws)))
       (if (or (fx< fid 0) (not (has fs fid)))
         ws
         (let* ((n (len (formfield-value (get fs fid))))
-               (np (fx+ (widgetstate-caret-pos ws) delta))
-               (cp (cond ((fx< np 0) 0) ((fx> np n) n) (t np))))
+               (cp (sat-clamp-add (widgetstate-caret-pos ws) delta n)))
           (make-widgetstate fid cp t fs (widgetstate-scroll-y ws) (widgetstate-selection ws)
             (widgetstate-dark-mode ws) (widgetstate-clip-grant-active ws))))))
 
@@ -187,8 +195,7 @@
     (let* ((sm (widgetstate-scroll-y ws))
            (cur (if (has sm node-id) (get sm node-id) 0))
            (hi (if (fx< max-scroll-q4 0) 0 max-scroll-q4))
-           (ny (fx+ cur delta-q4))
-           (clamped (cond ((fx< ny 0) 0) ((fx> ny hi) hi) (t ny))))
+           (clamped (sat-clamp-add cur delta-q4 hi)))
       (make-widgetstate (widgetstate-focused-id ws) (widgetstate-caret-pos ws) (widgetstate-caret-on ws)
         (widgetstate-fields ws) (put sm node-id clamped) (widgetstate-selection ws)
         (widgetstate-dark-mode ws) (widgetstate-clip-grant-active ws))))
@@ -263,8 +270,10 @@
           (emit-field-overlays (cdr ks) ws rects pal acc)
           (let* ((ff (get fs nid))
                  (rc (get rects nid))
-                 (x (lay/rectq4-x rc)) (y (lay/rectq4-y rc))
-                 (w (lay/rectq4-w rc)) (h (lay/rectq4-h rc))
+                 (x (lay/rectq4-x rc))
+                 (y (lay/rectq4-y rc))
+                 (w (lay/rectq4-w rc))
+                 (h (lay/rectq4-h rc))
                  (k (formfield-kind ff))
                  (acc1 (cond
                          ((fx= k (FK-CHECKBOX))
@@ -285,15 +294,24 @@
                                   (formfield-value ff))
                             (cons (pt/DStrokeRect rc 16 (ga/themepalette-border pal))
                               (cons (pt/DFillRoundedRect rc 64 (ga/themepalette-surface pal)) acc))))))
-                 (acc2 (if (fx= nid (widgetstate-focused-id ws))
-                         (let* ((ring (pt/DStrokeRect rc 32 (ga/themepalette-focus pal)))
-                                (a0 (cons ring acc1)))
-                           (if (and (widgetstate-caret-on ws) (or (fx= k (FK-INPUT)) (fx= k (FK-TEXTAREA))))
-                             (let ((cx (fx+ (fx+ x 96) (fx* (widgetstate-caret-pos ws) 128))))
-                               (cons (pt/DFillRect (lay/make-rectq4 cx (fx+ y 64) 32 (fx- h 128))
-                                       (ga/themepalette-fg pal)) a0))
+                 (acc2
+                   (if (fx= nid (widgetstate-focused-id ws))
+                     (let* ((ring (pt/DStrokeRect rc 32 (ga/themepalette-focus pal)))
+                            (a0 (cons ring acc1)))
+                       (if (and (widgetstate-caret-on ws) (or (fx= k (FK-INPUT)) (fx= k (FK-TEXTAREA))))
+                         (let* ((cx (fx+ (fx+ x 96) (fx* (widgetstate-caret-pos ws) 128)))
+                                (cy (if (fx> h 128) (fx+ y 64) y))
+                                (ch
+                                  (cond
+                                    ((fx> h 128) (fx- h 128))
+                                    ((fx> h 0) h)
+                                    (t 0))))
+                           (if (fx> ch 0)
+                             (cons (pt/DFillRect (lay/make-rectq4 cx cy 32 ch)
+                                     (ga/themepalette-fg pal)) a0)
                              a0))
-                         acc1)))
+                         a0))
+                     acc1)))
             (emit-field-overlays (cdr ks) ws rects pal acc2))))))
 
   ;; Emit all active interactive widget, focus, caret, and text-selection overlay DisplayCmds.

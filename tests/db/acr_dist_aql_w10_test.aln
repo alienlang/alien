@@ -346,6 +346,25 @@
                  0)
           c5)))
 
+;; Regression: empty 0-row shard with high miss-ops must not split at placeholder median 0,
+;; and empty range (lo > hi) / non-positive hybrid k return empty cleanly.
+(def- test-empty-shard-rebalance () -> i64 (!actors !io)
+  (match (da/dist-aql-start 2 0 100)
+    ((res/Err _) 1)
+    ((res/Ok cl)
+     (let* ((_ (da/dist-aql-get cl 1 10)) (_ (da/dist-aql-get cl 1 11)) (_ (da/dist-aql-get cl 1 12))
+            (_ (da/dist-aql-get cl 1 13)) (_ (da/dist-aql-get cl 1 14)) (_ (da/dist-aql-get cl 1 15))
+            (pol (da/make-distaqlpolicy 1 8 100 10 5 1))
+            (rb (da/dist-aql-rebalance cl pol))
+            (inv (da/dist-aql-range cl 1 50 10 (aq/AqlTrue) -1))
+            (hyb0 (da/dist-aql-hybrid cl "emb" "body" (vec/VecDistL2) (f32-vec-from-list (list 1.0 0.0)) "x" 0))
+            (_stop (match rb ((res/Ok pr) (da/dist-aql-stop (car pr))) ((res/Err _) (da/dist-aql-stop cl)))))
+       (total (list (ck "empty-shard-no-split-at-zero"
+                        (match rb ((res/Ok pr) (match (cdr pr) ((da/DistAqlNone) t) (_ nil))) (_ nil)))
+                    (ck "inverted-range-empty" (match inv ((res/Ok xs) (null xs)) (_ nil)))
+                    (ck "hybrid-nonpos-k-empty" (match hyb0 ((res/Ok xs) (null xs)) (_ nil))))
+              0)))))
+
 ;; Entry: 8-shard and 1-shard clusters, every section, cleanup; returns the failure count.
 (def main () -> i64 (!actors !io)
   (let* ((cl (with-tables (start 8))) (one (with-tables (start 1)))
@@ -356,6 +375,7 @@
          (f3 (test-joins cl ref))
          (f4 (test-ssi cl))
          (el (test-elastic cl))
+         (f5 (test-empty-shard-rebalance))
          (_s1 (da/dist-aql-stop (cdr el))) (_s2 (da/dist-aql-stop one))
-         (n (fx+ (fx+ f1 f2) (fx+ (fx+ f3 f4) (car el)))))
+         (n (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (car el) f5))))
     (if (fx= n 0) (let ((_ (print "ACR_DIST_AQL_W10_OK"))) 0) (let ((_ (print (cat (str n) " checks failed")))) n))))

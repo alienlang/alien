@@ -356,7 +356,22 @@
             (ck "graph-2hop" (equal (aq/aql-graph-2hop g 1 'knows 10 10) (list 4 5)))
             (ck "graph-bfs" (equal (aq/aql-graph-bfs g 1 'knows 3 100)
                                    (list (cons 1 0) (cons 3 1) (cons 2 1) (cons 5 2) (cons 4 2) (cons 6 3))))
-            (ck "graph-bfs-limit" (fx= (len (aq/aql-graph-bfs g 1 'knows 3 3)) 3)))
+            (ck "graph-bfs-limit" (fx= (len (aq/aql-graph-bfs g 1 'knows 3 3)) 3))
+            (ck "graph-bfs-limit-zero" (null (aq/aql-graph-bfs g 1 'knows 3 0)))
+            (ck "graph-bfs-neg-depth" (null (aq/aql-graph-bfs g 1 'knows -1 10)))
+            (ck "rrf-neg-k-empty" (null (aq/aql-rrf (list (list (cons 1 1.0))) 5 -1.0)))
+            (ck "rrf-nan-k-empty" (null (aq/aql-rrf (list (list (cons 1 1.0))) 5 (f64/ 0.0 0.0))))
+            (ck "hybrid-zero-k-empty" (null (aq/aql-hybrid hn ids fx ids "vector" q 0 32)))
+            (ck "smj-key-arity-parity"
+                (let ((jl (list (vec (dbt/DbInt 1) (dbt/DbInt 10))))
+                      (jr (list (vec (dbt/DbInt 1) (dbt/DbInt 20)))))
+                  (and (null (aq/aql-hash-join (aq/AqlInner) jl jr (list 0 1) (list 0) 2))
+                       (null (aq/aql-sort-merge-join (aq/AqlInner) jl jr (list 0 1) (list 0) 2))
+                       (fx= (len (aq/aql-sort-merge-join (aq/AqlLeft) jl jr (list 0 1) (list 0) 2)) 1))))
+            (ck "run-pkrange-unknown-table"
+                (match (aq/aql-run snap (aq/AqlPPkRange 999 0 10)) ((res/Err _) t) (_ nil)))
+            (ck "run-idxeq-unknown-table"
+                (match (aq/aql-run snap (aq/AqlPIdxEq 999 "idx" (dbt/DbInt 1))) ((res/Err _) t) (_ nil))))
       nil)))
 
 ;; Section 9: SQL rendering only (exports to external databases); AlienDB never executes SQL.
