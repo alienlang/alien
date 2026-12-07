@@ -8,24 +8,27 @@
 ;; 1-character theme flag toggled in live hot reload (0 = Native Light, 1 = Native Dark):
 (def is-dark () -> i64 0)
 
-;; Initialize AlienPic hero post state (1284 likes, 1.0x zoom, zero pan/heart).
+;; Initialize AlienPic hero post state (1284 likes, 256 Q8 = 1.0x zoom, zero pan/heart).
 (def init () -> State
-  (make-State 1284 0 100 0 0 0))
+  (make-State 1284 0 256 0 0 0))
 
-;; Handle like/heart-burst tap (handler 1) and pinch/pan/animation ticks (handler 2).
+;; Handle like/heart-burst tap (handler 1), AM_EV_PINCH zoom+pan (handler 2), and heart fade (handler 3).
 (def update ((s State) (ev Event))
   (let* ((hid (ev-handler-id ev))
          (a0 (ev-arg0 ev))
-         (a1 (ev-arg1 ev))
-         (a2 (ev-arg2 ev))
-         (a4 (ev-arg4 ev)))
+         (a1-raw (ev-arg1 ev))
+         (a1 (if (>= a1-raw 2147483648) (- a1-raw 4294967296) a1-raw))
+         (a2 (ev-arg2 ev)))
     (cons
       (cond
         ((= hid 1)
          (make-State (+ (State-likes s) 1) 1 (State-zoom s)
-                     (State-pan-x s) (State-pan-y s) (if (> a0 0) a0 255)))
+                     (State-pan-x s) (State-pan-y s) 255))
         ((= hid 2)
-         (make-State (State-likes s) (State-liked s) a0 (- a1 500) a2 a4))
+         (make-State (State-likes s) (State-liked s) (mob-clamp a0 256 1024) a1 a2 (State-heart-a s)))
+        ((= hid 3)
+         (make-State (State-likes s) (State-liked s) (State-zoom s)
+                     (State-pan-x s) (State-pan-y s) (mob-clamp a0 0 255)))
         (t s))
       nil)))
 
@@ -67,9 +70,10 @@
       ((= m 4) "krix.pilot")
       (t "vix.diver"))))
 
-(def fmt-zoom ((z i64)) -> str
-  (str-cat (int->str (/ z 100))
-           (str-cat "." (str-cat (int->str (/ (% z 100) 10)) "x"))))
+(def fmt-zoom ((z-q8 i64)) -> str
+  (let ((pct (/ (+ (* z-q8 100) 128) 256)))
+    (str-cat (int->str (/ pct 100))
+             (str-cat "." (str-cat (int->str (/ (% pct 100) 10)) "x")))))
 
 (def fmt-likes ((n i64)) -> str
   (if (>= n 1000)
@@ -105,7 +109,7 @@
          (pill-fg (if (= dark 1) 886282751 1330046463))
          (badge-txt
            (cond
-             ((> z 100) (fmt-zoom z))
+             ((> z 260) (fmt-zoom z))
              ((= dark 1) "DARK LIVE")
              (t "10K")))
          (nav-st (make-style -1 768 0 536870911 0 536870911 96 224 96 224 128 0 1 -1 1 3 255))
@@ -115,7 +119,7 @@
          (ico-st (make-style 336 336 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 1 1 255)))
     (v-node 2 2
       (vec (make-prop 1 (th-nav)) (make-prop 104 "chrome:nav"))
-      (vec (make-bind 2 1) (make-bind 3 2))
+      (vec (make-bind 2 1) (make-bind 15 2) (make-bind 16 3))
       (vec
         (v-node 2 3 nil nil
           (vec
@@ -177,7 +181,7 @@
          (list-st (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 1 1 0 3 0 255)))
     (v-node 1 1
       (vec (make-prop 1 bg) (make-prop 12 1) (make-prop 104 "chrome:root"))
-      (vec (make-bind 2 1) (make-bind 3 2))
+      (vec (make-bind 2 1) (make-bind 15 2) (make-bind 16 3))
       (vec
         (top-nav-bar (State-zoom s))
         (v-node 0 11 (vec (make-prop 1 sep)) nil nil sep-st nil)
@@ -195,11 +199,8 @@
       root-st nil)))
 
 ;; Render the rounded hero photo frame with frosted location capsule and center gesture overlays.
-(def card-photo ((idx i64) (base i64) (z-val i64) (x-val i64) (y-val i64) (h-val i64))
-  (let* ((xf-str (str-cat "xf:" (str-cat (int->str z-val)
-                   (str-cat "," (str-cat (int->str x-val)
-                     (str-cat "," (int->str y-val)))))))
-         (pic-st (make-style -1 3840 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 1 1 255))
+(def card-photo ((idx i64) (base i64) (z-q8 i64) (x-q4 i64) (y-q4 i64) (h-val i64))
+  (let* ((pic-st (make-style -1 3840 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 1 1 255))
          (img-st (make-style -1 3840 0 536870911 0 536870911 0 0 0 0 0 1 1 -1 3 0 3))
          (ovr-st (make-style -1 3840 0 536870911 0 536870911 176 176 176 176 0 1 1 -1 3 0 3))
          (trow-st (make-style -1 400 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 1 3 255))
@@ -213,8 +214,11 @@
       (vec
         (v-node 7 (+ base 2)
           (vec (make-prop 12 1)
-               (make-prop 102 (str-cat "photo_" (int->str (% idx 240))))
-               (make-prop 105 xf-str))
+               (make-prop 18 1)
+               (make-prop 23 z-q8)
+               (make-prop 24 x-q4)
+               (make-prop 25 y-q4)
+               (make-prop 102 (str-cat "photo_" (int->str (% idx 240)))))
           nil nil img-st nil)
         ;; Floating Frosted Glass Location + Frame Index Overlay Bar
         (v-node 1 (+ base 3) nil nil
@@ -246,12 +250,12 @@
         ;; Frosted Glass Pinch Zoom Pill
         (v-node 1 (+ base 10)
           (vec (make-prop 1 253176536) (make-prop 5 224) (make-prop 12 1)
-               (make-prop 8 (if (and (> z-val 100) (= h-val 0)) 245 0))
+               (make-prop 8 (if (and (> z-q8 260) (= h-val 0)) 245 0))
                (make-prop 104 "chrome:glass_pill"))
           nil
           (vec (v-node 4 (+ base 11)
                  (vec (make-prop 2 -1) (make-prop 3 208) (make-prop 4 700)
-                      (make-prop 100 (str-cat "ZOOM " (fmt-zoom z-val))))
+                      (make-prop 100 (str-cat "ZOOM " (fmt-zoom z-q8))))
                  nil nil (default-style) nil))
           zbdg-st nil)
         ;; Native Vector Heart Burst on Double-Tap
@@ -330,7 +334,7 @@
 ;; Render one virtualized floating editorial photo card at feed index idx.
 (def render-row ((s State) (list-id i64) (idx i64))
   (let* ((is-hero (= idx 13))
-         (z-val (if is-hero (State-zoom s) 100))
+         (z-val (if is-hero (State-zoom s) 256))
          (x-val (if is-hero (State-pan-x s) 0))
          (y-val (if is-hero (State-pan-y s) 0))
          (h-val (if is-hero (State-heart-a s) 0))
