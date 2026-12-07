@@ -1736,6 +1736,7 @@
         "bench/quad_nd/alien_arm.aln" "bench/quad_nd/run.aln"
         "bench/sat/run.aln" "bench/sat/sat_alien.aln" "bench/sat/dlx_alien.aln" "bench/sat/maxsat_alien.aln"
         "bench/pcloud/alien_arm.aln" "bench/pcloud/run.aln"
+        "bench/robo/alien_arm.aln" "bench/robo/run.aln"
         "bench/pgm/alien_arm.aln" "bench/pgm/run.aln"
         "bench/interp_rbf/alien_arm.aln" "bench/interp_rbf/run.aln"
         "bench/tsa/alien_arm.aln" "bench/tsa/run.aln"
@@ -1920,7 +1921,7 @@
         "tests/exp_geom3d_test.aln" "tests/exp_geom3d_edge_test.aln" "tests/exp_geom3d_review_test.aln" "tests/exp_ddg_test.aln" "tests/exp_ddg_edge_test.aln" "tests/exp_ddg_review_test.aln"
         "tests/exp_slam_test.aln" "tests/exp_slam_edge_test.aln" "tests/exp_slam_review_test.aln"
         "tests/exp_stoch_test.aln" "tests/exp_stoch_edge_test.aln" "tests/exp_stoch_review_test.aln"
-        "tests/exp_geom3d_test.aln" "tests/exp_geom3d_edge_test.aln" "tests/exp_geom3d_review_test.aln"
+        "tests/exp_robo_dyn_ik_test.aln" "tests/exp_robo_dyn_ik_edge_test.aln"
         "tests/exp_delaunay_test.aln" "tests/exp_delaunay_review_test.aln"
         "tests/exp_delaunay_voronoi_test.aln" "tests/exp_delaunay_voronoi_edge_test.aln"
         "tests/exp_hull3d_tet_test.aln" "tests/exp_hull3d_tet_edge_test.aln"
@@ -2272,6 +2273,7 @@
     (xrt-cmd-job "exp-raster-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "raster")) env-s wd nil)
     (xrt-cmd-job "exp-physics2d-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "physics2d")) env-s wd nil)
     (xrt-cmd-job "exp-physics3d-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "physics3d")) env-s wd nil)
+    (xrt-cmd-job "exp-robo-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "robo")) env-s wd nil)
     (xrt-cmd-job "exp-x509-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "x509")) env-s wd nil)
     (xrt-cmd-job "exp-gif-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "gif")) env-s wd nil)
     (xrt-cmd-job "exp-automata-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "automata")) env-s wd nil)
