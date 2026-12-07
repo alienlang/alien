@@ -14,6 +14,7 @@
 (import exp.browser.sec_validate :as sv)
 (import exp.browser.layout :as lay)
 (import exp.browser.paint :as pt)
+(import exp.browser.aml_patch :as patch)
 (import exp.browser.os_browser :as ob)
 (import exp.browser.legacy_html :as lh)
 (import exp.browser.js_vm :as js)
@@ -61,10 +62,10 @@
     (let ((_ (match (ap/aml-parse-opts src lims) ((res/Ok d) (sv/aml-sec-audit d orig apol)) ((res/Err _) nil))))
       (bench-aml-text src orig apol lims (- iters 1)))))
 
-;; Benchmark .amlb binary slab decode + 4-gate security audit.
+;; Benchmark .amlb binary slab decode + 4-gate security audit (V6 fused single-pass).
 (def- bench-amlb-bin ((bin str) (orig u/Origin) (apol sv/AuditPolicy) (lims lim/BrowserLimits) (iters i64)) -> i64
   (if (<= iters 0) 0
-    (let ((_ (match (ab/aml-decode-bin-opts bin lims) ((res/Ok d) (sv/aml-sec-audit d orig apol)) ((res/Err _) nil))))
+    (let ((_ (ab/aml-decode-bin-audited bin orig apol)))
       (bench-amlb-bin bin orig apol lims (- iters 1)))))
 
 ;; Benchmark legacy WHATWG HTML5 parse + CSS Selectors Level 4 lowering.
@@ -97,26 +98,26 @@
     (let (((b1 !u8-vec) (pt/compositor-paint-into-buf! buf fr 1280 720 236000767 nil (map) lims)))
       (bench-paint-swap! b1 fr lims (- iters 1)))))
 
-;; Benchmark end-to-end cold first-frame load from .amlb binary slab to 1280x720 RGBA pixels.
+;; Benchmark end-to-end cold first-frame load from .amlb binary slab to 1280x720 RGBA pixels (V6 fused decode+audit + viewport-culled DL).
 (def- bench-cold-amlb! ((buf !u8-vec) (bin str) (orig u/Origin) (apol sv/AuditPolicy)
                         (vp lay/RectQ4) (lims lim/BrowserLimits) (iters i64)) -> !u8-vec
   (if (<= iters 0)
     buf
     (let (((b1 !u8-vec)
-            (match (ab/aml-decode-bin-opts bin lims)
+            (match (ab/aml-decode-bin-audited bin orig apol)
               ((res/Err _) buf)
-              ((res/Ok d)
-               (let* ((_ (sv/aml-sec-audit d orig apol))
+              ((res/Ok pr)
+               (let* ((d (car pr))
                       (actn (ast/amldoc-actn d))
                       (st0 (if (null actn) (vm/make-vmstate (vec) 0) (vm/aml-vm-init-state actn)))
                       (env (lay/make-layoutenv (* 1280 16) (* 720 16) t 0 nil st0 lims))
-                      (dl (pt/build-display-list (lay/layout-aml-doc d env))))
+                      (dl (pt/build-display-list-visible (lay/layout-aml-doc d env) (map) vp)))
                  (match (pt/compositor-validate-display-list "tab-0" 1 1 vp dl (map) 0 lims)
                    ((res/Err _) buf)
                    ((res/Ok fr) (pt/compositor-paint-into-buf! buf fr 1280 720 236000767 nil (map) lims))))))))
       (bench-cold-amlb! b1 bin orig apol vp lims (- iters 1)))))
 
-;; Benchmark end-to-end cold first-frame load from legacy HTML5+CSS4 to 1280x720 RGBA pixels.
+;; Benchmark end-to-end cold first-frame load from legacy HTML5+CSS4 to 1280x720 RGBA pixels (viewport-culled DL).
 (def- bench-cold-legacy! ((buf !u8-vec) (hsrc str) (vp lay/RectQ4) (lims lim/BrowserLimits) (iters i64)) -> !u8-vec
   (if (<= iters 0)
     buf
@@ -128,11 +129,20 @@
                  ((res/Err _) buf)
                  ((res/Ok d)
                   (let* ((env (lay/make-layoutenv (* 1280 16) (* 720 16) t 0 nil nil lims))
-                         (dl (pt/build-display-list (lay/layout-aml-doc d env))))
+                         (dl (pt/build-display-list-visible (lay/layout-aml-doc d env) (map) vp)))
                     (match (pt/compositor-validate-display-list "tab-0" 1 1 vp dl (map) 0 lims)
                       ((res/Err _) buf)
                       ((res/Ok fr) (pt/compositor-paint-into-buf! buf fr 1280 720 236000767 nil (map) lims))))))))))
       (bench-cold-legacy! b1 hsrc vp lims (- iters 1)))))
+
+;; Benchmark live AMLP1 binary patch + atomic apply + O(1) incremental subtree relayout!
+(def- bench-amlp1-incr ((doc ast/AmlDoc) (env lay/LayoutEnv) (bx0 lay/LayoutBox)
+                        (pbin str) (upol u/UrlPolicy) (lims lim/BrowserLimits) (iters i64)) -> i64
+  (if (<= iters 0) 0
+    (let ((_ (match (patch/aml-patch-apply-bin doc nil 1 pbin upol lims)
+               ((res/Ok ap1) (let ((_ (lay/layout-aml-doc-incremental doc env bx0 (patch/amlpatchapplied-doc ap1) env))) 1))
+               ((res/Err _) 0))))
+      (bench-amlp1-incr doc env bx0 pbin upol lims (- iters 1)))))
 
 ;; Benchmark precompiled flat-register JBC bytecode execution (100-iter loop + mediated DOM update).
 (def- bench-js-jbc ((prog jc/JbcProg) (r0 js/JsRealm) (lims lim/BrowserLimits) (iters i64)) -> i64
@@ -266,6 +276,13 @@
          (t10 (sys-time-ns))
          (_ (bench-js-vm js-src r0 lims 200))
          (t11 (sys-time-ns))
+         ;; W3d AMLP1 streaming binary live-patch + O(1) incremental subtree relayout
+         (pbin (match (patch/aml-patch-encode (patch/make-amlpatch 1 2 (list (patch/PSetText (list 0 0) "Header [LIVE]"))))
+                 ((res/Ok b) b) ((res/Err e) (error e))))
+         (tp0 (sys-time-ns))
+         (_ (bench-amlp1-incr doc env0 box0 pbin (u/url-default-policy) lims 200))
+         (tp1 (sys-time-ns))
+         (amlp1-inc-us (/ (- tp1 tp0) 200000))
          (aml-us (/ (- t1 t0) 50000))
          (amlb-us (/ (- t2 t1) 100000))
          (html-us (/ (- t3 t2) 25000))
@@ -282,7 +299,7 @@
          (jbc-ns (/ (- tj1 tj0) 5000))
          (jfast-us (/ (- tj2 tj1) 1000000))
          (js-us (/ (- t11 t10) 200000)))
-    (print (cat "=== AlienBrowser V5 Benchmark Results: AML vs Legacy (200-card / ~1,000-node corpus) ===\n"
+    (print (cat "=== AlienBrowser V6 Benchmark Results: AML vs Legacy (200-card / ~1,000-node corpus) ===\n"
                 "  W1 Wire Size   : HTML+CSS=" (str (len html-src)) " B (gz " (str gz-html) " B)"
                 " | .aml=" (str (len aml-src)) " B (gz " (str gz-aml) " B)"
                 " | .amlb-v2=" (str (len amlb)) " B (gz " (str gz-amlb) " B; v1=" (str (len amlb-v1)) " B)\n"
@@ -293,6 +310,8 @@
                 " us) | Legacy swapchain=" (str leg-swap-us) " us\n"
                 "  W3b Dirty Tile : Incremental repaint (" (str dirty-n) "/15 dirty tiles) = " (str dirty-us) " us\n"
                 "  W3c Cold E2E   : .amlb first-frame=" (str cold-amlb-us) " us | Legacy HTML5+CSS4 first-frame=" (str cold-leg-us) " us\n"
+                "  W3d AMLP1 Live : " (str (len pbin)) " B binary patch + incremental relayout=" (str amlp1-inc-us)
+                " us (+dirty tile=" (str (+ amlp1-inc-us dirty-us)) " us E2E)\n"
                 "  W4 AlienOS Tab : DRAIN_SLOT + crash/recover/respawn recycle = " (str rec-us) " us/recycle\n"
                 "  W5 Reactive    : AMLV1=" (str vm-ns) " ns | Legacy JS JBC=" (str jbc-ns)
                 " ns (compile+run " (str jfast-us) " us) | Legacy JS AST=" (str js-us) " us\n"))
