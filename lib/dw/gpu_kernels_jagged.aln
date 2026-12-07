@@ -1,0 +1,289 @@
+;;; lib/dw/gpu_kernels_jagged.aln -- Pure Alien-S-GPU Columnar Decode & Jagged CSR PTX Kernels (k23..k26)
+;;; 100% pure (--caps none, --acr clean):
+;;;   Synthesizes, statically verifies (`ml.gpu_verify/verify-kernel`) and emits NVIDIA PTX (`sm_80` / `sm_90`)
+;;;   for four coalesced, grid-stride columnar / jagged-tensor preprocessing kernels, all built with hardware
+;;;   bounds checking (`:checked t`) plus explicit in-kernel clamps against every slice length:
+;;;     23. dw-gpu-rle-delta-decode-i32-kernel : RLE / per-run delta `i32` stream decode -> contiguous `i32` column
+;;;     24. dw-gpu-dense-preproc-f32-kernel    : `[B, D]` NaN/Inf impute + clamp + log1p + z-score (+ optional BF16)
+;;;     25. dw-gpu-jagged-hash-mod-i64-kernel  : MurmurHash3 fmix64 + per-feature table modulo + table offset remap
+;;;     26. dw-gpu-jagged-trunc-pad-i64-kernel : jagged CSR rows -> fixed `[B, max_len]` dense slab + clamped lengths
+;;;   `dw-gpu-jagged-kernel-catalog` returns `(name . ptx)` pairs ready for in-memory PTX loading.
+
+(module dw.gpu_kernels_jagged
+  (export
+    dw-gpu-rle-delta-decode-i32-kernel
+    dw-gpu-dense-preproc-f32-kernel
+    dw-gpu-jagged-hash-mod-i64-kernel
+    dw-gpu-jagged-trunc-pad-i64-kernel
+    dw-gpu-jagged-kernels
+    dw-gpu-jagged-emit-ptx
+    dw-gpu-jagged-kernel-catalog-result
+    dw-gpu-jagged-kernel-catalog)
+
+  (import result :as res)
+  (import ml.gpu_ir :as ir)
+  (import ml.gpu_fe :as fe)
+  (import ml.gpu_verify :as gv)
+  (import ml.ptx_emit :as ptx)
+  (import dw.schema :as s)
+
+  ;; Parse an Alien-S-GPU def-kernel AST and statically verify it, mapping failures to DwErrInvalidArg.
+  (def- compile-verify-gir ((ast any)) -> (res/Result ir/GirKernel s/DwErr)
+    (let ((pr (fe/parse-kernel ast)))
+      (if (eq (car pr) 'err)
+        (res/Err (s/DwErrInvalidArg (cat "gpu_kernels_jagged parse error: " (str (cdr pr)))))
+        (let* ((k (cdr pr))
+               (vr (gv/verify-kernel k)))
+          (if (eq (car vr) 'err)
+            (res/Err (s/DwErrInvalidArg (cat "gpu_kernels_jagged verify error: " (str (cdr vr)))))
+            (res/Ok k))))))
+
+  ;; Re-verify a GirKernel and emit PTX for `arch` ('sm_80 or 'sm_90); never emits an unverified kernel.
+  (def dw-gpu-jagged-emit-ptx ((k ir/GirKernel) (arch sym)) -> (res/Result str s/DwErr)
+    (let ((vr (gv/verify-kernel k)))
+      (if (eq (car vr) 'err)
+        (res/Err (s/DwErrInvalidArg (cat "dw-gpu-jagged-emit-ptx verify failed: " (str (cdr vr)))))
+        (let ((er (ptx/emit-ptx k arch)))
+          (if (eq (car er) 'err)
+            (res/Err (s/DwErrInvalidArg (cat "dw-gpu-jagged-emit-ptx emit failed: " (str (cdr er)))))
+            (res/Ok (str (cdr er))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 23: RLE / Delta i32 Stream Decode
+  ;; ---------------------------------------------------------------------------
+
+  ;; Kernel 23: decode `n_runs` runs into `out[0..n_out)`. Run r covers `[run_starts[r], run_starts[r+1])` and
+  ;; yields `run_vals[r] + run_deltas[r] * (i - run_starts[r])` (i32 wrapping; delta 0 is plain RLE). Each output
+  ;; slot binary-searches its run, so decode is coalesced and order-free. The run count is clamped to every input
+  ;; slice length and `n_out` to `len(out)`; slots no valid run covers get 0 and bump `out_bad[0]` (if present).
+  (def dw-gpu-rle-delta-decode-i32-kernel () -> (res/Result ir/GirKernel s/DwErr)
+    (compile-verify-gir
+      '(def-kernel dw_gpu_rle_delta_decode_i32
+         ((run_vals (slice i32 global))
+          (run_deltas (slice i32 global))
+          (run_starts (slice i64 global))
+          (out (slice i32 global mut))
+          (out_bad (slice i32 global mut))
+          (n_runs i64)
+          (n_out i64))
+         (:block (256 1 1) :checked t)
+         (let* ((bid i64 (cast i64 (bid-x)))
+                (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
+                (nr0 i64 (min (min n_runs (len run_vals)) (min (len run_deltas) (- (len run_starts) (cast i64 1)))))
+                (nr i64 (max nr0 (cast i64 0)))
+                (lim i64 (max (min n_out (len out)) (cast i64 0)))
+                (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x)))))
+           (while (< i lim)
+             (let* ((lo i64 (cast i64 0))
+                    (hi i64 nr))
+               ;; Upper-bound search: lo = #runs whose end <= i (terminates even on non-monotone starts).
+               (while (< lo hi)
+                 (let ((mid i64 (shr (+ lo hi) (cast i64 1))))
+                   (if (<= (at run_starts (+ mid (cast i64 1))) i)
+                     (set! lo (+ mid (cast i64 1)))
+                     (set! hi mid))))
+               (if (and (< lo nr)
+                        (<= (at run_starts lo) i)
+                        (< i (at run_starts (+ lo (cast i64 1)))))
+                 (let ((k i32 (cast i32 (- i (at run_starts lo)))))
+                   (put! out i (+ (at run_vals lo) (* (at run_deltas lo) k))))
+                 (progn
+                   (put! out i 0)
+                   (if (> (len out_bad) (cast i64 0))
+                     (atomic-add out_bad (cast i64 0) 1)))))
+             (set! i (+ i stride)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 24: Fused Dense [B, D] f32 Feature Preprocessor
+  ;; ---------------------------------------------------------------------------
+
+  ;; Kernel 24: row-major `[n_rows, n_cols]` dense feature slab -> normalized `out` slab. Per element: NaN/+-Inf
+  ;; -> 0.0, clamp to `[lo, hi]`, optional `log1p(max(0, x))` (`log_mode != 0`, Kahan-corrected `lg2.approx`),
+  ;; then `(x - mean[c]) * inv_std[c]`. `emit_bf16 != 0` also stores RNE BF16 bits into `out_bf16`. A column count
+  ;; outside `[1, min(len(mean), len(inv_std))]` decodes nothing; the element range is clamped to `len(x)`/`len(out)`.
+  (def dw-gpu-dense-preproc-f32-kernel () -> (res/Result ir/GirKernel s/DwErr)
+    (compile-verify-gir
+      '(def-kernel dw_gpu_dense_preproc_f32
+         ((x (slice f32 global))
+          (mean (slice f32 global))
+          (inv_std (slice f32 global))
+          (out (slice f32 global mut))
+          (out_bf16 (slice u32 global mut))
+          (n_rows i64)
+          (n_cols i64)
+          (lo f32)
+          (hi f32)
+          (log_mode i32)
+          (emit_bf16 i32))
+         (:block (256 1 1) :checked t)
+         (let* ((bid i64 (cast i64 (bid-x)))
+                (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
+                (cols_ok bool (and (>= n_cols (cast i64 1)) (<= n_cols (len mean)) (<= n_cols (len inv_std))
+                                   (>= n_rows (cast i64 0))))
+                (total i64 (if cols_ok (* n_rows n_cols) (cast i64 0)))
+                (lim i64 (max (min total (min (len x) (len out))) (cast i64 0)))
+                (blim i64 (if (!= emit_bf16 0) (min lim (len out_bf16)) (cast i64 0)))
+                (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x)))))
+           (while (< i lim)
+             (let* ((c i64 (% i n_cols))
+                    (v0 f32 (at x i))
+                    ;; NaN and +-Inf both fail |v| <= FLT_MAX (ordered compare) and are imputed to 0.0.
+                    (v1 f32 (if (<= (abs v0) (cast f32 3.4028234663852886e38)) v0 (cast f32 0.0)))
+                    (v2 f32 (min (max v1 lo) hi))
+                    (v3 f32 (if (!= log_mode 0)
+                              (let* ((p f32 (max v2 (cast f32 0.0)))
+                                     (u f32 (+ (cast f32 1.0) p)))
+                                ;; log1p(p) = ln(u) * p / (u - 1) cancels the rounding error of u = 1 + p.
+                                (if (= u (cast f32 1.0))
+                                  p
+                                  (* (* (log2-approx u) (cast f32 0.6931471805599453)) (/ p (- u (cast f32 1.0))))))
+                              v2))
+                    (z f32 (* (- v3 (at mean c)) (at inv_std c))))
+               (put! out i z)
+               (if (< i blim)
+                 (put! out_bf16 i (f32-to-bf16-u32 z))))
+             (set! i (+ i stride)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 25: Jagged CSR Hash + Per-Feature Table Modulo Remap
+  ;; ---------------------------------------------------------------------------
+
+  ;; Kernel 25: feature-major jagged ids `values[feat_offsets[f] .. feat_offsets[f+1])` -> global embedding rows
+  ;; `tbl_offsets[f] + fmix64(u64(v) xor u64(seed)) mod tbl_sizes[f]` (MurmurHash3 64-bit finalizer, unsigned
+  ;; modulo, so negative ids hash by their two's-complement bits). Ids outside every feature range or whose
+  ;; feature has `tbl_sizes[f] <= 0` map to -1. `nnz`/`n_feats` are clamped to every slice length.
+  (def dw-gpu-jagged-hash-mod-i64-kernel () -> (res/Result ir/GirKernel s/DwErr)
+    (compile-verify-gir
+      '(def-kernel dw_gpu_jagged_hash_mod_i64
+         ((values (slice i64 global))
+          (feat_offsets (slice i64 global))
+          (tbl_sizes (slice i64 global))
+          (tbl_offsets (slice i64 global))
+          (out (slice i64 global mut))
+          (nnz i64)
+          (n_feats i64)
+          (seed i64))
+         (:block (256 1 1) :checked t)
+         (let* ((bid i64 (cast i64 (bid-x)))
+                (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
+                (nf0 i64 (min (min n_feats (- (len feat_offsets) (cast i64 1)))
+                              (min (len tbl_sizes) (len tbl_offsets))))
+                (nf i64 (max nf0 (cast i64 0)))
+                (lim i64 (max (min nnz (min (len values) (len out))) (cast i64 0)))
+                (m1 u64 18397679294719823053)
+                (m2 u64 14181476777654086739)
+                (s64 u64 (cast u64 seed))
+                (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x)))))
+           (while (< i lim)
+             (let* ((lo i64 (cast i64 0))
+                    (hi i64 nf))
+               ;; Upper-bound search: lo = #features whose end offset <= i.
+               (while (< lo hi)
+                 (let ((mid i64 (shr (+ lo hi) (cast i64 1))))
+                   (if (<= (at feat_offsets (+ mid (cast i64 1))) i)
+                     (set! lo (+ mid (cast i64 1)))
+                     (set! hi mid))))
+               (let ((ok bool (and (< lo nf)
+                                   (<= (at feat_offsets lo) i)
+                                   (< i (at feat_offsets (+ lo (cast i64 1))))
+                                   (> (at tbl_sizes lo) (cast i64 0)))))
+                 (if ok
+                   (let* ((z0 u64 (bit-xor (cast u64 (at values i)) s64))
+                          (z1 u64 (* (bit-xor z0 (shr z0 (cast u64 33))) m1))
+                          (z2 u64 (* (bit-xor z1 (shr z1 (cast u64 33))) m2))
+                          (h u64 (bit-xor z2 (shr z2 (cast u64 33))))
+                          (b u64 (% h (cast u64 (at tbl_sizes lo)))))
+                     (put! out i (+ (at tbl_offsets lo) (cast i64 b))))
+                   (put! out i (cast i64 -1)))))
+             (set! i (+ i stride)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 26: Jagged CSR Truncate + Pad -> Fixed [B, max_len] Dense Slab
+  ;; ---------------------------------------------------------------------------
+
+  ;; Kernel 26: CSR rows `values[offsets[b] .. offsets[b+1])` -> dense row-major `out[b * max_len + j]`, padding
+  ;; with `pad_val`; `out_lengths[b] = min(row_len, max_len)`. `keep_last != 0` keeps the most recent `max_len`
+  ;; items instead of the first. Offsets are clamped to `[0, min(nnz, len(values))]` (a reversed row is empty),
+  ;; the row count to `len(offsets) - 1` and `len(out_lengths)`, and the dense fill to `len(out)` cells.
+  (def dw-gpu-jagged-trunc-pad-i64-kernel () -> (res/Result ir/GirKernel s/DwErr)
+    (compile-verify-gir
+      '(def-kernel dw_gpu_jagged_trunc_pad_i64
+         ((offsets (slice i64 global))
+          (values (slice i64 global))
+          (out (slice i64 global mut))
+          (out_lengths (slice i64 global mut))
+          (n_rows i64)
+          (nnz i64)
+          (max_len i64)
+          (pad_val i64)
+          (keep_last i32))
+         (:block (256 1 1) :checked t)
+         (let* ((bid i64 (cast i64 (bid-x)))
+                (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
+                (gi i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x))))
+                (nb i64 (max (min (min n_rows (- (len offsets) (cast i64 1))) (len out_lengths)) (cast i64 0)))
+                (vlim i64 (max (min nnz (len values)) (cast i64 0)))
+                (ml i64 (max max_len (cast i64 0)))
+                (lim i64 (if (> ml (cast i64 0)) (min (* nb ml) (len out)) (cast i64 0)))
+                (r i64 gi)
+                (i i64 gi))
+           ;; Pass 1: clamped per-row lengths (written even when max_len == 0).
+           (while (< r nb)
+             (let* ((s0 i64 (min (max (at offsets r) (cast i64 0)) vlim))
+                    (e0 i64 (max (min (at offsets (+ r (cast i64 1))) vlim) s0)))
+               (put! out_lengths r (min (- e0 s0) ml)))
+             (set! r (+ r stride)))
+           ;; Pass 2: coalesced dense slab fill over every (row, column) cell.
+           (while (< i lim)
+             (let* ((b i64 (/ i ml))
+                    (j i64 (- i (* b ml)))
+                    (s0 i64 (min (max (at offsets b) (cast i64 0)) vlim))
+                    (e0 i64 (max (min (at offsets (+ b (cast i64 1))) vlim) s0))
+                    (rl i64 (- e0 s0))
+                    (skip i64 (if (!= keep_last 0) (max (- rl ml) (cast i64 0)) (cast i64 0))))
+               (if (< j (- rl skip))
+                 (put! out i (at values (+ (+ s0 skip) j)))
+                 (put! out i pad_val)))
+             (set! i (+ i stride)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Catalog
+  ;; ---------------------------------------------------------------------------
+
+  ;; All four jagged/columnar kernels in k23..k26 order, failing on the first parse/verify error.
+  (def dw-gpu-jagged-kernels () -> (res/Result (list ir/GirKernel) s/DwErr)
+    (collect-kernels (list (dw-gpu-rle-delta-decode-i32-kernel)
+                           (dw-gpu-dense-preproc-f32-kernel)
+                           (dw-gpu-jagged-hash-mod-i64-kernel)
+                           (dw-gpu-jagged-trunc-pad-i64-kernel))
+                     nil))
+
+  ;; Unwrap a list of kernel Results in order, returning the first Err.
+  (def- collect-kernels ((rs (list any)) (acc (list ir/GirKernel))) -> (res/Result (list ir/GirKernel) s/DwErr)
+    (if (null rs)
+      (res/Ok (reverse acc))
+      (match (car rs)
+        ((res/Err e) (res/Err e))
+        ((res/Ok k) (collect-kernels (cdr rs) (cons k acc))))))
+
+  ;; Emit `(name . ptx)` for every kernel in `ks` targeting `arch`, preserving order.
+  (def- emit-catalog-loop ((ks (list ir/GirKernel)) (arch sym) (acc (list (pair str str))))
+    -> (res/Result (list (pair str str)) s/DwErr)
+    (if (null ks)
+      (res/Ok (reverse acc))
+      (let ((k (car ks)))
+        (match (dw-gpu-jagged-emit-ptx k arch)
+          ((res/Err e) (res/Err e))
+          ((res/Ok p) (emit-catalog-loop (cdr ks) arch (cons (cons (ir/girkernel-name k) p) acc)))))))
+
+  ;; Verified `(name . ptx)` catalog for `arch`; names are the PTX `.entry` symbols to load (block 256x1x1, 0 smem).
+  (def dw-gpu-jagged-kernel-catalog-result ((arch sym)) -> (res/Result (list (pair str str)) s/DwErr)
+    (match (dw-gpu-jagged-kernels)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ks) (emit-catalog-loop ks arch nil))))
+
+  ;; Convenience catalog for `arch`: the verified `(name . ptx)` list, or nil if any kernel fails to verify/emit.
+  (def dw-gpu-jagged-kernel-catalog ((arch sym)) -> (list (pair str str))
+    (match (dw-gpu-jagged-kernel-catalog-result arch)
+      ((res/Err _) nil)
+      ((res/Ok xs) xs))))
