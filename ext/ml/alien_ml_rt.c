@@ -900,6 +900,14 @@ static void rt_cuda_kvq_lora_teardown(void *opaque) {
 }
 
 static void rt_cuda_mxfp4_shutdown(RtState *st);
+static void rt_kvx_cleanup(RtState *st);
+static void rt_mig_cleanup(RtState *st);
+static void rt_q3ep_cleanup(RtState *st);
+static void rt_ds_cleanup(RtState *st);
+static void rt_km_cleanup(RtState *st);
+static void rt_l4_cleanup(RtState *st);
+static void rt_mx_cleanup(RtState *st);
+static void rt_mw_cleanup(RtState *st);
 
 static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
     pq_cleanup();
@@ -956,6 +964,15 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
         st->cu.sampling_teardown = rt_serving_teardown;
     }
     rt_sk_chain_teardown(st);
+    rt_kvx_cleanup(st);
+    rt_mig_cleanup(st);
+    rt_q3ep_cleanup(st);
+    rt_ds_cleanup(st);
+    rt_km_cleanup(st);
+    rt_l4_cleanup(st);
+    rt_mx_cleanup(st);
+    rt_mw_cleanup(st);
+    rt_os_cleanup_all(st);
     rt_cuda_mxfp4_shutdown(st);
     rt_cuda_shutdown(st);
     rt_mtl_shutdown(st);
@@ -1125,12 +1142,18 @@ static void send_ok_u64(int fd, uint64_t req_id, uint64_t val) {
 
 #include "rt_safetensors.h"
 #include "rt_cuda_llama3.h"
+#include "rt_cuda_mamba2.h"
 #include "rt_cuda_llama3_tp4.h"
+#include "rt_cuda_kv_xfer.h"
+#include "rt_cuda_cluster_migrate.h"
 #include "rt_cuda_serve_ext.h"
 #include "rt_cuda_w8a8.h"
 #include "rt_cuda_sparse24.h"
 #include "rt_cuda_qwen3_moe.h"
 #include "rt_cuda_awq_gptq.h"
+#include "rt_cuda_qwen3_tp8.h"
+#include "rt_cuda_deepseek_mla.h"
+#include "rt_cuda_deltanet.h"
 #include "rt_cuda_mxfp4.h"
 #include "rt_cuda_nvfp4.h"
 #include "rt_cuda_quant_suite.h"
@@ -1138,6 +1161,10 @@ static void send_ok_u64(int fd, uint64_t req_id, uint64_t val) {
 #include "rt_cuda_ann.h"
 #include "rt_cuda_vision_vit.h"
 #include "rt_cuda_jagged_attn.h"
+#include "rt_cuda_llama4.h"
+#include "rt_cuda_kimi_fp8.h"
+#include "rt_cuda_mla_fp8.h"
+#include "rt_cuda_moe_w4_tc.h"
 
 static int split_ws(char *s, char **toks, int max_toks) {
     int n = 0;
@@ -3509,10 +3536,18 @@ static bool rt_is_big_ext_verb(const char *verb) {
     return strncmp(verb, "SAFETENSORS_", 12) == 0 ||
            strncmp(verb, "LLAMA3_", 7) == 0 ||
            strncmp(verb, "L3_", 3) == 0 ||
+           strncmp(verb, "M2_", 3) == 0 ||
            strncmp(verb, "SV_", 3) == 0 ||
            strncmp(verb, "Q3_", 3) == 0 ||
+           strncmp(verb, "DS_", 3) == 0 ||
+           strncmp(verb, "DSTC_", 5) == 0 ||
+           strncmp(verb, "MLA_", 4) == 0 ||
+           strncmp(verb, "L4_", 3) == 0 ||
+           strncmp(verb, "KIMI_", 5) == 0 ||
+           strncmp(verb, "DN_", 3) == 0 ||
            strncmp(verb, "AWQ_", 4) == 0 ||
            strncmp(verb, "NVFP4_", 6) == 0 ||
+           strncmp(verb, "G4_", 3) == 0 ||
            strncmp(verb, "ANN_", 4) == 0 ||
            strncmp(verb, "VITF_", 5) == 0;
 }
@@ -3530,16 +3565,28 @@ static int rt_try_ext_dispatch(RtState *st, const char *verb, char **toks, int n
         }
         int dr = rt_safetensors_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
         if (dr == 0) dr = rt_cuda_llama3_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
+        if (dr == 0) dr = rt_cuda_mamba2_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
         if (dr == 0) dr = rt_cuda_serve_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
+        if (dr == 0) dr = rt_cuda_mla_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
+        if (dr == 0) dr = rt_cuda_mw_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
+        if (dr == 0) dr = rt_cuda_kimi_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
+        if (dr == 0) dr = rt_cuda_deepseek_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
+        if (dr == 0) dr = rt_cuda_llama4_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
+        if (dr == 0) dr = rt_cuda_qwen3_tp8_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
+        if (dr == 0) dr = rt_mig_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
+        if (dr == 0) dr = rt_kvx_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
         if (dr == 0) dr = rt_llama3_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
         if (dr == 0) dr = rt_cuda_qwen3_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
         if (dr == 0) dr = rt_cuda_awq_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
+        if (dr == 0) dr = rt_cuda_deltanet_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
         if (dr == 0) dr = rt_cuda_nvfp4_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
         if (dr == 0) dr = rt_cuda_ann_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
         if (dr == 0) dr = rt_cuda_vitf_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
         if (dr != 0) return dr;
     }
     int dr = rt_nccl_p2p_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+    if (dr == 0) dr = rt_dist_graph_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+    if (dr == 0) dr = rt_os_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_xform_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_sampling_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_optim_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
@@ -4010,7 +4057,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
     }
 
     if (strcmp(verb, "INFO") == 0) {
-        char payload[PATH_MAX * 2 + 1536];
+        char payload[PATH_MAX * 2 + 3072];
         const RtLlama3Model *model = st->llama3_model;
         size_t vram_free = 0, vram_total = 0;
         if (st->is_cuda && st->cu.cuMemGetInfo_v2 && !st->cu.is_capturing) {
@@ -4028,7 +4075,17 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  "cuda_launches=%" PRIu64 " cuda_syncs=%" PRIu64 " "
                  "cublas_calls=%" PRIu64 " last_batch_ms=%.6f fp8_qgemm=%s "
                  "vram_free=%zu vram_total=%zu capturing=%d live_graphs=%d deterministic=%d cublas_workspaces=%d "
-                 "llama3_mode=%s llama3_mode_reason=%s llama3_gemm=%s llama3_load_ms=%.1f llama3_rope_scaling=%s "
+                 "dist_colls=%" PRIu64 " dist_coll_ns=%" PRIu64 " dist_fx_inline=%" PRIu64 " dist_fx_hdr=%" PRIu64
+                 " dist_fx_trusted=%" PRIu64 " dist_fx_audit_notes=%" PRIu64 " dist_fx_lane_audits=%" PRIu64
+                 " dist_graph_colls=%" PRIu64 " dist_graph_replays=%" PRIu64
+                 " dist_graph_replay_colls=%" PRIu64 " dist_graph_ns=%" PRIu64
+                 " dist_oneshot_colls=%" PRIu64 " dist_oneshot_replay_colls=%" PRIu64 " dist_oneshot_ready_groups=%d"
+                 " dist_oneshot_transport=%s dist_oneshot_reason=%s dist_oneshot_errors=%" PRIu64
+                 " dist_oneshot_drain_us=%" PRIu64 " dist_oneshot_parked=%d dist_twoshot_colls=%" PRIu64
+                 " dist_oneshot_twoshot_colls=%" PRIu64 " dist_oneshot_twoshot_bytes=%u "
+                 "llama3_mode=%s llama3_mode_reason=%s llama3_step_replays=%" PRIu64 " llama3_control_us=%.0f "
+                 "llama3_oneshot_bytes=%" PRId64 " llama3_oneshot_reason=%s llama3_gemm=%s "
+                 "llama3_load_ms=%.1f llama3_rope_scaling=%s llama3_kv_dtype=%s llama3_spec=%d "
                  /* CR1-W3 begin */
                  "host_allocs=%" PRIu64 " arena_slot_reuses=%" PRIu64 " arena_bytes=%zu "
                  /* CR1-W3 end */
@@ -4052,8 +4109,21 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  st->cu.fn_fp8_lt_pack ? "native" : st->cu.fn_fp8_qgemm ? "portable" : "none",
                  vram_free, vram_total, st->cu.is_capturing ? 1 : 0, live_graphs,
                  st->deterministic ? 1 : 0, st->cublas.n_ws,
-                 rt_llama3_mode_name(st), model ? model->mode_reason : "none", model ? model->gemm_name : "none",
-                 model ? model->load_ms : 0.0, model ? model->rope_desc : "none",
+                 g_fx.colls, g_fx.coll_ns, g_fx.n_inline, g_fx.n_hdr, g_fx.n_trusted, g_fx.n_audit_notes,
+                 g_fx.n_lane_audits,
+                 g_dg.n_captured, g_dg.n_replays, g_dg.n_replay_colls, g_dg.replay_ns,
+                 g_osg.n_captured, g_osg.n_replay_colls, rt_os_ready_groups(), rt_os_tname(g_osg.last_transport),
+                 g_osg.last_reason[0] ? g_osg.last_reason : "none", g_osg.n_errors, g_osg.last_drain_us, g_os_n_parked,
+                 g_osg.n_ts_captured, g_osg.n_ts_captured, g_osg.ts_env_bytes,
+                 rt_llama3_mode_name(st), (model && model->mode_reason[0]) ? model->mode_reason : "none",
+                 model ? model->step_replays : (uint64_t)0,
+                 model ? model->control_ms * 1000.0 : 0.0,
+                 model ? model->oneshot_req : (int64_t)0,
+                 (model && model->oneshot_reason[0]) ? model->oneshot_reason : "none",
+                 (model && model->gemm_name[0]) ? model->gemm_name : "none",
+                 model ? model->load_ms : 0.0, (model && model->rope_desc[0]) ? model->rope_desc : "none",
+                 model ? rt_l3t_kv_name(model->kv_dtype) : "none",
+                 model ? model->spec : 0,
                  /* CR1-W3 begin */
                  st->host_allocs, st->arena_slot_reuses, st->arena_total_bytes,
                  /* CR1-W3 end */
@@ -4802,25 +4872,25 @@ static bool handle_line(RtState *st, int fd, char *line) {
         return true;
     }
     if (strcmp(verb, "DIST_ALLREDUCE") == 0) {
-        if (ntoks != 7) {
-            send_err(fd, req_id, 0, "ERR_PARSE", "DIST_ALLREDUCE expects 4 args");
+        if (ntoks != 7 && ntoks != 8) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "DIST_ALLREDUCE expects 4 or 5 args");
             return true;
         }
         int pg_id = 0;
         int64_t seq_num = 0;
-        uint64_t in_h = 0, out_h = 0;
+        uint64_t in_h = 0, into_h = 0, out_h = 0;
         if (!rt_parse_int(toks[3], &pg_id) || !rt_parse_i64(toks[4], &seq_num) ||
-            !rt_parse_u64(toks[6], &in_h)) {
+            !rt_parse_u64(toks[6], &in_h) || (ntoks == 8 && !rt_parse_u64(toks[7], &into_h))) {
             send_err(fd, req_id, 0, "ERR_PARSE", "bad DIST_ALLREDUCE args");
             return true;
         }
-        if (rt_handle_is_mmap(st, in_h)) {
+        if (rt_handle_is_mmap(st, in_h) || (into_h && rt_handle_is_mmap(st, into_h))) {
             send_err(fd, req_id, 0, "ERR_INVALID_ARG", RT_MMAP_OP_ERR);
             return true;
         }
         char errcode[64] = {0}, errbuf[256] = {0};
-        if (!rt_dist_allreduce(st, pg_id, seq_num, toks[5], in_h, &out_h,
-                               errcode, errbuf, sizeof(errbuf))) {
+        if (!rt_dist_allreduce_into(st, pg_id, seq_num, toks[5], in_h, into_h, &out_h,
+                                    errcode, errbuf, sizeof(errbuf))) {
             send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
             return true;
         }
@@ -4830,25 +4900,25 @@ static bool handle_line(RtState *st, int fd, char *line) {
         return true;
     }
     if (strcmp(verb, "DIST_ALLGATHER") == 0) {
-        if (ntoks != 6) {
-            send_err(fd, req_id, 0, "ERR_PARSE", "DIST_ALLGATHER expects 3 args");
+        if (ntoks != 6 && ntoks != 7) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "DIST_ALLGATHER expects 3 or 4 args");
             return true;
         }
         int pg_id = 0;
         int64_t seq_num = 0;
-        uint64_t in_h = 0, out_h = 0;
+        uint64_t in_h = 0, into_h = 0, out_h = 0;
         if (!rt_parse_int(toks[3], &pg_id) || !rt_parse_i64(toks[4], &seq_num) ||
-            !rt_parse_u64(toks[5], &in_h)) {
+            !rt_parse_u64(toks[5], &in_h) || (ntoks == 7 && !rt_parse_u64(toks[6], &into_h))) {
             send_err(fd, req_id, 0, "ERR_PARSE", "bad DIST_ALLGATHER args");
             return true;
         }
-        if (rt_handle_is_mmap(st, in_h)) {
+        if (rt_handle_is_mmap(st, in_h) || (into_h && rt_handle_is_mmap(st, into_h))) {
             send_err(fd, req_id, 0, "ERR_INVALID_ARG", RT_MMAP_OP_ERR);
             return true;
         }
         char errcode[64] = {0}, errbuf[256] = {0};
-        if (!rt_dist_allgather(st, pg_id, seq_num, in_h, &out_h,
-                               errcode, errbuf, sizeof(errbuf))) {
+        if (!rt_dist_allgather_into(st, pg_id, seq_num, in_h, into_h, &out_h,
+                                    errcode, errbuf, sizeof(errbuf))) {
             send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
             return true;
         }
@@ -4858,25 +4928,25 @@ static bool handle_line(RtState *st, int fd, char *line) {
         return true;
     }
     if (strcmp(verb, "DIST_REDUCESCATTER") == 0) {
-        if (ntoks != 7) {
-            send_err(fd, req_id, 0, "ERR_PARSE", "DIST_REDUCESCATTER expects 4 args");
+        if (ntoks != 7 && ntoks != 8) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "DIST_REDUCESCATTER expects 4 or 5 args");
             return true;
         }
         int pg_id = 0;
         int64_t seq_num = 0;
-        uint64_t in_h = 0, out_h = 0;
+        uint64_t in_h = 0, into_h = 0, out_h = 0;
         if (!rt_parse_int(toks[3], &pg_id) || !rt_parse_i64(toks[4], &seq_num) ||
-            !rt_parse_u64(toks[6], &in_h)) {
+            !rt_parse_u64(toks[6], &in_h) || (ntoks == 8 && !rt_parse_u64(toks[7], &into_h))) {
             send_err(fd, req_id, 0, "ERR_PARSE", "bad DIST_REDUCESCATTER args");
             return true;
         }
-        if (rt_handle_is_mmap(st, in_h)) {
+        if (rt_handle_is_mmap(st, in_h) || (into_h && rt_handle_is_mmap(st, into_h))) {
             send_err(fd, req_id, 0, "ERR_INVALID_ARG", RT_MMAP_OP_ERR);
             return true;
         }
         char errcode[64] = {0}, errbuf[256] = {0};
-        if (!rt_dist_reducescatter(st, pg_id, seq_num, toks[5], in_h, &out_h,
-                                   errcode, errbuf, sizeof(errbuf))) {
+        if (!rt_dist_reducescatter_into(st, pg_id, seq_num, toks[5], in_h, into_h, &out_h,
+                                        errcode, errbuf, sizeof(errbuf))) {
             send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
             return true;
         }
@@ -4886,25 +4956,26 @@ static bool handle_line(RtState *st, int fd, char *line) {
         return true;
     }
     if (strcmp(verb, "DIST_BROADCAST") == 0) {
-        if (ntoks != 7) {
-            send_err(fd, req_id, 0, "ERR_PARSE", "DIST_BROADCAST expects 4 args");
+        if (ntoks != 7 && ntoks != 8) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "DIST_BROADCAST expects 4 or 5 args");
             return true;
         }
         int pg_id = 0, src_rank = 0;
         int64_t seq_num = 0;
-        uint64_t in_h = 0, out_h = 0;
+        uint64_t in_h = 0, into_h = 0, out_h = 0;
         if (!rt_parse_int(toks[3], &pg_id) || !rt_parse_i64(toks[4], &seq_num) ||
-            !rt_parse_int(toks[5], &src_rank) || !rt_parse_u64(toks[6], &in_h)) {
+            !rt_parse_int(toks[5], &src_rank) || !rt_parse_u64(toks[6], &in_h) ||
+            (ntoks == 8 && !rt_parse_u64(toks[7], &into_h))) {
             send_err(fd, req_id, 0, "ERR_PARSE", "bad DIST_BROADCAST args");
             return true;
         }
-        if (rt_handle_is_mmap(st, in_h)) {
+        if (rt_handle_is_mmap(st, in_h) || (into_h && rt_handle_is_mmap(st, into_h))) {
             send_err(fd, req_id, 0, "ERR_INVALID_ARG", RT_MMAP_OP_ERR);
             return true;
         }
         char errcode[64] = {0}, errbuf[256] = {0};
-        if (!rt_dist_broadcast(st, pg_id, seq_num, src_rank, in_h, &out_h,
-                               errcode, errbuf, sizeof(errbuf))) {
+        if (!rt_dist_broadcast_into(st, pg_id, seq_num, src_rank, in_h, into_h, &out_h,
+                                    errcode, errbuf, sizeof(errbuf))) {
             send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
             return true;
         }
@@ -5242,7 +5313,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
             rt_cuda_qs_prepare_capture(st);
             rt_cuda_grammar_prepare_capture(st);
         }
-        char ext_payload[128] = {0}, errcode[64] = {0}, errbuf[256] = {0};
+        char ext_payload[512] = {0}, errcode[64] = {0}, errbuf[256] = {0};
         char *big_payload = rt_is_big_ext_verb(verb) ? (char *)calloc(1, RT_ST_PAYLOAD) : NULL;
         if (rt_is_big_ext_verb(verb) && !big_payload) {
             send_err(fd, req_id, 0, "ERR_OOM", "extension reply buffer allocation failed");

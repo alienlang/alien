@@ -1757,8 +1757,15 @@ static int rt_cuda_ext_dispatch(RtState *st, const char *verb, char **toks, int 
                                 char *errcode, char *errbuf, size_t errsz) {
     payload[0] = '\0';
     if (strcmp(verb, "CGRAPH_BEGIN") == 0) {
-        if (ntoks != 3) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "CGRAPH_BEGIN takes no args"); return -1; }
-        return rt_cgraph_begin(st, errcode, errbuf, errsz) ? 1 : -1;
+        int pg_id = -1;
+        if (ntoks == 4) {
+            if (!rt_parse_int(toks[3], &pg_id) || pg_id < 0) {
+                strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "CGRAPH_BEGIN expects optional pg_id"); return -1;
+            }
+        } else if (ntoks != 3) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "CGRAPH_BEGIN takes 0 or 1 args"); return -1;
+        }
+        return rt_cgraph_begin_decl(st, pg_id, errcode, errbuf, errsz) ? 1 : -1;
     }
     if (strcmp(verb, "CGRAPH_END") == 0) {
         if (ntoks != 3) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "CGRAPH_END takes no args"); return -1; }

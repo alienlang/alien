@@ -141,7 +141,125 @@ typedef struct {
     size_t p2p_shm_bytes;
     CUstream p2p_last_stream;
     CUevent p2p_order_ev;
+    /* Fast schedule exchange, verified graph collectives, and one-shot/two-shot all-reduce */
+    uint32_t fx_mode_cap;
+    uint32_t fx_inline_max;
+    uint32_t fx_trust_cap;
+    uint32_t fx_trust_n;
+    uint64_t fx_trust_hash;
+    uint32_t fx_audit_n;
+    uint64_t fx_audit_hash;
+    bool fx_negotiated;
+    bool fx_lane_reported;
+    uint32_t fx_lane_every;
+    uint32_t fx_lane_cnt;
+    uint32_t fx_lane_k;
+    uint32_t fx_lane_gen;
+    bool abort_graceful;
+    int8_t graph_req;
+    uint32_t fx_graph_ok;
+    int64_t graph_seq;
+    uint32_t fx_os_bytes;
+    uint32_t fx_os_tmask;
+    uint32_t fx_os_two;
 } RtDistGroup;
+
+static bool rt_streams_comm_idle(RtState *st);
+static bool rt_streams_comm_wedged(void);
+static void rt_os_group_closing(int pg_id);
+static bool rt_dist_graph_capture_allreduce(RtState *st, int pg_id, int64_t seq_num, const char *op_str,
+                                            uint64_t in_h, uint64_t into_h, uint64_t *out_h,
+                                            char *errcode, char *errbuf, size_t errsz);
+static bool rt_dist_graph_capture_allgather(RtState *st, int pg_id, int64_t seq_num, uint64_t in_h, uint64_t into_h,
+                                            uint64_t *out_h, char *errcode, char *errbuf, size_t errsz);
+static bool rt_dist_graph_capture_broadcast(RtState *st, int pg_id, int64_t seq_num, int src_rank, uint64_t in_h,
+                                            uint64_t into_h, uint64_t *out_h, char *errcode, char *errbuf, size_t errsz);
+static bool rt_dist_graph_capture_reducescatter(RtState *st, int pg_id, int64_t seq_num, const char *op_str,
+                                                uint64_t in_h, uint64_t into_h, uint64_t *out_h,
+                                                char *errcode, char *errbuf, size_t errsz);
+static bool rt_dist_group_within(int g, int v) {
+    if (g < 0 || g >= RT_MAX_DIST_GROUPS || v < 0 || v >= RT_MAX_DIST_GROUPS) return false;
+    if (g == v) return true;
+    return false;
+}
+static bool g_dist_preflight_entered;
+static uint64_t g_dist_close_gen[RT_MAX_DIST_GROUPS];
+
+#define RT_DIST_FAULT_NONE 0
+#define RT_DIST_FAULT_UID_DROP 1
+#define RT_DIST_FAULT_GO_SKIP 2
+#define RT_DIST_FAULT_GO_LATE 3
+#define RT_DIST_FAULT_GRAPH_REJECT 4
+#define RT_DIST_FAULT_GRAPH_SKIP 5
+#define RT_DIST_FAULT_ONESHOT_NOWATCH 6
+#define RT_DIST_FAULT_ONESHOT_DIE 7
+#define RT_DIST_FAULT_ONESHOT_SETUP 8
+#define RT_DIST_FAULT_ONESHOT_SETUP_SKIP 9
+#define RT_DIST_FAULT_BOOT_TRANSIENT 10
+
+typedef struct {
+    bool env_parsed;
+    int env_kind;
+    int env_rank;
+    int armed_kind;
+    int armed_rank;
+} RtDistFault;
+
+static RtDistFault g_dist_fault;
+
+static bool rt_dist_fault_parse(const char *spec, int *kind, int *rank) {
+    *kind = RT_DIST_FAULT_NONE;
+    *rank = -1;
+    if (!spec || spec[0] == '\0' || strcmp(spec, "none") == 0) return true;
+    static const struct { const char *name; int kind; } kinds[] = {
+        { "uid_drop", RT_DIST_FAULT_UID_DROP },
+        { "go_skip", RT_DIST_FAULT_GO_SKIP },
+        { "go_late", RT_DIST_FAULT_GO_LATE },
+        { "graph_reject", RT_DIST_FAULT_GRAPH_REJECT },
+        { "graph_skip", RT_DIST_FAULT_GRAPH_SKIP },
+        { "oneshot_nowatch", RT_DIST_FAULT_ONESHOT_NOWATCH },
+        { "oneshot_die", RT_DIST_FAULT_ONESHOT_DIE },
+        { "oneshot_setup_skip", RT_DIST_FAULT_ONESHOT_SETUP_SKIP },
+        { "oneshot_setup", RT_DIST_FAULT_ONESHOT_SETUP },
+        { "boot_transient", RT_DIST_FAULT_BOOT_TRANSIENT },
+    };
+    for (size_t k = 0; k < sizeof(kinds) / sizeof(kinds[0]); ++k) {
+        size_t n = strlen(kinds[k].name);
+        if (strncmp(spec, kinds[k].name, n) != 0) continue;
+        if (spec[n] == '\0') { *kind = kinds[k].kind; return true; }
+        if (spec[n] != ':') return false;
+        char *end = NULL;
+        long r = strtol(spec + n + 1, &end, 10);
+        if (!end || *end != '\0' || end == spec + n + 1 || r < 0 || r >= RT_DIST_MAX_WORLD) return false;
+        *kind = kinds[k].kind;
+        *rank = (int)r;
+        return true;
+    }
+    return false;
+}
+
+static bool rt_dist_fault_take(int kind, int rank) {
+    if (!g_dist_fault.env_parsed) {
+        g_dist_fault.env_parsed = true;
+        if (!rt_dist_fault_parse(getenv("ALIEN_ML_DIST_FAULT"), &g_dist_fault.env_kind, &g_dist_fault.env_rank))
+            g_dist_fault.env_kind = RT_DIST_FAULT_NONE;
+    }
+    if (g_dist_fault.armed_kind == kind && (g_dist_fault.armed_rank < 0 || g_dist_fault.armed_rank == rank)) {
+        g_dist_fault.armed_kind = RT_DIST_FAULT_NONE;
+        return true;
+    }
+    return g_dist_fault.env_kind == kind && (g_dist_fault.env_rank < 0 || g_dist_fault.env_rank == rank);
+}
+static int64_t rt_nccl_launch_wait_ms(void) {
+    const char *v = getenv("ALIEN_ML_NCCL_LAUNCH_WAIT_MS");
+    if (v && v[0] != '\0') {
+        char *end = NULL;
+        long long x = strtoll(v, &end, 10);
+        if (end && *end == '\0' && x >= 0) return (int64_t)x;
+    }
+    return 60000;
+}
+static void rt_nccl_mark_launch(RtState *st) { (void)st; }
 
 /* Owned by the daemon's serial request loop. Worker threads never access group state. */
 static RtDistGroup g_dist_groups[RT_MAX_DIST_GROUPS];
@@ -688,6 +806,16 @@ static void rt_dist_abort_group(RtDistGroup *pg) {
     if (pg->recv_fd >= 0) { close(pg->recv_fd); pg->recv_fd = -1; }
 }
 
+static void rt_dist_abort_group_consistent(RtDistGroup *pg) {
+    if (!pg) return;
+    bool was_aborted = pg->aborted;
+    rt_dist_abort_group(pg);
+    if (!was_aborted) pg->abort_graceful = true;
+    pg->fx_lane_reported = true;
+}
+
+#include "rt_dist_fast.h"
+
 static bool dist_preflight_ring(RtDistGroup *pg, const DistPreflight *local,
                                 bool check_meta1, int64_t *out_numels, int64_t deadline,
                                 char *errcode, char *errbuf, size_t errsz) {
@@ -821,6 +949,7 @@ static bool dist_host_to_slot(RtState *st, RtSlot *s, const void *src, size_t nb
 
 static void rt_dist_close_group(RtDistGroup *pg) {
     if (!pg->active) return;
+    if (pg->is_nccl) rt_os_group_closing((int)(pg - g_dist_groups));
     if (pg->send_fd >= 0) { close(pg->send_fd); pg->send_fd = -1; }
     if (pg->recv_fd >= 0) { close(pg->recv_fd); pg->recv_fd = -1; }
     if (pg->is_nccl && pg->nccl_comm && g_nccl.loaded) {
@@ -832,9 +961,12 @@ static void rt_dist_close_group(RtDistGroup *pg) {
     }
     pg->active = false;
     pg->aborted = false;
+    int idx = (int)(pg - g_dist_groups);
+    if (idx >= 0 && idx < RT_MAX_DIST_GROUPS) g_dist_close_gen[idx]++;
 }
 
 static void rt_dist_cleanup_all(RtState *st) {
+    rt_fx_shutdown(st);
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
         if (g_dist_groups[i].active) {
             char ec[64] = {0}, eb[256] = {0};
@@ -875,6 +1007,7 @@ static bool dist_nccl_wait(RtState *st, RtDistGroup *pg, const char *what,
 static bool dist_nccl_preflight(RtState *st, RtDistGroup *pg, const DistPreflight *local,
                                 bool check_meta1, int64_t *out_numels,
                                 char *errcode, char *errbuf, size_t errsz) {
+    if (rt_fx_enabled(st)) return rt_fx_exchange(st, pg, local, check_meta1, out_numels, NULL, NULL, errcode, errbuf, errsz);
     int W = pg->world_size;
     if (out_numels) out_numels[pg->rank] = local->meta1;
     if (W <= 1) return true;
@@ -1397,10 +1530,12 @@ static bool rt_dist_destroy(RtState *st, int pg_id, char *errcode, char *errbuf,
  * Collectives: ALLREDUCE, ALLGATHER, REDUCESCATTER, BROADCAST, BARRIER
  * ------------------------------------------------------------------------- */
 
-static bool rt_dist_allreduce(RtState *st, int pg_id, int64_t seq_num, const char *op_str,
-                              uint64_t in_h, uint64_t *out_h,
-                              char *errcode, char *errbuf, size_t errsz) {
-    if (dist_reject_capture(st, errcode, errbuf, errsz)) return false;
+static bool rt_dist_allreduce_into(RtState *st, int pg_id, int64_t seq_num, const char *op_str,
+                                   uint64_t in_h, uint64_t into_h, uint64_t *out_h,
+                                   char *errcode, char *errbuf, size_t errsz) {
+    if (st && st->is_cuda && st->cu.is_capturing) {
+        return rt_dist_graph_capture_allreduce(st, pg_id, seq_num, op_str, in_h, into_h, out_h, errcode, errbuf, errsz);
+    }
     RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
     if (!pg) return false;
     RtSlot *in = rt_lookup_handle(st, in_h);
@@ -1433,12 +1568,24 @@ static bool rt_dist_allreduce(RtState *st, int pg_id, int64_t seq_num, const cha
         return false;
     }
 
-    int out_slot = rt_alloc_slot(st, in->dtype, in->numel, out_h, errbuf, errsz);
-    if (out_slot < 0) {
-        strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
-        return false;
+    int out_slot = -1;
+    RtSlot *out = NULL;
+    if (into_h) {
+        out = rt_lookup_handle(st, into_h);
+        if (!out || out->dtype != in->dtype || out->numel != in->numel || out->is_cuda != in->is_cuda) {
+            strcpy(errcode, out ? "ERR_INVALID_ARG" : "ERR_STALE_HANDLE");
+            snprintf(errbuf, errsz, "bad DIST_ALLREDUCE into handle");
+            return false;
+        }
+        *out_h = into_h;
+    } else {
+        out_slot = rt_alloc_slot(st, in->dtype, in->numel, out_h, errbuf, errsz);
+        if (out_slot < 0) {
+            strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
+            return false;
+        }
+        out = &st->slots[out_slot];
     }
-    RtSlot *out = &st->slots[out_slot];
 
     if (pg->is_nccl) {
         ncclRedOp_t nop = (red_op == 0) ? ncclSum : (red_op == 1 ? ncclAvg : ncclMax);
@@ -1446,20 +1593,25 @@ static bool rt_dist_allreduce(RtState *st, int pg_id, int64_t seq_num, const cha
         void *rb = out->is_cuda ? (void *)(uintptr_t)out->dev_ptr : out->host_ptr;
         CUstream stream = (st && st->is_cuda) ? st->cu.stream : NULL;
         DistPreflight npf = { pg_id, 1, seq_num, in->numel, (int32_t)in->dtype, red_op };
+        int fx = rt_fx_allreduce(st, pg, &npf, in, out, ndt, nop, errcode, errbuf, errsz);
+        if (fx != 0) {
+            if (fx < 0 && out_slot >= 0) rt_free_slot_idx(st, out_slot);
+            return fx > 0;
+        }
         if (!dist_nccl_preflight(st, pg, &npf, true, NULL, errcode, errbuf, errsz)) {
-            rt_free_slot_idx(st, out_slot);
+            if (out_slot >= 0) rt_free_slot_idx(st, out_slot);
             if (st->poisoned) strcpy(errcode, "ERR_SESSION_POISONED");
             return false;
         }
         if (g_nccl.ncclAllReduce(sb, rb, (size_t)in->numel, ndt, nop, pg->nccl_comm, stream) != ncclSuccess) {
             rt_nccl_abort_comm(pg);
-            rt_free_slot_idx(st, out_slot);
+            if (out_slot >= 0) rt_free_slot_idx(st, out_slot);
             strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL");
             snprintf(errbuf, errsz, "ncclAllReduce failed");
             return false;
         }
         if (!dist_nccl_wait(st, pg, "ncclAllReduce", errcode, errbuf, errsz)) {
-            rt_free_slot_idx(st, out_slot);
+            if (out_slot >= 0) rt_free_slot_idx(st, out_slot);
             return false;
         }
         return true;
@@ -1631,10 +1783,18 @@ static bool rt_dist_allreduce(RtState *st, int pg_id, int64_t seq_num, const cha
     return true;
 }
 
-static bool rt_dist_allgather(RtState *st, int pg_id, int64_t seq_num,
+static inline bool rt_dist_allreduce(RtState *st, int pg_id, int64_t seq_num, const char *op_str,
                               uint64_t in_h, uint64_t *out_h,
                               char *errcode, char *errbuf, size_t errsz) {
-    if (dist_reject_capture(st, errcode, errbuf, errsz)) return false;
+    return rt_dist_allreduce_into(st, pg_id, seq_num, op_str, in_h, 0, out_h, errcode, errbuf, errsz);
+}
+
+static bool rt_dist_allgather_into(RtState *st, int pg_id, int64_t seq_num,
+                                   uint64_t in_h, uint64_t into_h, uint64_t *out_h,
+                                   char *errcode, char *errbuf, size_t errsz) {
+    if (st && st->is_cuda && st->cu.is_capturing) {
+        return rt_dist_graph_capture_allgather(st, pg_id, seq_num, in_h, into_h, out_h, errcode, errbuf, errsz);
+    }
     RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
     if (!pg) return false;
     RtSlot *in = rt_lookup_handle(st, in_h);
@@ -1661,8 +1821,33 @@ static bool rt_dist_allgather(RtState *st, int pg_id, int64_t seq_num,
             if (st->poisoned) strcpy(errcode, "ERR_SESSION_POISONED");
             return false;
         }
-        /* Floor shards (ZeRO-1/FSDP with numel % W != 0) give ranks different counts (S17);
-         * the S7 preflight above already gathered them and checked the schedule. */
+        if (into_h) {
+            int64_t total = 0;
+            for (int i = 0; i < W; ++i) total += ag_numels[i];
+            RtSlot *out = rt_lookup_handle(st, into_h);
+            if (!out || out->dtype != in->dtype || out->numel != total || !out->is_cuda || !in->is_cuda) {
+                strcpy(errcode, out ? "ERR_INVALID_ARG" : "ERR_STALE_HANDLE");
+                snprintf(errbuf, errsz, "bad DIST_ALLGATHER into handle");
+                return false;
+            }
+            bool even = true;
+            for (int i = 0; i < W; ++i) if (ag_numels[i] != in->numel) even = false;
+            if (!even) {
+                strcpy(errcode, "ERR_INVALID_ARG");
+                snprintf(errbuf, errsz, "DIST_ALLGATHER into requires equal counts");
+                return false;
+            }
+            if (g_nccl.ncclAllGather((const void *)(uintptr_t)in->dev_ptr, (void *)(uintptr_t)out->dev_ptr,
+                                     (size_t)in->numel, ndt, pg->nccl_comm, st->cu.stream) != ncclSuccess) {
+                rt_nccl_abort_comm(pg);
+                strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL");
+                snprintf(errbuf, errsz, "ncclAllGather failed");
+                return false;
+            }
+            if (!dist_nccl_wait(st, pg, "ncclAllGather", errcode, errbuf, errsz)) return false;
+            *out_h = into_h;
+            return true;
+        }
         return rt_nccl_allgather_counts(st, pg, in, ndt, ag_numels, out_h, errcode, errbuf, errsz);
     }
 
@@ -1747,10 +1932,18 @@ static bool rt_dist_allgather(RtState *st, int pg_id, int64_t seq_num,
     return true;
 }
 
-static bool rt_dist_reducescatter(RtState *st, int pg_id, int64_t seq_num, const char *op_str,
-                                  uint64_t in_h, uint64_t *out_h,
-                                  char *errcode, char *errbuf, size_t errsz) {
-    if (dist_reject_capture(st, errcode, errbuf, errsz)) return false;
+static inline bool rt_dist_allgather(RtState *st, int pg_id, int64_t seq_num,
+                              uint64_t in_h, uint64_t *out_h,
+                              char *errcode, char *errbuf, size_t errsz) {
+    return rt_dist_allgather_into(st, pg_id, seq_num, in_h, 0, out_h, errcode, errbuf, errsz);
+}
+
+static bool rt_dist_reducescatter_into(RtState *st, int pg_id, int64_t seq_num, const char *op_str,
+                                       uint64_t in_h, uint64_t into_h, uint64_t *out_h,
+                                       char *errcode, char *errbuf, size_t errsz) {
+    if (st && st->is_cuda && st->cu.is_capturing) {
+        return rt_dist_graph_capture_reducescatter(st, pg_id, seq_num, op_str, in_h, into_h, out_h, errcode, errbuf, errsz);
+    }
     RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
     if (!pg) return false;
     RtSlot *in = rt_lookup_handle(st, in_h);
@@ -1789,12 +1982,24 @@ static bool rt_dist_reducescatter(RtState *st, int pg_id, int64_t seq_num, const
     int64_t my_numel = my_end - my_start;
     size_t es = rt_dtype_size(in->dtype);
 
-    int out_slot = rt_alloc_slot(st, in->dtype, my_numel, out_h, errbuf, errsz);
-    if (out_slot < 0) {
-        strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
-        return false;
+    int out_slot = -1;
+    RtSlot *out = NULL;
+    if (into_h) {
+        out = rt_lookup_handle(st, into_h);
+        if (!out || out->dtype != in->dtype || out->numel != my_numel || out->is_cuda != in->is_cuda) {
+            strcpy(errcode, out ? "ERR_INVALID_ARG" : "ERR_STALE_HANDLE");
+            snprintf(errbuf, errsz, "bad DIST_REDUCESCATTER into handle");
+            return false;
+        }
+        *out_h = into_h;
+    } else {
+        out_slot = rt_alloc_slot(st, in->dtype, my_numel, out_h, errbuf, errsz);
+        if (out_slot < 0) {
+            strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
+            return false;
+        }
+        out = &st->slots[out_slot];
     }
-    RtSlot *out = &st->slots[out_slot];
 
     if (pg->is_nccl) {
         ncclRedOp_t nop = (red_op == 0) ? ncclSum : ncclAvg;
@@ -1803,27 +2008,27 @@ static bool rt_dist_reducescatter(RtState *st, int pg_id, int64_t seq_num, const
         CUstream stream = (st && st->is_cuda) ? st->cu.stream : NULL;
         DistPreflight npf = { pg_id, 3, seq_num, in->numel, (int32_t)in->dtype, red_op };
         if (!dist_nccl_preflight(st, pg, &npf, true, NULL, errcode, errbuf, errsz)) {
-            rt_free_slot_idx(st, out_slot);
+            if (out_slot >= 0) rt_free_slot_idx(st, out_slot);
             if (st->poisoned) strcpy(errcode, "ERR_SESSION_POISONED");
             return false;
         }
         /* Floor shards (S17): numel % W != 0 reduces onto [r*N/W, (r+1)*N/W) via grouped ncclReduce. */
         if ((in->numel % (int64_t)W) != 0) {
             if (!rt_nccl_reducescatter_uneven(st, pg, in, out, ndt, nop, errcode, errbuf, errsz)) {
-                rt_free_slot_idx(st, out_slot);
+                if (out_slot >= 0) rt_free_slot_idx(st, out_slot);
                 return false;
             }
             return true;
         }
         if (g_nccl.ncclReduceScatter(sb, rb, (size_t)my_numel, ndt, nop, pg->nccl_comm, stream) != ncclSuccess) {
             rt_nccl_abort_comm(pg);
-            rt_free_slot_idx(st, out_slot);
+            if (out_slot >= 0) rt_free_slot_idx(st, out_slot);
             strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL");
             snprintf(errbuf, errsz, "ncclReduceScatter failed");
             return false;
         }
         if (!dist_nccl_wait(st, pg, "ncclReduceScatter", errcode, errbuf, errsz)) {
-            rt_free_slot_idx(st, out_slot);
+            if (out_slot >= 0) rt_free_slot_idx(st, out_slot);
             return false;
         }
         return true;
@@ -1968,10 +2173,18 @@ static bool rt_dist_reducescatter(RtState *st, int pg_id, int64_t seq_num, const
     return true;
 }
 
-static bool rt_dist_broadcast(RtState *st, int pg_id, int64_t seq_num, int src_rank,
-                              uint64_t in_h, uint64_t *out_h,
-                              char *errcode, char *errbuf, size_t errsz) {
-    if (dist_reject_capture(st, errcode, errbuf, errsz)) return false;
+static inline bool rt_dist_reducescatter(RtState *st, int pg_id, int64_t seq_num, const char *op_str,
+                                  uint64_t in_h, uint64_t *out_h,
+                                  char *errcode, char *errbuf, size_t errsz) {
+    return rt_dist_reducescatter_into(st, pg_id, seq_num, op_str, in_h, 0, out_h, errcode, errbuf, errsz);
+}
+
+static bool rt_dist_broadcast_into(RtState *st, int pg_id, int64_t seq_num, int src_rank,
+                                   uint64_t in_h, uint64_t into_h, uint64_t *out_h,
+                                   char *errcode, char *errbuf, size_t errsz) {
+    if (st && st->is_cuda && st->cu.is_capturing) {
+        return rt_dist_graph_capture_broadcast(st, pg_id, seq_num, src_rank, in_h, into_h, out_h, errcode, errbuf, errsz);
+    }
     RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
     if (!pg) return false;
     if (src_rank < 0 || src_rank >= pg->world_size) {
@@ -1993,12 +2206,24 @@ static bool rt_dist_broadcast(RtState *st, int pg_id, int64_t seq_num, int src_r
         return false;
     }
 
-    int out_slot = rt_alloc_slot(st, in->dtype, in->numel, out_h, errbuf, errsz);
-    if (out_slot < 0) {
-        strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
-        return false;
+    int out_slot = -1;
+    RtSlot *out = NULL;
+    if (into_h) {
+        out = rt_lookup_handle(st, into_h);
+        if (!out || out->dtype != in->dtype || out->numel != in->numel || out->is_cuda != in->is_cuda) {
+            strcpy(errcode, out ? "ERR_INVALID_ARG" : "ERR_STALE_HANDLE");
+            snprintf(errbuf, errsz, "bad DIST_BROADCAST into handle");
+            return false;
+        }
+        *out_h = into_h;
+    } else {
+        out_slot = rt_alloc_slot(st, in->dtype, in->numel, out_h, errbuf, errsz);
+        if (out_slot < 0) {
+            strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
+            return false;
+        }
+        out = &st->slots[out_slot];
     }
-    RtSlot *out = &st->slots[out_slot];
 
     if (pg->is_nccl) {
         const void *sb = in->is_cuda ? (const void *)(uintptr_t)in->dev_ptr : in->host_ptr;
@@ -2006,19 +2231,19 @@ static bool rt_dist_broadcast(RtState *st, int pg_id, int64_t seq_num, int src_r
         CUstream stream = (st && st->is_cuda) ? st->cu.stream : NULL;
         DistPreflight npf = { pg_id, 4, seq_num, in->numel, (int32_t)in->dtype, src_rank };
         if (!dist_nccl_preflight(st, pg, &npf, true, NULL, errcode, errbuf, errsz)) {
-            rt_free_slot_idx(st, out_slot);
+            if (out_slot >= 0) rt_free_slot_idx(st, out_slot);
             if (st->poisoned) strcpy(errcode, "ERR_SESSION_POISONED");
             return false;
         }
         if (g_nccl.ncclBroadcast(sb, rb, (size_t)in->numel, ndt, src_rank, pg->nccl_comm, stream) != ncclSuccess) {
             rt_nccl_abort_comm(pg);
-            rt_free_slot_idx(st, out_slot);
+            if (out_slot >= 0) rt_free_slot_idx(st, out_slot);
             strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL");
             snprintf(errbuf, errsz, "ncclBroadcast failed");
             return false;
         }
         if (!dist_nccl_wait(st, pg, "ncclBroadcast", errcode, errbuf, errsz)) {
-            rt_free_slot_idx(st, out_slot);
+            if (out_slot >= 0) rt_free_slot_idx(st, out_slot);
             return false;
         }
         return true;
@@ -2096,6 +2321,12 @@ static bool rt_dist_broadcast(RtState *st, int pg_id, int64_t seq_num, int src_r
     }
     free(buf);
     return true;
+}
+
+static inline bool rt_dist_broadcast(RtState *st, int pg_id, int64_t seq_num, int src_rank,
+                              uint64_t in_h, uint64_t *out_h,
+                              char *errcode, char *errbuf, size_t errsz) {
+    return rt_dist_broadcast_into(st, pg_id, seq_num, src_rank, in_h, 0, out_h, errcode, errbuf, errsz);
 }
 
 static bool rt_dist_barrier(RtState *st, int pg_id, int64_t seq_num,
