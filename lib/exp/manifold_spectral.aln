@@ -1,0 +1,294 @@
+;;; Normalized graph spectral embeddings, standard LLE and partition/neighborhood scores.
+(module exp.manifold_spectral
+  (import result :as r)
+  (import exp.manifold_mds :as m)
+  (import exp.stats_num :as num)
+  (import exp.ml.math_pure :as math)
+  (import exp.sdp_core :as eig)
+  (import exp.linalg :as la)
+  (import exp.trees_kmeans :as km)
+  (export manifold-affinity manifold-laplacian-eigenmaps manifold-spectral-cluster
+    manifold-lle manifold-ari manifold-trustworthiness)
+
+  ;; Applies the radial Gaussian kernel without squaring a potentially extreme bandwidth.
+  (def- rbf ((sq f64-vec) (n i64) (sigma f64) (p i64) (out !f64-vec)) -> f64-vec
+    (if (fx= p (len sq)) out
+      (let* ((z (f64/ (f64sqrt (f64-vec-ref sq p)) sigma))
+             (v (if (or (fx= (fx/ p n) (fxmod p n)) (f64> z 40.0)) 0.0
+                  (math/exp (f64* (f64* -0.5 z) z)))))
+        (rbf sq n sigma (fx+ p 1) (f64-vec-set out p v)))))
+
+  ;; Writes the directed membership matrix of an exact kNN graph.
+  (def- adjacency ((nn i32-vec) (n i64) (k i64) (p i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= p (len nn)) out
+      (adjacency nn n k (fx+ p 1) (f64-vec-set out (fx+ (fx* (fx/ p k) n) (i32-vec-ref nn p)) 1.0))))
+
+  ;; Forms either the intersection or union of the two directed memberships.
+  (def- sym-adjacency ((a !f64-vec) (n i64) (i i64) (j i64) (mutual bool)) -> f64-vec
+    (cond ((fx= i n) a)
+          ((fx= j n) (sym-adjacency a n (fx+ i 1) (fx+ i 2) mutual))
+          (t (let* ((p (fx+ (fx* i n) j)) (q (fx+ (fx* j n) i))
+                    (x (f64-vec-ref a p)) (y (f64-vec-ref a q))
+                    (v (if mutual (f64* x y) (num/max-f x y))))
+               (sym-adjacency (f64-vec-set (f64-vec-set a p v) q v) n i (fx+ j 1) mutual)))))
+
+  ;; Produces a zero-diagonal RBF or unweighted symmetric/mutual kNN affinity.
+  (def (manifold-affinity a) ((x f64-vec) (n int) (d int) (kind sym) (sigma f64) (k int) (lim a))
+    -> (r/Result f64-vec str)
+    (if (not (and (fixnump n) (fixnump d) (fixnump k) (num/finite? sigma)
+                  (if (eq kind 'rbf) (f64> sigma 0.0)
+                    (and (or (eq kind 'knn) (eq kind 'mutual-knn)) (fx>= k 1) (fx< k n)))))
+      (r/Err "manifold: invalid affinity options")
+      (match (m/manifold-squared-distances x n d lim)
+        ((r/Err e) (r/Err e))
+        ((r/Ok sq)
+         (if (eq kind 'rbf) (r/Ok (rbf sq n sigma 0 (f64-vec-make (len sq) 0.0)))
+           (match (m/manifold-neighbors sq n k lim)
+             ((r/Err e) (r/Err e))
+             ((r/Ok nn)
+              (let (((a !f64-vec) (fresh-adjacency nn n k)))
+                (r/Ok (sym-adjacency a n 0 1 (eq kind 'mutual-knn)))))))))))
+
+  ;; Creates a unique adjacency matrix for in-place symmetrization.
+  (def- fresh-adjacency ((nn i32-vec) (n i64) (k i64)) -> !f64-vec
+    (let (((out !f64-vec) (adjacency nn n k 0 (f64-vec-make (fx* n n) 0.0)))) out))
+
+  ;; Rejects non-finite, negative, asymmetric and looped affinities before eigensolving.
+  (def- valid-affinity? ((w f64-vec) (n i64) (i i64) (j i64)) -> bool
+    (cond ((fx= i n) t)
+          ((fx= j n) (valid-affinity? w n (fx+ i 1) (fx+ i 1)))
+          (t (let ((v (f64-vec-ref w (fx+ (fx* i n) j))))
+               (and (if (fx= i j) (f64= v 0.0)
+                      (and (not (f64< v 0.0)) (f64= v (f64-vec-ref w (fx+ (fx* j n) i)))))
+                    (valid-affinity? w n i (fx+ j 1)))))))
+
+  ;; Sums the row using a shared scale so degree arithmetic cannot overflow.
+  (def- degree ((w f64-vec) (scale f64) (j i64) (end i64) (s f64)) -> f64
+    (if (fx= j end) s
+      (degree w scale (fx+ j 1) end (f64+ s (f64/ (f64-vec-ref w j) scale)))))
+
+  ;; Returns inverse square roots of scaled degrees, rejecting isolated samples.
+  (def- inverse-degrees ((w f64-vec) (scale f64) (n i64) (i i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= i n) (r/Ok out)
+      (let ((d (degree w scale (fx* i n) (fx* (fx+ i 1) n) 0.0)))
+        (if (f64> d 0.0) (inverse-degrees w scale n (fx+ i 1) (f64-vec-set out i (f64/ 1.0 (f64sqrt d))))
+          (r/Err "manifold: isolated affinity vertex")))))
+
+  ;; Writes L_sym = I - D^(-1/2) W D^(-1/2), maintaining exact symmetry.
+  (def- laplacian ((w f64-vec) (inv f64-vec) (scale f64) (n i64) (i i64) (j i64) (out !f64-vec)) -> f64-vec
+    (cond ((fx= i n) out)
+          ((fx= j n) (laplacian w inv scale n (fx+ i 1) (fx+ i 2) out))
+          (t (let* ((p (fx+ (fx* i n) j)) (q (fx+ (fx* j n) i))
+                    (v (f64* (f64* (f64/ (f64-vec-ref w p) scale) (f64-vec-ref inv i))
+                              (f64-vec-ref inv j))))
+               (laplacian w inv scale n i (fx+ j 1) (f64-vec-set (f64-vec-set out p (f64- 0.0 v)) q (f64- 0.0 v)))))))
+
+  ;; Allocates a separate diagonal and leaves structural zero off-diagonals untouched.
+  (def- identity ((n i64) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i n) out (identity n (fx+ i 1) (f64-vec-set out (fx* i (fx+ n 1)) 1.0))))
+
+  ;; Gathers contiguous eigenvector columns in row-major output.
+  (def- eigen-columns ((v f64-vec) (n i64) (skip i64) (d i64) (p i64) (out !f64-vec)) -> f64-vec
+    (if (fx= p (len out)) out
+      (eigen-columns v n skip d (fx+ p 1) (f64-vec-set out p
+        (f64-vec-ref v (fx+ skip (fx+ (fx* (fx/ p d) n) (fxmod p d))))))))
+
+  ;; Computes the requested bottom eigenvectors with the shared symmetric Householder/QL solver.
+  (def- bottom ((a f64-vec) (n i64) (skip i64) (d i64)) -> (r/Result f64-vec str)
+    (match (eig/sdp-limits n 1 (fx* n n) 1)
+      ((r/Err e) (r/Err e))
+      ((r/Ok l)
+       (match (eig/sdp-sym-eig a n l)
+         ((r/Err e) (r/Err e))
+         ((r/Ok q)
+          (let ((x (eigen-columns (eig/sdpeig-vectors q) n skip d 0 (f64-vec-make (fx* n d) 0.0))))
+            (if (num/finite-vector? x) (r/Ok x) (r/Err "manifold: nonfinite eigenvectors"))))))))
+
+  ;; Validates the graph, then diagonalizes its normalized Laplacian.
+  (def- spectral ((w f64-vec) (n i64) (skip i64) (d i64)) -> (r/Result f64-vec str)
+    (if (not (and (fx= (len w) (fx* n n)) (num/finite-vector? w) (valid-affinity? w n 0 0)))
+      (r/Err "manifold: invalid affinity matrix")
+      (let ((s (num/max-abs w)))
+        (if (f64= s 0.0) (r/Err "manifold: empty affinity")
+          (match (inverse-degrees w s n 0 (f64-vec-make n 0.0))
+            ((r/Err e) (r/Err e))
+            ((r/Ok inv)
+             (bottom (laplacian w inv s n 0 1 (identity n 0 (f64-vec-make (fx* n n) 0.0))) n skip d)))))))
+
+  ;; Returns the requested eigenmap after removing the first (trivial) direction.
+  (def (manifold-laplacian-eigenmaps a) ((w f64-vec) (n int) (d int) (lim a)) -> (r/Result f64-vec str)
+    (match (m/manifold-budget lim)
+      ((r/Err e) (r/Err e))
+      ((r/Ok b)
+       (if (and (fixnump n) (fixnump d) (fx>= n 2) (fx<= n 1024) (fx<= n (at b 0))
+                (fx<= (fx* n n) (at b 1)) (fx>= d 1) (fx< d n))
+         (spectral w n 1 d) (r/Err "manifold: invalid eigenmap dimensions")))))
+
+  ;; Computes a row energy for the NJW unit-row projection.
+  (def- norm2 ((v f64-vec) (p i64) (end i64) (s f64)) -> f64
+    (if (fx= p end) s
+      (let ((x (f64-vec-ref v p))) (norm2 v (fx+ p 1) end (f64+ s (f64* x x))))))
+
+  ;; Normalizes a row while preserving zero rows as zero.
+  (def- unit-row ((v f64-vec) (p i64) (end i64) (s f64) (out !f64-vec)) -> !f64-vec
+    (if (fx= p end) out
+      (unit-row v (fx+ p 1) end s (f64-vec-set out p (f64/ (f64-vec-ref v p) s)))))
+
+  ;; Normalizes each embedding row before clustering on the unit sphere.
+  (def- unit-rows ((v f64-vec) (k i64) (p i64) (out !f64-vec)) -> f64-vec
+    (if (fx= p (len v)) out
+      (let* ((end (fx+ p k)) (s (f64sqrt (norm2 v p end 0.0))))
+        (unit-rows v k end (if (f64= s 0.0) out (unit-row v p end s out))))))
+
+  ;; Runs Ng-Jordan-Weiss clustering: retain the trivial vector, project rows, then seeded k-means++/Lloyd.
+  (def (manifold-spectral-cluster a) ((w f64-vec) (n int) (k int) (steps int) (seed int) (lim a))
+    -> (r/Result i32-vec str)
+    (match (m/manifold-budget lim)
+      ((r/Err e) (r/Err e))
+      ((r/Ok b)
+       (if (not (and (fixnump n) (fixnump k) (fixnump steps) (fixnump seed) (fx>= n 2) (fx<= n 1024)
+                   (fx<= n (at b 0)) (fx<= (fx* n n) (at b 1)) (fx>= k 1) (fx< k n)
+                   (fx>= steps 1) (fx<= steps (at b 2))))
+         (r/Err "manifold: invalid spectral-clustering dimensions or options")
+         (match (spectral w n 0 k)
+           ((r/Err e) (r/Err e))
+           ((r/Ok y)
+            (match (km/kmeans-fit (unit-rows y k 0 (f64-vec-make (fx* n k) 0.0)) n k k steps seed nil)
+              ((r/Err e) (r/Err e)) ((r/Ok fit) (r/Ok (km/kmeans-labels fit))))))))))
+
+  ;; Enqueues previously unseen adjacent vertices, marking at enqueue time.
+  (def- enqueue ((a f64-vec) (n i64) (v i64) (j i64) (todo (list i64)) (seen !i32-vec) (count i64)) -> i64
+    (cond ((fx= j n) (visit a n todo seen count))
+          ((and (fx= (i32-vec-ref seen j) 0) (f64> (f64-vec-ref a (fx+ (fx* v n) j)) 0.0))
+           (enqueue a n v (fx+ j 1) (cons j todo) (i32-vec-set seen j 1) (fx+ count 1)))
+          (t (enqueue a n v (fx+ j 1) todo seen count))))
+
+  ;; Traverses the undirected support, not the floating-point reconstruction weights.
+  (def- visit ((a f64-vec) (n i64) (todo (list i64)) (seen !i32-vec) (count i64)) -> i64
+    (if (null todo) count (enqueue a n (car todo) 0 (cdr todo) seen count)))
+
+  ;; Computes the trace of the local covariance directly from distances to the center.
+  (def- trace-local ((sq f64-vec) (nn i32-vec) (row i64) (j i64) (end i64) (s f64)) -> f64
+    (if (fx= j end) s
+      (trace-local sq nn row (fx+ j 1) end (f64+ s (f64-vec-ref sq (fx+ row (i32-vec-ref nn j)))))))
+
+  ;; Forms the local ridge-regularized covariance in units of its trace.
+  (def- local-cov ((sq f64-vec) (nn i32-vec) (n i64) (k i64) (i i64) (ridge f64) (trace f64)
+                   (p i64) (out !f64-vec)) -> f64-vec
+    (if (fx= p (len out)) out
+      (let* ((a (i32-vec-ref nn (fx+ (fx* i k) (fx/ p k)))) (b (i32-vec-ref nn (fx+ (fx* i k) (fxmod p k))))
+             (za (f64-vec-ref sq (fx+ (fx* i n) a))) (zb (f64-vec-ref sq (fx+ (fx* i n) b)))
+             (zab (f64-vec-ref sq (fx+ (fx* a n) b)))
+             (v (f64* 0.5 (f64/ (f64- (f64+ za zb) zab) trace))))
+        (local-cov sq nn n k i ridge trace (fx+ p 1)
+          (f64-vec-set out p (if (fx= a b) (f64+ v ridge) v))))))
+
+  ;; Reads one signed entry of the sparse row of I-W, with self at slot k.
+  (def- lle-coeff ((weights f64-vec) (j i64) (k i64) (sum f64)) -> f64
+    (if (fx= j k) 1.0 (f64/ (f64- 0.0 (f64-vec-ref weights j)) sum)))
+
+  ;; Maps an entry of a sparse I-W row back to the ambient sample index.
+  (def- lle-index ((nn i32-vec) (i i64) (j i64) (k i64)) -> i64
+    (if (fx= j k) i (i32-vec-ref nn (fx+ (fx* i k) j))))
+
+  ;; Accumulates one outer product contributing to (I-W)^T(I-W).
+  (def- lle-outer ((nn i32-vec) (w f64-vec) (sum f64) (n i64) (k i64) (i i64) (j i64) (h i64)
+                   (out !f64-vec)) -> !f64-vec
+    (cond ((fx> j k) out)
+          ((fx> h k) (lle-outer nn w sum n k i (fx+ j 1) 0 out))
+          (t (let* ((a (lle-index nn i j k)) (b (lle-index nn i h k)) (p (fx+ (fx* a n) b))
+                    (v (f64* (lle-coeff w j k sum) (lle-coeff w h k sum))))
+               (lle-outer nn w sum n k i j (fx+ h 1) (f64-vec-set out p (f64+ (f64-vec-ref out p) v)))))))
+
+  ;; Solves one local affine reconstruction. Coincident neighbors get uniform weights.
+  (def- lle-weights ((sq f64-vec) (nn i32-vec) (n i64) (k i64) (i i64) (ridge f64)) -> (r/Result f64-vec str)
+    (let* ((from (fx* i k)) (tr (trace-local sq nn (fx* i n) from (fx+ from k) 0.0)) (ones (f64-vec-make k 1.0)))
+      (if (f64= tr 0.0) (r/Ok ones)
+        (la/chol-solve (la/make-matrix k k (local-cov sq nn n k i ridge tr 0 (f64-vec-make (fx* k k) 0.0))) ones))))
+
+  ;; Streams the sparse row products into one symmetric dense Gram matrix.
+  (def- lle-gram ((sq f64-vec) (nn i32-vec) (n i64) (k i64) (d i64) (ridge f64) (i i64) (out !f64-vec))
+    -> (r/Result f64-vec str)
+    (if (fx= i n) (bottom out n 1 d)
+      (match (lle-weights sq nn n k i ridge)
+        ((r/Err e) (r/Err e))
+        ((r/Ok w)
+         (let ((s (f64-vec-sum w)))
+           (if (and (num/finite? s) (f64> s 0.0)) (lle-gram sq nn n k d ridge (fx+ i 1) (lle-outer nn w s n k i 0 0 out))
+             (r/Err "manifold: singular LLE weights")))))))
+
+  ;; Fits standard LLE with trace-relative ridge regularization and connected exact neighborhoods.
+  (def (manifold-lle a) ((x f64-vec) (n int) (features int) (k int) (d int) (ridge f64) (lim a))
+    -> (r/Result f64-vec str)
+    (if (not (and (fixnump n) (fixnump features) (fixnump k) (fixnump d) (fx<= n 1024)
+                (fx>= k 1) (fx< k n) (fx>= d 1) (fx< d n) (num/finite? ridge) (f64> ridge 0.0)
+                (not (f64> ridge 1.0))))
+      (r/Err "manifold: invalid LLE dimensions or ridge")
+      (match (m/manifold-squared-distances x n features lim)
+        ((r/Err e) (r/Err e))
+        ((r/Ok sq)
+         (match (m/manifold-neighbors sq n k lim)
+           ((r/Err e) (r/Err e))
+           ((r/Ok nn)
+            (let* ((a (sym-adjacency (fresh-adjacency nn n k) n 0 1 nil))
+                   (count (visit a n (list 0) (i32-vec-set (i32-vec-make n 0) 0 1) 1)))
+              (if (fx= n count) (lle-gram sq nn n k d ridge 0 (f64-vec-make (fx* n n) 0.0))
+                (r/Err "manifold: disconnected LLE graph")))))))))
+
+  ;; Counts agreements using actual equality, not numeric ranges of cluster labels.
+  (def- ari-count ((a i32-vec) (b i32-vec) (n i64) (i i64) (j i64) (aa i64) (bb i64) (ab i64)) -> f64
+    (cond ((fx= i n)
+           (if (and (fx= aa bb) (fx= aa ab)) 1.0
+             (let* ((p (fx/ (fx* n (fx- n 1)) 2)) (ex (fx* aa bb))
+                    (num (fx* 2 (fx- (fx* ab p) ex))) (den (fx- (fx* (fx+ aa bb) p) (fx* 2 ex))))
+               (f64/ (f64 num) (f64 den)))))
+          ((fx= j n) (ari-count a b n (fx+ i 1) (fx+ i 2) aa bb ab))
+          (t (let ((a1 (fx= (i32-vec-ref a i) (i32-vec-ref a j))) (b1 (fx= (i32-vec-ref b i) (i32-vec-ref b j))))
+               (ari-count a b n i (fx+ j 1) (if a1 (fx+ aa 1) aa) (if b1 (fx+ bb 1) bb)
+                 (if (and a1 b1) (fx+ ab 1) ab))))))
+
+  ;; Adjusted Rand index is exactly 1 for the same partition, even after permutation of labels.
+  (def (manifold-ari a) ((labels i32-vec) (prediction i32-vec) (lim a)) -> (r/Result f64 str)
+    (match (m/manifold-budget lim)
+      ((r/Err e) (r/Err e))
+      ((r/Ok b)
+       (let ((n (len labels)))
+         (if (and (fx= n (len prediction)) (fx>= n 2) (fx<= n (at b 0)) (fx<= (fx* n n) (at b 1)))
+           (r/Ok (ari-count labels prediction n 0 1 0 0 0)) (r/Err "manifold: invalid ARI labels"))))))
+
+  ;; Inverts each input-distance permutation into one-based ranks.
+  (def- ranks ((nn i32-vec) (n i64) (k i64) (p i64) (out !i32-vec)) -> i32-vec
+    (if (fx= p (len nn)) out
+      (ranks nn n k (fx+ p 1) (i32-vec-set out (fx+ (fx* (fx/ p k) n) (i32-vec-ref nn p)) (fx+ 1 (fxmod p k))))))
+
+  ;; Charges only unexpected neighbors, by their excess reference-space rank over k.
+  (def- rank-penalty ((nn i32-vec) (rank i32-vec) (n i64) (k i64) (p i64) (s i64)) -> i64
+    (if (fx= p (len nn)) s
+      (let ((v (i32-vec-ref rank (fx+ (fx* (fx/ p k) n) (i32-vec-ref nn p)))))
+        (rank-penalty nn rank n k (fx+ p 1) (if (fx> v k) (fx+ s (fx- v k)) s)))))
+
+  ;; Measures the trustworthiness of an embedding with stable index ties and 1 <= k < n/2.
+  (def (manifold-trustworthiness a) ((x f64-vec) (y f64-vec) (n int) (dx int) (dy int) (k int) (lim a))
+    -> (r/Result f64 str)
+    (if (not (and (fixnump n) (fixnump dx) (fixnump dy) (fixnump k) (fx>= n 3) (fx<= n 5792)
+                (fx>= k 1) (fx< k n) (fx< (fx* 2 k) n)))
+      (r/Err "manifold: invalid trustworthiness neighborhood")
+      (match (m/manifold-squared-distances x n dx lim)
+        ((r/Err e) (r/Err e))
+        ((r/Ok sx)
+         (match (m/manifold-squared-distances y n dy lim)
+           ((r/Err e) (r/Err e))
+           ((r/Ok sy) (trust-core sx sy n k lim)))))))
+
+  ;; Compares embedded local neighborhoods with the full input neighbor rankings.
+  (def- (trust-core a) ((x f64-vec) (y f64-vec) (n i64) (k i64) (lim a)) -> (r/Result f64 str)
+    (match (m/manifold-neighbors x n (fx- n 1) lim)
+      ((r/Err e) (r/Err e))
+      ((r/Ok nx)
+       (match (m/manifold-neighbors y n k lim)
+         ((r/Err e) (r/Err e))
+         ((r/Ok ny)
+          (let* ((rank (ranks nx n (fx- n 1) 0 (i32-vec-make (fx* n n) 0)))
+                 (p (rank-penalty ny rank n k 0 0)) (base (fx* (fx* n k) (fx- (fx- (fx* 2 n) (fx* 3 k)) 1))))
+            (r/Ok (f64- 1.0 (f64/ (f64 (fx* p 2)) (f64 base))))))))))
+)
