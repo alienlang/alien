@@ -1,4 +1,4 @@
-;;; R77 regressions: diffuse rank decisions must ignore cancellation residue in the diffuse factor.
+;;; R77 regressions: diffuse rank decisions and noiseless innovations must ignore cancellation residue.
 (import result :as r)
 (import exp.ssm_kalman :as k)
 
@@ -48,9 +48,61 @@
 (def- observed-last ((n i64) (out !u8-vec) (i i64)) -> u8-vec
   (if (fx= i n) out (observed-last n (u8-vec-set out (fx+ n i) 1) (fx+ i 1))))
 
+;; Rebuilds binary64 fixture lanes from exact IEEE-754 bit patterns.
+(def- bits ((xs (list int)) (out !f64-vec) (i i64)) -> f64-vec
+  (if (null xs) out (bits (cdr xs) (f64-vec-set out i (bits->f64 (car xs))) (fx+ i 1))))
+
+;; Packs a bit-pattern list into an f64 vector of the same length.
+(def- lanes ((xs (list int))) -> f64-vec (bits xs (f64-vec-make (length xs) 0.0) 0))
+
+;; A deterministic pair observed without noise at t = 0, 2, 4: the third value is exactly predicted.
+;; The determined posterior must stay exactly zero across the gap instead of rescaling rounding noise.
+(def- noiseless-gap ((lim k/SsmLimits)) -> bool
+  (let* ((nan (f64/ 0.0 0.0)) (f (f64-vec-from-list (list -0.25 0.625 0.375 0.375)))
+         (h (f64-vec-from-list (list 1.0 0.0))) (zero (f64-vec-make 4 0.0))
+         (p0 (f64-vec-from-list (list 1.5625 1.125 1.125 0.8125))) (a (f64-vec-from-list (list -2.0 0.0))))
+    (match (k/ssm-model 2 1 f h zero (f64-vec-make 1 0.0) a p0 lim)
+      ((r/Err _) nil)
+      ((r/Ok m)
+       (and (r/err-p (k/ssm-kalman-filter m (f64-vec-from-list (list -2.5 nan 1.5 nan 1.5)) (u8-vec-from-list (list 1 0 1 0 1)) 5 lim))
+         (match (k/ssm-kalman-filter m (f64-vec-from-list (list -2.5 nan 1.5)) (u8-vec-from-list (list 1 0 1)) 3 lim)
+           ((r/Err _) nil)
+           ((r/Ok z) (f64< (fabs (f64- (at z 0) -168893.31584317324)) 1.0e-6))))))))
+
+;; Two noiseless channels pin both states each frame while Q excites only x2 (fuzz case, mixed units).
+(def- noiseless-process ((lim k/SsmLimits)) -> bool
+  (match (k/ssm-model 2 2 (lanes (list 4602678819172646912 13330654897016668160 14327076314572390400 4607182418800017408))
+           (lanes (list 13618885273168379904 3900117277302849536 4395513236313604096 0))
+           (lanes (list 0 0 0 6023845976584749056)) (f64-vec-make 4 0.0)
+           (lanes (list 4814348001659060224 14537619597151961088))
+           (lanes (list 5024046859308498944 5521413143156228096 5521413143156228096 6021594176771063808)) lim)
+    ((r/Err _) nil)
+    ((r/Ok m)
+     (r/err-p (k/ssm-kalman-filter m (lanes (list 4610560118520545280 13836183955189006336 4611686018427387904
+                                                13836183955189006336 13837309855095848960 13835058055282163712))
+                (u8-vec-make 6 1) 3 lim)))))
+
+;; Three diffuse pivots resolve a noiseless deterministic triple; the fourth value must be singular (fuzz case).
+(def- noiseless-diffuse ((lim k/SsmLimits)) -> bool
+  (match (k/ssm-model 3 1 (lanes (list 13821547256400052224 3062447746611937280 12637100554401611776 15370785528215502848
+                                   13817043656772681728 4960714989548601344 15008245758212177920 4237887249355636736
+                                   4598175219545276416))
+           (lanes (list 15366281928588132352 13821547256400052224 14181835226589691904)) (f64-vec-make 9 0.0)
+           (f64-vec-make 1 0.0) (lanes (list 3064699546425622528 13832806255468478464 13474770085092524032))
+           (lanes (list 1517994549400567808 12283567983653027840 11925531813277073408 12283567983653027840
+                    4609434218613702656 4245768548703535104 11925531813277073408 4245768548703535104 3888013853304291328)) lim)
+    ((r/Err _) nil)
+    ((r/Ok m)
+     (r/err-p (k/ssm-kalman-diffuse m
+                (lanes (list 1506454075355430912 3057944146984566784 11921028213649702912 3057944146984566784
+                         4609997168567123968 13471110910395285504 11921028213649702912 13471110910395285504 3889421228187844608))
+                (lanes (list 9221120237041090560 4616189618054758400 4615063718147915776 13833932155375321088 13830554455654793216))
+                (u8-vec-from-list (list 0 1 1 1 1)) 5 lim)))))
+
 ;; Prints each family independently so a before/after build proves every regression.
 (def main () -> str
-  (let* ((lim (k/ssm-default-limits)) (nan (f64/ 0.0 0.0))
+  (let* ((lim (k/ssm-default-limits))
+         (nan (f64/ 0.0 0.0))
          (a (annihilated lim (f64-vec-from-list (list 2.0 1.0)) (u8-vec-make 2 1) 2
               (vec -2.2776360958576163 1 (f64-vec-from-list (list -0.2602739726027397 -1.0410958904109588)))))
          (gap (annihilated lim (f64-vec-from-list (list 2.0 nan 1.0)) (u8-vec-from-list (list 1 0 1)) 3
@@ -59,6 +111,10 @@
                 (vec -2.087877066409334 1 (f64-vec-from-list (list 1.5 1.5)))))
          (three (common-factor lim 3 0.3333333333333333 (f64-vec-from-list (list nan nan nan 2.0 1.0 -0.5))
                   (vec -4.340148932947358 1
-                    (f64-vec-from-list (list 0.8333333333333334 0.8333333333333334 0.8333333333333334))))))
+                    (f64-vec-from-list (list 0.8333333333333334 0.8333333333333334 0.8333333333333334)))))
+         (ng (noiseless-gap lim))
+         (np (noiseless-process lim))
+         (nd (noiseless-diffuse lim)))
     (cat "SSM_R77 annihilated=" (str a) " annihilated-gap=" (str gap) " common-2=" (str two) " common-3=" (str three)
-      (if (and a gap two three) " SSM_R77_OK ALL_TESTS_PASSED" ""))))
+      " noiseless-gap=" (str ng) " noiseless-process=" (str np) " noiseless-diffuse=" (str nd)
+      (if (and a gap two three ng np nd) " SSM_R77_OK ALL_TESTS_PASSED" ""))))
