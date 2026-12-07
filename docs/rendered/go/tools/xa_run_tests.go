@@ -2867,6 +2867,8 @@ func xrtToolShardFiles(repoRoot any) any {
 // local
 func xrtFmtCheckBenchFiles() any {
 	return []any{
+		"bench/echem_battery/alien_arm.aln",
+		"bench/echem_battery/run.aln",
 		"bench/power_grid/alien_arm.aln",
 		"bench/power_grid/run.aln",
 		"bench/astro_ephem/alien_arm.aln",
@@ -3101,6 +3103,9 @@ func xrtFmtCheckBenchFiles() any {
 // local
 func xrtFmtCheckTestFiles() any {
 	return []any{
+		"tests/exp_echem_battery_test.aln",
+		"tests/exp_echem_battery_edge_test.aln",
+		"tests/exp_echem_battery_review_test.aln",
 		"tests/exp_power_grid_test.aln",
 		"tests/exp_power_grid_edge_test.aln",
 		"tests/exp_power_grid_review_test.aln",
@@ -4260,6 +4265,14 @@ func xrtWave1ExpJobsA(repo any, envS any, wd any) any {
 // local
 func xrtWave1ExpJobsB(repo any, envS any, wd any) any {
 	return []any{
+		xrtCmdJob(
+			"exp-echem-battery-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"echem_battery"}),
+			envS,
+			wd,
+			nil,
+		),
 		xrtCmdJob(
 			"exp-sph-xpbd-test",
 			"",

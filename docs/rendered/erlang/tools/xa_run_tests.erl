@@ -2737,6 +2737,8 @@ xrt_tool_shard_files(RepoRoot) ->
 % local
 xrt_fmt_check_bench_files() ->
     [
+        "bench/echem_battery/alien_arm.aln",
+        "bench/echem_battery/run.aln",
         "bench/power_grid/alien_arm.aln",
         "bench/power_grid/run.aln",
         "bench/astro_ephem/alien_arm.aln",
@@ -2970,6 +2972,9 @@ xrt_fmt_check_bench_files() ->
 % local
 xrt_fmt_check_test_files() ->
     [
+        "tests/exp_echem_battery_test.aln",
+        "tests/exp_echem_battery_edge_test.aln",
+        "tests/exp_echem_battery_review_test.aln",
         "tests/exp_power_grid_test.aln",
         "tests/exp_power_grid_edge_test.aln",
         "tests/exp_power_grid_review_test.aln",
@@ -4117,6 +4122,14 @@ xrt_wave1_exp_jobs_a(Repo, EnvS, Wd) ->
 % local
 xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
     [
+        xrt_cmd_job(
+            "exp-echem-battery-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["echem_battery"]),
+            EnvS,
+            Wd,
+            nil
+        ),
         xrt_cmd_job(
             "exp-sph-xpbd-test",
             "",
