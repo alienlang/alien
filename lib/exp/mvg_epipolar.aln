@@ -141,7 +141,7 @@
                   (f64* b6 inv-n) (f64* b7 inv-n) (f64* b8 inv-n)))))))
 
   ;; Computes a three-by-three inverse from its cofactors with zero temporary row allocations.
-  (def- inverse3 ((a f64-vec)) -> (r/Option f64-vec)
+  (def- cofactor-inverse ((a f64-vec)) -> (r/Option f64-vec)
     (let* ((a0 (v a 0)) (a1 (v a 1)) (a2 (v a 2)) (a3 (v a 3)) (a4 (v a 4)) (a5 (v a 5))
            (a6 (v a 6)) (a7 (v a 7)) (a8 (v a 8))
            (p0 (f64- (f64* a4 a8) (f64* a5 a7))) (p1 (f64- (f64* a5 a6) (f64* a3 a8))) (p2 (f64- (f64* a3 a7) (f64* a4 a6)))
@@ -154,6 +154,108 @@
                         (f64* p1 id) (f64* q1 id) (f64* s1 id)
                         (f64* p2 id) (f64* q2 id) (f64* s2 id))))
           (if (finite9? b) (r/Some b) (r/None))))))
+
+  ;; Returns e with |x| * 2^e in [1, 2) for a positive finite x, stepping by exact powers of two.
+  (def- binade ((x f64) (e i64)) -> i64
+    (cond
+      ((not (f64< x 4294967296.0)) (binade (f64* x 2.3283064365386963e-10) (fx- e 32)))
+      ((not (f64< x 2.0)) (binade (f64* x 0.5) (fx- e 1)))
+      ((f64< x 2.3283064365386963e-10) (binade (f64* x 4294967296.0) (fx+ e 32)))
+      ((f64< x 1.0) (binade (f64* x 2.0) (fx+ e 1)))
+      (t e)))
+
+  ;; Multiplies x by 2^e, exactly unless the product leaves the normal range, in representable power-of-two steps.
+  (def- scale2 ((x f64) (e i64)) -> f64
+    (cond
+      ((fx> e 960) (scale2 (f64* x (lc/pow2-f64 960)) (fx- e 960)))
+      ((fx< e -960) (scale2 (f64* x (lc/pow2-f64 -960)) (fx+ e 960)))
+      (t (f64* x (lc/pow2-f64 e)))))
+
+  ;; Largest magnitude among lanes i, i+k and i+2k: a row for k = 1, a column for k = 3.
+  (def- max3 ((a f64-vec) (i i64) (k i64)) -> f64
+    (let ((x (absf-m (v a i)))
+          (y (absf-m (v a (fx+ i k))))
+          (z (absf-m (v a (fx+ i (fx* 2 k))))))
+      (cond
+        ((f64> x y) (if (f64> x z) x z))
+        ((f64> y z) y)
+        (t z))))
+
+  ;; Scales entry (i, j) of a 3x3 matrix by 2^(r_i + c_j).
+  (def- scale-rc ((a f64-vec) (r0 i64) (r1 i64) (r2 i64) (c0 i64) (c1 i64) (c2 i64)) -> f64-vec
+    (vec9 (scale2 (v a 0) (fx+ r0 c0)) (scale2 (v a 1) (fx+ r0 c1)) (scale2 (v a 2) (fx+ r0 c2))
+      (scale2 (v a 3) (fx+ r1 c0)) (scale2 (v a 4) (fx+ r1 c1)) (scale2 (v a 5) (fx+ r1 c2))
+      (scale2 (v a 6) (fx+ r2 c0)) (scale2 (v a 7) (fx+ r2 c1)) (scale2 (v a 8) (fx+ r2 c2))))
+
+  ;; Selects the exponent of index 0, 1 or 2.
+  (def- pick ((i i64) (a i64) (b i64) (c i64)) -> i64 (cond ((fx= i 0) a) ((fx= i 1) b) (t c)))
+
+  ;; Largest unscaled exponent c_i + r_j + floor(log2 |q_ij|) over the nonzero entries of a balanced inverse q, so
+  ;; unscaling by it puts the largest entry of D_c q D_r in [1, 2) whatever the size of the entry at the argmax scales.
+  (def- top-exp ((q f64-vec) (c0 i64) (c1 i64) (c2 i64) (r0 i64) (r1 i64) (r2 i64) (i i64) (k i64)) -> i64
+    (if (fx= i 9) k
+      (let ((x (absf-m (v q i))))
+        (top-exp q c0 c1 c2 r0 r1 r2 (fx+ i 1)
+          (if (not (f64> x 0.0)) k
+            (let ((e (fx- (fx+ (pick (fx/ i 3) c0 c1 c2) (pick (fxmod i 3) r0 r1 r2)) (binade x 0))))
+              (if (fx> e k) e k)))))))
+
+  ;; True when no entry of a 3x3 matrix is subnormal or zero (the fast path of the representability check).
+  (def- all-normal? ((h f64-vec) (i i64)) -> bool
+    (or (fx= i 9) (and (not (f64< (absf-m (v h i)) 2.2250738585072014e-308)) (all-normal? h (fx+ i 1)))))
+
+  ;; Exponent floor(log2 |x|) of a nonzero transfer entry in column j plus the exponent w of its input coordinate
+  ;; scale for j < 2, so entries compare by their contribution at the data rather than by their raw size.
+  (def- wexp ((x f64) (j i64) (w i64)) -> i64 (fx- (if (fx< j 2) w 0) (binade (absf-m x) 0)))
+
+  ;; Largest weighted exponent among the nonzero entries of row i (lo when the row is zero).
+  (def- row-wmax ((raw f64-vec) (i i64) (j i64) (w i64) (lo i64)) -> i64
+    (if (fx= j 3) lo
+      (let ((x (v raw (fx+ (fx* 3 i) j))))
+        (row-wmax raw i (fx+ j 1) w (if (f64= x 0.0) lo (let ((e (wexp x j w))) (if (fx> e lo) e lo)))))))
+
+  ;; True when every entry of the unit-scaled transfer m that lost precision to underflow (subnormal or zero) has
+  ;; an error, at most its unscaled size and at most 2^top (one subnormal ulp of m in raw units), below 2^-40 of its
+  ;; row's largest term at input scale 2^w, judged on the finite unscaled raw.
+  (def- kept? ((m f64-vec) (raw f64-vec) (w i64) (top i64) (i i64)) -> bool
+    (or (fx= i 9)
+      (let ((x (v raw i)))
+        (and (or (not (f64< (absf-m (v m i)) 2.2250738585072014e-308)) (f64= x 0.0)
+               (let ((e (fx- 0 (binade (absf-m x) 0))))
+                 (fx< (fx+ (if (fx< e top) e top) (if (fx< (fxmod i 3) 2) w 0))
+                   (fx- (row-wmax raw (fx/ i 3) 0 w -100000) 40))))
+          (kept? m raw w top (fx+ i 1))))))
+
+  ;; Checks kept? with the error bound of a unit-scaled matrix (largest entry below 4) of the finite nonzero raw.
+  (def- range-kept? ((m f64-vec) (raw f64-vec) (w i64)) -> bool
+    (let ((s (maxabs raw)))
+      (and (f64> s 0.0) (kept? m raw w (fx- -1072 (binade s 0)) 0))))
+
+  ;; Inverts the row- then column-equilibrated matrix and unscales relative to the largest exponent of the true
+  ;; inverse (largest entry in [1, 2)), so a transfer between extreme pixel scales keeps a positive multiple of its
+  ;; inverse.
+  (def- balanced-inverse ((a f64-vec) (r0 i64) (r1 i64) (r2 i64)) -> (r/Option f64-vec)
+    (let* ((b (scale-rc a r0 r1 r2 0 0 0)) (n0 (max3 b 0 3)) (n1 (max3 b 1 3)) (n2 (max3 b 2 3)))
+      (if (not (and (f64> n0 0.0) (f64> n1 0.0) (f64> n2 0.0))) (r/None)
+        (let ((c0 (binade n0 0)) (c1 (binade n1 0)) (c2 (binade n2 0)))
+          (match (cofactor-inverse (scale-rc b 0 0 0 c0 c1 c2))
+            ((r/None) (r/None))
+            ((r/Some q)
+             (let* ((k (top-exp q c0 c1 c2 r0 r1 r2 0 -100000))
+                    (e (scale-rc q (fx- c0 k) (fx- c1 k) (fx- c2 k) r0 r1 r2)))
+               (if (and (fx> k -100000) (finite9? e)) (r/Some e) (r/None)))))))))
+
+  ;; Computes a three-by-three inverse, or for a finite matrix whose cofactor determinant under- or overflows a
+  ;; positive power-of-two multiple of it; its caller uses it projectively (invertibility and backward transfer).
+  (def- inverse3 ((a f64-vec)) -> (r/Option f64-vec)
+    (let ((c (cofactor-inverse a)))
+      (match c
+        ((r/Some _) c)
+        ((r/None)
+         (let ((m0 (max3 a 0 1)) (m1 (max3 a 3 1)) (m2 (max3 a 6 1)))
+           (if (and (finite9? a) (f64> m0 0.0) (f64> m1 0.0) (f64> m2 0.0))
+             (balanced-inverse a (binade m0 0) (binade m1 0) (binade m2 0))
+             (r/None)))))))
 
   ;; Returns the centroid of bounded, prescaled image observations with BCE.
   (def- center ((a f64-vec) (s f64) (i i64) (n i64) (x f64) (y f64)) -> (values f64 f64)
@@ -626,12 +728,33 @@
                        (f64+ (f64+ (f64* q1 q1) (f64* q2 q2)) (f64+ (f64* s0 s0) (f64+ (f64* s1 s1) (f64* s2 s2)))))))
       (f64> (f64* d d) (f64* 1.0e-24 (f64* h2 adj2)))))
 
+  ;; Exponent floor(log2 s) of a frame's input coordinate scale.
+  (def- scale-exp ((f Frame)) -> i64 (fx- 0 (binade (frame-pre f) 0)))
+
+  ;; True when the unit-scaled backward transfer e lost no significant entry, judged on the representable unscaled
+  ;; inverse T_a^-1 q^-1 T_b (up to scale) at the second image's coordinate scale.
+  (def- inverse-kept? ((e f64-vec) (q f64-vec) (fa Frame) (fb Frame)) -> bool
+    (match (cofactor-inverse q)
+      ((r/None) nil)
+      ((r/Some qi)
+       (let ((raw (mul3 (sim fa t) (mul3 qi (sim fb nil)))))
+         (and (finite9? raw) (range-kept? e raw (scale-exp fb)))))))
+
   ;; Denormalizes only after checking the dimensionless condition; returns both H and H^-1 to avoid double inversion.
+  ;; Fails closed when the unit-scaled pixel-frame matrix or its inverse would lose a significant entry to the f64 range.
   (def- finish-h-pair ((q f64-vec) (fa Frame) (fb Frame)) -> (r/Result (pair f64-vec f64-vec) str)
     (if (not (conditioned-h? q)) (r/Err "mvg: singular homography")
-      (match (unit-matrix (mul3 (sim fb t) (mul3 q (sim fa nil))))
-        ((r/Err msg) (r/Err msg))
-        ((r/Ok h) (match (inverse3 h) ((r/Some hi) (r/Ok (cons h hi))) ((r/None) (r/Err "mvg: singular homography")))))))
+      (let ((raw (mul3 (sim fb t) (mul3 q (sim fa nil)))))
+        (match (unit-matrix raw)
+          ((r/Err msg) (r/Err msg))
+          ((r/Ok h)
+           (if (not (or (all-normal? h 0) (range-kept? h raw (scale-exp fa))))
+             (r/Err "mvg: homography exceeds the f64 range")
+             (match (inverse3 h)
+               ((r/None) (r/Err "mvg: singular homography"))
+               ((r/Some hi)
+                (if (or (all-normal? hi 0) (inverse-kept? hi q fa fb)) (r/Ok (cons h hi))
+                  (r/Err "mvg: homography exceeds the f64 range"))))))))))
 
   ;; Returns the denormalized projective matrix and its reverse map (H^-1 or F^T), or a degeneracy error.
   (def- fit-frames-pair ((a f64-vec) (b f64-vec) (fa Frame) (fb Frame) (hom bool)) -> (r/Result (pair f64-vec f64-vec) str)
@@ -859,15 +982,34 @@
              ((o8 !f64-vec) (f64-vec-set o7 (fx+ (fx* 3 rows) r1) (f64- (f64* w p11) (v ps (fx+ p 7))))))
         (tri-design-cm ps xy rows (fx+ i 2) o8))))
 
-  ;; Executes DLT for internally bounded inputs, rejecting the plane at infinity.
+  ;; Exponent d rebalancing the homogeneous column (lanes [p, n), largest magnitude mw) of a lent column-major
+  ;; triangulation design against its point columns (lanes [0, p), mx) when the world unit is more than 2^30 away from
+  ;; the camera scale (0 otherwise, keeping the unbalanced design for ordinary scenes).
+  (def- tri-shift ((a &f64-vec) (i i64) (p i64) (n i64) (mx f64) (mw f64)) -> i64
+    (cond
+      ((fx< i p) (tri-shift a (fx+ i 1) p n (let ((x (absf-m (v a i)))) (if (f64> x mx) x mx)) mw))
+      ((fx< i n) (tri-shift a (fx+ i 1) p n mx (let ((x (absf-m (v a i)))) (if (f64> x mw) x mw))))
+      ((not (and (f64> mx 0.0) (f64> mw 0.0) (finite-m mx) (finite-m mw))) 0)
+      (t (let ((d (fx- (binade mw 0) (binade mx 0)))) (if (or (fx> d 30) (fx< d -30)) d 0)))))
+
+  ;; Scales lanes [i, n) of a unique design by 2^d in place; d = 0 returns it untouched.
+  (def- tri-balance! ((a !f64-vec) (d i64) (i i64) (n i64)) -> !f64-vec
+    (if (or (fx= d 0) (fx>= i n)) a
+      (let ((x (scale2 (v a i) d)))
+        (tri-balance! (f64-vec-set a i x) d (fx+ i 1) n))))
+
+  ;; Executes DLT for internally bounded inputs, rejecting the plane at infinity. Column balancing by an exact power
+  ;; of two makes the nullspace and infinity tests independent of the world unit (the images of a scene and of the
+  ;; same scene in units 2^k smaller are identical), so only parallax relative to the camera scale decides.
   (def- tri-fit ((ps f64-vec) (xy f64-vec)) -> (r/Result f64-vec str)
-    (let ((rows (len xy)))
-      (match (nullspace-cm (tri-design-cm ps xy rows 0 (f64-vec-make (fx* 4 rows) 0.0)) rows 4)
+    (let* ((rows (len xy)) ((a !f64-vec) (tri-design-cm ps xy rows 0 (f64-vec-make (fx* 4 rows) 0.0)))
+           (d (tri-shift a 0 (fx* 3 rows) (fx* 4 rows) 0.0 0.0)) (e (fx- 0 d)))
+      (match (nullspace-cm (tri-balance! a d (fx* 3 rows) (fx* 4 rows)) rows 4)
         ((r/Err msg) (r/Err msg))
         ((r/Ok x)
          (let ((w (v x 3)) (xyz2 (dot3 x 0 x 0)))
            (if (not (f64> (f64* w w) (f64* 1.0e-24 xyz2))) (r/Err "mvg: point at infinity")
-             (let ((p (vec3 (f64/ (v x 0) w) (f64/ (v x 1) w) (f64/ (v x 2) w))))
+             (let ((p (vec3 (scale2 (f64/ (v x 0) w) e) (scale2 (f64/ (v x 1) w) e) (scale2 (f64/ (v x 2) w) e))))
                (if (lc/f64-vec-all-finite-p p) (r/Ok p) (r/Err "mvg: point at infinity")))))))))
 
   ;; Raw homogeneous projection used both for cheirality and reprojection derivatives.

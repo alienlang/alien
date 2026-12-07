@@ -151,13 +151,14 @@
       (mvgcamera-k1 k) (mvgcamera-k2 k) (mvgcamera-p1 k) (mvgcamera-p2 k) (mvgcamera-k3 k)))
 
   ;; Zero-alloc fused Newton + backtracking distortion inverse over cam9 writing directly into out[i..i+1].
-  ;; Reuses the trial distortion/Jacobian on accepted steps so each Newton iteration evaluates distort once.
+  ;; Reuses the trial distortion/Jacobian on accepted steps so each Newton iteration evaluates distort once. Like
+  ;; undistort-xy it keeps only principal-branch roots, checked once all are found so the Newton trips stay unchanged.
   (def- rays-newton ((cam f64-vec) (xy f64-vec) (i i64) (end i64) (phase i64)
                      (u f64) (w f64) (x f64) (y f64) (dx f64) (dy f64) (cost f64) (scale f64)
                      (trials i64) (left i64) (out !f64-vec)) -> (r/Option f64-vec)
     (cond
       ((fx= phase 0)
-       (if (fx>= i end) (r/Some out)
+       (if (fx>= i end) (if (principal-rays? (v cam 4) (v cam 5) (v cam 8) out 0 end) (r/Some out) (r/None))
          (let ((u0 (f64/ (f64- (v xy i) (v cam 2)) (v cam 0)))
                (w0 (f64/ (f64- (v xy (fx+ i 1)) (v cam 3)) (v cam 1))))
            (if (and (finite-m u0) (finite-m w0))
@@ -275,10 +276,56 @@
             (undistort-loop k u w a b (fx- left 1))
             (backtrack k u w x y dx dy cost (f64* scale 0.5) (fx- trials 1) left))))))
 
-  ;; Removes focal length, principal point and Brown-Conrady distortion with zero allocations.
+  ;; Radial slope d(r rad(r^2))/dr at t = u s divided by m, for u in [0, 1]: 1/m + u (a + u (b/2 + u c/3)), where
+  ;; (a, b, c) are the slope-derivative coefficients (3 k1 s, 10 k2 s^2, 21 k3 s^3) divided by m >= 0.5.
+  (def- unit-slope ((m f64) (a f64) (b f64) (c f64) (u f64)) -> f64
+    (f64+ (f64/ 1.0 m) (f64* u (f64+ a (f64* u (f64+ (f64* 0.5 b) (f64* u (f64/ c 3.0))))))))
+
+  ;; True when the stationary point u0 lies outside (0, 1) or the slope there is positive; NaN fails closed.
+  (def- slope-ok-at? ((m f64) (a f64) (b f64) (c f64) (u0 f64)) -> bool
+    (or (f64<= u0 0.0) (f64<= 1.0 u0) (f64> (unit-slope m a b c u0) 0.0)))
+
+  ;; True when the slope is positive at u = 1 and at the stationary points inside (0, 1) of the unit-normalized
+  ;; quadratic derivative a + b u + c u^2, whose discriminant lies in [-4, 5] (stable quadratic roots).
+  (def- unit-monotone? ((m f64) (a f64) (b f64) (c f64)) -> bool
+    (and (f64> (unit-slope m a b c 1.0) 0.0)
+      (cond
+        ((f64= c 0.0) (or (f64= b 0.0) (slope-ok-at? m a b c (f64/ (f64- 0.0 a) b))))
+        (t (let ((disc (f64- (f64* b b) (f64* 4.0 (f64* a c)))))
+             (or (f64< disc 0.0)
+               (let* ((r (f64sqrt disc)) (h (f64* -0.5 (if (f64< b 0.0) (f64- b r) (f64+ b r)))))
+                 (and (slope-ok-at? m a b c (f64/ h c)) (or (f64= h 0.0) (slope-ok-at? m a b c (f64/ a h)))))))))))
+
+  ;; True when the radial slope 1 + 3 k1 t + 5 k2 t^2 + 7 k3 t^3 is positive on all of [0, s], checked on the
+  ;; dimensionless u = t / s: a largest derivative coefficient below 0.5 keeps the slope above 1/12, otherwise the
+  ;; coefficients are normalized by it, so no intermediate can overflow or underflow; nonfinite terms fail closed.
+  (def- radial-monotone? ((k1 f64) (k2 f64) (k3 f64) (s f64)) -> bool
+    (let* ((a (f64* 3.0 (f64* k1 s)))
+           (b (f64* 10.0 (f64* (f64* k2 s) s)))
+           (c (f64* 21.0 (f64* (f64* (f64* k3 s) s) s)))
+           (x (absf-m a)) (y (absf-m b)) (z (absf-m c))
+           (m (cond ((f64> x y) (if (f64> x z) x z)) ((f64> y z) y) (t z))))
+      (cond
+        ((not (and (finite-m s) (finite-m a) (finite-m b) (finite-m c))) nil)
+        ((f64< m 0.5) t)
+        (t (unit-monotone? m (f64/ a m) (f64/ b m) (f64/ c m))))))
+
+  ;; True when every root in the lent buffer uv[i..n) of the fused loop lies on the principal branch (radial-monotone?).
+  (def- principal-rays? ((k1 f64) (k2 f64) (k3 f64) (uv &f64-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+      (and (radial-monotone? k1 k2 k3 (f64+ (sq (v uv i)) (sq (v uv (fx+ i 1)))))
+        (principal-rays? k1 k2 k3 uv (fx+ i 2) n))))
+
+  ;; Removes focal length, principal point and Brown-Conrady distortion with zero allocations. A root is accepted only
+  ;; on the principal branch: a positive Jacobian alone also admits outer branches where a high-order term turns the
+  ;; radial map back up.
   (def- undistort-xy ((k MvgCamera) (x f64) (y f64)) -> (values bool f64 f64)
     (let ((u (f64/ (f64- x (mvgcamera-cx k)) (mvgcamera-fx k))) (w (f64/ (f64- y (mvgcamera-cy k)) (mvgcamera-fy k))))
-      (if (and (finite-m u) (finite-m w)) (undistort-loop k u w u w 40) (values nil 0.0 0.0))))
+      (if (not (and (finite-m u) (finite-m w))) (values nil 0.0 0.0)
+        (bind (ok ux uy) (undistort-loop k u w u w 40)
+          (if (and ok (radial-monotone? (mvgcamera-k1 k) (mvgcamera-k2 k) (mvgcamera-k3 k) (f64+ (sq ux) (sq uy))))
+            (values t ux uy)
+            (values nil 0.0 0.0))))))
 
   ;; Returns uncalibrated ray coordinates (x/z,y/z) for a measured pixel.
   (def (mvg-undistort a) ((camera a) (x f64) (y f64)) -> (r/Result f64-vec str)
