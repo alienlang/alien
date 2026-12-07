@@ -43,7 +43,6 @@
 (import exp.dw.multimodal)
 (import exp.ml.gpu_ir)
 (import exp.dw.gpu_kernels)
-(import exp.dw.gpu_plan)
 (import exp.dw.codec_iceberg)
 (import exp.dw.db_bridge)
 (import exp.search)
@@ -1762,12 +1761,12 @@
                       (check-gpu-kernel-ptx (exp.dw.gpu_kernels/dw-gpu-win-tile-prefix-f64-kernel))
                       (check-gpu-kernel-ptx (exp.dw.gpu_kernels/dw-gpu-dict-filter-hist-kernel))
                       (check-gpu-kernel-ptx (exp.dw.gpu_kernels/dw-gpu-mlp-fwd-bwd-f32-kernel))
-                      (equal (exp.dw.gpu_plan/dw-gpu-plan-route
+                      (equal (exp.dw.gpu_kernels/dw-gpu-plan-route
                                (exp.dw.plan/PlanHashAgg (exp.dw.plan/PlanScan "t" (pvec-empty) nil)
                                                         (pvec-empty)
                                                         (pvec-push (pvec-empty) (exp.dw.aql/aql-count-distinct 0 "cd"))))
                              "gpu_hll")
-                      (equal (exp.dw.gpu_plan/dw-gpu-plan-route
+                      (equal (exp.dw.gpu_kernels/dw-gpu-plan-route
                                (exp.dw.plan/PlanWindow (exp.dw.plan/PlanScan "t" (pvec-empty) nil) (pvec-empty)))
                              "gpu_win"))))
     (check "w7-alnr-spill-gpu-ml" (and alnr-ok http-ok hagg-ok gpu-ok))))
@@ -1975,8 +1974,37 @@
                          (match (exp.dw.sql_render/dw-render-query (exp.dw.sql_render/DialectPostgres) cat0 (exp.dw.aql/dwaqlbound-plan b1))
                            ((result/Ok r1) (fx> (len (exp.dw.sql_render/renderedsql-sql r1)) 30))
                            ((result/Err _) nil)))
-                        ((result/Err _) nil)))))
-    (check "w8a-aql-cte-win-setop-fused" (and flt-ok flt-cnt-ok cte-ok set-ok j2k-ok ren-ok))))
+                        ((result/Err _) nil))))
+         ;; 6. Codex adversarial hardening: window F32 SUM, window i61 overflow, CAST(str AS f64) error, semi-join residual _l/_r!
+         (sc-s (match (exp.dw.schema/dw-make-schema "s"
+                        (exp.dw.schema/dw-pvec-from-list
+                          (list (exp.dw.schema/make-dwcoldef "k" (exp.dw.schema/DwI64) nil)
+                                (exp.dw.schema/make-dwcoldef "f" (exp.dw.schema/DwF32) nil)
+                                (exp.dw.schema/make-dwcoldef "txt" (exp.dw.schema/DwStrView) nil)))
+                        (pvec-empty))
+                 ((result/Ok s0) s0) ((result/Err _) (error "w8a sc-s"))))
+         (ts (exp.dw.column/dw-build-table-from-rows sbbf-t sc-s
+               (exp.dw.schema/dw-pvec-from-list
+                 (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValF32 1.5) (exp.dw.schema/DwValStr "bad")))
+                       (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValF32 2.5) (exp.dw.schema/DwValStr "num")))))
+               0))
+         (cats (map-put cat0 "s" ts))
+         (f32-win-ok (match (exp.dw.aql/dw-aql-query cfg cats "(query :from s :window ((as (sum f :partition (k)) sf)))")
+                       ((result/Ok qr)
+                        (let ((rs (exp.dw.aql/dwaqlresult-rows qr)))
+                          (and (fx= (length rs) 2)
+                               (match (pvec-ref (car rs) 3) ((exp.dw.schema/DwValF64 v) (f64= v 1.5)) (_ nil)))))
+                       ((result/Err _) nil)))
+         (cast-err-ok (result/err-p (exp.dw.aql_exec_par/dw-aql-exec-par 2 cfg cats "(query :from s :select ((sum (cast txt f64))))")))
+         (semi-qual-ok (match (exp.dw.aql/dw-aql-parse-plan cat0
+                                "(query :from a :join ((semi (as a a2) :on (and (= a.k0 a2.k0) (> a.x a2.x)))) :select (k0))")
+                         ((result/Ok b2)
+                          (match (exp.dw.sql_render/dw-render-query (exp.dw.sql_render/DialectDuckDb) cat0 (exp.dw.aql/dwaqlbound-plan b2))
+                            ((result/Ok r2) (and (fx>= (string-find (exp.dw.sql_render/renderedsql-sql r2) "_l.x" 0) 0)
+                                                 (fx>= (string-find (exp.dw.sql_render/renderedsql-sql r2) "_r.x" 0) 0)))
+                            ((result/Err _) nil)))
+                         ((result/Err _) nil))))
+    (check "w8a-aql-cte-win-setop-fused" (and flt-ok flt-cnt-ok cte-ok set-ok j2k-ok ren-ok f32-win-ok cast-err-ok semi-qual-ok))))
 
 ;; Suite 23: Wave 8B Direct-on-Disk Parquet Pushdown (Footer-Only Metadata, Row-Group Min/Max Pruning,
 ;; Byte-Range Column Projection, Batched io_uring Scan, Fused Worker-Local Eval & DwAqlSession query-parquet!)
@@ -2077,8 +2105,12 @@
                        (and (not (null rs))
                             (match (pvec-ref (car rs) 0) ((exp.dw.schema/DwValI64 n) (fx= n 200)) (_ nil)))))
                     ((result/Err _) nil)))
+         ;; 5. Column-free projection (SELECT 1) preserves surviving row count over Parquet!
+         (colfree-ok (match (exp.dw.parquet_scan/dw-parquet-query-file-stats 4 cfg fp "li" "(query :from li :select (1))")
+                       ((result/Ok pr) (fx= (length (exp.dw.aql/dwaqlresult-rows (car pr))) 1200))
+                       ((result/Err _) nil)))
          (_rm (xa-try (lambda () (sys-unlink fp)))))
-    (check "w8b-parquet-pushdown-uring" (and meta-ok prune-ok q1-ok sess-ok))))
+    (check "w8b-parquet-pushdown-uring" (and meta-ok prune-ok q1-ok sess-ok colfree-ok))))
 
 ;; Run all M1a..M3 + Wave 5A..5E + Wave 6 + Wave 7 + Wave 8A-8B verification suites.
 (def main () -> i64 (!io !fs !fs-ro !actors !try)

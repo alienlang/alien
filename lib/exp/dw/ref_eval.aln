@@ -271,48 +271,69 @@
       ((fx< j no) (build-win-sort-keys pcs oks i np (fx+ j 1) no (pvec-push acc (pvec-ref oks j))))
       (t acc)))
 
+  ;; Exact value-order peer comparison matching sort order (handles I64 2^53 == F64 2^53.0 and NULL == NULL!).
   (def- rows-peer-eq-p ((a (pvec s/DwVal)) (b (pvec s/DwVal)) (oks (pvec p/DwSortKey)) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
-      (t (let ((ci (p/dwsortkey-col (pvec-ref oks i))))
-           (if (not (equal (val-canon-key (pvec-ref a ci)) (val-canon-key (pvec-ref b ci))))
-             nil
-             (rows-peer-eq-p a b oks (fx+ i 1) n))))))
+      (t (let* ((ci (p/dwsortkey-col (pvec-ref oks i)))
+                (va (pvec-ref a ci)) (vb (pvec-ref b ci))
+                (na (s/dw-val-null-p va)) (nb (s/dw-val-null-p vb))
+                (eq-p (if (and na nb) t (if (or na nb) nil (fx= (s/dw-val-cmp va vb) 0)))))
+           (if (not eq-p) nil (rows-peer-eq-p a b oks (fx+ i 1) n))))))
 
   (def- val-as-f64 ((v s/DwVal)) -> (? f64)
     (match v
       ((s/DwValI32 x) (f64 x))
       ((s/DwValI64 x) (f64 x))
+      ((s/DwValF32 x) x)
       ((s/DwValF64 x) x)
       ((s/DwValDec64 m _) (f64 m))
       (_ nil)))
 
+  ;; Checked window frame aggregation: exact IntSum117 with overflow check for integer WinSum, f64 for floats/Avg!
   (def- eval-frame-agg ((op p/DwWinOp) (part (pvec (pvec s/DwVal))) (col i64) (lo i64) (hi i64)
-                        (i i64) (cnt i64) (acc-f f64) (best s/DwVal)) -> s/DwVal
+                        (i i64) (cnt i64) (all-int bool) (isum s/IntSum117) (acc-f f64) (best s/DwVal))
+                       -> (res/Result s/DwVal s/DwErr)
     (if (fx> i hi)
       (match op
-        (p/WinSum (if (fx= cnt 0) (s/DwValNull) (s/DwValF64 (s/dw-f64-canon acc-f))))
-        (p/WinAvg (if (fx= cnt 0) (s/DwValNull) (s/DwValF64 (s/dw-f64-canon (f64/ acc-f (f64 cnt))))))
-        (_ best))
+        (p/WinSum
+         (if (fx= cnt 0) (res/Ok (s/DwValNull))
+           (if all-int
+             (let ((mv (s/dw-isum-finalize isum)))
+               (cond
+                 ((null mv) (res/Ok (s/DwValNull)))
+                 ((fixnump mv) (res/Ok (s/DwValI64 (fx+ mv 0))))
+                 (t (res/Err (s/DwErrOverflow "window integer SUM exceeds 61-bit fixnum range")))))
+             (res/Ok (s/DwValF64 (s/dw-f64-canon acc-f))))))
+        (p/WinAvg (res/Ok (if (fx= cnt 0) (s/DwValNull) (s/DwValF64 (s/dw-f64-canon (f64/ acc-f (f64 cnt)))))))
+        (_ (res/Ok best)))
       (let ((v (pvec-ref (pvec-ref part i) col)))
         (if (s/dw-val-null-p v)
-          (eval-frame-agg op part col lo hi (fx+ i 1) cnt acc-f best)
+          (eval-frame-agg op part col lo hi (fx+ i 1) cnt all-int isum acc-f best)
           (match op
             (p/WinMin
              (let ((b2 (if (or (s/dw-val-null-p best) (fx< (s/dw-val-cmp v best) 0)) v best)))
-               (eval-frame-agg op part col lo hi (fx+ i 1) (fx+ cnt 1) acc-f b2)))
+               (eval-frame-agg op part col lo hi (fx+ i 1) (fx+ cnt 1) all-int isum acc-f b2)))
             (p/WinMax
              (let ((b2 (if (or (s/dw-val-null-p best) (fx> (s/dw-val-cmp v best) 0)) v best)))
-               (eval-frame-agg op part col lo hi (fx+ i 1) (fx+ cnt 1) acc-f b2)))
+               (eval-frame-agg op part col lo hi (fx+ i 1) (fx+ cnt 1) all-int isum acc-f b2)))
             (_
-             (let ((mf (val-as-f64 v)))
-               (if (null mf)
-                 (eval-frame-agg op part col lo hi (fx+ i 1) cnt acc-f best)
-                 (eval-frame-agg op part col lo hi (fx+ i 1) (fx+ cnt 1) (f64+ acc-f mf) best)))))))))
+             (match v
+               ((s/DwValI32 x)
+                (eval-frame-agg op part col lo hi (fx+ i 1) (fx+ cnt 1) all-int
+                                (if all-int (s/dw-isum-add isum x) isum) (f64+ acc-f (f64 x)) best))
+               ((s/DwValI64 x)
+                (eval-frame-agg op part col lo hi (fx+ i 1) (fx+ cnt 1) all-int
+                                (if all-int (s/dw-isum-add isum x) isum) (f64+ acc-f (f64 x)) best))
+               (_
+                (let ((mf (val-as-f64 v)))
+                  (if (null mf)
+                    (eval-frame-agg op part col lo hi (fx+ i 1) cnt nil isum acc-f best)
+                    (eval-frame-agg op part col lo hi (fx+ i 1) (fx+ cnt 1) nil isum (f64+ acc-f mf) best)))))))))))
 
   (def- eval-win-part ((sp p/DwWinSpec) (part (pvec (pvec s/DwVal))) (i i64) (n i64)
-                       (rk i64) (drk i64) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
-    (if (fx>= i n) (reverse acc)
+                       (rk i64) (drk i64) (acc (list (pvec s/DwVal)))) -> (res/Result (list (pvec s/DwVal)) s/DwErr)
+    (if (fx>= i n) (res/Ok (reverse acc))
       (let* ((row (pvec-ref part i))
              (oks (p/dwwinspec-order-keys sp))
              (same-peer (and (fx> i 0) (rows-peer-eq-p (pvec-ref part (fx- i 1)) row oks 0 (pvec-len oks))))
@@ -320,16 +341,16 @@
              (drk1 (if (fx= i 0) 1 (if same-peer drk (fx+ drk 1))))
              (op (p/dwwinspec-op sp))
              (col (p/dwwinspec-col sp))
-             (wval (match op
-                     (p/WinRowNumber (s/DwValI64 (fx+ i 1)))
-                     (p/WinRank (s/DwValI64 rk1))
-                     (p/WinDenseRank (s/DwValI64 drk1))
+             (wres (match op
+                     (p/WinRowNumber (res/Ok (s/DwValI64 (fx+ i 1))))
+                     (p/WinRank (res/Ok (s/DwValI64 rk1)))
+                     (p/WinDenseRank (res/Ok (s/DwValI64 drk1)))
                      (p/WinLag
                       (let ((src (fx- i (p/dwwinspec-offset sp))))
-                        (if (or (fx< src 0) (fx>= src n)) (p/dwwinspec-default-val sp) (pvec-ref (pvec-ref part src) col))))
+                        (res/Ok (if (or (fx< src 0) (fx>= src n)) (p/dwwinspec-default-val sp) (pvec-ref (pvec-ref part src) col)))))
                      (p/WinLead
                       (let ((src (fx+ i (p/dwwinspec-offset sp))))
-                        (if (or (fx< src 0) (fx>= src n)) (p/dwwinspec-default-val sp) (pvec-ref (pvec-ref part src) col))))
+                        (res/Ok (if (or (fx< src 0) (fx>= src n)) (p/dwwinspec-default-val sp) (pvec-ref (pvec-ref part src) col)))))
                      (_
                       (let* ((fpre (p/dwwinspec-frame-pre sp))
                              (ffol (p/dwwinspec-frame-fol sp))
@@ -337,32 +358,41 @@
                              (hi0 (if (fx< ffol 0) (fx- n 1) (fx+ i ffol)))
                              (lo (if (fx< lo0 0) 0 lo0))
                              (hi (if (fx>= hi0 n) (fx- n 1) hi0)))
-                        (if (fx> lo hi) (s/DwValNull) (eval-frame-agg op part col lo hi lo 0 0.0 (s/DwValNull))))))))
-        (eval-win-part sp part (fx+ i 1) n rk1 drk1 (cons (pvec-push row wval) acc)))))
+                        (if (fx> lo hi) (res/Ok (s/DwValNull))
+                          (eval-frame-agg op part col lo hi lo 0 t (s/dw-isum-zero) 0.0 (s/DwValNull))))))))
+        (match wres
+          ((res/Err e) (res/Err e))
+          ((res/Ok wval) (eval-win-part sp part (fx+ i 1) n rk1 drk1 (cons (pvec-push row wval) acc)))))))
 
   (def- eval-win-sorted-lp ((sp p/DwWinSpec) (pcs (pvec i64)) (rs (list (pvec s/DwVal)))
                             (cur-pk str) (cur (pvec (pvec s/DwVal))) (acc (list (pvec s/DwVal))))
-                           -> (list (pvec s/DwVal))
+                           -> (res/Result (list (pvec s/DwVal)) s/DwErr)
     (if (null rs)
-      (if (fx= (pvec-len cur) 0) acc (append acc (eval-win-part sp cur 0 (pvec-len cur) 1 1 nil)))
+      (if (fx= (pvec-len cur) 0) (res/Ok acc)
+        (match (eval-win-part sp cur 0 (pvec-len cur) 1 1 nil)
+          ((res/Err e) (res/Err e))
+          ((res/Ok ps) (res/Ok (append acc ps)))))
       (let* ((r (car rs)) (pk (row-part-key-lp r pcs 0 (pvec-len pcs) nil)))
         (if (or (fx= (pvec-len cur) 0) (equal pk cur-pk))
           (eval-win-sorted-lp sp pcs (cdr rs) pk (pvec-push cur r) acc)
-          (eval-win-sorted-lp sp pcs (cdr rs) pk (pvec-push (pvec-empty) r)
-                              (append acc (eval-win-part sp cur 0 (pvec-len cur) 1 1 nil)))))))
+          (match (eval-win-part sp cur 0 (pvec-len cur) 1 1 nil)
+            ((res/Err e) (res/Err e))
+            ((res/Ok ps) (eval-win-sorted-lp sp pcs (cdr rs) pk (pvec-push (pvec-empty) r) (append acc ps))))))))
 
   (def- apply-win-specs ((rs (list (pvec s/DwVal))) (specs (pvec p/DwWinSpec)) (i i64) (n i64))
-                        -> (list (pvec s/DwVal))
-    (if (or (fx>= i n) (null rs)) rs
+                        -> (res/Result (list (pvec s/DwVal)) s/DwErr)
+    (if (or (fx>= i n) (null rs)) (res/Ok rs)
       (let* ((sp (pvec-ref specs i))
              (pcs (p/dwwinspec-part-cols sp))
              (oks (p/dwwinspec-order-keys sp))
              (skeys (build-win-sort-keys pcs oks 0 (pvec-len pcs) 0 (pvec-len oks) (pvec-empty)))
-             (sorted (if (fx= (pvec-len skeys) 0) rs (ea/dw-exec-sort-rows rs skeys)))
-             (rs2 (eval-win-sorted-lp sp pcs sorted "" (pvec-empty) nil)))
-        (apply-win-specs rs2 specs (fx+ i 1) n))))
+             (sorted (if (fx= (pvec-len skeys) 0) rs (ea/dw-exec-sort-rows rs skeys))))
+        (match (eval-win-sorted-lp sp pcs sorted "" (pvec-empty) nil)
+          ((res/Err e) (res/Err e))
+          ((res/Ok rs2) (apply-win-specs rs2 specs (fx+ i 1) n))))))
 
-  (def dw-exec-window-rows ((rs (list (pvec s/DwVal))) (specs (pvec p/DwWinSpec))) -> (list (pvec s/DwVal))
+  (def dw-exec-window-rows ((rs (list (pvec s/DwVal))) (specs (pvec p/DwWinSpec)))
+                           -> (res/Result (list (pvec s/DwVal)) s/DwErr)
     (apply-win-specs rs specs 0 (pvec-len specs)))
 
   ;; Project one row to columns proj[0..np).
@@ -449,7 +479,7 @@
       ((p/PlanWindow inp specs)
        (match (dw-ref-eval-plan cfg tables inp)
          ((res/Err e) (res/Err e))
-         ((res/Ok rs) (res/Ok (dw-exec-window-rows rs specs)))))
+         ((res/Ok rs) (dw-exec-window-rows rs specs))))
       ((p/PlanWith nm cns cte body)
        (match (dw-ref-eval-plan cfg tables cte)
          ((res/Err e) (res/Err e))

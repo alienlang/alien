@@ -1118,8 +1118,8 @@
   (struct D2Q1Plan
     (g0 i64) (g1 i64) (min0 i64) (min1 i64) (span0 i64) (span1 i64)
     (gty0 s/DwType) (gty1 s/DwType)
-    (fcol i64) (flo i64) (fhi i64)
-    (c-qty i64) (qty-is-int bool) (c-ep i64) (c-disc i64) (c-tax i64)
+    (fcol i64) (fcol-is-i32 bool) (flo i64) (fhi i64)
+    (c-qty i64) (qty-is-int bool) (qty-is-i32 bool) (c-ep i64) (c-disc i64) (c-tax i64)
     (out-kinds i64-vec))
 
   (struct D2Q1Acc
@@ -1135,13 +1135,13 @@
   (def- match-i32-rng-pred ((pr (? p/DwPred))) -> (? (tuple i64 i64 i64))
     (if (null pr) (vec -1 0 0)
       (match pr
-        ((p/PredCmp p/CmpLe (p/ExprCol c) (p/ExprLit (s/DwValI32 hi))) (vec c -1152921504606846975 hi))
-        ((p/PredCmp p/CmpLe (p/ExprCol c) (p/ExprLit (s/DwValI64 hi))) (vec c -1152921504606846975 hi))
-        ((p/PredCmp p/CmpLt (p/ExprCol c) (p/ExprLit (s/DwValI32 hi))) (vec c -1152921504606846975 (fx- hi 1)))
-        ((p/PredCmp p/CmpLt (p/ExprCol c) (p/ExprLit (s/DwValI64 hi))) (vec c -1152921504606846975 (fx- hi 1)))
-        ((p/PredCmp p/CmpGe (p/ExprCol c) (p/ExprLit (s/DwValI32 lo))) (vec c lo 1152921504606846975))
-        ((p/PredCmp p/CmpGe (p/ExprCol c) (p/ExprLit (s/DwValI64 lo))) (vec c lo 1152921504606846975))
-        ((p/PredCmp p/CmpGt (p/ExprCol c) (p/ExprLit (s/DwValI32 lo))) (vec c (fx+ lo 1) 1152921504606846975))
+        ((p/PredCmp p/CmpLe (p/ExprCol c) (p/ExprLit (s/DwValI32 hi))) (vec c (s/DW-I61-MIN) hi))
+        ((p/PredCmp p/CmpLe (p/ExprCol c) (p/ExprLit (s/DwValI64 hi))) (vec c (s/DW-I61-MIN) hi))
+        ((p/PredCmp p/CmpLt (p/ExprCol c) (p/ExprLit (s/DwValI32 hi))) (vec c (s/DW-I61-MIN) (fx- hi 1)))
+        ((p/PredCmp p/CmpLt (p/ExprCol c) (p/ExprLit (s/DwValI64 hi))) (vec c (s/DW-I61-MIN) (fx- hi 1)))
+        ((p/PredCmp p/CmpGe (p/ExprCol c) (p/ExprLit (s/DwValI32 lo))) (vec c lo (s/DW-I61-MAX)))
+        ((p/PredCmp p/CmpGe (p/ExprCol c) (p/ExprLit (s/DwValI64 lo))) (vec c lo (s/DW-I61-MAX)))
+        ((p/PredCmp p/CmpGt (p/ExprCol c) (p/ExprLit (s/DwValI32 lo))) (vec c (fx+ lo 1) (s/DW-I61-MAX)))
         ((p/PredCmp p/CmpEq (p/ExprCol c) (p/ExprLit (s/DwValI32 v))) (vec c v v))
         ((p/PredBetween (p/ExprCol c) (p/ExprLit (s/DwValI32 lo)) (p/ExprLit (s/DwValI32 hi))) (vec c lo hi))
         ((p/PredBetween (p/ExprCol c) (p/ExprLit (s/DwValI64 lo)) (p/ExprLit (s/DwValI64 hi))) (vec c lo hi))
@@ -1261,12 +1261,14 @@
                 (if (null cl) nil
                   (let* ((cq (car cl)) (ks (cdr cl))
                          (q-int (and (fx>= cq 0) (col-is-int-nn tbl cq)))
+                         (q-i32 (and q-int (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) cq)) (s/DwI32 t) (s/DwDate32 t) (_ nil))))
+                         (f-i32 (or (fx< fcol 0) (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) fcol)) (s/DwI32 t) (s/DwDate32 t) (_ nil))))
                          (q-f64 (and (fx>= cq 0) (col-is-f64-nn tbl cq))))
                     (if (and (fx>= cq 0) (not q-int) (not q-f64)) nil
                       (make-d2q1plan g0 g1 (av/dwgrpplan-min0 gpl) (av/dwgrpplan-min1 gpl)
                                      (av/dwgrpplan-dom0 gpl) (av/dwgrpplan-dom1 gpl)
                                      (av/dwgrpplan-gty0 gpl) (av/dwgrpplan-gty1 gpl)
-                                     fcol flo fhi (if (fx< cq 0) ce cq) q-int ce cd ct ks)))))))))))
+                                     fcol f-i32 flo fhi (if (fx< cq 0) ce cq) q-int q-i32 ce cd ct ks)))))))))))
 
   ;; Register-resident 1-pass fused row loop for TPC-H Q1 (i32 qty + i32 filter, 0 stack spill!).
   (def- d2q1-row-q1-filt ((ctx D2Q1Ctx) (g0d i32-vec) (g1d i32-vec) (fd i32-vec) (fhi i64) (sp1 i64)
@@ -1476,11 +1478,11 @@
   (def dw-fast-d2-q1-slice ((pl D2Q1Plan) (work (pvec (pair c/DwChunk (? p/DwPred)))) (lo i64) (hi i64)) -> D2Q1Acc
     (let* ((sp (fx* (d2q1plan-span0 pl) (d2q1plan-span1 pl)))
            (ks (d2q1plan-out-kinds pl))
-           (fast-q1 (and (d2q1plan-qty-is-int pl)
+           (fast-q1 (and (d2q1plan-qty-is-i32 pl) (d2q1plan-fcol-is-i32 pl)
                          (fx= (d2q1plan-min0 pl) 0) (fx= (d2q1plan-min1 pl) 0)
                          (match (d2q1plan-gty0 pl) (s/DwI32 t) (s/DwDate32 t) (_ nil))
                          (match (d2q1plan-gty1 pl) (s/DwI32 t) (s/DwDate32 t) (_ nil))
-                         (or (fx< (d2q1plan-fcol pl) 0) (fx= (d2q1plan-flo pl) -1152921504606846975))
+                         (or (fx< (d2q1plan-fcol pl) 0) (fx= (d2q1plan-flo pl) (s/DW-I61-MIN)))
                          (not (kinds-need-tax-p ks 0 (i64-vec-len ks))))))
       (if fast-q1
         (d2q1-q1-chunks-lp pl work lo hi

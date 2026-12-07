@@ -573,10 +573,12 @@
       (footer-leaves->schema tname pf lfs 0 (len lfs) (pvec-empty))))
 
   ;; Convert one Parquet column chunk's footer statistics into a sound AlienDW DwZoneMap!
-  ;; Conservatively widens to full domain whenever stats are absent, out-of-fixnum-range, NaN, or legacy-string.
+  ;; Conservatively widens to full domain (incl. DW-I61-MIN, +-Inf, NaN) whenever stats are absent/legacy.
+  ;; Parquet float min/max exclude NaN by spec, so float zones conservatively carry ZM-FLAG-HAS-NAN + nan-cnt=1!
   (def- pq-chunk->zonemap ((ty s/DwType) (rows i64) (ch (? pqm/Chunk))) -> c/DwZoneMap
-    (let* ((wide-i (c/IntZone -1152921504606846975 1152921504606846975 rows (if (fx> rows 0) 1 0) 0))
-           (wide-f (c/FltZone -1.0e308 1.0e308 rows (if (fx> rows 0) 1 0) 1 1))
+    (let* ((wide-i (c/IntZone (s/DW-I61-MIN) (s/DW-I61-MAX) rows (if (fx> rows 0) 1 0) 0))
+           (f-all-flags (fxor (c/ZM-FLAG-HAS-NAN) (fxor (c/ZM-FLAG-HAS-POS-INF) (c/ZM-FLAG-HAS-NEG-INF))))
+           (wide-f (c/FltZone -1.0e308 1.0e308 rows (if (fx> rows 0) 1 0) (if (fx> rows 0) 1 0) f-all-flags))
            (wide-s (c/StrZone 0 72057594037927935 "" "" nil rows (if (fx> rows 0) 1 0) 0)))
       (if (null ch)
         (match ty (s/DwF64 wide-f) (s/DwF32 wide-f) (s/DwStrView wide-s) (s/DwStrDict wide-s) (_ wide-i))
@@ -588,15 +590,17 @@
                (nc (if has-nc nc0 (if (fx> rows 0) 1 0)))
                (nn (if has-nc (fx- rows nc0) rows))
                (cmin (pq/stats-min ch))
-               (cmax (pq/stats-max ch)))
+               (cmax (pq/stats-max ch))
+               (nan-c (if (fx> nn 0) 1 0))
+               (nan-f (if (fx> nn 0) (c/ZM-FLAG-HAS-NAN) 0)))
           (match ty
             (s/DwF64
              (match cmin
                ((pq/Float lo)
                 (match cmax
                   ((pq/Float hi)
-                   (if (and (f64= lo lo) (f64= hi hi) (not (f64> lo hi)))
-                     (c/FltZone lo hi nn nc 0 0) wide-f))
+                   (if (and (s/dw-f64-finite-p lo) (s/dw-f64-finite-p hi) (not (f64> lo hi)))
+                     (c/FltZone lo hi nn nc nan-c nan-f) wide-f))
                   (_ wide-f)))
                (_ wide-f)))
             (s/DwF32
@@ -604,8 +608,8 @@
                ((pq/Float lo)
                 (match cmax
                   ((pq/Float hi)
-                   (if (and (f64= lo lo) (f64= hi hi) (not (f64> lo hi)))
-                     (c/FltZone lo hi nn nc 0 0) wide-f))
+                   (if (and (s/dw-f64-finite-p lo) (s/dw-f64-finite-p hi) (not (f64> lo hi)))
+                     (c/FltZone lo hi nn nc nan-c nan-f) wide-f))
                   (_ wide-f)))
                (_ wide-f)))
             (s/DwStrView
@@ -699,11 +703,7 @@
                          (v (match ty (s/DwI32 (s/DwValI32 hi64)) (s/DwDate32 (s/DwValI32 hi64)) (_ (s/DwValI64 hi64))))
                          (b2 (if (or (s/dw-val-null-p best) (fx> (s/dw-val-cmp v best) 0)) v best)))
                     (footer-col-stat-lp sc pf op ci (fx+ rg 1) ng cnt b2))))
-               ((pq/Float hi)
-                (if (not (f64= hi hi)) nil
-                  (let* ((v (s/DwValF64 (s/dw-f64-canon hi)))
-                         (b2 (if (or (s/dw-val-null-p best) (fx> (s/dw-val-cmp v best) 0)) v best)))
-                    (footer-col-stat-lp sc pf op ci (fx+ rg 1) ng cnt b2))))
+               ;; Decline footer float MAX because Parquet stats omit NaNs, which sort above finite floats in DW total order!
                (_ (if (fx= rows 0) (footer-col-stat-lp sc pf op ci (fx+ rg 1) ng cnt best) nil))))
             (_ nil))))))
 
