@@ -45,11 +45,12 @@
   (def gopt-le? ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
 
   ;; Ordered non-strict comparison, false when either operand is NaN.
-  (def gopt-ge? ((a f64) (b f64)) -> bool (gopt-le? b a))
+  (def gopt-ge? ((a f64) (b f64)) -> bool (or (f64< b a) (f64= b a)))
 
   ;; Comparisons with the largest finite magnitude reject both NaN and infinities.
   (def gopt-finite? ((x f64)) -> bool
-    (and (gopt-ge? x -1.7976931348623157e308) (gopt-le? x 1.7976931348623157e308)))
+    (and (or (f64< -1.7976931348623157e308 x) (f64= -1.7976931348623157e308 x))
+         (or (f64< x 1.7976931348623157e308) (f64= x 1.7976931348623157e308))))
 
   ;; Absolute magnitude without converting through the generic numeric tower.
   (def gopt-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
@@ -72,33 +73,41 @@
     (cond ((f64< v -1.0) (f64+ 2.0 v)) ((f64< v 0.0) (f64- 0.0 v))
           ((f64> v 2.0) (f64- v 2.0)) ((f64> v 1.0) (f64- 2.0 v)) (t v)))
 
+  ;; Inline finite check keeping internal loops free of cross-call boxing.
+  (def- finite-i? ((x f64)) -> bool
+    (and (or (f64< -1.7976931348623157e308 x) (f64= -1.7976931348623157e308 x))
+         (or (f64< x 1.7976931348623157e308) (f64= x 1.7976931348623157e308))))
+
   ;; Finite endpoints and finite nonzero widths keep normalization well-defined.
   (def- box-loop ((lo f64-vec) (hi f64-vec) (i i64) (n i64)) -> bool
-    (if (fx= i n) t
-      (let ((a (at lo i)) (b (at hi i)))
-        (and (gopt-finite? a) (gopt-finite? b) (f64< a b) (gopt-finite? (f64- b a))
+    (if (fx>= i n) t
+      (let ((a (f64-vec-ref lo i)) (b (f64-vec-ref hi i)))
+        (and (finite-i? a) (finite-i? b) (f64< a b) (finite-i? (f64- b a))
              (box-loop lo hi (fx+ i 1) n)))))
 
   ;; Reject empty, mismatched, or oversized boxes before scanning the endpoints.
   (def gopt-box? ((lo f64-vec) (hi f64-vec) (cap int)) -> bool
-    (let ((n (len lo)))
-      (and (fixnump cap) (gopt-bounded? cap 1 33554432) (fx> n 0) (fx<= n cap) (fx= n (len hi))
+    (let ((n (f64-vec-len lo)))
+      (and (fixnump cap) (gopt-bounded? cap 1 33554432) (fx> n 0) (fx<= n cap) (fx= n (f64-vec-len hi))
            (box-loop lo hi 0 n))))
 
   ;; Translate unit coordinates with exact endpoints and one final rounding guard.
   (def- unbox-loop ((lo f64-vec) (hi f64-vec) (u f64-vec) (i i64) (n i64) (x !f64-vec)) -> f64-vec
-    (if (fx= i n) x
-      (let ((a (at lo i)) (b (at hi i)) (v (at u i)))
-        (unbox-loop lo hi u (fx+ i 1) n
-          (put x i (cond ((gopt-le? v 0.0) a) ((gopt-ge? v 1.0) b)
-                         (t (gopt-clip (f64+ a (f64* v (f64- b a))) a b))))))))
+    (if (fx>= i n) x
+      (let* ((a (f64-vec-ref lo i)) (b (f64-vec-ref hi i)) (v (f64-vec-ref u i))
+             (q (cond ((or (f64< v 0.0) (f64= v 0.0)) a)
+                      ((or (f64< 1.0 v) (f64= 1.0 v)) b)
+                      (t (let ((w (f64+ a (f64* v (f64- b a)))))
+                           (cond ((f64< w a) a) ((f64> w b) b) (t w)))))))
+        (unbox-loop lo hi u (fx+ i 1) n (f64-vec-set x i q)))))
 
   ;; Translate matching prevalidated unit coordinates. The empty vector is a shape-error sentinel.
   (def gopt-unbox ((lo f64-vec) (hi f64-vec) (u f64-vec)) -> f64-vec
-    (let ((n (len lo)))
-      (if (and (fx= n (len hi)) (fx= n (len u))) (unbox-loop lo hi u 0 n (f64-vec-make n 0.0))
+    (let ((n (f64-vec-len lo)))
+      (if (and (fx= n (f64-vec-len hi)) (fx= n (f64-vec-len u)))
+        (unbox-loop lo hi u 0 n (f64-vec-make n 0.0))
         (f64-vec-make 0 0.0))))
 
   ;; Every invalid callback return ranks worse than every finite objective value.
   (def gopt-score ((f GoptObjective) (x f64-vec)) -> f64
-    (let ((v (funcall f x))) (if (gopt-finite? v) v (f64/ 1.0 0.0)))))
+    (let ((v (funcall f x))) (if (finite-i? v) v (f64/ 1.0 0.0)))))

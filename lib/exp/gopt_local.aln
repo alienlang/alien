@@ -10,12 +10,23 @@
   ;; Search settings store only validated inputs.
   (struct Local (obj g/GoptObjective) (lo f64-vec) (hi f64-vec) (n i64) (limit i64) (tol f64))
 
+  ;; Inline f64 less-than-or-equal helper avoiding cross-module boxing.
+  (defmacro l-le? (a b) `(let ((ll--a ,a) (ll--b ,b)) (or (f64< ll--a ll--b) (f64= ll--a ll--b))))
+
+  ;; Inline unboxed f64 absolute value.
+  (defmacro l-abs (x) `(let ((la--x ,x)) (if (f64< la--x 0.0) (f64- 0.0 la--x) la--x)))
+
+  ;; Inline unboxed f64 clip to [lo, hi].
+  (defmacro l-clip (v lo hi)
+    `(let ((lc--v ,v) (lc--l ,lo) (lc--h ,hi))
+       (cond ((f64< lc--v lc--l) lc--l) ((f64> lc--v lc--h) lc--h) (t lc--v))))
+
   ;; Convert the feasible initial point without allowing a narrow box to lose its endpoints.
-  (def- normalize ((x f64-vec) (lo f64-vec) (hi f64-vec) (i i64) (u !f64-vec)) -> (? f64-vec)
-    (if (fx= i (len u)) u
-      (let ((v (at x i)) (l (at lo i)) (h (at hi i)))
-        (if (and (g/gopt-le? l v) (g/gopt-le? v h))
-          (normalize x lo hi (fx+ i 1) (put u i (f64/ (f64- v l) (f64- h l)))) nil))))
+  (def- normalize ((x f64-vec) (lo f64-vec) (hi f64-vec) (i i64) (n i64) (u !f64-vec)) -> (? f64-vec)
+    (if (fx>= i n) u
+      (let ((v (f64-vec-ref x i)) (l (f64-vec-ref lo i)) (h (f64-vec-ref hi i)))
+        (if (and (l-le? l v) (l-le? v h))
+          (normalize x lo hi (fx+ i 1) n (f64-vec-set u i (f64/ (f64- v l) (f64- h l)))) nil))))
 
   ;; Evaluate one feasible point and preserve its unit coordinates.
   (def- assess ((s Local) (x f64-vec)) -> Point
@@ -27,14 +38,15 @@
       (r/Ok (vec (g/gopt-unbox (local-lo s) (local-hi s) (car x)) (cdr x) k why))
       (r/Err "gopt: local search found no finite objective")))
 
-  ;; Generate a clamped point x+step*d; Brent supplies feasible alpha before this rounding guard.
-  (def- axpy ((x f64-vec) (d f64-vec) (step f64) (i i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i (len out)) out
-      (axpy x d step (fx+ i 1) (put out i (g/gopt-clip (f64+ (at x i) (f64* step (at d i))) 0.0 1.0)))))
+  ;; Generate a clamped point x+step*d (single-IV #505 BCE + writable versioning).
+  (def- axpy ((x f64-vec) (d f64-vec) (step f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (axpy x d step (fx+ i 1) n
+        (f64-vec-set out i (l-clip (f64+ (f64-vec-ref x i) (f64* step (f64-vec-ref d i))) 0.0 1.0)))))
 
-  ;; Subtract two feasible points; the direction is independent of physical box scale.
-  (def- diff ((a f64-vec) (b f64-vec) (i i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i (len out)) out (diff a b (fx+ i 1) (put out i (f64- (at a i) (at b i))))))
+  ;; Subtract two feasible points (single-IV #505 BCE + writable versioning).
+  (def- diff ((a f64-vec) (b f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out (diff a b (fx+ i 1) n (f64-vec-set out i (f64- (f64-vec-ref a i) (f64-vec-ref b i))))))
 
   ;; Restore a simplex prefix after stable insertion.
   (def- restore ((rev (list Point)) (xs (list Point))) -> (list Point)
@@ -65,19 +77,19 @@
     (if (fx= i n) out (centroid ps n (fx+ i 1) (put out i (f64/ (coord-sum ps i 0.0) (f64 n))))))
 
   ;; Check convergence geometrically so constant and offset objectives behave consistently.
-  (def- close? ((x f64-vec) (y f64-vec) (tol f64) (i i64)) -> bool
-    (or (fx= i (len x))
-        (and (g/gopt-le? (g/gopt-abs (f64- (at x i) (at y i))) tol) (close? x y tol (fx+ i 1)))))
+  (def- close? ((x f64-vec) (y f64-vec) (tol f64) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+        (and (l-le? (l-abs (f64- (f64-vec-ref x i) (f64-vec-ref y i))) tol) (close? x y tol (fx+ i 1) n))))
 
   ;; A simplex is small only when every vertex is close to the incumbent.
   (def- small? ((x f64-vec) (ps (list Point)) (tol f64)) -> bool
-    (or (null ps) (and (close? x (car (car ps)) tol 0) (small? x (cdr ps) tol))))
+    (or (null ps) (and (close? x (car (car ps)) tol 0 (f64-vec-len x)) (small? x (cdr ps) tol))))
 
   ;; Gao-Han reduction contracts the whole simplex around its best vertex.
   (def- shrink ((s Local) (x f64-vec) (ps (list Point)) (scale f64) (out (list Point))) -> (list Point)
     (if (null ps) out
-      (let* ((n (local-n s)) (d (diff (car (car ps)) x 0 (f64-vec-make n 0.0)))
-             (q (assess s (axpy x d scale 0 (f64-vec-make n 0.0)))))
+      (let* ((n (local-n s)) (d (diff (car (car ps)) x 0 n (f64-vec-make n 0.0)))
+             (q (assess s (axpy x d scale 0 n (f64-vec-make n 0.0)))))
         (shrink s x (cdr ps) scale (insert q out nil)))))
 
   ;; Reflect the worst vertex and delegate expansion or contraction decisions.
@@ -87,8 +99,8 @@
             ((small? (car best) (cdr ps) (local-tol s)) (outcome s best k 'tolerance))
             (t (let* ((face (separate ps nil)) (base (reverse (cdr face))) (worst (car face))
                       (c0 (centroid base n 0 (f64-vec-make n 0.0)))
-                      (d (diff c0 (car worst) 0 (f64-vec-make n 0.0)))
-                      (refl (assess s (axpy c0 d 1.0 0 (f64-vec-make n 0.0)))))
+                      (d (diff c0 (car worst) 0 n (f64-vec-make n 0.0)))
+                      (refl (assess s (axpy c0 d 1.0 0 n (f64-vec-make n 0.0)))))
                  (nm-step s ps base (car (cdr face)) worst c0 d refl (fx+ k 1)))))))
 
   ;; Apply Gao-Han expansion and contractions or, if neither improves, reduce the simplex.
@@ -97,12 +109,12 @@
     (let* ((best (car ps)) (n (local-n s)) (nf (f64 n)) (fv (cdr rp)))
       (cond ((fx>= k (local-limit s)) (outcome s (if (f64< fv (cdr best)) rp best) k 'budget))
             ((f64< fv (cdr best))
-             (let ((ep (assess s (axpy c0 d (f64+ 1.0 (f64/ 2.0 nf)) 0 (f64-vec-make n 0.0)))))
+             (let ((ep (assess s (axpy c0 d (f64+ 1.0 (f64/ 2.0 nf)) 0 n (f64-vec-make n 0.0)))))
                (nm-loop s (insert (if (f64< (cdr ep) fv) ep rp) face nil) (fx+ k 1))))
             ((f64< fv (cdr second)) (nm-loop s (insert rp face nil) k))
             (t (let* ((outside (f64< fv (cdr worst))) (beta (f64- 0.75 (f64/ 0.5 nf)))
-                      (cp (assess s (axpy c0 d (if outside beta (f64- 0.0 beta)) 0 (f64-vec-make n 0.0))))
-                      (ok (if outside (g/gopt-le? (cdr cp) fv) (f64< (cdr cp) (cdr worst))))
+                      (cp (assess s (axpy c0 d (if outside beta (f64- 0.0 beta)) 0 n (f64-vec-make n 0.0))))
+                      (ok (if outside (l-le? (cdr cp) fv) (f64< (cdr cp) (cdr worst))))
                       (next (fx+ k 1)))
                  (cond (ok (nm-loop s (insert cp face nil) next))
                        ((fx> (fx+ next n) (local-limit s)) (outcome s best next 'budget))
@@ -110,16 +122,18 @@
                                                (list best)) (fx+ next n)))))))))
 
   ;; Bounds for alpha follow by intersecting the feasible intervals of all coordinates.
-  (def- bounds ((x f64-vec) (d f64-vec) (i i64) (a f64) (b f64)) -> (pair f64 f64)
-    (if (fx= i (len x)) (cons a b)
-      (let ((v (at x i)) (u (at d i)))
-        (if (f64= u 0.0) (bounds x d (fx+ i 1) a b)
-          (let ((l (f64/ (f64- 0.0 v) u)) (h (f64/ (f64- 1.0 v) u)))
-            (bounds x d (fx+ i 1) (g/gopt-max a (g/gopt-min l h)) (g/gopt-min b (g/gopt-max l h))))))))
+  (def- bounds ((x f64-vec) (d f64-vec) (i i64) (n i64) (a f64) (b f64)) -> (pair f64 f64)
+    (if (fx>= i n) (cons a b)
+      (let ((v (f64-vec-ref x i)) (u (f64-vec-ref d i)))
+        (if (f64= u 0.0) (bounds x d (fx+ i 1) n a b)
+          (let* ((l (f64/ (f64- 0.0 v) u)) (h (f64/ (f64- 1.0 v) u))
+                 (lo (if (f64< l h) l h)) (hi (if (f64> l h) l h)))
+            (bounds x d (fx+ i 1) n (if (f64> a lo) a lo) (if (f64< b hi) b hi)))))))
 
   ;; The extended-real comparison treats two invalid evaluations as tied, not as NaNs.
   (def- line-f ((s Local) (base Point) (d f64-vec) (alpha f64)) -> f64
-    (let ((v (cdr (assess s (axpy (car base) d alpha 0 (f64-vec-make (local-n s) 0.0)))))) v))
+    (let ((n (local-n s)))
+      (cdr (assess s (axpy (car base) d alpha 0 n (f64-vec-make n 0.0))))))
 
   ;; Standard Brent interpolation state; prior accepted displacement sets the parabola safeguard.
   (struct Brent (a f64) (b f64) (x f64) (w f64) (v f64) (fx f64) (fw f64) (fv f64) (e f64) (d f64))
@@ -163,22 +177,24 @@
           (if (f64= v x) (vec x (brent-fx st) used)
             (brent s base dir (line-update st v (line-f s base dir v) (cdr q) d) (fx+ used 1) (fx- left 1)))))))
 
-  ;; Normalize directions so bounds remain finite and tolerance is in unit coordinates.
-  (def- direction-norm ((v f64-vec) (i i64) (a f64)) -> f64
-    (if (fx= i (len v)) a (direction-norm v (fx+ i 1) (g/gopt-max a (g/gopt-abs (at v i))))))
+  ;; Normalize directions so bounds remain finite and tolerance is in unit coordinates (single-IV #505 BCE).
+  (def- direction-norm ((v f64-vec) (i i64) (n i64) (a f64)) -> f64
+    (if (fx>= i n) a
+      (let ((x (l-abs (f64-vec-ref v i))))
+        (direction-norm v (fx+ i 1) n (if (f64> x a) x a)))))
 
-  ;; Scale by the infinity norm without taking its reciprocal first.
-  (def- direction-scale ((v f64-vec) (a f64) (i i64) (w !f64-vec)) -> f64-vec
-    (if (fx= i (len w)) w (direction-scale v a (fx+ i 1) (put w i (f64/ (at v i) a)))))
+  ;; Scale by the infinity norm without taking its reciprocal first (single-IV #505 BCE + writable versioning).
+  (def- direction-scale ((v f64-vec) (a f64) (i i64) (n i64) (w !f64-vec)) -> f64-vec
+    (if (fx>= i n) w (direction-scale v a (fx+ i 1) n (f64-vec-set w i (f64/ (f64-vec-ref v i) a)))))
 
   ;; Include alpha=0 as an already evaluated candidate, then minimize over feasible alpha.
   (def- line ((s Local) (x Point) (d f64-vec) (k i64)) -> (pair Point i64)
-    (let ((nm (direction-norm d 0 0.0)) (n (local-n s)))
+    (let* ((n (local-n s)) (nm (direction-norm d 0 n 0.0)))
       (if (or (f64= nm 0.0) (fx>= k (local-limit s))) (cons x k)
-        (let* ((dir (direction-scale d nm 0 (f64-vec-make n 0.0)))
-               (ab (bounds (car x) dir 0 -1.0 1.0)) (a (car ab)) (b (cdr ab)) (v (cdr x))
+        (let* ((dir (direction-scale d nm 0 n (f64-vec-make n 0.0)))
+               (ab (bounds (car x) dir 0 n -1.0 1.0)) (a (car ab)) (b (cdr ab)) (v (cdr x))
                (p (brent s x dir (make-brent a b 0.0 0.0 0.0 v v v 0.0 0.0) k (fx- (local-limit s) k))))
-          (cons (if (f64< (at p 1) v) (cons (axpy (car x) dir (at p 0) 0 (f64-vec-make n 0.0)) (at p 1)) x)
+          (cons (if (f64< (at p 1) v) (cons (axpy (car x) dir (at p 0) 0 n (f64-vec-make n 0.0)) (at p 1)) x)
             (at p 2))))))
 
   ;; Build the initial coordinate basis with bounded packed storage.
@@ -210,12 +226,12 @@
   ;; One conjugate-direction cycle plus an optional replacement along the displacement.
   (def- powell-loop ((s Local) (ds (vec f64-vec)) (start Point) (used i64)) -> (r/Result g/GoptAnswer str)
     (let* ((c0 (cycle s ds start 0 used 0.0 0)) (x (at c0 0)) (k (at c0 1))
-           (n (local-n s)) (d (diff (car x) (car start) 0 (f64-vec-make n 0.0))))
+           (n (local-n s)) (d (diff (car x) (car start) 0 n (f64-vec-make n 0.0))))
       (cond ((fx>= k (local-limit s)) (outcome s x k 'budget))
-            ((or (fx= k used) (and (g/gopt-finite? (cdr x)) (close? (car x) (car start) (local-tol s) 0)))
+            ((or (fx= k used) (and (g/gopt-finite? (cdr x)) (close? (car x) (car start) (local-tol s) 0 n)))
              (outcome s x k 'tolerance))
             ((not (extrapolates? (car x) d 0)) (powell-loop s ds x k))
-            (t (let* ((ep (assess s (axpy (car x) d 1.0 0 (f64-vec-make n 0.0)))) (next (fx+ k 1)))
+            (t (let* ((ep (assess s (axpy (car x) d 1.0 0 n (f64-vec-make n 0.0)))) (next (fx+ k 1)))
                  (if (replace? (cdr start) (cdr x) (cdr ep) (at c0 2))
                    (let* ((res (line s x d next)) (p0 (car res)) (last (fx- n 1))
                           (basis (if (f64< (cdr p0) (cdr x))
@@ -241,7 +257,7 @@
                        (g/gopt-finite? tol) (g/gopt-le? 0.0 tol)
                        (or (not nm) (and (f64> step 0.0) (g/gopt-le? step 0.5)))))
            (r/Err "gopt: invalid local search input")
-           (let ((u (if unit (if (unit? x 0) x nil) (normalize x lo hi 0 (f64-vec-make n 0.0)))))
+           (let ((u (if unit (if (unit? x 0) x nil) (normalize x lo hi 0 n (f64-vec-make n 0.0)))))
              (if (not (f64-vecp u)) (r/Err "gopt: initial point outside box")
                (let* ((s (make-local obj lo hi n max-evals tol)) (p (assess s u)))
                  (if nm (nm-loop s (simplex s u step 0 (list p)) (fx+ n 1))
