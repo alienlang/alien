@@ -6559,6 +6559,9 @@
       (run-modes repo-dir alien "NLP interior point decreases mu with only fixed-lane box rows"
         "tests/exp_nlp_ipm_fixed_lane_test.aln" flags "NLP_IPM_FIXED_OK cases=3 converged=3" (all-modes))
       (transcript-parity repo-dir alien tmp-dir "nlp_ipm_fixed_lane" "tests/exp_nlp_ipm_fixed_lane_test.aln")
+      (run-modes repo-dir alien "NLP exact SQP and interior point never certify drifting dependent-row multipliers"
+        "tests/exp_nlp_cert_drift_test.aln" flags "NLP_CERT_DRIFT_OK cases=11 drift-certified=0 valid-certified=4" (all-modes))
+      (transcript-parity repo-dir alien tmp-dir "nlp_cert_drift" "tests/exp_nlp_cert_drift_test.aln")
       (run-peak-live-cases-rt repo-dir alien tmp-dir "NLP 50,400 hostile-input and solve trials" "tests/exp_nlp_opt_edge_test.aln" flags
         (list "main") "NLP_OPT_EDGE_OK TRIALS=50400 RAISES=0" (mem-limits 67108864 17179869184 0) (list 'o2 'o2gc)))))
 
