@@ -2769,6 +2769,8 @@ xrt_fmt_check_bench_files() ->
         "bench/sat/maxsat_alien.aln",
         "bench/specfn/alien_arm.aln",
         "bench/specfn/run.aln",
+        "bench/seis_ray/alien_arm.aln",
+        "bench/seis_ray/run.aln",
         "bench/quad_nd/alien_arm.aln",
         "bench/quad_nd/run.aln",
         "bench/pcloud/alien_arm.aln",
@@ -2998,6 +3000,8 @@ xrt_fmt_check_test_files() ->
         "tests/exp_tomo_radon_review_test.aln",
         "tests/exp_specfn_test.aln",
         "tests/exp_specfn_edge_test.aln",
+        "tests/exp_seis_ray_test.aln",
+        "tests/exp_seis_ray_edge_test.aln",
         "tests/exp_pcloud_icp_test.aln",
         "tests/exp_pcloud_icp_edge_test.aln",
         "tests/exp_pcloud_scaling_test.aln",
@@ -4472,9 +4476,9 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             nil
         ),
         xrt_cmd_job(
-            "exp-struct-frame-test",
+            "exp-struct-frame-seis-ray-test",
             "",
-            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["struct_frame"]),
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["struct_frame", "seis_ray"]),
             EnvS,
             Wd,
             nil
