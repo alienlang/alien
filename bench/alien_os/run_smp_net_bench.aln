@@ -1,18 +1,35 @@
 #!/usr/bin/env alien-run
 ;;; AlienOS SMP + VirtIO-Net benchmark: Typed Alien-S guest vs the bare-metal C -O3 twin under /dev/kvm, the
 ;;; Linux UDP loopback and Unix socket baselines, direct-call leaf costs, 1/2/4-vCPU preemptive scheduling and
-;;; cross-vCPU TLB shootdown latency. Every process is pinned inside CPUS (default 16-19) and the arms rotate
-;;; their order every round; each reported figure is the median of the per-round values.
+;;; cross-vCPU TLB shootdown latency. Every process is pinned inside the four CPUs BASE..BASE+3 (BASE from
+;;; $SMP_NET_CPU_BASE, default 16, so CPUs 16-19) and the arms rotate their order every round; each reported figure
+;;; is the median of the per-round values.
 ;;; Usage from the repo root:
-;;;   run_smp_net_bench.aln WORK [ROUNDS [ITERS [OUT_JSON [OUT_SVG]]]]   (defaults 31 rounds, 2000 iterations)
+;;;   [SMP_NET_CPU_BASE=N] run_smp_net_bench.aln WORK [ROUNDS [ITERS [OUT_JSON [OUT_SVG]]]]
+;;;   (defaults 31 rounds, 2000 iterations; e.g. SMP_NET_CPU_BASE=24 taskset -c 24-27 ... pins to CPUs 24-27)
 
 (import exp.sh :as sh)
 (import exp.str :as s)
 (import exp.sjson :as json)
 
-;; taskset CPU set: the VMM's vCPU threads (pinned 16..19), device thread (17) and wire client (18), the Linux
-;; server (16) and client (18) and leaf_bench (17) all run inside it; the per-thread pins are fixed below.
-(def- cpu-list () -> str "16-19")
+;; Default first CPU of the four pinned benchmark CPUs.
+(def- default-cpu-base () -> i64 16)
+
+;; First pinned CPU from $SMP_NET_CPU_BASE (default 16), or -1 when it is not a decimal CPU number in 0..1020.
+(def- cpu-base () -> i64 !exec
+  (let ((v (sh/getenv "SMP_NET_CPU_BASE")))
+    (if (null v) (default-cpu-base)
+      (let ((n (if (s/digits-p v) (s/parse-uint v) nil)))
+        (if (and (not (null n)) (fx<= n 1020)) n -1)))))
+
+;; CPU number `k` (0..3) of the pinned set starting at `cb`, as a string.
+(def- cpu ((cb i64) (k i64)) -> str
+  (str (fx+ cb k)))
+
+;; taskset CPU set "BASE-(BASE+3)": the VMM's vCPU threads (BASE..BASE+3), device thread (BASE+1) and wire client
+;; (BASE+2), the Linux server (BASE) and client (BASE+2) and leaf_bench (BASE+1) all run inside it.
+(def- cpu-list ((cb i64)) -> str
+  (cat (cpu cb 0) "-" (cpu cb 3)))
 
 ;; Value of `key=` in a whitespace-separated line, or "" when absent.
 (def- field ((line str) (key str)) -> str
@@ -37,8 +54,8 @@
     (if (null hits) "" (car hits))))
 
 ;; Runs one pinned measurement process; a failure aborts the benchmark with its diagnostics.
-(def- run-pinned ((argv (list str))) -> str (!fs-ro !exec)
-  (let ((r (sh/exec-timeout 300 nil (append (list "taskset" "-c" (cpu-list)) argv) nil)))
+(def- run-pinned ((cb i64) (argv (list str))) -> str (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 300 nil (append (list "taskset" "-c" (cpu-list cb)) argv) nil)))
     (if (fx= (at r 0) 0) (at r 1)
       (error (cat "benchmark arm failed (" (str (at r 0)) "): " (str argv) "\n" (at r 1) (at r 2))))))
 
@@ -58,9 +75,9 @@
 (def- lat-names () -> (list str) (list "udp_echo_64" "rpc_add" "http_get" "udp_echo_1472"))
 
 ;; One guest network arm: boot, wire warm-up, four latency workloads, the 32-deep throughput window.
-(def- net-arm ((m map) (work str) (kind str) (mode str) (iters i64)) -> map (!fs-ro !exec)
-  (let* ((out (run-pinned (list (cat work "/kvm_smp_net") "--kernel" (cat work "/smpnet-" kind ".elf") "--cpus" "1"
-                                "--pin" "16" "--dev-cpu" "17" "--wire-cpu" "18" "--net-mode" mode
+(def- net-arm ((m map) (cb i64) (work str) (kind str) (mode str) (iters i64)) -> map (!fs-ro !exec)
+  (let* ((out (run-pinned cb (list (cat work "/kvm_smp_net") "--kernel" (cat work "/smpnet-" kind ".elf") "--cpus" "1"
+                                "--pin" (cpu cb 0) "--dev-cpu" (cpu cb 1) "--wire-cpu" (cpu cb 2) "--net-mode" mode
                                 "--bench-net" (str iters) "--timeout" "250" "--script-text" "net\nhalt\n")))
          (pre (cat "net/" kind "-" mode))
          (m1 (add-bench m out pre (lat-names) "med_ns"))
@@ -71,8 +88,8 @@
       (add m2 (cat pre "/poll_cyc_per_frame") cyc))))
 
 ;; One Linux baseline arm: the same workloads served by a pinned host thread.
-(def- linux-arm ((m map) (work str) (arm str) (iters i64)) -> map (!fs-ro !exec)
-  (let* ((out (run-pinned (list (cat work "/net_linux") arm (str iters) "16" "18")))
+(def- linux-arm ((m map) (cb i64) (work str) (arm str) (iters i64)) -> map (!fs-ro !exec)
+  (let* ((out (run-pinned cb (list (cat work "/net_linux") arm (str iters) (cpu cb 0) (cpu cb 2))))
          (pre (cat "linux/" arm)))
     (add-bench (add-bench m out pre (lat-names) "med_ns") out pre (list "udp_tput_64") "pps")))
 
@@ -92,20 +109,21 @@
          (add-leaf (add m (cat "leaf/" (car kinds) "/" (car names)) v) out kinds (cdr names) all))))))
 
 ;; Direct-call arm: the Alien-S blob and the C twin over identical frames (byte-identical replies required).
-(def- leaf-arm ((m map) (work str) (iters i64)) -> map (!fs-ro !exec)
-  (let ((out (run-pinned (list (cat work "/leaf_bench") (cat work "/smp-net-leaves.elf") (cat work "/smp-net-leaves.S")
-                               (str (fx* iters 10)) "17"))))
+(def- leaf-arm ((m map) (cb i64) (work str) (iters i64)) -> map (!fs-ro !exec)
+  (let ((out (run-pinned cb (list (cat work "/leaf_bench") (cat work "/smp-net-leaves.elf") (cat work "/smp-net-leaves.S")
+                               (str (fx* iters 10)) (cpu cb 1)))))
     (if (fx< (string-find out "LEAF-CHECK replies=identical" 0) 0) (error "leaf replies differ")
       (add-leaf m out (list "aos" "c") (leaf-names) (leaf-names)))))
 
 ;; Guest serial run with N vCPUs on the pinned CPUs; returns the output.
-(def- guest ((work str) (kind str) (n i64) (script str)) -> str (!fs-ro !exec)
-  (run-pinned (list (cat work "/kvm_smp_net") "--kernel" (cat work "/smpnet-" kind ".elf") "--cpus" (str n)
-                    "--pin" "16,17,18,19" "--timeout" "120" "--script-text" script)))
+(def- guest ((cb i64) (work str) (kind str) (n i64) (script str)) -> str (!fs-ro !exec)
+  (run-pinned cb (list (cat work "/kvm_smp_net") "--kernel" (cat work "/smpnet-" kind ".elf") "--cpus" (str n)
+                       "--pin" (cat (cpu cb 0) "," (cpu cb 1) "," (cpu cb 2) "," (cpu cb 3))
+                       "--timeout" "120" "--script-text" script)))
 
 ;; Preemptive scheduling: one never-yielding spinner on vCPU 0 plus six counting domains for 200 ms.
-(def- sched-arm ((m map) (work str) (kind str) (n i64)) -> map (!fs-ro !exec)
-  (let* ((res (line-with (guest work kind n "sched 200 6 1000\nhalt\n") "sched result="))
+(def- sched-arm ((m map) (cb i64) (work str) (kind str) (n i64)) -> map (!fs-ro !exec)
+  (let* ((res (line-with (guest cb work kind n "sched 200 6 1000\nhalt\n") "sched result="))
          (pre (cat "sched/" kind "-" (str n))))
     (if (not (equal (field res "result") "ok")) (error (cat "scheduler starved a domain: " res))
       (add (add (add m (cat pre "/work_per_ms") (s/parse-uint (field res "work_per_ms")))
@@ -113,8 +131,8 @@
            (cat pre "/spin_preempts") (s/parse-uint (field res "spin_preempts"))))))
 
 ;; TLB shootdown: 64 revocations, each verified to fault every remote probe on its next access.
-(def- shoot-arm ((m map) (work str) (kind str) (n i64)) -> map (!fs-ro !exec)
-  (let* ((res (line-with (guest work kind n "shoot 64\nhalt\n") "shoot result="))
+(def- shoot-arm ((m map) (cb i64) (work str) (kind str) (n i64)) -> map (!fs-ro !exec)
+  (let* ((res (line-with (guest cb work kind n "shoot 64\nhalt\n") "shoot result="))
          (pre (cat "shoot/" kind "-" (str n))))
     (if (not (equal (field res "result") "ok")) (error (cat "shootdown failed: " res))
       (add (add m (cat pre "/full_ns_med") (s/parse-uint (field res "full_ns_med")))
@@ -127,20 +145,21 @@
         "shoot:aos:2" "shoot:c:2" "shoot:aos:4" "shoot:c:4"))
 
 ;; Runs one arm by identifier.
-(def- run-arm ((m map) (work str) (id str) (iters i64) (kvm bool)) -> map (!fs-ro !exec)
+(def- run-arm ((m map) (cb i64) (work str) (id str) (iters i64) (kvm bool)) -> map (!fs-ro !exec)
   (let ((p (s/split-char id ":")))
     (cond
-      ((equal (car p) "linux") (linux-arm m work (cadr p) iters))
-      ((equal (car p) "leaf") (leaf-arm m work iters))
+      ((equal (car p) "linux") (linux-arm m cb work (cadr p) iters))
+      ((equal (car p) "leaf") (leaf-arm m cb work iters))
       ((not kvm) m)
-      ((equal (car p) "net") (net-arm m work (cadr p) (nth 2 p) iters))
-      ((equal (car p) "sched") (sched-arm m work (cadr p) (s/parse-uint (nth 2 p))))
-      (t (shoot-arm m work (cadr p) (s/parse-uint (nth 2 p)))))))
+      ((equal (car p) "net") (net-arm m cb work (cadr p) (nth 2 p) iters))
+      ((equal (car p) "sched") (sched-arm m cb work (cadr p) (s/parse-uint (nth 2 p))))
+      (t (shoot-arm m cb work (cadr p) (s/parse-uint (nth 2 p)))))))
 
 ;; Runs the arms of one round starting at offset `k` of the canonical order.
-(def- run-round ((m map) (work str) (ids (list str)) (k i64) (n i64) (iters i64) (kvm bool)) -> map (!fs-ro !exec)
+(def- run-round ((m map) (cb i64) (work str) (ids (list str)) (k i64) (n i64) (iters i64) (kvm bool)) -> map
+    (!fs-ro !exec)
   (if (fx>= k n) m
-    (run-round (run-arm m work (nth k ids) iters kvm) work ids (fx+ k 1) n iters kvm)))
+    (run-round (run-arm m cb work (nth k ids) iters kvm) cb work ids (fx+ k 1) n iters kvm)))
 
 ;; Rotation of a list by `r` positions.
 (def- rotate ((xs (list str)) (r i64)) -> (list str)
@@ -156,11 +175,11 @@
   (if (or (fx<= k 0) (null xs)) nil (cons (car xs) (take-l (cdr xs) (fx- k 1)))))
 
 ;; All rounds, printing progress to stderr.
-(def- run-rounds ((m map) (work str) (r i64) (rounds i64) (iters i64) (kvm bool)) -> map (!fs-ro !exec !io)
+(def- run-rounds ((m map) (cb i64) (work str) (r i64) (rounds i64) (iters i64) (kvm bool)) -> map (!fs-ro !exec !io)
   (if (fx>= r rounds) m
     (let ((ids (rotate (arm-ids) r)))
       (print-err (cat "round " (str (fx+ r 1)) "/" (str rounds)))
-      (run-rounds (run-round m work ids 0 (length ids) iters kvm) work (fx+ r 1) rounds iters kvm))))
+      (run-rounds (run-round m cb work ids 0 (length ids) iters kvm) cb work (fx+ r 1) rounds iters kvm))))
 
 ;; Median of a sample list (lower middle for even counts), 0 when empty.
 (def- med ((xs (list i64))) -> i64
@@ -334,11 +353,11 @@
           (cdr p))))
 
 ;; The 640-wide chart (one white card, legible in light and dark themes) built from the medians.
-(def- svg ((md map) (rounds i64)) -> str
+(def- svg ((md map) (rounds i64) (cpus str)) -> str
   (let* ((top (cat "<text x=\"20\" y=\"34\" font-size=\"18\" font-weight=\"700\" fill=\"#111827\">"
                    "AlienOS SMP + VirtIO-Net under nested KVM</text>\n"
                    "<text x=\"20\" y=\"54\" font-size=\"12\" fill=\"#4b5563\">Median of " (str rounds)
-                   " rotated rounds on pinned CPUs 16-19. Alien-S vs bare-metal C -O3 and Linux.</text>\n"))
+                   " rotated rounds on pinned CPUs " cpus ". Alien-S vs bare-metal C -O3 and Linux.</text>\n"))
          (a (add-panel top 64 "UDP echo round trip, 64 B" "Wire client to guest service and back; lower is better"
                        (net-rows md)))
          (b (add-panel (car a) (cdr a) "Network leaf cost per frame" "Direct calls, no VM exits; lower is better"
@@ -363,7 +382,8 @@
       (print-pairs pairs (cdr keys)))))
 
 ;; Builds, measures, summarizes and writes the JSON report and the chart.
-(def- benchmark ((work str) (rounds i64) (iters i64) (out-json str) (out-svg str)) -> i64 (!fs-ro !fs !exec !io)
+(def- benchmark ((cb i64) (work str) (rounds i64) (iters i64) (out-json str) (out-svg str)) -> i64
+    (!fs-ro !fs !exec !io)
   (let* ((b (sh/exec-timeout 900 nil (list "build/alien-run" "--lib-dir" "lib"
                                            "examples/alien_os/smp_net_x64/build_smp_net.aln" work) nil))
          (_ (if (fx= (at b 0) 0) t (error (cat "build failed: " (at b 1) (at b 2)))))
@@ -374,7 +394,7 @@
          (kvm (sh/exists-p "/dev/kvm"))
          (_ (if kvm t (print "[SKIP] KVM guest arms: /dev/kvm not found")))
          (before (load))
-         (m (run-rounds (map) work 0 rounds iters kvm))
+         (m (run-rounds (map) cb work 0 rounds iters kvm))
          (keys (s/sort-strings (map-keys m)))
          (md (medians m keys (map)))
          (pairs (paired m (pair-specs) (map)))
@@ -383,21 +403,29 @@
                       "hypervisor_guest" (if (fx>= (string-find (read-file "/proc/cpuinfo") " hypervisor" 0) 0)
                                            (json/json-true) (json/json-false))
                       "linux_release" (car (s/split-char (s/trim (read-file "/proc/sys/kernel/osrelease")) "-"))
-                      "cpu_list" (cpu-list) "kvm_arms_measured" (if kvm (json/json-true) (json/json-false)) "rounds" rounds "iters" iters "leaf_iters" (fx* iters 10)
+                      "cpu_list" (cpu-list cb) "cpu_base" cb "cpu_roles" (cpu-roles cb) "kvm_arms_measured" (if kvm (json/json-true) (json/json-false)) "rounds" rounds "iters" iters "leaf_iters" (fx* iters 10)
                       "sched_ms" 200 "sched_quantum_us" 1000 "shoot_iters" 64
                       "host_loadavg_before" before "host_loadavg_after" (load)
                       "medians" md "paired" pairs "samples" (in-order m keys (map)))))
     (write-file out-json (cat (json/encode-pretty report) "\n"))
     ;; Without /dev/kvm most panels would be empty, so no chart is written rather than an all-zero one.
-    (if kvm (write-file out-svg (svg md rounds)) (print "[SKIP] chart: /dev/kvm not found (guest arms not measured)"))
-    (print (cat "smp-net bench: " (str rounds) " rounds, " (str iters) " iterations; wrote " out-json
+    (if kvm (write-file out-svg (svg md rounds (cpu-list cb)))
+      (print "[SKIP] chart: /dev/kvm not found (guest arms not measured)"))
+    (print (cat "smp-net bench: " (str rounds) " rounds, " (str iters) " iterations on CPUs " (cpu-list cb) "; wrote "
+                out-json
                 (if kvm (cat " and " out-svg) "")))
     (print-pairs pairs (s/sort-strings (map-keys pairs)))
     0))
 
-;; Usage check and defaults; the work directory must be absolute.
+;; Exact per-thread pins recorded in the report.
+(def- cpu-roles ((cb i64)) -> map
+  (map "vcpu_1cpu" (fx+ cb 0) "device_thread" (fx+ cb 1) "wire_client" (fx+ cb 2) "linux_server" (fx+ cb 0)
+       "linux_client" (fx+ cb 2) "leaf_bench" (fx+ cb 1) "smp_vcpus" (cat (cpu cb 0) "," (cpu cb 1) "," (cpu cb 2) "," (cpu cb 3))))
+
+;; Usage check and defaults; the work directory must be absolute and $SMP_NET_CPU_BASE a CPU number.
 (def xa-cli-main () -> i64 (!fs-ro !fs !exec !io)
   (let* ((args (cdr (sys-argv)))
+         (cb (cpu-base))
          (n (length args))
          (work (if (pairp args) (car args) ""))
          (rounds (if (fx>= n 2) (s/parse-pos-int (nth 1 args)) 31))
@@ -405,8 +433,9 @@
     (cond
       ((or (fx< n 1) (fx> n 5) (not (s/starts-with work "/")) (null rounds) (null iters) (fx< iters 100))
        (progn (print-err "usage from repo root: run_smp_net_bench.aln ABS_WORK [ROUNDS [ITERS [OUT_JSON [OUT_SVG]]]]") 2))
+      ((fx< cb 0) (progn (print-err "SMP_NET_CPU_BASE must be a CPU number in 0..1020 (the bench pins BASE..BASE+3)") 2))
       ((null (sh/which "taskset")) (progn (print "[SKIP] smp-net bench: taskset not found") 0))
       ((null (sh/which "cc")) (progn (print "[SKIP] smp-net bench: cc not found") 0))
       ((not (sh/exec-p "build/alien-compiler")) (progn (print "[SKIP] smp-net bench: build/alien-compiler not found") 0))
-      (t (benchmark work rounds iters (if (fx>= n 4) (nth 3 args) (cat work "/smp_net_results.json"))
+      (t (benchmark cb work rounds iters (if (fx>= n 4) (nth 3 args) (cat work "/smp_net_results.json"))
                     (if (fx>= n 5) (nth 4 args) (cat work "/bench-os-smp-net.svg")))))))
