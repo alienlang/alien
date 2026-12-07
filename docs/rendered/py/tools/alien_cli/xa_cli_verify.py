@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 183 fns, 0 structs | 25 effectful]
+# [Alien pure view (python) | 184 fns, 0 structs | 25 effectful]
 # effects: sys-exec=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2397,11 +2397,65 @@ def xac_prelude_thm_p(tname: str) -> bool:
                                                                             if al_equal(tname, "aF32VecLenTyped_scale")
                                                                             else al_or(
                                                                                 xac_str_starts_with_p(tname, "__xal_inv_"),
-                                                                                lambda: al_or(xac_prelude_t18_a_p(tname), lambda: xac_prelude_t18_b_p(tname))
+                                                                                lambda: al_or(
+                                                                                    xac_prelude_t18_a_p(tname),
+                                                                                    lambda: al_or(xac_prelude_t18_b_p(tname), lambda: xac_prelude_t21c_p(tname))
+                                                                                )
                                                                             )
                                                                         )
                                                                     )
                                                                 )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Identify the Wave-T21C Lean 4 prelude length lemmas of the vector append/push/sub/take/drop/tail builtins,
+# emitted into every extraction and so excluded from user theorem counts.
+# local
+def xac_prelude_t21c_p(tname: str) -> bool:
+    return (
+        al_equal(tname, "aVecAppend_vec_len") or
+        (
+            al_equal(tname, "aVecAppend_i64_len") or
+            (
+                al_equal(tname, "aVecAppend_i32_len") or
+                (
+                    al_equal(tname, "aVecAppend_u8_len") or
+                    (
+                        al_equal(tname, "aVecPush_vec_len") or
+                        (
+                            al_equal(tname, "aVecPush_i64_len") or
+                            (
+                                al_equal(tname, "aVecPush_i32_len") or
+                                (
+                                    al_equal(tname, "aVecPush_u8_len") or
+                                    (
+                                        al_equal(tname, "aVecSub_vec_len") or
+                                        (
+                                            al_equal(tname, "aVecSub_i64_len") or
+                                            (
+                                                al_equal(tname, "aVecAppendChecked_length") or
+                                                (
+                                                    al_equal(tname, "aVecPushChecked_length") or
+                                                    (
+                                                        al_equal(tname, "aVecPushIntChecked_length") or
+                                                        (
+                                                            al_equal(tname, "aVecSubChecked_length") or
+                                                            (
+                                                                al_equal(tname, "aVecTakeChecked_length") or
+                                                                (al_equal(tname, "aVecDropChecked_length") or al_equal(tname, "aVecTailChecked_length"))
                                                             )
                                                         )
                                                     )
