@@ -6546,6 +6546,7 @@
     (run-catalog-count repo-dir)
     (run-gopt-air repo-dir alien tmp-dir (list "acoust_room" "acoust_duct" "acoust_array"))
     (transcript-parity repo-dir alien tmp-dir "exp_acoust_room" "tests/exp_acoust_room_test.aln")
+    (transcript-parity repo-dir alien tmp-dir "exp_acoust_degenerate" "tests/exp_acoust_degenerate_test.aln")
     (run-acoust-edge repo-dir alien tmp-dir)))
 
 ;; Run the same O2 artifact with both runtime heaps and enforce RSS when GNU time is present.
