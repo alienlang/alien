@@ -1978,8 +1978,8 @@
       l.store.wb l.memcpy l.memset l.tc.load l.tc.store l.load.acq l.load.sc l.store.rel
       l.store.sc l.cas l.xchg l.xadd)
      (xaire-eval-l-mem inst st))
-    ((v.load v.store v.add v.mul v.fma v.broadcast v.cmpeq v.cmpgt v.movemask v.reduce v.or v.widen
-      v.extract v.zeroupper)
+    ((v.load v.store v.add v.sub v.mul v.div v.sqrt v.min v.max v.fma v.broadcast v.cmpeq v.cmpgt v.movemask v.reduce
+      v.or v.and v.xor v.widen v.extract v.zeroupper)
      (xaire-eval-simd inst st))
     (else (values nil (list 'trap "user" (cat "unsupported instruction: " (nth 2 inst)))))))
 

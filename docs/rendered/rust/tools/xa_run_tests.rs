@@ -2775,6 +2775,13 @@ fn xrt_wave1_core_jobs(repo: Val, need_cd: Val, wd: Val, self_exe: Val, script_p
             "p11rlo",
             xrt_aln_script(repo, "tests/compiler/p11_ra_loop_opt_test.aln", None),
             env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "p13-slp-divsqrt", "", vec![
+            repo,
+            need_cd,
+            "p13sds",
+            xrt_aln_script(repo, "tests/compiler/p13_slp_divsqrt_test.aln", None),
+            env_s
         ])
     ]
 }

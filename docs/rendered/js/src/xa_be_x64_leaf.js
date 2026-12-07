@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 78 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 80 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2080,6 +2080,12 @@ function xaBeX64VBinopOpc16(opstr, ety) {
     } else {
       return null;
     }
+  } else if (al_equal(opstr, "v.div")) {
+    if (al_equal(ety, "f64")) {
+      return 208n;
+    } else {
+      return null;
+    }
   } else if (al_equal(opstr, "v.min")) {
     if (al_equal(ety, "f32")) {
       return 200n;
@@ -2118,6 +2124,42 @@ function xaBeX64VBinopOpc16(opstr, ety) {
     return 168n;
   } else {
     return null;
+  }
+}
+
+/**
+ * Register-resident `v.sqrt` of a `(vec f64 2)`: one `sqrtpd dst, src`, whose destination is write-only, so every
+ * register pair (aliased or not) is exact; nil when either side is spilled.
+ */
+function xaBeX64VFastSqrt(srcOp, d0Xloc, d0Ty, locMap, vmap, fr, st) {
+  const dx = xaBeX64OpXmmId(d0Xloc);
+  const sx = xaBeX64VOpXid(srcOp, locMap, vmap, fr);
+  if (((dx >= 0n) && (sx >= 0n) && (xaBeX64VBytes(d0Ty) === 16n))) {
+    return xaBeX64Emit([209n, dx, sx], st);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Memory-staged `v.sqrt` of a `(vec f64 2)` in any location: the source loads all 128 bits into the destination
+ * register (a spilled destination borrows a saved XMM temporary), `sqrtpd` runs in place and the result is stored.
+ */
+function xaBeX64EmitVSqrtMem(d0Xloc, srcOp, locMap, vmap, fr, dataMap, st) {
+  const dx = xaBeX64OpXmmId(d0Xloc);
+  const tx = ((dx >= 0n) ? dx : xaBeX64PickXmmTemp(null));
+  const tmp0 = xaBeX64FrTmp0(fr);
+  const s0 = ((dx < 0n) ? xaBeX64EmitXmmTmpSaveOp(fr, 98n, tmp0, tx, st) : st);
+  const s1 = (() => {
+    const __th_1 = s0;
+    const __th_2 = xaBeX64LoadOpXmm(srcOp, tx, locMap, vmap, fr, dataMap, __th_1);
+    const __th_3 = xaBeX64Emit([209n, tx, tx], __th_2);
+    return xaBeX64StoreXmm(d0Xloc, tx, fr, __th_3);
+  })();
+  if ((dx < 0n)) {
+    return xaBeX64EmitXmmTmpRestOp(fr, 97n, tx, tmp0, s1);
+  } else {
+    return s1;
   }
 }
 

@@ -981,6 +981,8 @@ export function xcaFloatOpP(op: unknown): boolean {
     case sym("v-fadd"):
     case sym("v-fsub"):
     case sym("v-fmul"):
+    case sym("v-fdiv"):
+    case sym("v-fsqrt"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
@@ -1024,6 +1026,7 @@ export function xcaSimdSrcs(ins: readonly unknown[]): readonly unknown[] {
     case sym("v-fadd"):
     case sym("v-fsub"):
     case sym("v-fmul"):
+    case sym("v-fdiv"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
     {
@@ -1040,6 +1043,7 @@ export function xcaSimdSrcs(ins: readonly unknown[]): readonly unknown[] {
     case sym("v-sminv"):
     case sym("v-smaxv"):
     case sym("v-dup-elt"):
+    case sym("v-fsqrt"):
     {
       return [xcaV(nth(3n, ins))];
     }
@@ -1151,6 +1155,8 @@ export function xcaSimdDst(ins: readonly unknown[]): bigint {
     case sym("v-smaxv"):
     case sym("v-dup-gpr"):
     case sym("v-dup-elt"):
+    case sym("v-fdiv"):
+    case sym("v-fsqrt"):
     {
       return xcaV(nth(2n, ins));
     }

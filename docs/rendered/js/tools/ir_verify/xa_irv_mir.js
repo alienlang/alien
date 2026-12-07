@@ -930,12 +930,12 @@ function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries, codeLbls
     const alen = xavListLen(ins);
     if (((!numberp(op)) ||
       (op < 0n) ||
-      (op > 207n) ||
+      (op > 209n) ||
       (op === 146n) ||
       (op === 147n) ||
       (op === 149n) ||
       (op === 182n))) {
-      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..207: " + al_str(op));
+      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..209: " + al_str(op));
     } else {
       switch (op) {
         case 0n:
@@ -1177,6 +1177,8 @@ function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries, codeLbls
         case 204n:
         case 205n:
         case 206n:
+        case 208n:
+        case 209n:
         {
           if (((alen === 3n) && al_truthy(xavRegOkP(xavI1(ins))) && al_truthy(xavRegOkP(xavI2(ins))))) {
             return null;

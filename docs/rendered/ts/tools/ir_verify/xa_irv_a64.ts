@@ -219,6 +219,8 @@ function xavA64VArrP(op: unknown, arr: unknown): boolean {
     case sym("v-fadd"):
     case sym("v-fsub"):
     case sym("v-fmul"):
+    case sym("v-fdiv"):
+    case sym("v-fsqrt"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
@@ -1055,6 +1057,7 @@ function xavA64ChkInstG2(ins: readonly unknown[], fnName: string, idx: bigint, o
     case sym("v-fadd"):
     case sym("v-fsub"):
     case sym("v-fmul"):
+    case sym("v-fdiv"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
@@ -1107,6 +1110,7 @@ function xavA64ChkInstG2(ins: readonly unknown[], fnName: string, idx: bigint, o
     case sym("v-sminv"):
     case sym("v-smaxv"):
     case sym("v-dup-gpr"):
+    case sym("v-fsqrt"):
     {
       if (((n === 4n) &&
         al_truthy(xavA64VArrP(op, xavI1(ins))) &&
@@ -1596,6 +1600,8 @@ function xavA64GprWriteMask(ins: readonly unknown[]): bigint {
     case sym("v-fadd"):
     case sym("v-fsub"):
     case sym("v-fmul"):
+    case sym("v-fdiv"):
+    case sym("v-fsqrt"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
@@ -1856,6 +1862,8 @@ function xavA64GprValReadMask(ins: readonly unknown[]): bigint {
     case sym("v-fadd"):
     case sym("v-fsub"):
     case sym("v-fmul"):
+    case sym("v-fdiv"):
+    case sym("v-fsqrt"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
@@ -3511,6 +3519,8 @@ function xavA64FpDestMask(ins: readonly unknown[]): bigint {
     case sym("v-ushr"):
     case sym("v-usra"):
     case sym("v-dup-elt"):
+    case sym("v-fdiv"):
+    case sym("v-fsqrt"):
     {
       return xavA64Vbit(xavI2(ins));
     }
@@ -3607,6 +3617,7 @@ function xavA64FpSrcMask(ins: readonly unknown[]): bigint {
     case sym("v-fadd"):
     case sym("v-fsub"):
     case sym("v-fmul"):
+    case sym("v-fdiv"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
     case sym("v-orr"):
@@ -3633,6 +3644,7 @@ function xavA64FpSrcMask(ins: readonly unknown[]): bigint {
     case sym("v-smaxv"):
     case sym("v-ushr"):
     case sym("v-dup-elt"):
+    case sym("v-fsqrt"):
     {
       return xavA64Vbit(xavI3(ins));
     }

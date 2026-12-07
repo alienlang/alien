@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 53 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 54 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1904,6 +1904,18 @@ func xaireSimdMap2(op string, ety string, xs XaaeAnyList, ys XaaeAnyList, acc Xa
 	}
 }
 
+// Lane-wise `v.div` (xs[i] / ys[i]) or `v.sqrt` (sqrt of xs[i]) over f64 bit-pattern lanes, with the host IEEE-754
+// `f64/` and `f64sqrt` that scalar `l.fdiv` / `l.fsqrt` use (so every lane is bit-identical to the scalar op).
+func xaireSimdFdivSqrtLoop(op string, xs XaaeAnyList, ys XaaeAnyList, acc XaaeAnyList) XaaeAnyList {
+	if ((xs == nil) || (ys == nil)) {
+		return reverse(acc)
+	} else {
+		a := xaireSimdLaneToF64("f64", alHead(xs))
+		r := func() any { if alEqual(op, "v.div") { return (a / xaireSimdLaneToF64("f64", alHead(ys))) }; return f64sqrt(a) }()
+		return xaireSimdFdivSqrtLoop(op, alTail(xs), alTail(ys), alCons(xaireSimdF64ToLane("f64", r), acc))
+	}
+}
+
 // Applies bitwise `v.or`/`v.and`/`v.xor` lane-wise on integer or raw float bit patterns.
 func xaireSimdBitLoop(op any, ety any, xs any, ys any, acc any) any {
 	if ((xs == nil) || (ys == nil)) {
@@ -2814,14 +2826,44 @@ func xaireEvalSimd(inst XaaeAnyList, st XaaeState) any {
 	)
 }
 
-// Executes the lane-wise SIMD ops `v.reduce`, `v.widen`, `v.extract` and the no-op
-// `v.zeroupper`, trapping on any other SIMD op.
+// Executes the lane-wise SIMD ops `v.div`, `v.sqrt` (f64 lanes only), `v.reduce`, `v.widen`, `v.extract` and the
+// no-op `v.zeroupper`, trapping on any other SIMD op.
 // local
 func xaireEvalSimdLanes(inst XaaeAnyList, st XaaeState) any {
 	return xaireWithSimdCtx(
 		func() any {
 			__xar_case_k := op
 			switch __xar_case_k {
+			case "v.div", "v.sqrt":
+				n := func() any { if alEqual(op, "v.div") { return 2 }; return 1 }()
+				if (!(xaireListLen(args) == n)) {
+					return xaireTrap(
+						"arity",
+						alCat(op, func() any { if (n == 2) { return " expects 2 vectors" }; return " expects 1 vector" }()),
+					)
+				} else {
+					return xaireOkStar(
+						(vals(xaireEvalOps(args, env, mdata, vt)))(),
+						func() any {
+							v0 := nth(0, vals)
+							v1 := nth(alWrap((n - 1)), vals)
+							if ((!(alTruthy(xaireTagHeadP(v0, alSym("xaire-vec"))))) ||
+								(!(alTruthy(xaireTagHeadP(v1, alSym("xaire-vec"))))) ||
+								(!(alEqual(nth(1, v0), "f64"))) ||
+								(!(alEqual(nth(1, v1), "f64"))) ||
+								(!(xaireListLen(nth(2, v0)) == xaireListLen(nth(2, v1))))) {
+								return xaireTrap("type", alCat(op, " expects matching f64 xaire-vec operands"))
+							} else {
+								return xaireFinish1(
+									st,
+									dsts,
+									xaireMkVec("f64", xaireSimdFdivSqrtLoop(op, nth(2, v0), nth(2, v1), nil)),
+									facts,
+								)
+							}
+						}(),
+					)
+				}
 			case "v.reduce":
 				hasRop := (pairp(args) && alEq(alHead(alHead(args)), alSym("imm-sym")))
 				rop := func() any { if alTruthy(hasRop) { return stringDowncase(nth(1, alHead(args))) }; return "add" }()

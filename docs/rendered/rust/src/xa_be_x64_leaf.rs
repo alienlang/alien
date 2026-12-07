@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 78 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 80 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2041,6 +2041,12 @@ pub fn xa_be_x64_v_binop_opc_16(opstr: Val, ety: Val) -> Val {
         } else {
             None
         }
+    } else if (opstr == "v.div") {
+        if (ety == "f64") {
+            208
+        } else {
+            None
+        }
     } else if (opstr == "v.min") {
         if (ety == "f32") {
             200
@@ -2079,6 +2085,38 @@ pub fn xa_be_x64_v_binop_opc_16(opstr: Val, ety: Val) -> Val {
         168
     } else {
         None
+    }
+}
+
+/// Register-resident `v.sqrt` of a `(vec f64 2)`: one `sqrtpd dst, src`, whose destination is write-only, so every
+/// register pair (aliased or not) is exact; nil when either side is spilled.
+pub fn xa_be_x64_v_fast_sqrt(src_op: Val, d0_xloc: Val, d0_ty: Val, loc_map: Val, vmap: Val, fr: Val, st: Val) -> Val {
+    let dx = xa_be_x64_op_xmm_id(d0_xloc);
+    let sx = xa_be_x64_v_op_xid(src_op, loc_map, vmap, fr);
+    if ((dx >= 0) && (sx >= 0) && (xa_be_x64_v_bytes(d0_ty) == 16)) {
+        xa_be_x64_emit(vec![209, dx, sx], st)
+    } else {
+        None
+    }
+}
+
+/// Memory-staged `v.sqrt` of a `(vec f64 2)` in any location: the source loads all 128 bits into the destination
+/// register (a spilled destination borrows a saved XMM temporary), `sqrtpd` runs in place and the result is stored.
+pub fn xa_be_x64_emit_v_sqrt_mem(d0_xloc: Val, src_op: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+    let dx = xa_be_x64_op_xmm_id(d0_xloc);
+    let tx = (if (dx >= 0) { dx } else { xa_be_x64_pick_xmm_temp(None) });
+    let tmp0 = xa_be_x64_fr_tmp0(fr);
+    let s0 = (if (dx < 0) { xa_be_x64_emit_xmm_tmp_save_op(fr, 98, tmp0, tx, st) } else { st });
+    let s1 = {
+        let __th_1 = s0;
+        let __th_2 = xa_be_x64_load_op_xmm(src_op, tx, loc_map, vmap, fr, data_map, __th_1);
+        let __th_3 = xa_be_x64_emit(vec![209, tx, tx], __th_2);
+        xa_be_x64_store_xmm(d0_xloc, tx, fr, __th_3)
+    };
+    if (dx < 0) {
+        xa_be_x64_emit_xmm_tmp_rest_op(fr, 97, tx, tmp0, s1)
+    } else {
+        s1
     }
 }
 

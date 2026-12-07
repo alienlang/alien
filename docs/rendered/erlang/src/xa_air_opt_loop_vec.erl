@@ -1290,49 +1290,35 @@ xa_air_opt_lv_i64_red_exit(VeNm, Lp, Hvars, Evars, Dps, Iv, Spec, Fx, Taken) ->
             )
     end.
 
-%% Maps scalar elementwise op to SIMD op for element type `ety`, or nil.
+%% Maps scalar elementwise op to SIMD op for element type `ety`, or nil. `f64` lanes also map `l.fdiv` / `l.fsqrt` to
+%% `v.div` / `v.sqrt` (`divpd`/`sqrtpd`, `fdiv`/`fsqrt` .2d, `f64x2.div`/`.sqrt`), each lane exactly the scalar op.
 xa_air_opt_lv_map_vop(Op, Ety) ->
-    case ((Ety =:= "f64") orelse (Ety =:= "f32")) of
-        true -> case (Op =:= "l.fadd") of
-            true -> "v.add";
-            false -> case (Op =:= "l.fsub") of
-                true -> "v.sub";
-                false -> case (Op =:= "l.fmul") of
-                    true -> "v.mul";
-                    false -> case (Op =:= "l.fmin") of
-                        true -> "v.min";
-                        false -> case (Op =:= "l.fmax") of
-                            true -> "v.max";
-                            false -> nil
-                        end
-                    end
-                end
-            end
-        end;
-        false -> case (Ety =:= "i64") of
-            true -> case (Op =:= "l.add") of
-                true -> "v.add";
-                false -> case (Op =:= "l.sub") of
-                    true -> "v.sub";
-                    false -> case (Op =:= "l.xor") of
-                        true -> "v.xor";
-                        false -> case (Op =:= "l.and") of
-                            true -> "v.and";
-                            false -> case (Op =:= "l.or") of
-                                true -> "v.or";
-                                false -> nil
+    case ((Ety =:= "f64") andalso (Op =:= "l.fdiv")) of
+        true -> "v.div";
+        false -> case ((Ety =:= "f64") andalso (Op =:= "l.fsqrt")) of
+            true -> "v.sqrt";
+            false -> case ((Ety =:= "f64") orelse (Ety =:= "f32")) of
+                true -> case (Op =:= "l.fadd") of
+                    true -> "v.add";
+                    false -> case (Op =:= "l.fsub") of
+                        true -> "v.sub";
+                        false -> case (Op =:= "l.fmul") of
+                            true -> "v.mul";
+                            false -> case (Op =:= "l.fmin") of
+                                true -> "v.min";
+                                false -> case (Op =:= "l.fmax") of
+                                    true -> "v.max";
+                                    false -> nil
+                                end
                             end
                         end
                     end
-                end
-            end;
-            false -> case (Ety =:= "i32") of
-                true -> case (Op =:= "l.add") of
-                    true -> "v.add";
-                    false -> case (Op =:= "l.sub") of
-                        true -> "v.sub";
-                        false -> case (Op =:= "l.mul") of
-                            true -> "v.mul";
+                end;
+                false -> case (Ety =:= "i64") of
+                    true -> case (Op =:= "l.add") of
+                        true -> "v.add";
+                        false -> case (Op =:= "l.sub") of
+                            true -> "v.sub";
                             false -> case (Op =:= "l.xor") of
                                 true -> "v.xor";
                                 false -> case (Op =:= "l.and") of
@@ -1344,20 +1330,41 @@ xa_air_opt_lv_map_vop(Op, Ety) ->
                                 end
                             end
                         end
-                    end
-                end;
-                false -> case (Ety =:= "i8") of
-                    true -> case (Op =:= "l.xor") of
-                        true -> "v.xor";
-                        false -> case (Op =:= "l.and") of
-                            true -> "v.and";
-                            false -> case (Op =:= "l.or") of
-                                true -> "v.or";
-                                false -> nil
-                            end
-                        end
                     end;
-                    false -> nil
+                    false -> case (Ety =:= "i32") of
+                        true -> case (Op =:= "l.add") of
+                            true -> "v.add";
+                            false -> case (Op =:= "l.sub") of
+                                true -> "v.sub";
+                                false -> case (Op =:= "l.mul") of
+                                    true -> "v.mul";
+                                    false -> case (Op =:= "l.xor") of
+                                        true -> "v.xor";
+                                        false -> case (Op =:= "l.and") of
+                                            true -> "v.and";
+                                            false -> case (Op =:= "l.or") of
+                                                true -> "v.or";
+                                                false -> nil
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end;
+                        false -> case (Ety =:= "i8") of
+                            true -> case (Op =:= "l.xor") of
+                                true -> "v.xor";
+                                false -> case (Op =:= "l.and") of
+                                    true -> "v.and";
+                                    false -> case (Op =:= "l.or") of
+                                        true -> "v.or";
+                                        false -> nil
+                                    end
+                                end
+                            end;
+                            false -> nil
+                        end
+                    end
                 end
             end
         end

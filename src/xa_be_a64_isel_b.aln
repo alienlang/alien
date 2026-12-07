@@ -1118,14 +1118,15 @@
      t)
     (t (xa-be-a64-v-wide-ops-p (cdr ops) valtbl))))
 
-;; NEON mnemonic for a lane-wise `v.add`/`v.mul`/`v.cmpeq`/`v.fma`/`v.or` on element type `ety`, or nil where
-;; NEON has no instruction (64-bit integer multiply), which keeps the lane emulation.
+;; NEON mnemonic for a lane-wise `v.add`/`v.mul`/`v.div`/`v.cmpeq`/`v.fma`/`v.or` on element type `ety`, or nil
+;; where NEON has no instruction (64-bit integer multiply), which keeps the lane emulation.
 (def xa-be-a64-v-neon-mn (opstr ety)
   (let ((fl (or (equal ety "f64") (equal ety "f32"))))
     (cond
       ((equal opstr "v.add") (if fl 'v-fadd 'v-add))
       ((equal opstr "v.sub") (if fl 'v-fsub 'v-sub))
       ((equal opstr "v.mul") (cond (fl 'v-fmul) ((equal ety "i64") nil) (t 'v-mul)))
+      ((equal opstr "v.div") (if fl 'v-fdiv nil))
       ((equal opstr "v.min") (if (or fl (equal ety "i64")) nil 'v-smin))
       ((equal opstr "v.max") (if (or fl (equal ety "i64")) nil 'v-smax))
       ((equal opstr "v.cmpeq") (if fl 'v-fcmeq 'v-cmeq))
@@ -1181,6 +1182,13 @@
          (pb (xa-be-a64-v-src op-b 31 loc-map vmap fr data-map (cdr pa)))
          (rd (xa-be-a64-v-dst-reg d0-xloc 30)))
     (xa-be-a64-v-put d0-xloc rd fr (xa-be-a64-emit (list mn arr rd (car pa) (car pb)) (cdr pb)))))
+
+;; Lower `v.sqrt` as one NEON FSQRT vD = sqrt(vA) (the result register is write-only, so any aliasing is exact); a
+;; spilled operand stages in v30.
+(def xa-be-a64-emit-v-neon-un (mn arr d0-xloc op-a loc-map vmap fr data-map st)
+  (let ((pa (xa-be-a64-v-src op-a 30 loc-map vmap fr data-map st))
+        (rd (xa-be-a64-v-dst-reg d0-xloc 30)))
+    (xa-be-a64-v-put d0-xloc rd fr (xa-be-a64-emit (list mn arr rd (car pa)) (cdr pa)))))
 
 ;; Lower `v.fma` (a*b + c: FMLA single-rounding for float lanes, MLA wrapping for integer lanes) accumulating into
 ;; c's value: in place when the result shares c's register, else in the result register when it aliases neither
@@ -1768,7 +1776,7 @@
             (xa-be-a64-emit-v-store vty rem loc-map vmap fr data-map st)))
          ((or (equal opstr "v.add") (equal opstr "v.sub") (equal opstr "v.mul") (equal opstr "v.min")
               (equal opstr "v.max") (equal opstr "v.cmpeq") (equal opstr "v.cmpgt") (equal opstr "v.or")
-              (equal opstr "v.and") (equal opstr "v.xor"))
+              (equal opstr "v.and") (equal opstr "v.xor") (equal opstr "v.div"))
           (let* ((op-a (nth 0 args))
                  (op-b (nth 1 args))
                  (vty (xa-air-v-op-type op-a valtbl))
@@ -1779,6 +1787,8 @@
               ((or (equal opstr "v.min") (equal opstr "v.max"))
                (xa-be-a64-emit-v-neon-minmax (equal opstr "v.min") vty d0-xloc op-a op-b loc-map vmap fr data-map st))
               (t (xa-be-a64-emit-v-lane-op opstr d0-xloc vty op-a op-b nil loc-map vmap fr data-map st)))))
+         ((equal opstr "v.sqrt")
+          (xa-be-a64-emit-v-neon-un 'v-fsqrt (xa-be-a64-v-arr-of d0-ty) d0-xloc (car args) loc-map vmap fr data-map st))
          ((equal opstr "v.fma")
           (let* ((op-a (nth 0 args))
                  (op-b (nth 1 args))

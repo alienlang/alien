@@ -1483,6 +1483,10 @@ func xaBeA64InstWordG3(op any, a1 any, a2 any, a3 any, a4 any) any {
 		return xaBeA64Dproc2Word((236991488 | xaBeA64VArrBits(a1, true)), a2, a3, a4)
 	case alSym("v-fcmgt"):
 		return xaBeA64Dproc2Word((782296064 | xaBeA64VFpArrBits(a1)), a2, a3, a4)
+	case alSym("v-fdiv"):
+		return xaBeA64Dproc2Word((773913600 | xaBeA64VFpArrBits(a1)), a2, a3, a4)
+	case alSym("v-fsqrt"):
+		return xaBeA64Dproc2Word((782366720 | xaBeA64VFpArrBits(a1)), a2, a3, 0)
 	case alSym("v-orr"):
 		return xaBeA64Dproc2Word(
 			(245373952 | func() any {

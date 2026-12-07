@@ -2291,32 +2291,38 @@ function xaBeX64InstMayUseTmpP(ins) {
                                                                                             (
                                                                                               al_equal(op, "v.max") ||
                                                                                               (
-                                                                                                al_equal(op, "v.fma") ||
+                                                                                                al_equal(op, "v.div") ||
                                                                                                 (
-                                                                                                  al_equal(op, "v.cmpeq") ||
+                                                                                                  al_equal(op, "v.sqrt") ||
                                                                                                   (
-                                                                                                    al_equal(op, "v.cmpgt") ||
+                                                                                                    al_equal(op, "v.fma") ||
                                                                                                     (
-                                                                                                      al_equal(op, "v.movemask") ||
+                                                                                                      al_equal(op, "v.cmpeq") ||
                                                                                                       (
-                                                                                                        al_equal(op, "v.broadcast") ||
+                                                                                                        al_equal(op, "v.cmpgt") ||
                                                                                                         (
-                                                                                                          al_equal(op, "v.reduce") ||
+                                                                                                          al_equal(op, "v.movemask") ||
                                                                                                           (
-                                                                                                            al_equal(op, "l.eq") ||
+                                                                                                            al_equal(op, "v.broadcast") ||
                                                                                                             (
-                                                                                                              al_equal(op, "l.ne") ||
+                                                                                                              al_equal(op, "v.reduce") ||
                                                                                                               (
-                                                                                                                al_equal(op, "l.lt") ||
+                                                                                                                al_equal(op, "l.eq") ||
                                                                                                                 (
-                                                                                                                  al_equal(op, "l.le") ||
+                                                                                                                  al_equal(op, "l.ne") ||
                                                                                                                   (
-                                                                                                                    al_equal(op, "l.gt") ||
+                                                                                                                    al_equal(op, "l.lt") ||
                                                                                                                     (
-                                                                                                                      al_equal(op, "l.ge") ||
+                                                                                                                      al_equal(op, "l.le") ||
                                                                                                                       (
-                                                                                                                        al_equal(op, "l.ult") ||
-                                                                                                                        (al_equal(op, "l.ule") || (al_equal(op, "l.ugt") || al_equal(op, "l.uge")))
+                                                                                                                        al_equal(op, "l.gt") ||
+                                                                                                                        (
+                                                                                                                          al_equal(op, "l.ge") ||
+                                                                                                                          (
+                                                                                                                            al_equal(op, "l.ult") ||
+                                                                                                                            (al_equal(op, "l.ule") || (al_equal(op, "l.ugt") || al_equal(op, "l.uge")))
+                                                                                                                          )
+                                                                                                                        )
                                                                                                                       )
                                                                                                                     )
                                                                                                                   )
@@ -3906,8 +3912,8 @@ function xaBeX64MirAddUsesRaw(rawArgs, rawIdx, vmap, vrepM, ucfg, gidx, fidx, fi
 
 /**
  * Use index the destination of a SIMD op prefers to share (RA `tied` hint), or nil: `v.fma` accumulates into its
- * addend (vfmadd231 dst = a*b + dst), 128-bit `v.add`/`v.mul`/`v.cmpeq` are 2-address SSE (dst op= src), and a
- * `v.extract`/`v.widen` reusing its dying source register needs no copy.
+ * addend (vfmadd231 dst = a*b + dst), 128-bit `v.add`/`v.mul`/`v.div`/`v.cmpeq` are 2-address SSE (dst op= src),
+ * and a `v.extract`/`v.widen`/`v.sqrt` reusing its dying source register needs no copy.
  */
 function xaBeX64MirVTieIdx(opstr, rawArgs, dsts) {
   if (al_equal(opstr, "v.fma")) {
@@ -3928,7 +3934,8 @@ function xaBeX64MirVTieIdx(opstr, rawArgs, dsts) {
     al_equal(opstr, "v.cmpgt") ||
     al_equal(opstr, "v.or") ||
     al_equal(opstr, "v.and") ||
-    al_equal(opstr, "v.xor"))) {
+    al_equal(opstr, "v.xor") ||
+    al_equal(opstr, "v.div"))) {
     if ((pairp(rawArgs) &&
       al_eq(xaAirVOpTag(head(rawArgs)), sym("var")) &&
       pairp(dsts) &&
@@ -3937,7 +3944,7 @@ function xaBeX64MirVTieIdx(opstr, rawArgs, dsts) {
     } else {
       return null;
     }
-  } else if ((al_equal(opstr, "v.extract") || al_equal(opstr, "v.widen"))) {
+  } else if ((al_equal(opstr, "v.extract") || al_equal(opstr, "v.widen") || al_equal(opstr, "v.sqrt"))) {
     const src = (
       (pairp(rawArgs) && al_eq(xaAirVOpTag(head(rawArgs)), sym("imm-type")))
         ? tail(rawArgs)

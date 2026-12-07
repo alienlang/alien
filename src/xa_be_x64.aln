@@ -973,7 +973,7 @@
         (equal op "l.store") (equal op "l.store.vol") (equal op "l.store.rel") (equal op "l.store.sc")
         (equal op "l.storex") (equal op "l.tc.load") (equal op "l.tc.store")
         (equal op "v.load") (equal op "v.store") (equal op "v.add") (equal op "v.mul")
-        (equal op "v.min") (equal op "v.max")
+        (equal op "v.min") (equal op "v.max") (equal op "v.div") (equal op "v.sqrt")
         (equal op "v.fma") (equal op "v.cmpeq") (equal op "v.cmpgt") (equal op "v.movemask")
         (equal op "v.broadcast") (equal op "v.reduce")
         (equal op "l.eq") (equal op "l.ne") (equal op "l.lt") (equal op "l.le")
@@ -2037,8 +2037,8 @@
                 (cons (xa-air-ra-mk-use vid con) acc)))))))))
 
 ;; Use index the destination of a SIMD op prefers to share (RA `tied` hint), or nil: `v.fma` accumulates into its
-;; addend (vfmadd231 dst = a*b + dst), 128-bit `v.add`/`v.mul`/`v.cmpeq` are 2-address SSE (dst op= src), and a
-;; `v.extract`/`v.widen` reusing its dying source register needs no copy.
+;; addend (vfmadd231 dst = a*b + dst), 128-bit `v.add`/`v.mul`/`v.div`/`v.cmpeq` are 2-address SSE (dst op= src),
+;; and a `v.extract`/`v.widen`/`v.sqrt` reusing its dying source register needs no copy.
 (def xa-be-x64-mir-v-tie-idx (opstr raw-args dsts)
   (cond
     ((equal opstr "v.fma")
@@ -2049,11 +2049,11 @@
        2 nil))
     ((or (equal opstr "v.add") (equal opstr "v.sub") (equal opstr "v.mul") (equal opstr "v.min")
          (equal opstr "v.max") (equal opstr "v.cmpeq") (equal opstr "v.cmpgt") (equal opstr "v.or")
-         (equal opstr "v.and") (equal opstr "v.xor"))
+         (equal opstr "v.and") (equal opstr "v.xor") (equal opstr "v.div"))
      (if (and (pairp raw-args) (eq (xa-air-v-op-tag (car raw-args)) 'var)
               (pairp dsts) (fx<= (xa-air-type-bytes (xa-air-v-dst-type (car dsts))) 16))
        0 nil))
-    ((or (equal opstr "v.extract") (equal opstr "v.widen"))
+    ((or (equal opstr "v.extract") (equal opstr "v.widen") (equal opstr "v.sqrt"))
      (let ((src (if (and (pairp raw-args) (eq (xa-air-v-op-tag (car raw-args)) 'imm-type)) (cdr raw-args) raw-args)))
        (if (and (pairp src) (eq (xa-air-v-op-tag (car src)) 'var)) 0 nil)))
     (t nil)))
