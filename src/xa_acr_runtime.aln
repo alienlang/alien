@@ -145,7 +145,7 @@
     (quad-data 0)
     (label "acr_slab_batches")
     (quad-data 0)
-    ;; Pooled 128 KiB TCs for slab actors: freelist, bump chunk and 32-node batch stack (all under acr_tcp_lock),
+    ;; Pooled 128 KiB TCs for slab actors: locked freelist and batch stack, atomic chunk cursor (base | slot),
     ;; the number of TCs attached to green actors, and the attached-TC count above which recv-parked actors
     ;; detach their TC into their compact in-slot block (ALIEN_ACR_TC_CACHE).
     (label "acr_tcp_lock")
@@ -153,8 +153,6 @@
     (label "acr_tcp_free")
     (quad-data 0)
     (label "acr_tcp_cur")
-    (quad-data 0)
-    (label "acr_tcp_end")
     (quad-data 0)
     (label "acr_tcp_batches")
     (quad-data 0)
@@ -360,7 +358,7 @@
     "acr_reactor_wshards" "acr_reactor_nwshards"
     "acr_sarg_lock" "acr_sarg_free" "acr_sarg_ptr" "acr_sarg_end"
     "acr_desc_batches" "acr_sarg_batches" "acr_slab_batches"
-    "acr_tcp_lock" "acr_tcp_free" "acr_tcp_cur" "acr_tcp_end" "acr_tcp_batches"
+    "acr_tcp_lock" "acr_tcp_free" "acr_tcp_cur" "acr_tcp_batches"
     "acr_tc_attached" "acr_tc_cache"
     "acr_cblk_lock" "acr_cblk_ptr" "acr_cblk_end" "acr_cblk_free" "acr_cblk_batches"
     "acr_msg_lock" "acr_msg_head" "acr_msg_cnt" "acr_msg_cap"
@@ -608,20 +606,26 @@
   '(
     ;; At the GC safepoint the running actor alone owns its TC and every survivor has been promoted.
     ;; Use the allocation count to distinguish sustained churn and leave the embedded slab range mapped.
-    (routine "rt_acr_nursery_grow" ((ns i64) (size i64)) -> (i64)
+    (routine "rt_acr_nursery_grow" ((ns i64) (size i64) (large i64)) -> (i64)
       (attrs noguard)
       (let* ((tc i64 (tc-load base))
-             (cap i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_max")) 0))
+             (policy i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_max")) 0))
+             (cap i64 (if (< policy 0) (- 0 policy) policy))
              (base_size i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0)))
         ;; A collection evacuating a recv park must not allocate an external nursery.
         (if (or (!= (load i64 (i64->ptr tc) 122904) 0) (== ns 0) (u< size base_size) (u>= size cap)
                 (u< (tc-load gc-bytes-alloc) (shl size 2)) (!= (tc-load sandbox) 0)
                 (== (load i64 (i64->ptr tc) 122896) 0)) (ret 0))
-        (let* ((act i64 (load i64 (i64->ptr tc) 122888))
+        (let* ((target i64 (if (u< (shl size 1) cap) (shl size 1) cap))
+               ;; Use the proposed size, including non-power-of-two initial nurseries. This is only an estimate:
+               ;; parked actors may have no nursery, and large direct-to-old requests bypass the estimate.
+               (next i64 (if (and (< policy 0) (u> target 65536) (== large 0)
+                                  (u> (* (load-acq i64 (i64->ptr (sym-addr "acr_live_actors")) 0) target) 4194304))
+                           65536 target))
+               (act i64 (load i64 (i64->ptr tc) 122888))
                (stk i64 (if (== act 0) 0 (load i64 (i64->ptr act) 40))))
-          (if (== stk 0) (ret 0))
+          (if (or (== stk 0) (u>= size next)) (ret 0))
           (let* ((cns i64 (+ (+ stk (load i64 (i64->ptr act) 48)) 3456))
-                 (next i64 (if (u< (shl size 1) cap) (shl size 1) cap))
                  (mem i64 (sys mmap 0 next 3 34 -1 0)))
             (if (or (<= mem 0) (u> mem -4096)) (ret 0))
             (if (== ns cns)
@@ -2156,6 +2160,7 @@
 ;; Return signature allowlist entries for fresh-TC, capture-pool, old-gen slab pool, and Linux vDSO helpers.
 (def- xa-acr-rt-expected-sigs-w9b ()
   (list
+    (list "rt_acr_tc_bump" (list "i64") (list "i64"))
     (list "rt_acr_tc_get_ex" nil (list "i64" "i64"))
     (list "rt_acr_tc_alloc_ex" nil (list "i64" "i64"))
     (list "rt_acr_cap_pgz" nil (list "i64"))
@@ -2175,7 +2180,7 @@
     (list "rt_acr_old_pool_trim_idle" (list "i64" "i64" "i64" "i64") nil)
     (list "rt_acr_old_pool_drain" nil nil)
     (list "rt_acr_gc_run" nil nil)
-    (list "rt_acr_nursery_grow" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_nursery_grow" (list "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_nursery_unspill" (list "i64" "i64") nil)
     (list "rt_acr_auxv_ehdr" nil (list "i64"))
     (list "rt_acr_vdso_cstr_eq" (list "i64" "i64") (list "i64"))

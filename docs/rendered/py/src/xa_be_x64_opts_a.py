@@ -2203,14 +2203,22 @@ def xa_be_x64_ddb_index(xs, after_term, all_m, addr_m, dead, tramps):
                 map_put(all_m, l, True)
                 if (al_truthy(xa_be_x64_peep_local_lbl_p(l)) and (not (l in all_m)))
                 else all_m
-            ), addr_m, dead, tramps)
+            ), addr_m, (
+                cons(sym("unlabeled-dead"), dead)
+                if (al_truthy(after_term) and ((dead is None) or (not al_eq(head(dead), sym("unlabeled-dead")))))
+                else dead
+            ), tramps)
         elif al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8):
             l = nth(1, ins)
             return xa_be_x64_ddb_index(rest, True, (
                 map_put(all_m, l, True)
                 if (al_truthy(xa_be_x64_peep_local_lbl_p(l)) and (not (l in all_m)))
                 else all_m
-            ), addr_m, dead, tramps)
+            ), addr_m, (
+                cons(sym("unlabeled-dead"), dead)
+                if (al_truthy(after_term) and ((dead is None) or (not al_eq(head(dead), sym("unlabeled-dead")))))
+                else dead
+            ), tramps)
         elif al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 47):
             l = (nth(2, ins) if (op <= 16) else nth(1, ins))
             return xa_be_x64_ddb_index(rest, None, (
@@ -2221,13 +2229,25 @@ def xa_be_x64_ddb_index(xs, after_term, all_m, addr_m, dead, tramps):
                 map_put(addr_m, l, True)
                 if (al_truthy(xa_be_x64_peep_local_lbl_p(l)) and (not (l in addr_m)))
                 else addr_m
-            ), dead, tramps)
+            ), (
+                cons(sym("unlabeled-dead"), dead)
+                if (al_truthy(after_term) and ((dead is None) or (not al_eq(head(dead), sym("unlabeled-dead")))))
+                else dead
+            ), tramps)
         elif al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 60) or al_equal(__xar_case_k, 75):
-            return xa_be_x64_ddb_index(rest, True, all_m, addr_m, dead, tramps)
+            return xa_be_x64_ddb_index(rest, True, all_m, addr_m, (
+                cons(sym("unlabeled-dead"), dead)
+                if (al_truthy(after_term) and ((dead is None) or (not al_eq(head(dead), sym("unlabeled-dead")))))
+                else dead
+            ), tramps)
         elif al_equal(__xar_case_k, 51) or al_equal(__xar_case_k, 191):
             return xa_be_x64_ddb_index(rest, after_term, all_m, addr_m, dead, tramps)
         else:
-            return xa_be_x64_ddb_index(rest, None, all_m, addr_m, dead, tramps)
+            return xa_be_x64_ddb_index(rest, None, all_m, addr_m, (
+                cons(sym("unlabeled-dead"), dead)
+                if (al_truthy(after_term) and ((dead is None) or (not al_eq(head(dead), sym("unlabeled-dead")))))
+                else dead
+            ), tramps)
 
 # xa-be-x64-ddb-index with each referenced fixnum label of `lo..hi` marked in slot `l - lo` of `sb` (filled in place)
 # instead of `all-m`, which keeps every other referenced label; returns `(list all-m addr-m dead tramps sb)`.
@@ -2270,6 +2290,11 @@ def xa_be_x64_ddb_index_bs(xs, after_term, all_m, sb: list[int], lo: int, hi: in
                 else nth(1, ins)
             )
             term_p = (al_bool(al_num_eq(op, 7)) or al_bool(al_num_eq(op, 8)))
+            dead1 = (
+                cons(sym("unlabeled-dead"), dead)
+                if (al_truthy(after_term) and ((dead is None) or (not al_eq(head(dead), sym("unlabeled-dead")))))
+                else dead
+            )
             addr_m1 = (
                 (
                     map_put(addr_m, l, True)
@@ -2280,19 +2305,27 @@ def xa_be_x64_ddb_index_bs(xs, after_term, all_m, sb: list[int], lo: int, hi: in
                 else addr_m
             )
             if (numberp(l) and (l >= lo) and (l <= hi)):
-                return xa_be_x64_ddb_index_bs(rest, term_p, all_m, i64_vec_set(sb, al_wrap((l - lo)), 1), lo, hi, addr_m1, dead, tramps)
+                return xa_be_x64_ddb_index_bs(rest, term_p, all_m, i64_vec_set(sb, al_wrap((l - lo)), 1), lo, hi, addr_m1, dead1, tramps)
             else:
                 return xa_be_x64_ddb_index_bs(rest, term_p, (
                     map_put(all_m, l, True)
                     if (al_truthy(xa_be_x64_peep_local_lbl_p(l)) and (not (l in all_m)))
                     else all_m
-                ), sb, lo, hi, addr_m1, dead, tramps)
+                ), sb, lo, hi, addr_m1, dead1, tramps)
         elif al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 60) or al_equal(__xar_case_k, 75):
-            return xa_be_x64_ddb_index_bs(rest, True, all_m, sb, lo, hi, addr_m, dead, tramps)
+            return xa_be_x64_ddb_index_bs(rest, True, all_m, sb, lo, hi, addr_m, (
+                cons(sym("unlabeled-dead"), dead)
+                if (al_truthy(after_term) and ((dead is None) or (not al_eq(head(dead), sym("unlabeled-dead")))))
+                else dead
+            ), tramps)
         elif al_equal(__xar_case_k, 51) or al_equal(__xar_case_k, 191):
             return xa_be_x64_ddb_index_bs(rest, after_term, all_m, sb, lo, hi, addr_m, dead, tramps)
         else:
-            return xa_be_x64_ddb_index_bs(rest, None, all_m, sb, lo, hi, addr_m, dead, tramps)
+            return xa_be_x64_ddb_index_bs(rest, None, all_m, sb, lo, hi, addr_m, (
+                cons(sym("unlabeled-dead"), dead)
+                if (al_truthy(after_term) and ((dead is None) or (not al_eq(head(dead), sym("unlabeled-dead")))))
+                else dead
+            ), tramps)
 
 # Marks the fixnum labels of `ks` within `lo..hi` in `sb` (the jump-table seed labels of xa-be-x64-ddb-index-bs).
 # local

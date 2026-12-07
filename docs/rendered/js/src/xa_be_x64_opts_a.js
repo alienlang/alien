@@ -3531,13 +3531,21 @@ function xaBeX64DdbIndex(xs, afterTerm, allM, addrM, dead, tramps) {
       case 6n:
       {
         const l = nth(2n, ins);
-        return xaBeX64DdbIndex(rest, null, ((al_truthy(xaBeX64PeepLocalLblP(l)) && (!allM.has(l))) ? mapPut(allM, l, true) : allM), addrM, dead, tramps);
+        return xaBeX64DdbIndex(rest, null, ((al_truthy(xaBeX64PeepLocalLblP(l)) && (!allM.has(l))) ? mapPut(allM, l, true) : allM), addrM, (
+          (al_truthy(afterTerm) && ((dead === null) || (!(al_eq(head(dead), sym("unlabeled-dead"))))))
+            ? cons(sym("unlabeled-dead"), dead)
+            : dead
+        ), tramps);
       }
       case 7n:
       case 8n:
       {
         const l = nth(1n, ins);
-        return xaBeX64DdbIndex(rest, true, ((al_truthy(xaBeX64PeepLocalLblP(l)) && (!allM.has(l))) ? mapPut(allM, l, true) : allM), addrM, dead, tramps);
+        return xaBeX64DdbIndex(rest, true, ((al_truthy(xaBeX64PeepLocalLblP(l)) && (!allM.has(l))) ? mapPut(allM, l, true) : allM), addrM, (
+          (al_truthy(afterTerm) && ((dead === null) || (!(al_eq(head(dead), sym("unlabeled-dead"))))))
+            ? cons(sym("unlabeled-dead"), dead)
+            : dead
+        ), tramps);
       }
       case 15n:
       case 16n:
@@ -3545,13 +3553,21 @@ function xaBeX64DdbIndex(xs, afterTerm, allM, addrM, dead, tramps) {
       case 47n:
       {
         const l = ((op <= 16n) ? nth(2n, ins) : nth(1n, ins));
-        return xaBeX64DdbIndex(rest, null, ((al_truthy(xaBeX64PeepLocalLblP(l)) && (!allM.has(l))) ? mapPut(allM, l, true) : allM), ((al_truthy(xaBeX64PeepLocalLblP(l)) && (!addrM.has(l))) ? mapPut(addrM, l, true) : addrM), dead, tramps);
+        return xaBeX64DdbIndex(rest, null, ((al_truthy(xaBeX64PeepLocalLblP(l)) && (!allM.has(l))) ? mapPut(allM, l, true) : allM), ((al_truthy(xaBeX64PeepLocalLblP(l)) && (!addrM.has(l))) ? mapPut(addrM, l, true) : addrM), (
+          (al_truthy(afterTerm) && ((dead === null) || (!(al_eq(head(dead), sym("unlabeled-dead"))))))
+            ? cons(sym("unlabeled-dead"), dead)
+            : dead
+        ), tramps);
       }
       case 21n:
       case 60n:
       case 75n:
       {
-        return xaBeX64DdbIndex(rest, true, allM, addrM, dead, tramps);
+        return xaBeX64DdbIndex(rest, true, allM, addrM, (
+          (al_truthy(afterTerm) && ((dead === null) || (!(al_eq(head(dead), sym("unlabeled-dead"))))))
+            ? cons(sym("unlabeled-dead"), dead)
+            : dead
+        ), tramps);
       }
       case 51n:
       case 191n:
@@ -3560,7 +3576,11 @@ function xaBeX64DdbIndex(xs, afterTerm, allM, addrM, dead, tramps) {
       }
       default:
       {
-        return xaBeX64DdbIndex(rest, null, allM, addrM, dead, tramps);
+        return xaBeX64DdbIndex(rest, null, allM, addrM, (
+          (al_truthy(afterTerm) && ((dead === null) || (!(al_eq(head(dead), sym("unlabeled-dead"))))))
+            ? cons(sym("unlabeled-dead"), dead)
+            : dead
+        ), tramps);
       }
     }
   }
@@ -3616,22 +3636,31 @@ function xaBeX64DdbIndexBs(xs, afterTerm, allM, sb, lo, hi, addrM, dead, tramps)
       {
         const l = (((op === 5n) || (op === 6n) || (op === 15n) || (op === 16n)) ? nth(2n, ins) : nth(1n, ins));
         const termP = (al_bool((op === 7n)) || al_bool((op === 8n)));
+        const dead1 = (
+          (al_truthy(afterTerm) && ((dead === null) || (!(al_eq(head(dead), sym("unlabeled-dead"))))))
+            ? cons(sym("unlabeled-dead"), dead)
+            : dead
+        );
         const addrM1 = (
           ((op === 15n) || (op === 16n) || (op === 17n) || (op === 47n))
             ? ((al_truthy(xaBeX64PeepLocalLblP(l)) && (!addrM.has(l))) ? mapPut(addrM, l, true) : addrM)
             : addrM
         );
         if ((numberp(l) && (l >= lo) && (l <= hi))) {
-          return xaBeX64DdbIndexBs(rest, termP, allM, i64VecSet(sb, al_wrap((l - lo)), 1n), lo, hi, addrM1, dead, tramps);
+          return xaBeX64DdbIndexBs(rest, termP, allM, i64VecSet(sb, al_wrap((l - lo)), 1n), lo, hi, addrM1, dead1, tramps);
         } else {
-          return xaBeX64DdbIndexBs(rest, termP, ((al_truthy(xaBeX64PeepLocalLblP(l)) && (!allM.has(l))) ? mapPut(allM, l, true) : allM), sb, lo, hi, addrM1, dead, tramps);
+          return xaBeX64DdbIndexBs(rest, termP, ((al_truthy(xaBeX64PeepLocalLblP(l)) && (!allM.has(l))) ? mapPut(allM, l, true) : allM), sb, lo, hi, addrM1, dead1, tramps);
         }
       }
       case 21n:
       case 60n:
       case 75n:
       {
-        return xaBeX64DdbIndexBs(rest, true, allM, sb, lo, hi, addrM, dead, tramps);
+        return xaBeX64DdbIndexBs(rest, true, allM, sb, lo, hi, addrM, (
+          (al_truthy(afterTerm) && ((dead === null) || (!(al_eq(head(dead), sym("unlabeled-dead"))))))
+            ? cons(sym("unlabeled-dead"), dead)
+            : dead
+        ), tramps);
       }
       case 51n:
       case 191n:
@@ -3640,7 +3669,11 @@ function xaBeX64DdbIndexBs(xs, afterTerm, allM, sb, lo, hi, addrM, dead, tramps)
       }
       default:
       {
-        return xaBeX64DdbIndexBs(rest, null, allM, sb, lo, hi, addrM, dead, tramps);
+        return xaBeX64DdbIndexBs(rest, null, allM, sb, lo, hi, addrM, (
+          (al_truthy(afterTerm) && ((dead === null) || (!(al_eq(head(dead), sym("unlabeled-dead"))))))
+            ? cons(sym("unlabeled-dead"), dead)
+            : dead
+        ), tramps);
       }
     }
   }

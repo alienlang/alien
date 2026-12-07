@@ -943,7 +943,8 @@
               (t153 (run-a64-w13e t152 acr-comp alien-cli qemu verbose))
               (t154 (run-a64-w13d t153 acr-comp alien-cli qemu verbose))
               (t155 (run-a64-w13h t154 acr-comp alien-cli qemu verbose))
-              (final (run-a64-w14b t155 acr-comp alien-cli qemu verbose)))
+              (t156 (run-a64-w14a t155 acr-comp alien-cli qemu verbose))
+              (final (run-a64-w14b t156 acr-comp alien-cli qemu verbose)))
          (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at final 0))
                      " FAIL=" (str (at final 1)) " SKIP=" (str (at final 2)) " ==="))
          (if (fx= (at final 1) 0) 0 1))))))
@@ -1012,6 +1013,21 @@
       (run-a64-lib-case-flags-env o1 acr-comp alien-cli qemu name "4" 120 verbose
         (list "-O2" "--gc-size" "65536") env " epoll W=4 GC64K"))
     (record-skip tly "t_w13d_linux_scale [aarch64]: build/alien CLI not found")))
+
+;; Run the live-nursery RSS and wake test with strict typing on both optimizer tiers.
+(def- run-a64-w14a ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
+  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+    (let* ((name "t_w14a_rss_scale")
+           (env (list (cons "ALIEN_ACR_NURSERY_MAX" nil) (cons "ALIEN_ACR_NURSERY_KB" "16")
+                      (cons "ALIEN_ACR_SLAB" "1") (cons "ALIEN_ACR_GUARD_PAGES" "0")))
+           (o1 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "1" 120 verbose
+                 (list "--strict-types") env " O1 W=1"))
+           (o2 (run-a64-lib-case-flags-env o1 acr-comp alien-cli qemu name "4" 120 verbose
+                 (list "--strict-types" "-O2") env " O2 W=4")))
+      (run-a64-lib-case-flags-env o2 acr-comp alien-cli qemu name "4" 120 verbose
+        (list "--strict-types" "-O2" "--gc-size" "65536") (cons (cons "ALIEN_ACR_TC_CACHE" "0") env)
+        " O2 W=4 GC64K detached"))
+    (record-skip tly "t_w14a_rss_scale [aarch64]: build/alien CLI not found")))
 
 ;; Exercise mapped peer formatting and signal delivery on AArch64 with a single worker.
 (def- run-a64-w65 ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
