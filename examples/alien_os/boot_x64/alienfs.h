@@ -11,7 +11,9 @@
 
 /* Single mounted volume; callers serialize access. Mount only reads the disk.
  * Fewer than 256 sectors returns -ENODEV without I/O. A zeroed region mounts
- * empty and is formatted on the first put. An unsuccessful mount clears the view. */
+ * empty and is formatted on the first put. The same applies to a torn initial
+ * format consistent with a partial sector write from zero, if the log is empty.
+ * Unrecognized media fails closed; an unsuccessful mount clears the view. */
 int alienfs_mount(uint64_t sectors);
 
 /* Keys match [A-Za-z0-9._-]{1,32}. Values are 0..256 raw bytes (NULL for empty).
