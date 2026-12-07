@@ -2728,13 +2728,14 @@
      t)
     (t (xa-air-opt-l-sbpos-insts-use2-p insts (fx+ i 1) n v1 v2))))
 
-;; True when any name in `(name ...)` entry list `es` starts with `pfx` or equals `v1` or `v2`.
+;; True when any name in `(name ...)` entry list `es` starts with `pfx` or equals `v1` or `v2` (allocation-free prefix
+;; test: this scan runs over every SSA definition once per sandbox-peeling candidate header).
 (def- xa-air-opt-l-sbpos-entries-hit-p (es pfx pn v1 v2)
   (if (null es)
     nil
     (let ((nm (car (car es))))
       (if (or (equal nm v1) (equal nm v2)
-              (and (stringp nm) (fx>= (len nm) pn) (equal (sub nm 0 pn) pfx)))
+              (and (stringp nm) (fx>= (len nm) pn) (string-eq-at nm 0 pfx)))
         t
         (xa-air-opt-l-sbpos-entries-hit-p (cdr es) pfx pn v1 v2)))))
 
@@ -2907,8 +2908,7 @@
                (v-sb2 (cat "__sbv_" (str nb)))
                (v-eq2 (cat "__sbe_" (str nb))))
           (if (or (not (fx= (vec-len insts) 2)) (null term) (not (equal (str (xa-air-term-op term)) "br"))
-                  (has blkidx pre-name) (has blkidx trp-name)
-                  (xa-air-opt-l-sbpos-ssa-clash-p blocks 0 nb ppfx (len ppfx) v-sb2 v-eq2))
+                  (has blkidx pre-name) (has blkidx trp-name))
             (xa-air-opt-l-sbpos-try-split-loop (cdr rpo) blocks preds in-m out-m blkidx info nb)
             (let* ((i0 (vec-ref insts 0)) (i1 (vec-ref insts 1))
                    (d0s (xa-air-inst-dsts i0)) (d1s (xa-air-inst-dsts i1))
@@ -2929,7 +2929,8 @@
                        (not (xa-air-opt-l-sbpos-ops-use2-p (xa-air-v-op-arg2 bt-op) vsb veq))
                        (not (xa-air-opt-l-sbpos-ops-use2-p (xa-air-v-op-arg2 bf-op) vsb veq))
                        (not (xa-air-opt-l-sbpos-used-other-p blocks 0 nb b vsb veq))
-                       (not (null (xa-air-opt-l-sbpos-pred-sb-mix ps b blocks out-m blkidx info nil nil))))
+                       (not (null (xa-air-opt-l-sbpos-pred-sb-mix ps b blocks out-m blkidx info nil nil)))
+                       (not (xa-air-opt-l-sbpos-ssa-clash-p blocks 0 nb ppfx (len ppfx) v-sb2 v-eq2)))
                 (let* ((pp (xa-air-opt-l-sbpos-mk-pre-params (xa-air-blk-params blk) ppfx 0 nil nil))
                        (pi0 (xa-air-mk-inst (list (list v-sb2 "i64")) "l.tc.load"
                               (list (list 'imm-type "i64") (list 'imm-sym "sandbox")) nil nil nil))
@@ -2949,6 +2950,22 @@
                        (merged (xa-air-opt-h-merge-blks blocks 0 nb bm0 nil)))
                   (xa-air-opt-l-append-blks merged 0 nb (list b-pre b-trp) nil))
                 (xa-air-opt-l-sbpos-try-split-loop (cdr rpo) blocks preds in-m out-m blkidx info nb)))))))))
+
+;; Blocks of `rpo` (in order) passing the cheap tests both sandbox peelings (try-split-loop / -hdr) require: non-entry,
+;; `sb == nil` entry state, >= 2 non-handler preds mixing `sb` states (pred-sb-mix), <= 8 insts ending in `br`. Both
+;; skip every other block, so walking only these finds the same first match without per-block name-clash scans.
+(def xa-air-opt-l-sbpos-split-cands (rpo blocks preds in-m out-m blkidx info acc)
+  (if (null rpo)
+    (reverse acc)
+    (let* ((b (car rpo))
+           (st (get in-m b))
+           (ps (get preds b))
+           (blk (vec-ref blocks b))
+           (term (xa-air-blk-term blk))
+           (ok (and (not (fx= b 0)) (not (null st)) (not (nth 0 st)) (not (eq ps 'handler)) (pairp ps) (pairp (cdr ps))
+                    (fx<= (vec-len (xa-air-blk-insts blk)) 8) (not (null term)) (equal (str (xa-air-term-op term)) "br")
+                    (not (null (xa-air-opt-l-sbpos-pred-sb-mix ps b blocks out-m blkidx info nil nil))))))
+      (xa-air-opt-l-sbpos-split-cands (cdr rpo) blocks preds in-m out-m blkidx info (if ok (cons b acc) acc)))))
 
 ;; Forward dataflow pass folding dominated `sandbox == 2` and `wp > 0` guards to compile-time b1 constants,
 ;; plus W12C loop-header sandbox pre-check peeling when entry has `sb=nil` and back-edges prove `sb=t`.
@@ -2975,6 +2992,9 @@
                          (blks-m (xa-air-opt-l-sbpos-rw-rpo rpo blocks in-m info (map) (map))))
                     (if (fx> (map-len blks-m) 0)
                       (cons (xa-air-opt-h-merge-blks blocks 0 nb blks-m nil) t)
-                      (let* ((s1 (xa-air-opt-l-sbpos-try-split-loop rpo blocks preds in-m out-m blkidx info nb))
-                             (sblks (if (null s1) (xa-air-opt-l-sbpos-try-split-hdr rpo blocks preds in-m out-m blkidx info nb) s1)))
+                      (let* ((cands (xa-air-opt-l-sbpos-split-cands rpo blocks preds in-m out-m blkidx info nil))
+                             (s1 (if (null cands) nil
+                                   (xa-air-opt-l-sbpos-try-split-loop cands blocks preds in-m out-m blkidx info nb)))
+                             (sblks (if (or s1 (null cands)) s1
+                                      (xa-air-opt-l-sbpos-try-split-hdr cands blocks preds in-m out-m blkidx info nb))))
                         (if (null sblks) (cons blocks nil) (cons sblks t))))))))))))))
