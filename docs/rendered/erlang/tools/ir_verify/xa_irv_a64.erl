@@ -5180,23 +5180,24 @@ xav_a64_verify_s_lisp_rt(Comp, SPath, Td, Tag, RtTbls) ->
 xav_a64_run_file_mode(Cfg, Td, T0) ->
     Comp = maps:get("compiler", Cfg, nil),
     Lp = maps:get("file", Cfg, nil),
+    Lbl = xav_file_label(Cfg),
     case (not al_truthy(xav_file_exists_p(Lp))) of
         true -> xav_finish(Td, T0, nil, ("source file not found: " ++ Lp));
         false ->
             RtTbls = xav_make_rt_tables_opts(maps:get("strict-unpriv", Cfg, nil)),
             {values, Ok1, M1, Af1, Mf1, Mi1} = xav_a64_verify_lisp_rt(Comp, Lp, Td, "file_a64_o1", nil, RtTbls),
             case (Ok1 =:= nil orelse Ok1 =:= []) of
-                true -> xav_finish(Td, T0, nil, (Lp ++ " (AArch64 -O1): " ++ M1));
+                true -> xav_finish(Td, T0, nil, (Lbl ++ " (AArch64 -O1): " ++ M1));
                 false ->
                     {values, Ok2, M2, Af2, Mf2, Mi2} = xav_a64_verify_lisp_rt(Comp, Lp, Td, "file_a64_o2", true, RtTbls),
                     case (Ok2 =:= nil orelse Ok2 =:= []) of
-                        true -> xav_finish(Td, T0, nil, (Lp ++ " (AArch64 -O2): " ++ M2));
+                        true -> xav_finish(Td, T0, nil, (Lbl ++ " (AArch64 -O2): " ++ M2));
                         false ->
                             xav_finish(
                                 Td,
                                 T0,
                                 true,
-                                ("file=" ++ Lp ++ " a64-o1(air_fns=" ++ al_str(Af1) ++ ",mir_fns=" ++ al_str(Mf1) ++ ",mir_insts=" ++ al_str(Mi1) ++ ")" ++ " a64-o2(air_fns=" ++ al_str(Af2) ++ ",mir_fns=" ++ al_str(Mf2) ++ ",mir_insts=" ++ al_str(Mi2) ++ ")")
+                                ("file=" ++ Lbl ++ " a64-o1(air_fns=" ++ al_str(Af1) ++ ",mir_fns=" ++ al_str(Mf1) ++ ",mir_insts=" ++ al_str(Mi1) ++ ")" ++ " a64-o2(air_fns=" ++ al_str(Af2) ++ ",mir_fns=" ++ al_str(Mf2) ++ ",mir_insts=" ++ al_str(Mi2) ++ ")")
                             )
                     end
             end
