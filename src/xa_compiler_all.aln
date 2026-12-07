@@ -226229,9 +226229,26 @@ pF U2 ^ !pF0 xA8w
         (error (cat "Type error: " (cat (xa-tr-ty-show raw) (cat " is " (cat (xa-tr-ty-show lhs)
           (cat ", but " (cat fname (cat " requires " (xa-tr-ty-show rhs)))))))))))))
 
+;; True when every synthetic Skolem symbol `__xat_at_*` occurring inside `stk` is declared in caller mode map `tps`.
+(def xa-trmp-skolems-bound-p (stk tps)
+  (if (null stk)
+    t
+    (let ((x (car stk)) (rem (cdr stk)))
+      (cond
+        ((null x) (xa-trmp-skolems-bound-p rem tps))
+        ((symbolp x)
+         (let ((nm (string-downcase (str x))))
+           (if (and (string-eq-at nm 0 (xa-trat-skolem-pfx)) (null (xa-sb-has-p nm tps)))
+             nil
+             (xa-trmp-skolems-bound-p rem tps))))
+        ((pairp x) (xa-trmp-skolems-bound-p (cons (car x) (cons (cdr x) rem)) tps))
+        (t (xa-trmp-skolems-bound-p rem tps))))))
+
 ;; Resolves a call of a constrained generic to its monomorphized instance (or, inside a check copy, to the
 ;; callee's check copy): Wave-T11 unification, or checked matching when the generic carries `:where`
 ;; multi-parameter or equality constraints; then the expected type fixes still-unbound (return-only) parameters.
+;; In abstract mode (`__xat__chk`), preserves associated-type and return-only return types via `__xa_uniq` so `gtyp`
+;; never erases unbound callee Skolem or return-only parameters to gradual `any`.
 (def xa-trmp-rw-generic (hn args tys tps ctx st)
   (let* ((g (cdr (xa-avl-get (cat "g:" hn) ctx)))
          (ps (nth 2 g))
@@ -226249,9 +226266,15 @@ pF U2 ^ !pF0 xA8w
          (rty (xa-trat-fix-ty (if (nth 3 g) (xa-tr-inst-ty (nth 4 g) tyenv tpset) nil) tps ctx))
          (benv (xa-tr-bind-cps cps tyargs nil)))
     (if (xa-tr-abs-p tps)
-      (let ((_en (xa-tr-chk-entail cps tyargs tps ctx hn))
-            (_mu (xa-trmp-chk-gcons mu eqs benv tps ctx hn)))
-        (list (cons (sym (xa-tr-chk-name hn)) args) rty st))
+      (let* ((_en (xa-tr-chk-entail cps tyargs tps ctx hn))
+             (_mu (xa-trmp-chk-gcons mu eqs benv tps ctx hn))
+             (call (cons (sym (xa-tr-chk-name hn)) args))
+             (need-ty (and rty (nth 3 g)
+                        (not (and (pairp rty) (symbolp (car rty)) (equal (string-downcase (str (car rty))) "values")))
+                        (xa-trmp-skolems-bound-p (list rty) tps)
+                        (or (xa-trat-has-proj-p (nth 4 g) ctx)
+                          (not (null (xa-trmp-ret-only-set (nth 10 g) (xa-trmp-ptys ps nil) ctx nil)))))))
+        (list (if need-ty (list '__xa_uniq nil call (list 'quote rty)) call) rty st))
       (let* ((idents (xa-tr-cp-idents tyargs cps hn nil))
              (_im (xa-tr-chk-impls cps tyargs ctx))
              (_mu (xa-trmp-chk-gcons mu eqs benv tps ctx hn))
