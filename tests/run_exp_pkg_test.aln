@@ -5024,7 +5024,8 @@
                     (run-catalog-count repo-dir)
                     (scicomp-compiles repo-dir alien tmp-dir mods)
                     (verify-experimental-air repo-dir alien tmp-dir (sh/path-join repo-dir "build/alien-ir-verify") mods)
-                    (transcript-parity repo-dir alien tmp-dir "exp_fmm_levelset" "tests/exp_fmm_levelset_test.aln"))))
+                    (transcript-parity repo-dir alien tmp-dir "exp_fmm_levelset" "tests/exp_fmm_levelset_test.aln")
+                    (transcript-parity repo-dir alien tmp-dir "exp_fmm_levelset_scale" "tests/exp_fmm_levelset_scale_test.aln"))))
     (if timer nil (print "[SKIP] FMM edge RSS: GNU time not found"))
     (if (transcript-build repo-dir alien (list "-O2") "tests/exp_fmm_levelset_edge_test.aln" bin)
       (->> checked
