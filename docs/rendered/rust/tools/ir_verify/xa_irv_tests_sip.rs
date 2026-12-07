@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 7 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 8 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -84,6 +84,7 @@ fn xav_sip_test_flip(s: String, i: i64) -> String {
 fn xav_sip_test_binding(elf: String, dump: Val, comp: String, td: String) -> String {
     let text = xav_elf_bind_form(xav_sip_test_flip(elf, 192), dump, comp, td);
     let data = xav_elf_bind_form(xav_sip_test_flip(elf, al_wrap((elf.len() - 8))), dump, comp, td);
+    let dead = xav_elf_bind_form(elf, xav_sip_test_dead_dump(), comp, td);
     let first_table = xav_elf_bind_form(xav_sip_test_flip(elf, al_wrap((elf.len() - 24))), dump, comp, td);
     if (!(text == "ELF text differs from re-encoded MIR")) {
         concat("text mutation: ", text)
@@ -91,6 +92,8 @@ fn xav_sip_test_binding(elf: String, dump: Val, comp: String, td: String) -> Str
         concat("second table mutation: ", data)
     } else if (!(first_table == "ELF jump-table data differs from the MIR manifest")) {
         concat("first table mutation: ", first_table)
+    } else if (string_find(dead, "unreachable instruction", 0) < 0) {
+        concat("unreachable gadget block: ", dead)
     } else if (xav_elf_bind_bytes(xav_sip_test_flip(elf, 128), elf) == "") {
         "accepted a modified PT_LOAD offset"
     } else if (xav_elf_bind_bytes(concat(elf, "extra"), elf) == "") {
@@ -188,6 +191,38 @@ fn xav_sip_test_count_dump(bounded: bool) -> Vec<Val> {
                 None
             ],
             vec!["xfn_sip_count", 1, 0, true, body, None]
+        ]
+    ]
+}
+
+/// A block no control path reaches is checked for opcode and label bounds only, so its bytes must never be bound.
+// local
+fn xav_sip_test_dead_dump() -> Vec<Val> {
+    vec![
+        sym("xa-air-mir-dump"),
+        "dead-test",
+        None,
+        None,
+        vec![
+            vec![
+                "xfn_sip_dead",
+                0,
+                0,
+                true,
+                vec![
+                    vec![0, "xfn_sip_dead"],
+                    vec![4, 0, 7],
+                    vec![21],
+                    vec![0, ".Lsip_dead"],
+                    vec![4, 0, 4198408],
+                    vec![3, 0, 0, 1],
+                    vec![4, 11, 4194496],
+                    vec![60, 11],
+                    vec![71, 208, 0],
+                    vec![21]
+                ],
+                None
+            ]
         ]
     ]
 }

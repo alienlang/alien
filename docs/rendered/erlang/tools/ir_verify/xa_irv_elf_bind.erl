@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 15 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 22 fns, 0 structs | 3 effectful]
 -module(alien_mod).
 -export([xav_elf_bind_bytes/2, xav_elf_encode/5, xav_elf_bind_form/4, xav_elf_bind_files/4]).
 
@@ -181,6 +181,118 @@ xav_elf_table_names_p(Tables) ->
             end
     end.
 
+%% Push a block's successors onto the reachability worklist, newest first.
+% local
+% -spec xav_elf_push_blks(list(), list()) -> list().
+xav_elf_push_blks(Xs, Wl) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Wl;
+        false -> xav_elf_push_blks(al_cdr(Xs), al_cons(al_car(Xs), Wl))
+    end.
+
+%% Mark the blocks the entry reaches through the MIR verifier's own CFG (`cx` is
+%% `(vec imap bmap nb l2b llist fn-name has-jtbl jtbl-map)`), so verified jump-table arms count as reached.
+% local
+% -spec xav_elf_reach(list(), list(any()), xai_int_set()) -> xai_int_set().
+xav_elf_reach(Wl, Cx, Seen) ->
+    case (Wl =:= nil orelse Wl =:= []) of
+        true -> Seen;
+        false ->
+            B = al_car(Wl),
+            case ((B < 0) orelse (B >= al_at(Cx, 2)) orelse maps:is_key(B, Seen)) of
+                true -> xav_elf_reach(al_cdr(Wl), Cx, Seen);
+                false ->
+                    {values, Succs, _J, _E, _D} = xav_amir_block_succs(
+                        B,
+                        al_at(Cx, 2),
+                        al_at(Cx, 1),
+                        al_at(Cx, 0),
+                        al_at(Cx, 4),
+                        al_at(Cx, 3),
+                        al_at(Cx, 5),
+                        al_at(Cx, 6),
+                        al_at(Cx, 7)
+                    ),
+                    xav_elf_reach(xav_elf_push_blks(Succs, al_cdr(Wl)), Cx, al_put(Seen, B, true))
+            end
+    end.
+
+%% Index of the first instruction of block `[s, e)` that emits bytes; a bare label emits none.
+% local
+% -spec xav_elf_blk_code(xai_inst_vec(), integer(), integer()) -> integer().
+xav_elf_blk_code(Imap, S, E) ->
+    case (S >= E) of
+        true -> -1;
+        false -> case (al_car(al_at(Imap, S)) =:= 0) of
+            true -> xav_elf_blk_code(Imap, al_wrap((S + 1)), E);
+            false -> S
+        end
+    end.
+
+%% Report the first unreached block that emits bytes. The dataflow pass visits reachable blocks only, so such
+%% bytes (an unguarded indirect jump, an absolute store, a thread-context write) would enter the bound image
+%% with no check beyond opcode and label bounds.
+% local
+% -spec xav_elf_dead_err(integer(), integer(), xai_blk_vec(), xai_inst_vec(), xai_int_set(), string()) -> string().
+xav_elf_dead_err(B, Nb, Bmap, Imap, Seen, Fname) ->
+    case (B >= Nb) of
+        true -> "";
+        false -> case maps:is_key(B, Seen) of
+            true -> xav_elf_dead_err(al_wrap((B + 1)), Nb, Bmap, Imap, Seen, Fname);
+            false -> I = xav_elf_blk_code(Imap, al_car(al_at(Bmap, B)), al_cdr(al_at(Bmap, B))),
+            case (I < 0) of
+                true -> xav_elf_dead_err(al_wrap((B + 1)), Nb, Bmap, Imap, Seen, Fname);
+                false -> (Fname ++ "@" ++ al_str(I) ++ ": unreachable instruction in the closed packed profile" ++ " (no dataflow check verifies its bytes)")
+            end
+        end
+    end.
+
+%% Resolve a function's jump-table manifest to target blocks exactly as the dispatch verifier does.
+% local
+% -spec xav_elf_jmap(any(), xai_str_int_map(), string()) -> xai_jtbl_map().
+xav_elf_jmap(Jtbls, L2b, Fname) ->
+    {values, Ok, _Err, Jm, _Cl} = xav_amir_build_jtbl_map(Jtbls, L2b, Fname, #{}, #{}),
+    case al_truthy(Ok) of
+        true -> Jm;
+        false -> #{}
+    end.
+
+%% Build one function's CFG and report its first unreachable instruction, or "" when every block is reached.
+% local
+% -spec xav_elf_fn_dead_err(any()) -> string().
+xav_elf_fn_dead_err(Fe) ->
+    Fname = al_str(al_nth(0, Fe)),
+    Idx = xav_index_fn(al_nth(4, Fe)),
+    L2b = al_nth(4, Idx),
+    HasJ = (xav_list_len(Fe) =:= 6),
+    Jmap = case al_truthy(HasJ) of
+        true -> xav_elf_jmap(al_nth(5, Fe), L2b, Fname);
+        false -> #{}
+    end,
+    Cx = al_vec([al_nth(1, Idx), al_nth(2, Idx), al_nth(3, Idx), L2b, al_nth(5, Idx), Fname, HasJ, Jmap]),
+    xav_elf_dead_err(
+        0,
+        al_nth(3, Idx),
+        al_nth(2, Idx),
+        al_nth(1, Idx),
+        xav_elf_reach([0], Cx, #{}),
+        Fname
+    ).
+
+%% Every emitted byte must belong to verified code, so one unreachable instruction rejects the whole image.
+% local
+% -spec xav_elf_dead_code_err(list()) -> string().
+xav_elf_dead_code_err(Fns) ->
+    case (not (is_list(Fns) andalso Fns =/= [])) of
+        true -> "";
+        false ->
+            E = xav_elf_fn_dead_err(al_car(Fns)),
+            case (E =:= "") of
+                true -> xav_elf_dead_code_err(al_cdr(Fns));
+                false -> E
+            end
+    end.
+
 %% Commit to the complete function list and every table; legacy entries lack a binding manifest.
 % local
 % -spec xav_elf_plan(list(), list(), list()) -> {boolean(), list(), list()}.
@@ -235,10 +347,15 @@ xav_elf_bind_form(Elf, Form, Comp, Td) ->
             al_pairp(al_nth(4, Form)))) of
             true -> "ELF binding requires a nonempty x86-64 MIR dump";
             false -> {values, Ok, Msg, _Af, _Mf, _Mi} = xav_verify_air_form_rt(Form, xav_make_rt_tables_opts(true)),
+            Dead = case al_truthy(Ok) of
+                true -> xav_elf_dead_code_err(al_nth(4, Form));
+                false -> ""
+            end,
             case (not al_truthy(Ok)) of
                 true -> Msg;
-                false ->
-                    {values, Planned, Code, Data} = xav_elf_plan(al_nth(4, Form), [[0, "_start"]], nil),
+                false -> case (not (Dead =:= "")) of
+                    true -> Dead;
+                    false -> {values, Planned, Code, Data} = xav_elf_plan(al_nth(4, Form), [[0, "_start"]], nil),
                     case (not al_truthy(Planned)) of
                         true -> "MIR is not in the closed packed ELF profile";
                         false ->
@@ -249,6 +366,7 @@ xav_elf_bind_form(Elf, Form, Comp, Td) ->
                                 false -> Why
                             end
                     end
+                end
             end
         end
     end.
@@ -276,6 +394,8 @@ al_truthy(_) -> true.
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
 
+al_vec(Xs) -> {al_vec, Xs}.
+
 al_at(nil, _) -> nil;
 al_at({al_vec, L}, I) ->
     Len = length(L),
@@ -285,6 +405,13 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
+
+al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
+al_put({al_vec, L}, I, V) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    {Prefix, [_ | Suffix]} = lists:split(K, L),
+    {al_vec, Prefix ++ [V | Suffix]}.
 
 al_len(nil) -> 0;
 al_len({al_vec, L}) -> length(L);

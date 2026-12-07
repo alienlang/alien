@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 7 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 8 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -186,6 +186,7 @@ func xavSipTestFlip(s string, i int64) string {
 func xavSipTestBinding(elf string, dump any, comp string, td string) string {
 	text := xavElfBindForm(xavSipTestFlip(elf, 192), dump, comp, td)
 	data := xavElfBindForm(xavSipTestFlip(elf, alWrap((alLen(elf) - 8))), dump, comp, td)
+	dead := xavElfBindForm(elf, xavSipTestDeadDump(), comp, td)
 	firstTable := xavElfBindForm(xavSipTestFlip(elf, alWrap((alLen(elf) - 24))), dump, comp, td)
 	if (!(alEqual(text, "ELF text differs from re-encoded MIR"))) {
 		return alCat("text mutation: ", text)
@@ -193,6 +194,8 @@ func xavSipTestBinding(elf string, dump any, comp string, td string) string {
 		return alCat("second table mutation: ", data)
 	} else if (!(alEqual(firstTable, "ELF jump-table data differs from the MIR manifest"))) {
 		return alCat("first table mutation: ", firstTable)
+	} else if (stringFind(dead, "unreachable instruction", 0) < 0) {
+		return alCat("unreachable gadget block: ", dead)
 	} else if alEqual(xavElfBindBytes(xavSipTestFlip(elf, 128), elf), "") {
 		return "accepted a modified PT_LOAD offset"
 	} else if alEqual(xavElfBindBytes(alCat(elf, "extra"), elf), "") {
@@ -290,6 +293,38 @@ func xavSipTestCountDump(bounded bool) []any {
 				nil,
 			},
 			[]any{"xfn_sip_count", 1, 0, true, body, nil},
+		},
+	}
+}
+
+// A block no control path reaches is checked for opcode and label bounds only, so its bytes must never be bound.
+// local
+func xavSipTestDeadDump() []any {
+	return []any{
+		alSym("xa-air-mir-dump"),
+		"dead-test",
+		nil,
+		nil,
+		[]any{
+			[]any{
+				"xfn_sip_dead",
+				0,
+				0,
+				true,
+				[]any{
+					[]any{0, "xfn_sip_dead"},
+					[]any{4, 0, 7},
+					[]any{21},
+					[]any{0, ".Lsip_dead"},
+					[]any{4, 0, 4198408},
+					[]any{3, 0, 0, 1},
+					[]any{4, 11, 4194496},
+					[]any{60, 11},
+					[]any{71, 208, 0},
+					[]any{21},
+				},
+				nil,
+			},
 		},
 	}
 }
