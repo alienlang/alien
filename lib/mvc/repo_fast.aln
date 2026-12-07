@@ -398,13 +398,18 @@
       (let ((ok (match (at vs i) ((dbt/DbReal r) (dbt/db-f64-finite-p r)) (_ t))))
         (and ok (row-vals-finite-p vs (fx+ i 1) n)))))
 
+  ;; Rebuild ascending PK order keys from the reversed allocation list.
+  (def- pk-ord-keys ((pks-rev (list i64)) (acc (list bt/OrdKey))) -> (list bt/OrdKey)
+    (if (null pks-rev) acc (pk-ord-keys (cdr pks-rev) (cons (bt/make-ordkey (dbt/DbInt (car pks-rev)) (car pks-rev)) acc))))
+
   ;; Bulk-stage a list of auto-PK row inserts into unindexed table tid with ONE TableData and ONE DbSnap rebuild.
+  ;; The PK order tree takes the whole run in one bt/ord-append-asc instead of one AVL path copy per row.
   ;; Returns (Ok (vec next-tx next-seq allocated-pks-in-order)) or (Err DbErr) if any row violates arity/pk/float rules.
   (def- unindexed-puts-loop ((tid i64) (ncols i64) (batch (list dbt/DbRow)) (cur-seq i64)
                              (rows (map i64 dbt/DbRow)) (pk-ord bt/OrdTree)
                              (ops (list st/TxnOp)) (pks-rev (list i64))) -> (res/Result (tuple (map i64 dbt/DbRow) bt/OrdTree (list st/TxnOp) i64 (list i64)) dbt/DbErr)
     (cond
-      ((null batch) (res/Ok (vec rows pk-ord ops cur-seq (reverse pks-rev))))
+      ((null batch) (res/Ok (vec rows (bt/ord-append-asc pk-ord (pk-ord-keys pks-rev nil)) ops cur-seq (reverse pks-rev))))
       ((fx>= cur-seq (dbt/DB-I61-MAX))
        (res/Err (dbt/DbErrRange (cat "sequence exhausted for table-id=" (str tid)))))
       (t
@@ -421,7 +426,7 @@
            (t
             (let ((r1 (stamp-row-pk row0 pk)))
               (unindexed-puts-loop tid ncols (cdr batch) pk
-                (put rows pk r1) (bt/ord-insert pk-ord (dbt/DbInt pk) pk)
+                (put rows pk r1) pk-ord
                 (cons (st/TxnPut tid pk r1) ops) (cons pk pks-rev)))))))))
 
   ;; Commit a homogeneous run of auto-PK inserts into unindexed table tid on tx in ONE TableData/DbSnap update.
