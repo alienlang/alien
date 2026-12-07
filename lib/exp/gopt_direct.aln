@@ -208,50 +208,53 @@
 
   ;; Pops collinear-violating hull points from flat hull stack while left-turn fails.
   (def- hull-pop ((scr &i32-vec) (hoff i64) (scores &f64-vec) (sizes f64-vec)
-                  (cnt i64) (sk f64) (yk f64) (scale f64)) -> i64
+                  (cnt i64) (sk f64) (yk f64) (factor f64)) -> i64
     (if (fx< cnt 2) cnt
       (let* ((b (i32-vec-ref scr (fx+ hoff (fx- cnt 1))))
              (c0 (i32-vec-ref scr (fx+ hoff (fx- cnt 2))))
-             (yb (f64/ (f64-vec-ref scores (i32-vec-ref scr (fx+ 8 b))) scale))
-             (yc (f64/ (f64-vec-ref scores (i32-vec-ref scr (fx+ 8 c0))) scale))
+             (yb (f64* (f64-vec-ref scores (i32-vec-ref scr (fx+ 8 b))) factor))
+             (yc (f64* (f64-vec-ref scores (i32-vec-ref scr (fx+ 8 c0))) factor))
              (sb (f64-vec-ref sizes b))
              (sc (f64-vec-ref sizes c0))
              (lhs (f64* (f64- yb yc) (f64- sk sb)))
              (rhs (f64* (f64- yk yb) (f64- sb sc))))
-        (if (f64> lhs rhs) (hull-pop scr hoff scores sizes (fx- cnt 1) sk yk scale) cnt))))
+        (if (f64> lhs rhs) (hull-pop scr hoff scores sizes (fx- cnt 1) sk yk factor) cnt))))
 
   ;; Builds Andrew's lower convex chain into scr[hoff..hoff+cnt) and stores cnt at scr[6].
   (def- build-hull ((scr !i32-vec) (hoff i64) (scores &f64-vec) (sizes f64-vec)
-                    (k i64) (scale f64) (cnt i64)) -> !i32-vec
+                    (k i64) (factor f64) (cnt i64)) -> !i32-vec
     (if (fx< k 0) (i32-vec-set scr 6 cnt)
       (let ((r0 (i32-vec-ref scr (fx+ 8 k))))
         (if (fx< r0 0)
-          (build-hull scr hoff scores sizes (fx- k 1) scale cnt)
+          (build-hull scr hoff scores sizes (fx- k 1) factor cnt)
           (let ((sc (f64-vec-ref scores r0)))
             (if (not (d-finite? sc))
-              (build-hull scr hoff scores sizes (fx- k 1) scale cnt)
-              (let* ((yk (f64/ sc scale))
+              (build-hull scr hoff scores sizes (fx- k 1) factor cnt)
+              (let* ((yk (f64* sc factor))
                      (sk (f64-vec-ref sizes k))
-                     (ncnt (hull-pop scr hoff scores sizes cnt sk yk scale)))
+                     (ncnt (hull-pop scr hoff scores sizes cnt sk yk factor)))
                 (build-hull (i32-vec-set scr (fx+ hoff ncnt) k) hoff scores sizes
-                  (fx- k 1) scale (fx+ ncnt 1)))))))))
+                  (fx- k 1) factor (fx+ ncnt 1)))))))))
 
   ;; Filters hull points admitting a Lipschitz constant K > 0 into scr[soff..soff+ns), storing ns at scr[1].
+  ;; Cross-multiplies positive size deltas to avoid division overflow or outlier underflow.
   (def- select-potential ((scr !i32-vec) (hoff i64) (soff i64) (cnt i64) (scores &f64-vec)
-                          (sizes f64-vec) (scale f64) (floor0 f64) (i i64) (ns i64)) -> !i32-vec
+                          (sizes f64-vec) (factor f64) (floor0 f64) (i i64) (ns i64)) -> !i32-vec
     (if (fx>= i cnt) (i32-vec-set scr 1 ns)
       (let* ((k0 (i32-vec-ref scr (fx+ hoff i)))
-             (y0 (f64/ (f64-vec-ref scores (i32-vec-ref scr (fx+ 8 k0))) scale))
+             (y0 (f64* (f64-vec-ref scores (i32-vec-ref scr (fx+ 8 k0))) factor))
              (s0 (f64-vec-ref sizes k0))
              (ok (if (fx>= (fx+ i 1) cnt) t
                    (let* ((k1 (i32-vec-ref scr (fx+ hoff (fx+ i 1))))
-                          (y1 (f64/ (f64-vec-ref scores (i32-vec-ref scr (fx+ 8 k1))) scale))
+                          (y1 (f64* (f64-vec-ref scores (i32-vec-ref scr (fx+ 8 k1))) factor))
                           (s1 (f64-vec-ref sizes k1))
-                          (slope (f64/ (f64- y1 y0) (f64- s1 s0)))
-                          (tgt (f64/ (f64- y0 floor0) s0)))
-                     (and (f64> slope 0.0) (or (f64< tgt slope) (f64= tgt slope)))))))
+                          (dy (f64- y1 y0))
+                          (dd (f64- s1 s0))
+                          (lhs (f64* dy s0))
+                          (rhs (f64* (f64- y0 floor0) dd)))
+                     (and (f64> dy 0.0) (or (f64> lhs rhs) (f64= lhs rhs)))))))
         (select-potential (if ok (i32-vec-set scr (fx+ soff ns) k0) scr)
-          hoff soff cnt scores sizes scale floor0 (fx+ i 1) (if ok (fx+ ns 1) ns)))))
+          hoff soff cnt scores sizes factor floor0 (fx+ i 1) (if ok (fx+ ns 1) ns)))))
 
   ;; Finds the smallest occupied splittable key (largest rectangle) when no finite hull exists.
   (def- find-largest ((scr &i32-vec) (k i64) (limit i64)) -> i64
@@ -419,16 +422,16 @@
     (if (fx> (fx+ used 2) (search-budget s))
       (finish-direct s centers best-id best-v used 'budget)
       (let* ((max-k (i32-vec-ref scr 5))
-             (bscale (if (and (d-finite? best-v) (f64> (d-abs best-v) 0.0)) (d-abs best-v) 1.0))
-             (scale (max-head-scale scr scores 0 (fx+ max-k 1) bscale))
-             (f0 (f64/ best-v scale))
+             (peak (max-head-scale scr scores 0 (fx+ max-k 1) (if (d-finite? best-v) (d-abs best-v) 0.0)))
+             (factor (if (f64> peak 1.0e290) 0.03125 1.0))
+             (f0 (f64* best-v factor))
              (floor0 (f64- f0 (f64* (search-eps s) (d-abs f0))))
              (top-split (let ((ms (fx- (search-max-split s) 1))) (if (fx< max-k ms) max-k ms)))
              (hoff (search-hull-off s))
              (soff (search-sel-off s))
-             ((s1 !i32-vec) (build-hull scr hoff scores (search-sizes s) top-split scale 0))
+             ((s1 !i32-vec) (build-hull scr hoff scores (search-sizes s) top-split factor 0))
              (hcnt (i32-vec-ref s1 6))
-             ((s2 !i32-vec) (select-potential s1 hoff soff hcnt scores (search-sizes s) scale floor0 0 0))
+             ((s2 !i32-vec) (select-potential s1 hoff soff hcnt scores (search-sizes s) factor floor0 0 0))
              (ns0 (i32-vec-ref s2 1))
              (fallback (if (fx= ns0 0) (find-largest s2 0 (fx+ top-split 1)) -1))
              ((s3 !i32-vec) (if (fx>= fallback 0) (i32-vec-set (i32-vec-set s2 soff fallback) 1 1) s2))
