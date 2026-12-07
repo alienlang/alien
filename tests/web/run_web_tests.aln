@@ -85,6 +85,8 @@
         (acr-job root "proxy_unified_test" "main" "PASS proxy_unified_test")
         (acr-job root "w7_compress_acr_test" "main" "PASS w7_compress_acr_test")
         (aln-job-opt root "w7_compress_acr_test" "-O1" (list "--acr") "main" "PASS w7_compress_acr_test" nil 120)
+        (acr-job root "w75_transport_rfc_test" "main" "PASS w75_transport_rfc_test")
+        (aln-job-opt root "w75_transport_rfc_test" "-O1" (list "--acr") "main" "PASS w75_transport_rfc_test" nil 180)
         (acr-job root "w7_cache_ratelimit_acr_test" "main" "0")
         (aln-job-opt root "w7_cache_ratelimit_acr_test" "-O1" (list "--acr") "main" "0" nil 120)
         (acr-job root "ws_devhost_test" "main" "0")

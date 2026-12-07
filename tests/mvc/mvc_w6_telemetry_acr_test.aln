@@ -40,7 +40,8 @@
     ((wt/RespEmpty) "")
     ((wt/RespBytes b) b)
     ((wt/RespHtml doc) (html/safehtml-bytes doc))
-    ((wt/RespAssetId id) id)))
+    ((wt/RespAssetId id) id)
+    ((wt/RespHeadLen _) "")))
 
 ;; Lookup a response header case-insensitively.
 (def- resp-hdr ((r wt/WebResp) (k str)) -> (? str)

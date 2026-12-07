@@ -9,7 +9,9 @@
     VerifiedAsset verifiedasset-p verifiedasset-url-path verifiedasset-file-path
     verifiedasset-content-type verifiedasset-size verifiedasset-etag verifiedasset-allow-html verified-asset-create
     ReqBody ReqEmpty ReqBytes
-    RespBody RespEmpty RespBytes RespHtml RespAssetId
+    RespBody RespEmpty RespBytes RespHtml RespAssetId RespHeadLen resp-head-body resp-head-len
+    EarlyHint earlyhint-link early-hint-link early-hints-validate early-hint-value-ok-p early-hint-field-p
+    EARLY-HINT-FIELD EARLY-HINTS-MAX EARLY-HINT-MAX-BYTES early-hints-status-p resp-early-hints resp-with-early-hints
     ReqEnv make-reqenv reqenv-p reqenv-now-unix reqenv-now-ms reqenv-nonce reqenv-authenticated reqenv-principal reqenv-tenant
     WebReq make-webreq webreq-p webreq-proto webreq-method webreq-path webreq-raw-query webreq-authority
     webreq-headers webreq-params webreq-body webreq-peer-addr webreq-tls-peer-cert webreq-deadline-ns webreq-req-id
@@ -62,11 +64,14 @@
     (ReqBytes (data str)))
 
   ;; Writable response body variant enforcing unforgeable html/SafeHtml and startup-manifest-only RespAssetId.
+  ;; RespHeadLen is a bodyless HEAD reply (RFC 9110 8.6): byte-len >= 0 is the exact Content-Length the matching
+  ;; GET would carry, a negative byte-len omits Content-Length; transports send zero body bytes either way.
   (data RespBody
     (RespEmpty)
     (RespBytes (data str))
     (RespHtml (doc html/SafeHtml))
-    (RespAssetId (asset-id str)))
+    (RespAssetId (asset-id str))
+    (RespHeadLen (byte-len i64)))
 
   ;; Injected wall-clock time, CSPRNG nonce, and verified authentication state supplied by the shell.
   (struct ReqEnv
@@ -414,7 +419,8 @@
          (res/Ok (make-verifiedasset url-path (cat rtrim url-path) content-type size etag allow-html))))))
 
   ;; Validate all response header pairs, active-HTML sink boundary, and single valid Content-Type on RespBytes.
-  (def- validate-hdrs-loop ((hs (list (pair str str))) (allow-html bool) (need-ct bool) (ct-cnt i64))
+  ;; Transport-owned :early-hint fields must each carry a valid Link value, at most EARLY-HINTS-MAX of them.
+  (def- validate-hdrs-loop ((hs (list (pair str str))) (allow-html bool) (need-ct bool) (ct-cnt i64) (eh-cnt i64))
     -> (res/Result bool str)
     (if (null hs)
       (cond
@@ -426,12 +432,16 @@
              (v (cdr kv))
              (is-ct (equal (ascii-lower k) "content-type")))
         (cond
+          ((early-hint-field-p k)
+           (if (and (fx< eh-cnt (EARLY-HINTS-MAX)) (early-hint-value-ok-p v))
+             (validate-hdrs-loop (cdr hs) allow-html need-ct ct-cnt (fx+ eh-cnt 1))
+             (res/Err "invalid or excessive 103 Early Hints Link value")))
           ((not (valid-header-name-p k)) (res/Err (cat "invalid response header name: " k)))
           ((not (valid-header-val-p v)) (res/Err (cat "invalid response header value for: " k)))
           ((and is-ct (not (valid-media-type-p v))) (res/Err (cat "malformed Content-Type value: " v)))
           ((and is-ct (not allow-html) (forbidden-html-mime-p v))
            (res/Err "active HTML/XML/SVG Content-Type requires RespHtml or explicit resp-raw-html-unsafe"))
-          (t (validate-hdrs-loop (cdr hs) allow-html need-ct (if is-ct (fx+ ct-cnt 1) ct-cnt)))))))
+          (t (validate-hdrs-loop (cdr hs) allow-html need-ct (if is-ct (fx+ ct-cnt 1) ct-cnt) eh-cnt))))))
 
   ;; True iff status is a final (non-1xx) RFC 9110 status code a handler may emit (200..599); 1xx/out-of-range
   ;; codes would desync the HTTP/1.1 framing (e.g. a handler-emitted 101 followed by keep-alive bytes).
@@ -451,18 +461,19 @@
               ((RespHtml _) t)
               ((RespAssetId _) nil)
               ((RespEmpty) t)
+              ((RespHeadLen _) t)
               ((RespBytes _) (webresp-raw-html-unsafe resp))))
           (need-ct
             (match (webresp-body resp)
               ((RespBytes b) (fx> (len b) 0))
               (_ nil))))
-      (validate-hdrs-loop (webresp-headers resp) allow-html need-ct 0)))
+      (validate-hdrs-loop (webresp-headers resp) allow-html need-ct 0 0)))
 
   ;; Validate response headers for a startup-manifest VerifiedAsset response, honoring asset.allow-html and rejecting CRLF/bad headers.
   (def validate-asset-resp-headers ((resp WebResp) (asset VerifiedAsset)) -> (res/Result bool str)
     (if (not (resp-status-final-p (webresp-status resp)))
       (res/Err (cat "invalid final response status: " (str (webresp-status resp))))
-      (validate-hdrs-loop (webresp-headers resp) (verifiedasset-allow-html asset) t 0)))
+      (validate-hdrs-loop (webresp-headers resp) (verifiedasset-allow-html asset) t 0 0)))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Request Accessors, Response Builders & Strict Numeric Parsing
@@ -610,6 +621,7 @@
     (case status
       (100 "Continue")
       (101 "Switching Protocols")
+      (103 "Early Hints")
       (200 "OK")
       (201 "Created")
       (202 "Accepted")
@@ -633,6 +645,7 @@
       (413 "Content Too Large")
       (414 "URI Too Long")
       (415 "Unsupported Media Type")
+      (416 "Range Not Satisfiable")
       (417 "Expectation Failed")
       (422 "Unprocessable Content")
       (429 "Too Many Requests")
@@ -657,4 +670,102 @@
   ;; Parse a strict non-negative ASCII decimal integer (for Content-Length and typed route params).
   (def parse-nonneg-i64-strict ((s str)) -> (? i64)
     (let ((n (len s)))
-      (if (or (fx= n 0) (fx> n 18)) nil (parse-digits-loop s 0 n 0)))))
+      (if (or (fx= n 0) (fx> n 18)) nil (parse-digits-loop s 0 n 0))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. RFC 9110 8.6 HEAD Framing & RFC 8297 103 Early Hints
+  ;; ---------------------------------------------------------------------------
+
+  ;; Bodyless HEAD form of a GET body: exact byte count for bytes and non-deferred HTML, -1 (Content-Length omitted)
+  ;; for a deferred HTML page whose length is unknown until rendered; manifest assets keep their own exact framing.
+  (def resp-head-body ((b RespBody)) -> RespBody
+    (match b
+      ((RespEmpty) (RespHeadLen 0))
+      ((RespBytes s) (RespHeadLen (len s)))
+      ((RespHtml doc) (RespHeadLen (html/safehtml-byte-len doc)))
+      ((RespAssetId _) b)
+      ((RespHeadLen _) b)))
+
+  ;; Declared HEAD length of a RespHeadLen body, or -2 for every body variant that is not a HEAD declaration.
+  (def resp-head-len ((b RespBody)) -> i64
+    (match b ((RespHeadLen n) (if (fx< n 0) -1 n)) (_ -2)))
+
+  ;; Validated RFC 8297 Link value for a 103 Early Hints response (minted only through early-hint-link).
+  (struct EarlyHint
+    (link str))
+
+  ;; Reserved transport-owned pseudo field carrying one early hint inside WebResp headers (never sent as a field).
+  (def EARLY-HINT-FIELD () -> str ":early-hint")
+
+  ;; Hard cap on early hints per response.
+  (def EARLY-HINTS-MAX () -> i64 16)
+
+  ;; Hard cap on the bytes of one early hint Link value.
+  (def EARLY-HINT-MAX-BYTES () -> i64 2048)
+
+  ;; True iff every byte of s[i..n) is visible ASCII or SP (rejects CR, LF, NUL, HTAB, other CTLs, DEL, obs-text).
+  (def- hint-bytes-ok-p ((s str) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+        (let ((b (byte s i)))
+          (and (fx>= b 32) (fx<= b 126) (hint-bytes-ok-p s (fx+ i 1) n)))))
+
+  ;; True iff v is a non-empty Link field value ("<uri-reference>" then optional parameters) within the byte cap and
+  ;; with no trailing SP, so RFC 9113 8.2.1 field checks never drop a validated hint on H2.
+  (def early-hint-value-ok-p ((v str)) -> bool
+    (let ((n (len v)))
+      (and (fx> n 2) (fx<= n (EARLY-HINT-MAX-BYTES)) (fx= (byte v 0) 60) (not (fx= (byte v (fx- n 1)) 32))
+           (fx> (bytes-find-byte v 1 62) 1) (hint-bytes-ok-p v 0 n))))
+
+  ;; True iff k names the reserved :early-hint pseudo field.
+  (def early-hint-field-p ((k str)) -> bool
+    (and (fx= (len k) 11) (equal k (EARLY-HINT-FIELD))))
+
+  ;; Validate one Link value into an EarlyHint, failing closed on control bytes, empty or oversized values.
+  (def early-hint-link ((v str)) -> (res/Result EarlyHint str)
+    (if (early-hint-value-ok-p v)
+      (res/Ok (make-earlyhint v))
+      (res/Err "early hint: Link value must be <uri>[; params], visible ASCII, no trailing space, at most 2048 bytes")))
+
+  ;; Validate an ordered Link value list (at most EARLY-HINTS-MAX entries) into EarlyHints.
+  (def- hints-loop ((vs (list str)) (acc (list EarlyHint))) -> (res/Result (list EarlyHint) str)
+    (if (null vs)
+      (res/Ok (reverse acc))
+      (match (early-hint-link (car vs))
+        ((res/Err e) (res/Err e))
+        ((res/Ok h) (hints-loop (cdr vs) (cons h acc))))))
+
+  ;; Validate a whole early-hint list, rejecting more than EARLY-HINTS-MAX values fail-closed.
+  (def early-hints-validate ((vs (list str))) -> (res/Result (list EarlyHint) str)
+    (if (fx> (len vs) (EARLY-HINTS-MAX))
+      (res/Err "early hints: more than 16 Link values")
+      (hints-loop vs nil)))
+
+  ;; True iff a final status may be preceded by 103 Early Hints (2xx and 3xx except 304; never 4xx or 5xx).
+  (def early-hints-status-p ((st i64)) -> bool
+    (and (fx>= st 200) (fx<= st 399) (not (fx= st 304))))
+
+  ;; Early hint Link values carried by a response header list, in wire order (nil when none).
+  (def- early-hints-loop ((hs (list (pair str str))) (acc (list str))) -> (list str)
+    (cond
+      ((null hs) (reverse acc))
+      ((early-hint-field-p (car (car hs))) (early-hints-loop (cdr hs) (cons (cdr (car hs)) acc)))
+      (t (early-hints-loop (cdr hs) acc))))
+
+  ;; Early hint Link values of a response header list in wire order.
+  (def resp-early-hints ((hs (list (pair str str)))) -> (list str)
+    (early-hints-loop hs nil))
+
+  ;; Pair each hint with the reserved field name, preserving order.
+  (def- hint-pairs ((hints (list EarlyHint))) -> (list (pair str str))
+    (if (null hints) nil (cons (cons (EARLY-HINT-FIELD) (earlyhint-link (car hints))) (hint-pairs (cdr hints)))))
+
+  ;; Opt a response into RFC 8297 103 Early Hints: H1 (HTTP/1.1 only) and H2 send the hints before the final
+  ;; response; HTTP/1.0, 304, 4xx and 5xx never get them, and H3 drops them.
+  (def resp-with-early-hints ((resp WebResp) (hints (list EarlyHint))) -> WebResp
+    (if (null hints)
+      resp
+      (make-webresp (webresp-status resp)
+        (append (hint-pairs hints) (webresp-headers resp))
+        (webresp-trailers resp)
+        (webresp-body resp)
+        (webresp-raw-html-unsafe resp)))))
