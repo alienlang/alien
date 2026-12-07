@@ -46,23 +46,58 @@
     (let* ((a (math/exp (f64- 0.0 (abs-m v)))) (d0 (f64+ 1.0 a)))
       (f64/ (if (f64< v 0.0) a 1.0) d0)))
 
-  ;; Compute exact Bernoulli score and curvature without subtracting two near-one probabilities.
+  ;; First pass of a Bernoulli evaluation: a = exp(-|z|) of every linear predictor into the lanes of w (later the
+  ;; working weights), in a loop whose only call is the exponential; a row whose argument equals the previous
+  ;; row's (key, never equal to the initial NaN) reuses its value, as for the all-zero predictor of a fresh fit.
+  (def- logistic-exps ((eta f64-vec) (i i64) (n i64) (w !f64-vec) (key f64) (val f64)) -> !f64-vec
+    (if (fx>= i n) w
+      (let* ((k (f64- 0.0 (abs-m (f64-vec-ref eta i)))) (a (if (f64= k key) val (math/exp k))))
+        (logistic-exps eta (fx+ i 1) n (f64-vec-set w i a) k a))))
+
+  ;; Second pass: log1p(a) of every lane a of w into the lanes of g (later the scores), reusing the previous
+  ;; lane's value for an equal argument as logistic-exps does.
+  (def- logistic-logs ((w &f64-vec) (i i64) (n i64) (g !f64-vec) (key f64) (val f64)) -> !f64-vec
+    (if (fx>= i n) g
+      (let* ((x (f64-vec-ref w i)) (l (if (f64= x key) val (log1p x))))
+        (logistic-logs w (fx+ i 1) n (f64-vec-set g i l) x l))))
+
+  ;; The smaller of two non-NaN values, as a minsd select.
+  (defmacro fmin-m (a b) `(let* ((a# ,a) (b# ,b)) (if (f64< a# b#) a# b#)))
+
+  ;; The larger of two non-NaN values, as a maxsd select.
+  (defmacro fmax-m (a b) `(let* ((a# ,a) (b# ,b)) (if (f64> a# b#) a# b#)))
+
+  ;; +inf when the finite d is positive, else -inf (scaling by 1e300 twice lifts even the least subnormal far
+  ;; above the 1 subtracted, and the final scaling overflows either way).
+  (defmacro gate-of (d) `(f64* (f64* (f64- (f64* (f64* ,d 1.0e300) 1.0e300) 1.0) 1.0e300) 1.0e300))
+
+  ;; a when the gate g is +inf, b when it is -inf (ng = -g), bit for bit for non-NaN a and b: an exact select
+  ;; that a random condition cannot mispredict.
+  (defmacro gate-pick (g ng a b) `(fmax-m (fmin-m ,a ,g) (fmin-m ,b ,ng)))
+
+  ;; Compute exact Bernoulli score and curvature without subtracting two near-one probabilities, from a = exp(-|z|)
+  ;; (lanes of w) and log1p(a) (lanes of g) of the first two passes, each lane read before it is overwritten: the
+  ;; row arithmetic and the loss order of a one-pass sweep, in a loop free of calls. The labels are 0 or 1
+  ;; (econ-logit's check), so the sign of z, the label and their mismatch pick values through gates instead of
+  ;; branches.
   (def- logistic-rows ((eta f64-vec) (y f64-vec) (i i64) (p !f64-vec) (g !f64-vec) (w !f64-vec) (loss f64)) -> Bernoulli
     (if (fx= i (len eta)) (make-bernoulli p g w loss)
-      (let* ((z (f64-vec-ref eta i)) (v (f64-vec-ref y i)) (negative (f64< z 0.0))
-             (a (math/exp (f64- 0.0 (abs-m z)))) (den (f64+ 1.0 a))
+      (let* ((z (f64-vec-ref eta i)) (v (f64-vec-ref y i))
+             (a (f64-vec-ref w i)) (lg (f64-vec-ref g i)) (den (f64+ 1.0 a))
              (sm (f64/ a den)) (bg (f64/ 1.0 den))
-             (s (if (f64= v 1.0) (if negative bg sm) (f64- 0.0 (if negative sm bg))))
-             (mismatch (if negative (f64= v 1.0) (f64= v 0.0)))
-             (loss1 (f64+ loss (f64+ (if mismatch (abs-m z) 0.0) (log1p a)))))
-        (logistic-rows eta y (fx+ i 1) (put p i (if negative sm bg)) (put g i s)
-          (put w i (f64/ (f64sqrt a) den)) loss1))))
+             (ga (gate-of (f64- 0.0 z))) (na (f64- 0.0 ga)) (gb (gate-of (f64- v 0.5))) (nb (f64- 0.0 gb))
+             (gm (f64* ga gb)) (nm (f64- 0.0 gm)) (pz (gate-pick ga na sm bg))
+             (s (gate-pick gb nb (gate-pick ga na bg sm) (f64- 0.0 pz)))
+             (loss1 (f64+ loss (f64+ (gate-pick gm nm (abs-m z) 0.0) lg))))
+        (logistic-rows eta y (fx+ i 1) (put p i pz) (put g i s) (put w i (f64/ (f64sqrt a) den)) loss1))))
 
   ;; Score and loss are always evaluated on the same finite predictor vector.
   (def- (evaluate a) ((x m/Matrix) (y f64-vec) (b f64-vec) (ridge f64) (lim a)) -> (r/Result Bernoulli str)
     (mac/let-result (r/Ok r/Err) ((z (e/econ-gemv (m/matrix-data x) b lim)))
       (let* ((n (len y)) (penalty (if (f64= ridge 0.0) 0.0 (f64* 0.5 (f64* ridge (f64-vec-dot b b)))))
-             (state (logistic-rows z y 0 (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) penalty)))
+             (m (len z)) (nan (f64/ 0.0 0.0)) ((w0 !f64-vec) (logistic-exps z 0 m (f64-vec-make n 0.0) nan 0.0))
+             ((g0 !f64-vec) (logistic-logs w0 0 m (f64-vec-make n 0.0) nan 0.0))
+             (state (logistic-rows z y 0 (f64-vec-make n 0.0) g0 w0 penalty)))
         (if (finite-m (bernoulli-loss state)) (r/Ok state) (r/Err "econ logit: loss overflow")))))
 
   ;; Add L2 curvature to the diagonal; every supplied coefficient is penalized.

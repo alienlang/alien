@@ -2603,7 +2603,11 @@ fn xa_be_x64_ddb_index(xs: Val, after_term: Val, all_m: Val, addr_m: Val, dead: 
                     map_put(all_m, l, true)
                 } else {
                     all_m
-                }, addr_m, dead, tramps)
+                }, addr_m, if (al_truthy(&(after_term)) && (dead.is_none() || (!(al_eq(head(dead), sym("unlabeled-dead")))))) {
+                    cons(sym("unlabeled-dead"), dead)
+                } else {
+                    dead
+                }, tramps)
             }
             7 | 8 => {
                 let l = nth(1, ins);
@@ -2611,7 +2615,11 @@ fn xa_be_x64_ddb_index(xs: Val, after_term: Val, all_m: Val, addr_m: Val, dead: 
                     map_put(all_m, l, true)
                 } else {
                     all_m
-                }, addr_m, dead, tramps)
+                }, addr_m, if (al_truthy(&(after_term)) && (dead.is_none() || (!(al_eq(head(dead), sym("unlabeled-dead")))))) {
+                    cons(sym("unlabeled-dead"), dead)
+                } else {
+                    dead
+                }, tramps)
             }
             15 | 16 | 17 | 47 => {
                 let l = (if (op <= 16) { nth(2, ins) } else { nth(1, ins) });
@@ -2623,16 +2631,28 @@ fn xa_be_x64_ddb_index(xs: Val, after_term: Val, all_m: Val, addr_m: Val, dead: 
                     map_put(addr_m, l, true)
                 } else {
                     addr_m
-                }, dead, tramps)
+                }, if (al_truthy(&(after_term)) && (dead.is_none() || (!(al_eq(head(dead), sym("unlabeled-dead")))))) {
+                    cons(sym("unlabeled-dead"), dead)
+                } else {
+                    dead
+                }, tramps)
             }
             21 | 60 | 75 => {
-                xa_be_x64_ddb_index(rest, true, all_m, addr_m, dead, tramps)
+                xa_be_x64_ddb_index(rest, true, all_m, addr_m, if (al_truthy(&(after_term)) && (dead.is_none() || (!(al_eq(head(dead), sym("unlabeled-dead")))))) {
+                    cons(sym("unlabeled-dead"), dead)
+                } else {
+                    dead
+                }, tramps)
             }
             51 | 191 => {
                 xa_be_x64_ddb_index(rest, after_term, all_m, addr_m, dead, tramps)
             }
             _ => {
-                xa_be_x64_ddb_index(rest, None, all_m, addr_m, dead, tramps)
+                xa_be_x64_ddb_index(rest, None, all_m, addr_m, if (al_truthy(&(after_term)) && (dead.is_none() || (!(al_eq(head(dead), sym("unlabeled-dead")))))) {
+                    cons(sym("unlabeled-dead"), dead)
+                } else {
+                    dead
+                }, tramps)
             }
         }
     }
@@ -2677,6 +2697,11 @@ fn xa_be_x64_ddb_index_bs(xs: Val, after_term: Val, all_m: Val, sb: Vec<i64>, lo
             5 | 6 | 7 | 8 | 15 | 16 | 17 | 47 => {
                 let l = (if ((op == 5) || (op == 6) || (op == 15) || (op == 16)) { nth(2, ins) } else { nth(1, ins) });
                 let term_p = ((op == 7) || (op == 8));
+                let dead1 = if (al_truthy(&(after_term)) && (dead.is_none() || (!(al_eq(head(dead), sym("unlabeled-dead")))))) {
+                    cons(sym("unlabeled-dead"), dead)
+                } else {
+                    dead
+                };
                 let addr_m1 = if ((op == 15) || (op == 16) || (op == 17) || (op == 47)) {
                     if (al_truthy(&(xa_be_x64_peep_local_lbl_p(l))) && (!addr_m.contains_key(l))) {
                         map_put(addr_m, l, true)
@@ -2687,23 +2712,31 @@ fn xa_be_x64_ddb_index_bs(xs: Val, after_term: Val, all_m: Val, sb: Vec<i64>, lo
                     addr_m
                 };
                 if (numberp(l) && (l >= lo) && (l <= hi)) {
-                    xa_be_x64_ddb_index_bs(rest, term_p, all_m, i64_vec_set(sb, al_wrap((l - lo)), 1), lo, hi, addr_m1, dead, tramps)
+                    xa_be_x64_ddb_index_bs(rest, term_p, all_m, i64_vec_set(sb, al_wrap((l - lo)), 1), lo, hi, addr_m1, dead1, tramps)
                 } else {
                     xa_be_x64_ddb_index_bs(rest, term_p, if (al_truthy(&(xa_be_x64_peep_local_lbl_p(l))) && (!all_m.contains_key(l))) {
                         map_put(all_m, l, true)
                     } else {
                         all_m
-                    }, sb, lo, hi, addr_m1, dead, tramps)
+                    }, sb, lo, hi, addr_m1, dead1, tramps)
                 }
             }
             21 | 60 | 75 => {
-                xa_be_x64_ddb_index_bs(rest, true, all_m, sb, lo, hi, addr_m, dead, tramps)
+                xa_be_x64_ddb_index_bs(rest, true, all_m, sb, lo, hi, addr_m, if (al_truthy(&(after_term)) && (dead.is_none() || (!(al_eq(head(dead), sym("unlabeled-dead")))))) {
+                    cons(sym("unlabeled-dead"), dead)
+                } else {
+                    dead
+                }, tramps)
             }
             51 | 191 => {
                 xa_be_x64_ddb_index_bs(rest, after_term, all_m, sb, lo, hi, addr_m, dead, tramps)
             }
             _ => {
-                xa_be_x64_ddb_index_bs(rest, None, all_m, sb, lo, hi, addr_m, dead, tramps)
+                xa_be_x64_ddb_index_bs(rest, None, all_m, sb, lo, hi, addr_m, if (al_truthy(&(after_term)) && (dead.is_none() || (!(al_eq(head(dead), sym("unlabeled-dead")))))) {
+                    cons(sym("unlabeled-dead"), dead)
+                } else {
+                    dead
+                }, tramps)
             }
         }
     }

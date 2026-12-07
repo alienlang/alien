@@ -138,8 +138,6 @@ fn xa_acr_rt_data_config_ir(acc: Val) -> Val {
         quad_data(0),
         label("acr_tcp_cur"),
         quad_data(0),
-        label("acr_tcp_end"),
-        quad_data(0),
         label("acr_tcp_batches"),
         quad_data(0),
         label("acr_tc_cache"),
@@ -573,7 +571,6 @@ pub fn xa_acr_rt_data_labels() -> Val {
         "acr_tcp_lock",
         "acr_tcp_free",
         "acr_tcp_cur",
-        "acr_tcp_end",
         "acr_tcp_batches",
         "acr_tc_attached",
         "acr_tc_cache",
@@ -912,7 +909,7 @@ fn xa_acr_rt_nursery_routines() -> Val {
         vec![
             sym("routine"),
             "rt_acr_nursery_grow",
-            vec![vec![sym("ns"), sym("i64")], vec![sym("size"), sym("i64")]],
+            vec![vec![sym("ns"), sym("i64")], vec![sym("size"), sym("i64")], vec![sym("large"), sym("i64")]],
             sym("->"),
             vec![sym("i64")],
             vec![sym("attrs"), sym("noguard")],
@@ -921,7 +918,7 @@ fn xa_acr_rt_nursery_routines() -> Val {
                 vec![
                     vec![sym("tc"), sym("i64"), vec![sym("tc-load"), sym("base")]],
                     vec![
-                        sym("cap"),
+                        sym("policy"),
                         sym("i64"),
                         vec![
                             sym("load-acq"),
@@ -929,6 +926,11 @@ fn xa_acr_rt_nursery_routines() -> Val {
                             vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_nursery_max"]],
                             0
                         ]
+                    ],
+                    vec![
+                        sym("cap"),
+                        sym("i64"),
+                        vec![sym("if"), vec![sym("<"), sym("policy"), 0], vec![sym("-"), 0, sym("policy")], sym("policy")]
                     ],
                     vec![
                         sym("base_size"),
@@ -959,6 +961,45 @@ fn xa_acr_rt_nursery_routines() -> Val {
                     sym("let*"),
                     vec![
                         vec![
+                            sym("target"),
+                            sym("i64"),
+                            vec![
+                                sym("if"),
+                                vec![sym("u<"), vec![sym("shl"), sym("size"), 1], sym("cap")],
+                                vec![sym("shl"), sym("size"), 1],
+                                sym("cap")
+                            ]
+                        ],
+                        vec![
+                            sym("next"),
+                            sym("i64"),
+                            vec![
+                                sym("if"),
+                                vec![
+                                    sym("and"),
+                                    vec![sym("<"), sym("policy"), 0],
+                                    vec![sym("u>"), sym("target"), 65536],
+                                    vec![sym("=="), sym("large"), 0],
+                                    vec![
+                                        sym("u>"),
+                                        vec![
+                                            sym("*"),
+                                            vec![
+                                                sym("load-acq"),
+                                                sym("i64"),
+                                                vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_live_actors"]],
+                                                0
+                                            ],
+                                            sym("target")
+                                        ],
+                                        4194304
+                                    ]
+                                ],
+                                65536,
+                                sym("target")
+                            ]
+                        ],
+                        vec![
                             sym("act"),
                             sym("i64"),
                             vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("tc")], 122888]
@@ -974,7 +1015,11 @@ fn xa_acr_rt_nursery_routines() -> Val {
                             ]
                         ]
                     ],
-                    vec![sym("if"), vec![sym("=="), sym("stk"), 0], vec![sym("ret"), 0]],
+                    vec![
+                        sym("if"),
+                        vec![sym("or"), vec![sym("=="), sym("stk"), 0], vec![sym("u>="), sym("size"), sym("next")]],
+                        vec![sym("ret"), 0]
+                    ],
                     vec![
                         sym("let*"),
                         vec![
@@ -985,16 +1030,6 @@ fn xa_acr_rt_nursery_routines() -> Val {
                                     sym("+"),
                                     vec![sym("+"), sym("stk"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("act")], 48]],
                                     3456
-                                ]
-                            ],
-                            vec![
-                                sym("next"),
-                                sym("i64"),
-                                vec![
-                                    sym("if"),
-                                    vec![sym("u<"), vec![sym("shl"), sym("size"), 1], sym("cap")],
-                                    vec![sym("shl"), sym("size"), 1],
-                                    sym("cap")
                                 ]
                             ],
                             vec![sym("mem"), sym("i64"), vec![sym("sys"), sym("mmap"), 0, sym("next"), 3, 34, -1, 0]]
@@ -5085,6 +5120,7 @@ pub fn xa_acr_rt_forms() -> Val {
 // local
 fn xa_acr_rt_expected_sigs_w9b() -> Val {
     vec![
+        vec!["rt_acr_tc_bump", vec!["i64"], vec!["i64"]],
         vec!["rt_acr_tc_get_ex", None, vec!["i64", "i64"]],
         vec!["rt_acr_tc_alloc_ex", None, vec!["i64", "i64"]],
         vec!["rt_acr_cap_pgz", None, vec!["i64"]],
@@ -5107,7 +5143,7 @@ fn xa_acr_rt_expected_sigs_w9b() -> Val {
         vec!["rt_acr_old_pool_trim_idle", vec!["i64", "i64", "i64", "i64"], None],
         vec!["rt_acr_old_pool_drain", None, None],
         vec!["rt_acr_gc_run", None, None],
-        vec!["rt_acr_nursery_grow", vec!["i64", "i64"], vec!["i64"]],
+        vec!["rt_acr_nursery_grow", vec!["i64", "i64", "i64"], vec!["i64"]],
         vec!["rt_acr_nursery_unspill", vec!["i64", "i64"], None],
         vec!["rt_acr_auxv_ehdr", None, vec!["i64"]],
         vec!["rt_acr_vdso_cstr_eq", vec!["i64", "i64"], vec!["i64"]],
