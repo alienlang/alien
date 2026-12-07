@@ -111,30 +111,71 @@
     (let* ((id (fxmod (fx* i 151) 5000)) (got (jg/jsonb-gin-contains idx (at qs id))))
       (and (not (null got)) (fx= (car got) id) (null (cdr got)) (gin-probes idx qs (fx+ i 1))))))
 
+;; Check each expected ID for the composite index, not just the aggregate match count.
+(def- comp-probes ((idx jg/JsonbMultiExprIdx) (qs (vec jb/Jsonb)) (i i64)) -> bool
+  (if (fx= i 10000) t
+    (let* ((id (fxmod (fx* i 151) 5000)) (got (jg/jsonb-multi-expr-idx-lookup idx (at qs id))))
+      (and (not (null got)) (fx= (car got) id) (null (cdr got)) (comp-probes idx qs (fx+ i 1))))))
+
+;; Exclude fixture, query parse and composite index build from the lookup-only timing.
+(def- comp-time ((idx jg/JsonbMultiExprIdx) (qs (vec jb/Jsonb))) -> i64 !io
+  (let* ((start (sys-time-ns)) (ok (comp-probes idx qs 0)) (end (sys-time-ns)))
+    (if ok (fx/ (fx- end start) 10000) (error "composite containment result mismatch"))))
+
+;; Bind keys once for the prepared-key arm; do not cache lookup results.
+(def- comp-keys ((idx jg/JsonbMultiExprIdx) (qs (vec jb/Jsonb)) (i i64) (acc (list str))) -> (vec str)
+  (if (fx< i 0) (apply vec acc)
+    (let ((key (jg/jsonb-multi-expr-idx-key idx (at qs i))))
+      (if key (comp-keys idx qs (fx- i 1) (cons key acc)) (error "invalid prepared comparison needle")))))
+
+;; Check the same IDs with all tuple encoding excluded but the map lookup still timed.
+(def- comp-key-probes ((idx jg/JsonbMultiExprIdx) (keys (vec str)) (i i64)) -> bool
+  (if (fx= i 10000) t
+    (let* ((id (fxmod (fx* i 151) 5000)) (got (jg/jsonb-multi-expr-idx-lookup-key idx (at keys id))))
+      (and (not (null got)) (fx= (car got) id) (null (cdr got)) (comp-key-probes idx keys (fx+ i 1))))))
+
+;; Measure the lower bound for callers that already hold the bound tuple key.
+(def- comp-key-time ((idx jg/JsonbMultiExprIdx) (keys (vec str))) -> i64 !io
+  (let* ((start (sys-time-ns)) (ok (comp-key-probes idx keys 0)) (end (sys-time-ns)))
+    (if ok (fx/ (fx- end start) 10000) (error "prepared composite containment result mismatch"))))
+
 ;; Exclude fixture, query parse and index build from the lookup-only timing.
 (def- gin-time ((idx jg/JsonbGinIdx) (qs (vec jb/Jsonb))) -> i64 !io
   (let* ((start (sys-time-ns)) (ok (gin-probes idx qs 0)) (end (sys-time-ns)))
     (if ok (fx/ (fx- end start) 10000) (error "GIN containment result mismatch"))))
 
-;; Interleave Alien lookup timings with the independently checked SQLite driver.
-(def- gin-round ((bin str) (idx jg/JsonbGinIdx) (nested (vec jb/Jsonb)) (arrays (vec jb/Jsonb)))
-    -> (vec i64) (!io !exec)
-  (let* ((a (gin-time idx nested)) (b (gin-time idx arrays))
-         (sql (sys-exec (list bin "--containment") ""))
+;; Run the pinned SQLite driver, which checks IDs while stepping its prepared statements.
+(def- sqlite-time ((bin str)) -> (vec i64) !exec
+  (let* ((sql (sys-exec (list bin "--containment") ""))
          (out (at sql 1)) (sep (string-find out " " 0))
          (sep2 (if (fx> sep 0) (string-find out " " (fx+ sep 1)) -1)))
     (if (and (fx= (at sql 0) 0) (fx> sep 0) (fx> sep2 sep))
       (let ((c (int (sub out 0 sep))) (d (int (sub out (fx+ sep 1) sep2)))
             (e (int (sub out (fx+ sep2 1) (fx- (len out) 1)))))
-        (if (and (fixnump c) (fixnump d) (fixnump e) (fx> c 0) (fx> d 0) (fx> e 0)) (vec a b c d e)
+        (if (and (fixnump c) (fixnump d) (fixnump e) (fx> c 0) (fx> d 0) (fx> e 0)) (vec c d e)
           (error "invalid SQLite timing")))
       (error (cat "SQLite containment comparison failed: " (at sql 2))))))
 
+;; Measure each arm once per round. Rotate order so no arm is always measured first or last.
+(def- gin-round ((bin str) (idx jg/JsonbGinIdx) (comp jg/JsonbMultiExprIdx) (nested (vec jb/Jsonb))
+                 (arrays (vec jb/Jsonb)) (keys (vec str)) (arm i64) (left i64) (out (vec i64)))
+    -> (vec i64) (!io !exec)
+  (if (fx= left 0) out
+    (let ((next (case (fxmod arm 5)
+                  (0 (put out 0 (gin-time idx nested)))
+                  (1 (put out 1 (gin-time idx arrays)))
+                  (2 (put out 5 (comp-time comp nested)))
+                  (3 (put out 6 (comp-key-time comp keys)))
+                  (else (let ((sql (sqlite-time bin)))
+                          (put (put (put out 2 (at sql 0)) 3 (at sql 1)) 4 (at sql 2)))))))
+      (gin-round bin idx comp nested arrays keys (fx+ arm 1) (fx- left 1) next))))
+
 ;; Keep the paired results from five rounds, after warmup.
-(def- gin-rounds ((bin str) (idx jg/JsonbGinIdx) (nested (vec jb/Jsonb)) (arrays (vec jb/Jsonb))
-                  (n i64) (acc (list (vec i64)))) -> (list (vec i64)) (!io !exec)
+(def- gin-rounds ((bin str) (idx jg/JsonbGinIdx) (comp jg/JsonbMultiExprIdx) (nested (vec jb/Jsonb))
+                  (arrays (vec jb/Jsonb)) (keys (vec str)) (n i64) (acc (list (vec i64)))) -> (list (vec i64)) (!io !exec)
   (if (fx= n 0) acc
-    (gin-rounds bin idx nested arrays (fx- n 1) (cons (gin-round bin idx nested arrays) acc))))
+    (let ((row (gin-round bin idx comp nested arrays keys n 5 (vec-make 7 0))))
+      (gin-rounds bin idx comp nested arrays keys (fx- n 1) (cons row acc)))))
 
 ;; Insert one duration into a five-element sorted series.
 (def- insert-time ((x i64) (xs (list i64))) -> (list i64)
@@ -147,13 +188,22 @@
 ;; Report verified medians against the pinned SQLite 3.54.1 executable supplied by the caller.
 (def containment ((bin str)) -> i64 (!io !fs !exec)
   (let* ((idx (jg/jsonb-gin-build (gin-docs 9999 nil)))
+         (comp (jg/jsonb-gin-add-composite-path idx
+                  (list (list "user" "city") (list "user" "role") (list "active"))))
          (nested (needles 4999 nil nil)) (arrays (needles 4999 t nil))
-         (_warm (gin-round bin idx nested arrays)) (rows (gin-rounds bin idx nested arrays 5 nil))
+         (keys (comp-keys comp nested 4999 nil))
+         (_warm (gin-round bin idx comp nested arrays keys 0 5 (vec-make 7 0)))
+         (rows (gin-rounds bin idx comp nested arrays keys 5 nil))
          (json (cat "{\n  \"documents\": 10000,\n  \"probes_per_sample\": 10000,\n  \"runs_median\": 5,\n"
                     "  \"sqlite_version\": \"3.54.1\",\n  \"nested_ns_per_probe\": {\"gin\": "
                     (str (gin-series rows 0 nil)) ", \"sqlite_covering_expression_index\": " (str (gin-series rows 2 nil))
                     ", \"sqlite_index_plus_json_tree\": " (str (gin-series rows 4 nil)) "},\n"
                     "  \"array_ns_per_probe\": {\"gin\": " (str (gin-series rows 1 nil))
-                    ", \"sqlite_index_plus_json_tree\": " (str (gin-series rows 3 nil)) "}\n}\n"))
+                    ", \"sqlite_index_plus_json_tree\": " (str (gin-series rows 3 nil)) "},\n"
+                    "  \"composite_ns_per_probe\": {\"gin_multi_expr_from_jsonb\": " (str (gin-series rows 5 nil))
+                    ", \"gin_multi_expr_prepared_key_lower_bound\": " (str (gin-series rows 6 nil))
+                    ", \"sqlite_covering_expression_index\": " (str (gin-series rows 2 nil)) "},\n"
+                    "  \"composite_methodology\": \"All probes match city, role and active. The JSONB arm encodes keys per lookup. "
+                    "The prepared-key lower bound excludes tuple encoding and returns a stored posting. SQLite binds each prebuilt city key with fixed role and active predicates, steps the statement, reads its row and resets it. Arm order rotates by round.\"\n}\n"))
          (_ (write-file "bench/db/results_jsonb_w12.json" json)) (_p (print json)))
     0))
