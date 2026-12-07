@@ -3033,6 +3033,7 @@ xrt_fmt_check_test_files() ->
         "tests/multi_target/p10_a64_codegen_w2_test.aln",
         "tests/multi_target/p10_mt_apple_android_ml_test.aln",
         "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln",
+        "tests/multi_target/p12_wasm32_opt_w2_test.aln",
         "tests/tooling_harness_check.aln",
         "tests/t2_cli_flags.aln",
         "tests/act2_oom_check.aln",
@@ -3455,6 +3456,14 @@ xrt_mt_ml_jobs(Cfg) ->
             Env,
             Wd,
             300
+        ),
+        xrt_cmd_job(
+            "p12-wasm32-opt-w2",
+            "",
+            xrt_aln_script(Repo, "tests/multi_target/p12_wasm32_opt_w2_test.aln", nil),
+            Env,
+            Wd,
+            120
         )
     ].
 

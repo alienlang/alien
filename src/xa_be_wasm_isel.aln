@@ -353,6 +353,15 @@
                (let ((r (xa-be-wasm-op off 126 nil fx (cdr r0) (car r0)))) (cons (cons 124 (car r)) (cdr r))))))
     (cons (xa-be-wasm-chk-addr nb fx (cdr r1) (car r1)) (cdr r1))))
 
+;; Fold 1..4096 into a SIMD memarg: a passing biased check proves base did not wrap and fits wasm32.
+(def xa-be-wasm-vmem-addr (base off fx mc acc)
+  (let* ((k (if (eq (xa-air-v-op-tag off) 'imm-i) (xa-air-v-op-arg1 off) 0))
+         (info (xa-be-wasm-fn-info "__wasm_chk16_off" mc)))
+    (if (and (not (null info)) (<= 1 k) (<= k 4096))
+      (let ((r (xa-be-wasm-op base 126 nil fx mc acc)))
+        (list (xa-obj-wasm-call (nth 0 info) (xa-obj-wasm-i64-const (- 4096 k) (car r))) (cdr r) k))
+      (let ((r (xa-be-wasm-addr base off 16 fx mc acc))) (list (car r) (cdr r) 0)))))
+
 ;; Load/store addressing: like xa-be-wasm-addr, but a nonzero immediate offset k is pushed as k - 4096 and checked
 ;; biased (xa-be-wasm-chk-addr-b), saving the separate bias subtraction; pair with memarg offset xa-be-wasm-moff.
 (def xa-be-wasm-addr-b (base off nb fx mc acc)
@@ -567,6 +576,54 @@
                    (xa-obj-wasm-end)))))
       (xa-be-wasm-recv-extra (cdr dsts) (fx+ k 1) fixed-n fx (xa-be-wasm-set nm 126 fx a1)))))
 
+;; Require explicit, fixed-arity returns; tail forwarding still uses the legacy result ABI.
+(def xa-be-wasm-native-rets-p (blks i n)
+  (if (fx>= i (xa-air-v-nblks blks)) t
+    (let* ((tm (xa-air-blk-term (xa-air-v-blk-at blks i)))
+           (op (str (xa-air-term-op tm))))
+      (and (cond ((equal op "ret") (fx= n (xa-list-len (xa-air-term-args tm))))
+                 (t (or (equal op "br") (equal op "jump") (equal op "switch")
+                        (equal op "trap") (equal op "unreachable"))))
+           (xa-be-wasm-native-rets-p blks (fx+ i 1) n)))))
+
+;; Plan stack pops in reverse order; also collect destinations that need nil padding.
+(def xa-be-wasm-native-pops (vts ds acc)
+  (if (null vts) (cons acc ds)
+    (xa-be-wasm-native-pops (cdr vts) (if (null ds) nil (cdr ds))
+      (cons (list (car vts) (if (null ds) nil (xa-air-v-dst-name (car ds)))) acc))))
+
+;; Consume native results before any safepoint, rooting tagged results exactly as for single-result calls.
+(def xa-be-wasm-native-recv (pops fx acc)
+  (if (null pops) acc
+    (let ((p (car pops)))
+      (xa-be-wasm-native-recv (cdr pops) fx
+        (if (null (nth 1 p)) (xa-obj-wasm-drop acc)
+          (xa-be-wasm-set (nth 1 p) (car p) fx acc))))))
+
+;; Pad missing fixed results without reading or mutating the legacy multiple-value state.
+(def xa-be-wasm-native-pad (ds k fx acc)
+  (if (or (null ds) (fx> k 7)) acc
+    (xa-be-wasm-native-pad (cdr ds) (fx+ k 1) fx
+      (xa-be-wasm-set (xa-air-v-dst-name (car ds)) 126 fx (xa-obj-wasm-i64-const 7 acc)))))
+
+;; Stash typed extra results into the legacy globals, leaving the primary result on the stack.
+(def xa-be-wasm-native-to-mv (vts k acc)
+  (if (fx<= k 0) acc
+    (xa-be-wasm-native-to-mv (cdr vts) (fx- k 1)
+      (xa-obj-wasm-global-set (xa-be-wasm-g-mv k) (xa-be-wasm-conv (car vts) 126 acc)))))
+
+;; Bridge native results at legacy tail calls, closure thunks, and generated entry points.
+(def xa-be-wasm-call-legacy (info acc)
+  (if (not (nth 4 info)) acc
+    (let* ((vts (xa-be-wasm-info-rvts info))
+           (n (xa-list-len vts)))
+      (->> acc (xa-be-wasm-native-to-mv (reverse vts) (fx- n 1))
+        (xa-obj-wasm-i32-const n) (xa-obj-wasm-global-set (xa-be-wasm-g-mvn))))))
+
+;; Actual Wasm result vector of a callable, including all fixed native results when enabled.
+(def xa-be-wasm-info-rvts (info)
+  (if (nth 4 info) (xa-be-wasm-tys->vts (nth 2 info) nil) (xa-be-wasm-res-vts (nth 2 info))))
+
 ;; Wasm param valtypes of a callable record.
 (def xa-be-wasm-info-pvts (info) (xa-be-wasm-tys->vts (nth 1 info) nil))
 
@@ -617,7 +674,13 @@
          (xs (if sp (xa-be-wasm-across bi ii fx) nil))
          (a0 (xa-be-wasm-spill (xa-be-wasm-unsynced bi ii xs fx) fx acc))
          (cr (xa-be-wasm-emit-call-core nm (cdr args) fx mc a0))
-         (a1 (xa-be-wasm-recv (xa-air-inst-dsts ins) (nth 2 cr) (xa-be-wasm-info-nres (nth 3 cr)) fx (nth 0 cr))))
+         (info (nth 3 cr))
+         (ds (xa-air-inst-dsts ins))
+         (a1 (if (nth 4 info)
+               (let ((p (xa-be-wasm-native-pops (xa-be-wasm-info-rvts info) ds nil)))
+                 (xa-be-wasm-native-pad (cdr p) (xa-be-wasm-info-nres info) fx
+                   (xa-be-wasm-native-recv (car p) fx (nth 0 cr))))
+               (xa-be-wasm-recv ds (nth 2 cr) (xa-be-wasm-info-nres info) fx (nth 0 cr)))))
     (cons (xa-be-wasm-reload xs fx a1) (nth 1 cr))))
 
 ;; Push the closure-call operands (env, argv, argc, table index) for closure operand `clo` with staged args.
@@ -1597,13 +1660,13 @@
       ("v.reduce" (xa-be-wasm-emit-vreduce ins fx mc acc))
       ("v.load"
        (let* ((_vi (xa-be-wasm-vinfo (xa-air-v-dst-type (car dsts))))
-              (r (xa-be-wasm-addr (nth 1 args) (nth 2 args) 16 fx mc acc)))
-         (cons (xa-be-wasm-set d0 123 fx (xa-be-wasm-load-ty "vec" (car r))) (cdr r))))
+              (r (xa-be-wasm-vmem-addr (nth 1 args) (nth 2 args) fx mc acc)))
+         (cons (xa-be-wasm-set d0 123 fx (xa-be-wasm-load-ty-o "vec" (nth 2 r) (car r))) (nth 1 r))))
       ("v.store"
        (let* ((_vi (xa-be-wasm-vinfo (xa-be-wasm-vop-ty (nth 3 args) fx)))
-              (r0 (xa-be-wasm-addr (nth 1 args) (nth 2 args) 16 fx mc acc))
-              (r1 (xa-be-wasm-op (nth 3 args) 123 nil fx (cdr r0) (car r0))))
-         (cons (xa-be-wasm-store-ty "vec" (car r1)) (cdr r1))))
+              (r0 (xa-be-wasm-vmem-addr (nth 1 args) (nth 2 args) fx mc acc))
+              (r1 (xa-be-wasm-op (nth 3 args) 123 nil fx (nth 1 r0) (car r0))))
+         (cons (xa-be-wasm-store-ty-o "vec" (nth 2 r0) (car r1)) (cdr r1))))
       (else (error (cat "unsupported on wasm32: AIR-L op " op))))))
 
 ;; Wasm valtype of an FFI scalar type at the host boundary (i64/u64/int -> i64, f64, f32, else i32).
@@ -1892,15 +1955,15 @@
          (nm (xa-air-v-callee-name args))
          (info (xa-be-wasm-fn-info nm mc))
          (_ (if (null info) (error (cat "unsupported on wasm32: tail call to unknown function " (str nm))) t))
-         (rvt (xa-be-wasm-info-rvt info))
          (res (get fx "res"))
-         (same (or (and (null res) (null rvt)) (and (pairp res) (not (null rvt)) (fx= (car res) rvt))))
+         (same (equal res (xa-be-wasm-info-rvts info)))
          (tg (xa-be-wasm-retguard (xa-air-term-attrs tm))))
     (if (and same (null tg) (not (xa-be-wasm-variadic-p nm mc)))
       (let ((r (xa-be-wasm-ops (cdr args) (xa-be-wasm-info-pvts info) fx mc acc)))
         (cons (xa-obj-wasm-return-call (nth 0 info) (xa-be-wasm-epi fx (cdr r) (car r))) (cdr r)))
       (let ((cr (xa-be-wasm-emit-call-core nm (cdr args) fx mc acc)))
-        (cons (xa-be-wasm-guard-ret tg (nth 2 cr) fx (nth 1 cr) (nth 0 cr)) (nth 1 cr))))))
+        (cons (xa-be-wasm-guard-ret tg (nth 2 cr) fx (nth 1 cr) (xa-be-wasm-call-legacy info (nth 0 cr)))
+              (nth 1 cr))))))
 
 ;; Apply an optional return guard to the call result on the stack, then return it.
 (def xa-be-wasm-guard-ret (tg pvt fx mc acc)
@@ -1950,7 +2013,11 @@
       ((equal op "jump") (xa-be-wasm-edge (car args) bi 0 fx mc acc))
       ((equal op "br") (xa-be-wasm-emit-br args bi fx mc acc))
       ((equal op "switch") (xa-be-wasm-emit-switch args bi 0 fx mc acc))
-      ((equal op "ret") (xa-be-wasm-emit-ret args fx mc acc))
+      ((equal op "ret")
+       (let ((res (get fx "res")))
+         (if (not (pairp (cdr res))) (xa-be-wasm-emit-ret args fx mc acc)
+           (let ((r (xa-be-wasm-ops args res fx mc acc)))
+             (cons (xa-obj-wasm-return (xa-be-wasm-epi fx (cdr r) (car r))) (cdr r))))))
       ((or (equal op "tailcall") (equal op "tailcall.u")) (xa-be-wasm-emit-tailcall tm fx mc acc))
       ((equal op "tailcall.rt") (xa-be-wasm-emit-tailcall tm fx mc acc))
       ((equal op "tailcall.clo") (xa-be-wasm-emit-tailcall-clo tm fx mc acc))
@@ -2342,7 +2409,8 @@
       (xa-be-wasm-mput "dispatch-depths" (cdr dispatch))
       (xa-be-wasm-mput "label-levels" levels)
       (xa-be-wasm-mput "nlabels" (map-len (car layout)))
-      (xa-be-wasm-mput "res" (xa-be-wasm-res-vts rets))
+      (xa-be-wasm-mput "res" (let ((info (if (null (get mc "fns")) nil (xa-be-wasm-fn-info (xa-air-fn-name fn) mc))))
+                             (if (null info) (xa-be-wasm-res-vts rets) (xa-be-wasm-info-rvts info))))
       (xa-be-wasm-mput "rets" rets)
       (xa-be-wasm-mput "dm" dm)
       (xa-be-wasm-mput "flm" flm)
@@ -2454,7 +2522,6 @@
 (def xa-be-wasm-compile-fn (fn dm flm rt-p mc)
   (let* ((nm (xa-air-fn-name fn))
          (pv (xa-be-wasm-param-vts (xa-air-fn-params fn) nil))
-         (rv (xa-be-wasm-res-vts (xa-air-fn-rets fn)))
          (msg (xa-be-wasm-fn-unsup fn mc)))
     (cond
       ((not (null msg))
@@ -2462,7 +2529,7 @@
       (t
        (let* ((fx (xa-be-wasm-mk-fx fn dm flm rt-p mc))
               (r (xa-be-wasm-emit-body fn fx mc)))
-         (cons (list nm pv rv (reverse (get fx "ltypes")) (car r)) (cdr r)))))))
+         (cons (list nm pv (get fx "res") (reverse (get fx "ltypes")) (car r)) (cdr r)))))))
 
 ;; Compile a list of AIR functions, accumulating compiled records (reversed).
 (def xa-be-wasm-compile-fns (fns dm flm rt-p mc acc)
@@ -2703,6 +2770,18 @@
                    (lset tf)))))
       (xa-be-wasm-vred-f rop src ety (fx+ k 1) n fx (cdr r) a1))))
 
+;; Keep the reduction accumulator on the stack in lane order, including f32's wide intermediate.
+(def xa-be-wasm-vred-stack (code src ety k n fx mc acc)
+  (if (fx>= k n) (cons acc mc)
+    (let ((r (if (xa-be-wasm-vfl-p ety) (xa-be-wasm-vlane-f64 src ety k fx mc acc)
+               (xa-be-wasm-vlane-i64 src ety k fx mc acc))))
+      (xa-be-wasm-vred-stack code src ety (fx+ k 1) n fx (cdr r) (if (fx= k 0) (car r) (cons code (car r)))))))
+
+;; Select a stack-fold instruction only where the scalar lane order and operand types stay unchanged.
+(def xa-be-wasm-vred-stack-op (rop ety)
+  (if (xa-be-wasm-vfl-p ety) (xa-be-wasm-str-case rop ("add" 160) ("mul" 162) (else nil))
+    (xa-be-wasm-str-case rop ("add" 124) ("mul" 126) ("and" 131) ("or" 132) ("xor" 133) (else nil))))
+
 ;; Lower v.reduce (add mul and or xor min max, default add) of all lanes in lane order: integer lanes in i64 then
 ;; wrapped to the lane width, float lanes in f64 with one final rounding for f32.
 (def xa-be-wasm-emit-vreduce (ins fx mc acc)
@@ -2713,17 +2792,25 @@
          (src (if (eq (xa-air-v-op-tag (car rem)) 'imm-type) (nth 1 rem) (car rem)))
          (vi (xa-be-wasm-vinfo (xa-be-wasm-vop-ty src fx)))
          (ety (nth 0 vi))
-         (d0 (xa-air-v-dst-name (car (xa-air-inst-dsts ins)))))
-    (if (xa-be-wasm-vfl-p ety)
-      (let* ((tf (get fx "tf"))
+         (d0 (xa-air-v-dst-name (car (xa-air-inst-dsts ins))))
+         (code (xa-be-wasm-vred-stack-op rop ety)))
+    (cond
+      ((not (null code))
+       (let* ((r (xa-be-wasm-vred-stack code src ety 0 (nth 1 vi) fx mc acc))
+              (a (car r)))
+         (cons (cond ((equal ety "f32") (xa-be-wasm-set d0 125 fx (cons 182 a)))
+                     ((equal ety "f64") (xa-be-wasm-set d0 124 fx a))
+                     (t (xa-be-wasm-set d0 126 fx (xa-be-wasm-wrap ety a)))) (cdr r))))
+      ((xa-be-wasm-vfl-p ety)
+       (let* ((tf (get fx "tf"))
              (r0 (xa-be-wasm-vlane-f64 src ety 0 fx mc acc))
              (r1 (xa-be-wasm-vred-f rop src ety 1 (nth 1 vi) fx (cdr r0) (xa-obj-wasm-local-set tf (car r0))))
              (a2 (xa-obj-wasm-local-get tf (car r1))))
-        (cons (if (equal ety "f32") (xa-be-wasm-set d0 125 fx (cons 182 a2)) (xa-be-wasm-set d0 124 fx a2)) (cdr r1)))
-      (let* ((tb (get fx "tb"))
+        (cons (if (equal ety "f32") (xa-be-wasm-set d0 125 fx (cons 182 a2)) (xa-be-wasm-set d0 124 fx a2)) (cdr r1))))
+      (t (let* ((tb (get fx "tb"))
              (r0 (xa-be-wasm-vlane-i64 src ety 0 fx mc acc))
              (r1 (xa-be-wasm-vred-i rop src ety 1 (nth 1 vi) fx (cdr r0) (xa-obj-wasm-local-set tb (car r0)))))
-        (cons (xa-be-wasm-set d0 126 fx (xa-be-wasm-wrap ety (xa-obj-wasm-local-get tb (car r1)))) (cdr r1))))))
+        (cons (xa-be-wasm-set d0 126 fx (xa-be-wasm-wrap ety (xa-obj-wasm-local-get tb (car r1)))) (cdr r1)))))))
 
 ;; SIMD128-lowered v.* ops beyond v.load / v.store / v.zeroupper (used by the fail-closed pre-scan).
 (def xa-be-wasm-simd-op-p (op)

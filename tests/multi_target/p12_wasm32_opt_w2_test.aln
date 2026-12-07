@@ -1,0 +1,146 @@
+#!/usr/bin/env alien-run
+;;; Run from the repository root. Set ALIEN_WASM_BASELINE to an older alien CLI for matched timing.
+(import exp.sh :as sh)
+
+;; Run a preflighted tool, preserving diagnostics if it fails.
+(def- p12-run ((args (list str))) -> str !exec
+  (let ((r (sys-exec args "")))
+    (if (fx= (nth 0 r) 0) (nth 1 r)
+      (error (cat (car args) ": " (nth 1 r) (nth 2 r))))))
+
+;; Exercise fixed returns, thunk and tail-forward adapters, IPA return SROA, and a live list across calls.
+(def- p12-source () -> str
+  (cat "(struct coords (x i64) (y i64))\n"
+       "(def- mk-coords ((n i64) (k i64)) -> coords\n"
+       "  (if (fx> k 0) (mk-coords (fx+ n 1) (fx- k 1)) (make-coords n (fx+ n 2))))\n"
+       "(def parts ((n i64) (x f64)) -> (values i64 f64)\n"
+       "  (if (fx< n 0) (parts (fx- 0 n) x) (values (fx+ n 3) (f64+ x 0.25))))\n"
+       "(def forward-parts ((n i64) (x f64)) -> (values i64 f64) (parts n x))\n"
+       "(def- indirect (f n x) (funcall f n x))\n"
+       "(def exercise ((n i64) (x f64)) -> f64\n"
+       "  (let ((xs (list n 1)))\n"
+       "    (bind ((i i64) (y f64)) (parts n x)\n"
+       "      (bind ((j i64) (z f64)) (forward-parts n y)\n"
+       "        (bind ((m i64) (w f64)) (indirect parts n z)\n"
+       "          (let ((p (mk-coords (car xs) 2)))\n"
+       "            (f64+ w (f64 (fx+ (fx+ i j) (fx+ m (coords-y p)))))))))))\n"
+       "(def- hot ((n i64) (acc f64)) -> f64\n"
+       "  (if (fx<= n 0) acc (hot (fx- n 1) (exercise n acc))))\n"
+       "(def bench ((n i64)) -> f64 (hot n 0.0))\n"
+       "(def- ipa-hot ((n i64) (acc i64)) -> i64\n"
+       "  (if (fx<= n 0) acc (let ((p (mk-coords n 2)))\n"
+       "    (ipa-hot (fx- n 1) (fx+ acc (fx+ (coords-x p) (coords-y p)))))))\n"
+       "(def ipa ((n i64)) -> i64 (ipa-hot n 0))\n"
+       "(export-c \"ipa\" ipa ((n i64)) -> i64)\n"
+       "(export-c \"exercise\" exercise ((n i64) (x f64)) -> f64)\n"
+       "(export-c \"bench\" bench ((n i64)) -> f64)\n"))
+
+;; Decode the real function-name map and type section rather than trusting engine validation of custom data.
+(def- p12-js-reader () -> str
+  (cat "import fs from 'node:fs';\nimport assert from 'node:assert/strict';\n"
+       "function reader(bytes) {\n"
+       "  let p = 0; const byte = () => { assert(p < bytes.length); return bytes[p++]; };\n"
+       "  const u = () => { let n = 0; for (let i = 0; i < 5; ++i) {\n"
+       "    const b = byte(); n += (b & 127) * 128 ** i;\n"
+       "    if (b < 128) { assert(n <= 0xffffffff); return n; }\n"
+       "  } assert.fail('invalid u32 LEB'); };\n"
+       "  const take = n => { assert(n <= bytes.length - p); const a = bytes.subarray(p,p+n); p += n; return a; };\n"
+       "  const str = () => new TextDecoder('utf-8',{fatal:true}).decode(take(u()));\n"
+       "  return {byte,u,take,str,done:()=>p===bytes.length};\n}\n"
+       "function checkNames(bytes, mod, ipa) {\n"
+       "  const sections = WebAssembly.Module.customSections(mod, 'name'); assert.equal(sections.length,1);\n"
+       "  const r = reader(new Uint8Array(sections[0])); assert.equal(r.byte(),1);\n"
+       "  const names = reader(r.take(r.u())); assert(r.done());\n"
+       "  const file = reader(bytes.subarray(8)); let funcs, types;\n"
+       "  while (!file.done()) {\n"
+       "    const id=file.byte(), section=reader(file.take(file.u()));\n"
+       "    if (id===1) types=Array.from({length:section.u()},()=>{\n"
+       "      assert.equal(section.byte(),96); section.take(section.u()); return [...section.take(section.u())]; });\n"
+       "    if (id===3) funcs=Array.from({length:section.u()},section.u);\n"
+       "  }\n"
+       "  let prev=-1, seen=false, native=false, clone=false;\n"
+       "  for(let i=names.u(); i>0; --i) {\n"
+       "    const index=names.u(), name=names.str(); assert(index>prev && index<funcs.length); prev=index;\n"
+       "    if (name==='exercise') seen=true;\n"
+       "    if (name==='parts' || name==='__air_lam_parts_f64') native ||= types[funcs[index]].length===2;\n"
+       "    if (name.startsWith('__ipa_ret_')) clone ||= String(types[funcs[index]])==='126,126';\n"
+       "  } assert(names.done() && seen && native && (!ipa || clone), 'missing Alien name or native multi-result type');\n}\n"))
+
+;; Instantiate three optimization modes and exercise folded SIMD memargs at both ends of linear memory.
+(def- p12-js () -> str
+  (cat (p12-js-reader)
+       "const [o1,o2,gc,simd,base] = process.argv.slice(2);\n"
+       "function load(path, check=false, ipa=false) {\n"
+       "  const bytes=fs.readFileSync(path), mod=new WebAssembly.Module(bytes); if(check) checkNames(bytes,mod,ipa);\n"
+       "  const e=new WebAssembly.Instance(mod).exports; assert.equal(e.alien_lib_init(),0); return e;\n}\n"
+       "const a=load(o1,true), b=load(o2,true,true), c=load(gc,true,true);\n"
+       "for (const e of [a,b,c]) { assert.equal(e.exercise(7n,1.25),43);\n"
+       "  assert.equal(e.bench(50000n),5000787500); assert.equal(e.ipa(50000n),2500350000n); }\n"
+       "const bytes=fs.readFileSync(simd);\n"
+       "for (const off of [16,32]) assert(bytes.includes(Buffer.from([0xfd,off===16?0:11,4,off])));\n"
+       "const e=new WebAssembly.Instance(new WebAssembly.Module(bytes),{host:{fma:(x,y,z)=>x*y+z,\n"
+       "  trap(){throw new Error('recoverable bounds check');}}}).exports;\n"
+       "const mem=new Uint8Array(e.memory.buffer), end=BigInt(mem.length);\n"
+       "for (const at of [4080n,end-48n]) {\n"
+       "  mem.fill(0x9e,Number(at+16n),Number(at+32n)); assert.equal(e.simd_copy(at),1n);\n"
+       "  assert(mem.subarray(Number(at+32n),Number(at+48n)).every(x=>x===0x9e));\n"
+       "}\n"
+       "for (const at of [4079n,end-47n,-1n,0x100000000n+4080n])\n"
+       "  assert.throws(()=>e.simd_copy(at),/recoverable bounds check/);\n"
+       "assert.equal(e.simd_copy(4080n),1n);\n"
+       "function ms(f,n) {const t=performance.now(); f(n); return performance.now()-t;}\n"
+       "const ref=base?load(base):a, median=xs=>xs.sort((x,y)=>x-y)[3];\n"
+       "for (const [name,n] of [['bench',120000n],['ipa',2000000n]]) {\n"
+       "  for(let i=0;i<5;++i){ms(ref[name],n);ms(b[name],n);}\n"
+       "  const before=[], after=[]; for(let i=0;i<7;++i){\n"
+       "    if(i%2) after.push(ms(b[name],n)); before.push(ms(ref[name],n)); if(!(i%2)) after.push(ms(b[name],n));\n"
+       "  }\n"
+       "  const x=median(before), y=median(after);\n"
+       "  console.log(`[BENCH] ${name} ${base?'baseline O2':'O1'} ${x.toFixed(3)} ms; wave O2 ${y.toFixed(3)} ms; ${(x/y).toFixed(3)}x`);\n"
+       "}\n"
+       "console.log('[PASS] mixed scalar and native multi-results, GC64K, name map, SIMD memargs and bounds');\n"))
+
+;; Compile the same library for each mode and return the output path.
+(def- p12-build ((cli str) (dir str) (name str) (src str) (flags (list str))) -> str !exec
+  (let ((out (cat dir "/" name ".wasm")))
+    (p12-run (append (list cli "--target" "wasm32-unknown-unknown" "--lib" "--file" src "--out-obj" out) flags))
+    out))
+
+;; Pin strict byte ceilings to the preceding revision's -O2 hello artifacts on each target.
+(def- p12-size ((path str) (baseline i64)) -> nil (!fs-ro !io)
+  (let ((n (len (read-file path))))
+    (if (fx< n baseline) (print (cat "[PASS] " path ": " (str baseline) " -> " (str n) " B"))
+      (error (cat path ": expected < " (str baseline) " B, got " (str n))))))
+
+;; Run the same byte and engine checks on both V8 and JavaScriptCore.
+(def- p12-engine ((engine str) (args (list str))) -> nil (!fs-ro !exec !io)
+  (let* ((local (cat "/usr/local/bin/" engine))
+         (exe (if (sys-stat local) local (sh/which engine))))
+    (if (not (stringp exe))
+      (print (cat "[SKIP] wasm32 opt wave 2: " engine " not found"))
+      (print (cat engine ": " (p12-run (cons exe args)))))))
+
+;; Build the fixtures and run size, ABI, and engine checks.
+(def- p12-suite ((dir str)) -> i64 (!fs !io !exec)
+  (let* ((cli "./build/alien") (src (cat dir "/probe.aln")) (js (cat dir "/probe.mjs"))
+         (simd (cat dir "/simd.wasm")) (hello (cat dir "/hello.wasm"))
+         (_s (write-file src (p12-source))) (_j (write-file js (p12-js)))
+         (o1 (p12-build cli dir "o1" src (list "-O1")))
+         (o2 (p12-build cli dir "o2" src (list "-O2")))
+         (gc (p12-build cli dir "gc" src (list "-O2" "--gc-size" "65536")))
+         (baseline (sh/getenv "ALIEN_WASM_BASELINE"))
+         (base (if (and (stringp baseline) (fx> (len baseline) 0))
+                 (list (p12-build baseline dir "base" src (list "-O2"))) nil)))
+    (p12-run (list "./build/alien-compiler" "--call" "xa-be-wasm-simd-selftest-cli" "--" simd))
+    (p12-run (list cli "--target" "wasm32-wasi" "-O2" "--file" "examples/hello_pure.aln" "--out-obj" hello))
+    (p12-size hello 125066)
+    (p12-size (p12-build cli dir "hello-lib" "examples/hello_pure.aln" (list "-O2")) 124702)
+    (let ((args (append (list js o1 o2 gc simd) base)))
+      (p12-engine "node" args)
+      (p12-engine "bun" args))
+    0))
+
+;; Use an isolated scratch directory for generated Alien, JavaScript and Wasm files.
+(def xa-cli-main () -> i64 (!fs !io !exec)
+  (let ((dir (sh/mktemp-dir "alien-wasm-opt-w2")))
+    (if (stringp dir) (p12-suite dir) (error "could not create test directory"))))
