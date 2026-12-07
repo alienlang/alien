@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|survival|econ|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|fvm_euler|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|prox_opt|spatial] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|survival|econ|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|fvm_euler|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|prox_opt|spatial] ...
 ;;;   (default: all)
 ;;;   spatial Pure STR R-Tree brute-force parity, 54+ polygon boolean algebraic/grid oracles, Hilbert/Geohash, SHA-256 parity, and 51,200 edge/wide-int trials per mode.
 ;;;   nurbs Strict CAD oracles, exact transcript parity and 64,000 bounded validation trials per native heap mode.
@@ -3995,6 +3995,30 @@
     (run-dsp-a64 repo-dir alien tmp-dir "tests/exp_dsp_hostile_test.aln" "io,try" "smoke" "DSP_HOSTILE_OK")
     (run-dsp-oracle repo-dir alien)))
 
+;; Times the bounded edge binary in both native heap configurations, including GNU-time RSS when available.
+(def- run-bayes-edges ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir "bayes_edges")) (tm (sh/find-gnu-time))
+         (built (run-marker-check repo-dir "exp_bayes_nuts bounded corpus build"
+                  (list alien "--strict-types" "--caps" "none" "-O2" "--lib-dir" "lib" "--file"
+                    "tests/exp_bayes_nuts_edge_test.aln" "--bin" bin) nil nil tally))
+         (cmd (if tm (list tm "-f" "VMHWM_KB=%M" "/bin/sh" "-c" "\"$@\"; rc=$?; exit \"$rc\"" "_" bin) (list bin)))
+         (bounds (vec 67108864 536870912 (if tm 32768 0) 60))
+         (marker "BAYES_EDGE_OK trials=64000 expected_err=60000 expected_ok=4000 raises=0 nan_ok=0"))
+    (if tm nil (print "[SKIP] exp_bayes_nuts edge RSS: GNU time not found"))
+    (if (sh/file-p bin)
+      (->> built
+        (run-peak-live-case cmd "exp_bayes_nuts 64000 malformed/edge inputs -O2" "main" marker bounds)
+        (run-peak-live-case (append cmd (list "--gc-size" "65536")) "exp_bayes_nuts 64000 malformed/edge inputs GC64K" "main" marker bounds))
+      built)))
+
+;; Builds the pure inference modules, checks numerical/target parity, and bounds both malformed-input runs.
+(def- run-bayes-nuts ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-catalog-count repo-dir)
+    (scicomp-compiles repo-dir alien tmp-dir (list "bayes_core" "bayes_diagnostics" "bayes_nuts" "bayes_advi" "bayes_smc"))
+    (transcript-parity repo-dir alien tmp-dir "exp_bayes_nuts" "tests/exp_bayes_nuts_test.aln")
+    (run-bayes-edges repo-dir alien tmp-dir)))
+
 ;; Checks parity, bounded rejection, and all public and internal pure probability modules.
 (def- run-prob ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (->> tally
@@ -4897,7 +4921,8 @@
          (t83 (if (or all-p (equal section "dsp")) (run-dsp repo-dir alien tmp-dir t82) t82))
          (t84 (if (or all-p (equal section "fem")) (run-fem repo-dir alien tmp-dir t83) t83))
          (t85 (if (or all-p (equal section "prob")) (run-prob repo-dir alien tmp-dir t84) t84))
-         (t86 (if (or all-p (equal section "quant")) (run-quant repo-dir alien tmp-dir t85) t85))
+         (tb (if (or all-p (equal section "bayes_nuts")) (run-bayes-nuts repo-dir alien tmp-dir t85) t85))
+         (t86 (if (or all-p (equal section "quant")) (run-quant repo-dir alien tmp-dir tb) tb))
          (t87 (if (or all-p (equal section "html5")) (run-html5 repo-dir alien tmp-dir t86) t86))
          (t88 (if (or all-p (equal section "jsonschema")) (run-jsonschema repo-dir alien tmp-dir t87) t87))
          (t89 (if (or all-p (equal section "datalog")) (run-datalog repo-dir alien tmp-dir t88) t88))
@@ -5227,7 +5252,7 @@
 
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "ann" "ddg" "nbody" "cone" "cheb" "stats" "sig_stats" "gp_bo" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "timeseries"
-        "scicomp" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "dsp" "prob" "bio" "fem" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial"))
+        "scicomp" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "dsp" "prob" "bayes_nuts" "bio" "fem" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -5299,7 +5324,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|survival|econ|sig_stats|combopt|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|fvm_euler|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|survival|econ|sig_stats|combopt|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|fvm_euler|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
