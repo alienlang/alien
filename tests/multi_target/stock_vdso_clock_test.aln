@@ -1,0 +1,101 @@
+#!/usr/bin/env alien-run
+;;; Run from the repository root with build/alien and build/alien-compiler available.
+;;; QEMU_AARCH64 can override emulator discovery with an absolute executable path.
+(import sh :as sh)
+(import str :as s)
+
+;; The sample loop is the timed work. Equal consecutive reads are valid, but a stuck clock is not.
+(def- clock-source () -> str
+  (cat "(def- sample ((left i64) (prev i64)) -> i64 !io\n"
+       "  (if (= left 0) prev\n"
+       "    (let ((now (sys-time-ns)))\n"
+       "      (if (< now prev) -1 (sample (- left 1) now)))))\n"
+       "(def clock-check () -> i64 !io\n"
+       "  (let* ((start (sys-time-ns)) (last (sample 4096 start)))\n"
+       "    (if (and (> start 0) (> last start)) 42 0)))\n"))
+
+;; Run one subprocess and retain both streams for actionable failures.
+(def- clock-run ((args (list str))) -> (list any) !exec
+  (let ((r (sys-exec args "")))
+    (if (= (at r 0) 0) r (error (str (list args r))))))
+
+;; A passing command must also return the fixture's success marker.
+(def- clock-check-output ((args (list str))) -> (list any) !exec
+  (let ((r (clock-run args)))
+    (if (equal (s/trim (at r 1)) "42") r (error (str (list args r))))))
+
+;; Compile a freestanding Linux ELF with no C host or ACR runtime.
+(def- clock-elf ((target str) (src str) (exe str)) -> (list any) !exec
+  (clock-run (list "./build/alien" "--target" target "--file" src "--out-elf" exe "-O2")))
+
+;; Trace the entire fresh process, which is stronger than counting only after its first read.
+(def- clock-native ((dir str) (src str) (trace (? str))) -> i64 (!io !exec)
+  (let ((exe (cat dir "/clock-x64")))
+    (clock-elf "x86-64-linux" src exe)
+    (clock-check-output (list exe))
+    (print "[PASS] x86-64 static ELF monotonic clock")
+    (if (null trace)
+      (print "[SKIP] x86-64 syscall check: strace not found")
+      (let* ((r (clock-check-output (list trace "-f" "-qq" "-e" "trace=clock_gettime,pipe2" exe)))
+             (log (at r 2)))
+        (if (and (s/contains log "pipe2(") (not (s/contains log "clock_gettime(")))
+          (print "[PASS] x86-64 vDSO probe observed; 0 clock_gettime syscalls")
+          (error (cat "Expected a probe pipe and no clock_gettime syscalls:\n" log)))))
+    0))
+
+;; Honor an explicit emulator path or discover one with the usual shared helper.
+(def- clock-find-qemu () -> (? str) (!fs-ro !exec)
+  (let ((qemu (sh/getenv "QEMU_AARCH64")))
+    (cond ((null qemu) (sh/find-qemu-aarch64))
+      ((and (s/starts-with qemu "/") (sh/exec-p qemu)) qemu)
+      (t (error "QEMU_AARCH64 must be an absolute executable path")))))
+
+;; QEMU checks the clock contract, not whether the guest vDSO avoids syscalls.
+(def- clock-qemu ((dir str) (src str) (qemu (? str))) -> i64 (!io !exec)
+  (if (null qemu)
+    (print "[SKIP] AArch64 clock: qemu-aarch64 not found")
+    (let ((exe (cat dir "/clock-a64")))
+      (clock-elf "aarch64-linux" src exe)
+      (clock-check-output (list qemu exe))
+      (print (cat "[PASS] AArch64 monotonic clock via " qemu))))
+  0)
+
+;; A normal C process calls the exported clock check without Alien's ELF entry point/auxv setup.
+(def- clock-lib ((dir str) (cc str)) -> i64 (!io !fs !exec)
+  (let* ((src (cat dir "/clock-lib.aln")) (obj (cat dir "/clock-lib.o"))
+         (host (cat dir "/host.c")) (exe (cat dir "/clock-host")))
+    (write-file src (cat (clock-source) "(export-c \"alien_clock_check\" clock-check () -> i64)\n"))
+    (write-file host (cat "#include <stdint.h>\n#include <stdio.h>\n"
+                         "extern int64_t alien_clock_check(void);\n"
+                         "int main(void) {\n"
+                         "  if (alien_clock_check() != 42) return 1;\n"
+                         "  puts(\"42\");\n  return 0;\n}\n"))
+    (clock-run (list "./build/alien" "--lib" "--file" src "--out-obj" obj "-O2"))
+    (clock-run (list cc "-pthread" host obj "-lm" "-o" exe))
+    (clock-check-output (list exe))
+    (print "[PASS] --lib C-host monotonic fallback")
+    0))
+
+;; Exercise the same workload with !io allowed inside the Tier-1 in-process sandbox.
+(def- clock-sandbox ((dir str)) -> i64 (!io !fs !exec)
+  (let ((src (cat dir "/clock-sandbox.aln")))
+    (write-file src (clock-source))
+    (clock-check-output (list "./build/alien" "--jit-aln" src "--sandbox" "--caps" "io" "--run" "clock-check"))
+    (print "[PASS] Tier-1 sandbox monotonic clock")
+    0))
+
+;; Discover host tools without embedding developer-specific paths.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((host (s/trim (at (clock-run (list "uname" "-sm")) 1))))
+    (if (not (equal host "Linux x86_64"))
+      (progn (print (cat "[SKIP] stock vDSO clock matrix requires x86-64 Linux, found " host)) 0)
+      (sh/with-temp-dir "alien-stock-vdso"
+        (lambda ((dir str))
+          (let ((src (cat dir "/clock.aln")) (cc (sh/which "cc")))
+            (write-file src (cat (clock-source)
+                                 "(def xa-cli-main () -> i64 !io\n"
+                                 "  (let ((r (clock-check))) (print r) (if (= r 42) 0 1)))\n"))
+            (clock-native dir src (sh/which "strace"))
+            (clock-qemu dir src (clock-find-qemu))
+            (if (null cc) (error "C compiler (cc) required for --lib clock smoke") (clock-lib dir cc))
+            (clock-sandbox dir)))))))
