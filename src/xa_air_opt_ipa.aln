@@ -1,0 +1,1192 @@
+;;; xa_air_opt_ipa.aln -- -O2 interprocedural HOF specialization & return-value SROA
+;;; Pass A (xa-air-ipa-spec-hof): clones looping/recursive higher-order functions for known
+;;;   non-escaping closures (0..4 captures) at -O2 (`loop-opt`) call sites so indirect
+;;;   call.clo / tailcall.clo / rt_b_funcall sites become direct calls to the lambda.
+;;; Pass B (xa-air-ipa-ret-sroa): clones single-shape fresh-aggregate returners (raw-i64-struct,
+;;;   h.cons, h.vec.new with 1..4 GPR-class fields) into unboxed multi-return callees and emits
+;;;   local reconstruction at -O2 (`loop-opt`) call sites so xa-air-opt-sroa-fn eliminates the
+;;;   heap allocation (0 B/iter across x86-64, AArch64, and wasm32).
+
+;;; ---------------------------------------------------------------------------
+;;; Shared utilities & gating
+;;; ---------------------------------------------------------------------------
+
+;; True when `fn` carries the `-O2` `loop-opt` attribute.
+(def xa-air-ipa-loop-opt-p (fn)
+  (xa-air-opt-licm-tag-p (xa-air-fn-attrs fn) "loop-opt"))
+
+;; True when any block of `blocks` from `b` carries a `handler` attribute.
+(def xa-air-ipa-has-handler-p (blocks (b i64) (nb i64))
+  (cond
+    ((fx>= b nb) nil)
+    ((xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blocks b)) "handler") t)
+    (t (xa-air-ipa-has-handler-p blocks (fx+ b 1) nb))))
+
+;; True when `fn` is eligible as an IPA callee within `max-insts` total instructions.
+(def xa-air-ipa-callee-ok-p (fn (max-insts i64))
+  (if (or (null fn) (xa-air-opt-h-inline-fn-forbidden-attr-p fn))
+    nil
+    (let* ((blks (xa-air-fn-blocks fn))
+           (nb (vec-len blks)))
+      (and (fx> nb 0)
+           (fx= (xa-list-len (xa-air-blk-params (vec-ref blks 0))) (xa-list-len (xa-air-fn-params fn)))
+           (not (xa-air-ipa-has-handler-p blks 0 nb))
+           (fx<= (xa-air-opt-h-inline-count-insts-blks blks 0 nb 0) max-insts)))))
+
+;; True when a `call` instruction has no attributes or facts blocking IPA specialization.
+(def xa-air-ipa-call-ok-p (ins vt)
+  (let ((attrs (xa-air-inst-attrs ins))
+        (facts (xa-air-inst-facts ins)))
+    (and (not (xa-air-v-has-attr-p attrs "noinline"))
+         (not (xa-air-v-has-attr-p attrs "ret-guard"))
+         (not (xa-air-v-has-attr-p attrs "cap"))
+         (not (xa-air-v-has-attr-p attrs "caps"))
+         (not (xa-air-v-has-fact-p facts "unique"))
+         (not (xa-air-v-has-fact-p facts "consuming"))
+         (not (xa-air-opt-h-inline-dsts-unique-p (xa-air-inst-dsts ins) vt)))))
+
+;; Returns `attrs` without `entry`/`ffi-export` and with `loop-opt` present.
+(def xa-air-ipa-clone-attrs-loop (attrs acc has-lo)
+  (cond
+    ((null attrs)
+     (if has-lo (reverse acc) (cons "loop-opt" (reverse acc))))
+    ((or (equal (car attrs) "entry") (equal (car attrs) "ffi-export")
+         (and (pairp (car attrs)) (or (equal (car (car attrs)) "entry") (equal (car (car attrs)) "ffi-export"))))
+     (xa-air-ipa-clone-attrs-loop (cdr attrs) acc has-lo))
+    ((or (equal (car attrs) "loop-opt") (and (pairp (car attrs)) (equal (car (car attrs)) "loop-opt")))
+     (xa-air-ipa-clone-attrs-loop (cdr attrs) (cons (car attrs) acc) t))
+    (t (xa-air-ipa-clone-attrs-loop (cdr attrs) (cons (car attrs) acc) has-lo))))
+
+;; Allocates a fresh ASCII-safe module-private function name `__ipa_<pfx>_<id>` not in `fm`.
+(def xa-air-ipa-fresh-name (pfx (id i64) fm)
+  (let ((cand (cat "__ipa_" (cat pfx (cat "_" (str id))))))
+    (if (has fm cand)
+      (xa-air-ipa-fresh-name pfx (fx+ id 1) fm)
+      (cons cand (fx+ id 1)))))
+
+;; True when every operand of `ops` has type `val` in `vt` and carries neither `unique` nor `consuming`.
+(def xa-air-ipa-val-caps-ok-p (ops vt)
+  (cond
+    ((null ops) t)
+    ((not (eq (xa-air-v-op-tag (car ops)) 'var)) nil)
+    (t
+     (let* ((nm (xa-air-v-op-arg1 (car ops)))
+            (ty (xa-air-v-op-type (car ops) vt))
+            (fs (xa-air-v-val-facts nm vt)))
+       (if (and (not (null ty)) (equal (str ty) "val")
+                (not (xa-air-v-has-fact-p fs "unique"))
+                (not (xa-air-v-has-fact-p fs "consuming")))
+         (xa-air-ipa-val-caps-ok-p (cdr ops) vt)
+         nil)))))
+
+;; True when every operand of `ops` has type `val` in `vt`.
+(def xa-air-ipa-ops-all-val-p (ops vt)
+  (cond
+    ((null ops) t)
+    (t
+     (let ((ty (xa-air-v-op-type (car ops) vt)))
+       (if (and (not (null ty)) (equal (str ty) "val"))
+         (xa-air-ipa-ops-all-val-p (cdr ops) vt)
+         nil)))))
+
+;; True when any operand of `ops` references a variable in `vset` (recursing into blk-ref/sw-arm).
+(def xa-air-ipa-ops-ref-p (ops vset)
+  (cond
+    ((null ops) nil)
+    (t
+     (let* ((op (car ops))
+            (tag (if (pairp op) (car op) nil)))
+       (cond
+         ((eq tag 'var) (if (has vset (nth 1 op)) t (xa-air-ipa-ops-ref-p (cdr ops) vset)))
+         ((eq tag 'blk-ref) (xa-air-ipa-ops-ref-p (xa-append-fast (nth 2 op) (cdr ops)) vset))
+         ((eq tag 'sw-arm) (xa-air-ipa-ops-ref-p (cons (nth 2 op) (cdr ops)) vset))
+         (t (xa-air-ipa-ops-ref-p (cdr ops) vset)))))))
+
+;; True when any operand of `ops` except index `skip` references a variable in `vset`.
+(def xa-air-ipa-ops-ref-except-p (ops (i i64) (skip i64) vset)
+  (cond
+    ((null ops) nil)
+    ((fx= i skip) (xa-air-ipa-ops-ref-except-p (cdr ops) (fx+ i 1) skip vset))
+    ((and (eq (xa-air-v-op-tag (car ops)) 'var) (has vset (xa-air-v-op-arg1 (car ops)))) t)
+    (t (xa-air-ipa-ops-ref-except-p (cdr ops) (fx+ i 1) skip vset))))
+
+;; Builds a list of `n` copies of `v`.
+(def xa-air-ipa-repeat ((n i64) v acc)
+  (if (fx<= n 0) acc (xa-air-ipa-repeat (fx- n 1) v (cons v acc))))
+
+;; Gets the integer count for `k` in map `m`, defaulting to 0.
+(def xa-air-ipa-get-cnt (m k)
+  (let ((v (get m k))) (if (null v) 0 v)))
+
+;;; ---------------------------------------------------------------------------
+;;; Pass A: Call-Site HOF Specialization (xa-air-ipa-spec-hof)
+;;; ---------------------------------------------------------------------------
+
+;; Resolves `opnd` to a known local `h.clo.new` closure `(lam-name lam-fn caps k)` in `caller`, or nil.
+(def xa-air-ipa-clo-origin (opnd caller fm)
+  (if (not (eq (xa-air-v-op-tag opnd) 'var))
+    nil
+    (let* ((vt (xa-air-fn-valtbl caller))
+           (ve (get vt (xa-air-v-op-arg1 opnd))))
+      (if (or (null ve) (not (equal (nth 5 ve) "h.clo.new")))
+        nil
+        (let* ((ins (vec-ref (xa-air-blk-insts (vec-ref (xa-air-fn-blocks caller) (nth 3 ve))) (nth 4 ve)))
+               (args (xa-air-inst-args ins))
+               (lname (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+                        (str (xa-air-v-op-arg1 (car args))) nil))
+               (lfn (if (null lname) nil (get fm lname)))
+               (caps (if (pairp args) (cdr args) nil))
+               (nc (xa-list-len caps)))
+          (if (or (null lfn) (fx> nc 4) (not (xa-air-sroa-lam-ok-p lfn))
+                  (not (xa-air-ipa-val-caps-ok-p caps vt)))
+            nil
+            (let* ((lblks (xa-air-fn-blocks lfn))
+                   (lnb (vec-len lblks))
+                   (ok (if (fx= nc 0)
+                         (fx= (map-len (xa-air-sroa-self-scan lblks 0 lnb (map))) 0)
+                         (not (xa-air-opt-h-inline-entry-has-pred-p lblks 0 lnb (xa-air-fn-blkidx lfn))))))
+              (if ok (list lname lfn caps nc) nil))))))))
+
+;; Records incoming block-reference argument lists for each target block name into `inc`.
+(def xa-air-ipa-add-inc-ops (ops inc)
+  (cond
+    ((null ops) inc)
+    (t
+     (let* ((op (car ops))
+            (tag (if (pairp op) (car op) nil)))
+       (cond
+         ((eq tag 'blk-ref)
+          (let ((bn (nth 1 op)))
+            (xa-air-ipa-add-inc-ops (cdr ops) (put inc bn (cons (nth 2 op) (get inc bn))))))
+         ((eq tag 'sw-arm)
+          (xa-air-ipa-add-inc-ops (cons (nth 2 op) (cdr ops)) inc))
+         (t (xa-air-ipa-add-inc-ops (cdr ops) inc)))))))
+
+;; Collects all incoming edge argument lists per block name across `blocks`.
+(def xa-air-ipa-collect-inc (blocks (b i64) (nb i64) inc)
+  (if (fx>= b nb)
+    inc
+    (let ((term (xa-air-blk-term (vec-ref blocks b))))
+      (xa-air-ipa-collect-inc blocks (fx+ b 1) nb
+        (if (null term) inc (xa-air-ipa-add-inc-ops (xa-air-term-args term) inc))))))
+
+;; True when every incoming edge list in `edges` passes a variable in `aset` at index `pos`.
+(def xa-air-ipa-edges-all-in-p (edges (pos i64) aset)
+  (cond
+    ((null edges) t)
+    (t
+     (let ((a (nth pos (car edges))))
+       (if (and (not (null a)) (eq (xa-air-v-op-tag a) 'var) (has aset (xa-air-v-op-arg1 a)))
+         (xa-air-ipa-edges-all-in-p (cdr edges) pos aset)
+         nil)))))
+
+;; Seeds candidate alias set with `root` and every non-entry block parameter of type `val`.
+(def xa-air-ipa-seed-bp (params (j i64) bname pinfo aset)
+  (if (null params)
+    (cons pinfo aset)
+    (let* ((p (car params))
+           (nm (xa-air-v-param-name p))
+           (ty (str (xa-air-v-param-type p))))
+      (if (equal ty "val")
+        (xa-air-ipa-seed-bp (cdr params) (fx+ j 1) bname (put pinfo nm (cons bname j)) (put aset nm t))
+        (xa-air-ipa-seed-bp (cdr params) (fx+ j 1) bname pinfo aset)))))
+
+;; Seeds candidate alias block parameters across blocks `1..nb-1`.
+(def xa-air-ipa-seed-blks (blocks (b i64) (nb i64) pinfo aset)
+  (if (fx>= b nb)
+    (cons pinfo aset)
+    (let* ((blk (vec-ref blocks b))
+           (r (xa-air-ipa-seed-bp (xa-air-blk-params blk) 0 (xa-air-blk-name blk) pinfo aset)))
+      (xa-air-ipa-seed-blks blocks (fx+ b 1) nb (car r) (cdr r)))))
+
+;; Prunes one round of candidate block parameters whose incoming edges are not all in `aset`.
+(def xa-air-ipa-prune-bp (ks pinfo inc aset chg)
+  (if (null ks)
+    (cons aset chg)
+    (let* ((nm (car ks))
+           (pj (get pinfo nm))
+           (edges (get inc (car pj)))
+           (ok (and (pairp edges) (xa-air-ipa-edges-all-in-p edges (cdr pj) aset))))
+      (if ok
+        (xa-air-ipa-prune-bp (cdr ks) pinfo inc aset chg)
+        (xa-air-ipa-prune-bp (cdr ks) pinfo inc (del aset nm) t)))))
+
+;; Greatest-fixed-point computation of block-parameter aliases of entry parameter `root`.
+(def xa-air-ipa-alias-gfp (pinfo inc aset (fuel i64))
+  (if (fx<= fuel 0)
+    aset
+    (let ((r (xa-air-ipa-prune-bp (map-keys pinfo) pinfo inc aset nil)))
+      (if (cdr r)
+        (xa-air-ipa-alias-gfp pinfo inc (car r) (fx- fuel 1))
+        (car r)))))
+
+;; Computes the alias set of entry parameter `idx` in `hof`, or nil if entry back-edges break it.
+(def xa-air-ipa-hof-aliases (hof (idx i64))
+  (let* ((blocks (xa-air-fn-blocks hof))
+         (nb (vec-len blocks))
+         (e (vec-ref blocks 0))
+         (p (nth idx (xa-air-blk-params e))))
+    (if (or (null p) (not (equal (str (xa-air-v-param-type p)) "val")))
+      nil
+      (let* ((root (xa-air-v-param-name p))
+             (inc (xa-air-ipa-collect-inc blocks 0 nb (map)))
+             (sd (xa-air-ipa-seed-blks blocks 1 nb (map) (put (map) root t)))
+             (aset (xa-air-ipa-alias-gfp (car sd) inc (cdr sd) (fx+ (map-len (car sd)) 2)))
+             (e-edges (get inc (xa-air-blk-name e))))
+        (if (or (null e-edges) (xa-air-ipa-edges-all-in-p e-edges idx aset))
+          aset
+          nil)))))
+
+;; Classifies one instruction's uses of `aset` inside `hof`; returns updated `sites` or nil on escape.
+(def xa-air-ipa-hof-cls-inst (ins key hof-name hof-params hof-rets (idx i64) (larity i64) vt aset sites)
+  (let ((args (xa-air-inst-args ins)))
+    (if (not (xa-air-ipa-ops-ref-p args aset))
+      sites
+      (let ((op (str (xa-air-inst-op ins)))
+            (dsts (xa-air-inst-dsts ins)))
+        (cond
+          ((and (equal op "call.clo") (pairp args)
+                (eq (xa-air-v-op-tag (car args)) 'var) (has aset (xa-air-v-op-arg1 (car args)))
+                (not (xa-air-ipa-ops-ref-p (cdr args) aset))
+                (pairp dsts) (null (cdr dsts)) (equal (str (xa-air-v-dst-type (car dsts))) "val")
+                (xa-air-sroa-clo-attrs-ok (xa-air-inst-attrs ins))
+                (fx= (xa-list-len (cdr args)) larity) (xa-air-ipa-ops-all-val-p (cdr args) vt))
+           (put sites key 'clo))
+          ((and (equal op "call.rt") (pairp args) (pairp (cdr args))
+                (equal (xa-air-v-callee-name args) "rt_b_funcall")
+                (eq (xa-air-v-op-tag (nth 1 args)) 'var) (has aset (xa-air-v-op-arg1 (nth 1 args)))
+                (not (xa-air-ipa-ops-ref-p (cdr (cdr args)) aset))
+                (pairp dsts) (null (cdr dsts)) (equal (str (xa-air-v-dst-type (car dsts))) "val")
+                (xa-air-sroa-clo-attrs-ok (xa-air-inst-attrs ins))
+                (fx= (xa-list-len (cdr (cdr args))) larity) (xa-air-ipa-ops-all-val-p (cdr (cdr args)) vt))
+           (put sites key 'fc))
+          ((and (equal op "call") (pairp args)
+                (equal (xa-air-v-callee-name args) hof-name)
+                (xa-air-ipa-call-ok-p ins vt)
+                (xa-air-opt-h-inline-args-match-p (cdr args) hof-params vt)
+                (xa-air-opt-h-inline-dsts-match-p dsts hof-rets)
+                (let ((a (nth idx (cdr args))))
+                  (and (not (null a)) (eq (xa-air-v-op-tag a) 'var) (has aset (xa-air-v-op-arg1 a))))
+                (not (xa-air-ipa-ops-ref-except-p (cdr args) 0 idx aset)))
+           (put sites key 'self))
+          (t nil))))))
+
+;; Classifies all instructions of block `b` inside `hof`.
+(def xa-air-ipa-hof-cls-insts (insts (i i64) (n i64) (b i64) hof-name hof-params hof-rets (idx i64) (larity i64) vt aset sites)
+  (cond
+    ((null sites) nil)
+    ((fx>= i n) sites)
+    (t
+     (let ((ns (xa-air-ipa-hof-cls-inst (vec-ref insts i) (xa-air-sroa-key b i)
+                 hof-name hof-params hof-rets idx larity vt aset sites)))
+       (xa-air-ipa-hof-cls-insts insts (fx+ i 1) n b hof-name hof-params hof-rets idx larity vt aset ns)))))
+
+;; Checks that every edge argument in `bargs` that belongs to `aset` lands on a target param in `aset`.
+(def xa-air-ipa-hof-edge-ok-p (bargs tparams aset)
+  (cond
+    ((and (null bargs) (null tparams)) t)
+    ((or (null bargs) (null tparams)) nil)
+    (t
+     (let ((a (car bargs))
+           (tp (car tparams)))
+       (if (and (eq (xa-air-v-op-tag a) 'var) (has aset (xa-air-v-op-arg1 a))
+                (not (has aset (xa-air-v-param-name tp))))
+         nil
+         (xa-air-ipa-hof-edge-ok-p (cdr bargs) (cdr tparams) aset))))))
+
+;; Checks all `blk-ref` targets of a jump/br/switch terminator for `aset` escapes.
+(def xa-air-ipa-hof-branch-ok-p (ops blocks blkidx aset)
+  (cond
+    ((null ops) t)
+    (t
+     (let* ((op (car ops))
+            (tag (if (pairp op) (car op) nil)))
+       (cond
+         ((eq tag 'var) (if (has aset (nth 1 op)) nil (xa-air-ipa-hof-branch-ok-p (cdr ops) blocks blkidx aset)))
+         ((eq tag 'blk-ref)
+          (let ((bi (get blkidx (nth 1 op))))
+            (if (or (null bi)
+                    (not (xa-air-ipa-hof-edge-ok-p (nth 2 op) (xa-air-blk-params (vec-ref blocks bi)) aset)))
+              nil
+              (xa-air-ipa-hof-branch-ok-p (cdr ops) blocks blkidx aset))))
+         ((eq tag 'sw-arm)
+          (xa-air-ipa-hof-branch-ok-p (cons (nth 2 op) (cdr ops)) blocks blkidx aset))
+         (t (xa-air-ipa-hof-branch-ok-p (cdr ops) blocks blkidx aset)))))))
+
+;; Classifies one block's terminator for `aset`; returns updated `tsites` or nil on escape.
+(def xa-air-ipa-hof-cls-term (term (b i64) blocks blkidx hof-name hof-params hof-rets (idx i64) (larity i64) vt aset tsites)
+  (if (null term)
+    tsites
+    (let ((args (xa-air-term-args term)))
+      (if (not (xa-air-ipa-ops-ref-p args aset))
+        tsites
+        (let ((op (str (xa-air-term-op term))))
+          (cond
+            ((or (equal op "jump") (equal op "br") (equal op "switch"))
+             (if (xa-air-ipa-hof-branch-ok-p args blocks blkidx aset) tsites nil))
+            ((and (equal op "tailcall.clo") (pairp args)
+                  (eq (xa-air-v-op-tag (car args)) 'var) (has aset (xa-air-v-op-arg1 (car args)))
+                  (not (xa-air-ipa-ops-ref-p (cdr args) aset))
+                  (equal hof-rets (list "val"))
+                  (xa-air-sroa-clo-attrs-ok (xa-air-term-attrs term))
+                  (fx= (xa-list-len (cdr args)) larity) (xa-air-ipa-ops-all-val-p (cdr args) vt))
+             (put tsites b 'tail-clo))
+            ((and (equal op "tailcall") (pairp args)
+                  (equal (xa-air-v-callee-name args) hof-name)
+                  (null (xa-air-term-attrs term))
+                  (xa-air-opt-h-inline-args-match-p (cdr args) hof-params vt)
+                  (let ((a (nth idx (cdr args))))
+                    (and (not (null a)) (eq (xa-air-v-op-tag a) 'var) (has aset (xa-air-v-op-arg1 a))))
+                  (not (xa-air-ipa-ops-ref-except-p (cdr args) 0 idx aset)))
+             (put tsites b 'tail-self))
+            (t nil)))))))
+
+;; True when `sites` or `tsites` contains at least one actual closure invocation (`clo`/`fc`/`tail-clo`).
+(def xa-air-ipa-has-invoke-p (ks m)
+  (cond
+    ((null ks) nil)
+    ((let ((v (get m (car ks)))) (or (eq v 'clo) (eq v 'fc) (eq v 'tail-clo))) t)
+    (t (xa-air-ipa-has-invoke-p (cdr ks) m))))
+
+;; Walks all blocks of `hof` classifying uses of `aset`; returns `(aset sites tsites)` or nil.
+(def xa-air-ipa-hof-scan-blks (blocks (b i64) (nb i64) blkidx hof-name hof-params hof-rets (idx i64) (larity i64) vt aset sites tsites)
+  (if (fx>= b nb)
+    (if (or (xa-air-ipa-has-invoke-p (map-keys sites) sites) (xa-air-ipa-has-invoke-p (map-keys tsites) tsites))
+      (list aset sites tsites)
+      nil)
+    (let* ((blk (vec-ref blocks b))
+           (insts (xa-air-blk-insts blk))
+           (s1 (xa-air-ipa-hof-cls-insts insts 0 (vec-len insts) b
+                 hof-name hof-params hof-rets idx larity vt aset sites)))
+      (if (null s1)
+        nil
+        (let ((t1 (xa-air-ipa-hof-cls-term (xa-air-blk-term blk) b blocks blkidx
+                    hof-name hof-params hof-rets idx larity vt aset tsites)))
+          (if (null t1)
+            nil
+            (xa-air-ipa-hof-scan-blks blocks (fx+ b 1) nb blkidx
+              hof-name hof-params hof-rets idx larity vt aset s1 t1)))))))
+
+;; Analyzes whether `hof` can be specialized for parameter `idx` with a lambda of arity `larity`.
+(def xa-air-ipa-hof-analyze (hof (idx i64) (larity i64))
+  (let ((aset (xa-air-ipa-hof-aliases hof idx)))
+    (if (null aset)
+      nil
+      (let ((blocks (xa-air-fn-blocks hof)))
+        (xa-air-ipa-hof-scan-blks blocks 0 (vec-len blocks) (xa-air-fn-blkidx hof)
+          (xa-air-fn-name hof) (xa-air-fn-params hof) (xa-air-fn-rets hof)
+          idx larity (xa-air-fn-valtbl hof) aset (map) (map))))))
+
+;; Drops parameters whose names belong to `aset` from `params`.
+(def xa-air-ipa-drop-alias-params (params aset acc)
+  (if (null params)
+    (reverse acc)
+    (let ((p (car params)))
+      (xa-air-ipa-drop-alias-params (cdr params) aset
+        (if (has aset (xa-air-v-param-name p)) acc (cons p acc))))))
+
+;; Drops edge arguments corresponding to target block parameters in `aset`.
+(def xa-air-ipa-drop-alias-args (bargs tparams aset acc)
+  (if (or (null bargs) (null tparams))
+    (reverse acc)
+    (xa-air-ipa-drop-alias-args (cdr bargs) (cdr tparams) aset
+      (if (has aset (xa-air-v-param-name (car tparams))) acc (cons (car bargs) acc)))))
+
+;; Rewrites one `blk-ref` operand for a cloned HOF terminator: drops alias args and prepends `cap-vars` on entry edges.
+(def xa-air-ipa-hof-rw-blk-ref (op blocks blkidx entry-name cap-vars aset)
+  (let* ((bn (nth 1 op))
+         (bi (get blkidx bn))
+         (tparams (xa-air-blk-params (vec-ref blocks bi)))
+         (kept (xa-air-ipa-drop-alias-args (nth 2 op) tparams aset nil))
+         (nargs (if (equal bn entry-name) (xa-append-fast cap-vars kept) kept)))
+    (list 'blk-ref bn nargs)))
+
+;; Rewrites `blk-ref` / `sw-arm` operands in a cloned HOF terminator: drops alias args and prepends `cap-vars` on entry edges.
+(def xa-air-ipa-hof-rw-term-ops (ops blocks blkidx entry-name cap-vars aset acc)
+  (if (null ops)
+    (reverse acc)
+    (let* ((op (car ops))
+           (tag (if (pairp op) (car op) nil)))
+      (cond
+        ((eq tag 'blk-ref)
+         (xa-air-ipa-hof-rw-term-ops (cdr ops) blocks blkidx entry-name cap-vars aset
+           (cons (xa-air-ipa-hof-rw-blk-ref op blocks blkidx entry-name cap-vars aset) acc)))
+        ((eq tag 'sw-arm)
+         (let* ((tgt (nth 2 op))
+                (nr (if (and (pairp tgt) (eq (car tgt) 'blk-ref))
+                      (xa-air-ipa-hof-rw-blk-ref tgt blocks blkidx entry-name cap-vars aset)
+                      tgt)))
+           (xa-air-ipa-hof-rw-term-ops (cdr ops) blocks blkidx entry-name cap-vars aset
+             (cons (list 'sw-arm (nth 1 op) nr) acc))))
+        (t (xa-air-ipa-hof-rw-term-ops (cdr ops) blocks blkidx entry-name cap-vars aset (cons op acc)))))))
+
+;; Rewrites one block's instructions for a specialized HOF clone.
+(def xa-air-ipa-hof-rw-insts (insts (i i64) (n i64) (b i64) sites lam-tgt new-name cap-vars (idx i64) acc)
+  (if (fx>= i n)
+    (xa-air-list-to-vec (reverse acc))
+    (let* ((ins (vec-ref insts i))
+           (s (get sites (xa-air-sroa-key b i)))
+           (args (xa-air-inst-args ins))
+           (nins
+             (cond
+               ((eq s 'clo)
+                (xa-air-mk-inst (xa-air-inst-dsts ins) "call"
+                  (cons (list 'imm-sym lam-tgt) (xa-append-fast cap-vars (cdr args)))
+                  (xa-air-inst-facts ins) (xa-air-inst-src ins) nil))
+               ((eq s 'fc)
+                (xa-air-mk-inst (xa-air-inst-dsts ins) "call"
+                  (cons (list 'imm-sym lam-tgt) (xa-append-fast cap-vars (cdr (cdr args))))
+                  (xa-air-inst-facts ins) (xa-air-inst-src ins) nil))
+               ((eq s 'self)
+                (xa-air-mk-inst (xa-air-inst-dsts ins) "call"
+                  (cons (list 'imm-sym new-name) (xa-append-fast cap-vars (xa-air-sroa-drop-nth (cdr args) idx nil)))
+                  (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
+               (t ins))))
+      (xa-air-ipa-hof-rw-insts insts (fx+ i 1) n b sites lam-tgt new-name cap-vars idx (cons nins acc)))))
+
+;; Rewrites all blocks of `hof` into its specialized clone body.
+(def xa-air-ipa-hof-rw-blks (blocks (b i64) (nb i64) blkidx entry-name pre cap-vars (idx i64)
+                             lam-tgt new-name aset sites tsites acc)
+  (if (fx>= b nb)
+    (xa-air-list-to-vec (reverse acc))
+    (let* ((blk (vec-ref blocks b))
+           (insts (xa-air-blk-insts blk))
+           (ninsts (xa-air-ipa-hof-rw-insts insts 0 (vec-len insts) b sites lam-tgt new-name cap-vars idx nil))
+           (bparams0 (xa-air-ipa-drop-alias-params (xa-air-blk-params blk) aset nil))
+           (nbparams (if (fx= b 0) (xa-append-fast pre bparams0) bparams0))
+           (t0 (xa-air-blk-term blk))
+           (ts (get tsites b))
+           (nterm
+             (cond
+               ((eq ts 'tail-clo)
+                (xa-air-mk-term "tailcall"
+                  (cons (list 'imm-sym lam-tgt) (xa-append-fast cap-vars (cdr (xa-air-term-args t0))))
+                  (xa-air-term-src t0) nil))
+               ((eq ts 'tail-self)
+                (xa-air-mk-term "tailcall"
+                  (cons (list 'imm-sym new-name)
+                    (xa-append-fast cap-vars (xa-air-sroa-drop-nth (cdr (xa-air-term-args t0)) idx nil)))
+                  (xa-air-term-src t0) nil))
+               ((null t0) t0)
+               (t
+                (xa-air-mk-term (xa-air-term-op t0)
+                  (xa-air-ipa-hof-rw-term-ops (xa-air-term-args t0) blocks blkidx entry-name cap-vars aset nil)
+                  (xa-air-term-src t0) (xa-air-term-attrs t0))))))
+      (xa-air-ipa-hof-rw-blks blocks (fx+ b 1) nb blkidx entry-name pre cap-vars idx
+        lam-tgt new-name aset sites tsites
+        (cons (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) nbparams ninsts nterm (xa-air-blk-attrs blk)) acc)))))
+
+;; Clones `hof` specialized for parameter `idx` -> direct calls to `lam-tgt` with `ncaps` leading capture params.
+(def xa-air-ipa-hof-clone (hof (idx i64) new-name lam-tgt (ncaps i64) an)
+  (let* ((blocks (xa-air-fn-blocks hof))
+         (nb (vec-len blocks))
+         (blkidx (xa-air-fn-blkidx hof))
+         (entry-name (xa-air-blk-name (vec-ref blocks 0)))
+         (pre (xa-air-sroa-cap-params ncaps 0 (xa-air-sroa-defnames blocks 0 nb (map)) (map) nil))
+         (cap-vars (xa-air-sroa-param-vars pre nil))
+         (nblks (xa-air-ipa-hof-rw-blks blocks 0 nb blkidx entry-name pre cap-vars idx
+                  lam-tgt new-name (nth 0 an) (nth 1 an) (nth 2 an) nil))
+         (nparams (xa-append-fast pre (xa-air-sroa-drop-nth (xa-air-fn-params hof) idx nil)))
+         (nattrs (xa-air-ipa-clone-attrs-loop (xa-air-fn-attrs hof) nil nil)))
+    (xa-air-opt-rebuild-fn
+      (xa-air-mk-fn new-name nparams (xa-air-fn-rets hof) (xa-air-fn-effects hof) (xa-air-fn-caps hof)
+        nblks (map) nil (map) nattrs)
+      nblks)))
+
+;; Finds the first argument index `idx` of `cargs` backed by a known local closure whose HOF parameter is specializable.
+;; Returns `(idx lam-name lam-fn caps nc an)` or nil.
+(def xa-air-ipa-pick-hof-arg (cargs (idx i64) caller hof fm)
+  (if (null cargs)
+    nil
+    (let ((orig (xa-air-ipa-clo-origin (car cargs) caller fm)))
+      (if (null orig)
+        (xa-air-ipa-pick-hof-arg (cdr cargs) (fx+ idx 1) caller hof fm)
+        (let* ((lfn (nth 1 orig))
+               (hcaps (let ((c (xa-air-fn-caps hof))) (if (numberp c) c 0)))
+               (lcaps (let ((c (xa-air-fn-caps lfn))) (if (numberp c) c 0)))
+               (an (if (xa-air-cap-allowed-p lcaps hcaps)
+                     (xa-air-ipa-hof-analyze hof idx (xa-list-len (xa-air-fn-params lfn)))
+                     nil)))
+          (if (not (null an))
+            (list idx (nth 0 orig) lfn (nth 2 orig) (nth 3 orig) an)
+            (xa-air-ipa-pick-hof-arg (cdr cargs) (fx+ idx 1) caller hof fm)))))))
+
+;; Obtains or builds the unpacked lambda target for `(lam-name lfn nc)` in HOF pass state `st`.
+;; State `st` is `(fm lam-cache hof-cache per-cnt tot-cnt next-id new-fns)`. Returns `(tgt-name . st2)` or nil.
+(def xa-air-ipa-get-lam-tgt (lname lfn (nc i64) st)
+  (if (fx= nc 0)
+    (cons lname st)
+    (let* ((lcache (nth 1 st))
+           (lkey (cat lname (cat ":" (str nc))))
+           (hit (get lcache lkey)))
+      (if (not (null hit))
+        (cons hit st)
+        (let* ((fr (xa-air-ipa-fresh-name "lam" (nth 5 st) (nth 0 st)))
+               (enm (car fr))
+               (nid (cdr fr))
+               (ef0 (xa-air-sroa-env-fn lfn nc enm)))
+          (if (null ef0)
+            nil
+            (let* ((ef (xa-air-mk-fn (xa-air-fn-name ef0) (xa-air-fn-params ef0) (xa-air-fn-rets ef0)
+                         (xa-air-fn-effects ef0) (xa-air-fn-caps ef0) (xa-air-fn-blocks ef0)
+                         (xa-air-fn-valtbl ef0) (xa-air-fn-valord ef0) (xa-air-fn-blkidx ef0)
+                         (xa-air-ipa-clone-attrs-loop (xa-air-fn-attrs ef0) nil nil)))
+                   (st2 (list (put (nth 0 st) enm ef) (put lcache lkey enm) (nth 2 st)
+                              (nth 3 st) (nth 4 st) nid (cons ef (nth 6 st)))))
+              (cons enm st2))))))))
+
+;; Obtains or builds the specialized HOF clone for `(hof idx lname lfn nc an)` within clone budgets (<=4/callee, <=24/mod).
+;; Returns `(spec-name . st2)` or nil.
+(def xa-air-ipa-get-hof-spec (hof (idx i64) lname lfn (nc i64) an st)
+  (let* ((hname (xa-air-fn-name hof))
+         (hcache (nth 2 st))
+         (hkey (cat hname (cat "\x01" (cat (str idx) (cat "\x01" (cat lname (cat "\x01" (str nc))))))))
+         (hit (get hcache hkey)))
+    (if (not (null hit))
+      (cons hit st)
+      (let ((pc (xa-air-ipa-get-cnt (nth 3 st) hname))
+            (tc (nth 4 st)))
+        (if (or (fx>= pc 4) (fx>= tc 24))
+          nil
+          (let ((lr (xa-air-ipa-get-lam-tgt lname lfn nc st)))
+            (if (null lr)
+              nil
+              (let* ((ltgt (car lr))
+                     (st1 (cdr lr))
+                     (fr (xa-air-ipa-fresh-name "hof" (nth 5 st1) (nth 0 st1)))
+                     (snm (car fr))
+                     (nid (cdr fr))
+                     (sfn (xa-air-ipa-hof-clone hof idx snm ltgt nc an))
+                     (st2 (list (put (nth 0 st1) snm sfn) (nth 1 st1) (put (nth 2 st1) hkey snm)
+                                (put (nth 3 st1) hname (fx+ pc 1)) (fx+ tc 1) nid (cons sfn (nth 6 st1)))))
+                (cons snm st2)))))))))
+
+;; Attempts to specialize one `call` instruction in `caller`; returns `(new-inst st2 changed)`.
+(def xa-air-ipa-hof-rw-call (ins caller caller-caps st)
+  (let ((op (str (xa-air-inst-op ins)))
+        (args (xa-air-inst-args ins))
+        (vt (xa-air-fn-valtbl caller)))
+    (if (not (and (equal op "call") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+                  (xa-air-ipa-call-ok-p ins vt)))
+      (list ins st nil)
+      (let* ((hname (str (xa-air-v-op-arg1 (car args))))
+             (hof (if (equal hname (xa-air-fn-name caller)) nil (get (nth 0 st) hname))))
+        (if (or (null hof)
+                (not (xa-air-ipa-callee-ok-p hof 180))
+                (not (xa-air-cap-allowed-p (let ((c (xa-air-fn-caps hof))) (if (numberp c) c 0)) caller-caps))
+                (not (xa-air-opt-h-inline-args-match-p (cdr args) (xa-air-fn-params hof) vt))
+                (not (xa-air-opt-h-inline-dsts-match-p (xa-air-inst-dsts ins) (xa-air-fn-rets hof))))
+          (list ins st nil)
+          (let ((pick (xa-air-ipa-pick-hof-arg (cdr args) 0 caller hof (nth 0 st))))
+            (if (null pick)
+              (list ins st nil)
+              (let ((sr (xa-air-ipa-get-hof-spec hof (nth 0 pick) (nth 1 pick) (nth 2 pick) (nth 4 pick) (nth 5 pick) st)))
+                (if (null sr)
+                  (list ins st nil)
+                  (let* ((snm (car sr))
+                         (nargs (cons (list 'imm-sym snm)
+                                  (xa-append-fast (nth 3 pick) (xa-air-sroa-drop-nth (cdr args) (nth 0 pick) nil))))
+                         (nins (xa-air-mk-inst (xa-air-inst-dsts ins) "call" nargs
+                                 (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))))
+                    (list nins (cdr sr) t)))))))))))
+
+;; Attempts to specialize one `tailcall` terminator in `caller`; returns `(new-term st2 changed)`.
+(def xa-air-ipa-hof-rw-tail (term caller caller-caps st)
+  (if (or (null term) (not (equal (str (xa-air-term-op term)) "tailcall")) (not (null (xa-air-term-attrs term))))
+    (list term st nil)
+    (let ((args (xa-air-term-args term))
+          (vt (xa-air-fn-valtbl caller)))
+      (if (not (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)))
+        (list term st nil)
+        (let* ((hname (str (xa-air-v-op-arg1 (car args))))
+               (hof (if (equal hname (xa-air-fn-name caller)) nil (get (nth 0 st) hname))))
+          (if (or (null hof)
+                  (not (xa-air-ipa-callee-ok-p hof 180))
+                  (not (xa-air-cap-allowed-p (let ((c (xa-air-fn-caps hof))) (if (numberp c) c 0)) caller-caps))
+                  (not (xa-air-opt-h-inline-args-match-p (cdr args) (xa-air-fn-params hof) vt))
+                  (not (equal (xa-air-fn-rets hof) (xa-air-fn-rets caller))))
+            (list term st nil)
+            (let ((pick (xa-air-ipa-pick-hof-arg (cdr args) 0 caller hof (nth 0 st))))
+              (if (null pick)
+                (list term st nil)
+                (let ((sr (xa-air-ipa-get-hof-spec hof (nth 0 pick) (nth 1 pick) (nth 2 pick) (nth 4 pick) (nth 5 pick) st)))
+                  (if (null sr)
+                    (list term st nil)
+                    (let* ((snm (car sr))
+                           (nargs (cons (list 'imm-sym snm)
+                                    (xa-append-fast (nth 3 pick) (xa-air-sroa-drop-nth (cdr args) (nth 0 pick) nil))))
+                           (nterm (xa-air-mk-term "tailcall" nargs (xa-air-term-src term) nil)))
+                      (list nterm (cdr sr) t))))))))))))
+
+;; Rewrites instructions of one caller block for HOF specialization.
+(def xa-air-ipa-hof-caller-insts (insts (i i64) (n i64) caller caller-caps st acc chg)
+  (if (fx>= i n)
+    (list (if chg (xa-air-list-to-vec (reverse acc)) insts) st chg)
+    (let ((r (xa-air-ipa-hof-rw-call (vec-ref insts i) caller caller-caps st)))
+      (xa-air-ipa-hof-caller-insts insts (fx+ i 1) n caller caller-caps (nth 1 r)
+        (cons (nth 0 r) acc) (or chg (nth 2 r))))))
+
+;; Rewrites all blocks of `caller` for HOF specialization.
+(def xa-air-ipa-hof-caller-blks (blocks (b i64) (nb i64) caller caller-caps st acc chg)
+  (if (fx>= b nb)
+    (list (if chg (xa-air-list-to-vec (reverse acc)) blocks) st chg)
+    (let* ((blk (vec-ref blocks b))
+           (insts (xa-air-blk-insts blk))
+           (ir (xa-air-ipa-hof-caller-insts insts 0 (vec-len insts) caller caller-caps st nil nil))
+           (tr (xa-air-ipa-hof-rw-tail (xa-air-blk-term blk) caller caller-caps (nth 1 ir)))
+           (bchg (or (nth 2 ir) (nth 2 tr)))
+           (nblk (if bchg
+                   (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                     (nth 0 ir) (nth 0 tr) (xa-air-blk-attrs blk))
+                   blk)))
+      (xa-air-ipa-hof-caller-blks blocks (fx+ b 1) nb caller caller-caps (nth 1 tr)
+        (cons nblk acc) (or chg bchg)))))
+
+;; Drops unused `h.clo.new` instructions in one block after HOF specialization.
+(def xa-air-ipa-drop-dead-clo-insts (insts (i i64) (n i64) uses acc chg)
+  (if (fx>= i n)
+    (cons (if chg (xa-air-list-to-vec (reverse acc)) insts) chg)
+    (let* ((ins (vec-ref insts i))
+           (d0 (xa-air-sroa-dst1 ins))
+           (dead (and (not (null d0)) (equal (str (xa-air-inst-op ins)) "h.clo.new") (not (has uses d0)))))
+      (xa-air-ipa-drop-dead-clo-insts insts (fx+ i 1) n uses (if dead acc (cons ins acc)) (or chg dead)))))
+
+;; Drops unused `h.clo.new` instructions across all blocks of a rewritten caller.
+(def xa-air-ipa-drop-dead-clo-blks (blocks (b i64) (nb i64) uses acc chg)
+  (if (fx>= b nb)
+    (if chg (xa-air-list-to-vec (reverse acc)) blocks)
+    (let* ((blk (vec-ref blocks b))
+           (insts (xa-air-blk-insts blk))
+           (r (xa-air-ipa-drop-dead-clo-insts insts 0 (vec-len insts) uses nil nil))
+           (nblk (if (cdr r)
+                   (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                     (car r) (xa-air-blk-term blk) (xa-air-blk-attrs blk))
+                   blk)))
+      (xa-air-ipa-drop-dead-clo-blks blocks (fx+ b 1) nb uses (cons nblk acc) (or chg (cdr r))))))
+
+;; Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function.
+(def xa-air-ipa-hof-caller (fn st)
+  (if (not (xa-air-ipa-loop-opt-p fn))
+    (cons fn st)
+    (let* ((blocks (xa-air-fn-blocks fn))
+           (nb (vec-len blocks))
+           (ccaps (let ((c (xa-air-fn-caps fn))) (if (numberp c) c 0)))
+           (r (xa-air-ipa-hof-caller-blks blocks 0 nb fn ccaps st nil nil)))
+      (if (not (nth 2 r))
+        (cons fn (nth 1 r))
+        (let* ((b1 (nth 0 r))
+               (uses (xa-air-opt-count-uses-blks b1 0 nb (map)))
+               (b2 (xa-air-ipa-drop-dead-clo-blks b1 0 nb uses nil nil)))
+          (cons (xa-air-opt-rebuild-fn fn b2) (nth 1 r)))))))
+
+;; Iterates Pass A across all module functions, returning rewritten funcs + newly cloned HOF/lambda helpers.
+(def xa-air-ipa-spec-hof-loop (fs orig st acc chg)
+  (if (null fs)
+    (if (not chg)
+      orig
+      (xa-append-fast (reverse acc) (reverse (nth 6 st))))
+    (let* ((fn (car fs))
+           (r (xa-air-ipa-hof-caller fn st))
+           (nfn (car r)))
+      (xa-air-ipa-spec-hof-loop (cdr fs) orig (cdr r) (cons nfn acc) (or chg (not (eq nfn fn)))))))
+
+;; Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds for nested HOFs).
+(def xa-air-ipa-spec-hof (funcs data-kinds)
+  (let* ((fm (xa-air-sroa-fn-map funcs (map)))
+         (st (list fm (map) (map) (map) 0 0 nil))
+         (r1 (xa-air-ipa-spec-hof-loop funcs funcs st nil nil)))
+    (if (eq r1 funcs)
+      funcs
+      (let* ((fm2 (xa-air-sroa-fn-map r1 (map)))
+             (st2 (list fm2 (map) (map) (map) 0 0 nil)))
+        (xa-air-ipa-spec-hof-loop r1 r1 st2 nil nil)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Pass B: Return-Value SROA / Fresh-Aggregate Callee Specialization
+;;; ---------------------------------------------------------------------------
+
+;; Finds the instruction index defining SSA variable `nm` in `insts`, or -1.
+(def xa-air-ipa-find-def-idx (insts (i i64) (n i64) nm)
+  (cond
+    ((fx>= i n) -1)
+    ((equal (xa-air-sroa-dst1 (vec-ref insts i)) nm) i)
+    (t (xa-air-ipa-find-def-idx insts (fx+ i 1) n nm))))
+
+;; Resolves `opnd` to a constant symbol name if defined in `fn` by `(h.const (sym S))`, else nil.
+(def xa-air-ipa-const-sym-of (opnd fn)
+  (if (not (eq (xa-air-v-op-tag opnd) 'var))
+    nil
+    (let ((ve (get (xa-air-fn-valtbl fn) (xa-air-v-op-arg1 opnd))))
+      (if (or (null ve) (not (equal (nth 5 ve) "h.const")))
+        nil
+        (let* ((ins (vec-ref (xa-air-blk-insts (vec-ref (xa-air-fn-blocks fn) (nth 3 ve))) (nth 4 ve)))
+               (args (xa-air-inst-args ins)))
+          (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+            (str (xa-air-v-op-arg1 (car args)))
+            nil))))))
+
+;; Scans instructions between `alloc-idx+1` and `tag-idx-1` for stores into raw-i64-struct `pnm`.
+;; Returns `(sym-name slots-map del-map store-cnt)` or nil on mismatch.
+(def xa-air-ipa-scan-raw-stores (insts (i i64) (end i64) pnm (nf i64) fn sym-nm slots dels (scnt i64))
+  (if (fx>= i end)
+    (if (and (not (null sym-nm)) (fx= (map-len slots) nf) (fx= scnt (fx+ nf 1)))
+      (list sym-nm slots dels scnt)
+      nil)
+    (let* ((ins (vec-ref insts i))
+           (op (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins))
+           (p-used (xa-air-ipa-ops-ref-p args (put (map) pnm t))))
+      (if (not p-used)
+        (xa-air-ipa-scan-raw-stores insts (fx+ i 1) end pnm nf fn sym-nm slots dels scnt)
+        (if (not (and (equal op "l.store") (fx= (xa-list-len args) 4)
+                      (eq (xa-air-v-op-tag (nth 1 args)) 'var) (equal (xa-air-v-op-arg1 (nth 1 args)) pnm)))
+          nil
+          (let ((sty (xa-air-sroa-imm-type (nth 0 args)))
+                (off (xa-air-sroa-imm-int (nth 2 args)))
+                (val-op (nth 3 args)))
+            (cond
+              ((and (equal sty "val") (not (null off)) (fx= off 8) (null sym-nm))
+               (let ((sn (xa-air-ipa-const-sym-of val-op fn)))
+                 (if (null sn) nil
+                   (xa-air-ipa-scan-raw-stores insts (fx+ i 1) end pnm nf fn sn slots (put dels i t) (fx+ scnt 1)))))
+              ((and (equal sty "i64") (not (null off)) (fx>= off 16) (fx= (fxmod (fx- off 16) 8) 0))
+               (let ((slot (fx/ (fx- off 16) 8)))
+                 (if (or (fx< slot 0) (fx>= slot nf) (has slots slot))
+                   nil
+                   (xa-air-ipa-scan-raw-stores insts (fx+ i 1) end pnm nf fn sym-nm
+                     (put slots slot val-op) (put dels i t) (fx+ scnt 1)))))
+              (t nil))))))))
+
+;; Collects ordered slot operands `0..nf-1` from `slots-map`.
+(def xa-air-ipa-slots-list (slots (k i64) (nf i64) acc)
+  (if (fx>= k nf)
+    (reverse acc)
+    (xa-air-ipa-slots-list slots (fx+ k 1) nf (cons (get slots k) acc))))
+
+;; Recognizes a fresh `raw-i64-struct` allocation ending at `tag-idx` in `insts`, returning `(shape ftys fops dels)` or nil.
+(def xa-air-ipa-match-raw-ret (insts (tag-idx i64) tag-ins fn use-cnt)
+  (let ((targs (xa-air-inst-args tag-ins)))
+    (if (not (and (fx= (xa-list-len targs) 2)
+                  (eq (xa-air-v-op-tag (car targs)) 'var)
+                  (equal (xa-air-sroa-imm-int (nth 1 targs)) 5)))
+      nil
+      (let* ((pnm (xa-air-v-op-arg1 (car targs)))
+             (aidx (xa-air-ipa-find-def-idx insts 0 tag-idx pnm)))
+        (if (fx< aidx 0)
+          nil
+          (let* ((ains (vec-ref insts aidx))
+                 (aop (str (xa-air-inst-op ains)))
+                 (aargs (xa-air-inst-args ains))
+                 (sz (if (and (equal aop "l.alloc") (fx= (xa-list-len aargs) 2)) (xa-air-sroa-imm-int (nth 0 aargs)) nil))
+                 (hdr (if (not (null sz)) (xa-air-sroa-imm-int (nth 1 aargs)) nil))
+                 (nf (if (and (not (null sz)) (fx>= sz 24) (fx= (fxmod (fx- sz 16) 8) 0)) (fx/ (fx- sz 16) 8) -1)))
+            (if (or (fx< nf 1) (fx> nf 4) (null hdr) (not (fx= (fxand hdr 255) 152))
+                    (not (fx= (xa-air-ipa-get-cnt use-cnt pnm) (fx+ nf 2))))
+              nil
+              (let ((sr (xa-air-ipa-scan-raw-stores insts (fx+ aidx 1) tag-idx pnm nf fn nil (map)
+                          (put (put (map) aidx t) tag-idx t) 0)))
+                (if (null sr)
+                  nil
+                  (list (list 'raw-i64 sz hdr (nth 0 sr) nf)
+                        (xa-air-ipa-repeat nf "i64" nil)
+                        (xa-air-ipa-slots-list (nth 1 sr) 0 nf nil)
+                        (nth 2 sr)))))))))))
+
+;; Recognizes a single `ret` block's fresh aggregate return `(shape ftys fops dels)` or nil.
+(def xa-air-ipa-match-ret-blk (blk fn use-cnt)
+  (let* ((term (xa-air-blk-term blk))
+         (targs (xa-air-term-args term)))
+    (if (not (and (pairp targs) (null (cdr targs)) (eq (xa-air-v-op-tag (car targs)) 'var)))
+      nil
+      (let* ((rv (xa-air-v-op-arg1 (car targs)))
+             (insts (xa-air-blk-insts blk))
+             (ni (vec-len insts))
+             (didx (if (fx= (xa-air-ipa-get-cnt use-cnt rv) 1) (xa-air-ipa-find-def-idx insts 0 ni rv) -1)))
+        (if (fx< didx 0)
+          nil
+          (let* ((ins (vec-ref insts didx))
+                 (op (str (xa-air-inst-op ins)))
+                 (args (xa-air-inst-args ins))
+                 (na (xa-list-len args)))
+            (cond
+              ((and (equal op "h.cons") (fx= na 2))
+               (list (list 'cons) (list "val" "val") args (put (map) didx t)))
+              ((and (equal op "h.vec.new") (fx>= na 1) (fx<= na 5))
+               (let ((sym0 (if (fx>= na 2) (xa-air-ipa-const-sym-of (car args) fn) nil)))
+                 (cond
+                   ((not (null sym0))
+                    (list (list 'vec na sym0) (xa-air-ipa-repeat (fx- na 1) "val" nil) (cdr args) (put (map) didx t)))
+                   ((fx<= na 4)
+                    (list (list 'vec na nil) (xa-air-ipa-repeat na "val" nil) args (put (map) didx t)))
+                   (t nil))))
+              ((equal op "l.tag")
+               (xa-air-ipa-match-raw-ret insts didx ins fn use-cnt))
+              (t nil))))))))
+
+;; Walks all blocks of `fn` verifying every `ret` returns the same fresh aggregate shape; returns `(shape ftys rmap)` or nil.
+(def xa-air-ipa-ret-scan-blks (blocks (b i64) (nb i64) fn use-cnt shape ftys rmap)
+  (if (fx>= b nb)
+    (if (or (null shape) (fx= (map-len rmap) 0)) nil (list shape ftys rmap))
+    (let* ((blk (vec-ref blocks b))
+           (term (xa-air-blk-term blk))
+           (op (if (null term) "" (str (xa-air-term-op term)))))
+      (cond
+        ((or (equal op "jump") (equal op "br") (equal op "switch") (equal op "trap"))
+         (xa-air-ipa-ret-scan-blks blocks (fx+ b 1) nb fn use-cnt shape ftys rmap))
+        ((equal op "ret")
+         (let ((m (xa-air-ipa-match-ret-blk blk fn use-cnt)))
+           (if (or (null m) (and (not (null shape)) (not (equal shape (nth 0 m)))))
+             nil
+             (xa-air-ipa-ret-scan-blks blocks (fx+ b 1) nb fn use-cnt (nth 0 m) (nth 1 m)
+               (put rmap b (cons (nth 2 m) (nth 3 m)))))))
+        (t nil)))))
+
+;; Analyzes `fn` as a single-shape fresh-aggregate returner; returns `(shape ftys rmap)` or nil.
+(def xa-air-ipa-ret-analyze (fn)
+  (if (or (not (xa-air-ipa-callee-ok-p fn 600))
+          (not (equal (xa-air-fn-rets fn) (list "val"))))
+    nil
+    (let* ((blocks (xa-air-fn-blocks fn))
+           (nb (vec-len blocks))
+           (use-cnt (xa-air-opt-count-uses-blks blocks 0 nb (map))))
+      (xa-air-ipa-ret-scan-blks blocks 0 nb fn use-cnt nil nil (map)))))
+
+;; Drops instruction indices in `dels` from `insts`.
+(def xa-air-ipa-drop-inst-idxs (insts (i i64) (n i64) dels acc)
+  (if (fx>= i n)
+    (xa-air-list-to-vec (reverse acc))
+    (xa-air-ipa-drop-inst-idxs insts (fx+ i 1) n dels (if (has dels i) acc (cons (vec-ref insts i) acc)))))
+
+;; Rewrites blocks of `fn` into its unboxed multi-return clone body.
+(def xa-air-ipa-ret-clone-blks (blocks (b i64) (nb i64) rmap acc)
+  (if (fx>= b nb)
+    (xa-air-list-to-vec (reverse acc))
+    (let* ((blk (vec-ref blocks b))
+           (ri (get rmap b)))
+      (if (null ri)
+        (xa-air-ipa-ret-clone-blks blocks (fx+ b 1) nb rmap (cons blk acc))
+        (let* ((insts (xa-air-blk-insts blk))
+               (ninsts (xa-air-ipa-drop-inst-idxs insts 0 (vec-len insts) (cdr ri) nil))
+               (t0 (xa-air-blk-term blk))
+               (nterm (xa-air-mk-term "ret" (car ri) (xa-air-term-src t0) nil)))
+          (xa-air-ipa-ret-clone-blks blocks (fx+ b 1) nb rmap
+            (cons (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                    ninsts nterm (xa-air-blk-attrs blk)) acc)))))))
+
+;; Clones `fn` into an unboxed multi-return function `new-name` returning `ftys`.
+(def xa-air-ipa-ret-clone (fn new-name ftys rmap)
+  (let* ((blocks (xa-air-fn-blocks fn))
+         (nblks (xa-air-ipa-ret-clone-blks blocks 0 (vec-len blocks) rmap nil))
+         (nattrs (xa-air-ipa-clone-attrs-loop (xa-air-fn-attrs fn) nil nil)))
+    (xa-air-opt-rebuild-fn
+      (xa-air-mk-fn new-name (xa-air-fn-params fn) ftys (xa-air-fn-effects fn) (xa-air-fn-caps fn)
+        nblks (map) nil (map) nattrs)
+      nblks)))
+
+;; True when `nm` immediately escapes in `insts` (passed to any call or compared by `h.eq`).
+(def xa-air-ipa-var-escapes-insts-p (insts (i i64) (n i64) vset)
+  (if (fx>= i n)
+    nil
+    (let* ((ins (vec-ref insts i))
+           (op (str (xa-air-inst-op ins))))
+      (if (and (or (equal op "call") (equal op "call.u") (equal op "call.rt") (equal op "call.clo")
+                   (equal op "h.mv.call") (equal op "h.eq"))
+               (xa-air-ipa-ops-ref-p (xa-air-inst-args ins) vset))
+        t
+        (xa-air-ipa-var-escapes-insts-p insts (fx+ i 1) n vset)))))
+
+;; True when `nm` immediately escapes in non-cold `blocks` (direct `ret`, `tailcall*`, call arg, or `h.eq`).
+(def xa-air-ipa-var-escapes-p (blocks (b i64) (nb i64) vset)
+  (if (fx>= b nb)
+    nil
+    (let* ((blk (vec-ref blocks b))
+           (cold-p (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold"))
+           (insts (xa-air-blk-insts blk))
+           (term (xa-air-blk-term blk))
+           (top (if (null term) "" (str (xa-air-term-op term)))))
+      (if (and (not cold-p)
+               (or (xa-air-ipa-var-escapes-insts-p insts 0 (vec-len insts) vset)
+                   (and (or (equal top "ret") (equal top "tailcall") (equal top "tailcall.u") (equal top "tailcall.clo"))
+                        (xa-air-ipa-ops-ref-p (xa-air-term-args term) vset))))
+        t
+        (xa-air-ipa-var-escapes-p blocks (fx+ b 1) nb vset)))))
+
+;; Allocates fresh SSA destination specs `(name ty)` for each field type in `ftys`.
+(def xa-air-ipa-fresh-dsts (ftys used (cnt i64) dsts vars)
+  (if (null ftys)
+    (list (reverse dsts) (reverse vars) used cnt)
+    (let* ((fr (xa-air-opt-fresh-var "ipa_f" cnt used))
+           (nm (car fr))
+           (ncnt (cdr fr)))
+      (xa-air-ipa-fresh-dsts (cdr ftys) (put used nm t) ncnt
+        (cons (list nm (car ftys)) dsts) (cons (list 'var nm) vars)))))
+
+;; Emits raw-i64-struct field stores `off = 16 + 8*k` onto reversed `acc`.
+(def xa-air-ipa-emit-raw-stores (fvars pvar (k i64) src acc)
+  (if (null fvars)
+    acc
+    (xa-air-ipa-emit-raw-stores (cdr fvars) pvar (fx+ k 1) src
+      (cons (xa-air-mk-inst nil "l.store"
+              (list (list 'imm-type "i64") pvar (list 'imm-i (fx+ 16 (fx* k 8))) (car fvars))
+              nil src nil)
+            acc))))
+
+;; Emits local reconstruction of `r-dst` from unboxed field vars `fvars` according to `shape`, onto reversed `acc`.
+(def xa-air-ipa-emit-recon (shape r-dst fvars src used (cnt i64) acc)
+  (let ((kind (car shape)))
+    (cond
+      ((eq kind 'cons)
+       (list (cons (xa-air-mk-inst (list r-dst) "h.cons" fvars nil src nil) acc) used cnt))
+      ((eq kind 'vec)
+       (let ((sym0 (nth 2 shape)))
+         (if (null sym0)
+           (list (cons (xa-air-mk-inst (list r-dst) "h.vec.new" fvars nil src nil) acc) used cnt)
+           (let* ((fr (xa-air-opt-fresh-var "ipa_s" cnt used))
+                  (snm (car fr))
+                  (ncnt (cdr fr))
+                  (u1 (put used snm t))
+                  (cins (xa-air-mk-inst (list (list snm "val")) "h.const" (list (list 'imm-sym sym0)) nil src nil))
+                  (vins (xa-air-mk-inst (list r-dst) "h.vec.new" (cons (list 'var snm) fvars) nil src nil)))
+             (list (cons vins (cons cins acc)) u1 ncnt)))))
+      ((eq kind 'raw-i64)
+       (let* ((sz (nth 1 shape))
+              (hdr (nth 2 shape))
+              (sym0 (nth 3 shape))
+              (f1 (xa-air-opt-fresh-var "ipa_s" cnt used))
+              (snm (car f1))
+              (u1 (put used snm t))
+              (f2 (xa-air-opt-fresh-var "ipa_p" (cdr f1) u1))
+              (pnm (car f2))
+              (u2 (put u1 pnm t))
+              (pvar (list 'var pnm))
+              (cins (xa-air-mk-inst (list (list snm "val")) "h.const" (list (list 'imm-sym sym0)) nil src nil))
+              (ains (xa-air-mk-inst (list (list pnm "ptr")) "l.alloc" (list (list 'imm-i sz) (list 'imm-i hdr)) nil src nil))
+              (s0 (xa-air-mk-inst nil "l.store" (list (list 'imm-type "val") pvar (list 'imm-i 8) (list 'var snm)) nil src nil))
+              (acc1 (xa-air-ipa-emit-raw-stores fvars pvar 0 src (cons s0 (cons ains (cons cins acc)))))
+              (tins (xa-air-mk-inst (list r-dst) "l.tag" (list pvar (list 'imm-i 5)) nil src nil)))
+         (list (cons tins acc1) u2 (cdr f2))))
+      (t (list acc used cnt)))))
+
+;; Obtains or builds the unboxed multi-return clone of `helper` in state `st = (fm ret-info rcache tot next-id new-fns)`.
+(def xa-air-ipa-get-ret-spec (hname hfn info st)
+  (let* ((rcache (nth 2 st))
+         (hit (get rcache hname)))
+    (if (not (null hit))
+      (cons hit st)
+      (if (fx>= (nth 3 st) 24)
+        nil
+        (let* ((fr (xa-air-ipa-fresh-name "ret" (nth 4 st) (nth 0 st)))
+               (snm (car fr))
+               (nid (cdr fr))
+               (sfn (xa-air-ipa-ret-clone hfn snm (nth 1 info) (nth 2 info)))
+               (st2 (list (put (nth 0 st) snm sfn) (nth 1 st) (put rcache hname snm)
+                          (fx+ (nth 3 st) 1) nid (cons sfn (nth 5 st)))))
+          (cons snm st2))))))
+
+;; Rewrites eligible fresh-aggregate return calls in one caller block.
+(def xa-air-ipa-ret-caller-insts (insts (i i64) (n i64) caller caller-caps cblocks cnb st used (cnt i64) acc chg)
+  (if (fx>= i n)
+    (list (if chg (xa-air-list-to-vec (reverse acc)) insts) st used cnt chg)
+    (let* ((ins (vec-ref insts i))
+           (op (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins))
+           (dsts (xa-air-inst-dsts ins))
+           (vt (xa-air-fn-valtbl caller))
+           (hname (if (and (equal op "call") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+                           (pairp dsts) (null (cdr dsts)) (equal (str (xa-air-v-dst-type (car dsts))) "val")
+                           (xa-air-ipa-call-ok-p ins vt))
+                    (str (xa-air-v-op-arg1 (car args))) nil))
+           (info (if (or (null hname) (equal hname (xa-air-fn-name caller))) nil (get (nth 1 st) hname)))
+           (hfn (if (null info) nil (get (nth 0 st) hname))))
+      (if (or (null hfn)
+              (not (xa-air-cap-allowed-p (let ((c (xa-air-fn-caps hfn))) (if (numberp c) c 0)) caller-caps))
+              (not (xa-air-opt-h-inline-args-match-p (cdr args) (xa-air-fn-params hfn) vt))
+              (xa-air-ipa-var-escapes-p cblocks 0 cnb (put (map) (xa-air-v-dst-name (car dsts)) t)))
+        (xa-air-ipa-ret-caller-insts insts (fx+ i 1) n caller caller-caps cblocks cnb st used cnt (cons ins acc) chg)
+        (let ((sr (xa-air-ipa-get-ret-spec hname hfn info st)))
+          (if (null sr)
+            (xa-air-ipa-ret-caller-insts insts (fx+ i 1) n caller caller-caps cblocks cnb st used cnt (cons ins acc) chg)
+            (let* ((snm (car sr))
+                   (st2 (cdr sr))
+                   (ftys (nth 1 info))
+                   (fd (xa-air-ipa-fresh-dsts ftys used cnt nil nil))
+                   (cattrs (if (fx>= (xa-list-len ftys) 2) (list (list "mv-exact" t)) nil))
+                   (cins (xa-air-mk-inst (nth 0 fd) "call" (cons (list 'imm-sym snm) (cdr args))
+                           nil (xa-air-inst-src ins) cattrs))
+                   (rc (xa-air-ipa-emit-recon (nth 0 info) (car dsts) (nth 1 fd) (xa-air-inst-src ins)
+                         (nth 2 fd) (nth 3 fd) (cons cins acc))))
+              (xa-air-ipa-ret-caller-insts insts (fx+ i 1) n caller caller-caps cblocks cnb st2
+                (nth 1 rc) (nth 2 rc) (nth 0 rc) t))))))))
+
+;; Rewrites all blocks of `caller` for return-value SROA.
+(def xa-air-ipa-ret-caller-blks (blocks (b i64) (nb i64) caller caller-caps st used (cnt i64) acc chg)
+  (if (fx>= b nb)
+    (list (if chg (xa-air-list-to-vec (reverse acc)) blocks) st chg)
+    (let* ((blk (vec-ref blocks b))
+           (insts (xa-air-blk-insts blk))
+           (ir (xa-air-ipa-ret-caller-insts insts 0 (vec-len insts) caller caller-caps blocks nb st used cnt nil nil))
+           (nblk (if (nth 4 ir)
+                   (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                     (nth 0 ir) (xa-air-blk-term blk) (xa-air-blk-attrs blk))
+                   blk)))
+      (xa-air-ipa-ret-caller-blks blocks (fx+ b 1) nb caller caller-caps (nth 1 ir)
+        (nth 2 ir) (nth 3 ir) (cons nblk acc) (or chg (nth 4 ir))))))
+
+;; Applies return-value SROA call-site rewriting to one `-O2` (`loop-opt`) caller.
+(def xa-air-ipa-ret-caller (fn st)
+  (if (not (xa-air-ipa-loop-opt-p fn))
+    (cons fn st)
+    (let* ((blocks (xa-air-fn-blocks fn))
+           (nb (vec-len blocks))
+           (ccaps (let ((c (xa-air-fn-caps fn))) (if (numberp c) c 0)))
+           (used (let ((v (xa-air-fn-valtbl fn))) (if (mapp v) v (map))))
+           (r (xa-air-ipa-ret-caller-blks blocks 0 nb fn ccaps st used 0 nil nil)))
+      (if (nth 2 r)
+        (cons (xa-air-opt-rebuild-fn fn (nth 0 r)) (nth 1 r))
+        (cons fn (nth 1 r))))))
+
+;; Builds the map of single-shape fresh-aggregate returners across `funcs`.
+(def xa-air-ipa-build-ret-info (fs acc)
+  (if (null fs)
+    acc
+    (let* ((fn (car fs))
+           (an (xa-air-ipa-ret-analyze fn)))
+      (xa-air-ipa-build-ret-info (cdr fs) (if (null an) acc (put acc (xa-air-fn-name fn) an))))))
+
+;; Iterates Pass B across all module functions, appending cloned unboxed return helpers.
+(def xa-air-ipa-ret-sroa-loop (fs orig st acc chg)
+  (if (null fs)
+    (if (not chg)
+      orig
+      (xa-append-fast (reverse acc) (reverse (nth 5 st))))
+    (let* ((fn (car fs))
+           (r (xa-air-ipa-ret-caller fn st))
+           (nfn (car r)))
+      (xa-air-ipa-ret-sroa-loop (cdr fs) orig (cdr r) (cons nfn acc) (or chg (not (eq nfn fn)))))))
+
+;; Pass B entry point: specializes fresh-aggregate returners for `-O2` (`loop-opt`) callers.
+(def xa-air-ipa-ret-sroa (funcs data-kinds)
+  (let ((rinfo (xa-air-ipa-build-ret-info funcs (map))))
+    (if (fx= (map-len rinfo) 0)
+      funcs
+      (let* ((fm (xa-air-sroa-fn-map funcs (map)))
+             (st (list fm rinfo (map) 0 0 nil)))
+        (xa-air-ipa-ret-sroa-loop funcs funcs st nil nil)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Self-test
+;;; ---------------------------------------------------------------------------
+
+;; Self-test IR fixture part 1: looping HOF called with a capturing lambda (specialized), a zero-capture
+;; function (specialized), a non-`loop-opt` caller (untouched), and a wrong-arity HOF (untouched).
+(def xa-air-ipa-st-src-a ()
+  (let ((lo "    (attrs (effects read write alloc move hp trap div) loop-opt)\n")
+        (nolo "    (attrs (effects read write alloc move hp trap div))\n"))
+    (cat
+      "  (func hof_loop ((f val) (n i64) (acc val)) -> (val)\n" lo
+      "    (block entry ((f val) (n i64) (acc val))\n      (jump hd f (i 0) acc))\n"
+      "    (block hd ((fp val) (i i64) (a val))\n      (attrs loop-header)\n"
+      "      (= (c b1) (l.lt i n))\n      (br c bd ex))\n"
+      "    (block bd ()\n      (= (iv val) (l.fix.word i))\n"
+      "      (= (r val) (call.rt (sym rt_b_funcall) fp a iv))\n"
+      "      (= (i1 i64) (l.add i (i 1)))\n      (jump hd fp i1 r))\n"
+      "    (block ex ()\n      (ret a)))\n"
+      "  (func hof_bad_arity ((f val) (a val)) -> (val)\n" lo
+      "    (block entry ((f val) (a val))\n      (= (r val) (call.rt (sym rt_b_funcall) f a a))\n      (ret r)))\n"
+      "  (func lam_cap ((a val) (x val)) -> (val)\n    (attrs (effects read trap))\n"
+      "    (block entry ((a val) (x val))\n      (= (s val) (l.clo.self))\n"
+      "      (= (k val) (l.load (type val) s (i 36)))\n      (= (m val) (h.fx.mul x k))\n"
+      "      (= (y val) (h.fx.add a m))\n      (ret y)))\n"
+      "  (func fn_add ((a val) (x val)) -> (val)\n    (attrs (effects trap))\n"
+      "    (block entry ((a val) (x val))\n      (= (y val) (h.fx.add a x))\n      (ret y)))\n"
+      "  (func fn_one ((a val)) -> (val)\n    (attrs (effects trap))\n"
+      "    (block entry ((a val))\n      (ret a)))\n"
+      "  (func call_hof_cap ((n i64) (k val)) -> (val)\n" lo
+      "    (block entry ((n i64) (k val))\n      (= (c val) (h.clo.new (sym lam_cap) k))\n"
+      "      (= (z val) (h.const (i 0)))\n      (tailcall (sym hof_loop) c n z)))\n"
+      "  (func call_hof_fn ((n i64)) -> (val)\n" lo
+      "    (block entry ((n i64))\n      (= (c val) (h.clo.new (sym fn_add)))\n"
+      "      (= (z val) (h.const (i 0)))\n      (= (r val) (call (sym hof_loop) c n z))\n      (ret r)))\n"
+      "  (func call_hof_noattr ((n i64)) -> (val)\n" nolo
+      "    (block entry ((n i64))\n      (= (c val) (h.clo.new (sym fn_add)))\n"
+      "      (= (z val) (h.const (i 0)))\n      (= (r val) (call (sym hof_loop) c n z))\n      (ret r)))\n"
+      "  (func call_hof_arity ((a val)) -> (val)\n" lo
+      "    (block entry ((a val))\n      (= (c val) (h.clo.new (sym fn_one)))\n"
+      "      (= (r val) (call (sym hof_bad_arity) c a))\n      (ret r)))\n")))
+
+;; Self-test IR fixture part 2: cyclic fresh-aggregate returners (raw-i64-struct and pair), a mixed-shape
+;; returner (kept), a `-O2` loop consumer (0 alloc after SROA), an escaping caller (kept), and non-`loop-opt` (kept).
+(def xa-air-ipa-st-src-b ()
+  (let ((lo "    (attrs (effects read write alloc move hp trap div) loop-opt)\n")
+        (nolo "    (attrs (effects read write alloc move hp trap div))\n"))
+    (cat
+      "  (func mk_pt_loop ((a i64) (b i64)) -> (val)\n" lo
+      "    (block entry ((a i64) (b i64))\n      (jump lp a b (i 2)))\n"
+      "    (block lp ((x i64) (y i64) (k i64))\n      (attrs loop-header)\n"
+      "      (= (z b1) (l.eq k (i 0)))\n      (br z dn bd))\n"
+      "    (block bd ()\n      (= (x1 i64) (l.add x (i 1)))\n      (= (y1 i64) (l.add y (i 2)))\n"
+      "      (= (k1 i64) (l.sub k (i 1)))\n      (jump lp x1 y1 k1))\n"
+      "    (block dn ()\n      (= (s val) (h.const (sym __struct_pt)))\n"
+      "      (= (p ptr) (l.alloc (i 32) (i 8344)))\n      (l.store (type val) p (i 8) s)\n"
+      "      (l.store (type i64) p (i 16) x)\n      (l.store (type i64) p (i 24) y)\n"
+      "      (= (r val) (l.tag p (i 5)))\n      (ret r)))\n"
+      "  (func mk_pair_loop ((a val) (b val)) -> (val)\n" lo
+      "    (block entry ((a val) (b val))\n      (jump lp a b (i 1)))\n"
+      "    (block lp ((x val) (y val) (k i64))\n      (attrs loop-header)\n"
+      "      (= (z b1) (l.eq k (i 0)))\n      (br z dn bd))\n"
+      "    (block bd ()\n      (= (k1 i64) (l.sub k (i 1)))\n      (jump lp y x k1))\n"
+      "    (block dn ()\n      (= (c val) (h.cons x y))\n      (ret c)))\n"
+      "  (func mk_mixed ((f b1) (a val) (b val)) -> (val)\n" lo
+      "    (block entry ((f b1) (a val) (b val))\n      (br f t1 t2))\n"
+      "    (block t1 ()\n      (= (c val) (h.cons a b))\n      (ret c))\n"
+      "    (block t2 ()\n      (= (v val) (h.vec.new a b))\n      (ret v)))\n"
+      "  (func use_pt ((a i64) (b i64)) -> (val)\n" lo
+      "    (block entry ((a i64) (b i64))\n      (= (r val) (call (sym mk_pt_loop) a b))\n"
+      "      (= (x i64) (l.load (type i64) r (i 11)))\n      (= (y i64) (l.load (type i64) r (i 19)))\n"
+      "      (= (z i64) (l.add x y))\n      (= (zv val) (l.fix.word z))\n      (ret zv)))\n"
+      "  (func use_pair ((a val) (b val)) -> (val)\n" lo
+      "    (block entry ((a val) (b val))\n      (= (r val) (call (sym mk_pair_loop) a b))\n"
+      "      (= (x val) (h.car r))\n      (ret x)))\n"
+      "  (func use_pt_esc ((a i64) (b i64)) -> (val)\n" lo
+      "    (block entry ((a i64) (b i64))\n      (= (r val) (call (sym mk_pt_loop) a b))\n      (ret r)))\n"
+      "  (func use_pt_noattr ((a i64) (b i64)) -> (val)\n" nolo
+      "    (block entry ((a i64) (b i64))\n      (= (r val) (call (sym mk_pt_loop) a b))\n"
+      "      (= (x i64) (l.load (type i64) r (i 11)))\n      (= (xv val) (l.fix.word x))\n      (ret xv)))\n"
+      "  (func use_mixed ((f b1) (a val) (b val)) -> (val)\n" lo
+      "    (block entry ((f b1) (a val) (b val))\n      (= (r val) (call (sym mk_mixed) f a b))\n      (ret r))))\n")))
+
+;; Runs the IPA self-test: checks HOF specialization, return-value SROA, gating, arity safety, and AIR verifier.
+;; Returns nil on success or a list of failing check names.
+(def xa-air-ipa-selftest ()
+  (let ((pr (xa-air-parse-str (cat "(air-module st_ipa\n" (cat (xa-air-ipa-st-src-a) (xa-air-ipa-st-src-b))))))
+    (if (xa-air-err-p pr)
+      (list (cat "ipa-parse: " (str (cdr pr))))
+      (let* ((m0 (cdr pr))
+             (f1 (xa-air-ipa-spec-hof (xa-air-mod-funcs m0) (map)))
+             (f2 (xa-air-ipa-ret-sroa f1 (map)))
+             (f3 (xa-air-sroa-st-map f2 nil))
+             (m (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) f3 (xa-air-mod-attrs m0)))
+             (v0 (xa-air-verify-mod m0))
+             (v1 (xa-air-verify-mod m)))
+        (xa-air-opt-licm-st-fails
+          (list
+            (xa-air-opt-licm-st-check (not (null (car v0))) "ipa-fixture-verify")
+            (xa-air-opt-licm-st-check (not (null (car v1))) "ipa-out-verify")
+            (xa-air-opt-licm-st-check (fx= (xa-air-sroa-st-n m "call_hof_cap" "h.clo.new") 0) "ipa-hof-cap-clo-gone")
+            (xa-air-opt-licm-st-check (fx= (xa-air-sroa-st-n m "call_hof_fn" "h.clo.new") 0) "ipa-hof-fn-clo-gone")
+            (xa-air-opt-licm-st-check (fx= (xa-air-sroa-st-n m "__ipa_hof_1" "call.rt") 0) "ipa-hof-spec1-direct")
+            (xa-air-opt-licm-st-check (fx= (xa-air-sroa-st-n m "__ipa_hof_2" "call.rt") 0) "ipa-hof-spec2-direct")
+            (xa-air-opt-licm-st-check (fx= (xa-air-sroa-st-n m "call_hof_noattr" "h.clo.new") 1) "ipa-hof-noattr-kept")
+            (xa-air-opt-licm-st-check (fx= (xa-air-sroa-st-n m "call_hof_arity" "h.clo.new") 1) "ipa-hof-wrong-arity-kept")
+            (xa-air-opt-licm-st-check (and (fx= (xa-air-sroa-st-n m "use_pt" "l.alloc") 0)
+                                           (fx= (xa-air-sroa-st-n m "__ipa_ret_0" "l.alloc") 0))
+              "ipa-ret-pt-zero-alloc")
+            (xa-air-opt-licm-st-check (and (fx= (xa-air-sroa-st-n m "use_pair" "h.cons") 0)
+                                           (fx= (xa-air-sroa-st-n m "__ipa_ret_1" "h.cons") 0))
+              "ipa-ret-pair-zero-alloc")
+            (xa-air-opt-licm-st-check (fx= (xa-air-sroa-st-n m "use_pt_esc" "l.alloc") 0) "ipa-ret-esc-not-rewritten")
+            (xa-air-opt-licm-st-check (eq (xa-air-opt-licm-st-find-fn m "use_pt_noattr")
+                                          (xa-air-opt-licm-st-find-fn m0 "use_pt_noattr"))
+              "ipa-ret-noattr-untouched")
+            (xa-air-opt-licm-st-check (null (xa-air-opt-licm-st-find-fn m "__ipa_ret_2")) "ipa-ret-mixed-not-cloned"))
+          nil)))))
