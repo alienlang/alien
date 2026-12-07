@@ -100,12 +100,13 @@
              ((s4 !strbuf) (strbuf-push-byte! s3 aa)))
         (make-px-run (fx- npx 1) rr gg bb aa s4))))
 
-  ;; Build `(vec sp1 sp2 sp3)` solid opaque pixel spans for fast zero-alloc text blitting at scale `sc`.
+  ;; Build `(vec sp1 sp2 sp3)` solid opaque pixel spans for fast zero-alloc text blitting at scale `sc` (clamped to [0, 64]).
   (def make-text-spans ((sc i64) (rgba i64)) -> (vec str)
-    (let* ((rr (fxand (fxshr rgba 24) 255))
+    (let* ((sc0 (cond ((fx<= sc 0) 0) ((fx> sc 64) 64) (t sc)))
+           (rr (fxand (fxshr rgba 24) 255))
            (gg (fxand (fxshr rgba 16) 255))
            (bb (fxand (fxshr rgba 8) 255))
-           (sp1 (make-px-run sc rr gg bb 255 (strbuf-new (fxshl sc 2))))
+           (sp1 (make-px-run sc0 rr gg bb 255 (strbuf-new (if (fx> sc0 0) (fxshl sc0 2) 1))))
            (sp2 (cat sp1 sp1))
            (sp3 (cat sp2 sp1)))
       (vec sp1 sp2 sp3)))
@@ -315,7 +316,7 @@
            (gh (fx* sc 5))
            (adv (fx* sc 4))
            (tot-w (fx* n adv)))
-      (if (or (fx<= n 0) (fx= aa 0) (fx>= cx0 cx1) (fx>= cy0 cy1)
+      (if (or (fx<= n 0) (fx<= sc 0) (fx> sc 64) (fx= aa 0) (fx>= cx0 cx1) (fx>= cy0 cy1)
               (fx>= x cx1) (fx<= (fx+ x tot-w) cx0) (fx>= y cy1) (fx<= (fx+ y gh) cy0))
         buf
         (let* ((stride (fxshl w 2))
@@ -328,12 +329,14 @@
               lut txt 0 n x y (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255)
               (fxand (fxshr rgba 8) 255) aa sp1 sp2 sp3))))))
 
-  ;; Ultra-fast clipped 3x5 bitmap string renderer using 128-entry LUT and prebuilt memcpy spans.
+  ;; Ultra-fast clipped 3x5 bitmap string renderer using 128-entry LUT and prebuilt memcpy spans (guards sc in [1, 64]).
   (def draw-text-fast-buf! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (lut i64-vec)
                             (txt str) (x i64) (y i64) (sc i64) (rgba i64)) -> !u8-vec
-    (let* ((aa (fxand rgba 255))
-           (sps (if (fx= aa 255) (make-text-spans sc rgba) (vec "" "" ""))))
-      (draw-text-fast-spans-buf! buf w h clip lut txt x y sc rgba (at sps 0) (at sps 1) (at sps 2))))
+    (if (or (fx<= sc 0) (fx> sc 64))
+      buf
+      (let* ((aa (fxand rgba 255))
+             (sps (if (fx= aa 255) (make-text-spans sc rgba) (vec "" "" ""))))
+        (draw-text-fast-spans-buf! buf w h clip lut txt x y sc rgba (at sps 0) (at sps 1) (at sps 2)))))
 
   ;; --- Track D: Bounded Anti-Aliased TrueType GlyphAtlas (exp.ttf) ---
 
@@ -406,10 +409,10 @@
       at0
       (warm-ascii-loop (rasterize-ascii-glyph at0 font ch px lims) font (fx+ ch 1) px lims)))
 
-  ;; Pre-warm printable ASCII glyphs (32..126) at pixel size `px` under BrowserLimits.
+  ;; Pre-warm printable ASCII glyphs (32..126) at pixel size `px` under clamped BrowserLimits.
   (def glyph-atlas-warm-ascii ((at0 GlyphAtlas) (font ttf/TtfFont) (px i64)
                                (lims lim/BrowserLimits)) -> GlyphAtlas
-    (if (or (fx< px 6) (fx> px 96)) at0 (warm-ascii-loop at0 font 32 px lims)))
+    (if (or (fx< px 6) (fx> px 96)) at0 (warm-ascii-loop at0 font 32 px (lim/browser-clamp-limits lims))))
 
   ;; Lookup a pre-rasterized AtlasGlyph by (glyph-id, px-size); guards valid px range [6, 96] against 16-bit wrap.
   (def glyph-atlas-lookup ((at0 GlyphAtlas) (gid i64) (px i64)) -> (? AtlasGlyph)
@@ -487,7 +490,7 @@
            (cy0 (let ((t0 (r/cliprect-y0 clip))) (if (fx< t0 0) 0 t0)))
            (cx1 (let ((t1 (r/cliprect-x1 clip))) (if (fx> t1 w) w t1)))
            (cy1 (let ((t1 (r/cliprect-y1 clip))) (if (fx> t1 h) h t1))))
-      (if (or (fx<= (len txt) 0) (fx= aa 0) (fx>= cx0 cx1) (fx>= cy0 cy1))
+      (if (or (fx< px 6) (fx> px 96) (fx<= (len txt) 0) (fx= aa 0) (fx>= cx0 cx1) (fx>= cy0 cy1))
         buf
         (atlas-draw-loop! buf w cx0 cy0 cx1 cy1 at0 font px (ttf/ttf-units-per-em font)
           txt 0 (len txt) x-q4 (fxshr y-q4 4) -1
@@ -507,6 +510,8 @@
              (adv (if (null ag) (fxshl (fxshr px 1) 4) (atlasglyph-adv-q4 ag))))
         (atlas-measure-loop at0 font px upem txt (fx+ i 1) n gid (fx+ (fx+ acc kern-q4) adv)))))
 
-  ;; Measure kerning-aware text width in Q4 pixels via GlyphAtlas.
+  ;; Measure kerning-aware text width in Q4 pixels via GlyphAtlas (returns 0 for out-of-range px).
   (def glyph-atlas-measure-q4 ((at0 GlyphAtlas) (font ttf/TtfFont) (px i64) (txt str)) -> i64
-    (atlas-measure-loop at0 font px (ttf/ttf-units-per-em font) txt 0 (len txt) -1 0)))
+    (if (or (fx< px 6) (fx> px 96))
+      0
+      (atlas-measure-loop at0 font px (ttf/ttf-units-per-em font) txt 0 (len txt) -1 0))))
