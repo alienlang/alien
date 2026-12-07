@@ -85,6 +85,11 @@ static inline __mmask16 rt_gemm2_m16(int64_t rem) {
     } while (0)
 #define RT_GEMM2_BLOCK_LOAD(W)                                                  \
     const float *bp = b + j * 64;                                               \
+    if (j + 4 < kc) {                                                           \
+        _mm_prefetch((const char *)((uintptr_t)bp + 4u * 256u), _MM_HINT_T0);   \
+        if ((W) >= 3)                                                           \
+            _mm_prefetch((const char *)((uintptr_t)bp + 4u * 256u + 128u), _MM_HINT_T0); \
+    }                                                                           \
     __m512 b0 = _mm512_load_ps(bp);                                             \
     __m512 b1 = (W) >= 2 ? _mm512_load_ps(bp + 16) : z;                         \
     __m512 b2 = (W) >= 3 ? _mm512_load_ps(bp + 32) : z;                         \
@@ -703,7 +708,10 @@ static void rt_wpack_f32_task(void *ctx, int tid, int nt) {
 }
 
 /* Register-blocked MR x 32 f32 microkernel over kc steps of a packed panel: every output keeps the
- * ascending-K FMA chain (resumed from C when !first), so blocking never changes a bit. */
+ * ascending-K FMA chain (resumed from C when !first), so blocking never changes a bit.
+ * Software prefetch: brings the weight data 4 K-steps ahead into L1 and 16 K-steps ahead into
+ * L2, covering the hardware prefetcher's 4KB page-crossing blind spots on the sequential packed
+ * weight stream. The A data (broadcast) is small enough to stay in L1 without help. */
 #define RT_WP_F32_UKR(MR)                                                                        \
     static void rt_wp_f32_ukr_##MR(const float *a, int64_t lda, const float *w, float *c,      \
                                    int64_t ldc, int64_t kc, bool first, __mmask16 m0,          \
@@ -714,6 +722,12 @@ static void rt_wpack_f32_task(void *ctx, int tid, int nt) {
             acc1[r] = (first || !m1) ? _mm512_setzero_ps() : _mm512_maskz_loadu_ps(m1, c + r * ldc + 16); \
         }                                                                                      \
         for (int64_t kk = 0; kk < kc; ++kk) {                                                  \
+            if (kk + 4 < kc) {                                                                \
+                _mm_prefetch((const char *)((uintptr_t)w + ((uint64_t)(kk + 4) * RT_WPACK_NR * 4u)), _MM_HINT_T0); \
+                _mm_prefetch((const char *)((uintptr_t)w + ((uint64_t)(kk + 4) * RT_WPACK_NR * 4u + 64u)), _MM_HINT_T0); \
+            }                                                                                  \
+            if ((kk & 15) == 0 && kk + 16 < kc)                                               \
+                _mm_prefetch((const char *)((uintptr_t)w + ((uint64_t)(kk + 16) * RT_WPACK_NR * 4u)), _MM_HINT_T1); \
             __m512 w0 = _mm512_loadu_ps(w + kk * RT_WPACK_NR);                                 \
             __m512 w1 = _mm512_loadu_ps(w + kk * RT_WPACK_NR + 16);                            \
             _Pragma("GCC unroll 16") for (int r = 0; r < MR; ++r) {                            \
