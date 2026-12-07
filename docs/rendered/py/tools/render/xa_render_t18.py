@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 130 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 131 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2194,6 +2194,34 @@ def xar_t18_st_rs_kind_concrete(cls: list[Any], ty0, ty, nm: str, v: str, env, s
     else:
         return xar_t18_unsupported(("type pattern " + format_sexp(ty0)), "rust")
 
+# Emit a Rust view-mode kind predicate on a universal value (matching `xa_render_py_js_ts_rust_expr` predicates).
+# local
+def xar_t18_st_rs_kind_dyn(nm: str, v: str) -> str:
+    if al_equal(nm, "nil"):
+        return ("(" + v + ").is_none()")
+    elif al_equal(nm, "map"):
+        return ("mapp(" + v + ")")
+    elif al_truthy(xar_str_eq2(nm, "i64", "fixnum")):
+        return ("fixnump(" + v + ")")
+    elif al_equal(nm, "int"):
+        return ("intp(" + v + ")")
+    elif al_truthy(xar_str_eq2(nm, "f64", "float")):
+        return ("f64p(" + v + ")")
+    elif al_truthy(xar_str_eq2(nm, "num", "number")):
+        return ("numberp(" + v + ")")
+    elif al_truthy(xar_str_eq2(nm, "bool", "boolean")):
+        return ("boolp(" + v + ")")
+    elif (al_equal(nm, "str") or al_equal(nm, "string") or al_equal(nm, "slice")):
+        return ("stringp(" + v + ")")
+    elif al_truthy(xar_str_eq2(nm, "sym", "symbol")):
+        return ("symbolp(" + v + ")")
+    elif al_equal(nm, "vec"):
+        return ("vecp(" + v + ")")
+    elif al_equal(nm, "list"):
+        return ("listp(" + v + ")")
+    else:
+        return ("al_is_" + xar_sanitize_ident(nm, "rust", {}) + "(" + v + ")")
+
 # Emit a Rust kind test on `Option<Inner>`, preserving fix61, strict bool, and `Some(false)` nil.
 # local
 def xar_t18_st_rs_kind_opt(inner_ty, ty0, ty, nm: str, v: str, env, stbl) -> str:
@@ -2206,7 +2234,7 @@ def xar_t18_st_rs_kind_opt(inner_ty, ty0, ty, nm: str, v: str, env, stbl) -> str
         if al_equal(nm, "nil"):
             return ("(" + v + ").is_none()")
         else:
-            return xar_t18_unsupported(("type pattern " + format_sexp(ty0) + " on universal value"), "rust")
+            return ("(" + v + ").as_ref().map_or(false, |__v| " + xar_t18_st_rs_kind_dyn(nm, "__v") + ")")
     elif (not al_truthy(xar_t18_st_rs_known_kind_p(nm, ty, env, stbl))):
         return xar_t18_unsupported(("type pattern " + format_sexp(ty0)), "rust")
     elif al_equal(nm, "nil"):
@@ -2331,7 +2359,7 @@ def xar_t18_st_rs_as(ty0, op_expr, v: str, env, stbl) -> str:
     if al_eq(tag, sym("opt")):
         return xar_t18_st_rs_as_opt(det, ty0, ty, nm, v, env, stbl)
     elif al_eq(tag, sym("dyn")):
-        return xar_t18_unsupported(("type narrow " + format_sexp(ty0) + " on universal value"), "rust")
+        return ("((" + v + ").clone())")
     elif (al_eq(tag, sym("i64")) and al_truthy(xar_str_eq2(nm, "i64", "fixnum"))):
         return v
     elif (al_eq(tag, sym("i64")) and al_equal(nm, "int")):
@@ -2378,7 +2406,7 @@ def xar_t18_st_rs_expr(expr, env, stbl) -> str:
         if al_eq(al_at(cls, 0), sym("opt")):
             return xar_t18_st_rs_kind_opt(al_at(cls, 1), ty0, ty, nm, v, env, stbl)
         elif al_eq(al_at(cls, 0), sym("dyn")):
-            return xar_t18_unsupported(("type pattern " + format_sexp(ty0) + " on universal value"), "rust")
+            return xar_t18_st_rs_kind_dyn(nm, v)
         else:
             return xar_t18_st_rs_kind_concrete(cls, ty0, ty, nm, v, env, stbl)
     elif al_eq(h, sym("__xar_t18_as")):
@@ -2392,9 +2420,22 @@ def xar_t18_st_rs_expr(expr, env, stbl) -> str:
         mc = xar_t18_st_rs_classify(xar_t18_st_rs_infer_op(m_op, env, stbl), env, stbl)
         tag = al_at(mc, 0)
         inner = (xar_t18_st_rs_classify(al_at(mc, 1), env, stbl) if al_eq(tag, sym("opt")) else mc)
-        opt_hmap = (al_eq(tag, sym("opt")) and al_eq(al_at(inner, 0), sym("hmap")))
-        val_opt = xar_ty_opt_p(xar_canon_or_nil_ty(al_at(inner, 1)))
-        if (not (al_eq(tag, sym("hmap")) or al_truthy(opt_hmap))):
+        opt_hmap = (
+            al_eq(tag, sym("opt")) and
+            (
+                al_eq(al_at(inner, 0), sym("hmap")) or
+                (al_eq(al_at(inner, 0), sym("umap")) or al_eq(al_at(inner, 0), sym("dyn")))
+            )
+        )
+        val_opt = (
+            xar_ty_opt_p(xar_canon_or_nil_ty(al_at(inner, 1)))
+            if al_eq(al_at(inner, 0), sym("hmap"))
+            else None
+        )
+        if (not (al_eq(tag, sym("hmap")) or
+            al_eq(tag, sym("umap")) or
+            al_eq(tag, sym("dyn")) or
+            al_truthy(opt_hmap))):
             return xar_t18_unsupported("record pattern on universal map", "rust")
         elif al_eq(h, sym("__xar_t18_map_size")):
             if al_truthy(opt_hmap):

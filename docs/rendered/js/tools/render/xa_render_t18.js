@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 130 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 131 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2550,6 +2550,37 @@ function xarT18StRsKindConcrete(cls, ty0, ty, nm, v, env, stbl) {
   }
 }
 
+/** Emit a Rust view-mode kind predicate on a universal value (matching `xa_render_py_js_ts_rust_expr` predicates). */
+// local
+/** @param {string} nm @param {string} v @returns {string} */
+function xarT18StRsKindDyn(nm, v) {
+  if (al_equal(nm, "nil")) {
+    return ("(" + v + ").is_none()");
+  } else if (al_equal(nm, "map")) {
+    return ("mapp(" + v + ")");
+  } else if (al_truthy(xarStrEq2(nm, "i64", "fixnum"))) {
+    return ("fixnump(" + v + ")");
+  } else if (al_equal(nm, "int")) {
+    return ("intp(" + v + ")");
+  } else if (al_truthy(xarStrEq2(nm, "f64", "float"))) {
+    return ("f64p(" + v + ")");
+  } else if (al_truthy(xarStrEq2(nm, "num", "number"))) {
+    return ("numberp(" + v + ")");
+  } else if (al_truthy(xarStrEq2(nm, "bool", "boolean"))) {
+    return ("boolp(" + v + ")");
+  } else if ((al_equal(nm, "str") || al_equal(nm, "string") || al_equal(nm, "slice"))) {
+    return ("stringp(" + v + ")");
+  } else if (al_truthy(xarStrEq2(nm, "sym", "symbol"))) {
+    return ("symbolp(" + v + ")");
+  } else if (al_equal(nm, "vec")) {
+    return ("vecp(" + v + ")");
+  } else if (al_equal(nm, "list")) {
+    return ("listp(" + v + ")");
+  } else {
+    return ("al_is_" + xarSanitizeIdent(nm, "rust", new Map()) + "(" + v + ")");
+  }
+}
+
 /** Emit a Rust kind test on `Option<Inner>`, preserving fix61, strict bool, and `Some(false)` nil. */
 // local
 /** @param {string} nm @param {string} v @returns {string} */
@@ -2563,7 +2594,7 @@ function xarT18StRsKindOpt(innerTy, ty0, ty, nm, v, env, stbl) {
     if (al_equal(nm, "nil")) {
       return ("(" + v + ").is_none()");
     } else {
-      return xarT18Unsupported(("type pattern " + formatSexp(ty0) + " on universal value"), "rust");
+      return ("(" + v + ").as_ref().map_or(false, |__v| " + xarT18StRsKindDyn(nm, "__v") + ")");
     }
   } else if ((!(al_truthy(xarT18StRsKnownKindP(nm, ty, env, stbl))))) {
     return xarT18Unsupported(("type pattern " + formatSexp(ty0)), "rust");
@@ -2707,7 +2738,7 @@ function xarT18StRsAs(ty0, opExpr, v, env, stbl) {
   if (al_eq(tag, sym("opt"))) {
     return xarT18StRsAsOpt(det, ty0, ty, nm, v, env, stbl);
   } else if (al_eq(tag, sym("dyn"))) {
-    return xarT18Unsupported(("type narrow " + formatSexp(ty0) + " on universal value"), "rust");
+    return ("((" + v + ").clone())");
   } else if ((al_eq(tag, sym("i64")) && al_truthy(xarStrEq2(nm, "i64", "fixnum")))) {
     return v;
   } else if ((al_eq(tag, sym("i64")) && al_equal(nm, "int"))) {
@@ -2757,7 +2788,7 @@ function xarT18StRsExpr(expr, env, stbl) {
     if (al_eq(al_at(cls, 0n), sym("opt"))) {
       return xarT18StRsKindOpt(al_at(cls, 1n), ty0, ty, nm, v, env, stbl);
     } else if (al_eq(al_at(cls, 0n), sym("dyn"))) {
-      return xarT18Unsupported(("type pattern " + formatSexp(ty0) + " on universal value"), "rust");
+      return xarT18StRsKindDyn(nm, v);
     } else {
       return xarT18StRsKindConcrete(cls, ty0, ty, nm, v, env, stbl);
     }
@@ -2772,9 +2803,18 @@ function xarT18StRsExpr(expr, env, stbl) {
     const mc = xarT18StRsClassify(xarT18StRsInferOp(mOp, env, stbl), env, stbl);
     const tag = al_at(mc, 0n);
     const inner = (al_eq(tag, sym("opt")) ? xarT18StRsClassify(al_at(mc, 1n), env, stbl) : mc);
-    const optHmap = (al_eq(tag, sym("opt")) && al_eq(al_at(inner, 0n), sym("hmap")));
-    const valOpt = xarTyOptP(xarCanonOrNilTy(al_at(inner, 1n)));
-    if ((!(al_eq(tag, sym("hmap")) || al_truthy(optHmap)))) {
+    const optHmap = (
+      al_eq(tag, sym("opt")) &&
+      (
+        al_eq(al_at(inner, 0n), sym("hmap")) ||
+        (al_eq(al_at(inner, 0n), sym("umap")) || al_eq(al_at(inner, 0n), sym("dyn")))
+      )
+    );
+    const valOpt = (al_eq(al_at(inner, 0n), sym("hmap")) ? xarTyOptP(xarCanonOrNilTy(al_at(inner, 1n))) : null);
+    if ((!(al_eq(tag, sym("hmap")) ||
+      al_eq(tag, sym("umap")) ||
+      al_eq(tag, sym("dyn")) ||
+      al_truthy(optHmap)))) {
       return xarT18Unsupported("record pattern on universal map", "rust");
     } else if (al_eq(h, sym("__xar_t18_map_size"))) {
       if (al_truthy(optHmap)) {
