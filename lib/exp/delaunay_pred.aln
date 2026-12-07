@@ -14,8 +14,8 @@
   ;; Check the reader-visible shape before any typed access, including for forged tags.
   (def (finite-point? a) ((p a)) -> bool
     (and (point2-p p) (vecp p) (fx= (len p) 3) (equal (vec-ref p 0) '__struct_exp.delaunay_pred/point2)
-         (f64p (vec-ref p 1)) (f64p (vec-ref p 2))
-         (finite? (vec-ref p 1)) (finite? (vec-ref p 2))))
+         (let ((x (vec-ref p 1)) (y (vec-ref p 2)))
+           (and (f64p x) (f64p y) (finite? x) (finite? y)))))
 
   ;; Narrow only after the raw point shape and both lanes have been checked.
   (def- (as-point a) ((p a)) -> Point2 (let ((v (if (eq 0 1) 0 p))) v))

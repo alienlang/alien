@@ -19,7 +19,7 @@
   (struct Factor (l f64-vec) (order i64-vec) (independent bool))
 
   ;; Erases a type only for explicit runtime shape checks before accessing fields.
-  (def- (narrow a b) ((x a)) -> b (at (vec 0 x) 1))
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
 
   ;; Extracts (probability . standard-error) only after checking the opaque result's full layout.
   (def (dist-estimate-data a) ((raw a)) -> (r/Result (pair f64 f64) str)
