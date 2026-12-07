@@ -223,6 +223,15 @@
 ;; Emit a 0xFC-prefixed opcode (saturating truncation and bulk memory) with sub-opcode `sub`.
 (def xa-obj-wasm-fc (sub acc) (xa-obj-wasm-uleb sub (cons 252 acc)))
 
+;; Emit a 0xFD-prefixed SIMD128 opcode with sub-opcode `sub` (ULEB-encoded, so sub-opcodes >= 128 take two bytes).
+(def xa-obj-wasm-simd (sub acc) (xa-obj-wasm-uleb sub (cons 253 acc)))
+
+;; Emit a SIMD128 lane instruction (`extract_lane` / `replace_lane`) with its one-byte lane index.
+(def xa-obj-wasm-simd-lane (sub lane acc) (cons (fxand lane 255) (xa-obj-wasm-simd sub acc)))
+
+;; Emit `v128.const` (or `i8x16.shuffle` when sub is 13) followed by the 16 raw immediate bytes of list bs.
+(def xa-obj-wasm-simd-bytes (sub bs acc) (xa-obj-wasm-bs bs (xa-obj-wasm-simd sub acc)))
+
 ;; Emit `memory.copy 0 0`.
 (def xa-obj-wasm-memory-copy (acc) (cons 0 (cons 0 (xa-obj-wasm-fc 10 acc))))
 
@@ -501,7 +510,20 @@
     (cons xs acc)
     (let ((r (xa-obj-wasm-pp-copy-leb xs acc))) (xa-obj-wasm-pp-copy-lebs (car r) (fx- k 1) (cdr r)))))
 
-;; Copy the immediates of a 0xFC (bulk memory, saturating truncation) or 0xFD (v128 load/store) instruction.
+;; Copy the immediates after the sub-opcode of a 0xFD SIMD128 instruction: a memarg (2 LEBs) for the loads and
+;; stores 0..11 and 92..93, a memarg plus a lane byte for the lane loads/stores 84..91, 16 raw bytes for `v128.const`
+;; (12) and `i8x16.shuffle` (13), a lane byte for `extract_lane`/`replace_lane` (21..34), and none for the rest.
+(def xa-obj-wasm-pp-copy-simd (sub xs acc)
+  (cond
+    ((or (fx<= sub 11) (fx= sub 92) (fx= sub 93)) (xa-obj-wasm-pp-copy-lebs xs 2 acc))
+    ((or (fx= sub 12) (fx= sub 13)) (xa-obj-wasm-pp-copy-n xs 16 acc))
+    ((and (fx>= sub 21) (fx<= sub 34)) (xa-obj-wasm-pp-copy-n xs 1 acc))
+    ((and (fx>= sub 84) (fx<= sub 91))
+     (let ((r (xa-obj-wasm-pp-copy-lebs xs 2 acc))) (xa-obj-wasm-pp-copy-n (car r) 1 (cdr r))))
+    ((fx<= sub 255) (cons xs acc))
+    (t (error (cat "xa-obj-wasm: undecodable SIMD128 opcode " (str sub))))))
+
+;; Copy the immediates of a 0xFC (bulk memory, saturating truncation) or 0xFD (SIMD128) instruction.
 (def xa-obj-wasm-pp-copy-prefixed (op xs acc)
   (let* ((sv (xa-obj-wasm-pp-uleb xs 0 1))
          (sub (car sv))
@@ -513,7 +535,7 @@
       ((and (fx= op 252) (fx= sub 9)) (xa-obj-wasm-pp-copy-leb (car r) (cdr r)))
       ((and (fx= op 252) (fx= sub 10)) (xa-obj-wasm-pp-copy-n (car r) 2 (cdr r)))
       ((and (fx= op 252) (fx= sub 11)) (xa-obj-wasm-pp-copy-n (car r) 1 (cdr r)))
-      ((and (fx= op 253) (fx<= sub 11)) (xa-obj-wasm-pp-copy-lebs (car r) 2 (cdr r)))
+      ((fx= op 253) (xa-obj-wasm-pp-copy-simd sub (car r) (cdr r)))
       (t (error (cat "xa-obj-wasm: undecodable prefixed opcode " (str op) " " (str sub)))))))
 
 ;; Copy the immediates of opcode op (already consumed) from xs onto acc by its shape, returning (rest . acc).
@@ -995,6 +1017,15 @@
                   (list 32 0 33 1 66 5 32 1 125 26))
             (list "spg-neg-tee" (xa-obj-wasm-pp-run (list 32 0 33 1 66 5 34 2 32 1 124 26) nil)
                   (list 32 0 33 1 66 5 34 2 32 1 124 26))
+            ;; SIMD128 immediates: v128.const raw bytes, lane byte, two-byte sub-opcode, memarg, lane-load memarg + lane
+            (list "simd-const" (xa-obj-wasm-pp-run (list 253 12 33 0 32 0 34 1 33 1 32 1 33 2 32 2 34 3 26) nil)
+                  (list 253 12 33 0 32 0 34 1 33 1 32 1 33 2 32 2 34 3 26))
+            (list "simd-lane" (xa-obj-wasm-pp-run (list 32 0 253 27 32 33 1 32 1 26) nil) (list 32 0 253 27 32 26))
+            (list "simd-wide-sub" (xa-obj-wasm-pp-run (list 32 0 32 1 253 174 1 33 2 32 2 26) nil)
+                  (list 32 0 32 1 253 174 1 26))
+            (list "simd-memarg" (xa-obj-wasm-pp-run (list 32 0 253 0 4 33 33 1 32 1 26) nil) (list 32 0 253 0 4 33 26))
+            (list "simd-load-lane" (xa-obj-wasm-pp-run (list 32 0 32 1 253 84 0 0 32 33 2 32 2 26) nil)
+                  (list 32 0 32 1 253 84 0 0 32 26))
             (list "shake-ref-func"
                   (nth 2 (car (car (xa-obj-wasm-pp-shake
                                      (list (xa-obj-wasm-pp-rec (list 210 3 26)) (xa-obj-wasm-pp-rec (list 16 1))
@@ -1036,7 +1067,7 @@
 (def xa-obj-wasm-pp-selftest-cli () !io
   (let ((bad (xa-append-fast (xa-obj-wasm-pp-selftest) (xa-obj-wasm-pp-copy-selftest))))
     (if (null bad)
-      (progn (print "[PASS] wasm body post-pass self-test (29 cases)") 0)
+      (progn (print "[PASS] wasm body post-pass self-test (34 cases)") 0)
       (error (cat "wasm body post-pass self-test failed: " (format-sexp bad))))))
 
 ;;; ============================================================================

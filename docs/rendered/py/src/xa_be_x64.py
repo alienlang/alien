@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 162 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 161 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2387,13 +2387,6 @@ def xa_be_x64_stage_argv_off(fr, argc):
 def xa_be_x64_emit(ins, st):
     return cons(cons(ins, head(st)), tail(st))
 
-# Prepend `ins` onto the hot code accumulator only when `p` holds (an optional step of an `->>` emission chain).
-def xa_be_x64_emit_if(p, ins, st):
-    if al_truthy(p):
-        return xa_be_x64_emit(ins, st)
-    else:
-        return st
-
 # Prepend one x86-64 IR instruction onto the out-of-line cold code accumulator.
 def xa_be_x64_emit_cold(ins, st):
     return [nth(0, st), cons(ins, nth(1, st)), nth(2, st)]
@@ -2478,8 +2471,8 @@ def xa_be_x64_store_gpr(xloc, reg, st):
     else:
         raise RuntimeError(("x64: GPR store to unsupported location " + format_sexp(xloc)))
 
-# Load a resolved operand into an XMM register, preserving full 128-bit lanes via tmp3
-# when the function uses SIMD (since movsd only copies the low 64 bits).
+# Load a resolved operand into an XMM register, copying all 128 bits with a register `movdqa` when the function
+# uses SIMD (movsd only copies the low 64 bits; a stack round trip would sit on every loop-carried vector).
 def xa_be_x64_load_xmm(xloc, xreg, fr, st):
     tag = head(xloc)
     val = tail(xloc)
@@ -2487,10 +2480,7 @@ def xa_be_x64_load_xmm(xloc, xreg, fr, st):
         if al_num_eq(val, xreg):
             return st
         elif al_truthy(xa_be_x64_fr_has_simd(fr)):
-            tmp3 = xa_be_x64_fr_tmp3(fr)
-            __th_1 = st
-            __th_2 = xa_be_x64_emit([98, 5, tmp3, val], __th_1)
-            return xa_be_x64_emit([97, xreg, 5, tmp3], __th_2)
+            return xa_be_x64_emit([152, xreg, val], st)
         else:
             return xa_be_x64_emit([94, xreg, val], st)
     elif al_eq(tag, sym("mem")):

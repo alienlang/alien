@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 162 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 161 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2526,15 +2526,6 @@ func xaBeX64Emit(ins any, st any) any {
 	return alCons(alCons(ins, alHead(st)), alTail(st))
 }
 
-// Prepend `ins` onto the hot code accumulator only when `p` holds (an optional step of an `->>` emission chain).
-func xaBeX64EmitIf(p any, ins any, st any) any {
-	if alTruthy(p) {
-		return xaBeX64Emit(ins, st)
-	} else {
-		return st
-	}
-}
-
 // Prepend one x86-64 IR instruction onto the out-of-line cold code accumulator.
 func xaBeX64EmitCold(ins any, st any) any {
 	return []any{nth(0, st), alCons(ins, nth(1, st)), nth(2, st)}
@@ -2635,8 +2626,8 @@ func xaBeX64StoreGpr(xloc any, reg any, st any) any {
 	}
 }
 
-// Load a resolved operand into an XMM register, preserving full 128-bit lanes via tmp3
-// when the function uses SIMD (since movsd only copies the low 64 bits).
+// Load a resolved operand into an XMM register, copying all 128 bits with a register `movdqa` when the function
+// uses SIMD (movsd only copies the low 64 bits; a stack round trip would sit on every loop-carried vector).
 func xaBeX64LoadXmm(xloc any, xreg any, fr any, st any) any {
 	tag := alHead(xloc)
 	val := alTail(xloc)
@@ -2644,10 +2635,7 @@ func xaBeX64LoadXmm(xloc any, xreg any, fr any, st any) any {
 		if (val == xreg) {
 			return st
 		} else if alTruthy(xaBeX64FrHasSimd(fr)) {
-			tmp3 := xaBeX64FrTmp3(fr)
-			__th_1 := st
-			__th_2 := xaBeX64Emit([]any{98, 5, tmp3, val}, __th_1)
-			return xaBeX64Emit([]any{97, xreg, 5, tmp3}, __th_2)
+			return xaBeX64Emit([]any{152, xreg, val}, st)
 		} else {
 			return xaBeX64Emit([]any{94, xreg, val}, st)
 		}

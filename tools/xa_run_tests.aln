@@ -1828,6 +1828,7 @@
         "tests/exp_geodesy_test.aln" "tests/exp_geodesy_edge_test.aln" "tests/exp_geodesy_regress_test.aln"
         "tests/exp_dist_copula_test.aln" "tests/exp_dist_copula_edge_test.aln"
         "tests/exp_prox_opt_test.aln" "tests/exp_prox_opt_edge_test.aln" "tests/compiler/p10_phi_clo_sroa_test.aln" "tests/compiler/p11_ipa_ret_sroa_test.aln"
+        "tests/compiler/p11_autovec_v4_wasm_simd_test.aln"
         "tests/multi_target/p10_a64_codegen_w2_test.aln"
         "tests/multi_target/p10_mt_apple_android_ml_test.aln"
         "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln"
@@ -2082,7 +2083,10 @@
            (xrt-aln-script repo "tests/compiler/p10_phi_clo_sroa_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p11-ipa-ret-sroa" ""
       (vec repo need-cd "p11ipa"
-           (xrt-aln-script repo "tests/compiler/p11_ipa_ret_sroa_test.aln" nil) env-s))))
+           (xrt-aln-script repo "tests/compiler/p11_ipa_ret_sroa_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p11-autovec-v4-wasm-simd" ""
+      (vec repo need-cd "p11-autovec-v4"
+           (xrt-aln-script repo "tests/compiler/p11_autovec_v4_wasm_simd_test.aln" nil) env-s))))
 
 ;; Build Wave 1 exp-* jobs (first half) to stay under the 150-LOC function cap.
 (def- xrt-wave1-exp-jobs-a (repo env-s wd)
