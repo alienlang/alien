@@ -12,7 +12,7 @@
     defschema
     mvc__permit mvc__p-i64 mvc__p-bool mvc__chk-i64 mvc__chk-bool
     mvc__row-check mvc__row-i64 mvc__row-str mvc__row-bool
-    mvc__pk-check mvc__pk-i64 mvc__pk-str mvc__pk-bool
+    mvc__pk-check mvc__pk-err mvc__pk-i64 mvc__pk-str mvc__pk-bool
     mvc__jv-i64! mvc__jv-str! mvc__jv-bool! mvc__json-list mvc__json-cap
     mvc__col-name-error mvc__schema-symbols mvc__collision-error)
 
@@ -114,6 +114,11 @@
   ;; Decode precheck for packed-><name>: the row at p of packed bytes s against rowpack column tags.
   (def mvc__pk-check ((s str) (p i64) (tags str)) -> str (rp/rowpack-row-check s p tags))
 
+  ;; Produce the canonical rowpack diagnostic Err when an inlined packed-><name> fast check fails.
+  (def (mvc__pk-err a) ((s str) (p i64) (tags str)) -> (res/Result a str)
+    (let ((why (rp/rowpack-row-check s p tags)))
+      (res/Err (if (equal why "") "rowpack: malformed row" why))))
+
   ;; Integer at column i of the prechecked packed row at p.
   (def mvc__pk-i64 ((s str) (p i64) (i i64)) -> i64 (rp/rowpack-col-i64 s p i))
 
@@ -123,9 +128,42 @@
   ;; Boolean at column i of the prechecked packed row at p.
   (def mvc__pk-bool ((s str) (p i64) (i i64)) -> bool (rp/rowpack-col-bool s p i))
 
-  ;; Append a pre-rendered JSON member prefix ({"k": or ,"k":) and an integer value.
+  ;; Static 200-byte ASCII digit-pair lookup table ("00".."99") for fast two-digit integer formatting.
+  (def- dec-pairs () -> str
+    "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899")
+
+  ;; Push a zero-padded 4-digit integer (0..9999) as two inline u16 stores.
+  (def- push-4d! ((sb !strbuf) (v i64) (tbl str)) -> !strbuf
+    (let* ((hi (fx/ v 100)) (lo (fx- v (fx* hi 100)))
+           ((sb1 !strbuf) (strbuf-push-u16! sb (bytes-u16-at tbl (fxshl hi 1)))))
+      (strbuf-push-u16! sb1 (bytes-u16-at tbl (fxshl lo 1)))))
+
+  ;; Push a positive integer (0..9999) without leading zeros using inline u8/u16 stores.
+  (def- push-small! ((sb !strbuf) (v i64) (tbl str)) -> !strbuf
+    (cond
+      ((fx< v 10) (strbuf-push-byte! sb (fx+ 48 v)))
+      ((fx< v 100) (strbuf-push-u16! sb (bytes-u16-at tbl (fxshl v 1))))
+      ((fx< v 1000)
+       (let ((d0 (fx/ v 100)))
+         (strbuf-push-u16! (strbuf-push-byte! sb (fx+ 48 d0)) (bytes-u16-at tbl (fxshl (fx- v (fx* d0 100)) 1)))))
+      (t (push-4d! sb v tbl))))
+
+  ;; Append a pre-rendered JSON member prefix ({"k": or ,"k":) and an integer value using fast inline u8/u16 digits.
   (def mvc__jv-i64! ((sb !strbuf) (prefix str) (v i64)) -> !strbuf
-    (strbuf-push-i64! (strbuf-push-str! sb prefix) v))
+    (let (((sb1 !strbuf) (strbuf-push-str! sb prefix)))
+      (cond
+        ((fx< v 0) (strbuf-push-i64! sb1 v))
+        ((fx< v 10) (strbuf-push-byte! sb1 (fx+ 48 v)))
+        ((fx< v 100) (strbuf-push-u16! sb1 (bytes-u16-at (dec-pairs) (fxshl v 1))))
+        ((fx< v 10000) (push-small! sb1 v (dec-pairs)))
+        ((fx< v 100000000)
+         (let* ((tbl (dec-pairs)) (hi (fx/ v 10000)) (lo (fx- v (fx* hi 10000))))
+           (push-4d! (push-small! sb1 hi tbl) lo tbl)))
+        ((fx< v 1000000000000)
+         (let* ((tbl (dec-pairs)) (hi (fx/ v 100000000)) (r1 (fx- v (fx* hi 100000000)))
+                (mid (fx/ r1 10000)) (lo (fx- r1 (fx* mid 10000))))
+           (push-4d! (push-4d! (push-small! sb1 hi tbl) mid tbl) lo tbl)))
+        (t (strbuf-push-i64! sb1 v)))))
 
   ;; Lowercase hex digit of nibble v.
   (def- hex-digit ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
@@ -481,14 +519,52 @@
                        (t 'exp.mvc.schema/mvc__row-bool))))
         (cons (list rd r i) (gen-row-reads (cdr cols) r (+ i 1))))))
 
-  ;; Positional column readers for the prechecked packed row at offset p of packed bytes s.
+  ;; Generate offset bindings ((mvc_o0 (bytes-u32-at s (+ p 16))) ...) for packed-><name> fast path.
+  (def- gen-packed-offs (cols s p i)
+    (if (null cols)
+      nil
+      (cons (list (mksym "mvc_o" (str i)) `(bytes-u32-at ,s (fx+ ,p ,(+ 16 (* 4 i)))))
+            (gen-packed-offs (cdr cols) s p (+ i 1)))))
+
+  ;; Single-column inline validation expression for column i at bound offset o inside [hdr, end).
+  (def- gen-packed-col-ok (ty s o hdr end)
+    (cond
+      ((eq ty 'i64)
+       `(and (fx>= ,o ,hdr) (fx<= (fx+ ,o 9) ,end) (fx= (byte ,s ,o) 1)
+             (let ((mvc_b7 (byte ,s (fx+ ,o 8)))) (or (fx<= mvc_b7 15) (fx>= mvc_b7 240)))))
+      ((eq ty 'str)
+       `(and (fx>= ,o ,hdr) (fx<= (fx+ ,o 5) ,end) (fx= (byte ,s ,o) 3)
+             (fx<= (fx+ (fx+ ,o 5) (bytes-u32-at ,s (fx+ ,o 1))) ,end)))
+      (t
+       `(and (fx>= ,o ,hdr) (fx<= (fx+ ,o 2) ,end) (fx= (byte ,s ,o) 4) (fx<= (byte ,s (fx+ ,o 1)) 1)))))
+
+  ;; Conjunction of inline validation checks for all columns of a packed row.
+  (def- gen-packed-checks (cols s hdr end i)
+    (if (null cols)
+      nil
+      (cons (gen-packed-col-ok (col-type (car cols)) s (mksym "mvc_o" (str i)) hdr end)
+            (gen-packed-checks (cdr cols) s hdr end (+ i 1)))))
+
+  ;; Positional column readers via mvc__pk-* for fallback schemas whose column 0 is not i64.
   (def- gen-packed-reads (cols s p i)
+    (if (null cols) nil
+      (let* ((ty (col-type (car cols)))
+             (rd (cond ((eq ty (quote i64)) (quote exp.mvc.schema/mvc__pk-i64))
+                       ((eq ty (quote str)) (quote exp.mvc.schema/mvc__pk-str))
+                       (t (quote exp.mvc.schema/mvc__pk-bool)))))
+        (cons (list rd s p i) (gen-packed-reads (cdr cols) s p (+ i 1))))))
+
+  ;; Direct field read expressions using already-validated offset bindings mvc_o<i>.
+  (def- gen-packed-direct-reads (cols s i)
     (if (null cols)
       nil
       (let* ((ty (col-type (car cols)))
-             (rd (cond ((eq ty 'i64) 'exp.mvc.schema/mvc__pk-i64) ((eq ty 'str) 'exp.mvc.schema/mvc__pk-str)
-                       (t 'exp.mvc.schema/mvc__pk-bool))))
-        (cons (list rd s p i) (gen-packed-reads (cdr cols) s p (+ i 1))))))
+             (o (mksym "mvc_o" (str i)))
+             (rd (cond
+                   ((eq ty 'i64) `(bytes-i64-at ,s (fx+ ,o 1)))
+                   ((eq ty 'str) `(sub ,s (fx+ ,o 5) (fx+ (fx+ ,o 5) (bytes-u32-at ,s (fx+ ,o 1)))))
+                   (t `(fx= (byte ,s (fx+ ,o 1)) 1)))))
+        (cons rd (gen-packed-direct-reads (cdr cols) s (+ i 1))))))
 
   ;; exp.mvc.rowpack column tag digit string (1 int, 3 text, 4 bool), in column order.
   (def- packed-tags (cols)
@@ -677,10 +753,20 @@
               (result/Ok (,(mksym "make-" n) ,@(gen-row-reads cols 'mvc_r 0)))
               (result/Err mvc_why))))
         (def ,(mksym "packed->" n) ((mvc_s str) (mvc_p i64)) -> (result/Result ,name str)
-          (let ((mvc_why (exp.mvc.schema/mvc__pk-check mvc_s mvc_p ,(packed-tags cols))))
-            (if (equal mvc_why "")
-              (result/Ok (,(mksym "make-" n) ,@(gen-packed-reads cols 'mvc_s 'mvc_p 0)))
-              (result/Err mvc_why))))
+          ,(if (and (pairp cols) (eq (col-type (car cols)) 'i64))
+             `(let ((mvc_end (exp.mvc.rowpack/rowpack-row-next mvc_s mvc_p)))
+                (if (or (fx< mvc_end 0) (not (fx= (bytes-u32-at mvc_s (fx+ mvc_p 8)) ,(len cols))))
+                  (exp.mvc.schema/mvc__pk-err mvc_s mvc_p ,(packed-tags cols))
+                  (let ((mvc_hdr (fx+ mvc_p ,(+ 16 (* 4 (len cols)))))
+                        ,@(gen-packed-offs cols 'mvc_s 'mvc_p 0))
+                    (if (and ,@(gen-packed-checks cols 'mvc_s 'mvc_hdr 'mvc_end 0)
+                             (fx= (bytes-i64-at mvc_s (fx+ mvc_o0 1)) (bytes-i64-at mvc_s mvc_p)))
+                      (result/Ok (,(mksym "make-" n) ,@(gen-packed-direct-reads cols 'mvc_s 0)))
+                      (exp.mvc.schema/mvc__pk-err mvc_s mvc_p ,(packed-tags cols))))))
+             `(let ((mvc_why (exp.mvc.schema/mvc__pk-check mvc_s mvc_p ,(packed-tags cols))))
+                (if (equal mvc_why "")
+                  (result/Ok (,(mksym "make-" n) ,@(gen-packed-reads cols 'mvc_s 'mvc_p 0)))
+                  (result/Err mvc_why)))))
         (def ,(mksym n "-permit-create") ((mvc_raw exp.mvc.core/RawParams))
             -> (result/Result exp.mvc.core/PermittedParams exp.mvc.core/ParamErr)
           (exp.mvc.schema/mvc__permit mvc_raw (list ,@(permitted-names cols 'create))))

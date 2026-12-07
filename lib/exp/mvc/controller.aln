@@ -4,7 +4,7 @@
     mvc-safe-local-redirect-p redirect-to redirect-with-flash redirect-external-allowlisted
     mvc__negotiate mvc__vary-accept MvcDispatchCfg make-mvcdispatchcfg mvcdispatchcfg-session
     PreVerified preverified-subject preverified-session mvc-pre-verify-bearer mvc-pre-verify-session
-    mvc-dispatch-pure mvc-dispatch-pure-pre)
+    mvc-dispatch-pure mvc-dispatch-pure-pre mvc-dispatch-pure-pre-checked)
   (import result :as res)
   (import exp.mvc.core :as core)
   (import exp.mvc.types :as mvc)
@@ -149,7 +149,11 @@
       (not (equal principal "")) principal (wt/reqenv-tenant env)))
 
   (def- set-cookie-p ((hs (list (pair str str)))) -> bool
-    (and (not (null hs)) (or (equal (wt/ascii-lower (car (car hs))) "set-cookie") (set-cookie-p (cdr hs)))))
+    (and (not (null hs))
+         (let ((k (car (car hs))))
+           (or (and (fx= (len k) 10)
+                    (or (equal k "set-cookie") (equal k "Set-Cookie") (equal (wt/ascii-lower k) "set-cookie")))
+               (set-cookie-p (cdr hs))))))
 
   ;; Enforce the identity boundary even when an action forgets to rotate its session.
   (def- seal-action-session ((w wt/WebResp) (cfg sess/SessionCfg) (ctx mvc/MvcCtx) (nonce str)
@@ -165,8 +169,20 @@
            ((res/Ok header) (wt/resp-with-header w "Set-Cookie" header))
            ((res/Err _) (wt/resp-text 500 "Session could not be sealed")))))))
 
+  ;; True iff sliding expiry needs refresh: skips redundant re-seals when existing cookie-exp is already within
+  ;; min(30s, max-age/4) of the new target expiry (still refreshes whenever time advances past threshold).
+  (def- sliding-needs-renew-p ((cfg sess/SessionCfg) (s mvc/SessionData) (now i64) (cookie-exp i64)) -> bool
+    (if (fx<= cookie-exp 0) t
+      (let* ((ma (mw/cookiecfg-max-age (sess/sessioncfg-cookie cfg)))
+             (abs-left (fx- (mvc/sessiondata-abs-exp s) now))
+             (age (if (fx< abs-left ma) abs-left ma))
+             (target (fx+ now age))
+             (q (fx/ ma 4))
+             (thresh (cond ((fx>= q 30) 30) ((fx>= q 1) q) (t 1))))
+        (fx>= (fx- target cookie-exp) thresh))))
+
   ;; Own all session cookie writes and preserve the flash and expiry policies.
-  (def- finish-action ((r mvc/MvcResp) (cfg sess/SessionCfg) (ctx mvc/MvcCtx) (nonce str)) -> wt/WebResp
+  (def- finish-action ((r mvc/MvcResp) (cfg sess/SessionCfg) (ctx mvc/MvcCtx) (nonce str) (cookie-exp i64)) -> wt/WebResp
     (let ((w (mvc/mvcresp-web r)))
       (cond
         ((or (set-cookie-p (wt/webresp-headers w)) (set-cookie-p (wt/webresp-trailers w)))
@@ -178,10 +194,11 @@
                 (has-flash (match flash ((mvc/FlashNone) nil) (_ t)))
                 (method (wt/webreq-method (mvc/mvcctx-req ctx)))
                 (consume (and (equal method "GET") (match (mvc/sessiondata-flash original) ((mvc/FlashNone) nil) (_ t))))
-                ;; Renew the sliding window on successful activity, but never move the absolute deadline.
+                (now (wt/reqenv-now-unix (mvc/mvcctx-env ctx)))
+                ;; Renew the sliding window on successful activity when expiry moved past threshold, never moving abs-exp.
                 (renew (and (not (equal (mvc/sessiondata-sid original) "")) (not (equal method "HEAD"))
-                         (not (equal method "OPTIONS")) (fx< (wt/webresp-status w) 400)))
-                (now (wt/reqenv-now-unix (mvc/mvcctx-env ctx))))
+                         (not (equal method "OPTIONS")) (fx< (wt/webresp-status w) 400)
+                         (sliding-needs-renew-p cfg original now cookie-exp))))
            (if (or (not (null out)) has-flash consume renew (mvc/sessiondata-dirty s))
              (let ((next (mvc/make-sessiondata (mvc/sessiondata-sid s) (mvc/sessiondata-uid s) (mvc/sessiondata-epoch s)
                            (mvc/sessiondata-abs-exp s) (if has-flash flash (if consume (mvc/FlashNone) (mvc/sessiondata-flash s))) t)))
@@ -191,31 +208,42 @@
   (def- mutating-p ((method str)) -> bool (not (mw/csrf-safe-method-p method)))
   (def- form-kind-p ((kind sym)) -> bool (or (eq kind 'form) (eq kind 'multipart)))
 
-  ;; Pre-body state: effective method, parsed body, session read by the cheap gate, and the bearer subject the
-  ;; shell already verified for this exact request (nil when the controller must verify it).
-  (struct PreBody (method str) (body core/RawParams) (session (? mvc/SessionData)) (subject (? str)))
+  ;; Pre-body state: effective method, cached body kind, parsed body, origin-checked proof, pre-read session, cookie-exp, and bearer subject.
+  (struct PreBody (method str) (body-kind sym) (body core/RawParams) (origin-ok bool)
+    (session (? mvc/SessionData)) (cookie-exp i64) (subject (? str)))
+
+  ;; Parse body bytes directly using precomputed kind (avoids rescanning Content-Type header).
+  (def- parse-body-with-kind ((req wt/WebReq) (kind sym)) -> (res/Result core/RawParams core/ParamErr)
+    (let ((data (match (wt/webreq-body req) ((wt/ReqBytes s) s) ((wt/ReqEmpty) ""))))
+      (case kind
+        (form (params/params-parse-form data))
+        (multipart (params/params-parse-multipart (or (wt/req-header-get req "content-type") "") data))
+        (json (params/params-parse-body req))
+        (else (res/Ok (core/rawparams-empty))))))
 
   ;; Session writes with a recognized media type must clear the cheap origin/cookie gate before any parser runs.
   ;; pre is a session the shell's own pre-body gate already opened from this request's cookie at the same clock.
-  (def- pre-body ((cfg sess/SessionCfg) (req wt/WebReq) (mode sym) (now i64) (subject (? str)) (pre (? mvc/SessionData)))
-      -> (res/Result PreBody wt/WebResp)
+  (def- pre-body ((cfg sess/SessionCfg) (req wt/WebReq) (mode sym) (now i64) (subject (? str))
+                  (pre (? (pair i64 mvc/SessionData)))) -> (res/Result PreBody wt/WebResp)
     (let ((m (wt/webreq-method req)))
-      (cond
-        ((or (eq mode 'bearer) (not (mutating-p m)) (equal m "TRACE") (eq (params/params-body-kind req) 'other))
-         (res/Ok (make-prebody m (core/rawparams-empty) nil (if (eq mode 'bearer) subject nil))))
-        ((not (sess/session-origin-ok-p req (sess/sessioncfg-origin cfg)))
-         (res/Err (wt/resp-text 403 "Forbidden")))
-        (t
-         (match (if (null pre) (sess/session-read (sess/sessioncfg-cookie cfg) req now) (res/Ok pre))
-           ((res/Err _) (res/Err (wt/resp-text 403 "Forbidden")))
-           ((res/Ok s)
-            (if (null s) (res/Err (wt/resp-text 403 "Session required"))
-              (match (params/params-parse-body req)
-                ((res/Err e) (res/Err (parameter-error e)))
-                ((res/Ok body)
-                 (match (params/params-effective-method mode m (params/params-body-kind req) body)
-                   ((res/Err e) (res/Err (parameter-error e)))
-                   ((res/Ok method) (res/Ok (make-prebody method body s nil)))))))))))))
+      (if (or (eq mode 'bearer) (not (mutating-p m)) (equal m "TRACE"))
+        (res/Ok (make-prebody m 'other (core/rawparams-empty) nil nil 0 (if (eq mode 'bearer) subject nil)))
+        (let ((kind (params/params-body-kind req)))
+          (cond
+            ((eq kind 'other) (res/Ok (make-prebody m 'other (core/rawparams-empty) nil nil 0 nil)))
+            ((and (null pre) (not (sess/session-origin-ok-p req (sess/sessioncfg-origin cfg))))
+             (res/Err (wt/resp-text 403 "Forbidden")))
+            (t
+             (match (if (null pre) (sess/session-read-with-exp (sess/sessioncfg-cookie cfg) req now) (res/Ok pre))
+               ((res/Err _) (res/Err (wt/resp-text 403 "Forbidden")))
+               ((res/Ok pr)
+                (if (null pr) (res/Err (wt/resp-text 403 "Session required"))
+                  (match (parse-body-with-kind req kind)
+                    ((res/Err e) (res/Err (parameter-error e)))
+                    ((res/Ok body)
+                     (match (params/params-effective-method mode m kind body)
+                       ((res/Err e) (res/Err (parameter-error e)))
+                       ((res/Ok method) (res/Ok (make-prebody method kind body t (cdr pr) (car pr) nil)))))))))))))))
 
   (def- bearer-subject ((cfg MvcDispatchCfg) (req wt/WebReq) (now i64)) -> (res/Result str str)
     (let ((profile (mvcdispatchcfg-jwt cfg)) (hdr (wt/req-header-get req "authorization")))
@@ -243,17 +271,23 @@
       ((res/Ok s) (res/Ok s))
       ((res/Err _) (res/Err (wt/WebErrInternal "Session could not be started")))))
 
-  ;; Never synthesize an anonymous session to authorize a mutation.
-  (def- read-session ((cfg sess/SessionCfg) (req wt/WebReq) (entropy mvc/MvcEntropy) (p PreBody) (now i64)) -> (res/Result mvc/SessionData wt/WebErr)
+  ;; Never synthesize an anonymous session to authorize a mutation. Returns (cookie-exp . SessionData).
+  (def- read-session ((cfg sess/SessionCfg) (req wt/WebReq) (entropy mvc/MvcEntropy) (p PreBody) (now i64))
+      -> (res/Result (pair i64 mvc/SessionData) wt/WebErr)
     (let* ((pre (prebody-session p))
            (safe (not (or (mutating-p (wt/webreq-method req)) (mutating-p (prebody-method p)))))
-           (cached (if (null pre) (sess/session-read (sess/sessioncfg-cookie cfg) req now) (res/Ok pre)))
-           (old (match cached ((res/Ok s) s) ((res/Err _) nil))))
+           (cached (if (null pre)
+                     (sess/session-read-with-exp (sess/sessioncfg-cookie cfg) req now)
+                     (res/Ok (cons (prebody-cookie-exp p) pre))))
+           (old (match cached ((res/Ok pr) pr) ((res/Err _) nil))))
       (cond
         ((not (null old)) (res/Ok old))
         ((not safe) (res/Err (wt/WebErrForbidden "Session required")))
-        ((equal (wt/webreq-method req) "GET") (start-anonymous cfg entropy now))
-        (t (res/Ok (mvc/make-sessiondata "" 0 0 0 (mvc/FlashNone) nil))))))
+        ((equal (wt/webreq-method req) "GET")
+         (match (start-anonymous cfg entropy now)
+           ((res/Err e) (res/Err e))
+           ((res/Ok s) (res/Ok (cons 0 s)))))
+        (t (res/Ok (cons 0 (mvc/make-sessiondata "" 0 0 0 (mvc/FlashNone) nil)))))))
 
   ;; Keep the action's principal, session and rendered CSRF token in sync.
   (def- ready-session-context ((cfg sess/SessionCfg) (ctx mvc/MvcCtx) (s mvc/SessionData)
@@ -274,7 +308,7 @@
          (ready-session-context cfg ctx s nil)))))
 
   ;; Only an authoritative rejection can recover anonymously, and only for safe requests.
-  (def- (session-context !e) ((cfg MvcDispatchCfg) (ctx mvc/MvcCtx)
+  (def- (session-context !e) ((cfg MvcDispatchCfg) (ctx mvc/MvcCtx) (p PreBody)
       (lookup (fn (mvc/SessionData) (res/Result mvc/AuthUser wt/WebErr) !e))) -> (res/Result mvc/MvcCtx wt/WebErr) !e
     (let* ((req (mvc/mvcctx-req ctx)) (cfg-s (mvcdispatchcfg-session cfg)) (s (mvc/mvcctx-session ctx))
            (mut (or (mutating-p (wt/webreq-method req)) (mutating-p (mvc/mvcctx-effective-method ctx)))))
@@ -284,11 +318,16 @@
            ((wt/WebErrForbidden _) (if mut (res/Err e) (recover-session-context cfg-s ctx)))
            (_ (res/Err e))))
         ((res/Ok user)
-         (let* ((form (if (form-kind-p (params/params-body-kind req)) (mvc/mvcctx-body-params ctx) (core/rawparams-empty)))
-                (gate (if mut (sess/session-csrf-check cfg-s s req form) (res/Ok t))))
-           (match gate
-             ((res/Err e) (res/Err e))
-             ((res/Ok _) (ready-session-context cfg-s ctx s user))))))))
+         (if (not mut)
+           (ready-session-context cfg-s ctx s user)
+           (let ((form (if (form-kind-p (prebody-body-kind p)) (mvc/mvcctx-body-params ctx) (core/rawparams-empty))))
+             (match (sess/session-csrf-check-and-remask cfg-s s req form (mvc/mvcctx-entropy ctx) (prebody-origin-ok p))
+               ((res/Err e) (res/Err e))
+               ((res/Ok fresh-csrf)
+                (let* ((env (with-env (mvc/mvcctx-env ctx) (mvc/mvcctx-entropy ctx)
+                              (if (null user) "" (str (mvc/authuser-id user)))))
+                       (ready (mvc/mvcctx-with-env (mvc/mvcctx-with-user (mvc/mvcctx-with-session ctx s) user) env)))
+                  (res/Ok (mvc/mvcctx-with-csrf-token ready fresh-csrf)))))))))))
 
   (def- (dispatch-hit !e) ((cfg MvcDispatchCfg) (ctx mvc/MvcCtx) (p PreBody) (nonce str)
       (lookup (fn (mvc/SessionData) (res/Result mvc/AuthUser wt/WebErr) !e))
@@ -300,18 +339,20 @@
         (match (if (null verified) (bearer-subject cfg req now) (res/Ok verified))
           ((res/Err _) (wt/resp-with-header (wt/resp-text 401 "Unauthorized") "WWW-Authenticate" "Bearer"))
           ((res/Ok subject)
-           (match (params/params-parse-body req)
+           (match (match (wt/webreq-body req)
+                    ((wt/ReqEmpty) (res/Ok (core/rawparams-empty)))
+                    (_ (params/params-parse-body req)))
              ((res/Err e) (parameter-error e))
              ((res/Ok body)
               (let ((ready (mvc/make-mvcctx req (with-env env entropy subject) entropy policy (prebody-method p)
                              (mvc/mvcctx-path-params ctx) (mvc/mvcctx-query-params ctx) body (mvc/mvcctx-session ctx) nil "")))
-                (finish-action (funcall action rid ready) s-cfg ready nonce))))))
+                (finish-action (funcall action rid ready) s-cfg ready nonce 0))))))
         (match (read-session s-cfg req entropy p now)
           ((res/Err e) (web-error e))
-          ((res/Ok session)
-           (match (session-context cfg (mvc/mvcctx-with-session ctx session) lookup)
+          ((res/Ok spr)
+           (match (session-context cfg (mvc/mvcctx-with-session ctx (cdr spr)) p lookup)
              ((res/Err e) (web-error e))
-             ((res/Ok ready) (finish-action (funcall action rid ready) s-cfg ready nonce))))))))
+             ((res/Ok ready) (finish-action (funcall action rid ready) s-cfg ready nonce (car spr)))))))))
 
   (def- (match-request !e) ((cfg MvcDispatchCfg) (table routes/MvcRoutes) (req wt/WebReq) (env wt/ReqEnv)
       (entropy mvc/MvcEntropy) (nonce str) (mode sym) (p PreBody)
@@ -330,23 +371,34 @@
                          (mvc/make-sessiondata "" 0 0 0 (mvc/FlashNone) nil) nil "")))
               (dispatch-hit cfg ctx p nonce lookup action))))))))
 
-  ;; Opaque unforgeable proof that the bearer token or session cookie for (cfg, method, path, creds, now)
+  ;; Opaque unforgeable proof that the bearer token or session cookie for (cfg, method, path, hdrs/creds, now)
   ;; was verified under cfg. make-preverified is intentionally unexported so no external module can forge credentials.
-  (struct PreVerified (cfg MvcDispatchCfg) (subject (? str)) (session (? mvc/SessionData))
-    (method str) (path str) (cred str) (now i64))
+  (struct PreVerified (cfg MvcDispatchCfg) (subject (? str)) (session (? mvc/SessionData)) (cookie-exp i64)
+    (method str) (path str) (hdrs (list (pair str str))) (cred str) (now i64))
+
+  ;; Canonical snapshot of every Cookie header on req (zero list/string-join allocation for 0 or 1 Cookie header).
+  (def- scan-cookie-hdrs ((hs (list (pair str str))) (first (? str)) (extra (list str))) -> str
+    (if (null hs)
+      (cond ((null first) "") ((null extra) first) (t (string-join (cons first (reverse extra)) "\n")))
+      (let ((k (car (car hs))))
+        (if (and (fx= (len k) 6) (or (equal k "cookie") (and (not (equal k "origin")) (not (equal k "accept")) (equal (wt/ascii-lower k) "cookie"))))
+          (if (null first)
+            (scan-cookie-hdrs (cdr hs) (cdr (car hs)) nil)
+            (scan-cookie-hdrs (cdr hs) first (cons (cdr (car hs)) extra)))
+          (scan-cookie-hdrs (cdr hs) first extra)))))
 
   ;; Canonical snapshot of every Cookie header on req (matching mw/req-cookie-get's scan of all Cookie headers).
   (def- all-cookie-hdrs ((req wt/WebReq)) -> str
-    (string-join (wt/req-headers-all req "cookie") "\n"))
+    (scan-cookie-hdrs (wt/webreq-headers req) nil nil))
 
   ;; Verify a bearer JWT once under cfg, returning an unforgeable PreVerified token bound to cfg, req and now.
   (def mvc-pre-verify-bearer ((cfg MvcDispatchCfg) (req wt/WebReq) (now i64)) -> (? PreVerified)
     (let* ((headers (wt/req-headers-all req "authorization")) (h (or (car headers) ""))
            (profile (mvcdispatchcfg-jwt cfg)))
       (if (and (not (null profile)) (null (cdr headers)) (fx> (len h) 7)
-               (equal (wt/ascii-lower (sub h 0 7)) "bearer "))
+               (or (string-eq-at h 0 "Bearer ") (equal (wt/ascii-lower (sub h 0 7)) "bearer ")))
         (match (mw/jwt-profile-verify profile (sub h 7 (len h)) now)
-          ((res/Ok uid) (make-preverified cfg uid nil (wt/webreq-method req) (wt/webreq-path req) h now))
+          ((res/Ok uid) (make-preverified cfg uid nil 0 (wt/webreq-method req) (wt/webreq-path req) (wt/webreq-headers req) h now))
           ((res/Err _) nil))
         nil)))
 
@@ -356,36 +408,54 @@
     (let ((s-cfg (mvcdispatchcfg-session cfg)))
       (if (not (sess/session-origin-ok-p req (sess/sessioncfg-origin s-cfg)))
         (res/Err (wt/resp-text 403 "Forbidden"))
-        (match (sess/session-read (sess/sessioncfg-cookie s-cfg) req now)
-          ((res/Ok s)
-           (if (null s)
+        (match (sess/session-read-with-exp (sess/sessioncfg-cookie s-cfg) req now)
+          ((res/Ok pr)
+           (if (null pr)
              (res/Err (wt/resp-text 403 "Session required"))
-             (res/Ok (make-preverified cfg nil s (wt/webreq-method req) (wt/webreq-path req)
-                       (all-cookie-hdrs req) now))))
+             (res/Ok (make-preverified cfg nil (cdr pr) (car pr) (wt/webreq-method req) (wt/webreq-path req)
+                       (wt/webreq-headers req) "" now))))
           (_ (res/Err (wt/resp-text 403 "Session required")))))))
 
   ;; Extract a matching pre-verified bearer subject only when pv binds to this exact cfg, req and now.
   (def- pv-bearer-for ((cfg MvcDispatchCfg) (pv (? PreVerified)) (req wt/WebReq) (now i64)) -> (? str)
-    (if (or (null pv) (null (preverified-subject pv))) nil
-      (let* ((headers (wt/req-headers-all req "authorization")) (h (or (car headers) "")))
-        (if (and (or (eq (preverified-cfg pv) cfg) (equal (preverified-cfg pv) cfg))
-                 (null (cdr headers)) (fx= (preverified-now pv) now)
-                 (equal (preverified-method pv) (wt/webreq-method req))
-                 (equal (preverified-path pv) (wt/webreq-path req))
-                 (equal (preverified-cred pv) h))
-          (preverified-subject pv) nil))))
-
-  ;; Extract a matching pre-verified session only when pv binds to this exact cfg, req and now.
-  (def- pv-session-for ((cfg MvcDispatchCfg) (pv (? PreVerified)) (req wt/WebReq) (now i64)) -> (? mvc/SessionData)
     (cond
-      ((or (null pv) (null (preverified-session pv))) nil)
+      ((or (null pv) (null (preverified-subject pv))) nil)
       ((and (or (eq (preverified-cfg pv) cfg) (equal (preverified-cfg pv) cfg))
             (fx= (preverified-now pv) now)
             (equal (preverified-method pv) (wt/webreq-method req))
             (equal (preverified-path pv) (wt/webreq-path req))
-            (equal (preverified-cred pv) (all-cookie-hdrs req)))
-       (preverified-session pv))
+            (or (eq (preverified-hdrs pv) (wt/webreq-headers req))
+                (equal (preverified-hdrs pv) (wt/webreq-headers req))))
+       (preverified-subject pv))
       (t nil)))
+
+  ;; Extract a matching pre-verified (cookie-exp . session) only when pv binds to this exact cfg, req and now.
+  (def- pv-session-for ((cfg MvcDispatchCfg) (pv (? PreVerified)) (req wt/WebReq) (now i64)) -> (? (pair i64 mvc/SessionData))
+    (if (null pv) nil
+      (let ((s (preverified-session pv)))
+        (if (and (not (null s))
+                 (or (eq (preverified-cfg pv) cfg) (equal (preverified-cfg pv) cfg))
+                 (fx= (preverified-now pv) now)
+                 (equal (preverified-method pv) (wt/webreq-method req))
+                 (equal (preverified-path pv) (wt/webreq-path req))
+                 (or (eq (preverified-hdrs pv) (wt/webreq-headers req))
+                     (equal (preverified-hdrs pv) (wt/webreq-headers req))))
+          (cons (preverified-cookie-exp pv) s)
+          nil))))
+
+  ;; Core authoritative pipeline assuming caller (exp.mvc.app preflight) already validated params-check-headers on req.
+  (def (mvc-dispatch-pure-pre-checked !e) ((cfg MvcDispatchCfg) (table routes/MvcRoutes) (req wt/WebReq) (env wt/ReqEnv)
+      (entropy mvc/MvcEntropy) (nonce str) (pv (? PreVerified))
+      (lookup (fn (mvc/SessionData) (res/Result mvc/AuthUser wt/WebErr) !e))
+      (action (fn (i64 mvc/MvcCtx) mvc/MvcResp !e))) -> wt/WebResp !e
+    (let* ((now (wt/reqenv-now-unix env))
+           (mode (routes/bearer-scope-lookup (routes/mvcroutes-scopes table) (wt/webreq-path req)))
+           (subject (pv-bearer-for cfg pv req now))
+           (pre (pv-session-for cfg pv req now))
+           (r (match (pre-body (mvcdispatchcfg-session cfg) req mode now subject pre)
+                ((res/Err early) early)
+                ((res/Ok p) (match-request cfg table req env entropy nonce mode p lookup action)))))
+      (private-response r req mode)))
 
   ;; The authoritative pipeline accepting an optional unforgeable PreVerified token minted by this module for cfg,
   ;; req and env.now-unix (avoiding duplicate JWT HMAC or cookie AEAD verification while staying unforgeable).
@@ -395,15 +465,7 @@
       (action (fn (i64 mvc/MvcCtx) mvc/MvcResp !e))) -> wt/WebResp !e
     (match (params/params-check-headers req)
       ((res/Err e) (private-response (parameter-error e) req 'session))
-      ((res/Ok _)
-       (let* ((now (wt/reqenv-now-unix env))
-              (mode (routes/bearer-scope-lookup (routes/mvcroutes-scopes table) (wt/webreq-path req)))
-              (subject (pv-bearer-for cfg pv req now))
-              (pre (pv-session-for cfg pv req now))
-              (r (match (pre-body (mvcdispatchcfg-session cfg) req mode now subject pre)
-                   ((res/Err early) early)
-                   ((res/Ok p) (match-request cfg table req env entropy nonce mode p lookup action)))))
-         (private-response r req mode)))))
+      ((res/Ok _) (mvc-dispatch-pure-pre-checked cfg table req env entropy nonce pv lookup action))))
 
   ;; The authoritative request pipeline; every credential is verified here.
   (def (mvc-dispatch-pure !e) ((cfg MvcDispatchCfg) (table routes/MvcRoutes) (req wt/WebReq) (env wt/ReqEnv)
