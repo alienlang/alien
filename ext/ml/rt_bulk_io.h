@@ -863,6 +863,15 @@ static CUresult rt_bulk_cuda_batch(RtState *st, const RtBulkBatch *b, uint8_t *b
     return synced == CUDA_SUCCESS ? r : synced;
 }
 
+/* A small upload returns with its copies still queued on the compute stream, and bulk validation
+ * looks targets up without stamping them. Stamp them now, so an UPLOAD_MULTI_INTO_ARENA_OVERLAP
+ * of the same slot fences on that stream instead of landing first and being overwritten later. */
+static void rt_bulk_note_queued(RtState *st, const RtBulkBatch *b) {
+    uint64_t ep = st->comp_epoch ? st->comp_epoch : 1u;
+    for (size_t i = 0; i < b->count; ++i)
+        if (b->entries[i].bytes) b->entries[i].slot->last_use_epoch = ep;
+}
+
 /* Pageable HtoD can return after the driver stages the bytes, before device DMA finishes.
  * Join the legacy stream before handing tensors back to a different, non-blocking stream. */
 static bool rt_bulk_join_pageable_upload(RtState *st) {
@@ -890,7 +899,10 @@ static const char *rt_bulk_copy(RtState *st, RtBulkBatch *b, uint8_t *buf, bool 
         /* Once the client has created user streams, another stream may read the tensors next with no
          * ordering against this one: keep the joined contract there (one sync, still no staging).
          * Internal copy streams (h2d_stream/d2h_stream) do not force small uploads to sync. */
-        if (r == CUDA_SUCCESS && (!st->has_user_streams || !queued || rt_cuda_sync(st) == CUDA_SUCCESS)) return NULL;
+        if (r == CUDA_SUCCESS && (!st->has_user_streams || !queued || rt_cuda_sync(st) == CUDA_SUCCESS)) {
+            if (queued && !st->has_user_streams) rt_bulk_note_queued(st, b);
+            return NULL;
+        }
         if (r == CUDA_SUCCESS) return "ERR_SESSION_POISONED bulk small upload join failed";
         bool joined = !queued || rt_cuda_sync(st) == CUDA_SUCCESS;
         if (!joined || (into && queued) || !rt_bulk_cuda_rejected(r)) st->poisoned = true;
