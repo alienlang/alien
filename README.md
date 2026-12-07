@@ -39,7 +39,7 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
   </a>
 </p>
 
-- **Replaces:** C/C++, Rust, Go, Erlang, Python, Node.js ([Details, code & benchmarks](#1-language) · [Intro](docs/language-intro.md) · [Guide](docs/language-guide.md))
+- **Alternative to:** C/C++, Rust, Go, Erlang, Python, Node.js ([Details, code & benchmarks](#1-language) · [Intro](docs/language-intro.md) · [Guide](docs/language-guide.md))
 - **Highlights:**
   - **10.5x-56.6x** faster compiles (**~41 ms** cold, **1.8x** Go); **1.3x-5.9x** faster native speed than C `-O2` & Rust `-O`.
   - **355-384 KB** static binaries (**15x** smaller than Go, **28x** smaller than Rust); **0** static hazards (vs **146** Rust, **968** C11).
@@ -55,7 +55,7 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
   </a>
 </p>
 
-- **Replaces:** SQLite, LMDB, RocksDB, Valkey, `hnswlib`, FTS5 ([Details, code & benchmarks](#2-database-aliendb) · [Guide](docs/ALIEN-DB-GUIDE.md))
+- **Alternative to:** SQLite, LMDB, RocksDB, Valkey, `hnswlib`, FTS5 ([Details, code & benchmarks](#2-database-aliendb) · [Guide](docs/ALIEN-DB-GUIDE.md))
 - **Highlights:**
   - AlienQL-only embedded & distributed engine; **1.6x-1.7x** PostgreSQL 17.2 TPCB throughput (**14,323 TPS** with `fsync`).
   - **2.5x-17x** faster embedded lookups & scans than RocksDB/SQLite3/LMDB (**7.7x** DuckDB on 1M agg, **48x-66x** `sql.js` in Wasm).
@@ -71,7 +71,7 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
   </a>
 </p>
 
-- **Replaces:** Go `net/http`, Node.js, Nginx, gRPC ([Details, code & benchmarks](#3-web-alienweb) · [Web Guide](docs/ALIEN-WEB-GUIDE.md) · [MVC Guide](docs/ALIEN-MVC-GUIDE.md))
+- **Alternative to:** Go `net/http`, Node.js, Nginx, gRPC ([Details, code & benchmarks](#3-web-alienweb) · [Web Guide](docs/ALIEN-WEB-GUIDE.md) · [MVC Guide](docs/ALIEN-MVC-GUIDE.md))
 - **Highlights:**
   - **474.6k req/s** JSON API (**2.21x** Go, **3.66x** Node) and **574.8k RPC/s** (**4.1%** faster than C, **1.17x** Go).
   - **110.4k pages/s** SSR (**1.23x** C, **18.0x** Go); AlienMVC app in **211 LOC** (**2.4x-2.5x** smaller than Go/Raw).
@@ -86,7 +86,7 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
   </a>
 </p>
 
-- **Replaces:** SwiftUI, Android SDK/Compose, React Native ([Details, code & live GIF](#4-mobile-alientouch) · [Guide](docs/TOUCH.md) · [Examples](examples/touch/README.md))
+- **Alternative to:** SwiftUI, Android SDK/Compose, React Native ([Details, code & live GIF](#4-mobile-alientouch) · [Guide](docs/TOUCH.md) · [Examples](examples/touch/README.md))
 - **Highlights:**
   - **0.17 ms** iOS / **0.33 ms** Android frames (**49x** / **25x** under the **8.33 ms** 120 Hz budget).
   - **108x** faster iOS & **234x** faster Android live edits with preserved state.
@@ -101,7 +101,7 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
   </a>
 </p>
 
-- **Replaces:** PyTorch, Triton, CUDA C++, NCCL glue ([Details, code & benchmarks](#5-machine-learning-alien-ml) · [Guide](docs/ML-GUIDE.md))
+- **Alternative to:** PyTorch, Triton, CUDA C++, NCCL glue ([Details, code & benchmarks](#5-machine-learning-alien-ml) · [Guide](docs/ML-GUIDE.md))
 - **Highlights:**
   - Up to **4.18x** faster than PyTorch `gpt-fast` on A100-80GB Llama-3 inference (**0** PyTorch wins); **1.05x-3.70x** on 4xA100 TP2/TP4.
   - **1.75x-2.58x** faster CPU GEMM/training/KV decode, **589x-14,495x** faster graph compile, and **352** Lean proofs.
@@ -116,7 +116,7 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
   </a>
 </p>
 
-- **Replaces:** DuckDB, ClickHouse, Polars, DataFusion ([Details, code & benchmarks](#6-data-warehouse-aliendw) · [Guide](docs/ALIEN-DW-GUIDE.md))
+- **Alternative to:** DuckDB, ClickHouse, Polars, DataFusion ([Details, code & benchmarks](#6-data-warehouse-aliendw) · [Guide](docs/ALIEN-DW-GUIDE.md))
 - **Highlights:**
   - AlienQL-only lakehouse: **2.0x-56x** faster Core OLAP and **3.6x-460x** faster Parquet metadata (**0.227 ms**).
   - Faster 22-query TPC-H SF1 than DuckDB (**1,180 ms** vs `1,258 ms`); **101.8 KiB** `AlienDW-Lite` Wasm (**344x** smaller than DuckDB-Wasm).
@@ -132,7 +132,7 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
   </a>
 </p>
 
-- **Replaces:** C microkernels, Go/Node IPC glue, POSIX ambient authority ([Details, code & benchmarks](#7-operating-system-alienos) · [API](docs/ALIEN-OS-API.md) · [Boot](docs/ALIEN-OS-BOOT.md) · [Formal](docs/ALIEN-OS-FORMAL.md))
+- **Alternative to:** C microkernels, Go/Node IPC glue, POSIX ambient authority ([Details, code & benchmarks](#7-operating-system-alienos) · [API](docs/ALIEN-OS-API.md) · [Boot](docs/ALIEN-OS-BOOT.md) · [Formal](docs/ALIEN-OS-FORMAL.md))
 - **Highlights:**
   - Early-stage capability microkernel: up to **8.4%** faster `/dev/kvm` Ring-0 syscalls than GCC `-O3` (**0.916x-0.998x**); CR3+PCID IPC **10.1x** Linux.
   - **1,000** KVM domains ready in **23.7 ms** (**6.18x** Linux `146.1 ms`); **203.5 us** warm KVM reset (**1.96x** `posix_spawn`, **7.40x** `unshare`).
@@ -148,7 +148,7 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
   </a>
 </p>
 
-- **Replaces:** Chromium/Blink, WebKit, ambient-authority JS runtimes ([Details, code & benchmarks](#8-browser-alienbrowser) · [Guide](docs/ALIEN-BROWSER-GUIDE.md) · [Benchmarks](bench/browser/README.md) · [Demos](examples/alien_browser/README.md))
+- **Alternative to:** Chromium/Blink, WebKit, ambient-authority JS runtimes ([Details, code & benchmarks](#8-browser-alienbrowser) · [Guide](docs/ALIEN-BROWSER-GUIDE.md) · [Benchmarks](bench/browser/README.md) · [Demos](examples/alien_browser/README.md))
 - **Highlights:**
   - Early-stage capability-isolated AML + Legacy Web engine; **168 us** 720p paint (**5,952 FPS**, **1.36x** C11 `-O3`, **1.73x** Rust `-O3`, **10.0x** V8).
   - **13 us** dirty-tile (**2.23x-16.2x** faster), **354 us** cold first frame (**3.32x** faster than HTML5+CSS4), **167** public Lean 4 proofs.
