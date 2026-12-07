@@ -29,6 +29,10 @@
 (import exp.browser.a11y :as a11y)
 (import exp.browser.reader :as rdr)
 (import exp.browser.csp :as csp)
+(import exp.browser.storage :as bstor)
+(import exp.browser.aml_patch :as patch)
+(import exp.browser.browser_shell :as sh)
+(import exp.browser.net_cache :as nc)
 
 ;; Write byte string into caller linear-memory buffer; returns len or (-1 - len) if resize needed.
 (def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -154,7 +158,7 @@
             (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
            ((res/Ok bs1)
             (write-out (cat "{\"ok\":true,\"domains\":20,\"objects\":47,\"pool_slots\":8,\"recycled_slot\":\"tab-0\",\"next_nav_id\":"
-                            (str (ob/browserosstate-next-nav-id bs1)) ",\"lean4_theorems\":132}")
+                            (str (ob/browserosstate-next-nav-id bs1)) ",\"lean4_theorems\":167}")
                        out-buf out-cap))))))))
 
 ;; Compute bitmask of dirty 256x256 tiles between prev and next hash vectors (bit i = 1 iff tile i changed).
@@ -357,5 +361,101 @@
 (export-c "browser_find_in_page_json" browser-find-in-page-json
   ((in-ptr c-ptr) (in-len i64) (q-ptr c-ptr) (q-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
 
+;; Exercise live multi-tab BrowserShell (3 isolated tabs, AMLP1 patch, crash DRAIN_SLOT, PNG composite) -> JSON.
+(def browser-shell-demo-json ((out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (fx< out-cap 0) -1
+    (with-arena
+      (let* ((apol (sv/audit-default-policy))
+             (s0 (sh/shell-new 640 360 t apol))
+             (aml0 "(aml 1 (head (title \"Alpha\") (caps none) (theme (style p (bg #0e1116) (fg #e6edf3) (pad 8px)))) (view (page :style p (h1 \"Tab Alpha\") (p \"Isolated origin A\"))))")
+             (aml1 "(aml 1 (head (title \"Beta\") (caps none)) (view (page (h1 \"Tab Beta\") (p \"Will crash cleanly\"))))"))
+        (match (sh/shell-step s0 (sh/EvNavigateAml "https://alpha.alien.dev/" aml0 "" 100))
+          ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+          ((res/Ok s1)
+           (match (sh/shell-step s1 (sh/EvTabNew "Beta"))
+             ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+             ((res/Ok s2)
+              (match (sh/shell-step s2 (sh/EvNavigateAml "https://beta.alien.dev/" aml1 "" 101))
+                ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+                ((res/Ok s3)
+                 (match (sh/shell-step s3 (sh/EvTabCrash 1 "oom-sim"))
+                   ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+                   ((res/Ok s4)
+                    (match (sh/shell-step s4 (sh/EvTabSwitch 0))
+                      ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+                      ((res/Ok s5)
+                       (let ((png-len (match (sh/shell-render-png s5) ((res/Ok p) (len p)) ((res/Err _) 0))))
+                         (write-out (cat "{\"ok\":true,\"png_bytes\":" (str png-len)
+                                         ",\"shell\":" (sh/shell-status-json s5) "}")
+                                    out-buf out-cap))))))))))))))))
+
+;; Apply a live AMLP1 binary patch on an .aml document and verify incremental == full layout -> JSON.
+(def browser-apply-amlp1-json ((in-ptr any) (in-len i64) (txt-ptr any) (txt-len i64)
+                               (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< in-len 0) (fx< txt-len 0) (fx< out-cap 0) (fx> in-len 2097152) (fx> txt-len 1024)
+         (ffi-ptr-null? in-ptr) (ffi-ptr-null? txt-ptr)) -1)
+    (t
+     (with-arena
+       (let* ((src (ffi-read-str in-ptr in-len))
+              (ntxt (ffi-read-str txt-ptr txt-len))
+              (lims (lim/browser-default-limits))
+              (upol (u/url-default-policy)))
+         (match (ap/aml-parse-opts src lims)
+           ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+           ((res/Ok doc0)
+            (let* ((env (lay/default-layout-env 640 360))
+                   (bx0 (lay/layout-aml-doc doc0 env))
+                   (p0 (patch/make-amlpatch 1 2 (list (patch/PSetText (list 0 0) ntxt)))))
+              (match (patch/aml-patch-encode p0)
+                ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+                ((res/Ok pbin)
+                 (match (patch/aml-patch-apply-bin doc0 nil 1 pbin upol lims)
+                   ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+                   ((res/Ok app)
+                    (let* ((doc1 (patch/amlpatchapplied-doc app))
+                           (bx-inc (lay/layout-aml-doc-incremental doc0 env bx0 doc1 env))
+                           (bx-full (lay/layout-aml-doc doc1 env))
+                           (eq-ok (equal bx-inc bx-full)))
+                      (write-out (cat "{\"ok\":true,\"amlp1_bytes\":" (str (len pbin))
+                                      ",\"new_gen\":" (str (patch/amlpatchapplied-gen app))
+                                      ",\"incremental_eq_full\":" (if eq-ok "true" "false") "}")
+                                 out-buf out-cap))))))))))))))
+
+;; Exercise (top-site, origin) partitioned storage isolation & ALST1 CRC-32 snapshot round-trip -> JSON.
+(def browser-storage-roundtrip-json ((out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (fx< out-cap 0) -1
+    (with-arena
+      (let* ((oa (u/make-origin (vs/SCHEME-HTTPS) "https" "a.alien.dev" 443 nil))
+             (ob (u/make-origin (vs/SCHEME-HTTPS) "https" "b.alien.dev" 443 nil))
+             (s0 (bstor/storage-new)))
+        (match (bstor/storage-kv-set s0 oa oa (lim/CAP-STORAGE) 8192 "session" "v6-ok")
+          ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+          ((res/Ok s1)
+           (let* ((cross-nil (match (bstor/storage-kv-get s1 ob oa (lim/CAP-STORAGE) "session")
+                               ((res/Ok v) (null v)) ((res/Err _) nil)))
+                  (snap (bstor/make-storagesnapshot s1 (nc/http-cache-new 16 65536) (nc/cookie-jar-new))))
+             (match (bstor/storage-encode-snapshot snap)
+               ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+               ((res/Ok blob)
+                (match (bstor/storage-decode-snapshot blob)
+                  ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+                  ((res/Ok snap2)
+                   (let ((got (match (bstor/storage-kv-get (bstor/storagesnapshot-storage snap2) oa oa (lim/CAP-STORAGE) "session")
+                                ((res/Ok v) (if (null v) "" v)) ((res/Err _) ""))))
+                     (write-out (cat "{\"ok\":true,\"alst1_bytes\":" (str (len blob))
+                                     ",\"cross_site_isolated\":" (if cross-nil "true" "false")
+                                     ",\"restored_val\":" (json/quote-str got) "}")
+                                out-buf out-cap)))))))))))))
+
 (export-c "browser_audit_csp_json" browser-audit-csp-json
   ((hdr-ptr c-ptr) (hdr-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_shell_demo_json" browser-shell-demo-json
+  ((out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_apply_amlp1_json" browser-apply-amlp1-json
+  ((in-ptr c-ptr) (in-len i64) (txt-ptr c-ptr) (txt-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_storage_roundtrip_json" browser-storage-roundtrip-json
+  ((out-buf c-ptr) (out-cap i64)) -> i64)

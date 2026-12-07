@@ -9,7 +9,10 @@
           LegacyDoc make-legacydoc legacydoc-p
           legacydoc-title legacydoc-root legacydoc-styles legacydoc-scripts
           legacydoc-blocked-sinks legacydoc-external-urls legacydoc-raw-doc
-          legacy-parse-html legacy-safe-reader legacy-lower-to-aml-doc legacy-query-selector-all)
+          LegacyFormRequest make-legacyformrequest legacyformrequest-p
+          legacyformrequest-method legacyformrequest-url legacyformrequest-content-type legacyformrequest-body
+          legacy-parse-html legacy-safe-reader legacy-lower-to-aml-doc
+          legacy-query-selector-all legacy-form-build-request)
 
   (import result :as res)
   (import exp.html5 :as h5)
@@ -333,6 +336,97 @@
                              0 (list ":same-origin") (list ":same-origin") nil nil)))
                 (res/Ok (ast/make-amldoc 1 (ast/make-amlmeta (legacydoc-title ldoc) "en" "Legacy Tier-2")
                                          caps st-vec root nil 2))))))))))
+
+  ;; Pure mediated GET/POST form submission payload (validated against sec_url; zero ambient I/O).
+  (struct LegacyFormRequest
+    (method str)
+    (url str)
+    (content-type str)
+    (body str))
+
+  (def- hex-digit ((n i64)) -> i64
+    (if (fx< n 10) (fx+ 48 n) (fx+ 55 n)))
+
+  (def- form-url-enc-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (cond
+          ((or (and (fx>= b 48) (fx<= b 57))
+               (and (fx>= b 65) (fx<= b 90))
+               (and (fx>= b 97) (fx<= b 122))
+               (fx= b 45) (fx= b 46) (fx= b 95) (fx= b 126))
+           (form-url-enc-go s (fx+ i 1) n (strbuf-push-byte! sb b)))
+          ((fx= b 32)
+           (form-url-enc-go s (fx+ i 1) n (strbuf-push-byte! sb 43)))
+          (t
+           (let* (((s1 !strbuf) (strbuf-push-byte! sb 37))
+                  ((s2 !strbuf) (strbuf-push-byte! s1 (hex-digit (fxand (fxshr b 4) 15))))
+                  ((s3 !strbuf) (strbuf-push-byte! s2 (hex-digit (fxand b 15)))))
+             (form-url-enc-go s (fx+ i 1) n s3)))))))
+
+  (def- form-enc-pairs-go ((ps (list (pair str str))) (first bool) (cnt i64) (sb !strbuf) (cur-len i64))
+      -> (res/Result str str)
+    (cond
+      ((null ps) (res/Ok (strbuf-to-str sb)))
+      ((fx>= cnt 128) (res/Err "ERR_FORM_LIMIT: form exceeds 128 fields"))
+      (t
+       (let* ((kv (car ps))
+              (k (form-url-enc-go (car kv) 0 (len (car kv)) (strbuf-new (fx+ (len (car kv)) 8))))
+              (v (form-url-enc-go (cdr kv) 0 (len (cdr kv)) (strbuf-new (fx+ (len (cdr kv)) 8))))
+              (add-len (fx+ (if first 0 1) (fx+ (len k) (fx+ 1 (len v)))))
+              (next-len (fx+ cur-len add-len)))
+         (if (fx> next-len 65536)
+           (res/Err "ERR_FORM_LIMIT: encoded form body exceeds 64 KiB")
+           (let* (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 38)))
+                  ((s2 !strbuf) (strbuf-push-str! s1 k))
+                  ((s3 !strbuf) (strbuf-push-byte! s2 61))
+                  ((s4 !strbuf) (strbuf-push-str! s3 v)))
+             (form-enc-pairs-go (cdr ps) nil (fx+ cnt 1) s4 next-len)))))))
+
+  (def- find-char ((s str) (i i64) (n i64) (ch i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (byte s i) ch) i)
+      (t (find-char s (fx+ i 1) n ch))))
+
+  ;; Build a capability-checked, sec_url-validated, mixed-content-safe GET or POST form submission request.
+  (def legacy-form-build-request ((action-url str) (base-url u/SafeUrl) (raw-method str)
+                                  (fields (list (pair str str))) (pol u/UrlPolicy))
+      -> (res/Result LegacyFormRequest str)
+    (let* ((m-lo (bytes-ascii-downcase (trim-ascii raw-method)))
+           (meth (if (equal m-lo "post") "POST" "GET"))
+           (trimmed-act (trim-ascii action-url)))
+      (match (form-enc-pairs-go fields t 0 (strbuf-new 64) 0)
+        ((res/Err e) (res/Err e))
+        ((res/Ok encoded)
+         (let ((target (if (fx= (len trimmed-act) 0) (u/safeurl-canonical base-url) trimmed-act)))
+           (match (u/sec-url-resolve base-url target pol)
+             ((res/Err e) (res/Err (cat "ERR_FORM_URL: " e)))
+             ((res/Ok su)
+              (let ((sid (u/safeurl-scheme-id su))
+                    (base-sid (u/safeurl-scheme-id base-url)))
+                (cond
+                  ((not (or (fx= sid (vs/SCHEME-HTTPS)) (fx= sid (vs/SCHEME-HTTP)) (fx= sid (vs/SCHEME-AML))))
+                   (res/Err "ERR_FORM_SCHEME: form action scheme forbidden"))
+                  ((not (fx= (vs/sec-mixed-content-ok base-sid sid (if (u/urlpolicy-allow-http pol) 1 0)) 1))
+                   (res/Err "ERR_FORM_MIXED: HTTPS page cannot submit form to cleartext HTTP action"))
+                  ((equal meth "POST")
+                   (res/Ok (make-legacyformrequest "POST" (u/safeurl-canonical su)
+                             "application/x-www-form-urlencoded" encoded)))
+                  (t
+                   (let* ((canon (u/safeurl-canonical su))
+                          (hpos (find-char canon 0 (len canon) 35))
+                          (pre-frag (if (fx>= hpos 0) (sub canon 0 hpos) canon))
+                          (frag (if (fx>= hpos 0) (sub canon hpos (len canon)) ""))
+                          (qpos (find-char pre-frag 0 (len pre-frag) 63))
+                          (base-no-q (if (fx>= qpos 0) (sub pre-frag 0 qpos) pre-frag))
+                          (full-u (if (fx= (len encoded) 0)
+                                    (cat base-no-q frag)
+                                    (cat base-no-q "?" encoded frag))))
+                     (if (fx> (len full-u) 8192)
+                       (res/Err "ERR_FORM_LIMIT: GET form URL exceeds 8192 bytes")
+                       (res/Ok (make-legacyformrequest "GET" full-u "" ""))))))))))))))
 
   (def- join-strs ((xs (list str)) (sep str)) -> str
     (cond

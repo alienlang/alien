@@ -12,10 +12,13 @@
           jsdomnode-attrs jsdomnode-children
           JsRealm make-jsrealm jsrealm-p jsrealm-vars jsrealm-dom jsrealm-logs jsrealm-effects
           jsrealm-fuel-used jsrealm-heap-bytes jsrealm-dom-mutations jsrealm-listeners
-          js-realm-new js-exec-source js-dispatch-event js-query-selector js-query-selector-all js-val-to-str)
+          js-realm-new js-exec-source js-dispatch-event js-query-selector js-query-selector-all
+          js-val-to-str js-apply-storage-effects)
 
   (import result :as res)
   (import exp.browser.limits :as lim)
+  (import exp.browser.sec_url :as u)
+  (import exp.browser.storage :as bstor)
 
   ;; Sandboxed ES subset runtime value ADT.
   (data JsVal
@@ -426,12 +429,28 @@
                                        (jsrealm-listeners r1b))))
                              (StepOk (JUndef) (+ p1 1) r2))))))))
                  (other other)))
+              ;; Unary minus `-expr` (evaluates primary + postfix so `-a.length` works cleanly!)
+              ((and (equal kd "punc") (equal vl "-"))
+               (match (eval-primary toks (+ pos 1) r lims (+ depth 1))
+                 ((StepOk v p1 r1)
+                  (let ((nv (match v ((JNum x) (JNum (f64- 0.0 x))) (_ (JNum (f64/ 0.0 0.0))))))
+                    (StepOk nv p1 r1)))
+                 (other other)))
               ;; Array literal `[e1, e2, ...]`
               ((and (equal kd "punc") (equal vl "["))
                (eval-array-lit toks (+ pos 1) r lims (+ depth 1) nil))
               ;; Object literal `{k: v, ...}` (rejects __proto__/constructor/prototype keys)
               ((and (equal kd "punc") (equal vl "{"))
                (eval-obj-lit toks (+ pos 1) r lims (+ depth 1) (map)))
+              ;; Mediated localStorage.setItem(k, v) / removeItem(k) / getItem(k) -> staged pure JsEffect (CAP_STORAGE enforced by host!)
+              ((and (equal kd "id") (equal vl "localStorage") (tok-punc? toks (+ pos 1) ".")
+                    (kind-is? (tok-at toks (+ pos 2)) "id") (tok-punc? toks (+ pos 3) "("))
+               (eval-localstorage-call toks (jtok-val (tok-at toks (+ pos 2))) (+ pos 4) r lims (+ depth 1)))
+              ;; Variable array mutation: arr.push(x) / arr.pop()
+              ((and (equal kd "id") (tok-punc? toks (+ pos 1) ".")
+                    (or (tok-id? toks (+ pos 2) "push") (tok-id? toks (+ pos 2) "pop"))
+                    (tok-punc? toks (+ pos 3) "("))
+               (eval-var-arr-mut toks vl (jtok-val (tok-at toks (+ pos 2))) (+ pos 4) r lims (+ depth 1)))
               ;; Mediated DOM: document.getElementById(id) / querySelector(sel) / querySelectorAll(sel)
               ((and (equal kd "id") (equal vl "document") (tok-punc? toks (+ pos 1) ".")
                     (tok-id? toks (+ pos 2) "getElementById") (tok-punc? toks (+ pos 3) "("))
@@ -488,7 +507,137 @@
                      (t (StepFatal "SyntaxError: expected ',' or '}' in object literal")))))))
              (other other)))))))
 
-  ;; Evaluate postfix `.prop` and `[idx]` on JArr, JObj, and JStr with prototype-pollution guards.
+  ;; Helper for mediated localStorage.setItem(k, v) / removeItem(k) / getItem(k) staging pure JsEffect.
+  (def- eval-localstorage-call ((toks (vec JTok)) (meth str) (pos i64) (r JsRealm)
+                                (lims lim/BrowserLimits) (depth i64)) -> JsStep
+    (cond
+      ((equal meth "setItem")
+       (match (eval-expr toks pos r lims (+ depth 1))
+         ((StepOk kv p1 r1)
+           (if (not (tok-punc? toks p1 ","))
+             (StepFatal "SyntaxError: localStorage.setItem expects 2 args")
+             (match (eval-expr toks (+ p1 1) r1 lims (+ depth 1))
+               ((StepOk vv p2 r2)
+                 (cond
+                   ((not (tok-punc? toks p2 ")"))
+                    (StepFatal "SyntaxError: expected ')' after localStorage.setItem"))
+                   ((>= (len (jsrealm-effects r2)) 64)
+                    (StepFatal "ERR_LIMIT: pending async effects cap (64) exceeded"))
+                   (t
+                    (let ((ks (js-val-to-str kv)) (vs (js-val-to-str vv)))
+                      (match (charge-fuel r2 2 (+ (len ks) (len vs)) lims)
+                        ((res/Err e) (StepFatal e))
+                        ((res/Ok r3)
+                         (let* ((eff (make-jseffect "storage-set" ks vs))
+                                (r4 (realm-with r3 (jsrealm-vars r3) (jsrealm-dom r3) (jsrealm-logs r3)
+                                      (append (jsrealm-effects r3) (list eff))
+                                      (jsrealm-fuel-used r3) (jsrealm-heap-bytes r3)
+                                      (jsrealm-dom-mutations r3) (jsrealm-listeners r3))))
+                           (StepOk (JUndef) (+ p2 1) r4))))))))
+               (other other))))
+         (other other)))
+      ((or (equal meth "removeItem") (equal meth "getItem"))
+       (match (eval-expr toks pos r lims (+ depth 1))
+         ((StepOk kv p1 r1)
+           (cond
+             ((not (tok-punc? toks p1 ")"))
+              (StepFatal "SyntaxError: expected ')' after localStorage call"))
+             ((>= (len (jsrealm-effects r1)) 64)
+              (StepFatal "ERR_LIMIT: pending async effects cap (64) exceeded"))
+             (t
+              (let* ((ks (js-val-to-str kv))
+                     (ek (if (equal meth "removeItem") "storage-del" "storage-get")))
+                (match (charge-fuel r1 1 (len ks) lims)
+                  ((res/Err e) (StepFatal e))
+                  ((res/Ok r2)
+                   (let* ((eff (make-jseffect ek ks ""))
+                          (r3 (realm-with r2 (jsrealm-vars r2) (jsrealm-dom r2) (jsrealm-logs r2)
+                                (append (jsrealm-effects r2) (list eff))
+                                (jsrealm-fuel-used r2) (jsrealm-heap-bytes r2)
+                                (jsrealm-dom-mutations r2) (jsrealm-listeners r2))))
+                     (StepOk (JNull) (+ p1 1) r3))))))))
+         (other other)))
+      (t (StepFatal (cat "TypeError: unsupported localStorage method " meth)))))
+
+  ;; Copy JArr elements [lo, hi) into a new vec.
+  (def- jarr-slice-go ((xs (vec JsVal)) (i i64) (hi i64) (acc (list JsVal))) -> (vec JsVal)
+    (if (>= i hi) (apply vec (reverse acc)) (jarr-slice-go xs (+ i 1) hi (cons (at xs i) acc))))
+
+  ;; Append element to JArr variable (`arr.push(x)`) or pop last (`arr.pop()`).
+  ;; Charges O(n) fuel+heap BEFORE copying, and re-reads `vname` AFTER evaluating `x` (handles `a.push(a.pop())`)!
+  (def- eval-var-arr-mut ((toks (vec JTok)) (vname str) (meth str) (pos i64) (r JsRealm)
+                          (lims lim/BrowserLimits) (depth i64)) -> JsStep
+    (if (equal meth "pop")
+      (if (not (tok-punc? toks pos ")"))
+        (StepFatal "SyntaxError: arr.pop() takes no arguments")
+        (match (get-or (jsrealm-vars r) vname (JUndef))
+          ((JArr xs)
+           (let ((n (len xs)))
+             (if (= n 0)
+               (StepOk (JUndef) (+ pos 1) r)
+               (match (charge-fuel r (+ 1 n) (* n 16) lims)
+                 ((res/Err e) (StepFatal e))
+                 ((res/Ok r0)
+                  (let* ((last-v (at xs (- n 1)))
+                         (nv (JArr (jarr-slice-go xs 0 (- n 1) nil)))
+                         (r1 (realm-with r0 (put (jsrealm-vars r0) vname nv) (jsrealm-dom r0) (jsrealm-logs r0)
+                               (jsrealm-effects r0) (jsrealm-fuel-used r0) (jsrealm-heap-bytes r0)
+                               (jsrealm-dom-mutations r0) (jsrealm-listeners r0))))
+                    (eval-postfix toks last-v (+ pos 1) r1 lims depth)))))))
+          (_ (StepFatal (cat "TypeError: " vname " is not an array")))))
+      (match (eval-expr toks pos r lims (+ depth 1))
+        ((StepOk elem p1 r1)
+         (if (not (tok-punc? toks p1 ")"))
+           (StepFatal "SyntaxError: expected ')' after arr.push")
+           (match (get-or (jsrealm-vars r1) vname (JUndef))
+             ((JArr xs)
+              (let ((n (len xs)))
+                (if (>= n 4096)
+                  (StepFatal "ERR_LIMIT: JS array length exceeds 4096")
+                  (match (charge-fuel r1 (+ 2 n) (* (+ n 1) 16) lims)
+                    ((res/Err e) (StepFatal e))
+                    ((res/Ok r2)
+                     (let* ((nv (JArr (apply vec (append (jarr-to-list xs 0 n nil) (list elem)))))
+                            (r3 (realm-with r2 (put (jsrealm-vars r2) vname nv) (jsrealm-dom r2) (jsrealm-logs r2)
+                                  (jsrealm-effects r2) (jsrealm-fuel-used r2) (jsrealm-heap-bytes r2)
+                                  (jsrealm-dom-mutations r2) (jsrealm-listeners r2))))
+                       (eval-postfix toks (JNum (f64 (+ n 1))) (+ p1 1) r3 lims depth)))))))
+             (_ (StepFatal (cat "TypeError: " vname " is not an array"))))))
+        (other other))))
+
+  (def- jarr-to-list ((xs (vec JsVal)) (i i64) (n i64) (acc (list JsVal))) -> (list JsVal)
+    (if (>= i n) (reverse acc) (jarr-to-list xs (+ i 1) n (cons (at xs i) acc))))
+
+  ;; Strict JS === equality for Array.indexOf / Array.includes (distinguishes 1 vs "1"!).
+  (def- js-val-strict-eq? ((a JsVal) (b JsVal)) -> bool
+    (match a
+      ((JNum x) (match b ((JNum y) (f64= x y)) (_ nil)))
+      ((JStr x) (match b ((JStr y) (equal x y)) (_ nil)))
+      ((JBool x) (match b ((JBool y) (equal x y)) (_ nil)))
+      ((JNull) (match b ((JNull) t) (_ nil)))
+      ((JUndef) (match b ((JUndef) t) (_ nil)))
+      (_ nil)))
+
+  ;; O(total-bytes) strbuf Array.join with hard output cap (no quadratic string concatenation!).
+  (def- jarr-join-go ((xs (vec JsVal)) (i i64) (n i64) (sep str) (sb !strbuf) (cur i64) (cap i64)) -> (res/Result str str)
+    (if (>= i n)
+      (res/Ok (strbuf-to-str sb))
+      (let* ((piece (js-val-to-str (at xs i)))
+             (add (if (= i 0) (len piece) (+ (len sep) (len piece))))
+             (nxt (+ cur add)))
+        (if (> nxt cap)
+          (res/Err "ERR_LIMIT: Array.join output exceeds cap")
+          (let* (((s1 !strbuf) (if (= i 0) sb (strbuf-push-str! sb sep)))
+                 ((s2 !strbuf) (strbuf-push-str! s1 piece)))
+            (jarr-join-go xs (+ i 1) n sep s2 nxt cap))))))
+
+  (def- jarr-index-of-go ((xs (vec JsVal)) (i i64) (n i64) (target JsVal)) -> i64
+    (cond
+      ((>= i n) -1)
+      ((js-val-strict-eq? (at xs i) target) i)
+      (t (jarr-index-of-go xs (+ i 1) n target))))
+
+  ;; Evaluate postfix `.prop`, `.method(...)`, and `[idx]` on JArr, JObj, and JStr with prototype-pollution guards.
   (def- eval-postfix ((toks (vec JTok)) (val JsVal) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (let* ((ptk (tok-at toks pos))
            (punc (jtok-val ptk)))
@@ -499,6 +648,10 @@
            (cond
              ((js-prop-forbidden? prop) (StepFatal (cat "SecurityError: forbidden property access " prop)))
              ((not (kind-is? ntk "id")) (StepFatal "SyntaxError: expected a property name after '.'"))
+             ;; Array methods: .join(sep), .indexOf(x), .includes(x), .slice(a, b)
+             ((and (tok-punc? toks (+ pos 2) "(")
+                   (match val ((JArr _) t) (_ nil)))
+              (eval-jarr-method toks val prop (+ pos 3) r lims depth))
              (t
               (let ((nv (match val
                           ((JArr xs) (if (equal prop "length") (JNum (f64 (len xs))) (JUndef)))
@@ -523,6 +676,68 @@
                 (_ (eval-postfix toks (JUndef) (+ p1 1) r1 lims depth)))))
            (other other)))
         (t (StepOk val pos r)))))
+
+  ;; Pure array methods: .join(sep), .indexOf(x), .includes(x), .slice([a[, b]]) (charges fuel BEFORE scanning!).
+  (def- eval-jarr-method ((toks (vec JTok)) (val JsVal) (meth str) (pos i64) (r JsRealm)
+                          (lims lim/BrowserLimits) (depth i64)) -> JsStep
+    (match val
+      ((JArr xs)
+       (cond
+         ((equal meth "join")
+          (let ((no-arg (tok-punc? toks pos ")")))
+            (match (if no-arg (StepOk (JStr ",") pos r) (eval-expr toks pos r lims (+ depth 1)))
+              ((StepOk sv p1 r1)
+               (if (not (tok-punc? toks p1 ")"))
+                 (StepFatal "SyntaxError: expected ')' after Array.join")
+                 (match (charge-fuel r1 (+ 1 (len xs)) (* (+ 1 (len xs)) 8) lims)
+                   ((res/Err e) (StepFatal e))
+                   ((res/Ok r2)
+                    (match (jarr-join-go xs 0 (len xs) (js-val-to-str sv) (strbuf-new 64) 0 65536)
+                      ((res/Err e) (StepFatal e))
+                      ((res/Ok out)
+                       (match (charge-fuel r2 1 (len out) lims)
+                         ((res/Err e) (StepFatal e))
+                         ((res/Ok r3) (eval-postfix toks (JStr out) (+ p1 1) r3 lims depth)))))))))
+              (other other))))
+         ((or (equal meth "indexOf") (equal meth "includes"))
+          (match (eval-expr toks pos r lims (+ depth 1))
+            ((StepOk tv p1 r1)
+             (if (not (tok-punc? toks p1 ")"))
+               (StepFatal "SyntaxError: expected ')' after Array search method")
+               (match (charge-fuel r1 (+ 1 (len xs)) 8 lims)
+                 ((res/Err e) (StepFatal e))
+                 ((res/Ok r2)
+                  (let* ((idx (jarr-index-of-go xs 0 (len xs) tv))
+                         (res-v (if (equal meth "includes") (JBool (>= idx 0)) (JNum (f64 idx)))))
+                    (eval-postfix toks res-v (+ p1 1) r2 lims depth))))))
+            (other other)))
+         ((equal meth "slice")
+          (if (tok-punc? toks pos ")")
+            (match (charge-fuel r (+ 1 (len xs)) (* (len xs) 16) lims)
+              ((res/Err e) (StepFatal e))
+              ((res/Ok r1) (eval-postfix toks (JArr (jarr-slice-go xs 0 (len xs) nil)) (+ pos 1) r1 lims depth)))
+            (match (eval-expr toks pos r lims (+ depth 1))
+              ((StepOk av p1 r1)
+               (let ((has-b (tok-punc? toks p1 ",")))
+                 (match (if has-b (eval-expr toks (+ p1 1) r1 lims (+ depth 1)) (StepOk (JNum (f64 (len xs))) p1 r1))
+                   ((StepOk bv p2 r2)
+                    (if (not (tok-punc? toks p2 ")"))
+                      (StepFatal "SyntaxError: expected ')' after Array.slice")
+                      (let* ((n (len xs))
+                             (a0 (match av ((JNum x) (if (js-small? x) (int x) 0)) (_ 0)))
+                             (b0 (match bv ((JNum x) (if (js-small? x) (int x) n)) (_ n)))
+                             (a1 (cond ((< a0 0) (if (< (+ n a0) 0) 0 (+ n a0))) ((> a0 n) n) (t a0)))
+                             (b1 (cond ((< b0 0) (if (< (+ n b0) 0) 0 (+ n b0))) ((> b0 n) n) (t b0)))
+                             (cnt (if (>= a1 b1) 0 (- b1 a1))))
+                        (match (charge-fuel r2 (+ 1 cnt) (* cnt 16) lims)
+                          ((res/Err e) (StepFatal e))
+                          ((res/Ok r3)
+                           (let ((sl (if (= cnt 0) (vec) (jarr-slice-go xs a1 b1 nil))))
+                             (eval-postfix toks (JArr sl) (+ p2 1) r3 lims depth)))))))
+                   (other other))))
+              (other other))))
+         (t (StepFatal (cat "TypeError: unsupported Array method " meth)))))
+      (_ (StepFatal "TypeError: expected Array"))))
 
   ;; Match a mediated JsDomNode against a simple CSS selector (#id, .class, tag, tag.class, [attr=val]).
   (def- dom-class-has-go ((cls-s str) (want str) (i i64) (n i64)) -> bool
@@ -1141,6 +1356,29 @@
       -> (res/Result JsRealm str)
     (let ((hs (get-or (jsrealm-listeners realm) (listener-key node-id evt-name) nil)))
       (dispatch-loop hs realm limits)))
+
+  ;; Apply staged localStorage JsEffects against origin-partitioned BrowserStorage (enforcing CAP_STORAGE + quotas).
+  (def- apply-stor-effs-go ((es (list JsEffect)) (st bstor/BrowserStorage) (top-site u/Origin)
+                            (frame-origin u/Origin) (cap-mask i64) (quota i64))
+      -> (res/Result bstor/BrowserStorage str)
+    (if (null es)
+      (res/Ok st)
+      (let* ((e (car es)) (k (jseffect-kind e)))
+        (cond
+          ((equal k "storage-set")
+           (match (bstor/storage-kv-set st top-site frame-origin cap-mask quota (jseffect-url e) (jseffect-body e))
+             ((res/Err err) (res/Err err))
+             ((res/Ok st1) (apply-stor-effs-go (cdr es) st1 top-site frame-origin cap-mask quota))))
+          ((equal k "storage-del")
+           (match (bstor/storage-kv-del st top-site frame-origin cap-mask (jseffect-url e))
+             ((res/Err err) (res/Err err))
+             ((res/Ok st1) (apply-stor-effs-go (cdr es) st1 top-site frame-origin cap-mask quota))))
+          (t (apply-stor-effs-go (cdr es) st top-site frame-origin cap-mask quota))))))
+
+  (def js-apply-storage-effects ((realm JsRealm) (st bstor/BrowserStorage) (top-site u/Origin)
+                                 (frame-origin u/Origin) (cap-mask i64) (quota i64))
+      -> (res/Result bstor/BrowserStorage str)
+    (apply-stor-effs-go (jsrealm-effects realm) st top-site frame-origin cap-mask quota))
 
   ;; Execute an ES subset script inside an isolated per-tab JsRealm with strict security & resource caps.
   (def js-exec-source ((src str) (realm JsRealm) (limits lim/BrowserLimits))

@@ -5,15 +5,17 @@
 ;;; Specification: docs/ALIEN-BROWSER-DESIGN.md §3.4.
 
 (module exp.browser.aml_bin
-  (export aml-encode-bin aml-encode-bin-v2 aml-decode-bin aml-decode-bin-opts)
+  (export aml-encode-bin aml-encode-bin-v2 aml-decode-bin aml-decode-bin-opts aml-decode-bin-audited)
 
   (import result :as res)
   (import exp.deflate :as z)
   (import exp.unicode :as uc)
   (import exp.browser.limits :as lim)
+  (import exp.browser.sec_url :as u)
   (import exp.browser.aml_ast :as ast)
   (import exp.browser.aml_vm :as vm)
   (import exp.browser.aml_bin_enc :as enc)
+  (import exp.browser.sec_validate :as sv)
 
   ;; Re-export canonical v1 and compact v2 encoders.
   (def aml-encode-bin ((doc ast/AmlDoc) (risk-tier i64)) -> (res/Result str str)
@@ -49,26 +51,52 @@
           (res/Ok (cons b (fx+ pos 1)))
           (read-uvarint-loop buf (fx+ pos 1) end 7 (fxand b 127))))))
 
+  ;; Single-pass ASCII fast check: 0 = valid printable/ASCII with no NUL, 1 = found NUL, 2 = found non-ASCII (>=128).
+  (def- ascii-scan-code ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) 0
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 0) 1)
+          ((fx>= b 128) 2)
+          (t (ascii-scan-code s (fx+ i 1) n))))))
+
   ;; Decode STRS v2: uvarint(count) + [uvarint(len), raw UTF-8]* (strictly sorted, unique, valid UTF-8).
   (def- decode-strs-v2-loop ((buf str) (pos i64) (end i64) (rem i64) (prev str) (has-prev bool)
                              (acc (list str))) -> (res/Result (vec str) str)
-    (if (fx= rem 0)
-      (if (not (fx= pos end))
-        (res/Err "ERR_BINARY: trailing bytes in STRS v2 section")
-        (res/Ok (apply vec (reverse acc))))
-      (match (read-uvarint buf pos end)
-        ((res/Err e) (res/Err e))
-        ((res/Ok lp)
-         (let* ((sl (car lp)) (p1 (cdr lp)) (p2 (fx+ p1 sl)))
-           (if (or (fx> sl 65536) (fx> p2 end))
-             (res/Err "ERR_BINARY: STRS v2 entry truncated or > 64 KiB")
-             (let ((s (sub buf p1 p2)))
-               (cond
-                 ((not (uc/utf8-valid? s)) (res/Err "ERR_UTF8: invalid UTF-8 in STRS v2"))
-                 ((str-has-nul? s 0 sl) (res/Err "ERR_BINARY: NUL byte in STRS v2"))
-                 ((and has-prev (not (enc/aml-bytes-lt? prev s)))
-                  (res/Err "ERR_BINARY: STRS v2 not strictly sorted and unique"))
-                 (t (decode-strs-v2-loop buf p2 end (fx- rem 1) s t (cons s acc)))))))))))
+    (cond
+      ((fx= rem 0)
+       (if (not (fx= pos end))
+         (res/Err "ERR_BINARY: trailing bytes in STRS v2 section")
+         (res/Ok (apply vec (reverse acc)))))
+      ((and (fx< pos end) (fx< (byte buf pos) 128))
+       (let* ((sl (byte buf pos)) (p1 (fx+ pos 1)) (p2 (fx+ p1 sl)))
+         (if (fx> p2 end)
+           (res/Err "ERR_BINARY: STRS v2 entry truncated or > 64 KiB")
+           (let* ((s (sub buf p1 p2))
+                  (sc (ascii-scan-code s 0 sl)))
+             (cond
+               ((fx= sc 1) (res/Err "ERR_BINARY: NUL byte in STRS v2"))
+               ((and (fx= sc 2) (not (uc/utf8-valid? s))) (res/Err "ERR_UTF8: invalid UTF-8 in STRS v2"))
+               ((and (fx= sc 2) (str-has-nul? s 0 sl)) (res/Err "ERR_BINARY: NUL byte in STRS v2"))
+               ((and has-prev (not (enc/aml-bytes-lt? prev s)))
+                (res/Err "ERR_BINARY: STRS v2 not strictly sorted and unique"))
+               (t (decode-strs-v2-loop buf p2 end (fx- rem 1) s t (cons s acc))))))))
+      (t
+       (match (read-uvarint buf pos end)
+         ((res/Err e) (res/Err e))
+         ((res/Ok lp)
+          (let* ((sl (car lp)) (p1 (cdr lp)) (p2 (fx+ p1 sl)))
+            (if (or (fx> sl 65536) (fx> p2 end))
+              (res/Err "ERR_BINARY: STRS v2 entry truncated or > 64 KiB")
+              (let* ((s (sub buf p1 p2))
+                     (sc (ascii-scan-code s 0 sl)))
+                (cond
+                  ((fx= sc 1) (res/Err "ERR_BINARY: NUL byte in STRS v2"))
+                  ((and (fx= sc 2) (not (uc/utf8-valid? s))) (res/Err "ERR_UTF8: invalid UTF-8 in STRS v2"))
+                  ((and (fx= sc 2) (str-has-nul? s 0 sl)) (res/Err "ERR_BINARY: NUL byte in STRS v2"))
+                  ((and has-prev (not (enc/aml-bytes-lt? prev s)))
+                   (res/Err "ERR_BINARY: STRS v2 not strictly sorted and unique"))
+                  (t (decode-strs-v2-loop buf p2 end (fx- rem 1) s t (cons s acc))))))))))))
 
   (def- decode-strs-v2-sec ((buf str) (off i64) (slen i64) (lims lim/BrowserLimits)) -> (res/Result (vec str) str)
     (let ((end (fx+ off slen)))
@@ -81,19 +109,22 @@
              (decode-strs-v2-loop buf p1 end cnt "" nil nil)))))))
 
   ;; Carry state returned from recursive DFS NODE v2 decoding (zero !u8-vec inside compound type!).
+  ;; Tracks `has-subres` (true iff any NK-IMG, NK-SVG, NK-EMBED, NK-LINK, or NK-BIND-TEXT/IF-VIEW/FOR-EACH appears).
   (struct V2NodeRes
     (node ast/AmlNode)
     (pos i64)
     (cnt i64)
     (umask i64)
-    (umap (map i64 bool)))
+    (umap (map i64 bool))
+    (has-subres bool))
 
   (struct V2KidsRes
     (kids (list ast/AmlNode))
     (pos i64)
     (cnt i64)
     (umask i64)
-    (umap (map i64 bool)))
+    (umap (map i64 bool))
+    (has-subres bool))
 
   (struct V2PropsRes
     (props (list ast/AmlProp))
@@ -204,10 +235,91 @@
                                           (t (res/Ok (make-v2ext fl aid aa ab (v2propsres-props pr)
                                                        (v2propsres-has-media pr) (car isp) (cdr isp)))))))))))))))))))))))))))
 
+  ;; Strict allowlist of pure static Tier-0 node kinds guaranteed audit-free (zero URLs/SVG/embeds/bindings).
+  ;; Any future or unknown kind automatically falls back to full sv/aml-sec-audit!
+  (def- kind-pure-tier0-safe? ((k i64)) -> bool
+    (or (and (fx>= k (ast/NK-PAGE)) (fx<= k (ast/NK-BR)))
+        (fx= k (ast/NK-TEXT))
+        (and (fx>= k (ast/NK-FLOW)) (fx<= k (ast/NK-SELECT)))))
+
+  (def- kind-needs-audit? ((k i64)) -> bool
+    (not (kind-pure-tier0-safe? k)))
+
+  ;; Fast-path NODE v2 decoder when `has-ext == nil` (zero V2Ext allocation & inline 1-byte uvarints!).
+  (def- decode-node-v2-simple ((buf str) (pos i64) (end i64) (k i64) (has-kids bool)
+                               (depth i64) (max-d i64) (cnt i64) (nc-max i64)
+                               (styl-cnt i64) (ep-cnt i64) (h-cnt i64) (e-cnt i64) (strs (vec str))
+                               (umask i64) (umap (map i64 bool)) (hs bool)) -> (res/Result V2NodeRes str)
+    (let ((sid-ok (and (fx< pos end) (fx< (byte buf pos) 128))))
+      (if (and sid-ok
+               (not (or (fx= k (ast/NK-EMBED)) (fx= k (ast/NK-BIND-TEXT))
+                        (fx= k (ast/NK-IF-VIEW)) (fx= k (ast/NK-FOR-EACH)))))
+        (let ((sid (byte buf pos)) (p1 (fx+ pos 1)))
+          (if (fx>= sid styl-cnt)
+            (res/Err "ERR_BINARY: NODE v2 style_id out of bounds")
+            (let ((mand-str? (and (ast/node-kind-uses-str? k) (not (fx= k (ast/NK-INPUT))))))
+              (if (and mand-str? (fx< p1 end) (fx< (byte buf p1) 128))
+                (let ((str-id (byte buf p1)) (p2 (fx+ p1 1)))
+                  (if (fx>= str-id (len strs))
+                    (res/Err "ERR_BINARY: NODE v2 str_id out of STRS bounds")
+                    (finish-node-v2-simple buf p2 end k has-kids sid (at strs str-id) depth max-d cnt nc-max
+                      styl-cnt ep-cnt h-cnt e-cnt strs umask umap (or hs (kind-needs-audit? k)))))
+                (let ((r-str (if mand-str? (read-uvarint buf p1 end) (res/Ok (cons (ast/SENTINEL-STR-NONE) p1)))))
+                  (match r-str
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok strp)
+                     (let ((str-id (car strp)) (p2 (cdr strp)))
+                       (if (and (not (fx= str-id (ast/SENTINEL-STR-NONE))) (fx>= str-id (len strs)))
+                         (res/Err "ERR_BINARY: NODE v2 str_id out of STRS bounds")
+                         (let ((txt (if (fx= str-id (ast/SENTINEL-STR-NONE)) "" (at strs str-id))))
+                           (finish-node-v2-simple buf p2 end k has-kids sid txt depth max-d cnt nc-max
+                             styl-cnt ep-cnt h-cnt e-cnt strs umask umap (or hs (kind-needs-audit? k)))))))))))))
+        (decode-node-v2-general buf (fx- pos 1) end depth max-d cnt nc-max styl-cnt ep-cnt h-cnt e-cnt strs umask umap hs))))
+
+  (def- finish-node-v2-simple ((buf str) (p2 i64) (end i64) (k i64) (has-kids bool) (sid i64) (txt str)
+                               (depth i64) (max-d i64) (cnt i64) (nc-max i64)
+                               (styl-cnt i64) (ep-cnt i64) (h-cnt i64) (e-cnt i64) (strs (vec str))
+                               (umask i64) (umap (map i64 bool)) (hs1 bool)) -> (res/Result V2NodeRes str)
+    (let* ((um1 (if (fx<= styl-cnt 60) (fxor umask (fxshl 1 sid)) umask))
+           (mp1 (if (fx<= styl-cnt 60) umap (put umap sid t)))
+           (cnt1 (fx+ cnt 1)))
+      (cond
+        ((not has-kids)
+         (res/Ok (make-v2noderes
+                   (ast/make-amlnode k 0 sid (ast/SENTINEL-ACTION-NONE) txt 0 0 nil nil)
+                   p2 cnt1 um1 mp1 hs1)))
+        ((and (fx< p2 end) (fx< (byte buf p2) 128))
+         (let ((cc (byte buf p2)) (p3 (fx+ p2 1)))
+           (if (or (fx= cc 0) (fx> cc (fx- nc-max cnt1)))
+             (res/Err "ERR_BINARY: invalid NODE v2 child_count")
+             (match (decode-kids-v2 buf p3 end cc (fx+ depth 1) max-d cnt1 nc-max
+                      styl-cnt ep-cnt h-cnt e-cnt strs um1 mp1 hs1 nil)
+               ((res/Err e) (res/Err e))
+               ((res/Ok kr)
+                (res/Ok (make-v2noderes
+                          (ast/make-amlnode k 0 sid (ast/SENTINEL-ACTION-NONE) txt 0 0 nil (v2kidsres-kids kr))
+                          (v2kidsres-pos kr) (v2kidsres-cnt kr)
+                          (v2kidsres-umask kr) (v2kidsres-umap kr) (v2kidsres-has-subres kr))))))))
+        (t
+         (match (read-uvarint buf p2 end)
+           ((res/Err e) (res/Err e))
+           ((res/Ok ccp)
+            (let ((cc (car ccp)))
+              (if (or (fx= cc 0) (fx> cc (fx- nc-max cnt1)))
+                (res/Err "ERR_BINARY: invalid NODE v2 child_count")
+                (match (decode-kids-v2 buf (cdr ccp) end cc (fx+ depth 1) max-d cnt1 nc-max
+                         styl-cnt ep-cnt h-cnt e-cnt strs um1 mp1 hs1 nil)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok kr)
+                   (res/Ok (make-v2noderes
+                             (ast/make-amlnode k 0 sid (ast/SENTINEL-ACTION-NONE) txt 0 0 nil (v2kidsres-kids kr))
+                             (v2kidsres-pos kr) (v2kidsres-cnt kr)
+                             (v2kidsres-umask kr) (v2kidsres-umap kr) (v2kidsres-has-subres kr)))))))))))))
+
   ;; Single-pass DFS NODE v2 decoder enforcing max_depth, max_nodes, canonical styles, and all per-kind rules!
   (def- decode-node-v2 ((buf str) (pos i64) (end i64) (depth i64) (max-d i64) (cnt i64) (nc-max i64)
                         (styl-cnt i64) (ep-cnt i64) (h-cnt i64) (e-cnt i64) (strs (vec str))
-                        (umask i64) (umap (map i64 bool))) -> (res/Result V2NodeRes str)
+                        (umask i64) (umap (map i64 bool)) (hs bool)) -> (res/Result V2NodeRes str)
     (cond
       ((fx> depth max-d) (res/Err "ERR_LIMIT: NODE v2 tree depth exceeds max_depth"))
       ((fx>= cnt nc-max) (res/Err "ERR_LIMIT: NODE v2 decoded node count exceeds declared count"))
@@ -217,93 +329,109 @@
               (k (fxand tag 63))
               (has-kids (not (fx= (fxand tag 64) 0)))
               (has-ext (not (fx= (fxand tag 128) 0))))
-         (if (fx>= k (ast/NK-COUNT))
-           (res/Err "ERR_BINARY: unknown NODE v2 kind")
-           (match (read-uvarint buf (fx+ pos 1) end)
-             ((res/Err e) (res/Err e))
-             ((res/Ok sp)
-              (let ((sid (car sp)) (p1 (cdr sp)))
-                (if (fx>= sid styl-cnt)
-                  (res/Err "ERR_BINARY: NODE v2 style_id out of bounds")
-                  (let* ((mand-str? (and (ast/node-kind-uses-str? k) (not (fx= k (ast/NK-INPUT)))))
-                         (r-str (if mand-str? (read-uvarint buf p1 end) (res/Ok (cons (ast/SENTINEL-STR-NONE) p1)))))
-                    (match r-str
+         (cond
+           ((fx>= k (ast/NK-COUNT)) (res/Err "ERR_BINARY: unknown NODE v2 kind"))
+           ((not has-ext)
+            (decode-node-v2-simple buf (fx+ pos 1) end k has-kids depth max-d cnt nc-max
+              styl-cnt ep-cnt h-cnt e-cnt strs umask umap hs))
+           (t
+            (decode-node-v2-general buf pos end depth max-d cnt nc-max styl-cnt ep-cnt h-cnt e-cnt strs umask umap hs)))))))
+
+  (def- decode-node-v2-general ((buf str) (pos i64) (end i64) (depth i64) (max-d i64) (cnt i64) (nc-max i64)
+                                (styl-cnt i64) (ep-cnt i64) (h-cnt i64) (e-cnt i64) (strs (vec str))
+                                (umask i64) (umap (map i64 bool)) (hs bool)) -> (res/Result V2NodeRes str)
+    (let* ((tag (byte buf pos))
+           (k (fxand tag 63))
+           (has-kids (not (fx= (fxand tag 64) 0)))
+           (has-ext (not (fx= (fxand tag 128) 0))))
+      (match (read-uvarint buf (fx+ pos 1) end)
+        ((res/Err e) (res/Err e))
+        ((res/Ok sp)
+         (let ((sid (car sp)) (p1 (cdr sp)))
+           (if (fx>= sid styl-cnt)
+             (res/Err "ERR_BINARY: NODE v2 style_id out of bounds")
+             (let* ((mand-str? (and (ast/node-kind-uses-str? k) (not (fx= k (ast/NK-INPUT)))))
+                    (r-str (if mand-str? (read-uvarint buf p1 end) (res/Ok (cons (ast/SENTINEL-STR-NONE) p1)))))
+               (match r-str
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok strp)
+                  (let* ((str-id0 (car strp)) (p2 (cdr strp))
+                         (r-ext (if has-ext
+                                  (decode-ext-v2 buf p2 end strs 32)
+                                  (res/Ok (make-v2ext 0 (ast/SENTINEL-ACTION-NONE) 0 0 nil nil
+                                            (ast/SENTINEL-STR-NONE) p2)))))
+                    (match r-ext
                       ((res/Err e) (res/Err e))
-                      ((res/Ok strp)
-                       (let* ((str-id0 (car strp)) (p2 (cdr strp))
-                              (r-ext (if has-ext
-                                       (decode-ext-v2 buf p2 end strs 32)
-                                       (res/Ok (make-v2ext 0 (ast/SENTINEL-ACTION-NONE) 0 0 nil nil
-                                                 (ast/SENTINEL-STR-NONE) p2)))))
-                         (match r-ext
-                           ((res/Err e) (res/Err e))
-                           ((res/Ok ex)
-                            (let* ((fl (v2ext-flags ex)) (aid (v2ext-aid ex)) (aa (v2ext-aa ex)) (ab (v2ext-ab ex))
-                                   (ps (v2ext-props ex)) (has-m (v2ext-has-media ex))
-                                   (inp-sid (v2ext-inp-str-id ex)) (p3 (v2ext-pos ex))
-                                   (str-id (if (fx= k (ast/NK-INPUT)) inp-sid str-id0))
-                                   (flag-m (not (fx= (fxand fl (ast/NFLAG-MEDIA-COND)) 0))))
-                              (cond
-                                ((and (not (fx= k (ast/NK-INPUT))) (not (fx= inp-sid (ast/SENTINEL-STR-NONE))))
-                                 (res/Err "ERR_BINARY: input_str ext bit only allowed on NK-INPUT"))
-                                ((not (fx= (fxand fl 248) 0)) (res/Err "ERR_BINARY: reserved NODE v2 flag bits nonzero"))
-                                ((and (not (ast/node-kind-is-interactive? k)) (not (fx= (fxand fl 6) 0)))
-                                 (res/Err "ERR_BINARY: interactive NODE v2 flags on non-interactive kind"))
-                                ((and (not (ast/node-kind-is-interactive? k)) (not (fx= aid (ast/SENTINEL-ACTION-NONE))))
-                                 (res/Err "ERR_BINARY: action_id disallowed on non-interactive NODE v2 kind"))
-                                ((and (not (fx= aid (ast/SENTINEL-ACTION-NONE))) (fx>= aid h-cnt))
-                                 (res/Err "ERR_BINARY: NODE v2 action_id out of handler_table bounds"))
-                                ((and (not (fx= str-id (ast/SENTINEL-STR-NONE))) (fx>= str-id (len strs)))
-                                 (res/Err "ERR_BINARY: NODE v2 str_id out of STRS bounds"))
-                                ((and (fx= k (ast/NK-EMBED)) (or (fx>= aa ep-cnt) (not (fx= ab 0))))
-                                 (res/Err "ERR_BINARY: embed aux_a out of bounds or aux_b != 0"))
-                                ((and (or (fx= k (ast/NK-BIND-TEXT)) (fx= k (ast/NK-IF-VIEW)) (fx= k (ast/NK-FOR-EACH)))
-                                      (or (fx>= aa e-cnt) (not (fx= ab 0))))
-                                 (res/Err "ERR_BINARY: reactive node expr_id out of bounds or aux_b != 0"))
-                                ((and (not (or (fx= k (ast/NK-IMG)) (fx= k (ast/NK-SVG)) (fx= k (ast/NK-LAZY-LIST))
-                                               (fx= k (ast/NK-EMBED)) (fx= k (ast/NK-BIND-TEXT))
-                                               (fx= k (ast/NK-IF-VIEW)) (fx= k (ast/NK-FOR-EACH))))
-                                      (or (not (fx= aa 0)) (not (fx= ab 0))))
-                                 (res/Err "ERR_BINARY: unused aux_a/aux_b must be 0"))
-                                ((not (eq has-m flag-m))
-                                 (res/Err "ERR_BINARY: NODE v2 flags.bit0 must match presence of media keys"))
-                                (t
-                                 (let* ((txt (if (fx= str-id (ast/SENTINEL-STR-NONE)) "" (at strs str-id)))
-                                        (um1 (if (fx<= styl-cnt 60) (fxor umask (fxshl 1 sid)) umask))
-                                        (mp1 (if (fx<= styl-cnt 60) umap (put umap sid t)))
-                                        (cnt1 (fx+ cnt 1)))
-                                   (if (not has-kids)
-                                     (res/Ok (make-v2noderes (ast/make-amlnode k fl sid aid txt aa ab ps nil)
-                                               p3 cnt1 um1 mp1))
-                                     (match (read-uvarint buf p3 end)
-                                       ((res/Err e) (res/Err e))
-                                       ((res/Ok ccp)
-                                        (let ((cc (car ccp)))
-                                          (if (or (fx= cc 0) (fx> cc (fx- nc-max cnt1)))
-                                            (res/Err "ERR_BINARY: invalid NODE v2 child_count")
-                                            (match (decode-kids-v2 buf (cdr ccp) end cc (fx+ depth 1) max-d cnt1 nc-max
-                                                     styl-cnt ep-cnt h-cnt e-cnt strs um1 mp1 nil)
-                                              ((res/Err e) (res/Err e))
-                                              ((res/Ok kr)
-                                               (res/Ok (make-v2noderes
-                                                         (ast/make-amlnode k fl sid aid txt aa ab ps (v2kidsres-kids kr))
-                                                         (v2kidsres-pos kr) (v2kidsres-cnt kr)
-                                                         (v2kidsres-umask kr) (v2kidsres-umap kr)))))))))))))))))))))))))))))
+                      ((res/Ok ex)
+                       (let* ((fl (v2ext-flags ex)) (aid (v2ext-aid ex)) (aa (v2ext-aa ex)) (ab (v2ext-ab ex))
+                              (ps (v2ext-props ex)) (has-m (v2ext-has-media ex))
+                              (inp-sid (v2ext-inp-str-id ex)) (p3 (v2ext-pos ex))
+                              (str-id (if (fx= k (ast/NK-INPUT)) inp-sid str-id0))
+                              (flag-m (not (fx= (fxand fl (ast/NFLAG-MEDIA-COND)) 0)))
+                              (hs1 (or hs (kind-needs-audit? k))))
+                         (cond
+                           ((and (not (fx= k (ast/NK-INPUT))) (not (fx= inp-sid (ast/SENTINEL-STR-NONE))))
+                            (res/Err "ERR_BINARY: input_str ext bit only allowed on NK-INPUT"))
+                           ((not (fx= (fxand fl 248) 0)) (res/Err "ERR_BINARY: reserved NODE v2 flag bits nonzero"))
+                           ((and (not (ast/node-kind-is-interactive? k)) (not (fx= (fxand fl 6) 0)))
+                            (res/Err "ERR_BINARY: interactive NODE v2 flags on non-interactive kind"))
+                           ((and (not (ast/node-kind-is-interactive? k)) (not (fx= aid (ast/SENTINEL-ACTION-NONE))))
+                            (res/Err "ERR_BINARY: action_id disallowed on non-interactive NODE v2 kind"))
+                           ((and (not (fx= aid (ast/SENTINEL-ACTION-NONE))) (fx>= aid h-cnt))
+                            (res/Err "ERR_BINARY: NODE v2 action_id out of handler_table bounds"))
+                           ((and (not (fx= str-id (ast/SENTINEL-STR-NONE))) (fx>= str-id (len strs)))
+                            (res/Err "ERR_BINARY: NODE v2 str_id out of STRS bounds"))
+                           ((and (fx= k (ast/NK-EMBED)) (or (fx>= aa ep-cnt) (not (fx= ab 0))))
+                            (res/Err "ERR_BINARY: embed aux_a out of bounds or aux_b != 0"))
+                           ((and (or (fx= k (ast/NK-BIND-TEXT)) (fx= k (ast/NK-IF-VIEW)) (fx= k (ast/NK-FOR-EACH)))
+                                 (or (fx>= aa e-cnt) (not (fx= ab 0))))
+                            (res/Err "ERR_BINARY: reactive node expr_id out of bounds or aux_b != 0"))
+                           ((and (not (or (fx= k (ast/NK-IMG)) (fx= k (ast/NK-SVG)) (fx= k (ast/NK-LAZY-LIST))
+                                          (fx= k (ast/NK-EMBED)) (fx= k (ast/NK-BIND-TEXT))
+                                          (fx= k (ast/NK-IF-VIEW)) (fx= k (ast/NK-FOR-EACH))))
+                                 (or (not (fx= aa 0)) (not (fx= ab 0))))
+                            (res/Err "ERR_BINARY: unused aux_a/aux_b must be 0"))
+                           ((not (eq has-m flag-m))
+                            (res/Err "ERR_BINARY: NODE v2 flags.bit0 must match presence of media keys"))
+                           (t
+                            (let* ((txt (if (fx= str-id (ast/SENTINEL-STR-NONE)) "" (at strs str-id)))
+                                   (um1 (if (fx<= styl-cnt 60) (fxor umask (fxshl 1 sid)) umask))
+                                   (mp1 (if (fx<= styl-cnt 60) umap (put umap sid t)))
+                                   (cnt1 (fx+ cnt 1)))
+                              (if (not has-kids)
+                                (res/Ok (make-v2noderes (ast/make-amlnode k fl sid aid txt aa ab ps nil)
+                                          p3 cnt1 um1 mp1 hs1))
+                                (match (read-uvarint buf p3 end)
+                                  ((res/Err e) (res/Err e))
+                                  ((res/Ok ccp)
+                                   (let ((cc (car ccp)))
+                                     (if (or (fx= cc 0) (fx> cc (fx- nc-max cnt1)))
+                                       (res/Err "ERR_BINARY: invalid NODE v2 child_count")
+                                       (match (decode-kids-v2 buf (cdr ccp) end cc (fx+ depth 1) max-d cnt1 nc-max
+                                                styl-cnt ep-cnt h-cnt e-cnt strs um1 mp1 hs1 nil)
+                                         ((res/Err e) (res/Err e))
+                                         ((res/Ok kr)
+                                          (res/Ok (make-v2noderes
+                                                    (ast/make-amlnode k fl sid aid txt aa ab ps (v2kidsres-kids kr))
+                                                    (v2kidsres-pos kr) (v2kidsres-cnt kr)
+                                                    (v2kidsres-umask kr) (v2kidsres-umap kr)
+                                                    (v2kidsres-has-subres kr))))))))))))))))))))))))))
 
   (def- decode-kids-v2 ((buf str) (pos i64) (end i64) (rem i64) (depth i64) (max-d i64) (cnt i64) (nc-max i64)
                         (styl-cnt i64) (ep-cnt i64) (h-cnt i64) (e-cnt i64) (strs (vec str))
-                        (umask i64) (umap (map i64 bool)) (acc (list ast/AmlNode))) -> (res/Result V2KidsRes str)
+                        (umask i64) (umap (map i64 bool)) (hs bool) (acc (list ast/AmlNode)))
+      -> (res/Result V2KidsRes str)
     (if (fx= rem 0)
-      (res/Ok (make-v2kidsres (reverse acc) pos cnt umask umap))
-      (match (decode-node-v2 buf pos end depth max-d cnt nc-max styl-cnt ep-cnt h-cnt e-cnt strs umask umap)
+      (res/Ok (make-v2kidsres (reverse acc) pos cnt umask umap hs))
+      (match (decode-node-v2 buf pos end depth max-d cnt nc-max styl-cnt ep-cnt h-cnt e-cnt strs umask umap hs)
         ((res/Err e) (res/Err e))
         ((res/Ok nr)
          (decode-kids-v2 buf (v2noderes-pos nr) end (fx- rem 1) depth max-d (v2noderes-cnt nr) nc-max
            styl-cnt ep-cnt h-cnt e-cnt strs (v2noderes-umask nr) (v2noderes-umap nr)
-           (cons (v2noderes-node nr) acc))))))
+           (v2noderes-has-subres nr) (cons (v2noderes-node nr) acc))))))
 
   (def- decode-node-v2-sec ((buf str) (off i64) (slen i64) (styl-cnt i64) (ep-cnt i64) (h-cnt i64) (e-cnt i64)
-                            (strs (vec str)) (lims lim/BrowserLimits)) -> (res/Result ast/AmlNode str)
+                            (strs (vec str)) (lims lim/BrowserLimits)) -> (res/Result (pair ast/AmlNode bool) str)
     (let ((end (fx+ off slen)))
       (match (read-uvarint buf off end)
         ((res/Err e) (res/Err e))
@@ -312,7 +440,7 @@
            (if (or (fx= nc 0) (fx> nc (lim/browserlimits-max-nodes lims)))
              (res/Err "ERR_LIMIT: NODE v2 count zero or exceeds max_nodes")
              (match (decode-node-v2 buf p1 end 1 (lim/browserlimits-max-depth lims) 0 nc
-                      styl-cnt ep-cnt h-cnt e-cnt strs 0 (map))
+                      styl-cnt ep-cnt h-cnt e-cnt strs 0 (map) nil)
                ((res/Err e) (res/Err e))
                ((res/Ok nr)
                 (let ((all-used? (if (fx<= styl-cnt 60)
@@ -325,7 +453,7 @@
                      (res/Err "ERR_BINARY: trailing bytes in NODE v2 section"))
                     ((not all-used?)
                      (res/Err "ERR_BINARY: unreferenced dead STYL entry violates canonical form"))
-                    (t (res/Ok (v2noderes-node nr)))))))))))))
+                    (t (res/Ok (cons (v2noderes-node nr) (v2noderes-has-subres nr))))))))))))))
 
   ;; Check that s[i..end) contains only zero bytes (canonical alignment padding).
   (def- all-zero-bytes? ((s str) (i i64) (end i64)) -> bool
@@ -747,8 +875,8 @@
                         ((res/Err e) (res/Err e))
                         ((res/Ok _) (res/Ok actn)))))))))))))))
 
-  ;; Decode an .amlb (AMLB v1 or compact AMLB v2) binary slab with full structural, CRC-32, and canonical validation.
-  (def aml-decode-bin-opts ((buf str) (limits lim/BrowserLimits)) -> (res/Result ast/AmlDoc str)
+  ;; Internal decoder returning (cons AmlDoc has-subres-or-v1?).
+  (def- aml-decode-bin-core ((buf str) (limits lim/BrowserLimits)) -> (res/Result (pair ast/AmlDoc bool) str)
     (let* ((lims (lim/browser-clamp-limits limits))
            (n (len buf)))
       (cond
@@ -815,7 +943,9 @@
                                                      (match (decode-node-v2-sec buf noff nlen (len styls)
                                                               (len (ast/capmanifest-embed-policies caps)) hc ec strs lims)
                                                        ((res/Err e) (res/Err e))
-                                                       ((res/Ok root) (res/Ok (ast/make-amldoc 1 meta caps styls root actn tier)))))
+                                                       ((res/Ok rpair)
+                                                        (res/Ok (cons (ast/make-amldoc 1 meta caps styls (car rpair) actn tier)
+                                                                      (cdr rpair))))))
                                                     ((< nlen 8)
                                                      (res/Err "ERR_BINARY: truncated NODE header"))
                                                     (t
@@ -836,7 +966,45 @@
                                                              (match (build-tree raws 0 1 (lim/browserlimits-max-depth lims))
                                                                ((res/Err e) (res/Err e))
                                                                ((res/Ok root)
-                                                                (res/Ok (ast/make-amldoc 1 meta caps styls root actn tier))))))))))))))))))))))))))))))))))))
+                                                                (res/Ok (cons (ast/make-amldoc 1 meta caps styls root actn tier) t))))))))))))))))))))))))))))))))))))
+
+  ;; Decode an .amlb (AMLB v1 or compact AMLB v2) binary slab with full structural, CRC-32, and canonical validation.
+  (def aml-decode-bin-opts ((buf str) (limits lim/BrowserLimits)) -> (res/Result ast/AmlDoc str)
+    (match (aml-decode-bin-core buf limits)
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr) (res/Ok (car pr)))))
+
+  ;; Fused single-pass .amlb decode + 4-gate security audit!
+  ;; On pure Tier-0 AMLB v2 payloads with zero capabilities, zero ACTN, and zero subresources/links,
+  ;; emits the exact SecReport inline without a redundant second 1,000-node AST walk; falls back to
+  ;; full sv/aml-sec-audit on ANY capability/code/subresource/v1/opaque case (100% semantically identical!).
+  (def aml-decode-bin-audited ((buf str) (orig u/Origin) (apol sv/AuditPolicy))
+      -> (res/Result (pair ast/AmlDoc sv/SecReport) str)
+    (match (aml-decode-bin-core buf (sv/auditpolicy-limits apol))
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr)
+       (let* ((doc (car pr))
+              (has-sub (cdr pr))
+              (caps (ast/amldoc-caps doc))
+              ;; Allowlist fast-tier0 ONLY for pure static Tier-0 v2 docs on non-opaque HTTPS/AML origins
+              ;; under standard non-negative max_allowed_caps (any other policy/scheme/kind runs full sv/aml-sec-audit!).
+              (sid (u/origin-scheme-id orig))
+              (fast-tier0 (and (not has-sub)
+                                 (null (ast/amldoc-actn doc))
+                                 (fx= (ast/amldoc-declared-tier doc) 0)
+                                 (fx= (ast/capmanifest-cap-mask caps) 0)
+                                 (fx= (ast/capmanifest-storage-quota caps) 0)
+                                 (null (ast/capmanifest-net-origins caps))
+                                 (null (ast/capmanifest-img-origins caps))
+                                 (null (ast/capmanifest-embed-origins caps))
+                                 (null (ast/capmanifest-embed-policies caps))
+                                 (fx>= (sv/auditpolicy-max-allowed-caps apol) 0)
+                                 (not (u/origin-opaque orig))
+                                 (or (fx= sid 1) (fx= sid 3)))))
+         (if fast-tier0
+           (let ((rp (sv/make-resolvedpolicy (u/origin-to-str orig) 0 0 nil nil nil)))
+             (res/Ok (cons doc (sv/make-secreport t 0 0 t rp nil))))
+           (res/Ok (cons doc (sv/aml-sec-audit doc orig apol))))))))
 
   ;; Decode an .amlb binary slab with default BrowserLimits.
   (def aml-decode-bin ((buf str)) -> (res/Result ast/AmlDoc str)

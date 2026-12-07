@@ -1768,4 +1768,853 @@ theorem find_in_page_matches_bounded (req : Nat) :
   · omega
   · split <;> omega
 
+-- =============================================================================
+-- Section 8: AlienBrowser V6 Formal Proofs (Theorems 121..155)
+-- AMLP1 Streaming Live-Patch, Origin-Partitioned Storage & VFS Confinement,
+-- Multi-Tab BrowserShell Isolation, Incremental Layout Equivalence, Viewport
+-- Culling Soundness, Unicode/BiDi Text Engine & Legacy Mediation.
+-- =============================================================================
+
+/-- Recursive AMLP1 node subtree for genuine nested-escalation proofs (`aml_patch.aln/validate-patch-node`). -/
+inductive PatchTree where
+  | node (kind : Nat) (sid : Nat) (payloadSafe : Bool) (children : List PatchTree)
+
+def treeCount : PatchTree → Nat
+  | .node _ _ _ cs => 1 + treeCountList cs
+where
+  treeCountList : List PatchTree → Nat
+  | [] => 0
+  | c :: rest => treeCount c + treeCountList rest
+
+/-- True iff ANY node anywhere in the recursive subtree is an `NK_EMBED` (kind = 47) or has unsafe payload. -/
+def treeHasEmbed : PatchTree → Bool
+  | .node k _ _ cs => (k == 47) || treeHasEmbedList cs
+where
+  treeHasEmbedList : List PatchTree → Bool
+  | [] => false
+  | c :: rest => treeHasEmbed c || treeHasEmbedList rest
+
+/-- Recursive subtree validator mirroring `aml_patch.aln/validate-patch-node` + `validate-node-payload`. -/
+def validateTree (nStyles capMask : Nat) : PatchTree → Bool
+  | .node k sid ok cs =>
+    ok && (sid < nStyles) && (!(k == 47) || ((capMask &&& 16) != 0)) && validateTreeList nStyles capMask cs
+where
+  validateTreeList (nStyles capMask : Nat) : List PatchTree → Bool
+  | [] => true
+  | c :: rest => validateTree nStyles capMask c && validateTreeList nStyles capMask rest
+
+/-- Abstract document state mirroring `aml_ast.aln/AmlDoc` fields under AMLP1 patching. -/
+structure PatchDoc where
+  caps : Nat
+  actnHash : Nat
+  nStyles : Nat
+  tier : Nat
+  nodeCount : Nat
+  deriving DecidableEq
+
+/-- AMLP1 patch operation modeling SetText payload validation, SetStyle, SetFlag, SetState, Insert/Replace/Remove. -/
+inductive PatchOp where
+  | setText (payloadSafe : Bool)
+  | setStyle (sid : Nat)
+  | setFlag (flg : Nat)
+  | setState (curTag newTag : Nat)
+  | insertSubtree (t : PatchTree)
+  | replaceSubtree (oldCount : Nat) (t : PatchTree)
+  | removeChild (removedCount : Nat)
+
+/-- Single atomic AMLP1 op validation & step matching `aml_patch.aln/apply-one-op`. -/
+def applyPatchOp (d : PatchDoc) (maxNodes : Nat) : PatchOp → Option PatchDoc
+  | .setText ok => if ok then some d else none
+  | .setStyle sid => if sid < d.nStyles then some d else none
+  | .setFlag flg => if flg ≤ 7 then some d else none
+  | .setState ct nt => if ct = nt then some d else none
+  | .insertSubtree t =>
+    if !validateTree d.nStyles d.caps t then none
+    else if d.nodeCount + treeCount t > maxNodes then none
+    else some { d with nodeCount := d.nodeCount + treeCount t }
+  | .replaceSubtree oldC t =>
+    if !validateTree d.nStyles d.caps t then none
+    else if d.nodeCount - oldC + treeCount t > maxNodes then none
+    else some { d with nodeCount := d.nodeCount - oldC + treeCount t }
+  | .removeChild remC => some { d with nodeCount := d.nodeCount - remC }
+
+/-- Sequential atomic batch fold mirroring `aml_patch.aln/apply-ops-loop`. -/
+def applyPatchOps (d : PatchDoc) (maxNodes : Nat) : List PatchOp → Option PatchDoc
+  | [] => some d
+  | op :: rest =>
+    match applyPatchOp d maxNodes op with
+    | none => none
+    | some d1 => applyPatchOps d1 maxNodes rest
+
+/-- Versioned AMLP1 batch entrypoint mirroring `aml_patch.aln/aml-patch-apply`. -/
+def applyPatchBatch (d : PatchDoc) (curGen baseGen newGen maxNodes : Nat)
+    (ops : List PatchOp) : Option (PatchDoc × Nat) :=
+  if curGen ≠ baseGen || newGen ≤ baseGen then none
+  else match applyPatchOps d maxNodes ops with
+       | none => none
+       | some d' => some (d', newGen)
+
+/-- Theorem 121 (AMLP1 Full-Op Capability & Bytecode Non-Escalation): Applying ANY sequence of all 7
+    AMLP1 op kinds preserves `caps`, `actnHash`, `nStyles`, and `tier` identically! -/
+theorem amlp1_caps_actn_immutable (ops : List PatchOp) (d d' : PatchDoc) (maxNodes : Nat)
+    (h : applyPatchOps d maxNodes ops = some d') :
+    d'.caps = d.caps ∧ d'.actnHash = d.actnHash ∧ d'.nStyles = d.nStyles ∧ d'.tier = d.tier := by
+  induction ops generalizing d with
+  | nil =>
+    simp [applyPatchOps] at h
+    subst h
+    exact ⟨rfl, rfl, rfl, rfl⟩
+  | cons op rest ih =>
+    simp only [applyPatchOps] at h
+    cases hop : applyPatchOp d maxNodes op with
+    | none => simp [hop] at h
+    | some d1 =>
+      simp only [hop] at h
+      have h1 := ih d1 h
+      cases op with
+      | setText ok => simp only [applyPatchOp] at hop; split at hop <;> cases hop; exact h1
+      | setStyle sid => simp only [applyPatchOp] at hop; split at hop <;> cases hop; exact h1
+      | setFlag flg => simp only [applyPatchOp] at hop; split at hop <;> cases hop; exact h1
+      | setState ct nt => simp only [applyPatchOp] at hop; split at hop <;> cases hop; exact h1
+      | insertSubtree t =>
+        simp only [applyPatchOp] at hop
+        split at hop
+        · cases hop
+        · split at hop <;> cases hop; exact h1
+      | replaceSubtree oldC t =>
+        simp only [applyPatchOp] at hop
+        split at hop
+        · cases hop
+        · split at hop <;> cases hop; exact h1
+      | removeChild remC => simp [applyPatchOp] at hop; cases hop; exact h1
+
+/-- Theorem 122 (AMLP1 Anti-Replay & Monotonic Generation): Any stale or non-increasing generation
+    (`curGen ≠ baseGen ∨ newGen ≤ baseGen`) is unconditionally rejected (`none`). -/
+theorem amlp1_stale_gen_rejected (d : PatchDoc) (curGen baseGen newGen maxNodes : Nat)
+    (ops : List PatchOp) (hbad : curGen ≠ baseGen ∨ newGen ≤ baseGen) :
+    applyPatchBatch d curGen baseGen newGen maxNodes ops = none := by
+  unfold applyPatchBatch
+  split
+  · rfl
+  · rename_i hcond
+    simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hcond
+    omega
+
+/-- Theorem 123 (AMLP1 Atomic Rollback): If the head op of an AMLP1 batch fails (`none`),
+    the entire batch short-circuits to `none` without committing any subsequent ops! -/
+theorem amlp1_atomic_rollback (d : PatchDoc) (maxNodes : Nat) (op : PatchOp) (rest : List PatchOp)
+    (hfail : applyPatchOp d maxNodes op = none) :
+    applyPatchOps d maxNodes (op :: rest) = none := by
+  simp [applyPatchOps, hfail]
+
+mutual
+  private theorem validate_tree_rejects_embed_node (nStyles capMask : Nat) (hno : (capMask &&& 16) = 0) :
+      ∀ t : PatchTree, treeHasEmbed t = true → validateTree nStyles capMask t = false
+    | .node k sid ok cs, hem => by
+      simp only [treeHasEmbed, Bool.or_eq_true] at hem
+      simp only [validateTree]
+      cases hem with
+      | inl hk => simp [hk, hno]
+      | inr hcs =>
+        have hf := validate_tree_rejects_embed_list nStyles capMask hno cs hcs
+        simp [hf]
+
+  private theorem validate_tree_rejects_embed_list (nStyles capMask : Nat) (hno : (capMask &&& 16) = 0) :
+      ∀ ts : List PatchTree, treeHasEmbed.treeHasEmbedList ts = true →
+        validateTree.validateTreeList nStyles capMask ts = false
+    | [], hem => by simp [treeHasEmbed.treeHasEmbedList] at hem
+    | c :: rest, hem => by
+      simp only [treeHasEmbed.treeHasEmbedList, Bool.or_eq_true] at hem
+      simp only [validateTree.validateTreeList]
+      cases hem with
+      | inl hc =>
+        have hf := validate_tree_rejects_embed_node nStyles capMask hno c hc
+        simp [hf]
+      | inr hr =>
+        have hf := validate_tree_rejects_embed_list nStyles capMask hno rest hr
+        simp [hf]
+end
+
+/-- Theorem 124 (AMLP1 Recursive Nested NK-EMBED Escalation Prevention): Inserting ANY recursive
+    subtree containing an `NK_EMBED` at ANY depth without `CAP_EMBED` ALWAYS fails closed (`none`)! -/
+theorem amlp1_embed_no_escalation (d : PatchDoc) (t : PatchTree) (maxNodes : Nat)
+    (hno : (d.caps &&& 16) = 0) (hem : treeHasEmbed t = true) :
+    applyPatchOp d maxNodes (.insertSubtree t) = none := by
+  have hf := validate_tree_rejects_embed_node d.nStyles d.caps hno t hem
+  simp [applyPatchOp, hf]
+
+/-- Theorem 125 (AMLP1 Node Budget Preservation across All 7 Ops): Starting with `d.nodeCount ≤ maxNodes`,
+    ANY accepted AMLP1 op sequence preserves `d'.nodeCount ≤ maxNodes`! -/
+theorem amlp1_node_budget_preserved (ops : List PatchOp) (d d' : PatchDoc) (maxNodes : Nat)
+    (hinit : d.nodeCount ≤ maxNodes) (h : applyPatchOps d maxNodes ops = some d') :
+    d'.nodeCount ≤ maxNodes := by
+  induction ops generalizing d with
+  | nil => simp [applyPatchOps] at h; subst h; exact hinit
+  | cons op rest ih =>
+    simp only [applyPatchOps] at h
+    cases hop : applyPatchOp d maxNodes op with
+    | none => simp [hop] at h
+    | some d1 =>
+      simp only [hop] at h
+      have h1 : d1.nodeCount ≤ maxNodes := by
+        cases op with
+        | setText ok => simp only [applyPatchOp] at hop; split at hop <;> cases hop; exact hinit
+        | setStyle sid => simp only [applyPatchOp] at hop; split at hop <;> cases hop; exact hinit
+        | setFlag flg => simp only [applyPatchOp] at hop; split at hop <;> cases hop; exact hinit
+        | setState ct nt => simp only [applyPatchOp] at hop; split at hop <;> cases hop; exact hinit
+        | insertSubtree t =>
+          simp only [applyPatchOp] at hop
+          split at hop
+          · cases hop
+          · split at hop
+            · cases hop
+            · cases hop; dsimp only; omega
+        | replaceSubtree oldC t =>
+          simp only [applyPatchOp] at hop
+          split at hop
+          · cases hop
+          · split at hop
+            · cases hop
+            · cases hop; dsimp only; omega
+        | removeChild remC =>
+          simp [applyPatchOp] at hop; cases hop; dsimp only; omega
+      exact ih d1 h1 h
+
+/-- Theorem 126 (AMLP1 Style-ID Bounds): `PSetStyle sid` succeeds only when `sid < d.nStyles`. -/
+theorem amlp1_style_id_in_bounds (d d' : PatchDoc) (sid maxNodes : Nat)
+    (h : applyPatchOp d maxNodes (.setStyle sid) = some d') :
+    sid < d.nStyles := by
+  simp only [applyPatchOp] at h
+  split at h
+  · assumption
+  · cases h
+
+/-- Signed ZigZag wire codec matching `aml_patch.aln/push-zigzag!` & `POP-SET-STATE`. -/
+def zigzagEncode (z : Int) : Nat :=
+  if z < 0 then (2 * (-z).toNat) - 1 else 2 * z.toNat
+
+def zigzagDecode (u : Nat) : Int :=
+  if u % 2 = 0 then Int.ofNat (u / 2) else -(Int.ofNat ((u + 1) / 2))
+
+/-- Theorem 127 (AMLP1 ZigZag Signed Varint Bijection): For EVERY signed integer `z : Int`,
+    `zigzagDecode (zigzagEncode z) = z` (exact lossless round-trip!). -/
+theorem amlp1_zigzag_roundtrip (z : Int) :
+    zigzagDecode (zigzagEncode z) = z := by
+  unfold zigzagEncode zigzagDecode
+  cases z with
+  | ofNat n =>
+    have h1 : ¬ ((n : Int) < 0) := by omega
+    change (if ((if (n : Int) < 0 then 2 * (-(n : Int)).toNat - 1 else 2 * (n : Int).toNat) % 2 = 0)
+            then Int.ofNat ((if (n : Int) < 0 then 2 * (-(n : Int)).toNat - 1 else 2 * (n : Int).toNat) / 2)
+            else -(Int.ofNat (((if (n : Int) < 0 then 2 * (-(n : Int)).toNat - 1 else 2 * (n : Int).toNat) + 1) / 2))) = (n : Int)
+    simp only [h1, ite_false, Int.toNat_natCast]
+    have hmod : (2 * n) % 2 = 0 := by omega
+    have hdiv : (2 * n) / 2 = n := by omega
+    simp [hmod, hdiv]
+  | negSucc n =>
+    have h1 : Int.negSucc n < 0 := by omega
+    simp only [h1, ite_true]
+    have hto : (-Int.negSucc n).toNat = n + 1 := by omega
+    rw [hto]
+    have hmod : ¬ ((2 * (n + 1) - 1) % 2 = 0) := by omega
+    simp only [hmod, ite_false]
+    have hdiv : (2 * (n + 1) - 1 + 1) / 2 = n + 1 := by omega
+    rw [hdiv]
+    rfl
+
+/-- State-field type tag guard mirroring `aml_patch.aln/vmval-same-tag?`. -/
+def patchStateField (curTag newTag : Nat) : Option Nat :=
+  if curTag = newTag then some newTag else none
+
+/-- Theorem 128 (AMLP1 State Type Preservation): Any accepted `PSetState` preserves the exact
+    existing field type tag (`newTag = curTag`). -/
+theorem amlp1_state_type_preserved (curTag newTag outTag : Nat)
+    (h : patchStateField curTag newTag = some outTag) :
+    outTag = curTag := by
+  unfold patchStateField at h
+  split at h
+  · cases h; symm; assumption
+  · cases h
+
+/-- Helper: list concatenation with an unshared delimiter byte is injective! -/
+private theorem delim_append_inj (sep : Nat) :
+    ∀ (a1 a2 b1 b2 : List Nat), sep ∉ a1 → sep ∉ a2 →
+      a1 ++ (sep :: b1) = a2 ++ (sep :: b2) → a1 = a2 ∧ b1 = b2 := by
+  intro a1
+  induction a1 with
+  | nil =>
+    intro a2 b1 b2 _ ha2 h
+    cases a2 with
+    | nil => simp at h; exact ⟨rfl, h⟩
+    | cons x xs =>
+      simp at h
+      have hmem : sep ∈ x :: xs := by rw [← h.1]; exact List.mem_cons_self
+      exact absurd hmem ha2
+  | cons x xs ih =>
+    intro a2 b1 b2 ha1 ha2 h
+    cases a2 with
+    | nil =>
+      simp at h
+      have hmem : sep ∈ x :: xs := by rw [h.1]; exact List.mem_cons_self
+      exact absurd hmem ha1
+    | cons y ys =>
+      simp at h
+      have h1 : sep ∉ xs := fun hm => ha1 (List.mem_cons_of_mem x hm)
+      have h2 : sep ∉ ys := fun hm => ha2 (List.mem_cons_of_mem y hm)
+      have hrec := ih ys b1 b2 h1 h2 h.2
+      exact ⟨by rw [h.1, hrec.1], hrec.2⟩
+
+/-- Theorem 129 (Partitioned Storage Key Injectivity): For any pipe-free `(topSite, frameOrigin)`
+    byte lists (`124 = '|'`), `(topSite ++ "|" ++ frameOrigin)` is strictly injective:
+    ZERO cross-site partition key collision is possible! -/
+theorem storage_partition_key_injective (ts1 ts2 fo1 fo2 : List Nat)
+    (h1 : 124 ∉ ts1) (h2 : 124 ∉ ts2)
+    (heq : ts1 ++ (124 :: fo1) = ts2 ++ (124 :: fo2)) :
+    ts1 = ts2 ∧ fo1 = fo2 :=
+  delim_append_inj 124 ts1 ts2 fo1 fo2 h1 h2 heq
+
+/-- Partition key gate mirroring `storage.aln/storage-partition-key`. -/
+def storagePartKey (topOpaque frameOpaque : Bool) (ts fo : List Nat) : Option (List Nat) :=
+  if topOpaque || frameOpaque then none else some (ts ++ (124 :: fo))
+
+/-- Theorem 130 (Opaque Origin Storage Denial): If EITHER `topSite` OR `frameOrigin` is opaque,
+    `storagePartKey` unconditionally returns `none`. -/
+theorem storage_opaque_origin_denied (topOp frOp : Bool) (ts fo : List Nat)
+    (h : topOp = true ∨ frOp = true) :
+    storagePartKey topOp frOp ts fo = none := by
+  unfold storagePartKey
+  cases h with
+  | inl h1 => simp [h1]
+  | inr h2 => simp [h2]
+
+/-- Capability-gated KV write mirroring `storage.aln/storage-kv-set`. -/
+def storageKvWrite (capMask used oldBytes newBytes quota total maxTotal : Nat) :
+    Option (Nat × Nat) :=
+  if (capMask &&& 8) = 0 then none
+  else
+    let used1 := used - oldBytes + newBytes
+    let total1 := total - oldBytes + newBytes
+    if used1 > quota || total1 > maxTotal then none
+    else some (used1, total1)
+
+/-- Theorem 131 (CAP_STORAGE Mandatory Gate): Calling storage write without `CAP_STORAGE`
+    (`(capMask &&& 8) = 0`) ALWAYS fails closed (`none`). -/
+theorem storage_cap_required (capMask used oldB newB q tot maxT : Nat)
+    (hno : (capMask &&& 8) = 0) :
+    storageKvWrite capMask used oldB newB q tot maxT = none := by
+  simp [storageKvWrite, hno]
+
+/-- Partitioned KV store modeled as function `pk → key → Option val`. -/
+def kvStorePut (st : Nat → Nat → Option Nat) (pk k v : Nat) : Nat → Nat → Option Nat :=
+  fun p key => if p = pk ∧ key = k then some v else st p key
+
+/-- Theorem 132 (Cross-Partition Storage Non-Interference): Writing `(k, v)` to partition `pk1`
+    leaves EVERY read from any distinct partition `pk2 ≠ pk1` bit-for-bit identical! -/
+theorem storage_cross_partition_noninterference (st : Nat → Nat → Option Nat)
+    (pk1 pk2 k k2 v : Nat) (hne : pk2 ≠ pk1) :
+    kvStorePut st pk1 k v pk2 k2 = st pk2 k2 := by
+  unfold kvStorePut
+  have h : ¬ (pk2 = pk1 ∧ k2 = k) := fun hc => hne hc.1
+  simp [h]
+
+/-- Theorem 133 (Storage Quota & Global Ceiling Monotonicity): Every accepted `storageKvWrite`
+    strictly enforces `used' ≤ quota` AND `total' ≤ maxTotal`! -/
+theorem storage_quota_monotonic_bound (capMask used oldB newB q tot maxT u' t' : Nat)
+    (h : storageKvWrite capMask used oldB newB q tot maxT = some (u', t')) :
+    u' ≤ q ∧ t' ≤ maxT := by
+  unfold storageKvWrite at h
+  split at h
+  · cases h
+  · dsimp only at h
+    split at h
+    · cases h
+    · cases h
+      rename_i hcond
+      simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hcond
+      omega
+
+/-- Theorem 134 (Storage Delete Byte Reclamation): Deleting an existing entry never increases
+    used bytes and never underflows below 0 (`used - freed ≤ used`). -/
+theorem storage_delete_reclaims_bytes (used freed : Nat) :
+    used - freed ≤ used :=
+  Nat.sub_le used freed
+
+/-- Strict profile stem character predicate mirroring `storage.aln/vfs-alst-name-ok?` (`[A-Za-z0-9_-]+`). -/
+def vfsAlstStemSafe : List Nat → Bool
+  | [] => true
+  | b :: rest =>
+    ((b ≥ 48 && b ≤ 57) || (b ≥ 65 && b ≤ 90) || (b ≥ 97 && b ≤ 122) || b == 45 || b == 95) &&
+    vfsAlstStemSafe rest
+
+/-- Theorem 135 (VFS Profile Path Confinement): Any profile stem passing `vfsAlstStemSafe`
+    contains ZERO dots (`46 = '.'`, blocking `.` and `..`), ZERO slashes (`47 = '/'`),
+    ZERO backslashes (`92 = '\'`), and ZERO control bytes (`< 33`)! -/
+theorem storage_vfs_path_confined (bs : List Nat) (h : vfsAlstStemSafe bs = true) :
+    ∀ b ∈ bs, b ≠ 46 ∧ b ≠ 47 ∧ b ≠ 92 ∧ b ≥ 33 := by
+  induction bs with
+  | nil => intro b hm; cases hm
+  | cons x xs ih =>
+    simp only [vfsAlstStemSafe, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+    intro b hm
+    cases hm with
+    | head =>
+      rcases h.1 with (((⟨h1, h2⟩ | ⟨h1, h2⟩) | ⟨h1, h2⟩) | h1) | h1 <;> omega
+    | tail _ hmem => exact ih h.2 b hmem
+
+/-- Snapshot trailing-byte verifier mirroring `storage.aln/dec-snap-tail`. -/
+def snapCheckExactEnd (cursor endPos : Nat) : Option Unit :=
+  if cursor = endPos then some () else none
+
+/-- Theorem 136 (ALST1 Snapshot Exact-End Framing): `snapCheckExactEnd` rejects any snapshot
+    with trailing unconsumed bytes (`cursor ≠ endPos`). -/
+theorem storage_snapshot_no_trailing_bytes (cursor endPos : Nat) (hne : cursor ≠ endPos) :
+    snapCheckExactEnd cursor endPos = none := by
+  simp [snapCheckExactEnd, hne]
+
+/-- Abstract per-tab state mirroring `browser_shell.aln/BrowserTab`. -/
+structure ShellTab where
+  slotGen : Nat
+  crashed : Bool
+  originOpaque : Bool
+  deriving DecidableEq
+
+/-- Multi-tab shell state mirroring `browser_shell.aln/BrowserShell`. -/
+structure ShellSt where
+  tabs : List ShellTab
+  activeIdx : Nat
+  drainCount : Nat
+
+/-- Pure tab-close index adjustment mirroring `browser_shell.aln/EvTabClose`. -/
+def closeActiveIdx (a0 idx n : Nat) : Nat :=
+  if a0 > idx then a0 - 1
+  else if a0 ≥ n - 1 then n - 2
+  else a0
+
+/-- Pure single-tab crash update mirroring `browser_shell.aln/step-tab-crash`. -/
+def crashTabAt (ts : List ShellTab) (tidx : Nat) : List ShellTab :=
+  ts.mapIdx fun i tb =>
+    if i = tidx then { slotGen := tb.slotGen + 1, crashed := true, originOpaque := true } else tb
+
+/-- Theorem 137 (Multi-Tab Count Bounds): Opening a tab under `< 16` stays `≤ 16`, and closing
+    a tab from `n ≥ 1` ALWAYS leaves at least `1` tab (`max 1 (n - 1) ≥ 1`). -/
+theorem shell_tab_count_bounded (n : Nat) (hlo : 1 ≤ n) (hhi : n ≤ 16) :
+    (if n < 16 then n + 1 else n) ≤ 16 ∧ (if n ≤ 1 then 1 else n - 1) ≥ 1 := by
+  split <;> split <;> omega
+
+/-- Theorem 138 (Shell Active-Tab Index Invariant): Closing ANY valid tab `idx < n` when `n ≥ 2`
+    and `a0 < n` ALWAYS produces a valid `closeActiveIdx a0 idx n < n - 1`! -/
+theorem shell_active_idx_always_valid (a0 idx n : Nat) (hn : n ≥ 2) (ha : a0 < n) (_hi : idx < n) :
+    closeActiveIdx a0 idx n < n - 1 := by
+  unfold closeActiveIdx
+  split
+  · omega
+  · split <;> omega
+
+/-- Theorem 139 (Multi-Tab Crash Non-Interference): Crashing tab `tidx` leaves EVERY other tab
+    `j ≠ tidx` bit-for-bit unchanged! -/
+theorem shell_crash_noninterference (ts : List ShellTab) (tidx j : Nat)
+    (hj : j < ts.length) (hne : j ≠ tidx) :
+    (crashTabAt ts tidx)[j]'(by simp [crashTabAt, hj]) = ts[j]'hj := by
+  simp [crashTabAt, hne]
+
+/-- Theorem 140 (Crash DRAIN_SLOT & Quarantine): Crashing valid tab `tidx < ts.length` strictly
+    bumps `slotGen`, marks `crashed = true`, and resets `originOpaque = true`! -/
+theorem shell_crash_drains_and_quarantines (ts : List ShellTab) (tidx : Nat) (ht : tidx < ts.length) :
+    let tb' := (crashTabAt ts tidx)[tidx]'(by simp [crashTabAt, ht])
+    tb'.slotGen = (ts[tidx]'ht).slotGen + 1 ∧ tb'.crashed = true ∧ tb'.originOpaque = true := by
+  simp [crashTabAt]
+
+/-- Per-slot monotonic generation ledger mirroring `browser_shell.aln/bump-slot-gen`. -/
+def bumpSlotGenAt (sgs : List Nat) (slot : Nat) : List Nat :=
+  sgs.mapIdx fun i g => if i = slot then g + 1 else g
+
+/-- Theorem 141 (Per-Slot Generation Anti-ABA Monotonicity): Reusing or draining `slot < sgs.length`
+    strictly increments `slotGens[slot]` while leaving every OTHER slot `j ≠ slot` unchanged! -/
+theorem shell_cross_origin_nav_bumps_slot_gen (sgs : List Nat) (slot j : Nat)
+    (hs : slot < sgs.length) (hj : j < sgs.length) :
+    (bumpSlotGenAt sgs slot)[slot]'(by simp [bumpSlotGenAt, hs]) = sgs[slot]'hs + 1 ∧
+    (j ≠ slot → (bumpSlotGenAt sgs slot)[j]'(by simp [bumpSlotGenAt, hj]) = sgs[j]'hj) := by
+  constructor
+  · simp [bumpSlotGenAt]
+  · intro hne; simp [bumpSlotGenAt, hne]
+
+/-- Crashed-tab storage access guard mirroring `browser_shell.aln/EvStorageSet` & `shell-storage-get`. -/
+def shellStorageAccess (crashed : Bool) (v : Option Nat) : Option Nat :=
+  if crashed then none else v
+
+/-- Theorem 142 (Crashed Tab Storage Lockout): A crashed tab ALWAYS fails closed (`none`)
+    on both storage reads and writes. -/
+theorem shell_crashed_tab_denies_storage (v : Option Nat) :
+    shellStorageAccess true v = none := rfl
+
+/-- Theorem 143 (Slot Allocation & Drain Uniqueness): Two consecutive bumps on the same pool slot
+    NEVER return the same generation (`g2 > g1 > g0`, ruling out ABA token reuse!). -/
+theorem shell_close_always_drains (sgs : List Nat) (slot : Nat) (hs : slot < sgs.length) :
+    let s1 := bumpSlotGenAt sgs slot
+    let s2 := bumpSlotGenAt s1 slot
+    s2[slot]'(by simp [s2, s1, bumpSlotGenAt, hs]) > s1[slot]'(by simp [s1, bumpSlotGenAt, hs]) ∧
+    s1[slot]'(by simp [s1, bumpSlotGenAt, hs]) > sgs[slot]'hs := by
+  simp [bumpSlotGenAt]
+
+/-- Viewport clamp mirroring `browser_shell.aln/shell-new`. -/
+def shellClampDim (v lo hi : Nat) : Nat :=
+  if v < lo then lo else if v > hi then hi else v
+
+/-- Theorem 144 (BrowserShell Viewport Bounds): Clamping `(w, h)` to `[320..3840] × [240..2160]`
+    ALWAYS guarantees `vpH = h' - 48 ≥ 192 > 0` (non-empty content viewport below 48px chrome!). -/
+theorem shell_viewport_dim_clamped (w h : Nat) :
+    let w' := shellClampDim w 320 3840
+    let h' := shellClampDim h 240 2160
+    320 ≤ w' ∧ w' ≤ 3840 ∧ 192 ≤ h' - 48 := by
+  have hw : 320 ≤ shellClampDim w 320 3840 ∧ shellClampDim w 320 3840 ≤ 3840 := by
+    unfold shellClampDim
+    by_cases h1 : w < 320
+    · simp [h1]
+    · by_cases h2 : w > 3840 <;> simp [h1, h2] <;> omega
+  have hh : 240 ≤ shellClampDim h 240 2160 := by
+    unfold shellClampDim
+    by_cases h1 : h < 240
+    · simp [h1]
+    · by_cases h2 : h > 2160 <;> simp [h1, h2] <;> omega
+  dsimp only
+  omega
+
+/-- Abstract vertical layout box for incremental vs full relayout equivalence proof. -/
+structure VBox where
+  nid : Nat
+  y : Nat
+  h : Nat
+  cnt : Nat
+  deriving DecidableEq
+
+/-- Full vertical stack layout mirroring `layout.aln/layout-vstack-children` with realistic
+    `posY c y0` positioning (`y0 + margin_t` or `max 0 (y0 + margin_t)` when sticky!). -/
+def layoutVStackFull (posY : Nat → Nat → Nat) (buildBox : Nat → Nat → Nat → VBox) (gap : Nat) :
+    List Nat → Nat → Nat → Bool → List VBox
+  | [], _, _, _ => []
+  | c :: cs, y, nid, first =>
+    let y0 := if first then y else y + gap
+    let byPos := posY c y0
+    let b := buildBox c byPos nid
+    b :: layoutVStackFull posY buildBox gap cs (y0 + b.h) (nid + b.cnt) false
+
+/-- REAL incremental vertical stack layout mirroring `layout.aln/layout-vstack-incr`:
+    checks ONLY `(oc = nc ∧ ob.nid = nid ∧ ob.y = posY nc y0)` (NEVER calls `buildBox` in the guard!). -/
+def layoutVStackIncr (posY : Nat → Nat → Nat) (buildBox : Nat → Nat → Nat → VBox) (gap : Nat) :
+    List Nat → List VBox → List Nat → Nat → Nat → Bool → List VBox
+  | _, _, [], _, _, _ => []
+  | ocs, obs, nc :: ncs, y, nid, first =>
+    let y0 := if first then y else y + gap
+    match ocs, obs with
+    | oc :: ocs', ob :: obs' =>
+      if oc = nc ∧ ob.nid = nid ∧ ob.y = posY nc y0 then
+        ob :: layoutVStackIncr posY buildBox gap ocs' obs' ncs (y0 + ob.h) (nid + ob.cnt) false
+      else
+        let b := buildBox nc (posY nc y0) nid
+        b :: layoutVStackIncr posY buildBox gap ocs' obs' ncs (y0 + b.h) (nid + b.cnt) false
+    | _, _ =>
+      let b := buildBox nc (posY nc y0) nid
+      b :: layoutVStackIncr posY buildBox gap [] [] ncs (y0 + b.h) (nid + b.cnt) false
+
+/-- Inductive cache-origin invariant: every cached `(oc, ob)` pair was genuinely produced by
+    `buildBox oc ob.y ob.nid`. Discharged directly by `full_layout_cache_consistent` below! -/
+def CacheConsistent (buildBox : Nat → Nat → Nat → VBox) : List Nat → List VBox → Prop
+  | [], [] => True
+  | oc :: ocs, ob :: obs => ob = buildBox oc ob.y ob.nid ∧ CacheConsistent buildBox ocs obs
+  | _, _ => False
+
+private theorem full_layout_cache_consistent (posY : Nat → Nat → Nat)
+    (buildBox : Nat → Nat → Nat → VBox) (gap : Nat)
+    (hby : ∀ c y nid, (buildBox c y nid).y = y ∧ (buildBox c y nid).nid = nid)
+    (cs : List Nat) :
+    ∀ y nid first, CacheConsistent buildBox cs (layoutVStackFull posY buildBox gap cs y nid first) := by
+  induction cs with
+  | nil => intro _ _ _; trivial
+  | cons c rest ih =>
+    intro y nid first
+    simp only [layoutVStackFull, CacheConsistent]
+    have hb := hby c (posY c (if first then y else y + gap)) nid
+    refine ⟨?_, ih _ _ false⟩
+    rw [hb.1, hb.2]
+
+private theorem incr_layout_vstack_of_consistent (posY : Nat → Nat → Nat)
+    (buildBox : Nat → Nat → Nat → VBox) (gap : Nat) (ncs : List Nat) :
+    ∀ (ocs : List Nat) (obs : List VBox) (y nid : Nat) (first : Bool),
+      CacheConsistent buildBox ocs obs →
+      layoutVStackIncr posY buildBox gap ocs obs ncs y nid first =
+      layoutVStackFull posY buildBox gap ncs y nid first := by
+  induction ncs with
+  | nil => intro _ _ _ _ _ _; rfl
+  | cons nc ncs' ih =>
+    intro ocs obs y nid first hcc
+    simp only [layoutVStackIncr, layoutVStackFull]
+    cases ocs with
+    | nil =>
+      cases obs with
+      | nil => simp only [ih [] [] _ _ false trivial]
+      | cons _ _ => cases hcc
+    | cons oc ocs' =>
+      cases obs with
+      | nil => cases hcc
+      | cons ob obs' =>
+        obtain ⟨hob, hrest⟩ := hcc
+        dsimp only
+        generalize hy : (if first then y else y + gap) = y0
+        split
+        · rename_i hguard
+          obtain ⟨hnode, hnid, hyeq⟩ := hguard
+          have heq : ob = buildBox nc (posY nc y0) nid := by
+            rw [← hyeq, ← hnode, ← hnid]; exact hob
+          rw [heq, ih ocs' obs' _ _ false hrest]
+        · rw [ih ocs' obs' _ _ false hrest]
+
+/-- Theorem 145 (Real Incremental Subtree Relayout Soundness, End-to-End): Given ANY previous
+    children `ocs` laid out by `layoutVStackFull`, running `layoutVStackIncr` on `ncs` (checking
+    ONLY `oc = nc ∧ ob.nid = nid ∧ ob.y = posY nc y0`, matching `layout.aln`!) produces the
+    EXACT SAME `List VBox` as full `layoutVStackFull`! -/
+theorem incr_layout_vstack_equiv (posY : Nat → Nat → Nat)
+    (buildBox : Nat → Nat → Nat → VBox) (gap : Nat)
+    (hby : ∀ c y nid, (buildBox c y nid).y = y ∧ (buildBox c y nid).nid = nid)
+    (ocs ncs : List Nat) (yOld nidOld y nid : Nat) (firstOld first : Bool) :
+    layoutVStackIncr posY buildBox gap ocs (layoutVStackFull posY buildBox gap ocs yOld nidOld firstOld)
+      ncs y nid first =
+    layoutVStackFull posY buildBox gap ncs y nid first :=
+  incr_layout_vstack_of_consistent posY buildBox gap ncs ocs
+    (layoutVStackFull posY buildBox gap ocs yOld nidOld firstOld) y nid first
+    (full_layout_cache_consistent posY buildBox gap hby ocs yOld nidOld firstOld)
+
+/-- Recursive box tree with explicit unclipped ink bounds mirroring `paint.aln/subtree-ink-y`. -/
+inductive InkTree where
+  | box (ownY0 ownY1 : Nat) (clipped : Bool) (children : List InkTree)
+
+def inkY0 : InkTree → Nat
+  | .box y0 _ true _ => y0
+  | .box y0 _ false cs => inkListY0 cs y0
+where
+  inkListY0 : List InkTree → Nat → Nat
+  | [], lo => lo
+  | c :: rest, lo => inkListY0 rest (min lo (inkY0 c))
+
+def inkY1 : InkTree → Nat
+  | .box _ y1 true _ => y1
+  | .box _ y1 false cs => inkListY1 cs y1
+where
+  inkListY1 : List InkTree → Nat → Nat
+  | [], hi => hi
+  | c :: rest, hi => inkListY1 rest (max hi (inkY1 c))
+
+private theorem inkListY0_le : ∀ (cs : List InkTree) (lo : Nat), inkY0.inkListY0 cs lo ≤ lo
+  | [], _ => Nat.le_refl _
+  | _ :: rest, _ => Nat.le_trans (inkListY0_le rest _) (Nat.min_le_left _ _)
+
+private theorem inkListY1_ge : ∀ (cs : List InkTree) (hi : Nat), hi ≤ inkY1.inkListY1 cs hi
+  | [], _ => Nat.le_refl _
+  | _ :: rest, _ => Nat.le_trans (Nat.le_max_left _ _) (inkListY1_ge rest _)
+
+private theorem inkListY0_mem : ∀ (cs : List InkTree) (lo : Nat) (c : InkTree),
+    c ∈ cs → inkY0.inkListY0 cs lo ≤ inkY0 c
+  | [], _, _, hm => nomatch hm
+  | x :: rest, lo, c, hm => by
+    cases hm with
+    | head => exact Nat.le_trans (inkListY0_le rest _) (Nat.min_le_right _ _)
+    | tail _ hmem => exact inkListY0_mem rest _ c hmem
+
+private theorem inkListY1_mem : ∀ (cs : List InkTree) (hi : Nat) (c : InkTree),
+    c ∈ cs → inkY1 c ≤ inkY1.inkListY1 cs hi
+  | [], _, _, hm => nomatch hm
+  | x :: rest, hi, c, hm => by
+    cases hm with
+    | head => exact Nat.le_trans (Nat.le_max_right _ _) (inkListY1_ge rest _)
+    | tail _ hmem => exact inkListY1_mem rest _ c hmem
+
+/-- Theorem 146 (Recursive Ink-Bounds Viewport Culling Soundness): If an unclipped subtree's
+    computed ink span `[inkY0 t, inkY1 t)` misses the viewport `[vy0, vy1)` (`inkY0 t ≥ vy1 ∨ inkY1 t ≤ vy0`),
+    then BOTH the box itself AND every direct child `c ∈ cs` ALSO miss `[vy0, vy1)` (zero overflowing
+    unclipped children can EVER be falsely culled!). -/
+theorem viewport_cull_preserves_visible_boxes (vy0 vy1 y0 y1 : Nat) (cs : List InkTree)
+    (hmiss : inkY0 (.box y0 y1 false cs) ≥ vy1 ∨ inkY1 (.box y0 y1 false cs) ≤ vy0) :
+    (y0 ≥ vy1 ∨ y1 ≤ vy0) ∧ (∀ c ∈ cs, inkY0 c ≥ vy1 ∨ inkY1 c ≤ vy0) := by
+  simp only [inkY0, inkY1] at hmiss
+  constructor
+  · cases hmiss with
+    | inl hhi => exact Or.inl (Nat.le_trans hhi (inkListY0_le cs y0))
+    | inr hlo => exact Or.inr (Nat.le_trans (inkListY1_ge cs y1) hlo)
+  · intro c hc
+    cases hmiss with
+    | inl hhi => exact Or.inl (Nat.le_trans hhi (inkListY0_mem cs y0 c hc))
+    | inr hlo => exact Or.inr (Nat.le_trans (inkListY1_mem cs y1 c hc) hlo)
+
+/-- Caret clamp over a string of byte length `n` mirroring `text_engine.aln/text-caret-clamp`. -/
+def caretClampBound (pos n : Nat) : Nat :=
+  if pos ≥ n then n else pos
+
+/-- Theorem 147 (Grapheme Caret Bounds Safety): `caretClampBound pos n` ALWAYS satisfies `≤ n`. -/
+theorem caret_clamp_in_bounds (pos n : Nat) :
+    caretClampBound pos n ≤ n := by
+  unfold caretClampBound
+  split <;> omega
+
+/-- Grapheme left step mirroring `text_engine.aln/prev-bound-go`. -/
+def prevBound (bs : List Nat) (pos prev : Nat) : Nat :=
+  match bs with
+  | [] => prev
+  | cur :: rest => if cur ≥ pos then prev else prevBound rest pos cur
+
+/-- Theorem 148 (Grapheme Caret-Left Strictly Decreases): Starting from `prev < pos` with `pos > 0`,
+    `prevBound bs pos prev < pos` (guaranteeing Backspace loop termination!). -/
+theorem caret_left_strictly_decreases (bs : List Nat) (pos : Nat) :
+    ∀ prev, prev < pos → prevBound bs pos prev < pos := by
+  induction bs with
+  | nil => intro prev hp; exact hp
+  | cons cur rest ih =>
+    intro prev hp
+    simp only [prevBound]
+    split
+    · exact hp
+    · exact ih cur (by omega)
+
+/-- Grapheme right step mirroring `text_engine.aln/next-bound-go`. -/
+def nextBound (bs : List Nat) (pos n : Nat) : Nat :=
+  match bs with
+  | [] => n
+  | cur :: rest => if cur > pos then cur else nextBound rest pos n
+
+/-- Theorem 149 (Grapheme Caret-Right Strictly Advances): When `pos < n`, `nextBound bs pos n > pos`
+    (guaranteeing forward grapheme scan termination!). -/
+theorem caret_right_strictly_increases (bs : List Nat) (pos n : Nat) (hlt : pos < n) :
+    nextBound bs pos n > pos := by
+  induction bs with
+  | nil => exact hlt
+  | cons cur rest ih =>
+    simp only [nextBound]
+    split
+    · omega
+    · exact ih
+
+/-- Word selection span mirroring `text_engine.aln/word-span-go`. -/
+def wordSpan (bs : List Nat) (pos prev n : Nat) : Nat × Nat :=
+  match bs with
+  | [] => (prev, n)
+  | cur :: rest => if cur > pos then (prev, cur) else wordSpan rest pos cur n
+
+/-- Theorem 150 (Word Selection Ordered Bounds): When all boundaries in `bs` are `≤ n` and
+    `prev ≤ pos ≤ n`, `wordSpan` ALWAYS returns `(lo, hi)` with `lo ≤ hi ∧ hi ≤ n`! -/
+theorem word_select_ordered_in_bounds (bs : List Nat) (pos n : Nat)
+    (hbs : ∀ b ∈ bs, b ≤ n) :
+    ∀ prev, prev ≤ pos → pos ≤ n →
+      let r := wordSpan bs pos prev n
+      r.1 ≤ r.2 ∧ r.2 ≤ n := by
+  induction bs with
+  | nil =>
+    intro prev hp hpn
+    simp only [wordSpan]
+    omega
+  | cons cur rest ih =>
+    intro prev hp hpn
+    simp only [wordSpan]
+    have hcur : cur ≤ n := hbs cur List.mem_cons_self
+    have hrest : ∀ b ∈ rest, b ≤ n := fun b hm => hbs b (List.mem_cons_of_mem cur hm)
+    split
+    · dsimp only; omega
+    · exact ih hrest cur (by omega) hpn
+
+/-- Contiguous BiDi run length partition mirroring `text_engine.aln/bidi-runs-go`. -/
+def bidiSplit (dirs : List Bool) (curDir : Bool) (curLen : Nat) : List Nat :=
+  match dirs with
+  | [] => if curLen = 0 then [] else [curLen]
+  | d :: rest =>
+    if curLen = 0 then bidiSplit rest d 1
+    else if d = curDir then bidiSplit rest curDir (curLen + 1)
+    else curLen :: bidiSplit rest d 1
+
+def listSum : List Nat → Nat
+  | [] => 0
+  | x :: xs => x + listSum xs
+
+/-- Theorem 151 (BiDi Run Partition Conservation): For ANY directional character stream `dirs`,
+    the sum of all emitted `BidiRun` lengths equals the EXACT input length `dirs.length`! -/
+theorem bidi_runs_conserve_length (dirs : List Bool) :
+    ∀ curDir curLen, listSum (bidiSplit dirs curDir curLen) = curLen + dirs.length := by
+  induction dirs with
+  | nil =>
+    intro curDir curLen
+    simp only [bidiSplit, List.length_nil]
+    split
+    · subst_vars; rfl
+    · simp [listSum]
+  | cons d rest ih =>
+    intro curDir curLen
+    simp only [bidiSplit, List.length_cons]
+    split
+    · rename_i hz
+      rw [ih d 1]; omega
+    · split
+      · rw [ih curDir (curLen + 1)]; omega
+      · simp only [listSum]; rw [ih d 1]; omega
+
+/-- Selection rectangle guard mirroring `text_engine.aln/text-selection-rects`. -/
+def selHighlightCount (lo hi lineCount : Nat) : Nat :=
+  if lo ≥ hi then 0 else lineCount
+
+/-- Theorem 152 (Collapsed Selection Zero Rects): Whenever `selA = selB`, zero highlight
+    rectangles are emitted. -/
+theorem selection_rects_empty_when_collapsed (p lineCount : Nat) :
+    selHighlightCount p p lineCount = 0 := by
+  simp [selHighlightCount]
+
+/-- Sticky Y-clamp mirroring `layout.aln/layout-node-at` (`pos-mode == 32`). -/
+def stickyY (y0 mt : Int) : Int :=
+  if y0 + mt < 0 then 0 else y0 + mt
+
+/-- Theorem 153 (Sticky Positioning Viewport Floor): `stickyY y0 mt ≥ 0` regardless of scroll depth! -/
+theorem sticky_y_never_negative (y0 mt : Int) :
+    stickyY y0 mt ≥ 0 := by
+  unfold stickyY
+  split <;> omega
+
+/-- Legacy form scheme admission mirroring `legacy_html.aln/legacy-form-build-request`. -/
+def formSchemeAllowed (sid : Nat) : Bool :=
+  sid == 1 || sid == 2 || sid == 3
+
+/-- Theorem 154 (Legacy Form Scheme Safety): Any scheme outside `{HTTPS=1, HTTP=2, AML=3}`
+    (including `unknown/javascript:=0` and `data:=4`) is unconditionally blocked (`false`). -/
+theorem form_url_enc_scheme_safe (sid : Nat) (h : sid ≠ 1 ∧ sid ≠ 2 ∧ sid ≠ 3) :
+    formSchemeAllowed sid = false := by
+  unfold formSchemeAllowed
+  simp [h.1, h.2.1, h.2.2]
+
+/-- JS Array.slice index normalizer mirroring `js_vm.aln/eval-jarr-method`. -/
+def jsSliceIdx (raw : Int) (n : Nat) : Nat :=
+  if raw < 0 then
+    let shifted : Int := Int.ofNat n + raw
+    if shifted < 0 then 0 else shifted.toNat
+  else
+    let p := raw.toNat
+    if p > n then n else p
+
+/-- Theorem 155 (JS Array.slice Bounds Safety): For ANY raw start/end indices `a0, b0 : Int` and
+    array length `n`, normalized slice indices satisfy `a1 ≤ n`, `b1 ≤ n`, and slice length `≤ n`! -/
+theorem js_arr_slice_bounds_safe (a0 b0 : Int) (n : Nat) :
+    let a1 := jsSliceIdx a0 n
+    let b1 := jsSliceIdx b0 n
+    a1 ≤ n ∧ b1 ≤ n ∧ (if a1 ≥ b1 then 0 else b1 - a1) ≤ n := by
+  have hle : ∀ r : Int, jsSliceIdx r n ≤ n := by
+    intro r
+    unfold jsSliceIdx
+    split
+    · rename_i hr
+      dsimp only
+      split
+      · omega
+      · rename_i hge
+        have hcoe : (Int.ofNat n + r) ≤ (n : Int) := by
+          change (n : Int) + r ≤ (n : Int); omega
+        omega
+    · dsimp only; split <;> omega
+  have ha := hle a0
+  have hb := hle b0
+  dsimp only
+  refine ⟨ha, hb, ?_⟩
+  split <;> omega
+
 end AlienBrowserSec

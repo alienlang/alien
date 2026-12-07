@@ -12,7 +12,7 @@
           browsersession-bg-rgba browsersession-safe-reader browsersession-hist-back
           browsersession-hist-fwd browsersession-frame browsersession-tile-hashes
           browsersession-prev-tile-hashes browsersession-last-effects browsersession-last-nav-url
-          browsersession-policy browsersession-gen
+          browsersession-policy browsersession-gen browsersession-root-box
           session-new session-set-font session-set-safe-reader session-register-bitmap
           session-load-aml session-load-amlb session-load-html
           session-click session-scroll session-set-input-str session-set-input-i64

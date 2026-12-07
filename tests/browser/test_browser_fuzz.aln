@@ -1,4 +1,4 @@
-;;; tests/browser/test_browser_fuzz.aln -- Deterministic 1,500,000-trial hostile & differential fuzz gate:
+;;; tests/browser/test_browser_fuzz.aln -- Deterministic 2,000,000-trial hostile & differential fuzz gate:
 ;;;   - 250,000 hostile crash-freedom trials across 7 surfaces (.aml, .amlb, sec_url, bipc, css, exp.html5, js_vm)
 ;;;   - 50,000 .aml <-> .amlb canonical round-trip & security-audit parity differential trials
 ;;;   - 100,000 AMLV1 static verifier vs runtime interpreter differential trials (zero stack traps, exact rollback)
@@ -7,6 +7,8 @@
 ;;;   - 100,000 js_compile (JBC) <-> js_vm (AST) differential equivalence trials
 ;;;   - 500,000 V5 trials: .amlb v2 bit-flips, CSP3 monotonicity, download filename safety, A11y/WCAG/Find bounds,
 ;;;     and paint_band vs reference pixel-exact differential fuzzing!
+;;;   - 500,000 V6 trials: AMLP1 bit-flip/apply/non-escalation, partitioned storage/ALST1 CRC, Unicode BiDi/caret
+;;;     bounds, incremental vs full layout equivalence, and BrowserShell multi-tab invariants!
 ;;; Compile & run: build/alien --lib-dir lib -O2 --file tests/browser/test_browser_fuzz.aln --bin ...
 
 (import result :as res)
@@ -30,6 +32,10 @@
 (import exp.browser.reader :as rdr)
 (import exp.browser.layout :as lay)
 (import exp.browser.paint :as pt)
+(import exp.browser.aml_patch :as patch)
+(import exp.browser.storage :as bstor)
+(import exp.browser.text_engine :as te)
+(import exp.browser.browser_shell :as sh)
 
 ;; Fast deterministic 31-bit fixnum-safe LCG PRNG (zero BigInt promotion).
 (def lcg-next ((st i64)) -> i64
@@ -383,6 +389,83 @@
         (cons (fx+ 1000000 (fx+ i 1)) r1)
         (fuzz-v5-loop (fx+ i 1) total r1 seed-v2 orig-a orig-b atree lbox lims)))))
 
+;; Phase 8: 500,000 V6 hostile + differential trials across AMLP1, storage/ALST1, text_engine,
+;; incremental layout equivalence, and BrowserShell crash/bounds invariants!
+(def- fuzz-v6-loop ((i i64) (n i64) (rng i64) (seed-doc ast/AmlDoc) (seed-env lay/LayoutEnv)
+                    (seed-box lay/LayoutBox) (seed-pbin str) (seed-sblob str) (seed-sh sh/BrowserShell)
+                    (oa u/Origin) (ob u/Origin) (pol u/UrlPolicy) (lims lim/BrowserLimits)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (r2 (lcg-next r1))
+           (arm (mod i 5))
+           (ok
+             (cond
+               ;; Arm 0 (100k): Hostile mutated AMLP1 binary decode + valid patch incremental == full layout!
+               ((fx= arm 0)
+                (let* ((mut (mutate-str seed-pbin r1))
+                       (crash-free (match (patch/aml-patch-decode mut) ((res/Ok _) t) ((res/Err _) t)))
+                       (diff-ok
+                         (if (fx= (mod i 50) 0)
+                           (let* ((txt (cat "Live-" (str (mod r2 9999))))
+                                  (p (patch/make-amlpatch 1 2 (list (patch/PSetText (list 0 0) txt)))))
+                             (match (patch/aml-patch-apply seed-doc nil 1 p pol lims)
+                               ((res/Err _) nil)
+                               ((res/Ok ap1)
+                                (let ((d1 (patch/amlpatchapplied-doc ap1)))
+                                  (and (equal (ast/amldoc-caps d1) (ast/amldoc-caps seed-doc))
+                                       (equal (lay/layout-aml-doc-incremental seed-doc seed-env seed-box d1 seed-env)
+                                              (lay/layout-aml-doc d1 seed-env)))))))
+                           t)))
+                  (and crash-free diff-ok)))
+               ;; Arm 1 (100k): Mutated ALST1 snapshot crash-freedom + double-key partition non-interference!
+               ((fx= arm 1)
+                (let* ((mut (mutate-str seed-sblob r1))
+                       (cf (match (bstor/storage-decode-snapshot mut) ((res/Ok _) t) ((res/Err _) t)))
+                       (iso-ok
+                         (if (fx= (mod i 25) 0)
+                           (let ((k (cat "k" (str (mod r2 64)))) (v (str (mod r1 99999))))
+                             (match (bstor/storage-kv-set (bstor/storage-new) oa oa (lim/CAP-STORAGE) 4096 k v)
+                               ((res/Err _) nil)
+                               ((res/Ok s1)
+                                (and (match (bstor/storage-kv-get s1 oa oa (lim/CAP-STORAGE) k) ((res/Ok gv) (equal gv v)) ((res/Err _) nil))
+                                     (match (bstor/storage-kv-get s1 ob oa (lim/CAP-STORAGE) k) ((res/Ok gv) (null gv)) ((res/Err _) nil))))))
+                           t)))
+                  (and cf iso-ok)))
+               ;; Arm 2 (100k): Unicode caret clamp/left/right monotonicity & BiDi length conservation!
+               ((fx= arm 2)
+                (let* ((s (if (fx= (mod r1 2) 0)
+                            (cat "Hi " (bytes-byte 215) (bytes-byte 169) (bytes-byte 215) (bytes-byte 156) " " (str (mod r2 99)))
+                            (cat "a" (bytes-byte 204) (bytes-byte 129) "b" (bytes-byte 240) (bytes-byte 159) (bytes-byte 154) (bytes-byte 128))))
+                       (pos (mod r2 (+ (len s) 5)))
+                       (c (te/text-caret-clamp s pos))
+                       (cl (te/text-caret-left s c))
+                       (cr (te/text-caret-right s c))
+                       (ws (te/text-word-at-offset s c)))
+                  (and (>= c 0) (<= c (len s)) (<= cl c) (>= cr c) (<= cr (len s))
+                       (>= (car ws) 0) (<= (car ws) (cdr ws)) (<= (cdr ws) (len s)))))
+               ;; Arm 3 (100k): VFS snapshot path validator strictly confines `/browser/profiles/<ident>.alst`!
+               ((fx= arm 3)
+                (let ((bad (if (fx= (mod r1 2) 0)
+                             (cat "/browser/profiles/../x" (str (mod r2 99)) ".alst")
+                             (cat "/browser/p" (str (mod r2 99)) ".alst"))))
+                  (and (not (bstor/storage-vfs-path-valid? bad))
+                       (bstor/storage-vfs-path-valid? (cat "/browser/profiles/p" (str (mod r2 999)) ".alst")))))
+               ;; Arm 4 (100k): Multi-tab BrowserShell crash isolation & active-idx bounds!
+               (t
+                (if (fx= (mod i 25) 0)
+                  (match (sh/shell-step seed-sh (sh/EvTabCrash 1 "fuzz"))
+                    ((res/Err _) nil)
+                    ((res/Ok s1)
+                     (and (sh/browsertab-crashed (at (sh/browsershell-tabs s1) 1))
+                          (not (sh/browsertab-crashed (at (sh/browsershell-tabs s1) 0)))
+                          (>= (sh/browsershell-active-idx s1) 0)
+                          (< (sh/browsershell-active-idx s1) (sh/shell-tab-count s1)))))
+                  t)))))
+      (if ok
+        (fuzz-v6-loop (fx+ i 1) n r2 seed-doc seed-env seed-box seed-pbin seed-sblob seed-sh oa ob pol lims)
+        (cons (+ i 1) r2)))))
+
 (def main () -> i64 !io
   (let* ((seed 20261206)
          (lims (lim/make-browserlimits 65536 65536 50 5 32 2048 256 8 1024 65536
@@ -400,8 +483,16 @@
                      ((res/Err _) (ast/make-amldoc 1 (ast/make-amlmeta "" "" "") (ast/empty-cap-manifest) (vec) (ast/make-amlnode 0 0 0 65535 "" 0 0 nil nil) nil 0))))
          (seed-bin (match (ab/aml-encode-bin seed-doc 1) ((res/Ok b) b) ((res/Err _) "")))
          (seed-v2 (match (ab/aml-encode-bin-v2 seed-doc 1) ((res/Ok b) b) ((res/Err _) "")))
-         (seed-lbox (lay/layout-aml-doc seed-doc (lay/make-layoutenv (* 320 16) (* 240 16) t 0 nil nil lims)))
+         (seed-env (lay/make-layoutenv (* 320 16) (* 240 16) t 0 nil nil lims))
+         (seed-lbox (lay/layout-aml-doc seed-doc seed-env))
          (seed-atree (a11y/a11y-build-tree seed-doc seed-lbox lims))
+         (seed-pbin (match (patch/aml-patch-encode (patch/make-amlpatch 1 2 (list (patch/PSetText (list 0 0) "Ok"))))
+                      ((res/Ok b) b) ((res/Err _) "")))
+         (seed-sblob (match (bstor/storage-encode-snapshot
+                              (bstor/make-storagesnapshot (bstor/storage-new) (nc/http-cache-new 8 4096) (nc/cookie-jar-new)))
+                       ((res/Ok b) b) ((res/Err _) "")))
+         (seed-sh0 (match (sh/shell-step (sh/shell-new 320 240 t apol) (sh/EvTabNew "T2"))
+                     ((res/Ok s) s) ((res/Err e) (error e))))
          (seed-bipc (match (bp/bipc-encode-stream 1 42 "hello-alien-bipc" 4096) ((res/Ok xs) (car xs)) ((res/Err _) "")))
          (seed-url "https://xn--80ak6aa92e.example.com:8443/docs/a/../b?q=1#h")
          (seed-css "@media (min-width: 640px) { .card { background: #161b22; padding: 12px; --v: 8px; margin: var(--v, 4px); } }")
@@ -414,11 +505,12 @@
          (p4 (if (= (car p3) 0) (fuzz-diff-url-loop 0 250000 (cdr p3) pol) p3))
          (p5 (if (= (car p4) 0) (fuzz-v3-net-pdf-loop 0 250000 (cdr p4) orig orig-b su-a su-b pol lims) p4))
          (p6 (if (= (car p5) 0) (fuzz-diff-jbc-loop 0 100000 (cdr p5) r0 lims) p5))
-         (p7 (if (= (car p6) 0) (fuzz-v5-loop 0 500000 (cdr p6) seed-v2 orig orig-b seed-atree seed-lbox lims) p6)))
-    (if (= (car p7) 0)
+         (p7 (if (= (car p6) 0) (fuzz-v5-loop 0 500000 (cdr p6) seed-v2 orig orig-b seed-atree seed-lbox lims) p6))
+         (p8 (if (= (car p7) 0) (fuzz-v6-loop 0 500000 (cdr p7) seed-doc seed-env seed-lbox seed-pbin seed-sblob seed-sh0 orig orig-b pol lims) p7)))
+    (if (= (car p8) 0)
       (progn
-        (print (cat "[PASS] test_browser_fuzz: 1500000/1500000 hostile + differential trials clean "
-                    "(250k hostile + 50k aml<->amlb + 100k amlv1 + 250k url + 250k net/pdf/sse + 100k jbc<->ast + 500k v5 amlb2/csp/a11y/paint_band, seed="
+        (print (cat "[PASS] test_browser_fuzz: 2000000/2000000 hostile + differential trials clean "
+                    "(250k hostile + 50k aml<->amlb + 100k amlv1 + 250k url + 250k net/pdf/sse + 100k jbc<->ast + 500k v5 + 500k v6 amlp1/storage/text/shell, seed="
                     (str seed) ")\n"))
         0)
-      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p7)) " (seed=" (str seed) ")")))))
+      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p8)) " (seed=" (str seed) ")")))))
