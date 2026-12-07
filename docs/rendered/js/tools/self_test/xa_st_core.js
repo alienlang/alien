@@ -492,7 +492,7 @@ function xatTdOf(path) {
 /** @caps (!io !fs) */
 function xatSkip(tool, label, refPath) {
   const td = xatTdOf(refPath);
-  print(("  [SKIP] " + label + ": " + tool + " not found"));
+  print(("  [SKIP] " + label + (al_equal(tool, "=") ? "" : (": " + tool + " not found"))));
   if (al_equal(td, "")) {
     null;
   } else {
