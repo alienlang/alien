@@ -333,41 +333,36 @@
   ;; 5. WAL staging, CRC32C-framed block writes and the WAL-before-page rule
   ;; ---------------------------------------------------------------------------
 
-  ;; Collect st[b+i .. b+n) as byte chunks (64 words per straight-line chunk, then single words) into acc, newest first.
-  (def- wal-chunks ((st !i64-vec) (b i64) (i i64) (n i64) (acc (list str))) -> !i64-vec (!fs)
+  ;; Append st[b+i .. b+n) to the block payload builder sb (64 words per straight-line step, then single words), then
+  ;; write the n words as one block.
+  (def- wal-chunks ((st !i64-vec) (b i64) (i i64) (n i64) (sb !strbuf)) -> !i64-vec (!fs)
     (cond
-      ((fx<= (fx+ i 64) n)
-       (let* ((cb (fx+ b i))
-              (c (strbuf-to-str (sb-words (strbuf-new 520) st cb 0 64))))
-         (wal-chunks st b (fx+ i 64) n (cons c acc))))
-      ((fx< i n) (let ((c (bytes-u64 (rd st (fx+ b i))))) (wal-chunks st b (fx+ i 1) n (cons c acc))))
-      (t (wal-block-write st n (reverse acc)))))
+      ((fx<= (fx+ i 64) n) (let* ((cb (fx+ b i)) ((s1 !strbuf) (sb-words sb st cb 0 64))) (wal-chunks st b (fx+ i 64) n s1)))
+      ((fx< i n) (let (((s1 !strbuf) (strbuf-push-u64! sb (rd st (fx+ b i))))) (wal-chunks st b (fx+ i 1) n s1)))
+      (t (wal-block-write st n (strbuf-to-str sb)))))
 
-  ;; Write staged words [0, n) as one block (magic, first LSN, word count, CRC32C over header and payload) with one OS
-  ;; write at the WAL offset, fdatasync in sync mode, then slide the unwritten words down and advance the flushed LSN.
-  (def- wal-block-write ((st !i64-vec) (n i64) (chunks (list str))) -> !i64-vec (!fs)
+  ;; Write staged words [0, n) (payload p) as one block (magic, first LSN, word count, CRC32C over header and payload)
+  ;; at the WAL offset, header then payload (a torn pair fails the CRC like any torn block), fdatasync in sync mode,
+  ;; then slide the unwritten words down and advance the flushed LSN.
+  (def- wal-block-write ((st !i64-vec) (n i64) (p str)) -> !i64-vec (!fs)
     (let* ((wb (rx wb))
            (hdr (strbuf-to-str (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-new 32) (WAL-MAGIC))
                                                                    (rd st (fx+ wb 1)))
                                                  n)))
-           (crc (wal-crc-chunks chunks (crc32c-str 0 hdr 0 24)))
-           (blk (bytes-concat (cons hdr (cons (bytes-u64 crc) chunks)))) (wfd (rd st (hx walfd)))
-           (rc (fd-pwrite wfd blk (rd st (hx woff))))
-           (ok (and (fx= rc (len blk)) (or (fx= (rd st (hx sync)) 0) (fx= (fd-fdatasync wfd) 0)))))
+           (crc (crc32c-str (crc32c-str 0 hdr 0 24) p 0 (len p)))
+           (wfd (rd st (hx walfd))) (o (rd st (hx woff))) (rc (fd-pwrite wfd (cat hdr (bytes-u64 crc)) o))
+           (rc2 (if (fx= rc 32) (fd-pwrite wfd p (fx+ o 32)) -1))
+           (ok (and (fx= rc2 (len p)) (or (fx= (rd st (hx sync)) 0) (fx= (fd-fdatasync wfd) 0)))))
       (if (not ok)
         (set-err st (PG-ERR-WAL))
         (let* ((left (fx- (rd st (hx wblen)) n))
-               (last (if (fx= left 0) (rd st (hx lsn)) (rd st (hx oplsn)))) (woff (fx+ (rd st (hx woff)) (len blk)))
-               (ops (fx- (rd st (hx opstart)) n)) (wbytes (fx+ (rd st (hx walbytes)) (len blk)))
+               (last (if (fx= left 0) (rd st (hx lsn)) (rd st (hx oplsn)))) (woff (fx+ o (fx+ 32 (len p))))
+               (ops (fx- (rd st (hx opstart)) n)) (wbytes (fx+ (rd st (hx walbytes)) (fx+ 32 (len p))))
                (fl (fx+ (rd st (hx flushes)) 1))
                ((s1 !i64-vec) (gp/move-up st wb (fx+ wb n) 0 left)))
           (wr (wr (wr (wr (wr (wr s1 (hx woff) woff) (hx wblen) left) (hx opstart) ops) (hx flsn) last)
                   (hx walbytes) wbytes)
               (hx flushes) fl)))))
-
-  ;; Chain the CRC32C of every chunk onto c.
-  (def- wal-crc-chunks ((cs (list str)) (c i64)) -> i64
-    (if (null cs) c (wal-crc-chunks (cdr cs) (crc32c-str c (car cs) 0 (len (car cs))))))
 
   ;; Write the first n staged words (no-op when n is 0 or an error is pending).
   ;; In no-WAL mode (pager-nowal) the staged words are dropped unwritten instead.
@@ -376,7 +371,7 @@
       (cond
         ((or (fx<= n 0) (not (fx= (rd st (hx err)) 0))) st)
         ((fx= (rd st (hx nowal)) 1) (wr (wr (wr st (hx wblen) 0) (hx opstart) 0) (hx flsn) l))
-        (t (wal-chunks st (rx wb) 0 n nil)))))
+        (t (wal-chunks st (rx wb) 0 n (strbuf-new (fx* n 8)))))))
 
   ;; Write every staged record (the commit path).
   (def- wal-flush-all ((st !i64-vec)) -> !i64-vec (!fs)
@@ -1035,7 +1030,7 @@
         ((not (fx= code 0)) (wr (wr st (hx r1) 0) (hx r0) code))
         ((staged-p st) (stage-batch st keys vals 0 n))
         (t (let ((sa (if (wb/strict-asc-p keys 1 n) 1 0)))
-             (wr (batch-loop (wr st (hx bsa) sa) keys vals (wb/pager-batch-order keys) 0 n 0) (hx bsa) 0))))))
+             (wr (batch-loop (wr st (hx bsa) sa) keys vals (wb/batch-order-sa keys sa) 0 n 0) (hx bsa) 0))))))
 
   ;; Key-sorted write batch tuned for overwrites, with pager-put-batch's final state and r0 / r1 contract: stable key
   ;; order, only the last put of a repeated key applied; each leaf is located once (from the cached parent while keys
@@ -1239,9 +1234,9 @@
   ;; for all): open e - i slots at its high end, copy the pairs in and log one bulk add plus a row count add.
   (def- run-append ((st !i64-vec) (f i64) (keys i64-vec) (vals i64-vec) (ord i64-vec) (i i64) (e i64)) -> !i64-vec
     (let* ((m (fx- e i)) (b (fb st f))
-           ((s1 !i64-vec) (bulk-room st b m 1)) (dst (rd s1 (hx r2)))
-           ((s2 !i64-vec) (if (errp s1) s1 (gp/fill-pairs s1 dst keys vals ord i e))) (pid (rd s2 (fmx f 0)))
-           (rows (fx+ (rd s2 (hx rows)) m)))
+           ((s1 !i64-vec) (bulk-room st b m 1)) (dst (rd s1 (hx r2))) (sa (fx= (rd s1 (hx bsa)) 1))
+           ((s2 !i64-vec) (if (errp s1) s1 (gp/fill-pairs s1 dst keys vals (if sa (i64-vec-make 0 0) ord) i e)))
+           (pid (rd s2 (fmx f 0))) (rows (fx+ (rd s2 (hx rows)) m)))
       (wr (wr (wr (wal-rec (log-bulk s2 f m 1) (wx rowadd) 5 0 m 0) (hx seq) pid) (hx rows) rows) (hx r1) m)))
 
   ;; Finish a merge only if some keys were absent; pure overwrites leave the leaf layout unchanged. Four or more new keys
@@ -1684,15 +1679,12 @@
         (wr st (hx rows) (fx+ rows a))
         (set-err st (PG-ERR-WAL)))))
 
-  ;; Redo a meta record at byte o of p (root, page count, height); a root or page count outside the page-id range or
-  ;; a height outside 1..31 is PG-ERR-WAL.
+  ;; Redo a meta record at byte o of p (root, page count, height; wb/meta-rec-ok-p bounds them, else PG-ERR-WAL).
   (def- replay-meta ((st !i64-vec) (p str) (o i64)) -> !i64-vec
-    (let ((root (bytes-i64-at p (fx+ o 24)))
-          (np (bytes-i64-at p (fx+ o 32)))
-          (ht (bytes-i64-at p (fx+ o 40))))
-      (if (and (>= root 2) (<= root 1099511627776) (> np root) (<= np 1099511627777) (>= ht 1) (<= ht 31))
-        (wr (wr (wr st (hx root) root) (hx npages) np) (hx height) ht)
-        (set-err st (PG-ERR-WAL)))))
+    (if (wb/meta-rec-ok-p p o)
+      (wr (wr (wr st (hx root) (bytes-i64-at p (fx+ o 24))) (hx npages) (bytes-i64-at p (fx+ o 32))) (hx height)
+          (bytes-i64-at p (fx+ o 40)))
+      (set-err st (PG-ERR-WAL))))
 
   ;; Replay the records of one verified block payload p (nw words) from word w, skipping LSNs at or below the
   ;; checkpoint. Every record word is checked to be a fixnum before use, so a crafted CRC-valid block is PG-ERR-WAL,
@@ -1914,20 +1906,6 @@
   ;; pager-bulk-load rejection: a key or value outside the 61-bit fixnum range.
   (def PG-BULK-RANGE () -> i64 4)
 
-  ;; Fill the initialized page at b as node k of level lvl: a leaf (lvl 1) takes its entries and right sibling, an
-  ;; internal page its leftmost child and separators over level lvl - 1 (pids from cbase); entries are centered.
-  (def- bulk-node ((st !i64-vec) (b i64) (keys i64-vec) (vals i64-vec) (lv i64-vec) (lvl i64) (k i64) (cbase i64)
-                   (right i64)) -> !i64-vec
-    (let* ((cnt (i64-vec-ref lv (fx- lvl 1)))
-           (m (i64-vec-ref lv lvl)) (lo (fx/ (fx* k cnt) m)) (hi (fx/ (fx* (fx+ k 1) cnt) m))
-           (ne (if (fx= lvl 1) (fx- hi lo) (fx- (fx- hi lo) 1))) (ns (fxshr (fx- (MAXE) ne) 1))
-           (eb (fx+ b (fx+ 8 (fx* ns 2))))
-           ((s1 !i64-vec) (if (fx= lvl 1)
-                            (gp/fill-pairs (wr st (fx+ b (px right)) right) eb keys vals (i64-vec-make 0 0) lo hi)
-                            (wb/bulk-fill-int (wr st (fx+ b (px left)) (fx+ cbase lo)) eb keys lv (fx- lvl 1) cbase
-                                           (fx+ lo 1) hi))))
-      (gp/set-count s1 b ne ns)))
-
   ;; One operation per non-root bulk page: allocate it, fill it as node k of level lvl, log its compact image plus a
   ;; meta record (so a crash mid-load leaves only unreachable pages counted in the page total), then end the op.
   (def- bulk-page ((st !i64-vec) (keys i64-vec) (vals i64-vec) (lv i64-vec) (lvl i64) (k i64) (cbase i64) (right i64))
@@ -1937,7 +1915,7 @@
         (op-end s1)
         (let* ((g (rd s1 (hx r2)))
                (b (fb s1 g))
-               ((s2 !i64-vec) (bulk-node s1 b keys vals lv lvl k cbase right)))
+               ((s2 !i64-vec) (gp/bulk-node s1 b keys vals lv lvl k cbase right)))
           (op-end (wal-meta (log-image s2 g)))))))
 
   ;; Build nodes k .. m-1 of level lvl, whose pages are rbase + k (leaves link to their right neighbor).
@@ -1969,7 +1947,7 @@
         (op-end s0)
         (let* ((b (fb s0 f))
                ((s1 !i64-vec) (page-init s0 b root (if (fx= h 1) 2 1)))
-               ((s2 !i64-vec) (bulk-node s1 b keys vals lv h 0 cbase 0)) (rows (fx+ (rd s2 (hx rows)) n))
+               ((s2 !i64-vec) (gp/bulk-node s1 b keys vals lv h 0 cbase 0)) (rows (fx+ (rd s2 (hx rows)) n))
                ((s3 !i64-vec) (wal-meta (wr (log-image s2 f) (hx height) h))))
           (op-end (wr (wal-rec s3 (wx rowadd) 5 0 n 0) (hx rows) rows))))))
 
