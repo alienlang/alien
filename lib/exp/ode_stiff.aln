@@ -57,7 +57,7 @@
          (match (oc/call-rhs f (f64+ tc dte) y n)
            ((res/None) (res/None))
            ((res/Some ft)
-            (let ((dfdt (f64-vec-scale (f64-vec-axpy -1.0 f0 (f64-vec-scale ft 1.0)) (f64/ 1.0 dte))))
+            (let ((dfdt (f64-vec-scale (f64-vec-axpy -1.0 f0 ft) (f64/ 1.0 dte))))
               (if (and (oc/vec-finite-p j) (oc/vec-finite-p dfdt))
                 (res/Some (vec j dfdt (fx+ (if jac-p 0 n) 1)))
                 (res/None)))))))))
@@ -178,27 +178,29 @@
 
   ;; The four RODAS3 stages for step h from (tc, y) with f0 = f(tc, y), Jacobian factors and df/dt.
   ;; Returns Some #(y-new error-estimate) and the right-hand-side calls made, or None on a failed stage or an
-  ;; overflowing stage state (f is never called on a non-finite state).
+  ;; overflowing stage state (f is never called on a non-finite state). Each a x + v chain starts from the finite
+  ;; state or right-hand side v itself (f64-vec-axpy never writes a shared v, and v * 1 is v bit for bit), and its
+  ;; later terms update the fresh partial sum in place.
   (def- stages ((f oc/OdeFn) (lu Lu) (dfdt f64-vec) (tc f64) (y f64-vec) (f0 f64-vec) (h f64) (n i64))
       -> (pair (res/Option (pair f64-vec f64-vec)) i64)
     (let* ((hi (f64/ 1.0 h))
-           (k1 (lu-apply lu (f64-vec-axpy (f64* h 0.5) dfdt (f64-vec-scale f0 1.0)) n))
-           (k2 (lu-apply lu (f64-vec-axpy (f64* h 1.5) dfdt (f64-vec-axpy (f64* 4.0 hi) k1 (f64-vec-scale f0 1.0))) n))
-           (y3 (f64-vec-axpy 2.0 k1 (f64-vec-scale y 1.0))))
+           (k1 (lu-apply lu (f64-vec-axpy (f64* h 0.5) dfdt f0) n))
+           (k2 (lu-apply lu (let (((r !f64-vec) (f64-vec-axpy (f64* 4.0 hi) k1 f0))) (f64-vec-axpy (f64* h 1.5) dfdt r)) n))
+           (y3 (f64-vec-axpy 2.0 k1 y)))
       (if (not (oc/vec-finite-p y3))
         (cons (res/None) 0)
         (match (oc/call-rhs f (f64+ tc h) y3 n)
           ((res/None) (cons (res/None) 1))
           ((res/Some f3)
-           (let* ((k3 (lu-apply lu (f64-vec-axpy (f64- 0.0 hi) k2 (f64-vec-axpy hi k1 (f64-vec-scale f3 1.0))) n))
-                  (y4 (f64-vec-axpy 1.0 k3 (f64-vec-axpy 2.0 k1 (f64-vec-scale y 1.0)))))
+           (let* ((k3 (lu-apply lu (let (((r !f64-vec) (f64-vec-axpy hi k1 f3))) (f64-vec-axpy (f64- 0.0 hi) k2 r)) n))
+                  (y4 (let (((r !f64-vec) (f64-vec-axpy 2.0 k1 y))) (f64-vec-axpy 1.0 k3 r))))
              (if (not (oc/vec-finite-p y4))
                (cons (res/None) 1)
                (match (oc/call-rhs f (f64+ tc h) y4 n)
                  ((res/None) (cons (res/None) 2))
                  ((res/Some f4)
-                  (let* ((rhs4 (f64-vec-axpy (f64* (f64/ -8.0 3.0) hi) k3
-                                 (f64-vec-axpy (f64- 0.0 hi) k2 (f64-vec-axpy hi k1 (f64-vec-scale f4 1.0)))))
+                  (let* ((rhs4 (let* (((r1 !f64-vec) (f64-vec-axpy hi k1 f4)) ((r2 !f64-vec) (f64-vec-axpy (f64- 0.0 hi) k2 r1)))
+                                 (f64-vec-axpy (f64* (f64/ -8.0 3.0) hi) k3 r2)))
                          (k4 (lu-apply lu rhs4 n))
                          (yn (f64-vec-axpy 1.0 k4 y4)))
                     (if (and (oc/vec-finite-p k4) (oc/vec-finite-p yn))

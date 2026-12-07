@@ -64,6 +64,17 @@ make build/alien-mvc
 
 Custom applications that define `xa-cli-main` also support `./build/alien-mvc db:status --file app.aln` and `./build/alien-mvc db:migrate --file app.aln`.
 
+### Generate and check OpenAPI artifacts
+
+Use `alien-mvc gen openapi --file api_meta.aln` for OpenAPI 3.1 JSON, or `alien-mvc gen client --lang ts|aln --file api_meta.aln` for a client. The metadata is a plain top-level, pure Alien file. Define `mvc-openapi-cfg` to return `exp.mvc.openapi/MvcApiCfg`, or select a different entry with `--fn`. Put reusable types and schemas in imported modules, one module per file. When the routes live in an effectful app, add `--routes-from app.aln` to copy its literal route tables and API field projections without running the app.
+
+Redirect stdout to create the artifact, then run the same command with `--check <artifact>` in CI. The check compares exact bytes, including a single final newline. It detects artifact drift, not changes in what a controller sends. Use `mvc-openapi-conformance` with both the spec and emit options to check recorded responses against the declared status, media type, and body shape.
+
+- `:secret t` columns must use `:expose nil`. They are absent from request and response schemas and generated types. Use `cs-errors->json-redacted` with the model's `-api-secret-names` to redact validation messages for secret fields. Hand-written descriptions and runtime bodies are not scanned. Private nonsecret columns can still appear in request schemas if permitted; only string fields with `(required)` are marked required on creation.
+- The `<model>s->json` serializers return bare arrays. REST inference is a convention, not a reading of controller code; bind operations that differ. The default strict mode rejects unbound operations; non-strict mode omits them instead of guessing a response. For example, an HTML redirect does not inherit the JSON `create` contract. TypeScript uses `number` for `int64`, and values outside the JavaScript safe integer range can lose precision.
+- Conformance checks the exact normalized media type. Shape-aware clients accept any JSON media type for JSON bodies and ignore the body of an empty success. Legacy object-only clients keep their original behavior: TypeScript throws `SyntaxError` for a non-JSON body; Alien's parser returns `Err`.
+- Serving is off by default. Use the same policy for the JSON artifact and the explorer, and pass verified caller and actual bound deployment facts. A safe session route listed as public is a documentation override, not an auth change. Authenticated and development docs must stay out of public static bundles. Development serving requires a loopback bind, no trusted proxies, a loopback HTTP origin, and a verified operator. A port forward does not prove the caller is local or authenticated.
+
 ---
 
 ## 2. Architecture: Pure Core vs. Impure ACR Shell

@@ -4,6 +4,7 @@
 (import exp.astro_coords :as co)
 (import exp.astro_ephem :as ep)
 (import exp.crypto :as hash)
+(import exp.ml.math_pure :as m)
 
 ;; A failed fixture must stop the test rather than turn into a plausible zero.
 (def- (ok a) ((x (r/Result a str))) -> a
@@ -236,6 +237,33 @@
       (and (f64> days (if lunar? 25.0 360.0)) (f64< days (if lunar? 35.0 370.0))
            (advances? b lunar? (fx- n 1))))))
 
+;; Reduces degrees to [0, 360) with a floor, since `f64->int` truncates toward zero.
+(def- turn-deg ((x f64)) -> f64
+  (let* ((q (f64/ x 360.0)) (k (f64 (f64->int q))) (fl (if (f64< q k) (f64- k 1.0) k))) (f64- x (f64* 360.0 fl))))
+
+;; Meeus (28.2)/(28.3) from the published coefficients and the module's own apparent RA and nutation, in minutes.
+(def- meeus-eot ((j tm/AstroJD)) -> f64
+  (let* ((sun (ok (ep/astro-sun-pos j))) (n (ok (tm/astro-nutation j))) (eps (ok (tm/astro-mean-obliquity j)))
+         (tau (f64/ (ok (tm/astro-jd-offset j 2451545.0)) 365250.0))
+         (c5 (f64/ -1.0 2000000.0)) (c4 (f64+ (f64/ -1.0 15300.0) (f64* tau c5)))
+         (c3 (f64+ (f64/ 1.0 49931.0) (f64* tau c4))) (c2 (f64+ 0.03032028 (f64* tau c3)))
+         (l0 (f64+ 280.4664567 (f64* tau (f64+ 360007.6982779 (f64* tau c2)))))
+         (ee (f64* (f64* (v n 0) (m/cos (f64+ eps (v n 1)))) 57.29577951308232))
+         (e (f64+ (f64- (f64- (turn-deg l0) 0.0057183) (f64* (v sun 3) 57.29577951308232)) ee))
+         (w (cond ((f64> e 180.0) (f64- e 360.0)) ((f64< e -180.0) (f64+ e 360.0)) (t e))))
+    (f64* 4.0 w)))
+
+;; Equation of time against Meeus (28.3) at each listed day offset from J2000.0, in minutes.
+(def- eot-days? ((days (list f64))) -> bool
+  (or (null days)
+      (let ((j (jd 2451545.0 (car days))))
+        (and (near (f64- (ok (ep/astro-equation-of-time j)) (meeus-eot j)) 0.0 1.0e-9) (eot-days? (cdr days))))))
+
+;; Covers both ephemeris ends and Meeus Example 28.a (13m42.6s at 1992 October 13.0 TD).
+(def- eot-oracle? () -> bool
+  (and (near (ok (ep/astro-equation-of-time (jd 2448908.5 0.0))) (f64/ 822.6 60.0) (f64/ 0.1 60.0))
+       (eot-days? (list -73048.5 -54787.25 -36524.0 -7000.75 0.0 9000.5 18627.0))))
+
 ;; Separates review regressions so the before/after check identifies every fixed behavior.
 (def astro-review-checks () -> (tuple bool bool bool bool)
   (let* ((jan (jd 2460310.5 0.0)) (lunar (ok (ep/astro-next-lunar-phase jan 'new)))
@@ -250,5 +278,6 @@
     (check (at review 2) "lunar phase must advance a cycle")
     (check (at review 3) "solar season must advance a cycle"))
   (check (calendar-oracles) "calendar")
+  (check (eot-oracle?) "Meeus (28.2)/(28.3) equation of time")
   (cat "ASTRO_EPHEM_OK ALL_TESTS_PASSED SHA256="
     (hash/hex-encode (hash/sha256 (cat (time-oracles) (coord-oracles) (planet-oracles) (ephem-oracles) (solar-oracles))))))

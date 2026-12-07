@@ -2009,10 +2009,12 @@ function xavAmirJtblLripP(lrip, r) {
 /**
  * Pre-step checks of `ins` outside a verified jump-table dispatch load: any other `(44 dst base idx)` load whose base
  * still holds a same-block `lea-rip` of a jump table must index inside that table's span, a rt_tail_guard
- * transfer may forward no call-clobbered dead register its tail callee reads (xav-amir-tg-clob-err), a transfer into
- * a closure body passes it a guarded closure environment in r10 (xav-amir-cfi-env-err), and a decremented fuel store
+ * transfer may forward no call-clobbered dead register its tail callee reads (xav-amir-tg-clob-err), a closure body
+ * is entered only through its own closure or a self transfer keeping its entry r10 (xav-amir-cfi-env-err), rt_alloc_clo
+ * allocates at least the captured slots its closure body reads (xav-amir-alloc-clo-err), and a decremented fuel store
  * has the exact fuel tick shape (xav-amir-fuel-tick-err; a forged value is refused by xav-amir-cfi-sink-err). "" or why.
- * Without `cfi-p` (a function with no CFI sink, xav-amir-verify-fn) the closure-environment check cannot fire.
+ * Without `cfi-p` (a function with no CFI sink, xav-amir-verify-fn) neither closure check can fire: every transfer to
+ * rt_alloc_clo is a static CFI sink (xav-inst-needs-cfi-p).
  */
 // local
 /** @param {readonly unknown[]} ins @param {bigint} op @param {XaiAmirSt} st @param {XaiInstVec} imap @param {readonly unknown[]} lrip @param {XaiStrIntMap} jspanMap @param {readonly unknown[]} rtTbls @param {string} fnName @param {bigint} idx @param {boolean} cfiP @returns {string} */
@@ -2038,16 +2040,20 @@ function xavAmirPreStepErr(ins, op, st, imap, lrip, jspanMap, rtTbls, fnName, id
     (!(xavCdDead(al_at(st, 13n)) === 0n)) &&
     (!(al_equal(xavAmirTgClobErr(st, imap, rtTbls, fnName, idx), ""))))) {
     return xavAmirTgClobErr(st, imap, rtTbls, fnName, idx);
-  } else if ((al_truthy(cfiP) &&
-    ((op === 5n) ||
-      (op === 6n) ||
-      (op === 7n) ||
-      (op === 8n) ||
-      (op === 9n) ||
-      (op === 59n) ||
-      (op === 60n)) &&
-    (!(al_equal(xavAmirCfiEnvErr(ins, st, imap, rtTbls, idx), ""))))) {
-    return (fnName + "@" + al_str(idx) + ": " + xavAmirCfiEnvErr(ins, st, imap, rtTbls, idx));
+  } else if ((al_truthy(cfiP) && (((op >= 5n) && (op <= 9n)) || (op === 59n) || (op === 60n)))) {
+    const ce = xavAmirCfiEnvErr(ins, st, imap, rtTbls, idx, fnName);
+    if ((!(al_equal(ce, "")))) {
+      return (fnName + "@" + al_str(idx) + ": " + ce);
+    } else if ((!(al_equal((((op === 5n) || (op === 6n)) ? xavI2(ins) : xavI1(ins)), "rt_alloc_clo")))) {
+      return "";
+    } else {
+      const ae = xavAmirAllocCloErr(st, imap, idx, rtTbls);
+      if (al_equal(ae, "")) {
+        return "";
+      } else {
+        return (fnName + "@" + al_str(idx) + ": " + ae);
+      }
+    }
   } else if (((op === 71n) &&
     al_equal(xavI1(ins), 328n) &&
     al_truthy(xavCfiHasP(al_at(st, 15n), 48n, xavI2(ins))) &&
@@ -2664,11 +2670,14 @@ function xavAmirWlLoop(wl, nb, bmap, imap, llist, l2b, inStates, fnName, metaNgc
               }
             })()
         );
-        const [okP, is2, wl2, errP] = (
-  ((!((need & 4n) === 0n)) && (!al_truthy(xavAmirEntryEdgesOkP(allEdges))))
-    ? [null, inStates, rem, (fnName + "@" + al_str(al_wrap((e - 1n))) + ": jump back to the entry of a function that reads r10 as its closure" + " environment with an r10 that is not a guarded closure (or is a static closure record)")]
-    : xavAmirPropEdges(allEdges, inStates, rem, fnName)
-);
+        const [okP, is2, wl2, errP] = (() => {
+  const ee = (((need & 4n) === 0n) ? "" : xavAmirEntryEdgesErr(allEdges));
+  if (al_equal(ee, "")) {
+    return xavAmirPropEdges(allEdges, inStates, rem, fnName);
+  } else {
+    return [null, inStates, rem, (fnName + "@" + al_str(al_wrap((e - 1n))) + ": " + ee)];
+  }
+})();
         if ((okP === null)) {
           return [null, errP];
         } else {
@@ -2803,7 +2812,9 @@ function xavAmirFnBoundsErr(fent, ll, fnEntries, codeLbls, strictP) {
  * or that materializes a refused static closure record (xav-sclo-roots, slot 11 value its diagnostic) is rejected
  * once its body verifies (a body error is reported first). The closure CFI words are tracked only when the function has a CFI sink: a static one
  * (xav-inst-needs-cfi-p) or a direct transfer into an r10-reading closure body (rt-tbls slot 10); any other function
- * runs with the fail-closed constant CFI slots of xav-amir-mk-st, which no check consults.
+ * runs with the fail-closed constant CFI slots of xav-amir-mk-st, which no check consults. A tracked function starts
+ * with r10 a guarded closure, and an r10 reader with the EN mark that it is the very closure it was entered with
+ * (xav-cfe-en-p; only a reader's self transfers consult it).
  */
 /** @param {XaiStrSet} fnEntries @param {readonly unknown[]} rtTbls @param {XaiStrSet} codeLbls */
 function xavAmirVerifyFn(fent, fnEntries, rtTbls, codeLbls) {
@@ -2832,14 +2843,16 @@ function xavAmirVerifyFn(fent, fnEntries, rtTbls, codeLbls) {
       al_bool((xavRtTbl(rtTbls, 10n, new Map())).has(fnName))
     );
     const rootV = al_map_get_or(xavRtTbl(rtTbls, 11n, new Map()), fnName, null);
-    const need = (((al_truthy(nth(6n, idxRes)) ? 1n : 0n) | (al_truthy(cfiP) ? 2n : 0n)) | (al_truthy(xavAmirEnvReaderP(fnName, rtTbls)) ? 4n : 0n));
+    const readerP = xavAmirEnvReaderP(fnName, rtTbls);
+    const need = (((al_truthy(nth(6n, idxRes)) ? 1n : 0n) | (al_truthy(cfiP) ? 2n : 0n)) | (al_truthy(readerP) ? 4n : 0n));
     const in0 = mapPut(new Map(), 0n, (
       al_truthy(cfiP)
-        ? xavAmirStCfi(
+        ? xavAmirStCfie(
           xavAmirMkSt(0n, 0n, 0n, 4096n, 0n, 1515543125n, 0n, null, 0n, 0n, new Map(), new Map(), 0n, cd0),
           2049n,
           1024n,
-          null
+          null,
+          (al_truthy(readerP) ? 4294967296n : 0n)
         )
         : xavAmirMkSt(0n, 0n, 0n, 4096n, 0n, 1515543125n, 0n, null, 0n, 0n, new Map(), new Map(), 0n, cd0)
     ));
@@ -2877,6 +2890,10 @@ function xavAmirVerifyFn(fent, fnEntries, rtTbls, codeLbls) {
       return [vok, vmsg, vn];
     } else if (stringp(rootV)) {
       return [null, (fnName + rootV), vn];
+    } else if (al_truthy(xavEnvExtEntryP(fnName))) {
+      return [null, (fnName + ": externally callable entry reads r10 as its closure environment on entry;" + " another unit can enter it without a verified environment"), vn];
+    } else if (al_eq(rootV, sym("wp-top"))) {
+      return [null, (fnName + ": top-level function reads r10 as its closure environment on entry;" + " the host enters it through its static closure record"), vn];
     } else {
       return [null, (fnName + ": root entrypoint reads r10 as its closure environment on entry, but no verified" + " caller in this dump passes it one (no function that does not read r10 itself reaches it" + " through direct transfers or entry addresses)"), vn];
     }
@@ -3117,9 +3134,9 @@ function xavVerifyAirFormRt(form, rtTbls) {
         } else {
           const fnEntries = xavAmirCollectEntries(mirFns, new Map());
           const strictP = xavRtStrictUnprivP(rtTbls);
-          const [bErr, fnAmasks, fnMvmin, icache, envCallers, envRoots] = (
+          const [bErr, fnAmasks, fnMvmin, icache, envCallers, envRoots, envExt] = (
   ((mirFns === null) || (!(dupErr === null)))
-    ? [null, new Map(), new Map(), new Map(), new Map(), new Map()]
+    ? [null, new Map(), new Map(), new Map(), new Map(), new Map(), new Map()]
     : xavAmirComputeInterproc(mirFns, llmaps, [fnEntries, codeLbls, strictP])
 );
           const mirNhr = (
@@ -3139,7 +3156,8 @@ function xavVerifyAirFormRt(form, rtTbls) {
   fnMvmin,
   icache,
   envCallers,
-  envRoots
+  envRoots,
+  envExt
 ], codeLbls, 0n, 0n))));
           if ((okM === null)) {
             return [null, ("[" + al_str(mode) + " MIR] " + msgM), al_wrap((nfH + nfL)), mFns, mInsts];

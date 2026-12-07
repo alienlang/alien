@@ -2307,6 +2307,7 @@ func xaOpRequiredCap(hname0 any) any {
 				alEqual(nm, "ffi-write-zigzag") ||
 				alEqual(nm, "ffi-write-zigzag-from") ||
 				alEqual(nm, "ffi-write-zigzag-array") ||
+				alEqual(nm, "ffi-write-i64-dec") ||
 				alEqual(nm, "ffi-read-f64-vec") ||
 				alEqual(nm, "ffi-read-f64-vec-into!") ||
 				alEqual(nm, "ffi-write-f64-vec") ||

@@ -1591,6 +1591,7 @@ def xav_air_builtin_clo_names() -> XaiStrList:
         "ffi-state-get",
         "ffi-state-set",
         "ffi-write-i32",
+        "ffi-write-i64-dec",
         "ffi-write-leb128",
         "ffi-write-zigzag",
         "ffi-write-zigzag-array",

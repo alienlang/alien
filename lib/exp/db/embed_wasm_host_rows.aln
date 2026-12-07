@@ -39,7 +39,9 @@
             (not (row-span? ptr (fx* n 24)))) -1
       (with-arena
         (let* ((lanes (ffi-read-i64-vec ptr (fx* n 3)))
-               (rows (decode-rows lanes (vec-make n (acct/account-row 0 0 0)) 0 n)))
-          (if rows (acct/batch-result (acct/load-account-rows rows) thresh) -1)))))
+               (fast (acct/load-ordered-staged lanes n)))
+          (if fast (acct/batch-result fast thresh)
+            (let ((rows (decode-rows lanes (vec-make n (acct/account-row 0 0 0)) 0 n)))
+              (if rows (acct/batch-result (acct/load-integer-rows rows) thresh) -1)))))))
 
   (export-c "alndb_put_staged_batch" put-staged-batch ((ptr i64) (n i64) (thresh i64)) -> i64))

@@ -3829,7 +3829,15 @@ def xa_air_opt_l_kind_guard_fold(fn):
 # invariant code motion (xa-air-opt-licm-fn), on `loop-opt` functions the counted-loop pass (xa-air-opt-loop-fn),
 # and, last, writable-flag threading between chained in-place FBIP updates (xa-air-opt-pwf-fn, final CFG).
 def xa_air_opt_l_fn(fn0):
-    return xa_air_opt_pwf_fn(xa_air_opt_l_cse_imm64_fn(xa_air_opt_loop_fn(xa_air_opt_licm_fn(xa_air_opt_l_fminmax_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_fn_core(fn0))))))))
+    f0 = xa_air_opt_l_fminmax_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_fn_core(fn0))))
+    f1 = xa_air_opt_licm_fn(f0)
+    caps1 = xa_air_fn_caps(f1)
+    f2 = (
+        xa_air_opt_l_fn_core(f1)
+        if ((not al_eq(f1, f0)) and numberp(caps1) and (not al_num_eq((caps1 & 512), 0)))
+        else f1
+    )
+    return xa_air_opt_pwf_fn(xa_air_opt_l_cse_imm64_fn(xa_air_opt_loop_fn(f2)))
 
 # The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; exact f64 constant folding and
 # strength reduction (xa-air-opt-kb-f64-fn) and the known-bits pass (xa-air-opt-kb-fn) run first, so strength
@@ -3870,24 +3878,33 @@ def xa_air_opt_l_fn_core(fn0):
         if al_truthy(tail(sp))
         else cons(sp_blks, None)
     )
-    sp_blks2 = head(sp2)
+    sp_blks2a = head(sp2)
+    sp2a_nb = al_len(sp_blks2a)
+    sp2_grown = al_bool((not al_num_eq(sp2a_nb, sp_nb)))
+    blkidx2a = (xa_air_opt_l_build_blkidx(sp_blks2a, 0, sp2a_nb, {}) if al_truthy(sp2_grown) else blkidx1)
+    sp3 = (
+        xa_air_opt_l_sb_pos_core(sp_blks2a, blkidx2a, None, has_hnd, has_hcase)
+        if al_truthy(sp2_grown)
+        else cons(sp_blks2a, None)
+    )
+    sp_blks2 = head(sp3)
     sp2_nb = al_len(sp_blks2)
-    sp2_grown = al_bool((not al_num_eq(sp2_nb, sp_nb)))
-    blkidx2 = (xa_air_opt_l_build_blkidx(sp_blks2, 0, sp2_nb, {}) if al_truthy(sp2_grown) else blkidx1)
+    sp3_grown = al_bool((not al_num_eq(sp2_nb, sp2a_nb)))
+    blkidx2 = (xa_air_opt_l_build_blkidx(sp_blks2, 0, sp2_nb, {}) if al_truthy(sp3_grown) else blkidx2a)
     valtbl2 = (
         (
             lambda vr2:
                 (valtbl1 if (vr2 is None) else nth(0, vr2))
         )(xa_air_opt_rebuild_vt_loop(sp_blks2, 0, sp2_nb, {}, None, 0))
-        if al_truthy(sp2_grown)
+        if (al_truthy(sp2_grown) or al_truthy(sp3_grown))
         else valtbl1
     )
     tr0 = (
         xa_air_opt_l_jump_thread_core_opt(sp_blks2, has_hcase)
-        if (al_truthy(tail(sp)) or al_truthy(tail(sp2)))
+        if (al_truthy(tail(sp)) or al_truthy(tail(sp2)) or al_truthy(tail(sp3)))
         else cons(sp_blks2, None)
     )
-    rr1 = (None if (al_truthy(tail(sp)) or al_truthy(tail(sp2))) else rr0)
+    rr1 = (None if (al_truthy(tail(sp)) or al_truthy(tail(sp2)) or al_truthy(tail(sp3))) else rr0)
     sc = (
         [head(tr0), blkidx2, None, (cons([0], map_put({}, 0, 0)) if al_num_eq(sp2_nb, 1) else None)]
         if (sp2_nb <= 1)

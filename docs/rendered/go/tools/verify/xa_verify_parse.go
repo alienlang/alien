@@ -1239,6 +1239,7 @@ func xanImpureOpP(sym any) any {
 			alEqual(s, "ffi-read-leb128-to") ||
 			alEqual(s, "ffi-read-zigzag-to") ||
 			alEqual(s, "ffi-read-zigzag-array") ||
+			alEqual(s, "ffi-write-i64-dec") ||
 			alEqual(s, "ffi-write-leb128") ||
 			alEqual(s, "ffi-write-zigzag") ||
 			alEqual(s, "ffi-write-zigzag-from") ||

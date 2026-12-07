@@ -56,7 +56,7 @@
     (cond
       ((not (equal f "")) f)
       ((and (not (null e)) (not (equal e ""))) e)
-      (t (must (rt/rt-build-daemon "ext/ml" nil) "rt-build-daemon")))))
+      (t (must (rt/rt-build-daemon "." nil) "rt-build-daemon")))))
 
 ;; Computes |a - b| for two f64 scalars.
 (def- abs-diff ((a f64) (b f64)) -> f64

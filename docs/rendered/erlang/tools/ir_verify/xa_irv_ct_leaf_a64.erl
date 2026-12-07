@@ -902,6 +902,21 @@ xcl_unit_cases() ->
         ["x86-64", "488b07 6651 6658 4885c0 7400 c3", nil, "16-bit push"],
         ["x86-64", "488b07 51 6658 4885c0 7400 c3", nil, "16-bit pop"],
         ["x86-64", "488b07 50 5c c3", nil, "unbalanced stack pointer"],
+        ["x86-64", "62e1fe486f07 c5f877 c3", nil, "secret left in xmm16"],
+        ["x86-64", "62e1fe486f07 62a17d40efc0 c3", true, ""],
+        ["x86-64", "62e1fe496f07 c3", nil, "unmodeled EVEX"],
+        [
+            "x86-64",
+            "4881ec80000000 62f1fe486f07 62f1fe487f442401 c5fc77 4881c480000000 c3",
+            nil,
+            "stack cells hold secret"
+        ],
+        [
+            "x86-64",
+            "4881ec80000000 62f1fe486f07 62f1fe487f442401 c5fc77 62f1fe487f842440000000 4881c480000000 c3",
+            true,
+            ""
+        ],
         ["aarch64", "010040f9 20005fd6", nil, "unmodeled branch"],
         ["aarch64", "1e0040f9 c0035fd6", nil, "secret link register x30"],
         [

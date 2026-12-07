@@ -51,14 +51,14 @@
   (defmacro f64-ge (a b) `(let ((a# ,a) (b# ,b)) (or (f64> a# b#) (f64= a# b#))))
 
   ;; Scans lanes [i, n) for a NaN or an infinity (x - x is zero exactly for finite x).
-  (def- finite-from? ((v f64-vec) (i i64) (n i64)) -> bool
+  (def- finite-from? ((v &f64-vec) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) t)
       ((let ((x (f64-vec-ref v i))) (f64= (f64- x x) 0.0)) (finite-from? v (fx+ i 1) n))
       (t nil)))
 
   ;; Every lane is finite: short vectors are scanned directly, longer ones take one SIMD sum first and scan
   ;; only when the sum is not finite (it may overflow even though every lane is finite).
-  (def- vec-finite? ((v f64-vec)) -> bool
+  (def- vec-finite? ((v &f64-vec)) -> bool
     (let ((n (f64-vec-len v)))
       (if (fx<= n 16) (finite-from? v 0 n) (or (fin? (f64-vec-sum v)) (finite-from? v 0 n)))))
 
@@ -79,14 +79,21 @@
 
   ;; Computes x + a*y in a single deterministic affine pass; the bound on the fresh output's own length lets
   ;; the loop vectorizer emit 2-wide lanes with the same operation order.
-  (def- combine-loop ((x f64-vec) (a f64) (y f64-vec) (v !f64-vec) (i i64)) -> f64-vec
+  (def- combine-loop ((x f64-vec) (a f64) (y f64-vec) (v !f64-vec) (i i64)) -> !f64-vec
     (if (fx< i (f64-vec-len v))
       (combine-loop x a y (f64-vec-set v i (f64+ (f64-vec-ref x i) (f64* a (f64-vec-ref y i)))) (fx+ i 1))
       v))
 
   ;; Avoids target-specific FMA contraction in adaptive decisions and the raw transcript.
-  (def- combine ((x f64-vec) (a f64) (y f64-vec)) -> f64-vec
+  (def- combine ((x f64-vec) (a f64) (y f64-vec)) -> !f64-vec
     (combine-loop x a y (f64-vec-make (f64-vec-len x) 0.0) 0))
+
+  ;; Adds a*y to a private accumulator in place with combine's arithmetic, so a running sum of differences needs one
+  ;; fresh vector instead of one per term.
+  (def- combine-into ((v !f64-vec) (a f64) (y f64-vec) (i i64)) -> !f64-vec
+    (if (fx< i (f64-vec-len v))
+      (combine-into (f64-vec-set v i (f64+ (f64-vec-ref v i) (f64* a (f64-vec-ref y i)))) a y (fx+ i 1))
+      v))
 
   ;; Harmonic sums are the leading coefficients of BDF orders 1..5.
   (def- harmonic ((k i64)) -> f64
@@ -98,10 +105,14 @@
     (let ((z (f64-vec-make (f64-vec-len y) 0.0)))
       (put (put (vec-make 8 z) 0 y) 1 (f64-vec-scale f0 h))))
 
-  ;; Sums weighted D[1..k] for prediction or the constant part of the BDF residual.
+  ;; Sums weighted D[1..k] for prediction or the constant part of the BDF residual onto s0 in order: the first term
+  ;; forms a fresh vector and later ones accumulate into it in place.
   (def- sum-differences ((d History) (i i64) (k i64) (psi bool) (s0 f64-vec)) -> f64-vec
-    (if (fx> i k) s0
-      (sum-differences d (fx+ i 1) k psi (combine s0 (if psi (f64/ (harmonic i) (harmonic k)) 1.0) (at d i)))))
+    (if (fx> i k) s0 (sum-into d (fx+ i 1) k psi (combine s0 (if psi (f64/ (harmonic i) (harmonic k)) 1.0) (at d i)))))
+
+  ;; Accumulates the remaining weighted differences D[i..k] of sum-differences in place.
+  (def- sum-into ((d History) (i i64) (k i64) (psi bool) (s !f64-vec)) -> f64-vec
+    (if (fx> i k) s (sum-into d (fx+ i 1) k psi (combine-into s (if psi (f64/ (harmonic i) (harmonic k)) 1.0) (at d i) 0))))
 
   ;; Entry R[row,col] of the backward-basis transform is a short rising-factorial product.
   (def- transform-entry ((factor f64) (row i64) (col i64) (i i64) (acc f64)) -> f64
@@ -115,15 +126,16 @@
       (transform-weight factor new old (fx+ i 1) k
         (f64+ acc (f64* (transform-entry factor old i 1 1.0) (transform-entry 1.0 i new 1 1.0))))))
 
-  ;; Combines old differences for one new basis coefficient.
-  (def- transformed ((d History) (factor f64) (new i64) (old i64) (k i64) (acc f64-vec)) -> f64-vec
+  ;; Combines old differences D[old..k] for one new basis coefficient into a private accumulator in place.
+  (def- transformed ((d History) (factor f64) (new i64) (old i64) (k i64) (acc !f64-vec)) -> f64-vec
     (if (fx> old k) acc
-      (transformed d factor new (fx+ old 1) k (combine acc (transform-weight factor new old 1 k 0.0) (at d old)))))
+      (transformed d factor new (fx+ old 1) k (combine-into acc (transform-weight factor new old 1 k 0.0) (at d old) 0))))
 
   ;; Rebuilds D[1..order] while retaining the current state exactly.
   (def- rescale-loop ((d History) (out History) (factor f64) (i i64) (k i64) (zero f64-vec)) -> History
     (if (fx> i k) out
-      (rescale-loop d (put out i (transformed d factor i 1 k zero)) factor (fx+ i 1) k zero)))
+      (rescale-loop d (put out i (transformed d factor i 2 k (combine zero (transform-weight factor i 1 1 k 0.0) (at d 1))))
+        factor (fx+ i 1) k zero)))
 
   ;; Slight rounding of h is transformed too, so the formula uses the actual next time.
   (def- rescale ((d History) (factor f64) (k i64)) -> History
@@ -164,32 +176,97 @@
   (type Corrected (tuple f64-vec f64-vec i64))
 
   ;; Forms c*f - psi - delta without ever dividing by h.
-  (def- residual ((f f64-vec) (psi f64-vec) (d f64-vec) (c f64) (v !f64-vec) (i i64)) -> f64-vec
+  (def- residual ((f f64-vec) (psi f64-vec) (d f64-vec) (c f64) (v !f64-vec) (i i64)) -> !f64-vec
     (if (fx< i (f64-vec-len v))
       (residual f psi d c (f64-vec-set v i (f64- (f64- (f64* c (f64-vec-ref f i)) (f64-vec-ref psi i)) (f64-vec-ref d i))) (fx+ i 1))
       v))
 
-  ;; Uses the fixed-point contraction estimate to avoid oversolving the implicit equation.
-  (def- correct ((p Problem) (time f64) (fac Factor) (psi f64-vec) (y f64-vec) (d f64-vec) (prev f64) (k i64))
-      -> (r/Result (r/Option Corrected) str)
-    (let* ((o (at p 6)) (rtol (at o 0)) (atol (at o 1))
-           (tol (s/newton-tolerance rtol)))
-      (if (not (vec-finite? y)) (r/Ok (r/None))
-        (match (s/finite-rhs (at p 0) time y)
-          ((r/Err e) (r/Err e))
-          ((r/Ok f)
-           (let* ((n (f64-vec-len y)) (b (residual f psi d (car fac) (f64-vec-make n 0.0) 0)))
-             (match (s/lu-solve (cdr fac) b (at p 4) (at p 5) 1)
-               ((r/Err _e) (r/Ok (r/None)))
-               ((r/Ok dy)
-                (let* ((q (err-norm dy y y rtol atol)) (rate (if (fx= k 1) 0.0 (f64/ q prev)))
-                       (y1 (combine y 1.0 dy)) (d1 (combine d 1.0 dy)))
-                  (cond
-                    ((not (and (fin? q) (vec-finite? y1) (vec-finite? d1))) (r/Ok (r/None)))
-                    ((or (f64= q 0.0) (and (fx> k 1) (f64< rate 1.0) (f64-le (f64* rate q) (f64* tol (f64- 1.0 rate)))))
-                     (let (((out Corrected) (vec y1 d1 k))) (r/Ok (r/Some out))))
-                    ((or (fx= k 8) (and (fx> k 2) (f64-ge rate 1.0))) (r/Ok (r/None)))
-                    (t (correct p time fac psi y1 d1 q (fx+ k 1)))))))))))))
+  ;; Lane of entry (i, j) in dense (lo < 0) or row-aligned band factor storage with wf lanes per row.
+  (defmacro cell (i j wf lo) `(fx+ (fx* ,i ,wf) (if (fx< ,lo 0) ,j (fx+ ,lo (fx- ,j ,i)))))
+
+  ;; Smaller of two fixnums.
+  (defmacro imin (a b) `(let ((a# ,a) (b# ,b)) (if (fx< a# b#) a# b#)))
+
+  ;; Forward substitution in place over this solver's own exp.stiff_core/lu-factor factors, in lu-solve's order:
+  ;; one loop over (column k, row i in (k, last]) where p steps down column k of L (wf lanes per dense row, wf-1 per
+  ;; band row), with each column's interchange applied when the column is reached. nx carries the value just stored
+  ;; in row k+1, so a column without an interchange takes its pivot lane from a register, not back from memory.
+  (def- fwd ((a f64-vec) (piv i64-vec) (x !f64-vec) (k i64) (i i64) (last i64) (p i64) (xk f64) (n i64) (wf i64) (lo i64)
+             (nx f64)) -> !f64-vec
+    (if (fx<= i last)
+      (let ((v (f64- (f64-vec-ref x i) (f64* (f64-vec-ref a p) xk))))
+        (fwd a piv (f64-vec-set x i v) k (fx+ i 1) last (fx+ p (if (fx< lo 0) wf (fx- wf 1))) xk n wf lo
+          (if (fx= i (fx+ k 1)) v nx)))
+      (let ((k1 (fx+ k 1)))
+        (if (fx= k1 n) x
+          (let* ((q (i64-vec-ref piv k1)) (same (and (fixnump q) (fx= (fx+ q 0) k1)))
+                 ((x1 !f64-vec) (if (and (fixnump q) (not same))
+                                  (let ((r (fx+ q 0))) (let ((u (f64-vec-ref x k1)) (w (f64-vec-ref x r))) (f64-vec-set (f64-vec-set x k1 w) r u)))
+                                  x))
+                 (v (if (and same (fx<= k1 last) (fx>= k 0)) nx (f64-vec-ref x1 k1))))
+            (fwd a piv x1 k1 (fx+ k1 1) (if (fx< lo 0) (fx- n 1) (imin (fx- n 1) (fx+ k1 lo))) (cell (fx+ k1 1) k1 wf lo) v n wf lo
+              0.0))))))
+
+  ;; Back substitution as one loop over (row i, column j in (i, end]): a row accumulates in a register and ends with
+  ;; the division by its stored pivot, as exp.stiff_core/lu-solve does. The next row's first term uses the value just
+  ;; divided straight from its register instead of reloading the lane it was stored to.
+  (def- back ((a f64-vec) (x !f64-vec) (i i64) (j i64) (end i64) (p i64) (acc f64) (n i64) (wf i64) (lo i64) (hi i64))
+      -> !f64-vec
+    (if (fx<= j end)
+      (let ((acc1 (f64- acc (f64* (f64-vec-ref a p) (f64-vec-ref x j)))))
+        (back a x i (fx+ j 1) end (fx+ p 1) acc1 n wf lo hi))
+      (let* ((v (f64/ acc (f64-vec-ref a (cell i i wf lo)))) ((x1 !f64-vec) (f64-vec-set x i v)) (i1 (fx- i 1)))
+        (if (fx< i1 0) x1
+          (let* ((u (f64-vec-ref x1 i1)) (e (if (fx< lo 0) (fx- n 1) (imin (fx- n 1) (fx+ i1 (fx+ lo hi)))))
+                 (q (cell i1 i wf lo)))
+            (if (fx<= i e)
+              (back a x1 i1 (fx+ i 1) e (fx+ q 1) (f64- u (f64* (f64-vec-ref a q) v)) n wf lo hi)
+              (back a x1 i1 i e q u n wf lo hi)))))))
+
+  ;; Solves with factors this solver built, which exp.stiff_core/lu-factor certified finite with valid pivots, in
+  ;; place in a private right-hand side; wf is the factor width (n dense, lo+hi+1+lo band).
+  (def- solve ((lu s/Lu) (x !f64-vec) (n i64) (wf i64) (lo i64) (hi i64)) -> !f64-vec
+    (let* (((y !f64-vec) (fwd (car lu) (cdr lu) x -1 0 -1 0 0.0 n wf lo 0.0)) (v (f64-vec-ref y (fx- n 1))))
+      (back (car lu) y (fx- n 1) n (fx- n 1) 0 v n wf lo hi)))
+
+  ;; An RMS sum of squares takes the direct sqrt(ss/n) form exactly when exp.ode_core/rms-norm does.
+  (defmacro rms-direct? (ss) `(let ((v# ,ss)) (or (and (fin? v#) (f64> v# 1.0e-280)) (f64= v# 0.0))))
+
+  ;; One pass over a correction e: sq-ratios' sum of squared ratios e/(atol + rtol |y|) in ascending order, the
+  ;; next iterate y + e and accumulated correction d + e with combine's arithmetic, and the sum of x - x over both
+  ;; outputs, zero exactly when every lane is finite (which also certifies the correction itself).
+  (def- update ((e &f64-vec) (y f64-vec) (d f64-vec) (rtol f64) (atol f64) (y1 !f64-vec) (d1 !f64-vec) (i i64) (n i64)
+                (ss f64) (ok f64)) -> (values f64-vec f64-vec f64 f64)
+    (if (fx< i n)
+      (let* ((x (f64-vec-ref e i)) (u (f64-vec-ref y i)) (au (if (f64< u 0.0) (f64- 0.0 u) u))
+             (s (f64+ atol (f64* (if (f64> au au) au au) rtol))) (q (if (and (f64= x 0.0) (f64= s 0.0)) 0.0 (f64/ x s)))
+             (a (f64+ u (f64* 1.0 x))) (b (f64+ (f64-vec-ref d i) (f64* 1.0 x))))
+        (update e y d rtol atol (f64-vec-set y1 i a) (f64-vec-set d1 i b) (fx+ i 1) n (f64+ ss (f64* q q))
+          (f64+ (f64+ ok (f64- a a)) (f64- b b))))
+      (values y1 d1 ss ok)))
+
+  ;; Uses the fixed-point contraction estimate to avoid oversolving the implicit equation, with the checks of
+  ;; exp.stiff_core/finite-rhs and lu-solve: only the predicted state needs its own scan, since every later iterate
+  ;; comes from update's finiteness sum; tol, rtol and atol arrive unboxed and wf is the factor width.
+  (def- correct ((p Problem) (time f64) (fac Factor) (psi f64-vec) (y f64-vec) (d f64-vec) (prev f64) (k i64)
+                 (tol f64) (rtol f64) (atol f64) (wf i64)) -> (r/Result (r/Option Corrected) str)
+    (cond
+      ((and (fx= k 1) (not (vec-finite? y))) (r/Ok (r/None)))
+      ((not (fin? time)) (r/Err "stiff: unrepresentable stage"))
+      (t (let* ((n (f64-vec-len y)) (rhs (at p 0)) (f (rhs time y)))
+           (if (not (and (fx= (f64-vec-len f) n) (vec-finite? f))) (r/Err "stiff: invalid RHS output")
+             (let (((b !f64-vec) (residual f psi d (car fac) (f64-vec-make n 0.0) 0)))
+               (if (not (vec-finite? b)) (r/Ok (r/None))
+                 (let (((dy !f64-vec) (solve (cdr fac) b n wf (at p 4) (at p 5))))
+                   (bind (y1 d1 ss ok) (update dy y d rtol atol (f64-vec-make n 0.0) (f64-vec-make n 0.0) 0 n 0.0 0.0)
+                     (let* ((q (if (rms-direct? ss) (f64/ (f64sqrt ss) (f64sqrt (f64 n))) (oc/err-norm dy y y rtol atol)))
+                            (rate (if (fx= k 1) 0.0 (f64/ q prev))))
+                       (cond
+                         ((not (and (fin? q) (f64= ok 0.0))) (r/Ok (r/None)))
+                         ((or (f64= q 0.0) (and (fx> k 1) (f64< rate 1.0) (f64-le (f64* rate q) (f64* tol (f64- 1.0 rate)))))
+                          (let (((out Corrected) (vec y1 d1 k))) (r/Ok (r/Some out))))
+                         ((or (fx= k 8) (and (fx> k 2) (f64-ge rate 1.0))) (r/Ok (r/None)))
+                         (t (correct p time fac psi y1 d1 q (fx+ k 1) tol rtol atol wf)))))))))))))
 
   ;; The BDF LTE constant is 1/(order+1), applied to the highest corrected difference.
   (def- error-norm ((e f64-vec) (k i64) (base f64-vec) (y f64-vec) (o s/Controls)) -> f64
@@ -246,7 +323,9 @@
       (match (car q)
         ((r/None) (retry-newton p st ct1 h rejected))
         ((r/Some fac)
-         (match (correct p time fac psi pred zero 0.0 1)
+         (match (let* ((o (at p 6)) (rtol (raw (at o 0))) (lo (at p 4)))
+                  (correct p time fac psi pred zero 0.0 1 (s/newton-tolerance rtol) rtol (raw (at o 1))
+                    (if (fx< lo 0) n (fx+ (fx+ 1 (fx+ lo (at p 5))) lo))))
            ((r/Err e) (r/Err e))
            ((r/Ok attempt)
             (match attempt

@@ -199,7 +199,7 @@
               (thn-b (car brt))
               (bre (xa-air-l-fresh-blk "els_" (cdr brt)))
               (els-b (car bre))
-              (st1 (cdr bre)))
+              (st1 (xa-air-opt-kb-sp-guard tst env thn-b (cdr bre))))
          (xa-air-l-eval-cond tst env thn-b els-b t t
            (cons (list 'if-after-test thn-b els-b thn els env in-tail want-mv) kstk)
            st1))))
@@ -989,7 +989,7 @@
         (cdata (nth 5 fr))
         (last-vs (nth 6 fr)))
     (if (null todo)
-      (xa-air-l-finish-args ctag cdata (xa-append-fast (reverse done) last-vs) env rem st)
+      (xa-air-opt-kb-sp-call ctag cdata (xa-append-fast (reverse done) last-vs) env rem st)
       (xa-air-l-eval (car todo) env nil 1
         (cons (list 'args-next (cdr todo) env done ctag cdata last-vs) rem) st))))
 
@@ -1129,7 +1129,7 @@
          (env (nth 3 fr))
          (rsym (if (fx> (xa-list-len fr) 4) (nth 4 fr) nil))
          (okind (if (fx> (xa-list-len fr) 5) (nth 5 fr) nil))
-         (rc (xa-air-l-emit1 "c" "b1" "h.null?" (list (list 'var tv)) st))
+         (rc (xa-air-l-emit1 "c" "b1" "h.null?" (list (list 'var tv)) (xa-air-opt-kb-sp-narrow tv tb fb st)))
          (st1 (xa-air-l-close-blk (xa-air-l-br-term (car rc) fb tb (cdr rc)) (cdr rc)))
          (rinfo (if (and (not (null rsym)) (not (null okind))) (list tb rsym tv okind) nil)))
     (xa-air-l-cont (list 'cond-done rinfo t t env env) rem st1)))
@@ -1142,7 +1142,7 @@
          (env (nth 3 fr))
          (rsym (if (fx> (xa-list-len fr) 4) (nth 4 fr) nil))
          (okind (if (fx> (xa-list-len fr) 5) (nth 5 fr) nil))
-         (rc (xa-air-l-emit1 "c" "b1" "h.null?" (list (list 'var tv)) st))
+         (rc (xa-air-l-emit1 "c" "b1" "h.null?" (list (list 'var tv)) (xa-air-opt-kb-sp-narrow tv fb tb st)))
          (st1 (xa-air-l-close-blk (xa-air-l-br-term (car rc) tb fb (cdr rc)) (cdr rc)))
          (rinfo (if (and (not (null rsym)) (not (null okind))) (list fb rsym tv okind) nil)))
     (xa-air-l-cont (list 'cond-done rinfo t t env env) rem st1)))
@@ -1886,6 +1886,7 @@
          ((eq tag 'arena-end) (xa-air-l-cont-arena-end vres fr rem st))
          ((eq tag 'catch-end) (xa-air-l-cont-catch-end vres fr rem st))
          ((eq tag 'ret-val-done) (xa-air-l-cont-ret-val-done vres rem st))
+         ((eq tag 'sp-call) (xa-air-opt-kb-sp-call-done vres fr rem st))
          ((eq tag 'plain-vec-p)
           (xa-air-l-emit-plain-vec-p (nth 1 vres) (nth 1 fr) (nth 2 fr) rem st))
          ((eq tag 'raw-struct-p)

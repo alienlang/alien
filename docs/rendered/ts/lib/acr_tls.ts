@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 177 fns, 3 structs | 70 effectful]
+// [Alien pure view (ts) | 163 fns, 3 structs | 70 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -493,199 +493,47 @@ export namespace acr_tls {
     return sha512Impl(msg);
   }
 
-  /** Compute v^((p-5)/8) using 251 squares and 11 general products. */
-  // local
-  function edPow22523(v: Field): Field {
-    return fpMul(fpSquares(head(fpChain250(v)), 2n), v);
-  }
-
-  /** Ed25519 base point in extended coordinates (x, y, z, t). */
-  // local
-  function edB(): readonly Field[] {
-    return [edBx(), edBy(), fpSmall(1n), fpMul(edBx(), edBy())];
-  }
-
-  /** Ed25519 extended point addition. */
-  // local
-  function edPointAdd(p1: readonly Field[], p2: readonly Field[]): readonly Field[] {
-    const x1 = nth(0n, p1);
-    const y1 = nth(1n, p1);
-    const z1 = nth(2n, p1);
-    const t1 = nth(3n, p1);
-    const x2 = nth(0n, p2);
-    const y2 = nth(1n, p2);
-    const z2 = nth(2n, p2);
-    const t2 = nth(3n, p2);
-    const a = fpMul(fpSub(y1, x1), fpSub(y2, x2));
-    const b = fpMul(fpAdd(y1, x1), fpAdd(y2, x2));
-    const c = fpMul(edD2(), fpMul(t1, t2));
-    const zz = fpMul(z1, z2);
-    const dd = fpAdd(zz, zz);
-    const e = fpSub(b, a);
-    const f = fpSub(dd, c);
-    const g = fpAdd(dd, c);
-    const hv = fpAdd(b, a);
-    const x3 = fpMul(e, f);
-    const y3 = fpMul(g, hv);
-    const t3 = fpMul(e, hv);
-    const z3 = fpMul(f, g);
-    return [x3, y3, z3, t3];
-  }
-
-  /** Double an extended Edwards point (a = -1) using four squares and four products. */
-  // local
-  function edPointDouble(p: readonly Field[]): readonly Field[] {
-    const x = nth(0n, p);
-    const y = nth(1n, p);
-    const z = nth(2n, p);
-    const a = fpSquare(x);
-    const b = fpSquare(y);
-    const z2 = fpSquare(z);
-    const c = fpAdd(z2, z2);
-    const d = fpSub(fpSmall(0n), a);
-    const e = fpSub(fpSub(fpSquare(fpAdd(x, y)), a), b);
-    const g = fpAdd(d, b);
-    const f = fpSub(g, c);
-    const h = fpSub(d, b);
-    return [fpMul(e, f), fpMul(g, h), fpMul(f, g), fpMul(e, h)];
-  }
-
-  /** Append [j]P for j = 2..15, doubling once and then adding the base point to the previous entry. */
-  // local
-  function edTableFill(tbl: bigint[] /* len=320 */, p: readonly Field[], prev: readonly Field[], j: bigint): bigint[] /* len=320 */ {
-    if ((j === 16n)) {
-      return tbl;
-    } else {
-      const cur = ((j === 2n) ? edPointDouble(p) : edPointAdd(prev, p));
-      const tbl_2: bigint[] /* len=320 */ = edTableStore(tbl, cur, al_wrap((j * 20n)));
-      return edTableFill(tbl_2, p, cur, al_wrap((j + 1n)));
-    }
-  }
-
-  /** Precompute [0]P..[15]P as one 320-limb table for the radix-16 fixed-window multiplication. */
-  // local
-  function edTable(p: readonly Field[]): bigint[] /* len=320 */ {
-    const tbl: bigint[] /* len=320 */ = edTableStore(new Array(al_idx(320n)).fill(0n), edIdentity(), 0n);
-    const tbl_2: bigint[] /* len=320 */ = edTableStore(tbl, p, 20n);
-    return edTableFill(tbl_2, p, p, 2n);
-  }
-
-  /** Four dedicated doublings and one complete addition per nibble, from the top nibble down, for every scalar. */
-  // local
-  function edWindowLoop(scalar: string, tbl: bigint[] /* len=320 */, secret: boolean, w: bigint, acc: readonly Field[]): readonly Field[] {
-    if ((w < 0n)) {
-      return acc;
-    } else {
-      const d = ((al_at(scalar, (w >> 1n)) >> (al_wrap(((w & 1n) << 2n)) & 63n)) & 15n);
-      const acc_2 = edPointDouble(edPointDouble(edPointDouble(edPointDouble(acc))));
-      return edWindowLoop(scalar, tbl, secret, al_wrap((w - 1n)), edPointAdd(acc_2, edTableEntry(tbl, d, secret)));
-    }
-  }
-
-  /** Multiply by a 32-byte little-endian scalar; secret scalars run the same operations for every value. */
-  // local
-  function edScalarmult(scalar: string, tbl: bigint[] /* len=320 */, secret: boolean): readonly Field[] {
-    return edWindowLoop(scalar, tbl, secret, 63n, edIdentity());
-  }
-
-  /** Fixed-base [s]B for a 32-byte scalar below 2^255 from the flat-limb precomputed comb. */
-  // local
-  function edScalarmultBase(s: string): readonly Field[] {
-    const st = edCombMul5(s);
-    return [
-      makeField(al_at(st, 0n), al_at(st, 1n), al_at(st, 2n), al_at(st, 3n), al_at(st, 4n)),
-      makeField(al_at(st, 5n), al_at(st, 6n), al_at(st, 7n), al_at(st, 8n), al_at(st, 9n)),
-      makeField(al_at(st, 10n), al_at(st, 11n), al_at(st, 12n), al_at(st, 13n), al_at(st, 14n)),
-      makeField(al_at(st, 15n), al_at(st, 16n), al_at(st, 17n), al_at(st, 18n), al_at(st, 19n))
-    ];
-  }
-
-  /**
-   * The masked and direct table walks and the fixed-base comb must agree, including the all-ones digit and
-   * [L]B = identity.
-   */
+  /** The fixed-base comb and flat-limb Straus verifier must agree, including [L]B = identity and non-zero k. */
   // local
   function edWindowSelfCheck(): boolean {
-    const tbl = edTable(edB());
     const k = (bytesU64(-1n) + bytesU64(81985529216486895n) + zeroBytes(15n) + bytesByte(15n));
-    const k2 = (bytesU64(-1n) + bytesU64(-1n) + bytesU64(-1n) + bytesU64(9223372036854775807n));
     const lb = decimalToLe32("7237005577332262213973186563042994240857116359379907606001950938285454250989");
-    const kb = edEncodePoint(edScalarmult(k, tbl, true));
+    const idEnc = (bytesByte(1n) + zeroBytes(31n));
+    const one = (bytesByte(1n) + zeroBytes(31n));
+    const bEnc = edBaseEncode5(one);
+    const kbEnc = edBaseEncode5(k);
+    const bPt = edDecodeValid5(bEnc);
+    const kbPt = edDecodeValid5(kbEnc);
     return (
-      al_equal(kb, edEncodePoint(edScalarmult(k, tbl, null))) &&
-      (
-        al_equal(kb, edEncodePoint(edScalarmultBase(k))) &&
-        (
-          al_equal(edEncodePoint(edScalarmult(k2, tbl, null)), edEncodePoint(edScalarmultBase(k2))) &&
-          (
-            al_equal(edEncodePoint(edScalarmult(lb, tbl, true)), edEncodePoint(edIdentity())) &&
-            al_equal(edEncodePoint(edScalarmultBase(lb)), edEncodePoint(edIdentity()))
-          )
+      (!(bPt === null))
+        ? (
+          (!(kbPt === null))
+            ? (
+              al_equal(edBaseEncode5(lb), idEnc)
+                ? (
+                  al_truthy(edVerifyFlat5(kbPt, bPt, k, zeroBytes(32n)))
+                    ? edVerifyFlat5(bPt, kbPt, (bytesByte(1n) + zeroBytes(31n)), zeroBytes(32n))
+                    : null
+                )
+                : null
+            )
+            : null
         )
-      )
+        : null
     );
   }
 
   /**
-   * ed-decode-point accepts only the canonical y < p: y = 3 decodes to a (mixed-order) curve point while its alias
+   * ed-point-status5 accepts only the canonical y < p: y = 3 decodes to a (mixed-order) curve point while its alias
    * y = p + 3 is rejected. No signature can expose a decoder that reduces y mod p (every point with y < 19 is torsion
    * or has no known discrete log), so this white-box check is what keeps the canonical-y rule mutation-tested.
    */
   // local
   function edDecodeSelfCheck(): boolean {
     return (
-      al_bool((!(edDecodePoint((bytesByte(3n) + zeroBytes(31n))) === null))) &&
-      al_bool((edDecodePoint(decimalToLe32("57896044618658097711785492504343953926634992332820282019728792003956564819952")) === null))
+      al_bool((!(al_eq(edPointStatus5((bytesByte(3n) + zeroBytes(31n))), sym("invalid"))))) &&
+      al_eq(edPointStatus5(decimalToLe32("57896044618658097711785492504343953926634992332820282019728792003956564819952")), sym("invalid"))
     );
-  }
-
-  /** Encode Ed25519 point to 32 bytes. */
-  // local
-  function edEncodePoint(pt: readonly Field[]): string {
-    const x = nth(0n, pt);
-    const y = nth(1n, pt);
-    const z = nth(2n, pt);
-    const zi = fpInv(z);
-    const xn = fpToBytes(fpMul(x, zi));
-    const yn = fpMul(y, zi);
-    const enc = fpToBytes(yn);
-    return (al_sub(enc, 0n, 31n) + bytesByte((al_at(enc, 31n) | al_wrap(((al_at(xn, 0n) & 1n) << 7n)))));
-  }
-
-  /** Only public point validation uses this field equality helper. */
-  // local
-  function fpEq(a: Field, b: Field): boolean {
-    return al_equal(fpToBytes(a), fpToBytes(b));
-  }
-
-  /** Decode 32-byte compressed Ed25519 point; returns nil on invalid encoding. */
-  // local
-  /** @ensures al_truthy([field]) */
-  function edDecodePoint(s: string): P {
-    const rawY = (al_sub(s, 0n, 31n) + bytesByte((al_at(s, 31n) & 127n)));
-    const y = fpLoad(rawY);
-    const xSign = (al_at(s, 31n) & 128n);
-    if ((!(al_equal(rawY, fpToBytes(y))))) {
-      return null;
-    } else {
-      const y2 = fpMul(y, y);
-      const num = fpSub(y2, fpSmall(1n));
-      const den = fpAdd(fpMul(edD(), y2), fpSmall(1n));
-      const v2 = fpMul(den, den);
-      const v3 = fpMul(v2, den);
-      const v7 = fpMul(fpMul(v3, v3), den);
-      const x = fpMul(fpMul(num, v3), edPow22523(fpMul(num, v7)));
-      const check = fpMul(den, fpMul(x, x));
-      const x_2 = (al_truthy(fpEq(check, num)) ? x : (al_truthy(fpEq(check, fpSub(fpSmall(0n), num))) ? fpMul(x, edSqrtMinusOne()) : null));
-      if ((x_2 === null)) {
-        return null;
-      } else if ((al_truthy(fpEq(x_2, fpSmall(0n))) && (!(xSign === 0n)))) {
-        return null;
-      } else {
-        const x_3 = ((((al_at(fpToBytes(x_2), 0n) & 1n) === 0n) && (!(xSign === 0n))) ? fpSub(fpSmall(0n), x_2) : ((((al_at(fpToBytes(x_2), 0n) & 1n) === 1n) && (xSign === 0n)) ? fpSub(fpSmall(0n), x_2) : x_2));
-        return [x_3, y, fpSmall(1n), fpMul(x_3, y)];
-      }
-    }
   }
 
   /** Compute Ed25519 public key from seed with the constant-time flat-limb base-point multiplication. */
@@ -707,8 +555,8 @@ export namespace acr_tls {
 
   /**
    * Ed25519 signature with the public key derived from seed here (pub nil) or once per server configuration
-   * (pub given), which saves one of the two secret scalar multiplications per signature. Both use one base-point
-   * table and the masked fixed-window lookup, so no table read depends on a key bit; S = r + k*a mod L uses the
+   * (pub given), which saves one of the two secret scalar multiplications per signature. Both use the flat-limb
+   * masked radix-16 comb, so no table read depends on a key bit; S = r + k*a mod L uses the
    * constant-time fixed-limb exp.crypto_scalar25519 arithmetic (no BigInt, no secret branches).
    */
   // local
@@ -726,27 +574,6 @@ export namespace acr_tls {
     return (rEnc + sv);
   }
 
-  /** Three dedicated doublings detect pure torsion without a 256-step multiplication or affine encoding. */
-  // local
-  function edSmallOrder(p: readonly Field[]): boolean {
-    const q = edPointDouble(p);
-    const q_2 = edPointDouble(q);
-    const q_3 = edPointDouble(q_2);
-    return (al_truthy(fpEq(nth(0n, q_3), fpSmall(0n))) ? fpEq(nth(1n, q_3), nth(2n, q_3)) : null);
-  }
-
-  /** Compare two extended points projectively without computing two field inverses. */
-  // local
-  function edPointEq(a: readonly Field[], b: readonly Field[]): boolean {
-    const az = nth(2n, a);
-    const bz = nth(2n, b);
-    return (
-      al_truthy(fpEq(fpMul(nth(0n, a), bz), fpMul(nth(0n, b), az)))
-        ? fpEq(fpMul(nth(1n, a), bz), fpMul(nth(1n, b), az))
-        : null
-    );
-  }
-
   /** Verify the exact (uncofactored) RFC 8032 equation using canonical inputs and rejecting torsion-only points. */
   export function ed25519Verify(pub: string, msg: string, sig: string): boolean {
     if (((!(al_len(pub) === 32n)) || (!(al_len(sig) === 64n)))) {
@@ -757,15 +584,13 @@ export namespace acr_tls {
         return null;
       } else {
         const rBytes = al_sub(sig, 0n, 32n);
-        const r = edDecodePoint(rBytes);
-        const a = edDecodePoint(pub);
-        if (((r === null) || (a === null) || al_truthy(edSmallOrder(r)) || al_truthy(edSmallOrder(a)))) {
+        const r = edDecodeValid5(rBytes);
+        const a = edDecodeValid5(pub);
+        if (((r === null) || (a === null))) {
           return null;
         } else {
           const k = edHashToScalar(sha512((rBytes + pub + msg)));
-          const sb = edScalarmultBase(sv);
-          const ka = edScalarmult(k, edTable(a), null);
-          return edPointEq(sb, edPointAdd(r, ka));
+          return edVerifyFlat5(r, a, sv, k);
         }
       }
     }

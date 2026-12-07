@@ -1,0 +1,307 @@
+;;; Pure portable AlienDB WAL codec. No I/O, retained roots, host imports, or xa-try.
+;;; Compile native or wasm32 --lib with --strict-types --caps none -O2.
+;;; ADBW v2 is distinct from exp.db.wal v1 and wal_fast. All fields are LE.
+;;; Header (36B): magic[4], version:u32, caller schema-id:u32, generation:u60,
+;;; base-lsn:u60, base-bytes:u32, header CRC32C over bytes 0..31.
+;;; Mandatory base: atomic batch payload plus CRC32C, with length from the header.
+;;; Frame (20B + payload + 4B): payload-length:u32, opcode:u32 (1 put, 2 del,
+;;; 3 batch), lsn:u60, header CRC32C over first 16B, payload, whole-frame CRC32C.
+;;; Batch payload: count:u32 then length:u32 + operation bytes per member.
+;;; Operation: opcode:u32, table-id:u32, canonical dbt row (put) or pk:i61 (del).
+;;; One frame is one commit; LSNs must be consecutive, starting after base-lsn.
+;;; Replay returns Result Ok #(snap last-lsn valid-offset) or Err string. Only a
+;;; truncated final append is discarded; every complete corrupt frame is an Err.
+;;; Caller provides an EMPTY schema template, plus expected schema-id/generation.
+;;; Schema definitions are not serialized; bind schema-id to that exact template.
+;;; Checkpoint contains all rows and preserves snap LSN, never allocating new LSNs.
+;;; It requires a complete CRC-validated base before returning any replay prefix.
+;;; Codec supports DbNull, DbBool, i61 DbInt, finite DbReal, UTF-8/NUL-free DbText,
+;;; and arbitrary DbBytes (including NUL). Text/bytes and rows have dbt's 4 MiB cap.
+;;; Wider integers, NaN/Inf, arrays, JSON, vectors, nested values and schema changes
+;;; are unsupported. DbReal uses the existing textual codec, not raw IEEE bytes.
+;;; Host contract: serialize writers; append only at valid-offset after durable
+;;; truncation of a recovered tail. Acknowledge SYNC only after all frame bytes
+;;; are durably persisted (fsync/fdatasync or equivalent browser storage commit).
+;;; Checkpoint: write complete new generation to staging, persist it, atomically
+;;; publish its manifest/name and durably persist that publication before deleting
+;;; the old generation or acknowledging success. Failed/uncertain publication must
+;;; fence the writer. Encoding/replay alone provides no durability or SYNC guarantee.
+(module exp.db.embed_wasm_wal
+  (export WalOp WalPut WalDel WAL-MAX-BYTES
+    wasm-wal-init wasm-wal-encode-header wasm-wal-append-put wasm-wal-append-del
+    wasm-wal-append-batch wasm-wal-replay wasm-wal-checkpoint)
+  (import result :as res)
+  (import exp.db.types :as dbt)
+  (import exp.db.store :as st)
+  (import exp.db.btree :as bt)
+
+  ;; Only data changes are supported; a batch may mix ordered upserts and deletes.
+  (data WalOp (WalPut (tid i64) (row dbt/DbRow)) (WalDel (tid i64) (pk i64)))
+
+  ;; Bound each base or frame payload to 16 MiB before decoding or allocating.
+  (def WAL-MAX-BYTES () -> i64 16777216)
+
+  ;; Validate fields encoded into an unsigned 32-bit lane.
+  (def- u32? ((n i64)) -> bool (and (fx>= n 0) (fx<= n 4294967295)))
+
+  ;; Append a checksum using one caller-owned table for the entire encode.
+  (def- sealed ((tbl i64-vec) (s str)) -> str
+    (cat s (bytes-u32 (dbt/crc32c-with-table tbl s 0 (len s)))))
+
+  ;; Resolve the caller's schema rather than guessing or serializing schema definitions.
+  (def- schema-version ((snap st/DbSnap) (tid i64)) -> (res/Result i64 str)
+    (if (not (u32? tid)) (res/Err "table id outside u32")
+      (match (st/db-table-by-id snap tid)
+        ((res/Err e) (res/Err (dbt/db-err-msg e)))
+        ((res/Ok td) (res/Ok (dbt/tableschema-version (st/tabledata-schema td)))))))
+
+  ;; Encode one operation with exact row-codec validation and an existing table.
+  (def- encode-op ((template st/DbSnap) (op WalOp)) -> (res/Result str str)
+    (match op
+      ((WalPut tid row)
+       (if (not (u32? tid)) (res/Err "table id outside u32")
+         (match (st/db-table-by-id template tid)
+           ((res/Err e) (res/Err (dbt/db-err-msg e)))
+           ((res/Ok td)
+            (let ((schema (st/tabledata-schema td)))
+              (if (not (fx= (len (dbt/dbrow-vals row)) (len (dbt/tableschema-cols schema))))
+                (res/Err "row arity mismatch")
+                (match (dbt/enc-dbrow (dbt/tableschema-version schema) row)
+                  ((res/Err e) (res/Err (dbt/db-err-msg e)))
+                  ((res/Ok bs) (res/Ok (cat (bytes-u32 1) (bytes-u32 tid) bs))))))))))
+      ((WalDel tid pk)
+       (match (schema-version template tid)
+         ((res/Err e) (res/Err e))
+         ((res/Ok _)
+          (match (dbt/enc-i61 pk)
+            ((res/Err e) (res/Err (dbt/db-err-msg e)))
+            ((res/Ok bs) (res/Ok (cat (bytes-u32 2) (bytes-u32 tid) bs)))))))))
+
+  ;; Build a bounded batch from reversed chunks; failure publishes no partial bytes.
+  (def- encode-members ((template st/DbSnap) (ops (list WalOp)) (chunks (list str)) (size i64) (count i64))
+      -> (res/Result str str)
+    (cond
+      ((fx> size (WAL-MAX-BYTES)) (res/Err "batch exceeds WAL-MAX-BYTES"))
+      ((null ops) (res/Ok (bytes-concat (cons (bytes-u32 count) (reverse chunks)))))
+      (t (match (encode-op template (car ops))
+           ((res/Err e) (res/Err e))
+           ((res/Ok bs)
+            (encode-members template (cdr ops) (cons (cat (bytes-u32 (len bs)) bs) chunks)
+              (fx+ size (fx+ 4 (len bs))) (fx+ count 1)))))))
+
+  ;; Build an append frame; the independent header checksum binds its length and LSN.
+  (def- frame ((op i64) (lsn i64) (payload str)) -> (res/Result str str)
+    (if (or (fx<= lsn 0) (not (dbt/db-u60-valid-p lsn)) (fx> (len payload) (WAL-MAX-BYTES)))
+      (res/Err "invalid frame LSN or length")
+      (let* ((tbl (dbt/crc32c-make-table))
+             (head (sealed tbl (cat (bytes-u32 (len payload)) (bytes-u32 op) (bytes-u64 lsn)))))
+        (res/Ok (sealed tbl (cat head payload))))))
+
+  ;; Encode one upsert; the host assigns the next consecutive commit LSN.
+  (def wasm-wal-append-put ((template st/DbSnap) (lsn i64) (tid i64) (row dbt/DbRow)) -> (res/Result str str)
+    (match (encode-op template (WalPut tid row))
+      ((res/Err e) (res/Err e)) ((res/Ok bs) (frame 1 lsn bs))))
+
+  ;; Encode an idempotent delete of a key in an existing table.
+  (def wasm-wal-append-del ((template st/DbSnap) (lsn i64) (tid i64) (pk i64)) -> (res/Result str str)
+    (match (encode-op template (WalDel tid pk))
+      ((res/Err e) (res/Err e)) ((res/Ok bs) (frame 2 lsn bs))))
+
+  ;; Encode a whole transaction as one frame, including an empty committed batch.
+  (def wasm-wal-append-batch ((template st/DbSnap) (lsn i64) (ops (list WalOp))) -> (res/Result str str)
+    (match (encode-members template ops nil 4 0)
+      ((res/Err e) (res/Err e)) ((res/Ok bs) (frame 3 lsn bs))))
+
+  ;; Rebuild a schema-only snapshot from the supplied tables, discarding all data caches.
+  (def- empty-tables ((source st/DbSnap) (ids (list i64)) (out st/DbSnap)) -> (res/Result st/DbSnap str)
+    (if (null ids) (res/Ok out)
+      (match (st/db-table-by-id source (car ids))
+        ((res/Err e) (res/Err (dbt/db-err-msg e)))
+        ((res/Ok td)
+         (match (st/db-create-table out (st/tabledata-schema td))
+           ((res/Err e) (res/Err (dbt/db-err-msg e)))
+           ((res/Ok next) (empty-tables source (cdr ids) next)))))))
+
+  ;; Keep only the bounded encoded chunks, with the four-byte member count reserved.
+  (struct CheckpointChunks (size i64) (count i64) (rev (list str)))
+
+  ;; Encode one base member and stop immediately when its length crosses the cap.
+  (def- push-base-row ((snap st/DbSnap) (tid i64) (row dbt/DbRow) (out CheckpointChunks)) -> (res/Result CheckpointChunks str)
+    (match (encode-op snap (WalPut tid row))
+      ((res/Err e) (res/Err e))
+      ((res/Ok bs)
+       (let ((size (fx+ (checkpointchunks-size out) (fx+ 4 (len bs)))))
+         (if (fx> size (WAL-MAX-BYTES)) (res/Err "checkpoint exceeds WAL-MAX-BYTES")
+           (res/Ok (make-checkpointchunks size (fx+ 1 (checkpointchunks-count out))
+                     (cons (cat (bytes-u32 (len bs)) bs) (checkpointchunks-rev out)))))))))
+
+  ;; Visit PKs in order without materializing a row or operation list for the entire table.
+  (def- encode-base-tree ((snap st/DbSnap) (tid i64) (rows (map i64 dbt/DbRow)) (tree bt/OrdTree)
+                          (out CheckpointChunks)) -> (res/Result CheckpointChunks str)
+    (match tree
+      (bt/OrdEmpty (res/Ok out))
+      ((bt/OrdNode _ _ key left right)
+       (match (encode-base-tree snap tid rows left out)
+         ((res/Err e) (res/Err e))
+         ((res/Ok acc)
+          (match (push-base-row snap tid (get rows (bt/ordkey-pk key)) acc)
+            ((res/Err e) (res/Err e))
+            ((res/Ok next) (encode-base-tree snap tid rows right next))))))))
+
+  ;; Emit every table in deterministic table/PK order, stopping at the first error.
+  (def- encode-base ((snap st/DbSnap) (ids (list i64)) (out CheckpointChunks)) -> (res/Result str str)
+    (if (null ids)
+      (res/Ok (bytes-concat (cons (bytes-u32 (checkpointchunks-count out)) (reverse (checkpointchunks-rev out)))))
+      (match (st/db-table-by-id snap (car ids))
+        ((res/Err e) (res/Err (dbt/db-err-msg e)))
+        ((res/Ok td)
+         (match (encode-base-tree snap (car ids) (st/tabledata-rows td) (st/tabledata-pk-ord td) out)
+           ((res/Err e) (res/Err e))
+           ((res/Ok next) (encode-base snap (cdr ids) next)))))))
+
+  ;; Write a header after checking the recorded generation, base LSN and sealed base size.
+  (def- encode-header ((tbl i64-vec) (schema i64) (generation i64) (base-lsn i64) (base-size i64)) -> (res/Result str str)
+    (if (or (not (and (u32? schema) (dbt/db-u60-valid-p generation) (dbt/db-u60-valid-p base-lsn)))
+            (fx< base-size 8) (fx> base-size (fx+ (WAL-MAX-BYTES) 4)))
+      (res/Err "invalid checkpoint metadata")
+      (res/Ok (sealed tbl (cat "ADBW" (bytes-u32 2) (bytes-u32 schema) (bytes-u64 generation)
+                            (bytes-u64 base-lsn) (bytes-u32 base-size))))))
+
+  ;; Encode the 36-byte header only. A matching complete base is required before replay.
+  (def wasm-wal-encode-header ((schema i64) (generation i64) (base-lsn i64) (base-size i64)) -> (res/Result str str)
+    (encode-header (dbt/crc32c-make-table) schema generation base-lsn base-size))
+
+  ;; Serialize all rows as a complete validated base; generation is supplied by the host.
+  (def wasm-wal-checkpoint ((snap st/DbSnap) (schema i64) (generation i64)) -> (res/Result str str)
+    (if (not (and (u32? schema) (dbt/db-u60-valid-p generation) (dbt/db-u60-valid-p (st/dbsnap-lsn snap))))
+      (res/Err "invalid checkpoint metadata")
+      (match (encode-base snap (map-keys (st/dbsnap-tables snap)) (make-checkpointchunks 4 0 nil))
+        ((res/Err e) (res/Err e))
+        ((res/Ok bs)
+         (let* ((tbl (dbt/crc32c-make-table)) (base (sealed tbl bs)))
+           (match (encode-header tbl schema generation (st/dbsnap-lsn snap) (len base))
+             ((res/Err e) (res/Err e))
+             ((res/Ok head) (res/Ok (cat head base)))))))))
+
+  ;; Start a new zero-LSN generation using the caller's empty schema template.
+  (def wasm-wal-init ((template st/DbSnap) (schema i64) (generation i64)) -> (res/Result str str)
+    (match (empty-tables template (map-keys (st/dbsnap-tables template)) (st/db-empty-snap (st/dbsnap-db-uuid template)))
+      ((res/Err e) (res/Err e))
+      ((res/Ok empty)
+       (if (equal (st/dbsnap-tables empty) (st/dbsnap-tables template))
+         (wasm-wal-checkpoint empty schema generation)
+         (res/Err "schema template must be empty")))))
+
+  ;; Stamp the replayed root with its commit LSN; transaction ids use the same sequence.
+  (def- stamp ((snap st/DbSnap) (lsn i64)) -> st/DbSnap
+    (st/make-dbsnap (st/dbsnap-db-uuid snap) lsn lsn (st/dbsnap-tables snap) (st/dbsnap-name-to-id snap)))
+
+  ;; Decode and apply exactly one member, rejecting base deletes and duplicate base PKs.
+  (def- apply-op ((snap st/DbSnap) (bs str) (base? bool) (expected i64)) -> (res/Result st/DbSnap str)
+    (if (fx< (len bs) 8) (res/Err "truncated operation")
+      (let ((op (bytes-u32-at bs 0)) (tid (bytes-u32-at bs 4)))
+        (if (and (fx> expected 0) (not (fx= expected op))) (res/Err "frame/operation opcode mismatch")
+          (match (schema-version snap tid)
+            ((res/Err e) (res/Err e))
+            ((res/Ok ver)
+             (cond
+               ((fx= op 1)
+                (match (dbt/dec-dbrow (sub bs 8 (len bs)))
+                  ((res/Err e) (res/Err (dbt/db-err-msg e)))
+                  ((res/Ok pr)
+                   (cond
+                     ((not (fx= ver (car pr))) (res/Err "row schema version mismatch"))
+                     ((and base? (res/ok-p (st/db-snap-get snap tid (dbt/dbrow-pk (cdr pr)))))
+                      (res/Err "duplicate checkpoint key"))
+                     (t (match (st/db-snap-put snap tid (cdr pr))
+                          ((res/Err e) (res/Err (dbt/db-err-msg e))) ((res/Ok next) (res/Ok next))))))))
+               ((and (fx= op 2) (not base?) (fx= (len bs) 16))
+                (match (dbt/dec-i61 bs 8)
+                  ((res/Err e) (res/Err (dbt/db-err-msg e)))
+                  ((res/Ok pk) (match (st/db-snap-del snap tid pk)
+                                 ((res/Err e) (res/Err (dbt/db-err-msg e))) ((res/Ok next) (res/Ok next))))))
+               (t (res/Err "invalid operation opcode or length")))))))))
+
+  ;; Apply members only within their declared lengths; an error discards the staged root.
+  (def- apply-members ((snap st/DbSnap) (bs str) (off i64) (count i64) (base? bool)) -> (res/Result st/DbSnap str)
+    (cond
+      ((fx= count 0) (if (fx= off (len bs)) (res/Ok snap) (res/Err "batch trailing bytes")))
+      ((fx< (fx- (len bs) off) 4) (res/Err "truncated batch member length"))
+      (t (let* ((n (bytes-u32-at bs off)) (start (fx+ off 4)))
+           (if (or (fx< n 8) (fx> n (fx- (len bs) start))) (res/Err "invalid batch member length")
+             (match (apply-op snap (sub bs start (fx+ start n)) base? 0)
+               ((res/Err e) (res/Err e))
+               ((res/Ok next) (apply-members next bs (fx+ start n) (fx- count 1) base?))))))))
+
+  ;; Reject impossible counts before iterating and require exact batch consumption.
+  (def- apply-batch ((snap st/DbSnap) (bs str) (base? bool)) -> (res/Result st/DbSnap str)
+    (if (fx< (len bs) 4) (res/Err "truncated batch")
+      (let ((count (bytes-u32-at bs 0)))
+        (if (fx> count (fx/ (fx- (len bs) 4) 12)) (res/Err "impossible batch count")
+          (apply-members snap bs 4 count base?)))))
+
+  ;; A checksum-valid header must declare a possible payload even if the body is absent.
+  (def- valid-length? ((op i64) (n i64)) -> bool
+    (and (fx<= n (WAL-MAX-BYTES))
+      (cond ((fx= op 1) (fx>= n 22)) ((fx= op 2) (fx= n 16)) ((fx= op 3) (fx>= n 4)) (t nil))))
+
+  ;; Only incomplete final frames recover the preceding exact commit prefix.
+  (def- replay-frames ((tbl i64-vec) (snap st/DbSnap) (raw str) (off i64) (last i64))
+      -> (res/Result (tuple st/DbSnap i64 i64) str)
+    (let ((rem (fx- (len raw) off)))
+      (cond
+        ((fx< rem 20) (res/Ok (vec (stamp snap last) last off)))
+        ((not (fx= (bytes-u32-at raw (fx+ off 16)) (dbt/crc32c-with-table tbl raw off (fx+ off 16))))
+         (res/Err "frame header CRC mismatch"))
+        (t (let* ((n (bytes-u32-at raw off)) (op (bytes-u32-at raw (fx+ off 4))))
+             (cond
+               ((not (valid-length? op n)) (res/Err "invalid frame header"))
+               (t (match (dbt/dec-u60 raw (fx+ off 8))
+                    ((res/Err e) (res/Err (dbt/db-err-msg e)))
+                    ((res/Ok lsn)
+                     (cond
+                       ((or (fx= last (dbt/DB-U60-MAX)) (not (fx= lsn (fx+ last 1)))) (res/Err "nonconsecutive LSN"))
+                       ((fx> (fx+ n 24) rem) (res/Ok (vec (stamp snap last) last off)))
+                       (t (let ((end (fx+ off (fx+ n 20))))
+                            (if (not (fx= (bytes-u32-at raw end) (dbt/crc32c-with-table tbl raw off end)))
+                              (res/Err "frame CRC mismatch")
+                              (let ((bs (sub raw (fx+ off 20) end)))
+                                (match (if (fx= op 3) (apply-batch snap bs nil) (apply-op snap bs nil op))
+                                  ((res/Err e) (res/Err e))
+                                  ((res/Ok next) (replay-frames tbl next raw (fx+ end 4) lsn)))))))))))))))))
+
+  ;; Validate identity and the entire mandatory base before allowing torn-tail recovery.
+  (def- replay-with-table ((tbl i64-vec) (template st/DbSnap) (schema i64) (generation i64) (raw str))
+      -> (res/Result (tuple st/DbSnap i64 i64) str)
+    (cond
+      ((fx< (len raw) 36) (res/Err "truncated ADBW header"))
+      ((not (and (string-eq-at raw 0 "ADBW") (fx= (bytes-u32-at raw 4) 2)
+                 (fx= (bytes-u32-at raw 8) schema) (u32? schema) (dbt/db-u60-valid-p generation)
+                 (fx= (bytes-u32-at raw 32) (dbt/crc32c-with-table tbl raw 0 32)))) (res/Err "invalid ADBW header or schema"))
+      (t (match (dbt/dec-u60 raw 12)
+           ((res/Err e) (res/Err (dbt/db-err-msg e)))
+           ((res/Ok gen)
+            (if (not (fx= gen generation)) (res/Err "generation mismatch")
+              (match (dbt/dec-u60 raw 20)
+                ((res/Err e) (res/Err (dbt/db-err-msg e)))
+                ((res/Ok last)
+                 (let* ((n (bytes-u32-at raw 28)) (end (fx+ 36 n)))
+                   (cond
+                     ((or (fx< n 8) (fx> n (fx+ (WAL-MAX-BYTES) 4)) (fx> end (len raw)))
+                      (res/Err "incomplete or oversized checkpoint base"))
+                     ((not (fx= (bytes-u32-at raw (fx- end 4)) (dbt/crc32c-with-table tbl raw 36 (fx- end 4))))
+                      (res/Err "checkpoint CRC mismatch"))
+                     (t (match (empty-tables template (map-keys (st/dbsnap-tables template))
+                                            (st/db-empty-snap (st/dbsnap-db-uuid template)))
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok empty)
+                           (if (not (equal (st/dbsnap-tables empty) (st/dbsnap-tables template)))
+                             (res/Err "schema template must be empty")
+                             (match (apply-batch empty (sub raw 36 (fx- end 4)) t)
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok snap) (replay-frames tbl snap raw end last)))))))))))))))))
+
+  ;; Recover the last complete commit and byte offset using one CRC table for the entire log.
+  (def wasm-wal-replay ((template st/DbSnap) (schema i64) (generation i64) (raw str))
+      -> (res/Result (tuple st/DbSnap i64 i64) str)
+    (replay-with-table (dbt/crc32c-make-table) template schema generation raw)))
