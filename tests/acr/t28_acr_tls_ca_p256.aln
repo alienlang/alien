@@ -57,6 +57,8 @@
         (t (server-port proc (fx- remaining 1)))))))
 
 ;; Generate one Root CA and leaf pair for EC, RSA or Ed25519.
+;; Backdates notBefore by 1h on OpenSSL 3.2+ so x509-now-seconds() (floor(btime) + floor(uptime)
+;; without rtc0) never rejects freshly generated test certificates as not yet valid.
 (def- generate-pair ((dir str) (kind str)) -> bool !exec
   (let* ((keygen (cond
                    ((equal kind "ec") "openssl ecparam -name prime256v1 -genkey -noout -out")
@@ -64,14 +66,19 @@
                    (t "openssl genpkey -algorithm Ed25519 -out")))
          (cmd (cat "set -e; mkdir -m700 " dir
                 "; " keygen " " dir "/root.key"
-                "; openssl req -new -x509 -key " dir "/root.key -out " dir "/root.pem -days 1 -sha256"
-                " -subj /CN=t28-Root -addext basicConstraints=critical,CA:TRUE"
-                " -addext keyUsage=critical,keyCertSign,cRLSign"
+                "; printf 'basicConstraints=critical,CA:TRUE\\nkeyUsage=critical,keyCertSign,cRLSign\\n' > " dir "/root.ext"
+                "; openssl req -new -key " dir "/root.key -out " dir "/root.csr -subj /CN=t28-Root"
+                "; NB=$(date -u -d '1 hour ago' +%Y%m%d%H%M%SZ 2>/dev/null || true)"
+                "; NA=$(date -u -d '2 days' +%Y%m%d%H%M%SZ 2>/dev/null || true)"
+                "; if [ -n \"$NB\" ] && [ -n \"$NA\" ] && openssl x509 -help 2>&1 | grep -q -- -not_before; then"
+                "    WIN=\"-not_before $NB -not_after $NA\";"
+                "  else WIN=\"-days 2\"; fi"
+                "; openssl x509 -req -in " dir "/root.csr -signkey " dir "/root.key -out " dir "/root.pem $WIN -sha256 -extfile " dir "/root.ext"
                 "; " keygen " " dir "/leaf.key"
                 "; openssl req -new -key " dir "/leaf.key -out " dir "/leaf.csr -subj /CN=localhost"
                 "; printf 'subjectAltName=DNS:localhost\\nbasicConstraints=critical,CA:FALSE\\nkeyUsage=critical,digitalSignature\\n' > " dir "/leaf.ext"
                 "; openssl x509 -req -in " dir "/leaf.csr -CA " dir "/root.pem -CAkey " dir
-                "/root.key -CAcreateserial -out " dir "/leaf.pem -days 1 -sha256 -extfile " dir "/leaf.ext")))
+                "/root.key -CAcreateserial -out " dir "/leaf.pem $WIN -sha256 -extfile " dir "/leaf.ext")))
     (fx= (car (sys-exec (list "/bin/sh" "-c" cmd) "")) 0)))
 
 ;; Open a fresh OpenSSL server and test one CA-authenticated handshake.
@@ -142,6 +149,8 @@
     (assert-ok "generate EC chain" (generate-pair ec "ec"))
     (assert-ok "generate RSA chain" (generate-pair rsa "rsa"))
     (assert-ok "generate Ed25519 chain" (generate-pair ed "ed"))
+    ;; On OpenSSL < 3.2 (no -not_before), wait 2s once so floor(btime)+floor(uptime) never lags notBefore.
+    (sys-exec (list "/bin/sh" "-c" "openssl x509 -help 2>&1 | grep -q -- -not_before || sleep 2") "")
     (test-public-key-vectors dir)
     (assert-ok "ECDSA CA handshake" (connect-server ec "localhost" (cat ec "/root.pem") ""))
     (assert-ok "RSA CA handshake" (connect-server rsa "localhost" (cat rsa "/root.pem") ""))
