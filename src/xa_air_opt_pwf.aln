@@ -1175,8 +1175,35 @@
          (xa-append-fast (xa-air-sbf-def-links (get defs m) pin) (xa-air-sbf-use-links m (get uses m) blocks (cdr wl)))
          (put cls m t) defs uses pin blocks)))))
 
+;; True when every occurrence of SSA name `m` among call arguments `xs` (starting at 0-based index `j`) sits in a
+;; direct `(var m)` operand whose bit is set in borrow mask `bm` (guaranteed non-escaping by `xa_comp_borrow.aln`).
+(def xa-air-sbf-borrow-args-ok-p (m xs j bm)
+  (if (null xs)
+    t
+    (let ((a (car xs)))
+      (cond
+        ((and (pairp a) (eq (car a) 'var) (pairp (cdr a)) (null (cdr (cdr a))))
+         (if (equal (nth 1 a) m)
+           (and (fx< j 60) (not (fx= (fxand bm (fxshl 1 j)) 0))
+                (xa-air-sbf-borrow-args-ok-p m (cdr xs) (fx+ j 1) bm))
+           (xa-air-sbf-borrow-args-ok-p m (cdr xs) (fx+ j 1) bm)))
+        ((xa-air-sbf-names-p m (list a)) nil)
+        (t (xa-air-sbf-borrow-args-ok-p m (cdr xs) (fx+ j 1) bm))))))
+
+;; True when `ins` is a direct `call` carrying a verified `(attr bmask B)` and every occurrence of `m` in its
+;; operands is lent to a proven `&` borrow slot (never a non-borrowing sibling argument or callee).
+(def xa-air-sbf-borrow-call-p (m ins)
+  (if (not (equal (xa-air-pwf-op ins) "call"))
+    nil
+    (let* ((bh (xa-air-v-get-attr (xa-air-inst-attrs ins) "bmask"))
+           (args (xa-air-inst-args ins)))
+      (and (pairp bh) (numberp (cdr bh)) (fx> (cdr bh) 0)
+           (pairp args) (not (xa-air-sbf-names-p m (list (car args))))
+           (xa-air-sbf-borrow-args-ok-p m (cdr args) 0 (cdr bh))))))
+
 ;; True when the use record `u` of the class member `m` neither extends the class (a block argument, an alias
-;; operand) nor only reads its value (the builder length, predicate and both to-str calls, identity and nil tests).
+;; operand) nor only reads its value (the builder length, predicate, both to-str calls, identity/nil tests, or a
+;; verified `&` borrow slot of a direct `call`).
 (def xa-air-sbf-escape-p (m u)
   (let ((k (nth 2 u)))
     (cond
@@ -1188,7 +1215,8 @@
               (rtn (if (equal op "call.rt") (xa-air-v-callee-name (xa-air-inst-args ins)) nil)))
          (not (or (xa-air-sbf-names-p m (xa-air-sbf-alias-ops ins)) (equal op "h.is") (equal op "h.eq")
                   (equal op "h.null") (equal rtn "rt_b_strbuf_len") (equal rtn "rt_b_strbufp")
-                  (equal rtn "rt_b_strbuf_to_str") (equal rtn "rt_fbip_strbuf_to_str"))))))))
+                  (equal rtn "rt_b_strbuf_to_str") (equal rtn "rt_fbip_strbuf_to_str")
+                  (xa-air-sbf-borrow-call-p m ins))))))))
 
 ;; True when some use record of `us` (the uses of class member `m`) escapes.
 (def xa-air-sbf-any-escape-p (m us)

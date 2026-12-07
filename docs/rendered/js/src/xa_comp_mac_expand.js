@@ -516,7 +516,7 @@ function xaMacBndNamesAvl(bnds, acc) {
   }
 }
 
-/** Adds every symbol of a pattern (any of them may be a pattern variable) to an AVL set. */
+/** Adds every symbol of a pattern (any of them may be a pattern variable, including `:kw` puns) to an AVL set. */
 function xaMacPatSymsAvl(stk, acc) {
   if ((stk === null)) {
     return acc;
@@ -525,7 +525,14 @@ function xaMacPatSymsAvl(stk, acc) {
     if (pairp(p)) {
       return xaMacPatSymsAvl(cons(head(p), cons(tail(p), tail(stk))), acc);
     } else if ((symbolp(p) && (!(p === null)))) {
-      return xaMacPatSymsAvl(tail(stk), xaAvlPut(stringDowncase(al_str(p)), true, acc));
+      const s = stringDowncase(al_str(p));
+      const acc1 = xaAvlPut(s, true, acc);
+      const acc2 = (
+        ((al_len(s) >= 2n) && al_equal(al_at(s, 0n), 58n))
+          ? xaAvlPut(al_sub(s, 1n, al_len(s)), true, acc1)
+          : acc1
+      );
+      return xaMacPatSymsAvl(tail(stk), acc2);
     } else {
       return xaMacPatSymsAvl(tail(stk), acc);
     }
@@ -566,7 +573,13 @@ function xaMacBodyBinders(stk, acc) {
           al_equal(hn, "defun") ||
           al_equal(hn, "def-") ||
           al_equal(hn, "defun-local") ||
-          al_equal(hn, "defmacro")) ? xaMacParamNamesAvl((pairp(tail(args)) ? nth(1n, args) : null), xaMacParamNamesAvl([head(args)], acc)) : ((al_equal(hn, "setq") || al_equal(hn, "defvar")) ? xaMacParamNamesAvl([head(args)], acc) : (al_equal(hn, "match") ? xaMacClsPatSymsAvl(tail(args), acc) : (al_equal(hn, "recv-match") ? xaMacClsPatSymsAvl(args, acc) : acc)))))));
+          al_equal(hn, "defmacro")) ? xaMacParamNamesAvl((pairp(tail(args)) ? nth(1n, args) : null), xaMacParamNamesAvl([head(args)], acc)) : ((al_equal(hn, "setq") || al_equal(hn, "__xa_setq") || al_equal(hn, "defvar")) ? xaMacParamNamesAvl([head(args)], acc) : ((al_equal(hn, "if-some") ||
+          al_equal(hn, "when-some") ||
+          al_equal(hn, "if-match") ||
+          al_equal(hn, "when-match") ||
+          al_equal(hn, "for") ||
+          al_equal(hn, "dotimes") ||
+          al_equal(hn, "dolist")) ? xaMacPatSymsAvl([head(args)], acc) : (al_equal(hn, "match") ? xaMacClsPatSymsAvl(tail(args), acc) : (al_equal(hn, "recv-match") ? xaMacClsPatSymsAvl(args, acc) : acc))))))));
         return xaMacBodyBinders(xaModPushAny(e, rem), nacc);
       }
     }

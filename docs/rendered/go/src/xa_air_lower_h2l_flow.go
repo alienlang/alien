@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 218 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 219 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -476,11 +476,20 @@ func xaAirH2lMpEdgesArityP(edges any, np any) any {
 	}
 }
 
-// Param blocks eligible for edge-based kind inference: (bname params edges) for each non-entry, non-handler block
-// that no instruction operand names and whose recorded edges all pass one argument per param.
+// Convert recorded edge list `((src . args) ...)` into a list of argument vectors for O(1) param indexing.
+func xaAirH2lMpEdgesVecs(edges any, acc any) any {
+	if (edges == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirH2lMpEdgesVecs(alTail(edges), alCons(xaAirListToVec(alTail(alHead(edges))), acc))
+	}
+}
+
+// Param blocks eligible for edge-based kind inference: (bname params edge-vecs) in forward block order for each
+// non-entry, non-handler block that no instruction operand names and whose recorded edges all pass one arg per param.
 func xaAirH2lMpCands(blocks any, b any, nb any, emap any, irefs any, acc any) any {
 	if (b >= nb) {
-		return acc
+		return reverse(acc)
 	} else {
 		blk := alVecRef(blocks, b)
 		bname := xaAirBlkName(blk)
@@ -513,7 +522,7 @@ func xaAirH2lMpCands(blocks any, b any, nb any, emap any, irefs any, acc any) an
 			nb,
 			emap,
 			irefs,
-			func() any { if alTruthy(ok) { return alCons([]any{bname, ps, edges}, acc) }; return acc }(),
+			func() any { if alTruthy(ok) { return alCons([]any{bname, ps, xaAirH2lMpEdgesVecs(edges, nil)}, acc) }; return acc }(),
 		)
 	}
 }
@@ -613,12 +622,15 @@ func xaAirH2lMpArgKind(a any, kindMap any, cset any, pk any) any {
 			} else {
 				return ck
 			}
-		} else if alTruthy(xaSbHasP(vn, pk)) {
-			return xaSbGetVal(vn, pk)
-		} else if alTruthy(xaSbHasP(vn, cset)) {
-			return alSym("top")
 		} else {
-			return alSym("none")
+			p := xaSbGetVal(vn, pk)
+			if (!(p == nil)) {
+				return p
+			} else if alTruthy(xaSbHasP(vn, cset)) {
+				return alSym("top")
+			} else {
+				return alSym("none")
+			}
 		}
 	} else {
 		return alSym("none")
@@ -645,7 +657,7 @@ func xaAirH2lMpMeet(acc any, k any) any {
 	}
 }
 
-// Meet of argument j over every edge.
+// Meet of argument j over every edge argument vector.
 func xaAirH2lMpEdgesMeet(edges any, j any, kindMap any, cset any, pk any, acc any) any {
 	if ((edges == nil) || alEq(acc, alSym("none"))) {
 		return acc
@@ -656,13 +668,13 @@ func xaAirH2lMpEdgesMeet(edges any, j any, kindMap any, cset any, pk any, acc an
 			kindMap,
 			cset,
 			pk,
-			xaAirH2lMpMeet(acc, xaAirH2lMpArgKind(nth(j, alTail(alHead(edges))), kindMap, cset, pk)),
+			xaAirH2lMpMeet(acc, xaAirH2lMpArgKind(alVecRef(alHead(edges), j), kindMap, cset, pk)),
 		)
 	}
 }
 
 // Re-evaluate the candidate params of one block; returns (pk . changed). States only descend (top -> kind -> family
-// kind -> none).
+// kind -> none), so params already at `'none` are skipped immediately.
 func xaAirH2lMpUpdateParams(ps any, j any, edges any, kindMap any, cset any, pk any, changed any) any {
 	if (ps == nil) {
 		return alCons(pk, changed)
@@ -671,20 +683,25 @@ func xaAirH2lMpUpdateParams(ps any, j any, edges any, kindMap any, cset any, pk 
 		if (!(alTruthy(xaSbHasP(pnm, cset)))) {
 			return xaAirH2lMpUpdateParams(alTail(ps), alWrap((j + 1)), edges, kindMap, cset, pk, changed)
 		} else {
-			cur := func() any { if alTruthy(xaSbHasP(pnm, pk)) { return xaSbGetVal(pnm, pk) }; return alSym("top") }()
-			nk := xaAirH2lMpEdgesMeet(edges, j, kindMap, cset, pk, alSym("top"))
-			if (alEq(nk, alSym("top")) || alEqual(nk, cur)) {
+			cur0 := xaSbGetVal(pnm, pk)
+			if alEq(cur0, alSym("none")) {
 				return xaAirH2lMpUpdateParams(alTail(ps), alWrap((j + 1)), edges, kindMap, cset, pk, changed)
 			} else {
-				return xaAirH2lMpUpdateParams(
-					alTail(ps),
-					alWrap((j + 1)),
-					edges,
-					kindMap,
-					cset,
-					xaSbPut(pnm, nk, pk),
-					true,
-				)
+				cur := func() any { if (cur0 == nil) { return alSym("top") }; return cur0 }()
+				nk := xaAirH2lMpEdgesMeet(edges, j, kindMap, cset, pk, alSym("top"))
+				if (alEq(nk, alSym("top")) || alEqual(nk, cur)) {
+					return xaAirH2lMpUpdateParams(alTail(ps), alWrap((j + 1)), edges, kindMap, cset, pk, changed)
+				} else {
+					return xaAirH2lMpUpdateParams(
+						alTail(ps),
+						alWrap((j + 1)),
+						edges,
+						kindMap,
+						cset,
+						xaSbPut(pnm, nk, pk),
+						true,
+					)
+				}
 			}
 		}
 	}

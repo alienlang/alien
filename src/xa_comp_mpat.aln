@@ -601,31 +601,173 @@
              (r (xa-mpat-pc-slots args 1 v sdx rds sds nil steps1 (cdr gp))))
         (list (xa-mpat-rev-items (nth 0 r) rem) (nth 1 r) (nth 2 r))))))
 
+;; True when `nm` (lowercased) names a declared struct or ADT nominal in `stbl`.
+(def xa-mpat-nom-in-stbl-p (nm stbl)
+  (let ((shit (xa-avl-get nm stbl)))
+    (or (pairp (xa-sb-get-val (cat "__data_type:" nm) stbl))
+        (and (not (null shit)) (pairp (cdr shit)) (symbolp (car (cdr shit))) (numberp (cdr (cdr shit)))))))
+
+;; Explicit-stack check: true when every raw type on `stk` has a runtime guard that provably rejects `nil`
+;; (excludes `any`, `nil`, `bool`, `sym`, `list`, `?`, enclosing function type parameters and unknown names).
+(def xa-mpat-rawt-nonnil-loop (stk stbl tps)
+  (if (null stk)
+    t
+    (let ((rt (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((null rt) nil)
+        ((symbolp rt)
+         (let ((nm (string-downcase (str rt))))
+           (if (and (or (null tps) (null (xa-sb-has-p nm tps)))
+                    (or (xa-str-in nm "i64" "fixnum" "int" "integer" "num" "number" "f64" "float" "str" "string"
+                          "pair" "vec" "vector" "tuple" "pvec" "map" "fn" "function" "slice" "strbuf" "pid" "future"
+                          "i64-vec" "f64-vec" "f32-vec" "i32-vec" "u8-vec")
+                        (xa-mpat-nom-in-stbl-p nm stbl)))
+             (xa-mpat-rawt-nonnil-loop rem stbl tps)
+             nil)))
+        ((and (pairp rt) (xa-proper-list-p rt) (symbolp (car rt)) (not (null (car rt))))
+         (let ((hs (string-downcase (str (car rt)))))
+           (cond
+             ((and (not (null tps)) (not (null (xa-sb-has-p hs tps)))) nil)
+             ((xa-rec-type-p rt) (xa-mpat-rawt-nonnil-loop rem stbl tps))
+             ((equal hs "__xa_refined")
+              (if (pairp (cdr rt)) (xa-mpat-rawt-nonnil-loop (cons (nth 1 rt) rem) stbl tps) nil))
+             ((equal hs "struct")
+              (if (and (pairp (cdr rt)) (symbolp (nth 1 rt))) (xa-mpat-rawt-nonnil-loop (cons (nth 1 rt) rem) stbl tps) nil))
+             ((equal hs "or")
+              (if (pairp (cdr rt)) (xa-mpat-rawt-nonnil-loop (xa-append-fast (cdr rt) rem) stbl tps) nil))
+             ((xa-str-in hs "vec" "vector" "map" "pvec" "pair" "tuple" "pid" "future" "fn" "function"
+                "i64-vec" "f64-vec" "f32-vec" "i32-vec" "u8-vec" "!vec" "!map" "!i64-vec" "!f64-vec"
+                "!f32-vec" "!i32-vec" "!u8-vec" "&vec" "&map" "&i64-vec" "&f64-vec" "&f32-vec" "&i32-vec" "&u8-vec")
+              (xa-mpat-rawt-nonnil-loop rem stbl tps))
+             ((xa-mpat-refine-form-p rt) (xa-mpat-rawt-nonnil-loop (cons (car rt) rem) stbl tps))
+             ((xa-mpat-nom-in-stbl-p hs stbl) (xa-mpat-rawt-nonnil-loop rem stbl tps))
+             (t nil))))
+        (t nil)))))
+
+;; True when every runtime value passing raw type `rt`'s guard is provably non-`nil`.
+(def xa-mpat-rawt-nonnil-p (rt stbl)
+  (xa-mpat-rawt-nonnil-loop (list rt) stbl (xa-sb-get-val "__fn_tparams" stbl)))
+
+;; True when `or`-free pattern `p` can never match runtime value `nil`, allowing a `"req"` record field to skip its
+;; `map-has` presence test without changing absent vs present-`nil` behavior.
+(def xa-mpat-rejects-nil-p (p allow-adt stbl)
+  (cond
+    ((null p) nil)
+    ((or (eq p t) (stringp p) (numberp p) (f64p p)) t)
+    ((symbolp p)
+     (let ((s (string-downcase (str p))))
+       (or (equal s "t")
+           (and allow-adt (not (xa-str-in s "nil" "_"))
+                (pairp (xa-sb-get-val (cat "__data_var:" s) stbl))))))
+    ((pairp p)
+     (let ((hn (xa-mpat-hn p)))
+       (cond
+         ((equal hn "quote") (and (pairp (cdr p)) (not (null (nth 1 p)))))
+         ((or (equal hn "__xa_vec_lit") (xa-str-in hn "cons" "vec" "record")) t)
+         ((equal hn "list") (pairp (cdr p)))
+         ((equal hn ":")
+          (if (and (xa-proper-list-p p) (equal (xa-list-len p) 3))
+            (if (xa-mpat-rawt-nonnil-p (nth 2 p) stbl) t (xa-mpat-rejects-nil-p (nth 1 p) allow-adt stbl))
+            nil))
+         (t (xa-mpat-nom-in-stbl-p hn stbl)))))
+    (t nil)))
+
+;; Safe non-throwing parser of a `(record ...)` parameter raw type into `((kstr req rawT) ...)` for static field
+;; non-nil and presence proofs, returning `nil` on any non-record or malformed shape.
+(def xa-mpat-srt-fields-loop (items acc)
+  (cond
+    ((null items) (reverse acc))
+    ((not (pairp items)) nil)
+    ((xa-rec-sym-is-p (car items) "&open")
+     (if (or (null (cdr items)) (and (null (cdr (cdr items))) (symbolp (nth 1 items))))
+       (reverse acc)
+       nil))
+    (t
+     (let ((it (car items)))
+       (if (and (pairp it) (xa-proper-list-p it))
+         (let ((kstr (xa-rec-kw-name (car it)))
+               (n (xa-list-len it)))
+           (cond
+             ((null kstr) nil)
+             ((equal n 2) (xa-mpat-srt-fields-loop (cdr items) (cons (list kstr t (nth 1 it)) acc)))
+             ((and (equal n 3) (xa-rec-sym-is-p (nth 1 it) ":opt"))
+              (xa-mpat-srt-fields-loop (cdr items) (cons (list kstr nil (nth 2 it)) acc)))
+             (t nil)))
+         nil)))))
+
+;; Parses `srt` when it is a `(record ...)` / `(!record ...)` / `(&record ...)` type into `(ok . fields)`, else nil.
+(def xa-mpat-srt-rec (srt)
+  (if (and (xa-rec-type-p srt) (xa-proper-list-p srt))
+    (let ((fs (xa-mpat-srt-fields-loop (cdr srt) nil)))
+      (if (or (not (null fs)) (null (cdr srt)) (xa-rec-sym-is-p (car (cdr srt)) "&open"))
+        (cons t fs)
+        nil))
+    nil))
+
+;; Decides presence-check kind for one record field: `'always` (statically present), `'skip` (sub-pattern rejects nil),
+;; `'rk` (`rk` itself is non-nil iff present), `'none` (unneeded), or `'has` (needs `map-has` when `rk` is nil).
+(def xa-mpat-field-hkind (f closed top ctx)
+  (let* ((kstr (car f))
+         (mode (nth 1 f))
+         (rinfo (if top (nth 4 ctx) nil))
+         (rf (if (and (pairp rinfo) (not (null (cdr rinfo)))) (xa-rec-field-of (cdr rinfo) kstr) nil))
+         (fnn (and (not (null rf)) (xa-mpat-rawt-nonnil-p (nth 2 rf) (nth 3 ctx))))
+         (freq (and fnn (nth 1 rf))))
+    (cond
+      ((equal mode "req")
+       (cond
+         (freq 'always)
+         ((xa-mpat-rejects-nil-p (nth 2 f) (nth 2 ctx) (nth 3 ctx)) 'skip)
+         (fnn 'rk)
+         (t 'has)))
+      ((equal mode "opt")
+       (cond
+         ((not closed) 'none)
+         (freq 'always)
+         (fnn 'rk)
+         (t 'has)))
+      (t (if fnn 'rk 'has)))))
+
 ;; Allocates presence-flag work for a record pattern's fields; returns `(items hks nreq gid)` with items in order.
-(def xa-mpat-pc-fields (fs m msdx top closed items hks nreq gid)
+(def xa-mpat-pc-fields (fs m msdx top closed ctx items hks nreq gid)
   (if (null fs)
     (list (reverse items) hks nreq gid)
     (let* ((f (car fs))
+           (kstr (car f))
            (mode (nth 1 f))
-           (g1 (xa-mac-gensym gid))
-           (needh (or closed (not (equal mode "opt"))))
-           (g2 (if needh (xa-mac-gensym (cdr g1)) (cons nil (cdr g1))))
-           (h (car g2)))
-      (xa-mpat-pc-fields (cdr fs) m msdx top closed
-        (cons (list 1 f m msdx (car g1) h top) items)
-        (if (and h (not (equal mode "req"))) (cons h hks) hks)
-        (if (equal mode "req") (+ nreq 1) nreq)
-        (cdr g2)))))
+           (fcache (if top (nth 5 ctx) nil))
+           (cached (if (null fcache) nil (xa-sb-get-val kstr fcache)))
+           (g1 (if (null cached) (xa-mac-gensym gid) (cons cached gid)))
+           (rk (car g1))
+           (hkd (xa-mpat-field-hkind f closed top ctx))
+           (g2 (if (eq hkd 'has) (xa-mac-gensym (cdr g1)) (cons nil (cdr g1))))
+           (h (car g2))
+           (defer-p (and (not closed) (equal mode "dflt") (null cached)))
+           (hks1 (if (and closed (not (equal mode "req")))
+                   (cond ((eq hkd 'has) (cons h hks)) ((eq hkd 'rk) (cons rk hks)) (t hks))
+                   hks))
+           (nreq1 (if (or (equal mode "req") (and closed (eq hkd 'always))) (+ nreq 1) nreq)))
+      (xa-mpat-pc-fields (cdr fs) m msdx top closed ctx
+        (cons (list 1 f m msdx rk h top cached hkd defer-p) items)
+        hks1 nreq1 (cdr g2)))))
 
-;; Compiles a record pattern over temporary `v`: `mapp`, then per-field probe items and the closed count test.
-(def xa-mpat-pc-record (p v sdx top rem steps gid)
+;; Compiles a record pattern over temporary `v`: optional `mapp` (elided when statically or previously proven), then
+;; per-field probe items and the closed count test.
+(def xa-mpat-pc-record (p v sdx top rem steps gid ctx)
   (let* ((pr (xa-mpat-parse-rec p))
          (closed (not (nth 1 pr)))
-         (fr (xa-mpat-pc-fields (nth 0 pr) v sdx top closed nil nil 0 gid))
+         (sm (if top (nth 6 ctx) nil))
+         (steps1 (cond
+                   ((eq sm t) steps)
+                   ((and (symbolp sm) (not (null sm))) (cons (list 't sm) steps))
+                   (t (cons (list 't (list '__xa_b_mapp v)) steps))))
+         (fr (xa-mpat-pc-fields (nth 0 pr) v sdx top closed ctx nil nil 0 gid))
          (tail (if closed (cons (list 2 v (nth 2 fr) (reverse (nth 1 fr))) rem) rem)))
-    (list (xa-mpat-rev-items (reverse (nth 0 fr)) tail) (cons (list 't (list '__xa_b_mapp v)) steps) (nth 3 fr))))
+    (list (xa-mpat-rev-items (reverse (nth 0 fr)) tail) steps1 (nth 3 fr))))
 
-;; Compiles one record field probe: one `map-get`, a `map-has` only for a `nil` value, then its sub-pattern.
+;; Compiles one record field probe: reuses cached reads, skips redundant `map-has` when sound, and defers `&open`
+;; defaulted field probes to Phase 2 so failing arms never touch them.
 (def xa-mpat-pc-field (it rem steps dflts gid ctx)
   (let* ((f (nth 1 it))
          (m (nth 2 it))
@@ -633,18 +775,29 @@
          (rk (nth 4 it))
          (hk (nth 5 it))
          (pri (if (nth 6 it) (nth 1 ctx) nil))
+         (cached (nth 7 it))
+         (hkd (nth 8 it))
+         (defer-p (nth 9 it))
          (kstr (car f))
          (mode (nth 1 f))
-         (qk (list 'quote (string-to-symbol kstr)))
-         (s1 (cons (list 'b rk (xa-mpat-many (list '__xa_b_map-get m qk))) steps))
-         (s2 (if (null hk) s1 (cons (list 'b hk (list 'if rk t (xa-mpat-many (list '__xa_b_map-has m qk)))) s1))))
-    (cond
-      ((equal mode "req")
-       (list (cons (list 0 (nth 2 f) rk (xa-mpat-fsdx msdx kstr 'req pri) nil) rem) (cons (list 't hk) s2) dflts gid))
-      ((equal mode "opt")
-       (list (cons (list 0 (nth 2 f) rk (xa-mpat-fsdx msdx kstr 'opt pri) nil) rem) s2 dflts gid))
-      (t
-       (list rem s2 (cons (list (nth 2 f) rk hk (nth 3 f) (xa-mpat-fsdx msdx kstr 'dflt pri) msdx kstr pri) dflts) gid)))))
+         (qk (list 'quote (string-to-symbol kstr))))
+    (if defer-p
+      (list rem steps
+        (cons (list (nth 2 f) rk hk (nth 3 f) (xa-mpat-fsdx msdx kstr 'dflt pri) msdx kstr pri m qk hkd) dflts)
+        gid)
+      (let* ((s1 (if (not (null cached)) steps (cons (list 'b rk (xa-mpat-many (list '__xa_b_map-get m qk))) steps)))
+             (s2 (if (eq hkd 'has) (cons (list 'b hk (list 'if rk t (xa-mpat-many (list '__xa_b_map-has m qk)))) s1) s1))
+             (pres (cond ((eq hkd 'has) hk) ((eq hkd 'rk) rk) (t nil))))
+        (cond
+          ((equal mode "req")
+           (list (cons (list 0 (nth 2 f) rk (xa-mpat-fsdx msdx kstr 'req pri) nil) rem)
+             (if (null pres) s2 (cons (list 't pres) s2)) dflts gid))
+          ((equal mode "opt")
+           (list (cons (list 0 (nth 2 f) rk (xa-mpat-fsdx msdx kstr 'opt pri) nil) rem) s2 dflts gid))
+          (t
+           (list rem s2
+             (cons (list (nth 2 f) rk pres (nth 3 f) (xa-mpat-fsdx msdx kstr 'dflt pri) msdx kstr pri nil nil nil) dflts)
+             gid)))))))
 
 ;; Compiles one pattern item; returns `(stk steps outs gid)`.
 (def xa-mpat-pc-pat (it rem steps outs gid ctx)
@@ -676,7 +829,7 @@
                    nil (cons (list 't tst) steps) gid)))
          (list (xa-mpat-rev-items (nth 0 r) rem) (nth 1 r) outs (nth 2 r))))
       ((equal hn "record")
-       (let ((r (xa-mpat-pc-record p v sdx top rem steps gid)))
+       (let ((r (xa-mpat-pc-record p v sdx top rem steps gid ctx)))
          (list (nth 0 r) (nth 1 r) outs (nth 2 r))))
       ((equal hn ":")
        (let* ((pt (xa-mpat-parse-ty p))
@@ -709,18 +862,28 @@
          (let ((tst (list '__xa_b_fx= (xa-mpat-many (list '__xa_b_map-len (nth 1 it))) (xa-mpat-count-expr (nth 2 it) (nth 3 it)))))
            (xa-mpat-pc-loop rem (cons (list 't tst) steps) dflts outs gid ctx)))))))
 
-;; Phase 2: binds every defaulted field in written order (`(if present value default)`, the default expanded and
-;; wrapped for the checker's default-type rule); returns `(binds outs gid)`.
+;; Phase 2: binds every defaulted field in written order (emitting deferred `&open` probes first, then
+;; `(if present value default)` with the default expanded and wrapped for the checker); returns `(binds outs gid)`.
 (def xa-mpat-pc-dflts (ds binds outs gid stbl)
   (if (null ds)
     (list (reverse binds) outs gid)
     (let* ((d (car ds))
            (x (nth 0 d))
+           (rk (nth 1 d))
+           (pres0 (nth 2 d))
+           (dm (nth 8 d))
+           (dqk (nth 9 d))
+           (dhkd (nth 10 d))
+           (b1 (if (null dm) binds (cons (list rk (xa-mpat-many (list '__xa_b_map-get dm dqk))) binds)))
+           (b2 (if (and (not (null dm)) (eq dhkd 'has))
+                 (cons (list pres0 (list 'if rk t (xa-mpat-many (list '__xa_b_map-has dm dqk)))) b1)
+                 b1))
+           (ptest (if (and (not (null dm)) (eq dhkd 'rk)) rk pres0))
            (rw (xa-mac-rw-eval (nth 3 d) nil stbl gid))
            (wrapped (xa-mpat-mark (car rw) (list '__xa_mdflt (nth 5 d) (string-to-symbol (nth 6 d)) (nth 7 d))))
            (gp (xa-mac-gensym (cdr rw)))
            (tmp (car gp)))
-      (xa-mpat-pc-dflts (cdr ds) (cons (list tmp (list 'if (nth 2 d) (nth 1 d) wrapped)) binds)
+      (xa-mpat-pc-dflts (cdr ds) (cons (list tmp (list 'if ptest rk wrapped)) b2)
         (if (xa-mpat-wild-p x) outs (cons (list x tmp (nth 4 d)) outs)) (cdr gp) stbl))))
 
 ;; Compiles an `or`-free pattern against root `g`; returns `(steps p2binds outs gid)`.
@@ -729,13 +892,22 @@
          (d (xa-mpat-pc-dflts (reverse (nth 1 r)) nil (nth 2 r) (nth 3 r) (nth 3 ctx))))
     (list (nth 0 r) (nth 0 d) (nth 1 d) (nth 2 d))))
 
-;; Folds newest-first steps around `acc`: temporaries become `let`s, tests `(if e acc fail)`.
+;; Folds newest-first steps around `acc`: temporaries become `let`s, tests `(and e acc)` when `fail` is `nil`
+;; (avoiding `t`/`nil` materialization in truthiness probes) or `(if e acc fail)` otherwise.
 (def xa-mpat-fold (steps acc fail)
   (cond
     ((null steps) acc)
     ((eq (car (car steps)) 'b)
      (xa-mpat-fold (cdr steps) (list 'let (list (list (nth 1 (car steps)) (nth 2 (car steps)))) acc) fail))
-    (t (xa-mpat-fold (cdr steps) (if (eq (nth 1 (car steps)) t) acc (list 'if (nth 1 (car steps)) acc fail)) fail))))
+    (t
+     (let ((e (nth 1 (car steps))))
+       (xa-mpat-fold (cdr steps)
+         (cond
+           ((eq e t) acc)
+           ((and (null fail) (eq acc t)) e)
+           ((null fail) (list 'and e acc))
+           (t (list 'if e acc fail)))
+         fail)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Section 6: arm assembly
@@ -867,7 +1039,63 @@
         (t (list 'if (list 'if tst gb nil) tb next)))
       (nth 3 pr))))
 
-;; Compiles one arm whose pattern holds record or type patterns. `ctx` is `(g priors allow-adt stbl)`.
+;; True when `e` is a tiny fallback expression safe to repeat across up to 4 test arms without code bloat.
+(def xa-mpat-trivial-fail-p (e)
+  (or (not (pairp e)) (equal e (list '__xa_b_error "Match failure"))))
+
+;; Number of non-trivial `'t` test steps in `steps`.
+(def xa-mpat-count-tests (steps acc)
+  (cond
+    ((null steps) acc)
+    ((and (eq (car (car steps)) 't) (not (eq (nth 1 (car steps)) t)))
+     (xa-mpat-count-tests (cdr steps) (+ acc 1)))
+    (t (xa-mpat-count-tests (cdr steps) acc))))
+
+;; True when AST `e` has at most `lim` cons/atom nodes (explicit-stack bounded counter for avoiding fallback bloat).
+(def xa-mpat-small-expr-loop (stk n lim)
+  (cond
+    ((> n lim) nil)
+    ((null stk) t)
+    ((pairp (car stk)) (xa-mpat-small-expr-loop (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) (+ n 1) lim))
+    (t (xa-mpat-small-expr-loop (cdr stk) (+ n 1) lim))))
+
+;; True when `e` fits within `lim` AST nodes.
+(def xa-mpat-small-expr-p (e lim)
+  (xa-mpat-small-expr-loop (list e) 0 lim))
+
+;; Single-alternative record arm with no guard and a trivial fallback: folds probe tests directly around Phase-2
+;; defaults and binder bindings without `mv-let` / `values` scaffolding.
+(def xa-mpat-direct-rec-arm (alt vnames body next ctx gid)
+  (let* ((pr (xa-mpat-probe alt (nth 0 ctx) ctx gid))
+         (ts (xa-mpat-outs-for vnames (nth 2 pr) nil nil)))
+    (if (<= (xa-mpat-count-tests (nth 0 pr) 0) 4)
+      (let* ((sb (xa-mpat-site-binds vnames (car ts) (list (cdr ts)) 0 nil))
+             (arm-body (xa-mpat-let* (xa-append-fast (nth 1 pr) sb) body)))
+        (cons (xa-mpat-fold (nth 0 pr) arm-body next) (nth 3 pr)))
+      (let* ((nv (xa-list-len vnames))
+             (succ (xa-mpat-succ nv (car ts)))
+             (pbody (if (null (nth 1 pr)) succ (list 'let* (nth 1 pr) succ)))
+             (code (xa-mpat-fold (nth 0 pr) pbody (xa-mpat-fail nv)))
+             (sdxl (list (cdr ts))))
+        (xa-mpat-mv-wrap code sdxl vnames nv nil nil body next (nth 3 pr))))))
+
+;; Wraps a compiled multi-value or packed-vector probe `code` into the arm dispatch expression.
+(def xa-mpat-mv-wrap (code sdxl vnames nv hasg guard body next gid)
+  (cond
+    ((equal nv 0)
+     (cons (list 'if (if hasg (list 'if code guard nil) code) body next) gid))
+    ((<= nv 7)
+     (let* ((gs (xa-mpat-gensyms (+ nv 1) gid nil))
+            (ok (car (car gs)))
+            (binds (xa-mpat-site-binds vnames (cdr (car gs)) sdxl 0 nil)))
+       (cons (list 'mv-let (car gs) code (xa-mac-or-selected-arm ok binds hasg guard body next)) (cdr gs))))
+    (t
+     (let* ((gp (xa-mac-gensym gid))
+            (pk (car gp))
+            (binds (xa-mpat-site-binds vnames (xa-mpat-pk-slots nv pk 1 nil) sdxl 0 nil)))
+       (cons (list 'let (list (list pk code)) (xa-mac-or-selected-arm pk binds hasg guard body next)) (cdr gp))))))
+
+;; Compiles one arm whose pattern holds record or type patterns. `ctx` is `(g priors allow-adt stbl rinfo fcache sm)`.
 (def xa-mpat-rich-arm (pat hasg guard body next ctx gid)
   (let* ((allow-adt (nth 2 ctx))
          (stbl (nth 3 ctx))
@@ -879,6 +1107,8 @@
       ((null alts) (cons next gid))
       ((and (null (cdr alts)) (null (xa-mpat-has-rec-p pat)))
        (xa-mpat-simple-arm (car alts) vnames hasg guard body next ctx gid))
+      ((and (null (cdr alts)) (null hasg) (> nv 0) (xa-mpat-trivial-fail-p next))
+       (xa-mpat-direct-rec-arm (car alts) vnames body next ctx gid))
       (t (xa-mpat-mv-arm alts vnames nv hasg guard body next ctx gid)))))
 
 ;; Arm with records or several alternatives: one probe expression yields the success flag and binder values
@@ -886,22 +1116,8 @@
 (def xa-mpat-mv-arm (alts vnames nv hasg guard body next ctx gid)
   (let* ((ac (xa-mpat-alt-codes alts vnames nv ctx gid nil nil))
          (rc (reverse (nth 0 ac)))
-         (ch (xa-mpat-chain-alts (cdr rc) nv (car rc) (nth 2 ac)))
-         (code (car ch))
-         (sdxl (nth 1 ac)))
-    (cond
-      ((equal nv 0)
-       (cons (list 'if (if hasg (list 'if code guard nil) code) body next) (cdr ch)))
-      ((<= nv 7)
-       (let* ((gs (xa-mpat-gensyms (+ nv 1) (cdr ch) nil))
-              (ok (car (car gs)))
-              (binds (xa-mpat-site-binds vnames (cdr (car gs)) sdxl 0 nil)))
-         (cons (list 'mv-let (car gs) code (xa-mac-or-selected-arm ok binds hasg guard body next)) (cdr gs))))
-      (t
-       (let* ((gp (xa-mac-gensym (cdr ch)))
-              (pk (car gp))
-              (binds (xa-mpat-site-binds vnames (xa-mpat-pk-slots nv pk 1 nil) sdxl 0 nil)))
-         (cons (list 'let (list (list pk code)) (xa-mac-or-selected-arm pk binds hasg guard body next)) (cdr gp)))))))
+         (ch (xa-mpat-chain-alts (cdr rc) nv (car rc) (nth 2 ac))))
+    (xa-mpat-mv-wrap (car ch) (nth 1 ac) vnames nv hasg guard body next (cdr ch))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Section 7: arm summaries for the checker
@@ -1128,35 +1344,35 @@
     (t (xa-mpat-desyn-clauses (cdr clauses) (cons (car clauses) acc)))))
 
 ;; Untyped chain over reversed split clauses: rich arms through the probe compiler, others as before.
-(def xa-mpat-rich-loop (rscls g allow-adt stbl gid acc)
+(def xa-mpat-rich-loop (rscls g allow-adt stbl rinfo fcache sm gid acc)
   (if (null rscls)
     (cons acc gid)
     (let* ((scl (car rscls))
            (pat (nth 0 scl))
            (body (xa-mac-mk-progn (nth 3 scl)))
            (mr (if (xa-mpat-rich-p pat)
-                 (xa-mpat-rich-arm pat (nth 1 scl) (nth 2 scl) body acc (list g nil allow-adt stbl) gid)
+                 (xa-mpat-rich-arm pat (nth 1 scl) (nth 2 scl) body acc (list g nil allow-adt stbl rinfo fcache sm) gid)
                  (xa-mac-match-clause-one pat (nth 1 scl) (nth 2 scl) body g allow-adt stbl gid acc)))
            (_chk (xa-mac-sbx-chk (car mr) stbl)))
-      (xa-mpat-rich-loop (cdr rscls) g allow-adt stbl (cdr mr) (car mr)))))
+      (xa-mpat-rich-loop (cdr rscls) g allow-adt stbl rinfo fcache sm (cdr mr) (car mr)))))
 
-;; Summaries of the unguarded arms before each arm (priors), per arm in order.
+;; Summaries of the unguarded arms before each arm (priors), per arm in order (order-independent shared-tail list).
 (def xa-mpat-priors (scls sums acc out)
   (if (null scls)
     (reverse out)
-    (xa-mpat-priors (cdr scls) (cdr sums) (if (nth 1 (car scls)) acc (xa-append-fast acc (list (car sums))))
+    (xa-mpat-priors (cdr scls) (cdr sums) (if (nth 1 (car scls)) acc (cons (car sums) acc))
       (cons acc out))))
 
 ;; One arm of a typed match. Variant arms read their fields from a gensym narrowed to their data type; a final
 ;; binder arm binds the residual; record and type arms go through the probe compiler.
-(def xa-mpat-typed-arm (scl sum pri g allow-adt stbl gid next)
+(def xa-mpat-typed-arm (scl sum pri g allow-adt stbl rinfo fcache sm gid next)
   (let* ((pat (nth 0 scl))
          (hasg (nth 1 scl))
          (guard (nth 2 scl))
          (body (xa-mac-mk-progn (nth 3 scl)))
          (d (xa-mpat-sum-data sum)))
     (cond
-      ((xa-mpat-rich-p pat) (xa-mpat-rich-arm pat hasg guard body next (list g pri allow-adt stbl) gid))
+      ((xa-mpat-rich-p pat) (xa-mpat-rich-arm pat hasg guard body next (list g pri allow-adt stbl rinfo fcache sm) gid))
       ((not (null d))
        (let* ((gp (xa-mac-gensym gid))
               (vn (car gp))
@@ -1168,12 +1384,123 @@
       (t (xa-mac-match-clause-one pat hasg guard body g allow-adt stbl gid next)))))
 
 ;; Typed chain over reversed clauses with their summaries and priors (all reversed).
-(def xa-mpat-typed-loop (rscls rsums rpris g allow-adt stbl gid acc)
+(def xa-mpat-typed-loop (rscls rsums rpris g allow-adt stbl rinfo fcache sm gid acc)
   (if (null rscls)
     (cons acc gid)
-    (let* ((mr (xa-mpat-typed-arm (car rscls) (car rsums) (car rpris) g allow-adt stbl gid acc))
+    (let* ((mr (xa-mpat-typed-arm (car rscls) (car rsums) (car rpris) g allow-adt stbl rinfo fcache sm gid acc))
            (_chk (xa-mac-sbx-chk (car mr) stbl)))
-      (xa-mpat-typed-loop (cdr rscls) (cdr rsums) (cdr rpris) g allow-adt stbl (cdr mr) (car mr)))))
+      (xa-mpat-typed-loop (cdr rscls) (cdr rsums) (cdr rpris) g allow-adt stbl rinfo fcache sm (cdr mr) (car mr)))))
+
+;; Records the field keys of one record pattern into `(fset cnts order)` for multi-arm hoisting.
+(def xa-mpat-count-rec-fields (fs first-p fset cnts order)
+  (if (null fs)
+    (list fset cnts order)
+    (let* ((k (car (car fs)))
+           (prev (xa-sb-get-val k cnts))
+           (nc (if (null prev) 1 (+ prev 1)))
+           (norder (if (null prev) (cons k order) order))
+           (nfset (if first-p (xa-avl-put k t fset) fset)))
+      (xa-mpat-count-rec-fields (cdr fs) first-p nfset (xa-avl-put k nc cnts) norder))))
+
+;; Counts top-level field-key occurrences across a consecutive run of `(record ...)` clauses (forward order).
+(def xa-mpat-run-key-stats (scls first-p fset cnts order)
+  (if (null scls)
+    (list fset cnts (reverse order))
+    (let* ((fs (car (xa-mpat-parse-rec (nth 0 (car scls)))))
+           (st (xa-mpat-count-rec-fields fs first-p fset cnts order)))
+      (xa-mpat-run-key-stats (cdr scls) nil (nth 0 st) (nth 1 st) (nth 2 st)))))
+
+;; Picks up to `lim` repeated keys to hoist: any key probed in >= 2 arms and in the first arm (or >= 3 arms).
+(def xa-mpat-select-hoist (order fset cnts lim acc)
+  (cond
+    ((or (null order) (<= lim 0)) (reverse acc))
+    (t
+     (let* ((k (car order))
+            (c (xa-sb-get-val k cnts)))
+       (if (and (>= c 2) (or (xa-sb-has-p k fset) (>= c 3)))
+         (xa-mpat-select-hoist (cdr order) fset cnts (- lim 1) (cons k acc))
+         (xa-mpat-select-hoist (cdr order) fset cnts lim acc))))))
+
+;; Allocates hoisted `map-get` temporaries for `keys`; returns `(fcache binds gid)` with binds in forward order.
+(def xa-mpat-alloc-fcache (keys g mok gid fcache binds)
+  (if (null keys)
+    (list fcache (reverse binds) gid)
+    (let* ((k (car keys))
+           (gp (xa-mac-gensym gid))
+           (ck (car gp))
+           (rd (xa-mpat-many (list '__xa_b_map-get g (list 'quote (string-to-symbol k)))))
+           (rhs (if (null mok) rd (list 'if mok rd nil))))
+      (xa-mpat-alloc-fcache (cdr keys) g mok (cdr gp) (xa-avl-put k ck fcache) (cons (list ck rhs) binds)))))
+
+;; Splits forward clauses/summaries/priors into chunks: `('rec-run rscls rsums rpris fwd-scls)` for >= 2 consecutive
+;; top-level `(record ...)` arms, or `('one scl sum pri)` otherwise; returns chunks in reversed order.
+(def xa-mpat-chunk-arms (scls sums pris r-scls r-sums r-pris acc)
+  (cond
+    ((null scls)
+     (xa-mpat-flush-run r-scls r-sums r-pris acc))
+    ((xa-mpat-rec-p (nth 0 (car scls)))
+     (xa-mpat-chunk-arms (cdr scls) (if (null sums) nil (cdr sums)) (if (null pris) nil (cdr pris))
+       (cons (car scls) r-scls)
+       (if (null sums) nil (cons (car sums) r-sums))
+       (if (null pris) nil (cons (car pris) r-pris))
+       acc))
+    (t
+     (let ((acc1 (xa-mpat-flush-run r-scls r-sums r-pris acc)))
+       (xa-mpat-chunk-arms (cdr scls) (if (null sums) nil (cdr sums)) (if (null pris) nil (cdr pris))
+         nil nil nil
+         (cons (list 'one (car scls) (if (null sums) nil (car sums)) (if (null pris) nil (car pris))) acc1))))))
+
+;; Flushes an accumulated reversed record run onto `acc` (a 1-arm run stays `'one`, >= 2 becomes `'rec-run`).
+(def xa-mpat-flush-run (r-scls r-sums r-pris acc)
+  (cond
+    ((null r-scls) acc)
+    ((null (cdr r-scls))
+     (cons (list 'one (car r-scls) (if (null r-sums) nil (car r-sums)) (if (null r-pris) nil (car r-pris))) acc))
+    (t (cons (list 'rec-run r-scls r-sums r-pris (reverse r-scls)) acc))))
+
+;; Compiles one consecutive record-arm run with one hoisted `mapp` test and one hoisted `map-get` per repeated key.
+(def xa-mpat-compile-rec-run (ch g allow-adt stbl rinfo typed-p gid acc)
+  (let* ((rscls (nth 1 ch))
+         (rsums (nth 2 ch))
+         (rpris (nth 3 ch))
+         (st (xa-mpat-run-key-stats (nth 4 ch) t nil nil nil))
+         (hkeys (xa-mpat-select-hoist (nth 2 st) (nth 0 st) (nth 1 st) 8 nil))
+         (known-rec (not (null rinfo)))
+         (small-acc (and (not known-rec) (xa-mpat-small-expr-p acc 24)))
+         (mgp (if (or known-rec small-acc) (cons nil gid) (xa-mac-gensym gid)))
+         (mok (car mgp))
+         (fc (xa-mpat-alloc-fcache hkeys g mok (cdr mgp) nil nil))
+         (sm (if (null mok) t mok))
+         (inner (if typed-p
+                  (xa-mpat-typed-loop rscls rsums rpris g allow-adt stbl rinfo (nth 0 fc) sm (nth 2 fc) acc)
+                  (xa-mpat-rich-loop rscls g allow-adt stbl rinfo (nth 0 fc) sm (nth 2 fc) acc)))
+         (wrapped (cond
+                    (known-rec (xa-mpat-let* (nth 1 fc) (car inner)))
+                    (small-acc (list 'if (list '__xa_b_mapp g) (xa-mpat-let* (nth 1 fc) (car inner)) acc))
+                    (t (list 'let* (cons (list mok (list '__xa_b_mapp g)) (nth 1 fc)) (car inner)))))
+         (_chk (xa-mac-sbx-chk wrapped stbl)))
+    (cons wrapped (cdr inner))))
+
+;; Compiles reversed arm chunks bottom-up, sharing `mapp` and repeated field probes across consecutive record arms.
+(def xa-mpat-compile-chunks (rchunks g allow-adt stbl rinfo typed-p gid acc)
+  (if (null rchunks)
+    (cons acc gid)
+    (let* ((ch (car rchunks))
+           (sm (if (not (null rinfo)) t nil))
+           (mr
+             (if (eq (car ch) 'rec-run)
+               (xa-mpat-compile-rec-run ch g allow-adt stbl rinfo typed-p gid acc)
+               (let* ((r1 (if typed-p
+                            (xa-mpat-typed-arm (nth 1 ch) (nth 2 ch) (nth 3 ch) g allow-adt stbl rinfo nil sm gid acc)
+                            (let* ((scl (nth 1 ch))
+                                   (pat (nth 0 scl))
+                                   (body (xa-mac-mk-progn (nth 3 scl))))
+                              (if (xa-mpat-rich-p pat)
+                                (xa-mpat-rich-arm pat (nth 1 scl) (nth 2 scl) body acc (list g nil allow-adt stbl rinfo nil sm) gid)
+                                (xa-mac-match-clause-one pat (nth 1 scl) (nth 2 scl) body g allow-adt stbl gid acc)))))
+                      (_chk (xa-mac-sbx-chk (car r1) stbl)))
+                 r1))))
+      (xa-mpat-compile-chunks (cdr rchunks) g allow-adt stbl rinfo typed-p (cdr mr) (car mr)))))
 
 ;; Summaries of every clause.
 (def xa-mpat-summaries (scls allow-adt stbl acc)
@@ -1207,13 +1534,16 @@
          (gp (xa-mac-gensym gid0))
          (g (car gp))
          (srt (xa-mac-scrut-rawt scrut stbl0))
+         (rinfo (xa-mpat-srt-rec srt))
          (stbl (if (null srt) stbl0 (xa-avl-put (cat " ?mvty:" (str g)) srt stbl0))))
     (if (equal kind "rich")
-      (let ((cr (xa-mpat-rich-loop (reverse scls) g allow-adt stbl (cdr gp) nil)))
+      (let* ((rchunks (xa-mpat-chunk-arms scls nil nil nil nil nil nil))
+             (cr (xa-mpat-compile-chunks rchunks g allow-adt stbl rinfo nil (cdr gp) nil)))
         (cons (list 'let (list (list g scrut)) (car cr)) (cdr cr)))
       (let* ((sums (xa-mpat-summaries scls allow-adt stbl nil))
              (pris (xa-mpat-priors scls sums nil nil))
-             (cr (xa-mpat-typed-loop (reverse scls) (reverse sums) (reverse pris) g allow-adt stbl (cdr gp)
+             (rchunks (xa-mpat-chunk-arms scls sums pris nil nil nil nil))
+             (cr (xa-mpat-compile-chunks rchunks g allow-adt stbl rinfo t (cdr gp)
                    (list '__xa_b_error "Match failure")))
              (mscls (xa-mpat-view-scls scls "mat" nil))
              (info (xa-mpat-adt-info (xa-mpat-sum-datas sums nil) mscls sums stbl nil))

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 131 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 133 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2151,8 +2151,74 @@ export function xaAirSbfClass(wl: unknown, cls: unknown, defs: unknown, uses: un
 }
 
 /**
+ * True when every occurrence of SSA name `m` among call arguments `xs` (starting at 0-based index `j`) sits in a
+ * direct `(var m)` operand whose bit is set in borrow mask `bm` (guaranteed non-escaping by `xa_comp_borrow.aln`).
+ */
+export function xaAirSbfBorrowArgsOkP(m: unknown, xs: unknown, j: unknown, bm: unknown): unknown {
+  if ((xs === null)) {
+    return true;
+  } else {
+    const a = head(xs);
+    if ((pairp(a) && al_eq(head(a), sym("var")) && pairp(tail(a)) && (tail(tail(a)) === null))) {
+      if (al_equal(nth(1n, a), m)) {
+        return (
+          (j < 60n)
+            ? (
+              (!((bm & al_wrap((1n << (j & 63n)))) === 0n))
+                ? xaAirSbfBorrowArgsOkP(m, tail(xs), al_wrap((j + 1n)), bm)
+                : null
+            )
+            : null
+        );
+      } else {
+        return xaAirSbfBorrowArgsOkP(m, tail(xs), al_wrap((j + 1n)), bm);
+      }
+    } else if (al_truthy(xaAirSbfNamesP(m, [a]))) {
+      return null;
+    } else {
+      return xaAirSbfBorrowArgsOkP(m, tail(xs), al_wrap((j + 1n)), bm);
+    }
+  }
+}
+
+/**
+ * True when `ins` is a direct `call` carrying a verified `(attr bmask B)` and every occurrence of `m` in its
+ * operands is lent to a proven `&` borrow slot (never a non-borrowing sibling argument or callee).
+ */
+export function xaAirSbfBorrowCallP(m: unknown, ins: unknown): unknown {
+  if ((!(al_equal(xaAirPwfOp(ins), "call")))) {
+    return null;
+  } else {
+    const bh = xaAirVGetAttr(xaAirInstAttrs(ins), "bmask");
+    const args = xaAirInstArgs(ins);
+    return (
+      pairp(bh)
+        ? (
+          numberp(tail(bh))
+            ? (
+              (tail(bh) > 0n)
+                ? (
+                  pairp(args)
+                    ? (
+                      (!(al_truthy(xaAirSbfNamesP(m, [head(args)]))))
+                        ? xaAirSbfBorrowArgsOkP(m, tail(args), 0n, tail(bh))
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/**
  * True when the use record `u` of the class member `m` neither extends the class (a block argument, an alias
- * operand) nor only reads its value (the builder length, predicate and both to-str calls, identity and nil tests).
+ * operand) nor only reads its value (the builder length, predicate, both to-str calls, identity/nil tests, or a
+ * verified `&` borrow slot of a direct `call`).
  */
 export function xaAirSbfEscapeP(m: unknown, u: unknown): unknown {
   const k = nth(2n, u);
@@ -2171,7 +2237,8 @@ export function xaAirSbfEscapeP(m: unknown, u: unknown): unknown {
       al_equal(rtn, "rt_b_strbuf_len") ||
       al_equal(rtn, "rt_b_strbufp") ||
       al_equal(rtn, "rt_b_strbuf_to_str") ||
-      al_equal(rtn, "rt_fbip_strbuf_to_str"))));
+      al_equal(rtn, "rt_fbip_strbuf_to_str") ||
+      al_truthy(xaAirSbfBorrowCallP(m, ins)))));
   }
 }
 

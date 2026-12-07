@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 190 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 196 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -46,6 +46,7 @@ function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside 
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
+const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 /** Lowercased print name of a symbol, the spelling every declaration table in the compiler is keyed by. */
 function xaRefLow(x) {
@@ -1205,7 +1206,7 @@ function xaRefCtrScanLoop(stk, n) {
       return xaRefCtrScanLoop(cons(cons(nth(1n, x), inel), rem), (n + 1n));
     } else if (al_truthy(xaRecTypeP(x))) {
       return xaRefCtrScanLoop(xaRefCtrScanRec(tail(x), rem), (n + 1n));
-    } else if ((al_truthy(inel) && (xaListLen(x) >= 3n))) {
+    } else if ((al_truthy(inel) && al_truthy(xaRefSpecMaybeP(x)))) {
       return true;
     } else {
       return xaRefCtrScanLoop(rem, (n + 1n));
@@ -2707,19 +2708,82 @@ function xaRefDefHeadP(hn) {
 }
 
 /**
+ * True when `ty` could be a refinement spec `(Base b pred ...)` (never false-negative: matches every form for which
+ * `xa-ref-spec-kind` returns 1 or 2, while rejecting plain compound types like `(map K V)`, `(pair A B)` and `(fn ...)`).
+ */
+function xaRefSpecMaybeP(ty) {
+  return (
+    pairp(ty)
+      ? (
+        al_truthy(xaProperListP(ty))
+          ? (
+            (xaListLen(ty) >= 3n)
+              ? (
+                symbolp(head(ty))
+                  ? (
+                    (!(head(ty) === null))
+                      ? (
+                        al_truthy((() => {
+                          const s = xaRefLow(head(ty));
+                          return (
+                            al_bool((al_len(s) > 0n)) &&
+                            (al_bool((!(al_equal(al_at(s, 0n), 33n)))) && al_bool((xaRefParamHeadP(s) === null)))
+                          );
+                        })())
+                          ? xaRefPredsShapeP(tail(tail(ty)))
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Explicit-stack check: true when any type on `stk` may hold an inline refinement spec (directly, inside `values`,
+ * `?`, `or`, a record field or a container element). Conservatively returns `t` if the node budget is exceeded.
+ */
+function xaRefTyRefinedLoop(stk, n) {
+  if ((stk === null)) {
+    return null;
+  } else if ((n > 4096n)) {
+    return true;
+  } else {
+    const ty = head(stk);
+    const rem = tail(stk);
+    if ((!(pairp(ty) && al_truthy(xaProperListP(ty))))) {
+      return xaRefTyRefinedLoop(rem, (n + 1n));
+    } else if (al_truthy(xaRefSpecMaybeP(ty))) {
+      return true;
+    } else if ((symbolp(head(ty)) && al_truthy(xaStrIn(xaRefLow(head(ty)), "values", "or", "?")))) {
+      return xaRefTyRefinedLoop(xaAppendFast(tail(ty), rem), (n + 1n));
+    } else if ((al_truthy(xaRecRefScanP(ty)) || al_truthy(xaRefCtrScanP(ty)))) {
+      return true;
+    } else {
+      return xaRefTyRefinedLoop(rem, (n + 1n));
+    }
+  }
+}
+
+/** True when raw type `ty` may hold an inline refinement spec at any depth. */
+function xaRefTyRefinedP(ty) {
+  return (pairp(ty) ? xaRefTyRefinedLoop([ty], 0n) : null);
+}
+
+/**
  * True when any binder spec of `ps` nests an inline refinement spec, the shallow signal that makes a unit
  * without refined aliases still need the pass.
  */
 function xaRefBindersRefinedP(ps) {
   if ((pairp(ps) === null)) {
     return null;
-  } else if ((pairp(head(ps)) &&
-    pairp(tail(head(ps))) &&
-    pairp(nth(1n, head(ps))) &&
-    al_truthy(xaProperListP(nth(1n, head(ps)))) &&
-    ((xaListLen(nth(1n, head(ps))) >= 3n) ||
-      al_truthy(xaRecRefScanP(nth(1n, head(ps)))) ||
-      al_truthy(xaRefCtrScanP(nth(1n, head(ps))))))) {
+  } else if ((pairp(head(ps)) && pairp(tail(head(ps))) && al_truthy(xaRefTyRefinedP(nth(1n, head(ps)))))) {
     return true;
   } else {
     return xaRefBindersRefinedP(tail(ps));
@@ -2728,12 +2792,15 @@ function xaRefBindersRefinedP(ps) {
 
 /**
  * True when a `lambda` parameter list carries refinement syntax: a nested inline spec on a binder type or an
- * inline predicate written directly on the binder (`(x Port (> x 1023))`, `(x i64 (> x 0))`).
+ * inline predicate written directly on the binder (`(x Port (> x 1023))`, `(x i64 strict)`).
  */
 function xaRefLamBindersNeedP(ps) {
   if ((pairp(ps) === null)) {
     return null;
-  } else if ((pairp(head(ps)) && al_truthy(xaProperListP(head(ps))) && al_equal(xaListLen(head(ps)), 3n))) {
+  } else if ((pairp(head(ps)) &&
+    al_truthy(xaProperListP(head(ps))) &&
+    al_equal(xaListLen(head(ps)), 3n) &&
+    symbolp(head(head(ps))))) {
     return true;
   } else if (al_truthy(xaRefBindersRefinedP([head(ps)]))) {
     return true;
@@ -2781,23 +2848,7 @@ function xaRefVarsRefinedP(vs) {
 /** True when a definition's `->` return annotation nests an inline refinement spec (also on a record field). */
 function xaRefRetRefinedP(rest) {
   const sig = xaSplitDefunSig(rest);
-  return (
-    al_truthy(nth(0n, sig))
-      ? (
-        pairp(nth(1n, sig))
-          ? (
-            al_truthy(xaProperListP(nth(1n, sig)))
-              ? (
-                (xaListLen(nth(1n, sig)) >= 3n)
-                  ? true
-                  : al_or(xaRecRefScanP(nth(1n, sig)), () => xaRefCtrScanP(nth(1n, sig)))
-              )
-              : null
-          )
-          : null
-      )
-      : null
-  );
+  return (al_truthy(nth(0n, sig)) ? xaRefTyRefinedP(nth(1n, sig)) : null);
 }
 
 /**
@@ -2816,11 +2867,7 @@ function xaRefNeedsTopP(forms) {
       if ((al_equal(hn, "type") &&
         al_truthy(xaProperListP(f)) &&
         al_equal(xaListLen(f), 3n) &&
-        pairp(nth(2n, f)) &&
-        al_truthy(xaProperListP(nth(2n, f))) &&
-        ((xaListLen(nth(2n, f)) >= 3n) ||
-          al_truthy(xaRecRefScanP(nth(2n, f))) ||
-          al_truthy(xaRefCtrScanP(nth(2n, f)))))) {
+        al_truthy(xaRefTyRefinedP(nth(2n, f))))) {
         return true;
       } else if ((al_truthy(xaStrIn(hn, "struct", "defstruct")) &&
         al_truthy(xaRefBindersRefinedP(tail(tail(f)))))) {
@@ -2846,10 +2893,82 @@ function xaRefNeedsTopP(forms) {
 function xaRefLetBndsRefinedP(bs) {
   if ((pairp(bs) === null)) {
     return null;
-  } else if ((pairp(head(bs)) && pairp(head(head(bs))) && al_truthy(xaRefBindersRefinedP([head(head(bs))])))) {
+  } else if ((pairp(head(bs)) &&
+    al_truthy(xaProperListP(head(bs))) &&
+    al_equal(xaListLen(head(bs)), 2n) &&
+    pairp(head(head(bs))) &&
+    symbolp(head(head(head(bs)))) &&
+    al_truthy(xaRefBindersRefinedP([head(head(bs))])))) {
     return true;
   } else {
     return xaRefLetBndsRefinedP(tail(bs));
+  }
+}
+
+/** True when string `s` contains an ASCII uppercase letter from index `i` onward. */
+function xaRefHasUpperP(s, i, n) {
+  if ((i >= n)) {
+    return null;
+  } else if (al_truthy((() => {
+    const c = al_at(s, i);
+    return (al_bool((c >= 65n)) && al_bool((c <= 90n)));
+  })())) {
+    return true;
+  } else {
+    return xaRefHasUpperP(s, al_wrap((i + 1n)), n);
+  }
+}
+
+/**
+ * Classifies a form head symbol for `xa-ref-lam-refined-p` without allocating on common lowercase symbols:
+ * 1 quote/quasiquote, 2 lambda, 3 let/let* /par-let, 4 bind/mv-let, 0 other.
+ */
+function xaRefLamHeadKind(c) {
+  if (((c === null) || (!symbolp(c)))) {
+    return 0n;
+  } else if ((al_eq(c, sym("quote")) || al_eq(c, sym("quasiquote")))) {
+    return 1n;
+  } else if (al_eq(c, sym("lambda"))) {
+    return 2n;
+  } else if ((al_eq(c, sym("let")) || al_eq(c, sym("let*")) || al_eq(c, sym("par-let")))) {
+    return 3n;
+  } else if ((al_eq(c, sym("bind")) || al_eq(c, sym("mv-let")))) {
+    return 4n;
+  } else {
+    const s = al_str(c);
+    const n = al_len(s);
+    if (((n >= 3n) && (n <= 10n) && al_truthy(xaRefHasUpperP(s, 0n, n)))) {
+      const hs = stringDowncase(s);
+      if (al_truthy(xaStrIn(hs, "quote", "quasiquote"))) {
+        return 1n;
+      } else if (al_equal(hs, "lambda")) {
+        return 2n;
+      } else if (al_truthy(xaStrIn(hs, "let", "let*", "par-let"))) {
+        return 3n;
+      } else if (al_truthy(xaStrIn(hs, "bind", "mv-let"))) {
+        return 4n;
+      } else {
+        return 0n;
+      }
+    } else {
+      return 0n;
+    }
+  }
+}
+
+/**
+ * Pushes every compound element (and improper pair tail) of list spine `xs` onto `rem`, never treating spine tails
+ * as form heads.
+ */
+function xaRefLamPushSpine(xs, rem) {
+  if ((xs === null)) {
+    return rem;
+  } else if ((!pairp(xs))) {
+    return rem;
+  } else if (pairp(head(xs))) {
+    return xaRefLamPushSpine(tail(xs), cons(head(xs), rem));
+  } else {
+    return xaRefLamPushSpine(tail(xs), rem);
   }
 }
 
@@ -2867,24 +2986,29 @@ function xaRefLamRefinedP(stk) {
   } else {
     const x = head(stk);
     const rem = tail(stk);
-    const hs = xaRefLow2(head(x));
-    if (al_truthy(xaStrIn(hs, "quote", "quasiquote"))) {
+    const hk = xaRefLamHeadKind(head(x));
+    if ((hk === 1n)) {
       return xaRefLamRefinedP(rem);
-    } else if ((al_equal(hs, "lambda") &&
+    } else if (((hk === 2n) &&
       pairp(tail(x)) &&
-      (al_truthy(xaRefLamBindersNeedP(nth(1n, x))) ||
-        (pairp(tail(tail(x))) && al_truthy(xaRefRetRefinedP(tail(tail(x)))))))) {
+      pairp(tail(tail(x))) &&
+      al_truthy(xaRefLamPlistP(nth(1n, x))) &&
+      (al_truthy(xaRefLamBindersNeedP(nth(1n, x))) || al_truthy(xaRefRetRefinedP(tail(tail(x))))))) {
       return true;
-    } else if ((al_truthy(xaStrIn(hs, "let", "let*", "par-let")) &&
+    } else if (((hk === 3n) &&
       pairp(tail(x)) &&
+      pairp(tail(tail(x))) &&
       al_truthy(xaRefLetBndsRefinedP(nth(1n, x))))) {
       return true;
-    } else if ((al_truthy(xaStrIn(hs, "bind", "mv-let")) &&
+    } else if (((hk === 4n) &&
       pairp(tail(x)) &&
+      pairp(tail(tail(x))) &&
+      pairp(tail(tail(tail(x)))) &&
       al_truthy(xaRefBindersRefinedP(nth(1n, x))))) {
       return true;
     } else {
-      return xaRefLamRefinedP(cons(head(x), cons(tail(x), rem)));
+      const rem1 = xaRefLamPushSpine(tail(x), rem);
+      return xaRefLamRefinedP((pairp(head(x)) ? cons(head(x), rem1) : rem1));
     }
   }
 }
@@ -3319,13 +3443,16 @@ function xaRefHasAssertP(stk) {
   } else {
     const x = head(stk);
     const rem = tail(stk);
-    if ((symbolp(head(x)) && al_truthy(xaStrIn(xaRefLow(head(x)), "quote", "quasiquote")))) {
+    const hd = head(x);
+    if ((al_eq(hd, sym("quote")) || al_eq(hd, sym("quasiquote")))) {
       return xaRefHasAssertP(rem);
-    } else if ((symbolp(head(x)) &&
-      al_truthy(xaStrIn(al_str(head(x)), "__xa_contract_assert", "__xa_contract_check")))) {
+    } else if ((al_eq(hd, sym("__xa_contract_assert")) || al_eq(hd, sym("__xa_contract_check")))) {
       return true;
+    } else if ((symbolp(hd) && (!(hd === null)) && (xaRefLamHeadKind(hd) === 1n))) {
+      return xaRefHasAssertP(rem);
     } else {
-      return xaRefHasAssertP(cons(head(x), cons(tail(x), rem)));
+      const rem1 = xaRefLamPushSpine(tail(x), rem);
+      return xaRefHasAssertP((pairp(hd) ? cons(hd, rem1) : rem1));
     }
   }
 }

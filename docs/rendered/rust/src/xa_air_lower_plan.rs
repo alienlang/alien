@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 156 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 157 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1699,6 +1699,8 @@ fn xa_air_l_finish_args_call_fn(data: Val, vnames: Val, kstk: Val, st: Val) -> V
     let callee_rty = (if rcc.is_none() { "val" } else { tail(rcc) });
     let rty_ok = (callee_rty == xa_air_l_rcc_cur_rty(st0));
     let tg = xa_air_l_tail_retguard_kind(st0);
+    let bm = xa_bor_utbl_bmask(fname, xa_air_l_nth_or_nil(xa_air_l_st_fbip(st0), 5));
+    let battrs = (if (bm > 0) { vec![vec!["bmask", bm]] } else { None });
     if (xa_list_len(vnames) > 1030) {
         xa_air_l_cont(vec![sym("err"), "Too many call arguments (max 1030)"], kstk, st0)
     } else if (retcnt > 8) {
@@ -1762,10 +1764,17 @@ fn xa_air_l_finish_args_call_fn(data: Val, vnames: Val, kstk: Val, st: Val) -> V
         );
         xa_air_l_cont(vec![sym("term")], kstk, st1)
     } else if (retcnt == 0) {
-        let st1 = xa_air_l_emit_0("call", cons(vec![sym("imm-sym"), fname], vargs), st0);
+        let st1 = if battrs.is_none() {
+            xa_air_l_emit_0("call", cons(vec![sym("imm-sym"), fname], vargs), st0)
+        } else {
+            xa_air_l_emit_inst(
+                xa_air_mk_inst(None, "call", cons(vec![sym("imm-sym"), fname], vargs), None, None, battrs),
+                st0
+            )
+        };
         xa_air_l_return(vec![sym("mv"), None], in_tail, want_mv, kstk, st1)
     } else if ((retcnt == 1) && (callee_rty == "f64")) {
-        let r = xa_air_l_emit1("rf", "f64", "call", cons(vec![sym("imm-sym"), fname], vargs), st0);
+        let r = xa_air_l_emit1_attrs("rf", "f64", "call", cons(vec![sym("imm-sym"), fname], vargs), battrs, st0);
         let b = xa_air_l_emit1_facts(
             "r",
             "val",
@@ -1777,7 +1786,7 @@ fn xa_air_l_finish_args_call_fn(data: Val, vnames: Val, kstk: Val, st: Val) -> V
         xa_air_l_return(vec![sym("ok"), head(b)], in_tail, want_mv, kstk, tail(b))
     } else if (retcnt == 1) {
         let rg0 = (if (pairp(callee_rg) && tail(callee_rg).is_none()) { head(callee_rg) } else { None });
-        let r = xa_air_l_emit_call1(fname, vargs, rg0, st0);
+        let r = xa_air_l_emit_call1_attrs(fname, vargs, rg0, battrs, st0);
         xa_air_l_return(vec![sym("ok"), head(r)], in_tail, want_mv, kstk, xa_air_l_sacc_note(head(r), rg0, tail(r)))
     } else {
         let r = xa_air_l_emit_mv(
@@ -1786,9 +1795,9 @@ fn xa_air_l_finish_args_call_fn(data: Val, vnames: Val, kstk: Val, st: Val) -> V
             "call",
             cons(vec![sym("imm-sym"), fname], vargs),
             if (al_truthy(&(nth(6, data))) && (retcnt >= 2)) {
-                vec![vec!["mv-exact", true]]
+                cons(vec!["mv-exact", true], battrs)
             } else {
-                None
+                battrs
             },
             st0
         );
@@ -1833,14 +1842,29 @@ pub fn xa_air_l_retguard_fact(rg0: Val) -> Val {
     }
 }
 
+/// Emit a direct single-value `call` whose result carries the fact its callee's return guard `rg0` proves, plus `attrs`.
+pub fn xa_air_l_emit_call1_attrs(fname: Val, vargs: Val, rg0: Val, attrs: Val, st: Val) -> Val {
+    let rfact = xa_air_l_retguard_fact(rg0);
+    let cargs = cons(vec![sym("imm-sym"), fname], vargs);
+    if attrs.is_none() {
+        if rfact.is_none() {
+            xa_air_l_emit1("r", "val", "call", cargs, st)
+        } else {
+            xa_air_l_emit1_facts("r", "val", "call", cargs, vec![rfact], st)
+        }
+    } else if rfact.is_none() {
+        xa_air_l_emit1_attrs("r", "val", "call", cargs, attrs, st)
+    } else {
+        let vr = xa_air_l_fresh_val_loop("r", xa_air_l_st_vid(st), xa_air_l_st_used(st));
+        let vn = head(vr);
+        let ins = xa_air_mk_inst(vec![vec![vn, "val"]], "call", cargs, vec![rfact], None, attrs);
+        cons(vn, xa_air_l_st_set_vid_inst(st, tail(vr), ins))
+    }
+}
+
 /// Emit a direct single-value `call` whose result carries the fact its callee's return guard `rg0` proves.
 pub fn xa_air_l_emit_call1(fname: Val, vargs: Val, rg0: Val, st: Val) -> Val {
-    let rfact = xa_air_l_retguard_fact(rg0);
-    if rfact.is_none() {
-        xa_air_l_emit1("r", "val", "call", cons(vec![sym("imm-sym"), fname], vargs), st)
-    } else {
-        xa_air_l_emit1_facts("r", "val", "call", cons(vec![sym("imm-sym"), fname], vargs), vec![rfact], st)
-    }
+    xa_air_l_emit_call1_attrs(fname, vargs, rg0, None, st)
 }
 
 /// Key of the known-struct map entry proving that SSA value `v` is an exact boxed struct `(nf . tag)`.

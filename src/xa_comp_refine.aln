@@ -721,7 +721,7 @@
         ((and (equal (xa-list-len x) 2) (xa-rec-sym-is-p (car x) "?"))
          (xa-ref-ctr-scan-loop (cons (cons (nth 1 x) inel) rem) (+ n 1)))
         ((xa-rec-type-p x) (xa-ref-ctr-scan-loop (xa-ref-ctr-scan-rec (cdr x) rem) (+ n 1)))
-        ((and inel (>= (xa-list-len x) 3)) t)
+        ((and inel (xa-ref-spec-maybe-p x)) t)
         (t (xa-ref-ctr-scan-loop rem (+ n 1)))))))
 
 ;; Pushes the field types of a record's items onto the container scan worklist (not as element positions).
@@ -1567,23 +1567,52 @@
 (def xa-ref-def-head-p (hn)
   (xa-str-in hn "def" "def-" "defun" "defun-local"))
 
+;; True when `ty` could be a refinement spec `(Base b pred ...)` (never false-negative: matches every form for which
+;; `xa-ref-spec-kind` returns 1 or 2, while rejecting plain compound types like `(map K V)`, `(pair A B)` and `(fn ...)`).
+(def xa-ref-spec-maybe-p (ty)
+  (and (pairp ty) (xa-proper-list-p ty) (>= (xa-list-len ty) 3)
+       (symbolp (car ty)) (not (null (car ty)))
+       (let ((s (xa-ref-low (car ty))))
+         (and (> (len s) 0) (not (equal (at s 0) 33)) (null (xa-ref-param-head-p s))))
+       (xa-ref-preds-shape-p (cdr (cdr ty)))))
+
+;; Explicit-stack check: true when any type on `stk` may hold an inline refinement spec (directly, inside `values`,
+;; `?`, `or`, a record field or a container element). Conservatively returns `t` if the node budget is exceeded.
+(def xa-ref-ty-refined-loop (stk n)
+  (cond
+    ((null stk) nil)
+    ((> n 4096) t)
+    (t
+     (let ((ty (car stk))
+           (rem (cdr stk)))
+       (cond
+         ((not (and (pairp ty) (xa-proper-list-p ty))) (xa-ref-ty-refined-loop rem (+ n 1)))
+         ((xa-ref-spec-maybe-p ty) t)
+         ((and (symbolp (car ty)) (xa-str-in (xa-ref-low (car ty)) "values" "or" "?"))
+          (xa-ref-ty-refined-loop (xa-append-fast (cdr ty) rem) (+ n 1)))
+         ((or (xa-rec-ref-scan-p ty) (xa-ref-ctr-scan-p ty)) t)
+         (t (xa-ref-ty-refined-loop rem (+ n 1))))))))
+
+;; True when raw type `ty` may hold an inline refinement spec at any depth.
+(def xa-ref-ty-refined-p (ty)
+  (and (pairp ty) (xa-ref-ty-refined-loop (list ty) 0)))
+
 ;; True when any binder spec of `ps` nests an inline refinement spec, the shallow signal that makes a unit
 ;; without refined aliases still need the pass.
 (def xa-ref-binders-refined-p (ps)
   (cond
     ((null (pairp ps)) nil)
-    ((and (pairp (car ps)) (pairp (cdr (car ps))) (pairp (nth 1 (car ps)))
-       (xa-proper-list-p (nth 1 (car ps)))
-       (or (>= (xa-list-len (nth 1 (car ps))) 3) (xa-rec-ref-scan-p (nth 1 (car ps))) (xa-ref-ctr-scan-p (nth 1 (car ps)))))
-     t)
+    ((and (pairp (car ps)) (pairp (cdr (car ps))) (xa-ref-ty-refined-p (nth 1 (car ps)))) t)
     (t (xa-ref-binders-refined-p (cdr ps)))))
 
 ;; True when a `lambda` parameter list carries refinement syntax: a nested inline spec on a binder type or an
-;; inline predicate written directly on the binder (`(x Port (> x 1023))`, `(x i64 (> x 0))`).
+;; inline predicate written directly on the binder (`(x Port (> x 1023))`, `(x i64 strict)`).
 (def xa-ref-lam-binders-need-p (ps)
   (cond
     ((null (pairp ps)) nil)
-    ((and (pairp (car ps)) (xa-proper-list-p (car ps)) (equal (xa-list-len (car ps)) 3)) t)
+    ((and (pairp (car ps)) (xa-proper-list-p (car ps)) (equal (xa-list-len (car ps)) 3)
+          (symbolp (car (car ps))))
+     t)
     ((xa-ref-binders-refined-p (list (car ps))) t)
     (t (xa-ref-lam-binders-need-p (cdr ps)))))
 
@@ -1612,8 +1641,7 @@
 ;; True when a definition's `->` return annotation nests an inline refinement spec (also on a record field).
 (def xa-ref-ret-refined-p (rest)
   (let ((sig (xa-split-defun-sig rest)))
-    (and (nth 0 sig) (pairp (nth 1 sig)) (xa-proper-list-p (nth 1 sig))
-      (or (>= (xa-list-len (nth 1 sig)) 3) (xa-rec-ref-scan-p (nth 1 sig)) (xa-ref-ctr-scan-p (nth 1 sig))))))
+    (and (nth 0 sig) (xa-ref-ty-refined-p (nth 1 sig)))))
 
 ;; Shallow scan of the unit's top-level declarations for refinement syntax: a refined alias, struct, ADT, or
 ;; a refined parameter or return on a definition.
@@ -1626,8 +1654,7 @@
         (let ((hn (xa-ref-low (car f))))
           (cond
             ((and (equal hn "type") (xa-proper-list-p f) (equal (xa-list-len f) 3)
-               (pairp (nth 2 f)) (xa-proper-list-p (nth 2 f))
-               (or (>= (xa-list-len (nth 2 f)) 3) (xa-rec-ref-scan-p (nth 2 f)) (xa-ref-ctr-scan-p (nth 2 f))))
+               (xa-ref-ty-refined-p (nth 2 f)))
              t)
             ((and (xa-str-in hn "struct" "defstruct") (xa-ref-binders-refined-p (cdr (cdr f)))) t)
             ((and (equal hn "data") (xa-ref-vars-refined-p (cdr (cdr f)))) t)
@@ -1641,8 +1668,49 @@
 (def xa-ref-let-bnds-refined-p (bs)
   (cond
     ((null (pairp bs)) nil)
-    ((and (pairp (car bs)) (pairp (car (car bs))) (xa-ref-binders-refined-p (list (car (car bs))))) t)
+    ((and (pairp (car bs)) (xa-proper-list-p (car bs)) (equal (xa-list-len (car bs)) 2)
+          (pairp (car (car bs))) (symbolp (car (car (car bs))))
+          (xa-ref-binders-refined-p (list (car (car bs)))))
+     t)
     (t (xa-ref-let-bnds-refined-p (cdr bs)))))
+
+;; True when string `s` contains an ASCII uppercase letter from index `i` onward.
+(def xa-ref-has-upper-p (s i n)
+  (cond
+    ((fx>= i n) nil)
+    ((let ((c (at s i))) (and (fx>= c 65) (fx<= c 90))) t)
+    (t (xa-ref-has-upper-p s (fx+ i 1) n))))
+
+;; Classifies a form head symbol for `xa-ref-lam-refined-p` without allocating on common lowercase symbols:
+;; 1 quote/quasiquote, 2 lambda, 3 let/let*/par-let, 4 bind/mv-let, 0 other.
+(def xa-ref-lam-head-kind (c)
+  (cond
+    ((or (null c) (not (symbolp c))) 0)
+    ((or (eq c 'quote) (eq c 'quasiquote)) 1)
+    ((eq c 'lambda) 2)
+    ((or (eq c 'let) (eq c 'let*) (eq c 'par-let)) 3)
+    ((or (eq c 'bind) (eq c 'mv-let)) 4)
+    (t
+     (let* ((s (str c))
+            (n (len s)))
+       (if (and (fx>= n 3) (fx<= n 10) (xa-ref-has-upper-p s 0 n))
+         (let ((hs (string-downcase s)))
+           (cond
+             ((xa-str-in hs "quote" "quasiquote") 1)
+             ((equal hs "lambda") 2)
+             ((xa-str-in hs "let" "let*" "par-let") 3)
+             ((xa-str-in hs "bind" "mv-let") 4)
+             (t 0)))
+         0)))))
+
+;; Pushes every compound element (and improper pair tail) of list spine `xs` onto `rem`, never treating spine tails
+;; as form heads.
+(def xa-ref-lam-push-spine (xs rem)
+  (cond
+    ((null xs) rem)
+    ((not (pairp xs)) rem)
+    ((pairp (car xs)) (xa-ref-lam-push-spine (cdr xs) (cons (car xs) rem)))
+    (t (xa-ref-lam-push-spine (cdr xs) rem))))
 
 ;; True when some `lambda` ANYWHERE in the unit carries an inline refinement, on a parameter or on its `->`
 ;; return, or some typed `let` / `bind` binder carries one. A unit whose top level declares no refined alias, struct, ADT or definition can still write one
@@ -1655,16 +1723,20 @@
     (t
      (let* ((x (car stk))
             (rem (cdr stk))
-            (hs (xa-ref-low2 (car x))))
+            (hk (xa-ref-lam-head-kind (car x))))
        (cond
-         ((xa-str-in hs "quote" "quasiquote") (xa-ref-lam-refined-p rem))
-         ((and (equal hs "lambda") (pairp (cdr x))
+         ((fx= hk 1) (xa-ref-lam-refined-p rem))
+         ((and (fx= hk 2) (pairp (cdr x)) (pairp (cdr (cdr x))) (xa-ref-lam-plist-p (nth 1 x))
             (or (xa-ref-lam-binders-need-p (nth 1 x))
-                (and (pairp (cdr (cdr x))) (xa-ref-ret-refined-p (cdr (cdr x))))))
+                (xa-ref-ret-refined-p (cdr (cdr x)))))
           t)
-         ((and (xa-str-in hs "let" "let*" "par-let") (pairp (cdr x)) (xa-ref-let-bnds-refined-p (nth 1 x))) t)
-         ((and (xa-str-in hs "bind" "mv-let") (pairp (cdr x)) (xa-ref-binders-refined-p (nth 1 x))) t)
-         (t (xa-ref-lam-refined-p (cons (car x) (cons (cdr x) rem)))))))))
+         ((and (fx= hk 3) (pairp (cdr x)) (pairp (cdr (cdr x))) (xa-ref-let-bnds-refined-p (nth 1 x))) t)
+         ((and (fx= hk 4) (pairp (cdr x)) (pairp (cdr (cdr x))) (pairp (cdr (cdr (cdr x))))
+            (xa-ref-binders-refined-p (nth 1 x)))
+          t)
+         (t
+          (let ((rem1 (xa-ref-lam-push-spine (cdr x) rem)))
+            (xa-ref-lam-refined-p (if (pairp (car x)) (cons (car x) rem1) rem1)))))))))
 
 ;; Decides whether a unit uses any refinement syntax at all, so an ordinary program pays one top-level pass
 ;; and, only when that finds nothing, one read-only tree scan for inline `lambda` refinements.
@@ -1952,12 +2024,16 @@
     ((null stk) nil)
     ((null (pairp (car stk))) (xa-ref-has-assert-p (cdr stk)))
     (t
-     (let ((x (car stk))
-           (rem (cdr stk)))
+     (let* ((x (car stk))
+            (rem (cdr stk))
+            (hd (car x)))
        (cond
-         ((and (symbolp (car x)) (xa-str-in (xa-ref-low (car x)) "quote" "quasiquote")) (xa-ref-has-assert-p rem))
-         ((and (symbolp (car x)) (xa-str-in (str (car x)) "__xa_contract_assert" "__xa_contract_check")) t)
-         (t (xa-ref-has-assert-p (cons (car x) (cons (cdr x) rem)))))))))
+         ((or (eq hd 'quote) (eq hd 'quasiquote)) (xa-ref-has-assert-p rem))
+         ((or (eq hd '__xa_contract_assert) (eq hd '__xa_contract_check)) t)
+         ((and (symbolp hd) (not (null hd)) (fx= (xa-ref-lam-head-kind hd) 1)) (xa-ref-has-assert-p rem))
+         (t
+          (let ((rem1 (xa-ref-lam-push-spine (cdr x) rem)))
+            (xa-ref-has-assert-p (if (pairp hd) (cons hd rem1) rem1)))))))))
 
 ;; Explicit-stack post-order walk lowering every `(__xa_contract_assert pred msg)` marker to an active
 ;; `(if pred nil (__xa_contract_fail msg))` check when `check-p` is non-nil, or erasing it to `nil` otherwise, and

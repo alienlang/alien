@@ -4663,7 +4663,7 @@ export function xaAirLBceParams(ps: unknown, ge0s: unknown, lenks: unknown, grou
  * and resolve return arities.
  */
 export function xaAirLScanCmod(cmod0: unknown, topFn: unknown, extSigs: unknown): unknown {
-  const cmod = xaRecCmodAddPreds(xaRstlLowerCmod(cmod0));
+  const cmod = xaBorCmodWithExt(xaRecCmodAddPreds(xaRstlLowerCmod(cmod0)));
   const tfn = ((topFn === null) ? "xa_main" : ((stringp(topFn) && (al_len(topFn) > 0n)) ? topFn : (() => {
     const ts = xaAirIdentStr(topFn);
     if (stringp(ts)) {

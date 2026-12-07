@@ -1,0 +1,47 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T20 Track 1: lending !strbuf to &strbuf helpers keeps zero-copy freeze sound, while post-freeze reads
+;; and escaping calls remain sound via copying fallback.
+
+;; Pure &strbuf predicate (exact Wave-T19 repro shape).
+(def- fits? ((sb &strbuf) (need i64)) -> bool
+  (fx>= (strbuf-len sb) need))
+
+;; Float-returning &strbuf reader (tests f64 return path).
+(def- fill-ratio ((sb &strbuf)) -> f64
+  (if (fx>= (strbuf-len sb) 5) 1.5 0.0))
+
+;; Multi-value &strbuf reader (tests mv return path).
+(def- sb-bounds ((sb &strbuf)) -> (values i64 bool)
+  (values (strbuf-len sb) (fx> (strbuf-len sb) 0)))
+
+;; Re-lending &strbuf helper.
+(def- fits-wrap? ((sb &strbuf) (need i64)) -> bool
+  (fits? sb need))
+
+;; Consumes !strbuf after lending to &strbuf helpers.
+(def- freeze-after-borrow ((sb !strbuf)) -> str
+  (if (and (fits? sb 5) (fits-wrap? sb 5) (f64> (fill-ratio sb) 0.5))
+    (mv-let (n ok) (sb-bounds sb)
+      (if (and ok (fx>= n 5))
+        (strbuf-to-str (strbuf-push-byte! sb 65))
+        "no"))
+    "x"))
+
+;; Negative soundness: reads builder via &strbuf AFTER strbuf-to-str (must copy, not retag in place).
+(def- read-after-freeze ((sb !strbuf)) -> (list any)
+  (let* ((s (strbuf-to-str sb))
+         (ok (fits? sb 3)))
+    (list s ok (strbuf-len sb))))
+
+;; Negative soundness: builder escapes into a vector before strbuf-to-str (must copy, not mutate alias).
+(def- escape-before-freeze () -> (list any)
+  (let* ((sb (strbuf-push-str! (strbuf-new 16) "hello"))
+         (box (vec sb))
+         (s (strbuf-to-str sb)))
+    (list s (strbuf-len (vec-ref box 0)) (strbufp (vec-ref box 0)))))
+
+;; Runs positive and negative borrow-freeze cases.
+(def main ()
+  (let* (((s1 !strbuf) (strbuf-push-str! (strbuf-new 32) "01234"))
+         ((s2 !strbuf) (strbuf-push-str! (strbuf-new 32) "abc")))
+    (list (freeze-after-borrow s1) (read-after-freeze s2) (escape-before-freeze))))

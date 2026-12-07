@@ -4526,7 +4526,7 @@ pub fn xa_air_l_bce_params(ps: Val, ge0s: Val, lenks: Val, groups: Val, acc: Val
 /// Extract function definitions and top-level forms from a compiler module (`cmod`), append `xa_main`,
 /// and resolve return arities.
 pub fn xa_air_l_scan_cmod(cmod0: Val, top_fn: Val, ext_sigs: Val) -> Val {
-    let cmod = xa_rec_cmod_add_preds(xa_rstl_lower_cmod(cmod0));
+    let cmod = xa_bor_cmod_with_ext(xa_rec_cmod_add_preds(xa_rstl_lower_cmod(cmod0)));
     let tfn = (if top_fn.is_none() { "xa_main" } else { (if (stringp(top_fn) && (top_fn.len() > 0)) { top_fn } else { {
         let ts = xa_air_ident_str(top_fn);
         if stringp(ts) {

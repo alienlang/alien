@@ -2280,8 +2280,18 @@ export function xaAirH2lInst(ins: unknown, valtbl: unknown, blocks: unknown, st:
       (!(xaAirH2lGetorCallee(args, dsts, nth(2n, meta), valtbl, blocks, st0) === null)))) {
       return xaAirH2lLowerGetOr(xaAirH2lGetorCallee(args, dsts, nth(2n, meta), valtbl, blocks, st0), dsts, args, nth(2n, meta), st0);
     } else if ((al_truthy(stringEqAt(op, 0n, "l.")) || al_equal(op, "call") || al_equal(op, "call.clo"))) {
+      const a0 = nth(2n, meta);
+      const a1 = (
+        (al_equal(op, "call") && (!(xaAirVGetAttr(a0, "bmask") === null)))
+          ? xaAirH2lDropAttr(a0, "bmask")
+          : a0
+      );
       return xaAirH2lEmitInst(
-        (al_eq(args, origArgs) ? ins : xaAirMkInst(dsts, op0, args, head(meta), src, nth(2n, meta))),
+        (
+          (al_eq(args, origArgs) && al_eq(a1, a0))
+            ? ins
+            : xaAirMkInst(dsts, op0, args, head(meta), src, a1)
+        ),
         st0
       );
     } else {

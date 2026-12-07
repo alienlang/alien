@@ -2879,7 +2879,7 @@
 ;; Extract function definitions and top-level forms from a compiler module (`cmod`), append `xa_main`,
 ;; and resolve return arities.
 (def xa-air-l-scan-cmod (cmod0 top-fn ext-sigs)
-  (let* ((cmod (xa-rec-cmod-add-preds (xa-rstl-lower-cmod cmod0)))
+  (let* ((cmod (xa-bor-cmod-with-ext (xa-rec-cmod-add-preds (xa-rstl-lower-cmod cmod0))))
          (tfn (cond
                 ((null top-fn) "xa_main")
                 ((and (stringp top-fn) (fx> (len top-fn) 0)) top-fn)

@@ -4730,11 +4730,15 @@ func xaTaMarkRefinedMetas(metas any, names any, acc any) any {
 // The unit's own `(type ...)` aliases as validated `__xa_type_meta` records (expanded through sibling metas `ifm`),
 // or nil, without rewriting the forms: sibling signature stubs that name a caller-defined alias expand with them.
 func xaTaOwnMetas(forms0 any, ifm any) any {
-	return xaTaMarkRefinedMetas(
-		xaTaOwnMetasD(xaRefDesugarIf(forms0, ifm), ifm),
-		xaRefExportMarks(forms0, ifm),
-		nil,
-	)
+	if (xaTaHasAliasP(forms0, nil) == nil) {
+		return nil
+	} else {
+		return xaTaMarkRefinedMetas(
+			xaTaOwnMetasD(xaRefDesugarIf(forms0, ifm), ifm),
+			xaRefExportMarks(forms0, ifm),
+			nil,
+		)
+	}
 }
 
 // Desugared worker of `xa-ta-own-metas`.

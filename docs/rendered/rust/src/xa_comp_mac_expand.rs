@@ -490,7 +490,7 @@ pub fn xa_mac_bnd_names_avl(bnds: Val, acc: Val) -> Val {
     }
 }
 
-/// Adds every symbol of a pattern (any of them may be a pattern variable) to an AVL set.
+/// Adds every symbol of a pattern (any of them may be a pattern variable, including `:kw` puns) to an AVL set.
 pub fn xa_mac_pat_syms_avl(stk: Val, acc: Val) -> Val {
     if stk.is_none() {
         acc
@@ -499,7 +499,18 @@ pub fn xa_mac_pat_syms_avl(stk: Val, acc: Val) -> Val {
         if pairp(p) {
             xa_mac_pat_syms_avl(cons(head(p), cons(tail(p), tail(stk))), acc)
         } else if (symbolp(p) && (!p.is_none())) {
-            xa_mac_pat_syms_avl(tail(stk), xa_avl_put(string_downcase(p.to_string()), true, acc))
+            let s = string_downcase(p.to_string());
+            let acc1 = xa_avl_put(s, true, acc);
+            let acc2 = if ((s.len() >= 2) && (al_at(s, 0) == 58)) {
+                xa_avl_put(
+                    (&s[1..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                    true,
+                    acc1
+                )
+            } else {
+                acc1
+            };
+            xa_mac_pat_syms_avl(tail(stk), acc2)
         } else {
             xa_mac_pat_syms_avl(tail(stk), acc)
         }
@@ -538,7 +549,13 @@ pub fn xa_mac_body_binders(stk: Val, acc: Val) -> Val {
                     (hn == "defun") ||
                     (hn == "def-") ||
                     (hn == "defun-local") ||
-                    (hn == "defmacro")) { xa_mac_param_names_avl((if pairp(tail(args)) { nth(1, args) } else { None }), xa_mac_param_names_avl(vec![head(args)], acc)) } else { (if ((hn == "setq") || (hn == "defvar")) { xa_mac_param_names_avl(vec![head(args)], acc) } else { (if (hn == "match") { xa_mac_cls_pat_syms_avl(tail(args), acc) } else { (if (hn == "recv-match") { xa_mac_cls_pat_syms_avl(args, acc) } else { acc }) }) }) }) }) }) });
+                    (hn == "defmacro")) { xa_mac_param_names_avl((if pairp(tail(args)) { nth(1, args) } else { None }), xa_mac_param_names_avl(vec![head(args)], acc)) } else { (if ((hn == "setq") || (hn == "__xa_setq") || (hn == "defvar")) { xa_mac_param_names_avl(vec![head(args)], acc) } else { (if ((hn == "if-some") ||
+                    (hn == "when-some") ||
+                    (hn == "if-match") ||
+                    (hn == "when-match") ||
+                    (hn == "for") ||
+                    (hn == "dotimes") ||
+                    (hn == "dolist")) { xa_mac_pat_syms_avl(vec![head(args)], acc) } else { (if (hn == "match") { xa_mac_cls_pat_syms_avl(tail(args), acc) } else { (if (hn == "recv-match") { xa_mac_cls_pat_syms_avl(args, acc) } else { acc }) }) }) }) }) }) }) });
                 xa_mac_body_binders(xa_mod_push_any(e, rem), nacc)
             }
         }

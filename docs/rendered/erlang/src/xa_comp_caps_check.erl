@@ -2886,7 +2886,7 @@ xa_uq_build_tbl_loop(Ks, Globs, Funs, Utbl) ->
         true -> Utbl;
         false ->
             K = al_car(Ks),
-            case ((al_len(K) >= 6) andalso (al_sub(K, 0, 5) =:= " ?xu ")) of
+            case ((al_len(K) >= 6) andalso al_truthy(string_eq_at(K, 0, " ?xu "))) of
                 true ->
                     Nm = al_sub(K, 5, al_len(K)),
                     Vhit = xa_sb_get(K, Globs),

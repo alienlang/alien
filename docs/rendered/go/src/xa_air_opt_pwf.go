@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 131 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 133 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -55,6 +55,7 @@ func alEqual(a, b any) bool { // structural equality
 	}
 }
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -2344,8 +2345,77 @@ func xaAirSbfClass(wl any, cls any, defs any, uses any, pin any, blocks any) any
 	}
 }
 
+// True when every occurrence of SSA name `m` among call arguments `xs` (starting at 0-based index `j`) sits in a
+// direct `(var m)` operand whose bit is set in borrow mask `bm` (guaranteed non-escaping by `xa_comp_borrow.aln`).
+func xaAirSbfBorrowArgsOkP(m any, xs any, j any, bm any) any {
+	if (xs == nil) {
+		return true
+	} else {
+		a := alHead(xs)
+		if (pairp(a) && alEq(alHead(a), alSym("var")) && pairp(alTail(a)) && (alTail(alTail(a)) == nil)) {
+			if alEqual(nth(1, a), m) {
+				return alAnd(
+					(j < 60),
+					func() any {
+						return alAnd(
+							(!((bm & alWrap(alShl(1, j))) == 0)),
+							func() any {
+								return xaAirSbfBorrowArgsOkP(m, alTail(xs), alWrap((j + 1)), bm)
+							},
+						)
+					},
+				)
+			} else {
+				return xaAirSbfBorrowArgsOkP(m, alTail(xs), alWrap((j + 1)), bm)
+			}
+		} else if alTruthy(xaAirSbfNamesP(m, []any{a})) {
+			return nil
+		} else {
+			return xaAirSbfBorrowArgsOkP(m, alTail(xs), alWrap((j + 1)), bm)
+		}
+	}
+}
+
+// True when `ins` is a direct `call` carrying a verified `(attr bmask B)` and every occurrence of `m` in its
+// operands is lent to a proven `&` borrow slot (never a non-borrowing sibling argument or callee).
+func xaAirSbfBorrowCallP(m any, ins any) any {
+	if (!(alEqual(xaAirPwfOp(ins), "call"))) {
+		return nil
+	} else {
+		bh := xaAirVGetAttr(xaAirInstAttrs(ins), "bmask")
+		args := xaAirInstArgs(ins)
+		return alAnd(
+			pairp(bh),
+			func() any {
+				return alAnd(
+					numberp(alTail(bh)),
+					func() any {
+						return alAnd(
+							(alTail(bh) > 0),
+							func() any {
+								return alAnd(
+									pairp(args),
+									func() any {
+										return alAnd(
+											(!(alTruthy(xaAirSbfNamesP(m, []any{alHead(args)})))),
+											func() any {
+												return xaAirSbfBorrowArgsOkP(m, alTail(args), 0, alTail(bh))
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+	}
+}
+
 // True when the use record `u` of the class member `m` neither extends the class (a block argument, an alias
-// operand) nor only reads its value (the builder length, predicate and both to-str calls, identity and nil tests).
+// operand) nor only reads its value (the builder length, predicate, both to-str calls, identity/nil tests, or a
+// verified `&` borrow slot of a direct `call`).
 func xaAirSbfEscapeP(m any, u any) any {
 	k := nth(2, u)
 	if alEq(k, alSym("arg")) {
@@ -2363,7 +2433,8 @@ func xaAirSbfEscapeP(m any, u any) any {
 			alEqual(rtn, "rt_b_strbuf_len") ||
 			alEqual(rtn, "rt_b_strbufp") ||
 			alEqual(rtn, "rt_b_strbuf_to_str") ||
-			alEqual(rtn, "rt_fbip_strbuf_to_str")))
+			alEqual(rtn, "rt_fbip_strbuf_to_str") ||
+			alTruthy(xaAirSbfBorrowCallP(m, ins))))
 	}
 }
 

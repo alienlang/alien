@@ -3310,8 +3310,10 @@ func xaAirH2lInst(ins any, valtbl any, blocks any, st any) any {
 				st0,
 			)
 		} else if (alTruthy(stringEqAt(op, 0, "l.")) || alEqual(op, "call") || alEqual(op, "call.clo")) {
+			a0 := nth(2, meta)
+			a1 := func() any { if (alEqual(op, "call") && (!(xaAirVGetAttr(a0, "bmask") == nil))) { return xaAirH2lDropAttr(a0, "bmask") }; return a0 }()
 			return xaAirH2lEmitInst(
-				func() any { if alEq(args, origArgs) { return ins }; return xaAirMkInst(dsts, op0, args, alHead(meta), src, nth(2, meta)) }(),
+				func() any { if (alEq(args, origArgs) && alEq(a1, a0)) { return ins }; return xaAirMkInst(dsts, op0, args, alHead(meta), src, a1) }(),
 				st0,
 			)
 		} else {

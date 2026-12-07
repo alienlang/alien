@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 156 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 157 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1338,6 +1338,8 @@ def xa_air_l_finish_args_call_fn(data, vnames, kstk, st):
     callee_rty = ("val" if (rcc is None) else tail(rcc))
     rty_ok = al_equal(callee_rty, xa_air_l_rcc_cur_rty(st0))
     tg = xa_air_l_tail_retguard_kind(st0)
+    bm = xa_bor_utbl_bmask(fname, xa_air_l_nth_or_nil(xa_air_l_st_fbip(st0), 5))
+    battrs = ([["bmask", bm]] if (bm > 0) else None)
     if (xa_list_len(vnames) > 1030):
         return xa_air_l_cont([sym("err"), "Too many call arguments (max 1030)"], kstk, st0)
     elif (retcnt > 8):
@@ -1396,15 +1398,22 @@ def xa_air_l_finish_args_call_fn(data, vnames, kstk, st):
         )
         return xa_air_l_cont([sym("term")], kstk, st1)
     elif al_num_eq(retcnt, 0):
-        st1 = xa_air_l_emit_0("call", cons([sym("imm-sym"), fname], vargs), st0)
+        st1 = (
+            xa_air_l_emit_0("call", cons([sym("imm-sym"), fname], vargs), st0)
+            if (battrs is None)
+            else xa_air_l_emit_inst(
+                xa_air_mk_inst(None, "call", cons([sym("imm-sym"), fname], vargs), None, None, battrs),
+                st0
+            )
+        )
         return xa_air_l_return([sym("mv"), None], in_tail, want_mv, kstk, st1)
     elif (al_num_eq(retcnt, 1) and al_equal(callee_rty, "f64")):
-        r = xa_air_l_emit1("rf", "f64", "call", cons([sym("imm-sym"), fname], vargs), st0)
+        r = xa_air_l_emit1_attrs("rf", "f64", "call", cons([sym("imm-sym"), fname], vargs), battrs, st0)
         b = xa_air_l_emit1_facts("r", "val", "h.f64.box", [[sym("var"), head(r)]], [["kind", "f64"]], tail(r))
         return xa_air_l_return([sym("ok"), head(b)], in_tail, want_mv, kstk, tail(b))
     elif al_num_eq(retcnt, 1):
         rg0 = (head(callee_rg) if (pairp(callee_rg) and (tail(callee_rg) is None)) else None)
-        r = xa_air_l_emit_call1(fname, vargs, rg0, st0)
+        r = xa_air_l_emit_call1_attrs(fname, vargs, rg0, battrs, st0)
         return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, xa_air_l_sacc_note(head(r), rg0, tail(r)))
     else:
         r = xa_air_l_emit_mv(
@@ -1412,7 +1421,7 @@ def xa_air_l_finish_args_call_fn(data, vnames, kstk, st):
             xa_air_l_retcnt_capacity(retcnt),
             "call",
             cons([sym("imm-sym"), fname], vargs),
-            ([["mv-exact", True]] if (al_truthy(nth(6, data)) and (retcnt >= 2)) else None),
+            (cons(["mv-exact", True], battrs) if (al_truthy(nth(6, data)) and (retcnt >= 2)) else battrs),
             st0
         )
         return xa_air_l_return([sym("mv"), head(r), None, ("call" if (retcnt < 0) else None)], in_tail, want_mv, kstk, tail(r))
@@ -1450,13 +1459,26 @@ def xa_air_l_retguard_fact(rg0):
     else:
         return None
 
+# Emit a direct single-value `call` whose result carries the fact its callee's return guard `rg0` proves, plus `attrs`.
+def xa_air_l_emit_call1_attrs(fname, vargs, rg0, attrs, st):
+    rfact = xa_air_l_retguard_fact(rg0)
+    cargs = cons([sym("imm-sym"), fname], vargs)
+    if (attrs is None):
+        if (rfact is None):
+            return xa_air_l_emit1("r", "val", "call", cargs, st)
+        else:
+            return xa_air_l_emit1_facts("r", "val", "call", cargs, [rfact], st)
+    elif (rfact is None):
+        return xa_air_l_emit1_attrs("r", "val", "call", cargs, attrs, st)
+    else:
+        vr = xa_air_l_fresh_val_loop("r", xa_air_l_st_vid(st), xa_air_l_st_used(st))
+        vn = head(vr)
+        ins = xa_air_mk_inst([[vn, "val"]], "call", cargs, [rfact], None, attrs)
+        return cons(vn, xa_air_l_st_set_vid_inst(st, tail(vr), ins))
+
 # Emit a direct single-value `call` whose result carries the fact its callee's return guard `rg0` proves.
 def xa_air_l_emit_call1(fname, vargs, rg0, st):
-    rfact = xa_air_l_retguard_fact(rg0)
-    if (rfact is None):
-        return xa_air_l_emit1("r", "val", "call", cons([sym("imm-sym"), fname], vargs), st)
-    else:
-        return xa_air_l_emit1_facts("r", "val", "call", cons([sym("imm-sym"), fname], vargs), [rfact], st)
+    return xa_air_l_emit_call1_attrs(fname, vargs, rg0, None, st)
 
 # Key of the known-struct map entry proving that SSA value `v` is an exact boxed struct `(nf . tag)`.
 def xa_air_l_sacc_key(v):

@@ -1977,7 +1977,7 @@ def xa_uq_build_tbl_loop(ks, globs, funs, utbl):
         return utbl
     else:
         k = head(ks)
-        if ((al_len(k) >= 6) and al_equal(al_sub(k, 0, 5), " ?xu ")):
+        if ((al_len(k) >= 6) and al_truthy(string_eq_at(k, 0, " ?xu "))):
             nm = al_sub(k, 5, al_len(k))
             vhit = xa_sb_get(k, globs)
             umask = (0 if (vhit is None) else tail(vhit))

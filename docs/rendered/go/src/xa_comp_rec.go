@@ -1656,7 +1656,7 @@ func xaRecRefScanLoop(stk any, n any) any {
 			alEqual(xaListLen(x), 2) &&
 			alTruthy(xaRecSymIsP(alHead(x), "?"))) {
 			return xaRecRefScanLoop(alCons(nth(1, x), alTail(stk)), (n + 1))
-		} else if (pairp(x) && alTruthy(xaProperListP(x)) && (xaListLen(x) >= 3) && (n > 0)) {
+		} else if ((n > 0) && alTruthy(xaRefSpecMaybeP(x))) {
 			return true
 		} else {
 			return xaRecRefScanLoop(alTail(stk), (n + 1))

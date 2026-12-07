@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 156 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 157 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1375,6 +1375,8 @@ function xaAirLFinishArgsCallFn(data: unknown, vnames: unknown, kstk: unknown, s
   const calleeRty = ((rcc === null) ? "val" : tail(rcc));
   const rtyOk = al_equal(calleeRty, xaAirLRccCurRty(st0));
   const tg = xaAirLTailRetguardKind(st0);
+  const bm = xaBorUtblBmask(fname, xaAirLNthOrNil(xaAirLStFbip(st0), 5n));
+  const battrs = ((bm > 0n) ? [["bmask", bm]] : null);
   if ((xaListLen(vnames) > 1030n)) {
     return xaAirLCont([sym("err"), "Too many call arguments (max 1030)"], kstk, st0);
   } else if ((retcnt > 8n)) {
@@ -1426,15 +1428,22 @@ function xaAirLFinishArgsCallFn(data: unknown, vnames: unknown, kstk: unknown, s
     );
     return xaAirLCont([sym("term")], kstk, st1);
   } else if ((retcnt === 0n)) {
-    const st1 = xaAirLEmit0("call", cons([sym("imm-sym"), fname], vargs), st0);
+    const st1 = (
+      (battrs === null)
+        ? xaAirLEmit0("call", cons([sym("imm-sym"), fname], vargs), st0)
+        : xaAirLEmitInst(
+          xaAirMkInst(null, "call", cons([sym("imm-sym"), fname], vargs), null, null, battrs),
+          st0
+        )
+    );
     return xaAirLReturn([sym("mv"), null], inTail, wantMv, kstk, st1);
   } else if (((retcnt === 1n) && al_equal(calleeRty, "f64"))) {
-    const r = xaAirLEmit1("rf", "f64", "call", cons([sym("imm-sym"), fname], vargs), st0);
+    const r = xaAirLEmit1Attrs("rf", "f64", "call", cons([sym("imm-sym"), fname], vargs), battrs, st0);
     const b = xaAirLEmit1Facts("r", "val", "h.f64.box", [[sym("var"), head(r)]], [["kind", "f64"]], tail(r));
     return xaAirLReturn([sym("ok"), head(b)], inTail, wantMv, kstk, tail(b));
   } else if ((retcnt === 1n)) {
     const rg0 = ((pairp(calleeRg) && (tail(calleeRg) === null)) ? head(calleeRg) : null);
-    const r = xaAirLEmitCall1(fname, vargs, rg0, st0);
+    const r = xaAirLEmitCall1Attrs(fname, vargs, rg0, battrs, st0);
     return xaAirLReturn([sym("ok"), head(r)], inTail, wantMv, kstk, xaAirLSaccNote(head(r), rg0, tail(r)));
   } else {
     const r = xaAirLEmitMv(
@@ -1442,7 +1451,7 @@ function xaAirLFinishArgsCallFn(data: unknown, vnames: unknown, kstk: unknown, s
       xaAirLRetcntCapacity(retcnt),
       "call",
       cons([sym("imm-sym"), fname], vargs),
-      ((al_truthy(nth(6n, data)) && (retcnt >= 2n)) ? [["mv-exact", true]] : null),
+      ((al_truthy(nth(6n, data)) && (retcnt >= 2n)) ? cons(["mv-exact", true], battrs) : battrs),
       st0
     );
     return xaAirLReturn([sym("mv"), head(r), null, ((retcnt < 0n) ? "call" : null)], inTail, wantMv, kstk, tail(r));
@@ -1486,14 +1495,29 @@ export function xaAirLRetguardFact(rg0: unknown): unknown {
   }
 }
 
+/** Emit a direct single-value `call` whose result carries the fact its callee's return guard `rg0` proves, plus `attrs`. */
+export function xaAirLEmitCall1Attrs(fname: unknown, vargs: unknown, rg0: unknown, attrs: unknown, st: unknown): unknown {
+  const rfact = xaAirLRetguardFact(rg0);
+  const cargs = cons([sym("imm-sym"), fname], vargs);
+  if ((attrs === null)) {
+    if ((rfact === null)) {
+      return xaAirLEmit1("r", "val", "call", cargs, st);
+    } else {
+      return xaAirLEmit1Facts("r", "val", "call", cargs, [rfact], st);
+    }
+  } else if ((rfact === null)) {
+    return xaAirLEmit1Attrs("r", "val", "call", cargs, attrs, st);
+  } else {
+    const vr = xaAirLFreshValLoop("r", xaAirLStVid(st), xaAirLStUsed(st));
+    const vn = head(vr);
+    const ins = xaAirMkInst([[vn, "val"]], "call", cargs, [rfact], null, attrs);
+    return cons(vn, xaAirLStSetVidInst(st, tail(vr), ins));
+  }
+}
+
 /** Emit a direct single-value `call` whose result carries the fact its callee's return guard `rg0` proves. */
 export function xaAirLEmitCall1(fname: unknown, vargs: unknown, rg0: unknown, st: unknown): unknown {
-  const rfact = xaAirLRetguardFact(rg0);
-  if ((rfact === null)) {
-    return xaAirLEmit1("r", "val", "call", cons([sym("imm-sym"), fname], vargs), st);
-  } else {
-    return xaAirLEmit1Facts("r", "val", "call", cons([sym("imm-sym"), fname], vargs), [rfact], st);
-  }
+  return xaAirLEmitCall1Attrs(fname, vargs, rg0, null, st);
 }
 
 /** Key of the known-struct map entry proving that SSA value `v` is an exact boxed struct `(nf . tag)`. */

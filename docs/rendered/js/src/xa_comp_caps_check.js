@@ -2302,7 +2302,7 @@ function xaUqBuildTblLoop(ks, globs, funs, utbl) {
     return utbl;
   } else {
     const k = head(ks);
-    if (((al_len(k) >= 6n) && al_equal(al_sub(k, 0n, 5n), " ?xu "))) {
+    if (((al_len(k) >= 6n) && al_truthy(stringEqAt(k, 0n, " ?xu ")))) {
       const nm = al_sub(k, 5n, al_len(k));
       const vhit = xaSbGet(k, globs);
       const umask = ((vhit === null) ? 0n : tail(vhit));

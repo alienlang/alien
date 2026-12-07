@@ -5186,7 +5186,7 @@ func xaAirLBceParams(ps any, ge0s any, lenks any, groups any, acc any) any {
 // Extract function definitions and top-level forms from a compiler module (`cmod`), append `xa_main`,
 // and resolve return arities.
 func xaAirLScanCmod(cmod0 any, topFn any, extSigs any) any {
-	cmod := xaRecCmodAddPreds(xaRstlLowerCmod(cmod0))
+	cmod := xaBorCmodWithExt(xaRecCmodAddPreds(xaRstlLowerCmod(cmod0)))
 	tfn := func() any {
 		if (topFn == nil) {
 			return "xa_main"

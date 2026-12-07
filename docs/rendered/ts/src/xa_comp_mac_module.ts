@@ -4246,7 +4246,11 @@ export function xaTaMarkRefinedMetas(metas: unknown, names: unknown, acc: unknow
  * or nil, without rewriting the forms: sibling signature stubs that name a caller-defined alias expand with them.
  */
 export function xaTaOwnMetas(forms0: unknown, ifm: unknown): unknown {
-  return xaTaMarkRefinedMetas(xaTaOwnMetasD(xaRefDesugarIf(forms0, ifm), ifm), xaRefExportMarks(forms0, ifm), null);
+  if ((xaTaHasAliasP(forms0, null) === null)) {
+    return null;
+  } else {
+    return xaTaMarkRefinedMetas(xaTaOwnMetasD(xaRefDesugarIf(forms0, ifm), ifm), xaRefExportMarks(forms0, ifm), null);
+  }
 }
 
 /** Desugared worker of `xa-ta-own-metas`. */
