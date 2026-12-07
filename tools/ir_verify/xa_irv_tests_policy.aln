@@ -1050,15 +1050,65 @@
                    (values nil i (cat "V2 fuzz Family E failed Tier B seed=" (str i) " -> " m2))
                    (xav-pol-fuzz-loop (fx+ i 1) s1 rt-a rt-b)))))))))))
 
+;; Positive regressions for exact arity-1 runtime routines previously over-checked (f64_to_bits, bits_to_f64,
+;; sys_random_bytes).
+(def- xav-pol-pos-arity-cases () -> list
+  (list
+    (list "arity-pos-f64-to-bits-1" t
+      (xav-pol-fns-dump
+        (list (list "xfn_artp1" 0 80 t
+                (list (list 0 "xfn_artp1") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 9 "xfn_artp1h")
+                      (list 4 7 7) (list 9 "rt_b_f64_to_bits") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+              (list "xfn_artp1h" 0 80 t (list (list 0 "xfn_artp1h") (list 70 6 0) (list 4 0 7) (list 21))))))
+    (list "arity-pos-bits-to-f64-1" t
+      (xav-pol-fns-dump
+        (list (list "xfn_artp2" 0 80 t
+                (list (list 0 "xfn_artp2") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 9 "xfn_artp2h")
+                      (list 4 7 7) (list 9 "rt_b_bits_to_f64") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+              (list "xfn_artp2h" 0 80 t (list (list 0 "xfn_artp2h") (list 70 6 0) (list 70 8 0) (list 4 0 7) (list 21))))))
+    (list "arity-pos-sys-random-bytes-1" nil
+      (xav-pol-fns-dump
+        (list (list "xfn_artp3" 0 80 t
+                (list (list 0 "xfn_artp3") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 9 "xfn_artp3h")
+                      (list 4 7 7) (list 9 "rt_b_sys_random_bytes") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+              (list "xfn_artp3h" 0 80 t (list (list 0 "xfn_artp3h") (list 70 1 0) (list 4 0 7) (list 21))))))))
+
+;; Negative regressions for multi-arg runtime routines previously under-checked at arity 2 by broad prefix wildcards.
+(def- xav-pol-neg-arity-cases () -> list
+  (list
+    (list "arity-neg-strbuf-push-slice-arg4-frame" t
+      (xav-pol-dump "xfn_artn1" 0
+        (list (list 0 "xfn_artn1") (list 18 5) (list 1 5 4) (list 20 0) (list 14 1 5 -16) (list 4 7 7)
+              (list 4 6 7) (list 4 2 7) (list 9 "rt_b_strbuf_push_slice") (list 1 4 5) (list 19 5) (list 21)))
+      "frame pointer passed in rcx to rt_b_strbuf_push_slice")
+    (list "arity-neg-f64-vec-dot-sel-arg3-dead" t
+      (xav-pol-fns-dump
+        (list (list "xfn_artn2" 0 80 t
+                (list (list 0 "xfn_artn2") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 9 "xfn_artn2h")
+                      (list 4 7 7) (list 4 6 7) (list 9 "rt_b_f64_vec_dot_sel") (list 4 0 7) (list 1 4 5)
+                      (list 19 5) (list 21)))
+              (list "xfn_artn2h" 0 80 t (list (list 0 "xfn_artn2h") (list 70 2 0) (list 4 0 7) (list 21)))))
+      "call-clobbered register passed in rdx to rt_b_f64_vec_dot_sel")
+    (list "arity-neg-i64-vec-hash-sum-arg4-dead" t
+      (xav-pol-fns-dump
+        (list (list "xfn_artn3" 0 80 t
+                (list (list 0 "xfn_artn3") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 9 "xfn_artn3h")
+                      (list 4 7 7) (list 4 6 7) (list 4 2 7) (list 9 "rt_b_i64_vec_hash_sum") (list 4 0 7)
+                      (list 1 4 5) (list 19 5) (list 21)))
+              (list "xfn_artn3h" 0 80 t (list (list 0 "xfn_artn3h") (list 70 1 0) (list 4 0 7) (list 21)))))
+      "call-clobbered register passed in rcx to rt_b_i64_vec_hash_sum")))
+
 ;; Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
 ;; the 160-seed adversarial fuzzer).
 (def xav-run-v1-policy-tests ((rt-a list))
   (let ((rt-b (xav-make-rt-tables-opts t))
-        (poss (append (xav-pol-pos-cases) (append (xav-pol-pos-v2-cases) (xav-pol-pos-v3-cases))))
+        (poss (append (xav-pol-pos-cases)
+                (append (xav-pol-pos-v2-cases) (append (xav-pol-pos-v3-cases) (xav-pol-pos-arity-cases)))))
         (negs (append (xav-pol-neg-jtbl-cases)
                 (append (xav-pol-neg-call-cases)
                   (append (xav-pol-neg-v2-jtbl-cases)
-                    (append (xav-pol-neg-v2-policy-cases) (xav-pol-neg-v3-cases)))))))
+                    (append (xav-pol-neg-v2-policy-cases)
+                      (append (xav-pol-neg-v3-cases) (xav-pol-neg-arity-cases))))))))
     (bind (oku erru) (xav-run-rslots-ubnd-unit-tests rt-a)
       (if (null oku)
         (values nil 0 0 erru)
