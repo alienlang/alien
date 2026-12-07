@@ -1,8 +1,8 @@
 ;;; lib/dw/codec_nimble.aln -- Pure zero-C Nimble-compatible columnar & jagged stream codec
 ;;; 100% pure (--caps none --strict-types, 0 !dyn). Implements the ALNNMB1 in-memory stripe
 ;;; stream buffer format with Trivial, RLE, Dictionary, Delta (ZigZag varint), and FixedBitWidth
-;;; (1..32b) encodings, optional LZ4/ZSTD stream compression, NULL validity bitmaps, O(1)
-;;; stream-offset directory projection, and first-class jagged CSR (List<i64> / Map<i32, f32>)
+;;; (1..32b) encodings, optional LZ4/ZSTD stream compression, NULL validity bitmaps, directory-
+;;; indexed stream projection, and first-class jagged CSR (List<i64> / Map<i32, f32>)
 ;;; multi-stream layout for CPU DwTable and GPU PTX kernel direct consumption.
 
 (module dw.codec_nimble
@@ -182,7 +182,7 @@
       (let ((ok (not (fx= (fxand (fxshr (byte bs (fx+ off (fxshr i 3))) (fxand i 7)) 1) 0))))
         (decode-valid-bm-lp bs off (fx+ i 1) n (c/dw-valid-set bm i ok)))))
 
-  ;; Bijective ZigZag encoding mapping signed integers to non-negative integers.
+  ;; Bijective ZigZag encoding mapping signed integers (safe domain |x| <= 2^58 - 1) to non-negative integers.
   (def dw-nimble-zigzag-encode ((x i64)) -> i64
     (if (fx>= x 0)
       (fxshl x 1)
@@ -200,13 +200,15 @@
       (strbuf-push-byte! sb u)
       (push-uvarint! (strbuf-push-byte! sb (fxor (fxand u 127) 128)) (fxshr u 7))))
 
-  ;; Read an unsigned LEB128 varint (at most 9 bytes, < 2^59) from bs[pos..end).
+  ;; Read a canonical unsigned LEB128 varint (at most 9 bytes, < 2^59) from bs[pos..end).
   (def- read-uvarint-lp ((bs str) (pos i64) (end i64) (shift i64) (acc i64))
                         -> (res/Result (pair i64 i64) s/DwErr)
     (if (fx>= pos end)
       (res/Err (s/DwErrCorrupt "nimble: truncated varint"))
       (let ((b (byte bs pos)))
         (cond
+          ((and (fx> shift 0) (fx= b 0))
+           (res/Err (s/DwErrCorrupt "nimble: non-canonical varint")))
           ((fx= shift 56)
            (if (or (fx>= b 8) (not (fx= (fxand b 128) 0)))
              (res/Err (s/DwErrCorrupt "nimble: varint exceeds 59-bit safe range"))
@@ -278,7 +280,7 @@
       (bitpack-dec-lp bs base (fx+ i 1) n w
         (i64-vec-set dst i (bitpack-read-val bs base (fx* i w) w 0 0)))))
 
-  ;; Decode n unsigned fixed-width (1..32b) values from bs[base..end), verifying exact byte length.
+  ;; Decode n unsigned fixed-width (1..32b) values from bs[base..end), verifying bounds and exact byte length.
   (def dw-nimble-bitpack-decode ((bs str) (base i64) (end i64) (n i64) (w i64))
                                 -> (res/Result i64-vec s/DwErr)
     (cond
@@ -286,6 +288,8 @@
        (res/Err (s/DwErrCorrupt "nimble: invalid bitpack width (expected 1..32)")))
       ((or (fx< n 0) (fx> n (NIMBLE-MAX-ELEMS)))
        (res/Err (s/DwErrCorrupt "nimble: invalid bitpack element count")))
+      ((or (fx< base 0) (fx< end base) (fx> end (len bs)))
+       (res/Err (s/DwErrCorrupt "nimble: bitpack slice out of bounds")))
       (t
        (let ((need (fxshr (fx+ (fx* n w) 7) 3)))
          (if (not (fx= (fx- end base) need))
@@ -361,7 +365,7 @@
             (res/Ok dec)
             (res/Err (s/DwErrCorrupt "nimble: lz4 decoded len != uncomp_len"))))))
       ((fx= comp-tag (COMP-TAG-ZSTD))
-       (match (zstd/decompress-limits comp-bytes ulen 8388608)
+       (match (zstd/decompress-limits comp-bytes ulen (s/DW-MAX-COL-UNCOMP))
          ((res/Err e) (res/Err (s/DwErrCorrupt (cat "nimble: zstd decode failed: " e))))
          ((res/Ok dec)
           (if (fx= (len dec) ulen)
@@ -418,6 +422,13 @@
       ((fx>= i n) t)
       ((fx> (u8-vec-ref v i) 1) nil)
       (t (check-bool-vec v (fx+ i 1) n))))
+
+  ;; Validate every string in pvec vs[i..n) fits within DW-MAX-CELL-BYTES.
+  (def- check-str-vec ((vs (pvec str)) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx> (len (pvec-ref vs i)) (s/DW-MAX-CELL-BYTES)) nil)
+      (t (check-str-vec vs (fx+ i 1) n))))
 
   ;; Encode payload using EncTrivial (raw little-endian values or length-prefixed strings).
   (def- encode-trivial ((p NimbleStreamData)) -> (res/Result str s/DwErr)
@@ -479,6 +490,11 @@
            (res/Err (s/DwErrInvalidArg "nimble: bool value must be 0 or 1"))
            (let ((pr (enc-rle-lp p 0 n 0 (strbuf-new 64))))
              (res/Ok (cat (bytes-u32 (car pr)) (cdr pr))))))
+        ((NsStr d _)
+         (if (not (check-str-vec d 0 n))
+           (res/Err (s/DwErrValueTooLarge "nimble: string exceeds max cell size"))
+           (let ((pr (enc-rle-lp p 0 n 0 (strbuf-new 64))))
+             (res/Ok (cat (bytes-u32 (car pr)) (cdr pr))))))
         (_
          (let ((pr (enc-rle-lp p 0 n 0 (strbuf-new 64))))
            (res/Ok (cat (bytes-u32 (car pr)) (cdr pr))))))))
@@ -519,6 +535,10 @@
     (let ((n (payload-len p)))
       (match p
         ((NsBool _ _) (res/Err (s/DwErrUnsupported "nimble: EncDict not supported for bool")))
+        ((NsStr d _)
+         (if (not (check-str-vec d 0 n))
+           (res/Err (s/DwErrValueTooLarge "nimble: string exceeds max cell size"))
+           (enc-dict-lp p 0 n (make-map) 0 (strbuf-new 64) (i64-vec-make n 0))))
         (_ (enc-dict-lp p 0 n (make-map) 0 (strbuf-new 64) (i64-vec-make n 0))))))
 
   ;; Return integer element i from NsI32 or NsI64 payload.
@@ -879,15 +899,15 @@
               (res/result-map (narrow-i64->i32 vs 0 n (i32-vec-make n 0))
                 (lambda ((v i32-vec)) -> NimbleStreamData (NsI32 v bm))))))))))
 
-  ;; Decode one physical stream described by directory entry ent from stripe byte string bs.
-  (def- decode-stream-entry ((bs str) (ent NimbleDirEntry)) -> (res/Result NimbleStream s/DwErr)
+  ;; Decode one physical stream described by directory entry ent directly from stripe buffer buf.
+  (def- decode-stream-entry ((buf u8-vec) (ent NimbleDirEntry)) -> (res/Result NimbleStream s/DwErr)
     (let* ((off (nimbledirentry-payload-off ent))
            (clen (nimbledirentry-comp-len ent))
            (ulen (nimbledirentry-uncomp-len ent))
            (n (nimbledirentry-elem-count ent)))
-      (if (not (bounds-ok-p off clen (len bs)))
+      (if (not (bounds-ok-p off clen (u8-vec-len buf)))
         (res/Err (s/DwErrCorrupt "nimble: stream payload slice out of bounds"))
-        (match (decompress-payload (sub bs off (fx+ off clen)) (nimbledirentry-comp-tag ent) ulen)
+        (match (decompress-payload (bytes-from-tvec buf off clen) (nimbledirentry-comp-tag ent) ulen)
           ((res/Err e) (res/Err e))
           ((res/Ok raw)
            (let* ((has-nulls (nimbledirentry-has-nulls ent))
@@ -916,33 +936,41 @@
     (parent-col i64) (elem-count i64) (uncomp-len i64) (comp-bytes str))
 
   ;; Encode all stream specs in specs[i..ns) into staging parts.
-  (def- encode-specs-lp ((specs (pvec NimbleStreamSpec)) (i i64) (ns i64) (acc (list EncStreamPart)))
+  (def- encode-specs-lp ((num-rows i64) (specs (pvec NimbleStreamSpec)) (i i64) (ns i64) (acc (list EncStreamPart)))
                         -> (res/Result (list EncStreamPart) s/DwErr)
     (if (fx>= i ns)
       (res/Ok (reverse acc))
       (let* ((sp (pvec-ref specs i))
              (p (nimblestreamspec-payload sp))
-             (n (payload-len p)))
-        (if (or (fx< n 0) (fx> n (NIMBLE-MAX-ELEMS)))
-          (res/Err (s/DwErrValueTooLarge "nimble: stream element count exceeds cap"))
-          (match (encode-body p (nimblestreamspec-enc sp))
-            ((res/Err e) (res/Err e))
-            ((res/Ok epr)
-            (let* ((bm (payload-valid p)) (has-nulls (not (null bm)))
-                   (bm-short (if (null bm) nil (fx< (i64-vec-len bm) (c/dw-valid-words n)))))
-              (if bm-short
-                (res/Err (s/DwErrInvalidArg "nimble: validity bitmap shorter than elem_count"))
-                (let* ((bm-str (if has-nulls (encode-valid-bm-lp bm 0 (fxshr (fx+ n 7) 3) n (strbuf-new 32)) ""))
-                       (raw (if has-nulls (cat bm-str (cdr epr)) (cdr epr))))
-                  (if (fx> (len raw) (s/DW-MAX-COL-UNCOMP))
-                    (res/Err (s/DwErrValueTooLarge "nimble: stream uncompressed size exceeds 16 MiB cap"))
-                    (match (compress-payload raw (nimblestreamspec-comp sp))
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok cpr)
-                       (let* ((flags (fxor (if has-nulls 1 0) (fxshl (role->code (nimblestreamspec-role sp)) 1)))
-                              (part (make-encstreampart (payload-dtype p) (car epr) (car cpr) flags
-                                      (nimblestreamspec-parent-col sp) n (len raw) (cdr cpr))))
-                         (encode-specs-lp specs (fx+ i 1) ns (cons part acc)))))))))))))))
+             (n (payload-len p))
+             (pcol (nimblestreamspec-parent-col sp))
+             (role (nimblestreamspec-role sp)))
+        (cond
+          ((or (fx< n 0) (fx> n (NIMBLE-MAX-ELEMS)))
+           (res/Err (s/DwErrValueTooLarge "nimble: stream element count exceeds cap")))
+          ((or (fx< pcol 0) (fx> pcol 4294967295))
+           (res/Err (s/DwErrInvalidArg "nimble: parent-col out of u32 range")))
+          ((and (match role ((RoleFlat) t) (_ nil)) (not (fx= n num-rows)))
+           (res/Err (s/DwErrInvalidArg "nimble: RoleFlat stream elem_count != num-rows")))
+          (t
+           (match (encode-body p (nimblestreamspec-enc sp))
+             ((res/Err e) (res/Err e))
+             ((res/Ok epr)
+              (let* ((bm (payload-valid p)) (has-nulls (not (null bm)))
+                     (bm-short (if (null bm) nil (fx< (i64-vec-len bm) (c/dw-valid-words n)))))
+                (if bm-short
+                  (res/Err (s/DwErrInvalidArg "nimble: validity bitmap shorter than elem_count"))
+                  (let* ((bm-str (if has-nulls (encode-valid-bm-lp bm 0 (fxshr (fx+ n 7) 3) n (strbuf-new 32)) ""))
+                         (raw (if has-nulls (cat bm-str (cdr epr)) (cdr epr))))
+                    (if (fx> (len raw) (s/DW-MAX-COL-UNCOMP))
+                      (res/Err (s/DwErrValueTooLarge "nimble: stream uncompressed size exceeds 16 MiB cap"))
+                      (match (compress-payload raw (nimblestreamspec-comp sp))
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok cpr)
+                         (let* ((flags (fxor (if has-nulls 1 0) (fxshl (role->code role) 1)))
+                                (part (make-encstreampart (payload-dtype p) (car epr) (car cpr) flags
+                                        pcol n (len raw) (cdr cpr))))
+                           (encode-specs-lp num-rows specs (fx+ i 1) ns (cons part acc))))))))))))))))
 
   ;; Serialize 32-byte directory entries for parts starting at payload byte offset cur-off.
   (def- write-dir-lp ((parts (list EncStreamPart)) (cur-off i64) (sb !strbuf)) -> !strbuf
@@ -979,7 +1007,7 @@
         ((fx> ns (NIMBLE-MAX-STREAMS))
          (res/Err (s/DwErrValueTooLarge "nimble: stream count exceeds 4096 cap")))
         (t
-         (match (encode-specs-lp specs 0 ns nil)
+         (match (encode-specs-lp num-rows specs 0 ns nil)
            ((res/Err e) (res/Err e))
            ((res/Ok parts)
             (let* ((dir-off (NIMBLE-HDR-BYTES))
@@ -996,16 +1024,17 @@
                 (res/Err (s/DwErrValueTooLarge "nimble: encoded stripe exceeds 64 MiB cap"))
                 (res/Ok (u8-vec-copy-str (u8-vec-make (len out-str) 0) 0 out-str))))))))))
 
-  ;; Parse and validate all ns 32-byte directory entries from bs[off..).
-  (def- read-dir-lp ((bs str) (off i64) (i i64) (ns i64) (total i64) (acc (pvec NimbleDirEntry)))
+  ;; Parse and validate all ns 32-byte directory entries from dir-bs[off..).
+  (def- read-dir-lp ((dir-bs str) (off i64) (i i64) (ns i64) (nrows i64) (dir-off i64) (dir-end i64)
+                     (total i64) (acc (pvec NimbleDirEntry)))
                     -> (res/Result (pvec NimbleDirEntry) s/DwErr)
     (if (fx>= i ns) (res/Ok acc)
-      (let* ((dtype (byte bs off)) (etag (byte bs (fx+ off 1)))
-             (ctag (byte bs (fx+ off 2))) (flags (byte bs (fx+ off 3)))
-             (pcol (bytes-u32-at bs (fx+ off 4))) (ecnt (bytes-u32-at bs (fx+ off 8)))
-             (poff (bytes-u32-at bs (fx+ off 12))) (clen (bytes-u32-at bs (fx+ off 16)))
-             (ulen (bytes-u32-at bs (fx+ off 20))) (res0 (bytes-u32-at bs (fx+ off 24)))
-             (res1 (bytes-u32-at bs (fx+ off 28))))
+      (let* ((dtype (byte dir-bs off)) (etag (byte dir-bs (fx+ off 1)))
+             (ctag (byte dir-bs (fx+ off 2))) (flags (byte dir-bs (fx+ off 3)))
+             (pcol (bytes-u32-at dir-bs (fx+ off 4))) (ecnt (bytes-u32-at dir-bs (fx+ off 8)))
+             (poff (bytes-u32-at dir-bs (fx+ off 12))) (clen (bytes-u32-at dir-bs (fx+ off 16)))
+             (ulen (bytes-u32-at dir-bs (fx+ off 20))) (res0 (bytes-u32-at dir-bs (fx+ off 24)))
+             (res1 (bytes-u32-at dir-bs (fx+ off 28))))
         (cond
           ((not (fx= (fxand flags 240) 0)) (res/Err (s/DwErrCorrupt "nimble: reserved stream flags non-zero")))
           ((or (not (fx= res0 0)) (not (fx= res1 0))) (res/Err (s/DwErrCorrupt "nimble: reserved directory words non-zero")))
@@ -1013,25 +1042,29 @@
           ((fx> ulen (s/DW-MAX-COL-UNCOMP)) (res/Err (s/DwErrCorrupt "nimble: stream uncomp_len exceeds cap")))
           ((or (fx< poff (NIMBLE-HDR-BYTES)) (not (bounds-ok-p poff clen total)))
            (res/Err (s/DwErrCorrupt "nimble: stream payload offset/length out of bounds")))
+          ((and (fx> clen 0) (fx< poff dir-end) (fx> (fx+ poff clen) dir-off))
+           (res/Err (s/DwErrCorrupt "nimble: stream payload overlaps directory")))
           (t (match (code->role (fxand (fxshr flags 1) 7))
                ((res/Err e) (res/Err e))
                ((res/Ok role)
-                (read-dir-lp bs (fx+ off (NIMBLE-DIR-ENTRY-BYTES)) (fx+ i 1) ns total
-                  (pvec-push acc (make-nimbledirentry i dtype etag ctag (not (fx= (fxand flags 1) 0))
-                                   role pcol ecnt poff clen ulen))))))))))
+                (if (and (match role ((RoleFlat) t) (_ nil)) (not (fx= ecnt nrows)))
+                  (res/Err (s/DwErrCorrupt "nimble: RoleFlat stream elem_count != stripe num_rows"))
+                  (read-dir-lp dir-bs (fx+ off (NIMBLE-DIR-ENTRY-BYTES)) (fx+ i 1) ns nrows dir-off dir-end total
+                    (pvec-push acc (make-nimbledirentry i dtype etag ctag (not (fx= (fxand flags 1) 0))
+                                     role pcol ecnt poff clen ulen)))))))))))
 
-  ;; Validate stripe header and parse stream directory in O(num_streams) without decompressing payloads.
+  ;; Validate stripe header and parse stream directory in O(num_streams) without copying or decompressing payloads.
   (def dw-nimble-read-directory ((buf u8-vec)) -> (res/Result (pair i64 (pvec NimbleDirEntry)) s/DwErr)
     (let ((total (u8-vec-len buf)))
       (cond
         ((fx> total (s/DW-MAX-STRIPE-ENC)) (res/Err (s/DwErrCorrupt "nimble: stripe exceeds 64 MiB cap")))
         ((fx< total (NIMBLE-HDR-BYTES)) (res/Err (s/DwErrCorrupt "nimble: truncated stripe header")))
         (t
-         (let ((bs (bytes-from-tvec buf 0 total)))
-           (if (not (equal (sub bs 0 8) (NIMBLE-MAGIC)))
+         (let ((hdr (bytes-from-tvec buf 0 (NIMBLE-HDR-BYTES))))
+           (if (not (equal (sub hdr 0 8) (NIMBLE-MAGIC)))
              (res/Err (s/DwErrCorrupt "nimble: invalid ALNNMB1 magic or version"))
-             (let* ((ns (bytes-u32-at bs 8)) (nrows (bytes-u32-at bs 12))
-                    (dir-off (bytes-u32-at bs 16)) (hflags (bytes-u32-at bs 20))
+             (let* ((ns (bytes-u32-at hdr 8)) (nrows (bytes-u32-at hdr 12))
+                    (dir-off (bytes-u32-at hdr 16)) (hflags (bytes-u32-at hdr 20))
                     (dir-bytes (fx* ns (NIMBLE-DIR-ENTRY-BYTES))))
                (cond
                  ((not (fx= hflags 0)) (res/Err (s/DwErrCorrupt "nimble: reserved header flags non-zero")))
@@ -1039,37 +1072,37 @@
                  ((fx> nrows (NIMBLE-MAX-ELEMS)) (res/Err (s/DwErrCorrupt "nimble: stripe row count exceeds cap")))
                  ((or (fx< dir-off (NIMBLE-HDR-BYTES)) (not (bounds-ok-p dir-off dir-bytes total)))
                   (res/Err (s/DwErrCorrupt "nimble: stream directory out of bounds")))
-                 (t (res/result-map (read-dir-lp bs dir-off 0 ns total (pvec-empty))
-                      (lambda ((dirs (pvec NimbleDirEntry))) -> (pair i64 (pvec NimbleDirEntry)) (cons nrows dirs))))))))))))
+                 (t (let ((dir-bs (bytes-from-tvec buf dir-off dir-bytes)))
+                      (res/result-map (read-dir-lp dir-bs 0 0 ns nrows dir-off (fx+ dir-off dir-bytes) total (pvec-empty))
+                        (lambda ((dirs (pvec NimbleDirEntry))) -> (pair i64 (pvec NimbleDirEntry)) (cons nrows dirs)))))))))))))
 
-  ;; Extract raw compressed bytes of one stream in O(1) for GPU PTX kernels or zero-repack handoff.
+  ;; Copy raw compressed bytes of one stream (O(comp_len) slice using O(1) directory offset) for GPU/zero-repack handoff.
   (def dw-nimble-stream-slice ((buf u8-vec) (ent NimbleDirEntry)) -> (res/Result u8-vec s/DwErr)
     (let ((off (nimbledirentry-payload-off ent)) (clen (nimbledirentry-comp-len ent)))
       (if (not (bounds-ok-p off clen (u8-vec-len buf)))
         (res/Err (s/DwErrCorrupt "nimble: stream slice out of bounds"))
         (res/Ok (u8-vec-copy-str (u8-vec-make clen 0) 0 (bytes-from-tvec buf off clen))))))
 
-  ;; Decode only the requested stream indices from stripe byte string bs using directory dirs.
-  (def- decode-proj-lp ((bs str) (dirs (pvec NimbleDirEntry)) (idxs (pvec i64)) (i i64) (k i64)
+  ;; Decode only the requested stream indices directly from stripe buffer buf using directory dirs.
+  (def- decode-proj-lp ((buf u8-vec) (dirs (pvec NimbleDirEntry)) (idxs (pvec i64)) (i i64) (k i64)
                         (ns i64) (acc (pvec NimbleStream))) -> (res/Result (pvec NimbleStream) s/DwErr)
     (if (fx>= i k)
       (res/Ok acc)
       (let ((si (pvec-ref idxs i)))
         (if (or (fx< si 0) (fx>= si ns))
           (res/Err (s/DwErrInvalidArg "nimble: projected stream index out of bounds"))
-          (match (decode-stream-entry bs (pvec-ref dirs si))
+          (match (decode-stream-entry buf (pvec-ref dirs si))
             ((res/Err e) (res/Err e))
-            ((res/Ok st) (decode-proj-lp bs dirs idxs (fx+ i 1) k ns (pvec-push acc st))))))))
+            ((res/Ok st) (decode-proj-lp buf dirs idxs (fx+ i 1) k ns (pvec-push acc st))))))))
 
-  ;; Decode ONLY the requested stream indices from an in-memory ALNNMB1 stripe buffer in O(k).
+  ;; Decode ONLY the requested stream indices from an ALNNMB1 stripe buffer without touching unrequested payloads.
   (def dw-nimble-decode-projected ((buf u8-vec) (stream-indices (pvec i64)))
                                   -> (res/Result NimbleStripe s/DwErr)
     (match (dw-nimble-read-directory buf)
       ((res/Err e) (res/Err e))
       ((res/Ok pr)
-       (let* ((nrows (car pr)) (dirs (cdr pr)) (ns (pvec-len dirs))
-              (bs (bytes-from-tvec buf 0 (u8-vec-len buf))))
-         (res/result-map (decode-proj-lp bs dirs stream-indices 0 (pvec-len stream-indices) ns (pvec-empty))
+       (let* ((nrows (car pr)) (dirs (cdr pr)) (ns (pvec-len dirs)))
+         (res/result-map (decode-proj-lp buf dirs stream-indices 0 (pvec-len stream-indices) ns (pvec-empty))
            (lambda ((streams (pvec NimbleStream))) -> NimbleStripe (make-nimblestripe nrows ns streams)))))))
 
   ;; Build identity index vector [0, 1, ..., n-1] for full stripe decode.
@@ -1081,9 +1114,8 @@
     (match (dw-nimble-read-directory buf)
       ((res/Err e) (res/Err e))
       ((res/Ok pr)
-       (let* ((nrows (car pr)) (dirs (cdr pr)) (ns (pvec-len dirs))
-              (bs (bytes-from-tvec buf 0 (u8-vec-len buf))))
-         (res/result-map (decode-proj-lp bs dirs (iota-pvec 0 ns (pvec-empty)) 0 ns ns (pvec-empty))
+       (let* ((nrows (car pr)) (dirs (cdr pr)) (ns (pvec-len dirs)))
+         (res/result-map (decode-proj-lp buf dirs (iota-pvec 0 ns (pvec-empty)) 0 ns ns (pvec-empty))
            (lambda ((streams (pvec NimbleStream))) -> NimbleStripe (make-nimblestripe nrows ns streams)))))))
 
   ;; ---------------------------------------------------------------------------
@@ -1176,6 +1208,11 @@
          (_ (res/Err (s/DwErrTypeError "nimble: expected NsI32 keys stream for weighted map")))))
       (_ (res/Err (s/DwErrTypeError "nimble: expected NsI32 lengths stream for weighted map")))))
 
+  ;; Extract strings from ChunkStrView offsets/bytes into a pvec of strings.
+  (def- str-view->pvec-lp ((offs i64-vec) (bs str) (i i64) (n i64) (acc (pvec str))) -> (pvec str)
+    (if (fx>= i n) acc
+      (str-view->pvec-lp offs bs (fx+ i 1) n (pvec-push acc (sub bs (i64-vec-ref offs i) (i64-vec-ref offs (fx+ i 1)))))))
+
   ;; Convert a DwColChunk (flat numeric/bool/string or ChunkListI64) into NimbleStreamSpec list.
   (def dw-nimble-from-dw-col-chunk ((col-idx i64) (col c/DwColChunk) (enc NimbleEncoding) (comp NimbleComp))
                                    -> (res/Result (list NimbleStreamSpec) s/DwErr)
@@ -1185,16 +1222,22 @@
       ((c/ChunkF32 d bm) (res/Ok (list (make-nimblestreamspec col-idx (RoleFlat) enc comp (NsF32 d bm)))))
       ((c/ChunkF64 d bm) (res/Ok (list (make-nimblestreamspec col-idx (RoleFlat) enc comp (NsF64 d bm)))))
       ((c/ChunkBool d bm) (res/Ok (list (make-nimblestreamspec col-idx (RoleFlat) enc comp (NsBool d bm)))))
+      ((c/ChunkStrView offs bs _ bm)
+       (let ((vs (str-view->pvec-lp offs bs 0 (fx- (i64-vec-len offs) 1) (pvec-empty))))
+         (res/Ok (list (make-nimblestreamspec col-idx (RoleFlat) enc comp (NsStr vs bm))))))
       ((c/ChunkListI64 offs vals bm)
        (dw-nimble-jagged-list-streams col-idx (make-nimblejaggedlist offs vals bm) enc enc comp))
       (_ (res/Err (s/DwErrUnsupported "nimble: DwColChunk variant not directly mapped")))))
 
-  ;; Convert a decoded flat NimbleStream back into a DwColChunk.
+  ;; Convert a decoded RoleFlat NimbleStream back into a DwColChunk.
   (def dw-nimble-to-dw-col-chunk ((st NimbleStream)) -> (res/Result c/DwColChunk s/DwErr)
-    (match (nimblestream-payload st)
-      ((NsI32 d bm) (res/Ok (c/ChunkI32 d bm)))
-      ((NsI64 d bm) (res/Ok (c/ChunkI64 d bm)))
-      ((NsF32 d bm) (res/Ok (c/ChunkF32 d bm)))
-      ((NsF64 d bm) (res/Ok (c/ChunkF64 d bm)))
-      ((NsBool d bm) (res/Ok (c/ChunkBool d bm)))
-      ((NsStr vs bm) (res/Ok (c/dw-col-make-str-view vs bm))))))
+    (match (nimbledirentry-role (nimblestream-meta st))
+      ((RoleFlat)
+       (match (nimblestream-payload st)
+         ((NsI32 d bm) (res/Ok (c/ChunkI32 d bm)))
+         ((NsI64 d bm) (res/Ok (c/ChunkI64 d bm)))
+         ((NsF32 d bm) (res/Ok (c/ChunkF32 d bm)))
+         ((NsF64 d bm) (res/Ok (c/ChunkF64 d bm)))
+         ((NsBool d bm) (res/Ok (c/ChunkBool d bm)))
+         ((NsStr vs bm) (res/Ok (c/dw-col-make-str-view vs bm)))))
+      (_ (res/Err (s/DwErrTypeError "nimble: dw-nimble-to-dw-col-chunk requires RoleFlat stream"))))))

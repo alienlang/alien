@@ -297,14 +297,76 @@
       ;; OOB projection index MUST fail
       (assert-err (nb/dw-nimble-decode-projected buf (pvec-push (pvec-empty) 6)) "proj OOB idx 6")
       (assert-err (nb/dw-nimble-decode-projected buf (pvec-push (pvec-empty) -1)) "proj OOB idx -1"))
-    ;; DwColChunk bridge round-trip (ChunkListI64 + ChunkI64)
+    ;; DwColChunk bridge round-trip (ChunkListI64 + ChunkStrView + non-flat rejection)
     (let* ((chk-specs (unwrap-ok (nb/dw-nimble-from-dw-col-chunk 0 (c/ChunkListI64 j-offs j-vals j-bm) (nb/EncDelta) (nb/CompNone)) "from chunk"))
            (cbuf (unwrap-ok (nb/dw-nimble-encode-stripe 4 (pvec-append-list (pvec-empty) chk-specs)) "enc chunk"))
            (cdec (unwrap-ok (nb/dw-nimble-decode-stripe cbuf) "dec chunk"))
            (jl3 (unwrap-ok (nb/dw-nimble-reconstruct-jagged-list (pvec-ref (nb/nimblestripe-streams cdec) 0)
-                                                                 (pvec-ref (nb/nimblestripe-streams cdec) 1)) "recon chunk")))
-      (assert-true (i64-vec-eq (nb/nimblejaggedlist-values jl3) j-vals) "dw-col-chunk bridge eq"))
+                                                                 (pvec-ref (nb/nimblestripe-streams cdec) 1)) "recon chunk"))
+           (sv-in (c/dw-col-make-str-view (pvec-push (pvec-push (pvec-empty) "foo") "bar") nil))
+           (sv-specs (unwrap-ok (nb/dw-nimble-from-dw-col-chunk 0 sv-in (nb/EncDict) (nb/CompNone)) "from strview"))
+           (sv-buf (unwrap-ok (nb/dw-nimble-encode-stripe 2 (pvec-append-list (pvec-empty) sv-specs)) "enc strview"))
+           (sv-dec (unwrap-ok (nb/dw-nimble-decode-stripe sv-buf) "dec strview"))
+           (sv-out (unwrap-ok (nb/dw-nimble-to-dw-col-chunk (pvec-ref (nb/nimblestripe-streams sv-dec) 0)) "to strview")))
+      (assert-true (i64-vec-eq (nb/nimblejaggedlist-values jl3) j-vals) "dw-col-chunk bridge eq")
+      (assert-true (match sv-out ((c/ChunkStrView offs bs _ _) (equal (sub bs (i64-vec-ref offs 1) (i64-vec-ref offs 2)) "bar")) (_ nil)) "strview roundtrip eq")
+      (assert-err (nb/dw-nimble-to-dw-col-chunk (pvec-ref (nb/nimblestripe-streams cdec) 0)) "to-dw-col-chunk rejects RoleJaggedLengths"))
     t))
+
+;; Repeat a single byte n times via doubling (for large stream/cell boundary tests).
+(def- repeat-byte-lp ((chunk str) (need i64) (acc !strbuf)) -> str
+  (if (fx<= need 0)
+    (strbuf-to-str acc)
+    (let ((cl (len chunk)))
+      (if (fx>= need cl)
+        (repeat-byte-lp (cat chunk chunk) (fx- need cl) (strbuf-push-str! acc chunk))
+        (strbuf-to-str (strbuf-push-slice! acc chunk 0 need))))))
+
+;; Regression tests for Fix Round 2: >8 MiB ZSTD, >4 MiB cell limit in RLE/Dict, bitpack OOB,
+;; NaN/-0.0 bit preservation, parent-col/RoleFlat/overlap/non-canonical varint guards.
+(def- test-regressions-r2 () -> bool
+  ;; 1. HIGH: >8 MiB ZSTD stream (3 x 3 MiB strings = ~9 MiB uncompressed, compresses via RLE blocks)
+  (let* ((s3m (repeat-byte-lp "A" 3145728 (strbuf-new 3145728)))
+         (v9m (pvec-push (pvec-push (pvec-push (pvec-empty) s3m) s3m) s3m))
+         (spec9 (nb/make-nimblestreamspec 0 (nb/RoleFlat) (nb/EncTrivial) (nb/CompZstd) (nb/NsStr v9m nil)))
+         (buf9 (unwrap-ok (nb/dw-nimble-encode-stripe 3 (pvec-push (pvec-empty) spec9)) "enc 9MiB zstd"))
+         (dec9 (unwrap-ok (nb/dw-nimble-decode-stripe buf9) "dec 9MiB zstd")))
+    (match (nb/nimblestream-payload (pvec-ref (nb/nimblestripe-streams dec9) 0))
+      ((nb/NsStr vs _) (assert-true (and (fx= (pvec-len vs) 3) (fx= (len (pvec-ref vs 2)) 3145728)) "9MiB zstd roundtrip"))
+      (_ (assert-true nil "9MiB zstd expected NsStr"))))
+  ;; 2. MEDIUM: >4 MiB string rejected at encode time for EncTrivial, EncRle, and EncDict
+  (let* ((s5m (repeat-byte-lp "B" 5242880 (strbuf-new 5242880)))
+         (v5m (pvec-push (pvec-empty) s5m)))
+    (assert-err (nb/dw-nimble-encode-stripe 1 (pvec-push (pvec-empty) (nb/make-nimblestreamspec 0 (nb/RoleFlat) (nb/EncTrivial) (nb/CompNone) (nb/NsStr v5m nil)))) "5MiB str trivial")
+    (assert-err (nb/dw-nimble-encode-stripe 1 (pvec-push (pvec-empty) (nb/make-nimblestreamspec 0 (nb/RoleFlat) (nb/EncRle) (nb/CompNone) (nb/NsStr v5m nil)))) "5MiB str rle")
+    (assert-err (nb/dw-nimble-encode-stripe 1 (pvec-push (pvec-empty) (nb/make-nimblestreamspec 0 (nb/RoleFlat) (nb/EncDict) (nb/CompNone) (nb/NsStr v5m nil)))) "5MiB str dict"))
+  ;; 3. MEDIUM: Public dw-nimble-bitpack-decode OOB base/end returns Err (no crash)
+  (assert-err (nb/dw-nimble-bitpack-decode "ab" 1000 1008 8 8) "bitpack OOB base/end")
+  (assert-err (nb/dw-nimble-bitpack-decode "ab" -1 0 0 8) "bitpack negative base")
+  (assert-err (nb/dw-nimble-bitpack-decode "ab" 2 1 0 8) "bitpack end < base")
+  ;; 4. NaN and -0.0 vs +0.0 bit-exact preservation through EncRle and EncDict
+  (let* ((nan-v (f64/ 0.0 0.0))
+         (neg0 (f64- 0.0 0.0))
+         (neg0-real (f64* -1.0 0.0))
+         (vf64 (f64-vec-from-list (list neg0 neg0-real neg0-real nan-v nan-v 1.5))))
+    (check-single-rt 6 (nb/NsF64 vf64 nil) (nb/EncRle) (nb/CompNone) "f64-nan-neg0-rle")
+    (check-single-rt 6 (nb/NsF64 vf64 nil) (nb/EncDict) (nb/CompNone) "f64-nan-neg0-dict"))
+  ;; 5. Near-DELTA-LIM roundtrip, negative i32 bitpack rejection, parent-col & RoleFlat guards
+  (let ((near-lim (i64-vec-from-list (list 288230376151711740 288230376151711743 -288230376151711743))))
+    (check-single-rt 2 (nb/NsI64 (i64-vec-from-list (list 288230376151711740 288230376151711743)) nil) (nb/EncDelta) (nb/CompNone) "delta-near-lim")
+    (assert-err (nb/dw-nimble-encode-stripe 3 (pvec-push (pvec-empty) (nb/make-nimblestreamspec 0 (nb/RoleFlat) (nb/EncDelta) (nb/CompNone) (nb/NsI64 near-lim nil)))) "delta step > DELTA-LIM"))
+  (assert-err (nb/dw-nimble-encode-stripe 2 (pvec-push (pvec-empty) (nb/make-nimblestreamspec 0 (nb/RoleFlat) (nb/EncBitPack 8) (nb/CompNone) (nb/NsI32 (i32-vec-from-list (list 1 -1)) nil)))) "bitpack neg i32")
+  (assert-err (nb/dw-nimble-encode-stripe 1 (pvec-push (pvec-empty) (nb/make-nimblestreamspec -1 (nb/RoleFlat) (nb/EncTrivial) (nb/CompNone) (nb/NsI64 (i64-vec-from-list (list 1)) nil)))) "neg parent-col")
+  (assert-err (nb/dw-nimble-encode-stripe 5 (pvec-push (pvec-empty) (nb/make-nimblestreamspec 0 (nb/RoleFlat) (nb/EncTrivial) (nb/CompNone) (nb/NsI64 (i64-vec-from-list (list 1 2)) nil)))) "flat elem_count != nrows")
+  ;; 6. Non-canonical varint (0x80 0x00) rejected on decode & payload overlapping directory rejected
+  (let* ((b1 (check-single-rt 1 (nb/NsI64 (i64-vec-from-list (list 0)) nil) (nb/EncDelta) (nb/CompNone) "delta-zero"))
+         ;; Replace 1-byte [0x00] payload with 2-byte non-canonical [0x80 0x00] and update comp_len/uncomp_len to 2
+         (b2 (buf-set-u32 (buf-set-u32 (buf-set-byte (buf-append b1 (bytes-byte 0)) 56 128) 40 2) 44 2))
+         ;; Point payload_off into directory (offset 32)
+         (b-ov (buf-set-u32 b1 36 32)))
+    (assert-err (nb/dw-nimble-decode-stripe b2) "non-canonical varint")
+    (assert-err (nb/dw-nimble-decode-stripe b-ov) "payload overlaps directory"))
+  t)
 
 ;; ---------------------------------------------------------------------------
 ;; Test 10: Targeted Adversarial Checks + 500-Mutant Malformed-Buffer Fuzz
@@ -415,6 +477,7 @@
   (test-zigzag-lp -500 500)
   (test-nulls-and-empty)
   (test-jagged-and-projection)
+  (test-regressions-r2)
   (let* ((b-rle (check-single-rt 60 (nb/NsI64 (mk-rle-i64 0 60 (i64-vec-make 60 0)) nil) (nb/EncRle) (nb/CompNone) "corp-rle"))
          (b-dict (check-single-rt 60 (nb/NsStr (mk-str-sample 0 60 (pvec-empty)) nil) (nb/EncDict) (nb/CompNone) "corp-dict"))
          (b-bp (check-single-rt 60 (nb/NsI64 (mk-bp-i64 0 60 255 (i64-vec-make 60 0)) nil) (nb/EncBitPack 8) (nb/CompNone) "corp-bp"))
