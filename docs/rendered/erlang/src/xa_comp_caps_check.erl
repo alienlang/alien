@@ -1670,6 +1670,7 @@ xa_uq_eval_setq(Args, Env, Dead, Uid, Kstk, State) ->
             case is_atom(V) of
                 true -> Vn = al_str(V),
                 Hit = xa_avl_get(Vn, xa_uq_env_vars(Env)),
+                _Pchk = xa_borp_chk_setq(Vn, Hit, Kstk),
                 case ((xa_uq_env_adepth(Env) > 0) andalso
                     ((Hit =:= nil orelse Hit =:= []) orelse (al_nth(2, al_cdr(Hit)) < xa_uq_env_adepth(Env)))) of
                     true -> error("with-arena forbids mutating outer/global state");
@@ -1780,134 +1781,137 @@ xa_uq_eval_call(Hn, Args, BorrowP, Env, Dead, Uid, Kstk, State) ->
                 true -> xa_uq_eval_ro_args(Args, Env, Dead, Uid, Kstk, State);
                 false -> xa_uq_eval_fn_args(Args, 0, nil, Hn, Env, Dead, Uid, al_cons(['ret-shared'], Kstk), State)
             end;
-            false -> case ((Hn =:= "__xa_par_run") orelse (Hn =:= "__xa_future")) of
-                true -> xa_uq_eval_fn_args(Args, 0, nil, Hn, Env, Dead, Uid, al_cons(['ret-shared'], Kstk), State);
-                false -> IsBi = xa_bi_alias_p(Hn),
-                Bhn = case al_truthy(IsBi) of
-                    true -> xa_bi_name(Hn);
-                    false -> Hn
-                end,
-                Vars = xa_uq_env_vars(Env),
-                Funs = al_nth(0, State),
-                case ((IsBi =:= nil orelse IsBi =:= []) andalso (not al_null(xa_sb_has_p(Hn, Vars)))) of
-                    true ->
-                        _Chk = xa_uq_sym_readable_ent(Hn, nil, Env, Dead),
-                        xa_uq_eval_fn_args(Args, 0, nil, Bhn, Env, Dead, Uid, al_cons(['ret-shared'], Kstk), State);
-                    false ->
-                        Stypes = xa_nth_safe(4, State),
-                        case (((Bhn =:= "map-get-or") orelse (Bhn =:= "get-or") orelse (Bhn =:= "vec-get-or")) andalso
-                            (xa_list_len(Args) =:= 3) andalso
-                            (al_truthy(IsBi) orelse
-                                (Stypes =:= nil orelse Stypes =:= []) orelse
-                                al_null(xa_sb_get_val((" ?user_std:" ++ Bhn), Stypes)))) of
-                            true ->
-                                RoPair = [al_nth(0, Args), al_nth(1, Args)],
-                                Bs = xa_uq_collect_ro_borrows(RoPair, Env, nil),
-                                K1 = al_cons(['ret-shared'], Kstk),
-                                K2 = case (Bs =:= nil orelse Bs =:= []) of
-                                    true -> K1;
-                                    false -> al_cons(['chk-borrows', Bs], K1)
-                                end,
-                                xa_uq_eval_ro_args_loop(
-                                    RoPair,
-                                    Env,
-                                    Dead,
-                                    Uid,
-                                    al_cons(['call-arg', nil, [al_nth(2, Args)], 2, nil, Bhn, Env], K2),
-                                    State
-                                );
-                            false ->
-                                Frec = case al_truthy(IsBi) of
-                                    true -> nil;
-                                    false ->
-                                        Fh0 = xa_sb_get_val(Hn, Funs),
-                                        case (Fh0 =:= nil orelse Fh0 =:= []) of
-                                            true -> xa_sb_get_val(string:lowercase(Hn), Funs);
-                                            false -> Fh0
-                                        end
-                                end,
-                                case (not (Frec =:= nil orelse Frec =:= [])) of
-                                    true ->
-                                        Utbl = al_nth(1, State),
-                                        Uhit = xa_uq_utbl_get(Hn, Utbl),
-                                        Pu = case ((Uhit =:= nil orelse Uhit =:= []) orelse al_null(al_cdr(Uhit))) of
-                                            true -> nil;
-                                            false -> al_car(al_cdr(Uhit))
-                                        end,
-                                        Ru = case ((Uhit =:= nil orelse Uhit =:= []) orelse al_null(al_cdr(Uhit))) of
-                                            true -> nil;
-                                            false -> al_cdr(al_cdr(Uhit))
-                                        end,
-                                        Bs_1 = xa_bor_collect_lent(Args, Pu, Env, nil),
-                                        K1_1 = al_cons(['ret-fn', Ru], Kstk),
-                                        xa_uq_eval_fn_args(
-                                            Args,
-                                            0,
-                                            Pu,
-                                            Hn,
-                                            Env,
-                                            Dead,
-                                            Uid,
-                                            case (Bs_1 =:= nil orelse Bs_1 =:= []) of
-                                                true -> K1_1;
-                                                false -> al_cons(['chk-borrows', Bs_1], K1_1)
+            false -> case ((Hn =:= "__xa_par_run") andalso al_truthy(xa_borp_shape_p(Args))) of
+                true -> xa_borp_eval(Args, Env, Dead, Uid, Kstk, State);
+                false -> case ((Hn =:= "__xa_par_run") orelse (Hn =:= "__xa_future")) of
+                    true -> xa_uq_eval_fn_args(Args, 0, nil, Hn, Env, Dead, Uid, al_cons(['ret-shared'], Kstk), State);
+                    false -> IsBi = xa_bi_alias_p(Hn),
+                    Bhn = case al_truthy(IsBi) of
+                        true -> xa_bi_name(Hn);
+                        false -> Hn
+                    end,
+                    Vars = xa_uq_env_vars(Env),
+                    Funs = al_nth(0, State),
+                    case ((IsBi =:= nil orelse IsBi =:= []) andalso (not al_null(xa_sb_has_p(Hn, Vars)))) of
+                        true ->
+                            _Chk = xa_uq_sym_readable_ent(Hn, nil, Env, Dead),
+                            xa_uq_eval_fn_args(Args, 0, nil, Bhn, Env, Dead, Uid, al_cons(['ret-shared'], Kstk), State);
+                        false ->
+                            Stypes = xa_nth_safe(4, State),
+                            case (((Bhn =:= "map-get-or") orelse (Bhn =:= "get-or") orelse (Bhn =:= "vec-get-or")) andalso
+                                (xa_list_len(Args) =:= 3) andalso
+                                (al_truthy(IsBi) orelse
+                                    (Stypes =:= nil orelse Stypes =:= []) orelse
+                                    al_null(xa_sb_get_val((" ?user_std:" ++ Bhn), Stypes)))) of
+                                true ->
+                                    RoPair = [al_nth(0, Args), al_nth(1, Args)],
+                                    Bs = xa_uq_collect_ro_borrows(RoPair, Env, nil),
+                                    K1 = al_cons(['ret-shared'], Kstk),
+                                    K2 = case (Bs =:= nil orelse Bs =:= []) of
+                                        true -> K1;
+                                        false -> al_cons(['chk-borrows', Bs], K1)
+                                    end,
+                                    xa_uq_eval_ro_args_loop(
+                                        RoPair,
+                                        Env,
+                                        Dead,
+                                        Uid,
+                                        al_cons(['call-arg', nil, [al_nth(2, Args)], 2, nil, Bhn, Env], K2),
+                                        State
+                                    );
+                                false ->
+                                    Frec = case al_truthy(IsBi) of
+                                        true -> nil;
+                                        false ->
+                                            Fh0 = xa_sb_get_val(Hn, Funs),
+                                            case (Fh0 =:= nil orelse Fh0 =:= []) of
+                                                true -> xa_sb_get_val(string:lowercase(Hn), Funs);
+                                                false -> Fh0
+                                            end
+                                    end,
+                                    case (not (Frec =:= nil orelse Frec =:= [])) of
+                                        true ->
+                                            Utbl = al_nth(1, State),
+                                            Uhit = xa_uq_utbl_get(Hn, Utbl),
+                                            Pu = case ((Uhit =:= nil orelse Uhit =:= []) orelse al_null(al_cdr(Uhit))) of
+                                                true -> nil;
+                                                false -> al_car(al_cdr(Uhit))
                                             end,
-                                            State
-                                        );
-                                    false ->
-                                        Argc = xa_list_len(Args),
-                                        case ((Bhn =:= "error") orelse (Bhn =:= "__xa_contract_fail")) of
-                                            true -> xa_uq_eval_fn_args(Args, 0, nil, Bhn, Env, Dead, Uid, al_cons(['ret-err'], Kstk), State);
-                                            false -> case ((Argc =:= 2) andalso (Bhn =:= "vec-make")) of
-                                                true -> xa_uq_eval_fn_args(
-                                                    [al_car(Args)],
-                                                    0,
-                                                    nil,
-                                                    Bhn,
-                                                    Env,
-                                                    Dead,
-                                                    Uid,
-                                                    al_cons(['vmk-init', al_nth(1, Args), Env], Kstk),
-                                                    State
-                                                );
-                                                false -> case al_truthy(xa_uq_apply_vec_p(Bhn, Args, Env, State)) of
-                                                    true -> xa_uq_eval_fn_args(Args, 0, nil, Bhn, Env, Dead, Uid, al_cons(['ret-fresh', "vec"], Kstk), State);
-                                                    false -> case (((Argc =:= 1) andalso al_truthy(xa_uq_ro_1arg_p(Bhn))) orelse
-                                                        ((Argc =:= 2) andalso al_truthy(xa_uq_ro_2arg_p(Bhn))) orelse
-                                                        ((Argc =:= 3) andalso
-                                                            al_truthy(xa_str_in(Bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"))) orelse
-                                                        ((Argc =:= 4) andalso (Bhn =:= "crc32c-u8-vec")) orelse
-                                                        ((Argc =:= 5) andalso
-                                                            al_truthy(xa_str_in(Bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at")))) of
-                                                        true -> xa_uq_eval_ro_args(Args, Env, Dead, Uid, Kstk, State);
-                                                        false -> case (xa_uq_ro_upd_idx(Bhn, Argc) >= 0) of
-                                                            true -> xa_uq_eval_ro_upd(Bhn, Args, xa_uq_ro_upd_idx(Bhn, Argc), Env, Dead, Uid, Kstk, State);
-                                                            false -> Tidx = xa_uq_upd_target_idx(Bhn, Argc),
-                                                            case (Tidx >= 0) of
-                                                                true -> xa_uq_eval_upd(Bhn, Args, Argc, Tidx, Env, Dead, Uid, Kstk, State);
-                                                                false ->
-                                                                    Fprod = xa_uq_fresh_prod_type(Bhn, Argc),
-                                                                    case (not (Fprod =:= nil orelse Fprod =:= [])) of
-                                                                        true ->
-                                                                            case al_truthy(xa_uq_fresh_ro_p(Bhn, Argc)) of
-                                                                                true -> xa_uq_eval_ro_args(Args, Env, Dead, Uid, al_cons(['ret-fresh', Fprod], Kstk), State);
-                                                                                false -> xa_uq_eval_fn_args(Args, 0, nil, Bhn, Env, Dead, Uid, al_cons(['ret-fresh', Fprod], Kstk), State)
-                                                                            end;
-                                                                        false ->
-                                                                            _Qchk = case (((Bhn =:= "funcall") orelse (Bhn =:= "apply")) andalso (is_list(Args) andalso Args =/= [])) of
-                                                                                true -> xa_uq_chk_quote_fn(al_car(Args), Env, State);
-                                                                                false -> true
-                                                                            end,
-                                                                            xa_uq_eval_fn_args(Args, 0, nil, Bhn, Env, Dead, Uid, al_cons(['ret-shared'], Kstk), State)
-                                                                    end
+                                            Ru = case ((Uhit =:= nil orelse Uhit =:= []) orelse al_null(al_cdr(Uhit))) of
+                                                true -> nil;
+                                                false -> al_cdr(al_cdr(Uhit))
+                                            end,
+                                            Bs_1 = xa_bor_collect_lent(Args, Pu, Env, nil),
+                                            K1_1 = al_cons(['ret-fn', Ru], Kstk),
+                                            xa_uq_eval_fn_args(
+                                                Args,
+                                                0,
+                                                Pu,
+                                                Hn,
+                                                Env,
+                                                Dead,
+                                                Uid,
+                                                case (Bs_1 =:= nil orelse Bs_1 =:= []) of
+                                                    true -> K1_1;
+                                                    false -> al_cons(['chk-borrows', Bs_1], K1_1)
+                                                end,
+                                                State
+                                            );
+                                        false ->
+                                            Argc = xa_list_len(Args),
+                                            case ((Bhn =:= "error") orelse (Bhn =:= "__xa_contract_fail")) of
+                                                true -> xa_uq_eval_fn_args(Args, 0, nil, Bhn, Env, Dead, Uid, al_cons(['ret-err'], Kstk), State);
+                                                false -> case ((Argc =:= 2) andalso (Bhn =:= "vec-make")) of
+                                                    true -> xa_uq_eval_fn_args(
+                                                        [al_car(Args)],
+                                                        0,
+                                                        nil,
+                                                        Bhn,
+                                                        Env,
+                                                        Dead,
+                                                        Uid,
+                                                        al_cons(['vmk-init', al_nth(1, Args), Env], Kstk),
+                                                        State
+                                                    );
+                                                    false -> case al_truthy(xa_uq_apply_vec_p(Bhn, Args, Env, State)) of
+                                                        true -> xa_uq_eval_fn_args(Args, 0, nil, Bhn, Env, Dead, Uid, al_cons(['ret-fresh', "vec"], Kstk), State);
+                                                        false -> case (((Argc =:= 1) andalso al_truthy(xa_uq_ro_1arg_p(Bhn))) orelse
+                                                            ((Argc =:= 2) andalso al_truthy(xa_uq_ro_2arg_p(Bhn))) orelse
+                                                            ((Argc =:= 3) andalso
+                                                                al_truthy(xa_str_in(Bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"))) orelse
+                                                            ((Argc =:= 4) andalso (Bhn =:= "crc32c-u8-vec")) orelse
+                                                            ((Argc =:= 5) andalso
+                                                                al_truthy(xa_str_in(Bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at")))) of
+                                                            true -> xa_uq_eval_ro_args(Args, Env, Dead, Uid, Kstk, State);
+                                                            false -> case (xa_uq_ro_upd_idx(Bhn, Argc) >= 0) of
+                                                                true -> xa_uq_eval_ro_upd(Bhn, Args, xa_uq_ro_upd_idx(Bhn, Argc), Env, Dead, Uid, Kstk, State);
+                                                                false -> Tidx = xa_uq_upd_target_idx(Bhn, Argc),
+                                                                case (Tidx >= 0) of
+                                                                    true -> xa_uq_eval_upd(Bhn, Args, Argc, Tidx, Env, Dead, Uid, Kstk, State);
+                                                                    false ->
+                                                                        Fprod = xa_uq_fresh_prod_type(Bhn, Argc),
+                                                                        case (not (Fprod =:= nil orelse Fprod =:= [])) of
+                                                                            true ->
+                                                                                case al_truthy(xa_uq_fresh_ro_p(Bhn, Argc)) of
+                                                                                    true -> xa_uq_eval_ro_args(Args, Env, Dead, Uid, al_cons(['ret-fresh', Fprod], Kstk), State);
+                                                                                    false -> xa_uq_eval_fn_args(Args, 0, nil, Bhn, Env, Dead, Uid, al_cons(['ret-fresh', Fprod], Kstk), State)
+                                                                                end;
+                                                                            false ->
+                                                                                _Qchk = case (((Bhn =:= "funcall") orelse (Bhn =:= "apply")) andalso (is_list(Args) andalso Args =/= [])) of
+                                                                                    true -> xa_uq_chk_quote_fn(al_car(Args), Env, State);
+                                                                                    false -> true
+                                                                                end,
+                                                                                xa_uq_eval_fn_args(Args, 0, nil, Bhn, Env, Dead, Uid, al_cons(['ret-shared'], Kstk), State)
+                                                                        end
+                                                                end
                                                             end
                                                         end
                                                     end
                                                 end
                                             end
-                                        end
-                                end
-                        end
+                                    end
+                            end
+                    end
                 end
             end
         end
@@ -2192,10 +2196,13 @@ xa_uq_cont(Val, Dead, Uid, Kstk, State) ->
                                         true -> Wenv = al_nth(2, Fr),
                                         C_5 = xa_uq_consume_any(Val, Wenv, Dead, al_nth(3, State)),
                                         xa_uq_eval_seq(al_nth(1, Fr), Wenv, al_cdr(C_5), Uid, al_cons(['drop-shared', Wenv], Rem), State);
-                                        false -> case (Kind =:= 'drop-shared') of
-                                            true -> C_6 = xa_uq_consume_any(Val, al_nth(1, Fr), Dead, al_nth(3, State)),
-                                            xa_uq_cont(xa_bor_drop(Val, xa_nth_safe(2, Fr)), al_cdr(C_6), Uid, Rem, State);
-                                            false -> xa_uq_cont2(Kind, Fr, Val, Dead, Uid, Rem, State)
+                                        false -> case (Kind =:= 'par-branch') of
+                                            true -> xa_borp_cont(Fr, Val, Dead, Uid, Rem, State);
+                                            false -> case (Kind =:= 'drop-shared') of
+                                                true -> C_6 = xa_uq_consume_any(Val, al_nth(1, Fr), Dead, al_nth(3, State)),
+                                                xa_uq_cont(xa_bor_drop(Val, xa_nth_safe(2, Fr)), al_cdr(C_6), Uid, Rem, State);
+                                                false -> xa_uq_cont2(Kind, Fr, Val, Dead, Uid, Rem, State)
+                                            end
                                         end
                                     end
                                 end

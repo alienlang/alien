@@ -1202,11 +1202,13 @@
 ;; Render a C++20 parameter type, wrapping `std::function<...>` in `std::type_identity_t<...>` when
 ;; it references an enclosing template parameter so callers can pass lambdas directly.
 (def xar-cpp-render-param-type (ty kw env stbl) -> str
-  (let* ((base (xar-cpp-render-type ty kw env stbl))
-         (tpset (xar-eff-tpset nil stbl)))
-    (if (and (xar-ty-is-fn-p ty) (not (null tpset)) (xar-ty-mentions-tpset-p ty tpset))
-      (cat "std::type_identity_t<" base ">")
-      base)))
+  (if (xar-t21-bor-type-p ty)
+    (xar-t21-bor-view-cpp ty kw env stbl)
+    (let* ((base (xar-cpp-render-type ty kw env stbl))
+           (tpset (xar-eff-tpset nil stbl)))
+      (if (and (xar-ty-is-fn-p ty) (not (null tpset)) (xar-ty-mentions-tpset-p ty tpset))
+        (cat "std::type_identity_t<" base ">")
+        base))))
 
 ;; Record rendered C++20 parameter types in `stbl` so `match` knows static `std::variant` and struct scrutinees.
 (def xar-cpp-record-param-types (pnames ptypes stbl)

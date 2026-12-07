@@ -595,28 +595,40 @@ export function xarStblLetstarTysLoop(bnds: unknown, stbl: unknown): unknown {
  * trait declarations are active, leaving `stbl` untouched otherwise.
  */
 export function xarStblLetTys(stbl: unknown, bnds: unknown, isStar: boolean, lang: string): unknown {
-  if ((al_equal(lang, "rust") &&
-    (!(stbl === null)) &&
-    (stbl.has("__cur_bounds") || stbl.has("__has_traits") || stbl.has("__xar_t18_rust_scope")))) {
-    if (al_truthy(isStar)) {
-      return xarStblLetstarTysLoop(bnds, stbl);
-    } else {
-      const vt = al_map_get_or(stbl, "__cur_var_tys", new Map());
-      return mapPut(stbl, "__cur_var_tys", xarStblLetTysLoop(bnds, stbl, vt));
-    }
+  const st1 = (
+    (al_equal(lang, "rust") &&
+      (!(stbl === null)) &&
+      (stbl.has("__cur_bounds") || stbl.has("__has_traits") || stbl.has("__xar_t18_rust_scope")))
+      ? (
+        al_truthy(isStar)
+          ? xarStblLetstarTysLoop(bnds, stbl)
+          : (() => {
+            const vt = al_map_get_or(stbl, "__cur_var_tys", new Map());
+            return mapPut(stbl, "__cur_var_tys", xarStblLetTysLoop(bnds, stbl, vt));
+          })()
+      )
+      : stbl
+  );
+  if (al_equal(lang, "rust")) {
+    return xarT21RustBorLetVars(st1, bnds, isStar);
   } else {
-    return stbl;
+    return st1;
   }
 }
 
 /** Return an updated `stbl` recording lambda parameter types when Rust trait bounds or traits are active. */
 export function xarStblLambdaTys(stbl: unknown, params: unknown, lang: string): unknown {
-  if ((al_equal(lang, "rust") &&
-    (!(stbl === null)) &&
-    (stbl.has("__cur_bounds") || stbl.has("__has_traits")))) {
-    return xarStblWithParamTys(stbl, params);
+  const st1 = (
+    (al_equal(lang, "rust") &&
+      (!(stbl === null)) &&
+      (stbl.has("__cur_bounds") || stbl.has("__has_traits")))
+      ? xarStblWithParamTys(stbl, params)
+      : stbl
+  );
+  if (al_equal(lang, "rust")) {
+    return xarT21RustBorShadow(st1, params);
   } else {
-    return stbl;
+    return st1;
   }
 }
 
@@ -642,15 +654,22 @@ export function xarStblMvletTysLoop(vars: unknown, vals: unknown, outerStbl: unk
 
 /** Return an updated `stbl` recording `mv-let`/`bind` binder types when Rust trait bounds or traits are active. */
 export function xarStblMvletTys(stbl: unknown, vars: unknown, prod: unknown, lang: string): unknown {
-  if ((al_equal(lang, "rust") &&
-    (!(stbl === null)) &&
-    (stbl.has("__cur_bounds") || stbl.has("__has_traits")) &&
-    al_truthy(xarProperListP(vars)))) {
-    const vals = ((pairp(prod) && symbolp(head(prod)) && al_equal(stringDowncase(al_str(head(prod))), "values")) ? tail(prod) : ((pairp(vars) && (tail(vars) === null)) ? [prod] : null));
-    const vt = al_map_get_or(stbl, "__cur_var_tys", new Map());
-    return mapPut(stbl, "__cur_var_tys", xarStblMvletTysLoop(vars, vals, stbl, vt));
+  const st1 = (
+    (al_equal(lang, "rust") &&
+      (!(stbl === null)) &&
+      (stbl.has("__cur_bounds") || stbl.has("__has_traits")) &&
+      al_truthy(xarProperListP(vars)))
+      ? (() => {
+        const vals = ((pairp(prod) && symbolp(head(prod)) && al_equal(stringDowncase(al_str(head(prod))), "values")) ? tail(prod) : ((pairp(vars) && (tail(vars) === null)) ? [prod] : null));
+        const vt = al_map_get_or(stbl, "__cur_var_tys", new Map());
+        return mapPut(stbl, "__cur_var_tys", xarStblMvletTysLoop(vars, vals, stbl, vt));
+      })()
+      : stbl
+  );
+  if ((al_equal(lang, "rust") && al_truthy(xarProperListP(vars)))) {
+    return xarT21RustBorShadow(st1, vars);
   } else {
-    return stbl;
+    return st1;
   }
 }
 
@@ -720,20 +739,27 @@ export function xarStblClearMatchScrut(stbl: unknown): unknown {
 }
 
 /**
- * Return an updated `stbl` carrying pattern binder types for a `match`/`recv-match` arm when Rust trait
- * bounds or traits are active.
+ * Return an updated `stbl` carrying pattern binder types for a `match`/`recv-match` arm and clearing
+ * shadowed Rust borrow-variable markers from `__cur_bor_vars`.
  */
 export function xarStblPatTys(stbl: unknown, pat: unknown, env: unknown, lang: string): unknown {
-  if ((al_equal(lang, "rust") &&
-    (!(stbl === null)) &&
-    (stbl.has("__cur_bounds") || stbl.has("__has_traits")))) {
-    const hint = (stbl.get("__cur_match_scrut_ty") ?? null);
-    const __th_1 = al_map_get_or(stbl, "__cur_var_tys", new Map());
-    const __th_2 = xarStblPatTysLoop(pat, hint, env, stbl, __th_1);
-    const __th_3 = mapPut(stbl, "__cur_var_tys", __th_2);
-    return xarStblClearMatchScrut(__th_3);
+  const st1 = (
+    (al_equal(lang, "rust") &&
+      (!(stbl === null)) &&
+      (stbl.has("__cur_bounds") || stbl.has("__has_traits")))
+      ? (() => {
+        const hint = (stbl.get("__cur_match_scrut_ty") ?? null);
+        const __th_1 = al_map_get_or(stbl, "__cur_var_tys", new Map());
+        const __th_2 = xarStblPatTysLoop(pat, hint, env, stbl, __th_1);
+        const __th_3 = mapPut(stbl, "__cur_var_tys", __th_2);
+        return xarStblClearMatchScrut(__th_3);
+      })()
+      : stbl
+  );
+  if (al_equal(lang, "rust")) {
+    return xarT21RustBorShadow(st1, xarT21PatBinders(pat, null));
   } else {
-    return stbl;
+    return st1;
   }
 }
 

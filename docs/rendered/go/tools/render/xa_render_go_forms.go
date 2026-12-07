@@ -883,7 +883,7 @@ func init() {
 				} else if pairp(ps) {
 					sym, hasTy, ty, hasPred, pred := xarSplitTypedParam(alHead(ps))
 					nm, env2 := xarLEnvAllocWild(sym, env)
-					tys := func() any { if alTruthy(hasTy) { return (xarLPick(xarLRenderType, xarLRenderParamType))(ty, kw, env, stbl) }; return xarLPick("any", "auto") }()
+					tys := func() any { if alTruthy(hasTy) { return (xarLPick(xarLRenderType, xarLRenderParamType))(xarLPick(xarT21BorErase(ty), ty), kw, env, stbl) }; return xarLPick("any", "auto") }()
 					naccP := func() any { if alTruthy(hasPred) { return alCons(pred, accP) }; return accP }()
 					naccU := func() any { if (alTruthy(hasTy) && alTruthy(xarTyIsUniqueP(ty))) { return alCons(alCat(nm, ": ", alStr(ty)), accU) }; return accU }()
 					return xarLBindParamsLoop(
@@ -1060,6 +1060,7 @@ func xarGoRenderDefunEnv(form any, kindTag any, env0 any, stbl any) any {
 		}()
 		capCmt := func() any { if (capS == nil) { return "" }; return alCat("// !caps: ", xarSanitizeComment(capS, nil), "\n") }()
 		uniqCmt := func() any { if (uniqAll == nil) { return "" }; return alCat("// !unique: ", xarSanitizeComment(stringJoin(uniqAll, ", "), nil), "\n") }()
+		borCmt := xarT21BorComment(params, pnames0, "// &borrow: ")
 		decS := xarGoRenderContractComments(decs, "decreases", env1, stblFn, nil)
 		reqS := xarGoRenderContractAsserts(reqs, "requires", env1, stblFn, nil)
 		pstr := xarGoFmtParams(pnames, ptypes, hasRest, nil)
@@ -1074,7 +1075,7 @@ func xarGoRenderDefunEnv(form any, kindTag any, env0 any, stbl any) any {
 				return alCat(resBind, xarGoRenderContractAsserts(ens, "ensures", envEns, stblFn, nil), "\treturn ", resNm, "\n")
 			}
 		}()
-		return alCat(kindCmt, reqNote, capCmt, uniqCmt, "func ", fnName, tdecl, "(", pstr, ")", retSp, " {\n", decS, reqS, bstr, "}\n\n")
+		return alCat(kindCmt, reqNote, capCmt, uniqCmt, borCmt, "func ", fnName, tdecl, "(", pstr, ")", retSp, " {\n", decS, reqS, bstr, "}\n\n")
 	}
 }
 
