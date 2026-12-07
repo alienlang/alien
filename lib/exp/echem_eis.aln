@@ -18,6 +18,62 @@
   ;; Uses the same ordered comparisons with swapped operands.
   (defmacro f64>= (a b) `(f64<= ,b ,a))
 
+  ;; Packs f64 literals into a read-only little-endian byte table at expansion time for 1-insn loads.
+  (defmacro pack-f64 (&rest ws)
+    (let ((go (lambda (self xs acc)
+                (if (null xs) (bytes-concat (reverse acc))
+                  (self self (cdr xs) (cons (bytes-u64 (f64->bits (car xs))) acc))))))
+      (go go ws nil)))
+
+  ;; In-place Horner evaluation preserving exact left-to-right IEEE rounding order.
+  (defmacro horner-ip (x seed &rest cs)
+    (let ((go (lambda (self xs rev)
+                (if (null xs) (reverse rev)
+                  (self self (cdr xs) (cons `(hp# (f64+ (f64* hp# ,x) ,(car xs))) rev))))))
+      `(let* ,(go go cs (list `(hp# ,seed))) hp#)))
+
+  ;; Read-only fdlibm exp coefficient table matching exp.quant_math bit-for-bit.
+  (defmacro exp-tab ()
+    `(pack-f64 1.66666666666666019037e-01 -2.77777777770155933842e-03 6.61375632143793436117e-05
+               -1.65339022054652515390e-06 4.13813679705723846039e-08))
+
+  ;; Inline fdlibm degree-5 Remez exp kernel bit-identical to exp.quant_math/exp.
+  (defmacro exp-kern-m (hi lo)
+    `(let* ((ek-t (exp-tab)) (ek-r (f64- ,hi ,lo)) (ek-t2 (f64* ek-r ek-r))
+            (ek-p (horner-ip ek-t2 (bytes-f64-at ek-t 32)
+                    (bytes-f64-at ek-t 24) (bytes-f64-at ek-t 16) (bytes-f64-at ek-t 8) (bytes-f64-at ek-t 0)))
+            (ek-c (f64- ek-r (f64* ek-t2 ek-p))))
+       (f64- 1.0 (f64- (f64- ,lo (f64/ (f64* ek-r ek-c) (f64- 2.0 ek-c))) ,hi))))
+
+  ;; Exact 2^k for |k| <= 127 matching exp.quant_math bit-for-bit.
+  (defmacro pow2-win-m (k)
+    `(f64* (bits->f64 (fxshl (fx+ ,k 128) 52)) 2.6414726556783262e+269))
+
+  ;; Ordered finiteness check rejecting NaN and infinities inline.
+  (defmacro fin (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
+
+  ;; Magnitude keeping f64 parameters unboxed.
+  (defmacro abs-u (x) `(let ((v# ,x)) (if (f64< v# 0.0) (f64- 0.0 v#) (f64+ v# 0.0))))
+
+  ;; Maximum keeping f64 values unboxed (second operand wins ties and NaN, matching exp.quant_math/max-f).
+  (defmacro max-u (a b) `(let ((x# ,a) (y# ,b)) (if (f64> x# y#) x# y#)))
+
+  ;; Unboxed fdlibm exp bit-identical to exp.quant_math/exp with zero heap allocation on the hot path.
+  (def- exp-u ((x f64)) -> f64
+    (let ((a (abs-u x)))
+      (cond
+        ((f64< a 0.3465)
+         (if (f64< a 3.725290298461914e-09) (f64+ 1.0 x) (exp-kern-m x 0.0)))
+        ((and (f64> x -88.0) (f64< x 88.0))
+         (let* ((u (f64* x 1.4426950408889634))
+                (k0 (f64->int (f64+ u (if (f64< x 0.0) -0.5 0.5))))
+                (k (if (fixnump k0) (fx+ k0 0) 0))
+                (dk (f64 k))
+                (hi (f64- x (f64* dk 6.93147180369123816490e-01)))
+                (lo (f64* dk 1.90821492927058770002e-10)))
+           (f64* (exp-kern-m hi lo) (pow2-win-m k))))
+        (t (f64+ 0.0 (m/exp (f64+ x 0.0)))))))
+
   ;; Boxed wrapper around validated postfix element triples (opcode, value, exponent or time).
   (struct EchemCircuit (code f64-vec))
 
@@ -182,8 +238,8 @@
   (def- zget ((v &f64-vec) (i i64)) -> Z (make-z (lane v i) (lane v (fx+ i 1))))
 
   ;; Validated postfix interpretation has constant stack depth on the host call stack.
-  (def- interpret ((v f64-vec) (i i64) (n i64) (sp i64) (w f64) (s !f64-vec)) -> Z
-    (if (fx= i n) (zget s 0)
+  (def- interpret ((v f64-vec) (i i64) (n i64) (sp i64) (w f64) (s !f64-vec)) -> !f64-vec
+    (if (fx>= i n) s
       (let ((op (lane v i)))
         (if (f64< op 8.0)
           (interpret v (fx+ i 3) n (fx+ sp 2) w (zset s sp (element-z op (lane v (fx+ i 1)) (lane v (fx+ i 2)) w)))
@@ -193,19 +249,22 @@
 
   ;; Rejects frequencies whose angular frequency is not representable.
   (def- freqs? ((v f64-vec) (i i64) (n i64)) -> bool
-    (if (fx= i n) t
+    (if (fx>= i n) t
       (let ((f (lane v i)))
         (if (and (f64> f 0.0) (f64< f 2.86e307)
                  (or (fx= i 0) (f64> f (lane v (fx- i 1)))))
           (freqs? v (fx+ i 1) n) nil))))
 
-  ;; Evaluates each frequency and returns no partial result when an intermediate is unrepresentable.
-  (def- eval-loop ((v f64-vec) (f f64-vec) (i i64) (n i64) (out !f64-vec)) -> (r/Result f64-vec str)
-    (if (fx= i n) (r/Ok out)
-      (let* ((p (len v)) (w (f64* 6.283185307179586 (lane f i)))
-             (z (interpret v 0 p 0 w (num/fresh-f64 (fx* 2 (fx/ p 3))))))
-        (if (zfinite? z)
-          (eval-loop v f (fx+ i 1) n (zset out (fx* 2 i) z)) (r/Err "eis: unrepresentable impedance")))))
+  ;; Evaluates each frequency reusing one postfix stack and returns no partial result on overflow.
+  (def- eval-loop ((v f64-vec) (f f64-vec) (i i64) (n i64) (p i64) (stk !f64-vec)
+                   (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx>= i n) (r/Ok out)
+      (let* ((w (f64* 6.283185307179586 (lane f i)))
+             ((s !f64-vec) (interpret v 0 p 0 w stk))
+             (zr (lane s 0)) (zi (lane s 1)))
+        (if (and (fin zr) (fin zi))
+          (eval-loop v f (fx+ i 1) n p s (f64-vec-set (f64-vec-set out (fx* 2 i) zr) (fx+ (fx* 2 i) 1) zi))
+          (r/Err "eis: unrepresentable impedance")))))
 
   ;; Evaluates a checked circuit at strictly increasing, positive frequencies (Hz).
   (def (echem-eis-eval a b) ((circuit a) (freq f64-vec) (limits b)) -> (r/Result f64-vec str)
@@ -215,100 +274,226 @@
        (match (checked-code circuit cap)
          ((r/Err msg) (r/Err msg))
          ((r/Ok code)
-          (let ((n (len freq)))
+          (let ((n (len freq)) (p (len code)))
             (if (and (fx> n 0) (fx<= n (at cap 1)) (fx<= (fx* 2 n) (at cap 0))
-                     (fx<= n (fx/ (at cap 2) (fx/ (len code) 3))) (freqs? freq 0 n))
-              (eval-loop code freq 0 n (num/fresh-f64 (fx* 2 n))) (r/Err "eis: invalid sweep or budget"))))))))
+                     (fx<= n (fx/ (at cap 2) (fx/ p 3))) (freqs? freq 0 n))
+              (eval-loop code freq 0 n p (num/fresh-f64 (fx* 2 (fx/ p 3))) (num/fresh-f64 (fx* 2 n)))
+              (r/Err "eis: invalid sweep or budget"))))))))
 
-  ;; Fit coordinates are log(Rs), log(Rct), log(Q), alpha, log(Aw).
-  (struct Randles (rs f64) (rct f64) (q f64) (alpha f64) (aw f64))
-
-  ;; Packs residual/Jacobian data for one joint real/imaginary least-squares problem.
+  ;; Packs residual/Jacobian data for one joint real/imaginary linear KK least-squares problem.
   (struct FitRows (residual f64-vec) (jacobian f64-vec) (cost f64))
 
-  ;; Decodes only finite coordinates in a conservative dynamic range for products in the Jacobian.
-  (def- fit-coordinates? ((p f64-vec) (i i64) (logged bool)) -> bool
-    (if (fx= i 5) t
+  ;; Decodes only finite initial physical coordinates in a conservative dynamic range.
+  (def- fit-guess? ((p f64-vec) (i i64)) -> bool
+    (if (fx>= i 5) t
       (let ((v (lane p i)))
-        (and (cond ((fx= i 3) (alpha? v)) (logged (f64< (m/abs-f v) 75.0))
-                   (t (and (f64> v 2.68e-33) (f64< v 3.73e32))))
-             (fit-coordinates? p (fx+ i 1) logged)))))
-
-  ;; Restores positive physical parameters once per LM trial, not once per sample.
-  (def- unpack ((v f64-vec)) -> Randles
-    (make-randles (m/exp (lane v 0)) (m/exp (lane v 1)) (m/exp (lane v 2)) (lane v 3) (m/exp (lane v 4))))
+        (and (if (fx= i 3) (alpha? v) (and (f64> v 2.68e-33) (f64< v 3.73e32)))
+             (fit-guess? p (fx+ i 1))))))
 
   ;; Modulus weighting is bounded away from division by zero and shared by fit and KK.
   (def- weight ((z Z)) -> f64
-    (let* ((mx (m/max-f 1.0e-100 (zmax z))) (x (f64/ (z-re z) mx)) (y (f64/ (z-im z) mx)))
-      (f64/ (f64/ 1.0 mx) (m/max-f 1.0 (f64sqrt (f64+ (sq x) (sq y)))))))
+    (let* ((mx (max-u 1.0e-100 (zmax z))) (x (f64/ (z-re z) mx)) (y (f64/ (z-im z) mx)))
+      (f64/ (f64/ 1.0 mx) (max-u 1.0 (f64sqrt (f64+ (sq x) (sq y)))))))
 
-  ;; Transposes five complex derivative pairs into adjacent real and imaginary rows.
-  (def- jac-put ((v !f64-vec) (i i64) (a f64) (b Z) (c Z) (d Z) (e Z) (w f64)) -> !f64-vec
-    (let* (((v0 !f64-vec) (f64-vec-set (f64-vec-set v i (f64* a w)) (fx+ i 5) 0.0))
-           ((v1 !f64-vec) (f64-vec-set (f64-vec-set v0 (fx+ i 1) (f64* w (z-re b))) (fx+ i 6) (f64* w (z-im b))))
-           ((v2 !f64-vec) (f64-vec-set (f64-vec-set v1 (fx+ i 2) (f64* w (z-re c))) (fx+ i 7) (f64* w (z-im c))))
-           ((v3 !f64-vec) (f64-vec-set (f64-vec-set v2 (fx+ i 3) (f64* w (z-re d))) (fx+ i 8) (f64* w (z-im d)))))
-      (f64-vec-set (f64-vec-set v3 (fx+ i 4) (f64* w (z-re e))) (fx+ i 9) (f64* w (z-im e)))))
+  ;; Precomputes log(w), sqrt(w), modulus weight, and observed Z per frequency once per CNLS fit.
+  (def- cnls-prep ((f f64-vec) (obs f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (let* ((w (f64* 6.283185307179586 (lane f i))) (lw (m/log w)) (sw (f64sqrt w))
+             (k (fx* 2 i)) (or0 (lane obs k)) (oi0 (lane obs (fx+ k 1)))
+             (mx (max-u 1.0e-100 (max-u (abs-u or0) (abs-u oi0))))
+             (ux (f64/ or0 mx)) (uy (f64/ oi0 mx))
+             (wt (f64/ (f64/ 1.0 mx) (max-u 1.0 (f64sqrt (f64+ (sq ux) (sq uy))))))
+             (o (fx* 5 i)))
+        (cnls-prep f obs (fx+ i 1) n
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out o lw)
+            (fx+ o 1) sw) (fx+ o 2) wt) (fx+ o 3) or0) (fx+ o 4) oi0)))))
 
-  ;; Evaluates Z=Rs+F/(1+YF) and the exact analytic derivatives in transformed coordinates.
-  (def- make-rows ((p Randles) (f f64-vec) (obs f64-vec) (i i64) (n i64) (cos-a f64) (sin-a f64) (cost f64)
-                   (v !f64-vec) (j !f64-vec)) -> FitRows
-    (if (fx= i n) (make-fitrows v j cost)
-      (let* ((w (f64* 6.283185307179586 (lane f i))) (lw (m/log w))
-             (yp (f64* (randles-q p) (m/exp (f64* (randles-alpha p) lw))))
-             (y (make-z (f64* yp cos-a) (f64* yp sin-a)))
-             (wz (element-z 5.0 (randles-aw p) 0.0 w)) (s (add (make-z (randles-rct p) 0.0) wz))
-             (den (add (make-z 1.0 0.0) (mul y s))) (inv (div (make-z 1.0 0.0) den))
-             (z (mul s inv)) (s2 (mul inv inv)) (b (scale s2 (randles-rct p))) (c (scale (mul (mul z z) y) -1.0))
-             (d (mul c (make-z lw 1.5707963267948966))) (e (mul s2 wz))
-             (k (fx* 2 i)) (target (zget obs k)) (wt (weight target))
-             (x (f64* wt (f64- (f64+ (randles-rs p) (z-re z)) (z-re target))))
-             (im (f64* wt (f64- (z-im z) (z-im target)))))
-        (make-rows p f obs (fx+ i 1) n cos-a sin-a (f64+ cost (f64+ (sq x) (sq im)))
-          (f64-vec-set (f64-vec-set v k x) (fx+ k 1) im) (jac-put j (fx* 10 i) (randles-rs p) b c d e wt)))))
+  ;; Verifies every lane of a small workspace slice is finite without allocating.
+  (def- finite-lanes? ((v &f64-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (fin (lane v i)) (finite-lanes? v (fx+ i 1) n))))
 
-  ;; Builds one linearization after parameter validation.
-  (def- model-rows ((coords f64-vec) (f f64-vec) (z f64-vec) (n i64)) -> FitRows
-    (let* ((p (unpack coords)) (ang (f64* 1.5707963267948966 (randles-alpha p))))
-      (make-rows p f z 0 n (trig/cos ang) (trig/sin ang) 0.0 (num/fresh-f64 (fx* 2 n)) (num/fresh-f64 (fx* 10 n)))))
+  ;; Evaluates the CPE magnitude q*exp(alpha*log(w)) per frequency into a reusable n-lane buffer.
+  (def- cnls-exp ((prep f64-vec) (i i64) (n i64) (q f64) (alpha f64) (yp !f64-vec)) -> !f64-vec
+    (if (fx>= i n) yp
+      (cnls-exp prep (fx+ i 1) n q alpha
+        (f64-vec-set yp i (f64* q (exp-u (f64* alpha (lane prep (fx* 5 i)))))))))
+
+  ;; Call-free unboxed Randles residual, 8-lane Jacobian-row writer, and register-accumulated gradient + cost.
+  ;; Stores [j1..j4, k1..k4] in lanes 8*i..8*i+7 and [g0..g4, cost] in trailing lanes 8*n..8*n+5.
+  (def- cnls-rows ((prep f64-vec) (yp &f64-vec) (pv &f64-vec) (i i64) (n i64)
+                   (cost f64) (g0 f64) (g1 f64) (g2 f64) (g3 f64) (g4 f64)
+                   (rows !f64-vec)) -> !f64-vec
+    (if (fx>= i n)
+      (let ((tail (fx* 8 n)))
+        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set rows tail g0)
+          (fx+ tail 1) g1) (fx+ tail 2) g2) (fx+ tail 3) g3) (fx+ tail 4) g4) (fx+ tail 5) cost))
+      (let* ((rs (lane pv 0)) (rct (lane pv 1)) (aw-c (lane pv 2)) (ca (lane pv 3)) (sa (lane pv 4))
+             (o (fx* 5 i)) (lw (lane prep o)) (sw (lane prep (fx+ o 1))) (wt (lane prep (fx+ o 2)))
+             (or0 (lane prep (fx+ o 3))) (oi0 (lane prep (fx+ o 4)))
+             (ypi (lane yp i)) (yr (f64* ypi ca)) (yi (f64* ypi sa))
+             (wr (f64/ aw-c sw)) (wi (f64- 0.0 wr)) (sr (f64+ rct wr))
+             (dr (f64+ 1.0 (f64- (f64* yr sr) (f64* yi wi)))) (di (f64+ (f64* yr wi) (f64* yi sr)))
+             (dk (max-u (abs-u dr) (abs-u di))) (du (f64/ dr dk)) (dv (f64/ di dk))
+             (dx (f64/ 1.0 dk)) (dd (f64+ (sq du) (sq dv)))
+             (ir (f64/ (f64+ (f64* dx du) 0.0) dd)) (ii (f64/ (f64- 0.0 (f64* dx dv)) dd))
+             (zr (f64- (f64* sr ir) (f64* wi ii))) (zi (f64+ (f64* sr ii) (f64* wi ir)))
+             (s2r (f64- (f64* ir ir) (f64* ii ii))) (s2i (f64+ (f64* ir ii) (f64* ii ir)))
+             (br (f64* s2r rct)) (bi (f64* s2i rct))
+             (z2r (f64- (f64* zr zr) (f64* zi zi))) (z2i (f64+ (f64* zr zi) (f64* zi zr)))
+             (cr (f64* (f64- (f64* z2r yr) (f64* z2i yi)) -1.0))
+             (ci (f64* (f64+ (f64* z2r yi) (f64* z2i yr)) -1.0))
+             (d-re (f64- (f64* cr lw) (f64* ci 1.5707963267948966)))
+             (d-im (f64+ (f64* cr 1.5707963267948966) (f64* ci lw)))
+             (er (f64- (f64* s2r wr) (f64* s2i wi))) (ei (f64+ (f64* s2r wi) (f64* s2i wr)))
+             (xr (f64* wt (f64- (f64+ rs zr) or0))) (xi (f64* wt (f64- zi oi0)))
+             (j0 (f64* rs wt)) (j1 (f64* wt br)) (j2 (f64* wt cr)) (j3 (f64* wt d-re)) (j4 (f64* wt er))
+             (k1 (f64* wt bi)) (k2 (f64* wt ci)) (k3 (f64* wt d-im)) (k4 (f64* wt ei))
+             (ro (fx* 8 i))
+             ((r0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set rows ro j1) (fx+ ro 1) j2) (fx+ ro 2) j3) (fx+ ro 3) j4))
+             ((r1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set r0 (fx+ ro 4) k1) (fx+ ro 5) k2) (fx+ ro 6) k3) (fx+ ro 7) k4)))
+        (cnls-rows prep yp pv (fx+ i 1) n
+          (f64+ cost (f64+ (sq xr) (sq xi)))
+          (f64+ (f64+ g0 (f64* j0 xr)) (f64* 0.0 xi))
+          (f64+ (f64+ g1 (f64* j1 xr)) (f64* k1 xi))
+          (f64+ (f64+ g2 (f64* j2 xr)) (f64* k2 xi))
+          (f64+ (f64+ g3 (f64* j3 xr)) (f64* k3 xi))
+          (f64+ (f64+ g4 (f64* j4 xr)) (f64* k4 xi))
+          r1))))
+
+  ;; Accumulates the first 8 upper-triangle Gram entries (a00..a04, a11..a13) purely in XMM registers.
+  (def- cnls-gram-a ((prep f64-vec) (rows &f64-vec) (pv &f64-vec) (i i64) (n i64)
+                     (a00 f64) (a01 f64) (a02 f64) (a03 f64) (a04 f64) (a11 f64) (a12 f64) (a13 f64)
+                     (ag !f64-vec)) -> !f64-vec
+    (if (fx>= i n)
+      (let* ((tail (fx* 8 n))
+             ((v0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ag 0 (lane rows tail))
+                               1 (lane rows (fx+ tail 1))) 2 (lane rows (fx+ tail 2))) 3 (lane rows (fx+ tail 3))) 4 (lane rows (fx+ tail 4))))
+             ((v1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v0 5 a00) 6 a01) 7 a02) 8 a03)))
+        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v1 9 a04) 10 a11) 11 a12) 12 a13) 20 (lane rows (fx+ tail 5))))
+      (let* ((rs (lane pv 0)) (j0 (f64* rs (lane prep (fx+ (fx* 5 i) 2))))
+             (o (fx* 8 i)) (j1 (lane rows o)) (j2 (lane rows (fx+ o 1)))
+             (j3 (lane rows (fx+ o 2))) (j4 (lane rows (fx+ o 3)))
+             (k1 (lane rows (fx+ o 4))) (k2 (lane rows (fx+ o 5))) (k3 (lane rows (fx+ o 6))) (k4 (lane rows (fx+ o 7))))
+        (cnls-gram-a prep rows pv (fx+ i 1) n
+          (f64+ (f64+ a00 (f64* j0 j0)) 0.0)
+          (f64+ (f64+ a01 (f64* j0 j1)) (f64* 0.0 k1))
+          (f64+ (f64+ a02 (f64* j0 j2)) (f64* 0.0 k2))
+          (f64+ (f64+ a03 (f64* j0 j3)) (f64* 0.0 k3))
+          (f64+ (f64+ a04 (f64* j0 j4)) (f64* 0.0 k4))
+          (f64+ (f64+ a11 (f64* j1 j1)) (f64* k1 k1))
+          (f64+ (f64+ a12 (f64* j1 j2)) (f64* k1 k2))
+          (f64+ (f64+ a13 (f64* j1 j3)) (f64* k1 k3))
+          ag))))
+
+  ;; Accumulates the remaining 7 upper-triangle Gram entries (a14, a22..a24, a33..a34, a44) purely in XMM registers.
+  (def- cnls-gram-b ((rows &f64-vec) (i i64) (n i64)
+                     (a14 f64) (a22 f64) (a23 f64) (a24 f64) (a33 f64) (a34 f64) (a44 f64)
+                     (ag !f64-vec)) -> !f64-vec
+    (if (fx>= i n)
+      (let* (((v0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ag 13 a14) 14 a22) 15 a23) 16 a24)))
+        (f64-vec-set (f64-vec-set (f64-vec-set v0 17 a33) 18 a34) 19 a44))
+      (let* ((o (fx* 8 i)) (j1 (lane rows o)) (j2 (lane rows (fx+ o 1)))
+             (j3 (lane rows (fx+ o 2))) (j4 (lane rows (fx+ o 3)))
+             (k1 (lane rows (fx+ o 4))) (k2 (lane rows (fx+ o 5))) (k3 (lane rows (fx+ o 6))) (k4 (lane rows (fx+ o 7))))
+        (cnls-gram-b rows (fx+ i 1) n
+          (f64+ (f64+ a14 (f64* j1 j4)) (f64* k1 k4))
+          (f64+ (f64+ a22 (f64* j2 j2)) (f64* k2 k2))
+          (f64+ (f64+ a23 (f64* j2 j3)) (f64* k2 k3))
+          (f64+ (f64+ a24 (f64* j2 j4)) (f64* k2 k4))
+          (f64+ (f64+ a33 (f64* j3 j3)) (f64* k3 k3))
+          (f64+ (f64+ a34 (f64* j3 j4)) (f64* k3 k4))
+          (f64+ (f64+ a44 (f64* j4 j4)) (f64* k4 k4))
+          ag))))
+
+  ;; Damped diagonal entry matching exp.nlsq_linear/chol-factor bit-for-bit.
+  (defmacro damp-diag (raw mu) `(let ((r# ,raw)) (f64+ r# (f64* ,mu (if (f64> r# 0.0) r# 1.0)))))
+
+  ;; Solves the damped 5x5 normal equations in registers into d[0..4], storing 1.0 or 0.0 in d[5].
+  (def- chol5-step ((ag &f64-vec) (mu f64) (d !f64-vec)) -> !f64-vec
+    (let ((r0 (f64- (damp-diag (lane ag 5) mu) 0.0)))
+      (if (not (and (fin r0) (f64> r0 0.0))) (f64-vec-set d 5 0.0)
+        (let* ((l00 (f64sqrt r0)) (l10 (f64/ (f64- (lane ag 6) 0.0) l00))
+               (r1 (f64- (damp-diag (lane ag 10) mu) (f64+ 0.0 (f64* l10 l10)))))
+          (if (not (and (fin r1) (f64> r1 0.0))) (f64-vec-set d 5 0.0)
+            (let* ((l11 (f64sqrt r1)) (l20 (f64/ (f64- (lane ag 7) 0.0) l00))
+                   (l21 (f64/ (f64- (lane ag 11) (f64+ 0.0 (f64* l20 l10))) l11))
+                   (r2 (f64- (damp-diag (lane ag 14) mu) (f64+ (f64+ 0.0 (f64* l20 l20)) (f64* l21 l21)))))
+              (if (not (and (fin r2) (f64> r2 0.0))) (f64-vec-set d 5 0.0)
+                (let* ((l22 (f64sqrt r2)) (l30 (f64/ (f64- (lane ag 8) 0.0) l00))
+                       (l31 (f64/ (f64- (lane ag 12) (f64+ 0.0 (f64* l30 l10))) l11))
+                       (l32 (f64/ (f64- (lane ag 15) (f64+ (f64+ 0.0 (f64* l30 l20)) (f64* l31 l21))) l22))
+                       (r3 (f64- (damp-diag (lane ag 17) mu) (f64+ (f64+ (f64+ 0.0 (f64* l30 l30)) (f64* l31 l31)) (f64* l32 l32)))))
+                  (if (not (and (fin r3) (f64> r3 0.0))) (f64-vec-set d 5 0.0)
+                    (let* ((l33 (f64sqrt r3)) (l40 (f64/ (f64- (lane ag 9) 0.0) l00))
+                           (l41 (f64/ (f64- (lane ag 13) (f64+ 0.0 (f64* l40 l10))) l11))
+                           (l42 (f64/ (f64- (lane ag 16) (f64+ (f64+ 0.0 (f64* l40 l20)) (f64* l41 l21))) l22))
+                           (l43 (f64/ (f64- (lane ag 18) (f64+ (f64+ (f64+ 0.0 (f64* l40 l30)) (f64* l41 l31)) (f64* l42 l32))) l33))
+                           (r4 (f64- (damp-diag (lane ag 19) mu) (f64+ (f64+ (f64+ (f64+ 0.0 (f64* l40 l40)) (f64* l41 l41)) (f64* l42 l42)) (f64* l43 l43)))))
+                      (if (not (and (fin r4) (f64> r4 0.0))) (f64-vec-set d 5 0.0)
+                        (let* ((l44 (f64sqrt r4))
+                               (y0 (f64/ (f64- (f64- 0.0 (lane ag 0)) 0.0) l00))
+                               (y1 (f64/ (f64- (f64- 0.0 (lane ag 1)) (f64+ 0.0 (f64* l10 y0))) l11))
+                               (y2 (f64/ (f64- (f64- 0.0 (lane ag 2)) (f64+ (f64+ 0.0 (f64* l20 y0)) (f64* l21 y1))) l22))
+                               (y3 (f64/ (f64- (f64- 0.0 (lane ag 3)) (f64+ (f64+ (f64+ 0.0 (f64* l30 y0)) (f64* l31 y1)) (f64* l32 y2))) l33))
+                               (y4 (f64/ (f64- (f64- 0.0 (lane ag 4)) (f64+ (f64+ (f64+ (f64+ 0.0 (f64* l40 y0)) (f64* l41 y1)) (f64* l42 y2)) (f64* l43 y3))) l44))
+                               (d4 (f64/ (f64- y4 0.0) l44))
+                               (d3 (f64/ (f64- y3 (f64+ 0.0 (f64* l43 d4))) l33))
+                               (d2 (f64/ (f64- y2 (f64+ (f64+ 0.0 (f64* l32 d3)) (f64* l42 d4))) l22))
+                               (d1 (f64/ (f64- y1 (f64+ (f64+ (f64+ 0.0 (f64* l21 d2)) (f64* l31 d3)) (f64* l41 d4))) l11))
+                               (d0 (f64/ (f64- y0 (f64+ (f64+ (f64+ (f64+ 0.0 (f64* l10 d1)) (f64* l20 d2)) (f64* l30 d3)) (f64* l40 d4))) l00)))
+                          (if (and (fin d4) (fin d3) (fin d2) (fin d1) (fin d0))
+                            (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set d 0 d0) 1 d1) 2 d2) 3 d3) 4 d4) 5 1.0)
+                            (f64-vec-set d 5 0.0))))))))))))))
 
   ;; An accepted solution reports physical parameters, not transformed coordinates.
-  (def- fit-answer ((x f64-vec)) -> (r/Result f64-vec str)
-    (let ((p (unpack x))) (r/Ok (packed (randles-rs p) (randles-rct p) (randles-q p) (randles-alpha p) (randles-aw p)))))
+  (def- fit-answer ((x0 f64) (x1 f64) (x2 f64) (x3 f64) (x4 f64)) -> (r/Result f64-vec str)
+    (r/Ok (packed (exp-u x0) (exp-u x1) (exp-u x2) x3 (exp-u x4))))
 
-  ;; Applies the five-coordinate trust step before testing domain and actual decrease.
-  (def- advance ((x f64-vec) (d f64-vec) (i i64) (v !f64-vec)) -> f64-vec
-    (if (fx= i 5) v (advance x d (fx+ i 1) (f64-vec-set v i (f64+ (lane x i) (lane d i))))))
+  ;; Writes the 5 unpacked Randles scalars into a reusable parameter vector.
+  (def- pack-pv ((pv !f64-vec) (x0 f64) (x1 f64) (x2 f64) (x3 f64) (x4 f64)) -> !f64-vec
+    (let* ((rs (exp-u x0)) (rct (exp-u x1)) (q (exp-u x2)) (aw (exp-u x4))
+           (ang (f64* 1.5707963267948966 x3)))
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set pv 0 rs)
+        1 rct) 2 (f64* 0.7071067811865476 aw)) 3 (trig/cos ang)) 4 (trig/sin ang)) 5 q)))
 
   ;; Rejects failed trial points by increasing damping without recomputing accepted normal equations.
-  (def- lm-trial ((f f64-vec) (z f64-vec) (n i64) (x f64-vec) (cost f64) (a f64-vec) (g f64-vec)
-                  (active i32-vec) (mu f64) (left i64)) -> (r/Result f64-vec str)
+  (def- lm-trial ((prep f64-vec) (n i64) (x0 f64) (x1 f64) (x2 f64) (x3 f64) (x4 f64)
+                  (cost f64) (yp !f64-vec) (pv !f64-vec) (rows !f64-vec)
+                  (ag !f64-vec) (d !f64-vec) (mu f64) (left i64)) -> (r/Result f64-vec str)
     (if (or (fx= left 0) (f64> mu 1.0e20)) (r/Err "eis: CNLS did not converge within its iteration limit")
-      (match (ls/cholesky-step a g active mu)
-        ((r/None) (lm-trial f z n x cost a g active (f64* 10.0 mu) (fx- left 1)))
-        ((r/Some d)
-         (let* ((step (ls/norm-inf d 0 5 0.0)) (y (advance x d 0 (num/fresh-f64 5))))
-           (cond ((not (fit-coordinates? y 0 t)) (lm-trial f z n x cost a g active (f64* 10.0 mu) (fx- left 1)))
-             (t (let* ((rows (model-rows y f z n)) (cost1 (fitrows-cost rows)))
-                  (cond ((and (m/finite? cost1) (f64< cost1 cost))
-                         (if (or (f64< cost1 1.0e-30) (f64< step 2.0e-14)
-                                 (and (f64< step 1.0e-9) (f64<= (f64- cost cost1) (f64* 2.0e-14 cost)))) (fit-answer y)
-                           (lm-pass f z n y rows active (m/max-f 1.0e-15 (f64* 0.2 mu)) (fx- left 1))))
-                        ((and (f64< mu 0.1) (f64< step 2.0e-12)) (fit-answer x))
-                        (t (lm-trial f z n x cost a g active (f64* 10.0 mu) (fx- left 1))))))))))))
+      (let (((d1 !f64-vec) (chol5-step ag mu d)))
+        (if (f64= (lane d1 5) 0.0)
+          (lm-trial prep n x0 x1 x2 x3 x4 cost yp pv rows ag d1 (f64* 10.0 mu) (fx- left 1))
+          (let* ((d0 (lane d1 0)) (d1v (lane d1 1)) (d2v (lane d1 2)) (d3v (lane d1 3)) (d4v (lane d1 4))
+                 (step (max-u (max-u (max-u (max-u (abs-u d0) (abs-u d1v)) (abs-u d2v)) (abs-u d3v)) (abs-u d4v)))
+                 (y0 (f64+ x0 d0)) (y1 (f64+ x1 d1v)) (y2 (f64+ x2 d2v)) (y3 (f64+ x3 d3v)) (y4 (f64+ x4 d4v)))
+            (if (not (and (f64< (abs-u y0) 75.0) (f64< (abs-u y1) 75.0) (f64< (abs-u y2) 75.0)
+                          (alpha? y3) (f64< (abs-u y4) 75.0)))
+              (lm-trial prep n x0 x1 x2 x3 x4 cost yp pv rows ag d1 (f64* 10.0 mu) (fx- left 1))
+              (let* (((pv1 !f64-vec) (pack-pv pv y0 y1 y2 y3 y4))
+                     ((yp1 !f64-vec) (cnls-exp prep 0 n (lane pv1 5) y3 yp))
+                     ((rows1 !f64-vec) (cnls-rows prep yp1 pv1 0 n 0.0 0.0 0.0 0.0 0.0 0.0 rows))
+                     (cost1 (lane rows1 (fx+ (fx* 8 n) 5))))
+                (cond
+                  ((and (fin cost1) (f64< cost1 cost))
+                   (if (or (f64< cost1 1.0e-30) (f64< step 2.0e-14)
+                           (and (f64< step 1.0e-9) (f64<= (f64- cost cost1) (f64* 2.0e-14 cost))))
+                     (fit-answer y0 y1 y2 y3 y4)
+                     (lm-pass prep n y0 y1 y2 y3 y4 yp1 pv1 rows1 ag d1 (max-u 1.0e-15 (f64* 0.2 mu)) (fx- left 1))))
+                  ((and (f64< mu 0.1) (f64< step 2.0e-12)) (fit-answer x0 x1 x2 x3 x4))
+                  (t (lm-trial prep n x0 x1 x2 x3 x4 cost yp1 pv1 rows1 ag d1 (f64* 10.0 mu) (fx- left 1)))))))))))
 
-  ;; Forms the Gram matrix and gradient jointly on real and imaginary residual rows.
-  (def- lm-pass ((f f64-vec) (z f64-vec) (n i64) (x f64-vec) (rows FitRows) (active i32-vec) (mu f64) (left i64)) -> (r/Result f64-vec str)
-    (let* ((j (fitrows-jacobian rows))
-           (g (ls/normal-gradient j (fitrows-residual rows) 5 (fx* 2 n)))
-           (a (ls/normal-hessian j 5 (fx* 2 n)))
-           (cost (fitrows-cost rows)))
+  ;; Builds the Gram matrix only for accepted iterates and checks finiteness before damped trials.
+  (def- lm-pass ((prep f64-vec) (n i64) (x0 f64) (x1 f64) (x2 f64) (x3 f64) (x4 f64)
+                 (yp !f64-vec) (pv !f64-vec) (rows !f64-vec)
+                 (ag !f64-vec) (d !f64-vec) (mu f64) (left i64)) -> (r/Result f64-vec str)
+    (let* (((ag-a !f64-vec) (cnls-gram-a prep rows pv 0 n 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 ag))
+           ((ag-b !f64-vec) (cnls-gram-b rows 0 n 0.0 0.0 0.0 0.0 0.0 0.0 0.0 ag-a))
+           (cost (lane ag-b 20)))
       (cond
-        ((not (and (m/finite? cost) (num/finite-vector? g) (num/finite-vector? a)))
-         (r/Err "eis: unrepresentable CNLS linearization"))
-        ((f64< cost 1.0e-30) (fit-answer x))
-        (t (lm-trial f z n x cost a g active mu left)))))
+        ((not (finite-lanes? ag-b 0 21)) (r/Err "eis: unrepresentable CNLS linearization"))
+        ((f64< cost 1.0e-30) (fit-answer x0 x1 x2 x3 x4))
+        (t (lm-trial prep n x0 x1 x2 x3 x4 cost yp pv rows ag-b d mu left)))))
 
   ;; Validates data before either fitter forms weighted products.
   (def- spectrum? ((f f64-vec) (v f64-vec) (n i64)) -> bool
@@ -324,9 +509,14 @@
          (if (and (fixnump iterations) (ec/echem-size? iterations) (fx<= iterations (at cap 1))
                   (fx>= n 5) (fx<= n (at cap 1)) (fx<= 25 (at cap 0)) (fx<= (fx* 10 n) (at cap 0))
                   (fx<= n (fx/ (at cap 2) (fx* 64 iterations)))
-                  (fx= (len guess) 5) (fit-coordinates? guess 0 nil) (spectrum? freq obs n))
-           (let ((x (packed (m/log (lane guess 0)) (m/log (lane guess 1)) (m/log (lane guess 2)) (lane guess 3) (m/log (lane guess 4)))))
-             (lm-pass freq obs n x (model-rows x freq obs n) (i32-vec-make 5 0) 0.001 iterations))
+                  (fx= (len guess) 5) (fit-guess? guess 0) (spectrum? freq obs n))
+           (let* ((prep (cnls-prep freq obs 0 n (num/fresh-f64 (fx* 5 n))))
+                  (x0 (m/log (lane guess 0))) (x1 (m/log (lane guess 1))) (x2 (m/log (lane guess 2)))
+                  (x3 (lane guess 3)) (x4 (m/log (lane guess 4)))
+                  ((pv !f64-vec) (pack-pv (num/fresh-f64 6) x0 x1 x2 x3 x4))
+                  ((yp !f64-vec) (cnls-exp prep 0 n (lane pv 5) x3 (num/fresh-f64 n)))
+                  ((rows !f64-vec) (cnls-rows prep yp pv 0 n 0.0 0.0 0.0 0.0 0.0 0.0 (num/fresh-f64 (fx+ (fx* 8 n) 6)))))
+             (lm-pass prep n x0 x1 x2 x3 x4 yp pv rows (num/fresh-f64 21) (num/fresh-f64 6) 0.001 iterations))
            (r/Err "eis: invalid CNLS inputs or resource budget"))))))
 
   ;; Band limits scale ideal reactive tails and anchor the log-time Debye grid.
