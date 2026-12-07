@@ -1314,7 +1314,9 @@ xa_acr_reactor_rt_dep_sigs(Sigs) ->
     _Th27 = xa_sb_put("rt_acr_signal_sleeping_peer", nil, _Th26),
     _Th28 = xa_sb_put("rt_acr_wake_batch_on_worker", ["i64"], _Th27),
     _Th29 = xa_sb_put("rt_acr_dio_stat_fd", ["i64"], _Th28),
-    xa_sb_put("rt_acr_dio_detach_cstr", ["i64", "i64"], _Th29).
+    _Th30 = xa_sb_put("rt_acr_dio_detach_cstr", ["i64", "i64"], _Th29),
+    _Th31 = xa_sb_put("rt_acr_pagesz", ["i64"], _Th30),
+    xa_sb_put("rt_acr_madvise", ["i64"], _Th31).
 
 %% Verify reactor manifest validation, dual-arch (x86-64 & aarch64) Alien-S v2 lowering,
 %% ASM root signatures, AArch64 ASM labels, bclo mappings, and privileged AIR verification.
