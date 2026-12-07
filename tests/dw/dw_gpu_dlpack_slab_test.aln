@@ -1,0 +1,234 @@
+;;; CPU-only conformance for the CUDA pointer layout and host CSR staging contract.
+
+(import dw.gpu_dlpack_slab :as slab)
+(import dw.schema :as s)
+(import result :as r)
+
+;; Verifies dtype widths against the ordered ABI table.
+(def- widths-ok? ((dtype i64) (widths (list i64))) -> bool
+  (if (null widths) t
+    (and (= (slab/dw-dlpack-dtype-width dtype) (car widths)) (widths-ok? (+ dtype 1) (cdr widths)))))
+
+;; Checks the ABI constants and every dtype width, including the invalid sentinel.
+(def- abi-ok? () -> bool
+  (and (= (slab/dw-dlpack-abi-version) 1) (= (slab/dw-dlpack-run-async) 1)
+       (= (slab/dw-dlpack-dtype-width -1) 0)
+       (widths-ok? 0 (list 4 8 4 4 8 8 1 2 2 1 0))))
+
+;; Checks actual aligned starts, widths, ordered non-overlap, and slab containment.
+(def- layout-ok? ((xs (list slab/DwSlabSlice)) (offsets (list i64)) (counts (list i64))
+                   (dtypes (list i64)) (names (list str)) (prev-end int) (total int)) -> bool
+  (if (null xs) (and (null offsets) (null counts) (null dtypes) (null names) (<= prev-end total))
+    (let* ((x (car xs)) (off (slab/dwslabslice-offset-bytes x))
+           (n (slab/dwslabslice-numel x)) (dt (slab/dwslabslice-dtype x))
+           (end (+ off (* n (slab/dw-dlpack-dtype-width dt)))))
+      (and (not (null offsets)) (not (null counts)) (not (null dtypes)) (not (null names))
+           (equal (slab/dwslabslice-name x) (car names))
+           (= off (car offsets)) (= n (car counts)) (= dt (car dtypes))
+           (slab/dwslabslice-align-ok x) (= (mod off 256) 0)
+           (<= prev-end off) (<= end total)
+           (layout-ok? (cdr xs) (cdr offsets) (cdr counts) (cdr dtypes) (cdr names) end total)))))
+
+;; Checks that every view becomes the right rotating-ring pointer argument without a static flag.
+(def- ptrs-ok? ((xs (list slab/DwSlabSlice)) (ps (list slab/DwGpuPtrArg)) (base int)) -> bool
+  (if (null xs) (null ps)
+    (and (not (null ps))
+         (= (slab/dwgpuptrarg-dev-ptr (car ps)) (+ base (slab/dwslabslice-offset-bytes (car xs))))
+         (= (slab/dwgpuptrarg-numel (car ps)) (slab/dwslabslice-numel (car xs)))
+         (= (slab/dwgpuptrarg-dtype (car ps)) (slab/dwslabslice-dtype (car xs)))
+         (= (slab/dwgpuptrarg-flags (car ps)) 0)
+         (ptrs-ok? (cdr xs) (cdr ps) base))))
+
+;; Exercises multiple groups, mixed dtype widths, exact padding and unsigned device addresses.
+(def- multi-layout-ok? () -> bool
+  (let ((groups (list (slab/make-dwjaggedspec 3 34 4 2 4 7) (slab/make-dwjaggedspec 1 1 2 4 2 -1))))
+    (match (slab/dw-gpu-slab-plan 2 64 8 groups 4609)
+      ((r/Err _) nil)
+      ((r/Ok p)
+       (let ((xs (slab/dwgpuslabplan-slices p)) (total (slab/dwgpuslabplan-total-bytes p))
+             (base 9223372036854775808))
+         (and (= total 2304)
+              (layout-ok? xs (list 0 256 768 1024 1280 1536 1792 2048) (list 128 34 6 7 34 1 2 3)
+                (list 8 4 2 4 7 2 4 2)
+                (list "dense" "jagged.0.values" "jagged.0.lengths" "jagged.0.offsets" "jagged.0.weights"
+                      "jagged.1.values" "jagged.1.lengths" "jagged.1.offsets") 0 total)
+              (r/err-p (slab/dw-gpu-slab-plan 2 64 8 groups 4607))
+              (r/err-p (slab/dw-gpu-slab-bind p 0))
+              (r/err-p (slab/dw-gpu-slab-bind p 257))
+              (r/err-p (slab/dw-gpu-slab-bind p 18446744073709551360))
+              (match (slab/dw-gpu-slab-bind p (+ base total))
+                ((r/Ok ps) (ptrs-ok? xs ps (+ base total)))
+                ((r/Err _) nil))))))))
+
+;; Checks a zero-footprint dense batch and a zero-row CSR batch with a real offset sentinel.
+(def- empty-ok? () -> bool
+  (let ((g (slab/make-dwjaggedspec 3 0 4 2 2 0)))
+    (and (match (slab/dw-gpu-slab-plan 0 5 1 nil 0)
+           ((r/Ok p) (and (= (slab/dwgpuslabplan-total-bytes p) 0) (r/ok-p (slab/dw-gpu-slab-bind p 0))))
+           ((r/Err _) nil))
+         (match (slab/dw-gpu-slab-plan 0 5 7 (list g) 512)
+           ((r/Ok p) (and (= (slab/dwgpuslabplan-total-bytes p) 256)
+                          (layout-ok? (slab/dwgpuslabplan-slices p) (list 0 0 0 0 256) (list 0 0 0 1 0)
+                            (list 7 4 2 2 0) (list "dense" "jagged.0.values" "jagged.0.lengths" "jagged.0.offsets" "jagged.0.weights") 0 256)))
+           ((r/Err _) nil))
+         (match (slab/dw-jagged-col (i64-vec-from-list (list 0)) (i64-vec-make 0 0)
+                                    (slab/JaggedF32Weights (f32-vec-make 0 0.0)))
+           ((r/Err _) nil)
+           ((r/Ok col)
+            (and (r/none-p (slab/dw-jagged-row col 0))
+                 (match (slab/dw-jagged-encode col 0 g)
+                   ((r/Err _) nil)
+                   ((r/Ok b) (and (= (len (slab/dwjaggedbytes-values b)) 0)
+                                  (= (len (slab/dwjaggedbytes-lengths b)) 0)
+                                  (equal (slab/dwjaggedbytes-offsets b) (bytes-u32 0))
+                                  (equal (slab/dwjaggedbytes-weights b) (r/Some "")))))))))))
+
+;; Checks extent, range, shape and encoding failures before device allocation.
+(def- rejects-ok? () -> bool
+  (and (r/err-p (slab/dw-gpu-slab-plan -1 0 0 nil 0))
+       (r/err-p (slab/dw-gpu-slab-plan 1 1 4 nil 512))
+       (r/err-p (slab/dw-gpu-slab-plan 1 1 0 nil -1))
+       (r/err-p (slab/dw-gpu-slab-plan 1 1 0 nil 18446744073709551616))
+       (r/err-p (slab/dw-gpu-slab-plan 1 1 0 nil 511))
+       (r/ok-p (slab/dw-gpu-slab-plan 1 8589934592 1 nil 137438953472))
+       (r/err-p (slab/dw-gpu-slab-plan 1 8589934593 1 nil 137438953984))
+       (r/err-p (slab/dw-gpu-slab-plan 4294967296 4294967296 0 nil 18446744073709551615))
+       (r/err-p (slab/dw-gpu-slab-plan 4294967296 0 0 (list (slab/make-dwjaggedspec 4294967296 0 4 2 2 -1))
+                                      18446744073709551615))
+       (r/err-p (slab/dw-gpu-slab-plan 0 1 0 (list (slab/make-dwjaggedspec 1 1 4 2 2 -1)) 8192))
+       (r/err-p (slab/dw-gpu-slab-plan 2 1 0 (list (slab/make-dwjaggedspec 2 2147483648 4 4 2 -1)) 68719476736))
+       (r/err-p (slab/dw-gpu-slab-plan 1 1 0 (list (slab/make-dwjaggedspec 1 2147483648 4 2 4 -1)) 68719476736))
+       (r/err-p (slab/dw-gpu-slab-plan 1 1 0 (list (slab/make-dwjaggedspec 1 0 4 2 2 8)) 8192))))
+
+;; An unknown row distribution can put all nnz into one row, even with multiple tables.
+(def- lengths-limit-ok? () -> bool
+  (let ((n 2147483648) (budget 68719476736))
+    (and (r/ok-p (slab/dw-gpu-slab-plan 1 1 0 (list (slab/make-dwjaggedspec 2 (- n 1) 4 2 4 -1)) budget))
+         (match (slab/dw-gpu-slab-plan 1 1 0 (list (slab/make-dwjaggedspec 2 n 4 2 4 -1)) budget)
+           ((r/Err (s/DwErrInvalidArg _)) t)
+           (_ nil))
+         (r/ok-p (slab/dw-gpu-slab-plan 1 1 0 (list (slab/make-dwjaggedspec 2 n 4 4 4 -1)) budget)))))
+
+;; Makes a list of equal group specs for an ABI descriptor-count boundary test.
+(def- repeat-group ((n i64) (g slab/DwJaggedSpec) (out (list slab/DwJaggedSpec))) -> (list slab/DwJaggedSpec)
+  (if (= n 0) out (repeat-group (- n 1) g (cons g out))))
+
+;; Tests RT_PLAN_MAX_IO exactly, independently of available VRAM.
+(def- descriptor-limit-ok? () -> bool
+  (let* ((weighted (slab/make-dwjaggedspec 1 1 2 2 2 0))
+         (unweighted (slab/make-dwjaggedspec 1 1 2 2 2 -1))
+         (groups (repeat-group 255 weighted (list unweighted))))
+    (and (match (slab/dw-gpu-slab-plan 1 1 0 groups 524288)
+           ((r/Ok p) (= (len (slab/dwgpuslabplan-slices p)) 1024))
+           ((r/Err _) nil))
+         (match (slab/dw-gpu-slab-plan 1 1 0 (repeat-group 256 weighted nil) 1048576)
+           ((r/Err (s/DwErrOverflow _)) t)
+           (_ nil)))))
+
+;; Checks leading, interior and terminal offsets and weight cardinality independently.
+(def- invalid-cols-ok? () -> bool
+  (let ((v (i64-vec-from-list (list 1 2))) (none (slab/JaggedUnweighted)))
+    (and (r/err-p (slab/dw-jagged-col (i64-vec-make 0 0) v none))
+         (r/err-p (slab/dw-jagged-col (i64-vec-from-list (list 1 2)) v none))
+         (r/err-p (slab/dw-jagged-col (i64-vec-from-list (list 0 2 1 2)) v none))
+         (r/err-p (slab/dw-jagged-col (i64-vec-from-list (list 0 9223372036854775807 2)) v none))
+         (r/err-p (slab/dw-jagged-col (i64-vec-from-list (list 0 1)) v none))
+         (r/err-p (slab/dw-jagged-col (i64-vec-from-list (list 0 2)) v (slab/JaggedF64Weights (f64-vec-make 1 0.0)))))))
+
+;; Checks exact staging bytes for signed values, zero-length rows and f16 weights.
+(def- encoded-ok? ((col slab/DwJaggedCol)) -> bool
+  (match (slab/dw-jagged-encode col 2 (slab/make-dwjaggedspec 2 3 2 4 2 7))
+    ((r/Err _) nil)
+    ((r/Ok b)
+     (and (equal (slab/dwjaggedbytes-values b) (cat (bytes-u32 -2147483648) (bytes-u32 17) (bytes-u32 2147483647)))
+          (equal (slab/dwjaggedbytes-lengths b) (cat (bytes-u64 2) (bytes-u64 0) (bytes-u64 1) (bytes-u64 0)))
+          (equal (slab/dwjaggedbytes-offsets b) (cat (bytes-u32 0) (bytes-u32 2) (bytes-u32 2) (bytes-u32 3) (bytes-u32 3)))
+          (match (slab/dwjaggedbytes-weights b)
+            ((r/Some w) (and (= (len w) 6) (= (bytes-u16-at w 0) 15360)
+                             (= (bytes-u16-at w 2) 49152) (= (bytes-u16-at w 4) 32768)))
+            ((r/None) nil))))))
+
+;; Distinguishes the equal-width ABI codes and checks native f32 staging against f16 conversion.
+(def- f32-source-weights-ok? () -> bool
+  (match (slab/dw-jagged-col (i64-vec-from-list (list 0 2))
+           (i64-vec-from-list (list 1 2))
+           (slab/JaggedF32Weights (f32-vec-from-list (list 1.0 -0.0))))
+    ((r/Err _) nil)
+    ((r/Ok col)
+     (and (match (slab/dw-jagged-encode col 1 (slab/make-dwjaggedspec 1 2 4 4 4 0))
+            ((r/Ok b) (equal (slab/dwjaggedbytes-weights b)
+                             (r/Some (cat (bytes-u32 1065353216) (bytes-u32 2147483648)))))
+            ((r/Err _) nil))
+          (match (slab/dw-jagged-encode col 1 (slab/make-dwjaggedspec 1 2 4 4 4 7))
+            ((r/Ok b) (match (slab/dwjaggedbytes-weights b)
+                        ((r/Some w) (and (= (len w) 4) (= (bytes-u16-at w 0) 15360)
+                                         (= (bytes-u16-at w 2) 32768)))
+                        ((r/None) nil)))
+            ((r/Err _) nil))
+          (match (slab/dw-jagged-encode col 1 (slab/make-dwjaggedspec 1 2 4 4 4 8))
+            ((r/Err (s/DwErrInvalidArg _)) t)
+            (_ nil))))))
+
+;; Checks zero-copy logical prefix indexing and that staging only reads retained lanes.
+(def- prefix-ok? ((col slab/DwJaggedCol)) -> bool
+  (match (slab/dw-jagged-truncate col 2)
+    ((r/Err _) nil)
+    ((r/Ok p)
+     (and (= (slab/dwjaggedcol-rows p) 2) (= (slab/dwjaggedcol-nnz p) 2)
+          (r/none-p (slab/dw-jagged-row p 2))
+          (match (slab/dw-jagged-row p 1)
+            ((r/None) nil)
+            ((r/Some span) (and (= (slab/dwjaggedspan-start span) 2) (= (slab/dwjaggedspan-numel span) 0)
+                                (= (i64-vec-len (slab/dwjaggedspan-values span)) 3))))
+          (match (slab/dw-jagged-encode p 2 (slab/make-dwjaggedspec 1 2 4 2 4 0))
+            ((r/Err _) nil)
+            ((r/Ok b) (and (equal (slab/dwjaggedbytes-values b) (cat (bytes-u64 -2147483648) (bytes-u64 17)))
+                           (equal (slab/dwjaggedbytes-weights b) (r/Some (cat (bytes-u32 1065353216) (bytes-u32 3221225472)))))))))))
+
+;; Checks nonempty spans and rejects invalid row, prefix, shape and weight selections.
+(def- valid-col-ok? () -> bool
+  (match (slab/dw-jagged-col (i64-vec-from-list (list 0 2 2 3 3))
+           (i64-vec-from-list (list -2147483648 17 2147483647))
+           (slab/JaggedF64Weights (f64-vec-from-list (list 1.0 -2.0 -0.0))))
+    ((r/Err _) nil)
+    ((r/Ok col)
+     (and (match (slab/dw-jagged-row col 2)
+            ((r/None) nil)
+            ((r/Some span) (let ((start (slab/dwjaggedspan-start span)))
+                             (and (= start 2) (= (slab/dwjaggedspan-numel span) 1)
+                                  (= (i64-vec-ref (slab/dwjaggedspan-values span) start) 2147483647)))))
+          (r/none-p (slab/dw-jagged-row col -1))
+          (r/none-p (slab/dw-jagged-row col 9223372036854775808))
+          (r/err-p (slab/dw-jagged-truncate col 5))
+          (r/err-p (slab/dw-jagged-encode col 3 (slab/make-dwjaggedspec 2 3 2 4 2 7)))
+          (r/err-p (slab/dw-jagged-encode col 2 (slab/make-dwjaggedspec 2 3 2 4 2 -1)))
+          (encoded-ok? col) (prefix-ok? col)))))
+
+;; A full-width value fits i64 staging but must not silently narrow or wrap into i32.
+(def- wide-value-ok? () -> bool
+  (match (slab/dw-jagged-col (i64-vec-from-list (list 0 1))
+           (i64-vec-from-list (list -9223372036854775808)) (slab/JaggedUnweighted))
+    ((r/Err _) nil)
+    ((r/Ok col)
+     (and (match (slab/dw-jagged-encode col 1 (slab/make-dwjaggedspec 1 1 2 2 4 -1))
+            ((r/Err (s/DwErrOverflow _)) t)
+            (_ nil))
+          (match (slab/dw-jagged-encode col 1 (slab/make-dwjaggedspec 1 1 4 2 4 -1))
+            ((r/Err _) nil)
+            ((r/Ok b) (and (equal (slab/dwjaggedbytes-values b) (bytes-u64 -9223372036854775808))
+                           (r/none-p (slab/dwjaggedbytes-weights b)))))))))
+
+;; Returns a marker under zero capabilities, naming a specific invariant on failure.
+(def main () -> str
+  (cond
+    ((not (abi-ok?)) "FAIL ABI")
+    ((not (multi-layout-ok?)) "FAIL multi-table layout and binding")
+    ((not (empty-ok?)) "FAIL empty batch")
+    ((not (rejects-ok?)) "FAIL rejected layout")
+    ((not (lengths-limit-ok?)) "FAIL signed CSR length ceiling")
+    ((not (descriptor-limit-ok?)) "FAIL ABI descriptor limit")
+    ((not (invalid-cols-ok?)) "FAIL invalid CSR")
+    ((not (valid-col-ok?)) "FAIL row views, prefix or serialization")
+    ((not (f32-source-weights-ok?)) "FAIL f32 source weights and ABI half types")
+    ((not (wide-value-ok?)) "FAIL i64 value staging")
+    (else "DW_GPU_DLPACK_SLAB_OK ALL_TESTS_PASSED")))

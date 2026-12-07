@@ -2433,6 +2433,7 @@
 ;; qemu-aarch64, the Wave-6D R56 and R58 spill regressions (default capabilities) in every mode, the Wave-8B Parquet
 ;; footer-trust regressions (--strict-types) in every mode and on AArch64 -O2, and the round-78 dw.gpu_plan
 ;; compile/route and CPU-backend driver regressions in every mode plus AArch64.
+;; Also runs the pure GPU slab and CSR staging contract in all modes, ACR and AArch64.
 (def run-dw (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
     (run-modes repo-dir alien "dw M1a-W10 suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W10 TEST SUITE: 31 / 31 PASS"
@@ -2440,6 +2441,11 @@
     (run-modes repo-dir alien "dw_r54 regressions --strict-types --caps none" "tests/dw/dw_r54_regress_test.aln"
       (list "--strict-types" "--caps" "none") "DW_R54_OK ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "dw_r54" "tests/dw/dw_r54_regress_test.aln")
+    (run-modes repo-dir alien "dw GPU slab --strict-types --caps none" "tests/dw/dw_gpu_dlpack_slab_test.aln"
+      (list "--strict-types" "--caps" "none") "DW_GPU_DLPACK_SLAB_OK ALL_TESTS_PASSED" (all-modes))
+    (run-modes repo-dir alien "dw GPU slab --acr --strict-types --caps none" "tests/dw/dw_gpu_dlpack_slab_test.aln"
+      (list "--acr" "--strict-types" "--caps" "none") "DW_GPU_DLPACK_SLAB_OK ALL_TESTS_PASSED" (list 'o2))
+    (run-pure-a64 repo-dir alien tmp-dir "dw_gpu_dlpack_slab" "tests/dw/dw_gpu_dlpack_slab_test.aln")
     (run-modes repo-dir alien "dw_r56 regressions --strict-types --caps none" "tests/dw/dw_r56_regress_test.aln"
       (list "--strict-types" "--caps" "none") "DW_R56_OK ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "dw_r56" "tests/dw/dw_r56_regress_test.aln")
