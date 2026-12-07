@@ -32,7 +32,7 @@
     H3WebServer h3webserver-port h3webserver-pub
     h3-default-cfg h3-validate-cfg h3-alt-svc-header h3-mw-alt-svc
     h3-0rtt-safe-p h3-check-early-data h3-forbidden-header-p h3-validate-fields h3-final-status
-    h3-host-allowed-p h3-admit-request h3-to-webreq h3-finalize-resp h3-routed
+    h3-host-allowed-p h3-admit-request h3-to-webreq h3-finalize-resp h3-finalize-resp-for h3-routed
     h3-server-start h3-server-port h3-server-pub h3-server-stop h3-server-stop-deadline h3-server-stats
     h3-client-connect h3-client-with-authority h3-client-req h3-client-get h3-client-close)
 
@@ -350,14 +350,14 @@
               (if (fx= st 405) (list (cons "allow" "GET, HEAD, OPTIONS")) nil))
       (wt/http-status-reason st)))
 
-  ;; Lowercase response fields, dropping hop-by-hop, content-length and handler nosniff overrides
+  ;; Lowercase response fields, dropping hop-by-hop, content-length, :early-hint and handler nosniff overrides
   ;; (acr_h3 recomputes content-length; nosniff is re-added canonically). Handler alt-svc is dropped only
   ;; when strip-alt is set (the server injects its own).
   (def- resp-fields ((hs (list (pair str str))) (strip-alt bool) (acc (list (pair str str)))) -> (list (pair str str))
     (if (null hs) (reverse acc)
       (let ((n (wt/ascii-lower (car (car hs)))))
         (resp-fields (cdr hs) strip-alt
-          (if (or (h3-forbidden-header-p n (cdr (car hs))) (equal n "te") (equal n "content-length")
+          (if (or (h3-forbidden-header-p n (cdr (car hs))) (equal n "te") (equal n "content-length") (wt/early-hint-field-p n)
                   (equal n "x-content-type-options") (and strip-alt (equal n "alt-svc")))
             acc
             (cons (cons n (cdr (car hs))) acc))))))
@@ -375,7 +375,8 @@
       ((wt/RespEmpty) "")
       ((wt/RespBytes d) d)
       ((wt/RespHtml doc) (html/safehtml-bytes doc))
-      ((wt/RespAssetId _) "")))
+      ((wt/RespAssetId _) "")
+      ((wt/RespHeadLen _) "")))
 
   ;; Prebuilt canonical JSON / plain-text header lists with nosniff (avoids per-request header revalidation).
   (def- fast-json-hdrs () -> (list (pair str str))
@@ -400,35 +401,51 @@
 
   ;; Map a handler WebResp to the wire: 501 for RespAssetId, 500 for a non-final status, invalid header
   ;; bytes or values with leading/trailing whitespace (RFC 9114 10.3), else lowercase sanitized fields
-  ;; plus nosniff and (when alt-svc is non-empty) Alt-Svc.
+  ;; plus nosniff and (when alt-svc is non-empty) Alt-Svc. Method-agnostic, so a RespHeadLen body is 500.
   (def h3-finalize-resp ((resp wt/WebResp) (alt-svc str)) -> h3/H3Response
+    (h3-finalize-resp-for resp alt-svc nil))
+
+  ;; HEAD length of a GET body (RFC 9110 8.6): exact for bytes and HTML (a deferred page is rendered once to measure
+  ;; it), the declared RespHeadLen value, or -1 to omit content-length.
+  (def- head-body-len ((b wt/RespBody)) -> i64
+    (match b
+      ((wt/RespEmpty) 0)
+      ((wt/RespBytes d) (len d))
+      ((wt/RespHtml doc) (let ((n (html/safehtml-byte-len doc))) (if (fx>= n 0) n (len (html/safehtml-bytes doc)))))
+      ((wt/RespHeadLen n) (if (fx< n 0) -1 n))
+      ((wt/RespAssetId _) -1)))
+
+  ;; h3-finalize-resp for a request whose method is HEAD when head is set: the reply carries no content and an
+  ;; explicit content-length equal to the GET length (omitted when unknown); RespHeadLen on any other method is 500.
+  (def h3-finalize-resp-for ((resp wt/WebResp) (alt-svc str) (head bool)) -> h3/H3Response
     (match (wt/webresp-body resp)
       ((wt/RespAssetId _) (err-resp 501))
+      ((wt/RespHeadLen _) (if head (finalize-validated resp alt-svc t) (err-resp 500)))
       ((wt/RespBytes d)
        (let* ((st (wt/webresp-status resp))
-              (fast (if (and (wt/resp-status-final-p st) (equal alt-svc ""))
+              (fast (if (and (not head) (wt/resp-status-final-p st) (equal alt-svc ""))
                       (fast-h3-hdrs (wt/webresp-headers resp))
                       nil)))
          (if (not (null fast))
            (h3/make-h3response st fast d)
-           (match (wt/validate-resp-headers resp)
-             ((res/Err _) (err-resp 500))
-             ((res/Ok _)
-              (let* ((strip (not (equal alt-svc "")))
-                     (fs (cons (cons "x-content-type-options" "nosniff") (resp-fields (wt/webresp-headers resp) strip nil))))
-                (if (not (resp-values-ok fs)) (err-resp 500)
-                  (h3/make-h3response st
-                    (if strip (append fs (list (cons "alt-svc" alt-svc))) fs) d))))))))
-      (_
-       (match (wt/validate-resp-headers resp)
-         ((res/Err _) (err-resp 500))
-         ((res/Ok _)
-          (let* ((strip (not (equal alt-svc "")))
-                 (fs (cons (cons "x-content-type-options" "nosniff") (resp-fields (wt/webresp-headers resp) strip nil))))
-            (if (not (resp-values-ok fs)) (err-resp 500)
-              (h3/make-h3response (wt/webresp-status resp)
-                (if strip (append fs (list (cons "alt-svc" alt-svc))) fs)
-                (resp-bytes (wt/webresp-body resp))))))))))
+           (finalize-validated resp alt-svc head))))
+      (_ (finalize-validated resp alt-svc head))))
+
+  ;; Validated slow path of h3-finalize-resp-for: sanitized fields, nosniff, optional Alt-Svc and, on HEAD, the
+  ;; GET content-length (never on a 204 or 304) with an empty body.
+  (def- finalize-validated ((resp wt/WebResp) (alt-svc str) (head bool)) -> h3/H3Response
+    (match (wt/validate-resp-headers resp)
+      ((res/Err _) (err-resp 500))
+      ((res/Ok _)
+       (let* ((strip (not (equal alt-svc "")))
+              (fs (cons (cons "x-content-type-options" "nosniff") (resp-fields (wt/webresp-headers resp) strip nil)))
+              (st (wt/webresp-status resp))
+              (hl (if (and head (not (fx= st 204)) (not (fx= st 304))) (head-body-len (wt/webresp-body resp)) -1))
+              (fs1 (if strip (append fs (list (cons "alt-svc" alt-svc))) fs)))
+         (if (not (resp-values-ok fs)) (err-resp 500)
+           (h3/make-h3response st
+             (if (fx>= hl 0) (append fs1 (list (cons "content-length" (str hl)))) fs1)
+             (if head "" (resp-bytes (wt/webresp-body resp)))))))))
 
   ;; Copy req with captured route params.
   (def- with-params ((r wt/WebReq) (ps (vec (pair str str)))) -> wt/WebReq
@@ -573,7 +590,7 @@
     (let ((r (xa-try (lambda () -> h3/H3Response
                        (let* ((w0 (funcall handler req env))
                               (w1 (if sec (sec-headers w0 env cfg) w0)))
-                         (h3-finalize-resp w1 alt))))))
+                         (h3-finalize-resp-for w1 alt (equal (wt/webreq-method req) "HEAD")))))))
       (if (and (vecp r) (eq (at r 0) 'ok))
         (at r 1)
         nil)))

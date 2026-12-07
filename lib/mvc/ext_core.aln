@@ -479,8 +479,12 @@
   (def mvc-unpack-local-resp ((st i64) (hs (list (pair str str))) (ts (list (pair str str)))
                               (kind sym) (bytes str) (raw-html bool)) -> wt/WebResp
     (wt/make-webresp st hs ts
-      (case kind (empty (wt/RespEmpty)) (asset (wt/RespAssetId bytes)) (else (wt/RespBytes bytes)))
+      (case kind (empty (wt/RespEmpty)) (asset (wt/RespAssetId bytes)) (head-len (head-len-body bytes)) (else (wt/RespBytes bytes)))
       raw-html))
+
+  ;; Decode a packed RespHeadLen length (decimal, or "-1" for an omitted Content-Length).
+  (def- head-len-body ((bytes str)) -> wt/RespBody
+    (let ((n (wt/parse-nonneg-i64-strict bytes))) (wt/RespHeadLen (if (null n) -1 n))))
 
   ;; True iff req carries a non-empty request body.
   (def mvc-body-present-p ((req wt/WebReq)) -> bool
@@ -503,6 +507,7 @@
       ((wt/RespEmpty) (cons 'empty ""))
       ((wt/RespBytes s) (cons 'bytes s))
       ((wt/RespAssetId id) (cons 'asset id))
+      ((wt/RespHeadLen n) (cons 'head-len (if (fx< n 0) "-1" (str n))))
       ((wt/RespHtml d) (cons 'html (html/safehtml-bytes d)))))
 
   ;; Reconstruct a WebResp for FilterBox fallback, preserving RespHtml as a real RespHtml variant.
@@ -512,6 +517,7 @@
       (case kind
         (empty (wt/RespEmpty))
         (asset (wt/RespAssetId bytes))
+        (head-len (head-len-body bytes))
         (html (wt/RespHtml (html/html-render-safe (html/h-text bytes))))
         (else (wt/RespBytes bytes)))
       raw-html))

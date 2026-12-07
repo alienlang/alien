@@ -997,17 +997,29 @@ user_headers(Hs, Acc) ->
             )
     end.
 
-%% Response header fields for r.
+%% Response header fields for r. A HEAD response sends no content (RFC 9110 8.6): a strict decimal content-length
+%% supplied by the handler is the GET length it reports; without one the body length is used when a body was
+%% supplied, and content-length is omitted for an empty body.
 % local
-% -spec response_fields(h3response()) -> list({string(), string()}).
-response_fields(R) ->
+% -spec response_fields(h3response(), boolean()) -> list({string(), string()}).
+response_fields(R, Head) ->
     Body = h3response_body(R),
     St = h3response_status(R),
     Bare = ((St =:= 204) orelse (St =:= 304)),
     Uhs = h3response_headers(R),
+    Hcl = case al_truthy(Head) of
+        true -> parse_dec(h3_header_get(lower_headers(Uhs, nil), "content-length"), 0, 0);
+        false -> -1
+    end,
     Cl = case al_truthy(Bare) of
         true -> nil;
-        false -> [al_cons("content-length", al_str(al_len(Body)))]
+        false -> case (Hcl >= 0) of
+            true -> [al_cons("content-length", al_str(Hcl))];
+            false -> case (al_truthy(Head) andalso (al_len(Body) =:= 0)) of
+                true -> nil;
+                false -> [al_cons("content-length", al_str(al_len(Body)))]
+            end
+        end
     end,
     case (Uhs =:= nil orelse Uhs =:= []) of
         true -> al_cons(al_cons(":status", al_str(St)), Cl);
@@ -1030,7 +1042,7 @@ response_wire_blk(R, Head, Blk) ->
 % local
 % -spec response_wire(h3response(), boolean()) -> string().
 response_wire(R, Head) ->
-    response_wire_blk(R, Head, qpack_encode_field_section(response_fields(R))).
+    response_wire_blk(R, Head, qpack_encode_field_section(response_fields(R, Head))).
 
 %% H3 connection error for the first frame that may not appear on a request stream (RFC 9114 Sections
 %% 7.1, 7.2): HTTP/2-only types (0x02, 0x06, 0x08, 0x09) and control-only frames (CANCEL_PUSH,
@@ -2145,7 +2157,7 @@ request_actor(C, Sid, Owner, Handler, QpackOn, Init, InitFin) ->
             false -> Resp = Handler(Req),
             Head = (h3request_method(Req) =:= "HEAD"),
             EncBlk = case al_truthy(QpackOn) of
-                true -> qpack_rpc_enc_opt(Owner, Sid, response_fields(Resp));
+                true -> qpack_rpc_enc_opt(Owner, Sid, response_fields(Resp, Head));
                 false -> nil
             end,
             EncOk = ((not al_truthy(QpackOn)) orelse (not (EncBlk =:= nil orelse EncBlk =:= []))),
@@ -2155,7 +2167,7 @@ request_actor(C, Sid, Owner, Handler, QpackOn, Init, InitFin) ->
                         Resp,
                         Head,
                         case (EncBlk =:= nil orelse EncBlk =:= []) of
-                            true -> qpack_encode_field_section(response_fields(Resp));
+                            true -> qpack_encode_field_section(response_fields(Resp, Head));
                             false -> EncBlk
                         end
                     );
