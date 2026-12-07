@@ -33,11 +33,17 @@
 (def- r76-rej ((nm str) (prog str) (c str) (ev str)) -> (list str)
   (list nm prog c c c c c ev ev c "*" "*" c c c c))
 
-;; A case returning `v` unchecked and trapping with `msg` in every compiled `--check-contracts` tier; alien-eval, which
-;; checks no container elements, returns `v` in both of its tiers.
+;; A case returning `v` unchecked and trapping with `msg` in every compiled and evaluated `--check-contracts` tier.
 (def- r76-cc ((nm str) (prog str) (v str) (msg str)) -> (list str)
-  (list nm prog (cat "=" v) msg msg msg msg (cat "=" v) (cat "=" v) (cat "=" v) "*" "*" (cat "=" v) (cat "=" v)
-    (cat "=ret=" (cat v " exit=0")) msg))
+  (let ((emsg (cond
+                ((string-eq-at msg 0 "Contract violation: requires ")
+                 (cat "Contract violation (requires) " (sub msg 29 (len msg))))
+                ((string-eq-at msg 0 "Contract violation: ensures ")
+                 (cat "Contract violation (ensures) " (sub msg 28 (len msg))))
+                ((string-eq-at msg 0 "let binder ") "Contract violation (let) in let")
+                (t msg))))
+    (list nm prog (cat "=" v) msg msg msg msg (cat "=" v) emsg (cat "=" v) "*" "*" (cat "=" v) (cat "=" v)
+      (cat "=ret=" (cat v " exit=0")) msg)))
 
 ;; The shared `Even` prelude.
 (def- r76-ev () -> str
@@ -209,7 +215,8 @@
 (def main () -> i64 (m/f -5))")
         "lambda parameter ys failed refinement check" "lambda parameter ys failed refinement check"
         "lambda parameter ys failed refinement check" "lambda parameter ys failed refinement check"
-        "lambda parameter ys failed refinement check" "=1" "=1" "lambda parameter ys failed refinement check" "*" "*"
+        "lambda parameter ys failed refinement check" "lambda parameter ys failed refinement check"
+        "lambda parameter ys failed refinement check" "lambda parameter ys failed refinement check" "*" "*"
         "lambda parameter ys failed refinement check" "lambda parameter ys failed refinement check"
         "lambda parameter ys failed refinement check" "lambda parameter ys failed refinement check"))))
 

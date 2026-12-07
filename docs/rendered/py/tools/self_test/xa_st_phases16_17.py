@@ -2946,9 +2946,9 @@ def xat_p16e_reject_cases_at(opt_flag, opt_lbl):
         ],
         [
             ("p16e_rej_parlet_capu_" + opt_lbl),
-            "(def f ((v !vec)) (par-let ((a (at v 0)) (b 1)) (+ a b)))\n",
+            "(def f ((v !vec)) (par-let ((a (len (list v))) (b 1)) (+ a b)))\n",
             [opt_flag],
-            ["Uniqueness error"],
+            ["cannot consume or update the outer unique variable"],
             ("Phase16E-rej-parlet-capuniq-" + opt_lbl)
         ],
         [

@@ -2489,14 +2489,20 @@ func xaeT12FvPushLamRefs(ps any, rest any, sc any, smap any, stk any) any {
 		} else if (pairp(rr) &&
 			alTruthy(xaeProperListP(rr)) &&
 			(xaeProperListLenLoop(rr, 0) == 2) &&
-			symbolp(alHead(rr)) &&
-			(!(alHead(rr) == nil)) &&
-			alTruthy(func() any {
-				ar := xaeLookupTdeclArity(stringDowncase(alStr(alHead(rr))), smap)
-				return ((!(ar == nil)) && (ar == 0))
-			}()) &&
+			(pairp(alHead(rr)) ||
+				(symbolp(alHead(rr)) &&
+					(!(alHead(rr) == nil)) &&
+					alTruthy(func() any {
+						ar := xaeLookupTdeclArity(stringDowncase(alStr(alHead(rr))), smap)
+						return ((!(ar == nil)) && (ar == 0))
+					}()))) &&
 			alTruthy(xaeT12RetPredFormP(alHead(alTail(rr)), smap, map[any]any{}))) {
-			return alCons(alCons(alHead(alTail(rr)), alPut(sc, "result", true)), stk)
+			return xaeT12FvPushSpec(
+				alHead(rr),
+				sc,
+				smap,
+				alCons(alCons(alHead(alTail(rr)), alPut(sc, "result", true)), stk),
+			)
 		} else {
 			return xaeT12FvPushSpec(rr, sc, smap, stk)
 		}

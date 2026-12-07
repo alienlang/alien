@@ -2556,13 +2556,14 @@ export function xaeT12FvPushLamRefs(ps: unknown, rest: unknown, sc: unknown, sma
   const s1 = ((rr === null) ? stk : ((pairp(rr) &&
     al_truthy(xaeProperListP(rr)) &&
     (xaeProperListLenLoop(rr, 0n) === 2n) &&
-    symbolp(head(rr)) &&
-    (!(head(rr) === null)) &&
-    al_truthy((() => {
-      const ar = xaeLookupTdeclArity(stringDowncase(al_str(head(rr))), smap);
-      return (al_bool((!(ar === null))) && al_bool((ar === 0n)));
-    })()) &&
-    al_truthy(xaeT12RetPredFormP(head(tail(rr)), smap, new Map()))) ? cons(cons(head(tail(rr)), mapPut(sc, "result", true)), stk) : xaeT12FvPushSpec(rr, sc, smap, stk)));
+    (pairp(head(rr)) ||
+      (symbolp(head(rr)) &&
+        (!(head(rr) === null)) &&
+        al_truthy((() => {
+          const ar = xaeLookupTdeclArity(stringDowncase(al_str(head(rr))), smap);
+          return (al_bool((!(ar === null))) && al_bool((ar === 0n)));
+        })()))) &&
+    al_truthy(xaeT12RetPredFormP(head(tail(rr)), smap, new Map()))) ? xaeT12FvPushSpec(head(rr), sc, smap, cons(cons(head(tail(rr)), mapPut(sc, "result", true)), stk)) : xaeT12FvPushSpec(rr, sc, smap, stk)));
   return xaeT12FvPushParamRefs(ps, sc, smap, s1);
 }
 
