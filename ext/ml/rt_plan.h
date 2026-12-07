@@ -191,6 +191,14 @@ struct RtCompiledPlan {
     bool cgraph_enable;
     bool cg_captured;
     bool cg_disabled;
+    /* CR9-W3: compute epoch closed by the newest PLAN_RUN ASYNC replay (0 = none). Until a join proves it
+     * complete, freeing the graph or its plan-owned buffers first joins the stream. */
+    uint64_t cg_async_epoch;
+    /* The stream that replay was queued on (always the session default stream: ASYNC is refused once
+     * other streams exist) and whether it is still unjoined. A run, free or recapture of this plan on
+     * any other stream first joins it, since the plan's staging, output and scratch buffers are single. */
+    CUstream cg_async_stream;
+    bool cg_async_pending;
     /* Set at PLAN_CREATE when a run updates caller-visible tensors in place (TBE_BWD_ADAGRAD on
      * non-register weights / accumulators): once its graph launched, a run is never retried. */
     bool cg_mutates_ext;
@@ -282,13 +290,55 @@ static void rt_plan_scratch_mark_dirty(RtCompiledPlan *pl) {
         if (pl->ops[i].dscratch) pl->ops[i].dscratch->dirty = true;
 }
 
+/* CR9-W3: PLAN_RUN ASYNC may skip its join only on the session default stream with no user streams,
+ * so the unjoined replay always sits on a stream that lives as long as the session. */
+static bool rt_plan_async_allowed(const RtState *st) {
+    const RtCudaStreamsState *ss = (const RtCudaStreamsState *)st->streams_state;
+    return st->is_cuda && !st->is_inproc && !st->has_user_streams && (!ss || st->cu.stream == ss->default_stream);
+}
+
+/* CR9-W3: joins pl's unjoined PLAN_RUN ASYNC replay on the stream that launched it (not only the
+ * selected one). False when the join failed; the session is then poisoned and nothing is freed. */
+static bool rt_plan_async_join(RtState *st, RtCompiledPlan *pl) {
+    if (!pl->cg_async_pending) return true;
+    /* CGRAPH_BEGIN drained every stream before the capture began. */
+    if (st->cu.is_capturing) return true;
+    bool ok = !st->poisoned && st->is_cuda && st->cu.loaded;
+    if (ok && pl->cg_async_stream == st->cu.stream)
+        ok = (!st->has_user_streams && pl->cg_async_epoch <= st->comp_completed_epoch) ||
+             rt_cuda_sync(st) == CUDA_SUCCESS;
+    else if (ok)
+        ok = rt_streams_sync_handle(st, pl->cg_async_stream, NULL, NULL, 0);
+    if (!ok) { st->poisoned = true; return false; }
+    pl->cg_async_pending = false;
+    pl->cg_async_stream = NULL;
+    pl->cg_async_epoch = 0;
+    return true;
+}
+
+/* Forgets every plan-owned graph buffer without freeing it: a poisoned session (or a failed join of
+ * an async replay) may still have kernels touching them; the context release reclaims the memory. */
+static void rt_plan_cg_quarantine(RtCompiledPlan *pl) {
+    pl->cg_exec = NULL;
+    memset(pl->cg_in_bufs, 0, sizeof(pl->cg_in_bufs));
+    memset(pl->cg_out_bufs, 0, sizeof(pl->cg_out_bufs));
+    memset(pl->cg_scratch_bufs, 0, sizeof(pl->cg_scratch_bufs));
+}
+
 /* Releases every persistent CUDA Graph buffer + exec owned by `pl`. Safe to call
  * even when no capture ever succeeded (all fields are zero-initialized). Marks the
- * plan scratch dirty: a destroyed graph may have been aborted mid-run. */
-static void rt_plan_cg_destroy(RtState *st, RtCompiledPlan *pl) {
-    if (!pl || !st) return;
+ * plan scratch dirty: a destroyed graph may have been aborted mid-run. Returns false when the
+ * resources were quarantined instead (poisoned session), so PLAN_FREE can report it. */
+static bool rt_plan_cg_destroy(RtState *st, RtCompiledPlan *pl) {
+    if (!pl || !st) return true;
+    /* CR9-W3: an async replay may still read or write the buffers cuMemFree'd below. */
+    bool clean = rt_plan_async_join(st, pl) && !st->poisoned;
+    pl->cg_async_pending = false;
+    pl->cg_async_stream = NULL;
+    pl->cg_async_epoch = 0;
     bool had_exec = pl->cg_exec != NULL;
     rt_plan_scratch_mark_dirty(pl);
+    if (!clean) rt_plan_cg_quarantine(pl);
     if (st->is_cuda && st->cu.loaded) {
         if (pl->cg_exec && st->cu.cuGraphExecDestroy) {
             (void)st->cu.cuGraphExecDestroy(pl->cg_exec);
@@ -319,7 +369,8 @@ static void rt_plan_cg_destroy(RtState *st, RtCompiledPlan *pl) {
     memset(pl->cg_out_dtype, 0, sizeof(pl->cg_out_dtype));
     pl->cg_captured = false;
     /* Retired cuBLASLt buffers of freed streams wait for the last live graph, which may be this one. */
-    if (had_exec) rt_cublaslt_reap_retired(st);
+    if (had_exec && clean) rt_cublaslt_reap_retired(st);
+    return clean;
 }
 
 /* rt_cublaslt.h: true while pl holds an instantiated PLAN_RUN graph exec, which may replay a
@@ -573,22 +624,27 @@ static bool rt_plan_owns_cg(const RtCompiledPlan *pl) {
 }
 
 /* State-aware plan free (destroys any persistent CUDA Graph resources first). */
-static void rt_plan_free_with_cg(RtState *st, RtCompiledPlan *pl) {
-    if (!pl) return;
-    rt_plan_cg_destroy(st, pl);
+static bool rt_plan_free_with_cg(RtState *st, RtCompiledPlan *pl) {
+    if (!pl) return true;
+    bool clean = rt_plan_cg_destroy(st, pl);
     /* CR2-W3 begin */
     if (pl->ops && st && st->is_cuda && st->cu.loaded) {
         bool any = false;
         for (int i = 0; i < pl->n_ops; ++i) any = any || (pl->ops[i].dscratch && pl->ops[i].dscratch->ptr);
-        /* Eager runs may still have kernels reading the scratch in flight. */
-        if (any && !st->cu.is_capturing) (void)rt_cuda_sync(st);
-        for (int i = 0; i < pl->n_ops; ++i) rt_cuda_scratch_release(st, pl->ops[i].dscratch);
+        /* Eager runs may still have kernels reading the scratch in flight, on any stream they ran on. */
+        if (any && clean && !st->cu.is_capturing)
+            clean = st->has_user_streams ? rt_streams_drain_all(st, false) : rt_cuda_sync(st) == CUDA_SUCCESS;
+        /* A failed join leaves the scratch to the context release instead of freeing live memory. */
+        for (int i = 0; i < pl->n_ops; ++i)
+            if (clean) rt_cuda_scratch_release(st, pl->ops[i].dscratch);
+            else if (pl->ops[i].dscratch) pl->ops[i].dscratch->ptr = 0;
     }
     /* CR2-W3 end */
     /* CR1-W3 begin */
     rt_plan_arena_destroy(st, pl);
     /* CR1-W3 end */
     rt_plan_free_struct(pl);
+    return clean;
 }
 
 /* Returns true when every op in a plan is CUDA-Graph-capturable (static output
@@ -2922,9 +2978,52 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
     return false;
 }
 
-/* Emits the PLAN_RUN OK response with the output handle list. */
+/* CR9-W3: result sink for fused bulk verbs (UL_RUN_DL in rt_bulk_io.h). While active, PLAN_RUN records
+ * its output handles or its error here instead of replying, so one RPC can chain upload, run and download.
+ * The dispatcher is single threaded; the sink is armed and disarmed around one handle_plan_run call. */
+typedef struct {
+    bool active, failed;
+    int n_out, failed_at;
+    uint64_t hs[RT_PLAN_MAX_IO];
+    char code[64], msg[256];
+} RtPlanSink;
+static RtPlanSink rt_plan_sink;
+
+/* Reply with a PLAN_RUN error, or record it in the armed sink (the fused caller replies itself). */
+static void rt_plan_reply_err(int fd, uint64_t req_id, int at, const char *code, const char *msg) {
+    RtPlanSink *k = &rt_plan_sink;
+    if (!k->active) {
+        send_err(fd, req_id, at, code, msg);
+        return;
+    }
+    k->failed = true;
+    k->failed_at = at;
+    snprintf(k->code, sizeof(k->code), "%s", code ? code : "ERR_INTERNAL");
+    snprintf(k->msg, sizeof(k->msg), "%s", msg ? msg : "plan failure");
+}
+
+/* PLAN_RUN ASYNC: the replay is queued on st->cu.stream and the reply goes out without a join. Inputs,
+ * plan references and fresh outputs were stamped with the current compute epoch by their lookups and
+ * allocation; closing that epoch here keeps every later copy-stream fence (UPLOAD_MULTI_INTO_ARENA_OVERLAP,
+ * DOWNLOAD_MULTI_ARENA_ASYNC) conservative until a join proves the run complete. A plan that updates
+ * caller tensors in place may touch any slot, so it fences every overlapped upload like CGRAPH_RUN does. */
+static void rt_plan_async_mark(RtState *st, RtCompiledPlan *pl) {
+    uint64_t ep = st->comp_epoch ? st->comp_epoch : 1u;
+    if (pl->cg_mutates_ext || pl->has_paged_append) st->comp_any_slot_epoch = ep;
+    pl->cg_async_epoch = ep;
+    pl->cg_async_stream = st->cu.stream;
+    pl->cg_async_pending = true;
+    st->comp_epoch = ep + 1u;
+}
+
+/* Emits the PLAN_RUN OK response with the output handle list (or fills the armed fused-verb sink). */
 static void rt_plan_send_outputs(RtState *st, int fd, uint64_t req_id,
                                  const uint64_t *out_hs, int n_out) {
+    if (rt_plan_sink.active) {
+        for (int i = 0; i < n_out; ++i) rt_plan_sink.hs[i] = out_hs[i];
+        rt_plan_sink.n_out = n_out;
+        return;
+    }
     static char out_buf[RT_PLAN_MAX_IO * 22 + 16];
     size_t pos = 0;
     out_buf[0] = '\0';
@@ -3109,19 +3208,19 @@ __attribute__((noinline))
 static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, int ntoks) {
     /* V1 <req_id> PLAN_RUN <plan_id> <ni> [in_h...] <nd> [don_h...] */
     if (ntoks < 6) {
-        send_err(fd, req_id, 0, "ERR_PARSE", "PLAN_RUN expects plan_id ni ... nd ...");
+        rt_plan_reply_err(fd, req_id, 0, "ERR_PARSE", "PLAN_RUN expects plan_id ni ... nd ...");
         return;
     }
     int plan_id = 0;
     uint64_t ni = 0;
     RtCompiledPlan *pl = NULL;
     if (!rt_parse_int(toks[3], &plan_id) || !(pl = rt_plan_lookup(st, plan_id))) {
-        send_err(fd, req_id, 0, "ERR_INVALID_ARG", "unknown plan_id");
+        rt_plan_reply_err(fd, req_id, 0, "ERR_INVALID_ARG", "unknown plan_id");
         return;
     }
     if (!rt_parse_u64(toks[4], &ni) || ni > RT_PLAN_MAX_IO ||
         ni != (uint64_t)pl->n_inputs || ntoks < 6 + (int)ni) {
-        send_err(fd, req_id, 0, "ERR_INVALID_ARG", "PLAN_RUN input count mismatch");
+        rt_plan_reply_err(fd, req_id, 0, "ERR_INVALID_ARG", "PLAN_RUN input count mismatch");
         return;
     }
     /* The daemon's dispatcher serializes invocations; no worker reads scratch outside this call. */
@@ -3130,7 +3229,7 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
     for (uint64_t i = 0; i < ni; ++i) {
         uint64_t h;
         if (!rt_parse_u64(toks[5 + i], &h) || !(in_slots[i] = rt_lookup_handle(st, h))) {
-            send_err(fd, req_id, 0, "ERR_STALE_HANDLE", "invalid PLAN_RUN input handle");
+            rt_plan_reply_err(fd, req_id, 0, "ERR_STALE_HANDLE", "invalid PLAN_RUN input handle");
             return;
         }
     }
@@ -3139,7 +3238,7 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
     /* Reject stale weights and incompatible pools before any layer can write KV. */
     if (pl->has_paged_append) {
         if (!rt_plan_ref_handles_live(st, pl)) {
-            send_err(fd, req_id, 0, "ERR_STALE_HANDLE", "invalid resident decode handle");
+            rt_plan_reply_err(fd, req_id, 0, "ERR_STALE_HANDLE", "invalid resident decode handle");
             return;
         }
         /* One page address space per decode plan, with disjoint layer storage. */
@@ -3156,14 +3255,14 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
                 kp->kv_meta.block_size != op->dims[3] || vp->kv_meta.block_size != op->dims[3] ||
                 kp->kv_meta.head_dim != op->dims[4] || vp->kv_meta.head_dim != op->dims[4] ||
                 kp->kv_meta.n_kv_heads != op->dims[1] || vp->kv_meta.n_kv_heads != op->dims[1]) {
-                send_err(fd, req_id, i, "BAD_SHAPE", "invalid paged decode pools");
+                rt_plan_reply_err(fd, req_id, i, "BAD_SHAPE", "invalid paged decode pools");
                 return;
             }
             blocks = kp->kv_meta.num_blocks;
             size_t k = (size_t)(kp - st->slots), v = (size_t)(vp - st->slots);
             uint64_t kb = UINT64_C(1) << (k % 64), vb = UINT64_C(1) << (v % 64);
             if ((paged_slots[k / 64] & kb) || (paged_slots[v / 64] & vb)) {
-                send_err(fd, req_id, i, "BAD_SHAPE", "paged decode pools cannot alias other layers");
+                rt_plan_reply_err(fd, req_id, i, "BAD_SHAPE", "paged decode pools cannot alias other layers");
                 return;
             }
             paged_slots[k / 64] |= kb;
@@ -3172,7 +3271,7 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
                 size_t row_bytes = (size_t)op->dims[1] * (size_t)op->dims[4] * sizeof(float);
                 if (__builtin_add_overflow(undo_bytes, row_bytes, &undo_bytes) ||
                     __builtin_add_overflow(undo_bytes, row_bytes, &undo_bytes)) {
-                    send_err(fd, req_id, i, "OVERFLOW", "paged KV undo size overflow");
+                    rt_plan_reply_err(fd, req_id, i, "OVERFLOW", "paged KV undo size overflow");
                     return;
                 }
                 undo_count++;
@@ -3181,8 +3280,14 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
     }
     uint64_t nd = 0;
     int don_pos = 5 + (int)ni;
+    /* CR9-W3: an optional trailing ASYNC token (PLAN_RUN_ASYNC) skips the replay's final join. */
+    bool async = rt_parse_u64(toks[don_pos], &nd) && nd <= RT_PLAN_MAX_IO && ntoks == don_pos + 2 + (int)nd &&
+                 strcmp(toks[ntoks - 1], "ASYNC") == 0;
+    if (async) ntoks--;
+    /* The in-process library shares no stream bookkeeping across sessions: it always joins. */
+    async = async && rt_plan_async_allowed(st);
     if (!rt_parse_u64(toks[don_pos], &nd) || nd > RT_PLAN_MAX_IO || ntoks != don_pos + 1 + (int)nd) {
-        send_err(fd, req_id, 0, "ERR_PARSE", "malformed PLAN_RUN donate handles");
+        rt_plan_reply_err(fd, req_id, 0, "ERR_PARSE", "malformed PLAN_RUN donate handles");
         return;
     }
     uint64_t donate_bits[(RT_MAX_SLOTS + 63) / 64];
@@ -3191,28 +3296,34 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
     for (uint64_t i = 0; i < nd; ++i) {
         uint64_t h;
         if (!rt_parse_u64(toks[don_pos + 1 + i], &h) || !rt_lookup_handle(st, h)) {
-            send_err(fd, req_id, 0, "ERR_STALE_HANDLE", "invalid PLAN_RUN donate handle");
+            rt_plan_reply_err(fd, req_id, 0, "ERR_STALE_HANDLE", "invalid PLAN_RUN donate handle");
             return;
         }
         int slot = rt_handle_slot(h);
         uint64_t bit = UINT64_C(1) << (slot % 64);
         if (pl->has_paged_append && (paged_slots[slot / 64] & bit)) {
-            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "cannot donate a paged decode pool");
+            rt_plan_reply_err(fd, req_id, 0, "ERR_INVALID_ARG", "cannot donate a paged decode pool");
             return;
         }
         if (donate_bits[slot / 64] & bit) {
-            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "duplicate donate handle");
+            rt_plan_reply_err(fd, req_id, 0, "ERR_INVALID_ARG", "duplicate donate handle");
             return;
         }
         donate_bits[slot / 64] |= bit;
         donate_slots[i] = slot;
     }
 
+    /* CR9-W3: a replay this plan left unjoined on another stream may still read its staging buffers or
+     * write its outputs and scratch: join it before this run stages, launches or recaptures. */
+    if (pl->cg_async_pending && pl->cg_async_stream != st->cu.stream && !rt_plan_async_join(st, pl)) {
+        rt_plan_reply_err(fd, req_id, 0, "ERR_SESSION_POISONED", "join of the plan's async replay failed");
+        return;
+    }
     if (undo_count) {
         size_t alloc_bytes;
         if (__builtin_add_overflow(undo_count * sizeof(RtPlanKvUndo), undo_bytes, &alloc_bytes) ||
             !(pl->kv_undo = (RtPlanKvUndo *)malloc(alloc_bytes))) {
-            send_err(fd, req_id, 0, "OOM", "could not allocate paged KV undo buffer");
+            rt_plan_reply_err(fd, req_id, 0, "OOM", "could not allocate paged KV undo buffer");
             return;
         }
         pl->kv_undo_data = (uint8_t *)(pl->kv_undo + undo_count);
@@ -3248,7 +3359,7 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
         for (int j = 0; j < pl->cg_n_out; ++j) {
             if (rt_alloc_slot(st, pl->cg_out_dtype[j], pl->cg_out_numel[j], &out_hs[j], errbuf, sizeof(errbuf)) < 0) {
                 for (int k = 0; k < n_alloced; ++k) rt_free_slot_idx(st, rt_handle_slot(out_hs[k]));
-                send_err(fd, req_id, pl->n_ops, "ERR_OOM", errbuf[0] ? errbuf : "plan output allocation failed");
+                rt_plan_reply_err(fd, req_id, pl->n_ops, "ERR_OOM", errbuf[0] ? errbuf : "plan output allocation failed");
                 return;
             }
             n_alloced = j + 1;
@@ -3260,15 +3371,17 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
         if (!rt_plan_cg_copy_outputs(st, pl, out_hs)) { strcpy(errcode, "ERR_CUDA"); goto cg_replay_fail; }
         /* An SHM serving frame that reads this run's output back inline gets its D2H queued here, so the
          * replay's one join covers it (rt_bulk_shm_append_output then only copies host memory). */
-        if (pl->cg_n_out >= 1) rt_bulk_prefetch_output(st, rt_plan_cg_out_src(pl, 0), pl->cg_out_nbytes[0], out_hs[0]);
-        if (rt_cuda_sync(st) != CUDA_SUCCESS) { strcpy(errcode, "ERR_CUDA"); goto cg_replay_fail; }
+        if (pl->cg_n_out >= 1 && !async)
+            rt_bulk_prefetch_output(st, rt_plan_cg_out_src(pl, 0), pl->cg_out_nbytes[0], out_hs[0]);
+        if (async) rt_plan_async_mark(st, pl);
+        else if (rt_cuda_sync(st) != CUDA_SUCCESS) { strcpy(errcode, "ERR_CUDA"); goto cg_replay_fail; }
         if (nd) {
             for (int j = 0; j < pl->cg_n_out; ++j) {
                 int slot = rt_handle_slot(out_hs[j]);
                 if (donate_bits[slot / 64] & (UINT64_C(1) << (slot % 64))) {
                     for (int k = 0; k < pl->cg_n_out; ++k)
                         if (out_hs[k]) rt_free_slot_idx(st, rt_handle_slot(out_hs[k]));
-                    send_err(fd, req_id, pl->n_ops, "ERR_INVALID_ARG", "donate handle aliases plan output");
+                    rt_plan_reply_err(fd, req_id, pl->n_ops, "ERR_INVALID_ARG", "donate handle aliases plan output");
                     return;
                 }
             }
@@ -3292,7 +3405,7 @@ cg_replay_fail:
              * or the stream already faulted (CR3-W1: e.g. in the batch-copy probe, before any
              * launch): either way nothing more may be submitted in this RPC. */
             st->poisoned = true;
-            send_err(fd, req_id, pl->n_ops, "ERR_SESSION_POISONED",
+            rt_plan_reply_err(fd, req_id, pl->n_ops, "ERR_SESSION_POISONED",
                      launched ? "CUDA Graph replay of an in-place plan failed after launch"
                               : "CUDA stream faulted while staging a CUDA Graph replay");
             return;
@@ -3692,7 +3805,7 @@ plan_exec:
                     for (int k = 0; k < pl->cg_n_out; ++k)
                         if (out_hs[k]) rt_free_slot_idx(st, rt_handle_slot(out_hs[k]));
                     rt_plan_pool_trim(st, RT_POOL_EAGER_MAX); /* CR5-W1 */
-                    send_err(fd, req_id, pl->n_ops, "ERR_INVALID_ARG", "donate handle aliases plan output");
+                    rt_plan_reply_err(fd, req_id, pl->n_ops, "ERR_INVALID_ARG", "donate handle aliases plan output");
                     return;
                 }
             }
@@ -3861,9 +3974,9 @@ plan_failed:
     rt_plan_pool_trim(st, RT_POOL_EAGER_MAX); /* CR5-W1 */
     if (mutated_ext || st->poisoned) {
         st->poisoned = true;
-        send_err(fd, req_id, failed_at, "ERR_SESSION_POISONED", errbuf[0] ? errbuf : "plan failure");
+        rt_plan_reply_err(fd, req_id, failed_at, "ERR_SESSION_POISONED", errbuf[0] ? errbuf : "plan failure");
     } else {
-        send_err(fd, req_id, failed_at, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
+        rt_plan_reply_err(fd, req_id, failed_at, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
     }
 }
 

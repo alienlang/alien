@@ -56,11 +56,14 @@
   ;; IEEE finiteness, including rejection of all NaNs.
   (def bem-finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
 
-  ;; Scans finite lanes without boxing them at each iteration.
+  ;; Scans finite lanes without boxing them, four per step: v - v is +0 for a finite lane and NaN otherwise, so the
+  ;; sum of four such differences is zero exactly when all four lanes are finite (no sum can overflow).
   (def- finite-from? ((x f64-vec) (i i64) (n i64)) -> bool
-    (if (fx= i n) t
-      (let ((v (f64-vec-ref x i)))
-        (and (f64= (f64- v v) 0.0) (finite-from? x (fx+ i 1) n)))))
+    (cond ((fx<= (fx+ i 4) n)
+           (let ((a (f64-vec-ref x i)) (b (f64-vec-ref x (fx+ i 1))) (c (f64-vec-ref x (fx+ i 2))) (d (f64-vec-ref x (fx+ i 3))))
+             (if (f64= (f64+ (f64+ (f64- a a) (f64- b b)) (f64+ (f64- c c) (f64- d d))) 0.0) (finite-from? x (fx+ i 4) n) nil)))
+          ((fx< i n) (let ((v (f64-vec-ref x i))) (if (f64= (f64- v v) 0.0) (finite-from? x (fx+ i 1) n) nil)))
+          (t t)))
 
   ;; Validates packed numerical data at API boundaries.
   (def bem-finite-vector? ((x f64-vec)) -> bool (finite-from? x 0 (len x)))
@@ -169,17 +172,29 @@
   (def- midpoint? ((ax f64) (ay f64) (bx f64) (by f64) (x f64) (y f64)) -> bool
     (and (f64= (f64* 0.5 (f64+ ax bx)) x) (f64= (f64* 0.5 (f64+ ay by)) y)))
 
-  ;; Bounds a scalar by either endpoint order; the edge test must not accept its infinite line.
-  (def- between? ((a f64) (b f64) (x f64)) -> bool
-    (not (or (and (f64< x a) (f64< x b)) (and (f64> x a) (f64> x b)))))
+  ;; Bounds a scalar by either endpoint order; the edge test must not accept its infinite line. Inline, so the
+  ;; classifier's per-edge range rejection makes no call; plain symbols are used as they are, so a parameter never
+  ;; enters a value position and keeps the unboxed calling convention.
+  (defmacro between? (a b x)
+    (if (and (symbolp a) (symbolp b) (symbolp x))
+      `(not (or (and (f64< ,x ,a) (f64< ,x ,b)) (and (f64> ,x ,a) (f64> ,x ,b))))
+      `(let ((a# ,a) (b# ,b) (x# ,x)) (between? a# b# x#))))
 
-  ;; The determinant margin covers endpoint and query rounding without masking near-panel limits.
+  ;; exp.geo_ellipsoid's geo-abs, inline: the sign of zero and NaN pass through unchanged.
+  (defmacro gabs (x) `(let ((v# ,x)) (if (f64< v# 0.0) (f64- 0.0 v#) v#)))
+
+  ;; The determinant margin covers endpoint and query rounding without masking near-panel limits (inline form for the
+  ;; classifier loop; arguments are plain symbols).
+  (defmacro on-edge-m (ax ay bx by x y)
+    `(and (between? ,ax ,bx ,x) (between? ,ay ,by ,y)
+          (let* ((dx# (f64- ,bx ,ax)) (dy# (f64- ,by ,ay))
+                 (p# (f64* dx# (f64- ,y ,ay))) (q# (f64* dy# (f64- ,x ,ax)))
+                 (err# (f64* 1.7763568394002505e-15 (f64+ (gabs p#) (gabs q#)))))
+            (not (f64> (gabs (f64- p# q#)) err#)))))
+
+  ;; Tests whether a point lies on the closed segment, up to the rounding margin of on-edge-m.
   (def- on-edge? ((ax f64) (ay f64) (bx f64) (by f64) (x f64) (y f64)) -> bool
-    (and (between? ax bx x) (between? ay by y)
-         (let* ((dx (f64- bx ax)) (dy (f64- by ay))
-                (p (f64* dx (f64- y ay))) (q (f64* dy (f64- x ax)))
-                (err (f64* 1.7763568394002505e-15 (f64+ (g/geo-abs p) (g/geo-abs q)))))
-           (not (f64> (g/geo-abs (f64- p q)) err)))))
+    (on-edge-m ax ay bx by x y))
 
   ;; Packages the finite integrals, including at either endpoint and the midpoint.
   (def (bem-panel-integrals a) ((raw a) (x f64) (y f64)) -> (r/Result f64-vec str)
@@ -199,37 +214,47 @@
               (if (bem-finite-vector? v) (r/Ok v) (r/Err "bem: singular or nonfinite gradient"))))))))
 
   ;; Common signed area/cross product for validating vertex order and intersections.
-  (def- orient ((ax f64) (ay f64) (bx f64) (by f64) (cx f64) (cy f64)) -> f64
-    (f64- (f64* (f64- bx ax) (f64- cy ay)) (f64* (f64- by ay) (f64- cx ax))))
+  ;; Inline, so loops that test edges keep their coordinates in registers; plain symbols are used as they are and
+  ;; any other argument is bound once.
+  (defmacro orient (ax ay bx by cx cy)
+    (if (and (symbolp ax) (symbolp ay) (symbolp bx) (symbolp by) (symbolp cx) (symbolp cy))
+      `(f64- (f64* (f64- ,bx ,ax) (f64- ,cy ,ay)) (f64* (f64- ,by ,ay) (f64- ,cx ,ax)))
+      `(let* ((ax# ,ax) (ay# ,ay) (bx# ,bx) (by# ,by) (cx# ,cx) (cy# ,cy)) (orient ax# ay# bx# by# cx# cy#))))
 
   ;; Detects opposite signs or collinearity without multiplying determinants.
-  (def- straddle? ((a f64) (b f64)) -> bool
-    (not (or (and (f64> a 0.0) (f64> b 0.0)) (and (f64< a 0.0) (f64< b 0.0)))))
-
-  ;; Rejects disjoint bounding intervals before the exact-sign intersection test.
-  (def- overlap? ((a f64) (b f64) (c f64) (d f64)) -> bool
-    (not (or (and (f64< a c) (f64< a d) (f64< b c) (f64< b d))
-             (and (f64> a c) (f64> a d) (f64> b c) (f64> b d)))))
+  (defmacro straddle? (a b)
+    `(let ((a# ,a) (b# ,b)) (not (or (and (f64> a# 0.0) (f64> b# 0.0)) (and (f64< a# 0.0) (f64< b# 0.0))))))
 
   ;; Reads x from interleaved vertices.
   (defmacro vx (v i) `(f64-vec-ref ,v (fx* 2 ,i)))
   ;; Reads y from interleaved vertices.
   (defmacro vy (v i) `(f64-vec-ref ,v (fx+ (fx* 2 ,i) 1)))
 
-  ;; Checks whether non-neighbor edges intersect or share an endpoint.
-  (def- cross-edges? ((p f64-vec) (a i64) (b i64) (c i64) (d i64)) -> bool
-    (let ((ax (vx p a)) (ay (vy p a)) (bx (vx p b)) (by (vy p b))
-          (cx (vx p c)) (cy (vy p c)) (dx (vx p d)) (dy (vy p d)))
-      (and (overlap? ax bx cx dx) (overlap? ay by cy dy)
-           (straddle? (orient ax ay bx by cx cy) (orient ax ay bx by dx dy))
-           (straddle? (orient cx cy dx dy ax ay) (orient cx cy dx dy bx by)))))
+  ;; Smaller of two finite coordinates.
+  (defmacro fmin (a b) `(let ((a# ,a) (b# ,b)) (if (f64< a# b#) a# b#)))
+  ;; Larger of two finite coordinates.
+  (defmacro fmax (a b) `(let ((a# ,a) (b# ,b)) (if (f64> a# b#) a# b#)))
 
-  ;; Does not test the two legal shared endpoints of each polygon edge.
-  (def- simple? ((p f64-vec) (n i64) (i i64) (j i64)) -> bool
-    (cond ((fx>= i (fx- n 2)) t)
-          ((fx= j n) (simple? p n (fx+ i 1) (fx+ i 3)))
-          ((and (fx= i 0) (fx= j (fx- n 1))) (simple? p n i n))
-          (t (and (not (cross-edges? p i (fx+ i 1) j (fxmod (fx+ j 1) n))) (simple? p n i (fx+ j 1))))))
+  ;; Fails when edge (ax,ay)-(bx,by) intersects or touches an edge starting at vertex j..end-1. Vertex j is carried
+  ;; as (cx,cy), so each vertex is read once. Disjoint bounding intervals are rejected before the exact-sign test;
+  ;; the interval test through min and max is exact for the finite coordinates ccw? has already checked.
+  (def- simple-row ((cx f64) (cy f64) (ax f64) (ay f64) (bx f64) (by f64) (p f64-vec) (n i64) (j i64) (end i64)) -> bool
+    (if (fx>= j end) t
+      (let* ((k (if (fx= (fx+ j 1) n) 0 (fx+ j 1))) (dx (vx p k)) (dy (vy p k)))
+        (if (and (not (f64< (fmax ax bx) (fmin cx dx))) (not (f64> (fmin ax bx) (fmax cx dx)))
+                 (not (f64< (fmax ay by) (fmin cy dy))) (not (f64> (fmin ay by) (fmax cy dy)))
+                 (straddle? (orient ax ay bx by cx cy) (orient ax ay bx by dx dy))
+                 (straddle? (orient cx cy dx dy ax ay) (orient cx cy dx dy bx by)))
+          nil
+          (simple-row dx dy ax ay bx by p n (fx+ j 1) end)))))
+
+  ;; Does not test the two legal shared endpoints of each polygon edge: edge i meets edges i+2.., and edge 0 stops
+  ;; before the closing edge.
+  (def- simple? ((p f64-vec) (n i64) (i i64)) -> bool
+    (if (fx>= i (fx- n 2)) t
+      (let ((j (fx+ i 2)))
+        (and (simple-row (vx p j) (vy p j) (vx p i) (vy p i) (vx p (fx+ i 1)) (vy p (fx+ i 1)) p n j (if (fx= i 0) (fx- n 1) n))
+             (simple? p n (fx+ i 1))))))
 
   ;; Checks finite nonzero edges and positive translated signed area; rejects retraced neighbors.
   (def- ccw? ((p f64-vec) (n i64) (i i64) (area f64)) -> bool
@@ -243,7 +268,7 @@
 
   ;; Limits quadratic polygon intersection checks as well as packed geometry storage.
   (def- polygon? ((p f64-vec) (n i64)) -> bool
-    (and (fx<= n 4096) (ccw? p n 0 0.0) (simple? p n 0 2)))
+    (and (fx<= n 4096) (ccw? p n 0 0.0) (simple? p n 0)))
 
   ;; Positive finite axes and bounded radial distortion define a regular star-shaped curve.
   (def- curve? ((a f64) (b f64) (amp f64) (lobes i64) (n i64)) -> bool
@@ -279,11 +304,13 @@
                                 (and (curve? ax ay amp w n) (curve-vertices? xy ax ay amp (f64 w) 0 n))))
                              (t nil))))))))
 
-  ;; Classifies a polygon with a half-open winding number and an explicit segment test.
+  ;; Classifies a polygon with a half-open winding number and an explicit segment test. The inline segment test
+  ;; leaves no call on the per-edge path, and both edge endpoints are read from xy, so a classification allocates
+  ;; nothing (carrying the previous endpoint would box the first one at the classifier's call).
   (def- polygon-side ((xy f64-vec) (x f64) (y f64) (i i64) (n i64) (w i64)) -> sym
     (if (fx= i n) (if (fx= w 0) 'exterior 'interior)
-      (let* ((j (fxmod (fx+ i 1) n)) (ax (vx xy i)) (ay (vy xy i)) (bx (vx xy j)) (by (vy xy j)))
-        (if (on-edge? ax ay bx by x y) 'boundary
+      (let* ((j (if (fx= (fx+ i 1) n) 0 (fx+ i 1))) (ax (vx xy i)) (ay (vy xy i)) (bx (vx xy j)) (by (vy xy j)))
+        (if (on-edge-m ax ay bx by x y) 'boundary
           (let* ((up (f64> by y)) (below (f64> ay y))
                  (dw (cond ((eq up below) 0)
                            (up (if (f64> (orient ax ay bx by x y) 0.0) 1 0))

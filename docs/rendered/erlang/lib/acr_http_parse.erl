@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 111 fns, 2 structs | 22 effectful]
+% [Alien pure view (erlang) | 110 fns, 2 structs | 22 effectful]
 -module(acr_http_parse).
 -export([int_to_hex/1, starts_with_p/2, format_status_line/1, wire_atom_p/1, parse_status_line/1, read_header_block/5, read_until_eof_loop/5, tls_read_header_block/5, tls_read_exact_body/4, tls_read_chunked_loop/6, tls_read_until_eof_loop/5, sanitize_hdr_str/1, format_headers_tracked/9, http_ascii_lower/1, http_trim_ows/1, http_parse_nonneg_int/1, http_eq_ci_slice_p/4, http_token_range_p/3, http_header_has_token_ci_p/2, http_should_keep_alive_p/2, http_head_framing_ok_p/1, http_parse_headers/3, http_read_exact_body/4, http_read_chunked/4, repeat_http_request/3, no_prev_req/0, read_http_request_from/8, read_http_request/4, tls_read_http_request/3]).
 -export_type([httpheaders/0, httpcfg/0, rdres/0, reqline/0, statusline/0, hdrstate/0]).
@@ -39,39 +39,33 @@
 
 % module acr_http_parse
 
-%% Returns t if ASCII byte b is HTTP optional whitespace (SP, HTAB, CR, LF).
-% local
-% -spec ows_byte_p(integer()) -> boolean().
-ows_byte_p(B) ->
-    ((B =:= 32) orelse (B =:= 9) orelse (B =:= 13) orelse (B =:= 10)).
-
 %% Lowercase field bytes without building and concatenating intermediate lists of chunks.
 % local
 % -spec ascii_lower(string()) -> string().
 ascii_lower(S) ->
     bytes_ascii_downcase(S).
 
-%% Advances index i past leading HTTP optional whitespace (ows-byte-p, tested inline: any byte above SP stops).
+%% Advances index i past leading HTTP optional whitespace (SP, HTAB, CR, LF; any byte above SP stops at once).
 % local
 % -spec trim_left_idx(string(), integer(), integer()) -> integer().
 trim_left_idx(S, I, N) ->
     case ((I >= N) orelse
         al_truthy(begin
             B = al_at(S, I),
-            ((B > 32) orelse (not al_truthy(ows_byte_p(B))))
+            ((B > 32) orelse (not ((B =:= 32) orelse (B =:= 9) orelse (B =:= 13) orelse (B =:= 10))))
         end)) of
         true -> I;
         false -> trim_left_idx(S, al_wrap((I + 1)), N)
     end.
 
-%% Retreats index hi past trailing HTTP optional whitespace (ows-byte-p, tested inline as in trim-left-idx).
+%% Retreats index hi past trailing HTTP optional whitespace, the bytes trim-left-idx skips.
 % local
 % -spec trim_right_idx(string(), integer(), integer()) -> integer().
 trim_right_idx(S, Lo, Hi) ->
     case ((Hi =< Lo) orelse
         al_truthy(begin
             B = al_at(S, al_wrap((Hi - 1))),
-            ((B > 32) orelse (not al_truthy(ows_byte_p(B))))
+            ((B > 32) orelse (not ((B =:= 32) orelse (B =:= 9) orelse (B =:= 13) orelse (B =:= 10))))
         end)) of
         true -> Hi;
         false -> trim_right_idx(S, Lo, al_wrap((Hi - 1)))

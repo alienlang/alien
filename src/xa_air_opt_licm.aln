@@ -2867,17 +2867,20 @@
                    nil (xa-air-inst-src ins) (xa-air-inst-attrs ins))))
       (xa-air-opt-l-hdr-clone-insts insts (fx+ i 1) n dpfx (put sm onm (list 'var nnm)) (cons nins acc)))))
 
-;; Checks if block `b-body` (with 0 params) is a 2-inst Tier-1 sandbox guard `(tc.load sandbox == 2) -> trap`.
+;; Checks if block `b-body` (with 0 params) ends with a Tier-1 sandbox guard `(tc.load sandbox == 2) -> trap`
+;; preceded only by pure trap-free scalar ops (`xa-air-opt-l-hdr-pure-insts-p`).
 (def- xa-air-opt-l-hdr-sb-body-p (blocks blkidx b-body)
   (if (or (null b-body) (fx<= b-body 0))
     nil
     (let* ((blk (vec-ref blocks b-body))
            (insts (xa-air-blk-insts blk))
+           (ni (vec-len insts))
            (term (xa-air-blk-term blk)))
-      (if (or (not (null (xa-air-blk-params blk))) (not (fx= (vec-len insts) 2)) (null term)
-              (not (equal (str (xa-air-term-op term)) "br")))
+      (if (or (not (null (xa-air-blk-params blk))) (fx< ni 2) (fx> ni 8) (null term)
+              (not (equal (str (xa-air-term-op term)) "br"))
+              (not (xa-air-opt-l-hdr-pure-insts-p insts 0 (fx- ni 2))))
         nil
-        (let* ((i0 (vec-ref insts 0)) (i1 (vec-ref insts 1))
+        (let* ((i0 (vec-ref insts (fx- ni 2))) (i1 (vec-ref insts (fx- ni 1)))
                (d0s (xa-air-inst-dsts i0)) (d1s (xa-air-inst-dsts i1))
                (vsb (if (and (pairp d0s) (null (cdr d0s))) (xa-air-v-dst-name (car d0s)) nil))
                (veq (if (and (pairp d1s) (null (cdr d1s))) (xa-air-v-dst-name (car d1s)) nil))

@@ -3037,7 +3037,13 @@ pub fn xa_air_opt_l_sbpos_rt_gated_p(rtn: Val) -> Val {
                                                                                                     (rtn == "rt_ffi_write_leb128") ||
                                                                                                     (
                                                                                                         (rtn == "rt_ffi_write_zigzag") ||
-                                                                                                        ((rtn == "rt_ffi_write_zigzag_from") || (rtn == "rt_ffi_write_zigzag_array"))
+                                                                                                        (
+                                                                                                            (rtn == "rt_ffi_write_zigzag_from") ||
+                                                                                                            (
+                                                                                                                (rtn == "rt_ffi_write_zigzag_array") ||
+                                                                                                                ((rtn == "rt_ffi_write_bytes") || (rtn == "rt_ffi_write_i64_dec"))
+                                                                                                            )
+                                                                                                        )
                                                                                                     )
                                                                                                 )
                                                                                             )
@@ -3182,7 +3188,7 @@ pub fn xa_air_opt_l_sbpos_safe_op_p(op: Val) -> Val {
                 ((op == "l.loadx") || ((op == "l.load.imm") || ((op == "l.lt") || (op == "l.le"))))
             )
         } else if (c2 == 109) {
-            ((op == "l.mul") || (op == "l.mul.ovf"))
+            ((op == "l.mul") || ((op == "l.mul.ovf") || (op == "l.memcpy")))
         } else if (c2 == 110) {
             ((op == "l.ne") || ((op == "l.neg") || ((op == "l.not") || (op == "l.nop"))))
         } else if (c2 == 111) {
@@ -3377,6 +3383,8 @@ pub fn xa_air_opt_l_sbpos_rt_nz_args(rtn: Val, args: Val, zero_m: Val, nz_m: Val
         (rtn == "rt_ffi_write_f64") ||
         (rtn == "rt_ffi_write_leb128") ||
         (rtn == "rt_ffi_write_zigzag") ||
+        (rtn == "rt_ffi_write_bytes") ||
+        (rtn == "rt_ffi_write_i64_dec") ||
         (rtn == "rt_ffi_ptr_add")) {
         map_put(nz_m, p1, true)
     } else {
@@ -3414,7 +3422,13 @@ pub fn xa_air_opt_l_sbpos_rt_fix_ret_p(rtn: Val) -> Val {
                                                         (rtn == "rt_ffi_write_zigzag_from") ||
                                                         (
                                                             (rtn == "rt_ffi_write_zigzag_array") ||
-                                                            ((rtn == "rt_ffi_find_json_special") || (rtn == "rt_ffi_skip_json_ws"))
+                                                            (
+                                                                (rtn == "rt_ffi_write_bytes") ||
+                                                                (
+                                                                    (rtn == "rt_ffi_write_i64_dec") ||
+                                                                    ((rtn == "rt_ffi_find_json_special") || (rtn == "rt_ffi_skip_json_ws"))
+                                                                )
+                                                            )
                                                         )
                                                     )
                                                 )

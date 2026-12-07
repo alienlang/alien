@@ -318,128 +318,29 @@
   (def sha512 ((msg str)) -> str
     (sha512-impl msg))
 
-  ;; Compute v^((p-5)/8) using 251 squares and 11 general products.
-  (def- ed-pow22523 ((v Field)) -> Field
-    (fp-mul (fp-squares (car (fp-chain250 v)) 2) v))
-
-  ;; Ed25519 base point in extended coordinates (x, y, z, t).
-  (def- ed-B () -> (list Field) (list (ed-bx) (ed-by) (fp-small 1) (fp-mul (ed-bx) (ed-by))))
-
-  ;; Ed25519 extended point addition.
-  (def- ed-point-add ((p1 (list Field)) (p2 (list Field))) -> (list Field)
-    (let* ((x1 (nth 0 p1)) (y1 (nth 1 p1)) (z1 (nth 2 p1)) (t1 (nth 3 p1))
-           (x2 (nth 0 p2)) (y2 (nth 1 p2)) (z2 (nth 2 p2)) (t2 (nth 3 p2))
-           (a (fp-mul (fp-sub y1 x1) (fp-sub y2 x2)))
-           (b (fp-mul (fp-add y1 x1) (fp-add y2 x2)))
-           (c (fp-mul (ed-d2) (fp-mul t1 t2)))
-           (zz (fp-mul z1 z2)) (dd (fp-add zz zz))
-           (e (fp-sub b a))
-           (f (fp-sub dd c))
-           (g (fp-add dd c))
-           (hv (fp-add b a))
-           (x3 (fp-mul e f))
-           (y3 (fp-mul g hv))
-           (t3 (fp-mul e hv))
-           (z3 (fp-mul f g)))
-      (list x3 y3 z3 t3)))
-
-  ;; Double an extended Edwards point (a = -1) using four squares and four products.
-  (def- ed-point-double ((p (list Field))) -> (list Field)
-    (let* ((x (nth 0 p)) (y (nth 1 p)) (z (nth 2 p))
-           (a (fp-square x)) (b (fp-square y)) (z2 (fp-square z))
-           (c (fp-add z2 z2)) (d (fp-sub (fp-small 0) a))
-           (e (fp-sub (fp-sub (fp-square (fp-add x y)) a) b))
-           (g (fp-add d b)) (f (fp-sub g c)) (h (fp-sub d b)))
-      (list (fp-mul e f) (fp-mul g h) (fp-mul f g) (fp-mul e h))))
-
-  ;; Append [j]P for j = 2..15, doubling once and then adding the base point to the previous entry.
-  (def- ed-table-fill ((tbl (!i64-vec 320)) (p (list Field)) (prev (list Field)) (j i64)) -> (i64-vec 320)
-    (if (fx= j 16) tbl
-      (let* ((cur (if (fx= j 2) (ed-point-double p) (ed-point-add prev p)))
-             ((tbl (!i64-vec 320)) (ed-table-store tbl cur (fx* j 20))))
-        (ed-table-fill tbl p cur (fx+ j 1)))))
-
-  ;; Precompute [0]P..[15]P as one 320-limb table for the radix-16 fixed-window multiplication.
-  (def- ed-table ((p (list Field))) -> (i64-vec 320)
-    (let* (((tbl (!i64-vec 320)) (ed-table-store (i64-vec-make 320 0) (ed-identity) 0))
-           ((tbl (!i64-vec 320)) (ed-table-store tbl p 20)))
-      (ed-table-fill tbl p p 2)))
-
-  ;; Four dedicated doublings and one complete addition per nibble, from the top nibble down, for every scalar.
-  (def- ed-window-loop ((scalar str) (tbl (i64-vec 320)) (secret bool) (w i64) (acc (list Field))) -> (list Field)
-    (if (fx< w 0) acc
-      (let* ((d (fxand (fxshr (byte scalar (fxshr w 1)) (fxshl (fxand w 1) 2)) 15))
-             (acc (ed-point-double (ed-point-double (ed-point-double (ed-point-double acc))))))
-        (ed-window-loop scalar tbl secret (fx- w 1) (ed-point-add acc (ed-table-entry tbl d secret))))))
-
-  ;; Multiply by a 32-byte little-endian scalar; secret scalars run the same operations for every value.
-  (def- ed-scalarmult ((scalar str) (tbl (i64-vec 320)) (secret bool)) -> (list Field)
-    (ed-window-loop scalar tbl secret 63 (ed-identity)))
-
-  ;; Fixed-base [s]B for a 32-byte scalar below 2^255 from the flat-limb precomputed comb.
-  (def- ed-scalarmult-base ((s str)) -> (list Field)
-    (let ((st (ed-comb-mul5 s)))
-      (list (make-field (at st 0) (at st 1) (at st 2) (at st 3) (at st 4))
-            (make-field (at st 5) (at st 6) (at st 7) (at st 8) (at st 9))
-            (make-field (at st 10) (at st 11) (at st 12) (at st 13) (at st 14))
-            (make-field (at st 15) (at st 16) (at st 17) (at st 18) (at st 19)))))
-
-  ;; The masked and direct table walks and the fixed-base comb must agree, including the all-ones digit and
-  ;; [L]B = identity.
+  ;; The fixed-base comb and flat-limb Straus verifier must agree, including [L]B = identity and non-zero k.
   (def- ed-window-self-check () -> bool
-    (let* ((tbl (ed-table (ed-B))) (k (cat (bytes-u64 -1) (bytes-u64 81985529216486895) (zero-bytes 15) (bytes-byte 15)))
-           (k2 (cat (bytes-u64 -1) (bytes-u64 -1) (bytes-u64 -1) (bytes-u64 9223372036854775807)))
+    (let* ((k (cat (bytes-u64 -1) (bytes-u64 81985529216486895) (zero-bytes 15) (bytes-byte 15)))
            (lb (decimal-to-le32 "7237005577332262213973186563042994240857116359379907606001950938285454250989"))
-           (kb (ed-encode-point (ed-scalarmult k tbl t))))
-      (and (equal kb (ed-encode-point (ed-scalarmult k tbl nil))) (equal kb (ed-encode-point (ed-scalarmult-base k)))
-           (equal (ed-encode-point (ed-scalarmult k2 tbl nil)) (ed-encode-point (ed-scalarmult-base k2)))
-           (equal (ed-encode-point (ed-scalarmult lb tbl t)) (ed-encode-point (ed-identity)))
-           (equal (ed-encode-point (ed-scalarmult-base lb)) (ed-encode-point (ed-identity))))))
+           (id-enc (cat (bytes-byte 1) (zero-bytes 31)))
+           (one (cat (bytes-byte 1) (zero-bytes 31)))
+           (b-enc (ed-base-encode5 one))
+           (kb-enc (ed-base-encode5 k))
+           (b-pt (ed-decode-valid5 b-enc))
+           (kb-pt (ed-decode-valid5 kb-enc)))
+      (and (not (null b-pt)) (not (null kb-pt))
+           (equal (ed-base-encode5 lb) id-enc)
+           (ed-verify-flat5 kb-pt b-pt k (zero-bytes 32))
+           (ed-verify-flat5 b-pt kb-pt (cat (bytes-byte 1) (zero-bytes 31)) (zero-bytes 32)))))
 
-  ;; ed-decode-point accepts only the canonical y < p: y = 3 decodes to a (mixed-order) curve point while its alias
+  ;; ed-point-status5 accepts only the canonical y < p: y = 3 decodes to a (mixed-order) curve point while its alias
   ;; y = p + 3 is rejected. No signature can expose a decoder that reduces y mod p (every point with y < 19 is torsion
   ;; or has no known discrete log), so this white-box check is what keeps the canonical-y rule mutation-tested.
   (def- ed-decode-self-check () -> bool
-    (and (not (null (ed-decode-point (cat (bytes-byte 3) (zero-bytes 31)))))
-         (null (ed-decode-point
-                 (decimal-to-le32 "57896044618658097711785492504343953926634992332820282019728792003956564819952")))))
-
-  ;; Encode Ed25519 point to 32 bytes.
-  (def- ed-encode-point ((pt (list Field))) -> str
-    (let* ((x (nth 0 pt)) (y (nth 1 pt)) (z (nth 2 pt))
-           (zi (fp-inv z))
-           (xn (fp-to-bytes (fp-mul x zi)))
-           (yn (fp-mul y zi))
-           (enc (fp-to-bytes yn)))
-      (cat (sub enc 0 31) (bytes-byte (fxor (byte enc 31) (fxshl (fxand (byte xn 0) 1) 7))))))
-
-  ;; Only public point validation uses this field equality helper.
-  (def- fp-eq ((a Field) (b Field)) -> bool (equal (fp-to-bytes a) (fp-to-bytes b)))
-
-  ;; Decode 32-byte compressed Ed25519 point; returns nil on invalid encoding.
-  (def- ed-decode-point ((s str)) -> (? (list Field))
-    (let* ((raw-y (cat (sub s 0 31) (bytes-byte (fxand (byte s 31) 127))))
-           (y (fp-load raw-y)) (x-sign (fxand (byte s 31) 128)))
-      (if (not (equal raw-y (fp-to-bytes y)))
-        nil
-        (let* ((y2 (fp-mul y y))
-               (num (fp-sub y2 (fp-small 1)))
-               (den (fp-add (fp-mul (ed-d) y2) (fp-small 1)))
-               (v2 (fp-mul den den)) (v3 (fp-mul v2 den)) (v7 (fp-mul (fp-mul v3 v3) den))
-               (x (fp-mul (fp-mul num v3) (ed-pow22523 (fp-mul num v7))))
-               (check (fp-mul den (fp-mul x x)))
-               (x (cond ((fp-eq check num) x)
-                        ((fp-eq check (fp-sub (fp-small 0) num)) (fp-mul x (ed-sqrt-minus-one)))
-                        (t nil))))
-          (cond
-            ((null x) nil)
-            ((and (fp-eq x (fp-small 0)) (not (= x-sign 0))) nil)
-            (t
-             (let ((x (cond
-                        ((and (fx= (fxand (byte (fp-to-bytes x) 0) 1) 0) (not (= x-sign 0))) (fp-sub (fp-small 0) x))
-                        ((and (fx= (fxand (byte (fp-to-bytes x) 0) 1) 1) (= x-sign 0)) (fp-sub (fp-small 0) x))
-                        (t x))))
-               (list x y (fp-small 1) (fp-mul x y)))))))))
+    (and (not (eq (ed-point-status5 (cat (bytes-byte 3) (zero-bytes 31))) 'invalid))
+         (eq (ed-point-status5
+               (decimal-to-le32 "57896044618658097711785492504343953926634992332820282019728792003956564819952"))
+             'invalid)))
 
   ;; Compute Ed25519 public key from seed with the constant-time flat-limb base-point multiplication.
   (def- ed25519-pubkey ((seed str)) -> str
@@ -452,8 +353,8 @@
     (if (not (fx= (len seed) 32)) (error "Ed25519 requires a 32-byte seed") (ed-sign-core seed nil msg)))
 
   ;; Ed25519 signature with the public key derived from seed here (pub nil) or once per server configuration
-  ;; (pub given), which saves one of the two secret scalar multiplications per signature. Both use one base-point
-  ;; table and the masked fixed-window lookup, so no table read depends on a key bit; S = r + k*a mod L uses the
+  ;; (pub given), which saves one of the two secret scalar multiplications per signature. Both use the flat-limb
+  ;; masked radix-16 comb, so no table read depends on a key bit; S = r + k*a mod L uses the
   ;; constant-time fixed-limb exp.crypto_scalar25519 arithmetic (no BigInt, no secret branches).
   (def- ed-sign-core ((seed str) (pub (? str)) (msg str)) -> str
     (let* ((expanded (ed-expand-secret seed))
@@ -468,27 +369,15 @@
            (sv (ed-scalar-muladd-ct r-sc k a)))
       (cat r-enc sv)))
 
-  ;; Three dedicated doublings detect pure torsion without a 256-step multiplication or affine encoding.
-  (def- ed-small-order ((p (list Field))) -> bool
-    (let* ((q (ed-point-double p)) (q (ed-point-double q)) (q (ed-point-double q)))
-      (and (fp-eq (nth 0 q) (fp-small 0)) (fp-eq (nth 1 q) (nth 2 q)))))
-
-  ;; Compare two extended points projectively without computing two field inverses.
-  (def- ed-point-eq ((a (list Field)) (b (list Field))) -> bool
-    (let ((az (nth 2 a)) (bz (nth 2 b)))
-      (and (fp-eq (fp-mul (nth 0 a) bz) (fp-mul (nth 0 b) az))
-           (fp-eq (fp-mul (nth 1 a) bz) (fp-mul (nth 1 b) az)))))
-
   ;; Verify the exact (uncofactored) RFC 8032 equation using canonical inputs and rejecting torsion-only points.
   (def ed25519-verify ((pub str) (msg str) (sig str)) -> bool
     (if (or (not (fx= (len pub) 32)) (not (fx= (len sig) 64))) nil
       (let ((sv (sub sig 32 64)))
         (if (not (ed-scalar-lt-l-ct sv)) nil
-          (let* ((r-bytes (sub sig 0 32)) (r (ed-decode-point r-bytes)) (a (ed-decode-point pub)))
-            (if (or (null r) (null a) (ed-small-order r) (ed-small-order a)) nil
-              (let* ((k (ed-hash-to-scalar (sha512 (cat r-bytes pub msg))))
-                     (sb (ed-scalarmult-base sv)) (ka (ed-scalarmult k (ed-table a) nil)))
-                (ed-point-eq sb (ed-point-add r ka)))))))))
+          (let* ((r-bytes (sub sig 0 32)) (r (ed-decode-valid5 r-bytes)) (a (ed-decode-valid5 pub)))
+            (if (or (null r) (null a)) nil
+              (let ((k (ed-hash-to-scalar (sha512 (cat r-bytes pub msg)))))
+                (ed-verify-flat5 r a sv k))))))))
 
   ;; ============================================================
   ;; 5. Public-key verification: NIST P-256 and RSA

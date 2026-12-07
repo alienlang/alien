@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 154 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 153 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -146,6 +146,13 @@ func alMapGetOr(m any, k any, d any) any {
 		return v
 	}
 	return d
+}
+func alMapFold[A any, K comparable, V any](fn func(A, K, V) A, init A, m map[K]V) A {
+	acc := init
+	for k, v := range m {
+		acc = fn(acc, k, v)
+	}
+	return acc
 }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
@@ -350,10 +357,21 @@ func xavA64ChkInstG1(ins []any, fnName string, idx int64, op any) string {
 	__xar_case_k := op
 	switch __xar_case_k {
 	case alSym("lbl"):
-		if ((n == 2) && (!(xavI1(ins) == nil))) {
+		l := xavI1(ins)
+		if (!((n == 2) && (!(l == nil)))) {
+			return alCat(fnName, "@", alStr(idx), ": invalid lbl")
+		} else if alTruthy(fixnump(l)) {
+			return ""
+		} else if (!stringp(l)) {
+			return alCat(fnName, "@", alStr(idx), ": invalid lbl")
+		} else if (alEqual(l, fnName) && ((idx == 0) || (idx == 1))) {
+			return ""
+		} else if (alTruthy(xavA64LocalLblP(l)) &&
+			(!alTruthy(xavAmirRtReservedLblP(l))) &&
+			(!(alTruthy(xavStrContainsP(l, "#"))))) {
 			return ""
 		} else {
-			return alCat(fnName, "@", alStr(idx), ": invalid lbl")
+			return alCat(fnName, "@", alStr(idx), ": forbidden AArch64 label definition outside local code namespaces: ", l)
 		}
 	case alSym("movz"), alSym("movk"), alSym("movn"):
 		if ((n == 4) &&
@@ -893,7 +911,8 @@ func xavA64TrapLblP(lbl any) bool {
 			alEqual(lbl, "rt_unwind_return")))
 }
 
-// Check call/tail-branch target `tgt` against Tier A and Tier B (`--strict-unpriv`) runtime/module policies.
+// Check call/tail-branch target `tgt` against Tier A (defined function entries, callable `rt_*`, or externally
+// callable entries xav-env-ext-call-p) and Tier B (`--strict-unpriv`) runtime/module policies.
 func xavA64TargetPolicyErr(tgt any, fnEntries XaiStrSet, strictP bool, fnName string, idx int64) string {
 	if (!stringp(tgt)) {
 		return alCat(fnName, "@", alStr(idx), ": invalid non-string external target: ", alStr(tgt))
@@ -907,15 +926,19 @@ func xavA64TargetPolicyErr(tgt any, fnEntries XaiStrSet, strictP bool, fnName st
 		} else {
 			return ""
 		}
-	} else if (alTruthy(strictP) && (!(alHas(fnEntries, tgt)))) {
+	} else if alHas(fnEntries, tgt) {
+		return ""
+	} else if alTruthy(strictP) {
 		return alCat(fnName, "@", alStr(idx), ": forbidden cross-unit call/jump under --strict-unpriv: ", tgt)
+	} else if (!alTruthy(xavEnvExtCallP(tgt))) {
+		return alCat(fnName, "@", alStr(idx), ": forbidden cross-unit call/jump to non-exported label: ", tgt)
 	} else {
 		return ""
 	}
 }
 
-// Check `adr-lbl` / `adr-lbl-add` target `lbl` against Tier B `--strict-unpriv` closure and cross-unit policies, and
-// (both tiers) reject runtime data or internal labels other than static closures and user-callable routines (the
+// Check `adr-lbl` / `adr-lbl-add` target `lbl` against Tier A/B closure and cross-unit policies, and (both tiers)
+// reject runtime data, trampoline, or internal labels other than static closures and user-callable routines (the
 // address of a runtime cell such as `rt_sa_main_tc` would hand MIR an untracked thread-context alias).
 // local
 func xavA64AdrPolicyErr(lbl any, fnEntries XaiStrSet, localLbls XaiStrSet, strictP bool, fnName string, idx int64) string {
@@ -931,6 +954,8 @@ func xavA64AdrPolicyErr(lbl any, fnEntries XaiStrSet, localLbls XaiStrSet, stric
 		} else {
 			return alCat(fnName, "@", alStr(idx), ": adr-lbl references undefined local label: ", lbl)
 		}
+	} else if (alTruthy(xavAmirRtReservedLblP(lbl)) || alTruthy(xavAmirRtTrampCodeLblP(lbl))) {
+		return alCat(fnName, "@", alStr(idx), ": forbidden adr-lbl of runtime or trampoline label: ", lbl)
 	} else if (alTruthy(xavStrStartsWithP(lbl, "rt_")) &&
 		(!(alTruthy(xavStrStartsWithP(lbl, "rt_clo_")))) &&
 		(!(alTruthy(xavStrStartsWithP(lbl, "rt_acr_clo_")))) &&
@@ -938,10 +963,15 @@ func xavA64AdrPolicyErr(lbl any, fnEntries XaiStrSet, localLbls XaiStrSet, stric
 		return alCat(fnName, "@", alStr(idx), ": forbidden adr-lbl of runtime data or internal label: ", lbl)
 	} else if (alTruthy(strictP) && (!alTruthy(xavAmirCloStrictUnprivP(lbl)))) {
 		return alCat(fnName, "@", alStr(idx), ": forbidden adr-lbl of effectful builtin closure under --strict-unpriv: ", lbl)
-	} else if (alTruthy(strictP) &&
-		(alTruthy(xavStrStartsWithP(lbl, "xfn_")) || alTruthy(xavStrStartsWithP(lbl, "std_xfn:"))) &&
+	} else if ((alTruthy(xavAmirUserNsP(lbl, "xfn_")) || alTruthy(xavAmirUserNsP(lbl, "xfn:"))) &&
 		(!(alHas(fnEntries, lbl)))) {
-		return alCat(fnName, "@", alStr(idx), ": forbidden cross-unit code address under --strict-unpriv: ", lbl)
+		if alTruthy(strictP) {
+			return alCat(fnName, "@", alStr(idx), ": forbidden cross-unit code address under --strict-unpriv: ", lbl)
+		} else if (!alTruthy(xavEnvExtCallP(lbl))) {
+			return alCat(fnName, "@", alStr(idx), ": forbidden cross-unit adr-lbl of non-exported code label: ", lbl)
+		} else {
+			return ""
+		}
 	} else {
 		return ""
 	}
@@ -956,11 +986,13 @@ func xavA64AdrLdrPolicyErr(lbl any, fnEntries XaiStrSet, fnName string, idx int6
 		return alCat(fnName, "@", alStr(idx), ": forbidden adr-ldr-x of local code label: ", alStr(lbl))
 	} else if (alTruthy(xavA64LocalLblP(lbl)) ||
 		alHas(fnEntries, lbl) ||
-		alTruthy(xavStrStartsWithP(lbl, "xfn_")) ||
-		alTruthy(xavStrStartsWithP(lbl, "std_xfn:")) ||
-		alTruthy(xavStrStartsWithP(lbl, "xjtbl_"))) {
+		alTruthy(xavAmirUserNsP(lbl, "xfn_")) ||
+		alTruthy(xavAmirUserNsP(lbl, "xfn:")) ||
+		alTruthy(xavAmirUserNsP(lbl, "xjtbl_")) ||
+		alTruthy(xavAmirRtTrampCodeLblP(lbl))) {
 		return alCat(fnName, "@", alStr(idx), ": forbidden adr-ldr-x of code or jump-table label: ", lbl)
-	} else if (alTruthy(xavStrStartsWithP(lbl, "rt_")) && (!(alTruthy(xavStrStartsWithP(lbl, "rt_val_"))))) {
+	} else if (alTruthy(xavAmirRtReservedLblP(lbl)) ||
+		(alTruthy(xavStrStartsWithP(lbl, "rt_")) && (!(alTruthy(xavStrStartsWithP(lbl, "rt_val_")))))) {
 		return alCat(fnName, "@", alStr(idx), ": forbidden adr-ldr-x of runtime cell: ", lbl)
 	} else {
 		return ""
@@ -1130,7 +1162,8 @@ func xavA64GprValReadMask(ins []any) int64 {
 //   29:fuel-m (sandbox fuel copies, xav-a64-step-fuel: bits 0..29 x0..x29 equal [x28 + 328], bits 30..59 x0..x29
 //      hold it minus a positive immediate)
 //   30:env-w (closure-environment identity, xav-a64-step-env: bits 0..28 Q (x0..x28 other than x9 known bit-identical
-//      to x9), bits 29..57 WR (clofn-m code words of a guarded closure bit-identical to the current x9))
+//      to x9), bits 29..57 WR (clofn-m code words of a guarded closure bit-identical to the current x9), bit 58 EN (x9
+//      still holds the closure an x9 reader was entered with, xav-a64-env-en-p))
 //   flags (20): 1 after rt_alloc, 2 x9 verified non-null catch top, 4 x9 spilled, 8 catch top proven null (ztop)
 // local
 func xavA64MkSt(spOff int64, framed any, fpSaved any, fpOff int64, csDirty int64, csSaves XaiIntIntMap, ubnds XaiIntIntMap, um int64, hpPre XaiIntIntMap, hpCand int64, hpRem int64, cloM int64, clofnM int64, consts XaiIntIntMap, tcPtrs XaiIntIntMap, stkPtrs XaiIntIntMap, unkM int64, ctopM int64, ccandM int64, crecM int64, flags int64, x9SaveSp int64, eligM int64, eslots XaiIntIntMap, tcf XaiIntIntMap, saM int64, hstk any, ftopM int64, fsaM int64, fuelM int64, envW int64) []any {
@@ -1243,19 +1276,8 @@ func xavA64MapEqInterLoop(ks XaiIntList, a XaiIntIntMap, b XaiIntIntMap, acc Xai
 	}
 }
 
-// Exact equality check for two small `int -> int` maps.
-// local
-func xavA64MapEqLoop(ks XaiIntList, a XaiIntIntMap, b XaiIntIntMap) bool {
-	if (ks == nil) {
-		return true
-	} else if (alHas(b, alHead(ks)) && (alGet(a, alHead(ks)) == alGet(b, alHead(ks)))) {
-		return xavA64MapEqLoop(alTail(ks), a, b)
-	} else {
-		return nil
-	}
-}
-
-// Compare two `int -> int` maps by pointer identity, length, then entries.
+// Compare two `int -> int` maps by pointer identity, length, then entries (every entry of `a` in `b` with the same
+// value: an unordered map-fold, so no sorted key list is built).
 // local
 func xavA64ImapEqP(a XaiIntIntMap, b XaiIntIntMap) bool {
 	if alEq(a, b) {
@@ -1265,7 +1287,9 @@ func xavA64ImapEqP(a XaiIntIntMap, b XaiIntIntMap) bool {
 	} else if (alLen(a) == 0) {
 		return true
 	} else {
-		return xavA64MapEqLoop(mapKeys(a), a, b)
+		return alMapFold(func(acc bool, k int64, v any) bool {
+			return (alTruthy(acc) && alHas(b, k) && (v == alGet(b, k)))
+		}, true, a)
 	}
 }
 
@@ -1403,25 +1427,27 @@ func xavA64PtrMergeA(ks XaiIntList, a XaiIntIntMap, b XaiIntIntMap, crecKeep int
 	}
 }
 
-// Fold keys `ks` of word maps `a`/`b` into `acc` at a CFG join: a bit in `and-m` holds only when it holds on both edges
-// (a missing key reads 0), every other bit when it holds on either edge; zero values are dropped.
+// Fold the keys of word map `src` (one of `a`/`b`) into `acc` at a CFG join: a bit in `and-m` holds only when it holds
+// on both edges (a missing key reads 0), every other bit when it holds on either edge; zero values are dropped. Each
+// key's result depends on that key alone, so the unordered zero-allocation map-fold replaces a sorted key list.
 // local
-func xavA64WordMergeLoop(ks XaiIntList, a XaiIntIntMap, b XaiIntIntMap, andM int64, acc XaiIntIntMap) XaiIntIntMap {
-	if (ks == nil) {
-		return acc
-	} else {
-		k := alHead(ks)
+func xavA64WordMerge(src XaiIntIntMap, a XaiIntIntMap, b XaiIntIntMap, andM int64, acc XaiIntIntMap) XaiIntIntMap {
+	return alMapFold(func(m XaiIntIntMap, k int64, _v any) XaiIntIntMap {
 		va := alMapGetOr(a, k, 0)
 		vb := alMapGetOr(b, k, 0)
 		v := (((va & vb) & andM) | ((va | vb) & (andM ^ 3)))
-		return xavA64WordMergeLoop(
-			alTail(ks),
-			a,
-			b,
-			andM,
-			func() any { if (v == 0) { return alDel(acc, k) }; return alPut(acc, k, v) }(),
-		)
-	}
+		if (v == 0) {
+			if alHas(m, k) {
+				return alNarrow[XaiIntIntMap](alDel(m, k))
+			} else {
+				return m
+			}
+		} else if (alMapGetOr(m, k, -1) == v) {
+			return m
+		} else {
+			return alNarrow[XaiIntIntMap](alPut(m, k, v))
+		}
+	}, acc, src)
 }
 
 // Merge closure provenance at a CFG join: eligible registers and eligible stack words must hold on both edges, while a
@@ -1432,7 +1458,7 @@ func xavA64EligMerge(a []any, b []any) (int64, XaiIntIntMap, XaiIntIntMap) {
 	eb := alAt(b, 23)
 	ta := alAt(a, 24)
 	tb := alAt(b, 24)
-	return (alAt(a, 22) & alAt(b, 22)), xavA64WordMergeLoop(mapKeys(eb), ea, eb, 1, xavA64WordMergeLoop(mapKeys(ea), ea, eb, 1, ea)), func() any { if (alLen(tb) == 0) { return ta }; return xavA64WordMergeLoop(mapKeys(tb), ta, tb, 0, ta) }()
+	return (alAt(a, 22) & alAt(b, 22)), xavA64WordMerge(eb, ea, eb, 1, xavA64WordMerge(ea, ea, eb, 1, ea)), func() any { if (alLen(tb) == 0) { return ta }; return xavA64WordMerge(tb, ta, tb, 0, ta) }()
 }
 
 // Collect bitmask of GPRs mapped to exact catch-record base offset `8704` in `tc-ptrs`.
@@ -1637,24 +1663,26 @@ func xavA64DynStoreBase(ins []any) int64 {
 	}
 }
 
-// Return the bitmask of all GPRs (bits 0..30) currently holding TC/stack/catch/unknown pointer provenance.
+// Return the bitmask of the GPR keys (0..30) of register map `m` (an unordered map-fold over its keys).
 // local
-func xavA64MapBitmaskLoop(ks XaiIntList, acc int64) int64 {
-	if (ks == nil) {
-		return acc
+func xavA64MapBitmask(m XaiIntIntMap) int64 {
+	if (alLen(m) == 0) {
+		return 0
 	} else {
-		r := alHead(ks)
-		return xavA64MapBitmaskLoop(
-			alTail(ks),
-			func() any { if ((r >= 0) && (r < 31)) { return (acc | xavBit(r)) }; return acc }(),
-		)
+		return alMapFold(func(acc int64, r int64, _v any) int64 {
+			if ((r >= 0) && (r < 31)) {
+				return (acc | xavBit(r))
+			} else {
+				return acc
+			}
+		}, 0, m)
 	}
 }
 
 // Return the bitmask of all GPRs (0..30) holding tracked or unknown TC/frame/stack/catch pointer provenance.
 // local
 func xavA64AllPtrMask(st []any) int64 {
-	return (xavBit(28) | (xavBit(29) | (alAt(st, 16) | (alAt(st, 17) | (alAt(st, 18) | (alAt(st, 19) | (xavA64MapBitmaskLoop(mapKeys(alAt(st, 14)), 0) | xavA64MapBitmaskLoop(mapKeys(alAt(st, 15)), 0))))))))
+	return (xavBit(28) | (xavBit(29) | (alAt(st, 16) | (alAt(st, 17) | (alAt(st, 18) | (alAt(st, 19) | (xavA64MapBitmask(alAt(st, 14)) | xavA64MapBitmask(alAt(st, 15)))))))))
 }
 
 // Check whether a memory store attempts to leak a tracked TC/frame/stack/catch pointer into unchecked memory.
@@ -2512,16 +2540,19 @@ func xavA64StepUbnds(ins []any, ubnds XaiIntIntMap, um int64, wmask int64) (XaiI
 }
 
 // Advance tracked small GPR constants `consts` (used for large `sub-ext sp` and `add-r x27` checks), plus the code
-// address markers of `adr-lbl` (local labels, and verified function entries / closure dispatchers for the A7 sinks).
+// address markers of `adr-lbl` (local labels, and verified function entries / closure dispatchers for the A7 sinks; an
+// x9 reader's own entry gets the self marker). `movk` only updates a non-negative constant: on a far-negative marker
+// its 48-bit field mask would drop the high bits and turn a code address into a small exact constant (W9-3).
 // local
-func xavA64StepConsts(ins []any, consts XaiIntIntMap, wmask int64, fnEntries XaiStrSet, strictP bool) XaiIntIntMap {
+func xavA64StepConsts(ins []any, consts XaiIntIntMap, wmask int64, fnEntries XaiStrSet, strictP bool, fnName string) XaiIntIntMap {
 	op := alHead(ins)
 	if (alEq(op, alSym("adr-lbl")) && (xavI1(ins) < 31) && alTruthy(xavA64LocalLblP(xavI2(ins)))) {
 		return alNarrow[XaiIntIntMap](alPut(consts, xavI1(ins), xavA64CodeLblMark()))
 	} else if (alEq(op, alSym("adr-lbl")) &&
 		(xavI1(ins) < 31) &&
 		(!(xavA64CodeAddrMark(xavI2(ins), fnEntries, strictP) == 0))) {
-		return alNarrow[XaiIntIntMap](alPut(consts, xavI1(ins), xavA64CodeAddrMark(xavI2(ins), fnEntries, strictP)))
+		mk := xavA64CodeAddrMark(xavI2(ins), fnEntries, strictP)
+		return alNarrow[XaiIntIntMap](alPut(consts, xavI1(ins), func() any { if ((mk == xavA64EnvEntryMark()) && alEqual(xavI2(ins), fnName)) { return xavA64SelfEntryMark() }; return mk }()))
 	} else if (alEq(op, alSym("movz")) && (xavI1(ins) < 31)) {
 		rd := xavI1(ins)
 		imm := xavI2(ins)
@@ -2531,7 +2562,11 @@ func xavA64StepConsts(ins []any, consts XaiIntIntMap, wmask int64, fnEntries Xai
 		} else {
 			return alNarrow[XaiIntIntMap](alDel(consts, rd))
 		}
-	} else if (alEq(op, alSym("movk")) && (xavI1(ins) < 31) && alHas(consts, xavI1(ins)) && (xavI3(ins) <= 2)) {
+	} else if (alEq(op, alSym("movk")) &&
+		(xavI1(ins) < 31) &&
+		alHas(consts, xavI1(ins)) &&
+		(xavI3(ins) <= 2) &&
+		(alGet(consts, xavI1(ins)) >= 0)) {
 		rd := xavI1(ins)
 		imm := xavI2(ins)
 		sh := alWrap((xavI3(ins) * 16))
@@ -2886,14 +2921,14 @@ func xavA64StepHpPre(ins []any, hpPre XaiIntIntMap, consts XaiIntIntMap, wmask i
 	}
 }
 
-// True when `lbl` names a static closure object (`rt_clo_*`, `rt_acr_clo_*`, `xclo_*`), whose tagged address `+ 4` is
-// a real closure value.
+// True when `lbl` names a static closure object (`rt_clo_*`, `rt_acr_clo_*`, `xclo_*` / `xclo:*` bare or behind an
+// object prefix, xav-sclo-lbl-p), whose tagged address `+ 4` is a real closure value.
 // local
 func xavA64CloLblP(lbl any) bool {
 	return (stringp(lbl) &&
 		(alTruthy(xavStrStartsWithP(lbl, "rt_clo_")) ||
 			alTruthy(xavStrStartsWithP(lbl, "rt_acr_clo_")) ||
-			alTruthy(xavStrStartsWithP(lbl, "xclo_"))))
+			alTruthy(xavScloLblP(lbl))))
 }
 
 // Return how runtime routine `lbl` receives the closure it calls after only a tag check (so a forged tag-4 word reaches
@@ -2923,8 +2958,8 @@ func xavA64FnEntryMark() int64 {
 }
 
 // Marker value in `consts` of a register holding the address of a verified function entry that reads x9 as its
-// closure environment (xav-a64-env-fn-p): a legal rt_alloc_clo code pointer, and a rt_tail_guard target only
-// while x9 is a guarded closure.
+// closure environment (xav-a64-env-fn-p): a legal rt_alloc_clo code pointer, never a rt_tail_guard target (W9-3: only
+// the reader's own entry, xav-a64-self-entry-mark, while x9 is its unmodified entry closure).
 // local
 func xavA64EnvEntryMark() int64 {
 	return -1152921504606846972
@@ -2959,34 +2994,33 @@ func xavA64CodeAddrMark(lbl any, fnEntries XaiStrSet, strictP bool) int64 {
 	}
 }
 
-// Delete every key of `m` whose 8-byte word `[k, k + 8)` overlaps the byte span `[lo, hi)`.
+// `m` without every key whose 8-byte word `[k, k + 8)` overlaps the byte span `[lo, hi)` (an unordered map-fold: the
+// deletions do not depend on the visiting order, so no sorted key list is built).
 // local
-func xavA64DelOverlapLoop(ks XaiIntList, m XaiIntIntMap, lo int64, hi int64) XaiIntIntMap {
-	if (ks == nil) {
+func xavA64DelOverlap(m XaiIntIntMap, lo int64, hi int64) XaiIntIntMap {
+	if (alLen(m) == 0) {
 		return m
 	} else {
-		k := alHead(ks)
-		return xavA64DelOverlapLoop(
-			alTail(ks),
-			func() any { if ((k < hi) && (alWrap((k + 8)) > lo)) { return alDel(m, k) }; return m }(),
-			lo,
-			hi,
-		)
+		return alMapFold(func(acc XaiIntIntMap, k int64, _v any) XaiIntIntMap {
+			if ((k < hi) && (alWrap((k + 8)) > lo)) {
+				return alNarrow[XaiIntIntMap](alDel(acc, k))
+			} else {
+				return acc
+			}
+		}, m, m)
 	}
 }
 
-// Delete every key below `lim` (stack words under sp, which a callee or signal frame may overwrite).
+// `m` without every key below `lim` (stack words under sp, which a callee or signal frame may overwrite).
 // local
-func xavA64DelBelowLoop(ks XaiIntList, m XaiIntIntMap, lim int64) XaiIntIntMap {
-	if (ks == nil) {
-		return m
-	} else {
-		return xavA64DelBelowLoop(
-			alTail(ks),
-			func() any { if (alHead(ks) < lim) { return alDel(m, alHead(ks)) }; return m }(),
-			lim,
-		)
-	}
+func xavA64DelBelow(m XaiIntIntMap, lim int64) XaiIntIntMap {
+	return alMapFold(func(acc XaiIntIntMap, k int64, _v any) XaiIntIntMap {
+		if (k < lim) {
+			return alNarrow[XaiIntIntMap](alDel(acc, k))
+		} else {
+			return acc
+		}
+	}, m, m)
 }
 
 // True when GPR `r` (0..30) is closure-eligible in mask `em`.
@@ -3205,16 +3239,13 @@ func xavA64FpToGprOpP(op any) bool {
 	}
 }
 
-// True when a key `k` of word map `m` with a bit of `bit` set overlaps the byte span `[lo, hi)`.
+// True when a key `k` of word map `m` with a bit of `bit` set overlaps the byte span `[lo, hi)` (an unordered map-fold).
 // local
-func xavA64WordBitOverlapP(ks XaiIntList, m XaiIntIntMap, lo int64, hi int64, bit int64) bool {
-	if (ks == nil) {
-		return nil
-	} else if ((alHead(ks) < hi) && (alWrap((alHead(ks) + 8)) > lo) && (!((alGet(m, alHead(ks)) & bit) == 0))) {
-		return true
-	} else {
-		return xavA64WordBitOverlapP(alTail(ks), m, lo, hi, bit)
-	}
+func xavA64WordBitOverlapP(m XaiIntIntMap, lo int64, hi int64, bit int64) bool {
+	return ((alLen(m) > 0) &&
+		alTruthy(alMapFold(func(acc bool, k int64, v any) bool {
+			return (alTruthy(acc) || ((k < hi) && (alWrap((k + 8)) > lo) && (!((v & bit) == 0))))
+		}, nil, m)))
 }
 
 // Return the byte width read by GPR or FP/SIMD load `op` (a pair counts both registers), or 0 for any other op.
@@ -3285,18 +3316,11 @@ func xavA64LoadReadsSaP(ins []any, st []any) bool {
 		isStk, boff := xavA64StkBaseOff(b, st)
 		if alTruthy(isStk) {
 			lo := alWrap((boff + off))
-			return ((lo < alAt(st, 0)) ||
-				alTruthy(xavA64WordBitOverlapP(mapKeys(alAt(st, 23)), alAt(st, 23), lo, alWrap((lo + w)), 2)))
+			return ((lo < alAt(st, 0)) || alTruthy(xavA64WordBitOverlapP(alAt(st, 23), lo, alWrap((lo + w)), 2)))
 		} else {
 			isTc, toff := xavA64TcBaseOff(b, alAt(st, 14))
 			return (alTruthy(isTc) &&
-				alTruthy(xavA64WordBitOverlapP(
-					mapKeys(alAt(st, 24)),
-					alAt(st, 24),
-					alWrap((toff + off)),
-					alWrap((toff + alWrap((off + w)))),
-					2,
-				)))
+				alTruthy(xavA64WordBitOverlapP(alAt(st, 24), alWrap((toff + off)), alWrap((toff + alWrap((off + w)))), 2)))
 		}
 	}
 }
@@ -3430,7 +3454,7 @@ func xavA64StepWords(ins []any, st []any, nsp int64) (XaiIntIntMap, XaiIntIntMap
 			ehi := alWrap((boff + hi))
 			return xavA64WordMarkLoop(
 				ins,
-				xavA64DelOverlapLoop(mapKeys(es), es, elo, ehi),
+				xavA64DelOverlap(es, elo, ehi),
 				es,
 				(elo & -8),
 				elo,
@@ -3450,7 +3474,7 @@ func xavA64StepWords(ins []any, st []any, nsp int64) (XaiIntIntMap, XaiIntIntMap
 			ehi := alWrap((toff + hi))
 			return xavA64WordMarkLoop(
 				ins,
-				xavA64DelOverlapLoop(mapKeys(tcf), tcf, elo, ehi),
+				xavA64DelOverlap(tcf, elo, ehi),
 				tcf,
 				(elo & -8),
 				elo,
@@ -3473,7 +3497,7 @@ func xavA64StepWords(ins []any, st []any, nsp int64) (XaiIntIntMap, XaiIntIntMap
 			return 1
 		}
 	}()
-	return func() any { if ((lim > 0) || (alLen(es1) == 0)) { return es1 }; return xavA64DelBelowLoop(mapKeys(es1), es1, lim) }(), tcf1
+	return func() any { if ((lim > 0) || (alLen(es1) == 0)) { return es1 }; return xavA64DelBelow(es1, lim) }(), tcf1
 }
 
 // True when a closure dispatcher of kind `k` (xav-a64-clo-disp-kind) receives a verified closure: x0 eligible (kind 1),
@@ -3499,14 +3523,20 @@ func xavA64EnvX9OkP(st []any) bool {
 // Check a direct call or tail branch to a runtime routine that transfers to a register-supplied closure or code address
 // (A7): the closure dispatchers need a verified x0, rt_alloc_clo a verified function-entry code pointer in x0, and
 // rt_tail_guard either a guarded closure's code word in x10 (with its environment x9 guarded) or a verified entry; a
-// function that reads x9 on entry needs a guarded closure in x9 that is no static closure record.
+// function that reads x9 on entry may be entered directly (or through rt_tail_guard) only by itself with its own
+// unmodified entry x9 (EN), its own closure's code word being the one other way in (xav-amir-cfi-env-err's analog).
 // local
 func xavA64SinkErr(tgt any, st []any, fnEntries XaiStrSet, fnName string, idx int64) string {
 	consts := alAt(st, 13)
 	if (!stringp(tgt)) {
 		return ""
-	} else if ((!alTruthy(xavA64EnvX9OkP(st))) && alTruthy(xavA64EnvFnP(tgt, fnEntries))) {
-		return alCat(fnName, "@", alStr(idx), ": function ", tgt, " reads x9 as its closure environment but is entered with ", func() any { if ((alAt(st, 11) & xavBit(9)) == 0) { return "an x9 that is not a guarded closure" }; return "a static closure record in x9 (no captured slots)" }())
+	} else if (alTruthy(xavA64EnvFnP(tgt, fnEntries)) &&
+		(!(alEqual(tgt, fnName) && alTruthy(xavA64EnvEnP(st))))) {
+		return alCat(fnName, "@", alStr(idx), ": function ", tgt, " reads x9 as its closure environment but is entered ", xavA64EnvEntryWhy(st, alEqual(tgt, fnName)))
+	} else if (alEqual(tgt, "rt_tail_guard") &&
+		(alMapGetOr(consts, 10, 0) == xavA64EnvEntryMark()) &&
+		alTruthy(xavA64EnvX9OkP(st))) {
+		return alCat(fnName, "@", alStr(idx), ": rt_tail_guard target x10 is the entry of another function that reads x9 as its closure", " environment, entered directly, not through the code word of its own closure")
 	} else if (xavA64CloDispKind(tgt) > 0) {
 		if alTruthy(xavA64CloDispOkP(xavA64CloDispKind(tgt), st)) {
 			return ""
@@ -3515,7 +3545,9 @@ func xavA64SinkErr(tgt any, st []any, fnEntries XaiStrSet, fnName string, idx in
 		}
 	} else if alEqual(tgt, "rt_alloc_clo") {
 		if (alHas(consts, 0) &&
-			((alGet(consts, 0) == xavA64FnEntryMark()) || (alGet(consts, 0) == xavA64EnvEntryMark()))) {
+			((alGet(consts, 0) == xavA64FnEntryMark()) ||
+				(alGet(consts, 0) == xavA64EnvEntryMark()) ||
+				(alGet(consts, 0) == xavA64SelfEntryMark()))) {
 			return ""
 		} else {
 			return alCat(fnName, "@", alStr(idx), ": rt_alloc_clo code pointer x0 is not a verified function entry")
@@ -3531,7 +3563,7 @@ func xavA64SinkErr(tgt any, st []any, fnEntries XaiStrSet, fnName string, idx in
 				(!((alAt(st, 11) & xavBit(9)) == 0)) &&
 				alTruthy(xavA64EnvWrP(st, 10))) ||
 			(m10 == xavA64FnEntryMark()) ||
-			((m10 == xavA64EnvEntryMark()) && alTruthy(xavA64EnvX9OkP(st))) ||
+			((m10 == xavA64SelfEntryMark()) && alTruthy(xavA64EnvEnP(st))) ||
 			((m10 == xavA64DispMark(1)) && alTruthy(xavA64CloDispOkP(1, st))) ||
 			((m10 == xavA64DispMark(2)) && alTruthy(xavA64CloDispOkP(2, st)))) {
 			return ""
@@ -3684,14 +3716,16 @@ func xavA64EnvX9P(e int64, s any) bool {
 // write that may change x9 empties Q and WR (`mov-rr x9, s` of a register outside Q restarts Q as {s}; a copy from x9
 // or a Q register keeps x9's value); a `mov-rr` copy of x9 or a Q register joins Q, any other write leaves it; the
 // code-word load `ldur-x d s 4` of a guarded closure is WR when `s` is x9 or in Q. WR stays a subset of clofn-m, so
-// a blr / br / rt_tail_guard closure transfer passes the very closure its code word came from as the environment.
+// a blr / br / rt_tail_guard closure transfer passes the very closure its code word came from as the environment;
+// EN survives exactly while x9 keeps its value.
 // local
 func xavA64StepEnv(ins []any, st []any, wmask int64, nclofn int64) int64 {
 	ew := alAt(st, 30)
 	if ((wmask & 1073741823) == 0) {
-		return (ew & (536870911 | alWrap(alShl((nclofn & 536870911), 29))))
+		return (ew & (288230376151711744 | (536870911 | alWrap(alShl((nclofn & 536870911), 29)))))
 	} else {
 		op := alHead(ins)
+		en := (ew & 288230376151711744)
 		q := (ew & 536870911)
 		wr := (alShr(ew, 29) & 536870911)
 		keep := ((wmask ^ -1) & 536870911)
@@ -3703,23 +3737,23 @@ func xavA64StepEnv(ins []any, st []any, wmask int64, nclofn int64) int64 {
 		sX9 := xavA64EnvX9P(q, s)
 		if (!((wmask & 512) == 0)) {
 			if (alTruthy(mv) && alEqual(d, 9) && alTruthy(sX9)) {
-				return (q | alWrap(alShl((wr & nclofn), 29)))
+				return (en | (q | alWrap(alShl((wr & nclofn), 29))))
 			} else if (alTruthy(mv) && alEqual(d, 9) && alTruthy(fixnump(s)) && (s >= 0) && (s < 29)) {
 				return xavBit(s)
 			} else {
 				return 0
 			}
 		} else if (alTruthy(mv) && alTruthy(sX9) && alTruthy(fixnump(d)) && (d >= 0) && (d < 29)) {
-			return ((q1 | xavBit(d)) | alWrap(alShl(wr1, 29)))
+			return (en | ((q1 | xavBit(d)) | alWrap(alShl(wr1, 29))))
 		} else if (alEq(op, alSym("ldur-x")) &&
 			alTruthy(sX9) &&
 			alEqual(xavI3(ins), 4) &&
 			alTruthy(fixnump(d)) &&
 			(d >= 0) &&
 			(d < 29)) {
-			return (q1 | alWrap(alShl(((wr1 | xavBit(d)) & nclofn), 29)))
+			return (en | (q1 | alWrap(alShl(((wr1 | xavBit(d)) & nclofn), 29))))
 		} else {
-			return (q1 | alWrap(alShl(wr1, 29)))
+			return (en | (q1 | alWrap(alShl(wr1, 29))))
 		}
 	}
 }
@@ -3757,7 +3791,7 @@ func xavA64StepInst(ins []any, st []any, fnEntries XaiStrSet, localLbls XaiStrSe
 				nsaves := func() any { if (alTruthy(alAt(st, 2)) && (!alTruthy(nfps))) { return map[any]any{} }; return nsaves1 }()
 				nub, num := xavA64StepUbnds(ins, alAt(st, 6), alAt(st, 7), wmask)
 				ntc, nstk, nunk, nctop, nccand, ncrec := xavA64StepPtrs(ins, st, wmask, nfr, nsp, nfpo)
-				nconsts := xavA64StepConsts(ins, alAt(st, 13), wmask, fnEntries, strictP)
+				nconsts := xavA64StepConsts(ins, alAt(st, 13), wmask, fnEntries, strictP, fnName)
 				nhpPre := xavA64StepHpPre(ins, alAt(st, 8), alAt(st, 13), wmask)
 				keep := (wmask ^ 2147483647)
 				hpCand := func() any { if (!((wmask & (xavBit(27) | xavBit(26))) == 0)) { return 0 }; return (alAt(st, 9) & keep) }()
@@ -4258,7 +4292,7 @@ func xavA64UnwindEdges(st []any, h any, fnName string, idx int64) (bool, []any, 
 					0,
 					0,
 					255,
-					func() any { if (alLen(alAt(st, 23)) == 0) { return alAt(st, 23) }; return xavA64DelBelowLoop(mapKeys(alAt(st, 23)), alAt(st, 23), hsp) }(),
+					func() any { if (alLen(alAt(st, 23)) == 0) { return alAt(st, 23) }; return xavA64DelBelow(alAt(st, 23), hsp) }(),
 					alAt(st, 24),
 					(alAt(st, 25) & 66584576),
 					alCons(alSym("h"), alTail(alTail(h))),
@@ -4533,26 +4567,27 @@ func xavA64PushEdges(edges []any, inMap map[int64][]any, wl []any, fnName string
 	}
 }
 
-// True when some edge of `edges` enters block 0 (the function entry) without a guarded closure in x9 that is no
-// static closure record (xav-a64-env-x9-ok-p).
+// The state of the first edge of `edges` that enters block 0 (the function entry) without the unmodified entry closure
+// in x9 (EN, xav-a64-env-en-p), or nil.
 // local
-func xavA64EntryEdgesBadP(edges []any) bool {
+func xavA64EntryEdgesBad(edges []any) any {
 	if (edges == nil) {
 		return nil
-	} else if ((alHead(alHead(edges)) == 0) && (!alTruthy(xavA64EnvX9OkP(alTail(alHead(edges)))))) {
-		return true
+	} else if ((alHead(alHead(edges)) == 0) && (!alTruthy(xavA64EnvEnP(alTail(alHead(edges)))))) {
+		return alTail(alHead(edges))
 	} else {
-		return xavA64EntryEdgesBadP(alTail(edges))
+		return xavA64EntryEdgesBad(alTail(edges))
 	}
 }
 
 // xav-a64-push-edges after the entry check of a function that reads x9 on entry (xav-a64-env-fn-p): a branch back to
-// its entry block re-enters its body with that environment, so it must carry a guarded closure in x9 (instruction
-// `i` names the branch in the diagnostic).
+// its entry block re-enters its body with that environment, so it must still carry its unmodified entry closure in
+// x9 (instruction `i` names the branch in the diagnostic).
 // local
 func xavA64PushEdgesEnv(edges []any, inMap map[int64][]any, wl []any, fnName string, fnEntries XaiStrSet, i int64) (bool, map[int64][]any, []any, string) {
-	if (alTruthy(xavA64EntryEdgesBadP(edges)) && alTruthy(xavA64EnvFnP(fnName, fnEntries))) {
-		return nil, inMap, nil, alCat(fnName, "@", alStr(i), ": branch back to the entry of a function that reads x9 as its closure", " environment with an x9 that is not a guarded closure (or is a static closure record)")
+	bad := xavA64EntryEdgesBad(edges)
+	if ((!(bad == nil)) && alTruthy(xavA64EnvFnP(fnName, fnEntries))) {
+		return nil, inMap, nil, alCat(fnName, "@", alStr(i), ": branch back to the entry of a function that reads x9 as its closure", " environment with an x9 ", func() any { if alTruthy(xavA64EnvX9OkP(bad)) { return "other than its unmodified entry closure" }; return "that is not a guarded closure (or is a static closure record)" }())
 	} else {
 		return xavA64PushEdges(edges, inMap, wl, fnName)
 	}
@@ -4702,19 +4737,21 @@ func xavA64CollectEntries(fents any, m XaiStrSet) XaiStrSet {
 	}
 }
 
-// Check for duplicate function entry labels in an AArch64 MIR dump.
+// Check for malformed, forbidden-namespace (xav-a64-fn-lbl-ok-p), or duplicate function entry labels in an AArch64 MIR dump.
 // local
-func xavA64DupEntryErr(fents any, seen XaiStrSet) *string {
+func xavA64DupEntryErr(fents any, seen XaiStrSet, sModeP bool) *string {
 	if (!pairp(fents)) {
 		return nil
 	} else {
 		fe := alHead(fents)
 		if (!(pairp(fe) && stringp(alHead(fe)))) {
 			return "malformed AArch64 MIR function entry"
+		} else if (!(alTruthy(xavA64FnLblOkP(alHead(fe), sModeP)))) {
+			return alCat("forbidden AArch64 MIR function label outside the user code namespaces: ", alHead(fe))
 		} else if alHas(seen, alHead(fe)) {
 			return alCat("duplicate AArch64 MIR function label: ", alHead(fe))
 		} else {
-			return xavA64DupEntryErr(alTail(fents), alPut(seen, alHead(fe), true))
+			return xavA64DupEntryErr(alTail(fents), alPut(seen, alHead(fe), true), sModeP)
 		}
 	}
 }
@@ -4760,7 +4797,7 @@ func xavA64VerifyFnCfg(fent []any, fnEntries XaiStrSet, strictP bool, cfg any) (
 					llbls := func() any { if pairp(cfg) { return nth(7, cfg) }; return nth(2, ix) }()
 					nb := alLen(bmap)
 					jtblM := xavA64BuildJtblMap(jtbls, map[any]any{})
-					inMap := alPut(map[any]any{}, 0, func() any { if alTruthy(xavA64EnvFnP(fnName, fnEntries)) { return xavA64StSetBit(xavA64EntrySt(), 11, xavBit(9)) }; return xavA64EntrySt() }())
+					inMap := alPut(map[any]any{}, 0, func() any { if alTruthy(xavA64EnvFnP(fnName, fnEntries)) { return xavA64StSetBit(xavA64StSetBit(xavA64EntrySt(), 11, xavBit(9)), 30, 288230376151711744) }; return xavA64EntrySt() }())
 					ok, msg := xavA64WlLoop(
 	[]any{0},
 	inMap,
@@ -4802,7 +4839,17 @@ func xavA64VerifyFnsLoop(fents any, fnEntries XaiStrSet, strictP bool, roots map
 		} else if ((alLen(roots) > 0) && stringp(alMapGetOr(roots, nth(0, alHead(fents)), nil))) {
 			return nil, alCat(nth(0, alHead(fents)), alGet(roots, nth(0, alHead(fents)))), nf, ni
 		} else if ((alLen(roots) > 0) && alHas(roots, nth(0, alHead(fents)))) {
-			return nil, alCat(nth(0, alHead(fents)), ": root entrypoint reads x9 as its closure environment on entry, but no", " verified caller in this dump passes it one (no function that does not read x9 itself reaches it", " through direct transfers or entry addresses)"), nf, ni
+			fn := nth(0, alHead(fents))
+			rv := alGet(roots, fn)
+			return nil, func() any {
+				if alTruthy(xavEnvExtEntryP(fn)) {
+					return alCat(fn, ": externally callable entry reads x9 as its closure environment on entry;", " another unit can enter it without a verified environment")
+				} else if alEq(rv, alSym("wp-top")) {
+					return alCat(fn, ": top-level function reads x9 as its closure environment on entry;", " the host enters it through its static closure record")
+				} else {
+					return alCat(fn, ": root entrypoint reads x9 as its closure environment on entry, but no", " verified caller in this dump passes it one (no function that does not read x9 itself reaches it", " through direct transfers or entry addresses)")
+				}
+			}(), nf, ni
 		} else {
 			return xavA64VerifyFnsLoop(
 				alTail(fents),
@@ -4844,13 +4891,23 @@ func xavA64VerifyFormRt(form any, rtTbls []any) (bool, string, int64, int64, int
 			} else if (mirFns == nil) {
 				return true, "OK", alWrap((nfH + nfL)), 0, 0
 			} else {
-				dup := xavA64DupEntryErr(mirFns, map[any]any{})
+				dup := xavA64DupEntryErr(
+					mirFns,
+					map[any]any{},
+					alAnd(strictP, func() any { return alEqual(mode, "a64-alien-s") }),
+				)
 				if (!(dup == nil)) {
 					return nil, alCat("[", mode, " A64-MIR] ", dup), alWrap((nfH + nfL)), 0, 0
 				} else {
 					cfgs, env1, added := xavA64EnvCfgs(mirFns, xavA64CollectEntries(mirFns, map[any]any{}))
 					entries := func() any { if (alLen(added) == 0) { return env1 }; return xavA64EnvFixRounds(cfgs, env1, added, 63) }()
-					roots := xavA64EnvRoots(cfgs, entries, strictP)
+					roots := xavA64AllocRoots(
+						cfgs,
+						entries,
+						xavA64EnvExtents(cfgs, entries, map[any]any{}),
+						strictP,
+						xavA64EnvRoots(cfgs, entries, strictP),
+					)
 					okM, msgM, mf, mi := xavA64VerifyFnsLoop(
 	mirFns,
 	entries,
