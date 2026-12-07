@@ -5,16 +5,18 @@
 ;;; Steps, in order:
 ;;;   1. Every bench/verify/crypto/*.lean proof/extraction file (all required files) through
 ;;;      `bench/verify/run_verify.aln --verify-acr-file` (static gate, `lean -DwarningAsError=true`, one audited
-;;;      `#print axioms` per public theorem, 0 sorry), with fresh extractions and negative provenance checks on
-;;;      hand-edited Field25519, ML-DSA and P-256 artifacts. Fails closed without `lean`.
+;;;      `#print axioms` per public theorem, 0 sorry), with fresh extractions, negative provenance checks on
+;;;      hand-edited Field25519, ML-DSA, P-256 and ChaCha20/GHASH artifacts, and the five extraction drift checks
+;;;      (`check-{mldsa,p256,crypto,aes-poly,chacha-ghash}-extraction.aln --check`). Fails closed without `lean`.
 ;;;   2. `tests/run_exp_pkg_test.aln crypto`: 15 zero-capability module compiles, exp.crypto, codec memory/scale
 ;;;      bounds, scalar25519, ML-KEM, ML-DSA, SLH-DSA/HPKE, webauth JWKS, P-256, Wycheproof/ACVP, the
-;;;      Wycheproof-derived classical corpus, the ACVP-style PQC KAT suite, SHA-256 HW parity and linked dudect
-;;;      smoke across -O1, -O2, GC64K and AArch64 (qemu-aarch64).
+;;;      Wycheproof-derived classical corpus, the ACVP-style PQC KAT suite, the P-256 fast path, SHA-256 and
+;;;      SHA-512/384 HW parity and linked dudect smoke across -O1, -O2, GC64K and AArch64 (qemu-aarch64).
 ;;;   3. Remaining tests/crypto/*_test.aln suites (`aes_ct_test.aln` across -O1/-O2/GC64K, `csprng_secret_test.aln`
 ;;;      with automatic `--qemu` discovery, `hw_aead_v2_test.aln` through `hw_aead_v2_driver.aln` (hardware dispatch,
 ;;;      `ALIEN_NO_HW_AEAD=1`, -O1/-O2/GC64K and `qemu-aarch64` against live OpenSSL), `pqc_x509_ssh_test.aln` at
-;;;      -O1/-O2 with live OpenSSL / ssh-keygen interop, plus any newly added tests/crypto/*_test.aln).
+;;;      -O1/-O2 with live OpenSSL / ssh-keygen interop, `scram_test.aln` (RFC 5802 / RFC 7677 SCRAM-SHA-256) at
+;;;      -O1/-O2/GC64K, plus any newly added tests/crypto/*_test.aln).
 ;;;   4. The dudect timing harness positive control (DUDECT_SANITY_OK); CT rows are printed, not gated.
 ;;;   5. All 6 OpenSSL 3.5+ differential drivers (`diff_openssl_fuzz.py`, `diff_pqc_openssl.py`,
 ;;;      `diff_mldsa_openssl.py`, `diff_slhdsa_openssl.py`, `diff_webauth_jwks_openssl.py`, and the RFC 9180 HPKE /
@@ -43,6 +45,8 @@
   (list "bench/verify/crypto/AesCtExtracted.lean"
         "bench/verify/crypto/AesCtExtractedProof.lean"
         "bench/verify/crypto/ChaChaGhashAesProofs.lean"
+        "bench/verify/crypto/ChaChaGhashExtracted.lean"
+        "bench/verify/crypto/ChaChaGhashExtractedProof.lean"
         "bench/verify/crypto/Ed25519Proofs.lean"
         "bench/verify/crypto/Field25519Extracted.lean"
         "bench/verify/crypto/Field25519ExtractedProof.lean"
@@ -58,6 +62,7 @@
         "bench/verify/crypto/Poly1305Extracted.lean"
         "bench/verify/crypto/Poly1305ExtractedProof.lean"
         "bench/verify/crypto/Poly1305Proofs.lean"
+        "bench/verify/crypto/QuicTlsStateProofs.lean"
         "bench/verify/crypto/Scalar25519Extracted.lean"
         "bench/verify/crypto/Scalar25519ExtractedProof.lean"
         "bench/verify/crypto/TlsAndAsn1Proofs.lean"))
@@ -217,8 +222,9 @@
        (let* ((g1 (prove-files g runner files))
               (g2 (step-provenance-neg g1 runner "Field25519Extracted.lean" "2251799813685247" "2251799813685246"))
               (g3 (step-provenance-neg g2 runner "MlDsaNttExtracted.lean" "8380417" "8380416"))
-              (g4 (step-provenance-neg g3 runner "P256Extracted.lean" "2756213597218129" "2756213597218128")))
-         (->> g4
+              (g4 (step-provenance-neg g3 runner "P256Extracted.lean" "2756213597218129" "2756213597218128"))
+              (g5 (step-provenance-neg g4 runner "ChaChaGhashExtracted.lean" "1227133513" "1227133512")))
+         (->> g5
            (step-into "ML-DSA extraction provenance (check-mldsa-extraction.aln --check)"
              (list runner "bench/verify/crypto/check-mldsa-extraction.aln" "--check")
              "[PASS] MlDsaNttExtracted is byte-identical to a fresh alien-lean extraction")
@@ -230,7 +236,10 @@
              "[PASS] MlKemNttExtracted is byte-identical to a fresh alien-lean extraction")
            (step-into "AES/Poly1305 extraction provenance (check-aes-poly-extraction.aln)"
              (list runner "bench/verify/crypto/check-aes-poly-extraction.aln" "--check")
-             "[PASS] AES and Poly1305 extracted Lean definitions are current")))))))
+             "[PASS] AES and Poly1305 extracted Lean definitions are current")
+           (step-into "ChaCha20/GHASH extraction provenance (check-chacha-ghash-extraction.aln --check)"
+             (list runner "bench/verify/crypto/check-chacha-ghash-extraction.aln" "--check")
+             "[PASS] ChaCha20 and GHASH extracted Lean definitions are current")))))))
 
 ;; Step 3 body for one extra suite: handles aes_ct_test, csprng_secret_test (with auto --qemu), and generic suites.
 (def- extra-suite ((g Gate) (runner str) (alien str) (name str)) -> Gate (!io !fs-ro !exec !try)
