@@ -1,0 +1,1 @@
+COMPILE-ERROR: exported refined type alias m/cfg calls private symbol pos-p of module m

@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R73 (R72 HIGH-1): the predicate of a nested `lambda`'s two-element `(Alias pred)` return inside a record
+;; alias's field spec takes the free-variable check, so `(= result y)` cannot read the caller's parameter `y`.
+(type Port (i64 n (> n 0)))
+(type BadRec
+  (record
+    (:k (i64 p (fx> (funcall (lambda ((x i64)) -> (Port (= result y)) x) p) 0)))))
+(def f ((r BadRec) (y i64)) -> i64 (get r ':k))
+(def main () -> i64 (f (map ':k 5) 99))
