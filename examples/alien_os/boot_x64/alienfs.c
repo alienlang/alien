@@ -76,6 +76,25 @@ static int valid_super_fields(const uint8_t *buf) {
            zero_bytes(buf + SUPER_HEADER, CRC_OFF - SUPER_HEADER);
 }
 
+/* Fill the nonzero fields of the v1 format in a zeroed sector. */
+static void fill_super(uint8_t *buf) {
+    copy_bytes(buf, super_magic, sizeof(super_magic));
+    write32(buf + SUPER_VERSION, 1);
+    write32(buf + SUPER_START, SUPER_SECTOR);
+    write32(buf + SUPER_COUNT, LOG_END - SUPER_SECTOR);
+}
+
+/* Interrupted first format can mix old zero bytes and the intended sector.
+ * A bad checksum alone must not authorize overwriting unfamiliar media. */
+static int possible_first_format(const uint8_t *buf) {
+    uint8_t expected[SECTOR_SIZE] = {0};
+    fill_super(expected);
+    write32(expected + CRC_OFF, sector_crc(expected));
+    for (size_t i = 0; i < SECTOR_SIZE; ++i)
+        if (buf[i] != 0 && buf[i] != expected[i]) return 0;
+    return 1;
+}
+
 static size_t value_len(const uint8_t *buf) {
     return (size_t)buf[REC_VLEN] | (size_t)buf[REC_VLEN + 1] << 8;
 }
@@ -114,7 +133,7 @@ static struct entry *find_entry(const uint8_t *key, size_t klen, int insert) {
 /* Only publish a checked replay record or a newly durable append. */
 static void apply_record(struct entry *e, const uint8_t *buf) {
     if (buf[REC_OP] == REC_DEL) {
-        e->klen = 0;
+        *e = (struct entry){0};
     } else {
         e->klen = buf[REC_KLEN];
         e->vlen = (uint16_t)value_len(buf);
@@ -136,8 +155,8 @@ static int replay_volume(void) {
     if (os_block_sector(SUPER_SECTOR, 0, buf)) return -EIO;
     int blank = zero_bytes(buf, SECTOR_SIZE);
     int torn = !blank && read32(buf + CRC_OFF) != sector_crc(buf);
-    if (!blank && !torn && !valid_super_fields(buf)) return -EIO;
-    /* A torn initial format is recoverable only if there are no log bytes. */
+    if (!blank && (torn ? !possible_first_format(buf) : !valid_super_fields(buf))) return -EIO;
+    /* Even a recognizable torn format is recoverable only if the log is empty. */
     blank |= torn;
     uint32_t tail = LOG_END;
     for (uint32_t sector = LOG_START; sector < LOG_END; ++sector) {
@@ -181,10 +200,7 @@ static int write_checked(uint32_t sector, uint8_t *buf) {
 
 static int format_blank(void) {
     uint8_t buf[SECTOR_SIZE] = {0};
-    copy_bytes(buf, super_magic, sizeof(super_magic));
-    write32(buf + SUPER_VERSION, 1);
-    write32(buf + SUPER_START, SUPER_SECTOR);
-    write32(buf + SUPER_COUNT, LOG_END - SUPER_SECTOR);
+    fill_super(buf);
     int err = write_checked(SUPER_SECTOR, buf);
     if (!err) state = FS_READY;
     return err;

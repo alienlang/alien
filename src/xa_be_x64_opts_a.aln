@@ -2164,3 +2164,459 @@
     (if (fx= (map-len rets) 0)
       dup
       (cons (xa-be-x64-dup-ret-jumps (car dup) rets cold-first nil nil) (cdr dup)))))
+
+;;; ----------------------------------------------------------------------------
+;;; 8c2. Entry Spill-Slot -> Callee-Saved Register Forwarding (Uncounted Frames)
+;;; ----------------------------------------------------------------------------
+
+;; Bitmask of callee-saved GPRs (`rbx=3, r12..r15`) written by `ins`, or `61448` (all five) for unlisted ops.
+;; Returning direct calls (op 9) preserve `saved-cs` in uncounted frames (`r12`/`r13` only enter `saved-cs` in NHR).
+(def- xa-be-x64-fcs-write-cs-mask (ins)
+  (let ((op (car ins)))
+    (case op
+      ((0 3 5 6 7 8 9 10 13 17 18 20 21 22 28 39 41 43 45 50 51 52 63 64 65 66 71 75 79 81 82 83 85 86 87 88 89
+        90 91 92 94 95 96 97 98 99 100 101 102 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 121
+        122 123 124 125 126 127 128 129 130 131 133 134 136 142 144 150 151 152 153 154 155 156 157 158 159 160
+        161 162 164 165 166 167 168 169 170 171 172 173 174 175 176 178 179 180 181 184 185 186 188 190 191 192
+        193 194 195 196 197 198 199 200 201 202 203 204 205 206)
+       0)
+      ((1 2 4 11 12 14 15 16 19 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 56 57 58 61 62 67 69 70
+        77 78 80 84 93 120 132 135 137 138 139 141 143 148 163 177 183 187 189)
+       (let ((r (nth 1 ins)))
+         (if (or (fx= r 3) (fx= r 12) (fx= r 13) (fx= r 14) (fx= r 15)) (fxshl 1 r) 0)))
+      ((76 140 145)
+       (let ((r (nth 2 ins)))
+         (if (or (fx= r 3) (fx= r 12) (fx= r 13) (fx= r 14) (fx= r 15)) (fxshl 1 r) 0)))
+      ((72 73 74)
+       (let ((r (nth 3 ins)))
+         (if (or (fx= r 3) (fx= r 12) (fx= r 13) (fx= r 14) (fx= r 15)) (fxshl 1 r) 0)))
+      (else 61448))))
+
+;; Skip leading entry labels and match canonical uncounted prologue; returns `(list rev-prefix saves tail)` or nil.
+(def xa-be-x64-fcs-split-pro (xs acc)
+  (cond
+    ((null xs) nil)
+    ((fx= (car (car xs)) 0) (xa-be-x64-fcs-split-pro (cdr xs) (cons (car xs) acc)))
+    ((and (equal (car xs) '(18 5))
+          (pairp (cdr xs)) (equal (cadr xs) '(1 5 4))
+          (pairp (cddr xs)) (pairp (car (cddr xs))) (fx= (car (car (cddr xs))) 20))
+     (let* ((a1 (cons (car (cddr xs)) (cons (cadr xs) (cons (car xs) acc))))
+            (r0 (cdr (cddr xs)))
+            (has-sub (and (pairp r0) (pairp (car r0)) (fx= (car (car r0)) 12) (fx= (nth 1 (car r0)) 4)))
+            (a2 (if has-sub (cons (car r0) a1) a1))
+            (r1 (if has-sub (cdr r0) r0)))
+       (xa-be-x64-fcs-match-saves r1 (map) nil a2)))
+    (t nil)))
+
+;; Match consecutive callee-saved prologue stores `(3 5 off cs)` into `(list rev-prefix saves tail)`.
+(def- xa-be-x64-fcs-match-saves (xs seen saves acc)
+  (cond
+    ((and (pairp xs) (pairp (car xs)) (fx= (car (car xs)) 3)
+          (fx= (nth 1 (car xs)) 5) (fx< (nth 2 (car xs)) -8)
+          (let ((r (nth 3 (car xs))))
+            (and (or (fx= r 3) (fx= r 12) (fx= r 13) (fx= r 14) (fx= r 15))
+                 (not (has seen r)))))
+     (let ((off (nth 2 (car xs))) (r (nth 3 (car xs))))
+       (xa-be-x64-fcs-match-saves (cdr xs) (put seen r t) (cons (cons off r) saves) (cons (car xs) acc))))
+    ((null saves) nil)
+    (t (list acc (reverse saves) xs))))
+
+;; Walk consecutive entry `(3 5 off src)` spills, `(1 dst src)` moves, and unreferenced entry labels recording origins
+;; and chronological `cs-ord` (so duplicate coalescing always keeps the earliest-defined callee-saved register).
+(def- xa-be-x64-fcs-scan-entry (xs ref-lbls saved-cs saved-offs safe-min val-m slot-m cs-m cs-ord acc)
+  (if (null xs)
+    (list acc slot-m cs-m xs (reverse cs-ord))
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and (fx= op 0) (not (has ref-lbls (nth 1 ins))))
+         (xa-be-x64-fcs-scan-entry (cdr xs) ref-lbls saved-cs saved-offs safe-min val-m slot-m cs-m cs-ord (cons ins acc)))
+        ((and (fx= op 3) (fx= (nth 1 ins) 5) (fx< (nth 2 ins) -8) (fx>= (nth 2 ins) safe-min)
+              (not (has saved-offs (nth 2 ins))) (not (fx= (nth 3 ins) 4)) (not (fx= (nth 3 ins) 5)))
+         (let* ((off (nth 2 ins)) (src (nth 3 ins))
+                (orig (if (has val-m src) (get val-m src) src))
+                (sm1 (put slot-m off (if (has slot-m off) -1 orig))))
+           (xa-be-x64-fcs-scan-entry (cdr xs) ref-lbls saved-cs saved-offs safe-min val-m sm1 cs-m cs-ord (cons ins acc))))
+        ((and (fx= op 1) (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5))
+              (not (fx= (nth 2 ins) 4)) (not (fx= (nth 2 ins) 5)))
+         (let* ((dst (nth 1 ins)) (src (nth 2 ins))
+                (orig (if (has val-m src) (get val-m src) src))
+                (vm1 (put val-m dst orig))
+                (is-cs (has saved-cs dst))
+                (cm1 (if is-cs (put cs-m dst (if (has cs-m dst) -1 orig)) cs-m))
+                (co1 (if (and is-cs (not (has cs-m dst))) (cons dst cs-ord) cs-ord)))
+           (xa-be-x64-fcs-scan-entry (cdr xs) ref-lbls saved-cs saved-offs safe-min vm1 slot-m cm1 co1 (cons ins acc))))
+        (t (list acc slot-m cs-m xs (reverse cs-ord)))))))
+
+;; Build initial `off -> cs` candidate map from entry spills and callee-saved moves sharing an entry origin.
+(def- xa-be-x64-fcs-build-cands (offs slot-m cs-ks cs-m acc)
+  (if (null offs)
+    acc
+    (let* ((off (car offs)) (orig (get slot-m off))
+           (hit (if (fx< orig 0) -1 (xa-be-x64-fcs-find-cs cs-ks cs-m orig))))
+      (xa-be-x64-fcs-build-cands (cdr offs) slot-m cs-ks cs-m (if (fx>= hit 0) (put acc off hit) acc)))))
+
+;; Find a callee-saved register in `cs-ks` whose entry origin equals `orig`, or -1.
+(def- xa-be-x64-fcs-find-cs (ks cs-m orig)
+  (cond
+    ((null ks) -1)
+    ((fx= (get cs-m (car ks)) orig) (car ks))
+    (t (xa-be-x64-fcs-find-cs (cdr ks) cs-m orig))))
+
+;; Match an epilogue restore suffix (0..6 restores matching `save-m` followed by `mov rsp,rbp; pop rbp; ret`).
+(def- xa-be-x64-fcs-epi-tail (xs save-m n)
+  (cond
+    ((fx> n 6) nil)
+    ((and (pairp xs) (equal (car xs) '(1 4 5))
+          (pairp (cdr xs)) (equal (cadr xs) '(19 5))
+          (pairp (cddr xs)) (equal (car (cddr xs)) '(21)))
+     (cdr (cddr xs)))
+    ((and (pairp xs) (fx= (car (car xs)) 2) (fx= (nth 2 (car xs)) 5)
+          (let ((r (nth 1 (car xs))) (off (nth 3 (car xs))))
+            (and (has save-m r) (fx= (get save-m r) off))))
+     (xa-be-x64-fcs-epi-tail (cdr xs) save-m (fx+ n 1)))
+    (t nil)))
+
+;; Drop every `off -> cs` entry in `cands` whose slot overlaps `[d, d+sz)` or whose register bit is in `wmask`.
+(def- xa-be-x64-fcs-prune (ks cands d sz wmask acc)
+  (if (null ks)
+    acc
+    (let* ((off (car ks)) (cs (get cands off))
+           (slot-hit (and (not (null d)) (fx> (fx+ d sz) off) (fx< d (fx+ off 8))))
+           (reg-hit (not (fx= (fxand wmask (fxshl 1 cs)) 0))))
+      (xa-be-x64-fcs-prune (cdr ks) cands d sz wmask (if (or slot-hit reg-hit) acc (put acc off cs))))))
+
+;; Validate `cands` over the entire post-entry body, dropping any candidate whose slot or callee-saved reg is written.
+(def- xa-be-x64-fcs-validate (xs cands save-m)
+  (cond
+    ((or (null xs) (fx= (map-len cands) 0)) cands)
+    ((not (null (xa-be-x64-fcs-epi-tail xs save-m 0)))
+     (xa-be-x64-fcs-validate (xa-be-x64-fcs-epi-tail xs save-m 0) cands save-m))
+    (t
+     (let* ((ins (car xs)) (op (car ins)))
+       (cond
+         ((and (fx= op 14) (fx= (nth 2 ins) 5)) (map))
+         ((and (fx= op 148) (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5))) (map))
+         ((and (or (fx= op 41) (fx= op 43) (fx= op 45) (fx= op 188) (fx= op 190))
+               (or (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 5)))
+          (map))
+         (t
+          (let* ((st-bp (and (case op ((3 39 136 144 142 72 73 74 96 98 115 151 107 122 128) t) (else nil))
+                             (fx= (nth 1 ins) 5)))
+                 (d (if st-bp (nth 2 ins) nil))
+                 (sz (cond ((not st-bp) 0) ((or (fx= op 107) (fx= op 122) (fx= op 128)) 32)
+                           ((or (fx= op 98) (fx= op 151)) 16) (t 8)))
+                 (wm (xa-be-x64-fcs-write-cs-mask ins))
+                 (c1 (if (or st-bp (not (fx= wm 0)))
+                       (xa-be-x64-fcs-prune (map-keys cands) cands d sz wm (map))
+                       cands)))
+            (xa-be-x64-fcs-validate (cdr xs) c1 save-m))))))))
+
+;; Rewrite `(2 dst 5 off)` reloads in `xs` to `(1 dst cs)` for each proven invariant `off -> cs` in `cands`.
+(def- xa-be-x64-fcs-rewrite (xs cands acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((ins (car xs)))
+      (if (and (fx= (car ins) 2) (fx= (nth 2 ins) 5) (has cands (nth 3 ins)))
+        (xa-be-x64-fcs-rewrite (cdr xs) cands (cons (list 1 (nth 1 ins) (get cands (nth 3 ins))) acc))
+        (xa-be-x64-fcs-rewrite (cdr xs) cands (cons ins acc))))))
+
+;; Build maps `saved-cs` (`cs -> off`) and `saved-offs` (`off -> t`) from prologue `saves`.
+(def xa-be-x64-fcs-save-maps (saves csm offm)
+  (if (null saves)
+    (cons csm offm)
+    (xa-be-x64-fcs-save-maps (cdr saves) (put csm (cdr (car saves)) (car (car saves))) (put offm (car (car saves)) t))))
+
+;; Build `cs1 -> cs2` duplicate map for pairs of invariant entry callee-saved registers sharing the same origin.
+(def- xa-be-x64-fcs-build-dup-cs (ks cs-m seen acc)
+  (if (null ks)
+    acc
+    (let* ((cs (car ks)) (orig (get cs-m cs)))
+      (cond
+        ((fx< orig 0) (xa-be-x64-fcs-build-dup-cs (cdr ks) cs-m seen acc))
+        ((has seen orig) (xa-be-x64-fcs-build-dup-cs (cdr ks) cs-m seen (put acc cs (get seen orig))))
+        (t (xa-be-x64-fcs-build-dup-cs (cdr ks) cs-m (put seen orig cs) acc))))))
+
+;; Substitute every register occurrence of key `cs1` -> `cs2` in `dup-m` across straight-line/body instruction `ins`.
+(def- xa-be-x64-fcs-subst-reg (r dup-m) (if (and (numberp r) (has dup-m r)) (get dup-m r) r))
+
+;; Substitute register operands of `ins` using `dup-m` (returns `(cons ok new-ins)`; `ok=nil` on unmodeled op).
+;; Passthrough ops (`0 5 6 7 8 9 20 21 50 51 52 75 150 186 191`) have zero callee-saved GPR operands per xa_ir_asm_enc;
+;; `18` (`push r`) and `19` (`pop r`) intentionally bail out via `else`.
+(def- xa-be-x64-fcs-subst-ins (ins dup-m)
+  (let ((op (car ins)))
+    (case op
+      ((0 5 6 7 8 9 20 21 50 51 52 75 150 186 191) (cons t ins))
+      ((1 22 23 24 25 26 27 28 29 30 37 56 69 78 139 189 163)
+       (cons t (list op (xa-be-x64-fcs-subst-reg (nth 1 ins) dup-m) (xa-be-x64-fcs-subst-reg (nth 2 ins) dup-m))))
+      ((2 14 38 135 143)
+       (cons t (list op (xa-be-x64-fcs-subst-reg (nth 1 ins) dup-m) (xa-be-x64-fcs-subst-reg (nth 2 ins) dup-m) (nth 3 ins))))
+      ((3 39 136 144 72 73 74)
+       (cons t (list op (xa-be-x64-fcs-subst-reg (nth 1 ins) dup-m) (nth 2 ins) (xa-be-x64-fcs-subst-reg (nth 3 ins) dup-m))))
+      ((4 10 11 12 13 31 32 33 34 35 36 137 183)
+       (cons t (list op (xa-be-x64-fcs-subst-reg (nth 1 ins) dup-m) (nth 2 ins))))
+      ((57 58 61 62 63 64 65 66 67 138 141) (cons t (list op (xa-be-x64-fcs-subst-reg (nth 1 ins) dup-m))))
+      ((142) (cons t (list op (xa-be-x64-fcs-subst-reg (nth 1 ins) dup-m) (nth 2 ins) (nth 3 ins))))
+      ((15 16 70) (cons t (list op (xa-be-x64-fcs-subst-reg (nth 1 ins) dup-m) (nth 2 ins))))
+      ((17 71) (cons t (list op (nth 1 ins) (xa-be-x64-fcs-subst-reg (nth 2 ins) dup-m))))
+      ((40 42 44 120 187 41 43 45 188)
+       (let ((a1 (xa-be-x64-fcs-subst-reg (nth 1 ins) dup-m))
+             (a2 (xa-be-x64-fcs-subst-reg (nth 2 ins) dup-m))
+             (a3 (xa-be-x64-fcs-subst-reg (nth 3 ins) dup-m)))
+         (cons t (if (pairp (cdr (cdr (cdr (cdr ins))))) (list op a1 a2 a3 (nth 4 ins)) (list op a1 a2 a3)))))
+      ((148 190)
+       (cons t (list op (xa-be-x64-fcs-subst-reg (nth 1 ins) dup-m) (xa-be-x64-fcs-subst-reg (nth 2 ins) dup-m)
+                 (xa-be-x64-fcs-subst-reg (nth 3 ins) dup-m) (nth 4 ins) (nth 5 ins))))
+      ((76 145)
+       (cons t (list op (nth 1 ins) (xa-be-x64-fcs-subst-reg (nth 2 ins) dup-m) (xa-be-x64-fcs-subst-reg (nth 3 ins) dup-m))))
+      ((77) (cons t (list op (xa-be-x64-fcs-subst-reg (nth 1 ins) dup-m) (xa-be-x64-fcs-subst-reg (nth 2 ins) dup-m) (nth 3 ins))))
+      ((140) (cons t (list op (nth 1 ins) (xa-be-x64-fcs-subst-reg (nth 2 ins) dup-m))))
+      (else (cons nil ins)))))
+
+;; Prune any `cs1 -> cs2` pair from `dup-m` where either `cs1` or `cs2` is written in `xs` (outside epilogues).
+(def- xa-be-x64-fcs-val-dup (xs dup-m save-m)
+  (cond
+    ((or (null xs) (fx= (map-len dup-m) 0)) dup-m)
+    ((not (null (xa-be-x64-fcs-epi-tail xs save-m 0)))
+     (xa-be-x64-fcs-val-dup (xa-be-x64-fcs-epi-tail xs save-m 0) dup-m save-m))
+    (t
+     (let* ((ins (car xs))
+            (wm (xa-be-x64-fcs-write-cs-mask ins))
+            (d1 (if (fx= wm 0) dup-m (xa-be-x64-fcs-prune-dup (map-keys dup-m) dup-m wm (map)))))
+       (xa-be-x64-fcs-val-dup (cdr xs) d1 save-m)))))
+
+;; Filter `dup-m` dropping any `cs1 -> cs2` where either `cs1` or `cs2` appears in `wmask`.
+(def- xa-be-x64-fcs-prune-dup (ks dup-m wmask acc)
+  (if (null ks)
+    acc
+    (let* ((c1 (car ks)) (c2 (get dup-m c1)))
+      (xa-be-x64-fcs-prune-dup (cdr ks) dup-m wmask
+        (if (and (fx= (fxand wmask (fxshl 1 c1)) 0) (fx= (fxand wmask (fxshl 1 c2)) 0))
+          (put acc c1 c2) acc)))))
+
+;; Rewrite body `xs` substituting `dup-m` (leaving epilogues intact); returns rewritten list or nil on unmodeled op.
+(def- xa-be-x64-fcs-rewrite-dup (xs dup-m save-m acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((not (null (xa-be-x64-fcs-epi-tail xs save-m 0)))
+     (let ((et (xa-be-x64-fcs-epi-tail xs save-m 0)))
+       (xa-be-x64-fcs-rewrite-dup et dup-m save-m (xa-be-x64-fcs-push-until xs et acc))))
+    (t
+     (let ((sr (xa-be-x64-fcs-subst-ins (car xs) dup-m)))
+       (if (null (car sr)) nil (xa-be-x64-fcs-rewrite-dup (cdr xs) dup-m save-m (cons (cdr sr) acc)))))))
+
+;; Push elements of `xs` onto `acc` until `eq` to `stop`.
+(def- xa-be-x64-fcs-push-until (xs stop acc)
+  (if (or (null xs) (eq xs stop)) acc (xa-be-x64-fcs-push-until (cdr xs) stop (cons (car xs) acc))))
+
+;; Drop entry `(1 cs1 src)` moves in reversed post-prologue `rev-ent` for eliminated duplicate regs in `dup-m`,
+;; and substitute `cs1 -> cs2` in any remaining entry move/spill reading `cs1`.
+(def- xa-be-x64-fcs-drop-dup-entry (rev-ent dup-m acc)
+  (if (null rev-ent)
+    acc
+    (let* ((ins (car rev-ent)) (op (car ins)))
+      (cond
+        ((and (fx= op 1) (has dup-m (nth 1 ins)))
+         (xa-be-x64-fcs-drop-dup-entry (cdr rev-ent) dup-m acc))
+        ((fx= op 1)
+         (xa-be-x64-fcs-drop-dup-entry (cdr rev-ent) dup-m
+           (cons (list 1 (nth 1 ins) (xa-be-x64-fcs-subst-reg (nth 2 ins) dup-m)) acc)))
+        ((fx= op 3)
+         (xa-be-x64-fcs-drop-dup-entry (cdr rev-ent) dup-m
+           (cons (list 3 (nth 1 ins) (nth 2 ins) (xa-be-x64-fcs-subst-reg (nth 3 ins) dup-m)) acc)))
+        (t (xa-be-x64-fcs-drop-dup-entry (cdr rev-ent) dup-m (cons ins acc)))))))
+
+;; Forward function-invariant entry spill slots `[rbp+off]` to callee-saved registers holding the same entry value,
+;; and coalesce duplicate invariant entry callee-saved registers (`cs1 -> cs2`) so `trim-framed-cs` can drop `cs1`.
+;; Runs only on uncounted framed functions (`counted-p == nil` strictly implies `n-tot == 0`, zero GC-rooted slots per
+;; `xa-be-x64-build-frame-opts`) without `l.fp.get`, before forward peephole copy propagation.
+(def xa-be-x64-fwd-const-slots (ir-list ref-lbls fr safe-slot-min has-fp-get-p)
+  (if (or (null ir-list) has-fp-get-p (xa-be-x64-fr-counted-p fr)
+          (not (fx= (xa-be-x64-fr-n-tot fr) 0)) (xa-be-x64-fr-frameless-p fr))
+    ir-list
+    (let ((sp (xa-be-x64-fcs-split-pro ir-list nil)))
+      (if (null sp)
+        ir-list
+        (let* ((sms (xa-be-x64-fcs-save-maps (nth 1 sp) (map) (map)))
+               (er (xa-be-x64-fcs-scan-entry (nth 2 sp) ref-lbls (car sms) (cdr sms) safe-slot-min (map) (map) (map) nil nil))
+               (cs-ord (nth 4 er))
+               (c0 (xa-be-x64-fcs-build-cands (map-keys (nth 1 er)) (nth 1 er) cs-ord (nth 2 er) (map)))
+               (c1 (if (fx= (map-len c0) 0) c0 (xa-be-x64-fcs-validate (nth 3 er) c0 (car sms))))
+               (b1 (if (fx= (map-len c1) 0) (nth 3 er) (xa-be-x64-fcs-rewrite (nth 3 er) c1 nil)))
+               (d0 (xa-be-x64-fcs-build-dup-cs cs-ord (nth 2 er) (map) (map)))
+               (d1 (if (fx= (map-len d0) 0) d0 (xa-be-x64-fcs-val-dup b1 d0 (car sms))))
+               (b2 (if (fx= (map-len d1) 0) nil (xa-be-x64-fcs-rewrite-dup b1 d1 (car sms) nil))))
+          (cond
+            ((not (null b2))
+             (xa-rev-prepend (nth 0 sp) (xa-append-fast (xa-be-x64-fcs-drop-dup-entry (nth 0 er) d1 nil) b2)))
+            ((fx> (map-len c1) 0) (xa-rev-prepend (nth 0 sp) (xa-rev-prepend (nth 0 er) b1)))
+            (t ir-list)))))))
+
+;; True when `(0 lbl)` is followed within `fuel` call-free instructions by a backward branch to `lbl` (tight inner loop).
+(def xa-be-x64-pp-tight-loop-p (lbl xs (fuel i64))
+  (if (or (null xs) (fx<= fuel 0))
+    nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and (or (fx= op 5) (fx= op 6)) (equal (nth 2 ins) lbl)) t)
+        ((and (or (fx= op 7) (fx= op 8)) (equal (nth 1 ins) lbl)) t)
+        ((or (fx= op 9) (fx= op 21) (fx= op 59) (fx= op 60)) nil)
+        (t (xa-be-x64-pp-tight-loop-p lbl (cdr xs) (fx- fuel 1)))))))
+
+;; True when `r11` (11) is definitely dead (written or clobbered by call/ret before any read) in `xs` (checking branches via `lt-m`).
+(def xa-be-x64-crf-r11-dead-p (xs lt-m (fuel i64))
+  (if (or (null xs) (fx<= fuel 0))
+    nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((or (fx= op 9) (fx= op 21)) t)
+        ((and (fx= op 4) (fx= (nth 1 ins) 11)) t)
+        ((and (or (fx= op 27) (fx= op 163)) (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 11)) t)
+        ((and (or (fx= op 1) (fx= op 2) (fx= op 14) (fx= op 38) (fx= op 135) (fx= op 143))
+              (fx= (nth 1 ins) 11) (not (fx= (nth 2 ins) 11))) t)
+        ((and (or (fx= op 40) (fx= op 42) (fx= op 44) (fx= op 148) (fx= op 187))
+              (fx= (nth 1 ins) 11) (not (fx= (nth 2 ins) 11)) (not (fx= (nth 3 ins) 11))) t)
+        ((fx= op 0) (xa-be-x64-crf-r11-dead-p (cdr xs) lt-m (fx- fuel 1)))
+        ((or (fx= op 5) (fx= op 6))
+         (let ((tgt (get lt-m (nth 2 ins))))
+           (and (not (null tgt))
+                (or (fx= (car (car tgt)) 9) (fx= (car (car tgt)) 21)
+                    (and (fx= (car (car tgt)) 4) (fx= (nth 1 (car tgt)) 11)))
+                (xa-be-x64-crf-r11-dead-p (cdr xs) lt-m (fx- fuel 1)))))
+        ((or (fx= op 7) (fx= op 8))
+         (let ((tgt (get lt-m (nth 1 ins))))
+           (and (not (null tgt)) (or (fx= (car (car tgt)) 9) (fx= (car (car tgt)) 21)))))
+        ((or (fx= op 59) (fx= op 60)) nil)
+        ((or (fx= op 1) (fx= op 2) (fx= op 14) (fx= op 22) (fx= op 23) (fx= op 24) (fx= op 25) (fx= op 26)
+             (fx= op 27) (fx= op 28) (fx= op 38) (fx= op 135) (fx= op 143) (fx= op 163))
+         (if (or (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 11)) nil (xa-be-x64-crf-r11-dead-p (cdr xs) lt-m (fx- fuel 1))))
+        ((or (fx= op 3) (fx= op 39) (fx= op 136) (fx= op 144))
+         (if (or (fx= (nth 1 ins) 11) (fx= (nth 3 ins) 11)) nil (xa-be-x64-crf-r11-dead-p (cdr xs) lt-m (fx- fuel 1))))
+        ((or (fx= op 4) (fx= op 10) (fx= op 11) (fx= op 12) (fx= op 13) (fx= op 31) (fx= op 32) (fx= op 33)
+             (fx= op 34) (fx= op 35) (fx= op 36) (fx= op 142))
+         (if (fx= (nth 1 ins) 11) nil (xa-be-x64-crf-r11-dead-p (cdr xs) lt-m (fx- fuel 1))))
+        ((or (fx= op 40) (fx= op 41) (fx= op 42) (fx= op 43) (fx= op 44) (fx= op 45) (fx= op 148) (fx= op 187) (fx= op 188) (fx= op 190))
+         (if (or (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 11) (fx= (nth 3 ins) 11)) nil (xa-be-x64-crf-r11-dead-p (cdr xs) lt-m (fx- fuel 1))))
+        (t nil)))))
+
+;; True when RFLAGS is dead (overwritten before any flag-reading op) in straight-line `xs` (up to `fuel` ops).
+(def xa-be-x64-pp-flags-dead-p (xs (fuel i64))
+  (if (or (null xs) (fx<= fuel 0))
+    nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((or (fx= op 9) (fx= op 21) (fx= op 10) (fx= op 11) (fx= op 12) (fx= op 13)
+             (fx= op 22) (fx= op 23) (fx= op 24) (fx= op 25) (fx= op 26) (fx= op 27) (fx= op 28)
+             (fx= op 31) (fx= op 32) (fx= op 33) (fx= op 34) (fx= op 35) (fx= op 36) (fx= op 163)) t)
+        ((or (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 76) (fx= op 140) (fx= op 29) (fx= op 30)) nil)
+        ((or (fx= op 0) (fx= op 1) (fx= op 2) (fx= op 3) (fx= op 4) (fx= op 14) (fx= op 38) (fx= op 39)
+             (fx= op 40) (fx= op 41) (fx= op 42) (fx= op 43) (fx= op 44) (fx= op 45) (fx= op 51) (fx= op 191)
+             (fx= op 135) (fx= op 136) (fx= op 142) (fx= op 143) (fx= op 144) (fx= op 148) (fx= op 187) (fx= op 188))
+         (xa-be-x64-pp-flags-dead-p (cdr xs) (fx- fuel 1)))
+        (t nil)))))
+
+;; Scan a framed `no-tc`+`noguard` body collecting callee-saved regs referenced outside exact save/restore slots.
+(def- xa-be-x64-framed-used-cs (xs save-m used)
+  (if (null xs)
+    used
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and (fx= op 2) (fx= (nth 2 ins) 5) (has save-m (nth 1 ins)) (fx= (get save-m (nth 1 ins)) (nth 3 ins)))
+         (xa-be-x64-framed-used-cs (cdr xs) save-m used))
+        ((or (equal ins '(1 4 5)) (equal ins '(19 5)) (equal ins '(18 5)))
+         (xa-be-x64-framed-used-cs (cdr xs) save-m used))
+        (t (xa-be-x64-framed-used-cs (cdr xs) save-m (fxor used (xa-be-x64-crf-ins-cs-mask ins))))))))
+
+;; Rewrite a callee-saved reg `cs` to `r11` (11) across `xs` when every non-save/restore use of `cs` lies in a short
+;; `r11`-free copy pair `(2 cs b1 d1) [optional (14/148 ...)] (3/188 ... cs)`. Returns rewritten `xs` or nil.
+(def- xa-be-x64-crf-demote-one (xs cs save-off lt-m acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and (fx= op 3) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) save-off) (fx= (nth 3 ins) cs))
+         (xa-be-x64-crf-demote-one (cdr xs) cs save-off lt-m (cons ins acc)))
+        ((and (fx= op 2) (fx= (nth 1 ins) cs) (fx= (nth 2 ins) 5) (fx= (nth 3 ins) save-off))
+         (xa-be-x64-crf-demote-one (cdr xs) cs save-off lt-m (cons ins acc)))
+        ((or (equal ins '(18 5)) (equal ins '(19 5)) (fx= op 20))
+         (xa-be-x64-crf-demote-one (cdr xs) cs save-off lt-m (cons ins acc)))
+        ((and (fx= op 2) (fx= (nth 1 ins) cs) (not (fx= (nth 2 ins) cs)) (not (fx= (nth 2 ins) 11))
+              (pairp (cdr xs)))
+         (let* ((i1 (cadr xs)) (op1 (car i1))
+                (skip1 (and (or (fx= op1 14) (fx= op1 148))
+                            (not (fx= (nth 1 i1) cs)) (not (fx= (nth 1 i1) 11))
+                            (not (fx= (nth 2 i1) cs)) (not (fx= (nth 2 i1) 11))
+                            (or (fx= op1 14) (and (not (fx= (nth 3 i1) cs)) (not (fx= (nth 3 i1) 11))))
+                            (pairp (cddr xs))))
+                (st (if skip1 (car (cddr xs)) i1))
+                (sop (car st))
+                (rest (if skip1 (cdr (cddr xs)) (cddr xs)))
+                (nld (list 2 11 (nth 2 ins) (nth 3 ins))))
+           (cond
+             ((and (fx= sop 3) (fx= (nth 3 st) cs) (not (fx= (nth 1 st) cs)) (not (fx= (nth 1 st) 11))
+                   (xa-be-x64-crf-r11-dead-p rest lt-m 64))
+              (let ((nst (list 3 (nth 1 st) (nth 2 st) 11)))
+                (xa-be-x64-crf-demote-one rest cs save-off lt-m (if skip1 (cons nst (cons i1 (cons nld acc))) (cons nst (cons nld acc))))))
+             ((and (fx= sop 188) (fx= (nth 3 st) cs)
+                   (not (fx= (nth 1 st) cs)) (not (fx= (nth 1 st) 11))
+                   (not (fx= (nth 2 st) cs)) (not (fx= (nth 2 st) 11))
+                   (xa-be-x64-crf-r11-dead-p rest lt-m 64))
+              (let ((nst (if (pairp (cdr (cdr (cdr (cdr st)))))
+                           (list 188 (nth 1 st) (nth 2 st) 11 (nth 4 st))
+                           (list 188 (nth 1 st) (nth 2 st) 11))))
+                (xa-be-x64-crf-demote-one rest cs save-off lt-m (if skip1 (cons nst (cons i1 (cons nld acc))) (cons nst (cons nld acc))))))
+             (t nil))))
+        ((not (fx= (fxand (xa-be-x64-crf-ins-cs-mask ins) (fxshl 1 cs)) 0)) nil)
+        (t (xa-be-x64-crf-demote-one (cdr xs) cs save-off lt-m (cons ins acc)))))))
+
+;; Try to demote each callee-saved reg in `kept` to `r11` (eliminating `push`/`pop`); returns `(cons new-ir new-kept)`.
+(def xa-be-x64-crf-demote-loop (ir kept lt-m acc-kept)
+  (if (null kept)
+    (cons ir (reverse acc-kept))
+    (let* ((sv (car kept))
+           (dem (xa-be-x64-crf-demote-one ir (cdr sv) (car sv) lt-m nil)))
+      (if (null dem)
+        (xa-be-x64-crf-demote-loop ir (cdr kept) lt-m (cons sv acc-kept))
+        (xa-be-x64-crf-demote-loop dem (cdr kept) (xa-be-x64-pp-lbl-tails dem (map)) acc-kept)))))
+
+;; Drop unused callee-saved saves/restores from a framed `no-tc`+`noguard` function and update its `(20 hdr)` tag.
+(def- xa-be-x64-framed-strip-cs (xs drop-m new-hdr done-pro acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and (not done-pro) (fx= op 20))
+         (xa-be-x64-framed-strip-cs (cdr xs) drop-m new-hdr t (cons (list 20 new-hdr) acc)))
+        ((and (fx= op 3) (fx= (nth 1 ins) 5) (has drop-m (nth 3 ins)) (fx= (get drop-m (nth 3 ins)) (nth 2 ins)))
+         (xa-be-x64-framed-strip-cs (cdr xs) drop-m new-hdr done-pro acc))
+        ((and (fx= op 2) (fx= (nth 2 ins) 5) (has drop-m (nth 1 ins)) (fx= (get drop-m (nth 1 ins)) (nth 3 ins)))
+         (xa-be-x64-framed-strip-cs (cdr xs) drop-m new-hdr done-pro acc))
+        (t (xa-be-x64-framed-strip-cs (cdr xs) drop-m new-hdr done-pro (cons ins acc)))))))
+
+;; Build `cs -> off` map for unused saves (absent from `used-cs`) and `kept` `(reg-name . off)` pairs for hdr tag.
+;; Names all 5 callee-saved GPRs (`rbx`, `r12`..`r15`) and returns nil if any kept register or `r12`/`r13` slot is unsupported.
+(def- xa-be-x64-framed-split-cs (saves used-cs drop-m kept)
+  (if (null saves)
+    (cons drop-m (reverse kept))
+    (let* ((sv (car saves)) (off (car sv)) (r (cdr sv)))
+      (if (fx= (fxand used-cs (fxshl 1 r)) 0)
+        (xa-be-x64-framed-split-cs (cdr saves) used-cs (put drop-m r off) kept)
+        (let ((rn (cond ((fx= r 3) "rbx") ((fx= r 12) "r12") ((fx= r 13) "r13")
+                        ((fx= r 14) "r14") ((fx= r 15) "r15") (t nil)))
+              (q (fxshr (fx- 0 off) 3)))
+          (if (or (null rn)
+                  (and (or (fx= r 12) (fx= r 13)) (or (not (fx= (fxand off 7) 0)) (fx< q 2) (fx> q 6))))
+            nil
+            (xa-be-x64-framed-split-cs (cdr saves) used-cs drop-m (cons (cons rn off) kept))))))))
+
+;; Trim unused callee-saved saves/restores in a framed `no-tc`+`noguard` function (when `crf` could not fire).
+(def xa-be-x64-trim-framed-cs (ir)
+  (let ((sp (xa-be-x64-fcs-split-pro ir nil)))
+    (if (null sp)
+      ir
+      (let* ((saves (nth 1 sp))
+             (sm (car (xa-be-x64-fcs-save-maps saves (map) (map))))
+             (used (xa-be-x64-framed-used-cs (nth 2 sp) sm 0))
+             (sd (xa-be-x64-framed-split-cs saves used (map) nil)))
+        (if (or (null sd) (fx= (map-len (car sd)) 0))
+          ir
+          (xa-be-x64-framed-strip-cs ir (car sd) (xa-be-x64-nhr-hdr-tag (cdr sd)) nil nil))))))

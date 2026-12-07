@@ -55,7 +55,7 @@ boot32:
     call enter_long_mode32
     ljmp $0x18, $boot64
 
-/* Shared by the BSP and every AP: PAE+PGE paging on the kernel tables, EFER.LME|NXE, CR0.PG|WP. */
+/* Shared by the BSP and every AP: PAE+PGE paging on the kernel tables, EFER.LME|NXE, CR0.PG|WP|TS|MP. */
 enter_long_mode32:
     mov $0xa0, %eax
     mov %eax, %cr4
@@ -67,7 +67,7 @@ enter_long_mode32:
     wrmsr
     mov %cr0, %eax
     and $0x9fffffff, %eax
-    or $0x80010021, %eax      /* PG | WP | NE | PE */
+    or $0x8001002b, %eax      /* PG | WP | NE | TS | MP | PE (trap Ring-3 x87/SSE) */
     mov %eax, %cr0
     ret
 
@@ -128,9 +128,9 @@ ap64:
     jmp 7b
 
 /* ---- AP startup trampoline: SIPI vector 0x08 starts it in real mode at 0x0800:0000 ----
- * Every AP uses the one ap_tramp_stack (for the call to enter_long_mode32) until ap64 switches to its own
- * kernel stack. This is safe only because smp_boot starts the APs one at a time and waits for each to set
- * percpu[c].online (in ap_main, long after ap64) before sending the next INIT/SIPI. */
+ * Every AP uses the one ap_boot_stack_top in .bss (for the call to enter_long_mode32) until ap64 switches
+ * to its own kernel stack, keeping the trampoline page strictly read/execute. Safe because smp_boot starts
+ * APs one at a time and waits for percpu[c].online before sending the next INIT/SIPI. */
 .section .ap_tramp,"ax",@progbits
 .code16
 .global ap_tramp_start
@@ -150,22 +150,19 @@ ap_tramp32:
     mov %ax, %ds
     mov %ax, %es
     mov %ax, %ss
-    mov $ap_tramp_stack, %esp
+    mov $ap_boot_stack_top, %esp
     call enter_long_mode32
     ljmp $0x18, $ap64
 .balign 8
 ap_gdt:
     .quad 0
-    .quad 0x00cf9a000000ffff /* 08: 32-bit code */
-    .quad 0x00cf92000000ffff /* 10: data */
-    .quad 0x00af9a000000ffff /* 18: 64-bit code */
+    .quad 0x00cf9b000000ffff /* 08: 32-bit code (Accessed pre-set for RX trampoline) */
+    .quad 0x00cf93000000ffff /* 10: data (Accessed pre-set) */
+    .quad 0x00af9b000000ffff /* 18: 64-bit code (Accessed pre-set for CR0.WP + RX) */
 ap_gdt_end:
 ap_gdt_ptr:
     .word ap_gdt_end - ap_gdt - 1
     .long ap_gdt
-.balign 16
-    .skip 64
-ap_tramp_stack:
 
 /* ---- Trap entry: every vector builds r15..rax, vector, error, rip, cs, rflags, rsp, ss ---- */
 .section .text,"ax",@progbits
@@ -237,6 +234,9 @@ trap_common:
     push %r13
     push %r14
     push %r15
+    pushfq
+    andq $~(1 << 18), (%rsp)  /* Clear RFLAGS.AC before Ring-0 execution (SMAP hygiene). */
+    popfq
     cld
     mov %rsp, %rdi
     call trap_dispatch
@@ -307,6 +307,9 @@ kernel_pd_mmio: .skip 4096
 .balign 16
 .skip 1024
 bsp_boot_stack_top:
+.balign 16
+.skip 1024
+ap_boot_stack_top:
 .balign 4096
 .global kstacks, kstack_top0
 kstacks:

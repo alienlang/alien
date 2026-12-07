@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 45 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 46 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -254,6 +254,8 @@ def xa_acr_rt_data_shared_ir(acc):
         quad_data(0),
         label("acr_rmon_next_ref"),
         quad_data(1),
+        label("acr_next_ref"),
+        quad_data(1),
         label("acr_rmon_fl_lock"),
         quad_data(0),
         label("acr_rmon_fl_head"),
@@ -486,6 +488,7 @@ def xa_acr_rt_data_labels():
         "acr_rmon_lock",
         "acr_rmon_head",
         "acr_rmon_next_ref",
+        "acr_next_ref",
         "acr_rmon_fl_lock",
         "acr_rmon_fl_head",
         "acr_rwatch_lock",
@@ -807,6 +810,7 @@ def xa_acr_rt_data_forms():
             "Actor operation called from non-actor native thread\n"
         ],
         [sym("data"), "acr_d_msg_id_ovf", "string", "ACR local actor ID space exhausted\n"],
+        [sym("data"), "acr_d_msg_ref_ovf", "string", "ACR request reference space exhausted\n"],
         [sym("data"), "acr_d_msg_mbox_full", "string", "ACR actor mailbox capacity exceeded\n"],
         [
             sym("data"),
@@ -1879,6 +1883,40 @@ def xa_acr_rt_abi_self():
                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("p")], 0, 4168],
                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("p")], 8, sym("raw")],
                 [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5]]]
+            ]
+        ]
+    ]
+
+# Emit a process-wide correlation reference allocator that saturates rather than recycling ids.
+# local
+def xa_acr_rt_abi_make_ref():
+    return [
+        [
+            sym("routine"),
+            "rt_acr_make_ref",
+            None,
+            sym("->"),
+            [sym("val")],
+            [sym("call-void"), "rt_w1s_chk_cap", 32],
+            [
+                sym("let*"),
+                [
+                    [sym("word"), sym("i64"), [sym("sym-addr"), "acr_next_ref"]],
+                    [sym("next"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("word")], 0]]
+                ],
+                [
+                    sym("while"),
+                    [sym("<="), sym("next"), 1152921504606846975],
+                    [
+                        sym("let-mv"),
+                        [[sym("old"), sym("i64")], [sym("ok"), sym("b1")]],
+                        [sym("cas"), sym("i64"), [sym("i64->ptr"), sym("word")], 0, sym("next"), [sym("+"), sym("next"), 1]],
+                        [sym("if"), sym("ok"), [sym("ret"), [sym("fix-word"), [sym("shl"), sym("next"), 3]]]],
+                        [sym("set!"), sym("next"), sym("old")]
+                    ]
+                ],
+                [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_msg_ref_ovf"]],
+                [sym("ret"), [None]]
             ]
         ]
     ]
@@ -4125,7 +4163,7 @@ def xa_acr_rt_abi_monitor():
 # Return Alien-S v2 routines implementing the 7 ACR actor ABI entries and mailbox recv engine.
 # local
 def xa_acr_rt_abi_routines():
-    return [*xa_acr_rt_abi_park_gc_move(), *xa_acr_rt_abi_park_evac(), *xa_acr_rt_abi_park_restore(), *xa_acr_rt_abi_park_timers(), *xa_acr_rt_abi_mailbox_recv(), *xa_acr_rt_abi_self(), *xa_acr_rt_abi_spawn(), *xa_acr_rt_abi_send(), *xa_acr_rt_abi_move_detach(), *xa_acr_rt_abi_move_old_space(), *xa_acr_rt_abi_move_adopt(), *xa_acr_rt_abi_recv(), *xa_acr_rt_abi_recv_timeout(), *xa_acr_rt_abi_monitor()]
+    return [*xa_acr_rt_abi_park_gc_move(), *xa_acr_rt_abi_park_evac(), *xa_acr_rt_abi_park_restore(), *xa_acr_rt_abi_park_timers(), *xa_acr_rt_abi_mailbox_recv(), *xa_acr_rt_abi_self(), *xa_acr_rt_abi_make_ref(), *xa_acr_rt_abi_spawn(), *xa_acr_rt_abi_send(), *xa_acr_rt_abi_move_detach(), *xa_acr_rt_abi_move_old_space(), *xa_acr_rt_abi_move_adopt(), *xa_acr_rt_abi_recv(), *xa_acr_rt_abi_recv_timeout(), *xa_acr_rt_abi_monitor()]
 
 # Return the complete list of trusted Alien-S v2 (data ...) and (routine ...) forms for the ACR runtime.
 def xa_acr_rt_forms():
@@ -4316,6 +4354,7 @@ def xa_acr_rt_expected_sigs():
                 ["rt_acr_arm_pending_locked", ["i64", "i64", "i64", "i64"], ["i64", "i64"]],
                 ["rt_acr_recv_mbox_impl", ["i64"], ["val", "i64"]],
                 ["rt_acr_self", None, ["val"]],
+                ["rt_acr_make_ref", None, ["val"]],
                 ["rt_acr_spawn", ["val", "val"], ["val"]],
                 ["rt_acr_send", ["val", "val"], ["val"]],
                 ["rt_acr_mv_detach", ["val"], ["i64"]],

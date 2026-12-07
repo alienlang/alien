@@ -25,7 +25,7 @@
     (val str)
     (important bool))
 
-  ;; Parsed CSS rule with precomputed specificity (id*10000 + class*100 + tag) and source order.
+  ;; Parsed CSS rule with precomputed specificity key (`spec-key`: ids, classes, tags) and source order.
   (struct CssRule
     (selector str)
     (specificity i64)
@@ -42,21 +42,183 @@
     (rule CssRule)
     (sel (? csp/CssSelector)))
 
-  ;; Trim leading/trailing ASCII whitespace.
-  (def- ws? ((b i64)) -> bool (or (= b 32) (= b 9) (= b 10) (= b 13)))
+  ;; Trim leading/trailing CSS whitespace: space, tab, LF, CR and FF (CSS Syntax 3 reads CR and FF as LF).
+  (def- ws? ((b i64)) -> bool (or (= b 32) (= b 9) (= b 10) (= b 12) (= b 13)))
   (def- trim-l ((s str) (i i64) (n i64)) -> i64 (if (and (< i n) (ws? (byte s i))) (trim-l s (+ i 1) n) i))
   (def- trim-r ((s str) (i i64)) -> i64 (if (and (> i 0) (ws? (byte s (- i 1)))) (trim-r s (- i 1)) i))
   (def- trim ((s str)) -> str (let* ((n (len s)) (a (trim-l s 0 n)) (b (trim-r s n))) (if (>= a b) "" (sub s a b))))
 
-  ;; Split string on a single ASCII byte.
-  (def- split-b ((s str) (i i64) (st0 i64) (n i64) (sep i64) (acc (list str))) -> (list str)
-    (cond
-      ((>= i n) (reverse (cons (sub s st0 n) acc)))
-      ((= (byte s i) sep)
-       (split-b s (+ i 1) (+ i 1) n sep (cons (sub s st0 i) acc)))
-      (t (split-b s (+ i 1) st0 n sep acc))))
+  ;; True for a newline byte (LF, CR or FF): it ends a CSS string and cannot be escaped outside one.
+  (def- nl-byte? ((b i64)) -> bool (or (= b 10) (= b 12) (= b 13)))
 
-  ;; Strip /* ... */ CSS comments with bounded linear scan.
+  ;; Index of the quote q closing the CSS string that opens at i - 1, or of the newline or end of input that ends it
+  ;; as a bad string (CSS Syntax 3: a backslash escapes the next byte and backslash + CRLF is one escaped newline).
+  (def- css-string-end ((s str) (i i64) (n i64) (q i64)) -> i64
+    (cond
+      ((>= i n) n)
+      ((= (byte s i) q) i)
+      ((nl-byte? (byte s i)) i)
+      ((and (= (byte s i) 92) (< (+ i 2) n) (= (byte s (+ i 1)) 13) (= (byte s (+ i 2)) 10))
+       (css-string-end s (+ i 3) n q))
+      ((and (= (byte s i) 92) (< (+ i 1) n)) (css-string-end s (+ i 2) n q))
+      (t (css-string-end s (+ i 1) n q))))
+
+  ;; Index just past the CSS string whose opening quote q sits at i - 1 (its closing quote included), so quoted text is
+  ;; one atomic token.
+  (def- skip-css-string ((s str) (i i64) (n i64) (q i64)) -> i64
+    (let ((e (css-string-end s i n q)))
+      (if (and (< e n) (= (byte s e) q)) (+ e 1) e)))
+
+  ;; True for a byte that can continue a CSS identifier (so `myurl(` is not a `url(` token).
+  (def- ident-byte? ((b i64)) -> bool
+    (or (and (>= b 97) (<= b 122)) (and (>= b 65) (<= b 90)) (and (>= b 48) (<= b 57)) (= b 45) (= b 95) (>= b 128)))
+
+  ;; True for a byte that can start a CSS identifier: a letter, `_` or a non-ASCII byte.
+  (def- ident-start-byte? ((b i64)) -> bool
+    (or (and (>= b 97) (<= b 122)) (and (>= b 65) (<= b 90)) (= b 95) (>= b 128)))
+
+  ;; True for an ASCII hex digit.
+  (def- hex-byte? ((b i64)) -> bool
+    (or (and (>= b 48) (<= b 57)) (and (>= b 97) (<= b 102)) (and (>= b 65) (<= b 70))))
+
+  ;; True when a CSS escape starts at i: a backslash followed by a byte that is not a newline (CSS Syntax 3 4.3.8).
+  (def- escape-at? ((s str) (i i64) (n i64)) -> bool
+    (and (< (+ i 1) n) (= (byte s i) 92) (not (nl-byte? (byte s (+ i 1))))))
+
+  ;; End of the hex digits of an escape that start at i (at most up to lim, 6 digits).
+  (def- hex-run-end ((s str) (i i64) (n i64) (lim i64)) -> i64
+    (if (and (< i n) (< i lim) (hex-byte? (byte s i))) (hex-run-end s (+ i 1) n lim) i))
+
+  ;; Index just past the escape at i (`escape-at?`): 1-6 hex digits plus one optional whitespace (CRLF counts as one),
+  ;; or the one escaped byte.
+  (def- escape-end ((s str) (i i64) (n i64)) -> i64
+    (if (hex-byte? (byte s (+ i 1)))
+      (let ((h (hex-run-end s (+ i 1) n (+ i 7))))
+        (cond
+          ((and (< (+ h 1) n) (= (byte s h) 13) (= (byte s (+ h 1)) 10)) (+ h 2))
+          ((and (< h n) (ws? (byte s h))) (+ h 1))
+          (t h)))
+      (+ i 2)))
+
+  ;; Value of the hex digits s[i, e).
+  (def- hex-val ((s str) (i i64) (e i64) (acc i64)) -> i64
+    (if (>= i e)
+      acc
+      (let ((b (byte s i)))
+        (hex-val s (+ i 1) e (+ (* acc 16) (cond ((<= b 57) (- b 48)) ((<= b 70) (- b 55)) (t (- b 87))))))))
+
+  ;; Appends code point cp (at most U+10FFFF) to sb as UTF-8.
+  (def- push-utf8 ((sb !strbuf) (cp i64)) -> !strbuf
+    (cond
+      ((< cp 128) (strbuf-push-byte! sb cp))
+      ((< cp 2048)
+       (let (((b1 !strbuf) (strbuf-push-byte! sb (+ 192 (fxshr cp 6)))))
+         (strbuf-push-byte! b1 (+ 128 (fxand cp 63)))))
+      ((< cp 65536)
+       (let* (((b1 !strbuf) (strbuf-push-byte! sb (+ 224 (fxshr cp 12))))
+              ((b2 !strbuf) (strbuf-push-byte! b1 (+ 128 (fxand (fxshr cp 6) 63)))))
+         (strbuf-push-byte! b2 (+ 128 (fxand cp 63)))))
+      (t
+       (let* (((b1 !strbuf) (strbuf-push-byte! sb (+ 240 (fxshr cp 18))))
+              ((b2 !strbuf) (strbuf-push-byte! b1 (+ 128 (fxand (fxshr cp 12) 63))))
+              ((b3 !strbuf) (strbuf-push-byte! b2 (+ 128 (fxand (fxshr cp 6) 63)))))
+         (strbuf-push-byte! b3 (+ 128 (fxand cp 63)))))))
+
+  ;; Decoded text of CSS source s[i, n): an escape becomes its code point (a hex value of zero, a surrogate or past
+  ;; U+10FFFF becomes U+FFFD) and a backslash before a newline is a dropped line continuation, so a reported URL is the
+  ;; one a CSS engine would request.
+  (def- css-unescape-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (cond
+      ((>= i n) (strbuf-to-str sb))
+      ((not (= (byte s i) 92)) (css-unescape-go s (+ i 1) n (strbuf-push-byte! sb (byte s i))))
+      ((and (escape-at? s i n) (hex-byte? (byte s (+ i 1))))
+       (let ((v (hex-val s (+ i 1) (hex-run-end s (+ i 1) n (+ i 7)) 0)))
+         (css-unescape-go s (escape-end s i n) n
+           (push-utf8 sb (if (or (= v 0) (and (>= v 55296) (<= v 57343)) (> v 1114111)) 65533 v)))))
+      ((escape-at? s i n) (css-unescape-go s (+ i 2) n (strbuf-push-byte! sb (byte s (+ i 1)))))
+      ((and (< (+ i 2) n) (= (byte s (+ i 1)) 13) (= (byte s (+ i 2)) 10)) (css-unescape-go s (+ i 3) n sb))
+      (t (css-unescape-go s (+ i 2) n sb))))
+
+  ;; True when a CSS identifier starts at i (CSS Syntax 3 "would start an ident sequence").
+  (def- ident-start? ((s str) (i i64) (n i64)) -> bool
+    (let ((b (byte s i)))
+      (cond
+        ((ident-start-byte? b) t)
+        ((= b 92) (escape-at? s i n))
+        ((= b 45) (and (< (+ i 1) n)
+                       (let ((c (byte s (+ i 1))))
+                         (or (ident-start-byte? c) (= c 45) (escape-at? s (+ i 1) n)))))
+        (t nil))))
+
+  ;; Index just past the identifier that starts at i: its identifier bytes and escapes.
+  (def- ident-end ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((>= i n) n)
+      ((ident-byte? (byte s i)) (ident-end s (+ i 1) n))
+      ((escape-at? s i n) (ident-end s (escape-end s i n) n))
+      (t i)))
+
+  ;; True when the identifier s[i, e) reads word (lowercase ASCII) in any ASCII case once escapes are decoded, so
+  ;; `u\72l` and `\55 RL` read `url`; an identifier without escapes is compared directly.
+  (def- ident-is? ((s str) (i i64) (e i64) (word str)) -> bool
+    (let ((k (- e i)) (wn (len word)))
+      (cond
+        ((or (< k wn) (> k (* wn 9))) nil)
+        ((< (find-b s i e 92) 0) (and (= k wn) (equal (bytes-ascii-downcase (sub s i e)) word)))
+        (t (equal (bytes-ascii-downcase (css-unescape-go s i e (strbuf-new wn))) word)))))
+
+  ;; Index of the `)` closing an unquoted url(...) argument from i (a backslash escapes the next byte), or n.
+  (def- url-rp ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((>= i n) n)
+      ((= (byte s i) 41) i)
+      ((and (= (byte s i) 92) (< (+ i 1) n)) (url-rp s (+ i 2) n))
+      (t (url-rp s (+ i 1) n))))
+
+  ;; Index just past the token at i that every scanner reads as one unit: a quoted string, an unquoted url(...) token
+  ;; (CSS Syntax 3 consumes it up to its `)`, quotes included, so `url(x"y)` opens no string; a quoted argument is left
+  ;; to the string rule) or an identifier with its escapes (`\7d` is never a `}`); otherwise i + 1. The bytes scanners
+  ;; look for (`{`, `}`, `;`, `,`, brackets) never start such a token.
+  (def- atom-end ((s str) (i i64) (n i64)) -> i64
+    (let ((b (byte s i)))
+      (cond
+        ((or (= b 34) (= b 39)) (skip-css-string s (+ i 1) n b))
+        ((ident-start? s i n)
+         (let ((e (ident-end s i n)))
+           (if (and (< e n) (= (byte s e) 40) (ident-is? s i e "url"))
+             (let ((j (trim-l s (+ e 1) n)))
+               (cond
+                 ((and (< j n) (or (= (byte s j) 34) (= (byte s j) 39))) e)
+                 (t (let ((rp (url-rp s j n))) (if (< rp n) (+ rp 1) n)))))
+             e)))
+        (t (+ i 1)))))
+
+  ;; First index in [i, n) of byte c1 or c2 outside quoted strings, unquoted url(...) tokens, identifiers and escapes,
+  ;; or -1 (`content: "}"` never closes a block).
+  (def- find-unquoted ((s str) (i i64) (n i64) (c1 i64) (c2 i64)) -> i64
+    (cond
+      ((>= i n) -1)
+      ((or (= (byte s i) c1) (= (byte s i) c2)) i)
+      (t (find-unquoted s (atom-end s i n) n c1 c2))))
+
+  ;; Splits s on byte sep outside quoted strings, escapes and ()/[]/{} nesting, so `:is(h1, h2)`, `[title="a,b"]`,
+  ;; `url(data:image/png;base64,...)` and a custom property's `{ a: 1; b: 2 }` stay whole (CSS Syntax 3 component
+  ;; values). One depth counts every bracket kind, so a mismatched closer in invalid CSS only splits less.
+  (def- split-top ((s str) (sep i64)) -> (list str)
+    (split-top-go s 0 0 (len s) sep 0 nil))
+
+  (def- split-top-go ((s str) (i i64) (st0 i64) (n i64) (sep i64) (depth i64) (acc (list str))) -> (list str)
+    (if (>= i n)
+      (reverse (cons (sub s st0 n) acc))
+      (let ((b (byte s i)))
+        (cond
+          ((and (= b sep) (= depth 0)) (split-top-go s (+ i 1) (+ i 1) n sep depth (cons (sub s st0 i) acc)))
+          ((or (= b 40) (= b 91) (= b 123)) (split-top-go s (+ i 1) st0 n sep (+ depth 1) acc))
+          ((or (= b 41) (= b 93) (= b 125)) (split-top-go s (+ i 1) st0 n sep (if (> depth 0) (- depth 1) 0) acc))
+          (t (split-top-go s (atom-end s i n) st0 n sep depth acc))))))
+
+  ;; Strip /* ... */ CSS comments with bounded linear scan; quoted strings, unquoted url(...) tokens and identifiers
+  ;; (escapes included, so `\"` opens no string) are copied verbatim, exactly as the block scanners read them.
   (def- strip-css-comments-go ((s str) (i i64) (n i64) (in-cmt bool) (sb !strbuf)) -> str
     (cond
       ((>= i n) (strbuf-to-str sb))
@@ -66,7 +228,12 @@
          (strip-css-comments-go s (+ i 1) n t sb)))
       ((and (< (+ i 1) n) (= (byte s i) 47) (= (byte s (+ i 1)) 42))
        (strip-css-comments-go s (+ i 2) n t sb))
-      (t (strip-css-comments-go s (+ i 1) n nil (strbuf-push-byte! sb (byte s i))))))
+      (t (let ((e (atom-end s i n)))
+           (strip-css-comments-go s e n nil (strbuf-push-slice! sb s i e))))))
+
+  ;; s without its CSS comments.
+  (def- strip-css-comments ((s str)) -> str
+    (strip-css-comments-go s 0 (len s) nil (strbuf-new (len s))))
 
   ;; Find first index of byte ch in [i, n), or -1.
   (def- find-b ((s str) (i i64) (n i64) (ch i64)) -> i64
@@ -75,10 +242,19 @@
       ((= (byte s i) ch) i)
       (t (find-b s (+ i 1) n ch))))
 
-  ;; Compute CSS selector specificity score: (#id * 10000) + (.class * 100) + tag.
+  ;; Saturating specificity key a * 10^12 + b * 10^6 + c, each count clamped to [0, 999999]: keys order exactly as
+  ;; the (a, b, c) triples do (Selectors 4 compares them lexicographically, so no number of classes outranks one id)
+  ;; and stay in the fixnum range.
+  (def- spec-sat ((x i64)) -> i64
+    (cond ((< x 0) 0) ((> x 999999) 999999) (t x)))
+
+  (def- spec-key ((a i64) (b i64) (c i64)) -> i64
+    (+ (* (spec-sat a) 1000000000000) (* (spec-sat b) 1000000) (spec-sat c)))
+
+  ;; Compute CSS selector specificity key from counted #ids, .classes and tags (`spec-key`).
   (def- spec-scan ((s str) (i i64) (n i64) (ids i64) (cls i64) (tags i64)) -> i64
     (if (>= i n)
-      (+ (* ids 10000) (* cls 100) tags)
+      (spec-key ids cls tags)
       (let ((b (byte s i)))
         (cond
           ((= b 35) (spec-scan s (+ i 1) n (+ ids 1) cls tags))
@@ -88,7 +264,7 @@
            (spec-scan s (+ i 1) n ids cls (+ tags 1)))
           (t (spec-scan s (+ i 1) n ids cls tags))))))
 
-  ;; Compute CSS Selectors Level 4 specificity score (a*10000 + b*100 + c) via exp.css_selector,
+  ;; Compute CSS Selectors Level 4 specificity key (`spec-key` of the (a, b, c) triple) via exp.css_selector,
   ;; falling back to spec-scan on non-standard tokens.
   (def- spec-triple-max ((ts (list (list i64))) (best i64)) -> i64
     (if (null ts)
@@ -97,7 +273,7 @@
              (a (if (>= (len tr) 1) (at tr 0) 0))
              (b (if (>= (len tr) 2) (at tr 1) 0))
              (c (if (>= (len tr) 3) (at tr 2) 0))
-             (sc (+ (* a 10000) (* b 100) c)))
+             (sc (spec-key a b c)))
         (spec-triple-max (cdr ts) (if (> sc best) sc best)))))
 
   (def css-specificity-of ((sel str)) -> i64
@@ -117,41 +293,87 @@
   (def css-compile-sheet-selectors ((sheet CssSheet)) -> (list CompiledRule)
     (compile-rules-loop (csssheet-rules sheet) nil))
 
-  ;; Extract ALL url(...) and @import "..." URLs from a CSS slice for complete security mediation (M1 fix).
-  (def- extract-all-urls-loop ((orig str) (lo str) (i i64) (n i64) (acc (list str))) -> (list str)
+  ;; Text of the CSS string whose opening quote sits at j (a bad string runs to its newline or the end).
+  (def- string-body ((s str) (j i64) (n i64)) -> str
+    (sub s (+ j 1) (css-string-end s (+ j 1) n (byte s j))))
+
+  ;; acc with URL u (escape-decoded) added unless it is empty.
+  (def- cons-url ((u str) (acc (list str))) -> (list str)
+    (let ((d (css-unescape-go u 0 (len u) (strbuf-new (len u)))))
+      (if (> (len d) 0) (cons d acc) acc)))
+
+  ;; True when the innermost URL-context entry of ctx (`extract-all-urls-loop`) makes string tokens URLs.
+  (def- url-ctx? ((ctx (list i64))) -> bool
+    (and (not (null ctx)) (= (fxand (car ctx) 1) 1)))
+
+  ;; ctx once a function opens to depth d with string tokens as URLs (url? t) or not; an entry is added only when that
+  ;; changes the context, so plain nesting costs no memory.
+  (def- ctx-enter ((ctx (list i64)) (d i64) (url? bool)) -> (list i64)
+    (if (if url? (url-ctx? ctx) (not (url-ctx? ctx))) ctx (cons (+ (* d 2) (if url? 1 0)) ctx)))
+
+  ;; ctx once a closing bracket leaves depth d: the entry of a function opened deeper ends with that function.
+  (def- ctx-leave ((ctx (list i64)) (d i64)) -> (list i64)
+    (if (and (not (null ctx)) (> (fxshr (car ctx) 1) d)) (cdr ctx) ctx))
+
+  ;; Extract ALL url(...), image-set()/src() string and @import "..." URLs from a CSS slice for complete security
+  ;; mediation (M1 fix), in one linear pass and in source order. Strings, escapes and identifiers are read as whole
+  ;; tokens, as the block scanners read them, so quoted text such as "url(" neither hides nor invents a URL, `u\72l(`
+  ;; and `@\69mport` still count, and a `url(` with no `)` ends nothing. depth counts the open brackets of every kind
+  ;; (as `split-top` does) and ctx lists, innermost first, each depth inside a function that changed whether string
+  ;; tokens are URLs: the entry is that depth times 2, plus 1 when they are.
+  (def- extract-all-urls-loop ((s str) (i i64) (n i64) (depth i64) (ctx (list i64)) (acc (list str))) -> (list str)
+    (if (>= i n)
+      (reverse acc)
+      (let ((b (byte s i)))
+        (cond
+          ((or (= b 34) (= b 39))
+           (extract-all-urls-loop s (skip-css-string s (+ i 1) n b) n depth ctx
+                                  (if (url-ctx? ctx) (cons-url (string-body s i n) acc) acc)))
+          ((or (= b 40) (= b 91) (= b 123)) (extract-all-urls-loop s (+ i 1) n (+ depth 1) ctx acc))
+          ((or (= b 41) (= b 93) (= b 125))
+           (let ((d (if (> depth 0) (- depth 1) 0)))
+             (extract-all-urls-loop s (+ i 1) n d (ctx-leave ctx d) acc)))
+          ((and (= b 64) (< (+ i 1) n) (ident-start? s (+ i 1) n))
+           ;; At-keyword: `@import "..."` records its string; its url(...) form is read by the identifier rule.
+           (let* ((e (ident-end s (+ i 1) n))
+                  (j (trim-l s e n)))
+             (if (and (ident-is? s (+ i 1) e "import") (< j n) (or (= (byte s j) 34) (= (byte s j) 39)))
+               (extract-all-urls-loop s (skip-css-string s (+ j 1) n (byte s j)) n depth ctx
+                                      (cons-url (string-body s j n) acc))
+               (extract-all-urls-loop s e n depth ctx acc))))
+          ((ident-start? s i n) (extract-ident-urls s i (ident-end s i n) n depth ctx acc))
+          (t (extract-all-urls-loop s (atom-end s i n) n depth ctx acc))))))
+
+  ;; `extract-all-urls-loop` step for the identifier s[i, e): url(...) records its URL; image-set(),
+  ;; -webkit-image-set() and src() make their string arguments URLs (CSS Images 4, CSS Values 4) and type() (a MIME
+  ;; type) does not; any other function keeps its parent's context, so a var() fallback inside image-set() counts.
+  (def- extract-ident-urls ((s str) (i i64) (e i64) (n i64) (depth i64) (ctx (list i64)) (acc (list str)))
+      -> (list str)
     (cond
-      ((>= i n) (reverse acc))
-      ((and (<= (+ i 4) n) (equal (sub lo i (+ i 4)) "url("))
-       (let ((rp (find-b orig (+ i 4) n 41)))
-         (if (< rp 0)
-           (reverse acc)
-           (let ((u (trim-quotes (trim (sub orig (+ i 4) rp)))))
-             (extract-all-urls-loop orig lo (+ rp 1) n (if (> (len u) 0) (cons u acc) acc))))))
-      ((and (<= (+ i 7) n) (equal (sub lo i (+ i 7)) "@import"))
-       (let ((j (trim-l orig (+ i 7) n)))
-         (if (and (< j n) (or (= (byte orig j) 34) (= (byte orig j) 39)))
-           (let ((qe (find-b orig (+ j 1) n (byte orig j))))
-             (if (< qe 0)
-               (reverse acc)
-               (extract-all-urls-loop orig lo (+ qe 1) n (cons (sub orig (+ j 1) qe) acc))))
-           (extract-all-urls-loop orig lo (+ i 7) n acc))))
-      (t (extract-all-urls-loop orig lo (+ i 1) n acc))))
+      ((not (and (< e n) (= (byte s e) 40))) (extract-all-urls-loop s e n depth ctx acc))
+      ((ident-is? s i e "url")
+       ;; A quoted argument is recorded once here and skipped (the function stays open); an unquoted one runs to its
+       ;; first unescaped `)` (or the end).
+       (let ((j (trim-l s (+ e 1) n)))
+         (if (and (< j n) (or (= (byte s j) 34) (= (byte s j) 39)))
+           (extract-all-urls-loop s (skip-css-string s (+ j 1) n (byte s j)) n (+ depth 1) ctx
+                                  (cons-url (string-body s j n) acc))
+           (let ((rp (url-rp s j n)))
+             (extract-all-urls-loop s (if (< rp n) (+ rp 1) n) n depth ctx (cons-url (trim (sub s j rp)) acc))))))
+      ((or (ident-is? s i e "image-set") (ident-is? s i e "-webkit-image-set") (ident-is? s i e "src"))
+       (extract-all-urls-loop s (+ e 1) n (+ depth 1) (ctx-enter ctx (+ depth 1) t) acc))
+      ((ident-is? s i e "type") (extract-all-urls-loop s (+ e 1) n (+ depth 1) (ctx-enter ctx (+ depth 1) nil) acc))
+      (t (extract-all-urls-loop s e n depth ctx acc))))
 
+  ;; Every URL the CSS slice s names, in source order (`extract-all-urls-loop`).
   (def- extract-all-urls ((s str)) -> (list str)
-    (extract-all-urls-loop s (bytes-ascii-downcase s) 0 (len s) nil))
-
-  (def- trim-quotes ((s str)) -> str
-    (let ((n (len s)))
-      (if (and (>= n 2) (or (and (= (byte s 0) 34) (= (byte s (- n 1)) 34))
-                            (and (= (byte s 0) 39) (= (byte s (- n 1)) 39))))
-        (sub s 1 (- n 1))
-        s)))
+    (extract-all-urls-loop s 0 (len s) 0 nil nil))
 
   ;; Parse semicolon-separated declarations inside `{ ... }` or inline `style="..."`.
   (def- parse-decls-loop ((items (list str)) (decls (list CssDecl)) (urls (list str)))
       -> (pair (list CssDecl) (list str))
     (if (null items)
-      (cons (reverse decls) urls)
+      (cons (reverse decls) (reverse urls))
       (let* ((raw (trim (car items)))
              (col (find-b raw 0 (len raw) 58)))
         (if (<= col 0)
@@ -163,10 +385,11 @@
                  (imp (and (>= vn 10) (equal (sub vl (- vn 10) vn) "!important")))
                  (val (if imp (trim (sub v0 0 (- vn 10))) v0))
                  (us (extract-all-urls val)))
-            (parse-decls-loop (cdr items) (cons (make-cssdecl prop val imp) decls) (append us urls)))))))
+            (parse-decls-loop (cdr items) (cons (make-cssdecl prop val imp) decls) (append (reverse us) urls)))))))
 
+  ;; Declarations and URLs of an inline `style="..."` attribute, comments stripped first as for a stylesheet.
   (def css-parse-inline-decls ((raw str)) -> (pair (list CssDecl) (list str))
-    (parse-decls-loop (split-b raw 0 0 (len raw) 59 nil) nil nil))
+    (parse-decls-loop (split-top (strip-css-comments raw) 59) nil nil))
 
   ;; Add comma-separated selector variants for one ruleset block.
   (def- add-sel-rules ((sels (list str)) (decls (list CssDecl)) (ord i64) (acc (list CssRule)))
@@ -179,13 +402,14 @@
           (add-sel-rules (cdr sels) decls (+ ord 1)
             (cons (make-cssrule sl (css-specificity-of sl) decls ord) acc))))))
 
-  ;; Find matching closing '}' from pos after '{'.
+  ;; Find matching closing '}' from pos after '{' (braces inside quoted strings, unquoted url(...) tokens, identifiers
+  ;; or escapes never count); rulesets and @-rule blocks both close here, so a nested `{}` value stays inside.
   (def- find-matching-brace ((s str) (i i64) (n i64) (depth i64)) -> i64
     (cond
       ((>= i n) -1)
       ((= (byte s i) 123) (find-matching-brace s (+ i 1) n (+ depth 1)))
       ((= (byte s i) 125) (if (= depth 1) i (find-matching-brace s (+ i 1) n (- depth 1))))
-      (t (find-matching-brace s (+ i 1) n depth))))
+      (t (find-matching-brace s (atom-end s i n) n depth))))
 
   ;; Evaluate simple @media condition: (min-width: Npx), (max-width: Npx), (prefers-color-scheme: dark).
   (def- eval-media-cond ((cond-s str) (vw-px i64) (dark bool)) -> bool
@@ -236,13 +460,15 @@
         ((> depth 8) (res/Err "ERR_LIMIT: @media nesting exceeds depth 8"))
         ((>= ord max-rules) (res/Err "ERR_LIMIT: CSS rules exceed max_styles"))
         ((= (byte s i) 64)
-         ;; @-rule (@media, @import, @font-face)
-         (let ((lb (find-b s i n 123)) (sc (find-b s i n 59)))
+         ;; @-rule (@media, @import, @font-face): a statement ends at its first `;` and a block rule opens at its first
+         ;; `{`, found in one scan so a sheet of many @-rules stays linear; a statement cut off by the end of the sheet
+         ;; (`@import url(x)` with no `;`) still reports its URLs.
+         (let ((lb (find-unquoted s i n 123 59)))
            (cond
-             ((and (>= sc 0) (or (< lb 0) (< sc lb)))
-              (let ((us (extract-all-urls (sub s i sc))))
-                (parse-sheet-loop s (+ sc 1) n vw-px dark ord max-rules rules (append us urls) depth)))
-             ((< lb 0) (res/Ok (make-csssheet (reverse rules) (reverse urls))))
+             ((< lb 0) (res/Ok (make-csssheet (reverse rules) (reverse (append (reverse (extract-all-urls (sub s i n))) urls)))))
+             ((= (byte s lb) 59)
+              (let ((us (extract-all-urls (sub s i lb))))
+                (parse-sheet-loop s (+ lb 1) n vw-px dark ord max-rules rules (append (reverse us) urls) depth)))
              (t
               (let ((rb (find-matching-brace s (+ lb 1) n 1)))
                 (if (< rb 0)
@@ -262,20 +488,20 @@
                         (parse-sheet-loop s (+ rb 1) n vw-px dark ord max-rules rules urls depth))
                       ;; @font-face or other @-block: collect ALL url(...) for security mediation and skip
                       (let ((us (extract-all-urls body)))
-                        (parse-sheet-loop s (+ rb 1) n vw-px dark ord max-rules rules (append us urls) depth))))))))))
+                        (parse-sheet-loop s (+ rb 1) n vw-px dark ord max-rules rules (append (reverse us) urls) depth))))))))))
         (t
-         (let ((lb (find-b s i n 123)))
+         (let ((lb (find-unquoted s i n 123 123)))
            (if (< lb 0)
              (res/Ok (make-csssheet (reverse rules) (reverse urls)))
-             (let ((rb (find-b s (+ lb 1) n 125)))
+             (let ((rb (find-matching-brace s (+ lb 1) n 1)))
                (if (< rb 0)
                  (res/Err "ERR_CSS: unclosed ruleset block")
                  (let* ((sel-raw (trim (sub s i lb)))
                         (body (sub s (+ lb 1) rb))
-                        (dp (css-parse-inline-decls body))
-                        (ar (add-sel-rules (split-b sel-raw 0 0 (len sel-raw) 44 nil) (car dp) ord rules)))
+                        (dp (parse-decls-loop (split-top body 59) nil nil))
+                        (ar (add-sel-rules (split-top sel-raw 44) (car dp) ord rules)))
                    (parse-sheet-loop s (+ rb 1) n vw-px dark (cdr ar) max-rules (car ar)
-                                     (append (cdr dp) urls) depth))))))))))
+                                     (append (reverse (cdr dp)) urls) depth))))))))))
 
   ;; Parse a CSS stylesheet string with BrowserLimits and viewport/theme env.
   (def css-parse-stylesheet ((raw str) (vw-px i64) (dark bool) (limits lim/BrowserLimits))
@@ -283,7 +509,7 @@
     (let ((l (lim/browser-clamp-limits limits)))
       (if (> (len raw) (lim/browserlimits-max-doc-bytes l))
         (res/Err "ERR_LIMIT: stylesheet exceeds max_doc_bytes")
-        (let ((clean (strip-css-comments-go raw 0 (len raw) nil (strbuf-new (len raw)))))
+        (let ((clean (strip-css-comments raw)))
           (parse-sheet-loop clean 0 (len clean) vw-px dark 0 (lim/browserlimits-max-styles l) nil nil 0)))))
 
   ;; Check whether a single compound selector matches (tag, id, class-list).
@@ -405,36 +631,59 @@
     (let ((sa (cssrule-specificity a)) (sb (cssrule-specificity b)))
       (if (= sa sb) (< (cssrule-order a) (cssrule-order b)) (< sa sb))))
 
-  (def- insert-rule-sorted ((r CssRule) (xs (list CssRule))) -> (list CssRule)
+  ;; Merges two rule lists sorted by `rule-before?` (acc holds the merged prefix reversed).
+  (def- merge-rules ((a (list CssRule)) (b (list CssRule)) (acc (list CssRule))) -> (list CssRule)
     (cond
-      ((null xs) (list r))
-      ((rule-before? r (car xs)) (cons r xs))
-      (t (cons (car xs) (insert-rule-sorted r (cdr xs))))))
+      ((null a) (append (reverse acc) b))
+      ((null b) (append (reverse acc) a))
+      ((rule-before? (car b) (car a)) (merge-rules a (cdr b) (cons (car b) acc)))
+      (t (merge-rules (cdr a) b (cons (car a) acc)))))
 
+  ;; Splits xs into its first k elements and the rest.
+  (def- take-rules ((xs (list CssRule)) (k i64) (acc (list CssRule))) -> (pair (list CssRule) (list CssRule))
+    (if (or (<= k 0) (null xs)) (cons (reverse acc) xs) (take-rules (cdr xs) (- k 1) (cons (car xs) acc))))
+
+  ;; Merge sort of the n matched rules xs by `rule-before?`: O(n log n) per element, where inserting each match into
+  ;; a sorted list cost O(n^2) (2,048 universal rules over 2,000 elements took minutes).
+  (def- sort-rules ((xs (list CssRule)) (n i64)) -> (list CssRule)
+    (if (<= n 1)
+      xs
+      (let* ((h (/ n 2)) (pr (take-rules xs h nil)))
+        (merge-rules (sort-rules (car pr) h) (sort-rules (cdr pr) (- n h)) nil))))
+
+  ;; Rules of rs (in source order) matching the element, sorted by `rule-before?`; acc holds the matches reversed.
   (def- collect-matched-rules ((rs (list CssRule)) (tag str) (id-val str) (classes (list str))
                                 (work i64) (max-work i64) (acc (list CssRule))) -> (res/Result (list CssRule) str)
     (cond
-      ((null rs) (res/Ok acc))
+      ((null rs) (res/Ok (sort-rules (reverse acc) (len acc))))
       ((>= work max-work) (res/Err "ERR_LIMIT: CSS selector work budget exceeded"))
       (t
        (let ((r (car rs)))
          (if (css-selector-matches-elem? (cssrule-selector r) tag id-val classes)
-           (collect-matched-rules (cdr rs) tag id-val classes (+ work 1) max-work (insert-rule-sorted r acc))
+           (collect-matched-rules (cdr rs) tag id-val classes (+ work 1) max-work (cons r acc))
            (collect-matched-rules (cdr rs) tag id-val classes (+ work 1) max-work acc))))))
 
-  (def- flatten-rule-decls ((rs (list CssRule)) (norm (list CssDecl)) (imp (list CssDecl)))
+  ;; Normal and !important declarations of the sorted rules rs, each in cascade order; the accumulators hold them
+  ;; reversed so the walk stays linear in the declaration count.
+  (def- flatten-rule-decls ((rs (list CssRule)) (nrev (list CssDecl)) (irev (list CssDecl)))
       -> (pair (list CssDecl) (list CssDecl))
     (if (null rs)
-      (cons norm imp)
-      (let ((sp (split-imp (cssrule-decls (car rs)) norm imp)))
+      (cons (reverse nrev) (reverse irev))
+      (let ((sp (split-imp-rev (cssrule-decls (car rs)) nrev irev)))
         (flatten-rule-decls (cdr rs) (car sp) (cdr sp)))))
 
-  (def- split-imp ((ds (list CssDecl)) (norm (list CssDecl)) (imp (list CssDecl))) -> (pair (list CssDecl) (list CssDecl))
+  ;; Prepends the normal and the !important declarations of ds to nrev and irev.
+  (def- split-imp-rev ((ds (list CssDecl)) (nrev (list CssDecl)) (irev (list CssDecl)))
+      -> (pair (list CssDecl) (list CssDecl))
     (cond
-      ((null ds) (cons norm imp))
-      ((cssdecl-important (car ds))
-       (split-imp (cdr ds) norm (append imp (list (car ds)))))
-      (t (split-imp (cdr ds) (append norm (list (car ds))) imp))))
+      ((null ds) (cons nrev irev))
+      ((cssdecl-important (car ds)) (split-imp-rev (cdr ds) nrev (cons (car ds) irev)))
+      (t (split-imp-rev (cdr ds) (cons (car ds) nrev) irev))))
+
+  ;; Normal and !important declarations of ds, each in source order.
+  (def- split-imp ((ds (list CssDecl))) -> (pair (list CssDecl) (list CssDecl))
+    (let ((sp (split-imp-rev ds nil nil)))
+      (cons (reverse (car sp)) (reverse (cdr sp)))))
 
   ;; Resolve final ComputedStyle + display:none boolean for an element sorted by (important, specificity, order).
   (def css-resolve-style-for-elem ((sheet CssSheet) (tag str) (id-val str) (classes (list str))
@@ -446,23 +695,23 @@
         ((res/Err e) (res/Err e))
         ((res/Ok sorted-rules)
          (let* ((pr (flatten-rule-decls sorted-rules nil nil))
-                (isp (split-imp inline-decls nil nil))
+                (isp (split-imp inline-decls))
                 (all-decls (append (car pr) (append (car isp) (append (cdr pr) (cdr isp))))))
            (res/Ok (apply-decls all-decls (map) (ast/default-computed-style) nil)))))))
 
-  ;; Collect rules matching a real WHATWG HtmlDoc element via pre-compiled CSS Selectors Level 4.
+  ;; Collect rules matching a real WHATWG HtmlDoc element via pre-compiled CSS Selectors Level 4, sorted by
+  ;; `rule-before?` (acc holds the matches reversed).
   (def- collect-matched-h5 ((crs (list CompiledRule)) (doc h5/HtmlDoc) (node-id i64)
                              (work i64) (max-work i64) (acc (list CssRule))) -> (res/Result (list CssRule) str)
     (cond
-      ((null crs) (res/Ok acc))
+      ((null crs) (res/Ok (sort-rules (reverse acc) (len acc))))
       ((>= work max-work) (res/Err "ERR_LIMIT: CSS selector work budget exceeded"))
       (t
        (let* ((cr (car crs))
               (r (compiledrule-rule cr))
               (csel (compiledrule-sel cr))
               (hit (if (null csel) nil (cs/css-matches-compiled? doc node-id csel))))
-         (collect-matched-h5 (cdr crs) doc node-id (+ work 1) max-work
-                             (if hit (insert-rule-sorted r acc) acc))))))
+         (collect-matched-h5 (cdr crs) doc node-id (+ work 1) max-work (if hit (cons r acc) acc))))))
 
   ;; Resolve ComputedStyle + display:none for a WHATWG HtmlDoc element using full CSS Selectors Level 4.
   (def css-resolve-style-for-html-node ((compiled-rules (list CompiledRule)) (doc h5/HtmlDoc) (node-id i64)
@@ -473,6 +722,6 @@
         ((res/Err e) (res/Err e))
         ((res/Ok sorted-rules)
          (let* ((pr (flatten-rule-decls sorted-rules nil nil))
-                (isp (split-imp inline-decls nil nil))
+                (isp (split-imp inline-decls))
                 (all-decls (append (car pr) (append (car isp) (append (cdr pr) (cdr isp))))))
            (res/Ok (apply-decls all-decls (map) (ast/default-computed-style) nil))))))))

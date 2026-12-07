@@ -102,10 +102,10 @@
            (if saturate (decimal s (fx+ i 1) 1152921504606846975 t) nil))
           (t (decimal s (fx+ i 1) (fx+ (fx* acc 10) d) saturate))))))
 
-  ;; Use a bounded, canonical timestamp spelling so authenticated bytes have only one interpretation.
+  ;; Use a bounded, canonical positive timestamp spelling so authenticated bytes have only one interpretation.
   (def- timestamp ((s str)) -> (? i64)
     (let ((n (len s)))
-      (if (or (fx= n 0) (fx> n 19) (and (fx> n 1) (fx= (byte s 0) 48))) nil (decimal s 0 0 nil))))
+      (if (or (fx= n 0) (fx> n 19) (fx= (byte s 0) 48)) nil (decimal s 0 0 nil))))
 
   ;; Parse one header, keeping every v1 tag including duplicates for eager comparison.
   (def- signature-fields ((s str) (i i64) (unix (? i64)) (tags (list str))) -> (? (pair i64 (list str)))

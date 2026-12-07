@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 113 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 131 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -53,13 +53,24 @@ def xa_trdyn_head_p(x, nm):
 def xa_trdyn_name_p(nm):
     return (stringp(nm) and (al_bool((al_len(nm) > 5)) and al_equal(al_sub(nm, 0, 5), " dyn:")))
 
-# Name of the dyn nominal a raw type denotes (`| dyn:t|` or `(| dyn:t| E ...)`), or nil.
+# Name of the dyn nominal a raw type denotes (`| dyn:t|`, `(| dyn:t| E ...)` or the `(struct | dyn:t|)` reference
+# alias expansion writes for `(type A (dyn T))`), or nil.
 def xa_trdyn_ty_name(ty):
-    h = (ty if symbolp(ty) else (head(ty) if (pairp(ty) and symbolp(head(ty))) else None))
+    u = xa_trdyn_unref(ty)
+    h = (u if symbolp(u) else (head(u) if (pairp(u) and symbolp(head(u))) else None))
     if (al_truthy(h) and al_truthy(xa_trdyn_name_p(string_downcase(str(h))))):
         return string_downcase(str(h))
     else:
         return None
+
+# Strips the `(struct X)` reference alias expansion wraps around a dyn nominal `X`, so an alias of a dyn type
+# dispatches, packs and stays opaque exactly as the spelled `(dyn T)`; any other type is returned unchanged.
+def xa_trdyn_unref(ty):
+    if (al_truthy(xa_tr_struct_ref_p(ty)) and
+        al_truthy(xa_trdyn_name_p(string_downcase(str(nth(1, ty)))))):
+        return nth(1, ty)
+    else:
+        return ty
 
 # Trait of a dyn nominal name: the text after `" dyn:"` up to an optional `|` binding suffix.
 def xa_trdyn_name_trait(nm):
@@ -217,6 +228,19 @@ def xa_trdyn_mentions_p(stk, tp):
         return True
     else:
         return xa_trdyn_mentions_p(tail(stk), tp)
+
+# Tests whether a type mentions a dyn nominal (`| dyn:t|`) at any depth.
+def xa_trdyn_has_nom_p(stk):
+    if (stk is None):
+        return None
+    elif pairp(head(stk)):
+        return xa_trdyn_has_nom_p(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))))
+    elif (symbolp(head(stk)) and
+        (not (head(stk) is None)) and
+        al_truthy(xa_trdyn_name_p(string_downcase(str(head(stk)))))):
+        return True
+    else:
+        return xa_trdyn_has_nom_p(tail(stk))
 
 # Rules O1 to O4 for one trait (supertraits included): one type parameter, every method dispatching on Self in
 # its first parameter, Self nowhere else once bound associated types are substituted, object-safe supertraits.
@@ -886,7 +910,7 @@ def xa_trdyn_thunk(ent, c, dt, nm, binds, ctx, st):
             None,
             [sym("__xa_b_vec-ref"), sym("__xa_dyn_d"), 1],
             None,
-            [sym("quote"), [sym("__xa_dynself"), c, dt]]
+            [sym("quote"), [sym("__xa_dynself"), xa_trdyn_unmark(c), dt, c]]
         ]
         body = cons(string_to_symbol(nth(1, tail(ent))), cons(recv, xa_tr_binder_syms(ps, None)))
         eff = nth(3, fty)
@@ -949,14 +973,155 @@ def xa_trdyn_rw_pack(args, env, tps, ctx, st):
             nt,
             nth(2, re)
         ]
+    elif al_truthy(xa_trdyn_erasable_p(c, nth(1, info), tlow, tps, ctx)):
+        return xa_trdyn_rw_pack_c(nt, nm, info, tlow, tdisp, nth(0, re), xa_trdyn_mark(c), ctx, nth(2, re))
     elif al_truthy(xa_trdyn_bad_recv_p(c, tps)):
         raise RuntimeError(("Type error: pack-dyn needs a statically known receiver type for trait " + (tdisp + "; annotate the operand")))
     else:
         return xa_trdyn_rw_pack_c(nt, nm, info, tlow, tdisp, nth(0, re), c, ctx, nth(2, re))
 
+# Tests whether a pack receiver that mentions type variables of an unconstrained generic may pack through the one
+# generic instance of a blanket impl (`xa-trdyn-mark`): outside a template's check copy, a structured receiver whose
+# trait and every supertrait resolve through a blanket impl of its constructor with no element constraint (so no
+# impl body or effect depends on its arguments), and no associated-type binding on the dyn spec (so no slot type
+# mentions them).
+def xa_trdyn_erasable_p(c, binds, tlow, tps, ctx):
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                xa_trdyn_free_impls_p(cons(tlow, xa_tr_all_supers(tlow, ctx)), xa_tr_ty_head(c), ctx)
+                                if (not (xa_tr_ty_head(c) is None))
+                                else None
+                            )
+                            if al_truthy(xa_tr_ty_open_p(c, tps))
+                            else None
+                        )
+                        if al_truthy(xa_proper_list_p(c))
+                        else None
+                    )
+                    if pairp(c)
+                    else None
+                )
+                if (xa_tr_abs_p(tps) is None)
+                else None
+            )
+            if (binds is None)
+            else None
+        )
+        if al_truthy(c)
+        else None
+    )
+
+# True when each trait has a blanket impl for constructor `head` whose element constraints are all empty.
+def xa_trdyn_free_impls_p(tls, head_2, ctx):
+    if (tls is None):
+        return True
+    else:
+        pr = xa_avl_get(("p:" + (head(tls) + ("|" + head_2))), ctx)
+        return (
+            (
+                xa_trdyn_free_impls_p(tail(tls), head_2, ctx)
+                if al_truthy(xa_trdyn_cps_free_p(nth(0, tail(pr))))
+                else None
+            )
+            if al_truthy(pr)
+            else None
+        )
+
+# True when no `(tvar trait ...)` element constraint of a blanket impl names a trait or effect.
+def xa_trdyn_cps_free_p(cps):
+    if (cps is None):
+        return True
+    elif (pairp(head(cps)) and (tail(head(cps)) is None)):
+        return xa_trdyn_cps_free_p(tail(cps))
+    else:
+        return None
+
+# The receiver of a free blanket impl's generic instance: every argument of the constructor application `c`
+# replaced by the marker `__xat_any`, so the instance (`xa-tr-make-spec`) keeps the impl's type variables as its
+# own header parameters instead of fixing them, and its name differs from every concrete instance.
+def xa_trdyn_mark(c):
+    return cons(head(c), xa_trdyn_marks(tail(c), None))
+
+# One `__xat_any` marker per element of a list.
+def xa_trdyn_marks(xs, acc):
+    if (pairp(xs) is None):
+        return acc
+    else:
+        return xa_trdyn_marks(tail(xs), cons(sym("__xat_any"), acc))
+
+# Tests whether a type is the `__xat_any` marker.
+def xa_trdyn_mark_p(x):
+    return (symbolp(x) and (al_bool((not (x is None))) and al_equal(string_downcase(str(x)), "__xat_any")))
+
+# The checker's view of a marked receiver: each `__xat_any` argument read as gradual `any` (identity otherwise).
+def xa_trdyn_unmark(c):
+    if (pairp(c) and al_truthy(xa_proper_list_p(c)) and al_truthy(xa_trdyn_some_mark_p(tail(c)))):
+        return cons(head(c), xa_trdyn_unmarks(tail(c), None))
+    else:
+        return c
+
+# Tests whether a list holds a `__xat_any` marker.
+def xa_trdyn_some_mark_p(xs):
+    if (pairp(xs) is None):
+        return None
+    elif al_truthy(xa_trdyn_mark_p(head(xs))):
+        return True
+    else:
+        return xa_trdyn_some_mark_p(tail(xs))
+
+# Each marker of a list replaced by `any`.
+def xa_trdyn_unmarks(xs, acc):
+    if (pairp(xs) is None):
+        return reverse(acc)
+    else:
+        return xa_trdyn_unmarks(tail(xs), cons((sym("any") if al_truthy(xa_trdyn_mark_p(head(xs))) else head(xs)), acc))
+
+# The receiver a blanket-impl method call dispatches on: outside a check copy, a structured receiver open in
+# `tps` whose constructor's impl of `tlow` constrains no element goes to the impl's generic instance (marked);
+# any other receiver is returned unchanged.
+def xa_trdyn_disp_ty(dty, tlow, tps, ctx):
+    pr = (
+        xa_avl_get(("p:" + (tlow + ("|" + xa_tr_ty_head(dty)))), ctx)
+        if (pairp(dty) and
+            al_truthy(xa_proper_list_p(dty)) and
+            (xa_tr_abs_p(tps) is None) and
+            al_truthy(xa_tr_ty_open_p(dty, tps)) and
+            (not (xa_tr_ty_head(dty) is None)))
+        else None
+    )
+    if (al_truthy(pr) and
+        al_truthy(xa_trdyn_cps_free_p(nth(0, tail(pr)))) and
+        al_equal(xa_list_len(nth(1, tail(pr))), xa_list_len(tail(dty)))):
+        return xa_trdyn_mark(dty)
+    else:
+        return dty
+
+# Type variables of a blanket-impl template that an instance binds to the marker (its generic header parameters).
+def xa_trdyn_marked_vars(tvs, benv, acc):
+    if (tvs is None):
+        return reverse(acc)
+    elif al_truthy((lambda h: (xa_trdyn_mark_p(tail(h)) if al_truthy(h) else None))(xa_avl_get(head(tvs), benv))):
+        return xa_trdyn_marked_vars(tail(tvs), benv, cons(head(tvs), acc))
+    else:
+        return xa_trdyn_marked_vars(tail(tvs), benv, acc)
+
+# An instance substitution with each marker-bound type variable mapped to itself, so it stays generic.
+def xa_trdyn_unmark_env(tvs, benv):
+    if (tvs is None):
+        return benv
+    elif al_truthy((lambda h: (xa_trdyn_mark_p(tail(h)) if al_truthy(h) else None))(xa_avl_get(head(tvs), benv))):
+        return xa_trdyn_unmark_env(tail(tvs), xa_avl_put(head(tvs), string_to_symbol(head(tvs)), benv))
+    else:
+        return xa_trdyn_unmark_env(tail(tvs), benv)
+
 # The concrete-receiver half of `xa-trdyn-rw-pack`.
 def xa_trdyn_rw_pack_c(nt, nm, info, tlow, tdisp, e, c, ctx, st):
-    cshow = xa_tr_ty_show(c)
+    cshow = xa_tr_ty_show(xa_trdyn_unmark(c))
     spec = al_sub((xa_trdyn_show(nt, ctx)), 1, (al_len(xa_trdyn_show(nt, ctx)) - 1))
     _im = (True if al_truthy(xa_trmp_has_impl_p(tlow, [c], ctx, 0)) else xa_trmp_no_impl(tdisp, [c], ctx))
     trec = xa_trmp_trec(tlow, ctx)
@@ -980,7 +1145,7 @@ def xa_trdyn_rw_pack_c(nt, nm, info, tlow, tdisp, e, c, ctx, st):
                 [
                     sym("__xa_dynpack"),
                     nt,
-                    c,
+                    xa_trdyn_unmark(c),
                     (None if al_truthy(xa_str_in_list_p("contra", xa_tref_trec_vars(trec))) else dt)
                 ]
             ]
@@ -1010,7 +1175,7 @@ def xa_trdyn_recv_p(tys):
 # sibling's transported template still spells in source form.
 def xa_trdyn_nominal(x, ctx):
     if (not (xa_trdyn_ty_name(x) is None)):
-        return x
+        return xa_trdyn_unref(x)
     elif (al_truthy(xa_trdyn_head_p(x, "dyn")) and pairp(tail(x))):
         return xa_trdyn_spec_type(nth(1, x), ctx)
     else:
@@ -1060,8 +1225,36 @@ def xa_trdyn_rw_call(hn, args, tys, ctx, st):
         st
     ]
 
-# The dyn marker spec `(__xa_dynpack ...)` / `(__xa_dynm ...)` / `(__xa_dynself ...)` / `(__xa_dynabs ...)` of a
-# 4-slot `__xa_uniq` argument list `(nil X nil 'spec)`, or nil.
+# Types a nullary variant of a generic ADT at its expected type (Wave-T20): the checker gives `(LNil)` the type
+# `(LSeq any)`, which no dyn element or claiming type parameter accepts, so a call `(C)` whose expected type is
+# `(Owner T ...)` mentioning a dyn nominal or an open type variable is wrapped in
+# `(__xa_uniq nil (C) nil '(__xa_dynnull (Owner T ...)))`. Sound because a nullary variant holds no value, so it
+# inhabits every instance. Otherwise returns the plain call's `(form type state)` built from the rewritten
+# arguments `r0`.
+def xa_trdyn_null_wrap(hn, r0, e, env, tps, ctx):
+    r = [cons(head(e), nth(0, r0)), xa_tr_call_ty(hn, nth(1, r0), nth(0, r0), tps, ctx), nth(2, r0)]
+    vf = (
+        None
+        if (pairp(tail(e)) or al_truthy(xa_tr_env_has_p(hn, env)))
+        else xa_avl_get(("vf:" + hn), ctx)
+    )
+    w = (None if (vf is None) else xa_trmp_unopt(xa_trmp_want_get(tps)))
+    if (al_truthy(vf) and
+        (tail(tail(tail(vf))) is None) and
+        pairp(head(tail(tail(vf)))) and
+        pairp(w) and
+        symbolp(head(w)) and
+        al_equal(string_downcase(str(head(w))), head(tail(vf))) and
+        al_equal(xa_list_len(tail(w)), xa_list_len(head(tail(tail(vf))))) and
+        (xa_trdyn_mentions_p([w], "__xat_w") is None) and
+        (xa_trat_has_proj_p(w, ctx) is None) and
+        (al_truthy(xa_tr_ty_open_p(w, tps)) or al_truthy(xa_trdyn_has_nom_p([w])))):
+        return [[sym("__xa_uniq"), None, nth(0, r), None, [sym("quote"), [sym("__xa_dynnull"), w]]], w, nth(2, r)]
+    else:
+        return r
+
+# The dyn marker spec `(__xa_dynpack ...)` / `(__xa_dynm ...)` / `(__xa_dynself ...)` / `(__xa_dynabs ...)` /
+# `(__xa_dynnull ...)` of a 4-slot `__xa_uniq` argument list `(nil X nil 'spec)`, or nil.
 def xa_trdyn_mspec(args):
     if (pairp(args) and
         (head(args) is None) and
@@ -1081,7 +1274,8 @@ def xa_trdyn_mspec(args):
                 "__xa_dynpack",
                 "__xa_dynm",
                 "__xa_dynself",
-                "__xa_dynabs"
+                "__xa_dynabs",
+                "__xa_dynnull"
             ))):
             return nth(1, q)
         else:
@@ -1094,13 +1288,14 @@ def xa_trdyn_mkind(spec):
     return string_downcase(str(head(spec)))
 
 # Pass B's local type of a dyn marker form (the form itself is already lowered): the packed nominal, the slot's
-# `fn` type, the receiver type of a `__xa_dynself` read, or the abstract nominal.
+# `fn` type, the receiver type of a `__xa_dynself` read (its marked dispatch type when it records one), the abstract
+# nominal, or a nullary variant's expected type.
 def xa_trdyn_rw_marker(hd, args, st):
     spec = xa_trdyn_mspec(args)
     k = xa_trdyn_mkind(spec)
     return [
         cons(hd, args),
-        (nth(1, spec) if al_equal(k, "__xa_dynabs") else (nth(2, spec) if al_equal(k, "__xa_dynm") else nth(1, spec))),
+        (nth(1, spec) if al_equal(k, "__xa_dynabs") else (nth(2, spec) if al_equal(k, "__xa_dynm") else (nth(3, spec) if (al_equal(k, "__xa_dynself") and pairp(tail(tail(tail(spec))))) else nth(1, spec)))),
         st
     ]
 
@@ -1118,6 +1313,8 @@ def xa_trdyn_eval_marker(args, env, kstk, state, dyn):
     rhs = nth(1, args)
     if al_equal(k, "__xa_dynpack"):
         return xa_trdyn_eval_pack(spec, rhs, env, kstk, state, dyn)
+    elif al_equal(k, "__xa_dynnull"):
+        return xa_trdyn_eval_null(spec, rhs, env, kstk, state, dyn)
     elif al_equal(k, "__xa_dynm"):
         return xa_gtyp_cont(
             xa_trdyn_raw(nth(2, spec), state),
@@ -1157,6 +1354,100 @@ def xa_trdyn_eval_pack(spec, rhs, env, kstk, state, dyn):
         return xa_gtyp_cont(nt, env, kstk, state, tail(ur))
     else:
         raise RuntimeError(("Type error in " + (state[0] + (": pack-dyn: the receiver's dyn type " + (xa_gtyp_fmt_eval(dt, head(d1), None) + (" does not flow into " + xa_gtyp_fmt_eval(nt, head(d1), None)))))))
+
+# A `__xa_dynnull` marker in the checker: the call is typed as usual, then re-checked to be an unshadowed nullary
+# variant of the ADT the recorded type applies (`xa-trdyn-null-ok-p`); only then does it take the recorded type,
+# so a marker on anything else keeps the call's own type and the ordinary checks apply.
+def xa_trdyn_eval_null(spec, rhs, env, kstk, state, dyn):
+    r = xa_gtyp_eval(rhs, env, None, state, dyn)
+    dt = xa_trdyn_raw(nth(1, spec), state)
+    ct = xa_gtyp_deref(head(r), head(tail(r)))
+    return xa_gtyp_cont(
+        (dt if al_truthy(xa_trdyn_null_ok_p(rhs, ct, dt, env, state)) else head(r)),
+        env,
+        kstk,
+        state,
+        tail(r)
+    )
+
+# Tests whether `rhs` is a call `(C)`, `C` not lexically bound, whose checker type `ct` and the recorded type `dt`
+# are instances of one ADT and whose callee is that ADT's generated nullary constructor: no parameters and the
+# single body form `(__xa_vec_lit k)` (a tag-only vector no source can spell), `k` a tag of the same ADT. A user
+# definition replacing the constructor's name never matches.
+def xa_trdyn_null_ok_p(rhs, ct, dt, env, state):
+    tname = (
+        nth(1, dt)
+        if (pairp(dt) and al_equal(head(dt), "g") and pairp(tail(dt)) and stringp(nth(1, dt)))
+        else None
+    )
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    xa_trdyn_null_ctor_p(state[1].get(str(head(rhs))), tname, state[3])
+                                    if (not (state[1] is None))
+                                    else None
+                                )
+                                if (al_equal(ct, ("struct:" + tname)) or
+                                    (pairp(ct) and al_equal(head(ct), "g") and al_equal(nth(1, ct), tname)))
+                                else None
+                            )
+                            if (xa_avl_get(str(head(rhs)), head(env)) is None)
+                            else None
+                        )
+                        if (tail(rhs) is None)
+                        else None
+                    )
+                    if (not (head(rhs) is None))
+                    else None
+                )
+                if symbolp(head(rhs))
+                else None
+            )
+            if pairp(rhs)
+            else None
+        )
+        if al_truthy(tname)
+        else None
+    )
+
+# Tests whether a function record `(idx n params body)` is a generated nullary constructor of ADT `tname`.
+def xa_trdyn_null_ctor_p(frec, tname, st0):
+    b = (
+        head(nth(3, frec))
+        if (pairp(frec) and
+            al_equal(xa_list_len(frec), 4) and
+            (nth(2, frec) is None) and
+            pairp(nth(3, frec)) and
+            (tail(nth(3, frec)) is None))
+        else None
+    )
+    return (
+        pairp(b) and
+        (
+            symbolp(head(b)) and
+            (
+                al_equal(str(head(b)), "__xa_vec_lit") and
+                (
+                    pairp(tail(b)) and
+                    (
+                        al_bool((tail(tail(b)) is None)) and
+                        (
+                            numberp(nth(1, b)) and
+                            (
+                                al_bool((not f64p(nth(1, b)))) and
+                                al_equal(xa_sb_get_val(("datatag:" + str(nth(1, b))), st0), ("struct:" + tname))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
 
 # Checks a marker's receiver expression against the type the marker records, like an argument against a
 # parameter: its static type must unify with the expected one (an unknown type is absorbed). Returns the state.
