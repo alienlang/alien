@@ -1473,7 +1473,7 @@ def xa_builtin_info_s(name):
         else:
             return None
 
-# Builtin table partition (`v*`): boxed polymorphic vector primitives.
+# Builtin table partition (`v*`): boxed polymorphic vector primitives and family-polymorphic vector ops.
 def xa_builtin_info_v(name):
     if al_equal(name, "vec"):
         return [-1, "rt_b_vec", "rt_clo_vec"]
@@ -1485,6 +1485,18 @@ def xa_builtin_info_v(name):
         return [1, "rt_b_vec_len", "rt_clo_vec_len"]
     elif al_equal(name, "vecp"):
         return [1, "rt_b_vecp", "rt_clo_vecp"]
+    elif al_equal(name, "vec-append"):
+        return [2, "rt_b_vecx_append", "rt_clo_vecx_append"]
+    elif al_equal(name, "vec-push"):
+        return [2, "rt_b_vecx_push", "rt_clo_vecx_push"]
+    elif al_equal(name, "vec-sub"):
+        return [3, "rt_b_vecx_sub", "rt_clo_vecx_sub"]
+    elif al_equal(name, "vec-take"):
+        return [2, "rt_b_vecx_take", "rt_clo_vecx_take"]
+    elif al_equal(name, "vec-drop"):
+        return [2, "rt_b_vecx_drop", "rt_clo_vecx_drop"]
+    elif al_equal(name, "vec-tail"):
+        return [1, "rt_b_vecx_tail", "rt_clo_vecx_tail"]
     else:
         return xa_word_builtin_info(name)
 
@@ -2770,6 +2782,7 @@ def xa_norm_type_validate_app(expr, intarg, rem, stbl, isstypes, tpset, allow_al
 def xa_norm_type_validate_rec(expr, intarg, rem, stbl, isstypes, tpset, allow_alltp, partial, pending):
     pr = xa_rec_parse(expr)
     rv = xa_rec_p_row(pr)
+    _l = xa_vlin_check_record_fields(xa_rec_raw_field_types(expr))
     if ((not (intarg is None)) and al_truthy(xa_rec_unique_p(expr))):
         raise RuntimeError("Type error: uniqueness annotation ! is only allowed at top level")
     elif ((not (rv is None)) and
@@ -2907,6 +2920,7 @@ def xa_norm_type_in(typ, stbl, isstypes, tpset, allow_alltp):
         pr = xa_vecn_parse(typ)
         return xa_vecn_desc(nth(0, pr), xa_vecn_norm_len(pr, typ, stbl, isstypes, tpset, allow_alltp))
     elif al_truthy(xa_rec_type_p(typ)):
+        _l = xa_vlin_check_record_fields(xa_rec_raw_field_types(typ))
         return xa_rec_code(typ, [stbl, isstypes, tpset, allow_alltp])
     elif al_truthy(xa_type_is_unique_p(typ)):
         return xa_type_unique_base(typ)

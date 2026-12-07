@@ -875,7 +875,7 @@
 
   ;; Factors tridiagonal (T_blk - mu*I) = P*L*U into interleaved lu[4*k..4*k+3] = (dl, 1/dm, du, du2) and piv.
   (def- stein-lu-factor ((d0 &f64-vec) (e0 &f64-vec) (b0 i64) (bl i64) (bl1 i64) (mu f64) (eps-nrm f64)
-                         (lu !f64-vec) (piv !i64-vec) (k i64) (u0 f64) (u1 f64)) -> (pair f64-vec i64-vec)
+                         (lu !f64-vec) (piv !i32-vec) (k i64) (u0 f64) (u1 f64)) -> (pair f64-vec i32-vec)
     (if (fx>= k bl1)
       (let* ((dlast (if (f64= u0 0.0) eps-nrm u0))
              (o (fx* 4 k)))
@@ -892,26 +892,25 @@
                  (mult (f64* sub inv-dk))
                  ((lu1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set lu o mult)
                                                             (fx+ o 1) inv-dk) (fx+ o 2) u1) (fx+ o 3) 0.0)))
-            (stein-lu-factor d0 e0 b0 bl bl1 mu eps-nrm lu1 (i64-vec-set piv k 0) (fx+ k 1)
+            (stein-lu-factor d0 e0 b0 bl bl1 mu eps-nrm lu1 (i32-vec-set piv k 0) (fx+ k 1)
               (f64- dnext (f64* mult u1)) enext))
           (let* ((inv-sub (f64/ 1.0 sub))
                  (mult (f64* u0 inv-sub))
                  ((lu1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set lu o mult)
                                                             (fx+ o 1) inv-sub) (fx+ o 2) dnext) (fx+ o 3) enext)))
-            (stein-lu-factor d0 e0 b0 bl bl1 mu eps-nrm lu1 (i64-vec-set piv k 1) (fx+ k 1)
+            (stein-lu-factor d0 e0 b0 bl bl1 mu eps-nrm lu1 (i32-vec-set piv k 1) (fx+ k 1)
               (f64- u1 (f64* mult dnext)) (f64- 0.0 (f64* mult enext))))))))
 
-  ;; Applies forward L pass of tridiagonal pivoted LU in place on y[0..bl-1] reading dl at lu[4*k].
-  (def- stein-fwd ((lu &f64-vec) (piv &i64-vec) (y !f64-vec) (k i64) (bl1 i64)) -> !f64-vec
+  ;; Applies forward L pass of tridiagonal pivoted LU in place on y[0..bl-1] reading dl at lu[4*k]. yk carries
+  ;; y[k] (the value the previous step stored), and both pivot cases store lanes k and k+1 through one latch:
+  ;; without a swap lane k is rewritten with its own value (yk * 1.0 is yk bit for bit).
+  (def- stein-fwd ((lu &f64-vec) (piv &i32-vec) (y !f64-vec) (k i64) (bl1 i64) (yk f64)) -> !f64-vec
     (if (fx>= k bl1)
       y
-      (let* ((k1 (fx+ k 1))
-             (yk (f64-vec-ref y k))
-             (yk1 (f64-vec-ref y k1))
-             (m (f64-vec-ref lu (fx* 4 k))))
-        (if (fx= (i64-vec-ref piv k) 0)
-          (stein-fwd lu piv (f64-vec-set y k1 (f64- yk1 (f64* m yk))) (fx+ k 1) bl1)
-          (stein-fwd lu piv (f64-vec-set (f64-vec-set y k yk1) k1 (f64- yk (f64* m yk1))) (fx+ k 1) bl1)))))
+      (let* ((k1 (fx+ k 1)) (yk1 (f64-vec-ref y k1)) (m (f64-vec-ref lu (fx* 4 k)))
+             (sw (not (fx= (i32-vec-ref piv k) 0))) (lo (if sw yk1 (f64* yk 1.0))) (hi (if sw (f64* yk 1.0) yk1))
+             (nk1 (f64- hi (f64* m lo))) ((y1 !f64-vec) (f64-vec-set y k lo)))
+        (stein-fwd lu piv (f64-vec-set y1 k1 nk1) k1 bl1 nk1))))
 
   ;; Division-free backward U pass using precomputed reciprocal inv_dm at lu[4*k+1] (count-up -> #505 BCE).
   (def- stein-bwd ((lu &f64-vec) (y !f64-vec) (step i64) (bl2 i64)) -> !f64-vec
@@ -994,10 +993,10 @@
 
   ;; Iterates tridiagonal inverse iteration up to 5 steps with cluster MGS and strict residual certification.
   (def- stein-iter ((d0 &f64-vec) (e0 &f64-vec) (b0 i64) (bl i64) (lam f64) (tight-tol f64) (res-tol f64)
-                    (lu &f64-vec) (piv &i64-vec)
+                    (lu &f64-vec) (piv &i32-vec)
                     (prev-vs (&vec f64-vec)) (cstart i64) (nprev i64) (y !f64-vec) (it i64) (min-it i64))
     -> (r/Result f64-vec bool)
-    (let* (((y1 !f64-vec) (stein-fwd lu piv y 0 (fx- bl 1)))
+    (let* ((y00 (f64-vec-ref y 0)) ((y1 !f64-vec) (stein-fwd lu piv y 0 (fx- bl 1) y00))
            ((y2 !f64-vec) (stein-bwd-all lu y1 bl)))
       (match (stein-normalize y2 bl)
         ((r/Err _) (r/Err nil))
@@ -1069,7 +1068,7 @@
                            (f64+ (f64-vec-ref prev-lams (fx- nprev 1)) (f64* 10.0 eps-nrm))
                            lam))
                      (lu-p (stein-lu-factor d0 e0 b0 bl (fx- bl 1) mu eps-nrm
-                             (f64-vec-make (fx* 4 bl) 0.0) (i64-vec-make bl 0) 0
+                             (f64-vec-make (fx* 4 bl) 0.0) (i32-vec-make bl 0) 0
                              (f64- (f64-vec-ref d0 b0) mu) (f64-vec-ref e0 b0)))
                      ((y0 !f64-vec) (stein-init-seed (f64-vec-make bl 0.0) 0 bl seed)))
                 (match (stein-iter d0 e0 b0 bl lam (f64* 4.0 eps-nrm) (f64* 1.0e-13 tnorm)
@@ -1633,11 +1632,77 @@
           (f64-vec-set yt (fx+ cbase i) (f64/ s (f64-vec-ref l (fx+ ibase i))))
           n col cbase (fx+ i 1)))))
 
-  ;; Computes Y^T = (L^{-1} * B)^T directly with unit-stride dot products and zero transpose.
+  ;; Four interleaved forward-substitution dots for the Y^T rows at cb, cb+n, cb+2n, cb+3n (columns col..col+3):
+  ;; accumulator j adds l[ibase+k] * yt[cb + j*n + k] for k = 0..i-1 in order, exactly as `dot-offset-loop` does
+  ;; for that column alone, so four latency-bound chains overlap; the finished row goes to `solve4-row`.
+  (def- solve4-dot ((l &f64-vec) (b &f64-vec) (yt !f64-vec) (n i64) (cb i64) (col i64) (i i64) (ibase i64) (k i64)
+                    (a0 f64) (a1 f64) (a2 f64) (a3 f64)) -> !f64-vec
+    (if (fx>= k i)
+      (solve4-row l b yt n cb col i ibase a0 a1 a2 a3)
+      (let* ((lk (f64-vec-ref l (fx+ ibase k)))
+             (s0 (f64+ a0 (f64* lk (f64-vec-ref yt (fx+ cb k))))) (s1 (f64+ a1 (f64* lk (f64-vec-ref yt (fx+ (fx+ cb n) k)))))
+             (s2 (f64+ a2 (f64* lk (f64-vec-ref yt (fx+ (fx+ cb (fx* 2 n)) k)))))
+             (s3 (f64+ a3 (f64* lk (f64-vec-ref yt (fx+ (fx+ cb (fx* 3 n)) k))))))
+        (solve4-dot l b yt n cb col i ibase (fx+ k 1) s0 s1 s2 s3))))
+
+  ;; Completes row i of `solve4-dot` as `solve-l-col-into-row` does per column (s = b[i, col] - dot, s / L[i, i])
+  ;; and starts row i + 1.
+  (def- solve4-row ((l &f64-vec) (b &f64-vec) (yt !f64-vec) (n i64) (cb i64) (col i64) (i i64) (ibase i64)
+                    (a0 f64) (a1 f64) (a2 f64) (a3 f64)) -> !f64-vec
+    (let* ((d (f64-vec-ref l (fx+ ibase i)))
+           ((y0 !f64-vec) (f64-vec-set yt (fx+ cb i) (f64/ (f64- (f64-vec-ref b (fx+ ibase col)) a0) d)))
+           ((y1 !f64-vec) (f64-vec-set y0 (fx+ (fx+ cb n) i) (f64/ (f64- (f64-vec-ref b (fx+ ibase (fx+ col 1))) a1) d)))
+           ((y2 !f64-vec) (f64-vec-set y1 (fx+ (fx+ cb (fx* 2 n)) i) (f64/ (f64- (f64-vec-ref b (fx+ ibase (fx+ col 2))) a2) d)))
+           ((y3 !f64-vec) (f64-vec-set y2 (fx+ (fx+ cb (fx* 3 n)) i) (f64/ (f64- (f64-vec-ref b (fx+ ibase (fx+ col 3))) a3) d)))
+           (i1 (fx+ i 1)))
+      (if (fx>= i1 n) y3 (solve4-dot l b y3 n cb col i1 (fx+ ibase n) 0 0.0 0.0 0.0 0.0))))
+
+  ;; Rows i and i+1 of `solve4-dot` at once: accumulators e* (row i) and f* (row i+1) add l[ibase+k] * yt[c+k] and
+  ;; l[ibase+n+k] * yt[c+k] for k = 0..i-1 in order, sharing the four column loads; `solve2x4-rows` then finishes
+  ;; row i and adds row i+1's k = i term last, so every entry is summed in `dot-offset-loop` order.
+  (def- solve2x4-dot ((l &f64-vec) (b &f64-vec) (yt !f64-vec) (n i64) (cb i64) (col i64) (i i64) (ibase i64) (k i64)
+                      (e0 f64) (e1 f64) (e2 f64) (e3 f64) (f0 f64) (f1 f64) (f2 f64) (f3 f64)) -> !f64-vec
+    (if (fx>= k i)
+      (solve2x4-rows l b yt n cb col i ibase e0 e1 e2 e3 f0 f1 f2 f3)
+      (let* ((la (f64-vec-ref l (fx+ ibase k))) (lb (f64-vec-ref l (fx+ (fx+ ibase n) k)))
+             (y0 (f64-vec-ref yt (fx+ cb k))) (y1 (f64-vec-ref yt (fx+ (fx+ cb n) k)))
+             (y2 (f64-vec-ref yt (fx+ (fx+ cb (fx* 2 n)) k))) (y3 (f64-vec-ref yt (fx+ (fx+ cb (fx* 3 n)) k)))
+             (s0 (f64+ e0 (f64* la y0))) (s1 (f64+ e1 (f64* la y1))) (s2 (f64+ e2 (f64* la y2))) (s3 (f64+ e3 (f64* la y3)))
+             (t0 (f64+ f0 (f64* lb y0))) (t1 (f64+ f1 (f64* lb y1))) (t2 (f64+ f2 (f64* lb y2))) (t3 (f64+ f3 (f64* lb y3))))
+        (solve2x4-dot l b yt n cb col i ibase (fx+ k 1) s0 s1 s2 s3 t0 t1 t2 t3))))
+
+  ;; Completes rows i and i+1 of `solve2x4-dot` (s = b[r, col] - dot, s / L[r, r]; row i+1's dot first takes its
+  ;; L[i+1, i] * Y[i] term) and continues with the next row pair, a final single row, or returns.
+  (def- solve2x4-rows ((l &f64-vec) (b &f64-vec) (yt !f64-vec) (n i64) (cb i64) (col i64) (i i64) (ibase i64)
+                       (e0 f64) (e1 f64) (e2 f64) (e3 f64) (f0 f64) (f1 f64) (f2 f64) (f3 f64)) -> !f64-vec
+    (let* ((d (f64-vec-ref l (fx+ ibase i))) (ib1 (fx+ ibase n)) (i1 (fx+ i 1)) (m (f64-vec-ref l (fx+ ib1 i)))
+           (d1 (f64-vec-ref l (fx+ ib1 i1))) (c1 (fx+ cb n)) (c2 (fx+ c1 n)) (c3 (fx+ c2 n))
+           (y0 (f64/ (f64- (f64-vec-ref b (fx+ ibase col)) e0) d)) (y1 (f64/ (f64- (f64-vec-ref b (fx+ ibase (fx+ col 1))) e1) d))
+           (y2 (f64/ (f64- (f64-vec-ref b (fx+ ibase (fx+ col 2))) e2) d)) (y3 (f64/ (f64- (f64-vec-ref b (fx+ ibase (fx+ col 3))) e3) d))
+           (z0 (f64/ (f64- (f64-vec-ref b (fx+ ib1 col)) (f64+ f0 (f64* m y0))) d1))
+           (z1 (f64/ (f64- (f64-vec-ref b (fx+ ib1 (fx+ col 1))) (f64+ f1 (f64* m y1))) d1))
+           (z2 (f64/ (f64- (f64-vec-ref b (fx+ ib1 (fx+ col 2))) (f64+ f2 (f64* m y2))) d1))
+           (z3 (f64/ (f64- (f64-vec-ref b (fx+ ib1 (fx+ col 3))) (f64+ f3 (f64* m y3))) d1))
+           ((w0 !f64-vec) (f64-vec-set (f64-vec-set yt (fx+ cb i) y0) (fx+ cb i1) z0))
+           ((w1 !f64-vec) (f64-vec-set (f64-vec-set w0 (fx+ c1 i) y1) (fx+ c1 i1) z1))
+           ((w2 !f64-vec) (f64-vec-set (f64-vec-set w1 (fx+ c2 i) y2) (fx+ c2 i1) z2))
+           ((w3 !f64-vec) (f64-vec-set (f64-vec-set w2 (fx+ c3 i) y3) (fx+ c3 i1) z3))
+           (i2 (fx+ i 2)))
+      (cond ((fx< (fx+ i2 1) n) (solve2x4-dot l b w3 n cb col i2 (fx+ ib1 n) 0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
+            ((fx< i2 n) (solve4-dot l b w3 n cb col i2 (fx+ ib1 n) 0 0.0 0.0 0.0 0.0))
+            (t w3))))
+
+  ;; Four columns col..col+3 of Y^T: row pairs while two rows remain (`solve2x4-dot`), else one row (`solve4-dot`).
+  (def- solve4-cols ((l &f64-vec) (b &f64-vec) (yt !f64-vec) (n i64) (col i64)) -> !f64-vec
+    (if (fx>= n 2) (solve2x4-dot l b yt n (fx* col n) col 0 0 0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)
+      (solve4-dot l b yt n (fx* col n) col 0 0 0 0.0 0.0 0.0 0.0)))
+
+  ;; Computes Y^T = (L^{-1} * B)^T directly with unit-stride dot products and zero transpose, four columns at a time.
   (def- solve-l-trans ((l &f64-vec) (b &f64-vec) (yt !f64-vec) (n i64) (col i64)) -> f64-vec
-    (if (fx>= col n)
-      yt
-      (solve-l-trans l b (solve-l-col-into-row l b yt n col (fx* col n) 0) n (fx+ col 1))))
+    (cond
+      ((fx>= col n) yt)
+      ((fx<= (fx+ col 4) n) (solve-l-trans l b (solve4-cols l b yt n col) n (fx+ col 4)))
+      (t (solve-l-trans l b (solve-l-col-into-row l b yt n col (fx* col n) 0) n (fx+ col 1)))))
 
   ;; Computes exact symmetric congruence L^{-1} * M * L^{-T} (used for IPM step-to-boundary).
   (def (sdp-cong-inv a) ((l-mat f64-vec) (m-mat f64-vec) (n int) (lim a)) -> (r/Result f64-vec str)

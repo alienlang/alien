@@ -1634,11 +1634,16 @@ fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
             }
         }
         118 => {
-            if ((nm == "rt_b_vec_ref") || (nm == "rt_b_vec_make")) {
+            if ((nm == "rt_b_vec_ref") ||
+                (nm == "rt_b_vec_make") ||
+                (nm == "rt_b_vecx_append") ||
+                (nm == "rt_b_vecx_push") ||
+                (nm == "rt_b_vecx_take") ||
+                (nm == "rt_b_vecx_drop")) {
                 2
-            } else if (nm == "rt_b_vec_set") {
+            } else if ((nm == "rt_b_vec_set") || (nm == "rt_b_vecx_sub")) {
                 3
-            } else if ((nm == "rt_b_vecp") || (nm == "rt_b_vec_len")) {
+            } else if ((nm == "rt_b_vecp") || (nm == "rt_b_vec_len") || (nm == "rt_b_vecx_tail")) {
                 1
             } else {
                 -1
