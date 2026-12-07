@@ -208,20 +208,9 @@
        (cons t nil))
       (t (cons t fence-state)))))
 
-;; Computes #(line-in-bench next-in-bench) for a line, supporting single-line BENCH blocks with fast '<' guard.
+;; Computes #(line-in-bench next-in-bench) for a non-fence line, ignoring inline code mentions of BENCH markers.
 (def- step-bench ((line str) (in-bench bool)) -> (vec bool)
-  (cond
-    ((fx< (bytes-find-byte line 0 60) 0) (vec in-bench in-bench))
-    ((fx< (string-find line "<!-- BENCH:" 0) 0) (vec in-bench in-bench))
-    (t
-     (let ((starts (s/contains line ":START -->"))
-           (ends (s/contains line ":END -->")))
-       (cond
-         ((and starts ends)
-          (vec t (fx> (s/last-index-of line ":START -->") (s/last-index-of line ":END -->"))))
-         (starts (vec t t))
-         (ends (vec t nil))
-         (t (vec in-bench in-bench)))))))
+  (hyg/sdh-step-bench-line line in-bench))
 
 ;; ===========================================================================
 ;; Pure Core: Markdown Inline Link Scanner

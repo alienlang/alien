@@ -3168,6 +3168,8 @@ pub fn xa_air_l_rt_builtin_lo(hn: Val) -> Val {
         vec![4, 4, "rt_ffi_write_leb128", "ffi"]
     } else if (hn == "ffi-write-zigzag") {
         vec![4, 4, "rt_ffi_write_zigzag", "ffi"]
+    } else if (hn == "ffi-write-i64-dec") {
+        vec![4, 4, "rt_ffi_write_i64_dec", "ffi"]
     } else if (hn == "ffi-write-zigzag-from") {
         vec![5, 5, "rt_ffi_write_zigzag_from", "ffi"]
     } else if (hn == "ffi-write-zigzag-array") {

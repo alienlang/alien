@@ -2619,10 +2619,12 @@ func xavAmirJtblLripP(lrip []any, r int64) bool {
 
 // Pre-step checks of `ins` outside a verified jump-table dispatch load: any other `(44 dst base idx)` load whose base
 // still holds a same-block `lea-rip` of a jump table must index inside that table's span, a rt_tail_guard
-// transfer may forward no call-clobbered dead register its tail callee reads (xav-amir-tg-clob-err), a transfer into
-// a closure body passes it a guarded closure environment in r10 (xav-amir-cfi-env-err), and a decremented fuel store
+// transfer may forward no call-clobbered dead register its tail callee reads (xav-amir-tg-clob-err), a closure body
+// is entered only through its own closure or a self transfer keeping its entry r10 (xav-amir-cfi-env-err), rt_alloc_clo
+// allocates at least the captured slots its closure body reads (xav-amir-alloc-clo-err), and a decremented fuel store
 // has the exact fuel tick shape (xav-amir-fuel-tick-err; a forged value is refused by xav-amir-cfi-sink-err). "" or why.
-// Without `cfi-p` (a function with no CFI sink, xav-amir-verify-fn) the closure-environment check cannot fire.
+// Without `cfi-p` (a function with no CFI sink, xav-amir-verify-fn) neither closure check can fire: every transfer to
+// rt_alloc_clo is a static CFI sink (xav-inst-needs-cfi-p).
 // local
 func xavAmirPreStepErr(ins []any, op int64, st XaiAmirSt, imap XaiInstVec, lrip []any, jspanMap XaiStrIntMap, rtTbls []any, fnName string, idx int64, cfiP bool) string {
 	if ((op == 44) && (!(lrip == nil))) {
@@ -2646,10 +2648,20 @@ func xavAmirPreStepErr(ins []any, op int64, st XaiAmirSt, imap XaiInstVec, lrip 
 		(!(xavCdDead(alAt(st, 13)) == 0)) &&
 		(!(alEqual(xavAmirTgClobErr(st, imap, rtTbls, fnName, idx), "")))) {
 		return xavAmirTgClobErr(st, imap, rtTbls, fnName, idx)
-	} else if (alTruthy(cfiP) &&
-		((op == 5) || (op == 6) || (op == 7) || (op == 8) || (op == 9) || (op == 59) || (op == 60)) &&
-		(!(alEqual(xavAmirCfiEnvErr(ins, st, imap, rtTbls, idx), "")))) {
-		return alCat(fnName, "@", alStr(idx), ": ", xavAmirCfiEnvErr(ins, st, imap, rtTbls, idx))
+	} else if (alTruthy(cfiP) && (((op >= 5) && (op <= 9)) || (op == 59) || (op == 60))) {
+		ce := xavAmirCfiEnvErr(ins, st, imap, rtTbls, idx, fnName)
+		if (!(alEqual(ce, ""))) {
+			return alCat(fnName, "@", alStr(idx), ": ", ce)
+		} else if (!(alEqual(func() any { if ((op == 5) || (op == 6)) { return xavI2(ins) }; return xavI1(ins) }(), "rt_alloc_clo"))) {
+			return ""
+		} else {
+			ae := xavAmirAllocCloErr(st, imap, idx, rtTbls)
+			if alEqual(ae, "") {
+				return ""
+			} else {
+				return alCat(fnName, "@", alStr(idx), ": ", ae)
+			}
+		}
 	} else if ((op == 71) &&
 		alEqual(xavI1(ins), 328) &&
 		alTruthy(xavCfiHasP(alAt(st, 15), 48, xavI2(ins))) &&
@@ -3336,7 +3348,14 @@ func xavAmirWlLoop(wl XaiIntList, nb int64, bmap XaiBlkVec, imap XaiInstVec, lli
 						}
 					}
 				}()
-				okP, is2, wl2, errP := func() any { if ((!((need & 4) == 0)) && (!alTruthy(xavAmirEntryEdgesOkP(allEdges)))) { return alValues(nil, inStates, rem, alCat(fnName, "@", alStr(alWrap((e - 1))), ": jump back to the entry of a function that reads r10 as its closure", " environment with an r10 that is not a guarded closure (or is a static closure record)")) }; return xavAmirPropEdges(allEdges, inStates, rem, fnName) }()
+				okP, is2, wl2, errP := func() any {
+	ee := func() any { if ((need & 4) == 0) { return "" }; return xavAmirEntryEdgesErr(allEdges) }()
+	if alEqual(ee, "") {
+		return xavAmirPropEdges(allEdges, inStates, rem, fnName)
+	} else {
+		return alValues(nil, inStates, rem, alCat(fnName, "@", alStr(alWrap((e - 1))), ": ", ee))
+	}
+}()
 				if (okP == nil) {
 					return alValues(nil, errP)
 				} else {
@@ -3487,7 +3506,9 @@ func xavAmirFnBoundsErr(fent any, ll any, fnEntries XaiStrSet, codeLbls XaiStrSe
 // or that materializes a refused static closure record (xav-sclo-roots, slot 11 value its diagnostic) is rejected
 // once its body verifies (a body error is reported first). The closure CFI words are tracked only when the function has a CFI sink: a static one
 // (xav-inst-needs-cfi-p) or a direct transfer into an r10-reading closure body (rt-tbls slot 10); any other function
-// runs with the fail-closed constant CFI slots of xav-amir-mk-st, which no check consults.
+// runs with the fail-closed constant CFI slots of xav-amir-mk-st, which no check consults. A tracked function starts
+// with r10 a guarded closure, and an r10 reader with the EN mark that it is the very closure it was entered with
+// (xav-cfe-en-p; only a reader's self transfers consult it).
 func xavAmirVerifyFn(fent any, fnEntries XaiStrSet, rtTbls []any, codeLbls XaiStrSet) (any, any, any) {
 	flen := func() any { if pairp(fent) { return xavListLen(fent) }; return -1 }()
 	if (!((flen == 5) || (flen == 6))) {
@@ -3507,14 +3528,16 @@ func xavAmirVerifyFn(fent any, fnEntries XaiStrSet, rtTbls []any, codeLbls XaiSt
 		cd0 := func() any { if alTruthy(needPtr60) { return 72057594037927936 }; return 0 }()
 		cfiP := ((!(nth(8, idxRes) == nil)) || alHas(xavRtTbl(rtTbls, 10, map[any]any{}), fnName))
 		rootV := alMapGetOr(xavRtTbl(rtTbls, 11, map[any]any{}), fnName, nil)
-		need := ((func() any { if alTruthy(nth(6, idxRes)) { return 1 }; return 0 }() | func() any { if alTruthy(cfiP) { return 2 }; return 0 }()) | func() any { if alTruthy(xavAmirEnvReaderP(fnName, rtTbls)) { return 4 }; return 0 }())
+		readerP := xavAmirEnvReaderP(fnName, rtTbls)
+		need := ((func() any { if alTruthy(nth(6, idxRes)) { return 1 }; return 0 }() | func() any { if alTruthy(cfiP) { return 2 }; return 0 }()) | func() any { if alTruthy(readerP) { return 4 }; return 0 }())
 		in0 := alPut(map[any]any{}, 0, func() any {
 			if alTruthy(cfiP) {
-				return xavAmirStCfi(
+				return xavAmirStCfie(
 					xavAmirMkSt(0, 0, 0, 4096, 0, 1515543125, 0, nil, 0, 0, map[any]any{}, map[any]any{}, 0, cd0),
 					2049,
 					1024,
 					nil,
+					func() any { if alTruthy(readerP) { return 4294967296 }; return 0 }(),
 				)
 			} else {
 				return xavAmirMkSt(0, 0, 0, 4096, 0, 1515543125, 0, nil, 0, 0, map[any]any{}, map[any]any{}, 0, cd0)
@@ -3835,7 +3858,7 @@ func xavVerifyAirFormRt(form any, rtTbls []any) any {
 				} else {
 					fnEntries := xavAmirCollectEntries(mirFns, map[any]any{})
 					strictP := xavRtStrictUnprivP(rtTbls)
-					bErr, fnAmasks, fnMvmin, icache, envCallers, envRoots := func() any { if ((mirFns == nil) || (!(dupErr == nil))) { return alValues(nil, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}) }; return xavAmirComputeInterproc(mirFns, llmaps, []any{fnEntries, codeLbls, strictP}) }()
+					bErr, fnAmasks, fnMvmin, icache, envCallers, envRoots, envExt := func() any { if ((mirFns == nil) || (!(dupErr == nil))) { return alValues(nil, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}) }; return xavAmirComputeInterproc(mirFns, llmaps, []any{fnEntries, codeLbls, strictP}) }()
 					mirNhr := func() any { if ((!(mirFns == nil)) && (dupErr == nil) && (bErr == nil)) { return xavAmirComputeNhrSet(mirFns, nth(0, rtTbls)) }; return map[any]any{} }()
 					okM, msgM, mFns, mInsts := func() any {
 	if (mirFns == nil) {
@@ -3861,6 +3884,7 @@ func xavVerifyAirFormRt(form any, rtTbls []any) any {
 				icache,
 				envCallers,
 				envRoots,
+				envExt,
 			},
 			codeLbls,
 			0,

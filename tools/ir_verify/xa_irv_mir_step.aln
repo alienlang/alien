@@ -1223,10 +1223,12 @@
 
 ;; Pre-step checks of `ins` outside a verified jump-table dispatch load: any other `(44 dst base idx)` load whose base
 ;; still holds a same-block `lea-rip` of a jump table must index inside that table's span, a rt_tail_guard
-;; transfer may forward no call-clobbered dead register its tail callee reads (xav-amir-tg-clob-err), a transfer into
-;; a closure body passes it a guarded closure environment in r10 (xav-amir-cfi-env-err), and a decremented fuel store
+;; transfer may forward no call-clobbered dead register its tail callee reads (xav-amir-tg-clob-err), a closure body
+;; is entered only through its own closure or a self transfer keeping its entry r10 (xav-amir-cfi-env-err), rt_alloc_clo
+;; allocates at least the captured slots its closure body reads (xav-amir-alloc-clo-err), and a decremented fuel store
 ;; has the exact fuel tick shape (xav-amir-fuel-tick-err; a forged value is refused by xav-amir-cfi-sink-err). "" or why.
-;; Without `cfi-p` (a function with no CFI sink, xav-amir-verify-fn) the closure-environment check cannot fire.
+;; Without `cfi-p` (a function with no CFI sink, xav-amir-verify-fn) neither closure check can fire: every transfer to
+;; rt_alloc_clo is a static CFI sink (xav-inst-needs-cfi-p).
 (def- xav-amir-pre-step-err ((ins list) (op i64) (st xai-amir-st) (imap xai-inst-vec) (lrip list)
                              (jspan-map xai-str-int-map) (rt-tbls list) (fn-name str) (idx i64) (cfi-p bool)) -> str
   (cond
@@ -1245,9 +1247,12 @@
           (not (fx= (xav-cd-dead (at st 13)) 0))
           (not (equal (xav-amir-tg-clob-err st imap rt-tbls fn-name idx) "")))
      (xav-amir-tg-clob-err st imap rt-tbls fn-name idx))
-    ((and cfi-p (or (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 59) (fx= op 60))
-          (not (equal (xav-amir-cfi-env-err ins st imap rt-tbls idx) "")))
-     (cat fn-name "@" (str idx) ": " (xav-amir-cfi-env-err ins st imap rt-tbls idx)))
+    ((and cfi-p (or (and (fx>= op 5) (fx<= op 9)) (fx= op 59) (fx= op 60)))
+     (let ((ce (xav-amir-cfi-env-err ins st imap rt-tbls idx fn-name)))
+       (cond
+         ((not (equal ce "")) (cat fn-name "@" (str idx) ": " ce))
+         ((not (equal (if (or (fx= op 5) (fx= op 6)) (xav-i2 ins) (xav-i1 ins)) "rt_alloc_clo")) "")
+         (t (let ((ae (xav-amir-alloc-clo-err st imap idx rt-tbls))) (if (equal ae "") "" (cat fn-name "@" (str idx) ": " ae)))))))
     ((and (fx= op 71) (equal (xav-i1 ins) 328) (xav-cfi-has-p (at st 15) 48 (xav-i2 ins))
           (not (equal (xav-amir-fuel-tick-err ins imap idx) "")))
      (cat fn-name "@" (str idx) ": " (xav-amir-fuel-tick-err ins imap idx)))
@@ -1622,11 +1627,10 @@
                                           (xav-amir-mark-facts ce1 cb-blk (list (cons 34 'cbound)) nil))))
                               (if (null cedges) ce2 (xav-append-fast ce2 cedges))))))
                    (bind (ok-p is2 wl2 err-p)
-                     (if (and (not (fx= (fxand need 4) 0)) (not (xav-amir-entry-edges-ok-p all-edges)))
-                       (values nil in-states rem
-                         (cat fn-name "@" (str (fx- e 1)) ": jump back to the entry of a function that reads r10 as its closure"
-                              " environment with an r10 that is not a guarded closure (or is a static closure record)"))
-                       (xav-amir-prop-edges all-edges in-states rem fn-name))
+                     (let ((ee (if (fx= (fxand need 4) 0) "" (xav-amir-entry-edges-err all-edges))))
+                       (if (equal ee "")
+                         (xav-amir-prop-edges all-edges in-states rem fn-name)
+                         (values nil in-states rem (cat fn-name "@" (str (fx- e 1)) ": " ee))))
                      (if (null ok-p)
                        (values nil err-p)
                        (xav-amir-wl-loop wl2 nb bmap imap llist l2b is2 fn-name meta-ngc rt-tbls code-lbls has-jtbl-meta
@@ -1689,7 +1693,9 @@
 ;; or that materializes a refused static closure record (xav-sclo-roots, slot 11 value its diagnostic) is rejected
 ;; once its body verifies (a body error is reported first). The closure CFI words are tracked only when the function has a CFI sink: a static one
 ;; (xav-inst-needs-cfi-p) or a direct transfer into an r10-reading closure body (rt-tbls slot 10); any other function
-;; runs with the fail-closed constant CFI slots of xav-amir-mk-st, which no check consults.
+;; runs with the fail-closed constant CFI slots of xav-amir-mk-st, which no check consults. A tracked function starts
+;; with r10 a guarded closure, and an r10 reader with the EN mark that it is the very closure it was entered with
+;; (xav-cfe-en-p; only a reader's self transfers consult it).
 (def xav-amir-verify-fn (fent (fn-entries xai-str-set) (rt-tbls list) (code-lbls xai-str-set))
   (let ((flen (if (pairp fent) (xav-list-len fent) -1)))
     (if (not (or (fx= flen 5) (fx= flen 6)))
@@ -1708,10 +1714,11 @@
              (cd0 (if need-ptr60 72057594037927936 0))
              (cfi-p (or (not (null (nth 8 idx-res))) (has (xav-rt-tbl rt-tbls 10 (map)) fn-name)))
              (root-v (get-or (xav-rt-tbl rt-tbls 11 (map)) fn-name nil))
-             (need (fxor (fxor (if (nth 6 idx-res) 1 0) (if cfi-p 2 0)) (if (xav-amir-env-reader-p fn-name rt-tbls) 4 0)))
+             (reader-p (xav-amir-env-reader-p fn-name rt-tbls))
+             (need (fxor (fxor (if (nth 6 idx-res) 1 0) (if cfi-p 2 0)) (if reader-p 4 0)))
              (in0 (put (map) 0 (if cfi-p
-                                 (xav-amir-st-cfi (xav-amir-mk-st 0 0 0 4096 0 1515543125 0 nil 0 0 (map) (map) 0 cd0)
-                                   2049 1024 nil)
+                                 (xav-amir-st-cfie (xav-amir-mk-st 0 0 0 4096 0 1515543125 0 nil 0 0 (map) (map) 0 cd0)
+                                   2049 1024 nil (if reader-p 4294967296 0))
                                  (xav-amir-mk-st 0 0 0 4096 0 1515543125 0 nil 0 0 (map) (map) 0 cd0)))))
         (bind (vok vmsg vn)
           (if (fx= flen 6)
@@ -1917,9 +1924,9 @@
                    (t
                     (let* ((fn-entries (xav-amir-collect-entries mir-fns (map)))
                            (strict-p (xav-rt-strict-unpriv-p rt-tbls)))
-                      (bind (b-err fn-amasks fn-mvmin icache env-callers env-roots)
+                      (bind (b-err fn-amasks fn-mvmin icache env-callers env-roots env-ext)
                         (if (or (null mir-fns) (not (null dup-err)))
-                          (values nil (map) (map) (map) (map) (map))
+                          (values nil (map) (map) (map) (map) (map) (map))
                           (xav-amir-compute-interproc mir-fns llmaps (list fn-entries code-lbls strict-p)))
                        (let ((mir-nhr (if (and (not (null mir-fns)) (null dup-err) (null b-err))
                                         (xav-amir-compute-nhr-set mir-fns (nth 0 rt-tbls))
@@ -1931,7 +1938,7 @@
                             ((not (null b-err)) (values nil b-err 0 0))
                             (t (xav-amir-verify-fns-loop mir-fns fn-entries
                                  (list (nth 0 rt-tbls) (nth 1 rt-tbls) (nth 2 rt-tbls) (nth 3 rt-tbls) (nth 4 rt-tbls)
-                                       mir-nhr strict-p fn-amasks fn-mvmin icache env-callers env-roots)
+                                       mir-nhr strict-p fn-amasks fn-mvmin icache env-callers env-roots env-ext)
                                  code-lbls 0 0)))
                           (if (null ok-m)
                             (values nil (cat "[" (str mode) " MIR] " msg-m) (fx+ nf-h nf-l) m-fns m-insts)

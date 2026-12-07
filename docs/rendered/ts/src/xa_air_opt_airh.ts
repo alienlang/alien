@@ -423,7 +423,9 @@ export function xaAirOptHRtProvenFact(rtn: unknown): unknown {
     al_equal(rtn, "rt_ffi_write_leb128") ||
     al_equal(rtn, "rt_ffi_write_zigzag") ||
     al_equal(rtn, "rt_ffi_write_zigzag_from") ||
-    al_equal(rtn, "rt_ffi_write_zigzag_array"))) {
+    al_equal(rtn, "rt_ffi_write_zigzag_array") ||
+    al_equal(rtn, "rt_ffi_write_bytes") ||
+    al_equal(rtn, "rt_ffi_write_i64_dec"))) {
     return "fix";
   } else if ((al_equal(rtn, "rt_ffi_write_i64") ||
     al_equal(rtn, "rt_ffi_write_i32") ||
@@ -2271,7 +2273,13 @@ export function xaAirOptHInlineLeafRtP(rtName: unknown): unknown {
                                                 al_equal(rtName, "rt_ffi_write_leb128") ||
                                                 (
                                                   al_equal(rtName, "rt_ffi_write_zigzag") ||
-                                                  (al_equal(rtName, "rt_ffi_write_zigzag_from") || al_equal(rtName, "rt_ffi_write_zigzag_array"))
+                                                  (
+                                                    al_equal(rtName, "rt_ffi_write_zigzag_from") ||
+                                                    (
+                                                      al_equal(rtName, "rt_ffi_write_zigzag_array") ||
+                                                      (al_equal(rtName, "rt_ffi_write_bytes") || al_equal(rtName, "rt_ffi_write_i64_dec"))
+                                                    )
+                                                  )
                                                 )
                                               )
                                             )

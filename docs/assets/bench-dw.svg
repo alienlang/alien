@@ -106,5 +106,5 @@
   <rect x="430.0" y="485.5" width="354.0" height="9.5" rx="3" fill="#475569"/>
   <rect x="430.0" y="518.0" width="354.0" height="21" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
   <text x="607.0" y="532.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">3.40x faster vs DataFusion · 5.68x vs DuckDB · 40x vs SQLite</text>
-  <text x="22" y="568.0" font-size="9.3" fill="#6e7781">Source: bench/dw/results.json · Q6 ASOF: 17.16 ms (2.88x Polars, 11x DuckDB) · Q7 ALNDW1 mmap: 3.55 ms (1.52x–2.10x Parquet)</text>
+  <text x="22" y="568.0" font-size="9.3" fill="#6e7781">Source: bench/dw/results.json · Q6 ASOF: 14.95 ms (3.31x Polars, 13x DuckDB) · Q7 ALNDW1 mmap: 3.55 ms (1.52x–2.10x Parquet)</text>
 </svg>

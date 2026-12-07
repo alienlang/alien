@@ -1,4 +1,5 @@
 build/
+/build
 ext/ml/build/
 .xao_cache/
 .build_cache/

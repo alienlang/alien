@@ -313,7 +313,7 @@
                  ("ffi_parse_i64_to" 5 "rt_ffi_parse_i64_to") ("ffi_parse_f64_to" 5 "rt_ffi_parse_f64_to")
                  ("ffi_memeq" 5 "rt_ffi_memeq") ("ffi_read_leb128_to" 5 "rt_ffi_read_leb128_to")
                  ("ffi_read_zigzag_to" 5 "rt_ffi_read_zigzag_to") ("ffi_read_zigzag_array" 5 "rt_ffi_read_zigzag_array") ("ffi_write_leb128" 4 "rt_ffi_write_leb128")
-                 ("ffi_write_zigzag" 4 "rt_ffi_write_zigzag") ("ffi_write_zigzag_from" 5 "rt_ffi_write_zigzag_from") ("ffi_write_zigzag_array" 5 "rt_ffi_write_zigzag_array")
+                 ("ffi_write_zigzag" 4 "rt_ffi_write_zigzag") ("ffi_write_zigzag_from" 5 "rt_ffi_write_zigzag_from") ("ffi_write_zigzag_array" 5 "rt_ffi_write_zigzag_array") ("ffi_write_i64_dec" 4 "rt_ffi_write_i64_dec")
                  ("ffi_read_f64_vec" 2 "rt_ffi_read_f64_vec")
                  ("ffi_read_f64_vec_into" 3 "rt_ffi_read_f64_vec_into")
                  ("ffi_write_f64_vec" 3 "rt_ffi_write_f64_vec")

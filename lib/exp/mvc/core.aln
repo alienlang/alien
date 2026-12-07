@@ -18,6 +18,8 @@
     Page make-page page-p page-items page-page page-per-page page-total page-total-pages page-next-cursor page-new
     RouteDoc make-routedoc routedoc-p routedoc-method routedoc-pattern routedoc-handler-name routedoc-auth-mode
     routedoc-format routedoc-helper-name
+    ApiFieldMeta make-apifieldmeta apifieldmeta-name apifieldmeta-ty apifieldmeta-pk apifieldmeta-expose
+    apifieldmeta-permit-create apifieldmeta-permit-update apifieldmeta-required
     RepoErr RepoErrNotFound RepoErrConflict RepoErrValidation RepoErrFenced RepoErrTimeout RepoErrDecode
     RepoErrInternal repo-err-msg)
 
@@ -204,6 +206,10 @@
     (auth-mode sym)
     (format sym)
     (helper-name str))
+
+  ;; Macro-projected API field; secret columns and internal row versions never enter this inventory.
+  (struct ApiFieldMeta (name str) (ty sym) (pk bool) (expose bool) (permit-create bool) (permit-update bool)
+    (required bool))
 
   ;; Typed repository failure (never swallowed into nil or a 404).
   (data RepoErr

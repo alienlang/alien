@@ -10321,7 +10321,8 @@ def xav_air_neg_group_44() -> list[Any]:
                             [13, 11, 7],
                             [5, "ne", ".Lw8x"],
                             [1, 10, 7],
-                            [7, "xfn_w8c_17f"],
+                            [2, 11, 10, 4],
+                            [60, 11],
                             [0, ".Lw8x"],
                             [21]
                         ]
@@ -10364,7 +10365,8 @@ def xav_air_neg_group_44() -> list[Any]:
                             [13, 11, 7],
                             [5, "ne", ".Lw8x"],
                             [1, 10, 7],
-                            [7, "xfn_w8c_23f"],
+                            [2, 11, 10, 4],
+                            [60, 11],
                             [0, ".Lw8x"],
                             [21]
                         ]
@@ -10414,36 +10416,8 @@ def xav_air_neg_group_44() -> list[Any]:
                 None,
                 None,
                 [
-                    [
-                        "xfn_w8c_19a",
-                        0,
-                        80,
-                        True,
-                        [
-                            [0, "xfn_w8c_19a"],
-                            [2, 0, 10, 36],
-                            [10, 0, 0],
-                            [5, "e", ".Lw8a"],
-                            [7, "xfn_w8c_19b"],
-                            [0, ".Lw8a"],
-                            [21]
-                        ]
-                    ],
-                    [
-                        "xfn_w8c_19b",
-                        0,
-                        80,
-                        True,
-                        [
-                            [0, "xfn_w8c_19b"],
-                            [2, 0, 10, 36],
-                            [10, 0, 0],
-                            [5, "e", ".Lw8b"],
-                            [7, "xfn_w8c_19a"],
-                            [0, ".Lw8b"],
-                            [21]
-                        ]
-                    ]
+                    ["xfn_w8c_19a", 0, 80, True, [[0, "xfn_w8c_19a"], [2, 0, 10, 36], [15, 1, "xfn_w8c_19b"], [21]]],
+                    ["xfn_w8c_19b", 0, 80, True, [[0, "xfn_w8c_19b"], [2, 0, 10, 36], [15, 1, "xfn_w8c_19a"], [21]]]
                 ]
             ]
         ),
@@ -10460,47 +10434,16 @@ def xav_air_neg_group_44() -> list[Any]:
                         0,
                         80,
                         True,
-                        [
-                            [0, "xfn___air_top_init"],
-                            [2, 0, 10, 36],
-                            [10, 0, 0],
-                            [5, "e", ".Lw8a"],
-                            [7, "xfn_w8c_20b"],
-                            [0, ".Lw8a"],
-                            [21]
-                        ]
+                        [[0, "xfn___air_top_init"], [2, 0, 10, 36], [15, 1, "xfn_w8c_20b"], [21]]
                     ],
                     [
                         "xfn_w8c_20b",
                         0,
                         80,
                         True,
-                        [
-                            [0, "xfn_w8c_20b"],
-                            [2, 0, 10, 36],
-                            [10, 0, 0],
-                            [5, "e", ".Lw8b"],
-                            [7, "xfn___air_top_init"],
-                            [0, ".Lw8b"],
-                            [21]
-                        ]
+                        [[0, "xfn_w8c_20b"], [2, 0, 10, 36], [15, 1, "xfn___air_top_init"], [21]]
                     ],
-                    [
-                        "xfn_w8c_20",
-                        0,
-                        80,
-                        True,
-                        [
-                            [0, "xfn_w8c_20"],
-                            [14, 11, 7, -4],
-                            [13, 11, 7],
-                            [5, "ne", ".Lw8x"],
-                            [1, 10, 7],
-                            [7, "xfn_w8c_20b"],
-                            [0, ".Lw8x"],
-                            [21]
-                        ]
-                    ]
+                    ["xfn_w8c_20", 0, 80, True, [[0, "xfn_w8c_20"], [15, 0, "xfn_w8c_20b"], [21]]]
                 ]
             ]
         ),
@@ -10865,7 +10808,8 @@ def xav_air_negative_tests():
             xav_air_neg_group_45(),
             xav_air_neg_group_46(),
             xav_air_neg_group_47(),
-            xav_air_negative_tests_r67_tc216()
+            xav_air_negative_tests_r67_tc216(),
+            xav_air_neg_group_48()
         ],
         None
     )

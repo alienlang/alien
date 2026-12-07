@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 126 fns, 0 structs | 5 effectful]
+// [Alien pure view (go) | 128 fns, 0 structs | 5 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2664,37 +2664,123 @@ func xclVexBuild(n int64, f int64, mr any, o int64, l int64, v int64, wq int64, 
 	}
 }
 
-// EVEX (62 at q): only the register-form VL <= 256 unmasked immediate shift / rotate group 0F 72 (vprold, vprord,
-// vpsrld, vpsrad, vpslld) is modeled; everything else fails closed.
+// EVEX (62 at q): unmasked, no broadcast / rounding, L'L <= 2 (xmm, ymm, zmm) and registers 0..31; the high key of a
+// vector register covers all of its bits above 127. Only the opcodes of `xcl-evex-form` are modeled (fail closed).
 func xclX86Evex(code string, p0 int64, q int64, end int64) any {
-	if (alWrap((q + 6)) >= end) {
+	if (alWrap((q + 5)) >= end) {
 		return xclBad(0, "truncated")
 	} else {
 		e0 := alAt(code, alWrap((q + 1)))
 		e1 := alAt(code, alWrap((q + 2)))
 		e2 := alAt(code, alWrap((q + 3)))
-		o := alAt(code, alWrap((q + 4)))
-		m := alAt(code, alWrap((q + 5)))
+		w := alShr(e1, 7)
 		ll := (alShr(e2, 5) & 3)
-		ext := (alShr(m, 3) & 7)
-		dst := (((alShr(e1, 3) & 15) ^ 15) | func() any { if ((e2 & 8) == 0) { return 16 }; return 0 }())
-		src := ((m & 7) | (func() any { if ((e0 & 32) == 0) { return 8 }; return 0 }() | func() any { if ((e0 & 64) == 0) { return 16 }; return 0 }()))
-		l := func() any { if (ll == 1) { return 1 }; return 0 }()
-		n := alWrap((alWrap((q - p0)) + 7))
-		if (((e0 & 15) == 1) &&
-			((e1 & 7) == 5) &&
-			((e2 & 151) == 0) &&
-			(ll <= 1) &&
-			(o == 114) &&
-			(alShr(m, 6) == 3) &&
-			alTruthy(member(ext, []any{0, 1, 2, 4, 6}))) {
-			return vecSet(
-				xclIns(n, 0, xclVk(dst, l), xclVk(src, l), nil, -1, "evex shift/rotate"),
-				8,
-				func() any { if (l == 1) { return nil }; return []any{alWrap((48 + dst))} }(),
+		v := (((alShr(e1, 3) & 15) ^ 15) | func() any { if ((e2 & 8) == 0) { return 16 }; return 0 }())
+		rx := (320 | (alWrap(alShl(w, 3)) | (func() any { if ((e0 & 128) == 0) { return 4 }; return 0 }() | (func() any { if ((e0 & 64) == 0) { return 2 }; return 0 }() | func() any { if ((e0 & 32) == 0) { return 1 }; return 0 }()))))
+		if ((!((e0 & 12) == 0)) || ((e1 & 4) == 0) || (!((e2 & 151) == 0)) || (ll > 2)) {
+			return xclBad(
+				alWrap((alWrap((q - p0)) + 5)),
+				"unmodeled EVEX instruction (masking, broadcast, rounding or reserved bits)",
 			)
 		} else {
-			return xclBad(alWrap((alWrap((q - p0)) + 5)), "unmodeled EVEX instruction")
+			return xclEvexOp(code, p0, alWrap((q + 4)), end, rx, (e0 & 3), (e1 & 3), ll, v, e0)
+		}
+	}
+}
+
+// EVEX operand form of (map, pp, opcode) as in `xcl-vex-form` (1 rvm, 2 rm, 3 vmi shift, 4 mr) and the memory operand
+// size for vector length ll: (pair form size), form 0 = unmodeled. Full-vector operands have size 16 << ll; the
+// 128 / 256-bit broadcast, insert and extract forms have their fixed tuple size.
+func xclEvexForm(mm int64, pp int64, o int64, ll int64) struct{ Head int64; Tail int64 } {
+	fv := alWrap(alShl(16, ll))
+	if ((mm == 1) && (pp == 1)) {
+		if alTruthy(member(o, []any{239, 254, 212, 219, 235, 223, 108, 109, 98, 106, 244, 250, 251})) {
+			return struct{ Head int64; Tail int64 }{Head: 1, Tail: fv}
+		} else if ((o == 111) || (o == 112)) {
+			return struct{ Head int64; Tail int64 }{Head: 2, Tail: fv}
+		} else if alTruthy(member(o, []any{113, 114, 115})) {
+			return struct{ Head int64; Tail int64 }{Head: 3, Tail: fv}
+		} else if (o == 127) {
+			return struct{ Head int64; Tail int64 }{Head: 4, Tail: fv}
+		} else {
+			return struct{ Head int64; Tail int64 }{Head: 0, Tail: 0}
+		}
+	} else if ((mm == 1) && (pp == 2)) {
+		if (o == 111) {
+			return struct{ Head int64; Tail int64 }{Head: 2, Tail: fv}
+		} else if (o == 127) {
+			return struct{ Head int64; Tail int64 }{Head: 4, Tail: fv}
+		} else {
+			return struct{ Head int64; Tail int64 }{Head: 0, Tail: 0}
+		}
+	} else if ((mm == 2) && (pp == 1)) {
+		if alTruthy(member(o, []any{0, 220, 221, 222, 223, 64})) {
+			return struct{ Head int64; Tail int64 }{Head: 1, Tail: fv}
+		} else if ((o == 90) && (ll > 0)) {
+			return struct{ Head int64; Tail int64 }{Head: 2, Tail: 16}
+		} else {
+			return struct{ Head int64; Tail int64 }{Head: 0, Tail: 0}
+		}
+	} else if ((mm == 3) && (pp == 1)) {
+		if alTruthy(member(o, []any{68, 37, 67, 3, 15})) {
+			return struct{ Head int64; Tail int64 }{Head: 1, Tail: fv}
+		} else if (o == 56) {
+			return struct{ Head int64; Tail int64 }{Head: 1, Tail: 16}
+		} else if (o == 58) {
+			return struct{ Head int64; Tail int64 }{Head: 1, Tail: 32}
+		} else if (o == 57) {
+			return struct{ Head int64; Tail int64 }{Head: 4, Tail: 16}
+		} else if (o == 59) {
+			return struct{ Head int64; Tail int64 }{Head: 4, Tail: 32}
+		} else {
+			return struct{ Head int64; Tail int64 }{Head: 0, Tail: 0}
+		}
+	} else {
+		return struct{ Head int64; Tail int64 }{Head: 0, Tail: 0}
+	}
+}
+
+// EVEX instruction at opcode byte q: extend ModRM.reg by EVEX.R' and a register rm by EVEX.X, scale a disp8 by the
+// memory operand size, build through `xcl-vex-build`, then set the exact memory width; vpternlog also reads its
+// destination.
+func xclEvexOp(code string, p0 int64, q int64, end int64, rx int64, mm int64, pp int64, ll int64, v int64, e0 int64) any {
+	o := alAt(code, q)
+	n1 := alWrap((alWrap((q - p0)) + 1))
+	fs := xclEvexForm(mm, pp, o, ll)
+	f := alHead(fs)
+	nm := alTail(fs)
+	mr0 := xclModrm(code, alWrap((q + 1)), end, rx)
+	if ((f == 0) || (mr0 == nil) || ((mm == 2) && (o == 90) && (alAt(mr0, 1) == 3))) {
+		return xclBad(n1, alCat("unmodeled EVEX opcode map ", alStr(mm), " 0x", xclHex(o)))
+	} else {
+		r3 := (alAt(mr0, 1) == 3)
+		m0 := alAt(mr0, 4)
+		l := func() any { if (ll > 0) { return 1 }; return 0 }()
+		g := (alAt(mr0, 2) | func() any { if ((e0 & 16) == 0) { return 16 }; return 0 }())
+		e := func() any { if alTruthy(r3) { return (alAt(mr0, 3) | func() any { if ((e0 & 64) == 0) { return 16 }; return 0 }()) }; return alAt(mr0, 3) }()
+		mem := func() any { if ((!alTruthy(r3)) && (alAt(mr0, 1) == 1)) { return vecSet(m0, 2, alWrap((alAt(m0, 2) * nm))) }; return m0 }()
+		isz := func() any { if ((mm == 3) || ((mm == 1) && (o >= 112) && (o <= 115))) { return 1 }; return 0 }()
+		n := alWrap((n1 + alWrap((alAt(mr0, 0) + isz))))
+		if (alWrap((p0 + n)) > end) {
+			return xclBad(0, "truncated")
+		} else {
+			ins := xclVexBuild(
+				n,
+				f,
+				[]any{alAt(mr0, 0), alAt(mr0, 1), g, e, mem},
+				o,
+				l,
+				v,
+				4,
+				((f == 1) && (mm == 1) && (o == 239)),
+			)
+			im := alAt(ins, 4)
+			ins1 := func() any { if (im == nil) { return ins }; return vecSet(ins, 4, xclMemw(im, nm, alAt(im, 4))) }()
+			if ((mm == 3) && (o == 37)) {
+				return vecSet(ins1, 3, xavAppendFast(xclVk(g, l), alAt(ins1, 3)))
+			} else {
+				return ins1
+			}
 		}
 	}
 }

@@ -3214,6 +3214,8 @@ function xaAirLRtBuiltinLo(hn) {
     return [4n, 4n, "rt_ffi_write_leb128", "ffi"];
   } else if (al_equal(hn, "ffi-write-zigzag")) {
     return [4n, 4n, "rt_ffi_write_zigzag", "ffi"];
+  } else if (al_equal(hn, "ffi-write-i64-dec")) {
+    return [4n, 4n, "rt_ffi_write_i64_dec", "ffi"];
   } else if (al_equal(hn, "ffi-write-zigzag-from")) {
     return [5n, 5n, "rt_ffi_write_zigzag_from", "ffi"];
   } else if (al_equal(hn, "ffi-write-zigzag-array")) {

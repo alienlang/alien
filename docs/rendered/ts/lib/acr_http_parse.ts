@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 111 fns, 2 structs | 22 effectful]
+// [Alien pure view (ts) | 110 fns, 2 structs | 22 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 type AlRecord<T> = ReadonlyMap<symbol, T[keyof T]>;
@@ -108,28 +108,19 @@ export namespace acr_http_parse {
   export function TlsBufTooLarge(conn: tls.Tlsconnection, detail: string): TlsBufRes { return { tag: "TlsBufTooLarge", conn, detail }; }
   export function TlsBufErr(conn: tls.Tlsconnection, detail: string): TlsBufRes { return { tag: "TlsBufErr", conn, detail }; }
 
-  /** Returns t if ASCII byte b is HTTP optional whitespace (SP, HTAB, CR, LF). */
-  // local
-  function owsByteP(b: bigint): boolean {
-    return (
-      al_bool((b === 32n)) ||
-      (al_bool((b === 9n)) || (al_bool((b === 13n)) || al_bool((b === 10n))))
-    );
-  }
-
   /** Lowercase field bytes without building and concatenating intermediate lists of chunks. */
   // local
   function asciiLower(s: string): string {
     return bytesAsciiDowncase(s);
   }
 
-  /** Advances index i past leading HTTP optional whitespace (ows-byte-p, tested inline: any byte above SP stops). */
+  /** Advances index i past leading HTTP optional whitespace (SP, HTAB, CR, LF; any byte above SP stops at once). */
   // local
   function trimLeftIdx(s: string, i: bigint, n: bigint): bigint {
     if (((i >= n) ||
       al_truthy((() => {
         const b = al_at(s, i);
-        return (al_bool((b > 32n)) || al_bool((!al_truthy(owsByteP(b)))));
+        return (al_bool((b > 32n)) || al_bool((!((b === 32n) || (b === 9n) || (b === 13n) || (b === 10n)))));
       })()))) {
       return i;
     } else {
@@ -137,13 +128,13 @@ export namespace acr_http_parse {
     }
   }
 
-  /** Retreats index hi past trailing HTTP optional whitespace (ows-byte-p, tested inline as in trim-left-idx). */
+  /** Retreats index hi past trailing HTTP optional whitespace, the bytes trim-left-idx skips. */
   // local
   function trimRightIdx(s: string, lo: bigint, hi: bigint): bigint {
     if (((hi <= lo) ||
       al_truthy((() => {
         const b = al_at(s, al_wrap((hi - 1n)));
-        return (al_bool((b > 32n)) || al_bool((!al_truthy(owsByteP(b)))));
+        return (al_bool((b > 32n)) || al_bool((!((b === 32n) || (b === 9n) || (b === 13n) || (b === 10n)))));
       })()))) {
       return hi;
     } else {

@@ -60,7 +60,7 @@
     (check "stream" (and (fx= (car r4) 200) (equal (cdr r4) "abbccc")))
     (check "404" (fx= (car r5) 404))
     (check "stop" (http/acr-http-stop srv))
-    (let* ((sp (sup/start-supervisor-opts 'one-for-one (list (list 'kid crash-child nil)) 3 10))
+    (let* ((sp (sup/start-supervisor-typed-opts 'one-for-one (list (sup/acr-child-spec 'kid crash-child)) 3 10))
            (kids (recv-match ((list 'sup-ready p ks) :when (equal p sp) ks) ((:after 5000) nil)))
            (kid (if (pairp kids) (nth 1 (car kids)) nil)))
       (check "supervisor ready" (pidp kid))

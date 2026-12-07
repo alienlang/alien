@@ -4231,7 +4231,9 @@ xa_air_ffi_nogc_p(Nm) ->
         (Nm =:= "rt_ffi_write_leb128") orelse
         (Nm =:= "rt_ffi_write_zigzag") orelse
         (Nm =:= "rt_ffi_write_zigzag_from") orelse
-        (Nm =:= "rt_ffi_write_zigzag_array")).
+        (Nm =:= "rt_ffi_write_zigzag_array") orelse
+        (Nm =:= "rt_ffi_write_bytes") orelse
+        (Nm =:= "rt_ffi_write_i64_dec")).
 
 %% Alien semantics helpers
 
