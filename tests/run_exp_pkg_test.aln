@@ -1177,9 +1177,12 @@
               "--bin" (sh/path-join tmp-dir (cat (car mods) "_core")))
         nil nil tally))))
 
-;; Pure tests/crypto/ suites (name file marker): scalar25519, ML-KEM, ML-DSA, SLH-DSA/HPKE, and webauth JWKS.
+;; Pure tests/crypto/ suites (name file marker): scalar25519, ML-KEM, ML-DSA, SLH-DSA/HPKE, webauth JWKS, and the
+;; Wycheproof-derived classical corpus and ACVP-style PQC known-answer suites.
 (def- crypto-suites ()
   (list (list "crypto_scalar25519" "tests/crypto/scalar25519_test.aln" "ALL_TESTS_PASSED")
+        (list "crypto_wycheproof_corpus" "tests/crypto/wycheproof_corpus_test.aln" "ALL_TESTS_PASSED")
+        (list "crypto_acvp_pqc_kat" "tests/crypto/acvp_pqc_kat_test.aln" "ALL_TESTS_PASSED")
         (list "crypto_pqc_mlkem" "tests/crypto/pqc_mlkem_test.aln" "ALL_TESTS_PASSED")
         (list "crypto_pqc_mldsa" "tests/crypto/pqc_mldsa_test.aln" "PASS: ML-DSA functional regressions")
         (list "crypto_pqc_slhdsa_hpke" "tests/crypto/pqc_slhdsa_hpke_test.aln" "ALL_TESTS_PASSED")
