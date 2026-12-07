@@ -1,0 +1,516 @@
+;;; lib/browser/cors.aln -- Pure WHATWG Fetch CORS, Preflight & Cross-Origin-Resource-Policy (CORP) Gate
+;;; 100% pure (--caps none --strict-types), zero !dyn.
+;;; Enforces:
+;;;   1. Strict Same-Origin Policy & Fetch modes (CORS-SAME-ORIGIN, CORS-NO-CORS, CORS-CORS).
+;;;   2. Safelisted method & header classification + mandatory OPTIONS preflight gating.
+;;;   3. Credentialed cross-origin protection: strictly forbids `Access-Control-Allow-Origin: *` and
+;;;      opaque `"null"` echoes when credentials are included; requires exact `ACAC: true`.
+;;;   4. Cross-Origin-Resource-Policy (`same-origin`, `same-site`, `cross-origin`, fail-closed on unknown).
+
+(module browser.cors
+  (export CORS-SAME-ORIGIN CORS-NO-CORS CORS-CORS
+          CRED-OMIT CRED-SAME-ORIGIN CRED-INCLUDE
+          CorsReq make-corsreq corsreq-p
+          corsreq-origin corsreq-target corsreq-method corsreq-headers corsreq-mode corsreq-creds
+          CorsDecision CorsAllow CorsNeedPreflight CorsDeny
+          cors-is-safelisted-method? cors-is-safelisted-header?
+          cors-send-credentials? cors-non-safelisted-headers cors-needs-preflight?
+          cors-check-request cors-check-response cors-check-preflight-response
+          corp-same-site? corp-check-response
+          sri-sha256-b64 sri-token-valid? sri-verify-bytes)
+
+  (import result :as res)
+  (import browser.sec_url :as u)
+
+  ;; Fetch CORS mode constants.
+  (def CORS-SAME-ORIGIN () -> i64 0)
+  (def CORS-NO-CORS () -> i64 1)
+  (def CORS-CORS () -> i64 2)
+
+  ;; Fetch credentials mode constants.
+  (def CRED-OMIT () -> i64 0)
+  (def CRED-SAME-ORIGIN () -> i64 1)
+  (def CRED-INCLUDE () -> i64 2)
+
+  ;; Outbound Fetch request metadata for CORS admission and preflight computation.
+  (struct CorsReq
+    (origin u/Origin)
+    (target u/Origin)
+    (method str)
+    (headers (list (pair str str)))
+    (mode i64)
+    (creds i64))
+
+  ;; Admission decision returned by `cors-check-request`.
+  (data CorsDecision
+    (CorsAllow)
+    (CorsNeedPreflight (method str) (req-headers (list str)))
+    (CorsDeny (reason str)))
+
+  ;; True when byte `b` is an ASCII space or horizontal tab.
+  (def- is-ows? ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
+
+  ;; Trim leading and trailing ASCII OWS from `s`.
+  (def- trim-lo ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (is-ows? (byte s i))) (trim-lo s (fx+ i 1) n) i))
+
+  (def- trim-hi ((s str) (lo i64) (hi i64)) -> i64
+    (if (and (fx> hi lo) (is-ows? (byte s (fx- hi 1)))) (trim-hi s lo (fx- hi 1)) hi))
+
+  (def- trim-ows ((s str)) -> str
+    (let* ((n (len s)) (lo (trim-lo s 0 n)) (hi (trim-hi s lo n)))
+      (sub s lo hi)))
+
+  ;; True when header name or HTTP method token contains only RFC 9110 tchar bytes (no CTL/CRLF/spaces).
+  (def- token-clean-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 65) (fx<= b 90))
+                (and (fx>= b 97) (fx<= b 122))
+                (and (fx>= b 48) (fx<= b 57))
+                (fx= b 45) (fx= b 95) (fx= b 46) (fx= b 33) (fx= b 35) (fx= b 36)
+                (fx= b 37) (fx= b 38) (fx= b 39) (fx= b 42) (fx= b 43) (fx= b 94)
+                (fx= b 96) (fx= b 124) (fx= b 126))
+          (token-clean-loop s (fx+ i 1) n)
+          nil))))
+
+  (def- token-clean? ((s str)) -> bool
+    (and (fx> (len s) 0) (fx<= (len s) 128) (token-clean-loop s 0 (len s))))
+
+  ;; Reject NUL, CR, LF, and ASCII control bytes in header values (permits HTAB 9 and printable 32..126).
+  (def- val-clean-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (or (fx= b 9) (and (fx>= b 32) (fx<= b 126)))
+          (val-clean-loop s (fx+ i 1) n)
+          nil))))
+
+  (def- val-clean? ((s str)) -> bool
+    (and (fx<= (len s) 4096) (val-clean-loop s 0 (len s))))
+
+  ;; Validate every request header pair against CRLF/NUL/CTL injection before CORS evaluation.
+  (def- all-headers-clean? ((hs (list (pair str str)))) -> bool
+    (cond
+      ((null hs) t)
+      ((and (token-clean? (car (car hs))) (val-clean? (cdr (car hs))))
+       (all-headers-clean? (cdr hs)))
+      (t nil)))
+
+  ;; True when `method` is a WHATWG CORS-safelisted method (exact uppercase GET, HEAD, or POST).
+  (def cors-is-safelisted-method? ((method str)) -> bool
+    (or (equal method "GET") (equal method "HEAD") (equal method "POST")))
+
+  ;; True when a CORS-safelisted header value omits unsafe punctuation bytes (`"():<>?@[\]{}`).
+  (def- safe-hdr-bytes-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (or (fx< b 32) (fx>= b 127) (fx= b 34) (fx= b 40) (fx= b 41) (fx= b 58)
+                (fx= b 60) (fx= b 62) (fx= b 63) (fx= b 64) (fx= b 91) (fx= b 92)
+                (fx= b 93) (fx= b 123) (fx= b 125))
+          nil
+          (safe-hdr-bytes-loop s (fx+ i 1) n)))))
+
+  ;; True when a `Accept-Language` / `Content-Language` value uses ONLY WHATWG Fetch allowed bytes
+  ;; (`0-9`, `A-Z`, `a-z`, space, `*`, `,`, `-`, `.`, `;`, `=`).
+  (def- lang-hdr-bytes-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 48) (fx<= b 57))
+                (and (fx>= b 65) (fx<= b 90))
+                (and (fx>= b 97) (fx<= b 122))
+                (fx= b 32) (fx= b 42) (fx= b 44) (fx= b 45) (fx= b 46) (fx= b 59) (fx= b 61))
+          (lang-hdr-bytes-loop s (fx+ i 1) n)
+          nil))))
+
+  ;; Extract MIME essence (lowercased trimmed text before first ';') from a Content-Type header value.
+  (def- mime-essence ((v str)) -> str
+    (let ((semi (bytes-find-byte v 0 59)))
+      (bytes-ascii-downcase (trim-ows (if (fx< semi 0) v (sub v 0 semi))))))
+
+  ;; True when `(name, val)` is a WHATWG CORS-safelisted request header (enforcing unsafe-byte check on Content-Type
+  ;; and strict `[0-9A-Za-z *,.;=-]` charset on Accept-Language / Content-Language).
+  (def cors-is-safelisted-header? ((name str) (val str)) -> bool
+    (let* ((ln (bytes-ascii-downcase (trim-ows name)))
+           (tv (trim-ows val)))
+      (cond
+        ((or (not (token-clean? ln)) (not (val-clean? tv)) (fx> (len tv) 128))
+         nil)
+        ((equal ln "accept") (safe-hdr-bytes-loop tv 0 (len tv)))
+        ((or (equal ln "accept-language") (equal ln "content-language"))
+         (lang-hdr-bytes-loop tv 0 (len tv)))
+        ((equal ln "content-type")
+         (and (safe-hdr-bytes-loop tv 0 (len tv))
+              (let ((ess (mime-essence tv)))
+                (or (equal ess "application/x-www-form-urlencoded")
+                    (equal ess "multipart/form-data")
+                    (equal ess "text/plain")))))
+        (t nil))))
+
+  ;; True if string `x` is already in list `xs`.
+  (def- str-in-list? ((x str) (xs (list str))) -> bool
+    (cond ((null xs) nil) ((equal x (car xs)) t) (t (str-in-list? x (cdr xs)))))
+
+  ;; Sum total trimmed byte lengths of all CORS-safelisted request headers (WHATWG Fetch 1024-byte cap).
+  (def- sum-safelisted-bytes ((hs (list (pair str str))) (acc i64)) -> i64
+    (if (null hs)
+      acc
+      (let ((k (car (car hs))) (v (cdr (car hs))))
+        (if (cors-is-safelisted-header? k v)
+          (sum-safelisted-bytes (cdr hs) (fx+ acc (len (trim-ows v))))
+          (sum-safelisted-bytes (cdr hs) acc)))))
+
+  ;; Collect deduplicated lowercased names of all non-safelisted request headers.
+  ;; Per WHATWG Fetch, when cumulative safelisted header value length exceeds 1024 bytes, EVERY header
+  ;; (including previously safelisted ones) is marked non-safelisted so preflight ACAH covers all of them.
+  (def- non-safe-hdrs-loop ((hs (list (pair str str))) (cap-exceeded? bool) (acc (list str))) -> (list str)
+    (if (null hs)
+      (reverse acc)
+      (let* ((k (car (car hs)))
+             (v (cdr (car hs)))
+             (lk (bytes-ascii-downcase (trim-ows k)))
+             (skip? (and (not cap-exceeded?) (cors-is-safelisted-header? k v))))
+        (if (or skip? (str-in-list? lk acc))
+          (non-safe-hdrs-loop (cdr hs) cap-exceeded? acc)
+          (non-safe-hdrs-loop (cdr hs) cap-exceeded? (cons lk acc))))))
+
+  ;; Return lowercased list of request header names requiring a CORS preflight check.
+  (def cors-non-safelisted-headers ((headers (list (pair str str)))) -> (list str)
+    (non-safe-hdrs-loop headers (fx> (sum-safelisted-bytes headers 0) 1024) nil))
+
+  ;; True when credentials should be sent on a request from `origin` to `target` under `creds`.
+  (def cors-send-credentials? ((origin u/Origin) (target u/Origin) (creds i64)) -> bool
+    (cond
+      ((fx= creds (CRED-OMIT)) nil)
+      ((fx= creds (CRED-SAME-ORIGIN)) (u/origin-same? origin target))
+      ((fx= creds (CRED-INCLUDE)) (not (u/origin-opaque origin)))
+      (t nil)))
+
+  ;; True when a cross-origin CORS request requires a preflight OPTIONS exchange.
+  (def cors-needs-preflight? ((req CorsReq)) -> bool
+    (and (fx= (corsreq-mode req) (CORS-CORS))
+         (not (u/origin-same? (corsreq-origin req) (corsreq-target req)))
+         (or (not (cors-is-safelisted-method? (corsreq-method req)))
+             (not (null (cors-non-safelisted-headers (corsreq-headers req)))))))
+
+  ;; Evaluate outbound request admission against CORS mode, credential policy, and preflight requirements.
+  (def cors-check-request ((req CorsReq)) -> CorsDecision
+    (let* ((orig (corsreq-origin req))
+           (targ (corsreq-target req))
+           (meth (corsreq-method req))
+           (hdrs (corsreq-headers req))
+           (mode (corsreq-mode req))
+           (creds (corsreq-creds req)))
+      (cond
+        ((not (token-clean? meth)) (CorsDeny "ERR_CORS_METHOD: invalid HTTP method token"))
+        ((not (all-headers-clean? hdrs)) (CorsDeny "ERR_CORS_HEADER: control byte or CRLF in request header"))
+        ((not (or (fx= creds (CRED-OMIT)) (fx= creds (CRED-SAME-ORIGIN)) (fx= creds (CRED-INCLUDE))))
+         (CorsDeny "ERR_CORS_CREDS: unknown credentials mode"))
+        ((and (fx= creds (CRED-INCLUDE)) (u/origin-opaque orig))
+         (CorsDeny "ERR_CORS_OPAQUE_CREDS: opaque origin cannot make credentialed fetch"))
+        ((u/origin-same? orig targ) (CorsAllow))
+        ((fx= mode (CORS-SAME-ORIGIN))
+         (CorsDeny "ERR_CORS_SAME_ORIGIN: cross-origin request blocked in same-origin mode"))
+        ((fx= mode (CORS-NO-CORS))
+         (if (and (cors-is-safelisted-method? meth) (null (cors-non-safelisted-headers hdrs)))
+           (CorsAllow)
+           (CorsDeny "ERR_CORS_NO_CORS: non-safelisted method or header forbidden in no-cors mode")))
+        ((fx= mode (CORS-CORS))
+         (let ((ns (cors-non-safelisted-headers hdrs)))
+           (if (or (not (cors-is-safelisted-method? meth)) (not (null ns)))
+             (CorsNeedPreflight meth ns)
+             (CorsAllow))))
+        (t (CorsDeny "ERR_CORS_MODE: unknown CORS mode")))))
+
+  ;; Scan map keys case-insensitively when exact lowercase key lookup misses (never fails open on mixed-case maps!).
+  (def- hdr-scan-ci ((hdrs (map str str)) (ks (list str)) (key-lower str)) -> str
+    (if (null ks)
+      ""
+      (let ((k (car ks)))
+        (if (equal (bytes-ascii-downcase k) key-lower)
+          (trim-ows (get hdrs k))
+          (hdr-scan-ci hdrs (cdr ks) key-lower)))))
+
+  ;; True case-insensitive header lookup over any response header map.
+  (def- hdr-get-ci ((hdrs (map str str)) (key-lower str)) -> str
+    (if (has hdrs key-lower)
+      (trim-ows (get hdrs key-lower))
+      (hdr-scan-ci hdrs (map-keys hdrs) key-lower)))
+
+  ;; Split comma-separated CORS list header into trimmed tokens (optionally lowercased).
+  (def- split-csv-loop ((s str) (i i64) (n i64) (down? bool) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      (reverse acc)
+      (let* ((c (bytes-find-byte s i 44))
+             (e (if (fx< c 0) n c))
+             (tok0 (trim-ows (sub s i e)))
+             (tok (if down? (bytes-ascii-downcase tok0) tok0))
+             (next-i (if (fx< c 0) n (fx+ c 1))))
+        (split-csv-loop s next-i n down? (if (fx> (len tok) 0) (cons tok acc) acc)))))
+
+  ;; Validate `Access-Control-Allow-Origin` and `Access-Control-Allow-Credentials` on a cross-origin response.
+  ;; Strictly forbids `ACAO: *` whenever credentials mode is CRED-INCLUDE (or credentials are sent) and
+  ;; rejects opaque `"null"` reflections fail-closed.
+  (def cors-check-response ((req CorsReq) (resp-hdrs (map str str))) -> (res/Result bool str)
+    (let* ((orig (corsreq-origin req))
+           (targ (corsreq-target req))
+           (mode (corsreq-mode req))
+           (creds (corsreq-creds req))
+           (cred-incl? (or (fx= creds (CRED-INCLUDE)) (cors-send-credentials? orig targ creds))))
+      (cond
+        ((u/origin-same? orig targ) (res/Ok t))
+        ((fx= mode (CORS-SAME-ORIGIN))
+         (res/Err "ERR_CORS_SAME_ORIGIN: cross-origin response blocked"))
+        ((fx= mode (CORS-NO-CORS))
+         (res/Err "ERR_CORS_OPAQUE_RESPONSE: no-cors cross-origin response body is opaque"))
+        ((not (fx= mode (CORS-CORS)))
+         (res/Err "ERR_CORS_MODE: unknown CORS mode"))
+        (t
+         (let ((acao (hdr-get-ci resp-hdrs "access-control-allow-origin"))
+               (acac (hdr-get-ci resp-hdrs "access-control-allow-credentials")))
+           (cond
+             ((fx= (len acao) 0) (res/Err "ERR_CORS_ACAO: missing Access-Control-Allow-Origin header"))
+             ((not (val-clean? acao)) (res/Err "ERR_CORS_ACAO: invalid header value"))
+             (cred-incl?
+              (cond
+                ((equal acao "*")
+                 (res/Err "ERR_CORS_WILDCARD_CREDS: ACAO '*' forbidden with credentials"))
+                ((u/origin-opaque orig)
+                 (res/Err "ERR_CORS_OPAQUE_CREDS: opaque origin forbidden with credentials"))
+                ((not (equal acac "true"))
+                 (res/Err "ERR_CORS_ACAC: Access-Control-Allow-Credentials must be exact 'true'"))
+                ((equal acao (u/origin-to-str orig)) (res/Ok t))
+                (t (res/Err "ERR_CORS_ORIGIN_MISMATCH: ACAO does not match request origin"))))
+             ((equal acao "*") (res/Ok t))
+             ((u/origin-opaque orig)
+              (res/Err "ERR_CORS_OPAQUE_NULL: non-wildcard ACAO cannot match opaque origin"))
+             ((equal acao (u/origin-to-str orig)) (res/Ok t))
+             (t (res/Err "ERR_CORS_ORIGIN_MISMATCH: ACAO does not match request origin"))))))))
+
+  ;; Verify that every required non-safelisted header is covered by `Access-Control-Allow-Headers`.
+  ;; Per WHATWG Fetch, wildcard `*` does NOT authorize the `authorization` header.
+  (def- allow-hdrs-cover? ((need (list str)) (allowed (list str)) (allow-star? bool)) -> bool
+    (if (null need)
+      t
+      (let ((h (car need)))
+        (if (or (str-in-list? h allowed) (and allow-star? (not (equal h "authorization")) (str-in-list? "*" allowed)))
+          (allow-hdrs-cover? (cdr need) allowed allow-star?)
+          nil))))
+
+  ;; Validate a CORS preflight OPTIONS response (status 2xx + ACAO/ACAC + ACAM + ACAH).
+  (def cors-check-preflight-response ((req CorsReq) (status i64) (resp-hdrs (map str str))) -> (res/Result bool str)
+    (if (or (fx< status 200) (fx> status 299))
+      (res/Err "ERR_CORS_PREFLIGHT_STATUS: preflight response must be 2xx (redirects forbidden)")
+      (match (cors-check-response req resp-hdrs)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (let* ((creds (corsreq-creds req))
+                (allow-star? (and (not (fx= creds (CRED-INCLUDE)))
+                                  (not (cors-send-credentials? (corsreq-origin req) (corsreq-target req) creds))))
+                (meth (corsreq-method req))
+                (acam-raw (hdr-get-ci resp-hdrs "access-control-allow-methods"))
+                (acam (split-csv-loop acam-raw 0 (len acam-raw) nil nil))
+                (acah-raw (hdr-get-ci resp-hdrs "access-control-allow-headers"))
+                (acah (split-csv-loop acah-raw 0 (len acah-raw) t nil))
+                (need-hdrs (cors-non-safelisted-headers (corsreq-headers req)))
+                (meth-ok? (or (cors-is-safelisted-method? meth)
+                              (str-in-list? meth acam)
+                              (and allow-star? (str-in-list? "*" acam)))))
+           (cond
+             ((not meth-ok?) (res/Err "ERR_CORS_PREFLIGHT_METHOD: method not allowed by ACAM"))
+             ((not (allow-hdrs-cover? need-hdrs acah allow-star?))
+              (res/Err "ERR_CORS_PREFLIGHT_HEADERS: request header not allowed by ACAH"))
+             (t (res/Ok t))))))))
+
+  ;; Strip trailing DNS root dot from a host name for fail-closed CORP same-site comparison.
+  (def- strip-dot ((h str)) -> str
+    (let ((n (len h)))
+      (if (and (fx> n 0) (fx= (byte h (fx- n 1)) 46)) (strip-dot (sub h 0 (fx- n 1))) h)))
+
+  ;; Fail-closed normalized site key for CORP `same-site`: without an embedded full Public Suffix List,
+  ;; returns the exact lowercased dot-stripped host verbatim (never collapsing unrelated multi-tenant cloud,
+  ;; ccTLD, SaaS, or IPv4/IPv6 hosts into a shared site; same host across ports remains same-site).
+  (def- host-site ((h0 str)) -> str
+    (strip-dot (bytes-ascii-downcase h0)))
+
+  ;; True when two non-opaque origins are schemefully same-site under fail-closed exact-host isolation
+  ;; (same scheme + identical normalized host; ports may differ; zero PSL guesswork or cross-tenant collapse).
+  (def corp-same-site? ((a u/Origin) (b u/Origin)) -> bool
+    (if (or (u/origin-opaque a) (u/origin-opaque b))
+      nil
+      (and (fx= (u/origin-scheme-id a) (u/origin-scheme-id b))
+           (equal (host-site (u/origin-host a)) (host-site (u/origin-host b))))))
+
+  ;; Enforce Cross-Origin-Resource-Policy (`same-origin`, `same-site`, `cross-origin`; fail-closed on unknown).
+  (def corp-check-response ((req-origin u/Origin) (res-origin u/Origin) (resp-hdrs (map str str)))
+      -> (res/Result bool str)
+    (let ((val (bytes-ascii-downcase (hdr-get-ci resp-hdrs "cross-origin-resource-policy"))))
+      (cond
+        ((or (fx= (len val) 0) (equal val "cross-origin")) (res/Ok t))
+        ((equal val "same-origin")
+         (if (u/origin-same? req-origin res-origin)
+           (res/Ok t)
+           (res/Err "ERR_CORP_SAME_ORIGIN: response blocked by Cross-Origin-Resource-Policy: same-origin")))
+        ((equal val "same-site")
+         (if (corp-same-site? req-origin res-origin)
+           (res/Ok t)
+           (res/Err "ERR_CORP_SAME_SITE: response blocked by Cross-Origin-Resource-Policy: same-site")))
+        (t (res/Err (cat "ERR_CORP_INVALID: unrecognized Cross-Origin-Resource-Policy value " val))))))
+
+  ;; --- W3C Subresource Integrity (SRI sha256-<base64> / sha256-<hex>) ---
+
+  (def- b64-char ((idx i64)) -> i64
+    (cond
+      ((fx< idx 26) (fx+ 65 idx))
+      ((fx< idx 52) (fx+ 71 idx))
+      ((fx< idx 62) (fx- idx 4))
+      ((fx= idx 62) 43)
+      (t 47)))
+
+  (def- b64-enc-32-loop ((raw str) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i 30)
+      (let* ((b0 (byte raw 30))
+             (b1 (byte raw 31))
+             ((s1 !strbuf) (strbuf-push-byte! sb (b64-char (fxshr b0 2))))
+             ((s2 !strbuf) (strbuf-push-byte! s1 (b64-char (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4)))))
+             ((s3 !strbuf) (strbuf-push-byte! s2 (b64-char (fxshl (fxand b1 15) 2))))
+             ((s4 !strbuf) (strbuf-push-byte! s3 61)))
+        (strbuf-to-str s4))
+      (let* ((b0 (byte raw i))
+             (b1 (byte raw (fx+ i 1)))
+             (b2 (byte raw (fx+ i 2)))
+             ((s1 !strbuf) (strbuf-push-byte! sb (b64-char (fxshr b0 2))))
+             ((s2 !strbuf) (strbuf-push-byte! s1 (b64-char (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4)))))
+             ((s3 !strbuf) (strbuf-push-byte! s2 (b64-char (fxor (fxshl (fxand b1 15) 2) (fxshr b2 6)))))
+             ((s4 !strbuf) (strbuf-push-byte! s3 (b64-char (fxand b2 63)))))
+        (b64-enc-32-loop raw (fx+ i 3) s4))))
+
+  (def- hex-nib ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+      (t -1)))
+
+  (def- hex64-to-raw32 ((hx str) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i 64)
+      (strbuf-to-str sb)
+      (let ((hi (hex-nib (byte hx i))) (lo (hex-nib (byte hx (fx+ i 1)))))
+        (if (or (fx< hi 0) (fx< lo 0))
+          ""
+          (hex64-to-raw32 hx (fx+ i 2) (strbuf-push-byte! sb (fxor (fxshl hi 4) lo)))))))
+
+  ;; Compute canonical W3C SRI `"sha256-<base64>"` token for `raw-bytes`.
+  (def sri-sha256-b64 ((raw-bytes str)) -> str
+    (let* ((dg (sha256 raw-bytes))
+           (raw32 (cond
+                    ((fx= (len dg) 32) dg)
+                    ((fx= (len dg) 64) (hex64-to-raw32 dg 0 (strbuf-new 32)))
+                    (t ""))))
+      (if (fx= (len raw32) 32)
+        (cat "sha256-" (b64-enc-32-loop raw32 0 (strbuf-new 44)))
+        "")))
+
+  (def- b64-chars-ok? ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+                (and (fx>= b 48) (fx<= b 57)) (fx= b 43) (fx= b 47) (fx= b 61))
+          (b64-chars-ok? s (fx+ i 1) n)
+          nil))))
+
+  (def- hex-chars-ok? ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx>= (hex-nib (byte s i)) 0) (hex-chars-ok? s (fx+ i 1) n))
+      (t nil)))
+
+  ;; Validate a single SRI metadata token (`sha256-<44-char-base64>` or `sha256-<64-char-hex>`).
+  (def sri-token-valid? ((tok str)) -> bool
+    (let ((n (len tok)))
+      (if (and (fx>= n 8) (equal (sub tok 0 7) "sha256-"))
+        (let ((d (sub tok 7 n)))
+          (or (and (fx= (len d) 44) (fx= (byte d 43) 61) (b64-chars-ok? d 0 44))
+              (and (fx= (len d) 64) (hex-chars-ok? d 0 64))))
+        nil)))
+
+  (def- ct-eq-loop ((a str) (b str) (i i64) (n i64) (diff i64)) -> bool
+    (if (fx>= i n)
+      (fx= diff 0)
+      (ct-eq-loop a b (fx+ i 1) n (fxor diff (fxxor (byte a i) (byte b i))))))
+
+  (def- ct-str-eq? ((a str) (b str)) -> bool
+    (and (fx= (len a) (len b)) (ct-eq-loop a b 0 (len a) 0)))
+
+  (def- raw32-to-hex64 ((raw str) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i 32)
+      (strbuf-to-str sb)
+      (let* ((b (byte raw i))
+             (hi (fxshr b 4))
+             (lo (fxand b 15))
+             (hc (if (fx< hi 10) (fx+ 48 hi) (fx+ 87 hi)))
+             (lc (if (fx< lo 10) (fx+ 48 lo) (fx+ 87 lo)))
+             ((s1 !strbuf) (strbuf-push-byte! sb hc)))
+        (raw32-to-hex64 raw (fx+ i 1) (strbuf-push-byte! s1 lc)))))
+
+  (def- sri-sha256-hex ((raw-bytes str)) -> str
+    (let ((dg (sha256 raw-bytes)))
+      (cond
+        ((fx= (len dg) 64) (cat "sha256-" (bytes-ascii-downcase dg)))
+        ((fx= (len dg) 32) (cat "sha256-" (raw32-to-hex64 dg 0 (strbuf-new 64))))
+        (t ""))))
+
+  (def- sri-skip-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((b (byte s i))) (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))))
+      (sri-skip-ws s (fx+ i 1) n)
+      i))
+
+  (def- sri-tok-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((b (byte s i))) (not (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))))
+      (sri-tok-end s (fx+ i 1) n)
+      i))
+
+  ;; Detect stronger unsupported SRI algorithms (`sha384-...`, `sha512-...`, case-insensitive, including `?options`
+  ;; or base64url) so W3C SRI's strongest-algorithm rule never silently downgrades to `sha256`!
+  (def- sri-stronger-unsupported? ((tok str)) -> bool
+    (let ((n (len tok)))
+      (if (fx> n 7)
+        (let ((pfx (bytes-ascii-downcase (sub tok 0 7))))
+          (or (equal pfx "sha384-") (equal pfx "sha512-")))
+        nil)))
+
+  (def- sri-scan-loop ((s str) (i i64) (n i64) (want-b64 str) (want-hex str)
+                       (seen-valid i64) (matched bool) (left i64)) -> (res/Result bool str)
+    (let ((p (sri-skip-ws s i n)))
+      (cond
+        ((fx>= p n)
+         (cond
+           ((fx= seen-valid 0) (res/Err "ERR_SRI_INVALID: no supported sha256 integrity token"))
+           (matched (res/Ok t))
+           (t (res/Err "ERR_SRI_MISMATCH: subresource SHA-256 digest does not match integrity attribute"))))
+        ((fx<= left 0) (res/Err "ERR_SRI_LIMIT: too many integrity tokens"))
+        (t
+         (let* ((e (sri-tok-end s p n))
+                (tok (sub s p e)))
+           (if (sri-stronger-unsupported? tok)
+             (res/Err "ERR_SRI_STRONGER_UNSUPPORTED: stronger sha384/sha512 token present; refusing sha256 downgrade")
+             (let* ((valid? (sri-token-valid? tok))
+                    (ok? (and valid?
+                              (or (ct-str-eq? tok want-b64)
+                                  (ct-str-eq? (bytes-ascii-downcase tok) want-hex)))))
+               (sri-scan-loop s e n want-b64 want-hex
+                 (if valid? (fx+ seen-valid 1) seen-valid)
+                 (or matched ok?)
+                 (fx- left 1)))))))))
+
+  ;; Verify `raw-bytes` against a W3C Subresource Integrity `integrity` attribute (fail-closed).
+  (def sri-verify-bytes ((integrity str) (raw-bytes str)) -> (res/Result bool str)
+    (let ((want-b64 (sri-sha256-b64 raw-bytes))
+          (want-hex (sri-sha256-hex raw-bytes)))
+      (if (or (fx= (len want-b64) 0) (fx= (len want-hex) 0))
+        (res/Err "ERR_SRI_HASH: failed to compute SHA-256 digest")
+        (sri-scan-loop integrity 0 (len integrity) want-b64 want-hex 0 nil 16)))))

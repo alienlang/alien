@@ -6,9 +6,12 @@
 (module browser.decode
   (export decode-sniff-image-format
           decode-image-bytes
-          decode-font-bytes)
+          decode-font-bytes
+          decode-content-encoding)
 
   (import result :as res)
+  (import deflate :as z)
+  (import zstd :as zs)
   (import image :as img)
   (import image_codec :as ic)
   (import png :as png)
@@ -129,4 +132,54 @@
       (cond
         ((> (len raw) max-font) (res/Err "ERR_LIMIT: font payload exceeds max_font_bytes"))
         ((> (len raw) max-resp) (res/Err "ERR_LIMIT: font payload exceeds max_response_bytes"))
-        (t (ttf/ttf-parse-opts raw tlim))))))
+        (t (ttf/ttf-parse-opts raw tlim)))))
+
+  ;; Trim leading and trailing ASCII spaces/tabs from a Content-Encoding token.
+  (def- trim-enc-lo ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((b (byte s i))) (or (fx= b 32) (fx= b 9))))
+      (trim-enc-lo s (fx+ i 1) n)
+      i))
+
+  (def- trim-enc-hi ((s str) (lo i64) (hi i64)) -> i64
+    (if (and (fx> hi lo) (let ((b (byte s (fx- hi 1)))) (or (fx= b 32) (fx= b 9))))
+      (trim-enc-hi s lo (fx- hi 1))
+      hi))
+
+  ;; Bounded HTTP Content-Encoding decoder supporting identity, gzip, deflate (zlib + raw), and RFC 8878 zstd.
+  ;; Enforces input cap, overflow-safe inflation ratio cap (`max_decompress_ratio`), output byte ceiling, and
+  ;; zstd window/sequence work budgets (fail-closed against decompression bombs and stacked/unknown encodings).
+  (def decode-content-encoding ((encoding str) (raw-body str) (limits lim/BrowserLimits)) -> (res/Result str str)
+    (let* ((l (lim/browser-clamp-limits limits))
+           (max-resp (lim/browserlimits-max-response-bytes l))
+           (max-ratio (lim/browserlimits-max-decompress-ratio l))
+           (in-len (len raw-body))
+           (lo (trim-enc-lo encoding 0 (len encoding)))
+           (hi (trim-enc-hi encoding lo (len encoding)))
+           (enc (bytes-ascii-downcase (sub encoding lo hi))))
+      (if (fx> in-len max-resp)
+        (res/Err "ERR_LIMIT: compressed response exceeds max_response_bytes")
+        (let* ((safe-ratio (if (fx< max-ratio 1) 1 max-ratio))
+               (scaled (if (fx> in-len (fx/ max-resp safe-ratio)) max-resp (fx* in-len safe-ratio)))
+               (with-floor (if (fx< scaled 65536) 65536 scaled))
+               (eff-max (if (fx< with-floor max-resp) with-floor max-resp)))
+          (cond
+            ((or (fx= (len enc) 0) (equal enc "identity")) (res/Ok raw-body))
+            ((equal enc "gzip")
+             (match (z/gzip-decompress-limit raw-body eff-max)
+               ((res/Err e) (res/Err (cat "ERR_DECOMPRESS_GZIP: " e)))
+               ((res/Ok out)
+                (if (fx> (len out) eff-max) (res/Err "ERR_DECOMPRESS_BOMB: gzip exceeded budget") (res/Ok out)))))
+            ((equal enc "deflate")
+             (let ((r1 (match (z/zlib-decompress-limit raw-body eff-max)
+                         ((res/Ok out) (res/Ok out))
+                         ((res/Err _) (z/deflate-decompress-limit raw-body eff-max)))))
+               (match r1
+                 ((res/Err e) (res/Err (cat "ERR_DECOMPRESS_DEFLATE: " e)))
+                 ((res/Ok out)
+                  (if (fx> (len out) eff-max) (res/Err "ERR_DECOMPRESS_BOMB: deflate exceeded budget") (res/Ok out))))))
+            ((equal enc "zstd")
+             (match (zs/decompress-budgets raw-body "" eff-max 8388608 4194304)
+               ((res/Err e) (res/Err (cat "ERR_DECOMPRESS_ZSTD: " e)))
+               ((res/Ok out)
+                (if (fx> (len out) eff-max) (res/Err "ERR_DECOMPRESS_BOMB: zstd exceeded budget") (res/Ok out)))))
+            (t (res/Err (cat "ERR_ENCODING: unsupported Content-Encoding " enc)))))))))
