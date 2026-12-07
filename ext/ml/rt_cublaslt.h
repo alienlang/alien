@@ -65,6 +65,9 @@ static bool rt_lt_ep_takes_bias(RtLtEpilogue ep) {
 /* CR10-W1: true when ep finishes with the in-place SiLU kernel (or the fused SiLU mma kernels). */
 static bool rt_lt_ep_has_silu(RtLtEpilogue ep) { return ep == RT_LT_SILU_BIAS || ep == RT_LT_SILU; }
 
+/* CR11-W1: symbolic-M/N/K fixed-configuration GEMM kernels (zero-stall dynamic-shape route). */
+#include "rt_cuda_gemm_sym.h"
+
 /* rt_cuda_plan_ops.h: lazy plan_recsys module load (outside capture). */
 static bool rt_cuda_ensure_plan_recsys_mod(RtState *st, char *errcode, char *errbuf, size_t errsz);
 /* rt_cuda_tbe_fast.h (plan_recsys module): the SiLU half of RT_LT_SILU_BIAS. */
@@ -183,6 +186,11 @@ struct RtCublasLt {
     cublasStatus_t (*matmul)(RtLtHandle, RtLtOp, const void *, const void *, RtLtLayout,
                             const void *, RtLtLayout, const void *, const void *, RtLtLayout,
                             void *, RtLtLayout, const RtLtAlgo *, void *, size_t, CUstream);
+    /* CR11-W1: optional cublasLtMatmulAlgoCheck (ALIEN_ML_LT_NO_STALL_CACHE bucket reuse) and the
+     * symbolic GEMM module with the zero-stall telemetry. */
+    cublasStatus_t (*algo_check)(RtLtHandle, RtLtOp, RtLtLayout, RtLtLayout, RtLtLayout, RtLtLayout,
+                                 const RtLtAlgo *, RtLtHeuristic *);
+    RtSymGemm sym;
 };
 
 static void rt_lt_entry_destroy(struct RtCublasLt *lt, RtLtEntry *e) {
@@ -286,6 +294,7 @@ static void rt_lt_close_library(struct RtCublasLt *lt) {
     lt->transpose = NULL;
     lt->handle = NULL;
     lt->lib = NULL;
+    lt->algo_check = NULL;
 }
 
 static void rt_cublaslt_shutdown(RtState *st) {
@@ -306,6 +315,7 @@ static void rt_cublaslt_shutdown(RtState *st) {
     if (lt->tune_start) st->cu.cuEventDestroy_v2(lt->tune_start);
     if (lt->tune_stop) st->cu.cuEventDestroy_v2(lt->tune_stop);
     if (lt->silu_gemm_mod && st->cu.cuModuleUnload) st->cu.cuModuleUnload(lt->silu_gemm_mod);
+    rt_sym_gemm_unload(st, &lt->sym);
     free(lt->retired);
     free(lt);
     st->cublaslt = NULL;
@@ -340,6 +350,7 @@ static bool rt_lt_open_library(struct RtCublasLt *lt, const char *name, char *er
     RT_LT_LOAD(heuristic, "MatmulAlgoGetHeuristic")
     RT_LT_LOAD(matmul, "Matmul")
 #undef RT_LT_LOAD
+    lt->algo_check = dlsym(lt->lib, "cublasLtMatmulAlgoCheck"); /* optional */
     const uint64_t workspace = RT_LT_WORKSPACE_BYTES, no_workspace = 0;
     /* Keep split-K intermediates in the FP32 compute type. */
     const uint32_t reduction = 2; /* CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE */
@@ -377,6 +388,8 @@ static bool rt_cublaslt_init(RtState *st, char *errbuf, size_t errsz) {
     }
     /* Even without Lt, classic cuBLAS can reserve isolated graph workspaces. */
     st->cublaslt = lt;
+    /* CR11-W1: load the symbolic GEMM module at startup, so no dispatch ever loads it. */
+    if (rt_sym_gemm_mode() != RT_SYM_MODE_OFF) (void)rt_sym_gemm_ensure(st, &lt->sym);
     static const char *const candidates[] = {"libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"};
     size_t first = rt_cublas_driver_supports_v13(st) ? 0 : 1;
     for (size_t i = first; i < sizeof(candidates) / sizeof(candidates[0]); ++i) {
@@ -742,18 +755,10 @@ static void rt_lt_cache_no_workspace(struct RtCublasLt *lt, RtLtEntry *e,
     }
 }
 
-static bool rt_lt_entry_prepare_ex(RtState *st, const RtLtStreamBufs *bufs, RtLtEntry *e, RtLtKey key,
-                                   const RtSlot *a, const RtSlot *b, const RtSlot *plain_out,
-                                   RtSlot *bias, RtSlot *aux, int64_t aux_ld,
-                                   char *errcode, char *errbuf, size_t errsz) {
-    struct RtCublasLt *lt = st->cublaslt;
-    if (!lt->handle) {
-        strcpy(errcode, "ERR_UNSUPPORTED");
-        snprintf(errbuf, errsz, "cuBLASLt is unavailable on this driver");
-        return false;
-    }
-    key = rt_lt_packed_defaults(key);
-    RtLtEntry fresh = {.key = key};
+/* Creates the matmul descriptor and the layouts of a fresh entry for key (packed defaults applied).
+ * Host-only: no heuristic query and no device work. */
+static cublasStatus_t rt_lt_entry_descs(struct RtCublasLt *lt, RtLtEntry *fresh, RtLtKey key,
+                                        RtSlot *bias, RtSlot *aux, int64_t aux_ld) {
     cudaDataType_t dt = key.dtype == DT_F32 ? CUDA_R_32F :
                         key.dtype == DT_F16 ? CUDA_R_16F : CUDA_R_16BF;
     /* Lt BGRADA needs a non-transposed first operand. Materialize that
@@ -770,25 +775,41 @@ static bool rt_lt_entry_prepare_ex(RtState *st, const RtLtStreamBufs *bufs, RtLt
     uint64_t second_cols = key.ta ? key.k : key.m;
     /* Use full FP32 inputs/intermediates unless explicitly opted into TF32 ("<ep>_tf32"). */
     cublasComputeType_t compute = (key.tf32 && key.dtype == DT_F32) ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
-    cublasStatus_t status = lt->op_create(&fresh.op, compute, CUDA_R_32F);
+    cublasStatus_t status = lt->op_create(&fresh->op, compute, CUDA_R_32F);
     if (status == CUBLAS_STATUS_SUCCESS)
-        status = lt->op_set(fresh.op, RT_LT_DESC_TRANSA, &trans_first, sizeof(trans_first));
+        status = lt->op_set(fresh->op, RT_LT_DESC_TRANSA, &trans_first, sizeof(trans_first));
     if (status == CUBLAS_STATUS_SUCCESS)
-        status = lt->op_set(fresh.op, RT_LT_DESC_TRANSB, &trans_second, sizeof(trans_second));
+        status = lt->op_set(fresh->op, RT_LT_DESC_TRANSB, &trans_second, sizeof(trans_second));
     if (status == CUBLAS_STATUS_SUCCESS)
-        status = lt->op_set(fresh.op, RT_LT_DESC_EPILOGUE, &epilogue, sizeof(epilogue));
+        status = lt->op_set(fresh->op, RT_LT_DESC_EPILOGUE, &epilogue, sizeof(epilogue));
     if (status == CUBLAS_STATUS_SUCCESS && aux)
-        status = lt->op_set(fresh.op, RT_LT_DESC_AUX_LD, &aux_ld, sizeof(aux_ld));
-    if (status == CUBLAS_STATUS_SUCCESS) status = rt_lt_bind_aux(lt, fresh.op, bias, aux);
+        status = lt->op_set(fresh->op, RT_LT_DESC_AUX_LD, &aux_ld, sizeof(aux_ld));
+    if (status == CUBLAS_STATUS_SUCCESS) status = rt_lt_bind_aux(lt, fresh->op, bias, aux);
     if (status == CUBLAS_STATUS_SUCCESS)
-        status = lt->layout_create(&fresh.first, dt, first_rows, first_cols, transpose_first ? key.n : key.ldb);
+        status = lt->layout_create(&fresh->first, dt, first_rows, first_cols, transpose_first ? key.n : key.ldb);
     if (status == CUBLAS_STATUS_SUCCESS)
-        status = lt->layout_create(&fresh.second, dt, second_rows, second_cols, key.lda);
+        status = lt->layout_create(&fresh->second, dt, second_rows, second_cols, key.lda);
     if (status == CUBLAS_STATUS_SUCCESS)
-        status = lt->layout_create(&fresh.out, dt, key.n, key.m, key.ldc);
-
+        status = lt->layout_create(&fresh->out, dt, key.n, key.m, key.ldc);
     if (status == CUBLAS_STATUS_SUCCESS && transpose_first)
-        status = lt->layout_create(&fresh.transpose_input, dt, key.k, key.n, key.ldb);
+        status = lt->layout_create(&fresh->transpose_input, dt, key.k, key.n, key.ldb);
+    return status;
+}
+
+static bool rt_lt_entry_prepare_ex(RtState *st, const RtLtStreamBufs *bufs, RtLtEntry *e, RtLtKey key,
+                                   const RtSlot *a, const RtSlot *b, const RtSlot *plain_out,
+                                   RtSlot *bias, RtSlot *aux, int64_t aux_ld,
+                                   char *errcode, char *errbuf, size_t errsz) {
+    struct RtCublasLt *lt = st->cublaslt;
+    if (!lt->handle) {
+        strcpy(errcode, "ERR_UNSUPPORTED");
+        snprintf(errbuf, errsz, "cuBLASLt is unavailable on this driver");
+        return false;
+    }
+    key = rt_lt_packed_defaults(key);
+    RtLtEntry fresh = {.key = key};
+    uint32_t epilogue = rt_lt_native_epilogue(key.ep);
+    cublasStatus_t status = rt_lt_entry_descs(lt, &fresh, key, bias, aux, aux_ld);
 
     RtLtHeuristic candidates[8];
     int count = 0;
@@ -1013,12 +1034,43 @@ static int rt_lt_run_plain(RtState *st, const RtLtStreamBufs *eager, const RtLtE
     return 1;
 }
 
+/* CR11-W1: zero-stall route of plain GEMMs (rt_cublas_gemm via rt_cublaslt_gemm, spans already validated).
+ * ALIEN_ML_SYM_GEMM=1 runs every f32 / bf16 / f16 GEMM on the symbolic kernels; auto only the shapes the
+ * plain cuBLASLt cache has not prepared (a cold shape would otherwise query the heuristic, or fall back to
+ * classic cuBLAS, on the dispatch path). Returns 1 when it ran, -1 on a launch error, 0 otherwise. */
+static int rt_lt_sym_plain(RtState *st, const RtSlot *a, const RtSlot *b, RtSlot *c, int m, int n, int k,
+                           bool ta, bool tb, int lda, int ldb, int ldc, char *errbuf, size_t errsz) {
+    RtSymMode mode = rt_sym_gemm_mode();
+    struct RtCublasLt *lt = st->cublaslt;
+    if (mode == RT_SYM_MODE_OFF || !lt || st->cu.is_mock || !a || !b || !c || !a->is_cuda || !b->is_cuda ||
+        !c->is_cuda || a->dtype != b->dtype || a->dtype != c->dtype)
+        return 0;
+    if (mode == RT_SYM_MODE_AUTO && lt->handle && lt->plain_enabled) {
+        RtLtKey key = {.m = m, .n = n, .k = k, .ta = ta, .tb = tb, .lda = lda, .ldb = ldb,
+                       .ldc = ldc, .dtype = a->dtype, .ep = RT_LT_NONE};
+        RtLtEntry *oldest = NULL;
+        RtLtEntry *hit = rt_lt_find_entry(lt->plain_entries, lt->n_plain_entries, RT_LT_PLAIN_CACHE_SIZE, key, &oldest);
+        if (hit && hit->op) return 0;
+    }
+    RtSymLaunch l;
+    if (!rt_sym_gemm_ensure(st, &lt->sym) ||
+        !rt_sym_gemm_plan(&lt->sym, a->dtype, m, n, k, ta, tb, lda, ldb, ldc, 0, &l))
+        return 0;
+    if (mode == RT_SYM_MODE_AUTO) lt->sym.lt_cache_misses++;
+    char ec[64];
+    int rc = rt_sym_gemm_launch(st, &lt->sym, &l, a->dev_ptr, b->dev_ptr, 0, c->dev_ptr, m, n, k, ec, errbuf, errsz);
+    if (rc > 0) lt->sym.plain_hits++;
+    return rc;
+}
+
 /* rt_cublas_gemm validates spans and aliases before calling this optional
  * route. A cold capture or unsupported shape may use the classic cuBLAS path;
  * never fall back after attempting a launch. */
 static int rt_cublaslt_gemm(RtState *st, const RtSlot *a, const RtSlot *b, RtSlot *c,
                            int m, int n, int k, bool ta, bool tb, int lda, int ldb, int ldc,
                            char *errbuf, size_t errsz) {
+    int sym = rt_lt_sym_plain(st, a, b, c, m, n, k, ta, tb, lda, ldb, ldc, errbuf, errsz);
+    if (sym != 0) return sym;
     struct RtCublasLt *lt = st->cublaslt;
     if (!lt || !lt->handle || !lt->plain_enabled || st->cu.is_mock ||
         !rt_lt_slot_fits(a, a->dtype, 0) || !rt_lt_slot_fits(b, a->dtype, 0) ||
@@ -1033,8 +1085,11 @@ static int rt_cublaslt_gemm(RtState *st, const RtSlot *a, const RtSlot *b, RtSlo
         if (st->cu.is_capturing) return 0;
         char ec[64], details[256];
         bool empty = !oldest->used;
-        if (!rt_lt_entry_prepare_ex(st, NULL, oldest, key, a, b, c, NULL, NULL, 0,
-                                    ec, details, sizeof(details))) {
+        uint64_t t0 = rt_sym_now_ns();
+        lt->sym.lt_cache_misses++;
+        bool prepared = rt_lt_entry_prepare_ex(st, NULL, oldest, key, a, b, c, NULL, NULL, 0, ec, details, sizeof(details));
+        rt_sym_gemm_note_stall(&lt->sym, t0);
+        if (!prepared) {
             if (st->poisoned) {
                 if (errbuf && errsz) snprintf(errbuf, errsz, "%s", details);
                 return -1;
@@ -2018,25 +2073,203 @@ static int rt_lt_silu_gemm_launch(RtState *st, RtLtKey key, int tile, unsigned i
     return 1;
 }
 
-/* CR10-W1: one validated cuBLASLt GEMM (or, with prepare, only its warm-up) shared by the LT_GEMM verb
- * and the POP_LT_GEMM plan op. key carries m/n/k/ta/tb/ep/tf32 (dtype comes from a); bias_given / aux_given
- * say whether the caller named those operands. Returns 1 on success and -1 with errcode set. *launched
- * (optional) reports whether device work was enqueued, so a caller may take another route only when
- * nothing ran (a launch failure marks any capture failed and must never be retried another way). */
-static int rt_cublaslt_exec(RtState *st, RtLtKey key, bool prepare, RtSlot *a, RtSlot *b, RtSlot *d,
-                            RtSlot *bias, RtSlot *aux, bool bias_given, bool aux_given, bool *launched,
-                            char *errcode, char *errbuf, size_t errsz) {
-    if (launched) *launched = false;
+/* CR11-W1 begin: zero-stall routes (symbolic GEMM kernels and bucketed cuBLASLt algorithm reuse). */
+
+/* Ceil(log2(m)): the M bucket of the no-stall algorithm cache. */
+static int rt_lt_m_bucket(int m) {
+    int b = 0;
+    while (b < 31 && (INT64_C(1) << b) < (int64_t)m) ++b;
+    return b;
+}
+
+/* True for the forward epilogues bucketed reuse covers (no aux output, no bias gradient). */
+static bool rt_lt_ep_forward(RtLtEpilogue ep) {
+    return ep == RT_LT_NONE || ep == RT_LT_BIAS || ep == RT_LT_RELU || ep == RT_LT_RELU_BIAS ||
+           ep == RT_LT_GELU || ep == RT_LT_GELU_BIAS || ep == RT_LT_SILU || ep == RT_LT_SILU_BIAS;
+}
+
+/* Symbolic-kernel epilogue flags of key; false for GELU, the aux / bgrad epilogues and _tf32. */
+static bool rt_lt_sym_flags(RtLtKey key, uint32_t *flags) {
+    if (key.tf32) return false;
+    switch (key.ep) {
+        case RT_LT_NONE: *flags = 0; return true;
+        case RT_LT_BIAS: *flags = RT_SYM_EP_BIAS; return true;
+        case RT_LT_RELU: *flags = RT_SYM_EP_RELU; return true;
+        case RT_LT_RELU_BIAS: *flags = RT_SYM_EP_BIAS | RT_SYM_EP_RELU; return true;
+        case RT_LT_SILU: *flags = RT_SYM_EP_SILU; return true;
+        case RT_LT_SILU_BIAS: *flags = RT_SYM_EP_BIAS | RT_SYM_EP_SILU; return true;
+        default: return false;
+    }
+}
+
+/* The prepared epilogue entry with key's N, K, transposes, dtype, epilogue and B / D layouts whose M bucket
+ * is nearest to key's (same bucket first, then larger buckets before smaller ones), or NULL. */
+static RtLtEntry *rt_lt_bucket_sibling(struct RtCublasLt *lt, RtLtKey key) {
+    RtLtEntry *best = NULL;
+    int best_score = INT_MAX, bm = rt_lt_m_bucket(key.m);
+    for (int i = 0; i < RT_LT_CACHE_SIZE; ++i) {
+        RtLtEntry *e = &lt->entries[i];
+        RtLtKey o = e->key;
+        if (!e->used || !e->op || e->transpose_input || o.n != key.n || o.k != key.k || o.ta != key.ta ||
+            o.tb != key.tb || o.ldb != key.ldb || o.ldc != key.ldc || o.dtype != key.dtype || o.ep != key.ep ||
+            o.tf32 != key.tf32)
+            continue;
+        int dlt = rt_lt_m_bucket(o.m) - bm, score = dlt < 0 ? 1 - 2 * dlt : 2 * dlt;
+        if (score < best_score) {
+            best = e;
+            best_score = score;
+        }
+    }
+    return best;
+}
+
+/* ALIEN_ML_LT_NO_STALL_CACHE: builds the cache entry of a cold key from a bucket sibling's algorithm,
+ * validated by cublasLtMatmulAlgoCheck: host-only descriptor work, no heuristic, no tuning, no new
+ * kernel. True when the entry now exists (the cuBLASLt path then hits it). */
+static bool rt_lt_bucket_build(RtState *st, RtLtKey key, RtSlot *bias) {
+    struct RtCublasLt *lt = st->cublaslt;
+    if (!lt || !lt->handle || !lt->algo_check || st->cu.is_capturing || !rt_lt_ep_forward(key.ep)) return false;
+    key = rt_lt_packed_defaults(key);
+    RtLtEntry *sib = rt_lt_bucket_sibling(lt, key);
+    if (!sib) return false;
+    sib->used = ++lt->clock; /* keep the sibling out of the eviction choice below */
+    RtLtAlgo algo = sib->algo, no_ws = sib->no_workspace_algo;
+    bool has_no_ws = sib->has_no_workspace_algo;
+    RtLtEntry fresh = {.key = key};
+    RtLtHeuristic res;
+    memset(&res, 0, sizeof(res));
+    cublasStatus_t status = rt_lt_entry_descs(lt, &fresh, key, bias, NULL, 0);
+    if (status == CUBLAS_STATUS_SUCCESS)
+        status = lt->algo_check(lt->handle, fresh.op, fresh.first, fresh.second, fresh.out, fresh.out, &algo, &res);
+    if (status != CUBLAS_STATUS_SUCCESS || res.state != CUBLAS_STATUS_SUCCESS ||
+        res.workspace_size > RT_LT_WORKSPACE_BYTES) {
+        rt_lt_entry_destroy(lt, &fresh);
+        return false;
+    }
+    fresh.algo = algo;
+    fresh.workspace_size = res.workspace_size;
+    if (has_no_ws) {
+        RtLtHeuristic r0;
+        memset(&r0, 0, sizeof(r0));
+        if (lt->algo_check(lt->handle, fresh.op, fresh.first, fresh.second, fresh.out, fresh.out, &no_ws, &r0) ==
+                CUBLAS_STATUS_SUCCESS && r0.state == CUBLAS_STATUS_SUCCESS && r0.workspace_size == 0) {
+            fresh.no_workspace_algo = no_ws;
+            fresh.has_no_workspace_algo = true;
+        }
+    }
+    fresh.tune_done = true;
+    RtLtEntry *oldest = NULL;
+    (void)rt_lt_cache_lookup(lt, key, &oldest);
+    rt_lt_entry_destroy(lt, oldest);
+    *oldest = fresh;
+    oldest->used = ++lt->clock;
+    return true;
+}
+
+/* Zero-stall route of rt_cublaslt_exec (key validated and completed). ALIEN_ML_SYM_GEMM=1 runs every
+ * eligible shape on the symbolic kernels; auto, and ALIEN_ML_LT_NO_STALL_CACHE alone, keep warm cuBLASLt
+ * shapes (a cache hit, loaded fused SiLU kernels, or a bucket sibling build) on cuBLASLt and send cold ones
+ * to the symbolic kernels (auto) or a heuristic-only preparation (no-stall cache alone). An explicit
+ * LT_GEMM_PREPARE still prepares cuBLASLt in those modes. Returns 1 when the symbolic kernel ran (with
+ * prepare: is resident), -1 on a launch error, 0 when the cuBLASLt path must run. */
+static int rt_lt_sym_route(RtState *st, RtLtKey key, bool prepare, RtSlot *a, RtSlot *b, RtSlot *d, RtSlot *bias,
+                           bool *launched, char *errcode, char *errbuf, size_t errsz) {
+    RtSymMode mode = rt_sym_gemm_mode();
+    uint32_t flags = 0;
+    bool sym_ok = mode != RT_SYM_MODE_OFF && rt_lt_sym_flags(key, &flags);
+    bool bucket = rt_sym_gemm_no_stall_cache() && rt_lt_ep_forward(key.ep);
+    if (!sym_ok && !bucket) return 0;
+    if (!st->cublaslt) {
+        char eb[256];
+        if (st->cu.is_capturing) return 0;
+        (void)rt_cublaslt_init(st, eb, sizeof(eb));
+        if (!st->cublaslt) return 0;
+    }
+    struct RtCublasLt *lt = st->cublaslt;
+    if (!(sym_ok && mode == RT_SYM_MODE_ON)) {
+        RtLtEntry *oldest = NULL;
+        /* The fused SiLU mma kernels count as warm once loaded; while untested only the no-stall cache alone
+         * (no symbolic mode) lets them load as before, auto never loads a module on a dispatch. */
+        bool silu = rt_lt_silu_gemm_eligible(key, NULL, NULL, NULL);
+        if (prepare || rt_lt_cache_lookup(lt, key, &oldest) ||
+            (silu && (lt->silu_gemm_state == 1 || (!sym_ok && lt->silu_gemm_state == 0))))
+            return 0;
+        if (bucket && rt_lt_bucket_build(st, key, bias)) {
+            lt->sym.lt_cache_misses++;
+            lt->sym.lt_bucket_hits++;
+            return 0;
+        }
+        if (!sym_ok) return 0;
+    }
+    RtSymLaunch l;
+    if (!rt_sym_gemm_ensure(st, &lt->sym) ||
+        !rt_sym_gemm_plan(&lt->sym, key.dtype, key.m, key.n, key.k, key.ta != 0, key.tb != 0, key.lda, key.ldb,
+                          key.ldc, flags, &l))
+        return 0;
+    if (prepare) return 1;
+    if (mode == RT_SYM_MODE_AUTO) lt->sym.lt_cache_misses++;
+    if (launched) *launched = true;
+    return rt_sym_gemm_launch(st, &lt->sym, &l, a->dev_ptr, b->dev_ptr, bias ? bias->dev_ptr : 0, d->dev_ptr,
+                              key.m, key.n, key.k, errcode, errbuf, errsz);
+}
+
+/* LT_SYM_STATS <h> [reset]: writes the RT_SYM_STATS_N i64 telemetry values (rt_sym_gemm_stats) into the
+ * existing i64 tensor h (CPU or CUDA, outside capture), optionally zeroing the counters afterwards.
+ * LT_SYM_PREPARE: loads the symbolic GEMM module now (CUDA only). */
+static int rt_lt_sym_verb(RtState *st, const char *verb, char **toks, int ntoks,
+                          char *errcode, char *errbuf, size_t errsz) {
+    struct RtCublasLt *lt = st->cublaslt;
+    if (strcmp(verb, "LT_SYM_PREPARE") == 0) {
+        if (ntoks != 3 || !st->is_cuda || !lt || !rt_sym_gemm_ensure(st, &lt->sym)) {
+            strcpy(errcode, ntoks != 3 ? "ERR_PARSE" : "ERR_UNSUPPORTED");
+            snprintf(errbuf, errsz, "LT_SYM_PREPARE: symbolic GEMM kernels unavailable (needs CUDA sm_80+, outside capture)");
+            return -1;
+        }
+        return 1;
+    }
+    uint64_t h = 0;
+    int reset = 0;
+    if ((ntoks != 4 && ntoks != 5) || !rt_parse_u64(toks[3], &h) ||
+        (ntoks == 5 && (!rt_parse_int(toks[4], &reset) || (reset & ~1)))) {
+        strcpy(errcode, "ERR_PARSE");
+        snprintf(errbuf, errsz, "LT_SYM_STATS expects <i64 handle> [0|1]");
+        return -1;
+    }
+    RtSlot *s = rt_lookup_handle(st, h);
+    int64_t v[RT_SYM_STATS_N];
+    rt_sym_gemm_stats(lt ? &lt->sym : NULL, v);
+    bool ok = s && s->dtype == DT_I64 && s->numel >= RT_SYM_STATS_N;
+    if (ok && s->is_cuda)
+        ok = !st->cu.is_capturing && st->cu.cuMemcpyHtoD_v2 && st->cu.cuMemcpyHtoD_v2(s->dev_ptr, v, sizeof(v)) == CUDA_SUCCESS;
+    else if (ok)
+        ok = s->host_ptr != NULL && memcpy(s->host_ptr, v, sizeof(v)) != NULL;
+    if (!ok) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "LT_SYM_STATS needs a live i64 tensor of at least %d elements (not during capture)",
+                 RT_SYM_STATS_N);
+        return -1;
+    }
+    if (reset && lt) rt_sym_gemm_stats_reset(&lt->sym);
+    return 1;
+}
+/* CR11-W1 end */
+
+/* Validates one rt_cublaslt_exec request and completes key (dtype, packed leading dimensions); *aux_ld_out
+ * receives the aux leading dimension of the aux epilogues (0 otherwise). False with errcode set. */
+static bool rt_lt_exec_validate(RtState *st, RtLtKey *kp, RtSlot *a, RtSlot *b, RtSlot *d, RtSlot *bias, RtSlot *aux,
+                                bool bias_given, bool aux_given, int64_t *aux_ld_out,
+                                char *errcode, char *errbuf, size_t errsz) {
+    RtLtKey key = *kp;
     if (!st->is_cuda || !st->cu.loaded || st->cu.is_mock) {
         strcpy(errcode, "ERR_UNSUPPORTED");
         snprintf(errbuf, errsz, "cuBLASLt requires a physical CUDA backend");
-        return -1;
+        return false;
     }
     if (key.m <= 0 || key.n <= 0 || key.k <= 0 || (key.ta & ~1) || (key.tb & ~1) ||
         !a || (a->dtype != DT_F32 && a->dtype != DT_F16 && a->dtype != DT_BF16)) {
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "cuBLASLt requires positive dimensions, 0/1 transpose flags and f32/f16/bf16 slots");
-        return -1;
+        return false;
     }
     key.dtype = a->dtype;
     key.lda = key.ta ? key.m : key.k;
@@ -2059,9 +2292,28 @@ static int rt_cublaslt_exec(RtState *st, RtLtKey key, bool prepare, RtSlot *a, R
         (aux_out && (aux == a || aux == b || aux == bias))) {
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "cuBLASLt slot dtype, size, alignment, or output alias mismatch");
-        return -1;
+        return false;
     }
+    *kp = key;
+    *aux_ld_out = aux_ld;
+    return true;
+}
 
+/* CR10-W1: one validated cuBLASLt GEMM (or, with prepare, only its warm-up) shared by the LT_GEMM verb
+ * and the POP_LT_GEMM plan op. key carries m/n/k/ta/tb/ep/tf32 (dtype comes from a); bias_given / aux_given
+ * say whether the caller named those operands. Returns 1 on success and -1 with errcode set. *launched
+ * (optional) reports whether device work was enqueued, so a caller may take another route only when
+ * nothing ran (a launch failure marks any capture failed and must never be retried another way).
+ * CR11-W1: ALIEN_ML_SYM_GEMM / ALIEN_ML_LT_NO_STALL_CACHE first try the zero-stall routes. */
+static int rt_cublaslt_exec(RtState *st, RtLtKey key, bool prepare, RtSlot *a, RtSlot *b, RtSlot *d,
+                            RtSlot *bias, RtSlot *aux, bool bias_given, bool aux_given, bool *launched,
+                            char *errcode, char *errbuf, size_t errsz) {
+    if (launched) *launched = false;
+    int64_t aux_ld = 0;
+    if (!rt_lt_exec_validate(st, &key, a, b, d, bias, aux, bias_given, aux_given, &aux_ld, errcode, errbuf, errsz))
+        return -1;
+    int sym = rt_lt_sym_route(st, key, prepare, a, b, d, bias, launched, errcode, errbuf, errsz);
+    if (sym != 0) return sym;
     if (!st->cublaslt && !st->cu.is_capturing && !rt_cublaslt_init(st, errbuf, errsz)) {
         strcpy(errcode, "ERR_CUDA");
         return -1;
@@ -2115,8 +2367,17 @@ static int rt_cublaslt_exec(RtState *st, RtLtKey key, bool prepare, RtSlot *a, R
         }
     }
     if (!hit) {
-        if (!rt_lt_entry_prepare(st, bufs, oldest, key, a, b, bias, aux, aux_ld, errcode, errbuf, errsz)) return -1;
+        /* CR11-W1: a cold dispatch is a synchronous heuristic (and tuning) pass; ALIEN_ML_LT_NO_STALL_CACHE keeps
+         * it to the heuristic. Explicit LT_GEMM_PREPARE warm-ups are not counted. */
+        uint64_t t0 = rt_sym_now_ns();
+        const RtSlot *heur_only = !prepare && rt_sym_gemm_no_stall_cache() ? d : NULL;
+        if (!rt_lt_entry_prepare_ex(st, bufs, oldest, key, a, b, heur_only, bias, aux, aux_ld, errcode, errbuf, errsz))
+            return -1;
         hit = oldest;
+        if (!prepare) {
+            lt->sym.lt_cache_misses++;
+            rt_sym_gemm_note_stall(&lt->sym, t0);
+        }
     }
     hit->used = ++lt->clock;
     /* The SiLU half of silu_bias lives in the plan_recsys module, which only loads outside capture. */
@@ -2173,6 +2434,8 @@ static int rt_cublaslt_exec(RtState *st, RtLtKey key, bool prepare, RtSlot *a, R
 /* Returns 1 on success, -1 for a rejected request, and 0 for another verb. */
 static int rt_cublaslt_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                      char *errcode, char *errbuf, size_t errsz) {
+    if (strcmp(verb, "LT_SYM_STATS") == 0 || strcmp(verb, "LT_SYM_PREPARE") == 0)
+        return rt_lt_sym_verb(st, verb, toks, ntoks, errcode, errbuf, errsz);
     bool prepare = strcmp(verb, "LT_GEMM_PREPARE") == 0;
     if (!prepare && strcmp(verb, "LT_GEMM") != 0) return 0;
 

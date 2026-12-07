@@ -1840,6 +1840,8 @@
         nil "xa-cli-main" "M13_CR10_LN_HBM_PEAK_PASSED" (list 'o1))
       (run-modes-entry repo-dir alien "m13_bp_bug24_recsys_test" "tests/ml/m13_bp_bug24_recsys_test.aln"
         nil "main" "[PASS] m13_bp_bug24_recsys_test" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr11_sym_gemm_test" "tests/ml/m13_cr11_sym_gemm_test.aln"
+        nil "main" "M13_CR11_SYM_GEMM_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr9_serve_c64_test" "tests/ml/m13_cr9_serve_c64_test.aln"
         nil "xa-cli-main" "M13_CR9_SERVE_C64_PASSED" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr9_bf16_kernels_test" "tests/ml/m13_cr9_bf16_kernels_test.aln"
