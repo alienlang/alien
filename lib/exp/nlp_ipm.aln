@@ -822,9 +822,10 @@
         (if (fx= ms 0) (env-empty0 e) (clip-z-slack (du-v du) (dir-dv d) s az mu (f64-vec-make ms 0.0) 0 ms)))))
 
   ;; Short-circuit barrier error check: returns true iff barrier-error > thresh (skips cent/stat/slack when ti or st already exceeds).
+  ;; Fixed lanes carry patched multipliers (du-fix), so they need the stat-res path even without barrier bounds.
   (def- barrier-err-gt? ((e Env) (pt Pt) (du Du) (gl &f64-vec) (mu f64) (thresh f64)) -> bool
     (if (f64> (theta-inf e pt) thresh) t
-      (let* ((n (env-n e)) (has-b (or (env-has-lo e) (env-has-hi e)))
+      (let* ((n (env-n e)) (has-b (or (env-has-lo e) (env-has-hi e) (env-has-fixed e)))
              (st (if has-b (stat-res gl (du-zl du) (du-zu du) 0 n 0.0) (inf-norm gl))))
         (if (f64> st thresh) t
           (let ((mi (env-mineq e)))
