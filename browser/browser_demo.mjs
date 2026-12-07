@@ -30,7 +30,7 @@ const PRESETS = {
       (btn :style btn :on-tap (Inc) "Click +1 (Live Wasm HitIndex + AMLV1)")
       (grid :cols (auto-fit 240px) :gap 12px
         (box :style tile (h2 "Tier 1 Pure") (p "Zero network, zero storage, zero auto-fetch."))
-        (box :style tile (h2 "Lean 4 Verified") (p "167 public Lean 4.36.0 0-sorry proofs."))
+        (box :style tile (h2 "Lean 4 Verified") (p "203 public Lean 4.36.0 0-sorry proofs."))
         (box :style tile (h2 "Reactive AMLV1") (p (bind-text (cat "Clicks: " (int->str clicks)))))))))`,
   },
   ssrf: {
@@ -211,6 +211,7 @@ async function boot() {
     let cspInfo = null;
     let shellInfo = null;
     let storageInfo = null;
+    let corsSriInfo = null;
     if (mode === "aml" && exp.browser_a11y_tree_json) {
       const ab = callBytes(exp, exp.browser_a11y_tree_json, srcBytes, 16384);
       if (ab) { try { a11yInfo = JSON.parse(TD.decode(ab)); } catch {} }
@@ -269,6 +270,11 @@ async function boot() {
       }
     }
 
+    if (exp.browser_cors_sri_json) {
+      const csb = callBytes(exp, exp.browser_cors_sri_json, srcBytes, 4096);
+      if (csb) { try { corsSriInfo = JSON.parse(TD.decode(csb)); } catch {} }
+    }
+
     const dt = (performance.now() - t0).toFixed(2);
     renderTime.textContent = `${dt} ms (${rendered ? "rendered" : "blocked"}, state=${session.stateN}, dirty=${session.dirtyCount}/6)`;
     logEl.textContent = JSON.stringify({
@@ -279,6 +285,7 @@ async function boot() {
       csp_level3: cspInfo?.policy || null,
       multi_tab_shell: shellInfo ? { tab_count: shellInfo.shell?.tab_count, drain_count: shellInfo.shell?.drain_count, png_bytes: shellInfo.png_bytes } : null,
       partitioned_storage: storageInfo,
+      cors_corp_sri: corsSriInfo,
       interactive_session: {
         state_n: session.stateN,
         scroll_y: session.scrollY,
