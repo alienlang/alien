@@ -1,0 +1,333 @@
+;;; Featherstone tree dynamics, using body-coordinate Plucker motion and force.
+;;; DOFs are packed in body order, skipping fixed joints. External wrenches are body-local.
+(module exp.robo_dyn
+  (import result :as r)
+  (import exp.robo_spatial :as s)
+  (export robo-fk robo-rnea robo-crba robo-aba robo-gravity robo-bias robo-coriolis robo-energy robo-simulate-rk4
+    RoboEnergy RoboStep)
+
+  ;; Local joint data shared by every topological sweep: parent, DOF, axis, and placement.
+  (type Frame (tuple i64 i64 i64 (f64-vec 12)))
+  ;; Kinetic, potential, and their sum.
+  (type RoboEnergy (tuple f64 f64 f64))
+  ;; A new generalized position and velocity after one RK4 step.
+  (type RoboStep (pair f64-vec f64-vec))
+  ;; Velocity, bias acceleration and accumulated local wrench/inertia as needed by each pass.
+  (type RneaLink (tuple f64-vec f64-vec f64-vec))
+  (type AbaLink (tuple f64-vec f64-vec f64-vec (f64-vec 36)))
+  ;; Joint elimination coefficients U, d and u (0 for a fixed joint).
+  (type Elim (tuple f64-vec f64 f64))
+
+  ;; Reinterpret packed lengths established by model admission or fixed-size allocation.
+  (def- (unsafe-cast a b) ((x a)) -> b (let ((i 1)) (at (vec 0 x) i)))
+  ;; Return a Cartesian axis times a scalar for the principal-axis joint kernels.
+  (def- axis3 ((k i64) (x f64)) -> (f64-vec 3)
+    (cond ((fx= k 0) (s/v3 x 0.0 0.0)) ((fx= k 1) (s/v3 0.0 x 0.0)) (t (s/v3 0.0 0.0 x))))
+  ;; Materialize the one nonzero component of a motion subspace, if any.
+  (def- basis6 ((k i64) (x f64)) -> f64-vec
+    (if (fx< k 0) (f64-vec-make 6 0.0) (f64-vec-set (f64-vec-make 6 0.0) k x)))
+  ;; Fixed links do not consume generalized coordinates.
+  (def- joint-value ((q f64-vec) (i i64)) -> f64
+    (if (fx< i 0) 0.0 (f64-vec-ref q i)))
+  ;; Local pose is the constant placement followed by the joint's displacement.
+  (def- joint-pose ((base (f64-vec 12)) (k i64) (q f64)) -> (f64-vec 12)
+    (cond ((fx< k 0) base)
+      ((fx< k 3) (s/compose-pose base (s/exp-rotation (axis3 k q))))
+      (t (s/make-pose base (s/v3-add (s/pose-position base) (s/pose-rotate base (axis3 (fx- k 3) q)))))))
+  ;; Convert validated topology into flat local transforms and stable DOF indices.
+  (def- make-frames ((m s/RoboData) (q f64-vec) (i i64) (j i64) (n i64) (out (!vec Frame))) -> (vec Frame)
+    (if (fx= i n) out
+      (let* ((p (at (at m 0) i)) (kind (at (at m 1) i))
+             (k (if (fixnump kind) (fx- kind 1) -1)) (d (if (fx< k 0) -1 j))
+             (x (joint-pose (s/body-pose (unsafe-cast (at (at m 2) i))) k (joint-value q d))))
+        (make-frames m q (fx+ i 1) (if (fx< d 0) j (fx+ j 1)) n
+          (put out i (vec (if (fixnump p) p -1) d k x))))))
+  ;; Set up one indexed transform per body after resource checks.
+  (def- frames ((m s/RoboData) (q f64-vec)) -> (vec Frame)
+    (let ((n (len (at m 0))))
+      (make-frames m q 0 0 n (vec-make n (vec -1 -1 -1 (s/robo-identity))))))
+  ;; Walk outward once to obtain all world poses.
+  (def- fk-pass ((fs (vec Frame)) (i i64) (n i64) (out (!vec f64-vec))) -> (r/Result (vec f64-vec) str)
+    (if (fx= i n) (r/Ok out)
+      (let* ((f (at fs i)) (p (at f 0)) (x (at f 3))
+             (w (if (fx< p 0) x (s/compose-pose (unsafe-cast (at out p)) x))))
+        (if (s/lanes-finite? w) (fk-pass fs (fx+ i 1) n (put out i w))
+          (r/Err "robo: nonfinite world pose")))))
+  ;; Return world poses in body order, including fixed links.
+  (def (robo-fk a) ((model a) (q f64-vec)) -> (r/Result (vec f64-vec) str)
+    (match (s/robo-model-data model)
+      ((r/Err e) (r/Err e))
+      ((r/Ok m)
+       (if (s/lanes-valid? q (at m 3))
+         (let ((n (len (at m 0)))) (fk-pass (frames m q) 0 n (vec-make n (s/robo-identity))))
+         (r/Err "robo: invalid position")))))
+
+  ;; Expand a six-lane sum without a runtime loop, keeping the original accumulation order.
+  (defmacro row-dot (a v base i acc)
+    (if (= i 6) acc
+      `(row-dot ,a ,v ,base ,(+ i 1)
+        (f64+ ,acc (f64* (f64-vec-ref ,a (fx+ ,base ,i)) (f64-vec-ref ,v ,i))))))
+  ;; A row of a spatial matrix times a spatial vector, in fixed scalar order.
+  (def- dot-row ((a f64-vec) (v f64-vec) (base i64)) -> f64
+    (row-dot a v base 0 0.0))
+  ;; Multiply a packed spatial inertia by a twist.
+  (def- mv6 ((a f64-vec) (v f64-vec) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i 6) out
+      (mv6 a v (fx+ i 1) (f64-vec-set out i (dot-row a v (fx* i 6))))))
+  ;; Copy a symmetric inertia's joint column, used for U = IA S.
+  (def- col6 ((a f64-vec) (k i64) (j i64) (out !f64-vec)) -> f64-vec
+    (if (fx= j 6) out
+      (col6 a k (fx+ j 1) (f64-vec-set out j (f64-vec-ref a (fx+ (fx* j 6) k))))))
+  ;; Compute a column of X^T I X by transforming a basis motion and then its dual wrench.
+  (def- transform-column ((a f64-vec) (x (f64-vec 12)) (j i64)) -> f64-vec
+    (s/force-x x (mv6 a (s/motion-x x (basis6 j 1.0)) 0 (f64-vec-make 6 0.0))))
+  ;; Store a symmetric, accumulated inertia entry once on each side of the diagonal.
+  (def- symmetric-add ((base f64-vec) (f f64-vec) (j i64) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i 6) out
+      (let* ((ij (fx+ (fx* i 6) j)) (ji (fx+ (fx* j 6) i))
+             (v (f64+ (f64-vec-ref base ij) (f64-vec-ref f i)))
+             ((a !f64-vec) (f64-vec-set out ij v)))
+        (symmetric-add base f j (fx+ i 1) (if (fx= ij ji) a (f64-vec-set a ji v))))))
+  ;; Accumulate a transformed child inertia at its parent, exactly mirroring the entries.
+  (def- transform-add ((base (f64-vec 36)) (child (f64-vec 36)) (x (f64-vec 12)) (j i64) (out !f64-vec)) -> (f64-vec 36)
+    (if (fx= j 6) (unsafe-cast out)
+      (transform-add base child x (fx+ j 1) (symmetric-add base (transform-column child x j) j j out))))
+  ;; Form only the independent Schur updates and mirror them; the row scale is computed once.
+  (def- rank1-row ((a f64-vec) (u f64-vec) (j i64) (k i64) (scale f64) (out !f64-vec)) -> !f64-vec
+    (if (fx= k 6) out
+      (let* ((jk (fx+ (fx* j 6) k)) (kj (fx+ (fx* k 6) j))
+             (v (f64- (f64-vec-ref a jk) (f64* scale (f64-vec-ref u k))))
+             ((next !f64-vec) (f64-vec-set out jk v)))
+        (rank1-row a u j (fx+ k 1) scale (if (fx= j k) next (f64-vec-set next kj v))))))
+  ;; Subtract the one-DOF Schur update in ABA's reverse sweep.
+  (def- rank1 ((a (f64-vec 36)) (u f64-vec) (d f64) (i i64) (out !f64-vec)) -> (f64-vec 36)
+    (if (fx= i 6) (unsafe-cast out)
+      (rank1 a u d (fx+ i 1) (rank1-row a u i i (f64/ (f64-vec-ref u i) d) out))))
+  ;; Scalar operation unrolled only by the compiler; unlike SIMD AXPY, this never contracts.
+  (def- axpy ((a f64-vec) (b f64-vec) (s f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (axpy a b s (fx+ i 1) n (f64-vec-set out i (f64+ (f64-vec-ref a i) (f64* s (f64-vec-ref b i)))))))
+  ;; Add a scaled vector in deterministic evaluation order.
+  (def- add-scaled ((a f64-vec) (b f64-vec) (s f64)) -> f64-vec
+    (let ((n (f64-vec-len a))) (axpy a b s 0 n (f64-vec-make n 0.0))))
+  ;; Add just the generalized acceleration in the joint's local subspace.
+  (def- add-joint ((v f64-vec) (k i64) (x f64)) -> f64-vec
+    (if (fx< k 0) v (f64-vec-set v k (f64+ (f64-vec-ref v k) x))))
+  ;; Gravity is applied as a negative base acceleration, not a wrench per link.
+  (def- base-acc ((g f64-vec)) -> f64-vec (s/join3 (s/v3 0.0 0.0 0.0) (s/v3-scale (s/head3 g) -1.0)))
+  ;; Extract one body-local wrench from the packed external load vector.
+  (def- wrench ((ext f64-vec) (i i64)) -> f64-vec
+    (if (fx= (f64-vec-len ext) 0) (f64-vec-make 6 0.0)
+      (let ((o (fx* 6 i)))
+        (s/join3 (s/v3 (f64-vec-ref ext o) (f64-vec-ref ext (fx+ o 1)) (f64-vec-ref ext (fx+ o 2)))
+          (s/v3 (f64-vec-ref ext (fx+ o 3)) (f64-vec-ref ext (fx+ o 4)) (f64-vec-ref ext (fx+ o 5)))))))
+  ;; Validate applied loads before any dynamics workspace is allocated.
+  (def- loads-ok? ((m s/RoboData) (q f64-vec) (dq f64-vec) (a f64-vec) (g f64-vec) (ext f64-vec)) -> bool
+    (let ((n (at m 3)))
+      (and (s/lanes-valid? q n) (s/lanes-valid? dq n) (s/lanes-valid? a n) (s/lanes-valid? g 3)
+        (or (fx= (f64-vec-len ext) 0) (s/lanes-valid? ext (fx* 6 (len (at m 0))))))))
+  ;; The common outward velocity update produces v and c = v x S dq.
+  (def- velocity ((f Frame) (vp f64-vec) (dq f64-vec)) -> (pair f64-vec f64-vec)
+    (let* ((k (at f 2)) (x (at f 3)) (vj (joint-value dq (at f 1)))
+           (v (add-joint (s/motion-x x vp) k vj)))
+      (cons v (if (fx< k 0) (f64-vec-make 6 0.0) (s/cross-m v (basis6 k vj))))))
+  ;; Compute link bias wrench v x* (I v) - fext once per dynamics sweep.
+  (def- bias-force ((v f64-vec) (ic (f64-vec 36)) (ext f64-vec) (i i64)) -> f64-vec
+    (add-scaled (s/cross-f v (mv6 ic v 0 (f64-vec-make 6 0.0))) (wrench ext i) -1.0))
+
+  ;; Sum child reaction wrenches inward and project each articulated joint's torque.
+  (def- rnea-back ((fs (vec Frame)) (i i64) (st (!vec RneaLink)) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx< i 0) (s/finite-result out)
+      (let* ((f (at fs i)) (p (at f 0)) (j (at f 1)) (force (at (at st i) 2))
+             ((next (!vec RneaLink)) (if (fx< p 0) st
+                            (let ((z (at st p)))
+                              (put st p (vec (at z 0) (at z 1) (add-scaled (at z 2) (s/force-x (at f 3) force) 1.0)))))))
+        (if (s/lanes-finite? force)
+          (rnea-back fs (fx- i 1) next (if (fx< j 0) out (f64-vec-set out j (f64-vec-ref force (at f 2)))))
+          (r/Err "robo: nonfinite inverse dynamics")))))
+  ;; Outward Newton-Euler sweep: establish velocity, acceleration and local load.
+  (def- rnea-forward ((m s/RoboData) (fs (vec Frame)) (dq f64-vec) (ddq f64-vec) (a0 f64-vec) (ext f64-vec)
+                       (i i64) (n i64) (st (!vec RneaLink))) -> (r/Result f64-vec str)
+    (if (fx= i n) (rnea-back fs (fx- n 1) st (f64-vec-make (at m 3) 0.0))
+      (let* ((fr (at fs i)) (p (at fr 0)) (j (at fr 1)) (k (at fr 2))
+             (vc (velocity fr (if (fx< p 0) (f64-vec-make 6 0.0) (at (at st p) 0)) dq))
+             (ax (s/motion-x (at fr 3) (if (fx< p 0) a0 (at (at st p) 1))))
+             (a (add-joint (add-scaled ax (cdr vc) 1.0) k (joint-value ddq j)))
+             (ic (s/body-inertia (unsafe-cast (at (at m 2) i))))
+             (f (add-scaled (mv6 ic a 0 (f64-vec-make 6 0.0)) (bias-force (car vc) ic ext i) 1.0)))
+        (rnea-forward m fs dq ddq a0 ext (fx+ i 1) n (put st i (vec (car vc) a f))))))
+  ;; Shared admitted RNEA path, with O(bodies) work and storage.
+  (def- rnea-core ((m s/RoboData) (q f64-vec) (dq f64-vec) (ddq f64-vec) (g f64-vec) (ext f64-vec)) -> (r/Result f64-vec str)
+    (let ((n (len (at m 0))) (z (f64-vec-make 6 0.0)))
+      (rnea-forward m (frames m q) dq ddq (base-acc g) ext 0 n (vec-make n (vec z z z)))))
+  ;; Inverse dynamics with either an empty wrench vector or six lanes per body.
+  (def (robo-rnea a) ((model a) (q f64-vec) (dq f64-vec) (ddq f64-vec) (g f64-vec) (ext f64-vec)) -> (r/Result f64-vec str)
+    (match (s/robo-model-data model)
+      ((r/Err e) (r/Err e))
+      ((r/Ok m)
+       (if (loads-ok? m q dq ddq g ext) (rnea-core m q dq ddq g ext) (r/Err "robo: invalid inverse-dynamics input")))))
+  ;; Combined gravity and velocity-dependent generalized loading, with no external forces.
+  (def (robo-bias a) ((model a) (q f64-vec) (dq f64-vec) (g f64-vec)) -> (r/Result f64-vec str)
+    (match (s/robo-model-data model)
+      ((r/Err e) (r/Err e))
+      ((r/Ok m)
+       (let ((n (at m 3)))
+         (if (and (s/lanes-valid? q n) (s/lanes-valid? dq n) (s/lanes-valid? g 3))
+           (rnea-core m q dq (f64-vec-make n 0.0) g (f64-vec-make 0 0.0)) (r/Err "robo: invalid bias input"))))))
+  ;; Gravity-only generalized torque.
+  (def (robo-gravity a) ((model a) (q f64-vec) (g f64-vec)) -> (r/Result f64-vec str)
+    (match (s/robo-model-data model)
+      ((r/Err e) (r/Err e))
+      ((r/Ok m)
+       (let ((n (at m 3)))
+         (if (and (s/lanes-valid? q n) (s/lanes-valid? g 3))
+           (let ((z (f64-vec-make n 0.0))) (rnea-core m q z z g (f64-vec-make 0 0.0))) (r/Err "robo: invalid gravity input"))))))
+  ;; The velocity-dependent product C(q, dq) dq, without choosing a nonunique C matrix.
+  (def (robo-coriolis a) ((model a) (q f64-vec) (dq f64-vec)) -> (r/Result f64-vec str)
+    (robo-bias model q dq (s/v3 0.0 0.0 0.0)))
+
+  ;; Fill a composite inertia array with the individual link inertias.
+  (def- inertias ((bs (vec f64-vec)) (i i64) (n i64) (out (!vec (f64-vec 36)))) -> (!vec (f64-vec 36))
+    (if (fx= i n) out (inertias bs (fx+ i 1) n (put out i (s/body-inertia (unsafe-cast (at bs i)))))))
+  ;; Walk only the ancestors of one joint and mirror all computed entries exactly.
+  (def- crba-column ((fs (vec Frame)) (i i64) (j i64) (n i64) (f f64-vec) (out !f64-vec)) -> !f64-vec
+    (let* ((fr (at fs i)) (p (at fr 0)) (k (at fr 1))
+           ((m !f64-vec) (cond ((fx< k 0) out)
+                             ((fx= k j) (f64-vec-set out (fx+ (fx* j n) j) (f64-vec-ref f (at fr 2))))
+                             (t (let ((v (f64-vec-ref f (at fr 2))))
+                                  (f64-vec-set (f64-vec-set out (fx+ (fx* j n) k) v) (fx+ (fx* k n) j) v))))))
+      (if (fx< p 0) m (crba-column fs p j n (s/force-x (at fr 3) f) m))))
+  ;; Fold each composite inertia into its parent after extracting the current joint column.
+  (def- crba-pass ((fs (vec Frame)) (i i64) (n i64) (ics (!vec (f64-vec 36))) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx< i 0) (s/finite-result out)
+      (let* ((fr (at fs i)) (p (at fr 0)) (j (at fr 1)) (ic (at ics i))
+             ((m !f64-vec) (if (fx< j 0) out (crba-column fs i j n (col6 ic (at fr 2) 0 (f64-vec-make 6 0.0)) out)))
+             ((next (!vec (f64-vec 36))) (if (fx< p 0) ics
+                (put ics p (transform-add (at ics p) ic (at fr 3) 0 (f64-vec-make 36 0.0))))))
+        (crba-pass fs (fx- i 1) n next m))))
+  ;; Dense symmetric mass matrix (row-major). Composite folding is O(bodies); output costs O(DOF^2).
+  (def (robo-crba a) ((model a) (q f64-vec)) -> (r/Result f64-vec str)
+    (match (s/robo-model-data model)
+      ((r/Err e) (r/Err e))
+      ((r/Ok m)
+       (let* ((n (at m 3)) (bs (at m 2)) (nb (len bs)))
+         (if (and (or (fx= n 0) (fx<= n (fx/ (at m 4) n))) (s/lanes-valid? q n))
+           (crba-pass (frames m q) (fx- nb 1) n (inertias bs 0 nb (vec-make nb (f64-vec-make 36 0.0)))
+             (f64-vec-make (fx* n n) 0.0))
+           (r/Err "robo: mass matrix exceeds lane cap or invalid position"))))))
+
+  ;; Initialize velocities, bias accelerations, articulated inertias and bias wrenches.
+  (def- aba-init ((m s/RoboData) (fs (vec Frame)) (dq f64-vec) (ext f64-vec) (i i64) (n i64) (st (!vec AbaLink))) -> (!vec AbaLink)
+    (if (fx= i n) st
+      (let* ((fr (at fs i)) (p (at fr 0))
+             (vc (velocity fr (if (fx< p 0) (f64-vec-make 6 0.0) (at (at st p) 0)) dq))
+             (ic (s/body-inertia (unsafe-cast (at (at m 2) i)))))
+        (aba-init m fs dq ext (fx+ i 1) n (put st i (vec (car vc) (cdr vc) (bias-force (car vc) ic ext i) ic))))))
+  ;; Pass the reduced inertia and force to the parent, with a distinct weld path for fixed joints.
+  (def- aba-parent ((z AbaLink) (p AbaLink) (x (f64-vec 12)) (k i64) (e Elim)) -> AbaLink
+    (let* ((ic (at z 3)) (v (at e 0)) (d (at e 1)) (u (at e 2))
+           (ia (if (fx< k 0) ic (rank1 ic v d 0 (f64-vec-make 36 0.0))))
+           (pa (add-scaled (at z 2) (mv6 ia (at z 1) 0 (f64-vec-make 6 0.0)) 1.0))
+           (f (if (fx< k 0) pa (add-scaled pa v (f64/ u d)))))
+      (vec (at p 0) (at p 1) (add-scaled (at p 2) (s/force-x x f) 1.0)
+        (transform-add (at p 3) ia x 0 (f64-vec-make 36 0.0)))))
+  ;; Outward ABA solve: recover scalar accelerations and propagate full body acceleration.
+  (def- aba-solve ((fs (vec Frame)) (st (vec AbaLink)) (es (vec Elim)) (a0 f64-vec)
+                   (i i64) (n i64) (as (!vec f64-vec)) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= i n) (s/finite-result out)
+      (let* ((fr (at fs i)) (p (at fr 0)) (j (at fr 1)) (k (at fr 2)) (e (at es i))
+             (a (add-scaled (s/motion-x (at fr 3) (if (fx< p 0) a0 (at as p))) (at (at st i) 1) 1.0))
+             (qdd (if (fx< j 0) 0.0 (f64/ (f64- (at e 2) (dot-row (at e 0) a 0)) (at e 1))))
+             (ai (add-joint a k qdd)))
+        (if (s/lanes-finite? ai)
+          (aba-solve fs st es a0 (fx+ i 1) n (put as i ai) (if (fx< j 0) out (f64-vec-set out j qdd)))
+          (r/Err "robo: nonfinite forward dynamics")))))
+  ;; Eliminate each joint from the leaves inward; do not divide on an invalid pivot.
+  (def- aba-back ((fs (vec Frame)) (tau f64-vec) (a0 f64-vec) (i i64) (n i64) (st (!vec AbaLink)) (es (!vec Elim)))
+    -> (r/Result f64-vec str)
+    (if (fx< i 0)
+      (aba-solve fs st es a0 0 n (vec-make n (f64-vec-make 6 0.0)) (f64-vec-make (f64-vec-len tau) 0.0))
+      (let* ((fr (at fs i)) (p (at fr 0)) (j (at fr 1)) (k (at fr 2)) (z (at st i))
+             (u (if (fx< j 0) 0.0 (f64- (f64-vec-ref tau j) (f64-vec-ref (at z 2) k))))
+             (v (if (fx< j 0) (f64-vec-make 6 0.0) (col6 (at z 3) k 0 (f64-vec-make 6 0.0))))
+             (d (if (fx< j 0) 1.0 (f64-vec-ref v k))))
+        (if (and (f64> d 0.0) (s/scalar-finite? d) (s/scalar-finite? u) (s/lanes-finite? v))
+          (let* ((e (vec v d u))
+                 ((next (!vec AbaLink)) (if (fx< p 0) st (put st p (aba-parent z (at st p) (at fr 3) k e)))))
+            (aba-back fs tau a0 (fx- i 1) n next (put es i e)))
+          (r/Err "robo: singular or nonfinite articulated inertia")))))
+  ;; Linear-time articulated-body forward dynamics after validation.
+  (def- aba-core ((m s/RoboData) (q f64-vec) (dq f64-vec) (tau f64-vec) (g f64-vec) (ext f64-vec)) -> (r/Result f64-vec str)
+    (let* ((n (len (at m 0))) (fs (frames m q)) (z (f64-vec-make 6 0.0))
+           ((st (!vec AbaLink)) (aba-init m fs dq ext 0 n (vec-make n (vec z z z (f64-vec-make 36 0.0))))))
+      (aba-back fs tau (base-acc g) (fx- n 1) n st (vec-make n (vec z 1.0 0.0)))))
+  ;; Solve forward dynamics without materializing M or factorizing a dense matrix.
+  (def (robo-aba a) ((model a) (q f64-vec) (dq f64-vec) (tau f64-vec) (g f64-vec) (ext f64-vec)) -> (r/Result f64-vec str)
+    (match (s/robo-model-data model)
+      ((r/Err e) (r/Err e))
+      ((r/Ok m)
+       (if (loads-ok? m q dq tau g ext) (aba-core m q dq tau g ext) (r/Err "robo: invalid forward-dynamics input")))))
+
+  ;; Track world COM height and local spatial kinetic energy in one outward sweep.
+  (def- energy-pass ((m s/RoboData) (fs (vec Frame)) (dq f64-vec) (g (f64-vec 3)) (i i64) (n i64)
+     (st (!vec (pair (f64-vec 12) f64-vec))) (ke f64) (pe f64)) -> (r/Result RoboEnergy str)
+    (if (fx= i n)
+      (let ((e (f64+ ke pe)))
+        (if (and (s/scalar-finite? ke) (s/scalar-finite? pe) (s/scalar-finite? e))
+          (let (((out RoboEnergy) (vec ke pe e))) (r/Ok out))
+          (r/Err "robo: nonfinite energy")))
+      (let* ((fr (at fs i)) (p (at fr 0)) (x (at fr 3))
+             (wp (if (fx< p 0) x (s/compose-pose (car (at st p)) x)))
+             (v (car (velocity fr (if (fx< p 0) (f64-vec-make 6 0.0) (cdr (at st p))) dq)))
+             ((b (f64-vec 25)) (unsafe-cast (at (at m 2) i)))
+             (pv (s/v3-add (s/pose-position wp) (s/pose-rotate wp (s/body-com b))))
+             (iv (mv6 (s/body-inertia b) v 0 (f64-vec-make 6 0.0))))
+        (energy-pass m fs dq g (fx+ i 1) n (put st i (cons wp v))
+          (f64+ ke (f64* 0.5 (dot-row iv v 0))) (f64- pe (f64* (s/body-mass b) (s/v3-dot g pv)))))))
+  ;; Return kinetic, potential (zero at world origin), and total mechanical energy.
+  (def (robo-energy a) ((model a) (q f64-vec) (dq f64-vec) (g f64-vec)) -> (r/Result RoboEnergy str)
+    (match (s/robo-model-data model)
+      ((r/Err e) (r/Err e))
+      ((r/Ok m)
+       (let ((nd (at m 3)) (n (len (at m 0))))
+         (if (and (s/lanes-valid? q nd) (s/lanes-valid? dq nd) (s/lanes-valid? g 3))
+           (energy-pass m (frames m q) dq (unsafe-cast g) 0 n (vec-make n (cons (s/robo-identity) (f64-vec-make 6 0.0))) 0.0 0.0)
+           (r/Err "robo: invalid energy input"))))))
+  ;; Combine four RK4 stages componentwise, preserving the classical 1:2:2:1 weights.
+  (def- rk-sum ((q f64-vec) (a f64-vec) (b f64-vec) (c f64-vec) (d f64-vec) (h f64)) -> f64-vec
+    (add-scaled q (add-scaled (add-scaled a d 1.0) (add-scaled b c 1.0) 2.0) (f64/ h 6.0)))
+  ;; Keep intermediate states within the admitted numeric domain before evaluating another stage.
+  (def- rk-acc ((m s/RoboData) (q f64-vec) (v f64-vec) (tau f64-vec) (g f64-vec) (ext f64-vec)) -> (r/Result f64-vec str)
+    (if (and (s/lanes-valid? q (at m 3)) (s/lanes-valid? v (at m 3)))
+      (aba-core m q v tau g ext) (r/Err "robo: RK4 stage left numeric domain")))
+  ;; Four ABA evaluations of the same constant body-local loads.
+  (def- rk-step ((m s/RoboData) (q f64-vec) (v f64-vec) (tau f64-vec) (g f64-vec) (ext f64-vec) (h f64))
+    -> (r/Result RoboStep str)
+    (let ((hh (f64* h 0.5)))
+      (match (aba-core m q v tau g ext)
+        ((r/Err e) (r/Err e))
+        ((r/Ok a)
+         (let ((vb (add-scaled v a hh)))
+           (match (rk-acc m (add-scaled q v hh) vb tau g ext)
+             ((r/Err e) (r/Err e))
+             ((r/Ok b)
+              (let ((vc (add-scaled v b hh)))
+                (match (rk-acc m (add-scaled q vb hh) vc tau g ext)
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok c)
+                   (let ((vd (add-scaled v c h)))
+                     (match (rk-acc m (add-scaled q vc h) vd tau g ext)
+                       ((r/Err e) (r/Err e))
+                       ((r/Ok d)
+                        (let ((qn (rk-sum q v vb vc vd h)) (vn (rk-sum v a b c d h)))
+                          (if (and (s/lanes-valid? qn (at m 3)) (s/lanes-valid? vn (at m 3)))
+                            (r/Ok (cons qn vn)) (r/Err "robo: RK4 result left numeric domain"))))))))))))))))
+  ;; Advance one positive finite RK4 timestep. This is not a symplectic integrator.
+  (def (robo-simulate-rk4 a) ((model a) (q f64-vec) (v f64-vec) (tau f64-vec) (g f64-vec) (ext f64-vec) (h f64))
+    -> (r/Result RoboStep str)
+    (match (s/robo-model-data model)
+      ((r/Err e) (r/Err e))
+      ((r/Ok m)
+       (if (and (f64> h 0.0) (not (f64> h 1.0e40)) (loads-ok? m q v tau g ext))
+         (rk-step m q v tau g ext h) (r/Err "robo: invalid RK4 state, loads or timestep")))))
+)
