@@ -8,7 +8,7 @@
 ;;;   spectral_pde Fourier PDE soliton/vortex oracles, raw-field SHA-256 parity, extreme-scale regressions, and 56,000 bounded edge trials per heap mode.
 ;;;   cone  Strict LP/QP/SOCP certificates, SHA-256 transcript parity, and 51,200 malformed inputs per mode.
 ;;;   stoch Pure Itô SDE (Euler-Maruyama, Milstein, Platen SRK, pmap-vec ensembles) and Gillespie/Gibson-Bruck/Tau-Leaping SSA oracles, SHA-256 parity across all targets, and 60,000 wide-int/edge/absorbing trials at -O2/GC64K.
-;;;   cheb Pure spectral math oracles, transcript parity and 50,000 bounded rejections per mode.
+;;;   cheb Pure spectral math oracles, transcript parity, R74 sub-16 degree budgets, and 50,000 bounded rejections per mode.
 ;;;   fvm_euler  Pure compressible Euler and shallow-water oracles, mode/ISA/strip parity, and 56,000 validation trials.
 ;;;   cfd   Strict LBM and MAC flow oracles, SHA-256 target/core parity, and 56k bounded validation trials.
 ;;;   control Pure state-space c2d/Bode/PID, DARE/CARE LQR/LQG, and ADMM MPC oracles, SHA-256 parity, and 50k hostile trials.
@@ -181,7 +181,7 @@
 ;;;   ddg  Pure surface curvature, heat distances, harmonic UV, and implicit flow oracles; exact transcript parity and 60,000 edge trials.
 ;;;   geom3d  Exact hull and distance oracles, welded cube cases, and closed mesh processing. SHA-256 target parity and 51,200 malformed inputs at -O2/GC64K.
 ;;;   delaunay  Exact planar geometry oracles, cross-target SHA-256 parity and 50,000 bounded rejections at -O2/GC64K.
-;;;   ann      exp.ann, exp.ann_hnsw, exp.ann_pq zero-caps strict compiles, exact/HNSW/PQ/IVF-PQ recall oracles, SHA-256 parity across -O1/-O2/GC64K/AArch64, and 60,000 hostile/wide-int fuzz trials at -O2/GC64K.
+;;;   ann      exp.ann, exp.ann_hnsw, exp.ann_pq zero-caps strict compiles, exact/HNSW/PQ/IVF-PQ recall oracles, SHA-256 parity across -O1/-O2/GC64K/AArch64, 60,000 hostile/wide-int fuzz trials at -O2/GC64K, R74 regressions (f64-sound exact L2 certificate vs brute force, PQ centroid range, f64-sound PQ/IVF-PQ nearest-centroid certificates for far points, exact AHN1 slab round trip, stamped duplicate-edge checks; all modes + AArch64) and the full-degree AHN1 decode timing guard (tests/exp_ann_dos_time.aln, -O1/-O2).
 ;;;   sig_stats DPSS, Welch, Hilbert, Burg/Yule-Walker and FastICA oracles; SHA-256 parity and bounded validation.
 ;;;   survival  Strict Kaplan-Meier, logrank, competing-risks, Cox and AFT oracles, parity and edge trials.
 ;;;   econ     Pure econometric oracles, native/GC64K/AArch64 transcript parity, and 56,000 wide-input trials per heap mode.
@@ -2800,7 +2800,14 @@
       (list "--strict-types" "--caps" "none") "ANN_ORACLES_OK" (all-modes))
     (oracle-parity repo-dir alien tmp-dir "exp_ann")
     (run-modes repo-dir alien "exp_ann H2/M5 regressions & 60,000 hostile/wide-int fuzz trials" "tests/exp_ann_edge_test.aln"
-      (list "--strict-types" "--caps" "none") "ANN_EDGE_OK 60000_FUZZ_TRIALS 0_RAISES ALL_TESTS_PASSED" (all-modes))))
+      (list "--strict-types" "--caps" "none") "ANN_EDGE_OK 60000_FUZZ_TRIALS 0_RAISES ALL_TESTS_PASSED" (all-modes))
+    (run-modes repo-dir alien "exp_ann R74 f64-sound exact/PQ/IVF-PQ certificates, PQ centroid range, AHN1 slab and edges"
+      "tests/exp_ann_r74_regress_test.aln" (list "--strict-types" "--caps" "none") "ANN_R74_OK checks=19 ALL_TESTS_PASSED"
+      (all-modes))
+    (run-pure-a64-marker repo-dir alien tmp-dir "exp_ann_r74" "tests/exp_ann_r74_regress_test.aln"
+      "ANN_R74_OK checks=19 ALL_TESTS_PASSED")
+    (run-modes repo-dir alien "exp_ann full-degree AHN1 decode within 4x of one-edge decode" "tests/exp_ann_dos_time.aln"
+      (list "--strict-types" "--caps" "io") "ANN_DOS_OK" (list 'o1 'o2))))
 
 ;; Checks all pure DDG entry points, bit-identical numeric transcripts and bounded hostile input handling.
 (def- run-ddg ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -4218,6 +4225,10 @@
     (run-modes repo-dir alien "exp.cheb review regressions" "tests/exp_cheb_review_test.aln"
       (list "--strict-types" "--caps" "none") "CHEB_REVIEW_OK" (all-modes))
     (run-pure-a64-marker repo-dir alien tmp-dir "exp_cheb_review" "tests/exp_cheb_review_test.aln" "CHEB_REVIEW_OK")
+    (run-modes repo-dir alien "exp.cheb R74 sub-16 degree budgets" "tests/exp_cheb_r74_regress_test.aln"
+      (list "--strict-types" "--caps" "none") "CHEB_R74_OK budgets=0..17 ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64-marker repo-dir alien tmp-dir "exp_cheb_r74" "tests/exp_cheb_r74_regress_test.aln"
+      "CHEB_R74_OK budgets=0..17 ALL_TESTS_PASSED")
     (cheb-edge repo-dir alien tmp-dir)))
 
 ;; Bounds both heaps with the same rejection corpus; GNU time also asserts the actual RSS ceiling.
@@ -4271,7 +4282,7 @@
 
 ;; Lock the complete binary state transcript across compiler modes, heaps, cores and ISAs.
 (def- cfd-marker () -> str
-  "CFD_OK 7204334144bc20e0cc1e659b1fcbb218c329a11e3fe33e2bb474aba72b950e91")
+  "CFD_OK 4abedacb516adc9e31b2b886b901855febef0c20418d5bf254ce6eca0175d167")
 
 ;; Exercise the eight-band code path both on one CPU and on eight CPUs.
 (def- run-cfd-cores ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
