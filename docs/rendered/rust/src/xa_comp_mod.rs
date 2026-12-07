@@ -2833,7 +2833,7 @@ pub fn xa_jit_aln_prep_fast(uforms: Val, embed: Val, pm: Val) -> Val {
         let forms = (if (!((flags & 1) == 0)) { xa_nvl_forms(uforms) } else { uforms });
         let hasmod = (!((flags & 2) == 0));
         let modded = (if al_truthy(&(hasmod)) { xa_expand_modules(forms) } else { forms });
-        let expanded0 = (if al_truthy(&(hasmod)) { xa_expand_macros(modded) } else { (if (!((flags & 4) == 0)) { xa_expand_macros_body(modded, 0) } else { (if al_truthy(&(xa_tr_needs_p(modded))) { xa_expand_macros_body(modded, 0) } else { modded }) }) });
+        let expanded0 = (if al_truthy(&(hasmod)) { xa_expand_macros(modded) } else { (if (!((flags & 4) == 0)) { xa_expand_macros_body(modded, 0) } else { (if al_truthy(&(xa_tr_needs_p(modded))) { xa_expand_macros_body(modded, 0) } else { (if al_truthy(&(xa_ref_needs_p(modded))) { xa_expand_macros_body(modded, 0) } else { modded }) }) }) });
         let expanded = xa_mod_localize_gen_privs(expanded0, pm);
         cons(expanded, vec![uforms, expanded, pm])
     }

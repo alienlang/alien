@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 154 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 173 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1178,9 +1178,343 @@ function xaModRwTypeCont(val, tpset, env, kstk) {
   }
 }
 
-/** Entry point qualifying module-scoped type references in a surface type annotation. */
+/**
+ * Entry point qualifying module-scoped type references in a surface type annotation written outside any lexical
+ * scope (a top-level `type`, an `impl` header); a refinement spec's predicates see only its binder.
+ */
 function xaModRwType(texpr, tpset, env) {
-  return xaModRwTypeEval(texpr, tpset, env, null);
+  return xaModRwTypeLex(texpr, tpset, env, null);
+}
+
+/**
+ * `xa-mod-rw-type` for an annotation written inside lexical scope `lex`: a refinement spec's predicates are qualified
+ * as expressions with `lex` and the spec binder in scope, so a predicate naming a parameter or enclosing local that
+ * shares a module helper's name keeps reading that local instead of becoming the helper. A spec is read through the
+ * nullable `(? T)` and multi-value `(values T ...)` wrappers, the field types of a `(record ...)` and the key and element
+ * types of a container the desugaring reads it through (`xa-mod-rw-wrap-types`, `xa-mod-rw-rec-items`,
+ * `xa-mod-ctr-type-p`): qualified there as a plain type, `(? (i64 p (pos-p p)))`, `(record (:port (i64 p (pos-p p))))`
+ * or `(vec (i64 p (pos-p p)))` left the module helper `pos-p` bare, unbound, or silently the top-level `pos-p` of the
+ * same name.
+ */
+function xaModRwTypeLex(texpr, tpset, env, lex) {
+  if (al_truthy(xaModWrapTypeP(texpr))) {
+    return cons(head(texpr), xaModRwWrapTypes(tail(texpr), tpset, env, lex, null));
+  } else if (al_truthy(xaRecTypeP(texpr))) {
+    return cons(head(texpr), xaModRwRecItems(tail(texpr), tpset, env, lex, null));
+  } else if (al_truthy(xaModCtrTypeP(texpr, env))) {
+    return cons(
+      xaModRwTypeEval(head(texpr), tpset, env, null),
+      xaModRwWrapTypes(tail(texpr), tpset, env, lex, null)
+    );
+  } else if (al_truthy(xaModRspecShapeP(texpr))) {
+    return xaModRwRtype(texpr, tpset, env, lex);
+  } else {
+    return xaModRwTypeEval(texpr, tpset, env, null);
+  }
+}
+
+/**
+ * True for a container annotation whose key and element types may carry refinement specs (`xa-ref-ctr-parts`): a
+ * `list`, `vec`, `pvec` or `map` form, unique or length-indexed, whose head names no type the module sees.
+ */
+function xaModCtrTypeP(texpr, env) {
+  return (
+    al_bool((!(xaRefCtrParts(texpr, null) === null))) &&
+    al_bool((xaModTypeArity(head(texpr), env) === null))
+  );
+}
+
+/**
+ * True for a container annotation (`xa-mod-ctr-type-p`) whose key or element types reach an inline refinement spec
+ * (`xa-mod-rspec-kind` 2) through `(? T)` wrappers, inline record fields and nested containers, the leaves the element
+ * checks read (`xa-ref-spec-leaves`): `-> (vec (i64 p (> p (len result))))` is that container type, its spec reading
+ * `result`, while `-> (vec (non-empty result))` stays a `(T pred)` return.
+ */
+function xaModCtrSpecP(texpr, tpset, env) {
+  return (al_truthy(xaModCtrTypeP(texpr, env)) ? xaModSpecLeafP(tail(texpr), tpset, env, 0n) : null);
+}
+
+/** Worklist worker of `xa-mod-ctr-spec-p` over the types on `stk`, bounded by a node budget (nil past it). */
+function xaModSpecLeafP(stk, tpset, env, n) {
+  if (((pairp(stk) === null) || (n > 4096n))) {
+    return null;
+  } else {
+    const u = head(xaRefUnwrapOpt(head(stk), 0n));
+    if ((al_truthy(xaModRspecShapeP(u)) && al_equal(xaModRspecKind(u, tpset, env), 2n))) {
+      return true;
+    } else if (al_truthy(xaRecTypeP(u))) {
+      return xaModSpecLeafP(xaRefRecLeaves([u], tail(stk)), tpset, env, (n + 1n));
+    } else if (al_truthy(xaModCtrTypeP(u, env))) {
+      return xaModSpecLeafP(xaAppendFast(tail(u), tail(stk)), tpset, env, (n + 1n));
+    } else {
+      return xaModSpecLeafP(tail(stk), tpset, env, (n + 1n));
+    }
+  }
+}
+
+/**
+ * Qualifies the items of a record type under lexical scope `lex`: the type of a `(:k T)` / `(:k :opt T)` field through
+ * `xa-mod-rw-type-lex`, and every other part (a key, the `:opt` marker, `&open` and its row, a malformed item) as a
+ * plain type, as before; an improper tail stays verbatim for the record validator.
+ */
+function xaModRwRecItems(items, tpset, env, lex, acc) {
+  if ((pairp(items) === null)) {
+    return xaRevPrepend(acc, items);
+  } else {
+    const a = head(items);
+    const n = ((pairp(a) && al_truthy(xaProperListP(a))) ? xaListLen(a) : 0n);
+    return xaModRwRecItems(tail(items), tpset, env, lex, cons(
+      (al_equal(n, 2n) ? [xaModRwTypeEval(head(a), tpset, env, null), xaModRwTypeLex(nth(1n, a), tpset, env, lex)] : (al_equal(n, 3n) ? [
+        xaModRwTypeEval(head(a), tpset, env, null),
+        xaModRwTypeEval(nth(1n, a), tpset, env, null),
+        xaModRwTypeLex(nth(2n, a), tpset, env, lex)
+      ] : xaModRwTypeEval(a, tpset, env, null))),
+      acc
+    ));
+  }
+}
+
+/**
+ * Cheap shape gate for a Wave-T12 refinement spec `(Base binder pred ...)` (a symbol base, a symbol binder and only
+ * call-shaped predicates), so ordinary type annotations never pay for the module type-arity map.
+ */
+function xaModRspecShapeP(texpr) {
+  return (
+    pairp(texpr)
+      ? (
+        symbolp(head(texpr))
+          ? (
+            pairp(tail(texpr))
+              ? (
+                symbolp(nth(1n, texpr))
+                  ? (
+                    pairp(tail(tail(texpr)))
+                      ? (al_truthy(xaProperListP(texpr)) ? xaRefPredsShapeP(tail(tail(texpr))) : null)
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Qualifies a refinement spec annotation written inside lexical scope `lex`: the base as a type, and every predicate
+ * as an EXPRESSION with `lex` and the binder in scope, so a predicate that calls a module function names that
+ * function's qualified symbol while a parameter or local of the same name stays the local (an empty scope rewrote
+ * `(def f ((lim i64) (y (i64 p (< p lim))))) ...)` to read the helper `m/lim`). A spec-shaped annotation that is not
+ * a refinement (a type application) is qualified as a plain type, exactly as before.
+ */
+function xaModRwRtype(texpr, tpset, env, lex) {
+  if (al_equal(xaModRspecKind(texpr, tpset, env), 2n)) {
+    return cons(
+      xaModRwTypeEval(head(texpr), tpset, env, null),
+      cons(
+        nth(1n, texpr),
+        xaModRwExprs(tail(tail(texpr)), xaAvlPut(xaRefLow(nth(1n, texpr)), true, lex), env)
+      )
+    );
+  } else {
+    return xaModRwTypeEval(texpr, tpset, env, null);
+  }
+}
+
+/**
+ * `xa-ref-spec-kind` of a spec-shaped module annotation, classified against every type the module sees: its own
+ * and unqualified imported types, the top-level types and an alias-qualified head, so `(Box2 Elem (vec Elem))` over
+ * a top-level or `:as`-imported two-parameter `Box2` stays a type application rather than a refinement of `Box2`.
+ * A qualified or `:as`-imported head of resolved arity 0 (`a/Even`, `ga/Even`) is put in the map as such: absent, it
+ * read as a non-atomic base, so a binder sharing any type's name (`p` beside `(struct P ...)`, `str`) turned the spec
+ * into a type application that qualified the binder or left the module helper unbound.
+ */
+function xaModRspecKind(texpr, tpset, env) {
+  const ar = xaModTypeArity(head(texpr), env);
+  const top = xaNthSafe(12n, env);
+  if ((numberp(ar) && (ar > 0n))) {
+    return 0n;
+  } else {
+    const m = xaModMergeArities(xaAvlKeysStk([top], null), top, xaModAllTypesEnv(env));
+    return xaRefSpecKind(texpr, (al_equal(ar, 0n) ? xaAvlPut(xaRefLow(head(texpr)), 0n, m) : m), tpset);
+  }
+}
+
+/** Adds each type arity of `src` that the module map `acc` does not already carry. */
+function xaModMergeArities(ks, src, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else if ((!(xaAvlGet(head(ks), acc) === null))) {
+    return xaModMergeArities(tail(ks), src, acc);
+  } else {
+    return xaModMergeArities(tail(ks), src, xaAvlPut(head(ks), tail(xaAvlGet(head(ks), src)), acc));
+  }
+}
+
+/**
+ * Lexical scope a field type's refinement predicates see: the field's own name, which the generated constructor,
+ * accessor and updater contracts all bind.
+ */
+function xaModFieldLex(sp) {
+  if ((symbolp(head(sp)) && (!(head(sp) === null)))) {
+    return xaAvlPut(xaRefLow(head(sp)), true, null);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Qualifies the inline invariant of a `(field T pred)` spec as an expression with the field name in scope, the
+ * binder the generated constructor, updater and accessor contracts read; every other spec tail stays verbatim.
+ */
+function xaModRwFieldTail(sp, env) {
+  const tl = tail(tail(sp));
+  if ((pairp(tl) &&
+    (tail(tl) === null) &&
+    pairp(head(tl)) &&
+    symbolp(head(sp)) &&
+    (!(head(sp) === null)))) {
+    return [xaModRwExpr(head(tl), xaModFieldLex(sp), env)];
+  } else {
+    return tl;
+  }
+}
+
+/**
+ * `xa-mtp-type` for a macro-template annotation inside template scope `sc`: a refinement spec keeps its binder and
+ * has every predicate rewritten as template code with `sc` and the binder in scope, so a predicate calling a module
+ * helper is qualified like any other template call instead of staying a bare, unbound name. A spec is read through the
+ * `(? T)` and `(values T ...)` wrappers, the field types of a `(record ...)` (`xa-mtp-rec-items`) and a container's
+ * key and element types (`xa-mod-ctr-type-p`) too, unless a hole stands for part of the element list, and through each
+ * item after a hole head `(,ty T ...)`, which the hole may make any of those wrappers (`xa-mtp-hole-items`): read as
+ * plain types, `(,ty (i64 p (pos-p p)) i64)` with `,ty` = `values`, a parameter, typed `let` or record field
+ * `(,ty (i64 p (pos-p p)))` called a top-level `pos-p` at the use site.
+ */
+function xaMtpRtype(texpr, tpset, mlex, env, sc) {
+  if ((pairp(texpr) &&
+    al_truthy(xaProperListP(texpr)) &&
+    al_truthy(xaMtpHoleP(head(texpr))) &&
+    al_truthy(xaMtpNoHoleTailP(tail(texpr))))) {
+    return cons(xaMtpHole(head(texpr), mlex, env), xaMtpHoleItems(tail(texpr), tpset, mlex, env, sc, null));
+  } else if ((al_truthy(xaModWrapTypeP(texpr)) && al_truthy(xaMtpNoHoleTailP(tail(texpr))))) {
+    return cons(head(texpr), xaMtpWrapTypes(tail(texpr), tpset, mlex, env, sc, null));
+  } else if ((al_truthy(xaRecTypeP(texpr)) &&
+    al_truthy(xaProperListP(texpr)) &&
+    al_truthy(xaMtpNoHoleTailP(tail(texpr))))) {
+    return cons(head(texpr), xaMtpRecItems(tail(texpr), tpset, mlex, env, sc, null));
+  } else if ((al_truthy(xaModCtrTypeP(texpr, env)) && al_truthy(xaMtpNoHoleTailP(tail(texpr))))) {
+    return cons(
+      xaMtpType(head(texpr), tpset, mlex, env),
+      xaMtpWrapTypes(tail(texpr), tpset, mlex, env, sc, null)
+    );
+  } else if ((al_truthy(xaModRspecShapeP(texpr)) && al_equal(xaModRspecKind(texpr, tpset, env), 2n))) {
+    return cons(
+      xaMtpType(head(texpr), tpset, mlex, env),
+      cons(nth(1n, texpr), xaMtpList(tail(tail(texpr)), xaMtpBind(nth(1n, texpr), sc), mlex, env, tpset))
+    );
+  } else {
+    return xaMtpType(texpr, tpset, mlex, env);
+  }
+}
+
+/**
+ * Rewrites the items after a hole head `(,ty X ...)`: a keyword-headed `(:k T)` / `(:k :opt T)` record field item as
+ * `xa-mtp-rec-items` rewrites one (`,ty` may be `record`), any other item through `xa-mtp-rtype` under template scope
+ * `sc`.
+ */
+function xaMtpHoleItems(items, tpset, mlex, env, sc, acc) {
+  if ((pairp(items) === null)) {
+    return reverse(acc);
+  } else {
+    const a = head(items);
+    return xaMtpHoleItems(tail(items), tpset, mlex, env, sc, cons(
+      (
+        (pairp(a) && al_truthy(xaProperListP(a)) && (!(xaRecKwName(head(a)) === null)))
+          ? head(xaMtpRecItems([a], tpset, mlex, env, sc, null))
+          : xaMtpRtype(a, tpset, mlex, env, sc)
+      ),
+      acc
+    ));
+  }
+}
+
+/**
+ * Rewrites the items of a template record type: a `(:k T)` / `(:k :opt T)` field's type through `xa-mtp-rtype` under
+ * template scope `sc`, every other part (a key, the `:opt` marker, a hole item, `&open` and its row) as a plain
+ * template type, as before.
+ */
+function xaMtpRecItems(items, tpset, mlex, env, sc, acc) {
+  if ((pairp(items) === null)) {
+    return reverse(acc);
+  } else {
+    const a = head(items);
+    const n = ((pairp(a) && (xaMtpHoleP(a) === null) && al_truthy(xaProperListP(a))) ? xaListLen(a) : 0n);
+    return xaMtpRecItems(tail(items), tpset, mlex, env, sc, cons(
+      (al_equal(n, 2n) ? [xaMtpType(head(a), tpset, mlex, env), xaMtpRtype(nth(1n, a), tpset, mlex, env, sc)] : (al_equal(n, 3n) ? [
+        xaMtpType(head(a), tpset, mlex, env),
+        xaMtpType(nth(1n, a), tpset, mlex, env),
+        xaMtpRtype(nth(2n, a), tpset, mlex, env, sc)
+      ] : xaMtpType(a, tpset, mlex, env))),
+      acc
+    ));
+  }
+}
+
+/**
+ * True for the nullable `(? T)` and multi-value `(values T ...)` type wrappers, through which the desugaring reads a
+ * refinement spec (`xa-ref-unwrap-opt`, `xa-ref-rw-values-slots`), as proper lists.
+ */
+function xaModWrapTypeP(texpr) {
+  return (
+    pairp(texpr)
+      ? (
+        al_truthy(xaProperListP(texpr))
+          ? (
+            pairp(tail(texpr))
+              ? (() => {
+                const hs = xaRefLow2(head(texpr));
+                return ((al_equal(hs, "?") && al_bool((tail(tail(texpr)) === null))) || al_equal(hs, "values"));
+              })()
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** `xa-mod-rw-type-lex` over the elements of a type wrapper (`xa-mod-wrap-type-p`) under the same lexical scope. */
+function xaModRwWrapTypes(ts, tpset, env, lex, acc) {
+  if ((pairp(ts) === null)) {
+    return reverse(acc);
+  } else {
+    return xaModRwWrapTypes(tail(ts), tpset, env, lex, cons(xaModRwTypeLex(head(ts), tpset, env, lex), acc));
+  }
+}
+
+/** `xa-mtp-rtype` over the elements of a template type wrapper under the same template scope. */
+function xaMtpWrapTypes(ts, tpset, mlex, env, sc, acc) {
+  if ((pairp(ts) === null)) {
+    return reverse(acc);
+  } else {
+    return xaMtpWrapTypes(tail(ts), tpset, mlex, env, sc, cons(xaMtpRtype(head(ts), tpset, mlex, env, sc), acc));
+  }
+}
+
+/**
+ * True when no tail of a template element list is an unquote hole, the dotted `(values . ,rest)` shape that
+ * `xa-mtp-type` rewrites as one hole.
+ */
+function xaMtpNoHoleTailP(xs) {
+  if ((pairp(xs) === null)) {
+    return true;
+  } else if (al_truthy(xaMtpHoleP(xs))) {
+    return null;
+  } else {
+    return xaMtpNoHoleTailP(tail(xs));
+  }
 }
 
 /**
@@ -1366,13 +1700,20 @@ function xaModPatCont(val, pvars, env, kstk) {
 /**
  * Qualifies the type annotation on a typed `let` binder `((x T) init)` while leaving the bound variable name bare; a
  * malformed binder (no type, extra elements, or a dotted tail) keeps its shape so `xa-mac-rw-bnd-type-in` rejects it.
+ * The binder's own name is in scope for its spec, as in the check `xa-ref-rw-let-bnds` / `xa-ref-fold-letstar` emit:
+ * left out, `(let (((lim (i64 p (= p lim))) x)) ...)` beside a module helper `lim` read the helper `m/lim`.
  */
 function xaModRwBndPair(b, lex, tpset, env) {
   if (pairp(b)) {
     const lhs = head(b);
     if ((pairp(lhs) && pairp(tail(lhs)))) {
       const tps = ((tpset === null) ? xaNthSafe(11n, env) : tpset);
-      return cons(head(lhs), cons(xaModRwType(nth(1n, lhs), tps, env), tail(tail(lhs))));
+      const slex = (
+        (symbolp(head(lhs)) && (!(head(lhs) === null)))
+          ? xaAvlPut(stringDowncase(al_str(head(lhs))), true, lex)
+          : lex
+      );
+      return cons(head(lhs), cons(xaModRwTypeLex(nth(1n, lhs), tps, env, slex), tail(tail(lhs))));
     } else {
       return lhs;
     }
@@ -2234,9 +2575,9 @@ function xaMtpParamsLoop(ps, sc, mlex, env, tpset, acc) {
       (al_truthy(xaMtpHoleP(p)) ? xaMtpHole(p, mlex, env) : (pairp(p) ? (() => {
         const pn = (al_truthy(xaMtpHoleP(head(p))) ? xaMtpHole(head(p), mlex, env) : head(p));
         if (pairp(tail(tail(p)))) {
-          return [pn, xaMtpType(nth(1n, p), tpset, mlex, env), xaMtpSub(nth(2n, p), sc, mlex, env, tpset)];
+          return [pn, xaMtpRtype(nth(1n, p), tpset, mlex, env, sc), xaMtpSub(nth(2n, p), sc, mlex, env, tpset)];
         } else {
-          return [pn, xaMtpType(nth(1n, p), tpset, mlex, env)];
+          return [pn, xaMtpRtype(nth(1n, p), tpset, mlex, env, sc)];
         }
       })() : p)),
       acc
@@ -2266,7 +2607,7 @@ function xaMtpLambda(f, sc, mlex, env, tpset) {
           cons(
             sym("->"),
             cons(
-              xaMtpType(nth(1n, rest), tpset, mlex, env),
+              xaMtpRet(nth(1n, rest), tail(pr), mlex, env, tpset),
               xaMtpList(tail(tail(rest)), tail(pr), mlex, env, tpset)
             )
           )
@@ -2344,24 +2685,38 @@ function xaMtpMentionsResultP(stk) {
 
 /**
  * Mirrors `xa-mod-rw-ret-sig`: decides whether a 2-element `(T P)` template return spec is a refinement
- * `(Type (pred result ...))` rather than a generic type application, handling unquote holes cleanly.
+ * `(Type (pred result ...))` rather than a generic type application, handling unquote holes cleanly. A compound
+ * non-hole `T` (an inline spec, `(? spec)`) heads no type application, so a predicate-shaped `P` (a call form, a hole
+ * or `result` unless a 0-arity type of that name hides it, `xa-ref-ret-pred-form-p`) makes it a refinement; tested
+ * after the hole arm, an unquoted `P` left the module helper in `-> ((i64 p (pos-p p)) ,pred)` bare. Behind a hole `T`,
+ * a call-form `P` is a refinement unless it reads as a type argument (`xa-mtp-type-call-p`), as alien-eval reads it:
+ * `-> (,ty (pos-p x))` qualifies `m/pos-p`, while `(Box Result)`, `(i64 result ...)` or a record field item stay types
+ * even though they mention `result`. A one-field `(record (:k T))` is no `(T pred)`: its field rewritten as a predicate,
+ * `(:a Foo)` lost the module type. A bare `result` there is the predicate unless a type of that name can stand for it
+ * (`xa-mod-ret-result-p`). Nor is a container whose element types reach a spec (`xa-mod-ctr-spec-p`), even when the spec
+ * reads `result`: as a predicate, `-> (vec (i64 p (> p (len result))))` had its binder `p` qualified like a helper.
  */
 function xaMtpRetRefinedP(rawret, env, tpset) {
   const t0 = head(rawret);
   const p0 = nth(1n, rawret);
   const resIsTp = (al_bool((!(tpset === null))) && al_bool((!(xaSbHasP("result", tpset) === null))));
   const mentRes = ((resIsTp === null) ? xaMtpMentionsResultP([p0]) : null);
-  if (((pairp(p0) === null) || al_truthy(xaMtpHoleP(p0)))) {
+  if ((pairp(t0) && (xaMtpHoleP(t0) === null))) {
+    return xaRefRetPredFormP(p0, xaModResultTn(env), tpset);
+  } else if (al_truthy(xaModRetResultP(t0, p0, env, tpset))) {
+    return true;
+  } else if (al_truthy(xaMtpHoleP(p0))) {
+    return null;
+  } else if ((pairp(p0) === null)) {
     return null;
   } else if (al_truthy(xaMtpHoleP(t0))) {
-    return (al_truthy(mentRes) ? mentRes : xaRetPredHeadCtxP(p0, [sym("env"), env]));
+    return al_or(
+      xaRetPredHeadCtxP(p0, [sym("env"), env]),
+      () => al_bool((xaMtpTypeCallP(p0, env, tpset) === null))
+    );
   } else if (symbolp(t0)) {
     const ts = stringDowncase(al_str(t0));
-    if ((al_equal(ts, "values") ||
-      al_equal(ts, "fn") ||
-      al_equal(ts, "struct") ||
-      al_equal(ts, "?") ||
-      al_equal(ts, "tuple"))) {
+    if (al_truthy(xaStrIn(ts, "values", "fn", "struct", "?", "tuple", "record", "!record"))) {
       return null;
     } else if ((al_equal(xaModTypeArity(t0, env), 1n) && (mentRes === null))) {
       return null;
@@ -2374,6 +2729,8 @@ function xaMtpRetRefinedP(rawret, env, tpset) {
       (mentRes === null) &&
       (xaRetPredHeadCtxP(p0, [sym("env"), env]) === null))) {
       return null;
+    } else if (al_truthy(xaModCtrSpecP(rawret, tpset, env))) {
+      return null;
     } else {
       return true;
     }
@@ -2383,23 +2740,70 @@ function xaMtpRetRefinedP(rawret, env, tpset) {
 }
 
 /**
+ * True when the call form `p0` behind a hole return head `(,ty p0)` reads as a type argument, so `(,ty p0)` is the
+ * type application it spells: its head is no symbol (a hole included), an `(or ...)` the predicate test declined (a
+ * union of types), a builtin or `!` unique type name, `record`, a keyword (a `(:k T)` field item of `,ty` = `record`),
+ * a quoted singleton, a type parameter, or a type the module sees.
+ */
+function xaMtpTypeCallP(p0, env, tpset) {
+  const h = head(p0);
+  return (
+    (symbolp(h) === null)
+      ? true
+      : (
+        (h === null)
+          ? true
+          : al_or(
+            xaRetPredHeadSymP(h),
+            () => al_or(
+              xaSymBangP(h),
+              () => al_or(
+                xaPrimTypeNameP(stringDowncase(al_str(h))),
+                () => al_or(
+                  xaStrIn(stringDowncase(al_str(h)), "quote", "opt", "record"),
+                  () => (
+                    al_bool((!(xaRecKwName(h) === null))) ||
+                    (
+                      al_bool((!(xaSbHasP(stringDowncase(al_str(h)), tpset) === null))) ||
+                      al_bool((!(xaModTypeArity(h, env) === null)))
+                    )
+                  )
+                )
+              )
+            )
+          )
+      )
+  );
+}
+
+/**
  * Rewrites a template def's `->` return spec: a hole in the macro's lexical environment, a refinement as a
- * rewritten type plus a predicate scoped over params and `result`, otherwise a rewritten compound type.
+ * rewritten type plus a predicate scoped over params and `result`, otherwise a rewritten compound type. The type
+ * heading a refinement goes through `xa-mtp-rtype` with that scope as well: rewritten as a plain type, the module
+ * helper in `-> ((i64 p (pos-p p)) (< result 10))` stayed bare and called a top-level `pos-p` at the use site. So
+ * does every type after a hole head, `(,ty T ...)` (`xa-mtp-rtype`), which `,ty` may make the `(? T)`, `(values T ...)`
+ * or `(record ...)` wrapper a spec is read through: `-> (,ty (i64 p (pos-p p)))` left `pos-p` bare for `,ty` = `?`.
  */
 function xaMtpRet(rawret, sc, mlex, env, tpset) {
+  const two = (
+    pairp(rawret)
+      ? (
+        al_truthy(xaProperListP(rawret))
+          ? (pairp(tail(rawret)) && al_bool((tail(tail(rawret)) === null)))
+          : null
+      )
+      : null
+  );
+  const rsc = xaAvlPut("result", true, sc);
   if (al_truthy(xaMtpHoleP(rawret))) {
     return xaMtpHole(rawret, mlex, env);
-  } else if ((pairp(rawret) &&
-    al_truthy(xaProperListP(rawret)) &&
-    pairp(tail(rawret)) &&
-    (tail(tail(rawret)) === null) &&
-    al_truthy(xaMtpRetRefinedP(rawret, env, tpset)))) {
+  } else if ((al_truthy(two) && al_truthy(xaMtpRetRefinedP(rawret, env, tpset)))) {
     return [
-      xaMtpType(head(rawret), tpset, mlex, env),
-      xaMtpExprTp(nth(1n, rawret), xaAvlPut("result", true, sc), mlex, env, tpset)
+      xaMtpRtype(head(rawret), tpset, mlex, env, rsc),
+      xaMtpExprTp(nth(1n, rawret), rsc, mlex, env, tpset)
     ];
   } else {
-    return xaMtpType(rawret, tpset, mlex, env);
+    return xaMtpRtype(rawret, tpset, mlex, env, rsc);
   }
 }
 
@@ -2530,7 +2934,10 @@ function xaMtpBndsOk(bnds) {
   }
 }
 
-/** rewrite the inits of a let-style binding list; returns (rewritten-bindings . scope-for-body) */
+/**
+ * rewrite the inits of a let-style binding list; returns (rewritten-bindings . scope-for-body). A typed binder's spec
+ * sees the binder itself as well (`xa-mod-rw-bnd-pair`).
+ */
 function xaMtpBndsLoop(bnds, sc, isstar, nsc, mlex, env, tpset, acc) {
   if ((pairp(bnds) === null)) {
     return cons(reverse(acc), nsc);
@@ -2543,7 +2950,7 @@ function xaMtpBndsLoop(bnds, sc, isstar, nsc, mlex, env, tpset, acc) {
       const init = xaMtpSub(nth(1n, b), (al_truthy(isstar) ? nsc : sc), mlex, env, tpset);
       const nlhs = (al_truthy(xaMtpHoleP(lhs)) ? xaMtpHole(lhs, mlex, env) : (pairp(lhs) ? [
         (al_truthy(xaMtpHoleP(head(lhs))) ? xaMtpHole(head(lhs), mlex, env) : head(lhs)),
-        xaMtpType(nth(1n, lhs), tpset, mlex, env)
+        xaMtpRtype(nth(1n, lhs), tpset, mlex, env, xaMtpBind(lhs, (al_truthy(isstar) ? nsc : sc)))
       ] : lhs));
       return xaMtpBndsLoop(tail(bnds), sc, isstar, xaMtpBind(lhs, nsc), mlex, env, tpset, cons([nlhs, init], acc));
     } else {
@@ -2996,7 +3403,7 @@ function xaModRwExprEval(expr, lex, env, kstk) {
         const pr = xaModRwParams(nth(0n, lh), lex, env);
         const pfx = (
           al_truthy(nth(2n, lh))
-            ? [hd, nth(0n, pr), sym("->"), xaModRwType(nth(3n, lh), xaNthSafe(11n, env), env)]
+            ? [hd, nth(0n, pr), sym("->"), xaModRwRetSig(nth(3n, lh), nth(1n, pr), env)]
             : [hd, nth(0n, pr)]
         );
         return xaModRwExprList(nth(4n, lh), nth(1n, pr), env, cons([1n, pfx], kstk));
@@ -3238,7 +3645,7 @@ function xaModRwParamsLoop(ps, lex, env, acc) {
  */
 function xaModRwParamSpec(p, lex, env) {
   if ((pairp(p) && pairp(tail(p)))) {
-    const nt = xaModRwType(nth(1n, p), xaNthSafe(11n, env), env);
+    const nt = xaModRwTypeLex(nth(1n, p), xaNthSafe(11n, env), env, lex);
     const tl = tail(tail(p));
     if (pairp(tl)) {
       return cons(head(p), cons(nt, cons(xaModRwExpr(head(tl), lex, env), tail(tl))));

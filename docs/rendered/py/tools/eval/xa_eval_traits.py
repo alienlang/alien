@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 228 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 233 fns, 0 structs | 0 effectful]
 # effects: pmap=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -639,7 +639,8 @@ def xae_trait_chk_contracts(cs, mlow: str, tname: str) -> bool:
 
 # Parses one `(m ((x a) ...) -> T [!eff] [contracts ...])` trait method signature into
 # #(name params ret eff self-idx arity contracts), rejecting duplicates, names another trait already owns, and
-# signatures with no dispatchable parameter.
+# signatures with no dispatchable parameter. Refined parameters and returns are kept at their base types with their
+# predicates moved into the contracts every impl inherits (`xae-t12-trait-sig`).
 def xae_parse_trait_method(msig, tname: str, tp: str, seen, smap):
     n = xae_proper_list_len_loop(msig, 0)
     if ((not pairp(msig)) or (not symbolp(head(msig))) or (head(msig) is None)):
@@ -681,7 +682,8 @@ def xae_parse_trait_method(msig, tname: str, tp: str, seen, smap):
             if (self < 0):
                 return xae_raise(("Trait error: method " + mlow + " of trait " + tname + " must take a parameter of type " + tp))
             else:
-                return [mlow, params, ret, eff, self, xae_proper_list_len_loop(params, 0), ctrs]
+                ds = xae_t12_trait_sig(params, ret, ctrs, smap, tpset)
+                return [mlow, al_at(ds, 0), al_at(ds, 1), eff, self, xae_proper_list_len_loop(params, 0), al_at(ds, 2)]
 
 # Splits the leading `(requires e)` / `(ensures e)` / `(decreases e ...)` clauses off a default method's body.
 def xae_trait_split_ctrs(xs, acc):
@@ -1471,12 +1473,13 @@ def xae_type_unstruct_list(xs, acc):
     else:
         return xae_rev_onto(acc, xs)
 
-# Alias-expanded, struct-unwrapped form of one side of an impl signature check, the type the compiler's
-# xa-tr-exp-ty gives it, with record fields in canonical key order (records are field-order insensitive). A
-# malformed annotation comes back unexpanded (the expander leaves it to validation). The variables of `tpset` (a
-# parameterized impl's own) shadow aliases of the same name, as in the compiler.
+# Alias-expanded, struct-unwrapped and refinement-stripped form of one side of an impl signature check, the type the
+# compiler's xa-tr-exp-ty gives it after desugaring refinements into contracts, with record fields in canonical key
+# order (records are field-order insensitive). A malformed annotation comes back unexpanded (the expander leaves it
+# to validation). The variables of `tpset` (a parameterized impl's own) shadow aliases of the same name, as in the
+# compiler.
 def xae_impl_sig_type(texpr, smap, tpset):
-    return xae_t15_canon_ty(xae_type_unstruct(xae_expand_type(texpr, smap, tpset, {}, {})))
+    return xae_t15_canon_ty(xae_t12_unrefine(xae_type_unstruct(xae_expand_type(texpr, smap, tpset, {}, {})), smap))
 
 # Rejects an impl parameter or return type that is not the trait signature type with the type parameter bound
 # to the impl's concrete type. Both sides are compared as the compiler's xa-tr-ty-key compares them, by the
@@ -1580,6 +1583,75 @@ def xae_trait_ctr_preds(cs, kind: str, binds, acc):
     else:
         return xae_trait_ctr_preds(tail(cs), kind, binds, acc)
 
+# Rejects an impl whose return does not carry exactly the signature predicate of the trait method's return, as the
+# compiler's signature check does: a plain two-element `-> (T pred)` predicate is part of a method signature, never
+# carried onto an impl, so an impl declared `-> T` was accepted with the trait's predicate silently dropped, and an impl
+# declared `-> (i64 (> result 0))` against a trait's `-> i64` or `-> Even` was accepted though every compiled build
+# refuses it. A refinement (`-> Even`, `-> (i64 r (> r 0))`) is an `ensures`, never part of the signature. The trait's
+# return is read in the trait's own type scope, where its parameter `a` never names a refined alias `A`.
+def xae_impl_chk_ret_pred(rawret, tret, mlow: str, tname: str, ty: str, tp: str, tysym, smap, btp):
+    if al_equal(xae_t12_sig_pred(rawret, smap, btp), xae_t12_sig_pred(tret, smap, map_put(btp, tp, True))):
+        return True
+    else:
+        return xae_raise(("Impl error: method " + mlow + " of trait " + tname + " for " + ty + " must return " + xae_format_sexp(xae_subst_tparam(tret, tp, tysym)) + ", got " + xae_format_sexp(rawret)))
+
+# The predicate a `->` return keeps in a method signature: that of the plain two-element Wave-T11 `(T pred)` shape,
+# nil for a refinement the compiler carries as an `ensures` instead (`xae-t12-trait-ret`) and for any other return.
+def xae_t12_sig_pred(rawret, smap, tpset):
+    if (xae_t12_trait_ret(rawret, smap, tpset) is None):
+        return tail(xae_split_ret_refinement_tp(rawret, smap, tpset))
+    else:
+        return None
+
+# Rejects an impl method parameter named like a function the trait's carried `requires` / `ensures` clauses call, or
+# like any other free name they read, with the compiler's diagnostic (`xa-tr-chk-ctr-capture`): the clauses run inside
+# the impl, where that parameter shadows the name, so a trait method refined with `Even` (or written `(requires (even-p
+# y))` or `(requires (funcall even-p y))`) reached an impl parameter `even-p` instead. A trait parameter's name is
+# exempt: the carried clause rebinds it to the impl argument in its slot.
+def xae_trait_chk_ctr_capture(cs, tps, ips, mlow: str, tname: str, ty: str, smap):
+    tset = xae_t12_fv_add_names(tps, {})
+    iset = xae_t12_fv_add_names(ips, {})
+    hit = xae_trait_capture_hit(cs, tset, iset, smap, None)
+    vhit = (xae_trait_capture_hit(cs, tset, iset, smap, True) if (hit is None) else None)
+    if ((hit is None) and (vhit is None)):
+        return True
+    else:
+        return xae_raise(("Impl error: a contract of method " + mlow + " of trait " + tname + " carried onto its impl for " + ty + (" references " if (hit is None) else " calls ") + (vhit if (hit is None) else hit) + ", which an impl parameter of the same name shadows there; rename that parameter"))
+
+# First function name a `requires` / `ensures` clause of `cs` calls (or, with `refs`, first free name it calls or reads)
+# that `iset` binds and `tset` does not, or nil.
+def xae_trait_capture_hit(cs, tset, iset, smap, refs: bool):
+    if (not pairp(cs)):
+        return None
+    elif (pairp(head(cs)) and
+        symbolp(head(head(cs))) and
+        (not (head(head(cs)) is None)) and
+        al_truthy((
+            lambda h:
+                (al_equal(h, "requires") or al_equal(h, "ensures"))
+        )(string_downcase(str(head(head(cs))))))):
+        ns = (
+            xae_t12_free_refs(tail(head(cs)), smap, {})
+            if al_truthy(refs)
+            else xae_t12_hy_heads(tail(head(cs)), smap, {})
+        )
+        hit = xae_trait_capture_key(map_keys(ns), tset, iset)
+        if (hit is None):
+            return xae_trait_capture_hit(tail(cs), tset, iset, smap, refs)
+        else:
+            return hit
+    else:
+        return xae_trait_capture_hit(tail(cs), tset, iset, smap, refs)
+
+# First key of `ks` that `iset` binds and `tset` does not, or nil.
+def xae_trait_capture_key(ks, tset, iset):
+    if (not pairp(ks)):
+        return None
+    elif ((head(ks) in iset) and (not (head(ks) in tset))):
+        return head(ks)
+    else:
+        return xae_trait_capture_key(tail(ks), tset, iset)
+
 # Builds the closure of one `(def m ((x T) ...) -> R body ...)` impl clause after checking it against the trait
 # signature, giving it the same runtime parameter and return guards an ordinary typed def gets. `btp` is the type
 # scope of a parameterized impl's type parameters (and a default body's trait parameter). Its declared effects must
@@ -1618,11 +1690,13 @@ def xae_impl_build_method(dform, rec, tname: str, ty: str, tysym, tp: str, btp, 
             body = al_at(cinfo, 3)
             binds = xae_trait_ctr_binds(al_at(rec, 1), params, None)
             tctrs = (al_at(rec, 6) if (al_len(rec) >= 7) else None)
+            _cc = xae_trait_chk_ctr_capture(tctrs, al_at(rec, 1), params, mlow, tname, ty, smap)
             treqs = xae_trait_ctr_preds(tctrs, "requires", binds, None)
             tens = xae_trait_ctr_preds(tctrs, "ensures", binds, None)
             _ar = xae_impl_chk_arity(params, rec, mlow, tname, ty)
             _pt = xae_impl_chk_param_types(params, al_at(rec, 1), mlow, tname, ty, tp, tysym, smap, btp)
             _rt = xae_impl_chk_type(ret, head(xae_split_ret_refinement(al_at(rec, 2), smap, btp)), ("method " + mlow), "must return", tname, ty, tp, tysym, smap, True, btp)
+            _r2 = xae_impl_chk_ret_pred(rawret, al_at(rec, 2), mlow, tname, ty, tp, tysym, smap, btp)
             _ec = (
                 True
                 if al_truthy(xae_eff_same_p(xae_defun_cap_spec(tail(tail(after))), al_at(rec, 3)))

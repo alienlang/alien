@@ -3313,6 +3313,7 @@ func xaeModEnvWithTpset(env []any, tpset XaeStrSet) []any {
 		alAt(env, 9),
 		alAt(env, 10),
 		tpset,
+		alVecGetOr(env, 12, map[any]any{}),
 	}
 }
 
@@ -3333,10 +3334,10 @@ func xaeModRwType(texpr any, tpset any, env any) any {
 	} else if alTruthy(xaeT18bDynFormP(texpr)) {
 		return xaeT18bModRwDynType(texpr, tpset, env)
 	} else if alTruthy(xaeT15RecordFormP(texpr)) {
-		return xaeT15ModRwRecord(texpr, tpset, env)
+		return xaeT15ModRwRecord(texpr, tpset, env, map[any]any{})
 	} else if (alTruthy(xaeT12RefineShapeP(texpr)) &&
 		alTruthy(xaeT12ModRefineBaseP(alHead(texpr), tpset, env))) {
-		return alCons(xaeModRwType(alHead(texpr), tpset, env), alTail(texpr))
+		return xaeT12ModRwRtype(texpr, tpset, env, map[any]any{})
 	} else if (pairp(texpr) && (xaeProperListLenLoop(texpr, 0) >= 0)) {
 		hd := alHead(texpr)
 		args := alTail(texpr)
@@ -3450,12 +3451,15 @@ func xaeModAddSymsLex(xs []any, lex XaeStrSet) XaeStrSet {
 }
 
 // Rewrites the optional type annotation on a let/let* binding LHS without renaming the bound variable; a malformed typed
-// binder (no type, extra elements, or a dotted tail) keeps its shape so the binder validation still rejects it.
+// binder (no type, extra elements, or a dotted tail) keeps its shape so the binder validation still rejects it. The
+// binder's own name is in scope for its spec, as in its check (`xae-eval-let-bnds-d`): left out, `(let (((lim (i64 p
+// (= p lim))) x)) ...)` beside a module helper `lim` read the helper `m/lim`. Mirrors the compiler's `xa-mod-rw-bnd-pair`.
 func xaeModRwBndPair(b any, lex any, env any) any {
 	if pairp(b) {
 		lhs := alHead(b)
 		if (pairp(lhs) && pairp(alTail(lhs))) {
-			return alCons(alHead(lhs), alCons(xaeModRwType(alHead(alTail(lhs)), xaeModEnvTpset(env), env), alTail(alTail(lhs))))
+			slex := func() any { if (symbolp(alHead(lhs)) && (!(alHead(lhs) == nil))) { return alPut(lex, stringDowncase(alStr(alHead(lhs))), true) }; return lex }()
+			return alCons(alHead(lhs), alCons(xaeModRwTypeLex(alHead(alTail(lhs)), xaeModEnvTpset(env), env, slex), alTail(alTail(lhs))))
 		} else {
 			return lhs
 		}
@@ -3578,7 +3582,7 @@ func xaeModRwParamsLoop(ps any, lex any, env any, acc any) any {
 // `(x . T)`, extra elements, a dotted tail), like the compiler's xa-mod-rw-param-spec, so validation still rejects it.
 func xaeModRwParamSpec(p any, lex any, env any) any {
 	if (pairp(p) && pairp(alTail(p))) {
-		nt := xaeModRwType(alHead(alTail(p)), xaeModEnvTpset(env), env)
+		nt := xaeModRwTypeLex(alHead(alTail(p)), xaeModEnvTpset(env), env, lex)
 		tl := alTail(alTail(p))
 		if pairp(tl) {
 			return alCons(alHead(p), alCons(nt, alCons(xaeModRwExpr(alHead(tl), lex, env), alTail(tl))))

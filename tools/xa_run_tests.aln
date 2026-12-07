@@ -1807,6 +1807,7 @@
                          "bench/datalog/fixtures.aln" "bench/datalog/datalog_alien.aln" "bench/datalog/run.aln"
                          "bench/geom3d/alien_arm.aln" "bench/geom3d/run.aln"
                          "bench/delaunay/alien_arm.aln" "bench/delaunay/run.aln"
+                         "bench/hull3d/alien_arm.aln" "bench/hull3d/run.aln"
                          "bench/spatial/alien_arm.aln" "bench/spatial/run.aln"
                          "bench/nbody/alien_arm.aln" "bench/nbody/run.aln"
                          "bench/cheb/alien_arm.aln" "bench/cheb/run.aln"
@@ -1920,6 +1921,7 @@
         "tests/exp_geom3d_test.aln" "tests/exp_geom3d_edge_test.aln" "tests/exp_geom3d_review_test.aln"
         "tests/exp_delaunay_test.aln" "tests/exp_delaunay_review_test.aln"
         "tests/exp_delaunay_voronoi_test.aln" "tests/exp_delaunay_voronoi_edge_test.aln"
+        "tests/exp_hull3d_tet_test.aln" "tests/exp_hull3d_tet_edge_test.aln"
         "tests/exp_spatial_test.aln" "tests/exp_spatial_edge_test.aln" "tests/exp_spatial_review_test.aln"
                          "tests/exp_nbody_test.aln" "tests/exp_nbody_edge_test.aln"
                         "tests/exp_ann_test.aln" "tests/exp_ann_edge_test.aln"
@@ -2242,6 +2244,7 @@
     (xrt-cmd-job "exp-autodiff-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "autodiff")) env-s wd nil)
     (xrt-cmd-job "exp-geom3d-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "geom3d")) env-s wd nil)
     (xrt-cmd-job "exp-delaunay-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "delaunay")) env-s wd nil)
+    (xrt-cmd-job "exp-hull3d-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "hull3d")) env-s wd nil)
     (xrt-cmd-job "exp-pcloud-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "pcloud")) env-s wd nil)
     (xrt-cmd-job "exp-orbital-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "orbital")) env-s wd nil)
     (xrt-cmd-job "exp-pgm-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "pgm")) env-s wd nil)

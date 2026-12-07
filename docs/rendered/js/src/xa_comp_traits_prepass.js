@@ -1488,10 +1488,11 @@ function xaScanDefun(f, isloc, rem, mod) {
   const cspec = ((cres === null) ? null : nth(0n, cres));
   const fneffdecl = ((cres === null) ? null : nth(1n, cres));
   const cr = xaSplitDefunContracts(nth(4n, sig), null, null, null);
-  const reqs = xaAppendFast(preqs, head(cr));
-  const enss = ((retpred === null) ? nth(1n, cr) : cons(retpred, nth(1n, cr)));
-  const decs = nth(2n, cr);
-  const realBody = xaRefLowerAsserts(nth(3n, cr), xaCmodContractsP(mod));
+  const ccp = xaCmodContractsP(mod);
+  const reqs = xaRefLowerAssertList(xaAppendFast(preqs, head(cr)), ccp, null);
+  const enss = xaRefLowerAssertList(((retpred === null) ? nth(1n, cr) : cons(retpred, nth(1n, cr))), ccp, null);
+  const decs = xaRefLowerAssertList(nth(2n, cr), ccp, null);
+  const realBody = xaRefLowerAsserts(nth(3n, cr), ccp);
   const hascon = (al_bool((!(reqs === null))) || (al_bool((!(enss === null))) || al_bool((!(decs === null)))));
   const declRc = (al_truthy(head(sig)) ? xaAirLRetCountFromType(rawret) : null);
   const puniq = (al_truthy(tail(pu)) ? head(pu) : null);

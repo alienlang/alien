@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 208 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 210 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -81,6 +81,14 @@ pub fn xa_mod_type_arity(t0: Val, env: Val) -> Val {
 }
 
 /// Qualifies a `->` return annotation, distinguishing generic type args from `(Type (pred result ...))` refinements.
+/// A compound head (an inline spec, `(? spec)`) heads no type application, so `(T pred)` with one and a predicate-shaped
+/// `pred` (`xa-ref-ret-pred-form-p`) is a refinement whose head keeps the parameters and `result` in scope too
+/// (`xa-mod-rw-type-lex`): qualified with an empty scope, a parameter `lim` read by
+/// `-> ((i64 p (funcall lim p)) (< result 10))` became the module helper `m/lim`. A one-field `(record (:a Foo))` is no
+/// `(T pred)` either: its field rewritten as a predicate expression, a parameter `Foo` hid the module type `m/Foo`. A type
+/// application keeps that scope as well, so a container's element spec still reads a parameter `lim` in `-> (vec (i64 p
+/// (funcall lim p)))`, and a container whose element types reach a spec (`xa-mod-ctr-spec-p`) is that type even when the
+/// spec reads `result`: as a predicate, `(i64 p (> p (len result)))` had its binder `p` qualified like a module helper.
 pub fn xa_mod_rw_ret_sig(rawret: Val, lex: Val, env: Val) -> Val {
     let typmap = xa_mod_all_types_env(env);
     let fntps = xa_nth_safe(11, env);
@@ -90,35 +98,82 @@ pub fn xa_mod_rw_ret_sig(rawret: Val, lex: Val, env: Val) -> Val {
         tail(tail(rawret)).is_none()) {
         let t0 = head(rawret);
         let p0 = nth(1, rawret);
+        let rlex = xa_avl_put("result", true, lex);
         let res_is_tp = ((!fntps.is_none()) && (!(xa_sb_has_p("result", fntps)).is_none()));
         let ment_res = (if res_is_tp.is_none() { xa_ret_mentions_result_p(p0) } else { None });
-        if pairp(p0).is_none() {
+        if (pairp(t0) && al_truthy(&(xa_ref_ret_pred_form_p(p0, xa_mod_result_tn(env), fntps)))) {
+            vec![xa_mod_rw_type_lex(t0, fntps, env, rlex), xa_mod_rw_expr(p0, rlex, env)]
+        } else if al_truthy(&(xa_mod_ret_result_p(t0, p0, env, fntps))) {
+            vec![xa_mod_rw_type(t0, fntps, env), xa_mod_rw_expr(p0, rlex, env)]
+        } else if pairp(p0).is_none() {
             xa_mod_rw_type(rawret, fntps, env)
         } else if symbolp(t0) {
             let ts = string_downcase(t0.to_string());
-            if ((ts == "values") || (ts == "fn") || (ts == "struct") || (ts == "?") || (ts == "tuple")) {
-                xa_mod_rw_type(rawret, fntps, env)
+            if al_truthy(&(xa_str_in(ts, "values", "fn", "struct", "?", "tuple", "record", "!record"))) {
+                xa_mod_rw_type_lex(
+                    rawret,
+                    fntps,
+                    env,
+                    (if al_truthy(&(xa_str_in(ts, "values", "?", "record", "!record"))) { rlex } else { None })
+                )
             } else {
                 let ar = xa_mod_type_arity(t0, env);
                 if (((!ar.is_none()) && (ar == 1) && ment_res.is_none()) ||
-                    (((ts == "list") ||
-                            (ts == "vec") ||
-                            (ts == "pvec") ||
-                            (ts == "!vec") ||
-                            (ts == "future") ||
-                            (ts == "pid")) &&
+                    (al_truthy(&(xa_str_in(ts, "list", "vec", "pvec", "!vec", "future", "pid"))) &&
                         ment_res.is_none() &&
-                        (xa_ret_pred_head_ctx_p(p0, vec![sym("env"), env])).is_none())) {
-                    xa_mod_rw_type(rawret, fntps, env)
+                        (xa_ret_pred_head_ctx_p(p0, vec![sym("env"), env])).is_none()) ||
+                    al_truthy(&(xa_mod_ctr_spec_p(rawret, fntps, env)))) {
+                    xa_mod_rw_type_lex(rawret, fntps, env, rlex)
                 } else {
-                    vec![xa_mod_rw_type(t0, fntps, env), xa_mod_rw_expr(p0, xa_avl_put("result", true, lex), env)]
+                    vec![xa_mod_rw_type(t0, fntps, env), xa_mod_rw_expr(p0, rlex, env)]
                 }
             }
         } else {
-            vec![xa_mod_rw_type(t0, fntps, env), xa_mod_rw_expr(p0, xa_avl_put("result", true, lex), env)]
+            vec![xa_mod_rw_type(t0, fntps, env), xa_mod_rw_expr(p0, rlex, env)]
         }
     } else {
-        xa_mod_rw_type(rawret, fntps, env)
+        xa_mod_rw_type_lex(rawret, fntps, env, xa_avl_put("result", true, lex))
+    }
+}
+
+/// True when the `result` of a two-element `(T result)` return is its predicate rather than a type argument, as
+/// alien-eval's `xae-mod-rw-ret-sig` reads it: `T` is a template hole or a symbol heading no wrapper or compound type,
+/// and neither a type parameter nor a 0-arity type the module sees is named `result`, the one type a bare `result` can
+/// stand for. Qualified as a type, `-> (Port result)` beside an imported `(Result a e)` became `(Port r/result)`.
+pub fn xa_mod_ret_result_p(t0: Val, p0: Val, env: Val, tpset: Val) -> Val {
+    if symbolp(p0) {
+        if (xa_ref_low2(p0) == "result") {
+            if al_truthy(&(al_or(
+                    xa_mtp_hole_p(t0),
+                    || (
+                        symbolp(t0) &&
+                        (
+                            (!t0.is_none()) &&
+                            (xa_str_in(xa_ref_low(t0), "values", "fn", "function", "struct", "?", "tuple", "record", "!record")).is_none()
+                        )
+                    )
+                ))) {
+                ((xa_sb_has_p("result", tpset)).is_none() && (!(xa_mod_type_arity(p0, env) == 0)))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// The type arities `xa-ref-ret-pred-form-p` reads for a module or template return: `result` at arity 0 when a 0-arity
+/// type of that name is in scope (`xa-mod-type-arity`), else none. Read with none, a compound-head `((? Port) result)` or
+/// `((record ...) result)` beside a 0-arity `Result` compiled as a refinement inside a module, while the same return at
+/// top level is the invalid type it spells.
+pub fn xa_mod_result_tn(env: Val) -> Val {
+    if (xa_mod_type_arity(sym("result"), env) == 0) {
+        xa_avl_put("result", 0, None)
+    } else {
+        None
     }
 }
 
@@ -132,7 +187,16 @@ pub fn xa_mod_rw_struct_fields(fields: Val, tpset: Val, env: Val, acc: Val) -> V
     } else {
         let sp = head(fields);
         if (pairp(sp) && pairp(tail(sp))) {
-            xa_mod_rw_struct_fields(tail(fields), tpset, env, cons(cons(head(sp), cons(xa_mod_rw_type(nth(1, sp), tpset, env), tail(tail(sp)))), acc))
+            xa_mod_rw_struct_fields(tail(fields), tpset, env, cons(
+                cons(
+                    head(sp),
+                    cons(
+                        xa_mod_rw_type_lex(nth(1, sp), tpset, env, xa_mod_field_lex(sp)),
+                        xa_mod_rw_field_tail(sp, env)
+                    )
+                ),
+                acc
+            ))
         } else {
             xa_mod_rw_struct_fields(tail(fields), tpset, env, cons(sp, acc))
         }
@@ -477,7 +541,9 @@ pub fn xa_mod_rw_trait_ctrs(cs: Val, lex: Val, env: Val, acc: Val) -> Val {
 }
 
 /// Qualifies the `-> R [!eff] [contracts ...]` tail of one trait method signature, leaving a malformed tail for
-/// the trait validator to report.
+/// the trait validator to report. The return goes through `xa-mod-rw-ret-sig`, as an impl method's does: read as a
+/// plain type, a `-> (i64 (pos-p result))` return left `pos-p` bare while the impl's became `m/pos-p`, and every
+/// impl was rejected for returning a different type.
 pub fn xa_mod_rw_trait_msig(rest: Val, lex: Val, env: Val) -> Val {
     if (
         pairp(rest) &&
@@ -485,7 +551,7 @@ pub fn xa_mod_rw_trait_msig(rest: Val, lex: Val, env: Val) -> Val {
     ).is_none() {
         rest
     } else {
-        let nret = xa_mod_rw_type(nth(1, rest), xa_nth_safe(11, env), env);
+        let nret = xa_mod_rw_ret_sig(nth(1, rest), lex, env);
         let tail_2 = tail(tail(rest));
         let has = (if pairp(tail_2) { xa_tr_cap_spec_p(head(tail_2)) } else { None });
         let ctrs = xa_mod_rw_trait_ctrs((if al_truthy(&(has)) { tail(tail_2) } else { tail_2 }), lex, env, None);
@@ -3834,12 +3900,15 @@ pub fn xa_ta_rw_params(ps: Val, submap: Val, sdmap: Val, tamap: Val, tlim: Val, 
 }
 
 /// Expands type aliases in a `->` return annotation, separating `(Type (pred result ...))` refinements from parameterized types.
+/// A quoted datum is a singleton type, never a predicate (`xa-split-ret-refinement-tp`), so `(Port 'foo)` stays the type
+/// application the alias arity check rejects instead of expanding to `(i64 'foo)`.
 pub fn xa_ta_rw_ret(rawret: Val, submap: Val, sdmap: Val, tamap: Val, tlim: Val) -> Val {
     if (pairp(rawret) &&
         al_truthy(&(xa_proper_list_p(rawret))) &&
         pairp(tail(rawret)) &&
         tail(tail(rawret)).is_none() &&
-        pairp(nth(1, rawret))) {
+        pairp(nth(1, rawret)) &&
+        (xa_sym_type_quote_p(nth(1, rawret))).is_none()) {
         let t0 = head(rawret);
         let p0 = nth(1, rawret);
         let res_is_tp = ((!submap.is_none()) && (!(xa_sb_has_p("result", submap)).is_none()));
@@ -3900,8 +3969,10 @@ pub fn xa_ta_rw_ret(rawret: Val, submap: Val, sdmap: Val, tamap: Val, tlim: Val)
     }
 }
 
-/// Expands type aliases across `struct`/`defstruct` or ADT variant field type annotations, keeping extra spec elements and
-/// an improper tail verbatim so `xa-mac-validate-fields` still rejects them after this pass.
+/// Expands type aliases across `struct`/`defstruct` or ADT variant field type annotations and, as `xa-ta-rw-params` does
+/// for a parameter, inside a `(field T pred)` invariant, whose nested `(lambda ((a Pos)) ...)` otherwise reached the
+/// generated constructor and accessor contracts with `Pos` unexpanded ("got struct:pos" under `--check-contracts`).
+/// Extra spec elements and an improper tail stay verbatim so `xa-mac-validate-fields` still rejects them after this pass.
 pub fn xa_ta_rw_struct_fields(fields: Val, submap: Val, sdmap: Val, tamap: Val, tlim: Val, acc: Val) -> Val {
     if fields.is_none() {
         reverse(acc)
@@ -3910,8 +3981,17 @@ pub fn xa_ta_rw_struct_fields(fields: Val, submap: Val, sdmap: Val, tamap: Val, 
     } else {
         let sp = head(fields);
         if (pairp(sp) && pairp(tail(sp))) {
+            let nt = xa_ta_rw_type(nth(1, sp), submap, sdmap, tamap, tlim);
+            let tl = tail(tail(sp));
             xa_ta_rw_struct_fields(tail(fields), submap, sdmap, tamap, tlim, cons(
-                cons(head(sp), cons(xa_ta_rw_type(nth(1, sp), submap, sdmap, tamap, tlim), tail(tail(sp)))),
+                if pairp(tl) {
+                    cons(
+                        head(sp),
+                        cons(nt, cons(xa_ta_rw_expr_eval(head(tl), submap, sdmap, tamap, tlim, None), tail(tl)))
+                    )
+                } else {
+                    cons(head(sp), cons(nt, tl))
+                },
                 acc
             ))
         } else {

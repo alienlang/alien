@@ -919,14 +919,15 @@ func xaeT15ModAddAssocsLoop(items any, ar int64, typmap any) any {
 	}
 }
 
-// Rewrites field types inside `(record ...)` / `(!record ...)` during module flattening.
-func xaeT15ModRwRecord(texpr any, tpset any, env any) any {
-	return alCons(alHead(texpr), xaeT15ModRwRecArgs(alTail(texpr), tpset, env, nil))
+// Rewrites field types inside `(record ...)` / `(!record ...)` during module flattening, each through
+// `xae-mod-rw-type-lex` under the lexical scope `lex` the record's own check sees (a parameter `lim` stays the local).
+func xaeT15ModRwRecord(texpr any, tpset any, env any, lex any) any {
+	return alCons(alHead(texpr), xaeT15ModRwRecArgs(alTail(texpr), tpset, env, lex, nil))
 }
 
 // Rewrites each record field entry while leaving keyword names, `:opt`, `&open`, and row variables unqualified.
 // local
-func xaeT15ModRwRecArgs(args any, tpset any, env any, acc any) any {
+func xaeT15ModRwRecArgs(args any, tpset any, env any, lex any, acc any) any {
 	if (!pairp(args)) {
 		return reverse(acc)
 	} else {
@@ -938,7 +939,8 @@ func xaeT15ModRwRecArgs(args any, tpset any, env any, acc any) any {
 					alTail(args),
 					tpset,
 					env,
-					alCons([]any{alHead(a), xaeModRwType(alHead(alTail(a)), tpset, env)}, acc),
+					lex,
+					alCons([]any{alHead(a), xaeModRwTypeLex(alHead(alTail(a)), tpset, env, lex)}, acc),
 				)
 			} else if ((n == 3) &&
 				symbolp(alHead(alTail(a))) &&
@@ -947,13 +949,14 @@ func xaeT15ModRwRecArgs(args any, tpset any, env any, acc any) any {
 					alTail(args),
 					tpset,
 					env,
-					alCons([]any{alHead(a), alHead(alTail(a)), xaeModRwType(nth(2, a), tpset, env)}, acc),
+					lex,
+					alCons([]any{alHead(a), alHead(alTail(a)), xaeModRwTypeLex(nth(2, a), tpset, env, lex)}, acc),
 				)
 			} else {
-				return xaeT15ModRwRecArgs(alTail(args), tpset, env, alCons(a, acc))
+				return xaeT15ModRwRecArgs(alTail(args), tpset, env, lex, alCons(a, acc))
 			}
 		} else {
-			return xaeT15ModRwRecArgs(alTail(args), tpset, env, alCons(a, acc))
+			return xaeT15ModRwRecArgs(alTail(args), tpset, env, lex, alCons(a, acc))
 		}
 	}
 }

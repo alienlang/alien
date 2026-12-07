@@ -2531,7 +2531,7 @@ export function xaeEvalProgram(forms0: unknown, genv: unknown): unknown {
   const smap1 = xaeT15PrescanAssocs(expanded, xaePrescanTypeDeclsLoop(expanded, xaeGenvStructs(genv)));
   const _smv = xaeSmvProgram(expanded, smap1);
   const _tchk = xaeValidateTopTypes(expanded, smap1);
-  const _t12 = xaeT12StaticProgram(expanded, smap1);
+  const _t12 = xaeT12StaticProgram(expanded, smap1, privmap);
   const expandedT15 = xaeT15StaticAndRewrite(expanded, smap1);
   const smap1d = xaeXatPrescanDefs(expandedT15, smap1);
   const g1 = xaeGenvWithStructs(genv, smap1d);

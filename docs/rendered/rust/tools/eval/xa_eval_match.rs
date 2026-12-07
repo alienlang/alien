@@ -2400,7 +2400,7 @@ pub fn xae_eval_program(forms0: Val, genv: Val) -> Val {
     let smap1 = xae_t15_prescan_assocs(expanded, xae_prescan_type_decls_loop(expanded, xae_genv_structs(genv)));
     let _smv = xae_smv_program(expanded, smap1);
     let _tchk = xae_validate_top_types(expanded, smap1);
-    let _t12 = xae_t12_static_program(expanded, smap1);
+    let _t12 = xae_t12_static_program(expanded, smap1, privmap);
     let expanded_t15 = xae_t15_static_and_rewrite(expanded, smap1);
     let smap1d = xae_xat_prescan_defs(expanded_t15, smap1);
     let g1 = xae_genv_with_structs(genv, smap1d);

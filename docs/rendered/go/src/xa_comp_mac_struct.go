@@ -684,6 +684,8 @@ func xaRetPredHeadP(p0 any) any {
 }
 
 // Splits a return refinement `(T (pred result ...))` under optional local `tpset` while leaving generic return types intact.
+// A quoted datum is a singleton type, never a predicate: split, `(Port 'foo)` dropped `Port`'s refinement for an
+// always-true `'foo`, and `(i64 'foo)` compiled while every `lambda` return of that shape was rejected.
 func xaSplitRetRefinementTp(rawret any, stbl any, isstypes any, tpset any) any {
 	if (pairp(rawret) &&
 		alTruthy(xaProperListP(rawret)) &&
@@ -693,7 +695,7 @@ func xaSplitRetRefinementTp(rawret any, stbl any, isstypes any, tpset any) any {
 		p0 := nth(1, rawret)
 		resIsTp := ((!(tpset == nil)) && (!(xaSbHasP("result", tpset) == nil)))
 		mentRes := alAnd((resIsTp == nil), func() any { return xaRetMentionsResultP(p0) })
-		if (pairp(p0) == nil) {
+		if ((pairp(p0) == nil) || alTruthy(xaSymTypeQuoteP(p0))) {
 			return alCons(rawret, nil)
 		} else if symbolp(t0) {
 			ts := stringDowncase(alStr(t0))
@@ -1580,7 +1582,9 @@ func xaMacRetNeedsP(hasret any, rawret any) any {
 	}
 }
 
-// Whole-program fast path deciding whether the struct/data/match/sugar expansion pass can be skipped.
+// Whole-program fast path deciding whether the struct/data/match/sugar expansion pass can be skipped. A `defun` /
+// `defun-local` carrying refinement syntax (`xa-ref-needs-p`) needs it too: the pass runs `xa-ref-desugar`, and a
+// module a user-macro expansion had already flattened into `defun`s skipped it, so every inline spec failed.
 func xaMacTopNeedsP(forms any) any {
 	if (forms == nil) {
 		return nil

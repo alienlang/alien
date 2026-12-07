@@ -3432,7 +3432,9 @@ def xa_nvl_apply_tagged(tagged, acc):
 # Frontend pipeline running only the passes flagged by `xa-fe-scan-forms-opts`, optionally embedding stdlib
 # and allowing host stash ops in trusted evaluator builds. A program the scan finds nothing to expand in still
 # runs the expansion when `xa-tr-needs-p` sees trait syntax or a binder taking the reserved `__xat_` namespace, so
-# Pass A's reserved-name check covers a program of plain `defun` / `defun-local` / `extern-c` forms too.
+# Pass A's reserved-name check covers a program of plain `defun` / `defun-local` / `extern-c` forms too, and when
+# `xa-ref-needs-p` sees refinement syntax: a `defun`-only unit, or one whose modules a user-macro expansion already
+# flattened into `defun`s, skipped `xa-ref-desugar` and failed "Type i64 expects 0 type arguments" on valid specs.
 def xa_prep_forms_opts(forms0, embed, allow_stash):
     proper_top = (
         (
@@ -3452,7 +3454,7 @@ def xa_prep_forms_opts(forms0, embed, allow_stash):
     forms = (forms0 if al_num_eq((flags & 1), 0) else (xa_nvl_apply_tagged(tail(sr), None) if al_truthy(proper_top) else xa_nvl_forms(forms0)))
     hasmod = al_bool((not al_equal((flags & 2), 0)))
     modded = (xa_expand_modules(forms) if al_truthy(hasmod) else forms)
-    expanded = (xa_expand_macros(modded) if al_truthy(hasmod) else (xa_expand_macros_body(modded, 0) if (not al_equal((flags & 4), 0)) else (xa_expand_macros_body(modded, 0) if al_truthy(xa_tr_needs_p(modded)) else modded)))
+    expanded = (xa_expand_macros(modded) if al_truthy(hasmod) else (xa_expand_macros_body(modded, 0) if (not al_equal((flags & 4), 0)) else (xa_expand_macros_body(modded, 0) if al_truthy(xa_tr_needs_p(modded)) else (xa_expand_macros_body(modded, 0) if al_truthy(xa_ref_needs_p(modded)) else modded))))
     if al_truthy(embed):
         return xa_prep_embed_std(expanded)
     else:

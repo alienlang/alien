@@ -727,14 +727,15 @@ fn xae_t15_mod_add_assocs_loop(items: Val, ar: i64, typmap: Val) -> Val {
     }
 }
 
-/// Rewrites field types inside `(record ...)` / `(!record ...)` during module flattening.
-pub fn xae_t15_mod_rw_record(texpr: Val, tpset: Val, env: Val) -> Val {
-    cons(head(texpr), xae_t15_mod_rw_rec_args(tail(texpr), tpset, env, None))
+/// Rewrites field types inside `(record ...)` / `(!record ...)` during module flattening, each through
+/// `xae-mod-rw-type-lex` under the lexical scope `lex` the record's own check sees (a parameter `lim` stays the local).
+pub fn xae_t15_mod_rw_record(texpr: Val, tpset: Val, env: Val, lex: Val) -> Val {
+    cons(head(texpr), xae_t15_mod_rw_rec_args(tail(texpr), tpset, env, lex, None))
 }
 
 /// Rewrites each record field entry while leaving keyword names, `:opt`, `&open`, and row variables unqualified.
 // local
-fn xae_t15_mod_rw_rec_args(args: Val, tpset: Val, env: Val, acc: Val) -> Val {
+fn xae_t15_mod_rw_rec_args(args: Val, tpset: Val, env: Val, lex: Val, acc: Val) -> Val {
     if (!pairp(args)) {
         reverse(acc)
     } else {
@@ -742,14 +743,14 @@ fn xae_t15_mod_rw_rec_args(args: Val, tpset: Val, env: Val, acc: Val) -> Val {
         if (pairp(a) && al_truthy(&(xae_proper_list_p(a)))) {
             let n = xae_proper_list_len_loop(a, 0);
             if (n == 2) {
-                xae_t15_mod_rw_rec_args(tail(args), tpset, env, cons(vec![head(a), xae_mod_rw_type(head(tail(a)), tpset, env)], acc))
+                xae_t15_mod_rw_rec_args(tail(args), tpset, env, lex, cons(vec![head(a), xae_mod_rw_type_lex(head(tail(a)), tpset, env, lex)], acc))
             } else if ((n == 3) && symbolp(head(tail(a))) && (string_downcase(head(tail(a)).to_string()) == ":opt")) {
-                xae_t15_mod_rw_rec_args(tail(args), tpset, env, cons(vec![head(a), head(tail(a)), xae_mod_rw_type(nth(2, a), tpset, env)], acc))
+                xae_t15_mod_rw_rec_args(tail(args), tpset, env, lex, cons(vec![head(a), head(tail(a)), xae_mod_rw_type_lex(nth(2, a), tpset, env, lex)], acc))
             } else {
-                xae_t15_mod_rw_rec_args(tail(args), tpset, env, cons(a, acc))
+                xae_t15_mod_rw_rec_args(tail(args), tpset, env, lex, cons(a, acc))
             }
         } else {
-            xae_t15_mod_rw_rec_args(tail(args), tpset, env, cons(a, acc))
+            xae_t15_mod_rw_rec_args(tail(args), tpset, env, lex, cons(a, acc))
         }
     }
 }

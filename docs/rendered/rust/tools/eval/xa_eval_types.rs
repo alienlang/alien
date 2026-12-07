@@ -747,7 +747,9 @@ pub fn xae_expand_type(texpr: Val, smap: Val, tpset: Val, submap: Val, visiting:
 }
 
 /// Validates a surface type expression, expands all type aliases, and re-validates the expanded target type with `allow-val`.
+/// The written annotation alone is also checked for a refinement binder naming a type parameter (`xae-t12-chk-binder-tp-own`).
 pub fn xae_validate_and_expand_type_opts(texpr: Val, smap: Val, tpset: Val, effset: Val, allow_val: Val) -> Val {
+    xae_t12_chk_binder_tp_own(texpr, smap, tpset);
     xae_validate_type_expr(texpr, smap, tpset, effset, None, allow_val);
     let et = xae_expand_type(texpr, smap, tpset, HashMap::new(), HashMap::new());
     xae_validate_type_expr(et, smap, tpset, effset, None, allow_val);
@@ -1406,17 +1408,20 @@ pub fn xae_or_type_expr_p(p0: Val, smap: Val, tpset: Val) -> bool {
 }
 
 /// Separates a declared return type from an optional refinement predicate attached to a -> annotation: a Wave-T12
-/// refinement (an alias such as `Port` or an inline `(i64 r (>= r 0))`) first, then the pre-T12 `(T pred)` shape.
+/// refinement (an alias such as `Port` or an inline `(i64 r (>= r 0))`) first, then the pre-T12 `(T pred)` shape,
+/// whose refined alias base contributes its own predicates too.
 pub fn xae_split_ret_refinement(rawret: Val, smap: Val, tpset: Val) -> Val {
     let t12 = xae_t12_ret_refine(rawret, smap, tpset);
     if t12.is_none() {
-        xae_split_ret_refinement_tp(rawret, smap, tpset)
+        xae_t12_ret_alias2(xae_split_ret_refinement_tp(rawret, smap, tpset), smap, tpset)
     } else {
         t12
     }
 }
 
-/// Separates a declared return type from an optional refinement predicate (T pred) attached to -> annotations.
+/// Separates a declared return type from an optional refinement predicate (T pred) attached to -> annotations. A quoted
+/// datum is a singleton type, never a predicate, as the compiler's `xa-split-ret-refinement-tp` reads it, and neither is
+/// an element type reaching a refinement spec (`xae-t12-ctr-spec-p`), even one reading `result`.
 pub fn xae_split_ret_refinement_tp(rawret: Val, smap: Val, tpset: Val) -> Val {
     if (pairp(rawret) && (xae_proper_list_len_loop(rawret, 0) == 2)) {
         let t0 = head(rawret);
@@ -1447,7 +1452,7 @@ pub fn xae_split_ret_refinement_tp(rawret: Val, smap: Val, tpset: Val) -> Val {
             (!al_truthy(&(t0_non_atomic))) &&
             al_eq(p0, sym("result"))) {
             cons(t0, p0)
-        } else if (!pairp(p0)) {
+        } else if ((!pairp(p0)) || al_truthy(&(xae_t12_quote_type_p(p0)))) {
             cons(rawret, None)
         } else if (symbolp(t0) && (!t0.is_none())) {
             let ts = string_downcase(t0.to_string());
@@ -1466,9 +1471,10 @@ pub fn xae_split_ret_refinement_tp(rawret: Val, smap: Val, tpset: Val) -> Val {
                 (ts == "!map") ||
                 (ts == "pair") ||
                 (ts == "future")) {
-                if (al_truthy(&(has_res)) ||
-                    (al_truthy(&(xae_ret_pred_head_p(p0))) &&
-                        (!(al_truthy(&(xae_or_type_expr_p(p0, smap, tpset))))))) {
+                if ((al_truthy(&(has_res)) ||
+                        (al_truthy(&(xae_ret_pred_head_p(p0))) &&
+                            (!(al_truthy(&(xae_or_type_expr_p(p0, smap, tpset))))))) &&
+                    (!(al_truthy(&(xae_t12_ctr_spec_p(rawret, smap, tpset)))))) {
                     cons(t0, p0)
                 } else {
                     cons(rawret, None)
@@ -2829,8 +2835,9 @@ pub fn xae_chk_reserved_name(nm: Symbol) -> bool {
 }
 
 /// Defines typed struct-field accessor (S-f) and functional updater (S-with-f) closures in global scope;
-/// `fupds` carries each field's declared refinement invariants, rewritten onto the updater's `nv` parameter.
-pub fn xae_defstruct_fields_loop(nstr: Val, fields: Val, idx: Val, genv: Val, pts: Val, cpts: Val, rawi64: Val, fupds: Val) -> Val {
+/// `fupds` carries each field's declared refinement invariants, rewritten onto the updater's `__xa_snv` parameter, and
+/// `tsc` is the generic struct's type scope those invariants are checked under (`xae-t12-tscope`).
+pub fn xae_defstruct_fields_loop(nstr: Val, fields: Val, idx: Val, genv: Val, pts: Val, cpts: Val, rawi64: Val, fupds: Val, tsc: Val) -> Val {
     if fields.is_none() {
         genv
     } else {
@@ -2859,9 +2866,9 @@ pub fn xae_defstruct_fields_loop(nstr: Val, fields: Val, idx: Val, genv: Val, pt
         let g2 = xae_env_define_global(
             updsym,
             xae_make_clo_t(
-                vec![sym("v"), sym("nv")],
-                vec![vec![sym("__xae_b_vec-set"), sym("v"), idx, sym("nv")]],
-                None,
+                vec![sym("__xa_sv"), sym("__xa_snv")],
+                vec![vec![sym("__xae_b_vec-set"), sym("__xa_sv"), idx, sym("__xa_snv")]],
+                tsc,
                 g1,
                 updsym.to_string(),
                 (if pairp(fupds) { head(fupds) } else { None }),
@@ -2872,7 +2879,7 @@ pub fn xae_defstruct_fields_loop(nstr: Val, fields: Val, idx: Val, genv: Val, pt
             ),
             g1
         );
-        xae_defstruct_fields_loop(nstr, tail(fields), al_wrap((idx + 1)), g2, tail(pts), tail(cpts), rawi64, (if pairp(fupds) { tail(fupds) } else { None }))
+        xae_defstruct_fields_loop(nstr, tail(fields), al_wrap((idx + 1)), g2, tail(pts), tail(cpts), rawi64, (if pairp(fupds) { tail(fupds) } else { None }), tsc)
     }
 }
 
@@ -2973,7 +2980,7 @@ pub fn xae_eval_defstruct(args: Val, genv: Val) -> Val {
                 xae_make_clo_t(
                     fields,
                     vec![cons(sym("__xae_b_vec"), cons(vec![sym("quote"), tag], fields))],
-                    None,
+                    xae_t12_tscope(tpset),
                     g1,
                     mksym.to_string(),
                     freqs,
@@ -3008,7 +3015,7 @@ pub fn xae_eval_defstruct(args: Val, genv: Val) -> Val {
             ),
             g2
         );
-        let g4 = xae_defstruct_fields_loop(nstr, fields, 1, g3, pts, cpts, rawi64, fupds);
+        let g4 = xae_defstruct_fields_loop(nstr, fields, 1, g3, pts, cpts, rawi64, fupds, xae_t12_tscope(tpset));
         (sname, g4)
     }
 }
@@ -3247,8 +3254,9 @@ pub fn xae_data_validate_loop(tstr: Val, variants: Val, k: Val, smap: Val, seen:
     }
 }
 
-/// Registers each validated ADT variant tag and defines its constructor, variant predicate, and field accessors.
-pub fn xae_data_commit_loop(vspecs: Val, base_tag: Val, k: Val, genv: Val, arities_rev: Val, tpt: Val) -> Val {
+/// Registers each validated ADT variant tag and defines its constructor, variant predicate, and field accessors; `tsc`
+/// is the generic ADT's type scope its constructors check field invariants under (`xae-t12-tscope`).
+pub fn xae_data_commit_loop(vspecs: Val, base_tag: Val, k: Val, genv: Val, arities_rev: Val, tpt: Val, tsc: Val) -> Val {
     if vspecs.is_none() {
         (reverse(arities_rev), genv)
     } else {
@@ -3273,7 +3281,7 @@ pub fn xae_data_commit_loop(vspecs: Val, base_tag: Val, k: Val, genv: Val, ariti
             xae_make_clo_t(
                 fields,
                 vec![ctor_body],
-                None,
+                tsc,
                 g1,
                 vlow,
                 al_at(spec, 3),
@@ -3306,7 +3314,7 @@ pub fn xae_data_commit_loop(vspecs: Val, base_tag: Val, k: Val, genv: Val, ariti
             g2
         );
         let g4 = xae_data_fields_loop(vlow, fields, 1, nf, vtag, g3, fpts, tpt);
-        xae_data_commit_loop(tail(vspecs), base_tag, al_wrap((k + 1)), g4, cons(nf, arities_rev), tpt)
+        xae_data_commit_loop(tail(vspecs), base_tag, al_wrap((k + 1)), g4, cons(nf, arities_rev), tpt, tsc)
     }
 }
 
@@ -3351,7 +3359,7 @@ pub fn xae_eval_data(args: Val, genv: Val) -> Val {
                     )
                 }
             );
-            let (arities, g2) = xae_data_commit_loop(vspecs, base_tag, 0, g1, None, xae_struct_pt(tlow));
+            let (arities, g2) = xae_data_commit_loop(vspecs, base_tag, 0, g1, None, xae_struct_pt(tlow), xae_t12_tscope(xae_tparam_set(al_at(hinfo, 2), HashMap::new())));
             let nv = xae_proper_list_len_loop(arities, 0);
             let g3 = if (nv == 0) {
                 xae_env_define_global(
