@@ -249,7 +249,7 @@
          (_p (p10-print-lines (append (p10-lines-with lines "[PASS] SPIR-V alien_vk_" nil) (p10-lines-with lines "[INFO]" nil))))
          (ok (and (fx= (nth 0 r) 0) (s/contains out "failures=0") (s/contains out "P10_VULKAN_LLM_DRIVER_PASSED")))
          (fails (s/trunc (string-join (p10-lines-with lines "[FAIL]" nil) " | ") 600 "..."))
-         (s0 (p10-check st "11 SPIR-V kernels pass rt_spv_verify + header / id-bound / GLCompute entry / LocalSize audit; 21 corruptions rejected"
+         (s0 (p10-check st "15 SPIR-V kernels pass rt_spv_verify + header / id-bound / GLCompute entry / LocalSize audit; 21 corruptions rejected"
                (and ok (s/contains out "rejects 21 / 21")) fails))
          (s1 (p10-check s0 "SPIR-V interpreter: embed (i32/i64/u32, OOB ids -> zero rows, exact-size table), q4_g32, causal GQA sdpa vs CPU (<= 1e-4)"
                (and ok (fx= (len (p10-lines-with lines "[PASS] interp embed_f32" nil)) 2)) fails))
@@ -260,9 +260,9 @@
                (and (s/contains out "SPV_DUMPED 15") (fx= (len bad) 0)) bad))
          (val (p10-tool "spirv-val"))
          (s4 (if (fx= (len val) 0)
-               (p10-opt-skip s3 "spirv-val --target-env vulkan1.1 on all 11 kernels: spirv-val not found")
+               (p10-opt-skip s3 "spirv-val --target-env vulkan1.1 on all 15 kernels: spirv-val not found")
                (let ((vb (p10-spv-files-bad spv-dir (p10-kernel-names) val)))
-                 (p10-check s3 "spirv-val --target-env vulkan1.1: all 11 kernels valid" (fx= (len vb) 0) vb)))))
+                 (p10-check s3 "spirv-val --target-env vulkan1.1: all 15 kernels valid" (fx= (len vb) 0) vb)))))
     (if (s/contains out "P10_VULKAN_LIVE_PASSED_CANDIDATE")
       (p10-check s4 "live Vulkan GPU: embed / q4_g32 / sdpa vs CPU (<= 1e-4), run_job, OOB token / invalid handle / overflow, active_handles == 0"
         (and ok (s/contains out "[PASS] live embed_f32") (s/contains out "[PASS] rt_vulkan_run_job EMBED")
