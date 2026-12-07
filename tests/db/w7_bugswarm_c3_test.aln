@@ -12,6 +12,7 @@
 (import exp.db.ssi :as ssi)
 (import exp.db.fts :as fts)
 (import exp.db.jsonb :as jb)
+(import exp.db.jsonb_gin :as jg)
 (import exp.db.acr_mtls :as mtls)
 
 ;; ---------------------------------------------------------------------------
@@ -325,8 +326,8 @@
          ;; jsonb-set nested update + GIN rebuild consistency
          (doc0 (ok-jb (jb/jsonb-parse "{\"user\":{\"role\":\"guest\"}}")))
          (doc1 (ok-jb (jb/jsonb-set doc0 (list "user" "role") (ok-jb (jb/jsonb-parse "\"admin\"")))))
-         (gin (jb/jsonb-gin-build (vec doc0 doc1)))
-         (hits (jb/jsonb-gin-contains gin (ok-jb (jb/jsonb-parse "{\"user\":{\"role\":\"admin\"}}")))))
+         (gin (jg/jsonb-gin-build (vec doc0 doc1)))
+         (hits (jg/jsonb-gin-contains gin (ok-jb (jb/jsonb-parse "{\"user\":{\"role\":\"admin\"}}")))))
     (assert! (and (fx= (len hits) 1) (fx= (car hits) 1))
              "jsonb: nested jsonb-set + GIN contains exact")))
 
