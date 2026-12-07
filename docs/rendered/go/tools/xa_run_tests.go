@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 174 fns, 0 structs | 90 effectful]
+// [Alien pure view (go) | 175 fns, 0 structs | 90 effectful]
 // effects: sys-exec=1, spawn=1
 package alien
 
@@ -2996,6 +2996,7 @@ func xrtFmtCheckTestFiles() any {
 	return []any{
 		"tests/exp_prox_opt_test.aln",
 		"tests/exp_prox_opt_edge_test.aln",
+		"tests/multi_target/p10_mt_apple_android_ml_test.aln",
 		"tests/tooling_harness_check.aln",
 		"tests/t2_cli_flags.aln",
 		"tests/act2_oom_check.aln",
@@ -3359,6 +3360,23 @@ func xrtCompressionJobs(cfg any) any {
 			env,
 			wd,
 			nil,
+		),
+	}
+}
+
+// Adds the P10-MT1 Apple / Android / on-device ML (SDK-free Vulkan kernels, Android ELF, Mach-O) suite.
+func xrtMtMlJobs(cfg any) any {
+	repo := alGet(cfg, "repo")
+	wd := func() any { if alTruthy(alGet(cfg, "need-cd")) { return repo }; return nil }()
+	env := []any{alCons("PATH", alGet(cfg, "script-path"))}
+	return []any{
+		xrtCmdJob(
+			"p10-mt-apple-android-ml",
+			"",
+			xrtAlnScript(repo, "tests/multi_target/p10_mt_apple_android_ml_test.aln", nil),
+			env,
+			wd,
+			300,
 		),
 	}
 }
@@ -4741,7 +4759,7 @@ func xrtDoLinuxTestBody(st any, cfg any, jobs any, leanLog any, irvLog any) any 
 	if (testConfig == nil) {
 		return xrtRecordStep(st, "test-config", "failed to create temp XDG_CONFIG_HOME dir\n", 1, "", "")
 	} else {
-		w1 := append(xrtWave1Jobs(cfg, irvLog), xrtCompressionJobs(cfg))
+		w1 := append(xrtWave1Jobs(cfg, irvLog), append(xrtCompressionJobs(cfg), xrtMtMlJobs(cfg)))
 		st1 := func() any { if (jobs > 1) { return xrtRunWave(st, jobs, w1) }; return xrtRunSerialList(st, w1) }()
 		st2 := func() any {
 			if (jobs >= 6) {

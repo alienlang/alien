@@ -173,7 +173,7 @@
       (checked! timer "60" (list val "--target-env" "vulkan1.1" (sh/path-join spv-dir (cat (car names) ".spv"))))
       (spirv-val-all! val spv-dir (cdr names) timer))))
 
-;; Dumps all 8 emitted modules and validates each with spirv-val when it is installed.
+;; Dumps all 11 emitted modules and validates each with spirv-val when it is installed.
 (def- verify-spirv-val! ((dir str) (cc any) (timer str)) -> bool (!io !fs-ro !fs !exec)
   (let ((val (sh/which "spirv-val")))
     (cond
@@ -184,12 +184,13 @@
              (spv-dir (sh/path-join dir "spv")))
          (sh/mkdir-p spv-dir)
          (checked! timer "180" (append (list (str cc)) (strict-flags) (driver-srcs) (list "-o" exe "-ldl" "-lm")))
-         (expect-contains! "SPIR-V dump" (checked! timer "600" (list exe "--dump-spv" spv-dir)) "SPV_DUMPED 8")
+         (expect-contains! "SPIR-V dump" (checked! timer "600" (list exe "--dump-spv" spv-dir)) "SPV_DUMPED 11")
          (spirv-val-all! (str val) spv-dir
            (list "alien_vk_add_f32" "alien_vk_swiglu_f32" "alien_vk_rmsnorm_f32" "alien_vk_softmax_f32"
-             "alien_vk_rope_f32" "alien_vk_gemm_f32" "alien_vk_gemv_f32" "alien_vk_q8_0_gemv")
+             "alien_vk_rope_f32" "alien_vk_gemm_f32" "alien_vk_gemv_f32" "alien_vk_q8_0_gemv"
+             "alien_vk_embed_f32" "alien_vk_q4_g32_gemv" "alien_vk_sdpa_f32")
            timer)
-         (print "[PASS] spirv-val --target-env vulkan1.1: all 8 emitted SPIR-V modules valid")))))
+         (print "[PASS] spirv-val --target-env vulkan1.1: all 11 emitted SPIR-V modules valid")))))
   t)
 
 ;; Entrypoint: static audit, strict native/UBSan builds, cross builds and spirv-val, then the pass marker.

@@ -3,8 +3,8 @@
 
 /* -------------------------------------------------------------------------
  * Standalone zero-dependency Vulkan 1.1 compute backend C11 interface for
- * Alien-ML (FP32 add, SwiGLU, RMSNorm, Softmax, RoPE, tiled GEMM, GEMV and
- * Q8_0 dequant-GEMV) targeting Android GPUs (Adreno / Mali) and Linux
+ * Alien-ML (FP32 add, SwiGLU, RMSNorm, Softmax, RoPE, tiled GEMM, GEMV,
+ * Q8_0 / Q4_G32 dequant-GEMV, token embedding gather and causal SDPA) targeting Android GPUs (Adreno / Mali) and Linux
  * non-CUDA GPUs (AMD / Intel / Lavapipe).
  *
  * Zero external dependencies: no Vulkan SDK headers, no glslang / shaderc,
@@ -63,7 +63,7 @@ typedef struct {
     uint64_t dispatches;
 } RtVulkanInfo;
 
-#define RT_VULKAN_KERNEL_COUNT 8
+#define RT_VULKAN_KERNEL_COUNT 11
 #define RT_VULKAN_MAX_ELEMS 0x7FFFFFFFu
 
 /* Lifecycle & diagnostics. rt_vulkan_init_ex loads `loader_path` (NULL = default probe order). */
@@ -91,7 +91,25 @@ RtVulkanStatus rt_vulkan_download(RtVulkanCtx *ctx, uint64_t handle, void *dst, 
  *   gemm:    C[M,N] = op(A) op(B); A [M,K] ([K,M] if trans_a), B [K,N] ([N,K] if trans_b)
  *   gemv:    y[n] = sum_k a[k] * B[k,n] (B [K,N]) or B[n,k] (trans_b, B [N,K])
  *   q8_0:    y[n] = scales[n] * sum_k a[k] * W[n,k] (W int8 [N,K], scales f32 [N])
- * gemm / gemv / q8_0 outputs must not alias an input (RT_VULKAN_ERR_INVALID_ARG). */
+ *   embed:   out[t, :] = table[ids[t], :]; table f32 [V, D], ids u32 / i32 / i64 [T], out f32 [T, D]
+ *   q4_g32:  y[n] = sum_g scales[n,g] * sum_{k in g} a[k] * (nib(W[n,k/2]) - 8), low nibble even k;
+ *            W u8 [N, K/2], scales f32 [N, K/group_size]; even group_size dividing K (K == 0: y = 0)
+ *   sdpa:    Q/O [B,H,Sq,D], K/V [B,H_kv,Sk_cap,D] (rows < Sk live), head h reads kv head h / (H/H_kv),
+ *            scores = (q . k) * scale, bottom-right causal mask (query i sees keys [0, i + Sk - Sq + 1))
+ * gemm / gemv / q8_0 / q4_g32 / embed / sdpa outputs must not alias an input (RT_VULKAN_ERR_INVALID_ARG).
+ *
+ * Exact parity with rt_metal_ops.h (same layouts, argument order and status order):
+ *   - embed: RtVulkanIdKind values equal RtMetalIdKind; the bad-kind check precedes the T == 0 / D == 0
+ *     no-op; every id is validated on the host against [0, V) before dispatch (INVALID_ARG, nothing
+ *     written); the shader re-checks and writes a zero row for a bad id, so no table read is ever OOB.
+ *   - q4_g32: N == 0 is a no-op before the group_size check (0, odd or not dividing K -> INVALID_ARG);
+ *     the per-group dot uses the rt_neon_ops.h fmaf order. Non-finite rows keep the FP32 result (the
+ *     NEON path's double-precision rescue for an overflowing FP32 accumulator is CPU-only).
+ *   - sdpa: B, H, Sq or D == 0 is a no-op; H_kv == 0, H % H_kv != 0 or Sk > Sk_cap -> INVALID_ARG;
+ *     a query with no visible key yields 0, a NaN / +Inf score or an all -Inf row yields NaN; scores
+ *     use an FP32 FMA dot and an online FP32 softmax (Metal and CPU agree to ~1e-6 on finite data).
+ *   - Vulkan additionally caps every shader-indexed extent at RT_VULKAN_MAX_ELEMS (RT_VULKAN_ERR_OVERFLOW)
+ *     where Metal caps at RT_METAL_MAX_DIM; both reject the same 64-bit-overflowing shapes. */
 RtVulkanStatus rt_vulkan_add_f32(RtVulkanCtx *ctx, uint64_t h_a, uint64_t h_b, uint64_t h_c, uint32_t n);
 RtVulkanStatus rt_vulkan_swiglu_f32(RtVulkanCtx *ctx, uint64_t h_gate, uint64_t h_up, uint64_t h_out,
                                     uint32_t n);
@@ -106,6 +124,25 @@ RtVulkanStatus rt_vulkan_gemv_f32(RtVulkanCtx *ctx, uint64_t h_a, uint64_t h_b, 
                                   uint32_t N, uint32_t K, bool trans_b);
 RtVulkanStatus rt_vulkan_q8_0_gemv(RtVulkanCtx *ctx, uint64_t h_a, uint64_t h_w, uint64_t h_s,
                                    uint64_t h_y, uint32_t N, uint32_t K);
+
+/* Token id element type for rt_vulkan_embed_f32 (little-endian; values match RtMetalIdKind). */
+typedef enum {
+    RT_VULKAN_ID_U32 = 0,
+    RT_VULKAN_ID_I32 = 1,
+    RT_VULKAN_ID_I64 = 2
+} RtVulkanIdKind;
+
+RtVulkanStatus rt_vulkan_embed_f32(RtVulkanCtx *ctx, uint64_t h_table, uint64_t h_ids, uint64_t h_out,
+                                   uint32_t T, uint32_t D, uint32_t V, RtVulkanIdKind id_kind);
+RtVulkanStatus rt_vulkan_q4_g32_gemv(RtVulkanCtx *ctx, uint64_t h_a, uint64_t h_w, uint64_t h_s,
+                                     uint64_t h_y, uint32_t N, uint32_t K, uint32_t group_size);
+RtVulkanStatus rt_vulkan_sdpa_f32(RtVulkanCtx *ctx, uint64_t h_q, uint64_t h_k, uint64_t h_v,
+                                  uint64_t h_o, uint32_t B, uint32_t H, uint32_t H_kv,
+                                  uint32_t Sq, uint32_t Sk, uint32_t Sk_cap, uint32_t D,
+                                  float scale, bool causal);
+
+/* Returns true iff every one of the T little-endian token ids at `ids` is in [0, V) (host-side guard). */
+bool rt_vulkan_embed_ids_ok(const void *ids, uint32_t T, uint32_t V, RtVulkanIdKind kind);
 
 /* -------------------------------------------------------------------------
  * Minimal Vulkan 1.1 compute ABI subset (only what rt_vulkan_ops.c uses).
