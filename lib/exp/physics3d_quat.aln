@@ -12,16 +12,16 @@
   ;; Cartesian point or free vector in a right-handed frame.
   (struct V3 (x f64) (y f64) (z f64))
 
-  ;; Module-private unboxed absolute value.
-  (def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
-  ;; Module-private unboxed minimum.
-  (def- fmin ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
-  ;; Module-private unboxed maximum.
-  (def- fmax ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
-  ;; Module-private unboxed finiteness predicate.
-  (def- ffin? ((x f64)) -> bool (f64= (f64- x x) 0.0))
-  ;; Module-private unboxed non-strict comparison excluding NaN.
-  (def- fle ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+  ;; Module-private inline absolute value.
+  (defmacro fabs (x) `(let ((x# ,x)) (if (f64< x# 0.0) (f64- 0.0 x#) x#)))
+  ;; Module-private inline minimum.
+  (defmacro fmin (a b) `(let ((a# ,a) (b# ,b)) (if (f64< a# b#) a# b#)))
+  ;; Module-private inline maximum.
+  (defmacro fmax (a b) `(let ((a# ,a) (b# ,b)) (if (f64> a# b#) a# b#)))
+  ;; Module-private inline finiteness predicate.
+  (defmacro ffin? (x) `(let ((x# ,x)) (f64= (f64- x# x#) 0.0)))
+  ;; Module-private inline non-strict comparison excluding NaN.
+  (defmacro fle (a b) `(let ((a# ,a) (b# ,b)) (or (f64< a# b#) (f64= a# b#))))
   ;; Three products in the established accumulation order; inline macro avoids f64 calls.
   (defmacro lin3m (ux uy uz x y z)
     `(f64+ (f64+ (f64* ,ux ,x) (f64* ,uy ,y)) (f64* ,uz ,z)))
@@ -94,9 +94,11 @@
   (def ge ((a f64) (b f64)) -> bool (fle b a))
   ;; Self-difference distinguishes finite numbers from infinity and NaN.
   (def finite? ((x f64)) -> bool (ffin? x))
+  ;; |x| <= cap excluding NaN, reading cap directly so an unboxed parameter stays unboxed.
+  (defmacro abs-le (x cap) `(let ((x# (fabs ,x))) (or (f64< x# ,cap) (f64= x# ,cap))))
   ;; Internal unboxed componentwise bound check.
   (def- bounded-v-i ((a V3) (cap f64)) -> bool
-    (and (fle (fabs (v3-x a)) cap) (fle (fabs (v3-y a)) cap) (fle (fabs (v3-z a)) cap)))
+    (and (abs-le (v3-x a) cap) (abs-le (v3-y a) cap) (abs-le (v3-z a) cap)))
   ;; Bound each component independently, rejecting NaN before any physics arithmetic.
   (def bounded-v? ((a V3) (cap f64)) -> bool (bounded-v-i a cap))
   ;; Scale before squaring only for extreme finite vectors that would overflow or underflow norm2.
