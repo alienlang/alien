@@ -32,6 +32,11 @@
                                               'eq--r 'eq--dl)
                                   (list 'fx+ 'eq--r 1) why) 'eq--tp lit) 0 (list 'fx+ 'eq--ts 1))))
 
+  ;; Clause slot of the false watched literal fl: cr + 3 when it is the first watch c0, else cr + 4. Literals are
+  ;; non-negative i32 words, so c0 xor fl is positive exactly when they differ and its negation shifted right by 40
+  ;; is then -1: the slot is chosen without a data-dependent branch.
+  (defmacro watch-slot (cr c0 fl) (list 'fx- (list 'fx+ cr 3) (list 'fxshr (list 'fx- 0 (list 'fxxor c0 fl)) 40)))
+
   ;; Assigns lit true at the current level with reason why and appends it to the trail.
   (def- enqueue ((m !i32-vec) (lit i64) (why i64)) -> !i32-vec
     (enqueue! m lit why))
@@ -130,7 +135,7 @@
   ;; Cold path of watch replacement when the destination watch list is full and must grow or relay out the arena.
   (def- move-watch-grow ((m !i32-vec) (e i64) (end i64) (cr i64) (other i64) (k i64)) -> !i32-vec
     (let* ((fl (i32-vec-ref m (h-fl))) (rb (i32-vec-ref m (h-rb))) (lit (i32-vec-ref m k))
-           (pos (if (fx= (i32-vec-ref m (fx+ cr 3)) fl) (fx+ cr 3) (fx+ cr 4)))
+           (pos (watch-slot cr (i32-vec-ref m (fx+ cr 3)) fl))
            (r (lrec rb (fxxor fl 1))) (ws0 (i32-vec-ref m r))
            ((m !i32-vec) (wpush (put (put m pos lit) k fl) (fxxor lit 1) cr other))
            (ws (i32-vec-ref m r)) (e2 (fx+ ws (fx- e ws0))) (last (fx+ ws (fx- (fx- end ws0) 2)))
@@ -144,7 +149,7 @@
       (let ((lit (i32-vec-ref m k)))
         (if (lit-false m lit) (find-free m (fx+ k 1) stop e end other)
           (let* ((cr (i32-vec-ref m e)) (fl (i32-vec-ref m (h-fl))) (rb (i32-vec-ref m (h-rb)))
-                 (pos (if (fx= (i32-vec-ref m (fx+ cr 3)) fl) (fx+ cr 3) (fx+ cr 4)))
+                 (pos (watch-slot cr (i32-vec-ref m (fx+ cr 3)) fl))
                  (rq (lrec rb (fxxor lit 1))) (qs (i32-vec-ref m rq)) (qn (i32-vec-ref m (fx+ rq 1))))
             (if (fx< qn (i32-vec-ref m (fx+ rq 2)))
               (let* ((qe (fx+ qs (fxshl qn 1))) (last (fx- end 2))
@@ -155,7 +160,8 @@
               (move-watch-grow m e end cr other k)))))))
 
   ;; Unified self-tail-recursive long-watch scanner: true blocker, true other, fast-path cr[5] watch replacement,
-  ;; and 3-clause conflict/unit propagation all stay inside one frame with zero cross-function prologues.
+  ;; and 3-clause conflict/unit propagation all stay inside one frame with zero cross-function prologues. The other
+  ;; watch is tested without first comparing it to the blocker: when they are equal it is not true either.
   (def- watch-scan ((m !i32-vec) (e i64) (end i64) (fl i64) (rb i64)) -> !i32-vec
     (if (fx>= e end)
       (let* ((r (lrec rb (fxxor fl 1))) (ws (i32-vec-ref m r)))
@@ -165,11 +171,11 @@
           (watch-scan m (fx+ e 2) end fl rb)
           (let* ((cr (i32-vec-ref m e)) (c0 (i32-vec-ref m (fx+ cr 3))) (c1 (i32-vec-ref m (fx+ cr 4)))
                  (other (fxxor (fxxor c0 c1) fl)))
-            (if (and (not (fx= other blk)) (lit-true m other))
+            (if (lit-true m other)
               (watch-scan (put m (fx+ e 1) other) (fx+ e 2) end fl rb)
               (let ((lit5 (i32-vec-ref m (fx+ cr 5))))
                 (if (not (lit-false m lit5))
-                  (let* ((k (fx+ cr 5)) (pos (if (fx= c0 fl) (fx+ cr 3) (fx+ cr 4)))
+                  (let* ((k (fx+ cr 5)) (pos (watch-slot cr c0 fl))
                          (rq (lrec rb (fxxor lit5 1))) (qs (i32-vec-ref m rq)) (qn (i32-vec-ref m (fx+ rq 1))))
                     (if (fx< qn (i32-vec-ref m (fx+ rq 2)))
                       (let* ((qe (fx+ qs (fxshl qn 1))) (last (fx- end 2))
