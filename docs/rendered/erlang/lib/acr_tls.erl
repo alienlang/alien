@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 178 fns, 3 structs | 70 effectful]
+% [Alien pure view (erlang) | 179 fns, 3 structs | 70 effectful]
 % effects: spawn=3
 -module(acr_tls).
--export([acr_tls_hostname_match/4, acr_tls_parse_pem/1, acr_tls_load_system_ca/0, x25519_scalarmult/2, x25519_base/1, chacha20_block/3, chacha20_encrypt/4, poly1305_mac/2, aead_encrypt/4, aead_decrypt/4, aes128_ecb_block/2, aes128_gcm_encrypt/4, aes128_gcm_decrypt/4, hkdf_extract/2, hkdf_expand/3, hkdf_expand_label/4, derive_secret/3, sha512/1, ed25519_sign/2, ed25519_verify/3, ecdsa_p256_verify/3, ecdsa_p256_public_key/1, ecdsa_p256_sign/2, acr_tls_parse_ec_key/1, rsa_pss_sha256_verify/4, rsa_pkcs1_sha256_verify/4, acr_tls_self_signed_cert/0, acr_tls_self_check/0, acr_tls_connect_pinned/4, acr_tls_connect/3, acr_tls_connect_insecure/3, acr_tls_connect_ca/4, acr_tls_connect_opts/4, acr_tls_cert_pubkey/1, acr_tls_accept/4, acr_tls_accept_opts/4, acr_tls_server_cfg_opts/3, acr_tls_accept_fd_opts/3, acr_tls_accept_fd/4, acr_tls_write/2, acr_tls_key_update/2, acr_tls_handoff/1, acr_tls_handoff_duplex/1, acr_tls_read_ahead/1, acr_tls_record_limit/2, acr_tls_read/2, acr_tls_read_duplex/3, acr_tls_close_notify/1, acr_tls_close/1, acr_tls_scrub/1, acr_tls_close_scrub/1, acr_tls_cipher/1, acr_tls_alpn/1, acr_tls_update_owed/1, acr_tls_peer_cert/1, acr_tls_resumed/1, acr_tls_take_ticket/1, acr_https_start/4, acr_https_port/1, acr_https_stop/1, acr_https_get/3, acr_https_get_pinned/4, acr_https_get_ca/4, acr_https_request/6, acr_https_request_pinned/7, acr_https_request_ca/8]).
+-export([acr_tls_hostname_match/4, acr_tls_parse_pem/1, acr_tls_load_system_ca/0, x25519_scalarmult/2, x25519_base/1, chacha20_block/3, chacha20_encrypt/4, poly1305_mac/2, aead_encrypt/4, aead_decrypt/4, aes128_ecb_block/2, aes128_gcm_encrypt/4, aes128_gcm_decrypt/4, hkdf_extract/2, hkdf_expand/3, hkdf_expand_label/4, derive_secret/3, sha512/1, ed25519_sign/2, ed25519_verify/3, ecdsa_p256_verify/3, ecdsa_p256_public_key/1, ecdsa_p256_sign/2, acr_tls_parse_ec_key/1, rsa_pss_sha256_verify/4, rsa_pkcs1_sha256_verify/4, acr_tls_self_signed_cert/0, acr_tls_self_check/0, acr_tls_connect_pinned/4, acr_tls_connect/3, acr_tls_connect_insecure/3, acr_tls_connect_ca/4, acr_tls_connect_opts/4, acr_tls_cert_pubkey/1, acr_tls_accept/4, acr_tls_accept_opts/4, acr_tls_server_cfg_opts/3, acr_tls_accept_fd_opts/3, acr_tls_accept_fd/4, acr_tls_write/2, acr_tls_key_update/2, acr_tls_handoff/1, acr_tls_handoff_duplex/1, acr_tls_read_ahead/1, acr_tls_record_limit/2, acr_tls_read/2, acr_tls_read_duplex/3, acr_tls_close_notify/1, acr_tls_close/1, acr_tls_scrub/1, acr_tls_session_secrets/1, acr_tls_close_scrub/1, acr_tls_cipher/1, acr_tls_alpn/1, acr_tls_update_owed/1, acr_tls_peer_cert/1, acr_tls_resumed/1, acr_tls_take_ticket/1, acr_https_start/4, acr_https_port/1, acr_https_stop/1, acr_https_get/3, acr_https_get_pinned/4, acr_https_get_ca/4, acr_https_request/6, acr_https_request_pinned/7, acr_https_request_ca/8]).
 
 %% Per-connection metadata: KeyUpdate owed, negotiated suite, ALPN, peer leaf DER, read-ahead buffer/offset,
 %% single-owner epoch/lane, and PSK resumption state (resumed flag, resumption_master_secret, latest ticket,
@@ -54,13 +54,16 @@ random32() ->
         false -> error("acr_tls: OS CSPRNG returned short output")
     end.
 
-%% Independent handshake secrets expanded with HKDF from one OS CSPRNG random32 seed:
-%% an ephemeral X25519 key, a hello random, and 64 bytes of ML-KEM randomness.
+%% Independent handshake secrets expanded with HKDF from one seed (a fresh OS CSPRNG random32 unless eseed is a
+%% 32-byte single-use acr_tls_vault seed): an ephemeral X25519 key, a hello random, 64 bytes of ML-KEM randomness.
 % local
 % !caps: !fs-ro
-% -spec tls_rand_set() -> {string(), string(), string()}.
-tls_rand_set() ->
-    Seed = random32(),
+% -spec tls_rand_set(string()) -> {string(), string(), string()}.
+tls_rand_set(Eseed) ->
+    Seed = case (al_len(Eseed) =:= 32) of
+        true -> Eseed;
+        false -> random32()
+    end,
     al_vec([
         hkdf_expand_label_impl(Seed, "alien key share", "", 32),
         hkdf_expand_label_impl(Seed, "alien hello random", "", 32),
@@ -1472,8 +1475,8 @@ tls_client_shared(Group, Priv, Kseed, Share) ->
 %% Fails closed before connecting unless tls-client-trust-ok holds.
 % local
 % !caps: (!io !fs-ro)
-% -spec tls_connect_psk_impl(string(), integer(), tlsclientcfg(), integer(), tlsclientticket() | nil, string(), integer(), integer()) -> tlsconnection() | nil.
-tls_connect_psk_impl(Host, Port, Cfg, TimeoutMs, Tkt, Scope, BaseSec, BaseNs) ->
+% -spec tls_connect_psk_impl(string(), integer(), tlsclientcfg(), integer(), tlsclientticket() | nil, string(), integer(), integer(), string()) -> tlsconnection() | nil.
+tls_connect_psk_impl(Host, Port, Cfg, TimeoutMs, Tkt, Scope, BaseSec, BaseNs, Eseed) ->
     case (not al_truthy(tls_client_trust_ok(Cfg))) of
         true -> nil;
         false ->
@@ -1482,7 +1485,7 @@ tls_connect_psk_impl(Host, Port, Cfg, TimeoutMs, Tkt, Scope, BaseSec, BaseNs) ->
             case (Fd =:= nil orelse Fd =:= []) of
                 true -> nil;
                 false ->
-                    Rnd = tls_rand_set(),
+                    Rnd = tls_rand_set(Eseed),
                     Priv = al_at(Rnd, 0),
                     Kseed = al_at(Rnd, 2),
                     Shares = tls_client_shares(tlsclientcfg_groups(Cfg), Priv, Kseed, nil),
@@ -1578,7 +1581,7 @@ tls_connect_psk_impl(Host, Port, Cfg, TimeoutMs, Tkt, Scope, BaseSec, BaseNs) ->
 % !caps: (!io !fs-ro)
 % -spec tls_connect_impl(string(), integer(), tlsclientcfg(), integer()) -> tlsconnection() | nil.
 tls_connect_impl(Host, Port, Cfg, TimeoutMs) ->
-    tls_connect_psk_impl(Host, Port, Cfg, TimeoutMs, nil, "", 0, 0).
+    tls_connect_psk_impl(Host, Port, Cfg, TimeoutMs, nil, "", 0, 0, "").
 
 %% Establish TLS 1.3 connection pinning server identity to an expected 32-byte Ed25519 public key.
 %% Verifies X.509 SPKI key equality against expected-pub AND RFC 8446 CertificateVerify + Finished.
@@ -1628,7 +1631,8 @@ acr_tls_connect_ca(Host, Port, Sni, CaPemOrPath) ->
 %% and match the RFC 6125 identity sni, or host when sni is ""), 'pin (32-byte Ed25519 key), 'alpn
 %% ("h2,http/1.1"), 'cipher-pref ("aes128gcm", "aes256gcm" or "chacha20"), 'groups ("x25519mlkem768,x25519"
 %% default, sending both shares; "x25519" or "x25519mlkem768" alone), 'timeout-ms, the client identity options of tls-client-identity, and
-%% 'insecure-skip-verify ("true" explicitly accepts an unauthenticated server when no 'ca-pem or 'pin is set).
+%% 'insecure-skip-verify ("true" explicitly accepts an unauthenticated server when no 'ca-pem or 'pin is set), and
+%% 'ephemeral-seed (32 bytes, single use: the key-share / hello-random / ML-KEM seed, see acr-tls-connect-vault).
 %% Without 'ca-pem, 'pin or that opt-in, and for any invalid option, it returns nil before connecting.
 % !caps: (!io !fs-ro)
 % -spec acr_tls_connect_opts(string(), integer(), string(), #{atom() => string()}) -> tlsconnection() | nil.
@@ -1655,6 +1659,7 @@ acr_tls_connect_opts(Host, Port, Sni, Opts) ->
         (Timeout < 0) orelse
         (not al_truthy(tls_alpn_csv_ok(AlpnS, 0))) orelse
         (not ((Pin =:= "") orelse (al_len(Pin) =:= 32))) orelse
+        (not al_truthy(member(al_len(al_map_get_or(Opts, 'ephemeral-seed', "")), [0, 32]))) orelse
         (not (al_truthy(Insecure) orelse (VerifyOpt =:= "false"))) orelse
         ((CaArg =:= "") andalso (Pin =:= "") andalso (not al_truthy(Insecure))) orelse
         ((not (CaArg =:= "")) andalso (not al_truthy(https_wire_atom_p(IdName))))) of
@@ -1701,7 +1706,17 @@ acr_tls_connect_opts(Host, Port, Sni, Opts) ->
                 true -> tls_psk_decode_client_ticket(al_sub(TktRaw, 32, al_len(TktRaw)), BaseSec);
                 false -> nil
             end,
-            tls_connect_psk_impl(Host, Port, Cfg, Timeout, Tkt, Scope, BaseSec, BaseNs)
+            tls_connect_psk_impl(
+                Host,
+                Port,
+                Cfg,
+                Timeout,
+                Tkt,
+                Scope,
+                BaseSec,
+                BaseNs,
+                al_map_get_or(Opts, 'ephemeral-seed', "")
+            )
     end.
 
 %% Public helper returning the 32-byte Ed25519 SPKI public key from an X.509 DER certificate (or nil).
@@ -2605,7 +2620,7 @@ tls_server_auth_transcript(Cfg, Tr, Cipher, Alpn, Resumed) ->
 % !caps: (!io !fs-ro)
 % -spec tls_server_hello(integer(), tlsservercfg(), integer(), string(), string(), tlshello(), integer(), boolean(), {integer(), string()}) -> tlsconnection() | nil.
 tls_server_hello(Fd, Cfg, Deadline, HrrPfx, Ch, Hello, Cipher, CcsSent, Kx) ->
-    Rnd = tls_rand_set(),
+    Rnd = tls_rand_set(""),
     Ks = tls_server_kex(Kx, al_at(Rnd, 0), al_at(Rnd, 2)),
     Sid = al_at(Hello, 1),
     case (Ks =:= nil orelse Ks =:= []) of
@@ -3763,6 +3778,11 @@ tls_scrubbed_p(C) ->
     ((tlsconnection_fd(C) =:= -1) andalso
         (tlsconnmeta_epoch(M) =:= -1) andalso
         ((tlsconnection_c_key(C) ++ tlsconnection_c_iv(C) ++ tlsconnection_s_key(C) ++ tlsconnection_s_iv(C) ++ tlsconnection_c_secret(C) ++ tlsconnection_s_secret(C) ++ tlsconnmeta_res_secret(M) ++ tlsconnmeta_ticket(M) ++ tlsconnmeta_rbuf(M)) =:= "")).
+
+%% Live client and server application traffic secrets and resumption secret, concatenated (for SecretBuf vaults).
+% -spec acr_tls_session_secrets(tlsconnection()) -> string().
+acr_tls_session_secrets(Conn) ->
+    (tlsconnection_c_secret(Conn) ++ tlsconnection_s_secret(Conn) ++ tlsconnmeta_res_secret(tlsconnection_meta(Conn))).
 
 %% acr-tls-close, then return the scrubbed handle for the caller to rebind (the close result is not kept).
 % !caps: !io

@@ -734,6 +734,20 @@ fn xa_air_rt_pal_core_memory() -> Val {
         ],
         vec![
             sym("routine"),
+            "rt_pal_mlock",
+            vec![vec![sym("addr"), sym("i64")], vec![sym("sz"), sym("i64")]],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("impl"),
+                vec![sym("apple"), vec![sym("ret"), -38]],
+                vec![sym("windows"), vec![sym("ret"), -38]],
+                vec![sym("portable"), vec![sym("ret"), vec![sym("sys"), sym("mlock"), sym("addr"), sym("sz")]]]
+            ]
+        ],
+        vec![
+            sym("routine"),
             "rt_pal_mmap_file_ro",
             vec![vec![sym("fd"), sym("i64")], vec![sym("sz"), sym("i64")]],
             sym("->"),

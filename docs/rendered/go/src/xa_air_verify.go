@@ -1765,6 +1765,7 @@ func xaAirVKnownSysP(sname any) any {
 		alEqual(sname, "mprotect") ||
 		alEqual(sname, "munmap") ||
 		alEqual(sname, "madvise") ||
+		alEqual(sname, "mlock") ||
 		alEqual(sname, "brk") ||
 		alEqual(sname, "rt_sigaction") ||
 		alEqual(sname, "ioctl") ||

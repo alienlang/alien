@@ -882,10 +882,11 @@ func quicUnprotect(pkt string, h QHdr, k QKeys, largest int64) *QPacket {
 	}
 }
 
-// Header protection removal and AEAD authentication leaving the reserved bits to the caller.
+// Header protection removal and AEAD authentication under negotiated suite cs, leaving reserved bits to the caller.
 // local
-func unprotectAny(pkt string, h QHdr, k QKeys, largest int64) *QPacket {
-	r := qc.unprotectRawAny(
+func unprotectAny(cs int64, pkt string, h QHdr, k QKeys, largest int64) *QPacket {
+	r := qc.unprotectRawAnyFor(
+		cs,
 		pkt,
 		qhdrPnoff(h),
 		qhdrEnd(h),
@@ -2562,7 +2563,7 @@ func onPacket(c QConn, pkt string, h QHdr, now int64) QConn {
 		} else if ((i == 2) && alTruthy(keysOk(qspaceRx(sp)))) {
 			return on1rttPacket(c, pkt, h, now)
 		} else if alTruthy(keysOk(qspaceRx(sp))) {
-			up := unprotectAny(pkt, h, qspaceRx(sp), qspaceLargestRx(sp))
+			up := unprotectAny(qhsCipher(qconnHs(c)), pkt, h, qspaceRx(sp), qspaceLargestRx(sp))
 			if (up == nil) {
 				return c
 			} else {
@@ -4729,7 +4730,7 @@ func quicListenerClose(l QuicListener) bool {
 	return quicAwait(tag, 60000, QRBool{Tag: tg, Ok: ok}, ok, nil)
 }
 
-// Connect to host:port with an optional TLS 1.3 cipher preference (0, 0x1301 or 0x1303) OR qc/kex-* X25519MLKEM768 bits.
+// Connect to host:port with an optional TLS 1.3 cipher preference (0, 0x1301, 0x1302 or 0x1303) OR qc/kex-* bits.
 // !caps: (!io !actors !fs-ro)
 func quicConnectCipher(host string, port int64, cfg QuicConfig, tmo int64, cipherPref int64) *QuicConn {
 	ip := func() any { if alEqual(host, "localhost") { return "127.0.0.1" }; return host }()

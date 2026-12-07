@@ -1495,6 +1495,7 @@
     ((equal sname "brk") 214)
     ((equal sname "munmap") 215)
     ((equal sname "madvise") 233)
+    ((equal sname "mlock") 228)
     ((equal sname "clone") 220)
     ((equal sname "execve") 221)
     ((equal sname "mmap") 222)

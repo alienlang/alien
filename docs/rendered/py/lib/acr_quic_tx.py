@@ -49,6 +49,8 @@ import acr_quic_crypto as qc
 
 import acr_quic_cc as qcc
 
+import acr_tls_crypto as tc
+
 # Per-connection UDP GSO/GRO runtime state and transmit telemetry.
 @dataclass(frozen=True)
 class AcrQuicTx__QGso:
@@ -202,7 +204,6 @@ def acr_quic_tx__ku_init(cipher: int, tx_sec: str, rx_sec: str) -> AcrQuicTx__QK
 # is still awaiting peer confirmation and at least one packet from the current phase was acknowledged.
 def acr_quic_tx__ku_can_initiate(ku: AcrQuicTx__QKeyUp, largest_acked: int) -> bool:
     return (
-        al_bool(al_num_eq(al_len(acr_quic_tx__qkeyup_tx_sec(ku)), 32)) and
         (
             al_bool(al_num_eq(acr_quic_tx__qkeyup_tx_phase(ku), acr_quic_tx__qkeyup_rx_phase(ku))) and
             (
@@ -210,12 +211,17 @@ def acr_quic_tx__ku_can_initiate(ku: AcrQuicTx__QKeyUp, largest_acked: int) -> b
                 al_bool((largest_acked >= acr_quic_tx__qkeyup_first_tx_pn(ku)))
             )
         )
+        if al_truthy(qc.quic_secret_len_ok(acr_quic_tx__qkeyup_tx_sec(ku)))
+        else None
     )
 
-# Derive (key . iv) for a rotated 1-RTT application secret (the header protection key never changes).
+# Derive (key . iv) for a rotated 1-RTT application secret under its hash (HKDF-SHA384 for a 48-byte
+# TLS_AES_256_GCM_SHA384 secret, else HKDF-SHA256); the header protection key never changes.
 def acr_quic_tx__ku_derive_key_iv(cipher: int, sec: str) -> tuple[str, str]:
-    n = qc.quic_key_len(cipher)
-    return cons(tls.hkdf_expand_label(sec, "quic key", "", n), tls.hkdf_expand_label(sec, "quic iv", "", 12))
+    return cons(
+        qc.quic_hkdf_label(sec, "quic key", qc.quic_key_len(cipher)),
+        qc.quic_hkdf_label(sec, "quic iv", 12)
+    )
 
 # Advance local 1-RTT write keys to the next key phase, returning (updated-ku . (new-key . new-iv)).
 def acr_quic_tx__ku_rotate_tx(ku: AcrQuicTx__QKeyUp, cipher: int, next_pn: int) -> tuple[AcrQuicTx__QKeyUp, tuple[str, str]]:
@@ -295,7 +301,7 @@ def acr_quic_tx__ku_unprotect_1rtt(ku: AcrQuicTx__QKeyUp, cipher: int, pkt: str,
                     return acr_quic_tx__make_kuopenres(1, pn, pt, b0, ku, "", "", None)
             else:
                 return acr_quic_tx__ku_fail(ku)
-        elif (not al_num_eq(al_len(acr_quic_tx__qkeyup_rx_sec(ku)), 32)):
+        elif (not al_truthy(qc.quic_secret_len_ok(acr_quic_tx__qkeyup_rx_sec(ku)))):
             return acr_quic_tx__ku_fail(ku)
         else:
             ns = qc.quic_next_app_secret(acr_quic_tx__qkeyup_rx_sec(ku))
@@ -361,7 +367,7 @@ def acr_quic_tx__hs_cli_sh(hs: w.Qhs, fl: w.Qflow, body: str, raw: str) -> AcrQu
             return acr_quic_tx__hs_err(303, "degenerate key share", hs, fl)
         else:
             tr = (w.qhs_transcript(hs) + raw)
-            sec = w.hs_secrets(shared, sha256(tr))
+            sec = w.hs_secrets(shared, tc.tls_th(cipher, tr))
             hs2 = w.qhs_with_cipher(
                 w.qhs_with_step(
                     w.qhs_with_s_hs(
@@ -393,11 +399,12 @@ def acr_quic_tx__hs_cli_ee(hs: w.Qhs, fl: w.Qflow, alpn: str, dcid: str, odcid: 
             else:
                 return acr_quic_tx__hs_ok(w.qhs_with_step(w.qhs_with_transcript(hs, (w.qhs_transcript(hs) + raw)), 2), fl2)
 
-# Client: Certificate (X.509 DER Ed25519) -> extract public key and verify pin.
+# Client: Certificate (X.509 DER Ed25519 or ML-DSA-44/65/87) -> extract the leaf public key and verify the pin.
 # local
 def acr_quic_tx__hs_cli_cert(hs: w.Qhs, fl: w.Qflow, pin: str, body: str, raw: str) -> AcrQuicTx__HsStepRes:
-    pub = qc.tls_parse_cert(body)
-    if ((pub is None) or (not al_num_eq(al_len(pub), 32))):
+    ck = qc.tls_parse_cert_key(body)
+    pub = ("" if (ck is None) else tail(ck))
+    if al_num_eq(al_len(pub), 0):
         return acr_quic_tx__hs_err(298, "bad certificate", hs, fl)
     elif ((al_len(pin) > 0) and (not al_equal(pin, pub))):
         return acr_quic_tx__hs_err(298, "server key does not match pin", hs, fl)
@@ -407,15 +414,12 @@ def acr_quic_tx__hs_cli_cert(hs: w.Qhs, fl: w.Qflow, pin: str, body: str, raw: s
             3
         ), fl)
 
-# Client: CertificateVerify -> Ed25519 proof of possession over the transcript.
+# Client: CertificateVerify -> Ed25519 or ML-DSA proof of possession over the suite's transcript hash.
 # local
 def acr_quic_tx__hs_cli_cv(hs: w.Qhs, fl: w.Qflow, body: str, raw: str) -> AcrQuicTx__HsStepRes:
-    th = sha256(w.qhs_transcript(hs))
+    th = tc.tls_th(w.qhs_cipher(hs), w.qhs_transcript(hs))
     cv = qc.tls_parse_cv(body)
-    if ((cv is None) or
-        (not al_num_eq(head(cv), 2055)) or
-        (not al_num_eq(al_len(tail(cv)), 64)) or
-        (not al_truthy(tls.ed25519_verify(w.qhs_peer_key(hs), w.cv_content(th), tail(cv))))):
+    if ((cv is None) or (not al_truthy(qc.quic_cv_verify(w.qhs_peer_key(hs), head(cv), tail(cv), th)))):
         return acr_quic_tx__hs_err(307, "CertificateVerify failed", hs, fl)
     else:
         return acr_quic_tx__hs_ok(w.qhs_with_step(w.qhs_with_transcript(hs, (w.qhs_transcript(hs) + raw)), 4), fl)
@@ -423,12 +427,12 @@ def acr_quic_tx__hs_cli_cv(hs: w.Qhs, fl: w.Qflow, body: str, raw: str) -> AcrQu
 # Client: server Finished -> 1-RTT secrets, client Finished, discard Initial space.
 # local
 def acr_quic_tx__hs_cli_fin(hs: w.Qhs, fl: w.Qflow, body: str, raw: str) -> AcrQuicTx__HsStepRes:
-    expect = w.finished_mac(w.qhs_s_hs(hs), sha256(w.qhs_transcript(hs)))
+    expect = w.finished_mac(w.qhs_s_hs(hs), tc.tls_th(w.qhs_cipher(hs), w.qhs_transcript(hs)))
     if (not al_truthy(w.ct_eq(body, expect))):
         return acr_quic_tx__hs_err(307, "server Finished mismatch", hs, fl)
     else:
         tr = (w.qhs_transcript(hs) + raw)
-        th = sha256(tr)
+        th = tc.tls_th(w.qhs_cipher(hs), tr)
         aps = w.ap_secrets(w.qhs_hs_secret(hs), th)
         cfin = w.hs_wrap(20, w.finished_mac(w.qhs_c_hs(hs), th))
         hs2 = w.qhs_with_step(w.qhs_with_transcript(hs, tr), 5)
@@ -447,6 +451,8 @@ def acr_quic_tx__hs_srv_ch(hs: w.Qhs, fl: w.Qflow, alpn: str, seed: str, pub: st
             return acr_quic_tx__hs_err(8, "malformed transport parameters", hs, fl)
         elif al_num_eq(al_len(tail(kx)), 0):
             return acr_quic_tx__hs_err(303, "degenerate key share", hs, fl)
+        elif (not al_truthy(qc.tls_ch_sig_offered(body, qc.quic_server_scheme(seed, pub)))):
+            return acr_quic_tx__hs_err(296, "no common signature algorithm", hs, fl)
         else:
             fl2 = w.peer_tp_flow(tpm, fl, None, dcid, odcid)
             if (fl2 is None):
@@ -455,15 +461,20 @@ def acr_quic_tx__hs_srv_ch(hs: w.Qhs, fl: w.Qflow, alpn: str, seed: str, pub: st
                 cipher = qc.tlschparsed_cipher(ch)
                 sh = qc.tls_build_sh(w.qhs_random(hs), qc.tlschparsed_session_id(ch), cipher, head(kx))
                 tr1 = (raw + sh)
-                sec = w.hs_secrets(tail(kx), sha256(tr1))
+                sec = w.hs_secrets(tail(kx), tc.tls_th(cipher, tr1))
                 ee = qc.tls_build_ee(qc.tlschparsed_alpn(ch), local_tp)
-                cert = qc.tls_build_cert(qc.quic_ed25519_cert(seed, pub))
+                cert = qc.tls_build_cert(qc.quic_server_cert(seed, pub))
                 tr2 = (tr1 + ee + cert)
-                cv = qc.tls_build_cv(tls.ed25519_sign(seed, w.cv_content(sha256(tr2))))
+                cv = qc.quic_server_cv(
+                    seed,
+                    pub,
+                    tc.tls_th(cipher, tr2),
+                    tls.hkdf_expand_label(w.qhs_priv(hs), "quic mldsa rnd", "", 32)
+                )
                 tr3 = (tr2 + cv)
-                sfin = w.hs_wrap(20, w.finished_mac(nth(2, sec), sha256(tr3)))
+                sfin = w.hs_wrap(20, w.finished_mac(nth(2, sec), tc.tls_th(cipher, tr3)))
                 tr4 = (tr3 + sfin)
-                aps = w.ap_secrets(nth(0, sec), sha256(tr4))
+                aps = w.ap_secrets(nth(0, sec), tc.tls_th(cipher, tr4))
                 hs2 = w.qhs_with_cipher(
                     w.qhs_with_step(
                         w.qhs_with_s_hs(
@@ -492,7 +503,7 @@ def acr_quic_tx__hs_srv_ch(hs: w.Qhs, fl: w.Qflow, alpn: str, seed: str, pub: st
 # Server: client Finished -> verify MAC and mark handshake established.
 # local
 def acr_quic_tx__hs_srv_fin(hs: w.Qhs, fl: w.Qflow, body: str) -> AcrQuicTx__HsStepRes:
-    expect = w.finished_mac(w.qhs_c_hs(hs), sha256(w.qhs_transcript(hs)))
+    expect = w.finished_mac(w.qhs_c_hs(hs), tc.tls_th(w.qhs_cipher(hs), w.qhs_transcript(hs)))
     if (not al_truthy(w.ct_eq(body, expect))):
         return acr_quic_tx__hs_err(307, "client Finished mismatch", hs, fl)
     else:
@@ -877,7 +888,19 @@ def acr_quic_tx__protect_space_pkt(i: int, cipher: int, phase: int, dcid: str, s
     elif al_num_eq(i, 2):
         return qc.protect_short_cipher(cipher, phase, dcid, pn, la, payload, key, iv, hp)
     else:
-        return qc.protect_long_raw((0 if al_num_eq(i, 0) else 2), dcid, scid, "", pn, la, payload, key, iv, hp)
+        return qc.protect_long_cipher(
+            qc.quic_suite_for_key(cipher, key),
+            (0 if al_num_eq(i, 0) else 2),
+            dcid,
+            scid,
+            "",
+            pn,
+            la,
+            payload,
+            key,
+            iv,
+            hp
+        )
 
 # Bind an ephemeral local UDP socket matching the address family of peer ip.
 # !caps: !io
