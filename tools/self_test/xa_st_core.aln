@@ -279,7 +279,7 @@
 ;; Print a `[SKIP]` notice for a missing optional tool and record it in `skips.log` so it is never counted as PASS.
 (def xat-skip (tool label ref-path) (!io !fs)
   (let ((td (xat-td-of ref-path)))
-    (print (cat "  [SKIP] " label ": " tool " not found"))
+    (print (cat "  [SKIP] " label (if (equal tool "=") "" (cat ": " tool " not found"))))
     (if (equal td "")
       nil
       (let* ((lp (cat td "/skips.log"))
