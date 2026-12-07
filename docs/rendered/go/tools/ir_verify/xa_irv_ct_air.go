@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 162 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 171 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -485,15 +485,27 @@ func xctSameP(a any, b any) bool {
 	return alEqual(xctSer(a), xctSer(b))
 }
 
-// Bitwise and: a bit is known zero when either side is, known one when both are.
+// Bitwise and: a bit is known zero when either side is, known one when both are. Masking with a value known to be
+// a non-negative fixnum m gives a result in [0, m], so it is a non-negative fixnum whatever the other operand.
 func xctAnd(a any, b any) any {
 	hz := alOr(xctHz(a), func() any { return xctHz(b) })
+	nfx := alOr(
+		alAnd(xctNn(a), func() any { return xctFx(a) }),
+		func() any {
+			return alAnd(xctNn(b), func() any { return xctFx(b) })
+		},
+	)
 	r := xctMk(
 		alOr(xctS(a), func() any { return xctS(b) }),
 		(xctKz(a) | xctKz(b)),
 		(xctKo(a) & xctKo(b)),
 		hz,
-		alOr(hz, func() any { return alAnd(xctFx(a), func() any { return xctFx(b) }) }),
+		alOr(
+			hz,
+			func() any {
+				return alOr(nfx, func() any { return alAnd(xctFx(a), func() any { return xctFx(b) }) })
+			},
+		),
 		xctRsUnion(xctRs(a), xctRs(b)),
 		nil,
 	)
@@ -992,6 +1004,60 @@ func xctRgWriteAll(c XaiCfgMap, ids XaiStrList, s any, fx any) XaiCfgMap {
 	}
 }
 
+// True when a store of v to the exact thread-context byte offset off is a GC-scanned value slot write that carries
+// no secret type information: off is one of the four x86-64 multi-value roots gs:[232..264) or an aligned word of the
+// extra-argument area [512..8704), and v is statically a tagged fixnum word (low 3 bits known zero; the region set of
+// a raw address it may carry travels with it through the "gs" map).
+// The root scanner's type dispatch on such a word is public, as for a secret fixnum in a GC frame slot or an
+// xct-need-fixnum heap store; every other secret TC store stays a sink, and the slot keeps v's taint for reloads.
+func xctTcFixSlotP(off int64, v any) bool {
+	return (alTruthy(xctTcValSlotP(off)) && alTruthy(xctFixnumP(v)))
+}
+
+// True for the exact GC-scanned value-slot words of xct-tc-fix-slot-p (multi-value roots and extra arguments).
+func xctTcValSlotP(off int64) bool {
+	return (((off & 7) == 0) && (((off >= 232) && (off < 264)) || ((off >= 512) && (off < 8704))))
+}
+
+// Abstract load of thread-context word off from the "gs" map: (values c av). A value slot no analyzed code has
+// written (and the entry function did not receive) reads as a public tagged fixnum so a caller's later store does not
+// join stale unknown bits into it while the rounds converge, and records a violation: in the final round the map
+// holds every store of the converged analysis, so such a read is a genuinely unwritten slot (fail closed).
+func xctTcLoad(c XaiCfgMap, off int64, where string) any {
+	v := alGet(alGet(c, "gs"), off)
+	if (!(v == nil)) {
+		return alValues(c, v)
+	} else if alTruthy(xctTcValSlotP(off)) {
+		return alValues(xctViol(
+			c,
+			alCat(where, ": read of thread-context value slot ", alStr(off), " that no analyzed code writes (fail closed)"),
+		), xctMk(nil, 7, 0, nil, true, nil, nil))
+	} else {
+		return alValues(c, xctPub())
+	}
+}
+
+// True for a rip-relative / literal-pool value cell of an immutable constant: a quoted literal (xq_*), an
+// interned symbol (xsym_*) or a BigInt literal (xbig_*). The value it holds points into constant data, which no
+// code writes (the Level B counterpart of a Level A h.const of quoted data).
+func xctConstCellP(lbl any) bool {
+	return (stringp(lbl) &&
+		(alTruthy(xavStrStartsWithP(lbl, "xq_")) ||
+			alTruthy(xavStrStartsWithP(lbl, "xsym_")) ||
+			alTruthy(xavStrStartsWithP(lbl, "xbig_"))))
+}
+
+// Abstract value loaded from the value cell lbl: the cell's own taint, and for an immutable constant cell a
+// pointer into the public "const" region (any other cell may hold a pointer anywhere: unattributed).
+func xctCellLoadAv(c XaiCfgMap, lbl any) any {
+	s, fx := xctRgReadLoop(c, []any{alCat("g:", alStr(lbl))}, nil, nil, true)
+	if ((s == nil) && alTruthy(xctConstCellP(lbl))) {
+		return xctPtrAv("const", "obj")
+	} else {
+		return xctMk(s, 0, 0, nil, fx, xctUnkRs(), nil)
+	}
+}
+
 // True when the value or anything it may point to is secret (fail closed for unattributed pointers).
 func xctReachSecretP(c XaiCfgMap, v any) bool {
 	if (v == nil) {
@@ -1035,6 +1101,17 @@ func xctPtrAv(id string, kind string) any {
 	}
 }
 
+// The pinned heap pointer (x86-64 r12, AArch64 x27): a public pointer into the "hp" region, which holds every object
+// allocated inline by bumping it (its content taint is the join of all their stores; object positions are unknown).
+func xctHpAv() any {
+	return xctPtrAv("hp", "obj")
+}
+
+// Register the "hp" region as initially public (an unknown region would read as fully secret).
+func xctHpInit(c XaiCfgMap) XaiCfgMap {
+	return xctRgPut(c, "hp", nil, nil, true, "obj")
+}
+
 // Public tagged fixnum result with taint s (low 3 bits known zero).
 func xctFixnumAv(s any) any {
 	return xctMk(s, 7, 0, nil, nil, nil, nil)
@@ -1063,6 +1140,8 @@ func xctRtKind(name string) any {
 		return "vset"
 	} else if alEqual(name, "rt_b_i64_vec_make") {
 		return "vmake"
+	} else if alEqual(name, "rt_b_i64_vec_from_list") {
+		return "vlist"
 	} else if (alEqual(name, "rt_b_i64_vec_ntt") || alEqual(name, "rt_fbip_i64_vec_ntt")) {
 		return "vntt"
 	} else if (alEqual(name, "rt_b_i64_vec_pqmul") || alEqual(name, "rt_fbip_i64_vec_pqmul")) {
@@ -1077,6 +1156,8 @@ func xctRtKind(name string) any {
 		return "keccak"
 	} else if alEqual(name, "rt_b_strbuf_new") {
 		return "sbnew"
+	} else if alEqual(name, "rt_alloc") {
+		return "alloc"
 	} else if (alEqual(name, "rt_fbip_strbuf_push_u56") ||
 		alEqual(name, "rt_fbip_strbuf_push_u32") ||
 		alEqual(name, "rt_fbip_strbuf_push_u16") ||
@@ -1197,6 +1278,18 @@ func xctRtWrite(c XaiCfgMap, kind string, name string, args []any, site string, 
 			nil,
 			"sbuf",
 		), xctPtrAv(site, "sbuf"))
+	} else if alEqual(kind, "vlist") {
+		c1 := xctNeedPub(c, a0, alCat("list pointer passed to ", name), where)
+		return alValues(xctRgPut(c1, site, nil, xctReachSecretP(c1, a0), nil, "i64vec"), xctPtrAv(site, "i64vec"))
+	} else if alEqual(kind, "alloc") {
+		return alValues(xctRgPut(
+			xctNeedPub(c, a0, alCat("allocation length passed to ", name), where),
+			site,
+			nil,
+			nil,
+			nil,
+			"obj",
+		), xctPtrAv(site, "obj"))
 	} else if alEqual(kind, "sbpush") {
 		c1 := xctNeedFixnum(
 			xctNeedPub(c, a0, alCat("buffer pointer passed to ", name), where),
@@ -1664,7 +1757,7 @@ func xctOpnd(c XaiCfgMap, x any) any {
 		if ((x == nil) || alEq(x, true)) {
 			return xctPtrAv("const", "obj")
 		} else {
-			return alGet(alGet(c, "vals"), alStr(x))
+			return xctTag0Refine(c, alStr(x), alGet(alGet(c, "vals"), alStr(x)))
 		}
 	} else if (pairp(x) && alEqual(xavAirId(alHead(x)), "i") && pairp(alTail(x))) {
 		return xctConst(nth(1, x))
@@ -1674,6 +1767,16 @@ func xctOpnd(c XaiCfgMap, x any) any {
 		return xctConst(x)
 	} else {
 		return xctPub()
+	}
+}
+
+// Value of SSA name n refined by a "t0:n" branch fact (the true edge of (x & 7) == 0): its low 3 bits are zero.
+func xctTag0Refine(c XaiCfgMap, n string, v any) any {
+	if ((!(v == nil)) && alHas(alGet(c, "facts"), alCat("t0:", n))) {
+		r := xctMk(xctS(v), (xctKz(v) | 7), (xctKo(v) & 65528), xctHz(v), xctFx(v), xctRs(v), xctSo(v))
+		return xctWithPo(func() any { if alTruthy(xctNn(v)) { return xctWithNn(r) }; return r }(), xctPo(v))
+	} else {
+		return v
 	}
 }
 
@@ -1975,7 +2078,11 @@ func xctEvalBinop(c XaiCfgMap, op string, dst string, args []any) any {
 	} else if alEqual(op, "l.mul") {
 		return xctDef(c, dst, xctMul(a, b))
 	} else if alEqual(op, "l.and") {
-		return xctDef(c, dst, xctAnd(a, b))
+		return xctDef(
+			func() any { if (symbolp(nth(0, args)) && (!(nth(0, args) == nil)) && alTruthy(xctKnownP(b)) && (xctKo(b) == 7)) { return alPut(c, "cdefs", alPut(alGet(c, "cdefs"), alCat("t7:", dst), alStr(nth(0, args)))) }; return c }(),
+			dst,
+			xctAnd(a, b),
+		)
 	} else if alEqual(op, "l.or") {
 		return xctDef(c, dst, xctOr(a, b))
 	} else if alEqual(op, "l.xor") {
@@ -2231,14 +2338,27 @@ func xctBinopP(op string) bool {
 		alEqual(op, "l.sub.c"))
 }
 
-// h.const transfer: integers are known constants, data/symbols/t/nil are public pointers into constant data.
+// h.const transfer: a fixnum literal n is the public tagged word 8n (a public tagged fixnum with unknown high bits
+// when 8n leaves the 61-bit range), a BigInt literal is a public pointer of unknown tag, and data/symbols/t/nil are
+// public pointers into constant data.
 func xctEvalHconst(c XaiCfgMap, dst string, args []any) any {
 	x := alHead(args)
 	return xctDef(
 		c,
 		dst,
-		func() any { if (pairp(x) && alEqual(xavAirId(alHead(x)), "i")) { return xctOpnd(c, x) }; return xctPtrAv("const", "obj") }(),
+		func() any { if (pairp(x) && alEqual(xavAirId(alHead(x)), "i")) { return xctHconstInt(nth(1, x)) }; return xctPtrAv("const", "obj") }(),
 	)
+}
+
+// Abstract value of the h.const integer literal n (the tagged word 8n of a fixnum, else a BigInt pointer).
+func xctHconstInt(n any) any {
+	if (!alTruthy(xctFixP(n))) {
+		return xctPtrAv("const", "obj")
+	} else if alTruthy(xctFixP((n * 8))) {
+		return xctConst((n * 8))
+	} else {
+		return xctMk(nil, 7, 0, nil, nil, nil, nil)
+	}
 }
 
 // Evaluate one parsed AIR-L instruction (list dsts op args clauses); unmodeled ops fail closed.
@@ -2522,11 +2642,17 @@ func xctEvalBr(c XaiCfgMap, args []any) XaiCfgMap {
 
 // Facts a br on a compare establishes: (then-names . else-names). x <u n or x <=u n with n non-negative proves x
 // non-negative on the edge where the comparison holds; a signed x < K or x <= K (or the failing edge of x >= K or
-// x > K) against a known constant K below 2^16 records "ub:x", an upper bound used by `xct-add-nn`.
+// x > K) against a known constant K below 2^16 records "ub:x", an upper bound used by `xct-add-nn`; the true edge
+// of a tag test t == 0 with t = (l.and x (i 7)) in the same block records "t0:x" (x is a tagged fixnum word there).
 func xctBrFacts(c XaiCfgMap, condX any) struct{ Head []any; Tail []any } {
 	d := func() any { if (symbolp(condX) && (!(condX == nil)) && alHas(alGet(c, "bdefs"), alStr(condX))) { return alGet(alGet(c, "cdefs"), alStr(condX)) }; return nil }()
 	if (d == nil) {
 		return struct{ Head []any; Tail []any }{Head: nil, Tail: nil}
+	} else if (alEqual(alHead(d), "eq") &&
+		alTruthy(xctKnownP(nth(2, d))) &&
+		(xctKo(nth(2, d)) == 0) &&
+		alHas(alGet(c, "cdefs"), alCat("t7:", nth(1, d)))) {
+		return struct{ Head []any; Tail []any }{Head: []any{alCat("t0:", alGet(alGet(c, "cdefs"), alCat("t7:", nth(1, d))))}, Tail: nil}
 	} else if (!(alTruthy(xctNn(nth(2, d))))) {
 		return struct{ Head []any; Tail []any }{Head: nil, Tail: nil}
 	} else if (alEqual(alHead(d), "ult") || alEqual(alHead(d), "ule")) {
@@ -2656,7 +2782,8 @@ func xctRunBlock(c XaiCfgMap, b any) XaiCfgMap {
 	facts := xavListFold(
 		func(acc XctAmap, k string) XctAmap {
 			if (alHas(defs, k) ||
-				(alTruthy(xavStrStartsWithP(k, "ub:")) && alHas(defs, alSub(k, 3, alLen(k))))) {
+				((alTruthy(xavStrStartsWithP(k, "ub:")) || alTruthy(xavStrStartsWithP(k, "t0:"))) &&
+					alHas(defs, alSub(k, 3, alLen(k))))) {
 				return acc
 			} else {
 				return alNarrow[XctAmap](alPut(acc, k, true))

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 162 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 171 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -329,10 +329,14 @@ export function xctSameP(a: unknown, b: unknown): boolean {
   return al_equal(xctSer(a), xctSer(b));
 }
 
-/** Bitwise and: a bit is known zero when either side is, known one when both are. */
+/**
+ * Bitwise and: a bit is known zero when either side is, known one when both are. Masking with a value known to be
+ * a non-negative fixnum m gives a result in [0, m], so it is a non-negative fixnum whatever the other operand.
+ */
 export function xctAnd(a: unknown, b: unknown): unknown {
   const hz = al_or(xctHz(a), () => xctHz(b));
-  const r = xctMk(al_or(xctS(a), () => xctS(b)), (xctKz(a) | xctKz(b)), (xctKo(a) & xctKo(b)), hz, (al_truthy(hz) ? hz : (al_truthy(xctFx(a)) ? xctFx(b) : null)), xctRsUnion(xctRs(a), xctRs(b)), null);
+  const nfx = al_or((al_truthy(xctNn(a)) ? xctFx(a) : null), () => (al_truthy(xctNn(b)) ? xctFx(b) : null));
+  const r = xctMk(al_or(xctS(a), () => xctS(b)), (xctKz(a) | xctKz(b)), (xctKo(a) & xctKo(b)), hz, (al_truthy(hz) ? hz : (al_truthy(nfx) ? nfx : (al_truthy(xctFx(a)) ? xctFx(b) : null))), xctRsUnion(xctRs(a), xctRs(b)), null);
   if ((al_truthy(xctNn(a)) || al_truthy(xctNn(b)))) {
     return xctWithNn(r);
   } else {
@@ -722,6 +726,75 @@ export function xctRgWriteAll(c: XaiCfgMap, ids: XaiStrList, s: unknown, fx: unk
   }
 }
 
+/**
+ * True when a store of v to the exact thread-context byte offset off is a GC-scanned value slot write that carries
+ * no secret type information: off is one of the four x86-64 multi-value roots gs:[232..264) or an aligned word of the
+ * extra-argument area [512..8704), and v is statically a tagged fixnum word (low 3 bits known zero; the region set of
+ * a raw address it may carry travels with it through the "gs" map).
+ * The root scanner's type dispatch on such a word is public, as for a secret fixnum in a GC frame slot or an
+ * xct-need-fixnum heap store; every other secret TC store stays a sink, and the slot keeps v's taint for reloads.
+ */
+export function xctTcFixSlotP(off: bigint, v: unknown): boolean {
+  return (al_truthy(xctTcValSlotP(off)) ? xctFixnumP(v) : null);
+}
+
+/** True for the exact GC-scanned value-slot words of xct-tc-fix-slot-p (multi-value roots and extra arguments). */
+export function xctTcValSlotP(off: bigint): boolean {
+  return (
+    al_bool(((off & 7n) === 0n)) &&
+    (
+      (al_bool((off >= 232n)) && al_bool((off < 264n))) ||
+      (al_bool((off >= 512n)) && al_bool((off < 8704n)))
+    )
+  );
+}
+
+/**
+ * Abstract load of thread-context word off from the "gs" map: (values c av). A value slot no analyzed code has
+ * written (and the entry function did not receive) reads as a public tagged fixnum so a caller's later store does not
+ * join stale unknown bits into it while the rounds converge, and records a violation: in the final round the map
+ * holds every store of the converged analysis, so such a read is a genuinely unwritten slot (fail closed).
+ */
+export function xctTcLoad(c: XaiCfgMap, off: bigint, where: string): unknown {
+  const v = ((c.get("gs") ?? null).get(off) ?? null);
+  if ((!(v === null))) {
+    return [c, v];
+  } else if (al_truthy(xctTcValSlotP(off))) {
+    return [xctViol(c, (where + ": read of thread-context value slot " + al_str(off) + " that no analyzed code writes (fail closed)")), xctMk(null, 7n, 0n, null, true, null, null)];
+  } else {
+    return [c, xctPub()];
+  }
+}
+
+/**
+ * True for a rip-relative / literal-pool value cell of an immutable constant: a quoted literal (xq_*), an
+ * interned symbol (xsym_*) or a BigInt literal (xbig_*). The value it holds points into constant data, which no
+ * code writes (the Level B counterpart of a Level A h.const of quoted data).
+ */
+export function xctConstCellP(lbl: unknown): boolean {
+  return (
+    stringp(lbl)
+      ? al_or(
+        xavStrStartsWithP(lbl, "xq_"),
+        () => al_or(xavStrStartsWithP(lbl, "xsym_"), () => xavStrStartsWithP(lbl, "xbig_"))
+      )
+      : null
+  );
+}
+
+/**
+ * Abstract value loaded from the value cell lbl: the cell's own taint, and for an immutable constant cell a
+ * pointer into the public "const" region (any other cell may hold a pointer anywhere: unattributed).
+ */
+export function xctCellLoadAv(c: XaiCfgMap, lbl: unknown): unknown {
+  const [s, fx] = xctRgReadLoop(c, [("g:" + al_str(lbl))], null, null, true);
+  if (((s === null) && al_truthy(xctConstCellP(lbl)))) {
+    return xctPtrAv("const", "obj");
+  } else {
+    return xctMk(s, 0n, 0n, null, fx, xctUnkRs(), null);
+  }
+}
+
 /** True when the value or anything it may point to is secret (fail closed for unattributed pointers). */
 export function xctReachSecretP(c: XaiCfgMap, v: unknown): boolean {
   if ((v === null)) {
@@ -762,6 +835,19 @@ export function xctPtrAv(id: string, kind: string): unknown {
   }
 }
 
+/**
+ * The pinned heap pointer (x86-64 r12, AArch64 x27): a public pointer into the "hp" region, which holds every object
+ * allocated inline by bumping it (its content taint is the join of all their stores; object positions are unknown).
+ */
+export function xctHpAv(): unknown {
+  return xctPtrAv("hp", "obj");
+}
+
+/** Register the "hp" region as initially public (an unknown region would read as fully secret). */
+export function xctHpInit(c: XaiCfgMap): XaiCfgMap {
+  return xctRgPut(c, "hp", null, null, true, "obj");
+}
+
 /** Public tagged fixnum result with taint s (low 3 bits known zero). */
 export function xctFixnumAv(s: unknown): unknown {
   return xctMk(s, 7n, 0n, null, null, null, null);
@@ -790,6 +876,8 @@ export function xctRtKind(name: string): unknown {
     return "vset";
   } else if (al_equal(name, "rt_b_i64_vec_make")) {
     return "vmake";
+  } else if (al_equal(name, "rt_b_i64_vec_from_list")) {
+    return "vlist";
   } else if ((al_equal(name, "rt_b_i64_vec_ntt") || al_equal(name, "rt_fbip_i64_vec_ntt"))) {
     return "vntt";
   } else if ((al_equal(name, "rt_b_i64_vec_pqmul") || al_equal(name, "rt_fbip_i64_vec_pqmul"))) {
@@ -804,6 +892,8 @@ export function xctRtKind(name: string): unknown {
     return "keccak";
   } else if (al_equal(name, "rt_b_strbuf_new")) {
     return "sbnew";
+  } else if (al_equal(name, "rt_alloc")) {
+    return "alloc";
   } else if ((al_equal(name, "rt_fbip_strbuf_push_u56") ||
     al_equal(name, "rt_fbip_strbuf_push_u32") ||
     al_equal(name, "rt_fbip_strbuf_push_u16") ||
@@ -895,6 +985,11 @@ export function xctRtWrite(c: XaiCfgMap, kind: string, name: string, args: reado
     return [xctRgPut(c1, site, null, xctS(a1), xctFixnumP(a1), "i64vec"), xctPtrAv(site, "i64vec")];
   } else if (al_equal(kind, "sbnew")) {
     return [xctRgPut(xctNeedPub(c, a0, ("capacity passed to " + name), where), site, null, null, null, "sbuf"), xctPtrAv(site, "sbuf")];
+  } else if (al_equal(kind, "vlist")) {
+    const c1 = xctNeedPub(c, a0, ("list pointer passed to " + name), where);
+    return [xctRgPut(c1, site, null, xctReachSecretP(c1, a0), null, "i64vec"), xctPtrAv(site, "i64vec")];
+  } else if (al_equal(kind, "alloc")) {
+    return [xctRgPut(xctNeedPub(c, a0, ("allocation length passed to " + name), where), site, null, null, null, "obj"), xctPtrAv(site, "obj")];
   } else if (al_equal(kind, "sbpush")) {
     const c1 = xctNeedFixnum(xctNeedPub(c, a0, ("buffer pointer passed to " + name), where), a1, name, where);
     return [xctRgWriteLoop(c1, xctBaseIds(a0), 24n, xctS(a1), null), a0];
@@ -1320,7 +1415,7 @@ export function xctOpnd(c: XaiCfgMap, x: unknown): unknown {
     if (((x === null) || al_eq(x, true))) {
       return xctPtrAv("const", "obj");
     } else {
-      return ((c.get("vals") ?? null).get(al_str(x)) ?? null);
+      return xctTag0Refine(c, al_str(x), ((c.get("vals") ?? null).get(al_str(x)) ?? null));
     }
   } else if ((pairp(x) && al_equal(xavAirId(head(x)), "i") && pairp(tail(x)))) {
     return xctConst(nth(1n, x));
@@ -1330,6 +1425,16 @@ export function xctOpnd(c: XaiCfgMap, x: unknown): unknown {
     return xctConst(x);
   } else {
     return xctPub();
+  }
+}
+
+/** Value of SSA name n refined by a "t0:n" branch fact (the true edge of (x & 7) == 0): its low 3 bits are zero. */
+export function xctTag0Refine(c: XaiCfgMap, n: string, v: unknown): unknown {
+  if (((!(v === null)) && (c.get("facts") ?? null).has(("t0:" + n)))) {
+    const r = xctMk(xctS(v), (xctKz(v) | 7n), (xctKo(v) & 65528n), xctHz(v), xctFx(v), xctRs(v), xctSo(v));
+    return xctWithPo((al_truthy(xctNn(v)) ? xctWithNn(r) : r), xctPo(v));
+  } else {
+    return v;
   }
 }
 
@@ -1635,7 +1740,14 @@ export function xctEvalBinop(c: XaiCfgMap, op: string, dst: string, args: readon
   } else if (al_equal(op, "l.mul")) {
     return xctDef(c, dst, xctMul(a, b));
   } else if (al_equal(op, "l.and")) {
-    return xctDef(c, dst, xctAnd(a, b));
+    return xctDef((
+      (symbolp(nth(0n, args)) &&
+        (!(nth(0n, args) === null)) &&
+        al_truthy(xctKnownP(b)) &&
+        (xctKo(b) === 7n))
+        ? mapPut(c, "cdefs", mapPut((c.get("cdefs") ?? null), ("t7:" + dst), al_str(nth(0n, args))))
+        : c
+    ), dst, xctAnd(a, b));
   } else if (al_equal(op, "l.or")) {
     return xctDef(c, dst, xctOr(a, b));
   } else if (al_equal(op, "l.xor")) {
@@ -1959,10 +2071,29 @@ export function xctBinopP(op: string): boolean {
   );
 }
 
-/** h.const transfer: integers are known constants, data/symbols/t/nil are public pointers into constant data. */
+/**
+ * h.const transfer: a fixnum literal n is the public tagged word 8n (a public tagged fixnum with unknown high bits
+ * when 8n leaves the 61-bit range), a BigInt literal is a public pointer of unknown tag, and data/symbols/t/nil are
+ * public pointers into constant data.
+ */
 export function xctEvalHconst(c: XaiCfgMap, dst: string, args: readonly unknown[]): unknown {
   const x = head(args);
-  return xctDef(c, dst, ((pairp(x) && al_equal(xavAirId(head(x)), "i")) ? xctOpnd(c, x) : xctPtrAv("const", "obj")));
+  return xctDef(c, dst, (
+    (pairp(x) && al_equal(xavAirId(head(x)), "i"))
+      ? xctHconstInt(nth(1n, x))
+      : xctPtrAv("const", "obj")
+  ));
+}
+
+/** Abstract value of the h.const integer literal n (the tagged word 8n of a fixnum, else a BigInt pointer). */
+export function xctHconstInt(n: unknown): unknown {
+  if ((!al_truthy(xctFixP(n)))) {
+    return xctPtrAv("const", "obj");
+  } else if (al_truthy(xctFixP((n * 8n)))) {
+    return xctConst((n * 8n));
+  } else {
+    return xctMk(null, 7n, 0n, null, null, null, null);
+  }
 }
 
 /** Evaluate one parsed AIR-L instruction (list dsts op args clauses); unmodeled ops fail closed. */
@@ -2262,7 +2393,8 @@ export function xctEvalBr(c: XaiCfgMap, args: readonly unknown[]): XaiCfgMap {
 /**
  * Facts a br on a compare establishes: (then-names . else-names). x <u n or x <=u n with n non-negative proves x
  * non-negative on the edge where the comparison holds; a signed x < K or x <= K (or the failing edge of x >= K or
- * x > K) against a known constant K below 2^16 records "ub:x", an upper bound used by `xct-add-nn`.
+ * x > K) against a known constant K below 2^16 records "ub:x", an upper bound used by `xct-add-nn`; the true edge
+ * of a tag test t == 0 with t = (l.and x (i 7)) in the same block records "t0:x" (x is a tagged fixnum word there).
  */
 export function xctBrFacts(c: XaiCfgMap, condX: unknown): [readonly unknown[], readonly unknown[]] {
   const d = (
@@ -2272,6 +2404,11 @@ export function xctBrFacts(c: XaiCfgMap, condX: unknown): [readonly unknown[], r
   );
   if ((d === null)) {
     return cons(null, null);
+  } else if ((al_equal(head(d), "eq") &&
+    al_truthy(xctKnownP(nth(2n, d))) &&
+    (xctKo(nth(2n, d)) === 0n) &&
+    (c.get("cdefs") ?? null).has(("t7:" + nth(1n, d))))) {
+    return cons([("t0:" + ((c.get("cdefs") ?? null).get(("t7:" + nth(1n, d))) ?? null))], null);
   } else if ((!(al_truthy(xctNn(nth(2n, d)))))) {
     return cons(null, null);
   } else if ((al_equal(head(d), "ult") || al_equal(head(d), "ule"))) {
@@ -2396,7 +2533,9 @@ export function xctRunBlock(c: XaiCfgMap, b: unknown): XaiCfgMap {
   const inf = al_map_get_or((c.get("bfacts") ?? null), al_at(b, 0n), new Map());
   const facts = xavListFold(
     ((acc: XctAmap, k: string): XctAmap => {
-      if ((defs.has(k) || (al_truthy(xavStrStartsWithP(k, "ub:")) && defs.has(al_sub(k, 3n, al_len(k)))))) {
+      if ((defs.has(k) ||
+        ((al_truthy(xavStrStartsWithP(k, "ub:")) || al_truthy(xavStrStartsWithP(k, "t0:"))) &&
+          defs.has(al_sub(k, 3n, al_len(k)))))) {
         return acc;
       } else {
         return mapPut(acc, k, true);
