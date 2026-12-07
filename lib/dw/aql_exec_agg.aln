@@ -184,21 +184,21 @@
   (def- dense-dist-i64-all ((d i64-vec) (min0 i64) (i i64) (n i64) (bs !u8-vec)) -> !u8-vec
     (if (fx>= i n) bs
       (let ((sl (fx- (i64-vec-ref d i) min0)))
-        (dense-dist-i64-all d min0 (fx+ i 1) n (if (fx= (u8-vec-ref bs sl) 0) (u8-vec-set bs sl 1) bs)))))
+        (dense-dist-i64-all d min0 (fx+ i 1) n (u8-vec-set bs sl 1)))))
   (def- dense-dist-i64-sel ((d i64-vec) (min0 i64) (idx i32-vec) (i i64) (n i64) (bs !u8-vec)) -> !u8-vec
     (if (fx>= i n) bs
       (let ((sl (fx- (i64-vec-ref d (i32-vec-ref idx i)) min0)))
-        (dense-dist-i64-sel d min0 idx (fx+ i 1) n (if (fx= (u8-vec-ref bs sl) 0) (u8-vec-set bs sl 1) bs)))))
+        (dense-dist-i64-sel d min0 idx (fx+ i 1) n (u8-vec-set bs sl 1)))))
   (def- dense-dist-i32-all ((d i32-vec) (min0 i64) (i i64) (n i64) (bs !u8-vec)) -> !u8-vec
     (if (fx>= i n) bs
       (let ((sl (fx- (i32-vec-ref d i) min0)))
-        (dense-dist-i32-all d min0 (fx+ i 1) n (if (fx= (u8-vec-ref bs sl) 0) (u8-vec-set bs sl 1) bs)))))
+        (dense-dist-i32-all d min0 (fx+ i 1) n (u8-vec-set bs sl 1)))))
   (def- dense-dist-gen ((col c/DwColChunk) (min0 i64) (idx (? i32-vec)) (i i64) (n i64) (bs !u8-vec)) -> !u8-vec
     (if (fx>= i n) bs
       (let ((r (if (null idx) i (i32-vec-ref idx i))))
         (if (c/dw-valid-get (c/dw-col-valid col) r)
           (let ((sl (fx- (c/dw-col-i64-at col r) min0)))
-            (dense-dist-gen col min0 idx (fx+ i 1) n (if (fx= (u8-vec-ref bs sl) 0) (u8-vec-set bs sl 1) bs)))
+            (dense-dist-gen col min0 idx (fx+ i 1) n (u8-vec-set bs sl 1)))
           (dense-dist-gen col min0 idx (fx+ i 1) n bs)))))
   (def- dense-dist-slice ((items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64) (ci i64) (min0 i64)
                           (bs !u8-vec)) -> u8-vec
@@ -217,9 +217,10 @@
                (dense-dist-i32-all d min0 0 n bs)
                (dense-dist-gen col min0 (if (null sel) nil (c/dwselvec-idx sel)) 0 n bs)))
             (_ (dense-dist-gen col min0 (if (null sel) nil (c/dwselvec-idx sel)) 0 n bs)))))))
+  ;; Union worker presence masks; a key seen by more than one worker still counts once.
   (def- dense-dist-or ((a u8-vec) (b u8-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
     (if (fx>= i n) out
-      (dense-dist-or a b (fx+ i 1) n (if (or (fx= (u8-vec-ref a i) 1) (fx= (u8-vec-ref b i) 1)) (u8-vec-set out i 1) out))))
+      (dense-dist-or a b (fx+ i 1) n (u8-vec-set out i (fxor (u8-vec-ref a i) (u8-vec-ref b i))))))
 
   ;; Check chunk-slice min/max across first/last chunks or sample to pick dense bitset (only when table zone proves it!).
   ;; Here we pass optional dense-dom (min . span) from dw-vec-global-slice!
@@ -1311,7 +1312,7 @@
   (def- mark-used-gids ((gids i32-vec) (i i64) (n i64) (us !u8-vec)) -> !u8-vec
     (if (fx>= i n) us
       (let ((sl (i32-vec-ref gids i)))
-        (mark-used-gids gids (fx+ i 1) n (if (fx= (u8-vec-ref us sl) 0) (u8-vec-set us sl 1) us)))))
+        (mark-used-gids gids (fx+ i 1) n (u8-vec-set us sl 1)))))
   (def- grp-direct-slice-lp ((pl DwGrpPlan) (items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64)
                              (us !u8-vec) (iv !i64-vec) (fv !f64-vec) (cv !i64-vec)) -> DwGrpResult
     (let* ((cap0 (dwgrpplan-cap0 pl)) (nslots (fx+ cap0 1)) (na (dwgrpplan-na pl)))
@@ -1330,7 +1331,8 @@
                            (fill-gids-direct2 (pvec-ref cols (dwgrpplan-gcol0 pl)) (pvec-ref cols (dwgrpplan-gcol1 pl))
                                               (dwgrpplan-min0 pl) (dwgrpplan-dom0 pl) (dwgrpplan-min1 pl) (dwgrpplan-dom1 pl)
                                               idx 0 n (i32-vec-make n 0))))
-                   (lcnt (if (and (fx>= na 2) (fx<= nslots 256)) (i32-vec-hist gids 0 n nslots) nil)))
+                   (hist (if (and (fx>= na 1) (fx<= nslots 256)) (i32-vec-hist gids 0 n nslots) nil))
+                   (lcnt (if (and (fx= na 1) (not (null hist)) (not (= (i64-vec-sum hist) n))) nil hist)))
               (grp-direct-slice-lp pl items (fx+ lo 1) hi
                                    (if (not (null lcnt)) (mark-used-from-hist lcnt 0 nslots us) (mark-used-gids gids 0 n us))
                                    (scatter-chunk-iv pl cols gids lcnt idx n nslots 0 na iv)

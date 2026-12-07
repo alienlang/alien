@@ -243,7 +243,7 @@ Further reading on Alien verification:
 Verified head-to-head results on **AMD EPYC Genoa** (`N = 1,000,000` deterministic LCG rows, `seed = 42`, pinned cores `0-7`, p50 latency in ms, bit-exact parity across all engines):
 
 - AlienDW beats **DuckDB 2.0.1**, **Polars 2.2.0**, **Apache DataFusion 55.0.0**, and **SQLite3** across every query `Q1`-`Q10` at both single-thread (`T=1`) and 8-thread (`T=8`).
-- Key highlights: `Q1` (`T=8`) **0.16 ms** vs DuckDB `1.12 ms` (**7.0x**), `Q3` Top-20 (`T=8`) **1.61 ms** vs `5.10 ms` (**3.2x**), `Q4` star join (`T=8`) **0.65 ms** vs `3.03 ms` (**4.7x**), and `Q6` `ASOF JOIN` **17.16 ms** vs `187.69 ms` (**10.9x**).
+- Key highlights: `Q1` (`T=8`) **0.15 ms** vs DuckDB `1.12 ms` (**7.5x**), `Q3` Top-20 (`T=8`) **1.21 ms** vs `5.10 ms` (**4.2x**), `Q4` star join (`T=8`) **0.61 ms** vs `3.03 ms` (**5.0x**), and `Q6` `ASOF JOIN` **14.65 ms** vs `187.69 ms` (**12.8x**).
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/dw-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/dw-1-light.svg"><img src="assets/bench/dw-1-light.svg" alt="AlienDW Q1: Filtered Scan and Agg (ms)" width="390"></picture>
@@ -257,16 +257,16 @@ Verified head-to-head results on **AMD EPYC Genoa** (`N = 1,000,000` determinist
 
 | Workload (`N = 1,000,000` rows, p50 ms) | **AlienDW (`-O2`)** | DuckDB `2.0.1` | Polars `2.2.0` | DataFusion `55.0.0` | SQLite3 |
 |---|---:|---:|---:|---:|---:|
-| **Q1** (`T=1`): Sorted-range filtered agg | **0.67 ms** | 1.31 ms | 1.54 ms | 3.64 ms | 37.85 ms |
-| **Q1** (`T=8`): Sorted-range filtered agg | **0.16 ms** | 1.12 ms | 0.81 ms | 2.42 ms | n/a |
-| **Q2** (`T=1` / `T=8`): Low-card `GROUP BY` (`64` groups) | **4.85 / 0.66 ms** | 5.32 / 1.72 ms | 6.67 / 2.17 ms | 4.86 / 2.35 ms | n/a |
-| **Q3** (`T=1` / `T=8`): High-card `GROUP BY` + Top-20 (`50k` groups) | **5.00 / 1.61 ms** | 10.76 / 5.10 ms | 23.09 / 8.05 ms | 10.33 / 6.22 ms | n/a |
-| **Q4** (`T=1` / `T=8`): Star-schema hash join + filter + `GROUP BY` | **3.23 / 0.65 ms** | 4.56 / 3.03 ms | 10.90 / 4.81 ms | 4.82 / 3.96 ms | n/a |
+| **Q1** (`T=1`): Sorted-range filtered agg | **0.46 ms** | 1.31 ms | 1.54 ms | 3.64 ms | 37.85 ms |
+| **Q1** (`T=8`): Sorted-range filtered agg | **0.15 ms** | 1.12 ms | 0.81 ms | 2.42 ms | n/a |
+| **Q2** (`T=1` / `T=8`): Low-card `GROUP BY` (`64` groups) | **2.31 / 0.60 ms** | 5.32 / 1.72 ms | 6.67 / 2.17 ms | 4.86 / 2.35 ms | n/a |
+| **Q3** (`T=1` / `T=8`): High-card `GROUP BY` + Top-20 (`50k` groups) | **2.35 / 1.21 ms** | 10.76 / 5.10 ms | 23.09 / 8.05 ms | 10.33 / 6.22 ms | n/a |
+| **Q4** (`T=1` / `T=8`): Star-schema hash join + filter + `GROUP BY` | **1.76 / 0.61 ms** | 4.56 / 3.03 ms | 10.90 / 4.81 ms | 4.82 / 3.96 ms | n/a |
 | **Q5** (`T=1`): Dict string prefix filter + `GROUP BY` | **2.87 ms** | 16.30 ms | 31.06 ms | 9.77 ms | 115.80 ms |
-| **Q6** (`T=1`): Point-in-time `ASOF JOIN` -> `[100k, 4]` `f32` features | **17.16 ms** | 187.69 ms | 49.46 ms | n/a | n/a |
+| **Q6** (`T=1`): Point-in-time `ASOF JOIN` -> `[100k, 4]` `f32` features | **14.65 ms** | 187.69 ms | 49.46 ms | n/a | n/a |
 | **Q7**: Cold file-to-result `Q1` (`ALNDW1` mmap vs Parquet / `.duckdb`) | **3.55 ms** | 5.38 ms (pq) · 18.75 ms (db) | n/a | 7.47 ms (pq) | n/a |
-| **Q9** (`T=1`): Unsorted + nullable multi-key `GROUP BY` | **7.69 ms** | 7.99 ms | 10.32 ms | 9.89 ms | 262.17 ms |
-| **Q10** (`T=1`): High-card non-dict string prefix filter + agg | **2.25 ms** | 9.97 ms | 6.14 ms | 2.48 ms | 54.55 ms |
+| **Q9** (`T=1`): Unsorted + nullable multi-key `GROUP BY` | **5.10 ms** | 7.99 ms | 10.32 ms | 9.89 ms | 262.17 ms |
+| **Q10** (`T=1`): High-card non-dict string prefix filter + agg | **2.21 ms** | 9.97 ms | 6.14 ms | 2.48 ms | 54.55 ms |
 
 </details>
 

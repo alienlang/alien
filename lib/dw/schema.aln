@@ -326,13 +326,20 @@
       acc
       (f64-fill-list (fx- n 1) fill (cons fill acc))))
 
-  ;; Allocate an n-element f64-vec initialized to fill (M1a pure helper).
+  ;; Allocate an n-element f64-vec initialized to fill (M1a pure helper): one native `f64-vec-make` fill (no
+  ;; n-cell list), with the list path kept only for n beyond the builtin lane cap; n <= 0 yields an empty vector.
   (def dw-make-f64-vec ((n i64) (fill f64)) -> f64-vec
-    (f64-vec-from-list (f64-fill-list n fill nil)))
+    (cond
+      ((fx<= n 0) (f64-vec-make 0 fill))
+      ((fx<= n 33554432) (f64-vec-make n fill))
+      (t (f64-vec-from-list (f64-fill-list n fill nil)))))
 
-  ;; Allocate an affine unique n-element !f64-vec initialized to fill (M1a pure helper).
+  ;; Allocate an affine unique n-element !f64-vec initialized to fill (M1a pure helper, same fill rules).
   (def dw-make-f64-vec-mut ((n i64) (fill f64)) -> !f64-vec
-    (f64-vec-from-list (f64-fill-list n fill nil)))
+    (cond
+      ((fx<= n 0) (f64-vec-make 0 fill))
+      ((fx<= n 33554432) (f64-vec-make n fill))
+      (t (f64-vec-from-list (f64-fill-list n fill nil)))))
 
   ;; Serialize one column definition for canonical schema hashing.
   (def- encode-col-for-hash ((c DwColDef)) -> str
