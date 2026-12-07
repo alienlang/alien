@@ -2955,14 +2955,19 @@ def xa_air_opt_l_fminmax_fn(fn):
         else:
             return xa_air_opt_dce_fn(xa_air_opt_prune_unreachable(xa_air_opt_rebuild_fn_bi(fn, xa_air_list_to_vec(head(r)), xa_air_fn_blkidx(fn))))
 
-# Increments predecessor counts in `pm` for every `blk-ref` or `sw-arm` operand in `args`.
+# Counts incoming edges into `pm` for every `blk-ref` operand in `args`, including the target each `sw-arm` wraps.
 def xa_air_opt_l_dp_count_ops(args, blkidx, pm):
     if (not pairp(args)):
         return pm
     else:
         o = head(args)
         tag = xa_air_v_op_tag(o)
-        tname = (xa_air_v_op_arg1(o) if al_eq(tag, sym("blk-ref")) else (xa_air_v_op_arg2(o) if al_eq(tag, sym("sw-arm")) else None))
+        bref = (xa_air_v_op_arg2(o) if al_eq(tag, sym("sw-arm")) else o)
+        tname = (
+            xa_air_v_op_arg1(bref)
+            if (pairp(bref) and al_eq(xa_air_v_op_tag(bref), sym("blk-ref")))
+            else None
+        )
         tid = (None if (tname is None) else blkidx.get(tname))
         return xa_air_opt_l_dp_count_ops(tail(args), blkidx, (
             pm
