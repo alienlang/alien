@@ -385,7 +385,9 @@ xa_be_x64_rt_nogc_p(RtName) ->
                             (RtName =:= "rt_b_f32_vec_len") orelse
                             (RtName =:= "rt_b_f64_lt") orelse
                             (RtName =:= "rt_b_f64_gt") orelse
-                            (RtName =:= "rt_b_f64_eq"));
+                            (RtName =:= "rt_b_f64_eq") orelse
+                            (RtName =:= "rt_b_f64_vec_sum_u") orelse
+                            (RtName =:= "rt_b_f64_vec_dot_u"));
                         103 -> ((RtName =:= "rt_b_gt") orelse (RtName =:= "rt_b_ge"));
                         105 -> ((RtName =:= "rt_b_i64_vecp") orelse
                             (RtName =:= "rt_b_i32_vecp") orelse
@@ -568,15 +570,19 @@ xa_be_x64_rt_fixed_arity_b_lo(RtName, C5) ->
                 (RtName =:= "rt_b_f64_vec_len") orelse
                 (RtName =:= "rt_b_f64_vec_sum") orelse
                 (RtName =:= "rt_b_f64_vec_sum_u") orelse
+                (RtName =:= "rt_b_f64_vec_scale_u") orelse
                 (RtName =:= "rt_b_f32_vec_from_list") orelse
                 (RtName =:= "rt_b_f32_vec_len") orelse
                 (RtName =:= "rt_b_f32_vec_sum")) of
                 true -> 1;
-                false -> case ((RtName =:= "rt_b_f64_vec_axpy") orelse
-                    (RtName =:= "rt_b_f64_vec_set") orelse
-                    (RtName =:= "rt_b_f32_vec_set")) of
-                    true -> 3;
-                    false -> -1
+                false -> case (RtName =:= "rt_b_f64_vec_axpy_u") of
+                    true -> 2;
+                    false -> case ((RtName =:= "rt_b_f64_vec_axpy") orelse
+                        (RtName =:= "rt_b_f64_vec_set") orelse
+                        (RtName =:= "rt_b_f32_vec_set")) of
+                        true -> 3;
+                        false -> -1
+                    end
                 end
             end
         end;
@@ -902,9 +908,12 @@ xa_be_x64_rt_fixed_arity_2(RtName) ->
                         (RtName =:= "rt_fbip_ffi_read_f64_vec_into") orelse
                         (RtName =:= "rt_ffi_f64_dot_ptr_u")) of
                         true -> 3;
-                        false -> case ((RtName =:= "rt_ffi_leb128_dec_bmi2") orelse (RtName =:= "rt_ffi_leb128_enc_bmi2")) of
-                            true -> 5;
-                            false -> -1
+                        false -> case (RtName =:= "rt_fbip_f64_vec_axpy_u") of
+                            true -> 2;
+                            false -> case ((RtName =:= "rt_ffi_leb128_dec_bmi2") orelse (RtName =:= "rt_ffi_leb128_enc_bmi2")) of
+                                true -> 5;
+                                false -> -1
+                            end
                         end
                     end
                 end

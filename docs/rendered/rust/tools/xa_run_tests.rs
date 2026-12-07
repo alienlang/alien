@@ -2787,11 +2787,81 @@ fn xrt_wave1_core_jobs(repo: Val, need_cd: Val, wd: Val, self_exe: Val, script_p
             xrt_aln_script(repo, "tests/compiler/p13_slp_divsqrt_test.aln", None),
             env_s
         ]),
+        xrt_mk_job(sym("temp-cmd"), "r16-f64vec-raw-entries", "", vec![
+            repo,
+            need_cd,
+            "r16fre",
+            xrt_aln_script(repo, "tests/compiler/r16_f64vec_raw_entries_airl_test.aln", None),
+            env_s
+        ]),
         xrt_mk_job(sym("temp-cmd"), "p13-simd-lane-emul", "", vec![
             repo,
             need_cd,
             "p13sle",
             xrt_aln_script(repo, "tests/compiler/p13_simd_lane_emul_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "mt6-licm-remat", "", vec![
+            repo,
+            need_cd,
+            "mt6lr",
+            xrt_aln_script(repo, "tests/compiler/mt6_licm_remat_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "p8-struct-inline", "", vec![
+            repo,
+            need_cd,
+            "p8si",
+            xrt_aln_script(repo, "tests/compiler/p8_struct_inline_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "p9-sroa-inline", "", vec![
+            repo,
+            need_cd,
+            "p9si",
+            xrt_aln_script(repo, "tests/compiler/p9_sroa_inline_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "r16-fbip-if-join-airl", "", vec![
+            repo,
+            need_cd,
+            "r16fbip",
+            xrt_aln_script(repo, "tests/compiler/r16_fbip_if_join_airl_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "t14-vecn-bce-airl", "", vec![
+            repo,
+            need_cd,
+            "t14bce",
+            xrt_aln_script(repo, "tests/compiler/t14_vecn_bce_airl_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "t18c-fbip-join-airl", "", vec![
+            repo,
+            need_cd,
+            "t18cfb",
+            xrt_aln_script(repo, "tests/compiler/t18c_fbip_join_airl_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "t21c-bce-airl", "", vec![
+            repo,
+            need_cd,
+            "t21cbce",
+            xrt_aln_script(repo, "tests/compiler/t21c_bce_airl_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "p8-loop-opt", "", vec![
+            repo,
+            need_cd,
+            "p8lo",
+            xrt_aln_script(repo, "tests/compiler/p8_loop_opt_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "p9-loop-v2", "", vec![
+            repo,
+            need_cd,
+            "p9lv2",
+            xrt_aln_script(repo, "tests/compiler/p9_loop_v2_test.aln", None),
             env_s
         ])
     ]

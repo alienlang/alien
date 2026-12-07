@@ -167,7 +167,9 @@ xa_be_a64_rt_nogc_p(RtName) ->
                 18 -> ((RtName =:= "rt_b_string_length") orelse
                     (RtName =:= "rt_b_bytes_skip_ws") orelse
                     (RtName =:= "rt_arena_unwind_to") orelse
-                    (RtName =:= "rt_b_recv_deadline"));
+                    (RtName =:= "rt_b_recv_deadline") orelse
+                    (RtName =:= "rt_b_f64_vec_sum_u") orelse
+                    (RtName =:= "rt_b_f64_vec_dot_u"));
                 19 -> ((RtName =:= "rt_b_recv_stash_put") orelse
                     (RtName =:= "rt_b_shm_ring_close") orelse
                     (RtName =:= "rt_w1d_vec_writable"));
@@ -547,7 +549,10 @@ xa_be_a64_rt_fixed_arity_1_g2(RtName) ->
                 true -> 3;
                 false -> case (RtName =:= "rt_jit_invoke_tramp") of
                     true -> 7;
-                    false -> -1
+                    false -> case (RtName =:= "rt_b_f64_vec_axpy_u") of
+                        true -> 2;
+                        false -> -1
+                    end
                 end
             end
         end;
@@ -556,7 +561,8 @@ xa_be_a64_rt_fixed_arity_1_g2(RtName) ->
             false -> case ((RtName =:= "rt_b_shm_ring_attach") orelse
                 (RtName =:= "rt_b_slice_to_string") orelse
                 (RtName =:= "rt_b_slice_to_symbol") orelse
-                (RtName =:= "rt_b_string_downcase")) of
+                (RtName =:= "rt_b_string_downcase") orelse
+                (RtName =:= "rt_b_f64_vec_scale_u")) of
                 true -> 1;
                 false -> case ((RtName =:= "rt_b_bytes_scan_atom") orelse
                     (RtName =:= "rt_b_map_get_sym_raw") orelse
@@ -593,9 +599,12 @@ xa_be_a64_rt_fixed_arity_1_g2(RtName) ->
             (RtName =:= "rt_b_i32_vec_from_list") orelse
             (RtName =:= "rt_b_i64_vec_from_list")) of
             true -> 1;
-            false -> case (RtName =:= "rt_sha256_blocks_shani") of
-                true -> 3;
-                false -> -1
+            false -> case (RtName =:= "rt_fbip_f64_vec_axpy_u") of
+                true -> 2;
+                false -> case (RtName =:= "rt_sha256_blocks_shani") of
+                    true -> 3;
+                    false -> -1
+                end
             end
         end;
         23 -> case (RtName =:= "rt_b_unix_write_bounded") of

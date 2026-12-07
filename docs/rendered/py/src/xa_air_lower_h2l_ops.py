@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 107 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 112 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -3484,11 +3484,80 @@ def xa_air_h2l_emit_f64v_red(cname, args, dst, facts, attrs, st):
     ur = xa_air_h2l_emit_fresh("f64", "call.rt", cons([sym("imm-sym"), (cname + "_u")], tail(args)), st)
     return tail(xa_air_h2l_box_f64_to(head(ur), dst, facts, attrs, tail(ur)))
 
+# `(kind . entry)` for an `f64-vec-axpy` (allocating or in-place) or `f64-vec-scale` runtime call with a destination
+# and val operands: kind 'f64-sc1 (the scalar is operand 1, axpy) or 'f64-sc2 (operand 2, scale) and the raw-scalar
+# runtime entry `xa-air-h2l-emit-f64v-sc` lowers it through, else nil. The box-elision scans treat the scalar
+# operand as an unboxed f64 consumer and the vector operands as boxed uses.
+def xa_air_h2l_f64v_sc_site(cname, args, dst, valtbl):
+    n = xa_list_len(args)
+    if ((dst is None) or
+        (n < 3) or
+        (n > 4) or
+        (not al_truthy(xa_air_h2l_all_val_ops_p(tail(args), valtbl)))):
+        return None
+    elif (al_num_eq(n, 4) and al_equal(cname, "rt_b_f64_vec_axpy")):
+        return cons(sym("f64-sc1"), "rt_b_f64_vec_axpy_u")
+    elif (al_num_eq(n, 4) and al_equal(cname, "rt_fbip_f64_vec_axpy")):
+        return cons(sym("f64-sc1"), "rt_fbip_f64_vec_axpy_u")
+    elif (al_num_eq(n, 3) and al_equal(cname, "rt_b_f64_vec_scale")):
+        return cons(sym("f64-sc2"), "rt_b_f64_vec_scale_u")
+    else:
+        return None
+
+# True when every operand in `ops` has type `val`.
+def xa_air_h2l_all_val_ops_p(ops, valtbl):
+    if (ops is None):
+        return True
+    elif (not al_equal(xa_air_v_op_type(head(ops), valtbl), "val")):
+        return None
+    else:
+        return xa_air_h2l_all_val_ops_p(tail(ops), valtbl)
+
+# Operand index of the f64 scalar of an `xa-air-h2l-f64v-sc-site` kind.
+def xa_air_h2l_f64v_sc_idx(kind):
+    if al_eq(kind, sym("f64-sc1")):
+        return 1
+    else:
+        return 2
+
+# The vector operands (all but the callee symbol and the scalar) of an `xa-air-h2l-f64v-sc-site` call.
+def xa_air_h2l_f64v_sc_rest(kind, args):
+    if al_eq(kind, sym("f64-sc1")):
+        return [nth(2, args), nth(3, args)]
+    else:
+        return [nth(1, args)]
+
+# Lower an `xa-air-h2l-f64v-sc-site` call through its raw-scalar entry when the scalar is unboxed in `f64-unbox-map`
+# (its box may be elided) or proven `f64` (its payload is read directly), so neither the caller nor the runtime boxes
+# or re-checks it; any other scalar keeps the boxed call, whose scalar check raises "expected an f64 value".
+def xa_air_h2l_emit_f64v_sc(site, ins, dsts, orig_args, args, facts, src, attrs, kmap, st):
+    si = xa_air_h2l_f64v_sc_idx(head(site))
+    sc_op = nth(si, args)
+    uv = xa_air_h2l_lookup_unboxed_f64(sc_op, st)
+    if ((uv is None) and
+        (not al_truthy(xa_air_h2l_arg_kind_p(si, None, orig_args, args, kmap, "f64")))):
+        return xa_air_h2l_emit_inst(xa_air_mk_inst(dsts, xa_air_inst_op(ins), args, facts, src, attrs), st)
+    else:
+        fr = (
+            xa_air_h2l_emit_fresh("f64", "l.load", [[sym("imm-type"), "f64"], sc_op, [sym("imm-i"), 3]], st)
+            if (uv is None)
+            else cons(uv, st)
+        )
+        rv = [sym("var"), head(fr)]
+        uargs = (
+            [[sym("imm-sym"), tail(site)], rv, nth(2, args), nth(3, args)]
+            if al_num_eq(si, 1)
+            else [[sym("imm-sym"), tail(site)], nth(1, args), rv]
+        )
+        return xa_air_h2l_emit_inst(xa_air_mk_inst(dsts, "call.rt", uargs, facts, src, attrs), tail(fr))
+
 # Specialize runtime container and byte operations before trying the numeric paths.
 # local
 def xa_air_h2l_lower_rt_access(ins, dsts, orig_args, args, facts, src, attrs, valtbl, blocks, st0, kmap, dst, ak1, ak2, cname, tvk, tvk0, blop, cpred):
     if al_truthy(xa_air_h2l_f64v_red_p(cname, args, dst, valtbl)):
         return xa_air_h2l_emit_f64v_red(cname, args, dst, facts, attrs, st0)
+    elif (not (xa_air_h2l_f64v_sc_site(cname, args, dst, valtbl) is None)):
+        return xa_air_h2l_emit_f64v_sc(xa_air_h2l_f64v_sc_site(cname, args, dst, valtbl), ins, dsts, orig_args, args, facts, src, attrs, kmap, st0)
     elif (al_equal(cname, "rt_b_map_has") and
         al_num_eq(xa_list_len(args), 3) and
         (not (dst is None)) and

@@ -2235,7 +2235,9 @@
     (if (pairp hit) (xa-air-l-st-set-fbip-at st 2 (xa-sb-put (xa-air-l-sacc-key nv) hit km)) st)))
 
 ;; Emit an `h.refine` flow-sensitive type narrowing instruction at a branch target and rebind the refined variable
-;; (the fixnum kind is the bare `fix` fact; every other predicate kind is a `(kind K)` fact).
+;; (the fixnum kind is the bare `fix` fact; every other predicate kind is a `(kind K)` fact). The refinement is the same
+;; object, so it inherits the variable's ownership and known-struct facts (`xa-air-l-s1-km-copy`): a raw f64/i64 struct
+;; parameter its own body-wrapping guard refines keeps its unchecked, unboxed field reads.
 (def xa-air-l-apply-refine (bname ref-info env st)
   (if (and (not (null ref-info)) (equal bname (nth 0 ref-info)))
     (let* ((sym (nth 1 ref-info))
@@ -2243,7 +2245,7 @@
            (kind (nth 3 ref-info))
            (rr (xa-air-l-emit1 (cat sym "_r") "val" "h.refine"
                  (list (list 'var orig-v) (list 'imm-fact (if (equal kind "fix") "fix" (list "kind" kind)))) st)))
-      (cons (xa-sb-put sym (car rr) env) (xa-air-l-refine-own-copy sym orig-v (car rr) (xa-air-l-sacc-copy orig-v (car rr) (cdr rr)))))
+      (cons (xa-sb-put sym (car rr) env) (xa-air-l-refine-own-copy sym orig-v (car rr) (xa-air-l-s1-km-copy orig-v (car rr) (cdr rr)))))
     (cons env st)))
 
 ;; Emit `h.check` runtime guards for each non-nil parameter guard slot on a self-tail-call edge so

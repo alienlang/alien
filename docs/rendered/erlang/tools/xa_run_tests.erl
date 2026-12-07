@@ -3079,6 +3079,18 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
         ),
         xrt_mk_job(
             'temp-cmd',
+            "r16-f64vec-raw-entries",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "r16fre",
+                xrt_aln_script(Repo, "tests/compiler/r16_f64vec_raw_entries_airl_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
             "p13-simd-lane-emul",
             "",
             al_vec([
@@ -3086,6 +3098,114 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
                 NeedCd,
                 "p13sle",
                 xrt_aln_script(Repo, "tests/compiler/p13_simd_lane_emul_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "mt6-licm-remat",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "mt6lr",
+                xrt_aln_script(Repo, "tests/compiler/mt6_licm_remat_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "p8-struct-inline",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "p8si",
+                xrt_aln_script(Repo, "tests/compiler/p8_struct_inline_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "p9-sroa-inline",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "p9si",
+                xrt_aln_script(Repo, "tests/compiler/p9_sroa_inline_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "r16-fbip-if-join-airl",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "r16fbip",
+                xrt_aln_script(Repo, "tests/compiler/r16_fbip_if_join_airl_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "t14-vecn-bce-airl",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "t14bce",
+                xrt_aln_script(Repo, "tests/compiler/t14_vecn_bce_airl_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "t18c-fbip-join-airl",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "t18cfb",
+                xrt_aln_script(Repo, "tests/compiler/t18c_fbip_join_airl_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "t21c-bce-airl",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "t21cbce",
+                xrt_aln_script(Repo, "tests/compiler/t21c_bce_airl_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "p8-loop-opt",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "p8lo",
+                xrt_aln_script(Repo, "tests/compiler/p8_loop_opt_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "p9-loop-v2",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "p9lv2",
+                xrt_aln_script(Repo, "tests/compiler/p9_loop_v2_test.aln", nil),
                 EnvS
             ])
         )

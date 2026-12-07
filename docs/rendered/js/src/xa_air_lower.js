@@ -3758,7 +3758,9 @@ function xaAirLSaccCopy(v, nv, st) {
 
 /**
  * Emit an `h.refine` flow-sensitive type narrowing instruction at a branch target and rebind the refined variable
- * (the fixnum kind is the bare `fix` fact; every other predicate kind is a `(kind K)` fact).
+ * (the fixnum kind is the bare `fix` fact; every other predicate kind is a `(kind K)` fact). The refinement is the same
+ * object, so it inherits the variable's ownership and known-struct facts (`xa-air-l-s1-km-copy`): a raw f64/i64 struct
+ * parameter its own body-wrapping guard refines keeps its unchecked, unboxed field reads.
  */
 function xaAirLApplyRefine(bname, refInfo, env, st) {
   if (((!(refInfo === null)) && al_equal(bname, nth(0n, refInfo)))) {
@@ -3768,7 +3770,7 @@ function xaAirLApplyRefine(bname, refInfo, env, st) {
     const rr = xaAirLEmit1((sym_2 + "_r"), "val", "h.refine", [[sym("var"), origV], [sym("imm-fact"), (al_equal(kind, "fix") ? "fix" : ["kind", kind])]], st);
     return cons(
       xaSbPut(sym_2, head(rr), env),
-      xaAirLRefineOwnCopy(sym_2, origV, head(rr), xaAirLSaccCopy(origV, head(rr), tail(rr)))
+      xaAirLRefineOwnCopy(sym_2, origV, head(rr), xaAirLS1KmCopy(origV, head(rr), tail(rr)))
     );
   } else {
     return cons(env, st);

@@ -1552,9 +1552,10 @@ xa_air_rt_w1d_pvec_part_08() ->
             [[v, val], [s, val]],
             '->',
             [val],
+            [attrs, noguard],
             [
                 'let',
-                [[wv, i64, ['val->i64', v]]],
+                [[wv, i64, ['val->i64', v]], [ws, i64, ['val->i64', s]]],
                 [
                     'if',
                     [
@@ -1562,25 +1563,18 @@ xa_air_rt_w1d_pvec_part_08() ->
                         ['!=', ['and', wv, 7], 5],
                         ['!=', ['and', [load, i64, ['i64->ptr', ['-', wv, 5]], 0], 248], 56]
                     ],
-                    [progn, ['call-void', "rt_err_not_f64v", wv], [ret, [nil]]]
+                    [tailcall, "rt_w1d_err_not_f64v_val", wv]
                 ],
                 [
-                    'let*',
+                    'if',
                     [
-                        [sc, f64, [call, "rt_w1d_scalar_f64", s]],
-                        [n, i64, [load, i64, ['i64->ptr', ['-', ['val->i64', v], 5]], 8]],
-                        [totb, i64, ['+', 16, ['*', n, 8]]]
+                        'or',
+                        ['!=', ['and', ws, 7], 5],
+                        ['!=', ['and', [load, i64, ['i64->ptr', ['-', ws, 5]], 0], 248], 216]
                     ],
-                    ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', n, 1]]],
-                    [
-                        'let*',
-                        [[p, i64, [call, "rt_alloc", totb]], [pp, ptr, ['i64->ptr', p]]],
-                        [store, i64, pp, 0, ['or', [shl, totb, 8], 56]],
-                        [store, i64, pp, 8, n],
-                        ['call-void', "rt_w1d_f64_scale_lanes", ['+', p, 16], ['+', ['val->i64', v], 11], n, sc],
-                        [ret, ['i64->val', ['or', p, 5]]]
-                    ]
-                ]
+                    [tailcall, "rt_w1n_err_not_f64_val", ws]
+                ],
+                [tailcall, "rt_b_f64_vec_scale_u", v, [load, f64, ['i64->ptr', ['-', ws, 5]], 8]]
             ]
         ],
         [
@@ -1594,21 +1588,21 @@ xa_air_rt_w1d_pvec_part_08() ->
         [
             routine,
             "rt_w1d_f64_axpy_lanes",
-            [[dp, i64], [px, i64], [py, i64], [nf, i64], [nu, i64], [sc, f64]],
+            [[dp, i64], [px, i64], [py, i64], [nf, i64], [nu, i64], [sc, f64], [res, val]],
             '->',
-            nil,
+            [val],
             [attrs, noguard],
             [
                 impl,
                 [
                     'x86-64',
-                    ['if', ['>', nf, 0], [tailcall, "rt_w1x_f64_axpy_avx", dp, px, py, nf, nu, sc]],
-                    [tailcall, "rt_w1x_f64_axpy_sse", dp, px, py, nu, sc]
+                    ['if', ['>', nf, 0], [tailcall, "rt_w1x_f64_axpy_avx", dp, px, py, nf, nu, sc, res]],
+                    [tailcall, "rt_w1x_f64_axpy_sse", dp, px, py, nu, sc, res]
                 ],
                 [
                     aarch64,
-                    ['if', ['>', nf, 0], [tailcall, "rt_w1x_f64_axpy_avx", dp, px, py, nf, nu, sc]],
-                    [tailcall, "rt_w1x_f64_axpy_sse", dp, px, py, nu, sc]
+                    ['if', ['>', nf, 0], [tailcall, "rt_w1x_f64_axpy_avx", dp, px, py, nf, nu, sc, res]],
+                    [tailcall, "rt_w1x_f64_axpy_sse", dp, px, py, nu, sc, res]
                 ],
                 [
                     portable,
@@ -1637,7 +1631,7 @@ xa_air_rt_w1d_pvec_part_08() ->
                             ['set!', y, ['ptr+', y, 8]],
                             ['set!', k, ['-', k, 1]]
                         ],
-                        [ret]
+                        [ret, res]
                     ]
                 ]
             ]
@@ -1648,58 +1642,20 @@ xa_air_rt_w1d_pvec_part_08() ->
             [[a, val], [x, val], [y, val]],
             '->',
             [val],
+            [attrs, noguard],
             [
-                'let*',
-                [[sc, f64, [call, "rt_w1d_scalar_f64", a]], [wx, i64, ['val->i64', x]], [wy, i64, ['val->i64', y]]],
+                'let',
+                [[wa, i64, ['val->i64', a]]],
                 [
                     'if',
                     [
                         'or',
-                        ['!=', ['and', wx, 7], 5],
-                        ['!=', ['and', [load, i64, ['i64->ptr', ['-', wx, 5]], 0], 248], 56]
+                        ['!=', ['and', wa, 7], 5],
+                        ['!=', ['and', [load, i64, ['i64->ptr', ['-', wa, 5]], 0], 248], 216]
                     ],
-                    [progn, ['call-void', "rt_err_not_f64v", wx], [ret, [nil]]]
+                    [tailcall, "rt_w1n_err_not_f64_val", wa]
                 ],
-                [
-                    'if',
-                    [
-                        'or',
-                        ['!=', ['and', wy, 7], 5],
-                        ['!=', ['and', [load, i64, ['i64->ptr', ['-', wy, 5]], 0], 248], 56]
-                    ],
-                    [progn, ['call-void', "rt_err_not_f64v", wy], [ret, [nil]]]
-                ],
-                [
-                    'let*',
-                    [
-                        [nx, i64, [load, i64, ['i64->ptr', ['-', wx, 5]], 8]],
-                        [ny, i64, [load, i64, ['i64->ptr', ['-', wy, 5]], 8]]
-                    ],
-                    ['if', ['!=', nx, ny], [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]],
-                    ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', nx, 1]]],
-                    [
-                        'let*',
-                        [
-                            [totb, i64, ['+', 16, ['*', nx, 8]]],
-                            [p, i64, [call, "rt_alloc", totb]],
-                            [pp, ptr, ['i64->ptr', p]],
-                            [has_avx, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_has_avx2_fma"]], 0]]
-                        ],
-                        [store, i64, pp, 0, ['or', [shl, totb, 8], 56]],
-                        [store, i64, pp, 8, nx],
-                        [
-                            'call-void',
-                            "rt_w1d_f64_axpy_lanes",
-                            ['+', p, 16],
-                            ['+', ['val->i64', x], 11],
-                            ['+', ['val->i64', y], 11],
-                            ['if', ['!=', has_avx, 0], [shr, nx, 2], 0],
-                            ['if', ['!=', has_avx, 0], ['and', nx, 3], nx],
-                            sc
-                        ],
-                        [ret, ['i64->val', ['or', p, 5]]]
-                    ]
-                ]
+                [tailcall, "rt_b_f64_vec_axpy_u", [load, f64, ['i64->ptr', ['-', wa, 5]], 8], x, y]
             ]
         ]
     ].
@@ -1715,57 +1671,20 @@ xa_air_rt_w1d_pvec_part_09() ->
             [[a, val], [x, val], [y, val]],
             '->',
             [val],
-            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_b_f64_vec_axpy", a, x, y]],
+            [attrs, noguard],
             [
-                'let*',
-                [[sc, f64, [call, "rt_w1d_scalar_f64", a]], [wx, i64, ['val->i64', x]], [wy, i64, ['val->i64', y]]],
+                'let',
+                [[wa, i64, ['val->i64', a]]],
                 [
                     'if',
                     [
                         'or',
-                        ['!=', ['and', wx, 7], 5],
-                        ['!=', ['and', [load, i64, ['i64->ptr', ['-', wx, 5]], 0], 248], 56]
+                        ['!=', ['and', wa, 7], 5],
+                        ['!=', ['and', [load, i64, ['i64->ptr', ['-', wa, 5]], 0], 248], 216]
                     ],
-                    [progn, ['call-void', "rt_err_not_f64v", wx], [ret, [nil]]]
+                    [tailcall, "rt_w1n_err_not_f64_val", wa]
                 ],
-                [
-                    'if',
-                    [
-                        'or',
-                        ['!=', ['and', wy, 7], 5],
-                        ['!=', ['and', [load, i64, ['i64->ptr', ['-', wy, 5]], 0], 248], 56]
-                    ],
-                    [progn, ['call-void', "rt_err_not_f64v", wy], [ret, [nil]]]
-                ],
-                [
-                    'if',
-                    ['==', [call, "rt_w1d_in_nursery", ['-', wy, 5]], 0],
-                    [tailcall, "rt_b_f64_vec_axpy", a, x, y]
-                ],
-                [
-                    'let*',
-                    [
-                        [nx, i64, [load, i64, ['i64->ptr', ['-', ['val->i64', x], 5]], 8]],
-                        [ny, i64, [load, i64, ['i64->ptr', ['-', ['val->i64', y], 5]], 8]]
-                    ],
-                    ['if', ['!=', nx, ny], [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]],
-                    ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', nx, 1]]],
-                    [
-                        'let',
-                        [[has_avx, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_has_avx2_fma"]], 0]]],
-                        [
-                            'call-void',
-                            "rt_w1d_f64_axpy_lanes",
-                            ['+', ['val->i64', y], 11],
-                            ['+', ['val->i64', x], 11],
-                            ['+', ['val->i64', y], 11],
-                            ['if', ['!=', has_avx, 0], [shr, nx, 2], 0],
-                            ['if', ['!=', has_avx, 0], ['and', nx, 3], nx],
-                            sc
-                        ],
-                        [ret, y]
-                    ]
-                ]
+                [tailcall, "rt_fbip_f64_vec_axpy_u", [load, f64, ['i64->ptr', ['-', wa, 5]], 8], x, y]
             ]
         ],
         [

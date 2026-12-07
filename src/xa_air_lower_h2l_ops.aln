@@ -2033,11 +2033,60 @@
   (let ((ur (xa-air-h2l-emit-fresh "f64" "call.rt" (cons (list 'imm-sym (cat cname "_u")) (cdr args)) st)))
     (cdr (xa-air-h2l-box-f64-to (car ur) dst facts attrs (cdr ur)))))
 
+;; `(kind . entry)` for an `f64-vec-axpy` (allocating or in-place) or `f64-vec-scale` runtime call with a destination
+;; and val operands: kind 'f64-sc1 (the scalar is operand 1, axpy) or 'f64-sc2 (operand 2, scale) and the raw-scalar
+;; runtime entry `xa-air-h2l-emit-f64v-sc` lowers it through, else nil. The box-elision scans treat the scalar
+;; operand as an unboxed f64 consumer and the vector operands as boxed uses.
+(def xa-air-h2l-f64v-sc-site (cname args dst valtbl)
+  (let ((n (xa-list-len args)))
+    (cond
+      ((or (null dst) (fx< n 3) (fx> n 4) (not (xa-air-h2l-all-val-ops-p (cdr args) valtbl))) nil)
+      ((and (fx= n 4) (equal cname "rt_b_f64_vec_axpy")) (cons 'f64-sc1 "rt_b_f64_vec_axpy_u"))
+      ((and (fx= n 4) (equal cname "rt_fbip_f64_vec_axpy")) (cons 'f64-sc1 "rt_fbip_f64_vec_axpy_u"))
+      ((and (fx= n 3) (equal cname "rt_b_f64_vec_scale")) (cons 'f64-sc2 "rt_b_f64_vec_scale_u"))
+      (t nil))))
+
+;; True when every operand in `ops` has type `val`.
+(def xa-air-h2l-all-val-ops-p (ops valtbl)
+  (cond
+    ((null ops) t)
+    ((not (equal (xa-air-v-op-type (car ops) valtbl) "val")) nil)
+    (t (xa-air-h2l-all-val-ops-p (cdr ops) valtbl))))
+
+;; Operand index of the f64 scalar of an `xa-air-h2l-f64v-sc-site` kind.
+(def xa-air-h2l-f64v-sc-idx (kind)
+  (if (eq kind 'f64-sc1) 1 2))
+
+;; The vector operands (all but the callee symbol and the scalar) of an `xa-air-h2l-f64v-sc-site` call.
+(def xa-air-h2l-f64v-sc-rest (kind args)
+  (if (eq kind 'f64-sc1) (list (nth 2 args) (nth 3 args)) (list (nth 1 args))))
+
+;; Lower an `xa-air-h2l-f64v-sc-site` call through its raw-scalar entry when the scalar is unboxed in `f64-unbox-map`
+;; (its box may be elided) or proven `f64` (its payload is read directly), so neither the caller nor the runtime boxes
+;; or re-checks it; any other scalar keeps the boxed call, whose scalar check raises "expected an f64 value".
+(def xa-air-h2l-emit-f64v-sc (site ins dsts orig-args args facts src attrs kmap st)
+  (let* ((si (xa-air-h2l-f64v-sc-idx (car site)))
+         (sc-op (nth si args))
+         (uv (xa-air-h2l-lookup-unboxed-f64 sc-op st)))
+    (if (and (null uv) (not (xa-air-h2l-arg-kind-p si nil orig-args args kmap "f64")))
+      (xa-air-h2l-emit-inst (xa-air-mk-inst dsts (xa-air-inst-op ins) args facts src attrs) st)
+      (let* ((fr (if (null uv)
+                   (xa-air-h2l-emit-fresh "f64" "l.load" (list (list 'imm-type "f64") sc-op (list 'imm-i 3)) st)
+                   (cons uv st)))
+             (rv (list 'var (car fr)))
+             (uargs (if (fx= si 1)
+                      (list (list 'imm-sym (cdr site)) rv (nth 2 args) (nth 3 args))
+                      (list (list 'imm-sym (cdr site)) (nth 1 args) rv))))
+        (xa-air-h2l-emit-inst (xa-air-mk-inst dsts "call.rt" uargs facts src attrs) (cdr fr))))))
+
 ;; Specialize runtime container and byte operations before trying the numeric paths.
 (def- xa-air-h2l-lower-rt-access (ins dsts orig-args args facts src attrs valtbl blocks st0 kmap dst ak1 ak2 cname tvk tvk0 blop cpred)
   (cond
     ((xa-air-h2l-f64v-red-p cname args dst valtbl)
      (xa-air-h2l-emit-f64v-red cname args dst facts attrs st0))
+    ((not (null (xa-air-h2l-f64v-sc-site cname args dst valtbl)))
+     (xa-air-h2l-emit-f64v-sc (xa-air-h2l-f64v-sc-site cname args dst valtbl) ins dsts orig-args args facts src attrs kmap
+       st0))
     ((and (equal cname "rt_b_map_has") (fx= (xa-list-len args) 3) (not (null dst))
           (eq (xa-air-v-op-tag (nth 1 args)) 'var) (eq (xa-air-v-op-tag (nth 2 args)) 'var)
           (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")

@@ -121,6 +121,26 @@ pub fn xaire_call_rt(rname: String, vals: XaaeAnyList, st: XaaeState) -> Val {
                     xaire_ok_star_((fv(xaire_rt_unbox_f64(head(rs), dgen, mem)))(), (true, vec![xaire_mk_f64(fv)]))
                 )
             }
+            "rt_b_f64_vec_axpy_u" | "rt_fbip_f64_vec_axpy_u" | "rt_b_f64_vec_scale_u" => {
+                let scale_p = (rname == "rt_b_f64_vec_scale_u");
+                let bname = (if al_truthy(&(scale_p)) { "rt_b_f64_vec_scale" } else { "rt_b_f64_vec_axpy" });
+                let fv = if (xaire_list_len(vals) == (if al_truthy(&(scale_p)) { 2 } else { 3 })) {
+                    xaire_unwrap_f64(nth((if al_truthy(&(scale_p)) { 1 } else { 0 }), vals))
+                } else {
+                    None
+                };
+                if (!f64p(fv)) {
+                    xaire_trap("type", concat(rname, " expects its operands and an f64 scalar"))
+                } else {
+                    let bv = xaire_wrap_arena(fv, astk);
+                    xaire_call_packed_rt(
+                        bname,
+                        xaire_packed_rt_spec(bname),
+                        (if al_truthy(&(scale_p)) { vec![head(vals), bv] } else { cons(bv, tail(vals)) }),
+                        st
+                    )
+                }
+            }
             "rt_val_to_i64" | "rt_val_to_raw_i64" => {
                 xaire_req_arity(
                     1,
