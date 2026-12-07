@@ -54,30 +54,37 @@
 
   ;; Canonical positive frame number of `f<n>` (`1 <= n <= 2^52 - 1`, no leading zeros), or -1.
   (def ref-frame-num ((fid str)) -> i64
-    (if (and (fx>= (len fid) 2) (fx<= (len fid) 17) (fx= (byte fid 0) 102))
-      (let ((d (sub fid 1 (len fid))))
-        (if (and (s/digits-p d) (not (fx= (byte d 0) 48)))
-          (let ((n (string-to-number d))) (if (y/os-ctr-p n) n -1))
-          -1))
-      -1))
+    (let ((n (len fid)))
+      (if (and (fx>= n 2) (fx<= n 17) (fx= (byte fid 0) 102) (not (fx= (byte fid 1) 48)))
+        (frame-digits fid 1 n 0)
+        -1)))
+
+  ;; Parse at most 16 digits in place; the unvalidated accumulator always fits a fixnum.
+  (def- frame-digits ((fid str) (i i64) (end i64) (n i64)) -> i64
+    (if (fx= i end) (if (y/os-ctr-p n) n -1)
+      (let ((d (fx- (byte fid i) 48)))
+        (if (or (fx< d 0) (fx> d 9)) -1
+          (frame-digits fid (fx+ i 1) end (fx+ (fx* n 10) d))))))
 
   ;; Read a retention limit from the state.
   (def ref-limit ((st (map str any)) (key str)) -> i64
     (get (get st "limits") key))
 
-  ;; Append a bounded audit line (64 entries, 256 bytes each).
+  ;; Append a bounded audit line (64 entries, 256 bytes each), copying a full ring only once.
   (def ref-audit ((st (map str any)) (line str)) -> (map str any)
-    (let* ((a (get st "audit")) (n (len a)) (l (cat "[t=" (str (get st "tick")) "] " (s/trunc line 230 "...")))
-           (kept (if (fx>= n 64) (ref-vec-drop-first a) a)))
-      (put st "audit" (vec-append kept l))))
+    (let* ((a (get st "audit")) (n (len a)) (l (cat "[t=" (str (get st "tick")) "] " (s/trunc line 230 "..."))))
+      (put st "audit" (if (fx< n 64) (y/os-vec-push a l)
+                        (copy-shifted a 0 (fx- n 1) (vec-make n l))))))
+
+  ;; Copy the shifted suffix into a fresh affine destination, leaving any final fill value alone.
+  (def- copy-shifted ((src (vec any)) (i i64) (n i64) (dst (!vec any))) -> (!vec any)
+    (if (fx>= i n) dst
+      (let (((next (!vec any)) (put dst i (at src (fx+ i 1)))))
+        (copy-shifted src (fx+ i 1) n next))))
 
   ;; Copy a vector without its first element.
   (def ref-vec-drop-first ((xs (vec any))) -> (vec any)
     (apply vec (cdr (y/os-vec-list xs))))
-
-  ;; Append one element to a vector.
-  (def- vec-append ((xs (vec any)) (x any)) -> (vec any)
-    (y/os-vec-push xs x))
 
   ;; True when the pending effect queue has room for `n` more records.
   (def ref-effect-room-p ((st (map str any)) (n i64)) -> bool
@@ -86,7 +93,7 @@
   ;; Append an effect `{id, kind, ...}` with a stable `boot.seq` id (callers checked room first).
   (def ref-push-effect ((st (map str any)) (kind str) (kvs (list any))) -> (map str any)
     (let* ((seq (get st "next_eff")) (e (y/os-effect kind (cons "id" (cons (cat (str (get st "boot_id")) "." (str seq)) kvs)))))
-      (put (put st "effects" (vec-append (get st "effects") e)) "next_eff" (fx+ seq 1))))
+      (put (put st "effects" (y/os-vec-push (get st "effects") e)) "next_eff" (fx+ seq 1))))
 
   ;; Domain record or nil.
   (def ref-dom ((st (map str any)) (name str)) -> any
@@ -307,12 +314,13 @@
     (let ((e (slot-live-err st c)) (par (get c "parent")))
       (cond ((not (equal e "")) e)
             ((equal par "") "")
-            ((or (fx<= budget 0) (not (has (get st "caps") par))) (y/os-err "ERR_REVOKED" (cat "ancestor of " (get c "id") " gone")))
-            (t (ref-chain-err st (get (get st "caps") par) (fx- budget 1))))))
+            (t (let ((parent (if (fx<= budget 0) nil (get-or (get st "caps") par nil))))
+                 (if (null parent) (y/os-err "ERR_REVOKED" (cat "ancestor of " (get c "id") " gone"))
+                   (ref-chain-err st parent (fx- budget 1))))))))
 
-  ;; True when a slot and its ancestors are live (owner not checked); used for eviction and listings.
+  ;; True when a slot and its ancestors are live (owner not checked); scans need no error strings.
   (def ref-slot-valid-p ((st (map str any)) (c (map str any))) -> bool
-    (equal (ref-chain-err st c 9) ""))
+    (ci/slot-valid-p st c))
 
   ;; Validate slot `cid` for principal `p` and rights `req`: `#(ok slot-or-error)` (owner checked first).
   (def ref-slot-check ((st (map str any)) (p y/Principal) (cid str) (req i64)) -> (vec any)
@@ -380,15 +388,14 @@
 
   ;; Insert a slot record bound to the current object epoch and owner generation: `#(st' id)` or nil.
   (def ref-new-slot ((st0 (map str any)) (oid str) (owner str) (rights i64) (flags i64) (arg str) (prefix str) (parent str) (depth i64) (hyd i64)) -> (? (vec any))
-    (let ((st (slot-room st0)) (n (get st0 "next_cap")))
-      (if (or (null st) (fx>= n (y/os-ctr-max))) nil
+    (let* ((n (get st0 "next_cap")) (st (if (fx>= n (y/os-ctr-max)) nil (slot-room st0))))
+      (if (null st) nil
         (let* ((id (cat "c" (str n)))
                (c (map "id" id "obj" oid "obj_epoch" (get (ref-obj st oid) "epoch") "owner" owner
                        "owner_gen" (get (ref-dom st owner) "gen") "boot_id" (get st "boot_id") "rights" rights
                        "slot_epoch" 1 "flags" flags "arg" arg "prefix" prefix "parent" parent "depth" depth
-                       "active" t "hyd" hyd))
-               (valid (if (null (ci/live st)) t (ref-slot-valid-p st c))))
-          (vec (ci/insert-slot st c (fx+ n 1) valid) id)))))
+                       "active" t "hyd" hyd)))
+          (vec (ci/insert-slot st c (fx+ n 1)) id)))))
 
   ;; Trusted launcher path: mint a root-level slot for `owner` on `oid` (no parent).
   (def ref-mint-slot ((st (map str any)) (oid str) (owner str) (rights i64) (prefix str)) -> (? (vec any))

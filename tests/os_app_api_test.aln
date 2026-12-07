@@ -324,6 +324,8 @@
          (s1 (at lt 0)))
     (expect (tr s1 "shell" "fs_write" (vec "c1" "/data/x" "y" 11 0 t)) "ERR_RO" "write under latch")
     (expect (tr s1 "shell" "yield" (vec 1)) "ERR_RO" "time frozen")
+    (expect (tr st "shell" "unknown_op" (vec)) "ERR_NOSYS" "unknown op before latch")
+    (expect (tr s1 "shell" "unknown_op" (vec)) "ERR_NOSYS" "unknown op after latch")
     (expect (tr s1 "shell" "cap_derive" (vec "c1" "shell" 1 0 "" "")) "ERR_RO" "derive under latch")
     (expect (tr s1 "shell" "fs_read" (vec "c1" "/etc/motd")) "OK" "read under latch")
     (expect (tr s1 "shell" "clock_ns" (vec)) "OK" "clock under latch")
@@ -1463,6 +1465,209 @@
         (sh/rm-rf work)
         (check (fx= (at r 0) 0) (cat "os_wasm null-buffer guard failed:\n" (at r 1) (at r 2)))))))
 
+;; Assert a rejected trap preserves the exact input state.
+(def- expect-unchanged ((st (map str any)) (dom str) (op str) (args (vec any)) (want str)) -> bool
+  (check (eq (at (expect (tr st dom op args) want op) 0) st) (cat op " changed rejected state")))
+
+;; Check both slot-validation paths against the same expected result, not just each other.
+(def- check-slot-liveness ((st (map str any)) (c (map str any)) (want bool) (label str)) -> bool
+  (let ((checked (equal (r/ref-chain-err st c 9) "")) (indexed (ci/slot-valid-p st c)))
+    (check (and (eq checked indexed) (eq checked want)) (cat "slot liveness parity: " label))))
+
+;; The index must agree with the error-reporting walk across each invalidation boundary.
+(def- test-slot-liveness-parity () -> any
+  (let* ((st (boot)) (c (get (get st "caps") "c2")) (doms (get st "doms"))
+         (failed (put st "doms" (put doms "sandbox" (put (get doms "sandbox") "state" "FAILED")))))
+    (check-slot-liveness st c t "live")
+    (check-slot-liveness st (put c "active" nil) nil "revoked")
+    (check-slot-liveness st (put c "slot_retired" t) nil "retired even if active")
+    (check-slot-liveness st (put c "owner_gen" 0) nil "wrong owner generation")
+    (check-slot-liveness st (put c "boot_id" 10) nil "wrong boot")
+    (check-slot-liveness failed c nil "failed owner")
+    (check-slot-liveness st (put c "obj_epoch" 0) nil "wrong object epoch")
+    (check-slot-liveness st (put c "parent" "c999") nil "orphaned ancestor")))
+
+;; Fill the frame table with real unrelated allocations in 16-page batches.
+(def- fill-pressure-frames ((st (map str any)) (n i64)) -> (map str any)
+  (if (fx= n 0) st
+    (let ((a (expect (tr st "shell" "mem_alloc_pages" (vec 16 "pressure" "p")) "OK" "pressure alloc")))
+      (fill-pressure-frames (at a 0) (fx- n 1)))))
+
+;; Move the first 64 unrelated frames into one full channel.
+(def- fill-pressure-queue ((st (map str any)) (i i64)) -> (map str any)
+  (if (fx> i 64) st
+    (let ((tx (expect (tr st "shell" "ipc_send_move" (vec "c7" (cat "f" (str i) "@0") "ramfs")) "OK" "pressure send")))
+      (fill-pressure-queue (at tx 0) (fx+ i 1)))))
+
+;; Fill the effect queue and wrap the audit ring with actual writes from an unrelated domain.
+(def- fill-pressure-effects ((st (map str any)) (rev i64)) -> (map str any)
+  (if (fx= (len (get st "effects")) 64) st
+    (let ((w (expect (tr st "shell" "fs_write" (vec "c1" "/pressure" "p" 11 rev (fx= rev 0))) "OK" "pressure write")))
+      (fill-pressure-effects (at w 0) (at w 2)))))
+
+;; Hydrate without effect capacity; finish must preserve state until the broker drains.
+(def- test-recovery-under-pressure () -> any
+  (let* ((full (fill-pressure-queue (fill-pressure-frames (boot) 16) 1))
+         (_ (expect-unchanged full "sandbox" "mem_alloc_pages" (vec 1 "full" "") "ERR_LIMIT"))
+         (_ (expect-unchanged full "shell" "ipc_send_move" (vec "c7" "f65@0" "ramfs") "ERR_LIMIT"))
+         (cr (expect (tr full "init" "domain_begin_crash" (vec "sandbox")) "OK" "crash despite frame pressure"))
+         (st (fill-pressure-effects (at cr 0) 0))
+         (a (get st "audit"))
+         (_ (expect-unchanged st "shell" "domain_begin_recovery" (vec "sandbox") "ERR_PERM"))
+         (rc (expect (tr st "init" "domain_begin_recovery" (vec "sandbox")) "OK" "effect-free hydration under pressure"))
+         (ready (at rc 0))
+         (d (l/ref-drain ready)))
+    (check (and (equal (get (at rc 2) "outcome") "RECOVERING") (eq (get ready "effects") (get st "effects"))
+                (eq (get ready "frames") (get st "frames")) (eq (get ready "queues") (get st "queues")))
+           "hydration leaves unrelated resource tables and effects untouched")
+    (check (and (equal (r/ref-vec-drop-first (vec)) (vec)) (equal (r/ref-vec-drop-first (vec 1)) (vec))
+                (equal (r/ref-vec-drop-first (vec 1 nil (json/json-false) 3)) (vec nil (json/json-false) 3)))
+           "vector drop preserves order, nil, and the JSON false sentinel")
+    (check (and (fx= (len a) 64) (fx= (len (get ready "audit")) 64)
+                (equal (at a 1) (at (get ready "audit") 0)) (has-p (at (get ready "audit") 63) "RECOVERING:"))
+           "audit rollover preserves old state and FIFO order")
+    (expect-unchanged st "init" "domain_finish_respawn" (vec "sandbox") "ERR_STATE")
+    (expect-unchanged ready "init" "domain_begin_recovery" (vec "sandbox") "ERR_STATE")
+    (expect-unchanged ready "shell" "domain_finish_respawn" (vec "sandbox") "ERR_PERM")
+    (expect-unchanged ready "init" "domain_finish_respawn" (vec "sandbox") "ERR_LIMIT")
+    (expect-unchanged ready "init" "domain_begin_crash" (vec "uart") "ERR_LIMIT")
+    (check (and (fx= (len (at d 1)) 64) (equal (get (at (at d 1) 0) "kind") "crash_domain")
+                (equal (get (at (at d 1) 63) "kind") "vfs_write")) "effect drain preserves order")
+    (let* ((cr2 (expect (tr (at d 0) "init" "domain_begin_crash" (vec "uart")) "OK" "retry crash after drain"))
+           (effects (get (at cr2 0) "effects")))
+      (check (and (equal (get (at cr2 2) "outcome") "QUIESCING") (fx= (len effects) 1)
+                  (equal (get (at effects 0) "kind") "crash_domain") (equal (get (at effects 0) "dom") "uart"))
+             "crash needs exactly one effect slot"))
+    (let* ((done (expect (tr (at d 0) "init" "domain_finish_respawn" (vec "sandbox")) "OK" "respawn after drain"))
+           (fresh (at done 0)) (slot (hydrated-slot fresh "sandbox" "o1")))
+      (check (and (fx= (get (at done 2) "gen") 2) (not (equal slot "c2"))) "new instance and hydrated grant")
+      (expect-unchanged fresh "sandbox" "fs_read" (vec "c2" "/etc/motd") "ERR_STALE")
+      (expect (tr fresh "sandbox" "fs_read" (vec slot "/etc/motd")) "OK" "hydrated grant is usable")
+      (expect (tr fresh "ramfs" "ipc_recv" (vec "c4")) "OK" "unrelated queue remains usable"))))
+
+;; Hydration is atomic when a later default cap would cross the slot-id ceiling.
+(def- test-recovery-ceilings () -> any
+  (let* ((cr (expect (tr (boot) "init" "domain_begin_crash" (vec "shell")) "OK" "crash with several default grants"))
+         (st (at cr 0)) (args (vec "shell"))
+         (last (put st "next_cap" (fx- (y/os-ctr-max) 1)))
+         (budgetless (put (put st "restart_budget" 0) "next_eff" (y/os-ctr-max))))
+    (expect-unchanged last "init" "domain_begin_recovery" args "ERR_LIMIT")
+    (expect-unchanged budgetless "init" "domain_begin_recovery" args "ERR_LIMIT")
+    (let* ((ceiling (put st "next_eff" (y/os-ctr-max)))
+           (open (expect (tr ceiling "init" "domain_begin_recovery" args) "OK" "unlatched hydration needs no effect id"))
+           ;; ref-ro-allowed-p also admits recovery when framed_ro is latched.
+           (latched (expect (tr (put ceiling "ro" t) "init" "domain_begin_recovery" args) "OK" "latched hydration needs no effect id")))
+      (check (and (null (get (at open 0) "ro")) (get (at latched 0) "ro")
+                  (equal (get (at open 2) "outcome") "RECOVERING") (equal (at latched 2) (at open 2))
+                  (fx= (get (at open 0) "next_eff") (y/os-ctr-max)) (fx= (get (at latched 0) "next_eff") (y/os-ctr-max))
+                  (eq (get (at open 0) "effects") (get ceiling "effects")) (eq (get (at latched 0) "effects") (get ceiling "effects")))
+             "hydration preserves latch, effects, and effect ceiling")
+      (expect-unchanged (at latched 0) "init" "domain_finish_respawn" args "ERR_LIMIT"))
+    (check (equal (get (at (expect (tr (put st "restart_budget" 0) "init" "domain_begin_recovery" args)
+                                  "OK" "recover at restart budget") 2) "outcome") "FAILED")
+           "terminal recovery still emits fail_domain when room exists")))
+
+;; Unrelated grants can consume the stale slots; freeing enough room allows atomic hydration on retry.
+(def- test-recovery-slot-pressure () -> any
+  (let* ((b (boot)) (limits (put (get b "limits") "caps" (map-len (get b "caps"))))
+         (cr (expect (tr (put b "limits" limits) "init" "domain_begin_crash" (vec "shell")) "OK" "crash into tight cap table"))
+         (m1 (mint-ok (at cr 0) "o1" "uart" 1 "/")) (m2 (mint-ok (at m1 0) "o1" "uart" 1 "/"))
+         (m3 (mint-ok (at m2 0) "o1" "uart" 1 "/")) (m4 (mint-ok (at m3 0) "o1" "uart" 1 "/"))
+         (args (vec "shell"))
+         (_ (expect-unchanged (at m4 0) "init" "domain_begin_recovery" args "ERR_LIMIT"))
+         (r1 (expect (tr (at m4 0) "uart" "cap_revoke" (vec (at m1 1) "slot")) "OK" "free cap 1"))
+         (_ (expect-unchanged (at r1 0) "init" "domain_begin_recovery" args "ERR_LIMIT"))
+         (r2 (expect (tr (at r1 0) "uart" "cap_revoke" (vec (at m2 1) "slot")) "OK" "free cap 2"))
+         (r3 (expect (tr (at r2 0) "uart" "cap_revoke" (vec (at m3 1) "slot")) "OK" "free cap 3"))
+         (_ (expect-unchanged (at r3 0) "init" "domain_begin_recovery" args "ERR_LIMIT"))
+         (r4 (expect (tr (at r3 0) "uart" "cap_revoke" (vec (at m4 1) "slot")) "OK" "free cap 4"))
+         (rc (expect (tr (at r4 0) "init" "domain_begin_recovery" args) "OK" "retry cap hydration"))
+         (done (expect (tr (at rc 0) "init" "domain_finish_respawn" args) "OK" "respawn from tight cap table"))
+         (idx (ci/current (at done 0))))
+    (if (null idx) (error "cap pressure retry lost index")
+      (check (fx= (ci/owned-count idx "shell") 4) "retry hydrates all four defaults"))))
+
+;; The last sequence is promised to the outstanding reservation until commit or abort.
+(def- test-ipc-sequence-ceiling () -> any
+  (let* ((a (expect (tr (boot) "shell" "mem_alloc_pages" (vec 2 "seq" "x")) "OK" "alloc seq"))
+         (maxc (y/os-ctr-max)) (st (put (at a 0) "next_ipc" (fx- maxc 1)))
+         (rs (expect (tr st "shell" "ipc_reserve_move" (vec "c7" "f1@0" "ramfs")) "OK" "reserve last seq"))
+         (staged (at rs 0)) (x (vec (at rs 2))) (send (vec "c7" "f2@0" "ramfs"))
+         (_ (expect-unchanged staged "shell" "ipc_send_move" send "ERR_LIMIT"))
+         (_ (expect-unchanged staged "shell" "ipc_reserve_move" send "ERR_LIMIT"))
+         (ab (expect (tr staged "shell" "ipc_abort_move" x) "OK" "abort releases seq"))
+         (sent (expect (tr (at ab 0) "shell" "ipc_send_move" send) "OK" "released seq admits send"))
+         (cm (expect (tr staged "shell" "ipc_commit_detach" x) "OK" "commit gets promised seq")))
+    (check (and (fx= (at sent 2) (fx- maxc 1)) (fx= (get (at cm 2) "seq") (fx- maxc 1))
+                (fx= (get (at cm 0) "next_ipc") maxc)) "exact final sequence, no overflow")
+    (expect-unchanged staged "shell" "ipc_send_move" (vec "c7" "f1@0" "ramfs") "ERR_MOVED")
+    (expect-unchanged (at ab 0) "shell" "ipc_commit_detach" x "ERR_STATE")
+    (expect-unchanged (at ab 0) "shell" "ipc_abort_move" x "ERR_STATE")
+    (expect-unchanged (at cm 0) "shell" "ipc_abort_move" x "ERR_STATE")
+    (expect-unchanged (at cm 0) "shell" "ipc_send_move" send "ERR_LIMIT")
+    (check (equal (at (expect (tr (at cm 0) "ramfs" "ipc_recv" (vec "c4")) "OK" "recv at exhausted seq") 2) "f1@1")
+           "receive does not need a sequence")))
+
+;; Older overcommitted states can still quarantine at the sequence ceiling.
+(def- test-ipc-quarantine-at-ceiling () -> any
+  (let* ((a (expect (tr (boot) "shell" "mem_alloc_pages" (vec 1 "seq" "x")) "OK" "alloc quarantine"))
+         (rs (expect (tr (at a 0) "shell" "ipc_reserve_move" (vec "c7" "f1@0" "ramfs")) "OK" "reserve quarantine"))
+         (maxc (y/os-ctr-max)) (st (put (at rs 0) "next_ipc" maxc)) (x (vec (at rs 2)))
+         (caps (get st "caps")) (lost (put st "caps" (put caps "c7" (put (get caps "c7") "rights" 48))))
+         (_ (expect-unchanged st "shell" "ipc_commit_detach" x "ERR_LIMIT"))
+         (ab (expect (tr st "shell" "ipc_abort_move" x) "OK" "intact reservation aborts at ceiling"))
+         (cm (expect (tr lost "shell" "ipc_commit_detach" x) "OK" "quarantine needs no IPC sequence"))
+         (final (at cm 0)) (frame (get (get final "frames") "f1")))
+    (check (and (equal (get (at cm 2) "outcome") "quarantined") (equal (y/os-err-code (get (at cm 2) "error")) "ERR_RIGHTS")
+                (fx= (get final "next_ipc") maxc) (fx= (map-len (get final "xfers")) 0)
+                (equal (get frame "state") "reclaimed") (equal (get frame "data") "")
+                (equal (get (at (get final "effects") 1) "kind") "ipc_quarantine"))
+           "lost SEND quarantines with a committed effect, preserves counter, and drops reservation")
+    (check (and (equal (at ab 2) "f1@1") (fx= (get (at ab 0) "next_ipc") maxc)
+                (fx= (map-len (get (at ab 0) "xfers")) 0)
+                (equal (at (expect (tr (at ab 0) "shell" "frame_read" (vec (at ab 2))) "OK" "aborted frame readable") 2) "x"))
+           "abort returns ownership and unreserves without needing a sequence")
+    (expect-unchanged final "shell" "ipc_commit_detach" x "ERR_STATE")))
+
+;; Affine queue copies preserve unrelated FIFO entries and drop all addressed stale entries.
+(def- test-ipc-recv-stale-fifo () -> any
+  (let* ((a (expect (tr (boot) "shell" "mem_alloc_pages" (vec 5 "fifo" "x")) "OK" "alloc fifo"))
+         (s1 (at (expect (tr (at a 0) "shell" "ipc_send_move" (vec "c7" "f1@0" "nic")) "OK" "nic first") 0))
+         (s2 (at (expect (tr s1 "shell" "ipc_send_move" (vec "c7" "f2@0" "ramfs")) "OK" "ramfs missing") 0))
+         (s3 (at (expect (tr s2 "shell" "ipc_send_move" (vec "c7" "f3@0" "ramfs")) "OK" "ramfs wrong owner") 0))
+         (s4 (at (expect (tr s3 "shell" "ipc_send_move" (vec "c7" "f4@0" "ramfs")) "OK" "ramfs valid") 0))
+         (s5 (at (expect (tr s4 "shell" "ipc_send_move" (vec "c7" "f5@0" "nic")) "OK" "nic second") 0))
+         (frames (get s5 "frames"))
+         ;; Simulate a stale restored queue: live allocations never reuse a frame ID.
+         (other (put (get frames "f3") "owner" "nic"))
+         (st (put s5 "frames" (put (del frames "f2") "f3" other)))
+         (rr (expect (tr st "ramfs" "ipc_recv" (vec "c4")) "OK" "skip both stale entries"))
+         (nn (expect (tr (at rr 0) "nic" "ipc_recv" (vec "c3")) "OK" "nic oldest unchanged"))
+         (nn2 (expect (tr (at nn 0) "nic" "ipc_recv" (vec "c3")) "OK" "nic next")))
+    (check (and (equal (at rr 2) "f4@1") (equal (at nn 2) "f1@1") (equal (at nn2 2) "f5@1")
+                (equal (get (get (at rr 0) "frames") "f3") other) (fx= (len (get (get (at rr 0) "queues") "o2")) 2)
+                (fx= (len (get (get (at nn2 0) "queues") "o2")) 0))
+           "skips missing and foreign frames, preserves FIFO, and leaves the queue empty")
+    (let* ((only-stale (put s2 "frames" (del (get s2 "frames") "f2")))
+           (drop (expect (tr only-stale "ramfs" "ipc_recv" (vec "c4")) "OK" "remove stale-only match")))
+      (check (and (null (at drop 2)) (fx= (len (get (get (at drop 0) "queues") "o2")) 1))
+             "stale-only pop still removes the stale entry"))))
+
+;; Batch reclamation merges older tombstones and evicts in numeric rather than string order.
+(def- test-crash-eviction-order () -> any
+  (let* ((a (expect (tr (boot) "shell" "mem_alloc_pages" (vec 4 "order" "")) "OK" "allocate older"))
+         (b (expect (tr (at a 0) "sandbox" "mem_alloc_pages" (vec 8 "order" "")) "OK" "allocate batch"))
+         (r4 (expect (tr (at b 0) "shell" "mem_unmap" (vec "f4@0")) "OK" "free fourth"))
+         (r2 (expect (tr (at r4 0) "shell" "mem_unmap" (vec "f2@0")) "OK" "free second"))
+         (cr (expect (tr (at r2 0) "init" "domain_begin_crash" (vec "sandbox")) "OK" "reclaim batch"))
+         (st (put (at cr 0) "limits" (put (get (at cr 0) "limits") "frames" 12)))
+         (m (expect (tr st "shell" "mem_alloc_pages" (vec 8 "reuse" "")) "OK" "evict eight oldest"))
+         (frames (get (at m 0) "frames")) (idx (ci/current st)))
+    (check (and (mapp idx) (equal idx (ci/current (at m 0)))) "frame eviction preserves capability index contents")
+    (check (equal (get st "evq") '(0 2 4 5 6 7 8 9 10 11 12)) "crash merges reclaim order")
+    (check (and (equal (get (at m 0) "evq") '(0 11 12)) (has frames "f1") (has frames "f3")
+                (not (has frames "f10")) (has frames "f11")) "numeric oldest eviction preserves live frames")))
+
 ;; Run every suite.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !try !exec)
   (let* ((script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
@@ -1476,9 +1681,10 @@
     (test-scheduler-regress) (test-sdk-role-intersection-and-launch) (test-sdk-borrowed-slot-identity)
     (test-sdk-hkey-and-bag-isolation) (test-sdk-consistency-and-limits)
     (test-host-clobber) (test-host-loaded-alias) (test-host-count-quota) (test-host-directory-listing)
-    (test-handles-args-and-limits) (test-canonical-handle-gen) (test-oneshot-kind-precedence)
+    (test-handles-args-and-limits) (test-canonical-handle-gen) (test-oneshot-kind-precedence) (test-slot-liveness-parity)
     (test-exhausted-revoke-durable) (test-exhausted-revoke-oneshot) (test-retired-live-index)
-    (test-spawn-kill-evict-churn)
+    (test-spawn-kill-evict-churn) (test-recovery-under-pressure) (test-recovery-ceilings) (test-recovery-slot-pressure)
+    (test-ipc-sequence-ceiling) (test-ipc-quarantine-at-ceiling) (test-ipc-recv-stale-fifo) (test-crash-eviction-order)
     (test-caps-none root) (test-demo-child root) (test-wasm-null-buf-guard root)
     (print "[PASS] AlienOS App API: reference driver, scheduler, service/broker, host adapter, --caps none, demo driver")
     0))
