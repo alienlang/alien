@@ -3970,7 +3970,7 @@ pub fn xa_air_opt_loop_st_v2_src() -> Val {
 /// Parses the fixtures, runs the loop pass and verifies both modules: returns (m0 m verify-in verify-out), or the
 /// parse error message.
 pub fn xa_air_opt_loop_st_mod() -> Val {
-    let src = concat("(air-module loop_st (attrs privileged)\n", concat(xa_air_opt_loop_st_bce_src(), concat(xa_air_opt_loop_st_sr_src(), concat(xa_air_opt_loop_st_v2_src(), concat(xa_air_opt_loop_st_wf_src(), ")\n")))));
+    let src = concat("(air-module loop_st (attrs privileged)\n", concat(xa_air_opt_loop_st_bce_src(), concat(xa_air_opt_loop_st_sr_src(), concat(xa_air_opt_loop_st_v2_src(), concat(xa_air_opt_loop_st_wf_src(), concat(xa_air_opt_lv_st_src(), ")\n"))))));
     let pr = xa_air_parse_str(src);
     if al_truthy(&(xa_air_err_p(pr))) {
         tail(pr)
@@ -4115,7 +4115,8 @@ pub fn xa_air_opt_loop_selftest() -> Val {
                     xa_air_opt_loop_st_attr_novec(m0, "lp_fsub", "acr-preempt", "v.sub"),
                     "loop-acr-nomap"
                 ),
-                xa_air_opt_loop_st_wf_checks(m)
+                xa_air_opt_loop_st_wf_checks(m),
+                xa_air_opt_lv_st_checks(m)
             ],
             None
         )

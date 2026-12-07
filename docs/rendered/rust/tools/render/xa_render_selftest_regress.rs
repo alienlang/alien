@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 61 fns, 0 structs | 23 effectful]
+// [Alien pure view (rust) | 62 fns, 0 structs | 24 effectful]
 // effects: sys-exec=16
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1786,20 +1786,108 @@ pub fn xar_st_neon_adv_extra(td: Val) -> Val {
     }
 }
 
+/// Verify flat statement-level and expression-position rendering for `os-let`, `os-try`, `let-result`, and `let-some`.
+// local
+// !caps: (!io !fs !exec !try)
+fn xar_st_monadic_macros(td: Val) -> Val {
+    let s_motd = concat("(import exp.os :as os)\n", "(import macros :as mac)\n", "(import result :as r)\n", "(def read-motd ((ctx os/AppCtx)) -> os/OsProg\n", "  (let ((root (os/os-bag-dir ctx \"root\"))\n", "        (con (os/os-bag-console ctx \"console\")))\n", "    (cond\n", "      ((null root) (os/os-exit 1 \"missing root DirCap\"))\n", "      ((null con) (os/os-exit 1 \"missing ConsoleCap\"))\n", "      (t (os/os-let ((ro (os/os-attenuate-ro root))\n", "                     (f (os/os-open-at ro \"etc/motd\" 1))\n", "                     (txt (os/os-read f))\n", "                     (_ (os/os-println con txt)))\n", "           (os/os-try (w (os/os-write f \"tamper\"))\n", "             (if (os/osres-ok w)\n", "               (os/os-exit 2 \"unexpected write on RO handle\")\n", "               (os/os-exit 0 (cat \"RO write denied: \" (os/osres-err w))))))))))\n", "(def monadic-more ((a any) (b any) (x i64))\n", "  (progn\n", "    (mac/let-result (r/Ok r/Err) ((u a) (v b)) (r/Ok (+ u v)))\n", "    (let-some ((u a) (_ b)) (r/Some (+ u 1)))\n", "    (let ((e (let-result ((z a)) (+ z 1))))\n", "      (list e (os/os-let x) (os/os-try x) (let-result x) (let-some x)))))\n");
+    let pm = xar_parse_lisp(s_motd);
+    if head(pm).is_none() {
+        (None, "parse error in monadic macros fixture")
+    } else {
+        xar_st_m_render_src(
+            s_motd,
+            tail(pm),
+            rs("rust")(py("py"), js("js"), ts("ts")),
+            xar_with_py_js_check(
+                td,
+                "monadic",
+                py,
+                js,
+                py_ok,
+                py_err,
+                js_ok,
+                js_err,
+                {
+                    let f_ts = xar_path_join(td, "monadic.ts");
+                    write_file(f_ts, ts);
+                    let (ts_ok, ts_err) = xar_validate_ts(f_ts);
+                    xar_safe_unlink(f_ts);
+                    let rs_ok = xar_st_m_chk(
+                        rs,
+                        _has(
+                            "// os-let: sequential kernel requests (exits 1 on capability denial)",
+                            "let ro = os::os_step(os::os_attenuate_ro(root));",
+                            "let f = os::os_step(os::os_open_at(ro, \"etc/motd\", 1));",
+                            "let txt = os::os_step(os::os_read(f));",
+                            "let _ = os::os_step(os::os_println(con, txt));",
+                            "let w = os::os_try(os::os_write(f, \"tamper\"));",
+                            "// let-result: short-circuits on Err",
+                            "let u = a?;",
+                            "// let-some: short-circuits on None",
+                            "let _ = b?;",
+                            "vec![e, os::os_let(x), os::os_try(x), let_result(x), let_some(x)]"
+                        ),
+                        _no("os::os_let(ro(", "(|ro|")
+                    );
+                    let py_txt = xar_has_all(
+                        py,
+                        "# os-let: sequential kernel requests (exits 1 on capability denial)",
+                        "ro = os.os_step(os.os_attenuate_ro(root))",
+                        "w = os.os_try(os.os_write(f, \"tamper\"))",
+                        "u = unwrap_ok(a)",
+                        "_ = unwrap_some(b)"
+                    );
+                    let js_txt = xar_has_all(
+                        js,
+                        "const ro = os.osStep(os.osAttenuateRo(root));",
+                        "const w = os.osTry(os.osWrite(f, \"tamper\"));",
+                        "const u = unwrapOk(a);",
+                        "const _ = unwrapSome(b);"
+                    );
+                    let all_ok = if al_truthy(&(py_ok)) {
+                        if al_truthy(&(js_ok)) {
+                            if al_truthy(&(ts_ok)) {
+                                (if al_truthy(&(rs_ok)) { (if al_truthy(&(py_txt)) { js_txt } else { None }) } else { None })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    (all_ok, if al_truthy(&(all_ok)) {
+                        ""
+                    } else {
+                        concat("monadic[py=", xar_okstr(py_ok, py_err), " js=", xar_okstr(js_ok, js_err), " ts=", xar_okstr(ts_ok, ts_err), xar_st_m_flags("rs"(rs_ok), "pyt"(py_txt), "jst"(js_txt)), "]")
+                    })
+                }
+            )
+        )
+    }
+}
+
 /// Regression suite covering all adversarial review findings (H1-H6, M1-M4, L1-L2, plus rebase/extra fixes).
 // !caps: (!io !fs !exec !try)
 pub fn xar_st_neon_adv_12(td: Val) -> Val {
     let (ok1, err1) = xar_st_neon_adv_h1_h6(td);
     let (ok2, err2) = xar_st_neon_adv_m1_l2(td);
     let (ok3, err3) = xar_st_neon_adv_extra(td);
-    let ok = (if al_truthy(&(ok1)) { (if al_truthy(&(ok2)) { ok3 } else { None }) } else { None });
+    let (ok4, err4) = xar_st_monadic_macros(td);
+    let ok = if al_truthy(&(ok1)) {
+        (if al_truthy(&(ok2)) { (if al_truthy(&(ok3)) { ok4 } else { None }) } else { None })
+    } else {
+        None
+    };
     xar_st_report(
         "neon-adv-12",
         ok,
         if al_truthy(&(ok)) {
-            "H1-H6/M1-M4/L1-L2 + TS :only/inline-alias + Go ret-typed if/ADT + Py top-let annotations ok"
+            "H1-H6/M1-M4/L1-L2 + TS :only/inline-alias + Go ret-typed if/ADT + Py top-let + monadic macros ok"
         } else {
-            concat(err1, " ", err2, " ", err3)
+            concat(err1, " ", err2, " ", err3, " ", err4)
         }
     )
 }

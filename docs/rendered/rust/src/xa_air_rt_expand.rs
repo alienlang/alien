@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 185 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 198 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -354,12 +354,17 @@ pub fn xa_air_rt_s_elim_ones(fs: Val, xs: Val) -> Val {
     }
 }
 
-/// Forgets atom x (and any derived `xa-s-sar-*-<x>` atoms when x is a slice length), keeping implied facts.
+/// Forgets derived MMIO base-alignment atoms (`xa-s-al4-<len-nm>`, `xa-s-al8-<len-nm>`) for slice length `len-nm`.
+pub fn xa_air_rt_s_elim_mmio_align(fs: Val, len_nm: Val) -> Val {
+    xa_air_rt_s_elim_ones(fs, vec![concat("xa-s-al4-", len_nm), concat("xa-s-al8-", len_nm)])
+}
+
+/// Forgets atom x (and any derived `xa-s-sar-*-<x>` and MMIO-alignment atoms when x is a slice length), keeping implied facts.
 pub fn xa_air_rt_s_elim(fs: Val, x: Val) -> Val {
     let fs1 = xa_air_rt_s_elim_one(fs, x);
     if ((x.len() >= 9) &&
         ((&x[0..9] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-s-len-")) {
-        xa_air_rt_s_elim_ones(fs1, xa_air_rt_s_sar_atoms_for(xa_air_rt_s_atoms(fs1, None), x, None))
+        xa_air_rt_s_elim_mmio_align(xa_air_rt_s_elim_ones(fs1, xa_air_rt_s_sar_atoms_for(xa_air_rt_s_atoms(fs1, None), x, None)), x)
     } else {
         fs1
     }
@@ -1476,7 +1481,7 @@ pub fn xa_air_rt_s_expr_type(x: Val, env: Val, fs: Val) -> Val {
             cons(
                 sym("i64"),
                 if al_eq(mode, sym("none")) {
-                    vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i8"), head(sl), idx]]
+                    xa_air_rt_s_emit_elided_load(1, 0, sl, nth(2, x), idx, env, fs)
                 } else {
                     vec![sym("xa-s-byte-at"), mode, head(sl), nth(1, sl), idx]
                 }
@@ -1492,7 +1497,7 @@ pub fn xa_air_rt_s_expr_type(x: Val, env: Val, fs: Val) -> Val {
             cons(
                 sym("i64"),
                 if al_eq(mode, sym("none")) {
-                    vec![sym("load"), sym("i64"), head(sl), idx]
+                    xa_air_rt_s_emit_elided_load(8, 0, sl, nth(2, x), idx, env, fs)
                 } else {
                     vec![sym("xa-s-load-u64"), mode, head(sl), nth(1, sl), idx]
                 }
@@ -1503,7 +1508,14 @@ pub fn xa_air_rt_s_expr_type(x: Val, env: Val, fs: Val) -> Val {
             let sl = xa_air_rt_s_slice(nth(1, x), env);
             let idx = xa_air_rt_s_expr(nth(2, x), sym("i64"), env, fs);
             let mode = xa_air_rt_s_check_mode(nth(2, x), sl, w, env, fs);
-            cons(sym("i64"), vec![sym("xa-s-load-w"), w, 0, mode, head(sl), nth(1, sl), idx])
+            cons(
+                sym("i64"),
+                if al_eq(mode, sym("none")) {
+                    xa_air_rt_s_emit_elided_load(w, 0, sl, nth(2, x), idx, env, fs)
+                } else {
+                    vec![sym("xa-s-load-w"), w, 0, mode, head(sl), nth(1, sl), idx]
+                }
+            )
         } else if ((al_eq(op, sym("mmio-load-u32")) || al_eq(op, sym("mmio-load-u64"))) &&
             al_truthy(&(xa_air_rt_s_form_p(x, 3)))) {
             cons(sym("i64"), xa_air_rt_s_mmio_form(x, env, fs, None))
@@ -1518,7 +1530,14 @@ pub fn xa_air_rt_s_expr_type(x: Val, env: Val, fs: Val) -> Val {
             let sl = xa_air_rt_s_slice(nth(3, x), env);
             let idx = xa_air_rt_s_expr(nth(4, x), sym("i64"), env, fs);
             let mode = xa_air_rt_s_check_mode(nth(4, x), sl, (off + w), env, fs);
-            cons(sym("i64"), vec![sym("xa-s-load-w"), w, off, mode, head(sl), nth(1, sl), idx])
+            cons(
+                sym("i64"),
+                if al_eq(mode, sym("none")) {
+                    xa_air_rt_s_emit_elided_load(w, off, sl, nth(4, x), idx, env, fs)
+                } else {
+                    vec![sym("xa-s-load-w"), w, off, mode, head(sl), nth(1, sl), idx]
+                }
+            )
         } else if (al_eq(op, sym("call-leaf")) && (xa_list_len(x) >= 2)) {
             cons(sym("i64"), xa_air_rt_s_expand_call_leaf(nth(1, x), tail(tail(x)), env, fs))
         } else if (al_truthy(&(xa_air_rt_s_unop_p(op))) && al_truthy(&(xa_air_rt_s_form_p(x, 2)))) {
@@ -1658,6 +1677,265 @@ pub fn xa_air_rt_s_if_value(c: Val, a: Val, b: Val) -> Val {
     }
 }
 
+/// Finds the tightest strictly smaller exact-equality local `root` in `fs` with `atom == root + d` (`d > 0`)
+/// such that `0 <= base-k + d <= max-off`; returns `(root . (+ base-k d))` or `(atom . base-k)`.
+pub fn xa_air_rt_s_eq_root(fs: Val, cur: Val, atom: Val, base_k: Val, max_off: Val, env: Val, best_r: Val, best_d: Val) -> Val {
+    if cur.is_none() {
+        if best_r.is_none() {
+            cons(atom, base_k)
+        } else {
+            cons(best_r, (base_k + best_d))
+        }
+    } else {
+        let f = head(cur);
+        let a = nth(0, f);
+        let b = nth(1, f);
+        let d = nth(2, f);
+        if ((a == atom) &&
+            (!(b == atom)) &&
+            (d > best_d) &&
+            al_eq(xa_sb_get_val(b, env), sym("i64")) &&
+            ((base_k + d) >= 0) &&
+            ((base_k + d) <= max_off) &&
+            al_truthy(&(xa_air_rt_s_direct_p(fs, b, atom, (0 - d))))) {
+            xa_air_rt_s_eq_root(fs, tail(cur), atom, base_k, max_off, env, b, d)
+        } else {
+            xa_air_rt_s_eq_root(fs, tail(cur), atom, base_k, max_off, env, best_r, best_d)
+        }
+    }
+}
+
+/// Splits a proven-in-bounds index expression into `('const . k)` or `(base-sym . off)` (with `0 <= off <= 65544 - w`),
+/// canonicalizing linear offsets and exact equality aliases so nearby accesses share one `l.ptr.add` base pointer.
+pub fn xa_air_rt_s_split_base_off(idx_src: Val, extra_off: Val, w: Val, env: Val, fs: Val) -> Val {
+    let l = xa_air_rt_s_lin(idx_src, env, fs);
+    if l.is_none() {
+        None
+    } else {
+        let atom = head(l);
+        let k = (tail(l) + extra_off);
+        let max_off = (65544 - w);
+        if (atom == xa_air_rt_s_zero()) {
+            if ((k >= 0) && ((k + w) <= 2147483647)) {
+                cons(sym("const"), k)
+            } else {
+                None
+            }
+        } else if al_eq(xa_sb_get_val(atom, env), sym("i64")) {
+            let rr = xa_air_rt_s_eq_root(fs, fs, atom, k, max_off, env, None, 0);
+            if ((tail(rr) >= 0) && (tail(rr) <= max_off)) {
+                cons(string_to_symbol(head(rr)), tail(rr))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Maps byte width 1/2/4/8 to its Alien-S v2 memory type symbol (`i8`/`i16`/`i32`/`i64`).
+pub fn xa_air_rt_s_mem_sym(w: Val) -> Val {
+    if (w == 1) {
+        sym("i8")
+    } else if (w == 2) {
+        sym("i16")
+    } else if (w == 4) {
+        sym("i32")
+    } else {
+        sym("i64")
+    }
+}
+
+/// Maximum unsigned value for sub-64-bit store widths 1/2/4, or -1 for u64.
+pub fn xa_air_rt_s_vmax(w: Val) -> Val {
+    if (w == 1) {
+        255
+    } else if (w == 2) {
+        65535
+    } else if (w == 4) {
+        4294967295
+    } else {
+        -1
+    }
+}
+
+/// Single-node non-recursive check that expression `e` lies in `[0, vmax]` (literals, narrow reads, linear bounds).
+pub fn xa_air_rt_s_val_atom_in_range_p(e: Val, vmax: Val, env: Val, fs: Val) -> Val {
+    if (numberp(e) && (!f64p(e))) {
+        ((e >= 0) && (e <= vmax))
+    } else if (!(xa_air_rt_s_read_span(e, env)).is_none()) {
+        let rw = nth(3, xa_air_rt_s_read_span(e, env));
+        ((rw < 8) && ((xa_air_opt_pow2_val((8 * rw), 1) - 1) <= vmax))
+    } else {
+        let l = xa_air_rt_s_lin(e, env, fs);
+        let hi = (if al_truthy(&(xa_air_rt_s_nonneg_p(fs, l))) { xa_air_rt_s_upper(e, env, fs) } else { None });
+        ((!hi.is_none()) && (hi <= vmax))
+    }
+}
+
+/// Tail-recursive worklist proving every `(expr vmax fs)` obligation in `stk` lies in `[0, vmax]` (`vmax = 2^k - 1`).
+pub fn xa_air_rt_s_val_range_loop(stk: Val, env: Val, fuel: Val) -> Val {
+    if stk.is_none() {
+        true
+    } else if (fuel <= 0) {
+        None
+    } else {
+        let it = head(stk);
+        let rest = tail(stk);
+        let e = nth(0, it);
+        let vmax = nth(1, it);
+        let fs = nth(2, it);
+        if (vmax < 0) {
+            None
+        } else if al_truthy(&(xa_air_rt_s_val_atom_in_range_p(e, vmax, env, fs))) {
+            xa_air_rt_s_val_range_loop(rest, env, al_wrap((fuel - 1)))
+        } else if (al_truthy(&(xa_air_rt_s_form_p(e, 3))) && al_eq(head(e), sym("bit-and"))) {
+            if (al_truthy(&(xa_air_rt_s_val_atom_in_range_p(nth(1, e), vmax, env, fs))) ||
+                al_truthy(&(xa_air_rt_s_val_atom_in_range_p(nth(2, e), vmax, env, fs)))) {
+                xa_air_rt_s_val_range_loop(rest, env, al_wrap((fuel - 1)))
+            } else {
+                xa_air_rt_s_val_range_loop(cons(vec![nth(2, e), vmax, fs], rest), env, al_wrap((fuel - 1)))
+            }
+        } else if (al_truthy(&(xa_air_rt_s_form_p(e, 3))) &&
+            (al_eq(head(e), sym("bit-or")) || al_eq(head(e), sym("bit-xor")))) {
+            xa_air_rt_s_val_range_loop(cons(vec![nth(1, e), vmax, fs], cons(vec![nth(2, e), vmax, fs], rest)), env, al_wrap((fuel - 1)))
+        } else if (al_truthy(&(xa_air_rt_s_form_p(e, 3))) &&
+            al_eq(head(e), sym("shr")) &&
+            numberp(nth(2, e)) &&
+            (!(f64p(nth(2, e))))) {
+            let n = al_mod((al_mod(nth(2, e), 64) + 64), 64);
+            if ((n > 0) && ((xa_air_opt_pow2_val((64 - n), 1) - 1) <= vmax)) {
+                xa_air_rt_s_val_range_loop(rest, env, al_wrap((fuel - 1)))
+            } else if ((n > 0) && (n <= 30)) {
+                let hi = (((vmax + 1) * xa_air_opt_pow2_val(n, 1)) - 1);
+                xa_air_rt_s_val_range_loop(cons(vec![nth(1, e), (if (hi > 9223372036854775807) { 9223372036854775807 } else { hi }), fs], rest), env, al_wrap((fuel - 1)))
+            } else {
+                None
+            }
+        } else if (al_truthy(&(xa_air_rt_s_form_p(e, 4))) && al_eq(head(e), sym("if"))) {
+            xa_air_rt_s_val_range_loop(cons(
+                vec![nth(2, e), vmax, xa_air_rt_s_cond_facts(nth(1, e), true, env, fs)],
+                cons(vec![nth(3, e), vmax, xa_air_rt_s_cond_facts(nth(1, e), None, env, fs)], rest)
+            ), env, al_wrap((fuel - 1)))
+        } else {
+            None
+        }
+    }
+}
+
+/// True when expression `e` is statically proven to lie in `[0, vmax]` (with `vmax = 2^k - 1`), eliding `l.ugt`.
+pub fn xa_air_rt_s_val_in_range_p(e: Val, vmax: Val, env: Val, fs: Val, fuel: Val) -> Val {
+    xa_air_rt_s_val_range_loop(vec![vec![e, vmax, fs]], env, al_wrap((fuel * 4)))
+}
+
+/// Emits a proven-in-bounds slice load, sharing `ptr+` base pointers across offsets and direct displacements for constants.
+pub fn xa_air_rt_s_emit_elided_load(w: Val, extra_off: Val, sl: Val, idx_src: Val, idx: Val, env: Val, fs: Val) -> Val {
+    let ptr = head(sl);
+    let slen = nth(1, sl);
+    let ms = xa_air_rt_s_mem_sym(w);
+    let sp = xa_air_rt_s_split_base_off(idx_src, extra_off, w, env, fs);
+    if ((!sp.is_none()) && al_eq(head(sp), sym("const"))) {
+        let ld = vec![sym("load"), ms, ptr, tail(sp)];
+        if (w == 8) {
+            ld
+        } else {
+            vec![sym("zext"), sym("i64"), ld]
+        }
+    } else if ((w == 8) && (extra_off == 0)) {
+        vec![sym("load"), sym("i64"), ptr, idx]
+    } else if ((!sp.is_none()) && (tail(sp) > 0)) {
+        vec![sym("xa-s-load-w"), w, tail(sp), sym("none"), ptr, slen, head(sp)]
+    } else if ((!sp.is_none()) && ((w == 2) || (w == 4))) {
+        vec![sym("zext"), sym("i64"), vec![sym("load"), ms, vec![sym("ptr+"), ptr, head(sp)], 0]]
+    } else if (extra_off == 0) {
+        if (w == 8) {
+            vec![sym("load"), sym("i64"), ptr, idx]
+        } else if (w == 1) {
+            vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i8"), ptr, idx]]
+        } else {
+            vec![sym("xa-s-load-w"), w, 0, sym("none"), ptr, slen, idx]
+        }
+    } else {
+        vec![sym("xa-s-load-w"), w, extra_off, sym("none"), ptr, slen, idx]
+    }
+}
+
+/// Emits a proven-in-bounds slice store, sharing `ptr+` base pointers and dropping `l.ugt` when value range is proven.
+pub fn xa_air_rt_s_emit_elided_store(w: Val, extra_off: Val, sl: Val, idx_src: Val, idx: Val, val_src: Val, val: Val, env: Val, fs: Val) -> Val {
+    let ptr = head(sl);
+    let slen = nth(1, sl);
+    let ms = xa_air_rt_s_mem_sym(w);
+    let vmax = xa_air_rt_s_vmax(w);
+    let lit_ok = ((vmax >= 0) && (numberp(val) && ((!f64p(val)) && ((val >= 0) && (val <= vmax)))));
+    let val_ok = if (w == 8) {
+        true
+    } else {
+        if al_truthy(&(lit_ok)) {
+            lit_ok
+        } else {
+            xa_air_rt_s_val_in_range_p(val_src, vmax, env, fs, 8)
+        }
+    };
+    let sp = xa_air_rt_s_split_base_off(idx_src, extra_off, w, env, fs);
+    let vform = (if (w == 8) { val } else { vec![sym("trunc"), ms, val] });
+    if (al_truthy(&(val_ok)) && (!sp.is_none()) && al_eq(head(sp), sym("const"))) {
+        vec![sym("store"), ms, ptr, tail(sp), vform]
+    } else if ((!sp.is_none()) && al_eq(head(sp), sym("const"))) {
+        if (w == 1) {
+            vec![sym("xa-s-byte-put"), sym("none"), ptr, slen, tail(sp), val]
+        } else {
+            vec![sym("xa-s-put-w"), w, 0, sym("none"), ptr, slen, tail(sp), val]
+        }
+    } else if (((w == 8) || al_truthy(&(lit_ok))) && (!sp.is_none()) && (tail(sp) > 0)) {
+        vec![sym("xa-s-put-w"), w, tail(sp), sym("none"), ptr, slen, head(sp), val]
+    } else if (al_truthy(&(val_ok)) && (!sp.is_none()) && ((tail(sp) > 0) || (w == 2) || (w == 4))) {
+        vec![sym("store"), ms, vec![sym("ptr+"), ptr, head(sp)], tail(sp), vform]
+    } else if (al_truthy(&(val_ok)) && (extra_off == 0) && ((w == 1) || (w == 8))) {
+        vec![sym("store"), ms, ptr, idx, vform]
+    } else if ((!sp.is_none()) && (tail(sp) > 0)) {
+        vec![sym("xa-s-put-w"), w, tail(sp), sym("none"), ptr, slen, head(sp), val]
+    } else if ((w == 1) && (extra_off == 0)) {
+        vec![sym("xa-s-byte-put"), sym("none"), ptr, slen, idx, val]
+    } else {
+        vec![sym("xa-s-put-w"), w, extra_off, sym("none"), ptr, slen, idx, val]
+    }
+}
+
+/// Records proven natural base alignment (`4` or `8` bytes) for slice `sl` only when `idx` is an integer literal
+/// divisible by `w` (`idx mod w == 0`, so `(base | idx) & (w-1) == 0` / `(base + idx) & (w-1) == 0` strictly implies `base mod w == 0`).
+pub fn xa_air_rt_s_add_mmio_align(sl: Val, idx: Val, w: Val, fs: Val) -> Val {
+    if (numberp(idx) && (!f64p(idx)) && (al_mod(idx, w) == 0)) {
+        let n = symbol_to_string(nth(1, sl));
+        let z = xa_air_rt_s_zero();
+        let fs1 = xa_air_rt_s_fact_add(fs, concat("xa-s-al4-", n), z, 0);
+        if (w == 8) {
+            xa_air_rt_s_fact_add(fs1, concat("xa-s-al8-", n), z, 0)
+        } else {
+            fs1
+        }
+    } else {
+        fs
+    }
+}
+
+/// True when `fs` already proves slice `sl` is naturally `w`-byte aligned and `idx` is an aligned constant offset.
+pub fn xa_air_rt_s_mmio_aligned_p(sl: Val, idx: Val, w: Val, fs: Val) -> Val {
+    if numberp(idx) {
+        if (!f64p(idx)) {
+            if (al_mod(idx, w) == 0) {
+                xa_air_rt_s_direct_p(fs, concat((if (w == 8) { "xa-s-al8-" } else { "xa-s-al4-" }), symbol_to_string(nth(1, sl))), xa_air_rt_s_zero(), 0)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Describes a checked read as (slice index span width), or nil for a different expression.
 pub fn xa_air_rt_s_read_span(e: Val, env: Val) -> Val {
     if (!pairp(e)) {
@@ -1701,14 +1979,39 @@ pub fn xa_air_rt_s_after_access(sl: Val, index: Val, span: Val, env: Val, entry:
     }
 }
 
-/// Learn only from a directly evaluated checked read, never from an unchecked or conditional subexpression.
-pub fn xa_air_rt_s_after_read(e: Val, env: Val, entry: Val, fs: Val) -> Val {
-    let span = xa_air_rt_s_read_span(e, env);
-    if span.is_none() {
+/// Worklist walk learning bounds and MMIO alignment from strictly evaluated checked reads (never into if/and/or).
+pub fn xa_air_rt_s_after_read_loop(stk: Val, env: Val, entry: Val, fs: Val) -> Val {
+    if stk.is_none() {
         fs
     } else {
-        xa_air_rt_s_after_access(xa_air_rt_s_slice(head(span), env), nth(1, span), nth(2, span), env, entry, fs)
+        let e = head(stk);
+        let rest = tail(stk);
+        let span = xa_air_rt_s_read_span(e, env);
+        if (!span.is_none()) {
+            let sl = xa_air_rt_s_slice(head(span), env);
+            let op = head(e);
+            let fs1 = xa_air_rt_s_after_access(sl, nth(1, span), nth(2, span), env, entry, fs);
+            let fs2 = (if al_eq(op, sym("mmio-load-u32")) { xa_air_rt_s_add_mmio_align(sl, nth(1, span), 4, fs1) } else { (if al_eq(op, sym("mmio-load-u64")) { xa_air_rt_s_add_mmio_align(sl, nth(1, span), 8, fs1) } else { fs1 }) });
+            xa_air_rt_s_after_read_loop(cons(nth(1, span), rest), env, entry, fs2)
+        } else if (pairp(e) && al_truthy(&(xa_air_proper_list_p(e)))) {
+            let op = head(e);
+            let n = xa_list_len(e);
+            if ((n == 2) && al_truthy(&(xa_air_rt_s_unop_p(op)))) {
+                xa_air_rt_s_after_read_loop(cons(nth(1, e), rest), env, entry, fs)
+            } else if ((n == 3) && (al_truthy(&(xa_air_rt_s_binop_p(op))) || al_truthy(&(xa_air_rt_s_shift_p(op))))) {
+                xa_air_rt_s_after_read_loop(cons(nth(1, e), cons(nth(2, e), rest)), env, entry, fs)
+            } else {
+                xa_air_rt_s_after_read_loop(rest, env, entry, fs)
+            }
+        } else {
+            xa_air_rt_s_after_read_loop(rest, env, entry, fs)
+        }
     }
+}
+
+/// Learn from strictly evaluated checked reads (and MMIO alignment), never from unchecked or conditional subexpressions.
+pub fn xa_air_rt_s_after_read(e: Val, env: Val, entry: Val, fs: Val) -> Val {
+    xa_air_rt_s_after_read_loop(vec![e], env, entry, fs)
 }
 
 /// Expands sequential let* scalar bindings left-to-right, returning (bindings env facts names).
@@ -1817,6 +2120,7 @@ pub fn xa_air_rt_s_while_fix(x: Val, env: Val, base: Val, cands: Val, brk: Val) 
 }
 
 /// Keeps the slice's raw ABI base for alignment and selects residual bounds mode from `fs`.
+/// Emits a direct volatile load when bounds and natural base+offset alignment are already proven in `fs`.
 pub fn xa_air_rt_s_mmio_form(x: Val, env: Val, fs: Val, write_p: Val) -> Val {
     let op = head(x);
     let w = (if (al_eq(op, sym("mmio-load-u32")) || al_eq(op, sym("mmio-put-u32!"))) { 4 } else { 8 });
@@ -1830,6 +2134,12 @@ pub fn xa_air_rt_s_mmio_form(x: Val, env: Val, fs: Val, write_p: Val) -> Val {
     let args = vec![cons(w, mode), head(sl), nth(1, sl), nth(3, sl), idx];
     if al_truthy(&(write_p)) {
         cons(sym("xa-s-mmio-put"), append(args, vec![xa_air_rt_s_expr(nth(3, x), sym("i64"), env, fs)]))
+    } else if (al_eq(mode, sym("none")) && al_truthy(&(xa_air_rt_s_mmio_aligned_p(sl, idx, w, fs)))) {
+        if (w == 8) {
+            vec![sym("load-vol"), sym("i64"), head(sl), idx]
+        } else {
+            vec![sym("zext"), sym("i64"), vec![sym("load-vol"), sym("i32"), head(sl), idx]]
+        }
     } else {
         cons(sym("xa-s-mmio-load"), args)
     }
@@ -1850,7 +2160,7 @@ pub fn xa_air_rt_s_stmt(x: Val, env: Val, fs: Val, brk: Val) -> Val {
             if al_eq(xa_air_rt_s_binding(v, env), sym("i64")) {
                 vec![
                     vec![sym("set!"), v, xa_air_rt_s_expr(nth(2, x), sym("i64"), env, fs)],
-                    xa_air_rt_s_assign(fs, symbol_to_string(v), nth(2, x), env),
+                    xa_air_rt_s_assign(xa_air_rt_s_after_read(nth(2, x), env, fs, fs), symbol_to_string(v), nth(2, x), env),
                     None,
                     brk
                 ]
@@ -1860,11 +2170,17 @@ pub fn xa_air_rt_s_stmt(x: Val, env: Val, fs: Val, brk: Val) -> Val {
         } else if (al_eq(op, sym("put!")) && (n == 4)) {
             let sl = xa_air_rt_s_mut_slice(nth(1, x), env);
             let idx = xa_air_rt_s_expr(nth(2, x), sym("i64"), env, fs);
-            let val = xa_air_rt_s_expr(nth(3, x), sym("i64"), env, fs);
-            let mode = xa_air_rt_s_check_mode(nth(2, x), sl, 1, env, fs);
+            let fs1 = xa_air_rt_s_after_read(nth(2, x), env, fs, fs);
+            let val = xa_air_rt_s_expr(nth(3, x), sym("i64"), env, fs1);
+            let fs2 = xa_air_rt_s_after_read(nth(3, x), env, fs1, fs1);
+            let mode = xa_air_rt_s_check_mode(nth(2, x), sl, 1, env, fs1);
             vec![
-                vec![sym("xa-s-byte-put"), mode, head(sl), nth(1, sl), idx, val],
-                xa_air_rt_s_after_access(sl, nth(2, x), 1, env, fs, fs),
+                if al_eq(mode, sym("none")) {
+                    xa_air_rt_s_emit_elided_store(1, 0, sl, nth(2, x), idx, nth(3, x), val, env, fs1)
+                } else {
+                    vec![sym("xa-s-byte-put"), mode, head(sl), nth(1, sl), idx, val]
+                },
+                xa_air_rt_s_after_access(sl, nth(2, x), 1, env, fs2, fs2),
                 None,
                 brk
             ]
@@ -1873,11 +2189,17 @@ pub fn xa_air_rt_s_stmt(x: Val, env: Val, fs: Val, brk: Val) -> Val {
             let w = (if al_eq(op, sym("put-u16!")) { 2 } else { (if al_eq(op, sym("put-u32!")) { 4 } else { 8 }) });
             let sl = xa_air_rt_s_mut_slice(nth(1, x), env);
             let idx = xa_air_rt_s_expr(nth(2, x), sym("i64"), env, fs);
-            let val = xa_air_rt_s_expr(nth(3, x), sym("i64"), env, fs);
-            let mode = xa_air_rt_s_check_mode(nth(2, x), sl, w, env, fs);
+            let fs1 = xa_air_rt_s_after_read(nth(2, x), env, fs, fs);
+            let val = xa_air_rt_s_expr(nth(3, x), sym("i64"), env, fs1);
+            let fs2 = xa_air_rt_s_after_read(nth(3, x), env, fs1, fs1);
+            let mode = xa_air_rt_s_check_mode(nth(2, x), sl, w, env, fs1);
             vec![
-                vec![sym("xa-s-put-w"), w, 0, mode, head(sl), nth(1, sl), idx, val],
-                xa_air_rt_s_after_access(sl, nth(2, x), w, env, fs, fs),
+                if al_eq(mode, sym("none")) {
+                    xa_air_rt_s_emit_elided_store(w, 0, sl, nth(2, x), idx, nth(3, x), val, env, fs1)
+                } else {
+                    vec![sym("xa-s-put-w"), w, 0, mode, head(sl), nth(1, sl), idx, val]
+                },
+                xa_air_rt_s_after_access(sl, nth(2, x), w, env, fs2, fs2),
                 None,
                 brk
             ]
@@ -1886,7 +2208,7 @@ pub fn xa_air_rt_s_stmt(x: Val, env: Val, fs: Val, brk: Val) -> Val {
             let sl = xa_air_rt_s_mut_slice(nth(1, x), env);
             vec![
                 xa_air_rt_s_mmio_form(x, env, fs, true),
-                xa_air_rt_s_after_access(sl, nth(2, x), w, env, fs, fs),
+                xa_air_rt_s_add_mmio_align(sl, nth(2, x), w, xa_air_rt_s_after_access(sl, nth(2, x), w, env, fs, fs)),
                 None,
                 brk
             ]
@@ -1907,11 +2229,17 @@ pub fn xa_air_rt_s_stmt(x: Val, env: Val, fs: Val, brk: Val) -> Val {
             let w = nth(1, fld);
             let sl = xa_air_rt_s_mut_slice(nth(3, x), env);
             let idx = xa_air_rt_s_expr(nth(4, x), sym("i64"), env, fs);
-            let val = xa_air_rt_s_expr(nth(5, x), sym("i64"), env, fs);
-            let mode = xa_air_rt_s_check_mode(nth(4, x), sl, (off + w), env, fs);
+            let fs1 = xa_air_rt_s_after_read(nth(4, x), env, fs, fs);
+            let val = xa_air_rt_s_expr(nth(5, x), sym("i64"), env, fs1);
+            let fs2 = xa_air_rt_s_after_read(nth(5, x), env, fs1, fs1);
+            let mode = xa_air_rt_s_check_mode(nth(4, x), sl, (off + w), env, fs1);
             vec![
-                vec![sym("xa-s-put-w"), w, off, mode, head(sl), nth(1, sl), idx, val],
-                xa_air_rt_s_after_access(sl, nth(4, x), (off + w), env, fs, fs),
+                if al_eq(mode, sym("none")) {
+                    xa_air_rt_s_emit_elided_store(w, off, sl, nth(4, x), idx, nth(5, x), val, env, fs1)
+                } else {
+                    vec![sym("xa-s-put-w"), w, off, mode, head(sl), nth(1, sl), idx, val]
+                },
+                xa_air_rt_s_after_access(sl, nth(4, x), (off + w), env, fs2, fs2),
                 None,
                 brk
             ]

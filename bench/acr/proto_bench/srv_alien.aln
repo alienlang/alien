@@ -1,5 +1,5 @@
 ;;; Alien ACR servers for the cross-language protocol suite (run_proto_bench.aln starts one per sample).
-;;; Usage: srv_alien -- <https|grpc-tls|grpc-tls-routes> <cert.pem> <key.pem>  |  srv_alien -- grpc-h2c[-routes]
+;;; Usage: srv_alien -- <https|https-psk|grpc-tls|grpc-tls-routes> <cert.pem> <key.pem>  |  srv_alien -- grpc-h2c[-routes]
 ;;;        srv_alien -- gen-cert <cert.pem> <key.pem>   (self-signed Ed25519 fallback when openssl is absent)
 ;;; The gRPC servers dispatch through a top-level function (grpc-server-start-dispatch-opts), which each RPC's
 ;;; fresh handler actor runs directly; the -routes modes use the route-table API, which spawns a closure over the
@@ -119,11 +119,13 @@
       ((equal mode "grpc-h2c-routes")
        (serve-forever (grpc/grpc-server-port (need "bind" (grpc/grpc-server-start 0 (routes))))))
       ((fx< (len args) 3)
-       (error "usage: srv_alien -- <https|grpc-tls|grpc-tls-routes|gen-cert> <cert.pem> <key.pem> | srv_alien -- grpc-h2c[-routes]"))
+       (error "usage: srv_alien -- <https|https-fresh|https-psk|grpc-tls|grpc-tls-routes|gen-cert> <cert.pem> <key.pem> | srv_alien -- grpc-h2c[-routes]"))
       ((equal mode "gen-cert") (gen-cert (nth 1 args) (nth 2 args)))
-      ((equal mode "https")
-       (let* ((id (load-identity (nth 1 args) (nth 2 args)))
-              (srv (http/acr-https-serve-opts 0 echo (car id) (cdr id) (map ':max-keep-alive-requests 1000000))))
+      ((or (equal mode "https") (equal mode "https-psk"))
+       (let* ((psk (equal mode "https-psk"))
+              (id (load-identity (nth 1 args) (nth 2 args)))
+              (opts (map ':max-keep-alive-requests (if psk 1 1000000) ':tls-session-tickets psk))
+              (srv (http/acr-https-serve-opts 0 echo (car id) (cdr id) opts)))
          (if (mapp srv) (serve-forever (http/acr-http-port srv)) (error "srv_alien: https bind failed"))))
       ((equal mode "grpc-tls")
        (let ((id (load-identity (nth 1 args) (nth 2 args))))

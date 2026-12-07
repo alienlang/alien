@@ -229,23 +229,31 @@
              (q (fx+ (fx* s width) i)) (z (f64+ (f64-vec-ref out q) (f64* w v))))
         (moment obs mu mode d width (fx+ i 1) x s w (f64-vec-set out q z)))))
 
-  ;; Visits all observation/state combinations, skipping exactly zero responsibilities.
-  (def- gauss-counts ((obs f64-vec) (mu f64-vec) (gamma f64-vec) (mode sym) (i i64) (end i64)
+  ;; Visits all observation/state combinations using normalized per-state weights gamma/mass to prevent underflow.
+  (def- gauss-counts ((obs f64-vec) (mu f64-vec) (gamma f64-vec) (mass f64-vec) (mode sym) (i i64) (end i64)
                       (k i64) (d i64) (width i64) (out !f64-vec)) -> !f64-vec
     (if (fx= i end) out
-      (let ((w (f64-vec-ref gamma i)))
-        (gauss-counts obs mu gamma mode (fx+ i 1) end k d width
-          (if (f64= w 0.0) out (moment obs mu mode d width 0 (fx* (fx/ i k) d) (fxmod i k) w out))))))
+      (let* ((w (f64-vec-ref gamma i)) (s (fxmod i k)) (ms (f64-vec-ref mass s)))
+        (gauss-counts obs mu gamma mass mode (fx+ i 1) end k d width
+          (if (or (f64= w 0.0) (f64= ms 0.0)) out
+            (moment obs mu mode d width 0 (fx* (fx/ i k) d) s (f64/ w ms) out))))))
 
   ;; Reduces emission statistics across sequences without introducing transitions at sequence boundaries.
-  (def- emission-counts ((xs (list Sample)) (mu f64-vec) (mode sym) (k i64) (d i64) (width i64) (out !f64-vec))
+  (def- emission-counts ((xs (list Sample)) (mu f64-vec) (mass f64-vec) (mode sym) (k i64) (d i64) (width i64) (out !f64-vec))
     -> f64-vec
     (if (null xs) out
       (let* ((s (car xs)) (obs (sample-obs s)) (gamma (chain/chainmarginals-nodes (sample-posterior s)))
              (end (f64-vec-len gamma)))
-        (emission-counts (cdr xs) mu mode k d width
+        (emission-counts (cdr xs) mu mass mode k d width
           (if (eq mode 'discrete) (category-counts (series-ids obs) gamma 0 end k d out)
-            (gauss-counts (series-rows obs) mu gamma mode 0 end k d width out))))))
+            (gauss-counts (series-rows obs) mu gamma mass mode 0 end k d width out))))))
+
+  ;; Carries previous Gaussian parameters on zero-occupancy states while preserving normalized updates.
+  (def- carry-empty ((v f64-vec) (old f64-vec) (mass f64-vec) (width i64) (i i64) (end i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i end) out
+      (let ((keep (f64= (f64-vec-ref mass (fx/ i width)) 0.0)))
+        (carry-empty v old mass width (fx+ i 1) end
+          (f64-vec-set out i (if keep (f64-vec-ref old i) (f64-vec-ref v i)))))))
 
   ;; Fits centered Gaussian moments before applying the exact spectral or diagonal floor.
   (def- (gaussian-update a) ((h PgmHmm) (xs (list Sample)) (pi f64-vec) (trans f64-vec) (floor f64) (l a))
@@ -254,10 +262,10 @@
       (if (not (fixnump d)) (r/Err "pgm: invalid Gaussian width")
         (let* ((full (eq kind 'full)) (width (if full (fx* d d) d)) (nmu (f64-vec-len old)) (nc (f64-vec-len cov))
                (mass (totals xs k 'mass (f64-vec-make k 0.0)))
-               (mu0 (emission-counts xs old 'means k d d (f64-vec-make nmu 0.0)))
-               (mu (normalize mu0 old mass t d 0 nmu (f64-vec-make nmu 0.0)))
-               (c0 (emission-counts xs mu kind k d width (f64-vec-make nc 0.0)))
-               (cc (normalize c0 cov mass t width 0 nc (f64-vec-make nc 0.0))))
+               (mu0 (emission-counts xs old mass 'means k d d (f64-vec-make nmu 0.0)))
+               (mu (carry-empty mu0 old mass d 0 nmu (f64-vec-make nmu 0.0)))
+               (c0 (emission-counts xs mu mass kind k d width (f64-vec-make nc 0.0)))
+               (cc (carry-empty c0 cov mass width 0 nc (f64-vec-make nc 0.0))))
           (match (g/gaussian-floor cc k d full floor l)
             ((r/Err why) (r/Err why))
             ((r/Ok c) (pgm-hmm-gaussian d pi trans mu c full l)))))))
@@ -271,7 +279,7 @@
       (if (not (eq (pgmhmm-kind h) 'discrete)) (gaussian-update h xs pi a1 floor l)
         (let* ((d (pgmhmm-width h)) (old (pgmhmm-table h)) (n (f64-vec-len old)))
           (if (not (fixnump d)) (r/Err "pgm: invalid symbol count")
-            (let* ((v (emission-counts xs old 'discrete k d d (f64-vec-make n 0.0)))
+            (let* ((v (emission-counts xs old pi0 'discrete k d d (f64-vec-make n 0.0)))
                    (tab (normalize v old pi0 nil d 0 n (f64-vec-make n 0.0))))
               (pgm-hmm-discrete d pi a1 tab l)))))))
 

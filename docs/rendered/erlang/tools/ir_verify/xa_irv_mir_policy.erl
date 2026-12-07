@@ -1679,7 +1679,8 @@ xav_amir_rt_arity_acr(Nm) ->
                                 end
                             end
                         end;
-                        false -> case ((Nm =:= "rt_acr_poll") orelse
+                        false -> case ((Nm =:= "rt_acr_make_ref") orelse
+                            (Nm =:= "rt_acr_poll") orelse
                             (Nm =:= "rt_acr_recv") orelse
                             (Nm =:= "rt_acr_self") orelse
                             (Nm =:= "rt_acr_sys_time_ns")) of

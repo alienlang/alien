@@ -141,7 +141,14 @@ static void w_phase_l2(Wire *w) {
             "arp reply");
     static const uint8_t other[4] = {10, 0, 2, 99};
     w_expect_drop(w, f, w_arp_frame(f, other), "arp for another address");
+    /* Truncated Ethernet and ARP frames, ARP reply (opcode 2), multicast MAC, IPv6. */
+    w_expect_drop(w, f, 1, "1-byte runt frame");
     w_expect_drop(w, f, 10, "runt frame");
+    w_expect_drop(w, f, 13, "13-byte truncated eth frame");
+    n = w_arp_frame(f, w_guest_ip);
+    w_expect_drop(w, f, 28, "truncated arp frame");
+    w_be16(f + 20, 2); /* ARP reply instead of request */
+    w_expect_drop(w, f, n, "arp reply opcode ignored");
     memcpy(f + 12, "\x86\xdd", 2);
     w_expect_drop(w, f, 60, "IPv6 ethertype");
 }
@@ -159,6 +166,51 @@ static void w_phase_udp(Wire *w) {
     w_expect_drop(w, f, w_udp_frame(f, 40000, 7, pl, 16, WF_BCAST), "broadcast UDP");
     w_expect_drop(w, f, w_udp_frame(f, 40000, 7, pl, 16, WF_LONG_TOT), "IPv4 total length past the frame");
     w_expect_drop(w, f, w_udp_frame(f, 40000, 9, pl, 16, 0), "unbound port");
+    /* Defensive IPv4/UDP header boundary drops: truncated, bad version, IHL < 5, IHL > tot,
+     * tot < IHL + 8, non-zero frag offset, non-UDP protocol, multicast MAC, UDP len < 8 / > payload. */
+    size_t fn = w_udp_frame(f, 40000, 7, pl, 16, 0);
+    w_expect_drop(w, f, 34, "truncated IPv4 frame before UDP");
+    f[0] = 0x01; f[1] = 0x00; f[2] = 0x5e; /* IPv4 multicast MAC */
+    w_expect_drop(w, f, fn, "multicast destination MAC");
+    fn = w_udp_frame(f, 40000, 7, pl, 16, 0);
+    f[14] = 0x65; /* IP version 6 inside 0x0800 (valid header checksum so version check fires) */
+    w_be16(f + 24, 0);
+    w_be16(f + 24, (uint16_t)~w_fold(w_sum(f + 14, 20, 0)));
+    w_expect_drop(w, f, fn, "IPv4 bad version");
+    fn = w_udp_frame(f, 40000, 7, pl, 16, 0);
+    f[14] = 0x44; /* IHL = 4 (< 5) */
+    w_expect_drop(w, f, fn, "IPv4 IHL < 5");
+    fn = w_udp_frame(f, 40000, 7, pl, 16, 0);
+    f[14] = 0x40; /* IHL = 0 */
+    w_expect_drop(w, f, fn, "IPv4 IHL = 0");
+    fn = w_udp_frame(f, 40000, 7, pl, 48, 0);
+    f[14] = 0x4f; /* IHL = 60 > total_len (50) with valid 60-byte header checksum */
+    w_be16(f + 16, 50);
+    w_be16(f + 24, 0);
+    w_be16(f + 24, (uint16_t)~w_fold(w_sum(f + 14, 60, 0)));
+    w_expect_drop(w, f, fn, "IPv4 IHL > total_len");
+    fn = w_udp_frame(f, 40000, 7, pl, 16, 0);
+    w_be16(f + 16, 27); /* total_len < IHL + 8 */
+    w_be16(f + 24, 0);
+    w_be16(f + 24, (uint16_t)~w_fold(w_sum(f + 14, 20, 0)));
+    w_expect_drop(w, f, fn, "IPv4 total_len < IHL + 8");
+    fn = w_udp_frame(f, 40000, 7, pl, 16, 0);
+    w_be16(f + 20, 0x0001); /* non-zero fragment offset without MF */
+    w_be16(f + 24, 0);
+    w_be16(f + 24, (uint16_t)~w_fold(w_sum(f + 14, 20, 0)));
+    w_expect_drop(w, f, fn, "IPv4 non-zero fragment offset");
+    fn = w_udp_frame(f, 40000, 7, pl, 16, 0);
+    f[23] = 6; /* TCP protocol */
+    w_be16(f + 24, 0);
+    w_be16(f + 24, (uint16_t)~w_fold(w_sum(f + 14, 20, 0)));
+    w_expect_drop(w, f, fn, "IPv4 non-UDP protocol");
+    fn = w_udp_frame(f, 40000, 7, pl, 16, WF_NO_UDP_CSUM);
+    w_be16(f + 38, 7); /* UDP len < 8 */
+    w_expect_drop(w, f, fn, "UDP len < 8");
+    w_be16(f + 38, 0); /* UDP len = 0 */
+    w_expect_drop(w, f, fn, "UDP len = 0");
+    w_be16(f + 38, 32); /* UDP len > IPv4 payload (24) */
+    w_expect_drop(w, f, fn, "UDP len > IPv4 payload");
     /* Burst: 48 requests in flight, then every reply in order. */
     for (int i = 0; i < 48; ++i) {
         pl[0] = (uint8_t)i;
@@ -190,6 +242,15 @@ static void w_phase_apps(Wire *w) {
     static const char bad[] = "HTTP/1.0 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
     W_CHECK(w_http_rt(w, "POST / HTTP/1.0\r\n\r\n", bad), "http post rejected");
     W_CHECK(w_http_rt(w, "GET /x HTTP/2.0\r\n\r\n", bad), "http version rejected");
+    W_CHECK(w_http_rt(w, "GET /x HTTP/1.", bad), "http truncated version rejected");
+    W_CHECK(w_http_rt(w, "GET /x HTTP/1.9\r\n\r\n", bad), "http bad minor version rejected");
+    W_CHECK(w_http_rt(w, "GET /x HTTP/1.0junk", bad), "http missing crlf rejected");
+    W_CHECK(w_http_rt(w, "GET  HTTP/1.0\r\n\r\n", bad), "http missing slash rejected");
+    char long_req[1100];
+    memcpy(long_req, "GET /", 5);
+    memset(long_req + 5, 'a', 1025);
+    memcpy(long_req + 1030, " HTTP/1.0\r\n\r\n", 14);
+    W_CHECK(w_http_rt(w, long_req, bad), "http overlong path rejected");
     uint64_t r = 0, h = 0xcbf29ce484222325ull;
     const uint8_t *tail;
     size_t tl;
@@ -226,9 +287,11 @@ static void w_phase(Wire *w, const char *name) {
                 "http after the capability is granted again");
     }
     w_stop(w);
+    flockfile(stdout);
     printf("WIRE phase=%s result=%s checks=%d failures=%d digest=%#018llx\n", name,
            w->failures == before ? "ok" : "fail", w->checks, w->failures - before, (unsigned long long)w->digest);
     fflush(stdout);
+    funlockfile(stdout);
 }
 
 static int cmp_u64(const void *a, const void *b) {
@@ -239,9 +302,12 @@ static void w_report(const char *name, uint64_t *s, int n) {
     qsort(s, (size_t)n, sizeof *s, cmp_u64);
     uint64_t sum = 0;
     for (int i = 0; i < n; ++i) sum += s[i];
+    flockfile(stdout);
     printf("BENCH name=%s iters=%d med_ns=%llu mean_ns=%llu p99_ns=%llu min_ns=%llu\n", name, n,
            (unsigned long long)s[n / 2], (unsigned long long)(sum / (uint64_t)n),
            (unsigned long long)s[(size_t)n * 99 / 100], (unsigned long long)s[0]);
+    fflush(stdout);
+    funlockfile(stdout);
 }
 /* Latency: `iters` dependent request/reply round trips, each timed and validated. */
 static void w_bench_lat(Wire *w, const char *name, uint16_t port, const uint8_t *pl, size_t n, size_t want, int iters) {
@@ -279,8 +345,11 @@ static void w_bench_tput(Wire *w, int total, int win) {
         ++got;
     }
     uint64_t dt = w_now_ns() - t0;
+    flockfile(stdout);
     printf("BENCH name=udp_tput_64 frames=%d window=%d ns=%llu pps=%llu\n", total, win, (unsigned long long)dt,
            (unsigned long long)((uint64_t)total * 1000000000ull / (dt ? dt : 1)));
+    fflush(stdout);
+    funlockfile(stdout);
 }
 static void w_bench(Wire *w) {
     uint8_t pl[1472], rpc[64];

@@ -41,11 +41,11 @@
  },
  "provenance": {
   "date_utc": "2026-12-06T18:38:21Z",
-  "git_commit": "3c1d0b3d5",
+  "git_commit": "131d531b4",
   "generated_by": "bench/ml/bench_a100_vit_models.py --mode merge",
   "script_sha256": {
    "bench_a100_vit_models.py": "7bfe3d905f012b4a7a8193a70468aebf9135765c0c9d630261a1d4bf25c2c60c",
-   "bench_a100_vit_models.aln": "6f5ee090a480c18ec04569f4bd28e705828ca86c1f18573800bb8780bc2f64c1"
+   "bench_a100_vit_models.aln": "5b1edf0d2121a4e07af039a3436f61d0acec88a3c73741f224dad5d8aa1b3d40"
   },
   "versions": {
    "alien_ml": {},

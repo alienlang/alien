@@ -52,13 +52,13 @@
       (cons start (range-i64 (fx+ start 1) end))))
 
   ;; Maps function f over a list in order.
-  (def- map-list-loop ((f (fn (any) any)) (xs (list any)) (acc (list any))) -> (list any)
+  (def- (map-list-loop !e) ((f (fn (any) any !e)) (xs (list any)) (acc (list any))) -> (list any) !e
     (if (null xs)
       (reverse acc)
       (map-list-loop f (cdr xs) (cons (funcall f (car xs)) acc))))
 
   ;; Maps function f over a list.
-  (def map-list ((f (fn (any) any)) (xs (list any))) -> (list any)
+  (def (map-list !e) ((f (fn (any) any !e)) (xs (list any))) -> (list any) !e
     (map-list-loop f xs nil))
 
   ;; Applies a single matmul epilogue op to register expression cur-e at (g-row, g-col).

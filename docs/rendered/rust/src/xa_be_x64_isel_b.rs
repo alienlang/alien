@@ -3218,17 +3218,29 @@ pub fn xa_be_x64_lower_inst_op_lb(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st
             let __th_4 = xa_be_x64_wrap_reg_width(r_d, "i32", true, __th_3);
             xa_be_x64_store_gpr(d0_xloc, r_d, __th_4)
         } else {
-            let __th_1 = st;
-            let __th_2 = xa_be_x64_emit(vec![3, 5, tmp0, t0], __th_1);
-            let __th_3 = xa_be_x64_load_op_gpr(head(args), r_d, loc_map, vmap, fr, None, data_map, __th_2);
-            let __th_4 = xa_be_x64_emit(vec![1, t0, r_d], __th_3);
-            let __th_5 = xa_be_x64_emit(vec![138, t0], __th_4);
-            let __th_6 = xa_be_x64_emit(vec![34, t0, 32], __th_5);
-            let __th_7 = xa_be_x64_emit(vec![35, r_d, 32], __th_6);
-            let __th_8 = xa_be_x64_emit(vec![138, r_d], __th_7);
-            let __th_9 = xa_be_x64_emit(vec![25, r_d, t0], __th_8);
-            let __th_10 = xa_be_x64_emit(vec![2, t0, 5, tmp0], __th_9);
-            xa_be_x64_store_gpr(d0_xloc, r_d, __th_10)
+            if (!(r_d == 11)) {
+                let __th_1 = st;
+                let __th_2 = xa_be_x64_load_op_gpr(head(args), r_d, loc_map, vmap, fr, None, data_map, __th_1);
+                let __th_3 = xa_be_x64_emit(vec![1, 11, r_d], __th_2);
+                let __th_4 = xa_be_x64_emit(vec![138, 11], __th_3);
+                let __th_5 = xa_be_x64_emit(vec![34, 11, 32], __th_4);
+                let __th_6 = xa_be_x64_emit(vec![35, r_d, 32], __th_5);
+                let __th_7 = xa_be_x64_emit(vec![138, r_d], __th_6);
+                let __th_8 = xa_be_x64_emit(vec![25, r_d, 11], __th_7);
+                xa_be_x64_store_gpr(d0_xloc, r_d, __th_8)
+            } else {
+                let __th_1 = st;
+                let __th_2 = xa_be_x64_emit(vec![3, 5, tmp0, t0], __th_1);
+                let __th_3 = xa_be_x64_load_op_gpr(head(args), r_d, loc_map, vmap, fr, None, data_map, __th_2);
+                let __th_4 = xa_be_x64_emit(vec![1, t0, r_d], __th_3);
+                let __th_5 = xa_be_x64_emit(vec![138, t0], __th_4);
+                let __th_6 = xa_be_x64_emit(vec![34, t0, 32], __th_5);
+                let __th_7 = xa_be_x64_emit(vec![35, r_d, 32], __th_6);
+                let __th_8 = xa_be_x64_emit(vec![138, r_d], __th_7);
+                let __th_9 = xa_be_x64_emit(vec![25, r_d, t0], __th_8);
+                let __th_10 = xa_be_x64_emit(vec![2, t0, 5, tmp0], __th_9);
+                xa_be_x64_store_gpr(d0_xloc, r_d, __th_10)
+            }
         }
     } else {
         panic!("{}", concat("Unsupported AIR-L instruction in xa_be_x64: ", opstr));

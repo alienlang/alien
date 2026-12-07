@@ -4,7 +4,8 @@
 ;;; subspace) via deterministic k-means++ and Lloyd's iterations with centered, power-of-two-scaled f32
 ;;; slabs and exact f64 argmin verification (zero wrong codes on offset-dominated or tiny-scale data),
 ;;; compresses D-dim vectors (D % M == 0) to compact M-byte codes, scans codes via native u8-vec-adc-rows with
-;;; exact f64 lookup tables, reranks survivors in exact f64, and provides residual IVF-PQ over CSR lists.
+;;; exact f64 lookup tables (M = 16 batches through an exact early-abandon scan), reranks survivors in exact f64,
+;;; and provides residual IVF-PQ over CSR lists.
 ;;; PqIndex and IvfPqIndex are opaque (validated builders only).
 
 (module exp.ann_pq
@@ -780,6 +781,54 @@
           ((or (fx= n 0) (not (h/ann-in-range? id 0 (fx- n 1)))) (res/Err "pq: id out of range"))
           (t (res/Ok (adc-dist-loop (pqindex-codes idx) lut (h/ann-fix id) m 0 0.0)))))))
 
+  ;; LUT entry of subspace j (a literal) for code byte c of a 16-byte row.
+  (defmacro adc16-lu (lut j c)
+    `(f64-vec-ref ,lut (fx+ ,(* 256 j) ,c)))
+
+  ;; Sum of the LUT entries of subspaces j and j + 4 (j a literal) for bytes k of the little-endian code words w, w4.
+  (defmacro adc16-pair (lut j w w4 k)
+    `(f64+ (adc16-lu ,lut ,j (fxand (fxshr ,w ,(* 8 k)) 255)) (adc16-lu ,lut ,(+ j 4) (fxand (fxshr ,w4 ,(* 8 k)) 255))))
+
+  ;; Early-abandon ADC scan of the 16-byte code rows at bytes rp, rp + 16, .. below re of cs (the code rows as one
+  ;; string, read four bytes per load) into beam b of s. Every LUT entry is a sum of squares (never negative), so the
+  ;; 8-subspace partial sum, rounded in the same order as u8-vec-adc-rows' four interleaved sums, is a lower bound
+  ;; of its distance; t1 is the worst kept key once the beam is full (+inf before), so a row whose bound exceeds t1
+  ;; can never be admitted and is skipped. The rest merge one at a time, so the beam ends exactly as with the
+  ;; chunked builtin scan.
+  (def- adc16-scan ((s !f64-vec) (cs str) (lut &f64-vec) (b i64) (ei i32-vec) (eu u8-vec) (rp i64) (re i64) (t1 f64))
+      -> !f64-vec
+    (if (fx>= rp re)
+      s
+      (let* ((w0 (bytes-u32-at cs rp))
+             (w1 (bytes-u32-at cs (fx+ rp 4)))
+             (a0 (adc16-pair lut 0 w0 w1 0))
+             (a1 (adc16-pair lut 1 w0 w1 1))
+             (a2 (adc16-pair lut 2 w0 w1 2))
+             (a3 (adc16-pair lut 3 w0 w1 3)))
+        (if (f64< t1 (f64+ (f64+ a0 a1) (f64+ a2 a3)))
+          (adc16-scan s cs lut b ei eu (fx+ rp 16) re t1)
+          (adc16-rest s cs lut b ei eu rp re t1 a0 a1 a2 a3)))))
+
+  ;; Subspaces 8 .. 15 of adc16-scan's row at byte rp: merges the exact distance ((s0 + s1) + (s2 + s3), sj summing
+  ;; subspaces j, j + 4, j + 8, j + 12 in order) unless the beam is full and it is not below t1, then refreshes t1.
+  (def- adc16-rest ((s !f64-vec) (cs str) (lut &f64-vec) (b i64) (ei i32-vec) (eu u8-vec) (rp i64) (re i64) (t1 f64)
+                    (a0 f64) (a1 f64) (a2 f64) (a3 f64)) -> !f64-vec
+    (let* ((w2 (bytes-u32-at cs (fx+ rp 8)))
+           (w3 (bytes-u32-at cs (fx+ rp 12)))
+           (s0 (f64+ (f64+ a0 (adc16-lu lut 8 (fxand w2 255))) (adc16-lu lut 12 (fxand w3 255))))
+           (s1 (f64+ (f64+ a1 (adc16-lu lut 9 (fxand (fxshr w2 8) 255))) (adc16-lu lut 13 (fxand (fxshr w3 8) 255))))
+           (s2 (f64+ (f64+ a2 (adc16-lu lut 10 (fxand (fxshr w2 16) 255))) (adc16-lu lut 14 (fxand (fxshr w3 16) 255))))
+           (s3 (f64+ (f64+ a3 (adc16-lu lut 11 (fxshr w2 24))) (adc16-lu lut 15 (fxshr w3 24))))
+           (d (f64+ (f64+ s0 s1) (f64+ s2 s3))))
+      (if (and (not (f64< (f64-vec-ref s (fx+ b 3)) (f64-vec-ref s b))) (not (f64< d t1)))
+        (adc16-scan s cs lut b ei eu (fx+ rp 16) re t1)
+        (let* (((sm !f64-vec) (f64-beam-merge (f64-vec-set s 0 d) 0 ei (fxshr rp 4) 1 b eu))
+               (nt (if (f64< (f64-vec-ref sm (fx+ b 3)) (f64-vec-ref sm b)) (adc16-inf) (f64-vec-ref sm (fx+ b 4)))))
+          (adc16-scan sm cs lut b ei eu (fx+ rp 16) re nt)))))
+
+  ;; Positive infinity: the admission bound of adc16-scan while its beam is still filling.
+  (def- adc16-inf () -> f64 (f64/ 1.0 0.0))
+
   ;; Scans PQ code rows [start..end) using native u8-vec-adc-rows in L1-sized chunks, merging into beam b.
   (def- scan-adc-range! ((s !f64-vec) (codes u8-vec) (m i64) (lut f64-vec) (ids i32-vec)
                          (start i64) (end i64) (b i64) (eu u8-vec)) -> !f64-vec
@@ -867,43 +916,49 @@
   ;; Extracts ADC hits from affine scratch s and tail-calls back into pq-batch-loop (zero scratch allocs).
   (def- pq-batch-extract ((s !f64-vec) (lut !f64-vec) (idx PqIndex) (queries f32-vec)
                           (i i64) (nq i64) (d i64) (ki i64) (cand i64) (do-rerank bool)
-                          (ei i32-vec) (eu u8-vec) (j i64) (hacc (list h/AnnHit))
+                          (ei i32-vec) (eu u8-vec) (cs str) (j i64) (hacc (list h/AnnHit))
                           (acc (list (vec h/AnnHit)))) -> (list (vec h/AnnHit))
     (let ((lim (if do-rerank cand ki)))
       (if (fx>= j lim)
         (let* ((sorted (h/ann-sort-hits hacc))
                (final (if do-rerank (take-top-hits sorted 0 (imin ki (len sorted)) nil) sorted)))
-          (pq-batch-loop s lut idx queries (fx+ i 1) nq d ki cand do-rerank ei eu (cons final acc)))
+          (pq-batch-loop s lut idx queries (fx+ i 1) nq d ki cand do-rerank ei eu cs (cons final acc)))
         (let ((v (f64-vec-ref s (fx+ (adc-beam) (fx+ 4 (fx* 2 j))))))
           (if (not (f64< v 1.0e299))
             (let* ((sorted (h/ann-sort-hits hacc))
                    (final (if do-rerank (take-top-hits sorted 0 (imin ki (len sorted)) nil) sorted)))
-              (pq-batch-loop s lut idx queries (fx+ i 1) nq d ki cand do-rerank ei eu (cons final acc)))
+              (pq-batch-loop s lut idx queries (fx+ i 1) nq d ki cand do-rerank ei eu cs (cons final acc)))
             (let* ((id (f64->int (f64-vec-ref s (fx+ (adc-beam) (fx+ 5 (fx* 2 j))))))
                    (dist (if do-rerank
                            (h/ann-exact-l2-at queries (fx* i d) (pqindex-raw-slab idx) (fx* id d) 0 d 0.0)
                            v)))
-              (pq-batch-extract s lut idx queries i nq d ki cand do-rerank ei eu
+              (pq-batch-extract s lut idx queries i nq d ki cand do-rerank ei eu cs
                 (fx+ j 1) (cons (h/make-annhit id dist) hacc) acc)))))))
 
-  ;; Scans code rows [start..n) into beam b while preserving affine ownership of both scratch s and lut.
+  ;; Scans code rows [start..n) into beam b while preserving affine ownership of both scratch s and lut: 16-byte rows
+  ;; through the early-abandon adc16-scan over the code string cs, other widths through chunked u8-vec-adc-rows.
   (def- pq-batch-scan ((s !f64-vec) (lut !f64-vec) (idx PqIndex) (queries f32-vec)
                        (i i64) (nq i64) (d i64) (ki i64) (cand i64) (do-rerank bool)
-                       (start i64) (n i64) (m i64) (ei i32-vec) (eu u8-vec)
+                       (start i64) (n i64) (m i64) (ei i32-vec) (eu u8-vec) (cs str)
                        (acc (list (vec h/AnnHit)))) -> (list (vec h/AnnHit))
-    (if (fx>= start n)
-      (let* (((s2 !f64-vec) (f64-beam-sort s (adc-beam) cand)))
-        (pq-batch-extract s2 lut idx queries i nq d ki cand do-rerank ei eu 0 nil acc))
-      (let* ((cnt (imin (adc-chunk) (fx- n start)))
-             ((s1 !f64-vec) (u8-vec-adc-rows (pqindex-codes idx) m lut start cnt s))
-             ((s2 !f64-vec) (f64-beam-merge s1 0 ei start cnt (adc-beam) eu)))
-        (pq-batch-scan s2 lut idx queries i nq d ki cand do-rerank
-          (fx+ start cnt) n m ei eu acc))))
+    (cond
+      ((fx>= start n)
+       (let* (((s2 !f64-vec) (f64-beam-sort s (adc-beam) cand)))
+         (pq-batch-extract s2 lut idx queries i nq d ki cand do-rerank ei eu cs 0 nil acc)))
+      ((fx= m 16)
+       (let (((s1 !f64-vec) (adc16-scan s cs lut (adc-beam) ei eu (fx* start 16) (fx* n 16) (adc16-inf))))
+         (pq-batch-scan s1 lut idx queries i nq d ki cand do-rerank n n m ei eu cs acc)))
+      (t
+       (let* ((cnt (imin (adc-chunk) (fx- n start)))
+              ((s1 !f64-vec) (u8-vec-adc-rows (pqindex-codes idx) m lut start cnt s))
+              ((s2 !f64-vec) (f64-beam-merge s1 0 ei start cnt (adc-beam) eu)))
+         (pq-batch-scan s2 lut idx queries i nq d ki cand do-rerank
+           (fx+ start cnt) n m ei eu cs acc)))))
 
   ;; Runs a batch of PQ queries reusing one affine scratch s and one affine LUT across all queries.
   (def- pq-batch-loop ((s !f64-vec) (lut !f64-vec) (idx PqIndex) (queries f32-vec)
                        (i i64) (nq i64) (d i64) (ki i64) (cand i64) (do-rerank bool)
-                       (ei i32-vec) (eu u8-vec) (acc (list (vec h/AnnHit)))) -> (list (vec h/AnnHit))
+                       (ei i32-vec) (eu u8-vec) (cs str) (acc (list (vec h/AnnHit)))) -> (list (vec h/AnnHit))
     (if (fx>= i nq)
       (reverse acc)
       (let* ((n (h/ann-fix (pqindex-n idx)))
@@ -911,7 +966,7 @@
              ((lut1 !f64-vec) (fill-lut-f32! queries (fx* i d) (pqindex-centroids idx) m
                                 (h/ann-fix (pqindex-dsub idx)) (h/ann-fix (pqindex-ksub idx)) 0 0 lut))
              ((s0 !f64-vec) (f64-beam-reset s (adc-beam) cand 0)))
-        (pq-batch-scan s0 lut1 idx queries i nq d ki cand do-rerank 0 n m ei eu acc))))
+        (pq-batch-scan s0 lut1 idx queries i nq d ki cand do-rerank 0 n m ei eu cs acc))))
 
   ;; Builds nq empty hit vectors for empty-index batch queries.
   (def- empty-pq-batch ((nq i64) (acc (list (vec h/AnnHit)))) -> (vec (vec h/AnnHit))
@@ -953,7 +1008,8 @@
                      (res/Ok (apply vec
                                (pq-batch-loop (f64-vec-make slanes 0.0) (f64-vec-make (fx* m 256) 0.0)
                                  idx queries 0 nq d ki cand (fx> rk 0)
-                                 (i32-vec-make 0 0) (u8-vec-make 0 0) nil))))))))))))))
+                                 (i32-vec-make 0 0) (u8-vec-make 0 0)
+                                 (if (fx= m 16) (bytes-from-tvec (pqindex-codes idx) 0 (fx* n 16)) "") nil))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. IVF-PQ (coarse k-means inverted file + residual PQ encoding)
