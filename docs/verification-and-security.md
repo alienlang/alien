@@ -307,7 +307,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative compiler-refutation fixtures `*_neg_*.lean`), **71** Lean 4 proof files prove **5,892 public / 6,943 total theorems** with **`0 sorry`** and **`0 axiom`**. Totals include private helpers. `make verify` runs the core suites and live compiler gates together with `make verify-acr`, `make verify-ml`, `make verify-crypto-lean`, `make verify-crypto`, `make verify-mvc`, `make verify-wave6`, and `make verify-wave7`:
+Across `bench/verify/**/*.lean` (excluding negative compiler-refutation fixtures `*_neg_*.lean`), **71** Lean 4 proof files prove **5,897 public / 6,961 total theorems** with **`0 sorry`** and **`0 axiom`**. Totals include private helpers. `make verify` runs the core suites and live compiler gates together with `make verify-acr`, `make verify-ml`, `make verify-crypto-lean`, `make verify-crypto`, `make verify-mvc`, `make verify-wave6`, and `make verify-wave7`:
 
 | Subsystem | Directory / Files | Files | Public Theorems | Total Theorems | Make Target / Notes |
 |---|---|---:|---:|---:|---|
@@ -320,10 +320,10 @@ Across `bench/verify/**/*.lean` (excluding negative compiler-refutation fixtures
 | **AlienMVC Safety** | [`bench/verify/mvc/AlienMvcSafety.lean`](../bench/verify/mvc/AlienMvcSafety.lean) | 1 | 143 | 143 | `make verify-mvc` (also run by `make verify`) |
 | **AlienDB Safety** | [`bench/verify/db/AlienDbSafety.lean`](../bench/verify/db/AlienDbSafety.lean) | 1 | 306 | 425 | `run_verify.aln --verify-acr-file` (+ 10 extracted contracts via `--verify`) |
 | **AlienDW Optimizer** | [`bench/verify/dw/DwOptProofs.lean`](../bench/verify/dw/DwOptProofs.lean) | 1 | 134 | 138 | `run_verify.aln --verify-acr-file` (132 `#print axioms`-audited) |
-| **AlienOS Layer-0 Microkernel** | [`bench/verify/os/`](../bench/verify/os/) (`AlienOSModel`, `CapProofs`, `FrameProofs`, `IpcProofs`, `KernelInvariants`, `MovePageProofs`) | 6 | 204 | 330 | `make verify-os` (see [AlienOS Formal Verification](ALIEN-OS-FORMAL.md)) |
+| **AlienOS Layer-0 Microkernel** | [`bench/verify/os/`](../bench/verify/os/) (`AlienOSModel`, `CapProofs`, `FrameProofs`, `IpcProofs`, `KernelInvariants`, `MovePageProofs`) | 6 | 209 | 348 | `make verify-os` (see [AlienOS Formal Verification](ALIEN-OS-FORMAL.md)) |
 | **AlienOS Extracted Code & SMP** | [`bench/verify/os/extract/`](../bench/verify/os/extract/) (`ExtractedS1`, `S1RefinementProofs`, `ConcurrentSmpProofs`) | 3 | 178 | 178 | `make verify-os-extract` (see [AlienOS Extracted-Code & SMP Proofs](ALIEN-OS-FORMAL-EXTRACT.md)) |
 | **AlienPrivacy** | [`bench/verify/privacy/`](../bench/verify/privacy/) (`AlienPicPrivacyCert`, `PrivacyPolicyExtracted`, `PrivacySafety`) | 3 | 170 | 196 | `run_verify.aln --verify-acr-file` (see [Verified Privacy Guide](ALIEN-PRIVACY-GUIDE.md)) |
-| **Total** | `bench/verify/**/*.lean` | **71** | **5,892** | **6,943** | **`0 sorry`, `0 axiom`** |
+| **Total** | `bench/verify/**/*.lean` | **71** | **5,897** | **6,961** | **`0 sorry`, `0 axiom`** |
 
 **Wave 7 web proofs.** [`AlienWebWave7Safety.lean`](../bench/verify/web/AlienWebWave7Safety.lean) covers BREACH-aware compression and conditional responses, GCRA rate limits, bounded S3-FIFO cache eviction and canonical cache keys, and OpenAPI secret exclusion. The cache invariant is proved by induction over get, put and namespace purge, including the states left by a busy put. These are proofs about the logical models, not runtime allocation or actor mailboxes. `make verify-wave7` checks the pinned model prefix, required theorem names, the generated vectors (included in the public count), and every public theorem's axiom report.
 

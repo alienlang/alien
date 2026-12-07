@@ -6,7 +6,7 @@
 ;;;   2. Pure static audit on every .lean file: zero sorry/admit/axiom/native_decide/bv_decide/meta/macro/
 ;;;      guillemet escape hatches, strict local-module + Init import allowlist, zero em dashes, exact inventory.
 ;;;      The audited counts must match the formal guide, OS design/API/example docs, and the broader
-;;;      proof summaries (`doc-count-claims`). Implementation fragments for T19..T30 must still appear
+;;;      proof summaries (`doc-count-claims`). Implementation fragments for T19..T34 must still appear
 ;;;      in the leaf, hardware, SDK, or reference-kernel source (`model-anchors`).
 ;;;   3. Canonical `run_verify.aln --scan-lean-file` on all 6 modules + `--verify-native` on os_spec_extract.aln.
 ;;;   4. With `lean` on PATH: builds all 6 modules in dependency order with `lean -DwarningAsError=true` into
@@ -38,12 +38,12 @@
         "dbg_trace" "Macro.trace" "unreachable" "panic" "implemented_by" "extern" "attribute" "set_option"))
 
 ;; Pin the public audit size and the complete source inventory, including private helpers.
-(def- expected-public-theorems () -> i64 204)
+(def- expected-public-theorems () -> i64 209)
 
 ;; The count includes private helpers but excludes the separately extracted contracts.
-(def- expected-total-theorems () -> i64 330)
+(def- expected-total-theorems () -> i64 348)
 
-;; Require all 30 headline invariants in the public `#print axioms` inventory, including T27..T30.
+;; Require all 34 headline invariants in the public `#print axioms` inventory, including T31..T34.
 (def- required-headline-theorems () -> (list str)
   (list "cap_derive_monotonic"
         "cap_revoke_epoch_monotonic_no_aba"
@@ -74,11 +74,15 @@
         "borrowed_derive_revoke_noninterference"
         "vnet_dma_exclusion_reset_latching"
         "kvm_io_policy_hybrid_partition_sound"
-        "snapshot_delegation_forest_epochs_sound"))
+        "snapshot_delegation_forest_epochs_sound"
+        "vfs_canonical_fold_commit_sound"
+        "service_endpoint_replay_isolation"
+        "elf64_pre_kvm_entry_page_sound"
+        "k4_io_payload_entry_flags_sound"))
 
 ;; Require concrete accepted and rejected executions in addition to general results.
 (def- required-witnesses () -> (list str)
-  (list "wave14_nonvacuity_witness" "wave16_nonvacuity_witness"))
+  (list "wave14_nonvacuity_witness" "wave16_nonvacuity_witness" "wave18_nonvacuity_witness"))
 
 ;; Prevent duplicate inventory entries from satisfying the headline count.
 (def- unique-names-p ((names (list str))) -> bool
@@ -690,12 +694,14 @@
     (let ((c (car claims)))
       (claim-texts (cdr claims) (put acc (at c 0) (cat (get-or acc (at c 0) "") " " (at c 1)))))))
 
-;; The drift check accepts documents stating the current counts and flags every claim of stale ones.
+;; Accept the current inventory and reject both a stale inventory and a headline-only lag.
 (def- doc-count-self-test () -> bool
-  (let ((claims (doc-count-claims (expected-public-theorems) (expected-total-theorems) 6 30)))
+  (let* ((npub (expected-public-theorems)) (ntot (expected-total-theorems))
+         (claims (doc-count-claims npub ntot 6 34)))
     (and (null (doc-count-errs claims (claim-texts claims (map)) nil))
-         (fx= (length (doc-count-errs claims (claim-texts (doc-count-claims 199 311 6 26) (map)) nil))
-              (length claims)))))
+         (fx= (length (doc-count-errs claims (claim-texts (doc-count-claims 204 330 6 30) (map)) nil))
+              (length claims))
+         (fx= (length (doc-count-errs claims (claim-texts (doc-count-claims npub ntot 6 30) (map)) nil)) 4))))
 
 ;; Read every claimed document once; a missing file reads as "" and so fails its claims.
 (def- read-claim-docs ((claims (list (vec str))) (acc (map str str))) -> (map str str) (!fs-ro !try)
@@ -971,15 +977,117 @@
           (vec k "(if (fx= epoch next) (put obj \"active\" (json/json-false)) (put obj \"epoch\" next))")
           (vec k "(c1 (put (put c \"active\" (json/json-false)) \"slot_epoch\" next-ep))"))))
 
+;; Pin T31's byte rules, host fold index for leaves and ancestors, and commit guards.
+(def- canonical-host-anchors () -> (list (vec str))
+  (let ((vfs "lib/os_vfs.aln") (host "lib/os_host.aln") (fs "lib/fs_safe.aln"))
+    (list (vec vfs "(and (fx> size 0) (or (fx= dots 0) (fx> size 2)))")
+          (vec vfs "(if (fx>= i n) (if (seg-end-ok-p size dots) last-sl -1)")
+          (vec vfs "(if (and (fx< depth 32) (seg-end-ok-p size dots)) (segs-scan p (fx+ i 1) n (fx+ depth 1) 0 1 i) -1)")
+          (vec vfs "((and (fx< size 255) (fx>= b 32) (fx<= b 126) (not (fx= b 92))) (segs-scan p (fx+ i 1) n depth (fx+ size 1) (if (and (fx= dots 1) (fx= b 46)) 1 0) last-sl))")
+          (vec vfs "(and (stringp p) (fx>= (len p) 1) (fx<= (len p) 1024) (fx= (byte p 0) 47) (or (fx= (len p) 1) (fx>= (segs-scan p 1 (len p) 1 0 1 0) 0)))")
+          (vec vfs "(and (stringp r) (fx>= (len r) 1) (fx<= (len r) 1024) (not (fx= (byte r 0) 47)) (fx>= (segs-scan r 0 (len r) 1 0 1 0) 0))")
+          (vec host "(def- fold ((x str)) -> str (string-downcase x))")
+          (vec host "(slash (string-find rel \"/\" start)) (p (if (fx< slash 0) rel (sub rel 0 slash)))")
+          (vec host "(key (fold p)) (prev (get-or seen key nil))) (if (and prev (not (equal prev p))) nil")
+          (vec host "(let ((next (if prev seen (put seen key p)))) (if (fx< slash 0) next (record-fold-path rel (fx+ slash 1) next)))")
+          (vec host "(if (null next) (vec nil (map) (list \"ERR_PATH: case-fold collision in host tree\"))")
+          (vec host "(if (equal dir \"/\") (cat dir rel) (cat dir \"/\" rel))")
+          (vec host "(cond ((not (and (car rc) (equal root (cdr rc)) (sh/dir-p root))) \"canonical root changed\") ((not (v/os-vfs-rel-p rel)) \"non-canonical relative path\") ((has-hidden-segment-p ss) \"hidden path segment\")")
+          (vec host "(and (not (null ss)) (or (s/starts-with (car ss) \".\") (has-hidden-segment-p (cdr ss))))")
+          (vec host "((alias-loop ents name (fold name)) \"case-fold alias of an existing entry\")")
+          (vec host "(let ((st (sys-lstat p))) (cond ((null st) \"\") ((not (null (cdr ss))) (if (fx= (fxand (nth 2 st) 61440) 16384)")
+          (vec host "((not (fx= (fxand (nth 2 st) 61440) 32768)) \"target is not a regular file\") ((not was-loaded) \"target exists on the host but was not loaded\") ((fx> (nth 0 st) 65536) \"target now exceeds the host byte quota\")")
+          (vec host "(cond ((fx> (len text) 65536) (cat \"ERR_SIZE: \" rel \": content exceeds 64 KiB\")) ((not (equal te \"\"))")
+          (vec host "(t (let ((again (check-path root rel was-loaded)) (tc (fsafe/resolve-canonical root rel)))")
+          (vec host "((not (car tc)) (cat \"ERR_PATH: \" rel \": \" (cdr tc))) ((not (equal (cdr tc) (host-child root rel))) (cat \"ERR_PATH: \" rel \": resolves through a link\")) ((sh/write-atomic (cdr tc) text 420)")
+          (vec fs "((within-p (stk-path (rv-stk tv) (rv-pend tv)) cws) tv)"))))
+
+;; Pin T32's global latest ID, endpoint lookups, and bounded reply FIFO.
+(def- service-replay-anchors () -> (list (vec str))
+  (let ((svc "lib/os_service.aln"))
+    (list (vec svc "(map \"booted\" nil \"latched\" nil \"last_req_id\" -1 \"last_req_text\" \"\" \"responses\" (map) \"order\" (vec)")
+          (vec svc "((order (y/os-vec-push (get svc \"order\") id)) (evict (fx> (len order) 64))")
+          (vec svc "(resps (put (if evict (del (get svc \"responses\") (str (at order 0))) (get svc \"responses\")) (str id) (map \"endpoint\" endpoint \"ok\" ok \"json\" resp)))")
+          (vec svc "(put (put svc \"responses\" resps) \"order\" (if evict (r/ref-vec-drop-first order) order))")
+          (vec svc "(base (put (put svc \"last_req_id\" id) \"last_req_text\" text)) (r (run-op base (at d 2) (at d 3) (at d 4)))")
+          (vec svc "(vec (if (car resp) (store (at r 0) id endpoint ok (cdr resp)) (store base id endpoint nil")
+          (vec svc "(cond ((not (os-service-booted-p svc)) (vec svc -5)) ((fx> (len text) 524288) (vec svc -3))")
+          (vec svc "((and (fx>= last 0) (equal text (get svc \"last_req_text\"))) (vec svc (if (endpoint-response svc last endpoint) last -4)))")
+          (vec svc "(cond ((not (at d 0)) (vec svc -1)) ((fx= (at d 1) last) (vec svc -4)) ((fx< (at d 1) last) (vec svc -2)) (t (exec-decoded svc endpoint text d)))")
+          (vec svc "(let ((e (get-or (get svc \"responses\") (str id) nil))) (if (and (mapp e) (equal (get e \"endpoint\") endpoint)) e nil))")
+          (vec svc "(if (null e) (vec -2 \"\") (vec 0 (get e \"json\")))"))))
+
+;; Pin T33's pre-KVM loader order and the checked alignment, span, and entry guards.
+(def- pre-kvm-elf-anchors () -> (list (vec str))
+  (let ((k4 "bench/alien_os/density/kvm_host.c") (abi "bench/alien_os/density/kvm_abi.h")
+        (boot "examples/alien_os/boot_x64/kvm_boot_elf.h"))
+    (list (vec k4 "const bool elf_ok = opts->kernel_path ? k4_elf_load_file(opts->kernel_path, &g->img, &elf_err) : k4_elf_load_embedded(&g->img, &elf_err); if (!elf_ok) { fprintf(stderr, \"kvm_host: cannot load ELF64 guest kernel: %s\\n\", elf_err ? elf_err : \"invalid ELF64 image\"); guest_close(g); exit(EXIT_FAILURE); } g->kvm = open(opts->kvm_dev, O_RDWR | O_CLOEXEC);")
+          (vec k4 "if (ph.p_offset > size || ph.p_filesz > size - ph.p_offset)")
+          (vec k4 "if (ph.p_type != PT_LOAD) continue; if (ph.p_filesz > ph.p_memsz)")
+          (vec k4 "if ((ph.p_flags & ~(uint32_t)(PF_R | PF_W | PF_X)) != 0u)")
+          (vec k4 "if ((ph.p_flags & (PF_W | PF_X)) == (PF_W | PF_X))")
+          (vec k4 "if ((ph.p_flags & PF_R) == 0u)")
+          (vec k4 "if (ph.p_memsz == 0u)")
+          (vec k4 "if (ph.p_align < K4_PAGE || (ph.p_align & (ph.p_align - 1u)) != 0u)")
+          (vec k4 "if (((ph.p_offset ^ ph.p_vaddr) & (ph.p_align - 1u)) != 0u)")
+          (vec k4 "const uint64_t addr = ph.p_paddr; if (ph.p_vaddr != addr)")
+          (vec abi "#define K4_PAGE 4096 #define K4_RAM (32 * 1024 * 1024)")
+          (vec abi "#define K4_ENTRY 0x10000")
+          (vec abi "#define K4_SAMPLES 0x200000")
+          (vec k4 "if (addr < K4_PAGE)")
+          (vec k4 "if (addr >= K4_RAM || ph.p_memsz > K4_RAM - addr)")
+          (vec k4 "if (addr < K4_ENTRY)")
+          (vec k4 "const uint64_t end = addr + ph.p_memsz; if (end > K4_SAMPLES)")
+          (vec k4 "const uint64_t pg_lo = addr & ~(uint64_t)(K4_PAGE - 1u); const uint64_t pg_hi = align_up_page(end);")
+          (vec k4 "if (addr < prev->hi && prev->lo < end)")
+          (vec k4 "if (pg_lo < prev->pg_hi && prev->pg_lo < pg_hi && ((ph.p_flags ^ prev->flags) & (PF_W | PF_X)) != 0u)")
+          (vec k4 "if (ph.p_flags == (PF_R | PF_X)) { rx_idx = nspans; ++rx_count; if (eh.e_entry >= addr && eh.e_entry < addr + ph.p_filesz) entry_covered = true; }")
+          (vec k4 "if (!entry_covered) { *err = \"entry point not covered by file-backed executable PT_LOAD\";")
+          (vec k4 "if (rx_count != 1u || rw_count != 1u || nspans != 2u || out->spans[rx_idx].lo != K4_ENTRY || out->spans[rx_idx].pg_hi > out->spans[rw_idx].pg_lo)")
+          (vec boot "if (entry != eh.e_entry)")
+          (vec boot "if (addr != ph->p_vaddr)")
+          (vec boot "if (ph->p_align == 0u || (ph->p_align & (ph->p_align - 1u)) != 0u) { fprintf(stderr, \"kvm_boot: ELF64 PT_LOAD alignment is not a power of two in '%s'\\n\", path); goto fail; }")
+          (vec boot "if (ph->p_align < GUEST_PAGE_SIZE) { fprintf(stderr, \"kvm_boot: ELF64 PT_LOAD alignment below 4 KiB in '%s'\\n\", path); goto fail; }")
+          (vec boot "if (((ph->p_offset ^ addr) & (ph->p_align - 1u)) != 0u)")
+          (vec boot "if (ph->p_memsz == 0u) continue; if (addr < GUEST_PAGE_SIZE || addr >= ram_size || ph->p_memsz > ram_size - addr)")
+          (vec boot "if (addr < PVH_LOW_END && PVH_INFO_ADDR < end)")
+          (vec boot "if (vblk_ranges_overlap(addr, ph->p_memsz, WARM_GUEST_LOW_GPA, GUEST_PAGE_SIZE) || vblk_ranges_overlap(addr, ph->p_memsz, WARM_GUEST_HIGH_GPA, 2u * GUEST_PAGE_SIZE))")
+          (vec boot "if (pg_start < spans[j].pg_end && spans[j].pg_start < pg_end && ((ph->p_flags ^ spans[j].flags) & (PF_W | PF_X)) != 0u)")
+          (vec boot "if ((ph->p_flags & PF_X) != 0u && entry >= addr && entry < addr + ph->p_filesz) { entry_covered = 1; }"))))
+
+;; Pin T34's host read gate, configured FMASK, and common 32-vector stub prologue.
+(def- k4-io-entry-anchors () -> (list (vec str))
+  (let ((policy "bench/alien_os/density/kvm_policy.h") (host "bench/alien_os/density/kvm_host.c")
+        (abi "bench/alien_os/density/kvm_abi.h") (guest "bench/alien_os/density/kvm_guest.c")
+        (asm "bench/alien_os/density/kvm_guest.S"))
+    (list (vec abi "#define K4_PORT 0xe9")
+          (vec policy "return port == (uint16_t)K4_PORT && dir == KVM_EXIT_IO_OUT && size == 1u && count == 1u;")
+          (vec policy "if (!run || map_size < sizeof(*run)) return 0; if (run->io.size == 0u || run->io.count == 0u) return 0;")
+          (vec policy "const uint64_t off = run->io.data_offset; const uint64_t bytes = (uint64_t)run->io.size * (uint64_t)run->io.count;")
+          (vec policy "return off >= sizeof(*run) && off <= map_size && bytes <= (uint64_t)map_size - off;")
+          (vec host "static _Noreturn void guest_fatal(struct guest *g, const char *what) {")
+          (vec host "fputs(\")\\n\", stderr); guest_close(g); exit(EXIT_FAILURE); } static void guest_run(")
+          (vec host "if (r->exit_reason != KVM_EXIT_IO) guest_fatal(g, \"expected guest status I/O\"); if (!k4_io_allowed(r->io.port, r->io.direction, r->io.size, r->io.count)) {")
+          (vec host "guest_fatal(g, \"disallowed I/O access width or count\"); } if (!k4_io_payload_valid(r, g->run_size)) guest_fatal(g, \"kvm_run I/O payload out of bounds\"); const unsigned char status = ((const unsigned char *)r)[r->io.data_offset];")
+          (vec abi "#define K4_FMASK_VALUE UINT64_C(0x57700)")
+          (vec guest "wrmsr(K4_MSR_LSTAR, (uintptr_t)k4_user_syscall);")
+          (vec guest "wrmsr(K4_MSR_FMASK, K4_FMASK_VALUE);")
+          (vec guest "require((feats & (K4_FEAT_SMEP | K4_FEAT_SMAP)) == (K4_FEAT_SMEP | K4_FEAT_SMAP), 49, feats);")
+          (vec guest "for (unsigned i = 0; i < 32; ++i) gate(i, k4_exception_vectors[i], 0x8e);")
+          (vec asm "mov %rax, k4_entry_rflags(%rip) /* raw CPL0 RFLAGS from IA32_FMASK before any cld/clac */")
+          (vec asm "k4_isr_\\vector: cld clac")
+          (vec asm ".irp v,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31 k4_isr \\v .endr")
+          (vec asm "pushq $\\vector jmp k4_exc_common")
+          (vec asm "mov %rcx, k4_entry_rflags(%rip) /* live CPL0 RFLAGS immediately after stub cld; clac */")
+          (vec asm "k4_unexpected_trap: cld clac"))))
+
 ;; Keep all handwritten correspondence pins in one inventory for the gate and negative self-test.
 (def- model-anchors () -> (list (vec str))
-  (append (wave11-anchors)
-          (append (elf-load-anchors)
-                  (append (x64-entry-anchors)
-                          (append (teardown-ipc-anchors)
-                                  (append (borrowed-revoke-anchors)
-                                          (append (vnet-safety-anchors)
-                                                  (append (kvm-policy-anchors) (snapshot-forest-anchors)))))))))
+  (append (wave11-anchors) (append (elf-load-anchors) (append (x64-entry-anchors)
+    (append (teardown-ipc-anchors) (append (borrowed-revoke-anchors) (append (vnet-safety-anchors)
+      (append (kvm-policy-anchors) (append (snapshot-forest-anchors)
+        (append (canonical-host-anchors) (append (service-replay-anchors)
+          (append (pre-kvm-elf-anchors) (k4-io-entry-anchors)))))))))))))
 
 ;; Collapse every run of ASCII whitespace to one space so formatter reflows do not break an anchor.
 (def- squash-ws ((x str)) -> str
@@ -999,19 +1107,33 @@
     (let ((a (car as)))
       (reflow-anchors (cdr as) (cons (vec (at a 0) (string-join (s/split-char (at a 1) " ") "\n  ")) acc)))))
 
-;; Require all 104 prior and 95 new pins; also check that reflow passes and empty sources fail.
+;; Confirm a targeted guard mutation actually changes its fixture and is caught by the pins.
+(def- rejects-anchor-mutation-p ((as (list (vec str))) (texts (map str str))
+                                 (path str) (before str) (after str)) -> bool
+  (let* ((original (squash-ws (get-or texts path ""))) (mutated (s/replace-all original before after)))
+    (and (not (equal original mutated)) (not (null (anchor-errs as (put texts path mutated) nil))))))
+
+;; Require all 199 prior and 85 new pins; accept reflowed fixtures and reject absent or weakened guards.
 (def- anchor-self-test () -> bool
   (let* ((as (model-anchors)) (texts (claim-texts (reflow-anchors as nil) (map))))
-    (and (fx= (len as) 199)
+    (and (fx= (len as) 284)
          (null (anchor-errs as texts nil))
-         (fx= (length (anchor-errs as (map) nil)) (length as)))))
+         (fx= (length (anchor-errs as (map) nil)) (length as))
+         (rejects-anchor-mutation-p as texts "examples/alien_os/boot_x64/kvm_boot_elf.h"
+           "ph->p_align < GUEST_PAGE_SIZE" "ph->p_align == 0u")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/density/kvm_host.c"
+           "if (!elf_ok)" "if (!elf_ok && false)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/density/kvm_host.c"
+           "if (ph.p_flags == (PF_R | PF_X))" "if (ph.p_flags == PF_R)")
+         (rejects-anchor-mutation-p as texts "bench/alien_os/density/kvm_host.c"
+           "guest_fatal(g, \"disallowed I/O access width or count\");" "return;"))))
 
-;; Fail if any of the implementation fragments modeled by T19..T30 has drifted.
+;; Fail if any of the implementation fragments modeled by T19..T34 has drifted.
 (def- check-model-anchors () -> bool (!io !fs-ro !try)
   (let* ((as (model-anchors)) (errs (anchor-errs as (read-claim-docs as (map)) nil)))
     (if (null errs)
       (progn (print (cat "[PASS] model anchors: " (str (length as))
-                         " source fragments transcribed by T19..T30 are present"))
+                         " source fragments transcribed by T19..T34 are present"))
              t)
       (progn (print-anchor-errs errs) nil))))
 
@@ -1038,9 +1160,9 @@
       ((not (fx= (fx+ (len (at st 1)) (at st 2)) (expected-total-theorems)))
        (progn (print-err (cat "[FAIL] total theorem inventory: got " (str (fx+ (len (at st 1)) (at st 2)))
                               ", expected " (str (expected-total-theorems)))) 1))
-      ((not (and (fx= (len (required-headline-theorems)) 30)
+      ((not (and (fx= (len (required-headline-theorems)) 34)
                  (unique-names-p (required-headline-theorems))))
-       (progn (print-err "[FAIL] expected exactly 30 distinct headline names") 1))
+       (progn (print-err "[FAIL] expected exactly 34 distinct headline names") 1))
       ((not (equal (missing-required-theorem (required-headline-theorems) (at st 1)) ""))
        (progn (print-err (cat "[FAIL] missing required headline theorem: "
                               (missing-required-theorem (required-headline-theorems) (at st 1)))) 1))
@@ -1061,7 +1183,7 @@
              (npriv (at st 2))
              (nhead (len (required-headline-theorems))))
          (print (cat "[PASS] headline theorems: " (str nhead) "/" (str nhead)
-                     " required OS invariants present (including T27..T30)"))
+                     " required OS invariants present (including T31..T34)"))
          (cond
            ((null lean)
             (if require-lean
