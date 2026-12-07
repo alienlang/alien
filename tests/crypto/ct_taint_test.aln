@@ -144,6 +144,12 @@
        "         (print (leak-arg9 1 2 3 4 5 6 7 8 9 10)) (print (leak-vlist 3)) (print (leak-sub1 \"A\"))\n"
        "         (print (leak-sub-clamp \"A\")) (print (leak-sub-digest \"A\")) (print (ok-sub-digest \"A\")) 0))\n"))
 
+;; x86-64 coalesced bounds window: r14 <u len << 3 and r14 - 96 >= 0 (test/js), then past a label a store of the
+;; secret at lane r14 + off and a branch on the reloaded length word (PASS only for offsets inside the window).
+(def- mir-win ((off str)) -> str
+  (cat "(1 3 7) (4 7 512) (4 6 0) (9 \"rt_b_i64_vec_make\") (2 2 0 3) (34 2 3) (22 14 2) (5 \"ae\" 1) (14 1 14 -96) "
+       "(28 1 1) (5 \"s\" 1) (0 2) (14 8 14 " off ") (188 0 8 3 11) (2 2 0 3) (28 2 2) (5 \"e\" 1) (0 1) (21)"))
+
 ;; Synthetic post-RA MIR dump of one function xfn_t with the given instruction text (after its entry label).
 (def- mir-dump ((insts str)) -> str
   (cat "(xa-air-mir-dump \"air\" nil nil ((\"xfn_t\" 0 0 nil ((0 \"xfn_t\") " insts ") nil)))\n"))
@@ -157,6 +163,8 @@
     (list "secret-indirect-jmp" "(60 7)" "indirect jmp on secret target register")
     (list "sbb-carry-address" "(22 7 6) (30 0 0) (2 1 0 0) (21)" "secret base address register")
     (list "cmp-setcc-jcc" "(163 0 0) (22 7 6) (140 \"e\" 0) (13 0 1) (5 \"ne\" 1) (0 1) (21)" "jcc ne on secret RFLAGS")
+    (list "window-lea-store" (mir-win "-88") "")
+    (list "window-lea-below" (mir-win "-104") "jcc e on secret RFLAGS")
     (list "store-alias-reload" "(1 3 7) (4 7 8) (4 6 0) (9 \"rt_b_i64_vec_make\") (1 1 0) (3 0 11 3) (2 2 1 11) (28 2 2) (5 \"e\" 1) (0 1) (21)"
           "jcc e on secret RFLAGS")
     (list "secret-idiv" "(1 0 7) (52) (4 1 7) (66 1) (21)" "variable-latency idiv")
@@ -293,7 +301,22 @@
     (list "fld-header-killed" (hdr-case "k") "secret branch condition")
     (list "fld-header-killed-public" (hdr-case "n") "")
     (list "shl-len-bound-store" (vec-bound-case "(= (m i64) (l.shl n (i 3))) (= (c b1) (l.ult j m))") "")
-    (list "unbounded-index-store" (vec-bound-case "(= (c b1) (l.ne j (i 0)))") "secret branch condition")))
+    (list "unbounded-index-store" (vec-bound-case "(= (c b1) (l.ne j (i 0)))") "secret branch condition")
+    (list "window-offset-store" (win-case "(= (q i64) (l.sub j (i 88)))" "") "")
+    (list "window-offset-below" (win-case "(= (q i64) (l.sub j (i 104)))" "") "secret branch condition")
+    (list "window-param-store" (win-case "" "g1") "")
+    (list "window-param-unchecked" (win-case "" "h") "secret branch condition")))
+
+;; AIR-L coalesced bounds window: j <u len << 3 and (j - 96) >= 0 checked in separate blocks, then a store of secret k
+;; at lane q, either computed in the store block (pre) or passed as the block argument arg, and a branch on the
+;; reloaded length word. Offsets of j between the two checked ends (or a checked block argument) stay in bounds.
+(def- win-case ((pre str) (arg str)) -> str
+  (cat "(air-module m (func f ((k i64) (j i64)) -> (i64) (block entry ((k i64) (j i64)) "
+       "(= (p val) (call.rt (sym rt_b_i64_vec_make) (i 512) (i 0))) (= (n i64) (l.load (type i64) p (i 3))) "
+       "(= (m i64) (l.shl n (i 3))) (= (c b1) (l.ult j m)) (br c (g) (b))) (block g () (= (g1 i64) (l.add j (i -96))) "
+       "(= (h i64) (l.sub j (i 104))) (= (c2 b1) (l.ge g1 (i 0))) (br c2 (a " arg ") (b))) "
+       "(block a (" (if (equal arg "") "" "(q i64)") ") " pre " (l.storex (type i64) p q (i 1) (i 11) k) "
+       "(= (r i64) (l.load (type i64) p (i 3))) (= (d b1) (l.ne r (i 0))) (br d (b) (b))) (block b () (ret (i 2)))))"))
 
 ;; AIR-L vector case: a fresh i64-vec of 64 lanes, a public index j checked by the given compare text (c), a store of
 ;; secret k at lane j on the true edge, then a branch on the reloaded length word. Only an index the compare proves
@@ -341,10 +364,19 @@
 ;; Synthetic post-RA AArch64 MIR dump of one function xfn_t without jump tables.
 (def- a64-dump ((insts str)) -> str (a64-dump-jt insts "nil"))
 
+;; AArch64 coalesced bounds window: x20 <u len << 3 and x20 - 96 >= 0 (tbnz bit 63), then past a label a store of
+;; the secret at lane x20 - off and a cbz on the reloaded length word (PASS only for offsets inside the window).
+(def- a64-win ((off str)) -> str
+  (cat "(mov-rr 19 0) (movz 0 512 0) (movz 1 0 0) (bl \"rt_b_i64_vec_make\") (ldur-x 1 0 3) (cmp-r-lsl 20 1 3) "
+       "(bcond \"cs\" 1) (sub-i 2 20 96) (tbnz 2 63 1) (lbl 2) (sub-i 3 20 " off ") (add-i 16 0 11) (str-rx 19 16 3 0) "
+       "(ldur-x 1 0 3) (cbz 1 1) (lbl 1) (ret)"))
+
 ;; Synthetic AArch64 MIR cases (spec xfn_t:0, so x0 is the secret): (name instruction-text expected-or-empty-for-PASS).
 ;; The first block mirrors the x86-64 cases above (same sinks, same PASS/FAIL verdicts).
 (def- a64-mir-cases () -> (list (list str))
   (list
+    (list "a64-window-store" (a64-win "88") "")
+    (list "a64-window-below" (a64-win "104") "cbz on secret register x1")
     (list "a64-secret-bcond" "(cmp-i 0 5) (bcond \"gt\" 1) (lbl 1) (ret)" "b.gt on secret NZCV flags (secret branch)")
     (list "a64-secret-cbz" "(cbz 0 1) (lbl 1) (ret)" "cbz on secret register x0 (secret branch)")
     (list "a64-secret-tbnz" "(tbnz 0 3 1) (lbl 1) (ret)" "tbnz on secret register x0 (secret branch)")

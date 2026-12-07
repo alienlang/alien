@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 201 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 210 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -62,7 +62,20 @@ function xctFixP(x) {
 /** @param {bigint} kz @param {bigint} ko */
 function xctMk(s, kz, ko, hz, fx, rs, so) {
   const full = (al_truthy(hz) ? al_bool(((kz | ko) === 65535n)) : null);
-  return [(al_truthy(full) ? null : s), kz, ko, hz, (al_truthy(full) ? true : fx), rs, so, hz, null, null];
+  return [
+    (al_truthy(full) ? null : s),
+    kz,
+    ko,
+    hz,
+    (al_truthy(full) ? true : fx),
+    rs,
+    so,
+    hz,
+    null,
+    null,
+    null,
+    null
+  ];
 }
 
 /** Secret flag of an abstract value. */
@@ -119,6 +132,19 @@ function xctLn(v) {
   } else {
     return null;
   }
+}
+
+/**
+ * True for an object length/capacity word: it counts elements of an allocated object, so it is below 2^57 (no
+ * virtual address space holds 2^57 bytes) and shifting it left by at most 3 stays a non-negative fixnum.
+ */
+function xctSm(v) {
+  return al_at(v, 10n);
+}
+
+/** Known signed lower bound of a non-negative fixnum scalar (Level B `xcb-sgn-refine`), or nil. */
+function xctLb(v) {
+  return al_at(v, 11n);
 }
 
 /** Copy v with length set ln. */
@@ -281,7 +307,11 @@ function xctJoin(a, b) {
     const rs = xctRsJoin(xctRs(a), xctRs(b));
     const rs2 = (((!al_truthy(soEq)) && ((!(soA === null)) || (!(soB === null)))) ? xctRsAddUnk(rs) : rs);
     const r = xctMk(al_or(xctS(a), () => xctS(b)), (xctKz(a) & xctKz(b)), (xctKo(a) & xctKo(b)), (al_truthy(xctHz(a)) ? xctHz(b) : null), (al_truthy(xctFx(a)) ? xctFx(b) : null), rs2, (al_truthy(soEq) ? soA : null));
-    return xctWithLn(xctWithPo(((al_truthy(xctNn(a)) && al_truthy(xctNn(b))) ? xctWithNn(r) : r), xctPoJoin(xctPo(a), xctPo(b))), xctLnJoin(xctLn(a), xctLn(b)));
+    return mapPut(mapPut(xctWithLn(xctWithPo(((al_truthy(xctNn(a)) && al_truthy(xctNn(b))) ? xctWithNn(r) : r), xctPoJoin(xctPo(a), xctPo(b))), xctLnJoin(xctLn(a), xctLn(b))), 10n, (al_truthy(xctSm(a)) ? xctSm(b) : null)), 11n, (
+      (numberp(xctLb(a)) && numberp(xctLb(b)))
+        ? ((xctLb(a) < xctLb(b)) ? xctLb(a) : xctLb(b))
+        : null
+    ));
   }
 }
 
@@ -364,7 +394,7 @@ function xctSer(v) {
   if ((v === null)) {
     return "_";
   } else {
-    return ((al_truthy(xctS(v)) ? "S" : "P") + al_str(xctKz(v)) + "/" + al_str(xctKo(v)) + (al_truthy(xctHz(v)) ? "h" : "") + (al_truthy(xctFx(v)) ? "f" : "") + xctRsSer(xctRs(v)) + ((xctSo(v) === null) ? "" : ("@" + al_str(xctSo(v)))) + (al_truthy(xctNn(v)) ? "n" : "") + ((xctPo(v) === null) ? "" : ("p" + al_str(xctPo(v)))) + ((xctLn(v) === null) ? "" : ("l" + al_str(mapKeys(xctLn(v))))));
+    return ((al_truthy(xctS(v)) ? "S" : "P") + al_str(xctKz(v)) + "/" + al_str(xctKo(v)) + (al_truthy(xctHz(v)) ? "h" : "") + (al_truthy(xctFx(v)) ? "f" : "") + xctRsSer(xctRs(v)) + ((xctSo(v) === null) ? "" : ("@" + al_str(xctSo(v)))) + (al_truthy(xctNn(v)) ? "n" : "") + ((xctPo(v) === null) ? "" : ("p" + al_str(xctPo(v)))) + ((xctLn(v) === null) ? "" : ("l" + al_str(mapKeys(xctLn(v))))) + (al_truthy(xctSm(v)) ? "q" : "") + ((xctLb(v) === null) ? "" : ("b" + al_str(xctLb(v)))));
   }
 }
 
@@ -413,7 +443,7 @@ function xctAddsub(a, b, subP) {
   const so = (((!(xctSo(a) === null)) && al_truthy(xctKnownP(b))) ? (al_truthy(subP) ? al_wrap((xctSo(a) - xctKo(b))) : al_wrap((xctSo(a) + xctKo(b)))) : (((!al_truthy(subP)) && (!(xctSo(b) === null)) && al_truthy(xctKnownP(a))) ? al_wrap((xctSo(b) + xctKo(a))) : null));
   const rs = xctRsUnion(xctRs(a), xctRs(b));
   const rs2 = (((so === null) && ((!(xctSo(a) === null)) || (!(xctSo(b) === null)))) ? xctRsAddUnk(rs) : rs);
-  return xctWithPo(((al_truthy(xctKnownP(a)) && al_truthy(xctKnownP(b))) ? xctWithRs(xctConst((al_truthy(subP) ? (xctKo(a) - xctKo(b)) : (xctKo(a) + xctKo(b)))), rs2, so) : ((al_truthy(xctKnownP(b)) &&
+  return xctLbSub(a, b, subP, xctWithPo(((al_truthy(xctKnownP(a)) && al_truthy(xctKnownP(b))) ? xctWithRs(xctConst((al_truthy(subP) ? (xctKo(a) - xctKo(b)) : (xctKo(a) + xctKo(b)))), rs2, so) : ((al_truthy(xctKnownP(b)) &&
     (xctKo(b) === 0n) &&
     (!al_truthy(xctS(b))) &&
     (xctRs(b) === null) &&
@@ -422,7 +452,49 @@ function xctAddsub(a, b, subP) {
     (xctKo(a) === 0n) &&
     (!al_truthy(xctS(a))) &&
     (xctRs(a) === null) &&
-    (xctSo(a) === null)) ? b : (((!al_truthy(subP)) && al_truthy(xctHz(a)) && al_truthy(xctHz(b))) ? xctWithNn(xctMk(al_or(xctS(a), () => xctS(b)), ((r ^ m) & m), r, null, null, rs2, so)) : xctMk(al_or(xctS(a), () => xctS(b)), ((r ^ m) & m), r, null, null, rs2, so))))), xctPoAddsub(a, b, subP));
+    (xctSo(a) === null)) ? b : (((!al_truthy(subP)) &&
+    ((al_truthy(xctHz(a)) && al_truthy(xctHz(b))) ||
+      al_truthy(xctNfxKP(a, b)) ||
+      al_truthy(xctNfxKP(b, a)))) ? xctWithNn(xctMk(al_or(xctS(a), () => xctS(b)), ((r ^ m) & m), r, null, null, rs2, so)) : xctMk(al_or(xctS(a), () => xctS(b)), ((r ^ m) & m), r, null, null, rs2, so))))), xctPoAddsub(a, b, subP)));
+}
+
+/**
+ * a - k for a non-negative fixnum a with lower bound lb >= k (k a known constant): the result r is a non-negative
+ * fixnum with lower bound lb - k.
+ */
+/** @param {boolean} subP */
+function xctLbSub(a, b, subP, r) {
+  if ((al_truthy(subP) && al_truthy(xctNfxKP(a, b)) && numberp(xctLb(a)) && (xctLb(a) >= xctKo(b)))) {
+    return mapPut(xctWithNn(mapPut(r, 4n, true)), 11n, al_wrap((xctLb(a) - xctKo(b))));
+  } else {
+    return r;
+  }
+}
+
+/** True when a is a non-negative fixnum scalar and b a known constant in [0, 2^16): a + b < 2^61 stays non-negative. */
+/** @returns {boolean} */
+function xctNfxKP(a, b) {
+  return (
+    al_truthy(xctNn(a))
+      ? (
+        al_truthy(xctFx(a))
+          ? (
+            (xctRs(a) === null)
+              ? (
+                (xctSo(a) === null)
+                  ? (
+                    al_truthy(xctKnownP(b))
+                      ? (al_bool((xctRs(b) === null)) && al_bool((xctSo(b) === null)))
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
 }
 
 /** Multiplication: trailing known-zero bits add up. */
@@ -451,8 +523,8 @@ function xctTz(v, i) {
 }
 
 /**
- * Left shift by the constant k (0 <= a < 2^16 shifted by k < 16 stays in [0, 2^31), non-negative and fixnum; a
- * non-negative fixnum-range value, below 2^60, shifted by k <= 3 stays below 2^63, so non-negative).
+ * Left shift by the constant k (0 <= a < 2^16 shifted by k < 16 stays in [0, 2^31), non-negative and fixnum;
+ * 0 <= a < 2^60 shifted by k <= 3 stays in [0, 2^63), non-negative, and a length word below 2^57 stays a fixnum).
  */
 /** @param {bigint} k */
 function xctShlK(a, k) {
@@ -465,15 +537,15 @@ function xctShlK(a, k) {
   } else {
     const hzNn = (al_truthy(xctHz(a)) ? (al_bool((xctRs(a) === null)) && al_bool((xctSo(a) === null))) : null);
     const fxNn = (
-      al_truthy(xctNn(a))
+      (k <= 3n)
         ? (
-          al_truthy(xctFx(a))
-            ? (al_bool((k <= 3n)) && (al_bool((xctRs(a) === null)) && al_bool((xctSo(a) === null))))
+          al_truthy(xctNn(a))
+            ? (al_truthy(xctFx(a)) ? (al_bool((xctRs(a) === null)) && al_bool((xctSo(a) === null))) : null)
             : null
         )
         : null
     );
-    const r = xctMk(xctS(a), ((al_wrap((xctKz(a) << (k & 63n))) | xctLomask(k)) & 65535n), (al_wrap((xctKo(a) << (k & 63n))) & 65535n), null, hzNn, xctRs(a), null);
+    const r = xctMk(xctS(a), ((al_wrap((xctKz(a) << (k & 63n))) | xctLomask(k)) & 65535n), (al_wrap((xctKo(a) << (k & 63n))) & 65535n), null, (al_truthy(hzNn) ? hzNn : (al_truthy(fxNn) ? xctSm(a) : null)), xctRs(a), null);
     if ((al_truthy(hzNn) || al_truthy(fxNn))) {
       return xctWithNn(r);
     } else {
@@ -768,6 +840,14 @@ function xctMetaLoadP(c, base, objrel) {
       )
       : null
   );
+}
+
+/**
+ * Tag a metadata load as non-negative, and as a fixnum length word (`xct-sm`) when reading a length/capacity word
+ * (objrel >= 8).
+ */
+function xctMetaAv(v, objrel) {
+  return xctWithNn(((numberp(objrel) && (objrel >= 8n)) ? mapPut(mapPut(v, 4n, true), 10n, true) : v));
 }
 
 /** Region ids of a base value; a non-pointer base is unattributed. */
@@ -2271,7 +2351,7 @@ function xctEvalLoad(c, op, dsts, args) {
         ? null
         : xctFldLoad(c2, xctBaseIds(base), orel, 8n)
     );
-    return xctDefDsts(c2, dsts, ((!(fv === null)) ? fv : (((!al_truthy(indexed)) && al_truthy(xctMetaLoadP(c2, base, orel))) ? xctWithNn(v) : v)));
+    return xctDefDsts(c2, dsts, ((!(fv === null)) ? fv : (((!al_truthy(indexed)) && al_truthy(xctMetaLoadP(c2, base, orel))) ? xctMetaAv(v, orel) : v)));
   }
 }
 
@@ -2288,8 +2368,9 @@ function xctIdxNnP(c, x, idx) {
   return al_or(
     xctNn(idx),
     () => (
-      (symbolp(x) && (al_bool((!(x === null))) && al_bool((c.get("facts") ?? null).has(al_str(x))))) ||
-      (al_bool((!(vn === null))) && al_bool((c.get("facts") ?? null).has(vn)))
+      (symbolp(x) && (!(x === null)) && (c.get("facts") ?? null).has(al_str(x)))
+        ? true
+        : ((!(vn === null)) ? ((c.get("facts") ?? null).has(vn) ? true : xctOffNnP(c, vn)) : null)
     )
   );
 }
@@ -2388,6 +2469,59 @@ function xctAddNn(c, xa, a, xb, b) {
   }
 }
 
+/**
+ * Record dst = x + k (k negated for sub, offsets of offsets folded) for a constant k as the identity "root@+k", with
+ * "o:root@+k" -> (root . k), so recomputed offsets of one SSA value share facts (both sides wrap identically).
+ */
+/** @param {XaiCfgMap} c @param {string} dst @param {boolean} subP @returns {XaiCfgMap} */
+function xctOffAlias(c, dst, x, y, subP) {
+  const k = xctImm(y);
+  const vn = xctVn(c, x);
+  const o = ((vn === null) ? null : ((c.get("loc") ?? null).get(("o:" + vn)) ?? null));
+  const k2 = (
+    (k === null)
+      ? 0n
+      : al_wrap((((o === null) ? 0n : tail(o)) + (al_truthy(subP) ? al_wrap((0n - k)) : k)))
+  );
+  if (((k === null) || (vn === null) || (k2 > 4294967296n) || (k2 < -4294967296n))) {
+    return c;
+  } else if ((k2 === 0n)) {
+    return xctLocAlias(c, dst, ((o === null) ? vn : head(o)));
+  } else {
+    const root = ((o === null) ? vn : head(o));
+    const nv = (root + "@+" + al_str(k2));
+    const c1 = xctLocAlias(c, dst, nv);
+    return mapPut(c1, "loc", mapPut((c1.get("loc") ?? null), ("o:" + nv), cons(root, k2)));
+  }
+}
+
+/**
+ * True when identity vn = root + k lies between two offsets of root proven non-negative, root + lo and root + hi with
+ * lo <= k <= hi: a = root + lo and a + (hi - lo) are both in [0, 2^63) with hi - lo < 2^33, so a + (k - lo) is too.
+ */
+/** @param {XaiCfgMap} c @param {string} vn @returns {boolean} */
+function xctOffNnP(c, vn) {
+  const loc = (c.get("loc") ?? null);
+  const o = (loc.get(("o:" + vn)) ?? null);
+  const root = ((o === null) ? vn : head(o));
+  const k = ((o === null) ? 0n : tail(o));
+  const lh = xavListFold(
+    ((acc, fk) => {
+      const fv = al_map_get_or(loc, fk, fk);
+      const fo = (loc.get(("o:" + fv)) ?? null);
+      const kk = ((!(fo === null)) ? (al_equal(head(fo), root) ? tail(fo) : null) : (al_equal(fv, root) ? 0n : null));
+      if ((kk === null)) {
+        return acc;
+      } else {
+        return [al_or(head(acc), () => al_bool((kk <= k))), al_or(nth(1n, acc), () => al_bool((kk >= k)))];
+      }
+    }),
+    [null, null],
+    mapKeys((c.get("facts") ?? null))
+  );
+  return (al_truthy(head(lh)) ? nth(1n, lh) : null);
+}
+
 /** Binary arithmetic/logic transfer (add, sub, mul, and, or, xor; divisions and dynamic rotr32 counts are sinks on secrets). */
 /** @param {XaiCfgMap} c @param {string} op @param {string} dst @param {readonly unknown[]} args */
 function xctEvalBinop(c, op, dst, args) {
@@ -2396,9 +2530,9 @@ function xctEvalBinop(c, op, dst, args) {
   if ((!(al_truthy(xctAllP([a, b]))))) {
     return c;
   } else if ((al_equal(op, "l.add") || al_equal(op, "l.ptr.add"))) {
-    return xctDef(c, dst, xctAddNn(c, nth(0n, args), a, nth(1n, args), b));
+    return xctDef(xctOffAlias(c, dst, nth(0n, args), nth(1n, args), null), dst, xctAddNn(c, nth(0n, args), a, nth(1n, args), b));
   } else if (al_equal(op, "l.sub")) {
-    return xctDef(c, dst, xctAddsub(a, b, true));
+    return xctDef(xctOffAlias(c, dst, nth(0n, args), nth(1n, args), true), dst, xctAddsub(a, b, true));
   } else if (al_equal(op, "l.mul")) {
     return xctDef(c, dst, xctMul(a, b));
   } else if (al_equal(op, "l.and")) {
@@ -2958,7 +3092,22 @@ function xctEdge(c, bname, argforms, extra) {
   } else if ((!(xavListLen(avs) === xavListLen(al_at(b, 1n))))) {
     return xctViol(c, (xctWhere(c) + ": block argument count mismatch for " + bname));
   } else {
-    const c1 = xctBindParams(xctEdgeFacts(c, bname, extra), al_at(b, 1n), avs);
+    const ps = xavListFold(
+      ((acc, p) => {
+        return mapPut(acc, p, true);
+      }),
+      new Map(),
+      al_at(b, 1n)
+    );
+    const cx = mapPut(c, "facts", xavListFold(
+      ((acc, n) => {
+        return mapPut(acc, n, true);
+      }),
+      (c.get("facts") ?? null),
+      extra
+    ));
+    const nn = xctParamNn(cx, al_at(b, 1n), argforms, avs, null);
+    const c1 = xctBindParams(xctEdgeFacts(c, bname, append(extra, nn), ps), al_at(b, 1n), avs);
     const reach = (c1.get("reach") ?? null);
     if (reach.has(bname)) {
       return c1;
@@ -2968,17 +3117,39 @@ function xctEdge(c, bname, argforms, extra) {
   }
 }
 
+/** Target parameters whose edge argument is proven non-negative (by value, fact or bracketing offsets). */
+/** @param {XaiCfgMap} c @param {readonly unknown[]} ps @param {readonly unknown[]} args @param {readonly unknown[]} avs @param {readonly unknown[]} acc @returns {readonly unknown[]} */
+function xctParamNn(c, ps, args, avs, acc) {
+  if (((ps === null) || (args === null))) {
+    return acc;
+  } else {
+    return xctParamNn(c, tail(ps), tail(args), tail(avs), (al_truthy(xctIdxNnP(c, head(args), head(avs))) ? cons(head(ps), acc) : acc));
+  }
+}
+
 /**
- * Flow the current block's non-negativity facts plus the edge's extra facts into target bname: the target's entry
- * facts are the intersection over all incoming edges (absent = not yet reached).
+ * Flow the current block's non-negativity facts, minus facts about the target's parameters ps (they are rebound), plus
+ * the edge's extra facts into target bname: the target's entry facts are the intersection over all incoming edges
+ * (absent = not yet reached).
  */
-/** @param {XaiCfgMap} c @param {string} bname @param {readonly unknown[]} extra @returns {XaiCfgMap} */
-function xctEdgeFacts(c, bname, extra) {
+/** @param {XaiCfgMap} c @param {string} bname @param {readonly unknown[]} extra @param {XctAmap} ps @returns {XaiCfgMap} */
+function xctEdgeFacts(c, bname, extra, ps) {
+  const kept = xavListFold(
+    ((acc, k) => {
+      if (al_truthy(xctFactRedefP(ps, k))) {
+        return acc;
+      } else {
+        return mapPut(acc, k, true);
+      }
+    }),
+    new Map(),
+    mapKeys((c.get("facts") ?? null))
+  );
   const out = xavListFold(
     ((acc, n) => {
       return mapPut(acc, n, true);
     }),
-    (c.get("facts") ?? null),
+    kept,
     extra
   );
   const old = ((c.get("bfacts") ?? null).get(bname) ?? null);
@@ -3088,7 +3259,8 @@ function xctEvalBr(c, args) {
 /**
  * Facts a br on a compare establishes: (then-names . else-names). x <u n or x <=u n with n non-negative proves x
  * non-negative on the edge where the comparison holds; a signed x < K or x <= K (or the failing edge of x >= K or
- * x > K) against a known constant K below 2^16 records "ub:x", an upper bound used by `xct-add-nn`; the true edge
+ * x > K) against a known constant K below 2^16 records "ub:x", an upper bound used by `xct-add-nn`, and the other
+ * edge (x >= K or x > K with K >= 0) proves x non-negative; the true edge
  * of a tag test t == 0 with t = (l.and x (i 7)) in the same block records "t0:x" (x is a tagged fixnum word there).
  */
 /** @param {XaiCfgMap} c @returns {[readonly unknown[], readonly unknown[]]} */
@@ -3126,9 +3298,9 @@ function xctBrFacts(c, condX) {
       (xctRs(nth(2n, d)) === null)))) {
       return cons(null, null);
     } else if ((al_equal(head(d), "lt") || al_equal(head(d), "le"))) {
-      return cons(both("ub:"), null);
+      return cons(both("ub:"), both(""));
     } else if ((al_equal(head(d), "ge") || al_equal(head(d), "gt"))) {
-      return cons(null, both("ub:"));
+      return cons(both(""), both("ub:"));
     } else {
       return cons(null, null);
     }
@@ -3224,9 +3396,24 @@ function xctEvalTerm(c, term) {
   }
 }
 
+/** True when fact key k ("x", "ub:x", "t0:x", optionally with an "@+k" offset) is about a value defs redefines. */
+/** @param {XctAmap} defs @param {string} k @returns {boolean} */
+function xctFactRedefP(defs, k) {
+  const k1 = (
+    (al_truthy(xavStrStartsWithP(k, "ub:")) || al_truthy(xavStrStartsWithP(k, "t0:")))
+      ? al_sub(k, 3n, al_len(k))
+      : k
+  );
+  const atI = stringFind(k1, "@+", 0n);
+  return (
+    al_bool(defs.has(k)) ||
+    (al_bool(defs.has(k1)) || (al_bool((atI >= 0n)) && al_bool(defs.has(al_sub(k1, 0n, atI)))))
+  );
+}
+
 /**
- * Evaluate one block: instructions in order with a fresh block-local identity map and the entry facts minus facts
- * about values the block redefines, then the terminator.
+ * Evaluate one block: instructions in order with the entry facts minus facts about values the block redefines
+ * (including "x@+k" offsets of them), then the terminator. Identities are SSA facts, so they persist across blocks.
  */
 /** @param {XaiCfgMap} c @returns {XaiCfgMap} */
 function xctRunBlock(c, b) {
@@ -3246,9 +3433,7 @@ function xctRunBlock(c, b) {
   const inf = al_map_get_or((c.get("bfacts") ?? null), al_at(b, 0n), new Map());
   const facts = xavListFold(
     ((acc, k) => {
-      if ((defs.has(k) ||
-        ((al_truthy(xavStrStartsWithP(k, "ub:")) || al_truthy(xavStrStartsWithP(k, "t0:"))) &&
-          defs.has(al_sub(k, 3n, al_len(k)))))) {
+      if (al_truthy(xctFactRedefP(defs, k))) {
         return acc;
       } else {
         return mapPut(acc, k, true);
@@ -3257,7 +3442,7 @@ function xctRunBlock(c, b) {
     new Map(),
     mapKeys(inf)
   );
-  const c1 = mapPut(mapPut(mapPut(mapPut(mapPut(c, "blk", al_at(b, 0n)), "loc", new Map()), "bdefs", defs), "facts", facts), "cdefs", new Map());
+  const c1 = mapPut(mapPut(mapPut(mapPut(c, "blk", al_at(b, 0n)), "bdefs", defs), "facts", facts), "cdefs", new Map());
   return xctEvalTerm(xavListFold(
     ((acc, ins) => {
       return xctEvalInst(acc, ins);

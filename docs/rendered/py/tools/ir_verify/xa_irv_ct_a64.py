@@ -354,7 +354,7 @@ def xca_step_alu(c: XaiCfgMap, st, ins, idx: int):
             st2,
             al_or(xct_s(a), lambda: xct_s(b)),
             xcb_cmp_src(a, b, same),
-            (None if (va is None) else cons(va, xct_nn(b))),
+            (None if (va is None) else cons(va, xcb_bnd(b))),
             xcb_small_k(b)
         ), 0, None)
     elif al_eq(op, sym("adds-r")):
@@ -377,7 +377,12 @@ def xca_step_addi(c: XaiCfgMap, st, ins, idx: int):
     a = xcb_reg(st, nth(2, ins))
     b = xct_const(k0)
     r = xcb_so_imm(xct_addsub(a, b, sub_p), a, k)
-    st1 = (xca_wz(st, d, r, xcb_fresh(idx)) if al_truthy(fl) else (xcb_set(st, 31, r) if al_num_eq(d, 31) else xcb_set_vn(st, d, r, xcb_fresh(idx))))
+    st1 = (xca_wz(st, d, r, xcb_fresh(idx)) if al_truthy(fl) else (xcb_set(st, 31, r) if al_num_eq(d, 31) else xcb_off_vn(
+        xcb_set_vn(st, d, r, xcb_fresh(idx)),
+        (None if al_num_eq(nth(2, ins), 31) else xcb_vn(st, nth(2, ins))),
+        k,
+        idx
+    )))
     if al_truthy(fl):
         rn = nth(2, ins)
         va0 = xcb_vn(st1, rn)
@@ -395,7 +400,7 @@ def xca_step_addi(c: XaiCfgMap, st, ins, idx: int):
             st2,
             xct_s(a),
             (xcb_cmp_src(a, b, None) if al_truthy(sub_p) else xcb_arith_src(r)),
-            (cons(va, True) if (al_truthy(sub_p) and (not (va is None))) else None),
+            (cons(va, xcb_bnd(b)) if (al_truthy(sub_p) and (not (va is None))) else None),
             (xcb_small_k(b) if al_truthy(sub_p) else None)
         ), 0, None)
     else:
@@ -628,7 +633,7 @@ def xca_step_cmp(c: XaiCfgMap, st, ins, idx: int):
             st1,
             fs,
             xcb_cmp_src(a, b, same),
-            (None if (va1 is None) else cons(va1, xct_nn(b))),
+            (None if (va1 is None) else cons(va1, xcb_bnd(b))),
             xcb_small_k(b)
         ), 0, None)
 
@@ -1080,7 +1085,12 @@ def xca_step_cond(c: XaiCfgMap, st, ins, idx: int):
         c,
         (xcb_where(c, idx) + ": " + str(op) + " on secret register x" + str(nth(1, ins)) + " (secret branch)")
     )))
-    sts = (xcb_edge_states(st, xca_cc(nth(1, ins)), fl) if al_truthy(bc) else cons(st, st))
+    sg = (
+        (al_bool(al_num_eq(nth(2, ins), 63)) and al_bool((not (xcb_vn(st, nth(1, ins)) is None))))
+        if al_truthy(tb)
+        else None
+    )
+    sts = (xcb_edge_states(st, xca_cc(nth(1, ins)), fl) if al_truthy(bc) else (cons(xcb_sgn_refine(st, xcb_vn(st, nth(1, ins))), st) if (al_truthy(sg) and al_eq(op, sym("tbnz"))) else (cons(st, xcb_sgn_refine(st, xcb_vn(st, nth(1, ins)))) if al_truthy(sg) else cons(st, st))))
     return xca_cond_out(c1, sts, idx, dec, tgt)
 
 # Unconditional and indirect transfers: b (local or tail), ret (balanced sp), br through a public register to every
