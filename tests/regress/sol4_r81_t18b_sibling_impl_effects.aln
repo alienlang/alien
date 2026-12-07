@@ -1,0 +1,100 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Sol-4 R81: under separate compilation an impl of an effect-polymorphic trait that a sibling unit declares must
+;; publish its effect arguments (a `__xa_impl_meta2` record carrying the Wave-T18 `:eff` slot), not the effect-free
+;; Wave-T11 `__xa_impl_meta` record. Importers otherwise read the impl as pure, so `alien-link` rejects a valid
+;; `(pack-dyn (Source !fs) disk)` and an `!fs` determined-effect specialization with capability errors the
+;; whole-program build never raises, and an invalid pure pack skips the pack-dyn variance check. Checks the XIF1
+;; record, an x86-64 link run at the default and 64 KiB nurseries, an AArch64 link (run under qemu-aarch64 when it
+;; is installed) and the rejection diagnostic.
+
+;; Trait unit: the effect-polymorphic trait and a determined-effect generic over it.
+(def- s81-src () -> str
+  (cat "(module s81src (export Source read-key fetch)\n"
+    (cat "  (trait (Source s !e) (read-key ((x s) (k str)) -> (? str) !e))\n"
+      "  (def (fetch a !e :where (Source a !e)) ((st a) (k str)) -> str !e (let ((v (read-key st k))) (if v v \"\"))))\n")))
+
+;; Impl unit: a pure impl and an !fs impl of the sibling unit's trait.
+(def- s81-imp () -> str
+  (cat "(module s81imp (export Disk make-disk Mem make-mem Bx make-bx) (import s81src :as s)\n"
+    (cat "  (struct Disk (dir str))\n  (struct Mem (m (map str str)))\n  (struct (Bx a) (v a))\n"
+      (cat "  (impl (s/Source Mem) (def read-key ((x Mem) (k str)) -> (? str) (get (Mem-m x) k)))\n"
+        (cat "  (impl (s/Source Disk !fs) (def read-key ((x Disk) (k str)) -> (? str) !fs (read-file (cat (Disk-dir x) \"/\" k))))\n"
+          (cat "  (impl (a !e :where (s/Source a !e)) (s/Source (Bx a) !e)\n"
+            "    (def read-key ((x (Bx a)) (k str)) -> (? str) !e (s/read-key (Bx-v x) k))))\n"))))))
+
+;; Valid program: an !fs pack and an !fs specialization of the effectful impl, a pure specialization of the pure one.
+(def- s81-ok ((dir str)) -> str
+  (cat "(import s81src :as s)\n(import s81imp :as i)\n"
+    (cat "(def via-dyn ((d i/Disk)) -> str !fs (or (s/read-key (pack-dyn (s/Source !fs) d) \"k\") \"\"))\n"
+      (cat "(def via-gen ((d i/Disk)) -> str !fs (s/fetch d \"k\"))\n"
+        (cat "(def via-mem ((m i/Mem)) -> str (s/fetch m \"k\"))\n"
+          (cat "(def via-bx ((b (i/Bx i/Disk))) -> str !fs (cat (s/fetch b \"k\") (or (s/read-key (pack-dyn (s/Source !fs) b) \"k\") \"\")))\n"
+            (cat "(def main () -> str !fs (let ((d (i/make-disk \"" (cat dir
+              "\"))) (cat (via-dyn d) \"|\" (via-gen d) \"|\" (via-mem (i/make-mem (map \"k\" \"m\"))) \"|\" (via-bx (i/make-bx d)))))\n"))))))))
+
+;; Invalid program: a pure function packing the !fs impl as (dyn Source) at !pure.
+(def- s81-bad () -> str
+  (cat "(import s81src :as s)\n(import s81imp :as i)\n"
+    (cat "(def pure-fn ((d i/Disk)) -> str (or (s/read-key (pack-dyn s/Source d) \"k\") \"\"))\n"
+      "(def main () -> str (pure-fn (i/make-disk \"/tmp\")))\n")))
+
+;; Runs a command, returning (status . stdout+stderr).
+(def- s81-run ((cmd (list str))) -> (pair i64 str) !exec
+  (let ((r (sys-exec cmd ""))) (cons (car r) (cat (nth 1 r) (nth 2 r)))))
+
+;; True when `needle` occurs in `hay`.
+(def- s81-has ((hay str) (needle str)) -> bool (fx>= (string-find hay needle 0) 0))
+
+;; Fails the case with a labelled message.
+(def- s81-fail ((label str) (got str)) -> bool (error (cat "s81 sibling impl effects: " (cat label (cat ": " got)))))
+
+;; Links one manifest for a target with a private cache, returning (status . output).
+(def- s81-link ((dir str) (mf str) (out str) (target str) (cache str)) -> (pair i64 str) !exec
+  (s81-run (list "/usr/bin/timeout" "300" "/usr/bin/env" (cat "ALIEN_XAO_KEY_FILE=" (cat dir "/key"))
+             "./build/alien-link" "--target" target "--compiler" "./build/alien-compiler" "--manifest" mf
+             "--out-elf" out "--cache-dir" (cat dir (cat "/" cache)) "--workers" "1")))
+
+;; Requires a successful run printing exactly `want`.
+(def- s81-expect-run ((label str) (cmd (list str)) (want str)) -> bool !exec
+  (let ((r (s81-run cmd)))
+    (if (and (fx= (car r) 0) (equal (cdr r) want)) t (s81-fail label (cdr r)))))
+
+;; The XIF1 record, both targets of the valid program and the rejected pure pack.
+(def- s81-check ((dir str)) -> bool (!io !fs !exec)
+  (let* ((src (cat dir "/s81src.aln")) (imp (cat dir "/s81imp.aln")) (okf (cat dir "/s81ok.aln")) (badf (cat dir "/s81bad.aln"))
+         (_w (progn (write-file src (s81-src)) (write-file imp (s81-imp)) (write-file okf (s81-ok dir))
+                    (write-file badf (s81-bad)) (write-file (cat dir "/k") "v1")
+                    (write-file (cat dir "/ok.manifest") (cat src (cat "\n" (cat imp (cat "\n" (cat okf "\n"))))))
+                    (write-file (cat dir "/bad.manifest") (cat src (cat "\n" (cat imp (cat "\n" (cat badf "\n"))))))))
+         (iface (s81-run (list "/usr/bin/timeout" "300" "./build/alien-compiler" "--call" "xa-xao-iface" "--aln-file-arg" imp)))
+         (want "\"v1|v1|m|v1v1\"\n")
+         (x64 (cat dir "/ok_x64")) (a64 (cat dir "/ok_a64"))
+         (q (s81-run (list "/bin/sh" "-c" "command -v qemu-aarch64 || command -v qemu-aarch64-static")))
+         (qemu (if (fx= (car q) 0) (sub (cdr q) 0 (fx- (len (cdr q)) 1)) "")))
+    (and
+      (or (and (fx= (car iface) 0) (s81-has (cdr iface) "(__xa_impl_meta2 \\\"s81src/source\\\" (\\\"s81imp/disk\\\")")
+               (s81-has (cdr iface) "(:eff nil ((\\\"!fs\\\")) nil)"))
+          (s81-fail "XIF1 impl record lacks the effect slot" (cdr iface)))
+      (let ((r (s81-link dir (cat dir "/ok.manifest") x64 "x86_64-linux" "cx"))) (or (fx= (car r) 0) (s81-fail "x86-64 link" (cdr r))))
+      (s81-expect-run "x86-64 run" (list x64 "--call" "main") want)
+      (s81-expect-run "x86-64 GC64K run" (list x64 "--gc-size" "65536" "--call" "main") want)
+      (let ((r (s81-link dir (cat dir "/ok.manifest") a64 "aarch64-linux" "ca"))) (or (fx= (car r) 0) (s81-fail "aarch64 link" (cdr r))))
+      (if (equal qemu "")
+        (progn (print-err "[SKIP] s81 sibling impl effects AArch64 run: qemu-aarch64 not found") t)
+        (s81-expect-run "aarch64 run" (list qemu a64 "--gc-size" "65536" "--call" "main") want))
+      (let ((r (s81-link dir (cat dir "/bad.manifest") (cat dir "/bad") "x86_64-linux" "cb")))
+        (or (and (not (fx= (car r) 0))
+                 (s81-has (cdr r) "pack-dyn: impl s81src/source for s81imp/disk has effects !fs incompatible with (dyn s81src/source !pure)"))
+            (s81-fail "pure pack of the !fs impl" (cdr r)))))))
+
+;; Builds the fixture in a private temporary directory and always removes it.
+(def main () -> str (!io !fs !exec !try)
+  (let* ((mk (sys-exec (list "/usr/bin/mktemp" "-d" "/tmp/s81_t18b_sib_XXXXXX") ""))
+         (line (nth 1 mk)))
+    (if (not (fx= (car mk) 0))
+      (error (nth 2 mk))
+      (let* ((dir (sub line 0 (fx- (len line) 1)))
+             (_c (sys-exec (list "/bin/chmod" "700" dir) ""))
+             (r (xa-try (lambda () (s81-check dir)))))
+        (sys-exec (list "/bin/rm" "-rf" "--" dir) "")
+        (if (eq (at r 0) 'ok) "ok" (error (str (at r 1))))))))
