@@ -723,6 +723,18 @@ All 15 native tools are written in pure-by-default Alien, compile to zero-libc s
 | `alien-runner` | [`tools/xa_run_tests.aln`](../tools/xa_run_tests.aln) | Native parallel test, web, examples, fuzz, and verify orchestrator: `[-j N\|--jobs N] [--gc-size <N>] [--gc-thresh <N>] [--fast\|--full] [deps\|test\|web\|examples\|verify\|all\|fuzz\|summary-selftest]` (`--fast`/`--full` apply to `web`). Also runnable as [`./tools/xa_run_tests.aln`](../tools/xa_run_tests.aln) via `alien-run`. |
 | `alien-mvc` | [`tools/mvc/alien_mvc.aln`](../tools/mvc/alien_mvc.aln) | Native AlienMVC project, scaffold, route, and migration CLI: `new <app> [--template mvc\|web-api] [--prod] [--dir <parent>]`, `gen scaffold\|model\|migration\|touch-schema ...`, `gen openapi --file <meta.aln>`, `gen client --lang ts\|aln --file <meta.aln>` (both accept `--routes-from <app.aln>`, `--fn <name>`, and `--check <path>`), `routes --file <app.aln>`, `db:status --file <app.aln>`, `db:migrate --file <app.aln>`, `dev --file <app.aln> [--port 8080]`. |
 
+### Packed ELF-to-MIR binding
+
+`build/alien-ir-verify --strict-unpriv --verify-elf-mir <elf> --air-file <mir>` checks one nonempty `xa-air-mir-dump` under the strict MIR policy and binds it to one closed x86-64 file. The binding mode always applies `--strict-unpriv`, even if the flag is omitted.
+
+- The `.text` payload is the complete function list in dump order. The canonical packed encoder uses an `_start` alias at the first instruction. No separately supplied startup code, runtime, or raw data directives are allowed.
+- The `.data` payload consists only of the jump-table manifests in that same function order. Each ordered slot is an absolute 64-bit little-endian relocation to a verified local target. Every function entry must have a manifest field, even if empty.
+- The verifier checks both `PT_LOAD` records and compares the entire image, including code, data, headers, and padding, with the trusted native encoder's output. `--compiler` selects that trusted encoder. There is no section or symbol table to trust, and an unresolved label is an error.
+
+The profile caps ELF images at 16 MiB and requires printable ASCII for MIR string operands and manifest names. It does not accept ordinary runtime-linked `alien --bin` output. A successful match is a statement about the bytes read, not a SIP isolation certificate or authorization to execute the file in-process. The verifier does not load or run it.
+
+From the repository root, run [`tests/run_os_sip_test.aln`](../tests/run_os_sip_test.aln) for the binding prerequisite gate. It rebuilds the tools and runs the binding and strict MIR regressions, without attempting SIP execution.
+
 ### Executable Alien Scripts (`build/alien-run`)
 
 Alien's source reader skips a leading `#!` shebang on line 0, enabling directly executable scripts (`#!/usr/bin/env alien-run`) backed by a verified binary cache (`~11 ms` zero-fork warm cache hit):
