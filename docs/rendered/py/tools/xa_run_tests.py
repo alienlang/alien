@@ -2324,6 +2324,8 @@ def xrt_fmt_check_bench_files():
     return [
         "bench/gopt/alien_arm.aln",
         "bench/gopt/run.aln",
+        "bench/manifold/alien_arm.aln",
+        "bench/manifold/run.aln",
         "bench/bvp_colloc/alien_arm.aln",
         "bench/bvp_colloc/run.aln",
         "bench/sat/run.aln",
@@ -2519,6 +2521,9 @@ def xrt_fmt_check_test_files():
     return [
         "tests/exp_gopt_cmaes_test.aln",
         "tests/exp_gopt_cmaes_edge_test.aln",
+        "tests/exp_manifold_tsne_test.aln",
+        "tests/exp_manifold_tsne_edge_test.aln",
+        "tests/exp_manifold_review_test.aln",
         "tests/exp_quad_cubature_test.aln",
         "tests/exp_quad_cubature_edge_test.aln",
         "tests/exp_bvp_colloc_test.aln",
@@ -3095,6 +3100,7 @@ def xrt_wave1_exp_jobs_a(repo, env_s, wd):
 # local
 def xrt_wave1_exp_jobs_b(repo, env_s, wd):
     return [
+        xrt_cmd_job("exp-manifold-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["manifold"]), env_s, wd, None),
         xrt_cmd_job("exp-bvp-colloc-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["bvp_colloc"]), env_s, wd, None),
         xrt_cmd_job("exp-specfn-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["specfn"]), env_s, wd, None),
         xrt_cmd_job("exp-quad-nd-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["quad_nd"]), env_s, wd, None),

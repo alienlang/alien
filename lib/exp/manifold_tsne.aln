@@ -1,0 +1,563 @@
+;;; Exact affinities and KL, dense and Barnes-Hut t-SNE, and fuzzy graph UMAP.
+(module exp.manifold_tsne
+  (import result :as r)
+  (import exp.manifold_mds :as m)
+  (import exp.manifold_spectral :as sp)
+  (import exp.stats_num :as num)
+  (import exp.ml.math_pure :as math)
+  (export manifold-tsne-affinities manifold-tsne-kl manifold-tsne-gradient manifold-tsne
+    manifold-umap-affinity manifold-umap)
+
+  ;; Inclusive comparisons keep the two evaluated operands in the f64 domain.
+  (defmacro f64<= (a b) `(let ((a# ,a) (b# ,b)) (or (f64< a# b#) (f64= a# b#))))
+
+  ;; Reverses the inclusive f64 comparison without introducing generic dispatch.
+  (defmacro f64>= (a b) `(f64<= ,b ,a))
+
+  ;; Converts a guarded fixnum seed into a nonzero Park-Miller state.
+  (def- rng-start ((seed i64)) -> i64
+    (let ((v (fxmod seed 2147483646))) (fx+ 1 (if (fx< v 0) (fx+ v 2147483646) v))))
+
+  ;; Keeps all RNG products in the fixnum range on both targets.
+  (def- rng ((seed i64)) -> i64 (fxmod (fx* seed 48271) 2147483647))
+
+  ;; Converts to an open-interval uniform for initialization and graph sampling.
+  (def- uniform ((state i64)) -> f64 (f64/ (f64 state) 2147483647.0))
+
+  ;; Finds the minimum finite off-diagonal row distance.
+  (def- row-min ((sq f64-vec) (base i64) (self i64) (j i64) (n i64) (v f64)) -> f64
+    (cond ((fx= j n) v)
+          ((fx= j self) (row-min sq base self (fx+ j 1) n v))
+          (t (row-min sq base self (fx+ j 1) n (num/min-f v (f64-vec-ref sq (fx+ base j)))))))
+
+  ;; Counts minimum-distance ties and finds the first positive gap to condition the entropy search.
+  (def- gaps ((sq f64-vec) (base i64) (self i64) (j i64) (n i64) (lo f64) (gap f64) (ties i64))
+    -> (pair f64 i64)
+    (cond ((fx= j n) (cons gap ties))
+          ((fx= j self) (gaps sq base self (fx+ j 1) n lo gap ties))
+          (t (let ((g (f64- (f64-vec-ref sq (fx+ base j)) lo)))
+               (if (f64= g 0.0) (gaps sq base self (fx+ j 1) n lo gap (fx+ ties 1))
+                 (gaps sq base self (fx+ j 1) n lo (num/min-f g gap) ties))))))
+
+  ;; Bundles one calibrated row, without exposing a reader-constructible workspace type.
+  (struct PerpRow (sq f64-vec) (base i64) (self i64) (n i64) (min f64) (gap f64))
+
+  ;; Scales by the first positive gap, preserving exact nearest ties even when the ratio overflows.
+  (def- scaled-gap ((row PerpRow) (j i64) (beta f64)) -> f64
+    (if (f64= beta 0.0) 0.0
+      (let* ((delta (f64- (f64-vec-ref (perprow-sq row) (fx+ (perprow-base row) j)) (perprow-min row)))
+             (v (if (f64<= beta 1.0) (f64/ (f64* beta delta) (perprow-gap row))
+                  (f64* beta (f64/ delta (perprow-gap row))))))
+        v)))
+
+  ;; Sums the partition function and first energy moment, skipping exact underflow contributions.
+  (def- partition ((row PerpRow) (beta f64) (j i64) (z f64) (m1 f64)) -> (pair f64 f64)
+    (cond ((fx= j (perprow-n row)) (cons z m1))
+          ((fx= j (perprow-self row)) (partition row beta (fx+ j 1) z m1))
+          (t (let ((u (scaled-gap row j beta)))
+               (if (f64> u 745.0) (partition row beta (fx+ j 1) z m1)
+                 (let ((p (math/exp (f64- 0.0 u))))
+                   (partition row beta (fx+ j 1) (f64+ z p) (f64+ m1 (f64* u p)))))))))
+
+  ;; Solves the monotone entropy equation, expanding towards smaller inverse widths when needed.
+  (def- calibrate ((row PerpRow) (target f64) (lo f64) (hi f64) (beta f64) (left i64))
+    -> (r/Result (vec f64) str)
+    (let* ((p (partition row beta 0 0.0 0.0)) (z (car p))
+           (h (f64+ (math/log z) (f64/ (cdr p) z))))
+      (cond ((f64< (num/abs (f64- h target)) 5e-12) (r/Ok (vec beta z h)))
+            ((fx= left 0) (r/Err "manifold: requested entropy is not representable"))
+            ((f64> h target) (calibrate row target beta hi (f64* 0.5 (f64+ beta hi)) (fx- left 1)))
+            ((f64= lo 0.0) (calibrate row target lo beta (f64* 0.5 beta) (fx- left 1)))
+            (t (calibrate row target lo beta (f64* 0.5 (f64+ lo beta)) (fx- left 1))))))
+
+  ;; Emits the calibrated row. A negative beta marks the limiting nearest-tie distribution.
+  (def- emit-row ((row PerpRow) (beta f64) (z f64) (j i64) (p !f64-vec)) -> !f64-vec
+    (if (fx= j (perprow-n row)) p
+      (let* ((i (fx+ (perprow-base row) j))
+             (v (cond ((fx= j (perprow-self row)) 0.0)
+                      ((f64< beta 0.0) (if (f64= (f64-vec-ref (perprow-sq row) i) (perprow-min row)) 1.0 0.0))
+                      (t (let ((u (scaled-gap row j beta))) (if (f64> u 745.0) 0.0 (math/exp (f64- 0.0 u))))))))
+        (emit-row row beta z (fx+ j 1) (f64-vec-set p i (f64/ v z))))))
+
+  ;; Symmetrizes the directed conditionals with zero diagonal and unit total mass.
+  (def- joint ((p &f64-vec) (n i64) (i i64) (j i64) (q !f64-vec)) -> f64-vec
+    (cond ((fx= i n) q)
+          ((fx= j n) (joint p n (fx+ i 1) (fx+ i 2) q))
+          (t (let* ((a (fx+ (fx* i n) j)) (b (fx+ (fx* j n) i))
+                    (x (f64/ (f64+ (f64-vec-ref p a) (f64-vec-ref p b)) (f64 (fx* 2 n)))))
+               (joint p n i (fx+ j 1) (f64-vec-set (f64-vec-set q a x) b x))))))
+
+  ;; Calibrates each conditional independently; impossible nearest-distance ties fail closed.
+  (def- conditionals ((sq f64-vec) (n i64) (target f64) (perp f64) (i i64) (p !f64-vec) (h !f64-vec))
+    -> (r/Result (vec f64-vec) str)
+    (if (fx= i n) (r/Ok (vec (joint p n 0 1 (f64-vec-make (fx* n n) 0.0)) p h))
+      (let* ((b (fx* i n)) (lo (row-min sq b i 0 n 1e220)) (g (gaps sq b i 0 n lo 1e220 0))
+             (row (make-perprow sq b i n lo (car g))) (ties (f64 (cdr g)))
+             (choice (cond ((f64= perp (f64 (fx- n 1))) (r/Ok (vec 0.0 perp target)))
+                           ((f64= perp ties) (r/Ok (vec -1.0 perp target)))
+                           ((f64< perp ties) (r/Err "manifold: perplexity below nearest-tie count"))
+                           (t (calibrate row target 0.0 750.0 375.0 1200)))))
+        (match choice
+          ((r/Err e) (r/Err e))
+          ((r/Ok w)
+           (conditionals sq n target perp (fx+ i 1) (emit-row row (at w 0) (at w 1) 0 p)
+             (f64-vec-set h i (f64/ (at w 2) 0.6931471805599453))))))))
+
+  ;; Returns #(joint conditional entropy-bits). Feasible perplexities lie in [1,n-1].
+  (def (manifold-tsne-affinities a) ((x f64-vec) (n int) (d int) (perplexity f64) (lim a)) -> (r/Result (vec f64-vec) str)
+    (if (not (and (fixnump n) (fixnump d) (fx>= n 2) (fx<= n 5792) (num/finite? perplexity)
+                (not (f64< perplexity 1.0)) (not (f64> perplexity (f64 (fx- n 1))))))
+      (r/Err "manifold: invalid perplexity or shape")
+      (match (m/manifold-squared-distances x n d lim)
+        ((r/Err e) (r/Err e))
+        ((r/Ok sq) (conditionals sq n (math/log perplexity) perplexity 0
+                     (f64-vec-make (fx* n n) 0.0) (f64-vec-make n 0.0))))))
+
+  ;; Computes low-dimensional distance with a fixed sum order.
+  (def- low-dist2 ((y f64-vec) (a i64) (b i64) (d i64) (s f64)) -> f64
+    (if (fx= d 0) s
+      (let ((v (f64- (f64-vec-ref y a) (f64-vec-ref y b))))
+        (low-dist2 y (fx+ a 1) (fx+ b 1) (fx- d 1) (f64+ s (f64* v v))))))
+
+  ;; Fast path for the common planar geometry, preserving the generic reduction order.
+  (def- planar-dist2 ((y f64-vec) (a i64) (b i64)) -> f64
+    (let ((x (f64- (f64-vec-ref y a) (f64-vec-ref y b)))
+          (v (f64- (f64-vec-ref y (fx+ a 1)) (f64-vec-ref y (fx+ b 1)))))
+      (f64+ (f64* x x) (f64* v v))))
+
+  ;; Checks symmetry and mass with compensated summation, including large nearly uniform joint distributions.
+  (def- prob-scan ((p f64-vec) (n i64) (i i64) (j i64) (sum f64) (error0 f64)) -> bool
+    (cond ((fx= i n) (f64< (num/abs (f64- sum 1.0)) 1e-12))
+          ((fx= j n) (prob-scan p n (fx+ i 1) (fx+ i 1) sum error0))
+          (t (let ((x (f64-vec-ref p (fx+ (fx* i n) j))))
+               (if (fx= i j) (and (f64= x 0.0) (prob-scan p n i (fx+ j 1) sum error0))
+                 (and (num/finite? x) (not (f64< x 0.0)) (not (f64> x 1.0))
+                   (f64= x (f64-vec-ref p (fx+ (fx* j n) i)))
+                   (let* ((y (f64- (f64* 2.0 x) error0)) (total (f64+ sum y)))
+                     (prob-scan p n i (fx+ j 1) total (f64- (f64- total sum) y)))))))))
+
+  ;; Sums P*log(P) once, avoiding repeated logarithms of high-dimensional affinities.
+  (def- p-logp ((p f64-vec) (n i64) (i i64) (j i64) (s f64)) -> f64
+    (cond ((fx= i n) (f64* 2.0 s))
+          ((fx= j n) (p-logp p n (fx+ i 1) (fx+ i 2) s))
+          (t (let ((x (f64-vec-ref p (fx+ (fx* i n) j))))
+               (p-logp p n i (fx+ j 1) (if (f64= x 0.0) s (f64+ s (f64* x (math/log x)))))))))
+
+  ;; Holds validated joint probabilities and the precomputed, embedding-independent KL term.
+  (struct Joint (p f64-vec) (n i64) (d i64) (plogp f64))
+
+  ;; Fuses the exact Student-t normalizer and embedding-dependent KL reduction over unordered pairs.
+  (def- kl-pairs ((w Joint) (y f64-vec) (i i64) (j i64) (z f64) (s f64)) -> (values f64 f64)
+    (let ((n (joint-n w)) (d (joint-d w)))
+      (cond ((fx= i n) (let ((zz (f64* 2.0 z))) (values zz (f64+ (joint-plogp w) (f64+ (f64* 2.0 s) (math/log zz))))))
+            ((fx= j n) (kl-pairs w y (fx+ i 1) (fx+ i 2) z s))
+            (t (let* ((a (fx* i d)) (b (fx* j d))
+                      (dist (if (fx= d 2) (planar-dist2 y a b) (low-dist2 y a b d 0.0)))
+                      (den (f64+ 1.0 dist)) (p (f64-vec-ref (joint-p w) (fx+ (fx* i n) j))))
+                 (kl-pairs w y i (fx+ j 1) (f64+ z (f64/ 1.0 den))
+                   (if (f64= p 0.0) s (f64+ s (f64* p (math/log den))))))))))
+
+  ;; Uses the actual floating-point input mass for an independently supplied near-unit joint distribution.
+  (def- measured-kl ((p f64-vec) (y f64-vec) (n i64) (d i64)) -> f64
+    (bind ((z f64) (v f64)) (kl-pairs (make-joint p n d (p-logp p n 0 1 0.0)) y 0 1 0.0 0.0)
+      (let ((ans (f64+ v (f64* (f64- (f64-vec-sum p) 1.0) (math/log z))))) ans)))
+
+  ;; Computes exact KL(P||Q) for a supplied symmetric unit-mass P and finite embedding.
+  (def (manifold-tsne-kl a) ((p f64-vec) (y f64-vec) (n int) (d int) (lim a)) -> (r/Result f64 str)
+    (if (and (fixnump n) (fixnump d) (fx< d n) (m/manifold-points? y n d lim)
+             (fx= (len p) (fx* n n)) (prob-scan p n 0 0 0.0 0.0))
+      (num/finite-result (measured-kl p y n d)) (r/Err "manifold: invalid t-SNE probabilities or coordinates")))
+
+  ;; Adds scaled pairwise derivatives for generic-dimensional exact t-SNE.
+  (def- grad-add ((x f64-vec) (a i64) (b i64) (end i64) (w f64) (out !f64-vec)) -> !f64-vec
+    (if (fx= a end) out
+      (let* ((v (f64* w (f64- (f64-vec-ref x a) (f64-vec-ref x b))))
+             (va (f64+ (f64-vec-ref out a) v)) (vb (f64- (f64-vec-ref out b) v)))
+        (grad-add x (fx+ a 1) (fx+ b 1) end w (f64-vec-set (f64-vec-set out a va) b vb)))))
+
+  ;; Evaluates the exact gradient with antisymmetric updates for each unordered pair.
+  (def- exact-grad ((w Joint) (y f64-vec) (iz f64) (ex f64) (i i64) (j i64) (out !f64-vec)) -> f64-vec
+    (let ((n (joint-n w)) (d (joint-d w)))
+      (cond ((fx= i n) out)
+            ((fx= j n) (exact-grad w y iz ex (fx+ i 1) (fx+ i 2) out))
+            (t (let* ((a (fx* i d)) (b (fx* j d)) (q (f64/ 1.0 (f64+ 1.0 (low-dist2 y a b d 0.0))))
+                      (p (f64* ex (f64-vec-ref (joint-p w) (fx+ (fx* i n) j))))
+                      (mul (f64* (f64* 4.0 q) (f64- p (f64* q iz)))))
+                 (exact-grad w y iz ex i (fx+ j 1) (grad-add y a b (fx+ a d) mul out)))))))
+
+  ;; Keeps both planar components live for the entire ordered pair update.
+  (def- exact-grad2 ((p f64-vec) (y f64-vec) (n i64) (iz f64) (ex f64) (i i64) (j i64) (out !f64-vec)) -> f64-vec
+    (cond ((fx= i n) out)
+          ((fx= j n) (exact-grad2 p y n iz ex (fx+ i 1) (fx+ i 2) out))
+          (t (let* ((a (fx* i 2)) (b (fx* j 2)) (ay (fx+ a 1)) (by (fx+ b 1))
+                    (dx (f64- (f64-vec-ref y a) (f64-vec-ref y b)))
+                    (dy (f64- (f64-vec-ref y ay) (f64-vec-ref y by)))
+                    (q (f64/ 1.0 (f64+ 1.0 (f64+ (f64* dx dx) (f64* dy dy)))))
+                    (attr (f64* ex (f64-vec-ref p (fx+ (fx* i n) j))))
+                    (w (f64* (f64* 4.0 q) (f64- attr (f64* q iz))))
+                    (u (f64* w dx)) (v (f64* w dy))
+                    (x0 (f64+ (f64-vec-ref out a) u)) (x1 (f64- (f64-vec-ref out b) u))
+                    (y0 (f64+ (f64-vec-ref out ay) v)) (y1 (f64- (f64-vec-ref out by) v)))
+               (exact-grad2 p y n iz ex i (fx+ j 1)
+                 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out a x0) b x1) ay y0) by y1))))))
+
+  ;; Selects the unrolled planar implementation once; other dimensions use the general pair update.
+  (def- attraction-gradient ((w Joint) (y f64-vec) (iz f64) (ex f64)) -> f64-vec
+    (let (((out !f64-vec) (f64-vec-make (len y) 0.0)))
+      (if (fx= (joint-d w) 2) (exact-grad2 (joint-p w) y (joint-n w) iz ex 0 1 out)
+        (exact-grad w y iz ex 0 1 out))))
+
+  ;; Four fixed children use deterministic quadrant order; coincident points can share a leaf.
+  (data Quad QuadEmpty
+    (QuadLeaf (x f64) (y f64) (count i64) (points (list i64)) (coincident bool))
+    (QuadBranch (x f64) (y f64) (count i64) (width f64) (mid-x f64) (mid-y f64)
+                (q0 Quad) (q1 Quad) (q2 Quad) (q3 Quad)))
+
+  ;; Gets the x coordinate from a validated packed two-dimensional row.
+  (def- px ((y f64-vec) (i i64)) -> f64 (f64-vec-ref y (fx* 2 i)))
+
+  ;; Gets the y coordinate from a validated packed two-dimensional row.
+  (def- py ((y f64-vec) (i i64)) -> f64 (f64-vec-ref y (fx+ 1 (fx* 2 i))))
+
+  ;; Scans a subtree's exact bounds and center of mass.
+  (def- bounds ((x f64-vec) (ids (list i64)) (lx f64) (ly f64) (hx f64) (hy f64) (sx f64) (sy f64) (n i64))
+    -> (values f64 f64 f64 f64 f64 f64 i64)
+    (if (null ids) (values lx ly hx hy (f64/ sx (f64 n)) (f64/ sy (f64 n)) n)
+      (let ((a (px x (car ids))) (b (py x (car ids))))
+        (bounds x (cdr ids) (num/min-f lx a) (num/min-f ly b) (num/max-f hx a) (num/max-f hy b)
+          (f64+ sx a) (f64+ sy b) (fx+ n 1)))))
+
+  ;; Resolves midpoint ties consistently in both tree creation and self-exclusion.
+  (def- quadrant ((x f64) (y f64) (a f64) (b f64)) -> i64
+    (fx+ (if (f64< x a) 0 1) (if (f64< y b) 0 2)))
+
+  ;; Partitions IDs without splitting identical points or retaining a per-node dense array.
+  (def- split ((x f64-vec) (ids (list i64)) (a f64) (b f64)
+                (q0 (list i64)) (q1 (list i64)) (q2 (list i64)) (q3 (list i64)))
+    -> (values (list i64) (list i64) (list i64) (list i64))
+    (if (null ids) (values q0 q1 q2 q3)
+      (let ((i (car ids)) (tail (cdr ids)))
+        (case (quadrant (px x i) (py x i) a b)
+          (0 (split x tail a b (cons i q0) q1 q2 q3))
+          (1 (split x tail a b q0 (cons i q1) q2 q3))
+          (2 (split x tail a b q0 q1 (cons i q2) q3))
+          (t (split x tail a b q0 q1 q2 (cons i q3)))))))
+
+  ;; Builds a bounded-depth 2D Barnes-Hut tree; depth-limited leaves use exact interactions.
+  (def- tree ((x f64-vec) (ids (list i64)) (left i64)) -> Quad
+    (if (null ids)
+      (QuadEmpty)
+      (let ((a (px x (car ids)))
+            (b (py x (car ids))))
+        (bind ((lx f64) (ly f64) (hx f64) (hy f64) (cx f64) (cy f64) (n i64))
+          (bounds x (cdr ids) a b a b a b 1)
+          (let ((w (num/max-f (f64- hx lx) (f64- hy ly))))
+            (cond
+              ((f64= w 0.0) (QuadLeaf a b n ids t))
+              ((fx= left 0) (QuadLeaf cx cy n ids nil))
+              (t
+               (let* ((mx (f64* 0.5 (f64+ lx hx))) (my (f64* 0.5 (f64+ ly hy))) (s (fx- left 1)))
+                 (bind ((q0 (list i64)) (q1 (list i64)) (q2 (list i64)) (q3 (list i64)))
+                   (split x ids mx my nil nil nil nil)
+                   (QuadBranch cx cy n w mx my (tree x q0 s) (tree x q1 s) (tree x q2 s) (tree x q3 s)))))))))))
+
+  ;; Applies each coordinate before the second q so q^2 cannot underflow first.
+  (def- mass-force ((dx f64) (dy f64) (n f64) (sq f64) (z f64) (rx f64) (ry f64)) -> (values f64 f64 f64)
+    (let* ((q (f64/ 1.0 (f64+ 1.0 sq))) (w (f64* n q)))
+      (values (f64+ z w) (f64+ rx (f64* (f64* dx w) q)) (f64+ ry (f64* (f64* dy w) q)))))
+
+  ;; Directly evaluates a depth-limited leaf, excluding the query point by index.
+  (def- leaf-force ((y f64-vec) (ids (list i64)) (self i64) (x f64) (v f64) (z f64) (rx f64) (ry f64))
+    -> (values f64 f64 f64)
+    (cond ((null ids) (values z rx ry))
+          ((fx= (car ids) self) (leaf-force y (cdr ids) self x v z rx ry))
+          (t (let* ((dx (f64- x (px y (car ids)))) (dy (f64- v (py y (car ids)))) (sq (f64+ (f64* dx dx) (f64* dy dy))))
+               (bind ((new-z f64) (xx f64) (yy f64)) (mass-force dx dy 1.0 sq z rx ry)
+                 (leaf-force y (cdr ids) self x v new-z xx yy))))))
+
+  ;; Accepts a far node only if it does not contain the query point and meets the opening criterion.
+  (def- tree-force ((tr Quad) (y f64-vec) (self i64) (x f64) (v f64) (theta2 f64) (inside bool)
+                    (z f64) (rx f64) (ry f64)) -> (values f64 f64 f64)
+    (match tr
+      ((QuadEmpty) (values z rx ry))
+      ((QuadLeaf cx cy n ids coincident)
+       (if coincident
+         (let* ((dx (f64- x cx)) (dy (f64- v cy)) (sq (f64+ (f64* dx dx) (f64* dy dy))))
+           (mass-force dx dy (f64 (if inside (fx- n 1) n)) sq z rx ry))
+         (leaf-force y ids self x v z rx ry)))
+      ((QuadBranch cx cy n w a b q0 q1 q2 q3)
+       (let* ((dx (f64- x cx)) (dy (f64- v cy)) (sq (f64+ (f64* dx dx) (f64* dy dy))))
+         (if (and (not inside) (f64< (f64* w w) (f64* theta2 sq))) (mass-force dx dy (f64 n) sq z rx ry)
+           (let ((q (if inside (quadrant x v a b) -1)))
+             (bind ((z0 f64) (x0 f64) (y0 f64)) (tree-force q0 y self x v theta2 (fx= q 0) z rx ry)
+               (bind ((z1 f64) (x1 f64) (y1 f64)) (tree-force q1 y self x v theta2 (fx= q 1) z0 x0 y0)
+                 (bind ((z2 f64) (x2 f64) (y2 f64)) (tree-force q2 y self x v theta2 (fx= q 2) z1 x1 y1)
+                   (tree-force q3 y self x v theta2 (fx= q 3) z2 x2 y2))))))))))
+
+  ;; Builds the initial point list in index order.
+  (def- ids ((i i64) (out (list i64))) -> (list i64)
+    (if (fx< i 0) out (ids (fx- i 1) (cons i out))))
+
+  ;; Records approximate repulsions and sums the corresponding normalizer across rows.
+  (def- all-repulsions ((tr Quad) (y f64-vec) (n i64) (theta2 f64) (i i64) (z f64) (out !f64-vec))
+    -> (pair f64 f64-vec)
+    (if (fx= i n) (cons z out)
+      (bind ((mass f64) (x f64) (v f64)) (tree-force tr y i (px y i) (py y i) theta2 t 0.0 0.0 0.0)
+        (let ((p (fx* i 2)))
+          (all-repulsions tr y n theta2 (fx+ i 1) (f64+ z mass) (f64-vec-set (f64-vec-set out p x) (fx+ p 1) v))))))
+
+  ;; Combines exact dense attraction with the quadtree-reduced repulsive correction.
+  (def- subtract-force ((p f64-vec) (q f64-vec) (iz f64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len p)) out
+      (subtract-force p q iz (fx+ i 1) (f64-vec-set out i
+        (f64- (f64-vec-ref p i) (f64* iz (f64-vec-ref q i)))))))
+
+  ;; Runs the Barnes-Hut path; theta zero still exercises tree traversal and self-exclusion.
+  (def- bh-grad ((w Joint) (y f64-vec) (theta f64) (ex f64)) -> f64-vec
+    (let* ((n (joint-n w)) (tr (tree y (ids (fx- n 1) nil) 32))
+           (q (all-repulsions tr y n (f64* theta theta) 0 0.0 (f64-vec-make (len y) 0.0)))
+           (a (attraction-gradient w y 0.0 ex)))
+      (subtract-force a (cdr q) (f64/ 4.0 (car q)) 0 (f64-vec-make (len y) 0.0))))
+
+  ;; Validates optimizer mode and dimension before a gradient allocates scratch.
+  (def- method? ((mode sym) (d i64) (theta f64)) -> bool
+    (and (num/finite? theta) (not (f64< theta 0.0)) (not (f64> theta 1.0))
+         (or (eq mode 'exact) (and (eq mode 'barnes-hut) (fx= d 2)))))
+
+  ;; Exposes a single gradient for independent numerical checks or external optimization.
+  (def (manifold-tsne-gradient a) ((p f64-vec) (y f64-vec) (n int) (d int) (mode sym) (theta f64) (lim a))
+    -> (r/Result f64-vec str)
+    (if (not (and (fixnump n) (fixnump d) (fx< d n) (method? mode d theta) (m/manifold-points? y n d lim)
+                  (fx= (len p) (fx* n n)) (prob-scan p n 0 0 0.0 0.0)))
+      (r/Err "manifold: invalid t-SNE gradient input")
+      (let* ((w (make-joint p n d 0.0))
+             (g (if (eq mode 'barnes-hut) (bh-grad w y theta 1.0)
+                  (bind ((z f64) (unused f64)) (kl-pairs w y 0 1 0.0 0.0)
+                    (attraction-gradient w y (f64/ 1.0 z) 1.0)))))
+        (if (num/finite-vector? g) (r/Ok g) (r/Err "manifold: t-SNE gradient overflow")))))
+
+  ;; Generates deterministic N(0, 1e-8) lanes from two Park-Miller uniforms each.
+  (def- gaussian-start ((state i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len out)) out
+      (let* ((a (rng state)) (b (rng a))
+             (v (f64* (f64sqrt (f64* -2.0 (math/log (uniform a))))
+                      (math/cos (f64* 6.283185307179586 (uniform b))))))
+        (gaussian-start b (fx+ i 1) (f64-vec-set out i (f64* 0.0001 v))))))
+
+  ;; Holds scalar optimizer options that have already passed public validation.
+  (struct GradientPlan (joint Joint) (method sym) (theta f64) (ex f64) (early i64) (rate f64))
+
+  ;; Reduces a strided column in a fixed order for translation-invariant centering.
+  (def- column-sum ((y f64-vec) (d i64) (i i64) (s f64)) -> f64
+    (if (fx>= i (len y)) s
+      (column-sum y d (fx+ i d) (f64+ s (f64-vec-ref y i)))))
+
+  ;; Builds the per-coordinate centroid for the next iteration.
+  (def- center-vector ((y f64-vec) (n i64) (d i64) (i i64) (avg !f64-vec)) -> f64-vec
+    (if (fx= i d) avg
+      (center-vector y n d (fx+ i 1) (f64-vec-set avg i (f64/ (column-sum y d i 0.0) (f64 n))))))
+
+  ;; Centers the new embedding without affecting the momentum state.
+  (def- recenter ((y f64-vec) (avg f64-vec) (p i64) (out !f64-vec)) -> f64-vec
+    (if (fx= p (len y)) out
+      (recenter y avg (fx+ p 1) (f64-vec-set out p (f64- (f64-vec-ref y p) (f64-vec-ref avg (fxmod p (len avg))))))))
+
+  ;; Adaptive Jacobs gains increase on a sign change and decay otherwise, with a 0.01 floor.
+  (def- update-lanes ((g f64-vec) (v f64-vec) (a f64-vec) (rate f64) (mom f64) (p i64)
+                     (vo !f64-vec) (ao !f64-vec)) -> (pair f64-vec f64-vec)
+    (if (fx= p (len g)) (cons vo ao)
+      (let* ((gp (f64-vec-ref g p)) (vp (f64-vec-ref v p)) (ap (f64-vec-ref a p))
+             (gain (if (eq (f64> gp 0.0) (f64> vp 0.0)) (num/max-f 0.01 (f64* 0.8 ap)) (f64+ ap 0.2)))
+             (speed (f64- (f64* mom vp) (f64* rate (f64* gain gp)))))
+        (update-lanes g v a rate mom (fx+ p 1) (f64-vec-set vo p speed) (f64-vec-set ao p gain)))))
+
+  ;; Tracks exact unexaggerated KL at every state, including the initial and final coordinates.
+  (def- optimize ((plan GradientPlan) (y f64-vec) (v f64-vec) (a f64-vec) (step i64) (record !f64-vec))
+    -> (r/Result (pair f64-vec f64-vec) str)
+    (let* ((w (gradientplan-joint plan)) (n (joint-n w)) (d (joint-d w)))
+      (bind ((z f64) (kl f64)) (kl-pairs w y 0 1 0.0 0.0)
+        (if (not (num/finite? kl)) (r/Err "manifold: unrepresentable t-SNE iterate")
+          (let* (((rec !f64-vec) (f64-vec-set record step kl)) (next (fx+ step 1)))
+            (if (fx= next (len rec)) (r/Ok (cons y rec))
+              (let* ((warm (fx< step (gradientplan-early plan))) (ex (if warm (gradientplan-ex plan) 1.0))
+                     (sz (len y))
+                     (g (if (eq (gradientplan-method plan) 'barnes-hut) (bh-grad w y (gradientplan-theta plan) ex)
+                          (attraction-gradient w y (f64/ 1.0 z) ex)))
+                     (u (update-lanes g v a (gradientplan-rate plan) (if warm 0.5 0.8) 0
+                          (f64-vec-make sz 0.0) (f64-vec-make sz 0.0)))
+                     (raw (f64-vec-add y (car u)))
+                     (yn (recenter raw (center-vector raw n d 0 (f64-vec-make d 0.0)) 0 (f64-vec-make sz 0.0))))
+                (if (num/finite-vector? yn) (optimize plan yn (car u) (cdr u) next rec)
+                  (r/Err "manifold: unrepresentable t-SNE iterate")))))))))
+
+  ;; Runs a fixed number of t-SNE updates; returns (row-major embedding . exact KL history).
+  (def (manifold-tsne a) ((x f64-vec) (n int) (d int) (out int) (perplexity f64) (steps int) (seed int)
+                          (mode sym) (theta f64) (early int) (exaggeration f64) (rate f64) (lim a))
+    -> (r/Result (pair f64-vec f64-vec) str)
+    (match (m/manifold-budget lim)
+      ((r/Err e) (r/Err e))
+      ((r/Ok b)
+       (if (not (and (fixnump n) (fixnump d) (fixnump out) (fixnump steps) (fixnump seed) (fixnump early)
+                   (fx>= out 1) (fx< out n) (fx>= steps 1) (fx<= steps (at b 2)) (fx< steps (at b 1))
+                   (fx>= early 0) (fx< early steps) (method? mode out theta) (num/finite? rate)
+                   (f64> rate 0.0) (f64<= rate 1000000.0) (num/finite? exaggeration)
+                   (f64>= exaggeration 1.0) (f64<= exaggeration 100.0)))
+         (r/Err "manifold: invalid t-SNE optimizer options")
+         (match (manifold-tsne-affinities x n d perplexity lim)
+           ((r/Err e) (r/Err e))
+           ((r/Ok affinity)
+            (let* ((p (at affinity 0)) (sz (fx* n out)) (w (make-joint p n out (p-logp p n 0 1 0.0)))
+                   (plan (make-gradientplan w mode theta exaggeration early rate)))
+              (optimize plan (gaussian-start (rng-start seed) 0 (f64-vec-make sz 0.0)) (f64-vec-make sz 0.0)
+                (f64-vec-make sz 1.0) 0 (f64-vec-make (fx+ steps 1) 0.0)))))))))
+
+  ;; Reads the true Euclidean distance of a sorted directed neighbor edge.
+  (def- edge-dist ((sq f64-vec) (nn i32-vec) (row i64) (slot i64)) -> f64
+    (f64sqrt (f64-vec-ref sq (fx+ row (i32-vec-ref nn slot)))))
+
+  ;; Local connectivity one means rho is the distance of the first distinct neighbor.
+  (def- rho ((sq f64-vec) (nn i32-vec) (row i64) (j i64) (end i64)) -> f64
+    (if (fx= j end) 0.0
+      (let ((d (edge-dist sq nn row j))) (if (f64> d 0.0) d (rho sq nn row (fx+ j 1) end)))))
+
+  ;; Evaluates a smooth kNN directed edge membership, including the coincident-point limit.
+  (def- membership ((d f64) (rho f64) (sigma f64)) -> f64
+    (cond ((f64<= d rho) 1.0) ((f64= sigma 0.0) 0.0)
+          (t (let ((v (math/exp (f64/ (f64- rho d) sigma)))) v))))
+
+  ;; Sums row membership at a candidate smooth kNN bandwidth.
+  (def- smooth-sum ((sq f64-vec) (nn i32-vec) (row i64) (j i64) (end i64) (rho f64) (sigma f64) (s f64)) -> f64
+    (if (fx= j end) s
+      (smooth-sum sq nn row (fx+ j 1) end rho sigma (f64+ s (membership (edge-dist sq nn row j) rho sigma)))))
+
+  ;; Matches log2(k) with a positive bandwidth; ties above that mass give the zero-width limit.
+  (def- smooth-sigma ((sq f64-vec) (nn i32-vec) (row i64) (j i64) (end i64) (rho f64) (target f64)
+                      (lo f64) (hi f64) (left i64)) -> f64
+    (let* ((mid (f64* 0.5 (f64+ lo hi))) (s (smooth-sum sq nn row j end rho mid 0.0)))
+      (cond ((or (fx= left 0) (f64< (num/abs (f64- s target)) 1e-9)) mid)
+            ((f64> s target) (smooth-sigma sq nn row j end rho target lo mid (fx- left 1)))
+            (t (smooth-sigma sq nn row j end rho target mid hi (fx- left 1))))))
+
+  ;; Writes only the directed kNN edge memberships for one sample.
+  (def- memberships ((sq f64-vec) (nn i32-vec) (row i64) (j i64) (end i64)
+                     (rho f64) (sigma f64) (out !f64-vec)) -> !f64-vec
+    (if (fx= j end) out
+      (memberships sq nn row (fx+ j 1) end rho sigma
+        (f64-vec-set out (fx+ row (i32-vec-ref nn j)) (membership (edge-dist sq nn row j) rho sigma)))))
+
+  ;; Combines two directed memberships by probabilistic union, not arithmetic averaging.
+  (def- fuzzy-union ((out !f64-vec) (n i64) (i i64) (j i64)) -> f64-vec
+    (cond ((fx= i n) out)
+          ((fx= j n) (fuzzy-union out n (fx+ i 1) (fx+ i 2)))
+          (t (let* ((p (fx+ (fx* i n) j)) (q (fx+ (fx* j n) i))
+                    (a (f64-vec-ref out p)) (b (f64-vec-ref out q)) (w (f64+ a (f64* (f64- 1.0 a) b))))
+               (fuzzy-union (f64-vec-set (f64-vec-set out p w) q w) n i (fx+ j 1))))))
+
+  ;; Fits each row's radius/bandwidth separately before taking the fuzzy union.
+  (def- directed ((sq f64-vec) (nn i32-vec) (n i64) (k i64) (target f64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) (fuzzy-union out n 0 1)
+      (let* ((j (fx* i k)) (end (fx+ j k)) (row (fx* i n)) (p (rho sq nn row j end))
+             (diameter (edge-dist sq nn row (fx- end 1)))
+             (s (if (f64>= (smooth-sum sq nn row j end p 0.0 0.0) target) 0.0
+                  (smooth-sigma sq nn row j end p target 0.0 (f64* 4.0 diameter) 1100))))
+        (directed sq nn n k target (fx+ i 1) (memberships sq nn row j end p s out)))))
+
+  ;; Returns the symmetric fuzzy simplicial set from exact kNN with local connectivity one.
+  (def (manifold-umap-affinity a) ((x f64-vec) (n int) (d int) (k int) (lim a)) -> (r/Result f64-vec str)
+    (if (not (and (fixnump n) (fixnump d) (fixnump k) (fx>= k 2) (fx< k n))) (r/Err "manifold: invalid UMAP k")
+      (match (m/manifold-squared-distances x n d lim)
+        ((r/Err e) (r/Err e))
+        ((r/Ok sq)
+         (match (m/manifold-neighbors sq n k lim)
+           ((r/Err e) (r/Err e))
+           ((r/Ok nn) (r/Ok (directed sq nn n k (math/log2 (f64 k)) 0 (f64-vec-make (fx* n n) 0.0)))))))))
+
+  ;; Stores a sparse positive edge and its deterministic epoch interval for SGD.
+  (struct FuzzyEdge (from i64) (to i64) (period f64))
+
+  ;; Drops edges too weak to be sampled even once, retaining deterministic row-major order.
+  (def- fuzzy-edges ((w f64-vec) (n i64) (i i64) (cutoff f64) (out (list FuzzyEdge))) -> (list FuzzyEdge)
+    (if (fx< i 0) out
+      (let ((v (f64-vec-ref w i)))
+        (fuzzy-edges w n (fx- i 1) cutoff
+          (if (f64>= v cutoff) (cons (make-fuzzyedge (fx/ i n) (fxmod i n) (f64/ 1.0 v)) out) out)))))
+
+  ;; Holds the chosen low-dimensional curve 1/(1+a*r^(2b)).
+  (struct FuzzyPlan (n i64) (steps i64) (a f64) (b f64) (edges (list FuzzyEdge)))
+
+  ;; Clips each Euclidean gradient component as in sampled UMAP cross-entropy optimization.
+  (def- clipped ((v f64) (rate f64)) -> f64
+    (let ((x (f64* rate (num/max-f -4.0 (num/min-f 4.0 v))))) x))
+
+  ;; Applies the attractive update to both endpoints of one sampled positive edge.
+  (def- attract ((p FuzzyPlan) (y !f64-vec) (i i64) (j i64) (rate f64)) -> !f64-vec
+    (let* ((a (fx* i 2)) (b (fx* j 2)) (c (fx+ a 1)) (d (fx+ b 1))
+           (xa (f64-vec-ref y a)) (xb (f64-vec-ref y b)) (ya (f64-vec-ref y c)) (yb (f64-vec-ref y d))
+           (dx (f64- xa xb)) (dy (f64- ya yb)) (sq (f64+ (f64* dx dx) (f64* dy dy))))
+      (if (f64= sq 0.0) y
+        (let* ((u (f64* (fuzzyplan-a p) (math/pow sq (fuzzyplan-b p))))
+               (w (f64/ (f64* -2.0 (f64* (fuzzyplan-b p) u)) (f64* sq (f64+ 1.0 u))))
+               (vx (clipped (f64* w dx) rate)) (vy (clipped (f64* w dy) rate)))
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set y a (f64+ xa vx)) b (f64- xb vx))
+            c (f64+ ya vy)) d (f64- yb vy))))))
+
+  ;; Moves only the source on a non-edge sample; duplicates get no undefined direction.
+  (def- repel ((p FuzzyPlan) (y !f64-vec) (i i64) (j i64) (rate f64)) -> !f64-vec
+    (let* ((a (fx* i 2)) (b (fx* j 2)) (c (fx+ a 1)) (d (fx+ b 1))
+           (x (f64-vec-ref y a)) (v (f64-vec-ref y c)) (dx (f64- x (f64-vec-ref y b)))
+           (dy (f64- v (f64-vec-ref y d))) (sq (f64+ (f64* dx dx) (f64* dy dy))))
+      (if (f64= sq 0.0) y
+        (let* ((u (f64* (fuzzyplan-a p) (math/pow sq (fuzzyplan-b p))))
+               (w (f64/ (f64* 2.0 (fuzzyplan-b p)) (f64* (f64+ 0.001 sq) (f64+ 1.0 u)))))
+          (f64-vec-set (f64-vec-set y a (f64+ x (clipped (f64* w dx) rate))) c (f64+ v (clipped (f64* w dy) rate)))))))
+
+  ;; Advances the epoch after updating every scheduled edge and its negative samples.
+  (def- epoch-edges ((p FuzzyPlan) (todo (list FuzzyEdge)) (step i64) (rate f64) (state i64) (y !f64-vec)) -> f64-vec
+    (if (null todo) (epochs p (fx+ step 1) state y)
+      (let* ((e (car todo)) (period (fuzzyedge-period e))
+             (a (f64->int (f64/ (f64 step) period))) (b (f64->int (f64/ (f64 (fx- step 1)) period))))
+        (if (fx> a b)
+          (negatives p (cdr todo) step rate state (fuzzyedge-from e) 5
+            (attract p y (fuzzyedge-from e) (fuzzyedge-to e) rate))
+          (epoch-edges p (cdr todo) step rate state y)))))
+
+  ;; Samples five vertices per positive edge using a deterministic Park-Miller stream.
+  (def- negatives ((p FuzzyPlan) (edges (list FuzzyEdge)) (step i64) (rate f64) (state i64)
+                   (source i64) (left i64) (y !f64-vec)) -> f64-vec
+    (if (fx= left 0) (epoch-edges p edges step rate state y)
+      (let* ((s (rng state)) (j (fxmod s (fuzzyplan-n p))))
+        (negatives p edges step rate s source (fx- left 1) (if (fx= source j) y (repel p y source j rate))))))
+
+  ;; Uses a linear learning-rate decay over a fixed epoch count.
+  (def- epochs ((p FuzzyPlan) (step i64) (state i64) (y !f64-vec)) -> f64-vec
+    (if (fx> step (fuzzyplan-steps p)) y
+      (epoch-edges p (fuzzyplan-edges p) step
+        (f64- 1.0 (f64/ (f64 (fx- step 1)) (f64 (fuzzyplan-steps p)))) state y)))
+
+  ;; Rescales Laplacian coordinates and breaks exact coincidences with seeded noise.
+  (def- jitter ((x f64-vec) (s f64) (state i64) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i (len x)) out
+      (let* ((u (rng state)) (a (f64* 0.0001 (f64- (uniform u) 0.5))))
+        (jitter x s u (fx+ i 1) (f64-vec-set out i (f64+ a (f64* (f64-vec-ref x i) s)))))))
+
+  ;; Fits a deterministic 2D UMAP embedding from spectral initialization and sampled cross-entropy.
+  (def (manifold-umap a) ((x f64-vec) (n int) (d int) (k int) (steps int) (seed int) (a f64) (b f64) (lim a))
+    -> (r/Result f64-vec str)
+    (match (m/manifold-budget lim)
+      ((r/Err e) (r/Err e))
+      ((r/Ok budget)
+       (if (not (and (fixnump n) (fixnump d) (fixnump k) (fixnump steps) (fixnump seed) (fx>= n 3) (fx<= n 1024)
+                   (fx>= steps 1) (fx<= steps (at budget 2)) (num/finite? a) (num/finite? b)
+                   (f64> a 0.0) (f64<= a 1e6) (f64>= b 0.1) (f64<= b 4.0)))
+         (r/Err "manifold: invalid UMAP options")
+         (match (manifold-umap-affinity x n d k lim)
+           ((r/Err e) (r/Err e))
+           ((r/Ok w)
+            (match (sp/manifold-laplacian-eigenmaps w n 2 lim)
+              ((r/Err e) (r/Err e))
+              ((r/Ok initial)
+               (let* ((s (f64/ 10.0 (num/max-abs initial))) (start (rng-start seed))
+                      (edges (fuzzy-edges w n (fx- (len w) 1) (f64/ 1.0 (f64 steps)) nil))
+                      (plan (make-fuzzyplan n steps a b edges))
+                      (y (epochs plan 1 start (jitter initial s start 0 (f64-vec-make (len initial) 0.0)))))
+                 (if (num/finite-vector? y) (r/Ok y) (r/Err "manifold: nonfinite UMAP iterate"))))))))))))
