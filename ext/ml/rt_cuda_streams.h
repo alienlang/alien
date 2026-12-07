@@ -217,7 +217,9 @@ static void rt_streams_load_opt_sym(void *h, const char *name, void *dst) {
 
 static bool rt_streams_sync_handle(RtState *st, CUstream s, char *errcode, char *errbuf, size_t errsz);
 
-static RtCudaStreamsState *rt_streams_ensure(RtState *st, char *errcode, char *errbuf, size_t errsz) {
+/* The stream pool alone, for the daemon-ordered bulk copy streams (rt_streams_ensure_copy); every other
+ * stream feature goes through rt_streams_ensure. */
+static RtCudaStreamsState *rt_streams_pool(RtState *st, char *errcode, char *errbuf, size_t errsz) {
     if (!st || !st->is_cuda || !st->cu.loaded) {
         if (errcode) strcpy(errcode, "ERR_NO_CUDA");
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA streams require --backend cuda");
@@ -257,6 +259,21 @@ static RtCudaStreamsState *rt_streams_ensure(RtState *st, char *errcode, char *e
             }
         }
         ss->syms_loaded = true;
+    }
+    return ss;
+}
+
+/* User streams, events, comm-stream collectives and the other stream features can run client work that reads
+ * tensors with no ordering against the default stream, so small bulk uploads stay joined once any of them exists
+ * (rt_bulk_copy). The pool itself may already exist for the bulk copy streams alone, while uploads are still queued
+ * on the default stream: join those once, at that transition, as pool creation does. */
+static RtCudaStreamsState *rt_streams_ensure(RtState *st, char *errcode, char *errbuf, size_t errsz) {
+    bool fresh = st && !st->streams_state;
+    RtCudaStreamsState *ss = rt_streams_pool(st, errcode, errbuf, errsz);
+    if (ss && !st->has_user_streams) {
+        if (!fresh && !st->cu.is_capturing && !rt_streams_sync_handle(st, st->cu.stream, errcode, errbuf, errsz))
+            return NULL;
+        st->has_user_streams = true;
     }
     return ss;
 }
@@ -444,7 +461,7 @@ static bool rt_streams_ensure_copy(RtState *st, CUstream *out_h2d, CUstream *out
                                    CUevent *out_h2d_done, CUevent *out_d2h_ready, CUevent *out_d2h_done,
                                    CUevent *out_comp_done) {
     if (!st || !st->is_cuda || !st->cu.loaded || st->poisoned || st->cu.is_capturing) return false;
-    RtCudaStreamsState *ss = rt_streams_ensure(st, NULL, NULL, 0);
+    RtCudaStreamsState *ss = rt_streams_pool(st, NULL, NULL, 0);
     if (!ss || !ss->cuStreamWaitEvent || !st->cu.cuEventCreate || !st->cu.cuEventRecord ||
         !st->cu.cuEventSynchronize) return false;
     if (!ss->has_copy_streams) {
