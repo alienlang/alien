@@ -1812,6 +1812,324 @@
 (def- test-staged-ipc-model-invariants () -> any
   (sm-campaigns 24 777))
 
+;; ---------------------------------------------------------------------------
+;; SDK security audit regressions: borrowed K, stat oracle, malformed programs, host fault boundary
+;; ---------------------------------------------------------------------------
+
+;; Derive a full-mask child and a subdir from the root DirCap, then try to bump the object epoch through each.
+(def- borrowed-k-main ((ctx os/AppCtx)) -> os/OsProg
+  (let ((dir (os/os-bag-dir ctx "root")))
+    (os/os-let ((child (os/os-derive dir 255)) (sub (os/os-subdir dir "docs" 255))
+                (ci (os/os-inspect child)) (si (os/os-inspect sub)))
+      (os/os-try (r1 (os/os-revoke-obj child))
+        (os/os-try (r2 (os/os-revoke-obj sub))
+          (os/os-try (r3 (os/os-revoke-slot child))
+            (os/os-exit 0 (cat (str (os/dircap-rights child)) "," (str (get ci "rights")) "," (str (os/dircap-rights sub)) ","
+                               (str (get si "rights")) "," (if (os/osres-ok r1) "OBJ_OK" (os/os-err-code (os/osres-err r1))) ","
+                               (if (os/osres-ok r2) "OBJ_OK" (os/os-err-code (os/osres-err r2))) ","
+                               (if (os/osres-ok r3) "OWN_OK" "OWN_NO")))))))))
+
+;; Run `main` as shell with one `root` DirCap on c1 (mask 99), borrowed unless `derive` is set.
+(def- run-root-app ((main (fn (os/AppCtx) os/OsProg)) (derive bool)) -> os/RunOut
+  (let* ((drv (l/os-ref-driver)) (st (boot))
+         (g (map "name" "root" "kind" "dir" "slot" "c1" "mask" 99 "path" "/"))
+         (la (os/os-launch drv st (list (map "role" "main" "principal" (r/ref-principal-of st "shell")
+                                            "grants" (vec (if derive (put g "derive" t) g)))))))
+    (os/os-run drv (at la 0) (at la 2) (os/make-appspec "bk" "" (list "main") main) nil 100)))
+
+;; Children derived from a borrowed slot lose `K`, so revoke-obj can no longer kill the borrowed slot
+;; (and every other domain's slots on the object); launcher-derived handles keep their `K`.
+(def- test-sdk-borrowed-k-strip () -> any
+  (let* ((bor (run-root-app borrowed-k-main nil)) (kb (os/runout-kst bor))
+         (own (run-root-app borrowed-k-main t)) (ko (os/runout-kst own)))
+    (check (and (fx= (os/runout-code bor) 0) (equal (os/runout-msg bor) "35,35,35,35,ERR_RIGHTS,ERR_RIGHTS,OWN_OK"))
+           (cat "borrowed derive strips K: " (os/runout-msg bor)))
+    (check (and (fx= (get (get (get kb "objs") "o1") "epoch") 1) (at (tr kb "shell" "fs_read" (vec "c1" "/etc/motd")) 1)
+                (at (tr kb "sandbox" "fs_read" (vec "c2" "/etc/motd")) 1))
+           "borrowed c1, o1 epoch and foreign o1 slots survive the bypass attempt")
+    (check (and (fx= (os/runout-code own) 0) (equal (os/runout-msg own) "99,99,99,99,OBJ_OK,ERR_STALE,OWN_OK")
+                (fx= (get (get (get ko "objs") "o1") "epoch") 2))
+           (cat "launcher-derived handles keep K: " (os/runout-msg own)))))
+
+;; Derive one-shot FileCap and TxCap from borrowed DirCap/TxCap with mask 255 and try revoke-obj on each.
+(def- borrowed-k-oneshot-main ((ctx os/AppCtx)) -> os/OsProg
+  (let ((dir (os/os-bag-dir ctx "root")) (tx (os/os-bag-tx ctx "tx")))
+    (os/os-let ((fr (os/os-alloc-frame "k-one" "payload"))
+                (fc (os/os-derive-oneshot dir 255 "etc/motd"))
+                (otx (os/os-derive-oneshot tx 255 fr)))
+      (os/os-try (r1 (os/os-revoke-obj fc))
+        (os/os-try (r2 (os/os-revoke-obj otx))
+          (os/os-exit 0 (cat (str (os/filecap-rights fc)) "," (str (os/txcap-rights otx)) ","
+                             (if (os/osres-ok r1) "OBJ_OK" (os/os-err-code (os/osres-err r1))) ","
+                             (if (os/osres-ok r2) "OBJ_OK" (os/os-err-code (os/osres-err r2))))))))))
+
+;; One-shot children derived from borrowed DirCap/TxCap also strip `K`, blocking revoke-obj bypasses.
+(def- test-sdk-borrowed-k-oneshot-strip () -> any
+  (let* ((drv (l/os-ref-driver)) (st (boot))
+         (gdir (map "name" "root" "kind" "dir" "slot" "c1" "mask" 99 "path" "/"))
+         (gtx (map "name" "tx" "kind" "tx" "slot" "c7" "mask" 104 "dst" "ramfs"))
+         (la-b (os/os-launch drv st (list (map "role" "main" "principal" (r/ref-principal-of st "shell")
+                                               "grants" (vec gdir gtx)))))
+         (bor (os/os-run drv (at la-b 0) (at la-b 2) (os/make-appspec "bko" "" (list "main") borrowed-k-oneshot-main) nil 100))
+         (kb (os/runout-kst bor))
+         (la-o (os/os-launch drv st (list (map "role" "main" "principal" (r/ref-principal-of st "shell")
+                                               "grants" (vec (put gdir "derive" t) (put gtx "derive" t))))))
+         (own (os/os-run drv (at la-o 0) (at la-o 2) (os/make-appspec "bko" "" (list "main") borrowed-k-oneshot-main) nil 100))
+         (ko (os/runout-kst own)))
+    (check (and (fx= (os/runout-code bor) 0) (equal (os/runout-msg bor) "3,8,ERR_RIGHTS,ERR_RIGHTS"))
+           (cat "borrowed derive-oneshot strips K: " (os/runout-msg bor)))
+    (check (and (fx= (get (get (get kb "objs") "o1") "epoch") 1) (fx= (get (get (get kb "objs") "o2") "epoch") 1))
+           "borrowed derive-oneshot leaves o1 and o2 epochs intact")
+    (check (and (fx= (os/runout-code own) 0) (equal (os/runout-msg own) "3,8,ERR_RIGHTS,ERR_RIGHTS")
+                (fx= (get (get (get ko "objs") "o1") "epoch") 1) (fx= (get (get (get ko "objs") "o2") "epoch") 1))
+           (cat "one-shot handles always strip G and K: " (os/runout-msg own)))))
+
+;; Probe derive-oneshot through a G-only DirCap (existing and absent file), then through an RG DirCap.
+(def- oneshot-g-main ((ctx os/AppCtx)) -> os/OsProg
+  (os/os-try (g (os/os-derive-oneshot (os/os-bag-dir ctx "g") 1 "etc/motd"))
+    (os/os-try (m (os/os-derive-oneshot (os/os-bag-dir ctx "g") 1 "etc/none"))
+      (os/os-let ((fc (os/os-derive-oneshot (os/os-bag-dir ctx "rg") 1 "etc/motd")) (txt (os/os-read fc)))
+        (os/os-exit 0 (cat (os/os-err-code (os/osres-err g)) "," (os/os-err-code (os/osres-err m)) ","
+                           (str (os/filecap-rev fc)) "," (if (s/starts-with txt "Welcome") "READ" "BAD")))))))
+
+;; A G-only DirCap is no stat oracle: derive-oneshot needs SDK R or W, as open-at does, and mints no slot.
+(def- test-sdk-oneshot-stat-rights () -> any
+  (let* ((drv (l/os-ref-driver)) (st (boot))
+         (la (os/os-launch drv st (list (map "role" "main" "principal" (r/ref-principal-of st "shell")
+                                             "grants" (vec (map "name" "g" "kind" "dir" "slot" "c1" "mask" 32 "path" "/")
+                                                           (map "name" "rg" "kind" "dir" "slot" "c1" "mask" 33 "path" "/"))))))
+         (out (os/os-run drv (at la 0) (at la 2) (os/make-appspec "og" "" (list "main") oneshot-g-main) nil 100)))
+    (check (and (fx= (os/runout-code out) 0) (equal (os/runout-msg out) "ERR_RIGHTS,ERR_RIGHTS,1,READ"))
+           (cat "G-only derive-oneshot: " (os/runout-msg out)))
+    (check (fx= (get (os/runout-kst out) "next_cap") (fx+ (get st "next_cap") 1)) "rejected one-shot probes mint no slot")))
+
+;; Hide a value's static type so only the scheduler can reject it.
+(def- launder ((x any)) -> any
+  (if (null (list x)) nil x))
+
+;; App mains returning malformed or forged programs; kind 5 forges an `OsReq` whose op is not a string.
+(def- malformed-main ((kind i64)) -> (fn (os/AppCtx) any)
+  (lambda ((ctx os/AppCtx)) -> any
+    (let* ((req (os/os-now (os/os-bag-clock ctx "clock")))
+           (k (lambda ((r os/OsRes)) -> os/OsProg (os/os-exit 0 (os/os-err-code (os/osres-err r)))))
+           (step (launder (os/os-do req k))))
+      (cond ((fx= kind 0) (launder 42))
+            ((fx= kind 1) (os/os-do req (lambda ((r os/OsRes)) -> any (launder nil))))
+            ((fx= kind 2) (put (launder (os/os-exit 0 "x")) 1 "code"))
+            ((fx= kind 3) (put step 1 "junk"))
+            ((fx= kind 4) (put step 2 42))
+            (t (os/os-do (put (launder req) 1 42) k))))))
+
+;; Run one malformed-program app with a clock grant.
+(def- run-malformed ((kind i64)) -> os/RunOut
+  (let* ((st (boot)) (launch (map "main" (vec (r/ref-principal-of st "shell") (map "clock" (os/make-clockcap 5))))))
+    (os/os-run (l/os-ref-driver) st launch (os/make-appspec "bad" "" (list "main") (malformed-main kind)) nil 10)))
+
+;; Non-programs, forged `OsDone`/`OsStep` fields and a forged non-string op fail closed instead of trapping.
+(def- test-sdk-malformed-programs () -> any
+  (let ((outs (map-loop-malformed 0 nil)))
+    (check (equal outs (list "1 ERR_ARG 0" "1 ERR_ARG 1" "1 ERR_ARG 0" "1 ERR_ARG 0" "1 ERR_ARG 0" "1 ERR_ARG 0"))
+           (cat "malformed programs: " (str outs)))))
+
+;; Summarize `code msg-code steps` for malformed kinds 0..5.
+(def- map-loop-malformed ((kind i64) (acc (list str))) -> (list str)
+  (if (fx> kind 5) (reverse acc)
+    (let ((o (run-malformed kind)))
+      (map-loop-malformed (fx+ kind 1)
+                          (cons (cat (str (os/runout-code o)) " " (os/os-err-code (os/runout-msg o)) " " (str (os/runout-steps o))) acc)))))
+
+;; Host app that writes a file and then faults inside its continuation when asked to.
+(def- host-fault-main ((ctx os/AppCtx)) -> os/OsProg
+  (let ((root (os/os-bag-dir ctx "root")))
+    (os/os-let ((nf (os/os-create-at root "fault.txt")) (_ (os/os-write nf "written-before-fault")))
+      (if (equal (os/os-arg-or ctx 0 "") "fault") (error "app boom") (os/os-exit 0 "clean")))))
+
+;; The host adapter runs untrusted apps behind the section 4.1 `xa-try` fault boundary and commits nothing on a fault.
+(def- test-host-fault-boundary () -> any (!fs-ro !fs !try !exec)
+  (let* ((dir (sh/mktemp-dir "alien-os-host-fault"))
+         (spec (os/make-appspec "fault" "" (list "main") host-fault-main))
+         (bad (h/os-host-run dir spec (list "fault") 35))
+         (bad-file (sh/file-p (cat dir "/fault.txt")))
+         (junk (h/os-host-run dir (os/make-appspec "junk" "" (list "main") (malformed-main 0)) nil 35))
+         (good (h/os-host-run dir spec nil 35)))
+    (check (and (fx= (at bad 0) 1) (has-p (at bad 3) "ERR_STATE: app faulted") (has-p (at bad 3) "app boom") (not bad-file))
+           (cat "faulting host app commits nothing: " (str (at bad 3))))
+    (check (and (fx= (at junk 0) 1) (has-p (at junk 3) "ERR_ARG")) "malformed host app fails closed")
+    (check (and (fx= (at good 0) 0) (equal (read-file (cat dir "/fault.txt")) "written-before-fault")) "clean host app commits")
+    (sh/rm-rf dir)))
+
+;; ---------------------------------------------------------------------------
+;; Perf-path invariants: index shadows, indexed vs unindexed replay, crash fallbacks, audit ring
+;; ---------------------------------------------------------------------------
+
+;; Flatten the eviction queue `#(front fmax rev-tail)` so equal sets compare equal whatever their split.
+(def- ix-norm ((idx any)) -> any
+  (let ((q (get idx "cevq"))) (put idx "cevq" (append (at q 0) (reverse (at q 2))))))
+
+;; The maintained capability index equals a fresh materialization and the held-frame index equals a rebuild.
+(def- ix-shadow-ok ((st (map str any)) (tag str)) -> bool
+  (let ((live (ci/live st)) (fo (ci/frame-index st)))
+    (check (and (mapp live) (mapp (at fo 0))) (cat tag ": an index was dropped"))
+    (check (equal (at fo 0) (at fo 1)) (cat tag ": held-frame index drift"))
+    (check (equal (ix-norm live) (ix-norm (ci/current (ci/start (del st "_cap_index"))))) (cat tag ": capability index drift"))))
+
+;; Trap as `dom` and drain. With `legacy`, also replay on the unindexed state (fallback scans and crash fold)
+;; and require the same reply and authoritative state.
+(def- ix-tr ((st (map str any)) (dom str) (op str) (args (vec any)) (legacy bool)) -> (map str any)
+  (let* ((p (r/ref-principal-of st dom)) (ri (l/ref-trap st p op args)))
+    (if legacy
+      (let ((ru (l/ref-trap (del st "_cap_index") p op args)))
+        (check (and (equal (at ri 1) (at ru 1)) (equal (at ri 2) (at ru 2))
+                    (equal (del (at ri 0) "_cap_index") (del (at ru 0) "_cap_index")))
+               (cat "indexed and unindexed " op " disagree"))))
+    (at (l/ref-drain (at ri 0)) 0)))
+
+;; Element `s mod n` of a list, or nil when it is empty.
+(def- ix-pick ((xs (list any)) (s i64)) -> any
+  (if (null xs) nil (nth (fxmod s (length xs)) xs)))
+
+;; Non-kernel domains in state `want`, in name order (deterministic picks).
+(def- ix-doms ((ks (list str)) (doms (map str any)) (want str) (acc (list str))) -> (list str)
+  (if (null ks) (reverse acc)
+    (ix-doms (cdr ks) doms want
+             (if (and (equal (get (get doms (car ks)) "state") want) (not (equal (car ks) "kernel"))) (cons (car ks) acc) acc))))
+
+;; Valid slots `dom` owns with rights `need`, in id order.
+(def- ix-slots ((ks (list str)) (st (map str any)) (dom str) (need i64) (acc (list str))) -> (list str)
+  (if (null ks) (reverse acc)
+    (let ((c (get (get st "caps") (car ks))))
+      (ix-slots (cdr ks) st dom need
+                (if (and (equal (get c "owner") dom) (fx= (fxand (get c "rights") need) need) (r/ref-slot-valid-p st c))
+                  (cons (car ks) acc) acc)))))
+
+;; Current handles of `dom`'s owned frames, in frame-id order.
+(def- ix-handles ((ks (list str)) (frames (map str any)) (dom str) (acc (list str))) -> (list str)
+  (if (null ks) (reverse acc)
+    (let ((f (get frames (car ks))))
+      (ix-handles (cdr ks) frames dom
+                  (if (and (equal (get f "owner") dom) (equal (get f "state") "owned")) (cons (y/os-handle-id (car ks) (get f "moves")) acc) acc)))))
+
+;; Advance one QUIESCING or RECOVERING domain through init.
+(def- ix-life ((st (map str any)) (s i64) (lg bool)) -> (map str any)
+  (let ((q (ix-pick (ix-doms (map-keys (get st "doms")) (get st "doms") "QUIESCING" nil) s))
+        (rc (ix-pick (ix-doms (map-keys (get st "doms")) (get st "doms") "RECOVERING" nil) s)))
+    (cond ((stringp rc) (ix-tr st "init" "domain_finish_respawn" (vec rc) lg))
+          ((stringp q) (ix-tr st "init" "domain_begin_recovery" (vec q) lg))
+          (t st))))
+
+;; One seeded transition over derive, one-shot derive, revoke, alloc, send, staged IPC, recv, unmap and lifecycle.
+(def- ix-step ((st (map str any)) (s i64) (lg bool)) -> (map str any)
+  (let* ((s2 (sm-next s)) (s3 (sm-next s2)) (s4 (sm-next s3)) (op (fxmod s 20))
+         (run (ix-doms (map-keys (get st "doms")) (get st "doms") "RUNNING" nil))
+         (ipc (and (fx>= op 7) (fx<= op 12)))
+         (dom (ix-pick (if ipc (ix-senders run nil) run) s2)) (dst (ix-pick run s3)) (ck (map-keys (get st "caps"))))
+    (if (not (stringp dom)) (ix-life st s4 lg)
+      (let ((g (ix-pick (ix-slots ck st dom 32 nil) s3)) (snd (ix-pick (ix-slots ck st dom 8 nil) s4))
+            (rcv (ix-pick (ix-slots ck st dom 16 nil) s2)) (h (ix-pick (ix-handles (map-keys (get st "frames")) (get st "frames") dom nil) s4))
+            (xid (ix-pick (map-keys (get st "xfers")) s2)))
+        (cond ((and (fx<= op 3) (stringp g)) (ix-tr st dom "cap_derive" (vec g dst (if (fx= (fxmod s4 3) 0) 255 (fxmod s4 256)) 0 "" "") lg))
+              ((and (fx= op 4) (stringp g) (stringp h)) (ix-tr st dom "cap_derive" (vec g dst 159 1 h "") lg))
+              ((and (fx= op 5) (pairp ck)) (ix-tr st (if (fx= (fxmod s4 4) 0) "init" dom) "cap_revoke" (vec (ix-pick ck s4) "slot") lg))
+              ((and (fx= op 6) (stringp g) (fx= (fxmod s4 5) 0)) (ix-tr st dom "cap_revoke" (vec g "obj") lg))
+              ((fx<= op 8) (ix-tr st dom "mem_alloc_pages" (vec (fx+ 1 (fxmod s4 3)) "ix" "d") lg))
+              ((and (fx<= op 10) (stringp snd) (stringp h)) (ix-tr st dom "ipc_send_move" (vec snd h dst) lg))
+              ((and (fx<= op 12) (stringp snd) (stringp h)) (ix-tr st dom "ipc_reserve_move" (vec snd h dst) lg))
+              ((and (fx<= op 14) (stringp xid))
+               (ix-tr st (get (get (get st "xfers") xid) "src") (if (fx= op 13) "ipc_commit_detach" "ipc_abort_move") (vec xid) lg))
+              ((and (fx<= op 16) (stringp rcv)) (ix-tr st dom "ipc_recv" (vec rcv) lg))
+              ((and (fx= op 17) (not (equal dom "init")))
+               (ix-tr st "init" (if (fx= (fxmod s4 23) 0) "domain_fail" "domain_begin_crash") (vec dom) lg))
+              ((and (fx= op 18) (stringp h)) (ix-tr st dom "mem_unmap" (vec h) lg))
+              (t (ix-life st s4 lg)))))))
+
+;; Running domains whose manifest slots can send on the bus channel (IPC ops pick their sender here).
+(def- ix-senders ((run (list str)) (acc (list str))) -> (list str)
+  (if (null run) (reverse acc)
+    (ix-senders (cdr run) (if (member (car run) '("shell" "nic" "ramfs")) (cons (car run) acc) acc))))
+
+;; Run `n` transitions, checking both index shadows after each and replaying every 5th unindexed.
+(def- ix-walk ((st (map str any)) (s i64) (n i64) (tag str)) -> (map str any)
+  (if (fx= n 0) st
+    (let ((nx (ix-step st s (fx= (fxmod n 5) 0))))
+      (ix-shadow-ok nx (cat tag " step " (str n)))
+      (ix-walk nx (sm-next (fx+ s 1)) (fx- n 1) tag))))
+
+;; Mint trusted slots across seven domains until the table passes the 128-slot materialization threshold.
+(def- ix-mint ((st (map str any)) (i i64)) -> (map str any)
+  (if (fx>= (map-len (get st "caps")) 130) st
+    (let* ((dom (ix-pick (list "shell" "nic" "ramfs" "uart" "sandbox" "w1" "w2") i))
+           (oid (ix-pick (list "o1" "o2" "o2" "o3" "o5") (fx+ i 3)))
+           (ns (r/ref-mint-slot st oid dom (if (equal oid "o2") 56 99) (if (equal oid "o1") "/" ""))))
+      (ix-mint (if (null ns) st (at ns 0)) (fx+ i 1)))))
+
+;; Seeded campaigns over materialized indexes with tight cap, frame and queue tables, so slot and frame
+;; eviction, pins, quarantines, crashes and recoveries all occur while both index shadows are checked.
+(def- ix-campaigns ((k i64) (seed i64)) -> i64
+  (if (fx= k 0) seed
+    (let* ((b (at (r/ref-boot 1 0 (put (r/ref-default-manifest) "restart_budget" 100000)) 1))
+           (b1 (ix-tr (ix-tr b "init" "domain_spawn" (vec "w1" "worker") nil) "init" "domain_spawn" (vec "w2" "worker") nil))
+           (b2 (put (ix-mint b1 0) "limits" (map "caps" (fx+ 135 (fxmod (fx* k 7) 40)) "frames" (fx+ 12 (fxmod (fx* k 5) 28))
+                                                 "queue" (fx+ 2 (fxmod k 5))))))
+      (ix-shadow-ok b2 "ix boot")
+      (ix-walk b2 (fx+ seed (fx* k 7919)) 250 (cat "ix campaign " (str k)))
+      (ix-campaigns (fx- k 1) (sm-next (fx+ seed k))))))
+
+;; Incremental capability and held-frame indexes never drift from a rebuild, and indexed transitions agree
+;; with the unindexed fallback paths (map-fold scans and the full-table crash fold).
+(def- test-index-shadow-walk () -> any
+  (ix-campaigns 10 4242))
+
+;; Reply code and frame state/owner pairs for `fids`, for compact crash-cleanup comparisons.
+(def- frame-states ((st (map str any)) (fids (list str)) (acc (list str))) -> (list str)
+  (if (null fids) (reverse acc)
+    (let ((f (get (get st "frames") (car fids))))
+      (frame-states st (cdr fids) (cons (cat (car fids) ":" (get f "state") "/" (get f "owner")) acc)))))
+
+;; Crash cleanup reclaims exactly the held, queued-to and staged-from frames of the crashed domain whether the
+;; held-frame index is live or absent; a frame table rewritten behind the index (here f3 handed to nic) is never
+;; trusted, so the authoritative fold decides and indexed and unindexed states stay identical.
+(def- test-frame-index-fallbacks () -> any
+  (let* ((a (expect (tr (boot) "shell" "mem_alloc_pages" (vec 3 "fx" "d")) "OK" "shell allocs f1..f3"))
+         (s1 (expect (tr (at a 0) "shell" "ipc_send_move" (vec "c7" "f1@0" "nic")) "OK" "f1 queued to nic"))
+         (s2 (expect (tr (at s1 0) "shell" "ipc_reserve_move" (vec "c7" "f2@0" "nic")) "OK" "f2 staged from shell"))
+         (s3 (expect (tr (at (l/ref-drain (at s2 0)) 0) "nic" "mem_alloc_pages" (vec 1 "fx" "n")) "OK" "nic allocs f4"))
+         (st (at s3 0)) (fids (list "f1" "f2" "f3" "f4"))
+         (stale (put st "frames" (put (get st "frames") "f3" (put (get (get st "frames") "f3") "owner" "nic"))))
+         (c-ix (expect (tr st "init" "domain_begin_crash" (vec "shell")) "OK" "indexed crash"))
+         (c-no (expect (tr (del st "_cap_index") "init" "domain_begin_crash" (vec "shell")) "OK" "unindexed crash"))
+         (c-st (expect (tr stale "init" "domain_begin_crash" (vec "shell")) "OK" "stale-index crash"))
+         (c-sn (expect (tr (del stale "_cap_index") "init" "domain_begin_crash" (vec "shell")) "OK" "stale unindexed crash")))
+    (check (and (equal (at (ci/frame-index st) 0) (at (ci/frame-index st) 1)) (null (at (ci/frame-index stale) 0))
+                (equal (ci/held-frames st) (map "f1" t "f2" t "f3" t "f4" t)) (null (ci/held-frames stale)))
+           "held-frame index is exact when live and unavailable when stale")
+    (check (equal (frame-states (at c-ix 0) fids nil) (list "f1:queued/nic" "f2:reclaimed/kernel" "f3:reclaimed/kernel" "f4:owned/nic"))
+           (cat "indexed crash cleanup: " (str (frame-states (at c-ix 0) fids nil))))
+    (check (and (equal (del (at c-ix 0) "_cap_index") (del (at c-no 0) "_cap_index")) (equal (get (at c-ix 0) "evq") '(0 2 3)))
+           "live and absent indexes reclaim identically")
+    (check (and (equal (frame-states (at c-st 0) fids nil) (list "f1:queued/nic" "f2:reclaimed/kernel" "f3:owned/nic" "f4:owned/nic"))
+                (equal (del (at c-st 0) "_cap_index") (del (at c-sn 0) "_cap_index")))
+           (cat "stale index is not trusted: " (str (frame-states (at c-st 0) fids nil))))
+    (check (equal (ci/held-frames (at c-ix 0)) (map "f1" t "f4" t)) "crash drops only the crashed owner's frames from the held set")
+    (let ((cn (expect (tr (at (l/ref-drain (at c-ix 0)) 0) "init" "domain_begin_crash" (vec "nic")) "OK" "crash receiver")))
+      (check (and (equal (frame-states (at cn 0) fids nil)
+                         (list "f1:reclaimed/kernel" "f2:reclaimed/kernel" "f3:reclaimed/kernel" "f4:reclaimed/kernel"))
+                  (equal (at (ci/frame-index (at cn 0)) 0) (map)) (equal (get (at cn 0) "evq") '(0 1 2 3 4)))
+             "receiver crash reclaims its queued and owned frames"))))
+
+;; Bring the audit ring past capacity with distinct DERIVE lines and check order, length and the legacy path.
+(def- test-audit-ring-shift () -> any
+  (let* ((st (at (derive-n (boot) "shell" "c1" 80 (vec (boot) t "")) 0)) (a (get st "audit"))
+         (big (r/ref-audit (put st "audit" (vec-make 70 "x")) "y")))
+    (check (and (fx= (len a) 64) (audit-lines-ok a 0)) "full ring keeps the newest 64 lines in order")
+    (check (and (fx= (len (get big "audit")) 70) (equal (at (get big "audit") 0) "x") (equal (at (get big "audit") 69) "[t=1] y"))
+           "oversized legacy ring keeps its length and drops only its oldest line")))
+
+;; Line `i` of the ring after 80 derives from c1 must name child slot `c(29 + i)`.
+(def- audit-lines-ok ((a (vec any)) (i i64)) -> bool
+  (or (fx>= i 64)
+      (and (equal (at a i) (cat "[t=1] DERIVE c1 -> c" (str (fx+ 29 i)) " for shell rights=0"))
+           (audit-lines-ok a (fx+ i 1)))))
+
 ;; Run every suite.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !try !exec)
   (let* ((script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
@@ -1830,6 +2148,8 @@
     (test-spawn-kill-evict-churn) (test-recovery-under-pressure) (test-recovery-ceilings) (test-recovery-slot-pressure)
     (test-ipc-sequence-ceiling) (test-ipc-quarantine-at-ceiling) (test-ipc-recv-stale-fifo) (test-crash-eviction-order)
     (test-staged-ipc-model-invariants)
+    (test-sdk-borrowed-k-strip) (test-sdk-borrowed-k-oneshot-strip) (test-sdk-oneshot-stat-rights) (test-sdk-malformed-programs) (test-host-fault-boundary)
+    (test-index-shadow-walk) (test-frame-index-fallbacks) (test-audit-ring-shift)
     (test-caps-none root) (test-demo-child root) (test-wasm-null-buf-guard root)
     (print "[PASS] AlienOS App API: reference driver, scheduler, service/broker, host adapter, --caps none, demo driver")
     0))
