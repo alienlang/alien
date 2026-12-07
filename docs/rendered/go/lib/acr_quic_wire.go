@@ -2216,7 +2216,7 @@ func streamRxStep(st QStream, fl QFlow, off int64, d string, fin bool) StreamRxR
 					imax(high, end),
 					qstreamRxMax(st),
 					qstreamRxRead(st),
-					-1,
+					qstreamRxReset(st),
 					qstreamFinDelivered(st),
 				)
 				return makeStreamrxres(
@@ -2248,7 +2248,7 @@ func streamRxStep(st QStream, fl QFlow, off int64, d string, fin bool) StreamRxR
 						imax(high, end),
 						qstreamRxMax(st),
 						qstreamRxRead(st),
-						-1,
+						qstreamRxReset(st),
 						qstreamFinDelivered(st),
 					)
 					return makeStreamrxres(-1, "", st2, qflowWithRxData(fl, alWrap((qflowRxData(fl) + delta))))

@@ -1729,7 +1729,7 @@ def acr_quic_wire__stream_rx_step(st: AcrQuicWire__QStream, fl: AcrQuicWire__QFl
                     acr_quic_wire__imax(high, end),
                     acr_quic_wire__qstream_rx_max(st),
                     acr_quic_wire__qstream_rx_read(st),
-                    -1,
+                    acr_quic_wire__qstream_rx_reset(st),
                     acr_quic_wire__qstream_fin_delivered(st)
                 )
                 return acr_quic_wire__make_streamrxres(
@@ -1765,7 +1765,7 @@ def acr_quic_wire__stream_rx_step(st: AcrQuicWire__QStream, fl: AcrQuicWire__QFl
                         acr_quic_wire__imax(high, end),
                         acr_quic_wire__qstream_rx_max(st),
                         acr_quic_wire__qstream_rx_read(st),
-                        -1,
+                        acr_quic_wire__qstream_rx_reset(st),
                         acr_quic_wire__qstream_fin_delivered(st)
                     )
                     return acr_quic_wire__make_streamrxres(
