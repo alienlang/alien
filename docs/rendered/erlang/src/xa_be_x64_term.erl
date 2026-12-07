@@ -4431,12 +4431,12 @@ xa_be_x64_chk_one_inst(Ins, Idx, Errs) ->
             case (not is_number(Op)) of
                 true -> al_cons(("non-integer opcode at #" ++ al_str(Idx)), Errs);
                 false -> case ((Op < 0) orelse
-                    (Op > 206) orelse
+                    (Op > 207) orelse
                     (Op =:= 146) orelse
                     (Op =:= 147) orelse
                     (Op =:= 149) orelse
                     (Op =:= 182)) of
-                    true -> al_cons(("opcode out of range 0..206 at #" ++ al_str(Idx)), Errs);
+                    true -> al_cons(("opcode out of range 0..207 at #" ++ al_str(Idx)), Errs);
                     false -> case (Op =:= 191) of
                         true -> case (al_null(al_cdr(Ins)) orelse
                             (al_null(al_cdr(al_cdr(Ins))) andalso
@@ -4527,7 +4527,8 @@ xa_be_x64_chk_one_inst(Ins, Idx, Errs) ->
                                                                     (Op =:= 65) orelse
                                                                     (Op =:= 66) orelse
                                                                     (Op =:= 67) orelse
-                                                                    (Op =:= 138)) of
+                                                                    (Op =:= 138) orelse
+                                                                    (Op =:= 207)) of
                                                                     true -> case al_truthy(xa_be_x64_chk_reg_p(al_nth(1, Ins))) of
                                                                         true -> Errs;
                                                                         false -> al_cons(("invalid unary/shift reg operand at #" ++ al_str(Idx)), Errs)

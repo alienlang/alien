@@ -1521,6 +1521,11 @@ pub fn xav_rt_strict_noalloc_set() -> XaiStrSet {
         "rt_ffi_write_i32",
         "rt_ffi_write_i64",
         "rt_ffi_write_f64",
+        "rt_ffi_write_f32",
+        "rt_ffi_read_u32_be",
+        "rt_ffi_write_u32_be",
+        "rt_ffi_write_u64_be",
+        "rt_ffi_f64_dot_ptr_u",
         "rt_ffi_scan_copy_json_str",
         "rt_ffi_parse_i64_to",
         "rt_ffi_parse_f64_to",
@@ -2110,7 +2115,7 @@ fn xav_check_inst_operands(ins: Val, fn_name: String, idx: i64, op: Val, alen: i
                 concat(fn_name, "@", idx.to_string(), ": invalid mov-ripr operand")
             }
         }
-        18 | 19 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 138 => {
+        18 | 19 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 138 | 207 => {
             if ((alen == 2) && al_truthy(&(xav_reg_ok_p(xav_i1(ins))))) {
                 None
             } else {

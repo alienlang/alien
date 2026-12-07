@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 46 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 48 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -586,6 +586,81 @@ pub fn xa_air_rt_w1n_swar8_binds(r: Val, out: Val) -> Val {
                 sym("+"),
                 vec![sym("+"), vec![sym("shl"), sym("sw_w"), 8], vec![sym("*"), sym("sw_d"), -2559]],
                 3472328296227680304
+            ]
+        ]
+    ]
+}
+
+/// Alien-S expression for exact decimal digit count (`1..8`) of `x` (`0 <= x < 10^8`) in 3 comparisons.
+pub fn xa_air_rt_w1n_dlen8(x: Val) -> Val {
+    vec![
+        sym("if"),
+        vec![sym("u<"), x, 10000],
+        vec![
+            sym("if"),
+            vec![sym("u<"), x, 100],
+            vec![sym("if"), vec![sym("u<"), x, 10], 1, 2],
+            vec![sym("if"), vec![sym("u<"), x, 1000], 3, 4]
+        ],
+        vec![
+            sym("if"),
+            vec![sym("u<"), x, 1000000],
+            vec![sym("if"), vec![sym("u<"), x, 100000], 5, 6],
+            vec![sym("if"), vec![sym("u<"), x, 10000000], 7, 8]
+        ]
+    ]
+}
+
+/// Alien-S statement storing exact `d` (`1..8`) decimal digits of `x` (`0 <= x < 10^8`) at `dst[0..d)` via SWAR8.
+pub fn xa_air_rt_w1n_put_d8(dst: Val, x: Val, d: Val) -> Val {
+    vec![
+        sym("if"),
+        vec![sym("=="), d, 1],
+        vec![sym("store"), sym("i8"), dst, 0, vec![sym("trunc"), sym("i8"), vec![sym("+"), x, 48]]],
+        vec![
+            sym("let*"),
+            append(
+                xa_air_rt_w1n_swar8_binds(x, sym("sw_o")),
+                vec![
+                    vec![
+                        sym("sw_r"),
+                        sym("i64"),
+                        vec![sym("shr"), sym("sw_o"), vec![sym("shl"), vec![sym("-"), 8, d], 3]]
+                    ]
+                ]
+            ),
+            vec![
+                sym("if"),
+                vec![sym("=="), d, 8],
+                vec![sym("store"), sym("i64"), dst, 0, sym("sw_r")],
+                vec![
+                    sym("if"),
+                    vec![sym("u>="), d, 4],
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("sh4"), sym("i64"), vec![sym("shl"), vec![sym("-"), d, 4], 3]]],
+                        vec![sym("store"), sym("i32"), dst, 0, vec![sym("trunc"), sym("i32"), sym("sw_r")]],
+                        vec![
+                            sym("store"),
+                            sym("i32"),
+                            dst,
+                            vec![sym("-"), d, 4],
+                            vec![sym("trunc"), sym("i32"), vec![sym("shr"), sym("sw_r"), sym("sh4")]]
+                        ]
+                    ],
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("sh2"), sym("i64"), vec![sym("shl"), vec![sym("-"), d, 2], 3]]],
+                        vec![sym("store"), sym("i16"), dst, 0, vec![sym("trunc"), sym("i16"), sym("sw_r")]],
+                        vec![
+                            sym("store"),
+                            sym("i16"),
+                            dst,
+                            vec![sym("-"), d, 2],
+                            vec![sym("trunc"), sym("i16"), vec![sym("shr"), sym("sw_r"), sym("sh2")]]
+                        ]
+                    ]
+                ]
             ]
         ]
     ]

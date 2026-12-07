@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 97 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 104 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -778,6 +778,233 @@ func xaAirH2lEmitFfiPtrGuard(pOp any, offOp any, kp any, koff any, fail any, src
 			alTail(sr),
 		)
 	}
+}
+
+// Guard inline FFI base pointer and byte offset as fixnums with `wp > 0` and `wp + wo > 0`, returning
+// `(list base-ptr off-i64 st)` in the open fast block so LICM hoists `base-ptr` and `l.loadx`/`l.storex` fold constants.
+// local
+func xaAirH2lEmitFfiBaseOff(pOp any, offOp any, kp any, koff any, fail any, src any, st any) any {
+	s0 := func() any { if alTruthy(kp) { return st }; return xaAirH2lEmitFixGuard(pOp, fail, src, st) }()
+	wpr := xaAirH2lEmitFresh("i64", "l.val.bits", []any{pOp}, s0)
+	s1 := xaAirH2lGuard(
+		"l.gt",
+		[]any{[]any{alSym("var"), alHead(wpr)}, []any{alSym("imm-i"), 0}},
+		fail,
+		src,
+		alTail(wpr),
+	)
+	s2 := func() any { if alTruthy(koff) { return s1 }; return xaAirH2lEmitFixGuard(offOp, fail, src, s1) }()
+	wor := xaAirH2lEmitFresh("i64", "l.val.bits", []any{offOp}, s2)
+	sumr := xaAirH2lEmitFresh(
+		"i64",
+		"l.add",
+		[]any{[]any{alSym("var"), alHead(wpr)}, []any{alSym("var"), alHead(wor)}},
+		alTail(wor),
+	)
+	s3 := xaAirH2lGuard(
+		"l.gt",
+		[]any{[]any{alSym("var"), alHead(sumr)}, []any{alSym("imm-i"), 0}},
+		fail,
+		src,
+		alTail(sumr),
+	)
+	br := xaAirH2lEmitFresh(
+		"i64",
+		"l.shr",
+		[]any{[]any{alSym("var"), alHead(wpr)}, []any{alSym("imm-i"), 3}},
+		s3,
+	)
+	pr := xaAirH2lEmitFreshAttrs(
+		"ptr",
+		"l.i64.to.ptr",
+		[]any{[]any{alSym("var"), alHead(br)}},
+		[]any{[]any{"cap", "ffi"}},
+		alTail(br),
+	)
+	or1 := xaAirH2lEmitFresh(
+		"i64",
+		"l.sar",
+		[]any{[]any{alSym("var"), alHead(wor)}, []any{alSym("imm-i"), 3}},
+		alTail(pr),
+	)
+	return []any{alHead(pr), alHead(or1), alTail(or1)}
+}
+
+// True for an `ffi-read-f64` / `ffi-read-f32` call lowered inline to an unboxed `f64` join.
+func xaAirH2lFfiF64ReadP(cname any, args any, valtbl any) any {
+	return ((alEqual(cname, "rt_ffi_read_f64") || alEqual(cname, "rt_ffi_read_f32")) &&
+		(xaListLen(args) == 3) &&
+		alEqual(xaAirVOpType(nth(1, args), valtbl), "val") &&
+		alEqual(xaAirVOpType(nth(2, args), valtbl), "val"))
+}
+
+// True for an `ffi-write-f64` / `ffi-write-f32` call lowered inline as an unboxed `f64` consumer.
+func xaAirH2lFfiF64WriteP(cname any, args any, valtbl any) any {
+	return ((alEqual(cname, "rt_ffi_write_f64") || alEqual(cname, "rt_ffi_write_f32")) &&
+		(xaListLen(args) == 4) &&
+		alEqual(xaAirVOpType(nth(1, args), valtbl), "val") &&
+		alEqual(xaAirVOpType(nth(2, args), valtbl), "val") &&
+		alEqual(xaAirVOpType(nth(3, args), valtbl), "val"))
+}
+
+// True for an `ffi-f64-dot-ptr` call lowered through `rt_ffi_f64_dot_ptr_u` to an unboxed `f64`.
+func xaAirH2lFfiF64DotP(cname any, args any, dst any, valtbl any) any {
+	return ((!(dst == nil)) &&
+		alEqual(cname, "rt_ffi_f64_dot_ptr") &&
+		(xaListLen(args) == 4) &&
+		alEqual(xaAirVOpType(nth(1, args), valtbl), "val") &&
+		alEqual(xaAirVOpType(nth(2, args), valtbl), "val") &&
+		alEqual(xaAirVOpType(nth(3, args), valtbl), "val"))
+}
+
+// Lower `(ffi-read-f64 p off)` / `(ffi-read-f32 p off)` inline with canonical sandbox/address guards into an
+// unboxed `f64` join (`cvtss2sd`/`fcvt` widens f32), eliding heap boxing for f64 consumers.
+// local
+func xaAirH2lEmitFfiF64Read(f32P any, args any, origArgs any, valtbl any, blocks any, kmap any, dst any, facts any, attrs any, st0 any) any {
+	src := xaAirH2lStSrc(st0)
+	slow := xaAirH2lFreshBlk(st0)
+	fail := alHead(slow)
+	join := xaAirH2lFreshBlk(alTail(slow))
+	sbm := xaAirH2lEmitFresh(
+		"i64",
+		"l.tc.load",
+		[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("imm-sym"), "sandbox"}},
+		alTail(join),
+	)
+	sbc := xaAirH2lEmitFresh(
+		"b1",
+		"l.eq",
+		[]any{[]any{alSym("var"), alHead(sbm)}, []any{alSym("imm-i"), 2}},
+		alTail(sbm),
+	)
+	sbo := xaAirH2lFreshBlk(alTail(sbc))
+	s0 := func() any {
+		__th_1 := alTail(sbo)
+		__th_2 := xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(sbc), fail, nil, alHead(sbo), nil, src), __th_1)
+		return xaAirH2lOpenBlk(alHead(sbo), nil, nil, __th_2)
+	}()
+	kp := xaAirH2lArgFixP(1, nil, origArgs, args, kmap, valtbl, blocks)
+	koff := xaAirH2lArgFixP(2, nil, origArgs, args, kmap, valtbl, blocks)
+	bo := xaAirH2lEmitFfiBaseOff(nth(1, args), nth(2, args), kp, koff, fail, src, s0)
+	mty := func() any { if alTruthy(f32P) { return "f32" }; return "f64" }()
+	lr := xaAirH2lEmitFresh(
+		mty,
+		"l.loadx",
+		[]any{
+			[]any{alSym("imm-type"), mty},
+			[]any{alSym("var"), nth(0, bo)},
+			[]any{alSym("var"), nth(1, bo)},
+			[]any{alSym("imm-i"), 1},
+			[]any{alSym("imm-i"), 0},
+		},
+		nth(2, bo),
+	)
+	fr := func() any { if alTruthy(f32P) { return xaAirH2lEmitFresh("f64", "l.cvt.f64.f32", []any{[]any{alSym("var"), alHead(lr)}}, alTail(lr)) }; return lr }()
+	s1 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(alHead(join), []any{alHead(fr)}, src), alTail(fr))
+	s2 := xaAirH2lOpenBlk(fail, nil, []any{"cold"}, s1)
+	cattrs := func() any { if (attrs == nil) { return []any{[]any{"cap", "ffi"}} }; return attrs }()
+	cv := xaAirH2lEmitFreshAttrs("val", "call.rt", args, cattrs, s2)
+	uv := xaAirH2lEmitFresh(
+		"f64",
+		"call.rt",
+		[]any{[]any{alSym("imm-sym"), "rt_f64_unbox"}, []any{alSym("var"), alHead(cv)}},
+		alTail(cv),
+	)
+	s3 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(alHead(join), []any{alHead(uv)}, src), alTail(uv))
+	fvr := xaAirH2lFreshVal(s3)
+	s4 := xaAirH2lOpenBlk(alHead(join), []any{[]any{alHead(fvr), "f64", nil}}, nil, alTail(fvr))
+	return alTail(xaAirH2lBoxF64To(alHead(fvr), dst, facts, nil, s4))
+}
+
+// Lower `(ffi-write-f64 p off v)` / `(ffi-write-f32 p off v)` inline, reading unboxed `f64` directly from
+// `f64-unbox-map` (re-boxing only on the cold fallback for sandbox/OOB/BigInt/non-f64 values).
+// local
+func xaAirH2lEmitFfiF64Write(f32P any, args any, origArgs any, valtbl any, blocks any, kmap any, dst any, attrs any, st0 any) any {
+	xOp := nth(3, args)
+	uvX := xaAirH2lLookupUnboxedF64(xOp, st0)
+	src := xaAirH2lStSrc(st0)
+	slow := xaAirH2lFreshBlk(st0)
+	fail := alHead(slow)
+	join := xaAirH2lFreshBlk(alTail(slow))
+	sbm := xaAirH2lEmitFresh(
+		"i64",
+		"l.tc.load",
+		[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("imm-sym"), "sandbox"}},
+		alTail(join),
+	)
+	sbc := xaAirH2lEmitFresh(
+		"b1",
+		"l.eq",
+		[]any{[]any{alSym("var"), alHead(sbm)}, []any{alSym("imm-i"), 2}},
+		alTail(sbm),
+	)
+	sbo := xaAirH2lFreshBlk(alTail(sbc))
+	s0 := func() any {
+		__th_1 := alTail(sbo)
+		__th_2 := xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(sbc), fail, nil, alHead(sbo), nil, src), __th_1)
+		return xaAirH2lOpenBlk(alHead(sbo), nil, nil, __th_2)
+	}()
+	kp := xaAirH2lArgFixP(1, nil, origArgs, args, kmap, valtbl, blocks)
+	koff := xaAirH2lArgFixP(2, nil, origArgs, args, kmap, valtbl, blocks)
+	bo := xaAirH2lEmitFfiBaseOff(nth(1, args), nth(2, args), kp, koff, fail, src, s0)
+	kx := alOr(
+		(!(uvX == nil)),
+		func() any {
+			return xaAirH2lArgKindP(3, nil, origArgs, args, kmap, "f64")
+		},
+	)
+	fr := xaAirH2lUnboxF64Chk(xOp, kx, fail, src, nth(2, bo))
+	lane := func() any { if alTruthy(f32P) { return xaAirH2lEmitFresh("f32", "l.cvt.f32.f64", []any{[]any{alSym("var"), alHead(fr)}}, alTail(fr)) }; return fr }()
+	mty := func() any { if alTruthy(f32P) { return "f32" }; return "f64" }()
+	s1 := xaAirH2lEmitFacts(
+		nil,
+		"l.storex",
+		[]any{
+			[]any{alSym("imm-type"), mty},
+			[]any{alSym("var"), nth(0, bo)},
+			[]any{alSym("var"), nth(1, bo)},
+			[]any{alSym("imm-i"), 1},
+			[]any{alSym("imm-i"), 0},
+			[]any{alSym("var"), alHead(lane)},
+		},
+		nil,
+		nil,
+		alTail(lane),
+	)
+	nr := xaAirH2lEmitFresh("val", "h.const", []any{[]any{alSym("imm-nil")}}, s1)
+	s2 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(alHead(join), []any{alHead(nr)}, src), alTail(nr))
+	s3 := xaAirH2lOpenBlk(fail, nil, []any{"cold"}, s2)
+	cattrs := func() any { if (attrs == nil) { return []any{[]any{"cap", "ffi"}} }; return attrs }()
+	ret := func() any {
+		if (!(uvX == nil)) {
+			bx := xaAirH2lBoxF64To(uvX, nil, nil, nil, s3)
+			return xaAirH2lEmitFreshAttrs(
+				"val",
+				"call.rt",
+				[]any{nth(0, args), nth(1, args), nth(2, args), []any{alSym("var"), alHead(bx)}},
+				cattrs,
+				alTail(bx),
+			)
+		} else {
+			return xaAirH2lEmitFreshAttrs("val", "call.rt", args, cattrs, s3)
+		}
+	}()
+	s4 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(alHead(join), []any{alHead(ret)}, src), alTail(ret))
+	return xaAirH2lOpenBlk(alHead(join), []any{[]any{dst, "val", nil}}, nil, s4)
+}
+
+// Lower `(ffi-f64-dot-ptr a b n)` through its zero-alloc raw-f64 entry `rt_ffi_f64_dot_ptr_u`.
+// local
+func xaAirH2lEmitFfiF64Dot(args any, dst any, facts any, attrs any, st any) any {
+	cattrs := func() any { if (attrs == nil) { return []any{[]any{"cap", "ffi"}} }; return attrs }()
+	ur := xaAirH2lEmitFreshAttrs(
+		"f64",
+		"call.rt",
+		alCons([]any{alSym("imm-sym"), "rt_ffi_f64_dot_ptr_u"}, alTail(args)),
+		cattrs,
+		st,
+	)
+	return alTail(xaAirH2lBoxF64To(alHead(ur), dst, facts, nil, alTail(ur)))
 }
 
 // Inline constant-length (`0 <= klen <= 64`) `ffi-memcpy` / `ffi-copy-at` into `l.memcpy` with canonical
@@ -4687,6 +4914,61 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 		alEqual(d0ty, "f64") &&
 		alTruthy(xaAirH2lOpMayBeKindP(nth(0, args), kmap, valtbl, blocks, "f64"))) {
 		return xaAirH2lLowerF64UnboxOp(origArgs, args, st0, kmap, dst, hasA0, ak0)
+	} else if (alEqual(op, "call.rt") &&
+		pairp(dsts) &&
+		(alTail(dsts) == nil) &&
+		((d0ty == nil) || alEqual(d0ty, "val")) &&
+		pairp(args) &&
+		alEq(xaAirVOpTag(nth(0, args)), alSym("imm-sym")) &&
+		alTruthy(func() any {
+			cn := alStr(xaAirVOpArg1(nth(0, args)))
+			ca := xaAirVGetAttr(attrs, "cap")
+			return alAnd(
+				((ca == nil) || alEqual(alStr(alTail(ca)), "ffi")),
+				func() any {
+					return alOr(
+						xaAirH2lFfiF64ReadP(cn, args, valtbl),
+						func() any {
+							return alOr(
+								xaAirH2lFfiF64WriteP(cn, args, valtbl),
+								func() any {
+									return xaAirH2lFfiF64DotP(cn, args, dst, valtbl)
+								},
+							)
+						},
+					)
+				},
+			)
+		}())) {
+		cn := alStr(xaAirVOpArg1(nth(0, args)))
+		if alTruthy(xaAirH2lFfiF64ReadP(cn, args, valtbl)) {
+			return xaAirH2lEmitFfiF64Read(
+				alEqual(cn, "rt_ffi_read_f32"),
+				args,
+				origArgs,
+				valtbl,
+				blocks,
+				kmap,
+				dst,
+				facts,
+				attrs,
+				st0,
+			)
+		} else if alTruthy(xaAirH2lFfiF64WriteP(cn, args, valtbl)) {
+			return xaAirH2lEmitFfiF64Write(
+				alEqual(cn, "rt_ffi_write_f32"),
+				args,
+				origArgs,
+				valtbl,
+				blocks,
+				kmap,
+				dst,
+				attrs,
+				st0,
+			)
+		} else {
+			return xaAirH2lEmitFfiF64Dot(args, dst, facts, attrs, st0)
+		}
 	} else if (alEqual(op, "call.rt") &&
 		pairp(dsts) &&
 		(alTail(dsts) == nil) &&

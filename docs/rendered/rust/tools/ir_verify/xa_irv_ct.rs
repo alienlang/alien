@@ -842,7 +842,7 @@ pub fn xcb_step_rot(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     let op = nth(0, ins);
     let a = xcb_reg(st, nth(1, ins));
     let st1 = xcb_set(st, nth(1, ins), xct_mk(xct_s(a), 0, 0, None, true, None, None));
-    if ((op == 138) || ((nth(2, ins) & 31) == 0)) {
+    if ((op == 138) || (op == 207) || ((nth(2, ins) & 31) == 0)) {
         (c, st1, 0, None)
     } else {
         (c, xcb_set_flags(st1, al_or(al_at(xcb_flags(st), 0), || xct_s(a)), None), 0, None)
@@ -1645,7 +1645,7 @@ pub fn xcb_step(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         (|x: i64| -> bool {
             (x == op)
         }),
-        vec![52, 61, 62, 63, 64, 65, 66, 69, 77, 78, 189, 137, 138, 139]
+        vec![52, 61, 62, 63, 64, 65, 66, 69, 77, 78, 189, 137, 138, 207, 139]
     ))) {
         xcb_step_unary(c, st, ins, idx)
     } else if al_truthy(&(xav_list_any_p(

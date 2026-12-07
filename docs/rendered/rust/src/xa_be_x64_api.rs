@@ -1221,7 +1221,7 @@ pub fn xa_be_x64_gs_grow_p(ins: Val) -> Val {
         76 | 140 | 145 => {
             (nth(2, ins) == 4)
         }
-        1 | 2 | 4 | 14 | 15 | 16 | 19 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 187 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 183 | 138 | 139 | 141 | 143 | 148 | 163 | 177 => {
+        1 | 2 | 4 | 14 | 15 | 16 | 19 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 187 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 183 | 138 | 207 | 139 | 141 | 143 | 148 | 163 | 177 => {
             (nth(1, ins) == 4)
         }
         _ => {
@@ -3754,10 +3754,13 @@ pub fn xa_be_x64_build_data_map_loop(entries: Val, dm: Val) -> Val {
     }
 }
 
-/// `(qid . cm)` for the quote of data label `lbl`: one shared quote per `vec` label, normalized and registered on its first
-/// reference so the out-of-line and every inlined `h.const` load the same object; `pair`/`map` data get one per reference.
+/// `(qid . cm)` for the quote of data label `lbl`: one shared quote per `vec` or finite `f64` label so out-of-line
+/// and every inlined `h.const` load the same `eq`-identical object; `pair`/`map` data get one per reference.
 pub fn xa_be_x64_data_quote(kind: Val, lbl: Val, payload: Val, cm: Val) -> Val {
-    if (kind == "vec") {
+    if ((kind == "vec") ||
+        ((kind == "f64") &&
+            f64p(payload) &&
+            xa_be_x64_float_special_bits(f64_to_str(payload)).is_none())) {
         let hit = xa_cmod_quote_lbl_get(lbl, payload, cm);
         if hit.is_none() {
             xa_cmod_add_quote_lbl(lbl, payload, xa_be_x64_norm_qval(payload), cm)

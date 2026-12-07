@@ -3689,7 +3689,16 @@ pub fn xa_air_l_rcc_known_f64_p(e: Val, fpar: Val, fn_sigs: Val) -> Val {
                                         (hn == "f64-vec-ref") ||
                                         (
                                             (hn == "f32-vec-ref") ||
-                                            ((hn == "f64-vec-dot") || ((hn == "f32-vec-dot") || (hn == "f32-vec-dot-at")))
+                                            (
+                                                (hn == "f64-vec-dot") ||
+                                                (
+                                                    (hn == "ffi-read-f64") ||
+                                                    (
+                                                        (hn == "ffi-read-f32") ||
+                                                        ((hn == "ffi-f64-dot-ptr") || ((hn == "f32-vec-dot") || (hn == "f32-vec-dot-at")))
+                                                    )
+                                                )
+                                            )
                                         )
                                     )
                                 )
@@ -3874,7 +3883,10 @@ pub fn xa_air_l_rcc_uses_ok_p(stk: Val, p: Val, rraw: Val, fpar: Val, pm: Val, f
 /// (the packed setter's cold path re-boxes it), so a raw `f64` parameter in that position needs no box.
 pub fn xa_air_l_rcc_fset_p(hn: Val, args: Val, fn_sigs: Val) -> Val {
     (
-        ((hn == "f64-vec-set") || (hn == "f32-vec-set")) &&
+        (
+            (hn == "f64-vec-set") ||
+            ((hn == "f32-vec-set") || ((hn == "ffi-write-f64") || (hn == "ffi-write-f32")))
+        ) &&
         (
             (!(al_truthy(&(xa_sb_has_p(hn, fn_sigs))))) &&
             (

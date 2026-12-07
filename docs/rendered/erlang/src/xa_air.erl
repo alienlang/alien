@@ -4222,6 +4222,11 @@ xa_air_ffi_nogc_p(Nm) ->
         (Nm =:= "rt_ffi_write_i32") orelse
         (Nm =:= "rt_ffi_write_i64") orelse
         (Nm =:= "rt_ffi_write_f64") orelse
+        (Nm =:= "rt_ffi_write_f32") orelse
+        (Nm =:= "rt_ffi_read_u32_be") orelse
+        (Nm =:= "rt_ffi_write_u32_be") orelse
+        (Nm =:= "rt_ffi_write_u64_be") orelse
+        (Nm =:= "rt_ffi_f64_dot_ptr_u") orelse
         (Nm =:= "rt_ffi_scan_copy_json_str") orelse
         (Nm =:= "rt_ffi_parse_i64_to") orelse
         (Nm =:= "rt_ffi_parse_f64_to") orelse

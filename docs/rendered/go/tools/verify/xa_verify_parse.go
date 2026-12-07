@@ -1224,6 +1224,12 @@ func xanImpureOpP(sym any) any {
 			alEqual(s, "ffi-write-i32") ||
 			alEqual(s, "ffi-read-f64") ||
 			alEqual(s, "ffi-write-f64") ||
+			alEqual(s, "ffi-read-f32") ||
+			alEqual(s, "ffi-write-f32") ||
+			alEqual(s, "ffi-read-u32-be") ||
+			alEqual(s, "ffi-write-u32-be") ||
+			alEqual(s, "ffi-read-u64-be") ||
+			alEqual(s, "ffi-write-u64-be") ||
 			alEqual(s, "ffi-read-u8") ||
 			alEqual(s, "ffi-write-u8") ||
 			alEqual(s, "ffi-memcpy") ||

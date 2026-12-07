@@ -4437,29 +4437,21 @@ xa_be_x64_selftest_c9(S) ->
                                 true ->
                                     case (not al_truthy(xa_be_x64_ir_has_op_p(R4eMcpIr, 54))) of
                                         true ->
-                                            case al_truthy(xa_be_x64_ir_has_op_p(R4eMcpIr, 2)) of
+                                            case al_truthy(xa_be_x64_ir_has_exact_op_p(R4eMcpIr, [2, 11, 6, 0])) of
                                                 true ->
-                                                    case al_truthy(xa_be_x64_ir_has_op_p(R4eMcpIr, 3)) of
+                                                    case al_truthy(xa_be_x64_ir_has_exact_op_p(R4eMcpIr, [2, 1, 6, 7])) of
                                                         true ->
-                                                            case al_truthy(xa_be_x64_ir_has_op_p(R4eMcpIr, 135)) of
+                                                            case al_truthy(xa_be_x64_ir_has_exact_op_p(R4eMcpIr, [3, 7, 0, 11])) of
                                                                 true ->
-                                                                    case al_truthy(xa_be_x64_ir_has_op_p(R4eMcpIr, 136)) of
+                                                                    case al_truthy(xa_be_x64_ir_has_exact_op_p(R4eMcpIr, [3, 7, 7, 1])) of
                                                                         true ->
-                                                                            case al_truthy(xa_be_x64_ir_has_op_p(R4eMcpIr, 38)) of
+                                                                            case al_truthy(xa_be_x64_ir_has_cmp_imm_p(R3MemIr, 64)) of
                                                                                 true ->
-                                                                                    case al_truthy(xa_be_x64_ir_has_op_p(R4eMcpIr, 39)) of
+                                                                                    case al_truthy(xa_be_x64_ir_has_op_p(R3MemIr, 38)) of
                                                                                         true ->
-                                                                                            case al_truthy(xa_be_x64_ir_has_cmp_imm_p(R3MemIr, 64)) of
+                                                                                            case al_truthy(xa_be_x64_ir_has_exact_op_p(R4eCloIr, [59, 11])) of
                                                                                                 true ->
-                                                                                                    case al_truthy(xa_be_x64_ir_has_op_p(R3MemIr, 38)) of
-                                                                                                        true ->
-                                                                                                            case al_truthy(xa_be_x64_ir_has_exact_op_p(R4eCloIr, [59, 11])) of
-                                                                                                                true ->
-                                                                                                                    xa_be_x64_ir_has_exact_op_p(R4eCloIr, [9, "rt_call_clo"]);
-                                                                                                                false -> nil
-                                                                                                            end;
-                                                                                                        false -> nil
-                                                                                                    end;
+                                                                                                    xa_be_x64_ir_has_exact_op_p(R4eCloIr, [9, "rt_call_clo"]);
                                                                                                 false -> nil
                                                                                             end;
                                                                                         false -> nil

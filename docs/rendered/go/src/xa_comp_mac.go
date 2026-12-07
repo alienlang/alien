@@ -1323,6 +1323,18 @@ func xaBuiltinInfoFfi(name any) any {
 		return []any{2, "rt_ffi_read_f64", "rt_clo_ffi_read_f64"}
 	} else if alEqual(name, "ffi-write-f64") {
 		return []any{3, "rt_ffi_write_f64", "rt_clo_ffi_write_f64"}
+	} else if alEqual(name, "ffi-read-f32") {
+		return []any{2, "rt_ffi_read_f32", "rt_clo_ffi_read_f32"}
+	} else if alEqual(name, "ffi-write-f32") {
+		return []any{3, "rt_ffi_write_f32", "rt_clo_ffi_write_f32"}
+	} else if alEqual(name, "ffi-read-u32-be") {
+		return []any{2, "rt_ffi_read_u32_be", "rt_clo_ffi_read_u32_be"}
+	} else if alEqual(name, "ffi-write-u32-be") {
+		return []any{3, "rt_ffi_write_u32_be", "rt_clo_ffi_write_u32_be"}
+	} else if alEqual(name, "ffi-read-u64-be") {
+		return []any{2, "rt_ffi_read_u64_be", "rt_clo_ffi_read_u64_be"}
+	} else if alEqual(name, "ffi-write-u64-be") {
+		return []any{3, "rt_ffi_write_u64_be", "rt_clo_ffi_write_u64_be"}
 	} else if alEqual(name, "ffi-alloc-buf") {
 		return []any{1, "rt_ffi_alloc_buf", "rt_clo_ffi_alloc_buf"}
 	} else if alEqual(name, "ffi-free-buf") {
@@ -4134,6 +4146,8 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 				"ffi-read-i64-fx",
 				"ffi-read-i32",
 				"ffi-read-u32",
+				"ffi-read-u32-be",
+				"ffi-read-u64-be",
 				"ffi-read-u8",
 				"ffi-zeroize!",
 			))) {
@@ -4339,6 +4353,7 @@ func xaTypBuiltinRet(hname any, argc any) any {
 						"f32-vec-ref",
 						"f32-vec-dot",
 						"ffi-read-f64",
+						"ffi-read-f32",
 					))) ||
 				(alEqual(argc, 3) && alTruthy(xaStrIn(hname, "ffi-f64-dot-ptr", "f64-vec-dot-sel"))) ||
 				(alEqual(argc, 4) && alEqual(hname, "f64-vec-mask-dot")) ||

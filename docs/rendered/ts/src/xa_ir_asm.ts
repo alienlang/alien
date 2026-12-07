@@ -547,6 +547,8 @@ export function xaOpId(op: unknown): bigint {
           return 139n;
         } else if (al_equal(op, "bswap32")) {
           return 138n;
+        } else if (al_equal(op, "bswap64")) {
+          return 207n;
         } else {
           return xaOpIdBad(op);
         }
@@ -2699,6 +2701,7 @@ export function xaPeepOpModifiesRegP(ins: unknown, reg: unknown): unknown {
     case 137n:
     case 183n:
     case 138n:
+    case 207n:
     case 139n:
     case 141n:
     case 143n:
@@ -3909,6 +3912,7 @@ export function xaGcdRegpos(op: unknown): unknown {
     case 137n:
     case 183n:
     case 138n:
+    case 207n:
     case 141n:
     case 177n:
     case 178n:
@@ -4417,6 +4421,7 @@ export function xaGcdFwd(xs: unknown, i: unknown, gen: unknown, kill: unknown, e
       case 137n:
       case 183n:
       case 138n:
+      case 207n:
       {
         if ((al_eq(head(tail(ins)), 5n) || (!(al_vec_ref(st, 5n) === null)))) {
           return xaGcdFwdGen(xs, i, gen, kill, evs, st);
@@ -5590,6 +5595,10 @@ function xaGasInstHigh(op: unknown, ins: unknown): unknown {
     case 138n:
     {
       return xaCat3("  bswap ", xaReg32Name(nth(1n, ins)), "\n");
+    }
+    case 207n:
+    {
+      return xaCat3("  bswap ", xaRegName(nth(1n, ins)), "\n");
     }
     case 139n:
     {

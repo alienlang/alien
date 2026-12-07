@@ -4819,22 +4819,14 @@ pub fn xa_be_x64_selftest_c9(s: Val) -> Val {
             if al_truthy(&(xa_be_x64_check_all_fns_ir(r4e_irs, xa_air_mod_funcs(r4e_mod)))) {
                 if (!(al_truthy(&(xa_be_x64_ir_has_op_p(r4e_mcp_ir, 55))))) {
                     if (!(al_truthy(&(xa_be_x64_ir_has_op_p(r4e_mcp_ir, 54))))) {
-                        if al_truthy(&(xa_be_x64_ir_has_op_p(r4e_mcp_ir, 2))) {
-                            if al_truthy(&(xa_be_x64_ir_has_op_p(r4e_mcp_ir, 3))) {
-                                if al_truthy(&(xa_be_x64_ir_has_op_p(r4e_mcp_ir, 135))) {
-                                    if al_truthy(&(xa_be_x64_ir_has_op_p(r4e_mcp_ir, 136))) {
-                                        if al_truthy(&(xa_be_x64_ir_has_op_p(r4e_mcp_ir, 38))) {
-                                            if al_truthy(&(xa_be_x64_ir_has_op_p(r4e_mcp_ir, 39))) {
-                                                if al_truthy(&(xa_be_x64_ir_has_cmp_imm_p(r3_mem_ir, 64))) {
-                                                    if al_truthy(&(xa_be_x64_ir_has_op_p(r3_mem_ir, 38))) {
-                                                        if al_truthy(&(xa_be_x64_ir_has_exact_op_p(r4e_clo_ir, vec![59, 11]))) {
-                                                            xa_be_x64_ir_has_exact_op_p(r4e_clo_ir, vec![9, "rt_call_clo"])
-                                                        } else {
-                                                            None
-                                                        }
-                                                    } else {
-                                                        None
-                                                    }
+                        if al_truthy(&(xa_be_x64_ir_has_exact_op_p(r4e_mcp_ir, vec![2, 11, 6, 0]))) {
+                            if al_truthy(&(xa_be_x64_ir_has_exact_op_p(r4e_mcp_ir, vec![2, 1, 6, 7]))) {
+                                if al_truthy(&(xa_be_x64_ir_has_exact_op_p(r4e_mcp_ir, vec![3, 7, 0, 11]))) {
+                                    if al_truthy(&(xa_be_x64_ir_has_exact_op_p(r4e_mcp_ir, vec![3, 7, 7, 1]))) {
+                                        if al_truthy(&(xa_be_x64_ir_has_cmp_imm_p(r3_mem_ir, 64))) {
+                                            if al_truthy(&(xa_be_x64_ir_has_op_p(r3_mem_ir, 38))) {
+                                                if al_truthy(&(xa_be_x64_ir_has_exact_op_p(r4e_clo_ir, vec![59, 11]))) {
+                                                    xa_be_x64_ir_has_exact_op_p(r4e_clo_ir, vec![9, "rt_call_clo"])
                                                 } else {
                                                     None
                                                 }

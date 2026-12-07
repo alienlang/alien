@@ -1259,7 +1259,9 @@ func xaAirOptFsetRtP(rtn any) any {
 	return (alEqual(rtn, "rt_fbip_f64_vec_set") ||
 		alEqual(rtn, "rt_b_f64_vec_set") ||
 		alEqual(rtn, "rt_fbip_f32_vec_set") ||
-		alEqual(rtn, "rt_b_f32_vec_set"))
+		alEqual(rtn, "rt_b_f32_vec_set") ||
+		alEqual(rtn, "rt_ffi_write_f64") ||
+		alEqual(rtn, "rt_ffi_write_f32"))
 }
 
 // The set `ok` of value names plus every `val` parameter of a non-entry block that each incoming terminator edge feeds a
@@ -3952,15 +3954,22 @@ func xaAirOptLFminmaxFn(fn any) any {
 	}
 }
 
-// Counts incoming edges into `pm` for every `blk-ref` operand in `args`, including the target each `sw-arm` wraps.
+// Increments predecessor counts in `pm` for every `blk-ref` or `sw-arm` operand in `args`.
 func xaAirOptLDpCountOps(args any, blkidx any, pm any) any {
 	if (!pairp(args)) {
 		return pm
 	} else {
 		o := alHead(args)
 		tag := xaAirVOpTag(o)
-		bref := func() any { if alEq(tag, alSym("sw-arm")) { return xaAirVOpArg2(o) }; return o }()
-		tname := func() any { if (pairp(bref) && alEq(xaAirVOpTag(bref), alSym("blk-ref"))) { return xaAirVOpArg1(bref) }; return nil }()
+		tname := func() any {
+			if alEq(tag, alSym("blk-ref")) {
+				return xaAirVOpArg1(o)
+			} else if alEq(tag, alSym("sw-arm")) {
+				return xaAirVOpArg2(o)
+			} else {
+				return nil
+			}
+		}()
 		tid := func() any { if (tname == nil) { return nil }; return alGet(blkidx, tname) }()
 		return xaAirOptLDpCountOps(
 			alTail(args),

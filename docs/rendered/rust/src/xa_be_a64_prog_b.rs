@@ -1381,10 +1381,13 @@ pub fn xa_be_a64_emit_jit(code_forms: Val, data_forms: Val, ext_tbl: Val, jitvba
     vec![totbytes, dataoff, initaddr, expaddr, gsaddr, geaddr, chunks]
 }
 
-/// `(qid . cm)` for the quote of data label `lbl`: one shared quote per `vec` label, normalized and registered on its first
-/// reference so the out-of-line and every inlined `h.const` load the same object; `pair`/`map` data get one per reference.
+/// `(qid . cm)` for the quote of data label `lbl`: one shared quote per `vec` or finite `f64` label so out-of-line
+/// and every inlined `h.const` load the same `eq`-identical object; `pair`/`map` data get one per reference.
 pub fn xa_be_a64_data_quote(kind: Val, lbl: Val, payload: Val, cm: Val) -> Val {
-    if (kind == "vec") {
+    if ((kind == "vec") ||
+        ((kind == "f64") &&
+            f64p(payload) &&
+            xa_be_a64_float_special_bits(f64_to_str(payload)).is_none())) {
         let hit = xa_cmod_quote_lbl_get(lbl, payload, cm);
         if hit.is_none() {
             xa_cmod_add_quote_lbl(lbl, payload, xa_be_a64_norm_qval(payload), cm)

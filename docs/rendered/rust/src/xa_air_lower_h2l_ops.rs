@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 97 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 104 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -595,6 +595,247 @@ fn xa_air_h2l_emit_ffi_ptr_guard(p_op: Val, off_op: Val, kp: Val, koff: Val, fai
             tail(sr)
         )
     }
+}
+
+/// Guard inline FFI base pointer and byte offset as fixnums with `wp > 0` and `wp + wo > 0`, returning
+/// `(list base-ptr off-i64 st)` in the open fast block so LICM hoists `base-ptr` and `l.loadx`/`l.storex` fold constants.
+// local
+fn xa_air_h2l_emit_ffi_base_off(p_op: Val, off_op: Val, kp: Val, koff: Val, fail: Val, src: Val, st: Val) -> Val {
+    let s0 = (if al_truthy(&(kp)) { st } else { xa_air_h2l_emit_fix_guard(p_op, fail, src, st) });
+    let wpr = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![p_op], s0);
+    let s1 = xa_air_h2l_guard("l.gt", vec![vec![sym("var"), head(wpr)], vec![sym("imm-i"), 0]], fail, src, tail(wpr));
+    let s2 = (if al_truthy(&(koff)) { s1 } else { xa_air_h2l_emit_fix_guard(off_op, fail, src, s1) });
+    let wor = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![off_op], s2);
+    let sumr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.add",
+        vec![vec![sym("var"), head(wpr)], vec![sym("var"), head(wor)]],
+        tail(wor)
+    );
+    let s3 = xa_air_h2l_guard("l.gt", vec![vec![sym("var"), head(sumr)], vec![sym("imm-i"), 0]], fail, src, tail(sumr));
+    let br = xa_air_h2l_emit_fresh("i64", "l.shr", vec![vec![sym("var"), head(wpr)], vec![sym("imm-i"), 3]], s3);
+    let pr = xa_air_h2l_emit_fresh_attrs(
+        "ptr",
+        "l.i64.to.ptr",
+        vec![vec![sym("var"), head(br)]],
+        vec![vec!["cap", "ffi"]],
+        tail(br)
+    );
+    let or1 = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.sar",
+        vec![vec![sym("var"), head(wor)], vec![sym("imm-i"), 3]],
+        tail(pr)
+    );
+    vec![head(pr), head(or1), tail(or1)]
+}
+
+/// True for an `ffi-read-f64` / `ffi-read-f32` call lowered inline to an unboxed `f64` join.
+pub fn xa_air_h2l_ffi_f64_read_p(cname: Val, args: Val, valtbl: Val) -> Val {
+    (
+        ((cname == "rt_ffi_read_f64") || (cname == "rt_ffi_read_f32")) &&
+        (
+            (xa_list_len(args) == 3) &&
+            (
+                (xa_air_v_op_type(nth(1, args), valtbl) == "val") &&
+                (xa_air_v_op_type(nth(2, args), valtbl) == "val")
+            )
+        )
+    )
+}
+
+/// True for an `ffi-write-f64` / `ffi-write-f32` call lowered inline as an unboxed `f64` consumer.
+pub fn xa_air_h2l_ffi_f64_write_p(cname: Val, args: Val, valtbl: Val) -> Val {
+    (
+        ((cname == "rt_ffi_write_f64") || (cname == "rt_ffi_write_f32")) &&
+        (
+            (xa_list_len(args) == 4) &&
+            (
+                (xa_air_v_op_type(nth(1, args), valtbl) == "val") &&
+                (
+                    (xa_air_v_op_type(nth(2, args), valtbl) == "val") &&
+                    (xa_air_v_op_type(nth(3, args), valtbl) == "val")
+                )
+            )
+        )
+    )
+}
+
+/// True for an `ffi-f64-dot-ptr` call lowered through `rt_ffi_f64_dot_ptr_u` to an unboxed `f64`.
+pub fn xa_air_h2l_ffi_f64_dot_p(cname: Val, args: Val, dst: Val, valtbl: Val) -> Val {
+    (
+        (!dst.is_none()) &&
+        (
+            (cname == "rt_ffi_f64_dot_ptr") &&
+            (
+                (xa_list_len(args) == 4) &&
+                (
+                    (xa_air_v_op_type(nth(1, args), valtbl) == "val") &&
+                    (
+                        (xa_air_v_op_type(nth(2, args), valtbl) == "val") &&
+                        (xa_air_v_op_type(nth(3, args), valtbl) == "val")
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Lower `(ffi-read-f64 p off)` / `(ffi-read-f32 p off)` inline with canonical sandbox/address guards into an
+/// unboxed `f64` join (`cvtss2sd`/`fcvt` widens f32), eliding heap boxing for f64 consumers.
+// local
+fn xa_air_h2l_emit_ffi_f64_read(f32_p: Val, args: Val, orig_args: Val, valtbl: Val, blocks: Val, kmap: Val, dst: Val, facts: Val, attrs: Val, st0: Val) -> Val {
+    let src = xa_air_h2l_st_src(st0);
+    let slow = xa_air_h2l_fresh_blk(st0);
+    let fail = head(slow);
+    let join = xa_air_h2l_fresh_blk(tail(slow));
+    let sbm = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.tc.load",
+        vec![vec![sym("imm-type"), "i64"], vec![sym("imm-sym"), "sandbox"]],
+        tail(join)
+    );
+    let sbc = xa_air_h2l_emit_fresh(
+        "b1",
+        "l.eq",
+        vec![vec![sym("var"), head(sbm)], vec![sym("imm-i"), 2]],
+        tail(sbm)
+    );
+    let sbo = xa_air_h2l_fresh_blk(tail(sbc));
+    let s0 = {
+        let __th_1 = tail(sbo);
+        let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(sbc), fail, None, head(sbo), None, src), __th_1);
+        xa_air_h2l_open_blk(head(sbo), None, None, __th_2)
+    };
+    let kp = xa_air_h2l_arg_fix_p(1, None, orig_args, args, kmap, valtbl, blocks);
+    let koff = xa_air_h2l_arg_fix_p(2, None, orig_args, args, kmap, valtbl, blocks);
+    let bo = xa_air_h2l_emit_ffi_base_off(nth(1, args), nth(2, args), kp, koff, fail, src, s0);
+    let mty = (if al_truthy(&(f32_p)) { "f32" } else { "f64" });
+    let lr = xa_air_h2l_emit_fresh(
+        mty,
+        "l.loadx",
+        vec![
+            vec![sym("imm-type"), mty],
+            vec![sym("var"), nth(0, bo)],
+            vec![sym("var"), nth(1, bo)],
+            vec![sym("imm-i"), 1],
+            vec![sym("imm-i"), 0]
+        ],
+        nth(2, bo)
+    );
+    let fr = if al_truthy(&(f32_p)) {
+        xa_air_h2l_emit_fresh("f64", "l.cvt.f64.f32", vec![vec![sym("var"), head(lr)]], tail(lr))
+    } else {
+        lr
+    };
+    let s1 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), vec![head(fr)], src), tail(fr));
+    let s2 = xa_air_h2l_open_blk(fail, None, vec!["cold"], s1);
+    let cattrs = (if attrs.is_none() { vec![vec!["cap", "ffi"]] } else { attrs });
+    let cv = xa_air_h2l_emit_fresh_attrs("val", "call.rt", args, cattrs, s2);
+    let uv = xa_air_h2l_emit_fresh(
+        "f64",
+        "call.rt",
+        vec![vec![sym("imm-sym"), "rt_f64_unbox"], vec![sym("var"), head(cv)]],
+        tail(cv)
+    );
+    let s3 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), vec![head(uv)], src), tail(uv));
+    let fvr = xa_air_h2l_fresh_val(s3);
+    let s4 = xa_air_h2l_open_blk(head(join), vec![vec![head(fvr), "f64", None]], None, tail(fvr));
+    tail(xa_air_h2l_box_f64_to(head(fvr), dst, facts, None, s4))
+}
+
+/// Lower `(ffi-write-f64 p off v)` / `(ffi-write-f32 p off v)` inline, reading unboxed `f64` directly from
+/// `f64-unbox-map` (re-boxing only on the cold fallback for sandbox/OOB/BigInt/non-f64 values).
+// local
+fn xa_air_h2l_emit_ffi_f64_write(f32_p: Val, args: Val, orig_args: Val, valtbl: Val, blocks: Val, kmap: Val, dst: Val, attrs: Val, st0: Val) -> Val {
+    let x_op = nth(3, args);
+    let uv_x = xa_air_h2l_lookup_unboxed_f64(x_op, st0);
+    let src = xa_air_h2l_st_src(st0);
+    let slow = xa_air_h2l_fresh_blk(st0);
+    let fail = head(slow);
+    let join = xa_air_h2l_fresh_blk(tail(slow));
+    let sbm = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.tc.load",
+        vec![vec![sym("imm-type"), "i64"], vec![sym("imm-sym"), "sandbox"]],
+        tail(join)
+    );
+    let sbc = xa_air_h2l_emit_fresh(
+        "b1",
+        "l.eq",
+        vec![vec![sym("var"), head(sbm)], vec![sym("imm-i"), 2]],
+        tail(sbm)
+    );
+    let sbo = xa_air_h2l_fresh_blk(tail(sbc));
+    let s0 = {
+        let __th_1 = tail(sbo);
+        let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(sbc), fail, None, head(sbo), None, src), __th_1);
+        xa_air_h2l_open_blk(head(sbo), None, None, __th_2)
+    };
+    let kp = xa_air_h2l_arg_fix_p(1, None, orig_args, args, kmap, valtbl, blocks);
+    let koff = xa_air_h2l_arg_fix_p(2, None, orig_args, args, kmap, valtbl, blocks);
+    let bo = xa_air_h2l_emit_ffi_base_off(nth(1, args), nth(2, args), kp, koff, fail, src, s0);
+    let kx = if (!uv_x.is_none()) {
+        true
+    } else {
+        xa_air_h2l_arg_kind_p(3, None, orig_args, args, kmap, "f64")
+    };
+    let fr = xa_air_h2l_unbox_f64_chk(x_op, kx, fail, src, nth(2, bo));
+    let lane = if al_truthy(&(f32_p)) {
+        xa_air_h2l_emit_fresh("f32", "l.cvt.f32.f64", vec![vec![sym("var"), head(fr)]], tail(fr))
+    } else {
+        fr
+    };
+    let mty = (if al_truthy(&(f32_p)) { "f32" } else { "f64" });
+    let s1 = xa_air_h2l_emit_facts(
+        None,
+        "l.storex",
+        vec![
+            vec![sym("imm-type"), mty],
+            vec![sym("var"), nth(0, bo)],
+            vec![sym("var"), nth(1, bo)],
+            vec![sym("imm-i"), 1],
+            vec![sym("imm-i"), 0],
+            vec![sym("var"), head(lane)]
+        ],
+        None,
+        None,
+        tail(lane)
+    );
+    let nr = xa_air_h2l_emit_fresh("val", "h.const", vec![vec![sym("imm-nil")]], s1);
+    let s2 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), vec![head(nr)], src), tail(nr));
+    let s3 = xa_air_h2l_open_blk(fail, None, vec!["cold"], s2);
+    let cattrs = (if attrs.is_none() { vec![vec!["cap", "ffi"]] } else { attrs });
+    let ret = if (!uv_x.is_none()) {
+        {
+            let bx = xa_air_h2l_box_f64_to(uv_x, None, None, None, s3);
+            xa_air_h2l_emit_fresh_attrs(
+                "val",
+                "call.rt",
+                vec![nth(0, args), nth(1, args), nth(2, args), vec![sym("var"), head(bx)]],
+                cattrs,
+                tail(bx)
+            )
+        }
+    } else {
+        xa_air_h2l_emit_fresh_attrs("val", "call.rt", args, cattrs, s3)
+    };
+    let s4 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), vec![head(ret)], src), tail(ret));
+    xa_air_h2l_open_blk(head(join), vec![vec![dst, "val", None]], None, s4)
+}
+
+/// Lower `(ffi-f64-dot-ptr a b n)` through its zero-alloc raw-f64 entry `rt_ffi_f64_dot_ptr_u`.
+// local
+fn xa_air_h2l_emit_ffi_f64_dot(args: Val, dst: Val, facts: Val, attrs: Val, st: Val) -> Val {
+    let cattrs = (if attrs.is_none() { vec![vec!["cap", "ffi"]] } else { attrs });
+    let ur = xa_air_h2l_emit_fresh_attrs(
+        "f64",
+        "call.rt",
+        cons(vec![sym("imm-sym"), "rt_ffi_f64_dot_ptr_u"], tail(args)),
+        cattrs,
+        st
+    );
+    tail(xa_air_h2l_box_f64_to(head(ur), dst, facts, None, tail(ur)))
 }
 
 /// Inline constant-length (`0 <= klen <= 64`) `ffi-memcpy` / `ffi-copy-at` into `l.memcpy` with canonical
@@ -4144,6 +4385,35 @@ pub fn xa_air_h2l_inst_slow(ins: Val, op: Val, dsts: Val, orig_args: Val, args: 
         (d0ty == "f64") &&
         al_truthy(&(xa_air_h2l_op_may_be_kind_p(nth(0, args), kmap, valtbl, blocks, "f64")))) {
         xa_air_h2l_lower_f64_unbox_op(orig_args, args, st0, kmap, dst, has_a0, ak0)
+    } else if ((op == "call.rt") &&
+        pairp(dsts) &&
+        tail(dsts).is_none() &&
+        (d0ty.is_none() || (d0ty == "val")) &&
+        pairp(args) &&
+        al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-sym")) &&
+        al_truthy(&({
+            let cn = (xa_air_v_op_arg1(nth(0, args))).to_string();
+            let ca = xa_air_v_get_attr(attrs, "cap");
+            if (ca.is_none() || (tail(ca).to_string() == "ffi")) {
+                al_or(
+                    xa_air_h2l_ffi_f64_read_p(cn, args, valtbl),
+                    || al_or(
+                        xa_air_h2l_ffi_f64_write_p(cn, args, valtbl),
+                        || xa_air_h2l_ffi_f64_dot_p(cn, args, dst, valtbl)
+                    )
+                )
+            } else {
+                None
+            }
+        }))) {
+        let cn = (xa_air_v_op_arg1(nth(0, args))).to_string();
+        if al_truthy(&(xa_air_h2l_ffi_f64_read_p(cn, args, valtbl))) {
+            xa_air_h2l_emit_ffi_f64_read((cn == "rt_ffi_read_f32"), args, orig_args, valtbl, blocks, kmap, dst, facts, attrs, st0)
+        } else if al_truthy(&(xa_air_h2l_ffi_f64_write_p(cn, args, valtbl))) {
+            xa_air_h2l_emit_ffi_f64_write((cn == "rt_ffi_write_f32"), args, orig_args, valtbl, blocks, kmap, dst, attrs, st0)
+        } else {
+            xa_air_h2l_emit_ffi_f64_dot(args, dst, facts, attrs, st0)
+        }
     } else if ((op == "call.rt") &&
         pairp(dsts) &&
         tail(dsts).is_none() &&

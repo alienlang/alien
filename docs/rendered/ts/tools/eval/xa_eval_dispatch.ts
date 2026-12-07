@@ -232,6 +232,12 @@ function xaeDispatchPureTail(bname: unknown, argVals: unknown, genv: unknown): u
     case sym("ffi-write-i32"):
     case sym("ffi-read-f64"):
     case sym("ffi-write-f64"):
+    case sym("ffi-read-f32"):
+    case sym("ffi-write-f32"):
+    case sym("ffi-read-u32-be"):
+    case sym("ffi-write-u32-be"):
+    case sym("ffi-read-u64-be"):
+    case sym("ffi-write-u64-be"):
     case sym("ffi-find-json-special"):
     case sym("ffi-skip-json-ws"):
     case sym("ffi-read-u8"):
@@ -1639,6 +1645,12 @@ export function xaeMakeEnvEx(isChild: boolean): readonly unknown[] {
     sym("ffi-write-i32"),
     sym("ffi-read-f64"),
     sym("ffi-write-f64"),
+    sym("ffi-read-f32"),
+    sym("ffi-write-f32"),
+    sym("ffi-read-u32-be"),
+    sym("ffi-write-u32-be"),
+    sym("ffi-read-u64-be"),
+    sym("ffi-write-u64-be"),
     sym("ffi-span-eq"),
     sym("ffi-memeq"),
     sym("ffi-copy-at"),
@@ -1764,6 +1776,12 @@ export function xaeMakePureEnv(): readonly unknown[] {
     sym("ffi-write-i32"),
     sym("ffi-read-f64"),
     sym("ffi-write-f64"),
+    sym("ffi-read-f32"),
+    sym("ffi-write-f32"),
+    sym("ffi-read-u32-be"),
+    sym("ffi-write-u32-be"),
+    sym("ffi-read-u64-be"),
+    sym("ffi-write-u64-be"),
     sym("ffi-span-eq"),
     sym("ffi-memeq"),
     sym("ffi-copy-at"),

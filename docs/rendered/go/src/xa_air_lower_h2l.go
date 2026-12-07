@@ -1435,6 +1435,9 @@ func xaAirH2lInstKind(op any, args any, facts any, kindMap any, dataMap any) any
 			return "vec"
 		} else if (alEqual(rtn, "rt_b_f64_vec_ref") ||
 			alEqual(rtn, "rt_b_f32_vec_ref") ||
+			alEqual(rtn, "rt_ffi_read_f64") ||
+			alEqual(rtn, "rt_ffi_read_f32") ||
+			alEqual(rtn, "rt_ffi_f64_dot_ptr") ||
 			(alEqual(rtn, "rt_b_at") &&
 				(xaListLen(args) == 3) &&
 				(alTruthy(xaAirH2lOpIsKindP(nth(1, args), kindMap, "f64-vec")) ||

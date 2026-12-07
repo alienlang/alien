@@ -566,6 +566,8 @@ function xaOpId(op) {
           return 139n;
         } else if (al_equal(op, "bswap32")) {
           return 138n;
+        } else if (al_equal(op, "bswap64")) {
+          return 207n;
         } else {
           return xaOpIdBad(op);
         }
@@ -2755,6 +2757,7 @@ function xaPeepOpModifiesRegP(ins, reg) {
     case 137n:
     case 183n:
     case 138n:
+    case 207n:
     case 139n:
     case 141n:
     case 143n:
@@ -3965,6 +3968,7 @@ function xaGcdRegpos(op) {
     case 137n:
     case 183n:
     case 138n:
+    case 207n:
     case 141n:
     case 177n:
     case 178n:
@@ -4473,6 +4477,7 @@ function xaGcdFwd(xs, i, gen, kill, evs, st) {
       case 137n:
       case 183n:
       case 138n:
+      case 207n:
       {
         if ((al_eq(head(tail(ins)), 5n) || (!(al_vec_ref(st, 5n) === null)))) {
           return xaGcdFwdGen(xs, i, gen, kill, evs, st);
@@ -5651,6 +5656,10 @@ function xaGasInstHigh(op, ins) {
     case 138n:
     {
       return xaCat3("  bswap ", xaReg32Name(nth(1n, ins)), "\n");
+    }
+    case 207n:
+    {
+      return xaCat3("  bswap ", xaRegName(nth(1n, ins)), "\n");
     }
     case 139n:
     {

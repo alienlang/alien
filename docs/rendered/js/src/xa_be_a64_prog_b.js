@@ -1426,11 +1426,14 @@ function xaBeA64EmitJit(codeForms, dataForms, extTbl, jitvbase) {
 }
 
 /**
- * `(qid . cm)` for the quote of data label `lbl`: one shared quote per `vec` label, normalized and registered on its first
- * reference so the out-of-line and every inlined `h.const` load the same object; `pair`/`map` data get one per reference.
+ * `(qid . cm)` for the quote of data label `lbl`: one shared quote per `vec` or finite `f64` label so out-of-line
+ * and every inlined `h.const` load the same `eq`-identical object; `pair`/`map` data get one per reference.
  */
 function xaBeA64DataQuote(kind, lbl, payload, cm) {
-  if (al_equal(kind, "vec")) {
+  if ((al_equal(kind, "vec") ||
+    (al_equal(kind, "f64") &&
+      f64p(payload) &&
+      (xaBeA64FloatSpecialBits(f64ToStr(payload)) === null)))) {
     const hit = xaCmodQuoteLblGet(lbl, payload, cm);
     if ((hit === null)) {
       return xaCmodAddQuoteLbl(lbl, payload, xaBeA64NormQval(payload), cm);

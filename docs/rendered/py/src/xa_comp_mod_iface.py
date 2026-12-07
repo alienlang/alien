@@ -2259,7 +2259,7 @@ def xa_lean_inst_checks(ins, va, tbl, acc):
     elif al_equal(__xar_case_k, 17):
         a1 = xa_lean_push_regreg(17, nth(2, ins), nth(2, ins), acc)
         return xa_lean_push_br(17, nth(1, ins), (va + 7), tbl, a1)
-    elif al_equal(__xar_case_k, 18) or al_equal(__xar_case_k, 19) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 59) or al_equal(__xar_case_k, 60) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 138):
+    elif al_equal(__xar_case_k, 18) or al_equal(__xar_case_k, 19) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 59) or al_equal(__xar_case_k, 60) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 207):
         return xa_lean_push_regreg(op, nth(1, ins), nth(1, ins), acc)
     elif al_equal(__xar_case_k, 20):
         return xa_lean_push_aluimm(20, 0, nth(1, ins), acc)

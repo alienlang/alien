@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 46 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 48 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -547,6 +547,75 @@ function xaAirRtW1nSwar8Binds(r, out) {
         sym("+"),
         [sym("+"), [sym("shl"), sym("sw_w"), 8n], [sym("*"), sym("sw_d"), -2559n]],
         3472328296227680304n
+      ]
+    ]
+  ];
+}
+
+/** Alien-S expression for exact decimal digit count (`1..8`) of `x` (`0 <= x < 10^8`) in 3 comparisons. */
+function xaAirRtW1nDlen8(x) {
+  return [
+    sym("if"),
+    [sym("u<"), x, 10000n],
+    [
+      sym("if"),
+      [sym("u<"), x, 100n],
+      [sym("if"), [sym("u<"), x, 10n], 1n, 2n],
+      [sym("if"), [sym("u<"), x, 1000n], 3n, 4n]
+    ],
+    [
+      sym("if"),
+      [sym("u<"), x, 1000000n],
+      [sym("if"), [sym("u<"), x, 100000n], 5n, 6n],
+      [sym("if"), [sym("u<"), x, 10000000n], 7n, 8n]
+    ]
+  ];
+}
+
+/** Alien-S statement storing exact `d` (`1..8`) decimal digits of `x` (`0 <= x < 10^8`) at `dst[0..d)` via SWAR8. */
+function xaAirRtW1nPutD8(dst, x, d) {
+  return [
+    sym("if"),
+    [sym("=="), d, 1n],
+    [sym("store"), sym("i8"), dst, 0n, [sym("trunc"), sym("i8"), [sym("+"), x, 48n]]],
+    [
+      sym("let*"),
+      append(
+        xaAirRtW1nSwar8Binds(x, sym("sw_o")),
+        [[sym("sw_r"), sym("i64"), [sym("shr"), sym("sw_o"), [sym("shl"), [sym("-"), 8n, d], 3n]]]]
+      ),
+      [
+        sym("if"),
+        [sym("=="), d, 8n],
+        [sym("store"), sym("i64"), dst, 0n, sym("sw_r")],
+        [
+          sym("if"),
+          [sym("u>="), d, 4n],
+          [
+            sym("let"),
+            [[sym("sh4"), sym("i64"), [sym("shl"), [sym("-"), d, 4n], 3n]]],
+            [sym("store"), sym("i32"), dst, 0n, [sym("trunc"), sym("i32"), sym("sw_r")]],
+            [
+              sym("store"),
+              sym("i32"),
+              dst,
+              [sym("-"), d, 4n],
+              [sym("trunc"), sym("i32"), [sym("shr"), sym("sw_r"), sym("sh4")]]
+            ]
+          ],
+          [
+            sym("let"),
+            [[sym("sh2"), sym("i64"), [sym("shl"), [sym("-"), d, 2n], 3n]]],
+            [sym("store"), sym("i16"), dst, 0n, [sym("trunc"), sym("i16"), sym("sw_r")]],
+            [
+              sym("store"),
+              sym("i16"),
+              dst,
+              [sym("-"), d, 2n],
+              [sym("trunc"), sym("i16"), [sym("shr"), sym("sw_r"), sym("sh2")]]
+            ]
+          ]
+        ]
       ]
     ]
   ];

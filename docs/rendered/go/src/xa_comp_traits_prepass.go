@@ -2282,6 +2282,12 @@ func xaOpRequiredCap(hname0 any) any {
 				alEqual(nm, "ffi-write-i32") ||
 				alEqual(nm, "ffi-read-f64") ||
 				alEqual(nm, "ffi-write-f64") ||
+				alEqual(nm, "ffi-read-f32") ||
+				alEqual(nm, "ffi-write-f32") ||
+				alEqual(nm, "ffi-read-u32-be") ||
+				alEqual(nm, "ffi-write-u32-be") ||
+				alEqual(nm, "ffi-read-u64-be") ||
+				alEqual(nm, "ffi-write-u64-be") ||
 				alEqual(nm, "ffi-alloc-buf") ||
 				alEqual(nm, "ffi-free-buf") ||
 				alEqual(nm, "ffi-read-u8") ||

@@ -4942,10 +4942,11 @@ func xaCmodAddQuoteLbl(lbl any, payload any, qval any, mod any) any {
 	}
 }
 
-// Pre-registers the quote of one `vec` data entry (both backends normalize data identically); other kinds and labels
-// already registered leave `mod` unchanged.
+// Pre-registers the quote of one `vec` or finite `f64` data entry so inlined and parallel references share one object.
 func xaCmodPreregQuote(lbl any, kind any, payload any, mod any) any {
-	if (alEqual(kind, "vec") && (xaCmodQuoteLblGet(lbl, payload, mod) == nil)) {
+	if ((alEqual(kind, "vec") ||
+			(alEqual(kind, "f64") && f64p(payload) && (xaBeX64FloatSpecialBits(alStr(payload)) == nil))) &&
+		(xaCmodQuoteLblGet(lbl, payload, mod) == nil)) {
 		return alTail(xaCmodAddQuoteLbl(lbl, payload, xaBeX64NormQval(payload), mod))
 	} else {
 		return mod

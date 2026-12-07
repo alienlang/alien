@@ -3821,7 +3821,19 @@ export function xaAirLRccKnownF64P(e: unknown, fpar: unknown, fnSigs: unknown): 
                     al_equal(hn, "f64-vec-ref") ||
                     (
                       al_equal(hn, "f32-vec-ref") ||
-                      (al_equal(hn, "f64-vec-dot") || (al_equal(hn, "f32-vec-dot") || al_equal(hn, "f32-vec-dot-at")))
+                      (
+                        al_equal(hn, "f64-vec-dot") ||
+                        (
+                          al_equal(hn, "ffi-read-f64") ||
+                          (
+                            al_equal(hn, "ffi-read-f32") ||
+                            (
+                              al_equal(hn, "ffi-f64-dot-ptr") ||
+                              (al_equal(hn, "f32-vec-dot") || al_equal(hn, "f32-vec-dot-at"))
+                            )
+                          )
+                        )
+                      )
                     )
                   )
                 )
@@ -4010,7 +4022,13 @@ export function xaAirLRccUsesOkP(stk: unknown, p: unknown, rraw: unknown, fpar: 
  */
 export function xaAirLRccFsetP(hn: unknown, args: unknown, fnSigs: unknown): unknown {
   return (
-    (al_equal(hn, "f64-vec-set") || al_equal(hn, "f32-vec-set")) &&
+    (
+      al_equal(hn, "f64-vec-set") ||
+      (
+        al_equal(hn, "f32-vec-set") ||
+        (al_equal(hn, "ffi-write-f64") || al_equal(hn, "ffi-write-f32"))
+      )
+    ) &&
     (
       al_bool((!(al_truthy(xaSbHasP(hn, fnSigs))))) &&
       (

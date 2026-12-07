@@ -892,7 +892,7 @@ export function xcbStepRot(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint)
   const op = nth(0n, ins);
   const a = xcbReg(st, nth(1n, ins));
   const st1 = xcbSet(st, nth(1n, ins), xctMk(xctS(a), 0n, 0n, null, true, null, null));
-  if (((op === 138n) || ((nth(2n, ins) & 31n) === 0n))) {
+  if (((op === 138n) || (op === 207n) || ((nth(2n, ins) & 31n) === 0n))) {
     return [c, st1, 0n, null];
   } else {
     return [c, xcbSetFlags(st1, al_or(al_at(xcbFlags(st), 0n), () => xctS(a)), null), 0n, null];
@@ -1721,7 +1721,7 @@ export function xcbStep(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint): u
     ((x: bigint): boolean => {
       return al_bool((x === op));
     }),
-    [52n, 61n, 62n, 63n, 64n, 65n, 66n, 69n, 77n, 78n, 189n, 137n, 138n, 139n]
+    [52n, 61n, 62n, 63n, 64n, 65n, 66n, 69n, 77n, 78n, 189n, 137n, 138n, 207n, 139n]
   ))) {
     return xcbStepUnary(c, st, ins, idx);
   } else if (al_truthy(xavListAnyP(

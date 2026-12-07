@@ -2631,7 +2631,7 @@ pub fn xa_lean_inst_checks(ins: Val, va: Val, tbl: Val, acc: Val) -> Val {
             let a1 = xa_lean_push_regreg(17, nth(2, ins), nth(2, ins), acc);
             xa_lean_push_br(17, nth(1, ins), (va + 7), tbl, a1)
         }
-        18 | 19 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 138 => {
+        18 | 19 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 138 | 207 => {
             xa_lean_push_regreg(op, nth(1, ins), nth(1, ins), acc)
         }
         20 => {

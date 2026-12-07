@@ -155,7 +155,10 @@ def xa_air_l_dual_op_name_p(b):
         stringp(h) and
         (
             al_bool((xa_air_l_rcc_f64_op_class(h, None) > 0)) or
-            (al_equal(h, "f64-vec-set") or al_equal(h, "f32-vec-set"))
+            (
+                al_equal(h, "f64-vec-set") or
+                (al_equal(h, "f32-vec-set") or (al_equal(h, "ffi-write-f64") or al_equal(h, "ffi-write-f32")))
+            )
         )
     )
 
@@ -752,7 +755,16 @@ def xa_air_l_dual_fresh_op_p(bn):
                                                         al_equal(bn, "f32-vec-sum") or
                                                         (
                                                             al_equal(bn, "__xa_raw_f64_ref") or
-                                                            (al_equal(bn, "bits->f64") or (al_equal(bn, "bytes-f64-at") or al_equal(bn, "error")))
+                                                            (
+                                                                al_equal(bn, "bits->f64") or
+                                                                (
+                                                                    al_equal(bn, "bytes-f64-at") or
+                                                                    (
+                                                                        al_equal(bn, "ffi-read-f64") or
+                                                                        (al_equal(bn, "ffi-read-f32") or (al_equal(bn, "ffi-f64-dot-ptr") or al_equal(bn, "error")))
+                                                                    )
+                                                                )
+                                                            )
                                                         )
                                                     )
                                                 )

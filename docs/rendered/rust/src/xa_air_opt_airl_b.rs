@@ -4345,7 +4345,10 @@ pub fn xa_air_opt_l_fn(fn0: Val) -> Val {
     let f0 = xa_air_opt_l_fminmax_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_fn_core(fn0))));
     let f1 = xa_air_opt_licm_fn(f0);
     let caps1 = xa_air_fn_caps(f1);
-    let f2 = if ((!(al_eq(f1, f0))) && numberp(caps1) && (!((caps1 & 512) == 0))) {
+    let f2 = if ((!(al_eq(f1, f0))) &&
+            numberp(caps1) &&
+            (!((caps1 & 512) == 0)) &&
+            (!(xa_air_fn_blocks(f1).len() == xa_air_fn_blocks(f0).len()))) {
         xa_air_opt_l_fn_core(f1)
     } else {
         f1

@@ -400,12 +400,13 @@
                  (cons (list 'cond-after-test thn-b els-b body rem env in-tail want-mv jblk jcnt) kstk)
                  st1)))))))))
 
-;; Return t when `rt-name` is one of the 10 scalar FFI builtins lowered inline to AIR-L.
+;; Return t when `rt-name` is one of the 13 scalar FFI builtins lowered inline to AIR-L.
 (def xa-air-l-ffi-inline-p (rt-name)
   (or (equal rt-name "rt_ffi_ptr_add") (equal rt-name "rt_ffi_read_i64") (equal rt-name "rt_ffi_read_i64_fx")
       (equal rt-name "rt_ffi_write_i64") (equal rt-name "rt_ffi_read_i32") (equal rt-name "rt_ffi_read_u32")
-      (equal rt-name "rt_ffi_write_i32") (equal rt-name "rt_ffi_read_u8")
-      (equal rt-name "rt_ffi_write_u8") (equal rt-name "rt_ffi_write_f64")))
+      (equal rt-name "rt_ffi_write_i32") (equal rt-name "rt_ffi_read_u8") (equal rt-name "rt_ffi_write_u8")
+      (equal rt-name "rt_ffi_read_u32_be") (equal rt-name "rt_ffi_write_u32_be")
+      (equal rt-name "rt_ffi_read_u64_be") (equal rt-name "rt_ffi_write_u64_be")))
 
 ;; Shared helper: convert the fixnum-sum result `(sum . st)` from `xa-air-l-emit-ffi-addr-guard` into a
 ;; cap-ffi-tagged raw foreign pointer; returns `(ptr-var . st)` for the open fast block.
@@ -484,31 +485,37 @@
          (resr (xa-air-l-fresh-val "ffr_" st1)))
     (cons (car resr) (xa-air-l-open-blk b-join (list (list (car resr) "val" nil)) nil (cdr resr)))))
 
-;; Lower 32-bit scalar FFI ops (`rt_ffi_read_i32`, `rt_ffi_read_u32`, `rt_ffi_write_i32`) to inline AIR-L.
+;; Lower 32-bit scalar FFI ops (`rt_ffi_read_i32`, `rt_ffi_read_u32`, `rt_ffi_read_u32_be`, `rt_ffi_write_i32`, `rt_ffi_write_u32_be`) to inline AIR-L.
 (def- xa-air-l-emit-ffi-i32 (rt-name pv offv vnames b-cold b-join st0)
-  (if (equal rt-name "rt_ffi_write_i32")
-    (let* ((gr (xa-air-l-emit-ffi-addr-guard pv offv nil b-cold st0))
+  (if (or (equal rt-name "rt_ffi_write_i32") (equal rt-name "rt_ffi_write_u32_be"))
+    (let* ((be-p (equal rt-name "rt_ffi_write_u32_be"))
+           (gr (xa-air-l-emit-ffi-addr-guard pv offv nil b-cold st0))
            (vr (xa-air-l-emit-ffi-val-guard (nth 2 vnames) nil b-cold (nth 3 gr)))
            (iv (xa-air-l-emit1 "ffi" "i64" "l.sar" (list (list 'var (car vr)) (list 'imm-i 3)) (cdr vr)))
-           (adj (xa-air-l-emit1 "ffa" "i64" "l.add" (list (list 'var (car iv)) (list 'imm-i 2147483648)) (cdr iv)))
-           (ok (xa-air-l-emit1 "ffq" "b1" "l.ule" (list (list 'var (car adj)) (list 'imm-i 6442450943)) (cdr adj)))
+           (ok (if be-p
+                 (xa-air-l-emit1 "ffq" "b1" "l.ule" (list (list 'var (car iv)) (list 'imm-i 4294967295)) (cdr iv))
+                 (let ((adj (xa-air-l-emit1 "ffa" "i64" "l.add" (list (list 'var (car iv)) (list 'imm-i 2147483648)) (cdr iv))))
+                   (xa-air-l-emit1 "ffq" "b1" "l.ule" (list (list 'var (car adj)) (list 'imm-i 6442450943)) (cdr adj)))))
            (bok (xa-air-l-fresh-blk "ffok_" (cdr ok)))
            (st1 (xa-air-l-close-blk
                   (xa-air-mk-term "br" (list (list 'var (car ok)) (list 'blk-ref (car bok) nil) (list 'blk-ref b-cold nil)) nil nil)
                   (cdr bok)))
            (bo (xa-air-l-emit-ffi-base-off (nth 1 gr) (nth 2 gr) (xa-air-l-open-blk (car bok) nil nil st1)))
-           (wv (xa-air-l-emit1 "ffw" "i32" "l.trunc" (list (list 'imm-type "i32") (list 'var (car iv))) (nth 2 bo)))
+           (wv0 (xa-air-l-emit1 "ffw" "i32" "l.trunc" (list (list 'imm-type "i32") (list 'var (car iv))) (nth 2 bo)))
+           (wv (if be-p (xa-air-l-emit1 "ffbs" "i32" "l.bswap" (list (list 'var (car wv0))) (cdr wv0)) wv0))
            (sts (xa-air-l-emit-0 "l.storex"
                   (list (list 'imm-type "i32") (list 'var (nth 0 bo)) (list 'var (nth 1 bo))
                         (list 'imm-i 1) (list 'imm-i 0) (list 'var (car wv))) (cdr wv)))
            (nr (xa-air-l-emit-nil sts))
            (stf (xa-air-l-close-blk (xa-air-mk-term "jump" (list (list 'blk-ref b-join (list (list 'var (car nr))))) nil nil) (cdr nr))))
       (xa-air-l-emit-ffi-cold-join rt-name vnames b-cold b-join stf))
-    (let* ((gr (xa-air-l-emit-ffi-addr-guard pv offv nil b-cold st0))
+    (let* ((be-p (equal rt-name "rt_ffi_read_u32_be"))
+           (gr (xa-air-l-emit-ffi-addr-guard pv offv nil b-cold st0))
            (bo (xa-air-l-emit-ffi-base-off (nth 1 gr) (nth 2 gr) (nth 3 gr)))
-           (wr (xa-air-l-emit1 "ffw" "i32" "l.loadx"
-                 (list (list 'imm-type "i32") (list 'var (nth 0 bo)) (list 'var (nth 1 bo))
-                       (list 'imm-i 1) (list 'imm-i 0)) (nth 2 bo)))
+           (wr0 (xa-air-l-emit1 "ffw" "i32" "l.loadx"
+                  (list (list 'imm-type "i32") (list 'var (nth 0 bo)) (list 'var (nth 1 bo))
+                        (list 'imm-i 1) (list 'imm-i 0)) (nth 2 bo)))
+           (wr (if be-p (xa-air-l-emit1 "ffbs" "i32" "l.bswap" (list (list 'var (car wr0))) (cdr wr0)) wr0))
            (exop (if (equal rt-name "rt_ffi_read_i32") "l.sext" "l.zext"))
            (xr (xa-air-l-emit1 "ffz" "i64" exop (list (list 'imm-type "i64") (list 'var (car wr))) (cdr wr)))
            (sh (xa-air-l-emit1 "ffh" "i64" "l.shl" (list (list 'var (car xr)) (list 'imm-i 3)) (cdr xr)))
@@ -517,7 +524,38 @@
            (stf (xa-air-l-close-blk (xa-air-mk-term "jump" (list (list 'blk-ref b-join (list (list 'var (car fwr))))) nil nil) (cdr fwr))))
       (xa-air-l-emit-ffi-cold-join rt-name vnames b-cold b-join stf))))
 
-;; Lower scalar FFI builtins (`ffi-ptr-add`, `ffi-read/write-i64`, `ffi-read-i64-fx`, `ffi-read/write-i32/u32`, `ffi-read/write-u8`) to inline AIR-L fast paths,
+;; Lower big-endian 64-bit unsigned FFI ops (`rt_ffi_read_u64_be`, `rt_ffi_write_u64_be`) to inline AIR-L with `l.bswap`.
+(def- xa-air-l-emit-ffi-u64-be (rt-name pv offv vnames b-cold b-join st0)
+  (if (equal rt-name "rt_ffi_write_u64_be")
+    (let* ((gr (xa-air-l-emit-ffi-addr-guard pv offv nil b-cold st0))
+           (vr (xa-air-l-emit-ffi-val-guard (nth 2 vnames) nil b-cold (nth 3 gr)))
+           (ok (xa-air-l-emit1 "ffq" "b1" "l.ge" (list (list 'var (car vr)) (list 'imm-i 0)) (cdr vr)))
+           (bok (xa-air-l-fresh-blk "ffok_" (cdr ok)))
+           (st1 (xa-air-l-close-blk (xa-air-mk-term "br" (list (list 'var (car ok)) (list 'blk-ref (car bok) nil) (list 'blk-ref b-cold nil)) nil nil) (cdr bok)))
+           (bo (xa-air-l-emit-ffi-base-off (nth 1 gr) (nth 2 gr) (xa-air-l-open-blk (car bok) nil nil st1)))
+           (iv (xa-air-l-emit1 "ffi" "i64" "l.shr" (list (list 'var (car vr)) (list 'imm-i 3)) (nth 2 bo)))
+           (sw (xa-air-l-emit1 "ffbs" "i64" "l.bswap" (list (list 'var (car iv))) (cdr iv)))
+           (sts (xa-air-l-emit-0 "l.storex"
+                  (list (list 'imm-type "i64") (list 'var (nth 0 bo)) (list 'var (nth 1 bo))
+                        (list 'imm-i 1) (list 'imm-i 0) (list 'var (car sw))) (cdr sw)))
+           (nr (xa-air-l-emit-nil sts))
+           (stf (xa-air-l-close-blk (xa-air-mk-term "jump" (list (list 'blk-ref b-join (list (list 'var (car nr))))) nil nil) (cdr nr))))
+      (xa-air-l-emit-ffi-cold-join rt-name vnames b-cold b-join stf))
+    (let* ((gr (xa-air-l-emit-ffi-addr-guard pv offv nil b-cold st0))
+           (bo (xa-air-l-emit-ffi-base-off (nth 1 gr) (nth 2 gr) (nth 3 gr)))
+           (raw0 (xa-air-l-emit1 "ffv" "i64" "l.loadx"
+                   (list (list 'imm-type "i64") (list 'var (nth 0 bo)) (list 'var (nth 1 bo))
+                         (list 'imm-i 1) (list 'imm-i 0)) (nth 2 bo)))
+           (raw (xa-air-l-emit1 "ffbs" "i64" "l.bswap" (list (list 'var (car raw0))) (cdr raw0)))
+           (fits (xa-air-l-emit1 "ffq" "b1" "l.ult" (list (list 'var (car raw)) (list 'imm-i 1152921504606846976)) (cdr raw)))
+           (bok (xa-air-l-fresh-blk "ffok_" (cdr fits)))
+           (st1 (xa-air-l-close-blk (xa-air-mk-term "br" (list (list 'var (car fits)) (list 'blk-ref (car bok) nil) (list 'blk-ref b-cold nil)) nil nil) (cdr bok)))
+           (sh (xa-air-l-emit1 "ffh" "i64" "l.shl" (list (list 'var (car raw)) (list 'imm-i 3)) (xa-air-l-open-blk (car bok) nil nil st1)))
+           (fwr (xa-air-l-emit1-attrs "ffx" "val" "l.fix.word" (list (list 'var (car sh))) (list (list "tag0" t)) (cdr sh)))
+           (stf (xa-air-l-close-blk (xa-air-mk-term "jump" (list (list 'blk-ref b-join (list (list 'var (car fwr))))) nil nil) (cdr fwr))))
+      (xa-air-l-emit-ffi-cold-join rt-name vnames b-cold b-join stf))))
+
+;; Lower scalar integer FFI builtins (`ffi-ptr-add`, `ffi-read/write-i64`, `ffi-read-i64-fx`, `ffi-read/write-i32/u32`, `ffi-read/write-u32/u64-be`, `ffi-read/write-u8`) to inline AIR-L fast paths,
 ;; using `call.rt rt_ffi_*` on edge cases and, for memory accesses, in a Tier-1 sandbox (its entry gate refuses).
 (def xa-air-l-emit-ffi-scalar (rt-name vnames st)
   (let* ((bc (xa-air-l-fresh-blk "ffcl_" st))
@@ -528,8 +566,11 @@
          (pv (nth 0 vnames))
          (offv (nth 1 vnames)))
     (cond
-      ((or (equal rt-name "rt_ffi_read_i32") (equal rt-name "rt_ffi_read_u32") (equal rt-name "rt_ffi_write_i32"))
+      ((or (equal rt-name "rt_ffi_read_i32") (equal rt-name "rt_ffi_read_u32") (equal rt-name "rt_ffi_write_i32")
+           (equal rt-name "rt_ffi_read_u32_be") (equal rt-name "rt_ffi_write_u32_be"))
        (xa-air-l-emit-ffi-i32 rt-name pv offv vnames b-cold b-join st0))
+      ((or (equal rt-name "rt_ffi_read_u64_be") (equal rt-name "rt_ffi_write_u64_be"))
+       (xa-air-l-emit-ffi-u64-be rt-name pv offv vnames b-cold b-join st0))
       ((equal rt-name "rt_ffi_ptr_add")
        (let* ((gr (xa-air-l-emit-ffi-addr-guard pv offv t b-cold st0))
               (fwr (xa-air-l-emit1-attrs "ffx" "val" "l.fix.word"
@@ -579,36 +620,6 @@
               (fwr (xa-air-l-emit1-attrs "ffx" "val" "l.fix.word"
                      (list (list 'var (car sh))) (list (list "tag0" t)) (cdr sh)))
               (stf (xa-air-l-close-blk (xa-air-mk-term "jump" (list (list 'blk-ref b-join (list (list 'var (car fwr))))) nil nil) (cdr fwr))))
-         (xa-air-l-emit-ffi-cold-join rt-name vnames b-cold b-join stf)))
-      ((equal rt-name "rt_ffi_write_f64")
-       (let* ((gr (xa-air-l-emit-ffi-addr-guard pv offv nil b-cold st0))
-              (wvr (xa-air-l-emit1 "fvw" "i64" "l.val.bits" (list (list 'var (nth 2 vnames))) (nth 3 gr)))
-              (vtg (xa-air-l-emit1 "fvt" "i64" "l.and" (list (list 'var (car wvr)) (list 'imm-i 7)) (cdr wvr)))
-              (vok1 (xa-air-l-emit1 "fv1" "b1" "l.eq" (list (list 'var (car vtg)) (list 'imm-i 5)) (cdr vtg)))
-              (bv1 (xa-air-l-fresh-blk "ffvf_" (cdr vok1)))
-              (st1o (xa-air-l-open-blk (car bv1) nil nil
-                      (xa-air-l-close-blk (xa-air-mk-term "br"
-                          (list (list 'var (car vok1)) (list 'blk-ref (car bv1) nil) (list 'blk-ref b-cold nil)) nil nil) (cdr bv1))))
-              (hoff (xa-air-l-emit1 "fvo" "i64" "l.sub" (list (list 'var (car wvr)) (list 'imm-i 5)) st1o))
-              (hp (xa-air-l-emit1-attrs "fvhp" "ptr" "l.i64.to.ptr"
-                    (list (list 'var (car hoff))) (list (list "cap" "ffi")) (cdr hoff)))
-              (hdr (xa-air-l-emit1 "fvh" "i64" "l.load"
-                     (list (list 'imm-type "i64") (list 'var (car hp)) (list 'imm-i 0)) (cdr hp)))
-              (sub (xa-air-l-emit1 "fvs" "i64" "l.and" (list (list 'var (car hdr)) (list 'imm-i 248)) (cdr hdr)))
-              (vok2 (xa-air-l-emit1 "fv2" "b1" "l.eq" (list (list 'var (car sub)) (list 'imm-i 216)) (cdr sub)))
-              (bv2 (xa-air-l-fresh-blk "ffvf2_" (cdr vok2)))
-              (st2o (xa-air-l-open-blk (car bv2) nil nil
-                      (xa-air-l-close-blk (xa-air-mk-term "br"
-                          (list (list 'var (car vok2)) (list 'blk-ref (car bv2) nil) (list 'blk-ref b-cold nil)) nil nil) (cdr bv2))))
-              (payld (xa-air-l-emit1 "fvf" "f64" "l.load"
-                       (list (list 'imm-type "f64") (list 'var (car hp)) (list 'imm-i 8)) st2o))
-              (bo (xa-air-l-emit-ffi-base-off (nth 1 gr) (nth 2 gr) (cdr payld)))
-              (sts (xa-air-l-emit-0 "l.storex"
-                     (list (list 'imm-type "f64") (list 'var (nth 0 bo)) (list 'var (nth 1 bo))
-                           (list 'imm-i 1) (list 'imm-i 0) (list 'var (car payld))) (nth 2 bo)))
-              (nr (xa-air-l-emit-nil sts))
-              (stf (xa-air-l-close-blk
-                     (xa-air-mk-term "jump" (list (list 'blk-ref b-join (list (list 'var (car nr))))) nil nil) (cdr nr))))
          (xa-air-l-emit-ffi-cold-join rt-name vnames b-cold b-join stf)))
       (t
        (let* ((gr (xa-air-l-emit-ffi-addr-guard pv offv nil b-cold st0))

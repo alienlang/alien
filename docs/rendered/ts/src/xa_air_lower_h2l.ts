@@ -1293,6 +1293,9 @@ export function xaAirH2lInstKind(op: unknown, args: unknown, facts: unknown, kin
       return "vec";
     } else if ((al_equal(rtn, "rt_b_f64_vec_ref") ||
       al_equal(rtn, "rt_b_f32_vec_ref") ||
+      al_equal(rtn, "rt_ffi_read_f64") ||
+      al_equal(rtn, "rt_ffi_read_f32") ||
+      al_equal(rtn, "rt_ffi_f64_dot_ptr") ||
       (al_equal(rtn, "rt_b_at") &&
         (xaListLen(args) === 3n) &&
         (al_truthy(xaAirH2lOpIsKindP(nth(1n, args), kindMap, "f64-vec")) ||

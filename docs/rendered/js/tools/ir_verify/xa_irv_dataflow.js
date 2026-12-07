@@ -1025,6 +1025,7 @@ function xavInstRwMasks(ins) {
     case 62n:
     case 137n:
     case 138n:
+    case 207n:
     case 183n:
     {
       const b = xavBitm(xavI1(ins));
@@ -1793,6 +1794,7 @@ function xavUpdateVkind(ins, prevIns, prevVk, prevNfx, rsp, framed, nslots, vk, 
     case 135n:
     case 137n:
     case 138n:
+    case 207n:
     case 139n:
     case 183n:
     {

@@ -1242,7 +1242,9 @@ xa_air_opt_fset_rt_p(Rtn) ->
     ((Rtn =:= "rt_fbip_f64_vec_set") orelse
         (Rtn =:= "rt_b_f64_vec_set") orelse
         (Rtn =:= "rt_fbip_f32_vec_set") orelse
-        (Rtn =:= "rt_b_f32_vec_set")).
+        (Rtn =:= "rt_b_f32_vec_set") orelse
+        (Rtn =:= "rt_ffi_write_f64") orelse
+        (Rtn =:= "rt_ffi_write_f32")).
 
 %% The set `ok` of value names plus every `val` parameter of a non-entry block that each incoming terminator edge feeds a
 %% name of the result: the greatest fixpoint over the parameter graph, so a loop-carried parameter fed only by itself and
@@ -4310,20 +4312,19 @@ xa_air_opt_l_fminmax_fn(Fn) ->
             end
     end.
 
-%% Counts incoming edges into `pm` for every `blk-ref` operand in `args`, including the target each `sw-arm` wraps.
+%% Increments predecessor counts in `pm` for every `blk-ref` or `sw-arm` operand in `args`.
 xa_air_opt_l_dp_count_ops(Args, Blkidx, Pm) ->
     case (not (is_list(Args) andalso Args =/= [])) of
         true -> Pm;
         false ->
             O = al_car(Args),
             Tag = xa_air_v_op_tag(O),
-            Bref = case (Tag =:= 'sw-arm') of
-                true -> xa_air_v_op_arg2(O);
-                false -> O
-            end,
-            Tname = case ((is_list(Bref) andalso Bref =/= []) andalso (xa_air_v_op_tag(Bref) =:= 'blk-ref')) of
-                true -> xa_air_v_op_arg1(Bref);
-                false -> nil
+            Tname = case (Tag =:= 'blk-ref') of
+                true -> xa_air_v_op_arg1(O);
+                false -> case (Tag =:= 'sw-arm') of
+                    true -> xa_air_v_op_arg2(O);
+                    false -> nil
+                end
             end,
             Tid = case (Tname =:= nil orelse Tname =:= []) of
                 true -> nil;

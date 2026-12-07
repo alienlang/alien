@@ -237,6 +237,28 @@
         '(sw_d i64 (and (shr (* sw_w 103) 10) 4222189076152335))
         (list out 'i64 '(+ (+ (shl sw_w 8) (* sw_d -2559)) 3472328296227680304))))
 
+;; Alien-S expression for exact decimal digit count (`1..8`) of `x` (`0 <= x < 10^8`) in 3 comparisons.
+(def xa-air-rt-w1n-dlen8 (x)
+  (list 'if (list 'u< x 10000)
+    (list 'if (list 'u< x 100) (list 'if (list 'u< x 10) 1 2) (list 'if (list 'u< x 1000) 3 4))
+    (list 'if (list 'u< x 1000000) (list 'if (list 'u< x 100000) 5 6) (list 'if (list 'u< x 10000000) 7 8))))
+
+;; Alien-S statement storing exact `d` (`1..8`) decimal digits of `x` (`0 <= x < 10^8`) at `dst[0..d)` via SWAR8.
+(def xa-air-rt-w1n-put-d8 (dst x d)
+  (list 'if (list '== d 1)
+    (list 'store 'i8 dst 0 (list 'trunc 'i8 (list '+ x 48)))
+    (list 'let* (append (xa-air-rt-w1n-swar8-binds x 'sw_o)
+                  (list (list 'sw_r 'i64 (list 'shr 'sw_o (list 'shl (list '- 8 d) 3)))))
+      (list 'if (list '== d 8)
+        (list 'store 'i64 dst 0 'sw_r)
+        (list 'if (list 'u>= d 4)
+          (list 'let (list (list 'sh4 'i64 (list 'shl (list '- d 4) 3)))
+            (list 'store 'i32 dst 0 '(trunc i32 sw_r))
+            (list 'store 'i32 dst (list '- d 4) '(trunc i32 (shr sw_r sh4))))
+          (list 'let (list (list 'sh2 'i64 (list 'shl (list '- d 2) 3)))
+            (list 'store 'i16 dst 0 '(trunc i16 sw_r))
+            (list 'store 'i16 dst (list '- d 2) '(trunc i16 (shr sw_r sh2)))))))))
+
 ;; Alien-S statement writing the k (>= 1) decimal digits of x (x < 10^k, leading zeros kept) so they end just before
 ;; `end`, right to left, eight SWAR digits per 8-byte store; the leftmost store may put up to seven '0' bytes before
 ;; the run, so callers write runs right to left and their fixed characters last.

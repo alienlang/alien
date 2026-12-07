@@ -3168,6 +3168,18 @@ function xaAirLRtBuiltinLo(hn) {
     return [2n, 2n, "rt_ffi_read_f64", "ffi"];
   } else if (al_equal(hn, "ffi-write-f64")) {
     return [3n, 3n, "rt_ffi_write_f64", "ffi"];
+  } else if (al_equal(hn, "ffi-read-f32")) {
+    return [2n, 2n, "rt_ffi_read_f32", "ffi"];
+  } else if (al_equal(hn, "ffi-write-f32")) {
+    return [3n, 3n, "rt_ffi_write_f32", "ffi"];
+  } else if (al_equal(hn, "ffi-read-u32-be")) {
+    return [2n, 2n, "rt_ffi_read_u32_be", "ffi"];
+  } else if (al_equal(hn, "ffi-write-u32-be")) {
+    return [3n, 3n, "rt_ffi_write_u32_be", "ffi"];
+  } else if (al_equal(hn, "ffi-read-u64-be")) {
+    return [2n, 2n, "rt_ffi_read_u64_be", "ffi"];
+  } else if (al_equal(hn, "ffi-write-u64-be")) {
+    return [3n, 3n, "rt_ffi_write_u64_be", "ffi"];
   } else if (al_equal(hn, "ffi-alloc-buf")) {
     return [1n, 1n, "rt_ffi_alloc_buf", "ffi"];
   } else if (al_equal(hn, "ffi-free-buf")) {

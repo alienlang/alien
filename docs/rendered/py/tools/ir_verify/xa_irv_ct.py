@@ -747,7 +747,7 @@ def xcb_step_rot(c: XaiCfgMap, st, ins, idx: int):
     op = nth(0, ins)
     a = xcb_reg(st, nth(1, ins))
     st1 = xcb_set(st, nth(1, ins), xct_mk(xct_s(a), 0, 0, None, True, None, None))
-    if (al_num_eq(op, 138) or al_num_eq((nth(2, ins) & 31), 0)):
+    if (al_num_eq(op, 138) or al_num_eq(op, 207) or al_num_eq((nth(2, ins) & 31), 0)):
         return (c, st1, 0, None)
     else:
         return (c, xcb_set_flags(st1, al_or(al_at(xcb_flags(st), 0), lambda: xct_s(a)), None), 0, None)
@@ -1427,7 +1427,7 @@ def xcb_step(c: XaiCfgMap, st, ins, idx: int):
         return xcb_step_mov(c, st, ins, idx)
     elif al_truthy(xav_list_any_p(
         (lambda x: al_bool(al_num_eq(x, op))),
-        [52, 61, 62, 63, 64, 65, 66, 69, 77, 78, 189, 137, 138, 139]
+        [52, 61, 62, 63, 64, 65, 66, 69, 77, 78, 189, 137, 138, 207, 139]
     )):
         return xcb_step_unary(c, st, ins, idx)
     elif al_truthy(xav_list_any_p(

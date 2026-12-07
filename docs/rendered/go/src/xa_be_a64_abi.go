@@ -753,7 +753,9 @@ func xaBeA64RtFixedArity1G2(rtName any) any {
 			alEqual(rtName, "rt_b_map_get_sym_raw") ||
 			alEqual(rtName, "rt_b_map_has_sym_raw")) {
 			return 2
-		} else if (alEqual(rtName, "rt_b_bytes_find_byte") || alEqual(rtName, "rt_b_bytes_patch_u32")) {
+		} else if (alEqual(rtName, "rt_b_bytes_find_byte") ||
+			alEqual(rtName, "rt_b_bytes_patch_u32") ||
+			alEqual(rtName, "rt_ffi_f64_dot_ptr_u")) {
 			return 3
 		} else if alEqual(rtName, "rt_map_get_str_range") {
 			return 4
@@ -2351,7 +2353,14 @@ func xaBeA64LoadConstReg(op any, reg any, boxIntP any, dataMap any, st any) any 
 				return xaBeA64Emit([]any{alSym("adr-ldr-x"), reg, lbl}, st1)
 			} else if alEqual(kind, "f64") {
 				s := func() any { if f64p(payload) { return alStr(payload) }; return alStr(payload) }()
-				return xaBeA64LoadConstReg([]any{alSym("imm-f"), s}, reg, boxIntP, dataMap, st)
+				if (alTruthy(boxIntP) && f64p(payload) && (xaBeA64FloatSpecialBits(s) == nil)) {
+					pair := xaBeA64DataQuote(kind, a1, payload, nth(2, st))
+					lbl := xaObjSym("xq_", alHead(pair), alTail(pair))
+					st1 := []any{nth(0, st), nth(1, st), alTail(pair)}
+					return xaBeA64Emit([]any{alSym("adr-ldr-x"), reg, lbl}, st1)
+				} else {
+					return xaBeA64LoadConstReg([]any{alSym("imm-f"), s}, reg, boxIntP, dataMap, st)
+				}
 			} else if (alEqual(kind, "u8-vec") || alEqual(kind, "i32-vec") || alEqual(kind, "i64-vec")) {
 				lp := xaBeA64NewDataLbl("xba_dtv_", st)
 				lbl := alHead(lp)

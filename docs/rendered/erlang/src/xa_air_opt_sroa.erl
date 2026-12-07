@@ -4747,7 +4747,24 @@ xa_air_opt_sroa_inl_rt_p(RtName, DataKinds) ->
             ((not al_null(maps:get('rt-ok', DataKinds, nil))) andalso
                 ((RtName =:= "rt_val_to_raw_i64") orelse
                     (RtName =:= "rt_i64_to_val") orelse
-                    (RtName =:= "rt_b_vec_ref")))
+                    (RtName =:= "rt_b_vec_ref") orelse
+                    (RtName =:= "rt_b_f64") orelse
+                    (RtName =:= "rt_b_f64_add") orelse
+                    (RtName =:= "rt_b_f64_sub") orelse
+                    (RtName =:= "rt_b_f64_mul") orelse
+                    (RtName =:= "rt_b_f64_div") orelse
+                    (RtName =:= "rt_b_f64_lt") orelse
+                    (RtName =:= "rt_b_f64_gt") orelse
+                    (RtName =:= "rt_b_f64_eq") orelse
+                    (RtName =:= "rt_b_f64_sqrt") orelse
+                    (RtName =:= "rt_b_f64_to_int") orelse
+                    (RtName =:= "rt_b_f64_to_bits") orelse
+                    (RtName =:= "rt_b_bits_to_f64") orelse
+                    (RtName =:= "rt_b_f64_vec_ref") orelse
+                    (RtName =:= "rt_b_f32_vec_ref") orelse
+                    (RtName =:= "rt_b_i64_vec_ref") orelse
+                    (RtName =:= "rt_b_i32_vec_ref") orelse
+                    (RtName =:= "rt_b_u8_vec_ref")))
     end.
 
 %% Runtime routines that read only the `f64` payload of their `val` arguments, never their identity.

@@ -3665,26 +3665,41 @@ pub fn xa_air_ffi_nogc_p(nm: Val) -> Val {
                                                             (
                                                                 (nm == "rt_ffi_write_f64") ||
                                                                 (
-                                                                    (nm == "rt_ffi_scan_copy_json_str") ||
+                                                                    (nm == "rt_ffi_write_f32") ||
                                                                     (
-                                                                        (nm == "rt_ffi_parse_i64_to") ||
+                                                                        (nm == "rt_ffi_read_u32_be") ||
                                                                         (
-                                                                            (nm == "rt_ffi_parse_f64_to") ||
+                                                                            (nm == "rt_ffi_write_u32_be") ||
                                                                             (
-                                                                                (nm == "rt_ffi_read_leb128_to") ||
+                                                                                (nm == "rt_ffi_write_u64_be") ||
                                                                                 (
-                                                                                    (nm == "rt_ffi_read_zigzag_to") ||
+                                                                                    (nm == "rt_ffi_f64_dot_ptr_u") ||
                                                                                     (
-                                                                                        (nm == "rt_ffi_read_zigzag_array") ||
+                                                                                        (nm == "rt_ffi_scan_copy_json_str") ||
                                                                                         (
-                                                                                            (nm == "rt_ffi_write_leb128") ||
+                                                                                            (nm == "rt_ffi_parse_i64_to") ||
                                                                                             (
-                                                                                                (nm == "rt_ffi_write_zigzag") ||
+                                                                                                (nm == "rt_ffi_parse_f64_to") ||
                                                                                                 (
-                                                                                                    (nm == "rt_ffi_write_zigzag_from") ||
+                                                                                                    (nm == "rt_ffi_read_leb128_to") ||
                                                                                                     (
-                                                                                                        (nm == "rt_ffi_write_zigzag_array") ||
-                                                                                                        ((nm == "rt_ffi_write_bytes") || (nm == "rt_ffi_write_i64_dec"))
+                                                                                                        (nm == "rt_ffi_read_zigzag_to") ||
+                                                                                                        (
+                                                                                                            (nm == "rt_ffi_read_zigzag_array") ||
+                                                                                                            (
+                                                                                                                (nm == "rt_ffi_write_leb128") ||
+                                                                                                                (
+                                                                                                                    (nm == "rt_ffi_write_zigzag") ||
+                                                                                                                    (
+                                                                                                                        (nm == "rt_ffi_write_zigzag_from") ||
+                                                                                                                        (
+                                                                                                                            (nm == "rt_ffi_write_zigzag_array") ||
+                                                                                                                            ((nm == "rt_ffi_write_bytes") || (nm == "rt_ffi_write_i64_dec"))
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
                                                                                                     )
                                                                                                 )
                                                                                             )

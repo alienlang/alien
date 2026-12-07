@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 36 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 34 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5793,89 +5793,6 @@ func xaAirRtW1dBytesPart09() any {
 	}
 }
 
-// Alien-S expression for exact decimal digit count (`1..8`) of `x` (`0 <= x < 10^8`) in 3 comparisons.
-// local
-func xaAirRtW1dDlen8(x any) any {
-	return []any{
-		alSym("if"),
-		[]any{alSym("u<"), x, 10000},
-		[]any{
-			alSym("if"),
-			[]any{alSym("u<"), x, 100},
-			[]any{alSym("if"), []any{alSym("u<"), x, 10}, 1, 2},
-			[]any{alSym("if"), []any{alSym("u<"), x, 1000}, 3, 4},
-		},
-		[]any{
-			alSym("if"),
-			[]any{alSym("u<"), x, 1000000},
-			[]any{alSym("if"), []any{alSym("u<"), x, 100000}, 5, 6},
-			[]any{alSym("if"), []any{alSym("u<"), x, 10000000}, 7, 8},
-		},
-	}
-}
-
-// Alien-S statement storing exact `d` (`1..8`) decimal digits of `x` (`0 <= x < 10^8`) at `dst[0..d)` via SWAR8.
-// local
-func xaAirRtW1dPutD8(dst any, x any, d any) any {
-	return []any{
-		alSym("if"),
-		[]any{alSym("=="), d, 1},
-		[]any{
-			alSym("store"),
-			alSym("i8"),
-			dst,
-			0,
-			[]any{alSym("trunc"), alSym("i8"), []any{alSym("+"), x, 48}},
-		},
-		[]any{
-			alSym("let*"),
-			append(
-				xaAirRtW1nSwar8Binds(x, alSym("sw_o")),
-				[]any{
-					[]any{
-						alSym("sw_r"),
-						alSym("i64"),
-						[]any{alSym("shr"), alSym("sw_o"), []any{alSym("shl"), []any{alSym("-"), 8, d}, 3}},
-					},
-				},
-			),
-			[]any{
-				alSym("if"),
-				[]any{alSym("=="), d, 8},
-				[]any{alSym("store"), alSym("i64"), dst, 0, alSym("sw_r")},
-				[]any{
-					alSym("if"),
-					[]any{alSym("u>="), d, 4},
-					[]any{
-						alSym("let"),
-						[]any{[]any{alSym("sh4"), alSym("i64"), []any{alSym("shl"), []any{alSym("-"), d, 4}, 3}}},
-						[]any{alSym("store"), alSym("i32"), dst, 0, []any{alSym("trunc"), alSym("i32"), alSym("sw_r")}},
-						[]any{
-							alSym("store"),
-							alSym("i32"),
-							dst,
-							[]any{alSym("-"), d, 4},
-							[]any{alSym("trunc"), alSym("i32"), []any{alSym("shr"), alSym("sw_r"), alSym("sh4")}},
-						},
-					},
-					[]any{
-						alSym("let"),
-						[]any{[]any{alSym("sh2"), alSym("i64"), []any{alSym("shl"), []any{alSym("-"), d, 2}, 3}}},
-						[]any{alSym("store"), alSym("i16"), dst, 0, []any{alSym("trunc"), alSym("i16"), alSym("sw_r")}},
-						[]any{
-							alSym("store"),
-							alSym("i16"),
-							dst,
-							[]any{alSym("-"), d, 2},
-							[]any{alSym("trunc"), alSym("i16"), []any{alSym("shr"), alSym("sw_r"), alSym("sh2")}},
-						},
-					},
-				},
-			},
-		},
-	}
-}
-
 // Part 10 of the Group E bytes routine bundle assembled by xa-air-rt-w1d-bytes-routines:
 // `rt_w1d_strbuf_push_i64` .. `rt_b_strbuf_to_str` (4 routines), verbatim in template order.
 // local
@@ -5914,7 +5831,7 @@ func xaAirRtW1dBytesPart10() any {
 					[]any{
 						alSym("let*"),
 						[]any{
-							[]any{alSym("d"), alSym("i64"), xaAirRtW1dDlen8(alSym("m"))},
+							[]any{alSym("d"), alSym("i64"), xaAirRtW1nDlen8(alSym("m"))},
 							[]any{alSym("count"), alSym("i64"), []any{alSym("+"), alSym("d"), alSym("neg")}},
 						},
 						[]any{
@@ -5941,7 +5858,7 @@ func xaAirRtW1dBytesPart10() any {
 										[]any{alSym("trunc"), alSym("i8"), 45},
 									},
 								},
-								xaAirRtW1dPutD8(
+								xaAirRtW1nPutD8(
 									[]any{
 										alSym("ptr+"),
 										alSym("p"),
@@ -5977,7 +5894,7 @@ func xaAirRtW1dBytesPart10() any {
 									alSym("i64"),
 									[]any{alSym("-"), alSym("m"), []any{alSym("*"), alSym("hi"), 100000000}},
 								},
-								[]any{alSym("hd"), alSym("i64"), xaAirRtW1dDlen8(alSym("hi"))},
+								[]any{alSym("hd"), alSym("i64"), xaAirRtW1nDlen8(alSym("hi"))},
 								[]any{
 									alSym("count"),
 									alSym("i64"),
@@ -6017,7 +5934,7 @@ func xaAirRtW1dBytesPart10() any {
 											[]any{alSym("trunc"), alSym("i8"), 45},
 										},
 									},
-									xaAirRtW1dPutD8(alSym("dp"), alSym("hi"), alSym("hd")),
+									xaAirRtW1nPutD8(alSym("dp"), alSym("hi"), alSym("hd")),
 									[]any{
 										alSym("let*"),
 										xaAirRtW1nSwar8Binds(alSym("lo"), alSym("dw_lo")),
@@ -6106,7 +6023,7 @@ func xaAirRtW1dBytesPart10() any {
 											[]any{alSym("trunc"), alSym("i8"), 45},
 										},
 									},
-									xaAirRtW1dPutD8(alSym("dp"), alSym("top"), alSym("td")),
+									xaAirRtW1nPutD8(alSym("dp"), alSym("top"), alSym("td")),
 									[]any{
 										alSym("let*"),
 										xaAirRtW1nSwar8Binds(alSym("mid"), alSym("dw_mid")),
@@ -6240,7 +6157,7 @@ func xaAirRtW1dBytesPart10() any {
 							[]any{
 								alSym("let*"),
 								[]any{
-									[]any{alSym("d"), alSym("i64"), xaAirRtW1dDlen8(alSym("m"))},
+									[]any{alSym("d"), alSym("i64"), xaAirRtW1nDlen8(alSym("m"))},
 									[]any{alSym("count"), alSym("i64"), []any{alSym("+"), alSym("d"), alSym("neg")}},
 								},
 								[]any{
@@ -6259,7 +6176,7 @@ func xaAirRtW1dBytesPart10() any {
 										[]any{alSym("trunc"), alSym("i8"), 45},
 									},
 								},
-								xaAirRtW1dPutD8(
+								xaAirRtW1nPutD8(
 									[]any{
 										alSym("ptr+"),
 										alSym("p"),
@@ -6293,7 +6210,7 @@ func xaAirRtW1dBytesPart10() any {
 											alSym("i64"),
 											[]any{alSym("-"), alSym("m"), []any{alSym("*"), alSym("hi"), 100000000}},
 										},
-										[]any{alSym("hd"), alSym("i64"), xaAirRtW1dDlen8(alSym("hi"))},
+										[]any{alSym("hd"), alSym("i64"), xaAirRtW1nDlen8(alSym("hi"))},
 										[]any{
 											alSym("count"),
 											alSym("i64"),
@@ -6329,7 +6246,7 @@ func xaAirRtW1dBytesPart10() any {
 												[]any{alSym("trunc"), alSym("i8"), 45},
 											},
 										},
-										xaAirRtW1dPutD8(alSym("dp"), alSym("hi"), alSym("hd")),
+										xaAirRtW1nPutD8(alSym("dp"), alSym("hi"), alSym("hd")),
 										[]any{
 											alSym("let*"),
 											xaAirRtW1nSwar8Binds(alSym("lo"), alSym("dw_lo")),

@@ -53,6 +53,7 @@
     (137 (if (fx>= (nth 1 ins) 8) 4 3))
     (183 4)
     (138 (if (fx>= (nth 1 ins) 8) 3 2))
+    (207 3)
     (4 (xa-movri-size (nth 1 ins) (nth 2 ins)))
     (5 6)
     ((6 8 52 53 54 68 75) 2)
@@ -365,6 +366,7 @@
     ;; catch-all below would silently turn it into a 3-byte F7 unary op.
     (182 (error "xa-enc-inst-raw: op 182 is the Win64 page-probe pseudo-op, valid only in a Win64 object"))
     (138 (xa-enc-bswap32-raw (nth 1 ins) acc))
+    (207 (xa-enc-bswap64-raw (nth 1 ins) acc))
     (139 (xa-enc-bsr-raw (nth 1 ins) (nth 2 ins) acc))
     (134 (xa-enc-vex-ymem-pp-raw 1 0 90 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
     (130 (xa-enc-vex-yyy-pp-raw 2 1 0 64 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
@@ -538,6 +540,11 @@
     (if (fx= (xa-reg-hi d) 1)
       (cons (xa-pk3 65 15 (fx+ 200 (xa-reg-lo d))) acc)
       (cons (xa-pk2 15 (fx+ 200 (xa-reg-lo d))) acc))))
+
+;; Encode 64-bit byte-swap (REX.W [+ REX.B] 0x0F 0xC8+rd) for big-endian/hash conversions.
+(def xa-enc-bswap64-raw (dst acc)
+  (let ((d (xa-chk-reg16 dst "bswap64")))
+    (cons (xa-pk3 (fx+ 72 (xa-reg-hi d)) 15 (fx+ 200 (xa-reg-lo d))) acc)))
 
 ;; mov r32,[m] (opc 139) / mov [m],r32 (opc 137): REX only for r8-r15
 (def xa-enc-memop32-raw (opc r base disp acc)
@@ -2611,7 +2618,7 @@
     (case op
       ((19) nil)
       ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 187 52 56 57 58 61 62 63 64 65 66 67 69
-        70 77 78 189 80 84 93 120 132 135 137 138 139 141 143 145 148 163 183)
+        70 77 78 189 80 84 93 120 132 135 137 138 207 139 141 143 145 148 163 183)
        (let ((d (nth 1 ins))) (not (or (equal d 4) (equal d 5)))))
       ((76) (let ((d (nth 2 ins))) (not (or (equal d 4) (equal d 5)))))
       (else t))))
