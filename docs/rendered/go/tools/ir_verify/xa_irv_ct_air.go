@@ -1279,8 +1279,18 @@ func xctRtWrite(c XaiCfgMap, kind string, name string, args []any, site string, 
 			"sbuf",
 		), xctPtrAv(site, "sbuf"))
 	} else if alEqual(kind, "vlist") {
-		c1 := xctNeedPub(c, a0, alCat("list pointer passed to ", name), where)
-		return alValues(xctRgPut(c1, site, nil, xctReachSecretP(c1, a0), nil, "i64vec"), xctPtrAv(site, "i64vec"))
+		c0 := xctNeedPub(c, a0, alCat("list pointer passed to ", name), where)
+		c1 := func() any {
+			if alTruthy(xctReachSecretP(c0, a0)) {
+				return xctViol(
+					c0,
+					alCat(where, ": secret list content passed to ", name, " (secret-dependent spine walk, allocation length and element tag dispatch)"),
+				)
+			} else {
+				return c0
+			}
+		}()
+		return alValues(xctRgPut(c1, site, nil, nil, nil, "i64vec"), xctPtrAv(site, "i64vec"))
 	} else if alEqual(kind, "alloc") {
 		return alValues(xctRgPut(
 			xctNeedPub(c, a0, alCat("allocation length passed to ", name), where),

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 121 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 123 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1280,14 +1280,64 @@ func xcbTcPathStore(st any, off int64, v any) any {
 }
 
 // Load thread-context word off: the path-tracked value when this path (or a caller or callee on it) stored it and
-// the paths agree that it did, else the flow-insensitive "gs" map (xct-tc-load), which joins every store anywhere.
-func xcbTcPathLoad(c XaiCfgMap, st any, off int64, where string) (any, any) {
+// the paths agree that it did, else the flow-insensitive "gs" map (xct-tc-load), which joins every store anywhere
+// (including stores later in execution order, on sibling paths or before a runtime helper call), so a tracked word
+// read from it is widened to carry no known constant bits that could prune a reachable branch.
+func xcbTcPathLoad(c XaiCfgMap, st any, off int64, where string) any {
 	k := xcbTcKey(off)
 	v := func() any { if (k == nil) { return nil }; return alGet(alAt(st, 0), k) }()
-	if ((v == nil) || alTruthy(xctTopLikeP(v))) {
+	if ((!(v == nil)) && (!alTruthy(xctTopLikeP(v)))) {
+		return alValues(c, v)
+	} else if (k == nil) {
 		return xctTcLoad(c, off, where)
 	} else {
-		return c, v
+		c1, gv := xctTcLoad(c, off, where)
+		return alValues(c1, xctTcWiden(gv, xctTcValSlotP(off)))
+	}
+}
+
+// Flow-insensitive fallback value of a tracked thread-context word: only v's taint, its fixnum tag and range for a
+// value slot (the tag the GC root scan relies on), and its region set (a frame address becomes unattributed).
+// Every other known bit, non-negativity and object position is dropped.
+func xctTcWiden(v any, slotP bool) any {
+	rs := func() any {
+		if (!(xctSo(v) == nil)) {
+			return xctUnkRs()
+		} else if alTruthy(slotP) {
+			return xctRs(v)
+		} else {
+			return nil
+		}
+	}()
+	if (alTruthy(slotP) && alTruthy(xctFixnumP(v))) {
+		return xctMk(xctS(v), 7, 0, nil, xctFx(v), rs, nil)
+	} else {
+		return xctMk(
+			xctS(v),
+			0,
+			0,
+			nil,
+			func() any { if alTruthy(slotP) { return xctFx(v) }; return nil }(),
+			rs,
+			nil,
+		)
+	}
+}
+
+// Seed the entry function's extra-argument words into the entry state's path-tracked pseudo registers as well, so
+// its prologue reloads them exactly (the "gs" fallback is widened).
+func xcbSeedTcArgs(st any, avs []any, i int64, nreg int64) any {
+	if (avs == nil) {
+		return st
+	} else if (i < nreg) {
+		return xcbSeedTcArgs(st, alTail(avs), alWrap((i + 1)), nreg)
+	} else {
+		return xcbSeedTcArgs(
+			xcbTcPathStore(st, alWrap((512 + alWrap((8 * alWrap((i - nreg)))))), alHead(avs)),
+			alTail(avs),
+			alWrap((i + 1)),
+			nreg,
+		)
 	}
 }
 
@@ -2316,7 +2366,12 @@ func xcbCheckMir(lmod any, mir []any, want string, idxs []any, ovr XctAmap, decl
 			alGet(xcbRounds(
 				c1,
 				lbl,
-				func() any { if alEqual(arch, "a64") { return xcaEntryState(avs) }; return xcbEntryState(avs) }(),
+				xcbSeedTcArgs(
+					func() any { if alEqual(arch, "a64") { return xcaEntryState(avs) }; return xcbEntryState(avs) }(),
+					avs,
+					0,
+					xcbNreg(arch),
+				),
 				0,
 			), "viol"),
 		)

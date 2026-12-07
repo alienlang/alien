@@ -824,8 +824,13 @@ def xct_rt_write(c: XaiCfgMap, kind: str, name: str, args: list[Any], site: str,
     elif al_equal(kind, "sbnew"):
         return (xct_rg_put(xct_need_pub(c, a0, ("capacity passed to " + name), where), site, None, None, None, "sbuf"), xct_ptr_av(site, "sbuf"))
     elif al_equal(kind, "vlist"):
-        c1 = xct_need_pub(c, a0, ("list pointer passed to " + name), where)
-        return (xct_rg_put(c1, site, None, xct_reach_secret_p(c1, a0), None, "i64vec"), xct_ptr_av(site, "i64vec"))
+        c0 = xct_need_pub(c, a0, ("list pointer passed to " + name), where)
+        c1 = (
+            xct_viol(c0, (where + ": secret list content passed to " + name + " (secret-dependent spine walk, allocation length and element tag dispatch)"))
+            if al_truthy(xct_reach_secret_p(c0, a0))
+            else c0
+        )
+        return (xct_rg_put(c1, site, None, None, None, "i64vec"), xct_ptr_av(site, "i64vec"))
     elif al_equal(kind, "alloc"):
         return (xct_rg_put(xct_need_pub(c, a0, ("allocation length passed to " + name), where), site, None, None, None, "obj"), xct_ptr_av(site, "obj"))
     elif al_equal(kind, "sbpush"):
