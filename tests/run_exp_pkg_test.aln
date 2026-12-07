@@ -155,8 +155,10 @@
 ;;;            the round-60/64/67/69/71 M2a/M1c storage/streaming/HTAP regressions (tests/dw/dw_r60_regress_test.aln,
 ;;;            --strict-types), every mode plus AArch64 -O2 under qemu-aarch64, the Wave 6D R56/R58 Iceberg transform
 ;;;            and REST CAS JSON regressions (tests/dw/dw_w6d_r5{6,8}_regress_test.aln, --strict-types --caps none,
-;;;            every mode plus AArch64) and the Wave 6D R56/R58 spill regressions (tests/dw/dw_w6d_r5{6,8}_spill_test.aln,
-;;;            every mode).
+;;;            every mode plus AArch64), the Wave 6D R56/R58 spill regressions (tests/dw/dw_w6d_r5{6,8}_spill_test.aln,
+;;;            every mode), and the Wave 8B Parquet footer-trust regressions (tests/dw/dw_w8b_footer_trust_test.aln: lying
+;;;            null_count and min/max, absent statistics, dictionary-only claims over >4,096 strings; --strict-types,
+;;;            every mode plus AArch64 -O2 under qemu-aarch64).
 ;;;   png      exp.png zero-caps strict compile, pure PNG decoder/encoder suite (-O1/-O2/GC64K, AArch64 under qemu), and bomb/fixture scale gate.
 ;;;   jpeg     exp.jpeg zero-caps strict compile, pure JPEG baseline/progressive suite (-O1/-O2/GC64K, AArch64 under qemu), and bomb/fixture scale gate.
 ;;;   image    exp.image zero-caps strict compile, pure Image/resize/normalize/PNM suite (-O1/-O2/GC64K, AArch64 under qemu), and bomb/fixture scale gate.
@@ -2329,27 +2331,31 @@
     (append (cons alien (mode-flags mode)) (list "--strict-types" "--caps" "io,try,fs-ro" "--lib-dir" "lib" "--file" "tests/exp_pdf_hostile_test.aln" "--run" "fuzz"))
     nil "PDF_FUZZ_ALL_OK" tally))
 
-;; Build tests/dw/dw_r60_regress_test.aln for AArch64 -O2 and run it under qemu-aarch64 when available.
-(def run-dw-r60-a64 (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+;; Build a --strict-types dw suite (default capabilities) for AArch64 -O2 and run it under qemu-aarch64 when available.
+(def run-dw-a64 (repo-dir alien tmp-dir name file marker tally) (!io !fs-ro !exec)
   (let ((qemu (sh/find-qemu-aarch64)))
     (if (null qemu)
       (progn
-        (print "[SKIP] dw_r60 aarch64 -O2: qemu-aarch64 not found")
+        (print (cat "[SKIP] " name " aarch64 -O2: qemu-aarch64 not found"))
         tally)
-      (let* ((bin (sh/path-join tmp-dir "dw_r60_a64"))
-             (t1 (run-marker-check repo-dir "dw_r60 build aarch64 -O2"
-                   (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--lib-dir" "lib" "--file"
-                         "tests/dw/dw_r60_regress_test.aln" "--bin" bin)
+      (let* ((bin (sh/path-join tmp-dir (cat name "_a64")))
+             (t1 (run-marker-check repo-dir (cat name " build aarch64 -O2")
+                   (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--lib-dir" "lib" "--file" file "--bin" bin)
                    nil nil tally)))
         (if (sh/file-p bin)
-          (run-marker-check repo-dir "dw_r60 aarch64 -O2 (qemu-aarch64)" (list qemu bin "--call" "main") nil
-            "ALIEN-DW R60 REGRESSION SUITE: 12 / 12 PASS" t1)
+          (run-marker-check repo-dir (cat name " aarch64 -O2 (qemu-aarch64)") (list qemu bin "--call" "main") nil marker t1)
           t1)))))
+
+;; Build tests/dw/dw_r60_regress_test.aln for AArch64 -O2 and run it under qemu-aarch64 when available.
+(def run-dw-r60-a64 (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (run-dw-a64 repo-dir alien tmp-dir "dw_r60" "tests/dw/dw_r60_regress_test.aln"
+    "ALIEN-DW R60 REGRESSION SUITE: 12 / 12 PASS" tally))
 
 ;; Section dw: the AlienDW M1a-W6D suite (its file and lock tests need the default capabilities), the round-54,
 ;; round-56, Wave-5B R62, round-68, round-87, Wave-6D R56 and Wave-6D R58 strict pure regressions, and the
 ;; round-60/64/67/69/71 M2a/M1c regressions (--strict-types) in every mode, plus the regressions on AArch64 -O2 under
-;; qemu-aarch64, and the Wave-6D R56 and R58 spill regressions (default capabilities) in every mode.
+;; qemu-aarch64, the Wave-6D R56 and R58 spill regressions (default capabilities) in every mode, and the Wave-8B
+;; Parquet footer-trust regressions (--strict-types) in every mode and on AArch64 -O2.
 (def run-dw (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
     (run-modes repo-dir alien "dw M1a-W8 suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W8 TEST SUITE: 23 / 23 PASS"
@@ -2380,6 +2386,9 @@
     (run-pure-a64 repo-dir alien tmp-dir "dw_w6d_r58" "tests/dw/dw_w6d_r58_regress_test.aln")
     (run-modes repo-dir alien "dw_w6d_r58 spill regressions" "tests/dw/dw_w6d_r58_spill_test.aln" nil
       "DW_W6D_R58_SPILL_OK ALL_TESTS_PASSED" (all-modes))
+    (run-modes repo-dir alien "dw_w8b footer-trust regressions --strict-types" "tests/dw/dw_w8b_footer_trust_test.aln"
+      (list "--strict-types") "DW_W8B_FOOTER_OK ALL_TESTS_PASSED" (all-modes))
+    (run-dw-a64 repo-dir alien tmp-dir "dw_w8b_footer" "tests/dw/dw_w8b_footer_trust_test.aln" "DW_W8B_FOOTER_OK ALL_TESTS_PASSED")
     (run-modes repo-dir alien "dw_w8d wasm32 edge OLAP (Node+Bun)" "tests/dw/dw_w8d_wasm32_test.aln" nil
       "DW_W8D_WASM32_OK ALL_TESTS_PASSED" (list 'o2))))
 

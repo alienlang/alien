@@ -1,0 +1,294 @@
+;;; tests/dw/dw_w8b_footer_trust_test.aln -- Wave 8B direct-on-disk Parquet scans versus untrusted footer metadata
+;;; A Parquet footer is untrusted input: statistics.null_count = 0 on a column that holds NULLs, min/max narrower than
+;;; the data, absent statistics, or encoding_stats claiming dictionary-only pages for a high-cardinality PLAIN string
+;;; column must not crash a query or change its answer. Every on-disk query equals in-memory AQL over the same rows at
+;;; nw = 1 and nw = 2, and metadata-only aggregates over +/-Inf match the reference evaluator. main prints
+;;; DW_W8B_FOOTER_OK on success.
+
+(import result :as res)
+(import exp.sh :as sh)
+(import exp.thrift_compact :as tc)
+(import exp.dw.schema :as s)
+(import exp.dw.column :as c)
+(import exp.dw.codec_parquet :as cpq)
+(import exp.dw.parquet_scan :as pqs)
+(import exp.dw.aql :as aql)
+(import exp.dw.aql_exec_par :as apar)
+(import exp.dw.aql_exec_vec :as avec)
+(import exp.dw.ref_eval :as ref)
+
+;; Footer lies, combined as a bit mask: dictionary-only encoding_stats, statistics.null_count = 0, statistics
+;; min/max narrowed to the int32 range [1, 3], and statistics dropped entirely.
+(def- LIE-DICT () -> i64 1)
+(def- LIE-ZERO-NC () -> i64 2)
+(def- LIE-NARROW () -> i64 4)
+(def- LIE-NO-STATS () -> i64 8)
+
+;; True iff lie bit b is set in lies.
+(def- lie-p ((lies i64) (b i64)) -> bool (not (fx= (fxand lies b) 0)))
+
+;; 4-byte little-endian PLAIN encoding of a small non-negative int32 v.
+(def- le4 ((v i64)) -> str (bytes-from-tvec (u8-vec-set (u8-vec-make 4 0) 0 v) 0 4))
+
+;; Print a diagnostic for a failed check; returns ok.
+(def- check ((name str) (ok bool)) -> bool (!io)
+  (if ok ok (progn (print "FAIL:" name) nil)))
+
+;; Schema "t" from (name type nullable) column triples.
+(def- schema-of ((cols (list s/DwColDef))) -> s/DwSchema
+  (match (s/dw-make-schema "t" (s/dw-pvec-from-list cols) (pvec-empty))
+    ((res/Ok sc) sc)
+    ((res/Err _) (error "schema"))))
+
+;; Statistics fields st with the requested lies: null_count (3) = 0 and min/max (6/5, legacy 2/1) = [1, 3].
+(def- lie-stats ((st (map i64 tc/Compact)) (lies i64)) -> (map i64 tc/Compact)
+  (let ((s1 (if (lie-p lies (LIE-ZERO-NC)) (put st 3 (tc/Number 6 0)) st)))
+    (if (lie-p lies (LIE-NARROW))
+      (put (put (put (put s1 6 (tc/Binary (le4 1))) 5 (tc/Binary (le4 3))) 2 (tc/Binary (le4 1))) 1 (tc/Binary (le4 3)))
+      s1)))
+
+;; ColumnMetaData fields mm with the requested lies: encoding_stats claiming one RLE_DICTIONARY data page (field 13)
+;; and lie-stats or no statistics at all (field 12).
+(def- lie-cmd ((mm (map i64 tc/Compact)) (lies i64)) -> (map i64 tc/Compact)
+  (let* ((pes (tc/Fields (put (put (put (map) 1 (tc/Number 5 0)) 2 (tc/Number 5 8)) 3 (tc/Number 5 1))))
+         (m1 (if (lie-p lies (LIE-DICT)) (put mm 13 (tc/Seq 9 12 (list pes))) mm)))
+    (cond
+      ((lie-p lies (LIE-NO-STATS)) (del m1 12))
+      (t (match (get-or m1 12 (tc/Missing))
+           ((tc/Fields st) (put m1 12 (tc/Fields (lie-stats st lies))))
+           (_ m1))))))
+
+;; Column chunks xs with lie-cmd applied to each ColumnMetaData (ColumnChunk field 3).
+(def- lie-ccs ((xs (list tc/Compact)) (lies i64) (acc (list tc/Compact))) -> (list tc/Compact)
+  (if (null xs)
+    (reverse acc)
+    (lie-ccs (cdr xs) lies
+             (cons (match (car xs)
+                     ((tc/Fields m)
+                      (match (get-or m 3 (tc/Missing))
+                        ((tc/Fields mm) (tc/Fields (put m 3 (tc/Fields (lie-cmd mm lies)))))
+                        (_ (car xs))))
+                     (_ (car xs)))
+                   acc))))
+
+;; Row groups xs with lie-ccs applied to their column chunks (RowGroup field 1).
+(def- lie-rgs ((xs (list tc/Compact)) (lies i64) (acc (list tc/Compact))) -> (list tc/Compact)
+  (if (null xs)
+    (reverse acc)
+    (lie-rgs (cdr xs) lies
+             (cons (match (car xs)
+                     ((tc/Fields m)
+                      (match (get-or m 1 (tc/Missing))
+                        ((tc/Seq k e ccs) (tc/Fields (put m 1 (tc/Seq k e (lie-ccs ccs lies nil)))))
+                        (_ (car xs))))
+                     (_ (car xs)))
+                   acc))))
+
+;; Parquet bytes pq with a re-encoded footer that carries the requested lies in every column chunk.
+(def- lie-footer ((pq str) (lies i64)) -> str
+  (let* ((n (len pq))
+         (foff (fx- (fx- n 8) (bytes-u32-at pq (fx- n 8))))
+         (fmd (match (tc/decode (sub pq foff (fx- n 8))) ((res/Ok v) v) ((res/Err e) (error e))))
+         (fmd2 (match fmd
+                 ((tc/Fields m)
+                  (match (get-or m 4 (tc/Missing))
+                    ((tc/Seq k e rgs) (tc/Fields (put m 4 (tc/Seq k e (lie-rgs rgs lies nil)))))
+                    (_ (error "footer has no row groups"))))
+                 (_ (error "footer is not a struct"))))
+         (f2 (match (tc/encode fmd2) ((res/Ok b) b) ((res/Err e) (error e)))))
+    (bytes-concat (list (sub pq 0 foff) f2 (bytes-u32 (len f2)) "PAR1"))))
+
+;; Write rows as an uncompressed Parquet file of rows-per-rg row groups under dir, with the requested footer lies.
+(def- write-pq ((dir str) (name str) (sc s/DwSchema) (rows (pvec (pvec s/DwVal))) (rows-per-rg i64) (lies i64))
+    -> (pair str c/DwTable) (!fs)
+  (let* ((tbl (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc rows 0))
+         (pq (match (cpq/dw-table->parquet tbl (cpq/PQ-CODEC-NONE) rows-per-rg) ((res/Ok b) b) ((res/Err _) (error "encode"))))
+         (fp (sh/path-join dir name))
+         (_w (write-file fp (lie-footer pq lies))))
+    (cons fp tbl)))
+
+;; True iff the on-disk scan at nw workers answers q exactly like in-memory AQL over tbl (aborts and errors fail).
+(def- same-p ((nw i64) (fpt (pair str c/DwTable)) (q str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((cfg (s/dw-default-config))
+         (ref (apar/dw-aql-exec-par 1 cfg (map-put (make-map) "t" (cdr fpt)) q))
+         (got (res/from-try (xa-try (lambda () -> (res/Result (pair aql/DwAqlResult pqs/DwParquetScanStats) s/DwErr)
+                                      (pqs/dw-parquet-query-file-stats nw cfg (car fpt) "t" q))))))
+    (match got
+      ((res/Err m) (progn (print "  abort:" m) nil))
+      ((res/Ok r)
+       (match r
+         ((res/Err e) (progn (print "  error:" (str e)) nil))
+         ((res/Ok pr)
+          (match ref
+            ((res/Ok want)
+             (let ((rows (aql/dwaqlresult-rows (car pr))))
+               (if (equal (str rows) (str want))
+                 t
+                 (progn (print "  got" (length rows) "rows, want" (length want) "rows:" q) nil))))
+            ((res/Err _) (progn (print "  reference failed:" q) nil)))))))))
+
+;; same-p at nw = 1 and nw = 2.
+(def- same-both-p ((fpt (pair str c/DwTable)) (q str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let ((a (same-p 1 fpt q)) (b (same-p 2 fpt q))) (and a b)))
+
+;; Rows of the high-cardinality table: sv = "uniq_str_<i>" (all distinct), f = i mod 7.
+(def- card-rows ((i i64) (n i64) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (fx>= i n)
+    acc
+    (card-rows (fx+ i 1) n
+               (pvec-push acc (s/dw-pvec-from-list (list (s/DwValStr (cat "uniq_str_" (str i)))
+                                                         (s/DwValF64 (f64 (fxmod i 7)))))))))
+
+;; Every even row is NULL; odd row i holds key k = (i / 2) mod 3 (17, 17 and 16 rows) as "k<k>" when as-str, else
+;; as the i32 k + 1. f = 1.0 on every row.
+(def- null-rows ((i i64) (n i64) (as-str bool) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (fx>= i n)
+    acc
+    (let* ((k (fxmod (fx/ i 2) 3))
+           (v (cond
+                ((fx= (fxmod i 2) 0) (s/DwValNull))
+                (as-str (s/DwValStr (cat "k" (str k))))
+                (t (s/DwValI32 (fx+ k 1))))))
+      (null-rows (fx+ i 1) n as-str (pvec-push acc (s/dw-pvec-from-list (list v (s/DwValF64 1.0))))))))
+
+;; Q1-shaped rows (dt, rf, ls, ep, dc, tx) whose rf is NULL on every 5th row; every sum is exact in binary64.
+(def- q1-rows ((i i64) (n i64) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (fx>= i n)
+    acc
+    (q1-rows (fx+ i 1) n
+             (pvec-push acc (s/dw-pvec-from-list
+                              (list (s/DwValI32 i)
+                                    (if (fx= (fxmod i 5) 0) (s/DwValNull) (s/DwValI32 (fx+ (fxmod i 3) 1)))
+                                    (s/DwValI32 (fx+ (fxmod i 2) 1))
+                                    (s/DwValF64 (f64 (fx+ (fxmod i 4) 1)))
+                                    (s/DwValF64 (if (fx= (fxmod i 3) 0) 0.5 0.0))
+                                    (s/DwValF64 (if (fx= (fxmod i 2) 0) 0.25 0.0))))))))
+
+;; Every check of a group runs (no short circuit), so one failure still reports the others.
+(def- all-ok ((xs (list bool))) -> bool
+  (cond ((null xs) t) ((car xs) (all-ok (cdr xs))) (t (progn (all-ok (cdr xs)) nil))))
+
+;; 4,200 distinct PLAIN strings in 4 row groups behind a footer claiming dictionary-only pages: the column becomes
+;; DwStrDict with more distinct values than the 4,096-slot dictionary DirectArray, which used to index out of bounds.
+(def- test-dict-cardinality ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc (schema-of (list (s/make-dwcoldef "sv" (s/DwStrView) nil) (s/make-dwcoldef "f" (s/DwF64) nil))))
+         (fpt (write-pq dir "card.parquet" sc (card-rows 0 4200 (pvec-empty)) 1050 (LIE-DICT)))
+         (a (check "4,200 distinct dict strings: GROUP BY COUNT(*)"
+                   (same-both-p fpt "(query :from t :group (sv) :select ((col sv) (count *)) :order ((asc 0)))")))
+         (b (check "4,200 distinct dict strings: GROUP BY COUNT(*), SUM(f)"
+                   (same-both-p fpt "(query :from t :group (sv) :select ((col sv) (count *) (sum f)) :order ((asc 0)))")))
+         (c0 (check "4,200 distinct dict strings: filtered GROUP BY COUNT(*)"
+                    (same-both-p fpt "(query :from t :where (> f 0.0) :group (sv) :select ((col sv) (count *)) :order ((asc 0)))")))
+         (d (check "4,200 distinct dict strings: top-N GROUP BY COUNT(*)"
+                   (same-both-p fpt "(query :from t :group (sv) :select ((col sv) (count *)) :order ((desc 1) (asc 0)) :limit 5)"))))
+    (all-ok (list a b c0 d))))
+
+;; A nullable string column (50 NULLs, k0 = 17, k1 = 17, k2 = 16) behind a footer claiming dictionary-only pages and
+;; statistics.null_count = 0: the NULL rows used to be counted as each row group's dictionary entry 0.
+(def- test-null-count-strdict ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc (schema-of (list (s/make-dwcoldef "sv" (s/DwStrView) t) (s/make-dwcoldef "f" (s/DwF64) nil))))
+         (fpt (write-pq dir "nstr.parquet" sc (null-rows 0 100 t (pvec-empty)) 50 (fxor (LIE-DICT) (LIE-ZERO-NC))))
+         (a (check "null_count = 0 on DwStrDict: GROUP BY COUNT(*) keeps the NULL group"
+                   (same-both-p fpt "(query :from t :group (sv) :select ((col sv) (count *)) :order ((asc 0)))")))
+         (b (check "null_count = 0 on DwStrDict: GROUP BY COUNT(*), SUM(f) keeps the NULL group"
+                   (same-both-p fpt "(query :from t :group (sv) :select ((col sv) (count *) (sum f)) :order ((asc 0)))")))
+         (c0 (check "null_count = 0 on DwStrDict: filtered COUNT(sv)"
+                    (same-both-p fpt "(query :from t :where (> f 0.0) :select ((count sv) (count *)))"))))
+    (all-ok (list a b c0))))
+
+;; A nullable i32 column (50 NULLs, 1 = 17, 2 = 17, 3 = 16) behind a footer claiming statistics.null_count = 0: the
+;; direct-stripe kernel used to read the NULL lanes as 0 and wrap 0 - min into the last group.
+(def- test-null-count-i32 ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc (schema-of (list (s/make-dwcoldef "g" (s/DwI32) t) (s/make-dwcoldef "f" (s/DwF64) nil))))
+         (fpt (write-pq dir "ni32.parquet" sc (null-rows 0 100 nil (pvec-empty)) 50 (LIE-ZERO-NC)))
+         (a (check "null_count = 0 on DwI32: GROUP BY COUNT(*), SUM(f) keeps the NULL group"
+                   (same-both-p fpt "(query :from t :group (g) :select ((col g) (count *) (sum f)) :order ((asc 0)))")))
+         (b (check "null_count = 0 on DwI32: GROUP BY COUNT(*) keeps the NULL group"
+                   (same-both-p fpt "(query :from t :group (g) :select ((col g) (count *)) :order ((asc 0)))")))
+         (c0 (check "null_count = 0 on DwI32: filtered COUNT(g)"
+                    (same-both-p fpt "(query :from t :where (> f 0.0) :select ((count g) (count *)))"))))
+    (all-ok (list a b c0))))
+
+;; Q1-shaped two-key grouping whose rf column hides NULLs behind statistics.null_count = 0: the fused Direct2 plan is
+;; built from footer zone maps before any page is decoded, so it must notice the NULLs after decoding.
+(def- test-null-count-d2q1 ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc (schema-of (list (s/make-dwcoldef "dt" (s/DwI32) nil) (s/make-dwcoldef "rf" (s/DwI32) t)
+                              (s/make-dwcoldef "ls" (s/DwI32) nil) (s/make-dwcoldef "ep" (s/DwF64) nil)
+                              (s/make-dwcoldef "dc" (s/DwF64) nil) (s/make-dwcoldef "tx" (s/DwF64) nil))))
+         (fpt (write-pq dir "nq1.parquet" sc (q1-rows 0 1200 (pvec-empty)) 200 (LIE-ZERO-NC))))
+    (check "null_count = 0 under fused Direct2 Q1: NULL rf rows stay a NULL group"
+           (same-both-p fpt (cat "(query :from t :where (<= dt 950) :group (rf ls) :select ((sum ep) (sum (* ep (- 1.0 dc))) "
+                                 "(sum (* (* ep (- 1.0 dc)) (+ 1.0 tx))) (count *)) :order ((asc rf) (asc ls)))")))))
+
+;; Rows (g, f) with g = i mod 50 + base and f = 1.0.
+(def- range-rows ((i i64) (n i64) (base i64) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (fx>= i n)
+    acc
+    (range-rows (fx+ i 1) n base (pvec-push acc (s/dw-pvec-from-list (list (s/DwValI32 (fx+ (fxmod i 50) base)) (s/DwValF64 1.0)))))))
+
+;; An i32 column holding 1..50 behind footer statistics claiming [1, 3]: the dense DirectArray sized from the footer
+;; used to index out of bounds (values above max) or wrap into other groups (values below min).
+(def- test-narrow-minmax ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc (schema-of (list (s/make-dwcoldef "g" (s/DwI32) nil) (s/make-dwcoldef "f" (s/DwF64) nil))))
+         (fpt (write-pq dir "narrow.parquet" sc (range-rows 0 400 1 (pvec-empty)) 100 (LIE-NARROW)))
+         (a (check "footer min/max [1, 3] over 1..50: GROUP BY COUNT(*), SUM(f)"
+                   (same-both-p fpt "(query :from t :group (g) :select ((col g) (count *) (sum f)) :order ((asc 0)))")))
+         (b (check "footer min/max [1, 3] over 1..50: GROUP BY COUNT(*)"
+                   (same-both-p fpt "(query :from t :group (g) :select ((col g) (count *)) :order ((asc 0)))")))
+         (c0 (check "footer min/max [1, 3] over 1..50: filtered GROUP BY"
+                    (same-both-p fpt "(query :from t :where (> f 0.0) :group (g) :select ((col g) (count *)) :order ((asc 0)))"))))
+    (all-ok (list a b c0))))
+
+;; Rows (g, sv, f): g = i mod 50 + 10, sv = "m<i mod 7>", f = 1.0.
+(def- gsf-rows ((i i64) (n i64) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (fx>= i n)
+    acc
+    (gsf-rows (fx+ i 1) n (pvec-push acc (s/dw-pvec-from-list (list (s/DwValI32 (fx+ (fxmod i 50) 10))
+                                                                     (s/DwValStr (cat "m" (str (fxmod i 7))))
+                                                                     (s/DwValF64 1.0)))))))
+
+;; A footer without statistics yields full-domain [DW-I61-MIN, DW-I61-MAX] zones: the DirectArray span check used to
+;; wrap around and abort GROUP BY, and metadata-only MIN on strings answered "". Honest statistics must also give an
+;; exact metadata-only COUNT(f) next to an aggregate the fused path cannot take.
+(def- test-absent-and-honest-stats ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc (schema-of (list (s/make-dwcoldef "g" (s/DwI32) nil) (s/make-dwcoldef "sv" (s/DwStrView) nil)
+                              (s/make-dwcoldef "f" (s/DwF64) nil))))
+         (bare (write-pq dir "bare.parquet" sc (gsf-rows 0 400 (pvec-empty)) 100 (LIE-NO-STATS)))
+         (honest (write-pq dir "honest.parquet" sc (gsf-rows 0 400 (pvec-empty)) 100 0))
+         (a (check "no statistics: GROUP BY i32"
+                   (same-both-p bare "(query :from t :group (g) :select ((col g) (count *)) :order ((asc 0)))")))
+         (b (check "no statistics: MIN(sv)" (same-both-p bare "(query :from t :select ((min sv)))")))
+         (c0 (check "no statistics: COUNT(f), MAX(sv)" (same-both-p bare "(query :from t :select ((count f) (max sv)))")))
+         (d (check "honest statistics: COUNT(f), MIN(sv)" (same-both-p honest "(query :from t :select ((count f) (min sv)))"))))
+    (all-ok (list a b c0 d))))
+
+;; Row (v, "x") of the infinity table.
+(def- fx-row ((v s/DwVal)) -> (pvec s/DwVal) (s/dw-pvec-from-list (list v (s/DwValStr "x"))))
+
+;; In-memory metadata-only COUNT/MIN/MAX over a float column holding +Inf and -Inf (exact zones count only finite
+;; values) must equal the reference evaluator on the vec and par executors.
+(def- test-meta-infinity () -> bool (!io !actors)
+  (let* ((cfg (s/dw-default-config))
+         (inf (f64/ 1.0 0.0))
+         (sc (schema-of (list (s/make-dwcoldef "f" (s/DwF64) t) (s/make-dwcoldef "sv" (s/DwStrView) nil))))
+         (rows (s/dw-pvec-from-list (list (fx-row (s/DwValF64 1.5)) (fx-row (s/DwValF64 inf)) (fx-row (s/DwValF64 (f64- 0.0 inf)))
+                                          (fx-row (s/DwValNull)) (fx-row (s/DwValF64 2.5)))))
+         (tabs (map-put (make-map) "t" (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc rows 0)))
+         (q "(query :from t :select ((count f) (min f) (max f) (count *)))"))
+    (match (aql/dw-aql-parse-plan tabs q)
+      ((res/Err _) (check "meta infinity: parse" nil))
+      ((res/Ok bnd)
+       (let* ((pl (aql/dwaqlbound-plan bnd))
+              (want (str (ref/dw-ref-eval-plan cfg tabs pl))))
+         (all-ok (list (check "meta infinity: vec == reference" (equal (str (avec/dw-vec-eval-plan cfg tabs pl)) want))
+                       (check "meta infinity: par == reference" (equal (str (apar/dw-par-eval-plan 2 cfg tabs pl)) want)))))))))
+
+;; Run every footer-trust regression in a private temporary directory.
+(def main () -> i64 (!io !fs !fs-ro !actors !try !exec)
+  (sh/with-temp-dir "alien_dw_w8b_footer"
+    (lambda ((dir str)) -> i64
+      (if (all-ok (list (test-dict-cardinality dir) (test-null-count-strdict dir) (test-null-count-i32 dir)
+                        (test-null-count-d2q1 dir) (test-narrow-minmax dir) (test-absent-and-honest-stats dir)
+                        (test-meta-infinity)))
+        (progn (print "DW_W8B_FOOTER_OK ALL_TESTS_PASSED") 0)
+        (progn (print "DW_W8B_FOOTER FAILED") 1)))))
