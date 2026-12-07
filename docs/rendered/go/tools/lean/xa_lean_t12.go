@@ -683,24 +683,11 @@ func xalT12SymsLoop(work []any, acc map[any]bool) map[any]bool {
 	}
 }
 
-// Is every value position of a refinement predicate either the binder itself or a literal?  A
-// predicate that mentions ANY other name is REJECTED: substituting the subject for the binder
-// would otherwise capture that name at the use site and yield a vacuous hypothesis such as
-// `x < x`, from which the kernel proves anything.  Operator heads are not value positions.
+// Is every value position of a refinement predicate the binder, a literal or a name a predicate `let` binds
+// (Wave-T21 Section 5.5; such names are renamed fresh before substitution)? Any other name is REJECTED:
+// substituting the subject for the binder would capture it and yield a vacuous hypothesis such as `x < x`.
 func xalT12PredClosedP(e any, binder any) bool {
-	if alTruthy(xalT12QuoteFormP(e)) {
-		return true
-	} else if (symbolp(e) && (!(e == nil)) && (!(alEq(e, true)))) {
-		return alEq(e, binder)
-	} else if (!pairp(e)) {
-		return true
-	} else if (!alTruthy(xalProperListP(e))) {
-		return nil
-	} else if (symbolp(alHead(e)) && (!(alHead(e) == nil)) && (!(alEq(alHead(e), true)))) {
-		return xalT12PredClosedList(alTail(e), binder)
-	} else {
-		return nil
-	}
+	return xalT21PredClosedP(e, binder)
 }
 
 // Applies the closed-predicate test across an argument or predicate list.

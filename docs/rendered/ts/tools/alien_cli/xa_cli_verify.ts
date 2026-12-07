@@ -3818,7 +3818,7 @@ export function xacVerifyNativeBadKey(ks: XacStrlist, opts: XacOpts): unknown {
 /** Validate that --verify-native is not combined with disallowed laws, manifests, capabilities, or flags. */
 export function xacVerifyNativeConflictErr(opts: XacOpts): unknown {
   if (al_truthy((opts.get("no-typecheck") ?? null))) {
-    return "--verify-native cannot be combined with --no-typecheck (formal verification requires full static type checking)";
+    return "--verify-native cannot be combined with --no-typecheck: closed-world and refinement proofs assume a typechecked program";
   } else if (al_truthy((opts.get("opt-laws") ?? null))) {
     return "--verify-native requires built-in optimizer laws";
   } else if ((!((opts.get("manifest") ?? null) === null))) {
@@ -3903,7 +3903,7 @@ export function xacDoVerify(opts: XacOpts, selfDir: string, t0: bigint): bigint 
       return xacErrOpts(
         opts,
         "verify",
-        "--verify cannot be combined with --no-typecheck (formal verification requires full static type checking)",
+        "--verify cannot be combined with --no-typecheck: closed-world and refinement proofs assume a typechecked program",
         1n,
         t0
       );

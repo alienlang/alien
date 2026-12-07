@@ -88,7 +88,7 @@ fn xal_st_t12_extract_negs() -> Val {
         "(def f ((v (map str (or 'get 'post)))) -> i64 0)",
         "(def f ((x (or (or 'get 'post) 'put))) -> i64 0)",
         "(def f ((x (or (or 'get 'post) 'get))) -> i64 0)",
-        "(def f ((x (i64 p (> p 0)))) -> i64 (ensures (> result 0)) x)",
+        "(def f ((xs (list (i64 p (> p 0))))) -> i64 (ensures (> result 0)) 1)",
         "(struct Foo (a i64)) (type Bad (i64 Foo (> Foo 0))) (def f ((x Bad)) -> i64 x)",
         "(type Bad (i64 len (> len 0))) (def f ((x Bad)) -> i64 x)",
         "(type P (P p (> p 0)))",

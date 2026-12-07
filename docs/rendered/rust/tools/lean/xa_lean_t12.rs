@@ -649,24 +649,11 @@ pub fn xal_t12_syms_loop(work: Vec<Val>, acc: HashMap<Val, bool>) -> HashMap<Val
     }
 }
 
-/// Is every value position of a refinement predicate either the binder itself or a literal?  A
-/// predicate that mentions ANY other name is REJECTED: substituting the subject for the binder
-/// would otherwise capture that name at the use site and yield a vacuous hypothesis such as
-/// `x < x`, from which the kernel proves anything.  Operator heads are not value positions.
+/// Is every value position of a refinement predicate the binder, a literal or a name a predicate `let` binds
+/// (Wave-T21 Section 5.5; such names are renamed fresh before substitution)? Any other name is REJECTED:
+/// substituting the subject for the binder would capture it and yield a vacuous hypothesis such as `x < x`.
 pub fn xal_t12_pred_closed_p(e: Val, binder: Val) -> bool {
-    if al_truthy(&(xal_t12_quote_form_p(e))) {
-        true
-    } else if (symbolp(e) && (!e.is_none()) && (!(al_eq(e, true)))) {
-        al_eq(e, binder)
-    } else if (!pairp(e)) {
-        true
-    } else if (!al_truthy(&(xal_proper_list_p(e)))) {
-        None
-    } else if (symbolp(head(e)) && (!head(e).is_none()) && (!(al_eq(head(e), true)))) {
-        xal_t12_pred_closed_list(tail(e), binder)
-    } else {
-        None
-    }
+    xal_t21_pred_closed_p(e, binder)
 }
 
 /// Applies the closed-predicate test across an argument or predicate list.
