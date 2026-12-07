@@ -5626,6 +5626,8 @@ func xaAirLStepSwArm(armBlks any, defB any, defBody any, env any, inTail any, wa
 }
 
 // Lower a planned fast-path `case`: partition by scrutinee tag into symbol PHF, fixnum switch/BST, and remaining chain.
+// The symbol branch tests `h.is (kind symbol)`, so a constant scrutinee such as an inlined `nil` folds it away instead
+// of leaving the symbol name loads in a dead block that the AIR verifier rejects.
 func xaAirLEmitCasePlan(subj any, plan any, env any, inTail any, wantMv any, kstk any, st any) any {
 	arms := nth(0, plan)
 	defBody := nth(1, plan)
@@ -5664,8 +5666,8 @@ func xaAirLEmitCasePlan(subj any, plan any, env any, inTail any, wantMv any, kst
 			iss := xaAirLEmit1(
 				"cssm",
 				"b1",
-				"l.eq",
-				[]any{[]any{alSym("var"), alHead(tgr)}, []any{alSym("imm-i"), 3}},
+				"h.is",
+				[]any{[]any{alSym("imm-kind"), "symbol"}, []any{alSym("var"), subj}},
 				alTail(tgr),
 			)
 			sa := xaAirLCloseBlk(xaAirLBrTerm(alHead(iss), symB, chkB, alTail(iss)), alTail(iss))

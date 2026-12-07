@@ -203,15 +203,15 @@
   ;; Runs the validated overlap-add plan (block size m, hop l, nb blocks).
   (def- fft-conv-blocks ((x f64-vec) (h f64-vec) (n i64) (k i64) (total i64) (m i64) (l i64) (nb i64) (threads i64))
       -> (res/Result f64-vec str)
-      (match (ola-kernel h m)
-        ((res/Err e) (err-v e))
-        ((res/Ok kp)
-         (let ((r (if (fx> threads 1)
-                    (ola-par x kp nb l m n total)
-                    (ola-seq x (f64-vec-make total 0.0) 0 nb l m kp n total))))
-           (match r
-             ((res/Err e) (err-v e))
-             ((res/Ok y) (if (dc/dsp-all-finite-p y) (res/Ok y) (err-v "dsp: numerical overflow"))))))))
+    (match (ola-kernel h m)
+      ((res/Err e) (err-v e))
+      ((res/Ok kp)
+       (let ((r (if (fx> threads 1)
+                  (ola-par x kp nb l m n total)
+                  (ola-seq x (f64-vec-make total 0.0) 0 nb l m kp n total))))
+         (match r
+           ((res/Err e) (err-v e))
+           ((res/Ok y) (if (dc/dsp-all-finite-p y) (res/Ok y) (err-v "dsp: numerical overflow"))))))))
 
   ;; Block indices 0..nb-1 as a vec.
   (def- index-vec ((i i64) (acc (list i64))) -> (vec i64)

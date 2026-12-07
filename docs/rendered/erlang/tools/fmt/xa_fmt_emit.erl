@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 46 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 60 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xaf_count_lead_spaces/3, xaf_reindent_lines/6, xaf_reindent_span/5, xaf_emit_triv/3, xaf_emit_close/3, xaf_emit_item_body/3, xaf_emit_lines_loop/4, xaf_emit_let_bnds/5, xaf_emit_cond_clause/3, xaf_emit_cond_clauses/4, xaf_find_last_slash/2, xaf_base_sym_name/1, xaf_emit_inline_args/4, xaf_emit_defun_hdr/4, xaf_emit_trait_impl/6, xaf_emit_node/3, xaf_emit_top_loop/3, xaf_emit_checked/4, xaf_ref_parse/1, xaf_bar_escape_atom/4, xaf_guard_lead_shebang/2, xaf_format_checked/2, xaf_checked_out/2, xaf_format_source/2]).
+-export([xaf_count_lead_spaces/3, xaf_reindent_lines/6, xaf_reindent_span/5, xaf_emit_triv/3, xaf_emit_close/3, xaf_emit_item_body/3, xaf_emit_lines_loop/4, xaf_emit_let_bnds/5, xaf_emit_cond_clause/3, xaf_emit_cond_clauses/4, xaf_find_last_slash/2, xaf_base_sym_name/1, xaf_emit_inline_args/4, xaf_emit_defun_hdr/4, xaf_emit_trait_impl/6, xaf_emit_node/3, xaf_emit_top_loop/3, xaf_emit_checked/4, xaf_ref_parse/1, xaf_bar_escape_atom/4, xaf_guard_lead_shebang/2, xaf_format_checked/2, xaf_checked_out/2, xaf_ind_same_forms_p/2, xaf_indent_normalize/1, xaf_format_source/2]).
 
 %% Scan string literal state across [i, end)
 %% Count leading ASCII space characters on a line to compute relative indentation shifts.
@@ -1328,9 +1328,348 @@ xaf_checked_out(SbPfx, Out) ->
         end
     end.
 
-%% Public formatting pipeline: use per-form arena streaming on large standard-mode inputs, falling back to full-file CST emit on edits or `try-parse-lisp` on parse errors.
+%% Leading horizontal whitespace bytes (space, tab, CR) that indentation replaces.
+% local
+% -spec xaf_ind_hws_p(integer()) -> boolean().
+xaf_ind_hws_p(C) ->
+    ((C =:= 32) orelse (C =:= 9) orelse (C =:= 13)).
+
+%% True when only horizontal whitespace separates offset `pos` from the start of its line.
+% local
+% -spec xaf_ind_lead_p(string(), integer()) -> boolean().
+xaf_ind_lead_p(Src, Pos) ->
+    case (Pos =< 0) of
+        true -> true;
+        false -> case (al_at(Src, al_wrap((Pos - 1))) =:= 10) of
+            true -> true;
+            false -> case al_truthy(xaf_ind_hws_p(al_at(Src, al_wrap((Pos - 1))))) of
+                true -> xaf_ind_lead_p(Src, al_wrap((Pos - 1)));
+                false -> nil
+            end
+        end
+    end.
+
+%% First offset in [i, end) that is not horizontal whitespace, or `end`.
+% local
+% -spec xaf_ind_skip_hws(string(), integer(), integer()) -> integer().
+xaf_ind_skip_hws(Src, I, End) ->
+    case ((I < End) andalso al_truthy(xaf_ind_hws_p(al_at(Src, I)))) of
+        true -> xaf_ind_skip_hws(Src, al_wrap((I + 1)), End);
+        false -> I
+    end.
+
+%% Shift spans for the line-leading `;` comments in the gap [i, end) between items: each moves to `target` unless the
+%% shift `pd` of the enclosing span already puts it there.
+% local
+% -spec xaf_ind_gap_edits(string(), integer(), integer(), integer(), integer(), list(list())) -> list(list()).
+xaf_ind_gap_edits(Src, I, End, Target, Pd, Acc) ->
+    P = xaf_ind_skip_hws(Src, I, End),
+    case (P >= End) of
+        true -> lists:reverse(Acc);
+        false -> case (not (al_at(Src, P) =:= 59)) of
+            true -> xaf_ind_gap_edits(Src, al_wrap((P + 1)), End, Target, Pd, Acc);
+            false -> Nl = bytes_find_byte(Src, P, 10),
+            Eol = case ((Nl < 0) orelse (Nl > End)) of
+                true -> End;
+                false -> Nl
+            end,
+            Delta = al_wrap((Target - al_wrap((P - al_wrap((xaf_find_last_nl(Src, al_wrap((P - 1))) + 1)))))),
+            Rec = case (not (Delta =:= Pd)) of true -> xaf_ind_lead_p(Src, P); false -> nil end,
+            xaf_ind_gap_edits(
+                Src,
+                Eol,
+                End,
+                Target,
+                Pd,
+                case al_truthy(Rec) of
+                    true -> al_cons(al_vec([P, Eol, Delta]), Acc);
+                    false -> Acc
+                end
+            )
+        end
+    end.
+
+%% Shift spans for the body items of a module (`mod-p`) or definition and the comments around them, in source order:
+%% each line-leading item goes to `target` unless the enclosing shift `pd` already puts it there, and a module's
+%% definitions recurse with their own shift. `prev` ends the preceding item; `close` is the closing paren.
+% local
+% -spec xaf_ind_items_loop(string(), any(), integer(), integer(), integer(), integer(), boolean(), list(list())) -> list(list()).
+xaf_ind_items_loop(Src, Items, Prev, Close, Target, Pd, ModP, Acc) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> xaf_rev_append(Acc, xaf_ind_gap_edits(Src, Prev, Close, Target, Pd, nil));
+        false ->
+            Nd = xaf_item_node(al_car(Items)),
+            St = xaf_node_start(Nd),
+            Cm = xaf_ind_gap_edits(Src, Prev, St, Target, Pd, nil),
+            Lead = xaf_ind_lead_p(Src, St),
+            Delta = al_wrap((Target - xaf_node_col(Nd))),
+            Own = case (al_truthy(Lead) andalso (not (Delta =:= Pd))) of
+                true -> [al_vec([St, xaf_node_end(Nd), Delta])];
+                false -> nil
+            end,
+            Inner = case (al_truthy(Lead) andalso al_truthy(ModP)) of
+                true -> xaf_ind_body_edits(Src, Nd, Target, Delta, nil);
+                false -> nil
+            end,
+            xaf_ind_items_loop(
+                Src,
+                al_cdr(Items),
+                xaf_node_end(Nd),
+                Close,
+                Target,
+                Pd,
+                ModP,
+                xaf_rev_append(xaf_append(Own, Inner), xaf_rev_append(Cm, Acc))
+            )
+    end.
+
+%% Shift spans for the body of a definition, or of a `(module ...)` when `top-p`, whose head now starts at column
+%% `ncol` after its own lines moved by `pd`; any other form yields none.
+% local
+% -spec xaf_ind_body_edits(string(), list(), integer(), integer(), boolean()) -> list(list()).
+xaf_ind_body_edits(Src, Nd, Ncol, Pd, TopP) ->
+    Hn = xaf_list_head_low(Nd),
+    Items = case (Hn =:= nil orelse Hn =:= []) of
+        true -> nil;
+        false -> al_at(Nd, 1)
+    end,
+    Close = al_wrap((xaf_node_end(Nd) - 1)),
+    case ((Items =:= nil orelse Items =:= []) orelse
+        al_null(al_cdr(Items)) orelse
+        al_null(al_cdr(al_cdr(Items)))) of
+        true -> nil;
+        false -> case (Hn =:= "module") of
+            true -> case al_truthy(TopP) of
+                true ->
+                    xaf_ind_items_loop(
+                        Src,
+                        al_cdr(al_cdr(Items)),
+                        xaf_node_end(xaf_item_node(al_car(al_cdr(Items)))),
+                        Close,
+                        al_wrap((Ncol + 2)),
+                        Pd,
+                        true,
+                        nil
+                    );
+                false -> nil
+            end;
+            false -> case (al_truthy(xaf_defun_head_p(Hn)) orelse (Hn =:= "defmacro")) of
+                true -> Params = al_car(al_cdr(al_cdr(Items))),
+                Rest = al_cdr(al_cdr(al_cdr(Items))),
+                {values, Hdr, Body} = case (Hn =:= "defmacro") of
+                    true -> {values, nil, Rest};
+                    false -> xaf_skip_defun_header(Rest)
+                end,
+                LastHdr = case (Hdr =:= nil orelse Hdr =:= []) of
+                    true -> Params;
+                    false -> al_car(lists:reverse(Hdr))
+                end,
+                xaf_ind_items_loop(
+                    Src,
+                    Body,
+                    xaf_node_end(xaf_item_node(LastHdr)),
+                    Close,
+                    al_wrap((Ncol + 2)),
+                    Pd,
+                    nil,
+                    nil
+                );
+                false -> nil
+            end
+        end
+    end.
+
+%% Shift spans for one top-level item that starts its line: the item moves to column 0, then its body is checked. An
+%% atom on the first line that starts with `#!` stays put, since at byte 0 it would become a shebang.
+% local
+% -spec xaf_ind_top_edits(string(), list()) -> list(list()).
+xaf_ind_top_edits(Src, Nd) ->
+    St = xaf_node_start(Nd),
+    Col = xaf_node_col(Nd),
+    case ((not al_truthy(xaf_ind_lead_p(Src, St))) orelse
+        ((St =:= Col) andalso
+            (al_wrap((St + 1)) < al_len(Src)) andalso
+            (al_at(Src, St) =:= 35) andalso
+            (al_at(Src, al_wrap((St + 1))) =:= 33))) of
+        true -> nil;
+        false ->
+            xaf_append(
+                case (Col =:= 0) of
+                    true -> nil;
+                    false -> [al_vec([St, xaf_node_end(Nd), al_wrap((0 - Col))])]
+                end,
+                xaf_ind_body_edits(Src, Nd, 0, al_wrap((0 - Col)), true)
+            )
+    end.
+
+%% Record `delta` for every line that starts in [ls, end).
+% local
+% -spec xaf_ind_mark_lines(string(), integer(), integer(), integer(), #{integer() => integer()}) -> #{integer() => integer()}.
+xaf_ind_mark_lines(Src, Ls, End, Delta, M) ->
+    case (Ls >= End) of
+        true -> M;
+        false ->
+            Nl = bytes_find_byte(Src, Ls, 10),
+            case (Nl < 0) of
+                true -> al_put(M, Ls, Delta);
+                false -> xaf_ind_mark_lines(Src, al_wrap((Nl + 1)), End, Delta, al_put(M, Ls, Delta))
+            end
+    end.
+
+%% Fold shift spans (outer before inner, so a nested span wins) into a map from line start offset to delta.
+% local
+% -spec xaf_ind_line_map(string(), list(list()), #{integer() => integer()}) -> #{integer() => integer()}.
+xaf_ind_line_map(Src, Spans, M) ->
+    case (Spans =:= nil orelse Spans =:= []) of
+        true -> M;
+        false ->
+            Sp = al_car(Spans),
+            xaf_ind_line_map(
+                Src,
+                al_cdr(Spans),
+                xaf_ind_mark_lines(
+                    Src,
+                    al_wrap((xaf_find_last_nl(Src, al_wrap((al_at(Sp, 0) - 1))) + 1)),
+                    al_at(Sp, 1),
+                    al_at(Sp, 2),
+                    M
+                )
+            )
+    end.
+
+%% Collect the line deltas of every top-level form and comment, parsing one form at a time inside its own arena so
+%% large files never hold a whole CST; the symbol err on a reader error.
+% local
+% -spec xaf_ind_scan_loop(string(), integer(), integer(), integer(), #{integer() => integer()}) -> any().
+xaf_ind_scan_loop(Src, Pos, N, Ls, M) ->
+    Step = begin
+        % with-arena
+        {values, St, It, NextPos, NextLs} = xaf_parse_one_loop(Src, Pos, N, Ls, nil, nil, nil),
+        case (St =:= eof) of
+            true -> al_vec([eof, xaf_ind_gap_edits(Src, Pos, N, 0, 0, nil), 0, 0]);
+            false -> case (St =:= err) of
+                true -> al_vec([err, nil, 0, 0]);
+                false -> Nd = xaf_item_node(It),
+                al_vec([
+                    ok,
+                    xaf_append(xaf_ind_gap_edits(Src, Pos, xaf_node_start(Nd), 0, 0, nil), xaf_ind_top_edits(Src, Nd)),
+                    NextPos,
+                    NextLs
+                ])
+            end
+        end
+    end,
+    case (al_at(Step, 0) =:= err) of
+        true -> err;
+        false -> case (al_at(Step, 0) =:= eof) of
+            true -> xaf_ind_line_map(Src, al_at(Step, 1), M);
+            false -> xaf_ind_scan_loop(Src, al_at(Step, 2), N, al_at(Step, 3), xaf_ind_line_map(Src, al_at(Step, 1), M))
+        end
+    end.
+
+%% Rewrite the leading whitespace of each line in `m` by its delta (clamped at column 0). Lines that start inside a
+%% multi-line string or |symbol| literal and whitespace-only lines stay byte-identical.
+% local
+% -spec xaf_ind_apply_loop(string(), integer(), integer(), #{integer() => integer()}, any(), xaf_strlist()) -> string().
+xaf_ind_apply_loop(Src, I, N, M, Instr, Acc) ->
+    case (I >= N) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            Nl = bytes_find_byte(Src, I, 10),
+            Lend = case (Nl < 0) of
+                true -> N;
+                false -> Nl
+            end,
+            Nxt = case (Nl < 0) of
+                true -> N;
+                false -> al_wrap((Nl + 1))
+            end,
+            Instr2 = xaf_scan_mode(Src, I, Lend, Instr, nil),
+            D = case al_truthy(xaf_lit_p(Instr)) of
+                true -> 0;
+                false -> al_map_get_or(M, I, 0)
+            end,
+            P = case (D =:= 0) of
+                true -> Lend;
+                false -> xaf_ind_skip_hws(Src, I, Lend)
+            end,
+            case (P >= Lend) of
+                true -> xaf_ind_apply_loop(Src, Nxt, N, M, Instr2, al_cons(al_sub(Src, I, Nxt), Acc));
+                false ->
+                    W = al_wrap((al_wrap((P - I)) + D)),
+                    xaf_ind_apply_loop(
+                        Src,
+                        Nxt,
+                        N,
+                        M,
+                        Instr2,
+                        al_cons((xaf_spaces(
+                            case (W < 0) of
+                                true -> 0;
+                                false -> W
+                            end
+                        ) ++ al_sub(Src, P, Nxt)), Acc)
+                    )
+            end
+    end.
+
+%% One-Reader backstop for Section 5c: true when the re-indented text reads to exactly the forms of the source under the
+%% builtin reader (both parse, same AST), so a scanner/reader disagreement can never silently change a literal.
+% -spec xaf_ind_same_forms_p(string(), string()) -> boolean().
+xaf_ind_same_forms_p(A, B) ->
+    % with-arena
+    Ra = al_try_parse_lisp(A),
+    Rb = al_try_parse_lisp(B),
+    ((al_at(Ra, 0) =:= ok) andalso (al_at(Rb, 0) =:= ok) andalso (al_at(Ra, 1) =:= al_at(Rb, 1))).
+
+%% Canonicalize structural indentation: nil when `src` already conforms (no byte would change), the symbol err when it
+%% does not parse, the symbol drift when re-indenting would change what the reader sees (fail closed), else the
+%% re-indented text (identical tokens, comments and literals; only line-leading whitespace changes).
+% -spec xaf_indent_normalize(string()) -> any().
+xaf_indent_normalize(Src) ->
+    N = al_len(Src),
+    SbEnd = xaf_shebang_end(Src),
+    Start = case ((SbEnd > 0) andalso (al_at(Src, al_wrap((SbEnd - 1))) =:= 10)) of
+        true -> al_wrap((SbEnd - 1));
+        false -> SbEnd
+    end,
+    M = xaf_ind_scan_loop(Src, Start, N, SbEnd, #{}),
+    case (M =:= err) of
+        true -> err;
+        false -> case (al_len(M) =:= 0) of
+            true -> nil;
+            false -> Out = xaf_ind_apply_loop(Src, SbEnd, N, M, nil, [al_sub(Src, 0, SbEnd)]),
+            case (Out =:= Src) of
+                true -> nil;
+                false -> case al_truthy(xaf_ind_same_forms_p(Src, Out)) of
+                    true -> Out;
+                    false -> drift
+                end
+            end
+        end
+    end.
+
+%% Public formatting pipeline: canonicalize structural indentation (Section 5c), then flatten the result, so `-i`,
+%% stdout and `--check` all compare against the same text; "changed" means exactly that the output bytes differ.
 % -spec xaf_format_source(string(), list()) -> any().
 xaf_format_source(Src, Flags) ->
+    Norm = xaf_indent_normalize(Src),
+    case (Norm =:= drift) of
+        true -> {values, nil, "internal error: indentation normalization would change the program (scanner/reader disagreement)", nil};
+        false -> case ((Norm =:= nil orelse Norm =:= []) orelse (Norm =:= err)) of
+            true -> xaf_format_flatten(Src, Flags);
+            false -> {values, Ok, Chg, Out} = xaf_format_flatten(Norm, Flags),
+            case (Ok =:= nil orelse Ok =:= []) of
+                true -> {values, Ok, Chg, Out};
+                false -> {values, true, (not (Src =:= Out)), Out}
+            end
+        end
+    end.
+
+%% Flattening pipeline: use per-form arena streaming on large standard-mode inputs, falling back to full-file CST emit on edits or `try-parse-lisp` on parse errors.
+% local
+% -spec xaf_format_flatten(string(), list()) -> any().
+xaf_format_flatten(Src, Flags) ->
     N = al_len(Src),
     case (al_truthy(al_vec_get_or(Flags, 4, nil)) orelse (N =< 4096)) of
         true -> xaf_format_full(Src, Flags);
@@ -1389,6 +1728,13 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
+
+al_map_get_or(M, K, D) when is_map(M) ->
+    case maps:find(K, M) of
+        {ok, V} -> V;
+        error -> D
+    end;
+al_map_get_or(_, _, _) -> erlang:error(badarg).
 
 al_vec_get_or({al_vec, L}, I, D) when is_integer(I) ->
     Len = length(L),
