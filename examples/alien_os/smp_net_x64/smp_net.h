@@ -17,6 +17,8 @@
 #define G_PVH_MEMMAP 0x6040ull
 #define G_PVH_CMDLINE 0x6100ull
 #define G_PVH_END 0x7000ull
+#define G_SHUTDOWN_PORT 0x604
+#define G_SHUTDOWN_NMI 0x2002      /* Distinguishes the fatal NMI path from ordinary guest failure. */
 
 #define MAX_CPUS 4
 #define VEC_TIMER 0x30

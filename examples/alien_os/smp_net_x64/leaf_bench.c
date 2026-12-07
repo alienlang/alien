@@ -4,7 +4,8 @@
  * rings a simulated in-order device drives (frame in, used index, reply out); sched_tick runs over a
  * scheduler table with seven runnable domains. Both implementations must produce byte-identical replies.
  *
- * Usage: leaf_bench LEAVES_ELF LEAVES_S ITERS CPU
+ * Usage: leaf_bench LEAVES_ELF LEAVES_S ITERS CPU [ROUND]
+ * Passing a zero-based round rotates workload order and alternates the measured implementation order.
  * Output: LEAF impl=aos|c name=... cyc_med=... cyc_min=... cyc_tmean_x100=... lines, then LEAF-CHECK replies=identical
  * (every reply frame, the final net header and counters, and the scheduler results and state agree). */
 #define _GNU_SOURCE
@@ -195,9 +196,6 @@ static int g_quiet;
 /* Times `iters` frames one at a time (one net_poll per frame) and records the hash of the replies. */
 static void bench_frames(const Impl *im, int which, int slot, const char *name, const uint8_t *f, size_t n, int iters,
                          int batch) {
-    const char *only = getenv("LEAF_ONLY");
-    if (only && (strncmp(only, im->name, strlen(im->name)) || !strstr(only, name) || only[strlen(im->name)] != ':'))
-        return;
     Dev d;
     dev_init(&d, im);
     uint64_t *s = calloc((size_t)iters, sizeof *s), h = 0xcbf29ce484222325ull;
@@ -209,7 +207,12 @@ static void bench_frames(const Impl *im, int which, int slot, const char *name, 
         s[i] = rdtsc() - t0;
         if (r != batch || dev_tx(&d, &h) != batch) die("net_poll did not answer every frame");
     }
-    for (uint64_t k = 0; k < 256; ++k) h = (h ^ d.net[k]) * 1099511628211ull; /* header and counters */
+    uint64_t base;
+    memcpy(&base, d.net + H_BASE, sizeof base);
+    if (base != (uintptr_t)d.net) die("net_poll changed the buffer base");
+    /* Hash the header and counters, normalizing the independently allocated buffer addresses. */
+    p64(d.net, H_BASE, 0);
+    for (uint64_t k = 0; k < 256; ++k) h = (h ^ d.net[k]) * 1099511628211ull;
     qsort(s, (size_t)iters, sizeof *s, cmp_u64);
     if (!g_quiet)
         printf("LEAF impl=%s name=%s frames=%d cyc_med=%llu cyc_min=%llu cyc_tmean_x100=%llu\n", im->name, name, batch,
@@ -250,40 +253,55 @@ static void bench_tick(const Impl *im, int which, int iters) {
     free(s);
 }
 
+/* Reject invalid ranges before converting to int or indexing the CPU mask. */
+static int parse_arg(const char *s, int min, int max) {
+    char *end;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (end == s || *end || errno || v < min || v > max) die("invalid ITERS, CPU or ROUND");
+    return (int)v;
+}
+
 int main(int argc, char **argv) {
-    if (argc != 5) {
-        fprintf(stderr, "usage: leaf_bench LEAVES_ELF LEAVES_S ITERS CPU\n");
+    if (argc != 5 && argc != 6) {
+        fprintf(stderr, "usage: leaf_bench LEAVES_ELF LEAVES_S ITERS CPU [ROUND]\n");
         return 2;
     }
-    int iters = atoi(argv[3]);
+    int iters = parse_arg(argv[3], 100, INT32_MAX);
+    int cpu = parse_arg(argv[4], 0, CPU_SETSIZE - 1);
+    int round = argc == 6 ? parse_arg(argv[5], 0, INT32_MAX) : 0;
     cpu_set_t cs;
     CPU_ZERO(&cs);
-    CPU_SET(atoi(argv[4]), &cs);
-    if (iters < 100 || sched_setaffinity(0, sizeof cs, &cs)) die("bad ITERS or CPU");
+    CPU_SET(cpu, &cs);
+    if (sched_setaffinity(0, sizeof cs, &cs)) die("cannot pin CPU");
     Impl impl[2] = {{0}, {"c", net_poll, sched_tick, obj_init, cap_mint}};
     load_aos(&impl[0], argv[1], argv[2]);
-    uint8_t pl[1472], f[1600], rpc[64];
+    uint8_t pl[1472], rpc[64];
     for (size_t i = 0; i < sizeof pl; ++i) pl[i] = (uint8_t)(i * 13 + 1);
     static const char get[] = "GET /bench HTTP/1.0\r\n\r\n";
     size_t rn = w_rpc(rpc, 1, 7, 40, 2, NULL, 0);
-    for (int round = 0; round < 2; ++round) /* the first round warms caches and branch predictors */
+    struct { const char *name; uint8_t frame[1600]; size_t len; int batch; } work[] = {
+        {.name = "udp_echo_64", .batch = 1}, {.name = "rpc_add", .batch = 1},
+        {.name = "http_get", .batch = 1}, {.name = "udp_echo_1472", .batch = 1},
+        {.name = "arp", .batch = 1}, {.name = "udp_echo_64_x32", .batch = 32}, {.name = "sched_tick"},
+    };
+    work[0].len = w_udp_frame(work[0].frame, 40000, 7, pl, 64, 0);
+    work[1].len = w_udp_frame(work[1].frame, 40000, 9000, rpc, rn, 0);
+    work[2].len = w_udp_frame(work[2].frame, 40000, 80, get, sizeof get - 1, 0);
+    work[3].len = w_udp_frame(work[3].frame, 40000, 7, pl, 1472, 0);
+    work[4].len = w_arp_frame(work[4].frame, w_guest_ip);
+    work[5].len = w_udp_frame(work[5].frame, 40000, 7, pl, 64, 0);
+    const int count = sizeof work / sizeof work[0];
+    for (int warm = 1; warm >= 0; --warm)
         for (int k = 0; k < 2; ++k) {
-            g_quiet = !round;
-            const Impl *im = &impl[round ? k : 1 - k];
-            int w = round ? k : 1 - k;
-            size_t n = w_udp_frame(f, 40000, 7, pl, 64, 0);
-            bench_frames(im, w, 0, "udp_echo_64", f, n, iters, 1);
-            n = w_udp_frame(f, 40000, 9000, rpc, rn, 0);
-            bench_frames(im, w, 1, "rpc_add", f, n, iters, 1);
-            n = w_udp_frame(f, 40000, 80, get, sizeof get - 1, 0);
-            bench_frames(im, w, 2, "http_get", f, n, iters, 1);
-            n = w_udp_frame(f, 40000, 7, pl, 1472, 0);
-            bench_frames(im, w, 3, "udp_echo_1472", f, n, iters, 1);
-            n = w_arp_frame(f, w_guest_ip);
-            bench_frames(im, w, 4, "arp", f, n, iters, 1);
-            n = w_udp_frame(f, 40000, 7, pl, 64, 0);
-            bench_frames(im, w, 5, "udp_echo_64_x32", f, n, iters / 4, 32);
-            bench_tick(im, w, iters);
+            g_quiet = warm;
+            int w = k ^ warm ^ (round & 1);
+            for (int j = 0; j < count; ++j) {
+                int b = (round % count + j) % count;
+                if (!work[b].batch) bench_tick(&impl[w], w, iters);
+                else bench_frames(&impl[w], w, b, work[b].name, work[b].frame, work[b].len,
+                                  work[b].batch == 1 ? iters : iters / 4, work[b].batch);
+            }
         }
     int same = !memcmp(g_reply_hash[0], g_reply_hash[1], sizeof g_reply_hash[0]) && g_tick_hash[0] == g_tick_hash[1];
     printf("LEAF-CHECK replies=%s\n", same ? "identical" : "DIFFERENT");

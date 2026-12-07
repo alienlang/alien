@@ -1,6 +1,6 @@
 # AlienOS SMP + VirtIO-Net guest (x86-64, `/dev/kvm`)
 
-A bootable multi-vCPU AlienOS kernel and its rootless VMM: INIT-SIPI-SIPI bring-up of 1 to 4 vCPUs, a preemptive LAPIC-timer scheduler, cross-vCPU TLB shootdown on capability revocation, and a virtio-mmio v2 network device served by a Typed Alien-S driver and Ethernet/ARP/IPv4/UDP stack (echo, HTTP/1.0 and a framed RPC). The full guide, verification and benchmark results are in [`docs/ALIEN-OS-SMP-NET.md`](../../../docs/ALIEN-OS-SMP-NET.md).
+A bootable multi-vCPU AlienOS kernel and its rootless VMM: INIT-SIPI-SIPI bring-up of 1 to 4 vCPUs, a preemptive LAPIC-timer scheduler, cross-vCPU TLB shootdown on capability revocation, and a virtio-mmio v2 network device served by a Typed Alien-S driver and Ethernet/ARP/IPv4/UDP stack (echo, HTTP-shaped request lines over UDP, and a framed RPC). The driver is paired with the bundled VMM, which confines DMA to the network region and publishes one used entry per completed descriptor. The Unix datagram wire carries logical Ethernet frames without physical-layer padding or FCS. The full guide, verification and benchmark results are in [`docs/ALIEN-OS-SMP-NET.md`](../../../docs/ALIEN-OS-SMP-NET.md).
 
 | File | Role |
 |---|---|
@@ -12,7 +12,7 @@ A bootable multi-vCPU AlienOS kernel and its rootless VMM: INIT-SIPI-SIPI bring-
 | [`smp_net.h`](smp_net.h) | Layouts shared by the guest, the C twin and the VMM |
 | [`kvm_smp_net.c`](kvm_smp_net.c), [`vmm_vnet.h`](vmm_vnet.h), [`vmm_wire.h`](vmm_wire.h), [`wire_frames.h`](wire_frames.h) | VMM: in-kernel irqchip, one thread per vCPU, COM1, the virtio-net device on a Unix `socketpair`, and the scripted wire test/benchmark client |
 | [`net_linux.c`](net_linux.c) | Linux UDP loopback and Unix socket baselines with the same services |
-| [`leaf_bench.c`](leaf_bench.c) | Direct-call cost of the Alien-S blob against the C twin over a simulated in-order device |
+| [`leaf_bench.c`](leaf_bench.c) | Direct-call cost of the Alien-S blob against the C twin over a simulated in-order device. Standalone sweeps pass the optional zero-based `ROUND` to rotate workloads and alternate the timed arm order. |
 | [`build_smp_net.aln`](build_smp_net.aln) | Builds both guest images, the VMM, the baselines and the MIR dumps |
 
 ```sh

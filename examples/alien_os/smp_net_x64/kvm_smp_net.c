@@ -144,7 +144,9 @@ static int load_elf(const char *path, uint64_t *entry) {
     *entry = 0;
     const char *bad = NULL;
     for (int i = 0; ok && i < eh->e_phnum; ++i) {
-        const Elf64_Phdr *ph = (const void *)(img + eh->e_phoff + (uint64_t)i * sizeof *ph);
+        Elf64_Phdr hdr;
+        memcpy(&hdr, img + eh->e_phoff + (uint64_t)i * sizeof hdr, sizeof hdr);
+        const Elf64_Phdr *ph = &hdr;
         if (ph->p_offset > size || ph->p_filesz > size - ph->p_offset) {
             bad = "phdr file span out of bounds";
             ok = 0;
@@ -191,24 +193,40 @@ static int load_elf(const char *path, uint64_t *entry) {
             if (ph->p_filesz) memcpy(vm.ram + a, img + ph->p_offset, ph->p_filesz);
         } else if (ph->p_type == PT_NOTE) {
             uint64_t note_end = ph->p_offset + ph->p_filesz;
-            for (uint64_t p = ph->p_offset; ok && p + 12 <= note_end;) {
+            for (uint64_t p = ph->p_offset; ok && p < note_end;) {
+                if (note_end - p < 12) {
+                    bad = "truncated ELF note header";
+                    ok = 0;
+                    break;
+                }
                 uint32_t nsz, dsz, type;
                 memcpy(&nsz, img + p, 4);
                 memcpy(&dsz, img + p + 4, 4);
                 memcpy(&type, img + p + 8, 4);
                 uint64_t name = p + 12, nspan = ((uint64_t)nsz + 3) & ~(uint64_t)3;
-                if (nspan > note_end - name) break;
+                uint64_t dspan = ((uint64_t)dsz + 3) & ~(uint64_t)3;
+                if (nspan > note_end - name || dspan > note_end - name - nspan) {
+                    bad = "truncated ELF note payload";
+                    ok = 0;
+                    break;
+                }
                 uint64_t desc = name + nspan;
-                if (dsz > note_end - desc) break;
-                if (nsz == 4 && !memcmp(img + name, "Xen", 4) && type == 18 && dsz == 4) {
+                if (nsz == 4 && !memcmp(img + name, "Xen", 4) && type == 18) {
                     uint32_t e;
-                    memcpy(&e, img + desc, 4);
-                    if (found_entry && *entry != e) ok = 0;
+                    if (dsz != sizeof e) {
+                        bad = "invalid PVH entry size";
+                        ok = 0;
+                        break;
+                    }
+                    memcpy(&e, img + desc, sizeof e);
+                    if (found_entry && *entry != e) {
+                        bad = "conflicting PVH entries";
+                        ok = 0;
+                        break;
+                    }
                     *entry = e;
                     found_entry = 1;
                 }
-                uint64_t dspan = ((uint64_t)dsz + 3) & ~(uint64_t)3;
-                if (dspan > note_end - desc) break;
                 p = desc + dspan;
             }
         }
@@ -333,33 +351,49 @@ static void dump_vcpu(int i, const char *why) {
 }
 static int handle_io(int i) {
     struct kvm_run *run = vm.run[i];
-    uint64_t total = (uint64_t)run->io.size * (uint64_t)run->io.count;
-    if (run->io.data_offset > vm.run_size || total > vm.run_size - run->io.data_offset) {
+    uint32_t size = run->io.size, count = run->io.count;
+    if ((run->io.direction != KVM_EXIT_IO_IN && run->io.direction != KVM_EXIT_IO_OUT) ||
+        (size != 1 && size != 2 && size != 4) || count == 0) {
+        vm_finish(1, "invalid KVM_EXIT_IO metadata");
+        return -1;
+    }
+    uint64_t total = (uint64_t)size * count;
+    if (run->io.data_offset < sizeof *run || run->io.data_offset > vm.run_size ||
+        total > vm.run_size - run->io.data_offset) {
         vm_finish(1, "KVM_EXIT_IO data out of kvm_run bounds");
         return -1;
     }
     uint8_t *data = (uint8_t *)run + run->io.data_offset;
     uint16_t port = run->io.port;
     int out = run->io.direction == KVM_EXIT_IO_OUT;
-    if (port == 0x604 && out && run->io.size == 2 && run->io.count >= 1) {
+    if (port == G_SHUTDOWN_PORT && out && size == 2 && count == 1) {
         uint16_t v;
         memcpy(&v, data, 2);
-        vm_finish(v == 0x2000 ? 0 : 1, v == 0x2000 ? "guest poweroff" : "guest reported failure");
+        if (v == 0x2000) vm_finish(0, "guest poweroff");
+        else vm_finish(1, v == G_SHUTDOWN_NMI ? "guest halted on NMI" : "guest reported failure");
         return 0;
     }
     if (port >= 0x3f8 && port <= 0x3ff) {
-        if (com1_io(port, out, data, run->io.size, run->io.count) != 0) {
+        if (com1_io(port, out, data, size, count) != 0) {
             vm_finish(1, "script ended while the guest waited for input");
             return -1;
         }
         return 0;
     }
-    if (!out) memset(data, 0xff, (size_t)run->io.size * run->io.count);
+    if (!out) memset(data, 0xff, (size_t)total);
     return 0;
 }
 static void *vcpu_main(void *arg) {
     int i = (int)(intptr_t)arg;
     pin_self(opt.pin[i]);
+    sigset_t kicks;
+    sigemptyset(&kicks);
+    sigaddset(&kicks, SIGUSR1);
+    int mask_err = pthread_sigmask(SIG_UNBLOCK, &kicks, NULL);
+    if (mask_err) {
+        fprintf(stderr, "kvm_smp_net: cannot unblock vCPU kick: %s\n", strerror(mask_err));
+        exit(1);
+    }
     /* No vCPU runs (and so none can call vm_finish, which signals thread[]) until main created them all. */
     pthread_barrier_wait(&vm.start);
     while (!atomic_load(&vm.stop)) {
@@ -376,7 +410,7 @@ static void *vcpu_main(void *arg) {
         case KVM_EXIT_IO: handle_io(i); break;
         case KVM_EXIT_MMIO: {
             uint64_t a = run->mmio.phys_addr;
-            if (a >= G_VNET_MMIO && a < G_VNET_MMIO + G_VNET_MMIO_SIZE &&
+            if (run->mmio.is_write <= 1 && a >= G_VNET_MMIO && a < G_VNET_MMIO + G_VNET_MMIO_SIZE &&
                 vnet_mmio(&vnet, a - G_VNET_MMIO, run->mmio.is_write, run->mmio.data, run->mmio.len) == 0)
                 break;
             dump_vcpu(i, "bad MMIO access");
@@ -479,7 +513,8 @@ static int vm_create(void) {
         return 1;
     }
     int msz = ioctl(vm.kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
-    if (msz <= 0) return perror("KVM_GET_VCPU_MMAP_SIZE"), 1;
+    if (msz < 0) return perror("KVM_GET_VCPU_MMAP_SIZE"), 1;
+    if ((size_t)msz < sizeof(struct kvm_run)) return fprintf(stderr, "kvm_smp_net: short vCPU mapping\n"), 1;
     vm.run_size = (size_t)msz;
     vm.ncpu = opt.cpus;
     for (int i = 0; i < vm.ncpu; ++i) {
@@ -660,7 +695,8 @@ int main(int argc, char **argv) {
         setsockopt(sv[k], SOL_SOCKET, SO_SNDBUF, &buf, sizeof buf);
         setsockopt(sv[k], SOL_SOCKET, SO_RCVBUF, &buf, sizeof buf);
     }
-    vnet_init_dev(&vnet, vm.ram, G_RAM_SIZE, sv[0], opt.poll_mode);
+    _Static_assert(G_NET + NET_LEN <= G_RAM_SIZE, "net DMA aperture must fit guest RAM");
+    vnet_init_dev(&vnet, vm.ram + G_NET, G_NET, NET_LEN, sv[0], opt.poll_mode);
     memset(&wire, 0, sizeof wire);
     wire.fd = sv[1];
     pthread_mutex_init(&wire.lock, NULL);
@@ -699,6 +735,10 @@ int main(int argc, char **argv) {
     pthread_join(wt, NULL);
     pthread_join(dev, NULL);
     int code = atomic_load(&vm.exit_code);
+    if (code == 0 && atomic_load_explicit(&vnet.broken, memory_order_acquire)) {
+        snprintf(vm.why, sizeof vm.why, "%s", vnet.err);
+        code = 1;
+    }
     if (code == 0 && (wire.failures || wire.phases_done != wire.phases_total)) {
         snprintf(vm.why, sizeof vm.why, "wire: %d/%d phases, %d failures (%s)", wire.phases_done, wire.phases_total,
                  wire.failures, wire.last_err);

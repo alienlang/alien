@@ -503,7 +503,8 @@ static i64 ip_rx(NET, i64 rb, i64 n, i64 tb) {
         CNT(net, nl, C_DOTHER);
         return 0;
     }
-    if ((ldbe16(net, nl, ip + 6) & 16383) != 0 || ld32(net, nl, ip + 16) != ld32(net, nl, H_IP)) {
+    /* DF is the only flag allowed; the reserved bit, MF and nonzero fragment offsets are rejected. */
+    if ((ldbe16(net, nl, ip + 6) & 0xbfffu) != 0 || ld32(net, nl, ip + 16) != ld32(net, nl, H_IP)) {
         CNT(net, nl, C_DOTHER);
         return 0;
     }
