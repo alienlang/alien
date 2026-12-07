@@ -246,23 +246,31 @@
         ((fx= c 46) (list 'ok (list 'cs (bs-dot)) (fx+ i 1)))
         (t (list 'ok (list 'cs (bs-single c)) (fx+ i 1))))))
 
-  ;; Parses an atom plus zero or more trailing quantifiers (*, +, ?, {m,n}).
+  ;; Parses an atom plus at most one trailing quantifier (*, +, ?, {m,n}); rejects chained quantifiers to prevent blowup.
   (def- parse-quant ((pat str) (i i64)) -> (list any)
     (let ((r (parse-atom pat i)))
-      (if (eq (car r) 'err) r (parse-quant-tail pat (nth 1 r) (nth 2 r)))))
+      (if (eq (car r) 'err) r (parse-quant-once pat (nth 1 r) (nth 2 r)))))
 
-  ;; Consumes trailing quantifiers on ast starting at index i.
-  (def- parse-quant-tail ((pat str) (ast any) (i i64)) -> (list any)
+  ;; Returns t iff byte c starts a regex quantifier (*, +, ?, {).
+  (def- quant-byte-p ((c i64)) -> bool
+    (or (fx= c 42) (fx= c 43) (fx= c 63) (fx= c 123)))
+
+  ;; Consumes at most one trailing quantifier on ast starting at index i, rejecting chained quantifiers.
+  (def- parse-quant-once ((pat str) (ast any) (i i64)) -> (list any)
     (if (fx>= i (len pat))
       (list 'ok ast i)
-      (let ((c (byte pat i)))
-        (cond ((fx= c 42) (parse-quant-tail pat (list 'star ast) (fx+ i 1)))
-              ((fx= c 43) (parse-quant-tail pat (list 'cat ast (list 'star ast)) (fx+ i 1)))
-              ((fx= c 63) (parse-quant-tail pat (list 'alt (list 'eps) ast) (fx+ i 1)))
-              ((fx= c 123)
-               (let ((br (parse-brace pat (fx+ i 1) ast)))
-                 (if (eq (car br) 'err) br (parse-quant-tail pat (nth 1 br) (nth 2 br)))))
-              (t (list 'ok ast i))))))
+      (let* ((c (byte pat i))
+             (qr (cond ((fx= c 42) (list 'ok (list 'star ast) (fx+ i 1)))
+                       ((fx= c 43) (list 'ok (list 'cat ast (list 'star ast)) (fx+ i 1)))
+                       ((fx= c 63) (list 'ok (list 'alt (list 'eps) ast) (fx+ i 1)))
+                       ((fx= c 123) (parse-brace pat (fx+ i 1) ast))
+                       (t nil))))
+        (cond
+          ((null qr) (list 'ok ast i))
+          ((eq (car qr) 'err) qr)
+          ((and (fx< (nth 2 qr) (len pat)) (quant-byte-p (byte pat (nth 2 qr))))
+           (list 'err "chained quantifiers are not allowed"))
+          (t qr)))))
 
   ;; Parses a concatenation sequence until '|', ')', or end of pattern.
   (def- parse-cat ((pat str) (i i64)) -> (list any)
@@ -289,13 +297,23 @@
         (if (eq (car r) 'err) r (parse-alt-tail pat (list 'alt acc (nth 1 r)) (nth 2 r))))
       (list 'ok acc i)))
 
-  ;; Parses a full regex string (stripping optional ^ / $ anchors) into an AST.
+  ;; Counts consecutive backslash bytes immediately preceding index idx (at or after floor-i).
+  (def- count-bs-before ((s str) (idx i64) (floor-i i64) (acc i64)) -> i64
+    (if (and (fx> idx floor-i) (fx= (byte s (fx- idx 1)) 92))
+      (count-bs-before s (fx- idx 1) floor-i (fx+ acc 1))
+      acc))
+
+  ;; Returns t iff the trailing '$' at end-1 is an unescaped anchor (preceded by an even number of backslashes).
+  (def- trailing-anchor-dollar-p ((s str) (start i64) (end i64)) -> bool
+    (and (fx> end start)
+         (fx= (byte s (fx- end 1)) 36)
+         (fx= (fxand (count-bs-before s (fx- end 1) start 0) 1) 0)))
+
+  ;; Parses a full regex string (stripping optional unescaped ^ / $ anchors) into an AST.
   (def- parse-regex ((pat str)) -> (pair sym any)
     (let* ((n0 (len pat))
            (s0 (if (and (fx> n0 0) (fx= (byte pat 0) 94)) 1 0))
-           (e0 (if (and (fx> n0 s0) (fx= (byte pat (fx- n0 1)) 36)
-                        (not (and (fx>= (fx- n0 2) s0) (fx= (byte pat (fx- n0 2)) 92))))
-                 (fx- n0 1) n0))
+           (e0 (if (trailing-anchor-dollar-p pat s0 n0) (fx- n0 1) n0))
            (clean (sub pat s0 e0))
            (r (parse-alt clean 0)))
       (cond ((eq (car r) 'err) (cons 'err (nth 1 r)))
@@ -587,27 +605,45 @@
   (def- expand-bt-b ((row i64-vec) (b2c i64-vec) (base i64) (b i64) (tbl !i64-vec)) -> !i64-vec
     (if (fx>= b 256) tbl (expand-bt-b row b2c base (fx+ b 1) (put tbl (fx+ base b) (i64-vec-ref row (i64-vec-ref b2c b))))))
 
+  ;; Decrements NFA state budget across AST nodes, returning remaining budget or -1 if exceeded.
+  (def- ast-nfa-budget ((ast any) (rem i64)) -> i64
+    (if (fx< rem 0)
+      -1
+      (let ((tag (car ast)))
+        (cond
+          ((or (eq tag 'eps) (eq tag 'cs)) (fx- rem 2))
+          ((eq tag 'star) (ast-nfa-budget (nth 1 ast) (fx- rem 2)))
+          ((eq tag 'cat)
+           (let ((r1 (ast-nfa-budget (nth 1 ast) rem)))
+             (if (fx< r1 0) -1 (ast-nfa-budget (nth 2 ast) r1))))
+          ((eq tag 'alt)
+           (let ((r1 (ast-nfa-budget (nth 1 ast) (fx- rem 2))))
+             (if (fx< r1 0) -1 (ast-nfa-budget (nth 2 ast) r1))))
+          (t rem)))))
+
   ;; Compiles a regex string into a minimized live byte-level DFA: (ok . dfa) or (err . msg).
   (def sd-compile-regex ((pattern str)) -> (pair sym any)
     (let ((pr (parse-regex pattern)))
       (if (eq (car pr) 'err)
         pr
-        (let* ((ast (cdr pr))
-               (bsmap (collect-bs ast (map)))
-               (bss (map-vals bsmap (map-keys bsmap) nil))
-               (cls (build-classes bss))
-               (k (nth 0 cls)) (b2c (nth 1 cls)) (reps (nth 2 cls))
-               (nf (ast->nfa ast (list 0 (pvec-empty) (pvec-empty))))
-               (raw (nfa->raw-dfa (nth 0 nf) (nth 1 nf) (nth 2 nf) k reps)))
-          (if (eq (car raw) 'err)
-            (cons 'err (nth 1 raw))
-            (let ((live (live-states (nth 1 raw) k (nth 2 raw) (nth 3 raw))))
-              (if (null (get live 0))
-                (cons 'err "regex matches empty language (no accepting path)")
-                (let* ((mn (minimize-dfa (nth 1 raw) k (nth 2 raw) (nth 3 raw) live))
-                       (m (nth 0 mn)) (mtr (nth 1 mn)) (macc (nth 2 mn))
-                       (btrans (expand-byte-trans m mtr b2c)))
-                  (cons 'ok (map 'num-states m 'start 0 'accept macc 'trans btrans 'k k 'b2c b2c))))))))))
+        (let ((ast (cdr pr)))
+          (if (fx< (ast-nfa-budget ast 8192) 0)
+            (cons 'err "regex NFA state limit exceeded (> 8192 states)")
+            (let* ((bsmap (collect-bs ast (map)))
+                   (bss (map-vals bsmap (map-keys bsmap) nil))
+                   (cls (build-classes bss))
+                   (k (nth 0 cls)) (b2c (nth 1 cls)) (reps (nth 2 cls))
+                   (nf (ast->nfa ast (list 0 (pvec-empty) (pvec-empty))))
+                   (raw (nfa->raw-dfa (nth 0 nf) (nth 1 nf) (nth 2 nf) k reps)))
+              (if (eq (car raw) 'err)
+                (cons 'err (nth 1 raw))
+                (let ((live (live-states (nth 1 raw) k (nth 2 raw) (nth 3 raw))))
+                  (if (null (get live 0))
+                    (cons 'err "regex matches empty language (no accepting path)")
+                    (let* ((mn (minimize-dfa (nth 1 raw) k (nth 2 raw) (nth 3 raw) live))
+                           (m (nth 0 mn)) (mtr (nth 1 mn)) (macc (nth 2 mn))
+                           (btrans (expand-byte-trans m mtr b2c)))
+                      (cons 'ok (map 'num-states m 'start 0 'accept macc 'trans btrans 'k k 'b2c b2c))))))))))))
 
   ;; Extracts values of keys from map m.
   (def- map-vals ((m any) (ks (list any)) (acc (list any))) -> (list any)
@@ -659,18 +695,18 @@
   (def- vec->list ((x any) (i i64) (n i64) (acc (list any))) -> (list any)
     (if (fx>= i n) (reverse acc) (vec->list x (fx+ i 1) n (cons (at x i) acc))))
 
-  ;; Strips leading ^ and trailing $ from an embedded string pattern.
+  ;; Strips leading ^ and unescaped trailing $ from an embedded string pattern.
   (def- strip-anchors ((p str)) -> str
     (let* ((n (len p))
            (a (if (and (fx> n 0) (fx= (byte p 0) 94)) 1 0))
-           (b (if (and (fx> n a) (fx= (byte p (fx- n 1)) 36)) (fx- n 1) n)))
+           (b (if (trailing-anchor-dollar-p p a n) (fx- n 1) n)))
       (sub p a b)))
 
   ;; Compiles a JSON Schema map node into a regex string: (ok . regex) or (err . msg).
   (def- schema-node->re ((sc any)) -> (pair sym any)
     (cond
       ((not (mapp sc)) (cons 'err "JSON schema node must be a map/object"))
-      ((not (null (get sc "const")))
+      ((has sc "const")
        (cons 'ok (re-escape (j/encode (get sc "const")))))
       ((not (null (get sc "enum")))
        (let ((es (to-list (get sc "enum"))))
@@ -720,15 +756,32 @@
     (let ((pat (get sc "pattern")))
       (if (stringp pat)
         (cons 'ok (cat "\"(" (strip-anchors pat) ")\""))
-        (let* ((mn (get sc "minLength"))
-               (mx (get sc "maxLength"))
-               (lo (if (numberp mn) (int mn) 1))
-               (body "[ !#-\\[\\]-~]")
-               (q (cond ((and (numberp mx) (fx<= (int mx) 64)) (cat "{" (str lo) "," (str (int mx)) "}"))
-                        ((fx<= lo 0) "*")
-                        ((fx= lo 1) "+")
-                        (t (cat "{" (str lo) ",}")))))
-          (cons 'ok (cat "\"" body q "\""))))))
+        (let* ((has-mn (has sc "minLength"))
+               (has-mx (has sc "maxLength"))
+               (mn (get sc "minLength"))
+               (mx (get sc "maxLength")))
+          (cond
+            ((and has-mn (or (not (numberp mn)) (fx< (int mn) 0)))
+             (cons 'err "string minLength must be a non-negative integer"))
+            ((and has-mx (or (not (numberp mx)) (fx< (int mx) 0)))
+             (cons 'err "string maxLength must be a non-negative integer"))
+            (t
+             (let* ((hi (if has-mx (int mx) -1))
+                    (lo
+                      (cond
+                        (has-mn (int mn))
+                        ((and has-mx (fx= hi 0)) 0)
+                        (t 1))))
+               (cond
+                 ((and has-mx (fx> lo hi)) (cons 'err "string minLength exceeds maxLength"))
+                 ((and has-mx (fx= hi 0)) (cons 'ok "\"\""))
+                 (t
+                  (let* ((body "[ !#-\\[\\]-~]")
+                         (q (cond ((and has-mx (fx<= hi 64)) (cat "{" (str lo) "," (str hi) "}"))
+                                  ((fx<= lo 0) "*")
+                                  ((fx= lo 1) "+")
+                                  (t (cat "{" (str lo) ",}")))))
+                    (cons 'ok (cat "\"" body q "\""))))))))))))
 
   ;; Compiles array schema with typed items and optional minItems/maxItems.
   (def- array-schema->re ((sc any)) -> (pair sym any)
@@ -737,28 +790,53 @@
       (if (eq (car ir) 'err)
         ir
         (let* ((ire (cdr ir))
-               (mn0 (get sc "minItems")) (mx0 (get sc "maxItems"))
-               (lo (if (numberp mn0) (imax 0 (int mn0)) 0))
-               (hi (if (numberp mx0) (imin 16 (int mx0)) -1)))
+               (has-mn (has sc "minItems"))
+               (has-mx (has sc "maxItems"))
+               (mn0 (get sc "minItems"))
+               (mx0 (get sc "maxItems")))
           (cond
-            ((and (fx= lo 0) (fx< hi 0)) (cons 'ok (cat "\\[(|" ire "(, " ire ")*)\\]")))
-            ((and (fx>= lo 1) (fx< hi 0))
-             (cons 'ok (cat "\\[" ire (if (fx= lo 1) "" (cat "(, " ire "){" (str (fx- lo 1)) "}")) "(, " ire ")*\\]")))
-            ((fx= hi 0) (cons 'ok "\\[\\]"))
-            ((fx= lo 0) (cons 'ok (cat "\\[(|" ire "(, " ire "){0," (str (fx- hi 1)) "})\\]")))
-            (t (cons 'ok (cat "\\[" ire "(, " ire "){" (str (fx- lo 1)) "," (str (fx- hi 1)) "}\\]"))))))))
+            ((and has-mn (or (not (numberp mn0)) (fx< (int mn0) 0)))
+             (cons 'err "array minItems must be a non-negative integer"))
+            ((and has-mx (or (not (numberp mx0)) (fx< (int mx0) 0)))
+             (cons 'err "array maxItems must be a non-negative integer"))
+            (t
+             (let* ((lo (if has-mn (int mn0) 0))
+                    (hi-raw (if has-mx (int mx0) -1)))
+               (cond
+                 ((and has-mx (fx> lo hi-raw)) (cons 'err "array minItems exceeds maxItems"))
+                 ((fx> lo 64) (cons 'err "array minItems exceeds 64 limit"))
+                 (t
+                  (let ((hi (if has-mx (if (fx> lo 16) (imin 64 hi-raw) (imin 16 hi-raw)) -1)))
+                    (cond
+                      ((and (fx= lo 0) (fx< hi 0)) (cons 'ok (cat "\\[(|" ire "(, " ire ")*)\\]")))
+                      ((and (fx>= lo 1) (fx< hi 0))
+                       (cons 'ok (cat "\\[" ire (if (fx= lo 1) "" (cat "(, " ire "){" (str (fx- lo 1)) "}")) "(, " ire ")*\\]")))
+                      ((fx= hi 0) (cons 'ok "\\[\\]"))
+                      ((fx= lo 0) (cons 'ok (cat "\\[(|" ire "(, " ire "){0," (str (fx- hi 1)) "})\\]")))
+                      (t (cons 'ok (cat "\\[" ire "(, " ire "){" (str (fx- lo 1)) "," (str (fx- hi 1)) "}\\]"))))))))))))))
+
+  ;; Removes duplicate keys from ks preserving first occurrence order.
+  (def- dedup-keys ((ks (list any)) (seen any) (acc (list any))) -> (list any)
+    (if (null ks)
+      (reverse acc)
+      (let ((k (car ks)))
+        (if (has seen k)
+          (dedup-keys (cdr ks) seen acc)
+          (dedup-keys (cdr ks) (put seen k t) (cons k acc))))))
 
   ;; Compiles object schema with ordered required + optional typed fields.
   (def- object-schema->re ((sc any)) -> (pair sym any)
     (let ((props (get sc "properties")))
       (if (not (mapp props))
         (cons 'err "object schema missing properties map")
-        (let* ((reqs (to-list (get sc "required")))
+        (let* ((reqs (dedup-keys (to-list (get sc "required")) (map) nil))
                (req-set (list->set reqs (map)))
-               (pord (to-list (get sc "propertyOrder")))
+               (pord (dedup-keys (to-list (get sc "propertyOrder")) (map) nil))
                (keys (if (not (null pord)) pord (ordered-prop-keys reqs (s/sort-strings (map-keys props)) req-set)))
-               (parts (compile-obj-fields keys props req-set t nil)))
-          (if (eq (car parts) 'err) parts (cons 'ok (cat "\\{" (cdr parts) "\\}")))))))
+               (kvs (compile-obj-kv-list keys props req-set nil)))
+          (if (eq (car kvs) 'err)
+            kvs
+            (cons 'ok (cat "\\{" (compile-obj-head (cdr kvs) nil) "\\}")))))))
 
   ;; Marks every string in xs inside a map set.
   (def- list->set ((xs (list any)) (m any)) -> any
@@ -774,22 +852,41 @@
       (reverse acc)
       (filter-not-in (cdr xs) rset (if (null (get rset (car xs))) (cons (car xs) acc) acc))))
 
-  ;; Compiles ordered object fields into regex body.
-  (def- compile-obj-fields ((ks (list any)) (props any) (rset any) (first bool) (acc (list str))) -> (pair sym any)
+  ;; Compiles each property key into (cons is-required kv-regex), validating presence in props.
+  (def- compile-obj-kv-list ((ks (list any)) (props any) (rset any) (acc (list any))) -> (pair sym any)
     (if (null ks)
-      (cons 'ok (bytes-concat (reverse acc)))
+      (cons 'ok (reverse acc))
       (let* ((k (car ks)) (ps (get props k)))
         (if (null ps)
           (cons 'err (cat "required property missing from properties: " (str k)))
           (let ((vr (schema-node->re ps)))
             (if (eq (car vr) 'err)
               vr
-              (let* ((kv (cat (re-escape (j/encode k)) ": " (cdr vr)))
-                     (is-req (not (null (get rset k))))
-                     (seg (cond (first (if is-req kv (cat "(" kv ")?")))
-                                (is-req (cat ", " kv))
-                                (t (cat "(, " kv ")?")))))
-                (compile-obj-fields (cdr ks) props rset (and first (not is-req)) (cons seg acc)))))))))
+              (let ((kv (cat (re-escape (j/encode k)) ": " (cdr vr)))
+                    (is-req (not (null (get rset k)))))
+                (compile-obj-kv-list (cdr ks) props rset (cons (cons is-req kv) acc)))))))))
+
+  ;; Emits comma-prefixed regex for fields that definitely follow an already-emitted field.
+  (def- compile-obj-tail ((items (list any)) (acc (list str))) -> str
+    (if (null items)
+      (bytes-concat (reverse acc))
+      (let* ((it (car items)) (is-req (car it)) (kv (cdr it))
+             (seg (if is-req (cat ", " kv) (cat "(, " kv ")?"))))
+        (compile-obj-tail (cdr items) (cons seg acc)))))
+
+  ;; Emits exact O(m^2) prefix-branching regex for leading optional fields before the first required field (or end).
+  (def- compile-obj-head ((items (list any)) (branches (list str))) -> str
+    (if (null items)
+      (if (null branches)
+        ""
+        (cat "(" (string-join (reverse (cons "" branches)) "|") ")"))
+      (let* ((it (car items)) (is-req (car it)) (kv (cdr it))
+             (branch (cat kv (compile-obj-tail (cdr items) nil))))
+        (if is-req
+          (if (null branches)
+            branch
+            (cat "(" (string-join (reverse (cons branch branches)) "|") ")"))
+          (compile-obj-head (cdr items) (cons branch branches))))))
 
   ;; Compiles a JSON Schema (raw JSON string or Alien map) into a regex string.
   (def sd-schema->regex ((schema any)) -> (pair sym any)
@@ -821,11 +918,34 @@
   ;; Fast Pure-Alien Llama-3.1 Vocabulary Loader & Decoder
   ;; ---------------------------------------------------------------------------
 
-  ;; Encodes Unicode code point cp (0..511) as a UTF-8 byte string.
+  ;; Encodes any Unicode scalar value cp (0..0x10FFFF) as a valid 1-to-4-byte UTF-8 string.
   (def- utf8-cp ((cp i64)) -> str
-    (if (fx< cp 128)
-      (bytes-byte cp)
-      (cat (bytes-byte (fxor 192 (fxshr cp 6))) (bytes-byte (fxor 128 (fxand cp 63))))))
+    (cond
+      ((fx< cp 128) (bytes-byte cp))
+      ((fx< cp 2048)
+       (cat (bytes-byte (fxor 192 (fxshr cp 6)))
+            (bytes-byte (fxor 128 (fxand cp 63)))))
+      ((fx< cp 65536)
+       (cat (bytes-byte (fxor 224 (fxshr cp 12)))
+            (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
+            (bytes-byte (fxor 128 (fxand cp 63)))))
+      (t
+       (cat (bytes-byte (fxor 240 (fxshr cp 18)))
+            (bytes-byte (fxor 128 (fxand (fxshr cp 12) 63)))
+            (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
+            (bytes-byte (fxor 128 (fxand cp 63)))))))
+
+  ;; Parses 4 hex digits at txt[i..i+4), returning 0..65535 or -1 if out of bounds or invalid.
+  (def- parse-hex4 ((txt str) (i i64) (n i64)) -> i64
+    (if (fx> (fx+ i 4) n)
+      -1
+      (let ((h0 (hex-val (byte txt i)))
+            (h1 (hex-val (byte txt (fx+ i 1))))
+            (h2 (hex-val (byte txt (fx+ i 2))))
+            (h3 (hex-val (byte txt (fx+ i 3)))))
+        (if (or (fx< h0 0) (fx< h1 0) (fx< h2 0) (fx< h3 0))
+          -1
+          (fx+ (fx* h0 4096) (fx+ (fx* h1 256) (fx+ (fx* h2 16) h3)))))))
 
   ;; Builds GPT-2 byte-level BPE reverse map: UTF-8 char string -> raw byte (0..255).
   (def- build-u2b () -> any
@@ -852,17 +972,28 @@
         (cond
           ((fx= c 34) (list (bytes-concat (reverse acc)) (fx+ i 1)))
           ((fx= c 92)
-           (let ((nx (byte txt (fx+ i 1))))
-             (cond ((fx= nx 117)
-                    (let ((cp (fx+ (fx* (hex-val (byte txt (fx+ i 2))) 4096)
-                                   (fx+ (fx* (hex-val (byte txt (fx+ i 3))) 256)
-                                        (fx+ (fx* (hex-val (byte txt (fx+ i 4))) 16)
-                                             (hex-val (byte txt (fx+ i 5))))))))
-                      (scan-jstr txt (fx+ i 6) n (cons (utf8-cp cp) acc))))
-                   ((fx= nx 110) (scan-jstr txt (fx+ i 2) n (cons "\n" acc)))
-                   ((fx= nx 114) (scan-jstr txt (fx+ i 2) n (cons "\r" acc)))
-                   ((fx= nx 116) (scan-jstr txt (fx+ i 2) n (cons "\t" acc)))
-                   (t (scan-jstr txt (fx+ i 2) n (cons (sub txt (fx+ i 1) (fx+ i 2)) acc))))))
+           (if (fx>= (fx+ i 1) n)
+             (list (bytes-concat (reverse acc)) n)
+             (let ((nx (byte txt (fx+ i 1))))
+               (cond
+                 ((fx= nx 117)
+                  (let ((cp (parse-hex4 txt (fx+ i 2) n)))
+                    (cond
+                      ((fx< cp 0) (scan-jstr txt (fx+ i 2) n (cons "u" acc)))
+                      ((and (fx>= cp 55296) (fx<= cp 56319) (fx<= (fx+ i 12) n)
+                            (fx= (byte txt (fx+ i 6)) 92) (fx= (byte txt (fx+ i 7)) 117))
+                       (let ((lo (parse-hex4 txt (fx+ i 8) n)))
+                         (if (and (fx>= lo 56320) (fx<= lo 57343))
+                           (let ((full (fx+ 65536 (fx+ (fxshl (fx- cp 55296) 10) (fx- lo 56320)))))
+                             (scan-jstr txt (fx+ i 12) n (cons (utf8-cp full) acc)))
+                           (scan-jstr txt (fx+ i 6) n (cons (utf8-cp cp) acc)))))
+                      (t (scan-jstr txt (fx+ i 6) n (cons (utf8-cp cp) acc))))))
+                 ((fx= nx 98) (scan-jstr txt (fx+ i 2) n (cons (bytes-byte 8) acc)))
+                 ((fx= nx 102) (scan-jstr txt (fx+ i 2) n (cons (bytes-byte 12) acc)))
+                 ((fx= nx 110) (scan-jstr txt (fx+ i 2) n (cons "\n" acc)))
+                 ((fx= nx 114) (scan-jstr txt (fx+ i 2) n (cons "\r" acc)))
+                 ((fx= nx 116) (scan-jstr txt (fx+ i 2) n (cons "\t" acc)))
+                 (t (scan-jstr txt (fx+ i 2) n (cons (sub txt (fx+ i 1) (fx+ i 2)) acc)))))))
           (t
            (let ((j (scan-jstr-plain txt (fx+ i 1) n)))
              (scan-jstr txt j n (cons (sub txt i j) acc))))))))
@@ -989,21 +1120,51 @@
   (def- make-v-map ((xs (list str)) (i i64) (m any)) -> any
     (if (null xs) m (make-v-map (cdr xs) (fx+ i 1) (put m i (car xs)))))
 
+  ;; Advances past the end of a JSON array starting at opening '[' (depth 1), respecting strings and escapes.
+  (def- find-json-arr-end ((txt str) (i i64) (n i64) (depth i64) (in-str bool) (esc bool)) -> i64
+    (cond
+      ((or (fx>= i n) (fx<= depth 0)) i)
+      (esc (find-json-arr-end txt (fx+ i 1) n depth in-str nil))
+      (in-str
+       (let ((c (byte txt i)))
+         (cond ((fx= c 92) (find-json-arr-end txt (fx+ i 1) n depth t t))
+               ((fx= c 34) (find-json-arr-end txt (fx+ i 1) n depth nil nil))
+               (t (find-json-arr-end txt (fx+ i 1) n depth t nil)))))
+      (t
+       (let ((c (byte txt i)))
+         (cond ((fx= c 34) (find-json-arr-end txt (fx+ i 1) n depth t nil))
+               ((fx= c 91) (find-json-arr-end txt (fx+ i 1) n (fx+ depth 1) nil nil))
+               ((fx= c 93) (find-json-arr-end txt (fx+ i 1) n (fx- depth 1) nil nil))
+               (t (find-json-arr-end txt (fx+ i 1) n depth nil nil)))))))
+
+  ;; Extracts the raw JSON slice of the "added_tokens": [ ... ] array, or "" if absent.
+  (def- extract-added-slice ((txt str) (n i64)) -> str
+    (let ((ap (string-find txt "\"added_tokens\":" 0)))
+      (if (fx< ap 0)
+        ""
+        (let ((lb (string-find txt "[" (fx+ ap 15))))
+          (if (fx< lb 0)
+            ""
+            (sub txt lb (find-json-arr-end txt (fx+ lb 1) n 1 nil nil)))))))
+
   ;; Loads a HuggingFace Llama-3.1 tokenizer.json into an indexed vocab object in pure Alien.
   (def sd-load-vocab-hf ((path str)) -> (pair sym any) !fs-ro
     (let* ((txt (read-file path))
+           (n (len txt))
            (vp (string-find txt "\"vocab\":" 0)))
       (if (fx< vp 0)
         (cons 'err "sd-load-vocab-hf: missing \"vocab\" section in tokenizer.json")
-        (let* ((br (string-find txt "{" vp))
-               (u2b (build-u2b))
-               (vr (scan-hf-vocab txt (fx+ br 1) (len txt) u2b (map) 0))
-               (rmap (nth 0 vr)) (mx0 (nth 1 vr))
-               (ap (string-find txt "\"added_tokens\":" 0))
-               (ar (if (fx>= ap 0) (scan-added-tokens (sub txt ap vp) 0 mx0 nil) (list mx0 nil)))
-               (v (fx+ (imax mx0 (nth 0 ar)) 1))
-               (eos (if (null (nth 1 ar)) (list 128009 128001) (nth 1 ar))))
-          (cons 'ok (finalize-vocab v rmap eos))))))
+        (let ((br (string-find txt "{" vp)))
+          (if (fx< br 0)
+            (cons 'err "sd-load-vocab-hf: malformed \"vocab\" object in tokenizer.json")
+            (let* ((u2b (build-u2b))
+                   (vr (scan-hf-vocab txt (fx+ br 1) n u2b (map) 0))
+                   (rmap (nth 0 vr)) (mx0 (nth 1 vr))
+                   (aslice (extract-added-slice txt n))
+                   (ar (if (fx> (len aslice) 0) (scan-added-tokens aslice 0 mx0 nil) (list mx0 nil)))
+                   (v (fx+ (imax mx0 (nth 0 ar)) 1))
+                   (eos (if (null (nth 1 ar)) (list 128009 128001) (nth 1 ar))))
+              (cons 'ok (finalize-vocab v rmap eos))))))))
 
   ;; Decodes a list of token ids back into a UTF-8 string using vocab.
   (def sd-decode-tokens ((vocab any) (ids (list i64))) -> str

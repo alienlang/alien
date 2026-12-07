@@ -1,0 +1,257 @@
+;;; tests/ml/m11_w7_bugswarm_r64_test.aln -- BugSwarm R64 ML Wave 7 regression suite
+;;;
+;;; Verifies pure-CPU ML Wave 7 fixes across structured_decode, llama3_tokenizer, openai_server,
+;;; whisper_serve, elastic_ft_8gpu, qwen3_tts_serve, llm_pretrain_4gpu, and qwen3_omni_talker:
+;;;   1. Structured decode JSON-Schema optional/propertyOrder comma grammar & dedup.
+;;;   2. Structured decode regex DoS caps (chained quantifiers & NFA state budget).
+;;;   3. Structured decode escaped backslash/$ anchor handling & string/array schema bounds.
+;;;   4. HF tokenizer.json loader (added_tokens after vocab, 3/4-byte \uXXXX + surrogates, \b/\f, OOB safety).
+;;;   5. OpenAI server json_object RFC 8259 control-char rejection.
+;;;   6. Whisper UTF-8 BPE decoder 4-byte emoji & truncated UTF-8 OOB safety.
+;;;   7. Elastic FT f32 max-diff non-finite (+Inf/NaN) and unaligned-length fail-closed checks.
+;;;   8. Qwen3-TTS standard BPE merge-all semantics & O(1)-stack long pre-tokens.
+;;;   9. Clean compilation alongside escaping effectful closures (pt-comm-only!, tts-prompt-rows, pf-layer!).
+;;;
+;;; Build & run:
+;;;   build/alien --acr -O1 --lib-dir lib --file tests/ml/m11_w7_bugswarm_r64_test.aln --run main
+;;; Prints M11_W7_BUGSWARM_R64_PASSED on success.
+
+(import exp.str :as s)
+(import exp.sh :as sh)
+(import exp.sjson :as j)
+(import exp.ml.structured_decode :as sd)
+(import exp.ml.llama3_tokenizer :as l3t)
+(import exp.ml.openai_server :as oai)
+(import exp.ml.whisper_serve :as wh)
+(import exp.ml.elastic_ft_8gpu :as eft)
+(import exp.ml.qwen3_tts_serve :as tts)
+(import exp.ml.llm_pretrain_4gpu :as pt)
+(import exp.ml.qwen3_omni_talker :as ot)
+
+;; Asserts cond-p is truthy and prints a PASS line, otherwise raises with label.
+(def- check! ((label str) (cond-p bool)) -> bool !io
+  (if cond-p
+    (progn (print (cat "[PASS] " label)) t)
+    (error (cat "FAILED [" label "]"))))
+
+;; Unwraps (ok . v) or raises with label.
+(def- must ((label str) (res (pair sym any))) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "FAILED [" label "]: " (format-sexp res)))))
+
+;; Repeats string s0 n times in O(1) stack.
+(def- rep-str ((s0 str) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (rep-str s0 (fx- n 1) (cons s0 acc))))
+
+;; Section 1: JSON-Schema optional fields, propertyOrder, and duplicate keys.
+(def- test-schema-objects! () -> bool !io
+  (let* ((d-opt2 (must "opt2" (sd/sd-compile-schema
+                                "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"integer\"}}}")))
+         (d-opt3 (must "opt3" (sd/sd-compile-schema
+                                "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"integer\"},\"c\":{\"type\":\"integer\"}}}")))
+         (d-ord (must "ord" (sd/sd-compile-schema
+                              "{\"type\":\"object\",\"propertyOrder\":[\"a\",\"b\"],\"required\":[\"b\"],\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"integer\"}}}")))
+         (d-dup (must "dup" (sd/sd-compile-schema
+                              "{\"type\":\"object\",\"required\":[\"a\",\"a\"],\"properties\":{\"a\":{\"type\":\"integer\"}}}"))))
+    (check! "1a optional-only 2-field object accepts valid JSON & rejects missing/leading commas"
+            (and (sd/sd-dfa-match d-opt2 "{}")
+                 (sd/sd-dfa-match d-opt2 "{\"a\": 1}")
+                 (sd/sd-dfa-match d-opt2 "{\"b\": 2}")
+                 (sd/sd-dfa-match d-opt2 "{\"a\": 1, \"b\": 2}")
+                 (not (sd/sd-dfa-match d-opt2 "{\"a\": 1\"b\": 2}"))
+                 (not (sd/sd-dfa-match d-opt2 "{, \"b\": 2}"))
+                 (not (sd/sd-dfa-match d-opt2 "{\"a\": 1, }"))))
+    (check! "1b optional-only 3-field object handles middle omission with exact commas"
+            (and (sd/sd-dfa-match d-opt3 "{\"a\": 1, \"c\": 3}")
+                 (sd/sd-dfa-match d-opt3 "{\"b\": 2, \"c\": 3}")
+                 (sd/sd-dfa-match d-opt3 "{\"a\": 1, \"b\": 2, \"c\": 3}")
+                 (not (sd/sd-dfa-match d-opt3 "{\"a\": 1\"c\": 3}"))
+                 (not (sd/sd-dfa-match d-opt3 "{\"a\": 1, \"b\": 2\"c\": 3}"))))
+    (check! "1c propertyOrder optional-before-required enforces comma iff optional emitted"
+            (and (sd/sd-dfa-match d-ord "{\"b\": 2}")
+                 (sd/sd-dfa-match d-ord "{\"a\": 1, \"b\": 2}")
+                 (not (sd/sd-dfa-match d-ord "{}"))
+                 (not (sd/sd-dfa-match d-ord "{\"a\": 1}"))
+                 (not (sd/sd-dfa-match d-ord "{\"a\": 1\"b\": 2}"))
+                 (not (sd/sd-dfa-match d-ord "{, \"b\": 2}"))))
+    (check! "1d duplicate required keys deduplicated to single JSON field"
+            (and (sd/sd-dfa-match d-dup "{\"a\": 7}")
+                 (not (sd/sd-dfa-match d-dup "{\"a\": 7, \"a\": 7}"))))))
+
+;; Section 2: Regex DoS limits, anchor escapes, and string/array schema bounds.
+(def- test-regex-and-bounds! () -> bool !io
+  (let* ((r-chain1 (sd/sd-compile-regex "a++++++++++"))
+         (r-chain2 (sd/sd-compile-regex "a{2}{3}"))
+         (r-nested (sd/sd-compile-regex "((a{64}){64})"))
+         (d-bs (must "bs$" (sd/sd-compile-regex "^\\\\$")))
+         (d-dlr (must "esc$" (sd/sd-compile-schema "{\"type\":\"string\",\"pattern\":\"^\\\\$\"}")))
+         (d-dlr2 (must "esc$$" (sd/sd-compile-schema "{\"type\":\"string\",\"pattern\":\"^\\\\$$\"}")))
+         (d-empty-str (must "max0" (sd/sd-compile-schema "{\"type\":\"string\",\"maxLength\":0}")))
+         (r-str-bad (sd/sd-compile-schema "{\"type\":\"string\",\"minLength\":5,\"maxLength\":2}"))
+         (r-str-neg (sd/sd-compile-schema "{\"type\":\"string\",\"minLength\":-1}"))
+         (r-arr-bad1 (sd/sd-compile-schema "{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"minItems\":3,\"maxItems\":0}"))
+         (r-arr-bad2 (sd/sd-compile-schema "{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"minItems\":1,\"maxItems\":-1}"))
+         (r-arr-bad3 (sd/sd-compile-schema "{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"minItems\":-2}"))
+         (d-cf (must "const-f" (sd/sd-compile-schema "{\"const\":false}")))
+         (d-cn (must "const-n" (sd/sd-compile-schema "{\"const\":null}"))))
+    (check! "2a chained quantifiers & nested exponential repetitions fail closed"
+            (and (eq (car r-chain1) 'err)
+                 (eq (car r-chain2) 'err)
+                 (eq (car r-nested) 'err)))
+    (check! "2b escaped backslash before $ and escaped $ in string pattern work accurately"
+            (and (sd/sd-dfa-match d-bs "\\")
+                 (not (sd/sd-dfa-match d-bs "\\$"))
+                 (sd/sd-dfa-match d-dlr "\"$\"")
+                 (not (sd/sd-dfa-match d-dlr "\"\""))
+                 (sd/sd-dfa-match d-dlr2 "\"$\"")))
+    (check! "2c string maxLength=0 compiles to empty string & invalid min/max bounds fail"
+            (and (sd/sd-dfa-match d-empty-str "\"\"")
+                 (not (sd/sd-dfa-match d-empty-str "\"a\""))
+                 (eq (car r-str-bad) 'err)
+                 (eq (car r-str-neg) 'err)))
+    (check! "2d array minItems>maxItems and negative bounds fail closed"
+            (and (eq (car r-arr-bad1) 'err)
+                 (eq (car r-arr-bad2) 'err)
+                 (eq (car r-arr-bad3) 'err)))
+    (check! "2e const false and const null match strictly"
+            (and (sd/sd-dfa-match d-cf "false")
+                 (not (sd/sd-dfa-match d-cf "true"))
+                 (sd/sd-dfa-match d-cn "null")
+                 (not (sd/sd-dfa-match d-cn "false"))))))
+
+;; Section 3: HF tokenizer.json loader (added_tokens ordering, 3/4-byte \uXXXX + surrogates, \b/\f, OOB safety).
+(def- test-hf-tokenizer-json! ((tmp str)) -> bool (!io !fs !fs-ro)
+  (let* ((p-after (cat tmp "/tok_after.json"))
+         (p-uni (cat tmp "/tok_uni.json"))
+         (p-trunc (cat tmp "/tok_trunc.json"))
+         (p-mal (cat tmp "/tok_mal.json"))
+         (_w1 (write-file p-after
+                "{\"model\":{\"vocab\":{\"a\":0,\"b\":1}},\"added_tokens\":[{\"id\":2,\"content\":\"<|eot_id|>\"}],\"extra\":{\"id\":999,\"content\":\"<|eot_id|>\"}}"))
+         (_w2 (write-file p-uni
+                "{\"added_tokens\":[{\"id\":3,\"content\":\"<|eot_id|>\"}],\"model\":{\"vocab\":{\"\\u2019\":0,\"\\b\\f\":1,\"\\uD83D\\uDE00\":2},\"merges\":[]}}"))
+         (_w3 (write-file p-trunc "{\"model\":{\"vocab\":{\"\\"))
+         (_w4 (write-file p-mal "{\"model\":{\"vocab\":123}}"))
+         (sv-after (must "sd-after" (sd/sd-load-vocab-hf p-after)))
+         (lt-after (must "lt-after" (l3t/l3tok-load-hf p-after)))
+         (sv-uni (must "sd-uni" (sd/sd-load-vocab-hf p-uni)))
+         (lt-uni (must "lt-uni" (l3t/l3tok-load-hf p-uni)))
+         (sd-tr (sd/sd-load-vocab-hf p-trunc))
+         (sd-ml (sd/sd-load-vocab-hf p-mal))
+         (e2019 (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 153)))
+         (ebf (cat (bytes-byte 8) (bytes-byte 12)))
+         (eemoji (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128))))
+    (check! "3a added_tokens after vocab parsed strictly within array (no silent drop or bleed)"
+            (and (fx= (get sv-after 'v) 3)
+                 (equal (get sv-after 'eos) (list 2))
+                 (fx= (l3t/l3tok-vocab-size lt-after) 3)
+                 (equal (l3t/l3tok-eos-ids lt-after) (list 2))))
+    (check! "3b \\u2019, \\b\\f, and UTF-16 surrogate pair \\uD83D\\uDE00 decode bit-identically in both loaders"
+            (and (equal (l3t/l3tok-decode-id lt-uni 0) e2019)
+                 (equal (l3t/l3tok-decode-id lt-uni 1) ebf)
+                 (equal (l3t/l3tok-decode-id lt-uni 2) eemoji)
+                 (equal (sd/sd-decode-tokens sv-uni (list 0)) e2019)
+                 (equal (sd/sd-decode-tokens sv-uni (list 1)) ebf)
+                 (equal (sd/sd-decode-tokens sv-uni (list 2)) eemoji)))
+    (check! "3c truncated escape & malformed vocab object never crash OOB"
+            (and (eq (car sd-tr) 'ok)
+                 (eq (car sd-ml) 'err)))))
+
+;; Section 4: OpenAI server json_object regex rejects RFC 8259 control characters.
+(def- test-oai-json-object! () -> bool !io
+  (let* ((dfa (must "oai-json-obj" (sd/sd-compile-regex (oai/oai-json-object-regex))))
+         (good "{\"status\":\"ok\",\"count\":42,\"flag\":true}")
+         (bad-tab (cat "{\"k\":\"" (bytes-byte 9) "\"}"))
+         (bad-nul (cat "{\"k\":\"" (bytes-byte 0) "\"}")))
+    (check! "4a openai_server json_object DFA accepts valid JSON & rejects unescaped TAB/NUL"
+            (and (sd/sd-dfa-match dfa good)
+                 (not (sd/sd-dfa-match dfa bad-tab))
+                 (not (sd/sd-dfa-match dfa bad-nul))))))
+
+;; Section 5: Whisper BPE UTF-8 decoder handles 4-byte emoji/supplementary CJK & 3-byte CJK without OOB.
+(def- test-whisper-utf8! ((tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((wdir (cat tmp "/wh"))
+         (_mk (sh/mkdir-p wdir))
+         (emoji (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 154) (bytes-byte 128)))
+         (supp (cat (bytes-byte 240) (bytes-byte 160) (bytes-byte 128) (bytes-byte 128)))
+         (cjk (cat (bytes-byte 228) (bytes-byte 184) (bytes-byte 173)))
+         (gsp (cat (bytes-byte 196) (bytes-byte 160)))
+         (vjson (cat "{\"a" emoji "\":0,\"" gsp "hi" cjk "\":1,\"" supp "\":2}"))
+         (_w1 (write-file (cat wdir "/vocab.json") vjson))
+         (_w2 (write-file (cat wdir "/added_tokens.json") "{\"<|endoftext|>\":3}"))
+         (tok (must "wh-tok" (wh/wh-load-tokenizer wdir)))
+         (d0 (wh/wh-decode-tokens tok (list 0) t))
+         (d1 (wh/wh-decode-tokens tok (list 1 3) t))
+         (d2 (wh/wh-decode-tokens tok (list 2) t)))
+    (check! "5a Whisper decoder handles 4-byte emoji, 4-byte CJK, 3-byte CJK & GPT-2 space without OOB"
+            (and (equal d0 (cat "a" emoji))
+                 (equal d1 (cat "hi" cjk))
+                 (equal d2 supp)))))
+
+;; Section 6: Elastic FT f32 bytes max-diff non-finite & unaligned length handling.
+(def- test-elastic-ft-diff! () -> bool !io
+  (let* ((pzero (bytes-u32 0))
+         (nzero (bytes-u32 2147483648))
+         (one (bytes-u32 1065353216))
+         (two (bytes-u32 1073741824))
+         (pinf (bytes-u32 2139095040))
+         (ninf (bytes-u32 4286578688))
+         (qnan (bytes-u32 2143289344))
+         (nqnan (bytes-u32 4290772992)))
+    (check! "6a eft-f32-bytes-max-diff detects +Inf vs NaN, +NaN vs -NaN, +Inf vs -Inf & odd lengths"
+            (and (f64= (eft/eft-f32-bytes-max-diff one one) 0.0)
+                 (f64= (eft/eft-f32-bytes-max-diff pzero nzero) 0.0)
+                 (f64= (eft/eft-f32-bytes-max-diff one two) 1.0)
+                 (f64= (eft/eft-f32-bytes-max-diff pinf pinf) 0.0)
+                 (f64> (eft/eft-f32-bytes-max-diff pinf qnan) 1e100)
+                 (f64> (eft/eft-f32-bytes-max-diff qnan nqnan) 1e100)
+                 (f64> (eft/eft-f32-bytes-max-diff pinf ninf) 1e100)
+                 (f64> (eft/eft-f32-bytes-max-diff one qnan) 1e100)
+                 (f64> (eft/eft-f32-bytes-max-diff "12345" "12346") 1e100)))))
+
+;; Section 7: Qwen3-TTS standard BPE merge-all order & O(1)-stack long pre-token encoding.
+(def- test-qwen3-tts-bpe! ((tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((tdir (cat tmp "/tts"))
+         (_mk (sh/mkdir-p tdir))
+         (_w1 (write-file (cat tdir "/vocab.json") "{\"a\":0,\"aa\":1,\"aaa\":2,\"aaaa\":3}"))
+         (_w2 (write-file (cat tdir "/merges.txt") "#version: 0.2\naa a\na a\n"))
+         (tok (must "tts-tok" (tts/tts-load-tokenizer tdir)))
+         (ids4 (tts/tts-encode tok "aaaa"))
+         (long-s (rep-str "a" 2000 nil))
+         (ids-long (tts/tts-encode tok long-s))
+         (cfg (tts/tts-config-tiny))
+         (pr (tts/tts-prompt-rows cfg (list 151644 1 2 10 11 151645 3 151644 1 2) "tiny" "english")))
+    (check! "7a Qwen3-TTS BPE merges all occurrences of lowest-rank pair simultaneously (aaaa -> [aa, aa])"
+            (equal ids4 (list 1 1)))
+    (check! "7b Qwen3-TTS BPE handles 2000-byte pre-token in O(1) stack & tts-prompt-rows compiles cleanly"
+            (and (fx= (length ids-long) 1000)
+                 (fx> (length (car pr)) 0)
+                 (fx= (length (car pr)) (length (cdr pr)))))))
+
+;; Section 8: Escaping effectful closure alongside llm_pretrain_4gpu, qwen3_tts_serve & qwen3_omni_talker.
+(def- invoke-dyn ((f (fn () i64 !io))) -> i64 (!io !dyn)
+  (funcall f))
+
+(def- test-module-dyn-clean! () -> bool (!io !dyn)
+  (let* ((m (pt/model-gpt12l))
+         (ok-m (fx> (pt/model-n-params m) 0))
+         (ok-ot (fx> (ot/otconfig-td (ot/ot-config-tiny)) 0))
+         (ok-d (fx= (invoke-dyn (lambda () (let ((_t (sys-time-ns))) 42))) 42)))
+    (check! "8a llm_pretrain_4gpu, qwen3_tts_serve & qwen3_omni_talker compile & run cleanly with escaping effectful closures"
+            (and ok-m ok-ot ok-d))))
+
+;; Entrypoint running all BugSwarm R64 ML Wave 7 regression tests.
+(def main () -> i64 (!io !fs !fs-ro !exec !try !dyn)
+  (let* ((tmp (cat "/tmp/m11_w7_r64_" (str (sys-time-ns))))
+         (_mk (sh/mkdir-p tmp)))
+    (test-schema-objects!)
+    (test-regex-and-bounds!)
+    (test-hf-tokenizer-json! tmp)
+    (test-oai-json-object!)
+    (test-whisper-utf8! tmp)
+    (test-elastic-ft-diff!)
+    (test-qwen3-tts-bpe! tmp)
+    (test-module-dyn-clean!)
+    (sh/rm-rf tmp)
+    (print "M11_W7_BUGSWARM_R64_PASSED")
+    0))

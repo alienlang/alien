@@ -326,22 +326,32 @@
   (def- byte-syms ((tok TtsTok) (p str) (i i64) (acc (list str))) -> (list str)
     (if (fx>= i (len p)) (reverse acc) (byte-syms tok p (fx+ i 1) (cons (get (ttstok-b2u tok) (byte p i)) acc))))
 
-  ;; Lowest-rank adjacent pair: (rank . index), rank -1 when none merges.
-  (def- best-pair ((tok TtsTok) (xs (list str)) (i i64) (br i64) (bi i64)) -> (pair i64 i64)
-    (if (or (null xs) (null (cdr xs))) (cons br bi)
-      (let ((r (get-or (ttstok-ranks tok) (cat (car xs) " " (car (cdr xs))) -1)))
+  ;; Lowest-rank adjacent pair in xs: (list rank sym-a sym-b), with rank -1 when none merges.
+  (def- best-pair ((tok TtsTok) (xs (list str)) (br i64) (ba str) (bb str)) -> (list any)
+    (if (or (null xs) (null (cdr xs)))
+      (list br ba bb)
+      (let* ((a (car xs)) (b (car (cdr xs)))
+             (r (get-or (ttstok-ranks tok) (cat a " " b) -1)))
         (if (and (fx>= r 0) (or (fx< br 0) (fx< r br)))
-          (best-pair tok (cdr xs) (fx+ i 1) r i)
-          (best-pair tok (cdr xs) (fx+ i 1) br bi)))))
+          (best-pair tok (cdr xs) r a b)
+          (best-pair tok (cdr xs) br ba bb)))))
 
-  ;; Merges the pair at index i.
-  (def- merge-at ((xs (list str)) (i i64)) -> (list str)
-    (if (fx= i 0) (cons (cat (car xs) (car (cdr xs))) (cdr (cdr xs))) (cons (car xs) (merge-at (cdr xs) (fx- i 1)))))
+  ;; Replaces all non-overlapping left-to-right occurrences of (a, b) with merged in O(1) stack.
+  (def- merge-pair-all ((xs (list str)) (a str) (b str) (merged str) (acc (list str))) -> (list str)
+    (cond
+      ((null xs) (reverse acc))
+      ((null (cdr xs)) (reverse (cons (car xs) acc)))
+      ((and (equal (car xs) a) (equal (car (cdr xs)) b))
+       (merge-pair-all (cdr (cdr xs)) a b merged (cons merged acc)))
+      (t (merge-pair-all (cdr xs) a b merged (cons (car xs) acc)))))
 
-  ;; Applies BPE merges until no ranked pair remains.
+  ;; Applies standard priority-ranked BPE merges until no ranked pair remains.
   (def- bpe ((tok TtsTok) (xs (list str))) -> (list str)
-    (let ((bp (best-pair tok xs 0 -1 -1)))
-      (if (fx< (car bp) 0) xs (bpe tok (merge-at xs (cdr bp))))))
+    (let* ((bp (best-pair tok xs -1 "" "")) (rk (nth 0 bp)))
+      (if (fx< rk 0)
+        xs
+        (let ((a (nth 1 bp)) (b (nth 2 bp)))
+          (bpe tok (merge-pair-all xs a b (cat a b) nil))))))
 
   ;; Vocabulary ids of symbols (raising on an unknown symbol).
   (def- sym-ids ((tok TtsTok) (xs (list str)) (acc (list i64))) -> (list i64)
@@ -372,19 +382,19 @@
     (let* ((sp (s/trim speaker)) (lg0 (s/trim language))
            (dia (get-or (ttsconfig-dialect c) sp ""))
            (lg (if (and (or (equal lg0 "chinese") (equal lg0 "auto")) (fx> (len dia) 0)) dia lg0))
-           (g (lambda ((k str)) -> i64 (get (ttsconfig-ids c) k)))
-           (tags (if (equal lg "auto") (list (funcall g "nothink") (funcall g "think_bos") (funcall g "think_eos"))
-                   (list (funcall g "think") (funcall g "think_bos") (get-or (ttsconfig-lang c) lg 0) (funcall g "think_eos"))))
-           (cl (append tags (list (get-or (ttsconfig-spk c) sp 0) (funcall g "codec_pad") (funcall g "codec_bos"))))
+           (idm (ttsconfig-ids c))
+           (tags (if (equal lg "auto") (list (get idm "nothink") (get idm "think_bos") (get idm "think_eos"))
+                   (list (get idm "think") (get idm "think_bos") (get-or (ttsconfig-lang c) lg 0) (get idm "think_eos"))))
+           (cl (append tags (list (get-or (ttsconfig-spk c) sp 0) (get idm "codec_pad") (get idm "codec_bos"))))
            (n (length cl)) (nid (length ids))
            (text (take-n (drop-n ids 3) (fx- nid 8) nil))
            (nt (length text)))
       (if (or (fx< nid 9) (not (has (ttsconfig-spk c) sp)) (and (not (equal lg "auto")) (not (has (ttsconfig-lang c) lg))))
         (error (cat "qwen3_tts: bad prompt (speaker " sp ", language " lg ")"))
-        (cons (append (take-n ids 3 nil) (rep (funcall g "tts_pad") (fx- n 2) nil) (list (funcall g "tts_bos")) text
-                      (list (funcall g "tts_eos") (funcall g "tts_pad")))
-              (append (rep -1 3 nil) (take-n cl (fx- n 1) nil) (rep (funcall g "codec_pad") (fx+ nt 1) nil)
-                      (list (funcall g "codec_bos")))))))
+        (cons (append (take-n ids 3 nil) (rep (get idm "tts_pad") (fx- n 2) nil) (list (get idm "tts_bos")) text
+                      (list (get idm "tts_eos") (get idm "tts_pad")))
+              (append (rep -1 3 nil) (take-n cl (fx- n 1) nil) (rep (get idm "codec_pad") (fx+ nt 1) nil)
+                      (list (get idm "codec_bos")))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Model weights (talker/code predictor BF16, codec decoder FP32)
