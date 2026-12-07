@@ -896,9 +896,9 @@ static const char *rt_bulk_copy(RtState *st, RtBulkBatch *b, uint8_t *buf, bool 
     if (device_only && upload && b->size <= RT_BULK_INLINE && st->cu.stream && rt_bulk_ring_prepare(st)) {
         bool queued = false;
         CUresult r = rt_bulk_small_async(st, b, buf, &queued);
-        /* Once the client has created user streams, another stream may read the tensors next with no
-         * ordering against this one: keep the joined contract there (one sync, still no staging).
-         * Internal copy streams (h2d_stream/d2h_stream) do not force small uploads to sync. */
+        /* Once any client-visible stream feature exists (user streams, events, comm collectives), another
+         * stream may read the tensors next with no ordering against this one: keep the joined contract there
+         * (one sync, still no staging). Internal copy streams (h2d_stream/d2h_stream) do not force a sync. */
         if (r == CUDA_SUCCESS && (!st->has_user_streams || !queued || rt_cuda_sync(st) == CUDA_SUCCESS)) {
             if (queued && !st->has_user_streams) rt_bulk_note_queued(st, b);
             return NULL;
