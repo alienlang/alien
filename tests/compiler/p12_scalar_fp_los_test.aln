@@ -255,11 +255,47 @@
     ((equal x (car xs)) t)
     (t (str-mem-p x (cdr xs)))))
 
-;; Scans user `xfn_*` disassembly lines and returns `#(pxor-cvt pxor-sqrt ucom-jae ucom-jb pool-loads uniq-targets)`.
+;; Value of the lowercase hex digits of `s` from `i`, or -1 at the first other byte.
+(def- hex-val ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s))
+    acc
+    (let* ((c (byte s i))
+           (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48)) ((and (fx>= c 97) (fx<= c 102)) (fx- c 87)) (t -1))))
+      (if (fx< d 0) -1 (hex-val s (fx+ i 1) (fx+ (fx* acc 16) d))))))
+
+;; Hex text of a section from `objdump -s` rows ` ADDR w0 w1 w2 w3  ascii` (16 bytes each, the four groups in a fixed
+;; 35-column field), or nil unless every row starts where the previous one ended, from address 0.
+(def- dump-hex ((lines (list str)) (next i64) (acc (list str))) -> (? str)
+  (if (null lines)
+    (string-join (reverse acc) "")
+    (let* ((ln (car lines))
+           (sp (if (and (fx> (len ln) 6) (fx= (byte ln 0) 32)) (string-find ln " " 1) -1))
+           (addr (if (fx> sp 1) (hex-val (sub ln 1 sp) 0 0) -1))
+           (e (if (fx< (len ln) (fx+ sp 36)) (len ln) (fx+ sp 36))))
+      (cond
+        ((fx< addr 0) (dump-hex (cdr lines) next acc))
+        ((not (fx= addr next)) nil)
+        (t (dump-hex (cdr lines) (fx+ next 16) (cons (s/replace-all (sub ln (fx+ sp 1) e) " " "") acc)))))))
+
+;; The 16 bytes (32 hex digits) a RIP-relative `movdqu` with PC32 reloc target `.data+0xOFF` loads (OFF + 4), or "".
+(def- pool-val ((hx str) (tgt str)) -> str
+  (let* ((p (string-find tgt "+0x" 0))
+         (off (if (fx< p 0) -1 (hex-val (sub tgt (fx+ p 3) (len tgt)) 0 0)))
+         (b (fx* (fx+ off 4) 2)))
+    (if (or (fx< off 0) (fx> (fx+ b 32) (len hx))) "" (sub hx b (fx+ b 32)))))
+
+;; Number of distinct non-empty 16-byte values the pool targets `ts` load (`acc` holds the values seen so far).
+(def- distinct-pool-vals ((hx str) (ts (list str)) (acc (list str))) -> i64
+  (if (null ts)
+    (len acc)
+    (let ((v (pool-val hx (car ts))))
+      (distinct-pool-vals hx (cdr ts) (if (or (equal v "") (str-mem-p v acc)) acc (cons v acc))))))
+
+;; Scans user `xfn_*` disassembly lines and returns `#(pxor-cvt pxor-sqrt ucom-jae ucom-jb pool-loads uniq-target-list)`.
 (def- scan-xfn-disasm ((lines (list str)) (p2 str) (p1m str) (p1o str) (want-rel bool)
                        (pc i64) (ps i64) (uj i64) (ub i64) (pl i64) (ut (list str))) -> (vec any)
   (if (null lines)
-    (vec pc ps uj ub pl (len ut))
+    (vec pc ps uj ub pl ut)
     (let* ((ln (car lines))
            (ins (parse-ins-line ln)))
       (if (null ins)
@@ -327,6 +363,7 @@
     (if (or (null objdump) (null nm-bin))
       (progn (print "[SKIP] disasm/pool checks: objdump or nm not found") f0)
       (let* ((dis (at (sh/exec-cmd (list objdump "-d" "-r" "-M" "intel" obj-x64) "") 1))
+             (hx (dump-hex (s/split-lines (at (sh/exec-cmd (list objdump "-s" "-j" ".data" obj-x64) "") 1)) 0 nil))
              (nma (at (sh/exec-cmd (list nm-bin obj-a64) "") 1))
              (xlines (extract-xfn-lines (s/split-lines dis) nil nil))
              (st (scan-xfn-disasm xlines "" "" "" nil 0 0 0 0 0 nil))
@@ -335,7 +372,8 @@
              (n-ucom-jae (at st 2))
              (n-ucom-jb (at st 3))
              (n-pl (at st 4))
-             (n-ut (at st 5))
+             (n-ut (len (at st 5)))
+             (n-uv (if (null hx) 0 (distinct-pool-vals hx (at st 5) nil)))
              (n-a64-dfk (count-substr nma "xba_dfk_" 0 0))
              (f1 (fx+ f0 (report (fx> n-pxor-cvt 0)
                            (cat "user xfn_* disasm: adjacent pxor+cvtsi2sd pairs (" (str n-pxor-cvt) ")")
@@ -346,9 +384,10 @@
              (f3 (fx+ f2 (report (and (fx> n-ucom-jae 0) (fx>= (fx+ n-ucom-jae n-ucom-jb) 3))
                            (cat "user xfn_* disasm: ucomisd+jne+jae=" (str n-ucom-jae) " jne+jb=" (str n-ucom-jb))
                            (cat "jae=" (str n-ucom-jae) " jb=" (str n-ucom-jb)))))
-             (f4 (fx+ f3 (report (and (fx> n-pl n-ut) (fx> n-ut 0) (fx<= n-ut 16))
-                           (cat "user xfn_* FP pool dedup: " (str n-pl) " movdqu loads -> " (str n-ut) " unique slots")
-                           (cat "loads=" (str n-pl) " uniq=" (str n-ut))))))
+             (f4 (fx+ f3 (report (and (fx> n-pl n-ut) (fx> n-ut 0) (fx= n-uv n-ut))
+                           (cat "user xfn_* FP pool dedup: " (str n-pl) " movdqu loads -> " (str n-ut)
+                                " unique slots, each a distinct 16 B value")
+                           (cat "loads=" (str n-pl) " uniq=" (str n-ut) " distinct-values=" (str n-uv))))))
         (fx+ f4 (report (and (fx> n-a64-dfk 0) (fx<= n-a64-dfk 8))
                   (cat "AArch64 FP pool deduplication (xba_dfk_=" (str n-a64-dfk) " <= 8)")
                   (cat "xba_dfk_=" (str n-a64-dfk))))))))
