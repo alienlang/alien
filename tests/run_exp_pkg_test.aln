@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|dist_copula|pgm|survival|econ|combopt|netflow|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|fem|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|fvm_euler|fdtd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|prox_opt|spatial|geodesy|milp|orbital|ssm|ecc|pcloud] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|dist_copula|pgm|survival|econ|combopt|netflow|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|fem|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|fdtd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|prox_opt|spatial|geodesy|milp|orbital|ssm|ecc|pcloud] ...
 ;;;   orbital Pure Kepler, Lambert and zonal dynamics oracles; SHA-256 parity and 51,200 edge trials per heap mode.
 ;;;   pgm     Exact HMM/CRF/tree and elimination oracles, SHA-256 parity, and 52,224 edge trials per heap mode.
 ;;;   (default: all)
@@ -13,6 +13,7 @@
 ;;;   spectral_pde Fourier PDE soliton/vortex oracles, raw-field SHA-256 parity, extreme-scale regressions, and 56,000 bounded edge trials per heap mode.
 ;;;   cone  Strict LP/QP/SOCP certificates, SHA-256 transcript parity, and 51,200 malformed inputs per mode.
 ;;;   stoch Pure Itô SDE (Euler-Maruyama, Milstein, Platen SRK, pmap-vec ensembles) and Gillespie/Gibson-Bruck/Tau-Leaping SSA oracles, SHA-256 parity across all targets, and 60,000 wide-int/edge/absorbing trials at -O2/GC64K.
+;;;   interp_rbf Strict splines, tensor derivatives, RBF and bounded SHA-256/edge checks.
 ;;;   cheb Pure spectral math oracles, transcript parity, R74 sub-16 degree budgets, and 50,000 bounded rejections per mode.
 ;;;   fvm_euler  Pure compressible Euler and shallow-water oracles, mode/ISA/strip parity, and 56,000 validation trials.
 ;;;   cfd   Strict LBM and MAC flow oracles, SHA-256 target/core parity, and 56k bounded validation trials.
@@ -5051,6 +5052,33 @@
         (run-peak-live-case (append cmd (list "--gc-size" "65536")) "exp_nurbs 64,000 trials -O2 GC64K" "main" marker limits))
       (progn (print "[FAIL] exp_nurbs edge build") (cons (car tally) (fx+ (cdr tally) 1))))))
 
+;; Checks strict builds, hidden constructors, exact oracle parity and both bounded edge modes.
+(def- run-interp-rbf ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (->> tally
+    (run-catalog-count repo-dir)
+    (run-pdf-compiles repo-dir alien tmp-dir (list "interp_spline" "interp_nd" "interp_rbf"))
+    (run-reject-check repo-dir alien tmp-dir "interp-private-limits.aln" "interpolation policy constructor is private"
+      "(import exp.interp_spline :as s)\n(def main () (s/make-interplimits 33554433))\n" "not exported")
+    (run-reject-check repo-dir alien tmp-dir "interp-private-model.aln" "RBF model constructor is private"
+      "(import exp.interp_rbf :as b)\n(def main () (b/make-interprbf nil 1 2 1.0 1 nil nil nil nil))\n" "not exported")
+    (transcript-parity repo-dir alien tmp-dir "exp_interp_rbf" "tests/exp_interp_rbf_test.aln")
+    (transcript-parity repo-dir alien tmp-dir "exp_interp_rbf_scale" "tests/exp_interp_rbf_scale_test.aln")
+    (run-interp-edge repo-dir alien tmp-dir)))
+
+;; Caps whole-process RSS and live heap; malformed cases never run inside an exception catcher.
+(def- run-interp-edge ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir "interp-edge")) (timer (sh/find-gnu-time))
+         (marker "INTERP_EDGE_OK trials=57600 rejected=48000 finite=9600 raises=0 ALL_TESTS_PASSED")
+         (limits (mem-limits 16777216 134217728 (if (null timer) 0 65536)))
+         (cmd (if (null timer) (list bin)
+                (list timer "-f" "VMHWM_KB=%M" "/bin/sh" "-c" "\"$@\"; rc=$?; exit \"$rc\"" "_" bin))))
+    (if (null timer) (print "[SKIP] interpolation peak RSS: GNU time not found") nil)
+    (if (transcript-build repo-dir alien (list "-O2") "tests/exp_interp_rbf_edge_test.aln" bin)
+      (->> tally
+        (run-peak-live-case cmd "interpolation 57,600 trials -O2" "main" marker limits)
+        (run-peak-live-case (append cmd (list "--gc-size" "65536")) "interpolation 57,600 trials GC64K" "main" marker limits))
+      (progn (print "[FAIL] interpolation edge build") (cons (car tally) (fx+ (cdr tally) 1))))))
+
 ;; Runs the review suite with gradual callers so it can intentionally forge private records.
 (def- run-multigrid-review ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (let* ((suite "tests/exp_multigrid_review_test.aln") (marker "MULTIGRID_REVIEW_OK H1 H2 H3 H4 M1")
@@ -5281,7 +5309,8 @@
          (ssm (if (or all-p (equal section "ssm")) (run-ssm repo-dir alien tmp-dir geo2) geo2))
          (t58sig (if (or all-p (equal section "sig_stats")) (run-sig-stats repo-dir alien tmp-dir ssm) ssm))
          (t58surv (if (or all-p (equal section "survival")) (run-survival repo-dir alien tmp-dir t58sig) t58sig))
-         (t58a (if (or all-p (equal section "cheb")) (run-cheb repo-dir alien tmp-dir t58surv) t58surv))
+         (ti (if (or all-p (equal section "interp_rbf")) (run-interp-rbf repo-dir alien tmp-dir t58surv) t58surv))
+         (t58a (if (or all-p (equal section "cheb")) (run-cheb repo-dir alien tmp-dir ti) ti))
          (t58pde (if (or all-p (equal section "spectral_pde")) (run-spectral-pde repo-dir alien tmp-dir t58a) t58a))
          (t58b (if (or all-p (equal section "combopt")) (run-combopt repo-dir alien tmp-dir t58pde) t58pde))
          (t58m (if (or all-p (equal section "milp")) (run-milp repo-dir alien tmp-dir t58b) t58b))
@@ -5639,7 +5668,7 @@
 
 ;; Valid CLI section names accepted by run_exp_pkg_test.aln.
 (def valid-sections ()
-  (list "ssm" "ecc" "geodesy" "survival" "econ" "prox_opt" "ot" "all" "pkg" "fs" "pure" "cfd" "fvm_euler" "fdtd" "control" "nurbs" "spice" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
+  (list "interp_rbf" "ssm" "ecc" "geodesy" "survival" "econ" "prox_opt" "ot" "all" "pkg" "fs" "pure" "cfd" "fvm_euler" "fdtd" "control" "nurbs" "spice" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
@@ -5722,7 +5751,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|dist_copula|pgm|survival|econ|sig_stats|combopt|netflow|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|fvm_euler|fdtd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy|milp|orbital|ssm] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|dist_copula|pgm|survival|econ|sig_stats|combopt|netflow|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|fdtd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy|milp|orbital|ssm] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
