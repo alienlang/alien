@@ -101,9 +101,12 @@
   (def oldest ((idx (map str any))) -> str
     (let ((q (get idx "cevq"))) (if (null q) "" (cat "c" (str (car q))))))
 
-  ;; Delete only the head selected by `oldest`; it cannot have any valid descendants.
+  ;; Evict only the canonical queue head. An invalid request drops the cache without deleting a slot.
   (def evict-slot ((st (map str any)) (idx (map str any)) (cid str)) -> (map str any)
-    (stamp (put st "caps" (del (get st "caps") cid)) (put idx "cevq" (cdr (get idx "cevq")))))
+    (let ((q (get idx "cevq")))
+      (if (and (pairp q) (equal cid (cat "c" (str (car q)))))
+        (stamp (put st "caps" (del (get st "caps") cid)) (put idx "cevq" (cdr q)))
+        (stamp st nil))))
 
   ;; Publish a newly issued slot. An out-of-order parent supplied by a low-level caller
   ;; disables the index: minting that future id could otherwise revive earlier descendants.

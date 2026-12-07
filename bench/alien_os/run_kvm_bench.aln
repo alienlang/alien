@@ -37,7 +37,7 @@
         (error (cat "benchmark subprocess exited " (str (at r 0))))))))
 
 ;; Emits the Typed Alien-S syscall handlers with the currently assembled compiler in build `mode`
-;; ("inline-opt" by default, "plain" for the un-inlined baseline), returning the image path.
+;; ("inline-opt-align64" by default, "plain" for the un-inlined baseline), returning the image path.
 (def- build-aos ((work str) (mode str)) -> str (!fs-ro !fs !exec !io)
   (let* ((src (cat work "/emit.aln"))
          (driver (cat work "/emit"))
@@ -297,7 +297,7 @@
   (!fs-ro !fs !exec !io)
   (let* ((gcc (or (sh/which "gcc") "gcc"))
          (vmm (cat work "/kvm_os_bench"))
-         (aos (build-aos work "inline-opt"))
+         (aos (build-aos work "inline-opt-align64"))
          (baseline (if (equal baseline "plain") (build-plain work) baseline))
          (_ (run 300 (list gcc "-std=gnu11" "-O3" "-Wall" "-Wextra" "-Werror" "-no-pie" "-fno-stack-protector"
                            "bench/alien_os/kvm/kvm_os_bench.c" "-o" vmm)))

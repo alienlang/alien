@@ -1270,6 +1270,7 @@ int main(int argc, char **argv) {
     for (int w = 0; w < W_COUNT; ++w) {
         int64_t wn = n / wl_arms[w].div;
         if (!wl_on(w)) continue;
+        fprintf(stderr, "  warmup %s (%" PRId64 " iterations/arm)\n", wl_names[w], wn);
         for (int k = 0; k < wl_arms[w].n; ++k) {
             const Arm *a = &wl_arms[w].a[k];
             if (!arm_ok(a, kvm_ok)) continue;
@@ -1288,6 +1289,8 @@ int main(int argc, char **argv) {
         for (int w = 0; w < W_COUNT; ++w) {
             int64_t wn = n / wl_arms[w].div;
             if (!wl_on(w)) continue;
+            fprintf(stderr, "  round %d/%d guest/SIP %s (%" PRId64 " iterations/arm)\n",
+                    round + 1, rounds, wl_names[w], wn);
             for (int j = 0; j < wl_arms[w].n; ++j) {
                 const Arm *a = &wl_arms[w].a[(j + round) % wl_arms[w].n];
                 if (!arm_ok(a, kvm_ok)) continue;
@@ -1306,6 +1309,8 @@ int main(int argc, char **argv) {
                 continue;
             int64_t ln = n / linux_arms[l].div;
             if (ln < 1) ln = 1;
+            fprintf(stderr, "  round %d/%d Linux %s/%s (%" PRId64 " iterations)\n",
+                    round + 1, rounds, linux_arms[l].workload, linux_arms[l].name, ln);
             Result r;
             const char *why = NULL;
             if (linux_run(l, ln, cpu0, cpu1, &r, &why)) {

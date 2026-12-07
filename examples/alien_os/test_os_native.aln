@@ -3,6 +3,7 @@
 
 (import os_kernel :as k)
 (import os_shell :as sh)
+(import os_snapshot :as wire)
 
 ;; Fail loudly with diagnostic message when assertion `cond-p` is false.
 (def- assert-true ((cond-p bool) (msg str)) -> bool
@@ -49,9 +50,96 @@
          (r-ws (sh/os-exec-cmd st "cat\t/etc/motd\nsandbox")))
     (assert-true (contains-p (at r-ws 1) "Welcome to AlienOS") "whitespace split handles tab/newline")))
 
+;; Verify ERR_DOMAIN precedence on nonexistent domains without mutating kernel state or audit logs.
+(def- test-domain-precedence () -> bool
+  (let* ((st (k/os-boot))
+         (r-fr-live (k/os-frame-read st "ghost" "f2"))
+         (_ (assert-true (and (starts-p (at r-fr-live 1) "ERR_DOMAIN:") (equal (at r-fr-live 0) st)) "os-frame-read unknown dom on live frame"))
+         (r-fr-miss (k/os-frame-read st "ghost" "f999"))
+         (_ (assert-true (and (starts-p (at r-fr-miss 1) "ERR_DOMAIN:") (equal (at r-fr-miss 0) st)) "os-frame-read ERR_DOMAIN beats ERR_FRAME"))
+         (r-fsr-ok (k/os-fs-read st "ghost" "/etc/motd"))
+         (_ (assert-true (and (starts-p (at r-fsr-ok 1) "ERR_DOMAIN:") (equal (at r-fsr-ok 0) st)) "os-fs-read unknown dom on existing file"))
+         (r-fsr-no (k/os-fs-read st "ghost" "/no/such"))
+         (_ (assert-true (and (starts-p (at r-fsr-no 1) "ERR_DOMAIN:") (equal (at r-fsr-no 0) st)) "os-fs-read unknown dom on missing file"))
+         (r-fsw (k/os-fs-write st "ghost" "/tmp/pwn" "x"))
+         (_ (assert-true (and (starts-p (at r-fsw 1) "ERR_DOMAIN:") (equal (at r-fsw 0) st)) "os-fs-write unknown dom rejected"))
+         ;; Verify through shell command & effect wrapper as well
+         (sh-fr (sh/os-exec-cmd st "read-frame ghost f999"))
+         (_ (assert-true (and (starts-p (at sh-fr 1) "ERR_DOMAIN:") (equal (at sh-fr 0) st)) "shell read-frame unknown dom"))
+         (sh-cat (sh/os-exec-cmd st "cat /etc/motd ghost"))
+         (_ (assert-true (and (starts-p (at sh-cat 1) "ERR_DOMAIN:") (equal (at sh-cat 0) st)) "shell cat unknown dom"))
+         (sh-wr (sh/os-exec-cmd-fx st "write /tmp/pwn ghost payload"))
+         (_ (assert-true (and (starts-p (at sh-wr 1) "ERR_DOMAIN:") (equal (at sh-wr 0) st) (fx= (len (at sh-wr 2)) 0)) "shell write unknown dom"))
+         ;; Known domains retain their existing frame/capability error semantics
+         (r-known-miss (k/os-frame-read st "shell" "f999"))
+         (_ (assert-true (and (starts-p (at r-known-miss 1) "ERR_FRAME:") (equal (at r-known-miss 0) st)) "known dom unknown frame"))
+         (r-known-perm (k/os-frame-read st "sandbox" "f2"))
+         (_ (assert-true (starts-p (at r-known-perm 1) "TRAP ERR_PERM:") "known dom unauthorized frame"))
+         (r-known-fs (k/os-fs-read st "nic" "/etc/motd")))
+    (assert-true (starts-p (at r-known-fs 1) "ERR_CAP_DENIED:") "known dom lacking fs cap")))
+
+;; Verify demo transfer -> sender crash/destroy -> read precedence and snapshot invariants.
+(def- test-transfer-destroy-precedence () -> bool
+  (let* ((st0 (k/os-boot))
+         (_ (assert-true (wire/os-valid-snapshot-p st0) "boot snapshot valid"))
+         (mv (k/os-ipc-send-move st0 "shell" "ramfs" "f2"))
+         (st1 (at mv 0))
+         (_ (assert-true (and (starts-p (at mv 1) "IPC MOVE #1") (wire/os-valid-snapshot-p st1)) "transfer shell->ramfs valid"))
+         ;; 1. Published demo lifecycle: crash sender -> snapshot stays valid, tombstone traps ERR_MOVED
+         (cr-s (k/os-crash-domain st1 "shell"))
+         (st2 (at cr-s 0))
+         (_ (assert-true (and (starts-p (at cr-s 1) "CRASH+RECOVERY OK: shell") (wire/os-valid-snapshot-p st2)) "sender crash preserves valid snapshot"))
+         (rd-rx (k/os-frame-read st2 "ramfs" "f2"))
+         (_ (assert-true (and (starts-p (at rd-rx 1) "READ OK") (equal (at rd-rx 0) st2)) "receiver keeps frame after sender crash"))
+         (rd-tx (k/os-frame-read st2 "shell" "f2"))
+         (_ (assert-true (and (starts-p (at rd-tx 1) "TRAP ERR_MOVED:") (wire/os-valid-snapshot-p (at rd-tx 0))) "crashed/restarted sender still traps ERR_MOVED"))
+         (rd-fs (k/os-fs-read st2 "shell" "/etc/motd"))
+         (_ (assert-true (starts-p (at rd-fs 1) "ERR_CAP_DENIED:") "crashed sender loses RamFS cap"))
+         (cr-r (k/os-crash-domain st2 "ramfs"))
+         (st3 (at cr-r 0))
+         (_ (assert-true (wire/os-valid-snapshot-p st3) "receiver crash preserves valid snapshot"))
+         (_ (assert-true (starts-p (at (k/os-frame-read st3 "shell" "f2") 1) "TRAP ERR_MOVED:") "prior sender tombstone survives receiver reclaim"))
+         (_ (assert-true (starts-p (at (k/os-frame-read st3 "ramfs" "f2") 1) "TRAP ERR_MOVED:") "reclaimed owner traps ERR_MOVED"))
+         (_ (assert-true (starts-p (at (k/os-frame-read st3 "kernel" "f2") 1) "TRAP ERR_PERM:") "kernel custody not directly mapped"))
+         ;; 2. Synthetic destroyed sender (deleted from domains): wire rejects, ERR_DOMAIN beats ERR_MOVED with no audit push
+         (st-del (put st1 "domains" (del (get st1 "domains") "shell")))
+         (_ (assert-true (not (wire/os-valid-snapshot-p st-del)) "deleted domain snapshot fails closed"))
+         (r-del-rd (k/os-frame-read st-del "shell" "f2"))
+         (_ (assert-true (and (starts-p (at r-del-rd 1) "ERR_DOMAIN:") (equal (at r-del-rd 0) st-del)) "deleted sender read: ERR_DOMAIN beats ERR_MOVED, no audit"))
+         (r-del-mv (k/os-ipc-send-move st-del "shell" "ramfs" "f2"))
+         (_ (assert-true (and (starts-p (at r-del-mv 1) "ERR_DOMAIN:") (equal (at r-del-mv 0) st-del)) "deleted sender send: ERR_DOMAIN, no audit"))
+         (r-del-fs (k/os-fs-read st-del "shell" "/etc/motd"))
+         (_ (assert-true (and (starts-p (at r-del-fs 1) "ERR_DOMAIN:") (equal (at r-del-fs 0) st-del)) "deleted sender fs-read: ERR_DOMAIN, no audit"))
+         (r-del-rx (k/os-frame-read st-del "ramfs" "f2"))
+         (_ (assert-true (and (starts-p (at r-del-rx 1) "READ OK") (equal (at r-del-rx 0) st-del)) "live receiver still reads on deleted-sender state"))
+         ;; 3. Synthetic non-running sender/owner (status=destroyed): wire rejects, ERR_DOMAIN beats ERR_MOVED/READ OK with no audit push
+         (dead-sh (put (get (get st1 "domains") "shell") "status" "destroyed"))
+         (st-dead-s (put st1 "domains" (put (get st1 "domains") "shell" dead-sh)))
+         (_ (assert-true (not (wire/os-valid-snapshot-p st-dead-s)) "non-running sender snapshot fails closed"))
+         (r-ds-rd (k/os-frame-read st-dead-s "shell" "f2"))
+         (_ (assert-true (and (starts-p (at r-ds-rd 1) "ERR_DOMAIN:") (equal (at r-ds-rd 0) st-dead-s)) "non-running sender read: ERR_DOMAIN beats ERR_MOVED, no audit"))
+         (r-ds-fs (k/os-fs-read st-dead-s "shell" "/etc/motd"))
+         (_ (assert-true (and (starts-p (at r-ds-fs 1) "ERR_DOMAIN:") (equal (at r-ds-fs 0) st-dead-s)) "non-running sender fs-read: ERR_DOMAIN, no audit"))
+         (r-ds-fw (k/os-fs-write st-dead-s "shell" "/tmp/p" "x"))
+         (_ (assert-true (and (starts-p (at r-ds-fw 1) "ERR_DOMAIN:") (equal (at r-ds-fw 0) st-dead-s)) "non-running sender fs-write: ERR_DOMAIN, no audit"))
+         (r-ds-al (k/os-frame-alloc st-dead-s "shell" "x" "y"))
+         (_ (assert-true (and (starts-p (at r-ds-al 1) "ERR_DOMAIN:") (equal (at r-ds-al 0) st-dead-s)) "non-running sender alloc: ERR_DOMAIN, no audit"))
+         (r-ds-mv (k/os-ipc-send-move st-dead-s "shell" "ramfs" "f2"))
+         (_ (assert-true (and (starts-p (at r-ds-mv 1) "ERR_DOMAIN:") (equal (at r-ds-mv 0) st-dead-s)) "non-running sender send: ERR_DOMAIN, no audit"))
+         (r-ds-gr (k/os-cap-derive st-dead-s "c1" "shell" 1))
+         (_ (assert-true (and (starts-p (at r-ds-gr 1) "ERR_DOMAIN:") (equal (at r-ds-gr 0) st-dead-s)) "non-running grant target: ERR_DOMAIN, no audit"))
+         (r-ds-cr (k/os-crash-domain st-dead-s "shell"))
+         (_ (assert-true (and (starts-p (at r-ds-cr 1) "ERR_DOMAIN:") (equal (at r-ds-cr 0) st-dead-s)) "non-running crash target: ERR_DOMAIN, no audit"))
+         (dead-rx (put (get (get st1 "domains") "ramfs") "status" "destroyed"))
+         (st-dead-r (put st1 "domains" (put (get st1 "domains") "ramfs" dead-rx)))
+         (r-dr-rd (k/os-frame-read st-dead-r "ramfs" "f2")))
+    (assert-true (and (starts-p (at r-dr-rd 1) "ERR_DOMAIN:") (equal (at r-dr-rd 0) st-dead-r)) "non-running owner read: ERR_DOMAIN beats READ OK, no audit")))
+
 ;; Run all pure AlienOS kernel and shell invariant assertions natively.
 (def xa-cli-main () -> i64 !io
   (test-shell-validation)
+  (test-domain-precedence)
+  (test-transfer-destroy-precedence)
   (let* ((st0 (k/os-boot))
          ;; 1. Sandbox read allowed, sandbox write denied by capability table
          (r-cat (sh/os-exec-cmd st0 "cat /etc/motd sandbox"))
