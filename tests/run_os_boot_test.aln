@@ -1502,17 +1502,191 @@
          (_ (write-file disk (zero-bytes 131072))))
     (equal (run-kvm-script vmm elf-path disk (cat work "/alienfs-full.script") "AlienFS paged listing" steps nil) "ok")))
 
+;; Splice replacement bytes into buf starting at byte offset off without changing total length.
+(def- patch-bytes ((buf str) (off i64) (rep str)) -> str
+  (cat (sub buf 0 off) rep (sub buf (fx+ off (len rep)) (len buf))))
+
+;; Build a 512-byte sector with a valid CRC-32 over raw payload bytes (including optional nonzero padding).
+(def- fs-raw-sector ((payload str)) -> str
+  (let ((crc (ieee-crc-loop payload 0 4294967295)))
+    (cat payload (bytes-u32 crc))))
+
+;; Check that an invalid AlienFS image fails closed without modifying any disk bytes.
+(def- fs-reject-image ((vmm str) (elf-path str) (disk str) (script str) (label str) (img str))
+  -> bool (!fs-ro !fs !io !exec)
+  (let ((steps (list (cons "fs-status" "fs unavailable\n")
+                     (cons "fs-put repair not-authorized" "error: filesystem status=-19\n")
+                     (cons "halt" "halt\n"))))
+    (write-file disk img)
+    (fs-boot vmm elf-path disk script label steps img)))
+
+;; Verify torn superblock edge cases, foreign-media rejection, torn log headers/payloads, holes, and bad records.
+(def- run-fs-torn-variants ((vmm str) (elf-path str) (disk str) (script str)) -> bool (!fs-ro !fs !io !exec)
+  (let* ((base (zero-bytes (* 128 512)))
+         (super (fs-super))
+         (foreign (cat base "EXT4-FOREIGN" (zero-bytes (- (* 128 512) 12))))
+         (bad-empty-crc (fs-flip-byte (cat base super (zero-bytes (* 127 512))) (+ (* 128 512) 508)))
+         (torn-crc-only (cat base (zero-bytes 508) (sub super 508 512) (zero-bytes (* 127 512))))
+         (torn-super-with-log (cat base (sub super 0 8) (zero-bytes 504)
+                                   (fs-record 1 1 "stray" "log" nil) (zero-bytes (* 126 512))))
+         (hdr-torn (cat (fs-disk-prefix) "AFR1" (bytes-u32 4) (zero-bytes (- 131072 (+ (len (fs-disk-prefix)) 8)))))
+         (pay-torn (patch-bytes (fs-disk (fs-record 4 1 "ghost" "partial" nil))
+                                (+ (* 132 512) 508) (zero-bytes 4)))
+         (repaired (fs-disk (fs-record 4 1 "after" "ok" nil)))
+         (hole-after-empty (cat base super (fs-record 1 1 "a" "1" nil) (zero-bytes 512)
+                                (fs-record 3 1 "b" "2" nil) (zero-bytes (* 124 512))))
+         (hole-after-torn (cat (fs-disk-prefix) (fs-record 4 1 "ghost" "torn" t)
+                               (fs-record 5 1 "after" "hole" nil) (zero-bytes (* 122 512))))
+         (bad-op (fs-disk (fs-record 4 3 "badop" "x" nil)))
+         (del-val (fs-disk (fs-record 4 2 "alpha" "nonzero" nil)))
+         (del-miss (fs-disk (fs-record 4 2 "missing" "" nil)))
+         (bad-key (fs-disk (fs-record 4 1 "bad/key" "x" nil)))
+         (bad-pad (fs-disk (fs-raw-sector (patch-bytes (sub (fs-record 4 1 "pad" "x" nil) 0 508) 400 "Z")))))
+    (and (fs-reject-image vmm elf-path disk script "AlienFS rejects foreign superblock" foreign)
+         (fs-reject-image vmm elf-path disk script "AlienFS rejects corrupt empty superblock CRC" bad-empty-crc)
+         (fs-reject-image vmm elf-path disk script "AlienFS rejects torn superblock with non-empty log" torn-super-with-log)
+         (progn
+           (write-file disk torn-crc-only)
+           (fs-boot vmm elf-path disk script "AlienFS recovers CRC-only torn superblock"
+             (list (cons "fs-status" "fs ready: recovered torn superblock\n") (cons "fs-ls" "fs-ls:\n")
+                   (cons "halt" "halt\n")) torn-crc-only))
+         (progn
+           (write-file disk hdr-torn)
+           (fs-boot vmm elf-path disk script "AlienFS recovers torn log header"
+             (list (cons "fs-status" "fs ready: recovered torn tail\n")
+                   (cons "fs-put after ok" "fs-put ok\n") (cons "halt" "halt\n")) repaired))
+         (progn
+           (write-file disk pay-torn)
+           (fs-boot vmm elf-path disk script "AlienFS recovers torn log payload"
+             (list (cons "fs-status" "fs ready: recovered torn tail\n")
+                   (cons "fs-put after ok" "fs-put ok\n") (cons "halt" "halt\n")) repaired))
+         (fs-reject-image vmm elf-path disk script "AlienFS rejects hole after empty log slot" hole-after-empty)
+         (fs-reject-image vmm elf-path disk script "AlienFS rejects hole after torn tail" hole-after-torn)
+         (fs-reject-image vmm elf-path disk script "AlienFS rejects valid-CRC unknown op" bad-op)
+         (fs-reject-image vmm elf-path disk script "AlienFS rejects valid-CRC delete with value" del-val)
+         (fs-reject-image vmm elf-path disk script "AlienFS rejects valid-CRC delete of absent key" del-miss)
+         (fs-reject-image vmm elf-path disk script "AlienFS rejects valid-CRC invalid key char" bad-key)
+         (fs-reject-image vmm elf-path disk script "AlienFS rejects valid-CRC nonzero padding" bad-pad))))
+
+;; Build n sequential valid records starting at seq=1 alternating put/overwrite on key k0..k3.
+(def- stress-records-loop ((seq i64) (limit i64) (acc (list str))) -> str
+  (if (> seq limit) (bytes-concat (reverse acc))
+    (let* ((slot (fxand seq 3))
+           (key (cat "k" (str slot)))
+           (val (cat "v" (str seq))))
+      (stress-records-loop (+ seq 1) limit (cons (fs-record seq 1 key val nil) acc)))))
+
+;; Exercise multi-key overwrite/delete/recreate, torn last slot (sector 255), and full-log cold replay.
+(def- run-fs-durability-stress ((work str) (elf-path str) (vmm str)) -> bool (!fs-ro !fs !io !exec)
+  (let* ((disk (cat work "/alienfs-stress.img"))
+         (script (cat work "/alienfs-stress.script"))
+         (mutate-steps (list
+                         (cons "fs-put k1 v1" "fs-put ok\n")
+                         (cons "fs-put k2 v2" "fs-put ok\n")
+                         (cons "fs-put k3 v3" "fs-put ok\n")
+                         (cons "fs-put k1 v1b" "fs-put ok\n")
+                         (cons "fs-put k1 v1c" "fs-put ok\n")
+                         (cons "fs-del k2" "fs-del ok\n")
+                         (cons "fs-get k2" "error: key not found\n")
+                         (cons "fs-put k2 v2new" "fs-put ok\n")
+                         (cons "fs-ls" "fs-ls:\nk1\nk2\nk3\n")
+                         (cons "halt" "halt\n")))
+         (replay-steps (list
+                         (cons "fs-status" "fs ready\n")
+                         (cons "elf-start" "kv-svc: ready\nelf-start ok\n")
+                         (cons "kv-get k1" "kv-get:\nv1c\n")
+                         (cons "kv-get k2" "kv-get:\nv2new\n")
+                         (cons "kv-get k3" "kv-get:\nv3\n")
+                         (cons "kv-ls" "kv-ls:\nk1\nk2\nk3\n")
+                         (cons "halt" "halt\n")))
+         (_ (write-file disk (zero-bytes 131072)))
+         (mut-ok (and (equal (run-kvm-script vmm elf-path disk script "AlienFS overwrite/del/recreate" mutate-steps nil) "ok")
+                      (equal (run-kvm-script vmm elf-path disk script "AlienFS cold replay after overwrite" replay-steps nil) "ok")))
+         (base126 (cat (zero-bytes (* 128 512)) (fs-super) (stress-records-loop 1 126 nil)))
+         (torn255 (cat base126 (fs-record 127 1 "tail" "torn-last" t)))
+         (full255 (cat base126 (fs-record 127 1 "last" "final-127" nil)))
+         (repair255-steps (list
+                            (cons "fs-status" "fs ready: recovered torn tail\n")
+                            (cons "fs-get k0" "fs-get:\nv124\n")
+                            (cons "fs-get k1" "fs-get:\nv125\n")
+                            (cons "fs-get k2" "fs-get:\nv126\n")
+                            (cons "fs-get k3" "fs-get:\nv123\n")
+                            (cons "fs-put last final-127" "fs-put ok\n")
+                            (cons "fs-put k0 overwrite-full" "error: filesystem status=-28\n")
+                            (cons "fs-del k0" "error: filesystem status=-28\n")
+                            (cons "halt" "halt\n")))
+         (cold255-steps (list
+                          (cons "fs-status" "fs ready\n")
+                          (cons "fs-get last" "fs-get:\nfinal-127\n")
+                          (cons "fs-get k2" "fs-get:\nv126\n")
+                          (cons "fs-put extra x" "error: filesystem status=-28\n")
+                          (cons "halt" "halt\n"))))
+    (and mut-ok
+         (progn
+           (write-file disk torn255)
+           (fs-boot vmm elf-path disk script "AlienFS repairs torn last sector 255" repair255-steps full255))
+         (fs-boot vmm elf-path disk script "AlienFS cold replay of full 127-record volume" cold255-steps full255))))
+
+;; Find the file offset of the nth PT_LOAD program header (0-indexed), or -1 if absent.
+(def- find-load-phdr-off ((buf str) (phoff i64) (i i64) (n i64) (want i64) (seen i64)) -> i64
+  (if (fx>= i n) -1
+    (let ((off (fx+ phoff (fx* i 56))))
+      (if (fx= (u32-le buf off) 1)
+        (if (fx= seen want) off (find-load-phdr-off buf phoff (fx+ i 1) n want (fx+ seen 1)))
+        (find-load-phdr-off buf phoff (fx+ i 1) n want seen)))))
+
+;; Verify kvm_boot rejects malformed kernel ELF64 images (W+X, PA 0 alias, filesz > memsz, overlap).
+(def- check-vmm-elf-guards ((work str) (elf-path str) (vmm str)) -> bool (!fs-ro !fs !io !exec)
+  (let* ((raw (read-file elf-path))
+         (phoff (u32-le raw 32))
+         (phnum (u16-le raw 56))
+         (p0 (find-load-phdr-off raw phoff 0 phnum 0 0))
+         (p1 (find-load-phdr-off raw phoff 0 phnum 1 0))
+         (disk (cat work "/elf-guard.img"))
+         (scr (cat work "/elf-guard.script"))
+         (_ (write-file disk (zero-bytes 65536)))
+         (_ (write-file scr "halt\n")))
+    (if (or (fx< p0 0) (fx< p1 0))
+      (progn (print-err "FAIL: cannot locate first two PT_LOAD headers in kernel ELF") nil)
+      (let* ((wx (patch-bytes raw (fx+ p0 4) (bytes-u32 7)))
+             (pa0 (patch-bytes (patch-bytes raw (fx+ p0 16) (zero-bytes 8)) (fx+ p0 24) (zero-bytes 8)))
+             (fgt (patch-bytes raw (fx+ p0 40) (bytes-u32 1)))
+             (ovl (patch-bytes raw p1 (sub raw p0 (fx+ p0 56))))
+             (cases (list (vec "W+X PT_LOAD" wx "writable and executable")
+                          (vec "PA 0 alias" pa0 "outside usable 8 MiB RAM")
+                          (vec "filesz > memsz" fgt "filesz > memsz")
+                          (vec "overlapping PT_LOAD" ovl "overlapping ELF64 PT_LOAD"))))
+        (check-vmm-elf-cases work vmm disk scr cases 0)))))
+
+;; Run each malformed kernel ELF case through kvm_boot and verify exit 1 with the expected stderr reason.
+(def- check-vmm-elf-cases ((work str) (vmm str) (disk str) (scr str) (cases (list (vec any))) (i i64))
+  -> bool (!fs-ro !fs !io !exec)
+  (if (null cases) t
+    (let* ((c (car cases))
+           (bad (cat work "/bad-kernel-" (str i) ".elf"))
+           (_ (write-file bad (at c 1)))
+           (r (sh/exec-timeout 15 nil (list vmm "--kernel" bad "--disk" disk "--script" scr) "")))
+      (if (and (fx= (at r 0) 1) (s/contains (at r 2) (at c 2)))
+        (check-vmm-elf-cases work vmm disk scr (cdr cases) (fx+ i 1))
+        (progn
+          (print-err (cat "FAIL: kvm_boot accepted or misreported malformed ELF (" (at c 0) "): rc="
+                          (str (at r 0)) " stderr=" (at r 2)))
+          nil)))))
+
 ;; Keep legacy 64 KiB raw-sector fixtures independent from the new dedicated superblock and log.
 (def- run-elf-fs-vms ((work str) (elf-path str) (vmm str)) -> bool (!fs-ro !fs !io !exec)
   (let* ((disk (cat work "/alienfs-disk.img"))
          (script (cat work "/alienfs.script"))
          (expected (fs-disk ""))
          (_ (write-file disk (zero-bytes 131072))))
-    (and (fs-boot vmm elf-path disk script "Ring-3 ELF and AlienFS" (fs-first-steps) expected)
+    (and (check-vmm-elf-guards work elf-path vmm)
+         (fs-boot vmm elf-path disk script "Ring-3 ELF and AlienFS" (fs-first-steps) expected)
          (fs-boot vmm elf-path disk script "AlienFS cold replay" (fs-read-steps nil) expected)
          (run-fs-recovery vmm elf-path disk script)
          (run-fs-format-recovery vmm elf-path (cat work "/alienfs-torn-super.img") script)
          (run-fs-corruption vmm elf-path (cat work "/alienfs-corrupt.img") script expected)
+         (run-fs-torn-variants vmm elf-path (cat work "/alienfs-torn-var.img") script)
+         (run-fs-durability-stress work elf-path vmm)
          (run-fs-capacity work elf-path vmm))))
 
 ;; Boot the legacy VMs, verify their original assertions, then exercise the ELF and AlienFS image.
