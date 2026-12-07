@@ -5138,6 +5138,8 @@ func xaAirRaBenchSuite() any {
 	fastAeChkA64 := nth(2, fae)
 	ceArOk := xaAirRaBsCatchArenaSnap(tx64, ta64)
 	rematOk := xaAirRaBsRemat(tx64, ta64)
+	rematF64Ok := xaAirRaBsRematF64(tx64, ta64)
+	loopCoOk := xaAirRaBsLoopCoalesce(tx64, ta64)
 	return []any{
 		alAnd(
 			pc1,
@@ -5215,24 +5217,34 @@ func xaAirRaBenchSuite() any {
 																																																			rematOk,
 																																																			func() any {
 																																																				return alAnd(
-																																																					xaAirRaSpillHomesTest(),
+																																																					rematF64Ok,
 																																																					func() any {
 																																																						return alAnd(
-																																																							xaAirRaCompactCrossingTest(tx64),
+																																																							loopCoOk,
 																																																							func() any {
 																																																								return alAnd(
-																																																									xaAirRaCompactCrossingTest(ta64),
+																																																									xaAirRaSpillHomesTest(),
 																																																									func() any {
 																																																										return alAnd(
-																																																											(nth(0, negChk) == nil),
+																																																											xaAirRaCompactCrossingTest(tx64),
 																																																											func() any {
 																																																												return alAnd(
-																																																													nth(0, bStressX64),
+																																																													xaAirRaCompactCrossingTest(ta64),
 																																																													func() any {
 																																																														return alAnd(
-																																																															nth(1, bStressX64),
+																																																															(nth(0, negChk) == nil),
 																																																															func() any {
-																																																																return alAnd(nth(0, bStressA64), func() any { return nth(1, bStressA64) })
+																																																																return alAnd(
+																																																																	nth(0, bStressX64),
+																																																																	func() any {
+																																																																		return alAnd(
+																																																																			nth(1, bStressX64),
+																																																																			func() any {
+																																																																				return alAnd(nth(0, bStressA64), func() any { return nth(1, bStressA64) })
+																																																																			},
+																																																																		)
+																																																																	},
+																																																																)
 																																																															},
 																																																														)
 																																																													},
@@ -5312,6 +5324,8 @@ func xaAirRaBenchSuite() any {
 		[]any{alSym("fast-ae"), fastAeOk, fastAeChkX64, fastAeChkA64},
 		[]any{alSym("catch-arena-snap"), ceArOk},
 		[]any{alSym("remat"), rematOk},
+		[]any{alSym("remat-f64"), rematF64Ok},
+		[]any{alSym("loop-coalesce"), loopCoOk},
 		[]any{alSym("neg-caught"), (nth(0, negChk) == nil)},
 		[]any{alSym("stress-x64"), bStressX64},
 		[]any{alSym("stress-a64"), bStressA64},

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 260 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 255 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1974,119 +1974,6 @@ func xaAirRaPreferEntryParams(ivs any, mfn any, target any) any {
 	}
 }
 
-// Copy-coalescing register hint (index) for `iv`: among the registers of its edge-copy partners (the sources copied
-// into this block parameter, then the parameters it is copied into) that `iv` fits in, the one held by the most
-// partners (each partner sharing it turns one edge copy into a self-move; a source live only up to its block's end-1
-// never meets the parameter's ranges); -1 when none qualifies.
-func xaAirRaLxPartner(iv any, cmask any, active any, rs any, s any, cm any, locMap any, idxM any) any {
-	ein := xaAirRaIvEin(iv)
-	eout := xaAirRaIvEout(iv)
-	if ((ein == nil) && (eout == nil)) {
-		return -1
-	} else {
-		locs := func() any {
-			if (eout == nil) {
-				return xaAirRaLxPartnerIdxs(ein, locMap, idxM, nil)
-			} else {
-				return xaAirRaLxPartnerIdxs(
-					eout,
-					locMap,
-					idxM,
-					func() any { if (ein == nil) { return nil }; return xaAirRaLxPartnerIdxs(ein, locMap, idxM, nil) }(),
-				)
-			}
-		}()
-		if (locs == nil) {
-			return -1
-		} else {
-			eligible := xaAirRaBmAndnot(cmask, cm)
-			if (eligible == 0) {
-				return -1
-			} else if (alTail(locs) == nil) {
-				i := alHead(locs)
-				if ((!((eligible & alWrap(alShl(1, i))) == 0)) &&
-					alTruthy(xaAirRaLxFitsP(alVecRef(active, i), rs, s))) {
-					return i
-				} else {
-					return -1
-				}
-			} else {
-				counts := func() any {
-					if (nth(8, locs) == nil) {
-						return locs
-					} else {
-						var a []int64 = i64VecMake(alLen(active), 0) // !unique
-						return xaAirRaLxPartnerHist(locs, a)
-					}
-				}()
-				return xaAirRaLxPartnerBest(reverse(locs), counts, eligible, active, rs, s, -1, 0)
-			}
-		}
-	}
-}
-
-// Prepends the register indices of the partners `ps` held in registers to `acc`.
-func xaAirRaLxPartnerIdxs(ps any, locMap any, idxM any, acc any) any {
-	if (ps == nil) {
-		return acc
-	} else {
-		l := alGet(locMap, alHead(ps))
-		i := func() any { if stringp(l) { return alGet(idxM, l) }; return nil }()
-		return xaAirRaLxPartnerIdxs(
-			alTail(ps),
-			locMap,
-			idxM,
-			func() any { if (i == nil) { return acc }; return alCons(i, acc) }(),
-		)
-	}
-}
-
-// Number of occurrences of register index `x` in a short partner list.
-func xaAirRaLxCountEq(x any, xs any, k any) any {
-	if (xs == nil) {
-		return k
-	} else if (x == alHead(xs)) {
-		return xaAirRaLxCountEq(x, alTail(xs), alWrap((k + 1)))
-	} else {
-		return xaAirRaLxCountEq(x, alTail(xs), k)
-	}
-}
-
-// Count a large fan-in once in a dense register-indexed histogram. The vector is unique while building it.
-// local
-// !unique: counts: !i64-vec, -> !i64-vec
-func xaAirRaLxPartnerHist(ps any, counts []int64) []int64 {
-	if (ps == nil) {
-		return counts
-	} else {
-		i := alHead(ps)
-		n := alVecRef(counts, i)
-		return xaAirRaLxPartnerHist(alTail(ps), i64VecSet(counts, i, alWrap((n + 1))))
-	}
-}
-
-// Visit only the first occurrence of each eligible register. A strict count comparison preserves
-// the original edge order as the tie breaker, including when some candidate registers do not fit.
-func xaAirRaLxPartnerBest(ps any, all any, eligible any, active any, rs any, s any, best any, bestK any) any {
-	if ((ps == nil) || (eligible == 0)) {
-		return best
-	} else {
-		i := alHead(ps)
-		bit := alWrap(alShl(1, i))
-		if ((eligible & bit) == 0) {
-			return xaAirRaLxPartnerBest(alTail(ps), all, eligible, active, rs, s, best, bestK)
-		} else {
-			k := func() any { if pairp(all) { return xaAirRaLxCountEq(i, all, 0) }; return alVecRef(all, i) }()
-			restMask := alWrap((eligible - bit))
-			if ((k > bestK) && alTruthy(xaAirRaLxFitsP(alVecRef(active, i), rs, s))) {
-				return xaAirRaLxPartnerBest(alTail(ps), all, restMask, active, rs, s, i, k)
-			} else {
-				return xaAirRaLxPartnerBest(alTail(ps), all, restMask, active, rs, s, best, bestK)
-			}
-		}
-	}
-}
-
 // Linear-scan context `(vec target clob-map allow-gc-p allow-raw-root-p names idx-map pools pool-masks csp-v pos-mask
 // caller-mask softv rp raw-copied)`: the register numbering of `target`, the clobber structure's call/default-safepoint
 // vector, its explicit clobbers as position -> register mask (nil when none, or when `masks-p`: every record carries its
@@ -2545,7 +2432,8 @@ func xaAirRaLxStepHints(iv any, s any, rs any, cm any, cands any, cmask any, cx 
 	idxM := alVecRef(cx, 5)
 	tied := alVecRef(iv, 7)
 	tloc := func() any { if (tied == nil) { return nil }; return alGet(locMap, tied) }()
-	ti := func() any { if stringp(tloc) { return xaAirRaLxCandIdx(tloc, idxM, cmask) }; return -1 }()
+	pf := xaAirRaLxPartnerPre(iv, cmask, active, rs, s, cm, locMap, idxM, cx)
+	ti := func() any { if ((pf < 0) && stringp(tloc)) { return xaAirRaLxCandIdx(tloc, idxM, cmask) }; return -1 }()
 	if ((ti >= 0) &&
 		((cm & alWrap(alShl(1, ti))) == 0) &&
 		alTruthy(func() any {
@@ -2554,7 +2442,7 @@ func xaAirRaLxStepHints(iv any, s any, rs any, cm any, cands any, cmask any, cx 
 		}())) {
 		return xaAirRaLxAssign(iv, rs, ti, alVecRef(names, ti), st)
 	} else {
-		t2 := xaAirRaIvTied2(iv)
+		t2 := func() any { if (pf >= 0) { return nil }; return xaAirRaIvTied2(iv) }()
 		t2loc := func() any { if (t2 == nil) { return nil }; return alGet(locMap, t2) }()
 		t2i := func() any { if stringp(t2loc) { return xaAirRaLxCandIdx(t2loc, idxM, cmask) }; return -1 }()
 		if ((t2i >= 0) &&
@@ -2573,17 +2461,18 @@ func xaAirRaLxStepRest(iv any, s any, rs any, cm any, cands any, cmask any, cx a
 	active := alVecRef(st, 1)
 	names := alVecRef(cx, 4)
 	idxM := alVecRef(cx, 5)
-	pp := xaAirRaLxPartner(iv, cmask, active, rs, s, cm, alVecRef(st, 0), idxM)
+	pp := xaAirRaLxPartnerW(iv, cmask, active, rs, s, cm, alVecRef(st, 0), idxM, cx)
 	if (pp >= 0) {
 		return xaAirRaLxAssign(iv, rs, pp, alVecRef(names, pp), st)
 	} else {
-		pf := xaAirRaLxCandIdx(alVecRef(iv, 10), idxM, cmask)
+		cp := xaAirRaLxChainPartner(iv, cmask, active, rs, s, cm, alVecRef(st, 0), idxM, cx)
+		pf := func() any { if (cp >= 0) { return cp }; return xaAirRaLxCandIdx(alVecRef(iv, 10), idxM, cmask) }()
 		if ((pf >= 0) &&
 			((cm & alWrap(alShl(1, pf))) == 0) &&
 			alTruthy(xaAirRaLxFitsP(alVecRef(active, pf), rs, s))) {
 			return xaAirRaLxAssign(iv, rs, pf, alVecRef(names, pf), st)
 		} else {
-			r := xaAirRaLxPickFree(cands, active, rs, s, cm, alVecRef(cx, 11), alVecRef(iv, 0))
+			r := xaAirRaLxPickFreeCs(cands, active, rs, s, cm, cx, st, alVecRef(iv, 0))
 			rl := func() any { if (r >= 0) { return nil }; return xaAirRaLxRelocate(iv, rs, s, cm, cands, cx, st) }()
 			if (r >= 0) {
 				return xaAirRaLxAssign(iv, rs, r, alVecRef(names, r), st)
@@ -4426,20 +4315,27 @@ func xaAirRaAllocateOpts(mfn any, target any, needMovesP any) any {
 			allowRawRootP := ((!alTruthy(allowGcP)) && (!alTruthy(xaAirRaMfnMayStageP(mfn))))
 			st := xaAirRaLsLoop(
 				sortedIvs,
-				xaAirRaLxContext(
-					target,
-					clobMap,
-					allowGcP,
-					allowRawRootP,
-					true,
-					xaAirRaLxRawPressure(
-						sortedIvs,
+				xaAirRaLxLoopCx(
+					xaAirRaLxContext(
 						target,
+						clobMap,
+						allowGcP,
 						allowRawRootP,
-						order,
-						alVecRef(mfn, 3),
-						xaAirRaIvinfoBlkSpans(ivinfo),
+						true,
+						xaAirRaLxRawPressure(
+							sortedIvs,
+							target,
+							allowRawRootP,
+							order,
+							alVecRef(mfn, 3),
+							xaAirRaIvinfoBlkSpans(ivinfo),
+						),
+						sortedIvs,
 					),
+					target,
+					order,
+					alVecRef(mfn, 3),
+					alLen(alVecRef(mfn, 2)),
 					sortedIvs,
 				),
 				xaAirRaLxInitSt(target, []any{alSym("lazy"), order, alVecRef(mfn, 3), alVecRef(mfn, 2)}),
@@ -4505,30 +4401,35 @@ func xaAirRaRematScanInsts(insts any, i int64, n int64, tname any, defs any, bad
 			func() any { if alTruthy(pinned) { return xaAirRaRematArgVars(args, nil) }; return nil }(),
 			bad,
 		)
-		cand := alAnd(
-			alEqual(op, "h.const"),
+		cand := alOr(
+			alAnd(
+				alEqual(op, "h.const"),
+				func() any {
+					return alAnd(
+						pairp(dsts),
+						func() any {
+							return alAnd(
+								(alTail(dsts) == nil),
+								func() any {
+									return alAnd(
+										alEqual(alStr(nth(1, alHead(dsts))), "val"),
+										func() any {
+											return alAnd(
+												pairp(args),
+												func() any {
+													return alAnd((alTail(args) == nil), func() any { return xaAirRaRematImmP(alHead(args), tname) })
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			),
 			func() any {
-				return alAnd(
-					pairp(dsts),
-					func() any {
-						return alAnd(
-							(alTail(dsts) == nil),
-							func() any {
-								return alAnd(
-									alEqual(alStr(nth(1, alHead(dsts))), "val"),
-									func() any {
-										return alAnd(
-											pairp(args),
-											func() any {
-												return alAnd((alTail(args) == nil), func() any { return xaAirRaRematImmP(alHead(args), tname) })
-											},
-										)
-									},
-								)
-							},
-						)
-					},
-				)
+				return xaAirRaRematF64P(op, dsts, args, tname)
 			},
 		)
 		dn := func() any { if alTruthy(cand) { return nth(0, alHead(dsts)) }; return nil }()
@@ -4665,8 +4566,8 @@ func xaAirRaRematClones(vns any, split any, defs any, valtbl any, taken any, acc
 		ci := alGet(defs, vn)
 		nn := xaAirRaRematFresh(vn, 0, valtbl, taken)
 		clone := xaAirMkInst(
-			[]any{[]any{nn, "val"}},
-			"h.const",
+			[]any{[]any{nn, nth(1, alHead(xaAirInstDsts(ci)))}},
+			xaAirInstOp(ci),
 			xaAirInstArgs(ci),
 			xaAirInstFacts(ci),
 			xaAirInstSrc(ci),
@@ -4848,11 +4749,12 @@ func xaAirRaRematVregsPerSlot() int64 {
 	return 48
 }
 
-// True when some `val` vreg was given a stack slot (the only kind a rematerializable constant can be).
+// True when some `val` or `f64` vreg was given a stack slot (the only kinds a rematerializable constant can be).
 func xaAirRaRematAnyValSlotP(vregs any, i int64, n int64, locMap any) any {
 	if (i >= n) {
 		return nil
-	} else if (alEqual(alVecRef(alVecRef(vregs, i), 2), "val") &&
+	} else if ((alEqual(alVecRef(alVecRef(vregs, i), 2), "val") ||
+			alEqual(alVecRef(alVecRef(vregs, i), 2), "f64")) &&
 		alTruthy(xaAirRaAnySlotP(alGet(locMap, alVecRef(alVecRef(vregs, i), 0))))) {
 		return true
 	} else {
@@ -5017,7 +4919,8 @@ func xaAirRaRematSpSplit(blocks any, b int64, nb int64, defpos any, totals any, 
 }
 
 // Pre-allocation rematerialization: clones every cheap constant whose value is live across a call or safepoint at
-// its uses (where it would otherwise occupy a root register or a GC slot), so the common case needs no second
+// its uses (where it would otherwise occupy a root register or a GC slot; for an `f64` constant only on x86-64, which
+// has no callee-saved FP register, xa-air-ra-remat-presplit-keep), so the common case needs no second
 // allocation, after marking x86-64 loop-exit call blocks cold (xa-air-ra-xc-mark-exit-calls). Returns the function
 // unchanged when neither applies.
 func xaAirRaRematPresplit(airFn0 any, target any) any {
@@ -5029,7 +4932,11 @@ func xaAirRaRematPresplit(airFn0 any, target any) any {
 		return airFn
 	} else {
 		p1 := xaAirRaRematSpScan(blocks, 0, nb, nth(0, sc), map[any]any{}, map[any]any{})
-		split := xaAirRaRematSpSplit(blocks, 0, nb, nth(0, p1), nth(1, p1), nth(1, sc), map[any]any{})
+		split := xaAirRaRematPresplitKeep(
+			xaAirRaRematSpSplit(blocks, 0, nb, nth(0, p1), nth(1, p1), nth(1, sc), map[any]any{}),
+			nth(0, sc),
+			target,
+		)
 		if (alLen(split) == 0) {
 			return airFn
 		} else {

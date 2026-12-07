@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 260 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 255 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -1783,111 +1783,6 @@ export function xaAirRaPreferEntryParams(ivs: unknown, mfn: unknown, target: unk
 }
 
 /**
- * Copy-coalescing register hint (index) for `iv`: among the registers of its edge-copy partners (the sources copied
- * into this block parameter, then the parameters it is copied into) that `iv` fits in, the one held by the most
- * partners (each partner sharing it turns one edge copy into a self-move; a source live only up to its block's end-1
- * never meets the parameter's ranges); -1 when none qualifies.
- */
-export function xaAirRaLxPartner(iv: unknown, cmask: unknown, active: unknown, rs: unknown, s: unknown, cm: unknown, locMap: unknown, idxM: unknown): unknown {
-  const ein = xaAirRaIvEin(iv);
-  const eout = xaAirRaIvEout(iv);
-  if (((ein === null) && (eout === null))) {
-    return -1n;
-  } else {
-    const locs = (
-      (eout === null)
-        ? xaAirRaLxPartnerIdxs(ein, locMap, idxM, null)
-        : xaAirRaLxPartnerIdxs(eout, locMap, idxM, ((ein === null) ? null : xaAirRaLxPartnerIdxs(ein, locMap, idxM, null)))
-    );
-    if ((locs === null)) {
-      return -1n;
-    } else {
-      const eligible = xaAirRaBmAndnot(cmask, cm);
-      if ((eligible === 0n)) {
-        return -1n;
-      } else if ((tail(locs) === null)) {
-        const i = head(locs);
-        if (((!((eligible & al_wrap((1n << (i & 63n)))) === 0n)) &&
-          al_truthy(xaAirRaLxFitsP(al_vec_ref(active, i), rs, s)))) {
-          return i;
-        } else {
-          return -1n;
-        }
-      } else {
-        const counts = (
-          (nth(8n, locs) === null)
-            ? locs
-            : (() => {
-              const a: bigint[] = new Array(al_idx(al_len(active))).fill(0n); // !unique
-              return xaAirRaLxPartnerHist(locs, a);
-            })()
-        );
-        return xaAirRaLxPartnerBest(reverse(locs), counts, eligible, active, rs, s, -1n, 0n);
-      }
-    }
-  }
-}
-
-/** Prepends the register indices of the partners `ps` held in registers to `acc`. */
-export function xaAirRaLxPartnerIdxs(ps: unknown, locMap: unknown, idxM: unknown, acc: unknown): unknown {
-  if ((ps === null)) {
-    return acc;
-  } else {
-    const l = (locMap.get(head(ps)) ?? null);
-    const i = (stringp(l) ? (idxM.get(l) ?? null) : null);
-    return xaAirRaLxPartnerIdxs(tail(ps), locMap, idxM, ((i === null) ? acc : cons(i, acc)));
-  }
-}
-
-/** Number of occurrences of register index `x` in a short partner list. */
-export function xaAirRaLxCountEq(x: unknown, xs: unknown, k: unknown): unknown {
-  if ((xs === null)) {
-    return k;
-  } else if ((x === head(xs))) {
-    return xaAirRaLxCountEq(x, tail(xs), al_wrap((k + 1n)));
-  } else {
-    return xaAirRaLxCountEq(x, tail(xs), k);
-  }
-}
-
-/** Count a large fan-in once in a dense register-indexed histogram. The vector is unique while building it. */
-// local
-/** @unique counts: !i64-vec, -> !i64-vec */
-function xaAirRaLxPartnerHist(ps: unknown, counts: bigint[]): bigint[] {
-  if ((ps === null)) {
-    return counts;
-  } else {
-    const i = head(ps);
-    const n = al_vec_ref(counts, i);
-    return xaAirRaLxPartnerHist(tail(ps), i64VecSet(counts, i, al_wrap((n + 1n))));
-  }
-}
-
-/**
- * Visit only the first occurrence of each eligible register. A strict count comparison preserves
- * the original edge order as the tie breaker, including when some candidate registers do not fit.
- */
-export function xaAirRaLxPartnerBest(ps: unknown, all: unknown, eligible: unknown, active: unknown, rs: unknown, s: unknown, best: unknown, bestK: unknown): unknown {
-  if (((ps === null) || (eligible === 0n))) {
-    return best;
-  } else {
-    const i = head(ps);
-    const bit = al_wrap((1n << (i & 63n)));
-    if (((eligible & bit) === 0n)) {
-      return xaAirRaLxPartnerBest(tail(ps), all, eligible, active, rs, s, best, bestK);
-    } else {
-      const k = (pairp(all) ? xaAirRaLxCountEq(i, all, 0n) : al_vec_ref(all, i));
-      const restMask = al_wrap((eligible - bit));
-      if (((k > bestK) && al_truthy(xaAirRaLxFitsP(al_vec_ref(active, i), rs, s)))) {
-        return xaAirRaLxPartnerBest(tail(ps), all, restMask, active, rs, s, i, k);
-      } else {
-        return xaAirRaLxPartnerBest(tail(ps), all, restMask, active, rs, s, best, bestK);
-      }
-    }
-  }
-}
-
-/**
  * Linear-scan context `(vec target clob-map allow-gc-p allow-raw-root-p names idx-map pools pool-masks csp-v pos-mask
  * caller-mask softv rp raw-copied)`: the register numbering of `target`, the clobber structure's call/default-safepoint
  * vector, its explicit clobbers as position -> register mask (nil when none, or when `masks-p`: every record carries its
@@ -2356,7 +2251,8 @@ export function xaAirRaLxStepHints(iv: unknown, s: unknown, rs: unknown, cm: unk
   const idxM = al_vec_ref(cx, 5n);
   const tied = al_vec_ref(iv, 7n);
   const tloc = ((tied === null) ? null : (locMap.get(tied) ?? null));
-  const ti = (stringp(tloc) ? xaAirRaLxCandIdx(tloc, idxM, cmask) : -1n);
+  const pf = xaAirRaLxPartnerPre(iv, cmask, active, rs, s, cm, locMap, idxM, cx);
+  const ti = (((pf < 0n) && stringp(tloc)) ? xaAirRaLxCandIdx(tloc, idxM, cmask) : -1n);
   if (((ti >= 0n) &&
     ((cm & al_wrap((1n << (ti & 63n)))) === 0n) &&
     al_truthy((() => {
@@ -2365,7 +2261,7 @@ export function xaAirRaLxStepHints(iv: unknown, s: unknown, rs: unknown, cm: unk
     })()))) {
     return xaAirRaLxAssign(iv, rs, ti, al_vec_ref(names, ti), st);
   } else {
-    const t2 = xaAirRaIvTied2(iv);
+    const t2 = ((pf >= 0n) ? null : xaAirRaIvTied2(iv));
     const t2loc = ((t2 === null) ? null : (locMap.get(t2) ?? null));
     const t2i = (stringp(t2loc) ? xaAirRaLxCandIdx(t2loc, idxM, cmask) : -1n);
     if (((t2i >= 0n) &&
@@ -2386,17 +2282,18 @@ export function xaAirRaLxStepRest(iv: unknown, s: unknown, rs: unknown, cm: unkn
   const active = al_vec_ref(st, 1n);
   const names = al_vec_ref(cx, 4n);
   const idxM = al_vec_ref(cx, 5n);
-  const pp = xaAirRaLxPartner(iv, cmask, active, rs, s, cm, al_vec_ref(st, 0n), idxM);
+  const pp = xaAirRaLxPartnerW(iv, cmask, active, rs, s, cm, al_vec_ref(st, 0n), idxM, cx);
   if ((pp >= 0n)) {
     return xaAirRaLxAssign(iv, rs, pp, al_vec_ref(names, pp), st);
   } else {
-    const pf = xaAirRaLxCandIdx(al_vec_ref(iv, 10n), idxM, cmask);
+    const cp = xaAirRaLxChainPartner(iv, cmask, active, rs, s, cm, al_vec_ref(st, 0n), idxM, cx);
+    const pf = ((cp >= 0n) ? cp : xaAirRaLxCandIdx(al_vec_ref(iv, 10n), idxM, cmask));
     if (((pf >= 0n) &&
       ((cm & al_wrap((1n << (pf & 63n)))) === 0n) &&
       al_truthy(xaAirRaLxFitsP(al_vec_ref(active, pf), rs, s)))) {
       return xaAirRaLxAssign(iv, rs, pf, al_vec_ref(names, pf), st);
     } else {
-      const r = xaAirRaLxPickFree(cands, active, rs, s, cm, al_vec_ref(cx, 11n), al_vec_ref(iv, 0n));
+      const r = xaAirRaLxPickFreeCs(cands, active, rs, s, cm, cx, st, al_vec_ref(iv, 0n));
       const rl = ((r >= 0n) ? null : xaAirRaLxRelocate(iv, rs, s, cm, cands, cx, st));
       if ((r >= 0n)) {
         return xaAirRaLxAssign(iv, rs, r, al_vec_ref(names, r), st);
@@ -3923,7 +3820,14 @@ export function xaAirRaAllocateOpts(mfn: unknown, target: unknown, needMovesP: u
         )
       );
       const allowRawRootP = (al_bool((!al_truthy(allowGcP))) && al_bool((!al_truthy(xaAirRaMfnMayStageP(mfn)))));
-      const st = xaAirRaLsLoop(sortedIvs, xaAirRaLxContext(target, clobMap, allowGcP, allowRawRootP, true, xaAirRaLxRawPressure(sortedIvs, target, allowRawRootP, order, al_vec_ref(mfn, 3n), xaAirRaIvinfoBlkSpans(ivinfo)), sortedIvs), xaAirRaLxInitSt(target, [sym("lazy"), order, al_vec_ref(mfn, 3n), al_vec_ref(mfn, 2n)]));
+      const st = xaAirRaLsLoop(sortedIvs, xaAirRaLxLoopCx(
+        xaAirRaLxContext(target, clobMap, allowGcP, allowRawRootP, true, xaAirRaLxRawPressure(sortedIvs, target, allowRawRootP, order, al_vec_ref(mfn, 3n), xaAirRaIvinfoBlkSpans(ivinfo)), sortedIvs),
+        target,
+        order,
+        al_vec_ref(mfn, 3n),
+        al_len(al_vec_ref(mfn, 2n)),
+        sortedIvs
+      ), xaAirRaLxInitSt(target, [sym("lazy"), order, al_vec_ref(mfn, 3n), al_vec_ref(mfn, 2n)]));
       const homes = xaAirRaLxSpillHomes(st, allowGcP);
       return xaAirRaFinalizeFrameAndResLive(sym("full"), mfn, target, order, ivinfo, ivs, al_vec_ref(homes, 0n), al_vec_ref(homes, 1n), al_vec_ref(homes, 2n), al_vec_ref(homes, 3n), null, needMovesP, al_vec_ref(st, 4n), liveIn);
     }
@@ -3970,22 +3874,25 @@ export function xaAirRaRematScanInsts(insts: unknown, i: bigint, n: bigint, tnam
     const args = xaAirInstArgs(ins);
     const pinned = al_equal(op, "h.refine");
     const bad1 = xaAirRaRematMarkBad(xaAirRaRematFactVars(xaAirInstFacts(ins), null), (al_truthy(pinned) ? xaAirRaRematArgVars(args, null) : null), bad);
-    const cand = (
-      al_equal(op, "h.const")
-        ? (
-          pairp(dsts)
-            ? (
-              (tail(dsts) === null)
-                ? (
-                  al_equal(al_str(nth(1n, head(dsts))), "val")
-                    ? (pairp(args) ? ((tail(args) === null) ? xaAirRaRematImmP(head(args), tname) : null) : null)
-                    : null
-                )
-                : null
-            )
-            : null
-        )
-        : null
+    const cand = al_or(
+      (
+        al_equal(op, "h.const")
+          ? (
+            pairp(dsts)
+              ? (
+                (tail(dsts) === null)
+                  ? (
+                    al_equal(al_str(nth(1n, head(dsts))), "val")
+                      ? (pairp(args) ? ((tail(args) === null) ? xaAirRaRematImmP(head(args), tname) : null) : null)
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      ),
+      () => xaAirRaRematF64P(op, dsts, args, tname)
     );
     const dn = (al_truthy(cand) ? nth(0n, head(dsts)) : null);
     return xaAirRaRematScanInsts(insts, al_wrap((i + 1n)), n, tname, ((al_truthy(cand) && (!defs.has(dn))) ? mapPut(defs, dn, ins) : defs), ((al_truthy(cand) && defs.has(dn)) ? mapPut(bad1, dn, true) : bad1));
@@ -4103,8 +4010,8 @@ export function xaAirRaRematClones(vns: unknown, split: unknown, defs: unknown, 
     const ci = (defs.get(vn) ?? null);
     const nn = xaAirRaRematFresh(vn, 0n, valtbl, taken);
     const clone = xaAirMkInst(
-      [[nn, "val"]],
-      "h.const",
+      [[nn, nth(1n, head(xaAirInstDsts(ci)))]],
+      xaAirInstOp(ci),
       xaAirInstArgs(ci),
       xaAirInstFacts(ci),
       xaAirInstSrc(ci),
@@ -4253,11 +4160,12 @@ export function xaAirRaRematVregsPerSlot(): bigint {
   return 48n;
 }
 
-/** True when some `val` vreg was given a stack slot (the only kind a rematerializable constant can be). */
+/** True when some `val` or `f64` vreg was given a stack slot (the only kinds a rematerializable constant can be). */
 export function xaAirRaRematAnyValSlotP(vregs: unknown, i: bigint, n: bigint, locMap: unknown): unknown {
   if ((i >= n)) {
     return null;
-  } else if ((al_equal(al_vec_ref(al_vec_ref(vregs, i), 2n), "val") &&
+  } else if (((al_equal(al_vec_ref(al_vec_ref(vregs, i), 2n), "val") ||
+      al_equal(al_vec_ref(al_vec_ref(vregs, i), 2n), "f64")) &&
     al_truthy(xaAirRaAnySlotP((locMap.get(al_vec_ref(al_vec_ref(vregs, i), 0n)) ?? null))))) {
     return true;
   } else {
@@ -4369,7 +4277,8 @@ export function xaAirRaRematSpSplit(blocks: unknown, b: bigint, nb: bigint, defp
 
 /**
  * Pre-allocation rematerialization: clones every cheap constant whose value is live across a call or safepoint at
- * its uses (where it would otherwise occupy a root register or a GC slot), so the common case needs no second
+ * its uses (where it would otherwise occupy a root register or a GC slot; for an `f64` constant only on x86-64, which
+ * has no callee-saved FP register, xa-air-ra-remat-presplit-keep), so the common case needs no second
  * allocation, after marking x86-64 loop-exit call blocks cold (xa-air-ra-xc-mark-exit-calls). Returns the function
  * unchanged when neither applies.
  */
@@ -4382,7 +4291,11 @@ export function xaAirRaRematPresplit(airFn0: unknown, target: unknown): unknown 
     return airFn;
   } else {
     const p1 = xaAirRaRematSpScan(blocks, 0n, nb, nth(0n, sc), new Map(), new Map());
-    const split = xaAirRaRematSpSplit(blocks, 0n, nb, nth(0n, p1), nth(1n, p1), nth(1n, sc), new Map());
+    const split = xaAirRaRematPresplitKeep(
+      xaAirRaRematSpSplit(blocks, 0n, nb, nth(0n, p1), nth(1n, p1), nth(1n, sc), new Map()),
+      nth(0n, sc),
+      target
+    );
     if ((al_len(split) === 0n)) {
       return airFn;
     } else {

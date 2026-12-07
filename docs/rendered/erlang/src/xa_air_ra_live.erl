@@ -3078,7 +3078,8 @@ xa_air_ra_iv_walk_inst_full(Minsts, I, N, BlkStart, Bid, IdMap, Astk, StP, Spans
     ).
 
 %% Fused single-dispatch hint classification for a single-def instruction: 4 for pure re-typing copies (when 1 use),
-%% 1 for x86-64 unary in-place ops, 2 for x86-64 commutative ALU ops, 3 for x86-64 l.mul, else 0.
+%% 1 for `l.fix.word` (a move or an in-place tag mask on both targets) and x86-64 unary in-place ops, the AArch64
+%% preferences of xa-air-ra-a64-hint-kind, 2 for x86-64 commutative ALU ops, 3 for x86-64 l.mul, else 0.
 xa_air_ra_op_hint_kind(Op, X64P, OneUseP) ->
     N = al_len(Op),
     case ((N < 4) orelse (not (al_at(Op, 0) =:= 108)) orelse (not (al_at(Op, 1) =:= 46))) of
@@ -3091,39 +3092,42 @@ xa_air_ra_op_hint_kind(Op, X64P, OneUseP) ->
                     ((C =:= 105) andalso (Op =:= "l.i64.to.ptr")) orelse
                     ((C =:= 112) andalso (Op =:= "l.ptr.to.i64")))) of
                 true -> 4;
-                false -> case (not al_truthy(X64P)) of
-                    true -> 0;
-                    false -> case (C =:= 97) of
-                        true -> case ((Op =:= "l.add") orelse (Op =:= "l.and")) of
-                            true -> 2;
-                            false -> 0
-                        end;
-                        false -> case (C =:= 111) of
-                            true -> case (Op =:= "l.or") of
+                false -> case (al_truthy(OneUseP) andalso (C =:= 102) andalso (Op =:= "l.fix.word")) of
+                    true -> 1;
+                    false -> case (not al_truthy(X64P)) of
+                        true -> xa_air_ra_a64_hint_kind(Op, C);
+                        false -> case (C =:= 97) of
+                            true -> case ((Op =:= "l.add") orelse (Op =:= "l.and")) of
                                 true -> 2;
                                 false -> 0
                             end;
-                            false -> case (C =:= 120) of
-                                true -> case (Op =:= "l.xor") of
+                            false -> case (C =:= 111) of
+                                true -> case (Op =:= "l.or") of
                                     true -> 2;
                                     false -> 0
                                 end;
-                                false -> case (C =:= 109) of
-                                    true -> case (Op =:= "l.mul") of
-                                        true -> 3;
+                                false -> case (C =:= 120) of
+                                    true -> case (Op =:= "l.xor") of
+                                        true -> 2;
                                         false -> 0
                                     end;
-                                    false -> case (C =:= 110) of
-                                        true -> case ((Op =:= "l.not") orelse (Op =:= "l.neg")) of
-                                            true -> 1;
+                                    false -> case (C =:= 109) of
+                                        true -> case (Op =:= "l.mul") of
+                                            true -> 3;
                                             false -> 0
                                         end;
-                                        false -> case (C =:= 98) of
-                                            true -> case (Op =:= "l.bswap") of
+                                        false -> case (C =:= 110) of
+                                            true -> case ((Op =:= "l.not") orelse (Op =:= "l.neg")) of
                                                 true -> 1;
                                                 false -> 0
                                             end;
-                                            false -> 0
+                                            false -> case (C =:= 98) of
+                                                true -> case (Op =:= "l.bswap") of
+                                                    true -> 1;
+                                                    false -> 0
+                                                end;
+                                                false -> 0
+                                            end
                                         end
                                     end
                                 end

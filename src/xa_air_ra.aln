@@ -2016,3 +2016,600 @@
           (xa-air-mk-fn (xa-air-fn-name air-fn) (xa-air-fn-params air-fn) (xa-air-fn-rets air-fn)
             (xa-air-fn-effects air-fn) (xa-air-fn-caps air-fn) (xa-air-ra-xc-mark blocks 0 n (car mk) nil)
             (xa-air-fn-valtbl air-fn) (xa-air-fn-valord air-fn) (xa-air-fn-blkidx air-fn) (xa-air-fn-attrs air-fn)))))))
+
+;;; ----------------------------------------------------------------------------
+;;; 3d. Loop-Aware Copy Coalescing (edge-copy partners weighted by loop depth)
+;;; ----------------------------------------------------------------------------
+;;; Each block parameter and each value copied into one on an outgoing edge prefers the register of its already
+;;; allocated edge-copy partners (a shared register makes that copy a self-move, which the parallel-copy resolver
+;;; drops). Partners are weighted by the execution weight of the edge that carries the copy (xa-air-ra-w-blk-bw:
+;;; 10^(min(depth, 4) + 1) inside loops, 1 on cold edges), so a loop backedge copy beats the preheader copy and a hot
+;;; join beats its cold slow-path arms. Every hint is only a preference: the register must be a candidate of the
+;;; interval's class, unclobbered at its crossed positions and free over its live ranges (xa-air-ra-lx-fits-p), exactly
+;;; as for any other assignment, so the R1-R4 rooting rules and fixed operand constraints are untouched.
+
+;; Copy-coalescing register hint (index) for `iv`: among the registers of its edge-copy partners (the sources copied
+;; into this block parameter, then the parameters it is copied into) that `iv` fits in, the one held by the most
+;; partners (each partner sharing it turns one edge copy into a self-move; a source live only up to its block's end-1
+;; never meets the parameter's ranges); -1 when none qualifies.
+(def xa-air-ra-lx-partner (iv cmask active rs s cm loc-map idx-m)
+  (let ((ein (xa-air-ra-iv-ein iv))
+        (eout (xa-air-ra-iv-eout iv)))
+    (if (and (null ein) (null eout))
+      -1
+      (let ((locs (if (null eout)
+                    (xa-air-ra-lx-partner-idxs ein loc-map idx-m nil)
+                    (xa-air-ra-lx-partner-idxs eout loc-map idx-m
+                      (if (null ein) nil (xa-air-ra-lx-partner-idxs ein loc-map idx-m nil))))))
+        (if (null locs)
+          -1
+          (let ((eligible (xa-air-ra-bm-andnot cmask cm)))
+            (cond
+              ((fx= eligible 0) -1)
+              ((null (cdr locs))
+               (let ((i (car locs)))
+                 (if (and (not (fx= (fxand eligible (fxshl 1 i)) 0))
+                          (xa-air-ra-lx-fits-p (vec-ref active i) rs s)) i -1)))
+              (t
+               (let ((counts (if (null (nth 8 locs))
+                               locs
+                               (let (((a !i64-vec) (i64-vec-make (vec-len active) 0)))
+                                 (xa-air-ra-lx-partner-hist locs a)))))
+                 (xa-air-ra-lx-partner-best (reverse locs) counts eligible active rs s -1 0))))))))))
+
+;; Prepends the register indices of the partners `ps` held in registers to `acc`.
+(def xa-air-ra-lx-partner-idxs (ps loc-map idx-m acc)
+  (if (null ps)
+    acc
+    (let* ((l (get loc-map (car ps)))
+           (i (if (stringp l) (get idx-m l) nil)))
+      (xa-air-ra-lx-partner-idxs (cdr ps) loc-map idx-m (if (null i) acc (cons i acc))))))
+
+;; Number of occurrences of register index `x` in a short partner list.
+(def xa-air-ra-lx-count-eq (x xs k)
+  (cond
+    ((null xs) k)
+    ((fx= x (car xs)) (xa-air-ra-lx-count-eq x (cdr xs) (fx+ k 1)))
+    (t (xa-air-ra-lx-count-eq x (cdr xs) k))))
+
+;; Count a large fan-in once in a dense register-indexed histogram. The vector is unique while building it.
+(def- xa-air-ra-lx-partner-hist (ps (counts !i64-vec)) -> !i64-vec
+  (if (null ps)
+    counts
+    (let* ((i (car ps))
+           (n (i64-vec-ref counts i)))
+      (xa-air-ra-lx-partner-hist (cdr ps) (i64-vec-set counts i (fx+ n 1))))))
+
+;; Visit only the first occurrence of each eligible register. A strict count comparison preserves
+;; the original edge order as the tie breaker, including when some candidate registers do not fit.
+(def xa-air-ra-lx-partner-best (ps all eligible active rs s best best-k)
+  (if (or (null ps) (fx= eligible 0))
+    best
+    (let* ((i (car ps))
+           (bit (fxshl 1 i)))
+      (if (fx= (fxand eligible bit) 0)
+        (xa-air-ra-lx-partner-best (cdr ps) all eligible active rs s best best-k)
+        (let* ((k (if (pairp all) (xa-air-ra-lx-count-eq i all 0) (i64-vec-ref all i)))
+               (rest-mask (fx- eligible bit)))
+          (if (and (fx> k best-k) (xa-air-ra-lx-fits-p (vec-ref active i) rs s))
+            (xa-air-ra-lx-partner-best (cdr ps) all rest-mask active rs s i k)
+            (xa-air-ra-lx-partner-best (cdr ps) all rest-mask active rs s best best-k)))))))
+
+;; Key of the edge copy `dst <- src` in the edge-copy weight map (both vreg IDs below 2^24).
+(def xa-air-ra-ecw-key (d s) (fxor (fxshl d 24) s))
+
+;; Adds weight `w` to every `(dst . src)` pair of `pairs` in the edge-copy weight map `m`.
+(def xa-air-ra-ecw-pairs (pairs w m)
+  (if (null pairs)
+    m
+    (let* ((k (xa-air-ra-ecw-key (car (car pairs)) (cdr (car pairs))))
+           (c (get m k)))
+      (xa-air-ra-ecw-pairs (cdr pairs) w (put m k (if (null c) w (fx+ c w)))))))
+
+;; Adds the edge copies `ecs` (`(succ pairs)` entries of one block) at weight `w`.
+(def xa-air-ra-ecw-ecs (ecs w m)
+  (if (null ecs) m (xa-air-ra-ecw-ecs (cdr ecs) w (xa-air-ra-ecw-pairs (nth 1 (car ecs)) w m))))
+
+;; Edge-copy weight map over the blocks of `ord` (loop depths `dv`): each copy weighs its source block's spill weight.
+(def xa-air-ra-ecw-blks (ord blks dv m)
+  (if (null ord)
+    m
+    (let ((blk (vec-ref blks (car ord))))
+      (xa-air-ra-ecw-blks (cdr ord) blks dv
+        (if (null (vec-ref blk 6)) m (xa-air-ra-ecw-ecs (vec-ref blk 6) (xa-air-ra-w-blk-bw blk (car ord) dv) m))))))
+
+;; The linear-scan context `cx` (xa-air-ra-lx-context) extended for a multi-block function with slot 14, the edge-copy
+;; weight map of `blks` laid out in `ord` (nil without edge copies or with vreg IDs past 2^24), and slot 15, true when
+;; an edge-copy partner outranks a soft copy hint (AArch64: three-address ops, so a tie saves no move of its own), and
+;; slots 16 and 17, the tie-children and edge-copy maps of `ivs` (xa-air-ra-chain-maps) for xa-air-ra-lx-chain-partner.
+(def xa-air-ra-lx-loop-cx (cx target ord blks nv ivs)
+  (if (or (fx>= nv 16777216) (not (xa-air-ra-has-any-ecs-p ord blks)))
+    cx
+    (let ((ch (xa-air-ra-chain-maps ivs (map) (map))))
+      (vec (vec-ref cx 0) (vec-ref cx 1) (vec-ref cx 2) (vec-ref cx 3) (vec-ref cx 4) (vec-ref cx 5) (vec-ref cx 6)
+           (vec-ref cx 7) (vec-ref cx 8) (vec-ref cx 9) (vec-ref cx 10) (vec-ref cx 11) (vec-ref cx 12) (vec-ref cx 13)
+           (xa-air-ra-ecw-blks ord blks (xa-air-ra-loop-depths ord blks) (map))
+           (not (equal (xa-air-ra-tgt-name target) "x86-64"))
+           (car ch) (cdr ch)))))
+
+;; `(children . eouts)` of the intervals `ivs`: vreg -> the vregs whose tie or copy hint names it, and vreg -> the block
+;; parameters it is edge-copied into (only for vregs with some).
+(def xa-air-ra-chain-maps (ivs ch eo)
+  (if (null ivs)
+    (cons ch eo)
+    (let* ((iv (car ivs))
+           (t0 (vec-ref iv 7))
+           (out (xa-air-ra-iv-eout iv)))
+      (xa-air-ra-chain-maps (cdr ivs)
+        (if (numberp t0) (put ch t0 (cons (vec-ref iv 0) (get ch t0))) ch)
+        (if (null out) eo (put eo (vec-ref iv 0) out))))))
+
+;; Lookahead coalescing hint for `iv` (whose own hints failed): the register of the first allocated block parameter that
+;; a value tied to `iv` (transitively, breadth first, up to 12 values) is edge-copied into, when `iv` fits in it and it is
+;; eligible; that value can then take `iv`'s register through its tie and the edge copy becomes a self-move. -1 if none.
+(def xa-air-ra-lx-chain-partner (iv cmask active rs s cm loc-map idx-m cx)
+  (if (fx< (vec-len cx) 18)
+    -1
+    (let ((eligible (xa-air-ra-bm-andnot cmask cm))
+          (ch (vec-ref cx 16)))
+      (if (or (fx= eligible 0) (null (get ch (vec-ref iv 0))))
+        -1
+        (xa-air-ra-chain-walk (get ch (vec-ref iv 0)) nil 12 ch (vec-ref cx 17) eligible active rs s loc-map idx-m)))))
+
+;; Breadth-first walk of xa-air-ra-lx-chain-partner over the queue `q` (then `nq`, reversed) with `k` visits left.
+(def xa-air-ra-chain-walk (q nq k ch eo eligible active rs s loc-map idx-m)
+  (cond
+    ((fx<= k 0) -1)
+    ((null q) (if (null nq) -1 (xa-air-ra-chain-walk (reverse nq) nil k ch eo eligible active rs s loc-map idx-m)))
+    (t
+     (let* ((v (car q))
+            (r (xa-air-ra-chain-fit (get eo v) eligible active rs s loc-map idx-m)))
+       (if (fx>= r 0)
+         r
+         (xa-air-ra-chain-walk (cdr q) (xa-rev-prepend (get ch v) nq) (fx- k 1) ch eo eligible active rs s loc-map
+           idx-m))))))
+
+;; First eligible register held by a parameter of `ps` that ranges `rs` fit in, or -1.
+(def xa-air-ra-chain-fit (ps eligible active rs s loc-map idx-m)
+  (if (null ps)
+    -1
+    (let* ((l (get loc-map (car ps)))
+           (i (if (stringp l) (get idx-m l) nil)))
+      (if (and (not (null i)) (not (fx= (fxand eligible (fxshl 1 i)) 0)) (xa-air-ra-lx-fits-p (vec-ref active i) rs s))
+        i
+        (xa-air-ra-chain-fit (cdr ps) eligible active rs s loc-map idx-m)))))
+
+;; True when the context ranks edge-copy partners above soft copy hints (xa-air-ra-lx-loop-cx slot 15).
+(def xa-air-ra-lx-partner-first-p (cx)
+  (and (fx> (vec-len cx) 15) (vec-ref cx 15)))
+
+;; Edge-copy partner register (xa-air-ra-lx-partner-w) taken ahead of the tie hints, or -1: on AArch64 any partner
+;; (xa-air-ra-lx-partner-first-p), elsewhere only a callee-saved one for an interval live across a call or cold
+;; safepoint, which a caller-saved tie register would make the save plan store and reload around every such call.
+(def xa-air-ra-lx-partner-pre (iv cmask active rs s cm loc-map idx-m cx)
+  (cond
+    ((xa-air-ra-lx-partner-first-p cx) (xa-air-ra-lx-partner-w iv cmask active rs s cm loc-map idx-m cx))
+    ((or (fx< (vec-len cx) 15) (not (xa-air-ra-iv-crosses-any-p iv))) -1)
+    (t
+     (let ((p (xa-air-ra-lx-partner-w iv cmask active rs s cm loc-map idx-m cx)))
+       (if (and (fx>= p 0) (fx= (fxand (vec-ref cx 10) (fxshl 1 p)) 0)) p -1)))))
+
+;; Adds weight `w` to register index `i` in the first-seen ordered `(idx . weight)` list `acc` (`out`: the entries
+;; already passed, reversed), appending a new entry for an unseen index.
+(def xa-air-ra-pw-bump (acc i w out)
+  (cond
+    ((null acc) (xa-rev-prepend out (list (cons i w))))
+    ((fx= (car (car acc)) i) (xa-rev-prepend out (cons (cons i (fx+ (cdr (car acc)) w)) (cdr acc))))
+    (t (xa-air-ra-pw-bump (cdr acc) i w (cons (car acc) out)))))
+
+;; Accumulates the eligible registers of the partners `ps` of `vid` with their edge weights (`in-p`: `ps` are the
+;; sources copied into `vid`, else the parameters `vid` is copied into); a copy missing from `ecw` weighs 1.
+(def xa-air-ra-pw-add (ps vid in-p loc-map idx-m ecw eligible acc)
+  (if (null ps)
+    acc
+    (let* ((q (car ps))
+           (l (get loc-map q))
+           (i (if (stringp l) (get idx-m l) nil)))
+      (xa-air-ra-pw-add (cdr ps) vid in-p loc-map idx-m ecw eligible
+        (if (or (null i) (fx= (fxand eligible (fxshl 1 i)) 0))
+          acc
+          (let ((w (get ecw (if in-p (xa-air-ra-ecw-key vid q) (xa-air-ra-ecw-key q vid)))))
+            (xa-air-ra-pw-bump acc i (if (null w) 1 w) nil)))))))
+
+;; Heaviest register of the first-seen ordered `(idx . weight)` list `ws` that `rs` fits in (the earliest on ties),
+;; or -1.
+(def xa-air-ra-pw-best (ws active rs s best best-w)
+  (cond
+    ((null ws) best)
+    ((and (fx> (cdr (car ws)) best-w) (xa-air-ra-lx-fits-p (vec-ref active (car (car ws))) rs s))
+     (xa-air-ra-pw-best (cdr ws) active rs s (car (car ws)) (cdr (car ws))))
+    (t (xa-air-ra-pw-best (cdr ws) active rs s best best-w))))
+
+;; Edge-weighted copy-coalescing hint (register index) for `iv`: among the eligible registers of its allocated edge-copy
+;; partners that it fits in, the one whose partners' copies carry the largest total edge weight (ties keep the
+;; xa-air-ra-lx-partner order); xa-air-ra-lx-partner itself without a weight map; -1 when none qualifies.
+(def xa-air-ra-lx-partner-w (iv cmask active rs s cm loc-map idx-m cx)
+  (let ((ecw (if (fx> (vec-len cx) 14) (vec-ref cx 14) nil))
+        (ein (xa-air-ra-iv-ein iv))
+        (eout (xa-air-ra-iv-eout iv)))
+    (cond
+      ((and (null ein) (null eout)) -1)
+      ((null ecw) (xa-air-ra-lx-partner iv cmask active rs s cm loc-map idx-m))
+      (t
+       (let ((eligible (xa-air-ra-bm-andnot cmask cm))
+             (vid (vec-ref iv 0)))
+         (if (fx= eligible 0)
+           -1
+           (let ((ws (xa-air-ra-pw-add eout vid nil loc-map idx-m ecw eligible
+                       (xa-air-ra-pw-add ein vid t loc-map idx-m ecw eligible nil))))
+             (xa-air-ra-pw-best ws active rs s -1 0))))))))
+
+;; Free candidate (xa-air-ra-lx-pick-free) that avoids a fresh callee-saved register: when the first free candidate
+;; is callee-saved (outside the caller mask, context slot 10) and not yet used (state slot 4), a free callee-saved
+;; register already used by another interval (its prologue save is paid anyway) is taken instead. Interval candidates
+;; are tried in their pool order, so caller-saved registers still come first and call-free leaf functions gain no
+;; saves; -1 when no candidate is free.
+(def xa-air-ra-lx-pick-free-cs (cands active rs s cm cx st vid)
+  (let* ((r (xa-air-ra-lx-pick-free cands active rs s cm (vec-ref cx 11) vid))
+         (used (vec-ref st 4))
+         (bit (if (fx< r 0) 0 (fxshl 1 r))))
+    (if (or (fx= bit 0) (not (fx= (fxand (vec-ref cx 10) bit) 0)) (not (fx= (fxand used bit) 0)))
+      r
+      (let ((r2 (xa-air-ra-lx-free-pass cands active rs s
+                  (fxor cm (fx- -1 (xa-air-ra-bm-andnot used (vec-ref cx 10)))) nil vid)))
+        (if (fx>= r2 0) r2 r)))))
+
+;; True when the AIR-L instruction `op dsts args` is an `f64` constant (`(l.bitcast (type f64) (i bits))`) that one
+;; register instruction rebuilds on `tname`, cheaper than a stack reload: `+0.0` (all bits clear, never `-0.0`) on both
+;; targets (x86-64 `pxor`, AArch64 `movi`) and on AArch64 every `fmov` 8-bit immediate (0.5, 1.0, -1.25, ...).
+(def xa-air-ra-remat-f64-p (op dsts args tname)
+  (and (equal op "l.bitcast")
+       (pairp dsts) (null (cdr dsts)) (equal (str (nth 1 (car dsts))) "f64")
+       (pairp args) (pairp (cdr args)) (null (cdr (cdr args)))
+       (pairp (car args)) (eq (car (car args)) 'imm-type)
+       (let ((b (nth 1 args)))
+         (and (pairp b) (eq (car b) 'imm-i) (pairp (cdr b))
+              (let ((bits (nth 1 b)))
+                (or (equal bits 0)
+                    (and (equal tname "aarch64") (numberp bits) (not (f64p bits)) (>= bits 0)
+                         (fx>= (xa-be-a64-fmov-imm8 bits) 0))))))))
+
+;; The pre-allocation split set `split` (name -> t) without its `f64` constants (`defs`: name -> defining instruction)
+;; unless `target` is x86-64: there an `f64` live across a call or safepoint always takes a stack slot, while AArch64
+;; keeps it in a callee-saved FP register whose one save beats a rebuild at every use (a spill still triggers the
+;; spill-driven retry, xa-air-ra-remat-fn).
+(def xa-air-ra-remat-presplit-keep (split defs target)
+  (if (equal (xa-air-ra-tgt-name target) "x86-64")
+    split
+    (xa-air-ra-remat-keep-val (map-keys split) defs split)))
+
+;; `split` without the names of `ks` whose definition in `defs` is not an `h.const`.
+(def xa-air-ra-remat-keep-val (ks defs split)
+  (cond
+    ((null ks) split)
+    ((equal (str (xa-air-inst-op (get defs (car ks)))) "h.const") (xa-air-ra-remat-keep-val (cdr ks) defs split))
+    (t (xa-air-ra-remat-keep-val (cdr ks) defs (del split (car ks))))))
+
+;; AArch64 coalescing preference kind of a single-def AIR-L op (first character after `l.` is `c`), in the encoding of
+;; xa-air-ra-op-hint-kind: 3 (prefer the first operand's register, then the second's) for the three-address integer and
+;; float ALU ops and 1 for the unary ones, so a value updated in a loop keeps its register when its old value dies at the
+;; update and the backedge copy becomes a self-move; else 0. Only a preference: the operands need no tie.
+(def xa-air-ra-a64-hint-kind (op c)
+  (cond
+    ((fx= c 97) (if (or (equal op "l.add") (equal op "l.and")) 3 0))
+    ((fx= c 115) (if (or (equal op "l.sub") (equal op "l.shl") (equal op "l.shr") (equal op "l.sar")) 3 0))
+    ((fx= c 111) (if (equal op "l.or") 3 0))
+    ((fx= c 120) (if (equal op "l.xor") 3 0))
+    ((fx= c 109) (if (equal op "l.mul") 3 0))
+    ((fx= c 110) (if (or (equal op "l.not") (equal op "l.neg")) 1 0))
+    ((fx= c 102)
+     (if (or (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fmul") (equal op "l.fdiv")
+             (equal op "l.fmin") (equal op "l.fmax")) 3 0))
+    (t 0)))
+
+;; AIR-L remat fixture: `+0.0` and `fmov`-immediate `f64` constants (k of them past the first two) live across two calls.
+(def xa-air-ra-bs-remat-f64-src (k)
+  (cat "(func rm_f64 ((x val) (w f64)) -> (f64) (attrs (effects read write alloc move hp trap div)) "
+       "(block entry ((x val) (w f64)) (= (z0 f64) (l.bitcast (type f64) (i 0))) "
+       "(= (z1 f64) (l.bitcast (type f64) (i 4607182418800017408))) "
+       (xa-air-ra-bs-rf64-defs 0 k "")
+       "(= (r1 val) (call g x)) (= (a0 f64) (l.fadd w z0)) (= (r2 val) (call g r1)) (= (b0 f64) (l.fmul a0 z1)) "
+       (xa-air-ra-bs-rf64-uses 0 k "") "(= (c f64) (l.fadd b" (str k) " z0)) (ret c)))"))
+
+;; Definitions `q<i> = 0.5 * (i + 2)` (exact `fmov` immediates for i < 14) for i in [i, k).
+(def xa-air-ra-bs-rf64-defs (i k acc)
+  (if (fx>= i k)
+    acc
+    (xa-air-ra-bs-rf64-defs (fx+ i 1) k
+      (cat acc "(= (q" (str i) " f64) (l.bitcast (type f64) (i " (str (xa-air-ra-bs-rf64-bits i)) "))) "))))
+
+;; IEEE-754 bits of `0.5 * (i + 2)` for 0 <= i < 14 (1.0 through 7.5).
+(def xa-air-ra-bs-rf64-bits (i)
+  (nth i (list 4607182418800017408 4609434218613702656 4611686018427387904 4612811918334230528 4613937818241073152
+               4615063718147915776 4616189618054758400 4617315517961601024 4617878467915022336 4618441417868443648
+               4619004367821864960 4619567317775286272 4620130267728707584 4620693217682128896)))
+
+;; Uses `b<i+1> = b<i> + q<i>` after the calls for i in [i, k).
+(def xa-air-ra-bs-rf64-uses (i k acc)
+  (if (fx>= i k)
+    acc
+    (xa-air-ra-bs-rf64-uses (fx+ i 1) k
+      (cat acc "(= (b" (str (fx+ i 1)) " f64) (l.fadd b" (str i) " q" (str i) ")) "))))
+
+;; True when no rematerializable `f64` constant of the final function `fn1` (allocation `ra1` of `mfn1`) lives in a
+;; stack slot.
+(def xa-air-ra-bs-rf64-none-left-p (fn1 mfn1 ra1 target)
+  (let ((sc (xa-air-ra-remat-scan-blks (xa-air-fn-blocks fn1) 0 (vec-len (xa-air-fn-blocks fn1))
+              (xa-air-ra-tgt-name target) (map) (map))))
+    (fx= (map-len (xa-air-ra-remat-spilled (vec-ref mfn1 2) 0 (vec-len (vec-ref mfn1 2)) (xa-air-ra-res-loc-map ra1)
+                    (nth 0 sc) (map) (map)))
+         0)))
+
+;; One target's `f64` remat check through the backend allocation `rm` (xa-be-x64-ra-remat / xa-be-a64-ra-remat):
+;; the function was split, the frame is strictly smaller than the unsplit allocation's, the post-RA checker accepts it
+;; and no cheap `f64` constant is left in a stack slot.
+(def xa-air-ra-bs-rf64-ok-p (air-fn mir0 rm target)
+  (let ((ra0 (xa-air-ra-allocate (nth 0 mir0) target))
+        (mfn1 (nth 0 (nth 1 rm)))
+        (ra1 (nth 2 rm)))
+    (and (not (eq (nth 0 rm) air-fn))
+         (fx< (xa-air-ra-res-total-frame-bytes ra1) (xa-air-ra-res-total-frame-bytes ra0))
+         (not (null (car (xa-air-ra-check-result mfn1 target ra1))))
+         (xa-air-ra-bs-rf64-none-left-p (nth 0 rm) mfn1 ra1 target))))
+
+;; Bench-suite group: x86-64 splits `+0.0` across calls before allocation (no callee-saved FP register), AArch64 keeps
+;; the two-constant fixture in callee-saved FP registers (unsplit) and rematerializes the spilled `fmov` immediates of
+;; the 12-constant fixture by the spill-driven retry, both with a clean post-RA check and a smaller frame.
+(def xa-air-ra-bs-remat-f64 (tx64 ta64)
+  (let ((f0 (cdr (xa-air-parse-func (car (xa-std-parse-lisp (xa-air-ra-bs-remat-f64-src 0))))))
+        (f12 (cdr (xa-air-parse-func (car (xa-std-parse-lisp (xa-air-ra-bs-remat-f64-src 12)))))))
+    (and (xa-air-ra-bs-rf64-ok-p f0 (xa-be-x64-build-mir f0 tx64) (xa-be-x64-ra-remat f0 nil t tx64 nil) tx64)
+         (eq (xa-air-ra-remat-presplit f0 ta64) f0)
+         (xa-air-ra-bs-rf64-ok-p f12 (xa-be-a64-build-mir-with-scan f12 ta64 nil)
+           (xa-be-a64-ra-remat f12 nil t ta64 nil) ta64))))
+
+;; AIR-L loop-coalescing fixture 1: four `val` accumulators updated through raw arithmetic and re-tagged with
+;; `l.fix.word`, so every update can stay in its loop parameter's register.
+(def xa-air-ra-bs-lc-src1 ()
+  (cat "(func lc ((n val) (i val) (a val) (b val) (c val)) -> (val) (attrs (effects div)) "
+       "(block entry ((n val) (i val) (a val) (b val) (c val)) (jump hd i a b c)) "
+       "(block hd ((i1 val) (a1 val) (b1 val) (c1 val)) (attrs loop-header) "
+       "(= (li i64) (l.val.bits i1)) (= (ln i64) (l.val.bits n)) (= (k b1) (l.lt li ln)) (br k body ex)) "
+       "(block body () (= (la i64) (l.val.bits a1)) (= (lb i64) (l.val.bits b1)) (= (lc i64) (l.val.bits c1)) "
+       "(= (ni i64) (l.add li (i 8))) (= (na i64) (l.add la li)) (= (nb i64) (l.xor lb (i 16))) "
+       "(= (nc i64) (l.sub lc (i 24))) (= (vc val) (l.fix.word nc) (attr tag0 t)) "
+       "(= (vb val) (l.fix.word nb) (attr tag0 t)) (= (va val) (l.fix.word na) (attr tag0 t)) "
+       "(= (vi val) (l.fix.word ni) (attr tag0 t)) (jump hd vi va vb vc)) "
+       "(block ex () (= (r1 i64) (l.val.bits a1)) (= (r2 i64) (l.val.bits b1)) (= (r3 i64) (l.add r1 r2)) "
+       "(= (r val) (l.fix.word r3)) (ret r)))"))
+
+;; AIR-L loop-coalescing fixture 2: a loop join whose parameter is fed by a hot fast path and two cold runtime calls (both
+;; results in the return register), so the edge weights, not the partner count, steer the parameter to the hot value.
+(def xa-air-ra-bs-lc-src2 ()
+  (cat "(func lj ((n val) (i val) (a val)) -> (val) (attrs (effects read write alloc move hp trap div)) "
+       "(block entry ((n val) (i val) (a val)) (jump hd i a)) "
+       "(block hd ((i1 val) (a1 val)) (attrs loop-header) "
+       "(= (li i64) (l.val.bits i1)) (= (ln i64) (l.val.bits n)) (= (k b1) (l.lt li ln)) (br k body ex)) "
+       "(block body () (= (la i64) (l.val.bits a1)) (= (sh i64) (l.shl la (i 1))) (= (ov b1) (l.lt sh la)) "
+       "(br ov cold1 chk)) "
+       "(block chk () (= (z b1) (l.eq sh (i 0))) (br z cold2 hot)) "
+       "(block hot () (= (vf val) (l.fix.word sh) (attr tag0 t)) (jump join vf)) "
+       "(block cold1 () (attrs cold) (= (vb val) (call.rt (sym rt_i64_to_val) sh)) (jump join vb)) "
+       "(block cold2 () (attrs cold) (= (vc val) (call.rt (sym rt_i64_to_val) la)) (jump join vc)) "
+       "(block join ((p val)) (= (lp i64) (l.val.bits p)) (= (na i64) (l.and lp (i 65528))) "
+       "(= (ni i64) (l.add li (i 8))) (= (va val) (l.fix.word na) (attr tag0 t)) "
+       "(= (vi val) (l.fix.word ni) (attr tag0 t)) (jump hd vi va)) "
+       "(block ex () (ret a1)))"))
+
+;; True when the vregs named `a` and `b` share one register in the backend allocation `rm` (`(air-fn mir-res ra-res)`).
+(def xa-air-ra-bs-lc-same-p (rm a b)
+  (let* ((vmap (nth 1 (nth 1 rm)))
+         (lm (xa-air-ra-res-loc-map (nth 2 rm)))
+         (la (get lm (xa-air-ra-vmap-get vmap a))))
+    (and (stringp la) (equal la (get lm (xa-air-ra-vmap-get vmap b))))))
+
+;; One target's loop-coalescing check of the backend allocation `rm` of a fixture: the post-RA checker accepts it,
+;; the hot loop blocks need at most `max-movs` register moves and (when `a` is a name) vregs `a` and `b` share a register.
+(def xa-air-ra-bs-lc-ok-p (rm target max-movs a b)
+  (let ((mfn (nth 0 (nth 1 rm)))
+        (res (nth 2 rm)))
+    (and (not (null (car (xa-air-ra-check-result mfn target res))))
+         (fx<= (nth 1 (xa-air-ra-loop-stats-res mfn res (xa-air-ra-ls-fw rm target))) max-movs)
+         (or (null a) (xa-air-ra-bs-lc-same-p rm a b)))))
+
+;; Bench-suite group: the loop accumulators of fixture 1 keep their registers across the backedge (x86-64: only the
+;; induction update, whose old value is still read, moves; AArch64: one move), and the join parameter of fixture 2
+;; shares the hot path's register (the moves go to the cold call edges) on both targets.
+(def xa-air-ra-bs-loop-coalesce (tx64 ta64)
+  (let ((f1 (cdr (xa-air-parse-func (car (xa-std-parse-lisp (xa-air-ra-bs-lc-src1))))))
+        (f2 (cdr (xa-air-parse-func (car (xa-std-parse-lisp (xa-air-ra-bs-lc-src2)))))))
+    (and (xa-air-ra-bs-lc-ok-p (xa-be-x64-ra-remat f1 nil t tx64 nil) tx64 2 nil nil)
+         (xa-air-ra-bs-lc-ok-p (xa-be-a64-ra-remat f1 nil t ta64 nil) ta64 1 nil nil)
+         (xa-air-ra-bs-lc-ok-p (xa-be-x64-ra-remat f2 nil t tx64 nil) tx64 2 "p" "sh")
+         (xa-air-ra-bs-lc-ok-p (xa-be-a64-ra-remat f2 nil t ta64 nil) ta64 4 "p" "sh"))))
+
+;;; ----------------------------------------------------------------------------
+;;; 3e. Loop Allocation Statistics (edge-copy moves, in-loop spill traffic, callee saves)
+;;; ----------------------------------------------------------------------------
+;;; Measurement entry for the loop-aware allocator heuristics: it runs the real x86-64 and AArch64 MIR builders and
+;;; allocations over the functions of an AIR-L module and reports, per function and target, the edge-copy moves, the
+;;; register moves and stack-slot operand references inside hot loop blocks, the slot count, the callee-saved registers
+;;; saved and the frame size (xa-air-ra-loop-stats-res).
+
+;; Loop depth of block `b` under the depth vector `dv` (nil: no loop), 0 for a cold block.
+(def xa-air-ra-ls-depth (blks dv b)
+  (if (or (null dv) (vec-ref (vec-ref blks b) 2)) 0 (i64-vec-ref dv b)))
+
+;; `(total . in-loop)` edge-copy moves of the resolved parallel copies `pcs` (`(bid succ movs)` entries).
+(def xa-air-ra-ls-edge-movs (pcs blks dv tot lp)
+  (if (null pcs)
+    (cons tot lp)
+    (let* ((pc (car pcs))
+           (k (xa-list-len (nth 2 pc)))
+           (in-p (and (fx> (xa-air-ra-ls-depth blks dv (nth 0 pc)) 0) (fx> (xa-air-ra-ls-depth blks dv (nth 1 pc)) 0))))
+      (xa-air-ra-ls-edge-movs (cdr pcs) blks dv (fx+ tot k) (if in-p (fx+ lp k) lp)))))
+
+;; Operands of `opnds` whose vreg lives in a stack slot of `loc-map`, added to `acc`.
+(def xa-air-ra-ls-slot-opnds (opnds loc-map acc)
+  (if (null opnds)
+    acc
+    (xa-air-ra-ls-slot-opnds (cdr opnds) loc-map
+      (if (xa-air-ra-any-slot-p (get loc-map (vec-ref (car opnds) 1))) (fx+ acc 1) acc))))
+
+;; Register moves operand constraints of `opnds` (uses, or defs with uses `uses`) need under `loc-map`: a fixed
+;; register other than the location, or a tied def away from its source.
+(def xa-air-ra-ls-con-movs (opnds uses loc-map acc)
+  (if (null opnds)
+    acc
+    (let* ((o (car opnds))
+           (con (vec-ref o 2))
+           (loc (get loc-map (vec-ref o 1)))
+           (k (cond
+                ((not (pairp con)) 0)
+                ((eq (car con) 'fixed) (if (equal loc (nth 1 con)) 0 1))
+                ((and (eq (car con) 'tied) (numberp (nth 1 con)) (fx< (nth 1 con) (xa-list-len uses)))
+                 (if (equal loc (get loc-map (vec-ref (nth (nth 1 con) uses) 1))) 0 1))
+                (t 0))))
+      (xa-air-ra-ls-con-movs (cdr opnds) uses loc-map (fx+ acc k)))))
+
+;; 1 when the single-def re-typing instruction `mi` (lowered to a register move) moves between two different
+;; locations under `lx` = `#(loc-map fw)`, else 0. An `l.fix.word` counts when `fw` is t (x86-64: two-address, so a
+;; different destination costs a move) or holds its def (AArch64: a proven tag makes it a plain move, else one `and`).
+(def xa-air-ra-ls-copy-mov (mi lx)
+  (let ((op (vec-ref mi 0))
+        (uses (vec-ref mi 1))
+        (defs (vec-ref mi 2))
+        (lm (vec-ref lx 0))
+        (fw (vec-ref lx 1)))
+    (if (and (pairp uses) (null (cdr uses)) (pairp defs) (null (cdr defs))
+             (or (xa-air-ra-copy-op-p op)
+                 (and (equal op "l.fix.word") (or (eq fw t) (and (not (null fw)) (has fw (vec-ref (car defs) 1))))))
+             (not (equal (get lm (vec-ref (car uses) 1)) (get lm (vec-ref (car defs) 1)))))
+      1
+      0)))
+
+;; `(moves . slot-refs)` of the instructions `minsts[i..n)` added to `acc`: constraint and copy moves, and stack-slot
+;; operand references (`lx` as in xa-air-ra-ls-copy-mov).
+(def xa-air-ra-ls-slot-insts (minsts i n lx acc)
+  (if (fx>= i n)
+    acc
+    (let* ((mi (vec-ref minsts i))
+           (uses (vec-ref mi 1))
+           (defs (vec-ref mi 2))
+           (lm (vec-ref lx 0))
+           (mv (fx+ (xa-air-ra-ls-copy-mov mi lx)
+                    (xa-air-ra-ls-con-movs defs uses lm (xa-air-ra-ls-con-movs uses uses lm 0)))))
+      (xa-air-ra-ls-slot-insts minsts (fx+ i 1) n lx
+        (cons (fx+ (car acc) mv)
+              (xa-air-ra-ls-slot-opnds defs lm (xa-air-ra-ls-slot-opnds uses lm (cdr acc))))))))
+
+;; `(moves . slot-refs)` (xa-air-ra-ls-slot-insts) inside the hot loop blocks of `ord`.
+(def xa-air-ra-ls-slot-refs (ord blks dv lx acc)
+  (if (null ord)
+    acc
+    (let ((b (car ord)))
+      (xa-air-ra-ls-slot-refs (cdr ord) blks dv lx
+        (if (fx> (xa-air-ra-ls-depth blks dv b) 0)
+          (let ((mis (vec-ref (vec-ref blks b) 4))) (xa-air-ra-ls-slot-insts mis 0 (vec-len mis) lx acc))
+          acc)))))
+
+;; Execution-weighted move cost of an allocation: every edge-copy move, constraint or copy move and stack-slot operand
+;; reference of `ord`'s blocks times its block's spill weight (xa-air-ra-w-blk-bw), with edge copies `pcs`.
+(def xa-air-ra-ls-wcost (ord blks dv lx pcs acc)
+  (cond
+    ((pairp pcs)
+     (let ((pc (car pcs)))
+       (xa-air-ra-ls-wcost ord blks dv lx (cdr pcs)
+         (fx+ acc (fx* (xa-list-len (nth 2 pc)) (xa-air-ra-w-blk-bw (vec-ref blks (nth 0 pc)) (nth 0 pc) dv))))))
+    ((null ord) acc)
+    (t
+     (let* ((b (car ord))
+            (blk (vec-ref blks b))
+            (mis (vec-ref blk 4))
+            (r (xa-air-ra-ls-slot-insts mis 0 (vec-len mis) lx (cons 0 0))))
+       (xa-air-ra-ls-wcost (cdr ord) blks dv lx nil
+         (fx+ acc (fx* (fx+ (car r) (cdr r)) (xa-air-ra-w-blk-bw blk b dv))))))))
+
+;; Vreg IDs (under the MIR name map `vmap`) of the `l.fix.word` definitions of `insts[i..n)` with a proven tag
+;; (`tag0`), added to `m`.
+(def xa-air-ra-ls-tag0-insts (insts i n vmap m)
+  (if (fx>= i n)
+    m
+    (let* ((ins (vec-ref insts i))
+           (dsts (xa-air-inst-dsts ins))
+           (vid (if (and (equal (str (xa-air-inst-op ins)) "l.fix.word") (pairp dsts)
+                         (xa-be-a64-attr-flag-p (xa-air-inst-attrs ins) "tag0"))
+                  (xa-air-ra-vmap-get vmap (nth 0 (car dsts)))
+                  nil)))
+      (xa-air-ra-ls-tag0-insts insts (fx+ i 1) n vmap (if (numberp vid) (put m vid t) m)))))
+
+;; xa-air-ra-ls-tag0-insts over every block of `blocks` from `b`.
+(def xa-air-ra-ls-tag0 (blocks b vmap m)
+  (if (fx>= b (vec-len blocks))
+    m
+    (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
+      (xa-air-ra-ls-tag0 blocks (fx+ b 1) vmap (xa-air-ra-ls-tag0-insts insts 0 (vec-len insts) vmap m)))))
+
+;; Number of vregs `vregs[i..n)` placed in a stack slot.
+(def xa-air-ra-ls-n-slots (vregs i n loc-map acc)
+  (if (fx>= i n)
+    acc
+    (xa-air-ra-ls-n-slots vregs (fx+ i 1) n loc-map
+      (if (xa-air-ra-any-slot-p (get loc-map (vec-ref (vec-ref vregs i) 0))) (fx+ acc 1) acc))))
+
+;; Statistics `(edge-movs loop-movs loop-slot-refs slots callee-saves frame-bytes wcost)` of allocation `res` of `mfn`:
+;; all edge-copy moves; the register moves inside hot loop blocks (their outgoing edge copies, unmet fixed and tied
+;; constraints and re-typing copies between two registers); the stack-slot operand references there (reloads and spill
+;; stores); the stack-slot vregs; the callee-saved registers saved; the frame size; the weighted cost xa-air-ra-ls-wcost
+;; (`fw`: the `l.fix.word` move rule of xa-air-ra-ls-copy-mov).
+(def xa-air-ra-loop-stats-res (mfn res fw)
+  (let* ((blks (vec-ref mfn 3))
+         (vregs (vec-ref mfn 2))
+         (ord (xa-air-ra-res-order res))
+         (dv (xa-air-ra-loop-depths ord blks))
+         (lm (xa-air-ra-res-loc-map res))
+         (lx (vec lm fw))
+         (em (xa-air-ra-ls-edge-movs (xa-air-ra-res-parcopies res) blks dv 0 0))
+         (sr (xa-air-ra-ls-slot-refs ord blks dv lx (cons 0 0))))
+    (list (car em) (fx+ (cdr em) (car sr)) (cdr sr) (xa-air-ra-ls-n-slots vregs 0 (vec-len vregs) lm 0)
+          (fx+ (xa-list-len (xa-air-ra-res-saved-roots res))
+               (fx+ (xa-list-len (xa-air-ra-res-saved-rawsave res)) (xa-list-len (xa-air-ra-res-saved-fpsave res))))
+          (xa-air-ra-res-total-frame-bytes res)
+          (xa-air-ra-ls-wcost ord blks dv lx (xa-air-ra-res-parcopies res) 0))))
+
+;; Per-target statistics of AIR-L function `fn` through the backend rematerializing allocations.
+(def xa-air-ra-loop-stats-fn (fn tx ta)
+  (let ((rx (xa-be-x64-ra-remat fn nil nil tx nil))
+        (ra (xa-be-a64-ra-remat fn nil nil ta nil)))
+    (list (xa-air-fn-name fn)
+          (cons 'x64 (xa-air-ra-loop-stats-res (nth 0 (nth 1 rx)) (nth 2 rx) (xa-air-ra-ls-fw rx tx)))
+          (cons 'a64 (xa-air-ra-loop-stats-res (nth 0 (nth 1 ra)) (nth 2 ra) (xa-air-ra-ls-fw ra ta))))))
+
+;; The `l.fix.word` move rule (xa-air-ra-ls-copy-mov) of the backend allocation `rm` (`(air-fn mir-res ra-res)`) on
+;; `target`: t on x86-64, else the proven-tag definitions of its final function.
+(def xa-air-ra-ls-fw (rm target)
+  (if (equal (xa-air-ra-tgt-name target) "x86-64")
+    t
+    (xa-air-ra-ls-tag0 (xa-air-fn-blocks (nth 0 rm)) 0 (nth 1 (nth 1 rm)) (map))))
+
+;; Statistics of the `func` forms of `forms` whose names do not start with `xa-` (the embedded standard library).
+(def xa-air-ra-loop-stats-forms (forms tx ta acc)
+  (cond
+    ((null forms) (reverse acc))
+    ((and (pairp (car forms)) (equal (xa-air-ident-str (car (car forms))) "func")
+          (not (xa-air-ra-parcopy-starts-with-p (xa-air-ident-str (nth 1 (car forms))) "xa-")))
+     (let ((pr (xa-air-parse-func (car forms))))
+       (xa-air-ra-loop-stats-forms (cdr forms) tx ta
+         (if (car pr) (cons (xa-air-ra-loop-stats-fn (cdr pr) tx ta) acc) acc))))
+    (t (xa-air-ra-loop-stats-forms (cdr forms) tx ta acc))))
+
+;; `--call xa-air-ra-loop-stats --aln-file-arg <air-l>`: per-function loop allocation statistics of an AIR-L module
+;; dump (`alien --emit-air-l`), one `(name (x64 ...) (a64 ...))` entry each (fields as xa-air-ra-loop-stats-res).
+(def xa-air-ra-loop-stats (forms)
+  (let ((mod
+          (cond
+            ((and (pairp forms) (pairp (car forms)) (equal (xa-air-ident-str (car (car forms))) "air-module"))
+             (car forms))
+            ((pairp forms) forms)
+            (t nil))))
+    (xa-air-ra-loop-stats-forms (if (null mod) nil (cdr mod)) (xa-air-ra-target-x64) (xa-air-ra-target-a64) nil)))
