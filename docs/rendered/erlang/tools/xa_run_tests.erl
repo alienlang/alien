@@ -2864,6 +2864,8 @@ xrt_fmt_check_bench_files() ->
         "bench/fem/alien.aln",
         "bench/fem2d/run.aln",
         "bench/fem2d/alien.aln",
+        "bench/bem_hmatrix/run.aln",
+        "bench/bem_hmatrix/alien.aln",
         "bench/cfd/run.aln",
         "bench/cfd/alien.aln",
         "bench/fvm_euler/run.aln",
@@ -3296,6 +3298,9 @@ xrt_fmt_check_test_files() ->
         "tests/exp_fem_edge_test.aln",
         "tests/exp_fem2d_test.aln",
         "tests/exp_fem2d_edge_test.aln",
+        "tests/exp_bem_hmatrix_test.aln",
+        "tests/exp_bem_hmatrix_edge_test.aln",
+        "tests/exp_bem_hmatrix_review_test.aln",
         "tests/exp_raytrace_test.aln",
         "tests/exp_raytrace_hostile_test.aln",
         "tests/exp_raytrace_regress_test.aln",
@@ -4722,7 +4727,7 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
         xrt_cmd_job(
             "exp-fem-test",
             "",
-            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["fem", "fem2d"]),
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["fem", "fem2d", "bem_hmatrix"]),
             EnvS,
             Wd,
             nil
