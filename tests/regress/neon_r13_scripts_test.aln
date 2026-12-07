@@ -466,17 +466,44 @@
                (cat (nth 1 r-m24) m24-err)))
          (_rm1 (sys-unlink (cat repo "/bench/sub/timings.json")))
          (_rm2 (sys-unlink (cat repo "/bench/sub/link.json")))
-         ;; [BENCH-MARKER] guard: paired blocks, inline backticks, and fenced examples pass; malformed/unmatched/nested/unclosed fail.
+         ;; [BENCH-MARKER] guard: paired blocks, inline backticks, escaped backslashes, and fenced examples pass; malformed/unmatched/nested/duplicate/unclosed fail.
          (_wbm-ok (write-file (cat repo "/docs/indexed.md")
                     (cat "# Intro\n\n"
                          "Mention `<!-- BENCH:FOO:START -->` in inline code.\n"
+                         "Escaped backslash before inline code: \\\\`<!-- BENCH:ESC:START -->` and \\\\`" em "`.\n"
+                         "<!-- Regular comment mentioning bench: nothing -->\n"
                          "<!-- BENCH:DEMO:START -->\n- ok\n<!-- BENCH:DEMO:END -->\n"
                          "<!-- BENCH:INLINE:START -->ok<!-- BENCH:INLINE:END -->\n"
                          "```markdown\n<!-- BENCH:FENCED:START -->\n```\n")))
          (r-bm-ok (r13-exec (list runner script "--root" repo "--check")))
          (_5 (r13-assert (fx= (nth 0 r-bm-ok) 0)
-               "sync-doc-hygiene accepts paired BENCH markers, same-line pairs, inline code mentions, and fenced examples"
+               "sync-doc-hygiene accepts paired BENCH markers, same-line pairs, inline code mentions, escaped backslashes, and fenced examples"
                (cat (nth 1 r-bm-ok) (nth 2 r-bm-ok))))
+         ;; Verify inline-code BENCH:START does NOT poison step-bench and block link synchronization in sync-doc-links.
+         (_dsrc (sys-mkdir (cat repo "/src")))
+         (_wsrc (write-file (cat repo "/src/bench_sync.aln") ";; header\n(def bench-sync-fn (x) x)\n"))
+         (_wbm-sync (write-file (cat repo "/docs/indexed.md")
+                      (cat "# Intro\n\n"
+                           "Mention `<!-- BENCH:FOO:START -->` in inline code.\n"
+                           "<!-- BENCH:OK:START -->\n- body\n<!-- BENCH:OK:END --> `<!-- BENCH:BAR:START -->`\n"
+                           "See [`bench-sync-fn`](../src/bench_sync.aln#L99).\n")))
+         (r-bm-sync (r13-exec (list runner script "--root" repo)))
+         (idx-synced (read-file (cat repo "/docs/indexed.md")))
+         (_5b (r13-assert (and (fx= (nth 0 r-bm-sync) 0)
+                               (r13-contains idx-synced "[`bench-sync-fn`](../src/bench_sync.aln#L2)"))
+                "sync-doc-links rewrites drifted links after inline-code BENCH:START mentions"
+                (cat (nth 1 r-bm-sync) (nth 2 r-bm-sync) " file=" idx-synced)))
+         ;; Verify real BENCH block still protects links inside it from being rewritten.
+         (_wbm-prot (write-file (cat repo "/docs/indexed.md")
+                      (cat "# Intro\n\n"
+                           "<!-- BENCH:REAL:START -->\n"
+                           "See [`bench-sync-fn`](../src/bench_sync.aln#L99).\n"
+                           "<!-- BENCH:REAL:END -->\n")))
+         (r-bm-prot (r13-exec (list runner script "--root" repo)))
+         (_5c (r13-assert (and (fx= (nth 0 r-bm-prot) 1)
+                               (r13-contains (nth 2 r-bm-prot) "(inside BENCH block; not rewritten)"))
+                "sync-doc-links still refuses to rewrite links inside real BENCH blocks"
+                (cat (nth 1 r-bm-prot) (nth 2 r-bm-prot))))
          (_wbm-bad (write-file (cat repo "/docs/indexed.md")
                      (cat "# Intro\n\n"
                           "<!-- BENCH:ORPHAN:END -->\n"
@@ -485,6 +512,11 @@
                           "<!-- BENCH:WRONG:END -->\n"
                           "<!-- BENCH:BAD NAME:START -->\n"
                           "<!-- BENCH:NO_CLOSE:START\n"
+                          "<!-- BENCH:DUP:START -->\n<!-- BENCH:DUP:END -->\n"
+                          "<!-- BENCH:DUP:START -->\n<!-- BENCH:DUP:END -->\n"
+                          "<!--BENCH:NOSPACE:START -->\n"
+                          "<!--  BENCH:TWOSPACE:START -->\n"
+                          "<!-- bench:LOWER:START -->\n"
                           "unclosed ` backtick <!-- BENCH:UNCLOSED:START -->\n")))
          (r-bm-bad (r13-exec (list runner script "--root" repo "--check")))
          (bm-err (nth 2 r-bm-bad))
@@ -494,8 +526,12 @@
                               (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:6: mismatched BENCH:END 'WRONG'")
                               (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:7: malformed BENCH marker 'BAD NAME:START'")
                               (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:8: malformed BENCH marker (missing closing '-->')")
-                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:9: unclosed BENCH:START 'UNCLOSED'"))
-               "sync-doc-hygiene rejects unmatched, nested, mismatched, malformed, unclosed-comment, and unclosed BENCH markers"
+                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:11: duplicate BENCH block 'DUP' (first seen at line 9)")
+                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:13: malformed BENCH marker 'BENCH:NOSPACE:START'")
+                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:14: malformed BENCH marker 'BENCH:TWOSPACE:START'")
+                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:15: malformed BENCH marker 'bench:LOWER:START'")
+                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:16: unclosed BENCH:START 'UNCLOSED'"))
+               "sync-doc-hygiene rejects unmatched, nested, mismatched, malformed, duplicate, bad-prefix, unclosed-comment, and unclosed BENCH markers"
                (cat (nth 1 r-bm-bad) bm-err))))
     t))
 
