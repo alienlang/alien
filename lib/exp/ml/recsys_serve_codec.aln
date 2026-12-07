@@ -201,7 +201,7 @@
                             (max-items i64) (table-sizes (? (list i64)))) -> (pair sym any)
     (let ((total-len (len raw)))
       (cond
-        ((or (fx<= num-dense 0) (fx<= num-sparse 0) (fx<= max-items 0))
+        ((or (fx<= num-dense 0) (fx< num-sparse 0) (fx<= max-items 0))
          (cons 'err "binary predict: invalid server feature or batch configuration"))
         ((fx< total-len 20)
          (cons 'err "binary predict: payload shorter than 20-byte header"))
