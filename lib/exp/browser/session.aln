@@ -157,11 +157,14 @@
            (relayout-session s1))))))
 
   ;; Commit a newly audited AmlDoc into the session, preserving forward history when loading a back/forward
-  ;; target (`raw-url == last-nav-url`) and clearing forward history only on fresh navigations (M6 fix).
+  ;; target and clearing forward history only on fresh navigations (M6 fix). Back/forward moves `url` to its
+  ;; target as well as `last-nav-url`, while a link click (session-click) only sets `last-nav-url`, so loading a
+  ;; clicked link is a fresh navigation that pushes the page it was clicked on.
   (def- commit-loaded-doc ((sess BrowserSession) (raw-url str) (orig u/Origin) (doc ast/AmlDoc)
                           (rep sv/SecReport) (push-hist bool)) -> (res/Result BrowserSession str)
     (let* ((is-hist-replay? (and (> (len (browsersession-last-nav-url sess)) 0)
-                                 (equal (browsersession-last-nav-url sess) raw-url)))
+                                 (equal (browsersession-last-nav-url sess) raw-url)
+                                 (equal (browsersession-url sess) raw-url)))
            (do-push? (and push-hist (not is-hist-replay?)))
            (prev-url (browsersession-url sess))
            (hb (if (and do-push? (> (len prev-url) 0) (not (equal prev-url raw-url)))
