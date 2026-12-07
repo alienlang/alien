@@ -12,12 +12,13 @@
 ;;;      bounds, scalar25519, ML-KEM, ML-DSA, SLH-DSA/HPKE, webauth JWKS, P-256, crypto_safe, Wycheproof/ACVP, the
 ;;;      Wycheproof-derived classical corpus, the ACVP-style PQC KAT suite, the P-256 fast path, SHA-256 and
 ;;;      SHA-512/384 HW parity and linked dudect smoke across -O1, -O2, GC64K and AArch64 (qemu-aarch64).
-;;;   3. Remaining tests/crypto/*_test.aln suites (`aes_ct_test.aln` across -O1/-O2/GC64K, `csprng_secret_test.aln`
-;;;      with automatic `--qemu` discovery, `hw_aead_v2_test.aln` through `hw_aead_v2_driver.aln` (hardware dispatch,
-;;;      `ALIEN_NO_HW_AEAD=1`, -O1/-O2/GC64K and `qemu-aarch64` against live OpenSSL), `pqc_x509_ssh_test.aln` at
-;;;      -O1/-O2 with live OpenSSL / ssh-keygen interop, `scram_test.aln` (RFC 5802 / RFC 7677 SCRAM-SHA-256) at
-;;;      -O1/-O2/GC64K, `crypto_safe_static_test.aln` (compile-time misuse rejection + GCM-SIV CT-taint audit), plus
-;;;      any newly added tests/crypto/*_test.aln).
+;;;   3. Remaining tests/crypto/*_test.aln suites (`adversarial_cve_suite.aln` across -O1/-O2/GC64K,
+;;;      `aes_ct_test.aln` across -O1/-O2/GC64K, `csprng_secret_test.aln` with automatic `--qemu` discovery,
+;;;      `hw_aead_v2_test.aln` through `hw_aead_v2_driver.aln` (hardware dispatch, `ALIEN_NO_HW_AEAD=1`,
+;;;      -O1/-O2/GC64K and `qemu-aarch64` against live OpenSSL), `pqc_x509_ssh_test.aln` at -O1/-O2 with live
+;;;      OpenSSL / ssh-keygen interop, `scram_test.aln` (RFC 5802 / RFC 7677 SCRAM-SHA-256) at -O1/-O2/GC64K,
+;;;      `crypto_safe_static_test.aln` (compile-time misuse rejection + GCM-SIV CT-taint audit), plus any newly
+;;;      added tests/crypto/*_test.aln).
 ;;;   4. The dudect timing harness positive control (DUDECT_SANITY_OK); CT rows are printed, not gated.
 ;;;   5. All 7 OpenSSL 3.5+ differential drivers (`diff_openssl_fuzz.py`, `diff_pqc_openssl.py`,
 ;;;      `diff_mldsa_openssl.py`, `diff_slhdsa_openssl.py`, `diff_webauth_jwks_openssl.py`, the RFC 8452
@@ -248,6 +249,12 @@
 (def- extra-suite ((g Gate) (runner str) (alien str) (name str)) -> Gate (!io !fs-ro !exec !try)
   (let ((f (cat "tests/crypto/" name)))
     (cond
+      ((equal name "adversarial_cve_suite.aln")
+       (let ((base (list "--strict-types" "--lib-dir" "lib" "--file" f "--run" "main")))
+         (->> g
+           (step-into (cat f " -O1") (cons alien (cons "-O1" base)) "ADVERSARIAL_CVE_SUITE_OK")
+           (step-into (cat f " -O2") (cons alien (cons "-O2" base)) "ADVERSARIAL_CVE_SUITE_OK")
+           (step-into (cat f " -O2 GC64K") (append (list alien "-O2" "--gc-size" "65536") base) "ADVERSARIAL_CVE_SUITE_OK"))))
       ((equal name "aes_ct_test.aln")
        (let ((base (list "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" f "--run" "main")))
          (->> g
@@ -429,7 +436,8 @@
             (step-into "tests/run_pkg_test.aln crypto"
               (list runner "--lib-dir" "lib" "tests/run_pkg_test.aln" "crypto")
               "PASSED")
-            (step-extra-into runner alien (dir-files "tests/crypto" "_test.aln" ""))
+            (step-extra-into runner alien
+              (cons "adversarial_cve_suite.aln" (dir-files "tests/crypto" "_test.aln" "")))
             (step-dudect-into alien)
             (step-fuzz)
             (step-ct-into alien irv)
