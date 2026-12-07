@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 80 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 81 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1106,7 +1106,7 @@ func xaBorpAcrBorCase(cls any, uenv any, stk any) any {
 	}
 }
 
-// Updates `uenv` for one `let` / `let*` binding in borrow-alias propagation (keeping `'bor` for direct `'bor` aliases).
+// Updates `uenv` for one `let` / `let*` binding in borrow-alias propagation (keeping `'bor` for borrowed aliases).
 func xaBorpAcrBorBnds(bnds any, baseUenv any, curUenv any, starP any) any {
 	if (!pairp(bnds)) {
 		return curUenv
@@ -1118,7 +1118,7 @@ func xaBorpAcrBorBnds(bnds any, baseUenv any, curUenv any, starP any) any {
 			vn := alStr(xaMacBndVar(b))
 			rhs := nth(1, b)
 			lu := func() any { if alTruthy(starP) { return curUenv }; return baseUenv }()
-			isb := (symbolp(rhs) && alEq(xaSbGetVal(alStr(rhs), lu), alSym("bor")))
+			isb := alAnd((!(lu == nil)), func() any { return xaBorpAcrBorStk([]any{alCons(rhs, lu)}) })
 			return xaBorpAcrBorBnds(
 				alTail(bnds),
 				baseUenv,
@@ -1127,6 +1127,16 @@ func xaBorpAcrBorBnds(bnds any, baseUenv any, curUenv any, starP any) any {
 			)
 		}
 	}
+}
+
+// Updates `uenv` for an `mv-let` inside borrow-alias propagation (propagating `'bor` when the producer can return a borrow).
+func xaBorpAcrBorMvlet(vars any, prod any, uenv any) any {
+	isb := alAnd((!(uenv == nil)), func() any { return xaBorpAcrBorStk([]any{alCons(prod, uenv)}) })
+	return xaBorpAcrSetSyms(
+		xaPureParamNames(vars, nil),
+		func() any { if alTruthy(isb) { return alSym("bor") }; return nil }(),
+		uenv,
+	)
 }
 
 // Explicit-stack predicate: true when `expr` can evaluate to a borrowed alias of a `'bor` variable in `uenv`.
@@ -1171,7 +1181,9 @@ func xaBorpAcrBorStk(stk any) any {
 				return xaBorpAcrBorStk(xaBorpAcrBorCond(args, uenv, rem))
 			} else if alEqual(hn, "case") {
 				return xaBorpAcrBorStk(func() any { if pairp(args) { return xaBorpAcrBorCase(alTail(args), uenv, rem) }; return rem }())
-			} else if (alEqual(hn, "and") || alEqual(hn, "or")) {
+			} else if alEqual(hn, "and") {
+				return xaBorpAcrBorStk(func() any { if pairp(args) { return alCons(alCons(xaBorpAcrLast(args), uenv), rem) }; return rem }())
+			} else if alEqual(hn, "or") {
 				return xaBorpAcrBorStk(xaBorpAcrPushAll(args, uenv, rem))
 			} else if (alEqual(hn, "let") || alEqual(hn, "let*")) {
 				if (pairp(args) && pairp(alTail(args))) {
@@ -1182,7 +1194,7 @@ func xaBorpAcrBorStk(stk any) any {
 				}
 			} else if alEqual(hn, "mv-let") {
 				if (pairp(args) && pairp(alTail(args)) && pairp(alTail(alTail(args)))) {
-					u2 := xaBorpAcrSetSyms(xaPureParamNames(alHead(args), nil), nil, uenv)
+					u2 := xaBorpAcrBorMvlet(alHead(args), nth(1, args), uenv)
 					return xaBorpAcrBorStk(alCons(alCons(xaBorpAcrLast(alTail(alTail(args))), u2), rem))
 				} else {
 					return xaBorpAcrBorStk(rem)

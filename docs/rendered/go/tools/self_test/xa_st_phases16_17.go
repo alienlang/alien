@@ -3430,7 +3430,7 @@ func xatP16eMk180Defuns(i int64, n int64, acc []any) []any {
 	}
 }
 
-// Return 15 static capability, internal-op, and uniqueness rejection cases for pure concurrency forms at a given `-O` level.
+// Return 17 static capability, internal-op, and uniqueness/borrow rejection cases for pure concurrency forms at a given `-O` level.
 func xatP16eRejectCasesAt(optFlag any, optLbl any) any {
 	return []any{
 		[]any{
@@ -3526,10 +3526,24 @@ func xatP16eRejectCasesAt(optFlag any, optLbl any) any {
 		},
 		[]any{
 			alCat("p16e_rej_parlet_capu_", optLbl),
+			"(def f ((v !vec)) (par-let ((a (funcall (lambda () (at v 0)))) (b 1)) (+ a b)))\n",
+			[]any{optFlag},
+			[]any{"Uniqueness error: cannot capture unique variable in closure: v"},
+			alCat("Phase16E-rej-parlet-capuniq-", optLbl),
+		},
+		[]any{
+			alCat("p16e_rej_parlet_mutu_", optLbl),
+			"(def f ((v !vec)) (par-let ((a (vec-set v 0 9)) (b 1)) (+ (at a 0) b)))\n",
+			[]any{optFlag},
+			[]any{"Borrow error: par-let branch 1 cannot consume or update the outer unique variable v"},
+			alCat("Phase16E-rej-parlet-mutuniq-", optLbl),
+		},
+		[]any{
+			alCat("p16e_rej_parlet_stou_", optLbl),
 			"(def f ((v !vec)) (par-let ((a (len (list v))) (b 1)) (+ a b)))\n",
 			[]any{optFlag},
 			[]any{"cannot consume or update the outer unique variable"},
-			alCat("Phase16E-rej-parlet-capuniq-", optLbl),
+			alCat("Phase16E-rej-parlet-storeuniq-", optLbl),
 		},
 		[]any{
 			alCat("p16e_rej_parlet_dup_", optLbl),
@@ -3541,7 +3555,7 @@ func xatP16eRejectCasesAt(optFlag any, optLbl any) any {
 	}
 }
 
-// Phase 17E: verify pure-concurrency parity, sandbox futures/fuel, module `par-let` hygiene, 180-defun parallel codegen, and 30 rejects.
+// Phase 17E: verify pure-concurrency parity, sandbox futures/fuel, module `par-let` hygiene, 180-defun parallel codegen, and 34 rejects.
 // !caps: (!io !fs !exec)
 func xatCheckP16e(cliBin any, comp any, td any) any {
 	expConc := alCat("((t t t t) (t t t t) (72 44 72 36 116 36 204) ", "(77 42 42 105 6765 t 255 (7 12)) ", "(42 t nil 42 42 (1 2 3) (1 2 3) 39060 27 42) ", "(20 420) (t t t 30 (2 3 4 5 6 7)) ", "(120000 160000 240000 280000 240000 200000 60000 t 320000 480000 280000 480000 t t t t 420000))")

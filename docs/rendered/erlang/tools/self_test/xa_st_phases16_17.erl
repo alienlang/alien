@@ -3138,7 +3138,7 @@ xat_p16e_mk_180_defuns(I, N, Acc) ->
             )
     end.
 
-%% Return 15 static capability, internal-op, and uniqueness rejection cases for pure concurrency forms at a given `-O` level.
+%% Return 17 static capability, internal-op, and uniqueness/borrow rejection cases for pure concurrency forms at a given `-O` level.
 xat_p16e_reject_cases_at(OptFlag, OptLbl) ->
     [
         [
@@ -3234,10 +3234,24 @@ xat_p16e_reject_cases_at(OptFlag, OptLbl) ->
         ],
         [
             ("p16e_rej_parlet_capu_" ++ OptLbl),
+            "(def f ((v !vec)) (par-let ((a (funcall (lambda () (at v 0)))) (b 1)) (+ a b)))\n",
+            [OptFlag],
+            ["Uniqueness error: cannot capture unique variable in closure: v"],
+            ("Phase16E-rej-parlet-capuniq-" ++ OptLbl)
+        ],
+        [
+            ("p16e_rej_parlet_mutu_" ++ OptLbl),
+            "(def f ((v !vec)) (par-let ((a (vec-set v 0 9)) (b 1)) (+ (at a 0) b)))\n",
+            [OptFlag],
+            ["Borrow error: par-let branch 1 cannot consume or update the outer unique variable v"],
+            ("Phase16E-rej-parlet-mutuniq-" ++ OptLbl)
+        ],
+        [
+            ("p16e_rej_parlet_stou_" ++ OptLbl),
             "(def f ((v !vec)) (par-let ((a (len (list v))) (b 1)) (+ a b)))\n",
             [OptFlag],
             ["cannot consume or update the outer unique variable"],
-            ("Phase16E-rej-parlet-capuniq-" ++ OptLbl)
+            ("Phase16E-rej-parlet-storeuniq-" ++ OptLbl)
         ],
         [
             ("p16e_rej_parlet_dup_" ++ OptLbl),
@@ -3248,7 +3262,7 @@ xat_p16e_reject_cases_at(OptFlag, OptLbl) ->
         ]
     ].
 
-%% Phase 17E: verify pure-concurrency parity, sandbox futures/fuel, module `par-let` hygiene, 180-defun parallel codegen, and 30 rejects.
+%% Phase 17E: verify pure-concurrency parity, sandbox futures/fuel, module `par-let` hygiene, 180-defun parallel codegen, and 34 rejects.
 % !caps: (!io !fs !exec)
 xat_check_p16e(CliBin, Comp, Td) ->
     ExpConc = ("((t t t t) (t t t t) (72 44 72 36 116 36 204) " ++ "(77 42 42 105 6765 t 255 (7 12)) " ++ "(42 t nil 42 42 (1 2 3) (1 2 3) 39060 27 42) " ++ "(20 420) (t t t 30 (2 3 4 5 6 7)) " ++ "(120000 160000 240000 280000 240000 200000 60000 t 320000 480000 280000 480000 t t t t 420000))"),
