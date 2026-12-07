@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 131 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 146 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1172,7 +1172,112 @@ func xaObjWasmPpInvCmpHi(op any) any {
 	}()))
 }
 
-// Rewrite a forward body into (body-rev . call-targets). The locals policy holds read counts and safe copy aliases.
+// Swapped-operand equivalent of a commutative or flippable integer binary opcode (`op(b, a) == swap(op)(a, b)`), or -1.
+func xaObjWasmPpSwapBinop(op any) any {
+	if ((op == 70) ||
+		(op == 71) ||
+		(op == 81) ||
+		(op == 82) ||
+		(op == 106) ||
+		(op == 108) ||
+		(op == 113) ||
+		(op == 114) ||
+		(op == 115) ||
+		(op == 124) ||
+		(op == 126) ||
+		(op == 131) ||
+		(op == 132) ||
+		(op == 133)) {
+		return op
+	} else if ((op == 72) ||
+		(op == 73) ||
+		(op == 76) ||
+		(op == 77) ||
+		(op == 83) ||
+		(op == 84) ||
+		(op == 87) ||
+		(op == 88)) {
+		return alWrap((op + 2))
+	} else if ((op == 74) ||
+		(op == 75) ||
+		(op == 78) ||
+		(op == 79) ||
+		(op == 85) ||
+		(op == 86) ||
+		(op == 89) ||
+		(op == 90)) {
+		return alWrap((op - 2))
+	} else {
+		return -1
+	}
+}
+
+// Collect the set of copy-source locals that have at least one copy alias in `copies`.
+func xaObjWasmPpAliasedSrcs(ks any, copies any, m any) any {
+	if (ks == nil) {
+		return m
+	} else {
+		return xaObjWasmPpAliasedSrcs(alTail(ks), copies, alPut(m, alGet(copies, alHead(ks)), true))
+	}
+}
+
+// Parse one pure push instruction (`i32.const`, `i64.const`, `global.get`, or `local.get != pend`) for set-push-get fusion.
+// Returns `(rest-after-push . emitted-rev-bytes)` or nil.
+func xaObjWasmPpSimplePush(xs any, pend any, lp any) any {
+	if ((xs == nil) || pairp(alHead(xs))) {
+		return nil
+	} else {
+		op := alHead(xs)
+		if ((op == 65) || (op == 66) || (op == 35)) {
+			r := xaObjWasmPpCopyImm(op, alTail(xs), alCons(op, nil))
+			return alCons(alHead(r), alTail(r))
+		} else if (op == 32) {
+			r := xaObjWasmPpUleb(alTail(xs), 0, 1)
+			src := alGet(nth(1, lp), alHead(r))
+			u := func() any { if (src == nil) { return alHead(r) }; return src }()
+			if ((alHead(r) == pend) || (u == pend) || (!(xaObjWasmPpCopyDst(alTail(r)) == nil))) {
+				return nil
+			} else {
+				return alCons(alTail(r), xaObjWasmPpLop(32, u, nil))
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Match `pend` (unaliased 1-use `local.set pend`) followed by `simple-push; local.get pend; comm/flip-binop`.
+// Rejects any `pend` with copy aliases (`nth 2 lp`) so eliding `local.set pend` can never break alias reads.
+func xaObjWasmPpMatchSpg(xs any, pend any, lp any) any {
+	if ((pend < 0) || (!(alEq(alGet(nth(0, lp), pend), 1))) || (!(alGet(nth(2, lp), pend) == nil))) {
+		return nil
+	} else {
+		p := xaObjWasmPpSimplePush(xs, pend, lp)
+		if (p == nil) {
+			return nil
+		} else {
+			r1 := alHead(p)
+			if (pairp(r1) && (!pairp(alHead(r1))) && (alHead(r1) == 32)) {
+				g := xaObjWasmPpUleb(alTail(r1), 0, 1)
+				r2 := alTail(g)
+				if ((alHead(g) == pend) && pairp(r2) && (!pairp(alHead(r2)))) {
+					sw := xaObjWasmPpSwapBinop(alHead(r2))
+					if (sw >= 0) {
+						return []any{alTail(r2), sw, alTail(p)}
+					} else {
+						return nil
+					}
+				} else {
+					return nil
+				}
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Rewrite a forward body into (body-rev . call-targets). `lp` holds `(gets copies aliased-srcs)`.
 func xaObjWasmPpRw(xs any, lp any, d any, w any, pend any, lc any, cs any, acc any) any {
 	if (xs == nil) {
 		return alCons(xaObjWasmPpFlush(pend, acc), cs)
@@ -1188,72 +1293,87 @@ func xaObjWasmPpRw(xs any, lp any, d any, w any, pend any, lc any, cs any, acc a
 			xaObjWasmBrIf(alWrap((d + alWrap((w - 1)))), xaObjWasmPpFlush(pend, acc)),
 		)
 	} else {
-		op := alHead(xs)
-		if (op == 32) {
-			r := xaObjWasmPpUleb(alTail(xs), 0, 1)
-			dst := xaObjWasmPpCopyDst(alTail(r))
-			src := alGet(alTail(lp), alHead(r))
-			if ((!(dst == nil)) && alEq(alGet(alTail(lp), alHead(dst)), alHead(r))) {
-				return xaObjWasmPpRw(alTail(dst), lp, d, w, pend, lc, cs, acc)
-			} else {
-				return xaObjWasmPpRwGet(
+		spg := xaObjWasmPpMatchSpg(xs, pend, lp)
+		if (!(spg == nil)) {
+			sw := nth(1, spg)
+			return xaObjWasmPpRw(
+				nth(0, spg),
+				lp,
+				d,
+				w,
+				-1,
+				(xaObjWasmPpInvCmp(sw) >= 0),
+				cs,
+				alCons(sw, xaObjWasmPpRevcat(reverse(nth(2, spg)), acc)),
+			)
+		} else {
+			op := alHead(xs)
+			if (op == 32) {
+				r := xaObjWasmPpUleb(alTail(xs), 0, 1)
+				dst := xaObjWasmPpCopyDst(alTail(r))
+				src := alGet(nth(1, lp), alHead(r))
+				if ((!(dst == nil)) && alEq(alGet(nth(1, lp), alHead(dst)), alHead(r))) {
+					return xaObjWasmPpRw(alTail(dst), lp, d, w, pend, lc, cs, acc)
+				} else {
+					return xaObjWasmPpRwGet(
+						alTail(r),
+						func() any { if (src == nil) { return alHead(r) }; return src }(),
+						lp,
+						d,
+						w,
+						pend,
+						lc,
+						cs,
+						acc,
+					)
+				}
+			} else if (op == 33) {
+				r := xaObjWasmPpUleb(alTail(xs), 0, 1)
+				return xaObjWasmPpRw(
 					alTail(r),
-					func() any { if (src == nil) { return alHead(r) }; return src }(),
 					lp,
 					d,
 					w,
-					pend,
-					lc,
+					alHead(r),
+					alAnd(lc, func() any { return (pend < 0) }),
 					cs,
-					acc,
+					xaObjWasmPpFlush(pend, acc),
 				)
+			} else if (op == 34) {
+				r := xaObjWasmPpUleb(alTail(xs), 0, 1)
+				return xaObjWasmPpRw(
+					alTail(r),
+					lp,
+					d,
+					w,
+					-1,
+					nil,
+					cs,
+					xaObjWasmPpLop(34, alHead(r), xaObjWasmPpFlush(pend, acc)),
+				)
+			} else if ((op == 69) && alTruthy(lc) && (pend < 0)) {
+				return xaObjWasmPpRw(
+					alTail(xs),
+					lp,
+					d,
+					w,
+					-1,
+					nil,
+					cs,
+					alCons(xaObjWasmPpInvCmp(alHead(acc)), alTail(acc)),
+				)
+			} else {
+				return xaObjWasmPpRwOp(op, alTail(xs), lp, d, w, cs, xaObjWasmPpFlush(pend, acc))
 			}
-		} else if (op == 33) {
-			r := xaObjWasmPpUleb(alTail(xs), 0, 1)
-			return xaObjWasmPpRw(
-				alTail(r),
-				lp,
-				d,
-				w,
-				alHead(r),
-				alAnd(lc, func() any { return (pend < 0) }),
-				cs,
-				xaObjWasmPpFlush(pend, acc),
-			)
-		} else if (op == 34) {
-			r := xaObjWasmPpUleb(alTail(xs), 0, 1)
-			return xaObjWasmPpRw(
-				alTail(r),
-				lp,
-				d,
-				w,
-				-1,
-				nil,
-				cs,
-				xaObjWasmPpLop(34, alHead(r), xaObjWasmPpFlush(pend, acc)),
-			)
-		} else if ((op == 69) && alTruthy(lc) && (pend < 0)) {
-			return xaObjWasmPpRw(
-				alTail(xs),
-				lp,
-				d,
-				w,
-				-1,
-				nil,
-				cs,
-				alCons(xaObjWasmPpInvCmp(alHead(acc)), alTail(acc)),
-			)
-		} else {
-			return xaObjWasmPpRwOp(op, alTail(xs), lp, d, w, cs, xaObjWasmPpFlush(pend, acc))
 		}
 	}
 }
 
-// Fuse adjacent set/get of the same local, or elide both when no other read can observe the store.
+// Fuse adjacent set/get of the same local, or elide both when no other read (direct or alias) can observe the store.
 func xaObjWasmPpRwGet(xs any, v any, lp any, d any, w any, pend any, lc any, cs any, acc any) any {
 	if (!(v == pend)) {
 		return xaObjWasmPpRw(xs, lp, d, w, -1, nil, cs, xaObjWasmPpLop(32, v, xaObjWasmPpFlush(pend, acc)))
-	} else if alEq(alGet(alHead(lp), v), 1) {
+	} else if (alEq(alGet(nth(0, lp), v), 1) && (alGet(nth(2, lp), v) == nil)) {
 		return xaObjWasmPpRw(xs, lp, d, w, -1, lc, cs, acc)
 	} else {
 		return xaObjWasmPpRw(xs, lp, d, w, -1, nil, cs, xaObjWasmPpLop(34, v, acc))
@@ -1360,7 +1480,8 @@ func xaObjWasmPpBodyRw(body any, np any, locals any, rv any, trapFn any) any {
 			)
 		}
 	}()
-	r := xaObjWasmPpRw(body, alCons(nth(0, sc), copies), 0, w, -1, nil, nil, pre)
+	aliased := xaObjWasmPpAliasedSrcs(mapKeys(copies), copies, map[any]any{})
+	r := xaObjWasmPpRw(body, []any{nth(0, sc), copies, aliased}, 0, w, -1, nil, nil, pre)
 	if (w == 0) {
 		return r
 	} else {
@@ -1543,12 +1664,152 @@ func xaObjWasmPpKeep(fs any, i any, seen any, remap any, acc any) any {
 	}
 }
 
+// Accumulate call-site counts of targets `ts` into `m`.
+func xaObjWasmPpAddCalls(ts any, m any) any {
+	if (ts == nil) {
+		return m
+	} else {
+		return xaObjWasmPpAddCalls(alTail(ts), xaObjWasmPpInc(m, alHead(ts)))
+	}
+}
+
+// Count total call occurrences to every function across all reachable bodies in `fs`.
+func xaObjWasmPpCallCounts(fs any, i any, seen any, m any) any {
+	if (fs == nil) {
+		return m
+	} else if (alGet(seen, i) == nil) {
+		return xaObjWasmPpCallCounts(alTail(fs), alWrap((i + 1)), seen, m)
+	} else {
+		return xaObjWasmPpCallCounts(
+			alTail(fs),
+			alWrap((i + 1)),
+			seen,
+			xaObjWasmPpAddCalls(nth(3, alHead(fs)), m),
+		)
+	}
+}
+
+// Collect `(neg-call-count . (old-idx . fn-rec))` pairs for reachable functions so hot callees get 1-byte indices.
+func xaObjWasmPpHotEnts(fs any, i any, seen any, cnts any, acc any) any {
+	if (fs == nil) {
+		return reverse(acc)
+	} else if (alGet(seen, i) == nil) {
+		return xaObjWasmPpHotEnts(alTail(fs), alWrap((i + 1)), seen, cnts, acc)
+	} else {
+		c := func() any {
+			v := alGet(cnts, i)
+			if (v == nil) {
+				return 0
+			} else {
+				return v
+			}
+		}()
+		return xaObjWasmPpHotEnts(
+			alTail(fs),
+			alWrap((i + 1)),
+			seen,
+			cnts,
+			alCons(alCons(alWrap((0 - c)), alCons(i, alHead(fs))), acc),
+		)
+	}
+}
+
+// Assign consecutive new indices from `next` to sorted `(neg-cnt . (old-idx . fn-rec))` entries.
+func xaObjWasmPpHotRenum(es any, next any, m any) any {
+	if (es == nil) {
+		return m
+	} else {
+		return xaObjWasmPpHotRenum(alTail(es), alWrap((next + 1)), alPut(m, alHead(alTail(alHead(es))), next))
+	}
+}
+
+// Materialize sorted surviving functions in their final index order, renumbering calls and locals.
+func xaObjWasmPpHotKeep(es any, remap any, acc any) any {
+	if (es == nil) {
+		return reverse(acc)
+	} else {
+		f := alTail(alTail(alHead(es)))
+		return xaObjWasmPpHotKeep(
+			alTail(es),
+			remap,
+			alCons([]any{nth(0, f), nth(1, f), xaObjWasmPpFix(nth(2, f), remap, nth(4, f), nil)}, acc),
+		)
+	}
+}
+
+// Compare two `(neg-cnt . (old-idx . fn-rec))` entries deterministically by `(neg-cnt, old-idx)` ascending.
+func xaObjWasmPpHotLt(a any, b any) any {
+	return ((alHead(a) < alHead(b)) ||
+		((alHead(a) == alHead(b)) && (alHead(alTail(a)) < alHead(alTail(b)))))
+}
+
+// Merge two sorted hot-entry lists preserving `(neg-cnt, old-idx)` order.
+func xaObjWasmPpHotMerge(a any, b any, acc any) any {
+	if (a == nil) {
+		return xaObjWasmPpRevcat(b, acc)
+	} else if (b == nil) {
+		return xaObjWasmPpRevcat(a, acc)
+	} else if alTruthy(xaObjWasmPpHotLt(alHead(a), alHead(b))) {
+		return xaObjWasmPpHotMerge(alTail(a), b, alCons(alHead(a), acc))
+	} else {
+		return xaObjWasmPpHotMerge(a, alTail(b), alCons(alHead(b), acc))
+	}
+}
+
+// Wrap each entry as a 1-element sorted run for tail-recursive bottom-up merge sort.
+func xaObjWasmPpHotRuns(es any, acc any) any {
+	if (es == nil) {
+		return acc
+	} else {
+		return xaObjWasmPpHotRuns(alTail(es), alCons([]any{alHead(es)}, acc))
+	}
+}
+
+// Merge adjacent sorted run pairs in one tail-recursive pass.
+func xaObjWasmPpHotPass(runs any, acc any) any {
+	if (runs == nil) {
+		return acc
+	} else if (alTail(runs) == nil) {
+		return alCons(alHead(runs), acc)
+	} else {
+		return xaObjWasmPpHotPass(
+			alTail(alTail(runs)),
+			alCons(reverse(xaObjWasmPpHotMerge(alHead(runs), alHead(alTail(runs)), nil)), acc),
+		)
+	}
+}
+
+// Repeatedly merge sorted runs until one sorted list remains (100% tail-recursive, Stage-0 safe).
+func xaObjWasmPpHotFold(runs any) any {
+	if (runs == nil) {
+		return nil
+	} else if (alTail(runs) == nil) {
+		return alHead(runs)
+	} else {
+		return xaObjWasmPpHotFold(xaObjWasmPpHotPass(runs, nil))
+	}
+}
+
+// Deterministic tail-recursive merge sort of `(neg-cnt . (old-idx . fn-rec))` by `(neg-cnt, old-idx)` ascending.
+func xaObjWasmPpSortHot(es any) any {
+	return xaObjWasmPpHotFold(xaObjWasmPpHotRuns(es, nil))
+}
+
 // Drop every defined function that the roots (exported, table and start function indices) cannot reach. Returns
-// (funcs . remap): encoder funcs plus the old -> new function index map (imports keep their indices).
+// (funcs . remap): encoder funcs plus the old -> new function index map (imports keep their indices). When more
+// than 128 functions survive, sort by `(neg-call-count, old-index)` so hot callees take 1-byte LEB indices.
 func xaObjWasmPpShake(fs any, nimp any, roots any) any {
 	seen := xaObjWasmPpReach(roots, xaObjWasmPpCallmap(fs, nimp, map[any]any{}), map[any]any{})
-	remap := xaObjWasmPpRenum(fs, nimp, nimp, seen, xaObjWasmPpImpMap(0, nimp, map[any]any{}))
-	return alCons(xaObjWasmPpKeep(fs, nimp, seen, remap, nil), remap)
+	impM := xaObjWasmPpImpMap(0, nimp, map[any]any{})
+	if (alWrap((nimp + alLen(seen))) <= 128) {
+		remap := xaObjWasmPpRenum(fs, nimp, nimp, seen, impM)
+		return alCons(xaObjWasmPpKeep(fs, nimp, seen, remap, nil), remap)
+	} else {
+		cnts := xaObjWasmPpCallCounts(fs, nimp, seen, map[any]any{})
+		sorted := xaObjWasmPpSortHot(xaObjWasmPpHotEnts(fs, nimp, seen, cnts, nil))
+		remap := xaObjWasmPpHotRenum(sorted, nimp, impM)
+		return alCons(xaObjWasmPpHotKeep(sorted, remap, nil), remap)
+	}
 }
 
 // Forward bytes of one post-processed body (all locals parameters) with identity call numbering (trap function 7).
@@ -1632,6 +1893,62 @@ func xaObjWasmPpSelftest() any {
 				xaObjWasmPpFix(nth(0, rl), map[any]any{}, nth(3, rl), nil),
 				[]any{32, 1, 32, 1, 124, 32, 2, 26, 34, 0, 26},
 			},
+			[]any{
+				"spg-add",
+				xaObjWasmPpRun([]any{32, 0, 33, 1, 66, 5, 32, 1, 124, 26}, nil),
+				[]any{32, 0, 66, 5, 124, 26},
+			},
+			[]any{
+				"spg-lt-flip",
+				xaObjWasmPpRun([]any{32, 0, 33, 1, 32, 2, 32, 1, 83, 69, 26}, nil),
+				[]any{32, 0, 32, 2, 87, 26},
+			},
+			[]any{
+				"spg-i32-add",
+				xaObjWasmPpRun([]any{32, 0, 33, 1, 65, 5, 32, 1, 106, 26}, nil),
+				[]any{32, 0, 65, 5, 106, 26},
+			},
+			[]any{
+				"spg-i32-lt-flip",
+				xaObjWasmPpRun([]any{32, 0, 33, 1, 32, 2, 32, 1, 72, 69, 26}, nil),
+				[]any{32, 0, 32, 2, 76, 26},
+			},
+			[]any{
+				"spg-neg-two-reads",
+				xaObjWasmPpRun([]any{32, 0, 33, 1, 66, 5, 32, 1, 124, 32, 1, 124, 26}, nil),
+				[]any{32, 0, 33, 1, 66, 5, 32, 1, 124, 32, 1, 124, 26},
+			},
+			[]any{
+				"spg-neg-push-pend",
+				xaObjWasmPpRun([]any{32, 0, 33, 1, 32, 1, 32, 1, 124, 26}, nil),
+				[]any{32, 0, 34, 1, 32, 1, 124, 26},
+			},
+			[]any{
+				"spg-neg-sub",
+				xaObjWasmPpRun([]any{32, 0, 33, 1, 66, 5, 32, 1, 125, 26}, nil),
+				[]any{32, 0, 33, 1, 66, 5, 32, 1, 125, 26},
+			},
+			[]any{
+				"spg-neg-tee",
+				xaObjWasmPpRun([]any{32, 0, 33, 1, 66, 5, 34, 2, 32, 1, 124, 26}, nil),
+				[]any{32, 0, 33, 1, 66, 5, 34, 2, 32, 1, 124, 26},
+			},
+			[]any{
+				"shake-ref-func",
+				nth(
+					2,
+					alHead(alHead(xaObjWasmPpShake(
+						[]any{
+							xaObjWasmPpRec([]any{210, 3, 26}),
+							xaObjWasmPpRec([]any{16, 1}),
+							xaObjWasmPpRec([]any{16, 0}),
+						},
+						1,
+						[]any{1},
+					))),
+				),
+				[]any{210, 2, 26},
+			},
 		},
 		nil,
 	)
@@ -1649,6 +1966,8 @@ func xaObjWasmPpCopySelftest() any {
 	branch := []any{32, 0, 33, 1, 65, 1, 4, 64, 66, 5, 33, 0, 11, 32, 1, 26}
 	reload := []any{32, 0, 33, 1, 16, 3, 65, 0, 41, 3, 0, 33, 1, 32, 1, 26}
 	twice := []any{32, 0, 33, 1, 1, 32, 1, 32, 1, 124, 26}
+	spgAlias := []any{32, 0, 66, 1, 124, 33, 1, 32, 1, 33, 2, 66, 5, 32, 2, 124, 26}
+	spgAlias2 := []any{32, 0, 66, 1, 124, 33, 1, 32, 1, 33, 2, 66, 5, 32, 2, 124, 32, 1, 124, 26}
 	return xaObjWasmPpCheck(
 		[]any{
 			[]any{
@@ -1669,6 +1988,16 @@ func xaObjWasmPpCopySelftest() any {
 				xaObjWasmPpCopyTest([]any{32, 0, 33, 1, 1, 32, 1, 33, 2, 1, 66, 5, 33, 0, 32, 2, 26}),
 				[]any{1, 32, 0, 33, 2, 1, 66, 5, 33, 0, 32, 2, 26},
 			},
+			[]any{
+				"spg-neg-aliased",
+				xaObjWasmPpCopyTest(spgAlias),
+				[]any{32, 0, 66, 1, 124, 33, 1, 66, 5, 32, 1, 124, 26},
+			},
+			[]any{
+				"spg-neg-aliased-extra",
+				xaObjWasmPpCopyTest(spgAlias2),
+				[]any{32, 0, 66, 1, 124, 33, 1, 66, 5, 32, 1, 124, 32, 1, 124, 26},
+			},
 		},
 		nil,
 	)
@@ -1679,7 +2008,7 @@ func xaObjWasmPpCopySelftest() any {
 func xaObjWasmPpSelftestCli() any {
 	bad := xaAppendFast(xaObjWasmPpSelftest(), xaObjWasmPpCopySelftest())
 	if (bad == nil) {
-		print("[PASS] wasm body post-pass self-test (18 cases)")
+		print("[PASS] wasm body post-pass self-test (29 cases)")
 		return 0
 	} else {
 		panic(alCat("wasm body post-pass self-test failed: ", formatSexp(bad)))

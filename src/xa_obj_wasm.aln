@@ -624,38 +624,99 @@
         (base (if (fx< op 80) 72 83)))
     (fx+ base (cond ((fx= k 0) 2) ((fx= k 1) 3) ((fx= k 2) 0) (t 1)))))
 
-;; Rewrite a forward body into (body-rev . call-targets). The locals policy holds read counts and safe copy aliases.
+;; Swapped-operand equivalent of a commutative or flippable integer binary opcode (`op(b, a) == swap(op)(a, b)`), or -1.
+(def xa-obj-wasm-pp-swap-binop (op)
+  (cond
+    ((or (fx= op 70) (fx= op 71) (fx= op 81) (fx= op 82)
+         (fx= op 106) (fx= op 108) (fx= op 113) (fx= op 114) (fx= op 115)
+         (fx= op 124) (fx= op 126) (fx= op 131) (fx= op 132) (fx= op 133))
+     op)
+    ((or (fx= op 72) (fx= op 73) (fx= op 76) (fx= op 77)
+         (fx= op 83) (fx= op 84) (fx= op 87) (fx= op 88))
+     (fx+ op 2))
+    ((or (fx= op 74) (fx= op 75) (fx= op 78) (fx= op 79)
+         (fx= op 85) (fx= op 86) (fx= op 89) (fx= op 90))
+     (fx- op 2))
+    (t -1)))
+
+;; Collect the set of copy-source locals that have at least one copy alias in `copies`.
+(def xa-obj-wasm-pp-aliased-srcs (ks copies m)
+  (if (null ks) m (xa-obj-wasm-pp-aliased-srcs (cdr ks) copies (put m (get copies (car ks)) t))))
+
+;; Parse one pure push instruction (`i32.const`, `i64.const`, `global.get`, or `local.get != pend`) for set-push-get fusion.
+;; Returns `(rest-after-push . emitted-rev-bytes)` or nil.
+(def xa-obj-wasm-pp-simple-push (xs pend lp)
+  (if (or (null xs) (pairp (car xs)))
+    nil
+    (let ((op (car xs)))
+      (cond
+        ((or (fx= op 65) (fx= op 66) (fx= op 35))
+         (let ((r (xa-obj-wasm-pp-copy-imm op (cdr xs) (cons op nil))))
+           (cons (car r) (cdr r))))
+        ((fx= op 32)
+         (let* ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1))
+                (src (get (nth 1 lp) (car r)))
+                (u (if (null src) (car r) src)))
+           (if (or (fx= (car r) pend) (fx= u pend) (not (null (xa-obj-wasm-pp-copy-dst (cdr r)))))
+             nil
+             (cons (cdr r) (xa-obj-wasm-pp-lop 32 u nil)))))
+        (t nil)))))
+
+;; Match `pend` (unaliased 1-use `local.set pend`) followed by `simple-push; local.get pend; comm/flip-binop`.
+;; Rejects any `pend` with copy aliases (`nth 2 lp`) so eliding `local.set pend` can never break alias reads.
+(def xa-obj-wasm-pp-match-spg (xs pend lp)
+  (if (or (fx< pend 0) (not (eq (get (nth 0 lp) pend) 1)) (not (null (get (nth 2 lp) pend))))
+    nil
+    (let ((p (xa-obj-wasm-pp-simple-push xs pend lp)))
+      (if (null p)
+        nil
+        (let ((r1 (car p)))
+          (if (and (pairp r1) (not (pairp (car r1))) (fx= (car r1) 32))
+            (let* ((g (xa-obj-wasm-pp-uleb (cdr r1) 0 1))
+                   (r2 (cdr g)))
+              (if (and (fx= (car g) pend) (pairp r2) (not (pairp (car r2))))
+                (let ((sw (xa-obj-wasm-pp-swap-binop (car r2))))
+                  (if (fx>= sw 0) (list (cdr r2) sw (cdr p)) nil))
+                nil))
+            nil))))))
+
+;; Rewrite a forward body into (body-rev . call-targets). `lp` holds `(gets copies aliased-srcs)`.
 (def xa-obj-wasm-pp-rw (xs lp d w pend lc cs acc)
   (cond
     ((null xs) (cons (xa-obj-wasm-pp-flush pend acc) cs))
     ((pairp (car xs))
      (xa-obj-wasm-pp-rw (cdr xs) lp d w -1 nil cs (xa-obj-wasm-br-if (fx+ d (fx- w 1)) (xa-obj-wasm-pp-flush pend acc))))
     (t
-     (let ((op (car xs)))
-       (cond
-         ((fx= op 32)
-          (let* ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1))
-                 (dst (xa-obj-wasm-pp-copy-dst (cdr r)))
-                 (src (get (cdr lp) (car r))))
-            (if (and (not (null dst)) (eq (get (cdr lp) (car dst)) (car r)))
-              (xa-obj-wasm-pp-rw (cdr dst) lp d w pend lc cs acc)
-              (xa-obj-wasm-pp-rw-get (cdr r) (if (null src) (car r) src) lp d w pend lc cs acc))))
-         ((fx= op 33)
-          (let ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1)))
-            (xa-obj-wasm-pp-rw (cdr r) lp d w (car r) (and lc (fx< pend 0)) cs (xa-obj-wasm-pp-flush pend acc))))
-         ((fx= op 34)
-          (let ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1)))
-            (xa-obj-wasm-pp-rw (cdr r) lp d w -1 nil cs (xa-obj-wasm-pp-lop 34 (car r) (xa-obj-wasm-pp-flush pend acc)))))
-         ((and (fx= op 69) lc (fx< pend 0))
-          (xa-obj-wasm-pp-rw (cdr xs) lp d w -1 nil cs (cons (xa-obj-wasm-pp-inv-cmp (car acc)) (cdr acc))))
-         (t (xa-obj-wasm-pp-rw-op op (cdr xs) lp d w cs (xa-obj-wasm-pp-flush pend acc))))))))
+     (let ((spg (xa-obj-wasm-pp-match-spg xs pend lp)))
+       (if (not (null spg))
+         (let ((sw (nth 1 spg)))
+           (xa-obj-wasm-pp-rw (nth 0 spg) lp d w -1 (fx>= (xa-obj-wasm-pp-inv-cmp sw) 0) cs
+             (cons sw (xa-obj-wasm-pp-revcat (reverse (nth 2 spg)) acc))))
+         (let ((op (car xs)))
+           (cond
+             ((fx= op 32)
+              (let* ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1))
+                     (dst (xa-obj-wasm-pp-copy-dst (cdr r)))
+                     (src (get (nth 1 lp) (car r))))
+                (if (and (not (null dst)) (eq (get (nth 1 lp) (car dst)) (car r)))
+                  (xa-obj-wasm-pp-rw (cdr dst) lp d w pend lc cs acc)
+                  (xa-obj-wasm-pp-rw-get (cdr r) (if (null src) (car r) src) lp d w pend lc cs acc))))
+             ((fx= op 33)
+              (let ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1)))
+                (xa-obj-wasm-pp-rw (cdr r) lp d w (car r) (and lc (fx< pend 0)) cs (xa-obj-wasm-pp-flush pend acc))))
+             ((fx= op 34)
+              (let ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1)))
+                (xa-obj-wasm-pp-rw (cdr r) lp d w -1 nil cs (xa-obj-wasm-pp-lop 34 (car r) (xa-obj-wasm-pp-flush pend acc)))))
+             ((and (fx= op 69) lc (fx< pend 0))
+              (xa-obj-wasm-pp-rw (cdr xs) lp d w -1 nil cs (cons (xa-obj-wasm-pp-inv-cmp (car acc)) (cdr acc))))
+             (t (xa-obj-wasm-pp-rw-op op (cdr xs) lp d w cs (xa-obj-wasm-pp-flush pend acc))))))))))
 
-;; Fuse adjacent set/get of the same local, or elide both when no other read can observe the store.
+;; Fuse adjacent set/get of the same local, or elide both when no other read (direct or alias) can observe the store.
 (def xa-obj-wasm-pp-rw-get (xs v lp d w pend lc cs acc)
   (cond
     ((not (fx= v pend))
      (xa-obj-wasm-pp-rw xs lp d w -1 nil cs (xa-obj-wasm-pp-lop 32 v (xa-obj-wasm-pp-flush pend acc))))
-    ((eq (get (car lp) v) 1) (xa-obj-wasm-pp-rw xs lp d w -1 lc cs acc))
+    ((and (eq (get (nth 0 lp) v) 1) (null (get (nth 2 lp) v))) (xa-obj-wasm-pp-rw xs lp d w -1 lc cs acc))
     (t (xa-obj-wasm-pp-rw xs lp d w -1 nil cs (xa-obj-wasm-pp-lop 34 v acc)))))
 
 ;; Rewrite one non-local instruction op (immediates in xs) for xa-obj-wasm-pp-rw.
@@ -700,7 +761,8 @@
          (pre (cond ((fx= w 0) nil)
                     ((fx= w 1) (xa-obj-wasm-block 64 nil))
                     (t (xa-obj-wasm-block (if (null rv) 64 (car rv)) (xa-obj-wasm-block 64 nil)))))
-         (r (xa-obj-wasm-pp-rw body (cons (nth 0 sc) copies) 0 w -1 nil nil pre)))
+         (aliased (xa-obj-wasm-pp-aliased-srcs (map-keys copies) copies (map)))
+         (r (xa-obj-wasm-pp-rw body (list (nth 0 sc) copies aliased) 0 w -1 nil nil pre)))
     (cond
       ((fx= w 0) r)
       (t (let ((tail (if (fx= w 2) (xa-obj-wasm-end (xa-obj-wasm-return (xa-obj-wasm-end (car r)))) (xa-obj-wasm-end (car r)))))
@@ -793,12 +855,89 @@
          (xa-obj-wasm-pp-keep (cdr fs) (fx+ i 1) seen remap
            (cons (list (nth 0 f) (nth 1 f) (xa-obj-wasm-pp-fix (nth 2 f) remap (nth 4 f) nil)) acc))))))
 
+;; Accumulate call-site counts of targets `ts` into `m`.
+(def xa-obj-wasm-pp-add-calls (ts m)
+  (if (null ts) m (xa-obj-wasm-pp-add-calls (cdr ts) (xa-obj-wasm-pp-inc m (car ts)))))
+
+;; Count total call occurrences to every function across all reachable bodies in `fs`.
+(def xa-obj-wasm-pp-call-counts (fs i seen m)
+  (cond
+    ((null fs) m)
+    ((null (get seen i)) (xa-obj-wasm-pp-call-counts (cdr fs) (fx+ i 1) seen m))
+    (t (xa-obj-wasm-pp-call-counts (cdr fs) (fx+ i 1) seen (xa-obj-wasm-pp-add-calls (nth 3 (car fs)) m)))))
+
+;; Collect `(neg-call-count . (old-idx . fn-rec))` pairs for reachable functions so hot callees get 1-byte indices.
+(def xa-obj-wasm-pp-hot-ents (fs i seen cnts acc)
+  (cond
+    ((null fs) (reverse acc))
+    ((null (get seen i)) (xa-obj-wasm-pp-hot-ents (cdr fs) (fx+ i 1) seen cnts acc))
+    (t (let ((c (let ((v (get cnts i))) (if (null v) 0 v))))
+         (xa-obj-wasm-pp-hot-ents (cdr fs) (fx+ i 1) seen cnts (cons (cons (fx- 0 c) (cons i (car fs))) acc))))))
+
+;; Assign consecutive new indices from `next` to sorted `(neg-cnt . (old-idx . fn-rec))` entries.
+(def xa-obj-wasm-pp-hot-renum (es next m)
+  (if (null es)
+    m
+    (xa-obj-wasm-pp-hot-renum (cdr es) (fx+ next 1) (put m (car (cdr (car es))) next))))
+
+;; Materialize sorted surviving functions in their final index order, renumbering calls and locals.
+(def xa-obj-wasm-pp-hot-keep (es remap acc)
+  (if (null es)
+    (reverse acc)
+    (let ((f (cdr (cdr (car es)))))
+      (xa-obj-wasm-pp-hot-keep (cdr es) remap
+        (cons (list (nth 0 f) (nth 1 f) (xa-obj-wasm-pp-fix (nth 2 f) remap (nth 4 f) nil)) acc)))))
+
+;; Compare two `(neg-cnt . (old-idx . fn-rec))` entries deterministically by `(neg-cnt, old-idx)` ascending.
+(def xa-obj-wasm-pp-hot-lt (a b)
+  (or (fx< (car a) (car b))
+      (and (fx= (car a) (car b)) (fx< (car (cdr a)) (car (cdr b))))))
+
+;; Merge two sorted hot-entry lists preserving `(neg-cnt, old-idx)` order.
+(def xa-obj-wasm-pp-hot-merge (a b acc)
+  (cond
+    ((null a) (xa-obj-wasm-pp-revcat b acc))
+    ((null b) (xa-obj-wasm-pp-revcat a acc))
+    ((xa-obj-wasm-pp-hot-lt (car a) (car b))
+     (xa-obj-wasm-pp-hot-merge (cdr a) b (cons (car a) acc)))
+    (t (xa-obj-wasm-pp-hot-merge a (cdr b) (cons (car b) acc)))))
+
+;; Wrap each entry as a 1-element sorted run for tail-recursive bottom-up merge sort.
+(def xa-obj-wasm-pp-hot-runs (es acc)
+  (if (null es) acc (xa-obj-wasm-pp-hot-runs (cdr es) (cons (list (car es)) acc))))
+
+;; Merge adjacent sorted run pairs in one tail-recursive pass.
+(def xa-obj-wasm-pp-hot-pass (runs acc)
+  (cond
+    ((null runs) acc)
+    ((null (cdr runs)) (cons (car runs) acc))
+    (t (xa-obj-wasm-pp-hot-pass (cdr (cdr runs))
+         (cons (reverse (xa-obj-wasm-pp-hot-merge (car runs) (car (cdr runs)) nil)) acc)))))
+
+;; Repeatedly merge sorted runs until one sorted list remains (100% tail-recursive, Stage-0 safe).
+(def xa-obj-wasm-pp-hot-fold (runs)
+  (cond
+    ((null runs) nil)
+    ((null (cdr runs)) (car runs))
+    (t (xa-obj-wasm-pp-hot-fold (xa-obj-wasm-pp-hot-pass runs nil)))))
+
+;; Deterministic tail-recursive merge sort of `(neg-cnt . (old-idx . fn-rec))` by `(neg-cnt, old-idx)` ascending.
+(def xa-obj-wasm-pp-sort-hot (es)
+  (xa-obj-wasm-pp-hot-fold (xa-obj-wasm-pp-hot-runs es nil)))
+
 ;; Drop every defined function that the roots (exported, table and start function indices) cannot reach. Returns
-;; (funcs . remap): encoder funcs plus the old -> new function index map (imports keep their indices).
+;; (funcs . remap): encoder funcs plus the old -> new function index map (imports keep their indices). When more
+;; than 128 functions survive, sort by `(neg-call-count, old-index)` so hot callees take 1-byte LEB indices.
 (def xa-obj-wasm-pp-shake (fs nimp roots)
   (let* ((seen (xa-obj-wasm-pp-reach roots (xa-obj-wasm-pp-callmap fs nimp (map)) (map)))
-         (remap (xa-obj-wasm-pp-renum fs nimp nimp seen (xa-obj-wasm-pp-imp-map 0 nimp (map)))))
-    (cons (xa-obj-wasm-pp-keep fs nimp seen remap nil) remap)))
+         (imp-m (xa-obj-wasm-pp-imp-map 0 nimp (map))))
+    (if (fx<= (fx+ nimp (map-len seen)) 128)
+      (let ((remap (xa-obj-wasm-pp-renum fs nimp nimp seen imp-m)))
+        (cons (xa-obj-wasm-pp-keep fs nimp seen remap nil) remap))
+      (let* ((cnts (xa-obj-wasm-pp-call-counts fs nimp seen (map)))
+             (sorted (xa-obj-wasm-pp-sort-hot (xa-obj-wasm-pp-hot-ents fs nimp seen cnts nil)))
+             (remap (xa-obj-wasm-pp-hot-renum sorted nimp imp-m)))
+        (cons (xa-obj-wasm-pp-hot-keep sorted remap nil) remap)))))
 
 ;; Forward bytes of one post-processed body (all locals parameters) with identity call numbering (trap function 7).
 (def xa-obj-wasm-pp-run (body rv)
@@ -841,7 +980,27 @@
             (list "shake-import" (nth 2 (nth 1 (car sh))) (list 16 0))
             (list "shake-dead" (get (cdr sh) 2) nil)
             (list "relocal-decls" (nth 2 rl) (list 126 127))
-            (list "relocal-body" (xa-obj-wasm-pp-fix (nth 0 rl) (map) (nth 3 rl) nil) (list 32 1 32 1 124 32 2 26 34 0 26)))
+            (list "relocal-body" (xa-obj-wasm-pp-fix (nth 0 rl) (map) (nth 3 rl) nil) (list 32 1 32 1 124 32 2 26 34 0 26))
+            ;; set v; const/get; get v; comm/flip-cmp -> const/get; swapped-op (and chains with eqz inversion)
+            (list "spg-add" (xa-obj-wasm-pp-run (list 32 0 33 1 66 5 32 1 124 26) nil) (list 32 0 66 5 124 26))
+            (list "spg-lt-flip" (xa-obj-wasm-pp-run (list 32 0 33 1 32 2 32 1 83 69 26) nil) (list 32 0 32 2 87 26))
+            (list "spg-i32-add" (xa-obj-wasm-pp-run (list 32 0 33 1 65 5 32 1 106 26) nil) (list 32 0 65 5 106 26))
+            (list "spg-i32-lt-flip" (xa-obj-wasm-pp-run (list 32 0 33 1 32 2 32 1 72 69 26) nil) (list 32 0 32 2 76 26))
+            ;; negative guards: 2 reads, pushing pend, non-commutative sub, intervening tee, ref.func remapping
+            (list "spg-neg-two-reads" (xa-obj-wasm-pp-run (list 32 0 33 1 66 5 32 1 124 32 1 124 26) nil)
+                  (list 32 0 33 1 66 5 32 1 124 32 1 124 26))
+            (list "spg-neg-push-pend" (xa-obj-wasm-pp-run (list 32 0 33 1 32 1 32 1 124 26) nil)
+                  (list 32 0 34 1 32 1 124 26))
+            (list "spg-neg-sub" (xa-obj-wasm-pp-run (list 32 0 33 1 66 5 32 1 125 26) nil)
+                  (list 32 0 33 1 66 5 32 1 125 26))
+            (list "spg-neg-tee" (xa-obj-wasm-pp-run (list 32 0 33 1 66 5 34 2 32 1 124 26) nil)
+                  (list 32 0 33 1 66 5 34 2 32 1 124 26))
+            (list "shake-ref-func"
+                  (nth 2 (car (car (xa-obj-wasm-pp-shake
+                                     (list (xa-obj-wasm-pp-rec (list 210 3 26)) (xa-obj-wasm-pp-rec (list 16 1))
+                                           (xa-obj-wasm-pp-rec (list 16 0)))
+                                     1 (list 1)))))
+                  (list 210 2 26)))
       nil)))
 
 ;; Inspect copy rewrites before local renumbering so test bodies can refer to stable local indices.
@@ -854,7 +1013,11 @@
   (let* ((modified (list 32 0 33 1 66 5 34 0 26 32 1 26))
          (branch (list 32 0 33 1 65 1 4 64 66 5 33 0 11 32 1 26))
          (reload (list 32 0 33 1 16 3 65 0 41 3 0 33 1 32 1 26))
-         (twice (list 32 0 33 1 1 32 1 32 1 124 26)))
+         (twice (list 32 0 33 1 1 32 1 32 1 124 26))
+         ;; local 1 = (p0 + 1), copied to alias local 2 (`copies[2] = 1`, so 1 is in `aliased`); must NOT spg-elide set 1.
+         (spg-alias (list 32 0 66 1 124 33 1 32 1 33 2 66 5 32 2 124 26))
+         ;; local 1 = (p0 + 1), copied to alias local 2 AND read again later via local 1; must preserve local.set 1.
+         (spg-alias2 (list 32 0 66 1 124 33 1 32 1 33 2 66 5 32 2 124 32 1 124 26)))
     (xa-obj-wasm-pp-check
       (list (list "copy-single" (xa-obj-wasm-pp-copy-test (list 32 0 33 1 1 32 1 26)) (list 1 32 0 26))
             (list "copy-tee-modified" (xa-obj-wasm-pp-copy-test modified) modified)
@@ -862,14 +1025,18 @@
             (list "copy-gc-reload" (xa-obj-wasm-pp-copy-test reload) (list 32 0 33 1 16 3 65 0 41 3 0 26))
             (list "copy-two-reads" (xa-obj-wasm-pp-copy-test twice) twice)
             (list "copy-chain" (xa-obj-wasm-pp-copy-test (list 32 0 33 1 1 32 1 33 2 1 66 5 33 0 32 2 26))
-                  (list 1 32 0 33 2 1 66 5 33 0 32 2 26)))
+                  (list 1 32 0 33 2 1 66 5 33 0 32 2 26))
+            (list "spg-neg-aliased" (xa-obj-wasm-pp-copy-test spg-alias)
+                  (list 32 0 66 1 124 33 1 66 5 32 1 124 26))
+            (list "spg-neg-aliased-extra" (xa-obj-wasm-pp-copy-test spg-alias2)
+                  (list 32 0 66 1 124 33 1 66 5 32 1 124 32 1 124 26)))
       nil)))
 
 ;; CLI entry (`alien-compiler --call xa-obj-wasm-pp-selftest-cli`) failing unless every post-pass case passes.
 (def xa-obj-wasm-pp-selftest-cli () !io
   (let ((bad (xa-append-fast (xa-obj-wasm-pp-selftest) (xa-obj-wasm-pp-copy-selftest))))
     (if (null bad)
-      (progn (print "[PASS] wasm body post-pass self-test (18 cases)") 0)
+      (progn (print "[PASS] wasm body post-pass self-test (29 cases)") 0)
       (error (cat "wasm body post-pass self-test failed: " (format-sexp bad))))))
 
 ;;; ============================================================================
