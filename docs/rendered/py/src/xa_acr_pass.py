@@ -1,4 +1,5 @@
-# [Alien pure view (python) | 120 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 131 fns, 0 structs | 1 effectful]
+from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1277,13 +1278,162 @@ def xa_acr_p_proc_blks(blocks, i, nb, fn_name, user_fns, valtbl, rets, preempt_p
         nblk = xa_air_mk_blk(i, bname, bparams, xa_air_list_to_vec(insts2), term1, xa_air_blk_attrs(blk))
         return xa_acr_p_proc_blks(blocks, al_wrap((i + 1)), nb, fn_name, user_fns, valtbl, rets, preempt_p, headers, poll_inst, cons(nblk, acc), al_wrap((n_rw + al_wrap((rw_i + rw_t)))), al_wrap((n_polls + (1 if al_truthy(need_poll) else 0))))
 
+# True when an instruction attribute list carries the `(cap ffi)` foreign-pointer marker.
+# local
+def xa_acr_p_rm_ffi_attr_p(attrs):
+    if (not pairp(attrs)):
+        return None
+    elif al_equal(head(attrs), ["cap", "ffi"]):
+        return True
+    else:
+        return xa_acr_p_rm_ffi_attr_p(tail(attrs))
+
+# The single `ptr` destination name of a `(l.i64.to.ptr x) (cap ffi)` instruction, or nil.
+# local
+def xa_acr_p_rm_def_name(ins):
+    ds = xa_air_inst_dsts(ins)
+    d0 = (head(ds) if (pairp(ds) and (tail(ds) is None)) else None)
+    if (pairp(d0) and
+        al_equal(str(nth(1, d0)), "ptr") and
+        al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(ins)), "l.i64.to.ptr") and
+        al_truthy(xa_acr_p_rm_ffi_attr_p(xa_air_inst_attrs(ins)))):
+        return head(d0)
+    else:
+        return None
+
+# Map from each foreign `ptr` name defined in insts[i..n) of block b to `(b . defining-inst)`.
+# local
+def xa_acr_p_rm_defs_insts(insts, i: int, n: int, b: int, m):
+    if (i >= n):
+        return m
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        nm = xa_acr_p_rm_def_name(ins)
+        return xa_acr_p_rm_defs_insts(insts, al_wrap((i + 1)), n, b, (m if (nm is None) else map_put(m, nm, cons(b, ins))))
+
+# Foreign `ptr` definitions of blocks[b..nb) (see xa-acr-p-rm-defs-insts).
+# local
+def xa_acr_p_rm_defs(blocks, b: int, nb: int, m):
+    if (b >= nb):
+        return m
+    else:
+        insts = xa_air_blk_insts(xa_air_v_blk_at(blocks, b))
+        return xa_acr_p_rm_defs(blocks, al_wrap((b + 1)), nb, xa_acr_p_rm_defs_insts(insts, 0, xa_air_v_ninsts(insts), b, m))
+
+# Walks operand list ops (then the pending lists of stk) and adds each foreign `ptr` defined outside block b to
+# acc `(seen . names-in-first-use-order)`; descends into `blk-ref` edge arguments and `sw-arm` targets.
+# local
+def xa_acr_p_rm_ops(ops, stk, defs, b: int, acc):
+    if (not pairp(ops)):
+        if (stk is None):
+            return acc
+        else:
+            return xa_acr_p_rm_ops(head(stk), tail(stk), defs, b, acc)
+    elif (not pairp(head(ops))):
+        return xa_acr_p_rm_ops(tail(ops), stk, defs, b, acc)
+    elif al_eq(head(head(ops)), sym("var")):
+        nm = nth(1, head(ops))
+        d = defs.get(nm)
+        return xa_acr_p_rm_ops(tail(ops), stk, defs, b, (
+            acc
+            if ((d is None) or al_num_eq(head(d), b) or (nm in head(acc)))
+            else cons(map_put(head(acc), nm, True), cons(nm, tail(acc)))
+        ))
+    elif al_eq(head(head(ops)), sym("blk-ref")):
+        return xa_acr_p_rm_ops(nth(2, head(ops)), cons(tail(ops), stk), defs, b, acc)
+    elif al_eq(head(head(ops)), sym("sw-arm")):
+        return xa_acr_p_rm_ops([nth(2, head(ops))], cons(tail(ops), stk), defs, b, acc)
+    else:
+        return xa_acr_p_rm_ops(tail(ops), stk, defs, b, acc)
+
+# Foreign pointers used by insts[i..n) of block b but defined elsewhere, accumulated as in xa-acr-p-rm-ops.
+# local
+def xa_acr_p_rm_uses(insts, i: int, n: int, defs, b: int, acc):
+    if (i >= n):
+        return acc
+    else:
+        return xa_acr_p_rm_uses(insts, al_wrap((i + 1)), n, defs, b, xa_acr_p_rm_ops(xa_air_inst_args(xa_air_v_inst_at(insts, i)), None, defs, b, acc))
+
+# The block-local copies of the pointers names (reversed onto acc) plus the substitution old -> copy.
+# local
+def xa_acr_p_rm_copies(names, defs, b: int, acc, subst):
+    if (names is None):
+        return cons(acc, subst)
+    else:
+        ins = tail(defs.get(head(names)))
+        d0 = head(xa_air_inst_dsts(ins))
+        nn = (str(head(names)) + "_acrm" + str(b))
+        cp = xa_air_mk_inst(
+            [cons(nn, tail(d0))],
+            xa_air_inst_op(ins),
+            xa_air_inst_args(ins),
+            xa_air_inst_facts(ins),
+            xa_air_inst_src(ins),
+            xa_air_inst_attrs(ins)
+        )
+        return xa_acr_p_rm_copies(tail(names), defs, b, cons(cp, acc), map_put(subst, head(names), [sym("var"), nn]))
+
+# insts[i..n) appended to the reversed list acc, as a vector.
+# local
+def xa_acr_p_rm_cat(insts, i: int, n: int, acc):
+    if (i >= n):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        return xa_acr_p_rm_cat(insts, al_wrap((i + 1)), n, cons(xa_air_v_inst_at(insts, i), acc))
+
+# Block b with its cross-block foreign-pointer uses rematerialized at its top, or blk itself when it has none.
+# local
+def xa_acr_p_rm_blk(blk, b: int, defs):
+    insts = xa_air_blk_insts(blk)
+    n = xa_air_v_ninsts(insts)
+    term = xa_air_blk_term(blk)
+    u0 = xa_acr_p_rm_uses(insts, 0, n, defs, b, cons({}, None))
+    u1 = (u0 if (term is None) else xa_acr_p_rm_ops(xa_air_term_args(term), None, defs, b, u0))
+    if (al_num_eq(b, 0) or (tail(u1) is None)):
+        return blk
+    else:
+        cs = xa_acr_p_rm_copies(reverse(tail(u1)), defs, b, None, {})
+        sinsts = xa_air_opt_subst_insts_if_changed(xa_acr_p_rm_cat(insts, 0, n, None), 0, n, tail(cs))
+        return xa_air_mk_blk(
+            xa_air_blk_id(blk),
+            xa_air_blk_name(blk),
+            xa_air_blk_params(blk),
+            xa_acr_p_rm_cat(sinsts, 0, n, head(cs)),
+            xa_air_opt_subst_term(term, tail(cs)),
+            xa_air_blk_attrs(blk)
+        )
+
+# blocks[b..nb) through xa-acr-p-rm-blk, as a reversed-then-restored list.
+# local
+def xa_acr_p_rm_blks(blocks, b: int, nb: int, defs, acc):
+    if (b >= nb):
+        return reverse(acc)
+    else:
+        return xa_acr_p_rm_blks(blocks, al_wrap((b + 1)), nb, defs, cons(xa_acr_p_rm_blk(xa_air_v_blk_at(blocks, b), b, defs), acc))
+
+# fn with every foreign `ptr` read outside its defining block rematerialized there (see the section header);
+# fn itself when it defines no foreign pointer.
+# local
+def xa_acr_p_remat_ffi_fn(fn):
+    blocks = xa_air_fn_blocks(fn)
+    nb = xa_air_v_nblks(blocks)
+    defs = xa_acr_p_rm_defs(blocks, 0, nb, {})
+    if al_num_eq(al_len(defs), 0):
+        return fn
+    else:
+        return xa_air_opt_rebuild_fn(fn, xa_air_list_to_vec(xa_acr_p_rm_blks(blocks, 0, nb, defs, None)))
+
 # Process one AIR-L function: audit, rewrite actor ops, insert entry/loop polls, and rebuild via xa-air-opt-rebuild-fn.
 # Preemption first revokes the writable-versioned fast loops (xa-air-opt-loop-unforce-fn) and the loop-carried
 # writable flags (xa-air-pwf-uncarry-fn): a cycle-header poll is a GC safepoint, so no in-place store may rely on an
-# ownership proof made before it.
+# ownership proof made before it, and hoisted foreign pointers are rematerialized (xa-acr-p-remat-ffi-fn).
 # local
 def xa_acr_p_proc_fn(fn0, user_fns, preempt_p, poll_inst):
-    fn = (xa_air_pwf_uncarry_fn(xa_air_opt_loop_unforce_fn(fn0)) if al_truthy(preempt_p) else fn0)
+    fn = (
+        xa_acr_p_remat_ffi_fn(xa_air_pwf_uncarry_fn(xa_air_opt_loop_unforce_fn(fn0)))
+        if al_truthy(preempt_p)
+        else fn0
+    )
     fname = xa_air_fn_name(fn)
     blocks = xa_air_fn_blocks(fn)
     nb = xa_air_v_nblks(blocks)
