@@ -248,7 +248,12 @@ func xalRunSelfTestIn(opts map[string]any, tmpDir string) int64 {
 			return alAnd(
 				xalStT18cLeanErasure(),
 				func() any {
-					return func() any { if ((leanBin == nil) || (njobs <= 1)) { return xalRunSelfTestSerial(leanBin, tmpDir) }; return xalRunSelfTestParallel(leanBin, tmpDir, njobs, threads) }()
+					return alAnd(
+						xalStMvBoxing(),
+						func() any {
+							return func() any { if ((leanBin == nil) || (njobs <= 1)) { return xalRunSelfTestSerial(leanBin, tmpDir) }; return xalRunSelfTestParallel(leanBin, tmpDir, njobs, threads) }()
+						},
+					)
 				},
 			)
 		},
