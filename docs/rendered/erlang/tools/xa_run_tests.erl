@@ -2890,7 +2890,9 @@ xrt_fmt_check_bench_files() ->
         "bench/quantum/alien_arm.aln",
         "bench/quantum/run.aln",
         "bench/netflow/alien_arm.aln",
-        "bench/netflow/run.aln"
+        "bench/netflow/run.aln",
+        "bench/textidx/alien_arm.aln",
+        "bench/textidx/run.aln"
     ].
 
 %% Static test source paths checked by alien-fmt --check.
@@ -3250,7 +3252,9 @@ xrt_fmt_check_test_files() ->
         "tests/exp_nurbs_edge_test.aln",
         "tests/exp_nurbs_review_test.aln",
         "tests/exp_netflow_test.aln",
-        "tests/exp_netflow_edge_test.aln"
+        "tests/exp_netflow_edge_test.aln",
+        "tests/exp_textidx_test.aln",
+        "tests/exp_textidx_edge_test.aln"
     ].
 
 %% Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
@@ -4583,6 +4587,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-netflow-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["netflow"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-textidx-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["textidx"]),
             EnvS,
             Wd,
             nil
