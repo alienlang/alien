@@ -75,7 +75,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 - **Zero Syntax Overhead & Lowest Token Cost**: Pure S-expression ASTs use **1.5x–1.9x fewer LLM tokens** (**12.0k** vs 18.3k–22.5k) and **2.0x–2.5x fewer LOC** than Go, Rust, and C with **~49 ms** cold compiles.
 <!-- BENCH:HIGHLIGHTS_TOKENS:END -->
 <!-- BENCH:HIGHLIGHTS_CONC:START -->
-- **Lock-Free Parallelism & Green Actors (`--acr`)**: Wins **5/5** across 6 languages (**71.1 ns/hop** ping-pong, **603.1k req/s** HTTP/1.1; beats Go **1.3x–2.8x**, Erlang **2.6x–7.9x**, and Node **1.2x–4.8x**).
+- **Lock-Free Parallelism & Green Actors (`--acr`)**: **71.1 ns/hop** ping-pong, **603.1k req/s** HTTP/1.1, and **0.89 KB/actor** at 50k actors (beats Go **1.3x–2.8x**, Erlang **2.6x–7.9x**, and Node **1.2x–4.8x**).
 <!-- BENCH:HIGHLIGHTS_CONC:END -->
 - **Unique-ID HTTP/1.1 & compact static binaries:** Hits **642.4k req/s** on unique-request-ID HTTP/1.1 (**1.40x** faster than Rust `459.8k`, **2.95x-5.57x** faster than Erlang/Go/Node, within **3.9%** of C `epoll` at `668.5k req/s`; [ACR suite](bench/acr/conc_bench/README.md)), and compiles to **355-380 KB** static zero-libc native binaries (**15x** smaller than Go `5.65 MB`, **28x** smaller than Rust `10.78 MB`, second only to dynamically-linked C `66 KB`).
 - **Machine-Checked Safety & Self-Hosting:** **0** static hazards (vs **146** in Rust, **968** in C11) via `--verify-native` and automatic proofs ([bugs caught](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)).
@@ -187,8 +187,8 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
   - C: 647.9 / 630.2 ms · Rust: 3,008.8 / 2,962.2 ms · Go: 6,403.3 ms · Node.js: 49.2 ms · Erlang: 312.0 ms · Python: 151.4 ms
 - **Lean 4 Verify (7 thms / hyps / hazards):** **Alien 103 LOC / 1 / 0**
   - C: 514 LOC / 53 / 968 · Rust: manual / 146 · Go: no verifier / 342 · Node.js: no verifier / 526 · Erlang: no verifier / 2 · Python: no verifier / 106
-- **Code Tokens / LOC / Binary:** **Alien 12.0k tok / 1,177 LOC / 355–380 KB**
-  - C: 22.5k tok / 2,558 LOC / 66 KB · Rust: 22.1k tok / 2,327 LOC / 10.78 MB · Go: 18.3k tok / 2,969 LOC / 5.65 MB · Node.js: 17.5k tok / 1,754 LOC · Erlang: 15.5k tok / 1,498 LOC / 38 KB · Python: 12.3k tok / 1,356 LOC
+- **Code Tokens / LOC / Binary:** **Alien 12.0k tok / 1,177 LOC / 355–380 KB static ELF64** *(compact native vs Go/Rust; 2nd only to C+libc)*
+  - C: 22.5k tok / 2,558 LOC / 66 KB (dynamic libc) · Rust: 22.1k tok / 2,327 LOC / 10.78 MB · Go: 18.3k tok / 2,969 LOC / 5.65 MB · Node.js: 17.5k tok / 1,754 LOC · Erlang: 15.5k tok / 1,498 LOC / 38 KB (.beam + BEAM VM) · Python: 12.3k tok / 1,356 LOC
 <!-- BENCH:HEADLINE_TABLE:END -->
 
 <sup>1</sup> *`live-codegen` measures dynamic-codegen latency rather than AOT compiler throughput: Alien uses its W^X JIT, Erlang `compile:forms`, Node `new Function`, Python `exec`, and C/Rust/Go fork external compilers.*
