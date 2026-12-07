@@ -2370,7 +2370,364 @@
                       (w7-check-aql-parity cfg tabs "(query :from p :join ((anti q :on (= p.k q.qk))) :select ((count *)))"))))
     (check "w9-htap-delta-iceberg-22ptx-aql" (and ptx-ok htap-ok ice-ok w9a-ok))))
 
-;; Run all M1a..M3 + Wave 5A..5E + Wave 6 + Wave 7 + Wave 8 + Wave 9 verification suites.
+;; W10-1 helpers: exact CountStar / key / row parity (ref == vec == par T=1/4/8) for
+;; filtered single-key SEMI / ANTI / NULL-AWARE ANTI joins (Q4/Q21 shape).
+;; COUNT(*) helper: -2 on an engine error, -1 when no agg row is produced.
+(def- w10-count-of ((r (result/Result (list (pvec dw.schema/DwVal)) dw.schema/DwErr))) -> i64
+  (match r
+    ((result/Ok rs) (if (null rs) -1 (match (pvec-ref (car rs) 0) ((dw.schema/DwValI64 n) n) (_ -1))))
+    ((result/Err _) -2)))
+
+;; Row count of an engine result, or -1 on error (distinguishes error from empty grouped output).
+(def- w10-len-of ((r (result/Result (list (pvec dw.schema/DwVal)) dw.schema/DwErr))) -> i64
+  (match r ((result/Ok rs) (len rs)) ((result/Err _) -1)))
+
+;; Rows of an engine result (nil on error or on a genuinely empty result).
+(def- w10-rows-of ((r (result/Result (list (pvec dw.schema/DwVal)) dw.schema/DwErr))) -> (list (pvec dw.schema/DwVal))
+  (match r ((result/Ok rs) rs) ((result/Err _) nil)))
+
+;; Exact COUNT(*) across ref_eval, vectorized, and parallel T=1/4/8 (T=1 delegates to vec).
+(def- w10-parity-count ((cfg dw.schema/DwExecConfig) (tabs (map str dw.column/DwTable)) (q str) (n i64)) -> bool (!actors)
+  (match (dw.aql/dw-aql-parse-plan tabs q)
+    ((result/Err _) nil)
+    ((result/Ok bnd)
+     (let ((pl (dw.aql/dwaqlbound-plan bnd)))
+       (and (fx= (w10-count-of (dw.ref_eval/dw-ref-eval-plan cfg tabs pl)) n)
+            (fx= (w10-count-of (dw.aql_exec_vec/dw-vec-eval-plan cfg tabs pl)) n)
+            (fx= (w10-count-of (dw.aql_exec_par/dw-par-eval-plan 4 cfg tabs pl)) n)
+            (fx= (w10-count-of (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs q)) n)
+            (fx= (w10-count-of (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs q)) n))))))
+
+;; True iff single-column rows carry exactly the expected keys in order (nil entry = NULL).
+(def- w10-keys-lp ((rows (list (pvec dw.schema/DwVal))) (exp (list dw.schema/DwVal))) -> bool
+  (cond
+    ((and (null rows) (null exp)) t)
+    ((or (null rows) (null exp)) nil)
+    ((not (dw.schema/dw-val-eq (pvec-ref (car rows) 0) (car exp))) nil)
+    (t (w10-keys-lp (cdr rows) (cdr exp)))))
+
+;; Exact ordered keys across ref_eval, vectorized, and parallel T=4/8.
+(def- w10-parity-keys ((cfg dw.schema/DwExecConfig) (tabs (map str dw.column/DwTable)) (q str) (exp (list dw.schema/DwVal))) -> bool (!actors)
+  (match (dw.aql/dw-aql-parse-plan tabs q)
+    ((result/Err _) nil)
+    ((result/Ok bnd)
+     (let* ((pl (dw.aql/dwaqlbound-plan bnd))
+            (rr (dw.ref_eval/dw-ref-eval-plan cfg tabs pl))
+            (vr (dw.aql_exec_vec/dw-vec-eval-plan cfg tabs pl))
+            (pr (dw.aql_exec_par/dw-par-eval-plan 4 cfg tabs pl))
+            (p8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs q)))
+       (and (fx= (w10-len-of rr) (len exp)) (fx= (w10-len-of vr) (len exp))
+            (fx= (w10-len-of pr) (len exp)) (fx= (w10-len-of p8) (len exp))
+            (w10-keys-lp (w10-rows-of rr) exp) (w10-keys-lp (w10-rows-of vr) exp)
+            (w10-keys-lp (w10-rows-of pr) exp) (w10-keys-lp (w10-rows-of p8) exp))))))
+
+;; Exact full rows across ref_eval, vectorized, and parallel T=4.
+(def- w10-parity-rows ((cfg dw.schema/DwExecConfig) (tabs (map str dw.column/DwTable)) (q str) (exp (list (pvec dw.schema/DwVal)))) -> bool (!actors)
+  (match (dw.aql/dw-aql-parse-plan tabs q)
+    ((result/Err _) nil)
+    ((result/Ok bnd)
+     (let* ((pl (dw.aql/dwaqlbound-plan bnd))
+            (rr (w10-rows-of (dw.ref_eval/dw-ref-eval-plan cfg tabs pl)))
+            (vr (w10-rows-of (dw.aql_exec_vec/dw-vec-eval-plan cfg tabs pl)))
+            (pr (w10-rows-of (dw.aql_exec_par/dw-par-eval-plan 4 cfg tabs pl))))
+       (and (w7-same-rows exp rr) (w7-same-rows exp vr) (w7-same-rows exp pr))))))
+
+;; Empty (0-row) grouped output across ref_eval, vectorized, and parallel T=4/8.
+(def- w10-parity-empty ((cfg dw.schema/DwExecConfig) (tabs (map str dw.column/DwTable)) (q str)) -> bool (!actors)
+  (match (dw.aql/dw-aql-parse-plan tabs q)
+    ((result/Err _) nil)
+    ((result/Ok bnd)
+     (let ((pl (dw.aql/dwaqlbound-plan bnd)))
+       (and (fx= (w10-len-of (dw.ref_eval/dw-ref-eval-plan cfg tabs pl)) 0)
+            (fx= (w10-len-of (dw.aql_exec_vec/dw-vec-eval-plan cfg tabs pl)) 0)
+            (fx= (w10-len-of (dw.aql_exec_par/dw-par-eval-plan 4 cfg tabs pl)) 0)
+            (fx= (w10-len-of (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs q)) 0))))))
+
+;; Probe schema: nullable i64 key + i32 group. Build schema: nullable i64 key.
+(def- w10-probe-sc () -> dw.schema/DwSchema
+  (match (dw.schema/dw-make-schema "p"
+           (dw.schema/dw-pvec-from-list
+             (list (dw.schema/make-dwcoldef "k" (dw.schema/DwI64) t)
+                   (dw.schema/make-dwcoldef "g" (dw.schema/DwI32) nil)))
+           (pvec-empty))
+    ((result/Ok s) s) ((result/Err _) (error "w10 probe sc"))))
+
+(def- w10-build-sc () -> dw.schema/DwSchema
+  (match (dw.schema/dw-make-schema "q"
+           (dw.schema/dw-pvec-from-list
+             (list (dw.schema/make-dwcoldef "bk" (dw.schema/DwI64) t)))
+           (pvec-empty))
+    ((result/Ok s) s) ((result/Err _) (error "w10 build sc"))))
+
+;; One probe row (nullable key, group) / one build row (nullable key).
+(def- w10-prow ((k dw.schema/DwVal) (g i64)) -> (pvec dw.schema/DwVal)
+  (dw.schema/dw-pvec-from-list (list k (dw.schema/DwValI32 g))))
+
+(def- w10-brow ((k dw.schema/DwVal)) -> (pvec dw.schema/DwVal)
+  (dw.schema/dw-pvec-from-list (list k)))
+
+;; Small probe rows: keys 1,2,2,3,4,NULL,5,6,7,8,9,10 with groups 0,0,1,1,2,2,0,1,2,0,1,2.
+(def- w10-small-probe ((sbbf-t i64-vec)) -> dw.column/DwTable
+  (dw.column/dw-build-table-from-rows sbbf-t (w10-probe-sc)
+    (dw.schema/dw-pvec-from-list
+      (list (w10-prow (dw.schema/DwValI64 1) 0) (w10-prow (dw.schema/DwValI64 2) 0)
+            (w10-prow (dw.schema/DwValI64 2) 1) (w10-prow (dw.schema/DwValI64 3) 1)
+            (w10-prow (dw.schema/DwValI64 4) 2) (w10-prow (dw.schema/DwValNull) 2)
+            (w10-prow (dw.schema/DwValI64 5) 0) (w10-prow (dw.schema/DwValI64 6) 1)
+            (w10-prow (dw.schema/DwValI64 7) 2) (w10-prow (dw.schema/DwValI64 8) 0)
+            (w10-prow (dw.schema/DwValI64 9) 1) (w10-prow (dw.schema/DwValI64 10) 2)))
+    0))
+
+;; Build rows of a list of nullable keys.
+(def- w10-brows-lp ((ks (list dw.schema/DwVal)) (acc (pvec (pvec dw.schema/DwVal)))) -> (pvec (pvec dw.schema/DwVal))
+  (if (null ks) acc (w10-brows-lp (cdr ks) (pvec-push acc (w10-brow (car ks))))))
+
+;; Build table from a list of nullable keys (nil list = empty build).
+(def- w10-build ((sbbf-t i64-vec) (ks (list dw.schema/DwVal))) -> dw.column/DwTable
+  (dw.column/dw-build-table-from-rows sbbf-t (w10-build-sc) (w10-brows-lp ks (pvec-empty)) 0))
+
+;; 5000-row probe: k = i mod 10, g = i mod 3 (3 chunks, so parallel slices merge).
+(def- w10-gen-big ((i i64) (n i64) (acc (pvec (pvec dw.schema/DwVal)))) -> (pvec (pvec dw.schema/DwVal))
+  (if (fx>= i n) acc
+    (w10-gen-big (fx+ i 1) n (pvec-push acc (w10-prow (dw.schema/DwValI64 (fxmod i 10)) (fxmod i 3))))))
+
+;; W10-1a. Fused COUNT(*) (global + grouped) over filtered single-key semi/anti/null-anti,
+;; including empty and clipped out-of-range builds.
+(def test-w10a-fused-semi-anti-count () -> i64 (!io !actors)
+  (let* ((sbbf-t (dw.schema/dw-sbbf-make-table))
+         (cfg (dw.schema/dw-default-config))
+         (tabs (map-put (map-put (map-put (map-put (map-put (map-put (make-map) "p" (w10-small-probe sbbf-t))
+                       "q" (w10-build sbbf-t (list (dw.schema/DwValI64 2) (dw.schema/DwValI64 4))))
+                       "qn" (w10-build sbbf-t (list (dw.schema/DwValI64 2) (dw.schema/DwValI64 4) (dw.schema/DwValNull))))
+                       "qfar" (w10-build sbbf-t (list (dw.schema/DwValI64 100) (dw.schema/DwValI64 -100))))
+                       "qe" (w10-build sbbf-t nil))
+                       "qb" (w10-build sbbf-t (list (dw.schema/DwValI64 2) (dw.schema/DwValI64 1000000) (dw.schema/DwValI64 -1000000)))))
+         (flt "(and (>= k 2) (<= k 9))")
+         (cnt (lambda ((kind str) (bt str)) (cat "(query :from p :join ((" kind " " bt " :on (= p.k " bt ".bk))) :where " flt " :select ((count *)))")))
+         (semi-q (w10-parity-count cfg tabs (cnt "semi" "q") 3))
+         (anti-q (w10-parity-count cfg tabs (cnt "anti" "q") 6))
+         (na-q (w10-parity-count cfg tabs (cnt "null-anti" "q") 6))
+         (semi-qn (w10-parity-count cfg tabs (cnt "semi" "qn") 3))
+         (anti-qn (w10-parity-count cfg tabs (cnt "anti" "qn") 6))
+         (na-qn (w10-parity-count cfg tabs (cnt "null-anti" "qn") 0))
+         (semi-far (w10-parity-count cfg tabs (cnt "semi" "qfar") 0))
+         (anti-far (w10-parity-count cfg tabs (cnt "anti" "qfar") 9))
+         (na-far (w10-parity-count cfg tabs (cnt "null-anti" "qfar") 9))
+         (semi-e (w10-parity-count cfg tabs (cnt "semi" "qe") 0))
+         (anti-e (w10-parity-count cfg tabs (cnt "anti" "qe") 9))
+         (na-e (w10-parity-count cfg tabs (cnt "null-anti" "qe") 9))
+         (semi-b (w10-parity-count cfg tabs (cnt "semi" "qb") 2))
+         (anti-b (w10-parity-count cfg tabs (cnt "anti" "qb") 7))
+         (na-b (w10-parity-count cfg tabs (cnt "null-anti" "qb") 7))
+         (grp-semi (w10-parity-rows cfg tabs
+                      "(query :from p :join ((semi q :on (= p.k q.bk))) :where (and (>= k 2) (<= k 9)) :group (g) :select ((as (count *) c)) :order ((asc g)))"
+                      (list (dw.schema/dw-pvec-from-list (list (dw.schema/DwValI32 0) (dw.schema/DwValI64 1)))
+                            (dw.schema/dw-pvec-from-list (list (dw.schema/DwValI32 1) (dw.schema/DwValI64 1)))
+                            (dw.schema/dw-pvec-from-list (list (dw.schema/DwValI32 2) (dw.schema/DwValI64 1))))))
+         (grp-anti (w10-parity-rows cfg tabs
+                      "(query :from p :join ((anti q :on (= p.k q.bk))) :where (and (>= k 2) (<= k 9)) :group (g) :select ((as (count *) c)) :order ((asc g)))"
+                      (list (dw.schema/dw-pvec-from-list (list (dw.schema/DwValI32 0) (dw.schema/DwValI64 2)))
+                            (dw.schema/dw-pvec-from-list (list (dw.schema/DwValI32 1) (dw.schema/DwValI64 3)))
+                            (dw.schema/dw-pvec-from-list (list (dw.schema/DwValI32 2) (dw.schema/DwValI64 1))))))
+         (grp-na-qn (w10-parity-empty cfg tabs
+                       "(query :from p :join ((null-anti qn :on (= p.k qn.bk))) :where (and (>= k 2) (<= k 9)) :group (g) :select ((as (count *) c)))"))
+         (big (dw.column/dw-build-table-from-rows sbbf-t (w10-probe-sc) (w10-gen-big 0 5000 (pvec-empty)) 0))
+         (btabs (map-put (map-put (map-put (make-map) "p" big)
+                       "q" (w10-build sbbf-t (list (dw.schema/DwValI64 3) (dw.schema/DwValI64 7) (dw.schema/DwValI64 999999))))
+                       "qn" (w10-build sbbf-t (list (dw.schema/DwValI64 3) (dw.schema/DwValI64 7) (dw.schema/DwValNull)))))
+         (big-semi (w10-parity-count cfg btabs "(query :from p :join ((semi q :on (= p.k q.bk))) :where (>= k 3) :select ((count *)))" 1000))
+         (big-anti (w10-parity-count cfg btabs "(query :from p :join ((anti q :on (= p.k q.bk))) :where (>= k 3) :select ((count *)))" 2500))
+         (big-na-qn (w10-parity-count cfg btabs "(query :from p :join ((null-anti qn :on (= p.k qn.bk))) :where (>= k 3) :select ((count *)))" 0))
+         (big-or-semi (w10-parity-count cfg btabs "(query :from p :join ((semi q :on (= p.k q.bk))) :where (or (= k 3) (= k 7)) :select ((count *)))" 1000))
+         (big-or-anti (w10-parity-count cfg btabs "(query :from p :join ((anti q :on (= p.k q.bk))) :where (or (= k 3) (= k 7)) :select ((count *)))" 0))
+         (big-between (w10-parity-count cfg btabs "(query :from p :join ((semi q :on (= p.k q.bk))) :where (between k 3 9) :select ((count *)))" 1000)))
+    (check "w10a-fused-semi-anti-count"
+           (and semi-q anti-q na-q semi-qn anti-qn na-qn semi-far anti-far na-far
+                semi-e anti-e na-e semi-b anti-b na-b grp-semi grp-anti grp-na-qn
+                big-semi big-anti big-na-qn big-or-semi big-or-anti big-between))))
+
+;; W10-1b. NULL keys and empty probe/build: plain anti keeps a NULL probe key, NULL-aware
+;; anti drops it (unless the build is empty, when it keeps every probe row).
+(def test-w10b-null-and-empty-semi-anti () -> i64 (!io !actors)
+  (let* ((sbbf-t (dw.schema/dw-sbbf-make-table))
+         (cfg (dw.schema/dw-default-config))
+         (tabs (map-put (map-put (map-put (map-put (map-put (map-put (make-map) "p" (w10-small-probe sbbf-t))
+                       "q" (w10-build sbbf-t (list (dw.schema/DwValI64 2) (dw.schema/DwValI64 4))))
+                       "qn" (w10-build sbbf-t (list (dw.schema/DwValI64 2) (dw.schema/DwValI64 4) (dw.schema/DwValNull))))
+                       "qnull" (w10-build sbbf-t (list (dw.schema/DwValNull))))
+                       "qe" (w10-build sbbf-t nil))
+                       "pe" (dw.column/dw-build-table-from-rows sbbf-t (w10-probe-sc) (pvec-empty) 0)))
+         (cnt (lambda ((kind str) (bt str) (pt str)) (cat "(query :from " pt " :join ((" kind " " bt " :on (= " pt ".k " bt ".bk))) :select ((count *)))")))
+         (semi-unf (w10-parity-count cfg tabs (cnt "semi" "q" "p") 3))
+         (anti-unf (w10-parity-count cfg tabs (cnt "anti" "q" "p") 9))
+         (na-unf (w10-parity-count cfg tabs (cnt "null-anti" "q" "p") 8))
+         (semi-qn (w10-parity-count cfg tabs (cnt "semi" "qn" "p") 3))
+         (anti-qn (w10-parity-count cfg tabs (cnt "anti" "qn" "p") 9))
+         (na-qn (w10-parity-count cfg tabs (cnt "null-anti" "qn" "p") 0))
+         (na-filter-null (w10-parity-count cfg tabs
+                           "(with ((b (query :from qn :where (is-not-null bk) :select (bk)))) (query :from p :join ((null-anti b :on (= p.k b.bk))) :select ((count *))))" 8))
+         (semi-null (w10-parity-count cfg tabs (cnt "semi" "qnull" "p") 0))
+         (anti-null (w10-parity-count cfg tabs (cnt "anti" "qnull" "p") 12))
+         (na-null (w10-parity-count cfg tabs (cnt "null-anti" "qnull" "p") 0))
+         (semi-e (w10-parity-count cfg tabs (cnt "semi" "qe" "p") 0))
+         (anti-e (w10-parity-count cfg tabs (cnt "anti" "qe" "p") 12))
+         (na-e (w10-parity-count cfg tabs (cnt "null-anti" "qe" "p") 12))
+         (semi-pe (w10-parity-count cfg tabs (cnt "semi" "q" "pe") 0))
+         (anti-pe (w10-parity-count cfg tabs (cnt "anti" "q" "pe") 0))
+         (na-pe (w10-parity-count cfg tabs (cnt "null-anti" "q" "pe") 0))
+         (semi-pe-e (w10-parity-count cfg tabs (cnt "semi" "qe" "pe") 0))
+         (anti-pe-e (w10-parity-count cfg tabs (cnt "anti" "qe" "pe") 0))
+         (na-pe-e (w10-parity-count cfg tabs (cnt "null-anti" "qe" "pe") 0)))
+    (check "w10b-null-and-empty-semi-anti"
+           (and semi-unf anti-unf na-unf semi-qn anti-qn na-qn na-filter-null semi-null anti-null na-null
+                semi-e anti-e na-e semi-pe anti-pe na-pe semi-pe-e anti-pe-e na-pe-e))))
+
+;; W10-1c. Plain (non-agg) filtered paths: exact ordered keys, clipped far builds,
+;; a CTE-filtered build, and a second probe filter on the group column.
+(def test-w10c-plain-semi-anti-keys () -> i64 (!io !actors)
+  (let* ((sbbf-t (dw.schema/dw-sbbf-make-table))
+         (cfg (dw.schema/dw-default-config))
+         (I64 (lambda ((n i64)) (dw.schema/DwValI64 n)))
+         (tabs (map-put (map-put (map-put (map-put (map-put (map-put (make-map) "p" (w10-small-probe sbbf-t))
+                       "q" (w10-build sbbf-t (list (I64 2) (I64 4))))
+                       "qn" (w10-build sbbf-t (list (I64 2) (I64 4) (dw.schema/DwValNull))))
+                       "qfar" (w10-build sbbf-t (list (I64 100) (I64 -100))))
+                       "qb" (w10-build sbbf-t (list (I64 2) (I64 1000000) (I64 -1000000))))
+                       "qwide" (w10-build sbbf-t (list (I64 -2000000) (I64 2000000)))))
+         (flt "(and (>= k 2) (<= k 9))")
+         (plain (lambda ((kind str) (bt str)) (cat "(query :from p :join ((" kind " " bt " :on (= p.k " bt ".bk))) :where " flt " :select (k) :order ((asc k)))")))
+         (semi-q (w10-parity-keys cfg tabs (plain "semi" "q") (list (I64 2) (I64 2) (I64 4))))
+         (anti-q (w10-parity-keys cfg tabs (plain "anti" "q") (list (I64 3) (I64 5) (I64 6) (I64 7) (I64 8) (I64 9))))
+         (na-q (w10-parity-keys cfg tabs (plain "null-anti" "q") (list (I64 3) (I64 5) (I64 6) (I64 7) (I64 8) (I64 9))))
+         (na-qn (w10-parity-keys cfg tabs (plain "null-anti" "qn") nil))
+         (semi-far (w10-parity-keys cfg tabs (plain "semi" "qfar") nil))
+         (anti-far (w10-parity-keys cfg tabs (plain "anti" "qfar") (list (I64 2) (I64 2) (I64 3) (I64 4) (I64 5) (I64 6) (I64 7) (I64 8) (I64 9))))
+         (semi-b (w10-parity-keys cfg tabs (plain "semi" "qb") (list (I64 2) (I64 2))))
+         (anti-b (w10-parity-keys cfg tabs (plain "anti" "qb") (list (I64 3) (I64 4) (I64 5) (I64 6) (I64 7) (I64 8) (I64 9))))
+         (semi-wide (w10-parity-keys cfg tabs (plain "semi" "qwide") nil))
+         (anti-wide (w10-parity-keys cfg tabs (plain "anti" "qwide") (list (I64 2) (I64 2) (I64 3) (I64 4) (I64 5) (I64 6) (I64 7) (I64 8) (I64 9))))
+         (semi-g (w10-parity-keys cfg tabs
+                     "(query :from p :join ((semi q :on (= p.k q.bk))) :where (and (>= k 2) (= g 1)) :select (k) :order ((asc k)))"
+                     (list (I64 2))))
+         (anti-g (w10-parity-keys cfg tabs
+                    "(query :from p :join ((anti q :on (= p.k q.bk))) :where (and (>= k 2) (= g 1)) :select (k) :order ((asc k)))"
+                    (list (I64 3) (I64 6) (I64 9))))
+         (cte-semi (w10-parity-count cfg tabs
+                      "(with ((bf (query :from qb :where (>= bk 0) :select (bk)))) (query :from p :join ((semi bf :on (= p.k bf.bk))) :where (and (>= k 2) (<= k 9)) :select ((count *))))" 2))
+         (cte-anti (w10-parity-count cfg tabs
+                      "(with ((bf (query :from qb :where (>= bk 0) :select (bk)))) (query :from p :join ((anti bf :on (= p.k bf.bk))) :where (and (>= k 2) (<= k 9)) :select ((count *))))" 7)))
+    (check "w10c-plain-semi-anti-keys"
+           (and semi-q anti-q na-q na-qn semi-far anti-far semi-b anti-b semi-wide anti-wide semi-g anti-g cte-semi cte-anti))))
+
+;; Put the same build key in every chunk to exercise idempotent inserts and OR across worker bitsets.
+(def- w10-repeat-key ((i i64) (n i64) (acc (pvec (pvec dw.schema/DwVal)))) -> (pvec (pvec dw.schema/DwVal))
+  (if (fx>= i n) acc
+    (w10-repeat-key (fx+ i 1) n (pvec-push acc (w10-brow (dw.schema/DwValI64 3))))))
+
+;; Check that the same group and distinct values can cross worker boundaries without double counting.
+(def- test-w10-duplicate-merge () -> i64 (!io !actors)
+  (let* ((bf (dw.schema/dw-sbbf-make-table)) (cfg (dw.schema/dw-default-config))
+         (pt (dw.column/dw-build-table-from-rows bf (w10-probe-sc) (w10-gen-big 0 5000 (pvec-empty)) 0))
+         (bt (dw.column/dw-build-table-from-rows bf (w10-build-sc) (w10-repeat-key 0 6144 (pvec-empty)) 0))
+         (tabs (map-put (map-put (make-map) "p" pt) "q" bt))
+         (row (dw.schema/dw-pvec-from-list (list (dw.schema/DwValI64 3) (dw.schema/DwValI64 3) (dw.schema/DwValI64 167))))
+         (q "(with ((b (query :from q :where (>= bk 3) :select (bk)))) (query :from p :join ((semi b :on (= p.k b.bk))) :group (k) :select (k (as (count-distinct g) d) (as (sum (case (= g 1) 1 0)) cs)) :having (and (= d 3) (= cs 167)) :order ((asc k))))"))
+    (check "w10-duplicate-bitset-and-distinct-merge" (w10-parity-rows cfg tabs q (list row)))))
+
+;; Same engine outcome: both errors, or both Ok with identical ordered rows.
+(def- w10-same-res ((a (result/Result (list (pvec dw.schema/DwVal)) dw.schema/DwErr))
+                    (b (result/Result (list (pvec dw.schema/DwVal)) dw.schema/DwErr))) -> bool
+  (match a
+    ((result/Err _) (match b ((result/Err _) t) ((result/Ok _) nil)))
+    ((result/Ok ra) (match b ((result/Err _) nil) ((result/Ok rb) (w7-same-rows ra rb))))))
+
+;; ref_eval outcome equals vectorized and parallel T=1/4/8; n >= 0 also pins the ref row count.
+(def- w10-parity-ref ((cfg dw.schema/DwExecConfig) (tabs (map str dw.column/DwTable)) (q str) (n i64)) -> bool (!actors)
+  (match (dw.aql/dw-aql-parse-plan tabs q)
+    ((result/Err _) nil)
+    ((result/Ok bnd)
+     (let* ((pl (dw.aql/dwaqlbound-plan bnd))
+            (rr (dw.ref_eval/dw-ref-eval-plan cfg tabs pl)))
+       (and (or (fx< n 0) (fx= (w10-len-of rr) n))
+            (w10-same-res rr (dw.aql_exec_vec/dw-vec-eval-plan cfg tabs pl))
+            (w10-same-res rr (dw.aql_exec_par/dw-par-eval-plan 4 cfg tabs pl))
+            (w10-same-res rr (dw.aql_exec_par/dw-par-eval-plan 8 cfg tabs pl))
+            (w10-same-res rr (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs q))
+            (w10-same-res rr (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs q)))))))
+
+;; Sorted probe rows: k = i / 7 (ascending, groups straddle 2048-row chunks), g = (i*i + i/11) mod 6.
+(def- w10-gen-sorted ((i i64) (n i64) (acc (pvec (pvec dw.schema/DwVal)))) -> (pvec (pvec dw.schema/DwVal))
+  (if (fx>= i n) acc
+    (w10-gen-sorted (fx+ i 1) n
+                    (pvec-push acc (w10-prow (dw.schema/DwValI64 (fx/ i 7)) (fxmod (fx+ (fx* i i) (fx/ i 11)) 6))))))
+
+;; Build keys [i..n) except multiples of 5.
+(def- w10-keys-not5 ((i i64) (n i64) (acc (list dw.schema/DwVal))) -> (list dw.schema/DwVal)
+  (if (fx>= i n) (reverse acc)
+    (w10-keys-not5 (fx+ i 1) n (if (fx= (fxmod i 5) 0) acc (cons (dw.schema/DwValI64 i) acc)))))
+
+;; W10-1d. Sorted group key: merge-free key-split COUNT(DISTINCT) over SEMI/ANTI (Q21 bad_o shape),
+;; with and without HAVING and with 2 group columns, groups crossing chunk and worker boundaries.
+(def- test-w10d-sorted-key-split-cd () -> i64 (!io !actors)
+  (let* ((bf (dw.schema/dw-sbbf-make-table)) (cfg (dw.schema/dw-default-config))
+         (pt (dw.column/dw-build-table-from-rows bf (w10-probe-sc) (w10-gen-sorted 0 7000 (pvec-empty)) 0))
+         (tabs (map-put (map-put (make-map) "p" pt) "q" (w10-build bf (w10-keys-not5 0 1000 nil))))
+         (cd (lambda ((kind str) (tail str))
+               (cat "(with ((b (query :from q :where (>= bk 0) :select (bk)))) (query :from p :join ((" kind
+                    " b :on (= p.k b.bk))) " tail "))")))
+         (semi (w10-parity-ref cfg tabs (cd "semi" ":group (k) :select (k (as (count-distinct g) d)) :order ((asc k))") 800))
+         (anti (w10-parity-ref cfg tabs (cd "anti" ":group (k) :select (k (as (count-distinct g) d)) :order ((asc k))") 200))
+         (semi-h (w10-parity-ref cfg tabs (cd "semi" ":group (k) :select (k (as (count-distinct g) d)) :having (= d 5) :order ((asc k))") 244))
+         (anti-h (w10-parity-ref cfg tabs (cd "anti" ":group (k) :select (k (as (count-distinct g) d)) :having (= d 5) :order ((asc k))") 60))
+         (semi-2g (w10-parity-ref cfg tabs (cd "semi" ":group (k g) :select (k g (as (count-distinct g) d) (as (count *) c)) :order ((asc k) (asc g))") 3540))
+         (semi-f (w10-parity-ref cfg tabs (cd "semi" ":where (>= k 290) :group (k) :select (k (as (count-distinct g) d) (as (count *) c)) :order ((asc k))") 568)))
+    (check "w10d-sorted-key-split-count-distinct" (and semi anti semi-h anti-h semi-2g semi-f))))
+
+;; Single nullable-or-not i64 key schema with table and column names.
+(def- w10-dim-sc ((tn str) (cn str)) -> dw.schema/DwSchema
+  (match (dw.schema/dw-make-schema tn (dw.schema/dw-pvec-from-list (list (dw.schema/make-dwcoldef cn (dw.schema/DwI64) t)))
+           (pvec-empty))
+    ((result/Ok s) s) ((result/Err _) (error "w10 dim sc"))))
+
+;; Dimension table from a key list.
+(def- w10-dim ((bf i64-vec) (tn str) (cn str) (ks (list dw.schema/DwVal))) -> dw.column/DwTable
+  (dw.column/dw-build-table-from-rows bf (w10-dim-sc tn cn) (w10-brows-lp ks (pvec-empty)) 0))
+
+;; Even keys [i..n) plus an optional trailing NULL.
+(def- w10-even-keys ((i i64) (n i64) (acc (list dw.schema/DwVal))) -> (list dw.schema/DwVal)
+  (if (fx>= i n) (reverse acc) (w10-even-keys (fx+ i 2) n (cons (dw.schema/DwValI64 i) acc))))
+
+;; Chain probe rows: k = i (NULL when i mod 97 = 0), g = i mod 5.
+(def- w10-gen-chain ((i i64) (n i64) (acc (pvec (pvec dw.schema/DwVal)))) -> (pvec (pvec dw.schema/DwVal))
+  (if (fx>= i n) acc
+    (w10-gen-chain (fx+ i 1) n
+                   (pvec-push acc (w10-prow (if (fx= (fxmod i 97) 0) (dw.schema/DwValNull) (dw.schema/DwValI64 i)) (fxmod i 5))))))
+
+;; W10-1e. Fused multi-probe INNER join chain: 3-way unique-key chain, duplicate-key build fallback,
+;; NULL probe/build keys, and a non-total probe filter, all at parity with ref_eval.
+(def- test-w10e-multi-probe-chain () -> i64 (!io !actors)
+  (let* ((bf (dw.schema/dw-sbbf-make-table)) (cfg (dw.schema/dw-default-config))
+         (I64 (lambda ((n i64)) (dw.schema/DwValI64 n)))
+         (pt (dw.column/dw-build-table-from-rows bf (w10-probe-sc) (w10-gen-chain 0 5000 (pvec-empty)) 0))
+         (tabs (map-put (map-put (map-put (map-put (map-put (map-put (make-map) "p" pt)
+                       "da" (w10-dim bf "da" "ak" (w10-even-keys 0 10000 nil)))
+                       "dan" (w10-dim bf "dan" "nk" (cons (dw.schema/DwValNull) (w10-even-keys 0 10000 nil))))
+                       "db" (w10-dim bf "db" "gk" (list (I64 0) (I64 1) (I64 3))))
+                       "dd" (w10-dim bf "dd" "dk" (list (I64 0) (I64 1) (I64 1) (I64 3))))
+                       "de" (w10-dim bf "de" "ek" nil)))
+         (ch (lambda ((a str) (ac str) (b str) (bc str) (tail str))
+               (cat "(query :from p :join ((inner " a " :on (= p.k " a "." ac ")) (inner " b " :on (= p.g " b "." bc ")))"
+                    tail " :select (k g) :order ((asc k) (asc g)))")))
+         (three (w10-parity-ref cfg tabs (ch "da" "ak" "db" "gk" "") 1484))
+         (dup (w10-parity-ref cfg tabs (ch "da" "ak" "dd" "dk" "") 1979))
+         (nullb (w10-parity-ref cfg tabs (ch "dan" "nk" "db" "gk" "") 1484))
+         (empty (w10-parity-ref cfg tabs (ch "da" "ak" "de" "ek" "") 0))
+         (total (w10-parity-ref cfg tabs (ch "da" "ak" "db" "gk" " :where (>= k 2500)") -1))
+         (nontot (w10-parity-ref cfg tabs (ch "da" "ak" "db" "gk" " :where (> (/ k (+ g 1)) 300)") -1))
+         (divz (w10-parity-ref cfg tabs (ch "da" "ak" "db" "gk" " :where (> (/ k (- g 2)) 300)") -1)))
+    (check "w10e-multi-probe-inner-chain" (and three dup nullb empty total nontot divz))))
+
+;; Run all M1a through Wave 10 verification suites.
 (def main () -> i64 (!io !fs !fs-ro !actors !try)
   (let* ((p1 (test-sbbf-and-crc))
          (p2 (test-arithmetic))
@@ -2396,6 +2753,13 @@
          (p22 (test-w8a-aql-cte-win-setop-fused))
          (p23 (test-w8b-parquet-pushdown-uring))
          (p24 (test-w9-all-frontiers))
-         (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8 (fx+ p9 (fx+ p10 (fx+ p11 (fx+ p12 (fx+ p13 (fx+ p14 (fx+ p15 (fx+ p16 (fx+ p17 (fx+ p18 (fx+ p19 (fx+ p20 (fx+ p21 (fx+ p22 (fx+ p23 p24)))))))))))))))))))))))))
-    (print "ALIEN-DW M1a-W9 TEST SUITE:" tot "/ 24 PASS")
-    (if (fx= tot 24) 0 1)))
+         (p25 (test-w10a-fused-semi-anti-count))
+         (p26 (test-w10b-null-and-empty-semi-anti))
+         (p27 (test-w10c-plain-semi-anti-keys))
+         (p28 (test-w10-duplicate-merge))
+         (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8 (fx+ p9 (fx+ p10 (fx+ p11 (fx+ p12 (fx+ p13 (fx+ p14 (fx+ p15 (fx+ p16 (fx+ p17 (fx+ p18 (fx+ p19 (fx+ p20 (fx+ p21 (fx+ p22 (fx+ p23 (fx+ p24 (fx+ p25 (fx+ p26 p27)))))))))))))))))))))))))))
+         (p29 (test-w10d-sorted-key-split-cd))
+         (p30 (test-w10e-multi-probe-chain))
+         (passed (fx+ tot (fx+ p28 (fx+ p29 p30)))))
+    (print "ALIEN-DW M1a-W10 TEST SUITE:" passed "/ 30 PASS")
+    (if (fx= passed 30) 0 1)))
