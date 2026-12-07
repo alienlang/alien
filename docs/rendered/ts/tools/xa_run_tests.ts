@@ -2683,6 +2683,8 @@ function xrtToolShardFiles(repoRoot: unknown): unknown {
 // local
 function xrtFmtCheckBenchFiles(): unknown {
   return [
+    "bench/power_grid/alien_arm.aln",
+    "bench/power_grid/run.aln",
     "bench/astro_ephem/alien_arm.aln",
     "bench/astro_ephem/run.aln",
     "bench/rf_network/alien_arm.aln",
@@ -2913,6 +2915,9 @@ function xrtFmtCheckBenchFiles(): unknown {
 // local
 function xrtFmtCheckTestFiles(): unknown {
   return [
+    "tests/exp_power_grid_test.aln",
+    "tests/exp_power_grid_edge_test.aln",
+    "tests/exp_power_grid_review_test.aln",
     "tests/exp_astro_ephem_test.aln",
     "tests/exp_astro_ephem_edge_test.aln",
     "tests/exp_rf_network_test.aln",
@@ -3512,6 +3517,7 @@ function xrtWave1ExpJobsB(repo: unknown, envS: unknown, wd: unknown): unknown {
     xrtCmdJob("exp-color-cie-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["color_cie"]), envS, wd, null),
     xrtCmdJob("exp-astro-ephem-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["astro_ephem"]), envS, wd, null),
     xrtCmdJob("exp-rf-network-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["rf_network"]), envS, wd, null),
+    xrtCmdJob("exp-power-grid-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["power_grid"]), envS, wd, null),
     xrtCmdJob("exp-sharm-optics-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["sharm_optics"]), envS, wd, null),
     xrtCmdJob("exp-mvg-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["mvg"]), envS, wd, null),
     xrtCmdJob("exp-mplan-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["mplan"]), envS, wd, null),
