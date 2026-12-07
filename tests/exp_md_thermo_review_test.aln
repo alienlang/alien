@@ -246,14 +246,46 @@
            (fv (0.2214151179217932 0.13370648970506482 0.13886342645996413
                 0.17112023853137687 0.19326781177589297 0.14162691560590793))))))
 
+;; Unstable feeds whose Wilson and Michelsen K seeds fail must recover via the trial-composition-ratio fallback seed.
+(def trial-seed-fallback () -> bool
+  (let* ((e1 (ok (te/thermo-eos 'pr
+                   (fv (583.7336603064377 7808451.650103096 0.5721935630221378
+                        541.3056833348486 6926333.280813464 0.5721935630221378
+                        321.4180379590366 3154286.5677480176 0.04330886532259273))
+                   (fv (0.0 0.5196537082642565 -0.026290709926327538
+                        0.5196537082642565 0.0 0.07011532866021151
+                        -0.026290709926327538 0.07011532866021151 0.0)))))
+         (e2 (ok (te/thermo-eos 'pr
+                   (fv (286.7410988050683 4272791.120497912 0.7545123585658391
+                        450.73377059148584 1351645.2222477163 0.9602882948517348))
+                   (fv (0.0 0.19251426070381175 0.19251426070381175 0.0)))))
+         (e3 (ok (te/thermo-eos 'pr
+                   (fv (468.37179491284974 3905929.713575697 0.8560917990392221
+                        468.31583667971654 3269871.8032698105 0.9506748738168129))
+                   (fv (0.0 -0.04828180862069327 -0.04828180862069327 0.0)))))
+         (e4 (ok (te/thermo-eos 'srk
+                   (fv (584.3321394475142 4220543.131382529 0.4296415452121467
+                        420.954433341071 8601241.376740135 0.39490434941196983
+                        463.34021618015004 2923290.899218659 0.6738029659590927
+                        466.7360037998271 2129493.9141096715 0.907250011655828))
+                   (fv (0.0 0.2626255856519525 -0.049333110076831416 -0.11393380928699884
+                        0.2626255856519525 0.0 -0.0897155450048611 -0.12406453532603925
+                        -0.049333110076831416 -0.0897155450048611 0.0 0.36760262449854764
+                        -0.11393380928699884 -0.12406453532603925 0.36760262449854764 0.0))))))
+    (and (split-physical? e1 438.134766202584 45464945.330360875 (fv (0.5352954260354534 0.0892209709001242 0.3754836030644224)))
+         (split-physical? e2 304.32860283730594 11490033.917606784 (fv (0.7651918137386532 0.23480818626134675)))
+         (split-physical? e3 308.4129541457471 14879.124719837733 (fv (0.48743322030031017 0.5125667796996899)))
+         (split-physical? e4 206.4799869648158 188058.01446113456
+           (fv (0.30803082901815143 0.2349965515097932 0.2942562563114362 0.16271636316061913))))))
+
 ;; Report each check separately so the old failure is distinguishable from a crash or compile failure.
 (def evidence () -> (list bool)
   (list (metastable) (second-probe) (near-critical-probe) (torsion-collinear) (torsion-scale) (angle-collinear)
         (wrap-seam) (co2-water-vle) (symmetric-lle-azeotrope) (tight-liquid-root) (low-tr-saturation)
-        (proven-instability-fails-closed) (vapor-feed-lle-min-gibbs) (corner-screen-fresh)))
+        (proven-instability-fails-closed) (vapor-feed-lle-min-gibbs) (corner-screen-fresh) (trial-seed-fallback)))
 
 ;; The full verdict is hashed across all four compiler/GC/target combinations.
 (def main () -> str
   (let ((x (evidence)))
-    (if (equal x (list t t t t t t t t t t t t t t)) "MD_THERMO_REVIEW_OK ALL_TESTS_PASSED"
+    (if (equal x (list t t t t t t t t t t t t t t t)) "MD_THERMO_REVIEW_OK ALL_TESTS_PASSED"
       (error (cat "MD/thermo review regression: " (str x))))))
