@@ -3,7 +3,8 @@
 ;;; specificity, a linear cascade, O(visible rows) rounded rects, link-click history, NaN/Infinity/huge JS numbers,
 ;;; `finally` after a throwing `catch`, and the max_image_bytes / max_font_bytes input caps. Groups 6-10 cover the R71
 ;;; review: CSS URL mediation through strings and escapes, comment/block/escape scanner agreement, the exact IEEE-754
-;;; `%`, saturating Q4 paint geometry, and same-URL loads as history replaces.
+;;; `%`, saturating Q4 paint geometry, and same-URL loads as history replaces. Groups 11-12 cover the R73 review: one
+;;; linear URL pass that reports each URL once and in source order, and form feed as CSS whitespace.
 ;;; Compile & run: build/alien --lib-dir lib -O2 --file tests/browser/test_browser_regress.aln --bin /tmp/treg && /tmp/treg --call main
 
 (import result :as res)
@@ -469,6 +470,81 @@
                                               (equal (sess/browsersession-hist-back s5) nil))
                                          "r71-session-self-link-keeps-forward" p)))))))))))))))))))))
 
+;; URLs the inline-style parser reports for decls.
+(def inline-urls ((decls str)) -> (list str)
+  (cdr (css/css-parse-inline-decls decls)))
+
+;; True when every element of xs equals x.
+(def all-equal? ((xs (list str)) (x str)) -> bool
+  (cond
+    ((null xs) t)
+    ((equal (car xs) x) (all-equal? (cdr xs) x))
+    (t nil)))
+
+;; Group 11 (R73 HIGH-1): URL extraction is one linear pass that reports each URL once and in source order. The
+;; string arguments of nested src() / image-set() were rescanned to the end of the value (8 KB reported 1,000,000
+;; URLs), a quoted url() inside them was reported twice, and their strings came before an earlier url() token.
+(def test-r73-css-url-pass ((p0 i64)) -> i64 !io
+  (let* ((strs (rep-str "\"a\"," 1000 (strbuf-new 4000)))
+         (t0 (sys-time-ns))
+         (us1 (sheet-urls (cat "p { x: " (rep-str "src(" 1000 (strbuf-new 4000)) strs "; }")))
+         (ms1 (/ (- (sys-time-ns) t0) 1000000))
+         (p (check (and (= (len us1) 1000) (all-equal? us1 "a") (< ms1 2000))
+                   (cat "r73-css-nested-src-strings-linear (" (str (len us1)) " urls, " (str ms1) " ms)") p0))
+         (us2 (sheet-urls (cat "p { x: " (rep-str "image-set(" 1000 (strbuf-new 10000)) strs "; }")))
+         (p (check (and (= (len us2) 1000) (all-equal? us2 "a"))
+                   (cat "r73-css-nested-image-set-strings-linear (" (str (len us2)) " urls)") p))
+         (us3 (inline-urls (cat "x: " (rep-str "src(" 1000 (strbuf-new 4000)) strs)))
+         (p (check (and (= (len us3) 1000) (all-equal? us3 "a"))
+                   (cat "r73-css-inline-src-strings-linear (" (str (len us3)) " urls)") p))
+         ;; 16,000 nested src( (64 KB) around one string: each was rescanned to the end (seconds of CPU) and the string
+         ;; was reported 16,000 times.
+         (deep (cat "p { x: " (rep-str "src(" 16000 (strbuf-new 64000)) "\"https://evil.example/deep.png\"; }"))
+         (t1 (sys-time-ns))
+         (us4 (sheet-urls deep))
+         (ms4 (/ (- (sys-time-ns) t1) 1000000))
+         (p (check (and (equal us4 (list "https://evil.example/deep.png")) (< ms4 2000))
+                   (cat "r73-css-deep-src-linear (" (str (len us4)) " urls, " (str ms4) " ms)") p))
+         (p (check (equal (sheet-urls (cat "p { background: image-set(\"https://evil.example/1.png\" 1x, "
+                                           "url(\"https://evil.example/2.png\") 2x); }"))
+                          (list "https://evil.example/1.png" "https://evil.example/2.png"))
+                   "r73-css-image-set-quoted-url-once" p))
+         (p (check (equal (sheet-urls "p { mask: src(url(\"https://evil.example/1.svg\")); }")
+                          (list "https://evil.example/1.svg"))
+                   "r73-css-src-quoted-url-once" p))
+         (p (check (equal (sheet-urls (cat "p { background: image-set(url(https://evil.example/1.png) 1x, "
+                                           "\"https://evil.example/2.png\" 2x); }"))
+                          (list "https://evil.example/1.png" "https://evil.example/2.png"))
+                   "r73-css-image-set-source-order" p))
+         ;; type() names a MIME type, not a URL (R73 LOW-1).
+         (p (check (equal (sheet-urls (cat "p { background: image-set(\"https://evil.example/a.avif\" type(\"image/avif\"), "
+                                           "\"https://evil.example/b.png\" type(\"image/png\")); }"))
+                          (list "https://evil.example/a.avif" "https://evil.example/b.png"))
+                   "r73-css-image-set-type-not-url" p))
+         ;; Other functions keep the context: a var() fallback is substituted into image-set(), so its string is a URL.
+         (p (check (equal (sheet-urls "p { background-image: image-set(var(--x, \"https://evil.example/v.png\") 1x); }")
+                          (list "https://evil.example/v.png"))
+                   "r73-css-image-set-var-fallback-url" p)))
+    p))
+
+;; Group 12 (R73 HIGH-2): form feed (U+000C) is CSS whitespace like space, tab, CR and LF, so it neither hides an
+;; @import string nor turns a quoted url() argument into an unquoted one that ends at a `)` inside the string.
+(def test-r73-css-ff ((p0 i64)) -> i64 !io
+  (let* ((ff (bytes-byte 12))
+         (p (check (equal (sheet-urls (cat "@import" ff "\"https://evil.example/ff.css\";"))
+                          (list "https://evil.example/ff.css"))
+                   "r73-css-ff-import" p0))
+         (p (check (equal (sheet-urls (cat "p { background: url(" ff "\"https://evil.example/a)b.png\"), "
+                                           "url(https://evil.example/c.png); }"))
+                          (list "https://evil.example/a)b.png" "https://evil.example/c.png"))
+                   "r73-css-ff-quoted-url" p))
+         (p (check (equal (sheet-urls (cat "p { background: url(" ff "https://evil.example/d.png" ff "); }"))
+                          (list "https://evil.example/d.png"))
+                   "r73-css-ff-unquoted-url-trimmed" p))
+         (p (check (= (last-fg (page (cat ff "h1" ff "{" ff "color" ff ":" ff "#ff0000" ff "}") "<h1>x</h1>")) (red))
+                   "r73-css-ff-separators-e2e" p)))
+    p))
+
 ;; main.
 (def main () -> i64 !io
   (let* ((p1 (test-css 0))
@@ -480,7 +556,9 @@
          (p7 (test-r71-css-blocks p6))
          (p8 (test-r71-js-rem p7))
          (p9 (test-r71-paint p8))
-         (p10 (test-r71-session p9)))
-    (if (< p10 0)
+         (p10 (test-r71-session p9))
+         (p11 (test-r73-css-url-pass p10))
+         (p12 (test-r73-css-ff p11)))
+    (if (< p12 0)
       (error "FAIL: test_browser_regress failed")
-      (progn (print (cat "[PASS] test_browser_regress: " (str p10) "/" (str p10) " regression checks PASSED\n")) 0))))
+      (progn (print (cat "[PASS] test_browser_regress: " (str p12) "/" (str p12) " regression checks PASSED\n")) 0))))
