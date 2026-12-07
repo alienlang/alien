@@ -2275,3 +2275,24 @@
                       (list 5 "ne" ".Lw87x") (list 1 10 7) (list 2 11 10 4) (list 60 11) (list 0 ".Lw87x") (list 21)))
               (list "xfn_lam_8712" 0 80 t (list (list 0 "xfn_lam_8712") (list 7 "xfn_lam_8713")))
               (list "xfn_lam_8713" 0 80 t (list (list 0 "xfn_lam_8713") (list 2 0 10 36) (list 21))))))))
+
+;; Negative MIR tests 986..987 (R85): cross-unit exported entries (`xfn:*`) may never read r10 on entry (directly or
+;; by forwarding it to a reader) even when grounded locally, since another unit may materialize their 0-capture static
+;; closure record `xclo:*` without seeing their body (xav-env-ext-entry-p).
+(def- xav-air-neg-group-47 () -> list
+  (list
+    ;; 986. exported xfn:* function reading r10 on entry despite a local guarded caller
+    (cons "air-mir-neg-r85-ext-xfn-colon-reader"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list (list "xfn:r85g1" 0 80 t
+                (list (list 0 "xfn:r85g1") (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lr85x") (list 1 10 7)
+                      (list 7 "xfn:r85e1") (list 0 ".Lr85x") (list 21)))
+              (list "xfn:r85e1" 0 80 t (list (list 0 "xfn:r85e1") (list 2 0 10 36) (list 21))))))
+    ;; 987. exported xfn:* function transitively forwarding entry r10 to a capturing lambda despite a local guarded caller
+    (cons "air-mir-neg-r85-ext-xfn-colon-fwd"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list (list "xfn:r85g2" 0 80 t
+                (list (list 0 "xfn:r85g2") (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lr85x") (list 1 10 7)
+                      (list 7 "xfn:r85e2") (list 0 ".Lr85x") (list 21)))
+              (list "xfn:r85e2" 0 80 t (list (list 0 "xfn:r85e2") (list 7 "xfn_lam_8502")))
+              (list "xfn_lam_8502" 0 80 t (list (list 0 "xfn_lam_8502") (list 2 0 10 36) (list 21))))))))
