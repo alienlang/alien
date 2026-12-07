@@ -2782,7 +2782,8 @@
         (run-peak-live-case (append cmd (list "--gc-size" "65536")) "exp_tensor_decomp edge GC64K" "main" marker limits))
       (progn (print "[FAIL] exp_tensor_decomp edge build") (cons (car tally) (fx+ (cdr tally) 1))))))
 
-;; Checks strict module builds, catalog metadata, recovery parity, the round-76 scale and work-limit regressions and
+;; Checks strict module builds, catalog metadata, recovery parity, the round-76 scale and work-limit regressions, the
+;; round-78 mixed-slice, column-trigger, warm-start band, lane-scale, restore and first-row regressions and
 ;; allocation-bounded malformed inputs.
 (def- run-tensor-decomp ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (->> tally
@@ -2791,6 +2792,7 @@
     (transcript-parity repo-dir alien tmp-dir "exp_tensor_decomp" "tests/exp_tensor_decomp_test.aln")
     (transcript-parity repo-dir alien tmp-dir "exp_tensor_decomp_scale" "tests/exp_tensor_decomp_scale_test.aln")
     (transcript-parity repo-dir alien tmp-dir "exp_tensor_decomp_r76" "tests/exp_tensor_decomp_r76_test.aln")
+    (transcript-parity repo-dir alien tmp-dir "exp_tensor_decomp_r78" "tests/exp_tensor_decomp_r78_test.aln")
     (tensor-edge-bounds repo-dir alien tmp-dir)))
 
 ;; Runs the allocation oracle on AArch64 using a fresh process and the same budget as native.
