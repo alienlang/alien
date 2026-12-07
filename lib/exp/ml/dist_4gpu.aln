@@ -21,6 +21,7 @@
   (import exp.ml.exec_rt :as ex)
   (import exp.ml.dist :as dist)
   (export rt-dist-send rt-dist-recv rt-dist-sendrecv rt-dist-alltoall rt-dist-alltoall-into! rt-dist-split rt-dist-pg-info
+          rt-dist-comm-stream-init! rt-dist-alltoall-async! rt-dist-allreduce-async! rt-dist-comm-wait! rt-dist-comm-sync!
           rt-dist-allreduce-multi rt-dist-fault! rt-dist-graph-enable! rt-dist-oneshot! rt-dist-twoshot! rt-dist-reducescatter-into
           rt-cgraph-begin-group! rt-dist-graph-drain!
           p2p-send! p2p-recv! p2p-sendrecv! all-to-all!
@@ -138,6 +139,32 @@
     -> (pair sym any) (!io !net !try)
     (d4-rpc-i64 sess (cat "DIST_ALLTOALL " (str pg-id) " " (str seq) " " (str in-h) " " (str dst-h))
                 "rt-dist-alltoall-into!"))
+
+  ;; Initializes the dedicated high-priority NCCL comm stream and BF16 cast module on pg-id.
+  (def rt-dist-comm-stream-init! ((sess rt/RtSession) (pg-id i64)) -> (pair sym any) (!io !net !try)
+    (d4-rpc sess (cat "DIST_COMM_STREAM_INIT " (str pg-id))))
+
+  ;; Non-blocking grouped AllToAll on pg-id's dedicated comm stream with optional bf16 wire compression.
+  (def rt-dist-alltoall-async! ((sess rt/RtSession) (pg-id i64) (in-h i64) (out-h i64)
+                                (wire-prec str) (ev-slot i64)) -> (pair sym any) (!io !net !try)
+    (let ((wp (if (equal wire-prec "") "f32" wire-prec)))
+      (d4-rpc sess (cat "DIST_ALLTOALL_ASYNC " (str pg-id) " " (str in-h) " " (str out-h)
+                        " " wp " " (str ev-slot)))))
+
+  ;; Non-blocking AllReduce on pg-id's dedicated comm stream with optional bf16 wire compression.
+  (def rt-dist-allreduce-async! ((sess rt/RtSession) (pg-id i64) (op any) (in-h i64) (out-h i64)
+                                 (wire-prec str) (ev-slot i64)) -> (pair sym any) (!io !net !try)
+    (let ((wp (if (equal wire-prec "") "f32" wire-prec)))
+      (d4-rpc sess (cat "DIST_ALLREDUCE_ASYNC " (str pg-id) " " (dt-wire op) " "
+                        (str in-h) " " (str out-h) " " wp " " (str ev-slot)))))
+
+  ;; GPU-side compute-stream wait on the comm-stream completion event slot (zero host sync).
+  (def rt-dist-comm-wait! ((sess rt/RtSession) (pg-id i64) (ev-slot i64)) -> (pair sym any) (!io !net !try)
+    (d4-rpc sess (cat "DIST_COMM_WAIT " (str pg-id) " " (str ev-slot))))
+
+  ;; Bounded host synchronization of pg-id's dedicated NCCL comm stream.
+  (def rt-dist-comm-sync! ((sess rt/RtSession) (pg-id i64)) -> (pair sym any) (!io !net !try)
+    (d4-rpc sess (cat "DIST_COMM_SYNC " (str pg-id))))
 
   ;; Renders a list of integers as strings (tail recursive).
   (def- map-str ((xs (list i64)) (acc (list str))) -> (list str)

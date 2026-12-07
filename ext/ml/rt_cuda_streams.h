@@ -356,25 +356,36 @@ static bool rt_streams_ensure_lane(RtState *st, RtCudaStreamsState *ss, int pg_i
 /* Waits for the comm stream; only teardown may abort every group to make progress.
  * In an ordinary RPC, timeout leaves the work and communicator intact for a later retry. */
 static bool rt_streams_wait_comm(RtState *st, bool teardown) {
-    if (!st || !st->is_cuda || !st->cu.loaded || !st->streams_state) return true;
+    if (!st || !st->is_cuda || !st->cu.loaded) return true;
     if (st->poisoned) return false;
-    RtCudaStreamsState *ss = (RtCudaStreamsState *)st->streams_state;
-    if (!ss->has_comm_stream || !ss->comm_stream || !st->cu.cuStreamSynchronize) return true;
-    rt_nccl_p2p_resolve(st);
+    RtCudaStreamsState *ss = st->streams_state ? (RtCudaStreamsState *)st->streams_state : NULL;
+    bool has_ss_comm = (ss && ss->has_comm_stream && ss->comm_stream);
+    bool has_pg_comm = false;
     int64_t timeout = 0;
     bool has_nccl = false;
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
         const RtDistGroup *pg = &g_dist_groups[i];
-        if (!pg->active || !pg->is_nccl || !pg->nccl_comm) continue;
+        if (!pg->active) continue;
+        if (pg->nccl_comm_stream) has_pg_comm = true;
+        if (!pg->is_nccl || !pg->nccl_comm) continue;
         has_nccl = true;
         if (pg->timeout_ms > timeout) timeout = pg->timeout_ms;
     }
+    if ((!has_ss_comm && !has_pg_comm) || !st->cu.cuStreamSynchronize) return true;
+    rt_nccl_p2p_resolve(st);
     if (timeout <= 0) timeout = 5000;
     if (!g_nccl_p2p.cuStreamQuery || (!teardown && !has_nccl)) {
-        if (!rt_streams_sync_handle(st, ss->comm_stream, NULL, NULL, 0)) return false;
+        if (has_ss_comm && !rt_streams_sync_handle(st, ss->comm_stream, NULL, NULL, 0)) return false;
+        if (ss) {
+            for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
+                if (ss->lanes[i].stream && ss->lanes[i].stream != ss->comm_stream) {
+                    if (!rt_streams_sync_handle(st, ss->lanes[i].stream, NULL, NULL, 0)) return false;
+                }
+            }
+        }
         for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
-            if (ss->lanes[i].stream && ss->lanes[i].stream != ss->comm_stream) {
-                if (!rt_streams_sync_handle(st, ss->lanes[i].stream, NULL, NULL, 0)) return false;
+            if (g_dist_groups[i].active && g_dist_groups[i].nccl_comm_stream) {
+                if (!rt_streams_sync_handle(st, g_dist_groups[i].nccl_comm_stream, NULL, NULL, 0)) return false;
             }
         }
         return true;
@@ -390,14 +401,26 @@ static bool rt_streams_wait_comm(RtState *st, bool teardown) {
         int64_t max_wait = phase == 0 ? timeout : 10000;
         int64_t started = dist_now_ms();
         for (;;) {
-            CUresult q = g_nccl_p2p.cuStreamQuery(ss->comm_stream);
-            if (q != CUDA_SUCCESS && q != RT_CUDA_ERROR_NOT_READY) { st->poisoned = true; return false; }
-            bool all_done = (q == CUDA_SUCCESS);
+            bool all_done = true;
+            if (has_ss_comm) {
+                CUresult q = g_nccl_p2p.cuStreamQuery(ss->comm_stream);
+                if (q != CUDA_SUCCESS && q != RT_CUDA_ERROR_NOT_READY) { st->poisoned = true; return false; }
+                if (q != CUDA_SUCCESS) all_done = false;
+            }
+            if (ss) {
+                for (int i = 0; all_done && i < RT_MAX_DIST_GROUPS; ++i) {
+                    if (ss->lanes[i].stream && ss->lanes[i].stream != ss->comm_stream) {
+                        CUresult lq = g_nccl_p2p.cuStreamQuery(ss->lanes[i].stream);
+                        if (lq != CUDA_SUCCESS && lq != RT_CUDA_ERROR_NOT_READY) { st->poisoned = true; return false; }
+                        if (lq != CUDA_SUCCESS) all_done = false;
+                    }
+                }
+            }
             for (int i = 0; all_done && i < RT_MAX_DIST_GROUPS; ++i) {
-                if (ss->lanes[i].stream && ss->lanes[i].stream != ss->comm_stream) {
-                    CUresult lq = g_nccl_p2p.cuStreamQuery(ss->lanes[i].stream);
-                    if (lq != CUDA_SUCCESS && lq != RT_CUDA_ERROR_NOT_READY) { st->poisoned = true; return false; }
-                    if (lq != CUDA_SUCCESS) all_done = false;
+                if (g_dist_groups[i].active && g_dist_groups[i].nccl_comm_stream) {
+                    CUresult pq = g_nccl_p2p.cuStreamQuery(g_dist_groups[i].nccl_comm_stream);
+                    if (pq != CUDA_SUCCESS && pq != RT_CUDA_ERROR_NOT_READY) { st->poisoned = true; return false; }
+                    if (pq != CUDA_SUCCESS) all_done = false;
                 }
             }
             if (all_done) return true;
@@ -542,18 +565,32 @@ static bool rt_streams_park(RtCudaStreamsState *ss, CUdeviceptr p) {
  * release at shutdown reclaims it. Only a failed sync poisons; a timeout never does. */
 static void rt_streams_release_dev(RtState *st, CUdeviceptr p) {
     if (st->poisoned || !st->cu.cuStreamSynchronize) return;
-    RtCudaStreamsState *ss = (RtCudaStreamsState *)st->streams_state;
+    RtCudaStreamsState *ss = st->streams_state ? (RtCudaStreamsState *)st->streams_state : NULL;
+    bool busy = false;
     if (ss && ss->has_comm_stream && ss->comm_stream) {
         rt_nccl_p2p_resolve(st);
         CUresult q = g_nccl_p2p.cuStreamQuery ? g_nccl_p2p.cuStreamQuery(ss->comm_stream)
                                               : st->cu.cuStreamSynchronize(ss->comm_stream);
-        if (q == RT_CUDA_ERROR_NOT_READY) {
-            if (rt_streams_park(ss, p)) return;
-            if (!rt_streams_wait_comm(st, false)) return;
-        } else if (q != CUDA_SUCCESS) {
-            st->poisoned = true;
-            return;
+        if (q == RT_CUDA_ERROR_NOT_READY) busy = true;
+        else if (q != CUDA_SUCCESS) { st->poisoned = true; return; }
+    }
+    if (!busy && g_nccl_comm_stream_active > 0) {
+        rt_nccl_p2p_resolve(st);
+        for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
+            if (!g_dist_groups[i].active || !g_dist_groups[i].nccl_comm_stream) continue;
+            CUresult q = g_nccl_p2p.cuStreamQuery
+                ? g_nccl_p2p.cuStreamQuery(g_dist_groups[i].nccl_comm_stream)
+                : st->cu.cuStreamSynchronize(g_dist_groups[i].nccl_comm_stream);
+            if (q == RT_CUDA_ERROR_NOT_READY) { busy = true; break; }
+            if (q != CUDA_SUCCESS) { st->poisoned = true; return; }
         }
+    }
+    if (busy) {
+        if (ss && rt_streams_park(ss, p)) return;
+        if (g_nccl_comm_stream_active > 0) {
+            if (!rt_dist_sync_comm_streams(st, true, false, NULL, NULL, 0)) return;
+        }
+        if (ss && !rt_streams_wait_comm(st, false)) return;
     }
     if (!rt_streams_sync_local(st)) return;
     rt_streams_free_parked(st);
@@ -576,6 +613,7 @@ static void rt_cuda_streams_shutdown(RtState *st) {
         if (blas_unbound) {
             /* The handle may still be bound to a side stream destroyed below: drain all work,
              * then destroy cuBLAS first (rt_cuda_shutdown's later rt_cublas_shutdown is a no-op). */
+            (void)rt_dist_sync_comm_streams(st, true, false, NULL, NULL, 0);
             if (!st->poisoned && st->cu.cuStreamSynchronize) {
                 if (ss->has_comm_stream && ss->comm_stream && st->cu.cuStreamSynchronize(ss->comm_stream) != CUDA_SUCCESS) {
                     st->poisoned = true;
@@ -2082,12 +2120,22 @@ static inline bool rt_streams_is_comm(const RtCudaStreamsState *ss, CUstream s) 
  * arena (owned by the compute stream) is never reused while a lane collective may still run (fail closed: a
  * query error counts as busy). */
 static bool rt_streams_comm_idle(RtState *st) {
-    if (!st || !st->streams_state || !st->is_cuda || !st->cu.loaded) return true;
-    RtCudaStreamsState *ss = (RtCudaStreamsState *)st->streams_state;
+    if (!st || !st->is_cuda || !st->cu.loaded) return true;
+    RtCudaStreamsState *ss = st->streams_state ? (RtCudaStreamsState *)st->streams_state : NULL;
+    if (!ss && g_nccl_comm_stream_active <= 0) return true;
+    rt_nccl_p2p_resolve(st);
     if (!g_nccl_p2p.cuStreamQuery) return false;
-    if (ss->comm_stream && g_nccl_p2p.cuStreamQuery(ss->comm_stream) != CUDA_SUCCESS) return false;
+    if (ss) {
+        if (ss->comm_stream && g_nccl_p2p.cuStreamQuery(ss->comm_stream) != CUDA_SUCCESS) return false;
+        for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
+            if (ss->lanes[i].stream && g_nccl_p2p.cuStreamQuery(ss->lanes[i].stream) != CUDA_SUCCESS) return false;
+        }
+    }
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
-        if (ss->lanes[i].stream && g_nccl_p2p.cuStreamQuery(ss->lanes[i].stream) != CUDA_SUCCESS) return false;
+        if (g_dist_groups[i].active && g_dist_groups[i].nccl_comm_stream &&
+            g_nccl_p2p.cuStreamQuery(g_dist_groups[i].nccl_comm_stream) != CUDA_SUCCESS) {
+            return false;
+        }
     }
     return true;
 }

@@ -1974,7 +1974,10 @@
       (run-main-cli-test-env repo-dir alien tmp-dir "m11_llama3_70b_tp4_multigpu"
         "tests/ml/m11_llama3_70b_tp4_test.aln"
         (if (and (stringp rt-bin) (fx> (len rt-bin) 0)) (list "--runtime" rt-bin) nil)
-        penv "M11_LLAMA3_70B_TP4_PASS"))))
+        penv "M11_LLAMA3_70B_TP4_PASS")
+      (run-rt-cli-test-env repo-dir alien tmp-dir "m13_cr8_multigpu_recsys_test"
+        "tests/ml/m13_cr8_multigpu_recsys_test.aln" rt-bin env-rt-bin
+        "PASS: m13_cr8_multigpu_recsys_test"))))
 
 ;; Runs additional M11 CPU-safe suites: fast CPU HSTU plus serving/Llama-3 8B suites (skipping GPU sections on CPU).
 (def- run-m11-extra ((repo-dir str) (alien str) (tally (list i64))) -> (list i64) (!io !exec)
