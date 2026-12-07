@@ -2,6 +2,7 @@
 ;;; client drives every server arm. Usage:
 ;;;   load_alien -- https       <port> <server-pid> <cert.pem> <conns> <reqs-per-conn> <warm>
 ;;;   load_alien -- https-fresh <port> <server-pid> <cert.pem> <conns> <reqs-per-conn> <warm>
+;;;   load_alien -- https-psk   <port> <server-pid> <cert.pem> <clients> <reqs-per-client> <warm>
 ;;;   load_alien -- grpc-tls    <port> <server-pid> <cert.pem> <conns> <streams-per-conn> <reqs-per-stream> <warm>
 ;;;   load_alien -- grpc-h2c    <port> <server-pid> -          <conns> <streams-per-conn> <reqs-per-stream> <warm>
 ;;; Connections (and keep-alive TLS sessions) are established, and each client or issuer sends <warm> untimed
@@ -11,13 +12,15 @@
 ;;; interval, and the server's VmHWM after it.
 (import acr_tls :as tls)
 (import acr_http :as http)
+(import acr_http_pool :as hp)
 (import acr_proto :as pb)
 (import acr_grpc :as grpc)
 (import exp.str :as strings)
 (import result)
 
 ;; Mark connected clients and carry verified reply totals plus latency samples to the coordinator.
-(data Report (Ready) (Done (sum i64) (latencies (list i64))))
+(data Report (Ready) (Done (sum i64) (latencies (list i64)))
+  (PskDone (sum i64) (latencies (list i64)) (resumed i64)) (ClientFailed (why str)))
 
 ;; Server CPU sample: scheduler nanoseconds over live threads, then user and system clock ticks.
 (type CpuSample (tuple i64 i64 i64))
@@ -108,6 +111,58 @@
       ('go (send parent (if (null session) (fresh port pin id 1 n 0 nil) (keep-alive-timed session id n))) t)
       ((:after 120000) (error "load_alien: start timeout")))))
 
+;; Check the whole echo and require a new resumed TLS connection for each timed request.
+(def- psk-requests ((pool hp/HttpPool) (port i64) (id i64) (step i64) (left i64) (sum i64) (lats (list i64)))
+    -> Report (!io !fs-ro !actors !try)
+  (if (fx= left 0) (Done sum lats)
+    (let* ((payload (str id))
+           (t0 (sys-time-ns))
+           (r (need "PSK request failed" (hp/http-pool-request pool "https" "127.0.0.1" port "POST" "/echo" (map) payload)))
+           (t1 (sys-time-ns)))
+      (if (and (fx= (hp/httppoolresp-status r) 200) (equal (hp/httppoolresp-body r) payload)
+               (not (hp/httppoolresp-reused r)) (or (fx= step 0) (hp/httppoolresp-resumed r)))
+        (psk-requests pool port (fx+ id step) step (fx- left 1) (fx+ sum id) (cons (fx- t1 t0) lats))
+        (error "load_alien: HTTPS PSK reply mismatch, socket reuse or full handshake")))))
+
+;; Offer only the shared benchmark suite and key exchange on both full and resumed handshakes.
+(def- psk-tls-opts ((pin str)) -> (map sym str)
+  (map 'pin pin 'groups "x25519" 'cipher-pref "aes128gcm"))
+
+;; Prime one ticket cache per issuer, then time only new connections using that cache.
+(def- psk-client-run ((port i64) (pin str) (id i64) (n i64) (warm i64) (parent (pid Report))) -> bool (!io !fs-ro !actors !try)
+  (let ((pool (hp/http-pool-new (hp/make-httppoolopts 1 30000 10000 1 (psk-tls-opts pin)))))
+    (psk-requests pool port id 0 warm 0 nil)
+    (if (not (fx= (hp/httppoolstats-psk-tickets-cached (hp/http-pool-stats pool)) 1))
+      (error "load_alien: warm-up did not cache a TLS 1.3 ticket") nil)
+    (send parent (Ready))
+    (recv-match
+      ('go
+        (let* ((before (hp/http-pool-stats pool))
+               (done (psk-requests pool port id 1 n 0 nil))
+               (after (hp/http-pool-stats pool))
+               (resumed (fx- (hp/httppoolstats-psk-resumptions after) (hp/httppoolstats-psk-resumptions before))))
+          (match done
+            ((Done sum lats)
+             (if (and (fx= (fx- (hp/httppoolstats-connects after) (hp/httppoolstats-connects before)) n) (fx= resumed n))
+               (send parent (PskDone sum lats resumed))
+               (send parent (ClientFailed "load_alien: wrong PSK connection counts"))))
+            (_ (send parent (ClientFailed "load_alien: missing PSK replies"))))
+          (hp/http-pool-close pool)))
+      ((:after 120000) (error "load_alien: start timeout")))))
+
+;; Surface transport failures immediately rather than waiting for a crashed issuer's report.
+(def- psk-client ((port i64) (pin str) (id i64) (n i64) (warm i64) (parent (pid Report)))
+    -> bool (!io !fs-ro !actors !try)
+  (let ((r (xa-try (lambda () -> bool (psk-client-run port pin id n warm parent)))))
+    (if (at r 0) t (send parent (ClientFailed "load_alien: PSK issuer failed during warm-up or timing")))))
+
+;; Give each PSK issuer a disjoint ID range, as in the other HTTPS arms.
+(def- spawn-psk ((port i64) (pin str) (r i64) (w i64) (c i64) (parent (pid Report)) (pids (list (pid sym))))
+    -> (list (pid sym)) (!io !fs-ro !actors !try)
+  (if (fx= c 0) pids
+    (spawn-psk port pin r w (fx- c 1) parent
+      (cons (spawn psk-client (list port pin (fx+ (fx* (fx- c 1) r) 1) r w parent)) pids))))
+
 ;; Encode an ID as Protobuf varint field 1.
 (def- encode-id ((id i64)) -> str
   (match (pb/proto-field-varint 1 id)
@@ -172,6 +227,7 @@
   (if (fx= left 0) t
     (recv-match
       ((Ready) (await-ready (fx- left 1)))
+      ((ClientFailed why) (error why))
       ((:after 120000) (error "load_alien: readiness timeout")))))
 
 ;; Release every waiting actor at once.
@@ -179,10 +235,12 @@
   (if (null pids) t (progn (send (car pids) 'go) (release (cdr pids)))))
 
 ;; Collect a fixed number of verified totals and latency lists.
-(def- collect ((left i64) (sum i64) (lats (list i64))) -> Report !actors
-  (if (fx= left 0) (Done sum lats)
+(def- collect ((left i64) (sum i64) (lats (list i64)) (resumed i64)) -> Report !actors
+  (if (fx= left 0) (PskDone sum lats resumed)
     (recv-match
-      ((Done s ls) (collect (fx- left 1) (fx+ sum s) (append ls lats)))
+      ((Done s ls) (collect (fx- left 1) (fx+ sum s) (append ls lats) resumed))
+      ((PskDone s ls r) (collect (fx- left 1) (fx+ sum s) (append ls lats) (fx+ resumed r)))
+      ((ClientFailed why) (error why))
       ((:after 300000) (error "load_alien: client timeout")))))
 
 ;; Nearest-rank percentile of a sorted list of n samples.
@@ -196,11 +254,11 @@
          (c0 (cpu-sample pid))
          (t0 (sys-time-ns))
          (_go (release pids))
-         (res (collect (len pids) 0 nil))
+         (res (collect (len pids) 0 nil 0))
          (t1 (sys-time-ns))
          (c1 (cpu-sample pid)))
     (match res
-      ((Done sum lats)
+      ((PskDone sum lats resumed)
        (if (and (fx= (len lats) n) (fx= sum (fx/ (fx* n (fx+ n 1)) 2)))
          (let ((sorted (strings/sort-ints lats)))
            (print (cat "RESULT workload=" name " n=" (str n) " elapsed_ns=" (str (fx- t1 t0)) " checksum=" (str sum)
@@ -208,14 +266,17 @@
                        " srv_cpu_ns=" (str (fx- (at c1 0) (at c0 0)))
                        " srv_utime_ticks=" (str (fx- (at c1 1) (at c0 1)))
                        " srv_stime_ticks=" (str (fx- (at c1 2) (at c0 2)))
-                       " srv_vmhwm_kb=" (str (vmhwm-kb pid)) " tls_cipher=" (str cipher)))
+                       " srv_vmhwm_kb=" (str (vmhwm-kb pid)) " tls_cipher=" (str cipher)
+                       (if (equal name "https-psk") (cat " psk_resumed=" (str resumed)) "")))
            t)
          (error "load_alien: checksum or count mismatch")))
       (_ (error "load_alien: missing result")))))
 
-;; Negotiated TLS 1.3 suite of one extra pinned connection, made during warm-up before the timed interval.
-(def- https-cipher ((port i64) (pin str)) -> i64 (!io !fs-ro)
-  (let* ((conn (need "TLS probe failed" (tls/acr-tls-connect-pinned "127.0.0.1" port pin 10000)))
+;; Measure the TLS 1.3 suite before timing, with the same single-suite offer as the PSK pool when enabled.
+(def- https-cipher ((port i64) (pin str) (psk bool)) -> i64 (!io !fs-ro)
+  (let* ((conn (need "TLS probe failed"
+                 (if psk (tls/acr-tls-connect-opts "127.0.0.1" port "" (psk-tls-opts pin))
+                   (tls/acr-tls-connect-pinned "127.0.0.1" port pin 10000))))
          (cipher (tls/acr-tls-cipher conn)))
     (tls/acr-tls-close conn)
     cipher))
@@ -232,17 +293,20 @@
   (let* ((args (cli-args))
          (mode (if (null args) "" (car args))))
     (if (fx< (len args) 7)
-      (error "usage: load_alien -- <https|https-fresh|grpc-tls|grpc-h2c> <port> <pid> <cert.pem|-> <conns> ... <warm>")
+      (error "usage: load_alien -- <https|https-fresh|https-psk|grpc-tls|grpc-h2c> <port> <pid> <cert.pem|-> <conns> ... <warm>")
       (let* ((port (int (nth 1 args)))
              (pid (nth 2 args))
              (pin (cert-pin (nth 3 args)))
              (c (int (nth 4 args))))
         (cond
+          ((equal mode "https-psk")
+           (let ((r (int (nth 5 args))) (w (int (nth 6 args))))
+             (run-timed mode pid (spawn-psk port pin r w c (self) nil) (fx* c r) (https-cipher port pin t))))
           ((or (equal mode "https") (equal mode "https-fresh"))
            (let ((r (int (nth 5 args)))
                  (w (int (nth 6 args))))
              (run-timed mode pid (spawn-https port pin (equal mode "https") r w 0 c (self) nil) (fx* c r)
-               (https-cipher port pin))))
+               (https-cipher port pin nil))))
           ((or (equal mode "grpc-tls") (equal mode "grpc-h2c"))
            (let* ((s (int (nth 5 args)))
                   (r (int (nth 6 args)))
