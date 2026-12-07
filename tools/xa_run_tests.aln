@@ -1780,6 +1780,7 @@
                          "bench/cas/run.aln" "bench/cas/bench_cas.aln"
                          "bench/dsp/run.aln" "bench/dsp/alien_arm.aln"
                          "bench/prob/alien_arm.aln" "bench/prob/run.aln"
+                         "bench/bayes_nuts/alien_arm.aln" "bench/bayes_nuts/run.aln"
                          "bench/spice/alien_arm.aln" "bench/spice/run.aln"
                          "bench/quant/alien_arm.aln" "bench/quant/run.aln"
                          "bench/html5/alien_arm.aln" "bench/html5/run.aln"
@@ -1910,6 +1911,7 @@
                         "tests/exp_cas_regress_test.aln"
                         "tests/exp_dsp_test.aln" "tests/exp_dsp_hostile_test.aln" "tests/exp_dsp_oracle_test.aln"
                         "tests/exp_prob_test.aln" "tests/exp_prob_edge_test.aln"
+                        "tests/exp_bayes_nuts_test.aln" "tests/exp_bayes_nuts_edge_test.aln"
                         "tests/exp_spice_test.aln" "tests/exp_spice_edge_test.aln" "tests/exp_spice_review_test.aln"
                         "tests/exp_quant_test.aln" "tests/exp_quant_hostile_test.aln" "tests/exp_quant_regress_test.aln"
                         "tests/exp_html5_test.aln" "tests/exp_html5_hostile_test.aln" "tests/exp_html5_regress_test.aln"
@@ -2191,6 +2193,7 @@
     (xrt-cmd-job "exp-dsp-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "dsp")) env-s wd nil)
     (xrt-cmd-job "exp-spice-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "spice")) env-s wd nil)
     (xrt-cmd-job "exp-prob-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "prob")) env-s wd nil)
+    (xrt-cmd-job "exp-bayes-nuts-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "bayes_nuts")) env-s wd nil)
     (xrt-cmd-job "exp-quant-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "quant")) env-s wd nil)
     (xrt-cmd-job "exp-html5-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "html5")) env-s wd nil)
     (xrt-cmd-job "exp-jsonschema-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "jsonschema")) env-s wd nil)
