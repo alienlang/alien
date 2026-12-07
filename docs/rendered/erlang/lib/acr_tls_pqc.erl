@@ -89,7 +89,7 @@ tls_mldsa_sign(Kind, Xi, Msg, Rnd) ->
     case ((Lvl =:= 0) orelse (not (al_len(Xi) =:= 32)) orelse (not (al_len(Rnd) =:= 32))) of
         true -> nil;
         false ->
-            case exp_crypto_mldsa:mldsa_sign(Lvl, Xi, Msg, "", Rnd) of
+            case crypto_mldsa:mldsa_sign(Lvl, Xi, Msg, "", Rnd) of
                 _ -> sig;
                 _ -> nil;
                 _ -> nil
@@ -100,7 +100,7 @@ tls_mldsa_sign(Kind, Xi, Msg, Rnd) ->
 % -spec tls_mldsa_verify(atom(), string(), string(), string()) -> boolean().
 tls_mldsa_verify(Kind, Pk, Msg, Sig) ->
     Lvl = tls_mldsa_level(Kind),
-    case (Lvl > 0) of true -> exp_crypto_mldsa:mldsa_verify(Lvl, Pk, Msg, "", Sig); false -> nil end.
+    case (Lvl > 0) of true -> crypto_mldsa:mldsa_verify(Lvl, Pk, Msg, "", Sig); false -> nil end.
 
 %% Value of one ASCII hex digit.
 % local

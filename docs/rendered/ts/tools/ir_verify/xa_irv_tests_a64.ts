@@ -6262,24 +6262,24 @@ function xavA64RunRealDumps(comp: string, td: string, rtA: readonly unknown[], r
   if ((!(al_truthy(xavFileExistsP(hpPath)) &&
     al_truthy(xavFileExistsP(osPath)) &&
     al_truthy(xavFileExistsP(sPath)) &&
-    al_truthy(xavFileExistsP("lib/exp/json_scan.aln")) &&
-    al_truthy(xavFileExistsP("lib/exp/json.aln")) &&
-    al_truthy(xavFileExistsP("lib/exp/str.aln")) &&
-    al_truthy(xavFileExistsP("lib/exp/os_sys.aln")) &&
-    al_truthy(xavFileExistsP("lib/exp/os_vfs.aln"))))) {
+    al_truthy(xavFileExistsP("lib/json_scan.aln")) &&
+    al_truthy(xavFileExistsP("lib/json.aln")) &&
+    al_truthy(xavFileExistsP("lib/str.aln")) &&
+    al_truthy(xavFileExistsP("lib/os_sys.aln")) &&
+    al_truthy(xavFileExistsP("lib/os_vfs.aln"))))) {
     return [null, 0n, 0n, null, "missing real AArch64 self-test source file"];
   } else {
     const osSrc = bytesConcat(
       [
-        readFile("lib/exp/json_scan.aln"),
+        readFile("lib/json_scan.aln"),
         "\n",
-        readFile("lib/exp/json.aln"),
+        readFile("lib/json.aln"),
         "\n",
-        readFile("lib/exp/str.aln"),
+        readFile("lib/str.aln"),
         "\n",
-        readFile("lib/exp/os_sys.aln"),
+        readFile("lib/os_sys.aln"),
         "\n",
-        readFile("lib/exp/os_vfs.aln"),
+        readFile("lib/os_vfs.aln"),
         "\n",
         readFile(osPath)
       ]

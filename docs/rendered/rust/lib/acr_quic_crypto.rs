@@ -31,11 +31,11 @@ pub mod acr_quic_crypto {
 
     use result as res;
 
-    use exp::crypto_mlkem as kem;
+    use crypto_mlkem as kem;
 
-    use exp::crypto_aes_ct as aesct;
+    use crypto_aes_ct as aesct;
 
-    use exp::x509_pqc as pqc;
+    use x509_pqc as pqc;
 
     /// RFC 8446 TLS_AES_128_GCM_SHA256 (0x1301).
     pub fn cipher_aes_128_gcm() -> i64 {
@@ -151,7 +151,7 @@ pub mod acr_quic_crypto {
         }
     }
 
-    /// AES-256 single block on the constant-time bitsliced exp.crypto_aes_ct (no table lookups, no secret
+    /// AES-256 single block on the constant-time bitsliced crypto_aes_ct (no table lookups, no secret
     /// branches); other key or block lengths are fatal.
     pub fn aes256_ecb_block(key: String, block: String) -> String {
         if ((!(key.len() == 32)) || (!(block.len() == 16))) {
@@ -565,7 +565,7 @@ pub mod acr_quic_crypto {
     }
 
     /// Self-signed X.509 v3 ML-DSA-level (44, 65, 87) certificate for the FIPS 204 seed xi (CN=localhost, pure
-    /// ML-DSA signature with exp.x509_pqc) as (cert-der . public-key), or nil for a bad level or seed.
+    /// ML-DSA signature with x509_pqc) as (cert-der . public-key), or nil for a bad level or seed.
     pub fn quic_mldsa_cert(level: i64, xi: String) -> Option<(String, String)> {
         let __xar_m = pqc::mldsa_key_from_seed(level, xi);
         if false {
@@ -1328,7 +1328,7 @@ pub mod acr_quic_crypto {
     }
 
     /// True when a 64-byte hybrid secret ss_mlkem768 || ss_x25519 has a non-zero X25519 half (checked in
-    /// constant time; exp.crypto already rejects low-order points, this guards the combined value too).
+    /// constant time; crypto already rejects low-order points, this guards the combined value too).
     // local
     fn hybrid_ss_ok(ss: String) -> bool {
         (

@@ -5557,7 +5557,7 @@ func xavFindAlienCli(comp string) string {
 	}
 }
 
-// Flatten `tests/exp_graphql_test.aln` with `--expand-macros` into `td/reg_gql.aln` for the MED-1 regress job.
+// Flatten `tests/graphql_test.aln` with `--expand-macros` into `td/reg_gql.aln` for the MED-1 regress job.
 // local
 // !caps: (!fs-ro !exec)
 func xavWriteGqlReg(comp string, td string) string {
@@ -5571,7 +5571,7 @@ func xavWriteGqlReg(comp string, td string) string {
 		"--lib-dir",
 		"lib",
 		"--file",
-		"tests/exp_graphql_test.aln",
+		"tests/graphql_test.aln",
 		"--expand-macros",
 		"--out",
 		outP,

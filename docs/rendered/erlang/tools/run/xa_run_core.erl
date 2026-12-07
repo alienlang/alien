@@ -1995,7 +1995,7 @@ xar_split_mod_segs_loop(S, I, N, Start, Acc) ->
         end
     end.
 
-%% Split a module name like 'exp.sh' into relative directory and filename segments.
+%% Split a module name like 'sh' into relative directory and filename segments.
 % -spec xar_split_mod_segs(string()) -> xar_strlist().
 xar_split_mod_segs(Name) ->
     xar_split_mod_segs_loop(Name, 0, al_len(Name), 0, nil).

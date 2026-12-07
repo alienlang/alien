@@ -70,11 +70,11 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, tls-cipher-hash-len, tls-hash, tls-th, tls-hmac, tls-traffic-key, tls-traffic-iv, tls-key-cipher, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, hkdf-extract-h, hkdf-expand-label-h, derive-secret-h, sha384-impl, hmac-sha384-impl, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
 
-// import exp.crypto_scalar25519
+// import crypto_scalar25519
 
 // import result as r
 
-// import exp.x509_crypto as x509c
+// import x509_crypto as x509c
 
 /** Accumulate differences in four lanes where possible; the trip count depends only on length. */
 // local
@@ -175,7 +175,7 @@ function acr_tls_crypto__u24BeAt(s, i) {
 
 /**
  * Encode the exact integer written in decimal text as 32 little-endian bytes, for public constants in self-checks
- * (strict typing has no BigInt type; secret Ed25519 scalars use exp.crypto_scalar25519 instead).
+ * (strict typing has no BigInt type; secret Ed25519 scalars use crypto_scalar25519 instead).
  */
 /** @param {string} dec @returns {string} */
 function acr_tls_crypto__decimalToLe32(dec) {
@@ -481,7 +481,7 @@ function acr_tls_crypto__edExpandSecret(seed) {
 
 /**
  * Reduce the 64-byte little-endian hash modulo the group order with the constant-time fixed-limb
- * exp.crypto_scalar25519 reduction (no BigInt or decimal-string conversion of secret nonces).
+ * crypto_scalar25519 reduction (no BigInt or decimal-string conversion of secret nonces).
  */
 /** @param {string} h @returns {string} */
 function acr_tls_crypto__edHashToScalar(h) {
@@ -757,7 +757,7 @@ function acr_tls_crypto__ecdsaP256VerifyImpl(publicKey, msg, signature) {
 
 /**
  * A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n, checked branch-free on fixed
- * radix-2^52 limbs by exp.x509_crypto (no BigInt conversion of the secret; only the accept bit is released).
+ * radix-2^52 limbs by x509_crypto (no BigInt conversion of the secret; only the accept bit is released).
  */
 /** @param {string} d @returns {boolean} */
 function acr_tls_crypto__p256ScalarOk(d) {
@@ -766,7 +766,7 @@ function acr_tls_crypto__p256ScalarOk(d) {
 
 /**
  * Derive the uncompressed SEC1 public point d*G for a 32-byte P-256 private key, or nil if d is out of range,
- * with the constant-time fixed-window Montgomery ladder of exp.x509_crypto.
+ * with the constant-time fixed-window Montgomery ladder of x509_crypto.
  */
 /** @param {string} privateKey @returns {(string | null)} */
 function acr_tls_crypto__ecdsaP256PublicKeyImpl(privateKey) {
@@ -795,7 +795,7 @@ function acr_tls_crypto__derUint32Bytes(v, i) {
 
 /**
  * Deterministic ECDSA-P256-SHA256 (RFC 6979) returning a DER signature, or nil for a private key outside
- * 1 <= d < n. The secret scalars d, k, k^-1 and s stay in exp.x509_crypto fixed-limb Montgomery arithmetic.
+ * 1 <= d < n. The secret scalars d, k, k^-1 and s stay in x509_crypto fixed-limb Montgomery arithmetic.
  */
 /** @param {string} privateKey @param {string} msg @returns {(string | null)} */
 function acr_tls_crypto__ecdsaP256SignImpl(privateKey, msg) {

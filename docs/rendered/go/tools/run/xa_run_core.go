@@ -2151,7 +2151,7 @@ func xarSplitModSegsLoop(s string, i int64, n int64, start int64, acc XarStrList
 	}
 }
 
-// Split a module name like 'exp.sh' into relative directory and filename segments.
+// Split a module name like 'sh' into relative directory and filename segments.
 func xarSplitModSegs(name string) XarStrList {
 	return xarSplitModSegsLoop(name, 0, alLen(name), 0, nil)
 }

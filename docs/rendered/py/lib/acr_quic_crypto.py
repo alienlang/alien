@@ -56,11 +56,11 @@ import acr_quic_wire as w
 
 import result as res
 
-import exp.crypto_mlkem as kem
+import crypto_mlkem as kem
 
-import exp.crypto_aes_ct as aesct
+import crypto_aes_ct as aesct
 
-import exp.x509_pqc as pqc
+import x509_pqc as pqc
 
 # RFC 8446 TLS_AES_128_GCM_SHA256 (0x1301).
 def acr_quic_crypto__cipher_aes_128_gcm() -> int:
@@ -159,7 +159,7 @@ def acr_quic_crypto__aes128_ecb_block(key: str, block: str) -> str:
     else:
         return bytes_aes128_ecb_block(key, block)
 
-# AES-256 single block on the constant-time bitsliced exp.crypto_aes_ct (no table lookups, no secret
+# AES-256 single block on the constant-time bitsliced crypto_aes_ct (no table lookups, no secret
 # branches); other key or block lengths are fatal.
 def acr_quic_crypto__aes256_ecb_block(key: str, block: str) -> str:
     if ((not al_num_eq(al_len(key), 32)) or (not al_num_eq(al_len(block), 16))):
@@ -509,7 +509,7 @@ def acr_quic_crypto__quic_ed25519_cert(seed: str, pub: str) -> str:
     return acr_quic_crypto__der_seq((tbs + sig_alg + acr_quic_crypto__der_bits(sig)))
 
 # Self-signed X.509 v3 ML-DSA-level (44, 65, 87) certificate for the FIPS 204 seed xi (CN=localhost, pure
-# ML-DSA signature with exp.x509_pqc) as (cert-der . public-key), or nil for a bad level or seed.
+# ML-DSA signature with x509_pqc) as (cert-der . public-key), or nil for a bad level or seed.
 def acr_quic_crypto__quic_mldsa_cert(level: int, xi: str) -> tuple[str, str] | None:
     __xar_m = pqc.mldsa_key_from_seed(level, xi)
     if False:
@@ -1182,7 +1182,7 @@ def acr_quic_crypto__kex_derive(priv: str, label: str, n: int) -> str:
     return tls.hkdf_expand_label(priv, label, "", n)
 
 # True when a 64-byte hybrid secret ss_mlkem768 || ss_x25519 has a non-zero X25519 half (checked in
-# constant time; exp.crypto already rejects low-order points, this guards the combined value too).
+# constant time; crypto already rejects low-order points, this guards the combined value too).
 # local
 def acr_quic_crypto__hybrid_ss_ok(ss: str) -> bool:
     return (

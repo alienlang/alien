@@ -187,7 +187,7 @@ func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k
 
 // import result as r
 
-// import exp.x509_pqc as pqc
+// import x509_pqc as pqc
 
 // Compare ASCII DNS names case-insensitively without allocating normalized copies.
 // local
@@ -822,7 +822,7 @@ func parsePkcs8Key(der string) *struct{ Head AlSym; Tail string } {
 	}
 }
 
-// Decode an ML-DSA PKCS #8 key (seed, expandedKey or both, checked by exp.x509_pqc) to (cons 'mldsaNN seed);
+// Decode an ML-DSA PKCS #8 key (seed, expandedKey or both, checked by x509_pqc) to (cons 'mldsaNN seed);
 // nil for an expanded-only key, since TLS signing needs the 32-byte seed.
 // local
 func parsePkcs8Mldsa(der string) *struct{ Head AlSym; Tail string } {

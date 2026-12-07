@@ -2081,7 +2081,7 @@ export function xarSplitModSegsLoop(s: string, i: bigint, n: bigint, start: bigi
   }
 }
 
-/** Split a module name like 'exp.sh' into relative directory and filename segments. */
+/** Split a module name like 'sh' into relative directory and filename segments. */
 export function xarSplitModSegs(name: string): XarStrList {
   return xarSplitModSegsLoop(name, 0n, al_len(name), 0n, null);
 }

@@ -22,7 +22,7 @@ pub mod acr_tls_pqc {
 
     use result as r;
 
-    use exp::crypto_mldsa as mldsa;
+    use crypto_mldsa as mldsa;
 
     /// AEAD inputs inside the RFC 8446 / SP 800-38D limits for a record key: 12-byte nonce, plaintext under 2^32-2 blocks.
     // local

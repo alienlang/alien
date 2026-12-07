@@ -128,13 +128,13 @@ aes128_ecb_block(Key, Block) ->
         false -> bytes_aes128_ecb_block(Key, Block)
     end.
 
-%% AES-256 single block on the constant-time bitsliced exp.crypto_aes_ct (no table lookups, no secret
+%% AES-256 single block on the constant-time bitsliced crypto_aes_ct (no table lookups, no secret
 %% branches); other key or block lengths are fatal.
 % -spec aes256_ecb_block(string(), string()) -> string().
 aes256_ecb_block(Key, Block) ->
     case ((not (al_len(Key) =:= 32)) orelse (not (al_len(Block) =:= 16))) of
         true -> error("acr_quic_crypto: AES-256-ECB requires 32-byte key and 16-byte block");
-        false -> exp_crypto_aes_ct:aes256_ct_block(Key, Block)
+        false -> crypto_aes_ct:aes256_ct_block(Key, Block)
     end.
 
 %% RFC 9001 Section 5.4.3 AES-128-ECB header protection mask (5 bytes).
@@ -593,19 +593,19 @@ quic_ed25519_cert(Seed, Pub) ->
     der_seq((Tbs ++ SigAlg ++ der_bits(Sig))).
 
 %% Self-signed X.509 v3 ML-DSA-level (44, 65, 87) certificate for the FIPS 204 seed xi (CN=localhost, pure
-%% ML-DSA signature with exp.x509_pqc) as (cert-der . public-key), or nil for a bad level or seed.
+%% ML-DSA signature with x509_pqc) as (cert-der . public-key), or nil for a bad level or seed.
 % -spec quic_mldsa_cert(integer(), string()) -> {string(), string()} | nil.
 quic_mldsa_cert(Level, Xi) ->
-    case exp_x509_pqc:mldsa_key_from_seed(Level, Xi) of
+    case x509_pqc:mldsa_key_from_seed(Level, Xi) of
         _ -> nil;
-        _ -> case exp_x509_pqc:mldsa_spki_encode(Level, exp_x509_pqc:mldsaprivkey_pk(k)) of
+        _ -> case x509_pqc:mldsa_spki_encode(Level, x509_pqc:mldsaprivkey_pk(k)) of
             _ -> nil;
-            _ -> Alg = exp_x509_pqc:mldsa_alg_id_der(Level),
+            _ -> Alg = x509_pqc:mldsa_alg_id_der(Level),
             Name = der_seq(der_wrap(49, der_seq((der_wrap(6, acr_quic_wire:hexc("550403")) ++ der_wrap(12, "localhost"))))),
             Val = der_seq((der_wrap(23, "240101000000Z") ++ der_wrap(23, "340101000000Z"))),
             Tbs = der_seq((der_wrap(160, der_wrap(2, bytes_byte(2))) ++ der_wrap(2, bytes_byte(Level)) ++ Alg ++ Name ++ Val ++ Name ++ spki)),
-            case exp_x509_pqc:mldsa_sign_tbs(k, Tbs, "") of
-                _ -> al_cons(der_seq((Tbs ++ Alg ++ der_bits(sig))), exp_x509_pqc:mldsaprivkey_pk(k));
+            case x509_pqc:mldsa_sign_tbs(k, Tbs, "") of
+                _ -> al_cons(der_seq((Tbs ++ Alg ++ der_bits(sig))), x509_pqc:mldsaprivkey_pk(k));
                 _ -> nil;
                 _ -> nil
             end;
@@ -1472,7 +1472,7 @@ kex_derive(Priv, Label, N) ->
     acr_tls:hkdf_expand_label(Priv, Label, "", N).
 
 %% True when a 64-byte hybrid secret ss_mlkem768 || ss_x25519 has a non-zero X25519 half (checked in
-%% constant time; exp.crypto already rejects low-order points, this guards the combined value too).
+%% constant time; crypto already rejects low-order points, this guards the combined value too).
 % local
 % -spec hybrid_ss_ok(string()) -> boolean().
 hybrid_ss_ok(Ss) ->
@@ -1483,7 +1483,7 @@ hybrid_ss_ok(Ss) ->
 %% Client X25519MLKEM768 key share ek_mlkem768 (1184 B) || X25519 public key (32 B) for priv, or "".
 % -spec quic_hybrid_client_share(string()) -> string().
 quic_hybrid_client_share(Priv) ->
-    case exp_crypto_mlkem:x25519_mlkem768_client_share(
+    case crypto_mlkem:x25519_mlkem768_client_share(
     kex_derive(Priv, "quic mlkem seed", 64),
     kex_derive(Priv, "quic hybrid x25519", 32)
 ) of
@@ -1505,13 +1505,13 @@ quic_srv_kex(Priv, Peer) ->
             false -> al_cons(acr_tls:x25519_base(Priv), Ss)
         end;
         false -> case (al_len(Peer) =:= 1216) of
-            true -> case exp_crypto_mlkem:x25519_mlkem768_server_encaps(
+            true -> case crypto_mlkem:x25519_mlkem768_server_encaps(
     Peer,
     kex_derive(Priv, "quic mlkem m", 32),
     kex_derive(Priv, "quic hybrid x25519", 32)
 ) of
-                _ -> case al_truthy(hybrid_ss_ok(exp_crypto_mlkem:kemenc_ss(enc))) of
-                    true -> al_cons(exp_crypto_mlkem:kemenc_ct(enc), exp_crypto_mlkem:kemenc_ss(enc));
+                _ -> case al_truthy(hybrid_ss_ok(crypto_mlkem:kemenc_ss(enc))) of
+                    true -> al_cons(crypto_mlkem:kemenc_ct(enc), crypto_mlkem:kemenc_ss(enc));
                     false -> al_cons("", "")
                 end;
                 _ -> al_cons("", "");
@@ -1533,7 +1533,7 @@ quic_cli_kex(Priv, Peer) ->
             false -> Ss
         end;
         false -> case (al_len(Peer) =:= 1120) of
-            true -> case exp_crypto_mlkem:x25519_mlkem768_client_decaps(
+            true -> case crypto_mlkem:x25519_mlkem768_client_decaps(
     kex_derive(Priv, "quic mlkem seed", 64),
     kex_derive(Priv, "quic hybrid x25519", 32),
     Peer

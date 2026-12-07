@@ -508,7 +508,7 @@ ed25519_sign(Seed, Msg) ->
 %% Ed25519 signature with the public key derived from seed here (pub nil) or once per server configuration
 %% (pub given), which saves one of the two secret scalar multiplications per signature. Both use the flat-limb
 %% masked radix-16 comb, so no table read depends on a key bit; S = r + k*a mod L uses the
-%% constant-time fixed-limb exp.crypto_scalar25519 arithmetic (no BigInt, no secret branches).
+%% constant-time fixed-limb crypto_scalar25519 arithmetic (no BigInt, no secret branches).
 % local
 % -spec ed_sign_core(string(), string() | nil, string()) -> string().
 ed_sign_core(Seed, Pub, Msg) ->

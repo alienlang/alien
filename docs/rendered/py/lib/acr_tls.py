@@ -52,9 +52,9 @@ import acr_net
 
 import acr_tls_crypto
 
-import exp.crypto_field25519
+import crypto_field25519
 
-import exp.crypto_scalar25519
+import crypto_scalar25519
 
 import acr_tls_asn1
 
@@ -468,7 +468,7 @@ def acr_tls__ed25519_sign(seed: str, msg: str) -> str:
 # Ed25519 signature with the public key derived from seed here (pub nil) or once per server configuration
 # (pub given), which saves one of the two secret scalar multiplications per signature. Both use the flat-limb
 # masked radix-16 comb, so no table read depends on a key bit; S = r + k*a mod L uses the
-# constant-time fixed-limb exp.crypto_scalar25519 arithmetic (no BigInt, no secret branches).
+# constant-time fixed-limb crypto_scalar25519 arithmetic (no BigInt, no secret branches).
 # local
 def acr_tls__ed_sign_core(seed: str, pub: str | None, msg: str) -> str:
     expanded = ed_expand_secret(seed)

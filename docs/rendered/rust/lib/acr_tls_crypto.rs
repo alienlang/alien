@@ -116,11 +116,11 @@ fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 pub mod acr_tls_crypto {
     // export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, tls-cipher-hash-len, tls-hash, tls-th, tls-hmac, tls-traffic-key, tls-traffic-iv, tls-key-cipher, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, hkdf-extract-h, hkdf-expand-label-h, derive-secret-h, sha384-impl, hmac-sha384-impl, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
 
-    use exp::crypto_scalar25519::*;
+    use crypto_scalar25519::*;
 
     use result as r;
 
-    use exp::x509_crypto as x509c;
+    use x509_crypto as x509c;
 
     /// Accumulate differences in four lanes where possible; the trip count depends only on length.
     // local
@@ -210,7 +210,7 @@ pub mod acr_tls_crypto {
     }
 
     /// Encode the exact integer written in decimal text as 32 little-endian bytes, for public constants in self-checks
-    /// (strict typing has no BigInt type; secret Ed25519 scalars use exp.crypto_scalar25519 instead).
+    /// (strict typing has no BigInt type; secret Ed25519 scalars use crypto_scalar25519 instead).
     pub fn decimal_to_le32(dec: String) -> String {
         let number = (dec as i64);
         let radix = 18446744073709551616i128;
@@ -475,7 +475,7 @@ pub mod acr_tls_crypto {
     }
 
     /// Reduce the 64-byte little-endian hash modulo the group order with the constant-time fixed-limb
-    /// exp.crypto_scalar25519 reduction (no BigInt or decimal-string conversion of secret nonces).
+    /// crypto_scalar25519 reduction (no BigInt or decimal-string conversion of secret nonces).
     pub fn ed_hash_to_scalar(h: String) -> String {
         ed_reduce64_ct(h)
     }
@@ -733,13 +733,13 @@ pub mod acr_tls_crypto {
     }
 
     /// A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n, checked branch-free on fixed
-    /// radix-2^52 limbs by exp.x509_crypto (no BigInt conversion of the secret; only the accept bit is released).
+    /// radix-2^52 limbs by x509_crypto (no BigInt conversion of the secret; only the accept bit is released).
     pub fn p256_scalar_ok(d: String) -> bool {
         x509c::p256_scalar_ok_p(d)
     }
 
     /// Derive the uncompressed SEC1 public point d*G for a 32-byte P-256 private key, or nil if d is out of range,
-    /// with the constant-time fixed-window Montgomery ladder of exp.x509_crypto.
+    /// with the constant-time fixed-window Montgomery ladder of x509_crypto.
     pub fn ecdsa_p256_public_key_impl(private_key: String) -> Option<String> {
         let __xar_m = x509c::p256_public_key(private_key);
         if false {
@@ -764,7 +764,7 @@ pub mod acr_tls_crypto {
     }
 
     /// Deterministic ECDSA-P256-SHA256 (RFC 6979) returning a DER signature, or nil for a private key outside
-    /// 1 <= d < n. The secret scalars d, k, k^-1 and s stay in exp.x509_crypto fixed-limb Montgomery arithmetic.
+    /// 1 <= d < n. The secret scalars d, k, k^-1 and s stay in x509_crypto fixed-limb Montgomery arithmetic.
     pub fn ecdsa_p256_sign_impl(private_key: String, msg: String) -> Option<String> {
         let __xar_m = x509c::p256_sign(private_key, msg);
         if false {
