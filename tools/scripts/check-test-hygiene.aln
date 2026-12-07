@@ -1,0 +1,107 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/check-test-hygiene.aln -- Fast (<1s) repo-wide test & formal-verification wiring audit
+;;; Enforces: zero orphaned tests/compiler & tests/web suites, zero unwired multi_target tests,
+;;; zero unwired Lean proofs in bench/verify/{db,dw,mvc,web}, and no duplicate crypto Lean in Makefile verify:.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Locate repository root containing Makefile and tests/compiler/.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((and (sh/file-p (sh/path-join dir "Makefile"))
+          (sh/dir-p (sh/path-join dir "tests/compiler")))
+     dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Filter directory entries by suffix and return them in sorted order.
+(def- pick-matching ((xs (list str)) (suffix str) (acc (list str))) -> (list str)
+  (if (null xs)
+    (s/sort-strings acc)
+    (let ((x (car xs)))
+      (pick-matching (cdr xs) suffix (if (s/ends-with x suffix) (cons x acc) acc)))))
+
+;; Collect sorted filenames in dir matching suffix (e.g. "_test.aln" or ".lean").
+(def- dir-matching ((dir str) (suffix str)) -> (list str) !fs-ro
+  (if (sh/dir-p dir) (pick-matching (sys-readdir dir) suffix nil) (error (cat "check-test-hygiene: missing required dir: " dir))))
+
+;; Check that every filename (or its quoted stem without ".aln") appears in haystack; return count of missing files.
+(def- check-wired-list ((label str) (files (list str)) (haystack str) (fails i64)) -> i64 !io
+  (if (null files)
+    fails
+    (let* ((f (car files))
+           (stem (if (s/ends-with f ".aln") (sub f 0 (fx- (len f) 4)) f))
+           (ok (or (s/contains haystack f) (s/contains haystack (cat "\"" stem "\"")))))
+      (if ok
+        (check-wired-list label (cdr files) haystack fails)
+        (progn
+          (print-err (cat "[FAIL] " label ": unwired file '" f "'"))
+          (check-wired-list label (cdr files) haystack (fx+ fails 1)))))))
+
+;; Check every tests/multi_target/*_test.aln is either executable (+x for CI) or referenced by an executable runner.
+(def- check-mt-list ((root str) (files (list str)) (runners-txt str) (fails i64)) -> i64 (!io !fs-ro)
+  (if (null files)
+    fails
+    (let* ((f (car files))
+           (full (sh/path-join root (cat "tests/multi_target/" f)))
+           (ok (or (sh/exec-p full) (s/contains runners-txt f))))
+      (if ok
+        (check-mt-list root (cdr files) runners-txt fails)
+        (progn
+          (print-err (cat "[FAIL] tests/multi_target: non-executable & unwired '" f "'"))
+          (check-mt-list root (cdr files) runners-txt (fx+ fails 1)))))))
+
+;; Verify every bench/verify/{db,dw,mvc,web}/*.lean file is explicitly referenced in Makefile verify-* targets.
+(def- check-lean-dir ((root str) (sub str) (mk str) (fails i64)) -> i64 (!io !fs-ro)
+  (let ((files (dir-matching (sh/path-join root (cat "bench/verify/" sub)) ".lean")))
+    (check-wired-list (cat "bench/verify/" sub) files mk fails)))
+
+;; Join backslash-continued Makefile prerequisite lines starting at `ln`.
+(def- join-mk-cont ((ln str) (rest (list str))) -> str
+  (let ((tln (s/trim ln)))
+    (if (and (s/ends-with tln "\\") (pairp rest))
+      (join-mk-cont (cat (sub tln 0 (fx- (len tln) 1)) (cat " " (car rest))) (cdr rest))
+      tln)))
+
+;; Verify Makefile verify: does not double-list verify-crypto-lean alongside verify-crypto (handles EOL & line continuations).
+(def- check-verify-no-dup ((lines (list str))) -> i64 !io
+  (cond
+    ((null lines) 0)
+    ((s/starts-with (car lines) "verify:")
+     (let* ((joined (join-mk-cont (car lines) (cdr lines)))
+            (padded (cat " " (cat joined " "))))
+       (if (and (s/contains padded " verify-crypto-lean ") (s/contains padded " verify-crypto "))
+         (progn
+           (print-err "[FAIL] Makefile verify: double-lists verify-crypto-lean alongside verify-crypto")
+           1)
+         0)))
+    (t (check-verify-no-dup (cdr lines)))))
+
+;; Run all 5 test & verification hygiene gates and exit 0 iff zero violations.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (or (find-root (sh/cwd)) (if (null script) nil (find-root (sh/dirname script))))))
+    (if (null root)
+      (progn (print-err "[FAIL] check-test-hygiene: run from Alien repo root") 1)
+      (let* ((mk (read-file (sh/path-join root "Makefile")))
+             (xrt (cat (read-file (sh/path-join root "tools/xa_run_tests.aln"))
+                       (read-file (sh/path-join root "tools/xa_run_tests_lib.aln"))))
+             (web-r (cat (read-file (sh/path-join root "tests/web/run_web_tests.aln")) mk))
+             (mt-r (cat (read-file (sh/path-join root "tests/multi_target/compiler_concat_test.aln"))
+                        (cat (read-file (sh/path-join root "tests/multi_target/phase2b_apple_test.aln"))
+                             (read-file (sh/path-join root "tests/multi_target/embedded_perf_lib_test.aln")))))
+             (f1 (check-wired-list "tests/compiler" (dir-matching (sh/path-join root "tests/compiler") "_test.aln") xrt 0))
+             (f2 (check-wired-list "tests/web" (dir-matching (sh/path-join root "tests/web") "_test.aln") web-r f1))
+             (f3 (check-mt-list root (dir-matching (sh/path-join root "tests/multi_target") "_test.aln") mt-r f2))
+             (f4 (check-lean-dir root "db" mk (check-lean-dir root "dw" mk
+                   (check-lean-dir root "mvc" mk (check-lean-dir root "web" mk f3)))))
+             (f5 (fx+ f4 (check-verify-no-dup (s/split-lines mk)))))
+        (if (fx= f5 0)
+          (progn
+            (print "[PASS] check-test-hygiene: 0 unwired compiler/web/multi_target tests, 0 unwired Lean proofs, 0 verify: duplicates")
+            0)
+          (progn
+            (print-err (cat "[FAIL] check-test-hygiene: " (str f5) " violation(s)"))
+            1))))))
