@@ -6,21 +6,21 @@
   <text x="16.0" y="24.0" font-size="12.5" font-weight="700" fill="#f0f6fc">Quantized Decode by Mode</text>
   <text x="16.0" y="39.0" font-size="10" fill="#94a3b8">Decode tok/s by mode · Linear scale · Higher is better</text>
   <text x="16.0" y="66.0" font-size="10.4" font-weight="600" fill="#94a3b8">FP32</text>
-  <text x="370.0" y="66.0" text-anchor="end" font-size="10.0" font-weight="600" fill="#94a3b8">27,750 tok/s</text>
+  <text x="370.0" y="66.0" text-anchor="end" font-size="10.0" font-weight="600" fill="#94a3b8">27,371 tok/s</text>
   <rect x="16.0" y="71.5" width="354.0" height="10.0" rx="2.5" fill="#21262d"/>
-  <rect x="16.0" y="71.5" width="230.9" height="10.0" rx="2.5" fill="#94a3b8"/>
+  <rect x="16.0" y="71.5" width="218.4" height="10.0" rx="2.5" fill="#94a3b8"/>
   <text x="16.0" y="108.0" font-size="10.4" font-weight="600" fill="#94a3b8">Q8_0</text>
-  <text x="370.0" y="108.0" text-anchor="end" font-size="10.0" font-weight="600" fill="#94a3b8">35,391 tok/s (128%)</text>
+  <text x="370.0" y="108.0" text-anchor="end" font-size="10.0" font-weight="600" fill="#94a3b8">34,080 tok/s (125%)</text>
   <rect x="16.0" y="113.5" width="354.0" height="10.0" rx="2.5" fill="#21262d"/>
-  <rect x="16.0" y="113.5" width="294.5" height="10.0" rx="2.5" fill="#38bdf8"/>
+  <rect x="16.0" y="113.5" width="271.9" height="10.0" rx="2.5" fill="#38bdf8"/>
   <text x="16.0" y="150.0" font-size="10.4" font-weight="700" fill="#f0f6fc">Q8_VNNI</text>
-  <text x="370.0" y="150.0" text-anchor="end" font-size="10.0" font-weight="700" fill="#f0f6fc">42,547 tok/s (153%)</text>
+  <text x="370.0" y="150.0" text-anchor="end" font-size="10.0" font-weight="700" fill="#f0f6fc">44,369 tok/s (162%)</text>
   <rect x="16.0" y="155.5" width="354.0" height="10.0" rx="2.5" fill="#21262d"/>
   <rect x="16.0" y="155.5" width="354.0" height="10.0" rx="2.5" fill="#38bdf8"/>
   <text x="16.0" y="192.0" font-size="10.4" font-weight="600" fill="#94a3b8">Q4_G32</text>
-  <text x="370.0" y="192.0" text-anchor="end" font-size="10.0" font-weight="600" fill="#94a3b8">33,332 tok/s (120%)</text>
+  <text x="370.0" y="192.0" text-anchor="end" font-size="10.0" font-weight="600" fill="#94a3b8">34,057 tok/s (124%)</text>
   <rect x="16.0" y="197.5" width="354.0" height="10.0" rx="2.5" fill="#21262d"/>
-  <rect x="16.0" y="197.5" width="277.3" height="10.0" rx="2.5" fill="#5eead4"/>
+  <rect x="16.0" y="197.5" width="271.7" height="10.0" rx="2.5" fill="#5eead4"/>
   <rect x="16.0" y="242.0" width="354.0" height="21" rx="4" fill="#0f3d3b" stroke="#14b8a6" stroke-width="0.8"/>
-  <text x="193.0" y="256.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#2dd4bf">Q4_G32 runs at 120% of FP32 decode speed at 6.4x smaller weights</text>
+  <text x="193.0" y="256.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#2dd4bf">Q4_G32 runs at 124% of FP32 decode speed at 6.4x smaller weights</text>
 </svg>
