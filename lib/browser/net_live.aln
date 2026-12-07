@@ -17,8 +17,9 @@
           pooledfetchoutcome-resp pooledfetchoutcome-pool pooledfetchoutcome-reused pooledfetchoutcome-protocol
           site-pool-new site-pool-count site-pool-close-all
           net-live-accept-header net-resolve-and-pin-ip net-live-fetch net-live-fetch-pinned
-          net-live-fetch-cached net-live-fetch-cached-pinned
-          net-live-fetch-h2 net-live-fetch-h3 net-live-fetch-pooled
+          net-live-fetch-tls net-live-fetch-cached net-live-fetch-cached-pinned
+          net-live-fetch-h2 net-live-fetch-h3 net-live-fetch-pooled net-live-fetch-pooled-tls
+          net-live-fetch-verified
           net-live-fetch-sse net-live-fetch-sse-pinned net-live-ws-exchange)
 
   (import result :as res)
@@ -35,6 +36,7 @@
   (import browser.limits :as lim)
   (import browser.sec_url :as u)
   (import browser.sec_validate :as sv)
+  (import browser.cors :as cors)
   (import browser.net_cache :as nc)
 
   ;; Verified live HTTP/HTTPS fetch response with authenticated final origin and raw payload SHA-256.
@@ -127,15 +129,26 @@
           (strip-cred-hdrs (cdr hs) acc)
           (strip-cred-hdrs (cdr hs) (cons (car hs) acc))))))
 
+  ;; Trim ASCII OWS (space/tab) around Content-Encoding token to match `browser.decode/decode-content-encoding`.
+  (def- trim-ce-lo ((s str) (i i64) (n i64)) -> i64
+    (if (and (< i n) (let ((b (byte s i))) (or (= b 32) (= b 9)))) (trim-ce-lo s (+ i 1) n) i))
+
+  (def- trim-ce-hi ((s str) (lo i64) (hi i64)) -> i64
+    (if (and (> hi lo) (let ((b (byte s (- hi 1)))) (or (= b 32) (= b 9)))) (trim-ce-hi s lo (- hi 1)) hi))
+
   ;; Bounded gzip/deflate/identity decompression (ratio & max_response_bytes capped) compatible with --acr.
+  ;; Full RFC 8878 zstd decompression lives in the isolated pure decode domain (`browser.decode/decode-content-encoding`).
   (def- live-decompress-bounded ((encoding str) (raw-body str) (l lim/BrowserLimits)) -> (res/Result str str)
     (let* ((max-resp (lim/browserlimits-max-response-bytes l))
            (max-ratio (lim/browserlimits-max-decompress-ratio l))
            (in-len (len raw-body))
-           (enc (bytes-ascii-downcase encoding)))
+           (lo (trim-ce-lo encoding 0 (len encoding)))
+           (hi (trim-ce-hi encoding lo (len encoding)))
+           (enc (bytes-ascii-downcase (sub encoding lo hi))))
       (if (> in-len max-resp)
         (res/Err "ERR_LIMIT: compressed response exceeds max_response_bytes")
-        (let* ((scaled (* in-len max-ratio))
+        (let* ((safe-ratio (if (< max-ratio 1) 1 max-ratio))
+               (scaled (if (> in-len (/ max-resp safe-ratio)) max-resp (* in-len safe-ratio)))
                (with-floor (if (< scaled 65536) 65536 scaled))
                (eff-max (if (< with-floor max-resp) with-floor max-resp)))
           (cond
@@ -147,12 +160,25 @@
                ((res/Err _) (z/deflate-decompress-limit raw-body eff-max))))
             (t (res/Err (cat "ERR_ENCODING: unsupported live Content-Encoding " enc))))))))
 
+  ;; Validate TLS options: forbid any insecure-skip-verify != "false" and require 32-byte 'pin or non-empty 'ca-pem.
+  (def- tls-opts-trust-ok? ((opts (map sym str))) -> bool
+    (let ((insec (get-or opts 'insecure-skip-verify "false"))
+          (pin (get-or opts 'pin ""))
+          (ca (get-or opts 'ca-pem "")))
+      (and (equal insec "false")
+           (or (fx= (len pin) 32)
+               (and (equal pin "") (fx> (len ca) 0))))))
+
+  ;; Wrap a 32-byte SPKI pin string into an `acr_http_client` TLS options map (empty map when pin length != 32).
+  (def- tls-opts-from-pin ((pinned-tls-pub str)) -> (map sym str)
+    (if (fx= (len pinned-tls-pub) 32) (map 'pin pinned-tls-pub) (map)))
+
   ;; Perform one IP-pinned HTTP/HTTPS fetch hop, recursively following validated redirects (<= 5 hops).
-  ;; When `check-sse?` is true, re-verifies `sse-url-allowed?` on EVERY redirect hop (Opus H2 / Neon H4 fix!).
-  (def- fetch-hop-loop ((su u/SafeUrl) (hdr-pairs (list (pair str str))) (hops i64)
-                        (upol u/UrlPolicy) (lims lim/BrowserLimits) (pinned-tls-pub str)
-                        (timeout-ms i64) (check-sse? bool) (cap-mask i64)
-                        (tab-orig (? u/Origin)) (allow-origs (list str)))
+  ;; Uses ACR Wave 13E `hc/https-fetch-dial-impl` (dial-ip + explicit SNI + pin/ca-pem trust) on HTTPS.
+  (def- fetch-hop-loop-tls ((su u/SafeUrl) (hdr-pairs (list (pair str str))) (hops i64)
+                            (upol u/UrlPolicy) (lims lim/BrowserLimits) (tls-opts (map sym str))
+                            (timeout-ms i64) (check-sse? bool) (cap-mask i64)
+                            (tab-orig (? u/Origin)) (allow-origs (list str)))
       -> (res/Result LiveFetchResp str) (!io !fs-ro !try)
     (let* ((orig (u/safeurl-origin su))
            (sid (u/safeurl-scheme-id su)))
@@ -165,17 +191,18 @@
                   (hdrs (put hdrs0 "Host" (host-hdr-of orig)))
                   (rpath (req-path-of su))
                   (port (u/origin-port orig))
+                  (sni (u/origin-host orig))
+                  (trust-ok? (tls-opts-trust-ok? tls-opts))
                   (raw-resp
                     (cond
                       ((= sid (vs/SCHEME-HTTP))
                        (http/acr-http-request pinned-ip port "GET" rpath hdrs "" timeout-ms))
-                      ((and (= sid (vs/SCHEME-HTTPS)) (= (len pinned-tls-pub) 32))
-                       (hc/https-fetch-pinned-impl pinned-ip port "GET" rpath hdrs ""
-                                                   pinned-tls-pub timeout-ms))
+                      ((and (= sid (vs/SCHEME-HTTPS)) trust-ok?)
+                       (hc/https-fetch-dial-impl pinned-ip port sni "GET" rpath hdrs "" tls-opts timeout-ms))
                       (t nil))))
              (if (null raw-resp)
-               (if (and (= sid (vs/SCHEME-HTTPS)) (not (= (len pinned-tls-pub) 32)))
-                 (res/Err "ERR_TLS_PIN: HTTPS live fetch requires 32-byte pinned TLS key via net-live-fetch-pinned")
+               (if (and (= sid (vs/SCHEME-HTTPS)) (not trust-ok?))
+                 (res/Err "ERR_TLS_PIN: HTTPS live fetch requires 32-byte 'pin or 'ca-pem (insecure-skip-verify forbidden)")
                  (res/Err (cat "ERR_NET: transport request failed for " (u/safeurl-canonical su))))
                (let* ((st (get raw-resp (quote :status)))
                       (rhm (get raw-resp (quote :headers)))
@@ -189,15 +216,17 @@
                         ((res/Err e) (res/Err e))
                         ((res/Ok _)
                          (let* ((same? (u/origin-same? orig (u/safeurl-origin next-su)))
-                                (hdrs1 (if same? hdr-pairs (strip-cred-hdrs hdr-pairs nil))))
+                                (hdrs1 (if same? hdr-pairs (strip-cred-hdrs hdr-pairs nil)))
+                                (has-pin? (fx> (len (get-or tls-opts 'pin "")) 0)))
                            (cond
                              ((and check-sse? (not (null tab-orig))
                                    (not (nc/sse-url-allowed? cap-mask tab-orig next-su allow-origs)))
                               (res/Err "ERR_CAP_SSE_REDIRECT: SSE redirect denied by origin/capability policy"))
-                             ((and (not same?) (= (u/safeurl-scheme-id next-su) (vs/SCHEME-HTTPS))
-                                   (> (len pinned-tls-pub) 0))
-                              (res/Err "ERR_TLS_PIN: cross-origin HTTPS redirect refused under single-origin TLS pin"))
-                             (t (fetch-hop-loop next-su hdrs1 (+ hops 1) upol lims pinned-tls-pub timeout-ms
+                             ((and (not same?) has-pin?)
+                              (res/Err "ERR_TLS_PIN: cross-origin redirect or scheme downgrade refused under single-origin TLS pin"))
+                             ((and (= sid (vs/SCHEME-HTTPS)) (not (= (u/safeurl-scheme-id next-su) (vs/SCHEME-HTTPS))) has-pin?)
+                              (res/Err "ERR_TLS_PIN: HTTPS->HTTP downgrade refused under TLS pin"))
+                             (t (fetch-hop-loop-tls next-su hdrs1 (+ hops 1) upol lims tls-opts timeout-ms
                                   check-sse? cap-mask tab-orig allow-origs))))))))
                    (let* ((enc (get-or nhdrs "content-encoding" ""))
                           (ct (get-or nhdrs "content-type" "application/octet-stream"))
@@ -207,6 +236,15 @@
                        ((res/Ok body)
                         (res/Ok (make-livefetchresp (u/safeurl-canonical su) orig st ct body (sha256 raw-body)
                                   hops pinned-ip nhdrs))))))))))))))
+
+  ;; Backward-compatible wrapper accepting a 32-byte pinned TLS public key string.
+  (def- fetch-hop-loop ((su u/SafeUrl) (hdr-pairs (list (pair str str))) (hops i64)
+                        (upol u/UrlPolicy) (lims lim/BrowserLimits) (pinned-tls-pub str)
+                        (timeout-ms i64) (check-sse? bool) (cap-mask i64)
+                        (tab-orig (? u/Origin)) (allow-origs (list str)))
+      -> (res/Result LiveFetchResp str) (!io !fs-ro !try)
+    (fetch-hop-loop-tls su hdr-pairs hops upol lims (tls-opts-from-pin pinned-tls-pub)
+      timeout-ms check-sse? cap-mask tab-orig allow-origs))
 
   ;; Verified live fetch outcome bundled with updated origin-partitioned HTTP cache and first-party CookieJar.
   (struct CachedFetchOutcome
@@ -239,7 +277,7 @@
                     (base-h (list (cons "accept" acc)
                                   (cons "accept-encoding" "gzip, deflate")
                                   (cons "referrer-policy" "no-referrer")
-                                  (cons "user-agent" "AlienBrowser/3.0")))
+                                  (cons "user-agent" "AlienBrowser/7.0")))
                     (h1 (append cond-h base-h))
                     (h2 (if (> (len ck) 0) (cons (cons "cookie" ck) h1) h1)))
                (match (fetch-hop-loop su h2 0 upol (lim/browser-clamp-limits limits) pinned-tls-pub timeout-ms
@@ -496,16 +534,16 @@
                                           (u/safeurl-path su)))
                               (req-hdrs (list (cons "accept" (live-accept-header))
                                               (cons "referrer-policy" "no-referrer")
-                                              (cons "user-agent" "AlienBrowser/5.0")))
-                              (resp (h3/acr-h3-request cl "GET" req-path req-hdrs "" timeout-ms))
+                                              (cons "user-agent" "AlienBrowser/7.0")))
+                              (max-b (lim/browserlimits-max-response-bytes l))
+                              (resp (h3/acr-h3-request-cap cl "GET" req-path req-hdrs "" timeout-ms max-b))
                               (_ (h3/acr-h3-close cl)))
                          (if (null resp)
-                           (res/Err "ERR_H3_TIMEOUT: no HTTP/3 response received")
+                           (res/Err "ERR_H3_TIMEOUT: no HTTP/3 response received or stream cap exceeded")
                            (let* ((raw-body (h3/h3response-body resp))
                                   (nh (norm-hdr-pairs-loop (h3/h3response-headers resp) (map)))
                                   (ce (bytes-ascii-downcase (get-or nh "content-encoding" "")))
-                                  (ct (get-or nh "content-type" "application/octet-stream"))
-                                  (max-b (lim/browserlimits-max-response-bytes l)))
+                                  (ct (get-or nh "content-type" "application/octet-stream")))
                              (if (> (len raw-body) max-b)
                                (res/Err "ERR_LIMIT: HTTP/3 response exceeds max_response_bytes")
                                (match (live-decompress-bounded ce raw-body l)
@@ -564,7 +602,7 @@
                               (base-hdrs (map "accept" (live-accept-header)
                                               "accept-encoding" "gzip, deflate"
                                               "referrer-policy" "no-referrer"
-                                              "user-agent" "AlienBrowser/4.0"))
+                                              "user-agent" "AlienBrowser/7.0"))
                               (req-hdrs (if (equal proto "http")
                                           (put base-hdrs "host" (host-hdr-of (u/safeurl-origin su)))
                                           base-hdrs))
@@ -588,4 +626,163 @@
                                                  0 pinned-ip nh)))
                                     (res/Ok (make-pooledfetchoutcome lresp sp1
                                               (hpool/httppoolresp-reused presp)
-                                              (hpool/httppoolresp-protocol presp)))))))))))))))))))))))
+                                              (hpool/httppoolresp-protocol presp))))))))))))))))))))))
+
+  ;; One-shot DNS-rebind IP-pinned TLS HTTPS fetch using ACR Wave 13E `https-fetch-dial-impl` (explicit SNI + 'pin/'ca-pem).
+  (def net-live-fetch-tls ((raw-url str) (upol u/UrlPolicy) (limits lim/BrowserLimits)
+                           (tls-opts (map sym str)) (timeout-ms i64))
+      -> (res/Result LiveFetchResp str) (!io !fs-ro !try)
+    (match (u/sec-url-parse raw-url upol)
+      ((res/Err e) (res/Err e))
+      ((res/Ok su)
+       (if (fx= (u/safeurl-scheme-id su) (vs/SCHEME-DATA-IMG))
+         (res/Err "ERR_SCHEME: data: URLs forbidden for top-level navigation")
+         (let ((hdrs (list (cons "accept" (live-accept-header))
+                           (cons "accept-encoding" "gzip, deflate")
+                           (cons "referrer-policy" "no-referrer")
+                           (cons "user-agent" "AlienBrowser/7.0"))))
+           (fetch-hop-loop-tls su hdrs 0 upol (lim/browser-clamp-limits limits) tls-opts timeout-ms
+             nil 0 nil nil))))))
+
+  ;; Execute a site-partitioned, DNS-rebind IP-pinned pooled HTTP/HTTPS/H2C/H2 fetch over ACR Wave 13E
+  ;; `acr_http_pool/http-pool-request-pinned` with mandatory TLS pin/CA trust, explicit SNI/:authority,
+  ;; partition-key isolation, gzip/deflate bounded decode, and transport-level max-response-bytes caps.
+  (def net-live-fetch-pooled-tls ((sp SitePool) (top-origin u/Origin) (raw-url str) (proto str)
+                                  (extra-hdrs (map str str)) (tls-opts (map sym str))
+                                  (upol u/UrlPolicy) (limits lim/BrowserLimits) (timeout-ms i64))
+      -> (res/Result PooledFetchOutcome str) (!io !fs-ro !actors !try)
+    (let ((l (lim/browser-clamp-limits limits)))
+      (match (u/sec-url-parse raw-url upol)
+        ((res/Err e) (res/Err e))
+        ((res/Ok su)
+         (let* ((pkey (nc/pool-partition-key top-origin proto (u/safeurl-host su) (u/safeurl-port su)))
+                (sid (u/safeurl-scheme-id su))
+                (is-tls? (or (equal proto "https") (equal proto "h2")))
+                (scheme-ok? (if is-tls?
+                              (fx= sid (vs/SCHEME-HTTPS))
+                              (and (fx= sid (vs/SCHEME-HTTP)) (or (equal proto "http") (equal proto "h2c"))))))
+           (cond
+             ((null pkey)
+              (res/Err "ERR_POOL_PARTITION: opaque top-level origin or unsupported protocol cannot share pool"))
+             ((not scheme-ok?)
+              (res/Err "ERR_POOL_SCHEME: protocol mismatches URL scheme"))
+             ((and is-tls? (not (tls-opts-trust-ok? tls-opts)))
+              (res/Err "ERR_POOL_TLS_TRUST: pooled https/h2 requires 32-byte 'pin or 'ca-pem (insecure-skip-verify forbidden)"))
+             (t
+              (match (net-resolve-and-pin-ip su upol timeout-ms)
+                ((res/Err e) (res/Err e))
+                ((res/Ok pinned-ip)
+                 (let* ((part-key (cat (u/origin-to-str top-origin) "\x00" (u/safeurl-host su)))
+                        (pm (sitepool-pools sp))
+                        (has-p (has pm part-key)))
+                   (if (and (not has-p) (fx>= (len pm) (sitepool-max-sites sp)))
+                     (res/Err "ERR_POOL_LIMIT: site pool partition cap reached")
+                     (let* ((pool1 (if has-p (get pm part-key) (hpool/http-pool-new (hpool/http-pool-default-opts))))
+                            (sp1 (if has-p sp (make-sitepool (put pm part-key pool1) (sitepool-max-sites sp))))
+                            (is-new (not has-p))
+                            (req-path (req-path-of su))
+                            (auth (host-hdr-of (u/safeurl-origin su)))
+                            (max-b (lim/browserlimits-max-response-bytes l))
+                            (dial (hpool/make-httppooldial pinned-ip auth (u/origin-to-str top-origin)
+                                    (if is-tls? tls-opts (map)) max-b))
+                            (h0 (put (put (put (put extra-hdrs "accept" (live-accept-header))
+                                            "accept-encoding" "gzip, deflate")
+                                       "referrer-policy" "no-referrer")
+                                  "user-agent" "AlienBrowser/7.0"))
+                            (presp (hpool/http-pool-request-pinned pool1 proto dial (u/safeurl-port su)
+                                     "GET" req-path h0 "" timeout-ms)))
+                       (if (null presp)
+                         (close-if-new-err is-new pool1 "ERR_POOL_NET: pinned pooled HTTP/HTTPS/H2 request failed")
+                         (let* ((raw-body (hpool/httppoolresp-body presp))
+                                (nh (norm-hdr-map-loop (map-keys (hpool/httppoolresp-headers presp))
+                                      (hpool/httppoolresp-headers presp) (map)))
+                                (ce (bytes-ascii-downcase (get-or nh "content-encoding" "")))
+                                (ct (get-or nh "content-type" "application/octet-stream")))
+                           (if (> (len raw-body) max-b)
+                             (close-if-new-err is-new pool1 "ERR_LIMIT: pooled response exceeds max_response_bytes")
+                             (match (live-decompress-bounded ce raw-body l)
+                               ((res/Err e) (close-if-new-err is-new pool1 e))
+                               ((res/Ok body)
+                                (let ((lresp (make-livefetchresp (u/safeurl-canonical su) (u/safeurl-origin su)
+                                               (hpool/httppoolresp-status presp) ct body (sha256 raw-body)
+                                               0 pinned-ip nh)))
+                                  (res/Ok (make-pooledfetchoutcome lresp sp1
+                                            (hpool/httppoolresp-reused presp)
+                                            (hpool/httppoolresp-protocol presp)))))))))))))))))))))
+
+  ;; Close any newly-added HttpPool entry in `sp1` (not in `sp0`) before returning an error from verified fetch.
+  (def- close-added-pools-loop ((ks (list str)) (old-m (map str hpool/HttpPool)) (new-m (map str hpool/HttpPool)))
+      -> bool (!io !actors)
+    (if (null ks)
+      t
+      (let* ((k (car ks))
+             (_ (if (has old-m k) t (hpool/http-pool-close (get new-m k)))))
+        (close-added-pools-loop (cdr ks) old-m new-m))))
+
+  (def- verified-pool-err ((sp0 SitePool) (sp1 SitePool) (msg str))
+      -> (res/Result (pair PooledFetchOutcome nc/HttpCache) str) (!io !actors)
+    (let ((_ (close-added-pools-loop (map-keys (sitepool-pools sp1)) (sitepool-pools sp0) (sitepool-pools sp1))))
+      (res/Err msg)))
+
+  ;; Full browser-grade verified fetch combining pinned TLS pool + ETag/304 partitioned HTTP cache +
+  ;; CORS + CORP + optional W3C Subresource Integrity (SRI sha256) verification!
+  (def net-live-fetch-verified ((sp SitePool) (req-origin u/Origin) (raw-url str) (proto str)
+                                (cors-mode i64) (creds-mode i64) (sri-integrity str)
+                                (cache nc/HttpCache) (now-ms i64) (tls-opts (map sym str))
+                                (upol u/UrlPolicy) (limits lim/BrowserLimits) (timeout-ms i64))
+      -> (res/Result (pair PooledFetchOutcome nc/HttpCache) str) (!io !fs-ro !actors !try)
+    (match (u/sec-url-parse raw-url upol)
+      ((res/Err e) (res/Err e))
+      ((res/Ok su)
+       (let* ((targ (u/safeurl-origin su))
+              (creq (cors/make-corsreq req-origin targ "GET" nil cors-mode creds-mode)))
+         (match (cors/cors-check-request creq)
+           ((cors/CorsDeny why) (res/Err why))
+           ((cors/CorsNeedPreflight _ _) (res/Err "ERR_CORS_PREFLIGHT_REQUIRED: preflight required before fetch"))
+           ((cors/CorsAllow)
+            (let* ((acc (live-accept-header))
+                   (canon (u/safeurl-canonical su))
+                   (cond-ps (nc/http-cache-conditional-headers cache req-origin canon acc))
+                   (eh0 (pairs-to-hdr-map cond-ps (map)))
+                   (eh1 (if (u/origin-same? req-origin targ) eh0 (put eh0 "origin" (u/origin-to-str req-origin)))))
+              (match (net-live-fetch-pooled-tls sp req-origin raw-url proto eh1 tls-opts upol limits timeout-ms)
+                ((res/Err e) (res/Err e))
+                ((res/Ok pout)
+                 (let* ((sp1 (pooledfetchoutcome-pool pout))
+                        (resp (pooledfetchoutcome-resp pout))
+                        (nh (livefetchresp-headers resp))
+                        (st (livefetchresp-status resp)))
+                   (match (cors/corp-check-response req-origin targ nh)
+                     ((res/Err e) (verified-pool-err sp sp1 e))
+                     ((res/Ok _)
+                      (match (cors/cors-check-response creq nh)
+                        ((res/Err e) (verified-pool-err sp sp1 e))
+                        ((res/Ok _)
+                         (let* ((et (get-or nh "etag" ""))
+                                (cc (get-or nh "cache-control" ""))
+                                (vary-bad (nc/http-cache-vary-uncacheable? (get-or nh "vary" "")))
+                                (stale (if (= st 304) (nc/http-cache-lookup-stale cache req-origin canon acc) nil)))
+                           (if (and (= st 304) (null stale))
+                             (verified-pool-err sp sp1 "ERR_CACHE_304: server returned 304 Not Modified without cached entry")
+                             (let* ((eff-resp (if (and (= st 304) (not (null stale)))
+                                                (make-livefetchresp canon targ 200 (nc/cacheentry-content-type stale)
+                                                  (nc/cacheentry-body stale) (sha256 (nc/cacheentry-body stale))
+                                                  0 (livefetchresp-pinned-ip resp) nh)
+                                                resp))
+                                    (eff-body (livefetchresp-body eff-resp))
+                                    (sri-ok (if (fx> (len sri-integrity) 0)
+                                              (cors/sri-verify-bytes sri-integrity eff-body)
+                                              (res/Ok t))))
+                               (match sri-ok
+                                 ((res/Err e) (verified-pool-err sp sp1 e))
+                                 ((res/Ok _)
+                                  (let* ((no-store? (nc/http-cache-has-no-store? cc))
+                                         (cache1 (if (and (= (livefetchresp-status eff-resp) 200) (not vary-bad) (not no-store?))
+                                                   (nc/http-cache-put cache req-origin canon acc 200
+                                                     (livefetchresp-content-type eff-resp)
+                                                     (if (fx> (len et) 0) et (if (null stale) "" (nc/cacheentry-etag stale)))
+                                                     cc eff-body now-ms)
+                                                   cache))
+                                         (pout1 (make-pooledfetchoutcome eff-resp sp1
+                                                  (pooledfetchoutcome-reused pout) (pooledfetchoutcome-protocol pout))))
+                                    (res/Ok (cons pout1 cache1)))))))))))))))))))))))

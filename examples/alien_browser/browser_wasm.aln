@@ -33,6 +33,7 @@
 (import browser.aml_patch :as patch)
 (import browser.browser_shell :as sh)
 (import browser.net_cache :as nc)
+(import browser.cors :as cors)
 
 ;; Write byte string into caller linear-memory buffer; returns len or (-1 - len) if resize needed.
 (def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -158,7 +159,7 @@
             (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
            ((res/Ok bs1)
             (write-out (cat "{\"ok\":true,\"domains\":20,\"objects\":47,\"pool_slots\":8,\"recycled_slot\":\"tab-0\",\"next_nav_id\":"
-                            (str (ob/browserosstate-next-nav-id bs1)) ",\"lean4_theorems\":167}")
+                            (str (ob/browserosstate-next-nav-id bs1)) ",\"lean4_theorems\":203}")
                        out-buf out-cap))))))))
 
 ;; Compute bitmask of dirty 256x256 tiles between prev and next hash vectors (bit i = 1 iff tile i changed).
@@ -448,6 +449,29 @@
                                      ",\"restored_val\":" (json/quote-str got) "}")
                                 out-buf out-cap)))))))))))))
 
+;; 16. Verify W3C Subresource Integrity (SRI sha256) + CORS/CORP cross-origin credential policy -> JSON.
+(def browser-cors-sri-json ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (or (fx< in-len 0) (fx< out-cap 0) (fx> in-len 1048576) (ffi-ptr-null? in-ptr))
+    -1
+    (with-arena
+      (let* ((payload (ffi-read-str in-ptr in-len))
+             (tok (cors/sri-sha256-b64 payload))
+             (sri-ok (match (cors/sri-verify-bytes tok payload) ((res/Ok _) t) ((res/Err _) nil)))
+             (oa (u/make-origin (vs/SCHEME-HTTPS) "https" "app.alien.dev" 443 nil))
+             (ob (u/make-origin (vs/SCHEME-HTTPS) "https" "api.alien.dev" 443 nil))
+             (creq (cors/make-corsreq oa ob "GET" nil (cors/CORS-CORS) (cors/CRED-INCLUDE)))
+             (wild-denied (match (cors/cors-check-response creq
+                                   (map "access-control-allow-origin" "*"
+                                        "access-control-allow-credentials" "true"))
+                            ((res/Err _) t) ((res/Ok _) nil)))
+             (corp-denied (match (cors/corp-check-response oa ob (map "cross-origin-resource-policy" "same-origin"))
+                            ((res/Err _) t) ((res/Ok _) nil))))
+        (write-out (cat "{\"ok\":true,\"sri\":" (json/quote-str tok)
+                        ",\"sri_verified\":" (if sri-ok "true" "false")
+                        ",\"cors_wildcard_creds_blocked\":" (if wild-denied "true" "false")
+                        ",\"corp_same_origin_blocked\":" (if corp-denied "true" "false") "}")
+                   out-buf out-cap)))))
+
 (export-c "browser_audit_csp_json" browser-audit-csp-json
   ((hdr-ptr c-ptr) (hdr-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
 
@@ -459,3 +483,6 @@
 
 (export-c "browser_storage_roundtrip_json" browser-storage-roundtrip-json
   ((out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_cors_sri_json" browser-cors-sri-json
+  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
