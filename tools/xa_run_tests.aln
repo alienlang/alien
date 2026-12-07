@@ -1792,7 +1792,7 @@
                          "bench/fem/run.aln" "bench/fem/alien.aln" "bench/fem2d/run.aln" "bench/fem2d/alien.aln" "bench/bem_hmatrix/run.aln" "bench/bem_hmatrix/alien.aln"
                          "bench/cfd/run.aln" "bench/cfd/alien.aln"
                          "bench/fvm_euler/run.aln" "bench/fvm_euler/alien.aln" "bench/aero_vlm/run.aln" "bench/aero_vlm/alien.aln"
-                         "bench/em_fdtd/run.aln" "bench/em_fdtd/alien_arm.aln"
+                         "bench/acoust_room/run.aln" "bench/acoust_room/alien.aln" "bench/em_fdtd/run.aln" "bench/em_fdtd/alien_arm.aln"
                          "bench/gp_bo/run.aln" "bench/gp_bo/alien.aln"
                          "bench/spectral_pde/run.aln" "bench/spectral_pde/alien.aln"
                          "bench/fmm_levelset/run.aln" "bench/fmm_levelset/alien.aln"
@@ -1868,7 +1868,7 @@
                         "tests/exp_spectral_pde_test.aln" "tests/exp_spectral_pde_edge_test.aln"
                         "tests/exp_fmm_levelset_test.aln" "tests/exp_fmm_levelset_edge_test.aln"
                         "tests/exp_cfd_ns_regress_test.aln" "tests/exp_fvm_euler_test.aln" "tests/exp_fvm_euler_edge_test.aln" "tests/exp_aero_vlm_test.aln" "tests/exp_aero_vlm_edge_test.aln"
-                        "tests/exp_fdtd_test.aln" "tests/exp_fdtd_edge_test.aln"
+                        "tests/exp_acoust_room_test.aln" "tests/exp_acoust_room_edge_test.aln" "tests/exp_fdtd_test.aln" "tests/exp_fdtd_edge_test.aln"
                         "tests/exp_sparse_direct_test.aln" "tests/exp_sparse_direct_edge_test.aln"
                         "tests/exp_multigrid_test.aln" "tests/exp_multigrid_edge_test.aln" "tests/exp_multigrid_review_test.aln"
                         "tests/exp_stiff_dae_test.aln" "tests/exp_stiff_dae_edge_test.aln" "tests/exp_stiff_dae_review_test.aln"
@@ -2241,7 +2241,7 @@
     (xrt-cmd-job "exp-cfd-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cfd")) env-s wd nil)
     (xrt-cmd-job "exp-fvm-euler-aero-vlm-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "fvm_euler" "aero_vlm")) env-s wd nil)
-    (xrt-cmd-job "exp-fdtd-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "fdtd")) env-s wd nil)
+    (xrt-cmd-job "exp-fdtd-acoust-room-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "fdtd" "acoust_room")) env-s wd nil)
     (xrt-cmd-job "exp-combopt-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "combopt")) env-s wd nil)
     (xrt-cmd-job "exp-arrow-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "arrow")) env-s wd nil)
     (xrt-cmd-job "exp-pdf-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "pdf")) env-s wd nil)

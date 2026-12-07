@@ -2880,6 +2880,8 @@ xrt_fmt_check_bench_files() ->
         "bench/fvm_euler/alien.aln",
         "bench/aero_vlm/run.aln",
         "bench/aero_vlm/alien.aln",
+        "bench/acoust_room/run.aln",
+        "bench/acoust_room/alien.aln",
         "bench/em_fdtd/run.aln",
         "bench/em_fdtd/alien_arm.aln",
         "bench/gp_bo/run.aln",
@@ -3074,6 +3076,8 @@ xrt_fmt_check_test_files() ->
         "tests/exp_fvm_euler_edge_test.aln",
         "tests/exp_aero_vlm_test.aln",
         "tests/exp_aero_vlm_edge_test.aln",
+        "tests/exp_acoust_room_test.aln",
+        "tests/exp_acoust_room_edge_test.aln",
         "tests/exp_fdtd_test.aln",
         "tests/exp_fdtd_edge_test.aln",
         "tests/exp_sparse_direct_test.aln",
@@ -4336,9 +4340,9 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             nil
         ),
         xrt_cmd_job(
-            "exp-fdtd-test",
+            "exp-fdtd-acoust-room-test",
             "",
-            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["fdtd"]),
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["fdtd", "acoust_room"]),
             EnvS,
             Wd,
             nil
