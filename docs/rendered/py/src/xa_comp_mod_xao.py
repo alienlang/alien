@@ -1954,22 +1954,21 @@ def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xa
     top_fn = xa_air_pick_top_fn_pfx(xa_cmod_xcmfuns(mod1ty), fn_lbl_map_ext, ("xa_top_" + objid), 0)
     lr = xa_air_l_lower_mod_cmod_opts(mod1ty, top_fn, [("xao_" + objid), True, ext_sigs])
     hmod = (raise_err(tail(lr)) if al_truthy(xa_air_err_p(lr)) else tail(lr))
-    hfuncs0 = xa_air_mod_funcs(hmod)
     mod_data = xa_air_mod_data(hmod)
     fn_lbl_map_loc = xa_air_build_fn_lbl_map(mod1ty, top_fn)
     fn_lbl_map0 = xa_xao_a64_overlay_map(map_keys(fn_lbl_map_loc), fn_lbl_map_loc, fn_lbl_map_ext)
-    fn_lbl_map = xa_air_reg_lifted_lams_pfx_loop(hfuncs0, fn_lbl_map0, objid, 0)
+    data_map = xa_be_a64_build_data_map_loop(mod_data, {})
+    lmod = xa_air_opt_compile_hmod(None, hmod)
+    lfuncs = xa_air_mod_funcs(lmod)
+    fn_lbl_map = xa_air_reg_lifted_lams_pfx_loop(lfuncs, fn_lbl_map0, objid, 0)
     lam_dacc = xa_air_emit_lam_clos_loop(
-        hfuncs0,
+        lfuncs,
         fn_lbl_map,
         top_fn,
         xa_cmod_xcmfuns(mod1ty),
         xa_cmod_xcmdata(mod1ty)
     )
     cmod0b = xa_be_a64_cmod_set_data(mod1ty, lam_dacc)
-    data_map = xa_be_a64_build_data_map_loop(mod_data, {})
-    lmod = xa_air_opt_compile_hmod(None, hmod)
-    lfuncs = xa_air_mod_funcs(lmod)
     f_sp = xa_air_split_top_fn(lfuncs, top_fn, xa_cmod_xcmfuns(cmod0b), None, None)
     u_res = xa_be_a64_compile_mod_loop_opts(head(f_sp), fn_lbl_map, data_map, cmod0b, None, None, None)
     u_pl = (raise_err(tail(u_res)) if al_truthy(xa_air_err_p(u_res)) else tail(u_res))

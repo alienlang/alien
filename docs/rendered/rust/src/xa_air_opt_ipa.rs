@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 74 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 77 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -78,22 +78,77 @@ pub fn xa_air_ipa_call_ok_p(ins: Val, vt: Val) -> Val {
     )
 }
 
-/// Returns `attrs` without `entry`/`ffi-export` and with `loop-opt` present.
-pub fn xa_air_ipa_clone_attrs_loop(attrs: Val, acc: Val, has_lo: Val) -> Val {
-    if attrs.is_none() {
-        if al_truthy(&(has_lo)) {
-            reverse(acc)
-        } else {
-            cons("loop-opt", reverse(acc))
-        }
-    } else if ((head(attrs) == "entry") ||
-        (head(attrs) == "ffi-export") ||
-        (pairp(head(attrs)) && ((head(head(attrs)) == "entry") || (head(head(attrs)) == "ffi-export")))) {
-        xa_air_ipa_clone_attrs_loop(tail(attrs), acc, has_lo)
-    } else if ((head(attrs) == "loop-opt") || (pairp(head(attrs)) && (head(head(attrs)) == "loop-opt"))) {
-        xa_air_ipa_clone_attrs_loop(tail(attrs), cons(head(attrs), acc), true)
+/// Returns the originating source function name of `fn`, preserving any existing `ipa-owner` attribute.
+pub fn xa_air_ipa_origin_name(fn_: Val) -> Val {
+    let a = xa_air_v_get_attr(xa_air_fn_attrs(fn_), "ipa-owner");
+    if (pairp(a) && stringp(tail(a))) {
+        tail(a)
     } else {
-        xa_air_ipa_clone_attrs_loop(tail(attrs), cons(head(attrs), acc), has_lo)
+        xa_air_fn_name(fn_)
+    }
+}
+
+/// Strips `entry`, `ffi-export`, and `ipa-owner` attributes from `attrs` for a specialized clone.
+pub fn xa_air_ipa_strip_clone_attrs(attrs: Val, acc: Val) -> Val {
+    if attrs.is_none() {
+        reverse(acc)
+    } else if al_truthy(&({
+        let a = head(attrs);
+        if (a == "entry") {
+            true
+        } else {
+            if (a == "ffi-export") {
+                true
+            } else {
+                if pairp(a) {
+                    {
+                        let k = head(a).to_string();
+                        ((k == "entry") || ((k == "ffi-export") || (k == "ipa-owner")))
+                    }
+                } else {
+                    None
+                }
+            }
+        }
+    })) {
+        xa_air_ipa_strip_clone_attrs(tail(attrs), acc)
+    } else {
+        xa_air_ipa_strip_clone_attrs(tail(attrs), cons(head(attrs), acc))
+    }
+}
+
+/// Builds clone function attributes from `attrs`, `caller-attrs`, and originating source name `own`:
+/// strips `entry`/`ffi-export`, copies `loop-opt`/`no-loop-vec`/`acr-preempt` from `caller-attrs`, and attaches `ipa-owner`.
+pub fn xa_air_ipa_clone_attrs(attrs: Val, caller_attrs: Val, own: Val) -> Val {
+    let base = xa_air_ipa_strip_clone_attrs(attrs, None);
+    let a1 = if al_truthy(&(xa_air_opt_licm_tag_p(base, "loop-opt"))) {
+        base
+    } else {
+        cons("loop-opt", base)
+    };
+    let a2 = if (al_truthy(&(xa_air_opt_licm_tag_p(caller_attrs, "no-loop-vec"))) &&
+            (!(al_truthy(&(xa_air_opt_licm_tag_p(a1, "no-loop-vec")))))) {
+        cons("no-loop-vec", a1)
+    } else {
+        a1
+    };
+    let a3 = if (al_truthy(&(xa_air_opt_licm_tag_p(caller_attrs, "acr-preempt"))) &&
+            (!(al_truthy(&(xa_air_opt_licm_tag_p(a2, "acr-preempt")))))) {
+        cons("acr-preempt", a2)
+    } else {
+        a2
+    };
+    cons(vec![sym("ipa-owner"), own], a3)
+}
+
+/// Drops any `(bmask ...)` attribute from `attrs` (argument positions change when HOF calls are specialized).
+pub fn xa_air_ipa_drop_bmask(attrs: Val, acc: Val) -> Val {
+    if attrs.is_none() {
+        reverse(acc)
+    } else if (pairp(head(attrs)) && (head(head(attrs)).to_string() == "bmask")) {
+        xa_air_ipa_drop_bmask(tail(attrs), acc)
+    } else {
+        xa_air_ipa_drop_bmask(tail(attrs), cons(head(attrs), acc))
     }
 }
 
@@ -665,7 +720,7 @@ pub fn xa_air_ipa_hof_rw_insts(insts: Val, i: i64, n: i64, b: i64, sites: Val, l
             ),
             xa_air_inst_facts(ins),
             xa_air_inst_src(ins),
-            xa_air_inst_attrs(ins)
+            xa_air_ipa_drop_bmask(xa_air_inst_attrs(ins), None)
         ) } else { ins }) }) });
         xa_air_ipa_hof_rw_insts(insts, al_wrap((i + 1)), n, b, sites, lam_tgt, new_name, cap_vars, idx, cons(nins, acc))
     }
@@ -717,7 +772,7 @@ pub fn xa_air_ipa_hof_rw_blks(blocks: Val, b: i64, nb: i64, blkidx: Val, entry_n
 }
 
 /// Clones `hof` specialized for parameter `idx` -> direct calls to `lam-tgt` with `ncaps` leading capture params.
-pub fn xa_air_ipa_hof_clone(hof: Val, idx: i64, new_name: Val, lam_tgt: Val, ncaps: i64, an: Val) -> Val {
+pub fn xa_air_ipa_hof_clone(hof: Val, idx: i64, new_name: Val, lam_tgt: Val, ncaps: i64, an: Val, caller_attrs: Val) -> Val {
     let blocks = xa_air_fn_blocks(hof);
     let nb = blocks.len();
     let blkidx = xa_air_fn_blkidx(hof);
@@ -732,7 +787,7 @@ pub fn xa_air_ipa_hof_clone(hof: Val, idx: i64, new_name: Val, lam_tgt: Val, nca
     let cap_vars = xa_air_sroa_param_vars(pre, None);
     let nblks = xa_air_ipa_hof_rw_blks(blocks, 0, nb, blkidx, entry_name, pre, cap_vars, idx, lam_tgt, new_name, nth(0, an), nth(1, an), nth(2, an), None);
     let nparams = xa_append_fast(pre, xa_air_sroa_drop_nth(xa_air_fn_params(hof), idx, None));
-    let nattrs = xa_air_ipa_clone_attrs_loop(xa_air_fn_attrs(hof), None, None);
+    let nattrs = xa_air_ipa_clone_attrs(xa_air_fn_attrs(hof), caller_attrs, xa_air_ipa_origin_name(hof));
     xa_air_opt_rebuild_fn(
         xa_air_mk_fn(
             new_name,
@@ -793,7 +848,7 @@ pub fn xa_air_ipa_pick_hof_arg(cargs: Val, idx: i64, caller: Val, hof: Val, fm: 
 
 /// Obtains or builds the unpacked lambda target for `(lam-name lfn nc)` in HOF pass state `st`.
 /// State `st` is `(fm lam-cache hof-cache per-cnt tot-cnt next-id new-fns)`. Returns `(tgt-name . st2)` or nil.
-pub fn xa_air_ipa_get_lam_tgt(lname: Val, lfn: Val, nc: i64, st: Val) -> Val {
+pub fn xa_air_ipa_get_lam_tgt(lname: Val, lfn: Val, nc: i64, caller_attrs: Val, st: Val) -> Val {
     if (nc == 0) {
         cons(lname, st)
     } else {
@@ -820,7 +875,7 @@ pub fn xa_air_ipa_get_lam_tgt(lname: Val, lfn: Val, nc: i64, st: Val) -> Val {
                     xa_air_fn_valtbl(ef0),
                     xa_air_fn_valord(ef0),
                     xa_air_fn_blkidx(ef0),
-                    xa_air_ipa_clone_attrs_loop(xa_air_fn_attrs(ef0), None, None)
+                    xa_air_ipa_clone_attrs(xa_air_fn_attrs(ef0), caller_attrs, xa_air_ipa_origin_name(lfn))
                 );
                 let st2 = vec![
                     map_put(nth(0, st), enm, ef),
@@ -839,7 +894,7 @@ pub fn xa_air_ipa_get_lam_tgt(lname: Val, lfn: Val, nc: i64, st: Val) -> Val {
 
 /// Obtains or builds the specialized HOF clone for `(hof idx lname lfn nc an)` within clone budgets (<=4/callee, <=24/mod).
 /// Returns `(spec-name . st2)` or nil.
-pub fn xa_air_ipa_get_hof_spec(hof: Val, idx: i64, lname: Val, lfn: Val, nc: i64, an: Val, st: Val) -> Val {
+pub fn xa_air_ipa_get_hof_spec(hof: Val, idx: i64, lname: Val, lfn: Val, nc: i64, an: Val, caller_attrs: Val, st: Val) -> Val {
     let hname = xa_air_fn_name(hof);
     let hcache = nth(2, st);
     let hkey = concat(hname, concat("x01", concat(idx.to_string(), concat("x01", concat(lname, concat("x01", nc.to_string()))))));
@@ -852,7 +907,7 @@ pub fn xa_air_ipa_get_hof_spec(hof: Val, idx: i64, lname: Val, lfn: Val, nc: i64
         if ((pc >= 4) || (tc >= 24)) {
             None
         } else {
-            let lr = xa_air_ipa_get_lam_tgt(lname, lfn, nc, st);
+            let lr = xa_air_ipa_get_lam_tgt(lname, lfn, nc, caller_attrs, st);
             if lr.is_none() {
                 None
             } else {
@@ -861,7 +916,7 @@ pub fn xa_air_ipa_get_hof_spec(hof: Val, idx: i64, lname: Val, lfn: Val, nc: i64
                 let fr = xa_air_ipa_fresh_name("hof", nth(5, st1), nth(0, st1));
                 let snm = head(fr);
                 let nid = tail(fr);
-                let sfn = xa_air_ipa_hof_clone(hof, idx, snm, ltgt, nc, an);
+                let sfn = xa_air_ipa_hof_clone(hof, idx, snm, ltgt, nc, an, caller_attrs);
                 let st2 = vec![
                     map_put(nth(0, st1), snm, sfn),
                     nth(1, st1),
@@ -911,7 +966,7 @@ pub fn xa_air_ipa_hof_rw_call(ins: Val, caller: Val, caller_caps: Val, st: Val) 
             if pick.is_none() {
                 vec![ins, st, None]
             } else {
-                let sr = xa_air_ipa_get_hof_spec(hof, nth(0, pick), nth(1, pick), nth(2, pick), nth(4, pick), nth(5, pick), st);
+                let sr = xa_air_ipa_get_hof_spec(hof, nth(0, pick), nth(1, pick), nth(2, pick), nth(4, pick), nth(5, pick), xa_air_fn_attrs(caller), st);
                 if sr.is_none() {
                     vec![ins, st, None]
                 } else {
@@ -926,7 +981,7 @@ pub fn xa_air_ipa_hof_rw_call(ins: Val, caller: Val, caller_caps: Val, st: Val) 
                         nargs,
                         xa_air_inst_facts(ins),
                         xa_air_inst_src(ins),
-                        xa_air_inst_attrs(ins)
+                        xa_air_ipa_drop_bmask(xa_air_inst_attrs(ins), None)
                     );
                     vec![nins, tail(sr), true]
                 }
@@ -970,7 +1025,7 @@ pub fn xa_air_ipa_hof_rw_tail(term: Val, caller: Val, caller_caps: Val, st: Val)
                 if pick.is_none() {
                     vec![term, st, None]
                 } else {
-                    let sr = xa_air_ipa_get_hof_spec(hof, nth(0, pick), nth(1, pick), nth(2, pick), nth(4, pick), nth(5, pick), st);
+                    let sr = xa_air_ipa_get_hof_spec(hof, nth(0, pick), nth(1, pick), nth(2, pick), nth(4, pick), nth(5, pick), xa_air_fn_attrs(caller), st);
                     if sr.is_none() {
                         vec![term, st, None]
                     } else {
@@ -1094,13 +1149,13 @@ pub fn xa_air_ipa_hof_caller(fn_: Val, st: Val) -> Val {
     }
 }
 
-/// Iterates Pass A across all module functions, returning rewritten funcs + newly cloned HOF/lambda helpers.
+/// Iterates Pass A across all module functions, returning `(funcs . final-st)`.
 pub fn xa_air_ipa_spec_hof_loop(fs: Val, orig: Val, st: Val, acc: Val, chg: Val) -> Val {
     if fs.is_none() {
         if (!al_truthy(&(chg))) {
-            orig
+            cons(orig, st)
         } else {
-            xa_append_fast(reverse(acc), reverse(nth(6, st)))
+            cons(xa_append_fast(reverse(acc), reverse(nth(6, st))), st)
         }
     } else {
         let fn_ = head(fs);
@@ -1110,17 +1165,19 @@ pub fn xa_air_ipa_spec_hof_loop(fs: Val, orig: Val, st: Val, acc: Val, chg: Val)
     }
 }
 
-/// Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds for nested HOFs).
+/// Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total).
 pub fn xa_air_ipa_spec_hof(funcs: Val, data_kinds: Val) -> Val {
     let fm = xa_air_sroa_fn_map(funcs, HashMap::new());
     let st = vec![fm, HashMap::new(), HashMap::new(), HashMap::new(), 0, 0, None];
-    let r1 = xa_air_ipa_spec_hof_loop(funcs, funcs, st, None, None);
+    let p1 = xa_air_ipa_spec_hof_loop(funcs, funcs, st, None, None);
+    let r1 = head(p1);
+    let st1 = tail(p1);
     if al_eq(r1, funcs) {
         funcs
     } else {
         let fm2 = xa_air_sroa_fn_map(r1, HashMap::new());
-        let st2 = vec![fm2, HashMap::new(), HashMap::new(), HashMap::new(), 0, 0, None];
-        xa_air_ipa_spec_hof_loop(r1, r1, st2, None, None)
+        let st2 = vec![fm2, nth(1, st1), nth(2, st1), nth(3, st1), nth(4, st1), nth(5, st1), None];
+        head(xa_air_ipa_spec_hof_loop(r1, r1, st2, None, None))
     }
 }
 
@@ -1390,10 +1447,10 @@ pub fn xa_air_ipa_ret_clone_blks(blocks: Val, b: i64, nb: i64, rmap: Val, acc: V
 }
 
 /// Clones `fn` into an unboxed multi-return function `new-name` returning `ftys`.
-pub fn xa_air_ipa_ret_clone(fn_: Val, new_name: Val, ftys: Val, rmap: Val) -> Val {
+pub fn xa_air_ipa_ret_clone(fn_: Val, new_name: Val, ftys: Val, rmap: Val, caller_attrs: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     let nblks = xa_air_ipa_ret_clone_blks(blocks, 0, blocks.len(), rmap, None);
-    let nattrs = xa_air_ipa_clone_attrs_loop(xa_air_fn_attrs(fn_), None, None);
+    let nattrs = xa_air_ipa_clone_attrs(xa_air_fn_attrs(fn_), caller_attrs, xa_air_ipa_origin_name(fn_));
     xa_air_opt_rebuild_fn(
         xa_air_mk_fn(
             new_name,
@@ -1544,7 +1601,7 @@ pub fn xa_air_ipa_emit_recon(shape: Val, r_dst: Val, fvars: Val, src: Val, used:
 }
 
 /// Obtains or builds the unboxed multi-return clone of `helper` in state `st = (fm ret-info rcache tot next-id new-fns)`.
-pub fn xa_air_ipa_get_ret_spec(hname: Val, hfn: Val, info: Val, st: Val) -> Val {
+pub fn xa_air_ipa_get_ret_spec(hname: Val, hfn: Val, info: Val, caller_attrs: Val, st: Val) -> Val {
     let rcache = nth(2, st);
     let hit = rcache.get(hname);
     if (!hit.is_none()) {
@@ -1555,7 +1612,7 @@ pub fn xa_air_ipa_get_ret_spec(hname: Val, hfn: Val, info: Val, st: Val) -> Val 
         let fr = xa_air_ipa_fresh_name("ret", nth(4, st), nth(0, st));
         let snm = head(fr);
         let nid = tail(fr);
-        let sfn = xa_air_ipa_ret_clone(hfn, snm, nth(1, info), nth(2, info));
+        let sfn = xa_air_ipa_ret_clone(hfn, snm, nth(1, info), nth(2, info), caller_attrs);
         let st2 = vec![
             map_put(nth(0, st), snm, sfn),
             nth(1, st),
@@ -1611,7 +1668,7 @@ pub fn xa_air_ipa_ret_caller_insts(insts: Val, i: i64, n: i64, caller: Val, call
             al_truthy(&(xa_air_ipa_var_escapes_p(cblocks, 0, cnb, map_put(HashMap::new(), xa_air_v_dst_name(head(dsts)), true))))) {
             xa_air_ipa_ret_caller_insts(insts, al_wrap((i + 1)), n, caller, caller_caps, cblocks, cnb, st, used, cnt, cons(ins, acc), chg)
         } else {
-            let sr = xa_air_ipa_get_ret_spec(hname, hfn, info, st);
+            let sr = xa_air_ipa_get_ret_spec(hname, hfn, info, xa_air_fn_attrs(caller), st);
             if sr.is_none() {
                 xa_air_ipa_ret_caller_insts(insts, al_wrap((i + 1)), n, caller, caller_caps, cblocks, cnb, st, used, cnt, cons(ins, acc), chg)
             } else {
@@ -1746,7 +1803,8 @@ pub fn xa_air_ipa_st_src_b() -> Val {
     concat("  (func mk_pt_loop ((a i64) (b i64)) -> (val)\n", lo, "    (block entry ((a i64) (b i64))\n      (jump lp a b (i 2)))\n", "    (block lp ((x i64) (y i64) (k i64))\n      (attrs loop-header)\n", "      (= (z b1) (l.eq k (i 0)))\n      (br z dn bd))\n", "    (block bd ()\n      (= (x1 i64) (l.add x (i 1)))\n      (= (y1 i64) (l.add y (i 2)))\n", "      (= (k1 i64) (l.sub k (i 1)))\n      (jump lp x1 y1 k1))\n", "    (block dn ()\n      (= (s val) (h.const (sym __struct_pt)))\n", "      (= (p ptr) (l.alloc (i 32) (i 8344)))\n      (l.store (type val) p (i 8) s)\n", "      (l.store (type i64) p (i 16) x)\n      (l.store (type i64) p (i 24) y)\n", "      (= (r val) (l.tag p (i 5)))\n      (ret r)))\n", "  (func mk_pair_loop ((a val) (b val)) -> (val)\n", lo, "    (block entry ((a val) (b val))\n      (jump lp a b (i 1)))\n", "    (block lp ((x val) (y val) (k i64))\n      (attrs loop-header)\n", "      (= (z b1) (l.eq k (i 0)))\n      (br z dn bd))\n", "    (block bd ()\n      (= (k1 i64) (l.sub k (i 1)))\n      (jump lp y x k1))\n", "    (block dn ()\n      (= (c val) (h.cons x y))\n      (ret c)))\n", "  (func mk_mixed ((f b1) (a val) (b val)) -> (val)\n", lo, "    (block entry ((f b1) (a val) (b val))\n      (br f t1 t2))\n", "    (block t1 ()\n      (= (c val) (h.cons a b))\n      (ret c))\n", "    (block t2 ()\n      (= (v val) (h.vec.new a b))\n      (ret v)))\n", "  (func use_pt ((a i64) (b i64)) -> (val)\n", lo, "    (block entry ((a i64) (b i64))\n      (= (r val) (call (sym mk_pt_loop) a b))\n", "      (= (x i64) (l.load (type i64) r (i 11)))\n      (= (y i64) (l.load (type i64) r (i 19)))\n", "      (= (z i64) (l.add x y))\n      (= (zv val) (l.fix.word z))\n      (ret zv)))\n", "  (func use_pair ((a val) (b val)) -> (val)\n", lo, "    (block entry ((a val) (b val))\n      (= (r val) (call (sym mk_pair_loop) a b))\n", "      (= (x val) (h.car r))\n      (ret x)))\n", "  (func use_pt_esc ((a i64) (b i64)) -> (val)\n", lo, "    (block entry ((a i64) (b i64))\n      (= (r val) (call (sym mk_pt_loop) a b))\n      (ret r)))\n", "  (func use_pt_noattr ((a i64) (b i64)) -> (val)\n", nolo, "    (block entry ((a i64) (b i64))\n      (= (r val) (call (sym mk_pt_loop) a b))\n", "      (= (x i64) (l.load (type i64) r (i 11)))\n      (= (xv val) (l.fix.word x))\n      (ret xv)))\n", "  (func use_mixed ((f b1) (a val) (b val)) -> (val)\n", lo, "    (block entry ((f b1) (a val) (b val))\n      (= (r val) (call (sym mk_mixed) f a b))\n      (ret r))))\n")
 }
 
-/// Runs the IPA self-test: checks HOF specialization, return-value SROA, gating, arity safety, and AIR verifier.
+/// Runs the IPA self-test: checks HOF specialization, return-value SROA, gating, arity safety, `ipa-owner`,
+/// mode-attr propagation (`no-loop-vec`, `acr-preempt`), `bmask` stripping, and AIR verifier.
 /// Returns nil on success or a list of failing check names.
 pub fn xa_air_ipa_selftest() -> Val {
     let pr = xa_air_parse_str(concat("(air-module st_ipa\n", concat(xa_air_ipa_st_src_a(), xa_air_ipa_st_src_b())));
@@ -1760,6 +1818,11 @@ pub fn xa_air_ipa_selftest() -> Val {
         let m = xa_air_mk_mod(xa_air_mod_name(m0), xa_air_mod_data(m0), f3, xa_air_mod_attrs(m0));
         let v0 = xa_air_verify_mod(m0);
         let v1 = xa_air_verify_mod(m);
+        let h1 = xa_air_opt_licm_st_find_fn(m, "__ipa_hof_1");
+        let l0 = xa_air_opt_licm_st_find_fn(m, "__ipa_lam_0");
+        let r0 = xa_air_opt_licm_st_find_fn(m, "__ipa_ret_0");
+        let ma = xa_air_ipa_clone_attrs(vec!["entry"], vec!["loop-opt", "no-loop-vec", "acr-preempt"], "orig_fn");
+        let bm = xa_air_ipa_drop_bmask(vec![vec!["bmask", 3], vec!["pure", true]], None);
         xa_air_opt_licm_st_fails(
             vec![
                 xa_air_opt_licm_st_check((!head(v0).is_none()), "ipa-fixture-verify"),
@@ -1813,6 +1876,48 @@ pub fn xa_air_ipa_selftest() -> Val {
                 xa_air_opt_licm_st_check(
                     (xa_air_opt_licm_st_find_fn(m, "__ipa_ret_2")).is_none(),
                     "ipa-ret-mixed-not-cloned"
+                ),
+                xa_air_opt_licm_st_check(
+                    (
+                        (!h1.is_none()) &&
+                        (
+                            (xa_air_v_get_attr(xa_air_fn_attrs(h1), "ipa-owner") == cons(true, "hof_loop")) &&
+                            (
+                                (!l0.is_none()) &&
+                                (
+                                    (xa_air_v_get_attr(xa_air_fn_attrs(l0), "ipa-owner") == cons(true, "lam_cap")) &&
+                                    (
+                                        (!r0.is_none()) &&
+                                        (xa_air_v_get_attr(xa_air_fn_attrs(r0), "ipa-owner") == cons(true, "mk_pt_loop"))
+                                    )
+                                )
+                            )
+                        )
+                    ),
+                    "ipa-owner-attrs"
+                ),
+                xa_air_opt_licm_st_check(
+                    if al_truthy(&(xa_air_opt_licm_tag_p(ma, "loop-opt"))) {
+                        if al_truthy(&(xa_air_opt_licm_tag_p(ma, "no-loop-vec"))) {
+                            if al_truthy(&(xa_air_opt_licm_tag_p(ma, "acr-preempt"))) {
+                                (
+                                    (!(al_truthy(&(xa_air_opt_licm_tag_p(ma, "entry"))))) &&
+                                    (xa_air_v_get_attr(ma, "ipa-owner") == cons(true, "orig_fn"))
+                                )
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    },
+                    "ipa-clone-mode-attrs"
+                ),
+                xa_air_opt_licm_st_check(
+                    ((xa_air_v_get_attr(bm, "bmask")).is_none() && (!(xa_air_v_get_attr(bm, "pure")).is_none())),
+                    "ipa-drop-bmask"
                 )
             ],
             None

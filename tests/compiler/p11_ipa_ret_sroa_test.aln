@@ -324,6 +324,58 @@
                    (report nil "bench wasm32-wasi" (cat (at w1 2) (at w2 2))))))))
     (fx+ (fx+ fx fa) fw)))
 
+;; Backtrace regression corpus: traps inside BOTH a specialized HOF clone (`fold-range`) and a return-SROA clone (`mk-trap`).
+(def- bt-src () -> str
+  (cat
+    "(struct pt (x i64) (y i64))\n"
+    "(def- fold-range ((f (fn (i64 i64) i64)) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (cond\n"
+    "    ((fx= i 5) (error \"hof-boom\"))\n"
+    "    ((fx< i n) (fold-range f (fx+ i 1) n (funcall f acc i)))\n"
+    "    (t acc)))\n"
+    "(def- run-hof-trap ((n i64) (k i64)) -> i64\n"
+    "  (fold-range (lambda ((a i64) (x i64)) -> i64 (fx+ a (fx* x k))) 0 n 0))\n"
+    "(def- mk-trap ((x i64) (y i64) (k i64)) -> pt\n"
+    "  (cond\n"
+    "    ((fx= x 99) (error \"ret-boom\"))\n"
+    "    ((fx> k 0) (mk-trap (fx+ x 1) (fx+ y 2) (fx- k 1)))\n"
+    "    (t (make-pt x y))))\n"
+    "(def- run-ret-trap ((x i64)) -> i64\n"
+    "  (let ((p (mk-trap x 1 2)))\n"
+    "    (fx+ (pt-x p) (pt-y p))))\n"
+    "(let ((args (reverse (sys-argv))))\n"
+    "  (if (equal (nth 0 args) \"hof\")\n"
+    "    (print (run-hof-trap 10 3))\n"
+    "    (print (run-ret-trap 97))))\n"))
+
+;; Runs one backtrace trap check and verifies non-zero exit plus exact `at <fn>` frame in stderr.
+(def- check-bt-one ((label str) (bin str) (mode str) (want-frame str)) -> i64 (!io !exec)
+  (let* ((r (sh/exec-cmd (list bin "--" mode) ""))
+         (out (cat (at r 1) (at r 2)))
+         (ok (and (not (fx= (at r 0) 0)) (s/contains out want-frame))))
+    (report ok label (if ok "" (cat "expected " (cat want-frame (cat " in: " (s/trunc out 300 "..."))))))))
+
+;; Verifies AOT backtraces inside `__ipa_hof_*` (`fold-range`) and `__ipa_ret_*` (`mk-trap`) at -O2 match -O1.
+(def- check-backtraces ((alien str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((bsrc (join-path work "bt.aln"))
+         (b1 (join-path work "bt-x1"))
+         (b2 (join-path work "bt-x2"))
+         (bair (join-path work "bt.airl"))
+         (_w (write-file bsrc (bt-src)))
+         (c1 (build alien (list "-O1") bsrc b1))
+         (c2 (build alien (list "-O2") bsrc b2))
+         (ca (sh/exec-cmd (list alien "-O2" "--emit-air-l" "--file" bsrc "--out" bair) "")))
+    (if (or (not (fx= (at c1 0) 0)) (not (fx= (at c2 0) 0)) (not (fx= (at ca 0) 0)))
+      (report nil "backtrace: compile" (cat (at c1 2) (cat (at c2 2) (at ca 2))))
+      (let* ((air (read-file bair))
+             (cloned (and (s/contains air "(func __ipa_hof_") (s/contains air "(func __ipa_ret_")))
+             (f0 (report cloned "backtrace: -O2 cloned both fold-range and mk-trap" "missing __ipa_hof_ or __ipa_ret_"))
+             (f1 (check-bt-one "backtrace: x86-64 -O1 trap in fold-range" b1 "hof" "at fold-range"))
+             (f2 (check-bt-one "backtrace: x86-64 -O2 trap in __ipa_hof_* prints at fold-range" b2 "hof" "at fold-range"))
+             (f3 (check-bt-one "backtrace: x86-64 -O1 trap in mk-trap" b1 "ret" "at mk-trap"))
+             (f4 (check-bt-one "backtrace: x86-64 -O2 trap in __ipa_ret_* prints at mk-trap" b2 "ret" "at mk-trap")))
+        (fx+ f0 (fx+ (fx+ f1 f2) (fx+ f3 f4)))))))
+
 ;; Entry point: runs every check and exits non-zero on any failure.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((args (cdr (sys-argv)))
@@ -348,6 +400,6 @@
                      (s/trunc (at st 1) 600 "...")))
          (fails (fx+ (fx+ f0 (check-runs alien qemu node src wcorp work))
                      (fx+ (fx+ (check-alloc alien qemu asrc work) (check-ir alien irv src work))
-                          (check-bench alien qemu node wsrc work)))))
+                          (fx+ (check-backtraces alien work) (check-bench alien qemu node wsrc work))))))
     (print (if (fx= fails 0) "p11_ipa_ret_sroa_test: PASS" (cat "p11_ipa_ret_sroa_test: FAIL (" (cat (str fails) " check(s))"))))
     (if (fx= fails 0) 0 1)))

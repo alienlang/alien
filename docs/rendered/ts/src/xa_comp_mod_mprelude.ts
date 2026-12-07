@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 152 fns, 0 structs | 27 effectful]
+// [Alien pure view (ts) | 153 fns, 0 structs | 27 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2488,6 +2488,20 @@ export function xaAirLamOwner(fname: unknown): unknown {
   }
 }
 
+/** Extract the originating source function name from an AIR function's `(ipa-owner ...)` attribute or lifted-lambda name. */
+export function xaAirFnBtOwner(afn: unknown): unknown {
+  const a = xaAirVGetAttr(xaAirFnAttrs(afn), "ipa-owner");
+  const io = ((pairp(a) && stringp(tail(a))) ? tail(a) : null);
+  const lo = ((!(io === null)) ? xaAirLamOwner(io) : null);
+  if (stringp(lo)) {
+    return lo;
+  } else if (stringp(io)) {
+    return io;
+  } else {
+    return xaAirLamOwner(xaAirFnName(afn));
+  }
+}
+
 /** Assign `(xfn_lam_*, xclo_lam_*, arity)` entries in `fn-lbl-map` for lambda functions lifted by AIR lowering. */
 export function xaAirRegLiftedLamsPfxLoop(funcs: unknown, fnLblMap: unknown, objpfx: unknown, idx: unknown): unknown {
   if ((funcs === null)) {
@@ -2496,7 +2510,7 @@ export function xaAirRegLiftedLamsPfxLoop(funcs: unknown, fnLblMap: unknown, obj
     const afn = head(funcs);
     const fname = xaAirFnName(afn);
     if ((xaSbGet(fname, fnLblMap) === null)) {
-      const owner = xaAirLamOwner(fname);
+      const owner = xaAirFnBtOwner(afn);
       const ohit = ((owner === null) ? null : xaSbGet(owner, fnLblMap));
       const ofid = (((!(ohit === null)) && pairp(tail(tail(tail(tail(ohit)))))) ? nth(3n, tail(ohit)) : null);
       const flbl = xaCat3(objpfx, "xfn_lam_", al_str(idx));

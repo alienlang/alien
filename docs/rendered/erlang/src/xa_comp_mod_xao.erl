@@ -2643,22 +2643,15 @@ xa_compile_xao_a64_core_fmt(Forms0, Objid, Extalist, Forcehooks, Ifitems, Xao7P,
         true -> error(al_cdr(Lr));
         false -> al_cdr(Lr)
     end,
-    Hfuncs0 = xa_air_mod_funcs(Hmod),
     ModData = xa_air_mod_data(Hmod),
     FnLblMapLoc = xa_air_build_fn_lbl_map(Mod1ty, TopFn),
     FnLblMap0 = xa_xao_a64_overlay_map(maps:keys(FnLblMapLoc), FnLblMapLoc, FnLblMapExt),
-    FnLblMap = xa_air_reg_lifted_lams_pfx_loop(Hfuncs0, FnLblMap0, Objid, 0),
-    LamDacc = xa_air_emit_lam_clos_loop(
-        Hfuncs0,
-        FnLblMap,
-        TopFn,
-        xa_cmod_xcmfuns(Mod1ty),
-        xa_cmod_xcmdata(Mod1ty)
-    ),
-    Cmod0b = xa_be_a64_cmod_set_data(Mod1ty, LamDacc),
     DataMap = xa_be_a64_build_data_map_loop(ModData, #{}),
     Lmod = xa_air_opt_compile_hmod(nil, Hmod),
     Lfuncs = xa_air_mod_funcs(Lmod),
+    FnLblMap = xa_air_reg_lifted_lams_pfx_loop(Lfuncs, FnLblMap0, Objid, 0),
+    LamDacc = xa_air_emit_lam_clos_loop(Lfuncs, FnLblMap, TopFn, xa_cmod_xcmfuns(Mod1ty), xa_cmod_xcmdata(Mod1ty)),
+    Cmod0b = xa_be_a64_cmod_set_data(Mod1ty, LamDacc),
     FSp = xa_air_split_top_fn(Lfuncs, TopFn, xa_cmod_xcmfuns(Cmod0b), nil, nil),
     URes = xa_be_a64_compile_mod_loop_opts(al_car(FSp), FnLblMap, DataMap, Cmod0b, nil, nil, nil),
     UPl = case al_truthy(xa_air_err_p(URes)) of

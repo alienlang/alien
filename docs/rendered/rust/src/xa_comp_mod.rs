@@ -2770,18 +2770,18 @@ pub fn xa_jit_x64_from_cmod(cmod0: Val, symalist: Val, jitvbase: Val) -> Val {
     let fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
     let lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, vec!["jit", true, None]);
     let hmod = (if al_truthy(&(xa_air_err_p(lr))) { panic!("{}", tail(lr)) } else { tail(lr) });
-    let hfuncs0 = xa_air_mod_funcs(hmod);
-    let fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0);
-    let cmod0b = xa_air_emit_lam_clos(hfuncs0, fn_lbl_map, top_fn, cmod0);
     let data_map = xa_air_build_data_map_loop(xa_air_mod_data(hmod), HashMap::new());
-    let sb = (!xa_cmod_sandbox_p(cmod0b).is_none());
+    let sb = (!xa_cmod_sandbox_p(cmod0).is_none());
     let lmod = if al_truthy(&(sb)) {
         xa_air_opt_verify_hmod(true, hmod)
     } else {
         xa_air_opt_compile_hmod(None, hmod)
     };
+    let lfuncs = xa_air_mod_funcs(lmod);
+    let fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, 0);
+    let cmod0b = xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0);
     let target = xa_air_ra_target_x64();
-    let f_sp = xa_air_split_top_fn(xa_air_mod_funcs(lmod), top_fn, xa_cmod_xcmfuns(cmod0b), None, None);
+    let f_sp = xa_air_split_top_fn(lfuncs, top_fn, xa_cmod_xcmfuns(cmod0b), None, None);
     let upr = xa_be_x64_jit_compile_irs(
         head(f_sp),
         fn_lbl_map,

@@ -1738,6 +1738,16 @@
         (if (fx> us 10) (sub fname 10 us) nil))
       nil)))
 
+;; Extract the originating source function name from an AIR function's `(ipa-owner ...)` attribute or lifted-lambda name.
+(def xa-air-fn-bt-owner (afn)
+  (let* ((a (xa-air-v-get-attr (xa-air-fn-attrs afn) "ipa-owner"))
+         (io (if (and (pairp a) (stringp (cdr a))) (cdr a) nil))
+         (lo (if (not (null io)) (xa-air-lam-owner io) nil)))
+    (cond
+      ((stringp lo) lo)
+      ((stringp io) io)
+      (t (xa-air-lam-owner (xa-air-fn-name afn))))))
+
 ;; Assign `(xfn_lam_*, xclo_lam_*, arity)` entries in `fn-lbl-map` for lambda functions lifted by AIR lowering.
 (def xa-air-reg-lifted-lams-pfx-loop (funcs fn-lbl-map objpfx idx)
   (if (null funcs)
@@ -1745,7 +1755,7 @@
     (let* ((afn (car funcs))
            (fname (xa-air-fn-name afn)))
       (if (null (xa-sb-get fname fn-lbl-map))
-        (let* ((owner (xa-air-lam-owner fname))
+        (let* ((owner (xa-air-fn-bt-owner afn))
                (ohit (if (null owner) nil (xa-sb-get owner fn-lbl-map)))
                (ofid (if (and (not (null ohit)) (pairp (cdr (cdr (cdr (cdr ohit))))))
                        (nth 3 (cdr ohit))

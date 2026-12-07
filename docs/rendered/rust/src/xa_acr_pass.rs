@@ -1867,12 +1867,12 @@ fn xa_acr_fr_seq(cmod0: Val, top_fn: Val, fn_lbl_map0: Val, par_p: Val, preempt_
         {
             let lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, vec!["module", true, None]);
             let hmod = (if al_truthy(&(xa_air_err_p(lr))) { panic!("{}", tail(lr)) } else { tail(lr) });
-            let hfuncs0 = xa_air_mod_funcs(hmod);
             let mod_data = xa_air_mod_data(hmod);
-            let fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0);
-            let cmod0b = xa_air_emit_lam_clos(hfuncs0, fn_lbl_map, top_fn, cmod0);
             let data_map = xa_air_build_data_map_loop(mod_data, HashMap::new());
             let lmod = xa_air_opt_compile_hmod(None, hmod);
+            let lfuncs = xa_air_mod_funcs(lmod);
+            let fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, 0);
+            let cmod0b = xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0);
             vec![fn_lbl_map, cmod0b, data_map, lmod]
         }
     };

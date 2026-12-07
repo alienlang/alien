@@ -1472,14 +1472,14 @@ func xaObjPrepLmod(forms any, td any, libP any, pfx any, hdrPath any, modmapPath
 	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
 	lr := xaAirLLowerModCmodOpts(cmod0, topFn, []any{"module", true, nil})
 	hmod := func() any { if alTruthy(xaAirErrP(lr)) { return func() any { panic(alTail(lr)) }() }; return alTail(lr) }()
-	hfuncs0 := xaAirModFuncs(hmod)
 	modData := xaAirModData(hmod)
-	fnLblMap := xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0)
-	lamDacc := xaAirEmitLamClosLoop(hfuncs0, fnLblMap, topFn, xaCmodXcmfuns(cmod0), xaCmodXcmdata(cmod0))
-	cmod0b := xaCmodUpd(cmod0, _data, lamDacc)
-	cmod0p := xaAirPreinternDataLoop(modData, cmod0b)
 	dataMap := xaAirBuildDataMapLoop(modData, map[any]any{})
 	lmod := xaAirOptCompileHmodOpts(nil, hmod, nil)
+	lfuncs := xaAirModFuncs(lmod)
+	fnLblMap := xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0)
+	lamDacc := xaAirEmitLamClosLoop(lfuncs, fnLblMap, topFn, xaCmodXcmfuns(cmod0), xaCmodXcmdata(cmod0))
+	cmod0b := xaCmodUpd(cmod0, _data, lamDacc)
+	cmod0p := xaAirPreinternDataLoop(modData, cmod0b)
 	return []any{cmod0p, lmod, topFn, fnLblMap, dataMap, exps, exts}
 }
 

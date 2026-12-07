@@ -1105,11 +1105,13 @@ def xa_obj_prep_lmod(forms, td, lib_p, pfx, hdr_path, modmap_path, minos, sdk, c
     fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn)
     lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, ["module", True, None])
     hmod = (raise_err(tail(lr)) if al_truthy(xa_air_err_p(lr)) else tail(lr))
-    hfuncs0 = xa_air_mod_funcs(hmod)
     mod_data = xa_air_mod_data(hmod)
-    fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0)
+    data_map = xa_air_build_data_map_loop(mod_data, {})
+    lmod = xa_air_opt_compile_hmod_opts(None, hmod, None)
+    lfuncs = xa_air_mod_funcs(lmod)
+    fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, 0)
     lam_dacc = xa_air_emit_lam_clos_loop(
-        hfuncs0,
+        lfuncs,
         fn_lbl_map,
         top_fn,
         xa_cmod_xcmfuns(cmod0),
@@ -1117,8 +1119,6 @@ def xa_obj_prep_lmod(forms, td, lib_p, pfx, hdr_path, modmap_path, minos, sdk, c
     )
     cmod0b = xa_cmod_upd(cmod0, _data, lam_dacc)
     cmod0p = xa_air_preintern_data_loop(mod_data, cmod0b)
-    data_map = xa_air_build_data_map_loop(mod_data, {})
-    lmod = xa_air_opt_compile_hmod_opts(None, hmod, None)
     return [cmod0p, lmod, top_fn, fn_lbl_map, data_map, exps, exts]
 
 # Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.

@@ -1172,11 +1172,14 @@ def xa_be_a64_build_elf_from_cmod_tgt(cmod0, prof):
     else:
         lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, ["module", True, None])
         hmod = (raise_err(tail(lr)) if al_truthy(xa_air_err_p(lr)) else tail(lr))
-        hfuncs0 = xa_air_mod_funcs(hmod)
         mod_data = xa_air_mod_data(hmod)
-        fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0)
+        data_map = xa_be_a64_build_data_map_loop(mod_data, {})
+        no_inl = (al_bool((not (prof is None))) or al_bool((not (xa_cmod_trace_fn(cmod0) is None))))
+        lmod = xa_air_opt_compile_hmod_opts(None, hmod, no_inl)
+        lfuncs0 = xa_air_mod_funcs(lmod)
+        fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs0, fn_lbl_map0, 0)
         lam_dacc = xa_air_emit_lam_clos_loop(
-            hfuncs0,
+            lfuncs0,
             fn_lbl_map,
             top_fn,
             xa_cmod_xcmfuns(cmod0),
@@ -1184,10 +1187,6 @@ def xa_be_a64_build_elf_from_cmod_tgt(cmod0, prof):
         )
         cmod0b = xa_be_a64_cmod_set_data(cmod0, lam_dacc)
         cmod0p = xa_air_preintern_data_loop(mod_data, cmod0b)
-        data_map = xa_be_a64_build_data_map_loop(mod_data, {})
-        no_inl = (al_bool((not (prof is None))) or al_bool((not (xa_cmod_trace_fn(cmod0) is None))))
-        lmod = xa_air_opt_compile_hmod_opts(None, hmod, no_inl)
-        lfuncs0 = xa_air_mod_funcs(lmod)
         lfuncs = (
             lfuncs0
             if (prof is None)
@@ -1392,21 +1391,21 @@ def xa_be_a64_compile_jit_from_cmod(cmod0, symalist, jitvbase):
     fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn)
     lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, ["jit", True, None])
     hmod = (raise_err(tail(lr)) if al_truthy(xa_air_err_p(lr)) else tail(lr))
-    hfuncs0 = xa_air_mod_funcs(hmod)
     mod_data = xa_air_mod_data(hmod)
-    fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0)
+    data_map = xa_be_a64_build_data_map_loop(mod_data, {})
+    sb = xa_cmod_sandbox_p(cmod0)
+    lmod = (xa_air_opt_verify_hmod(True, hmod) if al_truthy(sb) else xa_air_opt_compile_hmod(None, hmod))
+    lfuncs = xa_air_mod_funcs(lmod)
+    fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, 0)
     lam_dacc = xa_air_emit_lam_clos_loop(
-        hfuncs0,
+        lfuncs,
         fn_lbl_map,
         top_fn,
         xa_cmod_xcmfuns(cmod0),
         xa_cmod_xcmdata(cmod0)
     )
     cmod0b = xa_be_a64_cmod_set_data(cmod0, lam_dacc)
-    data_map = xa_be_a64_build_data_map_loop(mod_data, {})
-    sb = xa_cmod_sandbox_p(cmod0b)
-    lmod = (xa_air_opt_verify_hmod(True, hmod) if al_truthy(sb) else xa_air_opt_compile_hmod(None, hmod))
-    f_sp = xa_air_split_top_fn(xa_air_mod_funcs(lmod), top_fn, xa_cmod_xcmfuns(cmod0b), None, None)
+    f_sp = xa_air_split_top_fn(lfuncs, top_fn, xa_cmod_xcmfuns(cmod0b), None, None)
     u_res = (
         xa_be_a64_compile_mod_loop_opts(head(f_sp), fn_lbl_map, data_map, cmod0b, None, True, None)
         if al_truthy(sb)

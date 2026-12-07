@@ -1212,16 +1212,15 @@ export function xaBeA64BuildElfFromCmodTgt(cmod0: unknown, prof: unknown): unkno
   } else {
     const lr = xaAirLLowerModCmodOpts(cmod0, topFn, ["module", true, null]);
     const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
-    const hfuncs0 = xaAirModFuncs(hmod);
     const modData = xaAirModData(hmod);
-    const fnLblMap = xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0n);
-    const lamDacc = xaAirEmitLamClosLoop(hfuncs0, fnLblMap, topFn, xaCmodXcmfuns(cmod0), xaCmodXcmdata(cmod0));
-    const cmod0b = xaBeA64CmodSetData(cmod0, lamDacc);
-    const cmod0p = xaAirPreinternDataLoop(modData, cmod0b);
     const dataMap = xaBeA64BuildDataMapLoop(modData, new Map());
     const noInl = (al_bool((!(prof === null))) || al_bool((!(xaCmodTraceFn(cmod0) === null))));
     const lmod = xaAirOptCompileHmodOpts(null, hmod, noInl);
     const lfuncs0 = xaAirModFuncs(lmod);
+    const fnLblMap = xaAirRegLiftedLamsLoop(lfuncs0, fnLblMap0, 0n);
+    const lamDacc = xaAirEmitLamClosLoop(lfuncs0, fnLblMap, topFn, xaCmodXcmfuns(cmod0), xaCmodXcmdata(cmod0));
+    const cmod0b = xaBeA64CmodSetData(cmod0, lamDacc);
+    const cmod0p = xaAirPreinternDataLoop(modData, cmod0b);
     const lfuncs = (
       (prof === null)
         ? lfuncs0
@@ -1449,15 +1448,15 @@ export function xaBeA64CompileJitFromCmod(cmod0: unknown, symalist: unknown, jit
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
   const lr = xaAirLLowerModCmodOpts(cmod0, topFn, ["jit", true, null]);
   const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
-  const hfuncs0 = xaAirModFuncs(hmod);
   const modData = xaAirModData(hmod);
-  const fnLblMap = xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0n);
-  const lamDacc = xaAirEmitLamClosLoop(hfuncs0, fnLblMap, topFn, xaCmodXcmfuns(cmod0), xaCmodXcmdata(cmod0));
-  const cmod0b = xaBeA64CmodSetData(cmod0, lamDacc);
   const dataMap = xaBeA64BuildDataMapLoop(modData, new Map());
-  const sb = xaCmodSandboxP(cmod0b);
+  const sb = xaCmodSandboxP(cmod0);
   const lmod = (al_truthy(sb) ? xaAirOptVerifyHmod(true, hmod) : xaAirOptCompileHmod(null, hmod));
-  const fSp = xaAirSplitTopFn(xaAirModFuncs(lmod), topFn, xaCmodXcmfuns(cmod0b), null, null);
+  const lfuncs = xaAirModFuncs(lmod);
+  const fnLblMap = xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0n);
+  const lamDacc = xaAirEmitLamClosLoop(lfuncs, fnLblMap, topFn, xaCmodXcmfuns(cmod0), xaCmodXcmdata(cmod0));
+  const cmod0b = xaBeA64CmodSetData(cmod0, lamDacc);
+  const fSp = xaAirSplitTopFn(lfuncs, topFn, xaCmodXcmfuns(cmod0b), null, null);
   const uRes = (
     al_truthy(sb)
       ? xaBeA64CompileModLoopOpts(head(fSp), fnLblMap, dataMap, cmod0b, null, true, null)
