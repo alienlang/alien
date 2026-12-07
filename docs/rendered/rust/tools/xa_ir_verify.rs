@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 14 fns, 0 structs | 8 effectful]
+// [Alien pure view (rust) | 22 fns, 0 structs | 10 effectful]
 // effects: sys-exec=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -40,6 +40,11 @@ pub fn xav_print_help() -> Val {
     print("                      Two-level constant-time taint check of <fn> with secret parameters i,j,... over");
     print("                      AIR-L (Level A) and post-RA x86-64 or AArch64 (--arch aarch64) MIR (Level B) of --file");
     print("                      (-O1 and -O2) or --air-file (an xa-air-a64-mir-dump selects the AArch64 model)");
+    print("                      Repeatable; one value may also list several specs (a:0s,1s,b:0x). Each report shows");
+    print("                      ISA, -O level, function, secret parameters and, per violation, its class and a fix hint;");
+    print("                      the exit code is nonzero on any violation, so one line can gate CI");
+    print("  --ct-check-all      With --file: check every def whose ;; docblock has a ';; ct-check: <i,j,...>' line");
+    print("                      (a ';; ct-declassify' docblock line declassifies that def)");
     print("  --ct-declassify <fn> Allow secret branches in <fn> that only select its returned value (repeatable)");
     print("  --ct-level <a|b|both> Restrict --ct-check to one level (default: both)");
     print("  --ct-leaf <elf>     Decode and audit the machine code of every hand-emitted crypto leaf symbol of a -g");
@@ -220,8 +225,10 @@ pub fn xav_parse_args_loop(args: XaiStrList, cfg: XaiCfgMap) -> (bool, Val) {
             if rem.is_none() {
                 cons(None, "missing value for --ct-check")
             } else {
-                xav_parse_args_loop(tail(rem), map_put(cfg, "ct-specs", xav_append_fast(cfg.get("ct-specs"), vec![head(rem)])))
+                xav_parse_args_loop(tail(rem), map_put(cfg, "ct-specs", xav_append_fast(cfg.get("ct-specs"), xav_ct_split_specs(head(rem)))))
             }
+        } else if (a == "--ct-check-all") {
+            xav_parse_args_loop(rem, map_put(cfg, "ct-all", true))
         } else if (a == "--ct-declassify") {
             if rem.is_none() {
                 cons(None, "missing value for --ct-declassify")
@@ -306,44 +313,165 @@ pub fn xav_run_file_mode(cfg: XaiCfgMap, td: String, t0: Val) -> i64 {
     }
 }
 
-/// Constant-time taint mode: check every --ct-check spec against --air-file, or against the -O1 and -O2 dumps of
-/// --file produced by the compiler; returns exit code 0 only when every check passes.
-// !caps: (!io !fs-ro !exec !try)
-pub fn xav_run_ct_mode(cfg: XaiCfgMap, t0: Val) -> i64 {
-    let specs = cfg.get("ct-specs");
-    let lvl = cfg.get("ct-level");
-    let dc = cfg.get("ct-declass");
-    if (!cfg.get("air-file").is_none()) {
-        if al_truthy(&(xcb_run_dump(cfg.get("air-file"), specs, "dump", lvl, dc, xav_make_rt_tables()))) {
-            0
-        } else {
-            1
-        }
-    } else if cfg.get("file").is_none() {
-        xav_err("--ct-check requires --file <aln> or --air-file <dump>")
-    } else if (!al_truthy(&(xav_file_exists_p(cfg.get("file"))))) {
-        xav_err(concat("source file not found: ", cfg.get("file")))
-    } else if (!al_truthy(&(xav_file_exists_p(cfg.get("compiler"))))) {
-        xav_err(concat("compiler not found: ", cfg.get("compiler")))
+/// Split one --ct-check value into specs: a comma at bracket depth 0 starts a new spec only when the next segment
+/// names a function ("fn:..."), so "f:0s,1s" stays one spec and "f:0s,1s,g:0x" yields two.
+// local
+fn xav_ct_split_specs(s: String) -> XaiStrList {
+    xav_ct_merge_segs(xav_ct_segs(s, 0, 0, 0, None), None)
+}
+
+/// Depth-0 comma segments of s from i (start = current segment start).
+// local
+fn xav_ct_segs(s: String, i: i64, start: i64, depth: i64, acc: XaiStrList) -> XaiStrList {
+    if (i >= s.len()) {
+        reverse(cons((&s[start..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc))
+    } else if (al_at(s, i) == 91) {
+        xav_ct_segs(s, al_wrap((i + 1)), start, al_wrap((depth + 1)), acc)
+    } else if (al_at(s, i) == 93) {
+        xav_ct_segs(s, al_wrap((i + 1)), start, al_wrap((depth - 1)), acc)
+    } else if ((al_at(s, i) == 44) && (depth == 0)) {
+        xav_ct_segs(s, al_wrap((i + 1)), al_wrap((i + 1)), depth, cons((&s[start..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc))
     } else {
-        let td_res = xav_mktemp_dir();
-        if head(td_res).is_none() {
-            xav_err(tail(td_res))
+        xav_ct_segs(s, al_wrap((i + 1)), start, depth, acc)
+    }
+}
+
+/// Rejoin segments: a segment with ':' opens a spec, any other segment continues the open spec's index list.
+// local
+fn xav_ct_merge_segs(segs: XaiStrList, acc: XaiStrList) -> XaiStrList {
+    if segs.is_none() {
+        reverse(acc)
+    } else if (acc.is_none() || (string_find(head(segs), ":", 0) >= 0)) {
+        xav_ct_merge_segs(tail(segs), cons(head(segs), acc))
+    } else {
+        xav_ct_merge_segs(tail(segs), cons(concat(head(acc), ",", head(segs)), tail(acc)))
+    }
+}
+
+/// Name defined by a trimmed source line "(def name ..." / "(def- name ..." (non-generic headers), else nil.
+// local
+fn xav_ct_def_name(ln: String) -> Val {
+    let k = (if al_truthy(&(xav_str_starts_with_p(ln, "(def "))) { 5 } else { (if al_truthy(&(xav_str_starts_with_p(ln, "(def- "))) { 6 } else { -1 }) });
+    if ((k < 0) || (k >= ln.len()) || (al_at(ln, k) == 40)) {
+        None
+    } else {
+        let e = xav_ct_tok_end(ln, k);
+        if (e > k) {
+            (&ln[k..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
         } else {
-            let ok = xcb_run_file(
-                cfg.get("compiler"),
-                cfg.get("file"),
-                tail(td_res),
-                specs,
-                lvl,
-                dc,
-                (cfg.get("arch") == "aarch64")
-            );
-            xav_rm_rf(tail(td_res));
-            if al_truthy(&(ok)) {
-                0
+            None
+        }
+    }
+}
+
+/// End of the symbol token of s starting at i (stops at whitespace or a paren).
+// local
+fn xav_ct_tok_end(s: String, i: i64) -> i64 {
+    if ((i >= s.len()) ||
+        al_truthy(&(xav_is_ws(al_at(s, i)))) ||
+        (al_at(s, i) == 40) ||
+        (al_at(s, i) == 41)) {
+        i
+    } else {
+        xav_ct_tok_end(s, al_wrap((i + 1)))
+    }
+}
+
+/// Scan source lines for ';; ct-check: <indices>' and ';; ct-declassify' docblock lines and attach them to the def that
+/// follows: (values specs declassified-names orphan-line). An annotation whose docblock does not end at a
+/// "(def name" / "(def- name" header is an orphan (orphan-line = its 1-based line, else 0), so it fails closed.
+/// at is the line of the newest pending annotation.
+// local
+fn xav_ct_annots(lines: XaiStrList, no: i64, at: i64, pend: String, dc: bool, specs: XaiStrList, decl: XaiStrList, orph: i64) -> Val {
+    let open_p = (if al_truthy(&(dc)) { dc } else { (pend.len() > 0) });
+    if lines.is_none() {
+        (reverse(specs), decl, (if ((orph == 0) && al_truthy(&(open_p))) { at } else { orph }))
+    } else {
+        let ln = xav_trim(head(lines));
+        let n1 = al_wrap((no + 1));
+        if al_truthy(&(xav_str_starts_with_p(ln, ";; ct-check:"))) {
+            xav_ct_annots(tail(lines), n1, n1, xav_trim((&ln[12..ln.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)), dc, specs, decl, orph)
+        } else if al_truthy(&(xav_str_starts_with_p(ln, ";; ct-declassify"))) {
+            xav_ct_annots(tail(lines), n1, n1, pend, true, specs, decl, orph)
+        } else if al_truthy(&(xav_str_starts_with_p(ln, ";"))) {
+            xav_ct_annots(tail(lines), n1, at, pend, dc, specs, decl, orph)
+        } else {
+            let nm = xav_ct_def_name(ln);
+            xav_ct_annots(tail(lines), n1, 0, "", None, (if (stringp(nm) && (pend.len() > 0)) { cons(concat(nm, ":", pend), specs) } else { specs }), (if (stringp(nm) && al_truthy(&(dc))) { cons(nm, decl) } else { decl }), (if ((orph == 0) && nm.is_none() && al_truthy(&(open_p))) { at } else { orph }))
+        }
+    }
+}
+
+/// Add the --ct-check-all source annotations of --file to the spec and declassify lists: (pair ok-p cfg-or-error).
+// local
+// !caps: (!fs-ro !try)
+fn xav_ct_add_annots(cfg: XaiCfgMap) -> (bool, Val) {
+    let f = cfg.get("file");
+    if (!al_truthy(&(cfg.get("ct-all")))) {
+        cons(true, cfg)
+    } else if (f.is_none() || (!al_truthy(&(xav_file_exists_p(f))))) {
+        cons(None, "--ct-check-all requires an existing --file <aln>")
+    } else {
+        let (specs, decl, orph) = xav_ct_annots(xav_split_lines(read_file(f)), 0, 0, "", None, None, None, 0);
+        if (orph > 0) {
+            cons(
+                None,
+                concat("--ct-check-all: ", f, ":", orph.to_string(), ": ct-check / ct-declassify annotation is not attached to a ", "(def name ...) or (def- name ...) header (the docblock must end directly above it)")
+            )
+        } else if specs.is_none() {
+            cons(None, concat("--ct-check-all: no ';; ct-check: <i,j,...>' docblock annotations in ", f))
+        } else {
+            cons(
+                true,
+                map_put(map_put(cfg, "ct-specs", xav_append_fast(cfg.get("ct-specs"), specs)), "ct-declass", xav_append_fast(decl, cfg.get("ct-declass")))
+            )
+        }
+    }
+}
+
+/// Final CI verdict line over all reports: "CT-CHECK SUMMARY PASS|FAIL: ..." naming the ISA, -O levels and CT levels.
+// local
+// !caps: !io
+fn xav_ct_summary(r: (i64, i64), isa: String, opts: String, lvl: String) -> i64 {
+    let n = al_wrap((r.0 + r.1));
+    let lv = (if (lvl == "a") { "Level A AIR-L" } else { (if (lvl == "b") { "Level B post-RA MIR" } else { "Level A AIR-L + Level B post-RA MIR" }) });
+    print(concat("CT-CHECK SUMMARY ", (if (r.1 == 0) { "PASS" } else { "FAIL" }), ": ", r.0.to_string(), " of ", n.to_string(), " checks passed, ", r.1.to_string(), " failed (isa=", isa, ", ", opts, ", ", lv, ")"));
+    if (r.1 == 0) {
+        0
+    } else {
+        1
+    }
+}
+
+/// Constant-time taint mode: check every --ct-check spec (and --ct-check-all annotation) against --air-file, or against
+/// the -O1 and -O2 dumps of --file produced by the compiler; prints a summary and exits 0 only when every check passes.
+// !caps: (!io !fs-ro !exec !try)
+pub fn xav_run_ct_mode(cfg0: XaiCfgMap, t0: Val) -> i64 {
+    let ar = xav_ct_add_annots(cfg0);
+    if head(ar).is_none() {
+        xav_err(tail(ar))
+    } else {
+        let cfg = tail(ar);
+        let specs = cfg.get("ct-specs");
+        let lvl = cfg.get("ct-level");
+        let dc = cfg.get("ct-declass");
+        let isa = (if (cfg.get("arch") == "aarch64") { "aarch64" } else { "x86-64" });
+        if (!cfg.get("air-file").is_none()) {
+            xav_ct_summary(xcb_run_dump(cfg.get("air-file"), specs, "dump", lvl, dc, xav_make_rt_tables()), "from dump", "dump", lvl)
+        } else if cfg.get("file").is_none() {
+            xav_err("--ct-check requires --file <aln> or --air-file <dump>")
+        } else if (!al_truthy(&(xav_file_exists_p(cfg.get("file"))))) {
+            xav_err(concat("source file not found: ", cfg.get("file")))
+        } else if (!al_truthy(&(xav_file_exists_p(cfg.get("compiler"))))) {
+            xav_err(concat("compiler not found: ", cfg.get("compiler")))
+        } else {
+            let td_res = xav_mktemp_dir();
+            if head(td_res).is_none() {
+                xav_err(tail(td_res))
             } else {
-                1
+                let r = xcb_run_file(cfg.get("compiler"), cfg.get("file"), tail(td_res), specs, lvl, dc, (isa == "aarch64"));
+                xav_rm_rf(tail(td_res));
+                xav_ct_summary(r, isa, "-O1 and -O2", lvl)
             }
         }
     }
@@ -363,7 +491,8 @@ fn xav_run_elf_mir_mode(cfg: XaiCfgMap, t0: Val) -> i64 {
         al_truthy(&(cfg.get("self-test"))) ||
         al_truthy(&(cfg.get("ct-leaf"))) ||
         al_truthy(&(cfg.get("ct-leaf-hex"))) ||
-        al_truthy(&(cfg.get("ct-specs")))) {
+        al_truthy(&(cfg.get("ct-specs"))) ||
+        al_truthy(&(cfg.get("ct-all")))) {
         xav_err("--verify-elf-mir requires --air-file <x86-64 MIR dump> and no other verifier mode")
     } else if (!al_truthy(&(xav_executable_p(comp)))) {
         xav_err(concat("encoder compiler not executable: ", comp))
@@ -403,7 +532,7 @@ pub fn xa_cli_main() -> Val {
                 cfg.get("arch"),
                 (if cfg.get("leaves").is_none() { None } else { head(cfg.get("leaves")) })
             ), "ct-leaf-hex")
-        } else if (!cfg.get("ct-specs").is_none()) {
+        } else if (al_truthy(&(cfg.get("ct-all"))) || (!cfg.get("ct-specs").is_none())) {
             xav_run_ct_mode(cfg, t0)
         } else if (!cfg.get("air-file").is_none()) {
             let ap = cfg.get("air-file");

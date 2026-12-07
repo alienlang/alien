@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 14 fns, 0 structs | 8 effectful]
+// [Alien pure view (go) | 22 fns, 0 structs | 10 effectful]
 // effects: sys-exec=1
 package alien
 
@@ -10,6 +10,7 @@ type AlPair struct {
 
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -197,6 +198,11 @@ func xavPrintHelp() any {
 	print("                      Two-level constant-time taint check of <fn> with secret parameters i,j,... over")
 	print("                      AIR-L (Level A) and post-RA x86-64 or AArch64 (--arch aarch64) MIR (Level B) of --file")
 	print("                      (-O1 and -O2) or --air-file (an xa-air-a64-mir-dump selects the AArch64 model)")
+	print("                      Repeatable; one value may also list several specs (a:0s,1s,b:0x). Each report shows")
+	print("                      ISA, -O level, function, secret parameters and, per violation, its class and a fix hint;")
+	print("                      the exit code is nonzero on any violation, so one line can gate CI")
+	print("  --ct-check-all      With --file: check every def whose ;; docblock has a ';; ct-check: <i,j,...>' line")
+	print("                      (a ';; ct-declassify' docblock line declassifies that def)")
 	print("  --ct-declassify <fn> Allow secret branches in <fn> that only select its returned value (repeatable)")
 	print("  --ct-level <a|b|both> Restrict --ct-check to one level (default: both)")
 	print("  --ct-leaf <elf>     Decode and audit the machine code of every hand-emitted crypto leaf symbol of a -g")
@@ -375,9 +381,11 @@ func xavParseArgsLoop(args XaiStrList, cfg XaiCfgMap) struct{ Head bool; Tail an
 			} else {
 				return xavParseArgsLoop(
 					alTail(rem),
-					alPut(cfg, "ct-specs", xavAppendFast(alGet(cfg, "ct-specs"), []any{alHead(rem)})),
+					alPut(cfg, "ct-specs", xavAppendFast(alGet(cfg, "ct-specs"), xavCtSplitSpecs(alHead(rem)))),
 				)
 			}
+		} else if alEqual(a, "--ct-check-all") {
+			return xavParseArgsLoop(rem, alPut(cfg, "ct-all", true))
 		} else if alEqual(a, "--ct-declassify") {
 			if (rem == nil) {
 				return struct{ Head bool; Tail any }{Head: nil, Tail: "missing value for --ct-declassify"}
@@ -474,44 +482,194 @@ func xavRunFileMode(cfg XaiCfgMap, td string, t0 any) int64 {
 	}
 }
 
-// Constant-time taint mode: check every --ct-check spec against --air-file, or against the -O1 and -O2 dumps of
-// --file produced by the compiler; returns exit code 0 only when every check passes.
-// !caps: (!io !fs-ro !exec !try)
-func xavRunCtMode(cfg XaiCfgMap, t0 any) int64 {
-	specs := alGet(cfg, "ct-specs")
-	lvl := alGet(cfg, "ct-level")
-	dc := alGet(cfg, "ct-declass")
-	if (!(alGet(cfg, "air-file") == nil)) {
-		if alTruthy(xcbRunDump(alGet(cfg, "air-file"), specs, "dump", lvl, dc, xavMakeRtTables())) {
-			return 0
-		} else {
-			return 1
-		}
-	} else if (alGet(cfg, "file") == nil) {
-		return xavErr("--ct-check requires --file <aln> or --air-file <dump>")
-	} else if (!(alTruthy(xavFileExistsP(alGet(cfg, "file"))))) {
-		return xavErr(alCat("source file not found: ", alGet(cfg, "file")))
-	} else if (!(alTruthy(xavFileExistsP(alGet(cfg, "compiler"))))) {
-		return xavErr(alCat("compiler not found: ", alGet(cfg, "compiler")))
+// Split one --ct-check value into specs: a comma at bracket depth 0 starts a new spec only when the next segment
+// names a function ("fn:..."), so "f:0s,1s" stays one spec and "f:0s,1s,g:0x" yields two.
+// local
+func xavCtSplitSpecs(s string) XaiStrList {
+	return xavCtMergeSegs(xavCtSegs(s, 0, 0, 0, nil), nil)
+}
+
+// Depth-0 comma segments of s from i (start = current segment start).
+// local
+func xavCtSegs(s string, i int64, start int64, depth int64, acc XaiStrList) XaiStrList {
+	if (i >= alLen(s)) {
+		return reverse(alCons(alSub(s, start, i), acc))
+	} else if (alAt(s, i) == 91) {
+		return xavCtSegs(s, alWrap((i + 1)), start, alWrap((depth + 1)), acc)
+	} else if (alAt(s, i) == 93) {
+		return xavCtSegs(s, alWrap((i + 1)), start, alWrap((depth - 1)), acc)
+	} else if ((alAt(s, i) == 44) && (depth == 0)) {
+		return xavCtSegs(s, alWrap((i + 1)), alWrap((i + 1)), depth, alCons(alSub(s, start, i), acc))
 	} else {
-		tdRes := xavMktempDir()
-		if (alHead(tdRes) == nil) {
-			return xavErr(alTail(tdRes))
+		return xavCtSegs(s, alWrap((i + 1)), start, depth, acc)
+	}
+}
+
+// Rejoin segments: a segment with ':' opens a spec, any other segment continues the open spec's index list.
+// local
+func xavCtMergeSegs(segs XaiStrList, acc XaiStrList) XaiStrList {
+	if (segs == nil) {
+		return reverse(acc)
+	} else if ((acc == nil) || (stringFind(alHead(segs), ":", 0) >= 0)) {
+		return xavCtMergeSegs(alTail(segs), alCons(alHead(segs), acc))
+	} else {
+		return xavCtMergeSegs(alTail(segs), alCons(alCat(alHead(acc), ",", alHead(segs)), alTail(acc)))
+	}
+}
+
+// Name defined by a trimmed source line "(def name ..." / "(def- name ..." (non-generic headers), else nil.
+// local
+func xavCtDefName(ln string) any {
+	k := func() any {
+		if alTruthy(xavStrStartsWithP(ln, "(def ")) {
+			return 5
+		} else if alTruthy(xavStrStartsWithP(ln, "(def- ")) {
+			return 6
 		} else {
-			ok := xcbRunFile(
-				alGet(cfg, "compiler"),
-				alGet(cfg, "file"),
-				alTail(tdRes),
-				specs,
-				lvl,
-				dc,
-				alEqual(alGet(cfg, "arch"), "aarch64"),
+			return -1
+		}
+	}()
+	if ((k < 0) || (k >= alLen(ln)) || (alAt(ln, k) == 40)) {
+		return nil
+	} else {
+		e := xavCtTokEnd(ln, k)
+		if (e > k) {
+			return alSub(ln, k, e)
+		} else {
+			return nil
+		}
+	}
+}
+
+// End of the symbol token of s starting at i (stops at whitespace or a paren).
+// local
+func xavCtTokEnd(s string, i int64) int64 {
+	if ((i >= alLen(s)) || alTruthy(xavIsWs(alAt(s, i))) || (alAt(s, i) == 40) || (alAt(s, i) == 41)) {
+		return i
+	} else {
+		return xavCtTokEnd(s, alWrap((i + 1)))
+	}
+}
+
+// Scan source lines for ';; ct-check: <indices>' and ';; ct-declassify' docblock lines and attach them to the def that
+// follows: (values specs declassified-names orphan-line). An annotation whose docblock does not end at a
+// "(def name" / "(def- name" header is an orphan (orphan-line = its 1-based line, else 0), so it fails closed.
+// at is the line of the newest pending annotation.
+// local
+func xavCtAnnots(lines XaiStrList, no int64, at int64, pend string, dc bool, specs XaiStrList, decl XaiStrList, orph int64) (any, any, any) {
+	openP := alOr(dc, func() any { return (alLen(pend) > 0) })
+	if (lines == nil) {
+		return reverse(specs), decl, func() any { if ((orph == 0) && alTruthy(openP)) { return at }; return orph }()
+	} else {
+		ln := xavTrim(alHead(lines))
+		n1 := alWrap((no + 1))
+		if alTruthy(xavStrStartsWithP(ln, ";; ct-check:")) {
+			return xavCtAnnots(alTail(lines), n1, n1, xavTrim(alSub(ln, 12, alLen(ln))), dc, specs, decl, orph)
+		} else if alTruthy(xavStrStartsWithP(ln, ";; ct-declassify")) {
+			return xavCtAnnots(alTail(lines), n1, n1, pend, true, specs, decl, orph)
+		} else if alTruthy(xavStrStartsWithP(ln, ";")) {
+			return xavCtAnnots(alTail(lines), n1, at, pend, dc, specs, decl, orph)
+		} else {
+			nm := xavCtDefName(ln)
+			return xavCtAnnots(
+				alTail(lines),
+				n1,
+				0,
+				"",
+				nil,
+				func() any { if (stringp(nm) && (alLen(pend) > 0)) { return alCons(alCat(nm, ":", pend), specs) }; return specs }(),
+				func() any { if (stringp(nm) && alTruthy(dc)) { return alCons(nm, decl) }; return decl }(),
+				func() any { if ((orph == 0) && (nm == nil) && alTruthy(openP)) { return at }; return orph }(),
 			)
-			xavRmRf(alTail(tdRes))
-			if alTruthy(ok) {
-				return 0
+		}
+	}
+}
+
+// Add the --ct-check-all source annotations of --file to the spec and declassify lists: (pair ok-p cfg-or-error).
+// local
+// !caps: (!fs-ro !try)
+func xavCtAddAnnots(cfg XaiCfgMap) struct{ Head bool; Tail any } {
+	f := alGet(cfg, "file")
+	if (!(alTruthy(alGet(cfg, "ct-all")))) {
+		return struct{ Head bool; Tail any }{Head: true, Tail: cfg}
+	} else if ((f == nil) || (!alTruthy(xavFileExistsP(f)))) {
+		return struct{ Head bool; Tail any }{Head: nil, Tail: "--ct-check-all requires an existing --file <aln>"}
+	} else {
+		specs, decl, orph := xavCtAnnots(xavSplitLines(readFile(f)), 0, 0, "", nil, nil, nil, 0)
+		if (orph > 0) {
+			return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("--ct-check-all: ", f, ":", alStr(orph), ": ct-check / ct-declassify annotation is not attached to a ", "(def name ...) or (def- name ...) header (the docblock must end directly above it)")}
+		} else if (specs == nil) {
+			return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("--ct-check-all: no ';; ct-check: <i,j,...>' docblock annotations in ", f)}
+		} else {
+			return struct{ Head bool; Tail any }{Head: true, Tail: alPut(alPut(cfg, "ct-specs", xavAppendFast(alGet(cfg, "ct-specs"), specs)), "ct-declass", xavAppendFast(decl, alGet(cfg, "ct-declass")))}
+		}
+	}
+}
+
+// Final CI verdict line over all reports: "CT-CHECK SUMMARY PASS|FAIL: ..." naming the ISA, -O levels and CT levels.
+// local
+// !caps: !io
+func xavCtSummary(r struct{ Head int64; Tail int64 }, isa string, opts string, lvl string) int64 {
+	n := alWrap((r.Head + r.Tail))
+	lv := func() any {
+		if alEqual(lvl, "a") {
+			return "Level A AIR-L"
+		} else if alEqual(lvl, "b") {
+			return "Level B post-RA MIR"
+		} else {
+			return "Level A AIR-L + Level B post-RA MIR"
+		}
+	}()
+	print(alCat("CT-CHECK SUMMARY ", func() any { if (r.Tail == 0) { return "PASS" }; return "FAIL" }(), ": ", alStr(r.Head), " of ", alStr(n), " checks passed, ", alStr(r.Tail), " failed (isa=", isa, ", ", opts, ", ", lv, ")"))
+	if (r.Tail == 0) {
+		return 0
+	} else {
+		return 1
+	}
+}
+
+// Constant-time taint mode: check every --ct-check spec (and --ct-check-all annotation) against --air-file, or against
+// the -O1 and -O2 dumps of --file produced by the compiler; prints a summary and exits 0 only when every check passes.
+// !caps: (!io !fs-ro !exec !try)
+func xavRunCtMode(cfg0 XaiCfgMap, t0 any) int64 {
+	ar := xavCtAddAnnots(cfg0)
+	if (alHead(ar) == nil) {
+		return xavErr(alTail(ar))
+	} else {
+		cfg := alTail(ar)
+		specs := alGet(cfg, "ct-specs")
+		lvl := alGet(cfg, "ct-level")
+		dc := alGet(cfg, "ct-declass")
+		isa := func() any { if alEqual(alGet(cfg, "arch"), "aarch64") { return "aarch64" }; return "x86-64" }()
+		if (!(alGet(cfg, "air-file") == nil)) {
+			return xavCtSummary(
+				xcbRunDump(alGet(cfg, "air-file"), specs, "dump", lvl, dc, xavMakeRtTables()),
+				"from dump",
+				"dump",
+				lvl,
+			)
+		} else if (alGet(cfg, "file") == nil) {
+			return xavErr("--ct-check requires --file <aln> or --air-file <dump>")
+		} else if (!(alTruthy(xavFileExistsP(alGet(cfg, "file"))))) {
+			return xavErr(alCat("source file not found: ", alGet(cfg, "file")))
+		} else if (!(alTruthy(xavFileExistsP(alGet(cfg, "compiler"))))) {
+			return xavErr(alCat("compiler not found: ", alGet(cfg, "compiler")))
+		} else {
+			tdRes := xavMktempDir()
+			if (alHead(tdRes) == nil) {
+				return xavErr(alTail(tdRes))
 			} else {
-				return 1
+				r := xcbRunFile(
+					alGet(cfg, "compiler"),
+					alGet(cfg, "file"),
+					alTail(tdRes),
+					specs,
+					lvl,
+					dc,
+					alEqual(isa, "aarch64"),
+				)
+				xavRmRf(alTail(tdRes))
+				return xavCtSummary(r, isa, "-O1 and -O2", lvl)
 			}
 		}
 	}
@@ -531,7 +689,8 @@ func xavRunElfMirMode(cfg XaiCfgMap, t0 any) int64 {
 		alTruthy(alGet(cfg, "self-test")) ||
 		alTruthy(alGet(cfg, "ct-leaf")) ||
 		alTruthy(alGet(cfg, "ct-leaf-hex")) ||
-		alTruthy(alGet(cfg, "ct-specs"))) {
+		alTruthy(alGet(cfg, "ct-specs")) ||
+		alTruthy(alGet(cfg, "ct-all"))) {
 		return xavErr("--verify-elf-mir requires --air-file <x86-64 MIR dump> and no other verifier mode")
 	} else if (!alTruthy(xavExecutableP(comp))) {
 		return xavErr(alCat("encoder compiler not executable: ", comp))
@@ -586,7 +745,7 @@ func xaCliMain() any {
 				),
 				"ct-leaf-hex",
 			)
-		} else if (!(alGet(cfg, "ct-specs") == nil)) {
+		} else if (alTruthy(alGet(cfg, "ct-all")) || (!(alGet(cfg, "ct-specs") == nil))) {
 			return xavRunCtMode(cfg, t0)
 		} else if (!(alGet(cfg, "air-file") == nil)) {
 			ap := alGet(cfg, "air-file")

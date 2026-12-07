@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 128 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 133 fns, 0 structs | 3 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -220,7 +220,12 @@ pub fn xcb_ser(st: Val) -> String {
 
 /// Location string for violation messages.
 pub fn xcb_where(c: XaiCfgMap, idx: i64) -> String {
-    concat("[B] ", c.get("fnname"), " (", c.get("fn"), "): inst ", idx.to_string())
+    let iv = c.get("iv");
+    concat("[B] ", c.get("fnname"), " (", c.get("fn"), "): inst ", idx.to_string(), if (vecp(iv) && (idx >= 0) && (idx < iv.len())) {
+        concat(" ", (al_at(iv, idx)).to_string())
+    } else {
+        ""
+    })
 }
 
 /// Canonical condition-code name (aliases folded).
@@ -2254,14 +2259,16 @@ pub fn xcb_split_dump(form: Val) -> Val {
     }
 }
 
-/// Check one spec against one parsed dump at the requested levels: (values ok-p report-lines).
+/// Check one spec against one parsed dump at the requested levels: (values ok-p report-lines). The header keeps the
+/// stable "CT-CHECK PASS|FAIL [tag] spec levelA=.. levelB=.." prefix and appends the ISA, optimization level, resolved
+/// function and secret parameters; every violation is followed by its class and a one-line remediation hint.
 pub fn xcb_check_form(form: Val, spec: String, tag: String, level: String, declass: Vec<Val>, rt_tbls: Vec<Val>) -> Val {
     let (oks, fname, idxs, ovr, serr) = xct_parse_spec(spec);
     let (okd, lmod, mir, derr, arch) = xcb_split_dump(form);
     if oks.is_none() {
-        (None, vec![serr])
+        (None, vec![concat("CT-CHECK FAIL [", tag, "] ", spec, " error: ", serr)])
     } else if okd.is_none() {
-        (None, vec![derr])
+        (None, vec![concat("CT-CHECK FAIL [", tag, "] ", spec, " error: ", derr)])
     } else if al_truthy(&(xcb_level_missing(level, lmod, mir))) {
         (None, vec![concat("CT-CHECK FAIL [", tag, "] ", spec, " ", xcb_level_missing(level, lmod, mir))])
     } else {
@@ -2276,22 +2283,75 @@ pub fn xcb_check_form(form: Val, spec: String, tag: String, level: String, decla
     (true, "skipped", None)
 };
         let ok = (if al_truthy(&(oka)) { okb } else { None });
-        let head_2 = concat("CT-CHECK ", (if al_truthy(&(ok)) { "PASS" } else { "FAIL" }), " [", tag, "] ", spec, " levelA=", (if (!(msga == "skipped")) { (if al_truthy(&(oka)) { "pass" } else { "fail" }) } else { "skipped" }), " levelB=", (if (!(msgb == "skipped")) { (if al_truthy(&(okb)) { "pass" } else { "fail" }) } else { "skipped" }));
+        let head_2 = concat("CT-CHECK ", (if al_truthy(&(ok)) { "PASS" } else { "FAIL" }), " [", tag, "] ", spec, " levelA=", (if (!(msga == "skipped")) { (if al_truthy(&(oka)) { "pass" } else { "fail" }) } else { "skipped" }), " levelB=", (if (!(msgb == "skipped")) { (if al_truthy(&(okb)) { "pass" } else { "fail" }) } else { "skipped" }), " isa=", (if mir.is_none() { "none" } else { (if (arch == "a64") { "aarch64" } else { "x86-64" }) }), " opt=", xcb_opt_of(tag), " fn=", (if stringp(namea) { namea } else { fname }), " secret=", xcb_secret_desc(idxs, ovr));
         (ok, cons(
             head_2,
             xav_append_fast(
-                if (oka.is_none() && va.is_none()) {
-                    vec![concat("  error: ", msga)]
-                } else {
-                    xcb_viol_lines(va)
-                },
-                if (okb.is_none() && vb.is_none()) {
-                    vec![concat("  error: ", msgb)]
-                } else {
-                    xcb_viol_lines(vb)
-                }
+                xav_append_fast(
+                    if (oka.is_none() && va.is_none()) {
+                        vec![concat("  error: ", msga)]
+                    } else {
+                        xcb_viol_lines(va)
+                    },
+                    if (okb.is_none() && vb.is_none()) {
+                        vec![concat("  error: ", msgb)]
+                    } else {
+                        xcb_viol_lines(vb)
+                    }
+                ),
+                (if al_truthy(&(ok)) { None } else { xcb_kind_note(idxs, ovr) })
             )
         ))
+    }
+}
+
+/// Optimization level named by a report tag: "O1" / "a64-O2" -> "-O1" / "-O2", anything else verbatim.
+pub fn xcb_opt_of(tag: String) -> String {
+    if al_truthy(&(xav_str_contains_p(tag, "O1"))) {
+        "-O1"
+    } else if al_truthy(&(xav_str_contains_p(tag, "O2"))) {
+        "-O2"
+    } else {
+        tag
+    }
+}
+
+/// Secret parameter positions with their declared kinds, e.g. "#0:str,#2:fix" ("auto" = inferred, "struct" = field list).
+pub fn xcb_secret_desc(idxs: Vec<Val>, ovr: XctAmap) -> String {
+    if idxs.is_none() {
+        "none"
+    } else {
+        string_join(
+            reverse(
+                xav_list_fold(
+                    (|acc: XaiStrList, i: i64| -> XaiStrList {
+                        let k = ovr.get(i);
+                        cons(
+                            concat("#", i.to_string(), ":", (if k.is_none() { "auto" } else { (if stringp(k) { k } else { "struct" }) })),
+                            acc
+                        )
+                    }),
+                    None,
+                    idxs
+                )
+            ),
+            ","
+        )
+    }
+}
+
+/// Note for a failing report whose secret parameters carry no kind suffix: a dynamic type guard on such a parameter is
+/// itself checked as a secret branch.
+pub fn xcb_kind_note(idxs: Vec<Val>, ovr: XctAmap) -> XaiStrList {
+    if al_truthy(&(xav_list_any_p(
+        (|i: i64| -> bool {
+            ovr.get(i).is_none()
+        }),
+        idxs
+    ))) {
+        vec!["  note: a secret index without a kind suffix keeps its dynamic type guard; declare x (fixnum), s (string), v/n (i64-vec) or [..] (struct) when the type is fixed"]
+    } else {
+        None
     }
 }
 
@@ -2308,12 +2368,13 @@ pub fn xcb_level_missing(level: String, lmod: Val, mir: Val) -> Val {
     }
 }
 
-/// Indent violation strings for the report.
+/// Report lines of violations: each "  violation: <msg>" line is followed by its class and remediation hint.
 pub fn xcb_viol_lines(vs: Vec<Val>) -> XaiStrList {
     reverse(
         xav_list_fold(
             (|acc: Vec<Val>, v| -> Vec<Val> {
-                cons(concat("  violation: ", v), acc)
+                let (cls, hint) = xcb_viol_class(v);
+                cons(concat("    class: ", cls, "; hint: ", hint), cons(concat("  violation: ", v), acc))
             }),
             None,
             vs
@@ -2321,13 +2382,58 @@ pub fn xcb_viol_lines(vs: Vec<Val>) -> XaiStrList {
     )
 }
 
-/// Run every spec against one dump file; prints the report and returns t when all pass.
+/// True when msg contains any of the needles.
+pub fn xcb_has_any(msg: String, needles: XaiStrList) -> bool {
+    xav_list_any_p(
+        (|n: String| -> bool {
+            xav_str_contains_p(msg, n)
+        }),
+        needles
+    )
+}
+
+/// Violation class and one-line remediation hint of a violation message: (values class hint). Order matters: the
+/// more specific sinks are tested before the generic branch and memory patterns.
+pub fn xcb_viol_class(m: String) -> Val {
+    if al_truthy(&(xcb_has_any(m, vec!["floating-point"]))) {
+        ("secret floating-point operand", "keep secrets in integer limbs; floating-point latency can depend on the data")
+    } else if al_truthy(&(xcb_has_any(m, vec!["variable shift"]))) {
+        ("secret variable shift", "shift by public amounts only, or compute every candidate shift and mask-select the result")
+    } else if al_truthy(&(xcb_has_any(m, vec!["variable-latency"]))) {
+        ("secret division", "avoid div/rem on secrets: use Barrett/Montgomery reduction or multiply by a public precomputed inverse")
+    } else if al_truthy(&(xcb_has_any(m, vec!["allocation size", "capacity", "length passed to", "allocation length"]))) {
+        ("secret alloc length", "allocate a public (maximum) length and mask the payload; lengths must not depend on secrets")
+    } else if al_truthy(&(xcb_has_any(m, vec!["secret branch", "secret switch", "secret target register"]))) {
+        ("secret branch", concat("replace the secret branch with a masked select (fxand/fxxor with a 0/-1 mask) or compare with bytes-ct-eq / ct-eq;", " if it only builds the returned verdict, pass --ct-declassify <fn>"))
+    } else if al_truthy(&(xcb_has_any(m, vec![
+        "secret index",
+        "secret base address",
+        "secret address offset",
+        "table lookup",
+        "secret pointer",
+        "pointer passed to"
+    ]))) {
+        ("secret memory index", "scan the whole table and mask-select the entry instead of indexing memory with a secret")
+    } else if al_truthy(&(xcb_has_any(m, vec!["passed to trap"]))) {
+        ("secret type-guard trap", "declare the secret parameter's kind in the spec (x, s, v, n or [..]) so its type guard is proven")
+    } else if al_truthy(&(xcb_has_any(m, vec!["unaudited runtime helper", "non-CT-summarized"]))) {
+        ("unaudited call", "pass only public values to this builtin or helper, or use a constant-time alternative")
+    } else if al_truthy(&(xcb_has_any(m, vec!["thread control block"]))) {
+        ("secret runtime-state store", "keep secrets out of runtime thread state; return them as ordinary values")
+    } else if al_truthy(&(xcb_has_any(m, vec!["fail closed", "unmodeled", "malformed", "unknown", "mismatch", "not found", "converge"]))) {
+        ("unmodeled (fail closed)", "the verifier cannot model this code; simplify it or check a smaller function")
+    } else {
+        ("constant-time violation", "remove the dependency of timing on secret data")
+    }
+}
+
+/// Run every spec against one dump file; prints the report and returns (pair passed failed) report counts.
 // !caps: (!io !fs-ro !try)
 pub fn xcb_run_dump(path: String, specs: Vec<Val>, tag: String, level: String, declass: Vec<Val>, rt_tbls: Vec<Val>) -> Val {
     let (ok, form, err) = xcb_read_dump(path);
     if ok.is_none() {
         print(concat("CT-CHECK FAIL [", tag, "] ", err));
-        None
+        cons(0, 1)
     } else {
         xav_list_fold(
             (|acc, spec| {
@@ -2340,15 +2446,19 @@ pub fn xcb_run_dump(path: String, specs: Vec<Val>, tag: String, level: String, d
                     None,
                     lines
                 );
-                (if al_truthy(&(acc)) { okc } else { None })
+                if al_truthy(&(okc)) {
+                    cons(al_wrap((head(acc) + 1)), tail(acc))
+                } else {
+                    cons(head(acc), al_wrap((tail(acc) + 1)))
+                }
             }),
-            true,
+            cons(0, 0),
             specs
         )
     }
 }
 
-/// CT mode over a source file: dump -O1 and -O2 AIR-L/MIR with the compiler, then check both. Returns t on pass.
+/// CT mode over a source file: dump -O1 and -O2 AIR-L/MIR with the compiler, then check both: (pair passed failed).
 /// With a64-p the dumps carry post-RA AArch64 MIR and the report tags are a64-O1 / a64-O2.
 // !caps: (!io !fs-ro !exec !try)
 pub fn xcb_run_file(comp: String, src: String, td: String, specs: Vec<Val>, level: String, declass: Vec<Val>, a64_p: bool) -> Val {
@@ -2372,7 +2482,7 @@ pub fn xcb_run_file(comp: String, src: String, td: String, specs: Vec<Val>, leve
 );
     if ok1.is_none() {
         print(concat("CT-CHECK FAIL [", t1, "] ", m1));
-        None
+        cons(0, 1)
     } else {
         let (ok2, m2) = xav_run_cmd(
     vec![
@@ -2388,11 +2498,11 @@ pub fn xcb_run_file(comp: String, src: String, td: String, specs: Vec<Val>, leve
 );
         if ok2.is_none() {
             print(concat("CT-CHECK FAIL [", t2, "] ", m2));
-            None
+            cons(0, 1)
         } else {
             let r1 = xcb_run_dump(p1, specs, t1, level, declass, rt_tbls);
             let r2 = xcb_run_dump(p2, specs, t2, level, declass, rt_tbls);
-            (if al_truthy(&(r1)) { r2 } else { None })
+            cons(al_wrap((head(r1) + head(r2))), al_wrap((tail(r1) + tail(r2))))
         }
     }
 }

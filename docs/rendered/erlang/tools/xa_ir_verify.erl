@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 14 fns, 0 structs | 8 effectful]
+% [Alien pure view (erlang) | 22 fns, 0 structs | 10 effectful]
 % effects: sys-exec=1
 -module(alien_mod).
 -export([xav_self_test_usage/0, xav_print_help/0, xav_last_slash/2, xav_self_dir/0, xav_default_path/2, xav_fill_defaults/1, xav_default_cfg/0, xav_parse_pos_int_loop/4, xav_parse_args_loop/2, xav_finish/4, xav_run_file_mode/3, xav_run_ct_mode/2, xa_cli_main/0]).
@@ -27,6 +27,11 @@ xav_print_help() ->
     print("                      Two-level constant-time taint check of <fn> with secret parameters i,j,... over"),
     print("                      AIR-L (Level A) and post-RA x86-64 or AArch64 (--arch aarch64) MIR (Level B) of --file"),
     print("                      (-O1 and -O2) or --air-file (an xa-air-a64-mir-dump selects the AArch64 model)"),
+    print("                      Repeatable; one value may also list several specs (a:0s,1s,b:0x). Each report shows"),
+    print("                      ISA, -O level, function, secret parameters and, per violation, its class and a fix hint;"),
+    print("                      the exit code is nonzero on any violation, so one line can gate CI"),
+    print("  --ct-check-all      With --file: check every def whose ;; docblock has a ';; ct-check: <i,j,...>' line"),
+    print("                      (a ';; ct-declassify' docblock line declassifies that def)"),
     print("  --ct-declassify <fn> Allow secret branches in <fn> that only select its returned value (repeatable)"),
     print("  --ct-level <a|b|both> Restrict --ct-check to one level (default: both)"),
     print("  --ct-leaf <elf>     Decode and audit the machine code of every hand-emitted crypto leaf symbol of a -g"),
@@ -203,49 +208,52 @@ xav_parse_args_loop(Args, Cfg) ->
                                                                     false ->
                                                                         xav_parse_args_loop(
                                                                             al_cdr(Rem),
-                                                                            al_put(Cfg, "ct-specs", xav_append_fast(maps:get("ct-specs", Cfg, nil), [al_car(Rem)]))
+                                                                            al_put(Cfg, "ct-specs", xav_append_fast(maps:get("ct-specs", Cfg, nil), xav_ct_split_specs(al_car(Rem))))
                                                                         )
                                                                 end;
-                                                                false -> case (A =:= "--ct-declassify") of
-                                                                    true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                                        true -> al_cons(nil, "missing value for --ct-declassify");
-                                                                        false ->
-                                                                            xav_parse_args_loop(
-                                                                                al_cdr(Rem),
-                                                                                al_put(Cfg, "ct-declass", al_cons(al_car(Rem), maps:get("ct-declass", Cfg, nil)))
-                                                                            )
-                                                                    end;
-                                                                    false -> case (A =:= "--ct-level") of
-                                                                        true -> case ((Rem =:= nil orelse Rem =:= []) orelse
-                                                                            (not ((al_car(Rem) =:= "a") orelse (al_car(Rem) =:= "b") orelse (al_car(Rem) =:= "both")))) of
-                                                                            true -> al_cons(nil, "invalid --ct-level value (expected a, b or both)");
-                                                                            false -> xav_parse_args_loop(al_cdr(Rem), al_put(Cfg, "ct-level", al_car(Rem)))
+                                                                false -> case (A =:= "--ct-check-all") of
+                                                                    true -> xav_parse_args_loop(Rem, al_put(Cfg, "ct-all", true));
+                                                                    false -> case (A =:= "--ct-declassify") of
+                                                                        true -> case (Rem =:= nil orelse Rem =:= []) of
+                                                                            true -> al_cons(nil, "missing value for --ct-declassify");
+                                                                            false ->
+                                                                                xav_parse_args_loop(
+                                                                                    al_cdr(Rem),
+                                                                                    al_put(Cfg, "ct-declass", al_cons(al_car(Rem), maps:get("ct-declass", Cfg, nil)))
+                                                                                )
                                                                         end;
-                                                                        false -> case (A =:= "--ct-leaf") of
-                                                                            true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                                                true -> al_cons(nil, "missing value for --ct-leaf");
-                                                                                false -> xav_parse_args_loop(al_cdr(Rem), al_put(Cfg, "ct-leaf", al_car(Rem)))
+                                                                        false -> case (A =:= "--ct-level") of
+                                                                            true -> case ((Rem =:= nil orelse Rem =:= []) orelse
+                                                                                (not ((al_car(Rem) =:= "a") orelse (al_car(Rem) =:= "b") orelse (al_car(Rem) =:= "both")))) of
+                                                                                true -> al_cons(nil, "invalid --ct-level value (expected a, b or both)");
+                                                                                false -> xav_parse_args_loop(al_cdr(Rem), al_put(Cfg, "ct-level", al_car(Rem)))
                                                                             end;
-                                                                            false -> case (A =:= "--ct-leaf-hex") of
+                                                                            false -> case (A =:= "--ct-leaf") of
                                                                                 true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                                                    true -> al_cons(nil, "missing value for --ct-leaf-hex");
-                                                                                    false -> xav_parse_args_loop(al_cdr(Rem), al_put(Cfg, "ct-leaf-hex", al_car(Rem)))
+                                                                                    true -> al_cons(nil, "missing value for --ct-leaf");
+                                                                                    false -> xav_parse_args_loop(al_cdr(Rem), al_put(Cfg, "ct-leaf", al_car(Rem)))
                                                                                 end;
-                                                                                false -> case (A =:= "--leaf") of
+                                                                                false -> case (A =:= "--ct-leaf-hex") of
                                                                                     true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                                                        true -> al_cons(nil, "missing value for --leaf");
-                                                                                        false ->
-                                                                                            xav_parse_args_loop(
-                                                                                                al_cdr(Rem),
-                                                                                                al_put(Cfg, "leaves", xav_append_fast(maps:get("leaves", Cfg, nil), [al_car(Rem)]))
-                                                                                            )
+                                                                                        true -> al_cons(nil, "missing value for --ct-leaf-hex");
+                                                                                        false -> xav_parse_args_loop(al_cdr(Rem), al_put(Cfg, "ct-leaf-hex", al_car(Rem)))
                                                                                     end;
-                                                                                    false -> case (A =:= "--compiler") of
+                                                                                    false -> case (A =:= "--leaf") of
                                                                                         true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                                                            true -> al_cons(nil, "missing value for --compiler");
-                                                                                            false -> xav_parse_args_loop(al_cdr(Rem), al_put(Cfg, "compiler", al_car(Rem)))
+                                                                                            true -> al_cons(nil, "missing value for --leaf");
+                                                                                            false ->
+                                                                                                xav_parse_args_loop(
+                                                                                                    al_cdr(Rem),
+                                                                                                    al_put(Cfg, "leaves", xav_append_fast(maps:get("leaves", Cfg, nil), [al_car(Rem)]))
+                                                                                                )
                                                                                         end;
-                                                                                        false -> al_cons(nil, ("unknown argument: " ++ A))
+                                                                                        false -> case (A =:= "--compiler") of
+                                                                                            true -> case (Rem =:= nil orelse Rem =:= []) of
+                                                                                                true -> al_cons(nil, "missing value for --compiler");
+                                                                                                false -> xav_parse_args_loop(al_cdr(Rem), al_put(Cfg, "compiler", al_car(Rem)))
+                                                                                            end;
+                                                                                            false -> al_cons(nil, ("unknown argument: " ++ A))
+                                                                                        end
                                                                                     end
                                                                                 end
                                                                             end
@@ -315,47 +323,219 @@ xav_run_file_mode(Cfg, Td, T0) ->
             end
     end.
 
-%% Constant-time taint mode: check every --ct-check spec against --air-file, or against the -O1 and -O2 dumps of
-%% --file produced by the compiler; returns exit code 0 only when every check passes.
-% !caps: (!io !fs-ro !exec !try)
-% -spec xav_run_ct_mode(xai_cfg_map(), any()) -> integer().
-xav_run_ct_mode(Cfg, T0) ->
-    Specs = maps:get("ct-specs", Cfg, nil),
-    Lvl = maps:get("ct-level", Cfg, nil),
-    Dc = maps:get("ct-declass", Cfg, nil),
-    case (not al_null(maps:get("air-file", Cfg, nil))) of
-        true -> case al_truthy(xcb_run_dump(maps:get("air-file", Cfg, nil), Specs, "dump", Lvl, Dc, xav_make_rt_tables())) of
-            true -> 0;
-            false -> 1
-        end;
-        false -> case al_null(maps:get("file", Cfg, nil)) of
-            true -> xav_err("--ct-check requires --file <aln> or --air-file <dump>");
-            false -> case (not al_truthy(xav_file_exists_p(maps:get("file", Cfg, nil)))) of
-                true -> xav_err(("source file not found: " ++ maps:get("file", Cfg, nil)));
-                false -> case (not al_truthy(xav_file_exists_p(maps:get("compiler", Cfg, nil)))) of
-                    true -> xav_err(("compiler not found: " ++ maps:get("compiler", Cfg, nil)));
-                    false -> TdRes = xav_mktemp_dir(),
-                    case al_null(al_car(TdRes)) of
-                        true -> xav_err(al_cdr(TdRes));
-                        false ->
-                            Ok = xcb_run_file(
-                                maps:get("compiler", Cfg, nil),
-                                maps:get("file", Cfg, nil),
-                                al_cdr(TdRes),
-                                Specs,
-                                Lvl,
-                                Dc,
-                                (maps:get("arch", Cfg, nil) =:= "aarch64")
-                            ),
-                            xav_rm_rf(al_cdr(TdRes)),
-                            case al_truthy(Ok) of
-                                true -> 0;
-                                false -> 1
-                            end
-                    end
+%% Split one --ct-check value into specs: a comma at bracket depth 0 starts a new spec only when the next segment
+%% names a function ("fn:..."), so "f:0s,1s" stays one spec and "f:0s,1s,g:0x" yields two.
+% local
+% -spec xav_ct_split_specs(string()) -> xai_str_list().
+xav_ct_split_specs(S) ->
+    xav_ct_merge_segs(xav_ct_segs(S, 0, 0, 0, nil), nil).
+
+%% Depth-0 comma segments of s from i (start = current segment start).
+% local
+% -spec xav_ct_segs(string(), integer(), integer(), integer(), xai_str_list()) -> xai_str_list().
+xav_ct_segs(S, I, Start, Depth, Acc) ->
+    case (I >= al_len(S)) of
+        true -> lists:reverse(al_cons(al_sub(S, Start, I), Acc));
+        false -> case (al_at(S, I) =:= 91) of
+            true -> xav_ct_segs(S, al_wrap((I + 1)), Start, al_wrap((Depth + 1)), Acc);
+            false -> case (al_at(S, I) =:= 93) of
+                true -> xav_ct_segs(S, al_wrap((I + 1)), Start, al_wrap((Depth - 1)), Acc);
+                false -> case ((al_at(S, I) =:= 44) andalso (Depth =:= 0)) of
+                    true -> xav_ct_segs(S, al_wrap((I + 1)), al_wrap((I + 1)), Depth, al_cons(al_sub(S, Start, I), Acc));
+                    false -> xav_ct_segs(S, al_wrap((I + 1)), Start, Depth, Acc)
                 end
             end
         end
+    end.
+
+%% Rejoin segments: a segment with ':' opens a spec, any other segment continues the open spec's index list.
+% local
+% -spec xav_ct_merge_segs(xai_str_list(), xai_str_list()) -> xai_str_list().
+xav_ct_merge_segs(Segs, Acc) ->
+    case (Segs =:= nil orelse Segs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case ((Acc =:= nil orelse Acc =:= []) orelse (string_find(al_car(Segs), ":", 0) >= 0)) of
+            true -> xav_ct_merge_segs(al_cdr(Segs), al_cons(al_car(Segs), Acc));
+            false -> xav_ct_merge_segs(al_cdr(Segs), al_cons((al_car(Acc) ++ "," ++ al_car(Segs)), al_cdr(Acc)))
+        end
+    end.
+
+%% Name defined by a trimmed source line "(def name ..." / "(def- name ..." (non-generic headers), else nil.
+% local
+% -spec xav_ct_def_name(string()) -> any().
+xav_ct_def_name(Ln) ->
+    K = case al_truthy(xav_str_starts_with_p(Ln, "(def ")) of
+        true -> 5;
+        false -> case al_truthy(xav_str_starts_with_p(Ln, "(def- ")) of
+            true -> 6;
+            false -> -1
+        end
+    end,
+    case ((K < 0) orelse (K >= al_len(Ln)) orelse (al_at(Ln, K) =:= 40)) of
+        true -> nil;
+        false ->
+            E = xav_ct_tok_end(Ln, K),
+            case (E > K) of
+                true -> al_sub(Ln, K, E);
+                false -> nil
+            end
+    end.
+
+%% End of the symbol token of s starting at i (stops at whitespace or a paren).
+% local
+% -spec xav_ct_tok_end(string(), integer()) -> integer().
+xav_ct_tok_end(S, I) ->
+    case ((I >= al_len(S)) orelse
+        al_truthy(xav_is_ws(al_at(S, I))) orelse
+        (al_at(S, I) =:= 40) orelse
+        (al_at(S, I) =:= 41)) of
+        true -> I;
+        false -> xav_ct_tok_end(S, al_wrap((I + 1)))
+    end.
+
+%% Scan source lines for ';; ct-check: <indices>' and ';; ct-declassify' docblock lines and attach them to the def that
+%% follows: (values specs declassified-names orphan-line). An annotation whose docblock does not end at a
+%% "(def name" / "(def- name" header is an orphan (orphan-line = its 1-based line, else 0), so it fails closed.
+%% at is the line of the newest pending annotation.
+% local
+% -spec xav_ct_annots(xai_str_list(), integer(), integer(), string(), boolean(), xai_str_list(), xai_str_list(), integer()) -> any().
+xav_ct_annots(Lines, No, At, Pend, Dc, Specs, Decl, Orph) ->
+    OpenP = case Dc of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> (al_len(Pend) > 0) end,
+    case (Lines =:= nil orelse Lines =:= []) of
+        true ->
+            {values, lists:reverse(Specs), Decl, case ((Orph =:= 0) andalso al_truthy(OpenP)) of
+    true -> At;
+    false -> Orph
+end};
+        false ->
+            Ln = xav_trim(al_car(Lines)),
+            N1 = al_wrap((No + 1)),
+            case al_truthy(xav_str_starts_with_p(Ln, ";; ct-check:")) of
+                true -> xav_ct_annots(al_cdr(Lines), N1, N1, xav_trim(al_sub(Ln, 12, al_len(Ln))), Dc, Specs, Decl, Orph);
+                false -> case al_truthy(xav_str_starts_with_p(Ln, ";; ct-declassify")) of
+                    true -> xav_ct_annots(al_cdr(Lines), N1, N1, Pend, true, Specs, Decl, Orph);
+                    false -> case al_truthy(xav_str_starts_with_p(Ln, ";")) of
+                        true -> xav_ct_annots(al_cdr(Lines), N1, At, Pend, Dc, Specs, Decl, Orph);
+                        false -> Nm = xav_ct_def_name(Ln),
+                        xav_ct_annots(
+                            al_cdr(Lines),
+                            N1,
+                            0,
+                            "",
+                            nil,
+                            case (is_list(Nm) andalso (al_len(Pend) > 0)) of
+                                true -> al_cons((Nm ++ ":" ++ Pend), Specs);
+                                false -> Specs
+                            end,
+                            case (is_list(Nm) andalso al_truthy(Dc)) of
+                                true -> al_cons(Nm, Decl);
+                                false -> Decl
+                            end,
+                            case ((Orph =:= 0) andalso (Nm =:= nil orelse Nm =:= []) andalso al_truthy(OpenP)) of
+                                true -> At;
+                                false -> Orph
+                            end
+                        )
+                    end
+                end
+            end
+    end.
+
+%% Add the --ct-check-all source annotations of --file to the spec and declassify lists: (pair ok-p cfg-or-error).
+% local
+% !caps: (!fs-ro !try)
+% -spec xav_ct_add_annots(xai_cfg_map()) -> {boolean(), any()}.
+xav_ct_add_annots(Cfg) ->
+    F = maps:get("file", Cfg, nil),
+    case (not al_truthy(maps:get("ct-all", Cfg, nil))) of
+        true -> al_cons(true, Cfg);
+        false -> case ((F =:= nil orelse F =:= []) orelse (not al_truthy(xav_file_exists_p(F)))) of
+            true -> al_cons(nil, "--ct-check-all requires an existing --file <aln>");
+            false -> {values, Specs, Decl, Orph} = xav_ct_annots(xav_split_lines(read_file(F)), 0, 0, "", nil, nil, nil, 0),
+            case (Orph > 0) of
+                true -> al_cons(nil, ("--ct-check-all: " ++ F ++ ":" ++ al_str(Orph) ++ ": ct-check / ct-declassify annotation is not attached to a " ++ "(def name ...) or (def- name ...) header (the docblock must end directly above it)"));
+                false -> case (Specs =:= nil orelse Specs =:= []) of
+                    true -> al_cons(nil, ("--ct-check-all: no ';; ct-check: <i,j,...>' docblock annotations in " ++ F));
+                    false -> al_cons(true, al_put(al_put(Cfg, "ct-specs", xav_append_fast(maps:get("ct-specs", Cfg, nil), Specs)), "ct-declass", xav_append_fast(Decl, maps:get("ct-declass", Cfg, nil))))
+                end
+            end
+        end
+    end.
+
+%% Final CI verdict line over all reports: "CT-CHECK SUMMARY PASS|FAIL: ..." naming the ISA, -O levels and CT levels.
+% local
+% !caps: !io
+% -spec xav_ct_summary({integer(), integer()}, string(), string(), string()) -> integer().
+xav_ct_summary(R, Isa, Opts, Lvl) ->
+    N = al_wrap((al_car(R) + al_cdr(R))),
+    Lv = case (Lvl =:= "a") of
+        true -> "Level A AIR-L";
+        false -> case (Lvl =:= "b") of
+            true -> "Level B post-RA MIR";
+            false -> "Level A AIR-L + Level B post-RA MIR"
+        end
+    end,
+    print(
+        ("CT-CHECK SUMMARY " ++ case (al_cdr(R) =:= 0) of
+            true -> "PASS";
+            false -> "FAIL"
+        end ++ ": " ++ al_str(al_car(R)) ++ " of " ++ al_str(N) ++ " checks passed, " ++ al_str(al_cdr(R)) ++ " failed (isa=" ++ Isa ++ ", " ++ Opts ++ ", " ++ Lv ++ ")")
+    ),
+    case (al_cdr(R) =:= 0) of
+        true -> 0;
+        false -> 1
+    end.
+
+%% Constant-time taint mode: check every --ct-check spec (and --ct-check-all annotation) against --air-file, or against
+%% the -O1 and -O2 dumps of --file produced by the compiler; prints a summary and exits 0 only when every check passes.
+% !caps: (!io !fs-ro !exec !try)
+% -spec xav_run_ct_mode(xai_cfg_map(), any()) -> integer().
+xav_run_ct_mode(Cfg0, T0) ->
+    Ar = xav_ct_add_annots(Cfg0),
+    case al_null(al_car(Ar)) of
+        true -> xav_err(al_cdr(Ar));
+        false ->
+            Cfg = al_cdr(Ar),
+            Specs = maps:get("ct-specs", Cfg, nil),
+            Lvl = maps:get("ct-level", Cfg, nil),
+            Dc = maps:get("ct-declass", Cfg, nil),
+            Isa = case (maps:get("arch", Cfg, nil) =:= "aarch64") of
+                true -> "aarch64";
+                false -> "x86-64"
+            end,
+            case (not al_null(maps:get("air-file", Cfg, nil))) of
+                true -> xav_ct_summary(
+                    xcb_run_dump(maps:get("air-file", Cfg, nil), Specs, "dump", Lvl, Dc, xav_make_rt_tables()),
+                    "from dump",
+                    "dump",
+                    Lvl
+                );
+                false -> case al_null(maps:get("file", Cfg, nil)) of
+                    true -> xav_err("--ct-check requires --file <aln> or --air-file <dump>");
+                    false -> case (not al_truthy(xav_file_exists_p(maps:get("file", Cfg, nil)))) of
+                        true -> xav_err(("source file not found: " ++ maps:get("file", Cfg, nil)));
+                        false -> case (not al_truthy(xav_file_exists_p(maps:get("compiler", Cfg, nil)))) of
+                            true -> xav_err(("compiler not found: " ++ maps:get("compiler", Cfg, nil)));
+                            false -> TdRes = xav_mktemp_dir(),
+                            case al_null(al_car(TdRes)) of
+                                true -> xav_err(al_cdr(TdRes));
+                                false ->
+                                    R = xcb_run_file(
+                                        maps:get("compiler", Cfg, nil),
+                                        maps:get("file", Cfg, nil),
+                                        al_cdr(TdRes),
+                                        Specs,
+                                        Lvl,
+                                        Dc,
+                                        (Isa =:= "aarch64")
+                                    ),
+                                    xav_rm_rf(al_cdr(TdRes)),
+                                    xav_ct_summary(R, Isa, "-O1 and -O2", Lvl)
+                            end
+                        end
+                    end
+                end
+            end
     end.
 
 %% Dispatch binary binding before the dump-only and CT modes so it cannot accidentally report their PASS.
@@ -373,7 +553,8 @@ xav_run_elf_mir_mode(Cfg, T0) ->
         al_truthy(maps:get("self-test", Cfg, nil)) orelse
         al_truthy(maps:get("ct-leaf", Cfg, nil)) orelse
         al_truthy(maps:get("ct-leaf-hex", Cfg, nil)) orelse
-        al_truthy(maps:get("ct-specs", Cfg, nil))) of
+        al_truthy(maps:get("ct-specs", Cfg, nil)) orelse
+        al_truthy(maps:get("ct-all", Cfg, nil))) of
         true -> xav_err("--verify-elf-mir requires --air-file <x86-64 MIR dump> and no other verifier mode");
         false -> case (not al_truthy(xav_executable_p(Comp))) of
             true -> xav_err(("encoder compiler not executable: " ++ Comp));
@@ -433,7 +614,7 @@ xa_cli_main() ->
                                 ),
                                 "ct-leaf-hex"
                             );
-                            false -> case (not al_null(maps:get("ct-specs", Cfg, nil))) of
+                            false -> case (al_truthy(maps:get("ct-all", Cfg, nil)) orelse (not al_null(maps:get("ct-specs", Cfg, nil)))) of
                                 true -> xav_run_ct_mode(Cfg, T0);
                                 false -> case (not al_null(maps:get("air-file", Cfg, nil))) of
                                     true -> Ap = maps:get("air-file", Cfg, nil),

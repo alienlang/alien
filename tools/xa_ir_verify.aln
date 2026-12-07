@@ -34,6 +34,11 @@
     (print "                      Two-level constant-time taint check of <fn> with secret parameters i,j,... over")
     (print "                      AIR-L (Level A) and post-RA x86-64 or AArch64 (--arch aarch64) MIR (Level B) of --file")
     (print "                      (-O1 and -O2) or --air-file (an xa-air-a64-mir-dump selects the AArch64 model)")
+    (print "                      Repeatable; one value may also list several specs (a:0s,1s,b:0x). Each report shows")
+    (print "                      ISA, -O level, function, secret parameters and, per violation, its class and a fix hint;")
+    (print "                      the exit code is nonzero on any violation, so one line can gate CI")
+    (print "  --ct-check-all      With --file: check every def whose ;; docblock has a ';; ct-check: <i,j,...>' line")
+    (print "                      (a ';; ct-declassify' docblock line declassifies that def)")
     (print "  --ct-declassify <fn> Allow secret branches in <fn> that only select its returned value (repeatable)")
     (print "  --ct-level <a|b|both> Restrict --ct-check to one level (default: both)")
     (print "  --ct-leaf <elf>     Decode and audit the machine code of every hand-emitted crypto leaf symbol of a -g")
@@ -161,7 +166,8 @@
            (xav-parse-args-loop (cdr rem) (put cfg "elf-mir" (car rem)))))
         ((equal a "--ct-check")
          (if (null rem) (cons nil "missing value for --ct-check")
-           (xav-parse-args-loop (cdr rem) (put cfg "ct-specs" (xav-append-fast (get cfg "ct-specs") (list (car rem)))))))
+           (xav-parse-args-loop (cdr rem) (put cfg "ct-specs" (xav-append-fast (get cfg "ct-specs") (xav-ct-split-specs (car rem)))))))
+        ((equal a "--ct-check-all") (xav-parse-args-loop rem (put cfg "ct-all" t)))
         ((equal a "--ct-declassify")
          (if (null rem) (cons nil "missing value for --ct-declassify")
            (xav-parse-args-loop (cdr rem) (put cfg "ct-declass" (cons (car rem) (get cfg "ct-declass"))))))
@@ -220,24 +226,108 @@
                            " air-m4b(air_fns=" (str af2) ",mir_fns=" (str mf2) ",mir_insts=" (str mi2) ")"
                            " air-o2(air_fns=" (str af3) ",mir_fns=" (str mf3) ",mir_insts=" (str mi3) ")"))))))))))))
 
-;; Constant-time taint mode: check every --ct-check spec against --air-file, or against the -O1 and -O2 dumps of
-;; --file produced by the compiler; returns exit code 0 only when every check passes.
-(def xav-run-ct-mode ((cfg xai-cfg-map) t0) -> i64 (!io !fs-ro !exec !try)
-  (let ((specs (get cfg "ct-specs"))
-        (lvl (get cfg "ct-level"))
-        (dc (get cfg "ct-declass")))
+;; Split one --ct-check value into specs: a comma at bracket depth 0 starts a new spec only when the next segment
+;; names a function ("fn:..."), so "f:0s,1s" stays one spec and "f:0s,1s,g:0x" yields two.
+(def- xav-ct-split-specs ((s str)) -> xai-str-list
+  (xav-ct-merge-segs (xav-ct-segs s 0 0 0 nil) nil))
+
+;; Depth-0 comma segments of s from i (start = current segment start).
+(def- xav-ct-segs ((s str) (i i64) (start i64) (depth i64) (acc xai-str-list)) -> xai-str-list
+  (cond
+    ((fx>= i (len s)) (reverse (cons (sub s start i) acc)))
+    ((fx= (at s i) 91) (xav-ct-segs s (fx+ i 1) start (fx+ depth 1) acc))
+    ((fx= (at s i) 93) (xav-ct-segs s (fx+ i 1) start (fx- depth 1) acc))
+    ((and (fx= (at s i) 44) (fx= depth 0)) (xav-ct-segs s (fx+ i 1) (fx+ i 1) depth (cons (sub s start i) acc)))
+    (t (xav-ct-segs s (fx+ i 1) start depth acc))))
+
+;; Rejoin segments: a segment with ':' opens a spec, any other segment continues the open spec's index list.
+(def- xav-ct-merge-segs ((segs xai-str-list) (acc xai-str-list)) -> xai-str-list
+  (cond
+    ((null segs) (reverse acc))
+    ((or (null acc) (fx>= (string-find (car segs) ":" 0) 0)) (xav-ct-merge-segs (cdr segs) (cons (car segs) acc)))
+    (t (xav-ct-merge-segs (cdr segs) (cons (cat (car acc) "," (car segs)) (cdr acc))))))
+
+;; Name defined by a trimmed source line "(def name ..." / "(def- name ..." (non-generic headers), else nil.
+(def- xav-ct-def-name ((ln str))
+  (let ((k (cond ((xav-str-starts-with-p ln "(def ") 5) ((xav-str-starts-with-p ln "(def- ") 6) (t -1))))
+    (if (or (fx< k 0) (fx>= k (len ln)) (fx= (at ln k) 40))
+      nil
+      (let ((e (xav-ct-tok-end ln k)))
+        (if (fx> e k) (sub ln k e) nil)))))
+
+;; End of the symbol token of s starting at i (stops at whitespace or a paren).
+(def- xav-ct-tok-end ((s str) (i i64)) -> i64
+  (if (or (fx>= i (len s)) (xav-is-ws (at s i)) (fx= (at s i) 40) (fx= (at s i) 41)) i (xav-ct-tok-end s (fx+ i 1))))
+
+;; Scan source lines for ';; ct-check: <indices>' and ';; ct-declassify' docblock lines and attach them to the def that
+;; follows: (values specs declassified-names orphan-line). An annotation whose docblock does not end at a
+;; "(def name" / "(def- name" header is an orphan (orphan-line = its 1-based line, else 0), so it fails closed.
+;; at is the line of the newest pending annotation.
+(def- xav-ct-annots ((lines xai-str-list) (no i64) (at i64) (pend str) (dc bool) (specs xai-str-list) (decl xai-str-list) (orph i64))
+  (let ((open-p (or dc (fx> (len pend) 0))))
+    (if (null lines)
+      (values (reverse specs) decl (if (and (fx= orph 0) open-p) at orph))
+      (let ((ln (xav-trim (car lines)))
+            (n1 (fx+ no 1)))
+        (cond
+          ((xav-str-starts-with-p ln ";; ct-check:") (xav-ct-annots (cdr lines) n1 n1 (xav-trim (sub ln 12 (len ln))) dc specs decl orph))
+          ((xav-str-starts-with-p ln ";; ct-declassify") (xav-ct-annots (cdr lines) n1 n1 pend t specs decl orph))
+          ((xav-str-starts-with-p ln ";") (xav-ct-annots (cdr lines) n1 at pend dc specs decl orph))
+          (t
+           (let ((nm (xav-ct-def-name ln)))
+             (xav-ct-annots (cdr lines) n1 0 "" nil
+                            (if (and (stringp nm) (fx> (len pend) 0)) (cons (cat nm ":" pend) specs) specs)
+                            (if (and (stringp nm) dc) (cons nm decl) decl)
+                            (if (and (fx= orph 0) (null nm) open-p) at orph)))))))))
+
+;; Add the --ct-check-all source annotations of --file to the spec and declassify lists: (pair ok-p cfg-or-error).
+(def- xav-ct-add-annots ((cfg xai-cfg-map)) -> (pair bool any) (!fs-ro !try)
+  (let ((f (get cfg "file")))
     (cond
-      ((not (null (get cfg "air-file")))
-       (if (xcb-run-dump (get cfg "air-file") specs "dump" lvl dc (xav-make-rt-tables)) 0 1))
-      ((null (get cfg "file")) (xav-err "--ct-check requires --file <aln> or --air-file <dump>"))
-      ((not (xav-file-exists-p (get cfg "file"))) (xav-err (cat "source file not found: " (get cfg "file"))))
-      ((not (xav-file-exists-p (get cfg "compiler"))) (xav-err (cat "compiler not found: " (get cfg "compiler"))))
+      ((not (get cfg "ct-all")) (cons t cfg))
+      ((or (null f) (not (xav-file-exists-p f))) (cons nil "--ct-check-all requires an existing --file <aln>"))
       (t
-       (let ((td-res (xav-mktemp-dir)))
-         (if (null (car td-res))
-           (xav-err (cdr td-res))
-           (let ((ok (xcb-run-file (get cfg "compiler") (get cfg "file") (cdr td-res) specs lvl dc (equal (get cfg "arch") "aarch64"))))
-             (progn (xav-rm-rf (cdr td-res)) (if ok 0 1)))))))))
+       (bind (specs decl orph) (xav-ct-annots (xav-split-lines (read-file f)) 0 0 "" nil nil nil 0)
+         (cond
+           ((fx> orph 0)
+            (cons nil (cat "--ct-check-all: " f ":" (str orph) ": ct-check / ct-declassify annotation is not attached to a "
+                           "(def name ...) or (def- name ...) header (the docblock must end directly above it)")))
+           ((null specs) (cons nil (cat "--ct-check-all: no ';; ct-check: <i,j,...>' docblock annotations in " f)))
+           (t (cons t (put (put cfg "ct-specs" (xav-append-fast (get cfg "ct-specs") specs))
+                           "ct-declass" (xav-append-fast decl (get cfg "ct-declass")))))))))))
+
+;; Final CI verdict line over all reports: "CT-CHECK SUMMARY PASS|FAIL: ..." naming the ISA, -O levels and CT levels.
+(def- xav-ct-summary ((r (pair i64 i64)) (isa str) (opts str) (lvl str)) -> i64 !io
+  (let ((n (fx+ (car r) (cdr r)))
+        (lv (cond ((equal lvl "a") "Level A AIR-L") ((equal lvl "b") "Level B post-RA MIR") (t "Level A AIR-L + Level B post-RA MIR"))))
+    (progn
+      (print (cat "CT-CHECK SUMMARY " (if (fx= (cdr r) 0) "PASS" "FAIL") ": " (str (car r)) " of " (str n) " checks passed, "
+                  (str (cdr r)) " failed (isa=" isa ", " opts ", " lv ")"))
+      (if (fx= (cdr r) 0) 0 1))))
+
+;; Constant-time taint mode: check every --ct-check spec (and --ct-check-all annotation) against --air-file, or against
+;; the -O1 and -O2 dumps of --file produced by the compiler; prints a summary and exits 0 only when every check passes.
+(def xav-run-ct-mode ((cfg0 xai-cfg-map) t0) -> i64 (!io !fs-ro !exec !try)
+  (let ((ar (xav-ct-add-annots cfg0)))
+    (if (null (car ar))
+      (xav-err (cdr ar))
+      (let* ((cfg (cdr ar))
+             (specs (get cfg "ct-specs"))
+             (lvl (get cfg "ct-level"))
+             (dc (get cfg "ct-declass"))
+             (isa (if (equal (get cfg "arch") "aarch64") "aarch64" "x86-64")))
+        (cond
+          ((not (null (get cfg "air-file")))
+           (xav-ct-summary (xcb-run-dump (get cfg "air-file") specs "dump" lvl dc (xav-make-rt-tables)) "from dump" "dump" lvl))
+          ((null (get cfg "file")) (xav-err "--ct-check requires --file <aln> or --air-file <dump>"))
+          ((not (xav-file-exists-p (get cfg "file"))) (xav-err (cat "source file not found: " (get cfg "file"))))
+          ((not (xav-file-exists-p (get cfg "compiler"))) (xav-err (cat "compiler not found: " (get cfg "compiler"))))
+          (t
+           (let ((td-res (xav-mktemp-dir)))
+             (if (null (car td-res))
+               (xav-err (cdr td-res))
+               (let ((r (xcb-run-file (get cfg "compiler") (get cfg "file") (cdr td-res) specs lvl dc (equal isa "aarch64"))))
+                 (progn (xav-rm-rf (cdr td-res)) (xav-ct-summary r isa "-O1 and -O2" lvl)))))))))))
 
 ;; Dispatch binary binding before the dump-only and CT modes so it cannot accidentally report their PASS.
 (def- xav-run-elf-mir-mode ((cfg xai-cfg-map) t0) -> i64 (!io !fs !exec !try)
@@ -245,7 +335,7 @@
     (cond
       ((or (null mir) (not (equal (get cfg "arch") "x86-64")) (get cfg "file")
            (get cfg "check-encoder") (get cfg "self-test") (get cfg "ct-leaf")
-           (get cfg "ct-leaf-hex") (get cfg "ct-specs"))
+           (get cfg "ct-leaf-hex") (get cfg "ct-specs") (get cfg "ct-all"))
        (xav-err "--verify-elf-mir requires --air-file <x86-64 MIR dump> and no other verifier mode"))
       ((not (xav-executable-p comp)) (xav-err (cat "encoder compiler not executable: " comp)))
       (t
@@ -274,7 +364,7 @@
           ((not (null (get cfg "ct-leaf-hex")))
            (xav-finish nil t0 (xcl-run-hex (get cfg "ct-leaf-hex") (get cfg "arch") (if (null (get cfg "leaves")) nil (car (get cfg "leaves"))))
              "ct-leaf-hex"))
-          ((not (null (get cfg "ct-specs")))
+          ((or (get cfg "ct-all") (not (null (get cfg "ct-specs"))))
            (xav-run-ct-mode cfg t0))
           ((not (null (get cfg "air-file")))
            (let ((ap (get cfg "air-file"))
