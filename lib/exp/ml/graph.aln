@@ -311,6 +311,29 @@
              nil)))
         (t nil))))
 
+  ;; True when every value of dtype narrow is exactly representable in dtype wide (bf16 / f16 -> f32 / f64, f32 -> f64).
+  (def- exact-widen-p ((narrow sym) (wide sym)) -> bool
+    (or (and (or (eq narrow 'bf16) (eq narrow 'f16)) (or (eq wide 'f32) (eq wide 'f64)))
+        (and (eq narrow 'f32) (eq wide 'f64))))
+
+  ;; Rewrites a cast: to its input's own dtype it aliases the input (the runtime CAST copies bits); under
+  ;; fast-math cast(cast(x, wide), dtype(x)) aliases x when wide holds x exactly. Strict mode keeps the round
+  ;; trip because narrowing quiets a signaling NaN (bit-exact parity with the runtime CAST).
+  (def- rewrite-cast ((nd MlNode) (in-idxs (list i64)) (nodes-pv any) (fast-math-p bool)) -> (pair sym any)
+    (let* ((p (pvec-ref nodes-pv (car in-idxs)))
+           (dt (mlnode-dtype nd))
+           (pins (mlnode-input-idxs p))
+           (x (if (and fast-math-p (eq (mlnode-kind p) 'op) (eq (mlnode-op p) 'cast) (pairp pins))
+                (pvec-ref nodes-pv (car pins))
+                nil)))
+      (cond
+        ((and (eq (mlnode-dtype p) dt) (equal (mlnode-shape p) (mlnode-shape nd))) (cons 'alias (car in-idxs)))
+        ((and (not (null x)) (eq (mlnode-dtype x) dt) (exact-widen-p dt (mlnode-dtype p))
+              (equal (mlnode-shape x) (mlnode-shape nd)))
+         (cons 'alias (car pins)))
+        (t (cons 'keep (make-mlnode (mlnode-idx nd) (mlnode-id-lo nd) (mlnode-id-hi nd) 'op 'cast dt (mlnode-shape nd)
+                                    (mlnode-strides nd) (mlnode-offset nd) in-idxs (mlnode-attrs nd) nil))))))
+
   ;; Applies algebraic rewrites to a single node, returning either (cons 'alias target-idx) or (cons 'keep updated-node).
   (def- rewrite-node ((nd MlNode) (in-idxs (list i64)) (nodes-pv any) (fast-math-p bool)) -> (pair sym any)
     (if (not (eq (mlnode-kind nd) 'op))
@@ -376,6 +399,8 @@
                                         'op op (mlnode-dtype nd) (mlnode-shape nd)
                                         (mlnode-strides nd) (mlnode-offset nd)
                                         in-idxs attrs nil)))))
+          ;; cast(x) to its own dtype -> x; fast-math: an exact widening round trip -> x
+          ((and (eq op 'cast) (pairp in-idxs)) (rewrite-cast nd in-idxs nodes-pv fast-math-p))
           ;; neg(neg(x)) -> x
           ((and (eq op 'neg) (pairp in-idxs))
            (let ((p (pvec-ref nodes-pv (car in-idxs))))

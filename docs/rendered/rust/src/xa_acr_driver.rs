@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 118 fns, 0 structs | 28 effectful]
+// [Alien pure view (rust) | 127 fns, 0 structs | 28 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -12,6 +12,7 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Construct a checked P0 optional runtime manifest record bundling trusted forms, signatures,
@@ -894,9 +895,141 @@ pub fn xa_acr_scan_a64_asm_refs(insts: Val, acc: Val) -> Val {
     }
 }
 
-/// Pre-shake optional ACR Alien-S v2 routine forms and static .data bclo records before lowering.
-/// Returns (list kept-rforms kept-data-norm visited) containing every routine reachable from user code,
-/// bclo refs, handwritten ASM stubs, and non-bclo static .data relocations.
+/// Preserve the original ISA/PAL impl chain, adding only the disabled ACR feature arms.
+// local
+fn xa_acr_feature_target(target: Val, node_p: Val, reactor_p: Val) -> Val {
+    if (al_truthy(&(node_p)) && al_truthy(&(reactor_p))) {
+        target
+    } else {
+        let td = (if stringp(target) { xa_tgt_lookup(target) } else { target });
+        let chain = xa_air_rt_target_chain(target);
+        let r = (if al_truthy(&(reactor_p)) { chain } else { cons("acr-no-reactor", chain) });
+        vec![
+            nth(0, td),
+            nth(1, td),
+            nth(2, td),
+            nth(3, td),
+            nth(4, td),
+            nth(5, td),
+            nth(6, td),
+            (if al_truthy(&(node_p)) { r } else { cons("acr-no-node", r) })
+        ]
+    }
+}
+
+/// Detect any visited routine from the reactor manifest, including UDP, Unix, signals and probe hooks.
+// local
+fn xa_acr_reached_reactor_p(sigs: Val, visited: Val) -> Val {
+    if pairp(sigs) {
+        al_or(xa_sb_has_p(head(head(sigs)), visited), || xa_acr_reached_reactor_p(tail(sigs), visited))
+    } else {
+        None
+    }
+}
+
+/// Stock node builtin labels may also be roots (e.g. address-taken aliases).
+// local
+fn xa_acr_stock_node_ref_p(refs: Val) -> Val {
+    if pairp(refs) {
+        if (head(refs) == "rt_b_node_listen") {
+            true
+        } else {
+            if (head(refs) == "rt_b_node_connect") {
+                true
+            } else {
+                if (head(refs) == "rt_clo_node_listen") {
+                    true
+                } else {
+                    (if (head(refs) == "rt_clo_node_connect") { true } else { xa_acr_stock_node_ref_p(tail(refs)) })
+                }
+            }
+        }
+    } else {
+        None
+    }
+}
+
+/// Recognize any node routine or remote registration endpoint, even without a node builtin root.
+// local
+fn xa_acr_reached_node_p(names: Val) -> Val {
+    if pairp(names) {
+        al_or(
+            xa_acr_p_starts_with_p(head(names), "rt_acr_node_"),
+            || if (head(names) == "rt_acr_rmon_add") {
+                true
+            } else {
+                if (head(names) == "rt_acr_rwatch_attach") {
+                    true
+                } else {
+                    xa_acr_reached_node_p(tail(names))
+                }
+            }
+        )
+    } else {
+        None
+    }
+}
+
+/// Probe the closed call graph without passive scheduler/actor hooks. Re-enable features reached by any
+/// independent root, then rescan for their newly exposed dependencies. Each feature can only be added.
+// local
+fn xa_acr_feature_reach(roots: Val, aliases: Val, bodies: Val, target: Val, node_p: Val, reactor_p: Val) -> Val {
+    let td = xa_acr_feature_target(target, node_p, reactor_p);
+    let seen = xa_air_rt_raw_worklist(roots, HashMap::new(), aliases, bodies, td, HashMap::new());
+    let node1 = (if al_truthy(&(node_p)) { node_p } else { xa_acr_reached_node_p(map_keys(seen)) });
+    let reactor1 = if al_truthy(&(reactor_p)) {
+        reactor_p
+    } else {
+        if al_truthy(&(node1)) {
+            node1
+        } else {
+            xa_acr_reached_reactor_p(xa_acr_reactor_expected_sigs(), seen)
+        }
+    };
+    if ((node1 == node_p) && (reactor1 == reactor_p)) {
+        cons(seen, td)
+    } else {
+        xa_acr_feature_reach(roots, aliases, bodies, target, node1, reactor1)
+    }
+}
+
+/// Index reactor syscall stubs as graph leaves, so unused assembly does not escape AIR pruning.
+// local
+fn xa_acr_reactor_asm_leaves(roots: Val, m: Val) -> Val {
+    if roots.is_none() {
+        m
+    } else {
+        let nm = head(head(roots));
+        xa_acr_reactor_asm_leaves(tail(roots), xa_sb_put(nm, nm, m))
+    }
+}
+
+/// Include the legacy epoll stub, reachable from the dirty-I/O dispatcher with the reactor enabled.
+// local
+fn xa_acr_optional_asm_leaves(m: Val) -> Val {
+    xa_acr_reactor_asm_leaves(xa_acr_reactor_asm_roots(true), xa_sb_put("rt_acr_sys_epoll_wait", "rt_acr_sys_epoll_wait", m))
+}
+
+/// Omit unreferenced syscall stub bodies. The x86-64 sigreturn failure label is local to its stub.
+// local
+fn xa_acr_prune_asm_leaves(ir: Val, lbl_op: Val, leaves: Val, visited: Val, keep: Val, acc: Val) -> Val {
+    if ir.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(ir);
+        let label = (if (head(ins) == lbl_op) { nth(1, ins) } else { None });
+        let keep1 = (if (label.is_none() || (label == "rt_acr_signal_return_failed")) { keep } else { (if al_truthy(&(xa_sb_has_p(label, leaves))) { xa_sb_has_p(label, visited) } else { true }) });
+        xa_acr_prune_asm_leaves(tail(ir), lbl_op, leaves, visited, keep1, (if al_truthy(&(keep1)) { cons(ins, acc) } else { acc }))
+    }
+}
+
+/// Closed ELF images retain only reachable optional syscall stubs.
+pub fn xa_acr_shake_asm(ir: Val, lbl_op: Val, shaken: Val) -> Val {
+    xa_acr_prune_asm_leaves(ir, lbl_op, xa_acr_optional_asm_leaves(HashMap::new()), nth(2, shaken), true, None)
+}
+
+/// Pre-shake optional ACR routines and builtin closure records from lowered AIR, ASM and relocations.
+/// Return (kept-rforms kept-data-norm visited optional-target); stock lowering keeps its original target.
 pub fn xa_acr_shake_opt_bundle(opt_rforms: Val, data_norm: Val, asm_refs: Val, user_refs: Val, fn_lbl_map: Val, target: Val) -> Val {
     let ds = xa_acr_scan_data_bclos(data_norm, HashMap::new(), None);
     let bclo_m = head(ds);
@@ -912,12 +1045,14 @@ pub fn xa_acr_shake_opt_bundle(opt_rforms: Val, data_norm: Val, asm_refs: Val, u
     let body_m = nth(0, maps);
     let alias_m0 = nth(1, maps);
     let alias_m1 = xa_acr_add_bclo_aliases(map_keys(bclo_m), bclo_m, alias_m0, alias_m0);
-    let alias_m = xa_acr_add_fnlbl_aliases(map_keys(fn_lbl_map), fn_lbl_map, alias_m0, alias_m1);
+    let alias_m = xa_acr_optional_asm_leaves(xa_acr_add_fnlbl_aliases(map_keys(fn_lbl_map), fn_lbl_map, alias_m0, alias_m1));
     let wl0 = xa_rev_prepend(asm_refs, xa_rev_prepend(extra_relocs, user_refs));
-    let visited = xa_air_rt_raw_worklist(wl0, HashMap::new(), alias_m, body_m, target, HashMap::new());
+    let node_p = (if pairp(target) { true } else { xa_acr_stock_node_ref_p(wl0) });
+    let reach = xa_acr_feature_reach(wl0, alias_m, body_m, target, node_p, node_p);
+    let visited = head(reach);
     let kept_rforms = xa_air_rt_raw_filter_forms(opt_rforms, visited, None);
     let kept_data = xa_acr_shake_data_norm(data_norm, visited, alias_m0, None);
-    vec![kept_rforms, kept_data, visited]
+    vec![kept_rforms, kept_data, visited, tail(reach)]
 }
 
 /// Compile user-forms with a validated optional manifest via sequential M4b Stage 1, untouched stock Stage 2,

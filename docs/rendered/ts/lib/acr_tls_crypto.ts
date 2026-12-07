@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 77 fns, 2 structs | 0 effectful]
+// [Alien pure view (ts) | 74 fns, 2 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -66,8 +66,6 @@ function al_mod(a: any, b: any): any { // integer floored modulo: result has the
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
-import * as expDotcrypto_field25519 from "./exp/crypto_field25519";
-
 import * as expDotcrypto_scalar25519 from "./exp/crypto_scalar25519";
 
 import * as r from "./result";
@@ -75,7 +73,7 @@ import * as r from "./result";
 import * as x509c from "./exp/x509_crypto";
 
 export namespace acr_tls_crypto {
-  // export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, tls-cipher-hash-len, tls-hash, tls-th, tls-hmac, tls-traffic-key, tls-traffic-iv, tls-key-cipher, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, hkdf-extract-h, hkdf-expand-label-h, derive-secret-h, sha384-impl, hmac-sha384-impl, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-identity, ed-table-store, ed-table-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
+  // export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, tls-cipher-hash-len, tls-hash, tls-th, tls-hmac, tls-traffic-key, tls-traffic-iv, tls-key-cipher, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, hkdf-extract-h, hkdf-expand-label-h, derive-secret-h, sha384-impl, hmac-sha384-impl, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
 
   /** Accumulate differences in four lanes where possible; the trip count depends only on length. */
   // local
@@ -419,30 +417,6 @@ export namespace acr_tls_crypto {
     const k = ((al_len(key) > 128n) ? sha384Impl(key) : key);
     const kb = (k + zeroBytes(al_wrap((128n - al_len(k)))));
     return sha384Impl((xorConstBytes(kb, 92n, 127n, null) + sha384Impl((xorConstBytes(kb, 54n, 127n, null) + msg))));
-  }
-
-  /** Ed25519 identity point. */
-  export function edIdentity(): readonly Field[] {
-    return [fpSmall(0n), fpSmall(1n), fpSmall(1n), fpSmall(0n)];
-  }
-
-  /** Copy the four 5-limb coordinates of one point into its 20-limb slot of a flat table. */
-  export function edTableStore(tbl: bigint[] /* len=320 */, pt: readonly Field[], base: bigint): bigint[] /* len=320 */ {
-    const tbl_2: bigint[] /* len=320 */ = edTableStoreField(tbl, nth(0n, pt), base);
-    const tbl_3: bigint[] /* len=320 */ = edTableStoreField(tbl_2, nth(1n, pt), al_wrap((base + 5n)));
-    const tbl_4: bigint[] /* len=320 */ = edTableStoreField(tbl_3, nth(2n, pt), al_wrap((base + 10n)));
-    return edTableStoreField(tbl_4, nth(3n, pt), al_wrap((base + 15n)));
-  }
-
-  /** Read [digit]P; secret digits use the full masked scan, public ones a direct index. */
-  export function edTableEntry(tbl: bigint[] /* len=320 */, digit: bigint, secret: boolean): readonly Field[] {
-    const m = edTableMasks(digit, secret);
-    return [
-      edTableCoord(tbl, m, digit, 0n),
-      edTableCoord(tbl, m, digit, 5n),
-      edTableCoord(tbl, m, digit, 10n),
-      edTableCoord(tbl, m, digit, 15n)
-    ];
   }
 
   /** Expand Ed25519 secret: returns (cons scalar prefix). */

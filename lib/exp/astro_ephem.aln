@@ -38,6 +38,91 @@
                     (self self (cdr ys) (cons (bytes-u64 (f64->bits (car ys))) acc))))))
       (loop loop xs nil)))
 
+  ;; Trig fast path shared by the astronomy modules (each keeps this private copy, since none exports helpers): the
+  ;; exp.ml.math_pure constants, as quadrant weights (sine at bytes o and o + 8, cosine at o + 16 and o + 24, for
+  ;; o = 16 (k mod 4)), the sine and cosine kernel coefficients, then the Cody-Waite reduction constants after 2/pi
+  ;; (a literal in trig-reduce-at). Trailing pad words only make a distinct literal (see with-sincos2).
+  (defmacro trig-tab (&rest pad)
+    `(pack 1.0 0.0 0.0 1.0 -1.0 0.0 0.0 -1.0 1.0 0.0 0.008333333333333331 -0.00019841269841265063
+           2.755731921933705e-06 -2.505210623165715e-08 1.6058531486513813e-10 -7.586688955864934e-13
+           -0.16666666666666666 1.0 0.5 0.041666666666666664 -0.0013888888888887398 2.4801587298764788e-05
+           -2.7557317271175225e-07 2.087614613858505e-09 -1.1382622252384216e-11 6755399441055744.0
+           1.5707963267341256 6.077100506506192e-11 1.0e-7 1099511627776.0 5.551115123125783e-17 ,@pad))
+
+  ;; Kernel constant i of a trig-tab literal bound once to tab; a constant offset loads without a bounds check.
+  (defmacro trig-c (tab i) `(bytes-f64-at ,tab ,(fx+ 80 (fx* 8 i))))
+
+  ;; math_pure's sin(r + dr) kernel for |r| <= pi/4: the same operations, Estrin order and roundings (products by a
+  ;; kernel constant are written constant first, which is exact for these finite operands and saves register copies).
+  (defmacro sin-kern (tab r dr)
+    `(let* ((z# (f64* ,r ,r)) (v# (f64* (f64* ,r ,r) ,r)) (z2# (f64* z# z#))
+            (p# (f64+ (f64+ (trig-c ,tab 0) (f64* (trig-c ,tab 1) z#))
+                      (f64* (f64+ (f64+ (trig-c ,tab 2) (f64* (trig-c ,tab 3) z#))
+                                  (f64* (f64+ (trig-c ,tab 4) (f64* (trig-c ,tab 5) z#)) z2#))
+                            z2#))))
+       (f64+ ,r (f64+ (f64* (trig-c ,tab 6) v#)
+                      (f64+ (f64* (f64* v# z#) p#)
+                            (f64* ,dr (f64- (trig-c ,tab 7) (f64* (trig-c ,tab 8) (f64* ,r ,r)))))))))
+
+  ;; math_pure's cos(r + dr) kernel for |r| <= pi/4, including its exact 1 - r^2/2 split.
+  (defmacro cos-kern (tab r dr)
+    `(let* ((z# (f64* ,r ,r)) (z2# (f64* z# z#))
+            (q# (f64+ (f64+ (trig-c ,tab 9) (f64* (trig-c ,tab 10) z#))
+                      (f64* (f64+ (f64+ (trig-c ,tab 11) (f64* (trig-c ,tab 12) z#))
+                                  (f64* (f64+ (trig-c ,tab 13) (f64* (trig-c ,tab 14) z#)) z2#))
+                            z2#)))
+            (w# (f64- (trig-c ,tab 7) (f64* (trig-c ,tab 8) z#))))
+       (f64+ w# (f64+ (f64- (f64- (trig-c ,tab 7) w#) (f64* (trig-c ,tab 8) z#)) (f64- (f64* q# z2#) (f64* ,r ,dr))))))
+
+  ;; math_pure's 2-part Cody-Waite reduction of the variable x by pi/2. When math_pure itself takes this path (its own
+  ;; tests, 2^-54 <= x^2 < 2^40 in binary64, which is |x| < 2^20 and not tiny, with a reduced argument that is not tiny;
+  ;; below pi/4 the reduction has k = 0 and reproduces math_pure's direct kernels), binds y + dr and o = 16 (k mod 4)
+  ;; for fast; any other x evaluates slow. x meets only literals and f64 arithmetic, never a table load, so a def-
+  ;; parameter passed as x keeps the unboxed f64 calling convention.
+  (defmacro trig-reduce-at (tab x y dr o fast slow)
+    `(let* ((ks# (f64+ (f64* 0.6366197723675814 ,x) (trig-c ,tab 15))) (kd# (f64- ks# (trig-c ,tab 15)))
+            (p# (f64* (trig-c ,tab 16) kd#)) (t0# (f64- ,x p#)) (w# (f64* (trig-c ,tab 17) kd#)) (y# (f64- t0# w#))
+            (tt# (f64* (trig-c ,tab 18) kd#)) (z# (f64* ,x ,x)))
+       (if (and (f64< z# (trig-c ,tab 19)) (not (f64< z# (trig-c ,tab 20)))
+                (f64> (f64* (f64- y# tt#) (f64+ tt# y#)) 0.0))
+         (let ((,y y#) (,dr (f64- (f64- t0# y#) w#)) (,o (fxshl (fxand (f64->int kd#) 3) 4))) ,fast)
+         ,slow)))
+
+  ;; trig-reduce-at for any expression x, evaluated once. A variable is used in place: rebinding a def- parameter
+  ;; would take it out of the unboxed f64 calling convention and box it at every call.
+  (defmacro trig-reduce (tab x y dr o fast slow)
+    (if (symbolp x) `(trig-reduce-at ,tab ,x ,y ,dr ,o ,fast ,slow)
+      `(let ((x# ,x)) (trig-reduce-at ,tab x# ,y ,dr ,o ,fast ,slow))))
+
+  ;; Quadrant-weighted kernel sum at weight offset o, exactly as math_pure combines its two kernels.
+  (defmacro trig-w (tab sk ck o)
+    `(f64+ (f64* ,sk (bytes-f64-at ,tab ,o)) (f64* ,ck (bytes-f64-at ,tab (fx+ ,o 8)))))
+
+  ;; Binds s and c to exactly m/sin and m/cos of x with one shared reduction and kernel pair, then evaluates body;
+  ;; an x outside math_pure's reduction path evaluates slow, which must reach the library itself.
+  (defmacro with-sincos (x s c body slow)
+    `(let ((tab# (trig-tab)))
+       (trig-reduce tab# ,x y# dr# o#
+         (let* ((sk# (sin-kern tab# y# dr#)) (ck# (cos-kern tab# y# dr#))
+                (,s (trig-w tab# sk# ck# o#)) (,c (trig-w tab# sk# ck# (fx+ o# 16))))
+           ,body)
+         ,slow)))
+
+  ;; Two independent with-sincos evaluations with interleaved kernels for instruction-level parallelism; body runs
+  ;; only when both arguments take the fused path, slow otherwise. The second argument reads a distinct padded copy of
+  ;; the constants, so each kernel reloads its own instead of one shared set staying live (and spilling) across both.
+  (defmacro with-sincos2 (x1 x2 s1 c1 s2 c2 body slow)
+    `(let ((tab# (trig-tab)) (tab2# (trig-tab 0.0)))
+       (trig-reduce tab# ,x1 y1# dr1# o1#
+         (trig-reduce tab2# ,x2 y2# dr2# o2#
+           (let* ((sk1# (sin-kern tab# y1# dr1#)) (sk2# (sin-kern tab2# y2# dr2#))
+                  (ck1# (cos-kern tab# y1# dr1#)) (ck2# (cos-kern tab2# y2# dr2#))
+                  (,s1 (trig-w tab# sk1# ck1# o1#)) (,s2 (trig-w tab2# sk2# ck2# o2#))
+                  (,c1 (trig-w tab# sk1# ck1# (fx+ o1# 16))) (,c2 (trig-w tab2# sk2# ck2# (fx+ o2# 16))))
+             ,body)
+           ,slow)
+         ,slow)))
+
   ;; Reduces the small bounded model phases to [0, 2*pi).
   (def- wrap ((x f64)) -> f64
     (let* ((turn 6.283185307179586) (k (f64 (f64->int (f64/ x turn))))
@@ -56,12 +141,29 @@
   (def- (ephem-days a) ((x a)) -> f64
     (r/result-unwrap-or (tm/astro-jd-offset x 2451545.0) 1.0e8))
 
-  ;; Small terms are accumulated first within each VSOP series block.
+  ;; Phase of the VSOP term at byte offset i.
+  (defmacro vsop-arg (tab i tau) `(f64+ (bytes-f64-at ,tab (fx+ ,i 8)) (f64* (bytes-f64-at ,tab (fx+ ,i 16)) ,tau)))
+
+  ;; Library-trig step for the VSOP term at byte offset i outside the fused path, then back to vsop-sum.
+  (def- vsop-slow ((tab str) (i i64) (tau f64) (sum f64) (arg f64)) -> f64
+    (vsop-sum tab (fx- i 24) tau (f64+ sum (f64* (bytes-f64-at tab i) (m/cos arg)))))
+
+  ;; The term at byte offset i alone through the fused path (or vsop-slow), then back to vsop-sum.
+  (def- vsop-one ((tab str) (i i64) (tau f64) (sum f64)) -> f64
+    (let ((arg (vsop-arg tab i tau)))
+      (with-sincos arg _s c (vsop-sum tab (fx- i 24) tau (f64+ sum (f64* (bytes-f64-at tab i) c)))
+        (vsop-slow tab i tau sum arg))))
+
+  ;; Small terms are accumulated first within each VSOP series block, two terms per step so their independent
+  ;; phase evaluations overlap; the accumulation order is unchanged.
   (def- vsop-sum ((tab str) (i i64) (tau f64) (sum f64)) -> f64
-    (if (fx< i 0) sum
-      (let* ((arg (f64+ (bytes-f64-at tab (fx+ i 8)) (f64* tau (bytes-f64-at tab (fx+ i 16)))))
-             (v (f64* (bytes-f64-at tab i) (m/cos arg))))
-        (vsop-sum tab (fx- i 24) tau (f64+ sum v)))))
+    (cond
+      ((fx< i 0) sum)
+      ((fx= i 0) (vsop-one tab i tau sum))
+      (t (let* ((j (fx- i 24)) (a (vsop-arg tab i tau)) (b (vsop-arg tab j tau)))
+           (with-sincos2 a b _s c _t d
+             (vsop-sum tab (fx- i 48) tau (f64+ (f64+ sum (f64* (bytes-f64-at tab i) c)) (f64* (bytes-f64-at tab j) d)))
+             (vsop-one tab i tau sum))))))
 
   ;; VSOP87D Earth L, order 0, block 0.
   (defmacro vsop-l0-0 ()
@@ -940,10 +1042,11 @@
       4.0 -1.0 0.0 -1.0 115.0
       2.0 -2.0 0.0 1.0 107.0))
 
-  ;; Reduces the solar-anomaly amplitude by E or E^2 for terms with |M| equal to one or two.
-  (def- eccentric-scale ((mcoef f64) (ecc f64)) -> f64
-    (cond ((f64= mcoef 0.0) 1.0) ((or (f64= mcoef 1.0) (f64= mcoef -1.0)) (f64+ ecc 0.0))
-          (t (f64* ecc ecc))))
+  ;; Reduces the solar-anomaly amplitude by E or E^2 for terms with |M| equal to one or two (inline, so the series
+  ;; loops make no call per row).
+  (defmacro eccentric-scale (mcoef ecc)
+    `(let ((m# ,mcoef) (e# ,ecc))
+       (cond ((f64= m# 0.0) 1.0) ((or (f64= m# 1.0) (f64= m# -1.0)) (f64+ e# 0.0)) (t (f64* e# e#)))))
 
   ;; Computes D, M, M' and F harmonics from one table row.
   (defmacro lunar-arg (tab i d sm mm f)
@@ -952,22 +1055,64 @@
                  (f64* (bytes-f64-at ,tab (fx+ ,i 16)) ,mm))
            (f64* (bytes-f64-at ,tab (fx+ ,i 24)) ,f)))
 
-  ;; Evaluates the 60 joint longitude/distance terms, sharing each fundamental angle.
+  ;; Eccentricity factor of the lunar row at byte offset i.
+  (defmacro lunar-q (tab i ecc) `(eccentric-scale (bytes-f64-at ,tab (fx+ ,i 8)) ,ecc))
+
+  ;; Term of the lunar row at byte offset i from its amplitude word at offset k, factor q and sine or cosine x.
+  (defmacro lunar-term (tab i k q x) `(f64* (f64* (bytes-f64-at ,tab (fx+ ,i ,k)) ,x) ,q))
+
+  ;; Library-trig step for a longitude/distance row outside the fused path, then back to lunar-sum-lr.
+  (def- lunar-lr-slow ((tab str) (i i64) (d f64) (sm f64) (mm f64) (f f64) (ecc f64) (ll f64) (rr f64) (a f64))
+    -> f64-vec
+    (let ((q (lunar-q tab i ecc)))
+      (lunar-sum-lr tab (fx+ i 48) d sm mm f ecc (f64+ ll (lunar-term tab i 32 q (m/sin a)))
+        (f64+ rr (lunar-term tab i 40 q (m/cos a))))))
+
+  ;; The longitude/distance row at byte offset i alone through the fused path (or lunar-lr-slow).
+  (def- lunar-lr-one ((tab str) (i i64) (d f64) (sm f64) (mm f64) (f f64) (ecc f64) (ll f64) (rr f64)) -> f64-vec
+    (let ((a (lunar-arg tab i d sm mm f)) (q (lunar-q tab i ecc)))
+      (with-sincos a s c
+        (lunar-sum-lr tab (fx+ i 48) d sm mm f ecc (f64+ ll (lunar-term tab i 32 q s))
+          (f64+ rr (lunar-term tab i 40 q c)))
+        (lunar-lr-slow tab i d sm mm f ecc ll rr a))))
+
+  ;; Evaluates the 60 joint longitude/distance terms, sharing each fundamental angle, two rows per step so their
+  ;; independent phase evaluations overlap; the accumulation order is unchanged.
   (def- lunar-sum-lr ((tab str) (i i64) (d f64) (sm f64) (mm f64) (f f64) (ecc f64)
                      (ll f64) (rr f64)) -> f64-vec
-    (if (fx= i 2880) (packed ll rr)
-      (let* ((a (lunar-arg tab i d sm mm f))
-             (q (eccentric-scale (bytes-f64-at tab (fx+ i 8)) ecc))
-             (dl (f64* q (f64* (bytes-f64-at tab (fx+ i 32)) (m/sin a))))
-             (dr (f64* q (f64* (bytes-f64-at tab (fx+ i 40)) (m/cos a)))))
-        (lunar-sum-lr tab (fx+ i 48) d sm mm f ecc (f64+ ll dl) (f64+ rr dr)))))
+    (cond
+      ((fx= i 2880) (packed ll rr))
+      ((fx= i 2832) (lunar-lr-one tab i d sm mm f ecc ll rr))
+      (t (let* ((j (fx+ i 48)) (a (lunar-arg tab i d sm mm f)) (b (lunar-arg tab j d sm mm f))
+                (qa (lunar-q tab i ecc)) (qb (lunar-q tab j ecc)))
+           (with-sincos2 a b s c sb cb
+             (let ((l1 (f64+ ll (lunar-term tab i 32 qa s))) (r1 (f64+ rr (lunar-term tab i 40 qa c))))
+               (lunar-sum-lr tab (fx+ i 96) d sm mm f ecc (f64+ l1 (lunar-term tab j 32 qb sb))
+                 (f64+ r1 (lunar-term tab j 40 qb cb))))
+             (lunar-lr-one tab i d sm mm f ecc ll rr))))))
 
-  ;; Evaluates the separate 60-term ecliptic latitude table.
+  ;; Library-trig step for a latitude row outside the fused path, then back to lunar-sum-b.
+  (def- lunar-b-slow ((tab str) (i i64) (d f64) (sm f64) (mm f64) (f f64) (ecc f64) (bb f64) (a f64)) -> f64
+    (lunar-sum-b tab (fx+ i 40) d sm mm f ecc (f64+ bb (lunar-term tab i 32 (lunar-q tab i ecc) (m/sin a)))))
+
+  ;; The latitude row at byte offset i alone through the fused path (or lunar-b-slow).
+  (def- lunar-b-one ((tab str) (i i64) (d f64) (sm f64) (mm f64) (f f64) (ecc f64) (bb f64)) -> f64
+    (let ((a (lunar-arg tab i d sm mm f)))
+      (with-sincos a s _c
+        (lunar-sum-b tab (fx+ i 40) d sm mm f ecc (f64+ bb (lunar-term tab i 32 (lunar-q tab i ecc) s)))
+        (lunar-b-slow tab i d sm mm f ecc bb a))))
+
+  ;; Evaluates the separate 60-term ecliptic latitude table, two rows per step.
   (def- lunar-sum-b ((tab str) (i i64) (d f64) (sm f64) (mm f64) (f f64) (ecc f64) (bb f64)) -> f64
-    (if (fx= i 2400) (f64+ 0.0 bb)
-      (let* ((a (lunar-arg tab i d sm mm f)) (q (eccentric-scale (bytes-f64-at tab (fx+ i 8)) ecc))
-             (db (f64* q (f64* (bytes-f64-at tab (fx+ i 32)) (m/sin a)))))
-        (lunar-sum-b tab (fx+ i 40) d sm mm f ecc (f64+ bb db)))))
+    (cond
+      ((fx= i 2400) (f64+ 0.0 bb))
+      ((fx= i 2360) (lunar-b-one tab i d sm mm f ecc bb))
+      (t (let* ((j (fx+ i 40)) (a (lunar-arg tab i d sm mm f)) (b (lunar-arg tab j d sm mm f)))
+           (with-sincos2 a b s _c sb _cb
+             (lunar-sum-b tab (fx+ i 80) d sm mm f ecc
+               (f64+ (f64+ bb (lunar-term tab i 32 (lunar-q tab i ecc) s))
+                     (lunar-term tab j 32 (lunar-q tab j ecc) sb)))
+             (lunar-b-one tab i d sm mm f ecc bb))))))
 
   ;; Meeus 47 additional latitude terms from Venus, Jupiter and the figure of Earth.
   (def- lunar-extra-b ((ll f64) (mm f64) (f f64) (a1 f64) (a3 f64)) -> f64
@@ -1026,7 +1171,8 @@
       (if (supported? d) (r/Ok (lunar-ecliptic d))
         (r/Err "astro: lunar ephemeris limited to years 1800 through 2050"))))
 
-  ;; Meeus equation of time: apparent solar time minus mean solar time, in minutes.
+  ;; Meeus (28.3) equation of time, apparent minus mean solar time, in minutes: the (28.2) mean longitude
+  ;; uses the published 1/49931, -1/15300 and -1/2000000 terms, and the constant is 0.0057183 degrees.
   (def (astro-equation-of-time a) ((tt a)) -> (r/Result f64 str)
     (match (astro-sun-pos tt)
       ((r/Err why) (r/Err why))
@@ -1036,9 +1182,10 @@
           ((r/Err why) (r/Err why))
           ((r/Ok eps)
            (let* ((tau (f64/ (ephem-days tt) 365250.0))
-                  (ml (rad (horner tau -0.00000002 -0.000065 0.0020 0.03032028 360007.6982779 280.4664567)))
+                  (ml (rad (horner tau -5.0e-7 -6.535947712418301e-5 2.0027638140634075e-5 0.03032028
+                             360007.6982779 280.4664567)))
                   (eqeq (f64* (f64-vec-ref n 0) (m/cos (f64+ eps (f64-vec-ref n 1)))))
-                  (ang (signed (f64- (f64+ ml eqeq) (f64+ (f64-vec-ref sun 3) 0.0001001772294461402)))))
+                  (ang (signed (f64- (f64+ ml eqeq) (f64+ (f64-vec-ref sun 3) 9.980316261679174e-5)))))
              (r/Ok (f64* ang 229.1831180523293))))))))))
 
   ;; JPL SSD Table 1, elements and rates for 1800 through 2050.

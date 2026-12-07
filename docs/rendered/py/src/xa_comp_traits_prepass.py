@@ -1861,6 +1861,7 @@ def xa_op_required_cap(hname0):
                 al_equal(nm, "ffi-write-zigzag") or
                 al_equal(nm, "ffi-write-zigzag-from") or
                 al_equal(nm, "ffi-write-zigzag-array") or
+                al_equal(nm, "ffi-write-i64-dec") or
                 al_equal(nm, "ffi-read-f64-vec") or
                 al_equal(nm, "ffi-read-f64-vec-into!") or
                 al_equal(nm, "ffi-write-f64-vec") or

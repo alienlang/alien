@@ -27,6 +27,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <spawn.h>
@@ -171,7 +172,13 @@ static int bench_read_ready(int fd, uint64_t *out_t1) {
     *out_t1 = monotonic_ns();
     if (memcmp(buf, BENCH_READY_STR, BENCH_READY_LEN) != 0) return -1;
 
-    /* Confirm no extra trailing bytes (outside timing). */
+    /* Confirm no extra trailing bytes (outside timing, bounded so a hung child cannot block forever). */
+    struct pollfd pfd = {.fd = fd, .events = POLLIN | POLLHUP};
+    int prc;
+    do {
+        prc = poll(&pfd, 1u, 5000);
+    } while (prc < 0 && errno == EINTR);
+    if (prc <= 0) return -1;
     char extra;
     ssize_t tail;
     do {
@@ -226,6 +233,7 @@ static int bench_spawn_argv(const char *exec_path, char *const argv_child[], uin
     int r_ok = bench_read_ready(pfd[0], &t1);
     close(pfd[0]);
     posix_spawn_file_actions_destroy(&fa);
+    if (r_ok != 0) (void)kill(pid, SIGKILL);
 
     int status = 0;
     if (bench_wait_child_status(pid, &status) != 0) return -1;
@@ -288,6 +296,7 @@ static int bench_run_fork_exec(const char *baseline_path, uint64_t *out_ns) {
     uint64_t t1 = 0;
     int r_ok = bench_read_ready(pfd[0], &t1);
     close(pfd[0]);
+    if (r_ok != 0) (void)kill(pid, SIGKILL);
 
     int status = 0;
     if (bench_wait_child_status(pid, &status) != 0) return -1;
@@ -348,6 +357,7 @@ static int bench_run_clone_ns(const char *baseline_path, const UnshareMaps *maps
     uint64_t t1 = 0;
     int r_ok = bench_read_ready(pfd[0], &t1);
     close(pfd[0]);
+    if (r_ok != 0) (void)kill(pid, SIGKILL);
 
     int status = 0;
     if (bench_wait_child_status(pid, &status) != 0) return -1;
@@ -437,9 +447,11 @@ static void bench_write_arm_json(FILE *f, const char *name, const char *scope,
     fputs("]\n    }", f);
 }
 
-static int bench_write_json(const char *json_path, const int cpus[2], int cpu_fallback,
-                            uint64_t disk_bytes, int do_cold, int do_warm, int has_baseline,
-                            const BenchSuiteArms *arms) {
+static int bench_report_aliases_disk(const char *disk_path, const char *json_path);
+
+static int bench_write_json(const char *kernel_path, const char *disk_path, const char *json_path,
+                            const int cpus[2], int cpu_fallback, uint64_t disk_bytes,
+                            int do_cold, int do_warm, int has_baseline, const BenchSuiteArms *arms) {
     char kernel_buf[128], cpu_buf[256];
     bench_get_host_meta(kernel_buf, sizeof kernel_buf, cpu_buf, sizeof cpu_buf);
 
@@ -521,6 +533,13 @@ static int bench_write_json(const char *json_path, const int cpus[2], int cpu_fa
     int err = ferror(f);
     if (fclose(f) != 0 || err != 0) {
         fprintf(stderr, "kvm_boot: write json output '%s' failed\n", json_path);
+        (void)unlink(tmp_path);
+        free(tmp_path);
+        return -1;
+    }
+    if ((do_warm && bench_report_aliases_disk(disk_path, json_path)) ||
+        bench_report_aliases_disk(kernel_path, json_path)) {
+        fprintf(stderr, "kvm_boot: benchmark input and JSON destination must be distinct\n");
         (void)unlink(tmp_path);
         free(tmp_path);
         return -1;
@@ -668,13 +687,13 @@ static int bench_warm_plan(const char *kernel, const char *disk, WarmMsrs *plan)
 }
 
 static int bench_warmup_vms(WarmVm warm[WARM_NMODES], const char *kernel, const char *disk,
-                            uint64_t *disk_bytes, BenchSuiteArms *arms) {
+                            int allow_tsc_direct, uint64_t *disk_bytes, BenchSuiteArms *arms) {
     WarmMsrs plan;
     int rc = bench_warm_plan(kernel, disk, &plan);
     if (rc != 0) return rc;
     arms->warm_msr_count = plan.nmsrs;
     for (int i = 0; i < WARM_NMODES; ++i) {
-        rc = vm_warm_init(&warm[i], kernel, disk, (WarmMode)i, &plan);
+        rc = vm_warm_init(&warm[i], kernel, disk, (WarmMode)i, &plan, allow_tsc_direct);
         if (rc != 0) {
             while (i > 0) vm_warm_destroy(&warm[--i]);
             return rc;
@@ -786,7 +805,7 @@ static int run_bench_suite(const char *kernel_path, const char *disk_path, const
     }
     WarmVm reuse[WARM_NMODES];
     if (do_warm) {
-        int rc = bench_warmup_vms(reuse, kernel_path, disk_path, &disk_bytes, &arms);
+        int rc = bench_warmup_vms(reuse, kernel_path, disk_path, !cpu_fallback, &disk_bytes, &arms);
         if (rc != 0) return rc;
     }
     int rc = bench_run_samples(kernel_path, disk_path, baseline_path, unshare_bin, &maps,
@@ -821,7 +840,8 @@ static int run_bench_suite(const char *kernel_path, const char *disk_path, const
         if (arms.lin_clone_ns.ok) bench_compute_stats(&arms.lin_clone_ns);
     }
 
-    if (bench_write_json(json_path, cpus, cpu_fallback, disk_bytes, do_cold, do_warm, has_baseline, &arms) != 0) {
+    if (bench_write_json(kernel_path, disk_path, json_path, cpus, cpu_fallback, disk_bytes,
+                         do_cold, do_warm, has_baseline, &arms) != 0) {
         return 1;
     }
     bench_print_summary(cpus, cpu_fallback, do_cold, do_warm, has_baseline, &arms);

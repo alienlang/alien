@@ -2069,7 +2069,8 @@
       (equal rtn "rt_ffi_scan_copy_json_str") (equal rtn "rt_ffi_parse_i64_to")
       (equal rtn "rt_ffi_read_leb128_to") (equal rtn "rt_ffi_read_zigzag_to") (equal rtn "rt_ffi_read_zigzag_array")
       (equal rtn "rt_ffi_write_leb128") (equal rtn "rt_ffi_write_zigzag")
-      (equal rtn "rt_ffi_write_zigzag_from") (equal rtn "rt_ffi_write_zigzag_array")))
+      (equal rtn "rt_ffi_write_zigzag_from") (equal rtn "rt_ffi_write_zigzag_array")
+      (equal rtn "rt_ffi_write_bytes") (equal rtn "rt_ffi_write_i64_dec")))
 
 ;; True for verified call.rt targets that cannot mutate TC[sandbox] (Tier-1 FFI, read-only scan/string, pure numeric).
 (def xa-air-opt-l-sbpos-rt-pure-p (rtn)
@@ -2109,7 +2110,7 @@
         ((fx= c2 108)
          (or (equal op "l.load") (equal op "l.loadx") (equal op "l.load.imm")
              (equal op "l.lt") (equal op "l.le")))
-        ((fx= c2 109) (or (equal op "l.mul") (equal op "l.mul.ovf")))
+        ((fx= c2 109) (or (equal op "l.mul") (equal op "l.mul.ovf") (equal op "l.memcpy")))
         ((fx= c2 110) (or (equal op "l.ne") (equal op "l.neg") (equal op "l.not") (equal op "l.nop")))
         ((fx= c2 111) (equal op "l.or"))
         ((fx= c2 112) (equal op "l.ptr.to.i64"))
@@ -2211,6 +2212,7 @@
            (equal rtn "rt_ffi_read_i32") (equal rtn "rt_ffi_read_u32") (equal rtn "rt_ffi_write_i32")
            (equal rtn "rt_ffi_read_f64") (equal rtn "rt_ffi_write_f64")
            (equal rtn "rt_ffi_write_leb128") (equal rtn "rt_ffi_write_zigzag")
+           (equal rtn "rt_ffi_write_bytes") (equal rtn "rt_ffi_write_i64_dec")
            (equal rtn "rt_ffi_ptr_add"))
        (put nz-m p1 t))
       (t nz-m))))
@@ -2224,6 +2226,7 @@
       (equal rtn "rt_ffi_read_leb128_to") (equal rtn "rt_ffi_read_zigzag_to") (equal rtn "rt_ffi_read_zigzag_array")
       (equal rtn "rt_ffi_write_leb128") (equal rtn "rt_ffi_write_zigzag")
       (equal rtn "rt_ffi_write_zigzag_from") (equal rtn "rt_ffi_write_zigzag_array")
+      (equal rtn "rt_ffi_write_bytes") (equal rtn "rt_ffi_write_i64_dec")
       (equal rtn "rt_ffi_find_json_special") (equal rtn "rt_ffi_skip_json_ws")))
 
 ;; True when operand `opnd` is a proven fixnum SSA variable under `fix-v` (raw `'imm-i` immediates are never
@@ -2950,22 +2953,6 @@
                        (merged (xa-air-opt-h-merge-blks blocks 0 nb bm0 nil)))
                   (xa-air-opt-l-append-blks merged 0 nb (list b-pre b-trp) nil))
                 (xa-air-opt-l-sbpos-try-split-loop (cdr rpo) blocks preds in-m out-m blkidx info nb)))))))))
-
-;; Blocks of `rpo` (in order) passing the cheap tests both sandbox peelings (try-split-loop / -hdr) require: non-entry,
-;; `sb == nil` entry state, >= 2 non-handler preds mixing `sb` states (pred-sb-mix), <= 8 insts ending in `br`. Both
-;; skip every other block, so walking only these finds the same first match without per-block name-clash scans.
-(def xa-air-opt-l-sbpos-split-cands (rpo blocks preds in-m out-m blkidx info acc)
-  (if (null rpo)
-    (reverse acc)
-    (let* ((b (car rpo))
-           (st (get in-m b))
-           (ps (get preds b))
-           (blk (vec-ref blocks b))
-           (term (xa-air-blk-term blk))
-           (ok (and (not (fx= b 0)) (not (null st)) (not (nth 0 st)) (not (eq ps 'handler)) (pairp ps) (pairp (cdr ps))
-                    (fx<= (vec-len (xa-air-blk-insts blk)) 8) (not (null term)) (equal (str (xa-air-term-op term)) "br")
-                    (not (null (xa-air-opt-l-sbpos-pred-sb-mix ps b blocks out-m blkidx info nil nil))))))
-      (xa-air-opt-l-sbpos-split-cands (cdr rpo) blocks preds in-m out-m blkidx info (if ok (cons b acc) acc)))))
 
 ;; Forward dataflow pass folding dominated `sandbox == 2` and `wp > 0` guards to compile-time b1 constants,
 ;; plus W12C loop-header sandbox pre-check peeling when entry has `sb=nil` and back-edges prove `sb=t`.

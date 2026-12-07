@@ -11,8 +11,8 @@
 #define COM1 0x3f8u
 #define VIRTIO_REG_BYTES 512u
 #define DMA_PAYLOAD 512u
-/* boot_blk_desc: descriptors 0..127, avail 128..149, used 160..229, header 240..255, status 256. */
-#define BLK_RING_BYTES 257u
+/* boot_blk_desc8k: descs 0..95, avail 128..149, used 160..229, hdr0 240..255, st0 256, hdr1 272..287, st1 288. */
+#define BLK_RING_BYTES 289u
 #define BOOT_RAM_LIMIT 0x800000u
 #define MB2_LOADER_MAGIC 0x36d76289u
 #define PVH_START_MAGIC 0x336ec578u
@@ -27,7 +27,10 @@ extern int64_t boot_ipc(void *, size_t, uint64_t, uint64_t, uint64_t);
 extern int64_t boot_pte_map(void *, size_t, uintptr_t);
 extern int64_t boot_blk_init(void *, size_t, void *, size_t, uintptr_t);
 extern int64_t boot_blk_request(void *, size_t, void *, size_t, uintptr_t, uint64_t);
+extern int64_t boot_blk_read8k(void *, size_t, void *, size_t, uintptr_t, uint64_t);
+extern int64_t boot_blk_ack_isr(void *, size_t);
 extern uint64_t boot_blk_capacity(const void *, size_t);
+extern int alienfs_crc_selftest(void);
 extern void enter_probe(void), isr_ud(void), isr_gp(void), isr_pf(void), isr_df(void), isr_bad(void);
 extern void isr_0(void), isr_1(void), isr_2(void), isr_3(void), isr_4(void), isr_5(void), isr_7(void),
             isr_10(void), isr_11(void), isr_12(void), isr_16(void), isr_17(void), isr_18(void), isr_19(void), isr_21(void);
@@ -69,8 +72,9 @@ static _Alignas(16) struct tss64 tss;
 static _Alignas(16) struct gate64 idt[256];
 static _Alignas(16) uint8_t caps[16 * 32], objs[8 * 16], ring[16 + 4 * 24];
 static _Alignas(8) uint8_t bitmap[8];
-static _Alignas(PAGE) uint8_t frames[SLOTS][PAGE], dma[DMA_PAYLOAD + PAGE];
-_Static_assert(sizeof(dma) == DMA_PAYLOAD + PAGE, "DMA buffer holds the ring and a 4 KiB payload");
+static _Alignas(PAGE) uint8_t dma[DMA_PAYLOAD + 2 * PAGE];
+static _Alignas(PAGE) uint8_t frames[SLOTS][PAGE] __attribute__((section(".bss.cold")));
+_Static_assert(sizeof(dma) == DMA_PAYLOAD + 2 * PAGE, "DMA buffer holds the ring and two 4 KiB payloads");
 static struct domain domains[SLOTS];
 static void *blk;
 static uint64_t blk_sectors;
@@ -290,6 +294,9 @@ int os_debug_gate_ok(void) {
         prior = tops[i];
     }
     return tr == 0x38 && tss.rsp[0] == (uintptr_t)exception_stack_top &&
+           boot_pte_map(BUF_ARGS(user_pt), UINT64_C(1) << 52) == -1 &&
+           boot_pte_map(BUF_ARGS(user_pt), 1) == -1 &&
+           alienfs_crc_selftest() &&
            debug_at_syscall_entry(1, 0x18, entry) && !debug_at_syscall_entry(1, 0x18, entry + 1) &&
            !debug_at_syscall_entry(14, 0x18, entry);
 }
@@ -444,9 +451,16 @@ int os_block_sector(uint32_t sector, int write, void *buf) {
     return 0;
 }
 
-/* Replay borrows the DMA payload only until the next request on this single polled queue. */
-const uint8_t *os_block_read4k(uint32_t sector) {
-    return disk_request(sector, 0, 1) == 0 ? dma + DMA_PAYLOAD : NULL;
+/* Replay borrows the 8 KiB DMA window until the next request on this single polled queue. */
+const uint8_t *os_block_read8k(uint32_t sector) {
+    if (!blk || blk_sectors < 16u || (uint64_t)sector > blk_sectors - 16u) return NULL;
+    int64_t rc = boot_blk_read8k(blk, VIRTIO_REG_BYTES, BUF_ARGS(dma), (uintptr_t)dma, sector);
+    if (rc == -2 || rc == -3) blk = NULL;
+    return rc == 0 ? dma + DMA_PAYLOAD : NULL;
+}
+
+void os_block_ack_isr(void) {
+    if (blk) (void)boot_blk_ack_isr(blk, VIRTIO_REG_BYTES);
 }
 
 /* A benchmark/quirk boot can exclude replay from startup, but not from any FS access. */
@@ -671,7 +685,7 @@ static void check_boot_info(void) {
         boot_info > BOOT_RAM_LIMIT - sizeof(*si) || si->magic != PVH_START_MAGIC)
         panic("PVH start_info");
     const uint64_t n = si->memmap_entries, map = si->memmap_paddr;
-    if (si->version < 1 || n == 0 || n > 64 || map >= BOOT_RAM_LIMIT ||
+    if (si->version < 1 || n == 0 || n > 64 || map == 0 || map >= BOOT_RAM_LIMIT ||
         n * sizeof(struct hvm_memmap_entry) > BOOT_RAM_LIMIT - map) panic("PVH memmap");
     const struct hvm_memmap_entry *e = (const void *)(uintptr_t)map;
     uint64_t ram = 0;

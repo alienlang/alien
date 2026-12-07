@@ -19,6 +19,22 @@ For a standalone run, compile each file with `build/alien --strict-types --lib-d
 
 For SHA-256 run the native binary both with `ALIEN_NO_SHA_NI` unset and with `ALIEN_NO_SHA_NI=1`. Require SHA-NI, SSSE3 and SSE4.1 CPU feature flags before counting the auto run as hardware coverage. On AArch64 QEMU set `ALIEN_A64_SHA2=0` and `ALIEN_A64_SHA2=1` in separate runs, leaving `ALIEN_NO_SHA_NI` unset. Setting `1` is still subject to the guest's feature bits. Use QEMU translation logs (`-d op -D <log>`) in a fresh process for each case: require calls to `crypto_sha256h`, `crypto_sha256h2`, `crypto_sha256su0` and `crypto_sha256su1` only in the enabled trace. A digest PASS without dispatch evidence is functional parity, not hardware coverage.
 
+## WebAssembly crypto parity
+
+From the repository root, build the tools with `make` before running the suite:
+
+```sh
+build/alien-run tests/crypto/wasm32_crypto_test.aln
+```
+
+When reusing a build directory after a rebase, run `make -B assemble && make NO_CACHE=1 compiler` before `make` and the post-rebase self-tests. Phase 2 compares the installed Stage-2 compiler against a Stage-3 built from the current checkout, so a stale compiler can fail even when the rebased sources reach a fixed point. The parity runner logs the SHA-256 of the compiler it uses.
+
+The runner builds the same [deterministic driver](wasm32_crypto_driver.aln) with `--caps none --strict-types --shake` for x86-64 Linux, WebAssembly (Web), and WASI Preview 1. It checks 13 raw SHA-256 digests against independent known answers and 17 transcript fingerprints pinned from x86-64. The transcripts cover SHA-512/384, SHA3-256, SHAKE128/256, HMAC, HKDF, PBKDF2, SCRAM, AES-128/256-CT and GCM, ChaCha20-Poly1305, X25519, Ed25519, ECDSA P-256, ML-KEM-768, ML-DSA-65, SLH-DSA-SHA2-128s, HPKE Base (X25519 and X-Wing), DER, X.509, JWT/JWKS, Noise NK, and age. P-256 ECDH is not exposed by the current library. The test exercises `exp.crypto/ct-eq`; this revision has no `bytes-ct-eq` builtin.
+
+Node runs WASI through `node:wasi`; Bun uses a small Preview 1 adapter for the fixture's diagnostics and exit. Bun intentionally rejects fixture reads and clock calls because the driver is pure. Both engines instantiate Web modules without imports. Each fixture has a distinct nonzero success status, so a no-op entry point cannot pass. Missing engines and a missing x86-64 native run are reported as `[SKIP]`. Only a complete run prints `WASM32_CRYPTO_OK`. `make verify-crypto` records partial coverage as skipped and fails on it in strict mode. This is functional evidence for those hosts, not a browser run or a constant-time audit.
+
+The size check builds separate X25519-only (`exp.crypto_field25519`) and SHA-256-only (`exp.crypto`) apps. Each declares `(export xa-cli-main)` so unrelated module exports do not become tree-shaking roots. The runner checks byte ceilings. Each host checks the emitted Wasm name section for the expected function and for selected PQC, X.509 and TLS symbols that must stay out, then executes both minimal apps. A separate SHA-256 digest chain reports process-inclusive throughput on 64.125 MiB per run; it includes startup and is not a latency or side-channel benchmark.
+
 ## Native timing
 
 Use a quiet Linux host and an idle physical core (including its SMT sibling). The nursery may collect even with a large `--gc-size`: the runtime starts with a smaller allocation window. Instead, timing mode uses scoped arenas for fixture setup, warmup, trial bookkeeping and per-call scratch. The timer starts after entering the call's arena and stops before checking the result and leaving the arena. Warmup exercises the linked code and the scratch space before timing. Arenas can still fall back to GC, so check the runtime's actual counters, not the configured heap size.

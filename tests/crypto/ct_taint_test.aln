@@ -472,7 +472,7 @@
        (inject (read-file (cat repo "/lib/exp/crypto_hpke.aln")) "ghash-mul-probe" (cov-hpke-probe)) "\n"
        (bundle repo (list "lib/exp/crypto_mldsa_ntt.aln"))
        (inject (read-file (cat repo "/lib/exp/crypto_mldsa.aln"))
-               "dsa-reject-probe dsa-hints-probe dsa-parts-probe dsa-compact-probe dsa-ball-probe" (cov-dsa-probe)) "\n"
+               "dsa-reject-probe dsa-fused-probe dsa-w-high-probe dsa-compact-probe dsa-ball-probe" (cov-dsa-probe)) "\n"
        "(import exp.crypto :as c)\n(import exp.crypto_field25519 :as f)\n(import exp.crypto_mlkem :as kem)\n"
        "(import exp.crypto_mldsa :as dsa)\n(import exp.crypto_mldsa_ntt :as dn)\n(import exp.crypto_hpke :as hp)\n"
        "(def- kem-fo-probe ((ct str) (ct2 str) (kbar str) (kprime str)) -> str\n"
@@ -483,7 +483,7 @@
            (print (c/x25519 k k)) (print (c/chacha20-poly1305-seal k n k k))\n"
        "           (print (c/poly1305-mac k k)) (print (c/chacha-qr-probe 1 2 3 4)) (print (hp/ghash-mul-probe 1 2 3 4 5 6 7 8))\n"
        "           (print (kem-fo-probe k k k k)) (print (dn/make-hint 1 2 95232)) (print (dsa/dsa-reject-probe k))\n"
-       "           (print (dsa/dsa-hints-probe k)) (print (dsa/dsa-parts-probe k))\n"
+       "           (print (dsa/dsa-fused-probe k)) (print (dsa/dsa-w-high-probe k))\n"
        "           (print (dsa/dsa-compact-probe (cat k k k k k k k k k k k k k k k k)))\n"
        "           (print (dsa/dsa-ball-probe (cat k k k k k k k k k k k k k k k k k))) 0)))\n"))
 
@@ -509,21 +509,23 @@
   (cat "  (def ghash-mul-probe ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (h0 i64) (h1 i64) (h2 i64) (h3 i64)) -> i64\n"
        "    (fxxor (ghash-mul-word 0 a0 a1 a2 a3 h0 h1 h2 h3) (ghash-mul-word 3 a0 a1 a2 a3 h0 h1 h2 h3)))\n"))
 
-;; ML-DSA signing probes over secret vectors built from secret bytes: the combined 4-bound reject mask, hint
-;; generation, decompose-ct high/low extraction, oblivious ExpandS compaction and SampleInBall position replay.
+;; ML-DSA signing probes over secret vectors: the reference reject mask, fused z and hint checks,
+;; w1 extraction, oblivious ExpandS compaction and SampleInBall position replay.
 (def- cov-dsa-probe () -> str
   (cat "  (def- probe-vec ((v !i64-vec) (s str) (i i64) (n i64) (b i64)) -> !i64-vec\n"
-       "    (if (fx>= i n) v (probe-vec (put v i (fx- (fxand (byte s (fxand i 31)) 127) b)) s (fx+ i 1) n b)))\n"
+       "    (if (fx>= i n) v (probe-vec (put v (scratch-index i) (fx- (fxand (byte s (fxand i 31)) 127) b)) s (fx+ i 1) n b)))\n"
        "  (def dsa-reject-probe ((s str)) -> i64\n"
        "    (n/reject-mask (probe-vec (i64-vec-make 1280 0) s 0 1280 64) (probe-vec (i64-vec-make 1536 0) s 0 1536 64)\n"
        "                   (probe-vec (i64-vec-make 1536 0) s 0 1536 64) (probe-vec (i64-vec-make 1536 0) s 0 1536 0)\n"
        "                   524288 261888 196 55))\n"
-       "  (def dsa-hints-probe ((s str)) -> i64\n"
-       "    (at (hints (i64-vec-make 1536 0) (probe-vec (i64-vec-make 1536 0) s 0 1536 0)\n"
-       "               (probe-vec (i64-vec-make 1536 0) s 0 1536 64) 0 1536 261888) 7))\n"
-       "  (def dsa-parts-probe ((s str)) -> i64\n"
-       "    (fxxor (at (parts (i64-vec-make 256 0) (probe-vec (i64-vec-make 256 0) s 0 256 0) 0 256 261888 t) 3)\n"
-       "           (at (parts (i64-vec-make 256 0) (probe-vec (i64-vec-make 256 0) s 0 256 0) 0 256 261888 nil) 3)))\n"
+       "  (def dsa-fused-probe ((s str)) -> i64\n"
+       "    (let* ((r (probe-vec (i64-vec-make 256 0) s 0 256 0))\n"
+       "           (d (probe-vec (i64-vec-make 256 0) s 0 256 64))\n"
+       "           (h (hints (i64-vec-make 257 0) r d 0 256 261888 261692 55 0 0))\n"
+       "           (z (combine-z (probe-vec (i64-vec-make 257 0) s 0 256 0) d 0 256 524092 0)))\n"
+       "      (fxor (i64-vec-ref h 256) (i64-vec-ref z 256))))\n"
+       "  (def dsa-w-high-probe ((s str)) -> i64\n"
+       "    (i64-vec-ref (w-high (i64-vec-make 256 0) (probe-vec (i64-vec-make 256 0) s 0 256 64) 0 256 261888) 3))\n"
        "  (def dsa-compact-probe ((buf str)) -> i64 (at (small-loop (i64-vec-make 257 0) 0 buf 4) 9))\n"
        "  (def dsa-ball-probe ((buf str)) -> i64 (at (ball-ct buf 49) 11))\n"))
 
@@ -543,8 +545,8 @@
         "exp.crypto/poly1305-freeze-limb:1x,2x,3x,4x,5x" "exp.crypto/poly1305-finish:0s,1x,2x,3x,4x,5x"
         "exp.crypto/poly1305-fast:0s,3x,4x,5x,6x,7x,8x,9x,10x,11x,12x,13x,14x,15x,16x"
         "exp.crypto_hpke/ghash-mul-word:1x,2x,3x,4x,5x,6x,7x,8x" "ghash-mul-probe:0x,1x,2x,3x,4x,5x,6x,7x"
-        "kem-fo-probe:0s,1s,2s,3s" "exp.crypto_mldsa_ntt/make-hint:0x,1x" "dsa-reject-probe:0s" "dsa-hints-probe:0s"
-        "dsa-parts-probe:0s" "dsa-compact-probe:0s" "dsa-ball-probe:0s"))
+        "kem-fo-probe:0s,1s,2s,3s" "exp.crypto_mldsa_ntt/make-hint:0x,1x" "dsa-reject-probe:0s" "dsa-fused-probe:0s"
+        "dsa-w-high-probe:0s" "dsa-compact-probe:0s" "dsa-ball-probe:0s"))
 
 ;; Mutation fixture: renamed copies of audited library modules, each with one deliberate leak introduced into an
 ;; audited function, plus a driver reaching them.

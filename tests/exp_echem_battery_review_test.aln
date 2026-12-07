@@ -1,0 +1,85 @@
+;;; Numerical regressions from independent review of the electrochemistry package.
+(import result :as r)
+(import exp.echem_kinetics :as k)
+(import exp.echem_eis :as e)
+(import exp.echem_spm :as b)
+(import exp.quant_math :as m)
+(import exp.stats_num :as num)
+
+;; Fixture failures must not be counted as rejections of the actual witness.
+(def- (ok a) ((x (r/Result a str))) -> a
+  (match x ((r/Ok v) v) ((r/Err msg) (error msg))))
+
+;; Checks endpoint errors in physical units and retains a diagnostic on failure.
+(def- near ((x f64) (target f64) (tol f64) (label str)) -> bool
+  (if (f64< (m/abs-f (f64- x target)) tol) t (error (cat label ": " (f64->str x) " vs " (f64->str target)))))
+
+;; Constructs a simple cell with independently chosen occupancy, capacity and film.
+(def- cell ((p f64) (cap f64) (film f64)) -> b/EchemCell
+  (ok (b/echem-spm-cell (ok (b/echem-spm-particle 1e-13 1e-5 cap 8.0 p))
+        (ok (b/echem-spm-particle 1e-13 1e-5 cap 8.0 0.8)) film 170.0 0.25 298.15 298.15)))
+
+;; An inadmissible loaded surface is not evidence that a voltage cutoff was reached.
+(def missing-bracket () -> bool
+  (match (b/echem-spm-cc (cell 0.9999999999999998 1.0 0.0) 1.0 2.0 1.0 8 1 (k/echem-default-limits))
+    ((r/Err _) t)
+    ((r/Ok hit) (error (cat "unreachable voltage reported as reached: " (f64->str (f64-vec-ref (cdr hit) 2)))))))
+
+;; A small reachable current needs relative, not full-interval absolute, bracket resolution.
+(def small-current () -> bool
+  (let* ((hit (ok (b/echem-spm-cc (cell 0.2 18000.0 1.0e8) 1.0 3.5 1.0 8 1 (k/echem-default-limits))))
+         (rows (cdr hit)) (cur (f64-vec-ref rows 1)))
+    (and (eq (car hit) 'voltage-cutoff) (f64> cur 0.0)
+         (near cur 6.28e-9 1e-17 "positive cutoff current")
+         (near (f64-vec-ref rows 2) 3.5 1e-9 "tiny-current voltage"))))
+
+;; Samples several decades, including frequencies at which the lead terms dominate.
+(def- freq ((i i64) (out !f64-vec)) -> f64-vec
+  (if (fx= i 60) out
+    (freq (fx+ i 1) (f64-vec-set out i (m/exp (f64+ -4.0 (f64* 16.0 (f64/ (f64 i) 59.0))))))))
+
+;; Every ideal tail and extreme scale must remain a valid causal waveform.
+(def- causal ((c e/EchemCircuit) (f f64-vec) (terms int) (label str)) -> bool
+  (let* ((lim (k/echem-default-limits)) (z (ok (e/echem-eis-eval c f lim)))
+         (ans (ok (e/echem-eis-kk-check f z terms 1e-4 lim))))
+    (if (car ans) (near (f64-vec-ref (cdr ans) 1) 0.0 1e-4 label)
+      (error (cat label " rejected, peak=" (f64->str (f64-vec-ref (cdr ans) 1)))))))
+
+;; Causal inductance is not approximated by a signed collection of Debye poles.
+(def kk-inductor () -> bool
+  (let* ((f (freq 0 (num/fresh-f64 60))) (lim (k/echem-default-limits))
+         (l (ok (e/echem-eis-element 'l 1.0e-6 0.0)))
+         (rc (ok (e/echem-eis-dual-rc 0.01 0.1 1.0 0.2 0.5))))
+    (and (causal l f 20 "microhenry")
+         (causal (ok (e/echem-eis-element 'l 1.0e-3 0.0)) f 20 "millihenry")
+         (causal (ok (e/echem-eis-series rc l lim)) f 48 "cell with inductive lead"))))
+
+;; The other ideal tail is a causal integrator (pole at the origin), not a measurement defect.
+(def kk-capacitor () -> bool
+  (causal (ok (e/echem-eis-element 'c 1.0e-3 0.0)) (freq 0 (num/fresh-f64 60)) 20 "ideal capacitor"))
+
+;; Normal equations must not square a weight of order 1e-165.
+(def kk-scale () -> bool
+  (let ((f (freq 0 (num/fresh-f64 60))))
+    (and (causal (ok (e/echem-eis-element 'r 1.0e165 0.0)) f 20 "large resistance")
+         (causal (ok (e/echem-eis-element 'r 1.0e-165 0.0)) f 20 "small resistance"))))
+
+;; A rounded short must not mask a singular branch in either child order.
+(def parallel-singular () -> bool
+  (let* ((lim (k/echem-default-limits)) (freq (f64-vec-make 1 0.07957747154594767))
+         (short (ok (e/echem-eis-element 'l (bits->f64 1) 0.0)))
+         (l (ok (e/echem-eis-element 'l 2.0 0.0))) (c (ok (e/echem-eis-element 'c 2.0 0.0)))
+         (bad (ok (e/echem-eis-parallel l c lim)))
+         (a (ok (e/echem-eis-parallel short bad lim))) (b0 (ok (e/echem-eis-parallel bad short lim))))
+    (if (and (r/err-p (e/echem-eis-eval a freq lim)) (r/err-p (e/echem-eis-eval b0 freq lim))) t
+      (error "a rounded short masked a nonfinite parallel child"))))
+
+;; Reference is from decimal bisection of exp(a*x)-exp(-c*x)=1 at 70 digits.
+(def flat-butler-volmer () -> bool
+  (let ((eta (ok (k/echem-bv-overpotential 1 298.15 1.0 1.0e-15 0.99 1.0))))
+    (near eta 0.8068970524985512 1.0e-12 "near-flat inverse Butler-Volmer")))
+
+;; Published baseline and fixed builds can call each regression independently.
+(def main () -> str
+  (if (and (missing-bracket) (small-current) (kk-inductor) (kk-capacitor) (kk-scale) (parallel-singular) (flat-butler-volmer))
+    "ECHEM_REVIEW_OK 7/7 ALL_TESTS_PASSED" (error "electrochemistry review regression failed")))

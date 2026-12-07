@@ -1,5 +1,6 @@
-# [Alien pure view (python) | 254 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 259 fns, 0 structs | 2 effectful]
 from __future__ import annotations
+from typing import Annotated
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1809,6 +1810,7 @@ def xa_be_wasm_compact_specs():
             ["__wasm_chk4", ["i64"], ["i32"], [126], [127]],
             ["__wasm_chk8", ["i64"], ["i32"], [126], [127]],
             ["__wasm_chk16", ["i64"], ["i32"], [126], [127]],
+            ["__wasm_chk16_off", ["i64", "i64"], ["i32"], [126, 126], [127]],
             ["__wasm_pro", ["i32", "i32", "i32"], ["i32"], [127, 127, 127], [127]],
             ["__wasm_pro_ng", ["i32", "i32", "i32"], ["i32"], [127, 127, 127], [127]],
             ["__wasm_pro0", None, None, None, None],
@@ -2018,7 +2020,12 @@ def xa_be_wasm_compact_stub_body(nm, mc):
             None,
             xa_be_wasm_asm(None, lget(0), lget(1), op(124), lget(2), rcall(xa_be_wasm_fidx("__wasm_st64", mc)))
         ]
-    ), "__wasm_st64_8"(xa_be_wasm_st64_k_body(8, mc)), "__wasm_st64_16"(xa_be_wasm_st64_k_body(16, mc)), "__wasm_st64_24"(xa_be_wasm_st64_k_body(24, mc)), "__wasm_st64_32"(xa_be_wasm_st64_k_body(32, mc)), "__wasm_chk1"(xa_be_wasm_chk_body(1, mc)), "__wasm_chk2"(xa_be_wasm_chk_body(2, mc)), "__wasm_chk4"(xa_be_wasm_chk_body(4, mc)), "__wasm_chk8"(xa_be_wasm_chk_body(8, mc)), "__wasm_chk16"(xa_be_wasm_chk_body(16, mc)), "__wasm_pro"(xa_be_wasm_pro_body(None, mc)), "__wasm_pro_ng"(xa_be_wasm_pro_body(True, mc)), "__wasm_pro0"(xa_be_wasm_pro0_body(None, mc)), "__wasm_pro0_ng"(xa_be_wasm_pro0_body(True, mc)), "__wasm_epi"(
+    ), "__wasm_st64_8"(xa_be_wasm_st64_k_body(8, mc)), "__wasm_st64_16"(xa_be_wasm_st64_k_body(16, mc)), "__wasm_st64_24"(xa_be_wasm_st64_k_body(24, mc)), "__wasm_st64_32"(xa_be_wasm_st64_k_body(32, mc)), "__wasm_chk1"(xa_be_wasm_chk_body(1, mc)), "__wasm_chk2"(xa_be_wasm_chk_body(2, mc)), "__wasm_chk4"(xa_be_wasm_chk_body(4, mc)), "__wasm_chk8"(xa_be_wasm_chk_body(8, mc)), "__wasm_chk16"(xa_be_wasm_chk_body(16, mc)), "__wasm_chk16_off"(
+        [
+            None,
+            xa_be_wasm_asm(None, lget(0), lget(1), op(125), gget(xa_be_wasm_g_lim(16)), op(86), trap_if("rt_wasm_oob_trap", mc), lget(0), op(167))
+        ]
+    ), "__wasm_pro"(xa_be_wasm_pro_body(None, mc)), "__wasm_pro_ng"(xa_be_wasm_pro_body(True, mc)), "__wasm_pro0"(xa_be_wasm_pro0_body(None, mc)), "__wasm_pro0_ng"(xa_be_wasm_pro0_body(True, mc)), "__wasm_epi"(
         [
             [126],
             xa_be_wasm_asm(None, gget(xa_be_wasm_g_fp()), ltee(0), op(167), mem(41, 3, 0), gset(xa_be_wasm_g_fp()), lget(0), i64(8), op(124), gset(xa_be_wasm_g_ssp()))
@@ -2129,10 +2136,10 @@ def xa_be_wasm_thunk_body(nm, mc):
     else:
         a0 = xa_be_wasm_asm(None, lget(2), i32(n), op(71), if_(64), lget(0), lget(2), op(173), call_fn("rt_err_arity_clo", mc), unreach(), end(), lget(0), gset(xa_be_wasm_g_clo()))
         a1 = xa_be_wasm_thunk_args(ptys, 0, a0)
-        if ((not (rvt is None)) and al_num_eq(rvt, 126)):
+        if ((not al_truthy(nth(4, info))) and (not (rvt is None)) and al_num_eq(rvt, 126)):
             return xa_obj_wasm_return_call(nth(0, info), a1)
         else:
-            return xa_be_wasm_thunk_ret(rvt, xa_obj_wasm_call(nth(0, info), a1))
+            return xa_be_wasm_thunk_ret(rvt, xa_be_wasm_call_legacy(info, xa_obj_wasm_call(nth(0, info), a1)))
 
 # Load thunk arguments argv[i] converted to the callee's parameter valtypes.
 def xa_be_wasm_thunk_args(ptys, i, acc):
@@ -2686,7 +2693,14 @@ def xa_be_wasm_gen_init_program(top_fn, mc0):
     a4 = (
         (
             lambda a:
-                (a if (xa_be_wasm_info_rvt(xa_be_wasm_fn_info(top_fn, mc3)) is None) else xa_obj_wasm_drop(a))
+                (
+                    lambda info:
+                        (
+                            a
+                            if (xa_be_wasm_info_rvt(info) is None)
+                            else xa_obj_wasm_drop(xa_be_wasm_call_legacy(info, a))
+                        )
+                )(xa_be_wasm_fn_info(top_fn, mc3))
         )(xa_obj_wasm_call(xa_be_wasm_fidx(top_fn, mc3), head(r3)))
         if al_truthy(has_top)
         else head(r3)
@@ -2736,7 +2750,11 @@ def xa_be_wasm_gen_main(entry, mc):
         if (pairp(einfo) and pairp(nth(1, einfo)))
         else True
     )
-    call_entry = (xa_obj_wasm_i64_const(7, None) if (einfo is None) else (xa_obj_wasm_i64_const(7, xa_obj_wasm_call(nth(0, einfo), None)) if (xa_be_wasm_info_rvt(einfo) is None) else xa_be_wasm_conv(xa_be_wasm_info_rvt(einfo), 126, xa_obj_wasm_call(nth(0, einfo), None))))
+    call_entry = (xa_obj_wasm_i64_const(7, None) if (einfo is None) else (xa_obj_wasm_i64_const(7, xa_obj_wasm_call(nth(0, einfo), None)) if (xa_be_wasm_info_rvt(einfo) is None) else xa_be_wasm_conv(
+        xa_be_wasm_info_rvt(einfo),
+        126,
+        xa_be_wasm_call_legacy(einfo, xa_obj_wasm_call(nth(0, einfo), None))
+    )))
     body = xa_be_wasm_asm(None, call_fn("__wasm_rt_init", mc), xa_be_wasm_acc_append(call_entry), ltee(0), i64(7), op(131), op(80), if_(127), lget(0), i64(3), op(135), op(167), else_(), i32(0), end())
     dflt = xa_be_wasm_asm(None, i32((scr + 8)), mem(40, 2, 0))
     a0 = xa_be_wasm_helper_guard(sv, 127, body, dflt, mc)
@@ -2812,7 +2830,7 @@ def xa_be_wasm_gen_export(d, mc):
             (
                 xa_obj_wasm_i64_const(7, a)
                 if (xa_be_wasm_info_rvt(info) is None)
-                else xa_be_wasm_conv(xa_be_wasm_info_rvt(info), 126, a)
+                else xa_be_wasm_conv(xa_be_wasm_info_rvt(info), 126, xa_be_wasm_call_legacy(info, a))
             )
     )(xa_obj_wasm_call(nth(0, info), xa_be_wasm_push_slots(0, np, fx, None)))
     body = xa_be_wasm_asm(None, call_fn("__wasm_rt_init", mc), i32((xa_be_wasm_scratch() + 24)), i32(0), mem(54, 2, 0), i32(xa_be_wasm_lasterr()), i32(0), mem(58, 0, 0), xa_be_wasm_pro(fx, mc), xa_be_wasm_exp_params(ps, 0, fx, mc), xa_be_wasm_acc_append(call), xa_be_wasm_ffi_out(ret, mc))
@@ -3026,19 +3044,38 @@ def xa_be_wasm_data_lbls(ins, m):
     else:
         return xa_be_wasm_data_lbls(tail(ins), (map_put(m, nth(1, head(ins)), True) if al_num_eq(head(head(ins)), 0) else m))
 
-# Register a list of AIR functions as callables with consecutive indices, returning (mc . next-idx).
-def xa_be_wasm_reg_air(fns, idx, mc):
+# Register AIR callables, enabling native fixed multi-results only for user code.
+def xa_be_wasm_reg_air(fns, idx, mc, user_p):
     if (fns is None):
         return cons(mc, idx)
     else:
         f = head(fns)
+        rets = xa_air_fn_rets(f)
+        var_p = xa_air_v_has_attr_p(xa_air_fn_attrs(f), "var-results")
         rec = [
             idx,
             xa_be_wasm_ptypes(xa_air_fn_params(f), None),
-            xa_air_fn_rets(f),
-            al_bool((not (xa_air_v_has_attr_p(xa_air_fn_attrs(f), "var-results") is None)))
+            rets,
+            var_p,
+            (
+                (
+                    (
+                        (
+                            xa_be_wasm_native_rets_p(xa_air_fn_blocks(f), 0, xa_list_len(rets))
+                            if (xa_list_len(rets) <= 8)
+                            else None
+                        )
+                        if pairp(tail(rets))
+                        else None
+                    )
+                    if (not al_truthy(var_p))
+                    else None
+                )
+                if al_truthy(user_p)
+                else None
+            )
         ]
-        return xa_be_wasm_reg_air(tail(fns), al_wrap((idx + 1)), map_put(mc, "fns", map_put(mc.get("fns"), xa_air_fn_name(f), rec)))
+        return xa_be_wasm_reg_air(tail(fns), al_wrap((idx + 1)), map_put(mc, "fns", map_put(mc.get("fns"), xa_air_fn_name(f), rec)), user_p)
 
 # AIR parameter type names of a parameter list.
 def xa_be_wasm_ptypes(ps, acc):
@@ -3548,9 +3585,9 @@ def xa_be_wasm_compile_mod(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_
     mc0c = map_put(mc0b, "nogc", xa_be_wasm_nogc_set(xa_append_fast(ufns, xa_append_fast(rfns, own_fns))))
     stub_specs = xa_be_wasm_stub_specs()
     r0 = xa_be_wasm_reg_named(stub_specs, nimp, mc0c)
-    r1 = xa_be_wasm_reg_air(ufns, tail(r0), head(r0))
-    r2 = xa_be_wasm_reg_air(rfns, tail(r1), head(r1))
-    r3 = xa_be_wasm_reg_air(own_fns, tail(r2), head(r2))
+    r1 = xa_be_wasm_reg_air(ufns, tail(r0), head(r0), True)
+    r2 = xa_be_wasm_reg_air(rfns, tail(r1), head(r1), None)
+    r3 = xa_be_wasm_reg_air(own_fns, tail(r2), head(r2), None)
     gspecs = xa_be_wasm_gen_specs(lib_p, exps)
     r5 = xa_be_wasm_reg_named(gspecs, tail(r3), head(r3))
     helpers_n = 14
@@ -3635,10 +3672,11 @@ def xa_be_wasm_compile_mod(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_
     )
     remap = tail(shk)
     exports = xa_be_wasm_remap_exports(exports0, remap, None)
+    types = xa_obj_wasm_pp_types(reverse(mc6.get("typelist")), head(imp_r), head(shk))
     spec = [
-        cons(sym("types"), reverse(mc6.get("typelist"))),
-        cons(sym("imports"), head(imp_r)),
-        cons(sym("funcs"), head(shk)),
+        cons(sym("types"), nth(0, types)),
+        cons(sym("imports"), nth(1, types)),
+        cons(sym("funcs"), nth(2, types)),
         cons(sym("table"), [al_wrap((nthunk + 1)), al_wrap((nthunk + 1))]),
         cons(sym("memory"), [init_pages, xa_be_wasm_max_pages()]),
         cons(sym("tags"), [xa_be_wasm_void_type(), xa_be_wasm_void_type()]),
@@ -4096,27 +4134,121 @@ def xa_be_wasm_simd_fx_groups(tys, t, acc):
     else:
         return xa_be_wasm_simd_fx_groups(tail(tys), al_wrap((t + 1)), xa_be_wasm_simd_fx_group(t, head(tys), acc))
 
-# The SIMD128 fixture module: `simd_run () -> i64` over every lowered v.* op (see the section note above).
+# Distinct source/destination offsets expose wrong address folding on either SIMD memory instruction.
+def xa_be_wasm_simd_copy_cases():
+    return [
+        [sym("simd_copy"), 16, 32],
+        [sym("simd_copy_zero"), 0, 16],
+        [sym("simd_copy_neg"), -16, 0],
+        [sym("simd_copy_wide"), 4097, 4113],
+        [sym("simd_copy_limit"), 4096, 4112]
+    ]
+
+# Emit one checked copy per offset pair, including both immediate fallback paths.
+def xa_be_wasm_simd_copy_fns(cases, acc):
+    if (cases is None):
+        return reverse(acc)
+    else:
+        c = head(cases)
+        return xa_be_wasm_simd_copy_fns(tail(cases), cons(
+            [
+                sym("func"),
+                head(c),
+                [[sym("base"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), [sym("effects"), sym("read"), sym("write")]],
+                [
+                    sym("block"),
+                    sym("entry"),
+                    [[sym("base"), sym("i64")]],
+                    [sym("="), [sym("ptr"), sym("ptr")], [sym("l.i64.to.ptr"), sym("base")]],
+                    [
+                        sym("="),
+                        [sym("x"), [sym("vec"), sym("i32"), 4]],
+                        [sym("v.load"), [sym("type"), [sym("vec"), sym("i32"), 4]], sym("ptr"), [sym("i"), nth(1, c)]]
+                    ],
+                    [
+                        sym("v.store"),
+                        [sym("type"), [sym("vec"), sym("i32"), 4]],
+                        sym("ptr"),
+                        [sym("i"), nth(2, c)],
+                        sym("x")
+                    ],
+                    [sym("ret"), [sym("i"), 1]]
+                ]
+            ],
+            acc
+        ))
+
+# Return the wrapped product on success or 1 on overflow (not a multiple of 8).
+def xa_be_wasm_simd_fx_mul8():
+    return [
+        sym("func"),
+        sym("mul8_overflow"),
+        [[sym("x"), sym("i64")]],
+        sym("->"),
+        [sym("i64")],
+        [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("i64")]],
+            [
+                sym("="),
+                [[sym("p"), sym("i64")], [sym("ov"), sym("b1")]],
+                [sym("l.mul.ovf"), sym("x"), [sym("i"), 8]]
+            ],
+            [sym("br"), sym("ov"), sym("overflow"), sym("ok")]
+        ],
+        [sym("block"), sym("overflow"), None, [sym("ret"), [sym("i"), 1]]],
+        [sym("block"), sym("ok"), None, [sym("ret"), sym("p")]]
+    ]
+
+# The SIMD128 fixture covers every lowered v.* op plus checked copies at the memarg folding boundaries.
 def xa_be_wasm_simd_fixture():
     pre = [
         [sym("="), [sym("pa"), sym("ptr")], [sym("l.i64.to.ptr"), [sym("i"), 4096]]],
         [sym("="), [sym("po"), sym("ptr")], [sym("l.i64.to.ptr"), [sym("i"), 8192]]]
     ]
     body = xa_be_wasm_simd_fx_misc(xa_be_wasm_simd_fx_tys(), 0, xa_be_wasm_simd_fx_groups(xa_be_wasm_simd_fx_tys(), 0, reverse(pre)))
-    return [
+    return cons(
         sym("air-module"),
-        sym("wasmsimd"),
-        [sym("attrs"), sym("privileged")],
-        [
-            sym("func"),
-            sym("simd_run"),
-            None,
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), [sym("effects"), sym("read"), sym("write")]],
-            append([sym("block"), sym("entry"), None], reverse(cons([sym("ret"), [sym("i"), 0]], body)))
-        ]
-    ]
+        cons(
+            sym("wasmsimd"),
+            cons(
+                [sym("attrs"), sym("privileged")],
+                cons(
+                    [
+                        sym("func"),
+                        sym("simd_run"),
+                        None,
+                        sym("->"),
+                        [sym("i64")],
+                        [sym("attrs"), [sym("effects"), sym("read"), sym("write")]],
+                        append([sym("block"), sym("entry"), None], reverse(cons([sym("ret"), [sym("i"), 0]], body)))
+                    ],
+                    append(xa_be_wasm_simd_copy_fns(xa_be_wasm_simd_copy_cases(), None), [xa_be_wasm_simd_fx_mul8()])
+                )
+            )
+        )
+    )
+
+# Encode a fixture function with an identity map for its calls into the shared check stub or host.
+def xa_be_wasm_simd_fn(fn, ty, np, mc):
+    fx = xa_be_wasm_mk_fx(fn, None, None, None, mc)
+    r = xa_be_wasm_emit_body(fn, fx, mc)
+    pp = xa_obj_wasm_pp_body(reverse(head(r)), np, reverse(fx.get("ltypes")), [126], 0)
+    return [ty, nth(2, pp), xa_obj_wasm_pp_fix(nth(0, pp), xa_obj_wasm_pp_imp_map(0, 3, {}), nth(3, pp), None)]
+
+# Append the copies and signed-overflow probe with matching export indices after the SIMD op matrix.
+def xa_be_wasm_simd_copy_encode(fs, cases, i, mc, bodies, exports):
+    if (cases is None):
+        return cons(
+            reverse(cons(xa_be_wasm_simd_fn(head(fs), 4, 1, mc), bodies)),
+            reverse(cons(["mul8_overflow", 0, i], exports))
+        )
+    else:
+        return xa_be_wasm_simd_copy_encode(tail(fs), tail(cases), al_wrap((i + 1)), mc, cons(xa_be_wasm_simd_fn(head(fs), 4, 1, mc), bodies), cons([str(head(head(cases))), 0, i], exports))
 
 # Lower the verified SIMD128 fixture into a module importing host.trap (the memory-fault trap function 0) and
 # host.fma (rt_wasm_fma, function 1).
@@ -4124,26 +4256,26 @@ def xa_be_wasm_simd_fixture_bytes():
     parsed = xa_air_parse_mod(xa_be_wasm_simd_fixture())
     m = (raise_err(tail(parsed)) if al_truthy(xa_air_err_p(parsed)) else tail(parsed))
     check = xa_air_verify_mod_opts(m, True)
-    fn = (
-        head(xa_air_mod_funcs(m))
+    fs = (
+        xa_air_mod_funcs(m)
         if al_truthy(head(check))
         else raise_err(xa_air_drv_join_errs(nth(1, check), ""))
     )
-    mc = map_put(map_put({}, "nogc", {}), "fns", map_put({}, "rt_wasm_fma", [1]))
-    fx = xa_be_wasm_mk_fx(fn, None, None, None, mc)
-    r = xa_be_wasm_emit_body(fn, fx, mc)
-    pp = xa_obj_wasm_pp_body(reverse(head(r)), 0, reverse(fx.get("ltypes")), [126], 0)
+    infos = map_put(map_put(map_put({}, "rt_wasm_fma", [1]), "rt_wasm_oob_trap", [0]), "__wasm_chk16_off", [2])
+    mc = map_put(map_put({}, "nogc", {}), "fns", infos)
+    chk = nth(1, xa_be_wasm_stub_body("__wasm_chk16_off", mc))
+    copies = xa_be_wasm_simd_copy_encode(tail(fs), xa_be_wasm_simd_copy_cases(), 4, mc, [xa_be_wasm_simd_fn(head(fs), 0, 0, mc), [3, None, reverse(chk)]], [["simd_run", 0, 3], ["memory", 2, 0]])
     return xa_obj_wasm_emit(
         [
-            cons(sym("types"), [[None, [126]], [[124, 124, 124], [124]], [None, None]]),
-            cons(sym("imports"), [["host", "trap", 2], ["host", "fma", 1]]),
             cons(
-                sym("funcs"),
-                [[0, nth(2, pp), xa_obj_wasm_pp_fix(nth(0, pp), xa_obj_wasm_pp_imp_map(0, 2, {}), nth(3, pp), None)]]
+                sym("types"),
+                [[None, [126]], [[124, 124, 124], [124]], [None, None], [[126, 126], [127]], [[126], [126]]]
             ),
+            cons(sym("imports"), [["host", "trap", 2], ["host", "fma", 1]]),
+            cons(sym("funcs"), head(copies)),
             cons(sym("memory"), [1, 1]),
             cons(sym("globals"), xa_be_wasm_globals(61440, 0, 0)),
-            cons(sym("exports"), [["simd_run", 0, 2], ["memory", 2, 0]])
+            cons(sym("exports"), tail(copies))
         ]
     )
 
