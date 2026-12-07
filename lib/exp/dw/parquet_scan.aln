@@ -153,8 +153,9 @@
        (let ((mp (if (null pp) pr (p/PredAnd pp pr))))
          (cons mp (mark-all-cols 0 nc (u8-vec-make nc 0)))))
       ((p/PlanProject (p/PlanScan _ _ pp) es _)
-       (cons pp (mark-exprs-cols es 0 (pvec-len es) nc
-                                 (if (null pp) (u8-vec-make nc 0) (mark-pred-cols pp nc (u8-vec-make nc 0))))))
+       ;; Keep all columns for general PlanProject(PlanScan) so row materialization never touches placeholder chunks;
+       ;; PlanHashAgg(PlanScan) safely projects strictly referenced columns without full row materialization!
+       (cons pp (mark-all-cols 0 nc (u8-vec-make nc 0))))
       ((p/PlanHashAgg (p/PlanScan _ _ pp) gcs aggs)
        (cons pp (mark-aggs-cols aggs 0 (pvec-len aggs) nc
                                 (mark-i64-pvec gcs 0 (pvec-len gcs) nc
@@ -673,7 +674,9 @@
                        ;; Fast Path 2: Column Projection + Row-Group Min/Max Pruning + Batched io_uring + Parallel AQL!
                        (let* ((pd (extract-plan-pushdown pl nc))
                               (pred (car pd))
-                              (cols (mask->col-list (cdr pd) 0 nc nil))
+                              (cols0 (mask->col-list (cdr pd) 0 nc nil))
+                              ;; Column-free projections (e.g. SELECT 1) keep column 0 so row cardinality is preserved!
+                              (cols (if (and (null cols0) (fx> nc 0)) (list 0) cols0))
                               (surv-rgs (cpq/dw-parquet-prune-groups sc pf pred))
                               (n-surv (length surv-rgs)))
                          (if (fx= n-surv 0)

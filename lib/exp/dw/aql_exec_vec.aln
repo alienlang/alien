@@ -1215,7 +1215,7 @@
       ((p/PlanWindow inp specs)
        (match (dw-vec-eval-plan cfg tables inp)
          ((res/Err e) (res/Err e))
-         ((res/Ok rs) (res/Ok (re/dw-exec-window-rows rs specs)))))
+         ((res/Ok rs) (re/dw-exec-window-rows rs specs))))
       ((p/PlanWith nm cns cte body)
        (match (dw-vec-eval-table cfg tables cte)
          ((res/Err e) (res/Err e))
