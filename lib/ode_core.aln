@@ -163,49 +163,64 @@
          (res/Err "ode: t-eval must be finite, sorted in the integration direction and inside [t0, t1]"))
         (t (res/Ok n)))))
 
-  ;; Lane ratio v[i] / s[i] of the error norm; 0 / 0 (a zero component with atol = 0) counts as 0.
-  (def- ratio-at ((v f64-vec) (s f64-vec) (i i64)) -> f64
-    (let ((a (f64-vec-ref v i)) (b (f64-vec-ref s i)))
-      (if (and (f64= a 0.0) (f64= b 0.0)) 0.0 (f64/ a b))))
-
-  ;; Sum of squares of (v[i] / s[i]) / mx over lanes [i, len) (mx = 1 for the plain sum).
-  (def- sq-ratio ((v f64-vec) (s f64-vec) (i i64) (mx f64) (acc f64)) -> f64
-    (if (fx>= i (f64-vec-len v))
+  ;; Sum of squares of (v[i] / s[i]) / mx over lanes [i, n) (mx = 1 for the plain sum).
+  (def- sq-ratio ((v f64-vec) (s f64-vec) (i i64) (n i64) (mx f64) (acc f64)) -> f64
+    (if (fx>= i n)
       acc
-      (let ((q (f64/ (ratio-at v s i) mx)))
-        (sq-ratio v s (fx+ i 1) mx (f64+ acc (f64* q q))))))
+      (let* ((a (f64-vec-ref v i)) (b (f64-vec-ref s i))
+             (r (if (and (f64= a 0.0) (f64= b 0.0)) 0.0 (f64/ a b)))
+             (q (f64/ r mx)))
+        (sq-ratio v s (fx+ i 1) n mx (f64+ acc (f64* q q))))))
 
-  ;; Largest |v[i] / s[i]| over lanes [i, len); a NaN ratio is returned at once.
-  (def- max-ratio ((v f64-vec) (s f64-vec) (i i64) (best f64)) -> f64
-    (if (fx>= i (f64-vec-len v))
+  ;; Largest |v[i] / s[i]| over lanes [i, n); a NaN ratio is returned at once.
+  (def- max-ratio ((v f64-vec) (s f64-vec) (i i64) (n i64) (best f64)) -> f64
+    (if (fx>= i n)
       best
-      (let ((q (absf (ratio-at v s i))))
-        (if (f64= q q) (max-ratio v s (fx+ i 1) (if (f64> q best) q best)) q))))
+      (let* ((a (f64-vec-ref v i)) (b (f64-vec-ref s i))
+             (r (if (and (f64= a 0.0) (f64= b 0.0)) 0.0 (f64/ a b)))
+             (q (if (f64< r 0.0) (f64- 0.0 r) r)))
+        (if (f64= q q) (max-ratio v s (fx+ i 1) n (if (f64> q best) q best)) q))))
 
   ;; RMS norm sqrt(sum((v / s)^2) / n) (the scipy.integrate norm); a sum of squares out of the safe range is redone
   ;; scaled by the largest ratio, so ratios up to the f64 limit neither overflow nor underflow.
   (def rms-norm ((v f64-vec) (s f64-vec)) -> f64
     (let* ((n (f64-vec-len v))
-           (ss (sq-ratio v s 0 1.0 0.0)))
-      (if (or (and (finite-p ss) (f64> ss 1.0e-280)) (f64= ss 0.0))
+           (ss (sq-ratio v s 0 n 1.0 0.0)))
+      (if (or (and (f64= (f64- ss ss) 0.0) (f64> ss 1.0e-280)) (f64= ss 0.0))
         (f64/ (f64sqrt ss) (f64sqrt (f64 n)))
-        (let ((mx (max-ratio v s 0 0.0)))
-          (if (or (f64= mx 0.0) (not (finite-p mx)))
+        (let ((mx (max-ratio v s 0 n 0.0)))
+          (if (or (f64= mx 0.0) (not (f64= (f64- mx mx) 0.0)))
             mx
-            (f64* mx (f64/ (f64sqrt (sq-ratio v s 0 mx 0.0)) (f64sqrt (f64 n)))))))))
+            (f64* mx (f64/ (f64sqrt (sq-ratio v s 0 n mx 0.0)) (f64sqrt (f64 n)))))))))
 
-  ;; Scale lanes atol + rtol * max(|y|, |y1|) for the error test.
+  ;; Scale lanes atol + rtol * max(|y|, |y1|) for the error test without boxing scalar intermediates.
   (def- scale-loop ((y f64-vec) (y1 f64-vec) (rtol f64) (atol f64) (out !f64-vec) (i i64) (n i64)) -> f64-vec
     (if (fx>= i n)
       out
-      (scale-loop y y1 rtol atol
-        (f64-vec-set out i (f64+ atol (f64* (maxf (absf (f64-vec-ref y i)) (absf (f64-vec-ref y1 i))) rtol)))
-        (fx+ i 1) n)))
+      (let* ((yi (f64-vec-ref y i)) (ay (if (f64< yi 0.0) (f64- 0.0 yi) yi))
+             (y1i (f64-vec-ref y1 i)) (ay1 (if (f64< y1i 0.0) (f64- 0.0 y1i) y1i))
+             (mx (if (f64> ay ay1) ay ay1)))
+        (scale-loop y y1 rtol atol (f64-vec-set out i (f64+ atol (f64* mx rtol))) (fx+ i 1) n))))
+
+  ;; Fused sum of squared ratios (e[i] / (atol + rtol * max(|y[i]|, |y1[i]|)))^2 with zero scratch allocation.
+  (def- err-sq-direct ((e f64-vec) (y f64-vec) (y1 f64-vec) (rtol f64) (atol f64) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n)
+      acc
+      (let* ((yi (f64-vec-ref y i)) (ay (if (f64< yi 0.0) (f64- 0.0 yi) yi))
+             (y1i (f64-vec-ref y1 i)) (ay1 (if (f64< y1i 0.0) (f64- 0.0 y1i) y1i))
+             (mx (if (f64> ay ay1) ay ay1))
+             (s (f64+ atol (f64* mx rtol)))
+             (ei (f64-vec-ref e i))
+             (q (if (and (f64= ei 0.0) (f64= s 0.0)) 0.0 (f64/ ei s))))
+        (err-sq-direct e y y1 rtol atol (fx+ i 1) n (f64+ acc (f64* q q))))))
 
   ;; Scaled RMS norm of the local error estimate e against old state y and new state y1.
   (def err-norm ((e f64-vec) (y f64-vec) (y1 f64-vec) (rtol f64) (atol f64)) -> f64
-    (let ((n (f64-vec-len y)))
-      (rms-norm e (scale-loop y y1 rtol atol (f64-vec-make n 0.0) 0 n))))
+    (let* ((n (f64-vec-len y))
+           (ss (err-sq-direct e y y1 rtol atol 0 n 0.0)))
+      (if (or (and (f64= (f64- ss ss) 0.0) (f64> ss 1.0e-280)) (f64= ss 0.0))
+        (f64/ (f64sqrt ss) (f64sqrt (f64 n)))
+        (rms-norm e (scale-loop y y1 rtol atol (f64-vec-make n 0.0) 0 n)))))
 
   ;; Smallest permitted step near t: ten units in the last place of t (scipy's min_step).
   (def min-step ((t f64)) -> f64
@@ -248,17 +263,18 @@
         ((not (f64< (f64* 0.03125 g5) x)) (fifth-seed x (f64* g 0.5)))
         (t g))))
 
-  ;; Newton steps g <- (4 g + x / g^4) / 5 converging to x^(1/5).
-  (def- fifth-newton ((x f64) (g f64) (i i64)) -> f64
-    (if (fx>= i 8)
-      g
-      (let ((g2 (f64* g g)))
-        (fifth-newton x (f64/ (f64+ (f64* 4.0 g) (f64/ x (f64* g2 g2))) 5.0) (fx+ i 1)))))
+  ;; One Newton step g <- (4 g + x / g^4) / 5 toward x^(1/5).
+  (def- fifth-step ((x f64) (g f64)) -> f64
+    (let ((g2 (f64* g g)))
+      (f64/ (f64+ (f64* 4.0 g) (f64/ x (f64* g2 g2))) 5.0)))
 
-  ;; Newton fifth root of 1 / err for err in [1e-300, 1e300] (1 / err stays finite and normal).
+  ;; Newton fifth root of 1 / err for err in [1e-300, 1e300] (eight unrolled steps, unboxed f64 throughout).
   (def- inv-fifth-core ((err f64)) -> f64
-    (let ((a (f64/ 1.0 err)))
-      (fifth-newton a (fifth-seed a 1.0) 0)))
+    (let* ((a (f64/ 1.0 err))
+           (g0 (fifth-seed a 1.0))
+           (g1 (fifth-step a g0)) (g2 (fifth-step a g1)) (g3 (fifth-step a g2)) (g4 (fifth-step a g3))
+           (g5 (fifth-step a g4)) (g6 (fifth-step a g5)) (g7 (fifth-step a g6)))
+      (fifth-step a g7)))
 
   ;; err^(-1/5) for a positive finite err (the scipy RK45 step factor exponent); extreme err is first scaled by an
   ;; exact 2^(+-100) so 1 / err neither overflows nor goes subnormal. +Inf for 0, NaN for negative or non-finite err.
@@ -270,25 +286,23 @@
       ((f64> err 1.0e300) (f64* (inv-fifth-core (f64* err 7.888609052210118e-31)) 9.5367431640625e-7))
       (t (inv-fifth-core err))))
 
-  ;; Scales x into [sqrt(1/2), sqrt(2)) by powers of two, returning (mantissa . exponent).
-  (def- log-reduce ((x f64) (e i64)) -> (pair f64 i64)
-    (cond
-      ((f64> x 1.0e30) (log-reduce (f64* x 9.313225746154785e-10) (fx+ e 30)))
-      ((f64< x 1.0e-30) (log-reduce (f64* x 1073741824.0) (fx- e 30)))
-      ((not (f64< x 1.4142135623730951)) (log-reduce (f64* x 0.5) (fx+ e 1)))
-      ((f64< x 0.7071067811865476) (log-reduce (f64* x 2.0) (fx- e 1)))
-      (t (cons x e))))
-
-  ;; Natural logarithm of a positive finite x via 2 atanh((m - 1) / (m + 1)) on the reduced mantissa (~1e-16).
-  (def- fast-ln ((x f64)) -> f64
-    (let* ((me (log-reduce x 0))
-           (m (car me))
-           (u (f64/ (f64- m 1.0) (f64+ m 1.0)))
+  ;; Evaluates ln(m * 2^e) via 2 atanh((m - 1) / (m + 1)) on reduced mantissa m in [sqrt(1/2), sqrt(2)) (~1e-16).
+  (def- fast-ln-core ((m f64) (e i64)) -> f64
+    (let* ((u (f64/ (f64- m 1.0) (f64+ m 1.0)))
            (u2 (f64* u u))
            (ser (f64+ 1.0 (f64* u2 (f64+ (f64/ 1.0 3.0) (f64* u2 (f64+ 0.2 (f64* u2 (f64+ (f64/ 1.0 7.0) (f64* u2 (f64+ (f64/ 1.0 9.0)
                   (f64* u2 (f64+ (f64/ 1.0 11.0) (f64* u2 (f64+ (f64/ 1.0 13.0) (f64* u2 (f64+ (f64/ 1.0 15.0)
                   (f64* u2 (f64+ (f64/ 1.0 17.0) (f64* u2 (f64/ 1.0 19.0)))))))))))))))))))))
-      (f64+ (f64* (f64 (cdr me)) 0.6931471805599453) (f64* (f64* 2.0 u) ser))))
+      (f64+ (f64* (f64 e) 0.6931471805599453) (f64* (f64* 2.0 u) ser))))
+
+  ;; Scales x into [sqrt(1/2), sqrt(2)) by powers of two and evaluates ln(x) without allocating a pair.
+  (def- fast-ln ((x f64) (e i64)) -> f64
+    (cond
+      ((f64> x 1.0e30) (fast-ln (f64* x 9.313225746154785e-10) (fx+ e 30)))
+      ((f64< x 1.0e-30) (fast-ln (f64* x 1073741824.0) (fx- e 30)))
+      ((not (f64< x 1.4142135623730951)) (fast-ln (f64* x 0.5) (fx+ e 1)))
+      ((f64< x 0.7071067811865476) (fast-ln (f64* x 2.0) (fx- e 1)))
+      (t (fast-ln-core x e))))
 
   ;; Exact power of two 2^k for |k| <= 1022 by binary exponentiation.
   (def- pow2i ((k i64) (base f64) (acc f64)) -> f64
@@ -310,7 +324,7 @@
   (def fast-pow ((x f64) (y f64)) -> f64
     (if (not (and (finite-p x) (f64> x 0.0) (finite-p y) (not (f64> (absf y) 1.0))))
       (f64/ 0.0 0.0)
-      (let ((z (f64* y (fast-ln x))))
+      (let ((z (f64* y (fast-ln x 0))))
         (cond
           ((f64> z 700.0) (inf-f64))
           ((f64< z -700.0) 0.0)
@@ -339,13 +353,27 @@
           (lincomb (cdr vs) c (fx+ j 1) acc)
           (lincomb (cdr vs) c (fx+ j 1) (f64-vec-axpy cj (car vs) acc))))))
 
+  ;; Single-pass cubic Hermite lane loop matching axpy order h11*fb + (h01*yb + (h10*fa + h00*ya)).
+  (def- hermite-loop ((ya f64-vec) (fa f64-vec) (yb f64-vec) (fb f64-vec)
+                      (h00 f64) (h10 f64) (h01 f64) (h11 f64) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) out
+      (let* ((a0 (f64* (f64-vec-ref ya i) h00))
+             (a1 (f64+ (f64* h10 (f64-vec-ref fa i)) a0))
+             (a2 (f64+ (f64* h01 (f64-vec-ref yb i)) a1))
+             (a3 (f64+ (f64* h11 (f64-vec-ref fb i)) a2)))
+        (hermite-loop ya fa yb fb h00 h10 h01 h11 (f64-vec-set out i a3) (fx+ i 1) n))))
+
   ;; Cubic Hermite interpolant at t between (ta, ya, fa) and (tb, yb, fb): third-order dense output.
+  ;; Uses the zero-alloc scalar loop for n < 4 and AVX2/FMA3 f64-vec-axpy for n >= 4 (100% bit-exact).
   (def hermite-eval ((tq f64) (ta f64) (ya f64-vec) (fa f64-vec) (tb f64) (yb f64-vec) (fb f64-vec)) -> f64-vec
-    (let* ((h (f64- tb ta))
+    (let* ((n (f64-vec-len ya))
+           (h (f64- tb ta))
            (s (f64/ (f64- tq ta) h))
            (s1 (f64- 1.0 s))
            (h00 (f64* (f64+ 1.0 (f64* 2.0 s)) (f64* s1 s1)))
            (h10 (f64* (f64* s (f64* s1 s1)) h))
            (h01 (f64* (f64* s s) (f64- 3.0 (f64* 2.0 s))))
            (h11 (f64* (f64* (f64* s s) (f64- s 1.0)) h)))
-      (f64-vec-axpy h11 fb (f64-vec-axpy h01 yb (f64-vec-axpy h10 fa (f64-vec-scale ya h00)))))))
+      (if (fx< n 4)
+        (hermite-loop ya fa yb fb h00 h10 h01 h11 (f64-vec-make n 0.0) 0 n)
+        (f64-vec-axpy h11 fb (f64-vec-axpy h01 yb (f64-vec-axpy h10 fa (f64-vec-scale ya h00))))))))
