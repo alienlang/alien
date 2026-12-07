@@ -703,6 +703,7 @@ function xavAirMirPosGroup04() {
     xavAmirPos("air-mir-pos-r69-nhr-r12-deliver-after-overwrite", "xfn_n3r69_pos_2", 0n, true, [0n, "xfn_n3r69_pos_2"], [18n, 5n], [1n, 5n, 4n], [20n, 1515870752n], [12n, 4n, 24n], [3n, 5n, -16n, 12n], [4n, 12n, 40n], [35n, 12n, 3n], [34n, 12n, 3n], [1n, 7n, 12n], [7n, "rt_unwind_return"]),
     xavAmirPos("air-mir-pos-r69-nhr-r13-deliver-after-overwrite", "xfn_n3r69_pos_3", 0n, true, [0n, "xfn_n3r69_pos_3"], [18n, 5n], [1n, 5n, 4n], [20n, 1515870722n], [12n, 4n, 24n], [3n, 5n, -16n, 13n], [4n, 13n, 40n], [35n, 13n, 3n], [34n, 13n, 3n], [1n, 7n, 13n], [7n, "rt_unwind_return"]),
     xavAmirPos("air-mir-pos-r69-nhr-r12-deliver-after-call", "xfn_n3r69_pos_4", 0n, true, [0n, "xfn_n3r69_pos_4"], [18n, 5n], [1n, 5n, 4n], [20n, 1515870752n], [12n, 4n, 24n], [3n, 5n, -16n, 12n], [4n, 12n, 40n], [4n, 7n, 8n], [4n, 6n, 16n], [9n, "rt_b_fxand"], [35n, 12n, 3n], [34n, 12n, 3n], [1n, 7n, 12n], [7n, "rt_unwind_return"]),
+    xavAmirPos("air-mir-pos-r82-nhr-r12-generic-compares", "xfn_r82_pos_1", 0n, true, [0n, "xfn_r82_pos_1"], [18n, 5n], [1n, 5n, 4n], [20n, 1515870752n], [12n, 4n, 24n], [3n, 5n, -16n, 12n], [4n, 12n, 40n], [4n, 7n, 8n], [4n, 6n, 16n], [9n, "rt_b_ge"], [4n, 7n, 8n], [4n, 6n, 16n], [9n, "rt_b_lt"], [4n, 7n, 8n], [4n, 6n, 16n], [9n, "rt_b_le"], [4n, 7n, 8n], [4n, 6n, 16n], [9n, "rt_b_gt"], [4n, 7n, 8n], [4n, 6n, 16n], [9n, "rt_b_num_eq"], [35n, 12n, 3n], [34n, 12n, 3n], [1n, 7n, 12n], [7n, "rt_unwind_return"]),
     xavAmirPos("air-mir-pos-r71-ctl-fixnum-xchg", "xfn_n3r71_pos_1", 2n, true, [0n, "xfn_n3r71_pos_1"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 1n, 40n], [4n, 0n, 48n], [3n, 5n, -40n, 0n], [73n, 5n, -40n, 1n], [2n, 1n, 5n, -40n], [35n, 1n, 3n], [34n, 1n, 3n], [1n, 3n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirPos("air-mir-pos-r71-nhr-r12-lea0-fx", "xfn_n3r71_pos_2", 0n, true, [0n, "xfn_n3r71_pos_2"], [18n, 5n], [1n, 5n, 4n], [20n, 1515870752n], [12n, 4n, 24n], [3n, 5n, -16n, 12n], [4n, 12n, 40n], [14n, 7n, 12n, 0n], [7n, "rt_unwind_return"]),
     xavAmirPos("air-mir-pos-r73-a5-push-add-push-fx", "xfn_n3r73_pos_1", 2n, true, [0n, "xfn_n3r73_pos_1"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [2n, 1n, 5n, 8n], [18n, 1n], [11n, 4n, 8n], [4n, 2n, 8n], [18n, 2n], [19n, 1n], [35n, 1n, 3n], [34n, 1n, 3n], [1n, 3n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
@@ -5119,7 +5120,7 @@ function xavStShapeErrors(rtTbls) {
 // local
 /** @returns {bigint} */
 function xavAirMirPosCount() {
-  return 108n;
+  return 109n;
 }
 
 /** First string of `xs` already in `seen` (a repeated fixture name), or nil. */
