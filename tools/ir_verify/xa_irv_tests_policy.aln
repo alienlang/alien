@@ -651,7 +651,7 @@
                       (list 1 4 5) (list 19 5) (list 4 7 7) (list 7 "xfn_v3p2g")))
               (list "xfn_v3p2h" 0 80 t (list (list 0 "xfn_v3p2h") (list 70 6 0) (list 70 1 0) (list 4 0 7) (list 21)))
               (list "xfn_v3p2g" 0 80 t (list (list 0 "xfn_v3p2g") (list 1 0 7) (list 21))))))
-    ;; V3-P3: a closure call behind the exact arity guard (load, cmp, jne) takes only its proven arguments, so a dead
+    ;; V3-P3: a closure call behind the tag-4 and exact arity guards (load, cmp, jne) takes only its proven arguments, so a dead
     ;; rsi may reach its caller's call site
     (list "v3-pos-clo-arity-guarded" t
       (xav-pol-fns-dump
@@ -660,7 +660,8 @@
                       (list 4 7 7) (list 9 "xfn_v3p3f") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
               (list "xfn_v3p3h" 0 80 t (list (list 0 "xfn_v3p3h") (list 70 6 0) (list 4 0 7) (list 21)))
               (list "xfn_v3p3f" 0 80 t
-                (list (list 0 "xfn_v3p3f") (list 18 5) (list 1 5 4) (list 20 0) (list 2 10 7 12) (list 10 10 0)
+                (list (list 0 "xfn_v3p3f") (list 18 5) (list 1 5 4) (list 20 0) (list 14 10 7 -4) (list 13 10 7)
+                      (list 5 "ne" "rt_type_err") (list 2 10 7 12) (list 10 10 0)
                       (list 5 "ne" "rt_type_err") (list 1 10 7) (list 2 0 10 4) (list 59 0) (list 4 0 7) (list 1 4 5)
                       (list 19 5) (list 21))))))
     ;; V3-P4: Tier A allows an exact compiler-emitted FFI entrypoint

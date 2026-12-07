@@ -1,14 +1,18 @@
-// [Alien pure view (go) | 31 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 47 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
+type AlSym string
+
 type AlPair struct {
 	Head any
 	Tail any
 }
 
+func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -78,6 +82,28 @@ func alAt(v any, i int64) any {
 		return nil
 	}
 }
+func alLen(v any) int64 {
+	switch x := v.(type) {
+	case string:
+		return int64(len(x))
+	case []any:
+		return int64(len(x))
+	case []float64:
+		return int64(len(x))
+	case []int64:
+		return int64(len(x))
+	case []float32:
+		return int64(len(x))
+	case []int32:
+		return int64(len(x))
+	case []uint8:
+		return int64(len(x))
+	case map[any]any:
+		return int64(len(x))
+	default:
+		return 0
+	}
+}
 func alStr(x any) string {
 	switch v := x.(type) {
 	case string:
@@ -103,9 +129,11 @@ func alStr(x any) string {
 		return ""
 	}
 }
+func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -133,6 +161,7 @@ func alDel(m any, k any) map[any]any {
 	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
+func alApply(fn any, args any) any { _ = args; return fn }
 func alNarrow[T any](x any) T {
 	var zero T
 	if x == nil { return zero }
@@ -952,5 +981,442 @@ func xavAmirComputeInterproc(fents []any) (XaiStrIntMap, XaiStrIntMap, map[any]a
 )
 	nf := xavListLen(fents)
 	return func() any { if (cfgs == nil) { return masks }; return xavAmirArgMasksFix(cfgs, masks, alWrap((2 + alWrap((16 * nf))))) }(), func() any { if (edges == nil) { return mvmap }; return xavAmirMvMinFix(edges, mvmap, alWrap((2 + alWrap((3 * nf))))) }(), icache
+}
+
+// True when transfer target `lbl` is a function of the dump that reads x9 on entry: fn-entries holds the key
+// newline + `lbl` (xav-a64-env-fix; no function label starts with a newline, and a stray key could only add checks).
+// local
+func xavA64EnvFnP(lbl any, env XaiStrSet) bool {
+	return (stringp(lbl) && alHas(env, alCat("\n", lbl)))
+}
+
+// True when `ins` may read GPR x9: as a value operand (xav-a64-gpr-val-read-mask), a memory base or index register, or
+// by a direct transfer to a function of `env` that reads x9 on entry.
+// local
+func xavA64X9ReadP(ins []any, env XaiStrSet) bool {
+	op := alHead(ins)
+	return ((!((xavA64GprValReadMask(ins) & 512) == 0)) ||
+		alTruthy(func() any {
+			__xar_case_k := op
+			switch __xar_case_k {
+			case alSym("ldr-x"), alSym("ldr-w"), alSym("ldrsw-x"), alSym("ldr-h"), alSym("ldrsh-x"), alSym("ldr-b"), alSym("ldrsb-x"), alSym("ldr-d"), alSym("ldr-s"), alSym("ldr-q"), alSym("ldur-x"), alSym("ldur-w"), alSym("ldursw-x"), alSym("ldur-h"), alSym("ldursh-x"), alSym("ldur-b"), alSym("ldursb-x"), alSym("ldur-d"), alSym("ldur-s"), alSym("ldur-q"), alSym("ldar-x"), alSym("ldar-w"), alSym("ldar-h"), alSym("ldar-b"), alSym("ldaxr-x"), alSym("ldaxr-w"), alSym("ldaxr-h"), alSym("ldaxr-b"), alSym("str-x"), alSym("str-w"), alSym("str-h"), alSym("str-b"), alSym("str-d"), alSym("str-s"), alSym("str-q"), alSym("stur-x"), alSym("stur-w"), alSym("stur-h"), alSym("stur-b"), alSym("stur-d"), alSym("stur-s"), alSym("stur-q"), alSym("stlr-x"), alSym("stlr-w"), alSym("stlr-h"), alSym("stlr-b"):
+				return alEqual(nth(2, ins), 9)
+			case alSym("ldr-rx"), alSym("ldr-rw"), alSym("ldrsw-rx"), alSym("ldr-rh"), alSym("ldrsh-rx"), alSym("ldr-rb"), alSym("ldrsb-rx"), alSym("ldr-rd"), alSym("ldr-rs"), alSym("ldr-rq"), alSym("str-rx"), alSym("str-rw"), alSym("str-rh"), alSym("str-rb"), alSym("str-rd"), alSym("str-rs"), alSym("str-rq"):
+				return (alEqual(nth(2, ins), 9) || alEqual(nth(3, ins), 9))
+			case alSym("stp-pre"), alSym("stp-off"), alSym("stp-d-off"), alSym("stp-q-off"), alSym("ldp-post"), alSym("ldp-off"), alSym("ldp-d-off"), alSym("ldp-q-off"), alSym("stlxr-x"), alSym("stlxr-w"), alSym("stlxr-h"), alSym("stlxr-b"), alSym("casal-x"), alSym("casal-w"), alSym("casal-h"), alSym("casal-b"), alSym("ldaddal-x"), alSym("ldaddal-w"), alSym("ldaddal-h"), alSym("ldaddal-b"), alSym("swpal-x"), alSym("swpal-w"), alSym("swpal-h"), alSym("swpal-b"), alSym("ldsetal-x"), alSym("ldsetal-w"), alSym("ldclral-x"), alSym("ldclral-w"):
+				return alEqual(nth(3, ins), 9)
+			case alSym("b"), alSym("bl"):
+				return xavA64EnvFnP(nth(1, ins), env)
+			case alSym("bcond"), alSym("cbz"), alSym("cbnz"):
+				return xavA64EnvFnP(nth(2, ins), env)
+			case alSym("tbz"), alSym("tbnz"):
+				return xavA64EnvFnP(nth(3, ins), env)
+			default:
+				return nil
+			}
+		}()))
+}
+
+// Frame slot (x29-relative byte offset, at least -4096) a store `ins` spills x9 into (`stur-x 9 29 off`, or x9 in an
+// `stp-off` pair through x29), else -1000000: a spill the same block restores untouched (xav-a64-x9-restored-p) only
+// saves x9 around a call (the compiler's slow-path allocation spills) and reads no environment.
+// local
+func xavA64X9SpillSlot(ins []any) int64 {
+	op := alHead(ins)
+	if ((alEq(op, alSym("stur-x")) || alEq(op, alSym("str-x"))) &&
+		alEqual(nth(1, ins), 9) &&
+		alEqual(nth(2, ins), 29) &&
+		alTruthy(fixnump(nth(3, ins)))) {
+		return nth(3, ins)
+	} else if (alEq(op, alSym("stp-off")) &&
+		alEqual(nth(3, ins), 29) &&
+		alTruthy(fixnump(nth(4, ins))) &&
+		(!(alEqual(nth(1, ins), nth(2, ins))))) {
+		if alEqual(nth(1, ins), 9) {
+			return alWrap((8 * nth(4, ins)))
+		} else if alEqual(nth(2, ins), 9) {
+			return alWrap((alWrap((8 * nth(4, ins))) + 8))
+		} else {
+			return -1000000
+		}
+	} else {
+		return -1000000
+	}
+}
+
+// Frame byte range `(lo . hi)` accessed through x29 by a 64-bit or pair load/store `ins` (`nil` for any other op):
+// used by xav-a64-x9-restore-idx to verify that nothing between an x9 save and its reload aliases or reads `slot`.
+// local
+func xavA64X29SlotRange(ins []any) any {
+	op := alHead(ins)
+	if ((alEq(op, alSym("ldur-x")) ||
+			alEq(op, alSym("ldr-x")) ||
+			alEq(op, alSym("ldur-d")) ||
+			alEq(op, alSym("ldr-d")) ||
+			alEq(op, alSym("stur-x")) ||
+			alEq(op, alSym("str-x")) ||
+			alEq(op, alSym("stur-d")) ||
+			alEq(op, alSym("str-d"))) &&
+		alEqual(nth(2, ins), 29) &&
+		alTruthy(fixnump(nth(3, ins)))) {
+		return alCons(nth(3, ins), alWrap((nth(3, ins) + 8)))
+	} else if ((alEq(op, alSym("ldp-off")) ||
+			alEq(op, alSym("ldp-d-off")) ||
+			alEq(op, alSym("stp-off")) ||
+			alEq(op, alSym("stp-d-off"))) &&
+		alEqual(nth(3, ins), 29) &&
+		alTruthy(fixnump(nth(4, ins)))) {
+		lo := alWrap((8 * nth(4, ins)))
+		return alCons(lo, alWrap((lo + 16)))
+	} else {
+		return nil
+	}
+}
+
+// True when `ins` is any AArch64 memory load or store instruction (other than the safe x29 64-bit/pair forms checked
+// separately): rejecting all other memory ops inside an x9 save/reload window blocks partial-width loads/stores and
+// pre-aliased-base reads of `slot`.
+// local
+func xavA64AnyMemP(ins []any) bool {
+	__xar_case_k := alHead(ins)
+	switch __xar_case_k {
+	case alSym("ldr-x"), alSym("ldr-w"), alSym("ldrsw-x"), alSym("ldr-h"), alSym("ldrsh-x"), alSym("ldr-b"), alSym("ldrsb-x"), alSym("ldr-d"), alSym("ldr-s"), alSym("ldr-q"), alSym("ldur-x"), alSym("ldur-w"), alSym("ldursw-x"), alSym("ldur-h"), alSym("ldursh-x"), alSym("ldur-b"), alSym("ldursb-x"), alSym("ldur-d"), alSym("ldur-s"), alSym("ldur-q"), alSym("ldr-rx"), alSym("ldr-rw"), alSym("ldrsw-rx"), alSym("ldr-rh"), alSym("ldrsh-rx"), alSym("ldr-rb"), alSym("ldrsb-rx"), alSym("ldr-rd"), alSym("ldr-rs"), alSym("ldr-rq"), alSym("ldp-post"), alSym("ldp-off"), alSym("ldp-d-off"), alSym("ldp-q-off"), alSym("str-x"), alSym("str-w"), alSym("str-h"), alSym("str-b"), alSym("str-d"), alSym("str-s"), alSym("str-q"), alSym("stur-x"), alSym("stur-w"), alSym("stur-h"), alSym("stur-b"), alSym("stur-d"), alSym("stur-s"), alSym("stur-q"), alSym("str-rx"), alSym("str-rw"), alSym("str-rh"), alSym("str-rb"), alSym("str-rd"), alSym("str-rs"), alSym("str-rq"), alSym("stp-pre"), alSym("stp-off"), alSym("stp-d-off"), alSym("stp-q-off"), alSym("ldar-x"), alSym("ldar-w"), alSym("ldar-h"), alSym("ldar-b"), alSym("ldaxr-x"), alSym("ldaxr-w"), alSym("ldaxr-h"), alSym("ldaxr-b"), alSym("stlr-x"), alSym("stlr-w"), alSym("stlr-h"), alSym("stlr-b"), alSym("stlxr-x"), alSym("stlxr-w"), alSym("stlxr-h"), alSym("stlxr-b"), alSym("casal-x"), alSym("casal-w"), alSym("casal-h"), alSym("casal-b"), alSym("ldaddal-x"), alSym("ldaddal-w"), alSym("ldaddal-h"), alSym("ldaddal-b"), alSym("swpal-x"), alSym("swpal-w"), alSym("swpal-h"), alSym("swpal-b"), alSym("ldsetal-x"), alSym("ldsetal-w"), alSym("ldclral-x"), alSym("ldclral-w"):
+		return true
+	default:
+		return nil
+	}
+}
+
+// Instruction index in `imap[i..e)` of the matching reload of x9 from frame slot `slot` (x29-relative), or -1 when
+// not cleanly restored: rejects any overlapping x29 load/store, any other memory op (blocking partial-width and
+// aliased-x29 accesses to `slot`), any x9 read, any x29 write/alias, rt_tail_guard, or control-flow op in between.
+// local
+func xavA64X9RestoreIdx(imap []any, i int64, e int64, slot int64, env XaiStrSet) int64 {
+	if (i >= e) {
+		return -1
+	} else {
+		ins := alAt(imap, i)
+		op := alHead(ins)
+		rng := xavA64X29SlotRange(ins)
+		lo := func() any { if pairp(rng) { return alHead(rng) }; return -1000000 }()
+		hi := func() any { if pairp(rng) { return alTail(rng) }; return -1000000 }()
+		if ((alEq(op, alSym("ldur-x")) || alEq(op, alSym("ldr-x"))) &&
+			alEqual(nth(1, ins), 9) &&
+			(lo == slot)) {
+			return i
+		} else if (alEq(op, alSym("ldp-off")) &&
+			alEqual(nth(1, ins), 9) &&
+			(!(alEqual(nth(2, ins), 9))) &&
+			(lo == slot)) {
+			return i
+		} else if (alEq(op, alSym("ldp-off")) &&
+			alEqual(nth(2, ins), 9) &&
+			(!(alEqual(nth(1, ins), 9))) &&
+			(alWrap((lo + 8)) == slot)) {
+			return i
+		} else if (pairp(rng) && (lo < alWrap((slot + 8))) && (hi > slot)) {
+			return -1
+		} else if ((!pairp(rng)) && alTruthy(xavA64AnyMemP(ins))) {
+			return -1
+		} else if ((!pairp(rng)) && (!((xavA64GprValReadMask(ins) & xavBit(29)) == 0))) {
+			return -1
+		} else if alTruthy(xavA64X9ReadP(ins, env)) {
+			return -1
+		} else if (alEq(op, alSym("adr-lbl")) && alEqual(nth(1, ins), 10)) {
+			return -1
+		} else if ((alEq(op, alSym("b")) || alEq(op, alSym("bl"))) && alEqual(nth(1, ins), "rt_tail_guard")) {
+			return -1
+		} else if (!((xavA64GprWriteMask(ins) & xavBit(29)) == 0)) {
+			return -1
+		} else if (alEq(op, alSym("lbl")) ||
+			alEq(op, alSym("b")) ||
+			alEq(op, alSym("br")) ||
+			alEq(op, alSym("ret")) ||
+			alEq(op, alSym("bcond")) ||
+			alEq(op, alSym("cbz")) ||
+			alEq(op, alSym("cbnz")) ||
+			alEq(op, alSym("tbz")) ||
+			alEq(op, alSym("tbnz"))) {
+			return -1
+		} else {
+			return xavA64X9RestoreIdx(imap, alWrap((i + 1)), e, slot, env)
+		}
+	}
+}
+
+// x9 effect of the instructions `imap[i..e)` of a block: 1 when one may read the x9 the block was entered with
+// (xav-a64-x9-read-p, or a rt_tail_guard transfer while x10 holds a same-block `adr-lbl` of an x9 reader, `x10e`),
+// 2 when x9 is overwritten first, 0 when neither; a frame spill of x9 cleanly restored in the same block is treated
+// as a pass-through (jumping past the matching reload so any subsequent read of x9 is still detected).
+// local
+func xavA64X9BlkEff(imap []any, i int64, e int64, env XaiStrSet, x10e bool) int64 {
+	if (i >= e) {
+		return 0
+	} else {
+		ins := alAt(imap, i)
+		op := alHead(ins)
+		wm := xavA64GprWriteMask(ins)
+		sl := xavA64X9SpillSlot(ins)
+		ri := func() any { if (sl >= -4096) { return xavA64X9RestoreIdx(imap, alWrap((i + 1)), e, sl, env) }; return -1 }()
+		if (ri >= 0) {
+			return xavA64X9BlkEff(imap, alWrap((ri + 1)), e, env, x10e)
+		} else if (alTruthy(xavA64X9ReadP(ins, env)) ||
+			(alTruthy(x10e) &&
+				(alEq(op, alSym("b")) || alEq(op, alSym("bl"))) &&
+				alEqual(nth(1, ins), "rt_tail_guard"))) {
+			return 1
+		} else if (!((wm & 512) == 0)) {
+			return 2
+		} else {
+			return xavA64X9BlkEff(
+				imap,
+				alWrap((i + 1)),
+				e,
+				env,
+				func() any {
+					if (alEq(op, alSym("adr-lbl")) && alEqual(nth(1, ins), 10)) {
+						return xavA64EnvFnP(nth(2, ins), env)
+					} else if (!((wm & 1024) == 0)) {
+						return nil
+					} else {
+						return x10e
+					}
+				}(),
+			)
+		}
+	}
+}
+
+// CFG successors of block `b` (of `nb`, `bmap` holding `(s . e)` ranges) for the x9 liveness pre-pass: its local branch
+// targets and fallthrough, the jump-table arms `jt` after a `br` (a `br` outside a verified dispatch leaves the
+// function), and the address-taken blocks `addr` (catch handlers, entered by the unwinder from any throw point).
+// local
+func xavA64X9Succs(imap []any, bmap []any, b int64, nb int64, l2b XaiStrIntMap, addr []any, jt []any) []any {
+	ins := alAt(imap, alWrap((alTail(alAt(bmap, b)) - 1)))
+	op := alHead(ins)
+	tl := func() any {
+		__xar_case_k := op
+		switch __xar_case_k {
+		case alSym("b"):
+			return nth(1, ins)
+		case alSym("bcond"), alSym("cbz"), alSym("cbnz"):
+			return nth(2, ins)
+		case alSym("tbz"), alSym("tbnz"):
+			return nth(3, ins)
+		default:
+			return nil
+		}
+	}()
+	tb := func() any { if ((!(tl == nil)) && alHas(l2b, xavLblKey(tl))) { return []any{alGet(l2b, xavLblKey(tl))} }; return nil }()
+	fall := func() any { if (alWrap((b + 1)) < nb) { return []any{alWrap((b + 1))} }; return nil }()
+	return append(
+		addr,
+		func() any {
+			__xar_case_k := op
+			switch __xar_case_k {
+			case alSym("b"):
+				return tb
+			case alSym("bcond"), alSym("cbz"), alSym("cbnz"), alSym("tbz"), alSym("tbnz"):
+				return append(tb, fall)
+			case alSym("br"):
+				return jt
+			case alSym("ret"), alSym("brk"):
+				return nil
+			default:
+				return fall
+			}
+		}(),
+	)
+}
+
+// Blocks of the jump-table arm labels of the function's table metadata `jtbls` (`(xjtbl_* lbl ...)` lists).
+// local
+func xavA64JtBlks(jtbls any, l2b XaiStrIntMap, acc []any) []any {
+	if (!pairp(jtbls)) {
+		return acc
+	} else {
+		return xavA64JtBlks(
+			alTail(jtbls),
+			l2b,
+			func() any {
+				if pairp(alHead(jtbls)) {
+					return xavListFold(
+						func(a []any, l any) []any {
+							if alHas(l2b, xavLblKey(l)) {
+								return alCons(alGet(l2b, xavLblKey(l)), a)
+							} else {
+								return a
+							}
+						},
+						acc,
+						alTail(alHead(jtbls)),
+					)
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// Blocks of the local labels that `adr-lbl` / `adr-lbl-add` in `imap[i..n)` take the address of.
+// local
+func xavA64AddrBlks(imap []any, i int64, n int64, l2b XaiStrIntMap, acc []any) []any {
+	if (i >= n) {
+		return acc
+	} else {
+		ins := alAt(imap, i)
+		return xavA64AddrBlks(
+			imap,
+			alWrap((i + 1)),
+			n,
+			l2b,
+			func() any {
+				if ((alEq(alHead(ins), alSym("adr-lbl")) || alEq(alHead(ins), alSym("adr-lbl-add"))) &&
+					alHas(l2b, xavLblKey(nth(2, ins)))) {
+					return alCons(alGet(l2b, xavLblKey(nth(2, ins))), acc)
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// One backward pass of the x9 liveness of a function: the blocks from `b` down to 0 joining `live` (a set), returning
+// `(values live changed)`.
+// local
+func xavA64X9Pass(cfg []any, b int64, env XaiStrSet, live XaiIntSet, changed bool) (XaiIntSet, bool) {
+	if (b < 0) {
+		return live, changed
+	} else {
+		imap := nth(0, cfg)
+		bmap := nth(1, cfg)
+		nb := nth(2, cfg)
+		l2b := nth(3, cfg)
+		addr := nth(4, cfg)
+		jt := nth(5, cfg)
+		eff := func() any { if alHas(live, b) { return 3 }; return xavA64X9BlkEff(imap, alHead(alAt(bmap, b)), alTail(alAt(bmap, b)), env, nil) }()
+		on := alOr(
+			(eff == 1),
+			func() any {
+				return alAnd(
+					(eff == 0),
+					func() any {
+						return xavListFold(
+							func(acc bool, sb int64) bool {
+								return (alTruthy(acc) || alHas(live, sb))
+							},
+							nil,
+							xavA64X9Succs(imap, bmap, b, nb, l2b, addr, jt),
+						)
+					},
+				)
+			},
+		)
+		if ((!(eff == 3)) && alTruthy(on)) {
+			return xavA64X9Pass(cfg, alWrap((b - 1)), env, alPut(live, b, true), true)
+		} else {
+			return xavA64X9Pass(cfg, alWrap((b - 1)), env, live, changed)
+		}
+	}
+}
+
+// True when the function of `cfg` (xav-a64-x9-cfg) may read the x9 it was entered with on some path (backward passes
+// until no block changes; a pass budget `k` that runs out answers t, fail closed).
+// local
+func xavA64X9LiveInP(cfg []any, env XaiStrSet, live XaiIntSet, k int64) bool {
+	nlive, ch := xavA64X9Pass(cfg, alWrap((nth(2, cfg) - 1)), env, live, nil)
+	if alHas(nlive, 0) {
+		return true
+	} else if (!alTruthy(ch)) {
+		return nil
+	} else if (k > 0) {
+		return xavA64X9LiveInP(cfg, env, nlive, alWrap((k - 1)))
+	} else {
+		return true
+	}
+}
+
+// Liveness CFG `(imap bmap nb l2b addr jt)` of the function entry `fe`, or nil when it is malformed or fails the
+// operand pre-check (xav-a64-verify-fn rejects it then).
+// local
+func xavA64X9Cfg(fe any) []any {
+	if (!(pairp(fe) && (xavListLen(fe) >= 5) && stringp(nth(0, fe)) && pairp(nth(4, fe)))) {
+		return nil
+	} else {
+		insts := nth(4, fe)
+		imap := alApply(vec, insts)
+		n := alLen(imap)
+		if (!(alEqual(xavA64PrecheckLoop(imap, 0, n, nil, nth(0, fe)), ""))) {
+			return nil
+		} else {
+			ix := xavA64IndexLoop(insts, 0, 0, 0, nil, nil, map[any]any{}, map[any]any{})
+			bmap := alApply(vec, nth(0, ix))
+			l2b := nth(1, ix)
+			return []any{
+				imap,
+				bmap,
+				alLen(bmap),
+				l2b,
+				xavA64AddrBlks(imap, 0, n, l2b, nil),
+				xavA64JtBlks(
+					func() any { if (xavListLen(fe) >= 6) { return nth(5, fe) }; return nil }(),
+					l2b,
+					nil,
+				),
+			}
+		}
+	}
+}
+
+// One round of the inter-procedural x9 summary: mark in `env` (xav-a64-env-fn-p) every function of `cfgs` (`(name . cfg)` pairs)
+// that reads x9 on entry, transfers to such a function included; `(values env changed)`.
+// local
+func xavA64EnvRound(cfgs []any, env XaiStrSet, changed bool) (XaiStrSet, bool) {
+	if (cfgs == nil) {
+		return env, changed
+	} else {
+		nm := alHead(alHead(cfgs))
+		cfg := alTail(alHead(cfgs))
+		if ((cfg == nil) ||
+			alTruthy(xavA64EnvFnP(nm, env)) ||
+			(!(alTruthy(xavA64X9LiveInP(cfg, env, map[any]any{}, alWrap((nth(2, cfg) + 2))))))) {
+			return xavA64EnvRound(alTail(cfgs), env, changed)
+		} else {
+			return xavA64EnvRound(alTail(cfgs), alPut(env, alCat("\n", nm), true), true)
+		}
+	}
+}
+
+// Function entries `entries` of dump functions `fents` marked (xav-a64-env-fn-p) for each function that reads x9 (its closure
+// environment) on entry, a least fixed point over direct and tail transfers bounded by `k` rounds. A function that
+// loads through or computes from its entry x9 is found in the first round; a summary that has not converged can only
+// miss functions that merely forward x9 to a reader, whose own forwarding transfer then fails xav-a64-sink-err, so it
+// never accepts more.
+// local
+func xavA64EnvFix(fents any, entries XaiStrSet, k int64) XaiStrSet {
+	return xavA64EnvFixLoop(
+		xavListFold(
+			func(acc []any, fe any) []any {
+				return alCons(alCons(alHead(fe), xavA64X9Cfg(fe)), acc)
+			},
+			nil,
+			func() any { if pairp(fents) { return fents }; return nil }(),
+		),
+		entries,
+		k,
+	)
+}
+
+// Iterate xav-a64-env-round from `env` until no function changes or `k` rounds ran.
+// local
+func xavA64EnvFixLoop(cfgs []any, env XaiStrSet, k int64) XaiStrSet {
+	env2, ch := xavA64EnvRound(cfgs, env, nil)
+	if (alTruthy(ch) && (k > 0)) {
+		return xavA64EnvFixLoop(cfgs, env2, alWrap((k - 1)))
+	} else {
+		return env2
+	}
 }
 

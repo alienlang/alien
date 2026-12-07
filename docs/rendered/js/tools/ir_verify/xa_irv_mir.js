@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 124 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 125 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1558,10 +1558,31 @@ function xavAmirMemInfo(ins) {
  *  13: cd            (packed call-clobber word, kept out of fp-map so P3's empty-fpm fast paths survive user calls:
  *                     bits 0..15 the call-clobbered dead GPR mask, bits 16..19 the multi-value publication word
  *                     `count | 8*bad`, bit 20 the sticky 'clob-spill marker; xav-amir-clob-dead-step)
+ *  14..16: cfa, cfb, cfm (closure CFI provenance and sandbox fuel facts, Section 9d in xa_irv_mir_policy.aln): built
+ *                     fail-closed here (every GPR forged and static-derived, no guard, code-word, entry or fuel proof,
+ *                     every frame and TC word forged) and set exactly by xav-amir-st-cfi after each instruction.
  */
 /** @param {bigint} rsp @param {bigint} nslots @param {bigint} flags @param {bigint} amask @param {bigint} r12b @param {bigint} vk @param {XaiRslotsMap} rslots @param {bigint} aux @param {bigint} nfx @param {XaiFpMap} fpm @param {XaiIntIntMap} ubnds @param {bigint} um @param {bigint} cd @returns {XaiAmirSt} */
 function xavAmirMkSt(rsp, nslots, flags, amask, r12b, vk, rslots, soffs, aux, nfx, fpm, ubnds, um, cd) {
-  return [rsp, nslots, flags, amask, r12b, vk, rslots, soffs, aux, nfx, fpm, ubnds, um, cd];
+  return [
+    rsp,
+    nslots,
+    flags,
+    amask,
+    r12b,
+    vk,
+    rslots,
+    soffs,
+    aux,
+    nfx,
+    fpm,
+    ubnds,
+    um,
+    cd,
+    4294967295n,
+    0n,
+    sym("all")
+  ];
 }
 
 /** Call-clobbered dead GPR mask (bits 0..15) of a packed state slot-13 word (xav-amir-mk-st). */
@@ -1600,10 +1621,19 @@ function xavCdJoin(a, b) {
   }
 }
 
-/** Construct the initial AIR MIR abstract state at function entry: `rsp=0`, `r12` marked alloc-pointer, `rsp`/`rbp`/`r12`/`r13` raw (`2`) and all other GPRs tagged (`1`), and empty raw/saved/fp/ubnd state. */
+/**
+ * Construct the initial AIR MIR abstract state at function entry: `rsp=0`, `r12` marked alloc-pointer, `rsp`/`rbp`/`r12`/`r13` raw (`2`) and all other GPRs tagged (`1`), and empty raw/saved/fp/ubnd state.
+ * CFI (Section 9d): the parameters are unforged values, rax and r11 (scratch, no parameter) forged, and r10 a guarded
+ * closure (every verified transfer into a function that reads r10 passes one, xav-amir-cfi-env-err).
+ */
 /** @returns {XaiAmirSt} */
 function xavAmirEntrySt() {
-  return xavAmirMkSt(0n, 0n, 0n, 4096n, 0n, 1515543125n, 0n, null, 0n, 0n, new Map(), new Map(), 0n, 0n);
+  return xavAmirStCfi(
+    xavAmirMkSt(0n, 0n, 0n, 4096n, 0n, 1515543125n, 0n, null, 0n, 0n, new Map(), new Map(), 0n, 0n),
+    2049n,
+    1024n,
+    null
+  );
 }
 
 /** Test whether register `r` is marked as holding a loaded heap-object header word in packed provenance mask `aux`. */
@@ -2323,7 +2353,7 @@ function xavAmirSoffsEqP(a, b) {
   }
 }
 
-/** Check structural equality of two 13-slot AIR MIR abstract state vectors to detect worklist fixed-point convergence. */
+/** Check structural equality of two 17-slot AIR MIR abstract state vectors to detect worklist fixed-point convergence. */
 /** @param {XaiAmirSt} s1 @param {XaiAmirSt} s2 @returns {boolean} */
 function xavAmirStEqP(s1, s2) {
   return (
@@ -2332,30 +2362,42 @@ function xavAmirStEqP(s1, s2) {
       : (
         (al_at(s1, 0n) === al_at(s2, 0n))
           ? (
-            (al_at(s1, 1n) === al_at(s2, 1n))
+            (al_at(s1, 14n) === al_at(s2, 14n))
               ? (
-                (al_at(s1, 2n) === al_at(s2, 2n))
+                (al_at(s1, 15n) === al_at(s2, 15n))
                   ? (
-                    (al_at(s1, 3n) === al_at(s2, 3n))
+                    al_truthy(xavCfmEqP(al_at(s1, 16n), al_at(s2, 16n)))
                       ? (
-                        (al_at(s1, 4n) === al_at(s2, 4n))
+                        (al_at(s1, 1n) === al_at(s2, 1n))
                           ? (
-                            (al_at(s1, 5n) === al_at(s2, 5n))
+                            (al_at(s1, 2n) === al_at(s2, 2n))
                               ? (
-                                (al_at(s1, 8n) === al_at(s2, 8n))
+                                (al_at(s1, 3n) === al_at(s2, 3n))
                                   ? (
-                                    (al_at(s1, 9n) === al_at(s2, 9n))
+                                    (al_at(s1, 4n) === al_at(s2, 4n))
                                       ? (
-                                        (al_at(s1, 12n) === al_at(s2, 12n))
+                                        (al_at(s1, 5n) === al_at(s2, 5n))
                                           ? (
-                                            (al_at(s1, 13n) === al_at(s2, 13n))
+                                            (al_at(s1, 8n) === al_at(s2, 8n))
                                               ? (
-                                                al_truthy(xavAmirSoffsEqP(al_at(s1, 7n), al_at(s2, 7n)))
+                                                (al_at(s1, 9n) === al_at(s2, 9n))
                                                   ? (
-                                                    al_truthy(xavRslotsEqP(al_at(s1, 6n), al_at(s2, 6n)))
+                                                    (al_at(s1, 12n) === al_at(s2, 12n))
                                                       ? (
-                                                        al_truthy(xavFpmEqP(al_at(s1, 10n), al_at(s2, 10n)))
-                                                          ? xavUbndEqP(al_at(s1, 11n), al_at(s1, 12n), al_at(s2, 11n), al_at(s2, 12n))
+                                                        (al_at(s1, 13n) === al_at(s2, 13n))
+                                                          ? (
+                                                            al_truthy(xavAmirSoffsEqP(al_at(s1, 7n), al_at(s2, 7n)))
+                                                              ? (
+                                                                al_truthy(xavRslotsEqP(al_at(s1, 6n), al_at(s2, 6n)))
+                                                                  ? (
+                                                                    al_truthy(xavFpmEqP(al_at(s1, 10n), al_at(s2, 10n)))
+                                                                      ? xavUbndEqP(al_at(s1, 11n), al_at(s1, 12n), al_at(s2, 11n), al_at(s2, 12n))
+                                                                      : null
+                                                                  )
+                                                                  : null
+                                                              )
+                                                              : null
+                                                          )
                                                           : null
                                                       )
                                                       : null
@@ -2434,6 +2476,7 @@ function xavAmirStMerge(old, new_, fnName, blk) {
     const mfpm = xavFpmMerge(fpm1, fpm2);
     const mcd = xavCdJoin(al_at(old, 13n), al_at(new_, 13n));
     const [mub, mum] = xavUbndMerge(al_at(old, 11n), al_at(old, 12n), al_at(new_, 11n), al_at(new_, 12n));
+    const [mca, mcb, mcm] = xavAmirCfiJoin(old, new_);
     if (((mns === ns1) &&
       (mfl === fl1) &&
       (mam === al_at(old, 3n)) &&
@@ -2445,10 +2488,18 @@ function xavAmirStMerge(old, new_, fnName, blk) {
       (mcd === al_at(old, 13n)) &&
       al_eq(mrs, al_at(old, 6n)) &&
       al_eq(mfpm, fpm1) &&
-      al_eq(mub, al_at(old, 11n)))) {
+      al_eq(mub, al_at(old, 11n)) &&
+      (mca === al_at(old, 14n)) &&
+      (mcb === al_at(old, 15n)) &&
+      al_eq(mcm, al_at(old, 16n)))) {
       return [true, old];
     } else {
-      return [true, xavAmirMkSt(rsp1, mns, mfl, mam, mb1, mvk, mrs, al_at(old, 7n), maux, mnfx, mfpm, mub, mum, mcd)];
+      return [true, xavAmirStCfi(
+        xavAmirMkSt(rsp1, mns, mfl, mam, mb1, mvk, mrs, al_at(old, 7n), maux, mnfx, mfpm, mub, mum, mcd),
+        mca,
+        mcb,
+        mcm
+      )];
     }
   }
 }
@@ -3299,7 +3350,9 @@ function xavAmirTcEscapeErr(ins, fpm) {
 /**
  * True when unprivileged MIR store `ins` (through a 'tcb base, or directly with `gs:` op 71/150) may write the
  * thread-context bytes `[off, off+w)`: mv-count and mv-marker gs:[216..232) (a write there forgets the multi-value
- * proofs, xav-amir-step-inst), mv-roots gs:[232..264), the sandbox fuel gs:[328], extra-args gs:[512..8704),
+ * proofs, xav-amir-step-inst), mv-roots gs:[232..264), the sandbox fuel gs:[328] only as the direct qword `mov` the
+ * fuel tick makes (whose value xav-amir-cfi-sink-err requires to be the current fuel minus a positive immediate, so
+ * guest code can never reset or raise its budget), extra-args gs:[512..8704),
  * extra-argc gs:[200] only as an immediate qword count in 0..1024 (every collection scans gs:[512 .. 512 + 8*count) as
  * roots, so a larger count would make it scan the catch records, the arena stack and memory past the TC block), and,
  * as the direct qword stores of exactly r12 / r13 that `call.ext` makes, the FFI heap pointer and limit gs:[70016] /
@@ -3316,7 +3369,7 @@ function xavTcWritableP(ins, off, w) {
   return (
     (al_bool((off >= 216n)) && al_bool((end <= 264n))) ||
     (
-      (al_bool((off >= 328n)) && al_bool((end <= 336n))) ||
+      (al_bool((op === 71n)) && al_bool((off === 328n))) ||
       (
         (al_bool((off >= 512n)) && al_bool((end <= 8704n))) ||
         (
@@ -3860,8 +3913,8 @@ function xavFpmCallClobber(fpm, mask, r) {
 /**
  * True when GPR `r` of state `st` may be handed to a catch handler as a catch-return value: no frame or TC provenance,
  * no local code label or exact label address (fpm keys 36, 37: the handler receives it in an unmarked rax, see
- * xav-amir-handler-st), no call-clobbered dead value (fpm key 57) and a value the handler may root (tagged or any),
- * never a raw or uninitialized word.
+ * xav-amir-handler-st), no call-clobbered dead value (state slot 13) and a value the handler may root (tagged or any),
+ * never a raw or uninitialized word (a forged word stays forged in the handler, xav-amir-handler-dlv-cfi).
  */
 /** @param {XaiAmirSt} st @param {bigint} r @returns {boolean} */
 function xavAmirDeliverOkP(st, r) {
@@ -4392,7 +4445,7 @@ function xavAmirLlblEscapeErr(ins, prevIns, fpm, l2b) {
  * Exact-label-address escape check: "", or why `ins` copies an exact label address (fpm key 37) where the verifier
  * would lose its mark although it tracks the destination: an XMM register, a frame slot (push, or a store whose base
  * is rbp, rsp or a frame copy, `be` non-nil) or a thread-context word (a direct `gs:` store, or a store through a TC
- * pointer, `tcbp` non-nil: the fuel and multi-value words take any value and reload unmarked from the code-free
+ * pointer, `tcbp` non-nil: the multi-value words take any value and reload unmarked from the code-free
  * allowlist), from which a reload or round trip could take arithmetic unmarked (MED-1: `entry + offset`), or a global
  * (mov-ripr, whose only target, a profiling counter, mov-rrip reloads raw and unmarked). A store to other memory is
  * allowed (a closure's code pointer) and reloads untracked, like every word read through an untracked pointer
@@ -4445,7 +4498,12 @@ function xavAmirHandlerSt(s, rspH, rest) {
   const f3 = (pairp(rest) ? mapPut(f2, 35n, rest) : (f2.has(35n) ? mapDel(f2, 35n) : f2));
   const scd = al_at(s, 13n);
   const hcd = xavCdPack((326n | (xavCdDead(scd) & ((3585n ^ 65535n) & 65535n))), 0n, scd);
-  return xavAmirMkSt(rspH, al_at(s, 1n), xavFlagSet(xavFlagSet(xavFlagClr(al_at(s, 2n), 14848n), 16384n), 448n), 4096n, 0n, xavVkSet(xavVkClobberMaskLoop(al_at(s, 5n), 53198n, 0n), 0n, 1n), al_at(s, 6n), al_at(s, 7n), xavAmirPackAux(0n, 0n, 0n), (al_at(s, 9n) & 4096n), f3, new Map(), 0n, hcd);
+  return xavAmirStCfi(
+    xavAmirMkSt(rspH, al_at(s, 1n), xavFlagSet(xavFlagSet(xavFlagClr(al_at(s, 2n), 14848n), 16384n), 448n), 4096n, 0n, xavVkSet(xavVkClobberMaskLoop(al_at(s, 5n), 53198n, 0n), 0n, 1n), al_at(s, 6n), al_at(s, 7n), xavAmirPackAux(0n, 0n, 0n), (al_at(s, 9n) & 4096n), f3, new Map(), 0n, hcd),
+    4294901758n,
+    0n,
+    al_at(s, 16n)
+  );
 }
 
 /**
@@ -4472,7 +4530,10 @@ function xavAmirThrowEdge(ins, st, nst, tailP, l2b, fnName, idx, edges) {
       const op = head(ins);
       const tgt = (((op === 9n) || (op === 7n) || (op === 8n)) ? xavI1(ins) : (((op === 5n) || (op === 6n)) ? xavI2(ins) : null));
       const trap = ((!(tgt === null)) ? xavTrapLabelP(tgt) : null);
-      const s = (al_truthy(tailP) ? nst : ((al_truthy(trap) || (op === 9n) || (op === 59n)) ? xavAmirMkSt(al_at(nst, 0n), al_at(nst, 1n), al_at(nst, 2n), al_at(nst, 3n), al_at(nst, 4n), al_at(nst, 5n), al_at(nst, 6n), al_at(nst, 7n), al_at(nst, 8n), al_at(nst, 9n), xavFpmCallClobber(fpmSt, 4039n, 0n), al_at(nst, 11n), al_at(nst, 12n), al_at(nst, 13n)) : null));
+      const s = (al_truthy(tailP) ? nst : ((al_truthy(trap) || (op === 9n) || (op === 59n)) ? xavAmirStCfiOf(
+        xavAmirMkSt(al_at(nst, 0n), al_at(nst, 1n), al_at(nst, 2n), al_at(nst, 3n), al_at(nst, 4n), al_at(nst, 5n), al_at(nst, 6n), al_at(nst, 7n), al_at(nst, 8n), al_at(nst, 9n), xavFpmCallClobber(fpmSt, 4039n, 0n), al_at(nst, 11n), al_at(nst, 12n), al_at(nst, 13n)),
+        nst
+      ) : null));
       const top = head(cs);
       const sNs = ((s === null) ? 0n : al_at(s, 1n));
       const sFl = ((s === null) ? 0n : al_at(s, 2n));
@@ -4487,9 +4548,49 @@ function xavAmirThrowEdge(ins, st, nst, tailP, l2b, fnName, idx, edges) {
         (tail(top) > al_wrap((-8n * al_wrap((sNhi + 2n))))))) {
         return [null, edges, (fnName + "@" + al_str(idx) + ": unwind to saved rsp=" + al_str(tail(top)) + " above active GC root slots (nhi=" + al_str(sNhi) + ")")];
       } else {
-        return [true, cons(cons((l2b.get(xavLblKey(head(top))) ?? null), xavAmirHandlerSt(s, tail(top), tail(cs))), edges), ""];
+        return [true, cons(
+          cons(
+            (l2b.get(xavLblKey(head(top))) ?? null),
+            xavAmirHandlerDlvCfi(xavAmirHandlerSt(s, tail(top), tail(cs)), (al_truthy(tailP) ? nst : st), tailP, (al_bool((!al_truthy(tailP))) && al_equal(tgt, "rt_unwind_return")))
+          ),
+          edges
+        ), ""];
       }
     }
+  }
+}
+
+/**
+ * Handler entry state `hst` (xav-amir-handler-st) for a delivery from throw state `s` of this function (the state
+ * before the transfer: a `call rt_unwind_return` step already clobbers rdi's marks): rax takes the F/S marks of the
+ * delivered rdi (an rt_unwind_return transfer `uw-p`, or the inline catch-ret tail `tail-p`, which
+ * also delivers rdx, rcx and r8 with their own marks), so a forged word never comes back as a clean value.
+ */
+/** @param {XaiAmirSt} hst @param {XaiAmirSt} s @param {boolean} tailP @param {boolean} uwP @returns {XaiAmirSt} */
+function xavAmirHandlerDlvCfi(hst, s, tailP, uwP) {
+  if ((!(al_truthy(tailP) || al_truthy(uwP)))) {
+    return hst;
+  } else {
+    const as = al_at(s, 14n);
+    const a1 = xavCfaPut(al_at(hst, 14n), 0n, xavCfiHasP(as, 0n, 7n), xavCfiHasP(as, 16n, 7n), null);
+    const a2 = (
+      al_truthy(tailP)
+        ? xavCfaPut(
+          xavCfaPut(
+            xavCfaPut(a1, 2n, xavCfiHasP(as, 0n, 2n), xavCfiHasP(as, 16n, 2n), null),
+            1n,
+            xavCfiHasP(as, 0n, 1n),
+            xavCfiHasP(as, 16n, 1n),
+            null
+          ),
+          8n,
+          xavCfiHasP(as, 0n, 8n),
+          xavCfiHasP(as, 16n, 8n),
+          null
+        )
+        : a1
+    );
+    return xavAmirStCfi(hst, a2, al_at(hst, 15n), al_at(hst, 16n));
   }
 }
 

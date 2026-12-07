@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 33 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 36 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4558,6 +4558,904 @@ func xavA64NegVecCases() []any {
 	}
 }
 
+// Negative W7-4 fixtures (W6-A open R3): the sandbox fuel word [x28 + 328] takes only the compiler fuel tick (the
+// current fuel minus a positive immediate, stored right after its subs-i and right before its b.lt trap), so guest
+// code can neither reset nor raise its own budget nor run it past zero into a signed wraparound.
+// local
+func xavA64NegW7FuelCases() []any {
+	return []any{
+		[]any{
+			"a64-neg-w7-fuel-const-reset",
+			nil,
+			xavA64Dump(
+				"xfn_w7a1",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w7a1"},
+					[]any{alSym("movz"), 16, 1000, 0},
+					[]any{alSym("str-x"), 16, 28, 328},
+					[]any{alSym("ret")},
+				},
+			),
+			"sandbox fuel [x28 + 328]",
+		},
+		[]any{
+			"a64-neg-w7-fuel-increment",
+			nil,
+			xavA64Dump(
+				"xfn_w7a2",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w7a2"},
+					[]any{alSym("ldr-x"), 16, 28, 328},
+					[]any{alSym("add-i"), 16, 16, 1000},
+					[]any{alSym("str-x"), 16, 28, 328},
+					[]any{alSym("ret")},
+				},
+			),
+			"sandbox fuel [x28 + 328]",
+		},
+		[]any{
+			"a64-neg-w7-fuel-noop-store",
+			nil,
+			xavA64Dump(
+				"xfn_w7a3",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w7a3"},
+					[]any{alSym("ldr-x"), 16, 28, 328},
+					[]any{alSym("str-x"), 16, 28, 328},
+					[]any{alSym("ret")},
+				},
+			),
+			"sandbox fuel [x28 + 328]",
+		},
+		[]any{
+			"a64-neg-w7-fuel-fp-store",
+			nil,
+			xavA64Dump(
+				"xfn_w7a4",
+				[]any{[]any{alSym("lbl"), "xfn_w7a4"}, []any{alSym("str-d"), 0, 28, 328}, []any{alSym("ret")}},
+			),
+			"sandbox fuel [x28 + 328]",
+		},
+		[]any{
+			"a64-neg-w7-fuel-two-copies",
+			nil,
+			xavA64Dump(
+				"xfn_w7a5",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w7a5"},
+					[]any{alSym("ldr-x"), 16, 28, 328},
+					[]any{alSym("ldr-x"), 17, 28, 328},
+					[]any{alSym("subs-i"), 16, 16, 100},
+					[]any{alSym("str-x"), 16, 28, 328},
+					[]any{alSym("bcond"), "lt", "rt_sandbox_fuel_err"},
+					[]any{alSym("subs-i"), 17, 17, 1},
+					[]any{alSym("str-x"), 17, 28, 328},
+					[]any{alSym("bcond"), "lt", "rt_sandbox_fuel_err"},
+					[]any{alSym("ret")},
+				},
+			),
+			"sandbox fuel [x28 + 328]",
+		},
+		[]any{
+			"a64-neg-w7-fuel-tc-alias-store",
+			nil,
+			xavA64Dump(
+				"xfn_w7a6",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w7a6"},
+					[]any{alSym("add-i"), 1, 28, 328},
+					[]any{alSym("movz"), 16, 1000, 0},
+					[]any{alSym("str-x"), 16, 1, 0},
+					[]any{alSym("ret")},
+				},
+			),
+			"sandbox fuel [x28 + 328]",
+		},
+		[]any{
+			"a64-neg-w7-fuel-sub-zero",
+			nil,
+			xavA64Dump(
+				"xfn_w7a7",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w7a7"},
+					[]any{alSym("ldr-x"), 16, 28, 328},
+					[]any{alSym("subs-i"), 16, 16, 0},
+					[]any{alSym("str-x"), 16, 28, 328},
+					[]any{alSym("ret")},
+				},
+			),
+			"sandbox fuel [x28 + 328]",
+		},
+		[]any{
+			"a64-neg-w7-fuel-stale-across-bl",
+			nil,
+			xavA64Dump(
+				"xfn_w7a8",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w7a8"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 32},
+					[]any{alSym("ldr-x"), 16, 28, 328},
+					[]any{alSym("subs-i"), 16, 16, 1},
+					[]any{alSym("bl"), "rt_b_cons"},
+					[]any{alSym("str-x"), 16, 28, 328},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+			),
+			"sandbox fuel [x28 + 328]",
+		},
+		[]any{
+			"a64-neg-w7-fuel-pair-store",
+			nil,
+			xavA64Dump(
+				"xfn_w7a9",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w7a9"},
+					[]any{alSym("stp-off"), 0, 1, 28, 41},
+					[]any{alSym("ret")},
+				},
+			),
+			"forbidden write to private TC slot [x28 + 328]",
+		},
+		[]any{
+			"a64-neg-w7-fuel-merge-forged",
+			nil,
+			xavA64Dump(
+				"xfn_w7a10",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w7a10"},
+					[]any{alSym("ldr-x"), 16, 28, 328},
+					[]any{alSym("cbz"), 0, ".Lw7f"},
+					[]any{alSym("movz"), 16, 9, 0},
+					[]any{alSym("lbl"), ".Lw7f"},
+					[]any{alSym("subs-i"), 16, 16, 1},
+					[]any{alSym("str-x"), 16, 28, 328},
+					[]any{alSym("bcond"), "lt", "rt_sandbox_fuel_err"},
+					[]any{alSym("ret")},
+				},
+			),
+			"sandbox fuel [x28 + 328]",
+		},
+		[]any{
+			"a64-neg-w7-fuel-sub-reg",
+			nil,
+			xavA64Dump(
+				"xfn_w7a11",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w7a11"},
+					[]any{alSym("ldr-x"), 16, 28, 328},
+					[]any{alSym("sub-r"), 16, 16, 1},
+					[]any{alSym("str-x"), 16, 28, 328},
+					[]any{alSym("ret")},
+				},
+			),
+			"sandbox fuel [x28 + 328]",
+		},
+		[]any{
+			"a64-neg-w7-fuel-fd-loop-wrap",
+			nil,
+			xavA64Dump(
+				"xfn_w7a12",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w7a12"},
+					[]any{alSym("ldr-x"), 16, 28, 328},
+					[]any{alSym("lbl"), ".Lw7l"},
+					[]any{alSym("subs-i"), 16, 16, 4095},
+					[]any{alSym("cbnz"), 0, ".Lw7l"},
+					[]any{alSym("subs-i"), 16, 16, 1},
+					[]any{alSym("str-x"), 16, 28, 328},
+					[]any{alSym("bcond"), "lt", "rt_sandbox_fuel_err"},
+					[]any{alSym("ret")},
+				},
+			),
+			"sandbox fuel [x28 + 328] written",
+		},
+		[]any{
+			"a64-neg-w7-fuel-store-no-trap",
+			nil,
+			xavA64Dump(
+				"xfn_w7a13",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w7a13"},
+					[]any{alSym("ldr-x"), 16, 28, 328},
+					[]any{alSym("subs-i"), 16, 16, 4095},
+					[]any{alSym("str-x"), 16, 28, 328},
+					[]any{alSym("ret")},
+				},
+			),
+			"not directly followed by the b.lt",
+		},
+		[]any{
+			"a64-neg-w7-fuel-trap-bogus-label",
+			nil,
+			xavA64Dump(
+				"xfn_w7a14",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w7a14"},
+					[]any{alSym("ldr-x"), 16, 28, 328},
+					[]any{alSym("subs-i"), 16, 16, 1},
+					[]any{alSym("str-x"), 16, 28, 328},
+					[]any{alSym("bcond"), "lt", ".Lw7n"},
+					[]any{alSym("ret")},
+					[]any{alSym("lbl"), ".Lw7n"},
+					[]any{alSym("ret")},
+				},
+			),
+			"not directly followed by the b.lt",
+		},
+		[]any{
+			"a64-neg-w7-fuel-sub-not-adjacent",
+			nil,
+			xavA64Dump(
+				"xfn_w7a15",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w7a15"},
+					[]any{alSym("ldr-x"), 16, 28, 328},
+					[]any{alSym("subs-i"), 16, 16, 1},
+					[]any{alSym("movz"), 0, 0, 0},
+					[]any{alSym("str-x"), 16, 28, 328},
+					[]any{alSym("bcond"), "lt", "rt_sandbox_fuel_err"},
+					[]any{alSym("ret")},
+				},
+			),
+			"not directly after the subs-i",
+		},
+		[]any{
+			"a64-neg-w7-fuel-sub-no-flags",
+			nil,
+			xavA64Dump(
+				"xfn_w7a16",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w7a16"},
+					[]any{alSym("ldr-x"), 16, 28, 328},
+					[]any{alSym("sub-i"), 16, 16, 1},
+					[]any{alSym("str-x"), 16, 28, 328},
+					[]any{alSym("bcond"), "lt", "rt_sandbox_fuel_err"},
+					[]any{alSym("ret")},
+				},
+			),
+			"sandbox fuel [x28 + 328] written",
+		},
+		[]any{
+			"a64-neg-w7-fuel-trap-not-lt",
+			nil,
+			xavA64Dump(
+				"xfn_w7a17",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w7a17"},
+					[]any{alSym("ldr-x"), 16, 28, 328},
+					[]any{alSym("subs-i"), 16, 16, 1},
+					[]any{alSym("str-x"), 16, 28, 328},
+					[]any{alSym("bcond"), "le", "rt_sandbox_fuel_err"},
+					[]any{alSym("ret")},
+				},
+			),
+			"not directly followed by the b.lt",
+		},
+	}
+}
+
+// Negative W7-4 fixtures (closure environments, the AArch64 X8 port): a function that reads x9 on entry (its closure
+// environment, an inter-procedural summary) is entered by a direct, conditional or rt_tail_guard transfer only with
+// a guarded closure in x9.
+// local
+func xavA64NegW7EnvCases() []any {
+	return []any{
+		[]any{
+			"a64-neg-w7-env-direct-tail",
+			nil,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_w7e20",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_w7e20"},
+							[]any{alSym("movz"), 9, 4096, 0},
+							[]any{alSym("b"), "xfn_lam_w7e20"},
+						},
+					},
+					[]any{
+						"xfn_lam_w7e20",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_lam_w7e20"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("ldur-x"), 0, 9, 36},
+							[]any{alSym("and-bm"), 17, 0, 0, 2},
+							[]any{alSym("cmp-i"), 17, 4},
+							[]any{alSym("bcond"), "ne", ".Lx"},
+							[]any{alSym("mov-rr"), 9, 0},
+							[]any{alSym("ldur-x"), 16, 0, 4},
+							[]any{alSym("blr"), 16},
+							[]any{alSym("lbl"), ".Lx"},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+				},
+			},
+			"reads x9 as its closure environment",
+		},
+		[]any{
+			"a64-neg-w7-env-direct-call",
+			nil,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_w7e21",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_w7e21"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("add-i"), 9, 0, 64},
+							[]any{alSym("bl"), "xfn_lam_w7e21"},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+					[]any{
+						"xfn_lam_w7e21",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_lam_w7e21"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("ldur-x"), 0, 9, 36},
+							[]any{alSym("and-bm"), 17, 0, 0, 2},
+							[]any{alSym("cmp-i"), 17, 4},
+							[]any{alSym("bcond"), "ne", ".Lx"},
+							[]any{alSym("mov-rr"), 9, 0},
+							[]any{alSym("ldur-x"), 16, 0, 4},
+							[]any{alSym("blr"), 16},
+							[]any{alSym("lbl"), ".Lx"},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+				},
+			},
+			"reads x9 as its closure environment",
+		},
+		[]any{
+			"a64-neg-w7-env-cond-tail",
+			nil,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_w7e22",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_w7e22"},
+							[]any{alSym("movz"), 9, 4096, 0},
+							[]any{alSym("cbz"), 0, "xfn_lam_w7e22"},
+							[]any{alSym("ret")},
+						},
+					},
+					[]any{
+						"xfn_lam_w7e22",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_lam_w7e22"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("ldur-x"), 0, 9, 36},
+							[]any{alSym("and-bm"), 17, 0, 0, 2},
+							[]any{alSym("cmp-i"), 17, 4},
+							[]any{alSym("bcond"), "ne", ".Lx"},
+							[]any{alSym("mov-rr"), 9, 0},
+							[]any{alSym("ldur-x"), 16, 0, 4},
+							[]any{alSym("blr"), 16},
+							[]any{alSym("lbl"), ".Lx"},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+				},
+			},
+			"reads x9 as its closure environment",
+		},
+		[]any{
+			"a64-neg-w7-env-tailguard-entry",
+			nil,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_w7e23",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_w7e23"},
+							[]any{alSym("movz"), 9, 4096, 0},
+							[]any{alSym("adr-lbl"), 10, "xfn_lam_w7e23"},
+							[]any{alSym("movz"), 11, 1, 0},
+							[]any{alSym("b"), "rt_tail_guard"},
+						},
+					},
+					[]any{
+						"xfn_lam_w7e23",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_lam_w7e23"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("ldur-x"), 0, 9, 36},
+							[]any{alSym("and-bm"), 17, 0, 0, 2},
+							[]any{alSym("cmp-i"), 17, 4},
+							[]any{alSym("bcond"), "ne", ".Lx"},
+							[]any{alSym("mov-rr"), 9, 0},
+							[]any{alSym("ldur-x"), 16, 0, 4},
+							[]any{alSym("blr"), 16},
+							[]any{alSym("lbl"), ".Lx"},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+				},
+			},
+			"rt_tail_guard target x10",
+		},
+		[]any{
+			"a64-neg-w7-env-forward",
+			nil,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_w7e24",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_w7e24"},
+							[]any{alSym("movz"), 9, 4096, 0},
+							[]any{alSym("b"), "xfn_w7e24f"},
+						},
+					},
+					[]any{
+						"xfn_w7e24f",
+						0,
+						32,
+						true,
+						[]any{[]any{alSym("lbl"), "xfn_w7e24f"}, []any{alSym("b"), "xfn_lam_w7e24"}},
+					},
+					[]any{
+						"xfn_lam_w7e24",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_lam_w7e24"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("ldur-x"), 0, 9, 36},
+							[]any{alSym("and-bm"), 17, 0, 0, 2},
+							[]any{alSym("cmp-i"), 17, 4},
+							[]any{alSym("bcond"), "ne", ".Lx"},
+							[]any{alSym("mov-rr"), 9, 0},
+							[]any{alSym("ldur-x"), 16, 0, 4},
+							[]any{alSym("blr"), 16},
+							[]any{alSym("lbl"), ".Lx"},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+				},
+			},
+			"reads x9 as its closure environment",
+		},
+		[]any{
+			"a64-neg-w7-env-spill-reload-read",
+			nil,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_w7e25",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_w7e25"},
+							[]any{alSym("movz"), 9, 4096, 0},
+							[]any{alSym("b"), "xfn_lam_w7e25"},
+						},
+					},
+					[]any{
+						"xfn_lam_w7e25",
+						0,
+						48,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_lam_w7e25"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("sub-i"), 31, 31, 32},
+							[]any{alSym("stur-x"), 9, 29, -16},
+							[]any{alSym("ldur-x"), 9, 29, -16},
+							[]any{alSym("ldur-x"), 0, 9, 36},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+				},
+			},
+			"reads x9 as its closure environment",
+		},
+		[]any{
+			"a64-neg-w7-env-spill-w-read",
+			nil,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_w7e26",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_w7e26"},
+							[]any{alSym("movz"), 9, 4096, 0},
+							[]any{alSym("b"), "xfn_lam_w7e26"},
+						},
+					},
+					[]any{
+						"xfn_lam_w7e26",
+						0,
+						48,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_lam_w7e26"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("sub-i"), 31, 31, 32},
+							[]any{alSym("stur-x"), 9, 29, -16},
+							[]any{alSym("ldur-w"), 0, 29, -16},
+							[]any{alSym("ldur-x"), 9, 29, -16},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+				},
+			},
+			"reads x9 as its closure environment",
+		},
+		[]any{
+			"a64-neg-w7-env-spill-alias-read",
+			nil,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_w7e27",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_w7e27"},
+							[]any{alSym("movz"), 9, 4096, 0},
+							[]any{alSym("b"), "xfn_lam_w7e27"},
+						},
+					},
+					[]any{
+						"xfn_lam_w7e27",
+						0,
+						48,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_lam_w7e27"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("sub-i"), 31, 31, 32},
+							[]any{alSym("sub-i"), 1, 29, 16},
+							[]any{alSym("stur-x"), 9, 29, -16},
+							[]any{alSym("ldr-x"), 0, 1, 0},
+							[]any{alSym("ldur-x"), 9, 29, -16},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+				},
+			},
+			"reads x9 as its closure environment",
+		},
+		[]any{
+			"a64-neg-w7-env-spill-tailguard",
+			nil,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_w7e28",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_w7e28"},
+							[]any{alSym("movz"), 9, 4096, 0},
+							[]any{alSym("b"), "xfn_w7e28_fwd"},
+						},
+					},
+					[]any{
+						"xfn_w7e28_fwd",
+						0,
+						48,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_w7e28_fwd"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("sub-i"), 31, 31, 32},
+							[]any{alSym("adr-lbl"), 10, "xfn_lam_w7e28"},
+							[]any{alSym("stur-x"), 9, 29, -16},
+							[]any{alSym("ldur-x"), 9, 29, -16},
+							[]any{alSym("movz"), 11, 1, 0},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("b"), "rt_tail_guard"},
+						},
+					},
+					[]any{
+						"xfn_lam_w7e28",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_lam_w7e28"},
+							[]any{alSym("ldur-x"), 0, 9, 36},
+							[]any{alSym("ret")},
+						},
+					},
+				},
+			},
+			"reads x9 as its closure environment",
+		},
+	}
+}
+
+// Positive W7-4 fixtures: the compiler fuel tick at an entry, at a loop header, through a copy and through an exact
+// TC pointer copy, and closure bodies entered with a guarded x9 (Tier A and Tier B).
+// local
+func xavA64W7FuelPosCases() []any {
+	return []any{
+		[]any{
+			"a64-pos-w7-fuel-entry-tick",
+			true,
+			xavA64Dump(
+				"xfn_w7ap1",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w7ap1"},
+					[]any{alSym("ldr-x"), 16, 28, 328},
+					[]any{alSym("subs-i"), 16, 16, 1},
+					[]any{alSym("str-x"), 16, 28, 328},
+					[]any{alSym("bcond"), "lt", "rt_sandbox_fuel_err"},
+					[]any{alSym("ret")},
+				},
+			),
+		},
+		[]any{
+			"a64-pos-w7-fuel-loop-tick",
+			true,
+			xavA64Dump(
+				"xfn_w7ap2",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w7ap2"},
+					[]any{alSym("movz"), 0, 0, 0},
+					[]any{alSym("lbl"), ".Lw7h"},
+					[]any{alSym("ldr-x"), 16, 28, 328},
+					[]any{alSym("subs-i"), 16, 16, 1},
+					[]any{alSym("str-x"), 16, 28, 328},
+					[]any{alSym("bcond"), "lt", "rt_sandbox_fuel_err"},
+					[]any{alSym("add-i"), 0, 0, 8},
+					[]any{alSym("cmp-i"), 0, 80},
+					[]any{alSym("bcond"), "lt", ".Lw7h"},
+					[]any{alSym("ret")},
+				},
+			),
+		},
+		[]any{
+			"a64-pos-w7-fuel-copy-tick",
+			true,
+			xavA64Dump(
+				"xfn_w7ap3",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w7ap3"},
+					[]any{alSym("ldr-x"), 16, 28, 328},
+					[]any{alSym("mov-rr"), 17, 16},
+					[]any{alSym("subs-i"), 17, 17, 4},
+					[]any{alSym("str-x"), 17, 28, 328},
+					[]any{alSym("bcond"), "lt", "rt_sandbox_fuel_err"},
+					[]any{alSym("ret")},
+				},
+			),
+		},
+		[]any{
+			"a64-pos-w7-fuel-tc-alias-tick",
+			true,
+			xavA64Dump(
+				"xfn_w7ap4",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w7ap4"},
+					[]any{alSym("add-i"), 1, 28, 320},
+					[]any{alSym("ldr-x"), 16, 1, 8},
+					[]any{alSym("subs-i"), 16, 16, 1},
+					[]any{alSym("str-x"), 16, 1, 8},
+					[]any{alSym("bcond"), "lt", "rt_sandbox_fuel_err"},
+					[]any{alSym("ret")},
+				},
+			),
+		},
+		[]any{
+			"a64-pos-w7-env-self-tail",
+			true,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_lam_w7ap5",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_lam_w7ap5"},
+							[]any{alSym("ldur-x"), 0, 9, 36},
+							[]any{alSym("cbz"), 0, ".Lq"},
+							[]any{alSym("b"), "xfn_lam_w7ap5"},
+							[]any{alSym("lbl"), ".Lq"},
+							[]any{alSym("ret")},
+						},
+					},
+				},
+			},
+		},
+		[]any{
+			"a64-pos-w7-env-guarded-call",
+			true,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_w7ap6",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_w7ap6"},
+							[]any{alSym("and-bm"), 17, 0, 0, 2},
+							[]any{alSym("cmp-i"), 17, 4},
+							[]any{alSym("bcond"), "ne", ".Lq"},
+							[]any{alSym("mov-rr"), 9, 0},
+							[]any{alSym("b"), "xfn_lam_w7ap6"},
+							[]any{alSym("lbl"), ".Lq"},
+							[]any{alSym("ret")},
+						},
+					},
+					[]any{
+						"xfn_lam_w7ap6",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_lam_w7ap6"},
+							[]any{alSym("ldur-x"), 0, 9, 36},
+							[]any{alSym("ret")},
+						},
+					},
+				},
+			},
+		},
+		[]any{
+			"a64-pos-w7-env-spill-slowpath",
+			true,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_w7ap7",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_w7ap7"},
+							[]any{alSym("movz"), 9, 4096, 0},
+							[]any{alSym("b"), "xfn_w7ap7_callee"},
+						},
+					},
+					[]any{
+						"xfn_w7ap7_callee",
+						0,
+						48,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_w7ap7_callee"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("sub-i"), 31, 31, 32},
+							[]any{alSym("stur-x"), 9, 29, -16},
+							[]any{alSym("movz"), 0, 24, 0},
+							[]any{alSym("bl"), "rt_alloc"},
+							[]any{alSym("ldur-x"), 9, 29, -16},
+							[]any{alSym("movz"), 0, 0, 0},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
 // Run all synthetic positive AArch64 fixtures under Tier A (and Tier B where marked).
 // local
 func xavA64RunPosLoop(cases []any, rtA []any, rtB []any, cnt int64) (bool, int64, *string) {
@@ -4917,7 +5815,13 @@ func xavRunA64Selftest(comp string, td string, rtA []any, verbose any) []any {
 											xavA64NegW6A6Cases(),
 											append(
 												xavA64NegW6BCases(),
-												append(xavA64NegW6CatchCases(), append(xavA64NegW6ReviewCases(), xavA64NegVecCases())),
+												append(
+													xavA64NegW6CatchCases(),
+													append(
+														xavA64NegW6ReviewCases(),
+														append(xavA64NegVecCases(), append(xavA64NegW7FuelCases(), xavA64NegW7EnvCases())),
+													),
+												),
 											),
 										),
 									),
@@ -4929,7 +5833,10 @@ func xavRunA64Selftest(comp string, td string, rtA []any, verbose any) []any {
 			),
 		),
 	)
-	poss := append(xavA64PosCases(), append(xavA64B4PosCases(), xavA64W6PosCases()))
+	poss := append(
+		xavA64PosCases(),
+		append(xavA64B4PosCases(), append(xavA64W6PosCases(), xavA64W7FuelPosCases())),
+	)
 	okp, np, errp := xavA64RunPosLoop(poss, rtA, rtB, 0)
 	if (okp == nil) {
 		return []any{nil, 0, np, nil, errp}

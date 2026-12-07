@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 33 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 36 fns, 0 structs | 2 effectful]
 -module(alien_mod).
 -export([xav_run_a64_selftest/4]).
 
@@ -3588,6 +3588,753 @@ xav_a64_neg_vec_cases() ->
         ]
     ].
 
+%% Negative W7-4 fixtures (W6-A open R3): the sandbox fuel word [x28 + 328] takes only the compiler fuel tick (the
+%% current fuel minus a positive immediate, stored right after its subs-i and right before its b.lt trap), so guest
+%% code can neither reset nor raise its own budget nor run it past zero into a signed wraparound.
+% local
+% -spec xav_a64_neg_w7_fuel_cases() -> list().
+xav_a64_neg_w7_fuel_cases() ->
+    [
+        [
+            "a64-neg-w7-fuel-const-reset",
+            nil,
+            xav_a64_dump("xfn_w7a1", [[lbl, "xfn_w7a1"], [movz, 16, 1000, 0], ['str-x', 16, 28, 328], [ret]]),
+            "sandbox fuel [x28 + 328]"
+        ],
+        [
+            "a64-neg-w7-fuel-increment",
+            nil,
+            xav_a64_dump(
+                "xfn_w7a2",
+                [[lbl, "xfn_w7a2"], ['ldr-x', 16, 28, 328], ['add-i', 16, 16, 1000], ['str-x', 16, 28, 328], [ret]]
+            ),
+            "sandbox fuel [x28 + 328]"
+        ],
+        [
+            "a64-neg-w7-fuel-noop-store",
+            nil,
+            xav_a64_dump("xfn_w7a3", [[lbl, "xfn_w7a3"], ['ldr-x', 16, 28, 328], ['str-x', 16, 28, 328], [ret]]),
+            "sandbox fuel [x28 + 328]"
+        ],
+        [
+            "a64-neg-w7-fuel-fp-store",
+            nil,
+            xav_a64_dump("xfn_w7a4", [[lbl, "xfn_w7a4"], ['str-d', 0, 28, 328], [ret]]),
+            "sandbox fuel [x28 + 328]"
+        ],
+        [
+            "a64-neg-w7-fuel-two-copies",
+            nil,
+            xav_a64_dump(
+                "xfn_w7a5",
+                [
+                    [lbl, "xfn_w7a5"],
+                    ['ldr-x', 16, 28, 328],
+                    ['ldr-x', 17, 28, 328],
+                    ['subs-i', 16, 16, 100],
+                    ['str-x', 16, 28, 328],
+                    [bcond, "lt", "rt_sandbox_fuel_err"],
+                    ['subs-i', 17, 17, 1],
+                    ['str-x', 17, 28, 328],
+                    [bcond, "lt", "rt_sandbox_fuel_err"],
+                    [ret]
+                ]
+            ),
+            "sandbox fuel [x28 + 328]"
+        ],
+        [
+            "a64-neg-w7-fuel-tc-alias-store",
+            nil,
+            xav_a64_dump(
+                "xfn_w7a6",
+                [[lbl, "xfn_w7a6"], ['add-i', 1, 28, 328], [movz, 16, 1000, 0], ['str-x', 16, 1, 0], [ret]]
+            ),
+            "sandbox fuel [x28 + 328]"
+        ],
+        [
+            "a64-neg-w7-fuel-sub-zero",
+            nil,
+            xav_a64_dump(
+                "xfn_w7a7",
+                [[lbl, "xfn_w7a7"], ['ldr-x', 16, 28, 328], ['subs-i', 16, 16, 0], ['str-x', 16, 28, 328], [ret]]
+            ),
+            "sandbox fuel [x28 + 328]"
+        ],
+        [
+            "a64-neg-w7-fuel-stale-across-bl",
+            nil,
+            xav_a64_dump(
+                "xfn_w7a8",
+                [
+                    [lbl, "xfn_w7a8"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    ['ldr-x', 16, 28, 328],
+                    ['subs-i', 16, 16, 1],
+                    [bl, "rt_b_cons"],
+                    ['str-x', 16, 28, 328],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "sandbox fuel [x28 + 328]"
+        ],
+        [
+            "a64-neg-w7-fuel-pair-store",
+            nil,
+            xav_a64_dump("xfn_w7a9", [[lbl, "xfn_w7a9"], ['stp-off', 0, 1, 28, 41], [ret]]),
+            "forbidden write to private TC slot [x28 + 328]"
+        ],
+        [
+            "a64-neg-w7-fuel-merge-forged",
+            nil,
+            xav_a64_dump(
+                "xfn_w7a10",
+                [
+                    [lbl, "xfn_w7a10"],
+                    ['ldr-x', 16, 28, 328],
+                    [cbz, 0, ".Lw7f"],
+                    [movz, 16, 9, 0],
+                    [lbl, ".Lw7f"],
+                    ['subs-i', 16, 16, 1],
+                    ['str-x', 16, 28, 328],
+                    [bcond, "lt", "rt_sandbox_fuel_err"],
+                    [ret]
+                ]
+            ),
+            "sandbox fuel [x28 + 328]"
+        ],
+        [
+            "a64-neg-w7-fuel-sub-reg",
+            nil,
+            xav_a64_dump(
+                "xfn_w7a11",
+                [[lbl, "xfn_w7a11"], ['ldr-x', 16, 28, 328], ['sub-r', 16, 16, 1], ['str-x', 16, 28, 328], [ret]]
+            ),
+            "sandbox fuel [x28 + 328]"
+        ],
+        [
+            "a64-neg-w7-fuel-fd-loop-wrap",
+            nil,
+            xav_a64_dump(
+                "xfn_w7a12",
+                [
+                    [lbl, "xfn_w7a12"],
+                    ['ldr-x', 16, 28, 328],
+                    [lbl, ".Lw7l"],
+                    ['subs-i', 16, 16, 4095],
+                    [cbnz, 0, ".Lw7l"],
+                    ['subs-i', 16, 16, 1],
+                    ['str-x', 16, 28, 328],
+                    [bcond, "lt", "rt_sandbox_fuel_err"],
+                    [ret]
+                ]
+            ),
+            "sandbox fuel [x28 + 328] written"
+        ],
+        [
+            "a64-neg-w7-fuel-store-no-trap",
+            nil,
+            xav_a64_dump(
+                "xfn_w7a13",
+                [
+                    [lbl, "xfn_w7a13"],
+                    ['ldr-x', 16, 28, 328],
+                    ['subs-i', 16, 16, 4095],
+                    ['str-x', 16, 28, 328],
+                    [ret]
+                ]
+            ),
+            "not directly followed by the b.lt"
+        ],
+        [
+            "a64-neg-w7-fuel-trap-bogus-label",
+            nil,
+            xav_a64_dump(
+                "xfn_w7a14",
+                [
+                    [lbl, "xfn_w7a14"],
+                    ['ldr-x', 16, 28, 328],
+                    ['subs-i', 16, 16, 1],
+                    ['str-x', 16, 28, 328],
+                    [bcond, "lt", ".Lw7n"],
+                    [ret],
+                    [lbl, ".Lw7n"],
+                    [ret]
+                ]
+            ),
+            "not directly followed by the b.lt"
+        ],
+        [
+            "a64-neg-w7-fuel-sub-not-adjacent",
+            nil,
+            xav_a64_dump(
+                "xfn_w7a15",
+                [
+                    [lbl, "xfn_w7a15"],
+                    ['ldr-x', 16, 28, 328],
+                    ['subs-i', 16, 16, 1],
+                    [movz, 0, 0, 0],
+                    ['str-x', 16, 28, 328],
+                    [bcond, "lt", "rt_sandbox_fuel_err"],
+                    [ret]
+                ]
+            ),
+            "not directly after the subs-i"
+        ],
+        [
+            "a64-neg-w7-fuel-sub-no-flags",
+            nil,
+            xav_a64_dump(
+                "xfn_w7a16",
+                [
+                    [lbl, "xfn_w7a16"],
+                    ['ldr-x', 16, 28, 328],
+                    ['sub-i', 16, 16, 1],
+                    ['str-x', 16, 28, 328],
+                    [bcond, "lt", "rt_sandbox_fuel_err"],
+                    [ret]
+                ]
+            ),
+            "sandbox fuel [x28 + 328] written"
+        ],
+        [
+            "a64-neg-w7-fuel-trap-not-lt",
+            nil,
+            xav_a64_dump(
+                "xfn_w7a17",
+                [
+                    [lbl, "xfn_w7a17"],
+                    ['ldr-x', 16, 28, 328],
+                    ['subs-i', 16, 16, 1],
+                    ['str-x', 16, 28, 328],
+                    [bcond, "le", "rt_sandbox_fuel_err"],
+                    [ret]
+                ]
+            ),
+            "not directly followed by the b.lt"
+        ]
+    ].
+
+%% Negative W7-4 fixtures (closure environments, the AArch64 X8 port): a function that reads x9 on entry (its closure
+%% environment, an inter-procedural summary) is entered by a direct, conditional or rt_tail_guard transfer only with
+%% a guarded closure in x9.
+% local
+% -spec xav_a64_neg_w7_env_cases() -> list().
+xav_a64_neg_w7_env_cases() ->
+    [
+        [
+            "a64-neg-w7-env-direct-tail",
+            nil,
+            [
+                'xa-air-a64-mir-dump',
+                "a64-test",
+                nil,
+                nil,
+                [
+                    ["xfn_w7e20", 0, 32, true, [[lbl, "xfn_w7e20"], [movz, 9, 4096, 0], [b, "xfn_lam_w7e20"]]],
+                    [
+                        "xfn_lam_w7e20",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "xfn_lam_w7e20"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            ['ldur-x', 0, 9, 36],
+                            ['and-bm', 17, 0, 0, 2],
+                            ['cmp-i', 17, 4],
+                            [bcond, "ne", ".Lx"],
+                            ['mov-rr', 9, 0],
+                            ['ldur-x', 16, 0, 4],
+                            [blr, 16],
+                            [lbl, ".Lx"],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ],
+        [
+            "a64-neg-w7-env-direct-call",
+            nil,
+            [
+                'xa-air-a64-mir-dump',
+                "a64-test",
+                nil,
+                nil,
+                [
+                    [
+                        "xfn_w7e21",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "xfn_w7e21"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            ['add-i', 9, 0, 64],
+                            [bl, "xfn_lam_w7e21"],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ],
+                    [
+                        "xfn_lam_w7e21",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "xfn_lam_w7e21"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            ['ldur-x', 0, 9, 36],
+                            ['and-bm', 17, 0, 0, 2],
+                            ['cmp-i', 17, 4],
+                            [bcond, "ne", ".Lx"],
+                            ['mov-rr', 9, 0],
+                            ['ldur-x', 16, 0, 4],
+                            [blr, 16],
+                            [lbl, ".Lx"],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ],
+        [
+            "a64-neg-w7-env-cond-tail",
+            nil,
+            [
+                'xa-air-a64-mir-dump',
+                "a64-test",
+                nil,
+                nil,
+                [
+                    [
+                        "xfn_w7e22",
+                        0,
+                        32,
+                        true,
+                        [[lbl, "xfn_w7e22"], [movz, 9, 4096, 0], [cbz, 0, "xfn_lam_w7e22"], [ret]]
+                    ],
+                    [
+                        "xfn_lam_w7e22",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "xfn_lam_w7e22"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            ['ldur-x', 0, 9, 36],
+                            ['and-bm', 17, 0, 0, 2],
+                            ['cmp-i', 17, 4],
+                            [bcond, "ne", ".Lx"],
+                            ['mov-rr', 9, 0],
+                            ['ldur-x', 16, 0, 4],
+                            [blr, 16],
+                            [lbl, ".Lx"],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ],
+        [
+            "a64-neg-w7-env-tailguard-entry",
+            nil,
+            [
+                'xa-air-a64-mir-dump',
+                "a64-test",
+                nil,
+                nil,
+                [
+                    [
+                        "xfn_w7e23",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "xfn_w7e23"],
+                            [movz, 9, 4096, 0],
+                            ['adr-lbl', 10, "xfn_lam_w7e23"],
+                            [movz, 11, 1, 0],
+                            [b, "rt_tail_guard"]
+                        ]
+                    ],
+                    [
+                        "xfn_lam_w7e23",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "xfn_lam_w7e23"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            ['ldur-x', 0, 9, 36],
+                            ['and-bm', 17, 0, 0, 2],
+                            ['cmp-i', 17, 4],
+                            [bcond, "ne", ".Lx"],
+                            ['mov-rr', 9, 0],
+                            ['ldur-x', 16, 0, 4],
+                            [blr, 16],
+                            [lbl, ".Lx"],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ]
+                ]
+            ],
+            "rt_tail_guard target x10"
+        ],
+        [
+            "a64-neg-w7-env-forward",
+            nil,
+            [
+                'xa-air-a64-mir-dump',
+                "a64-test",
+                nil,
+                nil,
+                [
+                    ["xfn_w7e24", 0, 32, true, [[lbl, "xfn_w7e24"], [movz, 9, 4096, 0], [b, "xfn_w7e24f"]]],
+                    ["xfn_w7e24f", 0, 32, true, [[lbl, "xfn_w7e24f"], [b, "xfn_lam_w7e24"]]],
+                    [
+                        "xfn_lam_w7e24",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "xfn_lam_w7e24"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            ['ldur-x', 0, 9, 36],
+                            ['and-bm', 17, 0, 0, 2],
+                            ['cmp-i', 17, 4],
+                            [bcond, "ne", ".Lx"],
+                            ['mov-rr', 9, 0],
+                            ['ldur-x', 16, 0, 4],
+                            [blr, 16],
+                            [lbl, ".Lx"],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ],
+        [
+            "a64-neg-w7-env-spill-reload-read",
+            nil,
+            [
+                'xa-air-a64-mir-dump',
+                "a64-test",
+                nil,
+                nil,
+                [
+                    ["xfn_w7e25", 0, 32, true, [[lbl, "xfn_w7e25"], [movz, 9, 4096, 0], [b, "xfn_lam_w7e25"]]],
+                    [
+                        "xfn_lam_w7e25",
+                        0,
+                        48,
+                        true,
+                        [
+                            [lbl, "xfn_lam_w7e25"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            ['sub-i', 31, 31, 32],
+                            ['stur-x', 9, 29, -16],
+                            ['ldur-x', 9, 29, -16],
+                            ['ldur-x', 0, 9, 36],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ],
+        [
+            "a64-neg-w7-env-spill-w-read",
+            nil,
+            [
+                'xa-air-a64-mir-dump',
+                "a64-test",
+                nil,
+                nil,
+                [
+                    ["xfn_w7e26", 0, 32, true, [[lbl, "xfn_w7e26"], [movz, 9, 4096, 0], [b, "xfn_lam_w7e26"]]],
+                    [
+                        "xfn_lam_w7e26",
+                        0,
+                        48,
+                        true,
+                        [
+                            [lbl, "xfn_lam_w7e26"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            ['sub-i', 31, 31, 32],
+                            ['stur-x', 9, 29, -16],
+                            ['ldur-w', 0, 29, -16],
+                            ['ldur-x', 9, 29, -16],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ],
+        [
+            "a64-neg-w7-env-spill-alias-read",
+            nil,
+            [
+                'xa-air-a64-mir-dump',
+                "a64-test",
+                nil,
+                nil,
+                [
+                    ["xfn_w7e27", 0, 32, true, [[lbl, "xfn_w7e27"], [movz, 9, 4096, 0], [b, "xfn_lam_w7e27"]]],
+                    [
+                        "xfn_lam_w7e27",
+                        0,
+                        48,
+                        true,
+                        [
+                            [lbl, "xfn_lam_w7e27"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            ['sub-i', 31, 31, 32],
+                            ['sub-i', 1, 29, 16],
+                            ['stur-x', 9, 29, -16],
+                            ['ldr-x', 0, 1, 0],
+                            ['ldur-x', 9, 29, -16],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ],
+        [
+            "a64-neg-w7-env-spill-tailguard",
+            nil,
+            [
+                'xa-air-a64-mir-dump',
+                "a64-test",
+                nil,
+                nil,
+                [
+                    ["xfn_w7e28", 0, 32, true, [[lbl, "xfn_w7e28"], [movz, 9, 4096, 0], [b, "xfn_w7e28_fwd"]]],
+                    [
+                        "xfn_w7e28_fwd",
+                        0,
+                        48,
+                        true,
+                        [
+                            [lbl, "xfn_w7e28_fwd"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            ['sub-i', 31, 31, 32],
+                            ['adr-lbl', 10, "xfn_lam_w7e28"],
+                            ['stur-x', 9, 29, -16],
+                            ['ldur-x', 9, 29, -16],
+                            [movz, 11, 1, 0],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [b, "rt_tail_guard"]
+                        ]
+                    ],
+                    ["xfn_lam_w7e28", 0, 32, true, [[lbl, "xfn_lam_w7e28"], ['ldur-x', 0, 9, 36], [ret]]]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ]
+    ].
+
+%% Positive W7-4 fixtures: the compiler fuel tick at an entry, at a loop header, through a copy and through an exact
+%% TC pointer copy, and closure bodies entered with a guarded x9 (Tier A and Tier B).
+% local
+% -spec xav_a64_w7_fuel_pos_cases() -> list().
+xav_a64_w7_fuel_pos_cases() ->
+    [
+        [
+            "a64-pos-w7-fuel-entry-tick",
+            true,
+            xav_a64_dump(
+                "xfn_w7ap1",
+                [
+                    [lbl, "xfn_w7ap1"],
+                    ['ldr-x', 16, 28, 328],
+                    ['subs-i', 16, 16, 1],
+                    ['str-x', 16, 28, 328],
+                    [bcond, "lt", "rt_sandbox_fuel_err"],
+                    [ret]
+                ]
+            )
+        ],
+        [
+            "a64-pos-w7-fuel-loop-tick",
+            true,
+            xav_a64_dump(
+                "xfn_w7ap2",
+                [
+                    [lbl, "xfn_w7ap2"],
+                    [movz, 0, 0, 0],
+                    [lbl, ".Lw7h"],
+                    ['ldr-x', 16, 28, 328],
+                    ['subs-i', 16, 16, 1],
+                    ['str-x', 16, 28, 328],
+                    [bcond, "lt", "rt_sandbox_fuel_err"],
+                    ['add-i', 0, 0, 8],
+                    ['cmp-i', 0, 80],
+                    [bcond, "lt", ".Lw7h"],
+                    [ret]
+                ]
+            )
+        ],
+        [
+            "a64-pos-w7-fuel-copy-tick",
+            true,
+            xav_a64_dump(
+                "xfn_w7ap3",
+                [
+                    [lbl, "xfn_w7ap3"],
+                    ['ldr-x', 16, 28, 328],
+                    ['mov-rr', 17, 16],
+                    ['subs-i', 17, 17, 4],
+                    ['str-x', 17, 28, 328],
+                    [bcond, "lt", "rt_sandbox_fuel_err"],
+                    [ret]
+                ]
+            )
+        ],
+        [
+            "a64-pos-w7-fuel-tc-alias-tick",
+            true,
+            xav_a64_dump(
+                "xfn_w7ap4",
+                [
+                    [lbl, "xfn_w7ap4"],
+                    ['add-i', 1, 28, 320],
+                    ['ldr-x', 16, 1, 8],
+                    ['subs-i', 16, 16, 1],
+                    ['str-x', 16, 1, 8],
+                    [bcond, "lt", "rt_sandbox_fuel_err"],
+                    [ret]
+                ]
+            )
+        ],
+        [
+            "a64-pos-w7-env-self-tail",
+            true,
+            [
+                'xa-air-a64-mir-dump',
+                "a64-test",
+                nil,
+                nil,
+                [
+                    [
+                        "xfn_lam_w7ap5",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "xfn_lam_w7ap5"],
+                            ['ldur-x', 0, 9, 36],
+                            [cbz, 0, ".Lq"],
+                            [b, "xfn_lam_w7ap5"],
+                            [lbl, ".Lq"],
+                            [ret]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            "a64-pos-w7-env-guarded-call",
+            true,
+            [
+                'xa-air-a64-mir-dump',
+                "a64-test",
+                nil,
+                nil,
+                [
+                    [
+                        "xfn_w7ap6",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "xfn_w7ap6"],
+                            ['and-bm', 17, 0, 0, 2],
+                            ['cmp-i', 17, 4],
+                            [bcond, "ne", ".Lq"],
+                            ['mov-rr', 9, 0],
+                            [b, "xfn_lam_w7ap6"],
+                            [lbl, ".Lq"],
+                            [ret]
+                        ]
+                    ],
+                    ["xfn_lam_w7ap6", 0, 32, true, [[lbl, "xfn_lam_w7ap6"], ['ldur-x', 0, 9, 36], [ret]]]
+                ]
+            ]
+        ],
+        [
+            "a64-pos-w7-env-spill-slowpath",
+            true,
+            [
+                'xa-air-a64-mir-dump',
+                "a64-test",
+                nil,
+                nil,
+                [
+                    ["xfn_w7ap7", 0, 32, true, [[lbl, "xfn_w7ap7"], [movz, 9, 4096, 0], [b, "xfn_w7ap7_callee"]]],
+                    [
+                        "xfn_w7ap7_callee",
+                        0,
+                        48,
+                        true,
+                        [
+                            [lbl, "xfn_w7ap7_callee"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            ['sub-i', 31, 31, 32],
+                            ['stur-x', 9, 29, -16],
+                            [movz, 0, 24, 0],
+                            [bl, "rt_alloc"],
+                            ['ldur-x', 9, 29, -16],
+                            [movz, 0, 0, 0],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
 %% Run all synthetic positive AArch64 fixtures under Tier A (and Tier B where marked).
 % local
 % -spec xav_a64_run_pos_loop(list(), list(), list(), integer()) -> {boolean(), integer(), string() | nil}.
@@ -3907,8 +4654,8 @@ xav_a64_run_ct_simd_loop(Cases, RtA, Cnt) ->
 % -spec xav_run_a64_selftest(string(), string(), list(), any()) -> list().
 xav_run_a64_selftest(Comp, Td, RtA, Verbose) ->
     RtB = xav_make_rt_tables_opts(true),
-    Negs = (xav_a64_neg_priv_cases() ++ (xav_a64_neg_frame_cases() ++ (xav_a64_neg_policy_cases() ++ (xav_a64_neg_hardening_cases() ++ (xav_a64_neg_round2_cases() ++ (xav_a64_neg_b4_cases_a() ++ (xav_a64_neg_b4_cases_b() ++ (xav_a64_neg_w6_a7_cases_a() ++ (xav_a64_neg_w6_a7_cases_b() ++ (xav_a64_neg_w6_a6_cases() ++ (xav_a64_neg_w6_b_cases() ++ (xav_a64_neg_w6_catch_cases() ++ (xav_a64_neg_w6_review_cases() ++ xav_a64_neg_vec_cases()))))))))))))),
-    Poss = (xav_a64_pos_cases() ++ (xav_a64_b4_pos_cases() ++ xav_a64_w6_pos_cases())),
+    Negs = (xav_a64_neg_priv_cases() ++ (xav_a64_neg_frame_cases() ++ (xav_a64_neg_policy_cases() ++ (xav_a64_neg_hardening_cases() ++ (xav_a64_neg_round2_cases() ++ (xav_a64_neg_b4_cases_a() ++ (xav_a64_neg_b4_cases_b() ++ (xav_a64_neg_w6_a7_cases_a() ++ (xav_a64_neg_w6_a7_cases_b() ++ (xav_a64_neg_w6_a6_cases() ++ (xav_a64_neg_w6_b_cases() ++ (xav_a64_neg_w6_catch_cases() ++ (xav_a64_neg_w6_review_cases() ++ (xav_a64_neg_vec_cases() ++ (xav_a64_neg_w7_fuel_cases() ++ xav_a64_neg_w7_env_cases()))))))))))))))),
+    Poss = (xav_a64_pos_cases() ++ (xav_a64_b4_pos_cases() ++ (xav_a64_w6_pos_cases() ++ xav_a64_w7_fuel_pos_cases()))),
     {values, Okp, Np, Errp} = xav_a64_run_pos_loop(Poss, RtA, RtB, 0),
     case (Okp =:= nil orelse Okp =:= []) of
         true -> al_vec([nil, 0, Np, nil, Errp]);
