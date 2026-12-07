@@ -905,7 +905,7 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
 **Verification, Security & Internals**
 - **[Verified Privacy Guide](docs/ALIEN-PRIVACY-GUIDE.md):** Progressive L0-L4 privacy policies, durable erasure, consent withdrawal, and free extracted Lean 4 certificates.
 - **[Verification & Security](docs/verification-and-security.md):** Plain-English formal verification, caught bugs, `--verify-native`, Lean 4 extraction, capabilities, and sandboxes.
-- **[Cryptography](docs/CRYPTOGRAPHY.md):** Zero-dependency crypto (`exp.crypto`, TLS 1.3, X.509, SCRAM-SHA-256), constant-time matrix, and [external audit scope](docs/CRYPTO-AUDIT-SCOPE.md).
+- **[Cryptography](docs/CRYPTOGRAPHY.md):** Zero-dependency crypto (`exp.crypto`, TLS 1.3, X.509, SCRAM-SHA-256), constant-time matrix, and [external audit scope](docs/CRYPTO-AUDIT-SCOPE.md) (internally verified with Lean 4 proofs, OpenSSL differential checks and CT-taint analysis; not yet externally audited or FIPS 140-3 validated).
 - **[Multi-Target & C-ABI](docs/MULTI-TARGET.md):** All 10 native & Wasm targets (`ELF64`, `Mach-O 64`, `COFF64`, `.wasm`/WASI), FFI v2, C99 headers, XCFrameworks, and AARs.
 - **[Benchmarks & Charts](docs/benchmarks.md):** Auto-updated 7-language, 6-language concurrency, Alien-ML, stack, verification, token, and binary-footprint benchmarks.
 - **[Debug Info (`-g`)](docs/DEBUG-INFO.md):** DWARF 4 line tables, statement lines, CFI unwind tables, formal parameters, and `.symtab` for `gdb`/`perf`.
