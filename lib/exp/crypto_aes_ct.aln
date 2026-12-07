@@ -208,7 +208,8 @@
         (load-key-words key (fx+ i 1) nk w))))
 
   ;; Expand w[i..total) for an nk-word key: RotWord is a one-byte right rotation of the little-endian
-  ;; word and Rcon lands in the low byte. Branches depend only on the public word index.
+  ;; word and Rcon lands in the low byte. Branches depend only on the public word index. The 32-bit mask is the
+  ;; identity on key words and keeps every stored word provably in the fixnum range (no boxing check on reload).
   (def- expand-loop ((w !i64-vec) (i i64) (nk i64) (total i64) (rcon i64)) -> !i64-vec
     (if (fx= i total) w
       (let* ((prev (at w (fx- i 1)))
@@ -217,13 +218,15 @@
                     ((fx= phase 0) (fxxor (aes-ct-sub-word (fxor (fxshr prev 8) (fxshl (fxand prev 255) 24))) rcon))
                     ((and (fx= nk 8) (fx= phase 4)) (aes-ct-sub-word prev))
                     (t prev)))
-             ((w !i64-vec) (put w i (fxxor (at w (fx- i nk)) tmp))))
+             ((w !i64-vec) (put w i (fxand (fxxor (at w (fx- i nk)) tmp) 4294967295))))
         (expand-loop w (fx+ i 1) nk total (if (fx= phase 0) (rcon-next rcon) rcon)))))
 
-  ;; Store the eight planes of round key words w0..w3, replicated into all three lanes, at ks[base..base+8).
+  ;; Store the eight planes of round key words w0..w3, replicated into all three lanes, at ks[base..base+8). The
+  ;; 48-bit mask is the identity on the 16-bit plane times 2^32 + 2^16 + 1; it bounds every stored plane in the
+  ;; fixnum range, so loading a round key back from ks never needs a value-dependent boxing check.
   (def- rk-put ((ks !i64-vec) (base i64) (k i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> !i64-vec
     (if (fx= k 8) ks
-      (let (((ks !i64-vec) (put ks (fx+ base k) (fx* (gather k w0 w1 w2 w3) 4295032833))))
+      (let (((ks !i64-vec) (put ks (fx+ base k) (fxand (fx* (gather k w0 w1 w2 w3) 4295032833) 281474976710655))))
         (rk-put ks base (fx+ k 1) w0 w1 w2 w3))))
 
   ;; Convert round keys r..nr from expanded words to replicated planes.
@@ -250,13 +253,13 @@
   ;; 6. Public block and counter-mode entry points
   ;; ==========================================================================
 
+  ;; Append n zero 32-bit words to b.
+  (def- zero-words ((b !strbuf) (n i64)) -> !strbuf
+    (if (fx<= n 0) b (zero-words (strbuf-push-u32! b 0) (fx- n 1))))
+
   ;; 48 zero bytes: the keystream source for single blocks and partial counter-mode tails.
   (def- zeros48 () -> str
-    (let* (((b !strbuf) (strbuf-new 48))
-           ((b !strbuf) (strbuf-push-u64! b 0)) ((b !strbuf) (strbuf-push-u64! b 0))
-           ((b !strbuf) (strbuf-push-u64! b 0)) ((b !strbuf) (strbuf-push-u64! b 0))
-           ((b !strbuf) (strbuf-push-u64! b 0)) ((b !strbuf) (strbuf-push-u64! b 0)))
-      (strbuf-to-str b)))
+    (strbuf-to-str (zero-words (strbuf-new 48) 12)))
 
   ;; True when ks has the shape produced by aes-ct-key-schedule (88 or 120 planes).
   (def- ks-ok ((ks i64-vec)) -> bool
