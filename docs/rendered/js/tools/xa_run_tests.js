@@ -2720,6 +2720,8 @@ function xrtToolShardFiles(repoRoot) {
 // local
 function xrtFmtCheckBenchFiles() {
   return [
+    "bench/rf_network/alien_arm.aln",
+    "bench/rf_network/run.aln",
     "bench/sph_xpbd/alien_arm.aln",
     "bench/sph_xpbd/run.aln",
     "bench/color_cie/alien_arm.aln",
@@ -2940,6 +2942,9 @@ function xrtFmtCheckBenchFiles() {
 // local
 function xrtFmtCheckTestFiles() {
   return [
+    "tests/exp_rf_network_test.aln",
+    "tests/exp_rf_network_edge_test.aln",
+    "tests/exp_rf_network_review_test.aln",
     "tests/exp_sph_xpbd_test.aln",
     "tests/exp_sph_xpbd_edge_test.aln",
     "tests/exp_color_cie_test.aln",
@@ -3526,6 +3531,7 @@ function xrtWave1ExpJobsB(repo, envS, wd) {
   return [
     xrtCmdJob("exp-sph-xpbd-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["sph_xpbd"]), envS, wd, null),
     xrtCmdJob("exp-color-cie-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["color_cie"]), envS, wd, null),
+    xrtCmdJob("exp-rf-network-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["rf_network"]), envS, wd, null),
     xrtCmdJob("exp-sharm-optics-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["sharm_optics"]), envS, wd, null),
     xrtCmdJob("exp-mvg-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["mvg"]), envS, wd, null),
     xrtCmdJob("exp-mplan-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["mplan"]), envS, wd, null),
