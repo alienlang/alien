@@ -4,10 +4,10 @@
 ;;; and bench/verify/os/os_spec_extract.aln:
 ;;;   1. Self-test of the Lean lexical scanner (char literals, raw strings, primed idents, interpolation rejection).
 ;;;   2. Pure static audit on every .lean file: zero sorry/admit/axiom/native_decide/bv_decide/meta/macro/
-;;;      guillemet escape hatches, strict local-module + Init import allowlist, zero em dashes, theorem floor.
+;;;      guillemet escape hatches, strict local-module + Init import allowlist, zero em dashes, exact inventory.
 ;;;      The audited counts must match the formal guide, OS design/API/example docs, and the broader
-;;;      proof summaries (`doc-count-claims`). Implementation fragments for T19..T26 must still appear
-;;;      in the leaf, loader, entry, teardown, or reference-kernel source (`model-anchors`).
+;;;      proof summaries (`doc-count-claims`). Implementation fragments for T19..T30 must still appear
+;;;      in the leaf, hardware, SDK, or reference-kernel source (`model-anchors`).
 ;;;   3. Canonical `run_verify.aln --scan-lean-file` on all 6 modules + `--verify-native` on os_spec_extract.aln.
 ;;;   4. With `lean` on PATH: builds all 6 modules in dependency order with `lean -DwarningAsError=true` into
 ;;;      an isolated temp dir, runs `#print axioms` on EVERY public theorem across all 6 files (joining
@@ -37,10 +37,13 @@
         "run_cmd" "run_meta" "initialize" "builtin_initialize"
         "dbg_trace" "Macro.trace" "unreachable" "panic" "implemented_by" "extern" "attribute" "set_option"))
 
-;; Reject accidental removals below the audited inventory, including the public Wave 14 witness.
-(def- min-public-theorems () -> i64 199)
+;; Pin the public audit size and the complete source inventory, including private helpers.
+(def- expected-public-theorems () -> i64 204)
 
-;; Require all 26 headline invariants in the public `#print axioms` inventory, including T23..T26.
+;; The count includes private helpers but excludes the separately extracted contracts.
+(def- expected-total-theorems () -> i64 330)
+
+;; Require all 30 headline invariants in the public `#print axioms` inventory, including T27..T30.
 (def- required-headline-theorems () -> (list str)
   (list "cap_derive_monotonic"
         "cap_revoke_epoch_monotonic_no_aba"
@@ -67,9 +70,22 @@
         "elf64_load_page_wx_reserved_sound"
         "x64_sysret_window_entry_flags_sound"
         "k3_teardown_four_pte_exact"
-        "staged_grant_send_revoke_dst_sound"))
+        "staged_grant_send_revoke_dst_sound"
+        "borrowed_derive_revoke_noninterference"
+        "vnet_dma_exclusion_reset_latching"
+        "kvm_io_policy_hybrid_partition_sound"
+        "snapshot_delegation_forest_epochs_sound"))
 
-;; Return the first required headline theorem missing from `pubs`, or "" when all are present.
+;; Require concrete accepted and rejected executions in addition to general results.
+(def- required-witnesses () -> (list str)
+  (list "wave14_nonvacuity_witness" "wave16_nonvacuity_witness"))
+
+;; Prevent duplicate inventory entries from satisfying the headline count.
+(def- unique-names-p ((names (list str))) -> bool
+  (or (null names)
+      (and (null (member (car names) (cdr names))) (unique-names-p (cdr names)))))
+
+;; Return the first required theorem missing from `pubs`, or "" when all are present.
 (def- missing-required-theorem ((req (list str)) (pubs (list str))) -> str
   (cond
     ((null req) "")
@@ -676,9 +692,9 @@
 
 ;; The drift check accepts documents stating the current counts and flags every claim of stale ones.
 (def- doc-count-self-test () -> bool
-  (let ((claims (doc-count-claims 190 245 6 26)))
+  (let ((claims (doc-count-claims (expected-public-theorems) (expected-total-theorems) 6 30)))
     (and (null (doc-count-errs claims (claim-texts claims (map)) nil))
-         (fx= (length (doc-count-errs claims (claim-texts (doc-count-claims 185 221 6 22) (map)) nil))
+         (fx= (length (doc-count-errs claims (claim-texts (doc-count-claims 199 311 6 26) (map)) nil))
               (length claims)))))
 
 ;; Read every claimed document once; a missing file reads as "" and so fails its claims.
@@ -838,9 +854,132 @@
           (vec ipc "(not (fx= (get d \"gen\") (get x \"dst_gen\"))) (not (dst-recv-p st (get x \"dst\") (get x \"chan\")))")
           (vec ipc "(let ((st1 (evq-add (put-frame st (reclaim fr)) fid)))"))))
 
+;; Pin T27's SDK mask at each entry point, the returned rights, and the two revoke dispatch guards.
+(def- borrowed-revoke-anchors () -> (list (vec str))
+  (let ((sdk "lib/os.aln") (ref "lib/os_ref.aln"))
+    (list (vec sdk "(has (get run \"borrowed\") (borrow-key (who run) (slot-of h)))")
+          (vec sdk "(if (borrowed-p run h) (fxand mask 191) mask)")
+          (vec sdk "((mask (derive-mask run dir (at a 2))) (tr (derive-slot run (dircap-slot dir) mask 0 \"\" path)))")
+          (vec sdk "(make-dircap (at tr 2) path (fxand (dircap-rights dir) mask))")
+          (vec sdk "((mask (derive-mask run h (at a 1))) (tr (derive-slot run (slot-of h) mask 0 \"\" \"\")))")
+          (vec sdk "(rebind h (at tr 2) (fxand (rights-of h) mask))")
+          (vec sdk "(oneshot-dir run h (derive-mask run h mask) arg)")
+          (vec sdk "(derive-slot (at st 0) (dircap-slot dir) mask 1 path \"\")")
+          (vec sdk "(fxand (fxand (dircap-rights dir) mask) 159)")
+          (vec sdk "((eff (derive-mask run h mask)) (tr (derive-slot run (txcap-slot h) eff 1 (framecap-handle arg) \"\")))")
+          (vec sdk "(fxand (fxand (txcap-rights h) eff) 159)")
+          (vec sdk "((and (not (equal op \"inspect\")) (borrowed-p run h)) (no run \"ERR_PERM\" \"launcher-borrowed handles cannot be revoked by the app\")) (t (gated run h k (if (equal op \"revoke-obj\") 64 0)")
+          (vec sdk "((not (fx= (fxand rights req) req)) (y/os-err \"ERR_RIGHTS\"")
+          (vec sdk "(if (equal e# \"\") (progn ,@body) (vec ,run (make-osres nil nil e#)))")
+          (vec sdk "(gated run h k (if (equal op \"revoke-obj\") 64 0)")
+          (vec sdk "(trap run \"cap_revoke\" (vec (slot-of h) (if (equal op \"revoke-obj\") \"obj\" \"slot\")))")
+          (vec ref "(if (fx= flags 1) (fxand (fxand (get pc \"rights\") mask) 159) (fxand (get pc \"rights\") mask))")
+          (vec ref "(ref-new-slot st (get pc \"obj\") to rights flags arg cpre (get pc \"id\") (fx+ (get pc \"depth\") 1) -1)")
+          (vec ref "(ref-slot-check st p cid (if (equal mode \"obj\") 64 0))"))))
+
+;; Pin T28's aperture, single fetches, fault tests, packet gates, and sticky status transition.
+(def- vnet-safety-anchors () -> (list (vec str))
+  (let ((h "examples/alien_os/smp_net_x64/vmm_vnet.h")
+        (smp-h "examples/alien_os/smp_net_x64/smp_net.h")
+        (smp "examples/alien_os/smp_net_x64/kvm_smp_net.c"))
+    (list (vec smp-h "#define NET_DMA_OFF 0x1000")
+          (vec smp-h "#define NET_LEN 0x43000 #define NET_DMA_OFF 0x1000")
+          (vec smp "_Static_assert(G_NET + NET_LEN <= G_RAM_SIZE,")
+          (vec smp "vnet_init_net_region(&vnet, vm.ram + G_NET, G_NET, sv[0], opt.poll_mode);")
+          (vec h "vnet_init_dev(v, net + NET_DMA_OFF, net_gpa + NET_DMA_OFF, NET_LEN - NET_DMA_OFF, fd, poll_mode);")
+          (vec h "if (a < v->dma_base) return NULL; uint64_t off = a - v->dma_base;")
+          (vec h "if (off > v->dma_size || n > v->dma_size - off) return NULL; return v->dma + off;")
+          (vec h "static inline uint64_t vnet_ld64(const uint8_t *p) { return __atomic_load_n((const uint64_t *)p, __ATOMIC_RELAXED); }")
+          (vec h "static inline uint32_t vnet_ld32(const uint8_t *p) { return __atomic_load_n((const uint32_t *)p, __ATOMIC_RELAXED); }")
+          (vec h "uint64_t addr = vnet_ld64(d); uint32_t len = vnet_ld32(d + 8); uint16_t flags = vnet_ld16(d + 12), next = vnet_ld16(d + 14); uint8_t *src = vnet_gpa(v, addr, len);")
+          (vec h "return vnet_fail(v, \"tx: bad descriptor\"), sent; } memcpy(buf + total, src, len);")
+          (vec h "uint64_t addr = vnet_ld64(d); uint32_t len = vnet_ld32(d + 8); uint16_t flags = vnet_ld16(d + 12); uint8_t *dst = vnet_gpa(v, addr, len);")
+          (vec h "return vnet_fail(v, \"rx: bad receive buffer\"), 0; memset(dst, 0, VIRTIO_NET_HDR_SIZE);")
+          (vec h "return vnet_fail(v, \"tx: avail index ran past the ring\"), 0;")
+          (vec h "return vnet_fail(v, \"rx: avail index ran past the ring\"), 0;")
+          (vec h "#define VNET_S_NEEDS_RESET 64u #define VNET_S_FAILED 128u")
+          (vec h "#define VNET_S_ACK 1u #define VNET_S_DRIVER 2u #define VNET_S_DRIVER_OK 4u #define VNET_S_FEATURES_OK 8u")
+          (vec h "#define VNET_S_FEAT_READY (VNET_S_ACK | VNET_S_DRIVER | VNET_S_FEATURES_OK) #define VNET_S_LIVE (VNET_S_FEAT_READY | VNET_S_DRIVER_OK) #define VNET_S_DRIVER_MASK (VNET_S_LIVE | VNET_S_FAILED)")
+          (vec h "v->status |= VNET_S_NEEDS_RESET;")
+          (vec h "atomic_store_explicit(&v->broken, 1, memory_order_release);")
+          (vec h "(v->status & VNET_S_LIVE) == VNET_S_LIVE && !(v->status & (VNET_S_NEEDS_RESET | VNET_S_FAILED)) && !atomic_load(&v->broken)")
+          (vec h "static int vnet_tx_drain(Vnet *v) { if (!vnet_live(v, 1)) { atomic_store_explicit(&v->tx_pending, 0, memory_order_release); return 0; } VnetQueue *q = &v->q[1];")
+          (vec h "if (!vnet_live(v, 0)) return 0; VnetQueue *q = &v->q[0]; const uint8_t *avail = vnet_ring(v, q->avail);")
+          (vec h "if (val == 1 && !v->poll_mode) vnet_tx_drain(v);")
+          (vec smp "pthread_mutex_lock(&vnet.lock); vnet_tx_drain(&vnet); pthread_mutex_unlock(&vnet.lock);")
+          (vec smp "pthread_mutex_lock(&vnet.lock); int rrc = vnet_rx_deliver(&vnet, f, (size_t)n); pthread_mutex_unlock(&vnet.lock);")
+          (vec smp "if (vnet_tx_drain(&vnet) > 0) did = 1; pthread_mutex_unlock(&vnet.lock);")
+          (vec h "if (val == 0) { vnet_reset_dev(v); return 0; }")
+          (vec h "uint32_t sticky = v->status & VNET_S_NEEDS_RESET;")
+          (vec h "uint32_t next = val | sticky;")
+          (vec h "v->status = next; return 0;")
+          (vec h "static void vnet_reset_dev(Vnet *v) { v->status = v->dfsel = v->gfsel = v->qsel = v->isr = 0; v->gfeat = 0; memset(v->q, 0, sizeof v->q); atomic_store_explicit(&v->tx_pending, 0, memory_order_release); }"))))
+
+;; Pin T29's boot/SMP port rules, unsigned run-buffer guards, and registered half-open slots.
+(def- kvm-policy-anchors () -> (list (vec str))
+  (let ((h "examples/alien_os/boot_x64/kvm_boot_policy.h")
+        (boot "examples/alien_os/boot_x64/kvm_boot.c")
+        (warm "examples/alien_os/boot_x64/boot_bench_protocol.h")
+        (smp "examples/alien_os/smp_net_x64/kvm_smp_net.c")
+        (smp-h "examples/alien_os/smp_net_x64/smp_net.h"))
+    (list (vec boot "#define GUEST_PAGE_SIZE UINT64_C(4096)")
+          (vec boot "#define GUEST_RAM_SIZE (UINT64_C(8) * UINT64_C(1024) * UINT64_C(1024)) /* 8 MiB */ #define GUEST_PAGE_SIZE UINT64_C(4096)")
+          (vec warm "/* Supervisor-only pages outside PT_LOAD, distinct from the host-written pages. */ #define WARM_GUEST_LOW_GPA UINT64_C(0x7000)")
+          (vec warm "#define WARM_GUEST_LOW_GPA UINT64_C(0x7000) #define WARM_GUEST_HIGH_GPA UINT64_C(0x7fe000)")
+          (vec boot "#define COM1_BASE 0x3f8u #define COM1_END 0x3ffu #define ACPI_PORT 0x604u")
+          (vec h "if (count == 0u || (dir != KVM_EXIT_IO_IN && dir != KVM_EXIT_IO_OUT)) return 0;")
+          (vec h "if (port == ACPI_PORT) return count == 1u && dir == KVM_EXIT_IO_OUT && size == 2u;")
+          (vec h "if (port < COM1_BASE || port > COM1_END) return 0;")
+          (vec h "if (dir == KVM_EXIT_IO_IN) return count == 1u && size == 1u;")
+          (vec h "if (count != 1u) return count <= 16u && reg == 0u && !dlab && size == 1u;")
+          (vec h "if (size == 1u) return reg != 5u && reg != 6u;")
+          (vec h "return reg == 0u && !dlab && packed_tx && (size == 2u || size == 4u);")
+          (vec h "uint64_t bytes = (uint64_t)run->io.count * run->io.size; return off >= sizeof *run && off <= map_size && bytes <= map_size - off;")
+          (vec boot "if (!boot_io_allowed(port, vm->run->io.direction, vm->run->io.size, vm->run->io.count, vm->com1.packed_tx, vm->com1.lcr & 0x80u))")
+          (vec boot "if (!boot_io_payload_valid(vm->run, vm->vcpu_mmap_size))")
+          (vec boot "uint8_t *data = (uint8_t *)vm->run + vm->run->io.data_offset;")
+          (vec smp-h "#define G_SHUTDOWN_PORT 0x604")
+          (vec smp "(size != 1 && size != 2 && size != 4) || count == 0)")
+          (vec smp "uint64_t total = (uint64_t)size * count; if (run->io.data_offset < sizeof *run || run->io.data_offset > vm.run_size || total > vm.run_size - run->io.data_offset)")
+          (vec smp "uint8_t *data = (uint8_t *)run + run->io.data_offset;")
+          (vec smp "if (port == G_SHUTDOWN_PORT) { if (!out || size != 2 || count != 1)")
+          (vec smp "if (port >= 0x3f8 && port <= 0x3ff) { if (size != 1)")
+          (vec smp "vm_finish(1, \"access to an unmodeled I/O port\"); return -1;")
+          (vec h "return start > WARM_GUEST_LOW_GPA && end <= WARM_GUEST_HIGH_GPA && start < end && ((start | end) & (GUEST_PAGE_SIZE - 1u)) == 0u;")
+          (vec boot "if (hybrid && (image->rw_segments != 1u || !boot_hybrid_span_valid(image->rw_start, image->rw_end)))")
+          (vec boot "if (vm_register_slot(vm, 0u, 0u, vm->rw_start, vm->rw_end) != 0 || vm_register_slot(vm, 1u, KVM_MEM_LOG_DIRTY_PAGES, 0u, vm->rw_start) != 0 || vm_register_slot(vm, 2u, KVM_MEM_LOG_DIRTY_PAGES, vm->rw_end, GUEST_RAM_SIZE) != 0)")
+          (vec boot ".guest_phys_addr = start, .memory_size = end - start,"))))
+
+;; Pin T30's forward-edge rejection, same-object attenuation, and both kinds of epoch guard.
+(def- snapshot-forest-anchors () -> (list (vec str))
+  (let ((snap "examples/alien_os/os_snapshot.aln") (k "examples/alien_os/os_kernel.aln"))
+    (list (vec snap "(if (fx<= num 7) (let ((spec (at (k/os-root-cap-specs) (fx- num 1))))")
+          (vec snap "(and (fx= (map-len c) 7) (not (has c \"parent\"))")
+          (vec k "#(#(\"c1\" \"o1\" \"shell\" 99) #(\"c2\" \"o1\" \"sandbox\" 1) #(\"c3\" \"o2\" \"nic\" 56) #(\"c4\" \"o2\" \"ramfs\" 24) #(\"c5\" \"o3\" \"shell\" 3) #(\"c6\" \"o4\" \"nic\" 128) #(\"c7\" \"o2\" \"shell\" 56))")
+          (vec snap "(pnum (id-number pid 99)) (p (if (fx>= pnum 1) (get-or caps pid nil) nil))")
+          (vec snap "(and (fx= (map-len c) 8) (fx>= pnum 1) (fx< pnum num) (mapp p)")
+          (vec snap "(equal (get-or p \"obj_id\" nil) (get c \"obj_id\")) (equal (get-or p \"obj_epoch\" nil) (get c \"obj_epoch\"))")
+          (vec snap "(and (fx>= pr 0) (fx= (fxand pr 32) 32) (fx= (fxand pr rights) rights))")
+          (vec snap "(and (fx>= num 1) (fx< num limit) (mapp c) (equal (get-or c \"id\" nil) id)")
+          (vec snap "(and (mapp o) (fx>= ep 1) (fx<= ep (get o \"epoch\")) (fx>= rights 0) (fx<= rights 255) (json/json-bool-p active)")
+          (vec snap "(if (json/json-true-p active) (fx= slot-epoch 1) (fx> slot-epoch 1))")
+          (vec snap "(and (json/json-bool-p active) (or (json/json-true-p active) (fx= ep 1000000000000)))")
+          (vec snap "(caps-p (map-keys caps) caps objs doms nc)")
+          (vec k "(if (and (fixnump v) (fx>= v -1000000000000) (fx<= v 1000000000000)) v defv)")
+          (vec k "(if (fx>= n 1000000000000) n (fx+ n 1))")
+          (vec k "(and (fx> budget 0) (has caps parent) (cap-live-chain-p caps (get caps parent) (fx- budget 1)))")
+          (vec k "(if (fx= epoch next) (put obj \"active\" (json/json-false)) (put obj \"epoch\" next))")
+          (vec k "(c1 (put (put c \"active\" (json/json-false)) \"slot_epoch\" next-ep))"))))
+
 ;; Keep all handwritten correspondence pins in one inventory for the gate and negative self-test.
 (def- model-anchors () -> (list (vec str))
-  (append (wave11-anchors) (append (elf-load-anchors) (append (x64-entry-anchors) (teardown-ipc-anchors)))))
+  (append (wave11-anchors)
+          (append (elf-load-anchors)
+                  (append (x64-entry-anchors)
+                          (append (teardown-ipc-anchors)
+                                  (append (borrowed-revoke-anchors)
+                                          (append (vnet-safety-anchors)
+                                                  (append (kvm-policy-anchors) (snapshot-forest-anchors)))))))))
 
 ;; Collapse every run of ASCII whitespace to one space so formatter reflows do not break an anchor.
 (def- squash-ws ((x str)) -> str
@@ -860,18 +999,19 @@
     (let ((a (car as)))
       (reflow-anchors (cdr as) (cons (vec (at a 0) (string-join (s/split-char (at a 1) " ") "\n  ")) acc)))))
 
-;; The anchor check accepts reflowed fixture text and flags every anchor against empty files.
+;; Require all 104 prior and 95 new pins; also check that reflow passes and empty sources fail.
 (def- anchor-self-test () -> bool
   (let* ((as (model-anchors)) (texts (claim-texts (reflow-anchors as nil) (map))))
-    (and (null (anchor-errs as texts nil))
+    (and (fx= (len as) 199)
+         (null (anchor-errs as texts nil))
          (fx= (length (anchor-errs as (map) nil)) (length as)))))
 
-;; Fail if any of the implementation fragments modeled by T19..T26 has drifted.
+;; Fail if any of the implementation fragments modeled by T19..T30 has drifted.
 (def- check-model-anchors () -> bool (!io !fs-ro !try)
   (let* ((as (model-anchors)) (errs (anchor-errs as (read-claim-docs as (map)) nil)))
     (if (null errs)
       (progn (print (cat "[PASS] model anchors: " (str (length as))
-                         " source fragments transcribed by T19..T26 are present"))
+                         " source fragments transcribed by T19..T30 are present"))
              t)
       (progn (print-anchor-errs errs) nil))))
 
@@ -892,14 +1032,21 @@
          (st (if covered (audit-all-static (os-lean-modules) nil 0) (vec nil nil 0 "pre-check failed"))))
     (cond
       ((not (at st 0)) (progn (print-err (cat "[FAIL] " (at st 3))) 1))
-      ((fx< (len (at st 1)) (min-public-theorems))
-       (progn (print-err (cat "[FAIL] public theorem floor: got " (str (len (at st 1)))
-                              ", expected >= " (str (min-public-theorems)))) 1))
+      ((not (fx= (len (at st 1)) (expected-public-theorems)))
+       (progn (print-err (cat "[FAIL] public theorem inventory: got " (str (len (at st 1)))
+                              ", expected " (str (expected-public-theorems)))) 1))
+      ((not (fx= (fx+ (len (at st 1)) (at st 2)) (expected-total-theorems)))
+       (progn (print-err (cat "[FAIL] total theorem inventory: got " (str (fx+ (len (at st 1)) (at st 2)))
+                              ", expected " (str (expected-total-theorems)))) 1))
+      ((not (and (fx= (len (required-headline-theorems)) 30)
+                 (unique-names-p (required-headline-theorems))))
+       (progn (print-err "[FAIL] expected exactly 30 distinct headline names") 1))
       ((not (equal (missing-required-theorem (required-headline-theorems) (at st 1)) ""))
        (progn (print-err (cat "[FAIL] missing required headline theorem: "
                               (missing-required-theorem (required-headline-theorems) (at st 1)))) 1))
-      ((equal (missing-required-theorem (list "wave14_nonvacuity_witness") (at st 1)) "wave14_nonvacuity_witness")
-       (progn (print-err "[FAIL] missing public Wave 14 non-vacuity witness") 1))
+      ((not (equal (missing-required-theorem (required-witnesses) (at st 1)) ""))
+       (progn (print-err (cat "[FAIL] missing public non-vacuity witness: "
+                              (missing-required-theorem (required-witnesses) (at st 1)))) 1))
       ((not (doc-count-self-test)) (progn (print-err "[FAIL] doc count drift self-test") 1))
       ((not (check-doc-counts (len (at st 1)) (fx+ (len (at st 1)) (at st 2)))) 1)
       ((not (anchor-self-test)) (progn (print-err "[FAIL] model anchor self-test") 1))
@@ -914,7 +1061,7 @@
              (npriv (at st 2))
              (nhead (len (required-headline-theorems))))
          (print (cat "[PASS] headline theorems: " (str nhead) "/" (str nhead)
-                     " required OS invariants present (including T23..T26)"))
+                     " required OS invariants present (including T27..T30)"))
          (cond
            ((null lean)
             (if require-lean
