@@ -1,0 +1,369 @@
+;;; Bootstrap particle filtering, stable importance updates and low-variance resampling.
+(module exp.nfilt_pf
+  (import result :as r)
+  (import exp.nfilt_ukf :as g)
+  (import exp.kalman_num :as k)
+  (import exp.bayes_core :as b)
+  (import exp.prop :as rng)
+  (import exp.ml.math_pure :as math)
+  (export NfiltPfState NfiltPfOptions NfiltPfFrame NfiltPfRun NfiltTransition NfiltLogLike
+    nfilt-pf-options nfilt-pf-init nfilt-pf-gaussian nfilt-pf-step nfilt-pf-run nfilt-pf-quantile)
+
+  (type Particle (pair f64-vec f64))
+  ;; Uses persistent rows rather than mutating a giant array outside the small GC nursery.
+  (struct NfiltPfState (dim int) (count int) (tick int) (hi int) (lo int) (bank (list Particle)))
+  ;; Scheme 0 is systematic and 1 is stratified; positive bandwidth enables Liu-West regularization.
+  (struct NfiltPfOptions (scheme int) (ess-ratio f64) (bandwidth f64))
+  (type NfiltTransition (fn (int f64-vec f64-vec) f64-vec))
+  (type NfiltLogLike (fn (int f64-vec f64-vec) f64))
+  (type NfiltPfFrame (tuple NfiltPfState NfiltPfState f64-vec f64-vec f64 f64 bool))
+  (type NfiltPfRun (tuple NfiltPfState (list f64-vec) f64))
+  (type Moments (pair f64-vec f64-vec))
+  (type Proposal (tuple f64-vec f64 f64))
+  (type Evolution (tuple (list Proposal) rng/PropRng f64))
+  (type Weighted (pair f64-vec f64))
+  (type CdfCursor (tuple (list Weighted) f64 f64))
+  (type ResampleData (tuple i64 f64 f64 f64-vec f64-vec f64-vec))
+
+  ;; Casts only after verifying variant, shape and runtime slot types.
+  (def- (narrow a z) ((x a)) -> z (let ((y (if (eq 0 1) 0 x))) y))
+  ;; Tests finite binary64 values in hot paths without boxing.
+  (defmacro fin? (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
+  ;; Supplies the unique representation for zero probability.
+  (defmacro neg-inf () `(f64/ -1.0 0.0))
+  ;; Counts zero-mass lanes as valid, but never accepts NaN or +Inf.
+  (defmacro logmass? (x) `(let ((v# ,x)) (or (fin? v#) (f64= v# (neg-inf)))))
+  ;; Allows no regularization by default and preserves an optional no-resampling threshold.
+  (def- option-values? ((scheme int) (ess f64) (h f64)) -> bool
+    (and (b/in-range? scheme 0 1) (fin? ess) (fin? h)
+      (not (f64< ess 0.0)) (not (f64> ess 1.0)) (not (f64< h 0.0)) (f64< h 1.0)))
+  ;; Selects systematic/stratified resampling with an ESS threshold and optional Gaussian bandwidth.
+  (def nfilt-pf-options ((scheme int) (ess-ratio f64) (bandwidth f64)) -> (r/Result NfiltPfOptions str)
+    (if (option-values? scheme ess-ratio bandwidth)
+      (r/Ok (make-NfiltPfOptions scheme ess-ratio bandwidth)) (r/Err "nfilt-pf: invalid resampling options")))
+  ;; Checks boxed options before calling the numeric accessors.
+  (def- (options-view a) ((raw a)) -> (r/Result NfiltPfOptions str)
+    (if (nfiltpfoptions-p raw)
+      (let* (((v (vec a)) (narrow raw)) (c (at v 1)) (e (at v 2)) (h (at v 3)))
+        (if (and (fixnump c) (f64p e) (f64p h) (option-values? (b/as-fix c) e h))
+          (r/Ok (narrow raw)) (r/Err "nfilt-pf: malformed resampling options")))
+      (r/Err "nfilt-pf: malformed resampling options")))
+  ;; Ensures a whole bank and the moment workspace fit before constructing rows.
+  (def- geometry? ((d int) (n int) (budget g/NfiltBudget)) -> bool
+    (and (b/in-range? d 1 (at budget 1)) (b/in-range? n 1 (at budget 3))
+      (b/fits? d d (at budget 0)) (b/fits? d n (at budget 0))))
+  ;; Validates particle shape and the sum of normalized weights using compensated accumulation.
+  (def- (bank? a) ((xs a) (d i64) (left i64) (s f64) (c f64)) -> bool
+    (cond
+      ((fx= left 0)
+       (and (null xs) (f64< (f64- s 1.0) 2.0e-10) (f64> (f64- s 1.0) -2.0e-10)))
+      ((pairp xs)
+       (let (((q (pair a a)) (narrow xs)))
+         (if (pairp (car q))
+           (let* (((x (pair a a)) (narrow (car q))) (v (car x)) (w (cdr x)))
+             (if (and (f64-vecp v) (f64p w) (fx= (len v) d) (k/finite-vec? v) (logmass? w) (not (f64> w 0.0)))
+               (let* ((y (f64- (math/exp w) c)) (t0 (f64+ s y)))
+                 (bank? (cdr q) d (fx- left 1) t0 (f64- (f64- t0 s) y))) nil)) nil)))
+      (t nil)))
+  ;; Verifies all public state fields, including reader-forged improper banks and wide RNG limbs.
+  (def- (particle-view a) ((raw a) (b0 g/NfiltBudget)) -> (r/Result NfiltPfState str)
+    (if (nfiltpfstate-p raw)
+      (let* (((v (vec a)) (narrow raw)) (d (at v 1)) (cnt (at v 2)) (tick (at v 3)) (hi (at v 4)) (lo (at v 5)))
+        (if (and (fixnump d) (fixnump cnt) (geometry? (b/as-fix d) (b/as-fix cnt) b0)
+              (b/in-range? tick 0 (at b0 2)) (b/in-range? hi 0 4294967295) (b/in-range? lo 0 4294967295)
+              (bank? (at v 6) (b/as-fix d) (b/as-fix cnt) 0.0 0.0))
+          (r/Ok (narrow raw)) (r/Err "nfilt-pf: malformed particle state")))
+      (r/Err "nfilt-pf: malformed particle state")))
+  ;; Copies one checked point from the caller's flat sample in a single affine pass.
+  (def- sub! ((x f64-vec) (off i64) (j i64) (out !f64-vec)) -> f64-vec
+    (if (fx= j (len out)) out
+      (sub! x off (fx+ j 1) (f64-vec-set out j (f64-vec-ref x (fx+ off j))))))
+  ;; Creates a uniform initial bank from a time-independent flat sample.
+  (def- prior-rows ((x f64-vec) (d i64) (i i64) (w f64) (out (list Particle))) -> (list Particle)
+    (if (fx< i 0) out
+      (prior-rows x d (fx- i d) w (cons (cons (sub! x i 0 (f64-vec-make d 0.0)) w) out))))
+  ;; Uniform log probability uses the same portable logarithm as the evidence updates.
+  (def- uniform-log ((n i64)) -> f64 (let ((v (math/log (f64 n)))) (f64- 0.0 v)))
+  ;; Starts filtering from an explicit prior sample and a nonnegative fixnum seed.
+  (def (nfilt-pf-init a) ((dim int) (flat f64-vec) (seed int) (limits a)) -> (r/Result NfiltPfState str)
+    (match (g/nfilt-budget limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok b0)
+       (if (and (fixnump dim) (b/in-range? dim 1 (at b0 1)) (fixnump seed) (fx>= seed 0)
+             (fx= (fxmod (len flat) dim) 0))
+         (let ((count (fx/ (len flat) dim)))
+           (if (and (geometry? dim count b0) (k/finite-vec? flat))
+             (r/Ok (make-NfiltPfState dim count 0 (fxshr seed 32) (fxand seed 4294967295)
+                     (prior-rows flat dim (fx- (len flat) dim) (uniform-log count) nil)))
+             (r/Err "nfilt-pf: invalid or excessive particle bank")))
+         (r/Err "nfilt-pf: invalid dimension, seed or particle shape")))))
+  ;; Keeps RNG advancement and Box-Muller implementation identical on both backends.
+  (def- gaussian! ((s rng/PropRng) (i i64) (out !f64-vec)) -> (pair f64-vec rng/PropRng)
+    (if (fx= i (len out)) (cons out s)
+      (let ((z (b/normal s)))
+        (gaussian! (rng/rng-next (rng/rng-next s)) (fx+ i 1) (f64-vec-set out i z)))))
+  ;; Transforms a standard normal bank into draws from the caller's prior.
+  (def- gaussian-bank ((left i64) (mean f64-vec) (l f64-vec) (s rng/PropRng) (w f64) (out (list Particle))) -> (pair (list Particle) rng/PropRng)
+    (if (fx= left 0) (cons (reverse out) s)
+      (let* ((d (len mean)) (z (gaussian! s 0 (f64-vec-make d 0.0)))
+             (x (k/combine mean (k/mm l (car z) d d 1) nil)))
+        (if (k/finite-vec? x) (gaussian-bank (fx- left 1) mean l (cdr z) w (cons (cons x w) out))
+          (cons nil (cdr z))))))
+  ;; Draws the initial Gaussian ensemble with the same deterministic PRNG used for the transition.
+  (def (nfilt-pf-gaussian a z) ((count int) (prior a) (seed int) (limits z)) -> (r/Result NfiltPfState str)
+    (match (g/nfilt-budget limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok b0)
+       (match (g/nfilt-state-data prior limits)
+         ((r/Err e) (r/Err e))
+         ((r/Ok state)
+          (let ((d (len (car state))))
+            (if (and (fixnump count) (geometry? d count b0) (fixnump seed) (fx>= seed 0))
+              (let* ((s (rng/make-proprng (fxshr seed 32) (fxand seed 4294967295)))
+                     (p (gaussian-bank count (car state) (cdr state) s (uniform-log count) nil)) (end (cdr p)))
+                (if (null (car p)) (r/Err "nfilt-pf: nonfinite Gaussian prior draw")
+                  (r/Ok (make-NfiltPfState d count 0 (rng/proprng-hi end) (rng/proprng-lo end) (car p)))))
+              (r/Err "nfilt-pf: invalid particle count or seed"))))))))
+
+  ;; Propagates particles and finds the likelihood peak over nonzero prior masses.
+  (def- evolve ((bank (list Particle)) (y f64-vec) (tick int) (d i64) (f NfiltTransition) (observe NfiltLogLike)
+                 (s rng/PropRng) (peak f64) (out (list Proposal))) -> (r/Result Evolution str)
+    (if (null bank)
+      (if (fin? peak) (let (((v Evolution) (vec out s peak))) (r/Ok v)) (r/Err "nfilt-pf: all particles have zero mass"))
+      (let* ((sample (gaussian! s 0 (f64-vec-make d 0.0))) (x (funcall f tick (car (car bank)) (car sample))))
+        (if (not (and (fx= (len x) d) (k/finite-vec? x))) (r/Err "nfilt-pf: invalid transition output")
+          (let ((ell (funcall observe tick x y)) (lw (cdr (car bank))))
+            (if (logmass? ell)
+              (let (((v Proposal) (vec x lw ell)))
+                (evolve (cdr bank) y tick d f observe (cdr sample)
+                  (if (and (fin? lw) (f64> ell peak)) ell peak) (cons v out)))
+              (r/Err "nfilt-pf: invalid observation log likelihood")))))))
+  ;; Subtracts the likelihood anchor before adding the log prior, preserving ratios even at large offsets.
+  (def- score ((a Proposal) (anchor f64)) -> f64
+    (let ((lw (at a 1)) (ll (at a 2)))
+      (if (and (fin? lw) (fin? ll)) (f64+ lw (f64- ll anchor)) (neg-inf))))
+  ;; Finds the relative peak after incorporating the previous importance mass.
+  (def- proposal-peak ((xs (list Proposal)) (anchor f64) (peak f64)) -> f64
+    (if (null xs) peak
+      (let ((p (score (car xs) anchor)))
+        (proposal-peak (cdr xs) anchor (if (f64> p peak) p peak)))))
+  ;; Accumulates both relative weight moments with compensation for large banks.
+  (def- proposal-sums ((xs (list Proposal)) (anchor f64) (peak f64) (s f64) (ss f64) (c f64) (cc f64)) -> (pair f64 f64)
+    (if (null xs) (cons s ss)
+      (let* ((w (math/exp (f64- (score (car xs) anchor) peak))) (a (f64- w c)) (aa (f64- (f64* w w) cc))
+             (u (f64+ s a)) (uu (f64+ ss aa)))
+        (proposal-sums (cdr xs) anchor peak u uu (f64- (f64- u s) a) (f64- (f64- uu ss) aa)))))
+  ;; Materializes only usable ancestors and computes their total in the same order as the CDF.
+  (def- resample-bank ((xs (list Particle)) (out (list Weighted)) (sum f64) (correction f64)) -> (pair (list Weighted) f64)
+    (if (null xs) (cons (reverse out) sum)
+      (let* ((p (car xs)) (w (math/exp (cdr p))))
+        (if (f64= w 0.0) (resample-bank (cdr xs) out sum correction)
+          (let* ((inc (f64- w correction)) (next (f64+ sum inc)))
+            (resample-bank (cdr xs) (cons (cons (car p) w) out) next (f64- (f64- next sum) inc)))))))
+  ;; Restores the original draw order and centers twice so huge likelihood offsets cannot erase weight ratios.
+  (def- normalized ((xs (list Proposal)) (anchor f64) (peak f64) (mass f64) (out (list Particle))) -> (list Particle)
+    (if (null xs) out
+      (let ((p (car xs)))
+        (normalized (cdr xs) anchor peak mass (cons (cons (at p 0) (f64- (f64- (score p anchor) peak) mass)) out)))))
+  ;; Accumulates a weighted mean directly into a small affine workspace.
+  (def- mean-add! ((m !f64-vec) (x f64-vec) (w f64) (j i64)) -> !f64-vec
+    (if (fx= j (len m)) m
+      (let ((v (f64+ (f64-vec-ref m j) (f64* w (f64-vec-ref x j)))))
+        (mean-add! (f64-vec-set m j v) x w (fx+ j 1)))))
+  ;; Folds weighted means in the same particle order at each optimization tier.
+  (def- means! ((xs (list Particle)) (m !f64-vec)) -> f64-vec
+    (if (null xs) m
+      (let* ((a (car xs)) (w (math/exp (cdr a))))
+        (means! (cdr xs) (mean-add! m (car a) w 0)))))
+  ;; Accumulates one centered outer product and mirrors the lower triangle exactly.
+  (def- cov-add! ((p !f64-vec) (x f64-vec) (w f64) (i i64) (j i64) (d i64)) -> !f64-vec
+    (cond ((fx= i d) p)
+      ((fx> j i) (cov-add! p x w (fx+ i 1) 0 d))
+      (t (let* ((ij (fx+ (fx* i d) j)) (ji (fx+ (fx* j d) i))
+                (v (f64+ (f64-vec-ref p ij) (f64* (f64* w (f64-vec-ref x i)) (f64-vec-ref x j)))))
+           (cov-add! (f64-vec-set (f64-vec-set p ij v) ji v) x w i (fx+ j 1) d)))))
+  ;; Computes the second central moment before any optional resampling.
+  (def- covariances! ((xs (list Particle)) (m f64-vec) (p !f64-vec) (d i64)) -> f64-vec
+    (if (null xs) p
+      (let* ((a (car xs)) (w (math/exp (cdr a))))
+        (if (f64= w 0.0) (covariances! (cdr xs) m p d)
+          (covariances! (cdr xs) m (cov-add! p (k/combine (car a) m t) w 0 0 d) d)))))
+  ;; Computes both normalized posterior moments with no Bessel correction.
+  (def- moments ((xs (list Particle)) (d i64)) -> Moments
+    (let ((m (means! xs (f64-vec-make d 0.0))))
+      (cons m (covariances! xs m (f64-vec-make (fx* d d) 0.0) d))))
+  ;; Uses a half-open [0,1) uniform to choose an unambiguous CDF interval.
+  (def- unit ((s rng/PropRng)) -> f64 (let ((v (rng/rng-unit-f64 s))) v))
+  ;; Walks the positive-weight CDF once, carrying the same compensation used for its final mass.
+  (def- ancestor ((xs (list Weighted)) (edge f64) (correction f64) (u f64)) -> CdfCursor
+    (if (or (null (cdr xs)) (f64< u edge))
+      (let (((v CdfCursor) (vec xs edge correction))) v)
+      (let* ((tail (cdr xs)) (inc (f64- (cdr (car tail)) correction)) (next (f64+ edge inc)))
+        (ancestor tail next (f64- (f64- next edge) inc) u))))
+  ;; Adds the regularization kernel only after a discrete ancestor has been selected.
+  (def- perturb ((x f64-vec) (cfg ResampleData) (s rng/PropRng)) -> (pair f64-vec rng/PropRng)
+    (let ((h (at cfg 2)))
+      (if (f64= h 0.0) (cons x s)
+        (let* ((m (at cfg 3)) (d (len m)) (z (gaussian! s 0 (f64-vec-make d 0.0)))
+               (q (k/mm (at cfg 4) (car z) d d 1))
+               (center (k/combine m (f64-vec-scale (k/combine x m t) (at cfg 1)) nil)))
+          (cons (k/combine center (f64-vec-scale q h) nil) (cdr z))))))
+  ;; Keeps monotonically increasing thresholds and independent RNG draws for each stratum.
+  (def- resample ((xs (list Weighted)) (edge f64) (correction f64) (n i64) (i i64) (mass f64) (offset f64) (lw f64)
+                   (s rng/PropRng) (cfg ResampleData) (out (list Particle))) -> (pair (list Particle) rng/PropRng)
+    (if (fx= i n) (cons (reverse out) s)
+      (let* ((systematic (fx= (at cfg 0) 0)) (s1 (if systematic s (rng/rng-next s)))
+             (u (f64* mass (f64/ (f64+ (f64 i) (if systematic offset (unit s))) (f64 n))))
+             (a (ancestor xs edge correction u)) (v (perturb (car (car (at a 0))) cfg s1)))
+        (if (k/finite-vec? (car v))
+          (resample (at a 0) (at a 1) (at a 2) n (fx+ i 1) mass offset lw (cdr v) cfg (cons (cons (car v) lw) out))
+          (cons nil (cdr v))))))
+  ;; Retains the checked RNG limbs alongside the uniform or weighted continuation bank.
+  (def- new-state ((d i64) (n i64) (tick i64) (s rng/PropRng) (xs (list Particle))) -> NfiltPfState
+    (make-NfiltPfState d n tick (rng/proprng-hi s) (rng/proprng-lo s) xs))
+  ;; Builds one frame with both the filter continuation and the pre-resampling posterior distribution.
+  (def- frame ((next NfiltPfState) (posterior NfiltPfState) (m Moments) (ess f64) (ell f64) (sampled bool)) -> (r/Result NfiltPfFrame str)
+    (let (((v NfiltPfFrame) (vec next posterior (car m) (cdr m) ess ell sampled))) (r/Ok v)))
+  ;; Applies optional roughening with the weighted covariance, preserving the posterior moment summary.
+  (def- maybe-resample ((xs (list Particle)) (s rng/PropRng) (ess f64) (incr f64) (m Moments) (n i64) (tick i64) (o NfiltPfOptions)) -> (r/Result NfiltPfFrame str)
+    (let* ((d (len (car m))) (post (new-state d n tick s xs)) (method (b/as-fix (nfiltpfoptions-scheme o)))
+           (h (nfiltpfoptions-bandwidth o)))
+      (if (not (f64< ess (f64* (nfiltpfoptions-ess-ratio o) (f64 n)))) (frame post post m ess incr nil)
+        (let ((l (if (f64= h 0.0) (f64-vec-make 0 0.0) (k/chol (cdr m) d nil))))
+          (if (and (f64> h 0.0) (not (k/chol-ok? l))) (r/Err "nfilt-pf: invalid regularization covariance")
+            (let* ((s1 (if (fx= method 0) (rng/rng-next s) s))
+                   ((cfg ResampleData) (vec method (f64sqrt (f64- 1.0 (f64* h h))) h (car m) l (cdr m)))
+                   (weighted (resample-bank xs nil 0.0 0.0)) (bank (car weighted)))
+              (if (null bank) (r/Err "nfilt-pf: no positive-weight ancestors")
+                (let ((res (resample bank (cdr (car bank)) 0.0 n 0 (cdr weighted) (unit s) (uniform-log n) s1 cfg nil)))
+                  (if (null (car res)) (r/Err "nfilt-pf: nonfinite regularized draw")
+                    (frame (new-state d n tick (cdr res) (car res)) post m ess incr t))))))))))
+  ;; Computes log evidence, ESS and weighted moments before discarding any unlikely particles.
+  (def- summarize ((ev Evolution) (n i64) (d i64) (tick i64) (o NfiltPfOptions)) -> (r/Result NfiltPfFrame str)
+    (let* ((rev (at ev 0)) (anchor (at ev 2)) (peak (proposal-peak rev anchor (neg-inf)))
+           (s (proposal-sums rev anchor peak 0.0 0.0 0.0 0.0)) (z (car s)) (raw-ess (f64/ (f64* z z) (cdr s)))
+           (ess (cond ((f64> raw-ess (f64 n)) (f64 n)) ((f64< raw-ess 1.0) 1.0) (t raw-ess)))
+           (c (math/log z)) (incr (f64+ anchor (f64+ peak c))) (xs (normalized rev anchor peak c nil)) (m (moments xs d)))
+      (if (and (fin? incr) (fin? ess) (k/finite-vec? (car m)) (k/finite-vec? (cdr m)))
+        (maybe-resample xs (at ev 1) ess incr m n tick o)
+        (r/Err "nfilt-pf: nonfinite evidence or posterior moments"))))
+  ;; Executes a single checked filter cycle; tick one corresponds to the first observation.
+  (def- core ((p NfiltPfState) (y f64-vec) (f NfiltTransition) (ll NfiltLogLike) (o NfiltPfOptions)) -> (r/Result NfiltPfFrame str)
+    (let* ((d (b/as-fix (nfiltpfstate-dim p))) (n (b/as-fix (nfiltpfstate-count p)))
+           (tick (fx+ (b/as-fix (nfiltpfstate-tick p)) 1))
+           (s (rng/make-proprng (b/as-fix (nfiltpfstate-hi p)) (b/as-fix (nfiltpfstate-lo p)))))
+      (match (evolve (nfiltpfstate-bank p) y tick d f ll s (neg-inf) nil)
+        ((r/Err e) (r/Err e)) ((r/Ok ev) (summarize ev n d tick o)))))
+  ;; Returns continuation, weighted posterior, mean, covariance, ESS, evidence increment and resampling flag.
+  (def (nfilt-pf-step a z o) ((raw a) (y f64-vec) (f NfiltTransition) (ll NfiltLogLike) (opts o) (limits z)) -> (r/Result NfiltPfFrame str)
+    (match (g/nfilt-budget limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok b0)
+       (match (particle-view raw b0)
+         ((r/Err e) (r/Err e))
+         ((r/Ok p)
+          (match (options-view opts)
+            ((r/Err e) (r/Err e))
+            ((r/Ok options)
+             (if (and (b/in-range? (len y) 1 (at b0 1)) (fx<= (len y) (at b0 0))
+                   (fx< (b/as-fix (nfiltpfstate-tick p)) (at b0 2)) (k/finite-vec? y))
+               (core p y f ll options) (r/Err "nfilt-pf: invalid observation or step budget exhausted")))))))))
+
+  ;; Packs run diagnostics without retaining every intermediate particle bank.
+  (def- run-row ((fr NfiltPfFrame)) -> f64-vec
+    (let* ((x (at fr 2)) (p (at fr 3)) (d (len x)) (end (fx+ (fx+ 3 d) (len p))))
+      (diag-copy! fr 0 (f64-vec-make end 0.0))))
+  ;; Writes (ESS, log evidence increment, resampled flag, mean, covariance) in this order.
+  (def- diag-copy! ((fr NfiltPfFrame) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len out)) out
+      (let* ((d (len (at fr 2)))
+             (x (cond ((fx= i 0) (at fr 4)) ((fx= i 1) (at fr 5)) ((fx= i 2) (if (at fr 6) 1.0 0.0))
+                  ((fx< i (fx+ 3 d)) (f64-vec-ref (at fr 2) (fx- i 3)))
+                  (t (f64-vec-ref (at fr 3) (fx- (fx- i 3) d))))))
+        (diag-copy! fr (fx+ i 1) (f64-vec-set out i x)))))
+  ;; Runs the bootstrap recursion without duplicating boundary validation at each frame.
+  (def- run-core ((p NfiltPfState) (ys f64-vec) (i i64) (m i64) (f NfiltTransition) (ll NfiltLogLike)
+                   (o NfiltPfOptions) (sum f64) (trace (list f64-vec))) -> (r/Result NfiltPfRun str)
+    (if (fx= i (len ys))
+      (let (((v NfiltPfRun) (vec p (reverse trace) sum))) (r/Ok v))
+      (match (core p (sub! ys i 0 (f64-vec-make m 0.0)) f ll o)
+        ((r/Err e) (r/Err e))
+        ((r/Ok fr)
+         (let ((s (f64+ sum (at fr 5))))
+           (if (fin? s) (run-core (at fr 0) ys (fx+ i m) m f ll o s (cons (run-row fr) trace))
+             (r/Err "nfilt-pf: accumulated log evidence overflow")))))))
+  ;; Runs on time-major observation rows and returns the continuation, diagnostic rows and total evidence.
+  (def (nfilt-pf-run a z o) ((raw a) (ys f64-vec) (order int) (f NfiltTransition) (ll NfiltLogLike) (opts o) (limits z)) -> (r/Result NfiltPfRun str)
+    (match (g/nfilt-budget limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok b0)
+       (match (particle-view raw b0)
+         ((r/Err e) (r/Err e))
+         ((r/Ok p)
+          (match (options-view opts)
+            ((r/Err e) (r/Err e))
+            ((r/Ok options)
+             (if (and (fixnump order) (b/in-range? order 1 (at b0 1)) (fx<= (len ys) (at b0 0))
+                   (fx= (fxmod (len ys) order) 0))
+               (let* ((n (fx/ (len ys) order)) (d (b/as-fix (nfiltpfstate-dim p)))
+                      (width (fx+ (fx+ 3 d) (fx* d d))))
+                 (if (and (fx<= n (fx- (at b0 2) (b/as-fix (nfiltpfstate-tick p))))
+                       (fx<= width (at b0 0)) (b/fits? n width (at b0 0)) (k/finite-vec? ys))
+                   (run-core p ys 0 order f ll options 0.0 nil) (r/Err "nfilt-pf: invalid or excessive observation series")))
+               (r/Err "nfilt-pf: invalid observation shape")))))))))
+
+  (type Ranked (pair f64 f64))
+  ;; Extracts the representable masses and sums them with compensation for interior quantiles.
+  (def- ranked ((xs (list Particle)) (axis i64) (n i64) (out (list Ranked)) (mass f64) (correction f64)) -> (tuple i64 (list Ranked) f64)
+    (if (null xs)
+      (let (((v (tuple i64 (list Ranked) f64)) (vec n out mass))) v)
+      (let* ((a (car xs)) (w (math/exp (cdr a))))
+        (if (f64= w 0.0) (ranked (cdr xs) axis n out mass correction)
+          (let* ((inc (f64- w correction)) (next (f64+ mass inc)))
+            (ranked (cdr xs) axis (fx+ n 1) (cons (cons (f64-vec-ref (car a) axis) w) out)
+              next (f64- (f64- next mass) inc)))))))
+  ;; Endpoints are extrema of the finite log-weight support, not rounded CDF lookups.
+  (def- support-extreme ((xs (list Particle)) (axis i64) (largest bool) (best f64)) -> f64
+    (if (null xs) best
+      (let* ((p (car xs)) (x (f64-vec-ref (car p) axis)))
+        (support-extreme (cdr xs) axis largest
+          (if (and (fin? (cdr p)) (if largest (f64> x best) (f64< x best))) x best)))))
+  ;; Splits off a prefix for stable O(n log n) sorting of the weighted marginal.
+  (def- rank-split ((xs (list Ranked)) (n i64) (acc (list Ranked))) -> (pair (list Ranked) (list Ranked))
+    (if (fx= n 0) (cons acc xs) (rank-split (cdr xs) (fx- n 1) (cons (car xs) acc))))
+  ;; Finishes a merge by reversing its accumulator onto the unconsumed tail.
+  (def- rank-onto ((rev (list Ranked)) (tail (list Ranked))) -> (list Ranked)
+    (if (null rev) tail (rank-onto (cdr rev) (cons (car rev) tail))))
+  ;; Merges by sample value using bounded stack even for a long plateau.
+  (def- rank-merge ((xs (list Ranked)) (ys (list Ranked)) (rev (list Ranked))) -> (list Ranked)
+    (cond ((null xs) (rank-onto rev ys)) ((null ys) (rank-onto rev xs))
+      ((f64< (car (car ys)) (car (car xs))) (rank-merge xs (cdr ys) (cons (car ys) rev)))
+      (t (rank-merge (cdr xs) ys (cons (car xs) rev)))))
+  ;; Sorts a bounded marginal with logarithmic non-tail recursion depth.
+  (def- rank-sort ((xs (list Ranked)) (n i64)) -> (list Ranked)
+    (if (fx<= n 1) xs
+      (let* ((h (fx/ n 2)) (s (rank-split xs h nil)))
+        (rank-merge (rank-sort (car s) h) (rank-sort (cdr s) (fx- n h)) nil))))
+  ;; Returns the interior inverse CDF with a compensated prefix sum.
+  (def- rank-pick ((xs (list Ranked)) (q f64) (s f64) (correction f64)) -> f64
+    (let* ((a (car xs)) (inc (f64- (cdr a) correction)) (end (f64+ s inc)))
+      (if (or (null (cdr xs)) (not (f64< end q))) (car a)
+        (rank-pick (cdr xs) q end (f64- (f64- end s) inc)))))
+  ;; Evaluates exact support endpoints without sorting or exponentiating their log weights.
+  (def- quantile ((xs (list Particle)) (axis i64) (q f64)) -> f64
+    (cond ((f64= q 0.0) (support-extreme xs axis nil (f64/ 1.0 0.0)))
+      ((f64= q 1.0) (support-extreme xs axis t (neg-inf)))
+      (t (let ((s (ranked xs axis 0 nil 0.0 0.0)))
+           (rank-pick (rank-sort (at s 1) (at s 0)) (f64* q (at s 2)) 0.0 0.0)))))
+  ;; Reads a weighted marginal quantile (use the weighted, pre-resampling state from nfilt-pf-step).
+  (def (nfilt-pf-quantile a z) ((raw a) (axis int) (q f64) (limits z)) -> (r/Result f64 str)
+    (match (g/nfilt-budget limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok b0)
+       (match (particle-view raw b0)
+         ((r/Err e) (r/Err e))
+         ((r/Ok p)
+          (if (and (fixnump axis) (fx>= axis 0) (fx< axis (b/as-fix (nfiltpfstate-dim p)))
+                (fin? q) (not (f64< q 0.0)) (not (f64> q 1.0)))
+            (r/Ok (quantile (nfiltpfstate-bank p) axis q))
+            (r/Err "nfilt-pf: invalid quantile argument"))))))))

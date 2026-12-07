@@ -1,0 +1,549 @@
+;;; Dense nonlinear Gaussian filtering with checked, row-major packed workspaces.
+(module exp.nfilt_ukf
+  (import result :as r)
+  (import exp.kalman_num :as k)
+  (import exp.bayes_core :as b)
+  (import exp.ml.math_pure :as math)
+  (import exp.ml.num :as ieee)
+  (import exp.geo_ellipsoid :as geo)
+  (export NfiltLimits NfiltBudget NfiltState NfiltSigma NfiltFrame NfiltMap NfiltDiff NfiltTrace
+    nfilt-limits nfilt-default-limits nfilt-budget nfilt-state nfilt-state-data nfilt-covariance
+    nfilt-sigma nfilt-subtract nfilt-wrap-pi nfilt-frame-data
+    nfilt-ekf-step nfilt-ekf-run nfilt-srukf-step nfilt-srukf-run nfilt-urts-smooth)
+
+  ;; Independently caps dense allocations, state/observation order, time steps and particle count.
+  (struct NfiltLimits (cells int) (order int) (steps int) (particles int))
+  (type NfiltBudget (tuple i64 i64 i64 i64))
+  ;; A Gaussian state retains the lower triangular square root, not a rounded reconstruction of P.
+  (struct NfiltState (x f64-vec) (l f64-vec))
+  ;; A raw-f64 record avoids reader-vector spoofing; its numeric invariants are still checked.
+  (struct NfiltSigma (alpha f64) (beta f64) (kappa f64))
+  ;; Each frame's cross covariance is between the previous posterior and this prediction.
+  (struct NfiltFrame (prior NfiltState) (post NfiltState) (cross f64-vec) (ll f64) (nis f64))
+  (type NfiltMap (fn (f64-vec) f64-vec))
+  (type NfiltDiff (fn (f64-vec f64-vec) f64-vec))
+  (type NfiltTrace (pair (vec NfiltFrame) f64))
+  (type StateData (pair f64-vec f64-vec))
+  (type FrameData (tuple NfiltState NfiltState f64-vec f64 f64))
+  (type RootData (tuple f64-vec f64-vec f64-vec))
+
+  ;; A cast is only used following explicit, non-raising validation of the raw representation.
+  (def- (narrow a z) ((x a)) -> z (let ((y (if (eq 0 1) 0 x))) y))
+  ;; An empty packed vector is the internal sentinel for a failed numeric operation.
+  (def- empty-f () -> f64-vec (f64-vec-make 0 0.0))
+  ;; Inline finite checking avoids boxing in numerical inner loops.
+  (defmacro fin? (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
+  ;; Separates magnitude from sign without integer bit conversion.
+  (defmacro abs-f (x) `(let ((v# ,x)) (if (f64< v# 0.0) (f64- 0.0 v#) v#)))
+  ;; Packs row-major coordinates after the public entry points have checked dimensions.
+  (defmacro ix (n i j) `(fx+ (fx* ,i ,n) ,j))
+  ;; A shape check must precede numerical kernels that expect a nonempty packed input.
+  (def- shaped? ((x f64-vec) (n i64)) -> bool (and (fx= (len x) n) (k/finite-vec? x)))
+  ;; Rejects wide or excessive limits before the operation allocates dense scratch.
+  (def nfilt-limits ((cells int) (order int) (steps int) (particles int)) -> (r/Result NfiltLimits str)
+    (if (and (b/in-range? cells 1 33554432) (b/in-range? order 1 128)
+          (b/in-range? steps 0 33554432) (b/in-range? particles 1 33554432))
+      (r/Ok (make-NfiltLimits cells order steps particles))
+      (r/Err "nfilt: invalid resource limits")))
+  ;; Defaults fit medium particle banks and modest dense Gaussian systems.
+  (def nfilt-default-limits () -> NfiltLimits (make-NfiltLimits 4194304 64 100000 100000))
+  ;; Validates the raw limits tag, arity and all integer lanes before narrowing them.
+  (def (nfilt-budget a) ((raw a)) -> (r/Result NfiltBudget str)
+    (if (nfiltlimits-p raw)
+      (let* (((v (vec a)) (narrow raw)) (c (at v 1)) (d (at v 2)) (s (at v 3)) (p (at v 4)))
+        (if (and (b/in-range? c 1 33554432) (b/in-range? d 1 128)
+              (b/in-range? s 0 33554432) (b/in-range? p 1 33554432))
+          (let (((z NfiltBudget) (vec (b/as-fix c) (b/as-fix d) (b/as-fix s) (b/as-fix p)))) (r/Ok z))
+          (r/Err "nfilt: malformed resource limits")))
+      (r/Err "nfilt: malformed resource limits")))
+
+  ;; Checks the exact triangular structure and strictly positive pivots of a supplied factor.
+  (def- lower? ((l f64-vec) (n i64) (i i64) (j i64)) -> bool
+    (cond ((fx= i n) t)
+      ((fx= j n) (lower? l n (fx+ i 1) 0))
+      (t (let ((v (f64-vec-ref l (ix n i j))))
+           (and (fin? v) (cond ((fx= i j) (f64> v 0.0)) ((fx< i j) (f64= v 0.0)) (t t))
+             (lower? l n i (fx+ j 1)))))))
+  ;; Checks Gaussian shape without taking a square root or multiplying a caller-supplied dimension.
+  (def- order? ((n i64) (budget NfiltBudget)) -> bool
+    (and (fx> n 0) (fx<= n (at budget 1)) (b/fits? n n (at budget 0))))
+  ;; Checks the actual raw fields, not just the nominal state tag.
+  (def- (state-view a) ((raw a) (budget NfiltBudget)) -> (r/Result StateData str)
+    (if (nfiltstate-p raw)
+      (let* (((v (vec a)) (narrow raw)) (x (at v 1)) (l (at v 2)))
+        (if (and (f64-vecp x) (f64-vecp l))
+          (let* (((mean f64-vec) (narrow x)) ((root f64-vec) (narrow l)) (n (len mean)))
+            (if (and (order? n budget) (k/finite-vec? mean) (fx= (len root) (fx* n n)) (lower? root n 0 0))
+              (r/Ok (cons mean root)) (r/Err "nfilt: invalid mean or covariance factor")))
+          (r/Err "nfilt: malformed state")))
+      (r/Err "nfilt: malformed state")))
+  ;; Reads mean and lower factor without exposing an unchecked record accessor.
+  (def (nfilt-state-data a z) ((raw a) (limits z)) -> (r/Result StateData str)
+    (match (nfilt-budget limits) ((r/Err e) (r/Err e)) ((r/Ok budget) (state-view raw budget))))
+  ;; Factors only exactly symmetric, finite matrices. No jitter is injected on failure.
+  (def- covariance-root ((p f64-vec) (n i64)) -> f64-vec
+    (if (and (fx= (len p) (fx* n n)) (k/symmetric? p n)) (k/chol p n t) (empty-f)))
+  ;; Constructs a Gaussian from a symmetric positive-definite covariance.
+  (def (nfilt-state z) ((x f64-vec) (p f64-vec) (limits z)) -> (r/Result NfiltState str)
+    (match (nfilt-budget limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok budget)
+       (let ((n (len x)))
+         (if (and (order? n budget) (k/finite-vec? x))
+           (let ((l (covariance-root p n)))
+             (if (k/chol-ok? l) (r/Ok (make-NfiltState x l)) (r/Err "nfilt: covariance is not SPD")))
+           (r/Err "nfilt: invalid or excessive state dimension"))))))
+  ;; Forms a symmetric P from a checked lower factor, reporting reconstruction overflow.
+  (def (nfilt-covariance a z) ((raw a) (limits z)) -> (r/Result f64-vec str)
+    (match (nfilt-state-data raw limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok d)
+       (let* ((n (len (car d))) (l (cdr d)) (p (k/mt l l n n n)))
+         (if (k/finite-vec? p) (r/Ok p) (r/Err "nfilt: covariance overflow"))))))
+  ;; Checks tuning independent of state order; the scaled spread is checked at use time.
+  (def- sigma-values? ((alpha f64) (beta f64) (kappa f64)) -> bool
+    (and (f64> alpha 0.0) (not (f64> alpha 1.0)) (fin? beta) (fin? kappa) (not (f64< beta 0.0))))
+  ;; Sets van der Merwe scaling parameters without baking in a state dimension.
+  (def nfilt-sigma ((alpha f64) (beta f64) (kappa f64)) -> (r/Result NfiltSigma str)
+    (if (sigma-values? alpha beta kappa) (r/Ok (make-NfiltSigma alpha beta kappa))
+      (r/Err "nfilt: invalid sigma point parameters")))
+  ;; Validates the raw-f64 representation before reading unboxed scaling lanes.
+  (def- (sigma-view a) ((raw a) (n i64)) -> (r/Result (tuple f64 f64 f64) str)
+    (if (nfiltsigma-p raw)
+      (let* (((s NfiltSigma) (narrow raw)) (a (nfiltsigma-alpha s)) (beta (nfiltsigma-beta s))
+             (kap (nfiltsigma-kappa s)) (a2 (f64* a a)) (scale (f64* a2 (f64+ (f64 n) kap)))
+             (w (f64/ 0.5 scale)) (w0 (f64+ (f64- 1.0 (f64/ (f64 n) scale)) (f64+ (f64- 1.0 a2) beta))))
+        (if (and (sigma-values? a beta kap) (f64> scale 0.0) (fin? scale) (f64> w 0.0) (fin? w) (fin? w0))
+          (let (((z (tuple f64 f64 f64)) (vec (f64sqrt scale) w w0))) (r/Ok z))
+          (r/Err "nfilt: invalid sigma point spread")))
+      (r/Err "nfilt: malformed sigma point parameters")))
+  ;; Default Euclidean difference for innovations, finite differences and sigma deviations.
+  (def nfilt-subtract ((a f64-vec) (b f64-vec)) -> f64-vec
+    (if (fx= (len a) (len b)) (k/combine a b t) (empty-f)))
+  ;; Wraps a finite bearing to [-pi, pi), without integer conversion or unbounded reduction.
+  (def nfilt-wrap-pi ((a f64)) -> f64
+    (cond ((and (not (f64< a -3.141592653589793)) (f64< a 3.141592653589793)) a)
+      ((not (fin? a)) (ieee/f64-nan))
+      ((and (not (f64< a 3.141592653589793)) (f64< a 9.42477796076938)) (f64- a 6.283185307179586))
+      ((and (f64< a -3.141592653589793) (not (f64< a -9.42477796076938))) (f64+ a 6.283185307179586))
+      (t (let ((x (geo/geo-atan2 (math/sin a) (math/cos a))))
+           (if (f64< x 3.141592653589793) x -3.141592653589793)))))
+
+  ;; Validates nested Gaussian states, cross dimensions and all scalar diagnostics on a reader frame.
+  (def- (frame-view a) ((raw a) (budget NfiltBudget)) -> (r/Result FrameData str)
+    (if (nfiltframe-p raw)
+      (let* (((v (vec a)) (narrow raw)) (p (at v 1)) (u (at v 2)) (c (at v 3)) (ll (at v 4)) (nis (at v 5)))
+        (match (state-view p budget)
+          ((r/Err e) (r/Err e))
+          ((r/Ok pd)
+           (match (state-view u budget)
+             ((r/Err e) (r/Err e))
+             ((r/Ok ud)
+              (let ((n (len (car pd))))
+                (if (and (fx= (len (car ud)) n) (f64-vecp c) (f64p ll) (f64p nis)
+                      (shaped? (narrow c) (fx* n n)) (fin? ll) (fin? nis) (not (f64< nis 0.0)))
+                  (let (((z FrameData) (vec (narrow p) (narrow u) (narrow c) ll nis))) (r/Ok z))
+                  (r/Err "nfilt: invalid frame diagnostics or dimensions"))))))))
+      (r/Err "nfilt: malformed frame")))
+  ;; Returns (prediction, posterior, lagged cross covariance, log likelihood, NIS).
+  (def (nfilt-frame-data a z) ((raw a) (limits z)) -> (r/Result FrameData str)
+    (match (nfilt-budget limits) ((r/Err e) (r/Err e)) ((r/Ok budget) (frame-view raw budget))))
+
+  ;; Copies one checked span without reallocating the progressively filled prefix.
+  (def- copy! ((out !f64-vec) (a f64-vec) (i i64) (j i64) (left i64)) -> !f64-vec
+    (if (fx= left 0) out
+      (copy! (f64-vec-set out i (f64-vec-ref a j)) a (fx+ i 1) (fx+ j 1) (fx- left 1))))
+  ;; Extracts a checked vector row for a model callback or a covariance operation.
+  (def- row ((a f64-vec) (start i64) (n i64)) -> f64-vec
+    (copy! (f64-vec-make n 0.0) a 0 start n))
+  ;; Scales finite operands before squaring, and never lets a zero lane erase a failed norm.
+  (def- hyp ((a f64) (b f64)) -> f64
+    (if (and (fin? a) (fin? b))
+      (let* ((u (abs-f a)) (v (abs-f b)) (hi (if (f64> u v) u v)) (lo (if (f64> u v) v u)))
+        (if (f64= hi 0.0) 0.0
+          (let ((r (f64/ lo hi))) (f64* hi (f64sqrt (f64+ 1.0 (f64* r r)))))))
+      (let ((nan (ieee/f64-nan))) nan)))
+  ;; Whiten one innovation using forward substitution instead of squaring S or forming its inverse.
+  (def- whiten! ((d f64-vec) (l f64-vec) (i i64) (j i64) (v f64) (out !f64-vec) (n i64)) -> f64-vec
+    (if (fx< j i)
+      (whiten! d l i (fx+ j 1) (f64- v (f64* (f64-vec-ref l (ix n i j)) (f64-vec-ref out j))) out n)
+      (let* ((x (f64/ v (f64-vec-ref l (ix n i i)))) (i1 (fx+ i 1)))
+        (if (fx= i1 n) (f64-vec-set out i x)
+          (whiten! d l i1 0 (f64-vec-ref d i1) (f64-vec-set out i x) n)))))
+  ;; Shares the whitening and log determinant convention across both Gaussian filters.
+  (def- diagnostics ((d f64-vec) (l f64-vec) (n i64)) -> (pair f64 f64)
+    (let* ((w (whiten! d l 0 0 (f64-vec-ref d 0) (f64-vec-make n 0.0) n)) (nis (k/dot w w)))
+      (cons (f64* -0.5 (f64+ (f64* (f64 n) 1.8378770664093453) (f64+ (k/logdet l n) nis))) nis)))
+  ;; Enforces nonfinite-output rejection for both update algorithms and deliberately never adds jitter.
+  (def- finish ((prior NfiltState) (x f64-vec) (l f64-vec) (cross f64-vec) (d f64-vec) (s f64-vec)) -> (r/Result NfiltFrame str)
+    (let* ((n (len x)) (np (len d)) (stats (diagnostics d s np)) (ll (car stats)) (nis (cdr stats)))
+      (if (and (k/finite-vec? x) (fx= (len l) (fx* n n)) (lower? l n 0 0)
+            (k/finite-vec? cross) (fin? ll) (fin? nis))
+        (r/Ok (make-NfiltFrame prior (make-NfiltState x l) cross ll nis))
+        (r/Err "nfilt: singular posterior or nonfinite update"))))
+
+  ;; Writes one central-difference column using the actual representable perturbation separation.
+  (def- jac-write! ((out !f64-vec) (d f64-vec) (n i64) (j i64) (i i64) (p i64) (span f64)) -> !f64-vec
+    (if (fx= i p) out
+      (jac-write! (f64-vec-set out (ix n i j) (f64/ (f64-vec-ref d i) span)) d n j (fx+ i 1) p span)))
+  ;; Uses eps^(1/3) relative steps and the supplied output-space residual for wrapped observations.
+  (def- jac-central! ((x f64-vec) (f NfiltMap) (diff NfiltDiff) (n i64) (p i64) (j i64) (out !f64-vec)) -> f64-vec
+    (if (fx= j n) out
+      (let* ((xj (f64-vec-ref x j)) (a (abs-f xj)) (h (f64* 6.0554544523933395e-6 (if (f64> a 1.0) a 1.0)))
+             (xp (f64+ xj h)) (xm (f64- xj h)) (span (f64- xp xm)))
+        (if (and (fin? xp) (fin? xm) (fin? span) (f64> span 0.0))
+          (let ((yp (funcall f (f64-vec-set x j xp))) (ym (funcall f (f64-vec-set x j xm))))
+            (if (and (shaped? yp p) (shaped? ym p))
+              (let ((d (funcall diff yp ym)))
+                (if (shaped? d p) (jac-central! x f diff n p (fx+ j 1) (jac-write! out d n j 0 p span)) (empty-f)))
+              (empty-f)))
+          (empty-f)))))
+  ;; Selects an analytic derivative when supplied; either path is shape-checked before use.
+  (def- jac ((x f64-vec) (f NfiltMap) (df (? NfiltMap)) (diff NfiltDiff) (p i64)) -> f64-vec
+    (let* ((n (len x)) (m (if df (funcall df x) (jac-central! x f diff n p 0 (f64-vec-make (fx* n p) 0.0)))))
+      (if (shaped? m (fx* n p)) m (empty-f))))
+  ;; Forms A P A' in a fixed order; symmetry is restored at the next factor boundary.
+  (def- congruence ((a f64-vec) (p f64-vec) (rows i64) (n i64)) -> f64-vec
+    (k/mt (k/mm a p rows n n) a rows n rows))
+  ;; Conditions the predicted Gaussian and uses the Joseph form rather than subtracting KHP.
+  (def- ekf-condition ((prior NfiltState) (p0 f64-vec) (cross f64-vec) (d f64-vec) (h f64-vec) (r0 f64-vec)) -> (r/Result NfiltFrame str)
+    (let* ((x0 (nfiltstate-x prior)) (n (len x0)) (m (len d)) (ph (k/mt p0 h n n m))
+           (s (covariance-root (k/symmetrize (k/combine (k/mm h ph m n m) r0 nil) m) m)))
+      (if (not (k/chol-ok? s)) (r/Err "nfilt: innovation covariance is not SPD")
+        (let* ((gain (k/right-solve ph s m)) (x (k/combine x0 (k/mm gain d n m 1) nil))
+               (a (k/eye-minus (k/mm gain h n m n) n))
+               (pj (k/combine (congruence a p0 n n) (congruence gain r0 n m) nil))
+               (l (covariance-root (k/symmetrize pj n) n)))
+          (finish prior x l cross d s)))))
+  ;; Uses the nonlinear maps at the appropriate linearization points, rejecting malformed outputs early.
+  (def- ekf-core ((data StateData) (y f64-vec) (q f64-vec) (r0 f64-vec) (f NfiltMap) (h NfiltMap)
+                  (df (? NfiltMap)) (dh (? NfiltMap)) (dx NfiltDiff) (dy NfiltDiff)) -> (r/Result NfiltFrame str)
+    (let* ((x (car data)) (l (cdr data)) (n (len x)) (m (len y)) (xp (funcall f x)) (a (jac x f df dx n)))
+      (if (not (and (shaped? xp n) (k/chol-ok? a))) (r/Err "nfilt: invalid transition or Jacobian")
+        (let* ((p (k/mt l l n n n)) (ap (k/mm a p n n n))
+               (pp (k/symmetrize (k/combine (k/mt ap a n n n) q nil) n)) (lp (covariance-root pp n))
+               (yp (funcall h xp)) (j (jac xp h dh dy m)))
+          (if (not (and (shaped? yp m) (k/chol-ok? j) (k/chol-ok? lp))) (r/Err "nfilt: invalid prediction or observation Jacobian")
+            (let ((d (funcall dy y yp)))
+              (if (shaped? d m)
+                (ekf-condition (make-NfiltState xp lp) pp (k/mt p a n n n) d j r0)
+                (r/Err "nfilt: invalid innovation"))))))))
+  ;; Performs one predict/condition cycle, validating covariance and workspace bounds before allocation.
+  (def (nfilt-ekf-step a z) ((initial a) (y f64-vec) (q f64-vec) (r0 f64-vec) (f NfiltMap) (h NfiltMap)
+                            (df (? NfiltMap)) (dh (? NfiltMap)) (dx NfiltDiff) (dy NfiltDiff) (limits z)) -> (r/Result NfiltFrame str)
+    (match (nfilt-budget limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok budget)
+       (match (state-view initial budget)
+         ((r/Err e) (r/Err e))
+         ((r/Ok data)
+          (let ((n (len (car data))) (m (len y)))
+            (if (and (order? m budget) (k/finite-vec? y))
+              (if (and (k/chol-ok? (covariance-root q n)) (k/chol-ok? (covariance-root r0 m)))
+                (ekf-core data y q r0 f h df dh dx dy) (r/Err "nfilt: Q and R must be SPD"))
+              (r/Err "nfilt: invalid or excessive observation dimension"))))))))
+
+  ;; Forms sigma x +/- gamma times a column of the lower state factor.
+  (def- sigma-lanes! ((x f64-vec) (l f64-vec) (scale f64) (col i64) (i i64) (out !f64-vec)) -> f64-vec
+    (let ((n (len x)))
+      (if (fx= i n) out
+        (sigma-lanes! x l scale col (fx+ i 1)
+          (f64-vec-set out i (f64+ (f64-vec-ref x i) (f64* scale (f64-vec-ref l (ix n i col)))))))))
+  ;; Evaluates the central and paired off-center points, rejecting nonfinite callback outputs.
+  (def- map-sigma! ((x f64-vec) (l f64-vec) (gamma f64) (f NfiltMap) (p i64) (i i64) (out !f64-vec)) -> f64-vec
+    (let ((n (len x)))
+      (if (fx= i (fx+ 1 (fx* 2 n))) out
+        (let ((v (if (fx= i 0) x
+                   (sigma-lanes! x l (if (fx= (fxmod i 2) 1) gamma (f64- 0.0 gamma))
+                     (fx/ (fx- i 1) 2) 0 (f64-vec-make n 0.0)))))
+          (if (not (k/finite-vec? v)) (empty-f)
+            (let ((y (funcall f v)))
+              (if (shaped? y p) (map-sigma! x l gamma f p (fx+ i 1) (copy! out y (fx* i p) 0 p)) (empty-f))))))))
+  ;; Builds a flat sigma bank whose element zero is the central evaluation.
+  (def- map-sigma ((data StateData) (gamma f64) (f NfiltMap) (p i64)) -> f64-vec
+    (map-sigma! (car data) (cdr data) gamma f p 0 (f64-vec-make (fx* (fx+ 1 (fx* 2 (len (car data)))) p) 0.0)))
+  ;; Identity used to build the sigma bank in the input space when forming cross covariances.
+  (def- identity-map ((x f64-vec)) -> f64-vec x)
+  ;; Computes a paired residual sum around the center to avoid cancellation of large mean weights.
+  (def- mean-pairs! ((v f64-vec) (center f64-vec) (diff NfiltDiff) (i i64) (out f64-vec)) -> f64-vec
+    (let ((p (len center)))
+      (if (fx= i (len v)) out
+        (let* ((a (funcall diff (row v i p) center)) (j (fx+ i p)) (b0 (funcall diff (row v j p) center)))
+          (if (and (shaped? a p) (shaped? b0 p))
+            (mean-pairs! v center diff (fx+ j p) (k/combine out (k/combine a b0 nil) nil)) (empty-f))))))
+  ;; Uses the local chart at the transformed center, including across a wrapped observation boundary.
+  (def- sigma-mean ((v f64-vec) (p i64) (w f64) (diff NfiltDiff)) -> f64-vec
+    (let* ((center (row v 0 p)) (s (mean-pairs! v center diff p (f64-vec-make p 0.0))))
+      (if (shaped? s p) (k/combine center (f64-vec-scale s w) nil) (empty-f))))
+  ;; Produces one packed bank of chart deviations from a checked mean.
+  (def- deviations! ((v f64-vec) (mean f64-vec) (diff NfiltDiff) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len v)) out
+      (let* ((p (len mean)) (d (funcall diff (row v i p) mean)))
+        (if (shaped? d p) (deviations! v mean diff (fx+ i p) (copy! out d i 0 p)) (empty-f)))))
+  ;; Shares residual evaluation across the square-root and cross-covariance operations.
+  (def- deviations ((v f64-vec) (mean f64-vec) (diff NfiltDiff)) -> f64-vec
+    (deviations! v mean diff 0 (f64-vec-make (len v) 0.0)))
+  ;; Accumulates paired cross products with the central correction added separately.
+  (def- cross-sum ((a f64-vec) (b0 f64-vec) (i i64) (j i64) (n i64) (p i64) (acc f64)) -> f64
+    (if (fx>= i (len a)) acc
+      (cross-sum a b0 (fx+ i n) (fx+ j p) n p
+        (f64+ acc (f64* (f64-vec-ref a i) (f64-vec-ref b0 j))))))
+  ;; Forms the weighted cross covariance, with state lanes as rows and output lanes as columns.
+  (def- cross! ((a f64-vec) (b0 f64-vec) (n i64) (p i64) (w f64) (w0 f64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len out)) out
+      (let* ((x (fx/ i p)) (y (fxmod i p)) (s (cross-sum a b0 (fx+ x n) (fx+ y p) n p 0.0))
+             (v (f64+ (f64* w s) (f64* w0 (f64* (f64-vec-ref a x) (f64-vec-ref b0 y))))))
+        (cross! a b0 n p w w0 (fx+ i 1) (f64-vec-set out i v)))))
+  ;; Packs [noise L^T; sqrt(w) times noncentral residual rows] for Householder QR.
+  (def- qr-bank! ((noise f64-vec) (d f64-vec) (p i64) (w f64) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i (len out)) out
+      (let* ((rr (fx/ i p)) (c (fxmod i p))
+             (v (if (fx< rr p) (f64-vec-ref noise (ix p c rr))
+                  (f64* w (f64-vec-ref d (fx+ (fx- i (fx* p p)) p))))))
+        (if (fin? v)
+          (qr-bank! noise d p w (fx+ i 1) (f64-vec-set out i v))
+          (f64-vec-make 0 0.0)))))
+  ;; Accumulates a column norm without squaring values on their original scale.
+  (def- col-norm ((a &f64-vec) (p i64) (i i64) (acc f64)) -> f64
+    (if (fx>= i (len a)) acc (col-norm a p (fx+ i p) (hyp acc (f64-vec-ref a i)))))
+  ;; Copies and normalizes the Householder vector before mutating the QR workspace.
+  (def- hh-vector! ((a &f64-vec) (p i64) (start i64) (i i64) (norm f64) (sgn f64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len out)) out
+      (let ((v (f64/ (f64-vec-ref a (fx+ start (fx* i p))) norm)))
+        (hh-vector! a p start (fx+ i 1) norm sgn (f64-vec-set out i (if (fx= i 0) (f64+ v sgn) v))))))
+  ;; Projects one trailing column onto the normalized Householder vector.
+  (def- hh-dot ((a &f64-vec) (v f64-vec) (p i64) (i i64) (j i64) (acc f64)) -> f64
+    (if (fx= j (len v)) acc
+      (hh-dot a v p (fx+ i p) (fx+ j 1) (f64+ acc (f64* (f64-vec-ref a i) (f64-vec-ref v j))))))
+  ;; Reflects a trailing column in place, with the dot product computed from its old values.
+  (def- hh-column! ((a !f64-vec) (v f64-vec) (p i64) (i i64) (j i64) (tau-dot f64)) -> !f64-vec
+    (if (fx= j (len v)) a
+      (let ((x (f64- (f64-vec-ref a i) (f64* tau-dot (f64-vec-ref v j)))))
+        (hh-column! (f64-vec-set a i x) v p (fx+ i p) (fx+ j 1) tau-dot))))
+  ;; Applies a reflector only to the unchecked trailing block, not the completed R rows.
+  (def- hh-trailing! ((a !f64-vec) (v f64-vec) (p i64) (k0 i64) (j i64) (tau f64)) -> !f64-vec
+    (if (fx= j p) a
+      (let* ((i (ix p k0 j)) (dot (hh-dot a v p i 0 0.0)))
+        (hh-trailing! (hh-column! a v p i 0 (f64* tau dot)) v p k0 (fx+ j 1) tau))))
+  ;; Runs unpivoted, rectangular Householder QR; a missing or nonfinite pivot fails closed.
+  (def- hh-qr! ((a !f64-vec) (p i64) (k0 i64)) -> f64-vec
+    (if (fx= k0 p) a
+      (let* ((i (ix p k0 k0)) (x (f64-vec-ref a i)) (norm (col-norm a p i 0.0)))
+        (if (and (fin? norm) (f64> norm 0.0))
+          (let* ((sgn (if (f64< x 0.0) -1.0 1.0))
+                 (v (hh-vector! a p i 0 norm sgn (f64-vec-make (fx- (fx/ (len a) p) k0) 0.0)))
+                 (tau (f64/ 1.0 (f64+ 1.0 (f64/ (abs-f x) norm))))
+                 ((next !f64-vec) (hh-trailing! a v p k0 (fx+ k0 1) tau)))
+            (hh-qr! (f64-vec-set next i (f64* (f64- 0.0 sgn) norm)) p (fx+ k0 1)))
+          (empty-f)))))
+  ;; Transposes R while normalizing every resulting lower-factor diagonal to positive sign.
+  (def- qr-lower! ((a &f64-vec) (p i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len out)) out
+      (let* ((rr (fx/ i p)) (c (fxmod i p))
+             (x (if (fx< rr c) 0.0
+                  (let ((v (f64-vec-ref a (ix p c rr))))
+                    (if (f64< (f64-vec-ref a (ix p c c)) 0.0) (f64- 0.0 v) v)))))
+        (qr-lower! a p (fx+ i 1) (f64-vec-set out i x)))))
+  ;; Applies one elliptic (+) or hyperbolic (-) rotation down the current Cholesky column.
+  (def- rank-tail! ((l !f64-vec) (x !f64-vec) (n i64) (j i64) (i i64) (c f64) (s f64) (sgn f64)) -> f64-vec
+    (if (fx= i n) (rank-pivots! l x n (fx+ j 1) sgn)
+      (let* ((k0 (ix n i j)) (old (f64-vec-ref l k0)) (v (f64-vec-ref x i))
+             (l1 (f64+ (f64* c old) (f64* (f64* sgn s) v))) (x1 (f64- (f64* c v) (f64* s old))))
+        (rank-tail! (f64-vec-set l k0 l1) (f64-vec-set x i x1) n j (fx+ i 1) c s sgn))))
+  ;; Copies an immutable packed value back into affine scratch when starting a rotation sweep.
+  (def- own-copy! ((a f64-vec)) -> !f64-vec (copy! (f64-vec-make (len a) 0.0) a 0 0 (len a)))
+  ;; Tests |x| < d before a hyperbolic rotation; the factored radicand avoids subtracting two squares.
+  (def- rank-pivots! ((l !f64-vec) (x !f64-vec) (n i64) (j i64) (sgn f64)) -> f64-vec
+    (if (fx= j n) l
+      (let* ((k0 (ix n j j)) (d (f64-vec-ref l k0)) (a (f64-vec-ref x j)) (mag (abs-f a)))
+        (cond ((f64= a 0.0) (rank-pivots! l x n (fx+ j 1) sgn))
+          ((or (not (fin? a)) (and (f64< sgn 0.0) (not (f64< mag d)))) (empty-f))
+          (t (let ((r0 (if (f64< sgn 0.0)
+                         (f64* (f64sqrt (f64- d mag)) (f64* (f64sqrt d) (f64sqrt (f64+ 1.0 (f64/ mag d)))))
+                         (hyp d a))))
+               (if (and (fin? r0) (f64> r0 0.0))
+                 (rank-tail! (f64-vec-set l k0 r0) x n j (fx+ j 1) (f64/ d r0) (f64/ a r0) sgn)
+                 (empty-f))))))))
+  ;; Returns the factor of L L' plus or minus x x' without forming either covariance.
+  (def- rank-one ((l f64-vec) (x f64-vec) (sgn f64)) -> f64-vec
+    (rank-pivots! (own-copy! l) (own-copy! x) (len x) 0 sgn))
+  ;; Factors the unscented covariance by QR followed by the signed central rank-one correction.
+  (def- sigma-root ((d f64-vec) (noise f64-vec) (p i64) (w f64) (w0 f64)) -> f64-vec
+    (let* ((cells (fx+ (fx* p p) (fx- (len d) p)))
+           ((bank !f64-vec) (qr-bank! noise d p (f64sqrt w) 0 (f64-vec-make cells 0.0))))
+      (if (fx= (len bank) 0) (empty-f)
+        (let ((qr (hh-qr! bank p 0)))
+          (if (not (k/chol-ok? qr)) (empty-f)
+            (let* ((l (qr-lower! qr p 0 (f64-vec-make (fx* p p) 0.0)))
+                   (root (if (f64= w0 0.0) l
+                           (rank-one l (f64-vec-scale (row d 0 p) (f64sqrt (abs-f w0))) (if (f64< w0 0.0) -1.0 1.0)))))
+              (if (and (k/chol-ok? root) (lower? root p 0 0)) root (empty-f))))))))
+  ;; Transforms a sigma bank, retaining the lower root and cross covariance for update or smoothing.
+  (def- unscented ((data StateData) (f NfiltMap) (dx NfiltDiff) (dy NfiltDiff) (noise f64-vec)
+                   (p i64) (weights (tuple f64 f64 f64))) -> (r/Result RootData str)
+    (let* ((gamma (at weights 0)) (w (at weights 1)) (w0 (at weights 2)) (n (len (car data)))
+           (y (map-sigma data gamma f p)))
+      (if (not (k/chol-ok? y)) (r/Err "nfilt: bad sigma point evaluation")
+        (let ((mean (sigma-mean y p w dy)))
+          (if (not (shaped? mean p)) (r/Err "nfilt: bad unscented mean")
+            (let* ((d (deviations y mean dy)) (x (map-sigma data gamma identity-map n))
+                   (a (deviations x (car data) dx)))
+              (if (not (and (k/chol-ok? d) (k/chol-ok? a))) (r/Err "nfilt: bad sigma residual")
+                (let* ((l (sigma-root d noise p w w0))
+                       (c (cross! a d n p w w0 0 (f64-vec-make (fx* n p) 0.0))))
+                  (if (and (k/chol-ok? l) (k/finite-vec? c))
+                    (let (((z RootData) (vec mean l c))) (r/Ok z))
+                    (r/Err "nfilt: invalid unscented covariance"))))))))))
+  ;; Reads one column of K S_y without allocating a transposed dense matrix.
+  (def- column! ((a f64-vec) (m i64) (j i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len out)) out
+      (column! a m j (fx+ i 1) (f64-vec-set out i (f64-vec-ref a (ix m i j))))))
+  ;; Downdates the prior factor one column at a time for P_post=P_prior-K S_y S_y' K'.
+  (def- downdates ((l f64-vec) (u f64-vec) (n i64) (m i64) (j i64)) -> f64-vec
+    (if (or (fx= j m) (not (k/chol-ok? l))) l
+      (downdates (rank-one l (column! u m j 0 (f64-vec-make n 0.0)) -1.0) u n m (fx+ j 1))))
+  ;; Conditions a square-root prediction with triangular solves and signed rank-one rotations.
+  (def- sr-condition ((pr RootData) (ob RootData) (d f64-vec)) -> (r/Result NfiltFrame str)
+    (let* ((x (at pr 0)) (l (at pr 1)) (s (at ob 1)) (n (len x)) (m (len d))
+           (g (k/right-solve (at ob 2) s m)) (u (k/mm g s n m m))
+           (post (k/combine x (k/mm g d n m 1) nil)))
+      (finish (make-NfiltState x l) post (downdates l u n m 0) (at pr 2) d s)))
+  ;; Regenerates state sigma points after incorporating process noise, then transforms them through h.
+  (def- sr-core ((data StateData) (y f64-vec) (q f64-vec) (r0 f64-vec) (f NfiltMap) (h NfiltMap)
+                 (dx NfiltDiff) (dy NfiltDiff) (w (tuple f64 f64 f64))) -> (r/Result NfiltFrame str)
+    (match (unscented data f dx dx q (len (car data)) w)
+      ((r/Err e) (r/Err e))
+      ((r/Ok pr)
+       (match (unscented (cons (at pr 0) (at pr 1)) h dx dy r0 (len y) w)
+         ((r/Err e) (r/Err e))
+         ((r/Ok ob)
+          (let ((d (funcall dy y (at ob 0))))
+            (if (shaped? d (len y)) (sr-condition pr ob d) (r/Err "nfilt: invalid innovation"))))))))
+  ;; Checks the largest sigma/QR buffer before evaluating callbacks or allocating dense scratch.
+  (def- sr-fits? ((n i64) (m i64) (b0 NfiltBudget)) -> bool
+    (and (order? m b0)
+      (b/fits? (fx* 3 n) n (at b0 0))
+      (b/fits? (fx+ m (fx* 2 n)) m (at b0 0))))
+  ;; Advances one SR-UKF step with strict positive-definiteness checks and no covariance clipping.
+  (def (nfilt-srukf-step a z s) ((initial a) (y f64-vec) (q f64-vec) (r0 f64-vec) (f NfiltMap) (h NfiltMap)
+                                 (dx NfiltDiff) (dy NfiltDiff) (sigma s) (limits z)) -> (r/Result NfiltFrame str)
+    (match (nfilt-budget limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok budget)
+       (match (state-view initial budget)
+         ((r/Err e) (r/Err e))
+         ((r/Ok data)
+          (let ((n (len (car data))) (m (len y)))
+            (if (and (sr-fits? n m budget) (k/finite-vec? y))
+              (match (sigma-view sigma n)
+                ((r/Err e) (r/Err e))
+                ((r/Ok w)
+                 (let ((lq (covariance-root q n)) (lr (covariance-root r0 m)))
+                   (if (and (k/chol-ok? lq) (k/chol-ok? lr)) (sr-core data y lq lr f h dx dy w)
+                     (r/Err "nfilt: Q and R must be SPD")))))
+              (r/Err "nfilt: invalid observation or sigma workspace exceeds budget"))))))))
+
+  (type Advance (fn (StateData f64-vec) (r/Result NfiltFrame str)))
+  ;; Collects forward frames and the Gaussian log evidence without a partial successful result.
+  (def- trace! ((ys f64-vec) (m i64) (advance Advance) (state StateData) (i i64) (ll f64) (correction f64)
+                (out (!vec NfiltFrame))) -> (r/Result NfiltTrace str)
+    (if (fx= i (len out)) (r/Ok (cons out ll))
+      (match (funcall advance state (row ys (fx* i m) m))
+        ((r/Err e) (r/Err e))
+        ((r/Ok frame)
+         (let* ((post (nfiltframe-post frame)) (inc (f64- (nfiltframe-ll frame) correction)) (total (f64+ ll inc)))
+           (if (fin? total)
+             (trace! ys m advance (cons (nfiltstate-x post) (nfiltstate-l post)) (fx+ i 1) total
+               (f64- (f64- total ll) inc) (put out i frame))
+             (r/Err "nfilt: log likelihood overflow")))))))
+  ;; Checks both the packed observation input and the total retained Gaussian tape size.
+  (def- series? ((ys f64-vec) (m int) (n i64) (b0 NfiltBudget)) -> bool
+    (and (b/in-range? m 1 (at b0 1)) (fixnump m) (fx= (fxmod (len ys) m) 0)
+      (let ((steps (fx/ (len ys) m)) (cap (at b0 0)))
+        (and (order? m b0) (fx<= steps (at b0 2)) (fx<= (len ys) cap)
+          (b/fits? steps (fx+ (fx* 3 (fx* n n)) (fx+ (fx* 2 n) 2)) cap)
+          (k/finite-vec? ys)))))
+  ;; Allocates a bounded forward tape independently of the chosen Gaussian update.
+  (def- run-trace ((data StateData) (ys f64-vec) (m i64) (advance Advance)) -> (r/Result NfiltTrace str)
+    (let* ((s (make-NfiltState (car data) (cdr data))) (dummy (make-NfiltFrame s s (empty-f) 0.0 0.0)))
+      (trace! ys m advance data 0 0.0 0.0 (vec-make (fx/ (len ys) m) dummy))))
+  ;; Runs the Joseph-form EKF on flat, time-major observations; order is the observation width.
+  (def (nfilt-ekf-run a z) ((initial a) (ys f64-vec) (order int) (q f64-vec) (r0 f64-vec) (f NfiltMap) (h NfiltMap)
+                           (df (? NfiltMap)) (dh (? NfiltMap)) (dx NfiltDiff) (dy NfiltDiff) (limits z)) -> (r/Result NfiltTrace str)
+    (match (nfilt-budget limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok budget)
+       (match (state-view initial budget)
+         ((r/Err e) (r/Err e))
+         ((r/Ok data)
+          (let ((n (len (car data))))
+            (if (and (series? ys order n budget) (fixnump order))
+              (if (and (k/chol-ok? (covariance-root q n)) (k/chol-ok? (covariance-root r0 order)))
+                (run-trace data ys order
+                  (lambda ((s StateData) (y f64-vec)) -> (r/Result NfiltFrame str) (ekf-core s y q r0 f h df dh dx dy)))
+                (r/Err "nfilt: Q and R must be SPD"))
+              (r/Err "nfilt: invalid or excessive observation series"))))))))
+  ;; Runs SR-UKF without repeatedly re-factoring the fixed additive noise covariances.
+  (def (nfilt-srukf-run a z s) ((initial a) (ys f64-vec) (order int) (q f64-vec) (r0 f64-vec) (f NfiltMap) (h NfiltMap)
+                                (dx NfiltDiff) (dy NfiltDiff) (sigma s) (limits z)) -> (r/Result NfiltTrace str)
+    (match (nfilt-budget limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok budget)
+       (match (state-view initial budget)
+         ((r/Err e) (r/Err e))
+         ((r/Ok data)
+          (let ((n (len (car data))))
+            (if (and (series? ys order n budget) (fixnump order) (sr-fits? n order budget))
+              (match (sigma-view sigma n)
+                ((r/Err e) (r/Err e))
+                ((r/Ok w)
+                 (let ((lq (covariance-root q n)) (lr (covariance-root r0 order)))
+                   (if (and (k/chol-ok? lq) (k/chol-ok? lr))
+                     (run-trace data ys order
+                       (lambda ((s0 StateData) (y f64-vec)) -> (r/Result NfiltFrame str) (sr-core s0 y lq lr f h dx dy w)))
+                     (r/Err "nfilt: Q and R must be SPD")))))
+              (r/Err "nfilt: invalid or excessive observation series"))))))))
+
+  ;; Applies the RTS equations using the next prediction's lower factor and lag covariance.
+  (def- smooth-one ((cur NfiltState) (next FrameData) (smoothed NfiltState) (dx NfiltDiff)) -> (r/Result NfiltState str)
+    (let* ((pr (at next 0)) (xp (nfiltstate-x pr)) (lp (nfiltstate-l pr)) (n (len xp))
+           (d (funcall dx (nfiltstate-x smoothed) xp)))
+      (if (not (shaped? d n)) (r/Err "nfilt: invalid smoother residual")
+        (let* ((g (k/right-solve (at next 2) lp n)) (x (k/combine (nfiltstate-x cur) (k/mm g d n n 1) nil))
+               (lf (nfiltstate-l cur)) (ls (nfiltstate-l smoothed))
+               (dp (k/combine (k/mt ls ls n n n) (k/mt lp lp n n n) t))
+               (p (k/symmetrize (k/combine (k/mt lf lf n n n) (congruence g dp n n) nil) n))
+               (l (covariance-root p n)))
+          (if (and (k/finite-vec? x) (k/chol-ok? l)) (r/Ok (make-NfiltState x l))
+            (r/Err "nfilt: smoother lost positive definiteness or overflowed"))))))
+  ;; Sweeps backward with the next prediction and smoothed state, validating each untrusted frame once.
+  (def- (smooth-back! a) ((frames (vec a)) (i i64) (next FrameData) (s NfiltState) (n i64) (dx NfiltDiff)
+                          (b0 NfiltBudget) (out (!vec NfiltState))) -> (r/Result (vec NfiltState) str)
+    (if (fx< i 0) (r/Ok out)
+      (match (frame-view (at frames i) b0)
+        ((r/Err e) (r/Err e))
+        ((r/Ok frame)
+         (let ((post (at frame 1)))
+           (if (fx= (len (nfiltstate-x post)) n)
+             (match (smooth-one post next s dx)
+               ((r/Err e) (r/Err e))
+               ((r/Ok v) (smooth-back! frames (fx- i 1) frame v n dx b0 (put out i v))))
+             (r/Err "nfilt: varying smoother state dimension")))))))
+  ;; Smooths filtered states in chronological order. The final smoothed state is the final posterior.
+  (def (nfilt-urts-smooth a z) ((frames a) (dx NfiltDiff) (limits z)) -> (r/Result (vec NfiltState) str)
+    (match (nfilt-budget limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok budget)
+       (if (and (vecp frames) (fx<= (len frames) (at budget 2)) (fx<= (len frames) (at budget 0)))
+         (let* (((v (vec a)) (narrow frames)) (t0 (len v)))
+           (if (fx= t0 0)
+             (r/Ok (vec-make 0 (make-NfiltState (empty-f) (empty-f))))
+             (match (frame-view (at v (fx- t0 1)) budget)
+               ((r/Err e) (r/Err e))
+               ((r/Ok last-f)
+                (let* ((last (at last-f 1)) (n (len (nfiltstate-x last))))
+                  (if (b/fits? t0 (fx+ n (fx* n n)) (at budget 0))
+                    (smooth-back! v (fx- t0 2) last-f last n dx budget (vec-make t0 last))
+                    (r/Err "nfilt: smoother tape exceeds budget")))))))
+         (r/Err "nfilt: invalid smoother tape")))))
+)
