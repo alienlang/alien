@@ -1952,14 +1952,19 @@ pub fn xa_ref_rw_binder(p: Val, rtab: Val, tnames: Val, tpset: Val, ctx: Val) ->
         xa_proper_list_p(p).is_none() ||
         symbolp(head(p)).is_none() ||
         pairp(tail(p)).is_none() ||
-        (xa_list_len(p) > 3)) {
+        (xa_list_len(p) > 3) ||
+        al_truthy(&(xa_nt_ntu_p(nth(1, p)))) ||
+        al_truthy(&(xa_nt_ntb_p(nth(1, p))))) {
         p
     } else {
         let nm = head(p);
         let old = (if pairp(tail(tail(p))) { nth(2, p) } else { None });
-        let r = xa_ref_type_pred(nth(1, p), nm, rtab, tnames, tpset, ctx);
+        let ntb = xa_nt_marker_p(nth(1, p));
+        let r = xa_ref_type_pred((if al_truthy(&(ntb)) { nth(1, nth(1, p)) } else { nth(1, p) }), nm, rtab, tnames, tpset, ctx);
         if r.is_none() {
             p
+        } else if al_truthy(&(ntb)) {
+            vec![nm, vec![sym("__xa_ntbase"), head(r)], xa_ref_conj(tail(r), old)]
         } else {
             vec![nm, head(r), xa_ref_conj(tail(r), old)]
         }
@@ -1982,7 +1987,9 @@ pub fn xa_ref_rw_binders(ps: Val, rtab: Val, tnames: Val, tpset: Val, ctx: Val, 
 /// type parameter of `tpset` stays as written. A two-element `(T p0)` over a refined `T` conjoins `T`'s predicate only
 /// when `p0` can be a predicate (`xa-ref-ret-pred-form-p`).
 pub fn xa_ref_rw_ret(rawret: Val, rtab: Val, tnames: Val, tpset: Val, ctx: Val) -> Val {
-    if (symbolp(rawret) && (!rawret.is_none())) {
+    if (al_truthy(&(xa_nt_ntu_p(rawret))) || al_truthy(&(xa_nt_ntb_p(rawret)))) {
+        rawret
+    } else if (symbolp(rawret) && (!rawret.is_none())) {
         let p = al_or(
             xa_ref_alias_pred_tp(xa_ref_low(rawret), sym("result"), rtab, tpset),
             || al_or(

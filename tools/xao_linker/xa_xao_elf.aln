@@ -410,6 +410,7 @@
         (xal-scan-loop s e n depth nil 7 0 "" 0 defuns ldefuns top-ord nrefs (xal-decl-start mst-tr "export")))
        ((or (equal tok "struct")
           (equal tok "defstruct")
+          (equal tok "newtype")
           (equal tok "data")
           (equal tok "type")
           (equal tok "trait")

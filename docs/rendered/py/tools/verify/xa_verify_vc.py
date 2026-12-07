@@ -1621,7 +1621,13 @@ def xan_vc_cond_eq_brs(brs, tacc, facc):
             (al_eq(xan_t12_sym_view(xan_strip_utd(ka)), sym("sym")) and
                 al_eq(xan_t12_sym_view(kb), sym("sym"))) or
             (al_eq(xan_t12_sym_view(ka), sym("sym")) and
-                al_eq(xan_t12_sym_view(xan_strip_utd(kb)), sym("sym")))):
+                al_eq(xan_t12_sym_view(xan_strip_utd(kb)), sym("sym"))) or
+            (pairp(ka) and
+                al_eq(head(ka), sym("tparam")) and
+                (al_eq(kb, sym("bool")) or al_eq(kb, sym("null")) or al_eq(xan_t12_sym_view(kb), sym("sym")))) or
+            (pairp(kb) and
+                al_eq(head(kb), sym("tparam")) and
+                (al_eq(ka, sym("bool")) or al_eq(ka, sym("null")) or al_eq(xan_t12_sym_view(ka), sym("sym"))))):
             return xan_vc_cond_eq_brs(tail(brs), cons(xan_st_add_teq(st0, a, v2), tacc), cons(xan_st_add_tne(st0, a, v2), facc))
         else:
             return cons(None, ("eq is unmodeled/unsafe on heap or mismatched types: " + str(ka) + ", " + str(kb)))
@@ -2129,6 +2135,7 @@ def xan_vc_cond_list_pred(op, brs, tacc, facc):
             else:
                 return xan_vc_cond_list_pred(op, tail(brs), cons(ge1, tacc), cons(eq0, facc))
         elif (al_truthy(xan_union_kind_p(xan_strip_utd(k))) or
+            (pairp(xan_strip_utd(k)) and al_eq(head(xan_strip_utd(k)), sym("tparam"))) or
             (al_eq(op, sym("pairp")) and
                 (al_truthy(xan_opt_kind_p(xan_strip_utd(k))) or
                     al_truthy(xan_nonnull_validated_kind_p(xan_strip_utd(k)))))):

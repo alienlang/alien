@@ -1554,7 +1554,7 @@ pub fn xa_trmp_field_tys(fs: Val, tvs: Val, adt: Val, ctx: Val, acc: Val) -> Val
         xa_trmp_field_tys(tail(fs), tvs, adt, ctx, cons(
             (if (pairp(f) &&
                 pairp(tail(f)) &&
-                (adt.is_none() || (xa_trmp_field_ty_head_p(head(f), ctx)).is_none())) { xa_tr_exp_ty(nth(1, f), tvs, ctx) } else { (if (pairp(f) && pairp(tail(f))) { xa_tr_exp_ty(f, tvs, ctx) } else { (if (al_truthy(&(adt)) &&
+                (adt.is_none() || (xa_trmp_field_ty_head_p(head(f), ctx)).is_none())) { xa_tr_exp_ty(xa_nt_strip_marker(nth(1, f)), tvs, ctx) } else { (if (pairp(f) && pairp(tail(f))) { xa_tr_exp_ty(f, tvs, ctx) } else { (if (al_truthy(&(adt)) &&
                 symbolp(f) &&
                 (!f.is_none()) &&
                 (al_truthy(&(xa_prim_type_name_p(string_downcase(f.to_string())))) ||

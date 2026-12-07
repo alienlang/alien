@@ -1342,6 +1342,7 @@
        (fail-if (xal-st-cap-link-checks))
        (fail-if (xal-st-t18c-borrow-checks))
        (fail-if (xal-run-self-test-t21))
+       (fail-if (xal-run-self-test-t21a))
        (rt-text (xal-bytes-of '(232 0 0 0 0 232 0 0 0 0 72 137 199 184 60 0 0 0 15 5)))
        (rt-cdata (bytes-concat (list (bytes-u64 10) (bytes-u64 0))))
        (mock-rt

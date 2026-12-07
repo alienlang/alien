@@ -1361,6 +1361,8 @@
        (xar-go-render-iife expr env stbl))
       ((xar-adt-ctor-head-p hn env stbl)
        (xar-go-render-adt-lit hn args env stbl))
+      ((xar-t21a-call-p hn env stbl)
+       (xar-t21a-go-call hn args env stbl))
       (t
        (xar-go-render-user-call hn args env stbl)))))
 

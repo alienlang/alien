@@ -3910,6 +3910,7 @@ export function xatRunPhase21Body(dm: unknown, cfg: unknown, td: unknown): unkno
         xatP21ThreadRun(dm, comp, evalBin, td),
         xatP21FmtCliRun((cfg.get("cli") ?? null), td),
         xatP21DefmacroRun(dm, cfg, td),
+        xatT21aRun(cfg, td),
         xatP21SeedCheck(bp1)
       ]
     )

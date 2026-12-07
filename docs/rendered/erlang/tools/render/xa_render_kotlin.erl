@@ -1822,8 +1822,9 @@ end ++ ")");
                                                                                     false -> Std = xar_kt_render_std_builtin(Hn, Args, N, Env, Stbl),
                                                                                     case (not (Std =:= nil orelse Std =:= [])) of
                                                                                         true -> Std;
-                                                                                        false ->
-                                                                                            Sa = xar_kt_try_struct_or_adt_call(Hn, Args, N, Env, Stbl),
+                                                                                        false -> case al_truthy(xar_t21a_call_p(Hn, Env, Stbl)) of
+                                                                                            true -> xar_t21a_kt_call(Hn, Args, Env, Stbl);
+                                                                                            false -> Sa = xar_kt_try_struct_or_adt_call(Hn, Args, N, Env, Stbl),
                                                                                             case (not (Sa =:= nil orelse Sa =:= [])) of
                                                                                                 true -> Sa;
                                                                                                 false ->
@@ -1836,6 +1837,7 @@ end ++ ")");
                                                                                                         96
                                                                                                     )
                                                                                             end
+                                                                                        end
                                                                                     end
                                                                                 end
                                                                             end

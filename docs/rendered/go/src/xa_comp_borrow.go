@@ -165,7 +165,9 @@ func xaBorHeadP(s any) any {
 // True when a raw type expression is a borrow type: a bare borrow symbol (`&strbuf`) or an application headed by
 // one (`(&vec i64)`).
 func xaBorTypeP(typ any) any {
-	if (symbolp(typ) && (!(typ == nil))) {
+	if alTruthy(xaNtNtbP(typ)) {
+		return true
+	} else if (symbolp(typ) && (!(typ == nil))) {
 		return xaBorHeadP(stringDowncase(alStr(typ)))
 	} else if (pairp(typ) && symbolp(alHead(typ)) && (!(alHead(typ) == nil))) {
 		return xaBorHeadP(stringDowncase(alStr(alHead(typ))))
@@ -183,7 +185,9 @@ func xaBorTail(s any) any {
 // The base type a borrow type erases to: `(&vec T)` -> `(vec T)`, `&strbuf` -> `strbuf`, `(&record ...)` ->
 // `(record ...)`. Any other type is returned unchanged.
 func xaBorErase(typ any) any {
-	if (xaBorTypeP(typ) == nil) {
+	if alTruthy(xaNtNtbP(typ)) {
+		return nth(1, typ)
+	} else if (xaBorTypeP(typ) == nil) {
 		return typ
 	} else if pairp(typ) {
 		return alCons(alSym(xaBorTail(alHead(typ))), alTail(typ))
@@ -235,7 +239,7 @@ func xaBorValidBangP(bang any) any {
 // Container base code of a borrow type (`"vec"`, `"map"`, `"strbuf"`, a packed kind), raising
 // `Type error: invalid borrow type <t>` for a malformed one.
 func xaBorBase(typ any) any {
-	bang := xaBorToBang(typ)
+	bang := func() any { if alTruthy(xaNtNtbP(typ)) { return xaBorToBang(nth(2, typ)) }; return xaBorToBang(typ) }()
 	if alTruthy(xaBorValidBangP(bang)) {
 		return xaTypeUniqueBase(bang)
 	} else {

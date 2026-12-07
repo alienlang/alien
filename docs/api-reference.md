@@ -2,7 +2,7 @@
 
 [Docs Index](README.md) · [Language Guide](language-guide.md) · [CLI & Tooling](cli-and-tooling.md) · [Verification & Security](verification-and-security.md) · [Compiler Internals](internals.md)
 
-Complete reference for Alien's canonical builtins, **12 embedded public stdlib functions** (6 `pvec-*` + 6 safe lookup/parse helpers), **16 standard pure macros** in [`lib/macros.aln`](../lib/macros.aln), the standard **`Option`/`Result` libraries** ([`lib/result.aln`](../lib/result.aln), [`lib/result_io.aln`](../lib/result_io.aln)), and opt-in packages in [`lib/`](../lib/SCRIPTING.md). All builtins and public embedded stdlib functions are available in AOT, `--jit-aln`, and `xa-jit-sandbox` (except `xa-jit-*` and `xa-try`, which are never permitted inside a sandbox).
+Complete reference for Alien's canonical builtins, **12 embedded public stdlib functions** (6 `pvec-*` + 6 safe lookup/parse helpers), **15 standard pure macros** in [`lib/macros.aln`](../lib/macros.aln), the standard **`Option`/`Result` libraries** ([`lib/result.aln`](../lib/result.aln), [`lib/result_io.aln`](../lib/result_io.aln)), and opt-in packages in [`lib/`](../lib/SCRIPTING.md). All builtins and public embedded stdlib functions are available in AOT, `--jit-aln`, and `xa-jit-sandbox` (except `xa-jit-*` and `xa-try`, which are never permitted inside a sandbox).
 
 ## Table of Contents
 
@@ -42,7 +42,7 @@ Complete reference for Alien's canonical builtins, **12 embedded public stdlib f
 - [8. Pure Concurrency, Actors & TCP Nodes (`15` Builtins + `3` Forms)](#8-pure-concurrency-actors--tcp-nodes-15-builtins--3-forms)
 - [9. Live W^X JIT & Hardened Sandboxes (`4`)](#9-live-wx-jit--hardened-sandboxes-4)
 - [10. Zero-Libc Linux Syscalls, File Descriptors, `io_uring`, `mmap-file` & IPC](#10-zero-libc-linux-syscalls-file-descriptors-io_uring-mmap-file--ipc)
-- [11. Standard Pure Macro Library (`lib/macros.aln`, `16` Macros)](#11-standard-pure-macro-library-libmacrosaln-16-macros)
+- [11. Standard Pure Macro Library (`lib/macros.aln`, `15` Macros)](#11-standard-pure-macro-library-libmacrosaln-15-macros)
 - [12. Standard Option & Result Libraries (`lib/result.aln`, `lib/result_io.aln`)](#12-standard-option--result-libraries-libresultaln-libresult_ioaln)
 - [13. Opt-in Package Tier (`lib/`)](#13-opt-in-package-tier-lib)
 
@@ -145,7 +145,7 @@ Wave-T18 Pillar A pattern heads and binding builtins (see [Language Guide: Recor
 | `if-match` | `(if-match pattern expr then [else])` | `pure` | One-pattern `match` with binders scoped over `then`. |
 | `when-match` | `(when-match pattern expr body ...)` | `pure` | `if-match` with a `nil` else. |
 
-The opt-in [`lib/macros.aln`](#11-standard-pure-macro-library-libmacrosaln-16-macros) `if-let` / `when-let` keep their behavior; the four builtins need no import and are reserved names.
+The opt-in [`lib/macros.aln`](#11-standard-pure-macro-library-libmacrosaln-15-macros) `if-let` / `when-let` keep their behavior; the four builtins need no import and are reserved names.
 
 ---
 
@@ -874,13 +874,13 @@ Used by the zero-libc warm compile daemon (`--daemon-start` / `--fast` / `--eval
 
 ---
 
-## 11. Standard Pure Macro Library ([`lib/macros.aln`](../lib/macros.aln), `16` Macros)
+## 11. Standard Pure Macro Library ([`lib/macros.aln`](../lib/macros.aln), `15` Macros)
 
-[`lib/macros.aln`](../lib/macros.aln) provides 16 pure, hygienic control-flow, threading, error-propagation, nominal-typing, and monadic-composition macros (demonstrated end-to-end in [`examples/macros_demo.aln`](../examples/macros_demo.aln)).
+[`lib/macros.aln`](../lib/macros.aln) provides 15 pure, hygienic control-flow, threading, error-propagation, and monadic-composition macros (demonstrated end-to-end in [`examples/macros_demo.aln`](../examples/macros_demo.aln)).
 
 ```lisp
-(import macros)          ; unqualified: when, unless, if-let, when-let, ->, doto, let-result, newtype, do-with, ...
-(import macros :as m)    ; qualified:   (m/when ...), (m/-> ...), (m/newtype ...), (m/do-with ...), etc.
+(import macros)          ; unqualified: when, unless, if-let, when-let, ->, doto, let-result, do-with, ...
+(import macros :as m)    ; qualified:   (m/when ...), (m/-> ...), (m/do-with ...), etc.
 ```
 
 Compile with `--lib-dir lib`:
@@ -891,22 +891,21 @@ build/alien --lib-dir lib --file examples/macros_demo.aln --run demo
 
 | Macro | Syntax | Semantics |
 |---|---|---|
-| [`when`](../lib/macros.aln#L326) | `(when cond body...)` | If `cond` is non-`nil`, evaluates `body...` in a `progn` and returns the last value; otherwise returns `nil`. |
-| [`unless`](../lib/macros.aln#L330) | `(unless cond body...)` | If `cond` is `nil`, evaluates `body...` in a `progn`; otherwise returns `nil`. |
-| [`if-let`](../lib/macros.aln#L335) | `(if-let (var expr) then [else])` | Evaluates `expr` once; if non-`nil`, binds `var` and evaluates `then`, otherwise evaluates `else` (or `nil`). |
-| [`when-let`](../lib/macros.aln#L346) | `(when-let (var expr) body...)` | Evaluates `expr` once; if non-`nil`, binds `var` and evaluates `body...`, otherwise returns `nil`. |
-| [`->`](../lib/macros.aln#L353) | `(-> x step1 step2 ...)` | Thread-first pipeline: inserts the running value as the **first** argument of each step (`step` may be a symbol `f` -> `(f acc)` or a call `(f a ...)` -> `(f acc a ...)`). |
-| [`doto`](../lib/macros.aln#L357) | `(doto expr step1 step2 ...)` | Evaluates `expr` once, threads its value as the first argument through each step for side effects/checks, and returns the original value of `expr`. |
-| [`let-ok`](../lib/macros.aln#L365) | `(let-ok ((v1 e1) (v2 e2) ...) body...)` | Short-circuiting result-unwrapping `let*`: accepts `(cons 'ok val)`, `(cons t val)`, or `(vec 'ok val)` and binds `val`; immediately returns `(cons 'err ...)`, `(cons nil ...)`, or `(vec 'err ...)` on error; raises an error on any other shape. |
-| [`cond-let`](../lib/macros.aln#L372) | `(cond-let (var expr body...) ... (else body...))` | Tries clauses in order; the first clause whose `expr` is non-`nil` binds `var` and evaluates `body...` (or returns the value if `body...` is empty). Optional `(else ...)` must be last. |
-| [`some->`](../lib/macros.aln#L376) | `(some-> x step1 step2 ...)` | Nil-short-circuiting thread-first pipeline: stops and returns `nil` as soon as `x` or any step evaluates to `nil`. |
-| [`as->`](../lib/macros.aln#L382) | `(as-> expr name form1 form2 ...)` | Binds `name` to `expr`, then sequentially rebinds `name` to each `form` (allowing `name` in any argument position) and returns the final value. |
-| [`cond->`](../lib/macros.aln#L394) | `(cond-> expr test1 step1 test2 step2 ...)` | Evaluates `expr` once, then for each `test`/`step` pair threads the running value first into `step` only if `test` is non-`nil`. Requires an even number of test/step arguments. |
-| [`and-let*`](../lib/macros.aln#L411) | `(and-let* ((v1 e1) (v2 e2) ...) body...)` | SRFI-2 short-circuiting sequential `let*`: evaluates each binding left to right and returns `nil` immediately if any is `nil`. If all are truthy: evaluates `body...` if non-empty, returns the last bound value if `body` is empty, or returns `t` if both bindings and body are empty. |
-| [`let-result`](../lib/macros.aln#L421) | `(let-result [(OkCtor ErrCtor)] ((v1 e1) ...) body...)` | Hygienic short-circuiting sequential binder over `Result` ADTs. Defaults to `result/Ok` and `result/Err` (from [`lib/result.aln`](../lib/result.aln)), or accepts an explicit leading `(OkCtor ErrCtor)` pair for custom/module-local `Result` types. Short-circuits and returns the matched `Err` value directly without re-invoking `ErrCtor`; requires a non-empty `body`. |
-| [`let-some`](../lib/macros.aln#L427) | `(let-some [(SomeCtor NoneCtor)] ((v1 e1) ...) body...)` | Hygienic short-circuiting sequential binder over `Option` ADTs. Defaults to `result/Some` and `result/None` (from [`lib/result.aln`](../lib/result.aln)), or accepts an explicit leading `(SomeCtor NoneCtor)` pair for custom/module-local `Option` types. Short-circuits and returns the matched `None` value directly without re-invoking `NoneCtor`; requires a non-empty `body`. |
-| [`newtype`](../lib/macros.aln#L433) | `(newtype Name BaseType [field])` or `(newtype (Name tp...) BaseType [field])` | Top-level macro expanding to a single-field nominal `(struct ... ((field BaseType)))` (default field `val`; unboxed `RAW_I64_STRUCT`/`RAW_F64_STRUCT` for `i64`/`f64`). Rejects field name `p` (collision with `<name>-p`), `_`, and invalid/duplicate type params. Inside `(module ...)`, write `(struct ...)` directly. |
-| [`do-with`](../lib/macros.aln#L454) | `(do-with bind-fn ((v1 e1) ...) body...)` | Haskell-style generic `do`-notation over any binary `bind-fn` (`option-and-then`, `result-and-then`, custom monads). Right-folds bindings into `(bind-fn e (lambda (v) ...))`, maps `_` discards to fresh gensyms, calls unshadowed symbol `bind-fn` directly, and hoists non-symbol or shadowed `bind-fn` expressions into a single-evaluation temp (including on empty bindings). Requires a non-empty `body`. |
+| [`when`](../lib/macros.aln#L278) | `(when cond body...)` | If `cond` is non-`nil`, evaluates `body...` in a `progn` and returns the last value; otherwise returns `nil`. |
+| [`unless`](../lib/macros.aln#L282) | `(unless cond body...)` | If `cond` is `nil`, evaluates `body...` in a `progn`; otherwise returns `nil`. |
+| [`if-let`](../lib/macros.aln#L287) | `(if-let (var expr) then [else])` | Evaluates `expr` once; if non-`nil`, binds `var` and evaluates `then`, otherwise evaluates `else` (or `nil`). |
+| [`when-let`](../lib/macros.aln#L298) | `(when-let (var expr) body...)` | Evaluates `expr` once; if non-`nil`, binds `var` and evaluates `body...`, otherwise returns `nil`. |
+| [`->`](../lib/macros.aln#L305) | `(-> x step1 step2 ...)` | Thread-first pipeline: inserts the running value as the **first** argument of each step (`step` may be a symbol `f` -> `(f acc)` or a call `(f a ...)` -> `(f acc a ...)`). |
+| [`doto`](../lib/macros.aln#L309) | `(doto expr step1 step2 ...)` | Evaluates `expr` once, threads its value as the first argument through each step for side effects/checks, and returns the original value of `expr`. |
+| [`let-ok`](../lib/macros.aln#L317) | `(let-ok ((v1 e1) (v2 e2) ...) body...)` | Short-circuiting result-unwrapping `let*`: accepts `(cons 'ok val)`, `(cons t val)`, or `(vec 'ok val)` and binds `val`; immediately returns `(cons 'err ...)`, `(cons nil ...)`, or `(vec 'err ...)` on error; raises an error on any other shape. |
+| [`cond-let`](../lib/macros.aln#L324) | `(cond-let (var expr body...) ... (else body...))` | Tries clauses in order; the first clause whose `expr` is non-`nil` binds `var` and evaluates `body...` (or returns the value if `body...` is empty). Optional `(else ...)` must be last. |
+| [`some->`](../lib/macros.aln#L328) | `(some-> x step1 step2 ...)` | Nil-short-circuiting thread-first pipeline: stops and returns `nil` as soon as `x` or any step evaluates to `nil`. |
+| [`as->`](../lib/macros.aln#L334) | `(as-> expr name form1 form2 ...)` | Binds `name` to `expr`, then sequentially rebinds `name` to each `form` (allowing `name` in any argument position) and returns the final value. |
+| [`cond->`](../lib/macros.aln#L346) | `(cond-> expr test1 step1 test2 step2 ...)` | Evaluates `expr` once, then for each `test`/`step` pair threads the running value first into `step` only if `test` is non-`nil`. Requires an even number of test/step arguments. |
+| [`and-let*`](../lib/macros.aln#L363) | `(and-let* ((v1 e1) (v2 e2) ...) body...)` | SRFI-2 short-circuiting sequential `let*`: evaluates each binding left to right and returns `nil` immediately if any is `nil`. If all are truthy: evaluates `body...` if non-empty, returns the last bound value if `body` is empty, or returns `t` if both bindings and body are empty. |
+| [`let-result`](../lib/macros.aln#L373) | `(let-result [(OkCtor ErrCtor)] ((v1 e1) ...) body...)` | Hygienic short-circuiting sequential binder over `Result` ADTs. Defaults to `result/Ok` and `result/Err` (from [`lib/result.aln`](../lib/result.aln)), or accepts an explicit leading `(OkCtor ErrCtor)` pair for custom/module-local `Result` types. Short-circuits and returns the matched `Err` value directly without re-invoking `ErrCtor`; requires a non-empty `body`. |
+| [`let-some`](../lib/macros.aln#L379) | `(let-some [(SomeCtor NoneCtor)] ((v1 e1) ...) body...)` | Hygienic short-circuiting sequential binder over `Option` ADTs. Defaults to `result/Some` and `result/None` (from [`lib/result.aln`](../lib/result.aln)), or accepts an explicit leading `(SomeCtor NoneCtor)` pair for custom/module-local `Option` types. Short-circuits and returns the matched `None` value directly without re-invoking `NoneCtor`; requires a non-empty `body`. |
+| [`do-with`](../lib/macros.aln#L385) | `(do-with bind-fn ((v1 e1) ...) body...)` | Haskell-style generic `do`-notation over any binary `bind-fn` (`option-and-then`, `result-and-then`, custom monads). Right-folds bindings into `(bind-fn e (lambda (v) ...))`, maps `_` discards to fresh gensyms, calls unshadowed symbol `bind-fn` directly, and hoists non-symbol or shadowed `bind-fn` expressions into a single-evaluation temp (including on empty bindings). Requires a non-empty `body`. |
 
 `let-result` and `let-some` treat `_` as an ordinary lexical binding, just like `let`. In `do-with`, `_` instead discards the payload. For macros with a binding name (such as `if-let`), avoid names already imported unqualified: module resolution runs before macro expansion and can qualify those names. Use `(import result :as r)` or a different local name.
 

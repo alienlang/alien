@@ -1953,6 +1953,7 @@ function xarT15WalkForm(f: unknown, st: unknown): unknown {
     return xarT15WalkTypeDecl(f);
   } else if ((al_truthy(xarTraitFormP(f)) ||
     al_equal(h, "export") ||
+    al_equal(h, "newtype") ||
     al_equal(h, "defmacro") ||
     al_truthy(xarStrEq2(h, "defextern", "defvar")))) {
     return f;

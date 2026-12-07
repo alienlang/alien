@@ -907,7 +907,8 @@
                 (equal hn "__xa_mod_top"))
               t)
              ((or (equal hn "export") (equal hn "extern-c") (equal hn "export-c")
-                (equal hn "__xa_type_meta") (equal hn "__xa_struct_meta") (equal hn "__xa_data_meta"))
+                (equal hn "__xa_type_meta") (equal hn "__xa_struct_meta") (equal hn "__xa_data_meta")
+                (equal hn "__xa_newtype_meta"))
               (xa-mac-top-needs-p (cdr forms)))
              ((or (equal hn "defun") (equal hn "defun-local"))
               (let ((sig (xa-split-defun-sig (cdr (cdr (cdr f))))))
@@ -1183,6 +1184,9 @@
                     (tparams (if (pairp (cdr (cdr (cdr (cdr (cdr (cdr f))))))) (nth 6 f) nil))
                     (st1 (xa-avl-put (cat "__typ_decl:" nstr) (list nil ntparams tparams) stbl)))
                (xa-mac-collect-hdrs (cdr forms) st1 (xa-str-list-to-avl tparams alltp))))
+            ((and (equal hn "__xa_newtype_meta") (xa-nt-meta-form-p f))
+             (let ((st1 (xa-avl-put (cat "__typ_decl:" (nth 1 f)) (list nil (nth 2 f) (nth 3 f)) stbl)))
+               (xa-mac-collect-hdrs (cdr forms) st1 (xa-str-list-to-avl (xa-nt-plain-tps (nth 3 f) nil) alltp))))
             ((equal hn "__xa_data_meta")
              (let* ((tname (nth 1 f))
                     (ntparams (if (and (pairp (cdr (cdr (cdr (cdr f))))) (numberp (nth 4 f))) (nth 4 f) 0))
@@ -1200,6 +1204,7 @@
       (if (and (pairp f) (symbolp (car f)))
         (let ((hn (str (car f))))
           (cond
+            ((xa-nt-carrier-p f) (xa-mac-collect-bodies (cdr forms) stbl))
             ((or (equal hn "defstruct") (equal hn "struct"))
              (let* ((_pchk (if (and (xa-proper-list-p f) (pairp (cdr f)))
                              t
@@ -1242,7 +1247,7 @@
 ;; Two-pass entry point collecting all `defstruct`/`struct`/`data` declarations before macro expansion.
 (def xa-mac-collect-structs (forms stbl)
   (let ((st1 (xa-mac-collect-hdrs forms stbl nil)))
-    (xa-mac-collect-bodies forms st1)))
+    (xa-nt-collect-bodies forms (xa-nt-collect-bases forms st1))))
 
 ;; Extracts the ordered list of field name symbols from a struct or variant field-spec list.
 (def xa-mac-struct-fnames (fields acc)
@@ -1260,11 +1265,11 @@
 
 ;; Rebuilds a struct around one replacement field so a functional updater never stores into a struct value,
 ;; which keeps the Wave-T12 write seal absolute: every `vec-set` / `put` into a declared type is rejected.
-(def xa-mac-struct-update-fields (i count updated refop acc)
+(def xa-mac-struct-update-fields (i count updated refop fts stbl acc)
   (if (> i count)
     (reverse acc)
-    (xa-mac-struct-update-fields (+ i 1) count updated refop
-      (cons (if (equal i updated) '__xa_snv (list refop '__xa_sv i)) acc))))
+    (xa-mac-struct-update-fields (+ i 1) count updated refop (if (pairp fts) (cdr fts) nil) stbl
+      (cons (if (equal i updated) '__xa_snv (xa-nt-raw-read refop i (if (pairp fts) (car fts) nil) stbl)) acc))))
 
 ;; Wraps a generated struct/ADT function name with generic type parameters when `tpsyms` is non-empty.
 (def xa-mac-gen-hdr (sym0 tpsyms)
@@ -1305,7 +1310,7 @@
 
 ;; Generates typed `<struct>-<field>` accessor and `<struct>-with-<field>` updater `defun`s using raw or boxed
 ;; ops; the updater rebuilds the value with the type's constructor op rather than storing into it.
-(def xa-mac-struct-field-fns (nstr ptsym tpsyms fields idx accop mkop tag nf acc)
+(def xa-mac-struct-field-fns (nstr ptsym tpsyms fields idx accop mkop tag nf allf stbl acc)
   (if (null fields)
     acc
     (let* ((sp (car fields))
@@ -1314,13 +1319,13 @@
            (updsym (sym (cat nstr (cat "-with-" fstr))))
            (hastyp (and (pairp sp) (pairp (cdr sp))))
            (accfn (if hastyp
-                    (xa-mac-gen-defun-pure accsym tpsyms (list (list '__xa_sv ptsym)) (xa-ref-acc-ret sp) (list accop '__xa_sv idx))
+                    (xa-mac-gen-defun-pure accsym tpsyms (list (list '__xa_sv ptsym)) (xa-ref-acc-ret sp) (xa-nt-raw-read accop idx sp stbl))
                     (list 'defun (xa-mac-gen-hdr accsym tpsyms) (list (list '__xa_sv ptsym)) (list accop '__xa_sv idx))))
-           (upd-body (cons mkop (cons (list 'quote tag) (xa-mac-struct-update-fields 1 nf idx accop nil))))
+           (upd-body (cons mkop (cons (list 'quote tag) (xa-mac-struct-update-fields 1 nf idx accop allf stbl nil))))
            (updfn (if hastyp
                     (xa-mac-gen-defun updsym tpsyms (list (list '__xa_sv ptsym) (xa-ref-upd-param sp '__xa_snv)) ptsym upd-body)
                     (list 'defun (xa-mac-gen-hdr updsym tpsyms) (list (list '__xa_sv ptsym) '__xa_snv) '-> ptsym upd-body))))
-      (xa-mac-struct-field-fns nstr ptsym tpsyms (cdr fields) (+ idx 1) accop mkop tag nf (cons updfn (cons accfn acc))))))
+      (xa-mac-struct-field-fns nstr ptsym tpsyms (cdr fields) (+ idx 1) accop mkop tag nf allf stbl (cons updfn (cons accfn acc))))))
 
 ;; Expands `defstruct`/`struct` into `__xa_struct_meta`, constructor (raw-f64/raw-i64 when eligible),
 ;; predicate, and accessors.
@@ -1367,7 +1372,7 @@
                   (list 'and (list (xa-mac-bi-sym "fx=" stbl) (list (xa-mac-bi-sym "vec-len" stbl) 'v) (+ nf 1))
                     (list (xa-mac-bi-sym "eq" stbl) (list vrefop 'v 0) (list 'quote tag)))))))
          (predfn (list 'defun predsym (list 'v) '-> 'bool predbody)))
-    (xa-mac-struct-field-fns nstr ptsym tpsyms fields 1 accop mkop tag nf (cons predfn (cons mkfn (cons metafn acc))))))
+    (xa-mac-struct-field-fns nstr ptsym tpsyms fields 1 accop mkop tag nf fields stbl (cons predfn (cons mkfn (cons metafn acc))))))
 
 ;; Generates tag-and-length-checked `<variant>-<field>` accessor `defun`s for each field of an ADT variant.
 (def xa-mac-data-field-fns (vname tsym tpsyms tagk nf fspecs idx tpset stbl acc)

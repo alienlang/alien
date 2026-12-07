@@ -1655,11 +1655,14 @@ xar_go_render_top_form(F, Env, Stbl, Annotate, Docmap, DocPfx, Idx) ->
                         (is_atom(al_car(al_cdr(F))) orelse
                             (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
                         true -> xar_go_render_data_env(F, Env, Stbl);
-                        false -> case ((Hn =:= "type") andalso
+                        false -> case (((Hn =:= "type") orelse (Hn =:= "newtype")) andalso
                             (Flen >= 3) andalso
                             (is_atom(al_car(al_cdr(F))) orelse
                                 (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
-                            true -> xar_go_render_type_alias_env(F, Env, Stbl);
+                            true -> case (Hn =:= "newtype") of
+                                true -> xar_t21a_render_go_decl(F, Env, Stbl);
+                                false -> xar_go_render_type_alias_env(F, Env, Stbl)
+                            end;
                             false -> case ((Hn =:= "defvar") andalso (Flen >= 2) andalso is_atom(al_car(al_cdr(F)))) of
                                 true -> Vnm = xar_go_sanitize_ident(al_str(al_car(al_cdr(F))), xar_env_kw(Env)),
                                 Vval = case (Flen >= 3) of

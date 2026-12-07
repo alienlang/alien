@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 55 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 46 fns, 0 structs | 2 effectful]
 -module(alien_mod).
--export([xal_t21_vec_head_p/1, xal_t21_lenvec_head_p/1, xal_t21_int_lit_p/1, xal_t21_in_bound_p/2, xal_t21_prim_type_p/1, xal_t21_len_sym_name/1, xal_t21_insert/4, xal_t21_insert_all/2, xal_t21_scale_terms/3, xal_t21_work_add/2, xal_t21_work_scale/2, xal_t21_coeffs_in_bound_p/2, xal_t21_push_nodes/3, xal_t21_scan/4, xal_t21_parse_work/2, xal_t21_parse_sum/3, xal_t21_parse_op/2, xal_t21_vlin_ok_p/2, xal_t21_vec_form_p/1, xal_t21_vec_len_of/1, xal_t21_vec_type_ok_p/1, xal_t21_vec_push_types/2, xal_t21_rec_fields_ok_p/1, xal_t21_marker_str/0, xal_t21_desc_str_p/1, xal_t21_types_need_p/2, xal_t21_where_types/2, xal_t21_def_types/2, xal_t21_tmethods_types/2, xal_t21_binds_types/2, xal_t21_data_types/3, xal_t21_defs_links_types/3, xal_t21_meta_form_types/1, xal_t21_meta_needs_marker_p/1, xal_t21_stub_needs_marker_p/1, xal_t21_metas_need_marker_p/1, xal_t21_sigs_need_marker_p/1, xal_t21_types_valid_p/2, xal_t21_metas_vlin_ok_p/1, xal_t21_iface_ok_p/2, xal_t21_producer_status/1, xal_t21_status_map/3, xal_t21_missing_err/1, xal_t21_chk_producer/2, xal_t21_chk_producer_ctx/2, xal_t21_producer_has_marker_p/2, xal_t21_group_sigs/4, xal_t21_emit_groups/5, xal_t21_meta_text_for/2, xal_t21_text_of/4, xal_t21_st_grammar/0, xal_t21_st_all_stubs_p/2, xal_t21_st_err_has_p/2, xal_t21_st_provenance/0, xal_run_self_test_t21/0]).
+-export([xal_t21_vec_head_p/1, xal_t21_lenvec_head_p/1, xal_t21_int_lit_p/1, xal_t21_in_bound_p/2, xal_t21_prim_type_p/1, xal_t21_len_sym_name/1, xal_t21_insert/4, xal_t21_insert_all/2, xal_t21_scale_terms/3, xal_t21_work_add/2, xal_t21_work_scale/2, xal_t21_coeffs_in_bound_p/2, xal_t21_push_nodes/3, xal_t21_scan/4, xal_t21_parse_work/2, xal_t21_parse_sum/3, xal_t21_parse_op/2, xal_t21_vlin_ok_p/2, xal_t21_vec_form_p/1, xal_t21_vec_len_of/1, xal_t21_vec_type_ok_p/1, xal_t21_vec_push_types/2, xal_t21_rec_fields_ok_p/1, xal_t21_marker_str/0, xal_t21_desc_str_p/1, xal_t21_types_need_p/2, xal_t21_where_types/2, xal_t21_def_types/2, xal_t21_tmethods_types/2, xal_t21_binds_types/2, xal_t21_data_types/3, xal_t21_defs_links_types/3, xal_t21_meta_form_types/1, xal_t21_meta_needs_marker_p/1, xal_t21_stub_needs_marker_p/1, xal_t21_metas_need_marker_p/1, xal_t21_sigs_need_marker_p/1, xal_t21_types_valid_p/2, xal_t21_metas_vlin_ok_p/1, xal_t21_iface_ok_p/2, xal_t21_st_grammar/0, xal_t21_st_nt_xif/1, xal_t21_st_all_stubs_p/2, xal_t21_st_err_has_p/2, xal_t21_st_provenance/0, xal_run_self_test_t21/0]).
 
 %% Recognizes parameterized `vec` heads (bare, `!` unique, `&` borrowed) whose 3-element form carries a length slot.
 % -spec xal_t21_vec_head_p(string()) -> boolean().
@@ -612,7 +612,7 @@ xal_t21_defs_links_types(Defs, Links, Acc) ->
         end
     end.
 
-%% Extracts the type-position worklist of a parsed XIF1 metadata record `f`.
+%% Extracts the type-position worklist of a parsed XIF1 metadata record `f` (a `__xa_newtype_meta` contributes its base type).
 xal_t21_meta_form_types(F) ->
     H = string:lowercase(al_str(al_car(F))),
     Ml = xal_list_len(F),
@@ -696,7 +696,13 @@ xal_t21_meta_form_types(F) ->
                                         end,
                                         nil
                                     );
-                                    false -> nil
+                                    false -> case (H =:= "__xa_newtype_meta") of
+                                        true -> case (Ml >= 5) of
+                                            true -> [al_nth(4, F)];
+                                            false -> nil
+                                        end;
+                                        false -> nil
+                                    end
                                 end
                             end
                         end
@@ -857,149 +863,6 @@ xal_t21_iface_ok_p(Metas, Sigs) ->
         false -> nil
     end.
 
-%% Classifies one producer interface record: `2` (has `t21` marker), `1` (valid without `t21`), or `-1` (missing `t21`).
-% -spec xal_t21_producer_status(list()) -> integer().
-xal_t21_producer_status(Rec) ->
-    Metas = al_at(Rec, 1),
-    Sigs = al_at(Rec, 2),
-    case al_truthy(xal_t15_member_p(xal_t21_marker_str(), Metas)) of
-        true -> 2;
-        false -> case (al_truthy(xal_t21_metas_need_marker_p(Metas)) orelse
-            al_truthy(xal_t21_sigs_need_marker_p(Sigs))) of
-            true -> -1;
-            false -> 1
-        end
-    end.
-
-%% Builds the per-producer Wave-T21 status cache (`idx -> 1|2|-1`) stored in `ictx` slot 6.
-% -spec xal_t21_status_map(xal_idxvecmap(), xal_intlist(), xal_idxintmap()) -> xal_idxintmap().
-xal_t21_status_map(Imap, Ks, Acc) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> Acc;
-        false ->
-            U = al_car(Ks),
-            Rec = maps:get(U, Imap, nil),
-            xal_t21_status_map(
-                Imap,
-                al_cdr(Ks),
-                al_put(Acc, U, case al_truthy(Rec) of
-                    true -> xal_t21_producer_status(Rec);
-                    false -> 1
-                end)
-            )
-    end.
-
-%% Formats the exact Section 7.1 missing-marker diagnostic for producer unit `u`.
-% -spec xal_t21_missing_err(integer()) -> string().
-xal_t21_missing_err(U) ->
-    ("cross-unit interface of " ++ al_str(U) ++ " uses Wave-T21 records without the t21 marker").
-
-%% Validates producer `u` directly against `imap` before flattening metadata, raising on a missing `t21` marker.
-% -spec xal_t21_chk_producer(integer(), xal_idxvecmap()) -> boolean().
-xal_t21_chk_producer(U, Imap) ->
-    Rec = maps:get(U, Imap, nil),
-    case (al_truthy(Rec) andalso (xal_t21_producer_status(Rec) =:= -1)) of
-        true -> error(xal_t21_missing_err(U));
-        false -> true
-    end.
-
-%% Validates producer `u` using the cached status map in `ictx` slot 6 (or `imap`), raising on a missing `t21` marker.
-% -spec xal_t21_chk_producer_ctx(integer(), list()) -> boolean().
-xal_t21_chk_producer_ctx(U, Ictx) ->
-    Stmap = al_vec_get_or(Ictx, 6, nil),
-    case (Stmap =:= nil orelse Stmap =:= []) of
-        true -> xal_t21_chk_producer(U, al_at(Ictx, 0));
-        false -> case (al_map_get_or(Stmap, U, 1) =:= -1) of
-            true -> error(xal_t21_missing_err(U));
-            false -> true
-        end
-    end.
-
-%% True when producer `u`'s interface carries `(__xa_xif_feat "t21")`.
-% -spec xal_t21_producer_has_marker_p(integer(), list()) -> boolean().
-xal_t21_producer_has_marker_p(U, Ictx) ->
-    Stmap = al_vec_get_or(Ictx, 6, nil),
-    case (Stmap =:= nil orelse Stmap =:= []) of
-        true ->
-            Rec = maps:get(U, al_at(Ictx, 0), nil),
-            case (not (Rec =:= nil orelse Rec =:= [])) of
-                true ->
-                    xal_t15_member_p(xal_t21_marker_str(), al_at(Rec, 1));
-                false -> nil
-            end;
-        false -> (al_map_get_or(Stmap, U, 1) =:= 2)
-    end.
-
-%% Partitions sorted signature names by their producing unit index, adding every signature producer to `pset`.
-% -spec xal_t21_group_sigs(xal_strlist(), xal_vecmap(), xal_idxset(), #{integer() => xal_strlist()}) -> any().
-xal_t21_group_sigs(Snames, Smap, Pset, Psigs) ->
-    case (Snames =:= nil orelse Snames =:= []) of
-        true -> al_cons(Pset, Psigs);
-        false ->
-            Nm = al_car(Snames),
-            Rec = maps:get(Nm, Smap, nil),
-            U = al_at(Rec, 0),
-            xal_t21_group_sigs(
-                al_cdr(Snames),
-                Smap,
-                al_put(Pset, U, true),
-                al_put(Psigs, U, al_cons(Nm, al_map_get_or(Psigs, U, nil)))
-            )
-    end.
-
-%% Emits `(xif-unit <idx> <t21-p>)` followed by that producer's metadata and sorted signatures for each producer in `pids`.
-% -spec xal_t21_emit_groups(xal_intlist(), xal_idxset(), #{integer() => xal_strlist()}, list(), xal_strlist()) -> xal_strlist().
-xal_t21_emit_groups(Pids, Mset, Psigs, Ictx, Acc) ->
-    case (Pids =:= nil orelse Pids =:= []) of
-        true -> Acc;
-        false ->
-            U = al_car(Pids),
-            _Chk = xal_t21_chk_producer_ctx(U, Ictx),
-            Imap = al_at(Ictx, 0),
-            Smap = al_at(Ictx, 2),
-            UmRev = case maps:is_key(U, Mset) of
-                true -> xal_xif_meta_items_one(al_at(maps:get(U, Imap, nil), 1), nil);
-                false -> nil
-            end,
-            UsRev = xal_xif_sig_items(lists:reverse(al_map_get_or(Psigs, U, nil)), Smap, nil),
-            case ((UmRev =:= nil orelse UmRev =:= []) andalso (UsRev =:= nil orelse UsRev =:= [])) of
-                true -> xal_t21_emit_groups(al_cdr(Pids), Mset, Psigs, Ictx, Acc);
-                false ->
-                    Hdr = ("(xif-unit " ++ al_str(U) ++ case al_truthy(xal_t21_producer_has_marker_p(U, Ictx)) of
-    true -> " t)\n";
-    false -> " nil)\n"
-end),
-                    xal_t21_emit_groups(al_cdr(Pids), Mset, Psigs, Ictx, (UsRev ++ (UmRev ++ al_cons(Hdr, Acc))))
-            end
-    end.
-
-%% Shared producer-grouped serializer for `xal-xif-meta-text-for` (phase-2 metadata imports; pins stay outside groups).
-% -spec xal_t21_meta_text_for(xal_idxset(), list()) -> string().
-xal_t21_meta_text_for(Mods, Ictx) ->
-    Pids = xal_xif_sort_fx(maps:keys(Mods)),
-    Items = case (Pids =:= nil orelse Pids =:= []) of
-        true -> nil;
-        false -> xal_t21_emit_groups(Pids, Mods, #{}, Ictx, nil)
-    end,
-    case (Items =:= nil orelse Items =:= []) of
-        true -> "";
-        false -> bytes_concat(al_cons("(", (lists:reverse(Items) ++ [")\n"])))
-    end.
-
-%% Shared producer-grouped serializer for `xal-xif-text-of` (both metadata and signatures grouped per producer; `xif-ustd` outside).
-% -spec xal_t21_text_of(xal_idxset(), xal_strlist(), xal_strlist(), list()) -> string().
-xal_t21_text_of(Mods, Snames, UItems, Ictx) ->
-    Sg = xal_t21_group_sigs(Snames, al_at(Ictx, 2), Mods, #{}),
-    Pids = xal_xif_sort_fx(maps:keys(al_car(Sg))),
-    GItems = case (Pids =:= nil orelse Pids =:= []) of
-        true -> nil;
-        false -> xal_t21_emit_groups(Pids, Mods, al_cdr(Sg), Ictx, nil)
-    end,
-    case ((GItems =:= nil orelse GItems =:= []) andalso (UItems =:= nil orelse UItems =:= [])) of
-        true -> "";
-        false -> bytes_concat(al_cons("(", (lists:reverse(GItems) ++ (lists:reverse(UItems) ++ [")\n"]))))
-    end.
-
 %% Verifies linear-length grammar, budgets, canonical bounds, record C9 rejection, and `t21` marker validation.
 % -spec xal_t21_st_grammar() -> string() | nil.
 xal_t21_st_grammar() ->
@@ -1029,10 +892,19 @@ xal_t21_st_grammar() ->
             true -> "Self-test failed: XIF1 rejected a valid Pillar C linear-length stub";
             false -> case (not al_truthy(xal_t21_st_all_stubs_p(BadStubs, nil))) of
                 true -> "Self-test failed: XIF1 accepted an invalid Pillar C linear-length stub";
-                false -> nil
+                false -> case (not (al_null(xal_err_of(xal_xif_parse(xal_t21_st_nt_xif("(+ 2 3)")))) andalso
+                    al_truthy(xal_err_of(xal_xif_parse(xal_t21_st_nt_xif("(* 1048576 (* 2 3))")))))) of
+                    true -> "Self-test failed: XIF1 newtype base type skipped Pillar C linear-length validation";
+                    false -> nil
+                end
             end
         end
     end.
+
+%% One-newtype XIF1 interface (marker plus a `__xa_newtype_meta` whose base is `(vec i64 <len>)`).
+% -spec xal_t21_st_nt_xif(string()) -> string().
+xal_t21_st_nt_xif(LenSrc) ->
+    ("XIF1\nT big\nM (__xa_xif_feat \"t21\")\nM (__xa_newtype_meta \"big\" 0 () (vec i64 " ++ LenSrc ++ ") \"val\" nil)\n").
 
 %% Checks that every stub in `xs` matches expected validity `want`.
 % -spec xal_t21_st_all_stubs_p(xal_strlist(), boolean()) -> boolean().
@@ -1104,7 +976,7 @@ xal_t21_st_provenance() ->
     ErrBadAb = al_try(fun() -> xal_xif_text_for(2, CbinBad, "", "", IctxBadAb) end),
     ErrBadBa = al_try(fun() -> xal_xif_text_for(2, CbinBad, "", "", IctxBadBa) end),
     ErrMBad = al_try(fun() -> xal_xif_meta_text_for(1, CbinM, "", "", IctxMBad) end),
-    ErrMiBad = al_try(fun() -> xal_xif_meta_items([0], ImapMBad, nil) end),
+    ErrMiBad = al_try(fun() -> xal_xif_meta_items([0], IctxMBad, nil) end),
     ErrSelBad = al_try(fun() -> xal_xif_add_sig("grow2", 2, IctxBadAb, #{}) end),
     case al_truthy(xal_err_of(xal_xif_parse(XifOk))) of
         true -> "Self-test failed: XIF1 rejected valid Pillar C interface with t21 marker";
@@ -1175,22 +1047,6 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
-
-al_map_get_or(M, K, D) when is_map(M) ->
-    case maps:find(K, M) of
-        {ok, V} -> V;
-        error -> D
-    end;
-al_map_get_or(_, _, _) -> erlang:error(badarg).
-
-al_vec_get_or({al_vec, L}, I, D) when is_integer(I) ->
-    Len = length(L),
-    K = case I < 0 of true -> Len + I; false -> I end,
-    case K >= 0 andalso K < Len of
-        true -> lists:nth(K + 1, L);
-        false -> D
-    end;
-al_vec_get_or(_, _, _) -> erlang:error(badarg).
 
 al_try_parse_lisp(S) when is_list(S) -> alien_rt:try_parse_lisp(S);
 al_try_parse_lisp(_) -> erlang:error(badarg).

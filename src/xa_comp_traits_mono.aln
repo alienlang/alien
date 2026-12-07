@@ -1766,12 +1766,15 @@
          (xa-mac-seed-metas-loop (cdr ms) seed-mods (xa-mac-seed-data-meta-vis f seed-mods stbl) (xa-str-list-to-avl (xa-mac-meta-tparams f) alltp)))
         ((and (pairp f) (equal (car f) '__xa_data_base))
          (xa-mac-seed-metas-loop (cdr ms) seed-mods (xa-avl-put (cat "__data_base_pin:" (string-downcase (nth 1 f))) (nth 2 f) stbl) alltp))
+        ((xa-nt-meta-form-p f)
+         (xa-mac-seed-metas-loop (cdr ms) seed-mods (xa-avl-put (cat "__typ_decl:" (nth 1 f)) (list nil (nth 2 f) (nth 3 f)) stbl)
+           (xa-str-list-to-avl (xa-nt-plain-tps (nth 3 f) nil) alltp)))
         (t (xa-mac-seed-metas-loop (cdr ms) seed-mods stbl alltp))))))
 
 ;; Populates an initial macro table and `__all_tparams` set from cross-module interface metadata forms. A linker
 ;; `(__xa_data_base "name" base)` pin records the whole-program tag base the unit's own `data name` must take.
 (def xa-mac-seed-metas (ms stbl alltp)
-  (xa-mac-seed-metas-loop ms (xa-mod-ifm-mods ms nil) stbl alltp))
+  (xa-nt-collect-bases ms (xa-mac-seed-metas-loop ms (xa-mod-ifm-mods ms nil) stbl alltp)))
 
 ;; Runs macro expansion seeded with sibling-module `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta` interfaces for
 ;; incremental `.xao` builds.
@@ -1787,7 +1790,7 @@
     ((and (null ifm) (null tgen)) (xa-tgx-expand-plain forms0 privmap plan-p))
     ((and (null (xa-mac-top-needs-p forms0)) (null (xa-ta-has-alias-p forms0 ifm))
        (null (xa-tr-needs-p forms0)) (null (xa-tr-ifm-needs-p ifm)) (null tgen))
-     (cons forms0 nil))
+     (cons (xa-nt-rw-forms forms0 (xa-mac-seed-metas ifm nil nil)) nil))
     (t
      (let* ((pre (xa-expand-seeded-pre-b forms0 ifm (not (null tgen))))
             (res0 (car pre))
@@ -1806,8 +1809,8 @@
          (seed (xa-mac-seed-metas ifm nil nil))
          (alltp (let ((h (xa-avl-get "__all_tparams" seed))) (if (null h) nil (cdr h))))
          (st1 (xa-mac-collect-hdrs forms seed alltp))
-         (stbl (xa-trat-mac-assoc-map pa (xa-mac-collect-bodies forms st1))))
-    (cons (xa-mac-expand-top-loop forms stbl (cons 1 (xa-mac-used-names forms nil)) nil) pa)))
+         (stbl (xa-trat-mac-assoc-map pa (xa-nt-collect-bodies forms (xa-nt-collect-bases forms st1)))))
+    (cons (xa-mac-expand-top-loop (xa-nt-rw-forms forms stbl) stbl (cons 1 (xa-mac-used-names forms nil)) nil) pa)))
 
 ;; Reserved stdlib names: a program may define xa-std-* only when it carries the
 ;; complete genuine stdlib itself (the compiler compiling its own sources).
@@ -2522,7 +2525,7 @@
               (f2 (xa-fe-flag-set f1 1 (and (equal (fxand f1 1) 0) (xa-nvl-has-vec args)))))
          (xa-fe-scan-loop rem f2))))
     ((and istop (or (equal hn "defstruct") (equal hn "struct") (equal hn "data") (equal hn "type")))
-     (let* ((_dok (xa-chk-decl-loop (xa-chk-push-list args nil)))
+     (let* ((_dok (xa-chk-decl-loop (xa-chk-push-list (xa-nt-decl-args hn args) nil)))
             (f1 (xa-fe-flag-set flags 4 t))
             (f2 (xa-fe-flag-set f1 1 (and (equal (fxand f1 1) 0) (xa-nvl-has-vec args)))))
        (xa-fe-scan-loop rem f2)))

@@ -4335,7 +4335,9 @@ pub fn xae_t12_mod_rw_rtype(texpr: Val, tpset: Val, env: Val, lex: Val) -> Val {
 /// p)))` became the module helper `m/lim`, and `(vec (i64 p (pos-p p)))` called a top-level `pos-p` instead of the
 /// module's own. Mirrors the compiler's `xa-mod-rw-type-lex`.
 pub fn xae_mod_rw_type_lex(texpr: Val, tpset: Val, env: Val, lex: Val) -> Val {
-    if al_truthy(&(xae_t12_wrap_type_p(texpr))) {
+    if al_truthy(&(xae_t21a_ntbase_p(texpr))) {
+        vec![xae_t21a_ntbase_tag, xae_mod_rw_type_lex(head(tail(texpr)), tpset, env, lex)]
+    } else if al_truthy(&(xae_t12_wrap_type_p(texpr))) {
         cons(head(texpr), xae_mod_rw_wrap_types(tail(texpr), tpset, env, lex, None))
     } else if al_truthy(&(xae_t15_record_form_p(texpr))) {
         xae_t15_mod_rw_record(texpr, tpset, env, lex)

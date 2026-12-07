@@ -2185,7 +2185,9 @@ func xaTypeFbipBaseP(s any) any {
 
 // Predicate testing whether a type symbol or string carries the `!` uniqueness-ownership prefix.
 func xaTypeIsUniqueP(typ any) any {
-	if (symbolp(typ) || stringp(typ)) {
+	if alTruthy(xaNtNtuP(typ)) {
+		return true
+	} else if (symbolp(typ) || stringp(typ)) {
 		s := func() any { if stringp(typ) { return typ }; return alStr(typ) }()
 		return ((alLen(s) > 0) && alEqual(alAt(s, 0), 33))
 	} else if (pairp(typ) && symbolp(alHead(typ))) {
@@ -2198,7 +2200,9 @@ func xaTypeIsUniqueP(typ any) any {
 
 // Strips the `!` prefix and enforces that only FBIP-capable container types carry uniqueness annotations.
 func xaTypeUniqueBase(typ any) any {
-	if (symbolp(typ) || stringp(typ)) {
+	if alTruthy(xaNtNtuP(typ)) {
+		return xaTypeUniqueBase(nth(2, typ))
+	} else if (symbolp(typ) || stringp(typ)) {
 		s := func() any { if stringp(typ) { return typ }; return alStr(typ) }()
 		base := func() any { if (alLen(s) > 1) { return stringDowncase(alSub(s, 1, alLen(s))) }; return "" }()
 		if alTruthy(xaTypeFbipBaseP(base)) {
@@ -2957,7 +2961,16 @@ func xaIsTypeExprLoop(stk any, stbl any, isstypes any, tpset any, allow_alltp an
 		expr := alHead(alHead(stk))
 		intarg := alTail(alHead(stk))
 		rem := alTail(stk)
-		if ((intarg == nil) && alTruthy(xaBorTypeP(expr))) {
+		if ((intarg == nil) && (alTruthy(xaNtNtuP(expr)) || alTruthy(xaNtMarkerP(expr)))) {
+			return xaIsTypeExprLoop(
+				alCons(alCons(nth(1, expr), nil), rem),
+				stbl,
+				isstypes,
+				tpset,
+				allow_alltp,
+				strict,
+			)
+		} else if ((intarg == nil) && alTruthy(xaBorTypeP(expr))) {
 			return xaIsTypeExprLoop(
 				alCons(alCons(xaBorErase(expr), nil), rem),
 				stbl,
@@ -3298,7 +3311,21 @@ func xaNormTypeValidateApp(expr any, intarg any, rem any, stbl any, isstypes any
 	args := alTail(expr)
 	td := xaLookupTdeclInfo(hs, stbl, isstypes)
 	got := xaListLen(args)
-	if alTruthy(xaBorTypeP(expr)) {
+	if alEqual(hs, "__xa_ntbase") {
+		return xaNormTypeValidateCore(
+			alCons(alCons(alHead(args), nil), rem),
+			stbl,
+			isstypes,
+			tpset,
+			allow_alltp,
+			partial,
+			pending,
+		)
+	} else if (alTruthy(intarg) && alTruthy(xaStrIn(hs, "__xa_ntu", "__xa_ntb"))) {
+		panic(func() any { if alEqual(hs, "__xa_ntb") { return xaBorPosMsg() }; return "Type error: uniqueness annotation ! is only allowed at top level" }())
+	} else if alTruthy(xaStrIn(hs, "__xa_ntu", "__xa_ntb")) {
+		return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
+	} else if alTruthy(xaBorTypeP(expr)) {
 		_bb := func() any { if alTruthy(intarg) { return func() any { panic(xaBorPosMsg()) }() }; return xaBorBase(expr) }()
 		return xaNormTypeValidateCore(
 			alCons(alCons(xaBorErase(expr), nil), rem),
@@ -3686,6 +3713,12 @@ func xaNormTypeIn(typ any, stbl any, isstypes any, tpset any, allow_alltp any) a
 		return 0
 	} else if (alEqual(typ, 0) || alEqual(typ, 1)) {
 		return typ
+	} else if alTruthy(xaNtMarkerP(typ)) {
+		return xaNormTypeIn(nth(1, typ), stbl, isstypes, tpset, allow_alltp)
+	} else if (alTruthy(xaNtNtuP(typ)) || alTruthy(xaNtNtbP(typ))) {
+		return xaNormTypeIn(nth(1, typ), stbl, isstypes, tpset, allow_alltp)
+	} else if (!(xaNtCodeOfRaw(typ, stbl) == nil)) {
+		return xaNtNormCode(typ, stbl)
 	} else if alTruthy(xaBorTypeP(typ)) {
 		return xaNormTypeIn(xaBorErase(typ), stbl, isstypes, tpset, allow_alltp)
 	} else if (!(xaVecnParse(typ) == nil)) {
@@ -3815,6 +3848,8 @@ func xaTypName(typ any) any {
 		return "any"
 	} else if alEqual(typ, 1) {
 		return "i64"
+	} else if alTruthy(xaNtCodeP(typ)) {
+		return xaNtCodeName(typ)
 	} else if stringp(typ) {
 		if alTruthy(xaSymLitP(typ)) {
 			return xaSymDisp(typ)
@@ -4016,7 +4051,8 @@ func xaTypStructNf(sname any, mod any) any {
 func xaTypAllF64FieldsLoop(ftypes any, cnt any) any {
 	if (ftypes == nil) {
 		return ((cnt > 0) && (cnt <= 6))
-	} else if alEqual(alHead(ftypes), "f64") {
+	} else if (alEqual(alHead(ftypes), "f64") ||
+		(alTruthy(xaNtCodeP(alHead(ftypes))) && alEqual(xaNtCodeCls(alHead(ftypes)), "f"))) {
 		if (cnt >= 6) {
 			return nil
 		} else {
@@ -4073,7 +4109,9 @@ func xaTypStructAllF64P(st any, mod any) any {
 func xaTypAllI64FieldsLoop(ftypes any, cnt any) any {
 	if (ftypes == nil) {
 		return ((cnt > 0) && (cnt <= 6))
-	} else if (alEqual(alHead(ftypes), 1) || alEqual(alHead(ftypes), "i64")) {
+	} else if (alEqual(alHead(ftypes), 1) ||
+		alEqual(alHead(ftypes), "i64") ||
+		(alTruthy(xaNtCodeP(alHead(ftypes))) && alEqual(xaNtCodeCls(alHead(ftypes)), "i"))) {
 		if (cnt >= 6) {
 			return nil
 		} else {

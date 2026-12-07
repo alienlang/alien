@@ -1595,7 +1595,7 @@ export function xaTrmpFieldTys(fs: unknown, tvs: unknown, adt: unknown, ctx: unk
   } else {
     const f = head(fs);
     return xaTrmpFieldTys(tail(fs), tvs, adt, ctx, cons(
-      ((pairp(f) && pairp(tail(f)) && ((adt === null) || (xaTrmpFieldTyHeadP(head(f), ctx) === null))) ? xaTrExpTy(nth(1n, f), tvs, ctx) : ((pairp(f) && pairp(tail(f))) ? xaTrExpTy(f, tvs, ctx) : ((al_truthy(adt) &&
+      ((pairp(f) && pairp(tail(f)) && ((adt === null) || (xaTrmpFieldTyHeadP(head(f), ctx) === null))) ? xaTrExpTy(xaNtStripMarker(nth(1n, f)), tvs, ctx) : ((pairp(f) && pairp(tail(f))) ? xaTrExpTy(f, tvs, ctx) : ((al_truthy(adt) &&
         symbolp(f) &&
         (!(f === null)) &&
         (al_truthy(xaPrimTypeNameP(stringDowncase(al_str(f)))) ||

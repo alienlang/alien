@@ -212,7 +212,11 @@ pub fn xae_eval_let_bnds_d(bnds: Val, lenv: Val, genv: Val, d: i64, body_env: Xa
     } else if pairp(bnds) {
         let b = head(bnds);
         let vsym = if (pairp(b) && pairp(tail(b)) && tail(tail(b)).is_none()) {
-            (if symbolp(head(b)) { head(b) } else { xae_extract_bind_lhs(head(b)) })
+            if symbolp(head(b)) {
+                head(b)
+            } else {
+                xae_t21a_extract_bind_lhs(head(b), xae_genv_structs(genv))
+            }
         } else {
             None
         };
@@ -249,7 +253,7 @@ pub fn xae_eval_letstar_bnds_d(bnds: Val, lenv: Val, genv: Val, d: i64) -> Val {
         let b = head(bnds);
         if (pairp(b) && pairp(tail(b)) && tail(tail(b)).is_none()) {
             let lhs = head(b);
-            let vsym = (if symbolp(lhs) { lhs } else { xae_extract_bind_lhs(lhs) });
+            let vsym = (if symbolp(lhs) { lhs } else { xae_t21a_extract_bind_lhs(lhs, xae_genv_structs(genv)) });
             if (!vsym.is_none()) {
                 let (v, ng0) = xae_eval_nt_d(head(tail(b)), lenv, genv, d);
                 let nlenv = cons(cons(vsym, v), lenv);

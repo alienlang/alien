@@ -4601,6 +4601,7 @@ func xanThreadBadHeadP(hn any) any {
 		alEqual(hn, "defun-local") ||
 		alEqual(hn, "struct") ||
 		alEqual(hn, "defstruct") ||
+		alEqual(hn, "newtype") ||
 		alEqual(hn, "data") ||
 		alEqual(hn, "module") ||
 		alEqual(hn, "import") ||

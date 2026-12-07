@@ -2035,6 +2035,15 @@ func xanVcEvalAppB(hd any, args any, alen any, expr any, env any, st any, genv a
 			(ar(xanVcEvalArgsTyped(args, pkinds, env, st, genv)))(),
 			xanVcEvalFnCall(hd, ar, genv, expK, nil),
 		)
+	} else if ((alen == 1) && (!(xanT21aNomPredTarget(hd, xanGeSmap(genv), xanGeDmap(genv)) == nil))) {
+		return xanT21aEvalNomPred(
+			xanT21aNomPredTarget(hd, xanGeSmap(genv), xanGeDmap(genv)),
+			hd,
+			args,
+			env,
+			st,
+			genv,
+		)
 	} else {
 		return alCons(nil, alCat("Unsupported or unmodeled op in verified contract/body: (", alStr(hd), " ...)"))
 	}

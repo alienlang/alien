@@ -789,36 +789,39 @@ pub fn xaf_thread_bad_head_p(hn: Val) -> Val {
                                                                                                                                 (
                                                                                                                                     (hn == "data") ||
                                                                                                                                     (
-                                                                                                                                        (hn == "module") ||
+                                                                                                                                        (hn == "newtype") ||
                                                                                                                                         (
-                                                                                                                                            (hn == "trait") ||
+                                                                                                                                            (hn == "module") ||
                                                                                                                                             (
-                                                                                                                                                (hn == "impl") ||
+                                                                                                                                                (hn == "trait") ||
                                                                                                                                                 (
-                                                                                                                                                    (hn == "import") ||
+                                                                                                                                                    (hn == "impl") ||
                                                                                                                                                     (
-                                                                                                                                                        (hn == "export") ||
+                                                                                                                                                        (hn == "import") ||
                                                                                                                                                         (
-                                                                                                                                                            (hn == "extern-c") ||
+                                                                                                                                                            (hn == "export") ||
                                                                                                                                                             (
-                                                                                                                                                                (hn == "export-c") ||
+                                                                                                                                                                (hn == "extern-c") ||
                                                                                                                                                                 (
-                                                                                                                                                                    (hn == "ffi-callback") ||
+                                                                                                                                                                    (hn == "export-c") ||
                                                                                                                                                                     (
-                                                                                                                                                                        (hn == "c-fn") ||
+                                                                                                                                                                        (hn == "ffi-callback") ||
                                                                                                                                                                         (
-                                                                                                                                                                            (hn == "setq") ||
+                                                                                                                                                                            (hn == "c-fn") ||
                                                                                                                                                                             (
-                                                                                                                                                                                (hn == "defvar") ||
+                                                                                                                                                                                (hn == "setq") ||
                                                                                                                                                                                 (
-                                                                                                                                                                                    (hn == "while") ||
+                                                                                                                                                                                    (hn == "defvar") ||
                                                                                                                                                                                     (
-                                                                                                                                                                                        (hn == "with-arena") ||
+                                                                                                                                                                                        (hn == "while") ||
                                                                                                                                                                                         (
-                                                                                                                                                                                            (hn == "catch-return") ||
+                                                                                                                                                                                            (hn == "with-arena") ||
                                                                                                                                                                                             (
-                                                                                                                                                                                                (hn == "return-val") ||
-                                                                                                                                                                                                ((hn == "values") || ((hn == "future") || ((hn == "map") || (hn == "->>"))))
+                                                                                                                                                                                                (hn == "catch-return") ||
+                                                                                                                                                                                                (
+                                                                                                                                                                                                    (hn == "return-val") ||
+                                                                                                                                                                                                    ((hn == "values") || ((hn == "future") || ((hn == "map") || (hn == "->>"))))
+                                                                                                                                                                                                )
                                                                                                                                                                                             )
                                                                                                                                                                                         )
                                                                                                                                                                                     )
@@ -1253,7 +1256,8 @@ pub fn xaf_collect_scope_types(items: Val, owner: Val, acc: Val) -> Val {
                 } else {
                     map_put(acc, tname, vec![xaf_type_hdr_tparams(hdr_nd), xaf_item_node(nth(2, xs)), owner, tname])
                 })
-            } else if (((hn == "struct") || (hn == "defstruct") || (hn == "data")) && pairp(tail(xs))) {
+            } else if (((hn == "struct") || (hn == "defstruct") || (hn == "data") || (hn == "newtype")) &&
+                pairp(tail(xs))) {
                 let hdr_nd = xaf_item_node(head(tail(xs)));
                 let sname = xaf_type_hdr_name(hdr_nd);
                 let tag = if (al_eq(al_at(hdr_nd, 0), sym("list")) &&
@@ -1433,6 +1437,7 @@ pub fn xaf_collect_evars_items(items: Val, acc: Val) -> Val {
                     (hn == "struct") ||
                     (hn == "defstruct") ||
                     (hn == "data") ||
+                    (hn == "newtype") ||
                     (hn == "def") ||
                     (hn == "def-") ||
                     (hn == "defun") ||

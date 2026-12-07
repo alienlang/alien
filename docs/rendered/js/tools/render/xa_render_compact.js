@@ -572,6 +572,8 @@ function xarCompactTopFormCtxB(f, topBound, stbl, modCtx) {
       (flen >= 3n) &&
       (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f)))))))) {
       return f;
+    } else if (al_truthy(xarT21aNewtypeFormP(f))) {
+      return f;
     } else if (al_truthy(xarStrEq2(hn, "export", "import"))) {
       return f;
     } else if ((al_equal(hn, "module") && (flen >= 2n) && symbolp(head(tail(f))))) {
@@ -1281,6 +1283,8 @@ function xarCsCollectTopfnsLoop(forms, acc) {
           const a2 = xarCsAddStructFields(sn, fnames, a1);
           return xarCsCollectTopfnsLoop(rem, a2);
         }
+      } else if (al_truthy(xarT21aNewtypeFormP(f))) {
+        return xarCsCollectTopfnsLoop(rem, xarT21aCompactAddTopfns(f, acc));
       } else if ((al_eq(head(f), sym("data")) && pairp(tail(f)))) {
         const [_dsym, draw, _tps] = xarSplitTypeHdr(head(tail(f)));
         if ((al_len(draw) === 0n)) {

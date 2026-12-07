@@ -1,0 +1,4 @@
+;; regress: modes=notc
+;; (n-with-f u e) guards its operand under --no-typecheck.
+(newtype Meters f64)
+(def main () (meters-with-val "not-a-number" 1.5))

@@ -947,8 +947,8 @@ def xa_mod_rw_type_list(xs, tpset, env, kstk):
 def xa_mod_rw_type_eval(texpr, tpset, env, kstk):
     if symbolp(texpr):
         s = str(texpr)
-        if ((al_len(s) > 0) and al_equal(al_at(s, 0), 33)):
-            return xa_mod_rw_type_cont(texpr, tpset, env, kstk)
+        if ((al_len(s) > 1) and (al_equal(al_at(s, 0), 33) or al_equal(al_at(s, 0), 38))):
+            return xa_mod_rw_type_cont(xa_nt_mod_rw_prefixed(texpr, tpset, env), tpset, env, kstk)
         else:
             return xa_mod_rw_type_cont(xa_mod_rw_sym(texpr, tpset, True, env), tpset, env, kstk)
     elif (pairp(texpr) and

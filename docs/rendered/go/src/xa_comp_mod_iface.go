@@ -396,7 +396,7 @@ func xaAirXaoX64CompilePar(funcs any, modData any, fnLblMap any, dataMap any, cm
 // !caps: (!jit !io !try)
 func xaCompileXaoAirX64CoreFmt(forms0 any, objid any, extalist any, forcehooks any, ifitems any, xao7P any, xmeP any) any {
 	ifm := xaXifPickItemMetas(ifitems, nil)
-	unit := func() any { if alTruthy(xmeP) { return xaModXaoPrivmeta(forms0) }; return alCons(forms0, nil) }()
+	unit := xaNtUnit(forms0, xmeP)
 	mforms := xaExpandProgramIf(alHead(unit), ifm)
 	privmap := xaModUnitPrivmap(alHead(unit), ifm, alTail(unit))
 	_pchk := xaCheckPureSyntax(mforms)
@@ -1490,7 +1490,7 @@ func xaXifCanonVlinRawvars(rvs any, acc any) any {
 	}
 }
 
-// Canonicalizes compound linear lengths in published `__xa_type_meta`, `__xa_struct_meta`, and `__xa_data_meta` records.
+// Canonicalizes compound linear lengths in published `__xa_type_meta`, `__xa_struct_meta`, `__xa_data_meta` and `__xa_newtype_meta` records.
 func xaXifCanonVlinMetas(ms any, acc any) any {
 	if (pairp(ms) == nil) {
 		return reverse(acc)
@@ -1537,6 +1537,16 @@ func xaXifCanonVlinMetas(ms any, acc any) any {
 					nth(5, m),
 					xaXifCanonVlinRawvars(nth(6, m), nil),
 				}
+			} else if (alEqual(mh, "__xa_newtype_meta") && alEqual(ml, 7)) {
+				return []any{
+					nth(0, m),
+					nth(1, m),
+					nth(2, m),
+					nth(3, m),
+					xaXifCanonVlinRaw(nth(4, m)),
+					nth(5, m),
+					nth(6, m),
+				}
 			} else {
 				return m
 			}
@@ -1558,7 +1568,8 @@ func xaXifMetasNeedT21P(ms any) any {
 
 // Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, variadic, or generated function definition as `(cons S-line stub-ast)`
 // without validating types against incomplete single-file `stypes`, canonicalizing compound linear lengths into user-facing text.
-func xaXifSigLinePair(f any, stypes any, isgen any) any {
+func xaXifSigLinePair(f0 any, stypes any, isgen any) any {
+	f := xaNteUserSpell(f0)
 	hdr := nth(1, f)
 	isgenfn := pairp(hdr)
 	hdn := xaDefHdrName(hdr)
@@ -1895,7 +1906,7 @@ func xaXaoIfaceWith(forms0 any, extforms any) any {
 	_shape := func() any { if ((extforms == nil) || (pairp(extforms) && (alTail(extforms) == nil))) { return true }; return func() any { panic("Malformed XAO extforms") }() }()
 	rawItems := func() any { if pairp(extforms) { return alHead(extforms) }; return nil }()
 	_ok := xaXaoChkIfitems(rawItems)
-	items := xaXaoDropUnitItems(rawItems, nil)
+	items := xaNteItems(rawItems)
 	_t18 := xaTrefChkItemsT18(items, nil, nil)
 	ifm := xaXifPickItemMetas(items, nil)
 	return xaXaoIfaceCore(forms0, ifm, xaXifPickDbasePins(items, nil), (ifm == nil), nil)
@@ -1948,7 +1959,7 @@ func xaXifUdefsSigTypes(defs any, acc any) any {
 // !caps: (!jit !try)
 func xaXaoIfaceCore(forms0 any, ifm any, pins any, partial any, xmeP any) any {
 	tp0 := func() any { if alTruthy(xmeP) { return xaModXaoPrivmeta(forms0) }; return alCons(forms0, nil) }()
-	forms0b := alHead(tp0)
+	forms0b := xaNtDesugarForms(alHead(tp0))
 	_pgchk := xaUmacChkPrognDefmacroLoop(xaUmacTagForms(forms0b, nil, nil))
 	hasMac := xaUmacHasDefmacroP(forms0b)
 	hasMod := func() any { if alTruthy(hasMac) { return nil }; return xaModHasFormsP(forms0b) }()
@@ -1972,9 +1983,9 @@ func xaXaoIfaceCore(forms0 any, ifm any, pins any, partial any, xmeP any) any {
 	init := func() any { if alTruthy(partial) { return xaAvlPut("__xif_partial_fields", true, nil) }; return nil }()
 	seed := xaMacSeedMetas(xaAppendFast(ifm, pins), init, nil)
 	alltp := alTail(xaAvlGet("__all_tparams", seed))
-	stbl := xaMacCollectBodies(sd, xaMacCollectHdrs(sd, seed, alltp))
+	stbl := xaNtCollectAll(sd, seed, alltp)
 	exp := xaMacExpandTopLoop(sd, stbl, alCons(1, nil), nil)
-	sdmetas := xaXifPick(exp, []any{"__xa_struct_meta", "__xa_data_meta"}, nil)
+	sdmetas := xaXifPick(exp, []any{"__xa_struct_meta", "__xa_data_meta", "__xa_newtype_meta"}, nil)
 	mod1 := xaScanPreMetas(sdmetas, xaCmodNew())
 	tt := xaCmodTyptbl(mod1)
 	stypes := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
@@ -2032,7 +2043,17 @@ func xaXaoIfaceCore(forms0 any, ifm any, pins any, partial any, xmeP any) any {
 			return nil
 		}
 	}()
-	t21p := alOr(nth(2, r2), func() any { return xaXifMetasNeedT21P(metas0) })
+	t21p := alOr(
+		nth(2, r2),
+		func() any {
+			return alOr(
+				xaXifMetasNeedT21P(metas0),
+				func() any {
+					return xaNteIfaceT21P(pubMetas, []any{udefs, gdefs}, xaNteMetaNames(xaAppendFast(sdmetas, ifm), nil))
+				},
+			)
+		},
+	)
 	feat := func() any { if alTruthy(t21p) { return xaAppendFast(feat0, []any{[]any{alSym("__xa_xif_feat"), "t21"}}) }; return feat0 }()
 	metas := xaAppendFast(modMetas, xaAppendFast(pubMetas, xaAppendFast(xaAppendFast(feat, trmetas), tgen)))
 	trigs0 := xaTgxTriggerNames(
@@ -2489,12 +2510,13 @@ func xaXifScanUnit(forms any, objid any, items any, ifm any, privmap any, mod an
 	)
 	_rsv := func() any { if alEqual(objid, "std_") { return true }; return xaXaoChkReservedDefs(xforms) }()
 	aliasMetas := xaAppendFast(ifm, xaTaOwnMetas(mforms, ifm))
+	items_2 := xaNteRwItems(items, ifm)
 	__th_1 := mod
 	__th_2 := xaScanPreMetas(ifm, __th_1)
-	__th_3 := xaXifPreMarkGen(items, aliasMetas, __th_2)
+	__th_3 := xaXifPreMarkGen(items_2, aliasMetas, __th_2)
 	__th_4 := xaScanPreMetas(xforms, __th_3)
 	__th_5 := xaScanTopRaw(xforms, __th_4)
-	__th_6 := xaXifApplySigsLoop(items, aliasMetas, __th_5)
+	__th_6 := xaXifApplySigsLoop(items_2, aliasMetas, __th_5)
 	return xaTgxMarkMod(linked, __th_6)
 }
 

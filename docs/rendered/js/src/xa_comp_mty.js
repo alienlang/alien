@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 85 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 87 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -172,7 +172,9 @@ function xaMtyNomClasses(nm, st0) {
 
 /** Classes a base-type string occupies. */
 function xaMtyBaseClasses(m, st0) {
-  if (al_truthy(xaStrIn(m, "i64", "fixnum"))) {
+  if (al_truthy(xaNtCodeP(m))) {
+    return xaMtyNtClasses(xaNtCodeName(m), st0);
+  } else if (al_truthy(xaStrIn(m, "i64", "fixnum"))) {
     return ["FIX"];
   } else if (al_truthy(xaStrIn(m, "int", "integer"))) {
     return ["FIX", "BIG"];
@@ -207,6 +209,34 @@ function xaMtyBaseClasses(m, st0) {
   }
 }
 
+/** Classes of a newtype member: those of its erased base (a newtype has no runtime identity of its own). */
+function xaMtyNtClasses(n, st0) {
+  const c = xaNteNameCode(n, st0);
+  if (al_equal(c, 0n)) {
+    return ["ANY"];
+  } else if (al_equal(c, 1n)) {
+    return xaMtyBaseClasses("i64", st0);
+  } else if (stringp(c)) {
+    return xaMtyBaseClasses(c, st0);
+  } else {
+    return ["ANY"];
+  }
+}
+
+/** Whether newtype pattern member `n` may accept class `cls`: exactly when its erased base's test does. */
+function xaMtyNtMayP(n, m, cls, cx) {
+  const c = xaNteNameCode(n, nth(1n, cx));
+  if (al_equal(c, 0n)) {
+    return true;
+  } else if (al_equal(c, 1n)) {
+    return xaMtyStrMayP("i64", m, cls, cx);
+  } else if (stringp(c)) {
+    return xaMtyStrMayP(c, m, cls, cx);
+  } else {
+    return true;
+  }
+}
+
 /** Runtime classes of one member; unknown and parametric members are `"ANY"`. */
 function xaMtyClasses(m, st0) {
   if ((m === null)) {
@@ -215,7 +245,9 @@ function xaMtyClasses(m, st0) {
     return xaMtyBaseClasses(m, st0);
   } else if ((pairp(m) && al_equal(head(m), "g"))) {
     const nm = nth(1n, m);
-    if (al_truthy(xaGtrecNameP(nm))) {
+    if ((!(xaNtRep(nm, st0) === null))) {
+      return xaMtyNtClasses(nm, st0);
+    } else if (al_truthy(xaGtrecNameP(nm))) {
       return ["R"];
     } else if (al_equal(nm, "list")) {
       return ["NIL", "PAIR"];
@@ -368,6 +400,10 @@ function xaMtyExactLoop(stk, cx) {
       return xaMtyExactLoop(rem, cx);
     } else if ((pairp(d) && (al_equal(head(d), "?") || al_equal(head(d), "or")))) {
       return xaMtyExactLoop(xaAppendFast(xaMtyMembers(d, nth(0n, cx)), rem), cx);
+    } else if (al_truthy(xaNtCodeP(d))) {
+      return null;
+    } else if ((pairp(d) && al_equal(head(d), "g") && (!(xaNtRep(nth(1n, d), nth(1n, cx)) === null)))) {
+      return null;
     } else if (stringp(d)) {
       if (al_truthy(xaTypIsStructP(d))) {
         const tm = xaSbGetVal((" ?typmeta:" + al_sub(d, 7n, al_len(d))), nth(1n, cx));
@@ -451,7 +487,9 @@ function xaMtyNomMayP(nm, m, cls, cx) {
 
 /** Predicate inclusion for a base-type string member `tm` of a pattern type. */
 function xaMtyStrMayP(tm, m, cls, cx) {
-  if (al_truthy(xaStrIn(tm, "i64", "fixnum"))) {
+  if (al_truthy(xaNtCodeP(tm))) {
+    return xaMtyNtMayP(xaNtCodeName(tm), m, cls, cx);
+  } else if (al_truthy(xaStrIn(tm, "i64", "fixnum"))) {
     return al_equal(cls, "FIX");
   } else if (al_truthy(xaStrIn(tm, "int", "integer"))) {
     return xaStrIn(cls, "FIX", "BIG");
@@ -561,6 +599,8 @@ function xaMtyTmMayP(tm, m, cls, cx) {
       return xaStrIn(cls, "MAP", "R");
     } else if (al_truthy(xaStrIn(nm, "pid", "future"))) {
       return al_equal(cls, ("K:" + nm));
+    } else if ((!(xaNtRep(nm, nth(1n, cx)) === null))) {
+      return xaMtyNtMayP(nm, m, cls, cx);
     } else {
       return xaMtyNomMayP(nm, m, cls, cx);
     }

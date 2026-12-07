@@ -935,6 +935,8 @@ pub fn xa_typ_eval_call(hn0: Val, args: Val, env: Val, kstk: Val, state: Val) ->
         xa_typ_cont(0, kstk, state)
     } else if (hn0 == "__xa_future") {
         xa_typ_cont("future", kstk, state)
+    } else if al_truthy(&(xa_nt_cast_head_p(hn0))) {
+        xa_typ_cont(xa_nt_cast_code(args, nth(2, state)), kstk, state)
     } else if (!(xa_sb_has_p(hn0, env)).is_none()) {
         xa_typ_cont(0, kstk, state)
     } else if al_truthy(&(xa_sb_has_p(hn0, nth(5, state)))) {
@@ -2221,6 +2223,7 @@ pub fn xa_typ_chk_ret(expr: Val, env: Val, exp: Val, state: Val) -> Val {
 /// Bidirectional call-site checker validating return compatibility, callee/builtin argument types, and
 /// recursively checking arguments.
 pub fn xa_typ_chk_call(hn: Val, args: Val, expr: Val, env: Val, exp: Val, rem: Val, state: Val) -> Val {
+    let _nt = xa_nt_chk_mono_call(hn, args, expr, env, exp, state);
     let ok1 = (if (exp == 0) { true } else { xa_typ_chk_ret(expr, env, exp, state) });
     let ok2 = if (xa_sb_has_p(hn, env)).is_none() {
         {
@@ -2304,7 +2307,8 @@ pub fn xa_typ_chk_loop(stk: Val, state: Val) -> Val {
         let env = nth(1, item);
         let exp = nth(2, item);
         if pairp(expr).is_none() {
-            if ((exp == 0) || al_truthy(&(xa_typ_chk_ret(expr, env, exp, state)))) {
+            if (al_truthy(&(xa_nt_chk_sym_val(expr, env, nth(2, state)))) &&
+                ((exp == 0) || al_truthy(&(xa_typ_chk_ret(expr, env, exp, state))))) {
                 xa_typ_chk_loop(rem, state)
             } else {
                 None
@@ -2369,7 +2373,13 @@ pub fn xa_typ_chk_loop(stk: Val, state: Val) -> Val {
                     xa_typ_chk_loop(xa_typ_chk_cond_cls(args, env, exp, rem, state, None), state)
                 } else if __xar_case_k == sym("case") {
                     let s1 = (if pairp(args) { cons(vec![head(args), env, 0], rem) } else { rem });
-                    let s2 = (if pairp(tail(args)) { xa_typ_chk_case_cls(tail(args), xa_sym_case_exh_mono(head(args), tail(args), env, state), env, exp, s1) } else { (if (exp == 0) { s1 } else { cons(vec![None, env, exp], s1) }) });
+                    let s2 = (if pairp(tail(args)) { xa_typ_chk_case_cls(tail(args), xa_nt_chk_case_mono(
+                        head(args),
+                        tail(args),
+                        env,
+                        state,
+                        xa_sym_case_exh_mono(head(args), tail(args), env, state)
+                    ), env, exp, s1) } else { (if (exp == 0) { s1 } else { cons(vec![None, env, exp], s1) }) });
                     xa_typ_chk_loop(s2, state)
                 } else if __xar_case_k == sym("error") {
                     if ((xa_sb_has_p("error", env)).is_none() && (xa_sb_has_p("error", nth(5, state))).is_none()) {
@@ -2976,7 +2986,9 @@ pub fn xa_gtyp_chk_targ_kinds(hs: Val, params: Val, args: Val) -> Val {
 /// Primitive or declared type a bare type symbol names in the generic pass. A `num` or `number` the program
 /// declares a struct, ADT or alias for resolves to that declaration; every other name keeps `xa-norm-sym-type`.
 pub fn xa_gtyp_sym_type(low: Val, st0: Val) -> Val {
-    if (al_truthy(&(xa_num_prim_name_p(low))) && al_truthy(&(xa_tdecl_any_p(low, st0)))) {
+    if (!(xa_nt_code_of_raw(string_to_symbol(low), st0)).is_none()) {
+        xa_nt_norm_code(string_to_symbol(low), st0)
+    } else if (al_truthy(&(xa_num_prim_name_p(low))) && al_truthy(&(xa_tdecl_any_p(low, st0)))) {
         concat("struct:", low)
     } else {
         xa_norm_sym_type(low)
@@ -3004,6 +3016,8 @@ pub fn xa_gtyp_raw_eval(rawt: Val, tmap: Val, st0: Val, kstk: Val) -> Val {
         } else {
             xa_gtyp_raw_cont(xa_gtyp_mk_vn(vk, xa_vecn_packed_elem(vk), vn), tmap, st0, kstk)
         }
+    } else if (al_truthy(&(xa_nt_ntu_p(rawt))) || al_truthy(&(xa_nt_ntb_p(rawt)))) {
+        xa_gtyp_raw_eval(nth(1, rawt), tmap, st0, kstk)
     } else if al_truthy(&(xa_bor_type_p(rawt))) {
         xa_gtyp_raw_eval(xa_bor_erase(rawt), tmap, st0, kstk)
     } else if al_truthy(&(xa_rec_type_p(rawt))) {
@@ -3543,6 +3557,8 @@ pub fn xa_gtyp_fmt_eval_n(tp: Val, subst: Val, kstk: Val, n: Val) -> Val {
             xa_gtyp_fmt_cont_n("mixed", subst, kstk, n1)
         } else if (d == "__err__") {
             xa_gtyp_fmt_cont_n("?", subst, kstk, n1)
+        } else if al_truthy(&(xa_nt_code_p(d))) {
+            xa_gtyp_fmt_cont_n(xa_nt_code_name(d), subst, kstk, n1)
         } else if stringp(d) {
             xa_gtyp_fmt_cont_n((if al_truthy(&(xa_sym_lit_p(d))) { xa_sym_disp(d) } else { d }), subst, kstk, n1)
         } else if (pairp(d) && (head(d) == "uv")) {

@@ -2321,14 +2321,26 @@ func xaRefRwBinder(p any, rtab any, tnames any, tpset any, ctx any) any {
 		(xaProperListP(p) == nil) ||
 		(symbolp(alHead(p)) == nil) ||
 		(pairp(alTail(p)) == nil) ||
-		(xaListLen(p) > 3)) {
+		(xaListLen(p) > 3) ||
+		alTruthy(xaNtNtuP(nth(1, p))) ||
+		alTruthy(xaNtNtbP(nth(1, p)))) {
 		return p
 	} else {
 		nm := alHead(p)
 		old := func() any { if pairp(alTail(alTail(p))) { return nth(2, p) }; return nil }()
-		r := xaRefTypePred(nth(1, p), nm, rtab, tnames, tpset, ctx)
+		ntb := xaNtMarkerP(nth(1, p))
+		r := xaRefTypePred(
+			func() any { if alTruthy(ntb) { return nth(1, nth(1, p)) }; return nth(1, p) }(),
+			nm,
+			rtab,
+			tnames,
+			tpset,
+			ctx,
+		)
 		if (r == nil) {
 			return p
+		} else if alTruthy(ntb) {
+			return []any{nm, []any{alSym("__xa_ntbase"), alHead(r)}, xaRefConj(alTail(r), old)}
 		} else {
 			return []any{nm, alHead(r), xaRefConj(alTail(r), old)}
 		}
@@ -2358,7 +2370,9 @@ func xaRefRwBinders(ps any, rtab any, tnames any, tpset any, ctx any, acc any) a
 // type parameter of `tpset` stays as written. A two-element `(T p0)` over a refined `T` conjoins `T`'s predicate only
 // when `p0` can be a predicate (`xa-ref-ret-pred-form-p`).
 func xaRefRwRet(rawret any, rtab any, tnames any, tpset any, ctx any) any {
-	if (symbolp(rawret) && (!(rawret == nil))) {
+	if (alTruthy(xaNtNtuP(rawret)) || alTruthy(xaNtNtbP(rawret))) {
+		return rawret
+	} else if (symbolp(rawret) && (!(rawret == nil))) {
 		p := alOr(
 			xaRefAliasPredTp(xaRefLow(rawret), alSym("result"), rtab, tpset),
 			func() any {

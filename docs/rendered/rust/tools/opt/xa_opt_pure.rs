@@ -1855,8 +1855,9 @@ pub fn xao_type_expr_sym_step(expr: Val, intarg: Val, subst: Val, visiting: Val,
         }
     } else if ((s.len() >= 1) && (al_at(s, 0) == 33)) {
         if (intarg.is_none() &&
-            (s.len() > 1) &&
-            al_truthy(&(xao_type_fbip_base_p((&s[1..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))) {
+            (((s.len() > 1) &&
+                    al_truthy(&(xao_type_fbip_base_p((&s[1..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))) ||
+                al_truthy(&(xao_t21a_bang_newtype_p(s, cur_al))))) {
             xao_type_expr_loop_eff_ctx(rem, tpset, epset, allow_user, aliases)
         } else if (al_eq(intarg, sym("uarg")) &&
             al_truthy(&(xao_valid_fn_eff_spec_ctx_p(expr, epset, subst, depth)))) {
@@ -2307,6 +2308,15 @@ fn xao_collect_type_decls_loop(forms: Val, aliases: Val, decls: Val, seen: Val) 
                         xao_collect_type_decls_loop(tail(forms), map_put(aliases, name, ent), cons(cons(name, ent), decls), map_put(seen, name, true))
                     }
                 }
+            } else if al_eq(hd, sym("newtype")) {
+                let nr = xao_t21a_collect_entry(f, seen);
+                if (al_at(nr, 0)).is_none() {
+                    vec![None, aliases, None, seen]
+                } else {
+                    let nm = al_at(nr, 1);
+                    let ent = al_at(nr, 2);
+                    xao_collect_type_decls_loop(tail(forms), map_put(aliases, nm, ent), cons(cons(nm, ent), decls), map_put(seen, nm, true))
+                }
             } else if al_eq(hd, sym("data")) {
                 if (!(al_truthy(&(xao_proper_list_p(f))) &&
                     (xao_proper_list_len(f) >= 2) &&
@@ -2363,6 +2373,12 @@ fn xao_validate_type_decls_loop(decls: Val, aliases: Val, seen_vars: Val) -> boo
         let epset = tail(psets);
         if al_eq(al_at(entry, 0), sym("alias")) {
             if al_truthy(&(xao_type_expr_loop_eff_ctx(vec![vec![al_at(entry, 2), None, None, map_put(HashMap::new(), k, true), 0, None]], tpset, epset, true, aliases))) {
+                xao_validate_type_decls_loop(tail(decls), aliases, seen_vars)
+            } else {
+                None
+            }
+        } else if al_eq(al_at(entry, 3), sym("newtype")) {
+            if al_truthy(&(xao_t21a_validate_base(al_at(entry, 2), tpset, epset, aliases))) {
                 xao_validate_type_decls_loop(tail(decls), aliases, seen_vars)
             } else {
                 None
@@ -3970,7 +3986,9 @@ fn xao_ctors_add_entry(k: String, ent: Val, aliases: Val, ctors: Val) -> Val {
         let raw = al_at(ent, 2);
         let kind = al_at(ent, 3);
         let def_al = (if ((ent.len() > 4) && (!(al_at(ent, 4)).is_none())) { al_at(ent, 4) } else { aliases });
-        if al_eq(kind, sym("struct")) {
+        if al_eq(kind, sym("newtype")) {
+            ctors
+        } else if al_eq(kind, sym("struct")) {
             let psets = xao_split_param_sets_loop(tparams, HashMap::new(), HashMap::new());
             let fields = xao_extract_struct_fields_with_aliases(raw, head(psets), def_al);
             let ftys = xao_extract_field_types(fields, None);

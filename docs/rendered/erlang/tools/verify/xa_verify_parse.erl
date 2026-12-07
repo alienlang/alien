@@ -4352,6 +4352,7 @@ xan_thread_bad_head_p(Hn) ->
         (Hn =:= "defun-local") orelse
         (Hn =:= "struct") orelse
         (Hn =:= "defstruct") orelse
+        (Hn =:= "newtype") orelse
         (Hn =:= "data") orelse
         (Hn =:= "module") orelse
         (Hn =:= "import") orelse

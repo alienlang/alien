@@ -820,6 +820,7 @@
          (hasf (or (not (null fnent)) (not (null fhit))))
          (par (if (not (null fnent)) (at fnent 0) (xa-list-len ptypes)))
          (_sl (if (vec-ref state 10) (xa-gtyp-chk-strict-lam-args args_orig ptypes state dyn) t))
+         (_nt (xa-nt-gchk-call hn argc arg_vals state dyn))
          (dyn1 (cond
                  ((xa-gtyp-gen-pred-call-p hn argc state) dyn)
                  ((and hasf (fx= argc par) (or (null fnent) (null (at fnent 4))))
@@ -920,8 +921,10 @@
 (def- xa-gtyp-apcv-bi (hn args_orig arg_vals env state dyn argc)
   (let* ((hn (xa-bi-name hn))
          (_dop (xa-trdyn-bi-opaque hn arg_vals state dyn))
-         (fast-bi (xa-gtyp-apcv-fast-bi hn argc arg_vals state)))
+         (_nte (xa-nt-gchk-call hn argc arg_vals state dyn))
+         (fast-bi (if (xa-nt-cast-head-p hn) 'slow (xa-gtyp-apcv-fast-bi hn argc arg_vals state))))
     (cond
+      ((xa-nt-cast-head-p hn) (cons (xa-nt-gcast-term args_orig state) dyn))
       ((not (eq fast-bi 'slow)) (cons fast-bi dyn))
       ((or (equal hn "error") (equal hn "__xa_contract_fail"))
        (let ((_sl (xa-gtyp-chk-strict-lam-args args_orig nil state dyn)))

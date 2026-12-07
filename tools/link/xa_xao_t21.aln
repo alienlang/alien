@@ -1,5 +1,5 @@
-;;; tools/link/xa_xao_t21.aln -- alien-link Wave-T21 Pillar C support: linear length grammar, per-producer t21 marker
-;;; validation before selection/flattening, and producer-grouped `(xif-unit <idx> <t21-p>)` provenance serialization.
+;;; tools/link/xa_xao_t21.aln -- alien-link Wave-T21 Pillar C support: linear length grammar and the per-interface and
+;;; per-record t21 marker scans that the shared producer check and `(xif-unit <idx> <t21-p>)` grouping consume.
 ;;; Concatenated into `build/xa_xao_linker_all.aln` right after `tools/link/xa_xao_t18.aln` by `XAO_LINKER_MODULES`,
 ;;; with zero compiler (`src/xa_*.aln`) includes; linear length grammar and budgets mirror `src/xa_comp_vecn_lin.aln`.
 
@@ -320,7 +320,7 @@
          (if (and (pairp e) (fx>= (xal-list-len e) 6) (pairp (nth 5 e))) (xal-t21-def-types (nth 5 e) acc) acc))))
     (t acc)))
 
-;; Extracts the type-position worklist of a parsed XIF1 metadata record `f`.
+;; Extracts the type-position worklist of a parsed XIF1 metadata record `f` (a `__xa_newtype_meta` contributes its base type).
 (def xal-t21-meta-form-types (f)
   (let ((h (string-downcase (str (car f))))
         (ml (xal-list-len f)))
@@ -346,6 +346,7 @@
        (xal-t21-defs-links-types (if (fx>= ml 7) (nth 6 f) nil) (if (fx>= ml 8) (nth 7 f) nil) nil))
       ((equal h "__xa_tdef_meta")
        (xal-t21-defs-links-types (if (fx>= ml 5) (list (nth 4 f)) nil) (if (fx>= ml 6) (nth 5 f) nil) nil))
+      ((equal h "__xa_newtype_meta") (if (fx>= ml 5) (list (nth 4 f)) nil))
       (t nil))))
 
 ;; True when one XIF1 `M` metadata text requires the `t21` marker (compound length or `#L:` descriptor).
@@ -431,92 +432,9 @@
          t
          (not (or (xal-t21-metas-need-marker-p metas) (xal-t21-sigs-need-marker-p sigs))))))
 
-;; Classifies one producer interface record: `2` (has `t21` marker), `1` (valid without `t21`), or `-1` (missing `t21`).
-(def xal-t21-producer-status ((rec vec)) -> i64
-  (let ((metas (at rec 1))
-        (sigs (at rec 2)))
-    (cond
-      ((xal-t15-member-p (xal-t21-marker-str) metas) 2)
-      ((or (xal-t21-metas-need-marker-p metas) (xal-t21-sigs-need-marker-p sigs)) -1)
-      (t 1))))
-
-;; Builds the per-producer Wave-T21 status cache (`idx -> 1|2|-1`) stored in `ictx` slot 6.
-(def xal-t21-status-map ((imap xal-IdxVecMap) (ks xal-IntList) (acc xal-IdxIntMap)) -> xal-IdxIntMap
-  (if (null ks)
-    acc
-    (let* ((u (car ks))
-           (rec (get imap u)))
-      (xal-t21-status-map imap (cdr ks) (put acc u (if rec (xal-t21-producer-status rec) 1))))))
-
-;; Formats the exact Section 7.1 missing-marker diagnostic for producer unit `u`.
-(def xal-t21-missing-err ((u i64)) -> str
-  (cat "cross-unit interface of " (str u) " uses Wave-T21 records without the t21 marker"))
-
-;; Validates producer `u` directly against `imap` before flattening metadata, raising on a missing `t21` marker.
-(def xal-t21-chk-producer ((u i64) (imap xal-IdxVecMap)) -> bool
-  (let ((rec (get imap u)))
-    (if (and rec (fx= (xal-t21-producer-status rec) -1))
-      (error (xal-t21-missing-err u))
-      t)))
-
-;; Validates producer `u` using the cached status map in `ictx` slot 6 (or `imap`), raising on a missing `t21` marker.
-(def xal-t21-chk-producer-ctx ((u i64) (ictx vec)) -> bool
-  (let ((stmap (vec-get-or ictx 6 nil)))
-    (cond
-      ((null stmap) (xal-t21-chk-producer u (at ictx 0)))
-      ((fx= (map-get-or stmap u 1) -1) (error (xal-t21-missing-err u)))
-      (t t))))
-
-;; True when producer `u`'s interface carries `(__xa_xif_feat "t21")`.
-(def xal-t21-producer-has-marker-p ((u i64) (ictx vec)) -> bool
-  (let ((stmap (vec-get-or ictx 6 nil)))
-    (if (null stmap)
-      (let ((rec (get (at ictx 0) u)))
-        (and (not (null rec)) (xal-t15-member-p (xal-t21-marker-str) (at rec 1))))
-      (fx= (map-get-or stmap u 1) 2))))
-
-;;; ---- Pillar C: per-producer grouped provenance serializer (S4-H2, S5-H1) --------------------
-
-;; Partitions sorted signature names by their producing unit index, adding every signature producer to `pset`.
-(def xal-t21-group-sigs ((snames xal-StrList) (smap xal-VecMap) (pset xal-IdxSet) (psigs (map i64 xal-StrList)))
-  (if (null snames)
-    (cons pset psigs)
-    (let* ((nm (car snames))
-           (rec (get smap nm))
-           (u (at rec 0)))
-      (xal-t21-group-sigs (cdr snames) smap (put pset u t) (put psigs u (cons nm (map-get-or psigs u nil)))))))
-
-;; Emits `(xif-unit <idx> <t21-p>)` followed by that producer's metadata and sorted signatures for each producer in `pids`.
-(def xal-t21-emit-groups ((pids xal-IntList) (mset xal-IdxSet) (psigs (map i64 xal-StrList)) (ictx vec) (acc xal-StrList)) -> xal-StrList
-  (if (null pids)
-    acc
-    (let* ((u (car pids))
-           (_chk (xal-t21-chk-producer-ctx u ictx))
-           (imap (at ictx 0))
-           (smap (at ictx 2))
-           (um-rev (if (has mset u) (xal-xif-meta-items-one (at (get imap u) 1) nil) nil))
-           (us-rev (xal-xif-sig-items (reverse (map-get-or psigs u nil)) smap nil)))
-      (if (and (null um-rev) (null us-rev))
-        (xal-t21-emit-groups (cdr pids) mset psigs ictx acc)
-        (let ((hdr (cat "(xif-unit " (str u) (if (xal-t21-producer-has-marker-p u ictx) " t)\n" " nil)\n"))))
-          (xal-t21-emit-groups (cdr pids) mset psigs ictx (append us-rev (append um-rev (cons hdr acc)))))))))
-
-;; Shared producer-grouped serializer for `xal-xif-meta-text-for` (phase-2 metadata imports; pins stay outside groups).
-(def xal-t21-meta-text-for ((mods xal-IdxSet) (ictx vec)) -> str
-  (let* ((pids (xal-xif-sort-fx (map-keys mods)))
-         (items (if (null pids) nil (xal-t21-emit-groups pids mods (map) ictx nil))))
-    (if (null items)
-      ""
-      (bytes-concat (cons "(" (append (reverse items) (list ")\n")))))))
-
-;; Shared producer-grouped serializer for `xal-xif-text-of` (both metadata and signatures grouped per producer; `xif-ustd` outside).
-(def xal-t21-text-of ((mods xal-IdxSet) (snames xal-StrList) (u-items xal-StrList) (ictx vec)) -> str
-  (let* ((sg (xal-t21-group-sigs snames (at ictx 2) mods (map)))
-         (pids (xal-xif-sort-fx (map-keys (car sg))))
-         (g-items (if (null pids) nil (xal-t21-emit-groups pids mods (cdr sg) ictx nil))))
-    (if (and (null g-items) (null u-items))
-      ""
-      (bytes-concat (cons "(" (append (reverse g-items) (append (reverse u-items) (list ")\n"))))))))
+;;; The per-producer status cache (`ictx` slot 6), the producer check and the `(xif-unit <idx> <t21-p>)` grouped
+;;; serializer are shared with Pillar A in `tools/link/xa_xao_t21a.aln`, which folds the Pillar C marker scans
+;;; above into each producer's Wave-T21 status.
 
 ;;; ---- Pillar C: self-tests -------------------------------------------------------------------
 
@@ -547,7 +465,14 @@
        "Self-test failed: XIF1 rejected a valid Pillar C linear-length stub")
       ((not (xal-t21-st-all-stubs-p bad-stubs nil))
        "Self-test failed: XIF1 accepted an invalid Pillar C linear-length stub")
+      ((not (and (null (xal-err-of (xal-xif-parse (xal-t21-st-nt-xif "(+ 2 3)"))))
+                 (xal-err-of (xal-xif-parse (xal-t21-st-nt-xif "(* 1048576 (* 2 3))")))))
+       "Self-test failed: XIF1 newtype base type skipped Pillar C linear-length validation")
       (t nil))))
+
+;; One-newtype XIF1 interface (marker plus a `__xa_newtype_meta` whose base is `(vec i64 <len>)`).
+(def xal-t21-st-nt-xif ((len-src str)) -> str
+  (cat "XIF1\nT big\nM (__xa_xif_feat \"t21\")\nM (__xa_newtype_meta \"big\" 0 () (vec i64 " len-src ") \"val\" nil)\n"))
 
 ;; Checks that every stub in `xs` matches expected validity `want`.
 (def xal-t21-st-all-stubs-p ((xs xal-StrList) (want bool)) -> bool
@@ -597,7 +522,7 @@
          (err-bad-ab (xa-try (lambda () (xal-xif-text-for 2 cbin-bad "" "" ictx-bad-ab))))
          (err-bad-ba (xa-try (lambda () (xal-xif-text-for 2 cbin-bad "" "" ictx-bad-ba))))
          (err-m-bad (xa-try (lambda () (xal-xif-meta-text-for 1 cbin-m "" "" ictx-m-bad))))
-         (err-mi-bad (xa-try (lambda () (xal-xif-meta-items (list 0) imap-m-bad nil))))
+         (err-mi-bad (xa-try (lambda () (xal-xif-meta-items (list 0) ictx-m-bad nil))))
          (err-sel-bad (xa-try (lambda () (xal-xif-add-sig "grow2" 2 ictx-bad-ab (map))))))
     (cond
       ((xal-err-of (xal-xif-parse xif-ok))

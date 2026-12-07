@@ -1669,7 +1669,7 @@ xar_go_render_builtin_expr(Expr, Env, Stbl) ->
             (Hn =:= "match") orelse
             (Hn =:= "recv-match") orelse
             (Hn =:= "setq") orelse
-            (Hn =:= "while")))(xar_go_render_iife(Expr, Env, Stbl)), (xar_adt_ctor_head_p(Hn, Env, Stbl))(xar_go_render_adt_lit(Hn, Args, Env, Stbl)), t(xar_go_render_user_call(Hn, Args, Env, Stbl))]
+            (Hn =:= "while")))(xar_go_render_iife(Expr, Env, Stbl)), (xar_adt_ctor_head_p(Hn, Env, Stbl))(xar_go_render_adt_lit(Hn, Args, Env, Stbl)), (xar_t21a_call_p(Hn, Env, Stbl))(xar_t21a_go_call(Hn, Args, Env, Stbl)), t(xar_go_render_user_call(Hn, Args, Env, Stbl))]
     ).
 
 %% Render any Alien expression in value position to a Go expression string, handling atoms, zero-field ADTs, vectors, and calls.

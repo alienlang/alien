@@ -739,8 +739,8 @@
   (cond
     ((symbolp texpr)
      (let ((s (str texpr)))
-       (if (and (> (len s) 0) (equal (at s 0) 33))
-         (xa-mod-rw-type-cont texpr tpset env kstk)
+       (if (and (> (len s) 1) (or (equal (at s 0) 33) (equal (at s 0) 38)))
+         (xa-mod-rw-type-cont (xa-nt-mod-rw-prefixed texpr tpset env) tpset env kstk)
          (xa-mod-rw-type-cont (xa-mod-rw-sym texpr tpset t env) tpset env kstk))))
     ((and (pairp texpr) (symbolp (car texpr)) (equal (string-downcase (str (car texpr))) "dyn") (pairp (cdr texpr))
        (null (cdr (cdr texpr))))

@@ -1675,6 +1675,8 @@ function xarKtRenderTopForm(f, lvl, env, stbl, annotate, docmap, docPfx, idx) {
       (flen >= 3n) &&
       (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f)))))))) {
       return xarKtRenderTypeAliasEnv(f, lvl, env, stbl);
+    } else if (al_truthy(xarT21aNewtypeFormP(f))) {
+      return xarT21aRenderKtDecl(f, lvl, env, stbl);
     } else if ((al_equal(hn, "defvar") && (flen >= 2n) && symbolp(head(tail(f))))) {
       const vnm = xarKtSanitizeIdent(al_str(head(tail(f))), xarEnvKw(env));
       const vval = ((flen >= 3n) ? xarKtRenderExpr(head(tail(tail(f))), env, stbl) : "null");

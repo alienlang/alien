@@ -665,12 +665,15 @@ pub fn xao_mg_decl_head_p(hd: Symbol) -> bool {
                     (
                         al_eq(hd, sym("data")) ||
                         (
-                            al_eq(hd, sym("type")) ||
+                            al_eq(hd, sym("newtype")) ||
                             (
-                                al_eq(hd, sym("module")) ||
+                                al_eq(hd, sym("type")) ||
                                 (
-                                    al_eq(hd, sym("import")) ||
-                                    (al_eq(hd, sym("export")) || (al_eq(hd, sym("trait")) || al_eq(hd, sym("impl"))))
+                                    al_eq(hd, sym("module")) ||
+                                    (
+                                        al_eq(hd, sym("import")) ||
+                                        (al_eq(hd, sym("export")) || (al_eq(hd, sym("trait")) || al_eq(hd, sym("impl"))))
+                                    )
                                 )
                             )
                         )

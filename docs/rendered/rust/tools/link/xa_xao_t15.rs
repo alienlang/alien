@@ -448,7 +448,7 @@ pub fn xal_t15_impl2_p(f: Val) -> bool {
     }
 }
 
-/// `xal-xif-valid-meta-p` arm for the Wave-T15/T18 heads: the two meta2 records and the feature marker.
+/// `xal-xif-valid-meta-p` arm for Wave-T15/T18/T21 heads: meta2 records, newtype metadata, and the feature marker.
 pub fn xal_xif_valid_meta2_p(h: String, m: String, f: Val) -> bool {
     if (h == "__xa_trait_meta2") {
         if al_truthy(&(string_eq_at(m, 0, "(__xa_trait_meta2 "))) {
@@ -458,6 +458,8 @@ pub fn xal_xif_valid_meta2_p(h: String, m: String, f: Val) -> bool {
         }
     } else if (h == "__xa_impl_meta2") {
         (if al_truthy(&(string_eq_at(m, 0, "(__xa_impl_meta2 "))) { xal_t15_impl2_p(f) } else { None })
+    } else if (h == "__xa_newtype_meta") {
+        xal_t21a_meta_p(m, f)
     } else if (h == "__xa_xif_feat") {
         xal_t18_feat_marker_p(m)
     } else {

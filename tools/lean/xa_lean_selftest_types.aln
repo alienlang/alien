@@ -2360,9 +2360,10 @@
              (k33 (xal-st-finish-t18a lean-bin tmp-dir (xal-st-prep-t18a lean-bin tmp-dir use-pre) nil use-pre))
              (k34 (xal-st-finish-t18b lean-bin tmp-dir (xal-st-prep-t18b lean-bin tmp-dir use-pre) nil use-pre))
              (k35 (xal-st-finish-t21 lean-bin tmp-dir (xal-st-prep-t21 lean-bin tmp-dir use-pre) nil use-pre))
-             (k36 (xal-st-finish-t21c lean-bin tmp-dir (xal-st-prep-t21c lean-bin tmp-dir use-pre) nil use-pre)))
+             (k36 (xal-st-finish-t21c lean-bin tmp-dir (xal-st-prep-t21c lean-bin tmp-dir use-pre) nil use-pre))
+             (k37 (xal-st-finish-t21a lean-bin tmp-dir (xal-st-prep-t21a lean-bin tmp-dir use-pre) nil use-pre)))
         (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20 k21 k22 k23 k24 k25
-             k26 k27 k28 k29 k30 k31 k32 k33 k34 k35 k36)))))
+             k26 k27 k28 k29 k30 k31 k32 k33 k34 k35 k36 k37)))))
 
 ;; Put the slowest positive suites first, leaving the remaining proof and negative batches in their original order.
 (def- xal-st-prioritize-jobs ((jobs (list (list str))) (heavy (list (list str))) (rest (list (list str)))) -> (list (list str))
@@ -2410,8 +2411,9 @@
              (p34 (xal-st-prep-t18b lean-bin tmp-dir t))
              (p35 (xal-st-prep-t21 lean-bin tmp-dir t))
              (p36 (xal-st-prep-t21c lean-bin tmp-dir t))
+             (p37 (xal-st-prep-t21a lean-bin tmp-dir t))
              ;; Schedule largest Lean suites first (LPT) so worker pool finishes with minimal tail latency.
-             (jobs (xal-st-collect-jobs (list p9 p8 p3 p12 p16 p19 p20 p21 p22 p26 p27 p30 p31 p32 p33 p34 p35 p36 p15 p4 p7 p17 p6 p2 p5 p13 p18 p24 p25 p29) nil))
+             (jobs (xal-st-collect-jobs (list p9 p8 p3 p12 p16 p19 p20 p21 p22 p26 p27 p30 p31 p32 p33 p34 p35 p36 p37 p15 p4 p7 p17 p6 p2 p5 p13 p18 p24 p25 p29) nil))
              (all-jobs (xal-st-prioritize-jobs jobs nil nil))
              (res-map (xal-st-run-lean-pool lean-bin tmp-dir all-jobs njobs threads t))
              (k2 (xal-st-finish-live lean-bin tmp-dir p2 res-map t))
@@ -2448,6 +2450,7 @@
              (k33 (xal-st-finish-t18a lean-bin tmp-dir p33 res-map t))
              (k34 (xal-st-finish-t18b lean-bin tmp-dir p34 res-map t))
              (k35 (xal-st-finish-t21 lean-bin tmp-dir p35 res-map t))
-             (k36 (xal-st-finish-t21c lean-bin tmp-dir p36 res-map t)))
+             (k36 (xal-st-finish-t21c lean-bin tmp-dir p36 res-map t))
+             (k37 (xal-st-finish-t21a lean-bin tmp-dir p37 res-map t)))
         (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20 k21 k22 k23 k24 k25
-             k26 k27 k28 k29 k30 k31 k32 k33 k34 k35 k36)))))
+             k26 k27 k28 k29 k30 k31 k32 k33 k34 k35 k36 k37)))))

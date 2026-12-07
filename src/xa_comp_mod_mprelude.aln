@@ -1587,7 +1587,7 @@
          (strict-tc (eq tc-mode 'strict))
          (no-tc (and (not strict-tc) (not (null tc-mode))))
          (cflags (xa-cflags-with-mt (xa-cflags-with-tc cflags0 no-tc strict-tc) mt-opts))
-         (upm (if pre-p (cons forms (if (eq pre-p t) nil pre-p)) (xa-expand-user-macros-pm forms allow-stash nil)))
+         (upm (if pre-p (cons (xa-nt-desugar-forms forms) (if (eq pre-p t) nil pre-p)) (xa-expand-user-macros-pm forms allow-stash nil)))
          (uforms (car upm))
          (has-user-std (not (null (xa-prep-user-std-defs uforms nil))))
          (hmask (xa-air-needed-hook-mask uforms no-std-hooks-p has-user-std))
@@ -1634,9 +1634,7 @@
 ;; final pass's generic checker (see `xa-infer-types-mod-core`). A deferred check has not run yet when the annotation
 ;; strip and later steps here raise, so only a caller that falls back to the canonical order may defer.
 (def xa-air-prep-cmod-tail (mod1c mres0 o2 pre-done defer-gtyp) (!jit !try)
-  (let* ((mod1pre (if o2 (xa-o2-precheck-mod-with mod1c mres0) mod1c))
-         (mod1t (if o2 (nth 0 (xa-o2-transform-mod-mres-opts mod1pre mres0 pre-done)) mod1pre))
-         (tr (xa-infer-types-mod-core mod1t (not pre-done) t defer-gtyp)))
+  (let ((tr (xa-nte-stage mod1c mres0 o2 pre-done defer-gtyp)))
     (cons (xa-trace-cache-retcounts (car tr)) (cdr tr))))
 
 ;; Standard AIR frontend preparation wrapper with stdlib hooks enabled.

@@ -43,7 +43,8 @@
          (p30 (xan-st-t18a-patterns))
          (pt18c (xan-st-t18c-borrows))
          (pt21 (xan-st-t21-dyn-refines))
-         (ok (and p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 p25 p26 p27 p28 p29 p30 pt18c pt21))
+         (pt21a (xan-st-t21a-newtypes))
+         (ok (and p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 p25 p26 p27 p28 p29 p30 pt18c pt21 pt21a))
          (ms (xan-format-ms (- (sys-time-ns) t0))))
     (progn
       (print (cat (if ok "SELF-TEST ALL PASSED in " "SELF-TEST FAILED in ") ms " ms"))

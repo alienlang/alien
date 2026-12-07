@@ -2091,6 +2091,7 @@
             (xat-p21-thread-run dm comp eval-bin td)
             (xat-p21-fmt-cli-run (get cfg "cli") td)
             (xat-p21-defmacro-run dm cfg td)
+            (xat-t21a-run cfg td)
             (xat-p21-seed-check bp1))))))
 
 ;; Phase 21: run canonical `map-keys` parity/repeat/seed/sandbox checks, stdlib shadowing, `->>`, `--fmt` CLI, and full `defmacro`/XAO suites.

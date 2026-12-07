@@ -1174,7 +1174,16 @@ func xalT14RefKindP(k any) bool {
 func xalT14RefKind(ty any, tpEnv any, smap any, dmap any) any {
 	base := xalTypeKindIn(alHead(alTail(ty)), tpEnv, smap, dmap, nil)
 	binder := alHead(alTail(alTail(ty)))
-	vt := func() any { if (alEq(base, alSym("int")) || alEq(base, alSym("str")) || alTruthy(xalT12SymishP(base))) { return alPut(map[any]any{}, binder, base) }; return nil }()
+	vt := func() any {
+		if (alEq(base, alSym("int")) ||
+			alEq(base, alSym("str")) ||
+			alTruthy(xalT12SymishP(base)) ||
+			alTruthy(xalT21aNtKindP(base, smap))) {
+			return alPut(map[any]any{}, binder, base)
+		} else {
+			return nil
+		}
+	}()
 	pred := func() any {
 		if (vt == nil) {
 			return nil
@@ -1183,7 +1192,7 @@ func xalT14RefKind(ty any, tpEnv any, smap any, dmap any) any {
 				xalT12Conj(alTail(alTail(alTail(ty)))),
 				vt,
 				map[any]any{},
-				[]any{smap, dmap, nil, nil},
+				xalT21aRefTenv(base, smap, dmap),
 			)
 		}
 	}()

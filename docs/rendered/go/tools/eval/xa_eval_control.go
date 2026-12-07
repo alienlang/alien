@@ -414,7 +414,7 @@ func xaeEvalLetBndsD(bnds any, lenv any, genv any, d int64, bodyEnv XaeLenv, see
 		return alValues(bodyEnv, genv)
 	} else if pairp(bnds) {
 		b := alHead(bnds)
-		vsym := func() any { if (pairp(b) && pairp(alTail(b)) && (alTail(alTail(b)) == nil)) { return func() any { if symbolp(alHead(b)) { return alHead(b) }; return xaeExtractBindLhs(alHead(b)) }() }; return nil }()
+		vsym := func() any { if (pairp(b) && pairp(alTail(b)) && (alTail(alTail(b)) == nil)) { return func() any { if symbolp(alHead(b)) { return alHead(b) }; return xaeT21aExtractBindLhs(alHead(b), xaeGenvStructs(genv)) }() }; return nil }()
 		if (!(vsym == nil)) {
 			key := stringDowncase(alStr(vsym))
 			if (alTruthy(seen) && alHas(seen, key)) {
@@ -456,7 +456,7 @@ func xaeEvalLetstarBndsD(bnds any, lenv any, genv any, d int64) any {
 		b := alHead(bnds)
 		if (pairp(b) && pairp(alTail(b)) && (alTail(alTail(b)) == nil)) {
 			lhs := alHead(b)
-			vsym := func() any { if symbolp(lhs) { return lhs }; return xaeExtractBindLhs(lhs) }()
+			vsym := func() any { if symbolp(lhs) { return lhs }; return xaeT21aExtractBindLhs(lhs, xaeGenvStructs(genv)) }()
 			if (!(vsym == nil)) {
 				v, ng0 := xaeEvalNtD(alHead(alTail(b)), lenv, genv, d)
 				nlenv := alCons(alCons(vsym, v), lenv)

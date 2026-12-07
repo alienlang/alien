@@ -141,13 +141,7 @@ pub fn xa_air_prep_cmod_mt_stash(forms: Val, caps_str: Val, shk: Val, o2: Val, c
         None
     };
     let prety = (if al_truthy(&(o2)) { xa_o2_precheck_types_with(mod1c, mres0) } else { None });
-    let mod1pre = (if al_truthy(&(o2)) { xa_o2_precheck_mod_with(mod1c, mres0) } else { mod1c });
-    let mod1t = if al_truthy(&(o2)) {
-        nth(0, xa_o2_transform_mod_mres_opts(mod1pre, mres0, (!prety.is_none())))
-    } else {
-        mod1pre
-    };
-    xa_trace_cache_retcounts(xa_infer_types_mod_opts(mod1t, prety.is_none(), true))
+    xa_trace_cache_retcounts(head(xa_nte_stage(mod1c, mres0, o2, (!prety.is_none()), None)))
 }
 
 /// Build the extra runtime root list required by --out-obj (--lib lifecycle, FFI marshalers, PAL, and main init).

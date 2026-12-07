@@ -2736,6 +2736,7 @@ xar_scan_decl_cases_loop(Src, Idx, N, Depth, Kind, Inmod, Quoted, Cases) ->
                                         false -> case ((Low =:= "struct") orelse
                                             (Low =:= "defstruct") orelse
                                             (Low =:= "type") orelse
+                                            (Low =:= "newtype") orelse
                                             (Low =:= "trait")) of
                                             true -> 3;
                                             false -> case ((Depth =:= 1) andalso (Low =:= "module")) of
@@ -3992,65 +3993,68 @@ end ++ Key), true),
                                             end,
                                             St2 = xar_mod_put_def(St1, ModPfx, Tlow),
                                             xar_prescan_type_hdrs_loop(Rem, St2, Cases, ModPfx);
-                                            false -> case (al_truthy(xar_str_eq2(Hn, "defstruct", "struct")) andalso
-                                                al_pairp(al_cdr(F)) andalso
-                                                al_truthy(xar_core_m_type_hdr_p(al_car(al_cdr(F))))) of
-                                                true -> {values, _Ssym, Sname, Tps_1} = xar_split_type_hdr(al_car(al_cdr(F))),
-                                                Slow = string:lowercase(Sname),
-                                                Pbase = xar_pascal_base_for(Sname, Cases),
-                                                Key_1 = case (ModPfx =:= nil orelse ModPfx =:= []) of
-                                                    true -> Slow;
-                                                    false -> (ModPfx ++ "/" ++ Slow)
-                                                end,
-                                                St00_1 = al_put(al_put(al_put(Stbl, ("__type_" ++ Key_1), true), ("__is_struct_" ++ Key_1), true), ("__pascal_" ++ Key_1), Pbase),
-                                                St0_1 = al_put(St00_1, (case (ModPfx =:= nil orelse ModPfx =:= []) of
+                                            false -> case al_truthy(xar_t21a_newtype_form_p(F)) of
+                                                true -> xar_prescan_type_hdrs_loop(Rem, xar_t21a_prescan_newtype(F, Stbl, Cases, ModPfx), Cases, ModPfx);
+                                                false -> case (al_truthy(xar_str_eq2(Hn, "defstruct", "struct")) andalso
+                                                    al_pairp(al_cdr(F)) andalso
+                                                    al_truthy(xar_core_m_type_hdr_p(al_car(al_cdr(F))))) of
+                                                    true -> {values, _Ssym, Sname, Tps_1} = xar_split_type_hdr(al_car(al_cdr(F))),
+                                                    Slow = string:lowercase(Sname),
+                                                    Pbase = xar_pascal_base_for(Sname, Cases),
+                                                    Key_1 = case (ModPfx =:= nil orelse ModPfx =:= []) of
+                                                        true -> Slow;
+                                                        false -> (ModPfx ++ "/" ++ Slow)
+                                                    end,
+                                                    St00_1 = al_put(al_put(al_put(Stbl, ("__type_" ++ Key_1), true), ("__is_struct_" ++ Key_1), true), ("__pascal_" ++ Key_1), Pbase),
+                                                    St0_1 = al_put(St00_1, (case (ModPfx =:= nil orelse ModPfx =:= []) of
     true -> "__top_type_";
     false -> "__mod_type_"
 end ++ Key_1), true),
-                                                St1_1 = case (Tps_1 =:= nil orelse Tps_1 =:= []) of
-                                                    true -> St0_1;
-                                                    false -> xar_add_tparams_map(Tps_1, al_put(St0_1, ("__type_tparams_" ++ Key_1), Tps_1))
-                                                end,
-                                                St2_1 = xar_mod_put_def(
-                                                    xar_mod_put_def(xar_mod_put_def(St1_1, ModPfx, Slow), ModPfx, ("make-" ++ Slow)),
-                                                    ModPfx,
-                                                    (Slow ++ "-p")
-                                                ),
-                                                xar_prescan_type_hdrs_loop(Rem, St2_1, Cases, ModPfx);
-                                                false -> case ((Hn =:= "data") andalso
-                                                    al_pairp(al_cdr(F)) andalso
-                                                    al_truthy(xar_core_m_type_hdr_p(al_car(al_cdr(F))))) of
-                                                    true -> {values, _Tsym_1, Traw_1, Tps_2} = xar_split_type_hdr(al_car(al_cdr(F))),
-                                                    Tlow_1 = string:lowercase(Traw_1),
-                                                    Tpbase_1 = xar_pascal_base_for(Traw_1, Cases),
-                                                    Dtag = xar_data_pick_dtag(al_cdr(al_cdr(F))),
-                                                    Vraws = xar_data_var_raws(al_cdr(al_cdr(F)), nil),
-                                                    Key_2 = case (ModPfx =:= nil orelse ModPfx =:= []) of
-                                                        true -> Tlow_1;
-                                                        false -> (ModPfx ++ "/" ++ Tlow_1)
+                                                    St1_1 = case (Tps_1 =:= nil orelse Tps_1 =:= []) of
+                                                        true -> St0_1;
+                                                        false -> xar_add_tparams_map(Tps_1, al_put(St0_1, ("__type_tparams_" ++ Key_1), Tps_1))
                                                     end,
-                                                    St00_2 = al_put(al_put(al_put(al_put(Stbl, ("__type_" ++ Key_2), true), ("__adt_dtag_" ++ Key_2), Dtag), ("__adt_vraws_" ++ Key_2), Vraws), ("__pascal_" ++ Key_2), Tpbase_1),
-                                                    St0_2 = al_put(St00_2, (case (ModPfx =:= nil orelse ModPfx =:= []) of
+                                                    St2_1 = xar_mod_put_def(
+                                                        xar_mod_put_def(xar_mod_put_def(St1_1, ModPfx, Slow), ModPfx, ("make-" ++ Slow)),
+                                                        ModPfx,
+                                                        (Slow ++ "-p")
+                                                    ),
+                                                    xar_prescan_type_hdrs_loop(Rem, St2_1, Cases, ModPfx);
+                                                    false -> case ((Hn =:= "data") andalso
+                                                        al_pairp(al_cdr(F)) andalso
+                                                        al_truthy(xar_core_m_type_hdr_p(al_car(al_cdr(F))))) of
+                                                        true -> {values, _Tsym_1, Traw_1, Tps_2} = xar_split_type_hdr(al_car(al_cdr(F))),
+                                                        Tlow_1 = string:lowercase(Traw_1),
+                                                        Tpbase_1 = xar_pascal_base_for(Traw_1, Cases),
+                                                        Dtag = xar_data_pick_dtag(al_cdr(al_cdr(F))),
+                                                        Vraws = xar_data_var_raws(al_cdr(al_cdr(F)), nil),
+                                                        Key_2 = case (ModPfx =:= nil orelse ModPfx =:= []) of
+                                                            true -> Tlow_1;
+                                                            false -> (ModPfx ++ "/" ++ Tlow_1)
+                                                        end,
+                                                        St00_2 = al_put(al_put(al_put(al_put(Stbl, ("__type_" ++ Key_2), true), ("__adt_dtag_" ++ Key_2), Dtag), ("__adt_vraws_" ++ Key_2), Vraws), ("__pascal_" ++ Key_2), Tpbase_1),
+                                                        St0_2 = al_put(St00_2, (case (ModPfx =:= nil orelse ModPfx =:= []) of
     true -> "__top_type_";
     false -> "__mod_type_"
 end ++ Key_2), true),
-                                                    St1_2 = case (Tps_2 =:= nil orelse Tps_2 =:= []) of
-                                                        true -> St0_2;
-                                                        false -> xar_add_tparams_map(Tps_2, al_put(St0_2, ("__type_tparams_" ++ Key_2), Tps_2))
-                                                    end,
-                                                    St2_2 = xar_mod_put_def(xar_mod_put_def(St1_2, ModPfx, Tlow_1), ModPfx, (Tlow_1 ++ "-p")),
-                                                    Md0 = case (ModPfx =:= nil orelse ModPfx =:= []) of
-                                                        true -> #{};
-                                                        false -> al_map_get_or(St2_2, ("__mod_defs_" ++ ModPfx), #{})
-                                                    end,
-                                                    Md1 = xar_mod_add_data_var_defs(Md0, al_cdr(al_cdr(F))),
-                                                    St3 = case (ModPfx =:= nil orelse ModPfx =:= []) of
-                                                        true -> St2_2;
-                                                        false -> al_put(St2_2, ("__mod_defs_" ++ ModPfx), Md1)
-                                                    end,
-                                                    St4 = xar_prescan_data_variants(Tlow_1, al_cdr(al_cdr(F)), St3, Cases, ModPfx),
-                                                    xar_prescan_type_hdrs_loop(Rem, al_put(St4, "__has_adt", true), Cases, ModPfx);
-                                                    false -> xar_prescan_type_hdrs_loop(Rem, Stbl, Cases, ModPfx)
+                                                        St1_2 = case (Tps_2 =:= nil orelse Tps_2 =:= []) of
+                                                            true -> St0_2;
+                                                            false -> xar_add_tparams_map(Tps_2, al_put(St0_2, ("__type_tparams_" ++ Key_2), Tps_2))
+                                                        end,
+                                                        St2_2 = xar_mod_put_def(xar_mod_put_def(St1_2, ModPfx, Tlow_1), ModPfx, (Tlow_1 ++ "-p")),
+                                                        Md0 = case (ModPfx =:= nil orelse ModPfx =:= []) of
+                                                            true -> #{};
+                                                            false -> al_map_get_or(St2_2, ("__mod_defs_" ++ ModPfx), #{})
+                                                        end,
+                                                        Md1 = xar_mod_add_data_var_defs(Md0, al_cdr(al_cdr(F))),
+                                                        St3 = case (ModPfx =:= nil orelse ModPfx =:= []) of
+                                                            true -> St2_2;
+                                                            false -> al_put(St2_2, ("__mod_defs_" ++ ModPfx), Md1)
+                                                        end,
+                                                        St4 = xar_prescan_data_variants(Tlow_1, al_cdr(al_cdr(F)), St3, Cases, ModPfx),
+                                                        xar_prescan_type_hdrs_loop(Rem, al_put(St4, "__has_adt", true), Cases, ModPfx);
+                                                        false -> xar_prescan_type_hdrs_loop(Rem, Stbl, Cases, ModPfx)
+                                                    end
                                                 end
                                             end
                                         end
@@ -4859,7 +4863,21 @@ end ++ "from typing import Literal\n");
 end ++ "from typing import Protocol\n");
         false -> ""
     end,
-    (Head ++ EffLine ++ IntLine ++ PyDc ++ PyGen ++ PyAnn ++ PyLit ++ PyTr).
+    PyNt = case ((Lang =:= "py") andalso
+        (not (Stbl =:= nil orelse Stbl =:= [])) andalso
+        maps:is_key("__has_newtype", Stbl)) of
+        true ->
+            (case ((St > 0) orelse
+    al_truthy(HasGen) orelse
+    (al_len(PyAnn) > 0) orelse
+    (al_len(PyLit) > 0) orelse
+    (al_len(PyTr) > 0)) of
+    true -> "";
+    false -> "from __future__ import annotations\n"
+end ++ "from typing import Any, NewType\n");
+        false -> ""
+    end,
+    (Head ++ EffLine ++ IntLine ++ PyDc ++ PyGen ++ PyAnn ++ PyLit ++ PyTr ++ PyNt).
 
 %% Alien semantics helpers
 

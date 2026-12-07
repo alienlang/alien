@@ -1598,6 +1598,8 @@ fn xar_sw_render_builtin_expr(expr: Val, env: Val, stbl: Val) -> String {
         let std = xar_sw_render_std_builtin(hn, args, n, env, stbl);
         if (!std.is_none()) {
             std
+        } else if al_truthy(&(xar_t21a_call_p(hn, env, stbl))) {
+            xar_t21a_sw_call(hn, args, env, stbl)
         } else {
             let sa = xar_sw_try_struct_or_adt_call(hn, args, n, env, stbl);
             if (!sa.is_none()) {

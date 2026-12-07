@@ -4682,7 +4682,9 @@ function xaeT12ModRwRtype(texpr, tpset, env, lex) {
  * module's own. Mirrors the compiler's `xa-mod-rw-type-lex`.
  */
 function xaeModRwTypeLex(texpr, tpset, env, lex) {
-  if (al_truthy(xaeT12WrapTypeP(texpr))) {
+  if (al_truthy(xaeT21aNtbaseP(texpr))) {
+    return [xaeT21aNtbaseTag, xaeModRwTypeLex(head(tail(texpr)), tpset, env, lex)];
+  } else if (al_truthy(xaeT12WrapTypeP(texpr))) {
     return cons(head(texpr), xaeModRwWrapTypes(tail(texpr), tpset, env, lex, null));
   } else if (al_truthy(xaeT15RecordFormP(texpr))) {
     return xaeT15ModRwRecord(texpr, tpset, env, lex);

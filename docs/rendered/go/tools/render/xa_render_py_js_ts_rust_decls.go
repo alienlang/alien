@@ -3122,21 +3122,26 @@ func xarTopDeclFormP(f any) any {
 												(symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))),
 											func() any {
 												return alOr(
-													alEqual(hn, "export"),
+													xarT21aNewtypeFormP(f),
 													func() any {
 														return alOr(
-															alEqual(hn, "import"),
+															alEqual(hn, "export"),
 															func() any {
 																return alOr(
-																	alEqual(hn, "extern-c"),
+																	alEqual(hn, "import"),
 																	func() any {
 																		return alOr(
-																			alEqual(hn, "export-c"),
+																			alEqual(hn, "extern-c"),
 																			func() any {
 																				return alOr(
-																					(alEqual(hn, "module") && (flen >= 2) && symbolp(alHead(alTail(f)))),
+																					alEqual(hn, "export-c"),
 																					func() any {
-																						return alOr(xarTraitFormP(f), func() any { return xarImplFormP(f) })
+																						return alOr(
+																							(alEqual(hn, "module") && (flen >= 2) && symbolp(alHead(alTail(f)))),
+																							func() any {
+																								return alOr(xarTraitFormP(f), func() any { return xarImplFormP(f) })
+																							},
+																						)
 																					},
 																				)
 																			},
@@ -3189,6 +3194,8 @@ func xarRenderTopFormEnv(f any, env any, stbl any, lang any, annotate any, docma
 			(flen >= 3) &&
 			(symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
 			return xarRenderTypeAliasEnv(f, env, stbl, lang)
+		} else if alTruthy(xarT21aNewtypeFormP(f)) {
+			return xarT21aRenderPjtrDecl(f, env, stbl, lang)
 		} else if alEqual(hn, "export") {
 			return xarRenderExport(alTail(f), lang)
 		} else if alEqual(hn, "extern-c") {

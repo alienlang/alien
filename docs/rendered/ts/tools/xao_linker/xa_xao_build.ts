@@ -2235,7 +2235,11 @@ export function xalRunMissBuild(userPaths: unknown, fstats: unknown, srcMap: unk
   );
   const rtPid = ((al_truthy(rtJob) && (nw > 1n)) ? spawn(xalRtCompileWorker, [self(), rtJob]) : null);
   const rtSeqJob = ((al_truthy(rtJob) && (nw <= 1n)) ? rtJob : null);
-  const pres = xalIncrPipeline(userPaths, fstats, srcMap, rtX2, rtHit, rtRaw, rtSeqJob, manifestPath, outElf, compilerBin, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tScan0, tcMode);
+  const pres = xalT21aRunPipe(
+    (() => {
+      return xalIncrPipeline(userPaths, fstats, srcMap, rtX2, rtHit, rtRaw, rtSeqJob, manifestPath, outElf, compilerBin, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tScan0, tcMode);
+    })
+  );
   const rtErr = xalJoinRtActor(rtPid);
   const pipeErr = al_at(pres, 4n);
   if (al_truthy(pipeErr)) {

@@ -895,6 +895,13 @@ func xaMpatTtEval(rt any, v any, stbl any, gid any, kstk any) any {
 		return xaTrdynPatUntestable(stringDowncase(alStr(rt)))
 	} else if (pairp(rt) && symbolp(alHead(rt)) && alTruthy(xaTrdynNameP(stringDowncase(alStr(alHead(rt)))))) {
 		return xaTrdynPatUntestable(stringDowncase(alStr(alHead(rt))))
+	} else if (!(xaNtStepName(rt, stbl) == nil)) {
+		return xaMpatTtCont(
+			xaNtRepTest(v, alHead(xaNtRep(xaNtStepName(rt, stbl), stbl)), stbl),
+			stbl,
+			gid,
+			kstk,
+		)
 	} else if symbolp(rt) {
 		r := xaMpatTtName(rt, v, stbl, gid)
 		return xaMpatTtCont(alHead(r), stbl, alTail(r), kstk)

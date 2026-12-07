@@ -1413,6 +1413,8 @@ def xar_sw_render_builtin_expr(expr, env, stbl) -> str:
         std = xar_sw_render_std_builtin(hn, args, n, env, stbl)
         if (not (std is None)):
             return std
+        elif al_truthy(xar_t21a_call_p(hn, env, stbl)):
+            return xar_t21a_sw_call(hn, args, env, stbl)
         else:
             sa = xar_sw_try_struct_or_adt_call(hn, args, n, env, stbl)
             if (not (sa is None)):

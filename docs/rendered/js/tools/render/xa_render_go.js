@@ -2160,7 +2160,7 @@ function xarGoRenderBuiltinExpr(expr, env, stbl) {
         )
       )
     )
-  )(xarGoRenderIife(expr, env, stbl)), (xarAdtCtorHeadP(hn, env, stbl))(xarGoRenderAdtLit(hn, args, env, stbl)), t(xarGoRenderUserCall(hn, args, env, stbl)));
+  )(xarGoRenderIife(expr, env, stbl)), (xarAdtCtorHeadP(hn, env, stbl))(xarGoRenderAdtLit(hn, args, env, stbl)), (xarT21aCallP(hn, env, stbl))(xarT21aGoCall(hn, args, env, stbl)), t(xarGoRenderUserCall(hn, args, env, stbl)));
 }
 
 /** Render any Alien expression in value position to a Go expression string, handling atoms, zero-field ADTs, vectors, and calls. */

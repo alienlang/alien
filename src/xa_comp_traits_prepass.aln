@@ -365,6 +365,9 @@
                 (m2 (if (and strict-p (null instd)) (xa-scan-pre-st-cons " ?user_types" (nth 1 f) m1) m1))
                 (nf (if (and (pairp (cdr (cdr f))) (numberp (nth 2 f))) (nth 2 f) 0)))
            (xa-scan-pre-metas-loop (cdr forms) m2 instd (if strict-p (+ 2 (* 2 nf)) 0) strict-p)))
+        ((and (pairp f) (equal (car f) '__xa_newtype_meta))
+         (let ((m2 (if (and strict-p (null instd)) (xa-scan-pre-st-cons " ?user_types" (nth 1 f) mod) mod)))
+           (xa-scan-pre-metas-loop (cdr forms) m2 instd (if strict-p (xa-nt-genfn-count f mod) 0) strict-p)))
         ((and (pairp f) (equal (car f) '__xa_data_meta))
          (let* ((m1 (xa-scan-pre-data-meta f mod))
                 (m2 (if (and strict-p (null instd)) (xa-scan-pre-st-cons " ?user_types" (nth 1 f) m1) m1))
@@ -437,7 +440,7 @@
                 mod00))
          (strict-p (xa-cmod-strict-types-p mod))
          (mod0 (if strict-p (xa-scan-pre-mark-gen mod) mod)))
-    (xa-scan-pre-metas-loop forms mod0 nil 0 strict-p)))
+    (xa-scan-pre-metas-loop forms (xa-nt-scan-seed forms mod0) nil 0 strict-p)))
 
 ;; Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 and slots 9..10 (`mt-opts`, `acr-preempt`).
 (def xa-cflags-drop-strict (cf)
@@ -490,7 +493,7 @@
     (let* ((f (car forms))
            (rem (cdr forms)))
       (cond
-        ((and (pairp f) (or (equal (car f) '__xa_struct_meta) (equal (car f) '__xa_type_meta) (equal (car f) '__xa_mod_priv_meta) (equal (car f) '__xa_std_begin) (equal (car f) '__xa_std_end)))
+        ((and (pairp f) (or (equal (car f) '__xa_struct_meta) (equal (car f) '__xa_type_meta) (equal (car f) '__xa_mod_priv_meta) (equal (car f) '__xa_std_begin) (equal (car f) '__xa_std_end) (equal (car f) '__xa_newtype_meta)))
          (xa-scan-top-raw rem mod))
         ((and (pairp f) (equal (car f) '__xa_data_meta))
          (xa-scan-top-raw rem mod))
@@ -560,7 +563,7 @@
              (cons f nil)
              (cons (cons (car f) (cons (nth 1 f) (cons (nth 2 f) (car r)))) (cdr r)))))))
     ((or (eq (car f) 'extern-c) (eq (car f) 'export-c) (eq (car f) 'export)
-         (eq (car f) '__xa_struct_meta) (eq (car f) '__xa_type_meta) (eq (car f) '__xa_data_meta)
+         (eq (car f) '__xa_struct_meta) (eq (car f) '__xa_type_meta) (eq (car f) '__xa_data_meta) (eq (car f) '__xa_newtype_meta)
          (eq (car f) '__xa_mod_priv_meta) (eq (car f) '__xa_std_begin) (eq (car f) '__xa_std_end))
      (cons f nil))
     ;; `xa-scan-top-raw` unwraps `__xa_mod_top`; its inner form is rewritten when scanned next.

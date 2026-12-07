@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 55 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 46 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -582,7 +582,7 @@ pub fn xal_t21_defs_links_types(defs: Val, links: Val, acc: Val) -> Val {
     }
 }
 
-/// Extracts the type-position worklist of a parsed XIF1 metadata record `f`.
+/// Extracts the type-position worklist of a parsed XIF1 metadata record `f` (a `__xa_newtype_meta` contributes its base type).
 pub fn xal_t21_meta_form_types(f: Val) -> Val {
     let h = string_downcase(head(f).to_string());
     let ml = xal_list_len(f);
@@ -624,6 +624,12 @@ pub fn xal_t21_meta_form_types(f: Val) -> Val {
         xal_t21_defs_links_types((if (ml >= 7) { nth(6, f) } else { None }), (if (ml >= 8) { nth(7, f) } else { None }), None)
     } else if (h == "__xa_tdef_meta") {
         xal_t21_defs_links_types((if (ml >= 5) { vec![nth(4, f)] } else { None }), (if (ml >= 6) { nth(5, f) } else { None }), None)
+    } else if (h == "__xa_newtype_meta") {
+        if (ml >= 5) {
+            vec![nth(4, f)]
+        } else {
+            None
+        }
     } else {
         None
     }
@@ -770,128 +776,6 @@ pub fn xal_t21_iface_ok_p(metas: XalStrlist, sigs: XalVeclist) -> bool {
     }
 }
 
-/// Classifies one producer interface record: `2` (has `t21` marker), `1` (valid without `t21`), or `-1` (missing `t21`).
-pub fn xal_t21_producer_status(rec: Vec<Val>) -> i64 {
-    let metas = al_at(rec, 1);
-    let sigs = al_at(rec, 2);
-    if al_truthy(&(xal_t15_member_p(xal_t21_marker_str(), metas))) {
-        2
-    } else if (al_truthy(&(xal_t21_metas_need_marker_p(metas))) ||
-        al_truthy(&(xal_t21_sigs_need_marker_p(sigs)))) {
-        -1
-    } else {
-        1
-    }
-}
-
-/// Builds the per-producer Wave-T21 status cache (`idx -> 1|2|-1`) stored in `ictx` slot 6.
-pub fn xal_t21_status_map(imap: XalIdxvecmap, ks: XalIntlist, acc: XalIdxintmap) -> XalIdxintmap {
-    if ks.is_none() {
-        acc
-    } else {
-        let u = head(ks);
-        let rec = imap.get(u);
-        xal_t21_status_map(imap, tail(ks), map_put(acc, u, (if al_truthy(&(rec)) { xal_t21_producer_status(rec) } else { 1 })))
-    }
-}
-
-/// Formats the exact Section 7.1 missing-marker diagnostic for producer unit `u`.
-pub fn xal_t21_missing_err(u: i64) -> String {
-    concat("cross-unit interface of ", u.to_string(), " uses Wave-T21 records without the t21 marker")
-}
-
-/// Validates producer `u` directly against `imap` before flattening metadata, raising on a missing `t21` marker.
-pub fn xal_t21_chk_producer(u: i64, imap: XalIdxvecmap) -> bool {
-    let rec = imap.get(u);
-    if (al_truthy(&(rec)) && (xal_t21_producer_status(rec) == -1)) {
-        panic!("{}", xal_t21_missing_err(u));
-    } else {
-        true
-    }
-}
-
-/// Validates producer `u` using the cached status map in `ictx` slot 6 (or `imap`), raising on a missing `t21` marker.
-pub fn xal_t21_chk_producer_ctx(u: i64, ictx: Vec<Val>) -> bool {
-    let stmap = al_vec_get_or(ictx, 6, None);
-    if stmap.is_none() {
-        xal_t21_chk_producer(u, al_at(ictx, 0))
-    } else if (al_map_get_or(stmap, u, 1) == -1) {
-        panic!("{}", xal_t21_missing_err(u));
-    } else {
-        true
-    }
-}
-
-/// True when producer `u`'s interface carries `(__xa_xif_feat "t21")`.
-pub fn xal_t21_producer_has_marker_p(u: i64, ictx: Vec<Val>) -> bool {
-    let stmap = al_vec_get_or(ictx, 6, None);
-    if stmap.is_none() {
-        let rec = (al_at(ictx, 0)).get(u);
-        (if (!rec.is_none()) { xal_t15_member_p(xal_t21_marker_str(), al_at(rec, 1)) } else { None })
-    } else {
-        (al_map_get_or(stmap, u, 1) == 2)
-    }
-}
-
-/// Partitions sorted signature names by their producing unit index, adding every signature producer to `pset`.
-pub fn xal_t21_group_sigs(snames: XalStrlist, smap: XalVecmap, pset: XalIdxset, psigs: HashMap<i64, XalStrlist>) -> Val {
-    if snames.is_none() {
-        cons(pset, psigs)
-    } else {
-        let nm = head(snames);
-        let rec = smap.get(nm);
-        let u = al_at(rec, 0);
-        xal_t21_group_sigs(tail(snames), smap, map_put(pset, u, true), map_put(psigs, u, cons(nm, al_map_get_or(psigs, u, None))))
-    }
-}
-
-/// Emits `(xif-unit <idx> <t21-p>)` followed by that producer's metadata and sorted signatures for each producer in `pids`.
-pub fn xal_t21_emit_groups(pids: XalIntlist, mset: XalIdxset, psigs: HashMap<i64, XalStrlist>, ictx: Vec<Val>, acc: XalStrlist) -> XalStrlist {
-    if pids.is_none() {
-        acc
-    } else {
-        let u = head(pids);
-        let _chk = xal_t21_chk_producer_ctx(u, ictx);
-        let imap = al_at(ictx, 0);
-        let smap = al_at(ictx, 2);
-        let um_rev = (if mset.contains_key(u) { xal_xif_meta_items_one(al_at(imap.get(u), 1), None) } else { None });
-        let us_rev = xal_xif_sig_items(reverse(al_map_get_or(psigs, u, None)), smap, None);
-        if (um_rev.is_none() && us_rev.is_none()) {
-            xal_t21_emit_groups(tail(pids), mset, psigs, ictx, acc)
-        } else {
-            let hdr = concat("(xif-unit ", u.to_string(), (if al_truthy(&(xal_t21_producer_has_marker_p(u, ictx))) { " t)\n" } else { " nil)\n" }));
-            xal_t21_emit_groups(tail(pids), mset, psigs, ictx, append(us_rev, append(um_rev, cons(hdr, acc))))
-        }
-    }
-}
-
-/// Shared producer-grouped serializer for `xal-xif-meta-text-for` (phase-2 metadata imports; pins stay outside groups).
-pub fn xal_t21_meta_text_for(mods: XalIdxset, ictx: Vec<Val>) -> String {
-    let pids = xal_xif_sort_fx(map_keys(mods));
-    let items = if pids.is_none() {
-        None
-    } else {
-        xal_t21_emit_groups(pids, mods, HashMap::new(), ictx, None)
-    };
-    if items.is_none() {
-        ""
-    } else {
-        bytes_concat(cons("(", append(reverse(items), vec![")\n"])))
-    }
-}
-
-/// Shared producer-grouped serializer for `xal-xif-text-of` (both metadata and signatures grouped per producer; `xif-ustd` outside).
-pub fn xal_t21_text_of(mods: XalIdxset, snames: XalStrlist, u_items: XalStrlist, ictx: Vec<Val>) -> String {
-    let sg = xal_t21_group_sigs(snames, al_at(ictx, 2), mods, HashMap::new());
-    let pids = xal_xif_sort_fx(map_keys(head(sg)));
-    let g_items = (if pids.is_none() { None } else { xal_t21_emit_groups(pids, mods, tail(sg), ictx, None) });
-    if (g_items.is_none() && u_items.is_none()) {
-        ""
-    } else {
-        bytes_concat(cons("(", append(reverse(g_items), append(reverse(u_items), vec![")\n"]))))
-    }
-}
-
 /// Verifies linear-length grammar, budgets, canonical bounds, record C9 rejection, and `t21` marker validation.
 pub fn xal_t21_st_grammar() -> Option<String> {
     let ok_stubs = vec![
@@ -920,9 +804,17 @@ pub fn xal_t21_st_grammar() -> Option<String> {
         "Self-test failed: XIF1 rejected a valid Pillar C linear-length stub"
     } else if (!(al_truthy(&(xal_t21_st_all_stubs_p(bad_stubs, None))))) {
         "Self-test failed: XIF1 accepted an invalid Pillar C linear-length stub"
+    } else if (!((xal_err_of(xal_xif_parse(xal_t21_st_nt_xif("(+ 2 3)")))).is_none() &&
+        al_truthy(&(xal_err_of(xal_xif_parse(xal_t21_st_nt_xif("(* 1048576 (* 2 3))"))))))) {
+        "Self-test failed: XIF1 newtype base type skipped Pillar C linear-length validation"
     } else {
         None
     }
+}
+
+/// One-newtype XIF1 interface (marker plus a `__xa_newtype_meta` whose base is `(vec i64 <len>)`).
+pub fn xal_t21_st_nt_xif(len_src: String) -> String {
+    concat("XIF1\nT big\nM (__xa_xif_feat \"t21\")\nM (__xa_newtype_meta \"big\" 0 () (vec i64 ", len_src, ") \"val\" nil)\n")
 }
 
 /// Checks that every stub in `xs` matches expected validity `want`.
@@ -1009,7 +901,7 @@ pub fn xal_t21_st_provenance() -> Option<String> {
     );
     let err_mi_bad = xa_try(
         (|| {
-            xal_xif_meta_items(vec![0], imap_m_bad, None)
+            xal_xif_meta_items(vec![0], ictx_m_bad, None)
         })
     );
     let err_sel_bad = xa_try(

@@ -1069,7 +1069,7 @@
               (cond
                 ((equal mh "__xa_type_meta")
                  (or (null (xa-sb-has-p nm privmap)) in-sig))
-                ((equal mh "__xa_struct_meta")
+                ((xa-str-in mh "__xa_struct_meta" "__xa_newtype_meta")
                  (if (or (null (xa-sb-has-p nm privmap)) in-sig)
                    t
                    (let* ((mp (xa-split-mod-prefix nm))
@@ -1668,7 +1668,7 @@
                     (_auth (if (car cr) t (error (cat "Module error: identifier cannot contain '/': " (car names)))))
                     (_ok (xa-mod-chk-priv-loop-ex (list f) privmap own chk-types-p)))
                (xa-mod-enforce-loop (cdr forms) privmap hasauth (cdr cr) chk-types-p (cons f acc))))
-            ((or (equal hn "__xa_struct_meta") (equal hn "__xa_data_meta"))
+            ((xa-str-in hn "__xa_struct_meta" "__xa_data_meta" "__xa_newtype_meta")
              (if (and hasauth (pairp (cdr f)) (stringp (nth 1 f)) (null (xa-trdyn-name-p (nth 1 f))))
                (let ((tname (nth 1 f)))
                  (if (>= (string-find tname "/" 0) 0)
@@ -2069,6 +2069,7 @@
             ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data"))
              (let ((hinfo (xa-parse-type-hdr (nth 1 f) (if (equal hn "data") "Data error" "Struct error"))))
                (xa-ta-collect-sd-loop (cdr forms) (xa-avl-put (nth 0 hinfo) (nth 1 hinfo) acc))))
+            ((xa-nt-meta-form-p f) (xa-ta-collect-sd-loop (cdr forms) (xa-avl-put (nth 1 f) (nth 2 f) acc)))
             ((or (equal hn "__xa_struct_meta") (equal hn "__xa_data_meta"))
              (let ((nt (if (and (pairp (cdr (cdr (cdr (cdr f))))) (numberp (nth 4 f))) (nth 4 f) 0)))
                (xa-ta-collect-sd-loop (cdr forms) (xa-avl-put (nth 1 f) nt acc))))
@@ -2694,7 +2695,7 @@
             ((equal hn "type")
              (xa-ta-rw-top-loop (cdr forms) sdmap declstbl tamap tlim acc))
             ((or (equal hn "export") (equal hn "extern-c") (equal hn "export-c") (equal hn "__xa_mod_priv_meta")
-                 (equal hn "__xa_struct_meta") (equal hn "__xa_data_meta") (equal hn "__xa_type_meta"))
+                 (equal hn "__xa_struct_meta") (equal hn "__xa_data_meta") (equal hn "__xa_type_meta") (equal hn "__xa_newtype_meta"))
              (xa-ta-rw-top-loop (cdr forms) sdmap declstbl tamap tlim (cons f acc)))
             ((equal hn "__xa_mod_top")
              (let ((ni (xa-ta-rw-expr-eval (nth 2 f) nil sdmap tamap tlim nil)))
@@ -2837,7 +2838,7 @@
          (forms (xa-expand-type-aliases-lim (if need (car pa) forms0) nil nodelim))
          (stbl0 (xa-trat-mac-assoc-map pa (xa-mac-collect-structs forms nil)))
          (stbl (if (> nodelim 0) (xa-avl-put "__sbx_nodelim" nodelim stbl0) stbl0))
-         (res0 (xa-mac-expand-top-loop forms stbl (cons 1 (cons 'lazy forms)) nil)))
+         (res0 (let ((rf (xa-nt-rw-forms forms stbl0))) (xa-mac-expand-top-loop rf stbl (cons 1 (cons 'lazy rf)) nil))))
     (list res0 pa stbl)))
 
 ;; Finishes a `xa-expand-macros-pre-b` result: Pass B, the sandbox node-budget check and privacy enforcement.

@@ -321,7 +321,7 @@ function xaeT18BuiltinLeafP(s) {
   return pairp(xaeT18LeafTest(s, null));
 }
 
-/** Tests `val` against a nominal struct or ADT name in `smap`, returning `(ok . bool)` or `'unknown`. */
+/** Tests `val` against a nominal struct, newtype, or ADT name in `smap`, returning `(ok . bool)` or `'unknown`. */
 // local
 function xaeT18NominalTest(nm, val, smap) {
   const st = xaeStructLookup(nm, smap);
@@ -333,7 +333,9 @@ function xaeT18NominalTest(nm, val, smap) {
   } else {
     const low = stringDowncase(al_str(nm));
     const dt = (smap.get(stringToSymbol(("__dtype:" + low))) ?? null);
-    if ((dt === null)) {
+    if (al_truthy(xaeT21aIsNewtypeP(low, smap))) {
+      return cons(sym("ok"), xaeT21aTypePatTest(low, val, smap));
+    } else if ((dt === null)) {
       return sym("unknown");
     } else {
       return cons(
@@ -593,6 +595,7 @@ function xaeT18RtTypeValidP(rawTy, smap, tpset) {
     } else if (al_truthy(xaeT18BuiltinLeafP(low))) {
       return true;
     } else if (((!(xaeStructLookup(ty, smap) === null)) ||
+      al_truthy(xaeT21aIsNewtypeP(low, smap)) ||
       (!((smap.get(stringToSymbol(("__dtype:" + low))) ?? null) === null)))) {
       return true;
     } else {
@@ -601,8 +604,12 @@ function xaeT18RtTypeValidP(rawTy, smap, tpset) {
   } else if ((pairp(ty) && symbolp(head(ty)) && (!(head(ty) === null)))) {
     return xaeT18ChkCompoundTy(ty, rawTy, ((hs) => {
       return (
-        al_bool((!(xaeStructLookup(stringToSymbol(hs), smap) === null))) ||
-        al_bool((!((smap.get(stringToSymbol(("__dtype:" + hs))) ?? null) === null)))
+        (!(xaeStructLookup(stringToSymbol(hs), smap) === null))
+          ? true
+          : al_or(
+            xaeT21aIsNewtypeP(hs, smap),
+            () => al_bool((!((smap.get(stringToSymbol(("__dtype:" + hs))) ?? null) === null)))
+          )
       );
     }), ((x) => {
       return xaeT12RefineP(x, smap, tpset);
@@ -636,6 +643,7 @@ function xaeT18SmvTypeValidP(rawTy, tbl, fntps) {
     } else if (((!((tbl.get(("s:" + low)) ?? null) === null)) ||
       (!((tbl.get(("d:" + low)) ?? null) === null)) ||
       (!(xaeStructLookup(ty, smap) === null)) ||
+      al_truthy(xaeT21aIsNewtypeP(low, smap)) ||
       (!((smap.get(stringToSymbol(("__dtype:" + low))) ?? null) === null)))) {
       return true;
     } else {
@@ -644,14 +652,20 @@ function xaeT18SmvTypeValidP(rawTy, tbl, fntps) {
   } else if ((pairp(ty) && symbolp(head(ty)) && (!(head(ty) === null)))) {
     return xaeT18ChkCompoundTy(ty, rawTy, ((hs) => {
       return (
-        al_bool((!((tbl.get(("s:" + hs)) ?? null) === null))) ||
-        (
-          al_bool((!((tbl.get(("d:" + hs)) ?? null) === null))) ||
-          (
-            al_bool((!(xaeStructLookup(stringToSymbol(hs), smap) === null))) ||
-            al_bool((!((smap.get(stringToSymbol(("__dtype:" + hs))) ?? null) === null)))
+        (!((tbl.get(("s:" + hs)) ?? null) === null))
+          ? true
+          : (
+            (!((tbl.get(("d:" + hs)) ?? null) === null))
+              ? true
+              : (
+                (!(xaeStructLookup(stringToSymbol(hs), smap) === null))
+                  ? true
+                  : al_or(
+                    xaeT21aIsNewtypeP(hs, smap),
+                    () => al_bool((!((smap.get(stringToSymbol(("__dtype:" + hs))) ?? null) === null)))
+                  )
+              )
           )
-        )
       );
     }), ((x) => {
       return ((al_len(smap) > 0n) ? xaeT12RefineP(x, smap, fntps) : null);

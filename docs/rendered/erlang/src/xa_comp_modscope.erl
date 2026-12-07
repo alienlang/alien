@@ -1139,9 +1139,9 @@ xa_expand_program_pm(Forms0, Ifm) ->
             _Nchk = xa_mod_chk_nested_modimp(Forms),
             Hasm = xa_mod_has_forms_p(Forms),
             case (Hasm =:= nil orelse Hasm =:= []) of
-                true -> al_cons(Forms, Spm);
+                true -> al_cons(xa_nt_desugar_forms(Forms), Spm);
                 false ->
-                    Ex = xa_expand_modules_if(Forms, Ifm),
+                    Ex = xa_expand_modules_if(xa_nt_desugar_forms(Forms), Ifm),
                     Pm = al_nth(1, xa_mod_find_privmeta(Ex, nil, nil, nil, nil)),
                     al_cons(xa_mod_enforce_privs(Ex), case (Pm =:= nil orelse Pm =:= []) of
     true -> Spm;
@@ -1227,7 +1227,7 @@ xa_xao_iface_with_xme(Forms0, Extforms) ->
         false -> nil
     end,
     _Ok = xa_xao_chk_ifitems(Items0),
-    Items = xa_xao_drop_unit_items(Items0, nil),
+    Items = xa_nte_items(Items0),
     _T18 = xa_tref_chk_items_t18(Items, nil, nil),
     Ifm = xa_xif_pick_item_metas(Items, nil),
     xa_xao_iface_core(

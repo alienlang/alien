@@ -1619,46 +1619,50 @@ xar_thread_bad_head_p(Hn) ->
                                                                                                                                                                                     case (Hn =:= "data") of
                                                                                                                                                                                         AlOr_23 when AlOr_23 =/= nil, AlOr_23 =/= false -> AlOr_23;
                                                                                                                                                                                         _ ->
-                                                                                                                                                                                            case (Hn =:= "module") of
+                                                                                                                                                                                            case (Hn =:= "newtype") of
                                                                                                                                                                                                 AlOr_24 when AlOr_24 =/= nil, AlOr_24 =/= false -> AlOr_24;
                                                                                                                                                                                                 _ ->
-                                                                                                                                                                                                    case (Hn =:= "import") of
+                                                                                                                                                                                                    case (Hn =:= "module") of
                                                                                                                                                                                                         AlOr_25 when AlOr_25 =/= nil, AlOr_25 =/= false -> AlOr_25;
                                                                                                                                                                                                         _ ->
-                                                                                                                                                                                                            case (Hn =:= "export") of
+                                                                                                                                                                                                            case (Hn =:= "import") of
                                                                                                                                                                                                                 AlOr_26 when AlOr_26 =/= nil, AlOr_26 =/= false -> AlOr_26;
                                                                                                                                                                                                                 _ ->
-                                                                                                                                                                                                                    case (Hn =:= "setq") of
+                                                                                                                                                                                                                    case (Hn =:= "export") of
                                                                                                                                                                                                                         AlOr_27 when AlOr_27 =/= nil, AlOr_27 =/= false -> AlOr_27;
                                                                                                                                                                                                                         _ ->
-                                                                                                                                                                                                                            case (Hn =:= "defvar") of
+                                                                                                                                                                                                                            case (Hn =:= "setq") of
                                                                                                                                                                                                                                 AlOr_28 when AlOr_28 =/= nil, AlOr_28 =/= false -> AlOr_28;
                                                                                                                                                                                                                                 _ ->
-                                                                                                                                                                                                                                    case (Hn =:= "while") of
+                                                                                                                                                                                                                                    case (Hn =:= "defvar") of
                                                                                                                                                                                                                                         AlOr_29 when AlOr_29 =/= nil, AlOr_29 =/= false -> AlOr_29;
                                                                                                                                                                                                                                         _ ->
-                                                                                                                                                                                                                                            case (Hn =:= "with-arena") of
+                                                                                                                                                                                                                                            case (Hn =:= "while") of
                                                                                                                                                                                                                                                 AlOr_30 when AlOr_30 =/= nil, AlOr_30 =/= false -> AlOr_30;
                                                                                                                                                                                                                                                 _ ->
-                                                                                                                                                                                                                                                    case (Hn =:= "catch-return") of
+                                                                                                                                                                                                                                                    case (Hn =:= "with-arena") of
                                                                                                                                                                                                                                                         AlOr_31 when AlOr_31 =/= nil, AlOr_31 =/= false -> AlOr_31;
                                                                                                                                                                                                                                                         _ ->
-                                                                                                                                                                                                                                                            case (Hn =:= "return-val") of
+                                                                                                                                                                                                                                                            case (Hn =:= "catch-return") of
                                                                                                                                                                                                                                                                 AlOr_32 when AlOr_32 =/= nil, AlOr_32 =/= false -> AlOr_32;
                                                                                                                                                                                                                                                                 _ ->
-                                                                                                                                                                                                                                                                    case (Hn =:= "values") of
+                                                                                                                                                                                                                                                                    case (Hn =:= "return-val") of
                                                                                                                                                                                                                                                                         AlOr_33 when AlOr_33 =/= nil, AlOr_33 =/= false -> AlOr_33;
                                                                                                                                                                                                                                                                         _ ->
-                                                                                                                                                                                                                                                                            case (Hn =:= "future") of
+                                                                                                                                                                                                                                                                            case (Hn =:= "values") of
                                                                                                                                                                                                                                                                                 AlOr_34 when AlOr_34 =/= nil, AlOr_34 =/= false -> AlOr_34;
                                                                                                                                                                                                                                                                                 _ ->
-                                                                                                                                                                                                                                                                                    case (Hn =:= "map") of
+                                                                                                                                                                                                                                                                                    case (Hn =:= "future") of
                                                                                                                                                                                                                                                                                         AlOr_35 when AlOr_35 =/= nil, AlOr_35 =/= false -> AlOr_35;
                                                                                                                                                                                                                                                                                         _ ->
-                                                                                                                                                                                                                                                                                            case (Hn =:= "->>") of
+                                                                                                                                                                                                                                                                                            case (Hn =:= "map") of
                                                                                                                                                                                                                                                                                                 AlOr_36 when AlOr_36 =/= nil, AlOr_36 =/= false -> AlOr_36;
                                                                                                                                                                                                                                                                                                 _ ->
-                                                                                                                                                                                                                                                                                                    xar_t18_binding_p(al_sym(Hn))
+                                                                                                                                                                                                                                                                                                    case (Hn =:= "->>") of
+                                                                                                                                                                                                                                                                                                        AlOr_37 when AlOr_37 =/= nil, AlOr_37 =/= false -> AlOr_37;
+                                                                                                                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                                                                                                                            xar_t18_binding_p(al_sym(Hn))
+                                                                                                                                                                                                                                                                                                    end
                                                                                                                                                                                                                                                                                             end
                                                                                                                                                                                                                                                                                     end
                                                                                                                                                                                                                                                                             end
@@ -2050,68 +2054,71 @@ xar_render_compound_call(Expr, Hd, Hn, Args, N, Env, Stbl, Lang) ->
                                                     ["mmap-file", "f64-vec-axpy", "f64-vec-set", "f32-vec-set", "f32-vec-dot", "f32-vec-add", "f32-vec-scale", "i32-vec-set", "i32-vec-add", "i32-vec-dot", "u8-vec-set", "u8-vec-find", "xa-jit-sandbox-stats", "xa-jit-sandbox-isolated", "unix-listen", "unix-accept", "unix-connect", "unix-read-line", "unix-write", "unix-close"]
                                                 )) of
                                                     true -> xar_pjtr_m_call_list(xar_env_lookup_str(Hn, Env, Lang), Args, Env, Stbl, Lang);
-                                                    false -> case al_truthy(xar_adt_ctor_head_p(Hn, Env, Stbl)) of
-                                                        true -> {values, AdtKey, BaseKey, Vmem, Tmod} = xar_resolve_adt_var(Hn, Env, Stbl),
-                                                        Kw = xar_env_kw(Env),
-                                                        Vname = xar_lookup_pascal_in(Hn, Env, Stbl, Kw, Lang),
-                                                        EnumRaw = maps:get(AdtKey, Stbl, nil),
-                                                        EnumKey = case (Tmod =:= nil orelse Tmod =:= []) of
-                                                            true -> EnumRaw;
-                                                            false -> (Tmod ++ "/" ++ EnumRaw)
-                                                        end,
-                                                        Ctor = case (Lang =:= "rust") of
-                                                            true -> (xar_lookup_pascal_in(EnumKey, Env, Stbl, Kw, Lang) ++ "::" ++ Vname);
-                                                            false -> Vname
-                                                        end,
-                                                        Vals0_1 = xar_render_expr_list(Args, Env, Stbl, Lang, nil),
-                                                        Vals_1 = case (Lang =:= "rust") of
-                                                            true -> xar_wrap_rust_box_args(Vals0_1, maps:get(("__adt_self_" ++ BaseKey), Stbl, nil), nil);
-                                                            false -> Vals0_1
-                                                        end,
-                                                        case ((Lang =:= "rust") andalso (Vals_1 =:= nil orelse Vals_1 =:= [])) of
-                                                            true -> Ctor;
-                                                            false -> xar_fmt_delim((Ctor ++ "("), ")", Vals_1, xar_lang_unit(Lang), nil, 100)
-                                                        end;
-                                                        false -> RawHd = al_str(Hd),
-                                                        Btv = case (Lang =:= "rust") of
-                                                            true -> xar_rust_call_bound_tv_in(RawHd, Args, Env, Stbl);
-                                                            false -> nil
-                                                        end,
-                                                        Fn = case (not (Btv =:= nil orelse Btv =:= [])) of
-                                                            true -> (Btv ++ "::" ++ xar_sanitize_ident(xar_key_base(RawHd), "rust", xar_env_kw(Env)));
-                                                            false -> xar_env_lookup_in_opt(RawHd, Env, Stbl, Lang, nil)
-                                                        end,
-                                                        Vals0_2 = xar_render_expr_list(Args, Env, Stbl, Lang, nil),
-                                                        Vals1 = case (Lang =:= "rust") of
-                                                            true ->
-                                                                Vp = xar_rust_pack_args(Vals0_2, xar_varfn_call_k(RawHd, Env, Stbl, Lang)),
-                                                                Bslots = xar_t21_rust_bor_slots(RawHd, Env, Stbl),
-                                                                case (Bslots =:= nil orelse Bslots =:= []) of
-                                                                    true -> Vp;
-                                                                    false -> xar_t21_rust_bor_call_args(Args, Vp, Bslots, Stbl, nil)
-                                                                end;
-                                                            false -> Vals0_2
-                                                        end,
-                                                        Vals_2 = case (not (Btv =:= nil orelse Btv =:= [])) of
-                                                            true -> xar_t18b_rust_bound_args(RawHd, xar_rust_clone_bound_args_typed(Args, Vals1, Stbl, nil), Env, Stbl);
-                                                            false -> case ((Lang =:= "rust") andalso
-                                                                (not (Stbl =:= nil orelse Stbl =:= [])) andalso
-                                                                al_null(maps:get(RawHd, xar_env_rmap(Env), nil)) andalso
-                                                                ((maps:is_key("__has_traits", Stbl) andalso
-                                                                        al_truthy(begin
-                                                                            {values, Tl, Mlow} = xar_method_trait_in(RawHd, Env, Stbl),
-                                                                            case (not (Tl =:= nil orelse Tl =:= [])) of
-                                                                                true ->
-                                                                                    xar_trait_owns_method_p(Tl, Mlow, Stbl);
-                                                                                false -> nil
-                                                                            end
-                                                                        end)) orelse
-                                                                    al_truthy(xar_t15_pjtr_rust_where_fn_p(RawHd, Env, Stbl)))) of
-                                                                true -> xar_rust_coerce_trait_str_args(Args, Vals1, Stbl, nil);
-                                                                false -> Vals1
-                                                            end
-                                                        end,
-                                                        xar_fmt_delim((Fn ++ "("), ")", Vals_2, xar_lang_unit(Lang), nil, 100)
+                                                    false -> case al_truthy(xar_t21a_call_p(Hn, Env, Stbl)) of
+                                                        true -> xar_t21a_pjtr_call(Hn, Args, Env, Stbl, Lang);
+                                                        false -> case al_truthy(xar_adt_ctor_head_p(Hn, Env, Stbl)) of
+                                                            true -> {values, AdtKey, BaseKey, Vmem, Tmod} = xar_resolve_adt_var(Hn, Env, Stbl),
+                                                            Kw = xar_env_kw(Env),
+                                                            Vname = xar_lookup_pascal_in(Hn, Env, Stbl, Kw, Lang),
+                                                            EnumRaw = maps:get(AdtKey, Stbl, nil),
+                                                            EnumKey = case (Tmod =:= nil orelse Tmod =:= []) of
+                                                                true -> EnumRaw;
+                                                                false -> (Tmod ++ "/" ++ EnumRaw)
+                                                            end,
+                                                            Ctor = case (Lang =:= "rust") of
+                                                                true -> (xar_lookup_pascal_in(EnumKey, Env, Stbl, Kw, Lang) ++ "::" ++ Vname);
+                                                                false -> Vname
+                                                            end,
+                                                            Vals0_1 = xar_render_expr_list(Args, Env, Stbl, Lang, nil),
+                                                            Vals_1 = case (Lang =:= "rust") of
+                                                                true -> xar_wrap_rust_box_args(Vals0_1, maps:get(("__adt_self_" ++ BaseKey), Stbl, nil), nil);
+                                                                false -> Vals0_1
+                                                            end,
+                                                            case ((Lang =:= "rust") andalso (Vals_1 =:= nil orelse Vals_1 =:= [])) of
+                                                                true -> Ctor;
+                                                                false -> xar_fmt_delim((Ctor ++ "("), ")", Vals_1, xar_lang_unit(Lang), nil, 100)
+                                                            end;
+                                                            false -> RawHd = al_str(Hd),
+                                                            Btv = case (Lang =:= "rust") of
+                                                                true -> xar_rust_call_bound_tv_in(RawHd, Args, Env, Stbl);
+                                                                false -> nil
+                                                            end,
+                                                            Fn = case (not (Btv =:= nil orelse Btv =:= [])) of
+                                                                true -> (Btv ++ "::" ++ xar_sanitize_ident(xar_key_base(RawHd), "rust", xar_env_kw(Env)));
+                                                                false -> xar_env_lookup_in_opt(RawHd, Env, Stbl, Lang, nil)
+                                                            end,
+                                                            Vals0_2 = xar_render_expr_list(Args, Env, Stbl, Lang, nil),
+                                                            Vals1 = case (Lang =:= "rust") of
+                                                                true ->
+                                                                    Vp = xar_rust_pack_args(Vals0_2, xar_varfn_call_k(RawHd, Env, Stbl, Lang)),
+                                                                    Bslots = xar_t21_rust_bor_slots(RawHd, Env, Stbl),
+                                                                    case (Bslots =:= nil orelse Bslots =:= []) of
+                                                                        true -> Vp;
+                                                                        false -> xar_t21_rust_bor_call_args(Args, Vp, Bslots, Stbl, nil)
+                                                                    end;
+                                                                false -> Vals0_2
+                                                            end,
+                                                            Vals_2 = case (not (Btv =:= nil orelse Btv =:= [])) of
+                                                                true -> xar_t18b_rust_bound_args(RawHd, xar_rust_clone_bound_args_typed(Args, Vals1, Stbl, nil), Env, Stbl);
+                                                                false -> case ((Lang =:= "rust") andalso
+                                                                    (not (Stbl =:= nil orelse Stbl =:= [])) andalso
+                                                                    al_null(maps:get(RawHd, xar_env_rmap(Env), nil)) andalso
+                                                                    ((maps:is_key("__has_traits", Stbl) andalso
+                                                                            al_truthy(begin
+                                                                                {values, Tl, Mlow} = xar_method_trait_in(RawHd, Env, Stbl),
+                                                                                case (not (Tl =:= nil orelse Tl =:= [])) of
+                                                                                    true ->
+                                                                                        xar_trait_owns_method_p(Tl, Mlow, Stbl);
+                                                                                    false -> nil
+                                                                                end
+                                                                            end)) orelse
+                                                                        al_truthy(xar_t15_pjtr_rust_where_fn_p(RawHd, Env, Stbl)))) of
+                                                                    true -> xar_rust_coerce_trait_str_args(Args, Vals1, Stbl, nil);
+                                                                    false -> Vals1
+                                                                end
+                                                            end,
+                                                            xar_fmt_delim((Fn ++ "("), ")", Vals_2, xar_lang_unit(Lang), nil, 100)
+                                                        end
                                                     end
                                                 end
                                             end

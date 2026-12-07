@@ -1346,7 +1346,11 @@ func xarStNeonR1R9(td any) (any, any) {
 							}()
 							ok8j := ((alHead(jr8) == 0) && alEqual(xarTrim(alHead(alTail(jr8))), "2,2.5"))
 							txtOk := alAnd(
-								xarStrContainsP(r2Rs, "pub fn al_toplevel()"),
+								xarStMChk(
+									r2Rs,
+									_has("#[repr(transparent)]", "pub struct Score(pub i64);"),
+									_no("newtype(", "al_toplevel"),
+								),
 								func() any {
 									return alAnd(
 										xarStrContainsP(r2Erl, "[quasiquote, ['+', [unquote, X], 1]]"),

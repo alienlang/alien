@@ -2724,25 +2724,28 @@ xa_fncap_scan_loop(Stk, Funs, St, Effctx) ->
                                                     false -> Rem
                                                 end,
                                                 xa_fncap_scan_loop(S1_3, Funs, xa_fncap_st_uniq_bit(St, 4), Effctx);
-                                                false -> case (Hn =:= "__xa_uniq") of
-                                                    true -> S1_4 = case al_pairp(al_cdr(Args)) of
-                                                        true -> al_cons(al_cons(al_nth(1, Args), Bnd), Rem);
-                                                        false -> Rem
-                                                    end,
-                                                    B1 = case ((is_list(Args) andalso Args =/= []) andalso (not al_null(al_car(Args)))) of
-                                                        true -> 1;
-                                                        false -> 0
-                                                    end,
-                                                    B2 = case (al_pairp(al_cdr(Args)) andalso al_pairp(al_cdr(al_cdr(Args)))) of
-                                                        true -> 2;
-                                                        false -> 0
-                                                    end,
-                                                    Bits = (8 bor (B1 bor B2)),
-                                                    St1_3 = xa_fncap_st_uniq_bit(St, Bits),
-                                                    xa_fncap_scan_loop(S1_4, Funs, St1_3, Effctx);
-                                                    false -> case (Hn =:= "__xa_while") of
-                                                        true -> xa_fncap_scan_loop(xa_push_exprs_with(Bnd, Rem, Args), Funs, St, Effctx);
-                                                        false -> xa_fncap_scan_call(Hn, Args, Bnd, Rem, Funs, St, Effctx)
+                                                false -> case (al_truthy(xa_nt_cast_head_p(Hn)) andalso al_pairp(al_cdr(Args))) of
+                                                    true -> xa_fncap_scan_loop(al_cons(al_cons(al_nth(1, Args), Bnd), Rem), Funs, St, Effctx);
+                                                    false -> case (Hn =:= "__xa_uniq") of
+                                                        true -> S1_4 = case al_pairp(al_cdr(Args)) of
+                                                            true -> al_cons(al_cons(al_nth(1, Args), Bnd), Rem);
+                                                            false -> Rem
+                                                        end,
+                                                        B1 = case ((is_list(Args) andalso Args =/= []) andalso (not al_null(al_car(Args)))) of
+                                                            true -> 1;
+                                                            false -> 0
+                                                        end,
+                                                        B2 = case (al_pairp(al_cdr(Args)) andalso al_pairp(al_cdr(al_cdr(Args)))) of
+                                                            true -> 2;
+                                                            false -> 0
+                                                        end,
+                                                        Bits = (8 bor (B1 bor B2)),
+                                                        St1_3 = xa_fncap_st_uniq_bit(St, Bits),
+                                                        xa_fncap_scan_loop(S1_4, Funs, St1_3, Effctx);
+                                                        false -> case (Hn =:= "__xa_while") of
+                                                            true -> xa_fncap_scan_loop(xa_push_exprs_with(Bnd, Rem, Args), Funs, St, Effctx);
+                                                            false -> xa_fncap_scan_call(Hn, Args, Bnd, Rem, Funs, St, Effctx)
+                                                        end
                                                     end
                                                 end
                                             end

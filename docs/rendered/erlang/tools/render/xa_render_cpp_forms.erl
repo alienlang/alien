@@ -3315,7 +3315,8 @@ xar_cpp_scope_last_defs(Forms, Idx, Env, Stbl, LastVal, LastTy, AllTys, RawVals)
                             );
                             false -> case ((al_truthy(xar_str_eq2(Hn, "struct", "defstruct")) orelse
                                     al_truthy(xar_str_eq2(Hn, "data", "deftype")) orelse
-                                    (Hn =:= "type")) andalso
+                                    (Hn =:= "type") orelse
+                                    (Hn =:= "newtype")) andalso
                                 (Flen >= 2) andalso
                                 (is_atom(al_car(al_cdr(F))) orelse
                                     (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
@@ -3409,7 +3410,7 @@ xar_cpp_type_decl_form_p(F) ->
                         end of
                             AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                             _ ->
-                                ((Hn =:= "type") andalso
+                                (((Hn =:= "type") orelse (Hn =:= "newtype")) andalso
                                     (Flen >= 3) andalso
                                     (is_atom(al_car(al_cdr(F))) orelse
                                         (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F)))))))
@@ -3481,7 +3482,7 @@ xar_cpp_find_fwd_types(Forms, Idx, LastTy, AllTys, Defined, Env, Stbl, NeedFwd) 
                                     xar_cpp_collect_fields_ty_refs(Fields, AllTys, #{});
                                     false -> case al_truthy(xar_str_eq2(Hn, "data", "deftype")) of
                                         true -> xar_cpp_collect_variants_ty_refs(al_cdr(al_cdr(F)), AllTys, #{});
-                                        false -> case (Hn =:= "type") of
+                                        false -> case ((Hn =:= "type") orelse (Hn =:= "newtype")) of
                                             true -> xar_cpp_collect_ty_refs(al_car(al_cdr(al_cdr(F))), AllTys, #{});
                                             false -> #{}
                                         end
@@ -3936,7 +3937,10 @@ xar_cpp_render_pass1(Items, LastTy, AllTys, FwdTypes, Defined, SplitMods, SplitS
                                                 true -> xar_cpp_render_defstruct_env(F, Env, Stbl, FwdTypes, UndefSet);
                                                 false -> case al_truthy(xar_str_eq2(Hn, "data", "deftype")) of
                                                     true -> xar_cpp_render_data_env(F, Env, Stbl, FwdTypes, UndefSet);
-                                                    false -> xar_cpp_render_type_alias_env(F, Env, Stbl)
+                                                    false -> case (Hn =:= "newtype") of
+                                                        true -> xar_t21a_render_cpp_decl(F, Env, Stbl);
+                                                        false -> xar_cpp_render_type_alias_env(F, Env, Stbl)
+                                                    end
                                                 end
                                             end,
                                             Ann_7 = case al_truthy(Annotate) of

@@ -22,7 +22,8 @@
     ((equal nm "t18") (xae-test-t18))
     ((equal nm "t18c") (xae-test-t18c))
     ((equal nm "t18b") (xae-test-t18b))
-    ((equal nm "t21c") (xae-test-t21c))
+     ((equal nm "t21c") (xae-test-t21c))
+     ((equal nm "t21a") (xae-test-t21a))
     ((equal nm "parity") (xae-test-parity))
     (t nil)))
 
@@ -2030,5 +2031,5 @@
 (def xae-run-self-test () -> i64 (!io !fs !net !exec !actors !jit !try)
   (xae-run-all-suites
     (list "vec" "mv" "fx" "case" "pmap" "bytes" "str" "vis" "jit" "actor" "dist" "sys" "v2" "sprint234" "t9c" "t11"
-          "t12" "t15" "t18" "t18c" "t18b" "t21c" "parity")
+          "t12" "t15" "t18" "t18c" "t18b" "t21c" "t21a" "parity")
     nil nil))

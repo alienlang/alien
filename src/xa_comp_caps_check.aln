@@ -931,8 +931,9 @@
   (if (null args)
     (xa-uq-cont 'shared dead uid kstk state)
     (let* ((pt (if (null pu) nil (car pu)))
-           (rpu (if (null pu) nil (cdr pu))))
-      (xa-uq-eval (car args) (and (xa-bor-slot-p pt) (symbolp (car args))) env dead uid
+           (rpu (if (null pu) nil (cdr pu)))
+           (a0 (if (xa-bor-slot-p pt) (car (xa-nt-unproj-args (list (car args)) (xa-nth-safe 4 state) nil)) (car args))))
+      (xa-uq-eval a0 (and (xa-bor-slot-p pt) (symbolp a0)) env dead uid
         (cons (list 'call-arg pt (cdr args) (+ idx 1) rpu fname env) kstk)
         state))))
 
@@ -966,16 +967,18 @@
       (xa-uq-eval a0 (symbolp a0) env dead uid (cons (list 'ro-arg (cdr args) env) kstk) state))))
 
 ;; Entry point for read-only builtin argument evaluation that guards all borrowed `!T` symbols against sibling consumption.
-(def xa-uq-eval-ro-args (args env dead uid kstk state)
-  (let ((bs (xa-uq-collect-ro-borrows args env nil)))
+(def xa-uq-eval-ro-args (args0 env dead uid kstk state)
+  (let* ((args (xa-nt-unproj-args args0 (xa-nth-safe 4 state) nil))
+         (bs (xa-uq-collect-ro-borrows args env nil)))
     (xa-uq-eval-ro-args-loop args env dead uid
       (if (null bs) kstk (cons (list 'chk-borrows bs) kstk))
       state)))
 
-;; Evaluates `(vec-push v x)`: borrows only the receiver `v` read-only, treats the pushed element `x` as a storing
-;; position (rejecting `&T` borrows and consuming `!T` owners), guards `v` against sibling consumption, and returns fresh.
+;; Evaluates `(vec-push v x)`: borrows only the receiver `v` read-only (a newtype field projection `(buf-val b)`
+;; borrows its owner `b`), treats the pushed element `x` as a storing position (rejecting `&T` borrows and consuming
+;; `!T` owners), guards `v` against sibling consumption, and returns fresh.
 (def xa-uq-eval-vec-push (bhn args env dead uid kstk state)
-  (let* ((ro-arg (list (nth 0 args)))
+  (let* ((ro-arg (xa-nt-unproj-args (list (nth 0 args)) (xa-nth-safe 4 state) nil))
          (bs (xa-uq-collect-ro-borrows ro-arg env nil))
          (rbase (xa-uq-vecx-res-base args env))
          (k1 (cons (list 'ret-fresh rbase) kstk))
@@ -988,6 +991,7 @@
 ;; read-only borrows, updaters, and fresh constructors.
 (def xa-uq-eval-call (hn args borrow-p env dead uid kstk state)
   (cond
+    ((and (xa-nt-cast-head-p hn) (pairp (cdr args))) (xa-uq-eval (nth 1 args) borrow-p env dead uid kstk state))
     ((equal hn "__xa_par_vec")
      (xa-uq-eval-fn-args args 0 nil hn env dead uid (cons (list 'ret-fresh "vec") kstk) state))
     ((equal hn "__xa_par_ref")
@@ -1010,7 +1014,7 @@
            (if (and (or (equal bhn "map-get-or") (equal bhn "get-or") (equal bhn "vec-get-or"))
                  (equal (xa-list-len args) 3)
                  (or is-bi (null stypes) (null (xa-sb-get-val (cat " ?user_std:" bhn) stypes))))
-             (let* ((ro-pair (list (nth 0 args) (nth 1 args)))
+             (let* ((ro-pair (cons (car (xa-nt-unproj-args (list (nth 0 args)) stypes nil)) (list (nth 1 args))))
                     (bs (xa-uq-collect-ro-borrows ro-pair env nil))
                     (k1 (cons (list 'ret-shared) kstk))
                     (k2 (if (null bs) k1 (cons (list 'chk-borrows bs) k1))))

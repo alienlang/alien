@@ -644,6 +644,8 @@ function xafEmitListNode(src: unknown, nd: unknown, col: unknown): unknown {
       } else {
         return xafEmitListDefault(src, nd, hdS, args, trail, col);
       }
+    } else if (al_eq(al_vec_get_or(nd, 6n, null), sym("t21a-newtype"))) {
+      return xafT21aEmitNewtype(src, nd, hdS, args, trail, col);
     } else {
       return xafEmitListDefault(src, nd, hdS, args, trail, col);
     }
@@ -1104,6 +1106,7 @@ function xafStreamPrescan(src: string, i: bigint, n: bigint, decls: readonly (re
             al_equal(hn, "struct") ||
             al_equal(hn, "defstruct") ||
             al_equal(hn, "data") ||
+            al_equal(hn, "newtype") ||
             al_equal(hn, "trait") ||
             al_equal(hn, "impl"))) {
             return xafPrescanDecl(src, p, n, decls, ldefs, hasUq);

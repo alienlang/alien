@@ -558,6 +558,7 @@ def xal_scan_atom_head(s: str, e: int, n: int, depth: int, hst: int, hkind: int,
             return xal_scan_loop(s, e, n, depth, None, 7, 0, "", 0, defuns, ldefuns, top_ord, nrefs, xal_decl_start(mst_tr, "export"))
         elif (al_equal(tok, "struct") or
             al_equal(tok, "defstruct") or
+            al_equal(tok, "newtype") or
             al_equal(tok, "data") or
             al_equal(tok, "type") or
             al_equal(tok, "trait") or

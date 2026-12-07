@@ -427,7 +427,7 @@
 ;; macro call (or unknown form) that may itself generate defmacro/def forms alien-opt cannot see, so the whole file
 ;; then falls back to strict mode (every call head must be a core form/builtin or defined by a literal def here).
 (def xao-mg-decl-head-p ((hd sym)) -> bool
-  (or (xao-defun-head-p hd) (eq hd 'defmacro) (eq hd 'defstruct) (eq hd 'struct) (eq hd 'data)
+  (or (xao-defun-head-p hd) (eq hd 'defmacro) (eq hd 'defstruct) (eq hd 'struct) (eq hd 'data) (eq hd 'newtype)
       (eq hd 'type) (eq hd 'module) (eq hd 'import) (eq hd 'export)
       (eq hd 'trait) (eq hd 'impl)))
 

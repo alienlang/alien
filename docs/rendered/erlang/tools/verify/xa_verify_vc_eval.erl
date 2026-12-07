@@ -1919,7 +1919,18 @@ xan_vc_eval_app_b(Hd, Args, Alen, Expr, Env, St, Genv, ExpK) ->
                                                                                 (ar(xan_vc_eval_args_typed(Args, Pkinds, Env, St, Genv)))(),
                                                                                 xan_vc_eval_fn_call(Hd, ar, Genv, ExpK, nil)
                                                                             );
-                                                                            false -> al_cons(nil, ("Unsupported or unmodeled op in verified contract/body: (" ++ al_str(Hd) ++ " ...)"))
+                                                                            false -> case ((Alen =:= 1) andalso
+                                                                                (not al_null(xan_t21a_nom_pred_target(Hd, xan_ge_smap(Genv), xan_ge_dmap(Genv))))) of
+                                                                                true -> xan_t21a_eval_nom_pred(
+                                                                                    xan_t21a_nom_pred_target(Hd, xan_ge_smap(Genv), xan_ge_dmap(Genv)),
+                                                                                    Hd,
+                                                                                    Args,
+                                                                                    Env,
+                                                                                    St,
+                                                                                    Genv
+                                                                                );
+                                                                                false -> al_cons(nil, ("Unsupported or unmodeled op in verified contract/body: (" ++ al_str(Hd) ++ " ...)"))
+                                                                            end
                                                                         end
                                                                     end
                                                                 end

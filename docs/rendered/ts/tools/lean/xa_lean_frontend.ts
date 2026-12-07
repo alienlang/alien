@@ -2999,14 +2999,18 @@ export function xalStructRawF64P(srec: unknown): unknown {
 
 /** Emits the Lean `AVal -> Bool` runtime type-guard predicate matching AOT's subtag check for struct `sn` (152/120/104). */
 export function xalStructGuardPred(sn: unknown, srec: unknown): unknown {
-  const tag = xalLeanStr(("__struct_" + al_str(sn)));
-  const nf = al_str(xalProperListLen(al_at(srec, 1n)));
-  if (al_truthy(xalStructRawI64P(srec))) {
-    return ("(aIsRawStruct 0 " + tag + " " + nf + ")");
-  } else if (al_truthy(xalStructRawF64P(srec))) {
-    return ("(aIsRawStruct 1 " + tag + " " + nf + ")");
+  if (al_truthy(xalT21aNtSrecP(srec))) {
+    return xalT21aNtGuardPred(srec);
   } else {
-    return ("(aIsBoxedStruct " + tag + " " + nf + ")");
+    const tag = xalLeanStr(("__struct_" + al_str(sn)));
+    const nf = al_str(xalProperListLen(al_at(srec, 1n)));
+    if (al_truthy(xalStructRawI64P(srec))) {
+      return ("(aIsRawStruct 0 " + tag + " " + nf + ")");
+    } else if (al_truthy(xalStructRawF64P(srec))) {
+      return ("(aIsRawStruct 1 " + tag + " " + nf + ")");
+    } else {
+      return ("(aIsBoxedStruct " + tag + " " + nf + ")");
+    }
   }
 }
 
@@ -4400,13 +4404,18 @@ export function xalParseDefstructFormWith(f: unknown, tmap: unknown): unknown {
       const eparams = al_at(hdr, 3n);
       const r2 = tail(tail(f));
       const raw = xalDefstructRawFieldsWith(r2, tmap, tparams);
-      const pres = xalParseParamList(raw);
-      if (((head(pres) === null) || (!(al_at(tail(pres), 3n) === null)))) {
-        return null;
+      const ntSr = xalT21aParseNtStruct(sn, raw, tparams, eparams, allParams);
+      if ((!(ntSr === null))) {
+        return ntSr;
       } else {
-        const info = tail(pres);
-        const hasT = al_or(al_at(info, 2n), () => al_bool((!(allParams === null))));
-        return [sn, al_at(info, 0n), al_at(info, 1n), hasT, tparams, eparams, allParams];
+        const pres = xalParseParamList(raw);
+        if (((head(pres) === null) || (!(al_at(tail(pres), 3n) === null)))) {
+          return null;
+        } else {
+          const info = tail(pres);
+          const hasT = al_or(al_at(info, 2n), () => al_bool((!(allParams === null))));
+          return [sn, al_at(info, 0n), al_at(info, 1n), hasT, tparams, eparams, allParams];
+        }
       }
     }
   } else {

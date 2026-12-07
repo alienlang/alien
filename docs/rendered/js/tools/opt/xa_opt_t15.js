@@ -834,7 +834,7 @@ function xaoT15SpaceDeclP(f) {
   return (
     pairp(f)
       ? (
-        al_truthy(member(head(f), [sym("struct"), sym("defstruct"), sym("data"), sym("type")]))
+        al_truthy(member(head(f), [sym("struct"), sym("defstruct"), sym("data"), sym("type"), sym("newtype")]))
           ? (
             pairp(tail(f))
               ? (() => {

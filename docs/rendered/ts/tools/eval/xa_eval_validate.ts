@@ -1562,58 +1562,61 @@ export function xaeMacReservedP(hn: unknown): unknown {
                                                                 (
                                                                   al_equal(hn, "data") ||
                                                                   (
-                                                                    al_equal(hn, "type") ||
+                                                                    al_equal(hn, "newtype") ||
                                                                     (
-                                                                      al_equal(hn, "trait") ||
+                                                                      al_equal(hn, "type") ||
                                                                       (
-                                                                        al_equal(hn, "impl") ||
+                                                                        al_equal(hn, "trait") ||
                                                                         (
-                                                                          al_equal(hn, "pack-dyn") ||
+                                                                          al_equal(hn, "impl") ||
                                                                           (
-                                                                            al_equal(hn, "module") ||
+                                                                            al_equal(hn, "pack-dyn") ||
                                                                             (
-                                                                              al_equal(hn, "import") ||
+                                                                              al_equal(hn, "module") ||
                                                                               (
-                                                                                al_equal(hn, "export") ||
+                                                                                al_equal(hn, "import") ||
                                                                                 (
-                                                                                  al_equal(hn, "law") ||
+                                                                                  al_equal(hn, "export") ||
                                                                                   (
-                                                                                    al_equal(hn, "bidi-law") ||
+                                                                                    al_equal(hn, "law") ||
                                                                                     (
-                                                                                      al_equal(hn, "verify-theorem") ||
+                                                                                      al_equal(hn, "bidi-law") ||
                                                                                       (
-                                                                                        al_equal(hn, "requires") ||
+                                                                                        al_equal(hn, "verify-theorem") ||
                                                                                         (
-                                                                                          al_equal(hn, "ensures") ||
+                                                                                          al_equal(hn, "requires") ||
                                                                                           (
-                                                                                            al_equal(hn, "decreases") ||
+                                                                                            al_equal(hn, "ensures") ||
                                                                                             (
-                                                                                              al_equal(hn, "setq") ||
+                                                                                              al_equal(hn, "decreases") ||
                                                                                               (
-                                                                                                al_equal(hn, "defvar") ||
+                                                                                                al_equal(hn, "setq") ||
                                                                                                 (
-                                                                                                  al_equal(hn, "while") ||
+                                                                                                  al_equal(hn, "defvar") ||
                                                                                                   (
-                                                                                                    al_equal(hn, "with-arena") ||
+                                                                                                    al_equal(hn, "while") ||
                                                                                                     (
-                                                                                                      al_equal(hn, "catch-return") ||
+                                                                                                      al_equal(hn, "with-arena") ||
                                                                                                       (
-                                                                                                        al_equal(hn, "return-val") ||
+                                                                                                        al_equal(hn, "catch-return") ||
                                                                                                         (
-                                                                                                          al_equal(hn, "values") ||
+                                                                                                          al_equal(hn, "return-val") ||
                                                                                                           (
-                                                                                                            al_equal(hn, "future") ||
+                                                                                                            al_equal(hn, "values") ||
                                                                                                             (
-                                                                                                              al_equal(hn, "map") ||
+                                                                                                              al_equal(hn, "future") ||
                                                                                                               (
-                                                                                                                al_equal(hn, "->>") ||
+                                                                                                                al_equal(hn, "map") ||
                                                                                                                 (
-                                                                                                                  (al_bool((al_len(hn) >= 5n)) && al_equal(al_sub(hn, 0n, 5n), "__xa_")) ||
+                                                                                                                  al_equal(hn, "->>") ||
                                                                                                                   (
-                                                                                                                    (al_bool((al_len(hn) >= 6n)) && al_equal(al_sub(hn, 0n, 6n), "__xam_")) ||
+                                                                                                                    (al_bool((al_len(hn) >= 5n)) && al_equal(al_sub(hn, 0n, 5n), "__xa_")) ||
                                                                                                                     (
-                                                                                                                      (al_bool((al_len(hn) >= 7n)) && al_equal(al_sub(hn, 0n, 7n), "xa-std-")) ||
-                                                                                                                      (al_bool((al_len(hn) >= 8n)) && al_equal(al_sub(hn, 0n, 8n), "xa-pvec-"))
+                                                                                                                      (al_bool((al_len(hn) >= 6n)) && al_equal(al_sub(hn, 0n, 6n), "__xam_")) ||
+                                                                                                                      (
+                                                                                                                        (al_bool((al_len(hn) >= 7n)) && al_equal(al_sub(hn, 0n, 7n), "xa-std-")) ||
+                                                                                                                        (al_bool((al_len(hn) >= 8n)) && al_equal(al_sub(hn, 0n, 8n), "xa-pvec-"))
+                                                                                                                      )
                                                                                                                     )
                                                                                                                   )
                                                                                                                 )

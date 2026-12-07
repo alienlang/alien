@@ -1054,9 +1054,9 @@ export function xaExpandProgramPm(forms0: unknown, ifm: unknown): unknown {
     const _nchk = xaModChkNestedModimp(forms);
     const hasm = xaModHasFormsP(forms);
     if ((hasm === null)) {
-      return cons(forms, spm);
+      return cons(xaNtDesugarForms(forms), spm);
     } else {
-      const ex = xaExpandModulesIf(forms, ifm);
+      const ex = xaExpandModulesIf(xaNtDesugarForms(forms), ifm);
       const pm = nth(1n, xaModFindPrivmeta(ex, null, null, null, null));
       return cons(xaModEnforcePrivs(ex), ((pm === null) ? spm : pm));
     }
@@ -1142,7 +1142,7 @@ export function xaXaoIfaceWithXme(forms0: unknown, extforms: unknown): unknown {
   );
   const items0 = (pairp(extforms) ? head(extforms) : null);
   const _ok = xaXaoChkIfitems(items0);
-  const items = xaXaoDropUnitItems(items0, null);
+  const items = xaNteItems(items0);
   const _t18 = xaTrefChkItemsT18(items, null, null);
   const ifm = xaXifPickItemMetas(items, null);
   return xaXaoIfaceCore(forms0, ifm, xaXifPickDbasePins(items, null), al_bool((ifm === null)), true);

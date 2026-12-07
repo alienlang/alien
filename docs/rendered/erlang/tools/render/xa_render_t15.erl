@@ -2118,6 +2118,7 @@ xar_t15_walk_form(F, St) ->
                     true -> xar_t15_walk_type_decl(F);
                     false -> case (al_truthy(xar_trait_form_p(F)) orelse
                         (H =:= "export") orelse
+                        (H =:= "newtype") orelse
                         (H =:= "defmacro") orelse
                         al_truthy(xar_str_eq2(H, "defextern", "defvar"))) of
                         true -> F;

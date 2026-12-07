@@ -1816,6 +1816,8 @@ func xarSwRenderBuiltinExpr(expr any, env any, stbl any) string {
 		std := xarSwRenderStdBuiltin(hn, args, n, env, stbl)
 		if (!(std == nil)) {
 			return std
+		} else if alTruthy(xarT21aCallP(hn, env, stbl)) {
+			return xarT21aSwCall(hn, args, env, stbl)
 		} else {
 			sa := xarSwTryStructOrAdtCall(hn, args, n, env, stbl)
 			if (!(sa == nil)) {

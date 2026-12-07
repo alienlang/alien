@@ -475,6 +475,8 @@ def xar_compact_top_form_ctx_b(f, top_bound, stbl, mod_ctx):
             (flen >= 3) and
             (symbolp(head(tail(f))) or (pairp(head(tail(f))) and symbolp(head(head(tail(f))))))):
             return f
+        elif al_truthy(xar_t21a_newtype_form_p(f)):
+            return f
         elif al_truthy(xar_str_eq2(hn, "export", "import")):
             return f
         elif (al_equal(hn, "module") and (flen >= 2) and symbolp(head(tail(f)))):
@@ -1074,6 +1076,8 @@ def xar_cs_collect_topfns_loop(forms, acc):
                     fnames = xar_field_names_loop(xar_struct_fields(f, None), None)
                     a2 = xar_cs_add_struct_fields(sn, fnames, a1)
                     return xar_cs_collect_topfns_loop(rem, a2)
+            elif al_truthy(xar_t21a_newtype_form_p(f)):
+                return xar_cs_collect_topfns_loop(rem, xar_t21a_compact_add_topfns(f, acc))
             elif (al_eq(head(f), sym("data")) and pairp(tail(f))):
                 _dsym, draw, _tps = xar_split_type_hdr(head(tail(f)))
                 if al_num_eq(al_len(draw), 0):
