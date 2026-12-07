@@ -55,32 +55,34 @@
             ((not (equal (get (r/ref-dom st name) "sup") (y/principal-dom p))) (y/os-fail st "ERR_PERM" "caller does not supervise target"))
             (t (crash-core st (r/ref-dom st name))))))
 
-  ;; Common init-only gate: `#(ok domain-or-error)` for a target in state `want` ("" accepts any non-FAILED state).
-  (def- init-gate ((st (map str any)) (p y/Principal) (args (vec any)) (want str)) -> (vec any)
+  ;; Check the init-only target and reserve effect room only for unconditional effect producers.
+  (def- init-gate ((st (map str any)) (p y/Principal) (args (vec any)) (want str) (emits bool)) -> (vec any)
     (let* ((name (r/ref-arg-str args 0)) (e (if (r/ref-arity-p args 1) (target-err st name) (y/os-err "ERR_ARG" "lifecycle op takes dom"))))
       (cond ((not (equal e "")) (vec nil e))
             ((not (equal (y/principal-dom p) "init")) (vec nil (y/os-err "ERR_PERM" "lifecycle recovery is init-only")))
-            ((not (r/ref-effect-room-p st 1)) (vec nil (y/os-err "ERR_LIMIT" "effect queue full")))
-            (t (let ((d (r/ref-dom st name)))
-                 (cond ((and (equal want "") (equal (get d "state") "FAILED")) (vec nil (y/os-err "ERR_STATE" "already FAILED")))
-                       ((and (not (equal want "")) (not (equal (get d "state") want)))
-                        (vec nil (y/os-err "ERR_STATE" (cat name " is " (get d "state") ", expected " want))))
+            (t (let* ((d (r/ref-dom st name)) (state (get d "state")))
+                 (cond ((and (equal want "") (equal state "FAILED")) (vec nil (y/os-err "ERR_STATE" "already FAILED")))
+                       ((and (not (equal want "")) (not (equal state want)))
+                        (vec nil (y/os-err "ERR_STATE" (cat name " is " state ", expected " want))))
+                       ((and emits (not (r/ref-effect-room-p st 1))) (vec nil (y/os-err "ERR_LIMIT" "effect queue full")))
                        (t (vec t d))))))))
 
   ;; domain_begin_recovery dom: QUIESCING -> RECOVERING with manifest hydration, or FAILED at the budget.
   (def- begin-recovery ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
-    (let ((g (init-gate st p args "QUIESCING")))
+    (let ((g (init-gate st p args "QUIESCING" nil)))
       (if (not (at g 0)) (vec st nil (at g 1))
         (let ((d (at g 1)))
           (if (fx>= (get d "restarts") (get st "restart_budget"))
-            (y/os-ok (to-failed st d "restart budget exhausted") (map "outcome" "FAILED"))
+            (if (r/ref-effect-room-p st 1)
+              (y/os-ok (to-failed st d "restart budget exhausted") (map "outcome" "FAILED"))
+              (y/os-fail st "ERR_LIMIT" "effect queue full"))
             (let ((st1 (r/ref-mint-defaults (ci/set-domain st (put d "state" "RECOVERING")) (get st "dcaps") 0 (get d "name"))))
               (if (null st1) (y/os-fail st "ERR_LIMIT" "slot table full during hydration")
                 (y/os-ok (r/ref-audit st1 (cat "RECOVERING: " (get d "name") " hydrated")) (map "outcome" "RECOVERING")))))))))
 
   ;; domain_finish_respawn dom: RECOVERING -> RUNNING, releasing the successor principal.
   (def- finish-respawn ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
-    (let ((g (init-gate st p args "RECOVERING")))
+    (let ((g (init-gate st p args "RECOVERING" t)))
       (if (not (at g 0)) (vec st nil (at g 1))
         (let* ((d (at g 1)) (nr (y/os-ctr-next (get d "restarts"))))
           (if (fx< nr 0) (y/os-ok (to-failed st d "restart counter exhausted") (map "outcome" "FAILED"))
@@ -91,7 +93,7 @@
 
   ;; domain_fail dom: init-only terminal transition from any non-FAILED state.
   (def- domain-fail ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
-    (let ((g (init-gate st p args "")))
+    (let ((g (init-gate st p args "" t)))
       (if (not (at g 0)) (vec st nil (at g 1))
         (y/os-ok (to-failed st (at g 1) "domain_fail") (map "outcome" "FAILED")))))
 
@@ -156,13 +158,15 @@
     (if (not (and (mapp kst) (has kst "boot_id"))) (y/os-fail kst "ERR_STATE" "kernel not booted")
       (let ((e (r/ref-principal-err kst p)))
         (cond ((not (equal e "")) (vec kst nil e))
-              ((not (y/os-op-known-p op)) (y/os-fail kst "ERR_NOSYS" (cat "unknown op " op)))
-              ((and (get kst "ro") (not (ref-ro-allowed-p op))) (y/os-fail kst "ERR_RO" (cat op " refused: framed_ro latched")))
+              ((and (get kst "ro") (not (ref-ro-allowed-p op)))
+               (if (y/os-op-known-p op) (y/os-fail kst "ERR_RO" (cat op " refused: framed_ro latched"))
+                 (y/os-fail kst "ERR_NOSYS" (cat "unknown op " op))))
               (t (dispatch kst p op args))))))
 
-  ;; Return and clear the pending effect queue.
+  ;; Return and clear the pending effect queue, reusing the state when it was already drained.
   (def ref-drain ((kst any)) -> (vec any)
-    (if (and (mapp kst) (has kst "effects")) (vec (put kst "effects" (vec)) (get kst "effects")) (vec kst (vec))))
+    (let ((effects (if (mapp kst) (get-or kst "effects" (vec)) (vec))))
+      (vec (if (fx= (len effects) 0) kst (put kst "effects" (vec))) effects)))
 
   ;; The reference driver: full conformance profile over this pure kernel.
   (def os-ref-driver () -> y/OsDriver
