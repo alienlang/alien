@@ -759,6 +759,21 @@
                          "t64_acr_dwarf_caps" (tk/skip-scan out))
         (record-fail tly "t64_acr_dwarf_caps [x86-64 O1+O2]" (cat "rc=" (str (at res 0)) " " (short-diag out (at res 2))))))))
 
+;; Verify closed ELF runtime reachability in actor, TCP, distributed and dirty-I/O fixtures.
+(def- run-stage-tree-shake ((tly Tally) (runner any) (compiler str) (alien any)) -> Tally (!io !fs-ro !exec)
+  (let ((name "t_w13b_tree_shake [x86-64]"))
+    (if (or (not runner) (not alien) (not (sh/exec-p alien)))
+      (record-skip tly (cat name ": alien-run or build/alien not found"))
+      (let* ((r (sh/exec-timeout 900 nil
+                  (list runner "--compiler" compiler "--cli" alien "--lib-dir" "lib"
+                    "tests/acr/t_w13b_tree_shake.aln" "--" "x86-64-linux" alien compiler) ""))
+             (out (at r 1)))
+        (cond
+          ((and (fx= (at r 0) 0) (s/contains out "PASS t_w13b_tree_shake"))
+           (record-subskips (record-pass tly name) name (tk/skip-scan out)))
+          ((and (fx= (at r 0) 0) (s/contains out "[SKIP]")) (record-skip tly (s/trim out)))
+          (t (record-fail tly name (short-diag out (at r 2)))))))))
+
 ;; Extract an integer value from a "KEY=<int>" line inside text, or return -1 if absent.
 (def- parse-kv-line ((lines StrList) (prefix str)) -> i64
   (cond
@@ -1030,7 +1045,8 @@
              (t6h (run-stage-hook-negatives t6a acr-comp work-dir (hook-negative-cases)))
              (t6b (run-stage-cli-fail-closed t6h acr-comp stock-cli work-dir))
              (t6d (run-stage-dwarf-caps t6b alien-run acr-comp stock-cli))
-             (t6 (test-bench-cleanup t6d alien-run stock-comp stock-cli))
+             (t6s (run-stage-tree-shake t6d alien-run acr-comp stock-cli))
+             (t6 (test-bench-cleanup t6s alien-run stock-comp stock-cli))
              (t7 (run-stage-scale t6 work-dir scale-n (get opts "skip-scale"))))
         (finish-suite t7 strict-p (get opts "strict-stages"))))))
 

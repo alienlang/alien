@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 28 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 29 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -7,6 +7,7 @@ type AlSym string
 func alSym(s string) AlSym { return AlSym(s) }
 func alList(xs ...any) []any { return xs }
 func alQuasiquote(x any) any { return x }
+func alUnquote(x any) any { return x }
 func alUnquoteSplice(x any) any { return x }
 
 // Emit configuration parsing, simulator RNG, and TC cleanup routines.
@@ -1124,12 +1125,19 @@ func xaAcrRtCoreSlabRelease() any {
 				},
 			},
 			[]any{
-				alSym("if"),
-				[]any{alSym(">="), alSym("epfd"), 0},
+				alSym("impl"),
+				[]any{alSym("acr-no-reactor"), []any{alSym("progn")}},
 				[]any{
-					alSym("if"),
-					[]any{alSym(">"), []any{alSym("call"), "rt_w1s_ppoll_fd", alSym("epfd"), 1, 0}, 0},
-					[]any{alSym("ret"), 1},
+					alSym("portable"),
+					[]any{
+						alSym("if"),
+						[]any{alSym(">="), alSym("epfd"), 0},
+						[]any{
+							alSym("if"),
+							[]any{alSym(">"), []any{alSym("call"), "rt_w1s_ppoll_fd", alSym("epfd"), 1, 0}, 0},
+							[]any{alSym("ret"), 1},
+						},
+					},
 				},
 			},
 			[]any{alSym("ret"), 0},
@@ -1137,106 +1145,17 @@ func xaAcrRtCoreSlabRelease() any {
 	}
 }
 
-// Emit the idle slab reclamation path.
+// Set the idle reclaimer's optional epoll fd; no shard state exists in the actor-only variant.
 // local
-func xaAcrRtCoreSlabIdle() any {
+func xaAcrRtCoreIdleEpfd() any {
 	return []any{
+		alSym("impl"),
+		[]any{alSym("acr-no-reactor"), []any{alSym("progn")}},
 		[]any{
-			alSym("routine"),
-			"rt_acr_slab_reclaim_idle",
-			[]any{
-				[]any{alSym("w"), alSym("i64")},
-				[]any{alSym("wseq_s"), alSym("i64")},
-				[]any{alSym("dl"), alSym("i64")},
-			},
-			alSym("->"),
-			nil,
-			[]any{alSym("attrs"), alSym("noguard")},
-			[]any{
-				alSym("if"),
-				[]any{
-					alSym("=="),
-					[]any{
-						alSym("load-acq"),
-						alSym("i64"),
-						[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_slab_enabled"}},
-						0,
-					},
-					0,
-				},
-				[]any{
-					alSym("progn"),
-					[]any{
-						alSym("call-void"),
-						"rt_acr_msg_pool_trim_idle",
-						alSym("w"),
-						alSym("wseq_s"),
-						alSym("dl"),
-						-1,
-					},
-					[]any{
-						alSym("call-void"),
-						"rt_acr_old_pool_trim_idle",
-						alSym("w"),
-						alSym("wseq_s"),
-						alSym("dl"),
-						-1,
-					},
-					[]any{alSym("ret")},
-				},
-			},
+			alSym("portable"),
 			[]any{
 				alSym("let*"),
 				[]any{
-					[]any{
-						alSym("ssz"),
-						alSym("i64"),
-						[]any{
-							alSym("load-acq"),
-							alSym("i64"),
-							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_stack_bytes"}},
-							0,
-						},
-					},
-					[]any{
-						alSym("nsz"),
-						alSym("i64"),
-						[]any{
-							alSym("load-acq"),
-							alSym("i64"),
-							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_nursery_bytes"}},
-							0,
-						},
-					},
-					[]any{
-						alSym("slot_sz"),
-						alSym("i64"),
-						[]any{
-							alSym("+"),
-							[]any{alSym("+"), alSym("ssz"), alSym("nsz")},
-							[]any{alSym("if"), []any{alSym("=="), []any{alSym("arch-id")}, 1}, 16384, 12288},
-						},
-					},
-					[]any{
-						alSym("pcap"),
-						alSym("i64"),
-						[]any{
-							alSym("load-acq"),
-							alSym("i64"),
-							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_pool_cap"}},
-							0,
-						},
-					},
-					[]any{
-						alSym("keep"),
-						alSym("i64"),
-						[]any{alSym("if"), []any{alSym("<="), alSym("pcap"), 16}, 0, 64},
-					},
-					[]any{alSym("warm"), alSym("i64"), []any{alSym("sym-addr"), "acr_slab_warm_count"}},
-					[]any{alSym("lk"), alSym("i64"), []any{alSym("sym-addr"), "acr_slab_lock"}},
-					[]any{alSym("gb"), alSym("i64"), []any{alSym("sym-addr"), "acr_slab_batches"}},
-					[]any{alSym("fp"), alSym("i64"), []any{alSym("sym-addr"), "acr_slab_free"}},
-					[]any{alSym("sp_buf"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 256}}},
 					[]any{
 						alSym("shs"),
 						alSym("i64"),
@@ -1276,469 +1195,33 @@ func xaAcrRtCoreSlabIdle() any {
 							0,
 						},
 					},
-					[]any{
-						alSym("epfd"),
-						alSym("i64"),
-						[]any{
-							alSym("if"),
-							[]any{
-								alSym("and"),
-								[]any{alSym("!="), alSym("sh"), 0},
-								[]any{
-									alSym(">"),
-									[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("sh")}, 32},
-									0,
-								},
-							},
-							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("sh")}, 8},
-							-1,
-						},
-					},
 				},
 				[]any{
 					alSym("if"),
-					[]any{alSym("<="), alSym("pcap"), 16},
-					[]any{
-						alSym("let"),
-						[]any{
-							[]any{
-								alSym("mslot"),
-								alSym("i64"),
-								[]any{
-									alSym("+"),
-									[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("w")}, 48},
-									124064,
-								},
-							},
-						},
-						[]any{
-							alSym("while"),
-							[]any{
-								alSym("and"),
-								[]any{
-									alSym(">"),
-									[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("mslot")}, 8},
-									alSym("pcap"),
-								},
-								[]any{
-									alSym("=="),
-									[]any{
-										alSym("call"),
-										"rt_acr_slab_reclaim_yield",
-										alSym("w"),
-										alSym("wseq_s"),
-										alSym("dl"),
-										alSym("epfd"),
-									},
-									0,
-								},
-							},
-							[]any{
-								alSym("let*"),
-								[]any{
-									[]any{
-										alSym("b"),
-										alSym("i64"),
-										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("mslot")}, 0},
-									},
-									[]any{
-										alSym("nxt"),
-										alSym("i64"),
-										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("b")}, 112},
-									},
-									[]any{
-										alSym("s0"),
-										alSym("i64"),
-										[]any{alSym("-"), []any{alSym("-"), alSym("b"), alSym("ssz")}, 2560},
-									},
-								},
-								[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("mslot")}, 0, alSym("nxt")},
-								[]any{
-									alSym("store"),
-									alSym("i64"),
-									[]any{alSym("i64->ptr"), alSym("mslot")},
-									8,
-									[]any{
-										alSym("-"),
-										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("mslot")}, 8},
-										1,
-									},
-								},
-								[]any{
-									alSym("call-void"),
-									"rt_acr_madvise_inward",
-									alSym("s0"),
-									[]any{alSym("+"), alSym("s0"), alSym("slot_sz")},
-								},
-								[]any{alSym("call-void"), "rt_spin_lock", alSym("lk")},
-								[]any{alSym("call-void"), "rt_acr_slab_cold_push_locked", alSym("s0")},
-								[]any{alSym("call-void"), "rt_spin_unlock", alSym("lk")},
-							},
-						},
-					},
-				},
-				[]any{
-					alSym("while"),
 					[]any{
 						alSym("and"),
+						[]any{alSym("!="), alSym("sh"), 0},
 						[]any{
 							alSym(">"),
-							[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("warm")}, 0},
-							alSym("keep"),
-						},
-						[]any{
-							alSym("=="),
-							[]any{
-								alSym("call"),
-								"rt_acr_slab_reclaim_yield",
-								alSym("w"),
-								alSym("wseq_s"),
-								alSym("dl"),
-								alSym("epfd"),
-							},
+							[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("sh")}, 32},
 							0,
 						},
 					},
 					[]any{
-						alSym("let"),
-						[]any{[]any{alSym("batch"), alSym("i64"), 0}, []any{alSym("cnt"), alSym("i64"), 0}},
-						[]any{alSym("call-void"), "rt_spin_lock", alSym("lk")},
-						[]any{
-							alSym("if"),
-							[]any{
-								alSym("and"),
-								[]any{
-									alSym("=="),
-									[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("w")}, 32},
-									alSym("wseq_s"),
-								},
-								[]any{
-									alSym(">"),
-									[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("warm")}, 0},
-									alSym("keep"),
-								},
-							},
-							[]any{
-								alSym("set!"),
-								alSym("batch"),
-								[]any{alSym("call"), "rt_acr_slab_detach_excess", alSym("gb"), alSym("fp"), alSym("keep")},
-							},
-						},
-						[]any{alSym("call-void"), "rt_spin_unlock", alSym("lk")},
-						[]any{alSym("if"), []any{alSym("=="), alSym("batch"), 0}, []any{alSym("break")}},
-						[]any{
-							alSym("let"),
-							[]any{[]any{alSym("cur"), alSym("i64"), alSym("batch")}},
-							[]any{
-								alSym("while"),
-								[]any{alSym("!="), alSym("cur"), 0},
-								[]any{
-									alSym("let"),
-									[]any{
-										[]any{
-											alSym("nxt"),
-											alSym("i64"),
-											[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 112},
-										},
-										[]any{
-											alSym("s0"),
-											alSym("i64"),
-											[]any{alSym("-"), []any{alSym("-"), alSym("cur"), alSym("ssz")}, 2560},
-										},
-									},
-									[]any{
-										alSym("call-void"),
-										"rt_acr_madvise_inward",
-										alSym("s0"),
-										[]any{alSym("+"), alSym("s0"), alSym("slot_sz")},
-									},
-									[]any{
-										alSym("if"),
-										[]any{alSym("<"), alSym("cnt"), 32},
-										[]any{
-											alSym("progn"),
-											[]any{
-												alSym("storex"),
-												alSym("i64"),
-												[]any{alSym("i64->ptr"), alSym("sp_buf")},
-												alSym("cnt"),
-												8,
-												0,
-												alSym("s0"),
-											},
-											[]any{alSym("set!"), alSym("cnt"), []any{alSym("+"), alSym("cnt"), 1}},
-										},
-										[]any{
-											alSym("progn"),
-											[]any{alSym("call-void"), "rt_spin_lock", alSym("lk")},
-											[]any{alSym("call-void"), "rt_acr_slab_cold_push_locked", alSym("s0")},
-											[]any{alSym("call-void"), "rt_spin_unlock", alSym("lk")},
-										},
-									},
-									[]any{alSym("set!"), alSym("cur"), alSym("nxt")},
-								},
-							},
-						},
-						[]any{
-							alSym("if"),
-							[]any{alSym(">"), alSym("cnt"), 0},
-							[]any{
-								alSym("progn"),
-								[]any{alSym("call-void"), "rt_spin_lock", alSym("lk")},
-								[]any{
-									alSym("let"),
-									[]any{[]any{alSym("j"), alSym("i64"), 0}},
-									[]any{
-										alSym("while"),
-										[]any{alSym("<"), alSym("j"), alSym("cnt")},
-										[]any{
-											alSym("call-void"),
-											"rt_acr_slab_cold_push_locked",
-											[]any{alSym("loadx"), alSym("i64"), []any{alSym("i64->ptr"), alSym("sp_buf")}, alSym("j"), 8, 0},
-										},
-										[]any{alSym("set!"), alSym("j"), []any{alSym("+"), alSym("j"), 1}},
-									},
-								},
-								[]any{alSym("call-void"), "rt_spin_unlock", alSym("lk")},
-							},
-						},
+						alSym("set!"),
+						alSym("epfd"),
+						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("sh")}, 8},
 					},
-				},
-				[]any{
-					alSym("let"),
-					[]any{
-						[]any{alSym("tlk"), alSym("i64"), []any{alSym("sym-addr"), "acr_tcp_lock"}},
-						[]any{alSym("tgb"), alSym("i64"), []any{alSym("sym-addr"), "acr_tcp_batches"}},
-						[]any{
-							alSym("keep_b"),
-							alSym("i64"),
-							[]any{alSym("if"), []any{alSym("<="), alSym("pcap"), 16}, 0, 2},
-						},
-					},
-					[]any{
-						alSym("while"),
-						[]any{
-							alSym("and"),
-							[]any{
-								alSym("!="),
-								[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tgb")}, 0},
-								0,
-							},
-							[]any{
-								alSym("=="),
-								[]any{
-									alSym("call"),
-									"rt_acr_slab_reclaim_yield",
-									alSym("w"),
-									alSym("wseq_s"),
-									alSym("dl"),
-									alSym("epfd"),
-								},
-								0,
-							},
-						},
-						[]any{
-							alSym("let"),
-							[]any{[]any{alSym("tb"), alSym("i64"), 0}},
-							[]any{alSym("call-void"), "rt_spin_lock", alSym("tlk")},
-							[]any{
-								alSym("if"),
-								[]any{
-									alSym("=="),
-									[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("w")}, 32},
-									alSym("wseq_s"),
-								},
-								[]any{
-									alSym("let"),
-									[]any{
-										[]any{alSym("prev"), alSym("i64"), 0},
-										[]any{
-											alSym("cur"),
-											alSym("i64"),
-											[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tgb")}, 0},
-										},
-										[]any{alSym("seen"), alSym("i64"), 0},
-									},
-									[]any{
-										alSym("while"),
-										[]any{
-											alSym("and"),
-											[]any{alSym("!="), alSym("cur"), 0},
-											[]any{alSym("<"), alSym("seen"), alSym("keep_b")},
-										},
-										[]any{alSym("set!"), alSym("prev"), alSym("cur")},
-										[]any{
-											alSym("set!"),
-											alSym("cur"),
-											[]any{
-												alSym("load"),
-												alSym("i64"),
-												[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("cur"), 122952}},
-												0,
-											},
-										},
-										[]any{alSym("set!"), alSym("seen"), []any{alSym("+"), alSym("seen"), 1}},
-									},
-									[]any{
-										alSym("if"),
-										[]any{
-											alSym("and"),
-											[]any{alSym("!="), alSym("cur"), 0},
-											[]any{
-												alSym("=="),
-												[]any{
-													alSym("load"),
-													alSym("i64"),
-													[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("cur"), 122992}},
-													0,
-												},
-												0,
-											},
-										},
-										[]any{
-											alSym("let"),
-											[]any{
-												[]any{
-													alSym("nxt"),
-													alSym("i64"),
-													[]any{
-														alSym("load"),
-														alSym("i64"),
-														[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("cur"), 122952}},
-														0,
-													},
-												},
-											},
-											[]any{
-												alSym("if"),
-												[]any{alSym("=="), alSym("prev"), 0},
-												[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tgb")}, 0, alSym("nxt")},
-												[]any{
-													alSym("store"),
-													alSym("i64"),
-													[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("prev"), 122952}},
-													0,
-													alSym("nxt"),
-												},
-											},
-											[]any{
-												alSym("store"),
-												alSym("i64"),
-												[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("cur"), 122952}},
-												0,
-												0,
-											},
-											[]any{alSym("set!"), alSym("tb"), alSym("cur")},
-										},
-									},
-								},
-							},
-							[]any{alSym("call-void"), "rt_spin_unlock", alSym("tlk")},
-							[]any{alSym("if"), []any{alSym("=="), alSym("tb"), 0}, []any{alSym("break")}},
-							[]any{
-								alSym("let"),
-								[]any{[]any{alSym("c"), alSym("i64"), alSym("tb")}},
-								[]any{
-									alSym("while"),
-									[]any{alSym("!="), alSym("c"), 0},
-									[]any{
-										alSym("let"),
-										[]any{
-											[]any{
-												alSym("nx"),
-												alSym("i64"),
-												[]any{
-													alSym("load"),
-													alSym("i64"),
-													[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("c"), 122944}},
-													0,
-												},
-											},
-										},
-										[]any{alSym("call-void"), "rt_acr_tc_drop_cold_pages", alSym("c")},
-										[]any{alSym("set!"), alSym("c"), alSym("nx")},
-									},
-								},
-							},
-							[]any{
-								alSym("store"),
-								alSym("i64"),
-								[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tb"), 122992}},
-								0,
-								1,
-							},
-							[]any{alSym("call-void"), "rt_spin_lock", alSym("tlk")},
-							[]any{
-								alSym("let"),
-								[]any{
-									[]any{
-										alSym("tail"),
-										alSym("i64"),
-										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tgb")}, 0},
-									},
-								},
-								[]any{
-									alSym("if"),
-									[]any{alSym("=="), alSym("tail"), 0},
-									[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tgb")}, 0, alSym("tb")},
-									[]any{
-										alSym("progn"),
-										[]any{
-											alSym("while"),
-											[]any{
-												alSym("!="),
-												[]any{
-													alSym("load"),
-													alSym("i64"),
-													[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tail"), 122952}},
-													0,
-												},
-												0,
-											},
-											[]any{
-												alSym("set!"),
-												alSym("tail"),
-												[]any{
-													alSym("load"),
-													alSym("i64"),
-													[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tail"), 122952}},
-													0,
-												},
-											},
-										},
-										[]any{
-											alSym("store"),
-											alSym("i64"),
-											[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tail"), 122952}},
-											0,
-											alSym("tb"),
-										},
-									},
-								},
-							},
-							[]any{alSym("call-void"), "rt_spin_unlock", alSym("tlk")},
-						},
-					},
-				},
-				[]any{
-					alSym("call-void"),
-					"rt_acr_msg_pool_trim_idle",
-					alSym("w"),
-					alSym("wseq_s"),
-					alSym("dl"),
-					alSym("epfd"),
-				},
-				[]any{
-					alSym("call-void"),
-					"rt_acr_old_pool_trim_idle",
-					alSym("w"),
-					alSym("wseq_s"),
-					alSym("dl"),
-					alSym("epfd"),
 				},
 			},
 		},
 	}
+}
+
+// Emit the idle slab reclamation path.
+// local
+func xaAcrRtCoreSlabIdle() any {
+	return alQuasiquote(alList(alList(alSym("routine"), "rt_acr_slab_reclaim_idle", alList(alList(alSym("w"), alSym("i64")), alList(alSym("wseq_s"), alSym("i64")), alList(alSym("dl"), alSym("i64"))), alSym("->"), nil, alList(alSym("attrs"), alSym("noguard")), alList(alSym("if"), alList(alSym("=="), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_slab_enabled")), 0), 0), alList(alSym("progn"), alList(alSym("call-void"), "rt_acr_msg_pool_trim_idle", alSym("w"), alSym("wseq_s"), alSym("dl"), -1), alList(alSym("call-void"), "rt_acr_old_pool_trim_idle", alSym("w"), alSym("wseq_s"), alSym("dl"), -1), alList(alSym("ret")))), alList(alSym("let*"), alList(alList(alSym("ssz"), alSym("i64"), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_stack_bytes")), 0)), alList(alSym("nsz"), alSym("i64"), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_nursery_bytes")), 0)), alList(alSym("slot_sz"), alSym("i64"), alList(alSym("+"), alList(alSym("+"), alSym("ssz"), alSym("nsz")), alList(alSym("if"), alList(alSym("=="), alList(alSym("arch-id")), 1), 16384, 12288))), alList(alSym("pcap"), alSym("i64"), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_pool_cap")), 0)), alList(alSym("keep"), alSym("i64"), alList(alSym("if"), alList(alSym("<="), alSym("pcap"), 16), 0, 64)), alList(alSym("warm"), alSym("i64"), alList(alSym("sym-addr"), "acr_slab_warm_count")), alList(alSym("lk"), alSym("i64"), alList(alSym("sym-addr"), "acr_slab_lock")), alList(alSym("gb"), alSym("i64"), alList(alSym("sym-addr"), "acr_slab_batches")), alList(alSym("fp"), alSym("i64"), alList(alSym("sym-addr"), "acr_slab_free")), alList(alSym("sp_buf"), alSym("i64"), alList(alSym("ptr->i64"), alList(alSym("alloca"), 256))), alList(alSym("epfd"), alSym("i64"), -1)), alUnquote(xaAcrRtCoreIdleEpfd()), alList(alSym("if"), alList(alSym("<="), alSym("pcap"), 16), alList(alSym("let"), alList(alList(alSym("mslot"), alSym("i64"), alList(alSym("+"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("w")), 48), 124064))), alList(alSym("while"), alList(alSym("and"), alList(alSym(">"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("mslot")), 8), alSym("pcap")), alList(alSym("=="), alList(alSym("call"), "rt_acr_slab_reclaim_yield", alSym("w"), alSym("wseq_s"), alSym("dl"), alSym("epfd")), 0)), alList(alSym("let*"), alList(alList(alSym("b"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("mslot")), 0)), alList(alSym("nxt"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("b")), 112)), alList(alSym("s0"), alSym("i64"), alList(alSym("-"), alList(alSym("-"), alSym("b"), alSym("ssz")), 2560))), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("mslot")), 0, alSym("nxt")), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("mslot")), 8, alList(alSym("-"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("mslot")), 8), 1)), alList(alSym("call-void"), "rt_acr_madvise_inward", alSym("s0"), alList(alSym("+"), alSym("s0"), alSym("slot_sz"))), alList(alSym("call-void"), "rt_spin_lock", alSym("lk")), alList(alSym("call-void"), "rt_acr_slab_cold_push_locked", alSym("s0")), alList(alSym("call-void"), "rt_spin_unlock", alSym("lk")))))), alList(alSym("while"), alList(alSym("and"), alList(alSym(">"), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alSym("warm")), 0), alSym("keep")), alList(alSym("=="), alList(alSym("call"), "rt_acr_slab_reclaim_yield", alSym("w"), alSym("wseq_s"), alSym("dl"), alSym("epfd")), 0)), alList(alSym("let"), alList(alList(alSym("batch"), alSym("i64"), 0), alList(alSym("cnt"), alSym("i64"), 0)), alList(alSym("call-void"), "rt_spin_lock", alSym("lk")), alList(alSym("if"), alList(alSym("and"), alList(alSym("=="), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alSym("w")), 32), alSym("wseq_s")), alList(alSym(">"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("warm")), 0), alSym("keep"))), alList(alSym("set!"), alSym("batch"), alList(alSym("call"), "rt_acr_slab_detach_excess", alSym("gb"), alSym("fp"), alSym("keep")))), alList(alSym("call-void"), "rt_spin_unlock", alSym("lk")), alList(alSym("if"), alList(alSym("=="), alSym("batch"), 0), alList(alSym("break"))), alList(alSym("let"), alList(alList(alSym("cur"), alSym("i64"), alSym("batch"))), alList(alSym("while"), alList(alSym("!="), alSym("cur"), 0), alList(alSym("let"), alList(alList(alSym("nxt"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("cur")), 112)), alList(alSym("s0"), alSym("i64"), alList(alSym("-"), alList(alSym("-"), alSym("cur"), alSym("ssz")), 2560))), alList(alSym("call-void"), "rt_acr_madvise_inward", alSym("s0"), alList(alSym("+"), alSym("s0"), alSym("slot_sz"))), alList(alSym("if"), alList(alSym("<"), alSym("cnt"), 32), alList(alSym("progn"), alList(alSym("storex"), alSym("i64"), alList(alSym("i64->ptr"), alSym("sp_buf")), alSym("cnt"), 8, 0, alSym("s0")), alList(alSym("set!"), alSym("cnt"), alList(alSym("+"), alSym("cnt"), 1))), alList(alSym("progn"), alList(alSym("call-void"), "rt_spin_lock", alSym("lk")), alList(alSym("call-void"), "rt_acr_slab_cold_push_locked", alSym("s0")), alList(alSym("call-void"), "rt_spin_unlock", alSym("lk")))), alList(alSym("set!"), alSym("cur"), alSym("nxt"))))), alList(alSym("if"), alList(alSym(">"), alSym("cnt"), 0), alList(alSym("progn"), alList(alSym("call-void"), "rt_spin_lock", alSym("lk")), alList(alSym("let"), alList(alList(alSym("j"), alSym("i64"), 0)), alList(alSym("while"), alList(alSym("<"), alSym("j"), alSym("cnt")), alList(alSym("call-void"), "rt_acr_slab_cold_push_locked", alList(alSym("loadx"), alSym("i64"), alList(alSym("i64->ptr"), alSym("sp_buf")), alSym("j"), 8, 0)), alList(alSym("set!"), alSym("j"), alList(alSym("+"), alSym("j"), 1)))), alList(alSym("call-void"), "rt_spin_unlock", alSym("lk")))))), alList(alSym("let"), alList(alList(alSym("tlk"), alSym("i64"), alList(alSym("sym-addr"), "acr_tcp_lock")), alList(alSym("tgb"), alSym("i64"), alList(alSym("sym-addr"), "acr_tcp_batches")), alList(alSym("keep_b"), alSym("i64"), alList(alSym("if"), alList(alSym("<="), alSym("pcap"), 16), 0, 2))), alList(alSym("while"), alList(alSym("and"), alList(alSym("!="), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alSym("tgb")), 0), 0), alList(alSym("=="), alList(alSym("call"), "rt_acr_slab_reclaim_yield", alSym("w"), alSym("wseq_s"), alSym("dl"), alSym("epfd")), 0)), alList(alSym("let"), alList(alList(alSym("tb"), alSym("i64"), 0)), alList(alSym("call-void"), "rt_spin_lock", alSym("tlk")), alList(alSym("if"), alList(alSym("=="), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alSym("w")), 32), alSym("wseq_s")), alList(alSym("let"), alList(alList(alSym("prev"), alSym("i64"), 0), alList(alSym("cur"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("tgb")), 0)), alList(alSym("seen"), alSym("i64"), 0)), alList(alSym("while"), alList(alSym("and"), alList(alSym("!="), alSym("cur"), 0), alList(alSym("<"), alSym("seen"), alSym("keep_b"))), alList(alSym("set!"), alSym("prev"), alSym("cur")), alList(alSym("set!"), alSym("cur"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cur"), 122952)), 0)), alList(alSym("set!"), alSym("seen"), alList(alSym("+"), alSym("seen"), 1))), alList(alSym("if"), alList(alSym("and"), alList(alSym("!="), alSym("cur"), 0), alList(alSym("=="), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cur"), 122992)), 0), 0)), alList(alSym("let"), alList(alList(alSym("nxt"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cur"), 122952)), 0))), alList(alSym("if"), alList(alSym("=="), alSym("prev"), 0), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("tgb")), 0, alSym("nxt")), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("prev"), 122952)), 0, alSym("nxt"))), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cur"), 122952)), 0, 0), alList(alSym("set!"), alSym("tb"), alSym("cur")))))), alList(alSym("call-void"), "rt_spin_unlock", alSym("tlk")), alList(alSym("if"), alList(alSym("=="), alSym("tb"), 0), alList(alSym("break"))), alList(alSym("let"), alList(alList(alSym("c"), alSym("i64"), alSym("tb"))), alList(alSym("while"), alList(alSym("!="), alSym("c"), 0), alList(alSym("let"), alList(alList(alSym("nx"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("c"), 122944)), 0))), alList(alSym("call-void"), "rt_acr_tc_drop_cold_pages", alSym("c")), alList(alSym("set!"), alSym("c"), alSym("nx"))))), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("tb"), 122992)), 0, 1), alList(alSym("call-void"), "rt_spin_lock", alSym("tlk")), alList(alSym("let"), alList(alList(alSym("tail"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("tgb")), 0))), alList(alSym("if"), alList(alSym("=="), alSym("tail"), 0), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("tgb")), 0, alSym("tb")), alList(alSym("progn"), alList(alSym("while"), alList(alSym("!="), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("tail"), 122952)), 0), 0), alList(alSym("set!"), alSym("tail"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("tail"), 122952)), 0))), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("tail"), 122952)), 0, alSym("tb"))))), alList(alSym("call-void"), "rt_spin_unlock", alSym("tlk"))))), alList(alSym("call-void"), "rt_acr_msg_pool_trim_idle", alSym("w"), alSym("wseq_s"), alSym("dl"), alSym("epfd")), alList(alSym("call-void"), "rt_acr_old_pool_trim_idle", alSym("w"), alSym("wseq_s"), alSym("dl"), alSym("epfd"))))))
 }
 
 // Emit batch and TC acquisition plus cold-page advice.
@@ -8633,19 +8116,26 @@ func xaAcrRtCoreIoWake() any {
 					},
 				},
 				[]any{
-					alSym("if"),
-					[]any{alSym("=="), alSym("sf"), 2},
+					alSym("impl"),
+					[]any{alSym("acr-no-reactor"), []any{alSym("progn")}},
 					[]any{
-						alSym("let-mv"),
-						[]any{[]any{alSym("_old2"), alSym("i64")}, []any{alSym("claimed2"), alSym("b1")}},
-						[]any{alSym("cas"), alSym("i64"), alSym("wp"), 176, 2, 0},
+						alSym("portable"),
 						[]any{
 							alSym("if"),
-							alSym("claimed2"),
+							[]any{alSym("=="), alSym("sf"), 2},
 							[]any{
-								alSym("progn"),
-								[]any{alSym("xadd"), alSym("i64"), alSym("wp"), 32, 1},
-								[]any{alSym("ret"), 2},
+								alSym("let-mv"),
+								[]any{[]any{alSym("_old2"), alSym("i64")}, []any{alSym("claimed2"), alSym("b1")}},
+								[]any{alSym("cas"), alSym("i64"), alSym("wp"), 176, 2, 0},
+								[]any{
+									alSym("if"),
+									alSym("claimed2"),
+									[]any{
+										alSym("progn"),
+										[]any{alSym("xadd"), alSym("i64"), alSym("wp"), 32, 1},
+										[]any{alSym("ret"), 2},
+									},
+								},
 							},
 						},
 					},
@@ -8858,9 +8348,16 @@ func xaAcrRtCoreIoWake() any {
 				[]any{alSym("=="), alSym("kind"), 1},
 				[]any{alSym("sys-void"), alSym("futex"), []any{alSym("+"), alSym("w"), 32}, 129, 1, 0, 0, 0},
 				[]any{
-					alSym("if"),
-					[]any{alSym("=="), alSym("kind"), 2},
-					[]any{alSym("call-void"), "rt_acr_reactor_kick_worker", alSym("w")},
+					alSym("impl"),
+					[]any{alSym("acr-no-reactor"), []any{alSym("progn")}},
+					[]any{
+						alSym("portable"),
+						[]any{
+							alSym("if"),
+							[]any{alSym("=="), alSym("kind"), 2},
+							[]any{alSym("call-void"), "rt_acr_reactor_kick_worker", alSym("w")},
+						},
+					},
 				},
 			},
 		},
@@ -9665,551 +9162,7 @@ func xaAcrRtCoreMainActor() any {
 // Emit pooled 4 KiB (16 KiB AArch64) closure-capture block allocation and bounded release.
 // local
 func xaAcrRtCoreCapPool() any {
-	return []any{
-		[]any{
-			alSym("routine"),
-			"rt_acr_cap_pgz",
-			nil,
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
-			[]any{
-				alSym("ret"),
-				[]any{alSym("if"), []any{alSym("=="), []any{alSym("arch-id")}, 1}, 16384, 4096},
-			},
-		},
-		[]any{
-			alSym("routine"),
-			"rt_acr_cap_alloc",
-			nil,
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
-			[]any{
-				alSym("let"),
-				[]any{[]any{alSym("mslot"), alSym("i64"), []any{alSym("call"), "rt_acr_mag_slot", 127520}}},
-				[]any{
-					alSym("if"),
-					[]any{alSym("!="), alSym("mslot"), 0},
-					[]any{
-						alSym("let"),
-						[]any{
-							[]any{
-								alSym("hd"),
-								alSym("i64"),
-								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("mslot")}, 0},
-							},
-						},
-						[]any{
-							alSym("if"),
-							[]any{alSym("!="), alSym("hd"), 0},
-							[]any{
-								alSym("progn"),
-								[]any{
-									alSym("store"),
-									alSym("i64"),
-									[]any{alSym("i64->ptr"), alSym("mslot")},
-									0,
-									[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("hd")}, 0},
-								},
-								[]any{
-									alSym("store"),
-									alSym("i64"),
-									[]any{alSym("i64->ptr"), alSym("mslot")},
-									8,
-									[]any{
-										alSym("-"),
-										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("mslot")}, 8},
-										1,
-									},
-								},
-								[]any{alSym("ret"), alSym("hd")},
-							},
-						},
-					},
-				},
-			},
-			[]any{
-				alSym("let"),
-				[]any{
-					[]any{alSym("lk"), alSym("i64"), []any{alSym("sym-addr"), "acr_cap_lock"}},
-					[]any{alSym("fp"), alSym("i64"), []any{alSym("sym-addr"), "acr_cap_free"}},
-					[]any{alSym("cp"), alSym("i64"), []any{alSym("sym-addr"), "acr_cap_cnt"}},
-				},
-				[]any{alSym("call-void"), "rt_spin_lock", alSym("lk")},
-				[]any{
-					alSym("let"),
-					[]any{
-						[]any{
-							alSym("hd"),
-							alSym("i64"),
-							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("fp")}, 0},
-						},
-					},
-					[]any{
-						alSym("if"),
-						[]any{alSym("!="), alSym("hd"), 0},
-						[]any{
-							alSym("progn"),
-							[]any{
-								alSym("store"),
-								alSym("i64"),
-								[]any{alSym("i64->ptr"), alSym("fp")},
-								0,
-								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("hd")}, 0},
-							},
-							[]any{
-								alSym("store"),
-								alSym("i64"),
-								[]any{alSym("i64->ptr"), alSym("cp")},
-								0,
-								[]any{
-									alSym("-"),
-									[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cp")}, 0},
-									1,
-								},
-							},
-							[]any{alSym("call-void"), "rt_spin_unlock", alSym("lk")},
-							[]any{alSym("ret"), alSym("hd")},
-						},
-					},
-				},
-				[]any{alSym("call-void"), "rt_spin_unlock", alSym("lk")},
-			},
-			[]any{
-				alSym("let*"),
-				[]any{
-					[]any{alSym("pgz"), alSym("i64"), []any{alSym("call"), "rt_acr_cap_pgz"}},
-					[]any{
-						alSym("m"),
-						alSym("i64"),
-						[]any{alSym("sys"), alSym("mmap"), 0, alSym("pgz"), 3, 34, -1, 0},
-					},
-				},
-				[]any{
-					alSym("if"),
-					[]any{alSym("or"), []any{alSym("<="), alSym("m"), 0}, []any{alSym("u>"), alSym("m"), -4096}},
-					[]any{alSym("ret"), 0},
-				},
-				[]any{alSym("ret"), alSym("m")},
-			},
-		},
-		[]any{
-			alSym("routine"),
-			"rt_acr_cap_release",
-			[]any{[]any{alSym("base"), alSym("i64")}, []any{alSym("sz"), alSym("i64")}},
-			alSym("->"),
-			nil,
-			[]any{alSym("attrs"), alSym("noguard")},
-			[]any{
-				alSym("if"),
-				[]any{alSym("or"), []any{alSym("=="), alSym("base"), 0}, []any{alSym("<="), alSym("sz"), 0}},
-				[]any{alSym("ret")},
-			},
-			[]any{
-				alSym("let"),
-				[]any{
-					[]any{alSym("pgz"), alSym("i64"), []any{alSym("call"), "rt_acr_cap_pgz"}},
-					[]any{
-						alSym("pcap"),
-						alSym("i64"),
-						[]any{
-							alSym("load-acq"),
-							alSym("i64"),
-							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_pool_cap"}},
-							0,
-						},
-					},
-				},
-				[]any{
-					alSym("if"),
-					[]any{
-						alSym("and"),
-						[]any{alSym("=="), alSym("sz"), alSym("pgz")},
-						[]any{alSym(">"), alSym("pcap"), 0},
-					},
-					[]any{
-						alSym("progn"),
-						[]any{
-							alSym("let"),
-							[]any{
-								[]any{alSym("mslot"), alSym("i64"), []any{alSym("call"), "rt_acr_mag_slot", 127520}},
-								[]any{
-									alSym("wcap"),
-									alSym("i64"),
-									[]any{alSym("if"), []any{alSym("<"), alSym("pcap"), 4}, alSym("pcap"), 4},
-								},
-							},
-							[]any{
-								alSym("if"),
-								[]any{alSym("!="), alSym("mslot"), 0},
-								[]any{
-									alSym("let"),
-									[]any{
-										[]any{
-											alSym("cnt"),
-											alSym("i64"),
-											[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("mslot")}, 8},
-										},
-									},
-									[]any{
-										alSym("if"),
-										[]any{alSym("<"), alSym("cnt"), alSym("wcap")},
-										[]any{
-											alSym("progn"),
-											[]any{
-												alSym("store"),
-												alSym("i64"),
-												[]any{alSym("i64->ptr"), alSym("base")},
-												0,
-												[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("mslot")}, 0},
-											},
-											[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("mslot")}, 0, alSym("base")},
-											[]any{
-												alSym("store"),
-												alSym("i64"),
-												[]any{alSym("i64->ptr"), alSym("mslot")},
-												8,
-												[]any{alSym("+"), alSym("cnt"), 1},
-											},
-											[]any{alSym("ret")},
-										},
-									},
-								},
-							},
-						},
-						[]any{
-							alSym("let"),
-							[]any{
-								[]any{alSym("lk"), alSym("i64"), []any{alSym("sym-addr"), "acr_cap_lock"}},
-								[]any{alSym("fp"), alSym("i64"), []any{alSym("sym-addr"), "acr_cap_free"}},
-								[]any{alSym("cp"), alSym("i64"), []any{alSym("sym-addr"), "acr_cap_cnt"}},
-								[]any{
-									alSym("gcap"),
-									alSym("i64"),
-									[]any{alSym("if"), []any{alSym("<"), alSym("pcap"), 128}, alSym("pcap"), 128},
-								},
-							},
-							[]any{alSym("call-void"), "rt_spin_lock", alSym("lk")},
-							[]any{
-								alSym("let"),
-								[]any{
-									[]any{
-										alSym("gcnt"),
-										alSym("i64"),
-										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cp")}, 0},
-									},
-								},
-								[]any{
-									alSym("if"),
-									[]any{alSym("<"), alSym("gcnt"), alSym("gcap")},
-									[]any{
-										alSym("progn"),
-										[]any{
-											alSym("store"),
-											alSym("i64"),
-											[]any{alSym("i64->ptr"), alSym("base")},
-											0,
-											[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("fp")}, 0},
-										},
-										[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("fp")}, 0, alSym("base")},
-										[]any{
-											alSym("store"),
-											alSym("i64"),
-											[]any{alSym("i64->ptr"), alSym("cp")},
-											0,
-											[]any{alSym("+"), alSym("gcnt"), 1},
-										},
-										[]any{alSym("call-void"), "rt_spin_unlock", alSym("lk")},
-										[]any{alSym("ret")},
-									},
-								},
-							},
-							[]any{alSym("call-void"), "rt_spin_unlock", alSym("lk")},
-						},
-					},
-				},
-			},
-			[]any{alSym("sys-void"), alSym("munmap"), alSym("base"), alSym("sz")},
-			[]any{alSym("ret")},
-		},
-		[]any{
-			alSym("routine"),
-			"rt_acr_cap_reclaim_idle",
-			[]any{
-				[]any{alSym("w"), alSym("i64")},
-				[]any{alSym("wseq_s"), alSym("i64")},
-				[]any{alSym("dl"), alSym("i64")},
-			},
-			alSym("->"),
-			nil,
-			[]any{alSym("attrs"), alSym("noguard")},
-			[]any{
-				alSym("let*"),
-				[]any{
-					[]any{
-						alSym("pcap"),
-						alSym("i64"),
-						[]any{
-							alSym("load-acq"),
-							alSym("i64"),
-							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_pool_cap"}},
-							0,
-						},
-					},
-					[]any{
-						alSym("keep"),
-						alSym("i64"),
-						[]any{alSym("if"), []any{alSym("<="), alSym("pcap"), 16}, 0, 4},
-					},
-					[]any{alSym("pgz"), alSym("i64"), []any{alSym("call"), "rt_acr_cap_pgz"}},
-					[]any{
-						alSym("shs"),
-						alSym("i64"),
-						[]any{
-							alSym("load-acq"),
-							alSym("i64"),
-							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_reactor_wshards"}},
-							0,
-						},
-					},
-					[]any{
-						alSym("wid"),
-						alSym("i64"),
-						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("w")}, 72},
-					},
-					[]any{
-						alSym("sh"),
-						alSym("i64"),
-						[]any{
-							alSym("if"),
-							[]any{
-								alSym("and"),
-								[]any{alSym("!="), alSym("shs"), 0},
-								[]any{alSym(">="), alSym("wid"), 0},
-								[]any{
-									alSym("<"),
-									alSym("wid"),
-									[]any{
-										alSym("load-acq"),
-										alSym("i64"),
-										[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_reactor_nwshards"}},
-										0,
-									},
-								},
-							},
-							[]any{alSym("+"), alSym("shs"), []any{alSym("shl"), alSym("wid"), 7}},
-							0,
-						},
-					},
-					[]any{
-						alSym("epfd"),
-						alSym("i64"),
-						[]any{
-							alSym("if"),
-							[]any{
-								alSym("and"),
-								[]any{alSym("!="), alSym("sh"), 0},
-								[]any{
-									alSym(">"),
-									[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("sh")}, 32},
-									0,
-								},
-							},
-							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("sh")}, 8},
-							-1,
-						},
-					},
-					[]any{
-						alSym("mslot"),
-						alSym("i64"),
-						[]any{
-							alSym("+"),
-							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("w")}, 48},
-							127520,
-						},
-					},
-				},
-				[]any{
-					alSym("while"),
-					[]any{
-						alSym("and"),
-						[]any{
-							alSym(">"),
-							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("mslot")}, 8},
-							alSym("keep"),
-						},
-						[]any{
-							alSym("!="),
-							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("mslot")}, 0},
-							0,
-						},
-						[]any{
-							alSym("=="),
-							[]any{
-								alSym("call"),
-								"rt_acr_slab_reclaim_yield",
-								alSym("w"),
-								alSym("wseq_s"),
-								alSym("dl"),
-								alSym("epfd"),
-							},
-							0,
-						},
-					},
-					[]any{
-						alSym("let*"),
-						[]any{
-							[]any{
-								alSym("hd"),
-								alSym("i64"),
-								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("mslot")}, 0},
-							},
-							[]any{
-								alSym("nx"),
-								alSym("i64"),
-								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("hd")}, 0},
-							},
-						},
-						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("mslot")}, 0, alSym("nx")},
-						[]any{
-							alSym("store"),
-							alSym("i64"),
-							[]any{alSym("i64->ptr"), alSym("mslot")},
-							8,
-							[]any{
-								alSym("-"),
-								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("mslot")}, 8},
-								1,
-							},
-						},
-						[]any{alSym("sys-void"), alSym("munmap"), alSym("hd"), alSym("pgz")},
-					},
-				},
-				[]any{
-					alSym("let"),
-					[]any{
-						[]any{alSym("cp"), alSym("i64"), []any{alSym("sym-addr"), "acr_cap_cnt"}},
-						[]any{alSym("fp"), alSym("i64"), []any{alSym("sym-addr"), "acr_cap_free"}},
-						[]any{alSym("lk"), alSym("i64"), []any{alSym("sym-addr"), "acr_cap_lock"}},
-					},
-					[]any{
-						alSym("while"),
-						[]any{
-							alSym("and"),
-							[]any{
-								alSym(">"),
-								[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cp")}, 0},
-								alSym("keep"),
-							},
-							[]any{
-								alSym("=="),
-								[]any{
-									alSym("call"),
-									"rt_acr_slab_reclaim_yield",
-									alSym("w"),
-									alSym("wseq_s"),
-									alSym("dl"),
-									alSym("epfd"),
-								},
-								0,
-							},
-						},
-						[]any{
-							alSym("let"),
-							[]any{[]any{alSym("batch"), alSym("i64"), 0}},
-							[]any{alSym("call-void"), "rt_spin_lock", alSym("lk")},
-							[]any{
-								alSym("let"),
-								[]any{
-									[]any{
-										alSym("gcnt"),
-										alSym("i64"),
-										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cp")}, 0},
-									},
-								},
-								[]any{
-									alSym("if"),
-									[]any{
-										alSym("and"),
-										[]any{
-											alSym("=="),
-											[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("w")}, 32},
-											alSym("wseq_s"),
-										},
-										[]any{alSym(">"), alSym("gcnt"), alSym("keep")},
-									},
-									[]any{
-										alSym("let"),
-										[]any{
-											[]any{alSym("want"), alSym("i64"), []any{alSym("-"), alSym("gcnt"), alSym("keep")}},
-											[]any{alSym("n"), alSym("i64"), 0},
-										},
-										[]any{
-											alSym("if"),
-											[]any{alSym(">"), alSym("want"), 16},
-											[]any{alSym("set!"), alSym("want"), 16},
-										},
-										[]any{
-											alSym("while"),
-											[]any{alSym("<"), alSym("n"), alSym("want")},
-											[]any{
-												alSym("let"),
-												[]any{
-													[]any{
-														alSym("hd"),
-														alSym("i64"),
-														[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("fp")}, 0},
-													},
-												},
-												[]any{alSym("if"), []any{alSym("=="), alSym("hd"), 0}, []any{alSym("break")}},
-												[]any{
-													alSym("store"),
-													alSym("i64"),
-													[]any{alSym("i64->ptr"), alSym("fp")},
-													0,
-													[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("hd")}, 0},
-												},
-												[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("hd")}, 0, alSym("batch")},
-												[]any{alSym("set!"), alSym("batch"), alSym("hd")},
-												[]any{alSym("set!"), alSym("n"), []any{alSym("+"), alSym("n"), 1}},
-											},
-										},
-										[]any{
-											alSym("store"),
-											alSym("i64"),
-											[]any{alSym("i64->ptr"), alSym("cp")},
-											0,
-											[]any{alSym("-"), alSym("gcnt"), alSym("n")},
-										},
-									},
-								},
-							},
-							[]any{alSym("call-void"), "rt_spin_unlock", alSym("lk")},
-							[]any{alSym("if"), []any{alSym("=="), alSym("batch"), 0}, []any{alSym("break")}},
-							[]any{
-								alSym("while"),
-								[]any{alSym("!="), alSym("batch"), 0},
-								[]any{
-									alSym("let"),
-									[]any{
-										[]any{
-											alSym("nx"),
-											alSym("i64"),
-											[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("batch")}, 0},
-										},
-									},
-									[]any{alSym("sys-void"), alSym("munmap"), alSym("batch"), alSym("pgz")},
-									[]any{alSym("set!"), alSym("batch"), alSym("nx")},
-								},
-							},
-						},
-					},
-				},
-				[]any{alSym("ret")},
-			},
-		},
-	}
+	return alQuasiquote(alList(alList(alSym("routine"), "rt_acr_cap_pgz", nil, alSym("->"), alList(alSym("i64")), alList(alSym("attrs"), alSym("noguard")), alList(alSym("ret"), alList(alSym("if"), alList(alSym("=="), alList(alSym("arch-id")), 1), 16384, 4096))), alList(alSym("routine"), "rt_acr_cap_alloc", nil, alSym("->"), alList(alSym("i64")), alList(alSym("attrs"), alSym("noguard")), alList(alSym("let"), alList(alList(alSym("mslot"), alSym("i64"), alList(alSym("call"), "rt_acr_mag_slot", 127520))), alList(alSym("if"), alList(alSym("!="), alSym("mslot"), 0), alList(alSym("let"), alList(alList(alSym("hd"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("mslot")), 0))), alList(alSym("if"), alList(alSym("!="), alSym("hd"), 0), alList(alSym("progn"), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("mslot")), 0, alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("hd")), 0)), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("mslot")), 8, alList(alSym("-"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("mslot")), 8), 1)), alList(alSym("ret"), alSym("hd"))))))), alList(alSym("let"), alList(alList(alSym("lk"), alSym("i64"), alList(alSym("sym-addr"), "acr_cap_lock")), alList(alSym("fp"), alSym("i64"), alList(alSym("sym-addr"), "acr_cap_free")), alList(alSym("cp"), alSym("i64"), alList(alSym("sym-addr"), "acr_cap_cnt"))), alList(alSym("call-void"), "rt_spin_lock", alSym("lk")), alList(alSym("let"), alList(alList(alSym("hd"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("fp")), 0))), alList(alSym("if"), alList(alSym("!="), alSym("hd"), 0), alList(alSym("progn"), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("fp")), 0, alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("hd")), 0)), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("cp")), 0, alList(alSym("-"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("cp")), 0), 1)), alList(alSym("call-void"), "rt_spin_unlock", alSym("lk")), alList(alSym("ret"), alSym("hd"))))), alList(alSym("call-void"), "rt_spin_unlock", alSym("lk"))), alList(alSym("let*"), alList(alList(alSym("pgz"), alSym("i64"), alList(alSym("call"), "rt_acr_cap_pgz")), alList(alSym("m"), alSym("i64"), alList(alSym("sys"), alSym("mmap"), 0, alSym("pgz"), 3, 34, -1, 0))), alList(alSym("if"), alList(alSym("or"), alList(alSym("<="), alSym("m"), 0), alList(alSym("u>"), alSym("m"), -4096)), alList(alSym("ret"), 0)), alList(alSym("ret"), alSym("m")))), alList(alSym("routine"), "rt_acr_cap_release", alList(alList(alSym("base"), alSym("i64")), alList(alSym("sz"), alSym("i64"))), alSym("->"), nil, alList(alSym("attrs"), alSym("noguard")), alList(alSym("if"), alList(alSym("or"), alList(alSym("=="), alSym("base"), 0), alList(alSym("<="), alSym("sz"), 0)), alList(alSym("ret"))), alList(alSym("let"), alList(alList(alSym("pgz"), alSym("i64"), alList(alSym("call"), "rt_acr_cap_pgz")), alList(alSym("pcap"), alSym("i64"), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_pool_cap")), 0))), alList(alSym("if"), alList(alSym("and"), alList(alSym("=="), alSym("sz"), alSym("pgz")), alList(alSym(">"), alSym("pcap"), 0)), alList(alSym("progn"), alList(alSym("let"), alList(alList(alSym("mslot"), alSym("i64"), alList(alSym("call"), "rt_acr_mag_slot", 127520)), alList(alSym("wcap"), alSym("i64"), alList(alSym("if"), alList(alSym("<"), alSym("pcap"), 4), alSym("pcap"), 4))), alList(alSym("if"), alList(alSym("!="), alSym("mslot"), 0), alList(alSym("let"), alList(alList(alSym("cnt"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("mslot")), 8))), alList(alSym("if"), alList(alSym("<"), alSym("cnt"), alSym("wcap")), alList(alSym("progn"), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("base")), 0, alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("mslot")), 0)), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("mslot")), 0, alSym("base")), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("mslot")), 8, alList(alSym("+"), alSym("cnt"), 1)), alList(alSym("ret"))))))), alList(alSym("let"), alList(alList(alSym("lk"), alSym("i64"), alList(alSym("sym-addr"), "acr_cap_lock")), alList(alSym("fp"), alSym("i64"), alList(alSym("sym-addr"), "acr_cap_free")), alList(alSym("cp"), alSym("i64"), alList(alSym("sym-addr"), "acr_cap_cnt")), alList(alSym("gcap"), alSym("i64"), alList(alSym("if"), alList(alSym("<"), alSym("pcap"), 128), alSym("pcap"), 128))), alList(alSym("call-void"), "rt_spin_lock", alSym("lk")), alList(alSym("let"), alList(alList(alSym("gcnt"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("cp")), 0))), alList(alSym("if"), alList(alSym("<"), alSym("gcnt"), alSym("gcap")), alList(alSym("progn"), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("base")), 0, alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("fp")), 0)), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("fp")), 0, alSym("base")), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("cp")), 0, alList(alSym("+"), alSym("gcnt"), 1)), alList(alSym("call-void"), "rt_spin_unlock", alSym("lk")), alList(alSym("ret"))))), alList(alSym("call-void"), "rt_spin_unlock", alSym("lk")))))), alList(alSym("sys-void"), alSym("munmap"), alSym("base"), alSym("sz")), alList(alSym("ret"))), alList(alSym("routine"), "rt_acr_cap_reclaim_idle", alList(alList(alSym("w"), alSym("i64")), alList(alSym("wseq_s"), alSym("i64")), alList(alSym("dl"), alSym("i64"))), alSym("->"), nil, alList(alSym("attrs"), alSym("noguard")), alList(alSym("let*"), alList(alList(alSym("pcap"), alSym("i64"), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_pool_cap")), 0)), alList(alSym("keep"), alSym("i64"), alList(alSym("if"), alList(alSym("<="), alSym("pcap"), 16), 0, 4)), alList(alSym("pgz"), alSym("i64"), alList(alSym("call"), "rt_acr_cap_pgz")), alList(alSym("epfd"), alSym("i64"), -1), alList(alSym("mslot"), alSym("i64"), alList(alSym("+"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("w")), 48), 127520))), alUnquote(xaAcrRtCoreIdleEpfd()), alList(alSym("while"), alList(alSym("and"), alList(alSym(">"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("mslot")), 8), alSym("keep")), alList(alSym("!="), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("mslot")), 0), 0), alList(alSym("=="), alList(alSym("call"), "rt_acr_slab_reclaim_yield", alSym("w"), alSym("wseq_s"), alSym("dl"), alSym("epfd")), 0)), alList(alSym("let*"), alList(alList(alSym("hd"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("mslot")), 0)), alList(alSym("nx"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("hd")), 0))), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("mslot")), 0, alSym("nx")), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("mslot")), 8, alList(alSym("-"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("mslot")), 8), 1)), alList(alSym("sys-void"), alSym("munmap"), alSym("hd"), alSym("pgz")))), alList(alSym("let"), alList(alList(alSym("cp"), alSym("i64"), alList(alSym("sym-addr"), "acr_cap_cnt")), alList(alSym("fp"), alSym("i64"), alList(alSym("sym-addr"), "acr_cap_free")), alList(alSym("lk"), alSym("i64"), alList(alSym("sym-addr"), "acr_cap_lock"))), alList(alSym("while"), alList(alSym("and"), alList(alSym(">"), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alSym("cp")), 0), alSym("keep")), alList(alSym("=="), alList(alSym("call"), "rt_acr_slab_reclaim_yield", alSym("w"), alSym("wseq_s"), alSym("dl"), alSym("epfd")), 0)), alList(alSym("let"), alList(alList(alSym("batch"), alSym("i64"), 0)), alList(alSym("call-void"), "rt_spin_lock", alSym("lk")), alList(alSym("let"), alList(alList(alSym("gcnt"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("cp")), 0))), alList(alSym("if"), alList(alSym("and"), alList(alSym("=="), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alSym("w")), 32), alSym("wseq_s")), alList(alSym(">"), alSym("gcnt"), alSym("keep"))), alList(alSym("let"), alList(alList(alSym("want"), alSym("i64"), alList(alSym("-"), alSym("gcnt"), alSym("keep"))), alList(alSym("n"), alSym("i64"), 0)), alList(alSym("if"), alList(alSym(">"), alSym("want"), 16), alList(alSym("set!"), alSym("want"), 16)), alList(alSym("while"), alList(alSym("<"), alSym("n"), alSym("want")), alList(alSym("let"), alList(alList(alSym("hd"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("fp")), 0))), alList(alSym("if"), alList(alSym("=="), alSym("hd"), 0), alList(alSym("break"))), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("fp")), 0, alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("hd")), 0)), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("hd")), 0, alSym("batch")), alList(alSym("set!"), alSym("batch"), alSym("hd")), alList(alSym("set!"), alSym("n"), alList(alSym("+"), alSym("n"), 1)))), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("cp")), 0, alList(alSym("-"), alSym("gcnt"), alSym("n")))))), alList(alSym("call-void"), "rt_spin_unlock", alSym("lk")), alList(alSym("if"), alList(alSym("=="), alSym("batch"), 0), alList(alSym("break"))), alList(alSym("while"), alList(alSym("!="), alSym("batch"), 0), alList(alSym("let"), alList(alList(alSym("nx"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("batch")), 0))), alList(alSym("sys-void"), alSym("munmap"), alSym("batch"), alSym("pgz")), alList(alSym("set!"), alSym("batch"), alSym("nx"))))))), alList(alSym("ret"))))))
 }
 
 // Emit zero-mmap small closure-capture copying with fallback to rt_w2p_copy_capture.

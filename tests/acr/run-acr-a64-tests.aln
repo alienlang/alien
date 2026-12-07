@@ -312,6 +312,21 @@
                            "t64_acr_dwarf_caps [aarch64]" (tk/skip-scan out))
           (record-fail tly "t64_acr_dwarf_caps [aarch64 qemu]" (short-diag out (at res 2))))))))
 
+;; Verify AArch64 ELF runtime reachability and execute each specialized variant under QEMU.
+(def- run-a64-tree-shake ((tly Tally) (compiler str) (alien any) (qemu str)) -> Tally (!io !fs-ro !exec)
+  (let ((runner (resolve-tool nil "alien-run")) (name "t_w13b_tree_shake [aarch64]"))
+    (if (or (not runner) (not alien) (not (sh/exec-p alien)))
+      (record-skip tly (cat name ": alien-run or build/alien not found"))
+      (let* ((r (sh/exec-timeout 900 nil
+                  (list runner "--compiler" compiler "--cli" alien "--lib-dir" "lib"
+                    "tests/acr/t_w13b_tree_shake.aln" "--" "aarch64-linux" alien compiler qemu) ""))
+             (out (at r 1)))
+        (cond
+          ((and (fx= (at r 0) 0) (s/contains out "PASS t_w13b_tree_shake"))
+           (record-subskips (record-pass tly name) name (tk/skip-scan out)))
+          ((and (fx= (at r 0) 0) (s/contains out "[SKIP]")) (record-skip tly (s/trim out)))
+          (t (record-fail tly name (short-diag out (at r 2)))))))))
+
 ;; Execute all AArch64 ACR QEMU tests inside work-dir and return 0 iff zero failures occurred.
 (def- run-suite ((opts (map str any)) (work-dir str)) -> i64 (!io !fs !exec !try)
   (let* ((qemu (resolve-qemu (get opts "qemu")))
@@ -923,10 +938,11 @@
               (t150 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                       (run-a64-lib-case t149 acr-comp alien-cli qemu "t_w12d_scale_footprint" "1" 240 verbose)
                       (record-skip t149 "t_w12d_scale_footprint W=1 [aarch64]: build/alien CLI not found")))
-              (t151 (run-a64-w13a t150 acr-comp alien-cli qemu verbose)))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t151 0))
-                     " FAIL=" (str (at t151 1)) " SKIP=" (str (at t151 2)) " ==="))
-         (if (fx= (at t151 1) 0) 0 1))))))
+              (t151 (run-a64-w13a t150 acr-comp alien-cli qemu verbose))
+              (final (run-a64-tree-shake t151 acr-comp alien-cli qemu)))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at final 0))
+                     " FAIL=" (str (at final 1)) " SKIP=" (str (at final 2)) " ==="))
+         (if (fx= (at final 1) 0) 0 1))))))
 
 ;; Cover the QUIC stream-accept race on one worker as well as the multi-worker protocol path.
 (def- run-a64-w12e ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)

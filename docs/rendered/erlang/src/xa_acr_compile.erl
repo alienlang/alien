@@ -821,7 +821,7 @@ xa_acr_compile_user_forms(Forms, O2P, PreemptP, CapsStr, Contracts, Dbg) ->
             DataNorm = al_nth(1, Shaken),
             MergedSigs = xa_acr_merge_map(OptSigs, al_nth(2, StockRaw)),
             MergedLbls = xa_acr_merge_map(OptLbls, al_nth(3, StockRaw)),
-            OptFns0 = xa_air_rt_lower_routines(OptRforms, "x86-64", MergedSigs),
+            OptFns0 = xa_air_rt_lower_routines(OptRforms, al_nth(3, Shaken), MergedSigs),
             OptFns = xa_air_l_fix_effects_opts(OptFns0, true),
             _AsmOk = xa_acr_c_check_asm_calls(OptFns, xa_acr_man_asm_roots(Man)),
             OptLmod = xa_air_mk_mod(xa_acr_man_name(Man), OptData, OptFns, ["privileged"]),
@@ -843,9 +843,10 @@ xa_acr_compile_user_forms(Forms, O2P, PreemptP, CapsStr, Contracts, Dbg) ->
                     Opr = xa_acr_c_compile_opt_fns(OptFns, OptData, MergedLbls, OptDm, Cmod0d, Sst2),
                     CmodOpt = xa_cmod_upd(al_car(Opr), ':code', nil),
                     SstOpt0 = al_cdr(Opr),
-                    SstOpt = case (AsmNorm =:= nil orelse AsmNorm =:= []) of
+                    AsmLive = xa_acr_shake_asm(AsmNorm, 0, Shaken),
+                    SstOpt = case (AsmLive =:= nil orelse AsmLive =:= []) of
                         true -> SstOpt0;
-                        false -> xa_stream_add_ir(AsmNorm, 4194304, SstOpt0)
+                        false -> xa_stream_add_ir(AsmLive, 4194304, SstOpt0)
                     end,
                     FSp = xa_air_split_top_fn(UserLfuncs, TopFn, xa_cmod_xcmfuns(CmodOpt), nil, nil),
                     Fpr = xa_acr_c_compile_user_fns(
