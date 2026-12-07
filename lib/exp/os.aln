@@ -83,7 +83,7 @@
 
   ;; Launch argument `i` or a default.
   (def os-arg-or ((ctx AppCtx) (i i64) (defv str)) -> str
-    (let ((xs (appctx-args ctx))) (if (fx< i (len xs)) (nth i xs) defv)))
+    (let ((xs (appctx-args ctx))) (if (and (fx>= i 0) (fx< i (len xs))) (nth i xs) defv)))
 
   ;; Bind the full `OsRes` of one request: `(os-try (r req) body...)`.
   (defmacro os-try (bnd &rest body)
@@ -422,6 +422,7 @@
                      (let ((nh (rebind h (at tr 2) (fxand (rights-of h) (at a 1))))) (ok (issue (at tr 0) nh) nh)))))))))
 
   ;; derive-oneshot on a DirCap: stat through the durable parent, then derive a one-shot FileCap.
+  ;; Rolls back atomically to `run` if `cap_derive` fails without overflowing the effect log.
   (def- oneshot-dir ((run (map str any)) (dir DirCap) (mask i64) (rel any)) -> (vec any)
     (let ((path (join dir rel)))
       (if (equal path "") (no run "ERR_PATH" "relative path rejected")
@@ -430,10 +431,11 @@
                             (equal (y/os-err-code (at st 2)) "ERR_ENOENT"))))
           (if (and (not (at st 1)) (not absent)) (lift st)
             (let ((tr (derive-slot (at st 0) (dircap-slot dir) mask 1 path "")))
-              (if (not (at tr 1)) (lift tr)
-                (let ((fc (make-filecap (at tr 2) path (fxand (fxand (dircap-rights dir) mask) 159)
-                                        (if absent 0 (get (at st 2) "rev")) (y/principal-boot-id (who run)) absent)))
-                  (ok (issue (at tr 0) fc) fc)))))))))
+              (cond ((not (at tr 1))
+                     (if (get-or (at tr 0) "overflow" nil) (lift tr) (vec run (make-osres nil nil (at tr 2)))))
+                    (t (let ((fc (make-filecap (at tr 2) path (fxand (fxand (dircap-rights dir) mask) 159)
+                                               (if absent 0 (get (at st 2) "rev")) (y/principal-boot-id (who run)) absent)))
+                         (ok (issue (at tr 0) fc) fc))))))))))
 
   ;; derive-oneshot h mask arg.
   (def- h-derive-oneshot ((run (map str any)) (a (vec any))) -> (vec any)
