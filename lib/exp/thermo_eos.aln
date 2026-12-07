@@ -137,7 +137,7 @@
         ((f64> y 1.7976931348623157e+308) (f64* y (f64/ x (f64- y 1.0))))
         (t (f64* (qlog-scale y 0.0) (f64/ x (f64- y 1.0)))))))
 
-  ;; Zero-alloc unboxed natural log reusing qlog-poly-inline for the heuristic pure-corner screen.
+  ;; Zero-alloc unboxed natural log reusing qlog-poly-inline for Wilson seeds, stability probes, TPD, and corner screening.
   (def- log-k ((y f64)) -> f64
     (cond
       ((and (f64> y 5.8774717541114375e-39) (f64< y 1.7014118346046923e+38))
@@ -775,19 +775,19 @@
             (f64+ s (f64* y (f64+ (f64- (log-k y) (lane ws (fx+ lgzoff i)))
                                   (f64- (lane ws (fx+ poff i)) (lane l0 i))))))))))
 
-  ;; Exact TPD on final immutable daughter vector reusing cached log(z_i) in ws[lgzoff..lgzoff+n).
+  ;; Exact TPD on final immutable daughter vector reusing cached log(z_i) in ws[lgzoff..lgzoff+n) with matching log-k.
   (def- tpd-final ((z f64-vec) (trial f64-vec) (l0 f64-vec) (l1 f64-vec) (ws &f64-vec) (lgzoff i64)
                    (i i64) (n i64) (s f64)) -> f64
     (if (fx>= i n) (f64- s 0.0)
       (let ((x (lane z i)) (y (lane trial i)))
         (if (or (f64= x 0.0) (f64= y 0.0)) (tpd-final z trial l0 l1 ws lgzoff (fx+ i 1) n s)
           (tpd-final z trial l0 l1 ws lgzoff (fx+ i 1) n
-            (f64+ s (f64* y (f64+ (f64- (f64* 1.0 (m/log y)) (lane ws (fx+ lgzoff i)))
+            (f64+ s (f64* y (f64+ (f64- (log-k y) (lane ws (fx+ lgzoff i)))
                                   (f64- (lane l1 i) (lane l0 i))))))))))
 
   ;; Zero-allocation Michelsen stability probe reusing ws and exact-length-n ybuf (exact f64-vec-sum normalization).
   ;; On return, ws[n+3] = 2.0 unstable, 1.0 clean stable, 3.0 suspect stable, -3.0 nonfinite, -4.0 no conv, else phase-err.
-  (def- probe-ws! ((p Prep) (z f64-vec) (l0 f64-vec) (ws !f64-vec) (ybuf !f64-vec) (prev-dz f64) (left i64)) -> !f64-vec
+  (def- probe-ws! ((p Prep) (z f64-vec) (l0 f64-vec) (ws !f64-vec) (ybuf !f64-vec) (first-step bool) (left i64)) -> !f64-vec
     (let* ((n (prep-n p)) (poff (fx+ (fx* 2 n) 10)) (toff (fx+ (fx* 6 n) 10)) (lgzoff (fx+ (fx* 9 n) 10))
            ((w1 !f64-vec) (mix-one-ws! (prep-matrix p) (prep-pure p) ws toff 0 n 0.0 0.0))
            (a (lane w1 n)) (b (lane w1 (fx+ n 1)))
@@ -804,12 +804,10 @@
                 (let* (((w3 !f64-vec) (norm-step-ws! z yb1 w2 toff 0 n s 0.0 0.0))
                        (dz (lane w3 (fx+ n 2))) (dt (lane w3 (fx+ n 3))))
                   (cond ((and (f64= (f64- dist dist) 0.0) (or (f64< dz 1.0e-9) (f64< dt 1.0e-9)))
-                         (let ((susp (or (not (f64< dz 1.0e-9))
-                                         (f64< prev-dz 0.0)
-                                         (and (f64> prev-dz 1.0e-12) (f64> dz (f64* 0.35 prev-dz))))))
+                         (let ((susp (or first-step (and (f64> dz 3.0e-9) (f64< dist 1.0e-6)))))
                            (f64-vec-set w3 (fx+ n 3) (if susp 3.0 1.0))))
                         ((fx= left 0) (f64-vec-set w3 (fx+ n 3) -4.0))
-                        (t (probe-ws! p z l0 w3 yb1 dz (fx- left 1))))))))))))
+                        (t (probe-ws! p z l0 w3 yb1 nil (fx- left 1))))))))))))
 
   ;; Fused pass: compute K[i]=exp(clamp(lk[i],-60,60)) into ws[4n+10..], km1=K[i]-1 into ws[5n+10..],
   ;; and exact f0 (beta=0) -> ws[n+2], f1 (beta=1) -> ws[n+3].
@@ -979,6 +977,22 @@
          (cons best best-dg)))
       ((r/Err _) (cons best best-dg))))
 
+  ;; Write trial-composition logK seed sgn*(ln(trial[i]) - ln(z[i])) into ws[lkoff..lkoff+n) using cached log(z_i).
+  (def- trial-comp-k-ws! ((z f64-vec) (trial f64-vec) (sgn f64) (ws !f64-vec) (lkoff i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) ws
+      (let* ((zi (lane z i)) (xi (lane trial i)) (lgzoff (fx+ (fx* 9 n) 10))
+             (val (if (and (f64> zi 0.0) (f64> xi 0.0))
+                    (f64* sgn (f64- (log-k xi) (lane ws (fx+ lgzoff i)))) 0.0)))
+        (trial-comp-k-ws! z trial sgn (f64-vec-set ws (fx+ lkoff i) val) lkoff (fx+ i 1) n))))
+
+  ;; Run one flash iteration from the unstable trial-composition ratio seed sgn*(ln(trial) - ln(z)).
+  (def- trial-seed-flash ((p Prep) (z f64-vec) (feed ThermoPhase) (trial f64-vec) (sgn f64)
+                          (n i64) (budget i64)) -> (r/Result ThermoFlash str)
+    (let* ((lkoff (fx+ (fx* 8 n) 10)) (lgzoff (fx+ (fx* 9 n) 10))
+           ((w0 !f64-vec) (fill-logz! z (f64-vec-make (fx+ (fx* 10 n) 10) 0.0) lgzoff 0 n))
+           ((w1 !f64-vec) (trial-comp-k-ws! z trial sgn w0 lkoff 0 n)))
+      (flash-iter-ws p z feed w1 budget nil nil)))
+
   ;; Run one flash iteration from a Michelsen fugacity-ratio logK seed sgn*(la - lb).
   (def- seed-flash ((p Prep) (z f64-vec) (feed ThermoPhase) (la f64-vec) (lb f64-vec) (sgn f64)
                     (n i64) (budget i64)) -> (r/Result ThermoFlash str)
@@ -987,11 +1001,12 @@
            ((w1 !f64-vec) (trial-k-ws! la lb sgn w0 lkoff 0 n)))
       (flash-iter-ws p z feed w1 budget nil nil)))
 
-  ;; Wilson is normally an efficient seed; after proven instability try Michelsen K seeds and fail closed.
+  ;; Wilson is normally an efficient seed; after proven instability try Michelsen and trial-ratio K seeds, then fail closed.
   (def- flash-seed ((p Prep) (z f64-vec) (feed ThermoPhase) (w f64-vec) (sgn f64) (left i64)
                     (ws !f64-vec)) -> (r/Result ThermoFlash str)
-    (let* ((n (prep-n p)) (poff (fx+ (fx* 2 n) 10)) (lkoff (fx+ (fx* 8 n) 10))
+    (let* ((n (prep-n p)) (poff (fx+ (fx* 2 n) 10)) (toff (fx+ (fx* 6 n) 10)) (lkoff (fx+ (fx* 8 n) 10))
            (l1 (extract-slice ws poff 0 n (f64-vec-make n 0.0)))
+           (trial (extract-slice ws toff 0 n (f64-vec-make n 0.0)))
            ((w1 !f64-vec) (ratios-bracket! z (copy-into-ws! w ws lkoff 0 n) n 0 0.0 0.0))
            (rr? (and (f64> (lane w1 (fx+ n 2)) 0.0) (f64< (lane w1 (fx+ n 3)) 0.0)))
            (first (if rr? (flash-iter-ws p z feed w1 left nil t) (r/Err "thermo: Wilson has no interior bracket"))))
@@ -1000,11 +1015,13 @@
                (second (seed-flash p z feed l0 l1 sgn n left)))
           (if (split? second) second
             (let ((third (seed-flash p z feed l0 l1 (f64* -1.0 sgn) n left)))
-              (cond ((split? third) third)
-                    ((r/err-p second) second)
-                    ((r/err-p third) third)
-                    ((r/err-p first) first)
-                    (t (r/Err "thermo: unstable feed flash did not converge")))))))))
+              (if (split? third) third
+                (let ((fourth (trial-seed-flash p z feed trial sgn n left)))
+                  (cond ((split? fourth) fourth)
+                        ((r/err-p second) second)
+                        ((r/err-p third) third)
+                        ((r/err-p fourth) fourth)
+                        (t (r/Err "thermo: unstable feed flash did not converge")))))))))))
 
   ;; Sum Michelsen linearized-TPD abundances S(e_i) = sum_j z_j exp(ln phi_j(z) - ln phi_j(e_i)) at corner i.
   (def- corner-abundance ((p Prep) (z f64-vec) (l0 f64-vec) (row i64) (j i64) (n i64)
@@ -1027,8 +1044,8 @@
              (dmu (f64- g (lane l0 i)))
              (ptpd (f64- dmu (lane ws (fx+ lgzoff i)))))
         (cond ((not (f64= (f64- ptpd ptpd) 0.0)) nil)
-              ((or (f64< ptpd -1.0e-10) (f64< dmu -1.25)) t)
-              ((f64< dmu -0.30)
+              ((or (f64< ptpd -1.0e-10) (f64< dmu -2.0)) t)
+              ((or (f64< dmu -1.25) (and (f64< dmu -0.30) (f64< ptpd 1.4)))
                (let ((s (corner-abundance p z l0 (fx* i n) 0 n
                           (if (f64= a 0.0) 0.0 (f64/ 2.0 a)) (f64/ 1.0 b) (f64- zr 1.0) lg l 0.0)))
                  (and (f64= (f64- s s) 0.0) (f64> s 0.98))))
@@ -1086,12 +1103,28 @@
                    (v (if (f64= u 0.0) 0.0 (f64/ (f64* -1.0 pv) u))))
               (pure-check-single p z l0 ws i n a b (polish3 (f64- (f64+ u v) third) c2 c1 c0))))))))
 
-  ;; Screen active pure corners: O(n) pure TPD and excess ln gamma, plus exact S(e_i) > 0.98 on non-ideal corners.
+  ;; Exact zero-cubic lower bound for supercritical pure components (a/b < Ac/Bc implies a unique physical root Z* > b).
+  ;; Certifies Z* >= z_lo via f(z_lo) < 0 and bounds g_pure(Z*) >= b - a/(z_lo + d2*b); returns true iff hit is impossible.
+  (def- pure-supercrit-safe? ((cv f64-vec) (l0i f64) (lgzi f64) (a f64) (b f64)) -> bool
+    (let* ((u (lane cv 0)) (ccrit (if (f64> u 1.5) 5.87 4.93)))
+      (if (not (f64< a (f64* ccrit b))) nil
+        (let ((zlo (f64- (f64+ 1.0 (f64* 0.5 b)) (f64* 1.1 a))))
+          (if (not (f64> zlo b)) nil
+            (let* ((q (f64+ (sq zlo) (f64+ (f64* u (f64* b zlo)) (f64* (lane cv 1) (sq b)))))
+                   (fz (f64+ (f64* (f64- (f64- zlo b) 1.0) q) (f64* a (f64- zlo b))))
+                   (den (f64+ zlo (f64* (lane cv 3) b))))
+              (if (not (and (f64< fz 0.0) (f64> den 0.0))) nil
+                (let ((dmu-lb (f64- (f64- b (f64/ a den)) l0i)))
+                  (and (f64> dmu-lb -0.29) (f64> (f64- dmu-lb lgzi) 1.0e-6))))))))))
+
+  ;; Screen active pure corners: exact supercritical bound first, then pure TPD, excess ln gamma, and S(e_i) > 0.98.
   (def- pure-scan ((p Prep) (z f64-vec) (l0 f64-vec) (ws &f64-vec) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) nil)
           ((not (f64> (lane z i) 0.0)) (pure-scan p z l0 ws (fx+ i 1) n))
           (t (let* ((j (fx* 3 i)) (pure (prep-pure p)) (a (sq (lane pure j))) (b (lane pure (fx+ j 2))))
                (if (and (f64> b 0.0) (f64< b 1.0e10) (not (f64< a 0.0)) (f64< a 1.0e20)
+                        (not (pure-supercrit-safe? (prep-consts p) (lane l0 i)
+                               (lane ws (fx+ (fx+ (fx* 9 n) 10) i)) a b))
                         (pure-scan-one p z l0 ws i n a b))
                  t (pure-scan p z l0 ws (fx+ i 1) n))))))
 
@@ -1130,7 +1163,7 @@
                     (l0 (thermophase-log-phi feed))
                     ((yb0 !f64-vec) (corner-fill-buf! z focus 0 n (f64-vec-make n 0.0)))
                     (s (vec-sum-borrow yb0))
-                    ((w1 !f64-vec) (probe-ws! p z l0 (norm-into-ws! yb0 ws toff 0 n s) yb0 -1.0 budget))
+                    ((w1 !f64-vec) (probe-ws! p z l0 (norm-into-ws! yb0 ws toff 0 n s) yb0 t budget))
                     (st (lane w1 (fx+ n 3))))
                (if (not (f64= st 2.0))
                  (flash-corners p z feed w1 (fx+ i 1) n budget fallback best-dg prev-l1)
@@ -1140,7 +1173,7 @@
                    (flash-corners p z feed w1 (fx+ i 1) n budget (car upd) (cdr upd) next-prev)))))))
 
   ;; Escalate to corner/equimolar probes on error, multi-root feed, suspect Wilson trajectory, or corner screen.
-  ;; The screen is heuristic: a single-root feed with fast Wilson contraction and mild corner activity can still skip.
+  ;; Heuristic boundary: a single-root feed with non-suspect Wilson probes and mild/high-TPD corner activity skips corners.
   (def- flash-after-wilson ((p Prep) (z f64-vec) (f ThermoPhase) (ws !f64-vec) (n i64) (budget i64)
                             (fb (r/Result ThermoFlash str)) (susp bool)) -> (r/Result ThermoFlash str)
     (if (or (r/err-p fb) (fx> (len (thermophase-roots f)) 1) susp
@@ -1154,7 +1187,7 @@
     (let* ((toff (fx+ (fx* 6 n) 10)) (lgzoff (fx+ (fx* 9 n) 10))
            ((yb !f64-vec) (exp-seed-buf! z w -1.0 (f64-vec-make n 0.0) 0 n))
            (s (vec-sum-borrow yb))
-           ((w2 !f64-vec) (probe-ws! p z (thermophase-log-phi f) (norm-into-ws! yb ws toff 0 n s) yb -1.0 budget))
+           ((w2 !f64-vec) (probe-ws! p z (thermophase-log-phi f) (norm-into-ws! yb ws toff 0 n s) yb t budget))
            (st (lane w2 (fx+ n 3))))
       (if (f64= st 2.0)
         (let ((l (flash-seed p z f w -1.0 budget w2)))
@@ -1181,7 +1214,7 @@
                   ((w0 !f64-vec) (fill-logz! z (f64-vec-make (fx+ (fx* 10 n) 10) 0.0) lgzoff 0 n))
                   ((yb !f64-vec) (exp-seed-buf! z w 1.0 (f64-vec-make n 0.0) 0 n))
                   (s (vec-sum-borrow yb))
-                  ((w1 !f64-vec) (probe-ws! p z (thermophase-log-phi f) (norm-into-ws! yb w0 toff 0 n s) yb -1.0 budget))
+                  ((w1 !f64-vec) (probe-ws! p z (thermophase-log-phi f) (norm-into-ws! yb w0 toff 0 n s) yb t budget))
                   (st (lane w1 (fx+ n 3))))
              (if (f64= st 2.0)
                (let ((v (flash-seed p z f w 1.0 budget w1)))
