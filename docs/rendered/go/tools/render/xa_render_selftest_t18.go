@@ -534,10 +534,11 @@ func xarT18StSemSrc() string {
 	return alCat("(def phase-order (v)\n", "  (match v\n", "    ((record (:a :opt x (error \"d1\")) (:b 1)) x)\n", "    (_ 42)))\n", "(def nested-phase (v)\n", "  (match v\n", "    ((record (:left (record (:x :opt xv (error \"ld\")))) (:right (record (:ok 1)))) xv)\n", "    (_ 99)))\n", "(def dflt-order (v)\n", "  (match v\n", "    ((record (:a :opt x (error \"first\")) (:b :opt y (error \"second\"))) (list x y))\n", "    (_ 'miss)))\n", "(def dflt-scope (v)\n", "  (let ((x 100))\n", "    (match v\n", "      ((record (:x x) (:y :opt y (+ x 1))) (list x y))\n", "      (_ 'miss))))\n", "(def dflt-guard-trap (v)\n", "  (match v\n", "    ((record (:a :opt x (error \"boom\"))) :when nil x)\n", "    (_ 55)))\n", "(def dflt-once (v bump)\n", "  (match v\n", "    ((record (:a :opt x (funcall bump))) :when (> x 0) (+ x x))\n", "    (_ -1)))\n", "(def nil-cases (v)\n", "  (match v\n", "    ((record (:a nil)) 'req-nil)\n", "    ((record (:a x)) (list 'req-val x))\n", "    ((record (:b :opt nil)) 'opt-nil)\n", "    ((record (:b :opt x)) (list 'opt-val x))\n", "    (_ 'other)))\n", "(def dflt-nil (v)\n", "  (match v\n", "    ((record (:a :opt x 99)) (if (null x) -1 x))\n", "    (_ -2)))\n", "(def strict-bool (v)\n", "  (match v\n", "    ((: b bool) (if b 'bt 'bf))\n", "    ((: n i64) 'int)\n", "    (_ 'other)))\n", "(def strict-bool-rec (v)\n", "  (match v\n", "    ((: r (record (:b bool))) 'ok)\n", "    (_ 'bad)))\n", "(def bool-or-sym (v)\n", "  (match v\n", "    ((: x (or bool sym)) 'bs)\n", "    (_ 'no)))\n", "(def sym-only (v)\n", "  (match v\n", "    ((: s sym) 'sym)\n", "    (nil 'was-nil)\n", "    (_ 'other)))\n", "(def fix61-kind (v)\n", "  (match v\n", "    ((: n i64) 'fix61)\n", "    ((: b int) 'bigint)\n", "    ((: f f64) 'float)\n", "    (_ 'other)))\n", "(def fixnum-test (v) (match v ((: n fixnum) 1) ((: _ int) 2) (_ 0)))\n", "(def pun-demo (v) (match v ((record (:host) (:port p) &open) (list host p)) (_ 'no)))\n", "(def when-some-demo (a b) (when-some ((x a) ((y i64) (+ x b))) (+ x y)))\n", "(def when-match-demo (v) (when-match (record (:k (: n i64)) &open) v (+ n 1)))\n", "(def if-some-short (a) (if-some ((x a) (y (error \"second-ran\"))) (+ x y) 'short))\n")
 }
 
-// Mixed ADT + nil typed-match fixture (separated so Python 3.9 runs the core semantics without PEP 634 `match`).
+// Mixed ADT + nil typed-match fixture, a parameterized `data` included (separated so Python 3.9 runs the core
+// semantics without PEP 634 `match`).
 // local
 func xarT18StAdtMixSrc() string {
-	return alCat("(data BoxA (Aa (v i64)))\n", "(data BoxB (Bb (v i64)))\n", "(def mk-aa ((v i64)) -> BoxA (Aa v))\n", "(def mk-bb ((v i64)) -> BoxB (Bb v))\n", "(def adt-mix (x) (match x (nil 0) ((Aa n) n) ((Bb n) (+ n 10))))\n")
+	return alCat("(data BoxA (Aa (v i64)))\n", "(data BoxB (Bb (v i64)))\n", "(def mk-aa ((v i64)) -> BoxA (Aa v))\n", "(def mk-bb ((v i64)) -> BoxB (Bb v))\n", "(def adt-mix (x) (match x (nil 0) ((Aa n) n) ((Bb n) (+ n 10))))\n", "(data (BoxP a) (Pp (v a)) (Pe))\n", "(def mk-pp ((v i64)) -> (BoxP i64) (Pp v))\n", "(def adt-mix-p (x) (match x (nil 0) ((Pp n) (+ n 100)) (Pe 1)))\n")
 }
 
 // Python driver for Section 3 verifying phases, nil, strict bool, fix61, puns, binding forms, and mixed ADTs.
@@ -583,18 +584,18 @@ func xarT18StAdtMixDyn(td any) bool {
 	js := xarT18StRender(src, "js")
 	ts := xarT18StRender(src, "ts")
 	erl := xarT18StRender(src, "erl")
-	pyDrv := alCat("def _mf(fn):\n", "    try: fn(); return 'noerr'\n", "    except Exception as e: return 'mf' if 'Match failure' in str(e) else str(e)\n", "print(f'{adt_mix(None)}|{adt_mix(mk_aa(5))}|{adt_mix(mk_bb(7))}|{_mf(lambda: adt_mix(99))}')\n")
-	jsDrv := alCat("function _mf(fn) { try { fn(); return 'noerr'; } catch (e) { return String(e && e.message || e).includes('Match failure') ? 'mf' : 'other'; } }\n", "console.log([adtMix(null), adtMix(mkAa(5n)), adtMix(mkBb(7n)), _mf(() => adtMix(99n))].map(String).join('|'));\n")
-	tsDrv := alCat("function _mf(fn: () => unknown): string { try { fn(); return 'noerr'; } catch (e: any) { return String(e && e.message || e).includes('Match failure') ? 'mf' : 'other'; } }\n", "console.log([adtMix(null), adtMix(mkAa(5n)), adtMix(mkBb(7n)), _mf(() => adtMix(99n))].map(String).join('|'));\n")
-	erlExpr := "begin MF = fun(Fn) -> try Fn(), noerr catch error:match_failure -> mf end end, {alien_mod:adt_mix(nil), alien_mod:adt_mix(alien_mod:mk_aa(5)), alien_mod:adt_mix(alien_mod:mk_bb(7)), MF(fun() -> alien_mod:adt_mix(99) end)} end"
+	pyDrv := alCat("def _mf(fn):\n", "    try: fn(); return 'noerr'\n", "    except Exception as e: return 'mf' if 'Match failure' in str(e) else str(e)\n", "print(f'{adt_mix(None)}|{adt_mix(mk_aa(5))}|{adt_mix(mk_bb(7))}|{_mf(lambda: adt_mix(99))}|'", "f'{adt_mix_p(None)}|{adt_mix_p(mk_pp(5))}|{_mf(lambda: adt_mix_p(99))}')\n")
+	jsDrv := alCat("function _mf(fn) { try { fn(); return 'noerr'; } catch (e) { return String(e && e.message || e).includes('Match failure') ? 'mf' : 'other'; } }\n", "console.log([adtMix(null), adtMix(mkAa(5n)), adtMix(mkBb(7n)), _mf(() => adtMix(99n)),", " adtMixP(null), adtMixP(mkPp(5n)), _mf(() => adtMixP(99n))].map(String).join('|'));\n")
+	tsDrv := alCat("function _mf(fn: () => unknown): string { try { fn(); return 'noerr'; } catch (e: any) { return String(e && e.message || e).includes('Match failure') ? 'mf' : 'other'; } }\n", "console.log([adtMix(null), adtMix(mkAa(5n)), adtMix(mkBb(7n)), _mf(() => adtMix(99n)),", " adtMixP(null), adtMixP(mkPp(5n)), _mf(() => adtMixP(99n))].map(String).join('|'));\n")
+	erlExpr := alCat("begin MF = fun(Fn) -> try Fn(), noerr catch error:match_failure -> mf end end, {alien_mod:adt_mix(nil), alien_mod:adt_mix(alien_mod:mk_aa(5)), alien_mod:adt_mix(alien_mod:mk_bb(7)), MF(fun() -> alien_mod:adt_mix(99) end), ", "alien_mod:adt_mix_p(nil), alien_mod:adt_mix_p(alien_mod:mk_pp(5)), MF(fun() -> alien_mod:adt_mix_p(99) end)} end")
 	return (alTruthy(xarT18StNoMarkersP(py)) &&
 		alTruthy(xarT18StNoMarkersP(js)) &&
 		alTruthy(xarT18StNoMarkersP(ts)) &&
 		alTruthy(xarT18StNoMarkersP(erl)) &&
-		alTruthy(xarStRunPy(td, "t18-adt-mix-py", py, pyDrv, "0|5|17|mf")) &&
-		alTruthy(xarStRunJs(td, "t18-adt-mix-js", js, jsDrv, "0|5|17|mf")) &&
-		alTruthy(xarStRunTs(td, "t18_adt_mix_ts", ts, tsDrv, "0|5|17|mf")) &&
-		alTruthy(xarStRunErl(td, "t18-adt-mix-erl", erl, erlExpr, "{0,5,17,mf}")))
+		alTruthy(xarStRunPy(td, "t18-adt-mix-py", py, pyDrv, "0|5|17|mf|0|105|mf")) &&
+		alTruthy(xarStRunJs(td, "t18-adt-mix-js", js, jsDrv, "0|5|17|mf|0|105|mf")) &&
+		alTruthy(xarStRunTs(td, "t18_adt_mix_ts", ts, tsDrv, "0|5|17|mf|0|105|mf")) &&
+		alTruthy(xarStRunErl(td, "t18-adt-mix-erl", erl, erlExpr, "{0,5,17,mf,0,105,mf}")))
 }
 
 // Self-test 2: defaults-phase ordering, absent/present nil, strict bool, fix61, binding forms across py/js/ts/erl.

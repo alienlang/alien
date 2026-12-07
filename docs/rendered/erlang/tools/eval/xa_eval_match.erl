@@ -2846,6 +2846,10 @@ xae_eval_program(Forms0, Genv) ->
     ExpandedT15 = xae_t15_static_and_rewrite(Expanded, Smap1),
     Smap1d = xae_xat_prescan_defs(ExpandedT15, Smap1),
     G1 = xae_genv_with_structs(Genv, Smap1d),
+    EvalForms = case al_truthy(xae_genv_ctr(Genv)) of
+        true -> xae_t12e_wr_program(ExpandedT15, Smap1);
+        false -> ExpandedT15
+    end,
     G2 = case (al_at(Genv, 17) =:= 'check-maps') of
         true ->
             al_put(G1, 17, case ((not al_truthy(Hasmac)) andalso
@@ -2856,7 +2860,7 @@ xae_eval_program(Forms0, Genv) ->
 end);
         false -> G1
     end,
-    {values, V, Ng} = xae_eval_forms_loop(xae_trait_order(ExpandedT15), G2, nil),
+    {values, V, Ng} = xae_eval_forms_loop(xae_trait_order(EvalForms), G2, nil),
     Smap2 = xae_genv_structs(Ng),
     xae_impl_chk_pending(lists:reverse(al_map_get_or(Smap2, '__xat_pending_sup', nil)), Smap2),
     xae_t15_chk_pending(lists:reverse(al_map_get_or(Smap2, '__xat_t15_pending', nil)), Smap2),
