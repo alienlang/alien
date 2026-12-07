@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 237 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 238 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -1095,18 +1095,36 @@ export function xaAirOptFsetRtP(rtn: unknown): unknown {
 }
 
 /**
- * The set `ok` of value names plus every `val` parameter of a non-entry block that each incoming terminator edge feeds a
- * name of the result: the greatest fixpoint over the parameter graph, so a loop-carried parameter fed only by itself and
- * `ok` names joins it. `bps` maps block names to parameter lists. A function with an `h.case` or `h.catch.enter` (whose
- * targets take values outside terminator edges) or a `handler` block gets `ok` unchanged.
+ * The set `ok` of value names plus every `val` parameter of a reachable non-entry block that each reachable incoming
+ * terminator edge feeds a name of the result: the greatest fixpoint over the reachable parameter graph, so a
+ * loop-carried parameter fed only by itself and `ok` names joins it while unreachable blocks and dead cycles never do.
+ * `bps` maps block names to parameter lists. A function with an `h.case` or `h.catch.enter` (whose targets take values
+ * outside terminator edges) or a `handler` block gets `ok` unchanged.
  */
 export function xaAirOptEdgeFedParams(blocks: unknown, nb: unknown, bps: unknown, ok: unknown): unknown {
-  if ((al_truthy(xaAirOptEfpBailP(blocks, 0n, nb)) || al_truthy(xaAirOptHasHandlerP(blocks, 0n, nb)))) {
+  if (((nb <= 1n) ||
+    al_truthy(xaAirOptEfpBailP(blocks, 0n, nb)) ||
+    al_truthy(xaAirOptHasHandlerP(blocks, 0n, nb)))) {
     return ok;
   } else {
-    const cs = xaAirOptEfpCands(blocks, 1n, nb, ok, new Map());
-    const inc = xaAirOptEfpIncoming(blocks, 0n, nb, bps, new Map());
-    return xaAirOptEfpMerge(mapKeys(cs), xaAirOptEfpFix(mapKeys(cs), cs, inc, ok, null), ok);
+    const rpo = xaAirOptRpoDense(blocks, xaAirOptEfpBidx(blocks, 0n, nb, new Map()), null, null);
+    const cs = xaAirOptEfpCands(rpo, blocks, ok, new Map());
+    if ((al_len(cs) === 0n)) {
+      return ok;
+    } else {
+      const inc = xaAirOptEfpIncoming(rpo, blocks, bps, new Map());
+      return xaAirOptEfpMerge(mapKeys(cs), xaAirOptEfpFix(mapKeys(cs), cs, inc, ok, null), ok);
+    }
+  }
+}
+
+/** Block-name to index map over `blocks` from `b` to `nb`. */
+// local
+function xaAirOptEfpBidx(blocks: unknown, b: unknown, nb: unknown, acc: unknown): unknown {
+  if ((b >= nb)) {
+    return acc;
+  } else {
+    return xaAirOptEfpBidx(blocks, al_wrap((b + 1n)), nb, mapPut(acc, xaAirBlkName(al_vec_ref(blocks, b)), b));
   }
 }
 
@@ -1137,13 +1155,15 @@ function xaAirOptEfpCatchP(ins: unknown, i: unknown): unknown {
   }
 }
 
-/** The `val` parameters of `blocks` from `b` not in `ok`, as a set. */
+/** The `val` parameters of reachable non-entry blocks in `rpo` not in `ok`, as a set. */
 // local
-function xaAirOptEfpCands(blocks: unknown, b: unknown, nb: unknown, ok: unknown, acc: unknown): unknown {
-  if ((b >= nb)) {
+function xaAirOptEfpCands(rpo: unknown, blocks: unknown, ok: unknown, acc: unknown): unknown {
+  if ((rpo === null)) {
     return acc;
+  } else if ((head(rpo) === 0n)) {
+    return xaAirOptEfpCands(tail(rpo), blocks, ok, acc);
   } else {
-    return xaAirOptEfpCands(blocks, al_wrap((b + 1n)), nb, ok, xaAirOptEfpCandPs(xaAirBlkParams(al_vec_ref(blocks, b)), ok, acc));
+    return xaAirOptEfpCands(tail(rpo), blocks, ok, xaAirOptEfpCandPs(xaAirBlkParams(al_vec_ref(blocks, head(rpo))), ok, acc));
   }
 }
 
@@ -1159,14 +1179,14 @@ function xaAirOptEfpCandPs(ps: unknown, ok: unknown, acc: unknown): unknown {
   }
 }
 
-/** Map of each parameter to the operands the terminator edges of `blocks` from `b` pass it (`bps`: block parameters). */
+/** Map of each parameter to the operands the terminator edges of reachable blocks `rpo` pass it (`bps`: block parameters). */
 // local
-function xaAirOptEfpIncoming(blocks: unknown, b: unknown, nb: unknown, bps: unknown, acc: unknown): unknown {
-  if ((b >= nb)) {
+function xaAirOptEfpIncoming(rpo: unknown, blocks: unknown, bps: unknown, acc: unknown): unknown {
+  if ((rpo === null)) {
     return acc;
   } else {
-    const term = xaAirBlkTerm(al_vec_ref(blocks, b));
-    return xaAirOptEfpIncoming(blocks, al_wrap((b + 1n)), nb, bps, ((term === null) ? acc : xaAirOptEfpOps(xaAirTermArgs(term), bps, acc)));
+    const term = xaAirBlkTerm(al_vec_ref(blocks, head(rpo)));
+    return xaAirOptEfpIncoming(tail(rpo), blocks, bps, ((term === null) ? acc : xaAirOptEfpOps(xaAirTermArgs(term), bps, acc)));
   }
 }
 
@@ -1216,8 +1236,8 @@ function xaAirOptEfpAllP(ops: unknown, cs: unknown, ok: unknown): unknown {
 }
 
 /**
- * Greatest fixpoint: drops from `cs` each candidate of `ks` with an incoming operand outside `ok` and `cs`, rescanning
- * until a pass drops nothing (`chg`). Returns the final candidate set.
+ * Greatest fixpoint: drops from `cs` each candidate of `ks` without incoming edges or with an incoming operand outside
+ * `ok` and `cs`, rescanning until a pass drops nothing (`chg`). Returns the final candidate set.
  */
 // local
 function xaAirOptEfpFix(ks: unknown, cs: unknown, inc: unknown, ok: unknown, chg: unknown): unknown {
@@ -1227,7 +1247,10 @@ function xaAirOptEfpFix(ks: unknown, cs: unknown, inc: unknown, ok: unknown, chg
     } else {
       return cs;
     }
-  } else if (al_truthy(xaAirOptEfpAllP((inc.get(head(ks)) ?? null), cs, ok))) {
+  } else if (al_truthy((() => {
+    const ops = (inc.get(head(ks)) ?? null);
+    return (pairp(ops) ? xaAirOptEfpAllP(ops, cs, ok) : null);
+  })())) {
     return xaAirOptEfpFix(tail(ks), cs, inc, ok, chg);
   } else {
     return xaAirOptEfpFix(tail(ks), mapDel(cs, head(ks)), inc, ok, true);
