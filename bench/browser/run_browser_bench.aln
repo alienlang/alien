@@ -146,13 +146,13 @@
     (let ((_ (jc/js-exec-fast src r0 lims)))
       (bench-js-fast src r0 lims (- iters 1)))))
 
-;; Benchmark incremental dirty-tile repaint (1/15 dirty tile).
-(def- bench-dirty-paint! ((buf !u8-vec) (fr pt/ValidatedFrame) (h0 (vec i64)) (h1 (vec i64))
+;; Benchmark incremental dirty-tile repaint (1/15 dirty tile using spatial TileGrid index!).
+(def- bench-dirty-paint! ((buf !u8-vec) (fr pt/ValidatedFrame) (tgrid pt/TileGrid) (h0 (vec i64)) (h1 (vec i64))
                           (lims lim/BrowserLimits) (iters i64)) -> !u8-vec
   (if (<= iters 0)
     buf
-    (let (((b1 !u8-vec) (pt/compositor-paint-dirty-tiles! buf fr h0 h1 1280 720 236000767 nil (map) lims)))
-      (bench-dirty-paint! b1 fr h0 h1 lims (- iters 1)))))
+    (let (((b1 !u8-vec) (pt/compositor-paint-dirty-tiles-indexed! buf fr tgrid h0 h1 1280 720 236000767 nil (map) lims)))
+      (bench-dirty-paint! b1 fr tgrid h0 h1 lims (- iters 1)))))
 
 ;; Benchmark AlienOS 20-domain DRAIN_SLOT tab recycle loop.
 (def- bench-recycle ((bs ob/BrowserOsState) (iters i64)) -> i64
@@ -225,6 +225,7 @@
          (lfr0 (match (pt/compositor-validate-display-list "tab-0" 1 1 vp lcmds0 (map) 0 lims) ((res/Ok f) f) ((res/Err e) (error e))))
          (h0 (pt/compositor-tile-hashes fr0 1280 720))
          (h1 (pt/compositor-tile-hashes fr1 1280 720))
+         (tgrid1 (pt/compositor-build-tile-grid fr1 1280 720))
          (dirty-n (pt/compositor-count-dirty-tiles h0 h1))
          (t6 (sys-time-ns))
          (_ (bench-paint cmds0 vp lims 40))
@@ -236,7 +237,7 @@
          ((bb2 !u8-vec) (bench-paint-swap! bb1 lfr0 lims 40))
          (ts2 (sys-time-ns))
          (td0 (sys-time-ns))
-         ((bb3 !u8-vec) (bench-dirty-paint! bb2 fr1 h0 h1 lims 100))
+         ((bb3 !u8-vec) (bench-dirty-paint! bb2 fr1 tgrid1 h0 h1 lims 200))
          (td1 (sys-time-ns))
          ;; Cold End-to-End First Frame (Parse+Audit+Layout+Validate+720p Paint: .amlb vs Legacy HTML5+CSS4)
          (tc0 (sys-time-ns))
@@ -272,7 +273,7 @@
          (paint-us (/ (- t7 t6) 40000))
          (swap-us (/ (- ts1 ts0) 40000))
          (leg-swap-us (/ (- ts2 ts1) 40000))
-         (dirty-us (/ (- td1 td0) 100000))
+         (dirty-us (/ (- td1 td0) 200000))
          (cold-amlb-us (/ (- tc1 tc0) 20000))
          (cold-leg-us (/ (- tc2 tc1) 20000))
          (rec-us (/ (- t9 t8) 200000))
@@ -280,7 +281,7 @@
          (jbc-ns (/ (- tj1 tj0) 5000))
          (jfast-us (/ (- tj2 tj1) 1000000))
          (js-us (/ (- t11 t10) 200000)))
-    (print (cat "=== AlienBrowser V3 Benchmark Results: AML vs Legacy (200-card / ~1,000-node corpus) ===\n"
+    (print (cat "=== AlienBrowser V4 Benchmark Results: AML vs Legacy (200-card / ~1,000-node corpus) ===\n"
                 "  W1 Wire Size   : HTML+CSS=" (str (len html-src)) " B (gz " (str gz-html) " B)"
                 " | .aml=" (str (len aml-src)) " B (gz " (str gz-aml) " B)"
                 " | .amlb=" (str (len amlb)) " B (gz " (str gz-amlb) " B)\n"

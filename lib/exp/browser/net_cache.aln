@@ -27,7 +27,8 @@
           cookie-jar-build-header cookie-jar-build-header-at
           SseEvent make-sseevent sseevent-p sseevent-id sseevent-event sseevent-data
           sse-parse-events
-          ws-url-allowed? sse-url-allowed?)
+          ws-url-allowed? sse-url-allowed?
+          pool-partition-key pool-partitions-disjoint?)
 
   (import result :as res)
   (import exp.browser.verify_sec :as vs)
@@ -464,4 +465,26 @@
                       (and (not (fx= (fxand cap-mask (lim/CAP-NET-ALLOWLIST)) 0))
                            (orig-in-list? (u/origin-to-str (u/safeurl-origin target)) allow-origins)))))
       (and has-sse has-dir (not mixed?)
-           (or (fx= tsid (vs/SCHEME-HTTPS)) (fx= tsid (vs/SCHEME-HTTP)))))))
+           (or (fx= tsid (vs/SCHEME-HTTPS)) (fx= tsid (vs/SCHEME-HTTP))))))
+
+  ;; Pure site-partitioned connection pool key: `(top-origin, proto, host, port)`.
+  ;; Fails closed (returns nil) on opaque top origins, unsupported schemes, invalid ports, or NUL/CRLF bytes
+  ;; so cross-site tabs NEVER coalesce TCP/H2/QUIC sockets or share TLS session tickets!
+  (def pool-partition-key ((top-origin u/Origin) (proto str) (host str) (port i64)) -> (? str)
+    (let ((ok-proto (or (equal proto "http") (equal proto "https")
+                        (equal proto "h2c") (equal proto "h2") (equal proto "h3"))))
+      (if (or (u/origin-opaque top-origin)
+              (not ok-proto)
+              (fx= (len host) 0)
+              (fx<= port 0) (fx> port 65535)
+              (>= (bytes-find-byte host 0 0) 0)
+              (>= (bytes-find-byte host 0 13) 0)
+              (>= (bytes-find-byte host 0 10) 0))
+        nil
+        (cat (u/origin-to-str top-origin) "\x00" proto "\x00" host ":" (str port)))))
+
+  ;; True iff two top-level origins MUST use strictly disjoint connection pools (always true if either is opaque!).
+  (def pool-partitions-disjoint? ((top-a u/Origin) (top-b u/Origin)) -> bool
+    (or (u/origin-opaque top-a)
+        (u/origin-opaque top-b)
+        (not (u/origin-same? top-a top-b)))))
