@@ -1922,19 +1922,21 @@ function xaAirLPlanCallOpts(fnName, argc, args, env, fnSigs, inTail, wantMv, pur
     } else if ((argc > 1030n)) {
       return xaAirErr("Too many call arguments (max 1030)");
     } else {
+      const wn = xaAirLDualTarget(sig);
+      const s = ((wn === null) ? sig : xaSbGetVal(wn, fnSigs));
       return xaAirOk(
         [
           sym("call-fn"),
           [
-            fnName,
+            ((wn === null) ? fnName : wn),
             retcnt,
             fcaps,
             inTail,
             wantMv,
-            nth(3n, sig),
-            nth(4n, sig),
-            ((xaListLen(sig) > 5n) ? nth(5n, sig) : null),
-            (((xaListLen(sig) > 7n) && al_eq(nth(6n, sig), sym("sacc"))) ? nth(7n, sig) : null)
+            nth(3n, s),
+            nth(4n, s),
+            ((xaListLen(s) > 5n) ? nth(5n, s) : null),
+            (((xaListLen(s) > 7n) && al_eq(nth(6n, s), sym("sacc"))) ? nth(7n, s) : null)
           ]
         ]
       );

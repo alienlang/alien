@@ -1286,20 +1286,30 @@
       (xa-sb-put top-fn (list (cat "xfn_" top-fn) (cat "xclo_" top-fn) 0 nil) m0))))
 
 ;; Gives every scanned definition missing from a function-label map (the Wave-T15 record guard predicates
-;; `__xa_recg_*` the scan synthesizes) a global `xfn_<name>` / `xclo_<name>` label, so a parallel fused chunk never
+;; `__xa_recg_*` the scan synthesizes, the dual-entry workers) a global label, so a parallel fused chunk never
 ;; mistakes one for a chunk-local lifted lambda that callers in other chunks cannot reach. An error scan is ignored.
 (def xa-air-add-scan-def-lbls (sr lbl-map)
-  (if (xa-air-err-p sr) lbl-map (xa-air-add-def-lbls-loop (nth 1 (cdr sr)) lbl-map)))
+  (if (xa-air-err-p sr) lbl-map (xa-air-add-def-lbls-loop (nth 1 (cdr sr)) (nth 0 (cdr sr)) lbl-map)))
 
-;; Worker of `xa-air-add-scan-def-lbls` over scanned `(name params ...)` definitions.
-(def xa-air-add-def-lbls-loop (defs m)
+;; Worker of `xa-air-add-scan-def-lbls` over scanned `(name params ...)` definitions (signatures `sigs`): `xfn_<name>` /
+;; `xclo_<name>`, but a dual-entry worker of an owner with function id `f` gets the lambda pair `xfn_lam_<f>` /
+;; `xclo_lam_f<f>_<f>`, whose closure record (xa-air-emit-lam-clos-loop) gives backtraces and `-g` symbols the owner's
+;; name wherever the chunks place it.
+(def xa-air-add-def-lbls-loop (defs sigs m)
   (cond
     ((null defs) m)
-    ((xa-sb-has-p (nth 0 (car defs)) m) (xa-air-add-def-lbls-loop (cdr defs) m))
+    ((xa-sb-has-p (nth 0 (car defs)) m) (xa-air-add-def-lbls-loop (cdr defs) sigs m))
     (t
-     (let ((n (nth 0 (car defs))))
-       (xa-air-add-def-lbls-loop (cdr defs)
-         (xa-sb-put n (list (cat "xfn_" n) (cat "xclo_" n) (xa-list-len (nth 1 (car defs))) nil) m))))))
+     (let* ((n (nth 0 (car defs)))
+            (o (if (stringp n) (xa-air-lam-owner n) nil))
+            (oe (if (and (stringp o) (equal (xa-air-l-dual-target (xa-sb-get-val o sigs)) n)) (xa-sb-get-val o m) nil))
+            (f (if (pairp oe) (xa-air-l-nth-or-nil oe 3) nil))
+            (k (if (numberp f) (str f) nil)))
+       (xa-air-add-def-lbls-loop (cdr defs) sigs
+         (xa-sb-put n (list (if (null k) (cat "xfn_" n) (cat "xfn_lam_" k))
+                            (if (null k) (cat "xclo_" n) (xa-cat4 "xclo_lam_f" k "_" k))
+                            (xa-list-len (nth 1 (car defs))) nil)
+           m))))))
 
 ;; Index AIR module data items by label into `(kind payload)` entries for backend data lowering.
 (def xa-air-build-data-map-loop (items acc)
@@ -1754,13 +1764,15 @@
 (def xa-air-reg-lifted-lams-loop (funcs fn-lbl-map idx)
   (xa-air-reg-lifted-lams-pfx-loop funcs fn-lbl-map "" idx))
 
-;; Emit static closure records (`xclo_lam_*`) in `.data` for lifted AIR lambda functions.
+;; Emit static closure records (`xclo_lam_*`) in `.data` for lifted AIR lambda functions, and for the functions of
+;; `funs` given a global lambda pair (the dual-entry workers of xa-air-add-def-lbls-loop).
 (def xa-air-emit-lam-clos-loop (funcs fn-lbl-map top-fn funs dacc)
   (if (null funcs)
     dacc
     (let* ((afn (car funcs))
            (fname (xa-air-fn-name afn)))
-      (if (and (null (xa-sb-get fname funs)) (not (equal fname top-fn)))
+      (if (and (or (null (xa-sb-get fname funs)) (xa-air-lam-pair-p (xa-sb-get-val fname fn-lbl-map)))
+               (not (equal fname top-fn)))
         (let ((hit (xa-sb-get fname fn-lbl-map)))
           (if (null hit)
             (xa-air-emit-lam-clos-loop (cdr funcs) fn-lbl-map top-fn funs dacc)
@@ -1771,6 +1783,10 @@
               (xa-air-emit-lam-clos-loop (cdr funcs) fn-lbl-map top-fn funs
                 (xa-rt-data-bclo clbl flbl arity dacc)))))
         (xa-air-emit-lam-clos-loop (cdr funcs) fn-lbl-map top-fn funs dacc)))))
+
+;; True when label entry `e` (`(fn-label clo-label arity ...)`) carries an unprefixed lambda closure label.
+(def xa-air-lam-pair-p (e)
+  (and (pairp e) (pairp (cdr e)) (stringp (nth 1 e)) (fx> (len (nth 1 e)) 10) (string-eq-at (nth 1 e) 0 "xclo_lam_f")))
 
 ;; Append static closure records for all lifted AIR lambdas onto `cmod`'s data section.
 (def xa-air-emit-lam-clos (funcs fn-lbl-map top-fn cmod)

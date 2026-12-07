@@ -3516,7 +3516,8 @@ func xaAirLLowerDef(defItem any, st any) any {
 		)
 		selfTgt := func() any { if alTruthy(useBody0) { return "body_0" }; return "entry" }()
 		sq := xaAirLScanSetqNames(body)
-		s1 := xaAirLS1Plan(fname, body, params, rawPnames, ptys, sq, isMain)
+		root := xaAirLDualRoot(fname, xaAirLStFnsigs(st))
+		s1 := xaAirLS1Plan(root, body, params, rawPnames, ptys, sq, isMain)
 		eu0 := xaAirLSeedParamEnv(params, map[any]any{}, map[any]any{})
 		used0 := alTail(eu0)
 		st0 := xaAirLStResetFn(
@@ -3530,7 +3531,7 @@ func xaAirLLowerDef(defItem any, st any) any {
 			selfTgt,
 			func() any { if alTruthy(hasPguards) { return pguards }; return nil }(),
 		)
-		st0b := xaAirLStSetOpts(st0, xaAirLStPureclop(st0), isMain, sq, fname)
+		st0b := xaAirLStSetOpts(st0, xaAirLStPureclop(st0), isMain, sq, root)
 		st0a := func() any { if (xaListLen(defItem) > 13) { return xaAirLStSetDbg(st0b, nth(13, defItem)) }; return st0b }()
 		stEnt := xaAirLOpenBlk("entry", eparams, nil, st0a)
 		prep := func() any {

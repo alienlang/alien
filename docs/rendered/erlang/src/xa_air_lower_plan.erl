@@ -2063,23 +2063,31 @@ xa_air_l_plan_call_opts(FnName, Argc, Args, Env, FnSigs, InTail, WantMv, PureClo
                         true -> xa_air_ok(['call-ext', [al_nth(7, Sig), al_nth(8, Sig), al_nth(9, Sig), InTail, WantMv]]);
                         false -> case (Argc > 1030) of
                             true -> xa_air_err("Too many call arguments (max 1030)");
-                            false -> xa_air_ok(
+                            false -> Wn = xa_air_l_dual_target(Sig),
+                            S = case (Wn =:= nil orelse Wn =:= []) of
+                                true -> Sig;
+                                false -> xa_sb_get_val(Wn, FnSigs)
+                            end,
+                            xa_air_ok(
                                 [
                                     'call-fn',
                                     [
-                                        FnName,
+                                        case (Wn =:= nil orelse Wn =:= []) of
+                                            true -> FnName;
+                                            false -> Wn
+                                        end,
                                         Retcnt,
                                         Fcaps,
                                         InTail,
                                         WantMv,
-                                        al_nth(3, Sig),
-                                        al_nth(4, Sig),
-                                        case (xa_list_len(Sig) > 5) of
-                                            true -> al_nth(5, Sig);
+                                        al_nth(3, S),
+                                        al_nth(4, S),
+                                        case (xa_list_len(S) > 5) of
+                                            true -> al_nth(5, S);
                                             false -> nil
                                         end,
-                                        case ((xa_list_len(Sig) > 7) andalso (al_nth(6, Sig) =:= sacc)) of
-                                            true -> al_nth(7, Sig);
+                                        case ((xa_list_len(S) > 7) andalso (al_nth(6, S) =:= sacc)) of
+                                            true -> al_nth(7, S);
                                             false -> nil
                                         end
                                     ]
