@@ -164,6 +164,47 @@ _Noreturn void user_main(uint64_t role) {
     } else if (role == ROGUE_DIVIDE) {
         __asm__ volatile("xor %%eax,%%eax; xor %%edx,%%edx; xor %%ecx,%%ecx; divq %%rcx"
                          ::: "rax", "rdx", "rcx", "cc");
+    } else if (role == ROGUE_FLAGS) {
+        /* Live Ring-3 AC+DF witness: set both DF (bit 10) and AC (bit 18) before a
+         * fast-path SYSRETQ syscall, verify return scrubs both, repeat across a
+         * yielding IRETQ syscall, then set both again right before a Ring-3 #UD trap. */
+        uint64_t rflags_after = 0;
+        int64_t rc1 = SYS_FS_LIST;
+        __asm__ volatile(
+            "pushfq\n\t"
+            "orq $0x40400, (%%rsp)\n\t"
+            "popfq\n\t"
+            "syscall\n\t"
+            "pushfq\n\t"
+            "popq %1\n\t"
+            "cld\n\t"
+            : "+a"(rc1), "=&r"(rflags_after)
+            : "D"(0ULL), "S"(0ULL), "d"(0ULL)
+            : "rcx", "r11", "cc", "memory");
+        if (rc1 != -13 || (rflags_after & UINT64_C(0x40400)) != 0u) exit_user(16);
+        int64_t rc2 = SYS_YIELD;
+        __asm__ volatile(
+            "pushfq\n\t"
+            "orq $0x40400, (%%rsp)\n\t"
+            "popfq\n\t"
+            "syscall\n\t"
+            "pushfq\n\t"
+            "popq %1\n\t"
+            "cld\n\t"
+            : "+a"(rc2), "=&r"(rflags_after)
+            : "D"(0ULL)
+            : "rcx", "r11", "cc", "memory");
+        if (rc2 != 0 || (rflags_after & UINT64_C(0x40400)) != 0u) exit_user(17);
+        __asm__ volatile(
+            "pushfq\n\t"
+            "orq $0x40400, (%%rsp)\n\t"
+            "popfq\n\t"
+            "ud2\n\t"
+            ::: "cc", "memory");
+    } else if (role == ROGUE_UMIP) {
+        uint8_t desc[10];
+        __asm__ volatile("sgdt %0" : "=m"(desc) :: "memory");
+        (void)desc;
     }
     exit_user(8);
 }
