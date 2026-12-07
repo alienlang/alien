@@ -8,6 +8,7 @@
 ;;; (p256-fe-*, p256-scalar-*, including the constant-time safegcd inverses) against exact BigInt references.
 
 (import crypto :as c)
+(import crypto_ecc_vm :as vm)
 (import crypto_p256 :as p)
 (import result :as res)
 
@@ -398,6 +399,22 @@
     tl
     (test-random-keys (fx+ i 1) to (test-sign-roundtrip (be32 (rand-scalar (fx+ 500 i))) (cat "key" (str i)) tl))))
 
+;; Run one VM instruction on shared input so the result also exercises the copying entry.
+(def- vm-one ((st i64-vec) (w int)) -> i64-vec
+  (i64-vec-ecc st (vm/ecc-assemble (list (cons 'probe (list w))) nil) 0 1))
+
+;; COPY must not read its unused b lane, and overlapping arithmetic reads the original operands.
+(def- test-vm-lanes ((tl Tally)) -> Tally
+  (let* ((st (i64-vec-from-list '(2 3 4 5 1 1 1 1)))
+         (cp (vm-one st (vm/ecc-w 0 'copy 4 0 8 1 0)))
+         (sum (vm-one st (vm/ecc-w 1 'add 1 0 4 1 0)))
+         (diff (vm-one st (vm/ecc-w 1 'sub 1 0 4 1 0))))
+    (record (and (= (at cp 4) 2) (= (at cp 7) 5)
+                 (= (at sum 1) 3) (= (at sum 2) 4) (= (at sum 3) 5) (= (at sum 4) 6)
+                 (= (at diff 1) 1) (= (at diff 2) 2) (= (at diff 3) 3) (= (at diff 4) 4)
+                 (= (at st 4) 1))
+      "VM copy boundary and overlapping arithmetic" tl)))
+
 ;; Run every group and return ALL_TESTS_PASSED or the failure list.
 (def main () -> str
   (let* ((tl (->> (make-tally 0 nil)
@@ -412,6 +429,7 @@
                (test-verify-collisions)
                (test-q-table 1 (ok-or (p/p256-public-key (be32 7)) ""))
                (test-short-digest)
+               (test-vm-lanes)
                (test-limb-api 0)
                (test-inv 0 64)
                (test-random-keys 0 24))))

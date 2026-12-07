@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 131 fns, 0 structs | 5 effectful]
+// [Alien pure view (go) | 134 fns, 0 structs | 5 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1154,19 +1154,35 @@ func xclSecKeys(st any, ks any, acc any) any {
 	}
 }
 
+// ECC arithmetic leaves must clear scratch registers and flags, or restore their public entry values.
+func xclRetEcc(cx any, i int64, st any) any {
+	if (!(alAt(alGet(cx, "pol"), 0) == 3)) {
+		return cx
+	} else {
+		lim := func() any { if alEqual(alGet(cx, "arch"), "aarch64") { return 31 }; return 16 }()
+		ks := xclSecKeys(st, xclRange(0, lim, []any{80}), nil)
+		if (ks == nil) {
+			return cx
+		} else {
+			return xclErrK(cx, i, "gpr", "missing zeroization: secret left in ECC registers or flags at ret")
+		}
+	}
+}
+
 // Check stack balance, AArch64 link register taint, and the register and frame wipe requirements at each return.
 func xclRet(cx any, i int64, st any) any {
 	av := alGet(cx, "av")
 	sp := xclRv(st, alAt(av, 0))
 	cx0 := func() any { if (sp == xclSpv(0, 0)) { return cx }; return xclErr(cx, i, "unbalanced stack pointer at ret") }()
 	cx1 := func() any { if (alEqual(alGet(cx, "arch"), "aarch64") && (xclRv(st, 30) == 2)) { return xclErr(cx0, i, "secret link register x30 at ret") }; return cx0 }()
+	cx1_2 := xclRetEcc(cx1, i, st)
 	vs := xclSecKeys(st, append(alGet(cx, "wipe-gprs"), alAt(av, 2)), nil)
 	cx2 := func() any {
 		if (vs == nil) {
-			return cx1
+			return cx1_2
 		} else {
 			return xclErrK(
-				cx1,
+				cx1_2,
 				i,
 				"vec",
 				alCat("missing zeroization: secret left in ", stringJoin(
@@ -1360,8 +1376,23 @@ func xclResolve(im any, om any, n int64, addr int64, i int64, lead any, errs any
 	}
 }
 
+// The x86-64 ECC arithmetic leaves share the stricter register scrub policy and allow no verdict branches.
+func xclX64EccLeaves() any {
+	return []any{
+		"rt_fe25519_mul_hw",
+		"rt_fe25519_sq_hw",
+		"rt_fe25519_add_hw",
+		"rt_fe25519_sub_hw",
+		"rt_p256_mont_mul_hw",
+		"rt_p256_mont_sq_hw",
+		"rt_p256_add_hw",
+		"rt_p256_sub_hw",
+	}
+}
+
 // Policy of a known leaf: (vec kind max-verdicts [strict-cc or GPR wipe list]), or nil for unknown symbols. Kind 0 is a
-// probe (public inputs only), 1 is a context pointer in the first argument, and 2 is pointer arguments.
+// probe (public inputs only), 1 is a context pointer in the first argument, 2 is pointer arguments, and 3 is
+// pointer arguments with the ECC register and flag scrub.
 func xclPolicy(arch string, name string) any {
 	tbl := func() any {
 		if alEqual(arch, "aarch64") {
@@ -1397,7 +1428,13 @@ func xclPolicy(arch string, name string) any {
 			}
 		}
 	}()
-	return xclPolicyFind(tbl, name)
+	if (alEqual(arch, "x86-64") && alEqual(name, "rt_ecc_hw_probe")) {
+		return []any{0, 0}
+	} else if (alEqual(arch, "x86-64") && alTruthy(member(name, xclX64EccLeaves()))) {
+		return []any{3, 0}
+	} else {
+		return xclPolicyFind(tbl, name)
+	}
 }
 
 // Linear lookup in a policy table.
@@ -1434,21 +1471,25 @@ func xclKnownLeaves(arch string) any {
 			"rt_pqmul_a64",
 		}
 	} else {
-		return []any{
-			"rt_aead_hw_probe",
-			"rt_sha512_hw_probe",
-			"rt_pqc_hw_probe",
-			"rt_aead_aes128_ecb_hw",
-			"rt_aead_aes128_gcm_hw",
-			"rt_aead_aes256_gcm_hw",
-			"rt_aead_chacha20_avx2",
-			"rt_sha512_blocks_hw",
-			"rt_keccak1x_hw",
-			"rt_keccak4x_hw",
-			"rt_ntt_avx2",
-			"rt_pqmul_avx2",
-			"rt_sha256_blocks_shani",
-		}
+		return xavAppendFast(
+			[]any{
+				"rt_aead_hw_probe",
+				"rt_sha512_hw_probe",
+				"rt_pqc_hw_probe",
+				"rt_aead_aes128_ecb_hw",
+				"rt_aead_aes128_gcm_hw",
+				"rt_aead_aes256_gcm_hw",
+				"rt_aead_chacha20_avx2",
+				"rt_sha512_blocks_hw",
+				"rt_keccak1x_hw",
+				"rt_keccak4x_hw",
+				"rt_ntt_avx2",
+				"rt_pqmul_avx2",
+				"rt_sha256_blocks_shani",
+				"rt_ecc_hw_probe",
+			},
+			xclX64EccLeaves(),
+		)
 	}
 }
 
@@ -2457,13 +2498,39 @@ func xclX86Sse(code string, p0 int64, q int64, end int64, pf int64, rex int64, b
 	}
 }
 
-// Three-byte map 0F 38 (pshufb, aesenc*, aesimc, ptest, sha256rnds2/msg1/msg2).
+// ADX preserves every flag except its own carry bit. The shared flags key joins all flags, so it is both read
+// and written, even when the two explicit operands are public.
+func xclX86Adx(code string, p0 int64, q int64, end int64, pf int64, rex int64) any {
+	mr := xclModrm(code, alWrap((q + 1)), end, rex)
+	if (mr == nil) {
+		return xclBad(0, "truncated ADX operand")
+	} else {
+		g := alAt(mr, 2)
+		n := alWrap((alWrap((alWrap((q - p0)) + 1)) + alAt(mr, 0)))
+		return xclEop(
+			n,
+			0,
+			mr,
+			[]any{alAt(mr, 3)},
+			func() any { if ((rex & 8) == 0) { return 4 }; return 8 }(),
+			true,
+			nil,
+			[]any{g, 80},
+			[]any{g, 80},
+			func() any { if (pf == 1) { return "adcx" }; return "adox" }(),
+		)
+	}
+}
+
+// Three-byte map 0F 38 (ADX, pshufb, aesenc*, aesimc, ptest, sha256rnds2/msg1/msg2).
 func xclX860f38(code string, p0 int64, q int64, end int64, pf int64, rex int64) any {
 	if (q >= end) {
 		return xclBad(0, "truncated")
 	} else {
 		b := alAt(code, q)
-		if ((pf == 1) && alTruthy(member(b, []any{0, 220, 221, 222, 223, 4, 11, 28, 29, 30}))) {
+		if ((b == 246) && ((pf == 1) || (pf == 4))) {
+			return xclX86Adx(code, p0, q, end, pf, rex)
+		} else if ((pf == 1) && alTruthy(member(b, []any{0, 220, 221, 222, 223, 4, 11, 28, 29, 30}))) {
 			return xclXop(code, p0, q, end, rex, 0, 16, 0, "sse38", nil, nil, nil)
 		} else if ((pf == 1) && (b == 219)) {
 			return xclXop(code, p0, q, end, rex, 1, 16, 0, "aesimc", nil, nil, nil)
@@ -2649,7 +2716,7 @@ func xclVexOp(code string, p0 int64, q int64, end int64, rx int64, mm int64, pp 
 	} else {
 		f := xclVexForm(mm, pp, o)
 		mr := xclModrm(code, alWrap((q + 1)), end, rx)
-		if ((f == 0) || (mr == nil)) {
+		if ((f == 0) || (mr == nil) || ((f == 8) && (!(l == 0)))) {
 			return xclBad(n1, alCat("unmodeled VEX opcode map ", alStr(mm), " 0x", xclHex(o)))
 		} else {
 			isz := func() any { if ((mm == 3) || ((mm == 1) && (o >= 112) && (o <= 115))) { return 1 }; return 0 }()

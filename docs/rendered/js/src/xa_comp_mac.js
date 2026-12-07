@@ -1780,6 +1780,8 @@ function xaBuiltinInfoI(name) {
     return [4n, "rt_b_i64_vec_ntt", "rt_clo_i64_vec_ntt"];
   } else if (al_equal(name, "i64-vec-pqmul")) {
     return [4n, "rt_b_i64_vec_pqmul", "rt_clo_i64_vec_pqmul"];
+  } else if (al_equal(name, "i64-vec-ecc")) {
+    return [4n, "rt_b_i64_vec_ecc", "rt_clo_i64_vec_ecc"];
   } else if (al_equal(name, "i64-popcnt")) {
     return [1n, "rt_b_i64_popcnt", "rt_clo_i64_popcnt"];
   } else if (al_equal(name, "i64-ctz")) {
@@ -4020,7 +4022,7 @@ function xaTypBuiltinRet(hname, argc) {
         (al_equal(argc, 3n) &&
           al_truthy(xaStrIn(hname, "i64-vec-set", "fd-mmap-read-i64-vec", "bytes-to-i64-vec"))) ||
         (al_equal(argc, 4n) &&
-          al_truthy(xaStrIn(hname, "i32-vec-hist", "i64-vec-ntt", "i64-vec-pqmul"))))) {
+          al_truthy(xaStrIn(hname, "i32-vec-hist", "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc"))))) {
         return "i64-vec";
       } else if (((al_equal(argc, 1n) && al_equal(hname, "i32-vec-from-list")) ||
         (al_equal(argc, 2n) && al_truthy(xaStrIn(hname, "i32-vec-make", "i32-vec-add"))) ||

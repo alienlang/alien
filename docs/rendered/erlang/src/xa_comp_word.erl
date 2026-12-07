@@ -229,7 +229,7 @@ xa_word_ret_type(Hn, Argc) ->
                                             true -> "str";
                                             false -> case ((Argc =:= 1) andalso al_truthy(xa_word_sha512_p(Hn))) of
                                                 true -> "str";
-                                                false -> case ((Argc =:= 4) andalso al_truthy(xa_str_in(Hn, "i64-vec-ntt", "i64-vec-pqmul"))) of
+                                                false -> case ((Argc =:= 4) andalso al_truthy(xa_str_in(Hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc"))) of
                                                     true -> "i64-vec";
                                                     false -> 0
                                                 end
@@ -293,7 +293,16 @@ xa_word_arg_type(Hn, Argc, Idx) ->
                                                     true -> "i64-vec";
                                                     false -> 1
                                                 end;
-                                                false -> 0
+                                                false -> case ((Argc =:= 4) andalso (Hn =:= "i64-vec-ecc")) of
+                                                    true -> case (Idx =:= 0) of
+                                                        true -> "i64-vec";
+                                                        false -> case (Idx =:= 1) of
+                                                            true -> "str";
+                                                            false -> 1
+                                                        end
+                                                    end;
+                                                    false -> 0
+                                                end
                                             end
                                         end
                                     end
@@ -507,7 +516,7 @@ xa_word_rt_arity1_p(Rtn) ->
             end
     end.
 
-%% The `i64-vec-ntt` and `i64-vec-pqmul` runtime labels: the copying `rt_b_` forms and the in-place `rt_fbip_`
+%% The `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc` runtime labels: the copying `rt_b_` forms and the in-place `rt_fbip_`
 %% forms, each returning an i64-vec or raising.
 xa_word_ntt_rt_p(Rtn) ->
     xa_str_in(
@@ -515,7 +524,9 @@ xa_word_ntt_rt_p(Rtn) ->
         "rt_b_i64_vec_ntt",
         "rt_fbip_i64_vec_ntt",
         "rt_b_i64_vec_pqmul",
-        "rt_fbip_i64_vec_pqmul"
+        "rt_fbip_i64_vec_pqmul",
+        "rt_b_i64_vec_ecc",
+        "rt_fbip_i64_vec_ecc"
     ).
 
 %% Runtime labels taking exactly three arguments for the backend ABI descriptors: the Keccak absorb builtin.
@@ -543,7 +554,9 @@ xa_word_rt_arity4_p(Rtn) ->
         "rt_b_bytes_keccak_xof4x",
         "rt_ntt_avx2",
         "rt_b_i64_vec_pqmul",
-        "rt_fbip_i64_vec_pqmul"
+        "rt_fbip_i64_vec_pqmul",
+        "rt_b_i64_vec_ecc",
+        "rt_fbip_i64_vec_ecc"
     ).
 
 %% True when both backend kits give runtime label `rtn` the fixed arity `n`.

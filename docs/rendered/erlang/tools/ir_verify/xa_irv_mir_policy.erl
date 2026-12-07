@@ -1211,7 +1211,8 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                     (Nm =:= "rt_b_i64_vec_radix_part8") orelse
                     (Nm =:= "rt_b_i64_vec_hash_sum") orelse
                     (Nm =:= "rt_b_i64_vec_ntt") orelse
-                    (Nm =:= "rt_b_i64_vec_pqmul")) of
+                    (Nm =:= "rt_b_i64_vec_pqmul") orelse
+                    (Nm =:= "rt_b_i64_vec_ecc")) of
                     true -> 4;
                     false -> case ((Nm =:= "rt_b_i32_vec_mask_range") orelse (Nm =:= "rt_b_i32_vec_filter_range")) of
                         true -> 5;

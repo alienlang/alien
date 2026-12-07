@@ -839,7 +839,7 @@ pub fn xa_air_l_ro_upd_idx(bn: Val, argc: Val) -> Val {
         ((argc == 10) && (bn == "f32-vec-rng-select")) ||
         ((argc == 10) && (bn == "f32-beam-step")) ||
         ((argc == 10) && (bn == "f32-beam-search")) ||
-        ((argc == 4) && ((bn == "i64-vec-ntt") || (bn == "i64-vec-pqmul")))) {
+        ((argc == 4) && ((bn == "i64-vec-ntt") || (bn == "i64-vec-pqmul") || (bn == "i64-vec-ecc")))) {
         0
     } else {
         -1
@@ -847,11 +847,11 @@ pub fn xa_air_l_ro_upd_idx(bn: Val, argc: Val) -> Val {
 }
 
 /// Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
-/// `i64-vec-ntt` and `i64-vec-pqmul`, else f64-vec.
+/// `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, else f64-vec.
 pub fn xa_air_l_ro_upd_base(bn: Val) -> Val {
     if (bn == "f32-vec-rng-select") {
         "i32-vec"
-    } else if ((bn == "i64-vec-ntt") || (bn == "i64-vec-pqmul")) {
+    } else if ((bn == "i64-vec-ntt") || (bn == "i64-vec-pqmul") || (bn == "i64-vec-ecc")) {
         "i64-vec"
     } else {
         "f64-vec"

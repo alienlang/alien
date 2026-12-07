@@ -141,7 +141,7 @@
 
 ;; Library sources bundled (in dependency order) for the audit fixture.
 (def- bundle-paths () -> (list str)
-  (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_field25519.aln" "lib/crypto_scalar25519.aln"
+  (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_ecc_vm.aln" "lib/crypto_field25519.aln" "lib/crypto_scalar25519.aln"
         "lib/crypto.aln" "lib/crypto_sha3.aln" "lib/crypto_mlkem_ntt.aln" "lib/crypto_mlkem.aln"
         "lib/crypto_aes_ct.aln" "lib/crypto_hpke.aln" "lib/crypto_mldsa_ntt.aln" "lib/crypto_mldsa.aln"))
 

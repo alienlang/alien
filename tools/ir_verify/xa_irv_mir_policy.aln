@@ -636,7 +636,7 @@
            ((or (equal nm "rt_b_i64_vec_set") (equal nm "rt_b_i32_vec_set")) 3)
            ((or (equal nm "rt_b_i32_vec_filter_sel") (equal nm "rt_b_i32_vec_hist") (equal nm "rt_b_i64_vec_radix_part8")
                 (equal nm "rt_b_i64_vec_hash_sum") (equal nm "rt_b_i64_vec_ntt")
-                (equal nm "rt_b_i64_vec_pqmul")) 4)
+                (equal nm "rt_b_i64_vec_pqmul") (equal nm "rt_b_i64_vec_ecc")) 4)
            ((or (equal nm "rt_b_i32_vec_mask_range") (equal nm "rt_b_i32_vec_filter_range")) 5)
            ((equal nm "rt_b_i32_vec_pack_cond") 6)
            ((or (xav-str-starts-with-p nm "rt_b_i64_vec_") (xav-str-starts-with-p nm "rt_b_i32_vec_")) 2)

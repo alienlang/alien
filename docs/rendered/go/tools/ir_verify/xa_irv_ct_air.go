@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 215 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 216 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1452,6 +1452,8 @@ func xctRtKind(name string) any {
 		return "vntt"
 	} else if (alEqual(name, "rt_b_i64_vec_pqmul") || alEqual(name, "rt_fbip_i64_vec_pqmul")) {
 		return "vpqmul"
+	} else if (alEqual(name, "rt_b_i64_vec_ecc") || alEqual(name, "rt_fbip_i64_vec_ecc")) {
+		return "vecc"
 	} else if (alEqual(name, "rt_b_bytes_keccak_f1600") ||
 		alEqual(name, "rt_b_bytes_keccak_absorb") ||
 		alEqual(name, "rt_b_bytes_keccak_sponge") ||
@@ -1564,6 +1566,8 @@ func xctRtWrite(c XaiCfgMap, kind string, name string, args []any, site string, 
 		return xctRtNtt(c, name, args, site, where)
 	} else if alEqual(kind, "vpqmul") {
 		return xctRtPqmul(c, name, args, site, where)
+	} else if alEqual(kind, "vecc") {
+		return xctRtEcc(c, name, args, site, where)
 	} else if alEqual(kind, "keccak") {
 		return xctRtKeccak(c, name, args, site, where)
 	} else if alEqual(kind, "hmac") {
@@ -1798,6 +1802,40 @@ func xctRtPqmul(c XaiCfgMap, name string, args []any, site string, where string)
 		return xctRgWriteLoop(c3, xctBaseIds(a0), 16, taint, fx), a0
 	} else {
 		return xctRgPut(c3, site, nil, taint, fx, "i64vec"), xctPtrAv(site, "i64vec")
+	}
+}
+
+// CT summary of `i64-vec-ecc` (`rt_b_` copy, `rt_fbip_` in place): the state pointer and length, the program
+// string (pointer, length and content: it fixes every lane and code address) and lo / hi must be public; the field
+// VM touches lanes at program-fixed addresses only, so the state content taint carries over. Lanes are provably in
+// fixnum range afterwards only when hi carries the statically known sanitize bit (4096 -> tagged bit 32768), which
+// makes the runtime mask every lane to 52 bits ([0, 2^52)) before returning.
+func xctRtEcc(c XaiCfgMap, name string, args []any, site string, where string) (any, any) {
+	a0 := xctArg(args, 0)
+	a1 := xctArg(args, 1)
+	a3 := xctArg(args, 3)
+	san := alAnd(xctKnownP(a3), func() any { return (!((xctKo(a3) & 32768) == 0)) })
+	c1 := xctNeedPub(
+		xctNeedPub(c, a0, alCat("object pointer passed to ", name), where),
+		a1,
+		alCat("program pointer passed to ", name),
+		where,
+	)
+	c2 := xctNeedPub(
+		xctNeedPub(c1, xctArg(args, 2), alCat("range passed to ", name), where),
+		a3,
+		alCat("range passed to ", name),
+		where,
+	)
+	ms, _ := xctRgReadLoop(c2, append(xctBaseIds(a0), xctBaseIds(a1)), 8, nil, true)
+	ps, _ := xctRgReadLoop(c2, xctBaseIds(a1), 16, nil, true)
+	s, _ := xctRgReadLoop(c2, xctBaseIds(a0), 16, nil, true)
+	c3 := func() any { if alTruthy(ms) { return xctViol(c2, alCat(where, ": secret vector or program length passed to ", name)) }; return c2 }()
+	c4 := func() any { if alTruthy(ps) { return xctViol(c3, alCat(where, ": secret program passed to ", name)) }; return c3 }()
+	if ((san == nil) && alEqual(name, "rt_fbip_i64_vec_ecc")) {
+		return xctRgWriteLoop(c4, xctBaseIds(a0), 16, s, nil), a0
+	} else {
+		return xctRgPut(c4, site, nil, s, san, "i64vec"), xctPtrAv(site, "i64vec")
 	}
 }
 

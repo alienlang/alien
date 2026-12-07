@@ -766,17 +766,18 @@ def xa_air_l_ro_upd_idx(bn, argc):
         (al_num_eq(argc, 10) and al_equal(bn, "f32-vec-rng-select")) or
         (al_num_eq(argc, 10) and al_equal(bn, "f32-beam-step")) or
         (al_num_eq(argc, 10) and al_equal(bn, "f32-beam-search")) or
-        (al_num_eq(argc, 4) and (al_equal(bn, "i64-vec-ntt") or al_equal(bn, "i64-vec-pqmul")))):
+        (al_num_eq(argc, 4) and
+            (al_equal(bn, "i64-vec-ntt") or al_equal(bn, "i64-vec-pqmul") or al_equal(bn, "i64-vec-ecc")))):
         return 0
     else:
         return -1
 
 # Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
-# `i64-vec-ntt` and `i64-vec-pqmul`, else f64-vec.
+# `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, else f64-vec.
 def xa_air_l_ro_upd_base(bn):
     if al_equal(bn, "f32-vec-rng-select"):
         return "i32-vec"
-    elif (al_equal(bn, "i64-vec-ntt") or al_equal(bn, "i64-vec-pqmul")):
+    elif (al_equal(bn, "i64-vec-ntt") or al_equal(bn, "i64-vec-pqmul") or al_equal(bn, "i64-vec-ecc")):
         return "i64-vec"
     else:
         return "f64-vec"

@@ -454,12 +454,12 @@ Measured on a single pinned AMD EPYC Genoa x86-64 core (`taskset -c 7`, 5 interl
 </p>
 
 - **Post-quantum ML-KEM-768 & ML-DSA-65 (ops/s, expanded keys matching OpenSSL `EVP_PKEY` and Go key objects):**
-  - `mlkem768_keygen` **34,485 ops/s** (**1.63x** OpenSSL `21,174`, **2.28x** Go `15,102`), `mlkem768_encaps` **64,089 ops/s** (**1.89x** OpenSSL `33,885`, **4.35x** Go `14,731`), `mlkem768_decaps` **40,135 ops/s** (**1.83x** OpenSSL `21,892`, **2.69x** Go `14,931`).
-  - `mldsa65_verify` **13,448 ops/s** (**2.55x** OpenSSL `5,280`, **1.23x** Go `10,920`); `mldsa65_sign` **1,297 ops/s** (**1.30x** OpenSSL `999`, `0.95x` Go `1,358`).
+  - ML-KEM-768: **34,196 ops/s** keygen, **64,434 ops/s** encapsulation, **40,393 ops/s** decapsulation (**1.77x-2.24x** OpenSSL, **2.34x-4.55x** Go).
+  - ML-DSA-65: **1,801 ops/s** signing and **17,710 ops/s** verification (**1.82x** and **3.32x** OpenSSL; **1.33x** and **3.77x** Go).
 - **Classical hashes, AEAD & ECC (MB/s or ops/s; AEAD rows time 16 KiB seal + open pairs):**
-  - `sha256_64k` **1,449 MB/s** (`1.00x` OpenSSL `1,446`, `1.00x` Go `1,446`); `sha3_256_16k` **368 MB/s** (**1.17x** Go `314`, `0.85x` OpenSSL `434`); `sha512_64k` **643 MB/s** (`0.78x` OpenSSL `824`, `0.89x` Go `722`).
-  - `aes128gcm_16k` **2,264 MB/s** (~5.2 GB/s single-pass VAES seal; `0.97x` Go `2,331`, `0.30x` OpenSSL `7,590`); `aes256gcm_16k` **1,964 MB/s** (`0.92x` Go `2,128`, `0.29x` OpenSSL `6,666`); `chacha20poly1305_16k` **1,188 MB/s** (`0.72x` OpenSSL `1,646`; Go stdlib skips).
-  - Constant-time ECC (`x25519` **10,127 ops/s**, `ed25519_sign` **20,469 ops/s**, `p256_sign` **13,904 ops/s**) and AEAD continue hardening toward OpenSSL assembly.
+  - SHA-256 **1,435 MB/s**, SHA3-256 **374 MB/s**, SHA-512 **633 MB/s**.
+  - AES-128-GCM **5,621 MB/s**, AES-256-GCM **5,082 MB/s**, ChaCha20-Poly1305 **1,165 MB/s**.
+  - X25519 **16,302 ops/s** (**1.11x** OpenSSL, **1.47x** Go). Ed25519 signs at **34,360 ops/s** and verifies at **15,227 ops/s**, ahead of OpenSSL but behind Go. P-256 signs at **26,848 ops/s** and verifies at **9,897 ops/s**, behind both baselines.
 - **Security disclaimer (new & still hardening):** Alien's built-in cryptography stack is new and still hardening. It is internally verified with **2,006** public (**2,136** total; `1,870` / `2,000` in the pre-Wave-T21C Audit Scope v2.0 baseline) Lean 4 `0 sorry` proofs, **86,487** live OpenSSL differential checks, and two-level constant-time taint analysis (`make verify-crypto`), but it has **not yet undergone an independent external cryptographic audit** and is **not FIPS 140-3 validated** ([`docs/CRYPTOGRAPHY.md`](CRYPTOGRAPHY.md), [`docs/CRYPTO-AUDIT-SCOPE.md`](CRYPTO-AUDIT-SCOPE.md)).
 
 ---

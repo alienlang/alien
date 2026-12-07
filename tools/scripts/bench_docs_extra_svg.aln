@@ -965,7 +965,7 @@
 
   ;; Formats one PQC baseline segment cleanly across sweep, partial win, tie/parity, and trailing outcomes.
   (def- fmt-crypto-pqc-seg (tot wins losses rs peer omit-faster)
-    (let ((rtxt (if (null rs) nil (ml-fmt-ratio-range-2 rs))))
+    (let ((rtxt (if (null rs) nil (s/replace-all (ml-fmt-ratio-range-2 rs) (u-ndash) "-"))))
       (cond
         ((fx= tot 0) nil)
         ((fx= wins tot)

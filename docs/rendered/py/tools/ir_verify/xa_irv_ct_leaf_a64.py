@@ -245,8 +245,8 @@ def xcl_a64_dpr(w: int):
             return xcl_ins(4, 15, ds, [rn, rm], None, -1, "add")
         else:
             return xcl_a4(ds, cons(rn, xcl_az(rm)), "addsub-ext")
-    elif al_num_eq((w & 534773760), 436207616):
-        return xcl_a4((cons(80, xcl_az(rd)) if al_truthy(s) else xcl_az(rd)), cons(80, xav_append_fast(xcl_az(rn), xcl_az(rm))), "adc")
+    elif al_num_eq((w & 534838272), 436207616):
+        return xcl_a4((cons(80, xcl_az(rd)) if al_truthy(s) else xcl_az(rd)), cons(80, xav_append_fast(xcl_az(rn), xcl_az(rm))), ("adcs/sbcs" if al_truthy(s) else "adc/sbc"))
     elif al_num_eq((w & 534773760), 440401920):
         return xcl_a4([80], cons(80, xav_append_fast(xcl_az(rn), (xcl_az(rm) if al_num_eq(xcl_ab(w, 11, 1), 0) else None))), "ccmp")
     elif al_num_eq((w & 534773760), 444596224):
@@ -276,6 +276,8 @@ def xcl_a64_dpr2(w: int, rd: int, rn: int, rm: int):
             return xcl_ins(4, 13, xcl_az(rd), xcl_az(rn), None, -1, "clz/cls")
         else:
             return xcl_bad(4, "unmodeled 1-source")
+    elif al_num_eq((w & 4292934656), 2613083136):
+        return xcl_a4(xcl_az(rd), xav_append_fast(xcl_az(rn), xcl_az(rm)), "umulh")
     elif al_num_eq((w & 520093696), 452984832):
         return xcl_a4(xcl_az(rd), xav_append_fast(xcl_az(rn), xav_append_fast(xcl_az(rm), xcl_az(xcl_ab(w, 10, 5)))), "mul")
     else:

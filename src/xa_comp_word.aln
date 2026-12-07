@@ -122,7 +122,7 @@
     ((and (equal argc 1) (equal hn "bits->f64")) "f64")
     ((xa-word-keccak-p hn argc) "str")
     ((and (equal argc 1) (xa-word-sha512-p hn)) "str")
-    ((and (equal argc 4) (xa-str-in hn "i64-vec-ntt" "i64-vec-pqmul")) "i64-vec")
+    ((and (equal argc 4) (xa-str-in hn "i64-vec-ntt" "i64-vec-pqmul" "i64-vec-ecc")) "i64-vec")
     (t 0)))
 
 ;; Static argument type of a wave-2 or wave-3 builtin call (0 = any): the loads take a string and an integer
@@ -142,6 +142,7 @@
     ((and (equal argc 1) (xa-word-sha512-p hn)) "str")
     ((and (equal argc 4) (equal hn "i64-vec-ntt")) (if (equal idx 0) "i64-vec" 1))
     ((and (equal argc 4) (equal hn "i64-vec-pqmul")) (if (fx< idx 3) "i64-vec" 1))
+    ((and (equal argc 4) (equal hn "i64-vec-ecc")) (cond ((equal idx 0) "i64-vec") ((equal idx 1) "str") (t 1)))
     (t 0)))
 
 ;; Runtime labels of the float string loads: each returns a boxed f64 that the inline lowering keeps unboxed.
@@ -230,10 +231,11 @@
                  "rt_b_bytes_sha512" "rt_b_bytes_sha384" "rt_sha512_hw_probe" "rt_b_bytes_keccak_f1600_4x"
                  "rt_pqc_hw_probe")))
 
-;; The `i64-vec-ntt` and `i64-vec-pqmul` runtime labels: the copying `rt_b_` forms and the in-place `rt_fbip_`
+;; The `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc` runtime labels: the copying `rt_b_` forms and the in-place `rt_fbip_`
 ;; forms, each returning an i64-vec or raising.
 (def xa-word-ntt-rt-p (rtn)
-  (xa-str-in rtn "rt_b_i64_vec_ntt" "rt_fbip_i64_vec_ntt" "rt_b_i64_vec_pqmul" "rt_fbip_i64_vec_pqmul"))
+  (xa-str-in rtn "rt_b_i64_vec_ntt" "rt_fbip_i64_vec_ntt" "rt_b_i64_vec_pqmul" "rt_fbip_i64_vec_pqmul"
+             "rt_b_i64_vec_ecc" "rt_fbip_i64_vec_ecc"))
 
 ;; Runtime labels taking exactly three arguments for the backend ABI descriptors: the Keccak absorb builtin.
 (def xa-word-rt-arity3-p (rtn)
@@ -247,7 +249,7 @@
              "rt_b_bytes_aes256_gcm_seal" "rt_b_bytes_aes256_gcm_open"
              "rt_b_bytes_chacha20_poly1305_seal" "rt_b_bytes_chacha20_poly1305_open" "rt_b_bytes_keccak_sponge"
              "rt_b_i64_vec_ntt" "rt_fbip_i64_vec_ntt" "rt_sha512_blocks_hw" "rt_b_bytes_keccak_xof4x" "rt_ntt_avx2"
-             "rt_b_i64_vec_pqmul" "rt_fbip_i64_vec_pqmul"))
+             "rt_b_i64_vec_pqmul" "rt_fbip_i64_vec_pqmul" "rt_b_i64_vec_ecc" "rt_fbip_i64_vec_ecc"))
 
 ;; True when both backend kits give runtime label `rtn` the fixed arity `n`.
 (def xa-word-abi-arity-ok-p (rtn n)

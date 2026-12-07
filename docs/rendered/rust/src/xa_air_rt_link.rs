@@ -184,9 +184,18 @@ pub fn xa_air_rt_add_tramp_lbls(m: Val) -> Val {
     let __th_23 = xa_sb_put("rt_keccak1x_hw", vec!["rt_keccak1x_hw", None, 2], __th_22);
     let __th_24 = xa_sb_put("rt_pqmul_avx2", vec!["rt_pqmul_avx2", None, 6], __th_23);
     let __th_25 = xa_sb_put("rt_ntt_avx2", vec!["rt_ntt_avx2", None, 4], __th_24);
-    let __th_26 = xa_sb_put("rt_ffi_bmi2_probe", vec!["rt_ffi_bmi2_probe", None, 1], __th_25);
-    let __th_27 = xa_sb_put("rt_ffi_leb128_dec_bmi2", vec!["rt_ffi_leb128_dec_bmi2", None, 5], __th_26);
-    xa_sb_put("rt_ffi_leb128_enc_bmi2", vec!["rt_ffi_leb128_enc_bmi2", None, 5], __th_27)
+    let __th_26 = xa_sb_put("rt_ecc_hw_probe", vec!["rt_ecc_hw_probe", None, 1], __th_25);
+    let __th_27 = xa_sb_put("rt_fe25519_mul_hw", vec!["rt_fe25519_mul_hw", None, 3], __th_26);
+    let __th_28 = xa_sb_put("rt_fe25519_sq_hw", vec!["rt_fe25519_sq_hw", None, 3], __th_27);
+    let __th_29 = xa_sb_put("rt_p256_mont_mul_hw", vec!["rt_p256_mont_mul_hw", None, 3], __th_28);
+    let __th_30 = xa_sb_put("rt_p256_mont_sq_hw", vec!["rt_p256_mont_sq_hw", None, 3], __th_29);
+    let __th_31 = xa_sb_put("rt_fe25519_add_hw", vec!["rt_fe25519_add_hw", None, 3], __th_30);
+    let __th_32 = xa_sb_put("rt_fe25519_sub_hw", vec!["rt_fe25519_sub_hw", None, 3], __th_31);
+    let __th_33 = xa_sb_put("rt_p256_add_hw", vec!["rt_p256_add_hw", None, 3], __th_32);
+    let __th_34 = xa_sb_put("rt_p256_sub_hw", vec!["rt_p256_sub_hw", None, 3], __th_33);
+    let __th_35 = xa_sb_put("rt_ffi_bmi2_probe", vec!["rt_ffi_bmi2_probe", None, 1], __th_34);
+    let __th_36 = xa_sb_put("rt_ffi_leb128_dec_bmi2", vec!["rt_ffi_leb128_dec_bmi2", None, 5], __th_35);
+    xa_sb_put("rt_ffi_leb128_enc_bmi2", vec!["rt_ffi_leb128_enc_bmi2", None, 5], __th_36)
 }
 
 /// True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
@@ -744,6 +753,7 @@ fn xa_air_rt_bclo_table_b(m1: Val) -> Val {
         vec!["bytes_keccak_f1600_4x", 1],
         vec!["bytes_keccak_xof4x", 4],
         vec!["i64_vec_pqmul", 4],
+        vec!["i64_vec_ecc", 4],
         vec!["strbuf_push_f64", 2],
         vec!["strbuf_push_f32", 2],
         vec!["f64_to_bits", 1],
@@ -2336,6 +2346,15 @@ pub fn xa_air_rt_jit_syms_from(lmap: Val) -> Val {
         "rt_keccak1x_hw",
         "rt_ntt_avx2",
         "rt_pqmul_avx2",
+        "rt_ecc_hw_probe",
+        "rt_fe25519_mul_hw",
+        "rt_fe25519_sq_hw",
+        "rt_p256_mont_mul_hw",
+        "rt_p256_mont_sq_hw",
+        "rt_fe25519_add_hw",
+        "rt_fe25519_sub_hw",
+        "rt_p256_add_hw",
+        "rt_p256_sub_hw",
         "rt_cons_slow",
         "rt_f64_xmm0_to_int",
         "rt_bytes_notstr",

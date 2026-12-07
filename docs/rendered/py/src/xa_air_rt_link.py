@@ -190,9 +190,18 @@ def xa_air_rt_add_tramp_lbls(m):
     __th_23 = xa_sb_put("rt_keccak1x_hw", ["rt_keccak1x_hw", None, 2], __th_22)
     __th_24 = xa_sb_put("rt_pqmul_avx2", ["rt_pqmul_avx2", None, 6], __th_23)
     __th_25 = xa_sb_put("rt_ntt_avx2", ["rt_ntt_avx2", None, 4], __th_24)
-    __th_26 = xa_sb_put("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", None, 1], __th_25)
-    __th_27 = xa_sb_put("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", None, 5], __th_26)
-    return xa_sb_put("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", None, 5], __th_27)
+    __th_26 = xa_sb_put("rt_ecc_hw_probe", ["rt_ecc_hw_probe", None, 1], __th_25)
+    __th_27 = xa_sb_put("rt_fe25519_mul_hw", ["rt_fe25519_mul_hw", None, 3], __th_26)
+    __th_28 = xa_sb_put("rt_fe25519_sq_hw", ["rt_fe25519_sq_hw", None, 3], __th_27)
+    __th_29 = xa_sb_put("rt_p256_mont_mul_hw", ["rt_p256_mont_mul_hw", None, 3], __th_28)
+    __th_30 = xa_sb_put("rt_p256_mont_sq_hw", ["rt_p256_mont_sq_hw", None, 3], __th_29)
+    __th_31 = xa_sb_put("rt_fe25519_add_hw", ["rt_fe25519_add_hw", None, 3], __th_30)
+    __th_32 = xa_sb_put("rt_fe25519_sub_hw", ["rt_fe25519_sub_hw", None, 3], __th_31)
+    __th_33 = xa_sb_put("rt_p256_add_hw", ["rt_p256_add_hw", None, 3], __th_32)
+    __th_34 = xa_sb_put("rt_p256_sub_hw", ["rt_p256_sub_hw", None, 3], __th_33)
+    __th_35 = xa_sb_put("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", None, 1], __th_34)
+    __th_36 = xa_sb_put("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", None, 5], __th_35)
+    return xa_sb_put("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", None, 5], __th_36)
 
 # True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
 def xa_air_rt_target_x64_sysv_p(target):
@@ -734,6 +743,7 @@ def xa_air_rt_bclo_table_b(m1):
         ["bytes_keccak_f1600_4x", 1],
         ["bytes_keccak_xof4x", 4],
         ["i64_vec_pqmul", 4],
+        ["i64_vec_ecc", 4],
         ["strbuf_push_f64", 2],
         ["strbuf_push_f32", 2],
         ["f64_to_bits", 1],
@@ -2137,6 +2147,15 @@ def xa_air_rt_jit_syms_from(lmap):
         "rt_keccak1x_hw",
         "rt_ntt_avx2",
         "rt_pqmul_avx2",
+        "rt_ecc_hw_probe",
+        "rt_fe25519_mul_hw",
+        "rt_fe25519_sq_hw",
+        "rt_p256_mont_mul_hw",
+        "rt_p256_mont_sq_hw",
+        "rt_fe25519_add_hw",
+        "rt_fe25519_sub_hw",
+        "rt_p256_add_hw",
+        "rt_p256_sub_hw",
         "rt_cons_slow",
         "rt_f64_xmm0_to_int",
         "rt_bytes_notstr",

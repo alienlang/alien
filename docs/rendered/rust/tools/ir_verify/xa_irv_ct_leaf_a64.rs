@@ -261,8 +261,8 @@ pub fn xcl_a64_dpr(w: i64) -> Val {
         } else {
             xcl_a4(ds, cons(rn, xcl_az(rm)), "addsub-ext")
         }
-    } else if ((w & 534773760) == 436207616) {
-        xcl_a4((if al_truthy(&(s)) { cons(80, xcl_az(rd)) } else { xcl_az(rd) }), cons(80, xav_append_fast(xcl_az(rn), xcl_az(rm))), "adc")
+    } else if ((w & 534838272) == 436207616) {
+        xcl_a4((if al_truthy(&(s)) { cons(80, xcl_az(rd)) } else { xcl_az(rd) }), cons(80, xav_append_fast(xcl_az(rn), xcl_az(rm))), (if al_truthy(&(s)) { "adcs/sbcs" } else { "adc/sbc" }))
     } else if ((w & 534773760) == 440401920) {
         xcl_a4(vec![80], cons(80, xav_append_fast(xcl_az(rn), (if (xcl_ab(w, 11, 1) == 0) { xcl_az(rm) } else { None }))), "ccmp")
     } else if ((w & 534773760) == 444596224) {
@@ -296,6 +296,8 @@ pub fn xcl_a64_dpr2(w: i64, rd: i64, rn: i64, rm: i64) -> Val {
         } else {
             xcl_bad(4, "unmodeled 1-source")
         }
+    } else if ((w & 4292934656) == 2613083136) {
+        xcl_a4(xcl_az(rd), xav_append_fast(xcl_az(rn), xcl_az(rm)), "umulh")
     } else if ((w & 520093696) == 452984832) {
         xcl_a4(xcl_az(rd), xav_append_fast(xcl_az(rn), xav_append_fast(xcl_az(rm), xcl_az(xcl_ab(w, 10, 5)))), "mul")
     } else {

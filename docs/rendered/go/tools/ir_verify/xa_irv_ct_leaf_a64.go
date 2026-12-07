@@ -366,11 +366,11 @@ func xclA64Dpr(w int64) any {
 		} else {
 			return xclA4(ds, alCons(rn, xclAz(rm)), "addsub-ext")
 		}
-	} else if ((w & 534773760) == 436207616) {
+	} else if ((w & 534838272) == 436207616) {
 		return xclA4(
 			func() any { if alTruthy(s) { return alCons(80, xclAz(rd)) }; return xclAz(rd) }(),
 			alCons(80, xavAppendFast(xclAz(rn), xclAz(rm))),
-			"adc",
+			func() any { if alTruthy(s) { return "adcs/sbcs" }; return "adc/sbc" }(),
 		)
 	} else if ((w & 534773760) == 440401920) {
 		return xclA4(
@@ -412,6 +412,8 @@ func xclA64Dpr2(w int64, rd int64, rn int64, rm int64) any {
 		} else {
 			return xclBad(4, "unmodeled 1-source")
 		}
+	} else if ((w & 4292934656) == 2613083136) {
+		return xclA4(xclAz(rd), xavAppendFast(xclAz(rn), xclAz(rm)), "umulh")
 	} else if ((w & 520093696) == 452984832) {
 		return xclA4(
 			xclAz(rd),

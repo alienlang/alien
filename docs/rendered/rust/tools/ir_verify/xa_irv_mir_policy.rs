@@ -1421,7 +1421,8 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_i64_vec_radix_part8") ||
                 (nm == "rt_b_i64_vec_hash_sum") ||
                 (nm == "rt_b_i64_vec_ntt") ||
-                (nm == "rt_b_i64_vec_pqmul")) {
+                (nm == "rt_b_i64_vec_pqmul") ||
+                (nm == "rt_b_i64_vec_ecc")) {
                 4
             } else if ((nm == "rt_b_i32_vec_mask_range") || (nm == "rt_b_i32_vec_filter_range")) {
                 5

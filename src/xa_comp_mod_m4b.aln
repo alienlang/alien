@@ -527,8 +527,9 @@
                  (ret))
                a2))
          (base (reverse (xa-air-m4b-standalone-jit-stubs (xa-air-rt-standalone-jit-alts) rt-names a3)))
-         (with-aead (if (xa-rt-aead-needed-p rt-names) (xa-append-fast base (xa-rt-aead-x64-ir)) base)))
-    (if (xa-rt-ffi-bmi2-needed-p rt-names) (xa-append-fast with-aead (xa-rt-ffi-bmi2-x64-ir)) with-aead)))
+         (with-aead (if (xa-rt-aead-needed-p rt-names) (xa-append-fast base (xa-rt-aead-x64-ir)) base))
+         (with-ecc (if (xa-rt-ecc-needed-p rt-names) (xa-append-fast with-aead (xa-rt-ecc-x64-ir)) with-aead)))
+    (if (xa-rt-ffi-bmi2-needed-p rt-names) (xa-append-fast with-ecc (xa-rt-ffi-bmi2-x64-ir)) with-ecc)))
 
 ;; Emit the 16 `rt_err_i64_r0..15` compatibility stubs jumping to `rt_err_not_num` for JIT-emitted code in M4b binaries.
 (def xa-air-m4b-jit-err-i64-stubs (i acc)
@@ -539,7 +540,7 @@
         (label (cat "rt_err_i64_r" (str i)))
         (jmp "rt_err_not_num")))))
 
-;; Emit JIT runtime compatibility bridges (`rt_bytes_notstr`, `rt_cons_slow`, `rt_f64_xmm0_to_int`, `rt_err_i64_r*`) and AEAD HW leaves for M4b.
+;; Emit JIT runtime compatibility bridges (`rt_bytes_notstr`, `rt_cons_slow`, `rt_f64_xmm0_to_int`, `rt_err_i64_r*`) and AEAD + ECC HW leaves for M4b.
 (def xa-air-m4b-jit-compat-ir ()
   (xa-append-fast
     (reverse
@@ -564,7 +565,7 @@
           (cmp-rr 1 2)
           (jcc "ne" "rt_err_type")
           (jmp "rt_i64_to_val"))))
-    (xa-append-fast (xa-rt-aead-x64-ir) (xa-rt-ffi-bmi2-x64-ir))))
+    (xa-append-fast (xa-rt-aead-x64-ir) (xa-append-fast (xa-rt-ecc-x64-ir) (xa-rt-ffi-bmi2-x64-ir)))))
 
 ;; Append unseen string references from `xs` into `acc` while updating the deduplication map `seen`.
 (def xa-air-m4b-dedup-refs-loop (xs seen acc)

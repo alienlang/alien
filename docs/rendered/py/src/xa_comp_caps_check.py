@@ -842,7 +842,7 @@ def xa_uq_ro_upd_idx(hn, argc):
         (al_equal(argc, 10) and al_equal(hn, "f32-vec-rng-select")) or
         (al_equal(argc, 10) and al_equal(hn, "f32-beam-step")) or
         (al_equal(argc, 10) and al_equal(hn, "f32-beam-search")) or
-        (al_equal(argc, 4) and al_truthy(xa_str_in(hn, "i64-vec-ntt", "i64-vec-pqmul")))):
+        (al_equal(argc, 4) and al_truthy(xa_str_in(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc")))):
         return 0
     else:
         return -1

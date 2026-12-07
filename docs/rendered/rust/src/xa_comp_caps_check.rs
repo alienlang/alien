@@ -905,7 +905,7 @@ pub fn xa_uq_ro_upd_idx(hn: Val, argc: Val) -> Val {
         ((argc == 10) && (hn == "f32-vec-rng-select")) ||
         ((argc == 10) && (hn == "f32-beam-step")) ||
         ((argc == 10) && (hn == "f32-beam-search")) ||
-        ((argc == 4) && al_truthy(&(xa_str_in(hn, "i64-vec-ntt", "i64-vec-pqmul"))))) {
+        ((argc == 4) && al_truthy(&(xa_str_in(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc"))))) {
         0
     } else {
         -1

@@ -297,9 +297,18 @@ func xaAirRtAddTrampLbls(m any) any {
 	__th_23 := xaSbPut("rt_keccak1x_hw", []any{"rt_keccak1x_hw", nil, 2}, __th_22)
 	__th_24 := xaSbPut("rt_pqmul_avx2", []any{"rt_pqmul_avx2", nil, 6}, __th_23)
 	__th_25 := xaSbPut("rt_ntt_avx2", []any{"rt_ntt_avx2", nil, 4}, __th_24)
-	__th_26 := xaSbPut("rt_ffi_bmi2_probe", []any{"rt_ffi_bmi2_probe", nil, 1}, __th_25)
-	__th_27 := xaSbPut("rt_ffi_leb128_dec_bmi2", []any{"rt_ffi_leb128_dec_bmi2", nil, 5}, __th_26)
-	return xaSbPut("rt_ffi_leb128_enc_bmi2", []any{"rt_ffi_leb128_enc_bmi2", nil, 5}, __th_27)
+	__th_26 := xaSbPut("rt_ecc_hw_probe", []any{"rt_ecc_hw_probe", nil, 1}, __th_25)
+	__th_27 := xaSbPut("rt_fe25519_mul_hw", []any{"rt_fe25519_mul_hw", nil, 3}, __th_26)
+	__th_28 := xaSbPut("rt_fe25519_sq_hw", []any{"rt_fe25519_sq_hw", nil, 3}, __th_27)
+	__th_29 := xaSbPut("rt_p256_mont_mul_hw", []any{"rt_p256_mont_mul_hw", nil, 3}, __th_28)
+	__th_30 := xaSbPut("rt_p256_mont_sq_hw", []any{"rt_p256_mont_sq_hw", nil, 3}, __th_29)
+	__th_31 := xaSbPut("rt_fe25519_add_hw", []any{"rt_fe25519_add_hw", nil, 3}, __th_30)
+	__th_32 := xaSbPut("rt_fe25519_sub_hw", []any{"rt_fe25519_sub_hw", nil, 3}, __th_31)
+	__th_33 := xaSbPut("rt_p256_add_hw", []any{"rt_p256_add_hw", nil, 3}, __th_32)
+	__th_34 := xaSbPut("rt_p256_sub_hw", []any{"rt_p256_sub_hw", nil, 3}, __th_33)
+	__th_35 := xaSbPut("rt_ffi_bmi2_probe", []any{"rt_ffi_bmi2_probe", nil, 1}, __th_34)
+	__th_36 := xaSbPut("rt_ffi_leb128_dec_bmi2", []any{"rt_ffi_leb128_dec_bmi2", nil, 5}, __th_35)
+	return xaSbPut("rt_ffi_leb128_enc_bmi2", []any{"rt_ffi_leb128_enc_bmi2", nil, 5}, __th_36)
 }
 
 // True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
@@ -873,6 +882,7 @@ func xaAirRtBcloTableB(m1 any) any {
 			[]any{"bytes_keccak_f1600_4x", 1},
 			[]any{"bytes_keccak_xof4x", 4},
 			[]any{"i64_vec_pqmul", 4},
+			[]any{"i64_vec_ecc", 4},
 			[]any{"strbuf_push_f64", 2},
 			[]any{"strbuf_push_f32", 2},
 			[]any{"f64_to_bits", 1},
@@ -2523,6 +2533,15 @@ func xaAirRtJitSymsFrom(lmap any) any {
 		"rt_keccak1x_hw",
 		"rt_ntt_avx2",
 		"rt_pqmul_avx2",
+		"rt_ecc_hw_probe",
+		"rt_fe25519_mul_hw",
+		"rt_fe25519_sq_hw",
+		"rt_p256_mont_mul_hw",
+		"rt_p256_mont_sq_hw",
+		"rt_fe25519_add_hw",
+		"rt_fe25519_sub_hw",
+		"rt_p256_add_hw",
+		"rt_p256_sub_hw",
 		"rt_cons_slow",
 		"rt_f64_xmm0_to_int",
 		"rt_bytes_notstr",

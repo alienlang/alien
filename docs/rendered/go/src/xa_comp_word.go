@@ -256,7 +256,7 @@ func xaWordRetType(hn any, argc any) any {
 		return "str"
 	} else if (alEqual(argc, 1) && alTruthy(xaWordSha512P(hn))) {
 		return "str"
-	} else if (alEqual(argc, 4) && alTruthy(xaStrIn(hn, "i64-vec-ntt", "i64-vec-pqmul"))) {
+	} else if (alEqual(argc, 4) && alTruthy(xaStrIn(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc"))) {
 		return "i64-vec"
 	} else {
 		return 0
@@ -313,6 +313,14 @@ func xaWordArgType(hn any, argc any, idx any) any {
 	} else if (alEqual(argc, 4) && alEqual(hn, "i64-vec-pqmul")) {
 		if (idx < 3) {
 			return "i64-vec"
+		} else {
+			return 1
+		}
+	} else if (alEqual(argc, 4) && alEqual(hn, "i64-vec-ecc")) {
+		if alEqual(idx, 0) {
+			return "i64-vec"
+		} else if alEqual(idx, 1) {
+			return "str"
 		} else {
 			return 1
 		}
@@ -540,7 +548,7 @@ func xaWordRtArity1P(rtn any) any {
 	)
 }
 
-// The `i64-vec-ntt` and `i64-vec-pqmul` runtime labels: the copying `rt_b_` forms and the in-place `rt_fbip_`
+// The `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc` runtime labels: the copying `rt_b_` forms and the in-place `rt_fbip_`
 // forms, each returning an i64-vec or raising.
 func xaWordNttRtP(rtn any) any {
 	return xaStrIn(
@@ -549,6 +557,8 @@ func xaWordNttRtP(rtn any) any {
 		"rt_fbip_i64_vec_ntt",
 		"rt_b_i64_vec_pqmul",
 		"rt_fbip_i64_vec_pqmul",
+		"rt_b_i64_vec_ecc",
+		"rt_fbip_i64_vec_ecc",
 	)
 }
 
@@ -579,6 +589,8 @@ func xaWordRtArity4P(rtn any) any {
 		"rt_ntt_avx2",
 		"rt_b_i64_vec_pqmul",
 		"rt_fbip_i64_vec_pqmul",
+		"rt_b_i64_vec_ecc",
+		"rt_fbip_i64_vec_ecc",
 	)
 }
 

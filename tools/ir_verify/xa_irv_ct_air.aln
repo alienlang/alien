@@ -674,6 +674,7 @@
     ((equal name "rt_b_i64_vec_from_list") "vlist")
     ((or (equal name "rt_b_i64_vec_ntt") (equal name "rt_fbip_i64_vec_ntt")) "vntt")
     ((or (equal name "rt_b_i64_vec_pqmul") (equal name "rt_fbip_i64_vec_pqmul")) "vpqmul")
+    ((or (equal name "rt_b_i64_vec_ecc") (equal name "rt_fbip_i64_vec_ecc")) "vecc")
     ((or (equal name "rt_b_bytes_keccak_f1600") (equal name "rt_b_bytes_keccak_absorb")
          (equal name "rt_b_bytes_keccak_sponge") (equal name "rt_b_bytes_sha512") (equal name "rt_b_bytes_sha384")
          (equal name "rt_b_sha256") (equal name "rt_b_bytes_keccak_f1600_4x") (equal name "rt_b_bytes_keccak_xof4x")) "keccak")
@@ -734,6 +735,7 @@
          (values (xct-rg-write-loop c2 (xct-base-ids a0) 16 (xct-store-taint c2 a2) (xct-fixnum-p a2)) a0)))
       ((equal kind "vntt") (xct-rt-ntt c name args site where))
       ((equal kind "vpqmul") (xct-rt-pqmul c name args site where))
+      ((equal kind "vecc") (xct-rt-ecc c name args site where))
       ((equal kind "keccak") (xct-rt-keccak c name args site where))
       ((equal kind "hmac") (xct-rt-hmac c name args site where))
       ((equal kind "strcopy") (xct-rt-strcopy c name args site where))
@@ -847,6 +849,29 @@
             (if (equal name "rt_fbip_i64_vec_pqmul")
               (values (xct-rg-write-loop c3 (xct-base-ids a0) 16 taint fx) a0)
               (values (xct-rg-put c3 site nil taint fx "i64vec") (xct-ptr-av site "i64vec")))))))))
+
+;; CT summary of `i64-vec-ecc` (`rt_b_` copy, `rt_fbip_` in place): the state pointer and length, the program
+;; string (pointer, length and content: it fixes every lane and code address) and lo / hi must be public; the field
+;; VM touches lanes at program-fixed addresses only, so the state content taint carries over. Lanes are provably in
+;; fixnum range afterwards only when hi carries the statically known sanitize bit (4096 -> tagged bit 32768), which
+;; makes the runtime mask every lane to 52 bits ([0, 2^52)) before returning.
+(def xct-rt-ecc ((c xai-cfg-map) (name str) (args list) (site str) (where str))
+  (let* ((a0 (xct-arg args 0))
+         (a1 (xct-arg args 1))
+         (a3 (xct-arg args 3))
+         (san (and (xct-known-p a3) (not (fx= (fxand (xct-ko a3) 32768) 0))))
+         (c1 (xct-need-pub (xct-need-pub c a0 (cat "object pointer passed to " name) where) a1
+                           (cat "program pointer passed to " name) where))
+         (c2 (xct-need-pub (xct-need-pub c1 (xct-arg args 2) (cat "range passed to " name) where) a3
+                           (cat "range passed to " name) where)))
+    (bind (ms mfx) (xct-rg-read-loop c2 (append (xct-base-ids a0) (xct-base-ids a1)) 8 nil t)
+      (bind (ps pfx) (xct-rg-read-loop c2 (xct-base-ids a1) 16 nil t)
+        (bind (s fx) (xct-rg-read-loop c2 (xct-base-ids a0) 16 nil t)
+          (let* ((c3 (if ms (xct-viol c2 (cat where ": secret vector or program length passed to " name)) c2))
+                 (c4 (if ps (xct-viol c3 (cat where ": secret program passed to " name)) c3)))
+            (if (and (null san) (equal name "rt_fbip_i64_vec_ecc"))
+              (values (xct-rg-write-loop c4 (xct-base-ids a0) 16 s nil) a0)
+              (values (xct-rg-put c4 site nil s san "i64vec") (xct-ptr-av site "i64vec")))))))))
 
 ;; CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`, the 4-way `bytes-keccak-f1600-4x`
 ;; and `bytes-keccak-xof4x`) and the SHA-2 builtins
