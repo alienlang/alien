@@ -781,10 +781,12 @@
          (match r ((SnNode rl rp rr _ _ _) (sn-balance (sn-join3 l p rl) rp rr)) (_ (sn-node l p r))))
         (t (sn-node l p r)))))
 
-  ;; Join two trees where every packet of l is numbered below every packet of r.
+  ;; Join two trees where every packet of l is numbered below every packet of r (r itself when l is empty, so the
+  ;; right boundary of a cut stays O(log n)).
   (def- (sn-join2 f) ((l (SentTree f)) (r (SentTree f))) -> (SentTree f)
-    (let ((m (sn-min r)))
-      (if (null m) l (sn-join3 l m (sn-drop-min r)))))
+    (match l
+      ((SnNode _ _ _ _ _ _) (let ((m (sn-min r))) (if (null m) l (sn-join3 l m (sn-drop-min r)))))
+      (_ r)))
 
   ;; Tree without packets numbered in [lo, hi], where every packet of st is numbered in [a, b]: a subtree inside the
   ;; range drops whole, so a range costs O(log n) rebuilds however many packets it removes (st itself when none).

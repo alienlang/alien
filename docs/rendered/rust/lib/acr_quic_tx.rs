@@ -748,17 +748,22 @@ pub mod acr_quic_tx {
         )
     }
 
-    /// Append outbound data (and FIN) onto stream st in O(1): an empty queue takes data as its head chunk, a busy
-    /// one conses it onto the reversed tail, and an empty write stores no chunk (so a queued chunk is never empty).
+    /// Append outbound data (and a latched FIN) onto st in O(1): an empty queue takes data as its head chunk, a busy
+    /// one conses it onto the reversed tail; an empty write stores no chunk and returns st itself when FIN is unchanged.
     pub fn stream_append_tx(st: w::Qstream, data: String, fin: bool) -> w::Qstream {
         let n = data.len();
         let u = w::qstream_tx_unsent(st);
+        let f = al_or(w::qstream_tx_fin(st), || fin);
         if (n == 0) {
-            w::qstream_with_tx_fin(st, fin)
+            if al_eq(f, w::qstream_tx_fin(st)) {
+                st
+            } else {
+                w::qstream_with_tx_fin(st, f)
+            }
         } else if (u == 0) {
-            with_tx(st, data, 0, None, None, n, w::qstream_tx_off(st), fin, w::qstream_tx_fin_sent(st))
+            with_tx(st, data, 0, None, None, n, w::qstream_tx_off(st), f, w::qstream_tx_fin_sent(st))
         } else {
-            with_tx(st, w::qstream_tx_head(st), w::qstream_tx_pos(st), w::qstream_tx_q(st), cons(data, w::qstream_tx_rq(st)), al_wrap((u + n)), w::qstream_tx_off(st), fin, w::qstream_tx_fin_sent(st))
+            with_tx(st, w::qstream_tx_head(st), w::qstream_tx_pos(st), w::qstream_tx_q(st), cons(data, w::qstream_tx_rq(st)), al_wrap((u + n)), w::qstream_tx_off(st), f, w::qstream_tx_fin_sent(st))
         }
     }
 
@@ -863,7 +868,9 @@ pub mod acr_quic_tx {
         } else {
             None
         };
-        if (al_truthy(&(w::qstream_tx_reset(st))) || ((n == 0) && (!al_truthy(&(fin_now))))) {
+        if (al_truthy(&(w::qstream_tx_reset(st))) ||
+            (room < hdr) ||
+            ((n == 0) && (!al_truthy(&(fin_now))))) {
             make_fillstep(None, st, fl, off, "", None, 0, None)
         } else {
             let tk = if (n > 0) {

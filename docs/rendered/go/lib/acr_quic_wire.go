@@ -1672,15 +1672,20 @@ func snJoin3[F any](l SentTree[F], p QSent[F], r SentTree[F]) SentTree[F] {
 	}
 }
 
-// Join two trees where every packet of l is numbered below every packet of r.
+// Join two trees where every packet of l is numbered below every packet of r (r itself when l is empty, so the
+// right boundary of a cut stays O(log n)).
 // local
 func snJoin2[F any](l SentTree[F], r SentTree[F]) SentTree[F] {
-	m := snMin(r)
-	if (m == nil) {
-		return l
-	} else {
-		return snJoin3(l, m, snDropMin(r))
+	__xar_m := l
+	if _, ok := __xar_m.(SnNode[F]); ok {
+		m := snMin(r)
+		if (m == nil) {
+			return l
+		} else {
+			return snJoin3(l, m, snDropMin(r))
+		}
 	}
+	return r
 }
 
 // Tree without packets numbered in [lo, hi], where every packet of st is numbered in [a, b]: a subtree inside the

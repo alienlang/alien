@@ -114,6 +114,7 @@
          (_n (check "all data sent, no FIN yet" (and (fx= (w/qstream-tx-unsent sa) 0) (not (w/qstream-tx-fin-sent sa)))))
          (fo (qtx/stream-append-tx sa "" t))
          (_s (check "a FIN-only write makes the stream sendable" (w/stream-sendable fo)))
+         (_e (fin-only-checks sa fo (drained-fl a)))
          (ff (qtx/fill-one-stream fo (drained-fl a) 0 1200))
          (_f (check "FIN-only frame: empty payload at the final offset"
                (and (qtx/fillstep-ok ff) (qtx/fillstep-fin ff) (fx= (len (qtx/fillstep-data ff)) 0)
@@ -140,6 +141,33 @@
          (_i (check "interleaved appends and frames are byte-exact"
                (and (equal (bytes-concat (reverse (cdr iv))) (bytes-concat (chunks src 30 40 1500))) (w/stream-tx-done (car iv))))))
     (fx+ (drained-frames more) (len (cdr iv)))))
+
+;; A pending FIN-only frame never fits below its header (FIN stays unsent) and fits exactly at it; empty writes
+;; latch FIN and return the stream itself when nothing changes.
+(def- fin-only-checks ((sa w/QStream) (fo w/QStream) (fl w/QFlow)) -> i64
+  (let ((h (hdr 0 (w/qstream-tx-off fo))))
+    (check "FIN-only header is 6 bytes at offset 2700" (fx= h 6))
+    (check "FIN-only frame below its header carves nothing and keeps FIN unsent"
+      (all-rooms-refused fo fl (list 0 3 (fx- h 1))))
+    (let ((fx (qtx/fill-one-stream fo fl 0 h)))
+      (check "FIN-only frame fits exactly at its header"
+        (and (qtx/fillstep-ok fx) (qtx/fillstep-fin fx) (fx= (qtx/fillstep-used fx) h)
+             (w/qstream-tx-fin-sent (qtx/fillstep-st fx)))))
+    (check "an empty write without FIN keeps a requested FIN"
+      (let ((s2 (qtx/stream-append-tx fo "" nil))) (and (eq s2 fo) (w/qstream-tx-fin s2))))
+    (check "a repeated FIN-only write returns the stream itself" (eq (qtx/stream-append-tx fo "" t) fo))
+    (check "an empty write without FIN on an open stream returns it unchanged"
+      (let ((s3 (qtx/stream-append-tx sa "" nil))) (and (eq s3 sa) (not (w/qstream-tx-fin s3)))))
+    (check "FIN latches across a later data write"
+      (w/qstream-tx-fin (qtx/stream-append-tx (qtx/stream-append-tx (w/new-stream 0 1000 1000) "ab" t) "cd" nil)))
+    h))
+
+;; Every room in ks refuses the FIN-only stream fo, leaving it untouched with FIN unsent.
+(def- all-rooms-refused ((fo w/QStream) (fl w/QFlow) (ks (list i64))) -> bool
+  (if (null ks) t
+    (let ((fs (qtx/fill-one-stream fo fl 0 (car ks))))
+      (and (not (qtx/fillstep-ok fs)) (eq (qtx/fillstep-st fs) fo) (fx= (qtx/fillstep-used fs) 0)
+           (not (w/qstream-tx-fin-sent (qtx/fillstep-st fs))) (all-rooms-refused fo fl (cdr ks))))))
 
 ;; abort-stream parity with Wave 13H: RESET_STREAM (4) only while bytes or FIN are unsent, STOP_SENDING (5) once.
 (def- abort-checks () -> i64

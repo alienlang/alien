@@ -1507,15 +1507,22 @@ export namespace acr_quic_wire {
     }
   }
 
-  /** Join two trees where every packet of l is numbered below every packet of r. */
+  /**
+   * Join two trees where every packet of l is numbered below every packet of r (r itself when l is empty, so the
+   * right boundary of a cut stays O(log n)).
+   */
   // local
   function snJoin2<F>(l: SentTree<F>, r: SentTree<F>): SentTree<F> {
-    const m = snMin(r);
-    if ((m === null)) {
-      return l;
-    } else {
-      return snJoin3(l, m, snDropMin(r));
+    const __xar_m = l;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SnNode")) {
+      const m = snMin(r);
+      if ((m === null)) {
+        return l;
+      } else {
+        return snJoin3(l, m, snDropMin(r));
+      }
     }
+    return r;
   }
 
   /**
