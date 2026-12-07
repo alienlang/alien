@@ -143,7 +143,14 @@
   (let ((n (xav-list-len ins)))
     (case op
       (lbl
-       (if (and (fx= n 2) (not (null (xav-i1 ins)))) "" (cat fn-name "@" (str idx) ": invalid lbl")))
+       (let ((l (xav-i1 ins)))
+         (cond
+           ((not (and (fx= n 2) (not (null l)))) (cat fn-name "@" (str idx) ": invalid lbl"))
+           ((fixnump l) "")
+           ((not (stringp l)) (cat fn-name "@" (str idx) ": invalid lbl"))
+           ((and (equal l fn-name) (or (fx= idx 0) (fx= idx 1))) "")
+           ((and (xav-a64-local-lbl-p l) (not (xav-amir-rt-reserved-lbl-p l)) (not (xav-str-contains-p l "#"))) "")
+           (t (cat fn-name "@" (str idx) ": forbidden AArch64 label definition outside local code namespaces: " l)))))
       ((movz movk movn)
        (if (and (fx= n 4) (xav-a64-reg31-p (xav-i1 ins))
                 (xav-a64-fx-p (xav-i2 ins)) (fx>= (xav-i2 ins) 0) (fx<= (xav-i2 ins) 65535)
@@ -410,7 +417,8 @@
            (equal lbl "rt_b_error")
            (equal lbl "rt_unwind_return"))))
 
-;; Check call/tail-branch target `tgt` against Tier A and Tier B (`--strict-unpriv`) runtime/module policies.
+;; Check call/tail-branch target `tgt` against Tier A (defined function entries, callable `rt_*`, or externally
+;; callable entries xav-env-ext-call-p) and Tier B (`--strict-unpriv`) runtime/module policies.
 (def xav-a64-target-policy-err (tgt (fn-entries xai-str-set) (strict-p bool) (fn-name str) (idx i64)) -> str
   (cond
     ((not (stringp tgt)) (cat fn-name "@" (str idx) ": invalid non-string external target: " (str tgt)))
@@ -423,12 +431,14 @@
        ((and strict-p (not (xav-amir-rt-strict-unpriv-p tgt)))
         (cat fn-name "@" (str idx) ": forbidden effectful runtime routine under --strict-unpriv: " tgt))
        (t "")))
-    ((and strict-p (not (has fn-entries tgt)))
-     (cat fn-name "@" (str idx) ": forbidden cross-unit call/jump under --strict-unpriv: " tgt))
+    ((has fn-entries tgt) "")
+    (strict-p (cat fn-name "@" (str idx) ": forbidden cross-unit call/jump under --strict-unpriv: " tgt))
+    ((not (xav-env-ext-call-p tgt))
+     (cat fn-name "@" (str idx) ": forbidden cross-unit call/jump to non-exported label: " tgt))
     (t "")))
 
-;; Check `adr-lbl` / `adr-lbl-add` target `lbl` against Tier B `--strict-unpriv` closure and cross-unit policies, and
-;; (both tiers) reject runtime data or internal labels other than static closures and user-callable routines (the
+;; Check `adr-lbl` / `adr-lbl-add` target `lbl` against Tier A/B closure and cross-unit policies, and (both tiers)
+;; reject runtime data, trampoline, or internal labels other than static closures and user-callable routines (the
 ;; address of a runtime cell such as `rt_sa_main_tc` would hand MIR an untracked thread-context alias).
 (def- xav-a64-adr-policy-err (lbl (fn-entries xai-str-set) (local-lbls xai-str-set) (strict-p bool)
                               (fn-name str) (idx i64)) -> str
@@ -438,15 +448,20 @@
        "" (cat fn-name "@" (str idx) ": adr-lbl references undefined local label: " (str lbl))))
     ((xav-a64-local-lbl-p lbl)
      (if (has local-lbls lbl) "" (cat fn-name "@" (str idx) ": adr-lbl references undefined local label: " lbl)))
+    ((or (xav-amir-rt-reserved-lbl-p lbl) (xav-amir-rt-tramp-code-lbl-p lbl))
+     (cat fn-name "@" (str idx) ": forbidden adr-lbl of runtime or trampoline label: " lbl))
     ((and (xav-str-starts-with-p lbl "rt_") (not (xav-str-starts-with-p lbl "rt_clo_"))
           (not (xav-str-starts-with-p lbl "rt_acr_clo_")) (not (xav-amir-rt-callable-p lbl)))
      (cat fn-name "@" (str idx) ": forbidden adr-lbl of runtime data or internal label: " lbl))
     ((and strict-p (not (xav-amir-clo-strict-unpriv-p lbl)))
      (cat fn-name "@" (str idx) ": forbidden adr-lbl of effectful builtin closure under --strict-unpriv: " lbl))
-    ((and strict-p
-          (or (xav-str-starts-with-p lbl "xfn_") (xav-str-starts-with-p lbl "std_xfn:"))
+    ((and (or (xav-amir-user-ns-p lbl "xfn_") (xav-amir-user-ns-p lbl "xfn:"))
           (not (has fn-entries lbl)))
-     (cat fn-name "@" (str idx) ": forbidden cross-unit code address under --strict-unpriv: " lbl))
+     (cond
+       (strict-p (cat fn-name "@" (str idx) ": forbidden cross-unit code address under --strict-unpriv: " lbl))
+       ((not (xav-env-ext-call-p lbl))
+        (cat fn-name "@" (str idx) ": forbidden cross-unit adr-lbl of non-exported code label: " lbl))
+       (t "")))
     (t "")))
 
 ;; Check the `adr-ldr-x` (PC-relative load) label: only static value cells (module data, `rt_val_*`) may be read, never
@@ -455,10 +470,12 @@
 (def- xav-a64-adr-ldr-policy-err (lbl (fn-entries xai-str-set) (fn-name str) (idx i64)) -> str
   (cond
     ((not (stringp lbl)) (cat fn-name "@" (str idx) ": forbidden adr-ldr-x of local code label: " (str lbl)))
-    ((or (xav-a64-local-lbl-p lbl) (has fn-entries lbl) (xav-str-starts-with-p lbl "xfn_")
-         (xav-str-starts-with-p lbl "std_xfn:") (xav-str-starts-with-p lbl "xjtbl_"))
+    ((or (xav-a64-local-lbl-p lbl) (has fn-entries lbl) (xav-amir-user-ns-p lbl "xfn_")
+         (xav-amir-user-ns-p lbl "xfn:") (xav-amir-user-ns-p lbl "xjtbl_")
+         (xav-amir-rt-tramp-code-lbl-p lbl))
      (cat fn-name "@" (str idx) ": forbidden adr-ldr-x of code or jump-table label: " lbl))
-    ((and (xav-str-starts-with-p lbl "rt_") (not (xav-str-starts-with-p lbl "rt_val_")))
+    ((or (xav-amir-rt-reserved-lbl-p lbl)
+         (and (xav-str-starts-with-p lbl "rt_") (not (xav-str-starts-with-p lbl "rt_val_"))))
      (cat fn-name "@" (str idx) ": forbidden adr-ldr-x of runtime cell: " lbl))
     (t "")))
 
@@ -1727,12 +1744,11 @@
 
 ;;; ---- A4b: Closure Provenance (Eligibility, Stack/TC Word Tracking & Indirect-Transfer Sinks) ----
 
-;; True when `lbl` names a static closure object (`rt_clo_*`, `rt_acr_clo_*`, `xclo_*`), whose tagged address `+ 4` is
-;; a real closure value.
+;; True when `lbl` names a static closure object (`rt_clo_*`, `rt_acr_clo_*`, `xclo_*` / `xclo:*` bare or behind an
+;; object prefix, xav-sclo-lbl-p), whose tagged address `+ 4` is a real closure value.
 (def- xav-a64-clo-lbl-p (lbl) -> bool
   (and (stringp lbl)
-       (or (xav-str-starts-with-p lbl "rt_clo_") (xav-str-starts-with-p lbl "rt_acr_clo_")
-           (xav-str-starts-with-p lbl "xclo_"))))
+       (or (xav-str-starts-with-p lbl "rt_clo_") (xav-str-starts-with-p lbl "rt_acr_clo_") (xav-sclo-lbl-p lbl))))
 
 ;; Return how runtime routine `lbl` receives the closure it calls after only a tag check (so a forged tag-4 word reaches
 ;; an arbitrary code address, exactly like an inline `blr`): 1 in x0 (`rt_call_clo*`), 2 as `argv[0]` of the variadic
@@ -2776,15 +2792,17 @@
         (xav-a64-collect-entries (cdr fents) (put m (car fe) t))
         (xav-a64-collect-entries (cdr fents) m)))))
 
-;; Check for duplicate function entry labels in an AArch64 MIR dump.
-(def- xav-a64-dup-entry-err (fents (seen xai-str-set)) -> (? str)
+;; Check for malformed, forbidden-namespace (xav-a64-fn-lbl-ok-p), or duplicate function entry labels in an AArch64 MIR dump.
+(def- xav-a64-dup-entry-err (fents (seen xai-str-set) (s-mode-p bool)) -> (? str)
   (if (not (pairp fents))
     nil
     (let ((fe (car fents)))
       (cond
         ((not (and (pairp fe) (stringp (car fe)))) "malformed AArch64 MIR function entry")
+        ((not (xav-a64-fn-lbl-ok-p (car fe) s-mode-p))
+         (cat "forbidden AArch64 MIR function label outside the user code namespaces: " (car fe)))
         ((has seen (car fe)) (cat "duplicate AArch64 MIR function label: " (car fe)))
-        (t (xav-a64-dup-entry-err (cdr fents) (put seen (car fe) t)))))))
+        (t (xav-a64-dup-entry-err (cdr fents) (put seen (car fe) t) s-mode-p))))))
 
 ;; Verify one AArch64 MIR function entry `(fn-lbl n-gc tot-bytes noguard insts [jtbls])`.
 (def xav-a64-verify-fn ((fent list) (fn-entries xai-str-set) (strict-p bool)) -> (values bool str i64)
@@ -2841,10 +2859,21 @@
         ((and (fx> (map-len roots) 0) (stringp (get-or roots (nth 0 (car fents)) nil)))
          (values nil (cat (nth 0 (car fents)) (get roots (nth 0 (car fents)))) nf ni))
         ((and (fx> (map-len roots) 0) (has roots (nth 0 (car fents))))
-         (values nil (cat (nth 0 (car fents)) ": root entrypoint reads x9 as its closure environment on entry, but no"
-                          " verified caller in this dump passes it one (no function that does not read x9 itself reaches it"
-                          " through direct transfers or entry addresses)")
-                 nf ni))
+         (let* ((fn (nth 0 (car fents)))
+                (rv (get roots fn)))
+           (values nil
+             (cond
+               ((xav-env-ext-entry-p fn)
+                (cat fn ": externally callable entry reads x9 as its closure environment on entry;"
+                     " another unit can enter it without a verified environment"))
+               ((eq rv 'wp-top)
+                (cat fn ": top-level function reads x9 as its closure environment on entry;"
+                     " the host enters it through its static closure record"))
+               (t
+                (cat fn ": root entrypoint reads x9 as its closure environment on entry, but no"
+                     " verified caller in this dump passes it one (no function that does not read x9 itself reaches it"
+                     " through direct transfers or entry addresses)")))
+             nf ni)))
         (t (xav-a64-verify-fns-loop (cdr fents) fn-entries strict-p roots cfgm (fx+ nf 1) (fx+ ni cnt)))))))
 
 ;; Verify a `(xa-air-a64-mir-dump <mode> <air-h> <air-l> <mir-fns>)` S-expression form.
@@ -2874,7 +2903,7 @@
                 (values nil (cat "[" mode " A64-MIR] malformed mir-fns list") (fx+ nf-h nf-l) 0 0))
                ((null mir-fns) (values t "OK" (fx+ nf-h nf-l) 0 0))
                (t
-                (let ((dup (xav-a64-dup-entry-err mir-fns (map))))
+                (let ((dup (xav-a64-dup-entry-err mir-fns (map) (and strict-p (equal mode "a64-alien-s")))))
                   (if (not (null dup))
                     (values nil (cat "[" mode " A64-MIR] " dup) (fx+ nf-h nf-l) 0 0)
                     (bind (cfgs env1 added) (xav-a64-env-cfgs mir-fns (xav-a64-collect-entries mir-fns (map)))

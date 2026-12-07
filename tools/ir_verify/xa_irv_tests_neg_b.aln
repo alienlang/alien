@@ -356,7 +356,7 @@
       (list 0 "xfn_r33_326")
       (list 18 5) (list 1 5 4) (list 20 0)
       (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 1 4 5) (list 19 5) (list 21) (list 0 9)
-      (list 70 2 0) (list 11 2 8704) (list 15 0 "xfn_other") (list 3 2 24 0) (list 71 208 2)
+      (list 70 2 0) (list 11 2 8704) (list 15 0 "xfn:other") (list 3 2 24 0) (list 71 208 2)
       (list 1 4 5) (list 19 5) (list 21))
     ;; 327. rev-1 R48 HIGH-1: `sete dl` keeps bits 8..63 of a TC base (page aligned, so the value is unchanged), which
     ;;      stays a TC pointer: no gs:[0] forgery, rbp escape or return-address overwrite
@@ -2982,4 +2982,5 @@
       (xav-air-negative-tests-r65-xpc-tc) (xav-air-negative-tests-r67-tc)
       (xav-air-negative-tests-r69-w10-ror) (xav-air-negative-tests-r71-rmw-partial)
       (xav-air-negative-tests-r73-low1-low2) (xav-air-negative-tests-r75-low2) (xav-air-neg-group-43)
-      (xav-air-neg-group-44) (xav-air-neg-group-45) (xav-air-neg-group-46) (xav-air-negative-tests-r67-tc216)) nil))
+      (xav-air-neg-group-44) (xav-air-neg-group-45) (xav-air-neg-group-46) (xav-air-neg-group-47)
+      (xav-air-negative-tests-r67-tc216)) nil))

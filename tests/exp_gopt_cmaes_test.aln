@@ -182,6 +182,76 @@
             (e/gopt-de-solve signed-zero-trap (f64-vec-make 2 -1.0) hi-sz 123 12 120 'shade 'lhs 'clip
               0.8 0.9 5 'none 0 1.0e-8 lim) 100.0 1.0e-10 120))))
 
+;; Scale-invariant 6D rotated ellipsoid at 1e-200 to guard against Powell replacement underflow.
+(def- tiny-ellip6 ((x f64-vec)) -> f64
+  (let* ((x0 (f64- (at x 0) 0.2)) (x1 (f64- (at x 1) 0.3))
+         (x2 (f64- (at x 2) 0.4)) (x3 (f64- (at x 3) 0.6))
+         (x4 (f64- (at x 4) 0.7)) (x5 (f64- (at x 5) 0.8))
+         (u0 (f64+ (f64* 0.5 x0) (f64+ (f64* 0.5 x1) (f64+ (f64* 0.5 x2) (f64* 0.5 x3)))))
+         (u1 (f64+ (f64* 0.5 x0) (f64- (f64* 0.5 x1) (f64+ (f64* 0.5 x2) (f64* 0.5 x3)))))
+         (u2 (f64+ (f64* 0.5 x0) (f64+ (f64* -0.5 x1) (f64- (f64* 0.5 x2) (f64* 0.5 x3)))))
+         (u3 (f64+ (f64* 0.5 x0) (f64+ (f64* -0.5 x1) (f64+ (f64* -0.5 x2) (f64* 0.5 x3)))))
+         (u4 (f64+ (f64* 0.6 x4) (f64* 0.8 x5))) (u5 (f64+ (f64* -0.8 x4) (f64* 0.6 x5))))
+    (f64* 1.0e-200
+      (f64+ (f64* 1.0e8 (f64* u0 u0))
+        (f64+ (f64* 1.0e6 (f64* u1 u1))
+          (f64+ (f64* 1.0e4 (f64* u2 u2))
+            (f64+ (f64* 1.0e2 (f64* u3 u3)) (f64+ (f64* 10.0 (f64* u4 u4)) (f64* u5 u5)))))))))
+
+;; Coupled 10D quadratic inside [0, 1]^10 that hits opposite walls before turning into the interior.
+(def- coupled10 ((x f64-vec)) -> f64
+  (let* ((d0 (f64- (at x 0) 0.21)) (d1 (f64- (at x 1) 0.33)) (d2 (f64- (at x 2) 0.44))
+         (d3 (f64- (at x 3) 0.55)) (d4 (f64- (at x 4) 0.66)) (d5 (f64- (at x 5) 0.77))
+         (d6 (f64- (at x 6) 0.28)) (d7 (f64- (at x 7) 0.39)) (d8 (f64- (at x 8) 0.61)) (d9 (f64- (at x 9) 0.72))
+         (s (f64+ d0 (f64+ d1 (f64+ d2 (f64+ d3 (f64+ d4 (f64+ d5 (f64+ d6 (f64+ d7 (f64+ d8 d9)))))))))))
+    (f64+ (f64* 1.0e6 (f64* s s))
+      (f64+ (f64* 1.0e5 (f64* (f64- d0 d1) (f64- d0 d1)))
+        (f64+ (f64* 1.0e4 (f64* (f64- d1 d2) (f64- d1 d2)))
+          (f64+ (f64* 1.0e3 (f64* (f64- d2 d3) (f64- d2 d3)))
+            (f64+ (f64* 1.0e2 (f64* (f64- d3 d4) (f64- d3 d4)))
+              (f64+ (f64* 50.0 (f64* (f64- d4 d5) (f64- d4 d5)))
+                (f64+ (f64* 20.0 (f64* (f64- d5 d6) (f64- d5 d6)))
+                  (f64+ (f64* 10.0 (f64* (f64- d6 d7) (f64- d6 d7)))
+                    (f64+ (f64* 5.0 (f64* (f64- d7 d8) (f64- d7 d8)))
+                          (f64* (f64- d8 d9) (f64- d8 d9)))))))))))))
+
+;; 1D objective with a 1e305 outlier plateau and a 1e-30 valley to verify DIRECT hull precision.
+(def- spike-1d ((x f64-vec)) -> f64
+  (let ((a (at x 0)))
+    (if (and (g/gopt-ge? a 0.10) (g/gopt-le? a 0.15))
+      (let ((d (f64- a 0.1234567))) (f64* 1.0e-30 (f64* d d)))
+      1.0e305)))
+
+;; Unit-scale 1D ramp paired with its 1.7e308 twin to verify cross-multiplied Lipschitz scale invariance.
+(def- ramp-unit ((x f64-vec)) -> f64 (f64- (f64* 2.0 (at x 0)) 1.0))
+
+;; Unit-scale 1D trough with negative plateau paired with its 1.7e308 twin to pin the 1/32 overflow factor.
+(def- trough-unit ((x f64-vec)) -> f64
+  (let ((a (at x 0)))
+    (if (and (g/gopt-ge? a 0.11) (g/gopt-le? a 0.14))
+      (let ((u (f64- a 0.12345))) (f64- (f64* 2000.0 (f64* u u)) 1.0))
+      -0.29411764705882354)))
+
+;; Verify DIRECT scale invariance: f(x) and scale * f(x) must select the exact same minimizer and eval count.
+(def- direct-scale-oracle ((name str) (unit g/GoptObjective) (scale f64) (eps f64) (k i64)
+                           (target f64) (tol f64)) -> (pair bool str)
+  (let* ((lo (f64-vec-make 1 0.0)) (hi (f64-vec-make 1 1.0)) (lim (g/gopt-default-limits))
+         (huge (lambda ((x f64-vec)) -> f64 (f64* scale (funcall unit x))))
+         (r0 (d/gopt-direct-solve unit lo hi 'direct eps k k lim))
+         (r1 (d/gopt-direct-solve huge lo hi 'direct eps k k lim)))
+    (match r0
+      ((r/Err why) (cons nil (cat name " UNIT_ERR " why)))
+      ((r/Ok q0)
+       (match r1
+         ((r/Err why) (cons nil (cat name " ERR " why)))
+         ((r/Ok q1)
+          (let* ((x0 (at q0 0)) (x1 (at q1 0)) (v1 (at q1 1)) (used1 (at q1 2))
+                 (err1 (g/gopt-abs (f64- v1 target)))
+                 (ok (and (g/gopt-finite? v1) (f64= (funcall huge x1) v1) (f64< err1 tol)
+                          (g/gopt-bounded? used1 1 k) (f64= (at x0 0) (at x1 0)) (equal (at q0 2) used1))))
+            (cons ok (cat name " " (if ok "ok" "FAIL") " value=" (str v1) " calls=" (str used1)
+                       " reason=" (str (at q1 3)) " raw=" (str (f64->bits v1)) (bits x1 0 ""))))))))))
+
 ;; Exercise each local algorithm with the same starting point and independent minimum.
 (def- local-cases () -> (list (pair bool str))
   (let* ((lo (f64-vec-make 4 -6.0)) (hi (f64-vec-make 4 6.0)) (x (valley-start 4))
@@ -189,7 +259,13 @@
     (list (oracle "nelder-mead-rosenbrock" rosen (e/gopt-nelder-mead rosen x lo hi 0.04 1.0e-13 20000 lim) 0.0 1.0e-11 20000)
           (oracle "nelder-mead-quartic" quartic (e/gopt-nelder-mead quartic y lo hi 0.04 1.0e-13 20000 lim) 0.0 1.0e-11 20000)
           (oracle "powell-rosenbrock" rosen (e/gopt-powell rosen x lo hi 1.0e-14 35000 lim) 0.0 1.0e-11 35000)
-          (oracle "powell-quartic" quartic (e/gopt-powell quartic y lo hi 1.0e-14 35000 lim) 0.0 1.0e-11 35000))))
+          (oracle "powell-quartic" quartic (e/gopt-powell quartic y lo hi 1.0e-14 35000 lim) 0.0 1.0e-11 35000)
+          (oracle "powell-tiny-scale" tiny-ellip6
+            (e/gopt-powell tiny-ellip6 (f64-vec-make 6 0.9) (f64-vec-make 6 0.0) (f64-vec-make 6 1.0) 1.0e-12 20000 lim)
+            0.0 1.0e-220 20000)
+          (oracle "powell-box-escape" coupled10
+            (e/gopt-powell coupled10 (f64-vec-make 10 0.9) (f64-vec-make 10 0.0) (f64-vec-make 10 1.0) 1.0e-12 20000 lim)
+            0.0 1.0 20000))))
 
 ;; Each Branin basin has its own disjoint x interval; only the first also runs on the full box.
 (def- direct-case ((name str) (obj g/GoptObjective) (lo f64-vec) (hi f64-vec) (mode sym) (value f64) (tol f64) (k i64)) -> (pair bool str)
@@ -208,7 +284,12 @@
         (direct-case "direct-six-hump-camel" camel (put (f64-vec-make 2 -2.0) 0 -3.0) (put (f64-vec-make 2 2.0) 0 3.0)
           'direct-l -1.031628453489877 1.0e-9 16000)
         (direct-case "direct-goldstein-price" goldstein (f64-vec-make 2 -2.0) (f64-vec-make 2 2.0) 'direct-l 3.0 1.0e-8 16000)
-        (direct-case "direct-hartmann3" hart3 (f64-vec-make 3 0.0) (f64-vec-make 3 1.0) 'direct-l -3.86277978733266 1.0e-8 20000)))
+        (direct-case "direct-hartmann3" hart3 (f64-vec-make 3 0.0) (f64-vec-make 3 1.0) 'direct-l -3.86277978733266 1.0e-8 20000)
+        (oracle "direct-outlier-spike" spike-1d
+          (d/gopt-direct-solve spike-1d (f64-vec-make 1 0.0) (f64-vec-make 1 1.0) 'direct 1.0e-4 200 200 (g/gopt-default-limits))
+          0.0 1.0e-39 200)
+        (direct-scale-oracle "direct-extreme-lipschitz-scale" ramp-unit 1.7e308 1.0e-4 301 -1.7e308 1.0e304)
+        (direct-scale-oracle "direct-extreme-factor-scale" trough-unit 1.7e308 0.2 151 -1.7e308 2.0e305)))
 
 ;; Parameter pins are independent of optimization quality and catch off-by-one default populations.
 (def- params () -> bool
