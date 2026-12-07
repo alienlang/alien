@@ -9,6 +9,13 @@
   ;; Narrows an erased reader value only after validating its representation.
   (def- (narrow a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y))
 
+  ;; Inline finite test; calling the exported b/finite? would box its f64 argument on every lane (inline).
+  (defmacro fin? (x) `(let ((x# ,x)) (f64= (f64- x# x#) 0.0)))
+
+  ;; True when every lane of v is finite; an unboxed local copy of b/finite-vector? for per-draw checks.
+  (def- fin-vec? ((v f64-vec) (i i64) (n i64)) -> bool
+    (cond ((fx= i n) t) ((fin? (f64-vec-ref v i)) (fin-vec? v (fx+ i 1) n)) (t nil)))
+
   ;; Stores the Monte Carlo count per update and the optimizer's scale parameters.
   (struct AdviOptions (steps int) (samples int) (rate f64) (initial-scale f64) (optimizer sym))
   ;; Returns mean, per-coordinate stddev, row-major covariance (empty for mean field), and ELBO history.
@@ -68,10 +75,8 @@
     (if (fx= i (layout-n l)) out
       (scales! x l (fx+ i 1) (f64-vec-set out i (m/exp (f64-vec-ref x (diagonal l i)))))))
 
-  ;; Draws standard-normal noise in deterministic coordinate order.
-  (def- noise! ((s rng/PropRng) (i i64) (n i64) (out !f64-vec)) -> (pair f64-vec rng/PropRng)
-    (if (fx= i n) (cons out s)
-      (noise! (rng/rng-next (rng/rng-next s)) (fx+ i 1) n (f64-vec-set out i (b/normal s)))))
+  ;; Draws standard-normal noise in deterministic coordinate order (two RNG words per coordinate).
+  (def- noise ((s rng/PropRng) (n i64)) -> (pair f64-vec rng/PropRng) (b/normal-vec s n))
 
   ;; Computes the strictly lower part of one Cholesky row times the noise.
   (def- lower-dot ((x f64-vec) (eps f64-vec) (base i64) (j i64) (i i64) (acc f64)) -> f64
@@ -116,18 +121,19 @@
   (def- estimate! ((target b/GaussianTarget) (l Layout) (x f64-vec) (sd f64-vec) (s rng/PropRng)
                     (eps f64-vec) (i i64) (end i64) (weight f64) (elbo f64) (out !f64-vec)) -> (r/Result Estimate str)
     (if (fx= i end)
-      (let ((z (entropy! x l 0 (f64+ elbo (f64* 1.4189385332046727 (f64 (layout-n l)))) out s)))
-        (if (and (b/finite? (estimate-elbo z)) (b/finite-vector? (estimate-grad z))) (r/Ok z)
+      (let* ((z (entropy! x l 0 (f64+ elbo (f64* 1.4189385332046727 (f64 (layout-n l)))) out s))
+             (zg (estimate-grad z)))
+        (if (and (fin? (estimate-elbo z)) (fin-vec? zg 0 (len zg))) (r/Ok z)
           (r/Err "advi: nonfinite ELBO or pathwise gradient")))
       (let* ((n (layout-n l)) (pos (fx= (fxmod i 2) 0)) (sign (if pos 1.0 -1.0))
-             (noise (if pos (noise! s 0 n (f64-vec-make n 0.0)) (cons eps s)))
+             (noise (if pos (noise s n) (cons eps s)))
              (z (reparam! x sd (car noise) l 0 sign (f64-vec-make n 0.0))))
-        (if (not (b/finite-vector? z)) (r/Err "advi: nonfinite reparameterized draw")
-          (let ((y (funcall target z)))
-            (if (not (and (b/finite? (car y)) (fx= (len (cdr y)) n) (b/finite-vector? (cdr y))))
+        (if (not (fin-vec? z 0 n)) (r/Err "advi: nonfinite reparameterized draw")
+          (let* ((y (funcall target z)) (lp (car y)) (g (cdr y)))
+            (if (not (and (fin? lp) (fx= (len g) n) (fin-vec? g 0 n)))
               (r/Err "advi: nonfinite target or invalid gradient")
-              (estimate! target l x sd (cdr noise) (car noise) (fx+ i 1) end weight (f64+ elbo (f64* weight (car y)))
-                (gradient! (cdr y) sd (car noise) l 0 sign weight out))))))))
+              (estimate! target l x sd (cdr noise) (car noise) (fx+ i 1) end weight (f64+ elbo (f64* weight lp))
+                (gradient! g sd (car noise) l 0 sign weight out))))))))
 
   ;; Advances one step of Adam (bias corrected) or uncentered RMSProp, rejecting overflows.
   (def- update! ((l Layout) (st State) (g f64-vec) (c1 f64) (c2 f64) (i i64) (row i64)
@@ -140,9 +146,9 @@
              (h (if adam (f64/ u (f64- 1.0 c1)) u)) (z (if adam (f64/ v (f64- 1.0 c2)) v))
              (y (f64+ (f64-vec-ref (state-x st) i) (f64* (layout-rate l) (f64/ h (f64+ (f64sqrt z) 1e-8)))))
              (diag (and (fx< row (layout-n l)) (fx= i (diagonal l row)))))
-        (if (not (and (b/finite? u) (b/finite? z) (b/finite? y))) (r/Err "advi: optimizer arithmetic overflow")
+        (if (not (and (fin? u) (fin? z) (fin? y))) (r/Err "advi: optimizer arithmetic overflow")
           (update! l st g c1 c2 (fx+ i 1) (if diag (fx+ row 1) row)
-            (f64-vec-set x i (if diag (b/clamp y -30.0 30.0) y))
+            (f64-vec-set x i (if diag (cond ((f64< y -30.0) -30.0) ((f64> y 30.0) 30.0) (t y)) y))
             (f64-vec-set m1 i u) (f64-vec-set m2 i v))))))
 
   ;; Reads a Cholesky cell on or below the diagonal using its decoded scale.
@@ -159,7 +165,7 @@
     (if (fx= i end) (r/Ok out)
       (let* ((n (layout-n l)) (a (fx/ i n)) (z (fxmod i n))
              (c (cov-dot x sd l a z 0 (fx+ 1 (if (fx< a z) a z)) 0.0)))
-        (if (not (b/finite? c)) (r/Err "advi: nonfinite covariance")
+        (if (not (fin? c)) (r/Err "advi: nonfinite covariance")
           (covariance! x sd l (fx+ i 1) end (f64-vec-set out i c))))))
 
   ;; Reads means or covariance-derived marginal deviations out of the fitted buffers.
@@ -199,7 +205,7 @@
       (let* (((o AdviOptions) (narrow opts)) (n (len mu)) (steps (b/as-fix (advioptions-steps o)))
              (samples (b/as-fix (advioptions-samples o)))
              (p (fx+ n (if full (fx/ (fx* n (fx+ n 1)) 2) n))))
-        (if (not (and (layout-fits? n p steps samples full (narrow limits)) (b/finite-vector? mu)))
+        (if (not (and (layout-fits? n p steps samples full (narrow limits)) (fin-vec? mu 0 n)))
           (r/Err "advi: nonfinite mean or dimension/work exceeds limit")
           (let* ((l (make-Layout n p full (advioptions-rate o) (eq (advioptions-optimizer o) 'adam)))
                  (x (start! mu (m/log (advioptions-initial-scale o)) l 0 (f64-vec-make p 0.0)))
