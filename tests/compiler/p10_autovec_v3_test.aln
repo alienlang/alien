@@ -94,6 +94,8 @@
     "  (if (fx< i n) (let ((x (f64-vec-ref a i))) (f64-max-r a (fx+ i 1) n (if (f64> x acc) x acc))) acc))\n"
     "(def- f64-min-af ((a f64-vec) (i i64) (n i64) (acc f64)) -> f64\n"
     "  (if (fx< i n) (let ((x (f64-vec-ref a i))) (f64-min-af a (fx+ i 1) n (if (f64< acc x) acc x))) acc))\n"
+    "(def- f32-min-af ((a f32-vec) (i i64) (n i64) (acc f64)) -> f64\n"
+    "  (if (fx< i n) (let ((x (f32-vec-ref a i))) (f32-min-af a (fx+ i 1) n (if (f64< acc x) acc x))) acc))\n"
     "(def- f32-min-r ((a f32-vec) (i i64) (n i64) (acc f64)) -> f64\n"
     "  (if (fx< i n) (let ((x (f32-vec-ref a i))) (f32-min-r a (fx+ i 1) n (if (f64< x acc) x acc))) acc))\n"
     "(def- f32-max-r ((a f32-vec) (i i64) (n i64) (acc f64)) -> f64\n"
@@ -133,6 +135,12 @@
     "         (v4 (f64-vec-set (f64-vec-set (f64-vec-make 8 -2.0) 1 pz) 2 nz))\n"
     "         (s1 (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make 8 2.0) 1 nz) 2 pz) 5 nan))\n"
     "         (s2 (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make 8 2.0) 1 pz) 2 nz) 5 nan))\n"
+    "         (af64 (f64-vec-from-list (list -5.0 nan 5.0 6.0 7.0 8.0 9.0 10.0)))\n"
+    "         (af32 (f32-vec-from-list (list -5.0 nan 5.0 6.0 7.0 8.0 9.0 10.0)))\n"
+    "         (sx-a (f32-vec-make 8 1.000244140625))\n"
+    "         (sx-b (f32-vec-make 8 -1.0))\n"
+    "         ((sx-d !f32-vec) (f32-vec-make 8 0.0))\n"
+    "         (sx-r (f32-saxpy sx-d sx-a sx-b 1.000244140625 0 8))\n"
     "         ((dm !f64-vec) (f64-vec-make 8 0.0))\n"
     "         ((sm !f32-vec) (f32-vec-make 8 0.0))\n"
     "         (rm (f64-min-m dm v1 v2 0 8))\n"
@@ -140,6 +148,8 @@
     "    (str (list\n"
     "      (f64->bits (f64-min-r v1 0 8 1.0)) (f64->bits (f64-min-r v2 0 8 1.0))\n"
     "      (f64->bits (f64-min-r v1 0 8 nan)) (f64->bits (f64-min-af v1 0 8 1.0))\n"
+    "      (f64->bits (f64-min-af af64 0 8 1.0)) (f64->bits (f32-min-af af32 0 8 1.0))\n"
+    "      (f64->bits (f32-vec-ref sx-r 0))\n"
     "      (f64->bits (f64-max-r v3 0 8 -1.0)) (f64->bits (f64-max-r v4 0 8 -1.0))\n"
     "      (f64->bits (f32-min-r s1 0 8 1.0)) (f64->bits (f32-min-r s2 0 8 1.0))\n"
     "      (f64->bits (f32-max-r s1 0 8 -5.0))\n"
@@ -200,6 +210,13 @@
     (print (cat (if ok "[PASS] ir: " "[FAIL] ir: ") lbl))
     (if ok 0 1)))
 
+;; Checks that `needle` does NOT appear in function `fnm` and prints PASS/FAIL.
+(def- chk-ir-absent ((air str) (fnm str) (needle str) (lbl str)) -> i64 !io
+  (let* ((body (extract-fn air fnm))
+         (ok (and (fx> (len body) 0) (fx< (string-find body needle 0) 0))))
+    (print (cat (if ok "[PASS] ir: " "[FAIL] ir: ") lbl))
+    (if ok 0 1)))
+
 ;; Runs all IR vectorization assertions on the -O2 AIR-L dump.
 (def- check-ir-all ((air str)) -> i64 !io
   (let* ((specs (list
@@ -208,7 +225,6 @@
            (list "f32-mul" "(v f32 4)" "f32-mul v4f32")
            (list "f32-min-m" "(v.min " "f32-min-m v4f32")
            (list "f32-max-m" "(v.max " "f32-max-m v4f32")
-           (list "f32-saxpy" "(v.mul " "f32-saxpy v4f32")
            (list "f32-scale" "(v.broadcast (type (v f32 4))" "f32-scale v4f32")
            (list "f32-shift" "(v.broadcast (type (v f32 4))" "f32-shift v4f32")
            (list "f64-daxpy" "(v.mul " "f64-daxpy v2f64")
@@ -235,7 +251,10 @@
            (list "f64-max-r" "(v.max " "f64-max-r v2f64")
            (list "f32-min-r" "(v.min " "f32-min-r v4f32")
            (list "f32-max-r" "(v.max " "f32-max-r v4f32"))))
-    (check-ir-loop air specs 0)))
+    (fx+ (check-ir-loop air specs 0)
+      (fx+ (chk-ir-absent air "f32-saxpy" "(v.mul " "f32-saxpy scalar (bit-exact rounding)")
+        (fx+ (chk-ir-absent air "f64-min-af" "(v.min " "f64-min-af scalar (acc-first NaN)")
+          (chk-ir-absent air "f32-min-af" "(v.min " "f32-min-af scalar (acc-first NaN)"))))))
 
 ;; Iterates over IR check specs, skipping any entry with an empty label.
 (def- check-ir-loop ((air str) (specs list) (fails i64)) -> i64 !io
