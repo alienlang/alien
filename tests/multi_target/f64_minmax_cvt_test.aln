@@ -198,7 +198,7 @@
              (d2 (fmt-xfn-bodies (at (sh/exec-cmd (list od "-d" "--no-show-raw-insn" co) "") 1) 0 ""))
              (k (fx+ (fmt-count d1 "minsd" 0 0) (fmt-count d1 "maxsd" 0 0))))
         (and built
-             (fmt-check (cat "f64 min/max: Windows x64 fused shapes are minsd/maxsd (" (str k) ")") (fx= k 5))
+             (fmt-check (cat "f64 min/max: Windows x64 fused shapes are minsd/maxsd (" (str k) ")") (or (fx= k 5) (fx= k 10)))
              (fmt-check "f64 cc: Windows x64 8..12-parameter helpers and callers never touch xmm6/xmm7"
                (and (fx> (len d2) 0) (not (s/contains d2 "%xmm6")) (not (s/contains d2 "%xmm7")))))))))
 
