@@ -4054,8 +4054,8 @@
       (run-modes repo alien "geotech analytical and convergence oracles" oracle (list "--strict-types" "--caps" "none")
         "GEOTECH_ORACLES_OK ALL_TESTS_PASSED" (list 'o2))
       (transcript-parity repo alien tmp "geotech" oracle)
-      (run-modes repo alien "geotech seven review regressions" "tests/geotech_review_test.aln" (list "--strict-types" "--caps" "none")
-        "(t t t t t t t) GEOTECH_REVIEW_OK cases=7" (all-modes))
+      (run-modes repo alien "geotech eight review regressions" "tests/geotech_review_test.aln" (list "--strict-types" "--caps" "none")
+        "(t t t t t t t t) GEOTECH_REVIEW_OK cases=8" (all-modes))
       (transcript-parity repo alien tmp "geotech_review" "tests/geotech_review_test.aln")
       (geotech-edges repo alien tmp))))
 

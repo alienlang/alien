@@ -202,19 +202,29 @@
            (end-rhs (if (fx> s2 n2) (trim-nz a src n2 s2) n2)))
       (eliminate a s2 n k2 (fx+ k 1) (fx+ src s2) src j0 end-mat n2 end-rhs sc (f64/ u d) (f64/ v d))))
 
-  ;; Selects the largest resolved pivot row and packs (last_nz << 16) | best_row, or -1 if singular.
+  ;; Selects the largest resolved pivot row and packs (last_nz << 16) | best_row, or -1 if singular or nonfinite.
   (def- pivot-row-nz ((a &f64-vec) (scales &f64-vec) (s2 i64) (n i64) (k2 i64) (i i64)
                       (best i64) (last-nz i64) (mx f64)) -> i64
-    (if (fx>= i n) (if (fx< best 0) -1 (fx+ (fxshl last-nz 16) best))
-      (let ((x (pivot-size a (fx+ (fx* i s2) k2))))
-        (if (f64> x 0.0)
-          (if (f64> x mx)
-            (let ((sc (f64-vec-ref scales i)))
-              (if (and (finite? x) (f64> sc 0.0) (f64> (f64/ x sc) 1.0e-13))
-                (pivot-row-nz a scales s2 n k2 (fx+ i 1) i i x)
-                (pivot-row-nz a scales s2 n k2 (fx+ i 1) best i mx)))
-            (pivot-row-nz a scales s2 n k2 (fx+ i 1) best i mx))
-          (pivot-row-nz a scales s2 n k2 (fx+ i 1) best last-nz mx)))))
+    (if (fx>= i n)
+      (if (fx< best 0) -1 (fx+ (fxshl last-nz 16) best))
+      (let* ((p (fx+ (fx* i s2) k2))
+             (ar (f64-vec-ref a p))
+             (ai (f64-vec-ref a (fx+ p 1)))
+             (x (maxf (absf ar) (absf ai))))
+        (cond
+          ((f64> x 0.0)
+           (cond
+             ((not (f64= ar ar)) -1)
+             ((f64> x mx)
+              (if (not (finite? x)) -1
+                (let ((sc (f64-vec-ref scales i)))
+                  (if (and (f64> sc 0.0) (f64> (f64/ x sc) 1.0e-13))
+                    (pivot-row-nz a scales s2 n k2 (fx+ i 1) i i x)
+                    (pivot-row-nz a scales s2 n k2 (fx+ i 1) best i mx)))))
+             (t (pivot-row-nz a scales s2 n k2 (fx+ i 1) best i mx))))
+          ((and (f64= ar 0.0) (f64= ai 0.0))
+           (pivot-row-nz a scales s2 n k2 (fx+ i 1) best last-nz mx))
+          (t -1)))))
 
   ;; Tracks the same row permutation for its original scale and its augmented coefficients.
   (def- swap-scales ((a !f64-vec) (i i64) (j i64)) -> !f64-vec

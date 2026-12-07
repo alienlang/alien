@@ -175,7 +175,7 @@
                     (c0 (f64+ (sq da) (sq db))) (det (f64- (f64* j11 j22) (sq j12))))
                (cond
                  ((not (and (finite-m c0) (f64> j11 0.0) (f64> j22 0.0) (f64> det 0.0) (finite-m det))) (r/None))
-                 ((f64<= c0 (f64* 5.0e-32 (f64+ 1.0 s)))
+                 ((f64<= c0 (f64* 5.0e-32 s))
                   (rays-newton cam xy (fx+ i 2) end 0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 1.0 0 0
                     (f64-vec-set (f64-vec-set out i u0) (fx+ i 1) w0)))
                  (t
@@ -203,7 +203,7 @@
               (j22 (f64+ (f64+ rad (f64* rad2 yy)) (f64+ (f64* 3.0 (f64* a ny)) (f64* b nx))))
               (nc (f64+ (sq qa) (sq qb))) (det (f64- (f64* j11 j22) (sq j12))))
          (if (and (f64< nc cost) (f64> j11 0.0) (f64> j22 0.0) (f64> det 0.0) (finite-m det))
-           (if (f64<= nc (f64* 5.0e-32 (f64+ 1.0 (f64+ (sq u) (sq w)))))
+           (if (f64<= nc (f64* 5.0e-32 (f64+ (sq u) (sq w))))
              (rays-newton cam xy (fx+ i 2) end 0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 1.0 0 0
                (f64-vec-set (f64-vec-set out i nx) (fx+ i 1) ny))
              (let ((nl (fx- left 1)))
@@ -248,10 +248,14 @@
 
   ;; A steep forward polynomial can round off before its inverse stops being accurate.
   (def- rounded-inverse? ((u f64) (w f64) (x f64) (y f64) (dx f64) (dy f64) (cost f64)) -> bool
-    (let ((step (f64+ (sq dx) (sq dy))))
+    (let ((step (f64+ (sq dx) (sq dy)))
+          (sxy (f64+ (sq x) (sq y)))
+          (suw (f64+ (sq u) (sq w))))
       (and (finite-m step)
-        (f64<= step (f64* 1.0e-28 (f64+ 1.0 (f64+ (sq x) (sq y)))))
-        (f64<= cost (f64* 1.0e-24 (f64+ 1.0 (f64+ (sq u) (sq w))))))))
+        (or (f64<= step (f64* 1.0e-28 sxy))
+            (f64<= (f64+ (absf-m dx) (absf-m dy)) (f64* 1.0e-14 (f64+ (absf-m x) (absf-m y)))))
+        (or (f64<= cost (f64* 1.0e-24 suw))
+            (f64<= (f64sqrt cost) (f64* 1.0e-12 (f64+ (absf-m u) (absf-m w))))))))
 
   ;; Inverts distortion on the positive-definite branch with zero heap allocations.
   (def- undistort-loop ((k MvgCamera) (u f64) (w f64) (x f64) (y f64) (left i64)) -> (values bool f64 f64)
@@ -260,7 +264,7 @@
              (det (f64- (f64* j11 j22) (sq j12))))
         (cond
           ((not (and (finite-m cost) (positive-jacobian? j11 j22 det))) (values nil 0.0 0.0))
-          ((f64<= cost (f64* 5.0e-32 (f64+ 1.0 (f64+ (sq u) (sq w))))) (values t x y))
+          ((f64<= cost (f64* 5.0e-32 (f64+ (sq u) (sq w)))) (values t x y))
           (t (backtrack k u w x y (f64/ (f64- (f64* j22 dx) (f64* j12 dy)) det)
                (f64/ (f64- (f64* j11 dy) (f64* j12 dx)) det) cost 1.0 (if (fx= left 0) 0 12) left))))))
 
