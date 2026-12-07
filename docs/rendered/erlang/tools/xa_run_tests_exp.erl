@@ -12,6 +12,8 @@
 % -spec xrt_fmt_check_bench_files() -> list(string()).
 xrt_fmt_check_bench_files() ->
     [
+        "bench/flight_dyn/alien_arm.aln",
+        "bench/flight_dyn/run.aln",
         "bench/mat_constit/alien_arm.aln",
         "bench/mat_constit/run.aln",
         "bench/vib_rotor/alien_arm.aln",
@@ -262,6 +264,9 @@ xrt_fmt_check_bench_files() ->
 % -spec xrt_fmt_check_test_files_a() -> list(any()).
 xrt_fmt_check_test_files_a() ->
     [
+        "tests/exp_flight_dyn_test.aln",
+        "tests/exp_flight_dyn_edge_test.aln",
+        "tests/exp_flight_dyn_review_test.aln",
         "tests/exp_mat_constit_test.aln",
         "tests/exp_mat_constit_edge_test.aln",
         "tests/exp_vib_rotor_test.aln",
@@ -806,6 +811,7 @@ xrt_wave1_exp_jobs_a() ->
 % -spec xrt_wave1_exp_jobs_b() -> list(xrtexpjobspec()).
 xrt_wave1_exp_jobs_b() ->
     [
+        pkg_job("exp-flight-dyn-test", ["flight_dyn"]),
         pkg_job("exp-vib-rotor-test", ["vib_rotor"]),
         pkg_job("exp-heat-transfer-test", ["heat_transfer"]),
         pkg_job("exp-echem-battery-test", ["echem_battery"]),
