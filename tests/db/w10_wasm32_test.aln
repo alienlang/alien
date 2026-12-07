@@ -117,7 +117,15 @@
     "  chk('bounds_sum', e.alndb_wasm_sum_ge(10n, 0n, 0n), -1n);\n"
     "  chk('bounds_hnsw', e.alndb_wasm_hnsw_query(0n, 32n, 1n, 1n), -1n);\n"
     "  chk('bounds_fts', e.alndb_wasm_fts_verify(100n), 0n);\n"
+    "  chk('bounds_fts_hi', e.alndb_wasm_fts_verify(50001n), 0n);\n"
     "  chk('bounds_react', e.alndb_wasm_reactive_bench(0n, 10n, 0n), -1n);\n"
+    "  chk('ping_big_no_wrap', e.alndb_wasm_ping(1000000000000000n), 13n);\n"
+    "  chk('hnsw_recall_k_gt_n', e.alndb_wasm_hnsw_recall_bps(5n, 8n, 2n, 10n), 10000n);\n"
+    "  chk('hnsw_nq_upper_cap', e.alndb_wasm_hnsw_recall_bps(5n, 8n, 10001n, 2n), -1n);\n"
+    "  chk('pk_batch_upper_cap', e.alndb_wasm_pk_batch(10n, 1000001n), -1n);\n"
+    "  chk('idx_batch_upper_cap', e.alndb_wasm_idx_batch(10n, 200001n), -1n);\n"
+    "  chk('sum_ge_upper_cap', e.alndb_wasm_sum_ge(10n, 0n, 10001n), -1n);\n"
+    "  chk('reactive_upper_cap', e.alndb_wasm_reactive_bench(10n, 100001n, 0n), -1n);\n"
     "  console.log('WASM32_VERIFY_OK recall_bps=' + recall + ' bytes=' + bytes.length);\n"
     "}).catch(err => { console.error(err); process.exit(1); });\n"))
 
