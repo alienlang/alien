@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 104 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 133 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -3665,6 +3665,908 @@ pub fn xa_be_x64_loop_layout(xs: Val, ref_: Val, cold_first: Val, has51_p: Val, 
         dup
     } else {
         cons(xa_be_x64_dup_ret_jumps(head(dup), rets, cold_first, None, None), tail(dup))
+    }
+}
+
+/// Bitmask of callee-saved GPRs (`rbx=3, r12..r15`) written by `ins`, or `61448` (all five) for unlisted ops.
+/// Returning direct calls (op 9) preserve `saved-cs` in uncounted frames (`r12`/`r13` only enter `saved-cs` in NHR).
+// local
+fn xa_be_x64_fcs_write_cs_mask(ins: Val) -> Val {
+    let op = head(ins);
+    match op {
+        0 | 3 | 5 | 6 | 7 | 8 | 9 | 10 | 13 | 17 | 18 | 20 | 21 | 22 | 28 | 39 | 41 | 43 | 45 | 50 | 51 | 52 | 63 | 64 | 65 | 66 | 71 | 75 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 136 | 142 | 144 | 150 | 151 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 178 | 179 | 180 | 181 | 184 | 185 | 186 | 188 | 190 | 191 | 192 | 193 | 194 | 195 | 196 | 197 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 => {
+            0
+        }
+        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 19 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 139 | 141 | 143 | 148 | 163 | 177 | 183 | 187 | 189 => {
+            let r = nth(1, ins);
+            if ((r == 3) || (r == 12) || (r == 13) || (r == 14) || (r == 15)) {
+                al_wrap((1 << (r & 63)))
+            } else {
+                0
+            }
+        }
+        76 | 140 | 145 => {
+            let r = nth(2, ins);
+            if ((r == 3) || (r == 12) || (r == 13) || (r == 14) || (r == 15)) {
+                al_wrap((1 << (r & 63)))
+            } else {
+                0
+            }
+        }
+        72 | 73 | 74 => {
+            let r = nth(3, ins);
+            if ((r == 3) || (r == 12) || (r == 13) || (r == 14) || (r == 15)) {
+                al_wrap((1 << (r & 63)))
+            } else {
+                0
+            }
+        }
+        _ => {
+            61448
+        }
+    }
+}
+
+/// Skip leading entry labels and match canonical uncounted prologue; returns `(list rev-prefix saves tail)` or nil.
+pub fn xa_be_x64_fcs_split_pro(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if (head(head(xs)) == 0) {
+        xa_be_x64_fcs_split_pro(tail(xs), cons(head(xs), acc))
+    } else if ((head(xs) == vec![18, 5]) &&
+        pairp(tail(xs)) &&
+        (head(tail(xs)) == vec![1, 5, 4]) &&
+        pairp(tail(tail(xs))) &&
+        pairp(head(tail(tail(xs)))) &&
+        (head(head(tail(tail(xs)))) == 20)) {
+        let a1 = cons(head(tail(tail(xs))), cons(head(tail(xs)), cons(head(xs), acc)));
+        let r0 = tail(tail(tail(xs)));
+        let has_sub = (pairp(r0) && (pairp(head(r0)) && ((head(head(r0)) == 12) && (nth(1, head(r0)) == 4))));
+        let a2 = (if al_truthy(&(has_sub)) { cons(head(r0), a1) } else { a1 });
+        let r1 = (if al_truthy(&(has_sub)) { tail(r0) } else { r0 });
+        xa_be_x64_fcs_match_saves(r1, HashMap::new(), None, a2)
+    } else {
+        None
+    }
+}
+
+/// Match consecutive callee-saved prologue stores `(3 5 off cs)` into `(list rev-prefix saves tail)`.
+// local
+fn xa_be_x64_fcs_match_saves(xs: Val, seen: Val, saves: Val, acc: Val) -> Val {
+    if (pairp(xs) &&
+        pairp(head(xs)) &&
+        (head(head(xs)) == 3) &&
+        (nth(1, head(xs)) == 5) &&
+        (nth(2, head(xs)) < -8) &&
+        al_truthy(&({
+            let r = nth(3, head(xs));
+            (
+                ((r == 3) || ((r == 12) || ((r == 13) || ((r == 14) || (r == 15))))) &&
+                (!seen.contains_key(r))
+            )
+        }))) {
+        let off = nth(2, head(xs));
+        let r = nth(3, head(xs));
+        xa_be_x64_fcs_match_saves(tail(xs), map_put(seen, r, true), cons(cons(off, r), saves), cons(head(xs), acc))
+    } else if saves.is_none() {
+        None
+    } else {
+        vec![acc, reverse(saves), xs]
+    }
+}
+
+/// Walk consecutive entry `(3 5 off src)` spills, `(1 dst src)` moves, and unreferenced entry labels recording origins
+/// and chronological `cs-ord` (so duplicate coalescing always keeps the earliest-defined callee-saved register).
+// local
+fn xa_be_x64_fcs_scan_entry(xs: Val, ref_lbls: Val, saved_cs: Val, saved_offs: Val, safe_min: Val, val_m: Val, slot_m: Val, cs_m: Val, cs_ord: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        vec![acc, slot_m, cs_m, xs, reverse(cs_ord)]
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if ((op == 0) && (!(ref_lbls.contains_key(nth(1, ins))))) {
+            xa_be_x64_fcs_scan_entry(tail(xs), ref_lbls, saved_cs, saved_offs, safe_min, val_m, slot_m, cs_m, cs_ord, cons(ins, acc))
+        } else if ((op == 3) &&
+            (nth(1, ins) == 5) &&
+            (nth(2, ins) < -8) &&
+            (nth(2, ins) >= safe_min) &&
+            (!(saved_offs.contains_key(nth(2, ins)))) &&
+            (!(nth(3, ins) == 4)) &&
+            (!(nth(3, ins) == 5))) {
+            let off = nth(2, ins);
+            let src = nth(3, ins);
+            let orig = (if val_m.contains_key(src) { val_m.get(src) } else { src });
+            let sm1 = map_put(slot_m, off, (if slot_m.contains_key(off) { -1 } else { orig }));
+            xa_be_x64_fcs_scan_entry(tail(xs), ref_lbls, saved_cs, saved_offs, safe_min, val_m, sm1, cs_m, cs_ord, cons(ins, acc))
+        } else if ((op == 1) &&
+            (!(nth(1, ins) == 4)) &&
+            (!(nth(1, ins) == 5)) &&
+            (!(nth(2, ins) == 4)) &&
+            (!(nth(2, ins) == 5))) {
+            let dst = nth(1, ins);
+            let src = nth(2, ins);
+            let orig = (if val_m.contains_key(src) { val_m.get(src) } else { src });
+            let vm1 = map_put(val_m, dst, orig);
+            let is_cs = saved_cs.contains_key(dst);
+            let cm1 = if al_truthy(&(is_cs)) {
+                map_put(cs_m, dst, (if cs_m.contains_key(dst) { -1 } else { orig }))
+            } else {
+                cs_m
+            };
+            let co1 = (if (al_truthy(&(is_cs)) && (!cs_m.contains_key(dst))) { cons(dst, cs_ord) } else { cs_ord });
+            xa_be_x64_fcs_scan_entry(tail(xs), ref_lbls, saved_cs, saved_offs, safe_min, vm1, slot_m, cm1, co1, cons(ins, acc))
+        } else {
+            vec![acc, slot_m, cs_m, xs, reverse(cs_ord)]
+        }
+    }
+}
+
+/// Build initial `off -> cs` candidate map from entry spills and callee-saved moves sharing an entry origin.
+// local
+fn xa_be_x64_fcs_build_cands(offs: Val, slot_m: Val, cs_ks: Val, cs_m: Val, acc: Val) -> Val {
+    if offs.is_none() {
+        acc
+    } else {
+        let off = head(offs);
+        let orig = slot_m.get(off);
+        let hit = (if (orig < 0) { -1 } else { xa_be_x64_fcs_find_cs(cs_ks, cs_m, orig) });
+        xa_be_x64_fcs_build_cands(tail(offs), slot_m, cs_ks, cs_m, (if (hit >= 0) { map_put(acc, off, hit) } else { acc }))
+    }
+}
+
+/// Find a callee-saved register in `cs-ks` whose entry origin equals `orig`, or -1.
+// local
+fn xa_be_x64_fcs_find_cs(ks: Val, cs_m: Val, orig: Val) -> Val {
+    if ks.is_none() {
+        -1
+    } else if (cs_m.get(head(ks)) == orig) {
+        head(ks)
+    } else {
+        xa_be_x64_fcs_find_cs(tail(ks), cs_m, orig)
+    }
+}
+
+/// Match an epilogue restore suffix (0..6 restores matching `save-m` followed by `mov rsp,rbp; pop rbp; ret`).
+// local
+fn xa_be_x64_fcs_epi_tail(xs: Val, save_m: Val, n: Val) -> Val {
+    if (n > 6) {
+        None
+    } else if (pairp(xs) &&
+        (head(xs) == vec![1, 4, 5]) &&
+        pairp(tail(xs)) &&
+        (head(tail(xs)) == vec![19, 5]) &&
+        pairp(tail(tail(xs))) &&
+        (head(tail(tail(xs))) == vec![21])) {
+        tail(tail(tail(xs)))
+    } else if (pairp(xs) &&
+        (head(head(xs)) == 2) &&
+        (nth(2, head(xs)) == 5) &&
+        al_truthy(&({
+            let r = nth(1, head(xs));
+            let off = nth(3, head(xs));
+            (save_m.contains_key(r) && (save_m.get(r) == off))
+        }))) {
+        xa_be_x64_fcs_epi_tail(tail(xs), save_m, al_wrap((n + 1)))
+    } else {
+        None
+    }
+}
+
+/// Drop every `off -> cs` entry in `cands` whose slot overlaps `[d, d+sz)` or whose register bit is in `wmask`.
+// local
+fn xa_be_x64_fcs_prune(ks: Val, cands: Val, d: Val, sz: Val, wmask: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        let off = head(ks);
+        let cs = cands.get(off);
+        let slot_hit = ((!d.is_none()) && ((al_wrap((d + sz)) > off) && (d < al_wrap((off + 8)))));
+        let reg_hit = (!((wmask & al_wrap((1 << (cs & 63)))) == 0));
+        xa_be_x64_fcs_prune(tail(ks), cands, d, sz, wmask, (if (al_truthy(&(slot_hit)) || al_truthy(&(reg_hit))) { acc } else { map_put(acc, off, cs) }))
+    }
+}
+
+/// Validate `cands` over the entire post-entry body, dropping any candidate whose slot or callee-saved reg is written.
+// local
+fn xa_be_x64_fcs_validate(xs: Val, cands: Val, save_m: Val) -> Val {
+    if (xs.is_none() || (cands.len() == 0)) {
+        cands
+    } else if (!(xa_be_x64_fcs_epi_tail(xs, save_m, 0)).is_none()) {
+        xa_be_x64_fcs_validate(xa_be_x64_fcs_epi_tail(xs, save_m, 0), cands, save_m)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if ((op == 14) && (nth(2, ins) == 5)) {
+            HashMap::new()
+        } else if ((op == 148) && ((nth(2, ins) == 5) || (nth(3, ins) == 5))) {
+            HashMap::new()
+        } else if (((op == 41) || (op == 43) || (op == 45) || (op == 188) || (op == 190)) &&
+            ((nth(1, ins) == 5) || (nth(2, ins) == 5))) {
+            HashMap::new()
+        } else {
+            let st_bp = if al_truthy(&({
+                    match op {
+                        3 | 39 | 136 | 144 | 142 | 72 | 73 | 74 | 96 | 98 | 115 | 151 | 107 | 122 | 128 => {
+                            true
+                        }
+                        _ => {
+                            None
+                        }
+                    }
+                })) {
+                (nth(1, ins) == 5)
+            } else {
+                None
+            };
+            let d = (if al_truthy(&(st_bp)) { nth(2, ins) } else { None });
+            let sz = (if (!al_truthy(&(st_bp))) { 0 } else { (if ((op == 107) || (op == 122) || (op == 128)) { 32 } else { (if ((op == 98) || (op == 151)) { 16 } else { 8 }) }) });
+            let wm = xa_be_x64_fcs_write_cs_mask(ins);
+            let c1 = if (al_truthy(&(st_bp)) || (!(wm == 0))) {
+                xa_be_x64_fcs_prune(map_keys(cands), cands, d, sz, wm, HashMap::new())
+            } else {
+                cands
+            };
+            xa_be_x64_fcs_validate(tail(xs), c1, save_m)
+        }
+    }
+}
+
+/// Rewrite `(2 dst 5 off)` reloads in `xs` to `(1 dst cs)` for each proven invariant `off -> cs` in `cands`.
+// local
+fn xa_be_x64_fcs_rewrite(xs: Val, cands: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        if ((head(ins) == 2) && (nth(2, ins) == 5) && cands.contains_key(nth(3, ins))) {
+            xa_be_x64_fcs_rewrite(tail(xs), cands, cons(vec![1, nth(1, ins), cands.get(nth(3, ins))], acc))
+        } else {
+            xa_be_x64_fcs_rewrite(tail(xs), cands, cons(ins, acc))
+        }
+    }
+}
+
+/// Build maps `saved-cs` (`cs -> off`) and `saved-offs` (`off -> t`) from prologue `saves`.
+pub fn xa_be_x64_fcs_save_maps(saves: Val, csm: Val, offm: Val) -> Val {
+    if saves.is_none() {
+        cons(csm, offm)
+    } else {
+        xa_be_x64_fcs_save_maps(tail(saves), map_put(csm, tail(head(saves)), head(head(saves))), map_put(offm, head(head(saves)), true))
+    }
+}
+
+/// Build `cs1 -> cs2` duplicate map for pairs of invariant entry callee-saved registers sharing the same origin.
+// local
+fn xa_be_x64_fcs_build_dup_cs(ks: Val, cs_m: Val, seen: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        let cs = head(ks);
+        let orig = cs_m.get(cs);
+        if (orig < 0) {
+            xa_be_x64_fcs_build_dup_cs(tail(ks), cs_m, seen, acc)
+        } else if seen.contains_key(orig) {
+            xa_be_x64_fcs_build_dup_cs(tail(ks), cs_m, seen, map_put(acc, cs, seen.get(orig)))
+        } else {
+            xa_be_x64_fcs_build_dup_cs(tail(ks), cs_m, map_put(seen, orig, cs), acc)
+        }
+    }
+}
+
+/// Substitute every register occurrence of key `cs1` -> `cs2` in `dup-m` across straight-line/body instruction `ins`.
+// local
+fn xa_be_x64_fcs_subst_reg(r: Val, dup_m: Val) -> Val {
+    if (numberp(r) && dup_m.contains_key(r)) {
+        dup_m.get(r)
+    } else {
+        r
+    }
+}
+
+/// Substitute register operands of `ins` using `dup-m` (returns `(cons ok new-ins)`; `ok=nil` on unmodeled op).
+/// Passthrough ops (`0 5 6 7 8 9 20 21 50 51 52 75 150 186 191`) have zero callee-saved GPR operands per xa_ir_asm_enc;
+/// `18` (`push r`) and `19` (`pop r`) intentionally bail out via `else`.
+// local
+fn xa_be_x64_fcs_subst_ins(ins: Val, dup_m: Val) -> Val {
+    let op = head(ins);
+    match op {
+        0 | 5 | 6 | 7 | 8 | 9 | 20 | 21 | 50 | 51 | 52 | 75 | 150 | 186 | 191 => {
+            cons(true, ins)
+        }
+        1 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 56 | 69 | 78 | 139 | 189 | 163 => {
+            cons(
+                true,
+                vec![op, xa_be_x64_fcs_subst_reg(nth(1, ins), dup_m), xa_be_x64_fcs_subst_reg(nth(2, ins), dup_m)]
+            )
+        }
+        2 | 14 | 38 | 135 | 143 => {
+            cons(
+                true,
+                vec![
+                    op,
+                    xa_be_x64_fcs_subst_reg(nth(1, ins), dup_m),
+                    xa_be_x64_fcs_subst_reg(nth(2, ins), dup_m),
+                    nth(3, ins)
+                ]
+            )
+        }
+        3 | 39 | 136 | 144 | 72 | 73 | 74 => {
+            cons(
+                true,
+                vec![
+                    op,
+                    xa_be_x64_fcs_subst_reg(nth(1, ins), dup_m),
+                    nth(2, ins),
+                    xa_be_x64_fcs_subst_reg(nth(3, ins), dup_m)
+                ]
+            )
+        }
+        4 | 10 | 11 | 12 | 13 | 31 | 32 | 33 | 34 | 35 | 36 | 137 | 183 => {
+            cons(true, vec![op, xa_be_x64_fcs_subst_reg(nth(1, ins), dup_m), nth(2, ins)])
+        }
+        57 | 58 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 138 | 141 => {
+            cons(true, vec![op, xa_be_x64_fcs_subst_reg(nth(1, ins), dup_m)])
+        }
+        142 => {
+            cons(true, vec![op, xa_be_x64_fcs_subst_reg(nth(1, ins), dup_m), nth(2, ins), nth(3, ins)])
+        }
+        15 | 16 | 70 => {
+            cons(true, vec![op, xa_be_x64_fcs_subst_reg(nth(1, ins), dup_m), nth(2, ins)])
+        }
+        17 | 71 => {
+            cons(true, vec![op, nth(1, ins), xa_be_x64_fcs_subst_reg(nth(2, ins), dup_m)])
+        }
+        40 | 42 | 44 | 120 | 187 | 41 | 43 | 45 | 188 => {
+            let a1 = xa_be_x64_fcs_subst_reg(nth(1, ins), dup_m);
+            let a2 = xa_be_x64_fcs_subst_reg(nth(2, ins), dup_m);
+            let a3 = xa_be_x64_fcs_subst_reg(nth(3, ins), dup_m);
+            cons(
+                true,
+                if pairp(tail(tail(tail(tail(ins))))) {
+                    vec![op, a1, a2, a3, nth(4, ins)]
+                } else {
+                    vec![op, a1, a2, a3]
+                }
+            )
+        }
+        148 | 190 => {
+            cons(
+                true,
+                vec![
+                    op,
+                    xa_be_x64_fcs_subst_reg(nth(1, ins), dup_m),
+                    xa_be_x64_fcs_subst_reg(nth(2, ins), dup_m),
+                    xa_be_x64_fcs_subst_reg(nth(3, ins), dup_m),
+                    nth(4, ins),
+                    nth(5, ins)
+                ]
+            )
+        }
+        76 | 145 => {
+            cons(
+                true,
+                vec![
+                    op,
+                    nth(1, ins),
+                    xa_be_x64_fcs_subst_reg(nth(2, ins), dup_m),
+                    xa_be_x64_fcs_subst_reg(nth(3, ins), dup_m)
+                ]
+            )
+        }
+        77 => {
+            cons(
+                true,
+                vec![
+                    op,
+                    xa_be_x64_fcs_subst_reg(nth(1, ins), dup_m),
+                    xa_be_x64_fcs_subst_reg(nth(2, ins), dup_m),
+                    nth(3, ins)
+                ]
+            )
+        }
+        140 => {
+            cons(true, vec![op, nth(1, ins), xa_be_x64_fcs_subst_reg(nth(2, ins), dup_m)])
+        }
+        _ => {
+            cons(None, ins)
+        }
+    }
+}
+
+/// Prune any `cs1 -> cs2` pair from `dup-m` where either `cs1` or `cs2` is written in `xs` (outside epilogues).
+// local
+fn xa_be_x64_fcs_val_dup(xs: Val, dup_m: Val, save_m: Val) -> Val {
+    if (xs.is_none() || (dup_m.len() == 0)) {
+        dup_m
+    } else if (!(xa_be_x64_fcs_epi_tail(xs, save_m, 0)).is_none()) {
+        xa_be_x64_fcs_val_dup(xa_be_x64_fcs_epi_tail(xs, save_m, 0), dup_m, save_m)
+    } else {
+        let ins = head(xs);
+        let wm = xa_be_x64_fcs_write_cs_mask(ins);
+        let d1 = if (wm == 0) {
+            dup_m
+        } else {
+            xa_be_x64_fcs_prune_dup(map_keys(dup_m), dup_m, wm, HashMap::new())
+        };
+        xa_be_x64_fcs_val_dup(tail(xs), d1, save_m)
+    }
+}
+
+/// Filter `dup-m` dropping any `cs1 -> cs2` where either `cs1` or `cs2` appears in `wmask`.
+// local
+fn xa_be_x64_fcs_prune_dup(ks: Val, dup_m: Val, wmask: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        let c1 = head(ks);
+        let c2 = dup_m.get(c1);
+        xa_be_x64_fcs_prune_dup(tail(ks), dup_m, wmask, if (((wmask & al_wrap((1 << (c1 & 63)))) == 0) && ((wmask & al_wrap((1 << (c2 & 63)))) == 0)) {
+            map_put(acc, c1, c2)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Rewrite body `xs` substituting `dup-m` (leaving epilogues intact); returns rewritten list or nil on unmodeled op.
+// local
+fn xa_be_x64_fcs_rewrite_dup(xs: Val, dup_m: Val, save_m: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else if (!(xa_be_x64_fcs_epi_tail(xs, save_m, 0)).is_none()) {
+        let et = xa_be_x64_fcs_epi_tail(xs, save_m, 0);
+        xa_be_x64_fcs_rewrite_dup(et, dup_m, save_m, xa_be_x64_fcs_push_until(xs, et, acc))
+    } else {
+        let sr = xa_be_x64_fcs_subst_ins(head(xs), dup_m);
+        if head(sr).is_none() {
+            None
+        } else {
+            xa_be_x64_fcs_rewrite_dup(tail(xs), dup_m, save_m, cons(tail(sr), acc))
+        }
+    }
+}
+
+/// Push elements of `xs` onto `acc` until `eq` to `stop`.
+// local
+fn xa_be_x64_fcs_push_until(xs: Val, stop: Val, acc: Val) -> Val {
+    if (xs.is_none() || al_eq(xs, stop)) {
+        acc
+    } else {
+        xa_be_x64_fcs_push_until(tail(xs), stop, cons(head(xs), acc))
+    }
+}
+
+/// Drop entry `(1 cs1 src)` moves in reversed post-prologue `rev-ent` for eliminated duplicate regs in `dup-m`,
+/// and substitute `cs1 -> cs2` in any remaining entry move/spill reading `cs1`.
+// local
+fn xa_be_x64_fcs_drop_dup_entry(rev_ent: Val, dup_m: Val, acc: Val) -> Val {
+    if rev_ent.is_none() {
+        acc
+    } else {
+        let ins = head(rev_ent);
+        let op = head(ins);
+        if ((op == 1) && dup_m.contains_key(nth(1, ins))) {
+            xa_be_x64_fcs_drop_dup_entry(tail(rev_ent), dup_m, acc)
+        } else if (op == 1) {
+            xa_be_x64_fcs_drop_dup_entry(tail(rev_ent), dup_m, cons(vec![1, nth(1, ins), xa_be_x64_fcs_subst_reg(nth(2, ins), dup_m)], acc))
+        } else if (op == 3) {
+            xa_be_x64_fcs_drop_dup_entry(tail(rev_ent), dup_m, cons(vec![3, nth(1, ins), nth(2, ins), xa_be_x64_fcs_subst_reg(nth(3, ins), dup_m)], acc))
+        } else {
+            xa_be_x64_fcs_drop_dup_entry(tail(rev_ent), dup_m, cons(ins, acc))
+        }
+    }
+}
+
+/// Forward function-invariant entry spill slots `[rbp+off]` to callee-saved registers holding the same entry value,
+/// and coalesce duplicate invariant entry callee-saved registers (`cs1 -> cs2`) so `trim-framed-cs` can drop `cs1`.
+/// Runs only on uncounted framed functions (`counted-p == nil` strictly implies `n-tot == 0`, zero GC-rooted slots per
+/// `xa-be-x64-build-frame-opts`) without `l.fp.get`, before forward peephole copy propagation.
+pub fn xa_be_x64_fwd_const_slots(ir_list: Val, ref_lbls: Val, fr: Val, safe_slot_min: Val, has_fp_get_p: Val) -> Val {
+    if (ir_list.is_none() ||
+        al_truthy(&(has_fp_get_p)) ||
+        al_truthy(&(xa_be_x64_fr_counted_p(fr))) ||
+        (!(xa_be_x64_fr_n_tot(fr) == 0)) ||
+        al_truthy(&(xa_be_x64_fr_frameless_p(fr)))) {
+        ir_list
+    } else {
+        let sp = xa_be_x64_fcs_split_pro(ir_list, None);
+        if sp.is_none() {
+            ir_list
+        } else {
+            let sms = xa_be_x64_fcs_save_maps(nth(1, sp), HashMap::new(), HashMap::new());
+            let er = xa_be_x64_fcs_scan_entry(nth(2, sp), ref_lbls, head(sms), tail(sms), safe_slot_min, HashMap::new(), HashMap::new(), HashMap::new(), None, None);
+            let cs_ord = nth(4, er);
+            let c0 = xa_be_x64_fcs_build_cands(map_keys(nth(1, er)), nth(1, er), cs_ord, nth(2, er), HashMap::new());
+            let c1 = (if (c0.len() == 0) { c0 } else { xa_be_x64_fcs_validate(nth(3, er), c0, head(sms)) });
+            let b1 = (if (c1.len() == 0) { nth(3, er) } else { xa_be_x64_fcs_rewrite(nth(3, er), c1, None) });
+            let d0 = xa_be_x64_fcs_build_dup_cs(cs_ord, nth(2, er), HashMap::new(), HashMap::new());
+            let d1 = (if (d0.len() == 0) { d0 } else { xa_be_x64_fcs_val_dup(b1, d0, head(sms)) });
+            let b2 = (if (d1.len() == 0) { None } else { xa_be_x64_fcs_rewrite_dup(b1, d1, head(sms), None) });
+            if (!b2.is_none()) {
+                xa_rev_prepend(nth(0, sp), xa_append_fast(xa_be_x64_fcs_drop_dup_entry(nth(0, er), d1, None), b2))
+            } else if (c1.len() > 0) {
+                xa_rev_prepend(nth(0, sp), xa_rev_prepend(nth(0, er), b1))
+            } else {
+                ir_list
+            }
+        }
+    }
+}
+
+/// True when `(0 lbl)` is followed within `fuel` call-free instructions by a backward branch to `lbl` (tight inner loop).
+pub fn xa_be_x64_pp_tight_loop_p(lbl: Val, xs: Val, fuel: i64) -> Val {
+    if (xs.is_none() || (fuel <= 0)) {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if (((op == 5) || (op == 6)) && (nth(2, ins) == lbl)) {
+            true
+        } else if (((op == 7) || (op == 8)) && (nth(1, ins) == lbl)) {
+            true
+        } else if ((op == 9) || (op == 21) || (op == 59) || (op == 60)) {
+            None
+        } else {
+            xa_be_x64_pp_tight_loop_p(lbl, tail(xs), al_wrap((fuel - 1)))
+        }
+    }
+}
+
+/// True when `r11` (11) is definitely dead (written or clobbered by call/ret before any read) in `xs` (checking branches via `lt-m`).
+pub fn xa_be_x64_crf_r11_dead_p(xs: Val, lt_m: Val, fuel: i64) -> Val {
+    if (xs.is_none() || (fuel <= 0)) {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if ((op == 9) || (op == 21)) {
+            true
+        } else if ((op == 4) && (nth(1, ins) == 11)) {
+            true
+        } else if (((op == 27) || (op == 163)) && (nth(1, ins) == 11) && (nth(2, ins) == 11)) {
+            true
+        } else if (((op == 1) || (op == 2) || (op == 14) || (op == 38) || (op == 135) || (op == 143)) &&
+            (nth(1, ins) == 11) &&
+            (!(nth(2, ins) == 11))) {
+            true
+        } else if (((op == 40) || (op == 42) || (op == 44) || (op == 148) || (op == 187)) &&
+            (nth(1, ins) == 11) &&
+            (!(nth(2, ins) == 11)) &&
+            (!(nth(3, ins) == 11))) {
+            true
+        } else if (op == 0) {
+            xa_be_x64_crf_r11_dead_p(tail(xs), lt_m, al_wrap((fuel - 1)))
+        } else if ((op == 5) || (op == 6)) {
+            let tgt = lt_m.get(nth(2, ins));
+            if (!tgt.is_none()) {
+                if ((head(head(tgt)) == 9) ||
+                        (head(head(tgt)) == 21) ||
+                        ((head(head(tgt)) == 4) && (nth(1, head(tgt)) == 11))) {
+                    xa_be_x64_crf_r11_dead_p(tail(xs), lt_m, al_wrap((fuel - 1)))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else if ((op == 7) || (op == 8)) {
+            let tgt = lt_m.get(nth(1, ins));
+            ((!tgt.is_none()) && ((head(head(tgt)) == 9) || (head(head(tgt)) == 21)))
+        } else if ((op == 59) || (op == 60)) {
+            None
+        } else if ((op == 1) ||
+            (op == 2) ||
+            (op == 14) ||
+            (op == 22) ||
+            (op == 23) ||
+            (op == 24) ||
+            (op == 25) ||
+            (op == 26) ||
+            (op == 27) ||
+            (op == 28) ||
+            (op == 38) ||
+            (op == 135) ||
+            (op == 143) ||
+            (op == 163)) {
+            if ((nth(1, ins) == 11) || (nth(2, ins) == 11)) {
+                None
+            } else {
+                xa_be_x64_crf_r11_dead_p(tail(xs), lt_m, al_wrap((fuel - 1)))
+            }
+        } else if ((op == 3) || (op == 39) || (op == 136) || (op == 144)) {
+            if ((nth(1, ins) == 11) || (nth(3, ins) == 11)) {
+                None
+            } else {
+                xa_be_x64_crf_r11_dead_p(tail(xs), lt_m, al_wrap((fuel - 1)))
+            }
+        } else if ((op == 4) ||
+            (op == 10) ||
+            (op == 11) ||
+            (op == 12) ||
+            (op == 13) ||
+            (op == 31) ||
+            (op == 32) ||
+            (op == 33) ||
+            (op == 34) ||
+            (op == 35) ||
+            (op == 36) ||
+            (op == 142)) {
+            if (nth(1, ins) == 11) {
+                None
+            } else {
+                xa_be_x64_crf_r11_dead_p(tail(xs), lt_m, al_wrap((fuel - 1)))
+            }
+        } else if ((op == 40) ||
+            (op == 41) ||
+            (op == 42) ||
+            (op == 43) ||
+            (op == 44) ||
+            (op == 45) ||
+            (op == 148) ||
+            (op == 187) ||
+            (op == 188) ||
+            (op == 190)) {
+            if ((nth(1, ins) == 11) || (nth(2, ins) == 11) || (nth(3, ins) == 11)) {
+                None
+            } else {
+                xa_be_x64_crf_r11_dead_p(tail(xs), lt_m, al_wrap((fuel - 1)))
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// True when RFLAGS is dead (overwritten before any flag-reading op) in straight-line `xs` (up to `fuel` ops).
+pub fn xa_be_x64_pp_flags_dead_p(xs: Val, fuel: i64) -> Val {
+    if (xs.is_none() || (fuel <= 0)) {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if ((op == 9) ||
+            (op == 21) ||
+            (op == 10) ||
+            (op == 11) ||
+            (op == 12) ||
+            (op == 13) ||
+            (op == 22) ||
+            (op == 23) ||
+            (op == 24) ||
+            (op == 25) ||
+            (op == 26) ||
+            (op == 27) ||
+            (op == 28) ||
+            (op == 31) ||
+            (op == 32) ||
+            (op == 33) ||
+            (op == 34) ||
+            (op == 35) ||
+            (op == 36) ||
+            (op == 163)) {
+            true
+        } else if ((op == 5) ||
+            (op == 6) ||
+            (op == 7) ||
+            (op == 8) ||
+            (op == 76) ||
+            (op == 140) ||
+            (op == 29) ||
+            (op == 30)) {
+            None
+        } else if ((op == 0) ||
+            (op == 1) ||
+            (op == 2) ||
+            (op == 3) ||
+            (op == 4) ||
+            (op == 14) ||
+            (op == 38) ||
+            (op == 39) ||
+            (op == 40) ||
+            (op == 41) ||
+            (op == 42) ||
+            (op == 43) ||
+            (op == 44) ||
+            (op == 45) ||
+            (op == 51) ||
+            (op == 191) ||
+            (op == 135) ||
+            (op == 136) ||
+            (op == 142) ||
+            (op == 143) ||
+            (op == 144) ||
+            (op == 148) ||
+            (op == 187) ||
+            (op == 188)) {
+            xa_be_x64_pp_flags_dead_p(tail(xs), al_wrap((fuel - 1)))
+        } else {
+            None
+        }
+    }
+}
+
+/// Scan a framed `no-tc`+`noguard` body collecting callee-saved regs referenced outside exact save/restore slots.
+// local
+fn xa_be_x64_framed_used_cs(xs: Val, save_m: Val, used: Val) -> Val {
+    if xs.is_none() {
+        used
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if ((op == 2) &&
+            (nth(2, ins) == 5) &&
+            save_m.contains_key(nth(1, ins)) &&
+            (save_m.get(nth(1, ins)) == nth(3, ins))) {
+            xa_be_x64_framed_used_cs(tail(xs), save_m, used)
+        } else if ((ins == vec![1, 4, 5]) || (ins == vec![19, 5]) || (ins == vec![18, 5])) {
+            xa_be_x64_framed_used_cs(tail(xs), save_m, used)
+        } else {
+            xa_be_x64_framed_used_cs(tail(xs), save_m, (used | xa_be_x64_crf_ins_cs_mask(ins)))
+        }
+    }
+}
+
+/// Rewrite a callee-saved reg `cs` to `r11` (11) across `xs` when every non-save/restore use of `cs` lies in a short
+/// `r11`-free copy pair `(2 cs b1 d1) [optional (14/148 ...)] (3/188 ... cs)`. Returns rewritten `xs` or nil.
+// local
+fn xa_be_x64_crf_demote_one(xs: Val, cs: Val, save_off: Val, lt_m: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if ((op == 3) && (nth(1, ins) == 5) && (nth(2, ins) == save_off) && (nth(3, ins) == cs)) {
+            xa_be_x64_crf_demote_one(tail(xs), cs, save_off, lt_m, cons(ins, acc))
+        } else if ((op == 2) && (nth(1, ins) == cs) && (nth(2, ins) == 5) && (nth(3, ins) == save_off)) {
+            xa_be_x64_crf_demote_one(tail(xs), cs, save_off, lt_m, cons(ins, acc))
+        } else if ((ins == vec![18, 5]) || (ins == vec![19, 5]) || (op == 20)) {
+            xa_be_x64_crf_demote_one(tail(xs), cs, save_off, lt_m, cons(ins, acc))
+        } else if ((op == 2) &&
+            (nth(1, ins) == cs) &&
+            (!(nth(2, ins) == cs)) &&
+            (!(nth(2, ins) == 11)) &&
+            pairp(tail(xs))) {
+            let i1 = head(tail(xs));
+            let op1 = head(i1);
+            let skip1 = (
+                ((op1 == 14) || (op1 == 148)) &&
+                (
+                    (!(nth(1, i1) == cs)) &&
+                    (
+                        (!(nth(1, i1) == 11)) &&
+                        (
+                            (!(nth(2, i1) == cs)) &&
+                            (
+                                (!(nth(2, i1) == 11)) &&
+                                (((op1 == 14) || ((!(nth(3, i1) == cs)) && (!(nth(3, i1) == 11)))) && pairp(tail(tail(xs))))
+                            )
+                        )
+                    )
+                )
+            );
+            let st = (if al_truthy(&(skip1)) { head(tail(tail(xs))) } else { i1 });
+            let sop = head(st);
+            let rest = (if al_truthy(&(skip1)) { tail(tail(tail(xs))) } else { tail(tail(xs)) });
+            let nld = vec![2, 11, nth(2, ins), nth(3, ins)];
+            if ((sop == 3) &&
+                (nth(3, st) == cs) &&
+                (!(nth(1, st) == cs)) &&
+                (!(nth(1, st) == 11)) &&
+                al_truthy(&(xa_be_x64_crf_r11_dead_p(rest, lt_m, 64)))) {
+                let nst = vec![3, nth(1, st), nth(2, st), 11];
+                xa_be_x64_crf_demote_one(rest, cs, save_off, lt_m, if al_truthy(&(skip1)) {
+                    cons(nst, cons(i1, cons(nld, acc)))
+                } else {
+                    cons(nst, cons(nld, acc))
+                })
+            } else if ((sop == 188) &&
+                (nth(3, st) == cs) &&
+                (!(nth(1, st) == cs)) &&
+                (!(nth(1, st) == 11)) &&
+                (!(nth(2, st) == cs)) &&
+                (!(nth(2, st) == 11)) &&
+                al_truthy(&(xa_be_x64_crf_r11_dead_p(rest, lt_m, 64)))) {
+                let nst = if pairp(tail(tail(tail(tail(st))))) {
+                    vec![188, nth(1, st), nth(2, st), 11, nth(4, st)]
+                } else {
+                    vec![188, nth(1, st), nth(2, st), 11]
+                };
+                xa_be_x64_crf_demote_one(rest, cs, save_off, lt_m, if al_truthy(&(skip1)) {
+                    cons(nst, cons(i1, cons(nld, acc)))
+                } else {
+                    cons(nst, cons(nld, acc))
+                })
+            } else {
+                None
+            }
+        } else if (!((xa_be_x64_crf_ins_cs_mask(ins) & al_wrap((1 << (cs & 63)))) == 0)) {
+            None
+        } else {
+            xa_be_x64_crf_demote_one(tail(xs), cs, save_off, lt_m, cons(ins, acc))
+        }
+    }
+}
+
+/// Try to demote each callee-saved reg in `kept` to `r11` (eliminating `push`/`pop`); returns `(cons new-ir new-kept)`.
+pub fn xa_be_x64_crf_demote_loop(ir: Val, kept: Val, lt_m: Val, acc_kept: Val) -> Val {
+    if kept.is_none() {
+        cons(ir, reverse(acc_kept))
+    } else {
+        let sv = head(kept);
+        let dem = xa_be_x64_crf_demote_one(ir, tail(sv), head(sv), lt_m, None);
+        if dem.is_none() {
+            xa_be_x64_crf_demote_loop(ir, tail(kept), lt_m, cons(sv, acc_kept))
+        } else {
+            xa_be_x64_crf_demote_loop(dem, tail(kept), xa_be_x64_pp_lbl_tails(dem, HashMap::new()), acc_kept)
+        }
+    }
+}
+
+/// Drop unused callee-saved saves/restores from a framed `no-tc`+`noguard` function and update its `(20 hdr)` tag.
+// local
+fn xa_be_x64_framed_strip_cs(xs: Val, drop_m: Val, new_hdr: Val, done_pro: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if ((!al_truthy(&(done_pro))) && (op == 20)) {
+            xa_be_x64_framed_strip_cs(tail(xs), drop_m, new_hdr, true, cons(vec![20, new_hdr], acc))
+        } else if ((op == 3) &&
+            (nth(1, ins) == 5) &&
+            drop_m.contains_key(nth(3, ins)) &&
+            (drop_m.get(nth(3, ins)) == nth(2, ins))) {
+            xa_be_x64_framed_strip_cs(tail(xs), drop_m, new_hdr, done_pro, acc)
+        } else if ((op == 2) &&
+            (nth(2, ins) == 5) &&
+            drop_m.contains_key(nth(1, ins)) &&
+            (drop_m.get(nth(1, ins)) == nth(3, ins))) {
+            xa_be_x64_framed_strip_cs(tail(xs), drop_m, new_hdr, done_pro, acc)
+        } else {
+            xa_be_x64_framed_strip_cs(tail(xs), drop_m, new_hdr, done_pro, cons(ins, acc))
+        }
+    }
+}
+
+/// Build `cs -> off` map for unused saves (absent from `used-cs`) and `kept` `(reg-name . off)` pairs for hdr tag.
+/// Names all 5 callee-saved GPRs (`rbx`, `r12`..`r15`) and returns nil if any kept register or `r12`/`r13` slot is unsupported.
+// local
+fn xa_be_x64_framed_split_cs(saves: Val, used_cs: Val, drop_m: Val, kept: Val) -> Val {
+    if saves.is_none() {
+        cons(drop_m, reverse(kept))
+    } else {
+        let sv = head(saves);
+        let off = head(sv);
+        let r = tail(sv);
+        if ((used_cs & al_wrap((1 << (r & 63)))) == 0) {
+            xa_be_x64_framed_split_cs(tail(saves), used_cs, map_put(drop_m, r, off), kept)
+        } else {
+            let rn = (if (r == 3) { "rbx" } else { (if (r == 12) { "r12" } else { (if (r == 13) { "r13" } else { (if (r == 14) { "r14" } else { (if (r == 15) { "r15" } else { None }) }) }) }) });
+            let q = (al_wrap((0 - off)) >> 3);
+            if (rn.is_none() || (((r == 12) || (r == 13)) && ((!((off & 7) == 0)) || (q < 2) || (q > 6)))) {
+                None
+            } else {
+                xa_be_x64_framed_split_cs(tail(saves), used_cs, drop_m, cons(cons(rn, off), kept))
+            }
+        }
+    }
+}
+
+/// Trim unused callee-saved saves/restores in a framed `no-tc`+`noguard` function (when `crf` could not fire).
+pub fn xa_be_x64_trim_framed_cs(ir: Val) -> Val {
+    let sp = xa_be_x64_fcs_split_pro(ir, None);
+    if sp.is_none() {
+        ir
+    } else {
+        let saves = nth(1, sp);
+        let sm = head(xa_be_x64_fcs_save_maps(saves, HashMap::new(), HashMap::new()));
+        let used = xa_be_x64_framed_used_cs(nth(2, sp), sm, 0);
+        let sd = xa_be_x64_framed_split_cs(saves, used, HashMap::new(), None);
+        if (sd.is_none() || (head(sd).len() == 0)) {
+            ir
+        } else {
+            xa_be_x64_framed_strip_cs(ir, head(sd), xa_be_x64_nhr_hdr_tag(tail(sd)), None, None)
+        }
     }
 }
 

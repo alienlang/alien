@@ -3843,17 +3843,29 @@ func xaBeX64LowerInstOpLb(ins any, ipos any, airFn any, ctx any, st any, opstr a
 			__th_4 := xaBeX64WrapRegWidth(rD, "i32", true, __th_3)
 			return xaBeX64StoreGpr(d0Xloc, rD, __th_4)
 		} else {
-			__th_1 := st
-			__th_2 := xaBeX64Emit([]any{3, 5, tmp0, t0}, __th_1)
-			__th_3 := xaBeX64LoadOpGpr(alHead(args), rD, locMap, vmap, fr, nil, dataMap, __th_2)
-			__th_4 := xaBeX64Emit([]any{1, t0, rD}, __th_3)
-			__th_5 := xaBeX64Emit([]any{138, t0}, __th_4)
-			__th_6 := xaBeX64Emit([]any{34, t0, 32}, __th_5)
-			__th_7 := xaBeX64Emit([]any{35, rD, 32}, __th_6)
-			__th_8 := xaBeX64Emit([]any{138, rD}, __th_7)
-			__th_9 := xaBeX64Emit([]any{25, rD, t0}, __th_8)
-			__th_10 := xaBeX64Emit([]any{2, t0, 5, tmp0}, __th_9)
-			return xaBeX64StoreGpr(d0Xloc, rD, __th_10)
+			if (!(rD == 11)) {
+				__th_1 := st
+				__th_2 := xaBeX64LoadOpGpr(alHead(args), rD, locMap, vmap, fr, nil, dataMap, __th_1)
+				__th_3 := xaBeX64Emit([]any{1, 11, rD}, __th_2)
+				__th_4 := xaBeX64Emit([]any{138, 11}, __th_3)
+				__th_5 := xaBeX64Emit([]any{34, 11, 32}, __th_4)
+				__th_6 := xaBeX64Emit([]any{35, rD, 32}, __th_5)
+				__th_7 := xaBeX64Emit([]any{138, rD}, __th_6)
+				__th_8 := xaBeX64Emit([]any{25, rD, 11}, __th_7)
+				return xaBeX64StoreGpr(d0Xloc, rD, __th_8)
+			} else {
+				__th_1 := st
+				__th_2 := xaBeX64Emit([]any{3, 5, tmp0, t0}, __th_1)
+				__th_3 := xaBeX64LoadOpGpr(alHead(args), rD, locMap, vmap, fr, nil, dataMap, __th_2)
+				__th_4 := xaBeX64Emit([]any{1, t0, rD}, __th_3)
+				__th_5 := xaBeX64Emit([]any{138, t0}, __th_4)
+				__th_6 := xaBeX64Emit([]any{34, t0, 32}, __th_5)
+				__th_7 := xaBeX64Emit([]any{35, rD, 32}, __th_6)
+				__th_8 := xaBeX64Emit([]any{138, rD}, __th_7)
+				__th_9 := xaBeX64Emit([]any{25, rD, t0}, __th_8)
+				__th_10 := xaBeX64Emit([]any{2, t0, 5, tmp0}, __th_9)
+				return xaBeX64StoreGpr(d0Xloc, rD, __th_10)
+			}
 		}
 	} else {
 		panic(alCat("Unsupported AIR-L instruction in xa_be_x64: ", opstr))

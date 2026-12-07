@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 185 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 198 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -328,11 +328,15 @@ def xa_air_rt_s_elim_ones(fs, xs):
     else:
         return xa_air_rt_s_elim_ones(xa_air_rt_s_elim_one(fs, head(xs)), tail(xs))
 
-# Forgets atom x (and any derived `xa-s-sar-*-<x>` atoms when x is a slice length), keeping implied facts.
+# Forgets derived MMIO base-alignment atoms (`xa-s-al4-<len-nm>`, `xa-s-al8-<len-nm>`) for slice length `len-nm`.
+def xa_air_rt_s_elim_mmio_align(fs, len_nm):
+    return xa_air_rt_s_elim_ones(fs, [("xa-s-al4-" + len_nm), ("xa-s-al8-" + len_nm)])
+
+# Forgets atom x (and any derived `xa-s-sar-*-<x>` and MMIO-alignment atoms when x is a slice length), keeping implied facts.
 def xa_air_rt_s_elim(fs, x):
     fs1 = xa_air_rt_s_elim_one(fs, x)
     if ((al_len(x) >= 9) and al_equal(al_sub(x, 0, 9), "xa-s-len-")):
-        return xa_air_rt_s_elim_ones(fs1, xa_air_rt_s_sar_atoms_for(xa_air_rt_s_atoms(fs1, None), x, None))
+        return xa_air_rt_s_elim_mmio_align(xa_air_rt_s_elim_ones(fs1, xa_air_rt_s_sar_atoms_for(xa_air_rt_s_atoms(fs1, None), x, None)), x)
     else:
         return fs1
 
@@ -1260,7 +1264,7 @@ def xa_air_rt_s_expr_type(x, env, fs):
             return cons(
                 sym("i64"),
                 (
-                    [sym("zext"), sym("i64"), [sym("load"), sym("i8"), head(sl), idx]]
+                    xa_air_rt_s_emit_elided_load(1, 0, sl, nth(2, x), idx, env, fs)
                     if al_eq(mode, sym("none"))
                     else [sym("xa-s-byte-at"), mode, head(sl), nth(1, sl), idx]
                 )
@@ -1276,7 +1280,7 @@ def xa_air_rt_s_expr_type(x, env, fs):
             return cons(
                 sym("i64"),
                 (
-                    [sym("load"), sym("i64"), head(sl), idx]
+                    xa_air_rt_s_emit_elided_load(8, 0, sl, nth(2, x), idx, env, fs)
                     if al_eq(mode, sym("none"))
                     else [sym("xa-s-load-u64"), mode, head(sl), nth(1, sl), idx]
                 )
@@ -1287,7 +1291,14 @@ def xa_air_rt_s_expr_type(x, env, fs):
             sl = xa_air_rt_s_slice(nth(1, x), env)
             idx = xa_air_rt_s_expr(nth(2, x), sym("i64"), env, fs)
             mode = xa_air_rt_s_check_mode(nth(2, x), sl, w, env, fs)
-            return cons(sym("i64"), [sym("xa-s-load-w"), w, 0, mode, head(sl), nth(1, sl), idx])
+            return cons(
+                sym("i64"),
+                (
+                    xa_air_rt_s_emit_elided_load(w, 0, sl, nth(2, x), idx, env, fs)
+                    if al_eq(mode, sym("none"))
+                    else [sym("xa-s-load-w"), w, 0, mode, head(sl), nth(1, sl), idx]
+                )
+            )
         elif ((al_eq(op, sym("mmio-load-u32")) or al_eq(op, sym("mmio-load-u64"))) and
             al_truthy(xa_air_rt_s_form_p(x, 3))):
             return cons(sym("i64"), xa_air_rt_s_mmio_form(x, env, fs, None))
@@ -1302,7 +1313,14 @@ def xa_air_rt_s_expr_type(x, env, fs):
             sl = xa_air_rt_s_slice(nth(3, x), env)
             idx = xa_air_rt_s_expr(nth(4, x), sym("i64"), env, fs)
             mode = xa_air_rt_s_check_mode(nth(4, x), sl, (off + w), env, fs)
-            return cons(sym("i64"), [sym("xa-s-load-w"), w, off, mode, head(sl), nth(1, sl), idx])
+            return cons(
+                sym("i64"),
+                (
+                    xa_air_rt_s_emit_elided_load(w, off, sl, nth(4, x), idx, env, fs)
+                    if al_eq(mode, sym("none"))
+                    else [sym("xa-s-load-w"), w, off, mode, head(sl), nth(1, sl), idx]
+                )
+            )
         elif (al_eq(op, sym("call-leaf")) and (xa_list_len(x) >= 2)):
             return cons(sym("i64"), xa_air_rt_s_expand_call_leaf(nth(1, x), tail(tail(x)), env, fs))
         elif (al_truthy(xa_air_rt_s_unop_p(op)) and al_truthy(xa_air_rt_s_form_p(x, 2))):
@@ -1422,6 +1440,237 @@ def xa_air_rt_s_if_value(c, a, b):
     else:
         return [sym("if"), c, a, b]
 
+# Finds the tightest strictly smaller exact-equality local `root` in `fs` with `atom == root + d` (`d > 0`)
+# such that `0 <= base-k + d <= max-off`; returns `(root . (+ base-k d))` or `(atom . base-k)`.
+def xa_air_rt_s_eq_root(fs, cur, atom, base_k, max_off, env, best_r, best_d):
+    if (cur is None):
+        if (best_r is None):
+            return cons(atom, base_k)
+        else:
+            return cons(best_r, (base_k + best_d))
+    else:
+        f = head(cur)
+        a = nth(0, f)
+        b = nth(1, f)
+        d = nth(2, f)
+        if (al_equal(a, atom) and
+            (not al_equal(b, atom)) and
+            (d > best_d) and
+            al_eq(xa_sb_get_val(b, env), sym("i64")) and
+            ((base_k + d) >= 0) and
+            ((base_k + d) <= max_off) and
+            al_truthy(xa_air_rt_s_direct_p(fs, b, atom, (0 - d)))):
+            return xa_air_rt_s_eq_root(fs, tail(cur), atom, base_k, max_off, env, b, d)
+        else:
+            return xa_air_rt_s_eq_root(fs, tail(cur), atom, base_k, max_off, env, best_r, best_d)
+
+# Splits a proven-in-bounds index expression into `('const . k)` or `(base-sym . off)` (with `0 <= off <= 65544 - w`),
+# canonicalizing linear offsets and exact equality aliases so nearby accesses share one `l.ptr.add` base pointer.
+def xa_air_rt_s_split_base_off(idx_src, extra_off, w, env, fs):
+    l = xa_air_rt_s_lin(idx_src, env, fs)
+    if (l is None):
+        return None
+    else:
+        atom = head(l)
+        k = (tail(l) + extra_off)
+        max_off = (65544 - w)
+        if al_equal(atom, xa_air_rt_s_zero()):
+            if ((k >= 0) and ((k + w) <= 2147483647)):
+                return cons(sym("const"), k)
+            else:
+                return None
+        elif al_eq(xa_sb_get_val(atom, env), sym("i64")):
+            rr = xa_air_rt_s_eq_root(fs, fs, atom, k, max_off, env, None, 0)
+            if ((tail(rr) >= 0) and (tail(rr) <= max_off)):
+                return cons(string_to_symbol(head(rr)), tail(rr))
+            else:
+                return None
+        else:
+            return None
+
+# Maps byte width 1/2/4/8 to its Alien-S v2 memory type symbol (`i8`/`i16`/`i32`/`i64`).
+def xa_air_rt_s_mem_sym(w):
+    if al_num_eq(w, 1):
+        return sym("i8")
+    elif al_num_eq(w, 2):
+        return sym("i16")
+    elif al_num_eq(w, 4):
+        return sym("i32")
+    else:
+        return sym("i64")
+
+# Maximum unsigned value for sub-64-bit store widths 1/2/4, or -1 for u64.
+def xa_air_rt_s_vmax(w):
+    if al_num_eq(w, 1):
+        return 255
+    elif al_num_eq(w, 2):
+        return 65535
+    elif al_num_eq(w, 4):
+        return 4294967295
+    else:
+        return -1
+
+# Single-node non-recursive check that expression `e` lies in `[0, vmax]` (literals, narrow reads, linear bounds).
+def xa_air_rt_s_val_atom_in_range_p(e, vmax, env, fs):
+    if (numberp(e) and (not f64p(e))):
+        return (al_bool((e >= 0)) and al_bool((e <= vmax)))
+    elif (not (xa_air_rt_s_read_span(e, env) is None)):
+        rw = nth(3, xa_air_rt_s_read_span(e, env))
+        return (al_bool((rw < 8)) and al_bool(((xa_air_opt_pow2_val((8 * rw), 1) - 1) <= vmax)))
+    else:
+        l = xa_air_rt_s_lin(e, env, fs)
+        hi = (xa_air_rt_s_upper(e, env, fs) if al_truthy(xa_air_rt_s_nonneg_p(fs, l)) else None)
+        return (al_bool((not (hi is None))) and al_bool((hi <= vmax)))
+
+# Tail-recursive worklist proving every `(expr vmax fs)` obligation in `stk` lies in `[0, vmax]` (`vmax = 2^k - 1`).
+def xa_air_rt_s_val_range_loop(stk, env, fuel):
+    if (stk is None):
+        return True
+    elif (fuel <= 0):
+        return None
+    else:
+        it = head(stk)
+        rest = tail(stk)
+        e = nth(0, it)
+        vmax = nth(1, it)
+        fs = nth(2, it)
+        if (vmax < 0):
+            return None
+        elif al_truthy(xa_air_rt_s_val_atom_in_range_p(e, vmax, env, fs)):
+            return xa_air_rt_s_val_range_loop(rest, env, al_wrap((fuel - 1)))
+        elif (al_truthy(xa_air_rt_s_form_p(e, 3)) and al_eq(head(e), sym("bit-and"))):
+            if (al_truthy(xa_air_rt_s_val_atom_in_range_p(nth(1, e), vmax, env, fs)) or
+                al_truthy(xa_air_rt_s_val_atom_in_range_p(nth(2, e), vmax, env, fs))):
+                return xa_air_rt_s_val_range_loop(rest, env, al_wrap((fuel - 1)))
+            else:
+                return xa_air_rt_s_val_range_loop(cons([nth(2, e), vmax, fs], rest), env, al_wrap((fuel - 1)))
+        elif (al_truthy(xa_air_rt_s_form_p(e, 3)) and
+            (al_eq(head(e), sym("bit-or")) or al_eq(head(e), sym("bit-xor")))):
+            return xa_air_rt_s_val_range_loop(cons([nth(1, e), vmax, fs], cons([nth(2, e), vmax, fs], rest)), env, al_wrap((fuel - 1)))
+        elif (al_truthy(xa_air_rt_s_form_p(e, 3)) and
+            al_eq(head(e), sym("shr")) and
+            numberp(nth(2, e)) and
+            (not f64p(nth(2, e)))):
+            n = (((nth(2, e) % 64) + 64) % 64)
+            if ((n > 0) and ((xa_air_opt_pow2_val((64 - n), 1) - 1) <= vmax)):
+                return xa_air_rt_s_val_range_loop(rest, env, al_wrap((fuel - 1)))
+            elif ((n > 0) and (n <= 30)):
+                hi = (((vmax + 1) * xa_air_opt_pow2_val(n, 1)) - 1)
+                return xa_air_rt_s_val_range_loop(cons([nth(1, e), (9223372036854775807 if (hi > 9223372036854775807) else hi), fs], rest), env, al_wrap((fuel - 1)))
+            else:
+                return None
+        elif (al_truthy(xa_air_rt_s_form_p(e, 4)) and al_eq(head(e), sym("if"))):
+            return xa_air_rt_s_val_range_loop(cons(
+                [nth(2, e), vmax, xa_air_rt_s_cond_facts(nth(1, e), True, env, fs)],
+                cons([nth(3, e), vmax, xa_air_rt_s_cond_facts(nth(1, e), None, env, fs)], rest)
+            ), env, al_wrap((fuel - 1)))
+        else:
+            return None
+
+# True when expression `e` is statically proven to lie in `[0, vmax]` (with `vmax = 2^k - 1`), eliding `l.ugt`.
+def xa_air_rt_s_val_in_range_p(e, vmax, env, fs, fuel):
+    return xa_air_rt_s_val_range_loop([[e, vmax, fs]], env, al_wrap((fuel * 4)))
+
+# Emits a proven-in-bounds slice load, sharing `ptr+` base pointers across offsets and direct displacements for constants.
+def xa_air_rt_s_emit_elided_load(w, extra_off, sl, idx_src, idx, env, fs):
+    ptr = head(sl)
+    slen = nth(1, sl)
+    ms = xa_air_rt_s_mem_sym(w)
+    sp = xa_air_rt_s_split_base_off(idx_src, extra_off, w, env, fs)
+    if ((not (sp is None)) and al_eq(head(sp), sym("const"))):
+        ld = [sym("load"), ms, ptr, tail(sp)]
+        if al_num_eq(w, 8):
+            return ld
+        else:
+            return [sym("zext"), sym("i64"), ld]
+    elif (al_num_eq(w, 8) and al_num_eq(extra_off, 0)):
+        return [sym("load"), sym("i64"), ptr, idx]
+    elif ((not (sp is None)) and (tail(sp) > 0)):
+        return [sym("xa-s-load-w"), w, tail(sp), sym("none"), ptr, slen, head(sp)]
+    elif ((not (sp is None)) and (al_num_eq(w, 2) or al_num_eq(w, 4))):
+        return [sym("zext"), sym("i64"), [sym("load"), ms, [sym("ptr+"), ptr, head(sp)], 0]]
+    elif al_num_eq(extra_off, 0):
+        if al_num_eq(w, 8):
+            return [sym("load"), sym("i64"), ptr, idx]
+        elif al_num_eq(w, 1):
+            return [sym("zext"), sym("i64"), [sym("load"), sym("i8"), ptr, idx]]
+        else:
+            return [sym("xa-s-load-w"), w, 0, sym("none"), ptr, slen, idx]
+    else:
+        return [sym("xa-s-load-w"), w, extra_off, sym("none"), ptr, slen, idx]
+
+# Emits a proven-in-bounds slice store, sharing `ptr+` base pointers and dropping `l.ugt` when value range is proven.
+def xa_air_rt_s_emit_elided_store(w, extra_off, sl, idx_src, idx, val_src, val, env, fs):
+    ptr = head(sl)
+    slen = nth(1, sl)
+    ms = xa_air_rt_s_mem_sym(w)
+    vmax = xa_air_rt_s_vmax(w)
+    lit_ok = (
+        al_bool((vmax >= 0)) and
+        (
+            numberp(val) and
+            (al_bool((not f64p(val))) and (al_bool((val >= 0)) and al_bool((val <= vmax))))
+        )
+    )
+    val_ok = (
+        True
+        if al_num_eq(w, 8)
+        else (lit_ok if al_truthy(lit_ok) else xa_air_rt_s_val_in_range_p(val_src, vmax, env, fs, 8))
+    )
+    sp = xa_air_rt_s_split_base_off(idx_src, extra_off, w, env, fs)
+    vform = (val if al_num_eq(w, 8) else [sym("trunc"), ms, val])
+    if (al_truthy(val_ok) and (not (sp is None)) and al_eq(head(sp), sym("const"))):
+        return [sym("store"), ms, ptr, tail(sp), vform]
+    elif ((not (sp is None)) and al_eq(head(sp), sym("const"))):
+        if al_num_eq(w, 1):
+            return [sym("xa-s-byte-put"), sym("none"), ptr, slen, tail(sp), val]
+        else:
+            return [sym("xa-s-put-w"), w, 0, sym("none"), ptr, slen, tail(sp), val]
+    elif ((al_num_eq(w, 8) or al_truthy(lit_ok)) and (not (sp is None)) and (tail(sp) > 0)):
+        return [sym("xa-s-put-w"), w, tail(sp), sym("none"), ptr, slen, head(sp), val]
+    elif (al_truthy(val_ok) and
+        (not (sp is None)) and
+        ((tail(sp) > 0) or al_num_eq(w, 2) or al_num_eq(w, 4))):
+        return [sym("store"), ms, [sym("ptr+"), ptr, head(sp)], tail(sp), vform]
+    elif (al_truthy(val_ok) and al_num_eq(extra_off, 0) and (al_num_eq(w, 1) or al_num_eq(w, 8))):
+        return [sym("store"), ms, ptr, idx, vform]
+    elif ((not (sp is None)) and (tail(sp) > 0)):
+        return [sym("xa-s-put-w"), w, tail(sp), sym("none"), ptr, slen, head(sp), val]
+    elif (al_num_eq(w, 1) and al_num_eq(extra_off, 0)):
+        return [sym("xa-s-byte-put"), sym("none"), ptr, slen, idx, val]
+    else:
+        return [sym("xa-s-put-w"), w, extra_off, sym("none"), ptr, slen, idx, val]
+
+# Records proven natural base alignment (`4` or `8` bytes) for slice `sl` only when `idx` is an integer literal
+# divisible by `w` (`idx mod w == 0`, so `(base | idx) & (w-1) == 0` / `(base + idx) & (w-1) == 0` strictly implies `base mod w == 0`).
+def xa_air_rt_s_add_mmio_align(sl, idx, w, fs):
+    if (numberp(idx) and (not f64p(idx)) and al_num_eq((idx % w), 0)):
+        n = symbol_to_string(nth(1, sl))
+        z = xa_air_rt_s_zero()
+        fs1 = xa_air_rt_s_fact_add(fs, ("xa-s-al4-" + n), z, 0)
+        if al_num_eq(w, 8):
+            return xa_air_rt_s_fact_add(fs1, ("xa-s-al8-" + n), z, 0)
+        else:
+            return fs1
+    else:
+        return fs
+
+# True when `fs` already proves slice `sl` is naturally `w`-byte aligned and `idx` is an aligned constant offset.
+def xa_air_rt_s_mmio_aligned_p(sl, idx, w, fs):
+    return (
+        (
+            (
+                xa_air_rt_s_direct_p(fs, (("xa-s-al8-" if al_num_eq(w, 8) else "xa-s-al4-") + symbol_to_string(nth(1, sl))), xa_air_rt_s_zero(), 0)
+                if al_num_eq((idx % w), 0)
+                else None
+            )
+            if (not f64p(idx))
+            else None
+        )
+        if numberp(idx)
+        else None
+    )
+
 # Describes a checked read as (slice index span width), or nil for a different expression.
 def xa_air_rt_s_read_span(e, env):
     if (not pairp(e)):
@@ -1460,13 +1709,35 @@ def xa_air_rt_s_after_access(sl, index, span, env, entry, fs):
     else:
         return xa_air_rt_s_fact_add(xa_air_rt_s_fact_add(next, z, head(idx), tail(idx)), head(idx), n, (0 - (tail(idx) + span)))
 
-# Learn only from a directly evaluated checked read, never from an unchecked or conditional subexpression.
-def xa_air_rt_s_after_read(e, env, entry, fs):
-    span = xa_air_rt_s_read_span(e, env)
-    if (span is None):
+# Worklist walk learning bounds and MMIO alignment from strictly evaluated checked reads (never into if/and/or).
+def xa_air_rt_s_after_read_loop(stk, env, entry, fs):
+    if (stk is None):
         return fs
     else:
-        return xa_air_rt_s_after_access(xa_air_rt_s_slice(head(span), env), nth(1, span), nth(2, span), env, entry, fs)
+        e = head(stk)
+        rest = tail(stk)
+        span = xa_air_rt_s_read_span(e, env)
+        if (not (span is None)):
+            sl = xa_air_rt_s_slice(head(span), env)
+            op = head(e)
+            fs1 = xa_air_rt_s_after_access(sl, nth(1, span), nth(2, span), env, entry, fs)
+            fs2 = (xa_air_rt_s_add_mmio_align(sl, nth(1, span), 4, fs1) if al_eq(op, sym("mmio-load-u32")) else (xa_air_rt_s_add_mmio_align(sl, nth(1, span), 8, fs1) if al_eq(op, sym("mmio-load-u64")) else fs1))
+            return xa_air_rt_s_after_read_loop(cons(nth(1, span), rest), env, entry, fs2)
+        elif (pairp(e) and al_truthy(xa_air_proper_list_p(e))):
+            op = head(e)
+            n = xa_list_len(e)
+            if (al_num_eq(n, 2) and al_truthy(xa_air_rt_s_unop_p(op))):
+                return xa_air_rt_s_after_read_loop(cons(nth(1, e), rest), env, entry, fs)
+            elif (al_num_eq(n, 3) and (al_truthy(xa_air_rt_s_binop_p(op)) or al_truthy(xa_air_rt_s_shift_p(op)))):
+                return xa_air_rt_s_after_read_loop(cons(nth(1, e), cons(nth(2, e), rest)), env, entry, fs)
+            else:
+                return xa_air_rt_s_after_read_loop(rest, env, entry, fs)
+        else:
+            return xa_air_rt_s_after_read_loop(rest, env, entry, fs)
+
+# Learn from strictly evaluated checked reads (and MMIO alignment), never from unchecked or conditional subexpressions.
+def xa_air_rt_s_after_read(e, env, entry, fs):
+    return xa_air_rt_s_after_read_loop([e], env, entry, fs)
 
 # Expands sequential let* scalar bindings left-to-right, returning (bindings env facts names).
 def xa_air_rt_s_bindings(bs, env, fs, acc, names):
@@ -1558,6 +1829,7 @@ def xa_air_rt_s_while_fix(x, env, base, cands, brk):
         ]
 
 # Keeps the slice's raw ABI base for alignment and selects residual bounds mode from `fs`.
+# Emits a direct volatile load when bounds and natural base+offset alignment are already proven in `fs`.
 def xa_air_rt_s_mmio_form(x, env, fs, write_p):
     op = head(x)
     w = (4 if (al_eq(op, sym("mmio-load-u32")) or al_eq(op, sym("mmio-put-u32!"))) else 8)
@@ -1571,6 +1843,11 @@ def xa_air_rt_s_mmio_form(x, env, fs, write_p):
     args = [cons(w, mode), head(sl), nth(1, sl), nth(3, sl), idx]
     if al_truthy(write_p):
         return cons(sym("xa-s-mmio-put"), append(args, [xa_air_rt_s_expr(nth(3, x), sym("i64"), env, fs)]))
+    elif (al_eq(mode, sym("none")) and al_truthy(xa_air_rt_s_mmio_aligned_p(sl, idx, w, fs))):
+        if al_num_eq(w, 8):
+            return [sym("load-vol"), sym("i64"), head(sl), idx]
+        else:
+            return [sym("zext"), sym("i64"), [sym("load-vol"), sym("i32"), head(sl), idx]]
     else:
         return cons(sym("xa-s-mmio-load"), args)
 
@@ -1589,7 +1866,7 @@ def xa_air_rt_s_stmt(x, env, fs, brk):
             if al_eq(xa_air_rt_s_binding(v, env), sym("i64")):
                 return [
                     [sym("set!"), v, xa_air_rt_s_expr(nth(2, x), sym("i64"), env, fs)],
-                    xa_air_rt_s_assign(fs, symbol_to_string(v), nth(2, x), env),
+                    xa_air_rt_s_assign(xa_air_rt_s_after_read(nth(2, x), env, fs, fs), symbol_to_string(v), nth(2, x), env),
                     None,
                     brk
                 ]
@@ -1598,11 +1875,17 @@ def xa_air_rt_s_stmt(x, env, fs, brk):
         elif (al_eq(op, sym("put!")) and al_num_eq(n, 4)):
             sl = xa_air_rt_s_mut_slice(nth(1, x), env)
             idx = xa_air_rt_s_expr(nth(2, x), sym("i64"), env, fs)
-            val = xa_air_rt_s_expr(nth(3, x), sym("i64"), env, fs)
-            mode = xa_air_rt_s_check_mode(nth(2, x), sl, 1, env, fs)
+            fs1 = xa_air_rt_s_after_read(nth(2, x), env, fs, fs)
+            val = xa_air_rt_s_expr(nth(3, x), sym("i64"), env, fs1)
+            fs2 = xa_air_rt_s_after_read(nth(3, x), env, fs1, fs1)
+            mode = xa_air_rt_s_check_mode(nth(2, x), sl, 1, env, fs1)
             return [
-                [sym("xa-s-byte-put"), mode, head(sl), nth(1, sl), idx, val],
-                xa_air_rt_s_after_access(sl, nth(2, x), 1, env, fs, fs),
+                (
+                    xa_air_rt_s_emit_elided_store(1, 0, sl, nth(2, x), idx, nth(3, x), val, env, fs1)
+                    if al_eq(mode, sym("none"))
+                    else [sym("xa-s-byte-put"), mode, head(sl), nth(1, sl), idx, val]
+                ),
+                xa_air_rt_s_after_access(sl, nth(2, x), 1, env, fs2, fs2),
                 None,
                 brk
             ]
@@ -1611,11 +1894,17 @@ def xa_air_rt_s_stmt(x, env, fs, brk):
             w = (2 if al_eq(op, sym("put-u16!")) else (4 if al_eq(op, sym("put-u32!")) else 8))
             sl = xa_air_rt_s_mut_slice(nth(1, x), env)
             idx = xa_air_rt_s_expr(nth(2, x), sym("i64"), env, fs)
-            val = xa_air_rt_s_expr(nth(3, x), sym("i64"), env, fs)
-            mode = xa_air_rt_s_check_mode(nth(2, x), sl, w, env, fs)
+            fs1 = xa_air_rt_s_after_read(nth(2, x), env, fs, fs)
+            val = xa_air_rt_s_expr(nth(3, x), sym("i64"), env, fs1)
+            fs2 = xa_air_rt_s_after_read(nth(3, x), env, fs1, fs1)
+            mode = xa_air_rt_s_check_mode(nth(2, x), sl, w, env, fs1)
             return [
-                [sym("xa-s-put-w"), w, 0, mode, head(sl), nth(1, sl), idx, val],
-                xa_air_rt_s_after_access(sl, nth(2, x), w, env, fs, fs),
+                (
+                    xa_air_rt_s_emit_elided_store(w, 0, sl, nth(2, x), idx, nth(3, x), val, env, fs1)
+                    if al_eq(mode, sym("none"))
+                    else [sym("xa-s-put-w"), w, 0, mode, head(sl), nth(1, sl), idx, val]
+                ),
+                xa_air_rt_s_after_access(sl, nth(2, x), w, env, fs2, fs2),
                 None,
                 brk
             ]
@@ -1624,7 +1913,7 @@ def xa_air_rt_s_stmt(x, env, fs, brk):
             sl = xa_air_rt_s_mut_slice(nth(1, x), env)
             return [
                 xa_air_rt_s_mmio_form(x, env, fs, True),
-                xa_air_rt_s_after_access(sl, nth(2, x), w, env, fs, fs),
+                xa_air_rt_s_add_mmio_align(sl, nth(2, x), w, xa_air_rt_s_after_access(sl, nth(2, x), w, env, fs, fs)),
                 None,
                 brk
             ]
@@ -1645,11 +1934,17 @@ def xa_air_rt_s_stmt(x, env, fs, brk):
             w = nth(1, fld)
             sl = xa_air_rt_s_mut_slice(nth(3, x), env)
             idx = xa_air_rt_s_expr(nth(4, x), sym("i64"), env, fs)
-            val = xa_air_rt_s_expr(nth(5, x), sym("i64"), env, fs)
-            mode = xa_air_rt_s_check_mode(nth(4, x), sl, (off + w), env, fs)
+            fs1 = xa_air_rt_s_after_read(nth(4, x), env, fs, fs)
+            val = xa_air_rt_s_expr(nth(5, x), sym("i64"), env, fs1)
+            fs2 = xa_air_rt_s_after_read(nth(5, x), env, fs1, fs1)
+            mode = xa_air_rt_s_check_mode(nth(4, x), sl, (off + w), env, fs1)
             return [
-                [sym("xa-s-put-w"), w, off, mode, head(sl), nth(1, sl), idx, val],
-                xa_air_rt_s_after_access(sl, nth(4, x), (off + w), env, fs, fs),
+                (
+                    xa_air_rt_s_emit_elided_store(w, off, sl, nth(4, x), idx, nth(5, x), val, env, fs1)
+                    if al_eq(mode, sym("none"))
+                    else [sym("xa-s-put-w"), w, off, mode, head(sl), nth(1, sl), idx, val]
+                ),
+                xa_air_rt_s_after_access(sl, nth(4, x), (off + w), env, fs2, fs2),
                 None,
                 brk
             ]
