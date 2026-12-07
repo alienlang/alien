@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 174 fns, 0 structs | 90 effectful]
+# [Alien pure view (python) | 175 fns, 0 structs | 90 effectful]
 # effects: sys-exec=1, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2450,6 +2450,7 @@ def xrt_fmt_check_test_files():
     return [
         "tests/exp_prox_opt_test.aln",
         "tests/exp_prox_opt_edge_test.aln",
+        "tests/multi_target/p10_mt_apple_android_ml_test.aln",
         "tests/tooling_harness_check.aln",
         "tests/t2_cli_flags.aln",
         "tests/act2_oom_check.aln",
@@ -2800,6 +2801,13 @@ def xrt_compression_jobs(cfg):
         xrt_cmd_job("exp-lz4-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["lz4"]), env, wd, None)
     ]
 
+# Adds the P10-MT1 Apple / Android / on-device ML (SDK-free Vulkan kernels, Android ELF, Mach-O) suite.
+def xrt_mt_ml_jobs(cfg):
+    repo = cfg.get("repo")
+    wd = (repo if al_truthy(cfg.get("need-cd")) else None)
+    env = [cons("PATH", cfg.get("script-path"))]
+    return [xrt_cmd_job("p10-mt-apple-android-ml", "", xrt_aln_script(repo, "tests/multi_target/p10_mt_apple_android_ml_test.aln", None), env, wd, 300)]
+
 # Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
 # local
 def xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b):
@@ -3107,7 +3115,7 @@ def xrt_do_linux_test_body(st, cfg, jobs, lean_log, irv_log):
     if (test_config is None):
         return xrt_record_step(st, "test-config", "failed to create temp XDG_CONFIG_HOME dir\n", 1, "", "")
     else:
-        w1 = append(xrt_wave1_jobs(cfg, irv_log), xrt_compression_jobs(cfg))
+        w1 = append(xrt_wave1_jobs(cfg, irv_log), append(xrt_compression_jobs(cfg), xrt_mt_ml_jobs(cfg)))
         st1 = (xrt_run_wave(st, jobs, w1) if (jobs > 1) else xrt_run_serial_list(st, w1))
         st2 = ((
             lambda q:

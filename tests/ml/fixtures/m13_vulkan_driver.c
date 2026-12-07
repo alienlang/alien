@@ -39,7 +39,7 @@ static int g_checks = 0;
 
 enum { IT_NONE = 0, IT_VOID, IT_BOOL, IT_INT, IT_FLOAT, IT_VEC, IT_ARR, IT_RTARR, IT_STRUCT, IT_PTR, IT_FN };
 enum { REG_SB = 1, REG_PC, REG_WG, REG_FN, REG_IN };
-#define IT_MAX_MEM 8
+#define IT_MAX_MEM 16
 #define IT_MAX_BIND 8
 #define IT_STEP_LIMIT 200000000ull
 
@@ -1272,6 +1272,9 @@ static void live_api_checks(void) {
     printf("[%s] live handle / overflow / size / alias guards, active_handles == 0\n", g_failures == before ? "PASS" : "FAIL");
 }
 
+/* M13_VULKAN_DRIVER_NO_MAIN lets other drivers (tests/multi_target/fixtures/p10_vulkan_llm_driver.c)
+ * reuse the interpreter, live-buffer and comparison helpers above without this entry point. */
+#ifndef M13_VULKAN_DRIVER_NO_MAIN
 int main(int argc, char **argv) {
     const char *dump_dir = NULL, *loader = NULL;
     bool require_live = false;
@@ -1312,3 +1315,4 @@ int main(int argc, char **argv) {
     if (g_failures == 0) printf("M13_VULKAN_DRIVER_PASSED\n");
     return g_failures == 0 ? 0 : 1;
 }
+#endif /* M13_VULKAN_DRIVER_NO_MAIN */
