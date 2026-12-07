@@ -66,8 +66,8 @@
 #define TCB_A_ENTRY_RSP (U_STACK + 0x1000)
 #define TCB_A2_RSP (U_STACK + 0x3000)
 
-extern const char kmd_kstart0[], kmd_kstart1[], kmd_sc0[], kmd_sc1[], kmd_exc0[], kmd_exc1[];
-extern const char kmd_irq40_1[], kmd_irq41_1[], kmd_irq42_1[], kmd_spurious0[], kmd_spurious1[];
+extern const char kmd_kstart0[], kmd_kstart1[], kmd_sc0[], kmd_sc1[], kmd_exc0[], kmd_exc1[], kmd_compat_reject[];
+extern const char kmd_irq40_1[], kmd_irq41_1[], kmd_irq42_1[], kmd_irq_noinv_sample1[], kmd_spurious0[], kmd_spurious1[];
 extern const char kmd_pollsrv1[], kmd_h_zero[], kmd_h_mmio_floor[];
 extern const char kmd_h_ipi_floor[], kmd_h_ipi_floor_ack[], kmd_h_shoot_floor[], kmd_h_shoot_floor_ack[];
 extern const char kmd_h_probe_pte[], kmd_h_poll_floor_srv[];
@@ -78,6 +78,7 @@ extern const char __start_guest_user[], __stop_guest_user[];
 extern const char ku_ipc[], ku_b_entry[], ku_pf[], ku_bp[], ku_crash[], ku_blk[], ku_mmio_floor[], ku_shoot[];
 extern const char ku_smp[], ku_spin[], ku_probe_secret[], ku_probe_kernel[], ku_probe_cr3[], ku_probe_caps[];
 extern const char ku_probe_tlb[], ku_probe_sse[], ku_probe_x87[];
+extern const char ku_probe_write_secret[], ku_probe_write_code[], ku_probe_nx[], ku_probe_sysret_clean[];
 extern const char ku_probe_pf_zero[], ku_probe_ep_wrap[], ku_probe_smp[], ku_probe_respawn[], ku_probe_vio[];
 #define UVA(sym) (U_CODE + (uint64_t)((sym) - __start_guest_user))
 
@@ -101,6 +102,7 @@ typedef int64_t (*hfn)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 typedef struct {
     uint8_t *bytes;
     size_t size;
+    uint64_t trap_off;
     uint64_t off[H_COUNT];
 } AosImage;
 static AosImage aos;
@@ -123,46 +125,106 @@ static int64_t hcall(int impl, int h, int64_t a, int64_t b, int64_t c, int64_t d
     return ((hfn)(uintptr_t)hand(impl, h, 0))(a, b, c, d, e, f);
 }
 
-/* Loads only trusted output of kvm_md_kernels.aln: one R+X PT_LOAD at file offset 0. */
+/* Use subtraction for file and address intervals; no unchecked start+length in header parsing. */
+static int extent(uint64_t start, uint64_t len, uint64_t lo, uint64_t hi) {
+    return start >= lo && start <= hi && len <= hi - start;
+}
+
+static int elf_header_ok(const Elf64_Ehdr *e, uint64_t header_bytes, int allow_dyn) {
+    return !memcmp(e->e_ident, ELFMAG, SELFMAG) && e->e_ident[EI_CLASS] == ELFCLASS64 &&
+           e->e_ident[EI_DATA] == ELFDATA2LSB && e->e_ident[EI_VERSION] == EV_CURRENT &&
+           e->e_version == EV_CURRENT &&
+           (e->e_type == ET_EXEC || (allow_dyn && e->e_type == ET_DYN)) &&
+           e->e_machine == EM_X86_64 && !e->e_flags && e->e_ehsize == sizeof(*e) &&
+           e->e_phentsize == sizeof(Elf64_Phdr) && e->e_phnum &&
+           (e->e_phoff % _Alignof(Elf64_Phdr)) == 0 &&
+           extent(e->e_phoff, e->e_phnum * sizeof(Elf64_Phdr), sizeof(*e), header_bytes);
+}
+
+static int elf_load_ok(const Elf64_Phdr *p, uint64_t file_bytes, uint64_t lo, uint64_t hi) {
+    return p->p_type == PT_LOAD && (p->p_flags & PF_R) && !(p->p_flags & ~(PF_R | PF_W | PF_X)) &&
+           (p->p_flags & (PF_W | PF_X)) != (PF_W | PF_X) &&
+           p->p_align >= 4096 && (p->p_align & (p->p_align - 1)) == 0 &&
+           !((p->p_vaddr ^ p->p_offset) & 4095) && p->p_filesz <= p->p_memsz &&
+           extent(p->p_offset, p->p_filesz, 0, file_bytes) && extent(p->p_vaddr, p->p_memsz, lo, hi);
+}
+
+/* Accept the exact packed image structure: one offset-zero RX load and one empty RW load. */
+static int aos_headers_ok(const Elf64_Ehdr *e, const Elf64_Phdr p[2], uint64_t size) {
+    if (!elf_header_ok(e, size, 0) || e->e_phnum != 2 || e->e_phoff != sizeof(*e) ||
+        !elf_load_ok(p, size, G_IMG_LO, G_IMG_LO + (G_AOS_HI - G_AOS)) ||
+        !elf_load_ok(p + 1, size, G_IMG_LO, G_IMG_LO + (G_AOS_HI - G_AOS))) return 0;
+    uint64_t header_end = sizeof(*e) + 2 * sizeof(*p);
+    uint64_t padded = (p->p_filesz + 4095) & ~UINT64_C(4095);
+    return p->p_flags == (PF_R | PF_X) && p->p_align == 4096 && !p->p_offset && p->p_vaddr == G_IMG_LO &&
+           p->p_paddr == p->p_vaddr && p->p_filesz == p->p_memsz && p->p_filesz > header_end &&
+           extent(e->e_entry, 1, G_IMG_LO + header_end, G_IMG_LO + p->p_filesz) &&
+           p[1].p_flags == (PF_R | PF_W) && p[1].p_align == 4096 && !p[1].p_filesz && !p[1].p_memsz &&
+           p[1].p_offset == padded && p[1].p_vaddr == G_IMG_LO + padded && p[1].p_paddr == p[1].p_vaddr &&
+           size == padded;
+}
+
+/* Bind unique, strictly ordered routine offsets inside the RX segment [0, aos.size), with
+ * entry < off < trap_off < aos.size (where "end" records the rt_prim_oob trap entry). */
+static int load_offsets(FILE *f, uint64_t entry) {
+    if (entry >= aos.size) return -1;
+    char line[192];
+    uint64_t previous = entry;
+    unsigned found = 0;
+    while (fgets(line, sizeof line, f)) {
+        char *num = strchr(line, ' '), *end;
+        if (!num || num == line) return -1;
+        *num++ = '\0';
+        if (*num < '0' || *num > '9') return -1;
+        errno = 0;
+        uint64_t off = strtoull(num, &end, 10);
+        if (errno || strcmp(end, "\n") || off <= previous || off >= aos.size) return -1;
+        if (!strcmp(line, "end")) {
+            if (found != (1u << H_COUNT) - 1 || fgetc(f) != EOF || ferror(f)) return -1;
+            aos.trap_off = off;
+            return 0;
+        }
+        previous = off;
+        for (int h = 0; h < H_COUNT; ++h)
+            if (!strcmp(line, aos_names[h])) {
+                if (found & (1u << h)) return -1;
+                aos.off[h] = off;
+                found |= 1u << h;
+            }
+    }
+    return -1;
+}
+
+/* Snapshot trusted compiler output before marking it executable; never map a writable file as RX. */
 static void load_aos(const char *elf, const char *offsets) {
-    int fd = open(elf, O_RDONLY | O_CLOEXEC);
+    int fd = open(elf, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     struct stat st;
-    if (fd < 0 || fstat(fd, &st) || st.st_size < (off_t)sizeof(Elf64_Ehdr)) die("open Alien-S image");
     Elf64_Ehdr eh;
-    Elf64_Phdr ph;
-    if (pread(fd, &eh, sizeof eh, 0) != (ssize_t)sizeof eh || memcmp(eh.e_ident, ELFMAG, SELFMAG) ||
-        eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_machine != EM_X86_64 || eh.e_phnum == 0 ||
-        eh.e_phentsize != sizeof(Elf64_Phdr) || eh.e_phoff != sizeof eh ||
-        pread(fd, &ph, sizeof ph, (off_t)eh.e_phoff) != (ssize_t)sizeof ph || ph.p_type != PT_LOAD ||
-        ph.p_offset != 0 || ph.p_filesz == 0 || ph.p_filesz > (uint64_t)st.st_size ||
-        ph.p_filesz > G_AOS_HI - G_AOS) {
+    Elf64_Phdr ph[2];
+    if (fd < 0 || fstat(fd, &st)) die("open Alien-S image");
+    if (!S_ISREG(st.st_mode) || st.st_size < (off_t)(sizeof eh + sizeof ph) ||
+        pread(fd, &eh, sizeof eh, 0) != (ssize_t)sizeof eh ||
+        pread(fd, ph, sizeof ph, sizeof eh) != (ssize_t)sizeof ph || !aos_headers_ok(&eh, ph, (uint64_t)st.st_size)) {
         fprintf(stderr, "kvm_md_bench: bad Alien-S image %s\n", elf);
         exit(1);
     }
-    aos.size = ph.p_filesz;
-    aos.bytes = mmap(NULL, aos.size, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0);
-    close(fd);
+    aos.size = ph[0].p_filesz;
+    aos.bytes = mmap(NULL, aos.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (aos.bytes == MAP_FAILED) die("mmap Alien-S image");
-    FILE *f = fopen(offsets, "r");
-    if (!f) die("open offsets");
-    char name[128];
-    unsigned long long off;
-    int found = 0;
-    while (fscanf(f, "%127s %llu", name, &off) == 2)
-        for (int h = 0; h < H_COUNT; ++h)
-            if (!strcmp(name, aos_names[h])) {
-                if (off >= aos.size) {
-                    fprintf(stderr, "kvm_md_bench: offset of %s out of range\n", name);
-                    exit(1);
-                }
-                aos.off[h] = off;
-                found |= 1 << h;
-            }
-    fclose(f);
-    if (found != (1 << H_COUNT) - 1) {
-        fprintf(stderr, "kvm_md_bench: offsets file lacks kernel handlers\n");
+    if (pread(fd, aos.bytes, aos.size, 0) != (ssize_t)aos.size ||
+        memcmp(aos.bytes, &eh, sizeof eh) || memcmp(aos.bytes + sizeof eh, ph, sizeof ph)) {
+        fprintf(stderr, "kvm_md_bench: incomplete or changed Alien-S image\n");
         exit(1);
     }
+    close(fd);
+    FILE *f = fopen(offsets, "r");
+    if (!f) die("open offsets");
+    if (load_offsets(f, eh.e_entry - G_IMG_LO)) {
+        fprintf(stderr, "kvm_md_bench: invalid Alien-S handler offsets\n");
+        exit(1);
+    }
+    fclose(f);
+    if (mprotect(aos.bytes, aos.size, PROT_READ | PROT_EXEC)) die("mprotect Alien-S image");
 }
 
 /* ---- Kernel state shared by the guest and the single-address-space (sip) arms ---- */
@@ -205,7 +267,7 @@ static void dom_paging(uint8_t *m, uint64_t d) {
 #define PT_A (G_DOM_A + 0x3000)
 #define PT_B (G_DOM_B + 0x3000)
 #define UPTE(f) (FRAME(f) | 0x67 | PTE_NX)
-#define CODE_PTE(f) (FRAME(f) | 0x25)
+#define CODE_PTE(f) (FRAME(f) | PTE_USER_CODE)
 static uint64_t pt_slot(uint64_t va) { return ((va >> 12) & 511) * 8; }
 
 /* Builds the boot kernel state; domain B is built by running the implementation's respawn handler on
@@ -265,10 +327,16 @@ typedef struct {
     struct kvm_run *run[2];
     size_t run_size;
     uint64_t tsc_khz;
-    int pcid, invpcid, smep;
+    int pcid, invpcid, smep, smap;
 } VM;
-static VM vmg = {-1, -1, {-1, -1}, NULL, {NULL, NULL}, 0, 0, 0, 0, 0};
+static VM vmg;
 static const char *kvm_skip_reason;
+static int single_vcpu;
+
+static int env_one(const char *name) {
+    const char *val = getenv(name);
+    return val && !strcmp(val, "1");
+}
 
 static void guest_close(VM *g) {
     for (int c = 0; c < 2; ++c) {
@@ -297,31 +365,73 @@ static struct kvm_cpuid2 *get_supported_cpuid(int kvm_fd) {
 }
 
 static void set_gate(uint8_t *idt, int v, uint64_t h) {
-    uint64_t lo = (h & 0xffff) | (UINT64_C(0x08) << 16) | (UINT64_C(0x8e) << 40) | (((h >> 16) & 0xffff) << 48);
+    uint64_t ist = v == 2 ? 1 : v == 8 ? 2 : v == 18 ? 3 : 0;
+    uint64_t lo = (h & 0xffff) | (UINT64_C(0x08) << 16) | (ist << 32) | (UINT64_C(0x8e) << 40) |
+                  (((h >> 16) & 0xffff) << 48);
     p64(idt, 16 * (uint64_t)v, lo);
     p64(idt, 16 * (uint64_t)v + 8, h >> 32);
 }
 
-/* Static boot structures: kernel identity PD (global supervisor 2 MiB pages), the UC MMIO PD, per-vCPU
- * GDT + TSS + IDT, and the boot address space. */
+#define K_RW (PTE_P | PTE_W | PTE_G | PTE_NX)
+#define K_RX (PTE_P | PTE_G)
+#define K_RO (PTE_P | PTE_G | PTE_NX)
+#define K_2M (1u << 21)
+#define LOW_PT_COUNT (G_AOS_HI / K_2M)
+#define POOL_PT (G_KPT + LOW_PT_COUNT * 4096)
+
+_Static_assert(POOL_PT + 4096 <= G_IST0_LO && G_KPT >= G_VQ + LEN_VQ, "kernel PTs overlap guest state");
+_Static_assert((G_POOL & (K_2M - 1)) == 0 && G_AOS_HI <= G_POOL, "pool and image PTs must be disjoint");
+
+/* Unmapped 4 KiB low-end guard pages: at G_KSTACK{0,1}_GUARD (below G_KSTACK*) and below each IST1..IST3. */
+static int is_stack_guard(uint64_t pa) {
+    for (int c = 0; c < 2; ++c) {
+        uint64_t g0 = c ? G_KSTACK1_GUARD : G_KSTACK0_GUARD;
+        for (int i = 0; i <= 3; ++i)
+            if (pa == g0 - (uint64_t)i * G_IST_STRIDE) return 1;
+    }
+    return 0;
+}
+
+/* Zero every allocated table. Split identity mappings at NULL, stack guards, the images and pool code aliases. */
+static void guest_paging(uint8_t *m) {
+    memset(m + G_PML4_BOOT, 0, 4 * 4096);
+    memset(m + G_KPT, 0, (LOW_PT_COUNT + 1) * 4096);
+    for (uint64_t i = 0; i < G_MEM_SIZE; i += K_2M) {
+        uint64_t pde = G_KPD + 8 * (i >> 21);
+        if (i < G_AOS_HI || i == G_POOL) {
+            uint64_t pt = i == G_POOL ? POOL_PT : G_KPT + (i >> 21) * 4096;
+            p64(m, pde, pt | PTE_P | PTE_W);
+            for (uint64_t off = 0; off < K_2M; off += 4096) {
+                uint64_t pa = i + off;
+                if (pa && !is_stack_guard(pa) && (pa < G_IMG_LO || pa >= G_AOS_HI))
+                    p64(m, pt + 8 * (off >> 12), pa | (pa == FRAME(F_CODE0) || pa == FRAME(F_CODE1) ? K_RO : K_RW));
+            }
+        } else p64(m, pde, i | K_RW | PTE_PS);
+    }
+    uint64_t mmio = K_RW | PTE_PS | PTE_PWT | PTE_PCD;
+    p64(m, G_HIPD + 8 * ((G_VIRTIO >> 21) & 511), G_VIRTIO | mmio);
+    p64(m, G_HIPD + 8 * ((G_LAPIC >> 21) & 511), G_LAPIC | mmio);
+    p64(m, G_PML4_BOOT, G_PDPT_BOOT | PTE_P | PTE_W);
+    p64(m, G_PDPT_BOOT, G_KPD | PTE_P | PTE_W);
+    p64(m, G_PDPT_BOOT + 24, G_HIPD | PTE_P | PTE_W);
+}
+
+/* Set per-vCPU GDT, TSS (normal and emergency stacks with guard pages), and IDT. */
 static void guest_static(uint8_t *m) {
-    for (uint64_t i = 0; i < G_MEM_SIZE >> 21; ++i) p64(m, G_KPD + 8 * i, (i << 21) | 0x183);
-    p64(m, G_HIPD + 8 * ((G_VIRTIO >> 21) & 511), G_VIRTIO | 0x19b);
-    p64(m, G_HIPD + 8 * ((G_LAPIC >> 21) & 511), G_LAPIC | 0x19b);
-    p64(m, G_PML4_BOOT, G_PDPT_BOOT | 3);
-    p64(m, G_PDPT_BOOT, G_KPD | 3);
-    p64(m, G_PDPT_BOOT + 24, G_HIPD | 3);
+    guest_paging(m);
     for (int c = 0; c < 2; ++c) {
         uint64_t gdt = c ? G_GDT1 : G_GDT0, tss = c ? G_TSS1 : G_TSS0, lim = 103;
         p64(m, gdt + 8, UINT64_C(0x00af9b000000ffff));  /* 0x08 kernel code64 */
         p64(m, gdt + 16, UINT64_C(0x00cf93000000ffff)); /* 0x10 kernel data */
-        p64(m, gdt + 24, UINT64_C(0x00cffb000000ffff)); /* 0x18 user code32 (SYSRET base) */
+        p64(m, gdt + 24, 0); /* STAR's base index is not a present compatibility-mode code segment. */
         p64(m, gdt + 32, UINT64_C(0x00cff3000000ffff)); /* 0x20 user data */
         p64(m, gdt + 40, UINT64_C(0x00affb000000ffff)); /* 0x28 user code64 */
         p64(m, gdt + 48, (lim & 0xffff) | ((tss & 0xffffff) << 16) | (UINT64_C(0x89) << 40) |
                              (((tss >> 24) & 0xff) << 56));
         p64(m, gdt + 56, tss >> 32);
         p64(m, tss + 4, c ? G_KSTACK1 : G_KSTACK0);
+        for (int i = 0; i < 3; ++i)
+            p64(m, tss + 36 + 8 * (uint64_t)i, (c ? G_IST1 : G_IST0) - G_IST_STRIDE * (uint64_t)i);
         p16(m, tss + 102, 104);
         uint8_t *idt = m + (c ? G_IDT1 : G_IDT0);
         uint64_t exc = (uint64_t)(uintptr_t)(c ? kmd_exc1 : kmd_exc0);
@@ -331,21 +441,68 @@ static void guest_static(uint8_t *m) {
         if (c) {
             set_gate(idt, IPI_TLB, (uint64_t)(uintptr_t)kmd_irq40_1);
             set_gate(idt, IPI_SMP, (uint64_t)(uintptr_t)kmd_irq41_1);
-            set_gate(idt, IPI_TLB_NOINV, (uint64_t)(uintptr_t)kmd_irq42_1);
+            /* IPI_TLB_NOINV stays bound to kmd_spurious1 except during the explicit P_NOINV probe. */
         }
     }
+}
+
+/* One slot per image page: reject even byte-disjoint segments that share a page. */
+static int map_image(uint8_t *m, uint64_t addr, uint64_t len, uint64_t flags) {
+    if (!len || !extent(addr, len, G_IMG_LO, G_AOS_HI)) return -1;
+    uint64_t page = addr & ~UINT64_C(4095);
+    for (; page < addr + len; page += 4096) {
+        uint64_t slot = G_KPT + 8 * (page >> 12);
+        if (g64(m, slot)) return -1;
+        p64(m, slot, page | flags);
+    }
+    return 0;
 }
 
 extern const Elf64_Ehdr __ehdr_start;
 static int guest_image(uint8_t *m) {
     const Elf64_Ehdr *eh = &__ehdr_start;
+    struct stat st;
+    if (stat("/proc/self/exe", &st) || st.st_size < 4096 || !elf_header_ok(eh, 4096, 1)) return -1;
     const Elf64_Phdr *ph = (const Elf64_Phdr *)((const char *)eh + eh->e_phoff);
+    uint8_t seen[(G_IMG_HI - G_IMG_LO) / 4096] = {0};
+    int seen_ehdr_load = 0;
     for (int i = 0; i < eh->e_phnum; ++i) {
-        if (ph[i].p_type != PT_LOAD) continue;
-        if (ph[i].p_vaddr < G_IMG_LO || ph[i].p_vaddr + ph[i].p_memsz > G_IMG_HI) return -1;
-        memcpy(m + ph[i].p_vaddr, (const void *)(uintptr_t)ph[i].p_vaddr, ph[i].p_memsz);
+        const Elf64_Phdr *p = &ph[i];
+        if (p->p_type != PT_LOAD) continue;
+        if (!elf_load_ok(p, (uint64_t)st.st_size, G_IMG_LO, G_IMG_HI) || !p->p_memsz) return -1;
+        if (p->p_offset == 0) {
+            if ((uintptr_t)eh != p->p_vaddr) return -1; /* require zero load bias (ET_EXEC or fixed-base ET_DYN) */
+            seen_ehdr_load = 1;
+        }
+        uint64_t page = p->p_vaddr & ~UINT64_C(4095);
+        for (; page < p->p_vaddr + p->p_memsz; page += 4096) {
+            uint64_t idx = (page - G_IMG_LO) >> 12;
+            if (seen[idx]) return -1; /* reject even unmapped RW segments that share a page with RX/RO */
+            seen[idx] = 1;
+        }
+        /* Guest stubs and C handlers reference zero host RW data/GOT/BSS: leave PF_W segments unmapped so
+         * any accidental reference traps immediately in Ring 0. Map and copy only RX and RO segments. */
+        if (!(p->p_flags & PF_W)) {
+            if (map_image(m, p->p_vaddr, p->p_memsz, (p->p_flags & PF_X) ? K_RX : K_RO)) return -1;
+            memcpy(m + p->p_vaddr, (const void *)(uintptr_t)p->p_vaddr, p->p_filesz);
+        }
     }
-    return 0;
+    if (!seen_ehdr_load) return -1;
+    for (int h = 0; h < H_COUNT; ++h) {
+        uint64_t at = (uintptr_t)c_fns[h];
+        if (!extent(at, 1, G_IMG_LO, G_IMG_HI) || (g64(m, G_KPT + 8 * (at >> 12)) & (PTE_P | PTE_W | PTE_NX)) != PTE_P)
+            return -1;
+    }
+    const void *const stubs[] = {kmd_kstart0, kmd_kstart1, kmd_sc0, kmd_sc1, kmd_exc0, kmd_exc1, kmd_irq40_1,
+                                 kmd_irq41_1, kmd_irq42_1, kmd_irq_noinv_sample1, kmd_spurious0, kmd_spurious1,
+                                 kmd_pollsrv1, kmd_compat_reject};
+    for (unsigned s = 0; s < sizeof stubs / sizeof *stubs; ++s) {
+        uint64_t at = (uintptr_t)stubs[s];
+        if (!extent(at, 1, G_IMG_LO, G_IMG_HI) || (g64(m, G_KPT + 8 * (at >> 12)) & (PTE_P | PTE_W | PTE_NX)) != PTE_P)
+            return -1;
+    }
+    memcpy(m + G_AOS, aos.bytes, aos.size);
+    return map_image(m, G_AOS, aos.size, K_RX);
 }
 
 static void set_seg(struct kvm_segment *s, uint16_t sel, uint8_t type, uint8_t l) {
@@ -387,17 +544,22 @@ static void vcpu_sregs(VM *g, int c, int pcid) {
     sr.idt.base = c ? G_IDT1 : G_IDT0;
     sr.idt.limit = 256 * 16 - 1;
     sr.cr3 = G_PML4_BOOT;
-    /* PAE, PGE, OSFXSR, OSXMMEXCPT, OSXSAVE (+ PCIDE, SMEP when available). */
-    sr.cr4 = (1u << 5) | (1u << 7) | (1u << 9) | (1u << 10) | (1u << 18) | (pcid ? 1u << 17 : 0) |
-             (g->smep ? 1u << 20 : 0);
-    sr.cr0 = 0x8005003b; /* PG, AM, WP, NE, ET, TS, MP, PE: TS makes any SIMD use trap (#NM), so no vector state crosses domains */
-    sr.efer = (1u << 0) | (1u << 8) | (1u << 10) | (1u << 11); /* SCE, LME, LMA, NXE */
-    if (ioctl(g->vcpu[c], KVM_SET_SREGS, &sr)) die("KVM_SET_SREGS");
+    /* PAE, PGE, OSFXSR, OSXMMEXCPT, OSXSAVE, SMEP, SMAP, and optional PCIDE. */
+    uint64_t cr4 = (1u << 5) | (1u << 7) | (1u << 9) | (1u << 10) | (1u << 18) | (1u << 20) | (1u << 21) |
+                   (pcid ? 1u << 17 : 0);
+    uint64_t cr0 = 0x8005003b; /* PG, AM, WP, NE, ET, TS, MP, PE: TS prevents vector-state sharing. */
+    uint64_t efer = (1u << 0) | (1u << 8) | (1u << 10) | (1u << 11); /* SCE, LME, LMA, NXE */
+    sr.cr4 = cr4, sr.cr0 = cr0, sr.efer = efer;
+    if (ioctl(g->vcpu[c], KVM_SET_SREGS, &sr) || ioctl(g->vcpu[c], KVM_GET_SREGS, &sr)) die("KVM vCPU paging state");
+    if ((sr.cr0 & cr0) != cr0 || sr.cr4 != cr4 || (sr.efer & efer) != efer) {
+        fprintf(stderr, "kvm_md_bench: KVM did not install the required paging protections\n");
+        exit(1);
+    }
 }
 
 static int vcpu_setup(VM *g, int c, struct kvm_cpuid2 *cpuid, uint64_t xcr0) {
     g->vcpu[c] = ioctl(g->vm, KVM_CREATE_VCPU, c);
-    if (g->vcpu[c] < 0) return kvm_skip_reason = "KVM_CREATE_VCPU failed (need 2 vCPUs)", -1;
+    if (g->vcpu[c] < 0) return kvm_skip_reason = "KVM_CREATE_VCPU failed", -1;
     int msz = ioctl(g->kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
     if (msz <= 0 || (size_t)msz < sizeof(*g->run[c])) die("KVM_GET_VCPU_MMAP_SIZE");
     g->run_size = (size_t)msz;
@@ -413,7 +575,7 @@ static int vcpu_setup(VM *g, int c, struct kvm_cpuid2 *cpuid, uint64_t xcr0) {
     /* STAR: SYSRET selector base 0x1b (RPL 3: AMD copies the RPL into SS/CS as stored, like Linux). */
     if (set_msr(g->vcpu[c], 0xc0000081, (UINT64_C(0x1b) << 48) | (UINT64_C(0x08) << 32)) ||
         set_msr(g->vcpu[c], 0xc0000082, (uint64_t)(uintptr_t)(c ? kmd_sc1 : kmd_sc0)) ||
-        set_msr(g->vcpu[c], 0xc0000083, 0) || set_msr(g->vcpu[c], 0xc0000084, 0x47700))
+        set_msr(g->vcpu[c], 0xc0000083, (uintptr_t)kmd_compat_reject) || set_msr(g->vcpu[c], 0xc0000084, SFMASK))
         die("KVM_SET_MSRS");
     /* xAPIC: software enable (SVR = 0x1ff); vCPU 0 latches vCPU 1 (APIC ID 1) as the ICR destination. */
     struct kvm_lapic_state la;
@@ -459,24 +621,45 @@ static int guest_open(VM *g) {
         kvm_skip_reason = "KVM_CREATE_IRQCHIP failed";
         goto skip;
     }
-    if (guest_image(g->mem)) {
-        kvm_skip_reason = "executable segments outside the guest image window";
-        goto skip;
-    }
-    memcpy(g->mem + G_AOS, aos.bytes, aos.size);
     guest_static(g->mem);
+    if (guest_image(g->mem)) {
+        fprintf(stderr, "kvm_md_bench: invalid or overlapping guest image segments\n");
+        exit(1);
+    }
     struct kvm_cpuid2 *cpuid = get_supported_cpuid(g->kvm);
-    uint64_t xcr0 = 3;
-    int strip_pcid = getenv("KMD_NO_PCID") && *getenv("KMD_NO_PCID") == '1'; /* test aid: a CPU without PCID */
+    uint64_t xcr0 = 0;
+    int nx_long_syscall = 0, xsave = 0;
+    int no_pcid = env_one("KMD_NO_PCID"), no_invpcid = env_one("KMD_NO_INVPCID");
     for (uint32_t i = 0; i < cpuid->nent; ++i) {
         struct kvm_cpuid_entry2 *e = &cpuid->entries[i];
-        if (strip_pcid && e->function == 1) e->ecx &= ~(1u << 17);
-        if (strip_pcid && e->function == 7 && e->index == 0) e->ebx &= ~(1u << 10);
-        if (e->function == 0xd && e->index == 0) xcr0 |= e->eax & 0xe7;
-        if (e->function == 1) g->pcid = (e->ecx >> 17) & 1;
-        if (e->function == 7 && e->index == 0) g->invpcid = (e->ebx >> 10) & 1, g->smep = (e->ebx >> 7) & 1;
+        if (e->index != 0) continue;
+        if (e->function == 1) {
+            if (no_pcid) e->ecx &= ~(1u << 17);
+            g->pcid = (e->ecx >> 17) & 1;
+            xsave = (e->ecx >> 26) & 1;
+        }
+        if (e->function == 7) {
+            g->smep = (e->ebx >> 7) & 1;
+            g->smap = (e->ebx >> 20) & 1;
+        }
+        if (e->function == 0xd) xcr0 = e->eax & 0xe7;
+        if (e->function == 0x80000001) {
+            uint32_t required = (1u << 29) | (1u << 20) | (1u << 11); /* long mode, NX and SYSCALL */
+            nx_long_syscall = (e->edx & required) == required;
+        }
     }
-    for (int c = 0; c < 2; ++c)
+    for (uint32_t i = 0; i < cpuid->nent; ++i) {
+        struct kvm_cpuid_entry2 *e = &cpuid->entries[i];
+        if (e->function != 7 || e->index != 0) continue;
+        if (!g->pcid || no_invpcid) e->ebx &= ~(1u << 10);
+        g->invpcid = (e->ebx >> 10) & 1;
+    }
+    if (!nx_long_syscall || !g->smep || !g->smap || !xsave || (xcr0 & 3) != 3) {
+        free(cpuid);
+        kvm_skip_reason = "guest CPUID lacks long mode/SYSCALL/NX/SMEP/SMAP/XSAVE";
+        goto skip;
+    }
+    for (int c = 0; c < 2 - single_vcpu; ++c)
         if (vcpu_setup(g, c, cpuid, xcr0)) {
             free(cpuid);
             goto skip;
@@ -494,6 +677,12 @@ skip:
 
 /* ---- Guest runs ---- */
 typedef struct { struct kvm_regs r; uint64_t exc[8]; int ok; } Exit;
+
+/* Check the entire OUT record before indexing the shared kvm_run mapping. */
+static int exit_io_ok(const struct kvm_run *run, size_t run_size) {
+    return run->exit_reason == KVM_EXIT_IO && run->io.direction == KVM_EXIT_IO_OUT && run->io.port == EXIT_PORT &&
+           run->io.size == 1 && run->io.count == 1 && extent(run->io.data_offset, 1, sizeof(*run), run_size);
+}
 
 /* Runs vCPU c until it reports through the exit port, serving virtio MMIO exits on the way. */
 static void vcpu_go(int c, Exit *x) {
@@ -514,13 +703,18 @@ static void vcpu_go(int c, Exit *x) {
             vio_mmio(run);
             continue;
         }
-        if (run->exit_reason == KVM_EXIT_IO && run->io.port == EXIT_PORT) break;
+        if (exit_io_ok(run, g->run_size)) break;
         if (ioctl(g->vcpu[c], KVM_GET_REGS, &x->r)) die("KVM_GET_REGS");
         fprintf(stderr, "kvm_md_bench: vCPU %d unexpected exit %u at rip %#llx\n", c, run->exit_reason,
                 (unsigned long long)x->r.rip);
         exit(1);
     }
     if (ioctl(g->vcpu[c], KVM_GET_REGS, &x->r)) die("KVM_GET_REGS");
+    const struct kvm_run *run = g->run[c];
+    if (((const uint8_t *)run)[run->io.data_offset] != (uint8_t)x->r.rax) {
+        fprintf(stderr, "kvm_md_bench: inconsistent exit port payload from vCPU %d\n", c);
+        exit(1);
+    }
     memcpy(x->exc, g->mem + (c ? G_PCPU1 : G_PCPU0) + PC_EXC, sizeof x->exc);
     x->ok = 1;
 }
@@ -607,7 +801,7 @@ static const int wl_ops[W_COUNT] = {2, 2, 1, 2, 2, 1, 1, 1};
 
 /* Untimed VMM-initialized fixtures for the legacy traps and the hardening invariants. */
 enum { P_NONE, P_SLICE, P_U32, P_MMIO, P_NOINV, P_PF_ZERO, P_RESP_HIGH, P_OOM1, P_OOM2, P_EP_WRAP, P_SMP_WRAP,
-       P_SMP_FULL, P_BAD_FRAME, P_BAD_ALIGN, P_BAD_RESPAWN, P_VIO };
+       P_SMP_FULL, P_BAD_FRAME, P_BAD_ALIGN, P_BAD_RESPAWN, P_VIO, P_TLB, P_BAD_RSP, P_BAD_FLAGS };
 
 typedef struct {
     int w, impl, pcid, probe;
@@ -678,7 +872,8 @@ static void guest_prepare(const Run *rn) {
     uint64_t smp[6] = {0, 0, ks + KS_CHAN, LEN_CHAN, G_LAPIC, 4096};
     uint64_t recv_a[6] = {0, 0, ks + KS_EP_BA, LEN_EP, 0, 0}, recv_b[6] = {0, 0, ks + KS_EP_AB, LEN_EP, 0, 0};
     uint64_t resp[6] = {ks + KS_CAPS_B, LEN_B_RESP_CTX, ks + KS_BM, LEN_BM, PT_B, 8192};
-    uint64_t ack[6] = {U_SHOOT, 8, ks + KS_MBOX, LEN_MBOX, G_LAPIC, 4096};
+    uint64_t ack[6] = {impl == I_FLOOR ? 0 : ks + KS_MBOX + MBOX_SHOOT_SAMPLE,
+                       8, ks + KS_MBOX, LEN_MBOX, G_LAPIC, 4096};
     uint64_t poll[6] = {0, 0, ks + KS_CHAN, LEN_CHAN, FRAME(F_QUIT), 8};
     if (rn->probe == P_SLICE) send_a[5] = 100;
     for (int k = 0; k < 3; ++k)
@@ -696,12 +891,15 @@ static void guest_prepare(const Run *rn) {
     desc_put(m, G_KTAB_A + 64 * SYS_BLK_INIT, hand(impl, H_BLK_INIT, 1), K_RET | U, blk);
     desc_put(m, G_KTAB_A + 64 * SYS_SHOOT, hand(impl, H_SHOOT, 1), K_INVLPG_FIX, shoot);
     desc_put(m, G_KTAB_A + 64 * SYS_SMP_CALL, hand(impl, H_SMP_CALL, 1), (impl == I_FLOOR ? K_RET : K_SMP_REPLY) | U, smp);
-    desc_put(m, G_KTAB_A + 64 * SYS_MMIO_FLOOR, (uint64_t)(uintptr_t)kmd_h_mmio_floor, K_RET | U, NULL);
-    uint64_t probe[6] = {0, 0, PT_A + pt_slot(U_SHOOT), 8, UPTE(F_SHOOT_B), 0};
-    desc_put(m, G_KTAB_A + 64 * SYS_PROBE_PTE, (uint64_t)(uintptr_t)kmd_h_probe_pte, K_RET | U, probe);
-    desc_put(m, G_KTAB_A + 64 * SYS_PROBE_INV, (uint64_t)(uintptr_t)kmd_h_zero, K_INVLPG_FIX | U, NULL);
-    uint64_t probea[6] = {0, 0, PT_A + pt_slot(U_SHOOT), 8, UPTE(F_SHOOT_A), 0};
-    desc_put(m, G_KTAB_A + 64 * SYS_PROBE_PTE_A, (uint64_t)(uintptr_t)kmd_h_probe_pte, K_RET | U, probea);
+    if (impl == I_FLOOR && (rn->w == W_BLK_ISR || rn->w == W_BLK_POLL))
+        desc_put(m, G_KTAB_A + 64 * SYS_MMIO_FLOOR, (uint64_t)(uintptr_t)kmd_h_mmio_floor, K_RET | U, NULL);
+    if (rn->probe == P_TLB) {
+        uint64_t probe[6] = {0, 0, PT_A + pt_slot(U_SHOOT), 8, UPTE(F_SHOOT_B), 0};
+        uint64_t probea[6] = {0, 0, PT_A + pt_slot(U_SHOOT), 8, UPTE(F_SHOOT_A), 0};
+        desc_put(m, G_KTAB_A + 64 * SYS_PROBE_PTE, (uint64_t)(uintptr_t)kmd_h_probe_pte, K_RET | U, probe);
+        desc_put(m, G_KTAB_A + 64 * SYS_PROBE_INV, (uint64_t)(uintptr_t)kmd_h_zero, K_INVLPG_FIX | U, NULL);
+        desc_put(m, G_KTAB_A + 64 * SYS_PROBE_PTE_A, (uint64_t)(uintptr_t)kmd_h_probe_pte, K_RET | U, probea);
+    }
     desc_put(m, G_KTAB_B + 64 * SYS_SEND, hand(impl, H_SEND, 1), K_SWITCH | U, send_b);
     desc_put(m, XD(0), hand(impl, H_RECV, 1), K_RET, recv_a);
     desc_put(m, XD(1), hand(impl, H_RECV, 1), K_RET, recv_b);
@@ -716,7 +914,11 @@ static void guest_prepare(const Run *rn) {
     if (rn->probe == P_VIO) desc_put(m, G_KTAB_A + 64 * SYS_PROBE_VIO, (uint64_t)(uintptr_t)kmd_h_vio_evil, K_RET | U, blk);
     desc_put(m, XD(4), hand(impl, H_TLB_ACK, 1), K_RET, ack);
     desc_put(m, XD(5), hand(impl, H_SMP_SERVE, 1), K_RET, smp);
-    desc_put(m, XD(6), hand(impl, H_TLB_ACK, 1), K_RET, ack);
+    /* Scope the test-only no-INVLPG control stub and descriptor strictly to P_NOINV; disarm in normal runs. */
+    set_gate(m + G_IDT1, IPI_TLB_NOINV,
+             (uint64_t)(uintptr_t)(rn->probe == P_NOINV ? kmd_irq_noinv_sample1 : kmd_spurious1));
+    if (rn->probe == P_NOINV) desc_put(m, XD(6), hand(impl, H_TLB_ACK, 1), K_RET, ack);
+    else desc_put(m, XD(6), (uint64_t)(uintptr_t)kmd_h_zero, K_RET, NULL);
     desc_put(m, XD(7), hand(impl, H_POLL, 1), K_RET, poll);
     memset(m + G_TCB_A, 0, 3 * 0x200);
     uint64_t A = G_TCB_A, B = G_TCB_B, A2 = G_TCB_A2;
@@ -738,8 +940,9 @@ static void guest_prepare(const Run *rn) {
     p64(m, A + T_SWTCB, B);
     p64(m, A + T_PCID, rn->pcid ? 1 : 0);
     p64(m, A + T_RIP, entry);
-    p64(m, A + T_RSP, TCB_A_ENTRY_RSP);
-    p64(m, A + T_RFL, 0x202);
+    p64(m, A + T_RSP, rn->probe == P_BAD_RSP ? U_STACK - 1 : TCB_A_ENTRY_RSP);
+    p64(m, A + T_ERSP, TCB_A_ENTRY_RSP);
+    p64(m, A + T_RFL, rn->probe == P_BAD_FLAGS ? 0x3202 : 0x202);
     p64(m, A + T_RBX, rn->w == W_BLK_ISR || rn->w == W_SMP_POLL ? 1 : 0);
     p64(m, B + T_CR3, G_DOM_B | pb);
     p64(m, B + T_KTAB, G_KTAB_B);
@@ -758,6 +961,7 @@ static void guest_prepare(const Run *rn) {
     p64(m, A2 + T_KTAB, G_KTAB_A2);
     p64(m, A2 + T_RIP, UVA(ku_spin));
     p64(m, A2 + T_RSP, TCB_A2_RSP);
+    p64(m, A2 + T_ERSP, TCB_A2_RSP);
     p64(m, A2 + T_RFL, 0x202);
     for (int c = 0; c < 2; ++c) {
         uint64_t pc = c ? G_PCPU1 : G_PCPU0;
@@ -774,14 +978,34 @@ static void guest_prepare(const Run *rn) {
     for (int i = 8; i < 512; ++i) m[G_VQ + VQ_WBUF + i] = (uint8_t)(i * 7 + 3);
     vio_reset();
     vio_faults = 0;
+    vio_run_requests = 0;
 }
 
 static void exit_dump(const char *what, const Exit *x);
 static int is_smp(int w) { return w == W_SHOOT || w == W_SMP_IPI || w == W_SMP_POLL; }
+static int64_t parse(const char *s, int64_t lo, int64_t hi);
 
-/* Runs one guest workload; SMP workloads first start vCPU 1 (Ring-3 spinner or Ring-0 polling server)
- * and wait until it is running, then stop it through the quit page after vCPU 0 exits. */
+/* Size the fail-stop watchdog generously for workload/iteration count, or accept KMD_WATCHDOG_SECS. */
+static unsigned guest_watchdog_secs(const Run *rn, int64_t n) {
+    const char *env = getenv("KMD_WATCHDOG_SECS");
+    if (env && *env) return (unsigned)parse(env, 1, 3600);
+    int heavy = rn->w == W_BLK_ISR || rn->w == W_BLK_POLL || rn->w == W_SHOOT || rn->w == W_SMP_IPI;
+    int64_t scaled = 120 + n / (heavy ? 2000 : 20000);
+    return (unsigned)(scaled > 3600 ? 3600 : scaled);
+}
+
+/* A stuck vCPU, floor loop or peer must stop the process with a failure, never emit a sample. */
+static void guest_timed_out(int signal) {
+    (void)signal;
+    static const char msg[] = "kvm_md_bench: guest run timed out\n";
+    ssize_t ignored = write(STDERR_FILENO, msg, sizeof msg - 1);
+    (void)ignored;
+    _exit(124);
+}
+
+/* Start the peer only for SMP workloads and stop it through the quit page after vCPU 0 exits. */
 static Exit guest_exec(const Run *rn, int64_t n, uint64_t *wall_ns) {
+    alarm(guest_watchdog_secs(rn, n));
     for (int c = 0; c < 1 + is_smp(rn->w); ++c) vcpu_sregs(&vmg, c, rn->pcid);
     guest_prepare(rn);
     if (is_smp(rn->w)) {
@@ -818,6 +1042,7 @@ static Exit guest_exec(const Run *rn, int64_t n, uint64_t *wall_ns) {
             exit(1);
         }
     }
+    alarm(0);
     return x;
 }
 
@@ -828,6 +1053,19 @@ static void exit_dump(const char *what, const Exit *x) {
             what, (unsigned long long)x->r.rax, (unsigned long long)x->r.rdi, (unsigned long long)x->r.rsi, (unsigned long long)x->r.rcx,
             (unsigned long long)x->r.rip, (unsigned long long)x->exc[0], (unsigned long long)x->exc[1],
             (unsigned long long)x->exc[2], (unsigned long long)x->exc[6], (unsigned long long)x->exc[7]);
+}
+
+/* Independent payload oracle: differential state hashes alone cannot detect a shared failure. */
+static uint64_t guest_expected(int w, uint64_t n) {
+    uint64_t triangle = n * (n - 1) / 2;
+    switch (w) {
+    case W_IPC: case W_SMP_IPI: case W_SMP_POLL: return 3 * triangle + n;
+    case W_PF: return triangle;
+    case W_RESPAWN: return triangle + 2 * n;
+    case W_BLK_ISR: case W_BLK_POLL: return triangle * UINT64_C(0x9E3779B97F4A7C15);
+    case W_SHOOT: return (n / 2) * VAL_A + ((n + 1) / 2) * VAL_B;
+    default: abort();
+    }
 }
 
 /* Timed guest run: the Ring-3 loop must exit normally; cycles come from Ring-3 RDTSC. */
@@ -846,11 +1084,21 @@ static Result guest_run(const Run *rn, int64_t n) {
         exit(1);
     }
     uint64_t sum = x.r.rsi;
+    int block = rn->w == W_BLK_ISR || rn->w == W_BLK_POLL;
+    if (rn->impl != I_FLOOR && (sum != guest_expected(rn->w, (uint64_t)n) ||
+                               (block && (vio.requests != 2 * (uint64_t)n ||
+                                          vio_run_requests != 2 * (uint64_t)n)))) {
+        char what[96];
+        snprintf(what, sizeof what, "%s/%s failed the independent payload/completion oracle", wl_names[rn->w],
+                 impl_names[rn->impl]);
+        exit_dump(what, &x);
+        exit(1);
+    }
     if (rn->w == W_SHOOT && rn->impl != I_FLOOR && x.r.rbx != 0) {
         fprintf(stderr, "kvm_md_bench: shootdown read %llu stale values with INVLPG\n", (unsigned long long)x.r.rbx);
         exit(1);
     }
-    return (Result){x.r.rdi, fold_state(sum, vmg.mem, rn->w == W_BLK_ISR || rn->w == W_BLK_POLL), wall};
+    return (Result){x.r.rdi, fold_state(sum, vmg.mem, block), wall};
 }
 
 /* ---- Single-address-space (software-isolated) arms: the same handlers called directly ---- */
@@ -913,16 +1161,205 @@ static int probe_fail(const char *what) {
     return -1;
 }
 
-/* Hardware isolation: A cannot read B's page, kernel memory or CR3; bad capabilities are rejected; the
- * legal IPC channel still reaches B's private page and B's data word at the same VA as A's. */
+static uint64_t idt_gate_addr(const uint8_t *m, uint64_t idt, int v) {
+    uint64_t lo = g64(m, idt + 16 * (uint64_t)v);
+    uint64_t hi = g64(m, idt + 16 * (uint64_t)v + 8);
+    return (lo & 0xffff) | (((lo >> 48) & 0xffff) << 16) | (hi << 32);
+}
+
+/* Check permission, guard-page, TSS/IDT, and full PML4/PDPT/PD/PT policy directly on the VMM-built tables. */
+static int mapping_probe(int impl) {
+    const Run rn = {W_IPC, impl, vmg.pcid, P_NONE, 0};
+    guest_prepare(&rn);
+    const uint8_t *m = vmg.mem;
+    if (g64(m, G_GDT0 + 24) || g64(m, G_GDT1 + 24)) return probe_fail("compatibility-mode descriptor must be absent");
+    /* Full boot PML4 and PDPT scan: zero stray entries, U=0 and PS=0 on every supervisor link. */
+    const uint64_t ad_mask = ~(uint64_t)(PTE_A | PTE_D);
+    const uint64_t a_mask = ~(uint64_t)PTE_A;
+    for (uint64_t i = 0; i < 512; ++i) {
+        uint64_t pml4e = g64(m, G_PML4_BOOT + 8 * i);
+        uint64_t want_pml4 = i == 0 ? (G_PDPT_BOOT | PTE_P | PTE_W) : 0;
+        if (want_pml4 ? (pml4e & a_mask) != want_pml4 : pml4e != 0) return probe_fail("boot PML4 entries");
+        uint64_t pdpte = g64(m, G_PDPT_BOOT + 8 * i);
+        uint64_t want_pdpt = i == 0 ? (G_KPD | PTE_P | PTE_W) : i == 3 ? (G_HIPD | PTE_P | PTE_W) : 0;
+        if (want_pdpt ? (pdpte & a_mask) != want_pdpt : pdpte != 0) return probe_fail("boot PDPT entries");
+    }
+    /* Full kernel PD and 4 KiB kernel PT scan: NULL, stack guards, W^X, U=0, and unmapped host RW. */
+    for (uint64_t i = 0; i < 512; ++i) {
+        uint64_t pde = g64(m, G_KPD + 8 * i);
+        if (i >= G_MEM_SIZE / K_2M) {
+            if (pde) return probe_fail("stray kernel PD entry above RAM");
+            continue;
+        }
+        if (i < LOW_PT_COUNT || i == (G_POOL >> 21)) {
+            uint64_t pt = i == (G_POOL >> 21) ? POOL_PT : G_KPT + i * 4096;
+            if ((pde & a_mask) != (pt | PTE_P | PTE_W)) return probe_fail("kernel 4 KiB PT link");
+            for (uint64_t slot = 0; slot < 512; ++slot) {
+                uint64_t pa = (i << 21) + (slot << 12);
+                uint64_t pte = g64(m, pt + 8 * slot);
+                if (pa == 0 || is_stack_guard(pa)) {
+                    if (pte) return probe_fail("NULL or stack guard page must be unmapped");
+                } else if (pa >= G_IMG_LO && pa < G_AOS_HI) {
+                    if (pte && (pte & a_mask) != (pa | K_RX) && (pte & a_mask) != (pa | K_RO))
+                        return probe_fail("guest image page must be RX, RO, or unmapped");
+                } else if (pa == FRAME(F_CODE0) || pa == FRAME(F_CODE1)) {
+                    if ((pte & a_mask) != (pa | K_RO)) return probe_fail("kernel RO code alias PTE");
+                } else if ((pte & ad_mask) != (pa | K_RW)) {
+                    return probe_fail("kernel 4 KiB identity PTE");
+                }
+            }
+        } else if ((pde & ad_mask) != ((i << 21) | K_RW | PTE_PS)) {
+            return probe_fail("kernel 2 MiB identity PDE");
+        }
+    }
+    /* Full high MMIO PD scan: only uncached NX supervisor mappings for virtio and LAPIC. */
+    const uint64_t mmio_flags = K_RW | PTE_PS | PTE_PWT | PTE_PCD;
+    for (uint64_t i = 0; i < 512; ++i) {
+        uint64_t pde = g64(m, G_HIPD + 8 * i);
+        uint64_t want = i == ((G_VIRTIO >> 21) & 511) ? (G_VIRTIO | mmio_flags)
+                        : i == ((G_LAPIC >> 21) & 511) ? (G_LAPIC | mmio_flags)
+                                                       : 0;
+        if (want ? (pde & ad_mask) != want : pde != 0) return probe_fail("MMIO PD entries");
+    }
+    /* TSS RSP0/IST pointers, IDT gate IST fields (NMI/#DF/#MC), and disarmed IPI_TLB_NOINV. */
+    for (int c = 0; c < 2; ++c) {
+        uint64_t tss = c ? G_TSS1 : G_TSS0, idt = c ? G_IDT1 : G_IDT0;
+        if (g64(m, tss + 4) != (uint64_t)(c ? G_KSTACK1 : G_KSTACK0)) return probe_fail("TSS RSP0");
+        for (int i = 0; i < 3; ++i)
+            if (g64(m, tss + 36 + 8 * (uint64_t)i) != (uint64_t)(c ? G_IST1 : G_IST0) - G_IST_STRIDE * (uint64_t)i)
+                return probe_fail("TSS IST stack pointer");
+        for (int v = 0; v < 256; ++v) {
+            uint64_t want_ist = v == 2 ? 1 : v == 8 ? 2 : v == 18 ? 3 : 0;
+            if (((g64(m, idt + 16 * (uint64_t)v) >> 32) & 7) != want_ist) return probe_fail("IDT gate IST index");
+        }
+    }
+    if (idt_gate_addr(m, G_IDT1, IPI_TLB_NOINV) != (uint64_t)(uintptr_t)kmd_spurious1 || g64(m, XD(6) + D_W0) != 0)
+        return probe_fail("IPI_TLB_NOINV must be disarmed outside P_NOINV");
+    /* Full per-domain PML4, PDPT, PD and PT scan: U=0 on kernel/MMIO links, zero stray user/large mappings. */
+    const uint64_t policy = PTE_NX | PTE_P | PTE_U | PTE_W | PTE_G | PTE_PS;
+    const uint64_t phys_mask = UINT64_C(0x000ffffffffff000);
+    uint8_t writable[POOL_FRAMES] = {0};
+    int mapped[2] = {0, 0};
+    for (int d = 0; d < 2; ++d) {
+        uint64_t root = d ? G_DOM_B : G_DOM_A, pt = d ? PT_B : PT_A;
+        for (uint64_t i = 0; i < 512; ++i) {
+            uint64_t want_pml4 = i == 0 ? ((root + 0x1000) | 7) : 0;
+            if (g64(m, root + 8 * i) != want_pml4) return probe_fail("domain PML4 entries");
+            uint64_t want_pdpt = i == 0 ? (G_KPD | 3) : i == 1 ? ((root + 0x2000) | 7) : i == 3 ? (G_HIPD | 3) : 0;
+            if (g64(m, root + 0x1000 + 8 * i) != want_pdpt) return probe_fail("domain PDPT entries");
+            uint64_t want_pd = i == 0 ? (pt | 7) : 0;
+            if (g64(m, root + 0x2000 + 8 * i) != want_pd) return probe_fail("domain user PD entries");
+        }
+        for (uint64_t slot = 0; slot < 512; ++slot) {
+            uint64_t pte = g64(m, pt + slot * 8);
+            if (!pte) continue;
+            ++mapped[d];
+            if (slot < 2) {
+                if (pte != CODE_PTE(slot)) return probe_fail("shared user code must be RX");
+                continue;
+            }
+            uint64_t pa = pte & phys_mask;
+            uint64_t f = (pa - G_POOL) >> 12;
+            int quit = !d && slot * 8 == pt_slot(U_QUIT);
+            if (f <= F_CODE1 || f >= POOL_FRAMES || (d && f < POOL_STATIC_FRAMES) ||
+                (pte & policy) != (PTE_NX | PTE_P | PTE_U | (quit ? 0 : PTE_W)) || writable[f])
+                return probe_fail("private writable mappings and NX policy");
+            writable[f] = 1;
+        }
+    }
+    if (mapped[0] != 7 || mapped[1] != 5 || g64(m, PT_A + pt_slot(U_SECRET)) ||
+        g64(m, PT_B + pt_slot(U_DEMAND)) || g64(m, PT_A + pt_slot(U_DEMAND)))
+        return probe_fail("initial user mappings");
+    return 0;
+}
+
+/* Validate loader and OUT metadata on local structs, with no guest or executable payload. */
+static int transport_probe(void) {
+    const Elf64_Ehdr *e = (const Elf64_Ehdr *)aos.bytes;
+    const Elf64_Phdr *p = (const Elf64_Phdr *)(aos.bytes + sizeof(*e));
+    Elf64_Ehdr eh = *e;
+    Elf64_Phdr ph[2] = {p[0], p[1]};
+    uint64_t size = (aos.size + 4095) & ~UINT64_C(4095);
+    eh.e_ident[EI_DATA] = ELFDATA2MSB;
+    if (aos_headers_ok(&eh, ph, size) || aos_headers_ok(e, ph, size - 1)) return probe_fail("ELF encoding or extent");
+    eh = *e;
+    eh.e_type = ET_DYN;
+    if (aos_headers_ok(&eh, ph, size) || !elf_header_ok(&eh, size, 1)) return probe_fail("ELF ET_DYN policy");
+    eh = *e;
+    eh.e_phnum = 3;
+    if (aos_headers_ok(&eh, ph, size)) return probe_fail("ELF program header count");
+    ph[0].p_flags |= PF_W;
+    if (aos_headers_ok(e, ph, size)) return probe_fail("ELF W^X");
+    ph[0] = p[0];
+    ph[0].p_align = 0x200000;
+    if (!elf_load_ok(&ph[0], size, G_IMG_LO, G_IMG_LO + (G_AOS_HI - G_AOS)) || aos_headers_ok(e, ph, size))
+        return probe_fail("ELF power-of-two p_align policy");
+    ph[0].p_align = 2048;
+    if (elf_load_ok(&ph[0], size, G_IMG_LO, G_IMG_LO + (G_AOS_HI - G_AOS))) return probe_fail("ELF sub-page p_align");
+    ph[0].p_align = 6144;
+    if (elf_load_ok(&ph[0], size, G_IMG_LO, G_IMG_LO + (G_AOS_HI - G_AOS))) return probe_fail("ELF non-pow2 p_align");
+    ph[0] = p[0];
+    ph[1].p_vaddr = G_IMG_LO;
+    if (aos_headers_ok(e, ph, size)) return probe_fail("ELF page overlap");
+    struct kvm_run run = {.exit_reason = KVM_EXIT_IO};
+    size_t run_size = sizeof run + 1;
+    run.io.direction = KVM_EXIT_IO_OUT;
+    run.io.port = EXIT_PORT;
+    run.io.size = 1;
+    run.io.count = 1;
+    run.io.data_offset = sizeof run;
+    if (!exit_io_ok(&run, run_size) || exit_io_ok(&run, sizeof run)) return probe_fail("OUT mapping extent");
+    run.io.size = 2;
+    if (exit_io_ok(&run, run_size)) return probe_fail("OUT width");
+    run.io.size = 1, run.io.count = 2;
+    if (exit_io_ok(&run, run_size)) return probe_fail("OUT count");
+    run.io.count = 1, run.io.direction = KVM_EXIT_IO_IN;
+    if (exit_io_ok(&run, run_size)) return probe_fail("OUT direction");
+    printf("META hardening_transport elf_format_ranges_wx_align_etdyn exit_direction_width_count_extent\n");
+    return 0;
+}
+
+/* Hardware isolation: A cannot read or write B's private page, write RO code, execute NX data, read kernel
+ * memory or access CR3/SIMD/x87; SYSRET clears kernel temporaries; bad capabilities are rejected; legal IPC
+ * still reaches B's private page and B's data word at the same VA as A's. */
 static int isolation_probes(int impl) {
     const char *in = impl_names[impl];
+    const uint64_t phys_mask = UINT64_C(0x000ffffffffff000);
+    const size_t ulen = (size_t)(__stop_guest_user - __start_guest_user);
     for (int pc = 0; pc < 1 + vmg.pcid; ++pc) {
         Run rn = {W_IPC, impl, pc, P_NONE, UVA(ku_probe_secret)};
         uint64_t wall;
         Exit x = guest_exec(&rn, 1, &wall);
         if (x.r.rax != X_FATAL || x.exc[0] != 14 || x.exc[6] != U_SECRET || (x.exc[1] & 5) != 4) return probe_fail("secret");
         uint64_t err_secret = x.exc[1];
+        rn.entry = UVA(ku_probe_write_secret);
+        x = guest_exec(&rn, 1, &wall);
+        if (x.r.rax != X_FATAL || x.exc[0] != 14 || x.exc[6] != U_SECRET || (x.exc[1] & 7) != 6 ||
+            (int64_t)x.exc[7] != -3) {
+            exit_dump("write secret probe", &x);
+            return probe_fail("write secret #PF(W|U)");
+        }
+        uint64_t b_sec_pa = g64(vmg.mem, PT_B + pt_slot(U_SECRET)) & phys_mask;
+        if (b_sec_pa < G_POOL || b_sec_pa >= G_MEM_SIZE) return probe_fail("B secret PA");
+        for (size_t i = 0; i < 4096; ++i)
+            if (vmg.mem[b_sec_pa + i] != 0) return probe_fail("B secret page mutated by A write fault");
+        uint64_t err_wsecret = x.exc[1];
+        rn.entry = UVA(ku_probe_write_code);
+        x = guest_exec(&rn, 1, &wall);
+        if (x.r.rax != X_FATAL || x.exc[0] != 14 || x.exc[6] != U_CODE || (x.exc[1] & 7) != 7 ||
+            (int64_t)x.exc[7] != -2 || memcmp(vmg.mem + FRAME(F_CODE0), __start_guest_user, ulen) != 0) {
+            exit_dump("write code probe", &x);
+            return probe_fail("write RO code #PF(P|W|U)");
+        }
+        uint64_t err_wcode = x.exc[1];
+        rn.entry = UVA(ku_probe_nx);
+        x = guest_exec(&rn, 1, &wall);
+        if (x.r.rax != X_FATAL || x.exc[0] != 14 || x.exc[6] != U_DATA || x.exc[2] != U_DATA ||
+            (x.exc[1] & 0x17) != 0x15 || (int64_t)x.exc[7] != -2 || g64(vmg.mem, FRAME(F_ADATA)) != 0x0b0f) {
+            exit_dump("NX execute probe", &x);
+            return probe_fail("NX execute #PF(P|U|I/D)");
+        }
+        uint64_t err_nx = x.exc[1];
         rn.entry = UVA(ku_probe_kernel);
         x = guest_exec(&rn, 1, &wall);
         if (x.r.rax != X_FATAL || x.exc[0] != 14 || x.exc[6] != G_KSTATE || (x.exc[1] & 5) != 5)
@@ -937,6 +1374,13 @@ static int isolation_probes(int impl) {
         rn.entry = UVA(ku_probe_x87);
         x = guest_exec(&rn, 1, &wall);
         if (x.r.rax != X_FATAL || x.exc[0] != 7) return probe_fail("x87 #NM");
+        rn.entry = UVA(ku_probe_sysret_clean);
+        x = guest_exec(&rn, 1, &wall);
+        if (x.r.rax != SYS_EXIT || x.r.rbx != 0 || x.r.rbp != UINT64_C(0x1122334455667788) || x.r.r12 != 0 ||
+            x.r.r13 != 0 || x.r.r14 != 0 || x.r.r15 != 0 || x.r.r8 != 0 || x.r.r9 != 0) {
+            exit_dump("sysret clean probe", &x);
+            return probe_fail("sysret register zeroing");
+        }
         rn.entry = UVA(ku_probe_caps);
         x = guest_exec(&rn, 1, &wall);
         if (x.r.rax != SYS_EXIT || (int64_t)x.r.r12 != -2 || (int64_t)x.r.r13 != -3 || (int64_t)x.r.r14 != -4 ||
@@ -944,11 +1388,13 @@ static int isolation_probes(int impl) {
             exit_dump("caps probe", &x);
             return probe_fail("caps");
         }
-        printf("META probe_%s_%s A_reads_B_page=#PF(cr2=%#x,err=%llu) A_reads_kernel=#PF(cr2=%#x,err=%llu) "
-               "A_mov_cr3=#GP A_sse=#NM A_x87=#NM empty_slot=-2 recv_only=-3 stale_epoch=-4 bad_slot=-1 B_secret_via_ipc=ok "
-               "same_va_distinct_frames=ok\n",
-               in, pc ? "pcid" : "nopcid", U_SECRET, (unsigned long long)err_secret, G_KSTATE,
-               (unsigned long long)err_kernel);
+        printf("META probe_%s_%s A_reads_B_page=#PF(cr2=%#x,err=%llu) A_writes_B_page=#PF(cr2=%#x,err=%llu) "
+               "A_writes_code=#PF(cr2=%#x,err=%llu) A_exec_nx=#PF(cr2=%#x,err=%llu) A_reads_kernel=#PF(cr2=%#x,err=%llu) "
+               "A_mov_cr3=#GP A_sse=#NM A_x87=#NM sysret_regs_zero=ok empty_slot=-2 recv_only=-3 stale_epoch=-4 "
+               "bad_slot=-1 B_secret_via_ipc=ok same_va_distinct_frames=ok\n",
+               in, pc ? "pcid" : "nopcid", U_SECRET, (unsigned long long)err_secret, U_SECRET,
+               (unsigned long long)err_wsecret, U_CODE, (unsigned long long)err_wcode, U_DATA,
+               (unsigned long long)err_nx, G_KSTATE, (unsigned long long)err_kernel);
     }
     return 0;
 }
@@ -961,9 +1407,9 @@ static int trap_probes(void) {
             Run rn = {p == P_MMIO ? W_BLK_POLL : W_IPC, impl, vmg.pcid, p, 0};
             uint64_t wall;
             Exit x = guest_exec(&rn, 1, &wall);
-            /* An Alien-S trap re-enters through SYSCALL from Ring 0: its return rip lies inside the kernel image,
-             * so a Ring-3 domain issuing rax=60 cannot pass for one. C traps are #UD at CPL 0. */
-            int from_image = x.r.rcx > G_AOS && x.r.rcx <= G_AOS + aos.size; /* rt_prim_oob ends the image */
+            /* An Alien-S trap re-enters through SYSCALL from Ring 0 inside rt_prim_oob at the end of the RX
+             * segment, so a Ring-3 domain issuing rax=60 cannot pass for one. C traps are #UD at CPL 0. */
+            int from_image = x.r.rcx > G_AOS + aos.trap_off && x.r.rcx <= G_AOS + aos.size;
             int got = x.r.rax == SYS_ALIEN_TRAP && x.r.rdi == 99 && from_image ? 1
                       : x.r.rax == X_FATAL && x.exc[0] == 6 && (x.exc[3] & 3) == 0 ? 2
                                                                                       : 0;
@@ -974,15 +1420,23 @@ static int trap_probes(void) {
             }
             printf("META trap_probe_%s_%s %s\n", impl_names[impl], pn[p], want == 1 ? "alien_s_trap" : "ud2_trap");
         }
-    /* The return path refuses a non-canonical user rip before it loads the user stack. */
-    Run rn = {W_IPC, I_C, vmg.pcid, P_NONE, UINT64_C(0x800000000000)};
+    /* These are VMM-owned boot fixtures, not user-controlled exception frames. */
     uint64_t wall;
-    Exit x = guest_exec(&rn, 1, &wall);
-    if (x.r.rax != X_BADRET || x.r.rcx != UINT64_C(0x800000000000)) {
-        exit_dump("non-canonical sysret", &x);
-        return probe_fail("non-canonical sysret");
+    for (int impl = I_AOS; impl <= I_C; ++impl) {
+        Run rn = {W_IPC, impl, vmg.pcid, P_NONE, UINT64_C(0x800000000000)};
+        Exit x = guest_exec(&rn, 1, &wall);
+        if (x.r.rax != X_BADRET || x.r.rcx != rn.entry || x.r.rsp != G_KSTACK0)
+            return probe_fail("non-canonical sysret stopped on kernel stack");
+        rn.entry = 0;
+        for (int p = P_BAD_RSP; p <= P_BAD_FLAGS; ++p) {
+            rn.probe = p;
+            x = guest_exec(&rn, 1, &wall);
+            if (x.r.rax != X_BADRET || x.r.rcx != UVA(ku_ipc) || x.r.rsp != G_KSTACK0)
+                return probe_fail("invalid sysret stack or flags stopped on kernel stack");
+        }
     }
-    printf("META trap_probe_sysret_noncanonical refused\n");
+    printf("META trap_probe_sysret_noncanonical refused\nMETA trap_probe_sysret_stack refused\n"
+           "META trap_probe_sysret_flags refused\n");
     return 0;
 }
 
@@ -1023,8 +1477,33 @@ static int paging_probes(int impl) {
     return 0;
 }
 
+/* Check mixed groups and bitmap edges without installing the synthetic PTEs in a vCPU. */
+static int respawn_sparse_probe(int impl) {
+    _Alignas(8) uint8_t caps[LEN_B_RESP_CTX] = {0}, bm[LEN_BM] = {0}, dom[8192] = {0};
+    bm[0] = 0xff;
+    bm[1] = 1;
+    bm[7] = 0x80;
+    bm[8] = 1;
+    bm[LEN_BM - 1] = 0x80;
+    p64(dom, 0, CODE_PTE(F_CODE0));
+    p64(dom, 8, UPTE(8) | PTE_OWN);
+    p64(dom, 24, UPTE(63) | PTE_OWN);
+    p64(dom, 32, UPTE(64) | PTE_OWN);
+    p64(dom, 2040, UPTE(F_ASTACK) | PTE_OWN); /* outside dynamic pool: do not free */
+    p64(dom, 4088, UPTE(POOL_FRAMES - 1) | PTE_OWN);
+    if (hcall(impl, H_RESPAWN, (uintptr_t)caps, sizeof caps, (uintptr_t)bm, sizeof bm,
+              (uintptr_t)dom, sizeof dom) != -2 || bm[0] != 0xff)
+        return probe_fail("mixed respawn teardown did not protect static frames");
+    for (unsigned i = 1; i < sizeof bm; ++i)
+        if (bm[i]) return probe_fail("mixed respawn teardown left a dynamic frame");
+    for (unsigned i = 0; i <= 4160; i += 8)
+        if (g64(dom, i)) return probe_fail("mixed respawn teardown left a PTE or reservation");
+    return 0;
+}
+
 /* Exercise complete teardown and both partial-reservation rollbacks on the real fault path. */
 static int respawn_probes(int impl) {
+    if (respawn_sparse_probe(impl)) return 1;
     Run rn = {W_RESPAWN, impl, vmg.pcid, P_RESP_HIGH, UVA(ku_probe_respawn)};
     uint64_t wall;
     Exit x = guest_exec(&rn, 1, &wall);
@@ -1068,6 +1547,7 @@ static int ipc_hardening_probes(int impl) {
     if (x.r.rax != SYS_EXIT || x.r.r12 != UINT64_C(0xc000000000000001) || x.r.r13 ||
         g64(m, G_KSTATE + KS_EP_AB) || g64(m, G_KSTATE + KS_EP_BA))
         return probe_fail("endpoint wrap and negative reply");
+    if (single_vcpu) return 0;
     rn.entry = UVA(ku_probe_smp);
     rn.probe = P_SMP_WRAP;
     for (int w = W_SMP_IPI; w <= W_SMP_POLL; ++w) {
@@ -1123,11 +1603,13 @@ static int virtio_probes(int impl) {
     uint64_t wall;
     Exit x = guest_exec(&rn, 1, &wall);
     if (x.r.rax != SYS_EXIT || x.r.r12 != 0x1ff || x.r.r15 != 2 || x.r.r14 != 5 * UINT64_C(0x9E3779B97F4A7C15) ||
-        vio_faults != 9 || vio.requests != 2) {
+        vio_faults != 9 || vio.requests != 2 || vio_run_requests != 2) {
         exit_dump("virtio probe", &x);
-        fprintf(stderr, "kvm_md_bench: virtio probe r12=%#llx r14=%#llx r15=%llu faults=%" PRIu64 " requests=%" PRIu64 "\n",
+        fprintf(stderr,
+                "kvm_md_bench: virtio probe r12=%#llx r14=%#llx r15=%llu faults=%" PRIu64 " requests=%" PRIu64
+                " run_requests=%" PRIu64 "\n",
                 (unsigned long long)x.r.r12, (unsigned long long)x.r.r14, (unsigned long long)x.r.r15, vio_faults,
-                vio.requests);
+                vio.requests, vio_run_requests);
         return probe_fail("virtio hostile driver");
     }
     return 0;
@@ -1142,10 +1624,10 @@ static int hardening_probes(void) {
     printf("META hardening_virtio mmio_state dma_extents avail_bound_wrap completion\n");
     if (frame_probes()) return -1;
     for (int impl = I_AOS; impl <= I_C; ++impl) {
-        if (paging_probes(impl) || respawn_probes(impl) || ipc_hardening_probes(impl) || virtio_probes(impl)) return -1;
-        printf("META hardening_%s page_prepare_zero_bounds respawn_full_pt_rollback_epochs ipc_wrap_status_eoi "
-               "virtio_hostile_driver_9_refused\n",
-               impl_names[impl]);
+        if (mapping_probe(impl) || paging_probes(impl) || respawn_probes(impl) || ipc_hardening_probes(impl) ||
+            virtio_probes(impl)) return -1;
+        printf("META hardening_%s mapping_permissions page_prepare_zero_bounds respawn_full_pt_rollback_epochs ipc_wrap_status%s "
+               "virtio_hostile_driver_9_refused\n", impl_names[impl], single_vcpu ? "" : "_smp_eoi");
     }
     return 0;
 }
@@ -1154,7 +1636,7 @@ static int hardening_probes(void) {
  * still reads the old frame (counted over 1000 tries); after INVLPG it reads the new one (else the run
  * fails). A nested-virtualization exit in between flushes the TLB, so the count may be below 1000. */
 static int tlb_probe(void) {
-    Run rn = {W_SHOOT, I_C, vmg.pcid, P_NONE, UVA(ku_probe_tlb)};
+    Run rn = {W_IPC, I_C, vmg.pcid, P_TLB, UVA(ku_probe_tlb)};
     uint64_t wall;
     Exit x = guest_exec(&rn, 1, &wall);
     if (x.r.rax != SYS_EXIT || x.r.r12 != VAL_A || x.r.r14 != VAL_B) {
@@ -1172,7 +1654,10 @@ static void shootdown_control(int64_t n) {
     Run rn = {W_SHOOT, I_C, vmg.pcid, P_NOINV, 0};
     uint64_t wall;
     Exit x = guest_exec(&rn, n, &wall);
-    if (x.r.rax != SYS_EXIT) {
+    uint64_t sample = g64(vmg.mem, G_KSTATE + KS_MBOX + MBOX_SHOOT_SAMPLE);
+    uint64_t last = g64(vmg.mem, G_KSTATE + KS_MBOX + 72);
+    if (x.r.rax != SYS_EXIT || (sample != VAL_A && sample != VAL_B) || (last != VAL_A && last != VAL_B) ||
+        (x.r.rbx == 0 && x.r.rsi != guest_expected(W_SHOOT, (uint64_t)n))) {
         exit_dump("shootdown control", &x);
         exit(1);
     }
@@ -1298,7 +1783,8 @@ static void print_meta(int cpu0, int cpu1, uint64_t khz, int kvm_ok) {
     printf("META cpu0 %d\nMETA cpu1 %d\nMETA tsc_khz %" PRIu64 "\nMETA kvm %d\nMETA host_is_vm %d\n", cpu0, cpu1, khz,
            kvm_ok, hv);
     if (kvm_ok)
-        printf("META guest_pcid %d\nMETA guest_invpcid %d\nMETA guest_smep %d\n", vmg.pcid, vmg.invpcid, vmg.smep);
+        printf("META guest_pcid %d\nMETA guest_invpcid %d\nMETA guest_smep %d\nMETA guest_smap %d\n",
+               vmg.pcid, vmg.invpcid, vmg.smep, vmg.smap);
 }
 
 static void emit(const char *group, const char *wl, const char *arm, int round, int64_t iters, int ops, Result r) {
@@ -1326,7 +1812,7 @@ static const struct { const Arm *a; int n; int64_t div; } wl_arms[W_COUNT] = {
  * KMD_NO_PCID=1 hides PCID and INVPCID from the guest CPUID (the no-PCID host path). */
 static int wl_on(int w) {
     const char *only = getenv("KMD_ONLY");
-    return !only || !*only || !strcmp(only, wl_names[w]);
+    return !(single_vcpu && is_smp(w)) && (!only || !*only || !strcmp(only, wl_names[w]));
 }
 
 static int arm_ok(const Arm *a, int kvm_ok) {
@@ -1354,26 +1840,36 @@ int main(int argc, char **argv) {
     int rounds = (int)parse(argv[3], 1, 99);
     int64_t n = parse(argv[4], 1000, 50000000);
     int cpu0 = (int)parse(argv[5], 0, CPU_SETSIZE - 1), cpu1 = (int)parse(argv[6], 0, CPU_SETSIZE - 1);
-    if (cpu0 == cpu1) {
-        fprintf(stderr, "kvm_md_bench: CPU0 and CPU1 must differ\n");
+    single_vcpu = env_one("KMD_SINGLE_VCPU");
+    if ((!single_vcpu && cpu0 == cpu1) || (single_vcpu && cpu0 != cpu1)) {
+        fprintf(stderr, "kvm_md_bench: CPU0 and CPU1 must differ unless KMD_SINGLE_VCPU=1\n");
         return 2;
     }
     pin_self(cpu0);
     setvbuf(stdout, NULL, _IOLBF, 0);
     load_aos(argv[1], argv[2]);
+    if (transport_probe()) return 1;
     sip_mem = aligned_alloc(4096, G_MEM_SIZE);
     if (!sip_mem) die("aligned_alloc");
     t1.cpu = cpu1;
     int kvm_ok = !no_kvm && guest_open(&vmg) == 0;
     if (no_kvm) kvm_skip_reason = "--no-kvm";
     pthread_t th;
-    if (kvm_ok && pthread_create(&th, NULL, vcpu1_main, NULL)) die("pthread_create");
+    if (kvm_ok) {
+        struct sigaction sa = {.sa_handler = guest_timed_out};
+        sigemptyset(&sa.sa_mask);
+        if (sigaction(SIGALRM, &sa, NULL)) die("sigaction SIGALRM");
+        if (!single_vcpu && pthread_create(&th, NULL, vcpu1_main, NULL)) die("pthread_create");
+    }
     uint64_t host_khz = calibrate_tsc_khz();
     uint64_t khz = kvm_ok && vmg.tsc_khz ? vmg.tsc_khz : host_khz;
     print_meta(cpu0, cpu1, khz, kvm_ok);
     printf("META host_tsc_khz %" PRIu64 "\n", host_khz);
-    if (!kvm_ok) printf("SKIP %s\n", kvm_skip_reason ? kvm_skip_reason : "/dev/kvm unavailable");
-    else if (!vmg.pcid) printf("SKIP guest CPUID lacks PCID (PCID arms)\n");
+    if (!kvm_ok) {
+        printf("SKIP %s\n", kvm_skip_reason ? kvm_skip_reason : "/dev/kvm unavailable");
+        if (env_one("KMD_REQUIRE_KVM")) return 1;
+    } else if (!vmg.pcid) printf("SKIP guest CPUID lacks PCID (PCID arms)\n");
+    if (single_vcpu) printf("SKIP K3 SMP arms and probes: single-vCPU mode\n");
     if (kvm_ok && (trap_probes() || isolation_probes(I_AOS) || isolation_probes(I_C) || tlb_probe() || hardening_probes()))
         return 1;
     uint64_t fz = fuzz(I_C, 200000);
@@ -1382,7 +1878,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     printf("META fuzz_steps 200000\nMETA fuzz_hash %016" PRIx64 "\n", fz);
-    if (kvm_ok) shootdown_control(2000);
+    if (kvm_ok && !single_vcpu) shootdown_control(2000);
     /* Warm-up and oracle: every non-floor arm of a workload must agree before timing. */
     uint64_t expect[W_COUNT] = {0};
     int have[W_COUNT] = {0};
@@ -1423,7 +1919,8 @@ int main(int argc, char **argv) {
         }
         for (int li = 0; li < linux_arm_count; ++li) {
             int l = (li + round) % linux_arm_count;
-            if (getenv("KMD_NO_LINUX") || (getenv("KMD_ONLY") && *getenv("KMD_ONLY") &&
+            if (getenv("KMD_NO_LINUX") || (single_vcpu && !strncmp(linux_arms[l].workload, "smp_", 4)) ||
+                (getenv("KMD_ONLY") && *getenv("KMD_ONLY") &&
                                            strcmp(getenv("KMD_ONLY"), linux_arms[l].workload)))
                 continue;
             int64_t ln = n / linux_arms[l].div;
@@ -1446,8 +1943,12 @@ int main(int argc, char **argv) {
         }
     }
     if (kvm_ok) {
-        t1_stop();
-        if (pthread_join(th, NULL)) die("pthread_join");
+        if (!single_vcpu) {
+            alarm(30);
+            t1_stop();
+            if (pthread_join(th, NULL)) die("pthread_join");
+            alarm(0);
+        }
         guest_close(&vmg);
     }
     free(sip_mem);
