@@ -199,30 +199,41 @@
         (let ((v (f64+ (at x i) (at d i))))
           (and (g/gopt-le? 0.0 v) (g/gopt-le? v 1.0) (extrapolates? x d (fx+ i 1))))))
 
-  ;; Test Powell's replacement criterion in scaled objective units to avoid overflow.
+  ;; Test Powell's replacement criterion in scaled objective units to avoid overflow and underflow.
   (def- replace? ((old f64) (new f64) (probe f64) (drop f64)) -> bool
-    (and (g/gopt-finite? old) (g/gopt-finite? probe) (g/gopt-finite? drop) (f64< probe old)
-      (let* ((scale (g/gopt-max 1.0 (g/gopt-max (g/gopt-abs old) (g/gopt-max (g/gopt-abs new) (g/gopt-abs probe)))))
+    (and (g/gopt-finite? old) (g/gopt-finite? new) (g/gopt-finite? probe) (g/gopt-finite? drop) (f64< probe old)
+      (let* ((m (g/gopt-max (g/gopt-abs old) (g/gopt-max (g/gopt-abs new) (g/gopt-abs probe))))
+             (scale (if (f64> m 0.0) m 1.0))
              (a (f64/ old scale)) (b (f64/ new scale)) (c0 (f64/ probe scale)) (d (f64/ drop scale))
              (u (f64- (f64- a b) d)) (v (f64- a c0)))
-        (f64< (f64- (f64* (f64* 2.0 (f64- (f64- (f64* 2.0 b) a) c0)) (f64* u u)) (f64* d (f64* v v))) 0.0))))
+        (f64< (f64* (f64* 2.0 (f64+ (f64- a (f64* 2.0 b)) c0)) (f64* u u)) (f64* d (f64* v v))))))
+
+  ;; True when any normalized coordinate touches a box wall, where diagonal directions can pin.
+  (def- on-boundary? ((x f64-vec) (tol f64) (i i64)) -> bool
+    (if (fx= i (len x)) nil
+      (let ((v (at x i)))
+        (or (g/gopt-le? v tol) (g/gopt-ge? v (f64- 1.0 tol)) (on-boundary? x tol (fx+ i 1))))))
 
   ;; One conjugate-direction cycle plus an optional replacement along the displacement.
-  (def- powell-loop ((s Local) (ds (vec f64-vec)) (start Point) (used i64)) -> (r/Result g/GoptAnswer str)
+  ;; Resets to coordinate axes once if diagonal directions pin against a box boundary.
+  (def- powell-loop ((s Local) (ds (vec f64-vec)) (start Point) (used i64) (replaced bool)) -> (r/Result g/GoptAnswer str)
     (let* ((c0 (cycle s ds start 0 used 0.0 0)) (x (at c0 0)) (k (at c0 1))
            (n (local-n s)) (d (diff (car x) (car start) 0 (f64-vec-make n 0.0))))
       (cond ((fx>= k (local-limit s)) (outcome s x k 'budget))
             ((or (fx= k used) (and (g/gopt-finite? (cdr x)) (close? (car x) (car start) (local-tol s) 0)))
-             (outcome s x k 'tolerance))
-            ((not (extrapolates? (car x) d 0)) (powell-loop s ds x k))
+             (if (and replaced (on-boundary? (car x) (local-tol s) 0))
+               (powell-loop s (axes n 0 (vec-make n (car x))) x k nil)
+               (outcome s x k 'tolerance)))
+            ((not (extrapolates? (car x) d 0)) (powell-loop s ds x k replaced))
             (t (let* ((ep (assess s (axpy (car x) d 1.0 0 (f64-vec-make n 0.0)))) (next (fx+ k 1)))
                  (if (replace? (cdr start) (cdr x) (cdr ep) (at c0 2))
                    (let* ((res (line s x d next)) (p0 (car res)) (last (fx- n 1))
-                          (basis (if (f64< (cdr p0) (cdr x))
-                                   (put (put ds (at c0 3) (at ds last)) last d) ds)))
-                     (if (and (f64< (cdr ep) (cdr x)) (f64< (cdr ep) (cdr p0))) (powell-loop s basis ep (cdr res))
-                       (powell-loop s basis p0 (cdr res))))
-                   (powell-loop s ds (if (f64< (cdr ep) (cdr x)) ep x) next)))))))
+                          (better (f64< (cdr p0) (cdr x)))
+                          (basis (if better (put (put ds (at c0 3) (at ds last)) last d) ds))
+                          (rep1 (or replaced better)))
+                     (if (and (f64< (cdr ep) (cdr x)) (f64< (cdr ep) (cdr p0))) (powell-loop s basis ep (cdr res) rep1)
+                       (powell-loop s basis p0 (cdr res) rep1)))
+                   (powell-loop s ds (if (f64< (cdr ep) (cdr x)) ep x) next replaced)))))))
 
   ;; An existing optimizer's unit-box coordinates must not be rounded through a second normalization.
   (def- unit? ((u f64-vec) (i i64)) -> bool
@@ -245,7 +256,7 @@
              (if (not (f64-vecp u)) (r/Err "gopt: initial point outside box")
                (let* ((s (make-local obj lo hi n max-evals tol)) (p (assess s u)))
                  (if nm (nm-loop s (simplex s u step 0 (list p)) (fx+ n 1))
-                   (powell-loop s (axes n 0 (vec-make n u)) p 1))))))))))
+                   (powell-loop s (axes n 0 (vec-make n u)) p 1 nil))))))))))
 
   ;; Minimize with the adaptive Gao-Han simplex. Initial edge step is a fraction of the box.
   (def (gopt-nelder-mead policy) ((obj g/GoptObjective) (x f64-vec) (lo f64-vec) (hi f64-vec) (step f64)

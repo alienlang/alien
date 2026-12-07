@@ -1836,7 +1836,11 @@
     (cons "air-mir-neg-w87-xmm-st115-tcb-mvcnt-reload"
       "xfn_w87t_981@15: R1 violation: raw unboxed value in callee-saved GC root reg")
     (cons "air-mir-neg-w87-tcb-mvcnt-xmm95-movq"
-      "xfn_w87t_982@15: R1 violation: raw unboxed value in callee-saved GC root reg")))
+      "xfn_w87t_982@15: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-r85-ext-xfn-colon-reader"
+      "xfn:r85e1: root entrypoint reads r10 as its closure environment on entry")
+    (cons "air-mir-neg-r85-ext-xfn-colon-fwd"
+      "xfn:r85e2: root entrypoint reads r10 as its closure environment on entry")))
 
 ;; Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
 ;; case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.

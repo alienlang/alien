@@ -110,21 +110,24 @@
         (if (f64> lhs rhs) (hull-push a (cdr h)) (cons a h)))))
 
   ;; Andrew's lower chain advances over bracket minima in increasing size order.
-  (def- hull ((s Search) (bs (list Bucket)) (scale f64) (h (list Candidate))) -> (list Candidate)
+  (def- hull ((s Search) (bs (list Bucket)) (factor f64) (h (list Candidate))) -> (list Candidate)
     (if (null bs) (reverse h)
       (let* ((b (car bs)) (k (bucket-key b))
              (a (match (bucket-heap b) ((Empty) (f64/ 1.0 0.0)) ((Node _ p _ _) (rect-score p)))))
-        (hull s (cdr bs) scale
-          (if (and (splittable? s k) (g/gopt-finite? a)) (hull-push (make-candidate k (extent s k) (f64/ a scale)) h) h)))))
+        (hull s (cdr bs) factor
+          (if (and (splittable? s k) (g/gopt-finite? a)) (hull-push (make-candidate k (extent s k) (f64* a factor)) h) h)))))
 
   ;; Keep points admitting K > 0 with f-K*d at most the epsilon-reduced incumbent.
+  ;; Cross-multiplies positive size deltas to avoid division overflow or outlier underflow.
   (def- potential ((h (list Candidate)) (floor0 f64) (out (list i64))) -> (list i64)
     (if (null h) (reverse out)
-      (let* ((a (car h)) (rest0 (cdr h)) (target (f64/ (f64- (candidate-y a) floor0) (candidate-size a)))
+      (let* ((a (car h)) (rest0 (cdr h))
              (yes (if (null rest0) t
-                    (let* ((b (car rest0)) (k (f64/ (f64- (candidate-y b) (candidate-y a))
-                                                   (f64- (candidate-size b) (candidate-size a)))))
-                      (and (f64> k 0.0) (g/gopt-ge? k target))))))
+                    (let* ((b (car rest0))
+                           (dy (f64- (candidate-y b) (candidate-y a)))
+                           (dd (f64- (candidate-size b) (candidate-size a))))
+                      (and (f64> dy 0.0)
+                           (g/gopt-ge? (f64* dy (candidate-size a)) (f64* (f64- (candidate-y a) floor0) dd)))))))
         (potential rest0 floor0 (if yes (cons (candidate-key a) out) out)))))
 
   ;; If no finite hull exists yet, explore the largest splittable bracket.
@@ -198,9 +201,10 @@
   (def- iterate ((s Search) (st Progress)) -> (r/Result g/GoptAnswer str)
     (if (fx> (fx+ (progress-used st) 2) (search-budget s)) (finish s st 'budget)
       (let* ((bs (progress-buckets st)) (best (cdr (progress-best st)))
-             (scale (max-score s bs (if (and (g/gopt-finite? best) (f64> (g/gopt-abs best) 0.0)) (g/gopt-abs best) 1.0)))
-             (f0 (f64/ best scale)) (tgt (f64- f0 (f64* (search-eps s) (g/gopt-abs f0))))
-             (ks (potential (hull s bs scale nil) tgt nil))
+             (peak (max-score s bs (if (g/gopt-finite? best) (g/gopt-abs best) 0.0)))
+             (factor (if (f64> peak 1.0e290) 0.03125 1.0))
+             (f0 (f64* best factor)) (tgt (f64- f0 (f64* (search-eps s) (g/gopt-abs f0))))
+             (ks (potential (hull s bs factor nil) tgt nil))
              (k (if (null ks) (largest s bs -1) -1))
              (next (sweep s st (if (fx>= k 0) (list k) ks))))
         (if (fx= (progress-used next) (progress-used st)) (finish s st 'precision) (iterate s next)))))

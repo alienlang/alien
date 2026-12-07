@@ -1904,7 +1904,31 @@
       "xfn_w87a11: static closure record xclo_lam_t_8760 materialized for xfn_lam_8760, which reads x9")
     (list "a64-neg-w87-sclo-cross-unit-tier-b" t
       (xav-a64-dump "xfn_w87a12" '((lbl "xfn_w87a12") (adr-lbl-add 0 "xclo:w87ext" 4) (ret)))
-      "xfn_w87a12: static closure record xclo:w87ext of a function this dump does not define")))
+      "xfn_w87a12: static closure record xclo:w87ext of a function this dump does not define")
+    (list "a64-neg-r85-ext-xfn-colon-reader" nil
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn:r85g1" 0 32 t
+                '((lbl "xfn:r85g1") (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx") (mov-rr 9 0) (b "xfn:r85e1")
+                  (lbl ".Lx") (ret)))
+              (xav-a64-w87-reader "xfn:r85e1")))
+      "xfn:r85e1: root entrypoint reads x9 as its closure environment on entry")
+    (list "a64-neg-r85-ext-objpfx-reader" nil
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "o5a1_xfn_r85g2" 0 32 t
+                '((lbl "o5a1_xfn_r85g2") (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx") (mov-rr 9 0)
+                  (b "o5a1_xfn_r85e2") (lbl ".Lx") (ret)))
+              (xav-a64-w87-reader "o5a1_xfn_r85e2")))
+      "o5a1_xfn_r85e2: root entrypoint reads x9 as its closure environment on entry")
+    (list "a64-neg-r85-ext-alien-reader" nil
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_r85g3" 0 32 t
+                '((lbl "xfn_r85g3") (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx") (mov-rr 9 0) (b "alien_r85e3")
+                  (lbl ".Lx") (ret)))
+              (xav-a64-w87-reader "alien_r85e3")))
+      "alien_r85e3: root entrypoint reads x9 as its closure environment on entry")
+    (list "a64-neg-r85-cross-unit-xfn-colon-tier-b" t
+      (xav-a64-dump "xfn_r85a4" '((lbl "xfn_r85a4") (adr-lbl 0 "xfn:r85ext") (ret)))
+      "xfn_r85a4@1: forbidden cross-unit code address under --strict-unpriv: xfn:r85ext")))
 
 ;; Positive W8-7 fixtures: static closure records of functions that never read x9 (called through their code word,
 ;; handed to rt_call_clo), a capturing lambda reached only through its heap closure, and (Tier A only) the exported
@@ -1926,7 +1950,10 @@
           (adr-lbl-add 1 "xclo_lam_t_8774" 4))
         (list (xav-a64-w87-reader "xfn_lam_8773") (list "xfn_lam_8774" 0 32 t '((lbl "xfn_lam_8774") (movz 0 7 0) (ret))))))
     (list "a64-pos-w87-sclo-cross-unit-export" nil
-      (xav-a64-dump "xfn_w87ap4" '((lbl "xfn_w87ap4") (adr-lbl-add 0 "xclo:w87ext" 4) (ret))))))
+      (xav-a64-dump "xfn_w87ap4" '((lbl "xfn_w87ap4") (adr-lbl-add 0 "xclo:w87ext" 4) (ret))))
+    (list "a64-pos-r85-sclo-xclo-colon-call" t
+      (xav-a64-w87-call "xfn:r85ap5" '((adr-lbl-add 0 "xclo:r85h5" 4))
+        (list (list "xfn:r85h5" 0 32 t '((lbl "xfn:r85h5") (movz 0 7 0) (ret))))))))
 
 ;; Run all synthetic positive AArch64 fixtures under Tier A (and Tier B where marked).
 (def- xav-a64-run-pos-loop ((cases list) (rt-a list) (rt-b list) (cnt i64)) -> (values bool i64 (? str))

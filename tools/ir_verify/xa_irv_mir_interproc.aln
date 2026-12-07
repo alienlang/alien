@@ -476,6 +476,17 @@
 (def xav-amir-top-entry-lbl-p (lbl) -> bool
   (and (stringp lbl) (or (fx>= (string-find lbl "__air_top_init" 0) 0) (string-eq-at lbl 0 "xa_top_"))))
 
+;; True when `lbl` names an externally callable entry (`xfn:*` bare or object-prefixed, non-lambda `<objpfx>xfn_*`,
+;; or C-ABI `alien_*`) whose entry or 0-capture static closure record another unit or C caller may invoke without a
+;; verified closure environment (matching the cross-unit complement of xav-sclo-same-unit-p).
+(def xav-env-ext-entry-p (lbl) -> bool
+  (and (stringp lbl)
+       (or (xav-amir-user-ns-p lbl "xfn:")
+           (xav-str-starts-with-p lbl "alien_")
+           (and (fx> (xav-amir-objpfx-len lbl) 0)
+                (xav-amir-user-ns-p lbl "xfn_")
+                (not (xav-amir-user-ns-p lbl "xfn_lam_"))))))
+
 ;;; ---- Closure-environment grounding (both architectures): which environment readers have a verified producer ----
 ;;; A function that reads its closure environment (r10 / x9) on entry trusts its entry environment to be a guarded
 ;;; closure. That trust is earned only through a verified chain: a function that does NOT read it (a "producer")
@@ -548,7 +559,8 @@
     (xav-list-fold (lambda ((acc xai-str-set) c) -> xai-str-set
                      (let ((fn (car c)))
                        (if (and (has readers fn)
-                                (or (xav-amir-top-entry-lbl-p fn) (and (not (has g fn)) (not (has dead fn)))))
+                                (or (xav-amir-top-entry-lbl-p fn) (xav-env-ext-entry-p fn)
+                                    (and (not (has g fn)) (not (has dead fn)))))
                          (put acc fn t)
                          acc)))
       (map) adjl)))
