@@ -280,6 +280,8 @@ pub mod xa_run_tests_lib {
             "bench/quantum/run.aln",
             "bench/netflow/alien_arm.aln",
             "bench/netflow/run.aln",
+            "bench/queue_rely/alien_arm.aln",
+            "bench/queue_rely/run.aln",
             "bench/textidx/alien_arm.aln",
             "bench/textidx/run.aln"
         ]
@@ -804,6 +806,8 @@ pub mod xa_run_tests_lib {
             "tests/nurbs_review_test.aln",
             "tests/netflow_test.aln",
             "tests/netflow_edge_test.aln",
+            "tests/queue_rely_test.aln",
+            "tests/queue_rely_edge_test.aln",
             "tests/textidx_test.aln",
             "tests/textidx_edge_test.aln"
         ]
@@ -1014,6 +1018,7 @@ pub mod xa_run_tests_lib {
             pkg_job("lib-stoch-test", vec!["stoch"]),
             pkg_job("lib-quantum-test", vec!["quantum"]),
             pkg_job("lib-netflow-test", vec!["netflow"]),
+            pkg_job("lib-queue-rely-test", vec!["queue_rely"]),
             pkg_job("lib-textidx-test", vec!["textidx"])
         ]
     }

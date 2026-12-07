@@ -282,6 +282,8 @@ export namespace xa_run_tests_lib {
       "bench/quantum/run.aln",
       "bench/netflow/alien_arm.aln",
       "bench/netflow/run.aln",
+      "bench/queue_rely/alien_arm.aln",
+      "bench/queue_rely/run.aln",
       "bench/textidx/alien_arm.aln",
       "bench/textidx/run.aln"
     ];
@@ -806,6 +808,8 @@ export namespace xa_run_tests_lib {
       "tests/nurbs_review_test.aln",
       "tests/netflow_test.aln",
       "tests/netflow_edge_test.aln",
+      "tests/queue_rely_test.aln",
+      "tests/queue_rely_edge_test.aln",
       "tests/textidx_test.aln",
       "tests/textidx_edge_test.aln"
     ];
@@ -1013,6 +1017,7 @@ export namespace xa_run_tests_lib {
       pkgJob("lib-stoch-test", ["stoch"]),
       pkgJob("lib-quantum-test", ["quantum"]),
       pkgJob("lib-netflow-test", ["netflow"]),
+      pkgJob("lib-queue-rely-test", ["queue_rely"]),
       pkgJob("lib-textidx-test", ["textidx"])
     ];
   }
