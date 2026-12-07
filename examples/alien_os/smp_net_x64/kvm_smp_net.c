@@ -65,7 +65,11 @@ typedef struct {
     char line[512];
     size_t line_len;
     int quiet;
+    size_t ready_match; /* chars of COM1_READY matched so far on the current line */
+    int ready_seen;     /* the current line contained COM1_READY (even across a long-line flush) */
 } Com1;
+
+#define COM1_READY "net: ready"
 
 typedef struct {
     int kvm, vm, ncpu;
@@ -119,126 +123,176 @@ static void pin_self(int cpu) {
     }
 }
 
-/* ---- ELF64 loader (PT_LOAD by physical address; PVH entry from the Xen note) ---- */
-static int load_elf(const char *path, uint64_t *entry) {
+/* ---- ELF64 loader: PT_LOAD by physical address, PVH entry from the Xen note ----
+ * The image is read into host memory once (no file mapping a concurrent truncation could fault), every header,
+ * note and segment is validated, and only then are the segments copied into guest RAM, so a rejected image never
+ * writes a byte of the guest. The bar matches the boot_x64 loader: ELF64 LSB x86-64 ET_EXEC, filesz <= memsz,
+ * overflow-safe file and memory spans, R/W/X-only p_flags with PF_R and no W+X, power-of-two p_align >= 4096 with
+ * p_offset congruent to p_vaddr, identity-linked segments, no PA 0, PVH start_info or virtio-net DMA overlap, no
+ * byte overlap, and no 4 KiB page shared by segments whose W or X permissions differ. */
+#define ELF_MAX_PHDRS 64
+#define ELF_MAX_BYTES (G_RAM_SIZE + 0x100000ull) /* a valid image is never larger than guest RAM plus headers */
+#define XEN_ELFNOTE_PHYS32_ENTRY 18u
+
+typedef struct {
+    uint64_t lo, hi, file_hi, pg_lo, pg_hi; /* guest-physical memory span, file-backed end, 4 KiB page span */
+    uint64_t off;                            /* file offset of the segment bytes */
+    uint32_t flags;
+} ElfSpan;
+
+typedef struct {
+    uint8_t *img;
+    uint64_t size, entry;
+    int nspans;
+    ElfSpan spans[ELF_MAX_PHDRS];
+} ElfImage;
+
+static ElfImage kimg;
+
+/* Reads the whole regular file at `path` (at most ELF_MAX_BYTES) into k->img; NULL or the reason it failed. */
+static const char *elf_read(const char *path, ElfImage *k) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     struct stat st;
-    if (fd < 0) return -1;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(Elf64_Ehdr)) {
+    if (fd < 0) return "cannot open the kernel image";
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(Elf64_Ehdr) ||
+        (uint64_t)st.st_size > ELF_MAX_BYTES) {
         close(fd);
-        return -1;
+        return "kernel image is not a regular file of a plausible size";
     }
-    uint8_t *img = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    k->size = (uint64_t)st.st_size;
+    k->img = malloc((size_t)k->size);
+    size_t done = 0;
+    while (k->img && done < k->size) {
+        ssize_t n = read(fd, k->img + done, (size_t)k->size - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        done += (size_t)n;
+    }
     close(fd);
-    if (img == MAP_FAILED) return -1;
-    uint64_t size = (uint64_t)st.st_size;
-    const Elf64_Ehdr *eh = (const void *)img;
-    int ok = !memcmp(eh->e_ident, ELFMAG, SELFMAG) && eh->e_ident[EI_CLASS] == ELFCLASS64 &&
-             eh->e_ident[EI_DATA] == ELFDATA2LSB && eh->e_ident[EI_VERSION] == EV_CURRENT &&
-             eh->e_version == EV_CURRENT && eh->e_type == ET_EXEC && eh->e_machine == EM_X86_64 &&
-             eh->e_ehsize == sizeof(Elf64_Ehdr) && eh->e_phentsize == sizeof(Elf64_Phdr) &&
-             eh->e_phnum > 0 && eh->e_phnum <= 64 && eh->e_phoff < size &&
-             eh->e_phnum <= (size - eh->e_phoff) / sizeof(Elf64_Phdr);
-    uint64_t span_lo[64], span_hi[64], exec_lo[64], exec_hi[64];
-    int nspans = 0, nexec = 0, found_entry = 0;
-    *entry = 0;
-    const char *bad = NULL;
-    for (int i = 0; ok && i < eh->e_phnum; ++i) {
-        Elf64_Phdr hdr;
-        memcpy(&hdr, img + eh->e_phoff + (uint64_t)i * sizeof hdr, sizeof hdr);
-        const Elf64_Phdr *ph = &hdr;
-        if (ph->p_offset > size || ph->p_filesz > size - ph->p_offset) {
-            bad = "phdr file span out of bounds";
-            ok = 0;
-        } else if (ph->p_type == PT_INTERP || ph->p_type == PT_DYNAMIC) {
-            bad = "unexpected PT_INTERP/PT_DYNAMIC";
-            ok = 0;
-        } else if (ph->p_type == PT_LOAD) {
-            if (ph->p_filesz > ph->p_memsz) {
-                bad = "PT_LOAD filesz > memsz";
-                ok = 0;
-                break;
-            }
-            if ((ph->p_flags & (PF_W | PF_X)) == (PF_W | PF_X)) {
-                bad = "W+X PT_LOAD segment";
-                ok = 0;
-                break;
-            }
-            if (!ph->p_memsz) continue;
-            uint64_t a = ph->p_paddr;
-            if (a < 0x1000ull) {
-                bad = "PT_LOAD below page 0x1000";
-                ok = 0;
-                break;
-            }
-            if (a >= G_RAM_SIZE || ph->p_memsz > G_RAM_SIZE - a ||
-                (a < G_PVH_END && a + ph->p_memsz > G_PVH_INFO)) {
-                bad = "PT_LOAD out of guest RAM or overlaps PVH";
-                ok = 0;
-                break;
-            }
-            uint64_t end = a + ph->p_memsz;
-            for (int j = 0; j < nspans; ++j)
-                if (a < span_hi[j] && span_lo[j] < end) {
-                    bad = "overlapping PT_LOAD segments";
-                    ok = 0;
-                }
-            if (!ok) break;
-            span_lo[nspans] = a;
-            span_hi[nspans++] = end;
-            if ((ph->p_flags & PF_X) && ph->p_filesz) {
-                exec_lo[nexec] = a;
-                exec_hi[nexec++] = a + ph->p_filesz;
-            }
-            if (ph->p_filesz) memcpy(vm.ram + a, img + ph->p_offset, ph->p_filesz);
-        } else if (ph->p_type == PT_NOTE) {
-            uint64_t note_end = ph->p_offset + ph->p_filesz;
-            for (uint64_t p = ph->p_offset; ok && p < note_end;) {
-                if (note_end - p < 12) {
-                    bad = "truncated ELF note header";
-                    ok = 0;
-                    break;
-                }
-                uint32_t nsz, dsz, type;
-                memcpy(&nsz, img + p, 4);
-                memcpy(&dsz, img + p + 4, 4);
-                memcpy(&type, img + p + 8, 4);
-                uint64_t name = p + 12, nspan = ((uint64_t)nsz + 3) & ~(uint64_t)3;
-                uint64_t dspan = ((uint64_t)dsz + 3) & ~(uint64_t)3;
-                if (nspan > note_end - name || dspan > note_end - name - nspan) {
-                    bad = "truncated ELF note payload";
-                    ok = 0;
-                    break;
-                }
-                uint64_t desc = name + nspan;
-                if (nsz == 4 && !memcmp(img + name, "Xen", 4) && type == 18) {
-                    uint32_t e;
-                    if (dsz != sizeof e) {
-                        bad = "invalid PVH entry size";
-                        ok = 0;
-                        break;
-                    }
-                    memcpy(&e, img + desc, sizeof e);
-                    if (found_entry && *entry != e) {
-                        bad = "conflicting PVH entries";
-                        ok = 0;
-                        break;
-                    }
-                    *entry = e;
-                    found_entry = 1;
-                }
-                p = desc + dspan;
-            }
+    return k->img && done == k->size ? NULL : "short read of the kernel image";
+}
+
+/* Scans one PT_NOTE span for the Xen XEN_ELFNOTE_PHYS32_ENTRY note; conflicting or malformed notes fail. */
+static const char *elf_scan_notes(ElfImage *k, uint64_t off, uint64_t n, uint64_t al, int *found) {
+    const uint8_t *img = k->img;
+    uint64_t end = off + n; /* off + n <= k->size was checked by the caller */
+    for (uint64_t p = off; p < end;) {
+        if (end - p < 12) return "truncated ELF note header";
+        uint32_t nsz, dsz, type;
+        memcpy(&nsz, img + p, 4);
+        memcpy(&dsz, img + p + 4, 4);
+        memcpy(&type, img + p + 8, 4);
+        uint64_t name = p + 12, nspan = ((uint64_t)nsz + al - 1) & ~(al - 1);
+        uint64_t dspan = ((uint64_t)dsz + al - 1) & ~(al - 1);
+        if (nspan > end - name || dspan > end - name - nspan) return "truncated ELF note payload";
+        uint64_t desc = name + nspan;
+        if (nsz == 4 && !memcmp(img + name, "Xen", 4) && type == XEN_ELFNOTE_PHYS32_ENTRY) {
+            uint32_t e;
+            if (dsz != sizeof e) return "invalid PVH entry size";
+            memcpy(&e, img + desc, sizeof e);
+            if (*found && k->entry != e) return "conflicting PVH entries";
+            k->entry = e;
+            *found = 1;
         }
+        p = desc + dspan;
     }
-    munmap(img, (size_t)size);
-    int entry_covered = 0;
-    for (int j = 0; j < nexec; ++j)
-        if (*entry >= exec_lo[j] && *entry < exec_hi[j]) entry_covered = 1;
-    if (ok && found_entry && entry_covered) return 0;
-    if (!bad) bad = !ok ? "invalid ELF header" : !found_entry ? "missing PVH entry note" : "PVH entry not executable";
+    return NULL;
+}
+
+/* Validates one PT_LOAD against the bar above and the spans accepted so far; fills *s (s->hi == s->lo when the
+ * segment loads nothing). NULL or the reason it failed. */
+static const char *elf_check_load(const Elf64_Phdr *ph, const ElfSpan *spans, int nspans, ElfSpan *s) {
+    memset(s, 0, sizeof *s);
+    if (ph->p_filesz > ph->p_memsz) return "PT_LOAD filesz > memsz";
+    if (ph->p_flags & ~(uint32_t)(PF_R | PF_W | PF_X)) return "PT_LOAD has unsupported p_flags bits";
+    if ((ph->p_flags & (PF_W | PF_X)) == (PF_W | PF_X)) return "W+X PT_LOAD segment";
+    if (!ph->p_memsz) return NULL; /* loads nothing (the C twin's empty leaves segment) */
+    if (!(ph->p_flags & PF_R)) return "PT_LOAD without PF_R";
+    if (ph->p_align < 0x1000ull || (ph->p_align & (ph->p_align - 1)))
+        return "PT_LOAD p_align is not a power of two >= 4096";
+    if ((ph->p_offset ^ ph->p_vaddr) & (ph->p_align - 1))
+        return "PT_LOAD p_offset not congruent to p_vaddr modulo p_align";
+    uint64_t a = ph->p_paddr;
+    if (a < 0x1000ull) return "PT_LOAD below page 0x1000";
+    if (ph->p_vaddr != a) return "PT_LOAD not identity-linked (p_vaddr != p_paddr)";
+    if (a >= G_RAM_SIZE || ph->p_memsz > G_RAM_SIZE - a) return "PT_LOAD out of guest RAM";
+    uint64_t end = a + ph->p_memsz;
+    if (a < G_PVH_END && end > G_PVH_INFO) return "PT_LOAD overlaps the PVH start_info page";
+    if (a < G_NET + NET_LEN && end > G_NET) return "PT_LOAD overlaps the virtio-net DMA region";
+    if (end > G_DOM_POOL) return "PT_LOAD beyond the kernel image window (domain pool)";
+    s->lo = a;
+    s->hi = end;
+    s->file_hi = a + ph->p_filesz;
+    s->pg_lo = a & ~0xfffull;
+    s->pg_hi = (end + 0xfffull) & ~0xfffull;
+    s->off = ph->p_offset;
+    s->flags = ph->p_flags;
+    for (int j = 0; j < nspans; ++j) {
+        if (s->lo < spans[j].hi && spans[j].lo < s->hi) return "overlapping PT_LOAD segments";
+        if (s->pg_lo < spans[j].pg_hi && spans[j].pg_lo < s->pg_hi && ((s->flags ^ spans[j].flags) & (PF_W | PF_X)))
+            return "PT_LOAD segments with different W/X permissions share a 4 KiB page";
+    }
+    return NULL;
+}
+
+/* Validates the ELF64 header, every program header and the PVH entry; NULL or the reason the image is rejected. */
+static const char *elf_validate(ElfImage *k) {
+    Elf64_Ehdr eh;
+    memcpy(&eh, k->img, sizeof eh);
+    if (memcmp(eh.e_ident, ELFMAG, SELFMAG) || eh.e_ident[EI_CLASS] != ELFCLASS64 ||
+        eh.e_ident[EI_DATA] != ELFDATA2LSB || eh.e_ident[EI_VERSION] != EV_CURRENT || eh.e_version != EV_CURRENT ||
+        eh.e_type != ET_EXEC ||
+        eh.e_machine != EM_X86_64 || eh.e_ehsize != sizeof(Elf64_Ehdr) || eh.e_phentsize != sizeof(Elf64_Phdr))
+        return "invalid ELF64 header (want ELF64 LSB x86-64 ET_EXEC)";
+    if (eh.e_phnum == 0 || eh.e_phnum > ELF_MAX_PHDRS) return "bad program header count";
+    if (eh.e_phoff < sizeof eh || eh.e_phoff > k->size ||
+        (uint64_t)eh.e_phnum * sizeof(Elf64_Phdr) > k->size - eh.e_phoff)
+        return "program header table out of bounds";
+    int found = 0;
+    k->entry = 0;
+    k->nspans = 0;
+    for (int i = 0; i < eh.e_phnum; ++i) {
+        Elf64_Phdr ph;
+        memcpy(&ph, k->img + eh.e_phoff + (uint64_t)i * sizeof ph, sizeof ph);
+        if (ph.p_offset > k->size || ph.p_filesz > k->size - ph.p_offset) return "phdr file span out of bounds";
+        if (ph.p_type == PT_INTERP || ph.p_type == PT_DYNAMIC || ph.p_type == PT_TLS)
+            return "unexpected PT_INTERP/PT_DYNAMIC/PT_TLS";
+        const char *bad = NULL;
+        if (ph.p_type == PT_NOTE) bad = elf_scan_notes(k, ph.p_offset, ph.p_filesz, ph.p_align == 8 ? 8 : 4, &found);
+        else if (ph.p_type == PT_LOAD) {
+            ElfSpan s;
+            bad = elf_check_load(&ph, k->spans, k->nspans, &s);
+            if (!bad && s.hi > s.lo) k->spans[k->nspans++] = s;
+        }
+        if (bad) return bad;
+    }
+    if (!found) return "missing PVH entry note";
+    if (!k->nspans) return "no loadable PT_LOAD segment";
+    if (eh.e_entry != k->entry) return "e_entry does not match the PVH entry note";
+    for (int j = 0; j < k->nspans; ++j)
+        if ((k->spans[j].flags & PF_X) && k->entry >= k->spans[j].lo && k->entry < k->spans[j].file_hi) return NULL;
+    return "PVH entry not executable";
+}
+
+/* Reads and validates the kernel before /dev/kvm is opened; prints the reason and returns -1 on rejection. */
+static int elf_prepare(const char *path, ElfImage *k) {
+    const char *bad = elf_read(path, k);
+    if (!bad) bad = elf_validate(k);
+    if (!bad) return 0;
     fprintf(stderr, "kvm_smp_net: bad ELF: %s\n", bad);
+    fprintf(stderr, "kvm_smp_net: cannot load PVH ELF kernel %s\n", path);
+    free(k->img);
+    k->img = NULL;
     return -1;
+}
+
+/* Copies every validated segment into zero-filled guest RAM (bytes past p_filesz stay zero) and frees the image. */
+static void elf_copy(ElfImage *k, uint8_t *ram) {
+    for (int j = 0; j < k->nspans; ++j)
+        if (k->spans[j].file_hi > k->spans[j].lo)
+            memcpy(ram + k->spans[j].lo, k->img + k->spans[j].off, (size_t)(k->spans[j].file_hi - k->spans[j].lo));
+    free(k->img);
+    k->img = NULL;
 }
 
 static void write_start_info(int cpus) {
@@ -268,12 +322,24 @@ static void com1_flush_locked(int with_newline) {
     }
     com1.line_len = 0;
 }
+/* Matches COM1_READY one character at a time, so a line flushed in 511-byte chunks still starts its wire phase.
+ * Restarting at 0 or 1 on a mismatch is exact because 'n' occurs only at the start of the pattern. */
+static void com1_track_ready(uint8_t ch) {
+    if (ch == (uint8_t)COM1_READY[com1.ready_match]) {
+        if (++com1.ready_match == sizeof COM1_READY - 1) {
+            com1.ready_seen = 1;
+            com1.ready_match = 0;
+        }
+    } else com1.ready_match = ch == (uint8_t)COM1_READY[0];
+}
 static void com1_out(uint8_t ch) {
     if (ch == '\n') {
-        com1.line[com1.line_len] = 0;
-        wire_on_line(&wire, com1.line);
+        if (com1.ready_seen) wire_on_ready(&wire);
+        com1.ready_seen = 0;
+        com1.ready_match = 0;
         com1_flush_locked(1);
     } else {
+        com1_track_ready(ch);
         if (com1.line_len + 1 >= sizeof com1.line) com1_flush_locked(0);
         com1.line[com1.line_len++] = (char)ch;
         if (com1.interactive && com1.line_len == 4 && !memcmp(com1.line, "os> ", 4)) com1_flush_locked(0);
@@ -283,6 +349,7 @@ static int com1_rx_ready(void) {
     if (com1.interactive) {
         struct pollfd p = {STDIN_FILENO, POLLIN, 0};
         if (com1.script_pos < com1.script_len) return 1;
+        com1.script_pos = com1.script_len = 0; /* everything was consumed: reuse the buffer from its start */
         if (poll(&p, 1, 0) > 0) {
             char buf[256];
             ssize_t n = read(STDIN_FILENO, buf, sizeof buf);
@@ -366,7 +433,11 @@ static int handle_io(int i) {
     uint8_t *data = (uint8_t *)run + run->io.data_offset;
     uint16_t port = run->io.port;
     int out = run->io.direction == KVM_EXIT_IO_OUT;
-    if (port == G_SHUTDOWN_PORT && out && size == 2 && count == 1) {
+    if (port == G_SHUTDOWN_PORT) {
+        if (!out || size != 2 || count != 1) {
+            vm_finish(1, "invalid shutdown port access (want one 16-bit OUT)");
+            return -1;
+        }
         uint16_t v;
         memcpy(&v, data, 2);
         if (v == 0x2000) vm_finish(0, "guest poweroff");
@@ -374,14 +445,21 @@ static int handle_io(int i) {
         return 0;
     }
     if (port >= 0x3f8 && port <= 0x3ff) {
+        if (size != 1) { /* the UART model has byte-wide registers only */
+            vm_finish(1, "COM1 access wider than one byte");
+            return -1;
+        }
         if (com1_io(port, out, data, size, count) != 0) {
             vm_finish(1, "script ended while the guest waited for input");
             return -1;
         }
         return 0;
     }
-    if (!out) memset(data, 0xff, (size_t)total);
-    return 0;
+    /* The guest touches only COM1 and the shutdown port (the PIC is in-kernel); anything else fails closed. */
+    fprintf(stderr, "kvm_smp_net: vcpu %d %s of unmodeled I/O port %#x (size %u, count %u)\n", i,
+            out ? "write" : "read", port, size, count);
+    vm_finish(1, "access to an unmodeled I/O port");
+    return -1;
 }
 static void *vcpu_main(void *arg) {
     int i = (int)(intptr_t)arg;
@@ -507,11 +585,8 @@ static int vm_create(void) {
     struct kvm_userspace_memory_region region = {0, 0, 0, G_RAM_SIZE, (uint64_t)(uintptr_t)vm.ram};
     if (ioctl(vm.vm, KVM_SET_USER_MEMORY_REGION, &region) != 0) return perror("KVM_SET_USER_MEMORY_REGION"), 1;
     if (ioctl(vm.vm, KVM_CREATE_IRQCHIP, 0) != 0) return perror("KVM_CREATE_IRQCHIP"), 1;
-    uint64_t entry;
-    if (load_elf(opt.kernel, &entry) != 0) {
-        fprintf(stderr, "kvm_smp_net: cannot load PVH ELF kernel %s\n", opt.kernel);
-        return 1;
-    }
+    uint64_t entry = kimg.entry;
+    elf_copy(&kimg, vm.ram); /* validated by elf_prepare before /dev/kvm was opened */
     int msz = ioctl(vm.kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
     if (msz < 0) return perror("KVM_GET_VCPU_MMAP_SIZE"), 1;
     if ((size_t)msz < sizeof(struct kvm_run)) return fprintf(stderr, "kvm_smp_net: short vCPU mapping\n"), 1;
@@ -605,13 +680,26 @@ static void *wire_main(void *arg) {
     return wire_thread(arg);
 }
 
-static int parse_pins(const char *s) {
-    for (int i = 0; i < MAX_CPUS && *s; ++i) {
-        opt.pin[i] = atoi(s);
-        while (*s && *s != ',') ++s;
-        if (*s == ',') ++s;
+static void usage(void);
+/* Strict decimal integer in [lo, hi]; anything else (empty, trailing junk, overflow) is a usage error. */
+static int opt_int(const char *s, long lo, long hi) {
+    char *end;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (errno || end == s || *end || v < lo || v > hi) usage();
+    return (int)v;
+}
+/* "C0,C1,..": 1..MAX_CPUS host CPU numbers below CPU_SETSIZE, no empty entries. */
+static void parse_pins(const char *s) {
+    char buf[64];
+    if (strlen(s) >= sizeof buf) usage();
+    strcpy(buf, s);
+    int n = 0;
+    for (char *save = NULL, *tok = strtok_r(buf, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+        if (n >= MAX_CPUS) usage();
+        opt.pin[n++] = opt_int(tok, 0, CPU_SETSIZE - 1);
     }
-    return 0;
+    if (n == 0 || s[0] == ',' || s[strlen(s) - 1] == ',' || strstr(s, ",,")) usage();
 }
 static char *read_text(const char *path, size_t *len) {
     FILE *f = fopen(path, "rb");
@@ -622,14 +710,23 @@ static char *read_text(const char *path, size_t *len) {
     for (;;) {
         if (*len + 4096 > cap) {
             char *nb = realloc(buf, cap = cap * 2 + 8192);
-            if (!nb) break;
+            if (!nb) { /* never run a silently truncated script */
+                free(buf);
+                fclose(f);
+                return NULL;
+            }
             buf = nb;
         }
         size_t n = fread(buf + *len, 1, 4096, f);
         *len += n;
         if (n < 4096) break;
     }
+    int err = ferror(f);
     fclose(f);
+    if (err) {
+        free(buf);
+        return NULL;
+    }
     return buf;
 }
 static void usage(void) {
@@ -650,14 +747,14 @@ static void parse_args(int argc, char **argv) {
         else if (!strcmp(a, "--quiet")) opt.quiet = 1;
         else if (!v) usage();
         else if (!strcmp(a, "--kernel")) opt.kernel = v, ++i;
-        else if (!strcmp(a, "--cpus")) opt.cpus = atoi(v), ++i;
+        else if (!strcmp(a, "--cpus")) opt.cpus = opt_int(v, 1, MAX_CPUS), ++i;
         else if (!strcmp(a, "--pin")) parse_pins(v), ++i;
-        else if (!strcmp(a, "--dev-cpu")) opt.dev_cpu = atoi(v), ++i;
-        else if (!strcmp(a, "--wire-cpu")) opt.wire_cpu = atoi(v), ++i;
+        else if (!strcmp(a, "--dev-cpu")) opt.dev_cpu = opt_int(v, 0, CPU_SETSIZE - 1), ++i;
+        else if (!strcmp(a, "--wire-cpu")) opt.wire_cpu = opt_int(v, 0, CPU_SETSIZE - 1), ++i;
         else if (!strcmp(a, "--script")) opt.script_path = v, ++i;
         else if (!strcmp(a, "--script-text")) opt.script_text = v, ++i;
-        else if (!strcmp(a, "--bench-net")) opt.bench_iters = atoi(v), ++i;
-        else if (!strcmp(a, "--timeout")) opt.timeout = atoi(v), ++i;
+        else if (!strcmp(a, "--bench-net")) opt.bench_iters = opt_int(v, 1, 1000000), ++i;
+        else if (!strcmp(a, "--timeout")) opt.timeout = opt_int(v, 1, 3600), ++i;
         else if (!strcmp(a, "--net-mode")) {
             if (strcmp(v, "notify") && strcmp(v, "poll")) usage();
             opt.poll_mode = !strcmp(v, "poll");
@@ -686,6 +783,7 @@ int main(int argc, char **argv) {
         if (!com1.script) return 1;
         memcpy(com1.script, opt.script_text, com1.script_len);
     } else com1.interactive = 1;
+    if (elf_prepare(opt.kernel, &kimg) != 0) return 1;
     int rc = vm_create();
     if (rc) return rc;
     int sv[2];
@@ -696,7 +794,8 @@ int main(int argc, char **argv) {
         setsockopt(sv[k], SOL_SOCKET, SO_RCVBUF, &buf, sizeof buf);
     }
     _Static_assert(G_NET + NET_LEN <= G_RAM_SIZE, "net DMA aperture must fit guest RAM");
-    vnet_init_dev(&vnet, vm.ram + G_NET, G_NET, NET_LEN, sv[0], opt.poll_mode);
+    _Static_assert(NET_DMA_OFF == NET_RXD && NET_DMA_OFF % 4096 == 0, "the DMA aperture starts at the first ring");
+    vnet_init_net_region(&vnet, vm.ram + G_NET, G_NET, sv[0], opt.poll_mode);
     memset(&wire, 0, sizeof wire);
     wire.fd = sv[1];
     pthread_mutex_init(&wire.lock, NULL);

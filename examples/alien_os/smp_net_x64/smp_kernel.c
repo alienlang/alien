@@ -42,7 +42,9 @@ extern const char smp_leaves_name[];
 extern void isr_0(void), isr_1(void), isr_2(void), isr_3(void), isr_4(void), isr_5(void), isr_6(void);
 extern void isr_7(void), isr_8(void), isr_9(void), isr_10(void), isr_11(void), isr_12(void), isr_13(void);
 extern void isr_14(void), isr_15(void), isr_16(void), isr_17(void), isr_18(void), isr_19(void), isr_20(void);
-extern void isr_21(void), isr_48(void), isr_64(void), isr_65(void), isr_255(void), isr_other(void);
+extern void isr_21(void), isr_22(void), isr_23(void), isr_24(void), isr_25(void), isr_26(void), isr_27(void);
+extern void isr_28(void), isr_29(void), isr_30(void), isr_31(void);
+extern void isr_48(void), isr_64(void), isr_65(void), isr_255(void), isr_other(void);
 extern u8 u_spin[], u_count[], u_probe[], user_code_start[], ap_tramp_start[];
 extern u8 __kernel_text_start[], __kernel_text_end[], __kernel_ro_end[], __alien_leaves_vma[], __alien_leaves_end[];
 extern u64 kernel_pml4[512], kernel_pdpt[512], kernel_pd[512], kernel_pd_mmio[512];
@@ -64,6 +66,13 @@ extern u8 __image_end[];
 #define LVT_MASKED 0x10000u
 #define LVT_PERIODIC 0x20000u
 #define UVA(sym) (U_CODE + (u64)((sym) - user_code_start))
+#define RFLAGS_DF (1ull << 10)
+#define RFLAGS_AC (1ull << 18)
+/* Exceptions a Ring-3 domain can raise by itself; anything else (NMI, #DF, #MC, reserved or virtualization
+ * vectors) is a kernel-level event and panics even when the saved CS is Ring 3. */
+#define DOMAIN_FAULT_VECS                                                                                  \
+    ((1u << 0) | (1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 10) |      \
+     (1u << 11) | (1u << 12) | (1u << 13) | (1u << 14) | (1u << 16) | (1u << 17) | (1u << 19) | (1u << 21))
 
 struct __attribute__((packed)) tss64 {
     u32 reserved0;
@@ -91,7 +100,7 @@ struct percpu {
     u64 cpu, apic, cr3;
     volatile u64 online, timer_on, stopped, gs_ok, prot_ok, seen_cmd;
     volatile u64 cr0, cr4, efer, prot_gen;
-    u64 tick_cycles, ticks, shoot_ipis, faults, kicks;
+    u64 tick_cycles, ticks, shoot_ipis, faults, kicks, dirty_traps;
 } __attribute__((aligned(64)));
 
 _Static_assert(sizeof(struct tss64) == 104, "x86 TSS layout");
@@ -113,6 +122,7 @@ static _Alignas(64) u8 mbox[MBOX_LEN];
 static _Alignas(16) u8 mem_caps[8 * 32], mem_objs[8 * 16];
 static volatile u32 sched_lock, print_lock;
 static volatile u64 sched_deadline, sched_cmd, sched_count, prot_req_gen;
+static volatile u64 flag_leaks; /* Ring-0 C entries that observed RFLAGS.AC or RFLAGS.DF set (must stay 0) */
 static u64 tsc_khz, lapic_khz, ncpu_req, ncpu, net_ok;
 static i64 net_rc;
 
@@ -134,12 +144,27 @@ static inline u8 in8(u16 port) {
     __asm__ volatile("inb %1,%0" : "=a"(v) : "Nd"(port));
     return v;
 }
+static inline u16 in16(u16 port) {
+    u16 v;
+    __asm__ volatile("inw %1,%0" : "=a"(v) : "Nd"(port));
+    return v;
+}
 static inline u64 rdtsc(void) {
     u32 lo, hi;
     __asm__ volatile("lfence; rdtsc" : "=a"(lo), "=d"(hi) : : "memory");
     return ((u64)hi << 32) | lo;
 }
 static inline void pause(void) { __asm__ volatile("pause" ::: "memory"); }
+static inline u64 read_rflags(void) {
+    u64 f;
+    __asm__ volatile("pushfq; popq %0" : "=r"(f) : : "memory");
+    return f;
+}
+/* Every Ring-0 C entry point (kernel_main, ap_main, trap_dispatch) runs this first: the entry stubs must have
+ * cleared AC (SMAP override) and DF (string direction) before any C code, whatever the interrupted context set. */
+static inline void check_entry_flags(void) {
+    if (read_rflags() & (RFLAGS_AC | RFLAGS_DF)) __atomic_add_fetch(&flag_leaks, 1, __ATOMIC_RELAXED);
+}
 static inline u64 rdmsr(u32 msr) {
     u32 lo, hi;
     __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
@@ -272,11 +297,14 @@ static void set_gate(unsigned v, void (*isr)(void), u8 ist) {
     idt[v] = (struct gate64){(u16)a, KSEL_CODE, ist, 0x8e, (u16)(a >> 16), (u32)(a >> 32), 0};
 }
 static void idt_init(void) {
-    static void (*const exc[22])(void) = {isr_0,  isr_1,  isr_2,  isr_3,  isr_4,  isr_5,  isr_6,  isr_7,
+    /* One stub per architectural exception vector, so vectors that push an error code (#VC, #SX) keep the frame
+     * layout exact instead of reaching the error-less isr_other. */
+    static void (*const exc[32])(void) = {isr_0,  isr_1,  isr_2,  isr_3,  isr_4,  isr_5,  isr_6,  isr_7,
                                           isr_8,  isr_9,  isr_10, isr_11, isr_12, isr_13, isr_14, isr_15,
-                                          isr_16, isr_17, isr_18, isr_19, isr_20, isr_21};
+                                          isr_16, isr_17, isr_18, isr_19, isr_20, isr_21, isr_22, isr_23,
+                                          isr_24, isr_25, isr_26, isr_27, isr_28, isr_29, isr_30, isr_31};
     for (unsigned v = 0; v < 256; ++v) set_gate(v, isr_other, 0);
-    for (unsigned v = 0; v < 22; ++v) set_gate(v, exc[v], 0);
+    for (unsigned v = 0; v < 32; ++v) set_gate(v, exc[v], 0);
     set_gate(2, isr_2, 3); /* NMI must not overwrite a double-fault frame. */
     set_gate(8, isr_8, 1);
     /* Timer, shootdown and kick share IST2: interrupt gates never nest them on one CPU. */
@@ -326,6 +354,7 @@ static void protect_kernel(void) {
         __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(7u), "c"(0u));
         if (b & (1u << 7)) cr4_prot_bits |= (1ull << 20);  /* SMEP */
         if (b & (1u << 20)) cr4_prot_bits |= (1ull << 21); /* SMAP */
+        if (c & (1u << 2)) cr4_prot_bits |= (1ull << 11);  /* UMIP: Ring-3 SGDT/SIDT/SLDT/SMSW/STR fault */
     }
 }
 /* Read back live CR0, CR4 and IA32_EFER on the current CPU and publish the protection snapshot. */
@@ -403,13 +432,20 @@ static void cpu_init(unsigned c) {
 }
 
 /* ---- Boot parameters, LAPIC calibration and AP bring-up ---- */
-static u64 cmdline_value(const char *s, const char *key) {
-    for (const char *p = s; *p; ++p) {
-        const char *a = p, *k = key;
-        while (*k && *a == *k) ++a, ++k;
-        if (*k == 0 && *a == '=' && (p == s || p[-1] == ' ')) {
+/* Appends one decimal digit, saturating to ~0 so an overlong number can never wrap into the accepted range. */
+static u64 dec_push(u64 v, char ch) {
+    u64 d = (u64)(ch - '0');
+    return v > (~0ull - d) / 10 ? ~0ull : v * 10 + d;
+}
+/* Value of `key=` in the n-byte command line s (0 when absent); the scan never leaves the PVH page. */
+static u64 cmdline_value(const char *s, u64 n, const char *key) {
+    for (u64 i = 0; i < n && s[i]; ++i) {
+        u64 j = i;
+        const char *k = key;
+        while (*k && j < n && s[j] == *k) ++j, ++k;
+        if (*k == 0 && j < n && s[j] == '=' && (i == 0 || s[i - 1] == ' ')) {
             u64 v = 0;
-            for (++a; *a >= '0' && *a <= '9'; ++a) v = v * 10 + (u64)(*a - '0');
+            for (++j; j < n && s[j] >= '0' && s[j] <= '9'; ++j) v = dec_push(v, s[j]);
             return v;
         }
     }
@@ -417,12 +453,13 @@ static u64 cmdline_value(const char *s, const char *key) {
 }
 static void parse_boot(void) {
     const struct hvm_start_info *si = (const void *)(uintptr_t)boot_info;
-    if (si->magic != 0x336ec578u || si->cmdline_paddr == 0 || si->cmdline_paddr >= G_PVH_END)
+    if (si->magic != 0x336ec578u || si->cmdline_paddr < 0x1000 || si->cmdline_paddr >= G_PVH_END)
         panic("PVH start_info without a command line");
     const char *cmd = (const char *)(uintptr_t)si->cmdline_paddr;
-    tsc_khz = cmdline_value(cmd, "tsc_khz");
-    ncpu_req = cmdline_value(cmd, "cpus");
-    if (tsc_khz < 100000 || ncpu_req < 1 || ncpu_req > MAX_CPUS) panic("bad cpus= or tsc_khz= boot parameter");
+    tsc_khz = cmdline_value(cmd, G_PVH_END - si->cmdline_paddr, "tsc_khz");
+    ncpu_req = cmdline_value(cmd, G_PVH_END - si->cmdline_paddr, "cpus");
+    if (tsc_khz < 100000 || tsc_khz > 100000000 || ncpu_req < 1 || ncpu_req > MAX_CPUS)
+        panic("bad cpus= or tsc_khz= boot parameter");
 }
 static void lapic_calibrate(void) {
     lapic_timer(LAPIC, LAPIC_LEN, LVT_MASKED | VEC_TIMER, 0xffffffff);
@@ -538,7 +575,10 @@ static _Noreturn void kernel_trap(const u64 *f) {
     poweroff(1);
 }
 void trap_dispatch(u64 *f) {
+    check_entry_flags();
     u64 vec = f[F_VEC];
+    int user = (f[F_CS] & 3) == 3;
+    if (user && (f[F_RFLAGS] & (RFLAGS_AC | RFLAGS_DF))) ++percpu[cpu_id()].dirty_traps;
     if (vec == VEC_TIMER) {
         if (__atomic_load_n(&percpu[cpu_id()].timer_on, __ATOMIC_ACQUIRE)) timer_tick(f, 1);
         else lapic_eoi(LAPIC, LAPIC_LEN); /* drop a tick latched before the LVT mask */
@@ -549,7 +589,7 @@ void trap_dispatch(u64 *f) {
         lapic_eoi(LAPIC, LAPIC_LEN);
         if (__atomic_load_n(&percpu[cpu_id()].timer_on, __ATOMIC_ACQUIRE)) timer_tick(f, 0);
     } else if (vec == VEC_SPURIOUS) {
-    } else if (vec < 32 && (f[F_CS] & 3) == 3) domain_fault(f, vec);
+    } else if (user && vec < 32 && (DOMAIN_FAULT_VECS >> vec & 1u)) domain_fault(f, vec);
     else kernel_trap(f);
 }
 static void start_timer(struct percpu *p, u64 count) {
@@ -571,6 +611,7 @@ static _Noreturn void ap_idle(struct percpu *p) {
     }
 }
 _Noreturn void ap_main(u64 apic) {
+    check_entry_flags();
     if (apic == 0 || apic >= MAX_CPUS) panic("AP APIC id out of range");
     cpu_init((unsigned)apic);
     __atomic_store_n(&percpu[apic].online, 1, __ATOMIC_RELEASE);
@@ -615,6 +656,7 @@ static void st_reset(void) {
         p64(st, ST_CPU(c) + P_CUR, (u64)-1);
         p64(st, ST_CPU(c) + P_LAST, (u64)-1);
         percpu[c].ticks = percpu[c].tick_cycles = percpu[c].faults = percpu[c].shoot_ipis = 0;
+        percpu[c].dirty_traps = 0;
     }
 }
 /* Posts a timer start to the APs in `mask` (each programs its own LAPIC) and kicks them out of HLT. */
@@ -721,7 +763,8 @@ static void cmd_prot(void) {
     int nmi_ist = idt[2].ist == 3;
     for (unsigned c = 0; c < ncpu; ++c)
         if (tss[c].ist[2] != (u64)(uintptr_t)(nmi_stacks[c] + sizeof nmi_stacks[c])) nmi_ist = 0;
-    int ok = synced && page0_ok && wx_ok && cr0_ts_all && cr4_all && no_sce_all && prot_all && nmi_ist;
+    u64 leaks = __atomic_load_n(&flag_leaks, __ATOMIC_RELAXED);
+    int ok = synced && page0_ok && wx_ok && cr0_ts_all && cr4_all && no_sce_all && prot_all && nmi_ist && leaks == 0;
     print(ok ? "prot ok" : "prot fail");
     kv("cpus", ncpu);
     kv("cr0_ts", (u64)cr0_ts_all);
@@ -730,6 +773,8 @@ static void cmd_prot(void) {
     kv("wx", (u64)wx_ok);
     kv("no_sce", (u64)no_sce_all);
     kv("nmi_ist", (u64)nmi_ist);
+    kv("umip", (cr4_prot_bits >> 11) & 1);
+    kv("flag_leaks", leaks);
     print(" page0=");
     print(page0_ok ? "unmapped" : "mapped");
     print("\n");
@@ -793,10 +838,12 @@ static void cmd_sched(u64 ms, u64 ncount, u64 quantum_us) {
         print("\n");
     }
     if (ncount == 0) minc = 0;
+    u64 dirty = 0, leaks = __atomic_load_n(&flag_leaks, __ATOMIC_RELAXED);
+    for (unsigned c = 0; c < ncpu; ++c) dirty += percpu[c].dirty_traps;
     u64 spin_pre = g64(st, ST_DOM(0) + D_PREEMPT), us = elapsed * 1000 / tsc_khz;
-    int ok = g64(st, ST_DOM(0) + D_RUNS) > 0 && (ncount == 0 || (minc > 0 && spin_pre > 0));
+    int ok = g64(st, ST_DOM(0) + D_RUNS) > 0 && (ncount == 0 || (minc > 0 && spin_pre > 0)) && leaks == 0;
     print("sched result=");
-    print(ok ? "ok" : "starved");
+    print(ok ? "ok" : leaks ? "flag-leak" : "starved");
     kv("spin_preempts", spin_pre);
     kv("min_count", minc);
     kv("total_count", total);
@@ -807,6 +854,8 @@ static void cmd_sched(u64 ms, u64 ncount, u64 quantum_us) {
     kv("migrations", migr);
     kv("idle_ticks", idle);
     kv("tick_cyc_mean", ticks ? cyc / ticks : 0);
+    kv("dirty_traps", dirty);
+    kv("flag_leaks", leaks);
     print("\n");
 }
 
@@ -1087,7 +1136,7 @@ static u64 arg(char **rest, u64 dflt) {
     char *w = word(rest);
     if (!*w) return dflt;
     u64 v = 0;
-    for (; *w >= '0' && *w <= '9'; ++w) v = v * 10 + (u64)(*w - '0');
+    for (; *w >= '0' && *w <= '9'; ++w) v = dec_push(v, *w);
     return *w ? ~0ull : v;
 }
 static void dispatch(char *line) {
@@ -1114,15 +1163,29 @@ static void dispatch(char *line) {
         print("nmi-test: entering fatal handler\n");
         __asm__ volatile("int $2" ::: "memory");
         panic("NMI handler returned");
+    } else if (eq(cmd, "io-test")) {
+        /* VMM port-policy probe: each access below must stop the VM before this command returns. */
+        u64 k = arg(&rest, 9);
+        print("io-test: issuing a rejected port access\n");
+        while (!(in8(0x3fd) & 0x40)) pause(); /* let the line above reach the VMM first */
+        if (k == 0) (void)in8(0x80);          /* unmodeled port */
+        else if (k == 1) (void)in16(0x3f8);   /* COM1 is byte-wide */
+        else if (k == 2) (void)in8(G_SHUTDOWN_PORT);
+        else {
+            print("error: usage: io-test <0|1|2>\n");
+            return;
+        }
+        panic("rejected port access returned");
     } else if (eq(cmd, "halt")) {
         print("halt\n");
         poweroff(0);
-    } else if (eq(cmd, "help")) print("help smp prot sched shoot net netcap trap halt\n");
+    } else if (eq(cmd, "help")) print("help smp prot sched shoot net netcap trap nmi-test io-test halt\n");
     else print("error: unknown command\n");
 }
 
 _Noreturn void kernel_main(void) {
     char line[256];
+    check_entry_flags();
     uart_init();
     parse_boot();
     out8(0x21, 0xff);
