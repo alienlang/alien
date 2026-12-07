@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 260 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 271 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1197,8 +1197,8 @@ func xat21ParamEnv(ps any, env any, tvs any) any {
 	}
 }
 
-// Forget every symbol a pattern binds, typing `(: v T)` binders with `T`.
-func xat21PatEnv(pat any, env any, tvs any) any {
+// Forget every variable a `match` pattern binds, typing `(: v T)` binders with `T` and skipping constructor heads.
+func xat21PatEnv(pat any, env any, tvs any, st any) any {
 	if (pairp(pat) &&
 		alTruthy(xat21Is(alHead(pat), ":")) &&
 		(xat21Plen(pat) == 3) &&
@@ -1206,12 +1206,51 @@ func xat21PatEnv(pat any, env any, tvs any) any {
 		return xat21EnvBind(env, nth(1, pat), xat21DeclTy(nth(2, pat), tvs))
 	} else if (pairp(pat) && alTruthy(xat21Is(alHead(pat), "quote"))) {
 		return env
+	} else if (pairp(pat) && alTruthy(xat21NameP(alHead(pat)))) {
+		return xat21PatListEnv(alTail(pat), env, tvs, st)
 	} else if pairp(pat) {
-		return xat21PatEnv(alTail(pat), xat21PatEnv(alHead(pat), env, tvs), tvs)
-	} else if alTruthy(xat21NameP(pat)) {
+		return xat21PatEnv(alTail(pat), xat21PatEnv(alHead(pat), env, tvs, st), tvs, st)
+	} else if (alTruthy(xat21NameP(pat)) &&
+		(!(alEqual(xat21Lc(pat), "_"))) &&
+		(!(alHas(alAt(st, 7), xat21Lc(pat))))) {
 		return xat21EnvBind(env, pat, nil)
 	} else {
 		return env
+	}
+}
+
+// Bind variables across sub-patterns of a compound `match` pattern.
+func xat21PatListEnv(ps any, env any, tvs any, st any) any {
+	if (!pairp(ps)) {
+		return env
+	} else {
+		return xat21PatListEnv(alTail(ps), xat21PatEnv(alHead(ps), env, tvs, st), tvs, st)
+	}
+}
+
+// Bind every name of an `mv-let` / `bind` binder list (with optional `(: v T)` or `(v T)` annotations).
+func xat21VarsEnv(vs any, env any, tvs any) any {
+	if (!pairp(vs)) {
+		return env
+	} else if (pairp(alHead(vs)) &&
+		alTruthy(xat21Is(alHead(alHead(vs)), ":")) &&
+		(xat21Plen(alHead(vs)) == 3) &&
+		alTruthy(xat21NameP(nth(1, alHead(vs))))) {
+		return xat21VarsEnv(
+			alTail(vs),
+			xat21EnvBind(env, nth(1, alHead(vs)), xat21DeclTy(nth(2, alHead(vs)), tvs)),
+			tvs,
+		)
+	} else if (pairp(alHead(vs)) && alTruthy(xat21NameP(alHead(alHead(vs)))) && pairp(alTail(alHead(vs)))) {
+		return xat21VarsEnv(
+			alTail(vs),
+			xat21EnvBind(env, alHead(alHead(vs)), xat21DeclTy(alHead(alTail(alHead(vs))), tvs)),
+			tvs,
+		)
+	} else if alTruthy(xat21NameP(alHead(vs))) {
+		return xat21VarsEnv(alTail(vs), xat21EnvBind(env, alHead(vs), nil), tvs)
+	} else {
+		return xat21VarsEnv(alTail(vs), env, tvs)
 	}
 }
 
@@ -1455,7 +1494,7 @@ func xat21WalkBinds(bs any, env any, cx any, acc any, seq any, out any) any {
 // Walk `mv-let` / `bind`: `(head (vars) init body...)`, vars unknown-typed in the body.
 func xat21WalkMv(e any, env any, cx any, acc any) any {
 	ri := xat21Walk(nth(2, e), env, cx, acc)
-	env2 := xat21PatEnv(nth(1, e), env, alAt(cx, 2))
+	env2 := xat21VarsEnv(nth(1, e), env, alAt(cx, 2))
 	rb := xat21WalkList(alTail(alTail(alTail(e))), env2, cx, alTail(ri), nil)
 	return alCons(alCons(alHead(e), alCons(nth(1, e), alCons(alHead(ri), alHead(rb)))), alTail(rb))
 }
@@ -1496,7 +1535,7 @@ func xat21WalkClauses(cs any, env any, cx any, acc any, out any) any {
 	} else {
 		rb := xat21WalkList(
 			alTail(alHead(cs)),
-			xat21PatEnv(alHead(alHead(cs)), env, alAt(cx, 2)),
+			xat21PatEnv(alHead(alHead(cs)), env, alAt(cx, 2), alAt(cx, 0)),
 			cx,
 			acc,
 			nil,
@@ -1569,7 +1608,10 @@ func xat21SpecialHeadP(h any) bool {
 		alEqual(s, "recv-match") ||
 		alEqual(s, "case") ||
 		alEqual(s, "progn") ||
-		alEqual(s, "if"))
+		alEqual(s, "if") ||
+		alEqual(s, "cond") ||
+		alEqual(s, "and") ||
+		alEqual(s, "or"))
 }
 
 // Walk a form headed by a symbol that is not a local binder.
@@ -3085,7 +3127,15 @@ func xat21LabelTrait(lb string) string {
 // Closed-set size a dispatch factor may split on: its own group, or the largest group whose closure holds the
 // method's trait when the receiver type is unknown; 0 for a statically known non-dyn receiver.
 func xat21FactorSize(f any, table any, st any) any {
-	ty := alAt(f, 2)
+	raw := func() any { if ((alAt(f, 2) == nil) || vecp(alAt(f, 2))) { return alAt(f, 2) }; return xat21NormTy(alAt(f, 2), st, 16) }()
+	ty := func() any {
+		uq := xat21Unq(raw)
+		if (uq == nil) {
+			return raw
+		} else {
+			return uq
+		}
+	}()
 	if (pairp(ty) && alTruthy(xat21Is(alHead(ty), "dyn"))) {
 		g := alMapGetOr(table, xat21Gkey(xat21Spec(alHead(alTail(ty))), st), nil)
 		if (g == nil) {
@@ -3196,7 +3246,7 @@ func xat21DynDesugar(forms any, pre any, reach any) any {
 					w2 := xat21WalkAll(forms, st, reach, alAt(tab, 0), []any{nil, nil}, nil, nil, nil)
 					body := xat21FinishForms(alAt(w2, 0), alAt(w2, 2), st, alAt(tab, 0), alAt(tab, 2), nil)
 					gf := xat21GenForms(alAt(tab, 1), nil, nil)
-					out := xat21App(alHead(gf), xat21App(body, alTail(gf)))
+					out := xat21App(alHead(gf), xat21App(body, xat21RwDynList(alTail(gf), st, alAt(tab, 0), nil)))
 					idx := xat21CgIndex(out, xat21Collect(out), map[any]any{}, map[any]any{})
 					return xat21LetOk((_d8(xat21ChkD8(mapKeys(alHead(idx)), idx)))(), alCons(true, out))
 				}(),
@@ -3233,6 +3283,11 @@ func xat21MsgFree(ctx string, n any) string {
 // Reserved binder spelling.
 func xat21MsgReserved(b any) string {
 	return alCat("Invalid binder ", xat21Lc(b), ": the __xa_ prefix is reserved")
+}
+
+// Duplicate binder in a predicate `let` or `lambda`.
+func xat21MsgDup(what string, nm any, form string, ctx string) string {
+	return alCat("Duplicate ", what, " ", xat21Lc(nm), " in ", form, " in ", ctx)
 }
 
 // True for a user binder spelled with the reserved `__xa_` prefix.
@@ -3417,10 +3472,15 @@ func xat21Rp(e any, ren any, rs any, ctx string) any {
 		alTruthy(xat21Is(alHead(e), "match")) ||
 		alTruthy(xat21Is(alHead(e), "case"))) {
 		return alCons(nil, xat21MsgR3(ctx, alHead(e)))
+	} else if alTruthy(xat21Is(alHead(e), "cond")) {
+		return xat21RpCond(alTail(e), ren, rs, ctx, nil)
 	} else {
 		return xat21LetOk(
 			(r(xat21RpList(alTail(e), ren, rs, ctx, nil)))(),
-			alCons(true, alCons(alCons(alHead(e), alHead(r)), alTail(r))),
+			func() any {
+				hd := func() any { if (alTruthy(xat21NameP(alHead(e))) && (!alTruthy(xat21SpecialHeadP(alHead(e))))) { return alMapGetOr(ren, xat21Lc(alHead(e)), alHead(e)) }; return alHead(e) }()
+				return alCons(true, alCons(alCons(hd, alHead(r)), alTail(r)))
+			}(),
 		)
 	}
 }
@@ -3437,10 +3497,35 @@ func xat21RpList(es any, ren any, rs any, ctx string, acc any) any {
 	}
 }
 
+// `cond` clauses: every clause element, its test included, is a value position (renamed like any other).
+func xat21RpCond(cs any, ren any, rs any, ctx string, acc any) any {
+	if (cs == nil) {
+		return alCons(true, alCons(alCons(alSym("cond"), reverse(acc)), rs))
+	} else if (pairp(alHead(cs)) && alTruthy(xat21PlistP(alHead(cs)))) {
+		return xat21LetOk(
+			(r(xat21RpList(alHead(cs), ren, rs, ctx, nil)))(),
+			xat21RpCond(alTail(cs), ren, alTail(r), ctx, alCons(alHead(r), acc)),
+		)
+	} else {
+		return alCons(nil, xat21MsgR3(ctx, alSym("cond")))
+	}
+}
+
 // Rename `let` / `let*` binders: initializers under the outer (let) or growing (let*) map, bodies under the new one.
 func xat21RpLet(e any, ren any, rs any, ctx string) any {
 	return xat21LetOk(
-		(bs(xat21RpBinds(alHead(alTail(e)), ren, ren, rs, ctx, xat21Is(alHead(e), "let*"), nil)))(),
+		(bs(
+			xat21RpBinds(
+				alHead(alTail(e)),
+				ren,
+				ren,
+				rs,
+				ctx,
+				xat21Is(alHead(e), "let*"),
+				map[any]any{},
+				nil,
+			),
+		))(),
 		func() any {
 			ren2 := alAt(bs, 1)
 			rs2 := alAt(bs, 2)
@@ -3453,7 +3538,7 @@ func xat21RpLet(e any, ren any, rs any, ctx string) any {
 }
 
 // Binding list renaming: `(cons t (vec binds new-map state))`.
-func xat21RpBinds(bs any, ren0 any, ren any, rs any, ctx string, seq any, acc any) any {
+func xat21RpBinds(bs any, ren0 any, ren any, rs any, ctx string, seq any, seen any, acc any) any {
 	if (bs == nil) {
 		return alCons(true, []any{reverse(acc), ren, rs})
 	} else {
@@ -3471,6 +3556,8 @@ func xat21RpBinds(bs any, ren0 any, ren any, rs any, ctx string, seq any, acc an
 			return alCons(nil, xat21MsgR3(ctx, alSym("let")))
 		} else if alTruthy(xat21ReservedP(nm)) {
 			return alCons(nil, xat21MsgReserved(nm))
+		} else if ((!alTruthy(seq)) && alHas(seen, xat21Lc(nm))) {
+			return alCons(nil, xat21MsgDup("binding", nm, "let", ctx))
 		} else if (pairp(alHead(b)) &&
 			pairp(alTail(alHead(b))) &&
 			alTruthy(xat21RefineShapeP(alHead(alTail(alHead(b))), map[any]any{}))) {
@@ -3488,6 +3575,7 @@ func xat21RpBinds(bs any, ren0 any, ren any, rs any, ctx string, seq any, acc an
 						alTail(fr),
 						ctx,
 						seq,
+						alPut(seen, xat21Lc(nm), true),
 						alCons(nb, acc),
 					)
 				}(),
@@ -3510,7 +3598,7 @@ func xat21RpBeta(e any, ren any, rs any, ctx string) any {
 		return alCons(nil, xat21MsgR2(ctx))
 	} else {
 		return xat21LetOk(
-			(ra(xat21RpList(args, ren, rs, ctx, nil)))(bs(xat21BetaBinds(ps, alHead(ra), nil, nil, ctx, alAt(alTail(ra), 2)))),
+			(ra(xat21RpList(args, ren, rs, ctx, nil)))(bs(xat21BetaBinds(ps, alHead(ra), nil, nil, ctx, alAt(alTail(ra), 2), map[any]any{}))),
 			xat21RpBetaBind(
 				alHead(bs),
 				xat21AndTests(
@@ -3548,27 +3636,37 @@ func xat21RpBetaBind(binds any, body any, ren any, rs any, ctx string, acc any) 
 }
 
 // Let bindings and kind tests of a reduced lambda: `(cons t (cons binds tests))`.
-func xat21BetaBinds(ps any, args any, bs any, ts any, ctx string, pts any) any {
+func xat21BetaBinds(ps any, args any, bs any, ts any, ctx string, pts any, seen any) any {
 	if (ps == nil) {
 		return alCons(true, alCons(reverse(bs), reverse(ts)))
 	} else {
 		p := alHead(ps)
-		if (alTruthy(xat21NameP(p)) &&
-			(!(alTruthy(xat21Is(p, "&rest")))) &&
-			(!alTruthy(xat21ReservedP(p)))) {
-			return xat21BetaBinds(alTail(ps), alTail(args), alCons([]any{p, alHead(args)}, bs), ts, ctx, pts)
-		} else if (pairp(p) &&
-			(xat21Plen(p) == 2) &&
-			alTruthy(xat21NameP(alHead(p))) &&
-			(!alTruthy(xat21ReservedP(alHead(p)))) &&
-			(!(xat21KindTest(alHead(alTail(p)), alHead(p)) == nil))) {
+		nm := func() any { if (pairp(p) && (xat21Plen(p) == 2)) { return alHead(p) }; return p }()
+		ty := func() any { if (pairp(p) && (xat21Plen(p) == 2)) { return alHead(alTail(p)) }; return nil }()
+		if ((!alTruthy(xat21NameP(nm))) || alTruthy(xat21Is(nm, "&rest"))) {
+			return alCons(nil, xat21MsgR2(ctx))
+		} else if alTruthy(xat21ReservedP(nm)) {
+			return alCons(nil, xat21MsgReserved(nm))
+		} else if alHas(seen, xat21Lc(nm)) {
+			return alCons(nil, xat21MsgDup("parameter", nm, "lambda", ctx))
+		} else if (!pairp(p)) {
 			return xat21BetaBinds(
 				alTail(ps),
 				alTail(args),
-				alCons([]any{alHead(p), alHead(args)}, bs),
+				alCons([]any{nm, alHead(args)}, bs),
+				ts,
+				ctx,
+				pts,
+				alPut(seen, xat21Lc(nm), true),
+			)
+		} else if (!(xat21KindTest(ty, nm) == nil)) {
+			return xat21BetaBinds(
+				alTail(ps),
+				alTail(args),
+				alCons([]any{nm, alHead(args)}, bs),
 				func() any {
-					k := xat21KindTest(alHead(alTail(p)), alHead(p))
-					if (alEq(k, true) || alTruthy(xat21GuardedP(alHead(args), alHead(alTail(p)), pts))) {
+					k := xat21KindTest(ty, nm)
+					if (alEq(k, true) || alTruthy(xat21GuardedP(alHead(args), ty, pts))) {
 						return ts
 					} else {
 						return alCons(k, ts)
@@ -3576,6 +3674,7 @@ func xat21BetaBinds(ps any, args any, bs any, ts any, ctx string, pts any) any {
 				}(),
 				ctx,
 				pts,
+				alPut(seen, xat21Lc(nm), true),
 			)
 		} else {
 			return alCons(nil, xat21MsgR2(ctx))
@@ -3610,6 +3709,8 @@ func xat21PredFree(e any, bound any) any {
 		(xat21Plen(e) >= 3) &&
 		alTruthy(xat21PlistP(alHead(alTail(e))))) {
 		return xat21PredFreeLet(alHead(alTail(e)), alTail(alTail(e)), bound, bound, xat21Is(alHead(e), "let*"))
+	} else if alTruthy(xat21Is(alHead(e), "cond")) {
+		return xat21PredFreeCond(alTail(e), bound)
 	} else if pairp(alHead(e)) {
 		return xat21PredFreeList(e, bound)
 	} else {
@@ -3625,6 +3726,27 @@ func xat21PredFreeList(xs any, bound any) any {
 		a := xat21PredFree(alHead(xs), bound)
 		if (a == nil) {
 			return xat21PredFreeList(alTail(xs), bound)
+		} else {
+			return a
+		}
+	}
+}
+
+// Free-name scan over `cond` clauses: clause tests and bodies are all value positions.
+func xat21PredFreeCond(cs any, bound any) any {
+	if (!pairp(cs)) {
+		return nil
+	} else if (pairp(alHead(cs)) && alTruthy(xat21PlistP(alHead(cs)))) {
+		a := xat21PredFreeList(alHead(cs), bound)
+		if (a == nil) {
+			return xat21PredFreeCond(alTail(cs), bound)
+		} else {
+			return a
+		}
+	} else {
+		a := xat21PredFree(alHead(cs), bound)
+		if (a == nil) {
+			return xat21PredFreeCond(alTail(cs), bound)
 		} else {
 			return a
 		}
@@ -3678,16 +3800,59 @@ func xat21NamesSet(xs any, acc any) any {
 	}
 }
 
-// Substitute a symbol in an expression, never inside quoted data.
+// Substitute a symbol in value positions of an expression, preserving special-form heads, quotes, and let binders/types.
 func xat21SubstSym(e any, from any, to_2 any) any {
 	if (alTruthy(xat21NameP(e)) && alEqual(xat21Lc(e), xat21Lc(from))) {
 		return to_2
-	} else if (!pairp(e)) {
+	} else if (!(pairp(e) && alTruthy(xat21PlistP(e)))) {
 		return e
 	} else if alTruthy(xat21Is(alHead(e), "quote")) {
 		return e
+	} else if ((alTruthy(xat21Is(alHead(e), "let")) || alTruthy(xat21Is(alHead(e), "let*"))) &&
+		(xat21Plen(e) >= 3) &&
+		alTruthy(xat21PlistP(alHead(alTail(e))))) {
+		return alCons(alHead(e), alCons(xat21SubstBinds(alHead(alTail(e)), from, to_2, nil), xat21SubstList(alTail(alTail(e)), from, to_2, nil)))
+	} else if alTruthy(xat21Is(alHead(e), "cond")) {
+		return alCons(alHead(e), xat21SubstCond(alTail(e), from, to_2, nil))
+	} else if (alTruthy(xat21NameP(alHead(e))) && alTruthy(xat21SpecialHeadP(alHead(e)))) {
+		return alCons(alHead(e), xat21SubstList(alTail(e), from, to_2, nil))
 	} else {
-		return alCons(xat21SubstSym(alHead(e), from, to_2), xat21SubstSym(alTail(e), from, to_2))
+		return xat21SubstList(e, from, to_2, nil)
+	}
+}
+
+// Value-position substitution over `cond` clauses: every clause element (test included) is a value expression.
+func xat21SubstCond(cs any, from any, to_2 any, acc any) any {
+	if (cs == nil) {
+		return reverse(acc)
+	} else if (pairp(alHead(cs)) && alTruthy(xat21PlistP(alHead(cs)))) {
+		return xat21SubstCond(alTail(cs), from, to_2, alCons(xat21SubstList(alHead(cs), from, to_2, nil), acc))
+	} else {
+		return xat21SubstCond(alTail(cs), from, to_2, alCons(xat21SubstSym(alHead(cs), from, to_2), acc))
+	}
+}
+
+// Value-position substitution over a list of expressions.
+func xat21SubstList(xs any, from any, to_2 any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		return xat21SubstList(alTail(xs), from, to_2, alCons(xat21SubstSym(alHead(xs), from, to_2), acc))
+	}
+}
+
+// Value-position substitution over `let` / `let*` binding initializers (binder names and types stay untouched).
+func xat21SubstBinds(bs any, from any, to_2 any, acc any) any {
+	if (bs == nil) {
+		return reverse(acc)
+	} else {
+		b := alHead(bs)
+		return xat21SubstBinds(
+			alTail(bs),
+			from,
+			to_2,
+			alCons(func() any { if (pairp(b) && pairp(alTail(b))) { return alCons(alHead(b), alCons(xat21SubstSym(nth(1, b), from, to_2), alTail(alTail(b)))) }; return b }(), acc),
+		)
 	}
 }
 
@@ -3696,7 +3861,7 @@ func xat21RfConj(preds any, binder any, subj any, base any, rs any, ctx string) 
 	return xat21LetOk(
 		(r(xat21RpList(preds, map[any]any{}, xat21RsWith(rs, xat21Lc(binder), base), ctx, nil)))(),
 		func() any {
-			ps := xat21SubstSym(alHead(r), binder, subj)
+			ps := xat21SubstList(alHead(r), binder, subj, nil)
 			return alCons(true, alCons(func() any { if (alTail(ps) == nil) { return alHead(ps) }; return alCons(alSym("and"), ps) }(), []any{alAt(alTail(r), 0), alAt(alTail(r), 1), alAt(rs, 2)}))
 		}(),
 	)
@@ -3762,32 +3927,36 @@ func xat21RfParam(p any, ptys any, bound any, rs any, ctx string) any {
 	}
 }
 
-// Build `(x T q)` (or the nullable form), checking the predicate's scope.
+// Build `(x T q)` (or the nullable form), checking reserved binders and predicate scope.
 func xat21RfChecked(nm any, base any, preds any, binder any, nullable any, ptys any, bound any, rs any, ctx string) any {
-	return xat21LetOk(
-		(c(
-			xat21RfConj(
-				preds,
-				binder,
-				nm,
-				func() any { if pairp(base) { return nil }; return base }(),
-				rs,
-				ctx,
-			),
-		))(),
-		func() any {
-			free := xat21PredFree(alHead(c), bound)
-			if (!(free == nil)) {
-				return alCons(nil, xat21MsgFree(ctx, free))
-			} else {
-				return alCons(true, alCons([]any{
+	if alTruthy(xat21ReservedP(binder)) {
+		return alCons(nil, xat21MsgReserved(binder))
+	} else {
+		return xat21LetOk(
+			(c(
+				xat21RfConj(
+					preds,
+					binder,
 					nm,
-					base,
-					func() any { if alTruthy(nullable) { return []any{alSym("or"), []any{alSym("null"), nm}, alHead(c)} }; return alHead(c) }(),
-				}, alTail(c)))
-			}
-		}(),
-	)
+					func() any { if pairp(base) { return nil }; return base }(),
+					rs,
+					ctx,
+				),
+			))(),
+			func() any {
+				free := xat21PredFree(alHead(c), bound)
+				if (!(free == nil)) {
+					return alCons(nil, xat21MsgFree(ctx, free))
+				} else {
+					return alCons(true, alCons([]any{
+						nm,
+						base,
+						func() any { if alTruthy(nullable) { return []any{alSym("or"), []any{alSym("null"), nm}, alHead(c)} }; return alHead(c) }(),
+					}, alTail(c)))
+				}
+			}(),
+		)
+	}
 }
 
 // Rewrite a parameter list.
@@ -3805,17 +3974,21 @@ func xat21RfParams(ps any, ptys any, bound any, rs any, ctx string, acc any) any
 // Rewrite a return type: `(T r p ...)` to `(T q)` with `r := result`; `(T pred)` predicates renamed; R1 nested.
 func xat21RfRet(rt any, ptys any, bound any, rs any, ctx string) any {
 	if alTruthy(xat21RefineShapeP(rt, ptys)) {
-		return xat21LetOk(
-			(c(xat21RfConj(alTail(alTail(rt)), alHead(alTail(rt)), alSym("result"), alHead(rt), rs, ctx)))(),
-			func() any {
-				free := xat21PredFree(alHead(c), alPut(bound, "result", true))
-				if (!(free == nil)) {
-					return alCons(nil, xat21MsgFree(ctx, free))
-				} else {
-					return alCons(true, alCons([]any{alHead(rt), alHead(c)}, alTail(c)))
-				}
-			}(),
-		)
+		if alTruthy(xat21ReservedP(alHead(alTail(rt)))) {
+			return alCons(nil, xat21MsgReserved(alHead(alTail(rt))))
+		} else {
+			return xat21LetOk(
+				(c(xat21RfConj(alTail(alTail(rt)), alHead(alTail(rt)), alSym("result"), alHead(rt), rs, ctx)))(),
+				func() any {
+					free := xat21PredFree(alHead(c), alPut(bound, "result", true))
+					if (!(free == nil)) {
+						return alCons(nil, xat21MsgFree(ctx, free))
+					} else {
+						return alCons(true, alCons([]any{alHead(rt), alHead(c)}, alTail(c)))
+					}
+				}(),
+			)
+		}
 	} else if (pairp(rt) &&
 		(xat21Plen(rt) == 2) &&
 		alTruthy(xat21NameP(alHead(rt))) &&
@@ -3846,7 +4019,7 @@ func xat21Unq(ty any) any {
 	}
 }
 
-// Body scan: reserved binders, refined `let` / `lambda` annotations (R1).
+// Body scan: reserved binders, refined `let` / `lambda` / `match` annotations (R1).
 func xat21RfScan(stk any, ptys any, ctx string) any {
 	if (stk == nil) {
 		return nil
@@ -3871,6 +4044,9 @@ func xat21RfScan(stk any, ptys any, ctx string) any {
 				pairp(alTail(e)) &&
 				alTruthy(xat21PlistP(alHead(alTail(e))))) {
 				return xat21ParamsBad(alHead(alTail(e)), ptys, ctx)
+			} else if ((alTruthy(xat21Is(alHead(e), "match")) || alTruthy(xat21Is(alHead(e), "recv-match"))) &&
+				(xat21Plen(e) >= 2)) {
+				return xat21ClausesBad(alTail(alTail(e)), ptys, ctx)
 			} else {
 				return nil
 			}
@@ -3879,6 +4055,68 @@ func xat21RfScan(stk any, ptys any, ctx string) any {
 			return bad
 		} else {
 			return xat21RfScan(xat21App(e, alTail(stk)), ptys, ctx)
+		}
+	}
+}
+
+// Reserved or refined binders in `match` / `recv-match` clause patterns.
+func xat21ClausesBad(cs any, ptys any, ctx string) any {
+	if (!pairp(cs)) {
+		return nil
+	} else if (pairp(alHead(cs)) && alTruthy(xat21PlistP(alHead(cs)))) {
+		b := xat21PatBad(alHead(alHead(cs)), ptys, ctx)
+		if (!(b == nil)) {
+			return b
+		} else {
+			return xat21ClausesBad(alTail(cs), ptys, ctx)
+		}
+	} else {
+		return xat21ClausesBad(alTail(cs), ptys, ctx)
+	}
+}
+
+// Reserved or refined binders in one `match` pattern.
+func xat21PatBad(pat any, ptys any, ctx string) any {
+	if (pairp(pat) &&
+		alTruthy(xat21Is(alHead(pat), ":")) &&
+		(xat21Plen(pat) == 3) &&
+		alTruthy(xat21NameP(nth(1, pat)))) {
+		ty := nth(2, pat)
+		if alTruthy(xat21ReservedP(nth(1, pat))) {
+			return xat21MsgReserved(nth(1, pat))
+		} else if (alTruthy(xat21RefineShapeP(ty, ptys)) || (!(xat21NestedRefine(ty, ptys) == nil))) {
+			return xat21MsgR1(ty, ctx)
+		} else {
+			return nil
+		}
+	} else if (pairp(pat) && alTruthy(xat21Is(alHead(pat), "quote"))) {
+		return nil
+	} else if (pairp(pat) && alTruthy(xat21NameP(alHead(pat)))) {
+		return xat21PatListBad(alTail(pat), ptys, ctx)
+	} else if pairp(pat) {
+		a := xat21PatBad(alHead(pat), ptys, ctx)
+		if (!(a == nil)) {
+			return a
+		} else {
+			return xat21PatBad(alTail(pat), ptys, ctx)
+		}
+	} else if alTruthy(xat21ReservedP(pat)) {
+		return xat21MsgReserved(pat)
+	} else {
+		return nil
+	}
+}
+
+// Scan sub-patterns of a compound `match` pattern.
+func xat21PatListBad(ps any, ptys any, ctx string) any {
+	if (!pairp(ps)) {
+		return nil
+	} else {
+		a := xat21PatBad(alHead(ps), ptys, ctx)
+		if (!(a == nil)) {
+			return a
+		} else {
+			return xat21PatListBad(alTail(ps), ptys, ctx)
 		}
 	}
 }
@@ -3988,6 +4226,8 @@ func xat21RfDef(f any, off int64, ptys any, rs0 any) any {
 func xat21RfDeclTy(ty any, ptys any, rs any, ctx string) any {
 	if (!(alTruthy(xat21RefineShapeP(ty, ptys)))) {
 		return alCons(true, alCons(ty, rs))
+	} else if alTruthy(xat21ReservedP(alHead(alTail(ty)))) {
+		return alCons(nil, xat21MsgReserved(alHead(alTail(ty))))
 	} else {
 		return xat21LetOk(
 			(r(xat21RpList(alTail(alTail(ty)), map[any]any{}, rs, ctx, nil)))(),
@@ -4239,6 +4479,22 @@ func xat21StGood() any {
 			"t21_rf_pos_params",
 			"(def sub2 ((a (i64 q (and (> q 0) (< q 1000)))) (b (i64 p (and (< p a) (> p 0))))) -> (i64 r (> r 0)) (- a b))",
 		},
+		[]any{
+			"t21_pos_cross_dyn",
+			"(trait (Get a) (get-val ((x a)) -> i64 (ensures (>= result 1)))) (trait (Use a) (use-it ((x a) (g (dyn Get))) -> i64 (ensures (>= result 1)))) (struct One (v i64)) (struct U1 (v i64)) (impl (Get One) (def get-val ((x One)) -> i64 1)) (impl (Use U1) (def use-it ((x U1) (g (dyn Get))) -> i64 (get-val g))) (def run ((u (dyn Use)) (g (dyn Get))) -> (i64 (>= result 1)) (use-it u g)) (def main () -> i64 (run (pack-dyn Use (make-U1 0)) (pack-dyn Get (make-One 1))))",
+		},
+		[]any{
+			"t21_pos_match_ctor_pack",
+			"(trait (Get a) (get-val ((x a)) -> i64)) (data Opt (Non) (Som (v i64))) (impl (Get Opt) (def get-val ((x Opt)) -> i64 (match x ((Som v) 1) (Non 0)))) (def run ((d (dyn Get))) -> (i64 (>= result 0)) (get-val d)) (def f ((o Opt)) -> i64 (match o ((Som v) (run (pack-dyn Get (Som 1)))) (Non 0))) (def main () -> i64 (f (Som 1)))",
+		},
+		[]any{
+			"t21_rf_pos_callhead_let",
+			"(def f ((x (i64 let (let ((y let)) (> y 0))))) -> (i64 (> result 0)) x)",
+		},
+		[]any{
+			"t21_rf_pos_callhead_if",
+			"(def f ((x (i64 if (if (> if 0) t nil)))) -> (i64 (> result 0)) x)",
+		},
 	}
 }
 
@@ -4366,6 +4622,18 @@ func xat21StRefuted() any {
 			"f_spec",
 			"¬ (f_typed 1 (by decide) > 1)",
 		},
+		[]any{
+			"t21_neg_default_self_dyn",
+			"(trait (Get a) (get-val ((x a)) -> i64) (def as-dyn ((x a)) -> (dyn Get) (pack-dyn Get x))) (struct One (v i64)) (struct Two (v i64)) (impl (Get One) (def get-val ((x One)) -> i64 1)) (impl (Get Two) (def get-val ((x Two)) -> i64 2)) (def run ((d (dyn Get))) -> (i64 (= result 1)) (get-val d)) (def main () -> i64 (run (as-dyn (make-One 1))))",
+			"run_spec",
+			"¬ (run_typed (XaDynGet.__xa_dync_get__two (Two.mk 0)) = 1)",
+		},
+		[]any{
+			"t21_neg_bind_typed_shadow",
+			"(trait (Get a) (get-val ((x a)) -> i64)) (struct One (v i64)) (struct Two (v i64)) (impl (Get One) (def get-val ((x One)) -> i64 1)) (impl (Get Two) (def get-val ((x Two)) -> i64 2)) (def run ((d (dyn Get))) -> (i64 (= result 1)) (get-val d)) (def f ((a One)) -> i64 (bind ((a Two) (n i64)) (values (make-Two 0) 0) (run (pack-dyn Get a)))) (def main () -> i64 (+ (run (pack-dyn Get (make-One 1))) (f (make-One 1))))",
+			"run_spec",
+			"¬ (run_typed (XaDynGet.__xa_dync_get__two (Two.mk 0)) = 1)",
+		},
 	}
 }
 
@@ -4467,6 +4735,36 @@ func xat21StBad() any {
 			"t21_rf_reserved",
 			"(def f ((x i64)) -> i64 (let ((__xa_q x)) __xa_q))",
 			"Invalid binder __xa_q: the __xa_ prefix is reserved",
+		},
+		[]any{
+			"t21_rf_reserved_inline",
+			"(def f ((x (i64 __xa_p (> __xa_p 0)))) -> i64 x)",
+			"Invalid binder __xa_p: the __xa_ prefix is reserved",
+		},
+		[]any{
+			"t21_rf_reserved_type",
+			"(type Bad (i64 __xa_v (> __xa_v 0))) (def f ((x Bad)) -> i64 x)",
+			"Invalid binder __xa_v: the __xa_ prefix is reserved",
+		},
+		[]any{
+			"t21_rf_reserved_match",
+			"(data Opt (Non) (Som (v i64))) (def f ((o Opt)) -> i64 (match o ((Som __xa_v) __xa_v) (_ 0)))",
+			"Invalid binder __xa_v: the __xa_ prefix is reserved",
+		},
+		[]any{
+			"t21_rf_dup_let",
+			"(def f ((x i64 (let ((y x) (y 5)) (> y 0)))) -> i64 x)",
+			"Duplicate binding y in let",
+		},
+		[]any{
+			"t21_rf_dup_lambda",
+			"(def f ((x i64 (funcall (lambda (q q) (> q 0)) x 5))) -> i64 x)",
+			"Duplicate parameter q in lambda",
+		},
+		[]any{
+			"t21_rf_free_cond",
+			"(def f ((x (i64 p (cond (z (> p 0)) (t (> p 1)))))) -> i64 x)",
+			"uses the free name 'z'",
 		},
 	}
 }
