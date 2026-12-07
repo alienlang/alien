@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 194 fns, 0 structs | 15 effectful]
+# [Alien pure view (python) | 196 fns, 0 structs | 15 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1360,14 +1360,34 @@ def xa_parse_uint_until(s, i, n, end_ch, acc, got_p):
         else:
             return None
 
-# Extract the owning function id encoded in a lifted-lambda closure label (`<objpfx>xclo_lam_f<fid>_*`), or `nil`.
+# Advance `i` past contiguous ASCII decimal digits in `s` up to `n`.
+def xa_skip_digits(s, i, n):
+    if ((i < n) and al_truthy((lambda c: (al_bool((c >= 48)) and al_bool((c <= 57))))(al_at(s, i)))):
+        return xa_skip_digits(s, al_wrap((i + 1)), n)
+    else:
+        return i
+
+# Skip an optional parallel-chunk prefix `_c<digits>_` starting at `pos` in `lbl`, returning the index after it.
+def xa_skip_chunk_pfx(lbl, pos, n):
+    if ((al_wrap((n - pos)) >= 4) and al_truthy(string_eq_at(lbl, pos, "_c"))):
+        p = xa_skip_digits(lbl, al_wrap((pos + 2)), n)
+        if ((p > al_wrap((pos + 2))) and (p < n) and al_num_eq(al_at(lbl, p), 95)):
+            return al_wrap((p + 1))
+        else:
+            return pos
+    else:
+        return pos
+
+# Extract the owning function id encoded in a lifted-lambda closure label (`<objpfx>[_c<k>_]xclo_lam_f<fid>_*`), or `nil`.
 def xa_parse_lam_btbl_fid(lbl, objpfx):
     pl = al_len(objpfx)
     n = al_len(lbl)
-    if ((n >= al_wrap((pl + 12))) and
-        (al_num_eq(pl, 0) or al_truthy(string_eq_at(lbl, 0, objpfx))) and
-        al_truthy(string_eq_at(lbl, pl, "xclo_lam_f"))):
-        return xa_parse_uint_until(lbl, al_wrap((pl + 10)), n, 95, 0, None)
+    if ((n >= al_wrap((pl + 12))) and (al_num_eq(pl, 0) or al_truthy(string_eq_at(lbl, 0, objpfx)))):
+        p = xa_skip_chunk_pfx(lbl, pl, n)
+        if ((al_wrap((n - p)) >= 12) and al_truthy(string_eq_at(lbl, p, "xclo_lam_f"))):
+            return xa_parse_uint_until(lbl, al_wrap((p + 10)), n, 95, 0, None)
+        else:
+            return None
     else:
         return None
 
