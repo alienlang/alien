@@ -1355,7 +1355,7 @@
   (if (null ir) (reverse acc) (xa-os-s-xfn-ir (cdr ir) fset (cons (xa-os-s-xfn-inst (car ir) fset) acc))))
 
 ;; Compiles each AIR-L function to x86-64 MIR using module NHR/IPRA facts and serializes entries for `alien-ir-verify`.
-(def xa-os-s-dump-x64-loop (funcs fset labels dm cmod tgt sv-m nogc nhr-ctx ipra post-fn keep-set acc)
+(def xa-os-s-dump-x64-loop (funcs fset labels dm cmod tgt sv-m nogc nhr-ctx ipra post-fn acc)
   (if (null funcs)
     (xa-join-rev (cons ")" acc))
     (let* ((afn (car funcs))
@@ -1369,24 +1369,22 @@
                (ir0 (nth 0 pl))
                (new-cmod (nth 1 pl))
                (meta (nth 2 pl))
-               (ipra1 (xa-be-x64-ipra-record ipra afn ir0)))
-          (if (and (not (null keep-set)) (not (has keep-set fname)))
-            (xa-os-s-dump-x64-loop (cdr funcs) fset labels dm new-cmod tgt sv-m nogc nhr-ctx ipra1 post-fn keep-set acc)
-            (let* ((ir1 (if (null post-fn) ir0 (funcall post-fn ir0)))
-                   (ninsts (xa-norm-insts (xa-os-s-xfn-ir ir1 fset nil)))
-                   (flbl (cat "xfn_" (xa-be-x64-fn-lbl fname labels)))
-                   (noguard-p (xa-air-v-has-attr-p (xa-air-fn-attrs afn) "noguard"))
-                   (jtbls (xa-dump-air-mir-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map) nil))
-                   (entry (xa-cat5 (xa-cat5 "(" (xa-ir-sexp-esc flbl) " " (str (nth 1 meta)) " ")
-                            (str (nth 2 meta))
-                            (if noguard-p " t\n" " nil\n")
-                            (xa-ir-sexp-list ninsts)
-                            (xa-cat3 " " (xa-dump-air-mir-jtbls-sexp jtbls) ")\n"))))
-              (xa-os-s-dump-x64-loop (cdr funcs) fset labels dm new-cmod tgt sv-m nogc nhr-ctx ipra1 post-fn keep-set
-                (cons entry acc)))))))))
+               (ipra1 (xa-be-x64-ipra-record ipra afn ir0))
+               (ir1 (if (null post-fn) ir0 (funcall post-fn ir0)))
+               (ninsts (xa-norm-insts (xa-os-s-xfn-ir ir1 fset nil)))
+               (flbl (cat "xfn_" (xa-be-x64-fn-lbl fname labels)))
+               (noguard-p (xa-air-v-has-attr-p (xa-air-fn-attrs afn) "noguard"))
+               (jtbls (xa-dump-air-mir-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map) nil))
+               (entry (xa-cat5 (xa-cat5 "(" (xa-ir-sexp-esc flbl) " " (str (nth 1 meta)) " ")
+                        (str (nth 2 meta))
+                        (if noguard-p " t\n" " nil\n")
+                        (xa-ir-sexp-list ninsts)
+                        (xa-cat3 " " (xa-dump-air-mir-jtbls-sexp jtbls) ")\n"))))
+          (xa-os-s-dump-x64-loop (cdr funcs) fset labels dm new-cmod tgt sv-m nogc nhr-ctx ipra1 post-fn
+            (cons entry acc)))))))
 
 ;; Writes an `(xa-air-mir-dump "x64-alien-s" ...)` file for verified AIR-L module `m` for `alien-ir-verify --strict-unpriv`.
-(def xa-os-s-dump-x64-mir (m labels post-fn keep-set out-path) !fs-rw
+(def xa-os-s-dump-x64-mir (m labels post-fn out-path) !fs-rw
   (let* ((fns (xa-air-mod-funcs m))
          (fset (xa-os-s-fn-name-set fns (map)))
          (dm (xa-be-x64-build-data-map-loop (xa-air-mod-data m) (map)))
@@ -1395,7 +1393,7 @@
          (nogc (xa-be-x64-compute-nogc-fns fns))
          (nhr-ctx (xa-be-x64-mk-nhr-ctx fns tgt))
          (ipra0 (xa-be-x64-ipra-init fns nhr-ctx))
-         (entries (xa-os-s-dump-x64-loop fns fset labels dm (xa-cmod-new) tgt sv-m nogc nhr-ctx ipra0 post-fn keep-set
+         (entries (xa-os-s-dump-x64-loop fns fset labels dm (xa-cmod-new) tgt sv-m nogc nhr-ctx ipra0 post-fn
                     (cons "(\n" nil))))
     (write-file out-path (xa-cat3 "(xa-air-mir-dump \"x64-alien-s\" nil nil\n" entries ")\n"))
     "ok"))
@@ -1407,12 +1405,8 @@
     (write-file out-path (xa-cat3 "(xa-air-a64-mir-dump \"a64-alien-s\" nil nil\n" smir ")\n"))
     "ok"))
 
-;; Builds a lookup map from a list of string names.
-(def xa-os-s-str-set (xs m)
-  (if (null xs) m (xa-os-s-str-set (cdr xs) (put m (car xs) t))))
-
-;; Lower and dump optimized Typed Alien-S MIR for both targets; optional `x64-keep` filters x86-64 entries.
-(def xa-os-s-dump-target-mirs-filtered (forms stem x64-keep) !fs-rw
+;; Lower and dump every optimized Typed Alien-S function for each target without filtering the module.
+(def xa-os-s-dump-target-mirs (forms stem) !fs-rw
   (let* ((rs (xa-air-rt-s-expand-mod forms))
          (labels (xa-os-s-build-labels rs (map)))
          (a64 (xa-air-opt-l-mod (xa-os-s-lower-and-verify rs "aarch64")))
@@ -1420,26 +1414,11 @@
     (if (xa-air-err-p a64) (error (cdr a64)))
     (if (xa-air-err-p x64) (error (cdr x64)))
     (xa-os-s-dump-a64-mir (cdr a64) labels (cat stem "_a64.mir"))
-    (xa-os-s-dump-x64-mir (cdr x64) labels nil x64-keep (cat stem "_x64.mir"))))
+    (xa-os-s-dump-x64-mir (cdr x64) labels nil (cat stem "_x64.mir"))))
 
-;; Lower and dump every optimized Typed Alien-S function for each target without filtering the module.
-(def xa-os-s-dump-target-mirs (forms stem) !fs-rw
-  (xa-os-s-dump-target-mirs-filtered forms stem nil))
-
-;; Emit AArch64 (all 19+11+1 = 31 fns) and call-closed x86-64 (12+10+1 = 23/31 fns) S1 MIR dumps into `dir`.
-;; The 8 omitted x86-64 inter-leaf callers (cap_mint, cap_check, cap_derive, os_ipra_mix, os_slot_reject_check,
-;; os_slot_bounds_check, os_kernel_e2e, p1c_probe) await x86-64 verifier follow-ups for compact callee-save frames,
-;; module-local no-alloc calls, and call-clobber SIB provenance.
+;; Emit unfiltered AArch64 (19+11+1 = 31 fns) and x86-64 (19+11+1 = 31 fns) S1 MIR dumps into `dir`.
 (def xa-os-s-emit-selftest-mirs (dir) !fs-rw
-  (let ((k-x64-keep (xa-os-s-str-set
-                      '("os_alu_check" "pte_encode" "pte_phys" "pte_check" "phys_alloc_frame" "phys_free_frame"
-                        "obj_get_epoch" "obj_init" "obj_revoke_all" "cap_revoke_slot" "ipc_ring_push" "ipc_ring_pop")
-                      (map)))
-        (p-x64-keep (xa-os-s-str-set
-                      '("scan_words" "nest_sum" "ctz_plain" "ctz_guard" "ctz_notm1"
-                        "rmw_and" "rmw_shl" "eager_big" "eager3" "eager2")
-                      (map))))
-    (xa-os-s-dump-target-mirs-filtered (xa-os-s-kernel-mod-src) (cat dir "/selftest_kernel") k-x64-keep)
-    (xa-os-s-dump-target-mirs-filtered (xa-os-s-p1c-src) (cat dir "/selftest_p1c") p-x64-keep)
-    (xa-os-s-dump-target-mirs (xa-os-s-bounded-src) (cat dir "/selftest_bounded"))
-    "ok"))
+  (xa-os-s-dump-target-mirs (xa-os-s-kernel-mod-src) (cat dir "/selftest_kernel"))
+  (xa-os-s-dump-target-mirs (xa-os-s-p1c-src) (cat dir "/selftest_p1c"))
+  (xa-os-s-dump-target-mirs (xa-os-s-bounded-src) (cat dir "/selftest_bounded"))
+  "ok")

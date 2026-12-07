@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 67 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 75 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -239,30 +239,34 @@ def xav_amir_step_inst(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pr
                 (
                     (
                         (
-                            lambda sreg:
-                                (
+                            (
+                                lambda sreg:
                                     (
-                                        al_bool((not al_num_eq(xav_amir_cs_saved_bit(sreg), 0))) and
                                         (
-                                            al_bool((not al_truthy(xav_flag_pm(flags, xav_amir_cs_saved_bit(sreg))))) and
-                                            al_bool((not al_truthy(xav_flag_pm(flags, xav_amir_cs_dirty_bit(sreg)))))
-                                        )
-                                    ) or
-                                    (
-                                        (al_bool(al_num_eq(sreg, 12)) or al_bool(al_num_eq(sreg, 13))) and
-                                        (
-                                            al_bool(al_num_eq(disp, xav_amir_nhr_exp_off(fpm, sreg))) and
+                                            al_bool((not al_num_eq(xav_amir_cs_saved_bit(sreg), 0))) and
                                             (
-                                                al_bool((not al_num_eq(disp, 0))) and
+                                                al_bool((not al_truthy(xav_flag_pm(flags, xav_amir_cs_saved_bit(sreg))))) and
+                                                al_bool((not al_truthy(xav_flag_pm(flags, xav_amir_cs_dirty_bit(sreg)))))
+                                            )
+                                        ) or
+                                        (
+                                            (al_bool(al_num_eq(sreg, 12)) or al_bool(al_num_eq(sreg, 13))) and
+                                            (
+                                                al_bool(al_num_eq(disp, xav_amir_nhr_exp_off(fpm, sreg))) and
                                                 (
-                                                    al_bool((not al_truthy(xav_amir_nhr_saved_p(fpm, sreg)))) and
-                                                    al_bool((not al_truthy(xav_amir_nhr_reg_dirty_p(fpm, sreg))))
+                                                    al_bool((not al_num_eq(disp, 0))) and
+                                                    (
+                                                        al_bool((not al_truthy(xav_amir_nhr_saved_p(fpm, sreg)))) and
+                                                        al_bool((not al_truthy(xav_amir_nhr_reg_dirty_p(fpm, sreg))))
+                                                    )
                                                 )
                                             )
                                         )
                                     )
-                                )
-                        )(xav_i3(ins))
+                            )(xav_i3(ins))
+                            if (disp < 0)
+                            else None
+                        )
                         if al_num_eq(base, 5)
                         else None
                     )
@@ -347,6 +351,20 @@ def xav_amir_step_inst(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pr
         return (None, st, (fn_name + "@" + str(idx) + ": unframed write overlaps saved rbp/caller frame"))
     elif (al_truthy(is_bd) and (not al_truthy(framed)) and al_truthy(is_wr) and al_num_eq(base, 5)):
         return (None, st, (fn_name + "@" + str(idx) + ": unframed write through caller [rbp+" + str(disp) + "]"))
+    elif (al_truthy(is_bd) and
+        (not al_truthy(framed)) and
+        al_truthy(is_wr) and
+        al_truthy(fb) and
+        (not (soffs is None)) and
+        al_truthy(xav_amir_soffs_overlap_p(soffs, fea, al_wrap((fea + width))))):
+        return (None, st, (fn_name + "@" + str(idx) + ": R3/R4 write overwrites saved callee-saved register slot"))
+    elif (al_truthy(is_bd) and
+        (not al_truthy(framed)) and
+        (al_num_eq(mkind, 1) or al_num_eq(mkind, 2)) and
+        al_truthy(fb) and
+        (not (soffs is None)) and
+        al_truthy(xav_amir_soffs_r1213_overlap_p(soffs, fea, al_wrap((fea + width))))):
+        return (None, st, (fn_name + "@" + str(idx) + ": R4 violation: unframed read of saved heap-register slot"))
     elif (al_truthy(is_wr) and al_eq(be, sym("raw"))):
         return (None, st, (fn_name + "@" + str(idx) + ": store through frame-derived address of unknown offset"))
     elif (al_truthy(is_bd) and al_truthy(framed) and al_truthy(fb) and (fea < rsp)):
@@ -456,6 +474,55 @@ def xav_amir_step_regs_err(ins: list[Any], prev_ins, st: XaiAmirSt, l2b: XaiStrI
     else:
         return ""
 
+# Path-sensitive read guard for `r12`/`r13` inside `mir-nhr` functions: reading `r12` or `r13` is allowed ONLY
+# in its own save instruction (framed `[rbp-k]` store or compact `push`) or after it has been both saved and
+# written (`dirty == 1`), blocking dead-block push/pop and unsaved/pre-init `r12`/`r13` observation.
+# local
+def xav_amir_nhr_read_err(ins: list[Any], st: XaiAmirSt, fn_name: str, idx: int, meta_ngc, rt_tbls: list[Any], rmask: int, is_uncounted_cs_save: bool) -> str:
+    if al_num_eq((rmask & 12288), 0):
+        return ""
+    else:
+        mnhr = xav_rt_tbl(rt_tbls, 5, None)
+        if ((mnhr is None) or (not (fn_name in mnhr))):
+            return ""
+        else:
+            op = head(ins)
+            flags = al_at(st, 2)
+            framed = xav_flag_pm(flags, 1)
+            rbp_saved = xav_flag_pm(flags, 4)
+            fpm = al_at(st, 10)
+            soffs = al_at(st, 7)
+            bad12 = (
+                al_bool((not al_num_eq((rmask & 4096), 0))) and
+                (
+                    al_bool((not (al_truthy(is_uncounted_cs_save) and al_num_eq(xav_i3(ins), 12)))) and
+                    (
+                        al_bool((not (al_num_eq(op, 18) and
+                            al_num_eq(xav_i1(ins), 12) and
+                            al_truthy(xav_amir_compact_push_cs_p(12, framed, rbp_saved, meta_ngc, flags, fpm, soffs, True))))) and
+                        al_bool((not (al_truthy(xav_amir_nhr_saved_p(fpm, 12)) and al_truthy(xav_amir_nhr_reg_dirty_p(fpm, 12)))))
+                    )
+                )
+            )
+            bad13 = (
+                al_bool((not al_num_eq((rmask & 8192), 0))) and
+                (
+                    al_bool((not (al_truthy(is_uncounted_cs_save) and al_num_eq(xav_i3(ins), 13)))) and
+                    (
+                        al_bool((not (al_num_eq(op, 18) and
+                            al_num_eq(xav_i1(ins), 13) and
+                            al_truthy(xav_amir_compact_push_cs_p(13, framed, rbp_saved, meta_ngc, flags, fpm, soffs, True))))) and
+                        al_bool((not (al_truthy(xav_amir_nhr_saved_p(fpm, 13)) and al_truthy(xav_amir_nhr_reg_dirty_p(fpm, 13)))))
+                    )
+                )
+            )
+            if al_truthy(bad12):
+                return (fn_name + "@" + str(idx) + ": R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function")
+            elif al_truthy(bad13):
+                return (fn_name + "@" + str(idx) + ": R4 violation: read of unsaved/uninitialized heap reg r13 in no-heap-regs function")
+            else:
+                return ""
+
 # Second check stage of xav-amir-step-inst: escape, TC-write, code-label and rip-label store/load, root-word and
 # r13/r12/rbp write checks, in their original order; `mi-bits`/`disp`/`be` carry stage 1's facts with zero heap alloc.
 # local
@@ -471,6 +538,7 @@ def xav_amir_step_regs(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pr
     mkind = (mi_bits & 15)
     base = ((mi_bits >> 4) & 15)
     width = ((mi_bits >> 10) & 63)
+    is_uncounted_cs_save = al_bool((not al_num_eq((mi_bits & 65536), 0)))
     rerr = (
         ""
         if (al_num_eq(al_len(fpm), 0) and
@@ -489,6 +557,11 @@ def xav_amir_step_regs(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pr
                 al_num_eq(op, 150))))
         else xav_amir_step_regs_err(ins, prev_ins, st, l2b, mkind, base, disp, width, be)
     )
+    nhr_rerr = (
+        xav_amir_nhr_read_err(ins, st, fn_name, idx, meta_ngc, rt_tbls, rmask, is_uncounted_cs_save)
+        if al_equal(rerr, "")
+        else ""
+    )
     if (not al_equal(rerr, "")):
         return (None, st, (fn_name + "@" + str(idx) + ": " + rerr))
     elif ((not al_num_eq(xav_cd_dead(al_at(st, 13)), 0)) and
@@ -501,19 +574,25 @@ def xav_amir_step_regs(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pr
         return (None, st, (fn_name + "@" + str(idx) + ": forbidden write to nursery limit reg r13"))
     elif ((not al_num_eq((wmask & 4096), 0)) and
         (not al_truthy(xav_amir_nhr_saved_p(fpm, 12))) and
-        (not ((al_num_eq(op, 11) and
-                al_num_eq(xav_i1(ins), 12) and
-                (xav_i2(ins) > 0) and
-                al_num_eq((xav_i2(ins) & 7), 0)) or
-            (al_num_eq(op, 14) and
-                al_num_eq(xav_i1(ins), 12) and
-                (not al_num_eq((amask & xav_bitm(xav_i2(ins))), 0)) and
-                (xav_i3(ins) > 0) and
-                al_num_eq((xav_i3(ins) & 7), 0)) or
-            (al_num_eq(op, 1) and
-                al_num_eq(xav_i1(ins), 12) and
-                (not al_num_eq((r12b & xav_bitm(xav_i2(ins))), 0)))))):
+        (al_truthy((
+                lambda mnhr:
+                    (al_bool((not (mnhr is None))) and al_bool((fn_name in mnhr)))
+            )(xav_rt_tbl(rt_tbls, 5, None))) or
+            (not ((al_num_eq(op, 11) and
+                    al_num_eq(xav_i1(ins), 12) and
+                    (xav_i2(ins) > 0) and
+                    al_num_eq((xav_i2(ins) & 7), 0)) or
+                (al_num_eq(op, 14) and
+                    al_num_eq(xav_i1(ins), 12) and
+                    (not al_num_eq((amask & xav_bitm(xav_i2(ins))), 0)) and
+                    (xav_i3(ins) > 0) and
+                    al_num_eq((xav_i3(ins) & 7), 0)) or
+                (al_num_eq(op, 1) and
+                    al_num_eq(xav_i1(ins), 12) and
+                    (not al_num_eq((r12b & xav_bitm(xav_i2(ins))), 0))))))):
         return (None, st, (fn_name + "@" + str(idx) + ": unauthorized write to nursery pointer r12"))
+    elif (not al_equal(nhr_rerr, "")):
+        return (None, st, nhr_rerr)
     elif ((not al_num_eq((wmask & 32), 0)) and
         (not ((al_num_eq(op, 1) and
                 al_num_eq(xav_i1(ins), 5) and
@@ -528,6 +607,95 @@ def xav_amir_step_regs(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pr
         return (None, st, (fn_name + "@" + str(idx) + ": unauthorized write to frame pointer rbp"))
     else:
         return xav_amir_step_cs(ins, prev_ins, prev_vk, prev_aux, prev_nfx, st, fn_name, idx, meta_ngc, is_jtbl_last, l2b, rt_tbls, code_lbls, rmask, wmask, mi_bits, disp, sw)
+
+# True when `(18 r)` in an unframed `meta-ngc == 0` function saves an unsaved, clean callee-saved register `r`
+# (`rbx/r12/r13/r14/r15`) into a compact push/pop frame slot at `entry_rsp + nrsp`. Compact `r12`/`r13` pushes
+# are restricted strictly to functions proven in `mir-nhr` (`in-mir-nhr`).
+# local
+def xav_amir_compact_push_cs_p(r: int, framed: bool, rbp_saved: bool, meta_ngc: int, flags: int, fpm: XaiFpMap, soffs, in_mir_nhr: bool) -> bool:
+    return (
+        (
+            (
+                (
+                    (
+                        lambda csb:
+                            ((
+                                al_bool((not al_truthy(xav_flag_pm(flags, csb)))) and
+                                al_bool((not al_truthy(xav_flag_pm(flags, xav_amir_cs_dirty_bit(r)))))
+                            ) if (not al_num_eq(csb, 0)) else ((
+                                (
+                                    al_bool((not al_truthy(xav_amir_nhr_saved_p(fpm, r)))) and
+                                    al_bool((not al_truthy(xav_amir_nhr_reg_dirty_p(fpm, r))))
+                                )
+                                if al_truthy(in_mir_nhr)
+                                else None
+                            ) if (al_num_eq(r, 12) or al_num_eq(r, 13)) else None))
+                    )(xav_amir_cs_saved_bit(r))
+                    if al_num_eq(xav_amir_soffs_get(soffs, r), 0)
+                    else None
+                )
+                if al_num_eq(meta_ngc, 0)
+                else None
+            )
+            if (not al_truthy(rbp_saved))
+            else None
+        )
+        if (not al_truthy(framed))
+        else None
+    )
+
+# True when `(19 r)` restores callee-saved register `r` (`rbx/r12/r13/r14/r15`) from its exact compact push/pop
+# save slot at `entry_rsp + rsp` in an unframed function.
+# local
+def xav_amir_compact_pop_cs_p(op: int, r: int, framed: bool, rbp_saved: bool, rsp: int, soffs) -> bool:
+    return (
+        (
+            (
+                (
+                    (
+                        lambda o:
+                            (al_bool((not al_num_eq(o, 0))) and al_bool(al_num_eq(o, rsp)))
+                    )(xav_amir_soffs_get(soffs, r))
+                    if (not (soffs is None))
+                    else None
+                )
+                if (not al_truthy(rbp_saved))
+                else None
+            )
+            if (not al_truthy(framed))
+            else None
+        )
+        if al_num_eq(op, 19)
+        else None
+    )
+
+# Advance `fpm[39]` (no-heap-regs saved/dirty bits for `r12`/`r13`) across framed NHR saves/restores and compact
+# unframed `push/pop r12/r13`.
+# local
+def xav_amir_nhr_step_cs(nhr_cs0: int, op: int, ins: list[Any], is_uncounted_cs_save: bool, is_cp_push: bool, is_cp_pop: bool, rm_dst: int, rm_off: int, soffs, w12: bool, w13: bool) -> int:
+    sreg = (xav_i3(ins) if al_truthy(is_uncounted_cs_save) else (xav_i1(ins) if al_truthy(is_cp_push) else -1))
+    c1 = ((nhr_cs0 | 1) if al_num_eq(sreg, 12) else ((nhr_cs0 | 2) if al_num_eq(sreg, 13) else nhr_cs0))
+    r12_pop = (al_bool(al_num_eq(xav_i1(ins), 12)) if al_truthy(is_cp_pop) else None)
+    r13_pop = (al_bool(al_num_eq(xav_i1(ins), 13)) if al_truthy(is_cp_pop) else None)
+    r12_rm = (
+        (lambda o: (al_bool((not al_num_eq(o, 0))) and al_bool(al_num_eq(rm_off, o))))(al_at(soffs, 1))
+        if al_num_eq(rm_dst, 12)
+        else None
+    )
+    r13_rm = (
+        (lambda o: (al_bool((not al_num_eq(o, 0))) and al_bool(al_num_eq(rm_off, o))))(al_at(soffs, 2))
+        if al_num_eq(rm_dst, 13)
+        else None
+    )
+    c2 = ((c1 & (5 ^ -1)) if al_truthy(r12_pop) else ((c1 & (4 ^ -1)) if al_truthy(r12_rm) else ((c1 | 4) if (al_truthy(w12) and (not al_num_eq((c1 & 1), 0))) else c1)))
+    if al_truthy(r13_pop):
+        return (c2 & (10 ^ -1))
+    elif al_truthy(r13_rm):
+        return (c2 & (8 ^ -1))
+    elif (al_truthy(w13) and (not al_num_eq((c2 & 2), 0))):
+        return (c2 | 8)
+    else:
+        return c2
 
 # Third stage of xav-amir-step-inst: rejects writes to unsaved callee-saved registers, then computes the dirty bits,
 # saved offsets, alloc/r12 masks, aux word and frame map and dispatches the opcode transfer with zero heap vecs.
@@ -545,6 +713,7 @@ def xav_amir_step_cs(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, prev
     nfx = al_at(st, 9)
     fpm = al_at(st, 10)
     framed = xav_flag_pm(flags, 1)
+    rbp_saved = xav_flag_pm(flags, 4)
     mkind = (mi_bits & 15)
     base = ((mi_bits >> 4) & 15)
     width = ((mi_bits >> 10) & 63)
@@ -563,20 +732,44 @@ def xav_amir_step_cs(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, prev
         )
         rm_dst = (xav_i1(ins) if al_truthy(is_rm5) else -1)
         rm_off = (xav_i3(ins) if al_truthy(is_rm5) else 0)
-        is_rest_3 = (
-            (lambda o: (al_bool((not al_num_eq(o, 0))) and al_bool(al_num_eq(rm_off, o))))(al_at(soffs, 0))
-            if al_num_eq(rm_dst, 3)
+        soffs1 = (xav_amir_soffs_put(soffs, xav_i3(ins), disp) if al_truthy(is_uncounted_cs_save) else soffs)
+        in_mir_nhr = (
+            lambda mnhr:
+                (al_bool((not (mnhr is None))) and al_bool((fn_name in mnhr)))
+        )(xav_rt_tbl(rt_tbls, 5, None))
+        is_cp_push = (
+            xav_amir_compact_push_cs_p(xav_i1(ins), framed, rbp_saved, meta_ngc, flags, fpm, soffs1, in_mir_nhr)
+            if al_num_eq(op, 18)
             else None
         )
-        is_rest_14 = (
-            (lambda o: (al_bool((not al_num_eq(o, 0))) and al_bool(al_num_eq(rm_off, o))))(al_at(soffs, 3))
-            if al_num_eq(rm_dst, 14)
+        is_cp_pop = (
+            xav_amir_compact_pop_cs_p(op, xav_i1(ins), framed, rbp_saved, rsp, soffs1)
+            if al_num_eq(op, 19)
             else None
         )
-        is_rest_15 = (
-            (lambda o: (al_bool((not al_num_eq(o, 0))) and al_bool(al_num_eq(rm_off, o))))(al_at(soffs, 4))
-            if al_num_eq(rm_dst, 15)
-            else None
+        is_rest_3 = al_or(
+            (al_bool(al_num_eq(xav_i1(ins), 3)) if al_truthy(is_cp_pop) else None),
+            lambda: (
+                (lambda o: (al_bool((not al_num_eq(o, 0))) and al_bool(al_num_eq(rm_off, o))))(al_at(soffs1, 0))
+                if al_num_eq(rm_dst, 3)
+                else None
+            )
+        )
+        is_rest_14 = al_or(
+            (al_bool(al_num_eq(xav_i1(ins), 14)) if al_truthy(is_cp_pop) else None),
+            lambda: (
+                (lambda o: (al_bool((not al_num_eq(o, 0))) and al_bool(al_num_eq(rm_off, o))))(al_at(soffs1, 3))
+                if al_num_eq(rm_dst, 14)
+                else None
+            )
+        )
+        is_rest_15 = al_or(
+            (al_bool(al_num_eq(xav_i1(ins), 15)) if al_truthy(is_cp_pop) else None),
+            lambda: (
+                (lambda o: (al_bool((not al_num_eq(o, 0))) and al_bool(al_num_eq(rm_off, o))))(al_at(soffs1, 4))
+                if al_num_eq(rm_dst, 15)
+                else None
+            )
         )
         f1 = (xav_flag_clr(flags, 64) if al_truthy(is_rest_3) else (xav_flag_set(flags, 64) if (not al_num_eq((wmask & 8), 0)) else flags))
         f2 = (xav_flag_clr(f1, 128) if al_truthy(is_rest_14) else (xav_flag_set(f1, 128) if (not al_num_eq((wmask & 16384), 0)) else f1))
@@ -633,24 +826,11 @@ def xav_amir_step_cs(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, prev
             if (al_truthy(is_uncounted_cs_save) and (not al_num_eq(xav_amir_cs_saved_bit(xav_i3(ins)), 0)))
             else f3c
         )
-        soffs1 = (xav_amir_soffs_put(soffs, xav_i3(ins), disp) if al_truthy(is_uncounted_cs_save) else soffs)
         w12 = al_bool((not al_num_eq((wmask & 4096), 0)))
         w13 = al_bool((not al_num_eq((wmask & 8192), 0)))
         nhr_cs0 = (0 if al_num_eq(al_len(fpm), 0) else al_map_get_or(fpm, 39, 0))
-        nhr_cs1 = ((nhr_cs0 | 1) if (al_truthy(is_uncounted_cs_save) and al_num_eq(xav_i3(ins), 12)) else ((nhr_cs0 | 2) if (al_truthy(is_uncounted_cs_save) and al_num_eq(xav_i3(ins), 13)) else nhr_cs0))
-        is_rest_12 = (
-            (lambda o: (al_bool((not al_num_eq(o, 0))) and al_bool(al_num_eq(rm_off, o))))(al_at(soffs, 1))
-            if al_num_eq(rm_dst, 12)
-            else None
-        )
-        is_rest_13 = (
-            (lambda o: (al_bool((not al_num_eq(o, 0))) and al_bool(al_num_eq(rm_off, o))))(al_at(soffs, 2))
-            if al_num_eq(rm_dst, 13)
-            else None
-        )
-        nhr_cs2 = ((nhr_cs1 & (4 ^ -1)) if al_truthy(is_rest_12) else ((nhr_cs1 | 4) if (al_truthy(w12) and (not al_num_eq((nhr_cs1 & 1), 0))) else nhr_cs1))
-        nhr_cs3 = ((nhr_cs2 & (8 ^ -1)) if al_truthy(is_rest_13) else ((nhr_cs2 | 8) if (al_truthy(w13) and (not al_num_eq((nhr_cs2 & 2), 0))) else nhr_cs2))
-        r12_borrowed_p = al_bool((not al_num_eq((nhr_cs3 & 5), 0)))
+        nhr_cs3 = xav_amir_nhr_step_cs(nhr_cs0, op, ins, is_uncounted_cs_save, is_cp_push, is_cp_pop, rm_dst, rm_off, soffs1, w12, w13)
+        r12_borrowed_p = (in_mir_nhr if al_truthy(in_mir_nhr) else al_bool((not al_num_eq((nhr_cs3 & 5), 0))))
         notw = ((wmask ^ 65535) & 65535)
         am1 = (
             lambda a0:
@@ -721,7 +901,7 @@ def xav_amir_step_cs(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, prev
             code_lbls
         )
         if (al_num_eq(op, 18) or al_num_eq(op, 20) or al_num_eq(op, 19)):
-            return xav_amir_step_push_pop(ins, prev_ins, st, fn_name, idx, meta_ngc, l2b, code_lbls, sw, f4, soffs1, am1, b1, aux1, fpm1, cd1)
+            return xav_amir_step_push_pop(ins, prev_ins, st, fn_name, idx, meta_ngc, l2b, code_lbls, sw, f4, soffs1, am1, b1, aux1, fpm1, cd1, in_mir_nhr)
         elif ((al_num_eq(op, 1) and al_num_eq(xav_i1(ins), 5) and al_num_eq(xav_i2(ins), 4)) or
             (al_num_eq(op, 1) and al_num_eq(xav_i1(ins), 4) and al_num_eq(xav_i2(ins), 5)) or
             (al_num_eq(op, 12) and al_num_eq(xav_i1(ins), 4)) or
@@ -735,7 +915,7 @@ def xav_amir_step_cs(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, prev
 # Transfer for push r (18), push-i (20) and pop r (19): frame-slot, saved-register and prologue checks plus the
 # pushed or popped slot's value kind.
 # local
-def xav_amir_step_push_pop(ins: list[Any], prev_ins, st: XaiAmirSt, fn_name: str, idx: int, meta_ngc, l2b: XaiStrIntMap, code_lbls: XaiStrSet, sw: int, f4: int, soffs1, am1: int, b1: int, aux1: int, fpm1: XaiFpMap, cd1: int):
+def xav_amir_step_push_pop(ins: list[Any], prev_ins, st: XaiAmirSt, fn_name: str, idx: int, meta_ngc, l2b: XaiStrIntMap, code_lbls: XaiStrSet, sw: int, f4: int, soffs1, am1: int, b1: int, aux1: int, fpm1: XaiFpMap, cd1: int, in_mir_nhr: bool):
     op = head(ins)
     rsp = al_at(st, 0)
     nslots = al_at(st, 1)
@@ -759,11 +939,19 @@ def xav_amir_step_push_pop(ins: list[Any], prev_ins, st: XaiAmirSt, fn_name: str
         poff = al_wrap((nrsp + 8))
         if (al_num_eq(r, 5) and (al_truthy(framed) or (not al_num_eq(rsp, 0)) or al_truthy(rbp_saved))):
             return (None, st, (fn_name + "@" + str(idx) + ": non-canonical push rbp"))
+        elif ((not al_truthy(framed)) and
+            (al_num_eq(r, 12) or al_num_eq(r, 13)) and
+            (not al_truthy(in_mir_nhr))):
+            return (None, st, (fn_name + "@" + str(idx) + ": R4 violation: unframed push of heap register " + xav_reg_name(r) + " outside no-heap-regs function"))
         elif (al_truthy(framed) and (not al_truthy(has_pushi)) and al_num_eq(rsp, -8)):
             return (None, st, (fn_name + "@" + str(idx) + ": R4 violation: framed prologue must start with push-i nslots"))
         elif (al_truthy(framed) and
             al_truthy(has_pushi) and
             ((poff > -16) or al_truthy(xav_amir_soffs_overlap_p(soffs1, poff, al_wrap((poff + 8)))))):
+            return (None, st, (fn_name + "@" + str(idx) + ": R3/R4 violation: push overwrites protected frame slot"))
+        elif ((not al_truthy(framed)) and
+            (not (soffs1 is None)) and
+            al_truthy(xav_amir_soffs_overlap_p(soffs1, nrsp, al_wrap((nrsp + 8))))):
             return (None, st, (fn_name + "@" + str(idx) + ": R3/R4 violation: push overwrites protected frame slot"))
         else:
             csb = xav_amir_cs_saved_bit(r)
@@ -792,11 +980,12 @@ def xav_amir_step_push_pop(ins: list[Any], prev_ins, st: XaiAmirSt, fn_name: str
                 if al_truthy(framed)
                 else None
             )
+            is_cp_save = xav_amir_compact_push_cs_p(r, framed, rbp_saved, meta_ngc, flags, fpm, soffs1, in_mir_nhr)
             nfl = (xav_flag_set(f4, 4) if (al_num_eq(r, 5) and
                 (not al_truthy(framed)) and
                 al_num_eq(rsp, 0) and
-                (not al_truthy(rbp_saved))) else (xav_flag_set(f4, csb) if al_truthy(is_pro_save) else xav_flag_clr(f4, 512)))
-            soffs2 = (xav_amir_soffs_put(soffs1, r, poff) if al_truthy(is_pro_save) else soffs1)
+                (not al_truthy(rbp_saved))) else (xav_flag_set(f4, csb) if (al_truthy(is_pro_save) or (al_truthy(is_cp_save) and (not al_num_eq(csb, 0)))) else xav_flag_clr(f4, 512)))
+            soffs2 = (xav_amir_soffs_put(soffs1, r, poff) if al_truthy(is_pro_save) else (xav_amir_soffs_put(soffs1, r, nrsp) if al_truthy(is_cp_save) else soffs1))
             nrslots = (
                 (
                     lambda rk:
@@ -829,9 +1018,12 @@ def xav_amir_step_push_pop(ins: list[Any], prev_ins, st: XaiAmirSt, fn_name: str
             else:
                 pfl = xav_hi_set(xav_flag_set(xav_flag_set(f4, 2), 512), imm)
                 return (True, xav_amir_mk_stf(ins, prev_ins, st, sw, l2b, code_lbls, nrsp, imm, (xav_flag_set(pfl, 1024) if ((meta_ngc > 0) and (imm < meta_ngc)) else pfl), am1, b1, vk, rslots, soffs1, aux1, nfx, fpm1, ubnds, um, cd1), None)
-        elif (al_truthy(framed) and
-            al_truthy(has_pushi) and
-            ((poff > -16) or al_truthy(xav_amir_soffs_overlap_p(soffs1, poff, al_wrap((poff + 8)))))):
+        elif ((al_truthy(framed) and
+                al_truthy(has_pushi) and
+                ((poff > -16) or al_truthy(xav_amir_soffs_overlap_p(soffs1, poff, al_wrap((poff + 8)))))) or
+            ((not al_truthy(framed)) and
+                (not (soffs1 is None)) and
+                al_truthy(xav_amir_soffs_overlap_p(soffs1, nrsp, al_wrap((nrsp + 8)))))):
             return (None, st, (fn_name + "@" + str(idx) + ": R3/R4 violation: push-i overwrites protected frame slot"))
         else:
             nfl = xav_flag_clr(f4, 512)
@@ -848,6 +1040,7 @@ def xav_amir_step_push_pop(ins: list[Any], prev_ins, st: XaiAmirSt, fn_name: str
     elif al_num_eq(op, 19):
         r = xav_i1(ins)
         nrsp = al_wrap((rsp + 8))
+        is_cp_pop = xav_amir_compact_pop_cs_p(19, r, framed, rbp_saved, rsp, soffs1)
         if al_num_eq(r, 4):
             return (None, st, (fn_name + "@" + str(idx) + ": forbidden pop rsp"))
         elif (nrsp > 0):
@@ -869,13 +1062,18 @@ def xav_amir_step_push_pop(ins: list[Any], prev_ins, st: XaiAmirSt, fn_name: str
                 else al_bool((nrsp > -8))
             ))):
             return (None, st, (fn_name + "@" + str(idx) + ": R3/R4 violation: pop rises into protected frame slot"))
+        elif ((not al_truthy(framed)) and
+            (not al_truthy(is_cp_pop)) and
+            (not (soffs1 is None)) and
+            al_truthy(xav_amir_soffs_popped_p(soffs1, nrsp))):
+            return (None, st, (fn_name + "@" + str(idx) + ": R3/R4 violation: compact pop reg mismatch for saved callee-saved slot"))
         elif (al_truthy(rbp_saved) and (not al_num_eq(r, 5)) and (nrsp > -8)):
             return (None, st, (fn_name + "@" + str(idx) + ": R3/R4 violation: pop rises above saved rbp slot"))
         else:
             poff = al_wrap((rsp + 8))
             rtag = (xav_rs_get(rslots, poff) if (al_truthy(framed) and (poff <= -16)) else None)
-            nfl = (xav_flag_clr(f4, 2623) if al_num_eq(r, 5) else xav_flag_clr(f4, 512))
-            nsoffs = (None if al_num_eq(r, 5) else soffs1)
+            nfl = (xav_flag_clr(f4, 2623) if al_num_eq(r, 5) else (xav_flag_clr(xav_flag_clr(f4, xav_amir_cs_saved_bit(r)), 512) if (al_truthy(is_cp_pop) and (not al_num_eq(xav_amir_cs_saved_bit(r), 0))) else xav_flag_clr(f4, 512)))
+            nsoffs = (None if al_num_eq(r, 5) else (xav_amir_soffs_del(soffs1, r) if al_truthy(is_cp_pop) else soffs1))
             nrslots = (xav_rs_del(rslots, poff) if (al_truthy(framed) and (not al_eq(rtag, sym("adr")))) else rslots)
             pop_vk = (2 if (al_num_eq(r, 5) or (not al_truthy(framed))) else (2 if (poff > -16) else (1 if (al_eq(rtag, sym("nfx")) or al_eq(rtag, sym("nfx-nil")) or al_eq(rtag, sym("fx"))) else ((
                 2
@@ -950,6 +1148,9 @@ def xav_amir_step_rsp(ins: list[Any], prev_ins, st: XaiAmirSt, fn_name: str, idx
             (not al_num_eq((k & 7), 0)) or
             (nrsp > 0) or
             (al_truthy(rbp_saved) and (nrsp > -8)) or
+            ((not al_truthy(framed)) and
+                (not (soffs1 is None)) and
+                al_truthy(xav_amir_soffs_popped_p(soffs1, nrsp))) or
             (al_truthy(framed) and
                 al_truthy((
                     (
@@ -970,6 +1171,138 @@ def xav_amir_step_rsp(ins: list[Any], prev_ins, st: XaiAmirSt, fn_name: str, idx
     else:
         return None
 
+# Build the post-call MIR state for a verified returning call (`is-gc-call` / optional verifier IPRA summary).
+# local
+def xav_amir_call_post_st(ins: list[Any], prev_ins, st: XaiAmirSt, fn_name: str, tgt, is_gc_call: bool, rt_tbls: list[Any], l2b: XaiStrIntMap, code_lbls: XaiStrSet, sw: int, f4: int, soffs1, am1: int, b1: int, aux1: int) -> XaiAmirSt:
+    rsp = al_at(st, 0)
+    nslots = al_at(st, 1)
+    vk = al_at(st, 5)
+    rslots = al_at(st, 6)
+    nfx = al_at(st, 9)
+    fpm = al_at(st, 10)
+    ubnds = al_at(st, 11)
+    um = al_at(st, 12)
+    framed = xav_flag_pm(al_at(st, 2), 1)
+    mir_nhr = xav_rt_tbl(rt_tbls, 5, None)
+    mir_ipra = xav_rt_tbl(rt_tbls, 13, None)
+    ipra_call_p = (
+        al_bool(al_num_eq(head(ins), 9)) and
+        (
+            stringp(tgt) and
+            (
+                al_bool((not (mir_ipra is None))) and
+                (al_bool((fn_name in mir_ipra)) and al_bool((tgt in mir_ipra)))
+            )
+        )
+    )
+    w_ipra = (mir_ipra.get(tgt) if al_truthy(ipra_call_p) else 0)
+    writes_rax = (al_bool((not al_truthy(ipra_call_p))) or al_bool((not al_num_eq((w_ipra & 1), 0))))
+    gset, gclr, _xset, _xclr = (
+    ((w_ipra & 4038), (1 if al_truthy(writes_rax) else 0), 0, 0)
+    if al_truthy(ipra_call_p)
+    else xav_call_clobber_masks(tgt, rt_tbls, xav_rt_tbl(rt_tbls, 8, {}))
+)
+    is_alloc_call = (al_equal(tgt, "rt_alloc") or al_equal(tgt, "rt_alloc_slow"))
+    is_f64abi_tgt = (xav_str_ends_with_p(tgt, "$f64") if stringp(tgt) else None)
+    is_user_call = (xav_mv_user_call_p(tgt) if (not al_truthy(is_f64abi_tgt)) else None)
+    ret_vk = (
+        2
+        if (al_truthy(is_f64abi_tgt) or al_truthy(is_alloc_call) or al_truthy(xav_rt_i64_unbox_p(tgt)))
+        else 1
+    )
+    vk0 = xav_vk_clobber_mask_loop(vk, gset, 0)
+    vk1a = (xav_vk_set(vk0, 0, ret_vk) if al_truthy(writes_rax) else vk0)
+    vk1 = (
+        xav_vk_set(xav_vk_set(xav_vk_set(vk1a, 2, 1), 1, 1), 8, 1)
+        if (al_truthy(is_user_call) and
+            (not al_truthy(ipra_call_p)) and
+            (not al_equal(tgt, "rt_b_funcall")))
+        else vk1a
+    )
+    in_mir_nhr = (al_bool((not (mir_nhr is None))) and al_bool((fn_name in mir_nhr)))
+    r12_nhr_p = (
+        in_mir_nhr
+        if al_truthy(in_mir_nhr)
+        else (al_bool((al_len(fpm) > 0)) and al_bool((not al_num_eq((al_map_get_or(fpm, 39, 0) & 5), 0))))
+    )
+    nam = ((4097 if al_truthy(is_alloc_call) else 4096) if al_truthy(is_gc_call) else ((am1 & 49160) if al_truthy(r12_nhr_p) else ((am1 & 53256) | 4096)))
+    nb1 = (0 if al_truthy(is_gc_call) else (b1 & 53256))
+    wcall = (gset | gclr)
+    keep = ((wcall ^ 65535) & 65535)
+    naux_fx = (
+        lambda cs_fx:
+            ((cs_fx | 1) if al_truthy(xav_rt_fx_ret_p(tgt)) else cs_fx)
+    )(((aux1 >> 16) & 49160))
+    naux = xav_amir_pack_aux(0, naux_fx, 0)
+    nnfx0 = (nfx & keep)
+    nnfx = (xav_nfx_put(nnfx0, 0, xav_rt_nonfx_ret_p(tgt)) if al_truthy(writes_rax) else nnfx0)
+    nfpm = (
+        fpm
+        if al_num_eq(al_len(fpm), 0)
+        else xav_amir_llbl_clr(
+            xav_fpm_catch_changed(xav_fpm_del_mask(fpm, wcall)),
+            (0 if al_equal(tgt, "rt_tail_guard_chk") else gclr)
+        )
+    )
+    ncd = xav_amir_call_dead_cd(al_at(st, 13), tgt, gset, gclr)
+    nfl_call = (
+        lambda fc:
+            (xav_flag_set(fc, 16384) if (al_truthy(is_user_call) and (not al_truthy(ipra_call_p))) else fc)
+    )(xav_flag_clr(f4, 31232))
+    nub, num = (({}, 0) if al_truthy(ipra_call_p) else ((ubnds, 0) if al_num_eq(um, 0) else xav_ubnd_del_mask(ubnds, um, wcall)))
+    nst = xav_amir_mk_stf(ins, prev_ins, st, sw, l2b, code_lbls, rsp, nslots, nfl_call, nam, nb1, vk1, (
+        xav_amir_uninit_below_window(al_wrap((rsp + 8)), -8, nslots, rslots, True)
+        if (al_truthy(is_gc_call) and al_truthy(framed) and al_truthy(xav_flag_pm(f4, 1024)))
+        else rslots
+    ), soffs1, naux, nnfx, nfpm, nub, num, ncd)
+    if (al_truthy(ipra_call_p) and (not al_num_eq(((sw >> 32) & 2), 0))):
+        fkeep = ((al_at(st, 14) | gset) & (4038 if al_truthy(writes_rax) else 4039))
+        return xav_amir_st_cfi(nst, (al_at(nst, 14) | fkeep), al_at(nst, 15), al_at(nst, 16))
+    else:
+        return nst
+
+# Check whether a call or trap transfer to `tgt` is permitted while `r12`/`r13` is borrowed (`fpm[38]` or
+# `fpm[39] != 0`): framed `0x5A5A5A__` callers allow `rt_restore_heap_regs`-backed noreturn traps and `mir-nhr`
+# callees; unframed compact `push r12`/`r13` callers allow only trap-free `mir-nhr` callees (`tk == 0`), or
+# `ipra-noreturn` fatal traps (`tk <= 1`) inside closed-world `--strict-unpriv` no-TC dumps. Returns `""` or why.
+# local
+def xav_amir_nhr_call_err(op: int, tgt, framed: bool, fpm: XaiFpMap, is_trap: bool, is_local_nogc: bool, rt_tbls: list[Any], fn_name: str, idx: int) -> str:
+    if (al_num_eq(al_len(fpm), 0) or ((not (38 in fpm)) and al_num_eq(al_map_get_or(fpm, 39, 0), 0))):
+        return ""
+    else:
+        strict_noalloc = nth(0, rt_tbls)
+        mir_nhr = xav_rt_tbl(rt_tbls, 5, None)
+        strict_p = xav_rt_strict_unpriv_p(rt_tbls)
+        dump_no_tc = xav_rt_tbl(rt_tbls, 14, None)
+        framed_nhr = (al_bool((38 in fpm)) if al_truthy(framed) else None)
+        closed_fatal_ok = ((dump_no_tc if al_truthy(strict_p) else None) if (not al_truthy(framed)) else None)
+        tnm = ("<indirect>" if (tgt is None) else str(tgt))
+        if al_truthy(is_trap):
+            if al_truthy(framed_nhr):
+                return ""
+            elif (al_truthy(closed_fatal_ok) and stringp(tgt) and al_truthy(xav_amir_ipra_noreturn_p(tgt))):
+                return ""
+            else:
+                return (fn_name + "@" + str(idx) + ": R4 violation: unwinding/non-restorable trap " + tnm + " while r12/r13 borrowed")
+        elif al_num_eq(op, 59):
+            return (fn_name + "@" + str(idx) + ": R4 violation: heap-register-clobbering call <indirect> while r12/r13 borrowed")
+        elif (al_truthy(framed_nhr) and
+            stringp(tgt) and
+            al_truthy(xav_amir_rt_nhr_safe_p(tgt, strict_noalloc))):
+            return ""
+        elif (al_truthy(is_local_nogc) and stringp(tgt)):
+            ctk = al_map_get_or(mir_nhr, tgt, 2)
+            if al_truthy(framed_nhr):
+                return ""
+            elif al_num_eq(ctk, 0):
+                return ""
+            elif (al_truthy(closed_fatal_ok) and (ctk <= 1)):
+                return ""
+            else:
+                return (fn_name + "@" + str(idx) + ": R4 violation: trap-reaching call " + tnm + " while r12/r13 compact-saved")
+        else:
+            return (fn_name + "@" + str(idx) + ": R4 violation: heap-register-clobbering call " + tnm + " while r12/r13 borrowed")
+
 # Transfer for call (9) / call-r (59): R1 and R4 checks at the safepoint, then the post-call clobbered state.
 # local
 def xav_amir_step_call(ins: list[Any], prev_ins, st: XaiAmirSt, fn_name: str, idx: int, meta_ngc, rt_tbls: list[Any], l2b: XaiStrIntMap, code_lbls: XaiStrSet, sw: int, f4: int, soffs1, am1: int, b1: int, aux1: int):
@@ -979,24 +1312,35 @@ def xav_amir_step_call(ins: list[Any], prev_ins, st: XaiAmirSt, fn_name: str, id
     flags = al_at(st, 2)
     vk = al_at(st, 5)
     rslots = al_at(st, 6)
-    nfx = al_at(st, 9)
     fpm = al_at(st, 10)
-    ubnds = al_at(st, 11)
-    um = al_at(st, 12)
     framed = xav_flag_pm(flags, 1)
     has_pushi = xav_flag_pm(flags, 2)
     strict_noalloc = nth(0, rt_tbls)
+    mir_nhr = xav_rt_tbl(rt_tbls, 5, None)
     gc_lo = al_wrap((-8 * al_wrap((nslots + 1))))
     nhi = (xav_hi(flags) if (xav_hi(flags) > nslots) else nslots)
     tgt = (xav_i1(ins) if al_num_eq(op, 9) else None)
     is_trap = (xav_trap_label_p(tgt) if (not (tgt is None)) else None)
+    is_local_nogc = (
+        al_bool(al_num_eq(op, 9)) and
+        (stringp(tgt) and (al_bool((not (mir_nhr is None))) and al_bool((tgt in mir_nhr))))
+    )
     is_gc_call = (
         al_bool((not al_truthy(is_trap))) and
-        (al_bool((tgt is None)) or al_bool((not (tgt in strict_noalloc))))
+        (
+            al_bool((tgt is None)) or
+            (al_bool((not (tgt in strict_noalloc))) and al_bool((not al_truthy(is_local_nogc))))
+        )
     )
     perr = xav_amir_call_prov_err(op, (xav_i1(ins) if al_num_eq(op, 59) else tgt), st, rt_tbls, fn_name, idx)
+    nhr_cerr = xav_amir_nhr_call_err(op, tgt, framed, fpm, is_trap, is_local_nogc, rt_tbls, fn_name, idx)
     if ((rsp > 0) or (not al_num_eq((rsp & 7), 0))):
         return (None, st, (fn_name + "@" + str(idx) + ": unaligned/positive rsp=" + str(rsp) + " at call"))
+    elif ((not al_truthy(framed)) and
+        (not al_truthy(is_trap)) and
+        al_truthy(is_local_nogc) and
+        (not al_num_eq((rsp & 15), 8))):
+        return (None, st, (fn_name + "@" + str(idx) + ": unaligned rsp=" + str(rsp) + " at unframed call (need rsp == -8 mod 16)"))
     elif (al_num_eq(op, 59) and
         (al_len(fpm) > 0) and
         (not al_num_eq((al_map_get_or(fpm, 36, 0) & xav_bitm(xav_i1(ins))), 0))):
@@ -1011,19 +1355,8 @@ def xav_amir_step_call(ins: list[Any], prev_ins, st: XaiAmirSt, fn_name: str, id
         return (None, st, (fn_name + "@" + str(idx) + ": " + xav_amir_deliver_err(st, 1)))
     elif al_truthy(xav_amir_nhr_unsaved_decl_p(fpm)):
         return (None, st, (fn_name + "@" + str(idx) + ": R4 violation: call/trap " + ("<indirect>" if (tgt is None) else tgt) + " before declared r12/r13 save"))
-    elif ((al_len(fpm) > 0) and
-        ((38 in fpm) or al_truthy(xav_amir_nhr_dirty_p(fpm))) and
-        (not al_truthy(is_trap)) and
-        al_truthy((
-            lambda mir_nhr:
-                (
-                    al_bool(al_num_eq(op, 59)) or
-                    al_bool((not (stringp(tgt) and
-                        (al_truthy(xav_amir_rt_nhr_safe_p(tgt, strict_noalloc)) or
-                            ((not (mir_nhr is None)) and (tgt in mir_nhr))))))
-                )
-        )(xav_rt_tbl(rt_tbls, 5, None)))):
-        return (None, st, (fn_name + "@" + str(idx) + ": R4 violation: heap-register-clobbering call " + ("<indirect>" if (tgt is None) else tgt) + " while r12/r13 borrowed"))
+    elif (not al_equal(nhr_cerr, "")):
+        return (None, st, nhr_cerr)
     elif (al_truthy(is_trap) and (not al_equal(perr, ""))):
         return (None, st, perr)
     elif al_truthy(is_trap):
@@ -1056,57 +1389,12 @@ def xav_amir_step_call(ins: list[Any], prev_ins, st: XaiAmirSt, fn_name: str, id
     elif (not al_equal(perr, "")):
         return (None, st, perr)
     else:
-        gset, gclr, _xset, _xclr = xav_call_clobber_masks(tgt, rt_tbls, xav_rt_tbl(rt_tbls, 8, {}))
-        is_alloc_call = (al_equal(tgt, "rt_alloc") or al_equal(tgt, "rt_alloc_slow"))
-        is_f64abi_tgt = (xav_str_ends_with_p(tgt, "$f64") if stringp(tgt) else None)
-        is_user_call = (xav_mv_user_call_p(tgt) if (not al_truthy(is_f64abi_tgt)) else None)
-        ret_vk = (
-            2
-            if (al_truthy(is_f64abi_tgt) or al_truthy(is_alloc_call) or al_truthy(xav_rt_i64_unbox_p(tgt)))
-            else 1
-        )
-        vk0 = xav_vk_clobber_mask_loop(vk, gset, 0)
-        vk1a = xav_vk_set(vk0, 0, ret_vk)
-        vk1 = (
-            xav_vk_set(xav_vk_set(xav_vk_set(vk1a, 2, 1), 1, 1), 8, 1)
-            if (al_truthy(is_user_call) and (not al_equal(tgt, "rt_b_funcall")))
-            else vk1a
-        )
-        r12_nhr_p = (al_bool((al_len(fpm) > 0)) and al_bool((not al_num_eq((al_map_get_or(fpm, 39, 0) & 5), 0))))
-        nam = ((4097 if al_truthy(is_alloc_call) else 4096) if al_truthy(is_gc_call) else ((am1 & 49160) if al_truthy(r12_nhr_p) else ((am1 & 53256) | 4096)))
-        nb1 = (0 if al_truthy(is_gc_call) else (b1 & 53256))
-        naux_fx = (
-            lambda cs_fx:
-                ((cs_fx | 1) if al_truthy(xav_rt_fx_ret_p(tgt)) else cs_fx)
-        )(((aux1 >> 16) & 49160))
-        naux = xav_amir_pack_aux(0, naux_fx, 0)
-        wcall = (gset | gclr)
-        nnfx0 = (nfx & ((wcall ^ 65535) & 65535))
-        nnfx = xav_nfx_put(nnfx0, 0, xav_rt_nonfx_ret_p(tgt))
-        nfpm = (
-            fpm
-            if al_num_eq(al_len(fpm), 0)
-            else xav_amir_llbl_clr(
-                xav_fpm_catch_changed(xav_fpm_del_mask(fpm, wcall)),
-                (0 if al_equal(tgt, "rt_tail_guard_chk") else gclr)
-            )
-        )
-        ncd = xav_amir_call_dead_cd(al_at(st, 13), tgt, gset, gclr)
-        nfl_call = (
-            lambda fc:
-                (xav_flag_set(fc, 16384) if al_truthy(is_user_call) else fc)
-        )(xav_flag_clr(f4, 31232))
-        nub, num = ((ubnds, 0) if al_num_eq(um, 0) else xav_ubnd_del_mask(ubnds, um, wcall))
-        return (True, xav_amir_mk_stf(ins, prev_ins, st, sw, l2b, code_lbls, rsp, nslots, nfl_call, nam, nb1, vk1, (
-            xav_amir_uninit_below_window(al_wrap((rsp + 8)), -8, nslots, rslots, True)
-            if (al_truthy(is_gc_call) and al_truthy(framed) and al_truthy(xav_flag_pm(f4, 1024)))
-            else rslots
-        ), soffs1, naux, nnfx, nfpm, nub, num, ncd), None)
+        return (True, xav_amir_call_post_st(ins, prev_ins, st, fn_name, tgt, is_gc_call, rt_tbls, l2b, code_lbls, sw, f4, soffs1, am1, b1, aux1), None)
 
 # Post-call slot-13 word: a user call marks every caller-saved GPR it may leave behind (`gset`) dead and any other
 # call keeps the dead marks of registers it does not return (`gclr`); a multi-value count set or published before
-# the call turns bad; `cd.adr` clears clobbered GPRs, `cd.ptr60` clears clobbered GPRs + `rax` and sets bit 0 when
-# `tgt` returns a non-fixnum pointer, and sticky bit 20 / bits 53..55 (`k57..59`) are preserved.
+# the call turns bad; `cd.adr` clears clobbered GPRs, `cd.ptr60` clears clobbered GPRs (and `rax` when overwritten)
+# and sets bit 0 when `tgt` returns a non-fixnum pointer, and sticky bit 20 / bits 53..55 (`k57..59`) are preserved.
 # local
 def xav_amir_call_dead_cd(cd: int, tgt, gset: int, gclr: int) -> int:
     wcall = (gset | gclr)
@@ -1118,12 +1406,40 @@ def xav_amir_call_dead_cd(cd: int, tgt, gset: int, gclr: int) -> int:
     a0 = xav_cd_adr(cd)
     a1 = (a0 & ((wcall ^ 65535) & 65535))
     p0 = xav_cd_ptr60(cd)
-    p_cl = (p0 & (((wcall | 1) ^ 65535) & 65535))
+    p_cl = (p0 & (((wcall | (1 if al_truthy(xav_rt_nonfx_ret_p(tgt)) else 0)) ^ 65535) & 65535))
     p1 = ((p_cl | 1) if (al_truthy(xav_cd_np60_p(cd)) and al_truthy(xav_rt_nonfx_ret_p(tgt))) else p_cl)
     if (al_num_eq(c1, c0) and al_num_eq(mv1, mv0) and al_num_eq(a1, a0) and al_num_eq(p1, p0)):
         return cd
     else:
         return (c1 | (al_wrap((mv1 << 16)) | ((cd & 135107988822163456) | (al_wrap((a1 << 21)) | al_wrap((p1 << 37))))))
+
+# True when any callee-saved register remains dirty or still has an unpopped compact save slot at function exit.
+# local
+def xav_amir_cs_unrestored_p(f4: int, fpm1: XaiFpMap, soffs1) -> bool:
+    return (
+        True
+        if (not al_num_eq((f4 & 448), 0))
+        else al_or(
+            xav_amir_nhr_dirty_p(fpm1),
+            lambda: (
+                al_bool((not (soffs1 is None))) or
+                (al_bool((al_len(fpm1) > 0)) and al_bool((not al_num_eq(al_map_get_or(fpm1, 39, 0), 0))))
+            )
+        )
+    )
+
+# Shared trap-jump check for `jcc` (`op 5/6`) and `jmp` (`op 7/8`): verifies `rt_unwind_return` delivery,
+# declared `r12`/`r13` saves, and `xav-amir-nhr-call-err` in a single evaluation. Returns `""` on pass or why.
+# local
+def xav_amir_trap_jmp_err(op: int, tgt, st: XaiAmirSt, framed: bool, fpm: XaiFpMap, rt_tbls: list[Any], fn_name: str, idx: int) -> str:
+    if (al_equal(tgt, "rt_unwind_return") and (not al_equal(xav_amir_deliver_err(st, 1), ""))):
+        return (fn_name + "@" + str(idx) + ": " + xav_amir_deliver_err(st, 1))
+    elif (al_truthy(xav_trap_label_p(tgt)) and al_truthy(xav_amir_nhr_unsaved_decl_p(fpm))):
+        return (fn_name + "@" + str(idx) + ": R4 violation: trap jump " + str(tgt) + " before declared r12/r13 save")
+    elif al_truthy(xav_trap_label_p(tgt)):
+        return xav_amir_nhr_call_err(op, tgt, framed, fpm, True, None, rt_tbls, fn_name, idx)
+    else:
+        return ""
 
 # Transfer for conditional tail jcc, ret (21), jmp (7/8) and jmp-r (60) R3 checks; every other instruction updates
 # the value kinds and raw slots (xav-amir-update-vkind). `wm-fl` packs wmask (0..15), is-jtbl-last (bit 16), mv-cmov-p (bit 17).
@@ -1148,24 +1464,22 @@ def xav_amir_step_ctl(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pre
     wmask = (wm_fl & 65535)
     is_jtbl_last = al_bool((not al_num_eq((wm_fl & 65536), 0)))
     mv_cmov_p = al_bool((not al_num_eq((wm_fl & 131072), 0)))
-    if ((al_num_eq(op, 5) or al_num_eq(op, 6)) and
-        al_equal(xav_i2(ins), "rt_unwind_return") and
-        (not al_equal(xav_amir_deliver_err(st, 1), ""))):
-        return (None, st, (fn_name + "@" + str(idx) + ": " + xav_amir_deliver_err(st, 1)))
-    elif ((al_num_eq(op, 5) or al_num_eq(op, 6)) and
-        al_truthy(xav_trap_label_p(xav_i2(ins))) and
-        al_truthy(xav_amir_nhr_unsaved_decl_p(fpm))):
-        return (None, st, (fn_name + "@" + str(idx) + ": R4 violation: trap jump " + str(xav_i2(ins)) + " before declared r12/r13 save"))
+    jcc_terr = (
+        xav_amir_trap_jmp_err(op, xav_i2(ins), st, framed, fpm, rt_tbls, fn_name, idx)
+        if (al_num_eq(op, 5) or al_num_eq(op, 6))
+        else ""
+    )
+    if (not al_equal(jcc_terr, "")):
+        return (None, st, jcc_terr)
     elif ((al_num_eq(op, 5) or al_num_eq(op, 6)) and
         (not (xav_lbl_key(xav_i2(ins)) in l2b)) and
         (not al_truthy(xav_trap_label_p(xav_i2(ins)))) and
         ((not al_num_eq(rsp, 0)) or
             al_truthy(framed) or
             al_truthy(rbp_saved) or
-            (not al_num_eq((f4 & 448), 0)) or
-            al_truthy(xav_amir_nhr_dirty_p(fpm1)) or
+            al_truthy(xav_amir_cs_unrestored_p(f4, fpm1, soffs1)) or
             ((al_len(fpm) > 0) and pairp(al_map_get_or(fpm, 35, None))))):
-        return (None, st, (fn_name + "@" + str(idx) + ": R3 violation: conditional tail jcc to " + str(xav_i2(ins)) + ((" with rsp=" + str(rsp)) if (not al_num_eq(rsp, 0)) else (" with unpopped frame" if (al_truthy(framed) or al_truthy(rbp_saved)) else (" with dirty callee-saved reg" if ((not al_num_eq((f4 & 448), 0)) or al_truthy(xav_amir_nhr_dirty_p(fpm1))) else " with a catch record still installed")))))
+        return (None, st, (fn_name + "@" + str(idx) + ": R3 violation: conditional tail jcc to " + str(xav_i2(ins)) + ((" with rsp=" + str(rsp)) if (not al_num_eq(rsp, 0)) else (" with unpopped frame" if (al_truthy(framed) or al_truthy(rbp_saved)) else (" with dirty callee-saved reg" if al_truthy(xav_amir_cs_unrestored_p(f4, fpm1, soffs1)) else " with a catch record still installed")))))
     elif ((al_num_eq(op, 5) or al_num_eq(op, 6)) and
         (not (xav_lbl_key(xav_i2(ins)) in l2b)) and
         (not al_equal(xav_amir_call_prov_err(op, xav_i2(ins), st, rt_tbls, fn_name, idx), ""))):
@@ -1175,7 +1489,7 @@ def xav_amir_step_ctl(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pre
             return (None, st, (fn_name + "@" + str(idx) + ": R3 violation: ret with non-zero rsp=" + str(rsp)))
         elif (al_truthy(framed) or al_truthy(rbp_saved)):
             return (None, st, (fn_name + "@" + str(idx) + ": R3 violation: ret with unpopped frame"))
-        elif ((not al_num_eq((f4 & 448), 0)) or al_truthy(xav_amir_nhr_dirty_p(fpm1))):
+        elif al_truthy(xav_amir_cs_unrestored_p(f4, fpm1, soffs1)):
             return (None, st, (fn_name + "@" + str(idx) + ": R3 violation: ret with unrestored callee-saved reg"))
         elif ((al_len(fpm) > 0) and pairp(al_map_get_or(fpm, 35, None))):
             return (None, st, (fn_name + "@" + str(idx) + ": R3 violation: ret with a catch record still installed"))
@@ -1185,10 +1499,9 @@ def xav_amir_step_ctl(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pre
             return (True, xav_amir_mk_stf(ins, prev_ins, st, sw, l2b, code_lbls, rsp, nslots, f4, am1, b1, vk, rslots, soffs1, aux1, nfx, fpm1, ubnds, um, cd1), None)
     elif (al_num_eq(op, 7) or al_num_eq(op, 8)):
         tgt = xav_i1(ins)
-        if (al_equal(tgt, "rt_unwind_return") and (not al_equal(xav_amir_deliver_err(st, 1), ""))):
-            return (None, st, (fn_name + "@" + str(idx) + ": " + xav_amir_deliver_err(st, 1)))
-        elif (al_truthy(xav_trap_label_p(tgt)) and al_truthy(xav_amir_nhr_unsaved_decl_p(fpm))):
-            return (None, st, (fn_name + "@" + str(idx) + ": R4 violation: trap jump " + str(tgt) + " before declared r12/r13 save"))
+        jmp_terr = xav_amir_trap_jmp_err(op, tgt, st, framed, fpm, rt_tbls, fn_name, idx)
+        if (not al_equal(jmp_terr, "")):
+            return (None, st, jmp_terr)
         elif ((al_len(fpm) > 0) and al_truthy(xav_amir_llbl_reg_p(fpm, xav_amir_tramp_target_reg(tgt)))):
             return (None, st, (fn_name + "@" + str(idx) + ": forbidden indirect transfer through " + tgt + " to local code label in " + xav_reg_name(xav_amir_tramp_target_reg(tgt))))
         elif (xav_lbl_key(tgt) in l2b):
@@ -1202,7 +1515,7 @@ def xav_amir_step_ctl(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pre
             return (None, st, (fn_name + "@" + str(idx) + ": R3 violation: tail jmp to " + str(tgt) + " with rsp=" + str(rsp)))
         elif (al_truthy(framed) or al_truthy(rbp_saved)):
             return (None, st, (fn_name + "@" + str(idx) + ": R3 violation: tail jmp to " + str(tgt) + " with unpopped frame"))
-        elif ((not al_num_eq((f4 & 448), 0)) or al_truthy(xav_amir_nhr_dirty_p(fpm1))):
+        elif al_truthy(xav_amir_cs_unrestored_p(f4, fpm1, soffs1)):
             return (None, st, (fn_name + "@" + str(idx) + ": R3 violation: tail jmp to " + str(tgt) + " with dirty callee-saved reg"))
         elif ((al_len(fpm) > 0) and pairp(al_map_get_or(fpm, 35, None))):
             return (None, st, (fn_name + "@" + str(idx) + ": R3 violation: tail jmp to " + str(tgt) + " with a catch record still installed"))
@@ -1219,7 +1532,7 @@ def xav_amir_step_ctl(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pre
             return (None, st, (fn_name + "@" + str(idx) + ": R3 violation: indirect tail jmp-r with rsp=" + str(rsp)))
         elif (al_truthy(framed) or al_truthy(rbp_saved)):
             return (None, st, (fn_name + "@" + str(idx) + ": R3 violation: indirect tail jmp-r with unpopped frame"))
-        elif ((not al_num_eq((f4 & 448), 0)) or al_truthy(xav_amir_nhr_dirty_p(fpm1))):
+        elif al_truthy(xav_amir_cs_unrestored_p(f4, fpm1, soffs1)):
             return (None, st, (fn_name + "@" + str(idx) + ": R3 violation: indirect tail jmp-r with dirty callee-saved reg"))
         elif ((al_len(fpm) > 0) and pairp(al_map_get_or(fpm, 35, None))):
             return (None, st, (fn_name + "@" + str(idx) + ": R3 violation: indirect tail jmp-r with a catch record still installed"))
@@ -1679,7 +1992,7 @@ def xav_amir_exec_blk(idx: int, end: int, imap: XaiInstVec, st: XaiAmirSt, fn_na
                 )
         )(al_at(st, 0), al_at(st, 2), al_at(st, 7)))):
         if ((al_len(al_at(st, 10)) > 0) and
-            ((38 in al_at(st, 10)) or al_truthy(xav_amir_nhr_dirty_p(al_at(st, 10))))):
+            ((38 in al_at(st, 10)) or (not al_num_eq(al_map_get_or(al_at(st, 10), 39, 0), 0)))):
             return (None, st, catch_edges, (fn_name + "@" + str(idx) + ": R4 violation: h.catch-ret arena-unwind while r12/r13 borrowed"))
         elif (next_tail_k <= 0):
             return (None, st, catch_edges, (fn_name + "@" + str(idx) + ": h.catch-ret arena-unwind block must fall through directly to a catch-ret unwind tail"))
@@ -1742,7 +2055,7 @@ def xav_amir_exec_blk(idx: int, end: int, imap: XaiInstVec, st: XaiAmirSt, fn_na
         )(al_at(st, 0), al_at(st, 2)))):
         derr = xav_amir_deliver_err(st, xav_i2(al_at(imap, idx)))
         if ((al_len(al_at(st, 10)) > 0) and
-            ((38 in al_at(st, 10)) or al_truthy(xav_amir_nhr_dirty_p(al_at(st, 10))))):
+            ((38 in al_at(st, 10)) or (not al_num_eq(al_map_get_or(al_at(st, 10), 39, 0), 0)))):
             return (None, st, catch_edges, (fn_name + "@" + str(idx) + ": R4 violation: h.catch-ret unwind tail while r12/r13 borrowed"))
         elif (not al_equal(derr, "")):
             return (None, st, catch_edges, (fn_name + "@" + str(idx) + ": " + derr))
@@ -2602,16 +2915,20 @@ def xav_amir_verify_fn(fent, fn_entries: XaiStrSet, rt_tbls: list[Any], code_lbl
         root_v = al_map_get_or(xav_rt_tbl(rt_tbls, 11, {}), fn_name, None)
         reader_p = xav_amir_env_reader_p(fn_name, rt_tbls)
         need = (((1 if al_truthy(nth(6, idx_res)) else 0) | (2 if al_truthy(cfi_p) else 0)) | (4 if al_truthy(reader_p) else 0))
+        am0 = (
+            lambda mnhr:
+                (0 if ((not (mnhr is None)) and (fn_name in mnhr)) else 4096)
+        )(xav_rt_tbl(rt_tbls, 5, None))
         in0 = map_put({}, 0, (
             xav_amir_st_cfie(
-                xav_amir_mk_st(0, 0, 0, 4096, 0, 1515543125, 0, None, 0, 0, {}, {}, 0, cd0),
+                xav_amir_mk_st(0, 0, 0, am0, 0, 1515543125, 0, None, 0, 0, {}, {}, 0, cd0),
                 2049,
                 1024,
                 None,
                 (4294967296 if al_truthy(reader_p) else 0)
             )
             if al_truthy(cfi_p)
-            else xav_amir_mk_st(0, 0, 0, 4096, 0, 1515543125, 0, None, 0, 0, {}, {}, 0, cd0)
+            else xav_amir_mk_st(0, 0, 0, am0, 0, 1515543125, 0, None, 0, 0, {}, {}, 0, cd0)
         ))
         vok, vmsg, vn = (
     (
@@ -2847,9 +3164,19 @@ def xav_verify_air_form_rt(form, rt_tbls: list[Any]):
     else xav_amir_compute_interproc(mir_fns, llmaps, [fn_entries, code_lbls, strict_p])
 )
                     mir_nhr = (
-                        xav_amir_compute_nhr_set(mir_fns, nth(0, rt_tbls))
+                        xav_amir_compute_nhr_set(mir_fns, nth(0, rt_tbls), icache)
                         if ((not (mir_fns is None)) and (dup_err is None) and (b_err is None))
                         else {}
+                    )
+                    mir_ipra = (
+                        xav_amir_compute_ipra(mir_fns, mir_nhr, icache)
+                        if ((not (mir_fns is None)) and (dup_err is None) and (b_err is None))
+                        else {}
+                    )
+                    dump_no_tc = (
+                        xav_amir_dump_no_tc_p(mir_fns)
+                        if ((not (mir_fns is None)) and (dup_err is None) and (b_err is None))
+                        else None
                     )
                     ok_m, msg_m, m_fns, m_insts = ((True, "OK", 0, 0) if (mir_fns is None) else ((None, dup_err, 0, 0) if (not (dup_err is None)) else ((None, b_err, 0, 0) if (not (b_err is None)) else xav_amir_verify_fns_loop(mir_fns, fn_entries, [
     nth(0, rt_tbls),
@@ -2864,7 +3191,9 @@ def xav_verify_air_form_rt(form, rt_tbls: list[Any]):
     icache,
     env_callers,
     env_roots,
-    env_ext
+    env_ext,
+    mir_ipra,
+    dump_no_tc
 ], code_lbls, 0, 0))))
                     if (ok_m is None):
                         return (None, ("[" + str(mode) + " MIR] " + msg_m), al_wrap((nf_h + nf_l)), m_fns, m_insts)

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 134 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 143 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3281,6 +3281,245 @@ func xavA64EnvFixRounds(cfgs []any, env XaiStrSet, fresh any, k int64) XaiStrSet
 		return xavA64EnvFixRounds(cfgs, env2, added, alWrap((k - 1)))
 	} else {
 		return env2
+	}
+}
+
+// Scan one `mir-nhr` function's instruction list for IPRA eligibility and local written caller-saved GPR mask:
+// returns `(values w0 deps)` with `w0 = -1` if disqualified.
+// local
+func xavAmirIpraScanInsts(insts []any, idx int64, blkStart int64, imap any, l2b XaiStrIntMap, mirNhr XaiStrIntMap, jtbls any, w0 int64, deps []any) (int64, []any) {
+	if (insts == nil) {
+		return w0, deps
+	} else if (!pairp(alHead(insts))) {
+		return -1, nil
+	} else {
+		ins := alHead(insts)
+		op := alHead(ins)
+		nextBs := func() any { if ((op == 0) || (op == 5) || (op == 6) || (op == 7) || (op == 8) || (op == 21) || (op == 60)) { return alWrap((idx + 1)) }; return blkStart }()
+		_, _, xrm, xwm := xavAmirRwMasks(ins)
+		if ((op == 53) ||
+			(op == 54) ||
+			(op == 55) ||
+			(op == 59) ||
+			(op == 70) ||
+			(op == 71) ||
+			(op == 103) ||
+			(op == 104) ||
+			(op == 105) ||
+			(op == 150) ||
+			(op == 177) ||
+			(op == 178) ||
+			(op == 180) ||
+			(!((xrm | xwm) == 0))) {
+			return -1, nil
+		} else if (op == 60) {
+			tlbl := func() any { if (pairp(jtbls) && (!(imap == nil))) { return xavAmirJtblFindMov(imap, blkStart, alWrap((idx - 1)), xavI1(ins), 3) }; return nil }()
+			if ((!(tlbl == nil)) && alTruthy(xavAmirJtblMetaLocalP(jtbls, tlbl, l2b))) {
+				return xavAmirIpraScanInsts(
+					alTail(insts),
+					alWrap((idx + 1)),
+					nextBs,
+					imap,
+					l2b,
+					mirNhr,
+					jtbls,
+					w0,
+					deps,
+				)
+			} else {
+				return -1, nil
+			}
+		} else if ((op == 5) || (op == 6) || (op == 7) || (op == 8) || (op == 9)) {
+			tgt := func() any { if ((op == 5) || (op == 6)) { return xavI2(ins) }; return xavI1(ins) }()
+			if ((!(op == 9)) && alHas(l2b, xavLblKey(tgt))) {
+				return xavAmirIpraScanInsts(
+					alTail(insts),
+					alWrap((idx + 1)),
+					nextBs,
+					imap,
+					l2b,
+					mirNhr,
+					jtbls,
+					w0,
+					deps,
+				)
+			} else if (stringp(tgt) && alTruthy(xavAmirIpraNoreturnP(tgt))) {
+				return xavAmirIpraScanInsts(
+					alTail(insts),
+					alWrap((idx + 1)),
+					nextBs,
+					imap,
+					l2b,
+					mirNhr,
+					jtbls,
+					w0,
+					deps,
+				)
+			} else if (stringp(tgt) && alHas(mirNhr, tgt)) {
+				return xavAmirIpraScanInsts(
+					alTail(insts),
+					alWrap((idx + 1)),
+					nextBs,
+					imap,
+					l2b,
+					mirNhr,
+					jtbls,
+					w0,
+					alCons(tgt, deps),
+				)
+			} else {
+				return -1, nil
+			}
+		} else {
+			iw := (xavGprWriteSuperset(ins) & 4039)
+			return xavAmirIpraScanInsts(
+				alTail(insts),
+				alWrap((idx + 1)),
+				nextBs,
+				imap,
+				l2b,
+				mirNhr,
+				jtbls,
+				(w0 | iw),
+				deps,
+			)
+		}
+	}
+}
+
+// Collect optimistic IPRA candidates (`wmap`: fn -> local caller-saved write mask) and callee edges across `fents`.
+// local
+func xavAmirIpraInit(fents []any, mirNhr XaiStrIntMap, icache map[any]any, wmap XaiStrIntMap, edges []any) (XaiStrIntMap, []any) {
+	if (fents == nil) {
+		return wmap, edges
+	} else {
+		fe := alHead(fents)
+		flen := func() any { if pairp(fe) { return xavListLen(fe) }; return -1 }()
+		nm := func() any { if (flen >= 5) { return alStr(nth(0, fe)) }; return nil }()
+		if ((nm == nil) || (!(alHas(mirNhr, nm))) || (icache == nil) || (!(alHas(icache, nm)))) {
+			return xavAmirIpraInit(alTail(fents), mirNhr, icache, wmap, edges)
+		} else {
+			ix := alGet(icache, nm)
+			imap := nth(1, ix)
+			l2b := nth(4, ix)
+			jtbls := func() any { if (flen == 6) { return nth(5, fe) }; return nil }()
+			w0, deps := xavAmirIpraScanInsts(nth(4, fe), 0, 0, imap, l2b, mirNhr, jtbls, 0, nil)
+			if (w0 < 0) {
+				return xavAmirIpraInit(alTail(fents), mirNhr, icache, wmap, edges)
+			} else {
+				return xavAmirIpraInit(
+					alTail(fents),
+					mirNhr,
+					icache,
+					alPut(wmap, nm, w0),
+					func() any { if (deps == nil) { return edges }; return alCons(alCons(nm, deps), edges) }(),
+				)
+			}
+		}
+	}
+}
+
+// True when every callee target in `ds` remains in IPRA map `wmap`.
+// local
+func xavAmirIpraDepsOkP(ds []any, wmap XaiStrIntMap) bool {
+	if (ds == nil) {
+		return true
+	} else if (!(alHas(wmap, alHead(ds)))) {
+		return nil
+	} else {
+		return xavAmirIpraDepsOkP(alTail(ds), wmap)
+	}
+}
+
+// One GFP eligibility pruning pass over IPRA callee edges: drops any function calling a disqualified callee.
+// local
+func xavAmirIpraPrunePass(edges []any, wmap XaiStrIntMap, keep []any, chg bool) (XaiStrIntMap, []any, bool) {
+	if (edges == nil) {
+		return wmap, keep, chg
+	} else {
+		e := alHead(edges)
+		nm := alHead(e)
+		if (!(alHas(wmap, nm))) {
+			return xavAmirIpraPrunePass(alTail(edges), wmap, keep, chg)
+		} else if alTruthy(xavAmirIpraDepsOkP(alTail(e), wmap)) {
+			return xavAmirIpraPrunePass(alTail(edges), wmap, alCons(e, keep), chg)
+		} else {
+			return xavAmirIpraPrunePass(alTail(edges), alDel(wmap, nm), keep, true)
+		}
+	}
+}
+
+// Iterate IPRA GFP pruning until all surviving functions call only surviving IPRA functions.
+// local
+func xavAmirIpraPruneFix(edges []any, wmap XaiStrIntMap) (XaiStrIntMap, []any) {
+	w2, k2, chg := xavAmirIpraPrunePass(edges, wmap, nil, nil)
+	if alTruthy(chg) {
+		return xavAmirIpraPruneFix(k2, w2)
+	} else {
+		return w2, k2
+	}
+}
+
+// Bitwise OR of `wmap[t]` over all callee labels `ds`.
+// local
+func xavAmirIpraUnionDeps(ds []any, wmap XaiStrIntMap, acc int64) int64 {
+	if (ds == nil) {
+		return acc
+	} else {
+		return xavAmirIpraUnionDeps(alTail(ds), wmap, (acc | alMapGetOr(wmap, alHead(ds), 4039)))
+	}
+}
+
+// One LFP pass propagating transitive caller-saved GPR write masks across surviving IPRA edges.
+// local
+func xavAmirIpraLfpPass(edges []any, wmap XaiStrIntMap, chg bool) (XaiStrIntMap, bool) {
+	if (edges == nil) {
+		return wmap, chg
+	} else {
+		e := alHead(edges)
+		nm := alHead(e)
+		ov := alMapGetOr(wmap, nm, 4039)
+		nv := xavAmirIpraUnionDeps(alTail(e), wmap, ov)
+		if (nv == ov) {
+			return xavAmirIpraLfpPass(alTail(edges), wmap, chg)
+		} else {
+			return xavAmirIpraLfpPass(alTail(edges), alPut(wmap, nm, nv), true)
+		}
+	}
+}
+
+// Iterate IPRA LFP write-mask propagation to convergence, failing closed to empty map if the step cap expires.
+// local
+func xavAmirIpraLfpFix(edges []any, wmap XaiStrIntMap, steps int64) XaiStrIntMap {
+	if (steps <= 0) {
+		return map[any]any{}
+	} else {
+		w2, chg := xavAmirIpraLfpPass(edges, wmap, nil)
+		if alTruthy(chg) {
+			return xavAmirIpraLfpFix(edges, w2, alWrap((steps - 1)))
+		} else {
+			return w2
+		}
+	}
+}
+
+// Independently compute per-function conservative caller-saved GPR clobber masks (`0..4039`) for closed `no-tc`
+// integer-only `mir-nhr` functions in `fents` (rt-tbls slot 13).
+func xavAmirComputeIpra(fents []any, mirNhr XaiStrIntMap, icache map[any]any) XaiStrIntMap {
+	if ((fents == nil) || (alLen(mirNhr) == 0)) {
+		return map[any]any{}
+	} else {
+		w0, edges0 := xavAmirIpraInit(fents, mirNhr, icache, map[any]any{}, nil)
+		if (edges0 == nil) {
+			return w0
+		} else {
+			w1, edges1 := xavAmirIpraPruneFix(edges0, w0)
+			if (edges1 == nil) {
+				return w1
+			} else {
+				return xavAmirIpraLfpFix(edges1, w1, alWrap((2 + alWrap((16 * alLen(w1))))))
+			}
+		}
 	}
 }
 
