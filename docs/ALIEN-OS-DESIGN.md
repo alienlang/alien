@@ -269,8 +269,9 @@ Phase V1 closes two concrete open soundness boundaries in `alien-ir-verify` ([`d
    - **Honest scope statement**: Provenance remains intra-procedural (matching [`docs/internals.md`](internals.md)): pointers reloaded from heap/globals or passed across user `xfn_*` call boundaries remain out of scope for V1 and tracked under Phase V2.
 
 ### 4.3 Phase V2 Roadmap (Future SIP Readiness)
-- Bind verified jump-table slot manifests directly to emitted ELF `.data` bytes (removing the dump serializer from the TCB).
-- Inter-procedural provenance summaries across user `xfn_*` calls and symbolic staged-array count bounds.
+- `alien-ir-verify --verify-elf-mir` binds all code and ordered jump-table slots for the [closed packed x86-64 ELF profile](cli-and-tooling.md#packed-elf-to-mir-binding). The dump serializer is not trusted for these bytes; the native encoder is. Normal runtime-linked executables are outside this profile.
+- The x86-64 MIR verifier computes live-on-entry and multi-value summaries across user calls, rejects tracked frame, thread-context and local code pointers at checked returns, and rejects staged arrays without a proven count and frame window. Positive ABI guarantees for all values crossing a SIP boundary, including references read back from general memory, remain open.
+- Binding is a file check, not an admission decision. Shared-address-space execution still requires the resource and runtime-boundary guarantees in [Layer 2 readiness](#23-layer-2-verified-mir-sips-explicit-readiness-gate).
 - Close `--strict-types` gradual boundaries (`spawn`/`self`/`recv` typed protocols, `get` returning `(? V)` instead of `any`, `match` ADT effect propagation).
 - Direct Lean 4 extraction of Typed `Alien-S` modules to bridge binary leaves with the shipped Init-only Lean 4.36.0 Layer-0 and SDK proof suite ([`docs/ALIEN-OS-FORMAL.md`](ALIEN-OS-FORMAL.md), 18 headline invariants, 0 `sorry`).
 
