@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 77 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 79 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2969,5 +2969,28 @@ function xaBeX64CollectFnArities(blks, i, n, fnLblMap, m) {
       }
     }
   }
+}
+
+/**
+ * Frame facts `fr` for xa-air-ra-resolve-parcopy-fp: nil when the function has SIMD values (their 16-byte XMM moves
+ * go through the frame scratch), else `(list "xmm15")` when the RA target reserves the free FP scratch `xmm15` (SysV
+ * and Android x86-64), or `(list nil)` (Win64, where `xmm15` is callee-saved and only `r11` may break FP cycles).
+ */
+function xaBeX64ParcopyFpo(fr) {
+  if (al_truthy(xaBeX64FrHasSimd(fr))) {
+    return null;
+  } else if (al_truthy(xaBeX64XmmFreeP(fr, 15n))) {
+    return ["xmm15"];
+  } else {
+    return [null];
+  }
+}
+
+/**
+ * Resolves the x86-64 parallel copy `pairs` of a call, entry, result or syscall setup with the frame facts of `fr`, so
+ * its cycles break through registers instead of frame scratch slots (xa-air-ra-resolve-parcopy-fp).
+ */
+function xaBeX64ResolveParcopyFr(pairs, fr) {
+  return xaAirRaResolveParcopyFp(pairs, "r11", xaBeX64ParcopyFpo(fr));
 }
 
