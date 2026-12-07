@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 151 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 155 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -4925,5 +4925,97 @@ pub fn xa_be_x64_pp_dead_at_tgt_p(r: Val, lbl: Val, lt_m: Val) -> Val {
             || xa_be_x64_pp_overwrites_soon_p(r, lt_m.get(lbl), lt_m, 36)
         )
     )
+}
+
+/// Scan reversed cmod data list `xs` (up to `lim` items) for an immutable 16B constant pool entry matching `(lo, hi)`
+/// whose label carries prefix `pfx` (`"xbx_dfk_"` or `"xbx_vb16_"`), returning the existing label or nil.
+// local
+fn xa_be_x64_find_fp_pool_lbl(xs: Val, lo: Val, hi: Val, pfx: Val, lim: Val) -> Val {
+    if (xs.is_none() || (lim <= 0)) {
+        None
+    } else {
+        let d0 = head(xs);
+        let r1 = tail(xs);
+        if (pairp(d0) &&
+            al_eq(head(d0), 46) &&
+            (head(tail(d0)) == hi) &&
+            pairp(r1) &&
+            pairp(head(r1)) &&
+            al_eq(head(head(r1)), 46) &&
+            (head(tail(head(r1))) == lo)) {
+            let r2 = tail(r1);
+            if (pairp(r2) &&
+                pairp(head(r2)) &&
+                al_eq(head(head(r2)), 0) &&
+                stringp(head(tail(head(r2)))) &&
+                al_truthy(&({
+                    let p = string_find(head(tail(head(r2))), pfx, 0);
+                    (numberp(p) && (p >= 0))
+                })) &&
+                pairp(tail(r2)) &&
+                (head(tail(r2)) == vec![50])) {
+                head(tail(head(r2)))
+            } else {
+                xa_be_x64_find_fp_pool_lbl(r1, lo, hi, pfx, al_wrap((lim - 1)))
+            }
+        } else {
+            xa_be_x64_find_fp_pool_lbl(r1, lo, hi, pfx, al_wrap((lim - 1)))
+        }
+    }
+}
+
+/// Load a deduplicated 16-byte static data constant `(lo, hi)` into `xreg` via RIP-relative `movdqu` (op 180),
+/// reusing any matching `pfx` pool slot already emitted in `cmod`.
+pub fn xa_be_x64_emit_pool_v16_load(lo: Val, hi: Val, pfx: Val, xreg: Val, st: Val) -> Val {
+    let hit = xa_be_x64_find_fp_pool_lbl(xa_cmod_xcmdata(nth(2, st)), lo, hi, pfx, 512);
+    if (!hit.is_none()) {
+        xa_be_x64_emit(vec![180, xreg, hit], st)
+    } else {
+        let lp = xa_be_x64_new_data_lbl(pfx, st);
+        let lbl = head(lp);
+        let st1 = tail(lp);
+        let cm1 = {
+            let __th_1 = nth(2, st1);
+            let __th_2 = xa_cmod_emit_data(vec![50], __th_1);
+            let __th_3 = xa_cmod_emit_data(vec![0, lbl], __th_2);
+            let __th_4 = xa_cmod_emit_data(vec![46, lo], __th_3);
+            xa_cmod_emit_data(vec![46, hi], __th_4)
+        };
+        xa_be_x64_emit(vec![180, xreg, lbl], vec![nth(0, st1), nth(1, st1), cm1])
+    }
+}
+
+/// Materialize 64-bit IEEE-754 bits into `xreg`: `pxor` for +0.0 (never -0.0), else deduplicated RIP-relative `movdqu`.
+pub fn xa_be_x64_emit_f64_bits_xmm(bits: Val, xreg: Val, st: Val) -> Val {
+    if (bits == 0) {
+        xa_be_x64_emit(vec![168, xreg, xreg], st)
+    } else {
+        xa_be_x64_emit_pool_v16_load(bits, 0, "xbx_dfk_", xreg, st)
+    }
+}
+
+/// Load an AIR operand into `xreg`, pooling `imm-f` constants via `xa-be-x64-emit-f64-bits-xmm` and narrowing to f32
+/// via `cvtsd2ss` when `ety` is `"f32"` (skipping `cvtsd2ss` for +0.0).
+pub fn xa_be_x64_load_op_xmm_pooled(op: Val, ety: Val, xreg: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+    if al_eq(xa_air_v_op_tag(op), sym("imm-f")) {
+        let bits = xa_be_a64_imm_f_bits(xa_air_v_op_arg1(op));
+        if (bits == 0) {
+            xa_be_x64_emit(vec![168, xreg, xreg], st)
+        } else {
+            let st1 = xa_be_x64_emit_pool_v16_load(bits, 0, "xbx_dfk_", xreg, st);
+            if (ety == "f32") {
+                xa_be_x64_emit(vec![117, xreg, xreg], st1)
+            } else {
+                st1
+            }
+        }
+    } else {
+        let st1 = xa_be_x64_load_op_xmm(op, xreg, loc_map, vmap, fr, data_map, st);
+        if ((ety == "f32") && (!(al_eq(xa_air_v_op_tag(op), sym("var"))))) {
+            xa_be_x64_emit(vec![117, xreg, xreg], st1)
+        } else {
+            st1
+        }
+    }
 }
 

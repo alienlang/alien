@@ -2615,6 +2615,7 @@ def xrt_fmt_check_test_files():
         "tests/compiler/p11_ipa_ret_sroa_test.aln",
         "tests/compiler/p11_autovec_v4_wasm_simd_test.aln",
         "tests/compiler/p11_ra_loop_opt_test.aln",
+        "tests/compiler/p12_scalar_fp_los_test.aln",
         "tests/multi_target/p10_a64_codegen_w2_test.aln",
         "tests/multi_target/p10_mt_apple_android_ml_test.aln",
         "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln",
@@ -3107,6 +3108,13 @@ def xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b
             need_cd,
             "p11rlo",
             xrt_aln_script(repo, "tests/compiler/p11_ra_loop_opt_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "p12-scalar-fp-los", "", [
+            repo,
+            need_cd,
+            "p12fp",
+            xrt_aln_script(repo, "tests/compiler/p12_scalar_fp_los_test.aln", None),
             env_s
         ])
     ]

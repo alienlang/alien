@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 151 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 155 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_lv_arity_use_mask/1, xa_be_x64_lv_call_use_mask/2, xa_be_x64_lv_get/2, xa_be_x64_lv_step/6, xa_be_x64_lv_body_ud/4, xa_be_x64_lv_split/10, xa_be_x64_lv_prep_blks/5, xa_be_x64_lv_solve/2, xa_be_x64_lv_dead_def_p/2, xa_be_x64_lv_retarget_prod/4, xa_be_x64_lv_retarget_rmw/3, xa_be_x64_lv_prod_use_mask/1, xa_be_x64_lv_fold_lea_mem/4, xa_be_x64_lv_transp_touches_p/2, xa_be_x64_lv_cmov_transp_p/1, xa_be_x64_lv_find_cmov_post/4, xa_be_x64_lv_find_cmov_pre/5, xa_be_x64_lv_prepend_rewritten/8, xa_be_x64_lv_sc_rw_mask/2, xa_be_x64_lv_pick_free_sc/3, xa_be_x64_lv_sc_find/6, xa_be_x64_lv_try_mov_next/11, xa_be_x64_lv_try_mov_next2/11, xa_be_x64_lv_rewrite_blk/10, xa_be_x64_lv_rw_setcc/9, xa_be_x64_lv_rw_mov/11, xa_be_x64_lv_rw_mov_subst/4, xa_be_x64_liveness_opt_r2/5, xa_be_x64_liveness_opt_ex/4, xa_be_x64_liveness_opt/1, xa_be_x64_stub_scan/5, xa_be_x64_stub_body/3, xa_be_x64_stub_skip/1, xa_be_x64_stub_rewrite/5, xa_be_x64_ddb_unreferenced_bs_p/5, xa_be_x64_ddb_root_lbls_p/2, xa_be_x64_ddb_seed/6, xa_be_x64_ddb_push_tgts/4, xa_be_x64_ddb_bfs/5, xa_be_x64_ddb_emit/5, xa_be_x64_ddb_resolve/3, xa_be_x64_ddb_apply_tramps/4, xa_be_x64_drop_dead_blks/2, xa_be_x64_post_lv_br_clean/4, xa_be_x64_dss_mark_span/3, xa_be_x64_dss_scan/2, xa_be_x64_dss_filter/5, xa_be_x64_dead_slot_stores/4, xa_be_x64_dss_any_dead_p/4, xa_be_x64_lcse_kill/3, xa_be_x64_ll_prescan/4, xa_be_x64_lea_cse/4, xa_be_x64_invertible_cc_p/1, xa_be_x64_rot_plain_op_p/1, xa_be_x64_rot_hdr/3, xa_be_x64_rot_last_back/6, xa_be_x64_rot_split/3, xa_be_x64_rot_falls_p/1, xa_be_x64_rot_latches/7, xa_be_x64_rotate_loops/4, xa_be_x64_list_longer_p/2, xa_be_x64_dup_back_edges/7, xa_be_x64_ret_body/3, xa_be_x64_dup_ret_jumps/5, xa_be_x64_collect_ref_lbls/2, xa_be_x64_jmp_tgts/2, xa_be_x64_hdr_exits/3, xa_be_x64_loop_layout/5, xa_be_x64_fcs_split_pro/2, xa_be_x64_fcs_save_maps/3, xa_be_x64_fwd_const_slots/5, xa_be_x64_pp_tight_loop_p/3, xa_be_x64_pp_flags_dead_p/2, xa_be_x64_crf_demote_loop/4, xa_be_x64_trim_framed_cs/1, xa_be_x64_pp_dead_at_lbl_p/3, xa_be_x64_pp_const_ret_p/3, xa_be_x64_pp_lbl_overwrites_p/3, xa_be_x64_pp_overwrites_soon_p/4, xa_be_x64_pp_overwrites_soon_sr_p/5, xa_be_x64_pp_dead_at_tgt_p/3]).
+-export([xa_be_x64_lv_arity_use_mask/1, xa_be_x64_lv_call_use_mask/2, xa_be_x64_lv_get/2, xa_be_x64_lv_step/6, xa_be_x64_lv_body_ud/4, xa_be_x64_lv_split/10, xa_be_x64_lv_prep_blks/5, xa_be_x64_lv_solve/2, xa_be_x64_lv_dead_def_p/2, xa_be_x64_lv_retarget_prod/4, xa_be_x64_lv_retarget_rmw/3, xa_be_x64_lv_prod_use_mask/1, xa_be_x64_lv_fold_lea_mem/4, xa_be_x64_lv_transp_touches_p/2, xa_be_x64_lv_cmov_transp_p/1, xa_be_x64_lv_find_cmov_post/4, xa_be_x64_lv_find_cmov_pre/5, xa_be_x64_lv_prepend_rewritten/8, xa_be_x64_lv_sc_rw_mask/2, xa_be_x64_lv_pick_free_sc/3, xa_be_x64_lv_sc_find/6, xa_be_x64_lv_try_mov_next/11, xa_be_x64_lv_try_mov_next2/11, xa_be_x64_lv_rewrite_blk/10, xa_be_x64_lv_rw_setcc/9, xa_be_x64_lv_rw_mov/11, xa_be_x64_lv_rw_mov_subst/4, xa_be_x64_liveness_opt_r2/5, xa_be_x64_liveness_opt_ex/4, xa_be_x64_liveness_opt/1, xa_be_x64_stub_scan/5, xa_be_x64_stub_body/3, xa_be_x64_stub_skip/1, xa_be_x64_stub_rewrite/5, xa_be_x64_ddb_unreferenced_bs_p/5, xa_be_x64_ddb_root_lbls_p/2, xa_be_x64_ddb_seed/6, xa_be_x64_ddb_push_tgts/4, xa_be_x64_ddb_bfs/5, xa_be_x64_ddb_emit/5, xa_be_x64_ddb_resolve/3, xa_be_x64_ddb_apply_tramps/4, xa_be_x64_drop_dead_blks/2, xa_be_x64_post_lv_br_clean/4, xa_be_x64_dss_mark_span/3, xa_be_x64_dss_scan/2, xa_be_x64_dss_filter/5, xa_be_x64_dead_slot_stores/4, xa_be_x64_dss_any_dead_p/4, xa_be_x64_lcse_kill/3, xa_be_x64_ll_prescan/4, xa_be_x64_lea_cse/4, xa_be_x64_invertible_cc_p/1, xa_be_x64_rot_plain_op_p/1, xa_be_x64_rot_hdr/3, xa_be_x64_rot_last_back/6, xa_be_x64_rot_split/3, xa_be_x64_rot_falls_p/1, xa_be_x64_rot_latches/7, xa_be_x64_rotate_loops/4, xa_be_x64_list_longer_p/2, xa_be_x64_dup_back_edges/7, xa_be_x64_ret_body/3, xa_be_x64_dup_ret_jumps/5, xa_be_x64_collect_ref_lbls/2, xa_be_x64_jmp_tgts/2, xa_be_x64_hdr_exits/3, xa_be_x64_loop_layout/5, xa_be_x64_fcs_split_pro/2, xa_be_x64_fcs_save_maps/3, xa_be_x64_fwd_const_slots/5, xa_be_x64_pp_tight_loop_p/3, xa_be_x64_pp_flags_dead_p/2, xa_be_x64_crf_demote_loop/4, xa_be_x64_trim_framed_cs/1, xa_be_x64_pp_dead_at_lbl_p/3, xa_be_x64_pp_const_ret_p/3, xa_be_x64_pp_lbl_overwrites_p/3, xa_be_x64_pp_overwrites_soon_p/4, xa_be_x64_pp_overwrites_soon_sr_p/5, xa_be_x64_pp_dead_at_tgt_p/3, xa_be_x64_emit_pool_v16_load/5, xa_be_x64_emit_f64_bits_xmm/3, xa_be_x64_load_op_xmm_pooled/8]).
 
 %% Map a known fixed call arity `k` (0..5) to the SysV GPR argument mask plus `r10`, `rsp`, `rbp`, `r12`, `r13`.
 xa_be_x64_lv_arity_use_mask(K) ->
@@ -5269,6 +5269,91 @@ xa_be_x64_pp_dead_at_tgt_p(R, Lbl, LtM) ->
                 AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                 _ ->
                     xa_be_x64_pp_overwrites_soon_p(R, maps:get(Lbl, LtM, nil), LtM, 36)
+            end
+    end.
+
+%% Scan reversed cmod data list `xs` (up to `lim` items) for an immutable 16B constant pool entry matching `(lo, hi)`
+%% whose label carries prefix `pfx` (`"xbx_dfk_"` or `"xbx_vb16_"`), returning the existing label or nil.
+% local
+xa_be_x64_find_fp_pool_lbl(Xs, Lo, Hi, Pfx, Lim) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse (Lim =< 0)) of
+        true -> nil;
+        false ->
+            D0 = al_car(Xs),
+            R1 = al_cdr(Xs),
+            case ((is_list(D0) andalso D0 =/= []) andalso
+                (al_car(D0) =:= 46) andalso
+                (al_car(al_cdr(D0)) =:= Hi) andalso
+                (is_list(R1) andalso R1 =/= []) andalso
+                al_pairp(al_car(R1)) andalso
+                (al_car(al_car(R1)) =:= 46) andalso
+                (al_car(al_cdr(al_car(R1))) =:= Lo)) of
+                true ->
+                    R2 = al_cdr(R1),
+                    case ((is_list(R2) andalso R2 =/= []) andalso
+                        al_pairp(al_car(R2)) andalso
+                        (al_car(al_car(R2)) =:= 0) andalso
+                        is_list(al_car(al_cdr(al_car(R2)))) andalso
+                        al_truthy(begin
+                            P = string_find(al_car(al_cdr(al_car(R2))), Pfx, 0),
+                            (is_number(P) andalso (P >= 0))
+                        end) andalso
+                        al_pairp(al_cdr(R2)) andalso
+                        (al_car(al_cdr(R2)) =:= [50])) of
+                        true -> al_car(al_cdr(al_car(R2)));
+                        false -> xa_be_x64_find_fp_pool_lbl(R1, Lo, Hi, Pfx, al_wrap((Lim - 1)))
+                    end;
+                false -> xa_be_x64_find_fp_pool_lbl(R1, Lo, Hi, Pfx, al_wrap((Lim - 1)))
+            end
+    end.
+
+%% Load a deduplicated 16-byte static data constant `(lo, hi)` into `xreg` via RIP-relative `movdqu` (op 180),
+%% reusing any matching `pfx` pool slot already emitted in `cmod`.
+xa_be_x64_emit_pool_v16_load(Lo, Hi, Pfx, Xreg, St) ->
+    Hit = xa_be_x64_find_fp_pool_lbl(xa_cmod_xcmdata(al_nth(2, St)), Lo, Hi, Pfx, 512),
+    case (not (Hit =:= nil orelse Hit =:= [])) of
+        true -> xa_be_x64_emit([180, Xreg, Hit], St);
+        false ->
+            Lp = xa_be_x64_new_data_lbl(Pfx, St),
+            Lbl = al_car(Lp),
+            St1 = al_cdr(Lp),
+            Cm1 = begin
+                _Th1 = al_nth(2, St1),
+                _Th2 = xa_cmod_emit_data([50], _Th1),
+                _Th3 = xa_cmod_emit_data([0, Lbl], _Th2),
+                _Th4 = xa_cmod_emit_data([46, Lo], _Th3),
+                xa_cmod_emit_data([46, Hi], _Th4)
+            end,
+            xa_be_x64_emit([180, Xreg, Lbl], [al_nth(0, St1), al_nth(1, St1), Cm1])
+    end.
+
+%% Materialize 64-bit IEEE-754 bits into `xreg`: `pxor` for +0.0 (never -0.0), else deduplicated RIP-relative `movdqu`.
+xa_be_x64_emit_f64_bits_xmm(Bits, Xreg, St) ->
+    case (Bits =:= 0) of
+        true -> xa_be_x64_emit([168, Xreg, Xreg], St);
+        false -> xa_be_x64_emit_pool_v16_load(Bits, 0, "xbx_dfk_", Xreg, St)
+    end.
+
+%% Load an AIR operand into `xreg`, pooling `imm-f` constants via `xa-be-x64-emit-f64-bits-xmm` and narrowing to f32
+%% via `cvtsd2ss` when `ety` is `"f32"` (skipping `cvtsd2ss` for +0.0).
+xa_be_x64_load_op_xmm_pooled(Op, Ety, Xreg, LocMap, Vmap, Fr, DataMap, St) ->
+    case (xa_air_v_op_tag(Op) =:= 'imm-f') of
+        true ->
+            Bits = xa_be_a64_imm_f_bits(xa_air_v_op_arg1(Op)),
+            case (Bits =:= 0) of
+                true -> xa_be_x64_emit([168, Xreg, Xreg], St);
+                false ->
+                    St1 = xa_be_x64_emit_pool_v16_load(Bits, 0, "xbx_dfk_", Xreg, St),
+                    case (Ety =:= "f32") of
+                        true -> xa_be_x64_emit([117, Xreg, Xreg], St1);
+                        false -> St1
+                    end
+            end;
+        false ->
+            St1_1 = xa_be_x64_load_op_xmm(Op, Xreg, LocMap, Vmap, Fr, DataMap, St),
+            case ((Ety =:= "f32") andalso (not (xa_air_v_op_tag(Op) =:= var))) of
+                true -> xa_be_x64_emit([117, Xreg, Xreg], St1_1);
+                false -> St1_1
             end
     end.
 

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 45 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 46 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -45,8 +45,36 @@ pub fn xa_be_a64_imm_f_bits(a1: Val) -> Val {
     }
 }
 
-/// Materialize f64 bits into FPR `freg` with the shortest sequence: `movi` for +0.0, one `fmov #imm8`, a data-pool
-/// `adrp`+`add`+`ldr d` through GPR `tmp` when the move-wide form needs >= 3 insns, else move-wide into `tmp` + `fmov`.
+/// Scan reversed cmod data list `xs` (up to `lim` items) for an immutable 8B `xba_dfk_` pool entry matching `bits`.
+// local
+fn xa_be_a64_find_f64_pool_lbl(xs: Val, bits: Val, lim: Val) -> Val {
+    if (xs.is_none() || (lim <= 0)) {
+        None
+    } else {
+        let d0 = head(xs);
+        let r1 = tail(xs);
+        if (pairp(d0) &&
+            al_eq(head(d0), 46) &&
+            (head(tail(d0)) == bits) &&
+            pairp(r1) &&
+            pairp(head(r1)) &&
+            al_eq(head(head(r1)), 0) &&
+            stringp(head(tail(head(r1)))) &&
+            al_truthy(&({
+                let p = string_find(head(tail(head(r1))), "xba_dfk_", 0);
+                (numberp(p) && (p >= 0))
+            })) &&
+            pairp(tail(r1)) &&
+            (head(tail(r1)) == vec![50])) {
+            head(tail(head(r1)))
+        } else {
+            xa_be_a64_find_f64_pool_lbl(r1, bits, al_wrap((lim - 1)))
+        }
+    }
+}
+
+/// Materialize f64 bits into FPR `freg` with the shortest sequence: `movi` for +0.0, one `fmov #imm8`, a deduplicated
+/// data-pool `adrp`+`add`+`ldr d` through GPR `tmp` when move-wide needs >= 3 insns, else move-wide + `fmov`.
 pub fn xa_be_a64_emit_f64_bits_fpr(bits: Val, freg: Val, tmp: Val, st: Val) -> Val {
     let imm8 = xa_be_a64_fmov_imm8(bits);
     if (bits == 0) {
@@ -54,18 +82,25 @@ pub fn xa_be_a64_emit_f64_bits_fpr(bits: Val, freg: Val, tmp: Val, st: Val) -> V
     } else if (imm8 >= 0) {
         xa_be_a64_emit(vec![sym("fmov-di"), freg, imm8], st)
     } else if (xa_list_len(xa_be_a64_emit_imm64_onto(tmp, bits, None)) >= 3) {
-        let lp = xa_be_a64_new_data_lbl("xba_dfk_", st);
-        let lbl = head(lp);
-        let st1 = tail(lp);
-        let cm1 = {
-            let __th_1 = nth(2, st1);
-            let __th_2 = xa_cmod_emit_data(vec![50], __th_1);
-            let __th_3 = xa_cmod_emit_data(vec![0, lbl], __th_2);
-            xa_cmod_emit_data(vec![46, bits], __th_3)
-        };
-        let __th_1 = vec![nth(0, st1), nth(1, st1), cm1];
-        let __th_2 = xa_be_a64_emit(vec![sym("adr-lbl"), tmp, lbl], __th_1);
-        xa_be_a64_emit_load_off(sym("d"), freg, tmp, 0, 17, __th_2)
+        let hit = xa_be_a64_find_f64_pool_lbl(xa_cmod_xcmdata(nth(2, st)), bits, 512);
+        if (!hit.is_none()) {
+            let __th_1 = st;
+            let __th_2 = xa_be_a64_emit(vec![sym("adr-lbl"), tmp, hit], __th_1);
+            xa_be_a64_emit_load_off(sym("d"), freg, tmp, 0, 17, __th_2)
+        } else {
+            let lp = xa_be_a64_new_data_lbl("xba_dfk_", st);
+            let lbl = head(lp);
+            let st1 = tail(lp);
+            let cm1 = {
+                let __th_1 = nth(2, st1);
+                let __th_2 = xa_cmod_emit_data(vec![50], __th_1);
+                let __th_3 = xa_cmod_emit_data(vec![0, lbl], __th_2);
+                xa_cmod_emit_data(vec![46, bits], __th_3)
+            };
+            let __th_1 = vec![nth(0, st1), nth(1, st1), cm1];
+            let __th_2 = xa_be_a64_emit(vec![sym("adr-lbl"), tmp, lbl], __th_1);
+            xa_be_a64_emit_load_off(sym("d"), freg, tmp, 0, 17, __th_2)
+        }
     } else {
         let __th_1 = st;
         let __th_2 = xa_be_a64_emit_imm64(tmp, bits, __th_1);
