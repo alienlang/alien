@@ -4937,6 +4937,8 @@ xa_air_ra_bench_suite() ->
     FastAeChkA64 = al_nth(2, Fae),
     CeArOk = xa_air_ra_bs_catch_arena_snap(Tx64, Ta64),
     RematOk = xa_air_ra_bs_remat(Tx64, Ta64),
+    RematF64Ok = xa_air_ra_bs_remat_f64(Tx64, Ta64),
+    LoopCoOk = xa_air_ra_bs_loop_coalesce(Tx64, Ta64),
     [
         case al_truthy(Pc1) of
             true ->
@@ -4988,19 +4990,27 @@ xa_air_ra_bench_suite() ->
                                                                                                                                                                                                     true ->
                                                                                                                                                                                                         case al_truthy(RematOk) of
                                                                                                                                                                                                             true ->
-                                                                                                                                                                                                                case al_truthy(xa_air_ra_spill_homes_test()) of
+                                                                                                                                                                                                                case al_truthy(RematF64Ok) of
                                                                                                                                                                                                                     true ->
-                                                                                                                                                                                                                        case al_truthy(xa_air_ra_compact_crossing_test(Tx64)) of
+                                                                                                                                                                                                                        case al_truthy(LoopCoOk) of
                                                                                                                                                                                                                             true ->
-                                                                                                                                                                                                                                case al_truthy(xa_air_ra_compact_crossing_test(Ta64)) of
+                                                                                                                                                                                                                                case al_truthy(xa_air_ra_spill_homes_test()) of
                                                                                                                                                                                                                                     true ->
-                                                                                                                                                                                                                                        case al_null(al_nth(0, NegChk)) of
+                                                                                                                                                                                                                                        case al_truthy(xa_air_ra_compact_crossing_test(Tx64)) of
                                                                                                                                                                                                                                             true ->
-                                                                                                                                                                                                                                                case al_truthy(al_nth(0, BStressX64)) of
+                                                                                                                                                                                                                                                case al_truthy(xa_air_ra_compact_crossing_test(Ta64)) of
                                                                                                                                                                                                                                                     true ->
-                                                                                                                                                                                                                                                        case al_truthy(al_nth(1, BStressX64)) of
+                                                                                                                                                                                                                                                        case al_null(al_nth(0, NegChk)) of
                                                                                                                                                                                                                                                             true ->
-                                                                                                                                                                                                                                                                case al_truthy(al_nth(0, BStressA64)) of true -> al_nth(1, BStressA64); false -> nil end;
+                                                                                                                                                                                                                                                                case al_truthy(al_nth(0, BStressX64)) of
+                                                                                                                                                                                                                                                                    true ->
+                                                                                                                                                                                                                                                                        case al_truthy(al_nth(1, BStressX64)) of
+                                                                                                                                                                                                                                                                            true ->
+                                                                                                                                                                                                                                                                                case al_truthy(al_nth(0, BStressA64)) of true -> al_nth(1, BStressA64); false -> nil end;
+                                                                                                                                                                                                                                                                            false -> nil
+                                                                                                                                                                                                                                                                        end;
+                                                                                                                                                                                                                                                                    false -> nil
+                                                                                                                                                                                                                                                                end;
                                                                                                                                                                                                                                                             false -> nil
                                                                                                                                                                                                                                                         end;
                                                                                                                                                                                                                                                     false -> nil
@@ -5080,6 +5090,8 @@ xa_air_ra_bench_suite() ->
         ['fast-ae', FastAeOk, FastAeChkX64, FastAeChkA64],
         ['catch-arena-snap', CeArOk],
         [remat, RematOk],
+        ['remat-f64', RematF64Ok],
+        ['loop-coalesce', LoopCoOk],
         ['neg-caught', al_null(al_nth(0, NegChk))],
         ['stress-x64', BStressX64],
         ['stress-a64', BStressA64]
