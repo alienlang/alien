@@ -9923,7 +9923,19 @@ func xaAcrRtSchedDimgStore() any {
 					},
 					[]any{
 						alSym("if"),
-						[]any{alSym("!="), alSym("q"), 0},
+						[]any{
+							alSym("and"),
+							[]any{alSym("!="), alSym("q"), 0},
+							[]any{
+								alSym("=="),
+								[]any{
+									alSym("shr"),
+									[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("blk")}, 56},
+									40,
+								},
+								0,
+							},
+						},
 						[]any{
 							alSym("call-void"),
 							"rt_acr_dimg_learn",

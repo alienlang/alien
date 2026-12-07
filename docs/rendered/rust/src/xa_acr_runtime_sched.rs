@@ -7824,7 +7824,15 @@ fn xa_acr_rt_sched_dimg_store() -> Val {
                     ],
                     vec![
                         sym("if"),
-                        vec![sym("!="), sym("q"), 0],
+                        vec![
+                            sym("and"),
+                            vec![sym("!="), sym("q"), 0],
+                            vec![
+                                sym("=="),
+                                vec![sym("shr"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("blk")], 56], 40],
+                                0
+                            ]
+                        ],
                         vec![
                             sym("call-void"),
                             "rt_acr_dimg_learn",

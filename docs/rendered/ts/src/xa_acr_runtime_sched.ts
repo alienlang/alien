@@ -6946,7 +6946,11 @@ function xaAcrRtSchedDimgStore(): unknown {
           ],
           [
             sym("if"),
-            [sym("!="), sym("q"), 0n],
+            [
+              sym("and"),
+              [sym("!="), sym("q"), 0n],
+              [sym("=="), [sym("shr"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("blk")], 56n], 40n], 0n]
+            ],
             [
               sym("call-void"),
               "rt_acr_dimg_learn",
