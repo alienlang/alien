@@ -527,7 +527,7 @@
       (let ((e1 (if (opt opts 'graphs t) (capture-all! sess e0 (get e0 'buckets) 'graphs) e0)))
         (if (and lora (opt opts 'graphs t)) (put (capture-all! sess (put e1 'lora-cap t) (get e1 'buckets) 'lgraphs) 'lora-cap nil) e1))))
 
-;; Dequantizes every layer's four W4T projections to bf16 [N, K] once (the weights of the llama3_serve prefill path):
+  ;; Dequantizes every layer's four W4T projections to bf16 [N, K] once (the weights of the llama3_serve prefill path):
   ;; per layer (qkv o gate-up down).
   (def- dense-weights! ((sess rt/RtSession) (c any) (ls (list any)) (acc (list any))) -> (list any) (!io !net !try)
     (if (null ls)
