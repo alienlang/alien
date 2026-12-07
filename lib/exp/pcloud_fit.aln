@@ -36,17 +36,21 @@
   (def- xyz-put ((a !f64-vec) (j i64) (x f64) (y f64) (z f64)) -> !f64-vec
     (put (put (put a j x) (fx+ j 1) y) (fx+ j 2) z))
 
+  ;; Maps an ordinal or a packed neighbor hit to its XYZ base offset (a macro, so the per-neighbor PCA loops make
+  ;; no call; h and base must be symbols and i a cheap pure expression).
+  (defmacro offset-m (h base i)
+    `(if (fx= (len ,h) 0) (fx* ,i 3)
+       (let ((id# (f64->int (v ,h (fx+ ,base (fx+ (fx* ,i 2) 1)))))) (if (fixnump id#) (fx* id# 3) 0))))
+
   ;; Maps an ordinal or a packed neighbor hit to its XYZ base offset.
-  (def- offset ((h f64-vec) (base i64) (i i64)) -> i64
-    (if (fx= (len h) 0) (fx* i 3)
-      (let ((id (f64->int (v h (fx+ base (fx+ (fx* i 2) 1)))))) (if (fixnump id) (fx* id 3) 0))))
+  (def- offset ((h f64-vec) (base i64) (i i64)) -> i64 (offset-m h base i))
 
   ;; Accumulates the centroid relative to an anchor point to reduce cancellation.
   (def- mean ((p f64-vec) (h f64-vec) (base i64) (anchor i64) (i i64) (n i64) (x f64) (y f64) (z f64))
     -> (values f64 f64 f64)
     (if (fx= i n) (values (f64+ (v p anchor) (f64/ x (f64 n)))
       (f64+ (v p (fx+ anchor 1)) (f64/ y (f64 n))) (f64+ (v p (fx+ anchor 2)) (f64/ z (f64 n))))
-      (let ((j (offset h base i)))
+      (let ((j (offset-m h base i)))
         (mean p h base anchor (fx+ i 1) n (f64+ x (f64- (v p j) (v p anchor)))
           (f64+ y (f64- (v p (fx+ j 1)) (v p (fx+ anchor 1))))
           (f64+ z (f64- (v p (fx+ j 2)) (v p (fx+ anchor 2))))))))
@@ -54,14 +58,15 @@
   ;; Bounds centered neighbor coordinates before covariance accumulation.
   (def- span ((p f64-vec) (h f64-vec) (base i64) (i i64) (n i64) (x f64) (y f64) (z f64) (mx f64)) -> f64
     (if (fx= i n) (if (f64> mx 0.0) mx 1.0)
-      (let* ((j (offset h base i)) (d (max3 (f64- (v p j) x) (f64- (v p (fx+ j 1)) y) (f64- (v p (fx+ j 2)) z))))
+      (let* ((j (offset-m h base i)) (d (max3 (f64- (v p j) x) (f64- (v p (fx+ j 1)) y) (f64- (v p (fx+ j 2)) z))))
         (span p h base (fx+ i 1) n x y z (if (f64> d mx) d mx)))))
 
-  ;; Forms symmetric covariance in six accumulators in dimensionless coordinates.
+  ;; Forms symmetric covariance in six accumulators in dimensionless coordinates (packed row-major, no boxing).
   (def- cov ((p f64-vec) (h f64-vec) (base i64) (i i64) (n i64) (x f64) (y f64) (z f64) (s f64)
              (xx f64) (xy f64) (xz f64) (yy f64) (yz f64) (zz f64)) -> f64-vec
-    (if (fx= i n) (f64-vec-from-list (list xx xy xz xy yy yz xz yz zz))
-      (let* ((j (offset h base i)) (a (f64/ (f64- (v p j) x) s)) (b (f64/ (f64- (v p (fx+ j 1)) y) s))
+    (if (fx= i n)
+      (put (put (put (put (put (put (put (put (put (f64-vec-make 9 0.0) 0 xx) 1 xy) 2 xz) 3 xy) 4 yy) 5 yz) 6 xz) 7 yz) 8 zz)
+      (let* ((j (offset-m h base i)) (a (f64/ (f64- (v p j) x) s)) (b (f64/ (f64- (v p (fx+ j 1)) y) s))
              (c (f64/ (f64- (v p (fx+ j 2)) z) s)))
         (cov p h base (fx+ i 1) n x y z s (f64+ xx (sq a)) (f64+ xy (f64* a b)) (f64+ xz (f64* a c))
           (f64+ yy (sq b)) (f64+ yz (f64* b c)) (f64+ zz (sq c))))))
