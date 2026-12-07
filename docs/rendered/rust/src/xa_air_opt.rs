@@ -3410,14 +3410,19 @@ pub fn xa_air_opt_l_fminmax_fn(fn_: Val) -> Val {
     }
 }
 
-/// Increments predecessor counts in `pm` for every `blk-ref` or `sw-arm` operand in `args`.
+/// Counts incoming edges into `pm` for every `blk-ref` operand in `args`, including the target each `sw-arm` wraps.
 pub fn xa_air_opt_l_dp_count_ops(args: Val, blkidx: Val, pm: Val) -> Val {
     if (!pairp(args)) {
         pm
     } else {
         let o = head(args);
         let tag = xa_air_v_op_tag(o);
-        let tname = (if al_eq(tag, sym("blk-ref")) { xa_air_v_op_arg1(o) } else { (if al_eq(tag, sym("sw-arm")) { xa_air_v_op_arg2(o) } else { None }) });
+        let bref = (if al_eq(tag, sym("sw-arm")) { xa_air_v_op_arg2(o) } else { o });
+        let tname = if (pairp(bref) && al_eq(xa_air_v_op_tag(bref), sym("blk-ref"))) {
+            xa_air_v_op_arg1(bref)
+        } else {
+            None
+        };
         let tid = (if tname.is_none() { None } else { blkidx.get(tname) });
         xa_air_opt_l_dp_count_ops(tail(args), blkidx, if tid.is_none() {
             pm
