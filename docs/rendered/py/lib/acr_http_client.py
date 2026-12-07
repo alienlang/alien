@@ -1,6 +1,7 @@
-# [Alien pure view (python) | 7 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 19 fns, 0 structs | 11 effectful]
 from __future__ import annotations
 from typing import Annotated, Any
+def map_put(m, k, v): return {**m, k: v}
 def cons(a, b): return (a, b)
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -38,11 +39,14 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_map_get_or(m, k, d):  # preserves nil values when key is present
+    if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
+    return m[k] if k in m else d
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # module acr_http_client
 
-# export: httpclientresp, format-http-request-wire, read-http-response-loop, http-request-impl, tls-read-http-response-loop, https-fetch-pinned-impl
+# export: httpclientresp, format-http-request-wire, read-http-response-loop, read-http-response-cap, http-request-impl, tls-read-http-response-loop, tls-read-http-response-cap, https-fetch-pinned-impl, https-fetch-dial-impl, tls-connect-safe, http-ipv4-literal-p, http-authority-split
 
 import acr_net as net
 
@@ -88,10 +92,16 @@ def acr_http_client__format_http_request_wire[K, U](host: str, port: int, method
     parts = (cons(req_body, cons("\r\n", h4)) if (al_len(req_body) > 0) else cons("\r\n", h4))
     return bytes_concat(reverse(parts))
 
-# Reads and parses an HTTP/1.1 response from connected socket fd, skipping bounded 1xx interim
-# responses (other than 101 Switching Protocols) per RFC 9110/9112 before parsing the final response.
+# read-http-response-cap with the default 16 MiB response body bound.
 # !caps: !io
 def acr_http_client__read_http_response_loop(fd: int, buf: str, method: str, timeout_ms: int, rem_1xx: int) -> tuple[AcrHttpClient__HttpClientResp | None, bool]:
+    return acr_http_client__read_http_response_cap(fd, buf, method, timeout_ms, rem_1xx, 16777216)
+
+# Reads and parses an HTTP/1.1 response from connected socket fd, skipping bounded 1xx interim
+# responses (other than 101 Switching Protocols) per RFC 9110/9112 before parsing the final response;
+# a body (declared or read) over max-body fails the read.
+# !caps: !io
+def acr_http_client__read_http_response_cap(fd: int, buf: str, method: str, timeout_ms: int, rem_1xx: int, max_body: int) -> tuple[AcrHttpClient__HttpClientResp | None, bool]:
     hr = read_header_block(fd, buf, 65536, timeout_ms, 0)
     if (not al_eq(al_at(hr, 0), sym("ok"))):
         return cons(None, None)
@@ -141,7 +151,7 @@ def acr_http_client__read_http_response_loop(fd: int, buf: str, method: str, tim
                 if (rem_1xx <= 0):
                     return cons(None, None)
                 else:
-                    return acr_http_client__read_http_response_loop(fd, rest0, method, timeout_ms, al_wrap((rem_1xx - 1)))
+                    return acr_http_client__read_http_response_cap(fd, rest0, method, timeout_ms, al_wrap((rem_1xx - 1)), max_body)
             elif al_truthy(no_body):
                 return cons(
                     {
@@ -159,14 +169,14 @@ def acr_http_client__read_http_response_loop(fd: int, buf: str, method: str, tim
                 cl0 = (headers.get("content-length") if al_truthy(has_cl) else "")
                 cl = (http_parse_nonneg_int(cl0) if (al_truthy(has_cl) and stringp(cl0)) else -1)
                 br = ((
-                    http_read_chunked(fd, rest0, 16777216, timeout_ms)
+                    http_read_chunked(fd, rest0, max_body, timeout_ms)
                     if al_equal(http_ascii_lower(http_trim_ows(te)), "chunked")
                     else [sym("err"), "unsupported transfer encoding", ""]
                 ) if al_truthy(has_te) else ((
                     http_read_exact_body(fd, rest0, cl, timeout_ms)
-                    if ((cl >= 0) and (cl <= 16777216))
+                    if ((cl >= 0) and (cl <= max_body))
                     else [sym("err"), "invalid content length", ""]
-                ) if al_truthy(has_cl) else (read_until_eof_loop(fd, 16777216, timeout_ms, al_len(rest0), [rest0]) if (al_len(rest0) > 0) else read_until_eof_loop(fd, 16777216, timeout_ms, 0, None))))
+                ) if al_truthy(has_cl) else (read_until_eof_loop(fd, max_body, timeout_ms, al_len(rest0), [rest0]) if (al_len(rest0) > 0) else read_until_eof_loop(fd, max_body, timeout_ms, 0, None))))
                 if (not al_eq(al_at(br, 0), sym("ok"))):
                     return cons(None, None)
                 else:
@@ -229,11 +239,16 @@ def acr_http_client__acr_http_send_request[K, U](host: str, port: int, method: s
             net.acr_tcp_close(fd)
             return resp
 
-# Reads and parses an HTTP/1.1 response over TLS 1.3, skipping bounded 1xx interim responses
-# (other than 101 Switching Protocols) per RFC 9110/9112. Returns #('ok resp next-buf conn1)
-# or #('err nil "" conn1).
+# tls-read-http-response-cap with the default 16 MiB response body bound.
 # !caps: !io
 def acr_http_client__tls_read_http_response_loop(conn: tls.Tlsconnection, buf: str, method: str, timeout_ms: int, rem_1xx: int) -> tuple[str, AcrHttpClient__HttpClientResp | None, str, tls.Tlsconnection]:
+    return acr_http_client__tls_read_http_response_cap(conn, buf, method, timeout_ms, rem_1xx, 16777216)
+
+# Reads and parses an HTTP/1.1 response over TLS 1.3, skipping bounded 1xx interim responses
+# (other than 101 Switching Protocols) per RFC 9110/9112; a body over max-body fails the read.
+# Returns #('ok resp next-buf conn1) or #('err nil "" conn1).
+# !caps: !io
+def acr_http_client__tls_read_http_response_cap(conn: tls.Tlsconnection, buf: str, method: str, timeout_ms: int, rem_1xx: int, max_body: int) -> tuple[str, AcrHttpClient__HttpClientResp | None, str, tls.Tlsconnection]:
     __xar_m = tls_read_header_block(conn, buf, 65536, timeout_ms, 0)
     if False:
         return [sym("err"), None, "", c1]
@@ -281,7 +296,7 @@ def acr_http_client__tls_read_http_response_loop(conn: tls.Tlsconnection, buf: s
                 if (rem_1xx <= 0):
                     return [sym("err"), None, "", c1]
                 else:
-                    return acr_http_client__tls_read_http_response_loop(c1, rest0, method, timeout_ms, al_wrap((rem_1xx - 1)))
+                    return acr_http_client__tls_read_http_response_cap(c1, rest0, method, timeout_ms, al_wrap((rem_1xx - 1)), max_body)
             elif al_truthy(no_body):
                 return [
                     sym("ok"),
@@ -301,7 +316,7 @@ def acr_http_client__tls_read_http_response_loop(conn: tls.Tlsconnection, buf: s
                 if (not al_equal(http_ascii_lower(http_trim_ows(te)), "chunked")):
                     return [sym("err"), None, "", c1]
                 else:
-                    __xar_m_2 = tls_read_chunked_loop(c1, rest0, 16777216, timeout_ms, 0, None)
+                    __xar_m_2 = tls_read_chunked_loop(c1, rest0, max_body, timeout_ms, 0, None)
                     if False:
                         return [sym("err"), None, "", c2]
                     elif False:
@@ -324,7 +339,7 @@ def acr_http_client__tls_read_http_response_loop(conn: tls.Tlsconnection, buf: s
             elif al_truthy(has_cl):
                 cl0 = headers.get("content-length")
                 cl = (http_parse_nonneg_int(cl0) if stringp(cl0) else -1)
-                if ((cl < 0) or (cl > 16777216)):
+                if ((cl < 0) or (cl > max_body)):
                     return [sym("err"), None, "", c1]
                 else:
                     __xar_m_2 = tls_read_exact_body(c1, rest0, cl, timeout_ms)
@@ -349,9 +364,9 @@ def acr_http_client__tls_read_http_response_loop(conn: tls.Tlsconnection, buf: s
                         return None
             else:
                 br = (
-                    tls_read_until_eof_loop(c1, 16777216, timeout_ms, al_len(rest0), [rest0])
+                    tls_read_until_eof_loop(c1, max_body, timeout_ms, al_len(rest0), [rest0])
                     if (al_len(rest0) > 0)
-                    else tls_read_until_eof_loop(c1, 16777216, timeout_ms, 0, None)
+                    else tls_read_until_eof_loop(c1, max_body, timeout_ms, 0, None)
                 )
                 __xar_m_2 = br
                 if False:
@@ -376,13 +391,148 @@ def acr_http_client__tls_read_http_response_loop(conn: tls.Tlsconnection, buf: s
     else:
         return None
 
+# Decimal value of s[i, hi), or -1 when any byte is not an ASCII digit.
+# local
+def acr_http_client__dec_val(s: str, i: int, hi: int, acc: int) -> int:
+    if (i >= hi):
+        return acc
+    elif ((al_at(s, i) < 48) or (al_at(s, i) > 57)):
+        return -1
+    else:
+        return acr_http_client__dec_val(s, al_wrap((i + 1)), hi, al_wrap((al_wrap((acc * 10)) + al_wrap((al_at(s, i) - 48)))))
+
+# True when s[lo, hi) is a canonical decimal (1-5 digits, no leading zero) within [min-v, max-v].
+# local
+def acr_http_client__dec_ok_p(s: str, lo: int, hi: int, min_v: int, max_v: int) -> bool:
+    n = al_wrap((hi - lo))
+    return (
+        (
+            (
+                (
+                    lambda v:
+                        (al_bool((v >= min_v)) and al_bool((v <= max_v)))
+                )(acr_http_client__dec_val(s, lo, hi, 0))
+                if (al_num_eq(n, 1) or (not al_num_eq(al_at(s, lo), 48)))
+                else None
+            )
+            if (n <= 5)
+            else None
+        )
+        if (n > 0)
+        else None
+    )
+
+# True when ip[i..] completes a canonical IPv4 dotted quad.
+# local
+def acr_http_client__ipv4_octets_p(ip: str, i: int, n: int, parts: int) -> bool:
+    d = bytes_find_byte(ip, i, 46)
+    e = (n if (d < 0) else d)
+    if (not al_truthy(acr_http_client__dec_ok_p(ip, i, e, 0, 255))):
+        return None
+    elif (d < 0):
+        return al_bool(al_num_eq(parts, 3))
+    else:
+        return (
+            acr_http_client__ipv4_octets_p(ip, al_wrap((d + 1)), n, al_wrap((parts + 1)))
+            if (parts < 3)
+            else None
+        )
+
+# True when ip is a canonical IPv4 dotted quad (no leading zeros), the only literal ACR TCP and TLS dial verbatim.
+def acr_http_client__http_ipv4_literal_p(ip: str) -> bool:
+    return (acr_http_client__ipv4_octets_p(ip, 0, al_len(ip), 0) if (al_len(ip) <= 15) else None)
+
+# True when every byte of s[i, hi) is an ASCII letter, digit or '.', plus '-'/'_' (reg-name) or ':' (v6).
+# local
+def acr_http_client__host_chars_p(s: str, i: int, hi: int, v6: bool) -> bool:
+    if (i >= hi):
+        return True
+    else:
+        c = al_at(s, i)
+        return (
+            acr_http_client__host_chars_p(s, al_wrap((i + 1)), hi, v6)
+            if al_truthy((
+                True
+                if ((c >= 48) and (c <= 57))
+                else (
+                    True
+                    if ((c >= 97) and (c <= 122))
+                    else (
+                        True
+                        if ((c >= 65) and (c <= 90))
+                        else (
+                            True
+                            if al_num_eq(c, 46)
+                            else (
+                                al_bool(al_num_eq(c, 58))
+                                if al_truthy(v6)
+                                else (al_bool(al_num_eq(c, 45)) or al_bool(al_num_eq(c, 95)))
+                            )
+                        )
+                    )
+                )
+            ))
+            else None
+        )
+
+# Split a "host[:port]" or "[v6][:port]" authority into (host . port) with brackets stripped and port 0 when
+# absent; host is "" when the authority is invalid (CTL, space, userinfo, path, bad port, or over 262 bytes).
+def acr_http_client__http_authority_split(a: str) -> tuple[str, int]:
+    n = al_len(a)
+    if (al_num_eq(n, 0) or (n > 262)):
+        return cons("", 0)
+    elif al_num_eq(al_at(a, 0), 91):
+        rb = bytes_find_byte(a, 0, 93)
+        if (not ((rb > 1) and al_truthy(acr_http_client__host_chars_p(a, 1, rb, True)))):
+            return cons("", 0)
+        elif al_num_eq(al_wrap((rb + 1)), n):
+            return cons(al_sub(a, 1, rb), 0)
+        elif (al_num_eq(al_at(a, al_wrap((rb + 1))), 58) and
+            al_truthy(acr_http_client__dec_ok_p(a, al_wrap((rb + 2)), n, 1, 65535))):
+            return cons(al_sub(a, 1, rb), acr_http_client__dec_val(a, al_wrap((rb + 2)), n, 0))
+        else:
+            return cons("", 0)
+    else:
+        c = bytes_find_byte(a, 0, 58)
+        if (c < 0):
+            return cons((a if al_truthy(acr_http_client__host_chars_p(a, 0, n, None)) else ""), 0)
+        elif ((c > 0) and
+            al_truthy(acr_http_client__host_chars_p(a, 0, c, None)) and
+            al_truthy(acr_http_client__dec_ok_p(a, al_wrap((c + 1)), n, 1, 65535))):
+            return cons(al_sub(a, 0, c), acr_http_client__dec_val(a, al_wrap((c + 1)), n, 0))
+        else:
+            return cons("", 0)
+
+# Write one request on an established TLS connection, read the response and close the connection.
+# local
+# !caps: !io
+def acr_http_client__tls_exchange_once[K, U](conn: tls.Tlsconnection, host: str, port: int, method: str, req_path: str, headers: dict[K, U] | None, body: str, timeout_ms: int) -> AcrHttpClient__HttpClientResp | None:
+    wire = acr_http_client__format_http_request_wire(host, port, method, req_path, headers, body, None)
+    c2 = tls.acr_tls_write(conn, wire)
+    if (c2 is None):
+        return None
+    else:
+        rr = acr_http_client__tls_read_http_response_loop(c2, "", method, timeout_ms, 16)
+        tls.acr_tls_close(al_at(rr, 3))
+        if al_eq(al_at(rr, 0), sym("ok")):
+            return al_at(rr, 1)
+        else:
+            return None
+
+# True when method and request target are valid for one HTTP/1.1 request line.
+# local
+def acr_http_client__request_target_ok_p(method: str, req_path: str) -> bool:
+    return (
+        (wire_atom_p(req_path) if al_truthy(http_token_range_p(method, 0, al_len(method))) else None)
+        if stringp(method)
+        else None
+    )
+
 # Internal implementation of acr-https-fetch-pinned returning (? HttpClientResp).
 # !caps: (!io !fs-ro)
 def acr_http_client__https_fetch_pinned_impl[K, U](host: str, port: int, method: str, path: str, headers: dict[K, U] | None, body: str, expected_pub: str, timeout_ms: int) -> AcrHttpClient__HttpClientResp | None:
     req_path = (path if (stringp(path) and (al_len(path) > 0)) else "/")
-    if (not (stringp(method) and
-        al_truthy(http_token_range_p(method, 0, al_len(method))) and
-        al_truthy(wire_atom_p(req_path)) and
+    if (not (al_truthy(acr_http_client__request_target_ok_p(method, req_path)) and
         al_truthy(wire_atom_p(host)) and
         al_num_eq(al_len(expected_pub), 32))):
         return None
@@ -391,15 +541,40 @@ def acr_http_client__https_fetch_pinned_impl[K, U](host: str, port: int, method:
         if (conn is None):
             return None
         else:
-            wire = acr_http_client__format_http_request_wire(host, port, method, req_path, headers, body, None)
-            c2 = tls.acr_tls_write(conn, wire)
-            if (c2 is None):
-                return None
-            else:
-                rr = acr_http_client__tls_read_http_response_loop(c2, "", method, timeout_ms, 16)
-                tls.acr_tls_close(al_at(rr, 3))
-                if al_eq(al_at(rr, 0), sym("ok")):
-                    return al_at(rr, 1)
-                else:
-                    return None
+            return acr_http_client__tls_exchange_once(conn, host, port, method, req_path, headers, body, timeout_ms)
+
+# Fail-closed acr-tls-connect-opts: a CA or client identity load that throws (non-PEM string read as a path,
+# NUL byte, missing or unreadable file) yields nil before any socket is opened instead of unwinding the caller.
+# !caps: (!io !fs-ro !try)
+def acr_http_client__tls_connect_safe(host: str, port: int, sni: str, opts: dict[str, str]) -> tls.Tlsconnection | None:
+    r = xa_try((lambda : tls.acr_tls_connect_opts(host, port, sni, opts)))
+    if (vecp(r) and al_eq(al_at(r, 0), sym("ok"))):
+        return al_at(r, 1)
+    else:
+        return None
+
+# One-shot DNS-rebind-safe HTTPS: dials the canonical IPv4 dial-ip verbatim while sending the non-empty DNS name
+# sni as TLS server name (and as the default Host). tls-opts are acr-tls-connect-opts options that must carry a
+# 32-byte 'pin or a 'ca-pem (checked against sni) and never 'insecure-skip-verify; returns nil (never throws) on
+# bad input before connecting, on an unloadable 'ca-pem or client identity, or on any TLS/HTTP failure.
+# !caps: (!io !fs-ro !try)
+def acr_http_client__https_fetch_dial_impl[K, U](dial_ip: str, port: int, sni: str, method: str, path: str, headers: dict[K, U] | None, body: str, tls_opts: dict[str, str], timeout_ms: int) -> AcrHttpClient__HttpClientResp | None:
+    req_path = (path if (stringp(path) and (al_len(path) > 0)) else "/")
+    pin = al_map_get_or(tls_opts, sym("pin"), "")
+    if (not (al_truthy(acr_http_client__request_target_ok_p(method, req_path)) and
+        al_truthy(acr_http_client__http_ipv4_literal_p(dial_ip)) and
+        (port > 0) and
+        (port <= 65535) and
+        (al_len(sni) > 0) and
+        al_equal(acr_http_client__http_authority_split(sni), cons(sni, 0)) and
+        al_equal(al_map_get_or(tls_opts, sym("insecure-skip-verify"), "false"), "false") and
+        (al_num_eq(al_len(pin), 32) or
+            (al_equal(pin, "") and (al_len(al_map_get_or(tls_opts, sym("ca-pem"), "")) > 0))))):
+        return None
+    else:
+        conn = acr_http_client__tls_connect_safe(dial_ip, port, sni, map_put(tls_opts, sym("timeout-ms"), str(timeout_ms)))
+        if (conn is None):
+            return None
+        else:
+            return acr_http_client__tls_exchange_once(conn, sni, port, method, req_path, headers, body, timeout_ms)
 

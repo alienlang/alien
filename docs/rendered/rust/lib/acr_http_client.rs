@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 7 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 19 fns, 0 structs | 11 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -15,7 +15,7 @@ fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_http_client {
-    // export: httpclientresp, format-http-request-wire, read-http-response-loop, http-request-impl, tls-read-http-response-loop, https-fetch-pinned-impl
+    // export: httpclientresp, format-http-request-wire, read-http-response-loop, read-http-response-cap, http-request-impl, tls-read-http-response-loop, tls-read-http-response-cap, https-fetch-pinned-impl, https-fetch-dial-impl, tls-connect-safe, http-ipv4-literal-p, http-authority-split
 
     use acr_net as net;
 
@@ -67,10 +67,17 @@ pub mod acr_http_client {
         bytes_concat(reverse(parts))
     }
 
-    /// Reads and parses an HTTP/1.1 response from connected socket fd, skipping bounded 1xx interim
-    /// responses (other than 101 Switching Protocols) per RFC 9110/9112 before parsing the final response.
+    /// read-http-response-cap with the default 16 MiB response body bound.
     // !caps: !io
     pub fn read_http_response_loop(fd: i64, buf: String, method: String, timeout_ms: i64, rem_1xx: i64) -> (Option<HttpClientResp>, bool) {
+        read_http_response_cap(fd, buf, method, timeout_ms, rem_1xx, 16777216)
+    }
+
+    /// Reads and parses an HTTP/1.1 response from connected socket fd, skipping bounded 1xx interim
+    /// responses (other than 101 Switching Protocols) per RFC 9110/9112 before parsing the final response;
+    /// a body (declared or read) over max-body fails the read.
+    // !caps: !io
+    pub fn read_http_response_cap(fd: i64, buf: String, method: String, timeout_ms: i64, rem_1xx: i64, max_body: i64) -> (Option<HttpClientResp>, bool) {
         let hr = read_header_block(fd, buf, 65536, timeout_ms, 0);
         if (!(al_eq(al_at(hr, 0), sym("ok")))) {
             cons(None, None)
@@ -115,7 +122,7 @@ pub mod acr_http_client {
                     if (rem_1xx <= 0) {
                         cons(None, None)
                     } else {
-                        read_http_response_loop(fd, rest0, method, timeout_ms, al_wrap((rem_1xx - 1)))
+                        read_http_response_cap(fd, rest0, method, timeout_ms, al_wrap((rem_1xx - 1)), max_body)
                     }
                 } else if al_truthy(&(no_body)) {
                     cons(
@@ -134,14 +141,14 @@ pub mod acr_http_client {
                     let cl0 = (if al_truthy(&(has_cl)) { headers.get("content-length") } else { "" });
                     let cl = (if (al_truthy(&(has_cl)) && stringp(cl0)) { http_parse_nonneg_int(cl0) } else { -1 });
                     let br = (if al_truthy(&(has_te)) { if (http_ascii_lower(http_trim_ows(te)) == "chunked") {
-                        http_read_chunked(fd, rest0, 16777216, timeout_ms)
+                        http_read_chunked(fd, rest0, max_body, timeout_ms)
                     } else {
                         vec![sym("err"), "unsupported transfer encoding", ""]
-                    } } else { (if al_truthy(&(has_cl)) { if ((cl >= 0) && (cl <= 16777216)) {
+                    } } else { (if al_truthy(&(has_cl)) { if ((cl >= 0) && (cl <= max_body)) {
                         http_read_exact_body(fd, rest0, cl, timeout_ms)
                     } else {
                         vec![sym("err"), "invalid content length", ""]
-                    } } else { (if (rest0.len() > 0) { read_until_eof_loop(fd, 16777216, timeout_ms, rest0.len(), vec![rest0]) } else { read_until_eof_loop(fd, 16777216, timeout_ms, 0, None) }) }) });
+                    } } else { (if (rest0.len() > 0) { read_until_eof_loop(fd, max_body, timeout_ms, rest0.len(), vec![rest0]) } else { read_until_eof_loop(fd, max_body, timeout_ms, 0, None) }) }) });
                     if (!(al_eq(al_at(br, 0), sym("ok")))) {
                         cons(None, None)
                     } else {
@@ -215,11 +222,17 @@ pub mod acr_http_client {
         }
     }
 
-    /// Reads and parses an HTTP/1.1 response over TLS 1.3, skipping bounded 1xx interim responses
-    /// (other than 101 Switching Protocols) per RFC 9110/9112. Returns #('ok resp next-buf conn1)
-    /// or #('err nil "" conn1).
+    /// tls-read-http-response-cap with the default 16 MiB response body bound.
     // !caps: !io
     pub fn tls_read_http_response_loop(conn: tls::Tlsconnection, buf: String, method: String, timeout_ms: i64, rem_1xx: i64) -> (Symbol, Option<HttpClientResp>, String, tls::Tlsconnection) {
+        tls_read_http_response_cap(conn, buf, method, timeout_ms, rem_1xx, 16777216)
+    }
+
+    /// Reads and parses an HTTP/1.1 response over TLS 1.3, skipping bounded 1xx interim responses
+    /// (other than 101 Switching Protocols) per RFC 9110/9112; a body over max-body fails the read.
+    /// Returns #('ok resp next-buf conn1) or #('err nil "" conn1).
+    // !caps: !io
+    pub fn tls_read_http_response_cap(conn: tls::Tlsconnection, buf: String, method: String, timeout_ms: i64, rem_1xx: i64, max_body: i64) -> (Symbol, Option<HttpClientResp>, String, tls::Tlsconnection) {
         let __xar_m = tls_read_header_block(conn, buf, 65536, timeout_ms, 0);
         if false {
             vec![sym("err"), None, "", c1]
@@ -262,7 +275,7 @@ pub mod acr_http_client {
                     if (rem_1xx <= 0) {
                         vec![sym("err"), None, "", c1]
                     } else {
-                        tls_read_http_response_loop(c1, rest0, method, timeout_ms, al_wrap((rem_1xx - 1)))
+                        tls_read_http_response_cap(c1, rest0, method, timeout_ms, al_wrap((rem_1xx - 1)), max_body)
                     }
                 } else if al_truthy(&(no_body)) {
                     vec![
@@ -283,7 +296,7 @@ pub mod acr_http_client {
                     if (!(http_ascii_lower(http_trim_ows(te)) == "chunked")) {
                         vec![sym("err"), None, "", c1]
                     } else {
-                        let __xar_m_2 = tls_read_chunked_loop(c1, rest0, 16777216, timeout_ms, 0, None);
+                        let __xar_m_2 = tls_read_chunked_loop(c1, rest0, max_body, timeout_ms, 0, None);
                         if false {
                             vec![sym("err"), None, "", c2]
                         } else if false {
@@ -308,7 +321,7 @@ pub mod acr_http_client {
                 } else if al_truthy(&(has_cl)) {
                     let cl0 = headers.get("content-length");
                     let cl = (if stringp(cl0) { http_parse_nonneg_int(cl0) } else { -1 });
-                    if ((cl < 0) || (cl > 16777216)) {
+                    if ((cl < 0) || (cl > max_body)) {
                         vec![sym("err"), None, "", c1]
                     } else {
                         let __xar_m_2 = tls_read_exact_body(c1, rest0, cl, timeout_ms);
@@ -335,9 +348,9 @@ pub mod acr_http_client {
                     }
                 } else {
                     let br = if (rest0.len() > 0) {
-                        tls_read_until_eof_loop(c1, 16777216, timeout_ms, rest0.len(), vec![rest0])
+                        tls_read_until_eof_loop(c1, max_body, timeout_ms, rest0.len(), vec![rest0])
                     } else {
-                        tls_read_until_eof_loop(c1, 16777216, timeout_ms, 0, None)
+                        tls_read_until_eof_loop(c1, max_body, timeout_ms, 0, None)
                     };
                     let __xar_m_2 = br;
                     if false {
@@ -367,13 +380,166 @@ pub mod acr_http_client {
         }
     }
 
+    /// Decimal value of s[i, hi), or -1 when any byte is not an ASCII digit.
+    // local
+    fn dec_val(s: String, i: i64, hi: i64, acc: i64) -> i64 {
+        if (i >= hi) {
+            acc
+        } else if ((al_at(s, i) < 48) || (al_at(s, i) > 57)) {
+            -1
+        } else {
+            dec_val(s, al_wrap((i + 1)), hi, al_wrap((al_wrap((acc * 10)) + al_wrap((al_at(s, i) - 48)))))
+        }
+    }
+
+    /// True when s[lo, hi) is a canonical decimal (1-5 digits, no leading zero) within [min-v, max-v].
+    // local
+    fn dec_ok_p(s: String, lo: i64, hi: i64, min_v: i64, max_v: i64) -> bool {
+        let n = al_wrap((hi - lo));
+        if (n > 0) {
+            if (n <= 5) {
+                if ((n == 1) || (!(al_at(s, lo) == 48))) {
+                    {
+                        let v = dec_val(s, lo, hi, 0);
+                        ((v >= min_v) && (v <= max_v))
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    /// True when ip[i..] completes a canonical IPv4 dotted quad.
+    // local
+    fn ipv4_octets_p(ip: String, i: i64, n: i64, parts: i64) -> bool {
+        let d = bytes_find_byte(ip, i, 46);
+        let e = (if (d < 0) { n } else { d });
+        if (!(al_truthy(&(dec_ok_p(ip, i, e, 0, 255))))) {
+            None
+        } else if (d < 0) {
+            (parts == 3)
+        } else {
+            (if (parts < 3) { ipv4_octets_p(ip, al_wrap((d + 1)), n, al_wrap((parts + 1))) } else { None })
+        }
+    }
+
+    /// True when ip is a canonical IPv4 dotted quad (no leading zeros), the only literal ACR TCP and TLS dial verbatim.
+    pub fn http_ipv4_literal_p(ip: String) -> bool {
+        (if (ip.len() <= 15) { ipv4_octets_p(ip, 0, ip.len(), 0) } else { None })
+    }
+
+    /// True when every byte of s[i, hi) is an ASCII letter, digit or '.', plus '-'/'_' (reg-name) or ':' (v6).
+    // local
+    fn host_chars_p(s: String, i: i64, hi: i64, v6: bool) -> bool {
+        if (i >= hi) {
+            true
+        } else {
+            let c = al_at(s, i);
+            if al_truthy(&(if ((c >= 48) && (c <= 57)) {
+                    true
+                } else {
+                    if ((c >= 97) && (c <= 122)) {
+                        true
+                    } else {
+                        if ((c >= 65) && (c <= 90)) {
+                            true
+                        } else {
+                            if (c == 46) {
+                                true
+                            } else {
+                                (if al_truthy(&(v6)) { (c == 58) } else { ((c == 45) || (c == 95)) })
+                            }
+                        }
+                    }
+                })) {
+                host_chars_p(s, al_wrap((i + 1)), hi, v6)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Split a "host[:port]" or "[v6][:port]" authority into (host . port) with brackets stripped and port 0 when
+    /// absent; host is "" when the authority is invalid (CTL, space, userinfo, path, bad port, or over 262 bytes).
+    pub fn http_authority_split(a: String) -> (String, i64) {
+        let n = a.len();
+        if ((n == 0) || (n > 262)) {
+            cons("", 0)
+        } else if (al_at(a, 0) == 91) {
+            let rb = bytes_find_byte(a, 0, 93);
+            if (!((rb > 1) && al_truthy(&(host_chars_p(a, 1, rb, true))))) {
+                cons("", 0)
+            } else if (al_wrap((rb + 1)) == n) {
+                cons((&a[1..rb] /* approximate: byte-string sub, panics off a UTF-8 boundary */), 0)
+            } else if ((al_at(a, al_wrap((rb + 1))) == 58) &&
+                al_truthy(&(dec_ok_p(a, al_wrap((rb + 2)), n, 1, 65535)))) {
+                cons(
+                    (&a[1..rb] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                    dec_val(a, al_wrap((rb + 2)), n, 0)
+                )
+            } else {
+                cons("", 0)
+            }
+        } else {
+            let c = bytes_find_byte(a, 0, 58);
+            if (c < 0) {
+                cons((if al_truthy(&(host_chars_p(a, 0, n, None))) { a } else { "" }), 0)
+            } else if ((c > 0) &&
+                al_truthy(&(host_chars_p(a, 0, c, None))) &&
+                al_truthy(&(dec_ok_p(a, al_wrap((c + 1)), n, 1, 65535)))) {
+                cons(
+                    (&a[0..c] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                    dec_val(a, al_wrap((c + 1)), n, 0)
+                )
+            } else {
+                cons("", 0)
+            }
+        }
+    }
+
+    /// Write one request on an established TLS connection, read the response and close the connection.
+    // local
+    // !caps: !io
+    fn tls_exchange_once<K, U>(conn: tls::Tlsconnection, host: String, port: i64, method: String, req_path: String, headers: Option<HashMap<K, U>>, body: String, timeout_ms: i64) -> Option<HttpClientResp> {
+        let wire = format_http_request_wire(host, port, method, req_path, headers, body, None);
+        let c2 = tls::acr_tls_write(conn, wire);
+        if c2.is_none() {
+            None
+        } else {
+            let rr = tls_read_http_response_loop(c2, "", method, timeout_ms, 16);
+            tls::acr_tls_close(al_at(rr, 3));
+            if al_eq(al_at(rr, 0), sym("ok")) {
+                al_at(rr, 1)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// True when method and request target are valid for one HTTP/1.1 request line.
+    // local
+    fn request_target_ok_p(method: String, req_path: String) -> bool {
+        if stringp(method) {
+            if al_truthy(&(http_token_range_p(method, 0, method.len()))) {
+                wire_atom_p(req_path)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
     /// Internal implementation of acr-https-fetch-pinned returning (? HttpClientResp).
     // !caps: (!io !fs-ro)
     pub fn https_fetch_pinned_impl<K, U>(host: String, port: i64, method: String, path: String, headers: Option<HashMap<K, U>>, body: String, expected_pub: String, timeout_ms: i64) -> Option<HttpClientResp> {
         let req_path = (if (stringp(path) && (path.len() > 0)) { path } else { "/" });
-        if (!(stringp(method) &&
-            al_truthy(&(http_token_range_p(method, 0, method.len()))) &&
-            al_truthy(&(wire_atom_p(req_path))) &&
+        if (!(al_truthy(&(request_target_ok_p(method, req_path))) &&
             al_truthy(&(wire_atom_p(host))) &&
             (expected_pub.len() == 32))) {
             None
@@ -382,19 +548,50 @@ pub mod acr_http_client {
             if conn.is_none() {
                 None
             } else {
-                let wire = format_http_request_wire(host, port, method, req_path, headers, body, None);
-                let c2 = tls::acr_tls_write(conn, wire);
-                if c2.is_none() {
-                    None
-                } else {
-                    let rr = tls_read_http_response_loop(c2, "", method, timeout_ms, 16);
-                    tls::acr_tls_close(al_at(rr, 3));
-                    if al_eq(al_at(rr, 0), sym("ok")) {
-                        al_at(rr, 1)
-                    } else {
-                        None
-                    }
-                }
+                tls_exchange_once(conn, host, port, method, req_path, headers, body, timeout_ms)
+            }
+        }
+    }
+
+    /// Fail-closed acr-tls-connect-opts: a CA or client identity load that throws (non-PEM string read as a path,
+    /// NUL byte, missing or unreadable file) yields nil before any socket is opened instead of unwinding the caller.
+    // !caps: (!io !fs-ro !try)
+    pub fn tls_connect_safe(host: String, port: i64, sni: String, opts: HashMap<Symbol, String>) -> Option<tls::Tlsconnection> {
+        let r = xa_try(
+            (|| -> Option<tls::Tlsconnection> {
+                tls::acr_tls_connect_opts(host, port, sni, opts)
+            })
+        );
+        if (vecp(r) && al_eq(al_at(r, 0), sym("ok"))) {
+            al_at(r, 1)
+        } else {
+            None
+        }
+    }
+
+    /// One-shot DNS-rebind-safe HTTPS: dials the canonical IPv4 dial-ip verbatim while sending the non-empty DNS name
+    /// sni as TLS server name (and as the default Host). tls-opts are acr-tls-connect-opts options that must carry a
+    /// 32-byte 'pin or a 'ca-pem (checked against sni) and never 'insecure-skip-verify; returns nil (never throws) on
+    /// bad input before connecting, on an unloadable 'ca-pem or client identity, or on any TLS/HTTP failure.
+    // !caps: (!io !fs-ro !try)
+    pub fn https_fetch_dial_impl<K, U>(dial_ip: String, port: i64, sni: String, method: String, path: String, headers: Option<HashMap<K, U>>, body: String, tls_opts: HashMap<Symbol, String>, timeout_ms: i64) -> Option<HttpClientResp> {
+        let req_path = (if (stringp(path) && (path.len() > 0)) { path } else { "/" });
+        let pin = al_map_get_or(tls_opts, sym("pin"), "");
+        if (!(al_truthy(&(request_target_ok_p(method, req_path))) &&
+            al_truthy(&(http_ipv4_literal_p(dial_ip))) &&
+            (port > 0) &&
+            (port <= 65535) &&
+            (sni.len() > 0) &&
+            (http_authority_split(sni) == cons(sni, 0)) &&
+            (al_map_get_or(tls_opts, sym("insecure-skip-verify"), "false") == "false") &&
+            ((pin.len() == 32) || ((pin == "") && ((al_map_get_or(tls_opts, sym("ca-pem"), "")).len() > 0))))) {
+            None
+        } else {
+            let conn = tls_connect_safe(dial_ip, port, sni, map_put(tls_opts, sym("timeout-ms"), timeout_ms.to_string()));
+            if conn.is_none() {
+                None
+            } else {
+                tls_exchange_once(conn, sni, port, method, req_path, headers, body, timeout_ms)
             }
         }
     }
