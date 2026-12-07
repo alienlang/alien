@@ -101,11 +101,12 @@ export namespace acr_raft {
     readonly alive: boolean;
   }
 
-  /** Typed result payload returned to a client for one correlated request reference. */
-  export type RaftResult = { tag: "ResBool"; ok: boolean } | { tag: "ResVal"; val: string | null } | { tag: "ResNotLeader"; hint: bigint } | { tag: "ResLeader"; leaderId: bigint } | { tag: "ResState"; st: RaftNodeState | null } | { tag: "ResVoters"; voters: readonly bigint[] } | { tag: "ResStats"; forwarded: bigint; dropped: bigint; duplicated: bigint; reordered: bigint };
+  /** Typed result payload for one correlated request (ResNotReady: a leader whose current-term no-op is uncommitted). */
+  export type RaftResult = { tag: "ResBool"; ok: boolean } | { tag: "ResVal"; val: string | null } | { tag: "ResNotLeader"; hint: bigint } | { tag: "ResNotReady" } | { tag: "ResLeader"; leaderId: bigint } | { tag: "ResState"; st: RaftNodeState | null } | { tag: "ResVoters"; voters: readonly bigint[] } | { tag: "ResStats"; forwarded: bigint; dropped: bigint; duplicated: bigint; reordered: bigint };
   export function ResBool(ok: boolean): RaftResult { return { tag: "ResBool", ok }; }
   export function ResVal(val: string | null): RaftResult { return { tag: "ResVal", val }; }
   export function ResNotLeader(hint: bigint): RaftResult { return { tag: "ResNotLeader", hint }; }
+  export function ResNotReady(): RaftResult { return { tag: "ResNotReady" }; }
   export function ResLeader(leaderId: bigint): RaftResult { return { tag: "ResLeader", leaderId }; }
   export function ResState(st: RaftNodeState | null): RaftResult { return { tag: "ResState", st }; }
   export function ResVoters(voters: readonly bigint[]): RaftResult { return { tag: "ResVoters", voters }; }
@@ -1901,7 +1902,7 @@ export namespace acr_raft {
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "ClientWrite")) {
         const cmd = __xar_m.cmd;
         if ((!al_truthy(raftReadReady(st)))) {
-          send(replyTo, RaftReply(ref, ResNotLeader(raftnodestateId(st))));
+          send(replyTo, RaftReply(ref, ResNotReady()));
           return rt;
         } else if (al_truthy(configCmdP(cmd))) {
           return handleConfigWrite(rt, replyTo, ref, cmd);
@@ -2950,8 +2951,8 @@ export namespace acr_raft {
   }
 
   /**
-   * Route one client request (target -1 = discovered leader) with a strict per-attempt deadline;
-   * untargeted calls retry redirects while budget remains.
+   * Route one client request (target -1 = discovered leader) with a strict per-attempt deadline; while budget
+   * remains, untargeted calls retry redirects and every call retries a leader that is not yet ready.
    */
   // local
   /** @caps !actors */
@@ -2965,11 +2966,13 @@ export namespace acr_raft {
       const res = awaitReply(ref_2, budget);
       if ((res === null)) {
         return null;
-      } else if (((target < 0n) &&
-        (budget > 20n) &&
+      } else if (((budget > 20n) &&
         al_truthy((() => {
           const __xar_m = res;
           if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "ResNotLeader")) {
+            return al_bool((target < 0n));
+          }
+          if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "ResNotReady")) {
             return true;
           }
           return null;
