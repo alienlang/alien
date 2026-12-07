@@ -1,0 +1,102 @@
+;;; tests/db/btree_append_test.aln -- db.btree ord-append-asc bulk run append against repeated ord-insert
+;;; Run with: build/alien --strict-types --lib-dir lib [-O1|-O2|--gc-size 65536] --file tests/db/btree_append_test.aln --run main
+;;; 1. Appending an ascending run above every key keeps the AVL height, balance, size and order invariants and holds
+;;;    exactly the keys repeated ord-insert would hold, for base trees of 0..300 keys and runs of 1..70 keys.
+;;; 2. Runs that are unsorted, hold duplicates, overlap the tree or reuse a tree key fall back to ord-insert per key.
+;;; 3. Range scans over appended trees match scans over the inserted reference trees.
+
+(import db.btree :as bt)
+(import db.types :as dt)
+
+;; Print a PASS or FAIL line and return ok.
+(def- chk ((name str) (ok bool)) -> bool !io
+  (progn (print (cat (if ok "  [PASS] " "  [FAIL] ") name)) ok))
+
+;; PK-order key for pk with the integer value v.
+(def- key ((v i64) (pk i64)) -> bt/OrdKey
+  (bt/make-ordkey (dt/DbInt v) pk))
+
+;; Keys (v, v) for v = from, from + step, ... while v < to, in that order.
+(def- run-keys ((from i64) (to i64) (step i64) (acc (list bt/OrdKey))) -> (list bt/OrdKey)
+  (if (fx>= from to) (reverse acc) (run-keys (fx+ from step) to step (cons (key from from) acc))))
+
+;; Reference tree built by repeated ord-insert.
+(def- insert-all ((tr bt/OrdTree) (ks (list bt/OrdKey))) -> bt/OrdTree
+  (if (null ks) tr
+    (insert-all (bt/ord-insert tr (bt/ordkey-val (car ks)) (bt/ordkey-pk (car ks))) (cdr ks))))
+
+;; Height of tr when every node stores its true height and size, children differ in height by at most one and
+;; keys lie strictly between lo and hi (exclusive, nil for unbounded); -1 when any invariant fails.
+(def- valid-height ((tr bt/OrdTree) (lo (? bt/OrdKey)) (hi (? bt/OrdKey))) -> i64
+  (match tr
+    ((bt/OrdEmpty) 0)
+    ((bt/OrdNode h sz k l r)
+     (let* ((hl (valid-height l lo k)) (hr (valid-height r k hi))
+            (in-lo (or (null lo) (key-less lo k))) (in-hi (or (null hi) (key-less k hi))))
+       (if (and (fx>= hl 0) (fx>= hr 0) in-lo in-hi (fx<= (fx- hl hr) 1) (fx<= (fx- hr hl) 1)
+                (fx= h (fx+ 1 (if (fx> hl hr) hl hr))) (fx= sz (fx+ 1 (fx+ (bt/ord-size l) (bt/ord-size r)))))
+         h -1)))))
+
+;; Strict (value, pk) order for the integer keys this test uses.
+(def- key-less ((a bt/OrdKey) (b bt/OrdKey)) -> bool
+  (let ((va (match (bt/ordkey-val a) ((dt/DbInt n) n) (_ 0))) (vb (match (bt/ordkey-val b) ((dt/DbInt n) n) (_ 0))))
+    (or (fx< va vb) (and (fx= va vb) (fx< (bt/ordkey-pk a) (bt/ordkey-pk b))))))
+
+;; True when a is a valid AVL tree with the same ascending key sequence as the reference b.
+(def- same-tree ((a bt/OrdTree) (b bt/OrdTree)) -> bool
+  (and (fx>= (valid-height a nil nil) 0) (fx= (bt/ord-size a) (bt/ord-size b)) (equal (bt/ord-to-list a) (bt/ord-to-list b))))
+
+;; Check every run length 1..70 (step 7) above a base tree of n ascending keys.
+(def- runs-ok ((n i64) (k i64)) -> bool
+  (if (fx> k 70) t
+    (let* ((base (insert-all (bt/ord-empty) (run-keys 1 (fx+ n 1) 1 nil)))
+           (run (run-keys (fx+ n 1) (fx+ (fx+ n 1) k) 1 nil)))
+      (and (same-tree (bt/ord-append-asc base run) (insert-all base run)) (runs-ok n (fx+ k 7))))))
+
+;; Check base sizes 0..300 (step 13).
+(def- bases-ok ((n i64)) -> bool
+  (if (fx> n 300) t (and (runs-ok n 1) (bases-ok (fx+ n 13)))))
+
+;; Ascending appends of many sizes match repeated inserts and stay balanced.
+(def- test-append () -> bool !io
+  (let* ((big (bt/ord-append-asc (bt/ord-empty) (run-keys 1 5001 1 nil)))
+         (grown (bt/ord-append-asc (bt/ord-append-asc big (run-keys 5001 5002 1 nil)) (run-keys 6000 9000 3 nil))))
+    (and (chk "append runs 1..70 above bases 0..300 equal inserts" (bases-ok 0))
+         (chk "5,000-key build is balanced" (and (fx>= (valid-height big nil nil) 0) (fx<= (bt/ord-height big) 13)))
+         (chk "repeated appends stay balanced" (same-tree grown (insert-all big (append (run-keys 5001 5002 1 nil) (run-keys 6000 9000 3 nil)))))
+         (chk "empty run is the identity" (eq (bt/ord-append-asc big nil) big)))))
+
+;; Runs that do not ascend strictly above the tree take the per-key insert path with identical results.
+(def- test-fallback () -> bool !io
+  (let* ((base (insert-all (bt/ord-empty) (run-keys 10 200 10 nil)))
+         (unsorted (list (key 500 500) (key 300 300) (key 400 400)))
+         (dups (list (key 300 300) (key 300 300) (key 310 310)))
+         (overlap (list (key 195 195) (key 205 205) (key 215 215)))
+         (reuse (list (key 190 190) (key 400 400)))
+         (inside (list (key 15 15) (key 25 25))))
+    (and (chk "unsorted run" (same-tree (bt/ord-append-asc base unsorted) (insert-all base unsorted)))
+         (chk "duplicate keys in run" (same-tree (bt/ord-append-asc base dups) (insert-all base dups)))
+         (chk "run starting below tree max" (same-tree (bt/ord-append-asc base overlap) (insert-all base overlap)))
+         (chk "run reusing the tree max" (same-tree (bt/ord-append-asc base reuse) (insert-all base reuse)))
+         (chk "run inside the key range" (same-tree (bt/ord-append-asc base inside) (insert-all base inside))))))
+
+;; Range scans see appended keys exactly as they see inserted ones.
+(def- test-ranges () -> bool !io
+  (let* ((base (insert-all (bt/ord-empty) (run-keys 1 100 1 nil)))
+         (run (run-keys 100 400 1 nil))
+         (a (bt/ord-append-asc base run))
+         (b (insert-all base run)))
+    (and (chk "ascending range across the join"
+              (equal (bt/ord-range a (dt/DbInt 90) (dt/DbInt 130) 25) (bt/ord-range b (dt/DbInt 90) (dt/DbInt 130) 25)))
+         (chk "descending range from the new max"
+              (equal (bt/ord-range-desc a (dt/DbInt 0) (dt/DbInt 1000) 50) (bt/ord-range-desc b (dt/DbInt 0) (dt/DbInt 1000) 50)))
+         (chk "membership of first and last appended keys"
+              (and (bt/ord-contains a (dt/DbInt 100) 100) (bt/ord-contains a (dt/DbInt 399) 399)
+                   (not (bt/ord-contains a (dt/DbInt 400) 400)))))))
+
+;; Run every group and print one summary line.
+(def main () -> i64 !io
+  (let ((ok (and (test-append) (test-fallback) (test-ranges))))
+    (print (if ok "[PASS] btree_append_test: balanced bulk append, per-key fallback, range parity"
+             "[FAIL] btree_append_test"))
+    (if ok 0 1)))

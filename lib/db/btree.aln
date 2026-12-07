@@ -6,7 +6,7 @@
   (export
     OrdKey make-ordkey ordkey-p ordkey-val ordkey-pk
     OrdTree OrdEmpty OrdNode
-    ord-empty ord-size ord-height ord-insert ord-insert-i64 ord-delete ord-contains
+    ord-empty ord-size ord-height ord-insert ord-insert-i64 ord-append-asc ord-delete ord-contains
     ord-range ord-range-desc ord-eq-pks ord-to-list
     IntOrdTree IntOrdEmpty IntOrdLeaf IntOrdNode
     iord-empty iord-size iord-insert iord-delete iord-top-desc iord-range-desc)
@@ -105,6 +105,60 @@
            ((fx< c 0) (rebalance k (ord-insert-key l target) r))
            ((fx> c 0) (rebalance k l (ord-insert-key r target)))
            (t tr))))))
+
+  ;; Largest key on the right spine of tr, or nil for an empty tree.
+  (def- ord-max-key ((tr OrdTree)) -> (? OrdKey)
+    (match tr
+      (OrdEmpty nil)
+      ((OrdNode _ _ k _ OrdEmpty) k)
+      ((OrdNode _ _ _ _ r) (ord-max-key r))))
+
+  ;; True when ks ascends strictly and its first key exceeds lo (no bound when lo is nil).
+  (def- keys-asc-above-p ((ks (list OrdKey)) (lo (? OrdKey))) -> bool
+    (cond
+      ((null ks) t)
+      ((and (not (null lo)) (fx<= (cmp-ordkey (car ks) lo) 0)) nil)
+      (t (keys-asc-above-p (cdr ks) (car ks)))))
+
+  ;; Build a height-balanced tree from the first n keys of ascending ks, paired with the unused tail of ks.
+  (def- build-asc ((ks (list OrdKey)) (n i64)) -> (pair OrdTree (list OrdKey))
+    (if (fx<= n 0)
+      (cons (OrdEmpty) ks)
+      (let* ((nl (fxshr (fx- n 1) 1))
+             (lp (build-asc ks nl))
+             (mid (cdr lp))
+             (rp (build-asc (cdr mid) (fx- (fx- n 1) nl))))
+        (cons (mk-node (car mid) (car lp) (car rp)) (cdr rp)))))
+
+  ;; Join l < k < r when l is the taller side: descend l's right spine to r's height and rebalance on unwind.
+  (def- join-right ((l OrdTree) (k OrdKey) (r OrdTree)) -> OrdTree
+    (if (fx<= (ord-height l) (fx+ (ord-height r) 1))
+      (mk-node k l r)
+      (match l
+        ((OrdNode _ _ lk ll lr) (rebalance lk ll (join-right lr k r)))
+        (OrdEmpty (mk-node k l r)))))
+
+  ;; Mirror of join-right for a taller r: descend r's left spine to l's height and rebalance on unwind.
+  (def- join-left ((l OrdTree) (k OrdKey) (r OrdTree)) -> OrdTree
+    (if (fx<= (ord-height r) (fx+ (ord-height l) 1))
+      (mk-node k l r)
+      (match r
+        ((OrdNode _ _ rk rl rr) (rebalance rk (join-left l k rl) rr))
+        (OrdEmpty (mk-node k l r)))))
+
+  ;; Insert every key of ks with the ordinary AVL insertion, ignoring exact duplicates.
+  (def- insert-each ((tr OrdTree) (ks (list OrdKey))) -> OrdTree
+    (if (null ks) tr (insert-each (ord-insert-key tr (car ks)) (cdr ks))))
+
+  ;; Append a run of keys in O(k + log N) with one balanced build and one AVL join when ks ascends strictly above
+  ;; every key of tr (auto-increment PKs); any other run falls back to insert-each. Both give the same key set.
+  (def ord-append-asc ((tr OrdTree) (ks (list OrdKey))) -> OrdTree
+    (cond
+      ((null ks) tr)
+      ((keys-asc-above-p ks (ord-max-key tr))
+       (let ((r (car (build-asc (cdr ks) (fx- (len ks) 1)))))
+         (if (fx>= (ord-height tr) (ord-height r)) (join-right tr (car ks) r) (join-left tr (car ks) r))))
+      (t (insert-each tr ks))))
 
   ;; Insert into an integer-only tree without linking the mixed-DbVal comparator.
   (def ord-insert-i64 ((tr OrdTree) (value i64) (pk i64)) -> OrdTree

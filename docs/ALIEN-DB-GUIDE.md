@@ -147,7 +147,7 @@ Wave 12 splits the modules (67 since Wave 13) into two profiles. Nothing outside
 - **`lib/db/types.aln`** (`Pure (--caps none)`)
   - `DbErr`, `DbVal`, `ColDef`, `TableSchema`, 61-bit checked math (`db-i64-*`), RFC 3629 UTF-8/NUL validation, fail-closed LE binary codecs, L1 Slicing-by-4 Castagnoli CRC32C (`crc32c-*`).
 - **`lib/db/btree.aln`** (`Pure (--caps none)`)
-  - Persistent packed cache-line B+Tree (`IntOrdTree`, fanout 16..32, O(1) `iord-size`, zero-`reverse` `iord-top-desc`, `iord-range-desc`) and generic AVL `OrdTree`.
+  - Persistent packed cache-line B+Tree (`IntOrdTree`, fanout 16..32, O(1) `iord-size`, zero-`reverse` `iord-top-desc`, `iord-range-desc`) and generic AVL `OrdTree` (`ord-append-asc` adds a strictly ascending run above the current maximum, such as new auto-increment PKs, with one balanced build and one join in O(k + log N)).
 - **`lib/db/store.aln`** (`Pure (--caps none)`)
   - Authoritative `DbSnap` root, hash & ordered secondary indexes with HOT skip-unchanged updates, snapshot-keyed SIMD `ColSegment` (`i64-vec`).
   - Strictly serializable `db-exec-txn` and 4-precondition First-Committer-Wins SI (`db-begin-si`, `db-commit-si`, `db-prune-expired`).

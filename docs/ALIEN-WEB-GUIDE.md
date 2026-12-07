@@ -971,7 +971,7 @@ For a standalone strict-typed AlienWeb + AlienDB starter service with a built-in
 RUNS=3 ./bench/web/run_extended_bench.sh  # W2, W5, W6, W7
 ./build/alien --acr --strict-types -O2 --lib-dir lib --file bench/web/bench_w2b_h3.aln --out-elf /tmp/w2b && /tmp/w2b  # W2b
 ./bench/web/profile_web.aln w1 w3 w4 w8a  # perf/strace profile of AlienWeb vs. C -O3
-./bench/web/techempower/run_te_bench.aln /tmp/te-results.json  # 5-endpoint TechEmpower-style HTTP+DB suite
+./bench/web/techempower/run_te_bench.aln -- /tmp/te-results.json  # 5-endpoint TechEmpower-style HTTP+DB suite
 ```
 
 Benchmark prerequisites and runtime tuning:
