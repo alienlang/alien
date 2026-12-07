@@ -22,11 +22,13 @@
 (def- xav-sip-test-binding ((elf str) dump (comp str) (td str)) -> str (!fs !exec)
   (let ((text (xav-elf-bind-form (xav-sip-test-flip elf 192) dump comp td))
         (data (xav-elf-bind-form (xav-sip-test-flip elf (fx- (len elf) 8)) dump comp td))
+        (dead (xav-elf-bind-form elf (xav-sip-test-dead-dump) comp td))
         (first-table (xav-elf-bind-form (xav-sip-test-flip elf (fx- (len elf) 24)) dump comp td)))
     (cond
       ((not (equal text "ELF text differs from re-encoded MIR")) (cat "text mutation: " text))
       ((not (equal data "ELF jump-table data differs from the MIR manifest")) (cat "second table mutation: " data))
       ((not (equal first-table "ELF jump-table data differs from the MIR manifest")) (cat "first table mutation: " first-table))
+      ((fx< (string-find dead "unreachable instruction" 0) 0) (cat "unreachable gadget block: " dead))
       ((equal (xav-elf-bind-bytes (xav-sip-test-flip elf 128) elf) "") "accepted a modified PT_LOAD offset")
       ((equal (xav-elf-bind-bytes (cat elf "extra") elf) "") "accepted trailing file bytes")
       ((equal (xav-elf-bind-bytes (xav-sip-test-flip elf 176) elf) "") "accepted modified padding")
@@ -50,6 +52,14 @@
               ((0 "xfn_sip_forward_count") (18 5) (1 5 4) (20 0)
                (9 "xfn_sip_count") (1 4 5) (19 5) (21)) nil)
             (list "xfn_sip_count" 1 0 t body nil)))))
+
+;; A block no control path reaches is checked for opcode and label bounds only, so its bytes must never be bound.
+(def- xav-sip-test-dead-dump () -> list
+  '(xa-air-mir-dump "dead-test" nil nil
+    (("xfn_sip_dead" 0 0 t
+      ((0 "xfn_sip_dead") (4 0 7) (21)
+       (0 ".Lsip_dead") (4 0 4198408) (3 0 0 1) (4 11 4194496) (60 11) (71 208 0) (21))
+      nil))))
 
 ;; Require a negative to fail at the intended verifier check, not an unrelated shape or encoder error.
 (def- xav-sip-test-mir-err (dump (diagnostic str)) -> str
