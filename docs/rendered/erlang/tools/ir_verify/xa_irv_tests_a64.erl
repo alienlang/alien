@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 30 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 31 fns, 0 structs | 2 effectful]
 -module(alien_mod).
 -export([xav_run_a64_selftest/4]).
 
@@ -3463,6 +3463,128 @@ xav_a64_w6_pos_cases() ->
                     [br, 16]
                 ]
             )
+        ],
+        [
+            "a64-pos-vec-sub-bitwise-ishld",
+            true,
+            xav_a64_dump(
+                "xfn_w7p1",
+                [
+                    [lbl, "xfn_w7p1"],
+                    ['v-sub', d2, 0, 1, 2],
+                    ['v-fsub', d2, 3, 0, 1],
+                    ['v-fsub', s4, 4, 2, 3],
+                    ['v-and', b16, 5, 0, 1],
+                    ['v-eor', b16, 6, 5, 2],
+                    ['v-eor', 7, 6, 3],
+                    ['dmb-ishld'],
+                    [ret]
+                ]
+            )
+        ],
+        [
+            "a64-pos-vec-sub-d8-save-restore",
+            true,
+            xav_a64_dump(
+                "xfn_w7p2",
+                [
+                    [lbl, "xfn_w7p2"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 16],
+                    ['str-q', 8, 31, 0],
+                    ['v-fsub', d2, 8, 0, 1],
+                    ['v-eor', 8, 8, 2],
+                    ['ldr-q', 8, 31, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            )
+        ]
+    ].
+
+%% Negative AArch64 MIR fixtures for v-sub/v-fsub/v-and/v-eor operand validation, d8..d15 saves, and fsa-m taint.
+% local
+% -spec xav_a64_neg_vec_cases() -> list().
+xav_a64_neg_vec_cases() ->
+    [
+        [
+            "a64-neg-v-fsub-bad-arr",
+            nil,
+            xav_a64_dump("xfn_w7n1", [[lbl, "xfn_w7n1"], ['v-fsub', b16, 0, 1, 2], [ret]]),
+            "invalid NEON 3-reg"
+        ],
+        [
+            "a64-neg-v-and-bad-arr",
+            nil,
+            xav_a64_dump("xfn_w7n2", [[lbl, "xfn_w7n2"], ['v-and', s4, 0, 1, 2], [ret]]),
+            "invalid NEON 3-reg"
+        ],
+        [
+            "a64-neg-v-eor-bad-arr",
+            nil,
+            xav_a64_dump("xfn_w7n3", [[lbl, "xfn_w7n3"], ['v-eor', d2, 0, 1, 2], [ret]]),
+            "invalid NEON v-eor"
+        ],
+        [
+            "a64-neg-v-eor-4arg-bad-reg",
+            nil,
+            xav_a64_dump("xfn_w7n4", [[lbl, "xfn_w7n4"], ['v-eor', 32, 0, 1], [ret]]),
+            "invalid NEON v-eor"
+        ],
+        [
+            "a64-neg-v-sub-bad-reg",
+            nil,
+            xav_a64_dump("xfn_w7n5", [[lbl, "xfn_w7n5"], ['v-sub', d2, 32, 0, 1], [ret]]),
+            "invalid NEON 3-reg"
+        ],
+        [
+            "a64-neg-v-fsub-d8-clobber",
+            nil,
+            xav_a64_dump("xfn_w7n6", [[lbl, "xfn_w7n6"], ['v-fsub', d2, 8, 0, 1], [ret]]),
+            "callee-saved"
+        ],
+        [
+            "a64-neg-v-sub-d9-clobber",
+            nil,
+            xav_a64_dump("xfn_w7n7", [[lbl, "xfn_w7n7"], ['v-sub', s4, 9, 0, 1], [ret]]),
+            "callee-saved"
+        ],
+        [
+            "a64-neg-v-and-d10-clobber",
+            nil,
+            xav_a64_dump("xfn_w7n8", [[lbl, "xfn_w7n8"], ['v-and', b16, 10, 0, 1], [ret]]),
+            "callee-saved"
+        ],
+        [
+            "a64-neg-v-eor-5arg-d11-clobber",
+            nil,
+            xav_a64_dump("xfn_w7n9", [[lbl, "xfn_w7n9"], ['v-eor', b16, 11, 0, 1], [ret]]),
+            "callee-saved"
+        ],
+        [
+            "a64-neg-v-eor-4arg-d12-clobber",
+            nil,
+            xav_a64_dump("xfn_w7n10", [[lbl, "xfn_w7n10"], ['v-eor', 12, 0, 1], [ret]]),
+            "callee-saved"
+        ],
+        [
+            "a64-neg-v-eor-4arg-fsa-launder",
+            nil,
+            xav_a64_dump(
+                "xfn_w7n11",
+                [
+                    [lbl, "xfn_w7n11"],
+                    ['adr-lbl', 0, "xglb_secret"],
+                    ['fmov-dx', 0, 0],
+                    ['v-eor', 1, 0, 2],
+                    ['fmov-xd', 3, 1],
+                    ['str-x', 4, 3, 0],
+                    [ret]
+                ]
+            ),
+            "static code/data label"
         ]
     ].
 
@@ -3606,13 +3728,13 @@ xav_a64_run_real_dumps(Comp, Td, RtA, RtB, Verbose) ->
         end
     end.
 
-%% Run the complete AArch64 MIR verifier self-test suite (positives + 246 negatives + real compiled dumps).
+%% Run the complete AArch64 MIR verifier self-test suite (positives + 257 negatives + real compiled dumps).
 %% Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 % !caps: (!fs !exec !try)
 % -spec xav_run_a64_selftest(string(), string(), list(), any()) -> list().
 xav_run_a64_selftest(Comp, Td, RtA, Verbose) ->
     RtB = xav_make_rt_tables_opts(true),
-    Negs = (xav_a64_neg_priv_cases() ++ (xav_a64_neg_frame_cases() ++ (xav_a64_neg_policy_cases() ++ (xav_a64_neg_hardening_cases() ++ (xav_a64_neg_round2_cases() ++ (xav_a64_neg_b4_cases_a() ++ (xav_a64_neg_b4_cases_b() ++ (xav_a64_neg_w6_a7_cases_a() ++ (xav_a64_neg_w6_a7_cases_b() ++ (xav_a64_neg_w6_a6_cases() ++ (xav_a64_neg_w6_b_cases() ++ (xav_a64_neg_w6_catch_cases() ++ xav_a64_neg_w6_review_cases())))))))))))),
+    Negs = (xav_a64_neg_priv_cases() ++ (xav_a64_neg_frame_cases() ++ (xav_a64_neg_policy_cases() ++ (xav_a64_neg_hardening_cases() ++ (xav_a64_neg_round2_cases() ++ (xav_a64_neg_b4_cases_a() ++ (xav_a64_neg_b4_cases_b() ++ (xav_a64_neg_w6_a7_cases_a() ++ (xav_a64_neg_w6_a7_cases_b() ++ (xav_a64_neg_w6_a6_cases() ++ (xav_a64_neg_w6_b_cases() ++ (xav_a64_neg_w6_catch_cases() ++ (xav_a64_neg_w6_review_cases() ++ xav_a64_neg_vec_cases()))))))))))))),
     Poss = (xav_a64_pos_cases() ++ (xav_a64_b4_pos_cases() ++ xav_a64_w6_pos_cases())),
     {values, Okp, Np, Errp} = xav_a64_run_pos_loop(Poss, RtA, RtB, 0),
     case (Okp =:= nil orelse Okp =:= []) of

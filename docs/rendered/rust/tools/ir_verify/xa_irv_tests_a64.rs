@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 30 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 31 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3370,6 +3370,119 @@ fn xav_a64_w6_pos_cases() -> Vec<Val> {
                 vec![sym("ldr-x"), 16, 9, 24],
                 vec![sym("br"), 16]
             ])
+        ],
+        vec![
+            "a64-pos-vec-sub-bitwise-ishld",
+            true,
+            xav_a64_dump("xfn_w7p1", vec![
+                vec![sym("lbl"), "xfn_w7p1"],
+                vec![sym("v-sub"), sym("d2"), 0, 1, 2],
+                vec![sym("v-fsub"), sym("d2"), 3, 0, 1],
+                vec![sym("v-fsub"), sym("s4"), 4, 2, 3],
+                vec![sym("v-and"), sym("b16"), 5, 0, 1],
+                vec![sym("v-eor"), sym("b16"), 6, 5, 2],
+                vec![sym("v-eor"), 7, 6, 3],
+                vec![sym("dmb-ishld")],
+                vec![sym("ret")]
+            ])
+        ],
+        vec![
+            "a64-pos-vec-sub-d8-save-restore",
+            true,
+            xav_a64_dump("xfn_w7p2", vec![
+                vec![sym("lbl"), "xfn_w7p2"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 16],
+                vec![sym("str-q"), 8, 31, 0],
+                vec![sym("v-fsub"), sym("d2"), 8, 0, 1],
+                vec![sym("v-eor"), 8, 8, 2],
+                vec![sym("ldr-q"), 8, 31, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ])
+        ]
+    ]
+}
+
+/// Negative AArch64 MIR fixtures for v-sub/v-fsub/v-and/v-eor operand validation, d8..d15 saves, and fsa-m taint.
+// local
+fn xav_a64_neg_vec_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-neg-v-fsub-bad-arr",
+            None,
+            xav_a64_dump("xfn_w7n1", vec![vec![sym("lbl"), "xfn_w7n1"], vec![sym("v-fsub"), sym("b16"), 0, 1, 2], vec![sym("ret")]]),
+            "invalid NEON 3-reg"
+        ],
+        vec![
+            "a64-neg-v-and-bad-arr",
+            None,
+            xav_a64_dump("xfn_w7n2", vec![vec![sym("lbl"), "xfn_w7n2"], vec![sym("v-and"), sym("s4"), 0, 1, 2], vec![sym("ret")]]),
+            "invalid NEON 3-reg"
+        ],
+        vec![
+            "a64-neg-v-eor-bad-arr",
+            None,
+            xav_a64_dump("xfn_w7n3", vec![vec![sym("lbl"), "xfn_w7n3"], vec![sym("v-eor"), sym("d2"), 0, 1, 2], vec![sym("ret")]]),
+            "invalid NEON v-eor"
+        ],
+        vec![
+            "a64-neg-v-eor-4arg-bad-reg",
+            None,
+            xav_a64_dump("xfn_w7n4", vec![vec![sym("lbl"), "xfn_w7n4"], vec![sym("v-eor"), 32, 0, 1], vec![sym("ret")]]),
+            "invalid NEON v-eor"
+        ],
+        vec![
+            "a64-neg-v-sub-bad-reg",
+            None,
+            xav_a64_dump("xfn_w7n5", vec![vec![sym("lbl"), "xfn_w7n5"], vec![sym("v-sub"), sym("d2"), 32, 0, 1], vec![sym("ret")]]),
+            "invalid NEON 3-reg"
+        ],
+        vec![
+            "a64-neg-v-fsub-d8-clobber",
+            None,
+            xav_a64_dump("xfn_w7n6", vec![vec![sym("lbl"), "xfn_w7n6"], vec![sym("v-fsub"), sym("d2"), 8, 0, 1], vec![sym("ret")]]),
+            "callee-saved"
+        ],
+        vec![
+            "a64-neg-v-sub-d9-clobber",
+            None,
+            xav_a64_dump("xfn_w7n7", vec![vec![sym("lbl"), "xfn_w7n7"], vec![sym("v-sub"), sym("s4"), 9, 0, 1], vec![sym("ret")]]),
+            "callee-saved"
+        ],
+        vec![
+            "a64-neg-v-and-d10-clobber",
+            None,
+            xav_a64_dump("xfn_w7n8", vec![vec![sym("lbl"), "xfn_w7n8"], vec![sym("v-and"), sym("b16"), 10, 0, 1], vec![sym("ret")]]),
+            "callee-saved"
+        ],
+        vec![
+            "a64-neg-v-eor-5arg-d11-clobber",
+            None,
+            xav_a64_dump("xfn_w7n9", vec![vec![sym("lbl"), "xfn_w7n9"], vec![sym("v-eor"), sym("b16"), 11, 0, 1], vec![sym("ret")]]),
+            "callee-saved"
+        ],
+        vec![
+            "a64-neg-v-eor-4arg-d12-clobber",
+            None,
+            xav_a64_dump("xfn_w7n10", vec![vec![sym("lbl"), "xfn_w7n10"], vec![sym("v-eor"), 12, 0, 1], vec![sym("ret")]]),
+            "callee-saved"
+        ],
+        vec![
+            "a64-neg-v-eor-4arg-fsa-launder",
+            None,
+            xav_a64_dump("xfn_w7n11", vec![
+                vec![sym("lbl"), "xfn_w7n11"],
+                vec![sym("adr-lbl"), 0, "xglb_secret"],
+                vec![sym("fmov-dx"), 0, 0],
+                vec![sym("v-eor"), 1, 0, 2],
+                vec![sym("fmov-xd"), 3, 1],
+                vec![sym("str-x"), 4, 3, 0],
+                vec![sym("ret")]
+            ]),
+            "static code/data label"
         ]
     ]
 }
@@ -3530,7 +3643,7 @@ fn xav_a64_run_real_dumps(comp: String, td: String, rt_a: Vec<Val>, rt_b: Vec<Va
     }
 }
 
-/// Run the complete AArch64 MIR verifier self-test suite (positives + 246 negatives + real compiled dumps).
+/// Run the complete AArch64 MIR verifier self-test suite (positives + 257 negatives + real compiled dumps).
 /// Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 // !caps: (!fs !exec !try)
 pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: Val) -> Vec<Val> {
@@ -3557,7 +3670,7 @@ pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: V
                                             xav_a64_neg_w6_a6_cases(),
                                             append(
                                                 xav_a64_neg_w6_b_cases(),
-                                                append(xav_a64_neg_w6_catch_cases(), xav_a64_neg_w6_review_cases())
+                                                append(xav_a64_neg_w6_catch_cases(), append(xav_a64_neg_w6_review_cases(), xav_a64_neg_vec_cases()))
                                             )
                                         )
                                     )
