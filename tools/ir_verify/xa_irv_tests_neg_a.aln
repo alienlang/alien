@@ -2276,9 +2276,10 @@
               (list "xfn_lam_8712" 0 80 t (list (list 0 "xfn_lam_8712") (list 7 "xfn_lam_8713")))
               (list "xfn_lam_8713" 0 80 t (list (list 0 "xfn_lam_8713") (list 2 0 10 36) (list 21))))))))
 
-;; Negative MIR tests 986..987 (R85): cross-unit exported entries (`xfn:*`) may never read r10 on entry (directly or
-;; by forwarding it to a reader) even when grounded locally, since another unit may materialize their 0-capture static
-;; closure record `xclo:*` without seeing their body (xav-env-ext-entry-p).
+;; Negative MIR tests 986..992 (R85 / R85b): cross-unit exported entries (`xfn:*`) may never read r10 on entry
+;; (directly or by forwarding it to a reader) even when grounded locally (xav-env-ext-entry-p); conversely, Tier A
+;; `lea-rip` may not materialize undefined non-exported code labels (bare `xfn_*`, `xfn_lam_*`, `<pfx>xfn_lam_*`,
+;; malformed prefixes), and every `<pfx>xclo_lam_*` static closure record is unit-private (xav-sclo-same-unit-p).
 (def- xav-air-neg-group-47 () -> list
   (list
     ;; 986. exported xfn:* function reading r10 on entry despite a local guarded caller
@@ -2295,4 +2296,19 @@
                 (list (list 0 "xfn:r85g2") (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lr85x") (list 1 10 7)
                       (list 7 "xfn:r85e2") (list 0 ".Lr85x") (list 21)))
               (list "xfn:r85e2" 0 80 t (list (list 0 "xfn:r85e2") (list 7 "xfn_lam_8502")))
-              (list "xfn_lam_8502" 0 80 t (list (list 0 "xfn_lam_8502") (list 2 0 10 36) (list 21))))))))
+              (list "xfn_lam_8502" 0 80 t (list (list 0 "xfn_lam_8502") (list 2 0 10 36) (list 21))))))
+    ;; 988. R85b HIGH-1: Tier A lea-rip + jmp-r to undefined bare xfn_* entry is refused
+    (xav-amir-neg "air-mir-neg-r85b-lrip-bare-xfn" "xfn_r85b1" 0 t
+      (list 0 "xfn_r85b1") (list 4 10 42) (list 15 11 "xfn_evil") (list 60 11))
+    ;; 989. R85b HIGH-1: Tier A lea-rip + jmp-r to undefined lifted lambda xfn_lam_* is refused
+    (xav-amir-neg "air-mir-neg-r85b-lrip-lam" "xfn_r85b2" 0 t
+      (list 0 "xfn_r85b2") (list 4 10 42) (list 15 11 "xfn_lam_77") (list 60 11))
+    ;; 990. R85b HIGH-1: Tier A lea-rip + jmp-r to undefined object-prefixed lambda <pfx>xfn_lam_* is refused
+    (xav-amir-neg "air-mir-neg-r85b-lrip-pfxlam" "xfn_r85b3" 0 t
+      (list 0 "xfn_r85b3") (list 4 10 42) (list 15 11 "o5a1_xfn_lam_77") (list 60 11))
+    ;; 991. R85b HIGH-1: Tier A lea-rip + jmp-r to undefined malformed-prefix label o-5_xfn:evil is refused
+    (xav-amir-neg "air-mir-neg-r85b-lrip-dash-pfx" "xfn_r85b4" 0 t
+      (list 0 "xfn_r85b4") (list 4 10 42) (list 15 11 "o-5_xfn:evil") (list 60 11))
+    ;; 992. R85b MED-1: non-canonical object-prefixed lambda closure record o5a1_xclo_lam_foo is unit-private
+    (xav-amir-neg "air-mir-neg-r85b-sclo-pfxlam-noncanon" "xfn_r85b5" 0 t
+      (list 0 "xfn_r85b5") (list 15 0 "o5a1_xclo_lam_foo") (list 11 0 4) (list 21))))
