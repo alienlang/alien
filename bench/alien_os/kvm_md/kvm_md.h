@@ -172,10 +172,33 @@
 #define PC_CUR 0x00
 #define PC_DESC 0x08
 #define PC_ARG0 0x10
+#define PC_SAVED_RSP 0x18   /* single-use kernel stack continuation armed right before Ring-3 entry */
+#define PC_WITNESS_RFL 0x20 /* non-zero during live witness runs to capture raw SYSCALL entry RFLAGS */
+#define PC_TRAP_RFL 0x28    /* hardware-saved Ring-3 RFLAGS observed at SYSCALL or IDT entry */
+#define PC_ENTRY_RFL 0x30   /* CPL0 RFLAGS captured before cld/clac on SYSCALL or right after stub cld/clac */
 #define PC_EXC 0x40 /* vector, error, rip, cs, rflags, rsp, cr2, kind */
 #define PC_INVPCID 0x80 /* 1 when the guest may use INVPCID */
 #define PC_PCIDE 0x88   /* 1 when this run sets CR4.PCIDE */
+#define PC_CR4_FEATS 0x90     /* guest-attested SMEP|SMAP|[UMIP] feature bits */
+#define PC_IDT_VECS 0x98      /* guest-attested architectural exception IDT vector count */
+#define PC_PREFLIGHT_ERR 0xa0 /* clac-free preflight diagnostic code on failure */
 #define PC_IRQ 0x100    /* per-vector IRQ descriptor pointers: 0x40, 0x41, 0x42 */
+
+/* CR4 hardening bits, attested feature flags, dirty Ring-3 AC|DF mask, and SYSCALL/SYSENTER MSRs. */
+#define KMD_CR4_UMIP 0x800
+#define KMD_CR4_SMEP 0x100000
+#define KMD_CR4_SMAP 0x200000
+#define KMD_FEAT_SMEP 1
+#define KMD_FEAT_SMAP 2
+#define KMD_FEAT_UMIP 4
+#define KMD_DIRTY_AC_DF 0x40400 /* RFLAGS.AC (bit 18) | RFLAGS.DF (bit 10) */
+#define KMD_MSR_SYSENTER_CS 0x174
+#define KMD_MSR_SYSENTER_ESP 0x175
+#define KMD_MSR_SYSENTER_EIP 0x176
+#define KMD_MSR_STAR 0xc0000081
+#define KMD_MSR_LSTAR 0xc0000082
+#define KMD_MSR_CSTAR 0xc0000083
+#define KMD_MSR_FMASK 0xc0000084
 
 /* Syscall numbers (per-domain descriptor table). */
 #define SYS_NULL 0
