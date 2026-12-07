@@ -1331,8 +1331,10 @@ def acr_h2__h2_srv_reader_loop(tr: AcrH2__H2Transport, buf: str, max_frame: int,
             send(coord, h2srvineof())
             return sym("eof")
 
-# Run one request on a pooled worker. The response is queued on the writer before the coordinator hears the
-# worker is free (releasing the stream's slot); a large body asks to retire the worker (srv-small-job-p).
+# Run one request on a pooled worker. Notify the coordinator before queueing the response on the writer so
+# H2SrvWorkerDone is in the coordinator's FIFO mailbox before the peer can observe the response and send a
+# follow-up request (the stream's open bit still holds its slot until the writer finishes); a large body asks
+# to retire the worker (srv-small-job-p).
 # local
 # !caps: (!io !actors !e)
 def acr_h2__srv_worker_run(handler: Callable[[AcrH2__H2ReqMap], AcrH2__H2RespMap], writer: Pid[H2writercmd], coord: Pid[H2srvcoordmsg], sid: int, req: AcrH2__H2ReqMap) -> bool:
@@ -1362,8 +1364,8 @@ def acr_h2__srv_worker_run(handler: Callable[[AcrH2__H2ReqMap], AcrH2__H2RespMap
         status = __xar_t18_tmp853
         hdrs = __xar_t18_tmp856
         body = __xar_t18_tmp859
-        send(writer, h2wsendresp(sid, status, hdrs, body))
         send(coord, h2srvworkerdone(sid, self(), srv_small_job_p(acr_h2__acr_h2_req_body(req), body)))
+        send(writer, h2wsendresp(sid, status, hdrs, body))
         return True
     else:
         return raise_err("Match failure")

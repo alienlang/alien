@@ -1345,8 +1345,10 @@ pub mod acr_h2 {
         }
     }
 
-    /// Run one request on a pooled worker. The response is queued on the writer before the coordinator hears the
-    /// worker is free (releasing the stream's slot); a large body asks to retire the worker (srv-small-job-p).
+    /// Run one request on a pooled worker. Notify the coordinator before queueing the response on the writer so
+    /// H2SrvWorkerDone is in the coordinator's FIFO mailbox before the peer can observe the response and send a
+    /// follow-up request (the stream's open bit still holds its slot until the writer finishes); a large body asks
+    /// to retire the worker (srv-small-job-p).
     // local
     // !caps: (!io !actors !e)
     fn srv_worker_run(handler: impl Fn(H2ReqMap) -> H2RespMap, writer: Pid<H2writercmd>, coord: Pid<H2srvcoordmsg>, sid: i64, req: H2ReqMap) -> bool {
@@ -1358,8 +1360,8 @@ pub mod acr_h2 {
             let status = ((__xar_t18_tmp851).get(&(sym(":status"))).cloned()).expect("record key present");
             let hdrs = ((__xar_t18_tmp851).get(&(sym(":headers"))).cloned()).expect("record key present");
             let body = ((__xar_t18_tmp851).get(&(sym(":body"))).cloned()).expect("record key present");
-            send(writer, h2wsendresp(sid, status, hdrs, body));
             send(coord, h2srvworkerdone(sid, self_(), srv_small_job_p(acr_h2_req_body(req), body)));
+            send(writer, h2wsendresp(sid, status, hdrs, body));
             true
         } else {
             panic!("{}", "Match failure");
