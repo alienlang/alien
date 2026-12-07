@@ -1283,9 +1283,14 @@ pub fn xa_air_opt_lv_i64_red_exit(ve_nm: Val, lp: Val, hvars: Val, evars: Val, d
     }
 }
 
-/// Maps scalar elementwise op to SIMD op for element type `ety`, or nil.
+/// Maps scalar elementwise op to SIMD op for element type `ety`, or nil. `f64` lanes also map `l.fdiv` / `l.fsqrt` to
+/// `v.div` / `v.sqrt` (`divpd`/`sqrtpd`, `fdiv`/`fsqrt` .2d, `f64x2.div`/`.sqrt`), each lane exactly the scalar op.
 pub fn xa_air_opt_lv_map_vop(op: Val, ety: Val) -> Val {
-    if ((ety == "f64") || (ety == "f32")) {
+    if ((ety == "f64") && (op == "l.fdiv")) {
+        "v.div"
+    } else if ((ety == "f64") && (op == "l.fsqrt")) {
+        "v.sqrt"
+    } else if ((ety == "f64") || (ety == "f32")) {
         if (op == "l.fadd") {
             "v.add"
         } else if (op == "l.fsub") {

@@ -1596,6 +1596,18 @@ def xan_pure_builtin_p(op):
         return True
     elif al_equal(__xar_case_k, sym("vec-get-or")):
         return True
+    elif al_equal(__xar_case_k, sym("vec-append")):
+        return True
+    elif al_equal(__xar_case_k, sym("vec-push")):
+        return True
+    elif al_equal(__xar_case_k, sym("vec-sub")):
+        return True
+    elif al_equal(__xar_case_k, sym("vec-take")):
+        return True
+    elif al_equal(__xar_case_k, sym("vec-drop")):
+        return True
+    elif al_equal(__xar_case_k, sym("vec-tail")):
+        return True
     elif al_equal(__xar_case_k, sym("pvec-empty")):
         return True
     elif al_equal(__xar_case_k, sym("pvec-len")):
