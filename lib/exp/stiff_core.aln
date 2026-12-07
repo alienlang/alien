@@ -257,13 +257,44 @@
   (def- color-columns ((j i64) (w i64) (n i64) (acc (list i64))) -> (list i64)
     (if (fx>= j n) acc (color-columns (fx+ j w) w n (cons j acc))))
 
-  ;; Probes only the listed columns with the ordinary increment widened by the factor m.
-  (def- widened ((y f64-vec) (v !f64-vec) (cols (list i64)) (atol f64) (m f64)) -> f64-vec
+  ;; The ordinary increment of a column at state x (perturb's step).
+  (def- base-step ((x f64) (atol f64)) -> f64
+    (maxf 4.9406564584124654e-324 (f64* 1.4901161193847656e-8 (maxf (absf x) atol))))
+
+  ;; The widest allowed probe, sqrt(eps) max(||y||_inf, 1): still a small step on the scale of the whole state.
+  (def- widen-cap ((y f64-vec) (i i64) (best f64)) -> f64
+    (if (fx= i (f64-vec-len y)) (f64* 1.4901161193847656e-8 (maxf best 1.0))
+      (widen-cap y (fx+ i 1) (maxf best (absf (f64-vec-ref y i))))))
+
+  ;; Columns whose previous increment (the ordinary one widened by m / 2^16) was still below the cap; a column whose
+  ;; own state already sets the scale of the whole state is never widened.
+  (def- below-cap ((y f64-vec) (cols (list i64)) (atol f64) (m f64) (cap f64) (acc (list i64))) -> (list i64)
+    (if (null cols) acc
+      (let ((j (car cols)))
+        (below-cap y (cdr cols) atol m cap
+          (if (f64< (f64* (base-step (f64-vec-ref y j) atol) (f64* m 1.52587890625e-5)) cap) (cons j acc) acc)))))
+
+  ;; Probes the listed columns with their ordinary increments widened by m, capped at cap, and moved away from zero so
+  ;; a probe never changes the sign of its coordinate.
+  (def- widened ((y f64-vec) (v !f64-vec) (cols (list i64)) (atol f64) (m f64) (cap f64)) -> f64-vec
     (if (null cols) v
-      (let* ((j (car cols)) (x (f64-vec-ref y j))
-             (d (f64* (maxf 4.9406564584124654e-324 (f64* 1.4901161193847656e-8 (maxf (absf x) atol))) m))
-             (a (if (f64> x 1.0) (f64- x d) (f64+ x d))))
-        (widened y (f64-vec-set v j (if (fin? a) a (f64- x d))) (cdr cols) atol m))))
+      (let* ((j (car cols)) (x (f64-vec-ref y j)) (d (minf cap (f64* (base-step x atol) m)))
+             (a (if (f64< x 0.0) (f64- x d) (f64+ x d))))
+        (widened y (f64-vec-set v j (if (fin? a) a (if (f64< x 0.0) (f64+ x d) (f64- x d)))) (cdr cols) atol m cap))))
+
+  ;; True when every stored row of column j gets a finite difference quotient from this probe.
+  (def- quotients-finite? ((yp f64-vec) (y f64-vec) (fp f64-vec) (f0 f64-vec) (j i64) (i i64) (last i64)) -> bool
+    (or (fx> i last)
+      (and (fin? (f64/ (f64- (f64-vec-ref fp i) (f64-vec-ref f0 i)) (f64- (f64-vec-ref yp j) (f64-vec-ref y j))))
+           (quotients-finite? yp y fp f0 j (fx+ i 1) last))))
+
+  ;; Listed columns whose probe quotients are all finite; any other column keeps its previous finite probe.
+  (def- finite-columns ((yp f64-vec) (y f64-vec) (fp f64-vec) (f0 f64-vec) (cols (list i64)) (lo i64) (hi i64) (n i64)
+                        (acc (list i64))) -> (list i64)
+    (if (null cols) acc
+      (let ((j (car cols)))
+        (finite-columns yp y fp f0 (cdr cols) lo hi n
+          (if (quotients-finite? yp y fp f0 j (first-row j lo hi) (last-row j lo n)) (cons j acc) acc)))))
 
   ;; Rewrites one column's stored rows from a probe, with scatter's quotient.
   (def- scatter-column ((v !f64-vec) (yp f64-vec) (y f64-vec) (fp f64-vec) (f0 f64-vec) (j i64) (i i64) (last i64)
@@ -282,17 +313,29 @@
           w lo hi n))))
 
   ;; A probe scaled by a small state or by atol can vanish next to larger terms of the same RHS row (an algebraic
-  ;; sum y1 + y2 + y3 - 1 at y2 = 0, say), which silently zeroes a real derivative. Lost columns are probed again
-  ;; 2^16, 2^32 and then 2^48 times wider until a row resolves; a column keeps its last finite probe, so an exact
-  ;; zero column stays zero, and columns resolved by the ordinary probe never take this path.
-  (def- widen ((f Rhs) (time f64) (y f64-vec) (f0 f64-vec) (v !f64-vec) (cols (list i64)) (m f64)
+  ;; sum y1 + y2 + y3 - 1 at y2 = 0, say), which silently zeroes a real derivative. A lost column whose increment is
+  ;; below the cap sqrt(eps) max(||y||_inf, 1) is probed again 2^16, 2^32 and then 2^48 times wider, never past the
+  ;; cap, until a row resolves. A column keeps its last finite quotients, so an exact zero column stays zero and a
+  ;; probe whose quotient overflows changes nothing; columns resolved by the ordinary probe never take this path.
+  (def- widen ((f Rhs) (time f64) (y f64-vec) (f0 f64-vec) (v !f64-vec) (cols (list i64)) (m f64) (cap f64)
                (w i64) (lo i64) (hi i64) (n i64) (atol f64)) -> !f64-vec
-    (if (or (null cols) (f64> m 3.0e14)) v
-      (let ((yp (widened y (f64-vec-scale y 1.0) cols atol m)))
-        (match (finite-rhs f time yp)
-          ((r/Err _e) v)
-          ((r/Ok fp) (widen f time y f0 (scatter-columns v yp y fp f0 cols w lo hi n)
-                       (lost-columns fp f0 cols lo hi n nil) (f64* m 65536.0) w lo hi n atol))))))
+    (let ((live (below-cap y cols atol m cap nil)))
+      (if (or (null live) (f64> m 3.0e14)) v
+        (let ((yp (widened y (f64-vec-scale y 1.0) live atol m cap)))
+          (match (finite-rhs f time yp)
+            ((r/Err _e) (if (null (cdr live)) v (widen-each f time y f0 v live m cap w lo hi n atol)))
+            ((r/Ok fp)
+             (let ((ok (finite-columns yp y fp f0 live lo hi n nil)))
+               (widen f time y f0 (scatter-columns v yp y fp f0 ok w lo hi n) (lost-columns fp f0 ok lo hi n nil)
+                 (f64* m 65536.0) cap w lo hi n atol))))))))
+
+  ;; After a shared widened probe fails, widens each column on its own, so a column whose wider probe leaves the
+  ;; RHS domain cannot stop the others of its color.
+  (def- widen-each ((f Rhs) (time f64) (y f64-vec) (f0 f64-vec) (v !f64-vec) (cols (list i64)) (m f64) (cap f64)
+                    (w i64) (lo i64) (hi i64) (n i64) (atol f64)) -> !f64-vec
+    (if (null cols) v
+      (widen-each f time y f0 (widen f time y f0 v (list (car cols)) m cap w lo hi n atol) (cdr cols) m cap w lo hi n
+        atol)))
 
   ;; Evaluates all disjoint probe colors with the same base derivative, widening any lost probe.
   (def- color ((f Rhs) (time f64) (y f64-vec) (f0 f64-vec) (v !f64-vec) (j i64) (w i64) (lo i64) (hi i64) (n i64) (atol f64))
@@ -305,7 +348,7 @@
           ((r/Ok fp)
            (let (((v1 !f64-vec) (scatter v yp y fp f0 j (first-row j lo hi) w lo hi n))
                  (lost (lost-columns fp f0 (color-columns j w n nil) lo hi n nil)))
-             (color f time y f0 (if (null lost) v1 (widen f time y f0 v1 lost 65536.0 w lo hi n atol))
+             (color f time y f0 (if (null lost) v1 (widen f time y f0 v1 lost 65536.0 (widen-cap y 0 0.0) w lo hi n atol))
                (fx+ j 1) w lo hi n atol)))))))
 
   ;; Validates dense (-1,-1) and banded layouts; every product fits in a fixnum.
