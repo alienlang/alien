@@ -32,6 +32,7 @@
 #define NET_FRAME_MAX 1514
 #define NET_RX_MAX (VIRTIO_NET_HDR_SIZE + NET_FRAME_MAX)
 #define NET_LEN 0x43000
+#define NET_DMA_OFF 0x1000 /* device DMA starts at the first ring; the control page below it stays guest-private */
 #define NET_RXD 0x1000
 #define NET_RXA 0x1400
 #define NET_RXU 0x1800
