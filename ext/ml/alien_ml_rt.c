@@ -409,6 +409,7 @@ static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero_in
     s->mmap_writable = false;
     s->host_ptr = host_ptr;
     s->dev_ptr = dev_ptr;
+    s->last_use_epoch = st->is_cuda ? (st->comp_epoch ? st->comp_epoch : 1u) : 0u;
     s->is_metal = metal_h != 0;
     s->metal_handle = metal_h;
     st->active_handles++;

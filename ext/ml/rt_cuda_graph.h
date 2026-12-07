@@ -566,6 +566,7 @@ static bool rt_cgraph_run(RtState *st, int id, bool do_sync, int repeat, bool pr
         }
     }
     st->cuda_launches += (uint64_t)repeat;
+    st->comp_any_slot_epoch = st->comp_epoch ? st->comp_epoch : 1u;
     if (do_sync) {
         if (use_ev) use_ev = st->cu.cuEventRecord(st->cu.ev_stop, stream) == CUDA_SUCCESS;
         if (rt_cuda_sync(st) != CUDA_SUCCESS) {
