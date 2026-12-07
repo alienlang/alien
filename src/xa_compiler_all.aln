@@ -33998,20 +33998,19 @@
 ;;; 8. Target-Neutral AIR-H -> AIR-L Legalization Pass (xa-air-h2l-*)
 ;;; ============================================================================
 
-;; State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 12-slot cold
+;; State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 11-slot cold
 ;; Hot slots:
 ;;  0: next-vid       1: cur-binsts-rev  2: fblks-rev       3: next-bid
-;;  4: blk-hdr (nil or (vec bname bparams battrs))           5: cold (12 slots)
+;;  4: blk-hdr (nil or (vec bname bparams battrs))           5: cold (11 slots)
 ;; Cold slots:
 ;;  0: used-vals      1: used-blks       2: subst           3: cur-src
 ;;  4: kind-map       5: data-kind-map   6: f64-unbox-map   7: elide-box-set
 ;;  8: trap-type (nil or (cons bid src))
 ;;  9: vector shape facts (nil or 9-slot vec, see xa-air-h2l-vs-*)
 ;; 10: block-local `h.f64.unbox` results (used only in their defining block; renamed instead of copied)
-;; 11: structurally tag-0 fixnum values (xa-air-h2l-note-fxw)
 (def xa-air-h2l-mk-st (used-vals used-blks subst)
   (vec 0 nil nil 0 nil
-    (vec used-vals used-blks subst nil (map) (map) (map) (map) nil nil nil (map))))
+    (vec used-vals used-blks subst nil (map) (map) (map) (map) nil nil nil)))
 
 ;; Read the next SSA value counter for fresh `l_*` AIR-L virtual registers.
 (def xa-air-h2l-st-vid (st) (vec-ref st 0))
@@ -34083,7 +34082,7 @@
   (let ((c (vec-ref st 5)))
     (xa-air-h2l-st-with-cold st
       (vec (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) (vec-ref c 3) kind-map
-        data-map (vec-ref c 6) (vec-ref c 7) (vec-ref c 8) (vec-ref c 9) (vec-ref c 10) (vec-ref c 11)))))
+        data-map (vec-ref c 6) (vec-ref c 7) (vec-ref c 8) (vec-ref c 9) (vec-ref c 10)))))
 
 ;; Replace the function-wide boxed-to-unboxed `f64` tracking map (entries valid wherever `def-blk[dst]` dominates under SSA).
 (def xa-air-h2l-st-set-f64map (st f64map)
@@ -34130,317 +34129,6 @@
   (let ((c (vec-ref st 5)))
     (xa-air-h2l-st-with-cold st
       (vec-set c 9 vs))))
-
-;; Read the set of values whose lowering made them fixnums by construction (xa-air-h2l-note-fxw).
-(def xa-air-h2l-st-fxw (st) (vec-ref (vec-ref st 5) 11))
-
-;; True when instruction `ins` defines `w` with its low 3 bits zero by construction: a left shift by 3 or more, or an
-;; `l.and` or `l.mul` with an immediate multiple of 8. alien-ir-verify proves the same results fixnums (GC-root rule
-;; R1) from the machine code alone, without the compiler's facts.
-(def xa-air-h2l-tag0-def-p (ins w)
-  (let ((ds (xa-air-inst-dsts ins))
-        (op (str (xa-air-inst-op ins)))
-        (args (xa-air-inst-args ins)))
-    (and (pairp ds) (null (cdr ds)) (equal (xa-air-v-dst-name (car ds)) w)
-         (equal (str (xa-air-v-dst-type (car ds))) "i64")
-         (pairp args) (pairp (cdr args))
-         (let ((a0 (car args)) (a1 (nth 1 args)))
-           (cond
-             ((equal op "l.shl")
-              (and (eq (xa-air-v-op-tag a1) 'imm-i) (xa-air-l-fixnum-fits (xa-air-v-op-arg1 a1))
-                   (fx>= (fxand (xa-air-v-op-arg1 a1) 63) 3)))
-             ((or (equal op "l.and") (equal op "l.mul"))
-              (or (and (eq (xa-air-v-op-tag a1) 'imm-i) (= (mod (xa-air-v-op-arg1 a1) 8) 0))
-                  (and (eq (xa-air-v-op-tag a0) 'imm-i) (= (mod (xa-air-v-op-arg1 a0) 8) 0))))
-             (t nil))))))
-
-;; Before `dname` is defined by `(l.fix.word w)`, record it as a fixnum by construction when the instruction emitted
-;; just before defines `w` that way (xa-air-h2l-tag0-def-p), as the inline word, byte and shift lowerings do; returns
-;; the state. A product keeps such a value as its tagged factor (xa-air-h2l-mul-untag-b-p).
-(def xa-air-h2l-note-fxw (dname op args st)
-  (if (and (equal op "l.fix.word") (pairp args) (eq (xa-air-v-op-tag (car args)) 'var)
-           (pairp (xa-air-h2l-st-insts st))
-           (xa-air-h2l-tag0-def-p (car (xa-air-h2l-st-insts st)) (xa-air-v-op-arg1 (car args))))
-    (let ((c (vec-ref st 5)))
-      (xa-air-h2l-st-with-cold st (vec-set c 11 (put (vec-ref c 11) dname t))))
-    st))
-
-;; True when operand `opnd` of a fixnum product carries a tag witness alien-ir-verify sees in the machine code: this
-;; lowering tag-checks it (`fix` nil: not statically proven) or it is a fixnum by construction (xa-air-h2l-note-fxw).
-(def xa-air-h2l-mul-witness-p (opnd fix st)
-  (or (not fix)
-      (and (eq (xa-air-v-op-tag opnd) 'var) (has (xa-air-h2l-st-fxw st) (xa-air-v-op-arg1 opnd)))))
-
-;; True when a product of two variable fixnums untags its second operand instead of its first. `(w >> 3) * v` is
-;; tag-correct only when `v` is a fixnum, so the tagged factor must be the operand with a visible witness whenever
-;; only one has one. Untagging a fixnum by construction (`x << 3`) lets strength reduction fold `(x << 3) >> 3` to
-;; the raw `x`, leaving a raw times a fact-trusted factor that alien-ir-verify cannot prove a fixnum (R1) when the
-;; product is live across a GC call, such as the cold call of an inline `bytes-u64-at`.
-(def xa-air-h2l-mul-untag-b-p (a-op b-op a-fix b-fix st)
-  (and (not (xa-air-h2l-mul-witness-p b-op b-fix st)) (xa-air-h2l-mul-witness-p a-op a-fix st)))
-
-;;; R1 product witness legalization (final AIR-L of a function, right before instruction selection)
-
-;; Defining instruction of SSA var `vn` in `fn` (its first destination is `vn`), or nil for a block parameter.
-(def xa-air-l-r1w-def (vn fn)
-  (let* ((blocks (xa-air-fn-blocks fn))
-         (ve (xa-air-v-val-entry vn (xa-air-fn-valtbl fn)))
-         (b (if (null ve) -1 (nth 3 ve)))
-         (i (if (null ve) -1 (nth 4 ve))))
-    (if (or (not (numberp b)) (not (numberp i)) (fx< b 0) (fx< i 0) (fx>= b (xa-air-v-nblks blocks)))
-      nil
-      (let* ((insts (xa-air-blk-insts (xa-air-v-blk-at blocks b)))
-             (d (if (fx< i (xa-air-v-ninsts insts)) (xa-air-v-inst-at insts i) nil))
-             (ds (if (null d) nil (xa-air-inst-dsts d))))
-        (if (and (pairp ds) (equal (xa-air-v-dst-name (car ds)) vn)) d nil)))))
-
-;; True when `ins` may reach a safepoint or a call: a call, an allocation, a barrier store (`l.store.wb`, whose
-;; remembered-set slow path is a call) or any AIR-H op.
-(def xa-air-l-r1w-call-ins-p (ins)
-  (let ((o (str (xa-air-inst-op ins))))
-    (or (xa-air-v-any-call-op-p o) (string-eq-at o 0 "l.alloc") (equal o "l.store.wb") (string-eq-at o 0 "h."))))
-
-;; True when an instruction of `insts[i..n)` satisfies xa-air-l-r1w-call-ins-p.
-(def xa-air-l-r1w-calls-p (insts i n)
-  (cond
-    ((fx>= i n) nil)
-    ((xa-air-l-r1w-call-ins-p (vec-ref insts i)) t)
-    (t (xa-air-l-r1w-calls-p insts (fx+ i 1) n))))
-
-;; Block names a terminator's operands `args` target (`blk-ref` operands and the targets of `sw-arm` operands).
-(def xa-air-l-r1w-targets (args acc)
-  (cond
-    ((null args) acc)
-    ((eq (xa-air-v-op-tag (car args)) 'blk-ref) (xa-air-l-r1w-targets (cdr args) (cons (xa-air-v-op-arg1 (car args)) acc)))
-    ((eq (xa-air-v-op-tag (car args)) 'sw-arm)
-     (xa-air-l-r1w-targets (cdr args) (cons (xa-air-v-op-arg1 (nth 2 (car args))) acc)))
-    (t (xa-air-l-r1w-targets (cdr args) acc))))
-
-;; xa-air-l-r1w-preds entries for edges from block `b` to the names `ts`.
-(def xa-air-l-r1w-preds-add (ts b m)
-  (if (null ts)
-    m
-    (let ((e (get m (car ts))))
-      (xa-air-l-r1w-preds-add (cdr ts) b (put m (car ts) (if (null e) (cons 1 b) (cons (fx+ (car e) 1) b)))))))
-
-;; Names of the handler blocks `h.catch.enter` instructions of `insts[i..n)` name (implicit unwind edges).
-(def xa-air-l-r1w-catch-targets (insts i n acc)
-  (if (fx>= i n)
-    acc
-    (let ((ins (vec-ref insts i)))
-      (xa-air-l-r1w-catch-targets insts (fx+ i 1) n
-        (if (equal (str (xa-air-inst-op ins)) "h.catch.enter")
-          (xa-air-l-r1w-targets (xa-air-inst-args ins) acc)
-          acc)))))
-
-;; Map from block name to `(edge-count . last-predecessor-index)` over `blocks[b..nb)`: terminator edges, the implicit
-;; edges of `h.catch.enter` handlers, and (seeded by xa-air-l-r1w-fn) the function entry into block 0.
-(def xa-air-l-r1w-preds (blocks b nb m)
-  (if (fx>= b nb)
-    m
-    (let* ((blk (vec-ref blocks b))
-           (tm (xa-air-blk-term blk))
-           (insts (xa-air-blk-insts blk))
-           (ts (if (pairp tm) (xa-air-l-r1w-targets (xa-air-term-args tm) nil) nil)))
-      (xa-air-l-r1w-preds blocks (fx+ b 1) nb
-        (xa-air-l-r1w-preds-add (xa-air-l-r1w-catch-targets insts 0 (vec-len insts) ts) b m)))))
-
-;; True when SSA var `vn` is defined before position `j` of block `b` with no instruction that may call in between
-;; (xa-air-l-r1w-call-ins-p): in `b` itself, or in one of up to `k` unique predecessors reached through call-free blocks.
-(def xa-air-l-r1w-local-p (vn b j fn preds k)
-  (let* ((blocks (xa-air-fn-blocks fn))
-         (ve (xa-air-v-val-entry vn (xa-air-fn-valtbl fn)))
-         (db (if (null ve) -1 (nth 3 ve)))
-         (di (if (null ve) -1 (nth 4 ve)))
-         (insts (xa-air-blk-insts (vec-ref blocks b)))
-         (here (and (numberp db) (fx= db b))))
-    (cond
-      ((not (numberp di)) nil)
-      ((xa-air-l-r1w-calls-p insts (if here (fx+ di 1) 0) j) nil)
-      (here (fx< di j))
-      ((fx<= k 0) nil)
-      (t
-       (let ((e (get preds (xa-air-blk-name (vec-ref blocks b)))))
-         (and (not (null e)) (fx= (car e) 1) (fx>= (cdr e) 0)
-              (xa-air-l-r1w-local-p vn (cdr e) (vec-len (xa-air-blk-insts (vec-ref blocks (cdr e)))) fn preds
-                (fx- k 1))))))))
-
-;; True when product factor `op` of the multiply at `insts[j]` of block `b` is a fixnum word alien-ir-verify proves
-;; whatever the register allocation: a constant multiple of 8, or an i64 left shift by 3 or more or `l.and` / `l.mul`
-;; by a multiple of 8 defined with no call before the multiply (xa-air-l-r1w-local-p; the proof then survives every
-;; move, spill and reload).
-(def xa-air-l-r1w-built-p (op b j fn preds)
-  (cond
-    ((eq (xa-air-v-op-tag op) 'imm-i)
-     (let ((n (xa-air-v-op-arg1 op))) (and (numberp n) (not (f64p n)) (= (mod n 8) 0))))
-    ((eq (xa-air-v-op-tag op) 'var)
-     (let ((d (xa-air-l-r1w-def (xa-air-v-op-arg1 op) fn)))
-       (and (not (null d)) (xa-air-h2l-tag0-def-p d (xa-air-v-op-arg1 op))
-            (xa-air-l-r1w-local-p (xa-air-v-op-arg1 op) b j fn preds 4))))
-    (t nil)))
-
-;; True when `insts[j]` (an `l.mul`) is followed by an `l.mulh` / `l.umulh` of the same operands, which the x86-64
-;; backend fuses into a one-operand multiply that carries no fixnum proof.
-(def xa-air-l-r1w-mulh-next-p (insts j)
-  (and (fx< (fx+ j 1) (vec-len insts))
-       (let ((nx (vec-ref insts (fx+ j 1))))
-         (and (xa-air-l-r1w-eq2 (str (xa-air-inst-op nx)) "l.mulh" "l.umulh")
-              (equal (xa-air-inst-args nx) (xa-air-inst-args (vec-ref insts j)))))))
-
-;; True when string `s` equals `a` or `b`.
-(def xa-air-l-r1w-eq2 (s a b)
-  (or (equal s a) (equal s b)))
-
-;; True when the `l.mul` / `l.mul.ovf` at `insts[j]` of block `b` has a register-allocation-proof fixnum factor
-;; (xa-air-l-r1w-built-p) and no fused high multiply (xa-air-l-r1w-mulh-next-p): its product is a proven fixnum.
-(def xa-air-l-r1w-mul-ok-p (insts j b fn preds)
-  (let ((a (xa-air-inst-args (vec-ref insts j))))
-    (and (pairp a) (pairp (cdr a)) (not (xa-air-l-r1w-mulh-next-p insts j))
-         (or (xa-air-l-r1w-built-p (nth 0 a) b j fn preds) (xa-air-l-r1w-built-p (nth 1 a) b j fn preds)))))
-
-;; True when operand `op` is a var in the tainted set `tm`.
-(def xa-air-l-r1w-tainted-op-p (op tm)
-  (and (eq (xa-air-v-op-tag op) 'var) (has tm (xa-air-v-op-arg1 op))))
-
-;; True when some operand of `args` is tainted (xa-air-l-r1w-tainted-op-p).
-(def xa-air-l-r1w-any-tainted-p (args tm)
-  (cond
-    ((null args) nil)
-    ((xa-air-l-r1w-tainted-op-p (car args) tm) t)
-    (t (xa-air-l-r1w-any-tainted-p (cdr args) tm))))
-
-;; True when `ins` re-establishes a fixnum proof whatever its inputs: an `l.and` with an immediate multiple of 8 or a
-;; left shift by an immediate 3 or more.
-(def xa-air-l-r1w-clears-p (ins)
-  (let ((op (str (xa-air-inst-op ins)))
-        (a (xa-air-inst-args ins)))
-    (and (pairp a) (pairp (cdr a))
-         (let ((c (nth 1 a)))
-           (and (eq (xa-air-v-op-tag c) 'imm-i) (numberp (xa-air-v-op-arg1 c)) (not (f64p (xa-air-v-op-arg1 c)))
-                (or (and (equal op "l.and") (= (mod (xa-air-v-op-arg1 c) 8) 0))
-                    (and (equal op "l.shl") (xa-air-l-fixnum-fits (xa-air-v-op-arg1 c))
-                         (fx>= (fxand (xa-air-v-op-arg1 c) 63) 3))))))))
-
-;; True when the first destination of `ins` is tainted by it, given the tainted set `tm`: an unproven product
-;; (xa-air-l-r1w-mul-ok-p) or an `i64` op other than a proof-restoring one (xa-air-l-r1w-clears-p) with a tainted
-;; operand. A tainted value may be a raw word to alien-ir-verify.
-(def xa-air-l-r1w-taints-p (insts j b fn preds tm)
-  (let* ((ins (vec-ref insts j))
-         (ds (xa-air-inst-dsts ins))
-         (op (str (xa-air-inst-op ins))))
-    (and (pairp ds) (equal (str (xa-air-v-dst-type (car ds))) "i64")
-         (cond
-           ((xa-air-l-r1w-eq2 op "l.mul" "l.mul.ovf") (not (xa-air-l-r1w-mul-ok-p insts j b fn preds)))
-           ((xa-air-l-r1w-clears-p ins) nil)
-           ((string-eq-at op 0 "l.") (xa-air-l-r1w-any-tainted-p (xa-air-inst-args ins) tm))
-           (t nil)))))
-
-;; Tainted set `tm` after the instructions `insts[j..n)` of block `b`.
-(def xa-air-l-r1w-taint-insts (insts j n b fn preds tm)
-  (if (fx>= j n)
-    tm
-    (xa-air-l-r1w-taint-insts insts (fx+ j 1) n b fn preds
-      (if (xa-air-l-r1w-taints-p insts j b fn preds tm)
-        (put tm (xa-air-v-dst-name (car (xa-air-inst-dsts (vec-ref insts j)))) t)
-        tm))))
-
-;; Tainted set `tm` after marking each `i64` block parameter of `params` whose incoming argument in `vals` is tainted.
-(def xa-air-l-r1w-taint-params (params vals tm)
-  (if (or (null params) (null vals))
-    tm
-    (xa-air-l-r1w-taint-params (cdr params) (cdr vals)
-      (if (and (equal (str (xa-air-v-param-type (car params))) "i64") (xa-air-l-r1w-tainted-op-p (car vals) tm))
-        (put tm (xa-air-v-param-name (car params)) t)
-        tm))))
-
-;; Tainted set `tm` after the edge arguments of terminator operands `args` (`blk-ref` and `sw-arm` targets).
-(def xa-air-l-r1w-taint-edges (args fn tm)
-  (if (null args)
-    tm
-    (let* ((a (car args))
-           (br (cond ((eq (xa-air-v-op-tag a) 'blk-ref) a) ((eq (xa-air-v-op-tag a) 'sw-arm) (nth 2 a)) (t nil)))
-           (bi (if (null br) nil (get (xa-air-fn-blkidx fn) (xa-air-v-op-arg1 br)))))
-      (xa-air-l-r1w-taint-edges (cdr args) fn
-        (if (numberp bi)
-          (xa-air-l-r1w-taint-params (xa-air-blk-params (vec-ref (xa-air-fn-blocks fn) bi)) (nth 2 br) tm)
-          tm)))))
-
-;; One pass of the taint analysis over `blocks[b..nb)`.
-(def xa-air-l-r1w-taint-blks (blocks b nb fn preds tm)
-  (if (fx>= b nb)
-    tm
-    (let* ((blk (vec-ref blocks b))
-           (insts (xa-air-blk-insts blk))
-           (tm1 (xa-air-l-r1w-taint-insts insts 0 (vec-len insts) b fn preds tm))
-           (term (xa-air-blk-term blk)))
-      (xa-air-l-r1w-taint-blks blocks (fx+ b 1) nb fn preds
-        (if (pairp term) (xa-air-l-r1w-taint-edges (xa-air-term-args term) fn tm1) tm1)))))
-
-;; Fixpoint of xa-air-l-r1w-taint-blks from `tm` (the set only grows, so it ends within the number of values).
-(def xa-air-l-r1w-taint-fix (blocks nb fn preds tm)
-  (let ((tm1 (xa-air-l-r1w-taint-blks blocks 0 nb fn preds tm)))
-    (if (fx= (map-len tm1) (map-len tm)) tm1 (xa-air-l-r1w-taint-fix blocks nb fn preds tm1))))
-
-;; `attrs` without its `tag0` entries.
-(def xa-air-l-r1w-drop-tag0 (attrs acc)
-  (cond
-    ((null attrs) (reverse acc))
-    ((and (pairp (car attrs)) (equal (str (car (car attrs))) "tag0")) (xa-air-l-r1w-drop-tag0 (cdr attrs) acc))
-    (t (xa-air-l-r1w-drop-tag0 (cdr attrs) (cons (car attrs) acc)))))
-
-;; True when `ins` is an `l.fix.word` carrying `tag0` whose operand is tainted in `tm`.
-(def xa-air-l-r1w-strip-p (ins tm)
-  (and (equal (str (xa-air-inst-op ins)) "l.fix.word")
-       (xa-air-v-has-attr-p (xa-air-inst-attrs ins) "tag0")
-       (pairp (xa-air-inst-args ins))
-       (xa-air-l-r1w-tainted-op-p (car (xa-air-inst-args ins)) tm)))
-
-;; Instructions of one block with the `tag0` of every tainted `l.fix.word` dropped, or nil when none is.
-(def xa-air-l-r1w-insts (insts i n tm acc chg)
-  (if (fx>= i n)
-    (if chg (xa-air-list-to-vec (reverse acc)) nil)
-    (let ((ins (vec-ref insts i)))
-      (if (xa-air-l-r1w-strip-p ins tm)
-        (xa-air-l-r1w-insts insts (fx+ i 1) n tm
-          (cons (xa-air-mk-inst (xa-air-inst-dsts ins) (xa-air-inst-op ins) (xa-air-inst-args ins) (xa-air-inst-facts ins)
-                  (xa-air-inst-src ins) (xa-air-l-r1w-drop-tag0 (xa-air-inst-attrs ins) nil))
-            acc)
-          t)
-        (xa-air-l-r1w-insts insts (fx+ i 1) n tm (cons ins acc) chg)))))
-
-;; Blocks `blocks[b..)` rewritten by xa-air-l-r1w-insts onto `acc`, with `chg` true once any block changed.
-(def xa-air-l-r1w-blks (blocks b nb tm acc chg)
-  (if (fx>= b nb)
-    (if chg (xa-air-list-to-vec (reverse acc)) nil)
-    (let* ((blk (vec-ref blocks b))
-           (insts (xa-air-blk-insts blk))
-           (ni (xa-air-l-r1w-insts insts 0 (vec-len insts) tm nil nil)))
-      (xa-air-l-r1w-blks blocks (fx+ b 1) nb tm
-        (cons (if (null ni)
-                blk
-                (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) ni
-                  (xa-air-blk-term blk) (xa-air-blk-attrs blk)))
-          acc)
-        (or chg (not (null ni)))))))
-
-;; GC-root rule R1 legalization of a function's final AIR-L, run by both backends before instruction selection.
-;; Products whose fixnum proof alien-ir-verify might not see after register allocation (no constant or call-free
-;; built factor, xa-air-l-r1w-mul-ok-p) taint every `i64` value computed from them up to a proof-restoring mask or
-;; shift, through block parameters too; each `l.fix.word` of a tainted value loses `tag0`, so the backend masks it.
-(def xa-air-l-r1w-fn (fn)
-  (let* ((blocks (xa-air-fn-blocks fn))
-         (nb (xa-air-v-nblks blocks)))
-    (if (fx= nb 0)
-      fn
-      (let* ((preds0 (put (map) (xa-air-blk-name (vec-ref blocks 0)) (cons 1 -1)))
-             (preds (xa-air-l-r1w-preds blocks 0 nb preds0))
-             (tm (xa-air-l-r1w-taint-fix blocks nb fn preds (map)))
-             (nbs (if (fx= (map-len tm) 0) nil (xa-air-l-r1w-blks blocks 0 nb tm nil nil))))
-        (if (null nbs)
-          fn
-          (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn) (xa-air-fn-effects fn)
-            (xa-air-fn-caps fn) nbs (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn)
-            (xa-air-fn-attrs fn)))))))
 
 ;; Allocate a fresh `l_*` SSA variable name avoiding all pre-existing value names in the function.
 (def xa-air-h2l-fresh-val (st)
@@ -34510,10 +34198,9 @@
 (def xa-air-h2l-emit-facts (dsts op args facts attrs st)
   (xa-air-h2l-emit-inst (xa-air-mk-inst dsts op args facts (xa-air-h2l-st-src st) attrs) st))
 
-;; Emit a single-destination AIR-L instruction writing into an already-named SSA variable (noting a fixnum built by
-;; construction, xa-air-h2l-note-fxw).
+;; Emit a single-destination AIR-L instruction writing into an already-named SSA variable.
 (def xa-air-h2l-emit-dst (dname ty op args attrs st)
-  (xa-air-h2l-emit (list (list dname ty)) op args attrs (xa-air-h2l-note-fxw dname op args st)))
+  (xa-air-h2l-emit (list (list dname ty)) op args attrs st))
 
 ;; Emit a single-destination AIR-L instruction into a fresh `l_*` SSA variable with no attributes.
 (def xa-air-h2l-emit-fresh (ty op args st)
@@ -35236,8 +34923,7 @@
       (cdr rr))))
 
 ;; Lower any `h.fx.*` arithmetic, bitwise, shift, comparison, or divmod instruction into guarded AIR-L
-;; integer operations. A product of two variables untags the operand without a visible tag witness
-;; (xa-air-h2l-mul-untag-b-p), so its tagged factor is the checked or by-construction one.
+;; integer operations.
 (def xa-air-h2l-emit-fx (op a-op b-op dst attrs a-fix b-fix a-const b-const st)
   (let* ((gr (xa-air-h2l-guard-fx2 a-op b-op a-fix b-fix a-const b-const st))
          (wa-op (nth 0 gr))
@@ -35265,9 +34951,8 @@
                    ((not (null b-const))
                     (xa-air-h2l-emit-fresh "i64" "l.mul" (list wa-op (list 'imm-i (cdr b-const))) st1))
                    (t
-                    (let* ((sw (xa-air-h2l-mul-untag-b-p a-op b-op a-fix b-fix st1))
-                           (ur (xa-air-h2l-emit-fresh "i64" "l.sar" (list (if sw wb-op wa-op) (list 'imm-i 3)) st1)))
-                      (xa-air-h2l-emit-fresh "i64" "l.mul" (list (list 'var (car ur)) (if sw wa-op wb-op)) (cdr ur)))))))
+                    (let ((aur (xa-air-h2l-emit-fresh "i64" "l.sar" (list wa-op (list 'imm-i 3)) st1)))
+                      (xa-air-h2l-emit-fresh "i64" "l.mul" (list (list 'var (car aur)) wb-op) (cdr aur)))))))
          (xa-air-h2l-emit-dst dst "val" "l.fix.word" (list (list 'var (car rr))) t0-attrs (cdr rr))))
       ((equal op "h.fx.shl")
        (let* ((sr (if (not (null b-const))
@@ -35358,8 +35043,7 @@
       (cons rw))))
 
 ;; Lower generic `h.add`/`h.sub`/`h.mul` into an inline fixnum fast path with overflow check and cold
-;; runtime fallback (`rt_add2`/`sub2`/`mul2`). A product of two variables passes its operands swapped when only the
-;; first has a visible tag witness (xa-air-h2l-mul-untag-b-p), so the body untags the other one.
+;; runtime fallback (`rt_add2`/`sub2`/`mul2`).
 (def xa-air-h2l-emit-gen-arith (info a-op b-op dst a-fix b-fix a-const b-const st)
   (let* ((ovf-op (nth 0 info))
          (rt-lbl (nth 1 info))
@@ -35384,9 +35068,7 @@
                        (fblk (car brf))
                        (s0 (xa-air-h2l-close-blk (xa-air-h2l-br-term ok-v fblk nil sblk nil src) (cdr brf))))
                   (xa-air-h2l-open-blk fblk nil nil s0))))
-         (sw (and is-mul (null a-const) (null b-const) (xa-air-h2l-mul-untag-b-p a-op b-op a-fix b-fix st2)))
-         (bdr (xa-air-h2l-emit-gen-arith-body ovf-op is-mul (if sw wb-op wa-op) (if sw wa-op wb-op) a-const b-const
-                (null ok-v) oblk sblk src st2))
+         (bdr (xa-air-h2l-emit-gen-arith-body ovf-op is-mul wa-op wb-op a-const b-const (null ok-v) oblk sblk src st2))
          (rw (car bdr))
          (st5 (cdr bdr))
          (st6 (xa-air-h2l-open-blk oblk nil nil st5))
@@ -106902,7 +106584,7 @@ mA U7 ^eA !mA0 #EA ItYB @UA #BA FFz2pD @eA
 nA U7 ^eA !nA0 #FA ItYB @UA #BA FFz2pD @eA
 oA U7 ^eA !oA0 #GA ItYB @UA #BA FFz2pD @eA
 pA U9 ^qArAsAeA &8:tA !pA0 .A .LuA .N6160 .N1 .N48 .N6160 .N1 .N49 .N6160 .N1 .N50 .N6160 .N1 .N51 .N6160 .N1 .N52 .N6160 .N1 .N53 .N6160 .N1 .N54 .N6160 .N1 .N55 .N6160 .N1 .N56 .N6160 .N1 .N57 .N6160 .N2 .N12337 .N6160 .N2 .N12593 .N6160 .N2 .N12849 .N6160 .N2 .N13105 .N6160 .N2 .N13361 .N6160 .N2 .N13617 .N6160 .N2 .N13873 .N6160 .N2 .N14129 .N6160 .N2 .N14385 .N6160 .N2 .N14641 .N6160 .N2 .N12338 .N6160 .N2 .N12594 .N6160 .N2 .N12850 .N6160 .N2 .N13106 .N6160 .N2 .N13362 .N6160 .N2 .N13618 .N6160 .N2 .N13874 .N6160 .N2 .N14130 .N6160 .N2 .N14386 .N6160 .N2 .N14642 .N6160 .N2 .N12339 .N6160 .N2 .N12595 .N6160 .N2 .N12851 .N6160 .N2 .N13107 .N6160 .N2 .N13363 .N6160 .N2 .N13619 .N6160 .N2 .N13875 .N6160 .N2 .N14131 .N6160 .N2 .N14387 .N6160 .N2 .N14643 .N6160 .N2 .N12340 .N6160 .N2 .N12596 .N6160 .N2 .N12852 .N6160 .N2 .N13108 .N6160 .N2 .N13364 .N6160 .N2 .N13620 .N6160 .N2 .N13876 .N6160 .N2 .N14132 .N6160 .N2 .N14388 .N6160 .N2 .N14644 .N6160 .N2 .N12341 .N6160 .N2 .N12597 .N6160 .N2 .N12853 .N6160 .N2 .N13109 .N6160 .N2 .N13365 .N6160 .N2 .N13621 .N6160 .N2 .N13877 .N6160 .N2 .N14133 .N6160 .N2 .N14389 .N6160 .N2 .N14645 .N6160 .N2 .N12342 .N6160 .N2 .N12598 .N6160 .N2 .N12854 .N6160 .N2 .N13110 .N6160 .N2 .N13366 .N6160 .N2 .N13622 .N6160 .N2 .N13878 .N6160 .N2 .N14134 .N6160 .N2 .N14390 .N6160 .N2 .N14646 .N6160 .N2 .N12343 .N6160 .N2 .N12599 .N6160 .N2 .N12855 .N6160 .N2 .N13111 .N6160 .N2 .N13367 .N6160 .N2 .N13623 .N6160 .N2 .N13879 .N6160 .N2 .N14135 .N6160 .N2 .N14391 .N6160 .N2 .N14647 .N6160 .N2 .N12344 .N6160 .N2 .N12600 .N6160 .N2 .N12856 .N6160 .N2 .N13112 .N6160 .N2 .N13368 .N6160 .N2 .N13624 .N6160 .N2 .N13880 .N6160 .N2 .N14136 .N6160 .N2 .N14392 .N6160 .N2 .N14648 .N6160 .N2 .N12345 .N6160 .N2 .N12601 .N6160 .N2 .N12857 .N6160 .N2 .N13113 .N6160 .N2 .N13369 .N6160 .N2 .N13625 .N6160 .N2 .N13881 .N6160 .N2 .N14137 .N6160 .N2 .N14393 .N6160 .N2 .N14649 AZ/xHQXDI14R6j6B1tU6 @sA IF4/YMAAAcHII1YB @uA I1IP/hUA4j0gILQZIdMBlAOAAAAAAAAADjUi4jUw4/DSB//AIFzxIlyxIloxINo5BkO @rA FFz2pD @eA
-vA A99 ^wAxAyAzA0AGA1AKA2A3A &96:tA !vA0 .A .L4A .N1 .N10 .N100 .N1000 .N10000 .N100000 .N1000000 .N10000000 .N100000000 .N1000000000 .N10000000000 .N100000000000 .N1000000000000 .N10000000000000 .N100000000000000 .N1000000000000000 .N10000000000000000 .N100000000000000000 .N1000000000000000000 .N-8446744073709551616 #IA INI74hUi7jUjP5v9BfwDFOkBAAATN+l/MlYXg30ibhATJ2F2lh0iEUCQBAAAINI+CUnEItYfgj0gHDBTJ6N6 @zA rnVTFu9DOmaBAAASLWE4INIwQg0D2iASDmfL0xQM2j0xFBNAAAAArfRSDufAPQYaFAAA+GAAAAASHXE0BAAAAw0idBdTFu9DF61AAAASDmOMINY+J8ghQNAAAg0i9BOSDeMEItYdYjO @3A oewDE2xAAAASJaMSB7uAIFN6Jl4wJN44BwUidhMSLWE2IlC8I1DAAAABP8IMFAAAINI+S8gjzCAAAUGSLSQJAFAAAg0g4LQdFk+nAAAAItYRgj0gADBSJG/6BZmLP8BhAAAAAAwDfAASLSBCJtLMwADMwADMwwUMaj0vGYgBGYgBGYASBcNSJofS7CP8wDP8wDP8MVo21dDSDGMCI1YUIw0idhNT5otf/uOJm5yDfQIAAAAAA8wHAg0D2SBCINo6wg0g6nwDHmQBAAASDGcAMtYXYzUOZzH4p/OBAAASJiMSpAPSDivEP8IICAAAxAMSJWH4JloxIlYRgiUiwz0idhNT5g9DNKNBAAQZItIBlAUAAAASDivA1pwvCAAAAgO @0A I14QOg0iNhNTL2F4MlS2INY+S8AnB/gtJnUjTJBSFmMdKw0idhNTJ2FwrTASJWFwItYVgHTyp7IAAAgZu8wHECAAAAAAItINQk0uwADMwADMwADTx4NS/agBGYgBGYgBIFw9Ilw9JtL8wDP8wDP8wzUhf/QhGCAAAgUa2HgCAAASB7OCJt7/A8PA/Dw/AwUIejUa2HAAkBASB7OEJt7//DAA//PAAwUIen0uBAAAAAxJAAQSP868IFs7ggUaJDQ41XASBEPSDKMCI1ocIw0idBMT549DOu2////6jY2DfQIAAAAAAg0D2SDEINo7wg0g+nwdZg0aJrASBEPSDKcAMtYXAzUOazX3pT7AAAASJ2EuIlYVwiUiFBKTL2F4Mlj2PQogAAAANVo90dDSJCNTpgNSN2A @4A ItINBjUwmPATJeP6 @KA MtYX42UhbTXGMlo3IFs5DgUiHjO @GA rjASLWEuIFM4DgUiFBKSLWEsMtYXAzUOYj0iFBKfkg0iNBLSJ2E4JloxIlYRgiUiIz0idhNT5g9DMmk///f6WMAAAgUiBv+AMlY8MtYXI3UhbTXBIVYy11BSJicZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDjUiPj0idBPTLWH6IlI7dlO @2A Il43ItYTIj0idBPTLWH6IlI7dlO @yA lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNMSL2E2IlS8IFY+AAAAE8wjxIAAA8rEAAAAINY+Sg0DClPSNyjPJlY8FFDwp3IAAAgZP8BhAAAAAAgTLSBCJtLMwADMwADMw0UMajkuGYgBGYgBGYATBINTJIdS7CP8wDP8wDP8MVo2PUohAAAANlm0BoAAAkUwqjQS7+PA/Dw/A8PANFi2Nlm0BAAZAkUwqDRS7+//AAw//DAANFi2NlGwAEe9Fk0uBAAAAAxJAAQTP860JFs6g0UAQn0gBjQTNGFCJlj+PY4b////rfiZu8wHECAAAAAAP8BAK9gtUgASDqOMINo+JcHENtGwKkUAQn0gBHQS5kvchj0g5LxDGSLAAAQS5k/DCuKAAAgSPYLDIg0gpDDSDmfCPcImAAAAr3jZP8BhAAAAAAgSLyACJtLMwADMwADMwwUMZjkuGYgBGYgBGYASBoMSJEdS7CP8wDP8wDP8MVY21dTSDGMCJ1YSIw0idhNT5ktf/uOJm5yDfQIAAAAAA8wHAo0D2yACINY6wg0g5nwDH6SAAAQSDGcAMtYXY3UOZzH4pTRAAAASJ+NSL2E0ItYXwz0i1hOSJyeXpD @yA MtYXQ3Uhb/QlA/gtAzUiBj09ZjUhAzUiAj0DFFMSBD+Alh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM #JA #JA oD @xA #KA oD @xA #KA oD @wA #KA Iloypnw+//PSJqc6Bs///zUixnu68///IlYT4iUiVBb6Hx///zUiKnO5+///Mloypzt///P
+vA A99 ^wAxAyAzA0AGA1AKA2A3A &96:tA !vA0 .A .L4A .N1 .N10 .N100 .N1000 .N10000 .N100000 .N1000000 .N10000000 .N100000000 .N1000000000 .N10000000000 .N100000000000 .N1000000000000 .N10000000000000 .N100000000000000 .N1000000000000000 .N10000000000000000 .N100000000000000000 .N1000000000000000000 .N-8446744073709551616 #IA INI74hUi7jUjP5v9BfwDFOkBAAATN+l/MlYXg30ibhATJ2F2lh0iEUCQBAAAINI+CUnEItYfgj0gHDBTJ6N6 @zA rnVTFu9DOmaBAAASLWE4INIwQg0D2iASDmfL0xQM2j0xFBNAAAAArfRSDufAPQYaFAAA+GAAAAASHXE0BAAAAw0idBdTFu9DF61AAAASDmOMINY+J8ghQNAAAg0i9BOSDeMEItYdYjO @3A oewDE2xAAAASJaMSB7uAIFN6Jl4wJN44BwUidhMSLWE2IlC8I1DAAAABP8IMFAAAINI+S8gjzCAAAUGSLSQJAFAAAg0g4LQdFk+nAAAAItYRgj0gADBSJG/6BZmLP8BhAAAAAAwDfAASLSBCJtLMwADMwADMwwUMaj0vGYgBGYgBGYASBcNSJofS7CP8wDP8wDP8MVo21dDSDGMCI1YUIw0idhNT5otf/uOJm5yDfQIAAAAAA8wHAg0D2SBCINo6wg0g6nwDHmQBAAASDGcAMtYXYzUOZzH4p/OBAAASJiMSpAPSDivEP8IICAAAxAMSJWH4FFj9IlYRgiUiwz0idhNT5g9DNKNBAAQZItIBlAUAAAASDivA1pwvCAAAAgO @0A I14QOg0iNhNTL2F4MlS2INY+S8AnB/gtJnUjTJBSFmMdKw0idhNTJ2FwrTASJWFwItYVgHTyp7IAAAgZu8wHECAAAAAAItINQk0uwADMwADMwADTx4NS/agBGYgBGYgBIFw9Ilw9JtL8wDP8wDP8wzUhf/QhGCAAAgUa2HgCAAASB7OCJt7/A8PA/Dw/AwUIejUa2HAAkBASB7OEJt7//DAA//PAAwUIen0uBAAAAAxJAAQSP868IFs7ggUaJDQ41XASBEPSDKMCI1ocIw0idBMT549DOu2////6jY2DfQIAAAAAAg0D2SDEINo7wg0g+nwdZg0aJrASBEPSDKcAMtYXAzUOazX3pT7AAAASJ2EuIlYVwiUiFBKTL2F4Mlj2PQogAAAANVo90dDSJCNTpgNSN2A @4A ItINBjUwmPATJeP6 @KA MtYX42UhbTXGMlo3IFs5DgUiHjO @GA rjASLWEuIFM4DgUiFBKSLWEsMtYXAzUOYj0iFBKfkg0iNBLSJ2E4JloxIlYRgiUiIz0idhNT5g9DMmk///f6WMAAAgUiBv+AMlY8MtYXI3UhbTXBIVYy11BSJicZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDjUiPj0idBPTLWH6IlI7dlO @2A Il43ItYTIj0idBPTLWH6IlI7dlO @yA lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNMSL2E2IlS8IFY+AAAAE8wjxIAAA8rEAAAAINY+Sg0DClPSNyjPJlY8FFDwp3IAAAgZP8BhAAAAAAgTLSBCJtLMwADMwADMw0UMajkuGYgBGYgBGYATBINTJIdS7CP8wDP8wDP8MVo2PUohAAAANlm0BoAAAkUwqjQS7+PA/Dw/A8PANFi2Nlm0BAAZAkUwqDRS7+//AAw//DAANFi2NlGwAEe9Fk0uBAAAAAxJAAQTP860JFs6g0UAQn0gBjQTNGFCJlj+PY4b////rfiZu8wHECAAAAAAP8BAK9gtUgASDqOMINo+JcHENtGwKkUAQn0gBHQS5kvchj0g5LxDGSLAAAQS5k/DCuKAAAgSPYLDIg0gpDDSDmfCPcImAAAAr3jZP8BhAAAAAAgSLyACJtLMwADMwADMwwUMZjkuGYgBGYgBGYASBoMSJEdS7CP8wDP8wDP8MVY21dTSDGMCJ1YSIw0idhNT5ktf/uOJm5yDfQIAAAAAA8wHAo0D2yACINY6wg0g5nwDH6SAAAQSDGcAMtYXY3UOZzH4pTRAAAASJ+NSL2E0ItYXwz0i1hOSJyeXpD @yA MtYXQ3Uhb/QlA/gtAzUiBj09ZjUhAzUiAj0DFFMSBD+Alh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM #JA #JA oD @xA #KA oD @xA #KA oD @wA #KA Iloypnw+//PSJqc6Bs///zUixnu68///IlYT4iUiVBb6Hx///zUiKnO5+///Mloypzt///P
 5A U15 ^vA6A7A8A $12:p5GdgUGewV2Y0NHIp5GdldWZyxCIzRncsAybyBiZ2QDLgc2b0BC !5A0 IlI+INI4HQXZINI+GQ3XINI+C8Ah @vA VhUilrGAINI7Ig0g4XQdSg0iHtPSlgPAAAAS9gNAAAAdqgUjFA @9A Ilo/I1IeCgO @8A #LA IlI7dlO @6A #MA pD @vA
 +A U16 ^/AAB !+A0 #NA @/A #OA @/A IFs/DIPSPoizy/AWBnO @AB
 /A U2 ^ABBB !/A0 #PA @BB #QA @BB mR0Dvhv8PARRoLfQPg1xItYXwjUis3V6 @AB
@@ -106965,7 +106647,7 @@ VC U6 ^ !VC0 INo/CQ3IINo/BQHDxAcZIlIBlAOAAAwwLeEGlh0xEUC4AAAAAAAAAMMSLeEGlh0xEUC
 WC U8 ^EAFA !WC0 IVo9PkI @FA JtLAAAAAAAAAQwUOfbnPVhUilrGAINI7IgUi9B/vCAAAAg0xG/////P6 @EA MtYXwzUiYJRZIdMBlAOAAAAAAAAAIlI7dNc6 @FA #eA
 NA A162 ^OAFAWCVC0AoBGA2AFCLCGCEAxAMCGB !NA0 #SA @TB VhUilrWBTFkVBdlaHo2BIFI7QHAAAgUi7nUi2jUiVhMSFKddPgO @MC INI+B8AhEpAAA0Uh2/AhqoAAAgUifjO @GC #jA @GC IlYRYjUiYj0gobASL2E2I1YS6jUiNBMTLiFCMlYX4y0iZhATJ2FsItISQg0iVBMSLKFErvhZP8BhAAAAAAAQLSHiUgUh2/Qh4pAAAg0gpHASDmfA/he6gpAAA8wHAg0iNBMQLyUkUgUhJ/QhmpAAAg0gqHASDqfA/Re6OpAAAgUhS/gj7mAAAg0g6HQdQg0iNB8iJhBSFm8DEWaCAAATL2FqJN4+C8XGINo+C83Elh0iMUCQBAAAINY+C8QhxhAAAUGSLSQJAFAAAg0g4LQdAx0idBaSDufA0lCSJWIM////ItYRoyUOYLXGINIwBwUKYn0DvOMSL2EqINYwBgUj8gw6Ig0iFhKSNiXAoD @0A MtYXI3UhbTHCxAMSJWE0rLBSL2Hq+GAAAAA6 @EA IlYRQz0idhcTFuddFUUM2veFItYfgi0gHHgvBAAAAgO @EA JloxI14SSg0iFhNSDCsEItYVQjUjyJRSN6nEMtYXgm0g7HwDEahBAAASJWIM////ItYRoyUOY/ggCXAAAkUiDn0g7/hfrkUj7FASBfuAoD @oB Jl4xItYfgiUwnLA6 @oB J14TOgUjw5ASJ2EmrLBSNWJA+///I1YtA6///jUiVhJSNOkEIlYRQi0iNhNSNGlEItYTQj0gBLBSJ2EiJ1oTSgUiNBITL2FmMlYn49///jUi1C3///PSL2EoINY6BQ0icoYu/BAAA00D9udSPU0yINY8/wUjZBOTJ2Ja////NV42PQIwAAAA/CCAAAATp8dRxkcRxA86wApQLSggItYjo9///nUiDn00jzUiZzUCJz0idC3////QJywgIlY+INN6JNIwBkUiBz0idBaT5gtcIHDwxI964YGkMtYXQW0iEMJSL2Ia////Nl4wJN94MlY2IlQwINWwMtYn49///HUiEMJSJmfSTjOSDKcAMlIwMtYXoyUOaLXwINGwIlYjw8///jUiFCy///PTJiNSBDuAItYj49///jUABj0iFCy///fiBk+eAAAAxA86gYmLP8BhAAAAAAwDfAASjxggMtYnw9///HUiMMISDCcAMtYXgyUOYLH5xA86Xw0idBZSjxwgMtYn49///HUiMMISDCcAMtYXoyUOYLH4xAMSJ2IM////IlYhg8///zUiYjUwgLASL2Ie////IFQwItYhg8///nYAItYRgi0goHATL2Jc////FtIHDyUidBJSLWEoINI6Cw0idC3///fRLyxgMlYng9///j0iFhKTL2FoMlC2IlYhY9///n+gCAAAm5yDfQIAAAAAA8wHABASBDuAMtYXYyUAYnUiBz0idBqQLSAmJ14U/X0icEJTJ2JU////ItYVgi0gqLQRLSRkIFM4g0UiYnUCAz0idBJTJCcTFu9DEasBAAQMSn09zj0iVBJSP8K0Nl4wJly0MlYnQ9///n0uAAAAAEAAAAAT5g9cJw0iFC1////6Mh0iFBZQ7+////fSP86wJlCw4+/////60YmLP8BhAAAAAAAkItYlg9///j0DvCNTJeMSBfOIMlw1Ilj+PYoYGAAAINI6Bw0idBZTBgdS7CAAAAQAAAAANlD2yhc67YAAAw0idBaSRvOTJ2JU////FFj0xkcM2vecm5yDfQIAAAAAAYGkMtYnw9///n0iEMPS3feSJCMSJWJS////O1IFQk0iEEPSJKMTpINSpocT5I8DSG8D2mMTL2JS////MFQ2JlIwJNI8/3UIQzUMQj0gw/PShAdSJAcSBj+PJlIFxj0gGHQSJqMTJGMTL2JU////Mlj3y94SNSwGrPkZP8BhAAAAAAATL2Jc////BtIFDi0DveNTBINQJadRLSQgJlC8JlCyIFs6g0UhA/AmB/gtJn0YwHUi0EISDCcAJlo0MtYXgyUOYLXvDtIBZyUKQjUKIj0YIPUiMkJSFCceVh0gvHQMAHTyrTjZu8wHECAAAAAAP8BABtIFJy0idC3///fQLSziIFg8IFgwINmwBlIBJiUwqDCSDGcAIlI0MtYXgyUOZLH0DtIDZiUABj0YBPUiEkJTL2FyNV421xCSjdMSJ2IM////IlYhg8///j0iFi1///PSBDuAItYTIiUABj0iFCy///fiBg0iFi1///PSDieAIlYhY9///jUhA/QiC2///z0idhcTFuddVhUiFCz///PSLWEuMtYXwyUOYX3BxAc6ZEAAAEDwxk86c8wHECAAAAAAMtYn49///H0iUsISFKddSg0gBHATL2FoMlT2yNe6pDAAAgbAAAAAp/NAAAATL2Ja////NV42PQIcAAAA4CCAAAATpgNSLWFoINo6BEj9rjDTL2Je////BtIDziUj+FQQLyzuJlIyItYjo9///n00ojUiBj00nnUC4n0YIz0idBYQJywsINoxBgUOWL3wMtYn49///H0iEMJSL2Ia////INN6MtYXAGUiEM56kEDwrfBTL2Je////JNGDDy0idBYQJywgINIwBw0idBKT5gtcgHDwrfTMAHj0rjiZP8BRAAASjRTkBlI8NVIw0VAuBAAAAw0idhcTFuNdEAUi0cJSDKcAMtYXoyUOaLX1IlYRYmecAAAAEtIAItYRoGj0rTEkM1IS/jUwiDiQLSQiJlo0JlgwNl4wMlI0NVIwPQ4NDAAAxIdS3PPSJKcSP8K0Jli0MtYXI3UhbXHBClIBOyUiIzUiSjUhA/HuIVo01RQMAveB4GAAAAATL2FyNV420JQiXgUiFhJTL2FyNV42PQYrAAAAMl49oD @FC IVIwPQofAAAAIlYhw8///j0iFhLTL2FsMlD2ItYhw8///X3ONV4245RZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM #pA @2A Il4xoD @GC ItYfYjUiGj0iVBLSL2F8MtYdoz0i9BOSJyeXpD @LC #qA ItYfQjO @FC IlYhw8///j0iFhLTL2FsMlD2ItYhw8///T3MMtYXY2UhbXXBIl4xrDhvIAAAAgUiHjO @GA #pA @2A #qA Il4xItYdoiO @VC IlYRoi0i9BMSLWHooD @VC IlYwJl4wItYRo2Uhb/AhbGAAAEj0Jd/8Jl4wM9wrZj0iVhKTpoNTL2FyNV4201DSFKNdUgUiFCz///PSLWEuMtYXwyUOYXXBIl41rbASpENSJ+MSLWHsItYXwz0i1hOTL2H4IlI7dlO @WC IlYhw8///j0iFhLTL2FsMlD2ItYhw8///TXKIVo0PUZwPYbyI1IPIg0xG/////PSL2F8MtYdoz0i9BOSJyeXpD @WC #pA @FA IlI2INI4HQ3cINI+GUXRrvGSJ+NTJaPSL2F8MtYdoz0i9BOSJyeXpD @GB oD @OA #rA oD @xA #rA oD @OA #rA IlYTomOs1///IlYTom+p1///IlYVgmeq1///IlYVgmOo1///oD @OA zDJSJec69m///jUiHnet5///oD @OA zDJ6 @OA zDJ
 PA A19 ^NAOAFCDC !PA0 #SA @TB #IA INI7YhUi7jUiwjUw4PwDYG8D2mMSJKMS3rNSFmMdGgUiVB+6EgUiFBOSJWEwItYRgH0u/////zUOYj0iFB8DHCPAAAATL+lCMlYXYj0iPJASxE8DYC8D2CMSJWE0+GAAAAASFCcSHP8/////J9QRzj0i9hN6 @DC JloxI14SSkUj2JBSLWE2xI96FZ2DfQIAAAAAAgUj49PSBLOIAtIB5mUiQnUCAz0idBOTJCcTFu9DECJAAAQMSn09zj0iVBOSP8K0JlC0AlIB+iUi4zUiCjUhA/3vMtYXQ3UhbTXQIVo01Jw66EDwr3iZu8wHECAAAAAAQC0iMYISDGcAINW0AlIFGm0uAAAAAEAAAAAT5ktcNg0gAHATL2F2MlD2yVNTJePSL2F8MtYdojUis3V6 @FC xINSL2F8MtYdojUis3V6 @NA oD @OA zDJ
-RA A22 ^OANA !RA0 I14R6jUiBj0iABRSJCfSBj/APgpwPYr0NlYwJdf2IVo0N9ARIH0u/////3UOZb3JINI+CU3FItYQY0UiL3UhJ/AhMCAAAEj0Jd/8rjjuBAAAAkO @NA xI96l8wHEBAAI1Ic/jUwiDCQLSUsYgUCQ3UiL3UhJTXZxIdS3PPSJCPSFC8fbjUhSXXFIlI0IFM4DUGSHTQJgDAAAAAAAAwwItYQIwUMAjXBJlY0rPQSpEdTFCMeFwUiIvuBMlIyIdP2IFM4DUGSHTQJgDAAAAAAAAwwVhUiljO @OA zDZVIlY5oD @OA zDJ
+RA A22 ^OANA !RA0 I14R6jUiBj0iABRSJCfSBj/APgpwPYr0NlYwJdf2IVo0N9ARIH0u/////3UOZb3JINI+CU3FItYQY0UiL3UhJ/AhLCAAAEj0Jd/8rjjuBAAAAkO @NA xI96l8wHEBAAI1Ic/jUwiDCQLSUsYgUCQ3UiL3UhJTHZxIdS3PPSJCPSFC8fbjUhSXHFxAMSBD+Alh0xEUC4AAAAAAAAAMMSLGECMFDw4VQSJG96DkUKR3UhAjXBMlIyrbATJiMS3jNSBD+Alh0xEUC4AAAAAAAAAMcVIlY5oD @OA zDZVIlY5oD @OA zDJ
 XC U8 ^YC !XC0 IlI+IlA8oeQdmgUO3zXK/xQMAXGSJSQJgDAAAMM #gA FFz2pD @YC #hA
 YC U29 ^0AJCxA !YC0 #IA INI7IgUi7nUi2jUi4jUixjUi6j0gifASDa+BINo+FUnMINo/FUHLIt4f7jUgnjPAAAASB+P2AAAA1hBSLm3+IF454DAAAgUg/jNAAAwDE+PAAAASDqvB1ZASD6vB01FSFKddGg0g+bAdxg0g6bwDFKVAAAASFa/DFmUAAAASLCkAlh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNMSLGkAIdP2lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNMTLilAMlYXgj0iJJQS5scdoVGSLyQJAFAAAg0g5LQdRg0iApASBjuBI1IeBgO @0A MtYXg3UhbnHKIl43Mlo9oD @JC IdP2lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM #kA @JC MlI2lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNs8PABQDI/DQk0Am9gLBXnAyNkZP4Cy3lnZP4Sw3hRMAXGSJSQJgDAAAg0idBPTLWH6IlI7dNMuBAAAAUGSHTQJgDAAAAAAAAASL2F8MtYdojUis31w4KAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDjO @xA #JA IdMw/////XGSHTQJgDAAAAAAAAASL2F8MtYdojUis31w
 ZC U4 ^XCMCxA !ZC0 #IA INI7IgUi7nUi2jO @MC INI+BQ3FIl43Mlo9ItYXwz0i1hOSJyeXpD @XC oD @xA #JA
@@ -106980,7 +106662,7 @@ eA U2 ^xA !eA0 #cA @xA #LA
 rA U23 ^eBfBcBhB $20:wADMxAjMwMDM0ATNwYDM3ADOwkTMwETMxITMzEDNxUTM2EzNxgTM5IDMyEjMyIzMyQjM1IjNycjM4ITOzAzMxMjMzMzM0MTNzYzM3MDOzkDNwQTM0IDNzQDN0UDN2QzN0gDN5UDM1ETNyUzM1QTN1UjN1cTN4UTO2AjNxYjM2MjN0YTN2YjN3YDO2kzNwcTM3IzNzcDN3UzN2czN3gzN5gDM4EDOygzM4QDO1gjN4cDO4gTO5ATOxkjM5MTO0kTN5YTO3kDO5kD !rA0 IF4/QcCAA8wgPFAAAg0g/rwDC+NAAAASNWA @mB INIwQg0g/TmcYhUaPvHFAAASBn+EItW0khUKXjUj8gHSP87FIFo4//PAAg0g5rgcfgUjEgESP8LAIVy//DAAIFs4QgUCQjUiBjLBAAAArbCSDGMMIFs4IgUCRj7AAAAArTBSNSAeI9wvIgUgh///AAAuCAAAAgUh2/QlC/gtSjUiPjUwnjASD+cLIVo0I9AR5jUj0ADTJCeSNyEJYwUOhLnLMlT62VQ6 @eB #VA FFz2pD @eB IN4xwgUh2/QlA/gtAjUi5jUwhjASDmcLIVIwI9QR5j0gGHATJCeSNyEJYwUOhLnLMlT62VQ6 @eB #VA FFz2pD @eB IF4/AEe9FIXBpD @hB FFz2pD @cB
 eB U2 ^oB !eB0 #SA @TB VhUilrGAINI7IgUi9BPSJeP6 @oB MtYXwzUiY5QZIdMBlAOAAAAAAAAAIlI7dNM
 dB U2 ^oB !dB0 #SA @TB VhUilrGAINI7IgUi9B/vJAAAAgO @oB I1IS+rbLAAAAAhYUQw0idBPTJmVElh0xEUC4AAAAAAAAAgUis31w
-sA U37 ^cC0ArAdCoBEAeC $36:wA !sA0 #SA @TB #IA IFI7YJAAAgUi7jUjHpPTLiFCMlYXgz0iYBBTJ2F2NV42P4IdCAAAlh0iEUCQBAAAINI+CUHHItYRYnUiDn0DvOMSL2E2INYwBgUj8gA6 @0A MtYXYn0g7LwDOGdAAAQSDuPI+BUSBuPABAAA/dTZItIBlAUAAAASDivA1Jw6mUGSLSQJ4HAAAgUipjUhATXFIlTw2BBSpEMSBmPAgAAAPc4bBAAAItYRYj0aArATNiFEMlYXQj7BAAAAMtYXYn0g7DyDeG8D2mMSJ2EyI1YjQ2///jUjVCh///PTL2FyNV420lASJWFwJloxrzCSL2H2+GAAAAA6 @EA JloxItYfQjO @oB MlY8INYwSgUjQ5ASJWFwJloxMtYRAjUifj0i1hNSLWF4MtYTQjO @eC IlYR4mUiD3Uhb/AivCAAAgUiFBKSLWE0MtYX4yUKYjUiFBNSJeM6 @oB MtYXI3UhbXnBJ1oTOsOBItYTAjUj45ATL2FuK1INZg0iVBNSFKtfShUiRj0g6D0c3gUwpPAdUw0iewUifg0gGjASDeMCINY6BUH7INo4HQXKM9gteQEifg0gGHASDecAINo6BU36rLBSBn+AzjUpINo4HQXBIlY0zTaZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDjUjFA @fC #tA Il43ItYdYj0iVBOSL2F8MtYdojUis3V6 @dC I14Q6vISYw0idhdSDuvA0RQMAv+ALCEHIFM4ggUiPjUCHXXJI1YB @fC #tA MtYXg3Uhb/AmA/gtAjUiGj0idBPTLWH6IlI7dlO @rA I1YB @fC #tA
+sA U37 ^cC0ArAdCoBEAeC $36:wA !sA0 #SA @TB #IA IFI7YJAAAgUi7jUjHpPTLiFCMlYXgz0iYBBTJ2F2NV42P4ocCAAAlh0iEUCQBAAAINI+CUHHItYRYnUiDn0DvOMSL2E2INYwBgUj8gA6 @0A MtYXYn0g7LwDO+cAAAQSDuPI+BUSBuPABAAA/dTZItIBlAUAAAASDivA1Jw6mUGSLSQJ4HAAAgUipjUhATXFIlTw2BBSpEMSBmPAgAAAPcYbBAAAItYRYj0aArATNiFEMlYXQz0idhdSDuPIP4ZwPYbyIlYTIjUjNCZ///PSNWJE+///MtYXI3UhbTHDIlYVAHkvHAAAAsOLItYfY7bAAAAAoD @EA JloxItYfQjO @oB MlY8INYwSgUjQ5ASJWFwJloxMtYRAjUifj0i1hNSLWF4MtYTQjO @eC IlYR4mUiD3Uhb/AivCAAAgUiFBKSLWE0MtYX4yUKYjUiFBNSJeM6 @oB MtYXI3UhbXnBJ1oTOsOBItYTAjUj45ATL2FuK1INZg0iVBNSFKtfShUiRj0g6D0c3gUwpPAdUw0iewUifg0gGjASDeMCINY6BUH7INo4HQXKM9gteQEifg0gGHASDecAINo6BU36rLBSBn+AzjUpINo4HQXBIlY0zTaZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDjUjFA @fC #tA Il43ItYdYj0iVBOSL2F8MtYdojUis3V6 @dC I14Q6vISYw0idhdSDuvA0RQMAv+ALCEHIFM4ggUiPjUCHXXJI1YB @fC #tA MtYXg3Uhb/AmA/gtAjUiGj0idBPTLWH6IlI7dlO @rA I1YB @fC #tA
 dC U10 ^cCoBeC $9:wA !dC0 #SA @TB VhUilrGAIFI7o5AAAgUjNCZ8//PSNWIk1///IlYRwj0aGrATNiFEMlYXoz0iFBfTJmN6 @eC IlYRgjUhA/AioCAAAgUiFBNSLWE6MtYXgzUKYjUiFhOSJeM6 @oB I1IeOg0iNBPTL2F4K1INZg0iVhOSFKtfihUiRj0g6D0cHhUwpPAdUw0iewUifg0gGjASDeMCINY6BUH7INo4HQXOM9gteQEifg0gGHASDecAINo6BU36lh0xEUC4AAAAAAAAAgUis31w #uA I1YB @gC INIwCUGSHTQJgDAAAAAAAAASJyeXDD
 eC A58 ^XBfB $55:wADMxAjMwMDM0ATNwYDM3ADOwkTMwETMxITMzEDNxUTM2EzNxgTM5IDMyEjMyIzMyQjM1IjNycjM4ITOzAzMxMjMzMzM0MTNzYzM3MDOzkDNwQTM0IDNzQDN0UDN2QzN0gDN5UDM1ETNyUzM1QTN1UjN1cTN4UTO2AjNxYjM2MjN0YTN2YjN3YDO2kzNwcTM3IzNzcDN3UzN2czN3gzN5gDM4EDOygzM4QDO1gjN4cDO4gTO5ATOxkjM5MTO0kTN5YTO3kDO5kD !eC0 #SA @TB VhUilrGAINI7YgUiwjUiVBfTJKcTJicSJmMSNenEIlowIFs4CgUiPjUhS7nUIlY0INo+AN3NIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lCTPYrHEh4HINoxBg0gHHASDqeA1t+6SgUwpPw8IVKSDK+B0VASJG98kiUjNA @hC INYwQsOEmBZSjRVg8jUhSXXCINI6BgUhA/X7IVIwP4YfCAAAIloxMlYRonOnBAAAP8BhAAAAAAASJCfMSvuSm9wHECAAAAAAI1Ie/jUwiDSQLSQuJlI0JlAwMlIwIFM6Jk0uVatJovgLRAQS3POSBreCIlmwAosm7kUKAj0YCHUiEkLSJiPTJKMSFC8f6uuFP8BhAAAAAAQSjRUs8jUhAXnDINo7BgUh2/X7pLhAAAASJWH4IVo9P8YnAAAAIl41MtYRovuQmBZSDivAPwYOBAAAIlI0IFM6Ck0uDXPKc9ow1jSS3POSBruAItmwkhUKHn0goLATNyReJ9wvDA #vA Il41INo+kNnuINo+KM3IIVo0P44pAAAANVIwP44ABAAAJNI6BgUjHBzQISgAp3IAAAQSDivAPwoBBAAAJNI6CwUjcEVSP87A #vA prGAAAATL2F6JN4+J8Aj9DAAAgUiX3UiYHj9rDkZP8BRAAASJiPSBjuAJt7w1jCXPKc9ok09jjUwqLASrJMZIlyxJNI6CwUjckXSP87A #vA INoxBgUiXj0g+TAfAn0goHASNKEMDhIBCg0i1BOTJWE6IVo9P84Y+///pDOAAAATL2F8NV425ZBSFC8DOeJAAAASDieA52CAAAQQIygAlh0xEUC4AAAAAAAAAgUis31woD @XB #wA oD @XB #wA oD @XB #wA oD @XB #wA oD @XB #wA #wA MlIwpjx///PSJWH4pne///P
 iC U21 ^xAvAoB3AzA !iC0 #SA @TB VhUilrGAINI7YgUi9BPSJWH6lh0iEUCQBAAAINI+CUXDItYfwj0i1hO6 @zA ItYfwj0i1hO6 @3A oewDEiNAAAATL2F6JF4+AAAAE8wjZDAAAgUiBjUwpLASRjOqBUHIIVYy+BBSLWE8I9gtEhw/INI+rQHBxA86MgbAAAAArXAuBAAAAkUiLnUKDzUidBOSLWE6MlC2IlYRojUiHjO @oB I1IeOg0iNBPTL2F4K1INZg0iVhOSFKtfShUiRj0g6D0c3gUwpPAdUw0iewUifg0gGjASDeMCINY6BUH7INo4HQXKM9gteQEifg0gGHASDecAINo6BU36rLBSBn+AzjUpINo4HQXBIlY0zTKSJeMSJyeXpD @vA #sA oD @xA #LA
@@ -107932,7 +107614,7 @@ aD U2 ^4E !aD0 I1YB @4E #MB
 5E A55 ^dDaD6EzA7E5CvC6DHEBEIEJE8EKELE+D/DMEzCcDCEnDdA $47:vU3cy9iYp52L $48:vIWau9C $49:vU3cy9CbvNWYs9iYp52L $50:wJ3bj1ycwF2dupDIjFmbu9GdgUGelNWd0VGInA $51:nACKiFmclBibh1WZzBiclN3bsZXZg8mbslHIp5GIvU3cy9iYp5mOvIWaupzL1Nncvw2bjFGbvIWautDI1NXZg4yL4BybyBSYuBSYiN3bsVHdlBCchRHapA $52:nA $53:KA $54:wJ3bj1ycwF2dupDIwJ3bjV2czBCdhJGblBiZ1xGbKA !5E0 #DA @eA VhUilrWAThUgsDvCAAASJu/vQAAAAgO @dA M14W/Hk9DfwDFmVBAAASNWLA1///Il43oD @CE IlYRozUjdA @cD MlYXgjO @dD IdMw/////HTyrHyDfAIAAAAAIloyIFs4Fw0idBOTBoNSLKBSFKNdPg0gBHASDmPQ8Be6fUAAAgUiNhNTL2F2NV42PgovEAAAI1YB @7E ItICJt7///////PAAwUOZ/wgxRAAAg0gBHASJiASBHuBIlYhg9///j0iFhNSJgMSJWE0ItYRYjUwgXATL2F4MFA2IdMA/////j0xAhAAAAAAIdMQQ8////PSHDEG/////jO @aD I1YhQ0///jUiFhMSNWII9///IlYRAj0i9hMulEAAA4LAAgAAPUASFC8DIK7AAAASL2Hw4WSAAAgvAAACA8QBIVIwPgIODAAAItYRIT0iY00YbzUidhLRLiFBNN22MlYXwi0iFBMRLiRTjtNTJ2FqEtIWE00YbzUidBMu4AAAA8bEAAAA+CAAAAguAAAAAEkuAAAAAEEuAAAAA8QBIlYRgmUiDjUhA/AioJAAA8Qh2HAAAg0iFhOTLiBTJ2FmMtYH @zC MlYXQiUjFCT///PSJWEioD @vC MtYX42UhbTnFMl434SSAAAgvAAAAAoLAAAAAPUw6WgLSAAAA/CAAAAgvCAAAAoLAAAAAPUATL2FwJN4+BQnFMl434SSAAAgvBAAAAoLAAAAAPUw6WgLSAAAA/GAAAAgvCAAAAoLAAAAAPUASL2HuoD @6D ItYfwiO @6D ItYfoiO @6D ItYfAjO @6D xAcMJvuKItYVYi0D2ShCIVo0PQ4ODAAAItYVYi0D2ShCINo+vUXB4GAAAAASDGcAIFY+gHAAAwXzpXwAAAATL2FgNV421dGSFmsf1hUj9A @9E #XB @BE I1YP @+E #XB @BE I1YP @/E #XB @BE rPBSL2HmItYdoj0iVBJu7AAAA8QBI1YP @AF #KB @KE ItYdYi0iVi3////vCAAAAgO @LE MtYXA2UhbX3FI1YP @BF #KB @KE rXBSN2D @CF #KB @KE I1YP @DF #KB @KE 4eOAAAwv/BAAA8QBItYf4i7AAAAAPUASL2Hw4OAAAAwDFgO @dD ItYRYjUwgXATL2F4MFA2MtYXgyUiYhATL2FsMlIWQw0idhKTJiFGMtYXQzUiYgO @aD ItYRQjUwgPQZIdMBlAOAAAAAAAAAItYXwjUis31wItYf4i7AAAAAPUASL2Hs4OAAAAwDFg0i9hKuDAAAA8QBItYfAj7AAAAAPUA6 @dD #YB @aD oD @5C #HA ItYRIvIOIN2/4OAAAAwDFg0iFh8i4RASj9PuDAAAA8QBoD @dD #YB @aD oD @5C #HA oD @dD #YB @aD oD @5C #HA oD @aD I1YB @EF #xA @zA #HA oD @aD I1YB @EF #xA @zA #HA oD @nD #HA IlYRYnO36///IlYRAiUiNi3///f6rz///jUiFBISJ2Ie////pvN///P
 FF U24 ^GFzAdDaD9C5CEDcDdA $23:wJ3bjpDIp5mdhxWakBybyByYs92clRGIoFmbkxWZKA !FF0 #DA @eA #SA INI7ogUi7nUi2/LEAAAAoD @dA MlYdgb/wH8Qh3JAAAkUibnUw7PATJ2F2JN4+A9AjzIAAAgUjFA @cD MlY2INY4/gUwhXASBgMSJWE0JNo/H8AhbEAAAkUjG5PqH8QhsGAAAgO @dD MtYXQn0iDw0idhNT5g9DF+VAAAATL2F0Jt4eQgUh//Ai8CAAAgLSAAAA+aABAAguAAAAA8QBIlYRIjO @aD MtYXI3UhbjXdItYRgj0goLASLCFCI1IcQwUifjO @ED IlYRgj0i9hMuDAAAA8QBMtYXg3UhbjXIItYB @sC #yA oD @5C #TA oD @5C #TA oD @aD oD @5C #TA oD @dD MtYXQn0iDw0idhNT5g9DFiKAAAASLWE0MtIWQwUidBeSJOcSHPEE/////jO @aD MtYXg3UhbjnCMl434OAAAAwDFg0iFA @sC #yA oD @aD I1YB @HF #xA @zA #TA oD @9C #TA oD @aD I1YB @HF #xA @zA #TA I1YB @HF #xA @zA #TA I1YB @HF #xA @zA #TA
 IF U16 ^GFzAdDaD5CfDeDcDdA $14:yVWYk1Cbp5WZgUGejVWZkVGZgEjNg0UaCBCbp1Wa0pA $15:wJ3bjpDIp5mdhxWakBybyByYs92clRGIoFmbkxWZKA !IF0 #DA @eA VhUilrWATh0gsDCSJu/vQAAAAgO @dA 2P8BPUouBAAAJl42JF8+DwUidheSDuPQPwoeBAAAI1YB @cD #ZB @dD MtYXgn0iDw0idhOT5g9DFiRAAAATL2F4Jt4eYgUh//AiyCAAAgUi4jUwoDCSFC8DFeMAAAAuIBAAA4rBEAAA6CAAAAwDFgUiFBO6 @aD MtYXg3Uhbj3Xlx0icUCAAAAAMlYXYj0iNBOSDGcAJl4iw/PAAg0i9BOSLWH6oD @eD Il4wItYRYj0xAC//AAAAAAAAItYfgj7AAAAAPUASJidZIdMBlAOAAAAAAAAAItYXwjUis31woD @5C #HA oD @aD oD @5C #HA oD @aD I1YB @JF #xA @zA #HA oD @aD I1YB @KF #xA @zA #HA I1YB @KF #xA @zA #HA I1YB @KF #xA @zA #HA
-LF A54 ^GFzAdDaD5CcDdA $53:wJ3bjpDIp5mdhxWakBybyByYs92clRGIoFmbkxWZKA !LF0 #DA @eA VhUilrWAThUgsDOCAAASJu/vQAAAAgO @dA 2P8BPU4WDAAAJl42JF8+DwUidheSDuPQPw4GDAAAI1YB @cD #ZB @dD MtYXgn0iDw0idhOT5g9DFmrAAAASJWIc////ItYRgz0iYhATJ2F6MtIWQwUidhdSJOcSLOEGIVIwPgIFDAAAIVy////fIlYRQz0idBeSHPw/////Jd8QIAAAAAQSHPEE/////n0xDhx/////oD @aD MtYXY3UhbjnCMl434OAAAAwDFgUjFCx9//PSJWE2IdMAAAAAAw0idBdTFudeJEDwxkc6cGAAAgUjFCy9//PSJWEyM1Yng8///zUidBMTN2JM////MlYX4i0xFBLAAAAAIdcRoWAAAAASL2H6ItYdYjbPAAAA6GAAAAQQ6CAAAAwDFgUiFBaSJOMSDiP/0lNSFC8DFyRAAAASLWE0MtYXAHUiDgbAAAAAmFUiDRAuAAAAAYWQJOkBMtYX4m0xDAAAAAASLWEqIlGwAJ0DAkUiDhASL2HwMlo24+QAAAgvBAAAAEkuAAAAAEEuIAAAA8QBINI+8/Ahu9///jUhA/AifCAAA8AhwBAAAw0idBcSP87QGgUJ//PAAgaA0tESL2H0ItYdIjLAAAAA6CACAAwDFg0g4zPdkgUhA7XDIdcRoWAAAAQ6g8///z0idBKTJ2FmMtYXwyUidB56mh0xFhaBAAAApHw///PTL2FoMlYXYy0idBLTJ2FkrfETL2FqJN4+ywXBMlI2rHBTJiNTBgNSDivM+VAuyAAAAgUiFha6G7///z0idBKTJ2FmMtYXwyUidB56MgUiFhJSHXEkBAAAAg0i9BNuDAAAA8QBItYRQi0iNhJSFC8DFORAAAgZu8wHECAAAAAAItYfoj0i1hNu9AAAAoLAAAAABpLAAAAAPUASDiP/PUI6AAAAIlYwrfNSNGIgAAAArrASBjOCIVy/AAAAIFM4DUGSHTQJgDAAAAAAAAASL2F8IlI7dNM6 @5C #HA oD @aD I1YB @DF #xA @zA #HA I1YB @DF #xA @zA #HA I1YB @DF #xA @zA #HA IdcRQ/////f6pz///jUiIjUiFhI6 @dD MtYXgn0xDAAAAAA6 @aD ItYRIiUhA/Aik8///j0iFh9iAg0YAjUJ//PAAgUiBj0gh/3DFut///f6f7///D
+LF A54 ^GFzAdDaD5CcDdA $53:wJ3bjpDIp5mdhxWakBybyByYs92clRGIoFmbkxWZKA !LF0 #DA @eA VhUilrWAThUgsDOCAAASJu/vQAAAAgO @dA 2P8BPU4XDAAAJl42JF8+DwUidheSDuPQPw4HDAAAI1YB @cD #ZB @dD MtYXgn0iDw0idhOT5g9DF2rAAAASJWIc////ItYRgz0iYhATJ2F6MtIWQwUidhdSJOcSLOEGIVIwPgIGDAAAIVy////fIlYRQz0idBeSHPw/////Jd8QIAAAAAQSHPEE/////n0xDhx/////oD @aD MtYXY3UhbjnCMl434OAAAAwDFgUjFCx9//PSJWE2IdMAAAAAAw0idBdTFudeJEDwxkc6cGAAAgUjFCy9//PSJWEyM1Yng8///zUidBMTN2JM////MlYX4i0xFBLAAAAAIdcRoWAAAAASL2H6ItYdYjbPAAAA6GAAAAQQ6CAAAAwDFgUiFBaSJOMSDiP/0lNSFC8DFyRAAAASLWE0MtYXAHUiDgbAAAAAmFUiDRAuAAAAAYWQJOkBMtYX4m0xDAAAAAASLWEqIlGwAJ0DAkUiDhASL2HwMlo24+QAAAgvBAAAAEkuAAAAAEEuIAAAA8QBINI+8/Ahu9///jUhA/AifCAAA8AhwBAAAw0idBcSP87QGgUJ//PAAgaA0tESL2H0ItYdIjLAAAAA6CACAAwDFg0g4zPdkgUhA7XDIdcRoWAAAAQ6g8///z0idBKTJ2FmMtYXwyUidB56mh0xFhaBAAAApHw///PTL2FoMlYXYy0idBLTJ2FkrfETL2FqJN4+ywXBMlI2rHBTJiNTBgNSDivM+VAuyAAAAgUiFha6G7///z0idBKTJ2FmMtYXwyUidB56MgUiFhJSHXEkBAAAAg0i9BNuDAAAA8QBItYRQi0iNhJSFC8DFeRAAAgZu8wHECAAAAAAItYfoj0i1hNu9AAAAoLAAAAABpLAAAAAPUASDiP/PUI7AAAAIdcw8////v+0I1YgACAAAsuCIFM6IgUJ/DAAAgUwgPQZIdMBlAOAAAAAAAAAItYXwjUis31woD @5C #HA oD @aD I1YB @DF #xA @zA #HA I1YB @DF #xA @zA #HA I1YB @DF #xA @zA #HA IdcRQ/////f6lz///jUiIjUiFhI6 @dD MtYXgn0xDAAAAAA6 @aD ItYRIiUhA/Aik8///j0iFh9iAg0YAjUJ//PAAgUiBj0gh/3DFut///f6f7///D
 MF A23 ^ADDD !MF0 IN4/H8AhoFAAAUGTLyRJ4HAAAwUOc/gh @eA VhUilrWATh0gsDBSJuPSJqfMAHTyrDiZu8wHECAAAAAAP8BAItocHg0i2ZASBAPSDGcAItoUPgUjy9PQ2b8B0NOSJWE6INY+B8AhtDAAAgUhA/gjHDAAAgUiHjO @DD ItYTonUiYnOkAAAAP8BhAAAAAAQSLC1BINo6Cg0iyhQSJmcSpEPSFa/DOaGAAAgSNyHCOgUjKBBSJKPSJ6MSFKtfShUiRj0g6D0c3gUwpPAdUw0iewUifg0gGjASDeMCINY6BUH7INo4HQXKM9gteQEifg0gGHASDecAINo6BU36rLBSBn+AzjUpINo4HQXBIlY0zTaTLC0DMlYyJ1IU/bvwH8Ahr9///XGSHTQJgDAAAAAAAAASL2F8IlI7dNMSLWA @BD #wA It4QHUGSHTQJgDAAAAAAAAASL2F8IlI7dNMSLWA @BD #WA
 NF A18 ^DD !NF0 #DA @eA #SA INI7YgUi7jUi1BOSJWF2Il41Ily9oD @DD JloxI14QOkUjO5ASLWF4xY/6U9wHECAAAAAAI9gt8ABSDKcAIN4/cVXNMlj28Jw6ug0D2yDEINowBg0g/7Gdag0g/THdNg0g/LXdT8bDAAAArzwvJAAAAseB/qAAAAAQIyTMINoxBw0idhNT5oNfryUiwj0goLASJCHCxkMQIyEMQwUiwXGSHTQJgDAAAAAAAAASL2F8MtYdojUis31w
 OF A49 ^ !OF0 IVo9P44VBAAAI9gtHg0g43CdKg0g4vCdEEDwrXAuBAAAAgUiBvuHm9wHECAAAAAAI9gtU8ASDqOM49ASDqfC/lASDGcAIlT88ZOS5E8DEGQAAAAS5EffLg0D2SwDINI+uQHBxA860g0gBHASJi86Vg0D2SxBINo6wg3DINo+J8XCINIwBgUOwzn5IlDyPQYtAAAAIlYw4GAAAAAS5E/DNOGAAAASPYLFPg0gKDCSDqfZ0Jw6Sh0gBHAS5E/DNqHAAAASPYLBPg0g43CdGg0g4vSdEg0gBHASJi86Z8wHABASPYLFHg0gqDDePg0g6nwfJg0gAHAS5APfmjUOITXMIlYw4GAAAAAS5EfdFgUhAXHDxAcZIlIBlAOAAAww #mA #dA #dA #dA #dA #dA
@@ -108133,7 +107815,7 @@ CC U3 ^+BAA $2:KlEVgM2btBXasVmcgk2cg42b0BSY2FWasFmYsVGIp5GI0hWazBiYp5WYylHIooUSU
 DC U2 ^ !DC0 #sA
 EC U35 ^+BAAFCGCHCICJCxAcBOBGAgBWBbBKCLCTBGBHB/B $28:4FWLqlGdtM2btBXasVG $31:GVnbjRXav5GIu9GdgY2b15GZ $32:KlEVgM2btBXasFGdp9mbg8mcg0WbhBHImFWasVGZ $33:KlEVgM2btBXasVmcgk2cg42b0BSY2FWasFmYsVGIp5GI0hWazBiYp5WYylHIooUSUBiblVGZzBCdoVGIl1mYlRGZlRGIj9WbwlGblJXK $34:4FWLqlGdtMWYsxGIpNHIu9GdgEGbs92dlRGIp52cpRWZgEGIzFmbkJ2b4B !EC0 #KA @MA #wA BdlaHo2BIFI7wCAAAgUi7jUi1hNSJWF0lh0iEUCQBAAAINI+C8Ah+ZAAAg0iFhNTNil/BZ/wH8QhEZAAAgUiHjO @GB I1YB @MC #xA @TB Jl4xIVIwPQI6FAAAlx0icUCAAAAAMlYXIXGTLyRJAFAAAwUidBMSLWEyMtImYEAAAwUidhLTLiJIBAAAMlYXwy0iYiSAAAATJ2FqMtImwEAAAwUidBKSLWEyMtImgHAAAwUidhJTLiJ6BAAAMlYXQy0iYCZAAAATJ2FioD @KC IlYRAmUiD3Uhb/gjxUAAAgUBw+//Bw0idBcSDu/APQZwPYbyIlICItYRAiUB4+//Bw0idhLTJiBSLWEgIVAw//fAMtYXwyUiYg0iFBISFg8//HATL2FqMlIGItYRAiUBQ///Bw0idBKTJiBSLWEgIVA2//fAMtYXYyUiYg0iFBISFA+//HATL2FkMlIGItYRAiUBo///Bg0xAAAAAAASLWEgIVA8//fAIdMAAAAAAg0iFBISFg///HATL2FiMlIGItYRIz0idBITJiJkBAAAoD @WB JloxItYfAiUwnPgvHAAAAgO @bB #yA @bB #JA @bB #zA @cB lh0xEUC4AAAAAAAAAg0i9BISJaM6 @gB lx0icUC4AAAAJlz41FESJWIY////lx0icUC2AAAAMlYnQ9///j7BAAAAJN4+Bg0DOBdSDuvAI9gTIn0g7PATP4EwIlYVAj0iFC2////6Tg0xFB8BAAAA5eAAAAQQ4eAAAAQRxsdZMlIHlAOAAAASFC8DEy1AAAQZMtIHlANAAAATJ2Je////ItYVIz0iaCOAAAATJ2Jc////MtYn49///3Uhb/AhfCAAAwUiaj0gCDCSLWHyIFoxgePAAgUOyTHUItYdIjUgGDAEBAAS5IvcLh0iFhMTL2FiMlImQGAAAg0i9BI6 @GC oD @HC #aA ItYVIjUgCDEBBAATL2Je////MloGIloaIgUj1Cy///PSJKHEI1YN @IC IlocYUGSJSRJQDAAAw0idhZTFuddeg0iVhMTL2FuMlomgHAAAg0iVhMTL2FsMlomoHAAAg0iVhMSJqIGBAAAItYTIzUiBCSAAAASL2EyMtYXAzUiZiSAAAASL2EyIlYgwEAAAUGSHTQJAIAAAAAAAAQZIdMBlgMAAAQAAAAAIl4xxYfMSHTyFFDwFFTyoD @GA ItYRYj0goLASNCHEItYfAjO @OB IVIwPQIFBAAAIl4xItYdQjO @cB MtYn49///XGTJyRJQDAAAg0iNhMTL2Jc////MlYmgDAAAUGSHTQJYDAAAAAAAAASLWFgIFowAAAACgUiHj0i1BI6 @xA Il4wlh0i8UCy/DAAIN4/HQXHItYVAiUgCDAAAIASLWHgoD @xA lhUiEUCy/DAAItYRIz0idhLTJiJGBAAAItYRIz0idBLTJiJIBAAAItYRIz0idhKTJiJKBAAAItYRIz0idBKTJiJMBAAAItYRIz0idhJTJiJ4BAAAItYRIz0idBJTJiJ6BAAAItYRIz0idhITJiJkBAAAItYfAiO @GC #lA MtYn49///XGTJyRJQDAAAg0iFhMTL2Jc////MlImgDAAAUGSHTQJYDAAAAAAAAASLWEyMtYX4yUiYiRAAAASLWEyMtYXwyUiYCSAAAASLWEyMtYXoyUiYiSAAAASLWEyMtYXgyUiYCTAAAASLWEyMtYXYyUiYCeAAAASLWEyMtYXQyUiYieAAAASLWEyMtYXIyUiYCZAAAASL2HgoD @GC I1YB @NC #XA @AA #aA ItYRIz0idhITJiJkBAAAItYfAiO @GC I1YB @OC #XA @AA #aA I1YB @OC #XA @AA #aA I1YB @yA #XA @AA #aA oD @HB #aA I1YB @PC #XA @AA #aA
 QC U9 ^RC !QC0 lh0iEUCAAAAAItIuQGAAAgUh/TXDIt4jw+//Bg0g5LAdTg7BAAAAlh0xEUC4AAAAAAAAAMMSL+Iu//fAIlIiYEAAAg0iPC8//HASJiIIBAAAIt4jI///BgUiIiSAAAASL+I0//fAIlIiwEAAAg0iPi9//HASJiI4BAAAIt4jg///BgUiIieAAAASL+I+//fAIlIiQGAAAg0iFA @RC IVIw1xAuLAAAA4LAAAgAPUAuHAAAAUGSHTQJgDAAAAAAAAww
-SC U28 ^+BAAUBTCOBFCUCbBcBVCQCJCGAgBWBhBLCTB $21:4FWLqlGdtM2btBXasVG $22:4FWLqlGdtM2btBXasVWLkVWbh5GZ $25:KlEVgM2btBXasFGdp9mbg8mcg0WbhBHImFWasVGZ $26:GVnbjRXav5GIu9GdgY2b15GZ $27:KlEVgM2btBXasVmcgk2cg42b0BSY2FWasFmYsVGIp5GI0hWazBiYp5WYylHIooUSUBiblVGZzBCdoVGIl1mYlRGZlRGIj9WbwlGblJXK !SC0 #KA @MA #wA BdlaHo2BIFI7QCAAAgUi9hNSJWHyIlYVQjUjFA @WC #xA @TB Jl4xxAcTF+/DEOBBAAATL2FyNV421VQSJa86agUj9A @UB I1YB @XC I1IcQgO @OB Jloxlx0icUCAAAAAMlYXA30ibiRAAAATJ2FuItYRAz0iYCSAAAATJ2FsMtImoEAAAwUidhKTLiJMBAAAMlYXgy0iYCeAAAATJ2FmMtImoHAAAwUidBJTLiJkBAAAMlYXIiO @hB IlYRAiUhA/gjINAAAgUBw+//Bg0xAIAAAAASLWEgIVAu//fAMtYX4yUiYg0iFBISFA8//HATL2FsMlIGItYRAiUBI///Bw0idhKTJiBSLWEgIVA0//fAMtYXgyUiYg0iFBISFg9//HATL2FmMlIGItYRAiUBg///Bw0idBJTJiBSLWEgIVA6//fAIdMAAAAAAg0iFBISFA///HASHDAAAAAAItYRAiUB4///Bw0idhITJiBSLWEwMtYXAyUiYCZAAAA6 @WB #0A @bB #JA @bB #1A @bB #zA @cB Iloxr7ETL2HgJF85Dg0i9hM6 @UC +eAAAAASJeM6 @bB #zA @bB #JA @bB #1A @bB #yA @cB Iloxlh0xEUC4AAAAAAAAAg0i9BI6 @gB lx0icUC4AAAAJlz41pDSJWIc////lx0icUC2AAAA4eAAAAQSDufAI9gTQn0g7LASP4EyJN4+Dw0DOBMSJWFqItYhw9///v+EIdcRoeAAAAQuHAAAAEEuHAAAAUUMbXGTJyRJgDAAAgUhA/AhvDAAAw0idhZTFuddag0iVBMTL2FuMlomgHAAAw0idBLTJqJ6BAAAItYVAjUiKiRAAAATJKIIBAAAMtYXoyUiaiSAAAASJKIMBAAAlh0xEUCACAAAAAAAAUGSHTQJIDAAAEAAAAASJecM2Hj0xkcRxAcRxkM6 @GA /GAAAAA6 @VC #2A @OB #3A @cB #4A oD @QC #aA #5A @YC #XA @AA #aA oD @QC I1YB @ZC #XA @AA #aA I1YB @YC #XA @AA #aA I1YB @aC #XA @AA #aA
+SC U28 ^+BAAUBTCOBFCUCbBcBVCQCJCGAgBWBhBLCTB $21:4FWLqlGdtM2btBXasVG $22:4FWLqlGdtM2btBXasVWLkVWbh5GZ $25:KlEVgM2btBXasFGdp9mbg8mcg0WbhBHImFWasVGZ $26:GVnbjRXav5GIu9GdgY2b15GZ $27:KlEVgM2btBXasVmcgk2cg42b0BSY2FWasFmYsVGIp5GI0hWazBiYp5WYylHIooUSUBiblVGZzBCdoVGIl1mYlRGZlRGIj9WbwlGblJXK !SC0 #KA @MA #wA BdlaHo2BIFI7QCAAAgUi9hNSJWHyIlYVQjUjFA @WC #xA @TB Jl4xNV4/PQ4EEAAAMtYXI3UhbXXBFFj9rrBSN2D @UB I1YB @XC I1IcQgO @OB Jloxlx0icUCAAAAAMlYXA30ibiRAAAATJ2FuItYRAz0iYCSAAAATJ2FsMtImoEAAAwUidhKTLiJMBAAAMlYXgy0iYCeAAAATJ2FmMtImoHAAAwUidBJTLiJkBAAAMlYXIiO @hB IlYRAiUhA/gjINAAAgUBw+//Bg0xAIAAAAASLWEgIVAu//fAMtYX4yUiYg0iFBISFA8//HATL2FsMlIGItYRAiUBI///Bw0idhKTJiBSLWEgIVA0//fAMtYXgyUiYg0iFBISFg9//HATL2FmMlIGItYRAiUBg///Bw0idBJTJiBSLWEgIVA6//fAIdMAAAAAAg0iFBISFA///HASHDAAAAAAItYRAiUB4///Bw0idhITJiBSLWEwMtYXAyUiYCZAAAA6 @WB #0A @bB #JA @bB #1A @bB #zA @cB Iloxr7ETL2HgJF85Dg0i9hM6 @UC +eAAAAASJeM6 @bB #zA @bB #JA @bB #1A @bB #yA @cB Iloxlh0xEUC4AAAAAAAAAg0i9BI6 @gB lx0icUC4AAAAJlz41pDSJWIc////lx0icUC2AAAA4eAAAAQSDufAI9gTQn0g7LASP4EyJN4+Dw0DOBMSJWFqItYhw9///v+EIdcRoeAAAAQuHAAAAEEuHAAAAUUMbXGTJyRJgDAAAgUhA/AhvDAAAw0idhZTFuddag0iVBMTL2FuMlomgHAAAw0idBLTJqJ6BAAAItYVAjUiKiRAAAATJKIIBAAAMtYXoyUiaiSAAAASJKIMBAAAlh0xEUCACAAAAAAAAUGSHTQJIDAAAEAAAAASJecM2Hj0xkcRxAcRxkM6 @GA /GAAAAA6 @VC #2A @OB #3A @cB #4A oD @QC #aA #5A @YC #XA @AA #aA oD @QC I1YB @ZC #XA @AA #aA I1YB @YC #XA @AA #aA I1YB @aC #XA @AA #aA
 bC U25 ^iB !bC0 #TA @iB MtYXwn0iLgUKInnAxAMTL2F8Jl4Qok0iDhASFC8DESKAAAQZItIBlAAAAAQSLuEOMtImIFAAAgUiKzUKannAxINS5o8fDgUiRz0idBfSJuEGJt4SAh0iQiaAAAASFKddDh0iQCaAAAASLCLmBAAAItIgQFAAAgUOyfHBxI96DgUKyjUKQnUiDjUiIzUKYnnAxAMS5g8fDgUiBz0idBfSJuEIrTQSJuEIJd8QQA #6A Jd8QYAAAAAQSHPEIAAAAAk0xDBB #6A
 cC U40 ^iBFCAA+BdCJCbCxAcBOBGAgBWBbBeCTBhB $34:4FWLqlGdtM2btBXasVWLzFmbkJ2b4B $37:GVnbjRXav5GIu9GdgY2b15GZ $38:KlEVgM2btBXasFGdp9mbg8mcg0WbhBHImFWasVGZ $39:KlEVgM2btBXasVmcgk2cg42b0BSY2FWasFmYsVGIp5GI0hWazBiYp5WYylHIooUSUBiblVGZzBCdoVGIl1mYlRGZlRGIj9WbwlGblJXK !cC0 #KA @MA VhUilrmBTFkVBdlaHo2BqdASByOmAAAAIlYdAj0gvXATL+FEMlYXYz0ifhBTJ2F0Mt4XgwUidhMTL+HKMtoXwwUidhLTL6FOMlYXwy0ieBETJ2FqMtoXIxUidBaZMtIHlAAAAAATJ2FmNt4mQGAAAwUidBJTL2FuNV420RBTL2FwMlYXIiO @iB MtYXImUiDgO @hB IlYRIiUhA/gjLRAAAgUBI///Bg0iNhJSLmIKBAAAIlICItYRIiUBo///Bg0xAAAAAAASLWEiIVA8//fAIdMAAAAAAg0iFhISFg///HATL2FkMlIGItYRYy0idhITJiJkBAAAoD @WB #7A @bB #JA @bB #yA @bB #1A @bB Il4wI1YB @PC #8A @TB IVIwPQoYDAAAIl4xIlo3oD @cB #9A @gB lx0icUC4AAAAJlz415DSJWIY////lx0icUC2AAAA4eAAAAQSDufAI9gTQn0g7LASP4EyJN4+Dw0DOBMSJWFgMtYng9///zUidB56XgUiFBJSHXEgHAAAAk7BAAAABh7BAAAAFFz2lxUicUC4AAAAMtYXQ2Uhb/AhPKAAAg0iFhJSLCI4BAAAIVIw1BCSLWEmItIkYEAAAgUiQCeAAAASLCJIBAAAIlIkoHAAAg0iFhJSJiIGBAAAMlIggEAAAw0idBITJiJKBAAAMtYXQyUiYCTAAAATJWKe////oD @dC ItYTYy0idBLTJmJSBAAAMtYXoyUiZCVAAAASJGIcBAAAMtYn49///zUiZiZAAAATJmJoBAAAIdcgoGAAAAAAAAATL2FoMlYmwHAAAw0idi3///PTpgNTL2FqJlzwztASLWIe////O1ILYg0iFBMSHDECBAAAAw0idhbTFuNdUw0idBMTJ2FsoD @iB MtYXwmUiDUGSHTQJAFAAAIAAAAQZIdMBlAgAAAAAAAAAlh0xEUCyAAAABAAAAg0i9BZM2Hj0xkcRxAcRxkM6 @GA #+A @OB #/A @cB #AB @xA #BB @bC #lA I1YB @fC #XA @AA #aA I1YB @gC #XA @AA #aA I1YB @hC #XA @AA #aA I1YB @gC #XA @AA #aA
 iC U8 ^jCiBkCqBlCmC $7:lJnc !iC0 #KA @MA #ZA BdFSDyOEIl4+IlYdYjUiVBNSNWA @BC #CB @mC JloxMtYXY3Uhb/AhOCAAAgO @iB MtYXQzUKYjXBIl4xrLQM/jO @kC Jl4x/iDAAAA6 @qB IdMAohDAAg0xAhQBAAAAFFz2OlIdYDRQ7GAAAAgSJyF2QETyBtrAAAAAKlITYDRQ7OAAAAgSJyE2QE0uEAAAA4Ui8hNEINIyFUGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOSJyeXDjUiHjUiej0idBPTLWH6MtYfgjUis3V6 @jC
@@ -108182,7 +107864,7 @@ VC U22 ^ZA7E5E6E2ERC !VC0 ItYB @RC IVIwPQ4tAAAAlh0iEUCAAAAAItIgQGAAAgUhA/AhxCAAA
 +E U9 ^AF !+E0 lh0iEUCAAAAAIlz9zNTZItIDlAUAAAASDmvA0RCSLiICgHAAIVYy1hBSLCIegHAAIVIw1xASLWA @AF IVIw0NBuHAAAAUGSHTQJgDAAAAAAAAwwIli/4yBAAAwDFg7BAAAAlh0xEUC4AAAAAAAAAMM
 BF U20 ^CFDFEFFFGFHF/EAFIFJF $19:BxUSF50XO90XQJVRGFUVMRVP !BF0 VhUilrGAINI74gUi9BPSJWH6IlYVgj0iFA @AF IVIwPUYFBAAAI1YP @LA IN4xC4rEAAAAoD @JF IVIwPU49AAAAlh0iEUCAAAAAIdMgwCAAAEAAAAASNWA @GF ItIAIlYRYz0idA @HF MlYXQnUiDnUgDDAAIAATJ2Fylh0i8UCIAAAAoD @/E MtYXYzUAYjUBAAAEAw0idBNT5gtcDwUiYj0iNhMSBGMAAAABIlTwyZASJWE0r7ASLWEyIVAAAAABIlYRQz0idhdTFuNdrg0iFhMTL2F0MlD2z5B6 @EF IVIw0Jw6Sg0i1hMSLWF0/GAAAAA6 @FF ItYRwj0xAEAAAAA6 @CF IVIw0FBSL2H8ItYdoj0iVBO6 @DF #NA #NA
 DF U10 ^FF !DF0 IlY8Ilo1It4BINI+BUXbVhUilrGAINI7IUGSLSQJAFAAAg0g4LQdXg7BAAAAlh0xEUC4AAAAAAAAAgUis31wBtrAAAAA4GAAAAA8M9Qsfg0g4HQdQgUiyjUiO/bAAAAAoD @FF #NA #OA
-*SC U28 $21:4FWLqlGdtM2btBXasVG $22:4FWLqlGdtM2btBXasVWLkVWbh5GZ $25:KlEVgM2btBXasFGdp9mbg8mcg0WbhBHImFWasVGZ $26:GVnbjRXav5GIu9GdgY2b15GZ $27:KlEVgM2btBXasVmcgk2cg42b0BSY2FWasFmYsVGIp5GI0hWazBiYp5WYylHIooUSUBiblVGZzBCdoVGIl1mYlRGZlRGIj9WbwlGblJXK !SC0 #KA @MA #ZA BdFSByOoAAAAIlYfYjUi1hMSJWF0I1YB @WC I1IcQ8LCAAAAIdcR4XAAAAA6 @TB Jl4xxAcTF+/DEuEBAAATL2FyNV421VQSJa86igUj9A @UB I1YB @XC I1IcQg0xFhfBAAAAoD @OB Jloxlx0icUCAAAAAMlYXA30ibiRAAAATJ2FuItYRAz0iYCSAAAATJ2FsMtImoEAAAwUidhKTLiJMBAAAMlYXgy0iYCeAAAATJ2FmMtImoHAAAwUidBJTLiJkBAAAMlYXIi0xFhfBAAAAoD @hB IlYRAiUhA/gjwNAAAgUBw+//Bg0xAIAAAAASLWEgIVAu//fAMtYX4yUiYg0iFBISFA8//HATL2FsMlIGItYRAiUBI///Bw0idhKTJiBSLWEgIVA0//fAMtYXgyUiYg0iFBISFg9//HATL2FmMlIGItYRAiUBg///Bw0idBJTJiBSLWEgIVA6//fAIdMAAAAAAg0iFBISFA///HASHDAAAAAAItYRAiUB4///Bw0idhITJiBSLWEwMtYXAyUiYCZAAAA6 @WB #0A @bB #JA @bB #1A @bB #zA @cB IloxrbFTL2HgJF85Dg0i9hMSHXE+FAAAAgO @UC +eAAAAASJeM6 @bB #zA @bB #JA @bB #1A @bB #yA @cB Iloxlh0xEUC4AAAAAAAAAg0i9BISHXE2 #yB @gB lx0icUC4AAAAJlz41pDSJWIc////lx0icUC2AAAA4eAAAAQSDufAI9gTQn0g7LASP4EyJN4+Dw0DOBMSJWFqItYhw9///v+EIdcRoeAAAAQuHAAAAEEuHAAAAUUMbXGTJyRJgDAAAgUhA/Ah/DAAAw0idhZTFuddag0iVBMTL2FuMlomgHAAAw0idBLTJqJ6BAAAItYVAjUiKiRAAAATJKIIBAAAMtYXoyUiaiSAAAASJKIMBAAAlh0xEUCACAAAAAAAAUGSHTQJIDAAAEAAAAASJecM2Hj0xkcRxAcRxkMSHXE2 #yB @GA /GAAAAA6 @VC #2A @OB #3A @cB #4A oD @QC #aA #5A @YC #XA @AA #aA oD @QC I1YB @ZC #XA @AA #aA I1YB @YC #XA @AA #aA I1YB @aC #XA @AA #aA
+*SC U28 $21:4FWLqlGdtM2btBXasVG $22:4FWLqlGdtM2btBXasVWLkVWbh5GZ $25:KlEVgM2btBXasFGdp9mbg8mcg0WbhBHImFWasVGZ $26:GVnbjRXav5GIu9GdgY2b15GZ $27:KlEVgM2btBXasVmcgk2cg42b0BSY2FWasFmYsVGIp5GI0hWazBiYp5WYylHIooUSUBiblVGZzBCdoVGIl1mYlRGZlRGIj9WbwlGblJXK !SC0 #KA @MA #ZA BdFSByOoAAAAIlYfYjUi1hMSJWF0I1YB @WC I1IcQ8LCAAAAIdcR4XAAAAA6 @TB Jl4xNV4/PQ4SEAAAMtYXI3UhbXXBFFj9rLCSN2D @UB I1YB @XC I1IcQg0xFhfBAAAAoD @OB Jloxlx0icUCAAAAAMlYXA30ibiRAAAATJ2FuItYRAz0iYCSAAAATJ2FsMtImoEAAAwUidhKTLiJMBAAAMlYXgy0iYCeAAAATJ2FmMtImoHAAAwUidBJTLiJkBAAAMlYXIi0xFhfBAAAAoD @hB IlYRAiUhA/gjwNAAAgUBw+//Bg0xAIAAAAASLWEgIVAu//fAMtYX4yUiYg0iFBISFA8//HATL2FsMlIGItYRAiUBI///Bw0idhKTJiBSLWEgIVA0//fAMtYXgyUiYg0iFBISFg9//HATL2FmMlIGItYRAiUBg///Bw0idBJTJiBSLWEgIVA6//fAIdMAAAAAAg0iFBISFA///HASHDAAAAAAItYRAiUB4///Bw0idhITJiBSLWEwMtYXAyUiYCZAAAA6 @WB #0A @bB #JA @bB #1A @bB #zA @cB IloxrbFTL2HgJF85Dg0i9hMSHXE+FAAAAgO @UC +eAAAAASJeM6 @bB #zA @bB #JA @bB #1A @bB #yA @cB Iloxlh0xEUC4AAAAAAAAAg0i9BISHXE2 #yB @gB lx0icUC4AAAAJlz41pDSJWIc////lx0icUC2AAAA4eAAAAQSDufAI9gTQn0g7LASP4EyJN4+Dw0DOBMSJWFqItYhw9///v+EIdcRoeAAAAQuHAAAAEEuHAAAAUUMbXGTJyRJgDAAAgUhA/Ah/DAAAw0idhZTFuddag0iVBMTL2FuMlomgHAAAw0idBLTJqJ6BAAAItYVAjUiKiRAAAATJKIIBAAAMtYXoyUiaiSAAAASJKIMBAAAlh0xEUCACAAAAAAAAUGSHTQJIDAAAEAAAAASJecM2Hj0xkcRxAcRxkMSHXE2 #yB @GA /GAAAAA6 @VC #2A @OB #3A @cB #4A oD @QC #aA #5A @YC #XA @AA #aA oD @QC I1YB @ZC #XA @AA #aA I1YB @YC #XA @AA #aA I1YB @aC #XA @AA #aA
 *cC U40 $34:4FWLqlGdtM2btBXasVWLzFmbkJ2b4B $37:GVnbjRXav5GIu9GdgY2b15GZ $38:KlEVgM2btBXasFGdp9mbg8mcg0WbhBHImFWasVGZ $39:KlEVgM2btBXasVmcgk2cg42b0BSY2FWasFmYsVGIp5GI0hWazBiYp5WYylHIooUSUBiblVGZzBCdoVGIl1mYlRGZlRGIj9WbwlGblJXK !cC0 #KA @MA #ZA BdFSByOsAAAAIlYdAj0gvXATL+FEMlYXYz0ifhBTJ2F0Mt4XgwUidhMTL+HKMtoXwwUidhLTL6FOMlYXwy0ieBETJ2FqMtoXIxUidBaZMtIHlAAAAAATJ2FmNt4mQGAAAwUidBJTL2FuNV420xBTL2FwMlYXIi0xFhvBAAAAoD @iB MtYXImUiDg0xFhvBAAAAoD @hB IlYRIiUhA/gj7RAAAgUBI///Bg0iNhJSLmIKBAAAIlICItYRIiUBo///Bg0xAAAAAAASLWEiIVA8//fAIdMAAAAAAg0iFhISFg///HATL2FkMlIGItYRYy0idhITJiJkBAAAoD @WB #7A @bB #JA @bB #yA @bB #1A @bB Il4wI1YB @PC #8A @TB IVIwPQokDAAAIl4xIlo3oD @cB #9A @gB lx0icUC4AAAAJlz415DSJWIY////lx0icUC2AAAA4eAAAAQSDufAI9gTQn0g7LASP4EyJN4+Dw0DOBMSJWFgMtYng9///zUidB56XgUiFBJSHXEgHAAAAk7BAAAABh7BAAAAFFz2lxUicUC4AAAAMtYXQ2Uhb/Ah/KAAAg0iFhJSLCI4BAAAIVIw1BCSLWEmItIkYEAAAgUiQCeAAAASLCJIBAAAIlIkoHAAAg0iFhJSJiIGBAAAMlIggEAAAw0idBITJiJKBAAAMtYXQyUiYCTAAAATJWKe////IdcRYD #zB @dC ItYTYy0idBLTJmJSBAAAMtYXoyUiZCVAAAASJGIcBAAAMtYn49///zUiZiZAAAATJmJoBAAAIdcgoGAAAAAAAAATL2FoMlYmwHAAAw0idi3///PTpgNTL2FqJlzwztASLWIe////O1ILYg0iFBMSHDECBAAAAw0idhbTFuNdkw0idBMTJ2FsIdcRYD #zB @iB MtYXwmUiDUGSHTQJAFAAAIAAAAQZIdMBlAgAAAAAAAAAlh0xEUCyAAAABAAAAg0i9BZM2Hj0xkcRxAcRxkMSHXE2 #zB @GA #+A @OB #/A @cB #AB @xA #BB @bC #lA I1YB @fC #XA @AA #aA I1YB @gC #XA @AA #aA I1YB @hC #XA @AA #aA I1YB @gC #XA @AA #aA
 *nC U49 $42:KlEVgM2btBXasFGdp9mbg8mcg0WbhBHImFWasVGZ $43:GlGblBSSv8EIlJncvJnC $44:FhHclNGdlRGIzRncp52ZKA $45:TFmbkJ2b4BSauZXYslGZgwWatlGdzB $46:FhHclNGdlRGIp5GdldWZypA $47:4FWLqlGdtMXYuRmYvhHIjFmbu9GdgIWZg4WZzRXZkBSauNXakVGIhBych5GZi9Geg8mcggXYtQnc5B $48:4FWLqlGdtMXYuRmYvhHIlhHclNGdzBiNgEmcnVXbl5GdzB !nC0 #KA @MA #jA BdFSByOQBAAAIdcRYfAAAAASJWFyIN4/G8QhgcAAAUGSLSQJAFAAAgUhA/QhbbAAAgUi1BMSFKddKg0xFhLAAAAArnA6 @iB IlYR4i0iFBcRxstSLyB2BtbAAAAAOtINYH0uCAAAA40i8gdQ7OAAAAgTLyB2MlYXYH0uEAAAAo0iEgNSL2EwBtbBAAAAKtIDZjUiFBMSJ2EsoewDFGgBAAASFC8DOKcBAAg9BfwDFOYBAAASFm8DOSUBAAQTN6l/BZ/wH8QhAUAAAwUi3jO @FB IVIwPUYuEAAA #DB #EB @8B IlYRoWGTLyRJAAAAAwUidBaTLuJGBAAAMlYXYi0iFBKTLiJIBAAAMlYXQy0iYiSAAAATJ2FiMtImwEAAAwUidBITLiJ4BAAAMlYn49///z0iYieAAAATJ2Jc////MtImQGAAAwUidi2///fZMtIHlg8/AAATJ2F0I1Yhg6///jUiFC2///PuJAAAA8LAAAAA+CAAAEguDAAAAEkuiAEAAk0xA/////fQ5CAAAAwDFgUiFi1///fSJOMSFC8DOWPBAAAS9AA8///DHmOBAAASJeMuKAAAA4LAAEAA6CAAAAwDFgUhA/AiCNAAAg7BAAAAlhUiEUCy/DAAItYhY9///jUBAAgAAUGSJSQJA/PAAg0i9C2///fM2rLYAAAAIVo0+hDSBa+/AAAAIhbABEQABEQABg0DvaMSJeASDeMCINo6Ig0g6jQfvjUhSTXDAh4NIN4xBg0gqHQdzj0iFC2///PTL2FyMlIWww0idBLTJiFOMtYXAzUiYBETL2FqMlIWI9LMAAAAIdcR4XAAAAA6 @qB #FB @cC #GB @GA Il4wlh0xEUCw/DAAAAAAAg0i9i1///PuLAAAA4LAAAQAPUATL2FyNV420ZCSLWIY////ItIQQgUhATnArTBSL2LY////IdcR4XAAAAA6 @bC I14Q7j0iYBBSLCHGItYvo9///j0xFhfBAAAAoD @4B #HB @kC #IB @kC #JB @kC #KB @qB #LB #MB @jC #NB @uC #XA @AA #aA I1YP @vC #OB @iC #4A I1YP @wC #OB @iC #4A I1YP @xC #OB @iC #4A I1YP @yC #OB @iC #4A I1YP @xC #OB @iC #4A I1YP @yC #OB @iC #4A I1YB @uC #XA @AA #aA I1YB @zC #XA @AA #aA I1YB @0C #XA @AA #aA
 *uE U90 $85:vtG $86:TFmbkJ2b4BiZ1VGbgwWatlGdgUGejVWZkVGZ $87:TFmbkJ2b4BSbl12bylHIslWbpRHIlh3YlVGZlRG $88:u9mblB $89:JN3bsFGdlRGIzFmbkJ2b4BiclBHb5BCdv9GIsFmcnVG !uE0 #KA @MA #ZA BdFSByO8CAAA/SAAAAQM2jO @sE /GAAAAQM2jO @sE /aAAAAQM2jO @sE #gB @sE x8vv8AAAAgO @sE #hB @sE #iB @tE /SAAAAQM2jO @tE #jB @tE #kB @ID #lB @OD #mB @OD #nB @GD #oB HAAAAwUjb5fQ2P8B0JBSL2EwItYVIzUi+HDwpvjAAAASNOk/MlYfgy0idhMTJ2FmItIQIgUPAAAEAc3ENl4+BZ/xHUnCMtYXYGk9DfAdMg75AAAA/GAAAAwDFw0idBaSBv/AMlYXgy0idhZSBv/AMlYXYy0idBaSDufA8xRSBuPAAAAB/NBTL2FmJN4+BwXCJF4+Aosm74HD4eOAAAwvBAAAA8QBI1YhQ8///XGTLyRJAAAAAwUidBJTJ6dTJOKmBAAANl4qwFAAAg0xGCaAAAAAAAAAIdshoGAAAAAAAAASLWHoMFg5Mlj5ypAT54ucCs+AJlY9IlIGI1YP @vE lh0xEUCACAAAAAAAAUGSHTQJIDAAAEAAAAASJKMTLWEmMtYTg6bAAAAA5KAAAAASHXE+HAAAAgO @GA #pB @yE I1IeQ4rAAAAAIdcR4nAAAAA6 @mC ItYT4iUOBTHFMlY8ItYVIzUi+jbAAAAApvLAAAASLWEkItIgIFAAAg0iNBJSLmIUBAAAItYVQi0iSiZAAAASLWHkItotoGAAAwUinnUOUfHBx8/6DgUKXjUh2XXBIlS+rLQMJjUhJ7HSIVIw+pBSBH+AIFM4DgUiCjUiOj0iNBMSL2FsxA86QhUj9A @3B #0B @JD IlYwItYVIzUi+jbAAAAArfCSN2D @zE #0B @JD #qB @0E #rB @nC #sB @+C #tB @1E IN4xCgO @JD #uB @+C #vB @PD #wB
@@ -108317,7 +107999,7 @@ ED U11 ^+CCDDD/C7C9C2B !ED0 #AA @HA #FB INI7YhUi7nUi2jO @/C IVIwPU4yAAAAlx0icUC0
 FD U4 ^BD !FD0 #AA @HA VhUilrWAqdQSNqH/It4Rog0iPBDTNiF/BZ/wHUXKMtIWMk0g7HQdfgUiPnUiCz0iYRQQ/PdZIdMBlAOAAAAAAAAAIlI7dNMSJ2E8Il4x+GAAAAASNWF8oD @BD IdcRwfAAAAw6PD
 GD U24 ^HD !GD0 VhUilrGAINI74hUi9BP6 @HD lh0xEUCYAAAAAAAAAg0iFBPSLCIAQEAAIVIwPUYzBAAAlx0icUCKAAAAMlYXwXGSLSQJwAAAAUGTLyRJABAAAwUidheZMtIHlgEAAAATJ2F4lx0icUCeAAAAMlYXYXGTLyRJICAAAwUidBdZMtIHlABAAAATJ2Fylx0icUCGAAAAMlYXAz0idBfTFuNdXwUOYfnArDBSJaMTp4NTJ+NuLAAAA8QBlh0xEUCKAAAAAAAAAUGSHTQJwAAAAAAAAAQZIdMBlgDAAAAAAAAAMtYXo3UhbTXSIlYRwyUiYz0idBPT5gNSLWEs0VDSLWE6MtYXIzUOYj0iFBLdkg0iFBOTL2F6MlD2ItYRwenArHBSLWH4Mli3Ml434uAAAAwDFUGSHTQJABAAAAAAAAQZIdMBlgEAAAAAAAAAMtYXY3UhbTXHMtYXQ3Uhb/nArLBTJ6NSBb+AItYfYj7CAAAAPUQZIdMBlgHAAAAAAAAAlh0xEUCgAAAAAAAAAUGSHTQJICAAAAAAAAATL2FyNV420NFSJWEsItYRAzUOYbnRMlC2I1DAAEAA3Jw65kUgDDAABAATJ2F8ItYdAzUKezUifj7CAAAAPUATL2F8lxUicUCGAAAAlh0xEUCIAAAAAAQAA0UidXGSHTQJQBAAAAAABAAuHAAAAUGSHTQJgDAAAAAAAAASJyeXDD
 ID A78 ^JDKDLDMDNDODPDKBQDRDSDTDGDUD $73:SVnb0lWblBSZyJ3byB $76:Ml2cwVkcy9mc6AC $77:KA !ID0 VhUilrWAThUgsDIAAAASJufZMtIHlAAAAAATJ2F6Jt4gIEAAAgUhATHBItIQgxUiZj0xBC69AAAAAAAAIdcg4HAAAAAAAAASFC8DEiGBAAASLCRSJOJWBAAAItIUIkUiTCWAAAASLCFEJl4koFAAAg0iQhRSJOJeBAAAItIUgkUiTCYAAAASLCEKJl4gIGAAAg0iFhOSLCIAQEAAIVIwPQYcEAAAIl43oD @MD ItYRoz0iYCAEBAATJ2F4Nt4mIlAAAwUidhdZItIBlA8/AAASL2E4ItYiYDAAAgUianUibn0gjjPTJ2F0lx0icUCEAAAAMlYXIXGTLyRJYAAAAwUidBcZMtIHlgCAAAATJ2Fulx0icUCMAAAAMlYXwiUhAT3JIlDy1Jw6gUGSHTQJA/PAAAAAAAASNiLAA4//4uAAAAgvAAAAB8QBMtYXI3UhbTnIIlYRgi0iFBNT5gNSLWEoyFBSLWE0MtYXAzUOYj0iFBqchw0idhbTFuNdjgUiFBKSLWE0MlD2yZBTL2FsMlD2yJw6LgUjFA @VD I1IWCw0idhdTFu9DEePAAAASNWA @SD IlYRgmUiDHDwwn0hDgUiFhdSJOcTFuNd4g0iIhATNiFEIlIywn0hDs+JmBJSN2D @RD #JB @RD IVo019MTL2F2NV42PQIpBAAAMlI2MtIWIwUidBNTLiFKMlYXY3Uhb/AhIGAAAg0xFhMAAAAAIlYRgi0iFhMTL2F0MlD2P04aBAAAItYRYz0idhsSLSA2I1IS/bfwHQXCI1IS9bfwHUHDIl4xIN454jO @KB ItYRIj0gAHASJWEyIlYRgy0idBNT5gNf9m+IBAAAp7RAAAATL2B @PD MlYXY3Uhb/AhKEAAAwUiYz0iYhATJ2F0MtYH @QD MlYXIjUjFA @OD IlYRAj0iFhNTNiFEItYRQDfSHOw6q8wHEBAAI1YP @OD 4qMAAAgvACAAAEkuAAAAAEEuAAAAAEUuAAAAA8QBMtYXAn0iTw0idhMT5otcLjUjFA @PD IdMAAAAAAg0iFhNSLCHKIlYdIz0iYBDTJ2FwJl48NV420xFSHXEuAAAAAgUiFBKSLWEuMtYXQzUOY33QItYRIz0idhrSLSA2I1IS/bfwHQXCI1IS9bfwHUHDIl4xIN454jO @KB ItYR4i0gAHASJWEuIlYRgy0idBNT5gNf9y0idBcTFuNdOg0i9hNTJ6NuLAAAA8QBItYfgjO @TD ItYRoj0iACAEBAASFC8DFaM///f6yEAAAgO @MD r/xDfQEAAg0iPi///HASJiIkBAAA4uAAAAgvAAAAC8QBItYRoj0i4CZAAAASF+fdWj0xAiRAAAAAAAAAIdMggEAAAAAAAAASHDIKBAAAAAAAAg0xACTAAAAAAAAAIdMggHAAAAAAAAASHDI6BAAAAAAAAUGSLSQJA/PAAgUhATHIlh0xEUCw/DAAAAAAAgUj4CAA+/PuLAAAA4LAAAQAPUASL2H6oD @GD /eAAAAA6 @UD #OA I1YP @WD #KB @KD Ilo3/KAAAAA6 @KD I1YP @XD #KB @KD 4eOAAAwvBAAAA8QB4eAAAAQZIdMBlAOAAAAAAAAAItYXwjUis31wIl43pbs///P
-YD U13 ^IDKB4BGDZD !YD0 #AA @HA #aA BdFSByOkAAAAlh0iEUCAAAAAMtImIEAAAwUidhNSN2IU////ItIkYFAAAgUiRg0iQCWAAAASJGFCItIkoFAAAgUiRBBSLCJeBAAAIlYUYg0iQCYAAAASJGFIItIkIGAAAgUiRhCSLWF2IloSghUjNA @ID IlIigePAAUGSHTQJAFAAAAAAAAASLqFUMtoWYxUidBduHAAAAg0xCB1BAAAAB57BAAAANV421hATJaf6GCAAAUGSHTQJgDAAAAAAAAATJ+N6 @4B lx0icUC4AAAAJlz41hCSJWEslx0icUC2AAAAMlYXgi7BAAAAJN4+Bg0DOBNSJWFyMtYfwu+CJl4xIdcRIfAAAAQRxsdZMlIHlAOAAAASLWE2IdMQYBAAAAASL2H0oD @KB MtYXI3UhbX3ANl49Mlo/Il43oD @ZD lh0i8UCAAAAAIt4hIEAAAg0xHC69AAAAAAAAIVIw0hASHDEYAAAAAgO @GD #bA
+YD U13 ^IDKB4BGDZD !YD0 #AA @HA #aA BdFSByOkAAAAlh0iEUCAAAAAMtImIEAAAwUidhNSN2IU////ItIkYFAAAgUiRg0iQCWAAAASJGFCItIkoFAAAgUiRBBSLCJeBAAAIlYUYg0iQCYAAAASJGFIItIkIGAAAgUiRhCSLWF2IloSghUjNA @ID IlIigePAAUGSHTQJAFAAAAAAAAASLqFUMtoWYxUidBduHAAAAg0xCB1BAAAAB57BAAAANV421pgvHAAAAkuhAAAAlh0xEUC4AAAAAAAAAwUifjO @4B lx0icUC4AAAAJlz41hCSJWEslx0icUC2AAAAMlYXgi7BAAAAJN4+Bg0DOBNSJWFyMtYfwu+CJl4xIdcRIfAAAAQRxsdZMlIHlAOAAAASLWE2IdMQYBAAAAASL2H0oD @KB MtYXI3UhbX3ANl49Mlo/Il43oD @ZD lh0i8UCAAAAAIt4hIEAAAg0xHC69AAAAAAAAIVIw0hASHDEYAAAAAgO @GD #bA
 aD U12 ^qABDxB !aD0 #AA @HA #LB BdlaHg0gsjFTJeNSD+OBIt4Xow0i3BDTL+FOJF8+DwUidBNSLeEQIFM+DgUiNBLSJGMTpkNSJ2EyIl4zoD @xB Jl4xIdcRAD #MB #NB @qA #OB IlYRYjUif7bAAAAAI1YVYjO @BD IdcRYfAAAAQ6d9///D
 bD U13 ^cDdDeDfDgD !bD0 It4R7jUJ4DAAAgUixjUwhPASDiPaPQovAAAAlx0icUC+BAAAMlD3PYI @HA VhUilrGAINI7IgUPICAAA8Ah8BAAAg0g4jDdch0g4jFd8gUP4CAAAQnGIlozoD @gD #LA IlozoD @fD #LA IlozoD @eD #LA IlozoD @dD #LA IlozoD @cD #LA IN47Fg0iEdPElh0xEUC4AAAAAAAAAMM
 hD A72 ^iDBDjDbD !hD0 #AA @HA VhUilrmBTFkVBdlaHo2BqdASDyOWMl41IN47Ew0ifhCTJ2F2Mt4dwg0iHhDTL+HQIt4TIhUw5PATL+FUJF8+DwUidBcSLe1+IFo44DAAAg0g6jWdUk0i2RASN2D @iD Ilj/PQYkDAAAINo+o9AhMLAAAgUg6jIAAAwDE+fAAAASBqP+AAAAPQYVBAAAIFo+4CAAA8AhjCAAAgUiDjUiNhb6BCAAA8wHECAAAAAAMl4/ItYd4iO @bD MtYXYn0gjfQSDuPBPUIMEAAAMtYXY30ibxQSDufAPUoHEAAAIl4xMtYVY30iaRQQ/PdTN6F/BZ/wH8QhlQAAA00iexQSDuvAPU4FEAAAIl43IloxNlo8NtoXEE0/Tj0iNhLSDGcAIl4wIlYT4iUiFBKTL2FwMlT2Pwod////pzpAAAASJOMSJ2EupPIAAAwDfQEAAkUjHtPTL2FuKNGRYCBSBD+AMtYXYn0gjfQSDuPBPUo2DAAAMtYXY30ibxQSDufAPUIyDAAAIl4xMtYVY30iaRQQ/PdTN6F/BZ/wH8QhPPAAA00iexQSDuvAPUYwDAAA #PB pffAAAASJOMSJ2EupvHAAAATL2FuL9gtE9xCIFM4Dw0idhdSDO+BJN4+E8QhMOAAAw0idhdTLuFDJN4+B8Qh6NAAAgUiHz0iVhdTLqFBB9/0N1oX8Hk9DfwDFG4AAAQTL6FDJN4+C8QhzNAAAgUifjUiG3Uiy30ieRQQ/PNSL2EuINYwBgUiDjUiNhLSJWEoMtYXAzUOZ/Aj09///nuWBAAA #QB @jD Il4xrTASBf+AMtYXYn0gjfQSDuPBPUYHDAAAMtYXY30ibxQSDufAPU4CDAAAMtYVY30iaRQQ/PdTN6F/BZ/wH8QhVMAAA00iexQSDuvAPU4BDAAAIl43IloxNlo8NtoXEE0/Tj0iNhLSDGcAIl4wIlYT4iUiFBKTL2FwMlT2PwoY////p/JAAAQ6aCAAAgUiDjUiNhb69BAAA8wHAkUjHtPTL2FuKtIRYDBTL2F2JN44Hk0g7TwDFusAAAATL2F2Nt4WMk0g7HwDFmrAAAASJeMTLWF2NtoWEE0/T3UjexfQ2P8BPUIwCAAANtoXMk0g7LwDFKrAAAASJ+NSJacTJKfTL6FBB9/0ItYT4i0gBHASJOMSJ2EuIlYRgy0idBMT5k9DMW3///P #lA #RB JtIRPvATL2F2JN44Hk0g7TwDF6lAAAATL2F2Nt4WMk0g7HwDFykAAAASJeMTLWF2NtoWEE0/TjUiZjUiajUCCbvwHQnLN1oX8Hk9DfwDFWkAAAQTL6FDJN4+C8Qh3IAAAgUifjUiG3Uiy30ieRQQ/P962gUABDXBIlIyrzSTN6F/BZ/wH8Qh5IAAA00iexQSDuvAPU4KCAAAIl43IloxNlo8NtoXEE0/Tj0iNhLSDGcAIl4wIlYT4iUiFBKTL2FwMlT2Pw4N////IlI2lh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31wIlYRQj0i9htvBAAAAgUjVBN6 @BD IdcRQfAAAAQ6Nv///jUidhMSJWE0Ml49+KAAAAASNWFyoD @BD Bt7BAAAAMlYXQzUidhc6Nv///jUiFBNSL2H2+GAAAAASNWF0oD @BD IdcRQfAAAAQ6jw///jUidhMSJWE0Ml49+KAAAAASNWFyoD @BD Bt7BAAAAMlYXQzUidhc6jw///jUiFBNSL2H2+GAAAAASNWF0oD @BD IdcRQfAAAAQ6xx///jUidhMSJWE0Ml49+KAAAAASNWFyoD @BD Bt7BAAAAMlYXQzUidhc6xx///jUi9BNSL2H2+GAAAAASNWF0oD @BD IdcRQfAAAAQ6dz///jUidhMSJWE0Ml49+KAAAAASNWFyoD @BD Bt7BAAAAMlYXQzUidhc6dz///jUiFBNSL2H2+GAAAAASNWF0oD @BD IdcRQfAAAAQ6y0///jUidhMSJWE0Ml49+KAAAAASNWFyoD @BD Bt7BAAAAMlYXQzUidhc6y0///jUiFBNSL2H2+GAAAAASNWF0oD @BD IdcRQfAAAAQ6f2///jUidhMSJWE0Ml49+KAAAAASNWFyoD @BD Bt7BAAAAMlYXQzUidhc6l3///jUidhMSJWE0Ml49+KAAAAASNWFyoD @BD Bt7BAAAAMlYXQzUidhc652///D
@@ -108341,7 +108023,7 @@ BE U17 ^TCVC !BE0 #AA @HA VhUilrGAINI7YhUi1BPSJWF6IVo91dBSJiPQ2f8BPQ4CBAAAIN4/H8
 AE U2 ^BE !AE0 #AA @HA xId6 @BE
 CE U29 ^cCFD2BaDhDHDBE5C8C !CE0 #AA @HA #LB BdlaHg0gsjCSJ2H0IlYdIjUi4j0iPg0iXBCSDmfBPQY0BAAAIVYyPQI8AAAAINY+B8AhZDAAAg0g5PAd3x0idhsSLyg2Jl4yJF86gwUidBcQJuMTJ2FuIt4X4g0iHhBTLiBTJ2F2MtIeIw0iwBBSN2D @hD 5eAAAAQM2rrBAAAAoD @2B IlIWkwUi4xCTJCHNMtYXYzUiYxDSL2EwIFc4DgUiIRESL2EuIFc4DgUiIx06kx0idhsSLyg2Jl4yJF86gwUidBcQJuMTJ2FuIt4X4w0i3hBSN2D @aD 5eAAAAQM2rLBAAAAoD @2B IlIWkwUiwxCSL2EwIFc4DgUiIRDSL2EuIFc4DgUiIxz6Iw0idhsSLSg2Il4xr/CSL+FOMtYXI70i0oNSN2D @FD #HB @2B IlIWkwUiwxCSJeM6 @5C #EB @8C IVIw1dgvBAAAAsuAxYPSFafdLY/wHQXPIN4+HQ3NIl436GAAAAA6 @BE lh0xEUC4AAAAAAAAAg0iNBNSLmEKItYVIjUwiPASBENSJGA6 @HD rvBSL2E0ItYSog0iVhMSBL+AIFQ0IlYGoD @HD #bA MtYXIr0iMoNSFm8DEiHAAAASLCEKKtIBYz0iBBCSJeMSNGHMMlowNVIw+JFTJGcSDiPQzdDSBn+A0RBTL6BTJ+BSDaMCIN4xIg0gpHQdsj0gifAdpw0D26BRI+BSDacAIN4xBg0gqHQdrvuEIFc6DMPSli0gifAdFgUiRPPpIl4xMloxoD @cC #bA
 JB U14 ^KB !JB0 VhUilrGAINI7IgUi9BPSD+vAP4YcAAAAM14X4g0xA/////P8J9QwDg0g4HQdEh0iFBPSDCMKItIAoeAdUg0g4fQdCsODIl4xIN454jO @KB #VA @KB #RA #RA
-DE U24 ^KBgCqA2B !DE0 #AA @HA #FB INI7YhUi9BOSJWH2IVo91pASLeEIIlYRQvuDM14XgEDwwn0hDgUiFBNuHAAAAw0idBdTFuddFgUiDveKMl43oD @gC Il4wMtYXY3UhbXHDItYRgj0xABCAAAAAItYfQjO @KB ItYRgj0i4hASLCHEMtIWYwUidBOTNu1/BZ/wHQ3B5eAAAAw6Eg0iLdASLWF4oD @2B JloxM14W/Hk9DfAdHg7BAAAArTASLO0DIdcRYDAAAAASJWEwItYRYz0idBOT5gNSLWEw9BFSNi0/2H8B1dCSLi0BItIWPkUjGxPSLWF2IFs4Dg0gCjCSNyDEIlozoD @qA IlI2ItYTYj0gBHASJ2E2IlYRAjUiIz0idBOT5gNSLWEw8BLTJCfZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD
+DE U24 ^KBgCqA2B !DE0 #AA @HA #FB INI7YhUi9BOSJWH2IVo91pASLeEIIlYRQvuDM14XgEDwwn0hDgUiFBNTL2F0NV421dwuHAAAAseKMl43oD @gC Il4wMtYXY3UhbXHDItYRgj0xABCAAAAAItYfQjO @KB ItYRgj0i4hASLCHEMtIWYwUidBOTNu1/BZ/wHQ3B5eAAAAw6Eg0iLdASLWF4oD @2B JloxM14W/Hk9DfAdHg7BAAAArTASLO0DIdcRYDAAAAASJWEwItYRYz0idBOT5gNSLWEw9BFSNi0/2H8B1dCSLi0BItIWPkUjGxPSLWF2IFs4Dg0gCjCSNyDEIlozoD @qA IlI2ItYTYj0gBHASJ2E2IlYRAjUiIz0idBOT5gNSLWEw8BLTJCfZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD
 EE U2 ^BDDE !EE0 #AA @HA VhUilrGAINI7Ik0i6RSM2jO @DE Il4xxYfMSjO @BD #LA
 FE U13 ^KBJBAE8C6CEE2B !FE0 #AA @HA VhUilrWATh0gsDFSJ2H6I1YP @EE 5eAAAAQM2rbAAAAAoD @2B ItYTojUiIRCSJeM6 @6C Il4wItYRozUjYBSM/DfSHuDSF+PdFgO @KB I14Q7j0i4BBSLiFGoD @8C IVIw1pASHXE4BAAAAsOCIdcRgDAAAAQZIdMBlAOAAAAAAAAAIl43ItYdgjO @AE lx0icUC4AAAAJlz41BCSJWE0lx0icUC2AAAA4eAAAAQSDufAI9gTQj0iFB96Fo7BAAAAFFz2lxUicUC4AAAAMtYXg3UhbXXBIVo01dFSL2E6IlYQog0xBMAAAAA #VB @JB #oA ItYTojUiBhCSHHgAAAAAIl4z4qMAAAgvBCAAAo7////fBpLAAAAABhLAAAAABlLAAAAAPUASL2H6oD @JB #oA
 GE U6 ^JBAEDEAD !GE0 #AA @HA VhUilrWATh0gsDFSJ2H6IlYdgHj9oD @DE Il4xxYfMSjO @AD Il4wlh0xEUC4AAAAAAAAAgUiHHj9oD @AE lx0icUC4AAAAJlz41BCSJWE0lx0icUC2AAAA4eAAAAQSDufAI9gTQj0iFB96Fo7BAAAAFFz2lxUicUC4AAAAlh0iMUCAAAAAMtYXgzUiZCEEBAASL2E6IdcQIBAAAAASFKddThUiBhCSHHwAAAAA #VB @JB #oA IlYQog0xBIAAAAASJ+MuKDAAA4bgAAAA6+////XQ6CAAAAQQ4CAAAAQQ5CAAAAwDFg0i9hO6 @JB #oA
@@ -108389,7 +108071,7 @@ kF U2 ^eE !kF0 #iA @eE #RA
 lF U2 ^gE !lF0 #iA @gE #RA
 mF U16 ^nFpAKBoFQApFpBqFrF $15:BNGdvJHIuVGd39mcrBSZyJ3byB !mF0 VhUilrWAThUgsDJAAAASJ2H6Il49Il40oD @rF IlYRgjUhA/Ah0HAAAgUif7bAAAAAoD @pB IlYRYj0iABRQJOMTJ2F0M1Yng9///zUidhM6 @qF IVIwPg4iBAAAM1Im/nsm7wUidBMSL2H4IN4xQwUiejO @oF IVIwPU4MBAAAItYRgz0iYhATJ2FuNV42PgY4AAAAItYRQj0YAz0idhcQJOASJWEoMlI2MtYXozUiYRASLWHyItYf4i0iNBsuMAAAAgO @pF IVIwPUYdBAAAItYdYj0gGjBSL2HuItYVQj0iNBM6 @pF IVIw49CSL2H4IN4xQgO @QA #mA @KB #oA ItYRgj0xAhw/////ItYf4i7AAAAAPUASLWE4I1IeQgO @QA #mA @KB I1YB @sF #MA @pA #OA I1IeQgO @QA #mA @KB I1YB @sF #MA @pA #OA #mA @KB I1YB @sF #MA @pA #OA #mA @KB I1YB @sF #MA @pA #OA I1YB @sF #MA @pA #OA IdMw/////jUhA/QiZ6///n+w+///
 tF U36 ^uFpADAwA8EmFEBZApBCFKB/E6AkF $35:FhHclNGdlRGIwlGZKA !tF0 VhUilrWATh0gsDCSJOfZItIBlAUAAAASDivA1FRZItIBlAfAAAAqg8Ah2GAAAgUjHtPqH8Qh/FAAAg0iHtPSlgPAAAASDiPSPU4aBAAAMt4XDwUidhOSLWA @DA IVIw1VA6 @wA lh0iEUCAAAAAItIgIEAAAgUhAXXBoD @8E ItYdojUwuDCTL2F6Fl42MlYXgj0iFA @6A Iljx0lASFa/DFyNAAAASJ2F22P8BPQJwPYLwIN4+H8AlB/gtJj0iVA @sC Ilz0B9AlDX0D2uNTJ2F0IVIwPQoEBAAAIlYwp3RAAAASJ+tvAEAAAgO @pB IlYRYvuSx8P6 @EB IVIwPQ4jAAAAMtYXQ3UhbX3C5GAAAAASBH+Or3QuBAAAAgUwhvDSDmcAIlISQ0UhbXnBItYTYvuAxkMSJiEGIlYRYj0i9BO6 @/E IVIw0FBSJeMSLWH2oD @CF IVIw1lASL2H2oD @KB #oA ItYfojUiaj0idBPSJyeXpD @mF oD @ZA #OA I1YB @vF #MA @pA #OA #yA @kF IVYy15QTFu9DFuv///f6j7///jUhJ/Qht7///ne1+///
-wF A48 ^RB8E/AqFKB4B !wF0 #AA @HA VhUilrWAThUgsDJAAAASJ2H6lx0icUCAAAAAMlYXgn0iDiFEBAASFCMdIwUifjO @RB ItYRgj0iAiQAAAASN2IY////IlYTgjUhATnBIlYRYveCoD @8E IlYRYz0idhNTJ2F0Jt4QYgUhA/QhJIAAAk0iLBBSFmcdFgUiBveTJN4wQETywn0hLgUhJXXBIlYwrnDSLGASFCMdxEDwrrhZu8wHECAAAAAAP8BQAg0iRgUiBgUiIjUiRjUhJX37ItICMtYXQnUiLhBSJGMSFmMdJgUiNBd6rGAAAw0idheTFu9DEeWAAAATL2F0JN4wggbAAAAAwn0DBPATNiVAMlYXIz0idBdSLOEEIVIwPUYFBAAAMtYXo3Uhb/3LItYfYj0gHDCSLWFyAlo04qMAAAgvACAAAEkuAAAAAEEuAAAAAEUuAAAAA8QBr/G6 @qF IVIwPg4jAAAAMtYXozUOY/QjCCAAAwUiZjUKBH0uAosm7gUiIHj0Jd/8IlG0Aosm7gUKRj0iVBOSJKASJqECItYfYj0gHDCSLWFyAlo0MtYVgjryAAAA+CIAAAQQ4CAAAAQQ5CAAAAwDFw0idBdSDOMIIdMw/////DfSPE8AMtYXYzUidBdSLOEGIVIwPQ4j+///pPJAAAATL2F0JN4wgg0xA/////P8J9QwDg7BAAAAxIdQ7KAAAAQZMlIHlgNAAAATN2FElxUicUC4AAAAItYXwjUis31wJN4wgg0xA/////P8J9QwDw0idhNTJ2F0Jt4QYgUhA/Ahl4///vOL4eAAAAQMSH0uCAAAAUGTJyRJYDAAAwUjdBRZMlIHlAOAAAASL2F8IlI7dNMSLiQSJuEGIlYRQj0iFBNSLCEE5GAAAAASBH+OIVIyPUoHBAAAlh0xEUC4AAAAAAAAAg0i9BN6 @4B lx0icUC4AAAAJlz41hCSJWEolx0icUC2AAAAMlYXQi7BAAAAJN4+Bg0DOBNSJWFyItYXgu+CIl4wIdcRIfAAAAQRxsdZMlIHlAOAAAASL2H0oD @KB lh0i8UCAAAAAIt4hYBRAAgUhATXBoD @RB MtYXI3Uhb/Ahq0///jUiYrbAAAAABtrAAAAAlxUicUC2AAAAM1YXQUGTJyRJgDAAAg0idBPSJyeXDjUiIrbAAAAABtrAAAAAlxUicUC2AAAAM1YXQUGTJyRJgDAAAg0idBPSJyeXDj0iFA @sC 6GAAAAQQ7KAAAAQZMlIHlgNAAAATN2FElxUicUC4AAAAItYXwjUis31wItYTQj0iJhBSJWEwIlYT4i0i9BN6 @KB ItYRAj0iNhLqBUnqpj3///P
+wF A48 ^RB8E/AqFKB4B !wF0 #AA @HA VhUilrWAThUgsDJAAAASJ2H6lx0icUCAAAAAMlYXgn0iDiFEBAASFCMdIwUifjO @RB ItYRgj0iAiQAAAASN2IY////IlYTgjUhATnBIlYRYveCoD @8E IlYRYz0idhNTJ2F0Jt4QYgUhA/Qh5HAAAk0iLBBSFmMdCl0gDDRMJDfSHuASFmcdFgUiBvuLItYAIVIw0ZSMAv+DP8BAItYEIlYAIlIyIlY0IVYy19OSLiATL2F0Jl4SYgUiBjUhJTXCIlYTQn+qBAAAMtYXo3Uhb/AhnFAAAw0idBdSDOMI4GAAAAA8J9QwDwUjYFATJ2FyMtYXQn0iDBBSFC8DFWRAAAATL2F6NV42/9CSL2H2IN4xgg0iVhMQJKNuKDAAA4LgAAAABpLAAAAABhLAAAAABlLAAAAAPUw6vhO @qF IVIwPg4jAAAAMtYXozUOY/QjCCAAAwUiZjUKBH0uAosm7gUiIHj0Jd/8IlG0Aosm7gUKRj0iVBOSJKASJqECItYfYj0gHDCSLWFyAlo0MtYVgjryAAAA+CIAAAQQ4CAAAAQQ5CAAAAwDFw0idBdSDOMIIdMw/////DfSPE8AMtYXYzUidBdSLOEGIVIwPQ4n+///pPJAAAATL2F0JN4wgg0xA/////P8J9QwDg7BAAAAxIdQ7KAAAAQZMlIHlgNAAAATN2FElxUicUC4AAAAItYXwjUis31wJN4wgg0xA/////P8J9QwDw0idhNTJ2F0Jt4QYgUhA/Ah14///vOL4eAAAAQMSH0uCAAAAUGTJyRJYDAAAwUjdBRZMlIHlAOAAAASL2F8IlI7dNMSLiQSJuEGIlYRQj0iFBNSLCEE5GAAAAASBH+OIVIyPUoHBAAAlh0xEUC4AAAAAAAAAg0i9BN6 @4B lx0icUC4AAAAJlz41hCSJWEolx0icUC2AAAAMlYXQi7BAAAAJN4+Bg0DOBNSJWFyItYXgu+CIl4wIdcRIfAAAAQRxsdZMlIHlAOAAAASL2H0oD @KB lh0i8UCAAAAAIt4hYBRAAgUhATXBoD @RB MtYXI3Uhb/Ah60///jUiYrbAAAAABtrAAAAAlxUicUC2AAAAM1YXQUGTJyRJgDAAAg0idBPSJyeXDjUiIrbAAAAABtrAAAAAlxUicUC2AAAAM1YXQUGTJyRJgDAAAg0idBPSJyeXDj0iFA @sC 6GAAAAQQ7KAAAAQZMlIHlgNAAAATN2FElxUicUC4AAAAItYXwjUis31wItYTQj0iJhBSJWEwIlYT4i0i9BN6 @KB ItYRAj0iNhLqBUnqpj3///P
 xF U9 ^wFlFkF !xF0 VhUilrGAINI7IUGSLSQJAFAAAg0g4LQdNUGSLSQJwHAAAgKI0lWZItIBlg8/AAASNi0/2H8B05BSHf8/////oD @wF #LA ItISHg0iA9ASNG1/2L8B19RZIlIBlg8/AAASLG0Blh0xEUC4AAAAAAAAAgUis31wIlI7dlO @lF IlI7dlO @kF
 yF U25 ^zFlFwBWFAAqFwFkF $24:vtG !yF0 #AA @HA VhUilrWATh0gsDVZItIBlAUAAAASDivA1FRZItIBlAfAAAAqg8AhdFAAAAk9HfwDFOTAAAQZItIBlg8/AAASNi0/2H8BPQ4zAAAAIF8/DgUh//HBx8/64k0u71C69GDBAAAT589fGgUi9h+6EwUidhO6 @qF IVIw5RQMAvuDItYTojUaJDkQPAASBgMSJecZIdMBlAOAAAAAAAAAoD @wF lx0icUC4AAAAJlz41BCSJWE0lx0icUC2AAAA4eAAAAQSDufAI9gTQj0idB96IgUiDr7BAAAAFFz2lxUicUC4AAAAIVo00NCSN2D @0F #jB @AA #lB @wB #mB ItISHg0iA9ASNG1/2L8B1BTZIlIBlg8/AAASLm1BI1YP @0F #jB @AA #lB @wB #yA @lF oD @zF #OA #yA @kF
 1F U8 ^kF !1F0 lh0iEUCQBAAAINI+CUXDlh0iEUC8BAAAoCCdvUGSLSQJI/PAAk7BAAAAlhUiMUCy/DAAIVIw1VAuHAAAAUGSHTQJgDAAAAAAAAwwFFz2pD @kF
@@ -164564,29 +164246,6 @@ mF U2 ^ !mF0 xA8w
           nil))
       nil)))
 
-;; Return true when `(1 d s)` immediately precedes `(7 tgt)`, `(8 tgt)`, or `(0 tgt)` (past markers) whose
-;; precomputed `pred-m` entry relies on that copy edge (including post-`subst-ins` `copy-root` sources), so
-;; rewriting `(1 d s)` to `(4 d sc)` would break R1 copy tracking.
-(def- xa-be-x64-peep-pred-copy-p ((d i64) (s i64) xs copy-m back-m)
-  (cond
-    ((or (null xs) (not (vecp back-m)) (fx<= (vec-len back-m) 1)) nil)
-    ((let ((op (car (car xs)))) (or (fx= op 51) (fx= op 191)))
-     (xa-be-x64-peep-pred-copy-p d s (cdr xs) copy-m back-m))
-    (t
-     (let* ((ins (car xs))
-            (op (car ins))
-            (pm (vec-ref back-m 1)))
-       (and (not (null pm))
-            (or (fx= op 7) (fx= op 8) (fx= op 0))
-            (let ((fact (get pm (cadr ins))))
-              (and (pairp fact) (eq (car fact) 'copy)
-                   (let ((fd (car (cdr fact)))
-                         (fs (cdr (cdr fact))))
-                     (or (and (fx= fd d)
-                              (or (fx= fs s) (fx= (xa-be-x64-peep-copy-root fs copy-m 4) s)))
-                         (and (fx= op 0) (fx= fs d)
-                              (or (fx= fd s) (fx= (xa-be-x64-peep-copy-root fd copy-m 4) s))))))))))))
-
 ;; Return true when register `d` feeds a nearby fixnum tag guard (`or`/`test`/`and` with 7) before being
 ;; overwritten or crossing control flow, so `(1 d s)` keeps its copy link for R1 verification.
 (def- xa-be-x64-peep-feeds-fx-guard-p ((d i64) xs (fuel i64))
@@ -165249,8 +164908,7 @@ mF U2 ^ !mF0 xA8w
                   (and (not (null c2)) (fx= c2 d)))))
        (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
       ((and (not (fx= d 4)) (not (fx= d 5)) (numberp sc) (xa-be-x64-i32-fits sc)
-            (not (xa-be-x64-peep-feeds-fx-guard-p d r1 4))
-            (not (xa-be-x64-peep-pred-copy-p d s r1 copy-m back-m)))
+            (not (xa-be-x64-peep-feeds-fx-guard-p d r1 4)))
        (xa-be-x64-peep-run-ex (cons (list 4 d sc) r1) ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
       ((and (not (fx= d 4)) (not (fx= s 4)) (not (fx= d 5)) (not (fx= s 5))
             (pairp r1)
@@ -169237,187 +168895,41 @@ mF U2 ^ !mF0 xA8w
         ((or (fx= op 9) (fx= op 21) (fx= op 59) (fx= op 60)) nil)
         (t (xa-be-x64-pp-tight-loop-p lbl (cdr xs) (fx- fuel 1)))))))
 
-;; Bit contribution of a GPR read of `r` for CRF `cs -> r11` analysis: bit 0 = reads `cs`, bit 3 = reads `r11`.
-(def- xa-be-x64-crf-rd (r cs)
-  (cond ((fx= r cs) 1) ((fx= r 11) 8) (t 0)))
-
-;; Bit contribution of an unconditional 64-bit write of `r` (write + kill): bits 1..2 for `cs`, bits 4..5 for `r11`.
-(def- xa-be-x64-crf-wk (r cs)
-  (cond ((fx= r cs) 6) ((fx= r 11) 48) (t 0)))
-
-;; Bit contribution of a partial or conditional write of `r` (write, no kill): bit 1 for `cs`, bit 4 for `r11`.
-(def- xa-be-x64-crf-wr (r cs)
-  (cond ((fx= r cs) 2) ((fx= r 11) 16) (t 0)))
-
-;; Classify `ins` with respect to `(cs, r11)` for CRF demotion: bits 0..2 = read/write/kill `cs`,
-;; bits 3..5 = read/write/kill `r11`, bit 6 = returning call, or `-1` on any unmodeled or disallowed op.
-(def- xa-be-x64-crf-rw11 (ins cs save-off)
-  (let ((op (car ins)))
-    (cond
-      ((and (fx= op 3) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) save-off) (fx= (nth 3 ins) cs)) 0)
-      ((and (fx= op 2) (fx= (nth 1 ins) cs) (fx= (nth 2 ins) 5) (fx= (nth 3 ins) save-off)) 0)
-      ((or (equal ins '(18 5)) (equal ins '(19 5)) (fx= op 20)) 0)
-      (t
-       (case op
-         ((0 5 6 7 8 21 50 51 52 75 186 191) 0)
-         (9
-          (let ((tgt (nth 1 ins)))
-            (cond
-              ((xa-be-x64-noreturn-rt-p tgt) 0)
-              ((or (equal tgt "rt_tail_guard") (equal tgt "rt_tail_guard_chk")) -1)
-              (t 112))))
-         ((27 163)
-          (let ((d (nth 1 ins)) (s (nth 2 ins)))
-            (if (fx= d s)
-              (xa-be-x64-crf-wk d cs)
-              (fxor (xa-be-x64-crf-wk d cs) (fxor (xa-be-x64-crf-rd d cs) (xa-be-x64-crf-rd s cs))))))
-         ((4 15 16) (xa-be-x64-crf-wk (nth 1 ins) cs))
-         ((1 2 14 38 56 69 77 135 143 189)
-          (fxor (xa-be-x64-crf-wk (nth 1 ins) cs) (xa-be-x64-crf-rd (nth 2 ins) cs)))
-         ((78 139)
-          (fxor (xa-be-x64-crf-wr (nth 1 ins) cs)
-                (fxor (xa-be-x64-crf-rd (nth 1 ins) cs) (xa-be-x64-crf-rd (nth 2 ins) cs))))
-         ((40 42 44 120 148 187)
-          (fxor (xa-be-x64-crf-wk (nth 1 ins) cs)
-                (fxor (xa-be-x64-crf-rd (nth 2 ins) cs) (xa-be-x64-crf-rd (nth 3 ins) cs))))
-         ((23 24 25 26 29 30 37)
-          (fxor (xa-be-x64-crf-wk (nth 1 ins) cs)
-                (fxor (xa-be-x64-crf-rd (nth 1 ins) cs) (xa-be-x64-crf-rd (nth 2 ins) cs))))
-         ((11 12 31 32 33 34 35 36 57 58 61 62 67 137 138 141 183)
-          (fxor (xa-be-x64-crf-wk (nth 1 ins) cs) (xa-be-x64-crf-rd (nth 1 ins) cs)))
-         ((10 13 63 64 65 66 142) (xa-be-x64-crf-rd (nth 1 ins) cs))
-         ((22 28) (fxor (xa-be-x64-crf-rd (nth 1 ins) cs) (xa-be-x64-crf-rd (nth 2 ins) cs)))
-         ((3 39 136 144 74) (fxor (xa-be-x64-crf-rd (nth 1 ins) cs) (xa-be-x64-crf-rd (nth 3 ins) cs)))
-         ((41 43 45 188 190)
-          (fxor (xa-be-x64-crf-rd (nth 1 ins) cs)
-                (fxor (xa-be-x64-crf-rd (nth 2 ins) cs) (xa-be-x64-crf-rd (nth 3 ins) cs))))
-         (17 (if (fx= (nth 2 ins) cs) -1 (xa-be-x64-crf-rd (nth 2 ins) cs)))
-         ((72 73)
-          (fxor (xa-be-x64-crf-rd (nth 1 ins) cs)
-                (fxor (xa-be-x64-crf-rd (nth 3 ins) cs) (xa-be-x64-crf-wk (nth 3 ins) cs))))
-         (76
-          (fxor (xa-be-x64-crf-wr (nth 2 ins) cs)
-                (fxor (xa-be-x64-crf-rd (nth 2 ins) cs) (xa-be-x64-crf-rd (nth 3 ins) cs))))
-         (140 (fxor (xa-be-x64-crf-wr (nth 2 ins) cs) (xa-be-x64-crf-rd (nth 2 ins) cs)))
-         (145 (fxor (xa-be-x64-crf-wk (nth 2 ins) cs) (xa-be-x64-crf-rd (nth 3 ins) cs)))
-         (else -1))))))
-
-;; Build `lbl -> index` map for instruction vector `v`; returns nil if any label is duplicated.
-(def- xa-be-x64-crf-lbl-idx (v i n lbl-m)
-  (if (fx>= i n)
-    lbl-m
-    (let ((ins (vec-ref v i)))
-      (if (fx= (car ins) 0)
-        (let ((lbl (nth 1 ins)))
-          (if (has lbl-m lbl)
-            nil
-            (xa-be-x64-crf-lbl-idx v (fx+ i 1) n (put lbl-m lbl i))))
-        (xa-be-x64-crf-lbl-idx v (fx+ i 1) n lbl-m)))))
-
-;; Populate per-instruction `(cs, r11)` rw masks in `rw`; returns nil on any unmodeled op or same-ins `cs`+`r11` touch.
-(def- xa-be-x64-crf-fill-rw (v i n cs save-off (rw !i64-vec))
-  (if (fx>= i n)
-    rw
-    (let ((m (xa-be-x64-crf-rw11 (vec-ref v i) cs save-off)))
-      (if (or (fx< m 0) (and (not (fx= (fxand m 7) 0)) (not (fx= (fxand m 56) 0))))
-        nil
-        (xa-be-x64-crf-fill-rw v (fx+ i 1) n cs save-off (i64-vec-set rw i m))))))
-
-;; Compute 2-bit live-out mask `(bit0=cs, bit1=r11)` after instruction `i` in `v`, or `-1` on invalid control flow.
-(def- xa-be-x64-crf-live-out (v i n lbl-m live-in)
-  (let* ((ins (vec-ref v i)) (op (car ins)) (next (fx+ i 1)))
-    (cond
-      ((fx= op 21) 0)
-      ((and (fx= op 9) (xa-be-x64-noreturn-rt-p (nth 1 ins))) 0)
-      ((or (fx= op 7) (fx= op 8))
-       (let ((tgt (nth 1 ins)))
-         (cond
-           ((has lbl-m tgt) (i64-vec-ref live-in (get lbl-m tgt)))
-           ((xa-be-x64-noreturn-rt-p tgt) 0)
-           (t -1))))
-      ((or (fx= op 5) (fx= op 6))
-       (let* ((tgt (nth 2 ins))
-              (t-in (cond
-                      ((has lbl-m tgt) (i64-vec-ref live-in (get lbl-m tgt)))
-                      ((xa-be-x64-noreturn-rt-p tgt) 0)
-                      (t -1))))
-         (if (or (fx< t-in 0) (fx>= next n)) -1 (fxor (i64-vec-ref live-in next) t-in))))
-      ((fx< next n) (i64-vec-ref live-in next))
-      ((fx= op 75) 0)
-      (t -1))))
-
-;; Backward fixed-point liveness sweep for `(cs, r11)` across `v[n-1..0]`; returns converged `live-in` or nil.
-(def- xa-be-x64-crf-lv-sweep (v i n lbl-m rw (live-in !i64-vec) iter chg)
-  (cond
-    ((fx< i 0)
-     (cond
-       ((not chg) live-in)
-       ((fx>= iter (fx+ n 4)) nil)
-       (t (xa-be-x64-crf-lv-sweep v (fx- n 1) n lbl-m rw live-in (fx+ iter 1) nil))))
-    (t
-     (let* ((ins (vec-ref v i))
-            (op (car ins))
-            (next (fx+ i 1))
-            (out (cond
-                   ((fx= op 21) 0)
-                   ((and (fx= op 9) (xa-be-x64-noreturn-rt-p (nth 1 ins))) 0)
-                   ((or (fx= op 7) (fx= op 8))
-                    (let ((tgt (nth 1 ins)))
-                      (cond
-                        ((has lbl-m tgt) (i64-vec-ref live-in (get lbl-m tgt)))
-                        ((xa-be-x64-noreturn-rt-p tgt) 0)
-                        (t -1))))
-                   ((or (fx= op 5) (fx= op 6))
-                    (let* ((tgt (nth 2 ins))
-                           (t-in (cond
-                                   ((has lbl-m tgt) (i64-vec-ref live-in (get lbl-m tgt)))
-                                   ((xa-be-x64-noreturn-rt-p tgt) 0)
-                                   (t -1))))
-                      (if (or (fx< t-in 0) (fx>= next n)) -1 (fxor (i64-vec-ref live-in next) t-in))))
-                   ((fx< next n) (i64-vec-ref live-in next))
-                   ((fx= op 75) 0)
-                   (t -1))))
-       (if (fx< out 0)
-         nil
-         (let* ((m (i64-vec-ref rw i))
-                (rd (fxor (if (not (fx= (fxand m 1) 0)) 1 0) (if (not (fx= (fxand m 8) 0)) 2 0)))
-                (kl (fxor (if (not (fx= (fxand m 4) 0)) 1 0) (if (not (fx= (fxand m 32) 0)) 2 0)))
-                (nin (fxor (fxand out (fxxor kl 3)) rd))
-                (old (i64-vec-ref live-in i)))
-           (if (fx= nin old)
-             (xa-be-x64-crf-lv-sweep v (fx- i 1) n lbl-m rw live-in iter chg)
-             (xa-be-x64-crf-lv-sweep v (fx- i 1) n lbl-m rw (i64-vec-set live-in i nin) iter t))))))))
-
-;; Verify zero interference between `cs` and `r11` (and zero returning calls with `cs` live-out) across `v[i..n)`.
-(def- xa-be-x64-crf-no-conflict-p (v i n lbl-m rw live-in)
-  (if (fx>= i n)
-    t
-    (let* ((in (i64-vec-ref live-in i))
-           (out (xa-be-x64-crf-live-out v i n lbl-m live-in))
-           (m (i64-vec-ref rw i)))
-      (if (or (fx< out 0) (fx= in 3) (fx= out 3)
-              (and (not (fx= (fxand m 2) 0)) (not (fx= (fxand out 2) 0)))
-              (and (not (fx= (fxand m 16) 0)) (not (fx= (fxand out 1) 0)))
-              (and (not (fx= (fxand m 64) 0)) (not (fx= (fxand out 1) 0))))
-        nil
-        (xa-be-x64-crf-no-conflict-p v (fx+ i 1) n lbl-m rw live-in)))))
-
-;; Rewrite every body occurrence of `cs` to `r11` (11), keeping prologue save `(3 5 save-off cs)`, epilogue restore
-;; `(2 cs 5 save-off)`, and frame push/pop `(18 5)` / `(19 5)` intact for `xa-be-x64-crf-rewrite`.
-(def- xa-be-x64-crf-subst-all (xs cs save-off dup-m acc)
-  (if (null xs)
-    (reverse acc)
+;; True when `r11` (11) is definitely dead (written or clobbered by call/ret before any read) in `xs` (checking branches via `lt-m`).
+(def xa-be-x64-crf-r11-dead-p (xs lt-m (fuel i64))
+  (if (or (null xs) (fx<= fuel 0))
+    nil
     (let* ((ins (car xs)) (op (car ins)))
       (cond
-        ((or (and (fx= op 3) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) save-off) (fx= (nth 3 ins) cs))
-             (and (fx= op 2) (fx= (nth 1 ins) cs) (fx= (nth 2 ins) 5) (fx= (nth 3 ins) save-off))
-             (equal ins '(18 5)) (equal ins '(19 5)))
-         (xa-be-x64-crf-subst-all (cdr xs) cs save-off dup-m (cons ins acc)))
-        (t
-         (let ((sr (xa-be-x64-fcs-subst-ins ins dup-m)))
-           (if (car sr)
-             (xa-be-x64-crf-subst-all (cdr xs) cs save-off dup-m (cons (cdr sr) acc))
-             nil)))))))
+        ((or (fx= op 9) (fx= op 21)) t)
+        ((and (fx= op 4) (fx= (nth 1 ins) 11)) t)
+        ((and (or (fx= op 27) (fx= op 163)) (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 11)) t)
+        ((and (or (fx= op 1) (fx= op 2) (fx= op 14) (fx= op 38) (fx= op 135) (fx= op 143))
+              (fx= (nth 1 ins) 11) (not (fx= (nth 2 ins) 11))) t)
+        ((and (or (fx= op 40) (fx= op 42) (fx= op 44) (fx= op 148) (fx= op 187))
+              (fx= (nth 1 ins) 11) (not (fx= (nth 2 ins) 11)) (not (fx= (nth 3 ins) 11))) t)
+        ((fx= op 0) (xa-be-x64-crf-r11-dead-p (cdr xs) lt-m (fx- fuel 1)))
+        ((or (fx= op 5) (fx= op 6))
+         (let ((tgt (get lt-m (nth 2 ins))))
+           (and (not (null tgt))
+                (or (fx= (car (car tgt)) 9) (fx= (car (car tgt)) 21)
+                    (and (fx= (car (car tgt)) 4) (fx= (nth 1 (car tgt)) 11)))
+                (xa-be-x64-crf-r11-dead-p (cdr xs) lt-m (fx- fuel 1)))))
+        ((or (fx= op 7) (fx= op 8))
+         (let ((tgt (get lt-m (nth 1 ins))))
+           (and (not (null tgt)) (or (fx= (car (car tgt)) 9) (fx= (car (car tgt)) 21)))))
+        ((or (fx= op 59) (fx= op 60)) nil)
+        ((or (fx= op 1) (fx= op 2) (fx= op 14) (fx= op 22) (fx= op 23) (fx= op 24) (fx= op 25) (fx= op 26)
+             (fx= op 27) (fx= op 28) (fx= op 38) (fx= op 135) (fx= op 143) (fx= op 163))
+         (if (or (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 11)) nil (xa-be-x64-crf-r11-dead-p (cdr xs) lt-m (fx- fuel 1))))
+        ((or (fx= op 3) (fx= op 39) (fx= op 136) (fx= op 144))
+         (if (or (fx= (nth 1 ins) 11) (fx= (nth 3 ins) 11)) nil (xa-be-x64-crf-r11-dead-p (cdr xs) lt-m (fx- fuel 1))))
+        ((or (fx= op 4) (fx= op 10) (fx= op 11) (fx= op 12) (fx= op 13) (fx= op 31) (fx= op 32) (fx= op 33)
+             (fx= op 34) (fx= op 35) (fx= op 36) (fx= op 142))
+         (if (fx= (nth 1 ins) 11) nil (xa-be-x64-crf-r11-dead-p (cdr xs) lt-m (fx- fuel 1))))
+        ((or (fx= op 40) (fx= op 41) (fx= op 42) (fx= op 43) (fx= op 44) (fx= op 45) (fx= op 148) (fx= op 187) (fx= op 188) (fx= op 190))
+         (if (or (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 11) (fx= (nth 3 ins) 11)) nil (xa-be-x64-crf-r11-dead-p (cdr xs) lt-m (fx- fuel 1))))
+        (t nil)))))
 
 ;; True when RFLAGS is dead (overwritten before any flag-reading op) in straight-line `xs` (up to `fuel` ops).
 (def xa-be-x64-pp-flags-dead-p (xs (fuel i64))
@@ -169447,18 +168959,47 @@ mF U2 ^ !mF0 xA8w
          (xa-be-x64-framed-used-cs (cdr xs) save-m used))
         (t (xa-be-x64-framed-used-cs (cdr xs) save-m (fxor used (xa-be-x64-crf-ins-cs-mask ins))))))))
 
-;; Rewrite a callee-saved reg `cs` to `r11` (11) across `xs` when exact CFG liveness proves `cs` is never live on
-;; entry, never live across a returning call, and never interferes with `r11`. Returns rewritten `xs` or nil.
-(def- xa-be-x64-crf-demote-one (xs cs save-off _lt-m _acc)
-  (let* ((v (xa-air-list-to-vec xs))
-         (n (vec-len v))
-         (lbl-m (if (fx<= n 0) nil (xa-be-x64-crf-lbl-idx v 0 n (map))))
-         (rw (if (null lbl-m) nil (xa-be-x64-crf-fill-rw v 0 n cs save-off (i64-vec-make n 0))))
-         (live-in (if (null rw) nil (xa-be-x64-crf-lv-sweep v (fx- n 1) n lbl-m rw (i64-vec-make n 0) 0 nil))))
-    (if (and (not (null live-in)) (fx= (i64-vec-ref live-in 0) 0)
-             (xa-be-x64-crf-no-conflict-p v 0 n lbl-m rw live-in))
-      (xa-be-x64-crf-subst-all xs cs save-off (put (map) cs 11) nil)
-      nil)))
+;; Rewrite a callee-saved reg `cs` to `r11` (11) across `xs` when every non-save/restore use of `cs` lies in a short
+;; `r11`-free copy pair `(2 cs b1 d1) [optional (14/148 ...)] (3/188 ... cs)`. Returns rewritten `xs` or nil.
+(def- xa-be-x64-crf-demote-one (xs cs save-off lt-m acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and (fx= op 3) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) save-off) (fx= (nth 3 ins) cs))
+         (xa-be-x64-crf-demote-one (cdr xs) cs save-off lt-m (cons ins acc)))
+        ((and (fx= op 2) (fx= (nth 1 ins) cs) (fx= (nth 2 ins) 5) (fx= (nth 3 ins) save-off))
+         (xa-be-x64-crf-demote-one (cdr xs) cs save-off lt-m (cons ins acc)))
+        ((or (equal ins '(18 5)) (equal ins '(19 5)) (fx= op 20))
+         (xa-be-x64-crf-demote-one (cdr xs) cs save-off lt-m (cons ins acc)))
+        ((and (fx= op 2) (fx= (nth 1 ins) cs) (not (fx= (nth 2 ins) cs)) (not (fx= (nth 2 ins) 11))
+              (pairp (cdr xs)))
+         (let* ((i1 (cadr xs)) (op1 (car i1))
+                (skip1 (and (or (fx= op1 14) (fx= op1 148))
+                            (not (fx= (nth 1 i1) cs)) (not (fx= (nth 1 i1) 11))
+                            (not (fx= (nth 2 i1) cs)) (not (fx= (nth 2 i1) 11))
+                            (or (fx= op1 14) (and (not (fx= (nth 3 i1) cs)) (not (fx= (nth 3 i1) 11))))
+                            (pairp (cddr xs))))
+                (st (if skip1 (car (cddr xs)) i1))
+                (sop (car st))
+                (rest (if skip1 (cdr (cddr xs)) (cddr xs)))
+                (nld (list 2 11 (nth 2 ins) (nth 3 ins))))
+           (cond
+             ((and (fx= sop 3) (fx= (nth 3 st) cs) (not (fx= (nth 1 st) cs)) (not (fx= (nth 1 st) 11))
+                   (xa-be-x64-crf-r11-dead-p rest lt-m 64))
+              (let ((nst (list 3 (nth 1 st) (nth 2 st) 11)))
+                (xa-be-x64-crf-demote-one rest cs save-off lt-m (if skip1 (cons nst (cons i1 (cons nld acc))) (cons nst (cons nld acc))))))
+             ((and (fx= sop 188) (fx= (nth 3 st) cs)
+                   (not (fx= (nth 1 st) cs)) (not (fx= (nth 1 st) 11))
+                   (not (fx= (nth 2 st) cs)) (not (fx= (nth 2 st) 11))
+                   (xa-be-x64-crf-r11-dead-p rest lt-m 64))
+              (let ((nst (if (pairp (cdr (cdr (cdr (cdr st)))))
+                           (list 188 (nth 1 st) (nth 2 st) 11 (nth 4 st))
+                           (list 188 (nth 1 st) (nth 2 st) 11))))
+                (xa-be-x64-crf-demote-one rest cs save-off lt-m (if skip1 (cons nst (cons i1 (cons nld acc))) (cons nst (cons nld acc))))))
+             (t nil))))
+        ((not (fx= (fxand (xa-be-x64-crf-ins-cs-mask ins) (fxshl 1 cs)) 0)) nil)
+        (t (xa-be-x64-crf-demote-one (cdr xs) cs save-off lt-m (cons ins acc)))))))
 
 ;; Try to demote each callee-saved reg in `kept` to `r11` (eliminating `push`/`pop`); returns `(cons new-ir new-kept)`.
 (def xa-be-x64-crf-demote-loop (ir kept lt-m acc-kept)
@@ -169468,7 +169009,7 @@ mF U2 ^ !mF0 xA8w
            (dem (xa-be-x64-crf-demote-one ir (cdr sv) (car sv) lt-m nil)))
       (if (null dem)
         (xa-be-x64-crf-demote-loop ir (cdr kept) lt-m (cons sv acc-kept))
-        (xa-be-x64-crf-demote-loop dem (cdr kept) lt-m acc-kept)))))
+        (xa-be-x64-crf-demote-loop dem (cdr kept) (xa-be-x64-pp-lbl-tails dem (map)) acc-kept)))))
 
 ;; Drop unused callee-saved saves/restores from a framed `no-tc`+`noguard` function and update its `(20 hdr)` tag.
 (def- xa-be-x64-framed-strip-cs (xs drop-m new-hdr done-pro acc)
@@ -174666,11 +174207,9 @@ mF U2 ^ !mF0 xA8w
 (def xa-be-x64-ra-remat (air-fn0 fast-ra-p check-p target nogc-fns)
   (xa-be-x64-ra-remat-ipra air-fn0 fast-ra-p check-p target nogc-fns nil))
 
-;; xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask). The
-;; function's product tags are legalized for GC-root rule R1 first (xa-air-l-r1w-fn).
-(def xa-be-x64-ra-remat-ipra (air-fn00 fast-ra-p check-p target nogc-fns ipra-m)
-  (let* ((air-fn0 (xa-air-l-r1w-fn air-fn00))
-         (air-fn (if fast-ra-p air-fn0 (xa-air-ra-remat-presplit air-fn0 target)))
+;; xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask).
+(def xa-be-x64-ra-remat-ipra (air-fn0 fast-ra-p check-p target nogc-fns ipra-m)
+  (let* ((air-fn (if fast-ra-p air-fn0 (xa-air-ra-remat-presplit air-fn0 target)))
          (mir0 (xa-be-x64-ipra-apply (xa-be-x64-build-mir-nogc air-fn target nogc-fns) air-fn ipra-m))
          (ra0 (if fast-ra-p
                 (xa-air-ra-allocate-fast-opts (nth 0 mir0) target check-p)
@@ -176401,7 +175940,6 @@ mF U2 ^ !mF0 xA8w
          (_peep-ctz-check (xa-be-x64-peep-ctz-selftest))
          (_rotate-check (xa-be-x64-rotate-selftest))
          (_mmio-check (xa-be-x64-mmio-selftest))
-         (_crf-demote-check (xa-be-x64-crf-demote-selftest))
          (_nhr-harden-check (xa-be-x64-nhr-harden-selftest))
          (_word-abi-check (xa-word-abi-selftest))
          ;; 1. ABI descriptor checks (incl. C10 rt_b_i64_vec_sum GC + rt_arena_unwind_to no-GC + M3 RT ABI)
@@ -177536,43 +177074,8 @@ mF U2 ^ !mF0 xA8w
                    (list 0 20)
                    (list 75))
              (cons (put (put (map) 10 t) 20 t) (map)) -1000000000 nil nil nil nil nil nil nil (map) nil))
-         ;; const-m must NOT replace `(1 d s)` with `(4 d sc)` before `(7 tgt)`, `(8 tgt)`, or `(0 tgt)` (past marker 51)
-         ;; when pred-m[tgt] relies on `('copy d . s)` (including via subst-ins copy-root).
-         (p2-pred-copy-const
-           (xa-be-x64-peep-run-ex
-             (list (list 0 "xfn_pcc")
-                   (list 10 0 7)
-                   (list 5 "ne" 30)
-                   (list 4 0 7)
-                   (list 1 15 0)
-                   (list 7 20)
-                   (list 0 11)
-                   (list 10 0 7)
-                   (list 5 "ne" 30)
-                   (list 1 14 0)
-                   (list 8 21)
-                   (list 0 12)
-                   (list 1 0 3)
-                   (list 10 3 7)
-                   (list 5 "ne" 30)
-                   (list 1 15 0)
-                   (list 51)
-                   (list 0 20)
-                   (list 1 0 15)
-                   (list 13 0 7)
-                   (list 5 "ne" 30)
-                   (list 21)
-                   (list 0 21)
-                   (list 21)
-                   (list 0 30)
-                   (list 75))
-             (cons (put (put (put (put (put (map) 11 t) 12 t) 20 t) 21 t) 30 t) (map)) -1000000000 nil nil nil nil nil nil
-             (vec (put (put (map) 20 t) 21 t)
-                  (put (put (map) 20 (cons 'copy (cons 15 0))) 21 (cons 'copy (cons 14 0)))
-                  (map) nil nil)
-             (map) nil))
     )
-    (xa-be-x64-selftest-c17 (vec _jtbl-mask-check abi-vec abi-cons abi-fxadd abi-vsum abi-auw abi-self abi-unk abi-schk abi-srstr abi-srsym abi-mgsr abi-sreq abi-nump abi-v2i abi-i2v abi-fbox abi-rst abi-rsp abi-rdl abi-rmb abi-par abi-fut abi-frc abi-spw abi-snd abi-rcv abi-rtm abi-mon abi-pmp abi-pmv abi-pfd abi-hmc hijack-fm abi-ok air-src pr parsed-ok mod-ir fn-lbl-map cmod0 res-full res-fast full-ok fast-ok m3-ir arith-ir simd-ir leaf-ir self-gc-ir m3-checks peep-ok vb-src vb-pr vb-res vb-ok cs-src cs-pr cs-fn0 cs-blk0 cs-insts cs-fn1 cs-res-full cs-res-fast cs-ok par-cmod par-lbl-ok neg-chk neg-ok h2-src h2-pr h2-opt h2-res h2-ok self-counted-ok priv-src priv-pr priv-mod priv-nopriv-err priv-res-full priv-res-fast priv-ir-full priv-ir-fast priv-ok m4b-sys-ok m4b-src m4b-pr m4b-mod m4b-res m4b-irs m4b-al-ir m4b-fl-ir m4b-sy-ir m4b-ok sh-fr sh-vm sh-lm sh-ir sh-ok lim-ok sx-vm sx-lm sx-l64 sx-l32 sx-l8 sx-s64 sx-s32 sx-s8 sx-rbp sx-r13 sx-rsp sx-r12 sx-d16 sx-sd16 sx-ok r3-nogc-ok r3-src r3-pr r3-mod r3-fn-map r3-res r3-irs r3-clz-ir r3-sel-ir r3-load-ir r3-bsw-ir r3-mem-ir sel-vm sel-lm-c sel-c-alias sel-t-alias sel-f-alias sel-str-c clz-alias r3-ok r4e-src r4e-pr r4e-mod r4e-res r4e-irs r4e-mcp-ir r4e-clo-ir r4e-ok abi-f64str r5-src r5-pr r5-mod r5-res r5-irs r5-ops-ir r5-f64-ir r5-cr-ir tc-auw-idx tc-mvc-idx tc-mvm-idx wb-only-pr wb-only-refs r5-cmp0 r5-ok bj-pr bj-mod bj-fmap bj-res bj-ir bi-and-ok bi-bj-ok fl-peep live-flags zero-live jump-dead zero-jump zero-dead removed-sink zero-through-o2 test-after-nop test-through-o2 test-o2-tail lea-copy lea-live p-inv p-dmv p-add sx-sp-vm sx-sp-lm sx-sp-fr sx-sp-st sx-sp-ld adv-ok p2-src p2-pr p2-mod p2-res p2-irs p2-cs p2-sl p2-ng p2-dup-cmp p2-lr p2-lv p2-fwd-ir p2-loop-ir p2-dbl-mov p2-dbl-lea p2-boom5 p2-jmps p2-ripr-r11 p2-ripr-mv11 p2-ripr-chain11 p2-ripr-jc p2-ripr-jit-mv p2-ripr-jit-ch p2-setcc-live p2-sib-st p2-ovl-st p2-sib-esc p2-mv-tcst p2-sw-drop-et p2-ripr-peep11 p2-drop-inv p2-sv-only-m p2-ddb-res p2-ddb-addr p2-ddb-rip17 p2-ddb-quad47 p2-ddb-cyc3 p2-ddb-align p2-jtbl-nostatic p2-ccw-rax p2-ext-tg p2-fxguard-const p2-pred-copy-const))))
+    (xa-be-x64-selftest-c17 (vec _jtbl-mask-check abi-vec abi-cons abi-fxadd abi-vsum abi-auw abi-self abi-unk abi-schk abi-srstr abi-srsym abi-mgsr abi-sreq abi-nump abi-v2i abi-i2v abi-fbox abi-rst abi-rsp abi-rdl abi-rmb abi-par abi-fut abi-frc abi-spw abi-snd abi-rcv abi-rtm abi-mon abi-pmp abi-pmv abi-pfd abi-hmc hijack-fm abi-ok air-src pr parsed-ok mod-ir fn-lbl-map cmod0 res-full res-fast full-ok fast-ok m3-ir arith-ir simd-ir leaf-ir self-gc-ir m3-checks peep-ok vb-src vb-pr vb-res vb-ok cs-src cs-pr cs-fn0 cs-blk0 cs-insts cs-fn1 cs-res-full cs-res-fast cs-ok par-cmod par-lbl-ok neg-chk neg-ok h2-src h2-pr h2-opt h2-res h2-ok self-counted-ok priv-src priv-pr priv-mod priv-nopriv-err priv-res-full priv-res-fast priv-ir-full priv-ir-fast priv-ok m4b-sys-ok m4b-src m4b-pr m4b-mod m4b-res m4b-irs m4b-al-ir m4b-fl-ir m4b-sy-ir m4b-ok sh-fr sh-vm sh-lm sh-ir sh-ok lim-ok sx-vm sx-lm sx-l64 sx-l32 sx-l8 sx-s64 sx-s32 sx-s8 sx-rbp sx-r13 sx-rsp sx-r12 sx-d16 sx-sd16 sx-ok r3-nogc-ok r3-src r3-pr r3-mod r3-fn-map r3-res r3-irs r3-clz-ir r3-sel-ir r3-load-ir r3-bsw-ir r3-mem-ir sel-vm sel-lm-c sel-c-alias sel-t-alias sel-f-alias sel-str-c clz-alias r3-ok r4e-src r4e-pr r4e-mod r4e-res r4e-irs r4e-mcp-ir r4e-clo-ir r4e-ok abi-f64str r5-src r5-pr r5-mod r5-res r5-irs r5-ops-ir r5-f64-ir r5-cr-ir tc-auw-idx tc-mvc-idx tc-mvm-idx wb-only-pr wb-only-refs r5-cmp0 r5-ok bj-pr bj-mod bj-fmap bj-res bj-ir bi-and-ok bi-bj-ok fl-peep live-flags zero-live jump-dead zero-jump zero-dead removed-sink zero-through-o2 test-after-nop test-through-o2 test-o2-tail lea-copy lea-live p-inv p-dmv p-add sx-sp-vm sx-sp-lm sx-sp-fr sx-sp-st sx-sp-ld adv-ok p2-src p2-pr p2-mod p2-res p2-irs p2-cs p2-sl p2-ng p2-dup-cmp p2-lr p2-lv p2-fwd-ir p2-loop-ir p2-dbl-mov p2-dbl-lea p2-boom5 p2-jmps p2-ripr-r11 p2-ripr-mv11 p2-ripr-chain11 p2-ripr-jc p2-ripr-jit-mv p2-ripr-jit-ch p2-setcc-live p2-sib-st p2-ovl-st p2-sib-esc p2-mv-tcst p2-sw-drop-et p2-ripr-peep11 p2-drop-inv p2-sv-only-m p2-ddb-res p2-ddb-addr p2-ddb-rip17 p2-ddb-quad47 p2-ddb-cyc3 p2-ddb-align p2-jtbl-nostatic p2-ccw-rax p2-ext-tg p2-fxguard-const))))
 
 ;; Continuation #16 of `xa-be-x64-selftest`: unpacks state vec and runs next batch of checks.
 (def xa-be-x64-selftest-c17 (s)
@@ -177582,17 +177085,12 @@ mF U2 ^ !mF0 xA8w
          (m3-checks (vec-ref s 50)) (peep-ok (vec-ref s 51)) (vb-src (vec-ref s 52)) (vb-pr (vec-ref s 53)) (vb-res (vec-ref s 54)) (vb-ok (vec-ref s 55)) (cs-src (vec-ref s 56)) (cs-pr (vec-ref s 57)) (cs-fn0 (vec-ref s 58)) (cs-blk0 (vec-ref s 59)) (cs-insts (vec-ref s 60)) (cs-fn1 (vec-ref s 61)) (cs-res-full (vec-ref s 62)) (cs-res-fast (vec-ref s 63)) (cs-ok (vec-ref s 64)) (par-cmod (vec-ref s 65)) (par-lbl-ok (vec-ref s 66)) (neg-chk (vec-ref s 67)) (neg-ok (vec-ref s 68)) (h2-src (vec-ref s 69)) (h2-pr (vec-ref s 70)) (h2-opt (vec-ref s 71)) (h2-res (vec-ref s 72)) (h2-ok (vec-ref s 73)) (self-counted-ok (vec-ref s 74)) (priv-src (vec-ref s 75)) (priv-pr (vec-ref s 76)) (priv-mod (vec-ref s 77)) (priv-nopriv-err (vec-ref s 78)) (priv-res-full (vec-ref s 79)) (priv-res-fast (vec-ref s 80)) (priv-ir-full (vec-ref s 81)) (priv-ir-fast (vec-ref s 82)) (priv-ok (vec-ref s 83)) (m4b-sys-ok (vec-ref s 84)) (m4b-src (vec-ref s 85)) (m4b-pr (vec-ref s 86)) (m4b-mod (vec-ref s 87)) (m4b-res (vec-ref s 88)) (m4b-irs (vec-ref s 89)) (m4b-al-ir (vec-ref s 90)) (m4b-fl-ir (vec-ref s 91)) (m4b-sy-ir (vec-ref s 92)) (m4b-ok (vec-ref s 93)) (sh-fr (vec-ref s 94)) (sh-vm (vec-ref s 95)) (sh-lm (vec-ref s 96)) (sh-ir (vec-ref s 97)) (sh-ok (vec-ref s 98)) (lim-ok (vec-ref s 99))
          (sx-vm (vec-ref s 100)) (sx-lm (vec-ref s 101)) (sx-l64 (vec-ref s 102)) (sx-l32 (vec-ref s 103)) (sx-l8 (vec-ref s 104)) (sx-s64 (vec-ref s 105)) (sx-s32 (vec-ref s 106)) (sx-s8 (vec-ref s 107)) (sx-rbp (vec-ref s 108)) (sx-r13 (vec-ref s 109)) (sx-rsp (vec-ref s 110)) (sx-r12 (vec-ref s 111)) (sx-d16 (vec-ref s 112)) (sx-sd16 (vec-ref s 113)) (sx-ok (vec-ref s 114)) (r3-nogc-ok (vec-ref s 115)) (r3-src (vec-ref s 116)) (r3-pr (vec-ref s 117)) (r3-mod (vec-ref s 118)) (r3-fn-map (vec-ref s 119)) (r3-res (vec-ref s 120)) (r3-irs (vec-ref s 121)) (r3-clz-ir (vec-ref s 122)) (r3-sel-ir (vec-ref s 123)) (r3-load-ir (vec-ref s 124)) (r3-bsw-ir (vec-ref s 125)) (r3-mem-ir (vec-ref s 126)) (sel-vm (vec-ref s 127)) (sel-lm-c (vec-ref s 128)) (sel-c-alias (vec-ref s 129)) (sel-t-alias (vec-ref s 130)) (sel-f-alias (vec-ref s 131)) (sel-str-c (vec-ref s 132)) (clz-alias (vec-ref s 133)) (r3-ok (vec-ref s 134)) (r4e-src (vec-ref s 135)) (r4e-pr (vec-ref s 136)) (r4e-mod (vec-ref s 137)) (r4e-res (vec-ref s 138)) (r4e-irs (vec-ref s 139)) (r4e-mcp-ir (vec-ref s 140)) (r4e-clo-ir (vec-ref s 141)) (r4e-ok (vec-ref s 142)) (abi-f64str (vec-ref s 143)) (r5-src (vec-ref s 144)) (r5-pr (vec-ref s 145)) (r5-mod (vec-ref s 146)) (r5-res (vec-ref s 147)) (r5-irs (vec-ref s 148)) (r5-ops-ir (vec-ref s 149))
          (r5-f64-ir (vec-ref s 150)) (r5-cr-ir (vec-ref s 151)) (tc-auw-idx (vec-ref s 152)) (tc-mvc-idx (vec-ref s 153)) (tc-mvm-idx (vec-ref s 154)) (wb-only-pr (vec-ref s 155)) (wb-only-refs (vec-ref s 156)) (r5-cmp0 (vec-ref s 157)) (r5-ok (vec-ref s 158)) (bj-pr (vec-ref s 159)) (bj-mod (vec-ref s 160)) (bj-fmap (vec-ref s 161)) (bj-res (vec-ref s 162)) (bj-ir (vec-ref s 163)) (bi-and-ok (vec-ref s 164)) (bi-bj-ok (vec-ref s 165)) (fl-peep (vec-ref s 166)) (live-flags (vec-ref s 167)) (zero-live (vec-ref s 168)) (jump-dead (vec-ref s 169)) (zero-jump (vec-ref s 170)) (zero-dead (vec-ref s 171)) (removed-sink (vec-ref s 172)) (zero-through-o2 (vec-ref s 173)) (test-after-nop (vec-ref s 174)) (test-through-o2 (vec-ref s 175)) (test-o2-tail (vec-ref s 176)) (lea-copy (vec-ref s 177)) (lea-live (vec-ref s 178)) (p-inv (vec-ref s 179)) (p-dmv (vec-ref s 180)) (p-add (vec-ref s 181)) (sx-sp-vm (vec-ref s 182)) (sx-sp-lm (vec-ref s 183)) (sx-sp-fr (vec-ref s 184)) (sx-sp-st (vec-ref s 185)) (sx-sp-ld (vec-ref s 186)) (adv-ok (vec-ref s 187)) (p2-src (vec-ref s 188)) (p2-pr (vec-ref s 189)) (p2-mod (vec-ref s 190)) (p2-res (vec-ref s 191)) (p2-irs (vec-ref s 192)) (p2-cs (vec-ref s 193)) (p2-sl (vec-ref s 194)) (p2-ng (vec-ref s 195)) (p2-dup-cmp (vec-ref s 196)) (p2-lr (vec-ref s 197)) (p2-lv (vec-ref s 198)) (p2-fwd-ir (vec-ref s 199))
-         (p2-loop-ir (vec-ref s 200)) (p2-dbl-mov (vec-ref s 201)) (p2-dbl-lea (vec-ref s 202)) (p2-boom5 (vec-ref s 203)) (p2-jmps (vec-ref s 204)) (p2-ripr-r11 (vec-ref s 205)) (p2-ripr-mv11 (vec-ref s 206)) (p2-ripr-chain11 (vec-ref s 207)) (p2-ripr-jc (vec-ref s 208)) (p2-ripr-jit-mv (vec-ref s 209)) (p2-ripr-jit-ch (vec-ref s 210)) (p2-setcc-live (vec-ref s 211)) (p2-sib-st (vec-ref s 212)) (p2-ovl-st (vec-ref s 213)) (p2-sib-esc (vec-ref s 214)) (p2-mv-tcst (vec-ref s 215)) (p2-sw-drop-et (vec-ref s 216)) (p2-ripr-peep11 (vec-ref s 217)) (p2-drop-inv (vec-ref s 218)) (p2-sv-only-m (vec-ref s 219)) (p2-ddb-res (vec-ref s 220)) (p2-ddb-addr (vec-ref s 221)) (p2-ddb-rip17 (vec-ref s 222)) (p2-ddb-quad47 (vec-ref s 223)) (p2-ddb-cyc3 (vec-ref s 224)) (p2-ddb-align (vec-ref s 225)) (p2-jtbl-nostatic (vec-ref s 226)) (p2-ccw-rax (vec-ref s 227)) (p2-ext-tg (vec-ref s 228)) (p2-fxguard-const (vec-ref s 229)) (p2-pred-copy-const (vec-ref s 230))
+         (p2-loop-ir (vec-ref s 200)) (p2-dbl-mov (vec-ref s 201)) (p2-dbl-lea (vec-ref s 202)) (p2-boom5 (vec-ref s 203)) (p2-jmps (vec-ref s 204)) (p2-ripr-r11 (vec-ref s 205)) (p2-ripr-mv11 (vec-ref s 206)) (p2-ripr-chain11 (vec-ref s 207)) (p2-ripr-jc (vec-ref s 208)) (p2-ripr-jit-mv (vec-ref s 209)) (p2-ripr-jit-ch (vec-ref s 210)) (p2-setcc-live (vec-ref s 211)) (p2-sib-st (vec-ref s 212)) (p2-ovl-st (vec-ref s 213)) (p2-sib-esc (vec-ref s 214)) (p2-mv-tcst (vec-ref s 215)) (p2-sw-drop-et (vec-ref s 216)) (p2-ripr-peep11 (vec-ref s 217)) (p2-drop-inv (vec-ref s 218)) (p2-sv-only-m (vec-ref s 219)) (p2-ddb-res (vec-ref s 220)) (p2-ddb-addr (vec-ref s 221)) (p2-ddb-rip17 (vec-ref s 222)) (p2-ddb-quad47 (vec-ref s 223)) (p2-ddb-cyc3 (vec-ref s 224)) (p2-ddb-align (vec-ref s 225)) (p2-jtbl-nostatic (vec-ref s 226)) (p2-ccw-rax (vec-ref s 227)) (p2-ext-tg (vec-ref s 228)) (p2-fxguard-const (vec-ref s 229))
          (peep2-ok
            (and (not (null p2-mod))
              (not (xa-air-err-p p2-res))
              (xa-be-x64-ir-has-exact-op-p p2-fxguard-const (list 1 1 2))
              (not (xa-be-x64-ir-has-exact-op-p p2-fxguard-const (list 4 1 7)))
-             (xa-be-x64-ir-has-exact-op-p p2-pred-copy-const (list 1 15 0))
-             (xa-be-x64-ir-has-exact-op-p p2-pred-copy-const (list 1 14 0))
-             (xa-be-x64-ir-has-exact-op-p p2-pred-copy-const (list 1 15 3))
-             (not (xa-be-x64-ir-has-exact-op-p p2-pred-copy-const (list 4 15 7)))
-             (not (xa-be-x64-ir-has-exact-op-p p2-pred-copy-const (list 4 14 7)))
              (xa-be-x64-ir-has-exact-op-p p2-mv-tcst (list 150 224 0))
              (null p2-sw-drop-et)
              (xa-be-x64-ir-has-exact-op-p p2-ripr-peep11 (list 1 0 11))
@@ -179882,50 +179380,6 @@ mF U2 ^ !mF0 xA8w
              (fx= (xa-inst-size '(184 0 1) 0) 4) (fx= (xa-inst-size '(185 8 1) 0) 5))
       t
       (error "x64 selftest: MMIO volatile load/store and op 186 fence regression"))))
-
-;; Verify exact CFG-sound CRF `cs -> r11` demotion across positive (loop, disjoint r11, dead-before-call)
-;; and negative (live-across-call, live-on-entry, r11 overlap, dead-write clobber, same-ins, mov-ripr) shapes.
-(def xa-be-x64-crf-demote-selftest ()
-  (let* ((kept (list (cons -16 3)))
-         (p-loop '((0 "f1") (18 5) (1 5 4) (20 0) (12 4 8) (3 5 -16 3)
-                   (1 3 7) (0 1) (23 0 3) (12 6 1) (28 6 6) (5 "g" 1)
-                   (14 11 7 8) (2 0 11 0) (2 3 5 -16) (1 4 5) (19 5) (21)))
-         (p-call '((0 "f2") (18 5) (1 5 4) (20 0) (12 4 8) (3 5 -16 3)
-                   (148 3 7 6 0 0) (3 3 8 0) (9 "xfn_cal")
-                   (2 3 5 -16) (1 4 5) (19 5) (21)))
-         (n-call '((0 "f3") (18 5) (1 5 4) (20 0) (12 4 8) (3 5 -16 3)
-                   (1 3 7) (9 "xfn_cal") (23 0 3)
-                   (2 3 5 -16) (1 4 5) (19 5) (21)))
-         (n-ent  '((0 "f4") (18 5) (1 5 4) (20 0) (12 4 8) (3 5 -16 3)
-                   (23 0 3) (2 3 5 -16) (1 4 5) (19 5) (21)))
-         (n-ovl  '((0 "f5") (18 5) (1 5 4) (20 0) (12 4 8) (3 5 -16 3)
-                   (1 3 7) (1 11 6) (23 0 3) (23 0 11)
-                   (2 3 5 -16) (1 4 5) (19 5) (21)))
-         (n-dwcs '((0 "f6") (18 5) (1 5 4) (20 0) (12 4 8) (3 5 -16 3)
-                   (1 11 6) (4 3 9) (1 0 11)
-                   (2 3 5 -16) (1 4 5) (19 5) (21)))
-         (n-dw11 '((0 "f7") (18 5) (1 5 4) (20 0) (12 4 8) (3 5 -16 3)
-                   (1 3 7) (4 11 9) (1 0 3)
-                   (2 3 5 -16) (1 4 5) (19 5) (21)))
-         (n-both '((0 "f8") (18 5) (1 5 4) (20 0) (12 4 8) (3 5 -16 3)
-                   (1 11 7) (1 3 11) (1 0 3)
-                   (2 3 5 -16) (1 4 5) (19 5) (21)))
-         (n-ripr '((0 "f9") (18 5) (1 5 4) (20 0) (12 4 8) (3 5 -16 3)
-                   (1 3 7) (17 "xg" 3)
-                   (2 3 5 -16) (1 4 5) (19 5) (21)))
-         (r1 (xa-be-x64-crf-demote-loop p-loop kept (map) nil))
-         (r2 (xa-be-x64-crf-demote-loop p-call kept (map) nil)))
-    (if (and (null (cdr r1)) (equal (nth 6 (car r1)) '(1 11 7)) (equal (nth 8 (car r1)) '(23 0 11))
-             (null (cdr r2)) (equal (nth 6 (car r2)) '(148 11 7 6 0 0)) (equal (nth 7 (car r2)) '(3 11 8 0))
-             (equal (cdr (xa-be-x64-crf-demote-loop n-call kept (map) nil)) kept)
-             (equal (cdr (xa-be-x64-crf-demote-loop n-ent kept (map) nil)) kept)
-             (equal (cdr (xa-be-x64-crf-demote-loop n-ovl kept (map) nil)) kept)
-             (equal (cdr (xa-be-x64-crf-demote-loop n-dwcs kept (map) nil)) kept)
-             (equal (cdr (xa-be-x64-crf-demote-loop n-dw11 kept (map) nil)) kept)
-             (equal (cdr (xa-be-x64-crf-demote-loop n-both kept (map) nil)) kept)
-             (equal (cdr (xa-be-x64-crf-demote-loop n-ripr kept (map) nil)) kept))
-      t
-      (error "x64 selftest: CRF cs->r11 demotion regression"))))
 
 ;;; src/xa_be_x64_leaf.aln -- x86-64 AIR-L Backend Kit: TC-Free Leaf export-c Entry (section 9c: x86-64 Linux --lib Objects, direct register-only exports)
 ;;; Shard of the x86-64 AIR-L backend kit (src/xa_be_x64.aln holds the module overview and shard list);
@@ -202546,11 +202000,9 @@ mF U2 ^ !mF0 xA8w
           ir1
           (xa-be-a64-rot-apply (car rc) (cdr rc) nil))))))
 
-;; MIR build plus allocation `(air-fn mir-res ra-res)` with optional NHR non-safepoint map and AArch64 IPRA leaf clobbers,
-;; after the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
-(def xa-be-a64-ra-remat-nhr-ipra (air-fn00 fast-ra-p check-p target fn-lbl-map nhr-m ipra-m)
-  (let* ((air-fn0 (xa-air-l-r1w-fn air-fn00))
-         (air-fn (if fast-ra-p air-fn0 (xa-air-ra-remat-presplit air-fn0 target)))
+;; MIR build plus allocation `(air-fn mir-res ra-res)` with optional NHR non-safepoint map and AArch64 IPRA leaf clobbers.
+(def xa-be-a64-ra-remat-nhr-ipra (air-fn0 fast-ra-p check-p target fn-lbl-map nhr-m ipra-m)
+  (let* ((air-fn (if fast-ra-p air-fn0 (xa-air-ra-remat-presplit air-fn0 target)))
          (mir0 (xa-be-a64-ipra-apply (xa-be-a64-build-mir-with-scan-nhr air-fn target fn-lbl-map nhr-m) air-fn ipra-m))
          (ra0 (if fast-ra-p
                 (xa-air-ra-allocate-fast-opts (nth 0 mir0) target check-p)
@@ -213059,7 +212511,8 @@ mF U2 ^ !mF0 xA8w
     (xa-sb-put "rt_wasm_host_write" (list "i64"))
     (xa-sb-put "rt_wasm_host_read" (list "i64"))
     (xa-sb-put "rt_wasm_host_exit" nil)
-    (xa-sb-put "rt_wasm_clock_ns" (list "i64"))))
+    (xa-sb-put "rt_wasm_clock_ns" (list "i64"))
+    (xa-sb-put "rt_wasm_wall_ns" (list "i64"))))
 
 ;; Wasm emulation of the Linux syscalls the portable runtime issues, plus fail-closed reporting helpers.
 (def xa-be-wasm-rt-sys-routines ()
@@ -213189,10 +212642,10 @@ mF U2 ^ !mF0 xA8w
         (if (== (sar (shl ns 3) 3) ns) (ret (fix-word (shl ns 3))))
         (tailcall "rt_u64_to_val" ns)))
 
-    ;; Unix epoch seconds via WASI CLOCK_REALTIME (clock id 0), or -1 on error.
+    ;; Unix epoch seconds via WASI CLOCK_REALTIME (clock id 0), or -1 on error (always on hostless wasm32-unknown-unknown).
     (routine "rt_b_sys_wall_seconds" () -> (val)
       (call-void "rt_w1s_chk_cap" 1)
-      (let ((ns i64 (call "rt_wasm_clock_ns" 0)))
+      (let ((ns i64 (call "rt_wasm_wall_ns")))
         (if (< ns 0) (ret (fix-word -8)))
         (let ((sec i64 (sdiv ns 1000000000)))
           (if (and (>= sec 0) (== (sar (shl sec 3) 3) sec))
@@ -213932,6 +213385,7 @@ mF U2 ^ !mF0 xA8w
       (list "rt_wasm_host_read" (list "i64" "i64" "i64") (list "i64") (list 126 126 126) (list 126))
       (list "rt_wasm_host_exit" (list "i64") nil (list 126) nil)
       (list "rt_wasm_clock_ns" (list "i64") (list "i64") (list 126) (list 126))
+      (list "rt_wasm_wall_ns" nil (list "i64") nil (list 126))
       ;; Native-only sandbox/JIT/thread entry points: unreachable on wasm (those subsystems are capability-denied).
       (list "rt_sb_longjmp" (list "i64") nil (list 126) nil)
       (list "rt_jit_invoke_tramp" (list "i64" "i64" "i64" "i64" "i64" "i64" "i64") (list "val")
@@ -214078,6 +213532,14 @@ mF U2 ^ !mF0 xA8w
            (xa-be-wasm-asm nil
              (i32 (+ scr 48)) (i32 (+ scr 48)) (mem 41 3 0) (i64 1000) (op 124) (mem 55 3 0)
              (i32 (+ scr 48)) (mem 41 3 0)))))
+      ;; CLOCK_REALTIME ns for sys-wall-seconds: WASI clock 0, or -5 (no wall clock) on hostless builds.
+      ("rt_wasm_wall_ns"
+       (list nil
+         (if wasi
+           (xa-be-wasm-asm nil
+             (i32 0) (i64 1) (i32 (+ scr 48)) (call-fn "wasi_clock_time_get" mc)
+             (if 126) (i64 -5) (else) (i32 (+ scr 48)) (mem 41 3 0) (end))
+           (xa-obj-wasm-i64-const -5 nil))))
       ("rt_wasm_oob_trap" (list nil (xa-be-wasm-fatal-stub-body "rt_wasm_msg_oob" (len (xa-be-wasm-msg-oob)) mc)))
       ("rt_wasm_stack_trap" (list nil (xa-be-wasm-fatal-stub-body "rt_wasm_msg_stk" (len (xa-be-wasm-msg-stk)) mc)))
       ("rt_wasm_reset_state" (list (list 127) (xa-be-wasm-reset-state-body mc)))
@@ -243524,17 +242986,14 @@ mF U2 ^ !mF0 xA8w
     (t (xa-trmp-defaulted (cdr recs) (cons (nth 0 (car recs)) acc)))))
 
 ;; Tests whether an impl form publishes a meta2 record: several target positions, an associated type binding, a
-;; bare-variable position, a Wave-T15 trait known to this unit, or a Wave-T18 effect slot. The last test reads the
-;; impl form alone, so an effectful impl of a trait a sibling unit declares keeps its effects in the interface
-;; instead of the effect-free Wave-T11 record, which importers would read as pure.
+;; bare-variable position, or a Wave-T15 trait known to this unit.
 (def xa-trmp-meta2-impl-p (f ctx)
   (let* ((h (xa-trmp-impl-hdr f))
          (trec (if (and (pairp h) (symbolp (car h)) (not (null (car h)))) (xa-trmp-trec (string-downcase (str (car h))) ctx) nil)))
     (and (pairp h) (pairp (cdr h))
       (or (pairp (cdr (cdr h))) (and trec (xa-trmp-mp-trec-p trec))
         (xa-trmp-has-assoc-p (if (xa-trmp-pimpl-form-p f) (cdr (cdr (cdr f))) (cdr (cdr f))))
-        (and (xa-trmp-pimpl-form-p f) (symbolp (nth 1 h)))
-        (pairp (xa-tref-meta2-impl-slot f))))))
+        (and (xa-trmp-pimpl-form-p f) (symbolp (nth 1 h)))))))
 
 ;; Declaration-only discovery of one impl's record (`xa-xif-discover-traits-impls`): patterns, published method
 ;; names, variable constraints and associated type bindings, read from the impl form alone (no trait or type
@@ -243606,16 +243065,14 @@ mF U2 ^ !mF0 xA8w
     (t (xa-trmp-find-trait-form tlow (cdr fs)))))
 
 ;; Inherited-method `def`s of one concrete impl `f` (header `h`) of the trait form `tf`: the trait's parameters and
-;; the impl's `(:type Assoc T)` bindings are both substituted, so a stub never names an associated type, and the
-;; trait's effect parameters are instantiated at the impl's effect arguments (`xa-tref-sig-tail`).
+;; the impl's `(:type Assoc T)` bindings are both substituted, so a stub never names an associated type.
 (def xa-trmp-inh-stubs (f h tf)
   (let* ((tlow (string-downcase (str (car h))))
          (comp (xa-trmp-tuple-comp (cdr h) nil))
-         (env0 (xa-trmp-zip-avl (xa-tr-lows (xa-tref-hdr-types (cdr (nth 1 tf)) nil) nil) (cdr h) nil))
+         (env0 (xa-trmp-zip-avl (xa-tr-lows (cdr (nth 1 tf)) nil) (cdr h) nil))
          (env (xa-trmp-bind-env (xa-trmp-iface-binds (car (xa-trmp-split-assocs (cdr (cdr f)) nil nil)) nil) env0))
-         (have (xa-trmp-iface-methods (cdr (cdr f)) tlow comp nil nil))
-         (sg (xa-trxu-impl-sigma f (xa-tref-hdr-evars (cdr (nth 1 tf)) nil))))
-    (if (null comp) nil (xa-trmp-inh-stub-loop (cdr (cdr tf)) have tlow comp env sg nil))))
+         (have (xa-trmp-iface-methods (cdr (cdr f)) tlow comp nil nil)))
+    (if (null comp) nil (xa-trmp-inh-stub-loop (cdr (cdr tf)) have tlow comp env nil))))
 
 ;; Adds each `("<assoc>" T)` binding to a substitution under its lowercase name and its unqualified base name.
 (def xa-trmp-bind-env (bs env)
@@ -243625,7 +243082,7 @@ mF U2 ^ !mF0 xA8w
       (xa-avl-put (xa-tr-base-name (car (car bs))) (nth 1 (car bs)) (xa-avl-put (car (car bs)) (nth 1 (car bs)) env)))))
 
 ;; One `def` per default member of a trait body the impl does not define.
-(def xa-trmp-inh-stub-loop (ms have tlow comp env sg acc)
+(def xa-trmp-inh-stub-loop (ms have tlow comp env acc)
   (if (null (pairp ms))
     (reverse acc)
     (let* ((d (car ms))
@@ -243633,12 +243090,10 @@ mF U2 ^ !mF0 xA8w
                      (xa-trm-def-head-p (string-downcase (str (car d)))))
                  (xa-tr-base-name (string-downcase (str (xa-def-hdr-name (nth 1 d)))))
                  nil)))
-      (xa-trmp-inh-stub-loop (cdr ms) have tlow comp env sg
+      (xa-trmp-inh-stub-loop (cdr ms) have tlow comp env
         (if (or (null nm) (xa-trmp-ms-has-p nm have))
           acc
-          (cons (cons 'def (cons (sym (xa-tr-impl-name-c tlow comp nm))
-                             (xa-tref-sig-tail (xa-tr-subst-env (cdr (cdr d)) env) sg)))
-            acc))))))
+          (cons (cons 'def (cons (sym (xa-tr-impl-name-c tlow comp nm)) (xa-tr-subst-env (cdr (cdr d)) env))) acc))))))
 
 ;; `("<var>" "<trait>" ...)` entries of an impl's variable declarations, lowercased.
 (def xa-trmp-iface-ivars (ps acc)
@@ -244980,16 +244435,13 @@ mF U2 ^ !mF0 xA8w
          (cons (list tlow m nm) infos))))))
 
 ;; The default-method template of one method record: a constrained generic over the trait's own parameters (`(a T)`
-;; for one parameter, `a b :where (T a b)` for several or when the trait declares effect parameters, which then
-;; follow its type parameters, `a !e :where (T a !e)`, as rule 10 requires), with the method's parameters, return
-;; type, capability clause, `requires`/`ensures` clauses and body exactly as the trait declares them.
+;; for one parameter, `a b :where (T a b)` for several), with the method's parameters, return type, capability
+;; clause, `requires`/`ensures` clauses and body exactly as the trait declares them.
 (def xa-trxu-tdef-def (nm tlow trec mrec)
   (let* ((tps (xa-trmp-trec-tps trec))
-         (eps (xa-tref-trec-eps trec))
-         (vs (xa-append-fast (xa-tr-syms tps nil) (xa-tref-sym-list eps nil)))
-         (hdr (if (and (null (cdr tps)) (null eps))
+         (hdr (if (null (cdr tps))
                 (list (sym nm) (list (sym (car tps)) (sym tlow)))
-                (xa-append-fast (cons (sym nm) vs) (list (sym ":where") (cons (sym tlow) vs)))))
+                (xa-append-fast (cons (sym nm) (xa-tr-syms tps nil)) (list (sym ":where") (cons (sym tlow) (xa-tr-syms tps nil))))))
          (ps (xa-tr-default-params (nth 2 mrec) nil nil nil))
          (cap (xa-tr-default-caps (nth 4 mrec)))
          (body (xa-append-fast (xa-tr-carry-ctrs (xa-nth-safe 6 mrec) nil nil) (nth 7 mrec)))
@@ -245262,7 +244714,7 @@ mF U2 ^ !mF0 xA8w
          (trec (xa-trmp-trec tlow ctx)))
     (cond
       ((null trec) ctx)
-      ((xa-trmp-mp-trec-p trec) (xa-trxu-seed-pp tlow r ctx))
+      ((xa-trmp-mp-trec-p trec) (xa-trxu-seed-pp tlow (nth 2 r) ctx))
       (t (xa-trxu-seed-p1 tlow (nth 3 r) (nth 4 r) ctx)))))
 
 ;; Wave-T11 path: registers `p:<trait>|<ctor>` exactly as `xa-tr-lower-pimpl` would for a local impl.
@@ -245286,58 +244738,22 @@ mF U2 ^ !mF0 xA8w
     ((and (pairp xs) (symbolp (car xs)) (not (null (car xs)))) (xa-trxu-sym-list-p (cdr xs)))
     (t nil)))
 
-;; Wave-T15 path: the seeded `pp:` record whose patterns mangle to the transport's component gets that component
-;; (making it instantiable) and is re-registered through `xa-trmp-reg-pimpl`, so a single-parameter trait gets its `p:`
-;; twin. A trait this unit declares itself seeds no sibling impl records (they are read before its own traits), so the
-;; transport is left unused there. For a sibling trait, a pure impl its unit published as the 5-slot Wave-T11 record
-;; seeds its record from the transport (`xa-trxu-seed-pp-old`); a transport without any impl record is malformed.
-(def xa-trxu-seed-pp (tlow r ctx)
-  (let* ((comp (nth 2 r))
-         (old (xa-avl-get (cat "pp:" tlow) ctx))
+;; Wave-T15 path: gives the seeded `pp:` record whose patterns mangle to `comp` its component (making it
+;; instantiable), re-registering it through `xa-trmp-reg-pimpl` so a single-parameter trait gets its `p:` twin. A
+;; trait this unit declares itself seeds no sibling impl records (they are read before its own traits), so the
+;; transport is left unused there; for a sibling trait a transport without its impl record is malformed.
+(def xa-trxu-seed-pp (tlow comp ctx)
+  (let* ((old (xa-avl-get (cat "pp:" tlow) ctx))
          (sp (xa-trxu-split-pp (if (null old) nil (cdr old)) comp nil nil))
-         (ifm (xa-avl-get " ?ifm" ctx))
-         (ms (if (null ifm) nil (cdr ifm))))
+         (ifm (xa-avl-get " ?ifm" ctx)))
     (cond
-      ((and (null (car sp)) (null (xa-trxu-find-trait-meta tlow ms))) ctx)
-      ((and (null (car sp)) (xa-trxu-find-old-pimpl tlow (xa-tr-bimpl-chead (car (nth 3 r))) ms))
-       (xa-trxu-seed-pp-old tlow r ctx))
+      ((and (null (car sp)) (null (xa-trxu-find-trait-meta tlow (if (null ifm) nil (cdr ifm))))) ctx)
       ((null (car sp))
        (error (cat "Impl error: parameterized impl record of trait " (cat tlow " has no matching impl record"))))
       (t
        (let ((rec (car sp)))
          (xa-trmp-reg-pimpl (list tlow tlow (nth 0 rec) (nth 5 rec) (nth 2 rec) (nth 1 rec) (nth 3 rec) comp)
            (xa-avl-put (cat "pp:" tlow) (cdr sp) ctx)))))))
-
-;; The 5-slot Wave-T11 `__xa_impl_meta` record a sibling published for a parameterized impl of `tlow` at the
-;; constructor `chead`, among interface metas, or nil.
-(def xa-trxu-find-old-pimpl (tlow chead ifm)
-  (cond
-    ((or (null chead) (null (pairp ifm))) nil)
-    ((and (equal (xa-trxu-head (car ifm)) "__xa_impl_meta") (equal (xa-list-len (car ifm)) 5)
-       (equal (nth 1 (car ifm)) tlow) (equal (nth 2 (car ifm)) chead))
-     (car ifm))
-    (t (xa-trxu-find-old-pimpl tlow chead (cdr ifm)))))
-
-;; Seeds the `pp:` record of a sibling's pure parameterized impl of a Wave-T15 trait, which its unit, not seeing the
-;; trait, published as the effect-free 5-slot Wave-T11 record that `xa-tr-seed-impl` skips (`xa-trmp-seed-note-old`
-;; covers the concrete case): the transport's one target `(C v ...)`, whose arguments must be exactly its impl
-;; variables, becomes the `(k c v ...)` pattern a local impl yields, instantiable at the transport's component and
-;; joined to the overlap check. No `pe:` record is written, so `xa-tref-inst-effs` reads every instance as pure.
-(def xa-trxu-seed-pp-old (tlow r ctx)
-  (let* ((targets (nth 3 r))
-         (ty (car targets))
-         (ivars (nth 4 r))
-         (vs (if (pairp ty) (xa-tr-lows (cdr ty) nil) nil))
-         (pats (list (cons 'k (cons (xa-tr-bimpl-chead ty) vs))))
-         (tydisp (xa-tr-ty-show ty)))
-    (if (or (pairp (cdr targets)) (null vs) (null (xa-trxu-sym-list-p (cdr ty)))
-          (null (equal (xa-list-len vs) (xa-list-len ivars)))
-          (null (xa-trmp-all-in-p (xa-trxu-ivar-names ivars nil) vs))
-          (null (equal (xa-trmp-patterns-comp pats nil) (nth 2 r))))
-      (error (cat "Impl error: malformed parameterized impl record of trait " tlow))
-      (let ((_ov (xa-trmp-chk-overlap pats tydisp tlow (xa-trmp-ip-of tlow ctx))))
-        (xa-trmp-reg-pimpl (list tlow tlow pats targets tydisp ivars nil (nth 2 r))
-          (xa-trmp-note-ip tlow pats tydisp ctx))))))
 
 ;; Splits a `pp:` list into `(matching-seeded-record . others)`.
 (def xa-trxu-split-pp (recs comp hit acc)
@@ -245525,48 +244941,31 @@ mF U2 ^ !mF0 xA8w
              (body (cdr (cdr f)))
              (bm (xa-trmp-iface-binds (car (xa-trmp-split-assocs body nil nil)) nil))
              (comp (if mp (xa-trmp-tuple-comp (cdr h) nil) (xa-tr-zenc (xa-tr-tyname (nth 1 h)))))
-             (have (xa-trmp-iface-methods body tlow comp nil nil))
-             (sg (xa-trxu-xinh-sigma f (if mp (xa-nth-safe 8 tm) nil))))
-        (if (null comp) nil (xa-trxu-xinh-loop (nth 4 tm) dms have tlow comp env bm sg nil))))))
-
-;; Effect substitution of the inherited stubs of a concrete impl: each effect parameter of the trait's meta2 `:eff`
-;; slot `s` bound to the impl's effect argument (pure when omitted), or nil for a trait without effect parameters.
-(def xa-trxu-xinh-sigma (f s)
-  (xa-trxu-impl-sigma f (if (pairp s) (nth 1 s) nil)))
-
-;; Effect substitution of a concrete impl `f` of a trait with the effect parameters `eps` (`"!e"` strings in header
-;; order), read from the impl form alone: the substitution `xa-tref-impl-eff` builds in Pass A, nil without any.
-(def xa-trxu-impl-sigma (f eps)
-  (if (pairp eps)
-    (xa-tref-mk-sigma eps (xa-tref-pad (xa-tref-meta-sets (xa-tref-impl-effargs f) nil) (xa-list-len eps) nil) nil)
-    nil))
+             (have (xa-trmp-iface-methods body tlow comp nil nil)))
+        (if (null comp) nil (xa-trxu-xinh-loop (nth 4 tm) dms have tlow comp env bm nil))))))
 
 ;; One stub per published default method the impl does not define.
-(def xa-trxu-xinh-loop (ms dms have tlow comp env bm sg acc)
+(def xa-trxu-xinh-loop (ms dms have tlow comp env bm acc)
   (if (null (pairp ms))
     (reverse acc)
     (let ((nm (xa-tr-base-name (string-downcase (nth 0 (car ms))))))
-      (xa-trxu-xinh-loop (cdr ms) dms have tlow comp env bm sg
+      (xa-trxu-xinh-loop (cdr ms) dms have tlow comp env bm
         (if (or (null (xa-str-in-list-p nm dms)) (xa-trmp-ms-has-p nm have))
           acc
-          (cons (xa-trxu-xinh-stub (car ms) (sym (xa-tr-impl-name-c tlow comp nm)) env bm sg) acc))))))
+          (cons (xa-trxu-xinh-stub (car ms) (sym (xa-tr-impl-name-c tlow comp nm)) env bm) acc))))))
 
-;; Body-less `def` of one inherited method from its trait metadata tuple `("<m>" (("<p>" T) ...) R (eff ...) ...)`,
-;; the trait's effect parameters instantiated at the impl's effect arguments (`sg`) in its clause and in its parameter
-;; and return types (a callback's `fn` effects, a `dyn` effect argument), as `xa-tref-sigma-recs` instantiates the
-;; helper the impl's unit compiles.
-(def xa-trxu-xinh-stub (mt nm env bm sg)
-  (let* ((ps (xa-trxu-stub-params (nth 1 mt) env bm sg nil))
-         (cap (xa-tr-default-caps (if (null sg) (nth 3 mt) (xa-tref-norm (nth 3 mt) sg))))
+;; Body-less `def` of one inherited method from its trait metadata tuple `("<m>" (("<p>" T) ...) R (eff ...) ...)`.
+(def xa-trxu-xinh-stub (mt nm env bm)
+  (let* ((ps (xa-trxu-stub-params (nth 1 mt) env bm nil))
+         (cap (xa-tr-default-caps (nth 3 mt)))
          (tail (if (null cap) (list nil) (list cap nil))))
-    (cons 'def (cons nm (cons ps (cons '-> (cons (xa-tref-subst (xa-trxu-subst (nth 2 mt) env bm) sg) tail)))))))
+    (cons 'def (cons nm (cons ps (cons '-> (cons (xa-trxu-subst (nth 2 mt) env bm) tail)))))))
 
 ;; Typed parameters `((x T) ...)` of a stub.
-(def xa-trxu-stub-params (ps env bm sg acc)
+(def xa-trxu-stub-params (ps env bm acc)
   (if (null (pairp ps))
     (reverse acc)
-    (xa-trxu-stub-params (cdr ps) env bm sg
-      (cons (list (sym (nth 0 (car ps))) (xa-tref-subst (xa-trxu-subst (nth 1 (car ps)) env bm) sg)) acc))))
+    (xa-trxu-stub-params (cdr ps) env bm (cons (list (sym (nth 0 (car ps))) (xa-trxu-subst (nth 1 (car ps)) env bm)) acc))))
 
 ;; Substitutes trait parameters (`env`) and associated type projections (`bm`, `(("<assoc>" T) ...)` matched by
 ;; base name) inside a published type expression.
@@ -246114,14 +245513,6 @@ mF U2 ^ !mF0 xA8w
     ((and (pairp (car xs)) (xa-sym-bang-p (car (car xs)))) (xa-tref-hdr-types (cdr xs) acc))
     (t (xa-tref-hdr-types (cdr xs) (cons (car xs) acc)))))
 
-;; Effect parameters `("!e" ...)` of a trait header read from the form alone (declaration-only: Pass A validates
-;; them with `xa-tref-hdr-eps`), so a unit's interface instantiates them without the trait record.
-(def xa-tref-hdr-evars (xs acc)
-  (cond
-    ((null (pairp xs)) (reverse acc))
-    ((xa-tref-evar-name (car xs)) (xa-tref-hdr-evars (cdr xs) (cons (string-downcase (str (car xs))) acc)))
-    (t (xa-tref-hdr-evars (cdr xs) acc))))
-
 ;; Tests whether a normalized effect name is acceptable in a method clause: a capability, `!pure` or a declared
 ;; effect parameter of the trait.
 (def xa-tref-eff-ok-p (e eps)
@@ -246333,18 +245724,6 @@ mF U2 ^ !mF0 xA8w
            (r4 (xa-tref-put-nth r3 4 (xa-tref-norm (nth 4 r) sigma) nil))
            (r7 (if (null (xa-nth-safe 7 r)) r4 (xa-tref-put-nth r4 7 (xa-tref-subst (nth 7 r) sigma) nil))))
       (xa-tref-sigma-recs (cdr recs) sigma (cons r7 acc)))))
-
-;; A `def` tail `(params [-> R] [clause] body ...)` instantiated at `sigma` as `xa-tref-sigma-recs` instantiates a
-;; method record: parameter and result types substituted, the clause in normal form (a pure one dropped, as a `def`
-;; may not spell `!pure`) and the body kept as written. A nil `sigma` keeps the tail unchanged.
-(def xa-tref-sig-tail (tl sigma)
-  (if (or (null sigma) (null (pairp tl)))
-    tl
-    (let* ((sig (xa-split-defun-sig (cdr tl)))
-           (set (if (nth 2 sig) (xa-tref-norm (nth 3 sig) sigma) nil))
-           (rest (if (null set) (nth 4 sig) (cons (xa-tref-render set) (nth 4 sig)))))
-      (cons (xa-tref-subst (car tl) sigma)
-        (if (car sig) (cons '-> (cons (xa-tref-subst (nth 1 sig) sigma) rest)) rest)))))
 
 ;; Builds the substitution AVL from parallel lists of effect parameter names and normal-form sets.
 (def xa-tref-mk-sigma (eps sets acc)
@@ -277395,10 +276774,9 @@ mF U2 ^ !mF0 xA8w
     (xa-tr-lows (cdr xs) (if (symbolp (car xs)) (cons (string-downcase (str (car xs))) acc) acc))))
 
 ;; Constraint slot of a blanket-impl coherence record: one `("<tparam>" "<trait>" ...)` entry per constrained type
-;; parameter, the shape `xal-xif-impl-constraints-p` validates (an unconstrained parameter contributes none). The walk
-;; stops at `:where`: a constraint there names its trait first, and the impl's transported templates carry it.
+;; parameter, the shape `xal-xif-impl-constraints-p` validates (an unconstrained parameter contributes none).
 (def xa-tr-bimpl-cons (xs acc)
-  (if (or (null (pairp xs)) (xa-tref-where-kw-p (car xs)))
+  (if (null (pairp xs))
     (reverse acc)
     (let ((e (if (and (pairp (car xs)) (xa-proper-list-p (car xs))) (xa-tr-lows (car xs) nil) nil)))
       (xa-tr-bimpl-cons (cdr xs) (if (>= (xa-list-len e) 2) (cons e acc) acc)))))
