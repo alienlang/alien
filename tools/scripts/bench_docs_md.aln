@@ -2108,7 +2108,7 @@
         nil
         (cat "- **Training & KV decode" meta-s ":** Runs " (ml-join-clauses clauses) "."))))
 
-  ;; Builds the mobile-friendly bulleted ML_BENCH_SUMMARY (Alien-ML vs PyTorch) for README.md, docs/benchmarks.md, and docs/ML-GUIDE.md.
+  ;; Builds the mobile-friendly bulleted ML_BENCH_SUMMARY (Alien-ML vs PyTorch) for docs/benchmarks.md and docs/ML-GUIDE.md.
   (def build-ml-summary (ml)
     (let-ml-train ml
       ((al-c1 pt-c1 "cold_compile_plan" "first_cold_ms")

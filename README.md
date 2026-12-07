@@ -58,7 +58,7 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
 - **Alternative to:** SQLite, LMDB, RocksDB, Valkey, `hnswlib`, FTS5 ([Details, code & benchmarks](#2-database-aliendb) · [Guide](docs/ALIEN-DB-GUIDE.md))
 - **Highlights:**
   - **14,323 TPS** durable TPCB with `fsync` (**1.6x-1.7x** PostgreSQL 17.2); **262.9k** async ops/s & **6,330** `fsync` 2PC transfers/s on an 8-shard cluster.
-  - **3.72x** faster 10M-row WAL bulk ingest than RocksDB (**1.40x** LMDB no-WAL); **8x-55x** faster embedded lookups, vector, full-text & JSONB queries.
+  - **3.72x** faster 10M-row WAL bulk ingest than RocksDB (**1.40x** LMDB no-WAL); **8.3x-17.2x** faster embedded lookups, **55x** faster BM25, plus faster vector (**1.39x**) & JSONB (**2.2x**) queries.
   - **`<90 KiB`** Wasm edge DB (**48x-66x** faster than `sql.js`), live Zero-ETL HTAP (**53.4x** faster than rebuild), and **366** public proofs / **12,600** chaos trials.
 
 <p>
@@ -122,7 +122,7 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
 - **Highlights:**
   - Full 22-query TPC-H SF1 faster than DuckDB (**1,180** vs `1,258 ms`); ClickBench up to **60x** faster than ClickHouse; out-of-core disk spill in **2.4x** less RAM without OOM.
   - **10B-row (480 GB)** 8xA100 GPU analytics in **1.98 s** (**5.06B rows/s**) with direct-on-disk `io_uring` Parquet.
-  - **`<90 KiB`** `AlienDW-Lite` Wasm (**>400x** smaller than DuckDB-Wasm) and **132** audited [Lean 4 optimizer proofs](bench/verify/dw/DwOptProofs.lean).
+  - **`<90 KiB`** `AlienDW-Lite` Wasm (**>400x** smaller than DuckDB-Wasm) and **143** public (**149** total) [Lean 4 optimizer proofs](bench/verify/dw/DwOptProofs.lean).
 
 <p>
   <a href="#7-operating-system-alienos">
@@ -758,7 +758,7 @@ It integrates natively with zero-C direct-on-disk `io_uring` Parquet pushdown, A
   - Direct-on-disk `io_uring` Parquet pushdown and out-of-core disk-spilling HashAgg using **2.4x** less RAM than DuckDB without OOM.
   - **10B-row (480 GB)** 8xA100 GPU analytics in **1.98 s** (**5.06B rows/s**) with zero-copy GPU VRAM handoff into Alien-ML.
 - **Verified optimizer & lakehouse:**
-  - **132** audited [Lean 4 optimizer proofs](bench/verify/dw/DwOptProofs.lean) covering query rewrites, pruning, storage, GPU slab alignment, and jagged CSR bounds.
+  - **143** public (**149** total) [Lean 4 optimizer proofs](bench/verify/dw/DwOptProofs.lean) covering query rewrites, pruning, storage, GPU slab alignment, and jagged CSR bounds.
   - Backed by **2,500** 4-oracle DuckDB fuzz trials and **24** test suites.
 - **Clean AQL perimeter, `<90 KiB` edge Wasm & open-format interop:**
   - `alien-dw` CLI/REPL, `ALNR`/HTTP AQL server, SQL export-only rendering, W^X UDF JIT, and multimodal BM25 + HNSW + TSDB.
