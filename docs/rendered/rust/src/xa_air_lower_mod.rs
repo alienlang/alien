@@ -10,6 +10,7 @@ pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only 
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
 impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }
 impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
@@ -3689,7 +3690,16 @@ pub fn xa_air_l_rcc_known_f64_p(e: Val, fpar: Val, fn_sigs: Val) -> Val {
                                         (hn == "f64-vec-ref") ||
                                         (
                                             (hn == "f32-vec-ref") ||
-                                            ((hn == "f64-vec-dot") || ((hn == "f32-vec-dot") || (hn == "f32-vec-dot-at")))
+                                            (
+                                                (hn == "f64-vec-dot") ||
+                                                (
+                                                    (hn == "ffi-read-f64") ||
+                                                    (
+                                                        (hn == "ffi-read-f32") ||
+                                                        ((hn == "ffi-f64-dot-ptr") || ((hn == "f32-vec-dot") || (hn == "f32-vec-dot-at")))
+                                                    )
+                                                )
+                                            )
                                         )
                                     )
                                 )
@@ -3874,7 +3884,10 @@ pub fn xa_air_l_rcc_uses_ok_p(stk: Val, p: Val, rraw: Val, fpar: Val, pm: Val, f
 /// (the packed setter's cold path re-boxes it), so a raw `f64` parameter in that position needs no box.
 pub fn xa_air_l_rcc_fset_p(hn: Val, args: Val, fn_sigs: Val) -> Val {
     (
-        ((hn == "f64-vec-set") || (hn == "f32-vec-set")) &&
+        (
+            (hn == "f64-vec-set") ||
+            ((hn == "f32-vec-set") || ((hn == "ffi-write-f64") || (hn == "ffi-write-f32")))
+        ) &&
         (
             (!(al_truthy(&(xa_sb_has_p(hn, fn_sigs))))) &&
             (

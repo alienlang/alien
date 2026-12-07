@@ -290,7 +290,8 @@ static void rt_cuda_shutdown(RtState *st) {
         /* 2. Side streams (S11 streams_state): drain, restore the default stream. */
         rt_cuda_streams_shutdown(st);
         if (st->cu.stream) (void)rt_cuda_sync(st);
-        /* 3. Libraries: cuBLAS (+ its persistent workspace) and cuBLASLt. */
+        /* 3. Libraries: release engine cuBLASLt caches before tearing down cuBLAS/cuBLASLt. */
+        if (st->cu.w8a8_teardown) st->cu.w8a8_teardown(st);
         rt_cublas_shutdown(st);
         rt_cublaslt_shutdown(st);
         /* 4. Built-in PTX modules and engine state. */
@@ -360,6 +361,12 @@ static void rt_cuda_shutdown(RtState *st) {
             st->cu.cuModuleUnload(st->cu.q3_mod);
             st->cu.q3_mod = NULL;
         }
+        st->cu.q3_wide_ok = false;
+        if (st->cu.l3am_mod) {
+            st->cu.cuModuleUnload(st->cu.l3am_mod);
+            st->cu.l3am_mod = NULL;
+        }
+        st->cu.l3am_tried = false;
         if (st->cu.awq_mod) {
             st->cu.cuModuleUnload(st->cu.awq_mod);
             st->cu.awq_mod = NULL;
@@ -380,6 +387,10 @@ static void rt_cuda_shutdown(RtState *st) {
             st->cu.cuModuleUnload(st->cu.vitf_mod);
             st->cu.vitf_mod = NULL;
         }
+        if (st->cu.hstup_mod) {
+            st->cu.cuModuleUnload(st->cu.hstup_mod);
+            st->cu.hstup_mod = NULL;
+        }
         if (st->cu.dn_mod) {
             st->cu.cuModuleUnload(st->cu.dn_mod);
             st->cu.dn_mod = NULL;
@@ -398,9 +409,9 @@ static void rt_cuda_shutdown(RtState *st) {
         }
         if (st->cu.flux_teardown) st->cu.flux_teardown(st);
         if (st->cu.vdit_teardown) st->cu.vdit_teardown(st);
-        if (st->cu.w8a8_teardown) st->cu.w8a8_teardown(st);
         if (st->cu.sparse24_teardown) st->cu.sparse24_teardown(st);
         if (st->cu.qs_teardown) st->cu.qs_teardown(st);
+        if (st->cu.rq_teardown) st->cu.rq_teardown(st);
         if (st->cu.jagged_teardown) st->cu.jagged_teardown(st);
         if (st->cu.pretrain_teardown) st->cu.pretrain_teardown(st);
         if (st->cu.dcn_prod_teardown) st->cu.dcn_prod_teardown(st);

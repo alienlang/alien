@@ -2477,36 +2477,89 @@ def xa_be_a64_sel_arm_kind(op, loc_map, vmap, fr):
     else:
         return cons(sym("imm"), None)
 
-# Emit an unrolled 16B (`ldp`/`stp`), 8B, 4B, 2B, 1B copy sequence for constant `l.memcpy` lengths <= 64 bytes.
+# Emit a load-all-before-store copy for constant `l.memcpy` <= 32B (using only x0..x3/x16/x17 already clobbered by
+# `l.memcpy` for cross-target overlap consistency), and unrolled 16B/8B/4B/2B/1B chunks for 33..64B.
 def xa_be_a64_emit_memcpy_unroll(off, rem, st):
     if (rem <= 0):
         return st
-    elif (rem >= 16):
+    elif al_num_eq(rem, 1):
+        __th_1 = st
+        __th_2 = xa_be_a64_emit([sym("ldr-b"), 16, 1, off], __th_1)
+        return xa_be_a64_emit([sym("str-b"), 16, 0, off], __th_2)
+    elif al_num_eq(rem, 2):
+        __th_1 = st
+        __th_2 = xa_be_a64_emit([sym("ldur-h"), 16, 1, off], __th_1)
+        return xa_be_a64_emit([sym("stur-h"), 16, 0, off], __th_2)
+    elif al_num_eq(rem, 3):
+        __th_1 = st
+        __th_2 = xa_be_a64_emit([sym("ldur-h"), 16, 1, off], __th_1)
+        __th_3 = xa_be_a64_emit([sym("ldur-b"), 17, 1, al_wrap((off + 2))], __th_2)
+        __th_4 = xa_be_a64_emit([sym("stur-h"), 16, 0, off], __th_3)
+        return xa_be_a64_emit([sym("stur-b"), 17, 0, al_wrap((off + 2))], __th_4)
+    elif al_num_eq(rem, 4):
+        __th_1 = st
+        __th_2 = xa_be_a64_emit([sym("ldur-w"), 16, 1, off], __th_1)
+        return xa_be_a64_emit([sym("stur-w"), 16, 0, off], __th_2)
+    elif (rem <= 7):
+        t4 = al_wrap((off + al_wrap((rem - 4))))
+        __th_1 = st
+        __th_2 = xa_be_a64_emit([sym("ldur-w"), 16, 1, off], __th_1)
+        __th_3 = xa_be_a64_emit([sym("ldur-w"), 17, 1, t4], __th_2)
+        __th_4 = xa_be_a64_emit([sym("stur-w"), 16, 0, off], __th_3)
+        return xa_be_a64_emit([sym("stur-w"), 17, 0, t4], __th_4)
+    elif al_num_eq(rem, 8):
+        __th_1 = st
+        __th_2 = xa_be_a64_emit([sym("ldr-x"), 16, 1, off], __th_1)
+        return xa_be_a64_emit([sym("str-x"), 16, 0, off], __th_2)
+    elif (rem <= 15):
+        t8 = al_wrap((off + al_wrap((rem - 8))))
+        __th_1 = st
+        __th_2 = xa_be_a64_emit([sym("ldur-x"), 16, 1, off], __th_1)
+        __th_3 = xa_be_a64_emit([sym("ldur-x"), 17, 1, t8], __th_2)
+        __th_4 = xa_be_a64_emit([sym("stur-x"), 16, 0, off], __th_3)
+        return xa_be_a64_emit([sym("stur-x"), 17, 0, t8], __th_4)
+    elif al_num_eq(rem, 16):
+        q = al_div(off, 8)
+        __th_1 = st
+        __th_2 = xa_be_a64_emit([sym("ldp-off"), 16, 17, 1, q], __th_1)
+        return xa_be_a64_emit([sym("stp-off"), 16, 17, 0, q], __th_2)
+    elif (rem <= 24):
+        q = al_div(off, 8)
+        t8 = al_wrap((off + al_wrap((rem - 8))))
+        __th_1 = st
+        __th_2 = xa_be_a64_emit([sym("ldp-off"), 16, 17, 1, q], __th_1)
+        __th_3 = xa_be_a64_emit(
+            ([sym("ldr-x"), 2, 1, t8] if al_num_eq(rem, 24) else [sym("ldur-x"), 2, 1, t8]),
+            __th_2
+        )
+        __th_4 = xa_be_a64_emit([sym("stp-off"), 16, 17, 0, q], __th_3)
+        return xa_be_a64_emit(
+            ([sym("str-x"), 2, 0, t8] if al_num_eq(rem, 24) else [sym("stur-x"), 2, 0, t8]),
+            __th_4
+        )
+    elif al_num_eq(rem, 32):
+        q = al_div(off, 8)
+        __th_1 = st
+        __th_2 = xa_be_a64_emit([sym("ldp-off"), 16, 17, 1, q], __th_1)
+        __th_3 = xa_be_a64_emit([sym("ldp-off"), 2, 3, 1, al_wrap((q + 2))], __th_2)
+        __th_4 = xa_be_a64_emit([sym("stp-off"), 16, 17, 0, q], __th_3)
+        return xa_be_a64_emit([sym("stp-off"), 2, 3, 0, al_wrap((q + 2))], __th_4)
+    elif (rem <= 31):
+        q = al_div(off, 8)
+        t8 = al_wrap((off + al_wrap((rem - 8))))
+        __th_1 = st
+        __th_2 = xa_be_a64_emit([sym("ldp-off"), 16, 17, 1, q], __th_1)
+        __th_3 = xa_be_a64_emit([sym("ldr-x"), 2, 1, al_wrap((off + 16))], __th_2)
+        __th_4 = xa_be_a64_emit([sym("ldur-x"), 3, 1, t8], __th_3)
+        __th_5 = xa_be_a64_emit([sym("stp-off"), 16, 17, 0, q], __th_4)
+        __th_6 = xa_be_a64_emit([sym("str-x"), 2, 0, al_wrap((off + 16))], __th_5)
+        return xa_be_a64_emit([sym("stur-x"), 3, 0, t8], __th_6)
+    else:
         q = al_div(off, 8)
         __th_1 = st
         __th_2 = xa_be_a64_emit([sym("ldp-off"), 16, 17, 1, q], __th_1)
         __th_3 = xa_be_a64_emit([sym("stp-off"), 16, 17, 0, q], __th_2)
         return xa_be_a64_emit_memcpy_unroll(al_wrap((off + 16)), al_wrap((rem - 16)), __th_3)
-    elif (rem >= 8):
-        __th_1 = st
-        __th_2 = xa_be_a64_emit([sym("ldr-x"), 16, 1, off], __th_1)
-        __th_3 = xa_be_a64_emit([sym("str-x"), 16, 0, off], __th_2)
-        return xa_be_a64_emit_memcpy_unroll(al_wrap((off + 8)), al_wrap((rem - 8)), __th_3)
-    elif (rem >= 4):
-        __th_1 = st
-        __th_2 = xa_be_a64_emit([sym("ldr-w"), 16, 1, off], __th_1)
-        __th_3 = xa_be_a64_emit([sym("str-w"), 16, 0, off], __th_2)
-        return xa_be_a64_emit_memcpy_unroll(al_wrap((off + 4)), al_wrap((rem - 4)), __th_3)
-    elif (rem >= 2):
-        __th_1 = st
-        __th_2 = xa_be_a64_emit([sym("ldr-h"), 16, 1, off], __th_1)
-        __th_3 = xa_be_a64_emit([sym("str-h"), 16, 0, off], __th_2)
-        return xa_be_a64_emit_memcpy_unroll(al_wrap((off + 2)), al_wrap((rem - 2)), __th_3)
-    else:
-        __th_1 = st
-        __th_2 = xa_be_a64_emit([sym("ldr-b"), 16, 1, off], __th_1)
-        __th_3 = xa_be_a64_emit([sym("str-b"), 16, 0, off], __th_2)
-        return xa_be_a64_emit_memcpy_unroll(al_wrap((off + 1)), al_wrap((rem - 1)), __th_3)
 
 # Fold an immediate integer truncation to Alien's canonical signed sub-64-bit / b1 representation.
 def xa_be_a64_fold_trunc_imm(v, wty):

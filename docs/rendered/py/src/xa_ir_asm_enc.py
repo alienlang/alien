@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 241 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 242 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -123,6 +123,8 @@ def xa_inst_size(ins, pos):
             return 3
         else:
             return 2
+    elif al_equal(__xar_case_k, 207):
+        return 3
     elif al_equal(__xar_case_k, 4):
         return xa_movri_size(nth(1, ins), nth(2, ins))
     elif al_equal(__xar_case_k, 5):
@@ -718,6 +720,8 @@ def xa_enc_inst_raw_high(ins, vaddr, lbls, acc):
         raise RuntimeError("xa-enc-inst-raw: op 182 is the Win64 page-probe pseudo-op, valid only in a Win64 object")
     elif al_equal(__xar_case_k, 138):
         return xa_enc_bswap32_raw(nth(1, ins), acc)
+    elif al_equal(__xar_case_k, 207):
+        return xa_enc_bswap64_raw(nth(1, ins), acc)
     elif al_equal(__xar_case_k, 139):
         return xa_enc_bsr_raw(nth(1, ins), nth(2, ins), acc)
     elif al_equal(__xar_case_k, 134):
@@ -979,6 +983,11 @@ def xa_enc_bswap32_raw(dst, acc):
         return cons(xa_pk3(65, 15, al_wrap((200 + xa_reg_lo(d)))), acc)
     else:
         return cons(xa_pk2(15, al_wrap((200 + xa_reg_lo(d)))), acc)
+
+# Encode 64-bit byte-swap (REX.W [+ REX.B] 0x0F 0xC8+rd) for big-endian/hash conversions.
+def xa_enc_bswap64_raw(dst, acc):
+    d = xa_chk_reg16(dst, "bswap64")
+    return cons(xa_pk3(al_wrap((72 + xa_reg_hi(d))), 15, al_wrap((200 + xa_reg_lo(d)))), acc)
 
 # mov r32,[m] (opc 139) / mov [m],r32 (opc 137): REX only for r8-r15
 def xa_enc_memop32_raw(opc, r, base, disp, acc):
@@ -3428,7 +3437,7 @@ def xa_obj_x64_unw_pre_ok_p(ins):
     __xar_case_k = op
     if al_equal(__xar_case_k, 19):
         return None
-    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 52) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 189) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 145) or al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 183):
+    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 52) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 189) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 207) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 145) or al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 183):
         d = nth(1, ins)
         return al_bool((not (al_equal(d, 4) or al_equal(d, 5))))
     elif al_equal(__xar_case_k, 76):

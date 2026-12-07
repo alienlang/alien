@@ -782,7 +782,7 @@ def xar_erl_bind_params_ex(ps, is_macro, env, stbl, acc_n, acc_t, acc_p, acc_u):
         else:
             sym_2, has_ty, ty, has_pred, pred = xar_split_typed_param(head(ps))
             nm, env2 = xar_erl_alloc_var(sym_2, env)
-            tys = (xar_erl_render_type(ty, env, stbl, None) if al_truthy(has_ty) else None)
+            tys = (xar_erl_render_type(xar_t21_bor_erase(ty), env, stbl, None) if al_truthy(has_ty) else None)
             nacc_p = (cons(pred, acc_p) if al_truthy(has_pred) else acc_p)
             nacc_u = (
                 cons((nm + ": " + str(ty)), acc_u)

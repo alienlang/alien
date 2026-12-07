@@ -559,12 +559,15 @@
            "impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }\n"
            "impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None\n"
            "impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien\n"
+           "impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }\n"
            "impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }\n"
            "macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }\n"
            "alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);\n"
            "fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }\n") "")
     (if (has used "al_or")
       (cat "fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand\n") "")
+    (if (has used "al_vec_ref")
+      (cat "fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }\n") "")
     (if (has used "al_div")
       (cat "fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored\n") "")
     (if (has used "al_mod")
@@ -1336,7 +1339,11 @@
            ((equal hn "i64-vec-sum") (cat (xar-wrap-recv v) ".reduce((a, b) => a + b, 0n)"))
            ((xar-str-eq2 hn "i32-vec-sum" "u8-vec-sum") (cat (xar-wrap-recv v) ".reduce((a, b) => a + BigInt(b), 0n)"))
            (t (cat (xar-wrap-recv v) ".reduce((a, b) => a + b, 0)")))
-         (cat (xar-wrap-recv v) ".iter().sum()"))))
+         (cond
+           ((equal hn "i64-vec-sum") (cat (xar-wrap-recv v) ".iter().copied().sum::<i64>()"))
+           ((equal hn "f64-vec-sum") (cat (xar-wrap-recv v) ".iter().copied().sum::<f64>()"))
+           ((equal hn "f32-vec-sum") (cat (xar-wrap-recv v) ".iter().copied().sum::<f32>()"))
+           (t (cat (xar-wrap-recv v) ".iter().map(|&x| x as i64).sum::<i64>()"))))))
     ((and (xar-str-eq2 hn "map-get" "get") (fx= n 2))
      (xar-t15-pjtr-render-get args env stbl lang))
     ((and (xar-str-eq2 hn "map-get-or" "get-or") (fx= n 3)) (xar-pjtr-m-call-list "al_map_get_or" args env stbl lang))
@@ -1441,7 +1448,9 @@
                   (xar-env-lookup-in-opt raw-hd env stbl lang nil)))
             (vals0 (xar-render-expr-list args env stbl lang nil))
             (vals1 (if (equal lang "rust")
-                     (xar-rust-pack-args vals0 (xar-varfn-call-k raw-hd env stbl lang))
+                     (let* ((vp (xar-rust-pack-args vals0 (xar-varfn-call-k raw-hd env stbl lang)))
+                            (bslots (xar-t21-rust-bor-slots raw-hd env stbl)))
+                       (if (null bslots) vp (xar-t21-rust-bor-call-args args vp bslots stbl nil)))
                      vals0))
             (vals (cond
                     ((not (null btv))
@@ -1472,7 +1481,9 @@
       ((and (not (xar-special-head-p hn)) (not (null (get (xar-env-rmap env) hn))))
        (let* ((vals0 (xar-render-expr-list args env stbl lang nil))
               (vals1 (if (equal lang "rust")
-                       (xar-rust-pack-args vals0 (xar-varfn-call-k hn env stbl lang))
+                       (let* ((vp (xar-rust-pack-args vals0 (xar-varfn-call-k hn env stbl lang)))
+                              (bslots (xar-t21-rust-bor-slots hn env stbl)))
+                         (if (null bslots) vp (xar-t21-rust-bor-call-args args vp bslots stbl nil)))
                        vals0))
               (vals (if (and (equal lang "rust") (xar-t15-pjtr-rust-where-fn-p hn env stbl))
                       (xar-rust-coerce-trait-str-args args vals1 stbl nil)

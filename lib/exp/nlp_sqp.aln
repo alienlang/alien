@@ -646,32 +646,31 @@
   ;; one the multipliers admit (see admitted).
   (def- certified? ((env Env) (it It) (lc f64-vec) (zl f64-vec) (zu f64-vec) (prim f64) (dual f64) (comp f64) (l1 f64)) -> bool
     (let ((g (grade prim dual comp l1 (fx+ (f64-vec-len lc) (f64-vec-len zl)) (env-tol env) (env-sf env))))
-      (and (fx< g 2) (fx<= g (admitted env it lc zl zu)))))
+      (and (fx< g 2) (fx<= g (admitted env it lc zl zu g dual comp)))))
 
   ;; Accumulates sum_i |J_ij| |y_i| down Jacobian column j.
   (def- weighted-col ((jac &f64-vec) (y &f64-vec) (i i64) (j i64) (m i64) (n i64) (acc f64)) -> f64
     (if (fx>= i m) acc (weighted-col jac y (fx+ i 1) j m n (f64+ acc (absf (f64* (f64-vec-ref jac (ix i j n)) (f64-vec-ref y i)))))))
 
-  ;; Largest multiplier-weighted column magnitude sum_i |J_ij| |y_i| + |zl_j| + |zu_j| over the variables.
+  ;; Largest multiplier-weighted column magnitude sum_i |J_ij| |y_i| + |zl_j| + |zu_j| over the variables; a NaN column
+  ;; (NaN data or 0 * inf) is returned at once, so it cannot drop out of the maximum.
   (def- weighted-max ((jac &f64-vec) (y &f64-vec) (zl &f64-vec) (zu &f64-vec) (j i64) (m i64) (n i64) (acc f64)) -> f64
     (if (fx>= j n) acc
-      (weighted-max jac y zl zu (fx+ j 1) m n
-        (maxf acc (f64+ (weighted-col jac y 0 j m n 0.0) (f64+ (absf (f64-vec-ref zl j)) (absf (f64-vec-ref zu j))))))))
+      (let ((v (f64+ (weighted-col jac y 0 j m n 0.0) (f64+ (absf (f64-vec-ref zl j)) (absf (f64-vec-ref zu j))))))
+        (if (f64= v v) (weighted-max jac y zl zu (fx+ j 1) m n (maxf acc v)) v))))
 
-  ;; Multiplier cancellation ratio max_j (sum_i |J_ij| |y_i| + |zl_j| + |zu_j|) / max(floor, |g|_inf) for scaled-unit
-  ;; multipliers. The floor is the smaller of 1 user unit and 1 scaled unit (min(1, sf) scaled), so neither a steep start
-  ;; (sf < 1) nor a flat one (sf > 1) can loosen it; NaN or infinity for nonfinite multipliers.
-  (def- cancellation ((env Env) (it It) (lc f64-vec) (zl f64-vec) (zu f64-vec)) -> f64
-    (let ((sf (env-sf env)))
-      (f64/ (weighted-max (it-jac it) lc zl zu 0 (f64-vec-len lc) (env-n env) 0.0) (maxf (minf 1.0 sf) (f64* sf (inf-norm (it-g it)))))))
-
-  ;; Highest residual grade the multipliers admit. Difference-derivative multipliers that cancel (ratio above 1e6) come
-  ;; from nearly parallel rows, valid ones or dependent rows made to look independent by difference noise, and the noise
-  ;; they amplify can pass a multiplier-scaled stationarity test at a non-KKT point: they admit only the unscaled test
-  ;; (grade 0), and above 1e8 or nonfinite nothing (-1). Exact first derivatives admit every grade.
-  (def- admitted ((env Env) (it It) (lc f64-vec) (zl f64-vec) (zu f64-vec)) -> i64
-    (if (c/parts-exact-first (env-p env)) 1
-      (let ((k (cancellation env it lc zl zu))) (cond ((not (f64<= k 1.0e8)) -1) ((f64> k 1.0e6) 0) (t 1)))))
+  ;; Highest residual grade the scaled-unit multipliers admit, from c/cert-cap in user units for both derivative kinds.
+  ;; Difference-derivative multipliers that cancel (ratio above 1e6) come from nearly parallel rows, valid ones or
+  ;; dependent rows made to look independent by difference noise, and the noise they amplify can pass a
+  ;; multiplier-scaled stationarity test at a non-KKT point: they admit only the unscaled test (grade 0), and above 1e8
+  ;; or nonfinite nothing (-1). Exact first derivatives always admit the unscaled test (grade g = 0), so they skip the
+  ;; multiplier scan for it.
+  (def- admitted ((env Env) (it It) (lc f64-vec) (zl f64-vec) (zu f64-vec) (g i64) (dual f64) (comp f64)) -> i64
+    (let ((exact (c/parts-exact-first (env-p env))))
+      (if (and exact (fx< g 1)) 0
+        (let ((sf (env-sf env)))
+          (c/cert-cap exact (f64/ (weighted-max (it-jac it) lc zl zu 0 (f64-vec-len lc) (env-n env) 0.0) sf) (inf-norm (it-g it))
+            dual comp (env-tol env) sf)))))
   ;; State with B reset to the identity (fresh, so the next update rescales it).
   (def- with-eye ((st St) (n i64)) -> St
     (make-st (st-it st) (scaled-eye n 1.0 (f64-vec-make (fx* n n) 0.0) 0) (st-lam st) (st-zl st) (st-zu st) (st-nu st) (st-k st)

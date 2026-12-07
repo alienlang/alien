@@ -4008,6 +4008,11 @@ func xaAirFfiNogcP(nm any) any {
 		alEqual(nm, "rt_ffi_write_i32") ||
 		alEqual(nm, "rt_ffi_write_i64") ||
 		alEqual(nm, "rt_ffi_write_f64") ||
+		alEqual(nm, "rt_ffi_write_f32") ||
+		alEqual(nm, "rt_ffi_read_u32_be") ||
+		alEqual(nm, "rt_ffi_write_u32_be") ||
+		alEqual(nm, "rt_ffi_write_u64_be") ||
+		alEqual(nm, "rt_ffi_f64_dot_ptr_u") ||
 		alEqual(nm, "rt_ffi_scan_copy_json_str") ||
 		alEqual(nm, "rt_ffi_parse_i64_to") ||
 		alEqual(nm, "rt_ffi_parse_f64_to") ||

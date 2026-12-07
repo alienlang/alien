@@ -1194,6 +1194,7 @@ def xa_uq_eval_setq(args, env, dead, uid, kstk, state):
         if symbolp(v):
             vn = str(v)
             hit = xa_avl_get(vn, xa_uq_env_vars(env))
+            _pchk = xa_borp_chk_setq(vn, hit, kstk)
             if ((xa_uq_env_adepth(env) > 0) and ((hit is None) or (nth(2, tail(hit)) < xa_uq_env_adepth(env)))):
                 raise RuntimeError("with-arena forbids mutating outer/global state")
             elif ((not (hit is None)) and al_truthy(xa_bor_slot_p(nth(0, tail(hit))))):
@@ -1269,6 +1270,8 @@ def xa_uq_eval_call(hn, args, borrow_p, env, dead, uid, kstk, state):
             return xa_uq_eval_ro_args(args, env, dead, uid, kstk, state)
         else:
             return xa_uq_eval_fn_args(args, 0, None, hn, env, dead, uid, cons([sym("ret-shared")], kstk), state)
+    elif (al_equal(hn, "__xa_par_run") and al_truthy(xa_borp_shape_p(args))):
+        return xa_borp_eval(args, env, dead, uid, kstk, state)
     elif (al_equal(hn, "__xa_par_run") or al_equal(hn, "__xa_future")):
         return xa_uq_eval_fn_args(args, 0, None, hn, env, dead, uid, cons([sym("ret-shared")], kstk), state)
     else:
@@ -1546,6 +1549,8 @@ def xa_uq_cont(val, dead, uid, kstk, state):
             wenv = nth(2, fr)
             c = xa_uq_consume_any(val, wenv, dead, nth(3, state))
             return xa_uq_eval_seq(nth(1, fr), wenv, tail(c), uid, cons([sym("drop-shared"), wenv], rem), state)
+        elif al_eq(kind, sym("par-branch")):
+            return xa_borp_cont(fr, val, dead, uid, rem, state)
         elif al_eq(kind, sym("drop-shared")):
             c = xa_uq_consume_any(val, nth(1, fr), dead, nth(3, state))
             return xa_uq_cont(xa_bor_drop(val, xa_nth_safe(2, fr)), tail(c), uid, rem, state)

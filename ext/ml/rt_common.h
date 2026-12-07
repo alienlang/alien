@@ -280,6 +280,13 @@ static RtSigbusChain *g_rt_sigbus_chains = NULL;
 static _Atomic bool g_rt_sigbus_installed = false;
 static pthread_mutex_t g_rt_sigbus_mu = PTHREAD_MUTEX_INITIALIZER;
 
+/* Owner tag of the process-wide registries (ANN indexes, dynamic embedding tables, columnar readers and
+ * process groups): the in-process FFI context whose call runs on this thread, NULL in the daemon (one
+ * session per process). Entries record the creating owner; lookups from any other context miss, and a
+ * context's destroy releases exactly the entries it owns, so no context can reach, free or outlive into
+ * another context's registry state. */
+static _Thread_local const void *g_rt_reg_owner = NULL;
+
 /* True for the kernel's synchronous SIGBUS memory faults, which the faulting access raises again when it
  * re-executes; false for a signal sent by kill, raise or sigqueue and for asynchronous reports such as a
  * queued BUS_MCEERR_AO. */
@@ -495,7 +502,7 @@ typedef void (*AlienKernelGridFn)(uint32_t bx_start, uint32_t bx_end,
 
 #include "rt_device_abi.h"
 
-#define RT_XFORM_MAX_FNS 24
+#define RT_XFORM_MAX_FNS 25
 #define RT_VIT_MAX_FNS 48
 
 typedef struct {
@@ -733,9 +740,18 @@ typedef struct {
     /* Universal quantizer & calibrated pruning suite (rt_cuda_quant_suite.h) */
     void *qs_state;
     void (*qs_teardown)(void *st);
+    /* RecSys quantized overarch fusion & fail-closed kernels (rt_cuda_recsys_quant.h) */
+    void *rq_state;
+    void (*rq_teardown)(void *st);
     /* Qwen3 QK-Norm & MoE serving kernels (rt_cuda_qwen3_moe.h) */
     CUmodule q3_mod;
-    CUfunction q3_fn[16];
+    CUfunction q3_fn[18];
+    /* Per-session fused argmax module (rt_cuda_llama3_argmax.h) */
+    CUmodule l3am_mod;
+    CUfunction l3am_shard, l3am_merge;
+    bool l3am_tried;
+    bool q3_wide_ok;  /* this session's chunk kernels accepted RT_Q3_WIDE_SMEM of dynamic shared memory */
+    int q3_wide_mode; /* Q3_MOE_WIDE of this session: 0 = auto (default), 1 = on, 2 = off */
     /* Jagged FlashAttention-2 / HSTU state (RtJagState*, rt_cuda_jagged_attn.h) */
     void *jagged;
     void (*jagged_teardown)(void *st);
@@ -754,6 +770,9 @@ typedef struct {
     /* Vision Foundation ViT kernels (rt_cuda_vision_vit.h) */
     CUmodule vitf_mod;
     CUfunction vitf_fn[32];
+    /* Wave 7 HSTU Prefix & Multimodal RecSys kernels (rt_cuda_hstu_prefix.h) */
+    CUmodule hstup_mod;
+    CUfunction hstup_fn[32];
     /* Gated DeltaNet & Qwen3-Next hybrid serving kernels (rt_cuda_deltanet.h) */
     CUmodule dn_mod;
     CUfunction dn_fn[32];
@@ -769,6 +788,8 @@ typedef struct {
     /* Wan2.2 video DiT / causal 3D VAE kernels + cuBLASLt plans (rt_cuda_video_dit.h) */
     void *vdit;
     void (*vdit_teardown)(void *st);
+    /* Wave 7 R2: per-session two-shot all-reduce block cap (0 = default 32; replaces process-global g_ts_cap). */
+    unsigned ts_cap;
     /* Direct 1-D conv kernels (rt_cuda_conv1d_direct.h) */
     CUmodule c1d_mod;
     CUfunction c1d_fn[16];
@@ -1079,6 +1100,10 @@ typedef struct {
     bool prof_enabled;
     void *mxfp4_state; /* RtMxfp4State* (rt_cuda_mxfp4.h): native MXFP4 + sink-attn + MoE module */
     uint64_t cgraph_clock;
+    struct RtLlama3Model *llama3_aux; /* W7: parked second engine (LLAMA3_AUX_SWAP), e.g. the lender of a share twin */
+    /* Per-context Elastic Giant-TBE state (RtEtbeState*, rt_cuda_elastic_tbe.h): module, scratch, gather
+     * buffer and delta-checkpoint writer, freed by rt_etbe_shutdown when this context closes. */
+    void *etbe_state;
     int ext_multi_depth;
     /* POSIX shared-memory SPSC RPC ring state */
     void *shm_base;

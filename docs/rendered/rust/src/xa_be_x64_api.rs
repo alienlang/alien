@@ -10,11 +10,13 @@ pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only 
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
 impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }
 impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -1221,7 +1223,7 @@ pub fn xa_be_x64_gs_grow_p(ins: Val) -> Val {
         76 | 140 | 145 => {
             (nth(2, ins) == 4)
         }
-        1 | 2 | 4 | 14 | 15 | 16 | 19 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 187 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 183 | 138 | 139 | 141 | 143 | 148 | 163 | 177 => {
+        1 | 2 | 4 | 14 | 15 | 16 | 19 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 187 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 183 | 138 | 207 | 139 | 141 | 143 | 148 | 163 | 177 => {
             (nth(1, ins) == 4)
         }
         _ => {
@@ -3754,10 +3756,13 @@ pub fn xa_be_x64_build_data_map_loop(entries: Val, dm: Val) -> Val {
     }
 }
 
-/// `(qid . cm)` for the quote of data label `lbl`: one shared quote per `vec` label, normalized and registered on its first
-/// reference so the out-of-line and every inlined `h.const` load the same object; `pair`/`map` data get one per reference.
+/// `(qid . cm)` for the quote of data label `lbl`: one shared quote per `vec` or finite `f64` label so out-of-line
+/// and every inlined `h.const` load the same `eq`-identical object; `pair`/`map` data get one per reference.
 pub fn xa_be_x64_data_quote(kind: Val, lbl: Val, payload: Val, cm: Val) -> Val {
-    if (kind == "vec") {
+    if ((kind == "vec") ||
+        ((kind == "f64") &&
+            f64p(payload) &&
+            xa_be_x64_float_special_bits(f64_to_str(payload)).is_none())) {
         let hit = xa_cmod_quote_lbl_get(lbl, payload, cm);
         if hit.is_none() {
             xa_cmod_add_quote_lbl(lbl, payload, xa_be_x64_norm_qval(payload), cm)

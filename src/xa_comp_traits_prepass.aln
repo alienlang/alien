@@ -1427,7 +1427,7 @@
          (cond
            ((or (equal nm "ffi-ptr-add") (equal nm "ffi-read-bytes") (equal nm "ffi-write-bytes")
                 (equal nm "ffi-read-str") (equal nm "ffi-read-cstr") (equal nm "ffi-read-i64") (equal nm "ffi-read-i64-fx")
-                (equal nm "ffi-write-i64") (equal nm "ffi-read-i32") (equal nm "ffi-read-u32") (equal nm "ffi-write-i32") (equal nm "ffi-read-f64") (equal nm "ffi-write-f64")
+                (equal nm "ffi-write-i64") (equal nm "ffi-read-i32") (equal nm "ffi-read-u32") (equal nm "ffi-write-i32") (equal nm "ffi-read-f64") (equal nm "ffi-write-f64") (equal nm "ffi-read-f32") (equal nm "ffi-write-f32") (equal nm "ffi-read-u32-be") (equal nm "ffi-write-u32-be") (equal nm "ffi-read-u64-be") (equal nm "ffi-write-u64-be")
                 (equal nm "ffi-alloc-buf") (equal nm "ffi-free-buf") (equal nm "ffi-read-u8")
                 (equal nm "ffi-state-get") (equal nm "ffi-state-set")
                 (equal nm "ffi-secret-alloc") (equal nm "ffi-zeroize!")

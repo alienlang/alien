@@ -3336,7 +3336,7 @@ static bool rt_op_hstu_attn_fwd_dense(RtState *st,
         int64_t L_b = off_arr[b + 1] - off_arr[b];
         if (L_b > 0) {
             n_live_b++;
-            n_q_tasks += ((L_b + HSTU_BR - 1) / HSTU_BR) * H;
+            n_q_tasks += (((L_b - 1) / HSTU_BR) + 1) * H;
         }
     }
     /* When there are plenty of (b, h) pairs (>= 64), dispatch whole (b, h) tasks (q0 = -1)
@@ -3683,7 +3683,7 @@ static bool rt_op_hstu_attn_fwd(RtState *st,
         int64_t n_tasks = 0;
         for (int64_t b = 0; b < B; ++b) {
             int64_t L_b = off_arr[b + 1] - off_arr[b];
-            if (L_b > 0) n_tasks += ((L_b + HSTU_BR - 1) / HSTU_BR) * H;
+            if (L_b > 0) n_tasks += (((L_b - 1) / HSTU_BR) + 1) * H;
         }
         if (est_flops >= 131072.0 && n_tasks > 1) {
             RtHstuFwdTask stack_tasks[256];
@@ -3699,6 +3699,7 @@ static bool rt_op_hstu_attn_fwd(RtState *st,
                 int64_t ti = 0;
                 for (int64_t b = 0; b < B; ++b) {
                     int64_t L_b = off_arr[b + 1] - off_arr[b];
+                    if (L_b <= 0) continue;
                     for (int64_t h = 0; h < H; ++h) {
                         for (int64_t q0 = 0; q0 < L_b; q0 += HSTU_BR) {
                             int64_t qend = (q0 + HSTU_BR < L_b) ? (q0 + HSTU_BR) : L_b;
@@ -3818,6 +3819,7 @@ static bool rt_op_hstu_attn_fwd(RtState *st,
             } else {
                 for (int64_t b = 0; b < B; ++b) {
                     int64_t L_b = off_arr[b + 1] - off_arr[b];
+                    if (L_b <= 0) continue;
                     for (int64_t h = 0; h < H; ++h) {
                         for (int64_t q0 = 0; q0 < L_b; q0 += HSTU_BR) {
                             int64_t qend = (q0 + HSTU_BR < L_b) ? (q0 + HSTU_BR) : L_b;

@@ -1037,6 +1037,18 @@ def xa_builtin_info_ffi(name):
         return [2, "rt_ffi_read_f64", "rt_clo_ffi_read_f64"]
     elif al_equal(name, "ffi-write-f64"):
         return [3, "rt_ffi_write_f64", "rt_clo_ffi_write_f64"]
+    elif al_equal(name, "ffi-read-f32"):
+        return [2, "rt_ffi_read_f32", "rt_clo_ffi_read_f32"]
+    elif al_equal(name, "ffi-write-f32"):
+        return [3, "rt_ffi_write_f32", "rt_clo_ffi_write_f32"]
+    elif al_equal(name, "ffi-read-u32-be"):
+        return [2, "rt_ffi_read_u32_be", "rt_clo_ffi_read_u32_be"]
+    elif al_equal(name, "ffi-write-u32-be"):
+        return [3, "rt_ffi_write_u32_be", "rt_clo_ffi_write_u32_be"]
+    elif al_equal(name, "ffi-read-u64-be"):
+        return [2, "rt_ffi_read_u64_be", "rt_clo_ffi_read_u64_be"]
+    elif al_equal(name, "ffi-write-u64-be"):
+        return [3, "rt_ffi_write_u64_be", "rt_clo_ffi_write_u64_be"]
     elif al_equal(name, "ffi-alloc-buf"):
         return [1, "rt_ffi_alloc_buf", "rt_clo_ffi_alloc_buf"]
     elif al_equal(name, "ffi-free-buf"):
@@ -3253,7 +3265,7 @@ def xa_typ_builtin_ret_fix(hname, argc):
             return 0
     elif al_equal(argc, 2):
         if (al_truthy(xa_word_pure2_p(hname)) or
-            al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u8", "ffi-zeroize!"))):
+            al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u32-be", "ffi-read-u64-be", "ffi-read-u8", "ffi-zeroize!"))):
             return 1
         else:
             return 0
@@ -3335,7 +3347,7 @@ def xa_typ_builtin_ret(hname, argc):
             elif ((al_equal(argc, 1) and
                     al_truthy(xa_str_in(hname, "f64", "f64sqrt", "f64-vec-sum", "f32-vec-sum"))) or
                 (al_equal(argc, 2) and
-                    al_truthy(xa_str_in(hname, "f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot", "ffi-read-f64"))) or
+                    al_truthy(xa_str_in(hname, "f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot", "ffi-read-f64", "ffi-read-f32"))) or
                 (al_equal(argc, 3) and al_truthy(xa_str_in(hname, "ffi-f64-dot-ptr", "f64-vec-dot-sel"))) or
                 (al_equal(argc, 4) and al_equal(hname, "f64-vec-mask-dot")) or
                 (al_equal(argc, 5) and al_equal(hname, "f32-vec-dot-at"))):

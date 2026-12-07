@@ -1985,7 +1985,7 @@
         1)
       (let* ((_pf (xar-preflight-td td))
              (t0 (sys-time-ns))
-             (t18c-ok (xar-st-t18c-borrows))
+             (t18c-ok (xar-st-t18c-borrows td))
              (argv0 (car (sys-argv)))
              (self-exe (if (and (stringp argv0) (fx>= (string-find argv0 "/" 0) 0)) argv0 "/proc/self/exe"))
              ;; LPT order: float-literals (15) and new multi-tool suites first, then node+py tests, then instant tests

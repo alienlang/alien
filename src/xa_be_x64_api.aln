@@ -743,7 +743,7 @@
       ((72 73) (fx= (nth 3 ins) 4))
       ((76 140 145) (fx= (nth 2 ins) 4))
       ((1 2 4 14 15 16 19 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 187 56 57 58 61 62 67 69 70 77 78 189 80 84 93
-        120 132 135 137 183 138 139 141 143 148 163 177)
+        120 132 135 137 183 138 207 139 141 143 148 163 177)
        (fx= (nth 1 ins) 4))
       (else nil))))
 
@@ -2269,10 +2269,11 @@
       (xa-be-x64-build-data-map-loop (cdr entries)
         (put dm (str (nth 0 d)) (list (str (nth 1 d)) (nth 2 d)))))))
 
-;; `(qid . cm)` for the quote of data label `lbl`: one shared quote per `vec` label, normalized and registered on its first
-;; reference so the out-of-line and every inlined `h.const` load the same object; `pair`/`map` data get one per reference.
+;; `(qid . cm)` for the quote of data label `lbl`: one shared quote per `vec` or finite `f64` label so out-of-line
+;; and every inlined `h.const` load the same `eq`-identical object; `pair`/`map` data get one per reference.
 (def xa-be-x64-data-quote (kind lbl payload cm)
-  (if (equal kind "vec")
+  (if (or (equal kind "vec")
+          (and (equal kind "f64") (f64p payload) (null (xa-be-x64-float-special-bits (f64->str payload)))))
     (let ((hit (xa-cmod-quote-lbl-get lbl payload cm)))
       (if (null hit) (xa-cmod-add-quote-lbl lbl payload (xa-be-x64-norm-qval payload) cm) (cons hit cm)))
     (xa-cmod-add-quote (xa-be-x64-norm-qval payload) cm)))

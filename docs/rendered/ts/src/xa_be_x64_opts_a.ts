@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 155 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 157 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -308,6 +308,7 @@ export function xaBeX64LvStep(ins: unknown, live: unknown, lblToBid: unknown, li
     case 137n:
     case 183n:
     case 138n:
+    case 207n:
     case 141n:
     {
       return (live | al_wrap((1n << (head(tail(ins)) & 63n))));
@@ -735,6 +736,7 @@ export function xaBeX64LvBodyUd(revBody: unknown, u: unknown, k: unknown, callAr
       case 137n:
       case 183n:
       case 138n:
+      case 207n:
       {
         return xaBeX64LvBodyUd(rem, (u | al_wrap((1n << (head(tail(ins)) & 63n)))), k, callArityM);
       }
@@ -1196,6 +1198,7 @@ export function xaBeX64LvDeadDefP(ins: unknown, live: unknown): unknown {
     case 137n:
     case 183n:
     case 138n:
+    case 207n:
     case 163n:
     {
       const d = nth(1n, ins);
@@ -2091,6 +2094,7 @@ function xaBeX64LvStraightRwMask(ins: unknown): unknown {
     case 137n:
     case 183n:
     case 138n:
+    case 207n:
     case 141n:
     case 142n:
     case 151n:
@@ -3913,7 +3917,33 @@ export function xaBeX64DssMarkSpan(off: unknown, n: unknown, usedM: unknown): un
   }
 }
 
-/** Scan IR for all read/address-taken `[rbp + off]` slots; returns `'bail` if any negative-rbp address escapes or is unaligned. */
+/** Mark the `[rbp - 8q]` save slot of one no-heap-regs header field `q` (`2..6`, `0` = none) in `used-m`. */
+// local
+function xaBeX64DssNhrQ(q: unknown, usedM: unknown): unknown {
+  if (((q >= 2n) && (q <= 6n))) {
+    return mapPut(usedM, al_wrap((0n - al_wrap((q << 3n)))), true);
+  } else {
+    return usedM;
+  }
+}
+
+/**
+ * Mark the `r12`/`r13` save slots a `push-i` no-heap-regs header `0x5A5A5A00 | (q12 << 4) | q13` declares: on an error
+ * trap rt_restore_heap_regs reloads `r12`/`r13` from them, so their saves stay live after the epilogue reload is folded.
+ */
+// local
+function xaBeX64DssNhrMark(h: unknown, usedM: unknown): unknown {
+  if ((numberp(h) && ((h & -256n) === 1515870720n))) {
+    return xaBeX64DssNhrQ((h & 15n), xaBeX64DssNhrQ(((h >> 4n) & 15n), usedM));
+  } else {
+    return usedM;
+  }
+}
+
+/**
+ * Scan IR for all read/address-taken `[rbp + off]` slots (including the no-heap-regs header save slots, see
+ * xa-be-x64-dss-nhr-mark); returns `'bail` if any negative-rbp address escapes or is unaligned.
+ */
 export function xaBeX64DssScan(xs: unknown, usedM: unknown): unknown {
   if ((xs === null)) {
     return usedM;
@@ -3921,6 +3951,10 @@ export function xaBeX64DssScan(xs: unknown, usedM: unknown): unknown {
     const ins = head(xs);
     const op = head(ins);
     switch (op) {
+      case 20n:
+      {
+        return xaBeX64DssScan(tail(xs), xaBeX64DssNhrMark(nth(1n, ins), usedM));
+      }
       case 2n:
       case 38n:
       case 135n:
@@ -4976,6 +5010,7 @@ function xaBeX64FcsWriteCsMask(ins: unknown): unknown {
     case 135n:
     case 137n:
     case 138n:
+    case 207n:
     case 139n:
     case 141n:
     case 143n:
@@ -5401,6 +5436,7 @@ function xaBeX64FcsSubstIns(ins: unknown, dupM: unknown): unknown {
     case 66n:
     case 67n:
     case 138n:
+    case 207n:
     case 141n:
     {
       return cons(true, [op, xaBeX64FcsSubstReg(nth(1n, ins), dupM)]);
@@ -5762,6 +5798,7 @@ function xaBeX64CrfRw11(ins: unknown, cs: unknown, saveOff: unknown): unknown {
       case 67n:
       case 137n:
       case 138n:
+      case 207n:
       case 141n:
       case 183n:
       {
@@ -6384,6 +6421,7 @@ function xaBeX64PpOwWork(a: unknown, work: unknown, ltM: unknown, singleRetP: un
             (op === 62n) ||
             (op === 137n) ||
             (op === 138n) ||
+            (op === 207n) ||
             (op === 141n) ||
             (op === 142n) ||
             (op === 183n)) &&

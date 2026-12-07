@@ -3406,6 +3406,18 @@ func xaAirLRtBuiltinLo(hn any) any {
 		return []any{2, 2, "rt_ffi_read_f64", "ffi"}
 	} else if alEqual(hn, "ffi-write-f64") {
 		return []any{3, 3, "rt_ffi_write_f64", "ffi"}
+	} else if alEqual(hn, "ffi-read-f32") {
+		return []any{2, 2, "rt_ffi_read_f32", "ffi"}
+	} else if alEqual(hn, "ffi-write-f32") {
+		return []any{3, 3, "rt_ffi_write_f32", "ffi"}
+	} else if alEqual(hn, "ffi-read-u32-be") {
+		return []any{2, 2, "rt_ffi_read_u32_be", "ffi"}
+	} else if alEqual(hn, "ffi-write-u32-be") {
+		return []any{3, 3, "rt_ffi_write_u32_be", "ffi"}
+	} else if alEqual(hn, "ffi-read-u64-be") {
+		return []any{2, 2, "rt_ffi_read_u64_be", "ffi"}
+	} else if alEqual(hn, "ffi-write-u64-be") {
+		return []any{3, 3, "rt_ffi_write_u64_be", "ffi"}
 	} else if alEqual(hn, "ffi-alloc-buf") {
 		return []any{1, 1, "rt_ffi_alloc_buf", "ffi"}
 	} else if alEqual(hn, "ffi-free-buf") {

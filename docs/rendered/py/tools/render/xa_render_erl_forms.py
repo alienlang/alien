@@ -166,13 +166,14 @@ def xar_erl_render_defun(form, is_local, is_macro, env0, stbl, doc, annotate):
         if (uniq_all is None)
         else ("% !unique: " + xar_sanitize_comment(string_join(uniq_all, ", "), None) + "\n")
     )
+    bor_cmt = xar_t21_bor_comment(params, pnames, "% &borrow: ")
     dec_s = xar_erl_render_decreases(decs, env1, stbl_tp, None)
     req_lines, u1 = xar_erl_render_asserts(reqs, "requires", env1, stbl_tp, None)
     env2 = xar_erl_env_with_used(env1, u1)
     req_pfx = ("" if (req_lines is None) else (string_join(req_lines, ",\n") + ",\n"))
     if (ens is None):
         bstr, _u2 = xar_erl_render_body(body, env2, stbl_tp, True, 1)
-        return (ann + doc + loc_cmt + cap_cmt + uniq_cmt + req_cmt + spec_cmt + fn_name + "(" + string_join(pnames, ", ") + ") ->\n" + dec_s + req_pfx + "    " + bstr + ".\n\n")
+        return (ann + doc + loc_cmt + cap_cmt + uniq_cmt + bor_cmt + req_cmt + spec_cmt + fn_name + "(" + string_join(pnames, ", ") + ") ->\n" + dec_s + req_pfx + "    " + bstr + ".\n\n")
     else:
         rvar, env3 = xar_erl_fresh_tmp("Result", env2)
         bstr, u2 = xar_erl_render_body(body, env3, stbl_tp, None, 1)
@@ -187,7 +188,7 @@ def xar_erl_render_defun(form, is_local, is_macro, env0, stbl, doc, annotate):
             xar_erl_env_vars(env3)
         )
         ens_lines, _u3 = xar_erl_render_asserts(ens, "ensures", ens_env, stbl_tp, None)
-        return (ann + doc + loc_cmt + cap_cmt + uniq_cmt + req_cmt + spec_cmt + fn_name + "(" + string_join(pnames, ", ") + ") ->\n" + dec_s + req_pfx + "    " + rvar + " = " + bstr + ",\n" + string_join(ens_lines, ",\n") + ",\n" + "    " + rvar + ".\n\n")
+        return (ann + doc + loc_cmt + cap_cmt + uniq_cmt + bor_cmt + req_cmt + spec_cmt + fn_name + "(" + string_join(pnames, ", ") + ") ->\n" + dec_s + req_pfx + "    " + rvar + " = " + bstr + ",\n" + string_join(ens_lines, ",\n") + ",\n" + "    " + rvar + ".\n\n")
 
 # Struct -> -record(name, {f1, f2}). + non-colliding make_/p/getter/with_ helpers
 # Collect `(raw-field-str . mangled-field-atom)` pairs so getters/updaters derive names from raw

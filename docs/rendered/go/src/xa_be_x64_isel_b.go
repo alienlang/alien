@@ -2227,25 +2227,95 @@ func xaBeX64EmitMemcpyImmBytes(off any, rem any, st any) any {
 	}
 }
 
-// Emit a fully unrolled 8B/4B/1B copy sequence for constant l.memcpy lengths <= 64 bytes.
+// Emit a load-all-before-store copy for constant l.memcpy <= 32B (using only rdi/rsi/rdx/rcx/r11 already
+// clobbered by l.memcpy for overlap consistency), and unrolled 8B/4B/1B chunks for 33..64B.
 func xaBeX64EmitMemcpyImm(off any, rem any, st any) any {
-	qr := xaBeX64EmitMemcpyImmQwords(off, rem, st)
-	off1 := alHead(qr)
-	st1 := alTail(qr)
-	rem1 := (rem & 7)
-	has4 := (rem1 >= 4)
-	st2 := func() any {
-		if alTruthy(has4) {
-			__th_1 := st1
-			__th_2 := xaBeX64Emit([]any{135, 11, 6, off1}, __th_1)
-			return xaBeX64Emit([]any{136, 7, off1, 11}, __th_2)
+	if (rem <= 0) {
+		return st
+	} else if (rem == 1) {
+		__th_1 := st
+		__th_2 := xaBeX64Emit([]any{38, 11, 6, off}, __th_1)
+		return xaBeX64Emit([]any{39, 7, off, 11}, __th_2)
+	} else if (rem <= 3) {
+		s1 := func() any {
+			__th_1 := st
+			__th_2 := xaBeX64Emit([]any{38, 11, 6, off}, __th_1)
+			return xaBeX64Emit([]any{38, 1, 6, alWrap((off + 1))}, __th_2)
+		}()
+		if (rem == 2) {
+			__th_1 := s1
+			__th_2 := xaBeX64Emit([]any{39, 7, off, 11}, __th_1)
+			return xaBeX64Emit([]any{39, 7, alWrap((off + 1)), 1}, __th_2)
 		} else {
-			return st1
+			__th_1 := s1
+			__th_2 := xaBeX64Emit([]any{38, 2, 6, alWrap((off + 2))}, __th_1)
+			__th_3 := xaBeX64Emit([]any{39, 7, off, 11}, __th_2)
+			__th_4 := xaBeX64Emit([]any{39, 7, alWrap((off + 1)), 1}, __th_3)
+			return xaBeX64Emit([]any{39, 7, alWrap((off + 2)), 2}, __th_4)
 		}
-	}()
-	off2 := func() any { if alTruthy(has4) { return alWrap((off1 + 4)) }; return off1 }()
-	rem2 := func() any { if alTruthy(has4) { return alWrap((rem1 - 4)) }; return rem1 }()
-	return xaBeX64EmitMemcpyImmBytes(off2, rem2, st2)
+	} else if (rem == 4) {
+		__th_1 := st
+		__th_2 := xaBeX64Emit([]any{135, 11, 6, off}, __th_1)
+		return xaBeX64Emit([]any{136, 7, off, 11}, __th_2)
+	} else if (rem <= 7) {
+		t4 := alWrap((off + alWrap((rem - 4))))
+		__th_1 := st
+		__th_2 := xaBeX64Emit([]any{135, 11, 6, off}, __th_1)
+		__th_3 := xaBeX64Emit([]any{135, 1, 6, t4}, __th_2)
+		__th_4 := xaBeX64Emit([]any{136, 7, off, 11}, __th_3)
+		return xaBeX64Emit([]any{136, 7, t4, 1}, __th_4)
+	} else if (rem == 8) {
+		__th_1 := st
+		__th_2 := xaBeX64Emit([]any{2, 11, 6, off}, __th_1)
+		return xaBeX64Emit([]any{3, 7, off, 11}, __th_2)
+	} else if (rem <= 16) {
+		t8 := alWrap((off + alWrap((rem - 8))))
+		__th_1 := st
+		__th_2 := xaBeX64Emit([]any{2, 11, 6, off}, __th_1)
+		__th_3 := xaBeX64Emit([]any{2, 1, 6, t8}, __th_2)
+		__th_4 := xaBeX64Emit([]any{3, 7, off, 11}, __th_3)
+		return xaBeX64Emit([]any{3, 7, t8, 1}, __th_4)
+	} else if (rem <= 24) {
+		t8 := alWrap((off + alWrap((rem - 8))))
+		__th_1 := st
+		__th_2 := xaBeX64Emit([]any{2, 11, 6, off}, __th_1)
+		__th_3 := xaBeX64Emit([]any{2, 1, 6, alWrap((off + 8))}, __th_2)
+		__th_4 := xaBeX64Emit([]any{2, 2, 6, t8}, __th_3)
+		__th_5 := xaBeX64Emit([]any{3, 7, off, 11}, __th_4)
+		__th_6 := xaBeX64Emit([]any{3, 7, alWrap((off + 8)), 1}, __th_5)
+		return xaBeX64Emit([]any{3, 7, t8, 2}, __th_6)
+	} else if (rem <= 32) {
+		t8 := alWrap((off + alWrap((rem - 8))))
+		__th_1 := st
+		__th_2 := xaBeX64Emit([]any{2, 11, 6, off}, __th_1)
+		__th_3 := xaBeX64Emit([]any{2, 1, 6, alWrap((off + 8))}, __th_2)
+		__th_4 := xaBeX64Emit([]any{2, 2, 6, alWrap((off + 16))}, __th_3)
+		__th_5 := xaBeX64Emit([]any{2, 6, 6, t8}, __th_4)
+		__th_6 := xaBeX64Emit([]any{3, 7, off, 11}, __th_5)
+		__th_7 := xaBeX64Emit([]any{3, 7, alWrap((off + 8)), 1}, __th_6)
+		__th_8 := xaBeX64Emit([]any{3, 7, alWrap((off + 16)), 2}, __th_7)
+		return xaBeX64Emit([]any{3, 7, t8, 6}, __th_8)
+	} else {
+		qr := xaBeX64EmitMemcpyImmQwords(off, rem, st)
+		off1 := alHead(qr)
+		st1 := alTail(qr)
+		rem1 := (rem & 7)
+		has4 := (rem1 >= 4)
+		st2 := func() any {
+			if alTruthy(has4) {
+				__th_1 := st1
+				__th_2 := xaBeX64Emit([]any{135, 11, 6, off1}, __th_1)
+				return xaBeX64Emit([]any{136, 7, off1, 11}, __th_2)
+			} else {
+				return st1
+			}
+		}()
+		return xaBeX64EmitMemcpyImmBytes(
+			func() any { if alTruthy(has4) { return alWrap((off1 + 4)) }; return off1 }(),
+			func() any { if alTruthy(has4) { return alWrap((rem1 - 4)) }; return rem1 }(),
+			st2,
+		)
+	}
 }
 
 // XMM register id of a vector var operand, or -1 (a spilled vreg or a constant).
@@ -3806,8 +3876,6 @@ func xaBeX64LowerInstOpLb(ins any, ipos any, airFn any, ctx any, st any, opstr a
 		}
 	} else if alEqual(opstr, "l.bswap") {
 		rD := func() any { if (xaBeX64OpGprId(d0Xloc) >= 0) { return xaBeX64OpGprId(d0Xloc) }; return 11 }()
-		t0 := xaBeX64PickGprTemp([]any{rD})
-		tmp0 := xaBeX64FrTmp0(fr)
 		dty := alStr(d0Ty)
 		if alEqual(dty, "i8") {
 			__th_1 := st
@@ -3828,29 +3896,10 @@ func xaBeX64LowerInstOpLb(ins any, ipos any, airFn any, ctx any, st any, opstr a
 			__th_4 := xaBeX64WrapRegWidth(rD, "i32", true, __th_3)
 			return xaBeX64StoreGpr(d0Xloc, rD, __th_4)
 		} else {
-			if (!(rD == 11)) {
-				__th_1 := st
-				__th_2 := xaBeX64LoadOpGpr(alHead(args), rD, locMap, vmap, fr, nil, dataMap, __th_1)
-				__th_3 := xaBeX64Emit([]any{1, 11, rD}, __th_2)
-				__th_4 := xaBeX64Emit([]any{138, 11}, __th_3)
-				__th_5 := xaBeX64Emit([]any{34, 11, 32}, __th_4)
-				__th_6 := xaBeX64Emit([]any{35, rD, 32}, __th_5)
-				__th_7 := xaBeX64Emit([]any{138, rD}, __th_6)
-				__th_8 := xaBeX64Emit([]any{25, rD, 11}, __th_7)
-				return xaBeX64StoreGpr(d0Xloc, rD, __th_8)
-			} else {
-				__th_1 := st
-				__th_2 := xaBeX64Emit([]any{3, 5, tmp0, t0}, __th_1)
-				__th_3 := xaBeX64LoadOpGpr(alHead(args), rD, locMap, vmap, fr, nil, dataMap, __th_2)
-				__th_4 := xaBeX64Emit([]any{1, t0, rD}, __th_3)
-				__th_5 := xaBeX64Emit([]any{138, t0}, __th_4)
-				__th_6 := xaBeX64Emit([]any{34, t0, 32}, __th_5)
-				__th_7 := xaBeX64Emit([]any{35, rD, 32}, __th_6)
-				__th_8 := xaBeX64Emit([]any{138, rD}, __th_7)
-				__th_9 := xaBeX64Emit([]any{25, rD, t0}, __th_8)
-				__th_10 := xaBeX64Emit([]any{2, t0, 5, tmp0}, __th_9)
-				return xaBeX64StoreGpr(d0Xloc, rD, __th_10)
-			}
+			__th_1 := st
+			__th_2 := xaBeX64LoadOpGpr(alHead(args), rD, locMap, vmap, fr, nil, dataMap, __th_1)
+			__th_3 := xaBeX64Emit([]any{207, rD}, __th_2)
+			return xaBeX64StoreGpr(d0Xloc, rD, __th_3)
 		}
 	} else {
 		panic(alCat("Unsupported AIR-L instruction in xa_be_x64: ", opstr))

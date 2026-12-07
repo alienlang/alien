@@ -1,5 +1,5 @@
 /* Host Linux comparison arms for the multi-domain KVM benchmark: real separate processes with full MMU
- * isolation on the same pinned cores. Every arm runs in a freshly forked measurement process (so no
+ * isolation on the same pinned cores. Every arm runs in a freshly exec'd measurement process (so no
  * earlier thread pollutes its mm CPU mask) and reports host-TSC cycles back through a pipe.
  * IPC: pipe2, AF_UNIX stream, eventfd, futex on shared memory, io_uring (raw syscalls; [SKIP] when the
  * kernel refuses it) and a shared-memory spin ring, same core and cross core. Paging: mmap + first-touch
@@ -67,7 +67,7 @@ static int64_t warm_n(int64_t n) {
 }
 
 void linux_segv_child(void) {
-    prctl(PR_SET_DUMPABLE, 0);
+    if (prctl(PR_SET_DUMPABLE, 0) < 0) _exit(2);
     static volatile uintptr_t bad = 8; /* an unmapped address the optimizer cannot see */
     *(volatile int *)bad = 1;
     _exit(3);

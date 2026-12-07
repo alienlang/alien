@@ -4581,8 +4581,15 @@ func xaAirOptLSbposRtGatedP(rtn any) any {
 		alEqual(rtn, "rt_ffi_read_i32") ||
 		alEqual(rtn, "rt_ffi_read_u32") ||
 		alEqual(rtn, "rt_ffi_write_i32") ||
+		alEqual(rtn, "rt_ffi_read_u32_be") ||
+		alEqual(rtn, "rt_ffi_write_u32_be") ||
+		alEqual(rtn, "rt_ffi_read_u64_be") ||
+		alEqual(rtn, "rt_ffi_write_u64_be") ||
 		alEqual(rtn, "rt_ffi_read_f64") ||
 		alEqual(rtn, "rt_ffi_write_f64") ||
+		alEqual(rtn, "rt_ffi_read_f32") ||
+		alEqual(rtn, "rt_ffi_write_f32") ||
+		alEqual(rtn, "rt_ffi_f64_dot_ptr_u") ||
 		alEqual(rtn, "rt_ffi_parse_f64_to") ||
 		alEqual(rtn, "rt_ffi_scan_copy_json_str") ||
 		alEqual(rtn, "rt_ffi_parse_i64_to") ||
@@ -4619,7 +4626,8 @@ func xaAirOptLSbposRtPureP(rtn any) any {
 				alEqual(rtn, "rt_b_le") ||
 				alEqual(rtn, "rt_b_gt") ||
 				alEqual(rtn, "rt_b_ge") ||
-				alEqual(rtn, "rt_b_eq"))
+				alEqual(rtn, "rt_b_eq") ||
+				alEqual(rtn, "rt_f64_unbox"))
 		},
 	)
 }
@@ -4642,9 +4650,13 @@ func xaAirOptLSbposSafeOpP(op any) any {
 		} else if (c2 == 97) {
 			return (alEqual(op, "l.add") || alEqual(op, "l.add.ovf") || alEqual(op, "l.and"))
 		} else if (c2 == 98) {
-			return alEqual(op, "l.bits.f64")
+			return (alEqual(op, "l.bits.f64") || alEqual(op, "l.bitcast") || alEqual(op, "l.bswap"))
 		} else if (c2 == 99) {
-			return alEqual(op, "l.copy")
+			return (alEqual(op, "l.copy") ||
+				alEqual(op, "l.cvt.f64.f32") ||
+				alEqual(op, "l.cvt.f32.f64") ||
+				alEqual(op, "l.cvt.f64.i64") ||
+				alEqual(op, "l.cvt.i64.f64"))
 		} else if (c2 == 101) {
 			return alEqual(op, "l.eq")
 		} else if (c2 == 102) {
@@ -4662,7 +4674,11 @@ func xaAirOptLSbposSafeOpP(op any) any {
 				alEqual(op, "l.f64.to.i64") ||
 				alEqual(op, "l.f64.bits") ||
 				alEqual(op, "l.fmin") ||
-				alEqual(op, "l.fmax"))
+				alEqual(op, "l.fmax") ||
+				alEqual(op, "l.fcmp") ||
+				alEqual(op, "l.fsqrt") ||
+				alEqual(op, "l.fma") ||
+				alEqual(op, "l.fmsub"))
 		} else if (c2 == 103) {
 			return (alEqual(op, "l.gt") || alEqual(op, "l.ge"))
 		} else if (c2 == 105) {
@@ -4839,8 +4855,14 @@ func xaAirOptLSbposRtNzArgs(rtn any, args any, zeroM any, nzM any) any {
 		alEqual(rtn, "rt_ffi_read_i32") ||
 		alEqual(rtn, "rt_ffi_read_u32") ||
 		alEqual(rtn, "rt_ffi_write_i32") ||
+		alEqual(rtn, "rt_ffi_read_u32_be") ||
+		alEqual(rtn, "rt_ffi_write_u32_be") ||
+		alEqual(rtn, "rt_ffi_read_u64_be") ||
+		alEqual(rtn, "rt_ffi_write_u64_be") ||
 		alEqual(rtn, "rt_ffi_read_f64") ||
 		alEqual(rtn, "rt_ffi_write_f64") ||
+		alEqual(rtn, "rt_ffi_read_f32") ||
+		alEqual(rtn, "rt_ffi_write_f32") ||
 		alEqual(rtn, "rt_ffi_write_leb128") ||
 		alEqual(rtn, "rt_ffi_write_zigzag") ||
 		alEqual(rtn, "rt_ffi_write_bytes") ||
@@ -4858,6 +4880,7 @@ func xaAirOptLSbposRtFixRetP(rtn any) any {
 		alEqual(rtn, "rt_ffi_read_i64_fx") ||
 		alEqual(rtn, "rt_ffi_read_i32") ||
 		alEqual(rtn, "rt_ffi_read_u32") ||
+		alEqual(rtn, "rt_ffi_read_u32_be") ||
 		alEqual(rtn, "rt_ffi_scan_copy_json_str") ||
 		alEqual(rtn, "rt_ffi_parse_i64_to") ||
 		alEqual(rtn, "rt_ffi_parse_f64_to") ||

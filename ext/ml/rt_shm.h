@@ -41,7 +41,10 @@
 
 #define RT_SHM_BIN_UPLOAD 0x01u
 #define RT_SHM_BIN_DOWNLOAD 0x02u
+/* Override hook for pre-0x03 daemon fallback test harnesses only. */
+#ifndef RT_SHM_BIN_BULK_INTO
 #define RT_SHM_BIN_BULK_INTO 0x03u
+#endif
 #define RT_SHM_BULK_INTO_READ 0x01u /* frame 0x03 flag: append the chained run's first output to its reply */
 #define RT_SHM_BIN_OK 0x00u
 #define RT_SHM_BIN_ERR 0xFFu

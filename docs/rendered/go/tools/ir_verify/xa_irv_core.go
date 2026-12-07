@@ -1635,6 +1635,11 @@ func xavRtStrictNoallocSet() XaiStrSet {
 			"rt_ffi_write_i32",
 			"rt_ffi_write_i64",
 			"rt_ffi_write_f64",
+			"rt_ffi_write_f32",
+			"rt_ffi_read_u32_be",
+			"rt_ffi_write_u32_be",
+			"rt_ffi_write_u64_be",
+			"rt_ffi_f64_dot_ptr_u",
 			"rt_ffi_scan_copy_json_str",
 			"rt_ffi_parse_i64_to",
 			"rt_ffi_parse_f64_to",
@@ -2225,7 +2230,7 @@ func xavCheckInstOperands(ins any, fnName string, idx int64, op any, alen int64)
 		} else {
 			return alCat(fnName, "@", alStr(idx), ": invalid mov-ripr operand")
 		}
-	case 18, 19, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 138:
+	case 18, 19, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 138, 207:
 		if ((alen == 2) && alTruthy(xavRegOkP(xavI1(ins)))) {
 			return nil
 		} else {
