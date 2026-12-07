@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 133 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 134 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_v_stack_arena_depth/2, xa_air_v_stack_catch_frame/1, xa_air_v_stack_catch_arena_depth/1, xa_air_v_check_late_catch_vars/8, xa_air_v_check_late_handler_blk/6, xa_air_v_check_late_handler_insts/9, xa_air_v_push_unvisited/3, xa_air_v_check_late_handler_wl/9, xa_air_v_check_late_handler_reach/8, xa_air_v_step_region_insts/13, xa_air_v_prop_rstack_targets/9, xa_air_v_prop_rstack_handlers/7, xa_air_v_region_depth_loop/9, xa_air_v_kill_arena_above/4, xa_air_v_add_arena_dsts/4, xa_air_v_check_killed_vars/7, xa_air_v_step_arena_insts/13, xa_air_v_merge_arena_vals_loop/4, xa_air_v_arena_vals_eq_loop/3, xa_air_v_arena_vals_eq_p/3, xa_air_v_arena_edge_params/7, xa_air_v_prop_arena_edges/10, xa_air_v_prop_arena_handlers/8, xa_air_v_arena_df_loop/8, xa_air_v_arena_emit_blks/10, xa_air_v_check_unreach_regions/9, xa_air_v_check_regions_cfg/5, xa_air_v_check_regions_ext/4, xa_air_v_check_regions/3, xa_air_v_args_any_in_map_p/2, xa_air_v_inst_defines_heap_ptr_p/2, xa_air_v_heap_ptr_insts/5, xa_air_v_heap_ptr_edge_params/4, xa_air_v_heap_ptr_prop_edges/4, xa_air_v_heap_ptr_fixpoint/6, xa_air_v_compute_heap_ptrs/2, xa_air_v_wb_op_p/1, xa_air_v_wb_val_ops/2, xa_air_v_any_op_is_val_p/2, xa_air_v_check_wb_inst/8, xa_air_v_args_have_young_fact_p/1, xa_air_v_check_young_dsts/11, xa_air_v_step_young_insts/12, xa_air_v_young_edge_params/4, xa_air_v_young_meet_in/6, xa_air_v_blk_has_catch_call_p/3, xa_air_v_young_df_loop/12, xa_air_v_check_young_blk_params/6, xa_air_v_young_emit_blks/11, xa_air_v_check_young_and_wb/10, xa_air_v_check_p1_vars/7, xa_air_v_check_p1_call_ptrs/8, xa_air_v_poison_all/3, xa_air_v_add_ptr_dsts/2, xa_air_v_poison_ptr_dsts/2, xa_air_v_p1_mem_key/0, xa_air_v_p1_stores_ptr_p/3, xa_air_v_step_p1_insts/15, xa_air_v_p1_edge_params/6, xa_air_v_p1_prop_edges/9, xa_air_v_p1_prop_handlers/8, xa_air_v_p1_df_loop/10, xa_air_v_tailcall_safepoint_p/3, xa_air_v_p1_emit_blks/13, xa_air_v_hdr_kind_tag/1, xa_air_v_hdr_kind_valid_p/1, xa_air_v_hdr_kind_has_val_p/1, xa_air_v_hdr_kind_size_ok_p/2, xa_air_v_hdr_kind_priv_alloc_p/1, xa_air_v_hdr_kind_no_fill_p/1, xa_air_v_hdr_range_hits_val_p/4, xa_air_v_write_base_op/2, xa_air_v_seq_offs/3, xa_air_v_req_init_offsets/1, xa_air_v_check_req_offs/8, xa_air_v_emit_untagged_errs/7, xa_air_v_check_alloc_imm_args/9, xa_air_v_check_untagged_store/11, xa_air_v_step_alloc_insts/14, xa_air_v_alloc_merge_wmap_loop/4, xa_air_v_alloc_wmap_eq_p/2, xa_air_v_alloc_merge_one/2, xa_air_v_alloc_merge_loop/4, xa_air_v_alloc_eq_loop/3, xa_air_v_alloc_eq_p/3, xa_air_v_alloc_edge_params/4, xa_air_v_alloc_prop_edges/7, xa_air_v_alloc_df_loop/11, xa_air_v_alloc_exit_term_p/1, xa_air_v_alloc_emit_blks/13, xa_air_v_seed_ptr_params/3, xa_air_v_check_p1_and_alloc_ext/10, xa_air_v_check_p1_and_alloc/7, xa_air_v_var_consumed_p/4, xa_air_v_check_consumed_vars/9, xa_air_v_inc_use_vars/4, xa_air_v_count_uses_insts/6, xa_air_v_count_fn_uses/5, xa_air_v_step_consume_insts/14, xa_air_v_consume_edge_params/6, xa_air_v_consume_prop/8, xa_air_v_consume_prop_handlers/7, xa_air_v_consume_df_loop/8, xa_air_v_consume_emit_blks/11, xa_air_v_check_consume_uses/6, xa_air_v_check_consume/5, xa_air_m4a_check_tc_slots/2, xa_air_m4a_check_reject_all/3, xa_air_m4a_check_pass_all/3, xa_air_m4a_check_parse_reject/2, xa_air_m4a_errs_have_p/2, xa_air_m4a_check_reject_msg/3, xa_air_m4a_ptr_mem_errs/1, xa_air_m4a_neg_unpriv_cases/0, xa_air_m4a_neg_priv_cases_a/0, xa_air_m4a_neg_priv_cases_b/0, xa_air_m4a_neg_priv_cases/0, xa_air_m4a_bad_data_parse_cases/0, xa_air_m4a_r1_neg_cases_a/0, xa_air_m4a_r1_neg_cases_b/0, xa_air_m4a_r1_neg_cases/0, xa_air_m4a_r1_pos_cases/0, xa_air_m4a_ow_neg_cases/0, xa_air_m4a_ow_pos_cases/0, xa_air_m4a_priv_src/0, xa_air_m4a_priv_stage/1, xa_air_m4a_unpriv_stage/1, xa_air_m4a_priv_neg_stage/1, xa_air_m4a_data_stage/1, xa_air_m4a_r1_stage/1, xa_air_m4a_ow_stage/1, xa_air_m4a_mmio_stage/1, xa_air_m4a_selftest/0]).
+-export([xa_air_v_stack_arena_depth/2, xa_air_v_stack_catch_frame/1, xa_air_v_stack_catch_arena_depth/1, xa_air_v_check_late_catch_vars/8, xa_air_v_check_late_handler_blk/6, xa_air_v_check_late_handler_insts/9, xa_air_v_push_unvisited/3, xa_air_v_check_late_handler_wl/9, xa_air_v_check_late_handler_reach/8, xa_air_v_step_region_insts/13, xa_air_v_prop_rstack_targets/9, xa_air_v_prop_rstack_handlers/7, xa_air_v_region_depth_loop/9, xa_air_v_kill_arena_above/4, xa_air_v_add_arena_dsts/4, xa_air_v_check_killed_vars/7, xa_air_v_step_arena_insts/13, xa_air_v_merge_arena_vals_loop/4, xa_air_v_arena_vals_eq_loop/3, xa_air_v_arena_vals_eq_p/3, xa_air_v_arena_edge_params/7, xa_air_v_prop_arena_edges/10, xa_air_v_prop_arena_handlers/8, xa_air_v_arena_df_loop/8, xa_air_v_arena_emit_blks/10, xa_air_v_check_unreach_regions/9, xa_air_v_check_regions_cfg/5, xa_air_v_check_regions_ext/4, xa_air_v_check_regions/3, xa_air_v_args_any_in_map_p/2, xa_air_v_inst_defines_heap_ptr_p/2, xa_air_v_heap_ptr_insts/5, xa_air_v_heap_ptr_edge_params/4, xa_air_v_heap_ptr_prop_edges/4, xa_air_v_heap_ptr_fixpoint/6, xa_air_v_compute_heap_ptrs/2, xa_air_v_wb_op_p/1, xa_air_v_wb_val_ops/2, xa_air_v_any_op_is_val_p/2, xa_air_v_check_wb_inst/8, xa_air_v_args_have_young_fact_p/1, xa_air_v_check_young_dsts/11, xa_air_v_step_young_insts/12, xa_air_v_young_edge_params/4, xa_air_v_young_meet_in/6, xa_air_v_blk_has_catch_call_p/3, xa_air_v_young_df_loop/12, xa_air_v_check_young_blk_params/6, xa_air_v_young_emit_blks/11, xa_air_v_check_young_and_wb/10, xa_air_v_check_p1_vars/7, xa_air_v_check_p1_call_ptrs/8, xa_air_v_poison_all/3, xa_air_v_add_ptr_dsts/2, xa_air_v_poison_ptr_dsts/2, xa_air_v_p1_mem_key/0, xa_air_v_p1_stores_ptr_p/3, xa_air_v_step_p1_insts/15, xa_air_v_p1_edge_params/6, xa_air_v_p1_prop_edges/9, xa_air_v_p1_prop_handlers/8, xa_air_v_p1_df_loop/10, xa_air_v_tailcall_safepoint_p/3, xa_air_v_p1_emit_blks/13, xa_air_v_hdr_kind_tag/1, xa_air_v_hdr_kind_valid_p/1, xa_air_v_hdr_kind_has_val_p/1, xa_air_v_hdr_kind_size_ok_p/2, xa_air_v_hdr_kind_priv_alloc_p/1, xa_air_v_hdr_kind_no_fill_p/1, xa_air_v_hdr_range_hits_val_p/4, xa_air_v_write_base_op/2, xa_air_v_seq_offs/3, xa_air_v_req_init_offsets/1, xa_air_v_check_req_offs/8, xa_air_v_emit_untagged_errs/7, xa_air_v_check_alloc_imm_args/9, xa_air_v_check_untagged_store/11, xa_air_v_step_alloc_insts/14, xa_air_v_alloc_merge_wmap_loop/4, xa_air_v_alloc_wmap_eq_p/2, xa_air_v_alloc_merge_one/2, xa_air_v_alloc_merge_loop/4, xa_air_v_alloc_eq_loop/3, xa_air_v_alloc_eq_p/3, xa_air_v_alloc_edge_params/4, xa_air_v_alloc_prop_edges/7, xa_air_v_alloc_df_loop/11, xa_air_v_alloc_exit_term_p/1, xa_air_v_alloc_emit_blks/13, xa_air_v_seed_ptr_params/3, xa_air_v_check_p1_and_alloc_ext/10, xa_air_v_check_p1_and_alloc/7, xa_air_v_var_consumed_p/4, xa_air_v_check_consumed_vars/9, xa_air_v_inc_use_vars/4, xa_air_v_count_uses_insts/6, xa_air_v_count_fn_uses/5, xa_air_v_step_consume_insts/14, xa_air_v_consume_edge_params/6, xa_air_v_consume_prop/8, xa_air_v_consume_prop_handlers/7, xa_air_v_consume_df_loop/8, xa_air_v_consume_emit_blks/11, xa_air_v_check_consume_uses/6, xa_air_v_check_consume/5, xa_air_m4a_check_tc_slots/2, xa_air_m4a_check_reject_all/3, xa_air_m4a_check_pass_all/3, xa_air_m4a_check_parse_reject/2, xa_air_m4a_errs_have_p/2, xa_air_m4a_check_reject_msg/3, xa_air_m4a_ptr_mem_errs/1, xa_air_m4a_neg_unpriv_cases/0, xa_air_m4a_neg_priv_cases_a/0, xa_air_m4a_neg_priv_cases_b/0, xa_air_m4a_neg_priv_cases/0, xa_air_m4a_bad_data_parse_cases/0, xa_air_m4a_r1_neg_cases_a/0, xa_air_m4a_r1_neg_cases_b/0, xa_air_m4a_r1_neg_cases/0, xa_air_m4a_r1_pos_cases/0, xa_air_m4a_ow_neg_cases/0, xa_air_m4a_ow_pos_cases/0, xa_air_m4a_priv_src/0, xa_air_m4a_priv_stage/1, xa_air_m4a_unpriv_stage/1, xa_air_m4a_priv_neg_stage/1, xa_air_m4a_data_stage/1, xa_air_m4a_r1_stage/1, xa_air_m4a_ow_stage/1, xa_air_m4a_mmio_stage/1, xa_air_m4a_tailcall_stage/1, xa_air_m4a_selftest/0]).
 
 %% Counts the number of active arena frames currently nested on a LIFO region stack.
 xa_air_v_stack_arena_depth(Rstk, Acc) ->
@@ -4957,7 +4957,101 @@ xa_air_m4a_mmio_stage(Errs) ->
     ],
     xa_air_m4a_check_reject_all(Bad, nil, xa_air_m4a_check_pass_all(Good, nil, Errs)).
 
-%% End-to-end M4a self-test covering privileged ops, round-trip printing, and negative privilege/P1/TC/data/entry cases.
+%% Tail calls hand the callee's results to the caller's caller unchanged, so a closure or `rt_b_*` target (tagged
+%% `val`s) and a direct or module-defined `tailcall.rt` callee must match the caller's return types: a raw `f64` return
+%% (the unboxed convention) or no results take neither a `ret-guard` nor a `val` result, while `val` callers, matching
+%% raw tail calls and the never-returning `rt_b_error` stay legal.
+xa_air_m4a_tailcall_stage(Errs) ->
+    Eff = "(attrs (effects read write alloc move hp trap div noreturn))",
+    GVal = ("(func g ((y val)) -> (val) " ++ Eff ++ " (block entry ((y val)) (ret y)))"),
+    GF64 = ("(func g ((y f64)) -> (f64) " ++ Eff ++ " (block entry ((y f64)) (ret y)))"),
+    RF64 = ("(func rt_raw_f64 ((y f64)) -> (f64) " ++ Eff ++ " (block entry ((y f64)) (ret y)))"),
+    RI64 = ("(func rt_raw_i64 ((y i64)) -> (i64) " ++ Eff ++ " (block entry ((y i64)) (ret y)))"),
+    RVal2 = ("(func rt_val2 ((y val)) -> (val val) " ++ Eff ++ " (block entry ((y val)) (ret y y)))"),
+    Fv = ("(func f ((c val) (x val)) -> (f64) " ++ Eff ++ " (block entry ((c val) (x val)) "),
+    Vv = ("(func f ((c val) (x val)) -> (val) " ++ Eff ++ " (block entry ((c val) (x val)) "),
+    V0 = ("(func f ((c val) (x val)) -> () " ++ Eff ++ " (block entry ((c val) (x val)) "),
+    Bad = [
+        [
+            "tcclo-guard-raw-f64-ret",
+            ("(air-module m " ++ Fv ++ "(tailcall.clo c x (attr ret-guard \"f64\") (attr pure t)))))"),
+            "tailcall.clo ret-guard requires single val return signature"
+        ],
+        [
+            "tcclo-raw-f64-ret",
+            ("(air-module m " ++ Fv ++ "(tailcall.clo c x (attr pure t)))))"),
+            "tailcall.clo requires an all-val caller return signature"
+        ],
+        [
+            "tcclo-void-ret",
+            ("(air-module m " ++ V0 ++ "(tailcall.clo c x (attr pure t)))))"),
+            "tailcall.clo requires an all-val caller return signature (the caller returns no values)"
+        ],
+        [
+            "tcrt-funcall-raw-f64-ret",
+            ("(air-module m " ++ Fv ++ "(tailcall.rt (sym rt_b_funcall) c x))))"),
+            "tailcall.rt to rt_b_funcall requires an all-val caller return signature"
+        ],
+        [
+            "tcrt-funcall-void-ret",
+            ("(air-module m " ++ V0 ++ "(tailcall.rt (sym rt_b_funcall) c x))))"),
+            "tailcall.rt to rt_b_funcall requires an all-val caller return signature (the caller returns no values)"
+        ],
+        [
+            "tcrt-apply-guard-raw-f64-ret",
+            ("(air-module m " ++ Fv ++ "(tailcall.rt (sym rt_b_apply) c x (attr ret-guard \"f64\")))))"),
+            "tailcall.rt ret-guard requires single val return signature"
+        ],
+        [
+            "tcrt-module-raw-f64-callee-val-ret",
+            ("(air-module m " ++ RF64 ++ " (func f ((x f64)) -> (val) " ++ Eff ++ " (block entry ((x f64)) (tailcall.rt (sym rt_raw_f64) x))))"),
+            "tailcall.rt to rt_raw_f64 ret #0 does not match caller return type"
+        ],
+        [
+            "tcrt-module-raw-i64-callee-f64-ret",
+            ("(air-module m " ++ RI64 ++ " (func f ((x i64)) -> (f64) " ++ Eff ++ " (block entry ((x i64)) (tailcall.rt (sym rt_raw_i64) x))))"),
+            "tailcall.rt to rt_raw_i64 ret #0 does not match caller return type"
+        ],
+        [
+            "tcrt-module-val2-callee-val-ret",
+            ("(air-module m " ++ RVal2 ++ " (func f ((x val)) -> (val) " ++ Eff ++ " (block entry ((x val)) (tailcall.rt (sym rt_val2) x))))"),
+            "tailcall.rt to rt_val2 return arity does not match caller"
+        ],
+        [
+            "tc-val-callee-raw-f64-ret",
+            ("(air-module m " ++ GVal ++ " " ++ Fv ++ "(tailcall (sym g) x))))"),
+            "tailcall to g ret #0 does not match caller return type"
+        ],
+        [
+            "tc-raw-f64-callee-val-ret",
+            ("(air-module m " ++ GF64 ++ " (func f ((x f64)) -> (val) " ++ Eff ++ " (block entry ((x f64)) (tailcall (sym g) x))))"),
+            "tailcall to g ret #0 does not match caller return type"
+        ]
+    ],
+    Good = [
+        [
+            "tcclo-guard-val-ret",
+            ("(air-module m " ++ Vv ++ "(tailcall.clo c x (attr ret-guard \"f64\") (attr pure t)))))")
+        ],
+        ["tcrt-funcall-val-ret", ("(air-module m " ++ Vv ++ "(tailcall.rt (sym rt_b_funcall) c x))))")],
+        ["tcrt-error-void-ret", ("(air-module m " ++ V0 ++ "(tailcall.rt (sym rt_b_error) c x))))")],
+        [
+            "tcrt-module-raw-f64-callee-raw-f64-ret",
+            ("(air-module m " ++ RF64 ++ " (func f ((x f64)) -> (f64) " ++ Eff ++ " (block entry ((x f64)) (tailcall.rt (sym rt_raw_f64) x))))")
+        ],
+        [
+            "tcrt-module-val-callee-val2-ret",
+            ("(air-module m " ++ GVal ++ " (func f ((x val)) -> (val val) " ++ Eff ++ " (block entry ((x val)) (tailcall.rt (sym g) x))))")
+        ],
+        [
+            "tc-raw-f64-callee-raw-f64-ret",
+            ("(air-module m " ++ GF64 ++ " (func f ((x f64)) -> (f64) " ++ Eff ++ " (block entry ((x f64)) (tailcall (sym g) x))))")
+        ]
+    ],
+    xa_air_m4a_check_pass_all(Good, nil, xa_air_m4a_check_reject_msg(Bad, nil, Errs)).
+
+%% End-to-end M4a self-test covering privileged ops, round-trip printing, negative privilege/P1/TC/data/entry cases
+%% and tail-call return signatures.
 xa_air_m4a_selftest() ->
     E0 = xa_air_m4a_check_tc_slots(
         [
@@ -4981,7 +5075,7 @@ xa_air_m4a_selftest() ->
         nil
     ),
     E8 = xa_air_m4a_ow_stage(xa_air_m4a_r1_stage(xa_air_m4a_data_stage(xa_air_m4a_priv_neg_stage(xa_air_m4a_unpriv_stage(xa_air_m4a_priv_stage(E0)))))),
-    E9 = xa_air_m4a_mmio_stage(E8),
+    E9 = xa_air_m4a_tailcall_stage(xa_air_m4a_mmio_stage(E8)),
     case (E9 =:= nil orelse E9 =:= []) of
         true -> [true, "xa-air-m4a-selftest"];
         false -> [nil, "xa-air-m4a-selftest", lists:reverse(E9)]

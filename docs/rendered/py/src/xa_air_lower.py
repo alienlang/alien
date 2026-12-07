@@ -3814,12 +3814,15 @@ def xa_air_l_apply_retguards_loop(rvars, rguards, st, acc):
 
 # Classify the current function's tail-call return guard for `rt_tail_guard`: nil (var-results, direct tailcall),
 # `"any"` (MV truncation only), `"<kind>"` (primitive type guard + truncation, which `(pid M)` normalizes into),
-# or `'unsupported` (struct/ADT/`pvec`/tuple/union/MV, all composite checks that need a full post-call guard).
+# or `'unsupported` (struct/ADT/`pvec`/tuple/union/MV, all composite checks that need a full post-call guard, and
+# any raw `f64` return, whose caller reads an FP register that no tagged-`val` tail callee writes).
 def xa_air_l_tail_retguard_kind(st):
     rcnt = xa_air_l_st_retcnt(st)
     rguards = xa_air_l_st_retguards(st)
     if ((rcnt < 0) and (rguards is None)):
         return None
+    elif al_equal(xa_air_l_rcc_cur_rty(st), "f64"):
+        return sym("unsupported")
     elif al_num_eq(rcnt, 1):
         if (rguards is None):
             return "any"

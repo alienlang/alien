@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 69 fns, 0 structs | 23 effectful]
+// [Alien pure view (rust) | 72 fns, 0 structs | 23 effectful]
 // effects: spawn=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -935,6 +935,137 @@ fn xav_air_mir_pos_group_06() -> Vec<Val> {
     ]
 }
 
+/// Positive group 07: AIR tail calls the result-typing rules keep accepting (paired with negatives 756-766): a guarded or
+/// tagged-val tail call from a val caller, a module-defined tailcall.rt callee returning the caller's raw type or fewer
+/// vals, and the never-returning rt_b_error from a function with no results.
+// local
+fn xav_air_mir_pos_group_07() -> Vec<Val> {
+    vec![
+        cons(
+            "air-pos-tcclo-guard-val-ret",
+            vec![
+                sym("air-module"),
+                sym("m"),
+                vec![
+                    sym("func"),
+                    sym("f"),
+                    vec![vec![sym("c"), sym("val")], vec![sym("x"), sym("val")]],
+                    sym("->"),
+                    vec![sym("val")],
+                    vec![
+                        sym("block"),
+                        sym("entry"),
+                        vec![vec![sym("c"), sym("val")], vec![sym("x"), sym("val")]],
+                        vec![
+                            sym("tailcall.clo"),
+                            sym("c"),
+                            sym("x"),
+                            vec![sym("attr"), sym("ret-guard"), "f64"],
+                            vec![sym("attr"), sym("pure"), true]
+                        ]
+                    ]
+                ]
+            ]
+        ),
+        cons(
+            "air-pos-tcrt-funcall-val-ret",
+            vec![
+                sym("air-module"),
+                sym("m"),
+                vec![
+                    sym("func"),
+                    sym("f"),
+                    vec![vec![sym("c"), sym("val")], vec![sym("x"), sym("val")]],
+                    sym("->"),
+                    vec![sym("val")],
+                    vec![
+                        sym("block"),
+                        sym("entry"),
+                        vec![vec![sym("c"), sym("val")], vec![sym("x"), sym("val")]],
+                        vec![sym("tailcall.rt"), vec![sym("sym"), sym("rt_b_funcall")], sym("c"), sym("x")]
+                    ]
+                ]
+            ]
+        ),
+        cons(
+            "air-pos-tcrt-module-raw-f64-callee-raw-f64-ret",
+            vec![
+                sym("air-module"),
+                sym("m"),
+                vec![
+                    sym("func"),
+                    sym("rt_raw_f64"),
+                    vec![vec![sym("y"), sym("f64")]],
+                    sym("->"),
+                    vec![sym("f64")],
+                    vec![sym("block"), sym("entry"), vec![vec![sym("y"), sym("f64")]], vec![sym("ret"), sym("y")]]
+                ],
+                vec![
+                    sym("func"),
+                    sym("f"),
+                    vec![vec![sym("x"), sym("f64")]],
+                    sym("->"),
+                    vec![sym("f64")],
+                    vec![
+                        sym("block"),
+                        sym("entry"),
+                        vec![vec![sym("x"), sym("f64")]],
+                        vec![sym("tailcall.rt"), vec![sym("sym"), sym("rt_raw_f64")], sym("x")]
+                    ]
+                ]
+            ]
+        ),
+        cons(
+            "air-pos-tcrt-module-val-callee-val2-ret",
+            vec![
+                sym("air-module"),
+                sym("m"),
+                vec![
+                    sym("func"),
+                    sym("g"),
+                    vec![vec![sym("y"), sym("val")]],
+                    sym("->"),
+                    vec![sym("val")],
+                    vec![sym("block"), sym("entry"), vec![vec![sym("y"), sym("val")]], vec![sym("ret"), sym("y")]]
+                ],
+                vec![
+                    sym("func"),
+                    sym("f"),
+                    vec![vec![sym("x"), sym("val")]],
+                    sym("->"),
+                    vec![sym("val"), sym("val")],
+                    vec![
+                        sym("block"),
+                        sym("entry"),
+                        vec![vec![sym("x"), sym("val")]],
+                        vec![sym("tailcall.rt"), vec![sym("sym"), sym("g")], sym("x")]
+                    ]
+                ]
+            ]
+        ),
+        cons(
+            "air-pos-tcrt-error-void-ret",
+            vec![
+                sym("air-module"),
+                sym("m"),
+                vec![
+                    sym("func"),
+                    sym("f"),
+                    vec![vec![sym("c"), sym("val")], vec![sym("x"), sym("val")]],
+                    sym("->"),
+                    None,
+                    vec![
+                        sym("block"),
+                        sym("entry"),
+                        vec![vec![sym("c"), sym("val")], vec![sym("x"), sym("val")]],
+                        vec![sym("tailcall.rt"), vec![sym("sym"), sym("rt_b_error")], sym("c"), sym("x")]
+                    ]
+                ]
+            ]
+        )
+    ]
+}
+
 /// Hand-written MIR shapes of compiler output that earlier verifiers falsely rejected (opus-4 R13 `alien-ir-verify
 /// --file` triage), each paired with the negative mutants named in its comment so the suite pins both sides.
 pub fn xav_air_mir_positive_tests() -> Val {
@@ -945,7 +1076,8 @@ pub fn xav_air_mir_positive_tests() -> Val {
             xav_air_mir_pos_group_03(),
             xav_air_mir_pos_group_04(),
             xav_air_mir_pos_group_05(),
-            xav_air_mir_pos_group_06()
+            xav_air_mir_pos_group_06(),
+            xav_air_mir_pos_group_07()
         ],
         None
     )
@@ -4376,6 +4508,57 @@ fn xav_air_neg_expected_group_12() -> XaiStrPairList {
     ]
 }
 
+/// Expected rejection reasons of negative group 45 (tail-call result typing).
+// local
+fn xav_air_neg_expected_group_13() -> XaiStrPairList {
+    vec![
+        cons(
+            "air-neg-tcclo-guard-raw-f64-ret",
+            "f/entry: tailcall.clo ret-guard requires single val return signature"
+        ),
+        cons(
+            "air-neg-tcclo-raw-f64-ret",
+            "f/entry: tailcall.clo requires an all-val caller return signature"
+        ),
+        cons(
+            "air-neg-tcrt-funcall-raw-f64-ret",
+            "f/entry: tailcall.rt to rt_b_funcall requires an all-val caller return signature"
+        ),
+        cons(
+            "air-neg-tcrt-apply-guard-raw-f64-ret",
+            "f/entry: tailcall.rt ret-guard requires single val return signature"
+        ),
+        cons(
+            "air-neg-tc-val-callee-raw-f64-ret",
+            "f/entry: tailcall to g return types do not match the caller's result types"
+        ),
+        cons(
+            "air-neg-tc-raw-f64-callee-val-ret",
+            "f/entry: tailcall to g return types do not match the caller's result types"
+        ),
+        cons(
+            "air-neg-tcrt-module-raw-f64-callee-val-ret",
+            "f/entry: tailcall.rt to rt_raw_f64 return types do not match the caller's result types"
+        ),
+        cons(
+            "air-neg-tcrt-module-raw-i64-callee-f64-ret",
+            "f/entry: tailcall.rt to rt_raw_i64 return types do not match the caller's result types"
+        ),
+        cons(
+            "air-neg-tcrt-module-val2-callee-val-ret",
+            "f/entry: tailcall.rt to rt_val2 return types do not match the caller's result types"
+        ),
+        cons(
+            "air-neg-tcclo-void-ret",
+            "f/entry: tailcall.clo requires an all-val caller return signature (the caller returns no values)"
+        ),
+        cons(
+            "air-neg-tcrt-funcall-void-ret",
+            "f/entry: tailcall.rt to rt_b_funcall requires an all-val caller return signature (the caller returns no values)"
+        )
+    ]
+}
+
 /// Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
 /// case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.
 pub fn xav_air_neg_expected() -> XaiStrPairList {
@@ -4392,7 +4575,8 @@ pub fn xav_air_neg_expected() -> XaiStrPairList {
             xav_air_neg_expected_group_09(),
             xav_air_neg_expected_group_10(),
             xav_air_neg_expected_group_11(),
-            xav_air_neg_expected_group_12()
+            xav_air_neg_expected_group_12(),
+            xav_air_neg_expected_group_13()
         ],
         None
     )
@@ -4532,6 +4716,12 @@ pub fn xav_air_cr_loop_path() -> String {
 /// Regression source for R63 MED-1: arena catch-handler paths that spill delivered values in rax must verify clean.
 pub fn xav_air_arena_hnd_path() -> String {
     "tests/regress/w9_arena_handler_def_gc64k.aln"
+}
+
+/// Regression source shared with the runtime corpus: `def-` helpers returning a raw `f64` that end in closure,
+/// `funcall`, `apply` and `dyn` calls (each a call, a return check and an unbox before `ret`, never a tail jump).
+pub fn xav_air_tcclo_path() -> String {
+    "tests/regress/r16_air_tailcall_unboxed_clo.aln"
 }
 
 /// Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression.
@@ -5008,7 +5198,8 @@ pub fn xav_air_reg3_tags() -> XaiStrList {
         "reg_tri",
         "reg_bits",
         "reg_cr_loop",
-        "reg_arena_hnd"
+        "reg_arena_hnd",
+        "reg_tcclo"
     ]
 }
 
@@ -5469,9 +5660,9 @@ pub fn xav_run_sh_units_rt_loop(cases: Val, comp: String, rt_tbls: Vec<Val>, cnt
     }
 }
 
-/// Self-test driver: run the AIR/MIR positive targets (5x2 + 5x `-O2` + the N-22/R3/mul-fx/word-fx/tri/bits/tailfall
-/// regressions), the AIR fault-injection negative tests, the xa-gcd-run unit checks, the stub-hoist pass units, and the
-/// encoder cross-check in parallel LPT order.
+/// Self-test driver: run the AIR/MIR positive targets (5x2 + 5x `-O2` + the N-22/R3/mul-fx/word-fx/tri/bits/tail-clo/
+/// tailfall regressions), the AIR fault-injection negative tests, the xa-gcd-run unit checks, the stub-hoist pass units,
+/// and the encoder cross-check in parallel LPT order.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xav_run_self_test(comp: String, td: String, verbose: Val, jobs: i64) -> Val {
     let rt_tbls = xav_make_rt_tables();
@@ -5555,6 +5746,9 @@ pub fn xav_run_self_test(comp: String, td: String, verbose: Val, jobs: i64) -> V
         vec![sym("air"), "air:reg_arena_hnd:air", xav_air_arena_hnd_path(), "reg_arena_hnd_air", None],
         vec![sym("air"), "air:reg_arena_hnd:m4b", xav_air_arena_hnd_path(), "reg_arena_hnd_m4b", true],
         vec![sym("air-o2"), "air:reg_arena_hnd:o2", xav_air_arena_hnd_path(), "reg_arena_hnd_air_o2"],
+        vec![sym("air"), "air:reg_tcclo:air", xav_air_tcclo_path(), "reg_tcclo_air", None],
+        vec![sym("air"), "air:reg_tcclo:m4b", xav_air_tcclo_path(), "reg_tcclo_m4b", true],
+        vec![sym("air-o2"), "air:reg_tcclo:o2", xav_air_tcclo_path(), "reg_tcclo_air_o2"],
         vec![sym("air"), "air:funcall_mv:air", xav_air_funcall_mv_path(), "funcall_mv_air", None],
         vec![sym("air"), "air:funcall_mv:m4b", xav_air_funcall_mv_path(), "funcall_mv_m4b", true],
         vec![sym("air-o2"), "air:funcall_mv:o2", xav_air_funcall_mv_path(), "funcall_mv_air_o2"],
