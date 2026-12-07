@@ -1,0 +1,386 @@
+;;; tests/mvc/mvc_p6_perf_test.aln -- Regression tests for AlienMVC Phase 6 performance fast paths.
+;;; Verifies SWAR HTML/attr/ID/URL escaping boundaries & UTF-8, flat defview & chunked SafeHtml parity,
+;;; Reader ReadCache MVCC invalidation on write/update/delete, Writer strict-FIFO group commit + rollback
+;;; isolation, RevokeWm empty-fast-path fail-closed revocation, H1 keep-alive head reuse & smuggling guards,
+;;; bitmask singleton header checking, and sharded DrainCoord admission.
+(import result :as res)
+(import acr_net :as net)
+(import exp.db.store :as db)
+(import exp.db.types :as dbt)
+(import exp.mvc.app :as app)
+(import exp.mvc.changeset :as chg)
+(import exp.mvc.controller :as ctl)
+(import exp.mvc.core :as core)
+(import exp.mvc.migrate :as mig)
+(import exp.mvc.model :as mdl)
+(import exp.mvc.params :as params)
+(import exp.mvc.repo_fast :as rf)
+(import exp.mvc.router :as rt)
+(import exp.mvc.types :as mvc)
+(import exp.mvc.view :as v)
+(import exp.web.html :as html)
+(import exp.web.html_escape :as esc)
+(import exp.web.proxy :as proxy)
+(import exp.web.server :as srv)
+(import exp.web.types :as wt)
+
+(mdl/defmodel P6Item
+  (:table-id 20)
+  (:pk id i64 :auto t :expose t)
+  (:col code str :permit (create update) :expose t :validate ((required) (length 1 64)))
+  (:col label str :permit (create update) :expose t :validate ((required) (length 1 128)))
+  (:unique-index code))
+
+(mig/defmigration m-p6-init (:version 1) (:schema-key "p6-test:v1")
+  (:up (lambda ((tx db/DbTxn)) -> (res/Result db/DbTxn dbt/DbErr)
+         (db/db-txn-create-table tx (p6item-schema)))))
+
+;; Fail immediately with a clear diagnostic when a check does not hold.
+(def- chk ((name str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL mvc_p6_perf_test: " name))))
+
+;; Reference byte-by-byte HTML text escaper for differential verification of SWAR boundaries.
+(def- ref-esc-text-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((b (byte s i)))
+      (ref-esc-text-loop s (fx+ i 1) n
+        (case b
+          (38 (strbuf-push-str! sb "&amp;"))
+          (60 (strbuf-push-str! sb "&lt;"))
+          (62 (strbuf-push-str! sb "&gt;"))
+          (34 (strbuf-push-str! sb "&quot;"))
+          (39 (strbuf-push-str! sb "&#x27;"))
+          (else (strbuf-push-byte! sb b)))))))
+
+;; Reference HTML text escape.
+(def- ref-esc-text ((s str)) -> str (ref-esc-text-loop s 0 (len s) (strbuf-new (len s))))
+
+;; Verify SWAR HTML text, attribute, user-ID, and URL escapers across boundaries, "#" false positives, UTF-8 and CTLs.
+(def- test-swar-escaping () -> bool
+  (let* ((cases (list "" "a" "123456" "1234567" "12345678" "1234567890123" "12345678901234"
+                  "012345678901234567890" "0123456789012345678901"
+                  "#hash#only#0123456789#" "a#b#c<d>e&f\"g'h"
+                  "<script>alert(1)</script>" "caf\xc3\xa9 \xe2\x82\xac \xf0\x9f\x9a\x80 <ok> & 'q'"
+                  "aaaaaa<" "aaaaa<a" "aaaa<aa" "aaa<aaa" "aa<aaaa" "a<aaaaa" "<aaaaaa"
+                  "0123456789abcdef&\"'<>#tail"))
+         (ok-text (check-esc-cases cases))
+         (ctl-s (cat "ab" (bytes-byte 0) (bytes-byte 9) (bytes-byte 31) "cd" (bytes-byte 127) "<x>&\"'"))
+         (uid-fast (strbuf-to-str (esc/strbuf-push-user-id! (strbuf-new 32) ctl-s)))
+         (uid-ref (html/html-escape-attr (html/html-sanitize-user-id ctl-s)))
+         (u-ok1 (strbuf-to-str (html/strbuf-push-safe-url! (strbuf-new 32) "/posts/42")))
+         (u-ok2 (strbuf-to-str (html/strbuf-push-safe-url! (strbuf-new 64) "https://example.org/p?a=1&b=<2>")))
+         (u-bad1 (strbuf-to-str (html/strbuf-push-safe-url! (strbuf-new 32) "//evil.test/x")))
+         (u-bad2 (strbuf-to-str (html/strbuf-push-safe-url! (strbuf-new 32) "/a\\b")))
+         (u-bad3 (strbuf-to-str (html/strbuf-push-safe-url! (strbuf-new 32) "java\tscript:alert(1)"))))
+    (and
+      (chk "swar-text-parity" ok-text)
+      (chk "swar-user-id-parity" (equal uid-fast uid-ref))
+      (chk "swar-user-id-prefix" (equal uid-fast "u-abcd&lt;x&gt;&amp;&quot;&#x27;"))
+      (chk "swar-url-local" (equal u-ok1 "/posts/42"))
+      (chk "swar-url-https-escaped" (equal u-ok2 "https://example.org/p?a=1&amp;b=&lt;2&gt;"))
+      (chk "swar-url-block-proto-rel" (equal u-bad1 "#blocked-url"))
+      (chk "swar-url-block-backslash" (equal u-bad2 "#blocked-url"))
+      (chk "swar-url-block-js-ctl" (equal u-bad3 "#blocked-url")))))
+
+;; Check SWAR text escaping matches reference byte-for-byte on every case in xs.
+(def- check-esc-cases ((xs (list str))) -> bool
+  (if (null xs) t
+    (let* ((s (car xs))
+           (got (strbuf-to-str (html/strbuf-push-html-text! (strbuf-new (len s)) s)))
+           (got2 (html/html-escape-text s))
+           (want (ref-esc-text s)))
+      (and (equal got want) (equal got2 want) (check-esc-cases (cdr xs))))))
+
+(v/deflayout p6-layout ((title str))
+  (:doctype)
+  (:html :lang "en" (:head (:title title)) (:body (:main (:h1 title) (:yield)))))
+
+(v/defview p6-big-view ((xs (list i64)) (flag bool))
+  (:section :class "big"
+    (:when flag (:p "const-only-branch"))
+    (:if flag (:span "yes") (:span "no"))
+    (:ul
+      (:for (n i64) xs
+        (:li :id (cat "item-" (str n))
+          (:a :href (cat "/item/" (str n)) "Item #" (:int n) " <ok>"))))))
+
+(v/defview p6-let-capture ((x str))
+  (:div (:p x) (:let ((x "inner")) (:p x)) (:p x)))
+
+(v/defview p6-letstar-capture ((x str))
+  (:div (:p x) (:let* ((y (cat x "-1")) (x (cat y "-2"))) (:p x)) (:p x)))
+
+(v/defview p6-for-capture ((x str) (xs (list str)))
+  (:div (:p x) (:for (x str) xs (:p x) (:let ((x "inner")) (:p x))) (:p x)))
+
+(v/defview p6-when14 ((f bool) (a str))
+  (:div
+    (:when f (:p a))
+    (:when (not f) (:p "n2"))
+    (:when f (:p "y3"))
+    (:when (not f) (:p "n4"))
+    (:when f (:p "y5"))
+    (:when (not f) (:p "n6"))
+    (:when f (:p "y7"))
+    (:when (not f) (:p "n8"))
+    (:when f (:p "y9"))
+    (:when (not f) (:p "n10"))
+    (:when f (:p "y11"))
+    (:when (not f) (:p "n12"))
+    (:when f (:p "y13"))
+    (:when (not f) (:p "n14"))))
+
+;; Build list 1..n in ascending order.
+(def- range-list ((i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx> i n) (reverse acc) (range-list (fx+ i 1) n (cons i acc))))
+
+;; Verify flat defview, multi-chunk SafeHtml layout embed, byte-len/chunks-list parity, capture immunity,
+;; linear compile time on 14 sequential :when clauses, and malformed fail-closed.
+(def- test-flat-view-and-chunks () -> bool
+  (let* ((nums (range-list 1 120 nil))
+         (inner (p6-big-view nums t))
+         (page (p6-layout "Title <1>" inner))
+         (bs (html/safehtml-bytes page))
+         (blen (html/safehtml-byte-len page))
+         (cl (html/safehtml-chunks-list page))
+         (rejoined (bytes-concat cl))
+         (part-sb (strbuf-to-str (html/safehtml-push-part! (strbuf-new blen) page 0)))
+         (frag-ok (match (html/safehtml-to-fragment inner) ((res/Ok f) (equal (html/safehtml-fragment-bytes f) (html/safehtml-bytes inner))) (_ nil)))
+         (off-page (html/safehtml-bytes (p6-big-view (list -7 0 42) nil)))
+         (bad-flat (html/safehtml-bytes (html/html-dx-render-flat "t#" nil nil nil 256)))
+         (cap-let (html/safehtml-bytes (p6-let-capture "outer")))
+         (cap-letstar (html/safehtml-bytes (p6-letstar-capture "outer")))
+         (cap-for (html/safehtml-bytes (p6-for-capture "outer" (list "a" "b"))))
+         (w14-on (html/safehtml-bytes (p6-when14 t "ok")))
+         (w14-off (html/safehtml-bytes (p6-when14 nil "ok"))))
+    (and
+      (chk "chunked-page-gt-4k" (fx> blen 4096))
+      (chk "chunked-len-exact" (fx= blen (len bs)))
+      (chk "chunked-rejoin-exact" (equal rejoined bs))
+      (chk "chunked-push-part-exact" (equal part-sb bs))
+      (chk "chunked-fragment-parity" frag-ok)
+      (chk "flat-const-branch-on" (fx>= (string-find bs "<p>const-only-branch</p><span>yes</span>" 0) 0))
+      (chk "flat-const-branch-off" (and (fx< (string-find off-page "const-only-branch" 0) 0)
+                                        (fx>= (string-find off-page "<span>no</span>" 0) 0)
+                                        (fx>= (string-find off-page "Item #-7 &lt;ok&gt;" 0) 0)))
+      (chk "flat-malformed-empty" (equal bad-flat ""))
+      (chk "flat-let-no-capture" (equal cap-let "<div><p>outer</p><p>inner</p><p>outer</p></div>"))
+      (chk "flat-letstar-no-capture" (equal cap-letstar "<div><p>outer</p><p>outer-1-2</p><p>outer</p></div>"))
+      (chk "flat-for-no-capture" (equal cap-for "<div><p>outer</p><p>a</p><p>inner</p><p>b</p><p>inner</p><p>outer</p></div>"))
+      (chk "flat-when14-true" (equal w14-on "<div><p>ok</p><p>y3</p><p>y5</p><p>y7</p><p>y9</p><p>y11</p><p>y13</p></div>"))
+      (chk "flat-when14-false" (equal w14-off "<div><p>n2</p><p>n4</p><p>n6</p><p>n8</p><p>n10</p><p>n12</p><p>n14</p></div>")))))
+
+;; Verify ReadCache key collision resistance, tx-id invalidation, and entry/byte bounds.
+(def- test-read-cache-pure () -> bool
+  (let* ((k1 (rf/read-cache-key-index-eq 10 "a:b" (dbt/DbText "c") 10))
+         (k2 (rf/read-cache-key-index-eq 10 "a" (dbt/DbText "b:c") 10))
+         (c0 (rf/read-cache-empty 5))
+         (c1 (rf/read-cache-put c0 5 k1 (list "chunk1") 6))
+         (hit5 (rf/read-cache-get c1 5 k1))
+         (miss6 (rf/read-cache-get c1 6 k1))
+         (c2 (rf/read-cache-reset c1 6))
+         (miss-rst (rf/read-cache-get c2 6 k1))
+         (c-big (rf/read-cache-put c0 5 "big" (list "x") 40000)))
+    (and
+      (chk "cache-keys-no-collision" (not (equal k1 k2)))
+      (chk "cache-hit-same-tx" (and (not (null hit5)) (equal (car hit5) "chunk1")))
+      (chk "cache-miss-newer-tx" (null miss6))
+      (chk "cache-reset-clears" (null miss-rst))
+      (chk "cache-rejects-oversized" (null (rf/read-cache-get c-big 5 "big"))))))
+
+;; Verify H1 keep-alive head reuse, smuggling rejection, singleton header bitmask, and fast header name fallback.
+(def- test-h1-reuse-and-headers () -> bool
+  (let* ((h1 "GET /posts HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nConnection: keep-alive\r\n\r\n")
+         (h2 "GET /other HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nConnection: keep-alive\r\n\r\n")
+         (smug "POST /posts HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n")
+         (p1 (match (srv/web-parse-h1-request-reuse h1 (fx- (len h1) 4) "" nil) ((res/Ok h) h) (_ (error "p1"))))
+         (p1-re (match (srv/web-parse-h1-request-reuse h1 (fx- (len h1) 4) (sub h1 0 (fx- (len h1) 4)) p1) ((res/Ok h) h) (_ (error "p1-re"))))
+         (p2 (match (srv/web-parse-h1-request-reuse h2 (fx- (len h2) 4) (sub h1 0 (fx- (len h1) 4)) p1) ((res/Ok h) h) (_ (error "p2"))))
+         (p-smug (srv/web-parse-h1-request-reuse smug (fx- (len smug) 4) (sub h1 0 (fx- (len h1) 4)) p1))
+         (dup-req (wt/make-webreq (wt/ProtoH1) "POST" "/posts" "" "127.0.0.1:8080"
+                    (list (cons "Host" "127.0.0.1:8080") (cons "X-CSRF-Token" "a") (cons "x-csrf-token" "b"))
+                    #() (wt/ReqEmpty) "" "" 0 ""))
+         (ok-req (wt/make-webreq (wt/ProtoH1) "GET" "/" "" "127.0.0.1:8080"
+                   (list (cons "host" "127.0.0.1:8080") (cons "cookie" "a=1") (cons "cookie" "b=2"))
+                   #() (wt/ReqEmpty) "" "" 0 ""))
+         (resp-len13 (wt/resp-with-header (wt/resp-text 200 "ok") "Accept-Ranges" "bytes"))
+         (resp-bad (wt/resp-with-header (wt/resp-text 200 "ok") "Bad Header" "x")))
+    (and
+      (chk "h1-reuse-eq" (eq p1 p1-re))
+      (chk "h1-diff-reparses" (equal (srv/h1head-path p2) "/other"))
+      (chk "h1-smug-rejected" (match p-smug ((res/Err 400) t) (_ nil)))
+      (chk "params-dup-singleton-rejected" (match (params/params-check-headers dup-req) ((res/Err _) t) (_ nil)))
+      (chk "params-multi-cookie-ok" (match (params/params-check-headers ok-req) ((res/Ok t) t) (_ nil)))
+      (chk "h1-parts-accept-ranges-ok" (match (srv/web-serialize-h1-parts resp-len13 nil t) ((res/Ok _) t) (_ nil)))
+      (chk "h1-parts-bad-header-err" (match (srv/web-serialize-h1-parts resp-bad nil t) ((res/Err _) t) (_ nil))))))
+
+;; Spawn n concurrent workers inserting P6Item rows (one with a duplicate code to test rollback isolation).
+(def- spawn-group-writers ((repo mdl/MvcRepo) (i i64) (n i64) (done (pid i64))) -> bool (!io !actors)
+  (if (fx> i n) t
+    (progn
+      (spawn (lambda () -> bool
+        (let* ((code (if (fx= i 10) "dup-code" (cat "c-" (str i))))
+               (raw (core/rawparams-from-pairs (list (cons "code" code) (cons "label" (cat "lbl-" (str i))))))
+               (r (match (p6item-permit-create raw)
+                    ((res/Ok p) (match (p6item-create! repo (p6item-changeset-create p)) ((res/Ok x) (p6item-id x)) (_ -1)))
+                    (_ -2))))
+          (send done r) t)) nil)
+      (spawn-group-writers repo (fx+ i 1) n done))))
+
+;; Collect n integer results into (ok-count . err-count).
+(def- collect-results ((n i64) (ok i64) (errs i64)) -> (pair i64 i64) !actors
+  (if (fx<= n 0) (cons ok errs)
+    (recv-match
+      (v (if (fx> v 0) (collect-results (fx- n 1) (fx+ ok 1) errs)
+           (collect-results (fx- n 1) ok (fx+ errs 1)))))))
+
+;; Verify live MvcRepo Reader cache invalidation on create/update/delete, 32-writer group commit + rollback isolation,
+;; and RevokeWm empty-fast-path transitioning fail-closed upon SID revocation.
+(def- test-repo-cache-group-revoke () -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((ddb0 (match (mig/disk-db-create "" "p6repo" (mig/DurableMemory) 100000) ((res/Ok d) d) (_ (error "ddb"))))
+         (ddb (car (mig/migrate-up! ddb0 (list (m-p6-init)) 1700000000)))
+         (repo (match (mdl/mvc-repo-start ddb (list (p6item-table-meta)) 4 nil) ((res/Ok r) r) (_ (error "repo"))))
+         ;; 1. Seed one item with code "dup-code" and warm Reader caches.
+         (p0 (match (p6item-permit-create (core/rawparams-from-pairs (list (cons "code" "dup-code") (cons "label" "v1"))))
+               ((res/Ok x) x) (_ (error "p0"))))
+         (it1 (match (p6item-create! repo (p6item-changeset-create p0)) ((res/Ok x) x) (_ (error "it1"))))
+         (l1 (match (p6item-paginate-after repo 0 50) ((res/Ok x) x) (_ nil)))
+         (l1b (match (p6item-paginate-after repo 0 50) ((res/Ok x) x) (_ nil)))
+         ;; 2. Update item and verify Reader cache invalidates immediately on read-your-writes.
+         (up-p (match (p6item-permit-update (core/rawparams-from-pairs (list (cons "label" "v2")))) ((res/Ok x) x) (_ (error "up"))))
+         (up-r (match (p6item-update-tx! repo (p6item-id it1) (p6item-changeset-update it1 up-p)) ((res/Ok x) x) (_ (error "upr"))))
+         (found-v2 (match (p6item-find-at repo (p6item-id it1) (cdr up-r)) ((res/Ok x) (p6item-label x)) (_ "")))
+         ;; 3. RevokeWm empty fast path for uid=0 returns Validation("invalid uid"), then after revoke returns Conflict!
+         (pre-rev (mdl/repo-check-session-auth repo 0 0 "sid-test-revoke" 1700000100))
+         (_rev (mdl/repo-revoke-sid! repo 0 "sid-test-revoke" 1700003600))
+         (post-rev (mdl/repo-check-session-auth repo 0 0 "sid-test-revoke" 1700000100))
+         ;; 4. Concurrent 32-writer group commit with 1 intentional unique-code conflict (i=10 uses "dup-code").
+         ((me (pid i64)) (self))
+         (_sp (spawn-group-writers repo 1 32 me))
+         (gr (collect-results 32 0 0))
+         (cnt (match (p6item-count repo) ((res/Ok n) n) (_ -1)))
+         ;; 5. Delete item 1 and confirm cache reflects deletion.
+         (del-ok (match (p6item-destroy! repo (p6item-id it1) 2) ((res/Ok b) b) (_ nil)))
+         (_wait (recv-match ((:after 20) t)))
+         (cnt-after (match (p6item-count repo) ((res/Ok n) n) (_ -1)))
+         (_stop (mdl/mvc-repo-stop repo)))
+    (and
+      (chk "cache-warm-len-1" (and (fx= (len l1) 1) (fx= (len l1b) 1)))
+      (chk "cache-invalidated-on-update" (equal found-v2 "v2"))
+      (chk "revoke-empty-fastpath-validation" (match pre-rev ((res/Err (core/RepoErrValidation _)) t) (_ nil)))
+      (chk "revoke-fail-closed-conflict" (match post-rev ((res/Err (core/RepoErrConflict _)) t) (_ nil)))
+      (chk "group-commit-31-ok-1-conflict" (and (fx= (car gr) 31) (fx= (cdr gr) 1)))
+      (chk "group-commit-total-32-rows" (fx= cnt 32))
+      (chk "delete-ok-and-invalidates" (and del-ok (fx= cnt-after 31))))))
+
+;; Unlink all files inside temp directory dir.
+(def- clean-dir-files ((dir str) (names (? (list str)))) -> bool !fs
+  (if (null names) t
+    (let ((nm (car names)))
+      (if (or (equal nm ".") (equal nm ".."))
+        (clean-dir-files dir (cdr names))
+        (progn (sys-unlink (cat dir "/" nm)) (clean-dir-files dir (cdr names)))))))
+
+;; Spawn n concurrent workers creating P6Item rows on disk; worker bad-idx injects a NUL byte in label (WAL reject).
+(def- spawn-disk-writers ((repo mdl/MvcRepo) (prefix str) (i i64) (n i64) (bad-idx i64) (done (pid (pair i64 i64))))
+    -> bool (!io !actors)
+  (if (fx> i n) t
+    (progn
+      (spawn (lambda () -> bool
+        (let* ((lbl (if (fx= i bad-idx) (cat "bad" (bytes-byte 0) "nul") (cat "ok-" prefix "-" (str i))))
+               (raw (core/rawparams-from-pairs (list (cons "code" (cat prefix "-" (str i))) (cons "label" lbl))))
+               (r (match (p6item-permit-create raw)
+                    ((res/Ok p)
+                     (match (p6item-create-tx! repo (p6item-changeset-create p))
+                       ((res/Ok pr) (cons (p6item-id (car pr)) (cdr pr)))
+                       (_ (cons -1 0))))
+                    (_ (cons -2 0)))))
+          (send done r) t)) nil)
+      (spawn-disk-writers repo prefix (fx+ i 1) n bad-idx done))))
+
+;; Collect n (id . tx-id) replies into (ok-cnt err-cnt distinct-txs).
+(def- collect-tx-results ((n i64) (ok i64) (errs i64) (txs (map i64 bool)))
+    -> (tuple i64 i64 i64) !actors
+  (if (fx<= n 0) (vec ok errs (len (map-keys txs)))
+    (recv-match
+      (pr (if (fx> (car pr) 0)
+            (collect-tx-results (fx- n 1) (fx+ ok 1) errs (put txs (cdr pr) t))
+            (collect-tx-results (fx- n 1) ok (fx+ errs 1) txs))))))
+
+;; Verify DurableWalBuffered group-commit sibling isolation (1 NUL-byte WAL error never fails 31 valid siblings)
+;; and verify group batching actually fires (32 concurrent valid writes commit in fewer than 32 distinct tx-ids).
+(def- test-disk-group-commit () -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((root (app/mvc-app-secret-env "ALIEN_MVC_TEST_DIR"))
+         (dir (cat (if (equal root "") "/tmp" root) "/alien_p6_disk_" (str (net/acr-monotonic-ns))))
+         (_mk (chk "disk-mkdir" (sys-mkdir dir)))
+         (ddb0 (match (mig/disk-db-create dir "p6disk0123456789" (mig/DurableWalBuffered) 100000) ((res/Ok d) d) ((res/Err e) (error (cat "disk-ddb: " (dbt/db-err-msg e))))))
+         (ddb (car (mig/migrate-up! ddb0 (list (m-p6-init)) 1700000000)))
+         (repo (match (mdl/mvc-repo-start ddb (list (p6item-table-meta)) 2 nil) ((res/Ok r) r) (_ (error "disk-repo"))))
+         ((me (pid (pair i64 i64))) (self))
+         ;; 1. 32 concurrent creates with 1 NUL-byte payload (i=10): ALL 31 valid sibling writes must succeed.
+         (_s1 (spawn-disk-writers repo "iso" 1 32 10 me))
+         (r1 (collect-tx-results 32 0 0 (map)))
+         (cnt1 (match (p6item-count repo) ((res/Ok n) n) (_ -1)))
+         ;; 2. 32 concurrent valid creates: group commit must batch multiple writes into shared tx-ids (< 32 distinct).
+         (_s2 (spawn-disk-writers repo "grp" 1 32 -1 me))
+         (r2 (collect-tx-results 32 0 0 (map)))
+         (cnt2 (match (p6item-count repo) ((res/Ok n) n) (_ -1)))
+         (_stop (mdl/mvc-repo-stop repo))
+         (_clean (clean-dir-files dir (sys-readdir dir))))
+    (and
+      (chk "disk-iso-31-ok" (fx= (at r1 0) 31))
+      (chk "disk-iso-1-nul-err" (fx= (at r1 1) 1))
+      (chk "disk-iso-count-31" (fx= cnt1 31))
+      (chk "disk-grp-32-ok" (and (fx= (at r2 0) 32) (fx= (at r2 1) 0)))
+      (chk "disk-grp-count-63" (fx= cnt2 63))
+      (chk "disk-grp-batched-lt-32-txs" (fx< (at r2 2) 32)))))
+
+;; Verify drain-begin-all-and-wait transitions ALL shards into drain mode simultaneously before waiting on shard 0.
+(def- test-sharded-drain-simultaneous () -> bool (!io !actors)
+  (let* ((s0 (proxy/drain-coord-start 1))
+         (s1 (proxy/drain-coord-start 1))
+         (ds (vec s0 s1))
+         ((me (pid sym)) (self))
+         (_holder
+          (spawn (lambda () -> bool
+            (let ((g (proxy/drain-enter-req s0)))
+              (send me (if (null g) 'enter-fail 'held))
+              (recv-match ((:after 180) t))
+              (proxy/drain-leave-req s0)
+              t)) nil))
+         (held-ok (recv-match ('held t) ('enter-fail nil) ((:after 1000) nil)))
+         ((drain-me (pid bool)) (self))
+         (_drainer
+          (spawn (lambda () -> bool
+            (send drain-me (proxy/drain-begin-all-and-wait ds 1500))
+            t) nil))
+         ;; Give drainer a brief tick so DrainBegin is processed on both shards while shard 0 still holds its request.
+         (_tick (recv-match ((:after 30) t)))
+         (s1-admit (proxy/drain-enter-req s1))
+         (st0 (proxy/drain-status s0))
+         (st1 (proxy/drain-status s1))
+         (drain-ok (recv-match (b b) ((:after 2000) nil)))
+         (stop0 (proxy/drain-coord-stop s0))
+         (stop1 (proxy/drain-coord-stop s1)))
+    (and
+      (chk "drain-shard0-held" held-ok)
+      (chk "drain-shard1-rejects-immediately" (null s1-admit))
+      (chk "drain-shard0-still-inflight-and-draining"
+        (and (not (null st0)) (proxy/drainstatus-draining st0) (fx= (proxy/drainstatus-in-flight st0) 1)))
+      (chk "drain-shard1-draining"
+        (and (not (null st1)) (proxy/drainstatus-draining st1)))
+      (chk "drain-all-completes-ok" drain-ok)
+      (chk "drain-shards-stopped" (and stop0 stop1)))))
+
+;; Entry point returning 42 when every Phase 6 fast-path regression check passes.
+(def main () -> i64 (!io !actors !try !fs-ro !fs)
+  (and
+    (test-swar-escaping)
+    (test-flat-view-and-chunks)
+    (test-read-cache-pure)
+    (test-h1-reuse-and-headers)
+    (test-repo-cache-group-revoke)
+    (test-disk-group-commit)
+    (test-sharded-drain-simultaneous))
+  (print "PASS mvc_p6_perf_test")
+  42)

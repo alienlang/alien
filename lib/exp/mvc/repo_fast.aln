@@ -1,0 +1,358 @@
+;;; lib/exp/mvc/repo_fast.aln -- Pure generation-stamped pre-chunked read cache helpers for MvcRepo Readers.
+;;; 100% pure (--caps none --strict-types). Keeps per-Reader cached packed read replies bounded (max entries,
+;;; per-entry and total byte caps) and strictly keyed by exact MVCC DbSnap tx-id so any write invalidates
+;;; the cache in O(1) with zero stale reads and zero per-hit Reader heap allocations.
+
+(module exp.mvc.repo_fast
+  (export
+    ReadCache read-cache-empty read-cache-reset read-cache-get read-cache-put
+    read-cache-slice-chunks
+    read-cache-key-get read-cache-key-pk-scan read-cache-key-count
+    read-cache-key-batch-get read-cache-key-preload-fk
+    read-cache-key-index-eq read-cache-key-index-range
+    snap-take-rows snap-batch-get snap-preload-fk snap-resolve-fk-idx-name
+    coalesce-seq-txn-ops
+    pad20-nonneg job-q-key stamp-row-pk other-pk-in-rows-p
+    check-uniques-staged apply-txn-ops apply-delta-to-snap
+    flush-group-seqs group-seq-cur)
+
+  (import result :as res)
+  (import exp.db.types :as dbt)
+  (import exp.db.store :as st)
+
+  ;; Bounded cache of pre-chunked packed replies valid solely at exact snapshot tx-id.
+  (struct ReadCache
+    (tx-id i64)
+    (entries (map str (list str)))
+    (count i64)
+    (total-bytes i64))
+
+  ;; Maximum cached read shapes per Reader snapshot generation.
+  (def- CACHE-MAX-ENTRIES () -> i64 16)
+
+  ;; Maximum byte size of a single cached packed reply.
+  (def- CACHE-MAX-ENTRY-BYTES () -> i64 32768)
+
+  ;; Maximum total cached bytes held across all entries on one Reader.
+  (def- CACHE-MAX-TOTAL-BYTES () -> i64 131072)
+
+  ;; Maximum primary-key list length encoded into a batch/preload cache key.
+  (def- CACHE-MAX-KEY-PKS () -> i64 256)
+
+  ;; Maximum text/bytes DbVal length encoded into an index cache key.
+  (def- CACHE-MAX-KEY-VAL-BYTES () -> i64 256)
+
+  ;; Construct an empty ReadCache stamped at snapshot tx-id.
+  (def read-cache-empty ((tx-id i64)) -> ReadCache
+    (make-readcache tx-id (map) 0 0))
+
+  ;; Return c unchanged when tx-id matches, otherwise an empty cache at the new tx-id.
+  (def read-cache-reset ((c ReadCache) (tx-id i64)) -> ReadCache
+    (if (fx= (readcache-tx-id c) tx-id) c (read-cache-empty tx-id)))
+
+  ;; Look up pre-chunked packed reply for key at exact tx-id; returns nil on miss or generation mismatch.
+  (def read-cache-get ((c ReadCache) (tx-id i64) (key str)) -> (? (list str))
+    (if (or (fx= (len key) 0) (not (fx= (readcache-tx-id c) tx-id)))
+      nil
+      (get (readcache-entries c) key)))
+
+  ;; Store pre-chunked reply chunks under key at tx-id when within entry and total byte budgets.
+  (def read-cache-put ((c ReadCache) (tx-id i64) (key str) (chunks (list str)) (nbytes i64)) -> ReadCache
+    (let ((base (read-cache-reset c tx-id)))
+      (cond
+        ((or (fx= (len key) 0) (fx<= nbytes 0) (fx> nbytes (CACHE-MAX-ENTRY-BYTES))) base)
+        ((has (readcache-entries base) key) base)
+        ((or (fx>= (readcache-count base) (CACHE-MAX-ENTRIES))
+             (fx> (fx+ (readcache-total-bytes base) nbytes) (CACHE-MAX-TOTAL-BYTES)))
+         base)
+        (t (make-readcache tx-id (put (readcache-entries base) key chunks)
+             (fx+ (readcache-count base) 1) (fx+ (readcache-total-bytes base) nbytes))))))
+
+  ;; Accumulate fixed-size slices of s[off..n) in order (reversed at termination).
+  (def- slice-chunks-loop ((s str) (off i64) (n i64) (step i64) (acc (list str))) -> (list str)
+    (if (fx>= off n)
+      (reverse acc)
+      (let* ((end0 (fx+ off step))
+             (end (if (fx< end0 n) end0 n)))
+        (slice-chunks-loop s end n step (cons (sub s off end) acc)))))
+
+  ;; Split packed reply s into transport-sized chunks once so cache hits send existing slices with zero allocation.
+  (def read-cache-slice-chunks ((s str) (chunk-bytes i64) (shared-bytes i64)) -> (list str)
+    (let ((n (len s)))
+      (if (or (fx>= n shared-bytes) (fx<= n chunk-bytes))
+        (list s)
+        (slice-chunks-loop s 0 n chunk-bytes nil))))
+
+  ;; Append a comma-separated list of primary keys into sb, failing with nil when the list exceeds rem.
+  (def- push-pks! ((sb !strbuf) (pks (list i64)) (rem i64)) -> (? str)
+    (cond
+      ((null pks) (strbuf-to-str sb))
+      ((fx<= rem 0) nil)
+      (t (push-pks! (strbuf-push-i64! (strbuf-push-byte! sb 44) (car pks)) (cdr pks) (fx- rem 1)))))
+
+  ;; Append a length-prefixed string token ":<len>:<s...>" into sb so delimiter bytes inside s never collide.
+  (def- push-len-str! ((sb !strbuf) (s str)) -> !strbuf
+    (strbuf-push-str! (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! sb 58) (len s)) 58) s))
+
+  ;; Append a collision-free encoding of one scalar DbVal into sb; returns "" on oversized or non-cacheable values.
+  (def- push-dbval-key! ((sb !strbuf) (v dbt/DbVal)) -> (? str)
+    (match v
+      ((dbt/DbNull) (strbuf-to-str (strbuf-push-str! sb ":N")))
+      ((dbt/DbInt n) (strbuf-to-str (strbuf-push-i64! (strbuf-push-str! sb ":I:") n)))
+      ((dbt/DbBool b) (strbuf-to-str (strbuf-push-str! sb (if b ":B:1" ":B:0"))))
+      ((dbt/DbText s)
+       (if (fx> (len s) (CACHE-MAX-KEY-VAL-BYTES))
+         nil
+         (strbuf-to-str (push-len-str! (strbuf-push-str! sb ":T") s))))
+      ((dbt/DbBytes s)
+       (if (fx> (len s) (CACHE-MAX-KEY-VAL-BYTES))
+         nil
+         (strbuf-to-str (push-len-str! (strbuf-push-str! sb ":Y") s))))
+      (_ nil)))
+
+  ;; Canonical cache key for SubGet(tid, pk).
+  (def read-cache-key-get ((tid i64) (pk i64)) -> str
+    (strbuf-to-str (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-str! (strbuf-new 32) "G:") tid) 58) pk)))
+
+  ;; Canonical cache key for SubPkScanAsc(tid, after-pk, lim).
+  (def read-cache-key-pk-scan ((tid i64) (after-pk i64) (lim i64)) -> str
+    (let* (((sb0 !strbuf) (strbuf-push-str! (strbuf-new 40) "P:"))
+           ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-i64! sb0 tid) 58))
+           ((sb2 !strbuf) (strbuf-push-byte! (strbuf-push-i64! sb1 after-pk) 58)))
+      (strbuf-to-str (strbuf-push-i64! sb2 lim))))
+
+  ;; Canonical cache key for SubCount(tid).
+  (def read-cache-key-count ((tid i64)) -> str
+    (strbuf-to-str (strbuf-push-i64! (strbuf-push-str! (strbuf-new 24) "C:") tid)))
+
+  ;; Canonical cache key for SubBatchGet(tid, pks), or "" if pks exceeds the key cap.
+  (def read-cache-key-batch-get ((tid i64) (pks (list i64))) -> str
+    (let* (((sb0 !strbuf) (strbuf-push-i64! (strbuf-push-str! (strbuf-new 128) "B:") tid))
+           (k (push-pks! sb0 pks (CACHE-MAX-KEY-PKS))))
+      (if (null k) "" k)))
+
+  ;; Canonical cache key for SubPreloadByFk(ctid, fk-spec, pks, lim), or "" if pks exceeds the key cap.
+  (def read-cache-key-preload-fk ((ctid i64) (fk-spec str) (pks (list i64)) (lim i64)) -> str
+    (let* (((sb0 !strbuf) (strbuf-push-i64! (strbuf-push-str! (strbuf-new 256) "F:") ctid))
+           ((sb1 !strbuf) (push-len-str! sb0 fk-spec))
+           ((sb2 !strbuf) (strbuf-push-i64! (strbuf-push-byte! sb1 58) lim))
+           (k (push-pks! sb2 pks (CACHE-MAX-KEY-PKS))))
+      (if (null k) "" k)))
+
+  ;; Canonical cache key for SubIndexEq(tid, ix, val, lim), or "" if val is non-cacheable.
+  (def read-cache-key-index-eq ((tid i64) (ix str) (val dbt/DbVal) (lim i64)) -> str
+    (let* (((sb0 !strbuf) (strbuf-push-i64! (strbuf-push-str! (strbuf-new 64) "E:") tid))
+           ((sb1 !strbuf) (push-len-str! sb0 ix))
+           ((sb2 !strbuf) (strbuf-push-i64! (strbuf-push-byte! sb1 58) lim))
+           (k (push-dbval-key! sb2 val)))
+      (if (null k) "" k)))
+
+  ;; Canonical cache key for SubIndexRangeAsc (desc=nil) or SubIndexRangeDesc (desc=t), or "" if non-cacheable.
+  (def read-cache-key-index-range ((desc bool) (tid i64) (ix str) (lo dbt/DbVal) (hi dbt/DbVal) (lim i64)) -> str
+    (let* (((sb0 !strbuf) (strbuf-push-i64! (strbuf-push-str! (strbuf-new 96) (if desc "D:" "A:")) tid))
+           ((sb1 !strbuf) (push-len-str! sb0 ix))
+           ((sb2 !strbuf) (strbuf-push-i64! (strbuf-push-byte! sb1 58) lim))
+           (k1 (push-dbval-key! sb2 lo)))
+      (if (null k1) ""
+        (let ((k2 (push-dbval-key! (strbuf-push-str! (strbuf-new (fx+ (len k1) 32)) k1) hi)))
+          (if (null k2) "" k2)))))
+
+  ;; Take at most n rows from xs in order.
+  (def- take-rows-loop ((xs (list dbt/DbRow)) (n i64) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+    (if (or (null xs) (fx<= n 0)) (reverse acc) (take-rows-loop (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Return at most n rows from xs in order.
+  (def snap-take-rows ((xs (list dbt/DbRow)) (n i64)) -> (list dbt/DbRow)
+    (take-rows-loop xs n nil))
+
+  ;; Fetch rows matching pks in order from snap, skipping absent keys.
+  (def- batch-get-acc ((snap st/DbSnap) (tid i64) (pks (list i64)) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+    (if (null pks)
+      (reverse acc)
+      (match (st/db-snap-get snap tid (car pks))
+        ((res/Ok r) (batch-get-acc snap tid (cdr pks) (cons r acc)))
+        ((res/Err _) (batch-get-acc snap tid (cdr pks) acc)))))
+
+  ;; Fetch rows for pks from table tid on snap in request order.
+  (def snap-batch-get ((snap st/DbSnap) (tid i64) (pks (list i64))) -> (list dbt/DbRow)
+    (batch-get-acc snap tid pks nil))
+
+  ;; Per-key fallback range scan for sparse or truncated FK preloads.
+  (def- preload-fk-loop ((snap st/DbSnap) (ctid i64) (ix str) (pks (list i64)) (lim i64)
+                         (acc (map i64 (list dbt/DbRow)))) -> (map i64 (list dbt/DbRow))
+    (if (null pks) acc
+      (let* ((pk (car pks)) (v (dbt/DbInt pk)))
+        (preload-fk-loop snap ctid ix (cdr pks) lim (put acc pk (st/db-index-range snap ctid ix v v lim))))))
+
+  ;; Smallest and largest key of pks (lo / hi seed the fold).
+  (def- pk-bounds ((pks (list i64)) (lo i64) (hi i64)) -> (pair i64 i64)
+    (if (null pks) (cons lo hi)
+      (pk-bounds (cdr pks) (if (fx< (car pks) lo) (car pks) lo) (if (fx> (car pks) hi) (car pks) hi))))
+
+  ;; Every requested key mapped to an empty group.
+  (def- empty-groups ((pks (list i64)) (acc (map i64 (list dbt/DbRow)))) -> (map i64 (list dbt/DbRow))
+    (if (null pks) acc (empty-groups (cdr pks) (put acc (car pks) nil))))
+
+  ;; Store finished group of key cur (rows newest first) in index order.
+  (def- flush-group ((cur i64) (grp (list dbt/DbRow)) (acc (map i64 (list dbt/DbRow)))) -> (map i64 (list dbt/DbRow))
+    (if (null grp) acc (put acc cur (reverse grp))))
+
+  ;; Group rows ordered by their integer FK at column ci into acc (requested keys only), keeping each key's first lim rows.
+  (def- group-fk-rows ((rows (list dbt/DbRow)) (ci i64) (lim i64) (cur i64) (grp (list dbt/DbRow)) (n i64)
+                       (acc (map i64 (list dbt/DbRow)))) -> (map i64 (list dbt/DbRow))
+    (if (null rows) (flush-group cur grp acc)
+      (let ((r (car rows)))
+        (match (if (fx< ci (len (dbt/dbrow-vals r))) (at (dbt/dbrow-vals r) ci) (dbt/DbNull))
+          ((dbt/DbInt fk)
+           (cond
+             ((and (pairp grp) (fx= fk cur)) (group-fk-rows (cdr rows) ci lim cur (if (fx< n lim) (cons r grp) grp) (fx+ n 1) acc))
+             (t (let ((acc1 (flush-group cur grp acc)))
+                  (if (has acc1 fk) (group-fk-rows (cdr rows) ci lim fk (list r) 1 acc1)
+                    (group-fk-rows (cdr rows) ci lim fk nil 0 acc1))))))
+          (_ (group-fk-rows (cdr rows) ci lim cur grp n acc))))))
+
+  ;; Zero-based column index matching name in cols, or -1 if absent.
+  (def- find-col-idx ((cols (list dbt/ColDef)) (name str) (i i64)) -> i64
+    (cond ((null cols) -1) ((equal (dbt/coldef-name (car cols)) name) i) (t (find-col-idx (cdr cols) name (fx+ i 1)))))
+
+  ;; Column of the index named ix, or nil.
+  (def- find-idx-col ((idxs (list dbt/IndexDef)) (ix str)) -> (? str)
+    (cond ((null idxs) nil) ((equal (dbt/indexdef-name (car idxs)) ix) (dbt/indexdef-col (car idxs))) (t (find-idx-col (cdr idxs) ix))))
+
+  ;; Column position of ordered index ix's column on table ctid, or -1.
+  (def- index-col-pos ((snap st/DbSnap) (ctid i64) (ix str)) -> i64
+    (match (st/db-table-by-id snap ctid)
+      ((res/Err _) -1)
+      ((res/Ok td)
+       (let* ((sc (st/tabledata-schema td)) (col (find-idx-col (dbt/tableschema-indexes sc) ix)))
+         (if (null col) -1 (find-col-idx (dbt/tableschema-cols sc) col 0))))))
+
+  ;; Preload child rows for parent keys pks using a single grouped range scan when dense, falling back per key otherwise.
+  (def snap-preload-fk ((snap st/DbSnap) (ctid i64) (ix str) (pks (list i64)) (lim i64)) -> (map i64 (list dbt/DbRow))
+    (if (null pks) (map)
+      (let* ((b (pk-bounds (cdr pks) (car pks) (car pks)))
+             (lo (car b)) (hi (cdr b))
+             (max-span (fx+ 8 (fx* 2 (len pks))))
+             (dense (and (or (fx>= lo 0) (fx< hi 0) (fx< (fx- hi max-span) lo))
+                         (fx<= (fx- hi lo) (fx- max-span 1))))
+             (span (if dense (fx+ (fx- hi lo) 1) 0))
+             (ci (if dense (index-col-pos snap ctid ix) -1))
+             (cap (if dense (fx* span lim) 0))
+             (rows (if (or (fx< ci 0) (fx<= cap 0)) nil (st/db-index-range snap ctid ix (dbt/DbInt lo) (dbt/DbInt hi) cap))))
+        (if (or (fx< ci 0) (fx<= cap 0) (fx>= (len rows) cap))
+          (preload-fk-loop snap ctid ix pks lim (map))
+          (group-fk-rows rows ci lim 0 nil 0 (empty-groups pks (map)))))))
+
+  ;; Find ordered index matching FK column fk-col.
+  (def- find-ord-fk-idx ((idxs (list dbt/IndexDef)) (fk-col str)) -> (? str)
+    (cond
+      ((null idxs) nil)
+      ((and (equal (dbt/indexdef-col (car idxs)) fk-col) (dbt/indexdef-ordered (car idxs))) (dbt/indexdef-name (car idxs)))
+      (t (find-ord-fk-idx (cdr idxs) fk-col))))
+
+  ;; Find ordered index matching explicit index name iname.
+  (def- find-ord-idx-by-name ((idxs (list dbt/IndexDef)) (iname str)) -> (? str)
+    (cond
+      ((null idxs) nil)
+      ((and (equal (dbt/indexdef-name (car idxs)) iname) (dbt/indexdef-ordered (car idxs))) (dbt/indexdef-name (car idxs)))
+      (t (find-ord-idx-by-name (cdr idxs) iname))))
+
+  ;; Resolve ordered FK index name from TableSchema.indexes by column name first, falling back to index name.
+  (def snap-resolve-fk-idx-name ((snap st/DbSnap) (ctid i64) (fk-spec str)) -> (? str)
+    (match (st/db-table-by-id snap ctid)
+      ((res/Err _) nil)
+      ((res/Ok td)
+       (let* ((idxs (dbt/tableschema-indexes (st/tabledata-schema td)))
+              (by-col (find-ord-fk-idx idxs fk-spec)))
+         (if (not (null by-col)) by-col (find-ord-idx-by-name idxs fk-spec))))))
+
+  ;; Drop superseded _mvc_seq (table 2) TxnPut ops in a reversed op list, keeping only the final value per seq-id.
+  (def- coalesce-seq-rev ((rev-ops (list st/TxnOp)) (seen (map i64 bool)) (acc (list st/TxnOp))) -> (list st/TxnOp)
+    (if (null rev-ops)
+      acc
+      (let ((op (car rev-ops)))
+        (match op
+          ((st/TxnPut tid pk _row)
+           (if (fx= tid 2)
+             (if (has seen pk)
+               (coalesce-seq-rev (cdr rev-ops) seen acc)
+               (coalesce-seq-rev (cdr rev-ops) (put seen pk t) (cons op acc)))
+             (coalesce-seq-rev (cdr rev-ops) seen (cons op acc))))
+          (_ (coalesce-seq-rev (cdr rev-ops) seen (cons op acc)))))))
+
+  ;; Return forward-order TxnOps with redundant intermediate _mvc_seq updates removed from a group commit.
+  (def coalesce-seq-txn-ops ((rev-ops (list st/TxnOp))) -> (list st/TxnOp)
+    (coalesce-seq-rev rev-ops (map) nil))
+
+  ;; True iff any row in rows has a primary key different from pk.
+  (def other-pk-in-rows-p ((rows (list dbt/DbRow)) (pk i64)) -> bool
+    (and (not (null rows)) (or (not (fx= (dbt/dbrow-pk (car rows)) pk)) (other-pk-in-rows-p (cdr rows) pk))))
+
+  ;; Stamp a newly allocated primary key onto row and its column 0.
+  (def stamp-row-pk ((row dbt/DbRow) (pk i64)) -> dbt/DbRow
+    (let ((vs (dbt/dbrow-vals row)))
+      (dbt/make-dbrow pk (if (fx> (len vs) 0) (put vs 0 (dbt/DbInt pk)) vs))))
+
+  ;; Zero-pad a non-negative integer to 20 decimal digits for lexicographical queue ordering.
+  (def- pad20-loop ((s str) (need i64)) -> str
+    (if (fx<= need 0) s (pad20-loop (cat "0" s) (fx- need 1))))
+
+  ;; Format non-negative integer n as a 20-digit zero-padded string.
+  (def pad20-nonneg ((n i64)) -> str
+    (let ((s (str (if (fx< n 0) 0 n))))
+      (pad20-loop s (fx- 20 (len s)))))
+
+  ;; Composite ordered queue index key "<queue>|<20-digit-ts-ms>".
+  (def job-q-key ((queue str) (ts-ms i64)) -> str
+    (cat queue "|" (pad20-nonneg ts-ms)))
+
+  ;; Extract integer payload from a DbVal, defaulting to 0 for non-integers.
+  (def- val-i64 ((v dbt/DbVal)) -> i64
+    (match v ((dbt/DbInt n) n) (_ 0)))
+
+  ;; Verify every unique-index column on vs against snap so no other primary key holds the same value.
+  (def check-uniques-staged ((snap st/DbSnap) (tid i64) (pk i64) (vs (vec dbt/DbVal))
+                             (specs (list (pair i64 str)))) -> (res/Result bool dbt/DbErr)
+    (if (null specs)
+      (res/Ok t)
+      (let* ((ci (car (car specs))) (ix (cdr (car specs))))
+        (if (and (fx>= ci 0) (fx< ci (len vs)) (other-pk-in-rows-p (st/db-index-eq snap tid ix (at vs ci)) pk))
+          (res/Err (dbt/DbErrConflict (cat "unique constraint violated on index " ix)))
+          (check-uniques-staged snap tid pk vs (cdr specs))))))
+
+  ;; Replay a sequence of committed TxnOps onto staging transaction tx in order.
+  (def apply-txn-ops ((tx st/DbTxn) (ops (list st/TxnOp))) -> (res/Result st/DbTxn dbt/DbErr)
+    (if (null ops)
+      (res/Ok tx)
+      (let ((step (match (car ops)
+                    ((st/TxnPut tid _ row) (st/db-txn-put tx tid row))
+                    ((st/TxnDel tid pk) (st/db-txn-del tx tid pk))
+                    ((st/TxnSchemaReg sc) (st/db-txn-create-table tx sc)))))
+        (res/result-and-then step (lambda ((t2 st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr) (apply-txn-ops t2 (cdr ops)))))))
+
+  ;; Advance cached Reader snapshot by one delta (txid, lsn, ops), returning nil when replay fails.
+  (def apply-delta-to-snap ((cached st/DbSnap) (txid i64) (lsn i64) (ops (list st/TxnOp))) -> (? st/DbSnap)
+    (if (null ops)
+      (st/make-dbsnap (st/dbsnap-db-uuid cached) txid lsn (st/dbsnap-tables cached) (st/dbsnap-name-to-id cached))
+      (match (apply-txn-ops (st/make-dbtxn cached cached nil nil nil 0 0) ops)
+        ((res/Err _) nil)
+        ((res/Ok tx2)
+         (let ((s (st/dbtxn-staging-snap tx2)))
+           (st/make-dbsnap (st/dbsnap-db-uuid s) txid lsn (st/dbsnap-tables s) (st/dbsnap-name-to-id s)))))))
+
+  ;; Flush buffered sequence counter updates into seq-tid once at the end of a group commit (or before a general op).
+  (def flush-group-seqs ((tx st/DbTxn) (seq-tid i64) (ks (list i64)) (seqs (map i64 i64))) -> (res/Result st/DbTxn dbt/DbErr)
+    (if (null ks) (res/Ok tx)
+      (let* ((sid (car ks)) (v (get-or seqs sid 0))
+             (r (dbt/make-dbrow sid (vec (dbt/DbInt sid) (dbt/DbInt v)))))
+        (match (st/db-txn-put tx seq-tid r)
+          ((res/Err e) (res/Err e))
+          ((res/Ok tx1) (flush-group-seqs tx1 seq-tid (cdr ks) seqs))))))
+
+  ;; Current sequence counter for sid from in-group cache seqs or _mvc_seq table seq-tid in tx.
+  (def group-seq-cur ((tx st/DbTxn) (seq-tid i64) (seqs (map i64 i64)) (sid i64)) -> i64
+    (let ((hit (get seqs sid)))
+      (if (not (null hit)) hit
+        (match (st/db-snap-get (st/dbtxn-staging-snap tx) seq-tid sid)
+          ((res/Ok r) (val-i64 (at (dbt/dbrow-vals r) 1)))
+          ((res/Err _) 0))))))
