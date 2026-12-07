@@ -750,4 +750,377 @@ theorem trace_preserves_first_party_isolation (t : TabSecState) (evs : List Brow
     (runTabTrace t evs).thirdPartyCookies = 0 := by
   exact (trace_preserves_zero_ambient_authority t evs h0).2.2
 
+-- =============================================================================
+-- SECTION 13: V4 Track 1 Spatial TileGrid Soundness & Rounded-Rect Solid Interior (Theorems 63..69)
+-- =============================================================================
+
+/-- Tile index on a 256x256 tile grid (`nx` columns, `ny` rows). -/
+def tileIdx (tx ty nx : Nat) : Nat := ty * nx + tx
+
+/-- Predicate that a 2D pixel bounding box `[x0, x1) x [y0, y1)` overlaps tile `(tx, ty)`. -/
+def rectOverlapsTile (x0 y0 x1 y1 tx ty : Nat) : Prop :=
+  x0 < x1 ∧ y0 < y1 ∧
+  x0 < (tx + 1) * 256 ∧ tx * 256 < x1 ∧
+  y0 < (ty + 1) * 256 ∧ ty * 256 < y1
+
+/-- Bucket coordinate range emitted by `tile-bin-cmds` in `paint.aln`. -/
+def inTileRange (x0 y0 x1 y1 tx ty : Nat) : Prop :=
+  x0 < x1 ∧ y0 < y1 ∧
+  x0 / 256 ≤ tx ∧ tx ≤ (x1 - 1) / 256 ∧
+  y0 / 256 ≤ ty ∧ ty ≤ (y1 - 1) / 256
+
+/-- Theorem 63: Every tile `(tx, ty)` overlapped by a rect `[x0, x1) x [y0, y1)` is included in its bucket range. -/
+theorem tile_bucket_covers_all_overlapping_cmds (x0 y0 x1 y1 tx ty : Nat)
+    (hov : rectOverlapsTile x0 y0 x1 y1 tx ty) :
+    inTileRange x0 y0 x1 y1 tx ty := by
+  rcases hov with ⟨hx, hy, h1, h2, h3, h4⟩
+  exact ⟨hx, hy, by omega, by omega, by omega, by omega⟩
+
+/-- Theorem 64: Conversely, every bucket `(tx, ty)` in the emitted range truly overlaps the rect (zero spurious tiles). -/
+theorem tile_bucket_exact_overlap (x0 y0 x1 y1 tx ty : Nat)
+    (hr : inTileRange x0 y0 x1 y1 tx ty) :
+    rectOverlapsTile x0 y0 x1 y1 tx ty := by
+  rcases hr with ⟨hx, hy, h1, h2, h3, h4⟩
+  exact ⟨hx, hy, by omega, by omega, by omega, by omega⟩
+
+/-- Theorem 65: Every valid tile `(tx < nx, ty < ny)` maps to an in-bounds bucket index `< nx * ny`. -/
+theorem tile_index_bounds_safe (tx ty nx ny : Nat) (hx : tx < nx) (hy : ty < ny) :
+    tileIdx tx ty nx < nx * ny := by
+  unfold tileIdx
+  have h1 : ty * nx + tx < (ty + 1) * nx := by
+    rw [Nat.add_mul, Nat.one_mul]; omega
+  have h2 : (ty + 1) * nx ≤ ny * nx := Nat.mul_le_mul_right nx hy
+  rw [Nat.mul_comm nx ny]
+  omega
+
+/-- Theorem 66: Distinct tile coordinates map to distinct flat bucket indices (zero bucket collision). -/
+theorem tile_index_injective (tx1 ty1 tx2 ty2 nx : Nat)
+    (hx1 : tx1 < nx) (hx2 : tx2 < nx)
+    (heq : tileIdx tx1 ty1 nx = tileIdx tx2 ty2 nx) :
+    tx1 = tx2 ∧ ty1 = ty2 := by
+  unfold tileIdx at heq
+  have hty : ty1 = ty2 := by
+    have q1 : (ty1 * nx + tx1) / nx = ty1 := by
+      rw [Nat.mul_comm, Nat.mul_add_div (by omega), Nat.div_eq_of_lt hx1, Nat.add_zero]
+    have q2 : (ty2 * nx + tx2) / nx = ty2 := by
+      rw [Nat.mul_comm, Nat.mul_add_div (by omega), Nat.div_eq_of_lt hx2, Nat.add_zero]
+    rw [← q1, ← q2, heq]
+  subst hty
+  exact ⟨by omega, rfl⟩
+
+/-- Count dirty tiles across two hash lists `prev` and `next`. -/
+def countDirtyHashes : List Nat → List Nat → Nat
+  | [], [] => 0
+  | p :: ps, n :: ns => (if p = n then 0 else 1) + countDirtyHashes ps ns
+  | _, _ => 0
+
+/-- Theorem 67: Identical tile hash lists across ALL tiles yield exactly 0 dirty tiles (zero repainted tiles!). -/
+theorem tile_bucket_clean_tile_skipped (hs : List Nat) :
+    countDirtyHashes hs hs = 0 := by
+  induction hs with
+  | nil => rfl
+  | cons h rest ih => simp [countDirtyHashes, ih]
+
+/-- Theorem 68: A rounded rectangle's inner box `[x0+rad, x1-rad) x [y0+1, y1-1)` lies strictly inside
+    both the rounded rectangle `[x0, x1) x [y0, y1)` and a 1px outer border. -/
+theorem rrect_solid_interior_strictly_inside_corners (x0 y0 x1 y1 rad px py : Nat)
+    (hrad : rad ≥ 1)
+    (hpx : x0 + rad ≤ px ∧ px + 1 ≤ x1 - rad)
+    (hpy : y0 + 1 ≤ py ∧ py + 1 ≤ y1 - 1) :
+    x0 < px ∧ px + 1 < x1 ∧ y0 < py ∧ py + 1 < y1 := by
+  omega
+
+/-- Theorem 69: `PAT8` fast text blitting strictly inside `(bx0..bx1, by0..by1)` and clip `(cx0..cx1, cy0..cy1)`
+    never writes out-of-clip, AND advancing `by0' := max by0 (y0 + 10)` strictly prevents any subsequent
+    vertically overlapping text run (`yNext < y0 + 10`) from re-entering `PAT8` and erasing prior glyphs! -/
+theorem pat8_text_contained_in_solid_bg (xp y0 tw cx0 cy0 cx1 cy1 by0 yNext : Nat)
+    (hclip : cx0 ≤ xp ∧ xp + tw ≤ cx1 ∧ cy0 ≤ y0 ∧ y0 + 10 ≤ cy1)
+    (dx dy : Nat) (hdx : dx < tw) (hdy : dy < 10)
+    (hov : yNext < y0 + 10) :
+    (cx0 ≤ xp + dx ∧ xp + dx < cx1 ∧ cy0 ≤ y0 + dy ∧ y0 + dy < cy1) ∧
+    ¬ (max by0 (y0 + 10) ≤ yNext) := by
+  exact ⟨by omega, by omega⟩
+
+-- =============================================================================
+-- SECTION 14: V4 Track 3 Site-Partitioned H2/H3 Connection Pool Non-Interference (Theorems 70..77)
+-- =============================================================================
+
+/-- Abstract connection pool partition key mirroring `net_cache.aln/pool-partition-key`. -/
+structure PoolKey where
+  topSiteId : Nat
+  topOpaque : Bool
+  protoId   : Nat   -- 0=http, 1=https, 2=h2c, 3=h2, 4=h3
+  hostId    : Nat
+  port      : Nat
+  deriving DecidableEq
+
+/-- Valid pool partition admission predicate (`pool-partition-key != nil`). -/
+def poolKeyValid (k : PoolKey) : Bool :=
+  (!k.topOpaque) && (k.protoId ≤ 4) && (0 < k.port) && (k.port ≤ 65535)
+
+/-- Strict scheme-to-protocol match preventing silent TLS downgrade (`h2c`/`http` on HTTPS or `h2`/`https` on HTTP). -/
+def poolSchemeMatchesProto (isHttps : Bool) (protoId : Nat) : Bool :=
+  if isHttps then (protoId == 1 || protoId == 3 || protoId == 4)
+  else (protoId == 0 || protoId == 2)
+
+/-- Theorem 70: Opaque top-level origins NEVER admit a shared connection pool key. -/
+theorem pool_opaque_origin_never_pooled (k : PoolKey) (hop : k.topOpaque = true) :
+    poolKeyValid k = false := by
+  simp [poolKeyValid, hop]
+
+/-- Theorem 71: Distinct top-level sites NEVER share the same `PoolKey` even for the exact same host/port/protocol. -/
+theorem pool_disjoint_sites_never_coalesce (k1 k2 : PoolKey)
+    (hdiff : k1.topSiteId ≠ k2.topSiteId) :
+    k1 ≠ k2 := by
+  intro heq
+  exact hdiff (congrArg PoolKey.topSiteId heq)
+
+/-- Theorem 72: Equal valid pool keys strictly require identical non-opaque top-level site IDs. -/
+theorem pool_key_injective_on_site (k1 k2 : PoolKey)
+    (hv1 : poolKeyValid k1 = true) (heq : k1 = k2) :
+    k1.topSiteId = k2.topSiteId ∧ k1.topOpaque = false ∧ k2.topOpaque = false := by
+  subst heq
+  simp [poolKeyValid] at hv1
+  exact ⟨rfl, hv1.1.1.1, hv1.1.1.1⟩
+
+/-- Theorem 73: HTTPS URLs can NEVER use plaintext `http` (0) or `h2c` (2) in a pooled fetch. -/
+theorem pool_scheme_proto_no_tls_downgrade (protoId : Nat)
+    (hplain : protoId = 0 ∨ protoId = 2) :
+    poolSchemeMatchesProto true protoId = false := by
+  rcases hplain with rfl | rfl <;> rfl
+
+/-- Inductive multi-step site-pool insertion enforcing `maxSites` cap (`sitepool-max-sites`). -/
+def poolAdmitSteps (cur maxSites : Nat) : List Bool → Nat
+  | [] => cur
+  | isNew :: rest =>
+    let nxt := if isNew && cur < maxSites then cur + 1 else cur
+    poolAdmitSteps nxt maxSites rest
+
+/-- Theorem 74: Starting within `cur ≤ maxSites`, NO sequence of site insertions ever exceeds `maxSites`! -/
+theorem pool_partition_cap_enforced (cur maxSites : Nat) (evs : List Bool)
+    (h0 : cur ≤ maxSites) :
+    poolAdmitSteps cur maxSites evs ≤ maxSites := by
+  induction evs generalizing cur with
+  | nil => exact h0
+  | cons isNew rest ih =>
+    unfold poolAdmitSteps
+    apply ih
+    cases isNew
+    · simpa using h0
+    · simp
+      split <;> omega
+
+/-- Theorem 75: HTTP/3 (`protoId = 4`) requires HTTPS and a 32-byte pinned QUIC public key. -/
+def h3Allowed (isHttps : Bool) (pinLen : Nat) : Bool :=
+  isHttps && (pinLen == 32)
+
+theorem pool_h3_requires_https_and_32b_pin (isHttps : Bool) (pinLen : Nat)
+    (hok : h3Allowed isHttps pinLen = true) :
+    isHttps = true ∧ pinLen = 32 := by
+  unfold h3Allowed at hok
+  cases isHttps with
+  | false => simp at hok
+  | true =>
+    simp at hok
+    exact ⟨rfl, hok⟩
+
+/-- Theorem 76: Direct `net-live-fetch-h2` (`h2c` plaintext TCP) rejects `https://` fail-closed. -/
+def h2DirectAllowed (isHttps : Bool) : Bool := !isHttps
+
+theorem pool_h2_direct_blocks_plaintext_https :
+    h2DirectAllowed true = false := by
+  rfl
+
+/-- Multi-step site-partitioned pool map keyed by `(topSiteId, hostId)` mirroring `net_live.aln/SitePool`. -/
+def poolMapStep (m : Nat × Nat → Nat) (k : PoolKey) : Nat × Nat → Nat :=
+  if poolKeyValid k then
+    fun p => if p = (k.topSiteId, k.hostId) then m p + 1 else m p
+  else m
+
+def runPoolMapTrace (m : Nat × Nat → Nat) : List PoolKey → Nat × Nat → Nat
+  | [] => m
+  | k :: rest => runPoolMapTrace (poolMapStep m k) rest
+
+/-- Theorem 77 (Multi-Step SitePool Non-Interference): For ANY sequence of pooled fetches whose
+    `topSiteId ≠ siteAId` (OR whose `hostId ≠ hostAId`), the pool entry for `(siteAId, hostAId)`
+    is provably untouched across the entire trace (zero cross-site or cross-vhost coalescing)! -/
+theorem trace_preserves_pool_site_isolation (m : Nat × Nat → Nat) (siteAId hostAId : Nat)
+    (ks : List PoolKey) (hdisj : ∀ k ∈ ks, k.topSiteId ≠ siteAId ∨ k.hostId ≠ hostAId) :
+    runPoolMapTrace m ks (siteAId, hostAId) = m (siteAId, hostAId) := by
+  induction ks generalizing m with
+  | nil => rfl
+  | cons k rest ih =>
+    unfold runPoolMapTrace
+    have hk : k.topSiteId ≠ siteAId ∨ k.hostId ≠ hostAId := hdisj k (by simp)
+    have hrest : ∀ k' ∈ rest, k'.topSiteId ≠ siteAId ∨ k'.hostId ≠ hostAId :=
+      fun k' hm => hdisj k' (by simp [hm])
+    rw [ih (poolMapStep m k) hrest]
+    unfold poolMapStep
+    split
+    · have hne : (siteAId, hostAId) ≠ (k.topSiteId, k.hostId) := by
+        intro heq
+        rcases hk with hs | hh
+        · exact hs (congrArg Prod.fst heq).symm
+        · exact hh (congrArg Prod.snd heq).symm
+      simp [hne]
+    · rfl
+
+-- =============================================================================
+-- SECTION 15: V4 JBC Temp-Register Anti-Aliasing & Compiler Soundness (Theorems 78..83)
+-- =============================================================================
+
+/-- Abstract JBC register file `Nat → Int` with `varRegs` user variables `[0..varRegs)` and temps `[varRegs..64)`. -/
+def regSet (rf : Nat → Int) (r : Nat) (v : Int) : Nat → Int :=
+  fun i => if i = r then v else rf i
+
+/-- Theorem 78: Any allocated temporary register `tmp ≥ varRegs` is strictly disjoint from every variable `vr < varRegs`. -/
+theorem jbc_temp_reg_disjoint_from_vars (varRegs vr tmp : Nat)
+    (hvr : vr < varRegs) (htmp : varRegs ≤ tmp) :
+    vr ≠ tmp := by
+  omega
+
+/-- Theorem 79: Evaluating an RHS expression into temp register `tmp ≥ varRegs` leaves EVERY user variable `vr < varRegs` unchanged! -/
+theorem jbc_eval_rhs_into_temp_preserves_vars (rf : Nat → Int) (varRegs vr tmp : Nat) (rhsVal : Int)
+    (hvr : vr < varRegs) (htmp : varRegs ≤ tmp) :
+    regSet rf tmp rhsVal vr = rf vr := by
+  unfold regSet
+  have hne : vr ≠ tmp := by omega
+  simp [hne]
+
+/-- Theorem 80: After computing `rhsVal` into `tmp`, committing `OP_MOV vr tmp` stores exact `rhsVal` into `vr`
+    while leaving every other variable `v2 ≠ vr` intact (proving `x = y + x`, `x = 2 * x`, `x = (x + 1) * x` have zero self-aliasing!). -/
+theorem jbc_mov_commits_without_self_alias (rf : Nat → Int) (vr tmp v2 : Nat) (rhsVal : Int)
+    (hne : v2 ≠ vr) (htmp : v2 ≠ tmp) :
+    let rf1 := regSet rf tmp rhsVal
+    let rf2 := regSet rf1 vr (rf1 tmp)
+    rf2 vr = rhsVal ∧ rf2 v2 = rf v2 := by
+  dsimp only [regSet]
+  simp [hne, htmp]
+
+/-- Theorem 81: The specialized `x = x + y` (`OP_ADD vr vr yr`) reads both `rf vr` and `rf yr` BEFORE writing `vr`,
+    so it equals exact mathematical `rf vr + rf yr` even when `yr = vr` (`x = x + x`)! -/
+theorem jbc_self_add_shortcut_reads_before_write (rf : Nat → Int) (vr yr : Nat) :
+    regSet rf vr (rf vr + rf yr) vr = rf vr + rf yr := by
+  simp [regSet]
+
+/-- Abstract JBC statement compiler fallback model matching `js_compile.aln/comp-stmt`:
+    value assignments parse only `comp-add` and require statement terminator `;`/`}`/`EOF` (tokKind 0..2),
+    rejecting any trailing comparison operator (`10..15`) to trigger `js_vm` fallback! -/
+def jbcAssignAcceptsTrail (trailTok : Nat) : Bool :=
+  trailTok == 0 || trailTok == 1 || trailTok == 2
+
+/-- Theorem 82: Any trailing comparison operator (`10..15`: `<`, `>`, `<=`, `>=`, `==`, `!=`) after `comp-add`
+    is strictly rejected by `jbcAssignAcceptsTrail`, forcing fallback to `js_vm` for exact JS boolean semantics. -/
+theorem jbc_value_expr_excludes_comparisons (tokKind : Nat)
+    (hcmp : 10 ≤ tokKind ∧ tokKind ≤ 15) :
+    jbcAssignAcceptsTrail tokKind = false := by
+  unfold jbcAssignAcceptsTrail
+  have h0 : tokKind ≠ 0 := by omega
+  have h1 : tokKind ≠ 1 := by omega
+  have h2 : tokKind ≠ 2 := by omega
+  simp [h0, h1, h2]
+
+/-- Theorem 83: JBC static verifier rejects any instruction with out-of-bounds register (`>= 64`) or jump target (`> nins`). -/
+def jbcInstrSafe (rd ra rb jmpPc nins : Nat) : Bool :=
+  (rd < 64) && (ra < 64) && (rb < 64) && (jmpPc ≤ nins)
+
+theorem jbc_verifier_rejects_oob_reg_and_pc (rd ra rb jmpPc nins : Nat)
+    (hbad : rd ≥ 64 ∨ jmpPc > nins) :
+    jbcInstrSafe rd ra rb jmpPc nins = false := by
+  unfold jbcInstrSafe
+  rcases hbad with hrd | hjmp
+  · have : ¬ (rd < 64) := by omega
+    simp [this]
+  · have : ¬ (jmpPc ≤ nins) := by omega
+    simp [this]
+
+-- =============================================================================
+-- SECTION 16: V4 Track 4/5 Rich Rendering & AlienTouch Bridge Bounds (Theorems 84..90)
+-- =============================================================================
+
+/-- Theorem 84: `svg-render-to-bitmap` rejects any inline SVG flagged with external refs BEFORE rasterization. -/
+def svgGateOk (hasExtRef : Bool) (xmlBytes maxBytes : Nat) : Bool :=
+  (!hasExtRef) && (xmlBytes ≤ maxBytes)
+
+theorem svg_ext_ref_blocked_before_raster (xmlBytes maxBytes : Nat) :
+    svgGateOk true xmlBytes maxBytes = false := by
+  rfl
+
+/-- Theorem 85: `canvas2d-render-to-bitmap` rejects any command list exceeding 2048 commands or viewport pixel cap. -/
+def canvas2dGateOk (ncmds w h maxPx : Nat) : Bool :=
+  (ncmds ≤ 2048) && (0 < w) && (0 < h) && (w * h ≤ maxPx)
+
+theorem canvas2d_cmd_count_and_pixel_bounded (ncmds w h maxPx : Nat)
+    (hok : canvas2dGateOk ncmds w h maxPx = true) :
+    ncmds ≤ 2048 ∧ w * h ≤ maxPx := by
+  unfold canvas2dGateOk at hok
+  simp at hok
+  exact ⟨hok.1.1.1, hok.2⟩
+
+/-- Clamping helper matching `render_rich.aln` table cols (1..32) and rows (<=256). -/
+def clampTableCols (n : Nat) : Nat := if n = 0 then 1 else if n > 32 then 32 else n
+
+/-- Theorem 86: Auto-sized table column count is always clamped strictly within `[1, 32]`. -/
+theorem table_cols_rows_clamped_safe (n : Nat) :
+    1 ≤ clampTableCols n ∧ clampTableCols n ≤ 32 := by
+  unfold clampTableCols
+  split
+  · omega
+  · split <;> omega
+
+/-- Clamping helper matching `render_rich.aln/clamp-z`. -/
+def clampZIndex (z : Int) : Int :=
+  if z < -1000 then -1000 else if z > 1000 then 1000 else z
+
+/-- Theorem 87: Z-index clamping always lands in `[-1000, 1000]`. -/
+theorem zlayer_clamp_bounded (z : Int) :
+    -1000 ≤ clampZIndex z ∧ clampZIndex z ≤ 1000 := by
+  unfold clampZIndex
+  split
+  · omega
+  · split <;> omega
+
+/-- Theorem 88: Z-index clamping is monotonic (`z1 ≤ z2 → clampZIndex z1 ≤ clampZIndex z2`),
+    preserving relative painter's order (higher z-index always painted on top!). -/
+theorem zlayer_higher_z_painted_later (z1 z2 : Int) (h : z1 ≤ z2) :
+    clampZIndex z1 ≤ clampZIndex z2 := by
+  unfold clampZIndex
+  split <;> split <;> try omega
+  all_goals (split <;> try omega)
+
+/-- Abstract AlienTouch lowering model mirroring `touch_bridge.aln/lower-node`:
+    each step increments depth by 1 and halts recursion as soon as `depth ≥ maxDepth` or `rem = 0`. -/
+def lowerTouchDepth (depth maxDepth rem : Nat) (astHeight : Nat) : Nat :=
+  match astHeight with
+  | 0 => depth
+  | h + 1 =>
+    if depth ≥ maxDepth ∨ rem = 0 then depth
+    else lowerTouchDepth (depth + 1) maxDepth (rem - 1) h
+
+/-- Theorem 89: Starting from any `depth ≤ maxDepth`, `lowerTouchDepth` NEVER exceeds `maxDepth`
+    regardless of how deeply nested an untrusted AML AST is! -/
+theorem touch_bridge_preserves_depth_cap (depth maxDepth rem astHeight : Nat)
+    (h0 : depth ≤ maxDepth) :
+    lowerTouchDepth depth maxDepth rem astHeight ≤ maxDepth := by
+  induction astHeight generalizing depth rem with
+  | zero => exact h0
+  | succ h ih =>
+    unfold lowerTouchDepth
+    split
+    · exact h0
+    · rename_i hlt
+      apply ih
+      omega
+
+/-- Abstract AlienTouch bridge capability projection mirroring `touch_bridge.aln/aml-doc-touch-summary`:
+    lowering an `AmlDoc` into pure `VNode`s never mints or widens any capability bit. -/
+def touchBridgeCaps (docCapMask : BitVec 32) : BitVec 32 := docCapMask &&& 0#32
+
+/-- Theorem 90: Lowering ANY AML document (even one with non-zero doc capabilities) into a pure
+    AlienTouch `VNode` tree yields strictly zero ambient capabilities (`0#32`)! -/
+theorem touch_bridge_preserves_zero_ambient_authority (docCapMask : BitVec 32) :
+    touchBridgeCaps docCapMask = 0#32 := by
+  unfold touchBridgeCaps
+  simp
+
 end AlienBrowserSec

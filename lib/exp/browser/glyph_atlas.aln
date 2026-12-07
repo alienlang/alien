@@ -7,7 +7,8 @@
 ;;;   3. Dark/Light prefers-color-scheme semantic ThemePalette tokens and form/selection helpers.
 
 (module exp.browser.glyph_atlas
-  (export make-glyph3x5-lut make-text-spans draw-text-fast-buf! draw-text-fast-spans-buf!
+  (export make-glyph3x5-lut make-text-spans make-text-pat8-sc2
+          draw-text-fast-buf! draw-text-fast-spans-buf! draw-text-pat8-sc2!
           AtlasGlyph make-atlasglyph atlasglyph-p
           atlasglyph-gid atlasglyph-px atlasglyph-w atlasglyph-h
           atlasglyph-off-x atlasglyph-off-y atlasglyph-adv-q4 atlasglyph-alpha
@@ -108,6 +109,49 @@
            (sp2 (cat sp1 sp1))
            (sp3 (cat sp2 sp1)))
       (vec sp1 sp2 sp3)))
+
+  ;; Build 8 pre-baked 24-byte (6-pixel) sc=2 glyph-row pattern strings for opaque fg on known solid opaque bg.
+  ;; Eliminates per-bit cond branches & 4-call pat=5 overhead with 100% pixel-exact output inside solid fills!
+  (def make-text-pat8-sc2 ((fg-rgba i64) (bg-rgba i64)) -> (vec str)
+    (let* ((f (make-px-run 2 (fxand (fxshr fg-rgba 24) 255) (fxand (fxshr fg-rgba 16) 255)
+                (fxand (fxshr fg-rgba 8) 255) 255 (strbuf-new 8)))
+           (b (make-px-run 2 (fxand (fxshr bg-rgba 24) 255) (fxand (fxshr bg-rgba 16) 255)
+                (fxand (fxshr bg-rgba 8) 255) 255 (strbuf-new 8))))
+      (vec "" (cat b b f) (cat b f b) (cat b f f)
+           (cat f b b) (cat f b f) (cat f f b) (cat f f f))))
+
+  ;; Unrolled 5-row sc=2 interior text loop over known solid background using pre-baked 24-byte pattern lookup.
+  (def- draw-str-pat8-sc2-loop! ((buf !u8-vec) (base i64) (stride i64) (s2 i64) (lut i64-vec)
+                                 (pat8 (vec str)) (txt str) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n)
+      buf
+      (let* ((ch (byte txt i))
+             (mask (if (fx< ch 128) (i64-vec-ref lut ch) 11114)))
+        (if (fx= mask 0)
+          (draw-str-pat8-sc2-loop! buf (fx+ base 32) stride s2 lut pat8 txt (fx+ i 1) n)
+          (let* ((p0 (fxand (fxshr mask 12) 7))
+                 (p1 (fxand (fxshr mask 9) 7))
+                 (p2 (fxand (fxshr mask 6) 7))
+                 (p3 (fxand (fxshr mask 3) 7))
+                 (p4 (fxand mask 7))
+                 ((b0 !u8-vec) (if (fx= p0 0) buf (let ((s (at pat8 p0))) (u8-vec-copy-str (u8-vec-copy-str buf base s) (fx+ base stride) s))))
+                 (y1 (fx+ base s2))
+                 ((b1 !u8-vec) (if (fx= p1 0) b0 (let ((s (at pat8 p1))) (u8-vec-copy-str (u8-vec-copy-str b0 y1 s) (fx+ y1 stride) s))))
+                 (y2 (fx+ y1 s2))
+                 ((b2 !u8-vec) (if (fx= p2 0) b1 (let ((s (at pat8 p2))) (u8-vec-copy-str (u8-vec-copy-str b1 y2 s) (fx+ y2 stride) s))))
+                 (y3 (fx+ y2 s2))
+                 ((b3 !u8-vec) (if (fx= p3 0) b2 (let ((s (at pat8 p3))) (u8-vec-copy-str (u8-vec-copy-str b2 y3 s) (fx+ y3 stride) s))))
+                 (y4 (fx+ y3 s2))
+                 ((b4 !u8-vec) (if (fx= p4 0) b3 (let ((s (at pat8 p4))) (u8-vec-copy-str (u8-vec-copy-str b3 y4 s) (fx+ y4 stride) s)))))
+            (draw-str-pat8-sc2-loop! b4 (fx+ base 32) stride s2 lut pat8 txt (fx+ i 1) n))))))
+
+  ;; Fast sc=2 opaque text blitter when entire run lies strictly inside clip AND known opaque background rect.
+  (def draw-text-pat8-sc2! ((buf !u8-vec) (w i64) (lut i64-vec) (pat8 (vec str))
+                            (txt str) (x i64) (y i64)) -> !u8-vec
+    (let* ((n (len txt))
+           (stride (fxshl w 2))
+           (base (fxshl (fx+ (fx* y w) x) 2)))
+      (draw-str-pat8-sc2-loop! buf base stride (fxshl stride 1) lut pat8 txt 0 n)))
 
   ;; Emit one horizontal 3-bit glyph scanline at `base` using prebuilt `sp1/sp2/sp3` spans.
   (def- blit-3bit-row1! ((buf !u8-vec) (base i64) (scb i64) (pat i64)
@@ -250,7 +294,9 @@
                (cond
                  ((or (fx= mask 0) (fx<= (fx+ x gw) cx0)) buf)
                  ((and (fx= aa 255) (fx>= x cx0) (fx<= (fx+ x gw) cx1) (fx>= y cy0) (fx<= (fx+ y gh) cy1))
-                  (blit-glyph-interior! buf (fxshl (fx+ (fx* y w) x) 2) stride row-step sc scb mask sp1 sp2 sp3))
+                  (if (fx= sc 2)
+                    (blit-glyph-sc2! buf (fxshl (fx+ (fx* y w) x) 2) stride row-step 8 16 mask 4 sp1 sp2 sp3)
+                    (blit-glyph-interior! buf (fxshl (fx+ (fx* y w) x) 2) stride row-step sc scb mask sp1 sp2 sp3)))
                  (t (draw-glyph-clipped! buf w cx0 cy0 cx1 cy1 mask x y sc 0 0 rr gg bb aa)))))
         (draw-str-mixed! b1 w cx0 cy0 cx1 cy1 stride row-step sc scb gw gh adv lut txt (fx+ i 1) n
           (fx+ x adv) y rr gg bb aa sp1 sp2 sp3))))
