@@ -294,7 +294,6 @@
                ((s2 !i64-vec) (words-load-range s1 b s eso lo (fx+ lo (fx* n 2)))))
           (if (fx= (rd s2 (hx wbad)) 0) s2 (set-err s2 (PG-ERR-CORRUPT)))))))
 
-
   ;; Initialize an empty page header of type ty for pid at b (n 0, free-start 64, free-end 4096, no siblings). Only the
   ;; first 16 words are cleared: every reader and image writer touches just the header and the live entry slots.
   (def- page-init ((st !i64-vec) (b i64) (pid i64) (ty i64)) -> !i64-vec
@@ -370,7 +369,6 @@
   (def- wal-crc-chunks ((cs (list str)) (c i64)) -> i64
     (if (null cs) c (wal-crc-chunks (cdr cs) (crc32c-str c (car cs) 0 (len (car cs))))))
 
-
   ;; Write the first n staged words (no-op when n is 0 or an error is pending).
   ;; In no-WAL mode (pager-nowal) the staged words are dropped unwritten instead.
   (def- wal-flush-n ((st !i64-vec) (n i64)) -> !i64-vec (!fs)
@@ -411,7 +409,6 @@
                   (hx wblen) (fx+ wl nw))
               (hx lsn) lsn)
           (hx r4) lsn)))
-
 
   ;; Append a compact page-image record for frame f (record header, LSN, pid, the 8 page header words, then the n live
   ;; entries: 11 + 2n words), stamping the page with the record's LSN first; LSN in r4.
@@ -952,11 +949,13 @@
 
   ;; stage-put once the buffer holds its frames.
   (def- stage-put-in ((st !i64-vec) (key i64) (v i64)) -> !i64-vec (!fs !fs-ro !try)
-    (let* (((s0 !i64-vec) (if (fx> (fx+ (rd st (hx wblen)) 8) (rx wbcap)) (wal-flush-all st) st))
-           ((s1 !i64-vec) (wal-rec s0 (wx sput) 5 0 key v))
-           (wl (rd s1 (hx wblen))) (l (rd s1 (hx lsn))) (sb (stb s1))
-           ((s2 !i64-vec) (gp/stage-add (wr (wr s1 (hx opstart) wl) (hx oplsn) l) sb key v)))
-      (if (fx>= (rd s2 sb) (rd s2 (fx+ sb 1))) (wr (stage-full s2) (hx r1) 0) (wr s2 (hx r1) 0))))
+    (let (((s0 !i64-vec) (if (fx> (fx+ (rd st (hx wblen)) 8) (rx wbcap)) (wal-flush-all st) st)))
+      (if (errp s0)
+        (wr s0 (hx r1) 0)
+        (let* (((s1 !i64-vec) (wal-rec s0 (wx sput) 5 0 key v))
+               (wl (rd s1 (hx wblen))) (l (rd s1 (hx lsn))) (sb (stb s1))
+               ((s2 !i64-vec) (gp/stage-add (wr (wr s1 (hx opstart) wl) (hx oplsn) l) sb key v)))
+          (if (fx>= (rd s2 sb) (rd s2 (fx+ sb 1))) (wr (stage-full s2) (hx r1) 0) (wr s2 (hx r1) 0))))))
 
   ;; Apply a full write buffer; when fewer than a quarter of its rows were new keys, return its frames and bypass the
   ;; buffer for the next buffer-full of puts.
@@ -1244,7 +1243,6 @@
            ((s2 !i64-vec) (if (errp s1) s1 (gp/fill-pairs s1 dst keys vals ord i e))) (pid (rd s2 (fmx f 0)))
            (rows (fx+ (rd s2 (hx rows)) m)))
       (wr (wr (wr (wal-rec (log-bulk s2 f m 1) (wx rowadd) 5 0 m 0) (hx seq) pid) (hx rows) rows) (hx r1) m)))
-
 
   ;; Finish a merge only if some keys were absent; pure overwrites leave the leaf layout unchanged. Four or more new keys
   ;; that all follow the old entries (a load) are logged as one bulk add plus a row count add, others by run-log.
@@ -1586,7 +1584,8 @@
     (cond
       ((errp st) st)
       ((and (fx= on 1) (fx< (rd st (hx cap)) 512)) (wr st (hx r1) 0))
-      (t (let (((s1 !i64-vec) (pager-checkpoint st))) (wr (wr s1 (hx nowal) (if (fx= on 1) 1 0)) (hx r1) 1)))))
+      (t (let (((s1 !i64-vec) (pager-checkpoint st)))
+           (if (errp s1) (wr s1 (hx r1) 0) (wr (wr s1 (hx nowal) (if (fx= on 1) 1 0)) (hx r1) 1))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 11. Recovery: meta selection, WAL replay with LSN idempotence and torn-tail truncation
@@ -1631,13 +1630,12 @@
   ;; Redo pairs i..cnt-1 of a multi-insert record (cnt pairs from byte po+16 of p, sz record words) on the leaf at b as
   ;; upserts; a size mismatch or a word outside the fixnum range is PG-ERR-WAL.
   (def- mins-replay ((st !i64-vec) (b i64) (p str) (po i64) (sz i64) (i i64) (cnt i64)) -> !i64-vec
-    (let* ((o (fx+ po (fx+ 16 (fx* i 16))))
-           (k (if (fx< i cnt) (bytes-i64-at p o) 0)) (v (if (fx< i cnt) (bytes-i64-at p (fx+ o 8)) 0)))
-      (cond
-        ((not (and (fx>= cnt 1) (fx<= cnt (MAXE)) (fx= sz (fx+ 5 (fx* cnt 2))))) (set-err st (PG-ERR-WAL)))
-        ((or (fx>= i cnt) (errp st)) st)
-        ((not (and (wb/fixp k) (wb/fixp v))) (set-err st (PG-ERR-WAL)))
-        (t (mins-replay (leaf-upsert-raw st b k v) b p po sz (fx+ i 1) cnt)))))
+    (cond
+      ((not (and (fx>= cnt 1) (fx<= cnt (MAXE)) (fx= sz (fx+ 5 (fx* cnt 2))))) (set-err st (PG-ERR-WAL)))
+      ((or (fx>= i cnt) (errp st)) st)
+      (t
+       (let* ((o (fx+ po (fx+ 16 (fx* i 16)))) (k (bytes-i64-at p o)) (v (bytes-i64-at p (fx+ o 8))))
+         (if (and (wb/fixp k) (wb/fixp v)) (mins-replay (leaf-upsert-raw st b k v) b p po sz (fx+ i 1) cnt) (set-err st (PG-ERR-WAL)))))))
 
   ;; Redo a compact page image (sz record words) on the page at b; a size that disagrees with its key count is
   ;; PG-ERR-WAL and a malformed layout PG-ERR-CORRUPT.
@@ -1797,11 +1795,15 @@
            (pager-checkpoint (stage-replay (if (and (fx= (rd s4 (hx mfall)) 1) (not (errp s4))) (fallback-fix s4) s4))))))))
 
   ;; Re-apply the write-buffer puts the WAL logged after its last flush marker (the buffer itself is lost with the
-  ;; process) through the batch path, last put of a key winning, before recovery's checkpoint.
+  ;; process) through the batch path, last put of a key winning, before recovery's checkpoint; a read failure is PG-ERR-IO.
   (def- stage-replay ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
-    (let* ((kv (if (errp st) (cons (i64-vec-make 0 0) (i64-vec-make 0 0)) (wb/stage-scan (rd st (hx walfd)) (rd st (hx woff)) (rd st (hx ckpt)))))
-           (n (i64-vec-len (car kv))))
-      (if (fx= n 0) st (batch-loop st (car kv) (cdr kv) (wb/pager-batch-order (car kv)) 0 n 0))))
+    (if (errp st)
+      st
+      (let ((kv (wb/stage-scan (rd st (hx walfd)) (rd st (hx woff)) (rd st (hx ckpt)))))
+        (cond
+          ((null kv) (set-err st (PG-ERR-IO)))
+          ((fx= (i64-vec-len (car kv)) 0) st)
+          (t (batch-loop st (car kv) (cdr kv) (wb/pager-batch-order (car kv)) 0 (i64-vec-len (car kv)) 0))))))
 
   ;; Format a fresh database: an empty root leaf at page 2, then a checkpoint writes it and both meta slots.
   (def- format-new ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
@@ -1911,8 +1913,6 @@
   (def PG-BULK-NOT-EMPTY () -> i64 3)
   ;; pager-bulk-load rejection: a key or value outside the 61-bit fixnum range.
   (def PG-BULK-RANGE () -> i64 4)
-
-
 
   ;; Fill the initialized page at b as node k of level lvl: a leaf (lvl 1) takes its entries and right sibling, an
   ;; internal page its leftmost child and separators over level lvl - 1 (pids from cbase); entries are centered.
