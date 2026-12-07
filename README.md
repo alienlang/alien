@@ -56,13 +56,13 @@ Alien is a pure, zero-libc native language compiling S-expression ASTs through *
 Green actors, gradual-to-strict types, machine-checked proofs, and 9-language rendering come built in.
 
 <!-- BENCH:HIGHLIGHTS_SPEED:START -->
-- **Fast Compilation & Native Speed**: Compiles **11.5x–67.3x faster** than C `-O2` / Rust `-O` (~36 ms cold); in steady-state runtime, `-O2` beats `rustc -O` by up to **6.39x**, Node.js by up to **9.94x**, Go by up to **3.14x**, and `gcc -O2` by up to **2.83x** ([compile & runtime benchmarks](#1-language)).
+- **Fast Compilation & Native Speed**: Compiles **11.5x–67.3x faster** than C `-O2` / Rust `-O` (~36 ms cold); beats C `-O2`, Rust `-O` (2.0x–6.4x), Go, Node, Erlang, and Python on [Mini-Alien runtime](#1-language).
 <!-- BENCH:HIGHLIGHTS_SPEED:END -->
 <!-- BENCH:HIGHLIGHTS_TOKENS:START -->
-- **Zero Syntax Overhead & Lowest Token Cost**: Pure S-expression ASTs eliminate parser ceremony and ownership boilerplate, using **1.5x–1.9x fewer LLM tokens** than Node.js, Go, Rust, and C11 (fewest of all 7 benchmarked languages, including Python) and keeping cold compiles around **~36 ms** ([token charts](docs/benchmarks.md#7-token-efficiency-code--binary-footprint), [compile benchmarks](#1-language)).
+- **Zero Syntax Overhead & Lowest Token Cost**: Pure S-expression ASTs use **1.5x–1.9x fewer LLM tokens** (`12.0k` vs `18.3k–22.5k`) and **2.0x–2.5x fewer LOC** than Go, Rust, and C with ~36 ms cold compiles.
 <!-- BENCH:HIGHLIGHTS_TOKENS:END -->
 <!-- BENCH:HIGHLIGHTS_CONC:START -->
-- **Lock-Free Parallelism & Green Actors (`--acr`)**: Wins **5/5** concurrency benchmarks across 6 languages (**61.4 ns/hop** ping-pong, **469.6k req/s** HTTP/1.1 keep-alive, **50,000** live actors at **1.59 KB/actor**), unifying zero-copy fork-join (`par-let`/`pmap`/`pfold`), distributed actors, and opt-in ACR networking (TLS 1.3, HTTP/1.1/2/3, QUIC, WebSocket, gRPC, Raft, CRDTs; [Concurrency Guide](docs/concurrency-guide.md), [concurrency benchmarks](#1-language)).
+- **Lock-Free Parallelism & Green Actors (`--acr`)**: Wins **5/5** across 6 languages (**61.4 ns/hop** ping-pong, **469.6k req/s** HTTP/1.1; beats Go **1.2x–2.8x**, Erlang **2.5x–6.5x**, and Node **1.3x–5.3x**).
 <!-- BENCH:HIGHLIGHTS_CONC:END -->
 - **Machine-Checked Safety & Self-Hosting:** Zero static hazards (vs 146 in Rust, 968 in C11) via `--verify-native` and automatic proofs ([bugs caught](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)).
   - Targets [10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant) with a 175-module compiler (`155` core + `20` ACR) certified at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart).
@@ -142,13 +142,18 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 </p>
 
 <!-- BENCH:STEADY_SUMMARY:START -->
-In runtime comparison on the `2.28M`-node corpus, Alien `-O2` beats `rustc -O` by **2.45x** on `parse-audit` (`133.0` vs `325.8 ms`) and **6.39x** on `parallel-batch` (`26.4` vs `168.3 ms`, zero-copy `pmap` + `with-arena`), beats Go by **2.33x** on `eval-symbolic` (`9.3` vs `21.7 ms`), beats Node.js by **2.2x–9.9x**, Erlang/BEAM by **6.5x–17.7x**, and Python by **18.7x–47.1x**, and beats `gcc -O2` (`158.3` / `74.6 ms`), while compiling **11.5x–67.3x faster** than C `-O2` / Rust `-O`, **1.9x** faster than Go (`-O1`), and **11.9x–23.7x** faster than Erlang `erlc`.
+- **Compiled rivals (`2.28M`-node corpus):** Alien `-O2` beats `rustc -O` by **2.0x–6.4x** (`26.4` vs `168.3 ms` on `parallel-batch`), `gcc -O2` by **1.2x–2.8x**, and Go by **1.1x–3.1x**.
+- **Managed & dynamic rivals:** Beats Node.js by **2.2x–9.9x**, Erlang/BEAM by **6.5x–17.7x**, and Python by **18.7x–47.1x** across steady-state workloads.
+- **Cold compile speed:** Compiles **11.5x–67.3x faster** than C `-O2` / Rust `-O`, **1.9x** faster than Go (`-O1`), and **11.9x–23.7x** faster than Erlang `erlc`.
 <!-- BENCH:STEADY_SUMMARY:END -->
 
 **ACR benchmarks:** [Six-language concurrency and HTTP/1.1](bench/acr/conc_bench/README.md) · [Four-language protocol and scale suite](bench/acr/proto_bench/README.md).
 
 <!-- BENCH:CONCURRENCY_SUMMARY:START -->
-On `W=4` workers (median of 5 runs, zero external packages, verified identical checksums), Alien ACR (`--acr -O2`) leads `pingpong` at **61.4 ns/hop** (**2.51x** faster than Go, **3.20x** faster than Node.js, **3.62x** faster than Erlang, **139x** faster than C pthreads, and **146x** faster than Rust `std`, at `1.35 MB` VmHWM), delivers **469.6k req/s** on HTTP/1.1 keep-alive (**5.29x** Node.js, **2.75x** Go `net/http`, and **2.47x** Erlang with full actor-per-connection isolation), beats Erlang on both `ring` (`130.9` vs `351.6 ns/hop`, **2.55x** faster than Node.js, **1.39x** faster than Go) and `churn` (`0.51` vs `3.32 us/actor`, **45.9x–74.2x** faster than C/Rust), and scales to `50,000` simultaneously live actors on 4 workers (where C/Rust hit OS-thread limits at `1,000`, while Go, Node.js, and Erlang use `2.79`, `3.65`, and `3.91 KB/actor` vs Alien's `1.59 KB/actor` guarded stacks).
+- **Ping-pong (`W=4` workers, median of 5 runs, verified checksums):** Leads at **61.4 ns/hop** (**2.51x** Go, **3.20x** Node.js, **3.62x** Erlang, **139x–146x** C/Rust; `1.35 MB` VmHWM).
+- **Ring & actor churn:** `ring` at **130.9 ns/hop** (**1.39x** Go, **2.55x** Node.js, **2.69x** Erlang); `churn` at **0.51 us/actor** (**6.51x** Erlang, **45.9x–74.2x** C/Rust).
+- **HTTP/1.1 keep-alive:** Delivers **469.6k req/s** (**2.75x** Go `net/http`, **2.47x** Erlang, **5.29x** Node.js) with actor-per-connection isolation.
+- **Fanout scale-up:** Scales to `50,000` live actors on 4 workers at `1.59 KB/actor` (vs Go `2.79`, Node.js `3.65`, Erlang `3.91 KB/actor`; C/Rust hit OS-thread limits at `1,000`).
 <!-- BENCH:CONCURRENCY_SUMMARY:END -->
 
 - **Protocol & TLS scale (`b429e9642`):** 320/320 concurrency + protocol checksums passed (`183k req/s` HTTPS keep-alive, `99.4k` gRPC/TLS, `1.59 KiB/actor` at 500k actors; C led unique-ID HTTP/1.1 `452k` vs `427k`; [scorecards](bench/acr/conc_bench/README.md)).
@@ -552,7 +557,7 @@ fun view(s: State): Any? {
 **Alien-ML (`lib/exp/ml/`, 138 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
 
 <!-- BENCH:ML_HEADLINE:START -->
-**vs PyTorch 2.15.0 (CPU):** 2.56x faster single GEMM, 2.48x faster batch-8 GEMM, 1.57x faster eager RMSNorm+GELU block, 1.98x faster fused block, 2.52x faster GPT-2 KV decode, 2.64x faster MiniGPT train step, 8,847x faster cold graph-plan compile ([details](#5-machine-learning-alien-ml)).
+**vs PyTorch 2.15.0 (CPU):** **1.57x–2.64x faster** across GEMM, fused blocks, KV decode & MiniGPT; **2,128x–33,579x faster** graph compile ([details](#5-machine-learning-alien-ml)).
 <!-- BENCH:ML_HEADLINE:END -->
 
 - **NVIDIA A100 single- & multi-GPU performance:**
@@ -615,7 +620,9 @@ def loss_and_grads(params, x, target):
 </p>
 
 <!-- BENCH:ML_BENCH_SUMMARY:START -->
-On `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, `0` leaked handles), Alien-ML compiles graph plans **2,128x–33,579x faster** than PyTorch `2.15.0+cpu` (`0.027`–`0.098 ms` vs `57.0`–`2,938 ms`), runs the MiniGPT training step **2.64x faster** (`1.84` vs `4.85 ms`), runs fused RMSNorm+GELU **1.98x faster** (`0.016` vs `0.032 ms`), and runs `256x256` single GEMM **2.56x faster** (`982` vs `384 GF/s`).
+- **Graph compile (`AMD EPYC-Genoa Processor`, `8` threads, `0` leaked handles):** Compiles graph plans **2,128x–33,579x faster** than PyTorch `2.15.0+cpu` (`0.027`–`0.098 ms` vs `57.0`–`2,938 ms`).
+- **GEMM & fused blocks:** Runs `256x256` GEMM **2.56x faster** (`982` vs `384 GF/s`) and fused RMSNorm+GELU **1.98x faster** (`0.016` vs `0.032 ms`).
+- **Training & KV decode:** Runs MiniGPT training step **2.64x faster** (`1.84` vs `4.85 ms`) and GPT-2 KV decode **2.52x faster** (`0.106` vs `0.266 ms/tok`).
 <!-- BENCH:ML_BENCH_SUMMARY:END -->
 
 <p align="center">
