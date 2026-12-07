@@ -14,10 +14,10 @@ For updates follow [@yarivs](http://x.com/yarivs).
 
 - **[1. Language](#1-language)** ([Intro](docs/language-intro.md) · [Guide](docs/language-guide.md))
   - **Replaces:** C/C++, Rust, Go, Erlang, Python, Node.js
-  - **Highlights:** 23.0x-67.3x faster compiles (~36 ms cold); beats C `-O2`, Rust `-O`, Go, and Node; [six-language ACR benchmarks](bench/acr/conc_bench/README.md).
+  - **Highlights:** 11.5x-67.3x faster compiles (~36 ms cold); beats C `-O2`, Rust `-O`, Go, and Node; [six-language ACR benchmarks](bench/acr/conc_bench/README.md).
 - **[2. Database (AlienDB)](#2-database-aliendb)** ([Guide](docs/ALIEN-DB-GUIDE.md))
   - **Replaces:** SQLite, LMDB, RocksDB, Valkey, `hnswlib`, FTS5
-  - **Highlights:** AlienQL-only embedded & distributed engine; wins 10/12 workloads (1.4x-55x native, 80.7x Wasm) with Cahill cross-shard SSI.
+  - **Highlights:** AlienQL-only embedded & distributed engine; wins 10/12 workloads (1.1x-55x native, 80.7x Wasm) with Cahill cross-shard SSI.
 - **[3. Web (AlienWeb & AlienMVC)](#3-web-alienweb)** ([Web Guide](docs/ALIEN-WEB-GUIDE.md) · [MVC Guide](docs/ALIEN-MVC-GUIDE.md))
   - **Replaces:** Go `net/http`, Node.js, Nginx, gRPC
   - **Highlights:** 474.6k req/s JSON API (2.21x Go, 3.66x Node), 574.8k RPC/s (beats C), 110.4k pages/s SSR; AlienMVC app in 211 LOC (2.4x smaller than Go).
@@ -29,7 +29,7 @@ For updates follow [@yarivs](http://x.com/yarivs).
   - **Highlights:** 53/7/0 (0 PyTorch wins) on A100-80GB Llama-3 inference; 140/144 (97.2%) on 192-vCPU Genoa CPU; 1.05x-3.70x on 4xA100 TP2/TP4.
 - **[6. Data Warehouse (AlienDW)](#6-data-warehouse-aliendw)** ([Guide](docs/ALIEN-DW-GUIDE.md))
   - **Replaces:** DuckDB, ClickHouse, Polars, DataFusion
-  - **Highlights:** AlienQL-only lakehouse beating DuckDB/ClickHouse/Polars/DataFusion across Core, ClickBench & TPC-H; 10B-row 8xA100 Q6 in 1.86 ms & 11.7x GPU OLAP->ML.
+  - **Highlights:** AlienQL-only lakehouse beating DuckDB/ClickHouse/Polars/DataFusion across Core, ClickBench & 22/22 TPC-H SF1; 1B-row 8xA100 Q6 in 1.86 ms & 10B-row (480 GB) in 1.98 s; 11.7x GPU OLAP->ML; 86 Lean proofs.
 - **[7. Operating System (AlienOS)](#7-operating-system-alienos)** ([API](docs/ALIEN-OS-API.md) · [Boot](docs/ALIEN-OS-BOOT.md) · [Design](docs/ALIEN-OS-DESIGN.md))
   - **Replaces:** C microkernels, Go/Node IPC glue, POSIX ambient authority
   - **Highlights:** 5/5 `/dev/kvm` Ring-0 syscalls match/beat C `-O3`; CR3+PCID IPC 10.1x Linux; 1,000 domains in 1.18 ms (118x Linux); 865 us warm KVM boot.
@@ -198,7 +198,7 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
 
 - **Wins 10/12 head-to-head workloads across 7 databases & mobile hardware** ([full benchmarks](docs/ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)):
   - **OLTP & columnar:** Beats LMDB (8.3x) and SQLite3 (12.9x) on 500k PKs; 1M-row columnar agg in **1.03 ms** (7.7x DuckDB, 31.1x SQLite3); sweeps RocksDB, LMDB, and SQLite3 4/4 on 1M-row 16 MiB-pool OLTP.
-  - **Vector, full-text & JSONB:** Beats C++ `hnswlib` on uniform/clustered HNSW (1.3x-1.4x QPS), SQLite FTS5 on BM25 (**12.9x-55.0x**, up to 312k QPS), and SQLite 3.54.1 on JSONB path equality (2.22x).
+  - **Vector, full-text & JSONB:** Beats C++ `hnswlib` on uniform/clustered HNSW (1.2x-1.4x QPS), SQLite FTS5 on BM25 (**12.9x-55.0x**, up to 312k QPS), and SQLite 3.54.1 on JSONB path equality (2.22x).
   - **RPC, Wasm & mobile:** `ALNR` v1 RPC beats PostgreSQL 17.2 on 8/8 SQL & 6/8 PL/pgSQL TPCB configs; `wasm32` AQL beats `sql.js` **80.7x** on 50k PKs; runs natively on Apple M4 Pro (13.2x SQLite3) and Android 15.
 - **Machine-checked safety & crash resilience:** **182 public proofs** (10 extracted + 172 sealed in [`AlienDbSafety.lean`](bench/verify/db/AlienDbSafety.lean), zero `sorry`) covering MVCC/SI, WAL, 2PC, Cahill SSI, PITR, and online shard splits.
   - Backed by 1,600/1,600 AQL property/chaos tests, 4,700+ fuzz seeds, 100 `ChaosDisk` crash seeds, live 3-process `SIGKILL` Raft failover, and Jepsen split/2PC chaos.
@@ -646,14 +646,14 @@ def loss_and_grads(params, x, target):
 
 ## 6. Data Warehouse (AlienDW)
 
-**AlienDW (`lib/exp/dw/`, 43 modules)** is an **AlienQL (`AQL`)-only** columnar lakehouse (`ALNDW1`/`ALNDWC1`) with staged & vectorized queries, disk-spilling external operators, and 11 verified PTX GPU OLAP kernels.
-It integrates natively with Arrow/Parquet/Iceberg v2, AlienDB HTAP, and zero-copy GPU VRAM handoff into Alien-ML.
+**AlienDW (`lib/exp/dw/`, 43 modules)** is an **AlienQL (`AQL`)-only** columnar lakehouse (`ALNDW1`/`ALNDWC1`) with staged & vectorized queries, disk-spilling external operators, and **16 statically-verified Alien PTX/CUDA GPU OLAP & ML kernels**.
+It integrates natively with direct-on-disk `io_uring` Parquet pushdown, Arrow/Iceberg v2, AlienDB HTAP, and zero-copy GPU VRAM handoff into Alien-ML.
 
 - **Beats DuckDB, ClickHouse (`chdb`), Polars & DataFusion bit-exact across CPU, Disk Spill & GPU:**
-  - **CPU OLAP:** **0.16-0.24 ms** Q1 1M, **0.003-6.32 ms** ClickBench 1M (up to **60x** ClickHouse), **1.08 ms** TPC-H SF1 Q6 & **13.82 ms** Q1 (**2.3x** DuckDB).
-  - **Disk spill & GPU:** **850 ms @ 108 MB RSS** on 8M-row/3M-group spill (DuckDB 1.4.5 OOMs at 48-128 MB); **1.86 ms** for **1B rows** on 8xA100 (**537B rows/s**); **6.88 ms** zero-copy GPU VRAM OLAP->ML training (**11.7x** faster than PCIe bounce).
-- **Verified optimizer & lakehouse:** **66/66 public zero-sorry Lean 4.36.0 theorems** ([`DwOptProofs.lean`](bench/verify/dw/DwOptProofs.lean)) across zone maps, 3VL, pushdown, MVCC/Raft, Iceberg v2, spill, and GPU striping, plus 21/21 suites.
-- **Clean AQL perimeter & open-format interop:** `alien-dw` CLI/REPL, `ALNR`/HTTP AQL server, SQL export-only rendering, W^X UDF JIT, bidirectional Parquet/Arrow/Iceberg v2, multimodal BM25+HNSW+TSDB, and zero-clang AArch64 AOT.
+  - **CPU OLAP & Parquet:** **0.16-0.24 ms** Q1 1M, **0.003-6.32 ms** ClickBench 1M (up to **60x** ClickHouse), full **22/22 TPC-H SF1** (`1.08 ms` Q6, `8.65 ms` Q1, `6.19 ms` Q2), and direct-on-disk `io_uring` Parquet pushdown (`0.08%-19.3%` bytes read).
+  - **Disk spill & 8xA100 GPU:** **850 ms @ 108 MB RSS** on 8M-row/3M-group spill (DuckDB 1.4.5 OOMs at 48-128 MB); **1B-row** Q6 in **1.86 ms** (**537B rows/s**) & **10B-row / 480 GB** 8xA100 OOV in **1.98 s**; **6.88 ms** zero-copy GPU VRAM OLAP->ML training (**11.7x** faster than PCIe bounce).
+- **Verified optimizer & lakehouse:** **86/86 public zero-sorry Lean 4.36.0 theorems** (+ 4 private lemmas, `0 sorry`; [`DwOptProofs.lean`](bench/verify/dw/DwOptProofs.lean)) across zone maps, 3VL, pushdown, MVCC/Raft, Iceberg v2, spill, and GPU striping, plus a **1,000/1,000** 4-oracle DuckDB fuzzer and 21/21 suites.
+- **Clean AQL perimeter, edge Wasm & open-format interop:** `alien-dw` CLI/REPL, `ALNR`/HTTP AQL server, **`2.76 MiB` `AlienDW-Wasm`** (`wasm32`) & AArch64 `--lib` C-ABI, SQL export-only rendering, W^X UDF JIT, bidirectional Parquet/Arrow/Iceberg v2, and multimodal BM25+HNSW+TSDB.
 
 **Start here:** **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md)**
 
@@ -882,7 +882,7 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
 - **[AlienTouch Guide](docs/EXP-TOUCH.md):** Native iOS UIKit, Android View, and Web/PWA UI engine (`lib/exp/touch/`), `AMBC v1` hot reload, AOT C11/ARM64, and [`AlienPic`](examples/alienpic/README.md).
 - **[AlienBrowser Design](docs/ALIEN-BROWSER-DESIGN.md):** Verified browser engine (`lib/exp/browser/`, 30 modules) with sub-400 us paint, JBC JS, PDF, Wasm, and 74 Lean proofs.
 - **[Alien-ML User Guide](docs/ML-GUIDE.md):** Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP training, quantized serving, and 352 proofs.
-- **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md):** AlienQL columnar lakehouse (`lib/exp/dw/`, 40 modules), Parquet/Arrow/Iceberg v2, 1B-row GPU OLAP, and 66 public Lean proofs.
+- **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md):** AlienQL columnar lakehouse (`lib/exp/dw/`, 43 modules), Parquet/Arrow/Iceberg v2, 10B-row GPU OLAP, and 86 public Lean proofs.
 - **[AlienOS App API & SDK](docs/ALIEN-OS-API.md):** Zero-ambient-authority capability OS SDK (`--caps none`), [x86-64 KVM boot](docs/ALIEN-OS-BOOT.md), Wasm32 kernel, and [three-layer design](docs/ALIEN-OS-DESIGN.md).
 
 **Verification, Security & Internals**
