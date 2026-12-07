@@ -1,0 +1,618 @@
+;;; CIE tristimulus, RGB encoding and perceptual color differences.
+;;; XYZ uses Y=1 for reference white; polar hues are in degrees.
+(module exp.color_cie
+  (import result :as r)
+  (import exp.ml.math_pure :as math)
+  (export ColorLimits color-limits color-default-limits color-lane-limit
+          color-rgb-to-linear color-linear-to-rgb color-linear-rgb-to-xyz color-xyz-to-linear-rgb
+          color-rgb-to-xyz color-xyz-to-rgb color-white color-adapt-xyz
+          color-xyz-to-xyy color-xyy-to-xyz color-xyz-to-uv color-uv-to-xyz
+          color-xyz-to-lab color-lab-to-xyz color-xyz-to-luv color-luv-to-xyz
+          color-lab-to-lch color-lch-to-lab color-delta-e2000
+          color-xyz-to-oklab color-oklab-to-xyz color-oklab-to-oklch color-oklch-to-oklab color-gamut-map-oklch
+          color-batch-srgb-to-lab color-batch-srgb-to-oklab color-batch-delta-e2000
+          color-atan2 color-hue)
+
+  ;; Bounds packed inputs and outputs in lanes rather than pixels.
+  (struct ColorLimits (lanes int))
+
+  ;; Carries a checked representation into a nominal or more specific type.
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
+
+  ;; Makes the default practical for large images but smaller than the runtime ceiling.
+  (def color-default-limits () -> ColorLimits (make-colorlimits 3000000))
+
+  ;; Rejects wide exact integers before any fixnum arithmetic or allocation.
+  (def color-limits ((n int)) -> (r/Result ColorLimits str)
+    (if (and (fixnump n) (fx> n 0) (fx<= n 33554432))
+      (r/Ok (make-colorlimits n)) (r/Err "color: invalid lane limit")))
+
+  ;; Checks reader-forgeable boxed records before using any field; zero denotes rejection.
+  (def (color-lane-limit a) ((raw a)) -> int
+    (if (colorlimits-p raw)
+      (let (((v (vec a)) (narrow raw)))
+        (if (fx= (len v) 2)
+          (let ((n (at v 1)))
+            (if (fixnump n)
+              (let (((i i64) (narrow n))) (if (and (fx> i 0) (fx<= i 33554432)) i 0)) 0)) 0)) 0))
+
+  ;; Expands bounded binary64 arithmetic without boxing temporary values.
+  (defmacro sq (x) `(let ((q# ,x)) (f64* q# q#)))
+
+  ;; Rejects infinities as well as NaNs.
+  (defmacro fin (x) `(f64= (f64- ,x ,x) 0.0))
+
+  ;; Tests the three coordinates without allocating a collection.
+  (defmacro fin3 (x y z) `(and (fin ,x) (fin ,y) (fin ,z)))
+
+  ;; Tests ordered binary64 comparisons, rejecting unordered operands.
+  (defmacro f64<= (x y) `(let ((x# ,x) (y# ,y)) (or (f64< x# y#) (f64= x# y#))))
+
+  ;; Reverses an ordered less-than-or-equal comparison.
+  (defmacro f64>= (x y) `(f64<= ,y ,x))
+
+  ;; Names the native square root used by the colorimetric formulas.
+  (defmacro f64-sqrt (x) `(f64sqrt ,x))
+
+  ;; Checks a physical tristimulus or a normalized white ratio.
+  (defmacro nonneg3 (x y z) `(and (f64>= ,x 0.0) (f64>= ,y 0.0) (f64>= ,z 0.0)))
+
+  ;; Fixes a shared evaluation order on all targets.
+  (defmacro dot (x y z a b c) `(f64+ (f64+ (f64* ,x ,a) (f64* ,y ,b)) (f64* ,z ,c)))
+
+  ;; Builds the packed interchange triple without cons cells.
+  (defmacro triple (x y z)
+    `(f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0) 0 ,x) 1 ,y) 2 ,z))
+
+  ;; Uses absolute magnitude without altering ordinary finite values.
+  (def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64* -1.0 x) x))
+
+  ;; Refines the positive cbrt seed once, using an odd extension for negative values.
+  (def- root3 ((x f64)) -> f64
+    (if (f64= x 0.0) x
+      (let* ((a (absf x)) (p (math/pow a 0.3333333333333333))
+             (q (f64+ p (f64/ (f64- (f64/ a (f64* p p)) p) 3.0))))
+        (if (f64< x 0.0) (f64* -1.0 q) q))))
+
+  ;; Forms a cube, the inverse of the odd cube root used by Oklab.
+  (def- cube ((x f64)) -> f64 (f64* (f64* x x) x))
+
+  ;; Evaluates atan of a small argument with the alternating odd series.
+  (def- atan-small ((x f64)) -> f64
+    (let ((z (f64* x x)))
+      (->> -0.037037037037037035
+        (f64* z) (f64+ 0.04) (f64* z) (f64+ -0.043478260869565216)
+        (f64* z) (f64+ 0.047619047619047616) (f64* z) (f64+ -0.05263157894736842)
+        (f64* z) (f64+ 0.058823529411764705) (f64* z) (f64+ -0.06666666666666667)
+        (f64* z) (f64+ 0.07692307692307693) (f64* z) (f64+ -0.09090909090909091)
+        (f64* z) (f64+ 0.1111111111111111) (f64* z) (f64+ -0.14285714285714285)
+        (f64* z) (f64+ 0.2) (f64* z) (f64+ -0.3333333333333333)
+        (f64* z) (f64* x) (f64+ x))))
+
+  ;; Reduces the first octant about pi/6 when required by the series.
+  (def- atan-unit ((x f64)) -> f64
+    (if (f64> x 0.2679491924311227)
+      (f64+ 0.5235987755982989
+        (atan-small (f64/ (f64- (f64* 1.7320508075688772 x) 1.0) (f64+ 1.7320508075688772 x))))
+      (f64* 1.0 (atan-small x))))
+
+  ;; Computes an angle from finite coordinates; the origin has canonical angle zero.
+  (def color-atan2 ((y f64) (x f64)) -> f64
+    (let* ((a (absf y)) (b (absf x))
+           (q (cond ((f64> a b) (f64- 1.5707963267948966 (atan-unit (f64/ b a))))
+                ((f64= b 0.0) 0.0) (t (f64* 1.0 (atan-unit (f64/ a b))))))
+           (p (if (f64< x 0.0) (f64- 3.141592653589793 q) q)))
+      (if (f64< y 0.0) (f64* -1.0 p) p)))
+
+  ;; Uses the shared [0,360) hue convention, canonicalizing the rounded endpoint.
+  (def color-hue ((a f64) (b f64)) -> f64
+    (let* ((h (f64* 57.29577951308232 (color-atan2 b a)))
+           (q (if (f64< h 0.0) (f64+ 360.0 h) h)))
+      (if (f64= q 360.0) 0.0 q)))
+
+  ;; Rejects overflow or a singular coordinate transform instead of returning a nonfinite lane.
+  (def- checked ((v f64-vec)) -> (r/Result f64-vec str)
+    (let ((x (f64-vec-ref v 0)) (y (f64-vec-ref v 1)) (z (f64-vec-ref v 2)))
+      (if (fin3 x y z) (r/Ok v) (r/Err "color: nonfinite result"))))
+
+  ;; Defines the six encodings independently of their RGB primary matrices.
+  (def- known-rgb? ((space sym)) -> bool
+    (case space ((srgb display-p3 rec2020 acescg adobergb prophotorgb) t) (else nil)))
+
+  ;; Decodes positive RGB, with IEC sRGB, BT.2020, Adobe and ROMM transfer constants.
+  (def- decode-pos ((space sym) (x f64)) -> f64
+    (case space
+      ((srgb display-p3) (if (f64<= x 0.04045) (f64/ x 12.92)
+                            (math/pow (f64/ (f64+ x 0.055) 1.055) 2.4)))
+      ((rec2020) (if (f64< x 0.08124286317105236) (f64/ x 4.5)
+                   (math/pow (f64/ (f64+ x 0.099296826809442) 1.099296826809442) 2.2222222222222223)))
+      ((adobergb) (math/pow x 2.19921875))
+      ((prophotorgb) (if (f64<= x 0.03125) (f64/ x 16.0) (math/pow x 1.8)))
+      (else x)))
+
+  ;; Encodes positive light, leaving the ACEScg linear encoding unchanged.
+  (def- encode-pos ((space sym) (x f64)) -> f64
+    (case space
+      ((srgb display-p3) (if (f64<= x 0.0031308) (f64* x 12.92)
+                            (f64- (f64* 1.055 (math/pow x 0.4166666666666667)) 0.055)))
+      ((rec2020) (if (f64< x 0.018053968510233858) (f64* x 4.5)
+                   (f64- (f64* 1.099296826809442 (math/pow x 0.45)) 0.099296826809442)))
+      ((adobergb) (math/pow x 0.4547069271758437))
+      ((prophotorgb) (if (f64<= x 0.001953125) (f64* x 16.0) (math/pow x 0.5555555555555556)))
+      (else x)))
+
+  ;; Extends encoding to signed out-of-gamut coordinates without clipping.
+  (def- code ((space sym) (inverse bool) (x f64)) -> f64
+    (let* ((a (absf x)) (v (if inverse (encode-pos space a) (decode-pos space a))))
+      (if (f64< x 0.0) (f64* -1.0 v) v)))
+
+  ;; Applies the RGB transfer function without changing primaries or white point.
+  (def- transfer ((space sym) (inverse bool) (x f64) (y f64) (z f64)) -> (r/Result f64-vec str)
+    (if (and (known-rgb? space) (fin3 x y z))
+      (checked (triple (code space inverse x) (code space inverse y) (code space inverse z)))
+      (r/Err "color: invalid RGB")))
+
+  ;; Turns encoded RGB into linear light using the selected space's transfer curve.
+  (def color-rgb-to-linear ((space sym) (x f64) (y f64) (z f64)) -> (r/Result f64-vec str)
+    (transfer space nil x y z))
+
+  ;; Turns linear light into encoded RGB without clipping.
+  (def color-linear-to-rgb ((space sym) (x f64) (y f64) (z f64)) -> (r/Result f64-vec str)
+    (transfer space t x y z))
+
+  ;; Multiplies a row-major three-by-three matrix by the coordinate triple.
+  (def- mul3 ((m (vec f64)) (x f64) (y f64) (z f64)) -> f64-vec
+    (triple (dot x y z (at m 0) (at m 1) (at m 2))
+            (dot x y z (at m 3) (at m 4) (at m 5))
+            (dot x y z (at m 6) (at m 7) (at m 8))))
+
+  ;; Uses primary-derived matrices and their full-precision inverses.
+  (def- rgb-matrix ((kind sym) (inverse bool)) -> (vec f64)
+    (case kind
+      ((srgb)
+       #(3.2409699419045213 -1.5373831775700932 -0.4986107602930032
+         -0.9692436362808794 1.8759675015077202 0.04155505740717556
+         0.055630079696993594 -0.20397695888897646 1.0569715142428784))
+      ((display-p3) (if inverse
+        #(2.4934969119414254 -0.9313836179191242 -0.4027107844507169
+          -0.8294889695615747 1.7626640603183465 0.023624685841943563
+          0.03584583024378446 -0.07617238926804183 0.9568845240076874)
+        #(0.4865709486482161 0.26566769316909306 0.19821728523436247
+          0.22897456406974875 0.6917385218365063 0.07928691409374498
+          0.0 0.04511338185890263 1.0439443689009757)))
+      ((rec2020) (if inverse
+        #(1.716651187971268 -0.3556707837763925 -0.25336628137365985
+          -0.666684351832489 1.6164812366349388 0.015768545813911142
+          0.017639857445310787 -0.042770613257808524 0.9421031212354739)
+        #(0.6369580483012911 0.14461690358620838 0.16888097516417208
+          0.262700212011267 0.677998071518871 0.05930171646986195
+          0.0 0.028072693049087438 1.0609850577107909)))
+      ((acescg) (if inverse
+        #(1.6410233796943259 -0.32480329418479 -0.23642469523761228
+          -0.6636628587229829 1.6153315916573379 0.016756347685530148
+          0.011721894328375372 -0.008284441996237407 0.9883948585390213)
+        #(0.6624541811085053 0.13400420645643313 0.15618768700490782
+          0.27222871678091454 0.6740817658111484 0.05368951740793706
+          -0.005574649490394108 0.004060733528982826 1.0103391003129973)))
+      ((adobergb) (if inverse
+        #(2.041587903810746 -0.5650069742788595 -0.34473135077832956
+          -0.9692436362808795 1.8759675015077204 0.04155505740717555
+          0.013444280632031132 -0.11836239223101835 1.0151749943912054)
+        #(0.5766690429101307 0.18555823790654627 0.18822864623499472
+          0.2973449752505361 0.627363566255466 0.07529145849399789
+          0.027031361386412343 0.07068885253582721 0.9913375368376389)))
+      (else (if inverse
+        #(1.345798973102828 -0.2555801000799754 -0.05110628506753401
+          -0.5446224939028346 1.5082327413132781 0.020536032391479726
+          0.0 0.0 1.2119675456389452)
+        #(0.7977604896723026 0.13518583717574031 0.031349349581524806
+          0.28807112822929337 0.7118432178101014 8.565396060525903e-05
+          0.0 0.0 0.8251046025104602)))))
+
+  ;; Evaluates the sRGB transform without loading a boxed matrix in each batch lane.
+  (def- srgb-xyz ((x f64) (y f64) (z f64)) -> f64-vec
+    (triple (dot x y z 0.4123907992659594 0.35758433938387796 0.1804807884018343)
+      (dot x y z 0.2126390058715103 0.7151686787677559 0.07219231536073371)
+      (dot x y z 0.019330818715591825 0.11919477979462596 0.9505321522496607)))
+
+  ;; Shares the scalar and packed sRGB coefficients while other spaces use constant matrices.
+  (def- linear-xyz ((space sym) (x f64) (y f64) (z f64)) -> f64-vec
+    (if (eq space 'srgb) (srgb-xyz x y z) (mul3 (rgb-matrix space nil) x y z)))
+
+  ;; Converts linear RGB into its native-white XYZ with no clipping or implicit adaptation.
+  (def color-linear-rgb-to-xyz ((space sym) (x f64) (y f64) (z f64)) -> (r/Result f64-vec str)
+    (if (and (known-rgb? space) (fin3 x y z))
+      (checked (linear-xyz space x y z)) (r/Err "color: invalid RGB")))
+
+  ;; Converts native-white XYZ into linear RGB, retaining out-of-gamut values.
+  (def color-xyz-to-linear-rgb ((space sym) (x f64) (y f64) (z f64)) -> (r/Result f64-vec str)
+    (if (and (known-rgb? space) (fin3 x y z))
+      (checked (mul3 (rgb-matrix space t) x y z)) (r/Err "color: invalid XYZ or RGB space")))
+
+  ;; Composes transfer and matrix transforms under the space's native white.
+  (def color-rgb-to-xyz ((space sym) (x f64) (y f64) (z f64)) -> (r/Result f64-vec str)
+    (if (and (known-rgb? space) (fin3 x y z))
+      (checked (linear-xyz space (code space nil x) (code space nil y) (code space nil z)))
+      (r/Err "color: invalid RGB")))
+
+  ;; Returns encoded RGB, without silently adapting the source white or clipping.
+  (def color-xyz-to-rgb ((space sym) (x f64) (y f64) (z f64)) -> (r/Result f64-vec str)
+    (match (color-xyz-to-linear-rgb space x y z)
+      ((r/Ok v) (transfer space t (f64-vec-ref v 0) (f64-vec-ref v 1) (f64-vec-ref v 2)))
+      ((r/Err e) (r/Err e))))
+
+  ;; Returns 2-degree CIE reference whites normalized to Y=1.
+  (def- white-known ((w sym)) -> f64-vec
+    (case w
+      ((d65) (triple 0.9504559270516716 1.0 1.0890577507598784))
+      ((d50) (triple 0.9642956764295677 1.0 0.8251046025104602))
+      ((d55) (triple 0.9567982961086806 1.0 0.9213965001151276))
+      ((a) (triple 1.098466069456375 1.0 0.3558228003436005))
+      (else (triple 1.0 1.0 1.0))))
+
+  ;; Exposes the shared illuminant reference values without accepting misspellings.
+  (def color-white ((w sym)) -> (r/Result f64-vec str)
+    (case w ((d65 d50 d55 a e) (r/Ok (white-known w))) (else (r/Err "color: unknown white"))))
+
+  ;; Uses the published Bradford and Li et al. CAT16 cone matrices.
+  (def- cat-matrix ((kind sym) (inverse bool)) -> (vec f64)
+    (case kind
+      ((bradford) (if inverse
+        #(0.9869929054667123 -0.1470542564209901 0.15996265166373122
+          0.43230526972339445 0.5183602715367774 0.049291228212855594
+          -0.008528664575177328 0.04004282165408486 0.96848669578755)
+        #(0.8951 0.2664 -0.1614
+          -0.7502 1.7135 0.0367
+          0.0389 -0.0685 1.0296)))
+      (else (if inverse
+        #(1.862067855087233 -1.0112546305316843 0.14918677544445175
+          0.3875265432361372 0.6214474419314753 -0.008973985167612516
+          -0.01584149884933386 -0.03412293802851557 1.0499644368778496)
+        #(0.401288 0.650173 -0.051461
+          -0.250268 1.204414 0.045854
+          -0.002079 0.048952 0.953127)))))
+
+  ;; Applies one cone-response scaling with no assumptions about display gamut.
+  (def- adapt ((cat sym) (s f64-vec) (d f64-vec) (x f64) (y f64) (z f64)) -> f64-vec
+    (let* ((m (cat-matrix cat nil))
+           (cs (mul3 m (f64-vec-ref s 0) 1.0 (f64-vec-ref s 2)))
+           (cd (mul3 m (f64-vec-ref d 0) 1.0 (f64-vec-ref d 2)))
+           (cv (mul3 m x y z)))
+      (mul3 (cat-matrix cat t)
+        (f64* (f64-vec-ref cv 0) (f64/ (f64-vec-ref cd 0) (f64-vec-ref cs 0)))
+        (f64* (f64-vec-ref cv 1) (f64/ (f64-vec-ref cd 1) (f64-vec-ref cs 1)))
+        (f64* (f64-vec-ref cv 2) (f64/ (f64-vec-ref cd 2) (f64-vec-ref cs 2))))))
+
+  ;; Performs complete Bradford or CAT16 chromatic adaptation between named whites.
+  (def color-adapt-xyz ((cat sym) (src sym) (dst sym) (x f64) (y f64) (z f64)) -> (r/Result f64-vec str)
+    (if (and (or (eq cat 'bradford) (eq cat 'cat16)) (fin3 x y z))
+      (match (color-white src)
+        ((r/Err e) (r/Err e))
+        ((r/Ok s) (match (color-white dst)
+                   ((r/Err e) (r/Err e))
+                   ((r/Ok d) (if (eq src dst) (r/Ok (triple x y z)) (checked (adapt cat s d x y z)))))))
+      (r/Err "color: invalid CAT or XYZ")))
+
+  ;; Maps XYZ to chromaticity and luminance, with canonical xy=(0,0) at black.
+  (def color-xyz-to-xyy ((x f64) (y f64) (z f64)) -> (r/Result f64-vec str)
+    (let ((s (f64+ (f64+ x y) z)))
+      (cond ((not (and (fin s) (nonneg3 x y z))) (r/Err "color: invalid XYZ"))
+        ((f64= s 0.0) (r/Ok (triple 0.0 0.0 0.0)))
+        (t (r/Ok (triple (f64/ x s) (f64/ y s) y))))))
+
+  ;; Snaps a tiny negative reconstructed chromaticity to its physical zero boundary.
+  (def- snap-zero ((x f64)) -> f64
+    (if (and (f64< x 0.0) (f64>= x -4.0e-15)) 0.0 x))
+
+  ;; Reconstructs XYZ from xyY; tolerates last-bit overrun of x+y=1 on the Z=0 face.
+  (def color-xyy-to-xyz ((x f64) (y f64) (l f64)) -> (r/Result f64-vec str)
+    (let ((z (snap-zero (f64- 1.0 (f64+ x y)))))
+      (cond ((not (and (fin3 x y l) (nonneg3 x y l) (f64>= z 0.0))) (r/Err "color: invalid xyY"))
+        ((f64= l 0.0) (r/Ok (triple 0.0 0.0 0.0)))
+        ((f64= y 0.0) (r/Err "color: singular xyY"))
+        (t (checked (triple (f64* l (f64/ x y)) l (f64* l (f64/ z y))))))))
+
+  ;; Forms the denominator shared by CIE 1960 and CIE 1976 UCS coordinates.
+  (def- uv-den ((x f64) (y f64) (z f64)) -> f64 (dot x y z 1.0 15.0 3.0))
+
+  ;; Returns [u',v',Y] in CIE 1976 units, with canonical zero chromaticity at black.
+  (def color-xyz-to-uv ((x f64) (y f64) (z f64)) -> (r/Result f64-vec str)
+    (let ((d (uv-den x y z)))
+      (cond ((not (and (fin d) (nonneg3 x y z))) (r/Err "color: invalid XYZ"))
+        ((f64= d 0.0) (r/Ok (triple 0.0 0.0 0.0)))
+        (t (r/Ok (triple (f64* 4.0 (f64/ x d)) (f64* 9.0 (f64/ y d)) y))))))
+
+  ;; Reconstructs XYZ from [u',v',Y] in CIE 1976 units.
+  (def color-uv-to-xyz ((u f64) (v f64) (y f64)) -> (r/Result f64-vec str)
+    (let ((n (f64- (f64- 12.0 (f64* 3.0 u)) (f64* 20.0 v))))
+      (cond ((not (and (fin3 u v y) (nonneg3 u v y) (f64>= n -4.0e-15))) (r/Err "color: invalid u'v'Y"))
+        ((f64= y 0.0) (r/Ok (triple 0.0 0.0 0.0)))
+        ((f64= v 0.0) (r/Err "color: singular u'v'Y"))
+        (t (checked (triple (f64* y (f64* 2.25 (f64/ u v))) y
+                      (f64* y (f64/ (if (f64< n 0.0) 0.0 n) (f64* 4.0 v)))))))))
+
+  ;; Implements the exact rational CIELAB breakpoints (6/29)^3 and 6/29.
+  (def- lab-f ((x f64)) -> f64
+    (if (f64> x 0.008856451679035631) (root3 x) (f64+ 0.13793103448275862 (f64* x 7.787037037037037))))
+
+  ;; Reverses the CIELAB linear toe and cube-root segments.
+  (def- lab-inv ((x f64)) -> f64
+    (if (f64> x 0.20689655172413793) (cube x) (f64* 0.12841854934601665 (f64- x 0.13793103448275862))))
+
+  ;; Forms L* without subtracting nearly equal constants in the linear toe.
+  (def- lightness ((y f64) (fy f64)) -> f64
+    (if (f64> y 0.008856451679035631) (f64- (f64* 116.0 fy) 16.0) (f64* 903.2962962962963 y)))
+
+  ;; Computes CIELAB after the caller has resolved the reference white.
+  (def- lab ((wx f64) (wz f64) (x f64) (y f64) (z f64)) -> f64-vec
+    (let* ((a (lab-f (f64/ x wx))) (b (lab-f y)) (c (lab-f (f64/ z wz))))
+      (triple (lightness y b) (f64* 500.0 (f64- a b)) (f64* 200.0 (f64- b c)))))
+
+  ;; Computes reference-white CIELAB from nonnegative physical XYZ.
+  (def color-xyz-to-lab ((w sym) (x f64) (y f64) (z f64)) -> (r/Result f64-vec str)
+    (if (and (fin3 x y z) (nonneg3 x y z))
+      (match (color-white w)
+        ((r/Err e) (r/Err e))
+        ((r/Ok v) (checked (lab (f64-vec-ref v 0) (f64-vec-ref v 2) x y z))))
+      (r/Err "color: invalid XYZ")))
+
+  ;; Reconstructs XYZ, allowing finite signed components for out-of-gamut Lab.
+  (def color-lab-to-xyz ((w sym) (l f64) (a f64) (b f64)) -> (r/Result f64-vec str)
+    (if (fin3 l a b)
+      (match (color-white w)
+        ((r/Err e) (r/Err e))
+        ((r/Ok v) (let ((fy (f64/ (f64+ l 16.0) 116.0)))
+                   (checked (triple (f64* (f64-vec-ref v 0) (lab-inv (f64+ fy (f64/ a 500.0))))
+                              (if (f64<= l 8.0) (f64/ l 903.2962962962963) (cube fy))
+                              (f64* (f64-vec-ref v 2) (lab-inv (f64- fy (f64/ b 200.0)))))))))
+      (r/Err "color: invalid Lab")))
+
+  ;; Converts CIE 1976 UCS chromaticity into CIELUV relative to the given white.
+  (def color-xyz-to-luv ((w sym) (x f64) (y f64) (z f64)) -> (r/Result f64-vec str)
+    (match (color-xyz-to-uv x y z)
+      ((r/Err e) (r/Err e))
+      ((r/Ok uv) (match (color-white w)
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok v)
+                   (let* ((wx (f64-vec-ref v 0)) (d (uv-den wx 1.0 (f64-vec-ref v 2)))
+                          (l (lightness y (lab-f y))) (s (f64* 13.0 l)))
+                     (checked (triple l (f64* s (f64- (f64-vec-ref uv 0) (f64/ (f64* 4.0 wx) d)))
+                                (f64* s (f64- (f64-vec-ref uv 1) (f64/ 9.0 d)))))))))))
+
+  ;; Inverts CIELUV with an explicit black branch and a guarded chromaticity denominator.
+  (def color-luv-to-xyz ((w sym) (l f64) (u f64) (v f64)) -> (r/Result f64-vec str)
+    (if (and (fin3 l u v) (f64>= l 0.0))
+      (match (color-white w)
+        ((r/Err e) (r/Err e))
+        ((r/Ok white)
+         (if (f64= l 0.0)
+           (if (and (f64= u 0.0) (f64= v 0.0)) (r/Ok (triple 0.0 0.0 0.0)) (r/Err "color: singular Luv"))
+           (let* ((wx (f64-vec-ref white 0)) (d (uv-den wx 1.0 (f64-vec-ref white 2))) (s (f64* 13.0 l)))
+             (color-uv-to-xyz (snap-zero (f64+ (f64/ u s) (f64/ (f64* 4.0 wx) d)))
+               (snap-zero (f64+ (f64/ v s) (f64/ 9.0 d)))
+               (if (f64<= l 8.0) (f64/ l 903.2962962962963) (cube (f64/ (f64+ l 16.0) 116.0))))))))
+      (r/Err "color: invalid Luv")))
+
+  ;; Uses a scaled norm so nonzero tiny chromas retain their hue.
+  (def- hypot ((a f64) (b f64)) -> f64
+    (let* ((x (absf a)) (y (absf b)) (m (if (f64> x y) x y)))
+      (if (f64= m 0.0) 0.0 (f64* m (f64-sqrt (f64+ (sq (f64/ x m)) (sq (f64/ y m))))))))
+
+  ;; Converts Cartesian Lab to polar CIELCH with canonical achromatic hue.
+  (def color-lab-to-lch ((l f64) (a f64) (b f64)) -> (r/Result f64-vec str)
+    (if (fin3 l a b) (checked (triple l (hypot a b) (color-hue a b))) (r/Err "color: invalid Lab")))
+
+  ;; Accepts a bounded hue and converts polar CIELCH to Cartesian Lab.
+  (def color-lch-to-lab ((l f64) (c f64) (h f64)) -> (r/Result f64-vec str)
+    (if (and (fin3 l c h) (f64>= c 0.0) (f64>= h 0.0) (f64<= h 360.0))
+      (let ((rad (if (f64= h 360.0) 0.0 (f64* h 0.017453292519943295))))
+        (checked (triple l (f64* c (math/cos rad)) (f64* c (math/sin rad)))))
+      (r/Err "color: invalid LCh")))
+
+  ;; Runs the chroma ratio where finite and uses its rounded limit before the seventh power overflows.
+  (def- c7-factor ((c f64)) -> f64
+    (if (f64> c 1.0e8) 1.0
+      (let* ((x (f64/ c 25.0)) (x2 (f64* x x)) (x4 (f64* x2 x2)) (x7 (f64* (f64* x4 x2) x)))
+        (f64-sqrt (f64/ x7 (f64+ 1.0 x7))))))
+
+  ;; Averages finite magnitudes without overflowing when their sum is unrepresentable.
+  (defmacro mean-f64 (a b) `(f64+ (f64* 0.5 ,a) (f64* 0.5 ,b)))
+
+  ;; Handles the exact opposite-hue branch, including sub-ulp noise at 180 degrees.
+  (def- hue-diff ((h1 f64) (h2 f64)) -> f64
+    (let ((d (f64- h2 h1)))
+      (cond ((f64> d 180.00000000000003) (f64- d 360.0))
+        ((f64< d -180.00000000000003) (f64+ d 360.0)) (t d))))
+
+  ;; Averages corrected hues across the seam, using the non-gray hue for a gray pair.
+  (def- hue-mean ((gray bool) (h1 f64) (h2 f64)) -> f64
+    (let ((s (f64+ h1 h2)))
+      (cond (gray s) ((f64<= (absf (f64- h2 h1)) 180.00000000000003) (f64* 0.5 s))
+        ((f64< s 360.0) (f64* 0.5 (f64+ s 360.0))) (t (f64* 0.5 (f64- s 360.0))))))
+
+  ;; Applies Sharma-Wu-Dalal's perceptual hue weighting.
+  (def- hue-t ((h f64)) -> f64
+    (let ((p (f64* h 0.017453292519943295)))
+      (f64+ (f64+ (f64- 1.0 (f64* 0.17 (math/cos (f64- p 0.5235987755982988))))
+              (f64* 0.24 (math/cos (f64* 2.0 p))))
+        (f64- (f64* 0.32 (math/cos (f64+ (f64* 3.0 p) 0.10471975511965977)))
+          (f64* 0.20 (math/cos (f64- (f64* 4.0 p) 1.0995574287564276)))))))
+
+  ;; Measures the three normalized terms with the CIEDE2000 rotation term.
+  (def- metric-squared ((x f64) (y f64) (z f64) (rt f64)) -> f64
+    (f64+ (f64+ (sq x) (sq y)) (f64+ (sq z) (f64* rt (f64* y z)))))
+
+  ;; Scales extreme parametric distances before squaring so finite results stay representable.
+  (def- metric ((x f64) (y f64) (z f64) (rt f64)) -> f64
+    (let* ((a (absf x)) (b (absf y)) (c (absf z)) (ab (if (f64> a b) a b)) (m (if (f64> ab c) ab c)))
+      (if (or (f64> m 1.0e150) (and (f64> m 0.0) (f64< m 1.0e-150)))
+        (f64* m (f64sqrt (metric-squared (f64/ x m) (f64/ y m) (f64/ z m) rt)))
+        (f64sqrt (metric-squared x y z rt)))))
+
+  ;; Computes S_L, using the rounded linear limit before the squared mean can overflow.
+  (def- de-lightness-scale ((lm f64)) -> f64
+    (let ((a (absf lm)))
+      (if (f64> a 1.0e9) (f64+ 1.0 (f64* 0.015 a))
+        (let ((v (f64* lm lm)))
+          (f64+ 1.0 (f64/ (f64* 0.015 v) (f64-sqrt (f64+ 20.0 v))))))))
+
+  ;; Evaluates the weighted metric once both corrected chroma/hue pairs are known.
+  (def- de-weighted ((l1 f64) (l2 f64) (c1 f64) (c2 f64) (h1 f64) (h2 f64) (kl f64) (kc f64) (kh f64)) -> f64
+    (let* ((gray (or (f64= c1 0.0) (f64= c2 0.0))) (h (hue-mean gray h1 h2))
+           (c (mean-f64 c1 c2)) (sl (de-lightness-scale (f64- (mean-f64 l1 l2) 50.0)))
+           (sc (f64+ 1.0 (f64* 0.045 c))) (sh (f64+ 1.0 (f64* (f64* 0.015 c) (hue-t h))))
+           (theta (f64* 1.0471975511965976 (math/exp (f64* -1.0 (sq (f64/ (f64- h 275.0) 25.0))))))
+           (rt (f64* -2.0 (f64* (c7-factor c) (math/sin theta))))
+           (dh (if (or gray (f64= h1 h2)) 0.0 (f64* (f64* 2.0 (f64* (f64-sqrt c1) (f64-sqrt c2)))
+                              (math/sin (f64* 0.008726646259971648 (hue-diff h1 h2))))))
+           (x (f64/ (f64/ (f64- l2 l1) sl) kl)) (y (f64/ (f64/ (f64- c2 c1) sc) kc)) (z (f64/ (f64/ dh sh) kh)))
+      (f64* 1.0 (metric x y z rt))))
+
+  ;; Computes the corrected a* axes; exact identity needs no intermediate chroma.
+  (def- de ((l1 f64) (a1 f64) (b1 f64) (l2 f64) (a2 f64) (b2 f64) (kl f64) (kc f64) (kh f64)) -> f64
+    (if (and (f64= l1 l2) (f64= a1 a2) (f64= b1 b2)) 0.0
+      (let* ((c (mean-f64 (hypot a1 b1) (hypot a2 b2)))
+             (g (f64+ 1.0 (f64* 0.5 (f64- 1.0 (c7-factor c)))))
+             (x1 (f64* g a1)) (x2 (f64* g a2)))
+        (de-weighted l1 l2 (hypot x1 b1) (hypot x2 b2) (color-hue x1 b1) (color-hue x2 b2) kl kc kh))))
+
+  ;; Rejects nonfinite or nonpositive parametric factors.
+  (def- weights? ((kl f64) (kc f64) (kh f64)) -> bool
+    (and (fin3 kl kc kh) (f64> kl 0.0) (f64> kc 0.0) (f64> kh 0.0)))
+
+  ;; Computes weighted CIEDE2000 or reports an invalid or unrepresentable input.
+  (def color-delta-e2000 ((l1 f64) (a1 f64) (b1 f64) (l2 f64) (a2 f64) (b2 f64)
+                          (kl f64) (kc f64) (kh f64)) -> (r/Result f64 str)
+    (if (and (fin3 l1 a1 b1) (fin3 l2 a2 b2) (weights? kl kc kh))
+      (let ((d (de l1 a1 b1 l2 a2 b2 kl kc kh)))
+        (if (fin d) (r/Ok d) (r/Err "color: unrepresentable CIEDE2000")))
+      (r/Err "color: invalid Lab or weight")))
+
+  ;; Applies Ottosson's D65 cone transform, signed cube roots and opponent transform.
+  (def- oklab ((x f64) (y f64) (z f64)) -> f64-vec
+    (let* ((p (root3 (dot x y z 0.819022437996703 0.3619062600528904 -0.1288737815209879)))
+           (q (root3 (dot x y z 0.0329836539323885 0.9292868615863434 0.0361446663506424)))
+           (r (root3 (dot x y z 0.0481771893596242 0.2642395317527308 0.6335478284694309))))
+      (triple (dot p q r 0.2104542553 0.793617785 -0.0040720468)
+              (dot p q r 1.9779984951 -2.428592205 0.4505937099)
+              (dot p q r 0.0259040371 0.7827717662 -0.808675766))))
+
+  ;; Uses full-precision inverses of the forward matrices rather than rounded inverse coefficients.
+  (def- ok-xyz ((l f64) (a f64) (b f64)) -> f64-vec
+    (let* ((p (cube (dot l a b 0.9999999984505197 0.3963377921737678 0.21580375806075877)))
+           (q (cube (dot l a b 1.0000000088817607 -0.10556134232365633 -0.0638541747717059)))
+           (r (cube (dot l a b 1.0000000546724108 -0.08948418209496574 -1.2914855378640917))))
+      (triple (dot p q r 1.2268798758459243 -0.5578149944602171 0.2813910456659647)
+              (dot p q r -0.04057574521480089 1.112286803280317 -0.07171105806551642)
+              (dot p q r -0.07637293667466002 -0.4214933324022432 1.5869240198367816))))
+
+  ;; Converts nonnegative D65 XYZ into Oklab (the cone transform allows signed roots).
+  (def color-xyz-to-oklab ((x f64) (y f64) (z f64)) -> (r/Result f64-vec str)
+    (if (and (fin3 x y z) (nonneg3 x y z)) (checked (oklab x y z)) (r/Err "color: invalid XYZ")))
+
+  ;; Inverts the D65 Oklab transform, without clipping signed XYZ.
+  (def color-oklab-to-xyz ((l f64) (a f64) (b f64)) -> (r/Result f64-vec str)
+    (if (fin3 l a b) (checked (ok-xyz l a b)) (r/Err "color: invalid Oklab")))
+
+  ;; Shares the polar geometry of CIELCH, in Oklab units instead.
+  (def color-oklab-to-oklch ((l f64) (a f64) (b f64)) -> (r/Result f64-vec str)
+    (color-lab-to-lch l a b))
+
+  ;; Converts Oklch degrees to Cartesian Oklab without an RGB gamut assumption.
+  (def color-oklch-to-oklab ((l f64) (c f64) (h f64)) -> (r/Result f64-vec str)
+    (color-lch-to-lab l c h))
+
+  ;; Uses each target's native white for the in-gamut test and for encoded output.
+  (def- gamut-rgb ((space sym) (l f64) (a f64) (b f64)) -> f64-vec
+    (let* ((d65 (ok-xyz l a b))
+           (dx (f64-vec-ref d65 0)) (dy (f64-vec-ref d65 1)) (dz (f64-vec-ref d65 2))
+           (xyz (case space
+                  ((prophotorgb) (adapt 'bradford (white-known 'd65) (white-known 'd50) dx dy dz))
+                  ((acescg) (adapt 'bradford (white-known 'd65) (triple 0.9526460745698463 1.0 1.0088251843515859) dx dy dz))
+                  (else d65))))
+      (mul3 (rgb-matrix space t) (f64-vec-ref xyz 0) (f64-vec-ref xyz 1) (f64-vec-ref xyz 2))))
+
+  ;; Checks the actual linear RGB cube; nonfinite components are never accepted.
+  (def- in-gamut? ((v f64-vec)) -> bool
+    (let ((x (f64-vec-ref v 0)) (y (f64-vec-ref v 1)) (z (f64-vec-ref v 2)))
+      (and (nonneg3 x y z) (f64<= x 1.0) (f64<= y 1.0) (f64<= z 1.0))))
+
+  ;; Clamps only the neutral seed's small white-end overshoot from rounded Oklab coefficients.
+  (def- neutral-floor ((space sym) (l f64)) -> f64-vec
+    (let* ((v (gamut-rgb space l 0.0 0.0))
+           (x (f64-vec-ref v 0)) (y (f64-vec-ref v 1)) (z (f64-vec-ref v 2)))
+      (if (and (nonneg3 x y z) (f64<= x 1.000001) (f64<= y 1.000001) (f64<= z 1.000001)
+               (or (f64> x 1.0) (f64> y 1.0) (f64> z 1.0)))
+        (triple (if (f64> x 1.0) 1.0 x) (if (f64> y 1.0) 1.0 y) (if (f64> z 1.0) 1.0 z))
+        v)))
+
+  ;; Keeps the last legal RGB without clipping chromatic samples.
+  (def- gamut-search ((space sym) (l f64) (a f64) (b f64) (lo f64) (hi f64) (i i64) (best f64-vec)) -> f64-vec
+    (if (fx= i 0) best
+      (let* ((mid (f64* 0.5 (f64+ lo hi))) (v (gamut-rgb space l (f64* mid a) (f64* mid b))))
+        (if (in-gamut? v) (gamut-search space l a b mid hi (fx- i 1) v)
+          (gamut-search space l a b lo mid (fx- i 1) best)))))
+
+  ;; Searches a bounded chroma ray and returns encoded RGB inside the requested gamut.
+  (def color-gamut-map-oklch ((space sym) (l f64) (c f64) (h f64)) -> (r/Result f64-vec str)
+    (if (and (known-rgb? space) (f64>= l 0.0) (f64<= l 1.0) (fin c) (f64>= c 0.0))
+      (match (color-lch-to-lab l (if (f64> c 4.0) 4.0 c) h)
+        ((r/Err e) (r/Err e))
+        ((r/Ok v)
+         (cond ((f64= l 0.0) (r/Ok (triple 0.0 0.0 0.0)))
+           ((f64= l 1.0) (r/Ok (triple 1.0 1.0 1.0)))
+           (t (let* ((a (f64-vec-ref v 1)) (b (f64-vec-ref v 2)) (rgb (gamut-rgb space l a b))
+                     (best (if (in-gamut? rgb) rgb (gamut-search space l a b 0.0 1.0 48 (neutral-floor space l)))))
+                (if (in-gamut? best)
+                  (transfer space t (f64-vec-ref best 0) (f64-vec-ref best 1) (f64-vec-ref best 2))
+                  (r/Err "color: no representable neutral at this lightness")))))))
+      (r/Err "color: invalid gamut mapping input")))
+
+  ;; Validates the full packed shape and checked policy before allocating output storage.
+  (def- (batch-shape? a) ((n i64) (lim a)) -> bool
+    (let ((max (color-lane-limit lim)))
+      (and (fixnump max) (fx> n 0) (fx<= n max) (fx= (fxmod n 3) 0))))
+
+  ;; Converts finite sRGB triples into the selected perceptual space.
+  (def- batch-rgb ((oklab? bool) (src f64-vec) (out !f64-vec) (i i64) (n i64)) -> (r/Result f64-vec str)
+    (if (fx= i n) (r/Ok out)
+      (let* ((j (fx+ i 1)) (k (fx+ i 2)) (x (f64-vec-ref src i)) (y (f64-vec-ref src j)) (z (f64-vec-ref src k)))
+        (if (and (fin3 x y z) (nonneg3 x y z))
+          (let* ((xyz (srgb-xyz (decode-pos 'srgb x) (decode-pos 'srgb y) (decode-pos 'srgb z)))
+                 (a (f64-vec-ref xyz 0)) (b (f64-vec-ref xyz 1)) (c (f64-vec-ref xyz 2)))
+            (if (fin3 a b c)
+              (let* ((v (if oklab? (oklab a b c) (lab 0.9504559270516716 1.0890577507598784 a b c)))
+                     (l (f64-vec-ref v 0)) (p (f64-vec-ref v 1)) (q (f64-vec-ref v 2)))
+                (if (fin3 l p q)
+                  (batch-rgb oklab? src (f64-vec-set (f64-vec-set (f64-vec-set out i l) j p) k q) (fx+ i 3) n)
+                  (r/Err "color: nonfinite perceptual result")))
+              (r/Err "color: nonfinite XYZ")))
+          (r/Err "color: invalid packed sRGB")))))
+
+  ;; Produces packed D65 CIELAB from packed nonnegative encoded sRGB.
+  (def (color-batch-srgb-to-lab a) ((src f64-vec) (lim a)) -> (r/Result f64-vec str)
+    (let ((n (len src)))
+      (if (batch-shape? n lim) (batch-rgb nil src (f64-vec-make n 0.0) 0 n) (r/Err "color: invalid batch shape"))))
+
+  ;; Produces packed D65 Oklab from packed nonnegative encoded sRGB.
+  (def (color-batch-srgb-to-oklab a) ((src f64-vec) (lim a)) -> (r/Result f64-vec str)
+    (let ((n (len src)))
+      (if (batch-shape? n lim) (batch-rgb t src (f64-vec-make n 0.0) 0 n) (r/Err "color: invalid batch shape"))))
+
+  ;; Writes one distance per pair of packed Lab triples.
+  (def- batch-de ((a f64-vec) (b f64-vec) (out !f64-vec) (i i64) (j i64) (n i64) (kl f64) (kc f64) (kh f64))
+    -> (r/Result f64-vec str)
+    (if (fx= i n) (r/Ok out)
+      (let ((p (fx+ i 1)) (q (fx+ i 2)))
+        (match (color-delta-e2000 (f64-vec-ref a i) (f64-vec-ref a p) (f64-vec-ref a q)
+                 (f64-vec-ref b i) (f64-vec-ref b p) (f64-vec-ref b q) kl kc kh)
+          ((r/Err e) (r/Err e))
+          ((r/Ok d) (batch-de a b (f64-vec-set out j d) (fx+ i 3) (fx+ j 1) n kl kc kh))))))
+
+  ;; Checks both input extents and the weights before allocating the packed distances.
+  (def (color-batch-delta-e2000 a) ((first f64-vec) (second f64-vec) (kl f64) (kc f64) (kh f64) (lim a))
+    -> (r/Result f64-vec str)
+    (let ((n (len first)))
+      (if (and (fx= n (len second)) (batch-shape? n lim) (weights? kl kc kh))
+        (batch-de first second (f64-vec-make (fx/ n 3) 0.0) 0 0 n kl kc kh)
+        (r/Err "color: invalid batch shape or weight")))))
