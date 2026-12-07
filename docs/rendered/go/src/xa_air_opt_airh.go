@@ -5053,19 +5053,31 @@ func xaAirOptHKnownCloLocal(funcs any) any {
 	}
 }
 
-// Specialize known scalar calls and escape-free local closures before the existing sequential AIR-H inliner.
+// Specialize known scalar calls, local closures, IPA HOFs, inlining, and IPA return-value SROA.
 func xaAirOptHInlineM4bFns(funcs any, dataKinds any) any {
-	return xaAirOptHInlineLocalFns(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds)
+	return xaAirIpaRetSroa(
+		xaAirOptHInlineLocalFns(
+			xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds),
+			dataKinds,
+		),
+		dataKinds,
+	)
 }
 
-// Module-level AIR-H inlining pass (escape-free local closures devirtualized first), sharing immutable data.
+// Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, and IPA return-value SROA), sharing immutable data.
 func xaAirOptHInlineMod(hmod any) any {
 	if (!(pairp(hmod) && alEq(alHead(hmod), alSym("air-mod")))) {
 		return hmod
 	} else {
 		funcs := xaAirModFuncs(hmod)
 		dataKinds := xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), map[any]any{})
-		nfuns := xaAirOptHInlineLocalFns(xaAirSroaCloFns(funcs, dataKinds), dataKinds)
+		nfuns := xaAirIpaRetSroa(
+			xaAirOptHInlineLocalFns(
+				xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds),
+				dataKinds,
+			),
+			dataKinds,
+		)
 		if alEq(nfuns, funcs) {
 			return hmod
 		} else {

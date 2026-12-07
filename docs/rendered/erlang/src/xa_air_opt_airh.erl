@@ -5398,21 +5398,30 @@ xa_air_opt_h_known_clo_local(Funcs) ->
         false -> xa_air_opt_h_known_clo_fns(Funcs, Targets, nil)
     end.
 
-%% Specialize known scalar calls and escape-free local closures before the existing sequential AIR-H inliner.
+%% Specialize known scalar calls, local closures, IPA HOFs, inlining, and IPA return-value SROA.
 xa_air_opt_h_inline_m4b_fns(Funcs, DataKinds) ->
-    xa_air_opt_h_inline_local_fns(
-        xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(Funcs), DataKinds),
+    xa_air_ipa_ret_sroa(
+        xa_air_opt_h_inline_local_fns(
+            xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(Funcs), DataKinds), DataKinds),
+            DataKinds
+        ),
         DataKinds
     ).
 
-%% Module-level AIR-H inlining pass (escape-free local closures devirtualized first), sharing immutable data.
+%% Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, and IPA return-value SROA), sharing immutable data.
 xa_air_opt_h_inline_mod(Hmod) ->
     case (not ((is_list(Hmod) andalso Hmod =/= []) andalso (al_car(Hmod) =:= 'air-mod'))) of
         true -> Hmod;
         false ->
             Funcs = xa_air_mod_funcs(Hmod),
             DataKinds = xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(Hmod), #{}),
-            Nfuns = xa_air_opt_h_inline_local_fns(xa_air_sroa_clo_fns(Funcs, DataKinds), DataKinds),
+            Nfuns = xa_air_ipa_ret_sroa(
+                xa_air_opt_h_inline_local_fns(
+                    xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(Funcs, DataKinds), DataKinds),
+                    DataKinds
+                ),
+                DataKinds
+            ),
             case (Nfuns =:= Funcs) of
                 true -> Hmod;
                 false -> xa_air_mk_mod(xa_air_mod_name(Hmod), xa_air_mod_data(Hmod), Nfuns, xa_air_mod_attrs(Hmod))
