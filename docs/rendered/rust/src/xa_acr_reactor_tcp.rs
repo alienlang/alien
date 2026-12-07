@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 2 fns, 0 structs | 0 effectful]
 
 /// Return Alien-S v2 routines for owned-handle TCP reads: the worker scratch-region lookup, the stack-buffer entry for
 /// threads with no ACR worker, and the shared receive loop.
@@ -479,6 +479,281 @@ pub fn xa_acr_reactor_tcp_read_routines() -> Val {
                                     vec![sym("sys-void"), sym("munmap"), sym("buf"), sym("mcap")]
                                 ],
                                 vec![sym("ret"), sym("out")]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ]
+}
+
+/// Return Alien-S v2 routines for the owned-handle TCP peer address query.
+pub fn xa_acr_reactor_tcp_peer_routines() -> Val {
+    vec![
+        vec![
+            sym("routine"),
+            "rt_acr_tcp_peer_format",
+            vec![
+                vec![sym("ip"), sym("val")],
+                vec![sym("family"), sym("i64")],
+                vec![sym("port"), sym("i64")],
+                vec![sym("mapped"), sym("i64")]
+            ],
+            sym("->"),
+            vec![sym("val")],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("buf"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 64]]],
+                    vec![sym("p"), sym("ptr"), vec![sym("i64->ptr"), sym("buf")]],
+                    vec![sym("raw"), sym("i64"), vec![sym("-"), vec![sym("val->i64"), sym("ip")], 2]],
+                    vec![sym("n"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("raw")], 8]],
+                    vec![sym("pos"), sym("i64"), 64],
+                    vec![sym("rem"), sym("i64"), sym("port")]
+                ],
+                vec![
+                    sym("while"),
+                    vec![sym("=="), 1, 1],
+                    vec![sym("set!"), sym("pos"), vec![sym("-"), sym("pos"), 1]],
+                    vec![
+                        sym("store"),
+                        sym("i8"),
+                        sym("p"),
+                        sym("pos"),
+                        vec![sym("trunc"), sym("i8"), vec![sym("+"), 48, vec![sym("urem"), sym("rem"), 10]]]
+                    ],
+                    vec![sym("set!"), sym("rem"), vec![sym("udiv"), sym("rem"), 10]],
+                    vec![sym("if"), vec![sym("=="), sym("rem"), 0], vec![sym("break")]]
+                ],
+                vec![sym("set!"), sym("pos"), vec![sym("-"), sym("pos"), 1]],
+                vec![sym("store"), sym("i8"), sym("p"), sym("pos"), vec![sym("trunc"), sym("i8"), 58]],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), sym("family"), 10],
+                    vec![
+                        sym("progn"),
+                        vec![sym("set!"), sym("pos"), vec![sym("-"), sym("pos"), 1]],
+                        vec![sym("store"), sym("i8"), sym("p"), sym("pos"), vec![sym("trunc"), sym("i8"), 93]]
+                    ]
+                ],
+                vec![sym("set!"), sym("pos"), vec![sym("-"), sym("pos"), sym("n")]],
+                vec![
+                    sym("memcpy"),
+                    vec![sym("i64->ptr"), vec![sym("+"), sym("buf"), sym("pos")]],
+                    vec![sym("i64->ptr"), vec![sym("+"), sym("raw"), 16]],
+                    sym("n")
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("!="), sym("mapped"), 0],
+                    vec![
+                        sym("progn"),
+                        vec![sym("set!"), sym("pos"), vec![sym("-"), sym("pos"), 7]],
+                        vec![
+                            sym("memcpy"),
+                            vec![sym("i64->ptr"), vec![sym("+"), sym("buf"), sym("pos")]],
+                            vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "acr_d_tcp_peer_mapped"]]],
+                            7
+                        ]
+                    ]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), sym("family"), 10],
+                    vec![
+                        sym("progn"),
+                        vec![sym("set!"), sym("pos"), vec![sym("-"), sym("pos"), 1]],
+                        vec![sym("store"), sym("i8"), sym("p"), sym("pos"), vec![sym("trunc"), sym("i8"), 91]]
+                    ]
+                ],
+                vec![
+                    sym("ret"),
+                    vec![
+                        sym("call"),
+                        "rt_w1s_str_from_buf",
+                        vec![sym("+"), sym("buf"), sym("pos")],
+                        vec![sym("-"), 64, sym("pos")]
+                    ]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_acr_tcp_peer_addr",
+            vec![vec![sym("fd_val"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("call-void"), "rt_w1s_chk_cap", 8],
+            vec![
+                sym("let"),
+                vec![vec![sym("fw"), sym("i64"), vec![sym("val->i64"), sym("fd_val")]]],
+                vec![sym("if"), vec![sym("!="), vec![sym("and"), sym("fw"), 7], 0], vec![sym("ret"), vec![None]]],
+                vec![
+                    sym("let*"),
+                    vec![
+                        vec![sym("th"), sym("i64"), vec![sym("sar"), sym("fw"), 3]],
+                        vec![sym("fd"), sym("i64"), vec![sym("call"), "rt_acr_tcp_fd_get", sym("th")]]
+                    ],
+                    vec![sym("if"), vec![sym("<"), sym("fd"), 0], vec![sym("ret"), vec![None]]],
+                    vec![
+                        sym("let*"),
+                        vec![
+                            vec![
+                                sym("tbl"),
+                                sym("i64"),
+                                vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_fd_tbl"]], 0]
+                            ],
+                            vec![
+                                sym("ep"),
+                                sym("i64"),
+                                vec![sym("+"), sym("tbl"), vec![sym("shl"), vec![sym("and"), sym("th"), 4095], 6]]
+                            ],
+                            vec![
+                                sym("kind"),
+                                sym("i64"),
+                                vec![
+                                    sym("if"),
+                                    vec![sym("=="), sym("tbl"), 0],
+                                    -1,
+                                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("ep")], 24]
+                                ]
+                            ]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("!="), sym("kind"), 1],
+                            vec![
+                                sym("progn"),
+                                vec![sym("call-void"), "rt_acr_tcp_fd_put", sym("th")],
+                                vec![sym("ret"), vec![None]]
+                            ]
+                        ],
+                        vec![
+                            sym("let"),
+                            vec![
+                                vec![sym("sa_i"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 32]]],
+                                vec![sym("alen_i"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 8]]],
+                                vec![sym("rc"), sym("i64"), -1]
+                            ],
+                            vec![sym("memset"), vec![sym("i64->ptr"), sym("sa_i")], 0, 32],
+                            vec![
+                                sym("store"),
+                                sym("i32"),
+                                vec![sym("i64->ptr"), sym("alen_i")],
+                                0,
+                                vec![sym("trunc"), sym("i32"), 32]
+                            ],
+                            vec![
+                                sym("impl"),
+                                vec![
+                                    sym("windows"),
+                                    vec![
+                                        sym("set!"),
+                                        sym("rc"),
+                                        vec![sym("call"), "rt_pal_getpeername", sym("fd"), sym("sa_i"), sym("alen_i")]
+                                    ]
+                                ],
+                                vec![
+                                    sym("apple"),
+                                    vec![
+                                        sym("set!"),
+                                        sym("rc"),
+                                        vec![sym("call"), "rt_acr_sys_getpeername", sym("fd"), sym("sa_i"), sym("alen_i")]
+                                    ]
+                                ],
+                                vec![
+                                    sym("portable"),
+                                    vec![
+                                        sym("set!"),
+                                        sym("rc"),
+                                        vec![sym("call"), "rt_acr_sys_getpeername", sym("fd"), sym("sa_i"), sym("alen_i")]
+                                    ]
+                                ]
+                            ],
+                            vec![sym("call-void"), "rt_acr_tcp_fd_put", sym("th")],
+                            vec![sym("if"), vec![sym("<"), sym("rc"), 0], vec![sym("ret"), vec![None]]],
+                            vec![
+                                sym("let*"),
+                                vec![
+                                    vec![
+                                        sym("alen"),
+                                        sym("i64"),
+                                        vec![
+                                            sym("zext"),
+                                            sym("i64"),
+                                            vec![sym("load"), sym("i32"), vec![sym("i64->ptr"), sym("alen_i")], 0]
+                                        ]
+                                    ],
+                                    vec![
+                                        sym("fam"),
+                                        sym("i64"),
+                                        vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i16"), vec![sym("i64->ptr"), sym("sa_i")], 0]]
+                                    ],
+                                    vec![
+                                        sym("port"),
+                                        sym("i64"),
+                                        vec![
+                                            sym("or"),
+                                            vec![
+                                                sym("shl"),
+                                                vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i8"), vec![sym("i64->ptr"), sym("sa_i")], 2]],
+                                                8
+                                            ],
+                                            vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i8"), vec![sym("i64->ptr"), sym("sa_i")], 3]]
+                                        ]
+                                    ]
+                                ],
+                                vec![
+                                    sym("if"),
+                                    vec![sym("and"), vec![sym("=="), sym("fam"), 2], vec![sym(">="), sym("alen"), 16]],
+                                    vec![
+                                        sym("tailcall"),
+                                        "rt_acr_tcp_peer_format",
+                                        vec![sym("call"), "rt_acr_fmt_ipv4", vec![sym("+"), sym("sa_i"), 4]],
+                                        sym("fam"),
+                                        sym("port"),
+                                        0
+                                    ]
+                                ],
+                                vec![
+                                    sym("if"),
+                                    vec![sym("and"), vec![sym("=="), sym("fam"), 10], vec![sym(">="), sym("alen"), 28]],
+                                    vec![
+                                        sym("let"),
+                                        vec![vec![sym("addr"), sym("ptr"), vec![sym("i64->ptr"), vec![sym("+"), sym("sa_i"), 8]]]],
+                                        vec![
+                                            sym("if"),
+                                            vec![
+                                                sym("and"),
+                                                vec![sym("=="), vec![sym("load"), sym("i64"), sym("addr"), 0], 0],
+                                                vec![sym("=="), vec![sym("load"), sym("i16"), sym("addr"), 8], vec![sym("trunc"), sym("i16"), 0]],
+                                                vec![
+                                                    sym("=="),
+                                                    vec![sym("load"), sym("i16"), sym("addr"), 10],
+                                                    vec![sym("trunc"), sym("i16"), 65535]
+                                                ]
+                                            ],
+                                            vec![
+                                                sym("tailcall"),
+                                                "rt_acr_tcp_peer_format",
+                                                vec![sym("call"), "rt_acr_fmt_ipv4", vec![sym("+"), sym("sa_i"), 20]],
+                                                sym("fam"),
+                                                sym("port"),
+                                                1
+                                            ],
+                                            vec![
+                                                sym("tailcall"),
+                                                "rt_acr_tcp_peer_format",
+                                                vec![sym("call"), "rt_acr_fmt_ipv6", vec![sym("+"), sym("sa_i"), 8]],
+                                                sym("fam"),
+                                                sym("port"),
+                                                0
+                                            ]
+                                        ]
+                                    ]
+                                ],
+                                vec![sym("ret"), vec![None]]
                             ]
                         ]
                     ]

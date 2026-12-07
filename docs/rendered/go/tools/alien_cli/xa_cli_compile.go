@@ -1082,7 +1082,9 @@ func xacAppleAcrObjArgv(opts XacOpts, compiler string, objPath string) XacStrlis
 			return "xa-acr-compile-a64-obj-cli"
 		}
 	}()
-	r0 := reverse([]any{compiler, "--call", entry, "--", "--target", xacTargetName(opts), "--out-obj", objPath})
+	rBase := reverse([]any{compiler, "--call", entry})
+	rTc := xacPushOptFlag(rBase, "--strict-types", alGet(opts, "strict-types"))
+	r0 := append([]any{objPath, "--out-obj", xacTargetName(opts), "--target", "--"}, rTc)
 	r1 := xacPushOptFlag(r0, "--lib", xacEffectiveLibP(opts))
 	r2 := xacPushOptKv(r1, "--lib-prefix", alGet(opts, "lib-prefix"))
 	r2a := xacPushOptKv(r2, "--gc-size", alGet(opts, "gc-size"))

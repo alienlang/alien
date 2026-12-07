@@ -833,14 +833,10 @@ def xac_acr_conflict_err(opts: XacOpts) -> Any:
             (not (opts.get("sdk-version") is None)))):
         return cons(
             "compile",
-            ("--acr on " + opts.get("target") + " supports only --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size and" + " -O2")
+            ("--acr on " + opts.get("target") + " supports --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size," + " --strict-types and -O2")
         )
-    elif (al_truthy(xac_acr_obj_target_p(opts)) and
-        (al_truthy(opts.get("strict-types")) or al_truthy(opts.get("no-typecheck")))):
-        return cons(
-            "compile",
-            ("--acr on " + opts.get("target") + " does not support --strict-types or --no-typecheck")
-        )
+    elif (al_truthy(xac_acr_obj_target_p(opts)) and al_truthy(opts.get("no-typecheck"))):
+        return cons("compile", ("--acr on " + opts.get("target") + " does not support --no-typecheck"))
     elif (al_truthy(xac_acr_obj_target_p(opts)) and
         (al_truthy(opts.get("check-contracts")) or
             al_truthy(opts.get("debug-info")) or

@@ -881,14 +881,10 @@ pub fn xac_acr_conflict_err(opts: XacOpts) -> Val {
             (!opts.get("sdk-version").is_none()))) {
         cons(
             "compile",
-            concat("--acr on ", opts.get("target"), " supports only --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size and", " -O2")
+            concat("--acr on ", opts.get("target"), " supports --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size,", " --strict-types and -O2")
         )
-    } else if (al_truthy(&(xac_acr_obj_target_p(opts))) &&
-        (al_truthy(&(opts.get("strict-types"))) || al_truthy(&(opts.get("no-typecheck"))))) {
-        cons(
-            "compile",
-            concat("--acr on ", opts.get("target"), " does not support --strict-types or --no-typecheck")
-        )
+    } else if (al_truthy(&(xac_acr_obj_target_p(opts))) && al_truthy(&(opts.get("no-typecheck")))) {
+        cons("compile", concat("--acr on ", opts.get("target"), " does not support --no-typecheck"))
     } else if (al_truthy(&(xac_acr_obj_target_p(opts))) &&
         (al_truthy(&(opts.get("check-contracts"))) ||
             al_truthy(&(opts.get("debug-info"))) ||
