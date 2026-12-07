@@ -6,51 +6,37 @@
   (import exp.ddg_laplace :as lap)
   (export ddg-heat-distance ddg-heat-distance-at-time ddg-geodesic)
 
-  ;; Three-vector difference of packed vertices.
-  (def- delta3 ((p f64-vec) (i i64) (j i64)) -> (values f64 f64 f64)
-    (values (f64- (f64-vec-ref p i) (f64-vec-ref p j))
-            (f64- (f64-vec-ref p (fx+ i 1)) (f64-vec-ref p (fx+ j 1)))
-            (f64- (f64-vec-ref p (fx+ i 2)) (f64-vec-ref p (fx+ j 2)))))
+  ;; Inline 3D Euclidean norm matching mesh/norm3 bit-for-bit without public call overhead.
+  (defmacro norm3-m (x y z)
+    `(let* ((_nx ,x) (_ny ,y) (_nz ,z) (_ns (f64+ (f64+ (f64* _nx _nx) (f64* _ny _ny)) (f64* _nz _nz))))
+       (if (and (f64< _ns 1e300) (f64> _ns 1e-300)) (f64sqrt _ns) (mesh/norm3 _nx _ny _nz))))
 
-  ;; Cross product in the original face orientation.
-  (def- cross3 ((x f64) (y f64) (z f64) (u f64) (v f64) (w f64)) -> (values f64 f64 f64)
-    (values (f64- (f64* y w) (f64* z v)) (f64- (f64* z u) (f64* x w)) (f64- (f64* x v) (f64* y u))))
+  ;; Inline 3D dot product preserving exact left-to-right addition order.
+  (defmacro dot3-m (x y z u v w) `(f64+ (f64+ (f64* ,x ,u) (f64* ,y ,v)) (f64* ,z ,w)))
 
-  ;; Dot product of two vectors with architecture-independent association.
-  (def- dot3 ((x f64) (y f64) (z f64) (u f64) (v f64) (w f64)) -> f64
-    (f64+ (f64+ (f64* x u) (f64* y v)) (f64* z w)))
-
-  ;; Integrates the test-function gradients against the negative unit heat gradient.
-  (def- face-load ((p f64-vec) (u f64-vec) (a i64) (b i64) (c i64)) -> (values f64 f64 f64)
-    (let* ((ia (fx* a 3)) (ib (fx* b 3)) (ic (fx* c 3))
-           (ub (f64- (f64-vec-ref u b) (f64-vec-ref u a)))
-           (uc (f64- (f64-vec-ref u c) (f64-vec-ref u a))))
-      (bind (bx by bz) (delta3 p ib ia)
-        (bind (cx cy cz) (delta3 p ic ia)
-          (bind (nx ny nz) (cross3 bx by bz cx cy cz)
-            (let* ((len (mesh/norm3 nx ny nz)) (x (f64/ nx len)) (y (f64/ ny len)) (z (f64/ nz len)))
-              (bind (gx gy gz) (cross3 cx cy cz x y z)
-                (bind (hx hy hz) (cross3 x y z bx by bz)
-                  (let* ((dx (f64+ (f64* ub gx) (f64* uc hx)))
-                         (dy (f64+ (f64* ub gy) (f64* uc hy)))
-                         (dz (f64+ (f64* ub gz) (f64* uc hz)))
-                         (mag (mesh/norm3 dx dy dz)))
-                    (if (and (f64= mag 0.0) (f64= dx 0.0) (f64= dy 0.0) (f64= dz 0.0))
-                      (values 0.0 0.0 0.0)
-                      (let* ((vx (f64/ (f64- 0.0 dx) mag)) (vy (f64/ (f64- 0.0 dy) mag))
-                             (vz (f64/ (f64- 0.0 dz) mag))
-                             (lb (f64* 0.5 (dot3 gx gy gz vx vy vz)))
-                             (lc (f64* 0.5 (dot3 hx hy hz vx vy vz))))
-                        (values (f64- 0.0 (f64+ lb lc)) lb lc))))))))))))
-
-  ;; Scatters the face loads with the positive-stiffness sign convention G^T A X.
-  (def- divergence ((p f64-vec) (tris i32-vec) (u f64-vec) (h i64) (rhs !f64-vec)) -> !f64-vec
-    (if (fx>= h (i32-vec-len tris)) rhs
-      (let ((a (i32-vec-ref tris h)) (b (i32-vec-ref tris (fx+ h 1))) (c (i32-vec-ref tris (fx+ h 2))))
-        (bind (la lb lc) (face-load p u a b c)
-          (let ((va (f64+ (f64-vec-ref rhs a) la)) (vb (f64+ (f64-vec-ref rhs b) lb))
-                (vc (f64+ (f64-vec-ref rhs c) lc)))
-            (divergence p tris u (fx+ h 3) (f64-vec-set (f64-vec-set (f64-vec-set rhs a va) b vb) c vc)))))))
+  ;; Scatters per-face normalized heat-gradient loads directly into rhs with zero values boxing.
+  (def- divergence ((p f64-vec) (tris i32-vec) (u f64-vec) (h i64) (nt i64) (rhs !f64-vec)) -> !f64-vec
+    (if (fx>= h nt) rhs
+      (let* ((a (i32-vec-ref tris h)) (b (i32-vec-ref tris (fx+ h 1))) (c (i32-vec-ref tris (fx+ h 2)))
+             (ia (fx* a 3)) (ib (fx* b 3)) (ic (fx* c 3))
+             (ua (f64-vec-ref u a)) (ub (f64- (f64-vec-ref u b) ua)) (uc (f64- (f64-vec-ref u c) ua))
+             (ax (f64-vec-ref p ia)) (ay (f64-vec-ref p (fx+ ia 1))) (az (f64-vec-ref p (fx+ ia 2)))
+             (bx (f64- (f64-vec-ref p ib) ax)) (by (f64- (f64-vec-ref p (fx+ ib 1)) ay)) (bz (f64- (f64-vec-ref p (fx+ ib 2)) az))
+             (cx (f64- (f64-vec-ref p ic) ax)) (cy (f64- (f64-vec-ref p (fx+ ic 1)) ay)) (cz (f64- (f64-vec-ref p (fx+ ic 2)) az))
+             (nx (f64- (f64* by cz) (f64* bz cy))) (ny (f64- (f64* bz cx) (f64* bx cz))) (nz (f64- (f64* bx cy) (f64* by cx)))
+             (ln (norm3-m nx ny nz)) (x (f64/ nx ln)) (y (f64/ ny ln)) (z (f64/ nz ln))
+             (gx (f64- (f64* cy z) (f64* cz y))) (gy (f64- (f64* cz x) (f64* cx z))) (gz (f64- (f64* cx y) (f64* cy x)))
+             (hx (f64- (f64* y bz) (f64* z by))) (hy (f64- (f64* z bx) (f64* x bz))) (hz (f64- (f64* x by) (f64* y bx)))
+             (dx (f64+ (f64* ub gx) (f64* uc hx))) (dy (f64+ (f64* ub gy) (f64* uc hy))) (dz (f64+ (f64* ub gz) (f64* uc hz)))
+             (mag (norm3-m dx dy dz)))
+        (if (and (f64= mag 0.0) (f64= dx 0.0) (f64= dy 0.0) (f64= dz 0.0))
+          (divergence p tris u (fx+ h 3) nt rhs)
+          (let* ((vx (f64/ (f64- 0.0 dx) mag)) (vy (f64/ (f64- 0.0 dy) mag)) (vz (f64/ (f64- 0.0 dz) mag))
+                 (lb (f64* 0.5 (dot3-m gx gy gz vx vy vz)))
+                 (lc (f64* 0.5 (dot3-m hx hy hz vx vy vz)))
+                 (la (f64- 0.0 (f64+ lb lc)))
+                 (va (f64+ (f64-vec-ref rhs a) la)) (vb (f64+ (f64-vec-ref rhs b) lb)) (vc (f64+ (f64-vec-ref rhs c) lc)))
+            (divergence p tris u (fx+ h 3) nt (f64-vec-set (f64-vec-set (f64-vec-set rhs a va) b vb) c vc)))))))
 
   ;; Validates every boxed source before narrowing it to a packed index.
   (def- sources-valid? ((sources (vec int)) (n i64) (i i64)) -> bool
@@ -59,37 +45,37 @@
         (and (fixnump v) (fx>= v 0) (fx< v n) (sources-valid? sources n (fx+ i 1))))))
 
   ;; Produces the source mask and delta load; repeated indices represent one source.
-  (def- mark-sources ((sources (vec int)) (i i64) (pins !i32-vec) (rhs !f64-vec)) -> (tuple i32-vec f64-vec)
-    (if (fx>= i (vec-len sources)) (vec pins rhs)
+  (def- mark-sources ((sources (vec int)) (i i64) (pins !i32-vec) (rhs !f64-vec)) -> (pair i32-vec f64-vec)
+    (if (fx>= i (vec-len sources)) (cons pins rhs)
       (let ((v (vec-ref sources i)))
         (if (fixnump v)
           (mark-sources sources (fx+ i 1) (i32-vec-set pins v 1) (f64-vec-set rhs v 1.0))
-          (vec pins rhs)))))
+          (cons pins rhs)))))
 
   ;; Projects negative reconstruction undershoots to the non-negative distance range.
-  (def- nonnegative ((i i64) (x !f64-vec)) -> !f64-vec
+  (def- nonnegative ((i i64) (n i64) (x !f64-vec)) -> !f64-vec
     (cond
-      ((fx>= i (f64-vec-len x)) x)
-      ((f64< (f64-vec-ref x i) 0.0)
-       (nonnegative (fx+ i 1) (f64-vec-set x i 0.0)))
-      (t (nonnegative (fx+ i 1) x))))
+      ((fx>= i n) x)
+      ((f64< (f64-vec-ref x i) 0.0) (nonnegative (fx+ i 1) n (f64-vec-set x i 0.0)))
+      (t (nonnegative (fx+ i 1) n x))))
 
   ;; Diffuses the delta load, normalizes the heat gradient per face, then solves the pinned Poisson problem.
   (def- heat-solve ((m mesh/Mesh) (ops lap/DdgOperators) (sources (vec int)) (time f64) (lim lap/DdgLimits))
       -> (res/Result f64-vec str)
     (let* ((mass (lap/ddgoperators-mass ops)) (n (f64-vec-len mass)) (l (lap/ddgoperators-stiffness ops)))
-      (match (lap/ddg-mass-shift l mass time 1.0)
+      (match (lap/ddg-mass-shift-trusted l mass time 1.0)
         ((res/Err err) (res/Err err))
-        ((res/Ok heat)
+        ((res/Ok hd)
          (let* ((source (mark-sources sources 0 (i32-vec-make n 0) (f64-vec-make n 0.0)))
-                (pins (vec-ref source 0)) (zero (f64-vec-make n 0.0)))
-           (match (lap/ddg-solve heat (vec-ref source 1) zero lim)
+                (pins (car source)) (zero (f64-vec-make n 0.0)))
+           (match (lap/ddg-solve-dinv (car hd) (cdr hd) (cdr source) zero lim)
              ((res/Err err) (res/Err err))
              ((res/Ok u)
-              (let ((rhs (divergence (mesh/mesh-positions m) (mesh/mesh-tris m) u 0 (f64-vec-make n 0.0))))
-                (match (lap/ddg-solve-dirichlet l rhs pins zero lim)
+              (let* ((tr (mesh/mesh-tris m))
+                     (rhs (divergence (mesh/mesh-positions m) tr u 0 (i32-vec-len tr) (f64-vec-make n 0.0))))
+                (match (lap/ddg-solve-dirichlet-trusted l rhs pins zero lim)
                   ((res/Err err) (res/Err err))
-                  ((res/Ok x) (res/Ok (nonnegative 0 (f64-vec-scale x 1.0)))))))))))))
+                  ((res/Ok x) (res/Ok (nonnegative 0 n (f64-vec-scale x 1.0)))))))))))))
 
   ;; Validates the sources before assembly and chooses default time from unique edge lengths.
   (def- heat-checked ((m mesh/Mesh) (sources (vec int)) (time f64) (auto bool) (lim lap/DdgLimits))
@@ -103,7 +89,7 @@
          (match (lap/ddg-cotan-stiffness m lim)
            ((res/Err err) (res/Err err))
            ((res/Ok ops)
-            (if (not (lap/ddg-connected? ops)) (res/Err "ddg: heat distance requires a connected mesh")
+            (if (not (lap/ddg-connected-trusted? ops)) (res/Err "ddg: heat distance requires a connected mesh")
               (let ((h (lap/ddgoperators-mean-edge ops)))
                 (heat-solve m ops sources (if auto (f64* h h) time) lim)))))))))
 

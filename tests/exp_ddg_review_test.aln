@@ -133,6 +133,97 @@
          ((res/Err _) nil)
          ((res/Ok q) (and (close? e 8.0 1.0e-10) (= (f64->bits q) (f64->bits e)))))))))
 
+;; Checks that a Result returns the exact expected error string.
+(def- (err-eq? A) ((r (res/Result A str)) (want str)) -> bool
+  (match r ((res/Ok _) nil) ((res/Err e) (equal e want))))
+
+;; Checks that a Result returns any non-empty error string.
+(def- (err-any? A) ((r (res/Result A str))) -> bool
+  (match r ((res/Ok _) nil) ((res/Err e) (fx> (len e) 0))))
+
+;; M1 (Opus review): ddg-solve-dirichlet must reject matrices with any row lacking a diagonal entry.
+(def- dirichlet-missing-diag ((lim lap/DdgLimits)) -> bool
+  (let* ((want "sparse: preconditioner needs a positive finite diagonal")
+         (a0 (sp/make-csrmatrix 2 2 (i32-vec-from-list (list 0 0 1)) (i32-vec-from-list (list 1)) (f64-vec-from-list (list 1.0))))
+         (a1 (sp/make-csrmatrix 2 2 (i32-vec-from-list (list 0 1 2)) (i32-vec-from-list (list 1 1)) (f64-vec-from-list (list 1.0 1.0))))
+         (rhs0 (f64-vec-from-list (list 0.0 1.0)))
+         (rhs1 (f64-vec-from-list (list 1.0 1.0)))
+         (z (f64-vec-make 2 0.0))
+         (p0 (i32-vec-from-list (list 0 0)))
+         (p1 (i32-vec-from-list (list 1 0))))
+    (and (err-eq? (lap/ddg-solve-dirichlet a0 rhs0 p0 z lim) want)
+         (err-eq? (lap/ddg-solve-dirichlet a1 rhs1 p0 z lim) want)
+         (err-eq? (lap/ddg-solve-dirichlet a0 rhs0 p1 z lim) want))))
+
+;; M2a (Opus review): ddg-assemble-cached rejects topology/size mismatches and matches fresh assembly on identical tris.
+(def- cache-validation ((lim lap/DdgLimits)) -> bool
+  (let* ((ico0 (gen/mesh-icosphere 0.0 0.0 0.0 1.0 0))
+         (ico1 (gen/mesh-icosphere 0.0 0.0 0.0 1.0 1))
+         (tor (gen/mesh-torus 0.0 0.0 0.0 2.0 0.5 8 5))
+         (oct (octahedron))
+         (oct-copy (surface (mesh/mesh-positions (mesh/mesh-scale-translate oct 1.0 1.0 1.0 3.0 -2.0 5.0))
+                            (i32-vec-from-list (list 0 1 4 1 2 4 2 3 4 3 0 4 1 0 5 2 1 5 3 2 5 0 3 5))))
+         (oct-flip (surface (mesh/mesh-positions oct)
+                            (i32-vec-from-list (list 0 4 1 1 2 4 2 3 4 3 0 4 1 0 5 2 1 5 3 2 5 0 3 5)))))
+    (match (lap/ddg-build-cache ico1 lim)
+      ((res/Err _) nil)
+      ((res/Ok c1)
+       (match (lap/ddg-build-cache ico0 lim)
+         ((res/Err _) nil)
+         ((res/Ok c0)
+          (match (lap/ddg-build-cache oct lim)
+            ((res/Err _) nil)
+            ((res/Ok co)
+             (and (err-any? (lap/ddg-assemble-cached tor c1))
+                  (err-any? (lap/ddg-assemble-cached ico1 c0))
+                  (err-any? (lap/ddg-assemble-cached oct-flip co))
+                  (match (lap/ddg-assemble-cached oct-copy co)
+                    ((res/Err _) nil)
+                    ((res/Ok o1)
+                     (match (lap/ddg-cotan-stiffness oct-copy lim)
+                       ((res/Err _) nil)
+                       ((res/Ok o2)
+                        (and (equal (sp/csrmatrix-data (lap/ddgoperators-stiffness o1))
+                                    (sp/csrmatrix-data (lap/ddgoperators-stiffness o2)))
+                             (equal (lap/ddgoperators-mass o1) (lap/ddgoperators-mass o2))))))))))))))))
+
+;; M2b (Opus review): ddg-solve-dinv, ddg-mass-shift-trusted, ddg-solve-dirichlet-trusted, and ddg-connected-trusted? fail closed.
+(def- trusted-fastpath-validation ((lim lap/DdgLimits)) -> bool
+  (let* ((a-ok (sp/make-csrmatrix 2 2 (i32-vec-from-list (list 0 1 2)) (i32-vec-from-list (list 0 1)) (f64-vec-from-list (list 2.0 2.0))))
+         (a-oob (sp/make-csrmatrix 2 2 (i32-vec-from-list (list 0 1 2)) (i32-vec-from-list (list 5 1)) (f64-vec-from-list (list 2.0 2.0))))
+         (a-rect (sp/make-csrmatrix 2 3 (i32-vec-from-list (list 0 1 2)) (i32-vec-from-list (list 0 1)) (f64-vec-from-list (list 2.0 2.0))))
+         (a-ptr (sp/make-csrmatrix 2 2 (i32-vec-from-list (list 0 1)) (i32-vec-from-list (list 0 1)) (f64-vec-from-list (list 2.0 2.0))))
+         (a-nnz (sp/make-csrmatrix 2 2 (i32-vec-from-list (list 0 1 3)) (i32-vec-from-list (list 0 1)) (f64-vec-from-list (list 2.0 2.0))))
+         (rhs2 (f64-vec-from-list (list 1.0 1.0)))
+         (rhs1 (f64-vec-from-list (list 1.0)))
+         (dinv-ok (f64-vec-from-list (list 0.5 0.5)))
+         (dinv-short (f64-vec-from-list (list 0.5)))
+         (dinv-neg (f64-vec-from-list (list -0.5 0.5)))
+         (dinv-inf (f64-vec-from-list (list (bits->f64 9218868437227405312) 0.5)))
+         (z2 (f64-vec-make 2 0.0))
+         (p2 (i32-vec-from-list (list 1 0)))
+         (p1 (i32-vec-from-list (list 1))))
+    (and (err-any? (lap/ddg-solve-dinv a-ok dinv-short rhs2 z2 lim))
+         (err-any? (lap/ddg-solve-dinv a-oob dinv-ok rhs2 z2 lim))
+         (err-any? (lap/ddg-solve-dinv a-rect dinv-ok rhs2 z2 lim))
+         (err-any? (lap/ddg-solve-dinv a-ptr dinv-ok rhs2 z2 lim))
+         (err-any? (lap/ddg-solve-dinv a-nnz dinv-ok rhs2 z2 lim))
+         (err-eq? (lap/ddg-solve-dinv a-ok dinv-neg rhs2 z2 lim) "sparse: preconditioner needs a positive finite diagonal")
+         (err-eq? (lap/ddg-solve-dinv a-ok dinv-inf rhs2 z2 lim) "sparse: preconditioner needs a positive finite diagonal")
+         (err-any? (lap/ddg-mass-shift-trusted a-ok rhs1 1.0 1.0))
+         (err-any? (lap/ddg-mass-shift-trusted a-ptr rhs2 1.0 1.0))
+         (err-any? (lap/ddg-mass-shift-trusted a-rect rhs2 1.0 1.0))
+         (err-any? (lap/ddg-solve-dirichlet-trusted a-ok rhs1 p2 z2 lim))
+         (err-any? (lap/ddg-solve-dirichlet-trusted a-ok rhs2 p1 z2 lim))
+         (err-any? (lap/ddg-solve-dirichlet-trusted a-oob rhs2 p2 z2 lim))
+         (err-any? (lap/ddg-solve-dirichlet-trusted a-rect rhs2 p2 z2 lim)))))
+
+;; LOW-2 (Opus review): underflowing diagonal reciprocal in shifted heat solve preserves exact preconditioner error.
+(def- tiny-scale-heat ((lim lap/DdgLimits)) -> bool
+  (let* ((g (surface (grid-points 0 (f64-vec-make 75 0.0)) (grid-tris 0 (i32-vec-make 96 0))))
+         (tiny (mesh/mesh-scale-translate g 1.0e-160 1.0e-160 1.0e-160 0.0 0.0 0.0)))
+    (err-eq? (heat/ddg-geodesic tiny 0 lim) "sparse: preconditioner needs a positive finite diagonal")))
+
 ;; Labels every result independently so the same binary source reports pre-fix and post-fix outcomes.
 (def- report ((name str) (ok bool)) -> str (cat name (if ok "=PASS\n" "=FAIL\n")))
 
@@ -142,9 +233,13 @@
          (a (heat-star l)) (b (uv-drift l)) (c (heat-long l)) (d (flow-residual l))
          (e (translated-flow l nil)) (f (translated-flow l t)) (g (zero-spd l)) (h (zero-dirichlet l))
          (i (rejects-diagonal l)) (j (constant-energy (non-delaunay 1.0e-5) l))
-         (k (constant-energy (gen/mesh-icosphere 0.0 0.0 0.0 1.0 3) l)) (m (shifted-energy l)))
+         (k (constant-energy (gen/mesh-icosphere 0.0 0.0 0.0 1.0 3) l)) (m (shifted-energy l))
+         (n1 (dirichlet-missing-diag l)) (n2 (cache-validation l))
+         (n3 (trusted-fastpath-validation l)) (n4 (tiny-scale-heat l)))
     (cat (report "H1 obtuse heat" a) (report "H1 non-Delaunay UV" b) (report "H1 huge heat time" c)
          (report "H1 extreme centered flow" d) (report "H2 translated MCF" e) (report "H2 translated biharmonic" f)
          (report "M3 homogeneous SPD" g) (report "M3 homogeneous Dirichlet" h) (report "M4 sliver diagonal" i)
          (report "M5 constant disk" j) (report "M5 constant sphere" k) (report "M5 shifted affine energy" m)
-         (if (and a b c d e f g h i j k m) "ALL_TESTS_PASSED" "DDG_REVIEW_FAILED"))))
+         (report "R16-M1 dirichlet missing diag" n1) (report "R16-M2a cache validation" n2)
+         (report "R16-M2b trusted fastpath validation" n3) (report "R16-L2 tiny scale heat" n4)
+         (if (and a b c d e f g h i j k m n1 n2 n3 n4) "ALL_TESTS_PASSED" "DDG_REVIEW_FAILED"))))
