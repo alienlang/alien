@@ -631,15 +631,15 @@ def loss_and_grads(params, x, target):
 
 ## 6. Data Warehouse (AlienDW)
 
-**AlienDW (`lib/exp/dw/`, 43 modules)** is an **AlienQL (`AQL`)-only** columnar lakehouse (`ALNDW1`/`ALNDWC1`) with staged & vectorized queries, disk-spilling external operators, and **16 statically-verified Alien PTX/CUDA GPU OLAP & ML kernels**.
-It integrates natively with direct-on-disk `io_uring` Parquet pushdown, Arrow/Iceberg v2, AlienDB HTAP, and zero-copy GPU VRAM handoff into Alien-ML.
+**AlienDW (`lib/exp/dw/`, 47 modules)** is an **AlienQL (`AQL`)-only** columnar lakehouse (`ALNDW1`/`ALNDWC1`) with staged & vectorized queries, disk-spilling external operators, and **22 statically-verified Alien PTX/CUDA GPU OLAP & ML kernels**.
+It integrates natively with **5/5 #1 direct-on-disk `io_uring` Parquet pushdown**, Arrow/Iceberg v2, live AlienDB HTAP delta-stripes, and zero-copy 8xA100 GPU VRAM feature-store handoff into Alien-ML DDP.
 
-- **Beats DuckDB, ClickHouse (`chdb`), Polars & DataFusion bit-exact across CPU, Disk Spill & GPU:**
-  - **CPU OLAP & Parquet:** **0.16-0.24 ms** Q1 1M (**2.0x-56x** across **8/8** Core OLAP), **0.003-6.32 ms** ClickBench 1M (up to **60x** ClickHouse), **22/22** TPC-H SF1 (**4.5x-13.6x** DuckDB on core queries: `8.59 ms` Q6, `8.65 ms` Q1, `6.19 ms` Q2), and `io_uring` Parquet (**0.08%-19.3%** bytes read).
+- **Beats DuckDB, ClickHouse (`chdb`), Polars & DataFusion bit-exact across CPU, Direct-on-Disk Parquet, Disk Spill & GPU:**
+  - **CPU OLAP & Direct-on-Disk Parquet (`io_uring`, 5/5 #1 clean sweep):** **0.16-0.24 ms** Q1 1M (**2.0x-56x** across **8/8** Core OLAP), **0.003-6.32 ms** ClickBench 1M (up to **60x** ClickHouse), full **22/22 TPC-H SF1 Dynamic AQL** (`5.0x` Wave 9A speedup, beating DuckDB 1.4.5 full-suite wall time: `Q13=13.9 ms`, `Q18=24.9 ms`, `Q22=9.0 ms`), and **5/5 #1 direct-on-disk Parquet** (`0.227 ms` footer meta, `2.03 ms` pruned 5%, `3.93 ms` Q6, `24.4 ms` Q1 Snappy, `0.87 ms` ZSTD pruned; 100% pure zero-C Alien!).
   - **Streaming disk spill:** **850 ms @ 108 MB RSS** on 8M-row/3M-group spill (**1.09x** faster & **2.4x** less RAM than DuckDB 1.4.5, which OOMs at `48-128 MB`).
-  - **8xA100 GPU & VRAM->ML:** **1B-row** Q6 in **1.86 ms** (**537B rows/s**), **10B-row (480 GB, 1.5x cluster VRAM)** OOV in **1.98 s** (**5.06B rows/s**), and **6.88 ms** zero-copy VRAM OLAP->ML (**11.7x** faster than PCIe bounce).
-- **Verified optimizer & lakehouse:** **86/86 public Lean 4.36.0 theorems** (+ **4** private lemmas, **0 `sorry`**; [`DwOptProofs.lean`](bench/verify/dw/DwOptProofs.lean)) across zone maps, 3VL, pushdown, MVCC/Raft, Iceberg v2, spill, and GPU striping, plus **1,000/1,000** 4-oracle DuckDB fuzzing and **21/21** suites.
-- **Clean AQL perimeter, edge Wasm & open-format interop:** `alien-dw` CLI/REPL, `ALNR`/HTTP AQL server, **2.76 MiB** `AlienDW-Wasm` (**12.7x** smaller than DuckDB-Wasm) & AArch64 `--lib` C-ABI, SQL export-only rendering, W^X UDF JIT, bidirectional Parquet/Arrow/Iceberg v2, and multimodal BM25+HNSW+TSDB.
+  - **8xA100 GPU & VRAM->ML:** **600M-row SF100** multi-table Star-Join/CASE-Ratio + **1B-row** Q6 in **1.86 ms** (**537B rows/s**), **10B-row (480 GB, 1.5x cluster VRAM)** OOV in **1.98 s** (**5.06B rows/s**), **6.88 ms** single-GPU VRAM OLAP->ML (**11.7x** faster than PCIe bounce), and 8xA100 zero-copy VRAM feature-store -> **64M-row DDP ReLU MLP**.
+- **Verified optimizer & lakehouse:** **112/112 public zero-sorry Lean 4.36.0 theorems** (`0 sorry`; [`DwOptProofs.lean`](bench/verify/dw/DwOptProofs.lean)) across zone maps, 3VL, pushdown, bitset/direct joins, zero-DOM Thrift, Iceberg v2, HTAP delta-stripes, spill, and GPU striping, plus **2,500/2,500** 4-oracle DuckDB fuzzing and **24/24** suites.
+- **Clean AQL perimeter, `<102 KiB` edge Wasm & open-format interop:** `alien-dw` CLI/REPL, `ALNR`/HTTP AQL server, **`101.8 KiB` raw / `46.1 KiB` gzip `AlienDW-Lite`** (`embed_lite_wasm.aln`, **344x smaller** than DuckDB-Wasm) + `2.76 MiB` full `AlienDW-Wasm` + `224 KiB` AArch64 `--lib` C-ABI, SQL export-only rendering, W^X UDF JIT, bidirectional Parquet/Arrow/Iceberg v2, and multimodal BM25+HNSW+TSDB.
 
 **Start here:** **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md)**
 
@@ -675,7 +675,7 @@ It integrates natively with direct-on-disk `io_uring` Parquet pushdown, Arrow/Ic
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/dw-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/dw-4-light.svg"><img src="docs/assets/bench/dw-4-light.svg" alt="AlienDW Q5: String Filter and Group (ms)" width="390"></picture>
 </p>
 
-*Wave 1-8 CPU, disk-spill, Iceberg v2, GPU OLAP->ML, and 10B-row 8xA100 suites are checked in ([full results](docs/ALIEN-DW-GUIDE.md#multi-wave-scale-out-alienql-coreclickbenchtpc-h-direct-on-parquet-io_uring-streaming-spill--8x-a100-gpu-benchmarks-waves-2-8)).*
+*Wave 1-9 CPU, 5/5 #1 direct-on-disk Parquet, disk-spill, Iceberg v2, 101 KiB AlienDW-Lite Wasm, GPU OLAP->ML DDP, and 10B-row 8xA100 suites are checked in ([full results](docs/ALIEN-DW-GUIDE.md#multi-wave-scale-out-alienql-coreclickbenchtpc-h-direct-on-parquet-io_uring-streaming-spill--8x-a100-gpu-benchmarks-waves-2-9)).*
 
 **Deep links:** [AlienDW User Guide](docs/ALIEN-DW-GUIDE.md) · [Architecture](docs/ALIEN-DW-DESIGN.md#1-executive-summary--core-philosophy) · [`ALNDW1` Storage & MVCC](docs/ALIEN-DW-DESIGN.md#4-storage-format-alndw1--crash-safe-mvcc-catalog-alndwc1) ·
 [Staged Query Engine](docs/ALIEN-DW-DESIGN.md#5-query-compilation-execution-engine--verified-optimizer) · [Optimizer Proofs](bench/verify/dw/DwOptProofs.lean) · [1M-Row Benchmark Suite](bench/dw/bench_dw.aln)
@@ -896,7 +896,7 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
 - **[AlienTouch Guide](docs/EXP-TOUCH.md):** Native iOS UIKit, Android View, and Web/PWA UI engine (`lib/exp/touch/`), `AMBC v1` hot reload, AOT C11/ARM64, and [`AlienPic`](examples/alienpic/README.md).
 - **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & Legacy browser (`lib/exp/browser/`, 32 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)) with JBC JS, H2/H3 SitePool, inline SVG/Canvas2D, AlienTouch bridge, PDF/Wasm, and 102 public Lean proofs.
 - **[Alien-ML User Guide](docs/ML-GUIDE.md):** Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP training, quantized serving, and 352 proofs.
-- **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md):** AlienQL columnar lakehouse (`lib/exp/dw/`, 43 modules), Parquet/Arrow/Iceberg v2, 10B-row GPU OLAP, and 86 public Lean proofs.
+- **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md):** AlienQL columnar lakehouse (`lib/exp/dw/`, 47 modules), 5/5 #1 direct-on-disk Parquet, 101 KiB `AlienDW-Lite` wasm32, 22 PTX kernels (600M SF100 & 10B OOV GPU OLAP + DDP MLP), 2,500/2,500 4-oracle fuzz, and 112 public Lean proofs.
 - **[AlienOS App API & SDK](docs/ALIEN-OS-API.md):** Zero-ambient-authority capability OS SDK (`--caps none`), [x86-64 KVM boot](docs/ALIEN-OS-BOOT.md), [SMP + VirtIO-Net](docs/ALIEN-OS-SMP-NET.md), [185 Lean 4 proofs](docs/ALIEN-OS-FORMAL.md), and [three-layer design](docs/ALIEN-OS-DESIGN.md).
 
 **Verification, Security & Internals**
