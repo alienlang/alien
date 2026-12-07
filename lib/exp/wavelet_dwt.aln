@@ -120,45 +120,34 @@
           (f64-vec-set cd m (cdr pair-v))
           (fx+ m 1) m-end))))
 
-  ;; Zero-spill 6-param 2x-unrolled interior kernel for orthogonal 8-tap filters (db4 / sym4); boundaries pre-filled.
+  ;; 8-tap orthogonal interior sweep: ca[m], cd[m] from window x[2m-6 .. 2m+1] with six samples carried between
+  ;; outputs, so each pass loads just two (the canonical four-access shape versions without bounds checks).
+  (def- dwt8-slide ((x f64-vec) (ca !f64-vec) (cd !f64-vec) (m i64) (m-end i64)
+                    (h0 f64) (h1 f64) (h2 f64) (h3 f64) (h4 f64) (h5 f64) (h6 f64) (h7 f64)
+                    (s0 f64) (s1 f64) (s2 f64) (s3 f64) (s4 f64) (s5 f64)) -> (pair f64-vec f64-vec)
+    (if (fx>= m m-end)
+      (cons ca cd)
+      (let* ((p (fx+ (fxshl m 1) 1))
+             (s6 (f64-vec-ref x (fx- p 1))) (s7 (f64-vec-ref x p))
+             (a0 (f64+ (f64+ (f64+ (f64* h0 s7) (f64* h1 s6)) (f64+ (f64* h2 s5) (f64* h3 s4)))
+                       (f64+ (f64+ (f64* h4 s3) (f64* h5 s2)) (f64+ (f64* h6 s1) (f64* h7 s0)))))
+             (d0 (f64+ (f64+ (f64- (f64* h6 s6) (f64* h7 s7)) (f64- (f64* h4 s4) (f64* h5 s5)))
+                       (f64+ (f64- (f64* h2 s2) (f64* h3 s3)) (f64- (f64* h0 s0) (f64* h1 s1))))))
+        (dwt8-slide x (f64-vec-set ca m a0) (f64-vec-set cd m d0) (fx+ m 1) m-end
+          h0 h1 h2 h3 h4 h5 h6 h7 s2 s3 s4 s5 s6 s7))))
+
+  ;; Zero-branch interior loop for 8-tap orthogonal filters (db4 / sym4 / coif): loads the QMF taps and the
+  ;; first window once, then runs the sliding sweep over [m..m-end).
   (def- dwt-int-8-ortho ((x f64-vec) (hd f64-vec) (ca !f64-vec) (cd !f64-vec)
                          (m i64) (m-end i64)) -> (pair f64-vec f64-vec)
-    (cond
-      ((fx<= (fx+ m 2) m-end)
-       (let* ((h0 (f64-vec-ref hd 0)) (h1 (f64-vec-ref hd 1)) (h2 (f64-vec-ref hd 2)) (h3 (f64-vec-ref hd 3))
-              (h4 (f64-vec-ref hd 4)) (h5 (f64-vec-ref hd 5)) (h6 (f64-vec-ref hd 6)) (h7 (f64-vec-ref hd 7))
-              (p (fx+ (fxshl m 1) 1))
-              (s0 (f64-vec-ref x (fx- p 7))) (s1 (f64-vec-ref x (fx- p 6)))
-              (s2 (f64-vec-ref x (fx- p 5))) (s3 (f64-vec-ref x (fx- p 4)))
-              (s4 (f64-vec-ref x (fx- p 3))) (s5 (f64-vec-ref x (fx- p 2)))
-              (s6 (f64-vec-ref x (fx- p 1))) (s7 (f64-vec-ref x p))
-              (s8 (f64-vec-ref x (fx+ p 1))) (s9 (f64-vec-ref x (fx+ p 2)))
-              (a0 (f64+ (f64+ (f64+ (f64* h0 s7) (f64* h1 s6)) (f64+ (f64* h2 s5) (f64* h3 s4)))
-                        (f64+ (f64+ (f64* h4 s3) (f64* h5 s2)) (f64+ (f64* h6 s1) (f64* h7 s0)))))
-              (d0 (f64+ (f64+ (f64- (f64* h6 s6) (f64* h7 s7)) (f64- (f64* h4 s4) (f64* h5 s5)))
-                        (f64+ (f64- (f64* h2 s2) (f64* h3 s3)) (f64- (f64* h0 s0) (f64* h1 s1)))))
-              (a1 (f64+ (f64+ (f64+ (f64* h0 s9) (f64* h1 s8)) (f64+ (f64* h2 s7) (f64* h3 s6)))
-                        (f64+ (f64+ (f64* h4 s5) (f64* h5 s4)) (f64+ (f64* h6 s3) (f64* h7 s2)))))
-              (d1 (f64+ (f64+ (f64- (f64* h6 s8) (f64* h7 s9)) (f64- (f64* h4 s6) (f64* h5 s7)))
-                        (f64+ (f64- (f64* h2 s4) (f64* h3 s5)) (f64- (f64* h0 s2) (f64* h1 s3))))))
-         (dwt-int-8-ortho x hd
-           (f64-vec-set (f64-vec-set ca m a0) (fx+ m 1) a1)
-           (f64-vec-set (f64-vec-set cd m d0) (fx+ m 1) d1)
-           (fx+ m 2) m-end)))
-      ((fx< m m-end)
-       (let* ((h0 (f64-vec-ref hd 0)) (h1 (f64-vec-ref hd 1)) (h2 (f64-vec-ref hd 2)) (h3 (f64-vec-ref hd 3))
-              (h4 (f64-vec-ref hd 4)) (h5 (f64-vec-ref hd 5)) (h6 (f64-vec-ref hd 6)) (h7 (f64-vec-ref hd 7))
-              (p (fx+ (fxshl m 1) 1))
-              (s0 (f64-vec-ref x (fx- p 7))) (s1 (f64-vec-ref x (fx- p 6)))
-              (s2 (f64-vec-ref x (fx- p 5))) (s3 (f64-vec-ref x (fx- p 4)))
-              (s4 (f64-vec-ref x (fx- p 3))) (s5 (f64-vec-ref x (fx- p 2)))
-              (s6 (f64-vec-ref x (fx- p 1))) (s7 (f64-vec-ref x p))
-              (a0 (f64+ (f64+ (f64+ (f64* h0 s7) (f64* h1 s6)) (f64+ (f64* h2 s5) (f64* h3 s4)))
-                        (f64+ (f64+ (f64* h4 s3) (f64* h5 s2)) (f64+ (f64* h6 s1) (f64* h7 s0)))))
-              (d0 (f64+ (f64+ (f64- (f64* h6 s6) (f64* h7 s7)) (f64- (f64* h4 s4) (f64* h5 s5)))
-                        (f64+ (f64- (f64* h2 s2) (f64* h3 s3)) (f64- (f64* h0 s0) (f64* h1 s1))))))
-         (cons (f64-vec-set ca m a0) (f64-vec-set cd m d0))))
-      (t (cons ca cd))))
+    (if (fx>= m m-end)
+      (cons ca cd)
+      (let ((p (fx+ (fxshl m 1) 1)))
+        (dwt8-slide x ca cd m m-end
+          (f64-vec-ref hd 0) (f64-vec-ref hd 1) (f64-vec-ref hd 2) (f64-vec-ref hd 3)
+          (f64-vec-ref hd 4) (f64-vec-ref hd 5) (f64-vec-ref hd 6) (f64-vec-ref hd 7)
+          (f64-vec-ref x (fx- p 7)) (f64-vec-ref x (fx- p 6)) (f64-vec-ref x (fx- p 5))
+          (f64-vec-ref x (fx- p 4)) (f64-vec-ref x (fx- p 3)) (f64-vec-ref x (fx- p 2))))))
 
   ;; Fills right boundary [m..m-len) before tail-calling the 6-param 8-tap orthogonal interior loop.
   (def- dwt-pre-right-8 ((x f64-vec) (n i64) (mode sym) (hd f64-vec) (gd f64-vec)
@@ -365,45 +354,33 @@
                        (fx+ p 1) (f64+ (f64* a h1) (f64* d g1)))
           (fx+ r 1) r-end))))
 
-  ;; Zero-spill 6-param 2x-unrolled polyphase IDWT kernel for orthogonal 8-tap filters (db4 / sym4).
+  ;; 8-tap orthogonal inverse sweep: dst[2r], dst[2r+1] from ca/cd[r..r+3], carrying three lanes of each band
+  ;; between pairs so each pass loads two coefficients and stores two samples (canonical, versionable).
+  (def- idwt8-slide ((ca f64-vec) (cd f64-vec) (dst !f64-vec) (r i64) (r-end i64)
+                     (h0 f64) (h1 f64) (h2 f64) (h3 f64) (h4 f64) (h5 f64) (h6 f64) (h7 f64)
+                     (a3 f64) (a2 f64) (a1 f64) (d3 f64) (d2 f64) (d1 f64)) -> !f64-vec
+    (if (fx>= r r-end)
+      dst
+      (let* ((a0 (f64-vec-ref ca (fx+ r 3))) (d0 (f64-vec-ref cd (fx+ r 3)))
+             (e0 (f64+ (f64+ (f64+ (f64* a0 h0) (f64* d0 h7)) (f64+ (f64* a1 h2) (f64* d1 h5)))
+                       (f64+ (f64+ (f64* a2 h4) (f64* d2 h3)) (f64+ (f64* a3 h6) (f64* d3 h1)))))
+             (o0 (f64+ (f64+ (f64- (f64* a0 h1) (f64* d0 h6)) (f64- (f64* a1 h3) (f64* d1 h4)))
+                       (f64+ (f64- (f64* a2 h5) (f64* d2 h2)) (f64- (f64* a3 h7) (f64* d3 h0)))))
+             (p (fxshl r 1)))
+        (idwt8-slide ca cd (f64-vec-set (f64-vec-set dst p e0) (fx+ p 1) o0) (fx+ r 1) r-end
+          h0 h1 h2 h3 h4 h5 h6 h7 a2 a1 a0 d2 d1 d0))))
+
+  ;; Zero-branch inverse interior loop for 8-tap orthogonal filters: loads the QMF taps and the first three
+  ;; lanes of each band once, then runs the sliding sweep over pairs [r..r-end).
   (def- idwt-int-8-ortho ((ca f64-vec) (cd f64-vec) (hr f64-vec)
                           (dst !f64-vec) (r i64) (r-end i64)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ r 2) r-end)
-       (let* ((h0 (f64-vec-ref hr 0)) (h1 (f64-vec-ref hr 1)) (h2 (f64-vec-ref hr 2)) (h3 (f64-vec-ref hr 3))
-              (h4 (f64-vec-ref hr 4)) (h5 (f64-vec-ref hr 5)) (h6 (f64-vec-ref hr 6)) (h7 (f64-vec-ref hr 7))
-              (a3 (f64-vec-ref ca r)) (a2 (f64-vec-ref ca (fx+ r 1)))
-              (a1 (f64-vec-ref ca (fx+ r 2))) (a0 (f64-vec-ref ca (fx+ r 3)))
-              (a4 (f64-vec-ref ca (fx+ r 4)))
-              (d3 (f64-vec-ref cd r)) (d2 (f64-vec-ref cd (fx+ r 1)))
-              (d1 (f64-vec-ref cd (fx+ r 2))) (d0 (f64-vec-ref cd (fx+ r 3)))
-              (d4 (f64-vec-ref cd (fx+ r 4)))
-              (e0 (f64+ (f64+ (f64+ (f64* a0 h0) (f64* d0 h7)) (f64+ (f64* a1 h2) (f64* d1 h5)))
-                        (f64+ (f64+ (f64* a2 h4) (f64* d2 h3)) (f64+ (f64* a3 h6) (f64* d3 h1)))))
-              (o0 (f64+ (f64+ (f64- (f64* a0 h1) (f64* d0 h6)) (f64- (f64* a1 h3) (f64* d1 h4)))
-                        (f64+ (f64- (f64* a2 h5) (f64* d2 h2)) (f64- (f64* a3 h7) (f64* d3 h0)))))
-              (e1 (f64+ (f64+ (f64+ (f64* a4 h0) (f64* d4 h7)) (f64+ (f64* a0 h2) (f64* d0 h5)))
-                        (f64+ (f64+ (f64* a1 h4) (f64* d1 h3)) (f64+ (f64* a2 h6) (f64* d2 h1)))))
-              (o1 (f64+ (f64+ (f64- (f64* a4 h1) (f64* d4 h6)) (f64- (f64* a0 h3) (f64* d0 h4)))
-                        (f64+ (f64- (f64* a1 h5) (f64* d1 h2)) (f64- (f64* a2 h7) (f64* d2 h0)))))
-              (p (fxshl r 1)))
-         (idwt-int-8-ortho ca cd hr
-           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst p e0) (fx+ p 1) o0) (fx+ p 2) e1) (fx+ p 3) o1)
-           (fx+ r 2) r-end)))
-      ((fx< r r-end)
-       (let* ((h0 (f64-vec-ref hr 0)) (h1 (f64-vec-ref hr 1)) (h2 (f64-vec-ref hr 2)) (h3 (f64-vec-ref hr 3))
-              (h4 (f64-vec-ref hr 4)) (h5 (f64-vec-ref hr 5)) (h6 (f64-vec-ref hr 6)) (h7 (f64-vec-ref hr 7))
-              (a3 (f64-vec-ref ca r)) (a2 (f64-vec-ref ca (fx+ r 1)))
-              (a1 (f64-vec-ref ca (fx+ r 2))) (a0 (f64-vec-ref ca (fx+ r 3)))
-              (d3 (f64-vec-ref cd r)) (d2 (f64-vec-ref cd (fx+ r 1)))
-              (d1 (f64-vec-ref cd (fx+ r 2))) (d0 (f64-vec-ref cd (fx+ r 3)))
-              (e0 (f64+ (f64+ (f64+ (f64* a0 h0) (f64* d0 h7)) (f64+ (f64* a1 h2) (f64* d1 h5)))
-                        (f64+ (f64+ (f64* a2 h4) (f64* d2 h3)) (f64+ (f64* a3 h6) (f64* d3 h1)))))
-              (o0 (f64+ (f64+ (f64- (f64* a0 h1) (f64* d0 h6)) (f64- (f64* a1 h3) (f64* d1 h4)))
-                        (f64+ (f64- (f64* a2 h5) (f64* d2 h2)) (f64- (f64* a3 h7) (f64* d3 h0)))))
-              (p (fxshl r 1)))
-         (f64-vec-set (f64-vec-set dst p e0) (fx+ p 1) o0)))
-      (t dst)))
+    (if (fx>= r r-end)
+      dst
+      (idwt8-slide ca cd dst r r-end
+        (f64-vec-ref hr 0) (f64-vec-ref hr 1) (f64-vec-ref hr 2) (f64-vec-ref hr 3)
+        (f64-vec-ref hr 4) (f64-vec-ref hr 5) (f64-vec-ref hr 6) (f64-vec-ref hr 7)
+        (f64-vec-ref ca r) (f64-vec-ref ca (fx+ r 1)) (f64-vec-ref ca (fx+ r 2))
+        (f64-vec-ref cd r) (f64-vec-ref cd (fx+ r 1)) (f64-vec-ref cd (fx+ r 2)))))
 
   ;; Evaluates one polyphase pair (y[2r], y[2r+1]) without modulo when r + half-l - 1 < M.
   (def- idwt-pair-dot ((ca f64-vec) (cd f64-vec) (hr f64-vec) (gr f64-vec)
@@ -917,63 +894,24 @@
             (f64-vec-set b2 last (f64+ cur (f64* c (f64+ dl dl)))))
           b2))))
 
-  ;; Scales buf[k..end) in place by sc with 4x unrolling.
+  ;; Scales buf[k..end) in place by sc (canonical single-guard loop that -O2 versions without bounds checks).
   (def- scale-range-f64 ((v !f64-vec) (sc f64) (k i64) (end i64)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ k 4) end)
-       (let* ((v0 (f64* (f64-vec-ref v k) sc))
-              (v1 (f64* (f64-vec-ref v (fx+ k 1)) sc))
-              (v2 (f64* (f64-vec-ref v (fx+ k 2)) sc))
-              (v3 (f64* (f64-vec-ref v (fx+ k 3)) sc)))
-         (scale-range-f64
-           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v k v0) (fx+ k 1) v1) (fx+ k 2) v2) (fx+ k 3) v3)
-           sc (fx+ k 4) end)))
-      ((fx< k end)
-       (let ((v0 (f64* (f64-vec-ref v k) sc)))
-         (scale-range-f64 (f64-vec-set v k v0) sc (fx+ k 1) end)))
-      (t v)))
+    (if (fx>= k end)
+      v
+      (let ((v0 (f64* (f64-vec-ref v k) sc)))
+        (scale-range-f64 (f64-vec-set v k v0) sc (fx+ k 1) end))))
 
-  ;; Interleaves packed buf[0..ns) and buf[ns..ns+nd) into dst[0..ns+nd) with 4x unrolling.
-  (def- cdf97-unsplit ((buf f64-vec) (dst !f64-vec) (k i64) (nd i64) (ns i64)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ k 4) nd)
-       (let ((k2 (fxshl k 1)) (dk (fx+ ns k)))
-         (cdf97-unsplit buf
-           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
-             (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst
-               k2 (f64-vec-ref buf k)) (fx+ k2 1) (f64-vec-ref buf dk))
-               (fx+ k2 2) (f64-vec-ref buf (fx+ k 1))) (fx+ k2 3) (f64-vec-ref buf (fx+ dk 1)))
-               (fx+ k2 4) (f64-vec-ref buf (fx+ k 2))) (fx+ k2 5) (f64-vec-ref buf (fx+ dk 2)))
-               (fx+ k2 6) (f64-vec-ref buf (fx+ k 3))) (fx+ k2 7) (f64-vec-ref buf (fx+ dk 3)))
-           (fx+ k 4) nd ns)))
-      ((fx< k nd)
-       (let ((k2 (fxshl k 1)))
-         (cdf97-unsplit buf
-           (f64-vec-set (f64-vec-set dst k2 (f64-vec-ref buf k)) (fx+ k2 1) (f64-vec-ref buf (fx+ ns k)))
-           (fx+ k 1) nd ns)))
-      ((fx< k ns) (f64-vec-set dst (fxshl k 1) (f64-vec-ref buf k)))
-      (t dst)))
+  ;; Splits pairs x[off+2k], x[off+2k+1] (k in [k..nd)) into buf[k] and buf[ns+k] (canonical, versionable loop).
+  (def- cdf97-split-pairs ((x f64-vec) (off i64) (buf !f64-vec) (k i64) (nd i64) (ns i64)) -> !f64-vec
+    (if (fx>= k nd)
+      buf
+      (let* ((k2 (fx+ off (fxshl k 1))) (sv (f64-vec-ref x k2)) (dv (f64-vec-ref x (fx+ k2 1))))
+        (cdf97-split-pairs x off (f64-vec-set (f64-vec-set buf k sv) (fx+ ns k) dv) (fx+ k 1) nd ns))))
 
-  ;; Splits f64-vec x[off..off+n) directly into packed !f64-vec [s_0..s_{ns-1}, d_0..d_{nd-1}] with 4x unrolling.
+  ;; Splits f64-vec x[off..off+n) directly into packed !f64-vec [s_0..s_{ns-1}, d_0..d_{nd-1}].
   (def- cdf97-pack-split-off ((x f64-vec) (off i64) (buf !f64-vec) (k i64) (nd i64) (ns i64)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ k 4) nd)
-       (let ((k2 (fx+ off (fxshl k 1))) (dk (fx+ ns k)))
-         (cdf97-pack-split-off x off
-           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
-             (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set buf
-               k (f64-vec-ref x k2)) (fx+ k 1) (f64-vec-ref x (fx+ k2 2)))
-               (fx+ k 2) (f64-vec-ref x (fx+ k2 4))) (fx+ k 3) (f64-vec-ref x (fx+ k2 6)))
-               dk (f64-vec-ref x (fx+ k2 1))) (fx+ dk 1) (f64-vec-ref x (fx+ k2 3)))
-               (fx+ dk 2) (f64-vec-ref x (fx+ k2 5))) (fx+ dk 3) (f64-vec-ref x (fx+ k2 7)))
-           (fx+ k 4) nd ns)))
-      ((fx< k nd)
-       (let ((k2 (fx+ off (fxshl k 1))))
-         (cdf97-pack-split-off x off
-           (f64-vec-set (f64-vec-set buf k (f64-vec-ref x k2)) (fx+ ns k) (f64-vec-ref x (fx+ k2 1)))
-           (fx+ k 1) nd ns)))
-      ((fx< k ns) (f64-vec-set buf k (f64-vec-ref x (fx+ off (fxshl k 1)))))
-      (t buf)))
+    (let (((b1 !f64-vec) (cdf97-split-pairs x off buf k nd ns)))
+      (if (fx< nd ns) (f64-vec-set b1 nd (f64-vec-ref x (fx+ off (fxshl nd 1)))) b1)))
 
   ;; Runs forward 1D CDF 9/7 lifting from x[off..off+n) into reused scratch buf[0..n) safely (never raises).
   (def cdf97-1d-buf-fwd-fx ((x f64-vec) (off i64) (n i64) (buf !f64-vec)) -> !f64-vec
@@ -1003,26 +941,17 @@
   (def cdf97-1d-packed-fwd-fx ((x f64-vec)) -> f64-vec
     (cdf97-1d-slice-fwd-fx x 0 (f64-vec-len x)))
 
-  ;; Interleaves packed buf[0..ns) and buf[ns..ns+nd) into dst[dst-off..dst-off+n) with 4x unrolling.
+  ;; Interleaves packed buf[0..nd) and buf[ns..ns+nd) into dst[dst-off..dst-off+2nd) (canonical, versionable loop).
+  (def- cdf97-unsplit-pairs-at ((buf f64-vec) (dst !f64-vec) (dst-off i64) (k i64) (nd i64) (ns i64)) -> !f64-vec
+    (if (fx>= k nd)
+      dst
+      (let* ((k2 (fx+ dst-off (fxshl k 1))) (sv (f64-vec-ref buf k)) (dv (f64-vec-ref buf (fx+ ns k))))
+        (cdf97-unsplit-pairs-at buf (f64-vec-set (f64-vec-set dst k2 sv) (fx+ k2 1) dv) dst-off (fx+ k 1) nd ns))))
+
+  ;; Interleaves packed buf[0..ns) and buf[ns..ns+nd) into dst[dst-off..dst-off+n) (the odd tail s lane last).
   (def- cdf97-unsplit-at ((buf f64-vec) (dst !f64-vec) (dst-off i64) (k i64) (nd i64) (ns i64)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ k 4) nd)
-       (let ((k2 (fx+ dst-off (fxshl k 1))) (dk (fx+ ns k)))
-         (cdf97-unsplit-at buf
-           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
-             (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst
-               k2 (f64-vec-ref buf k)) (fx+ k2 1) (f64-vec-ref buf dk))
-               (fx+ k2 2) (f64-vec-ref buf (fx+ k 1))) (fx+ k2 3) (f64-vec-ref buf (fx+ dk 1)))
-               (fx+ k2 4) (f64-vec-ref buf (fx+ k 2))) (fx+ k2 5) (f64-vec-ref buf (fx+ dk 2)))
-               (fx+ k2 6) (f64-vec-ref buf (fx+ k 3))) (fx+ k2 7) (f64-vec-ref buf (fx+ dk 3)))
-           dst-off (fx+ k 4) nd ns)))
-      ((fx< k nd)
-       (let ((k2 (fx+ dst-off (fxshl k 1))))
-         (cdf97-unsplit-at buf
-           (f64-vec-set (f64-vec-set dst k2 (f64-vec-ref buf k)) (fx+ k2 1) (f64-vec-ref buf (fx+ ns k)))
-           dst-off (fx+ k 1) nd ns)))
-      ((fx< k ns) (f64-vec-set dst (fx+ dst-off (fxshl k 1)) (f64-vec-ref buf k)))
-      (t dst)))
+    (let (((d1 !f64-vec) (cdf97-unsplit-pairs-at buf dst dst-off k nd ns)))
+      (if (fx< nd ns) (f64-vec-set d1 (fx+ dst-off (fxshl nd 1)) (f64-vec-ref buf nd)) d1)))
 
   ;; Runs inverse 1D CDF 9/7 lifting from packed[off..off+n) into reused scratch buf[0..n) safely (never raises).
   (def cdf97-1d-buf-inv-fx ((packed f64-vec) (off i64) (n i64) (buf !f64-vec)) -> !f64-vec
