@@ -1202,12 +1202,15 @@ func xarMonadicParseAdtLet(args any) (any, any, any) {
 			(!(alHead(alTail(a0)) == nil)) &&
 			(!(alEq(alHead(alTail(a0)), true))))
 		if alTruthy(hasCtors) {
-			if (pairp(rem) && pairp(alTail(rem)) && alTruthy(xarMonadicPairBndsP(alHead(rem)))) {
+			if (pairp(rem) &&
+				pairp(alTail(rem)) &&
+				alTruthy(xarProperListP(alTail(rem))) &&
+				alTruthy(xarMonadicPairBndsP(alHead(rem)))) {
 				return true, alHead(rem), alTail(rem)
 			} else {
 				return nil, nil, nil
 			}
-		} else if (pairp(rem) && alTruthy(xarMonadicPairBndsP(a0))) {
+		} else if (pairp(rem) && alTruthy(xarProperListP(rem)) && alTruthy(xarMonadicPairBndsP(a0))) {
 			return true, a0, rem
 		} else {
 			return nil, nil, nil
@@ -1224,13 +1227,19 @@ func xarMonadicParse(expr any) (any, any, any, any) {
 		pfx, bare := xarBareHead(alStr(alHead(expr)))
 		args := alTail(expr)
 		if alEqual(bare, "os-let") {
-			if (pairp(args) && pairp(alTail(args)) && alTruthy(xarMonadicPairBndsP(alHead(args)))) {
+			if (pairp(args) &&
+				pairp(alTail(args)) &&
+				alTruthy(xarProperListP(alTail(args))) &&
+				alTruthy(xarMonadicPairBndsP(alHead(args)))) {
 				return "os-let", pfx, alHead(args), alTail(args)
 			} else {
 				return "", "", nil, nil
 			}
 		} else if alEqual(bare, "os-try") {
-			if (pairp(args) && pairp(alTail(args)) && alTruthy(xarMonadicPairBndP(alHead(args)))) {
+			if (pairp(args) &&
+				pairp(alTail(args)) &&
+				alTruthy(xarProperListP(alTail(args))) &&
+				alTruthy(xarMonadicPairBndP(alHead(args)))) {
 				return "os-try", pfx, []any{alHead(args)}, alTail(args)
 			} else {
 				return "", "", nil, nil

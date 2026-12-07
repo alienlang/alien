@@ -1075,12 +1075,15 @@ function xarMonadicParseAdtLet(args) {
       )
     );
     if (al_truthy(hasCtors)) {
-      if ((pairp(rem) && pairp(tail(rem)) && al_truthy(xarMonadicPairBndsP(head(rem))))) {
+      if ((pairp(rem) &&
+        pairp(tail(rem)) &&
+        al_truthy(xarProperListP(tail(rem))) &&
+        al_truthy(xarMonadicPairBndsP(head(rem))))) {
         return [true, head(rem), tail(rem)];
       } else {
         return [null, null, null];
       }
-    } else if ((pairp(rem) && al_truthy(xarMonadicPairBndsP(a0)))) {
+    } else if ((pairp(rem) && al_truthy(xarProperListP(rem)) && al_truthy(xarMonadicPairBndsP(a0)))) {
       return [true, a0, rem];
     } else {
       return [null, null, null];
@@ -1097,13 +1100,19 @@ function xarMonadicParse(expr) {
     const [pfx, bare] = xarBareHead(al_str(head(expr)));
     const args = tail(expr);
     if (al_equal(bare, "os-let")) {
-      if ((pairp(args) && pairp(tail(args)) && al_truthy(xarMonadicPairBndsP(head(args))))) {
+      if ((pairp(args) &&
+        pairp(tail(args)) &&
+        al_truthy(xarProperListP(tail(args))) &&
+        al_truthy(xarMonadicPairBndsP(head(args))))) {
         return ["os-let", pfx, head(args), tail(args)];
       } else {
         return ["", "", null, null];
       }
     } else if (al_equal(bare, "os-try")) {
-      if ((pairp(args) && pairp(tail(args)) && al_truthy(xarMonadicPairBndP(head(args))))) {
+      if ((pairp(args) &&
+        pairp(tail(args)) &&
+        al_truthy(xarProperListP(tail(args))) &&
+        al_truthy(xarMonadicPairBndP(head(args))))) {
         return ["os-try", pfx, [head(args)], tail(args)];
       } else {
         return ["", "", null, null];

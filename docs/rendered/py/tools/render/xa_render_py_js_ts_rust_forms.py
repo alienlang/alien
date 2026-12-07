@@ -916,11 +916,14 @@ def xar_monadic_parse_adt_let(args):
             )
         )
         if al_truthy(has_ctors):
-            if (pairp(rem) and pairp(tail(rem)) and al_truthy(xar_monadic_pair_bnds_p(head(rem)))):
+            if (pairp(rem) and
+                pairp(tail(rem)) and
+                al_truthy(xar_proper_list_p(tail(rem))) and
+                al_truthy(xar_monadic_pair_bnds_p(head(rem)))):
                 return (True, head(rem), tail(rem))
             else:
                 return (None, None, None)
-        elif (pairp(rem) and al_truthy(xar_monadic_pair_bnds_p(a0))):
+        elif (pairp(rem) and al_truthy(xar_proper_list_p(rem)) and al_truthy(xar_monadic_pair_bnds_p(a0))):
             return (True, a0, rem)
         else:
             return (None, None, None)
@@ -934,12 +937,18 @@ def xar_monadic_parse(expr):
         pfx, bare = xar_bare_head(str(head(expr)))
         args = tail(expr)
         if al_equal(bare, "os-let"):
-            if (pairp(args) and pairp(tail(args)) and al_truthy(xar_monadic_pair_bnds_p(head(args)))):
+            if (pairp(args) and
+                pairp(tail(args)) and
+                al_truthy(xar_proper_list_p(tail(args))) and
+                al_truthy(xar_monadic_pair_bnds_p(head(args)))):
                 return ("os-let", pfx, head(args), tail(args))
             else:
                 return ("", "", None, None)
         elif al_equal(bare, "os-try"):
-            if (pairp(args) and pairp(tail(args)) and al_truthy(xar_monadic_pair_bnd_p(head(args)))):
+            if (pairp(args) and
+                pairp(tail(args)) and
+                al_truthy(xar_proper_list_p(tail(args))) and
+                al_truthy(xar_monadic_pair_bnd_p(head(args)))):
                 return ("os-try", pfx, [head(args)], tail(args))
             else:
                 return ("", "", None, None)

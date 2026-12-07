@@ -1170,11 +1170,14 @@ xar_monadic_parse_adt_let(Args) ->
             case al_truthy(HasCtors) of
                 true -> case ((is_list(Rem) andalso Rem =/= []) andalso
                     al_pairp(al_cdr(Rem)) andalso
+                    al_truthy(xar_proper_list_p(al_cdr(Rem))) andalso
                     al_truthy(xar_monadic_pair_bnds_p(al_car(Rem)))) of
                     true -> {values, true, al_car(Rem), al_cdr(Rem)};
                     false -> {values, nil, nil, nil}
                 end;
-                false -> case ((is_list(Rem) andalso Rem =/= []) andalso al_truthy(xar_monadic_pair_bnds_p(A0))) of
+                false -> case ((is_list(Rem) andalso Rem =/= []) andalso
+                    al_truthy(xar_proper_list_p(Rem)) andalso
+                    al_truthy(xar_monadic_pair_bnds_p(A0))) of
                     true -> {values, true, A0, Rem};
                     false -> {values, nil, nil, nil}
                 end
@@ -1192,6 +1195,7 @@ xar_monadic_parse(Expr) ->
             case (Bare =:= "os-let") of
                 true -> case ((is_list(Args) andalso Args =/= []) andalso
                     al_pairp(al_cdr(Args)) andalso
+                    al_truthy(xar_proper_list_p(al_cdr(Args))) andalso
                     al_truthy(xar_monadic_pair_bnds_p(al_car(Args)))) of
                     true -> {values, "os-let", Pfx, al_car(Args), al_cdr(Args)};
                     false -> {values, "", "", nil, nil}
@@ -1199,6 +1203,7 @@ xar_monadic_parse(Expr) ->
                 false -> case (Bare =:= "os-try") of
                     true -> case ((is_list(Args) andalso Args =/= []) andalso
                         al_pairp(al_cdr(Args)) andalso
+                        al_truthy(xar_proper_list_p(al_cdr(Args))) andalso
                         al_truthy(xar_monadic_pair_bnd_p(al_car(Args)))) of
                         true -> {values, "os-try", Pfx, [al_car(Args)], al_cdr(Args)};
                         false -> {values, "", "", nil, nil}
