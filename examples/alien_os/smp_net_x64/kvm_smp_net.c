@@ -149,9 +149,10 @@ typedef struct {
 
 static ElfImage kimg;
 
-/* Reads the whole regular file at `path` (at most ELF_MAX_BYTES) into k->img; NULL or the reason it failed. */
+/* Reads the whole regular file at `path` (at most ELF_MAX_BYTES) into k->img; NULL or the reason it failed.
+ * O_NONBLOCK lets a FIFO reach the regular-file check instead of blocking open() until a writer appears. */
 static const char *elf_read(const char *path, ElfImage *k) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     struct stat st;
     if (fd < 0) return "cannot open the kernel image";
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(Elf64_Ehdr) ||
