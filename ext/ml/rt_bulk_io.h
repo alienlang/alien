@@ -41,6 +41,10 @@
  * active in-flight, and overlapping freely on idle double-buffered slots). DOWNLOAD_MULTI_ARENA_ASYNC
  * runs on d2h_stream with a monotonic wait token and orders st->cu.stream behind d2h_done_ev so
  * later mutations never tear an in-flight download; DOWNLOAD_MULTI_ARENA_WAIT joins and validates.
+ *
+ * CR9 fused lanes: UL_RUN_DL (see rt_bulk_run_ul_dl below) chains a UlBuf in-place upload, a PLAN_RUN ASYNC
+ * replay and the download of every plan output into the download arena in one request: sync joins once,
+ * pipe overlaps H2D(i) and compute(i) with D2H(i - 1) and answers while step i still runs.
  */
 #define RT_BULK_INPUT "bulk-in.bin"
 #define RT_BULK_OUTPUT "bulk-out.bin"
@@ -198,6 +202,8 @@ static bool rt_bulk_d2h_drain(RtState *st) {
     return rt_streams_sync_copy(st);
 }
 
+static void rt_bulk_pipe_cleanup(RtState *st, bool drained); /* CR9-W3 fused pipeline, below */
+
 /* Release after draining the active stream and while the CUDA driver/context are still live. */
 static void rt_bulk_cleanup(RtState *st) {
     if (st->is_inproc) return;
@@ -230,6 +236,7 @@ static void rt_bulk_cleanup(RtState *st) {
         for (unsigned i = 0; i < 2u; ++i)
             if (p->pipe_ev[i]) (void)st->cu.cuEventDestroy_v2(p->pipe_ev[i]);
     }
+    rt_bulk_pipe_cleanup(st, drained);
     rt_bulk_arena_close(&rt_bulk_arena_in, drained);
     rt_bulk_arena_close(&rt_bulk_arena_out, drained);
     for (unsigned i = 0; i < RT_BULK_ULBUF_MAX; ++i) {
@@ -1580,6 +1587,24 @@ static uint32_t rt_bulk_shm_append_output(RtState *st, uint8_t *resp, uint32_t n
     return n + (uint32_t)s->nbytes;
 }
 
+/* Assemble the reply descriptor table for 1..RT_BULK_COUNT live handles before staging any output bytes. */
+static const char *rt_bulk_describe_hs(RtState *st, const uint64_t *hs, size_t n, RtBulkBatch *b) {
+    if (n == 0 || n > RT_BULK_COUNT) return "ERR_PARSE invalid bulk handle count";
+    b->count = n;
+    b->size = 8u + b->count * RT_BULK_DESC;
+    for (size_t i = 0; i < b->count; ++i) {
+        RtBulkEntry *e = &b->entries[i];
+        e->handle = hs[i];
+        RtSlot *s = e->slot = rt_lookup_handle_raw(st, e->handle);
+        if (!s) return "ERR_STALE_HANDLE stale bulk download handle";
+        e->dt = s->dtype;
+        e->numel = s->numel;
+        e->bytes = s->nbytes;
+        if (!rt_bulk_extent(&b->size, e->bytes, &e->off, RT_BULK_CAP)) return "ERR_TOO_LARGE bulk download exceeds cap";
+    }
+    return NULL;
+}
+
 /* Assemble the reply descriptor table from live slots before staging any output bytes. */
 static const char *rt_bulk_describe(RtState *st, char **toks, int ntoks, RtBulkBatch *b) {
     if (ntoks <= 0 || (unsigned)ntoks > RT_BULK_COUNT) return "ERR_PARSE invalid bulk handle count";
@@ -1917,6 +1942,389 @@ static void rt_bulk_download_wait(RtState *st, int fd, uint64_t id, char **toks,
     else send_ok_u64(fd, id, sz);
 }
 
+/* ---------------------------------------------------------------------------------------------
+ * CR9-W3 fused single-roundtrip lanes: UL_RUN_DL (the BULK_RUN_UL_DL verb).
+ *
+ *   UL_RUN_DL sync <size> <ticket> @<ulbuf> <plan_id> <ni> <in_h...>
+ *   UL_RUN_DL pipe <size> <ticket> @<ulbuf> <plan_id> <ni> <in_h...>
+ *   UL_RUN_DL drain
+ *
+ * The UlBuf frame is an in-place MLB1 update (descriptor handles are the targets). sync enqueues the
+ * pinned H2D, the plan (PLAN_RUN ASYNC, so a CUDA Graph replay never joins) and the pinned D2H of every
+ * plan output into the download arena on st->cu.stream, then joins once. pipe is a three-stage pipeline:
+ * it enqueues the D2H of the previous step's outputs on d2h_stream (behind that step's compute event),
+ * uploads this step on h2d_stream when the frame is large (fenced exactly like
+ * UPLOAD_MULTI_INTO_ARENA_OVERLAP) or in order on st->cu.stream, launches this step's plan, and joins
+ * only the previous download, so H2D(i), compute(i) and D2H(i - 1) overlap and the reply goes out while
+ * step i still runs. drain downloads the last pending step. Every reply is "<size> <stamp> <n> <h...>":
+ * the frame size and stamp now in the download arena ("0 0 0" when a pipe step had no previous step),
+ * then the output handles named by its descriptors. Outputs are released by the daemon once their bytes
+ * are in the arena; pending pipeline outputs are daemon owned (epoch 0) and survive EPOCH_POP.
+ * --------------------------------------------------------------------------------------------- */
+typedef struct {
+    bool active;      /* a pipe step's outputs await download */
+    bool comp_recorded;
+    size_t n;
+    uint64_t hs[RT_BULK_COUNT];
+    uint64_t epoch;   /* compute epoch closed right after that step's plan launch */
+    CUevent comp_ev;  /* recorded on st->cu.stream after that step's plan */
+    CUevent dl_ev;    /* recorded on d2h_stream after its download */
+} RtBulkPipe;
+static RtBulkPipe rt_bulk_pipe;
+
+/* Release the outputs the pipeline still owns. Only called once no copy reads them any more. */
+static void rt_bulk_pipe_release(RtState *st) {
+    RtBulkPipe *q = &rt_bulk_pipe;
+    for (size_t i = 0; i < q->n; ++i)
+        if (rt_lookup_handle_raw(st, q->hs[i])) rt_free_slot_idx(st, rt_handle_slot(q->hs[i]));
+    q->active = false;
+    q->comp_recorded = false;
+    q->n = 0;
+}
+
+/* Session teardown: the slot table is released separately; destroy the pipeline events if joined. */
+static void rt_bulk_pipe_cleanup(RtState *st, bool drained) {
+    RtBulkPipe *q = &rt_bulk_pipe;
+    if (drained && st->is_cuda && st->cu.cuEventDestroy_v2) {
+        if (q->comp_ev) (void)st->cu.cuEventDestroy_v2(q->comp_ev);
+        if (q->dl_ev) (void)st->cu.cuEventDestroy_v2(q->dl_ev);
+    }
+    *q = (RtBulkPipe){0};
+}
+
+/* Enqueue every non-empty tensor of a device-only batch between pinned host memory and the device on one
+ * stream, as one batched copy when available. *queued reports whether any copy may have started. */
+static CUresult rt_bulk_dma_enqueue(RtState *st, const RtBulkBatch *b, uint8_t *buf, bool upload, CUstream s,
+                                    bool *queued) {
+    CUdeviceptr srcs[RT_BULK_COUNT], dsts[RT_BULK_COUNT];
+    size_t sizes[RT_BULK_COUNT], n = 0;
+    for (size_t i = 0; i < b->count; ++i) {
+        const RtBulkEntry *e = &b->entries[i];
+        if (!e->bytes) continue;
+        CUdeviceptr host = (CUdeviceptr)(uintptr_t)(buf + e->off);
+        srcs[n] = upload ? host : e->slot->dev_ptr;
+        dsts[n] = upload ? e->slot->dev_ptr : host;
+        sizes[n++] = e->bytes;
+    }
+    *queued = false;
+    if (n > 1u && rt_bulk_stage.copy_batch) {
+        RtBulkCopyAttrs attr = {.order = 1};
+        size_t first = 0;
+        CUresult rc = rt_bulk_stage.copy_batch(dsts, srcs, sizes, n, &attr, &first, 1, s);
+        if (rc == CUDA_SUCCESS || !rt_bulk_cuda_rejected(rc)) {
+            *queued = true;
+            return rc;
+        }
+        rt_bulk_stage.copy_batch = NULL;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        CUresult rc = upload ? st->cu.cuMemcpyHtoDAsync_v2(dsts[i], (const void *)(uintptr_t)srcs[i], sizes[i], s)
+                             : st->cu.cuMemcpyDtoHAsync_v2((void *)(uintptr_t)dsts[i], srcs[i], sizes[i], s);
+        if (rc != CUDA_SUCCESS) return rc;
+        *queued = true;
+    }
+    return CUDA_SUCCESS;
+}
+
+/* Lazily create one pipeline event (disable timing, like every other handoff event). */
+static bool rt_bulk_pipe_event(RtState *st, CUevent *ev) {
+    if (!*ev && st->cu.cuEventCreate(ev, 2u) != CUDA_SUCCESS) *ev = NULL;
+    return *ev != NULL;
+}
+
+/* Stamp the download arena (retiring every earlier view) and write the reply descriptor table. */
+static uint8_t *rt_bulk_dl_begin(const RtBulkBatch *b) {
+    rt_bulk_stage.d2h_pending_size = 0;
+    rt_bulk_stage.d2h_pending_token = 0;
+    uint8_t *buf = rt_bulk_arena_out.base + RT_BULK_TICKET;
+    rt_bulk_put64(rt_bulk_arena_out.base, ++rt_bulk_dl_seq);
+    rt_bulk_metadata(b, buf);
+    return buf;
+}
+
+/* Download a batch into the arena and join (staged or pageable fallbacks for an unregistered arena). */
+static const char *rt_bulk_dl_joined(RtState *st, RtBulkBatch *b, uint8_t *buf, bool pinned) {
+    const char *err = RT_BULK_PIPE_NA;
+    if (!pinned && rt_bulk_dl_pipe_ok(st, b)) err = rt_bulk_dl_pipe(st, b, buf);
+    if (err == RT_BULK_PIPE_NA) err = rt_bulk_copy(st, b, buf, false, pinned, false);
+    return err;
+}
+
+/* Pipe stage 3 for the previous step: enqueue its D2H on d2h_stream behind its compute event. Returns
+ * NULL with *async set once queued (the caller joins q->dl_ev), or after a joined fallback download. */
+static const char *rt_bulk_pipe_dl_start(RtState *st, RtBulkBatch *pb, bool *async) {
+    RtBulkPipe *q = &rt_bulk_pipe;
+    *async = false;
+    const char *err = rt_bulk_describe_hs(st, q->hs, q->n, pb);
+    /* Only a stale handle is rewritten; ERR_TOO_LARGE (outputs over the cap) and the rest pass through. */
+    if (err && strncmp(err, "ERR_STALE_HANDLE", 16) == 0) return "ERR_STALE_HANDLE pipelined output was released";
+    if (err) return err;
+    bool pinned = rt_bulk_arena_pin(st, pb->size, false);
+    uint8_t *buf = rt_bulk_dl_begin(pb);
+    CUstream d2h_s = NULL;
+    if (pinned && !st->has_user_streams && rt_bulk_device_only(st, pb) && q->comp_recorded &&
+        rt_bulk_pipe_event(st, &q->dl_ev) && rt_streams_ensure_copy(st, NULL, &d2h_s, NULL, NULL, NULL, NULL)) {
+        bool queued = false;
+        CUresult rc = rt_streams_wait_event(st, d2h_s, q->comp_ev);
+        if (rc == CUDA_SUCCESS) rc = rt_bulk_dma_enqueue(st, pb, buf, false, d2h_s, &queued);
+        if (rc == CUDA_SUCCESS) rc = st->cu.cuEventRecord(q->dl_ev, d2h_s);
+        if (rc == CUDA_SUCCESS) {
+            *async = true;
+            return NULL;
+        }
+        if (st->cu.cuStreamSynchronize(d2h_s) != CUDA_SUCCESS || queued || !rt_bulk_cuda_rejected(rc)) {
+            st->poisoned = true;
+            return "ERR_SESSION_POISONED pipelined download failed";
+        }
+    }
+    /* The joined fallback copies on the current stream; the step may have run on an earlier one. */
+    if (st->is_cuda && q->comp_recorded) {
+        if (st->cu.cuEventSynchronize(q->comp_ev) != CUDA_SUCCESS) {
+            st->poisoned = true;
+            return "ERR_SESSION_POISONED pipelined compute join failed";
+        }
+        st->cuda_syncs++;
+    }
+    return rt_bulk_dl_joined(st, pb, buf, pinned);
+}
+
+/* Join the previous step's download (if queued), retire its compute epoch and release its outputs. */
+static bool rt_bulk_pipe_dl_finish(RtState *st, bool async) {
+    RtBulkPipe *q = &rt_bulk_pipe;
+    bool ok = true;
+    if (async) {
+        ok = st->cu.cuEventSynchronize(q->dl_ev) == CUDA_SUCCESS;
+        if (!ok) st->poisoned = true;
+        else {
+            st->cuda_syncs++;
+            /* The download waited for the step's compute event, so everything it closed is complete. */
+            if (!st->has_user_streams && q->epoch > st->comp_completed_epoch) st->comp_completed_epoch = q->epoch;
+        }
+    }
+    if (ok) rt_bulk_pipe_release(st);
+    return ok;
+}
+
+/* Copy this step's in-place upload. sync and small frames go in order on st->cu.stream (no join for a
+ * registered UlBuf in sync mode: the final join covers it); a large pipe frame overlaps on h2d_stream. */
+static const char *rt_bulk_fused_upload(RtState *st, RtBulkBatch *b, uint8_t *buf, bool pinned, bool pipe) {
+    const char *err = RT_BULK_PIPE_NA;
+    bool dev = rt_bulk_device_only(st, b);
+    if (pipe && pinned && dev && b->size > RT_BULK_INLINE) {
+        err = rt_bulk_copy_h2d_overlap(st, b, buf, true);
+    } else if (!pipe && pinned && dev && st->cu.stream) {
+        bool queued = false;
+        CUresult rc = rt_bulk_dma_enqueue(st, b, buf, true, st->cu.stream, &queued);
+        if (rc == CUDA_SUCCESS) return NULL;
+        if (queued || !rt_bulk_cuda_rejected(rc) || rt_cuda_sync(st) != CUDA_SUCCESS) {
+            st->poisoned = true;
+            return "ERR_SESSION_POISONED fused bulk upload failed";
+        }
+    } else if (!pinned && rt_bulk_ul_pipe_ok(st, b)) {
+        err = rt_bulk_ul_pipe(st, b, buf, true);
+    }
+    if (err == RT_BULK_PIPE_NA) err = rt_bulk_copy(st, b, buf, true, pinned, true);
+    return err;
+}
+
+/* Run the plan through PLAN_RUN ASYNC with the result sink armed; on success *n_out output handles
+ * are in rt_plan_sink.hs. On failure code, msg and at describe the error (no reply was sent). */
+static bool rt_bulk_fused_plan(RtState *st, uint64_t id, char **toks, int ntoks, const char **code,
+                               const char **msg, int *at) {
+    static char *ptoks[RT_PLAN_MAX_IO + 16];
+    static char id_tok[24];
+    int n = 0;
+    (void)snprintf(id_tok, sizeof(id_tok), "%" PRIu64, id);
+    ptoks[n++] = (char *)"V1";
+    ptoks[n++] = id_tok;
+    ptoks[n++] = (char *)"PLAN_RUN";
+    for (int i = 0; i < ntoks; ++i) ptoks[n++] = toks[i];
+    ptoks[n++] = (char *)"0";
+    ptoks[n++] = (char *)"ASYNC";
+    *at = 0;
+    if (!rt_plan_check_mmap_allowed(st, ptoks, n)) {
+        *code = "ERR_INVALID_ARG";
+        *msg = RT_MMAP_OP_ERR;
+        return false;
+    }
+    RtPlanSink *k = &rt_plan_sink;
+    memset(k, 0, sizeof(*k));
+    k->active = true;
+    handle_plan_run(st, -1, id, ptoks, n);
+    k->active = false;
+    if (k->failed || st->poisoned) {
+        *code = k->failed ? k->code : "ERR_SESSION_POISONED";
+        *msg = k->failed ? k->msg : "fused plan run failed";
+        *at = k->failed_at;
+        if (!k->failed) {
+            for (int i = 0; i < k->n_out; ++i)
+                if (rt_lookup_handle_raw(st, k->hs[i])) rt_free_slot_idx(st, rt_handle_slot(k->hs[i]));
+        }
+        return false;
+    }
+    if (k->n_out <= 0 || (unsigned)k->n_out > RT_BULK_COUNT) {
+        for (int i = 0; i < k->n_out; ++i)
+            if (rt_lookup_handle_raw(st, k->hs[i])) rt_free_slot_idx(st, rt_handle_slot(k->hs[i]));
+        *code = "ERR_INVALID_ARG";
+        *msg = "fused bulk run needs 1..256 plan outputs";
+        return false;
+    }
+    return true;
+}
+
+/* Reply "<size> <stamp> <n> <h...>" for the frame now in the download arena. */
+static void rt_bulk_fused_reply(int fd, uint64_t id, const RtBulkBatch *b) {
+    char reply[RT_BULK_COUNT * 21u + 64u];
+    size_t len = 0;
+    if (!b) {
+        memcpy(reply, "0 0 0", 6u);
+    } else {
+        len = (size_t)snprintf(reply, sizeof(reply), "%zu %" PRIu64 " %zu", b->size, rt_bulk_dl_seq, b->count);
+        for (size_t i = 0; i < b->count; ++i) {
+            reply[len++] = ' ';
+            len += rt_fmt_u64(reply + len, b->entries[i].handle);
+        }
+        reply[len] = '\0';
+    }
+    send_ok(fd, id, reply);
+}
+
+/* The upload part of a fused request: snapshot and validate the UlBuf frame, refusing any target that a
+ * pending pipelined download still reads (the pipeline owns those outputs). */
+static const char *rt_bulk_fused_input(RtState *st, char **toks, RtBulkBatch *b, uint8_t **buf, bool *pinned) {
+    uint64_t size = 0, ticket = 0, upto = 0, ulbuf_id = 0;
+    const char *text = NULL;
+    if (!rt_bulk_upload_args(RT_BULK_SHARED, toks, 3, &size, &ticket, &upto, &ulbuf_id, &text) || ulbuf_id == 0)
+        return "ERR_PARSE fused bulk run expects <size> <ticket> @<ulbuf>";
+    b->size = (size_t)size;
+    const char *err = rt_bulk_input(st, RT_BULK_SHARED, ticket, ulbuf_id, true, b, buf, pinned, NULL);
+    if (err) return err;
+    const RtBulkPipe *q = &rt_bulk_pipe;
+    for (size_t i = 0; q->active && i < b->count; ++i)
+        for (size_t j = 0; j < q->n; ++j)
+            if (b->entries[i].handle == q->hs[j]) return "ERR_INVALID_ARG upload target is a pending pipelined output";
+    rt_bulk_invalidate(st, b);
+    return NULL;
+}
+
+/* Report an error after making sure no copy still reads or writes host memory the client may reuse. */
+static void rt_bulk_fused_fail(RtState *st, int fd, uint64_t id, int at, const char *code, const char *msg) {
+    if (st->is_cuda && !st->poisoned && (rt_cuda_sync(st) != CUDA_SUCCESS || !rt_streams_sync_copy(st)))
+        st->poisoned = true;
+    send_err(fd, id, at, code, msg);
+}
+
+/* Split a "CODE message" bulk error for send_err. */
+static void rt_bulk_fused_fail_str(RtState *st, int fd, uint64_t id, const char *err) {
+    char code[64];
+    const char *sp = strchr(err, ' ');
+    size_t n = sp ? (size_t)(sp - err) : strlen(err);
+    if (n >= sizeof(code)) n = sizeof(code) - 1u;
+    memcpy(code, err, n);
+    code[n] = '\0';
+    rt_bulk_fused_fail(st, fd, id, 0, code, sp ? sp + 1 : "bulk error");
+}
+
+/* sync: H2D, plan and D2H all queued on st->cu.stream, one join, outputs released, one reply. */
+static void rt_bulk_fused_sync(RtState *st, int fd, uint64_t id, char **toks, int ntoks) {
+    static RtBulkBatch b, ob;
+    uint8_t *buf = NULL;
+    bool pinned = false;
+    const char *err = rt_bulk_fused_input(st, toks, &b, &buf, &pinned);
+    if (!err) err = rt_bulk_fused_upload(st, &b, buf, pinned, false);
+    if (err) {
+        rt_bulk_fused_fail_str(st, fd, id, err);
+        return;
+    }
+    const char *code = NULL, *msg = NULL;
+    int at = 0;
+    if (!rt_bulk_fused_plan(st, id, toks + 3, ntoks - 3, &code, &msg, &at)) {
+        rt_bulk_fused_fail(st, fd, id, at, code, msg);
+        return;
+    }
+    err = rt_bulk_describe_hs(st, rt_plan_sink.hs, (size_t)rt_plan_sink.n_out, &ob);
+    if (!err) {
+        bool dpin = rt_bulk_arena_pin(st, ob.size, false);
+        uint8_t *dst = rt_bulk_dl_begin(&ob);
+        bool queued = false, tried = dpin && rt_bulk_device_only(st, &ob) && st->cu.stream;
+        CUresult rc = tried ? rt_bulk_dma_enqueue(st, &ob, dst, false, st->cu.stream, &queued) : CUDA_SUCCESS;
+        if (tried && rc == CUDA_SUCCESS) err = rt_cuda_sync(st) == CUDA_SUCCESS ? NULL : "ERR_SESSION_POISONED fused bulk join failed";
+        else if (tried && (queued || !rt_bulk_cuda_rejected(rc))) {
+            st->poisoned = true;
+            err = "ERR_SESSION_POISONED fused bulk download failed";
+        } else err = rt_bulk_dl_joined(st, &ob, dst, dpin);
+    }
+    for (int i = 0; i < rt_plan_sink.n_out; ++i)
+        if (rt_lookup_handle_raw(st, rt_plan_sink.hs[i])) rt_free_slot_idx(st, rt_handle_slot(rt_plan_sink.hs[i]));
+    if (err) rt_bulk_fused_fail_str(st, fd, id, err);
+    else rt_bulk_fused_reply(fd, id, &ob);
+}
+
+/* pipe / drain: D2H(previous) on d2h_stream || H2D(this) || compute(this); joins only the D2H. */
+static void rt_bulk_fused_pipe(RtState *st, int fd, uint64_t id, char **toks, int ntoks, bool drain) {
+    static RtBulkBatch b, pb;
+    RtBulkPipe *q = &rt_bulk_pipe;
+    bool had_prev = q->active, dl_async = false;
+    const char *err = NULL;
+    uint8_t *buf = NULL;
+    bool pinned = false;
+    if (!drain) err = rt_bulk_fused_input(st, toks, &b, &buf, &pinned);
+    if (err) {
+        rt_bulk_fused_fail_str(st, fd, id, err);
+        return;
+    }
+    if (had_prev) err = rt_bulk_pipe_dl_start(st, &pb, &dl_async);
+    if (!err && !drain) err = rt_bulk_fused_upload(st, &b, buf, pinned, true);
+    const char *code = NULL, *msg = NULL;
+    int at = 0;
+    bool ran = !err && !drain && rt_bulk_fused_plan(st, id, toks + 3, ntoks - 3, &code, &msg, &at);
+    bool joined = rt_bulk_pipe_dl_finish(st, dl_async);
+    if (!err && !drain && !ran) err = "";
+    if (!joined && !err) err = "ERR_SESSION_POISONED pipelined download join failed";
+    if (ran && !err) {
+        q->n = (size_t)rt_plan_sink.n_out;
+        for (size_t i = 0; i < q->n; ++i) {
+            q->hs[i] = rt_plan_sink.hs[i];
+            st->slots[rt_handle_slot(q->hs[i])].epoch = 0;
+        }
+        q->comp_recorded = st->is_cuda && rt_bulk_pipe_event(st, &q->comp_ev) &&
+                           st->cu.cuEventRecord(q->comp_ev, st->cu.stream) == CUDA_SUCCESS;
+        uint64_t ep = st->comp_epoch ? st->comp_epoch : 1u;
+        q->epoch = ep;
+        st->comp_epoch = ep + 1u;
+        q->active = true;
+    } else if (ran) {
+        for (int i = 0; i < rt_plan_sink.n_out; ++i)
+            if (rt_lookup_handle_raw(st, rt_plan_sink.hs[i])) rt_free_slot_idx(st, rt_handle_slot(rt_plan_sink.hs[i]));
+    }
+    if (err && err[0]) rt_bulk_fused_fail_str(st, fd, id, err);
+    else if (err) rt_bulk_fused_fail(st, fd, id, at, code, msg);
+    else rt_bulk_fused_reply(fd, id, had_prev ? &pb : NULL);
+}
+
+/* Parse the fused verb's mode and fixed tokens, then serve it. */
+static void rt_bulk_run_ul_dl(RtState *st, int fd, uint64_t id, char **toks, int ntoks) {
+    bool drain = ntoks == 1 && strcmp(toks[0], "drain") == 0;
+    bool pipe = ntoks >= 1 && strcmp(toks[0], "pipe") == 0;
+    bool sync = ntoks >= 1 && strcmp(toks[0], "sync") == 0;
+    uint64_t ni = 0;
+    if (!drain && (!(pipe || sync) || ntoks < 6 || !rt_parse_u64(toks[5], &ni) || ni > RT_PLAN_MAX_IO ||
+                   ntoks != 6 + (int)ni)) {
+        rt_bulk_error(fd, id, "ERR_PARSE expected UL_RUN_DL sync|pipe <size> <ticket> @<ulbuf> <plan> <ni> <in...> | drain");
+        return;
+    }
+    if (!rt_bulk_arena_out.base) {
+        rt_bulk_error(fd, id, "ERR_INVALID_ARG bulk arena is not reserved");
+        return;
+    }
+    if (!rt_bulk_d2h_drain(st)) {
+        rt_bulk_error(fd, id, "ERR_SESSION_POISONED pending async download failed");
+        return;
+    }
+    if (sync) rt_bulk_fused_sync(st, fd, id, toks + 1, ntoks - 1);
+    else rt_bulk_fused_pipe(st, fd, id, toks + 1, ntoks - 1, drain);
+}
+
 /* Slow-path verb dispatch: don't add parsing or allocation to unrelated V1 requests. */
 static bool rt_bulk_dispatch(RtState *st, int fd, uint64_t id, const char *verb, char *rest) {
     bool download = strcmp(verb, "DOWNLOAD_MULTI") == 0;
@@ -1927,6 +2335,7 @@ static bool rt_bulk_dispatch(RtState *st, int fd, uint64_t id, const char *verb,
     bool reserve = strcmp(verb, "UPLOAD_MULTI_RESERVE") == 0;
     bool profile = strcmp(verb, "UPLOAD_MULTI_PROFILE") == 0;
     bool into = strcmp(verb, "UPLOAD_MULTI_INTO") == 0;
+    bool fused = strcmp(verb, "UL_RUN_DL") == 0;
     bool overlap = false;
     RtBulkLane lane = RT_BULK_BLOB;
     if (strcmp(verb, "UPLOAD_MULTI_RING") == 0 || strcmp(verb, "UPLOAD_MULTI_INTO_RING") == 0) {
@@ -1941,7 +2350,7 @@ static bool rt_bulk_dispatch(RtState *st, int fd, uint64_t id, const char *verb,
         into = strcmp(verb, "UPLOAD_MULTI_INTO_TEXT") == 0;
         lane = RT_BULK_TEXT;
     } else if (!download && !dl_shared && !dl_async && !dl_wait && !dl_inline && !reserve && !profile && !into &&
-               strcmp(verb, "UPLOAD_MULTI") != 0) return false;
+               !fused && strcmp(verb, "UPLOAD_MULTI") != 0) return false;
     if (st->is_inproc || st->is_metal) {
         send_err(fd, id, 0, "ERR_UNSUPPORTED", "bulk RPC requires a CPU or CUDA daemon");
     } else if (st->cu.is_capturing) {
@@ -1949,7 +2358,8 @@ static bool rt_bulk_dispatch(RtState *st, int fd, uint64_t id, const char *verb,
     } else {
         char *toks[RT_BULK_COUNT];
         int ntoks = split_ws(rest, toks, RT_BULK_COUNT);
-        if (profile || reserve || download || dl_shared || dl_async || dl_wait || dl_inline) rt_bulk_stage_abort(st);
+        if (profile || reserve || download || dl_shared || dl_async || dl_wait || dl_inline || fused)
+            rt_bulk_stage_abort(st);
         if (st->poisoned) send_err(fd, id, 0, "ERR_SESSION_POISONED", "abandoned staged bulk update");
         else if (profile) {
             rt_bulk_ulbuf_reap(st);
@@ -1966,7 +2376,8 @@ static bool rt_bulk_dispatch(RtState *st, int fd, uint64_t id, const char *verb,
             else if (!rt_bulk_arena_open(st, strcmp(toks[0], "in") == 0))
                 rt_bulk_error(fd, id, "ERR_UNSUPPORTED bulk arena unavailable");
             else send_ok(fd, id, NULL);
-        } else if (dl_wait) rt_bulk_download_wait(st, fd, id, toks, ntoks);
+        } else if (fused) rt_bulk_run_ul_dl(st, fd, id, toks, ntoks);
+        else if (dl_wait) rt_bulk_download_wait(st, fd, id, toks, ntoks);
         else if (dl_async) rt_bulk_download_async(st, fd, id, toks, ntoks);
         else if (dl_inline) rt_bulk_download_inline(st, fd, id, toks, ntoks);
         else if (download || dl_shared) rt_bulk_download(st, fd, id, toks, ntoks, dl_shared);
