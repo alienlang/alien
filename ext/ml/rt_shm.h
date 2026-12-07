@@ -41,6 +41,8 @@
 
 #define RT_SHM_BIN_UPLOAD 0x01u
 #define RT_SHM_BIN_DOWNLOAD 0x02u
+#define RT_SHM_BIN_BULK_INTO 0x03u
+#define RT_SHM_BULK_INTO_READ 0x01u /* frame 0x03 flag: append the chained run's first output to its reply */
 #define RT_SHM_BIN_OK 0x00u
 #define RT_SHM_BIN_ERR 0xFFu
 #define RT_SHM_BIN_HDR 12u
@@ -86,6 +88,11 @@ static int rt_shm_lock_fd = -1;
  * they call it themselves: like any non-continuation request they must abandon a staged in-place bulk update
  * (poisoning the session) before reading or allocating, or a 0x02 download would return its torn targets. */
 static inline void rt_bulk_stage_guard(RtState *st, const char *verb);
+static uint32_t rt_bulk_shm_into(RtState *st, const uint8_t *frame, size_t size, uint8_t *resp, uint32_t cap,
+                                 bool *ok);
+static uint32_t rt_bulk_shm_append_output(RtState *st, uint8_t *resp, uint32_t n, uint32_t cap);
+static void rt_bulk_prefetch_output(RtState *st, CUdeviceptr src, size_t nbytes, uint64_t h);
+static void rt_bulk_prefetch_arm(bool on);
 
 #if defined(__linux__)
 /* Cross-process futex wait (FUTEX_WAIT = 0, NEVER FUTEX_WAIT_PRIVATE). */
@@ -132,6 +139,12 @@ static inline long rt_shm_futex_wake(_Atomic uint32_t *uaddr, int count) {
     return 0;
 }
 #endif
+
+static inline uint32_t rt_shm_read_u32_le(const uint8_t *p) {
+    uint32_t v = 0;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
 
 static inline uint64_t rt_shm_read_u64_le(const uint8_t *p) {
     uint64_t v = 0;
@@ -519,9 +532,49 @@ static bool rt_shm_serve_loop(RtState *st, int cli_fd, volatile sig_atomic_t *st
             continue;
         }
 
-        /* Standard text RPC: copy req_buf[0..rlen) into private memory FIRST (the client can rewrite the
+        /* In-place bulk update, optionally chained with one V1 text request that runs only after the
+         * update succeeded (e.g. the PLAN_RUN consuming the updated inputs), saving a ring round trip:
+         *   [0]=0x03, [1]=flags, [2..4)=0, [4..8)=frame_len u32, [8..12)=0, [12, 12+frame_len)=MLB1 frame
+         *   (handles are the targets; frame_len 0 = no update, then a request line is required),
+         *   [12+frame_len, rlen)=optional V1 request line. The reply is the chained
+         *   request's reply, or the update's own "OK h1 .. hn" / "ERR 0 0 ..." line when nothing is chained or
+         *   it fails. With flags RT_SHM_BULK_INTO_READ a successful chained reply "OK <id> <h> ...\n" is followed
+         *   by the raw bytes of tensor h when they fit (see rt_bulk_shm_append_output). */
+        const uint8_t *line_src = req_buf;
+        uint32_t line_len = rlen;
+        bool append_out = false;
+        if (rlen > 0 && head[0] == RT_SHM_BIN_BULK_INTO) {
+            uint32_t flen = rt_shm_read_u32_le(head + 4);
+            bool ok = false;
+            uint32_t n;
+            if (rlen < RT_SHM_BIN_HDR || (head[1] & ~RT_SHM_BULK_INTO_READ) || head[2] || head[3] ||
+                rt_shm_read_u32_le(head + 8) != 0u ||
+                flen > rlen - RT_SHM_BIN_HDR) {
+                rt_bulk_stage_guard(st, "SHM_BIN_BULK_INTO");
+                n = rt_shm_write_text(resp_buf, st->shm_resp_cap, "ERR 0 0 ERR_PARSE invalid binary bulk header\n");
+            } else if (flen == 0u) {
+                /* No update: only the chained request (and its appended output) runs. */
+                rt_bulk_stage_guard(st, "SHM_BIN_BULK_INTO");
+                ok = rlen > RT_SHM_BIN_HDR;
+                n = ok ? 0u : rt_shm_write_text(resp_buf, st->shm_resp_cap, "ERR 0 0 ERR_PARSE empty binary bulk frame\n");
+            } else {
+                n = rt_bulk_shm_into(st, req_buf + RT_SHM_BIN_HDR, flen, resp_buf, st->shm_resp_cap, &ok);
+            }
+            if (!ok || flen == rlen - RT_SHM_BIN_HDR) {
+                if (!ok) n = rt_shm_note_capture_abort(st, resp_buf, n, st->shm_resp_cap, true);
+                rt_shm_publish_resp(hdr, cur_seq, n);
+                continue;
+            }
+            line_src = req_buf + RT_SHM_BIN_HDR + flen;
+            line_len = rlen - RT_SHM_BIN_HDR - flen;
+            append_out = (head[1] & RT_SHM_BULK_INTO_READ) != 0;
+        }
+        rt_bulk_prefetch_arm(append_out);
+
+        /* Standard text RPC: copy the request line into private memory FIRST (the client can rewrite the
          * MAP_SHARED buffer at any time), then strip one optional trailing LF and reject any NUL, CR or
          * remaining LF in the private copy before dispatching handle_line. */
+        rlen = line_len;
         char *line = stack_line;
         if ((size_t)rlen + 1u > sizeof(stack_line)) {
             if ((size_t)rlen + 1u > heap_cap) {
@@ -537,7 +590,7 @@ static bool rt_shm_serve_loop(RtState *st, int cli_fd, volatile sig_atomic_t *st
             }
             line = heap_line;
         }
-        if (rlen > 0) memcpy(line, req_buf, rlen);
+        if (rlen > 0) memcpy(line, line_src, rlen);
         uint32_t tlen = rlen;
         if (tlen > 0 && line[tlen - 1] == '\n') tlen--;
         line[tlen] = '\0';
@@ -568,7 +621,9 @@ static bool rt_shm_serve_loop(RtState *st, int cli_fd, volatile sig_atomic_t *st
                                       "ERR 0 0 ERR_INTERNAL response exceeds shm_resp_cap\n");
         } else {
             out_len = (uint32_t)st->shm_resp_pos;
+            if (append_out && cont) out_len = rt_bulk_shm_append_output(st, resp_buf, out_len, st->shm_resp_cap);
         }
+        rt_bulk_prefetch_arm(false);
         rt_shm_publish_resp(hdr, cur_seq, out_len);
 
         if (!cont) {
