@@ -4,8 +4,8 @@
 ;; VirtIO-Blk disk image (sector pattern, test ELFs and malformed ELF variants) with its disk.map manifest.
 ;; Usage: build_unified.aln WORKDIR
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Keeps source paths relative to the checkout, independent of the output directory.
 (def- src ((name str)) -> str

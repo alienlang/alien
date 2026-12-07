@@ -226,6 +226,10 @@ static void dom_caps(unsigned d, int parent, u32 capmask, int peer) {
         cap_mint(caps_of((unsigned)parent), CAPS_DOM, objs, OBJS_LEN, (i64)(CAP_CHILD | ((u64)OBJ_DOM(d) << 32)),
                  AOS_R_SEND | AOS_R_KILL);
 }
+static int dom_alive_locked(unsigned t) {
+    u32 s = g32(st, ST_DOM(t) + D_STATE);
+    return doms[t].used && (s == DS_RUNNABLE || s == DS_RUNNING || s == DS_BLOCKED);
+}
 /* Validates and loads `img` into a fresh domain; returns the domain index or a negative spawn_reason code. */
 i64 dom_spawn(const u8 *img, u64 len, int parent, u32 capmask, u32 aff, const u64 arg[3], int peer) {
     u64 nload;
@@ -261,6 +265,15 @@ i64 dom_spawn(const u8 *img, u64 len, int parent, u32 capmask, u32 aff, const u6
     fpu_scrub((unsigned)d);
     u32 all = (1u << ncpu) - 1;
     spin_lock(&sched_lock);
+    if (parent >= 0 && !dom_alive_locked((unsigned)parent)) {
+        /* The parent was killed while this load slept (e.g. in blk_kernel_read): never spawn an orphan. */
+        spin_unlock(&sched_lock);
+        as_destroy((unsigned)d); /* slot stays reserved (used, DS_FREE) until its frames are released */
+        spin_lock(&sched_lock);
+        m->used = 0;
+        spin_unlock(&sched_lock);
+        return -18;
+    }
     dom_caps((unsigned)d, parent, capmask, peer);
     u8 *e = st + ST_DOM(d);
     memset(e, 0, D_CTX);
@@ -277,10 +290,6 @@ u64 *dom_user_word(unsigned d, u64 va) {
 }
 int dom_map_shared(unsigned d, u64 phys) {
     return upt_map(dom_pt(d), PG, (i64)U_SHARED, (i64)phys, 0) == 0;
-}
-static int dom_alive_locked(unsigned t) {
-    u32 s = g32(st, ST_DOM(t) + D_STATE);
-    return doms[t].used && (s == DS_RUNNABLE || s == DS_RUNNING || s == DS_BLOCKED);
 }
 /* Ends domain `d` (exit, kill or guard), revoking every capability that names its endpoint; caller holds sched_lock. */
 static void dom_end_locked(unsigned d, int why, int code) {
@@ -568,7 +577,7 @@ static i64 sys_spawn(unsigned d, u64 *f, int from_disk) {
         u64 n = (u64)(images[f[F_RSI]].hi - images[f[F_RSI]].lo);
         rc = dom_spawn(images[f[F_RSI]].lo, n, (int)d, (u32)f[F_RDX] & 0xff, 0, arg, -1);
     } else rc = stage_spawn(f[F_RSI], f[F_RDX], (int)d, (u32)f[F_R10] & 0xff, 0, arg, -1);
-    return rc >= 0 ? rc : rc == -19 ? AOS_EBUSY : rc == -14 || rc == -13 ? AOS_ENOMEM : AOS_ENOEXEC;
+    return rc >= 0 ? rc : rc == -19 ? AOS_EBUSY : rc == -18 ? AOS_EPERM : rc == -14 || rc == -13 ? AOS_ENOMEM : AOS_ENOEXEC;
 }
 static i64 sys_kill(unsigned d, unsigned c, u64 *f, int *switched) {
     spin_lock(&sched_lock);
