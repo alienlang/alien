@@ -1062,6 +1062,7 @@ pub fn xat_compiler_modules() -> Val {
         "xa_air_opt",
         "xa_air_opt_airh",
         "xa_air_opt_sroa",
+        "xa_air_opt_ipa",
         "xa_air_opt_airl_a",
         "xa_air_opt_licm",
         "xa_air_opt_loop",

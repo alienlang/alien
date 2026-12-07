@@ -4255,19 +4255,25 @@ export function xaAirOptHKnownCloLocal(funcs: unknown): unknown {
   }
 }
 
-/** Specialize known scalar calls and escape-free local closures before the existing sequential AIR-H inliner. */
+/** Specialize known scalar calls, local closures, IPA HOFs, inlining, and IPA return-value SROA. */
 export function xaAirOptHInlineM4bFns(funcs: unknown, dataKinds: unknown): unknown {
-  return xaAirOptHInlineLocalFns(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds);
+  return xaAirIpaRetSroa(
+    xaAirOptHInlineLocalFns(xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds), dataKinds),
+    dataKinds
+  );
 }
 
-/** Module-level AIR-H inlining pass (escape-free local closures devirtualized first), sharing immutable data. */
+/** Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, and IPA return-value SROA), sharing immutable data. */
 export function xaAirOptHInlineMod(hmod: unknown): unknown {
   if ((!(pairp(hmod) && al_eq(head(hmod), sym("air-mod"))))) {
     return hmod;
   } else {
     const funcs = xaAirModFuncs(hmod);
     const dataKinds = xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), new Map());
-    const nfuns = xaAirOptHInlineLocalFns(xaAirSroaCloFns(funcs, dataKinds), dataKinds);
+    const nfuns = xaAirIpaRetSroa(
+      xaAirOptHInlineLocalFns(xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds), dataKinds),
+      dataKinds
+    );
     if (al_eq(nfuns, funcs)) {
       return hmod;
     } else {

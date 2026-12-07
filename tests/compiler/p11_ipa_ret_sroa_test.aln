@@ -1,0 +1,353 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/p11_ipa_ret_sroa_test.aln -- -O2 IPA return-value SROA + HOF specialization gate
+;;; Checks, in order:
+;;;   1. `alien-compiler --call xa-air-ipa-selftest` (unit IR fixtures for HOF specialization, return-value SROA,
+;;;      `-O2` gating, arity safety, and AIR verifier cleanliness).
+;;;   2. Differential runs of the corpus (return-value SROA over cyclic/large `pt`, nested `rect`, `pair`, `tuple`,
+;;;      64-bit non-fixnum BigInt fields, moving-GC heap-pointer fields, escaping and mixed-shape returns; HOF
+;;;      specialization over `fold-range`, `map-sum`, capturing closures, recursive HOF with 2 lambdas, escaping
+;;;      closure, and wrong-type/wrong-arity traps via `xa-try`): x86-64 -O1/-O2/-O2 GC64K, AArch64 -O1/-O2 under
+;;;      qemu-aarch64, and wasm32-wasi -O1/-O2 under node must match the expected output exactly.
+;;;   3. Heap bytes: every hot loop allocates 0 B/iteration at -O2 on x86-64 and AArch64 (`ALLOC_BYTES` delta over
+;;;      100000 extra iterations < 1 KiB), while -O1 still allocates.
+;;;   4. `alien --emit-air-l -O2`: specialized `__ipa_hof_*` and `__ipa_ret_*` functions exist, specialized HOFs
+;;;      have zero `rt_b_funcall`, specialized returners have zero `l.alloc`/`h.cons`, and `alien-ir-verify` passes.
+;;;   5. Concrete -O1 vs -O2 wall-time speedups on x86-64, AArch64, and wasm32-wasi (reported, not gated).
+;;; Missing optional tools print [SKIP]. Usage: [ALIEN=...] [COMPILER=...] [IRV=...] \
+;;;   ./tests/compiler/p11_ipa_ret_sroa_test.aln [work-dir]
+
+(import exp.str :as s)
+(import exp.sh :as sh)
+
+;; Returns a non-empty environment variable value or the fallback.
+(def- env-or ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Joins a directory and a file name.
+(def- join-path ((dir str) (name str)) -> str
+  (cat dir (cat "/" name)))
+
+;; Prints one result line and returns 1 on failure, 0 otherwise.
+(def- report ((ok bool) (label str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+
+;; Corpus part 1: return-value SROA helpers (cyclic/large raw-i64-struct, nested rect, pair, tuple, BigInt, GC-ptr).
+(def- ret-src () -> str
+  (cat
+    "(struct pt (x i64) (y i64))\n"
+    "(struct rect (a pt) (b pt))\n"
+    "(def- mk-pt-loop ((x i64) (y i64) (k i64)) -> pt\n"
+    "  (if (fx> k 0) (mk-pt-loop (fx+ x 1) (fx+ y 2) (fx- k 1)) (make-pt x y)))\n"
+    "(def- mk-pair-loop ((a i64) (b i64) (k i64))\n"
+    "  (if (fx> k 0) (mk-pair-loop (fx+ a 1) (fx+ b 3) (fx- k 1)) (cons a b)))\n"
+    "(def- mk-tup-loop ((a i64) (b i64) (k i64)) -> (tuple i64 i64)\n"
+    "  (if (fx> k 0) (mk-tup-loop (fx+ a 2) (fx+ b 1) (fx- k 1)) (vec a b)))\n"
+    "(def- big-pt-step ((x0 i64) (y0 i64) (dx i64) (dy i64) (k i64)) -> pt\n"
+    "  (if (fx> k 0)\n"
+    "    (let* ((x1 (if (fx> x0 100000) (fx- x0 100000) (fx+ x0 dx)))\n"
+    "           (y1 (if (fx> y0 100000) (fx- y0 100000) (fx+ y0 dy))))\n"
+    "      (big-pt-step x1 y1 dx dy (fx- k 1)))\n"
+    "    (make-pt x0 y0)))\n"
+    "(def- mk-big-pt ((k i64)) -> pt\n"
+    "  (if (fx> k 0) (mk-big-pt (fx- k 1)) (make-pt 4611686018427387904 7)))\n"
+    "(def- mk-str-pair ((s str) (k i64))\n"
+    "  (if (fx> k 0) (mk-str-pair s (fx- k 1)) (cons s (cat s \"!\"))))\n"
+    "(def- sum-pt ((i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx< i n) (let ((p (mk-pt-loop i (fx+ i 1) 2))) (sum-pt (fx+ i 1) n (fx+ acc (fx+ (pt-x p) (pt-y p))))) acc))\n"
+    "(def- sum-rect ((i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx< i n)\n"
+    "    (let ((r (make-rect (mk-pt-loop i 1 1) (mk-pt-loop 2 i 1))))\n"
+    "      (sum-rect (fx+ i 1) n (fx+ acc (fx+ (pt-x (rect-a r)) (pt-y (rect-b r))))))\n"
+    "    acc))\n"
+    "(def- sum-pair ((i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx< i n) (let ((p (mk-pair-loop i 2 2))) (sum-pair (fx+ i 1) n (fx+ acc (fx+ (car p) (cdr p))))) acc))\n"
+    "(def- sum-tup ((i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx< i n) (let ((t (mk-tup-loop i 3 2))) (sum-tup (fx+ i 1) n (fx+ acc (fx+ (vec-ref t 0) (vec-ref t 1))))) acc))\n"
+    "(def- sum-big-pt ((i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx< i n) (let ((p (big-pt-step i 1 2 3 2))) (sum-big-pt (fx+ i 1) n (fx+ acc (fx+ (pt-x p) (pt-y p))))) acc))\n"
+    "(def- sum-gc-pair ((i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx< i n) (let ((p (mk-str-pair \"ab\" 1))) (sum-gc-pair (fx+ i 1) n (fx+ acc (fx+ (len (car p)) (len (cdr p)))))) acc))\n"
+    "(def- esc-pt-ret ((x i64) (y i64)) -> pt (mk-pt-loop x y 2))\n"
+    "(def- mixed-ret ((f bool) (a i64) (b i64)) (if f (cons a b) (vec a b)))\n"))
+
+;; Corpus part 2: HOF specialization helpers (fold-range, map-sum, capturing closures, recursive HOF, escaping, traps).
+(def- hof-src () -> str
+  (cat
+    "(def- fold-range ((f (fn (i64 i64) i64)) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx< i n) (fold-range f (fx+ i 1) n (funcall f acc i)) acc))\n"
+    "(def- add2 ((a i64) (b i64)) -> i64 (fx+ a b))\n"
+    "(def- run-hof-fn ((n i64)) -> i64 (fold-range add2 0 n 0))\n"
+    "(def- run-hof-cap ((n i64) (k i64)) -> i64\n"
+    "  (fold-range (lambda ((a i64) (x i64)) -> i64 (fx+ a (fx* x k))) 0 n 0))\n"
+    "(def- map-sum ((f (fn (i64) i64)) (v (vec i64)) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx< i n) (map-sum f v (fx+ i 1) n (fx+ acc (funcall f (vec-ref v i)))) acc))\n"
+    "(def- run-map-sum ((n i64) (k i64)) -> i64\n"
+    "  (let ((v (vec 1 2 3 4 5 6 7 8)))\n"
+    "    (fold-range (lambda ((a i64) (i i64)) -> i64\n"
+    "                  (fx+ a (map-sum (lambda ((x i64)) -> i64 (fx+ (fx* x k) 1)) v 0 8 0)))\n"
+    "                0 n 0)))\n"
+    "(def- rec-fold ((f (fn (i64 i64) i64)) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx<= n 0) acc (fx+ 1 (rec-fold f (fx- n 1) (funcall f acc n)))))\n"
+    "(def- run-rec-two ((n i64) (k i64)) -> i64\n"
+    "  (fx+ (rec-fold (lambda ((a i64) (x i64)) -> i64 (fx+ a x)) n 0)\n"
+    "       (rec-fold (lambda ((a i64) (x i64)) -> i64 (fx+ a (fx* x k))) n 0)))\n"
+    "(def- esc-hof-clo ((n i64) (k i64))\n"
+    "  (let ((f (lambda ((a i64) (x i64)) -> i64 (fx+ a (fx* x k)))))\n"
+    "    (list (fold-range f 0 n 0) (funcall f 10 5))))\n"
+    "(def- id (x) x)\n"))
+
+;; Trap helper using `!try` (excluded from wasm32-wasi where `!try` is unsupported).
+(def- try-src () -> str
+  (cat
+    "(def- try-run (th) !try (xa-try th))\n"
+    "(print (try-run (lambda () (pt-x (id (cons 1 2))))))\n"
+    "(print (try-run (lambda () (fold-range (id (lambda (x) x)) 0 3 0))))\n"))
+
+;; Top-level prints of the differential corpus (non-trap lines shared by x86-64, AArch64, and wasm32-wasi).
+(def- prints-src () -> str
+  (cat
+    "(print (sum-pt 0 1000 0))\n"
+    "(print (sum-rect 0 1000 0))\n"
+    "(print (sum-pair 0 1000 0))\n"
+    "(print (sum-tup 0 1000 0))\n"
+    "(print (sum-big-pt 0 1000 0))\n"
+    "(print (sum-gc-pair 0 2000 0))\n"
+    "(let ((bp (mk-big-pt 2))) (print (pt-x bp)) (print (pt-y bp)))\n"
+    "(print (esc-pt-ret 3 4))\n"
+    "(print (mixed-ret t 1 2))\n"
+    "(print (mixed-ret nil 1 2))\n"
+    "(print (run-hof-fn 1000))\n"
+    "(print (run-hof-cap 1000 3))\n"
+    "(print (run-map-sum 100 3))\n"
+    "(print (run-rec-two 20 3))\n"
+    "(print (esc-hof-clo 100 3))\n"))
+
+;; Expected non-trap output lines (shared across x86-64, AArch64, and wasm32-wasi).
+(def- expected-base-lines () -> (list str)
+  (list "1006000" "1002000" "509500" "508500" "510500" "10000" "4611686018427387904" "7" "#(__struct_pt 5 8)"
+        "(1 . 2)" "#(1 2)" "499500" "1498500" "11600" "880" "(14850 25)"))
+
+;; Expected full output lines including `!try` trap lines (x86-64 and AArch64).
+(def- expected-lines () -> (list str)
+  (append (expected-base-lines)
+          (list "#(err \"Runtime type error\\n\")" "#(err \"Arity mismatch: function expects 1 argument, got 2\\n\")")))
+
+;; Driver for heap-byte checks and benchmarks: runs workload `argv[-2]` for `argv[-1]` iterations.
+(def- alloc-main-src () -> str
+  (cat
+    "(def- run ((w str) (n i64)) -> i64\n  (cond\n"
+    "    ((equal w \"pt\") (sum-pt 0 n 0))\n"
+    "    ((equal w \"rect\") (sum-rect 0 n 0))\n"
+    "    ((equal w \"pair\") (sum-pair 0 n 0))\n"
+    "    ((equal w \"tup\") (sum-tup 0 n 0))\n"
+    "    ((equal w \"big-pt\") (sum-big-pt 0 n 0))\n"
+    "    ((equal w \"hof-fn\") (run-hof-fn n))\n"
+    "    ((equal w \"hof-cap\") (run-hof-cap n 3))\n"
+    "    ((equal w \"map-sum\") (run-map-sum n 3))\n"
+    "    (t -1)))\n"
+    "(let ((args (reverse (sys-argv)))) (print (run (nth 1 args) (int (nth 0 args)))))\n"))
+
+;; Hot workloads that must allocate 0 B/iteration at -O2 (both x86-64 and AArch64).
+(def- hot-names () -> (list str)
+  (list "pt" "rect" "pair" "tup" "big-pt" "hof-fn" "hof-cap" "map-sum"))
+
+;; WASM benchmark driver: runs 2M iterations of `hof-cap` + `sum-pt` and prints the checksum.
+(def- wasm-bench-src () -> str
+  (cat
+    "(print (fx+ (run-hof-cap 2000000 3) (sum-pt 0 2000000 0)))\n"))
+
+;; Compiles `src` with `alien` (flags first) into `out`, returning `#(rc stdout stderr)`.
+(def- build ((alien str) (flags (list str)) (src str) (out str)) !exec
+  (sh/exec-cmd (append (cons alien flags) (list "--file" src "--bin" out)) ""))
+
+;; Compiles and runs the corpus for one native/qemu mode and returns its stdout lines, or a string error.
+(def- run-mode ((alien str) (flags (list str)) (gc bool) (qemu (? str)) (src str) (bin str)) (!fs !exec)
+  (let ((c (build alien flags src bin)))
+    (if (not (fx= (at c 0) 0))
+      (cat "compile failed: " (cat (at c 1) (at c 2)))
+      (let* ((argv0 (if gc (list bin "--gc-size" "65536") (list bin)))
+             (argv (if (null qemu) argv0 (cons qemu argv0)))
+             (r (sh/exec-cmd argv "")))
+        (if (fx= (at r 0) 0) (s/split-lines (s/rstrip-nl (at r 1))) (cat "run failed: " (at r 2)))))))
+
+;; Compiles and runs a wasm32-wasi binary under node; returns `#(rc stdout stderr wall-ms)`.
+(def- run-wasi ((alien str) (node str) (opt str) (src str) (out str)) (!io !fs !exec)
+  (let* ((c (sh/exec-cmd (list alien opt "--target" "wasm32-wasi" "--file" src "--out-obj" out) ""))
+         (js (cat "const fs=require('fs'),{WASI}=require('wasi');"
+                  "(async()=>{const w=new WASI({version:'preview1'});"
+                  "const m=await WebAssembly.compile(fs.readFileSync(process.argv[1]));"
+                  "const i=await WebAssembly.instantiate(m,{wasi_snapshot_preview1:w.wasiImport});"
+                  "w.start(i);})().catch(e=>{console.error(e);process.exit(2);});")))
+    (if (not (fx= (at c 0) 0))
+      (vec 1 "" (cat "compile failed: " (at c 2)) 0)
+      (sh/exec-timed (list node "-e" js out) ""))))
+
+;; Checks one mode against `want`.
+(def- check-mode ((label str) (res any) (want (list str))) -> i64 !io
+  (cond
+    ((stringp res) (report nil label res))
+    ((not (equal res want)) (report nil label (format-sexp res)))
+    (t (report t label ""))))
+
+;; Runs the differential matrix across x86-64, AArch64, and wasm32-wasi.
+(def- check-runs ((alien str) (qemu (? str)) (node (? str)) (src str) (wcorp str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((a64 (list "--target" "aarch64-linux"))
+         (want (expected-lines))
+         (wantw (expected-base-lines))
+         (f1 (check-mode "x86-64 -O1" (run-mode alien (list "-O1") nil nil src (join-path work "c-x1")) want))
+         (f2 (check-mode "x86-64 -O2" (run-mode alien (list "-O2") nil nil src (join-path work "c-x2")) want))
+         (f3 (check-mode "x86-64 -O2 GC64K" (run-mode alien (list "-O2") t nil src (join-path work "c-x2")) want))
+         (fa (if (null qemu)
+               (progn (print "[SKIP] aarch64 -O1/-O2: qemu-aarch64 not found") 0)
+               (fx+ (check-mode "aarch64 -O1" (run-mode alien (cons "-O1" a64) nil qemu src (join-path work "c-a1")) want)
+                    (check-mode "aarch64 -O2" (run-mode alien (cons "-O2" a64) nil qemu src (join-path work "c-a2")) want))))
+         (fw (if (null node)
+               (progn (print "[SKIP] wasm32-wasi -O1/-O2: node not found") 0)
+               (let ((w1 (run-wasi alien node "-O1" wcorp (join-path work "c-w1.wasm")))
+                     (w2 (run-wasi alien node "-O2" wcorp (join-path work "c-w2.wasm"))))
+                 (fx+ (check-mode "wasm32-wasi -O1 (node)"
+                                  (if (fx= (at w1 0) 0) (s/split-lines (s/rstrip-nl (at w1 1))) (at w1 2)) wantw)
+                      (check-mode "wasm32-wasi -O2 (node)"
+                                  (if (fx= (at w2 0) 0) (s/split-lines (s/rstrip-nl (at w2 1))) (at w2 2)) wantw))))))
+    (fx+ (fx+ f1 f2) (fx+ (fx+ f3 fa) fw))))
+
+;; `ALLOC_BYTES` reported by `--gc-stats` in a run's combined output, or -1.
+(def- parse-alloc ((out str)) -> i64
+  (let ((i (string-find out "ALLOC_BYTES=" 0)))
+    (if (fx< i 0)
+      -1
+      (let ((j (string-find out " " (fx+ i 12))))
+        (int (sub out (fx+ i 12) (if (fx< j 0) (len out) j)))))))
+
+;; `ALLOC_BYTES` of one run of hot loop `w` at `n` iterations, or -1.
+(def- alloc-bytes ((pre (list str)) (bin str) (w str) (n i64)) -> i64 !exec
+  (let ((r (sh/exec-cmd (append pre (list bin "--gc-stats" "--" w (str n))) "")))
+    (if (fx= (at r 0) 0) (parse-alloc (cat (at r 1) (at r 2))) -1)))
+
+;; Heap bytes hot loop `w` allocates for 100000 extra iterations (-1 on a failed run).
+(def- alloc-delta ((pre (list str)) (bin str) (w str)) -> i64 !exec
+  (let ((a (alloc-bytes pre bin w 1000))
+        (b (alloc-bytes pre bin w 101000)))
+    (if (or (fx< a 0) (fx< b 0)) -1 (fx- b a))))
+
+;; Hot loops among `ws` whose 100000 extra iterations allocate (>= 1 KiB) or fail.
+(def- allocating-hots ((pre (list str)) (bin str) (ws (list str)) (acc (list str))) -> (list str) !exec
+  (if (null ws)
+    (reverse acc)
+    (let ((d (alloc-delta pre bin (car ws))))
+      (allocating-hots pre bin (cdr ws) (if (and (fx>= d 0) (fx< d 1024)) acc (cons (car ws) acc))))))
+
+;; Heap-byte checks: zero per-iteration allocation at -O2 on x86-64 and AArch64, nonzero at -O1 for return-SROA loops.
+(def- check-alloc ((alien str) (qemu (? str)) (src str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((b1 (join-path work "alloc-x1"))
+         (b2 (join-path work "alloc-x2"))
+         (ba (join-path work "alloc-a2"))
+         (ba1 (join-path work "alloc-a1"))
+         (c1 (build alien (list "-O1") src b1))
+         (c2 (build alien (list "-O2") src b2))
+         (x2 (if (fx= (at c2 0) 0) (allocating-hots nil b2 (hot-names) nil) (list "compile failed")))
+         (d1 (if (fx= (at c1 0) 0) (alloc-delta nil b1 "pt") -1))
+         (fx (fx+ (report (null x2) "heap: -O2 x86-64 IPA hot loops allocate 0 B/iteration" (format-sexp x2))
+                  (report (fx> d1 1000000) "heap: -O1 return-SROA loop still allocates (measure sanity)" (str d1)))))
+    (if (null qemu)
+      (progn (print "[SKIP] heap: aarch64 -O2: qemu-aarch64 not found") fx)
+      (let* ((_ca1 (build alien (list "-O1" "--target" "aarch64-linux") src ba1))
+             (ca (build alien (list "-O2" "--target" "aarch64-linux") src ba))
+             (xa (if (fx= (at ca 0) 0) (allocating-hots (list qemu) ba (hot-names) nil) (list "compile failed"))))
+        (fx+ fx (report (null xa) "heap: -O2 aarch64 IPA hot loops allocate 0 B/iteration" (format-sexp xa)))))))
+
+;; AIR-L shape checks on the -O2 dump of the corpus, then alien-ir-verify on the dump.
+(def- check-ir ((alien str) (irv str) (src str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((out (join-path work "corpus.airl"))
+         (r (sh/exec-cmd (list alien "-O2" "--emit-air-l" "--file" src "--out" out) "")))
+    (if (not (fx= (at r 0) 0))
+      (report nil "emit-air-l" (cat (at r 1) (at r 2)))
+      (let* ((air (read-file out))
+             (has-hof (s/contains air "(func __ipa_hof_"))
+             (has-ret (s/contains air "(func __ipa_ret_"))
+             (f1 (report (and has-hof has-ret) "ir: -O2 AIR-L contains __ipa_hof_* and __ipa_ret_* clones"
+                         (cat "hof=" (cat (str has-hof) (cat " ret=" (str has-ret)))))))
+        (fx+ f1 (check-irv irv out))))))
+
+;; alien-ir-verify on the AIR-L dump, or [SKIP] when it is missing.
+(def- check-irv ((irv str) (dump str)) -> i64 (!io !fs-ro !exec)
+  (if (not (sh/exec-p irv))
+    (progn (print (cat "[SKIP] alien-ir-verify: " (cat irv " not found"))) 0)
+    (let ((r (sh/exec-cmd (list irv "--air-file" dump) "")))
+      (report (fx= (at r 0) 0) "alien-ir-verify --air-file (-O2 AIR-L)" (s/trunc (cat (at r 1) (at r 2)) 600 "...")))))
+
+;; One timed run of hot loop `w` at `n` iterations with optional prefix `pre`: `(wall-ms alloc-bytes)` or nil.
+(def- timed-run ((pre (list str)) (bin str) (w str) (n str)) -> any (!io !exec)
+  (let ((tr (sh/exec-timed (append pre (list bin "--gc-stats" "--" w n)) "")))
+    (if (fx= (at tr 0) 0) (list (at tr 3) (parse-alloc (cat (at tr 1) (at tr 2)))) nil)))
+
+;; Prints -O1 / -O2 wall time, heap bytes, and speedup for one target + workload.
+(def- bench-one ((tag str) (pre (list str)) (b1 str) (b2 str) (w str) (n str)) -> i64 (!io !exec)
+  (let ((r1 (timed-run pre b1 w n))
+        (r2 (timed-run pre b2 w n)))
+    (if (or (null r1) (null r2))
+      (report nil (cat "bench " (cat tag (cat " " w))) "run failed")
+      (let* ((t1 (nth 0 r1))
+             (t2 (nth 0 r2))
+             (sp (if (fx<= t2 0) "n/a" (str (/ (f64 t1) (f64 (if (fx<= t2 0) 1 t2)))))))
+        (print (cat "[BENCH] " tag " " w " (" n " iters): -O1 wall_ms=" (str t1) " alloc_bytes=" (str (nth 1 r1))
+                    " | -O2 wall_ms=" (str t2) " alloc_bytes=" (str (nth 1 r2)) " | speedup=" sp "x"))
+        0))))
+
+;; Wall time and heap bytes across x86-64, AArch64, and wasm32-wasi (reported, not gated).
+(def- check-bench ((alien str) (qemu (? str)) (node (? str)) (wsrc str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((bx1 (join-path work "alloc-x1"))
+         (bx2 (join-path work "alloc-x2"))
+         (ba1 (join-path work "alloc-a1"))
+         (ba2 (join-path work "alloc-a2"))
+         (fx (fx+ (bench-one "x86-64" nil bx1 bx2 "pt" "5000000")
+                  (fx+ (bench-one "x86-64" nil bx1 bx2 "hof-cap" "10000000")
+                       (bench-one "x86-64" nil bx1 bx2 "map-sum" "2000000"))))
+         (fa (if (null qemu)
+               0
+               (fx+ (bench-one "aarch64" (list qemu) ba1 ba2 "pt" "1000000")
+                    (bench-one "aarch64" (list qemu) ba1 ba2 "hof-cap" "2000000"))))
+         (fw (if (null node)
+               0
+               (let ((w1 (run-wasi alien node "-O1" wsrc (join-path work "b-w1.wasm")))
+                     (w2 (run-wasi alien node "-O2" wsrc (join-path work "b-w2.wasm"))))
+                 (if (and (fx= (at w1 0) 0) (fx= (at w2 0) 0))
+                   (let* ((t1 (at w1 3))
+                          (t2 (at w2 3))
+                          (sp (if (fx<= t2 0) "n/a" (str (/ (f64 t1) (f64 (if (fx<= t2 0) 1 t2)))))))
+                     (print (cat "[BENCH] wasm32-wasi hof-cap+pt (2M iters): -O1 wall_ms=" (str t1)
+                                 " | -O2 wall_ms=" (str t2) " | speedup=" sp "x"))
+                     0)
+                   (report nil "bench wasm32-wasi" (cat (at w1 2) (at w2 2))))))))
+    (fx+ (fx+ fx fa) fw)))
+
+;; Entry point: runs every check and exits non-zero on any failure.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((args (cdr (sys-argv)))
+         (work (if (pairp args) (car args) "build/p11_ipa_ret_sroa_test"))
+         (alien (env-or "ALIEN" "build/alien"))
+         (comp (env-or "COMPILER" "build/alien-compiler"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (qemu (sh/find-qemu-aarch64))
+         (node (if (sh/exec-p "/usr/bin/node") "/usr/bin/node" (sh/which "node")))
+         (_m (sh/mkdir-p work))
+         (defs (cat (ret-src) (hof-src)))
+         (src (join-path work "corpus.aln"))
+         (wcorp (join-path work "wcorpus.aln"))
+         (asrc (join-path work "alloc.aln"))
+         (wsrc (join-path work "wbench.aln"))
+         (_w1 (write-file src (cat defs (cat (prints-src) (try-src)))))
+         (_w1b (write-file wcorp (cat defs (prints-src))))
+         (_w2 (write-file asrc (cat defs (alloc-main-src))))
+         (_w3 (write-file wsrc (cat defs (wasm-bench-src))))
+         (st (sh/exec-cmd (list comp "--call" "xa-air-ipa-selftest") ""))
+         (f0 (report (equal (s/rstrip-nl (at st 1)) "nil") "xa-air-ipa-selftest (HOF + return-SROA fixtures)"
+                     (s/trunc (at st 1) 600 "...")))
+         (fails (fx+ (fx+ f0 (check-runs alien qemu node src wcorp work))
+                     (fx+ (fx+ (check-alloc alien qemu asrc work) (check-ir alien irv src work))
+                          (check-bench alien qemu node wsrc work)))))
+    (print (if (fx= fails 0) "p11_ipa_ret_sroa_test: PASS" (cat "p11_ipa_ret_sroa_test: FAIL (" (cat (str fails) " check(s))"))))
+    (if (fx= fails 0) 0 1)))

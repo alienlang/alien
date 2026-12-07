@@ -1948,7 +1948,10 @@ function xaAirOptSelftest() {
       xaAirOptLicmSelftest(),
       append(
         xaAirOptKbSelftest(),
-        append(xaAirOptLoopSelftest(), append(xaAirOptLvSelftest(), xaAirSroaSelftest()))
+        append(
+          xaAirOptLoopSelftest(),
+          append(xaAirOptLvSelftest(), append(xaAirSroaSelftest(), xaAirIpaSelftest()))
+        )
       )
     )
   );

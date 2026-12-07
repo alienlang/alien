@@ -1943,7 +1943,10 @@ export function xaAirOptSelftest(): unknown {
       xaAirOptLicmSelftest(),
       append(
         xaAirOptKbSelftest(),
-        append(xaAirOptLoopSelftest(), append(xaAirOptLvSelftest(), xaAirSroaSelftest()))
+        append(
+          xaAirOptLoopSelftest(),
+          append(xaAirOptLvSelftest(), append(xaAirSroaSelftest(), xaAirIpaSelftest()))
+        )
       )
     )
   );
