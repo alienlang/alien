@@ -1562,7 +1562,8 @@ func xaMachoBuildHeader(plat any, minos any, sdk any, textSz any, dataAddr any, 
 
 // Emit a standard Mach-O 64-bit ARM64 relocatable object (MH_OBJECT) with MH_SUBSECTIONS_VIA_SYMBOLS from an ObjBundle
 // as one flat byte string (sections are packed into bounded string blocks, never one cons cell per output byte).
-func xaObjMachoEmit(bundle any) any {
+func xaObjMachoEmit(bundle0 any) any {
+	bundle := xaObjPruneBssBundle(bundle0)
 	arch := xaObjBArch(bundle)
 	os := xaObjBOs(bundle)
 	_chkArch := func() any { if alEqual(arch, "aarch64") { return true }; return func() any { panic(alCat("xa-obj-macho-emit: unsupported arch: ", alStr(arch))) }() }()
