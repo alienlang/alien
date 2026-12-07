@@ -928,24 +928,244 @@
       (t (let ((nx (xa-nt-step-name (nth 3 m) st)))
            (if (null nx) nil (xa-nt-refined-name-p nx st (cons n seen))))))))
 
-;; Refined newtype a generic expected term requires (through `(? T)` and unions), or nil.
-(def xa-nt-grefined-name (d dyn st)
+;; Positive effect-claim table seed (`name -> t`, or `acc` when none) of the refined newtypes among the
+;; `" ?ntmeta:<n>"` records of `keys` in `st0` whose own record carries a predicate (`xa-gtyp-claim-noms`); a newtype
+;; declared over a refined one claims through its base in that table's fixpoint.
+(def xa-nt-refined-claims (keys st0 acc)
+  (if (null keys)
+    acc
+    (let* ((k (car keys))
+           (m (if (and (stringp k) (> (len k) 9) (string-eq-at k 0 " ?ntmeta:")) (get st0 k) nil)))
+      (xa-nt-refined-claims (cdr keys) st0
+        (if (and (pairp m) (not (null (nth 5 m)))) (xa-avl-put (sub k 9 (len k)) t acc) acc)))))
+
+;; Variance of argument `idx` of a `("g"/"m" name args)` term for the refined-flow walks: the immutable builtin
+;; containers and records are covariant (`'cov`), a `pid` protocol is invariant (`'inv`), and a user generic (struct,
+;; ADT or newtype) reads its field-use variance from `" ?tvar"` (`'cov`, `'contra`, `'inv`, or `'none` for a phantom
+;; parameter); a position the table does not cover is invariant.
+(def xa-nt-gref-var (name idx st)
   (cond
-    ((and (xa-nt-code-p d) (xa-nt-refined-name-p (xa-nt-code-name d) st nil)) (xa-nt-code-name d))
-    ((and (pairp d) (equal (car d) "g") (stringp (nth 1 d)) (xa-nt-refined-name-p (nth 1 d) st nil)) (nth 1 d))
-    ((and (pairp d) (equal (car d) "?") (pairp (cdr d))) (xa-nt-grefined-name (xa-gtyp-deref (nth 1 d) (car dyn)) dyn st))
+    ((or (xa-gtrec-name-p name) (xa-str-in name "list" "vec" "pvec" "pair" "tuple" "map" "future")) 'cov)
+    ((equal name "pid") 'inv)
+    (t (let* ((tv (xa-sb-get-val " ?tvar" st))
+              (vs (if (null tv) nil (xa-sb-get-val name tv)))
+              (v (xa-nth-safe idx vs)))
+         (cond
+           ((eq v 'cov) 'cov)
+           ((eq v 'contra) 'contra)
+           ((eq v 'none) 'none)
+           (t 'inv))))))
+
+;; Pushes the arguments `args` of a `("g"/"m" name args)` term onto a polarity worklist of `(term . positive-p)` items
+;; read in polarity `pos`, by each position's variance: an invariant one both ways, a contravariant one flipped, a
+;; phantom one not at all.
+(def xa-nt-gref-push-g (name args idx pos st rem)
+  (if (null (pairp args))
+    rem
+    (let ((v (xa-nt-gref-var name idx st))
+          (a (car args)))
+      (xa-nt-gref-push-g name (cdr args) (+ idx 1) pos st
+        (cond
+          ((eq v 'cov) (cons (cons a pos) rem))
+          ((eq v 'contra) (cons (cons a (not pos)) rem))
+          ((eq v 'none) rem)
+          (t (cons (cons a t) (cons (cons a nil) rem))))))))
+
+;; Pushes every term of the list `xs` onto a polarity worklist as an item of polarity `pos`.
+(def xa-nt-gref-push-pol (xs pos rem)
+  (if (null (pairp xs)) rem (xa-nt-gref-push-pol (cdr xs) pos (cons (cons (car xs) pos) rem))))
+
+;; Refined newtype met at a positive item of the worklist `stk` of `(term . positive-p)` items, or nil. A positive
+;; position is one its holder reads a value from (the term itself, `(? T)`, union and `values` members, container
+;; elements and record fields, a function result); a function parameter flips the polarity, since the holder supplies
+;; that value, and a generic argument follows its variance (`xa-nt-gref-push-g`). Seeded positive, the walk finds where
+;; an unknown value would be read as a refined one; seeded negative, where a function inside the term expects one.
+(def xa-nt-gref-pol (stk subst st n)
+  (if (or (null stk) (> n (xa-gtyp-size-lim)))
+    nil
+    (let* ((d (xa-gtyp-deref (car (car stk)) subst))
+           (pos (cdr (car stk)))
+           (rem (cdr stk)))
+      (cond
+        ((and pos (xa-nt-code-p d) (xa-nt-refined-name-p (xa-nt-code-name d) st nil)) (xa-nt-code-name d))
+        ((null (pairp d)) (xa-nt-gref-pol rem subst st (+ n 1)))
+        ((and pos (xa-str-in (car d) "g" "m") (stringp (nth 1 d)) (xa-nt-refined-name-p (nth 1 d) st nil)) (nth 1 d))
+        ((xa-str-in (car d) "g" "m")
+         (xa-nt-gref-pol (xa-nt-gref-push-g (nth 1 d) (xa-nth-safe 2 d) 0 pos st rem) subst st (+ n 1)))
+        ((equal (car d) "fn")
+         (xa-nt-gref-pol (cons (cons (xa-nth-safe 2 d) pos) (xa-nt-gref-push-pol (xa-nth-safe 1 d) (not pos) rem))
+           subst st (+ n 1)))
+        ((xa-str-in (car d) "or" "values") (xa-nt-gref-pol (xa-nt-gref-push-pol (xa-nth-safe 1 d) pos rem) subst st (+ n 1)))
+        ((equal (car d) "h") (xa-nt-gref-pol (xa-nt-gref-push-pol (xa-nth-safe 2 d) pos rem) subst st (+ n 1)))
+        ((xa-str-in (car d) "?" "u") (xa-nt-gref-pol (xa-nt-gref-push-pol (cdr d) pos rem) subst st (+ n 1)))
+        ((equal (car d) "vn") (xa-nt-gref-pol (cons (cons (xa-nth-safe 2 d) pos) rem) subst st (+ n 1)))
+        (t (xa-nt-gref-pol rem subst st (+ n 1)))))))
+
+;; Refined newtype read at a positive position of term `t0` (an unknown value flowing into `t0` would be read there as a
+;; refined one), or nil.
+(def xa-nt-gref-pos (t0 subst st)
+  (xa-nt-gref-pol (list (cons t0 t)) subst st 0))
+
+;; Refined newtype a function held inside term `t0` expects as an argument (once `t0` is widened to `any`, a bare
+;; container or a bare `fn`, any value could be passed there), or nil.
+(def xa-nt-gref-neg (t0 subst st)
+  (xa-nt-gref-pol (list (cons t0 nil)) subst st 0))
+
+;; True for a bare container or `fn` name, a type that stands for every instance of its shape (its positions unknown).
+(def xa-nt-gref-bare-name-p (d)
+  (and (stringp d) (xa-str-in d "vec" "list" "pvec" "pair" "tuple" "map" "fn" "future")))
+
+;; True when bare container or `fn` name `da` (an actual standing for every instance, its positions unknown) meets an
+;; expected instance `dk` of a shape it may hold: `vec` or `tuple` against `(vec T)`, `(tuple ...)`, `(vec T N)` or a
+;; vector literal, a bare `pair` or `list` against `(list T)` or `(pair A B)`, `map` against `(map K V)` or a record,
+;; `fn` against a function type.
+(def xa-nt-gref-bare-p (da dk)
+  (cond
+    ((and (xa-str-in (car dk) "g" "m") (xa-str-in da "pair" "list")) (xa-str-in (nth 1 dk) "pair" "list"))
+    ((and (xa-str-in (car dk) "g" "m") (xa-str-in da "vec" "tuple")) (xa-str-in (nth 1 dk) "vec" "tuple"))
+    ((and (xa-str-in (car dk) "g" "m") (equal da "map")) (or (equal (nth 1 dk) "map") (xa-gtrec-name-p (nth 1 dk))))
+    ((xa-str-in (car dk) "g" "m") (equal da (nth 1 dk)))
+    ((equal (car dk) "fn") (equal da "fn"))
+    ((equal (car dk) "vn") (xa-str-in da "vec" "tuple"))
+    ((equal (car dk) "h") (equal da (nth 1 dk)))
     (t nil)))
 
-;; Message 18 in the generic checker: an actual term of static type `any` (unknown) where a refined newtype is
-;; expected; returns t when admissible.
+;; Refined newtype the flow of actual `da` into expected `dk` exposes at their top, or nil: an unknown actual (`any`,
+;; or a bare name standing for every instance of `dk`'s shape) where `dk` reads a refined value, or a known actual
+;; widened to `any` or a bare name while a function it holds expects a refined argument.
+(def xa-nt-gref-leaf (da dk subst st)
+  (cond
+    ((null da) (if (null dk) nil (xa-nt-gref-pos dk subst st)))
+    ((null dk) (if (pairp da) (xa-nt-gref-neg da subst st) nil))
+    ((and (pairp da) (xa-nt-gref-bare-name-p dk)) (xa-nt-gref-neg da subst st))
+    ((and (stringp da) (pairp dk) (xa-nt-gref-bare-p da dk)) (xa-nt-gref-pos dk subst st))
+    (t nil)))
+
+;; Refined newtype the flow of actual term `ta` into expected term `tk` lets an unknown value reach, or nil, checked at
+;; the top and at every position the two terms share (`xa-nt-gref-step`), so no unknown value reaches a refined newtype
+;; through a container element, record field, union member, option or function result, nor through the parameter of a
+;; function once the function is widened. Worklist of `(actual . expected)` pairs.
+(def xa-nt-gref-hole (stk subst st n)
+  (if (or (null stk) (> n (xa-gtyp-size-lim)))
+    nil
+    (let* ((da (xa-gtyp-deref (car (car stk)) subst))
+           (dk (xa-gtyp-deref (cdr (car stk)) subst))
+           (hit (xa-nt-gref-leaf da dk subst st)))
+      (if (null hit)
+        (xa-nt-gref-hole (xa-nt-gref-step da dk subst st (cdr stk)) subst st (+ n 1))
+        hit))))
+
+;; Worklist step of `xa-nt-gref-hole` for known terms `da` (actual) and `dk` (expected): pushes the `(actual . expected)`
+;; pairs of the positions they share in the direction values flow. A function parameter and a contravariant generic
+;; argument flow from the expected side into the actual one, so their pairs are swapped; an actual union meets the
+;; expected type with every member, and an expected union every member with the actual (the value may be read as any).
+(def xa-nt-gref-step (da dk subst st rem)
+  (cond
+    ((null (pairp dk)) rem)
+    ((equal (car dk) "?") (cons (cons (if (and (pairp da) (equal (car da) "?")) (nth 1 da) da) (nth 1 dk)) rem))
+    ((and (pairp da) (equal (car da) "or")) (xa-nt-gref-each (nth 1 da) dk rem))
+    ((equal (car dk) "or") (xa-nt-gref-to-each da (nth 1 dk) rem))
+    ((null (pairp da)) rem)
+    ((equal (car da) "?") (cons (cons (nth 1 da) dk) rem))
+    ((and (xa-gtrec-term-p da) (xa-gtrec-term-p dk)) (xa-nt-gref-rec-pairs da dk subst rem))
+    ((and (xa-str-in (car da) "g" "m") (xa-str-in (car dk) "g" "m") (equal (nth 1 da) (nth 1 dk)))
+     (xa-nt-gref-zip-g (nth 1 dk) (xa-nth-safe 2 da) (xa-nth-safe 2 dk) 0 st rem))
+    ((and (equal (car da) "fn") (equal (car dk) "fn"))
+     (cons (cons (xa-nth-safe 2 da) (xa-nth-safe 2 dk)) (xa-nt-gref-zip (xa-nth-safe 1 dk) (xa-nth-safe 1 da) rem)))
+    ((and (equal (car da) "values") (equal (car dk) "values")) (xa-nt-gref-zip (nth 1 da) (nth 1 dk) rem))
+    (t (xa-nt-gref-elems da dk subst rem))))
+
+;; Pushes the argument pairs of two applications of one generic `name` in their flow direction: a covariant argument
+;; `(a . k)`, a contravariant one `(k . a)`, an invariant one both ways, a phantom one neither.
+(def xa-nt-gref-zip-g (name as ks idx st rem)
+  (if (or (null (pairp as)) (null (pairp ks)))
+    rem
+    (let ((v (xa-nt-gref-var name idx st)))
+      (xa-nt-gref-zip-g name (cdr as) (cdr ks) (+ idx 1) st
+        (cond
+          ((eq v 'cov) (cons (cons (car as) (car ks)) rem))
+          ((eq v 'contra) (cons (cons (car ks) (car as)) rem))
+          ((eq v 'none) rem)
+          (t (cons (cons (car as) (car ks)) (cons (cons (car ks) (car as)) rem))))))))
+
+;; Field pairs of two record terms by key, over their flattened views: a shared key pairs its two field types, and a
+;; key only the expected record has meets `any` when the actual record is open (its other fields are unknown).
+(def xa-nt-gref-rec-pairs (da dk subst rem)
+  (let* ((fa (xa-gtrec-flat da subst))
+         (fk (xa-gtrec-flat dk subst))
+         (c (xa-gtrec-cmp (xa-gtrec-f-fields fa) (xa-gtrec-f-fields fk) t nil nil nil)))
+    (xa-gtrec-push-pairs (nth 1 c)
+      (if (and (nth 1 fa) (null (nth 2 fa))) (xa-nt-gref-unknown-fields (nth 3 c) rem) rem))))
+
+;; Pushes `(any . T)` for the type `T` of every record field of `fs`.
+(def xa-nt-gref-unknown-fields (fs rem)
+  (if (null fs) rem (xa-nt-gref-unknown-fields (cdr fs) (cons (cons nil (nth 2 (car fs))) rem))))
+
+;; Element view of a sequence term: `("hom" T)` for one element type (`(vec T)`, `(list T)`, `(pvec T)`, a
+;; length-indexed `("vn" kind T n)`), `("pos" T1 ...)` per position (a tuple, a literal `("h" ctor (T1 ...))`), else nil.
+(def xa-nt-gref-seq (d)
+  (cond
+    ((equal (car d) "vn") (list "hom" (xa-nth-safe 2 d)))
+    ((and (equal (car d) "h") (pairp (xa-nth-safe 2 d))) (cons "pos" (nth 2 d)))
+    ((and (xa-str-in (car d) "g" "m") (xa-str-in (nth 1 d) "vec" "list" "pvec") (pairp (xa-nth-safe 2 d)))
+     (list "hom" (car (nth 2 d))))
+    ((and (xa-str-in (car d) "g" "m") (equal (nth 1 d) "tuple") (pairp (xa-nth-safe 2 d))) (cons "pos" (nth 2 d)))
+    (t nil)))
+
+;; Element pairs of two known terms of different shapes the checker lets meet: a pair's head and tail against a list,
+;; a list against a pair, sequence elements against sequence elements (`xa-nt-gref-seq`: one element type feeds every
+;; slot, slots of equal count pair by position, any other slot meets the one element type), and record fields against
+;; the value type of a map, either way round.
+(def xa-nt-gref-elems (da dk subst rem)
+  (cond
+    ((and (xa-nt-gref-app-p da "pair") (xa-nt-gref-app-p dk "list"))
+     (cons (cons (car (nth 2 da)) (car (nth 2 dk))) (cons (cons (xa-nth-safe 1 (nth 2 da)) dk) rem)))
+    ((and (xa-nt-gref-app-p da "list") (xa-nt-gref-app-p dk "pair"))
+     (cons (cons (car (nth 2 da)) (car (nth 2 dk))) (cons (cons da (xa-nth-safe 1 (nth 2 dk))) rem)))
+    ((and (xa-gtrec-term-p da) (xa-nt-gref-app-p dk "map"))
+     (xa-nt-gref-each (xa-gtrec-field-types (xa-gtrec-f-fields (xa-gtrec-flat da subst)) nil) (xa-nth-safe 1 (nth 2 dk)) rem))
+    ((and (xa-nt-gref-app-p da "map") (xa-gtrec-term-p dk))
+     (xa-nt-gref-to-each (xa-nth-safe 1 (nth 2 da)) (xa-gtrec-field-types (xa-gtrec-f-fields (xa-gtrec-flat dk subst)) nil) rem))
+    (t (xa-nt-gref-seq-pairs (xa-nt-gref-seq da) (xa-nt-gref-seq dk) rem))))
+
+;; True for a `("g"/"m" name (args ...))` application of builtin container `name` with at least one argument.
+(def xa-nt-gref-app-p (d name)
+  (and (xa-str-in (car d) "g" "m") (equal (nth 1 d) name) (pairp (xa-nth-safe 2 d))))
+
+;; Pairs the element views `sa` (actual) and `sk` (expected) of `xa-nt-gref-elems`.
+(def xa-nt-gref-seq-pairs (sa sk rem)
+  (cond
+    ((or (null sa) (null sk)) rem)
+    ((equal (car sk) "hom") (xa-nt-gref-each (cdr sa) (nth 1 sk) rem))
+    ((equal (car sa) "hom") (xa-nt-gref-to-each (nth 1 sa) (cdr sk) rem))
+    ((equal (xa-list-len (cdr sa)) (xa-list-len (cdr sk))) (xa-nt-gref-zip (cdr sa) (cdr sk) rem))
+    (t rem)))
+
+;; Pushes `(a . k)` for every actual term `a` of `as` against expected term `k` onto `rem`.
+(def xa-nt-gref-each (as k rem)
+  (if (null (pairp as)) rem (xa-nt-gref-each (cdr as) k (cons (cons (car as) k) rem))))
+
+;; Pushes `(a . k)` for actual term `a` against every expected term `k` of `ks` onto `rem`.
+(def xa-nt-gref-to-each (a ks rem)
+  (if (null (pairp ks)) rem (xa-nt-gref-to-each a (cdr ks) (cons (cons a (car ks)) rem))))
+
+;; Pushes the pairs of two term lists, position by position, onto `rem`.
+(def xa-nt-gref-zip (as ks rem)
+  (if (or (null (pairp as)) (null (pairp ks))) rem (xa-nt-gref-zip (cdr as) (cdr ks) (cons (cons (car as) (car ks)) rem))))
+
+;; Message 18 in the generic checker: an actual term `ta` flowing into expected term `tk` lets a value of static type
+;; `any` reach a refined newtype (`xa-nt-gref-hole`: directly, at a position the terms share, or through the parameter
+;; of a function widened to `any`, a bare `fn` or an `any` parameter); returns t when admissible.
 (def xa-nt-gchk-refined (ta tk state dyn)
   (let ((st (vec-ref state 3)))
-    (if (or (null st) (null (xa-sb-has-p " ?nt" st)) (not (null (xa-gtyp-deref ta (car dyn)))))
+    (if (or (null st) (null (xa-sb-has-p " ?nt" st)))
       t
-      (let ((n (xa-nt-grefined-name (xa-gtyp-deref tk (car dyn)) dyn st)))
+      (let ((n (xa-nt-gref-hole (list (cons ta tk)) (car dyn) st 0)))
         (if (null n)
           t
-          (error (cat "Type error: a value of type any cannot flow into refined newtype " (cat n (cat "; construct it with make-" n)))))))))
+          (let ((mp (xa-split-mod-prefix n)))
+            (error (cat "Type error: a value of type any cannot flow into refined newtype " (cat n (cat "; construct it with "
+              (cat (car mp) (cat "make-" (cdr mp)))))))))))))
 
 ;; `xa-nt-gchk-refined` over argument and parameter term lists.
 (def xa-nt-gchk-refined-args (args exps state dyn)
@@ -953,6 +1173,12 @@
     ((or (null (pairp args)) (null (pairp exps))) t)
     (t (let ((_r (xa-nt-gchk-refined (car args) (car exps) state dyn)))
          (xa-nt-gchk-refined-args (cdr args) (cdr exps) state dyn)))))
+
+;; `xa-nt-gchk-refined` of every actual term of `args` against an `any` parameter (a call to an all-`any` signature).
+(def xa-nt-gchk-refined-unk (args state dyn)
+  (cond
+    ((null (pairp args)) t)
+    (t (let ((_r (xa-nt-gchk-refined (car args) nil state dyn))) (xa-nt-gchk-refined-unk (cdr args) state dyn)))))
 
 ;; Message 12 for a newtype predicate read as a value (a bare symbol not bound locally); returns t otherwise.
 (def xa-nt-chk-sym-val (expr env st)
