@@ -143,7 +143,8 @@
         ((fx= n 22) (equal lk "x-content-type-options"))
         (t nil))))
 
-  ;; Convert response header pairs into a lowercase H2 map: strips forbidden headers, comma-joins Vary,
+  ;; Convert response header pairs into a lowercase H2 map: strips forbidden headers, comma-joins Vary and the
+  ;; validated :early-hint Link values (into the :early-hints key acr_h2 turns into an interim 103 HEADERS frame),
   ;; and fails closed if >1 Set-Cookie is present (acr_h2 H2RespMap is map-keyed and cannot carry multiple Set-Cookie).
   (def- pairs-to-h2-map ((hs (list (pair str str))) (acc (map str str)) (sc-cnt i64)) -> (res/Result (map str str) str)
     (if (null hs)
@@ -161,6 +162,9 @@
           ((equal lk "vary")
            (let ((prev (get acc "vary")))
              (pairs-to-h2-map (cdr hs) (put acc "vary" (if (null prev) v (cat prev ", " v))) sc-cnt)))
+          ((wt/early-hint-field-p lk)
+           (let ((prev (get acc ":early-hints")))
+             (pairs-to-h2-map (cdr hs) (put acc ":early-hints" (if (null prev) v (cat prev ", " v))) sc-cnt)))
           (t (pairs-to-h2-map (cdr hs) (put acc lk v) sc-cnt))))))
 
   ;; Fail-closed plain-text H2 response carrying the canonical nosniff header.
@@ -175,7 +179,24 @@
         ((wt/RespEmpty) "")
         ((wt/RespBytes b) b)
         ((wt/RespHtml doc) (html/safehtml-bytes doc))
-        ((wt/RespAssetId _) ""))))
+        ((wt/RespAssetId _) "")
+        ((wt/RespHeadLen _) ""))))
+
+  ;; H2 HEAD reply for a RespHeadLen body (RFC 9110 8.6): validated fields plus content-length iff the declared GET
+  ;; length is known and the status is not bodyless, and no DATA (END_STREAM on HEADERS); 500 on any other method.
+  (def- head-len-to-h2 ((meth str) (resp wt/WebResp) (hl i64) (ctx H2FastCtx)) -> h2/H2RespMap
+    (let ((st (wt/webresp-status resp)))
+      (if (not (equal meth "HEAD"))
+        (h2-plain-resp 500 "Internal Server Error")
+        (match (wt/validate-resp-headers resp)
+          ((res/Err _) (h2-plain-resp 500 "Internal Server Error"))
+          ((res/Ok _)
+           (match (pairs-to-h2-map (wt/webresp-headers resp) (h2fastctx-nosniff-hdrs ctx) 0)
+             ((res/Err _) (h2-plain-resp 500 "Internal Server Error"))
+             ((res/Ok hm0)
+              (h2/acr-h2-response st
+                (if (and (fx>= hl 0) (not (wt/resp-status-bodyless-p st))) (put hm0 "content-length" (str hl)) hm0)
+                ""))))))))
 
   ;; Fast-path canonical single-header JSON/plain-text responses without per-request HAMT allocation or rescan.
   (def- webresp-fast-hdrs ((hs (list (pair str str))) (ctx H2FastCtx)) -> (? (map str str))
@@ -195,6 +216,7 @@
   (def- webresp-to-h2 ((meth str) (resp wt/WebResp) (ctx H2FastCtx)) -> h2/H2RespMap
     (match (wt/webresp-body resp)
       ((wt/RespAssetId _) (h2-plain-resp 501 "Not Implemented: static asset streaming over TLS/H2"))
+      ((wt/RespHeadLen hl) (head-len-to-h2 meth resp hl ctx))
       ((wt/RespBytes b)
        (let* ((st (wt/webresp-status resp))
               (fast-hm (if (wt/resp-status-final-p st)
@@ -295,6 +317,11 @@
              nil)
            t)))))
 
+  ;; Prefix wire with resp's eligible 103 Early Hints block, only for an HTTP/1.1 request (never HTTP/1.0).
+  (def- with-early-hints ((hd srv/H1Head) (resp wt/WebResp) (wire str)) -> str
+    (let ((eh (if (equal (srv/h1head-version hd) "HTTP/1.1") (srv/web-serialize-h1-early-hints resp) "")))
+      (if (fx= (len eh) 0) wire (cat eh wire))))
+
   ;; Serve HTTPS/1.1 keep-alive directly inside the connection supervisor (zero unlinked child actors!).
   (def- (serve-tls-h1 !e) ((conn tls/TLSConnection) (buf str) (handled i64) (max-ka i64) (max-body i64) (wall-off-s i64)
                            (peer-addr str) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))) -> bool (!io !fs-ro !e)
@@ -355,7 +382,7 @@
                                                   (res/Err "invalid final status"))
                                            ((res/Err _) (tls-write-err-and-close c2 500))
                                            ((res/Ok wire)
-                                             (let ((c3 (tls/acr-tls-write c2 wire)))
+                                             (let ((c3 (tls/acr-tls-write c2 (with-early-hints hd resp wire))))
                                                (cond
                                                  ((null c3) nil)
                                                  (ka
