@@ -9,6 +9,8 @@ pub mod xa_run_tests_exp {
     /// Formatter manifest for benchmark sources, in the runner's original order.
     pub fn xrt_fmt_check_bench_files() -> Vec<String> {
         vec![
+            "bench/flight_dyn/alien_arm.aln",
+            "bench/flight_dyn/run.aln",
             "bench/mat_constit/alien_arm.aln",
             "bench/mat_constit/run.aln",
             "bench/vib_rotor/alien_arm.aln",
@@ -259,6 +261,9 @@ pub mod xa_run_tests_exp {
     // local
     fn xrt_fmt_check_test_files_a() -> Vec<Val> {
         vec![
+            "tests/exp_flight_dyn_test.aln",
+            "tests/exp_flight_dyn_edge_test.aln",
+            "tests/exp_flight_dyn_review_test.aln",
             "tests/exp_mat_constit_test.aln",
             "tests/exp_mat_constit_edge_test.aln",
             "tests/exp_vib_rotor_test.aln",
@@ -806,6 +811,7 @@ pub mod xa_run_tests_exp {
     // local
     fn xrt_wave1_exp_jobs_b() -> Vec<XrtExpJobSpec> {
         vec![
+            pkg_job("exp-flight-dyn-test", vec!["flight_dyn"]),
             pkg_job("exp-vib-rotor-test", vec!["vib_rotor"]),
             pkg_job("exp-heat-transfer-test", vec!["heat_transfer"]),
             pkg_job("exp-echem-battery-test", vec!["echem_battery"]),
