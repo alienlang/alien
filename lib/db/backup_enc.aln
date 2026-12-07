@@ -2,37 +2,47 @@
 ;;; 100% pure (--caps none --strict-types -O2) so it runs identically on native, mobile, and wasm32.
 ;;; Strictly opt-in (never imported by any of the 25 core/lite modules).
 ;;; Wire format ADBE v1:
-;;;   - 64-byte authenticated header: magic "ADBE", version=1, cipher=1 (ChaCha20-Poly1305 + HKDF-SHA256),
+;;;   - 64-byte authenticated header: magic "ADBE", version=1,
+;;;     cipher=1 (ChaCha20-Poly1305 + HKDF-SHA256) or cipher=2 (RFC 8452 AES-256-GCM-SIV + HKDF-SHA256),
 ;;;     monotonic generation (anti-rollback counter), base-lsn, 16-byte salt, chunk-size, chunk-count,
 ;;;     plaintext-len, reserved=0.
 ;;;   - Callers MUST provide a fresh random 16-byte salt from a CSPRNG for every backup; all-zero
 ;;;     master keys and all-zero salts are rejected fail-closed.
 ;;;   - HKDF-SHA256(salt, master-key, "aliendb-backup-v1" || header, 44) -> 32-byte subkey || 12-byte
 ;;;     base-nonce. Mixing the full 64-byte header into HKDF info provides defense-in-depth domain
-;;;     separation across generations, LSNs, and lengths even under accidental salt reuse.
+;;;     separation across cipher suites, generations, LSNs, and lengths even under accidental salt reuse.
+;;;   - Suite 2 (AES-256-GCM-SIV) is additionally nonce-misuse-resistant by construction even when
+;;;     key, salt, header, and plaintext length are all identical.
 ;;;   - Per-chunk AEAD with unique deterministic nonce (base-nonce XOR LE64(chunk-index)) and full AAD
 ;;;     binding (64-byte header || LE64(chunk-index) || u8(is-final)), preventing reordering, duplication,
 ;;;     truncation, header tampering, and rollback replay.
 
 (module db.backup_enc
   (export
-    BACKUP-MAGIC BACKUP-VERSION BACKUP-CIPHER-CHACHA20-POLY1305
+    BACKUP-MAGIC BACKUP-VERSION
+    BACKUP-CIPHER-CHACHA20-POLY1305 BACKUP-CIPHER-AES256-GCM-SIV
     BACKUP-DEFAULT-CHUNK-SIZE BACKUP-MAX-CHUNK-SIZE BACKUP-HEADER-LEN BACKUP-TAG-LEN
     BackupHeader make-backupheader backupheader-p
     backupheader-version backupheader-cipher-suite backupheader-generation
     backupheader-base-lsn backupheader-salt backupheader-chunk-size
     backupheader-chunk-count backupheader-plaintext-len
     backup-enc-parse-header
+    backup-enc-seal-suite-opts
     backup-enc-seal-opts
     backup-enc-seal
+    backup-enc-seal-siv-opts
+    backup-enc-seal-siv
     backup-enc-open
     backup-enc-snap-export-opts
     backup-enc-snap-export
+    backup-enc-snap-export-siv-opts
+    backup-enc-snap-export-siv
     backup-enc-snap-restore
     backup-enc-snap-restore-with-wal)
 
   (import result :as r)
   (import crypto :as cr)
+  (import crypto_safe :as cs)
   (import db.types :as dt)
   (import db.store :as st)
 
@@ -44,6 +54,9 @@
 
   ;; Cipher suite ID 1: ChaCha20-Poly1305 (RFC 8439) with HKDF-SHA256 (RFC 5869).
   (def BACKUP-CIPHER-CHACHA20-POLY1305 () -> i64 1)
+
+  ;; Cipher suite ID 2: RFC 8452 AES-256-GCM-SIV (nonce-misuse-resistant) with HKDF-SHA256.
+  (def BACKUP-CIPHER-AES256-GCM-SIV () -> i64 2)
 
   ;; Default plaintext chunk size (64 KiB).
   (def BACKUP-DEFAULT-CHUNK-SIZE () -> i64 65536)
@@ -98,6 +111,15 @@
   (def- enc-u60-le ((v i64)) -> str
     (bytes-u64 v))
 
+  ;; Return true when v fits in an unsigned 32-bit integer [0, 2^32 - 1].
+  (def- u32-valid-p ((v i64)) -> bool
+    (and (fx>= v 0) (fx< v 4294967296)))
+
+  ;; Return true when suite is a supported ADBE v1 cipher suite ID (1 or 2).
+  (def- suite-valid-p ((suite i64)) -> bool
+    (or (fx= suite (BACKUP-CIPHER-CHACHA20-POLY1305))
+        (fx= suite (BACKUP-CIPHER-AES256-GCM-SIV))))
+
   ;; Compute exact chunk count (>= 1) for a payload of plaintext-len bytes at chunk-size.
   (def- compute-chunk-count ((plaintext-len i64) (chunk-size i64)) -> i64
     (if (fx= plaintext-len 0)
@@ -148,13 +170,13 @@
   (def- chunk-aad ((hdr-bytes str) (idx i64) (is-final bool)) -> str
     (cat hdr-bytes (enc-u60-le idx) (bytes-byte (if is-final 1 0))))
 
-  ;; Encode the 64-byte ADBE v1 header.
-  (def- encode-header ((generation i64) (base-lsn i64) (salt str)
+  ;; Encode the 64-byte ADBE v1 header for cipher suite 1 or 2.
+  (def- encode-header ((suite i64) (generation i64) (base-lsn i64) (salt str)
                        (chunk-size i64) (chunk-count i64) (plaintext-len i64)) -> str
     (bytes-concat
       (list (BACKUP-MAGIC)
             (enc-u16-le (BACKUP-VERSION))
-            (enc-u16-le (BACKUP-CIPHER-CHACHA20-POLY1305))
+            (enc-u16-le suite)
             (enc-u60-le generation)
             (enc-u60-le base-lsn)
             salt
@@ -180,7 +202,7 @@
            (cond
              ((not (fx= ver (BACKUP-VERSION)))
               (r/Err (cat "backup_enc: unsupported version " (str ver))))
-             ((not (fx= suite (BACKUP-CIPHER-CHACHA20-POLY1305)))
+             ((not (suite-valid-p suite))
               (r/Err (cat "backup_enc: unsupported cipher suite " (str suite))))
              ((not (fx= resv 0))
               (r/Err "backup_enc: non-zero reserved header field"))
@@ -225,12 +247,45 @@
            (seal-chunks-loop subkey base-nonce hdr-bytes payload ptlen csize ccnt
                              (fx+ idx 1) (fx+ off take) (cons ct acc)))))))
 
-  ;; Encrypt payload into an authenticated ADBE v1 byte stream with explicit chunk-size.
-  ;; Callers MUST provide a fresh random 16-byte CSPRNG salt per backup; HKDF info also binds the 64-byte header for defense-in-depth domain separation.
-  (def backup-enc-seal-opts ((payload str) (master-key str) (salt str)
-                             (generation i64) (base-lsn i64) (chunk-size i64))
+  ;; Seal plaintext chunks [idx..ccnt) via RFC 8452 AES-256-GCM-SIV.
+  (def- seal-chunks-siv-loop ((siv-key cs/GcmSiv256Key) (base-nonce str) (hdr-bytes str) (payload str)
+                              (ptlen i64) (csize i64) (ccnt i64) (idx i64) (off i64)
+                              (acc (list str))) -> (r/Result str str)
+    (if (fx>= idx ccnt)
+      (r/Ok (bytes-concat (reverse acc)))
+      (let* ((rem (fx- ptlen off))
+             (take (if (fx> rem csize) csize rem))
+             (is-final (fx= (fx+ idx 1) ccnt))
+             (nonce (chunk-nonce base-nonce idx))
+             (aad (chunk-aad hdr-bytes idx is-final))
+             (chunk-pt (sub payload off (fx+ off take))))
+        (match (cs/aes256-gcm-siv-seal siv-key nonce aad chunk-pt)
+          ((r/Err e) (r/Err (cat "backup_enc: seal failed at chunk " (str idx) ": " e)))
+          ((r/Ok ct)
+           (seal-chunks-siv-loop siv-key base-nonce hdr-bytes payload ptlen csize ccnt
+                                 (fx+ idx 1) (fx+ off take) (cons ct acc)))))))
+
+  ;; Dispatch chunk sealing for the validated cipher suite (1 = ChaCha20-Poly1305, 2 = AES-256-GCM-SIV).
+  (def- seal-chunks-dispatch ((suite i64) (subkey str) (base-nonce str) (hdr-bytes str)
+                              (payload str) (ptlen i64) (csize i64) (ccnt i64)) -> (r/Result str str)
+    (cond
+      ((fx= suite (BACKUP-CIPHER-CHACHA20-POLY1305))
+       (seal-chunks-loop subkey base-nonce hdr-bytes payload ptlen csize ccnt 0 0 (list hdr-bytes)))
+      ((fx= suite (BACKUP-CIPHER-AES256-GCM-SIV))
+       (match (cs/gcm-siv256-key subkey)
+         ((r/Err e) (r/Err (cat "backup_enc: gcm-siv key init failed: " e)))
+         ((r/Ok siv-key)
+          (seal-chunks-siv-loop siv-key base-nonce hdr-bytes payload ptlen csize ccnt 0 0 (list hdr-bytes)))))
+      (t (r/Err (cat "backup_enc: unsupported cipher suite " (str suite))))))
+
+  ;; Encrypt payload into an authenticated ADBE v1 byte stream with explicit chunk-size and cipher suite (1 or 2).
+  ;; Callers MUST provide a fresh random 16-byte CSPRNG salt per backup; suite 2 (AES-256-GCM-SIV) is misuse-resistant.
+  (def backup-enc-seal-suite-opts ((payload str) (master-key str) (salt str)
+                                   (generation i64) (base-lsn i64) (chunk-size i64) (suite i64))
       -> (r/Result str str)
     (cond
+      ((not (suite-valid-p suite))
+       (r/Err (cat "backup_enc: unsupported cipher suite " (str suite))))
       ((not (dt/db-u60-valid-p generation))
        (r/Err "backup_enc: generation must be a non-negative u60"))
       ((not (dt/db-u60-valid-p base-lsn))
@@ -242,19 +297,39 @@
       (t
        (let* ((ptlen (len payload))
               (ccnt (compute-chunk-count ptlen chunk-size))
-              (hdr (encode-header generation base-lsn salt chunk-size ccnt ptlen)))
+              (hdr (encode-header suite generation base-lsn salt chunk-size ccnt ptlen)))
          (match (derive-backup-keys master-key salt hdr)
            ((r/Err e) (r/Err e))
            ((r/Ok kp)
-            (seal-chunks-loop (car kp) (cdr kp) hdr payload ptlen chunk-size ccnt 0 0 (list hdr))))))))
+            (seal-chunks-dispatch suite (car kp) (cdr kp) hdr payload ptlen chunk-size ccnt)))))))
 
-  ;; Encrypt payload into an authenticated ADBE v1 byte stream using the default 64 KiB chunk size.
+  ;; Encrypt payload into an authenticated ADBE v1 byte stream (suite 1 ChaCha20-Poly1305) with explicit chunk-size.
+  ;; Callers MUST provide a fresh random 16-byte CSPRNG salt per backup; HKDF info also binds the 64-byte header for defense-in-depth domain separation.
+  (def backup-enc-seal-opts ((payload str) (master-key str) (salt str)
+                             (generation i64) (base-lsn i64) (chunk-size i64))
+      -> (r/Result str str)
+    (backup-enc-seal-suite-opts payload master-key salt generation base-lsn chunk-size
+                                (BACKUP-CIPHER-CHACHA20-POLY1305)))
+
+  ;; Encrypt payload into an authenticated ADBE v1 byte stream (suite 1 ChaCha20-Poly1305, 64 KiB chunks).
   ;; Callers MUST provide a fresh random 16-byte CSPRNG salt per backup; HKDF info also binds the 64-byte header for defense-in-depth domain separation.
   (def backup-enc-seal ((payload str) (master-key str) (salt str) (generation i64) (base-lsn i64))
       -> (r/Result str str)
     (backup-enc-seal-opts payload master-key salt generation base-lsn (BACKUP-DEFAULT-CHUNK-SIZE)))
 
-  ;; Authenticate and decrypt ciphertext chunks [idx..ccnt) in order, failing closed on any tag mismatch.
+  ;; Encrypt payload into a nonce-misuse-resistant ADBE v1 stream (suite 2 AES-256-GCM-SIV) with explicit chunk-size.
+  (def backup-enc-seal-siv-opts ((payload str) (master-key str) (salt str)
+                                 (generation i64) (base-lsn i64) (chunk-size i64))
+      -> (r/Result str str)
+    (backup-enc-seal-suite-opts payload master-key salt generation base-lsn chunk-size
+                                (BACKUP-CIPHER-AES256-GCM-SIV)))
+
+  ;; Encrypt payload into a nonce-misuse-resistant ADBE v1 stream (suite 2 AES-256-GCM-SIV, 64 KiB chunks).
+  (def backup-enc-seal-siv ((payload str) (master-key str) (salt str) (generation i64) (base-lsn i64))
+      -> (r/Result str str)
+    (backup-enc-seal-siv-opts payload master-key salt generation base-lsn (BACKUP-DEFAULT-CHUNK-SIZE)))
+
+  ;; Authenticate and decrypt ChaCha20-Poly1305 ciphertext chunks [idx..ccnt) in order, failing closed on tag mismatch.
   (def- open-chunks-loop ((subkey str) (base-nonce str) (hdr-bytes str) (blob str)
                           (ptlen i64) (csize i64) (ccnt i64) (idx i64) (pt-done i64) (boff i64)
                           (acc (list str))) -> (r/Result str str)
@@ -273,8 +348,43 @@
            (open-chunks-loop subkey base-nonce hdr-bytes blob ptlen csize ccnt
                              (fx+ idx 1) (fx+ pt-done take) (fx+ boff ct-len) (cons pt acc)))))))
 
+  ;; Authenticate and decrypt AES-256-GCM-SIV ciphertext chunks [idx..ccnt) in order, failing closed on tag mismatch.
+  (def- open-chunks-siv-loop ((siv-key cs/GcmSiv256Key) (base-nonce str) (hdr-bytes str) (blob str)
+                              (ptlen i64) (csize i64) (ccnt i64) (idx i64) (pt-done i64) (boff i64)
+                              (acc (list str))) -> (r/Result str str)
+    (if (fx>= idx ccnt)
+      (r/Ok (bytes-concat (reverse acc)))
+      (let* ((rem (fx- ptlen pt-done))
+             (take (if (fx> rem csize) csize rem))
+             (ct-len (fx+ take (BACKUP-TAG-LEN)))
+             (is-final (fx= (fx+ idx 1) ccnt))
+             (nonce (chunk-nonce base-nonce idx))
+             (aad (chunk-aad hdr-bytes idx is-final))
+             (chunk-ct (sub blob boff (fx+ boff ct-len))))
+        (match (cs/aes256-gcm-siv-open siv-key nonce aad chunk-ct)
+          ((r/Err _)
+           (r/Err (cat "backup_enc: authentication failed at chunk " (str idx))))
+          ((r/Ok pt)
+           (open-chunks-siv-loop siv-key base-nonce hdr-bytes blob ptlen csize ccnt
+                                 (fx+ idx 1) (fx+ pt-done take) (fx+ boff ct-len) (cons pt acc)))))))
+
+  ;; Dispatch chunk authentication and decryption for the validated cipher suite (1 or 2).
+  (def- open-chunks-dispatch ((suite i64) (subkey str) (base-nonce str) (hdr-bytes str) (blob str)
+                              (ptlen i64) (csize i64) (ccnt i64)) -> (r/Result str str)
+    (cond
+      ((fx= suite (BACKUP-CIPHER-CHACHA20-POLY1305))
+       (open-chunks-loop subkey base-nonce hdr-bytes blob ptlen csize ccnt
+                         0 0 (BACKUP-HEADER-LEN) nil))
+      ((fx= suite (BACKUP-CIPHER-AES256-GCM-SIV))
+       (match (cs/gcm-siv256-key subkey)
+         ((r/Err e) (r/Err (cat "backup_enc: gcm-siv key init failed: " e)))
+         ((r/Ok siv-key)
+          (open-chunks-siv-loop siv-key base-nonce hdr-bytes blob ptlen csize ccnt
+                                0 0 (BACKUP-HEADER-LEN) nil))))
+      (t (r/Err (cat "backup_enc: unsupported cipher suite " (str suite))))))
+
   ;; Verify header, enforce anti-rollback generation >= min-expected-gen, and authenticate/decrypt all chunks.
-  ;; Returns (Ok (vec payload generation base-lsn)) or fail-closed (Err msg).
+  ;; Dispatches on header cipher suite 1 (ChaCha20-Poly1305) or 2 (AES-256-GCM-SIV) and pre-guards against fixnum wrap.
   (def backup-enc-open ((blob str) (master-key str) (min-expected-gen i64))
       -> (r/Result (tuple str i64 i64) str)
     (if (not (dt/db-u60-valid-p min-expected-gen))
@@ -282,27 +392,28 @@
       (match (backup-enc-parse-header blob)
         ((r/Err e) (r/Err e))
         ((r/Ok h)
-         (let* ((gen (backupheader-generation h))
+         (let* ((suite (backupheader-cipher-suite h))
+                (gen (backupheader-generation h))
                 (blsn (backupheader-base-lsn h))
                 (csize (backupheader-chunk-size h))
                 (ccnt (backupheader-chunk-count h))
                 (ptlen (backupheader-plaintext-len h))
                 (blen (len blob))
-                (body-avail (fx- blen (BACKUP-HEADER-LEN)))
-                (tag-bytes (fx* ccnt (BACKUP-TAG-LEN))))
+                (body-avail (fx- blen (BACKUP-HEADER-LEN))))
            (cond
              ((fx< gen min-expected-gen)
               (r/Err (cat "backup_enc: anti-rollback rejected generation " (str gen)
                           " < min-expected " (str min-expected-gen))))
-             ((or (fx> ptlen body-avail) (not (fx= (fx- body-avail ptlen) tag-bytes)))
+             ((or (fx> ptlen body-avail)
+                  (fx> ccnt (fx/ body-avail (BACKUP-TAG-LEN)))
+                  (not (fx= (fx- body-avail ptlen) (fx* ccnt (BACKUP-TAG-LEN)))))
               (r/Err "backup_enc: ciphertext length does not match header (truncated or trailing bytes)"))
              (t
               (let ((hdr-bytes (sub blob 0 (BACKUP-HEADER-LEN))))
                 (match (derive-backup-keys master-key (backupheader-salt h) hdr-bytes)
                   ((r/Err e) (r/Err e))
                   ((r/Ok kp)
-                   (match (open-chunks-loop (car kp) (cdr kp) hdr-bytes blob ptlen csize ccnt
-                                            0 0 (BACKUP-HEADER-LEN) nil)
+                   (match (open-chunks-dispatch suite (car kp) (cdr kp) hdr-bytes blob ptlen csize ccnt)
                      ((r/Err e) (r/Err e))
                      ((r/Ok pt) (r/Ok (vec pt gen blsn))))))))))))))
 
@@ -343,27 +454,36 @@
 
   ;; Encode a TableSchema including its columns and secondary index definitions.
   (def- enc-schema ((sc dt/TableSchema)) -> (r/Result str str)
-    (match (dt/enc-str (dt/tableschema-name sc))
-      ((r/Err e) (r/Err (dt/db-err-msg e)))
-      ((r/Ok nm-bs)
-       (match (dt/enc-str (dt/tableschema-pk-col sc))
-         ((r/Err e) (r/Err (dt/db-err-msg e)))
-         ((r/Ok pk-bs)
-          (match (dt/enc-str (str (dt/tableschema-sync-mode sc)))
-            ((r/Err e) (r/Err (dt/db-err-msg e)))
-            ((r/Ok sm-bs)
-             (match (enc-cols-loop (dt/tableschema-cols sc) nil)
-               ((r/Err e) (r/Err e))
-               ((r/Ok cols-bs)
-                (match (enc-idxs-loop (dt/tableschema-indexes sc) nil)
-                  ((r/Err e) (r/Err e))
-                  ((r/Ok idxs-bs)
-                   (r/Ok (bytes-concat
-                           (list (bytes-u32 (dt/tableschema-id sc))
-                                 (bytes-u32 (dt/tableschema-version sc))
-                                 nm-bs pk-bs sm-bs
-                                 (bytes-u32 (len (dt/tableschema-cols sc))) cols-bs
-                                 (bytes-u32 (len (dt/tableschema-indexes sc))) idxs-bs))))))))))))))
+    (let ((tid (dt/tableschema-id sc))
+          (ver (dt/tableschema-version sc))
+          (ncols (len (dt/tableschema-cols sc)))
+          (nidxs (len (dt/tableschema-indexes sc))))
+      (if (or (not (u32-valid-p tid))
+              (not (u32-valid-p ver))
+              (not (u32-valid-p ncols))
+              (not (u32-valid-p nidxs)))
+        (r/Err "backup_enc: table schema u32 field out of bounds")
+        (match (dt/enc-str (dt/tableschema-name sc))
+          ((r/Err e) (r/Err (dt/db-err-msg e)))
+          ((r/Ok nm-bs)
+           (match (dt/enc-str (dt/tableschema-pk-col sc))
+             ((r/Err e) (r/Err (dt/db-err-msg e)))
+             ((r/Ok pk-bs)
+              (match (dt/enc-str (str (dt/tableschema-sync-mode sc)))
+                ((r/Err e) (r/Err (dt/db-err-msg e)))
+                ((r/Ok sm-bs)
+                 (match (enc-cols-loop (dt/tableschema-cols sc) nil)
+                   ((r/Err e) (r/Err e))
+                   ((r/Ok cols-bs)
+                    (match (enc-idxs-loop (dt/tableschema-indexes sc) nil)
+                      ((r/Err e) (r/Err e))
+                      ((r/Ok idxs-bs)
+                       (r/Ok (bytes-concat
+                               (list (bytes-u32 tid)
+                                     (bytes-u32 ver)
+                                     nm-bs pk-bs sm-bs
+                                     (bytes-u32 ncols) cols-bs
+                                     (bytes-u32 nidxs) idxs-bs))))))))))))))))
 
   ;; Encode all DbRows in rows using dt/enc-dbrow with 4-byte length prefixes.
   (def- enc-rows-loop ((ver i64) (rows (list dt/DbRow)) (acc (list str))) -> (r/Result str str)
@@ -372,7 +492,9 @@
       (match (dt/enc-dbrow ver (car rows))
         ((r/Err e) (r/Err (dt/db-err-msg e)))
         ((r/Ok rbs)
-         (enc-rows-loop ver (cdr rows) (cons (cat (bytes-u32 (len rbs)) rbs) acc))))))
+         (if (not (u32-valid-p (len rbs)))
+           (r/Err "backup_enc: encoded row length exceeds u32 max")
+           (enc-rows-loop ver (cdr rows) (cons (cat (bytes-u32 (len rbs)) rbs) acc)))))))
 
   ;; Encode all tables in snap for table IDs tids.
   (def- enc-tables-loop ((snap st/DbSnap) (tids (list i64)) (acc (list str))) -> (r/Result str str)
@@ -381,15 +503,18 @@
       (let* ((tid (car tids))
              (td (get (st/dbsnap-tables snap) tid))
              (sc (st/tabledata-schema td))
-             (rows (st/db-snap-all-rows snap tid)))
-        (match (enc-schema sc)
-          ((r/Err e) (r/Err e))
-          ((r/Ok sc-bs)
-           (match (enc-rows-loop (dt/tableschema-version sc) rows nil)
-             ((r/Err e) (r/Err e))
-             ((r/Ok r-bs)
-              (enc-tables-loop snap (cdr tids)
-                               (cons (bytes-concat (list sc-bs (bytes-u32 (len rows)) r-bs)) acc)))))))))
+             (rows (st/db-snap-all-rows snap tid))
+             (nrows (len rows)))
+        (if (not (u32-valid-p nrows))
+          (r/Err "backup_enc: table row count exceeds u32 max")
+          (match (enc-schema sc)
+            ((r/Err e) (r/Err e))
+            ((r/Ok sc-bs)
+             (match (enc-rows-loop (dt/tableschema-version sc) rows nil)
+               ((r/Err e) (r/Err e))
+               ((r/Ok r-bs)
+                (enc-tables-loop snap (cdr tids)
+                                 (cons (bytes-concat (list sc-bs (bytes-u32 nrows) r-bs)) acc))))))))))
 
   ;; Decode rem ColDefs from s starting at off.
   (def- dec-cols-loop ((s str) (off i64) (end i64) (rem i64) (acc (list dt/ColDef)))
@@ -498,24 +623,32 @@
 
   ;; Encode a DbSnap and optional raw WAL tail into an inner ADBB v1 bundle.
   (def- encode-snap-bundle ((snap st/DbSnap) (wal-tail str)) -> (r/Result str str)
-    (let ((uuid (st/dbsnap-db-uuid snap)))
-      (if (not (fx= (len uuid) 16))
-        (r/Err "backup_enc: DbSnap db-uuid must be 16 bytes")
-        (let ((tids (map-keys (st/dbsnap-tables snap))))
-          (match (enc-tables-loop snap tids nil)
-            ((r/Err e) (r/Err e))
-            ((r/Ok tbls-bs)
-             (r/Ok (bytes-concat
-                     (list "ADBB"
-                           (enc-u16-le 1)
-                           (enc-u16-le 0)
-                           uuid
-                           (enc-u60-le (st/dbsnap-lsn snap))
-                           (enc-u60-le (st/dbsnap-tx-id snap))
-                           (bytes-u32 (len tids))
-                           (bytes-u32 (len wal-tail))
-                           tbls-bs
-                           wal-tail)))))))))
+    (let* ((uuid (st/dbsnap-db-uuid snap))
+           (tids (map-keys (st/dbsnap-tables snap)))
+           (ntbls (len tids))
+           (wal-len (len wal-tail)))
+      (cond
+        ((not (fx= (len uuid) 16))
+         (r/Err "backup_enc: DbSnap db-uuid must be 16 bytes"))
+        ((not (u32-valid-p wal-len))
+         (r/Err "backup_enc: WAL tail length exceeds u32 max"))
+        ((not (u32-valid-p ntbls))
+         (r/Err "backup_enc: table count exceeds u32 max"))
+        (t
+         (match (enc-tables-loop snap tids nil)
+           ((r/Err e) (r/Err e))
+           ((r/Ok tbls-bs)
+            (r/Ok (bytes-concat
+                    (list "ADBB"
+                          (enc-u16-le 1)
+                          (enc-u16-le 0)
+                          uuid
+                          (enc-u60-le (st/dbsnap-lsn snap))
+                          (enc-u60-le (st/dbsnap-tx-id snap))
+                          (bytes-u32 ntbls)
+                          (bytes-u32 wal-len)
+                          tbls-bs
+                          wal-tail)))))))))
 
   ;; Decode an inner ADBB v1 bundle back into (snap . wal-tail), rebuilding all secondary indexes.
   (def- decode-snap-bundle ((bundle str)) -> (r/Result (pair st/DbSnap str) str)
@@ -561,10 +694,24 @@
       ((r/Ok bundle)
        (backup-enc-seal-opts bundle master-key salt generation (st/dbsnap-lsn snap) chunk-size))))
 
-  ;; Export a live DbSnap and optional raw WAL tail into an encrypted ADBE v1 stream (64 KiB chunks).
+  ;; Export a live DbSnap and optional raw WAL tail into an encrypted ADBE v1 stream (suite 1, 64 KiB chunks).
   (def backup-enc-snap-export ((snap st/DbSnap) (wal-tail str) (master-key str)
                                (salt str) (generation i64)) -> (r/Result str str)
     (backup-enc-snap-export-opts snap wal-tail master-key salt generation (BACKUP-DEFAULT-CHUNK-SIZE)))
+
+  ;; Export a live DbSnap and optional raw WAL tail into an AES-256-GCM-SIV ADBE v1 stream with explicit chunk-size.
+  (def backup-enc-snap-export-siv-opts ((snap st/DbSnap) (wal-tail str) (master-key str)
+                                        (salt str) (generation i64) (chunk-size i64))
+      -> (r/Result str str)
+    (match (encode-snap-bundle snap wal-tail)
+      ((r/Err e) (r/Err e))
+      ((r/Ok bundle)
+       (backup-enc-seal-siv-opts bundle master-key salt generation (st/dbsnap-lsn snap) chunk-size))))
+
+  ;; Export a live DbSnap and optional raw WAL tail into an AES-256-GCM-SIV ADBE v1 stream (64 KiB chunks).
+  (def backup-enc-snap-export-siv ((snap st/DbSnap) (wal-tail str) (master-key str)
+                                   (salt str) (generation i64)) -> (r/Result str str)
+    (backup-enc-snap-export-siv-opts snap wal-tail master-key salt generation (BACKUP-DEFAULT-CHUNK-SIZE)))
 
   ;; Authenticate, decrypt, and restore a DbSnap and its raw WAL tail with full secondary-index parity.
   ;; Returns (Ok (vec restored-snap wal-tail generation base-lsn)) or fail-closed (Err msg).
