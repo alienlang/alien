@@ -6118,6 +6118,38 @@
       (run-peak-live-cases-rt repo-dir alien tmp-dir "NLP 50,400 hostile-input and solve trials" "tests/exp_nlp_opt_edge_test.aln" flags
         (list "main") "NLP_OPT_EDGE_OK TRIALS=50400 RAISES=0" (mem-limits 67108864 17179869184 0) (list 'o2 'o2gc)))))
 
+;; Verify lowered code for each pure module, not just the paths called by one numerical fixture.
+(def- tomo-verify-ir ((repo str) (alien str) (tmp str) (names (list str)) (tally (pair i64 i64)))
+  -> (pair i64 i64) (!io !fs-ro !exec)
+  (if (null names) tally
+    (let* ((name (car names)) (src (cat "lib/exp/" name ".aln")) (dump (sh/path-join tmp (cat name ".air")))
+           (irv (sh/path-join repo "build/alien-ir-verify")))
+      (if (not (sh/exec-p irv)) (progn (print "[SKIP] tomography AIR-L verifier: alien-ir-verify not found") tally)
+        (let ((built (run-marker-check repo (cat "exp." name " emits verified AIR-L")
+                       (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" src
+                         "--emit-air-l" "--out" dump) nil nil tally)))
+          (tomo-verify-ir repo alien tmp (cdr names)
+            (run-marker-check repo (cat "exp." name " AIR-L passes standalone verifier")
+              (list irv "--air-file" dump) nil "IR-VERIFY PASS" built)))))))
+
+;; Tomography checks include exact binary64 transcripts and a heap-bounded hostile corpus.
+(def- run-tomo-radon ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let ((files (list "tomo_radon" "tomo_fbp" "tomo_iter"))
+        (flags (list "--strict-types" "--caps" "none")) (suite "tests/exp_tomo_radon_test.aln"))
+    (->> tally
+      (run-catalog-count repo)
+      (scicomp-compiles repo alien tmp files)
+      (tomo-verify-ir repo alien tmp files)
+      (run-reject-check repo alien tmp "tomo-private-limits.aln" "tomography raw limits constructor is private"
+        "(import exp.tomo_radon :as t0)\n(def main () (t0/make-tomolimits 32 2))\n" "not exported")
+      (run-reject-check repo alien tmp "tomo-private-plan.aln" "tomography raw plan constructor is private"
+        "(import exp.tomo_radon :as t0)\n(def main () (t0/make-tomoplan 2 2 3 nil nil nil))\n" "not exported")
+      (run-modes repo alien "Siddon, FBP, Poisson, and TV numerical oracles" suite flags "TOMO_OK SHA256=" (list 'o2))
+      (transcript-parity repo alien tmp "tomo_radon" suite)
+      (transcript-parity repo alien tmp "tomo_radon_review" "tests/exp_tomo_radon_review_test.aln")
+      (run-peak-live-cases-rt repo alien tmp "tomo_radon 51,200 hostile inputs" "tests/exp_tomo_radon_edge_test.aln"
+        flags (list "main") "TOMO_EDGE_OK TRIALS=51200 RAISES=0" (mem-limits 16777216 536870912 0) (list 'o2 'o2gc)))))
+
 ;; Runs the selected experimental test section and updates tally.
 (def run-suite-into (repo-dir alien tmp-dir section t0) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -6275,7 +6307,8 @@
          (t89 (if (or all-p (equal section "datalog")) (run-datalog repo-dir alien tmp-dir t88) t88))
          (cf (if (or all-p (equal section "vector")) (run-vector repo-dir alien tmp-dir t89) t89))
          (ct (if (or all-p (equal section "cfd")) (run-cfd repo-dir alien tmp-dir cf) cf))
-         (fv (if (or all-p (equal section "fvm_euler")) (run-fvm-euler repo-dir alien tmp-dir ct) ct))
+         (tr0 (if (or all-p (equal section "tomo_radon")) (run-tomo-radon repo-dir alien tmp-dir ct) ct))
+         (fv (if (or all-p (equal section "fvm_euler")) (run-fvm-euler repo-dir alien tmp-dir tr0) tr0))
          (fd (if (or all-p (equal section "fdtd")) (run-fdtd repo-dir alien tmp-dir fv) fv))
          (fluid (if (or all-p (equal section "sph_xpbd")) (run-sph-xpbd repo-dir alien tmp-dir fd) fd))
          (st (if (or all-p (equal section "slam")) (run-slam repo-dir alien tmp-dir fluid) fluid))
@@ -6593,7 +6626,7 @@
 
 ;; Valid CLI section names accepted by run_exp_pkg_test.aln.
 (def valid-sections ()
-  (list "sph_xpbd" "color_cie" "sysid" "sharm_optics" "manifold" "nfilt" "specfn" "tsa" "interp_rbf" "ssm" "ecc" "geodesy" "survival" "econ" "gopt" "prox_opt" "ot" "all" "pkg" "fs" "pure" "cfd" "fvm_euler" "fdtd" "control" "nurbs" "spice" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
+  (list "tomo_radon" "sph_xpbd" "color_cie" "sysid" "sharm_optics" "manifold" "nfilt" "specfn" "tsa" "interp_rbf" "ssm" "ecc" "geodesy" "survival" "econ" "gopt" "prox_opt" "ot" "all" "pkg" "fs" "pure" "cfd" "fvm_euler" "fdtd" "control" "nurbs" "spice" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
@@ -6676,7 +6709,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|stats|dist_copula|pgm|survival|econ|sig_stats|gopt|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|ntheory|sharm_optics] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|tomo_radon|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|stats|dist_copula|pgm|survival|econ|sig_stats|gopt|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|ntheory|sharm_optics] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn

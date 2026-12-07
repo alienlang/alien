@@ -1,0 +1,310 @@
+;;; Iterative least-squares, Poisson EM and isotropic-TV tomography on a matched Siddon operator.
+(module exp.tomo_iter
+  (export tomo-sirt tomo-sart tomo-mlem tomo-osem tomo-fista-tv)
+  (import result :as r)
+  (import exp.tomo_radon :as tr)
+
+  ;; Ordered comparisons reject NaN, unlike negating a single strict comparison.
+  (defmacro f64<= (x y) `(let ((a# ,x) (b# ,y)) (or (f64< a# b#) (f64= a# b#))))
+  ;; Reverse the ordered comparison without evaluating operands twice.
+  (defmacro f64>= (x y) `(f64<= ,y ,x))
+
+  ;; Straight-line Result propagation keeps iterative errors in the pure API.
+  (defmacro with-ok (bindings body)
+    (let ((go (lambda (self bs)
+                (if (null bs) body
+                  (list 'match (car (cdr (car bs)))
+                        (list (list 'result/Err 'tomo-error) (list 'result/Err 'tomo-error))
+                        (list (list 'result/Ok (car (car bs))) (self self (cdr bs))))))))
+      (go go bindings)))
+  ;; Use one private descriptor throughout a solve after validating all external inputs.
+  (struct Problem (plan tr/TomoPlan) (nx i64) (ny i64) (nd i64) (nr i64) (n i64) (y f64-vec) (positive bool))
+  ;; Cross the untrusted plan boundary only after `tomo-plan-shape` succeeds.
+  (def- (cast a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
+  ;; Preserve NaN so arithmetic failures become Err rather than silently becoming zeros.
+  (def- positive ((x f64)) -> f64 (if (f64< x 0.0) 0.0 x))
+  ;; Nonnegativity is required for both data and initial estimates in a Poisson model.
+  (def- nonnegative? ((x f64-vec) (i i64) (n i64)) -> bool
+    (or (fx= i n) (and (not (f64< (f64-vec-ref x i) 0.0)) (nonnegative? x (fx+ i 1) n))))
+  ;; A shared shape check applies limits before allocating work buffers and keeps malformed plans out of kernels.
+  (def- (problem p l) ((plan p) (y f64-vec) (x f64-vec) (steps int) (nn bool) (poisson bool) (lim l))
+    -> (r/Result Problem str)
+    (with-ok ((s (tr/tomo-plan-shape plan)))
+      (let* ((nx (at s 0)) (ny (at s 1)) (nd (at s 2)) (nr (at s 3)) (n (fx* nx ny)) (cap (tr/tomo-lane-cap lim)))
+        (if (and (tr/tomo-steps-valid? lim steps) (fx<= n cap) (fx<= nr cap)
+                 (fx= (f64-vec-len x) n) (fx= (f64-vec-len y) nr)
+                 (tr/tomo-data-finite? x) (tr/tomo-data-finite? y)
+                 (or (not poisson) (and (nonnegative? x 0 n) (nonnegative? y 0 nr))))
+          (r/Ok (make-problem (cast plan) nx ny nd nr n y nn)) (r/Err "tomo: invalid solver inputs or limits")))))
+  ;; Initialize an image under the requested lower-bound constraint.
+  (def- clip ((x f64-vec) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len x)) out
+      (clip x (fx+ i 1) (f64-vec-set out i (positive (f64-vec-ref x i))))))
+  ;; An already feasible input remains shared; otherwise project it into the feasible set.
+  (def- feasible ((p Problem) (x f64-vec)) -> f64-vec
+    (if (and (problem-positive p) (not (nonnegative? x 0 (problem-n p))))
+      (clip x 0 (f64-vec-make (problem-n p) 0.0)) x))
+  ;; Compute x + scale*g and optionally project onto the nonnegative orthant.
+  (def- affine ((x f64-vec) (g f64-vec) (scale f64) (nn bool) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len x)) out
+      (let ((v (f64+ (f64-vec-ref x i) (f64* scale (f64-vec-ref g i)))))
+        (affine x g scale nn (fx+ i 1) (f64-vec-set out i (if nn (positive v) v))))))
+  ;; Residual convention is predicted minus observed unless the caller uses a reversed view.
+  (def- difference ((a f64-vec) (b f64-vec) (base i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len out)) out
+      (difference a b base (fx+ i 1) (f64-vec-set out i (f64- (f64-vec-ref a i) (f64-vec-ref b (fx+ base i)))))))
+  ;; Maximum-component scaling avoids forming any squared full-range value.
+  (def- abs64 ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+  ;; Keep scalar scale factors unboxed in the reductions.
+  (def- max64 ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+  ;; Preserve an overflowing difference or a NaN so it cannot pass acceptance checks.
+  (def- magnitude ((x f64-vec) (i i64) (scale f64)) -> f64
+    (if (fx= i (f64-vec-len x)) scale
+      (let ((a (abs64 (f64-vec-ref x i))))
+        (if (tr/tomo-finite? a) (magnitude x (fx+ i 1) (max64 a scale)) a))))
+  ;; Sum squares only after dividing each lane by the maximum magnitude.
+  (def- scaled-squares ((x f64-vec) (i i64) (scale f64) (s f64)) -> f64
+    (if (fx= i (f64-vec-len x)) s
+      (let ((q (f64/ (f64-vec-ref x i) scale)))
+        (scaled-squares x (fx+ i 1) scale (f64+ s (f64* q q))))))
+  ;; Return the Euclidean norm, not its potentially unrepresentable square.
+  (def- norm2 ((x f64-vec)) -> f64
+    (let ((m (magnitude x 0 0.0)))
+      (if (and (f64> m 0.0) (tr/tomo-finite? m)) (f64* m (f64sqrt (scaled-squares x 0 m 0.0))) m)))
+  ;; Hypot preserves the order of positive objective terms without squaring their absolute scales.
+  (def- hypot ((a f64) (b f64)) -> f64
+    (if (not (and (tr/tomo-finite? a) (tr/tomo-finite? b))) (f64/ 1.0 0.0)
+      (let ((m (max64 (abs64 a) (abs64 b))))
+        (if (f64= m 0.0) 0.0
+          (let ((u (f64/ a m)) (v (f64/ b m))) (f64* m (f64sqrt (f64+ (f64* u u) (f64* v v)))))))))
+  ;; Normalize directly so even a subnormal denominator does not require an infinite reciprocal.
+  (def- normalize ((x f64-vec) (m f64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len x)) out
+      (normalize x m (fx+ i 1) (f64-vec-set out i (f64/ (f64-vec-ref x i) m)))))
+  ;; Apply the matched transpose, preserving the range selected by the caller.
+  (def- back ((p Problem) (v f64-vec) (i i64) (n i64)) -> (r/Result f64-vec str)
+    (tr/tomo-radon-adjoint-range (problem-plan p) v i n))
+  ;; Apply exactly the same row interval in the forward direction.
+  (def- forward ((p Problem) (v f64-vec) (i i64) (n i64)) -> (r/Result f64-vec str)
+    (tr/tomo-radon-forward-range (problem-plan p) v i n))
+  ;; Normalizing by a zero row or column contributes zero, not an artificial positive sensitivity.
+  (def- ratio ((x f64-vec) (base i64) (d f64-vec) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len out)) out
+      (let* ((q (f64-vec-ref d i)) (v (if (f64> q 0.0) (f64/ (f64-vec-ref x (fx+ base i)) q) 0.0)))
+        (ratio x base d (fx+ i 1) (f64-vec-set out i v)))))
+  ;; Normalizations are computed by the actual operator, including exactly zero support.
+  (def- normalizers ((p Problem) (i i64) (n i64)) -> (r/Result (vec f64-vec) str)
+    (with-ok ((rows (forward p (f64-vec-make (problem-n p) 1.0) i n))
+              (cols (back p (f64-vec-make n 1.0) i n)))
+      (r/Ok (vec rows cols))))
+  ;; Form one row/column-normalized simultaneous correction over the selected rays.
+  (def- algebraic ((p Problem) (x f64-vec) (i i64) (n i64) (rows f64-vec) (cols f64-vec) (relax f64))
+    -> (r/Result f64-vec str)
+    (with-ok ((ax (forward p x i n)))
+      (let* ((e (difference ax (problem-y p) i 0 (f64-vec-make n 0.0)))
+             (u (ratio e 0 rows 0 (f64-vec-make n 0.0))))
+        (with-ok ((v (back p u i n)))
+          (let* ((m (problem-n p)) (d (ratio v 0 cols 0 (f64-vec-make m 0.0)))
+                 (out (affine x d (f64- 0.0 relax) (problem-positive p) 0 (f64-vec-make m 0.0))))
+            (if (tr/tomo-data-finite? out) (r/Ok out) (r/Err "tomo: algebraic iterate overflow")))))))
+  ;; Full residual is measured before accepting a sweep, not just on its last subset.
+  (def- residual ((p Problem) (x f64-vec)) -> (r/Result f64 str)
+    (with-ok ((ax (forward p x 0 (problem-nr p))))
+      (let ((v (norm2 (difference ax (problem-y p) 0 0 (f64-vec-make (problem-nr p) 0.0)))))
+        (if (tr/tomo-finite? v) (r/Ok v) (r/Err "tomo: residual overflow")))))
+  ;; Reject uphill Euclidean residual steps even when normalized updates decrease only a weighted residual.
+  (def- accept ((p Problem) (x f64-vec) (z f64-vec) (old f64) (tries i64))
+    -> (r/Result (tuple f64-vec f64) str)
+    (with-ok ((now (residual p z)))
+      (cond ((f64< now old) (r/Ok (vec z now)))
+            ((or (fx= tries 0) (f64= old 0.0)) (r/Ok (vec x old)))
+            (t (let* ((n (problem-n p)) (d (difference z x 0 0 (f64-vec-make n 0.0)))
+                      (half (affine x d 0.5 (problem-positive p) 0 (f64-vec-make n 0.0))))
+                 (accept p x half old (fx- tries 1)))))))
+  ;; SART applies each full detector row before moving to the next acquired view.
+  (def- view-sweep ((p Problem) (x f64-vec) (i i64) (relax f64)) -> (r/Result f64-vec str)
+    (if (fx= i (problem-nr p)) (r/Ok x)
+      (let ((n (problem-nd p)))
+        (with-ok ((rc (normalizers p i n)) (z (algebraic p x i n (at rc 0) (at rc 1) relax)))
+          (view-sweep p z (fx+ i n) relax)))))
+  ;; Roll back unproductive sweeps; accepted residuals are strictly decreasing unless already stationary.
+  (def- sweeps ((p Problem) (x f64-vec) (rows f64-vec) (cols f64-vec) (relax f64) (old f64) (left i64) (sart bool))
+    -> (r/Result f64-vec str)
+    (if (or (fx= left 0) (f64= old 0.0)) (r/Ok x)
+      (with-ok ((z (if sart (view-sweep p x 0 relax) (algebraic p x 0 (problem-nr p) rows cols relax)))
+                (q (accept p x z old 12)))
+        (if (f64= (at q 1) old) (r/Ok x)
+          (sweeps p (at q 0) rows cols relax (at q 1) (fx- left 1) sart)))))
+  ;; Validate relaxation before initializing either algebraic solver.
+  (def- (solve-algebraic p l) ((plan p) (y f64-vec) (init f64-vec) (steps int) (relax f64) (nn bool) (lim l) (sart bool))
+    -> (r/Result f64-vec str)
+    (if (not (and (fixnump steps) (f64> relax 0.0) (f64< relax 2.0))) (r/Err "tomo: invalid algebraic relaxation or count")
+      (with-ok ((pb (problem plan y init steps nn nil lim)))
+        (let ((x (feasible pb init)))
+          (with-ok ((old (residual pb x))
+                    (rc (if sart (r/Ok (vec (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)))
+                          (normalizers pb 0 (problem-nr pb)))))
+            (sweeps pb x (at rc 0) (at rc 1) relax old steps sart))))))
+  ;; Simultaneous normalized Landweber with optional nonnegativity and monotone residual safeguard.
+  (def (tomo-sirt p l) ((plan p) (y f64-vec) (init f64-vec) (steps int) (relax f64) (nn bool) (lim l))
+    -> (r/Result f64-vec str)
+    (solve-algebraic plan y init steps relax nn lim nil))
+  ;; Ordered view subsets with simultaneous within-view corrections and sweep-level acceptance.
+  (def (tomo-sart p l) ((plan p) (y f64-vec) (init f64-vec) (sweeps int) (relax f64) (nn bool) (lim l))
+    -> (r/Result f64-vec str)
+    (solve-algebraic plan y init sweeps relax nn lim t))
+
+  ;; Form y/Ax, defining 0/0 as zero and rejecting positive data with zero predicted support.
+  (def- em-ratio ((y f64-vec) (pred f64-vec) (base i64) (i i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= i (f64-vec-len pred)) (r/Ok out)
+      (let ((p (f64-vec-ref pred i)) (v (f64-vec-ref y (fx+ base i))))
+        (cond ((f64= v 0.0) (em-ratio y pred base (fx+ i 1) out))
+              ((not (f64> p 0.0)) (r/Err "tomo: positive counts on a zero-prediction ray"))
+              (t (em-ratio y pred base (fx+ i 1) (f64-vec-set out i (f64/ v p))))))))
+  ;; Zero sensitivity has no identifiable value, so select zero for full-batch EM.
+  (def- em-multiply ((x f64-vec) (back f64-vec) (sens f64-vec) (keep bool) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len x))
+      out
+      (let* ((s (f64-vec-ref sens i))
+             (z (f64-vec-ref x i))
+             (v
+               (cond
+                 ((f64> s 0.0) (f64* z (f64/ (f64-vec-ref back i) s)))
+                 (keep z)
+                 (t 0.0))))
+        (em-multiply x back sens keep (fx+ i 1) (f64-vec-set out i v)))))
+  ;; One unmodified Poisson EM update on the given ray interval, with finite-domain checks.
+  (def- em-update ((p Problem) (x f64-vec) (sens f64-vec) (i i64) (n i64) (subset bool)) -> (r/Result f64-vec str)
+    (with-ok ((pred (forward p x i n)) (w (em-ratio (problem-y p) pred i 0 (f64-vec-make n 0.0)))
+              (c (back p w i n)))
+      (let ((z (em-multiply x c sens subset 0 (f64-vec-make (problem-n p) 0.0))))
+        (if (tr/tomo-data-finite? z) (r/Ok z) (r/Err "tomo: EM iterate overflow")))))
+  ;; Full-batch sensitivity remains fixed over all MLEM iterations.
+  (def- em-loop ((p Problem) (x f64-vec) (sens f64-vec) (left i64)) -> (r/Result f64-vec str)
+    (if (fx= left 0) (r/Ok x)
+      (with-ok ((z (em-update p x sens 0 (problem-nr p) nil))) (em-loop p z sens (fx- left 1)))))
+  ;; Maximum-likelihood Poisson reconstruction. Use a strictly positive seed on identifiable pixels.
+  (def (tomo-mlem p l) ((plan p) (y f64-vec) (init f64-vec) (steps int) (lim l)) -> (r/Result f64-vec str)
+    (if (not (fixnump steps)) (r/Err "tomo: invalid MLEM count")
+      (with-ok ((pb (problem plan y init steps t t lim))
+                (s (back pb (f64-vec-make (problem-nr pb) 1.0) 0 (problem-nr pb))))
+        (em-loop pb init s steps))))
+  ;; Ordered-subset EM keeps pixels invisible to the current subset unchanged.
+  (def- subsets ((p Problem) (x f64-vec) (i i64) (batch i64) (left i64)) -> (r/Result f64-vec str)
+    (cond ((fx= left 0) (r/Ok x))
+          ((fx= i (problem-nr p)) (subsets p x 0 batch (fx- left 1)))
+          (t (let* ((rem (fx- (problem-nr p) i)) (n (if (fx< rem batch) rem batch)))
+               (with-ok ((s (back p (f64-vec-make n 1.0) i n)) (z (em-update p x s i n t)))
+                 (subsets p z (fx+ i n) batch left))))))
+  ;; Contiguous view batches conserve the active subset's count, not necessarily the full sinogram's count.
+  (def (tomo-osem p l) ((plan p) (y f64-vec) (init f64-vec) (steps int) (views int) (lim l)) -> (r/Result f64-vec str)
+    (if (not (and (fixnump steps) (fixnump views) (fx> views 0))) (r/Err "tomo: invalid OSEM counts")
+      (with-ok ((pb (problem plan y init steps t t lim)))
+        (if (fx> views (fx/ (problem-nr pb) (problem-nd pb))) (r/Err "tomo: OSEM subset exceeds view count")
+          (subsets pb init 0 (fx* views (problem-nd pb)) steps)))))
+
+  ;; Divergence is implemented as D^T: incoming differences minus outgoing differences.
+  (def- dt ((u f64-vec) (v f64-vec) (nx i64) (i i64)) -> f64
+    (let* ((left (if (fx> (fxmod i nx) 0) (f64-vec-ref u (fx- i 1)) 0.0))
+           (up (if (fx>= i nx) (f64-vec-ref v (fx- i nx)) 0.0)))
+      (f64- (f64+ left up) (f64+ (f64-vec-ref u i) (f64-vec-ref v i)))))
+  ;; Recover the primal prox point from the dual field, including the optional positivity constraint.
+  (def- primal ((z f64-vec) (u f64-vec) (v f64-vec) (nx i64) (k f64) (nn bool) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len z)) out
+      (let ((x (f64- (f64-vec-ref z i) (f64* k (dt u v nx i)))))
+        (primal z u v nx k nn (fx+ i 1) (f64-vec-set out i (if nn (positive x) x))))))
+  ;; Keep the center value at a Neumann boundary, where the outward difference is zero.
+  (def- right ((x f64-vec) (nx i64) (i i64) (center f64)) -> f64
+    (if (fx= (fxmod (fx+ i 1) nx) 0) center (f64-vec-ref x (fx+ i 1))))
+  ;; The last row has the same zero-flux convention.
+  (def- down ((x f64-vec) (nx i64) (i i64) (center f64)) -> f64
+    (let ((j (fx+ i nx))) (if (fx>= j (f64-vec-len x)) center (f64-vec-ref x j))))
+  ;; Preserve close differences while avoiding subtraction overflow for opposite finite extrema.
+  (def- scaled-difference ((a f64) (b f64) (scale f64)) -> f64
+    (let ((d (f64- a b)))
+      (if (tr/tomo-finite? d) (f64/ d scale) (f64- (f64/ a scale) (f64/ b scale)))))
+  ;; Project q = k*p + Dx/8 onto the radius-k disk in common scaled units.
+  (def- dual-step ((x f64-vec) (nx i64) (i i64) (u f64) (v f64) (k f64) (vertical bool)) -> f64
+    (let* ((z (f64-vec-ref x i)) (e (right x nx i z)) (s (down x nx i z)))
+      (if (and (f64= z e) (f64= z s)) (if vertical v u)
+        (let* ((scale (max64 k (max64 (abs64 z) (max64 (abs64 e) (abs64 s)))))
+               (r0 (f64/ k scale))
+               (a (f64+ (f64* r0 u) (f64* 0.125 (scaled-difference e z scale))))
+               (b (f64+ (f64* r0 v) (f64* 0.125 (scaled-difference s z scale))))
+               (h (hypot a b)) (q (if vertical b a)))
+          (cond ((f64= h 0.0) 0.0) ((f64> h r0) (f64/ q h)) (t (f64/ q r0)))))))
+  ;; Both components use the same previous dual field and the same isotropic normalization.
+  (def- dual ((x f64-vec) (u f64-vec) (v f64-vec) (nx i64) (k f64) (vertical bool) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len x)) out
+      (dual x u v nx k vertical (fx+ i 1)
+        (f64-vec-set out i (dual-step x nx i (f64-vec-ref u i) (f64-vec-ref v i) k vertical)))))
+  ;; Chambolle projected dual ascent: 1/8 is a safe step for this 2D forward-difference stencil.
+  (def- tv-loop ((p Problem) (z f64-vec) (u f64-vec) (v f64-vec) (k f64) (left i64)) -> f64-vec
+    (let* ((n (problem-n p)) (nx (problem-nx p))
+           (x (primal z u v nx k (problem-positive p) 0 (f64-vec-make n 0.0))))
+      (if (fx= left 0) x
+        (tv-loop p z (dual x u v nx k nil 0 (f64-vec-make n 0.0))
+                     (dual x u v nx k t 0 (f64-vec-make n 0.0)) k (fx- left 1)))))
+  ;; The zero-penalty limit is exactly the feasibility projection, with no 0/0 dual update.
+  (def- prox ((p Problem) (z f64-vec) (k f64) (left i64)) -> f64-vec
+    (if (f64= k 0.0) (feasible p z)
+      (let ((zero (f64-vec-make (problem-n p) 0.0))) (tv-loop p z zero zero k left))))
+  ;; Sum TV in scaled image units so even a large image need not form a huge unweighted TV.
+  (def- variation ((x f64-vec) (nx i64) (scale f64) (i i64) (s f64)) -> f64
+    (if (fx= i (f64-vec-len x)) s
+      (let* ((v (f64-vec-ref x i)) (a (scaled-difference (right x nx i v) v scale))
+             (b (scaled-difference (down x nx i v) v scale)))
+        (variation x nx scale (fx+ i 1) (f64+ s (f64sqrt (f64+ (f64* a a) (f64* b b))))))))
+  ;; Power iteration estimates the dominant eigenvalue of R^T R; local backtracking corrects underestimates.
+  (def- power ((p Problem) (x f64-vec) (left i64)) -> (r/Result f64 str)
+    (with-ok ((y (forward p x 0 (problem-nr p))) (z (back p y 0 (problem-nr p))))
+      (let* ((n (problem-n p)) (a (norm2 z)))
+        (cond ((not (tr/tomo-finite? a)) (r/Err "tomo: power iteration overflow"))
+              ((f64= a 0.0) (r/Ok 1.0)) ((fx= left 0) (r/Ok a))
+              (t (power p (normalize z a 0 (f64-vec-make n 0.0)) (fx- left 1)))))))
+  ;; Compare the square root of the objective, preserving its ordering without squaring absolute magnitudes.
+  (def- objective ((p Problem) (x f64-vec) (lambda f64)) -> (r/Result f64 str)
+    (with-ok ((data (residual p x)))
+      (let* ((m (if (f64= lambda 0.0) 0.0 (magnitude x 0 0.0)))
+             (tv (if (f64= m 0.0) 0.0
+                   (f64* (f64* (f64sqrt lambda) (f64sqrt m))
+                         (f64sqrt (variation x (problem-nx p) m 0 0.0)))))
+             (v (hypot (f64* 0.7071067811865476 data) tv)))
+        (if (tr/tomo-finite? v) (r/Ok v) (r/Err "tomo: TV objective overflow")))))
+  ;; Compute the full gradient of 1/2 ||Rx-y||² at the extrapolated point.
+  (def- gradient ((p Problem) (x f64-vec)) -> (r/Result f64-vec str)
+    (let ((nr (problem-nr p)))
+      (with-ok ((y (forward p x 0 nr)))
+        (back p (difference y (problem-y p) 0 0 (f64-vec-make nr 0.0)) 0 nr))))
+  ;; For a quadratic smooth term, majorization is step*||R dz||² <= ||dz||².
+  (def- trial ((p Problem) (y f64-vec) (g f64-vec) (step f64) (lambda f64) (inner i64) (left i64))
+    -> (r/Result (tuple f64-vec f64) str)
+    (if (or (fx= left 0) (not (f64> step 0.0))) (r/Err "tomo: TV line search exhausted")
+      (let* ((n (problem-n p)) (v (affine y g (f64- 0.0 step) nil 0 (f64-vec-make n 0.0)))
+             (x (prox p v (f64* step lambda) inner)))
+        (with-ok ((az (forward p (difference x y 0 0 (f64-vec-make n 0.0)) 0 (problem-nr p))))
+          (let ((d (norm2 (difference x y 0 0 (f64-vec-make n 0.0)))) (a (norm2 az)))
+            (if (and (tr/tomo-finite? d) (tr/tomo-finite? a) (if (f64= d 0.0) (f64= a 0.0)
+                  (f64<= (f64/ a d) (f64/ 1.000000000000001 (f64sqrt step)))))
+              (r/Ok (vec x step)) (trial p y g (f64* 0.5 step) lambda inner (fx- left 1))))))))
+  ;; Monotone FISTA restarts from the last accepted iterate after an uphill accelerated trial.
+  (def- fista ((p Problem) (x f64-vec) (y f64-vec) (step f64) (theta f64) (old f64)
+               (lambda f64) (inner i64) (left i64) (restart bool)) -> (r/Result f64-vec str)
+    (if (fx= left 0) (r/Ok x)
+      (with-ok ((g (gradient p y)) (q (trial p y g step lambda inner 32)) (value (objective p (at q 0) lambda)))
+        (let ((z (at q 0)) (next-step (at q 1)))
+          (cond
+            ((not (f64< value old)) (if restart (r/Ok x) (fista p x x next-step 1.0 old lambda inner left t)))
+            (t (let* ((n (problem-n p)) (t1 (f64* 0.5 (f64+ 1.0 (f64sqrt (f64+ 1.0 (f64* 4.0 (f64* theta theta)))))))
+                      (a (f64/ (f64- theta 1.0) t1)) (d (difference z x 0 0 (f64-vec-make n 0.0)))
+                      (w (affine z d a nil 0 (f64-vec-make n 0.0))))
+                 (fista p z w next-step t1 value lambda inner (fx- left 1) nil))))))))
+  ;; Accelerated proximal gradient for 1/2 ||Rx-y||² + lambda*TV(x), optionally constrained to x >= 0.
+  (def (tomo-fista-tv p l) ((plan p) (y f64-vec) (init f64-vec) (lambda f64)
+                           (steps int) (tv-steps int) (nn bool) (lim l)) -> (r/Result f64-vec str)
+    (if (not (and (fixnump steps) (fixnump tv-steps) (tr/tomo-steps-valid? lim tv-steps)
+                  (tr/tomo-finite? lambda) (not (f64< lambda 0.0)))) (r/Err "tomo: invalid FISTA-TV penalty or counts")
+      (with-ok ((pb (problem plan y init steps nn nil lim)))
+        (let* ((n (problem-n pb)) (x (feasible pb init)) (seed (f64-vec-make n (f64/ 1.0 (f64sqrt (f64 n))))))
+          (with-ok ((lip (power pb seed 9)) (old (objective pb x lambda)))
+            (fista pb x x (f64/ 1.0 lip) 1.0 old lambda tv-steps steps t)))))))

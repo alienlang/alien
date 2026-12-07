@@ -1,0 +1,55 @@
+;;; Review regressions for fan seams, outer detector bins and binary64 iteration scale.
+(import result :as r)
+(import exp.tomo_fbp :as fb)
+(import exp.tomo_iter :as it)
+(import exp.tomo_radon :as tr)
+
+;; A macro keeps a checked setup failure local to its oracle.
+(defmacro with-ok (xs body)
+  (let ((go (lambda (self bs)
+              (if (null bs) body
+                (list 'match (car (cdr (car bs))) (list (list 'r/Err '_) nil)
+                      (list (list 'r/Ok (car (car bs))) (self self (cdr bs))))))))
+    (go go xs)))
+;; A duplicated full-scan endpoint is invalid even when the subtracted span rounds below a turn.
+(def- fan-wrap ((lim tr/TomoLimits)) -> bool
+  (let ((a (f64-vec-from-list (list 100.3 101.8 103.4 104.9 (f64+ 100.3 6.283185307179586)))))
+    (with-ok ((g (tr/tomo-geometry 'fan-flat 1 1 7 1.0 0.25 2.0 4.0 a lim)))
+      (match (fb/tomo-fbp-fan g (f64-vec-make 35 1.0) 'ram-lak nil lim) ((r/Ok _) nil) ((r/Err _) t)))))
+;; Zero interior detector bins isolate the two endpoint samples in each view.
+(def- edges ((i i64) (out !f64-vec)) -> f64-vec
+  (if (fx= i (f64-vec-len out)) out
+    (let ((j (fxmod i 7)))
+      (edges (fx+ i 1) (f64-vec-set out i (if (or (fx= j 0) (fx= j 6)) 1.0 0.0))))))
+;; The reconstructed center must keep the nonzero ramp response from the outermost fan rays.
+(def- fan-endpoint ((lim tr/TomoLimits)) -> bool
+  (let ((a (f64-vec-from-list (list 0.0 1.5707963267948966 3.141592653589793 4.71238898038469)))
+        (b (f64-vec-from-list (list 0.0 1.5707963267948966))) (d 59653333.333333336))
+    (with-ok ((sc (tr/tomo-fan-sincos 'fan-flat (f64* d 3.0) 4.0))
+              (gf (tr/tomo-geometry 'fan-flat 1 1 7 1.0 d 2.0 4.0 a lim))
+              (gp (tr/tomo-geometry 'parallel 1 1 7 1.0 (f64/ (f64* 4.0 (car sc)) 6.0) 0.0 0.0 b lim))
+              (f (fb/tomo-fbp-fan gf (edges 0 (f64-vec-make 28 0.0)) 'ram-lak nil lim))
+              (p (fb/tomo-fbp-parallel gp (edges 0 (f64-vec-make 14 0.0)) 'ram-lak lim)))
+      (let* ((ref (f64-vec-ref p 0)) (delta (f64- (f64-vec-ref f 0) ref)))
+        (and (f64< ref -0.01) (f64< delta 1.0e-13) (f64> delta -1.0e-13))))))
+;; One pixel and one unit-length ray give a known scalar solution at all finite scales.
+(def- scale-check ((z f64) (lim tr/TomoLimits)) -> bool
+  (let ((zero (f64-vec-make 1 0.0)) (observed (f64-vec-make 1 z)))
+    (with-ok ((g (tr/tomo-geometry 'parallel 1 1 1 1.0 1.0 0.0 0.0 zero lim)) (p (tr/tomo-plan g lim))
+              (u (it/tomo-sirt p observed zero 2 1.0 t lim)) (v (it/tomo-fista-tv p observed zero 0.0 2 2 t lim)))
+      (and (f64= (f64-vec-ref u 0) z) (f64= (f64-vec-ref v 0) z)))))
+;; Independent unit rays yield the 2-pixel TV prox of (0,1), namely (lambda,1-lambda).
+(def- tiny-tv ((lambda f64) (lim tr/TomoLimits)) -> bool
+  (let ((a (f64-vec-make 1 0.0)) (z (f64-vec-make 2 0.0)) (y (f64-vec-from-list (list 0.0 1.0))))
+    (with-ok ((g (tr/tomo-geometry 'parallel 2 1 2 1.0 1.0 0.0 0.0 a lim)) (p (tr/tomo-plan g lim))
+              (v (it/tomo-fista-tv p y z lambda 1 2 t lim)))
+      (let ((ratio (f64/ (f64-vec-ref v 0) lambda)))
+        (and (f64> ratio 0.999999999999) (f64< ratio 1.000000000001) (f64= (f64-vec-ref v 1) 1.0))))))
+;; Report independent outcomes so the old-library run proves the expected failures without short-circuiting.
+(def main () -> str
+  (let* ((lim (tr/tomo-default-limits)) (w (fan-wrap lim)) (e (fan-endpoint lim))
+         (lo (scale-check 1.0e-165 lim)) (hi (scale-check 1.0e160 lim))
+         (norm (tiny-tv 1.0e-200 lim)) (sub (tiny-tv 1.0e-310 lim)))
+    (cat "TOMO_REVIEW wrap=" (str w) " edge=" (str e) " low=" (str lo) " high=" (str hi)
+         " tiny_tv=" (str norm) " subnormal_tv=" (str sub)
+         (if (and w e lo hi norm sub) " ALL_TESTS_PASSED" ""))))

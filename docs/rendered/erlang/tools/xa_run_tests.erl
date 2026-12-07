@@ -2755,6 +2755,8 @@ xrt_fmt_check_bench_files() ->
         "bench/manifold/run.aln",
         "bench/bvp_colloc/alien_arm.aln",
         "bench/bvp_colloc/run.aln",
+        "bench/tomo_radon/alien_arm.aln",
+        "bench/tomo_radon/run.aln",
         "bench/sat/run.aln",
         "bench/sat/sat_alien.aln",
         "bench/sat/dlx_alien.aln",
@@ -2972,6 +2974,9 @@ xrt_fmt_check_test_files() ->
         "tests/exp_quad_cubature_edge_test.aln",
         "tests/exp_bvp_colloc_test.aln",
         "tests/exp_bvp_colloc_edge_test.aln",
+        "tests/exp_tomo_radon_test.aln",
+        "tests/exp_tomo_radon_edge_test.aln",
+        "tests/exp_tomo_radon_review_test.aln",
         "tests/exp_specfn_test.aln",
         "tests/exp_specfn_edge_test.aln",
         "tests/exp_pcloud_icp_test.aln",
@@ -4339,7 +4344,7 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
         xrt_cmd_job(
             "exp-fft-test",
             "",
-            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["fft"]),
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["fft", "tomo_radon"]),
             EnvS,
             Wd,
             nil
