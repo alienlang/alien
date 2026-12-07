@@ -486,6 +486,20 @@
         (check (fx= (at ro 0) 1) "RO grant cannot create")
         esc))))
 
+;; Report whether the launcher supplied a worker context for a role switch.
+(def- host-role-main ((ctx os/AppCtx)) -> os/OsProg
+  (os/os-try (r (os/os-switch-role "worker"))
+    (if (os/osres-ok r) (os/os-exit 0 "worker available") (os/os-exit 1 (os/osres-err r)))))
+
+;; A single-role app cannot borrow the worker context, while a two-role app still receives it.
+(def- test-host-declared-roles () -> any (!fs-ro !fs !try !exec)
+  (let* ((dir (sh/mktemp-dir "alien-os-host-roles"))
+         (only-main (h/os-host-run dir (os/make-appspec "main-only" "" (list "main") host-role-main) nil 1))
+         (both (h/os-host-run dir (os/make-appspec "two-role" "" (list "main" "worker") host-role-main) nil 1)))
+    (sh/rm-rf dir)
+    (check (and (fx= (at only-main 0) 1) (has-p (at only-main 3) "ERR_ARG")) "host excludes undeclared roles")
+    (check (and (fx= (at both 0) 0) (equal (at both 3) "worker available")) "host includes declared worker role")))
+
 ;; Paths must fit the mounted namespace even when valid relative to the host root.
 (def- test-host-mount-depth () -> any (!fs-ro !fs !try !exec)
   (let* ((dir (sh/mktemp-dir "alien-os-host-depth"))
@@ -560,22 +574,39 @@
 
 ;; Snapshot pages stay under 8 KiB even with quote-heavy maximal paths.
 (def- test-snapshot-bound () -> any
-  (let* ((files (long-files 0 12 (map))) (m (put (put (r/ref-default-manifest) "initial_vfs" files) "immutable_prefixes" (vec)))
+  (let* ((ord (map "a0" 1 "a" 2 "B" 3 "/" 4 "\"" 5 "é" 6))
+         (files (long-files 0 12 (map))) (expected (s/sort-strings (map-keys files)))
+         (m (put (put (r/ref-default-manifest) "initial_vfs" files) "immutable_prefixes" (vec)))
          (b (sv/os-service-boot 3 0 m)))
-    (snap-pages (at b 0) (sv/os-service-kst (at b 0)) "" 1 0)))
+    (check (equal (map-keys ord) (list "\"" "/" "B" "a" "a0" "é")) "map-keys matches canonical bytewise order")
+    (check (equal (map-keys ord) (s/sort-strings (map-keys ord))) "map-keys matches s/sort-strings")
+    (check (sv/os-service-booted-p (at b 0)) "long-path snapshot fixture booted")
+    (snap-pages (at b 0) (sv/os-service-kst (at b 0)) "" 1 expected)))
 
 ;; Twelve ~1000-byte paths made of quotes (escaping doubles them).
 (def- long-files ((i i64) (n i64) (acc (map str any))) -> (map str any)
   (if (fx= i n) acc (long-files (fx+ i 1) n (put acc (cat "/" (s/repeat "\"" 240) "/" (s/repeat "q" 240) (str i) "/" (s/repeat "\"" 240) "/z" (str i)) "x"))))
 
-;; Walk every page, asserting each stored response is below 8 KiB.
-(def- snap-pages ((svc (map str any)) (k0 (map str any)) (after str) (id i64) (pages i64)) -> any
+;; Match the page prefix against the canonical path order, returning paths still expected.
+(def- check-page-paths ((rows (vec any)) (i i64) (paths (list str))) -> (list str)
+  (if (fx= i (len rows)) paths
+    (progn
+      (check (and (not (null paths)) (equal (get (at rows i) "path") (car paths))) "page order has no missing or repeated paths")
+      (check-page-paths rows (fx+ i 1) (cdr paths)))))
+
+;; Walk every page, checking size, cursor progress, and complete bytewise-ordered coverage.
+(def- snap-pages ((svc (map str any)) (k0 (map str any)) (after str) (id i64) (paths (list str))) -> any
   (let* ((e (sv/os-service-exec svc "e" (req id k0 "shell" "snapshot" (vec "c10" "vfs" after))))
-         (js (at (sv/os-service-read (at e 0) id "e") 1)) (pr (json/parse-unique js)) (out (get (cdr pr) "output")))
-    (check (fx< (len js) 8192) (cat "snapshot page size " (str (len js))))
-    (if (or (json/json-null-p (get out "next")) (fx> pages 20))
-      (check (fx> pages 1) "multi-page snapshot")
-      (snap-pages (at e 0) k0 (get out "next") (fx+ id 1) (fx+ pages 1)))))
+         (js (at (sv/os-service-read (at e 0) id "e") 1)) (pr (json/parse-unique js)) (out (get (cdr pr) "output"))
+         (rows (get out "rows")) (next (get out "next")))
+    (check (and (json/json-true-p (get (cdr pr) "ok")) (fx< (len js) 8192)) (cat "snapshot page size " (str (len js))))
+    (check (fx> (len rows) 0) "snapshot page makes progress")
+    (let ((rest (check-page-paths rows 0 paths)))
+      (if (json/json-null-p next)
+        (check (and (null rest) (fx> id 1)) "last page finishes the multi-page snapshot")
+        (progn
+          (check (and (not (null rest)) (equal next (get (at rows (fx- (len rows) 1)) "path"))) "cursor names the last returned row")
+          (snap-pages (at e 0) k0 next (fx+ id 1) rest))))))
 
 ;; Assert one public service JSON response contains no private index leakage.
 (def- check-no-index-leak ((js str) (label str)) -> bool
@@ -668,7 +699,9 @@
   (let ((root (os/os-bag-dir ctx "root")))
     (os/os-let ((a (os/os-create-at root ".git/config")) (_ (os/os-write a "pwned"))
                 (b (os/os-create-at root "big.bin")) (_ (os/os-write b "pwned"))
-                (c (os/os-create-at root "link")) (_ (os/os-write c "pwned")))
+                (c (os/os-create-at root "link")) (_ (os/os-write c "pwned"))
+                (d (os/os-create-at root "notes/.draft/index.txt")) (_ (os/os-write d "notes"))
+                (e (os/os-create-at root "docs/public/index.txt")) (_ (os/os-write e "public")))
       (os/os-exit 0 "attempted"))))
 
 ;; Host adapter commit hardening.
@@ -686,8 +719,66 @@
       (check (equal (read-file (cat dir "/.git/config")) "orig-config") (cat "hidden file untouched: " rep))
       (check (fx= (len (read-file (cat dir "/big.bin"))) 70000) (cat "skipped file untouched: " rep))
       (check (and (has-p rep "ERR_PATH: .git/config") (has-p rep "ERR_PATH: big.bin") (has-p rep "ERR_PATH: link")) rep)
+      (check (and (has-p rep "ERR_PATH: notes/.draft/index.txt: hidden") (not (sh/dir-p (cat dir "/notes")))) rep)
+      (check (equal (read-file (cat dir "/docs/public/index.txt")) "public") "ordinary missing parents are still created")
       (sh/rm-rf dir)
       (check (or (has-p rep "skipped unreadable locked.txt") (equal (sh/getenv-or "USER" "") "root")) (cat "unreadable skipped: " rep)))))
+
+;; Populate a stable fixture right at the host mount's count limit.
+(def- fill-host-files ((dir str) (i i64)) -> bool !fs
+  (if (fx= i 192) t
+    (progn (write-file (cat dir "/f" (str i)) "data") (fill-host-files dir (fx+ i 1)))))
+
+;; Skipped entries do not consume a mount slot, but a 193rd accepted file does.
+(def- test-host-count-quota () -> any (!fs-ro !fs !try !exec)
+  (let ((dir (sh/mktemp-dir "alien-os-host-quota")))
+    (fill-host-files dir 0)
+    (write-file (cat dir "/large") (s/repeat "a" 65537))
+    (let ((locked (cat dir "/locked")))
+      (write-file locked "unreadable when unprivileged")
+      (sh/exec-cmd (list "chmod" "000" locked) "")
+      (let* ((rd (xa-try (lambda () (read-file locked)))) (full (h/os-host-load dir)))
+        (if (eq (at rd 0) 'ok)
+          (check (not (at full 0)) "readable fixture consumes a host slot")
+          (check (and (at full 0) (fx= (map-len (at full 2)) 192)) "skipped entries do not consume host slots")))
+      (sh/exec-cmd (list "chmod" "600" locked) "")
+      (sys-unlink locked))
+    (write-file (cat dir "/small") "data")
+    (let ((overflow (h/os-host-load dir)))
+      (check (and (not (at overflow 0)) (has-p (car (at overflow 3)) "ERR_QUOTA")) "193rd loaded file is rejected"))
+    (sh/rm-rf dir)))
+
+;; An unlistable directory must be reported rather than silently admitted as empty.
+(def- test-host-directory-listing () -> any (!fs-ro !fs !try !exec)
+  (let* ((dir (sh/mktemp-dir "alien-os-host-listing")) (child (cat dir "/child")))
+    (sh/mkdir-p child)
+    (sh/exec-cmd (list "chmod" "111" child) "")
+    (let ((ld (h/os-host-load dir)))
+      (sh/exec-cmd (list "chmod" "700" child) "")
+      (sh/rm-rf dir)
+      (check (and (not (at ld 0)) (has-p (car (at ld 3)) "ERR_PATH")) "unverifiable listing reports an error"))))
+
+;; Write one loaded file to check that the adapter respects host name collisions on commit.
+(def- rewrite-host-main ((ctx os/AppCtx)) -> os/OsProg
+  (os/os-let ((f (os/os-open-at (os/os-bag-dir ctx "root") "note.txt" 3))
+              (_ (os/os-write f "updated")))
+    (os/os-exit 0 "updated note")))
+
+;; An exact loaded name must not bypass the alias check when a case-fold twin was skipped by the loader.
+(def- test-host-loaded-alias () -> any (!fs-ro !fs !try !exec !io)
+  (let* ((dir (sh/mktemp-dir "alien-os-loaded-alias")) (note (cat dir "/note.txt")) (alias (cat dir "/NOTE.txt")))
+    (write-file note "original")
+    (if (sh/file-p alias)
+      (print "[SKIP] Host exact-name case-fold collision: case-insensitive filesystem")
+      (progn
+        (write-file alias (s/repeat "a" 65537))
+        (let* ((spec (os/make-appspec "rewrite" "" (list "main") rewrite-host-main))
+               (result (h/os-host-run dir spec nil 35)) (rep (s/join-nonempty (at result 2) "; ")))
+          (check (fx= (at result 0) 0) "VFS app exits successfully before host commit")
+          (check (has-p rep "ERR_PATH: note.txt: case-fold alias") rep)
+          (check (equal (read-file note) "original") "exact-name collision leaves original intact")
+          (check (fx= (len (read-file alias)) 65537) "skipped alias remains intact"))))
+    (sh/rm-rf dir)))
 
 ;; ---------------------------------------------------------------------------
 ;; --caps none compilation and the demo-driver child run
@@ -1076,10 +1167,10 @@
     (test-boot) (test-caps) (test-oneshot) (test-vfs)
     (test-ipc-direct) (test-ipc-receive-index) (test-ipc-limits) (test-ipc-staged) (test-cap-eviction-index)
     (test-lifecycle) (test-latch) (test-scheduler)
-    (test-service) (test-broker) (test-host)
+    (test-service) (test-broker) (test-host) (test-host-declared-roles)
     (test-evict-quota) (test-counters) (test-json-shapes) (test-broker-refresh) (test-broker-resume) (test-snapshot-bound)
     (test-snapshot-cursor-type) (test-service-snapshot-index-boundary) (test-host-mount-depth)
-    (test-scheduler-regress) (test-host-clobber)
+    (test-scheduler-regress) (test-host-clobber) (test-host-loaded-alias) (test-host-count-quota) (test-host-directory-listing)
     (test-handles-args-and-limits) (test-canonical-handle-gen) (test-oneshot-kind-precedence)
     (test-exhausted-revoke-durable) (test-exhausted-revoke-oneshot) (test-retired-live-index)
     (test-spawn-kill-evict-churn)
