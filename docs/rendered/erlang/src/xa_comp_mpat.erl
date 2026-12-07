@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 149 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 170 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_mpat_hn/1, xa_mpat_rec_p/1, xa_mpat_ty_p/1, xa_mpat_many/1, xa_mpat_mark/2, xa_mpat_rec_items/2, xa_mpat_bad_field/1, xa_mpat_tnil_p/1, xa_mpat_tnil_err/3, xa_mpat_parse_dflt/2, xa_mpat_parse_field/1, xa_mpat_parse_fields/3, xa_mpat_parse_rec/1, xa_mpat_parse_ty/1, xa_mpat_field_subs/2, xa_mpat_has_dflt_p/1, xa_mpat_kids/1, xa_mpat_push_kids/3, xa_mpat_validate_loop/2, xa_mpat_chk_var_binders/2, xa_mpat_has_loop/2, xa_mpat_rich_p/1, xa_mpat_has_rec_p/1, xa_mpat_view_eval/3, xa_mpat_view_list/4, xa_mpat_view_cont/3, xa_mpat_view_scls/3, xa_mpat_binders/3, xa_mpat_field_item/2, xa_mpat_field_items/3, xa_mpat_decompose/1, xa_mpat_recompose/2, xa_mpat_cross_one/3, xa_mpat_cross/3, xa_mpat_recompose_all/3, xa_mpat_alts_eval/2, xa_mpat_alts_cont/2, xa_mpat_untestable/1, xa_mpat_fix_test/1, xa_mpat_tt_prim/2, xa_mpat_wilds/2, xa_mpat_tt_variants/5, xa_mpat_tt_nominal/4, xa_mpat_tt_name/4, xa_mpat_refine_form_p/1, xa_mpat_tt_rec_start/5, xa_mpat_tt_rec_next/4, xa_mpat_tt_rec_done/1, xa_mpat_count_expr/2, xa_mpat_tt_eval/5, xa_mpat_tt_cont/4, xa_mpat_type_test/4, xa_mpat_wild_p/1, xa_mpat_fsdx/4, xa_mpat_pc_slots/9, xa_mpat_vref_reads/4, xa_mpat_var_sds/7, xa_mpat_rev_items/2, xa_mpat_pc_nominal/7, xa_mpat_pc_fields/9, xa_mpat_pc_record/7, xa_mpat_pc_field/6, xa_mpat_pc_pat/6, xa_mpat_pc_loop/6, xa_mpat_pc_dflts/5, xa_mpat_probe/4, xa_mpat_fold/3, xa_mpat_out_of/2, xa_mpat_outs_for/4, xa_mpat_succ/2, xa_mpat_fail/1, xa_mpat_alt_codes/7, xa_mpat_gensyms/3, xa_mpat_chain_alts/4, xa_mpat_msrc/3, xa_mpat_member_equal_p/2, xa_mpat_site_binds/5, xa_mpat_pk_slots/4, xa_mpat_syms_in/2, xa_mpat_needed_binds/3, xa_mpat_let_star_/2, xa_mpat_simple_arm/8, xa_mpat_rich_arm/7, xa_mpat_mv_arm/9, xa_mpat_irref_p/3, xa_mpat_all_irref_p/3, xa_mpat_sum_atom/1, xa_mpat_sum_nominal/4, xa_mpat_sum_eval/4, xa_mpat_sum_cont/4, xa_mpat_summary/3, xa_mpat_sum_data/1, xa_mpat_sum_data_loop/2, xa_mpat_sum_datas/2, xa_mpat_data_scls/4, xa_mpat_missing_vars/5, xa_mpat_vnames/2, xa_mpat_adt_info/5, xa_mpat_syn_p/1, xa_mpat_top_data/2, xa_mpat_top_alts/3, xa_mpat_scan_scls/6, xa_mpat_scan_alts/7, xa_mpat_match_kind/2, xa_mpat_desyn_clauses/2, xa_mpat_rich_loop/6, xa_mpat_priors/4, xa_mpat_typed_arm/8, xa_mpat_typed_loop/8, xa_mpat_summaries/4, xa_mpat_mexh_arms/5, xa_mpat_syn_split/1, xa_mpat_expand_match/5, xa_mpat_validate_all/2, xa_mpat_bform_name_p/1, xa_mpat_var_ok_p/1, xa_mpat_bnd_ok_p/1, xa_mpat_bnds_ok_p/1, xa_mpat_some_bnds/2, xa_mpat_bnd_as/2, xa_mpat_some_binds/3, xa_mpat_some_chain/5, xa_mpat_if_some/5, xa_mpat_binding_form/3, xa_mpat_pslots_p/1, xa_mpat_push_items/2, xa_mpat_pslot_item/3, xa_mpat_pslots_loop/3, xa_mpat_pslots/1, xa_mpat_pslots_full/1, xa_mpat_pfill_item/3, xa_mpat_pfill_items/4, xa_mpat_pfill_eval/4, xa_mpat_pfill_cont/4, xa_mpat_pfill/2, xa_mpat_pfill_full/2, xa_mpat_dflt_exprs/1, xa_mpat_dflt_exprs_loop/2, xa_mpat_slot_vals/2, xa_mpat_ref_mark_slots/3, xa_mpat_names_refined_p/2, xa_mpat_ref_mark_eval/3, xa_mpat_ref_mark_cont/3, xa_mpat_ref_unsentinel/1, xa_mpat_ref_mark_cls/3, xa_mpat_ref_mark/2, xa_mpat_alias_defs/3, xa_mpat_ref_closure/3, xa_mpat_ref_closure_step/3]).
+-export([xa_mpat_hn/1, xa_mpat_rec_p/1, xa_mpat_ty_p/1, xa_mpat_many/1, xa_mpat_mark/2, xa_mpat_rec_items/2, xa_mpat_bad_field/1, xa_mpat_tnil_p/1, xa_mpat_tnil_err/3, xa_mpat_parse_dflt/2, xa_mpat_parse_field/1, xa_mpat_parse_fields/3, xa_mpat_parse_rec/1, xa_mpat_parse_ty/1, xa_mpat_field_subs/2, xa_mpat_has_dflt_p/1, xa_mpat_kids/1, xa_mpat_push_kids/3, xa_mpat_validate_loop/2, xa_mpat_chk_var_binders/2, xa_mpat_has_loop/2, xa_mpat_rich_p/1, xa_mpat_has_rec_p/1, xa_mpat_view_eval/3, xa_mpat_view_list/4, xa_mpat_view_cont/3, xa_mpat_view_scls/3, xa_mpat_binders/3, xa_mpat_field_item/2, xa_mpat_field_items/3, xa_mpat_decompose/1, xa_mpat_recompose/2, xa_mpat_cross_one/3, xa_mpat_cross/3, xa_mpat_recompose_all/3, xa_mpat_alts_eval/2, xa_mpat_alts_cont/2, xa_mpat_untestable/1, xa_mpat_fix_test/1, xa_mpat_tt_prim/2, xa_mpat_wilds/2, xa_mpat_tt_variants/5, xa_mpat_tt_nominal/4, xa_mpat_tt_name/4, xa_mpat_refine_form_p/1, xa_mpat_tt_rec_start/5, xa_mpat_tt_rec_next/4, xa_mpat_tt_rec_done/1, xa_mpat_count_expr/2, xa_mpat_tt_eval/5, xa_mpat_tt_cont/4, xa_mpat_type_test/4, xa_mpat_wild_p/1, xa_mpat_fsdx/4, xa_mpat_pc_slots/9, xa_mpat_vref_reads/4, xa_mpat_var_sds/7, xa_mpat_rev_items/2, xa_mpat_pc_nominal/7, xa_mpat_nom_in_stbl_p/2, xa_mpat_rawt_nonnil_loop/3, xa_mpat_rawt_nonnil_p/2, xa_mpat_rejects_nil_p/3, xa_mpat_srt_fields_loop/2, xa_mpat_srt_rec/1, xa_mpat_field_hkind/4, xa_mpat_pc_fields/10, xa_mpat_pc_record/8, xa_mpat_pc_field/6, xa_mpat_pc_pat/6, xa_mpat_pc_loop/6, xa_mpat_pc_dflts/5, xa_mpat_probe/4, xa_mpat_fold/3, xa_mpat_out_of/2, xa_mpat_outs_for/4, xa_mpat_succ/2, xa_mpat_fail/1, xa_mpat_alt_codes/7, xa_mpat_gensyms/3, xa_mpat_chain_alts/4, xa_mpat_msrc/3, xa_mpat_member_equal_p/2, xa_mpat_site_binds/5, xa_mpat_pk_slots/4, xa_mpat_syms_in/2, xa_mpat_needed_binds/3, xa_mpat_let_star_/2, xa_mpat_simple_arm/8, xa_mpat_trivial_fail_p/1, xa_mpat_count_tests/2, xa_mpat_small_expr_loop/3, xa_mpat_small_expr_p/2, xa_mpat_direct_rec_arm/6, xa_mpat_mv_wrap/9, xa_mpat_rich_arm/7, xa_mpat_mv_arm/9, xa_mpat_irref_p/3, xa_mpat_all_irref_p/3, xa_mpat_sum_atom/1, xa_mpat_sum_nominal/4, xa_mpat_sum_eval/4, xa_mpat_sum_cont/4, xa_mpat_summary/3, xa_mpat_sum_data/1, xa_mpat_sum_data_loop/2, xa_mpat_sum_datas/2, xa_mpat_data_scls/4, xa_mpat_missing_vars/5, xa_mpat_vnames/2, xa_mpat_adt_info/5, xa_mpat_syn_p/1, xa_mpat_top_data/2, xa_mpat_top_alts/3, xa_mpat_scan_scls/6, xa_mpat_scan_alts/7, xa_mpat_match_kind/2, xa_mpat_desyn_clauses/2, xa_mpat_rich_loop/9, xa_mpat_priors/4, xa_mpat_typed_arm/11, xa_mpat_typed_loop/11, xa_mpat_count_rec_fields/5, xa_mpat_run_key_stats/5, xa_mpat_select_hoist/5, xa_mpat_alloc_fcache/6, xa_mpat_chunk_arms/7, xa_mpat_flush_run/4, xa_mpat_compile_rec_run/8, xa_mpat_compile_chunks/8, xa_mpat_summaries/4, xa_mpat_mexh_arms/5, xa_mpat_syn_split/1, xa_mpat_expand_match/5, xa_mpat_validate_all/2, xa_mpat_bform_name_p/1, xa_mpat_var_ok_p/1, xa_mpat_bnd_ok_p/1, xa_mpat_bnds_ok_p/1, xa_mpat_some_bnds/2, xa_mpat_bnd_as/2, xa_mpat_some_binds/3, xa_mpat_some_chain/5, xa_mpat_if_some/5, xa_mpat_binding_form/3, xa_mpat_pslots_p/1, xa_mpat_push_items/2, xa_mpat_pslot_item/3, xa_mpat_pslots_loop/3, xa_mpat_pslots/1, xa_mpat_pslots_full/1, xa_mpat_pfill_item/3, xa_mpat_pfill_items/4, xa_mpat_pfill_eval/4, xa_mpat_pfill_cont/4, xa_mpat_pfill/2, xa_mpat_pfill_full/2, xa_mpat_dflt_exprs/1, xa_mpat_dflt_exprs_loop/2, xa_mpat_slot_vals/2, xa_mpat_ref_mark_slots/3, xa_mpat_names_refined_p/2, xa_mpat_ref_mark_eval/3, xa_mpat_ref_mark_cont/3, xa_mpat_ref_unsentinel/1, xa_mpat_ref_mark_cls/3, xa_mpat_ref_mark/2, xa_mpat_alias_defs/3, xa_mpat_ref_closure/3, xa_mpat_ref_closure_step/3]).
 
 %% Lowercased head name of a compound pattern, or "" for an atom or a non-symbol head.
 xa_mpat_hn(P) ->
@@ -968,59 +968,369 @@ xa_mpat_pc_nominal(P, V, Sdx, Rem, Steps, Gid, Ctx) ->
             [xa_mpat_rev_items(al_nth(0, R), Rem), al_nth(1, R), al_nth(2, R)]
     end.
 
+%% True when `nm` (lowercased) names a declared struct or ADT nominal in `stbl`.
+xa_mpat_nom_in_stbl_p(Nm, Stbl) ->
+    Shit = xa_avl_get(Nm, Stbl),
+    (al_pairp(xa_sb_get_val(("__data_type:" ++ Nm), Stbl)) orelse
+        ((not (Shit =:= nil orelse Shit =:= [])) andalso
+            al_pairp(al_cdr(Shit)) andalso
+            is_atom(al_car(al_cdr(Shit))) andalso
+            is_number(al_cdr(al_cdr(Shit))))).
+
+%% Explicit-stack check: true when every raw type on `stk` has a runtime guard that provably rejects `nil`
+%% (excludes `any`, `nil`, `bool`, `sym`, `list`, `?`, enclosing function type parameters and unknown names).
+xa_mpat_rawt_nonnil_loop(Stk, Stbl, Tps) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> true;
+        false ->
+            Rt = al_car(Stk),
+            Rem = al_cdr(Stk),
+            case (Rt =:= nil orelse Rt =:= []) of
+                true -> nil;
+                false -> case is_atom(Rt) of
+                    true -> Nm = string:lowercase(al_str(Rt)),
+                    case (((Tps =:= nil orelse Tps =:= []) orelse al_null(xa_sb_has_p(Nm, Tps))) andalso
+                        (al_truthy(xa_str_in(
+                                Nm,
+                                "i64",
+                                "fixnum",
+                                "int",
+                                "integer",
+                                "num",
+                                "number",
+                                "f64",
+                                "float",
+                                "str",
+                                "string",
+                                "pair",
+                                "vec",
+                                "vector",
+                                "tuple",
+                                "pvec",
+                                "map",
+                                "fn",
+                                "function",
+                                "slice",
+                                "strbuf",
+                                "pid",
+                                "future",
+                                "i64-vec",
+                                "f64-vec",
+                                "f32-vec",
+                                "i32-vec",
+                                "u8-vec"
+                            )) orelse
+                            al_truthy(xa_mpat_nom_in_stbl_p(Nm, Stbl)))) of
+                        true -> xa_mpat_rawt_nonnil_loop(Rem, Stbl, Tps);
+                        false -> nil
+                    end;
+                    false -> case ((is_list(Rt) andalso Rt =/= []) andalso
+                        al_truthy(xa_proper_list_p(Rt)) andalso
+                        is_atom(al_car(Rt)) andalso
+                        (not al_null(al_car(Rt)))) of
+                        true -> Hs = string:lowercase(al_str(al_car(Rt))),
+                        case ((not (Tps =:= nil orelse Tps =:= [])) andalso (not al_null(xa_sb_has_p(Hs, Tps)))) of
+                            true -> nil;
+                            false -> case al_truthy(xa_rec_type_p(Rt)) of
+                                true -> xa_mpat_rawt_nonnil_loop(Rem, Stbl, Tps);
+                                false -> case (Hs =:= "__xa_refined") of
+                                    true -> case al_pairp(al_cdr(Rt)) of
+                                        true -> xa_mpat_rawt_nonnil_loop(al_cons(al_nth(1, Rt), Rem), Stbl, Tps);
+                                        false -> nil
+                                    end;
+                                    false -> case (Hs =:= "struct") of
+                                        true -> case (al_pairp(al_cdr(Rt)) andalso is_atom(al_nth(1, Rt))) of
+                                            true -> xa_mpat_rawt_nonnil_loop(al_cons(al_nth(1, Rt), Rem), Stbl, Tps);
+                                            false -> nil
+                                        end;
+                                        false -> case (Hs =:= "or") of
+                                            true -> case al_pairp(al_cdr(Rt)) of
+                                                true -> xa_mpat_rawt_nonnil_loop(xa_append_fast(al_cdr(Rt), Rem), Stbl, Tps);
+                                                false -> nil
+                                            end;
+                                            false -> case al_truthy(xa_str_in(
+                                                Hs,
+                                                "vec",
+                                                "vector",
+                                                "map",
+                                                "pvec",
+                                                "pair",
+                                                "tuple",
+                                                "pid",
+                                                "future",
+                                                "fn",
+                                                "function",
+                                                "i64-vec",
+                                                "f64-vec",
+                                                "f32-vec",
+                                                "i32-vec",
+                                                "u8-vec",
+                                                "!vec",
+                                                "!map",
+                                                "!i64-vec",
+                                                "!f64-vec",
+                                                "!f32-vec",
+                                                "!i32-vec",
+                                                "!u8-vec",
+                                                "&vec",
+                                                "&map",
+                                                "&i64-vec",
+                                                "&f64-vec",
+                                                "&f32-vec",
+                                                "&i32-vec",
+                                                "&u8-vec"
+                                            )) of
+                                                true -> xa_mpat_rawt_nonnil_loop(Rem, Stbl, Tps);
+                                                false -> case al_truthy(xa_mpat_refine_form_p(Rt)) of
+                                                    true -> xa_mpat_rawt_nonnil_loop(al_cons(al_car(Rt), Rem), Stbl, Tps);
+                                                    false -> case al_truthy(xa_mpat_nom_in_stbl_p(Hs, Stbl)) of
+                                                        true -> xa_mpat_rawt_nonnil_loop(Rem, Stbl, Tps);
+                                                        false -> nil
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end;
+                        false -> nil
+                    end
+                end
+            end
+    end.
+
+%% True when every runtime value passing raw type `rt`'s guard is provably non-`nil`.
+xa_mpat_rawt_nonnil_p(Rt, Stbl) ->
+    xa_mpat_rawt_nonnil_loop([Rt], Stbl, xa_sb_get_val("__fn_tparams", Stbl)).
+
+%% True when `or`-free pattern `p` can never match runtime value `nil`, allowing a `"req"` record field to skip its
+%% `map-has` presence test without changing absent vs present-`nil` behavior.
+xa_mpat_rejects_nil_p(P, AllowAdt, Stbl) ->
+    case (P =:= nil orelse P =:= []) of
+        true -> nil;
+        false -> case ((P =:= true) orelse is_list(P) orelse is_number(P) orelse is_float(P)) of
+            true -> true;
+            false -> case is_atom(P) of
+                true -> S = string:lowercase(al_str(P)),
+                case (S =:= "t") of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        case al_truthy(AllowAdt) of
+                            true ->
+                                ((not al_truthy(xa_str_in(S, "nil", "_"))) andalso
+                                    al_pairp(xa_sb_get_val(("__data_var:" ++ S), Stbl)));
+                            false -> nil
+                        end
+                end;
+                false -> case (is_list(P) andalso P =/= []) of
+                    true -> Hn = xa_mpat_hn(P),
+                    case (Hn =:= "quote") of
+                        true -> (al_pairp(al_cdr(P)) andalso (not al_null(al_nth(1, P))));
+                        false -> case ((Hn =:= "__xa_vec_lit") orelse al_truthy(xa_str_in(Hn, "cons", "vec", "record"))) of
+                            true -> true;
+                            false -> case (Hn =:= "list") of
+                                true -> al_pairp(al_cdr(P));
+                                false -> case (Hn =:= ":") of
+                                    true -> case (al_truthy(xa_proper_list_p(P)) andalso (xa_list_len(P) =:= 3)) of
+                                        true ->
+                                            case al_truthy(xa_mpat_rawt_nonnil_p(al_nth(2, P), Stbl)) of
+                                                true -> true;
+                                                false -> xa_mpat_rejects_nil_p(al_nth(1, P), AllowAdt, Stbl)
+                                            end;
+                                        false -> nil
+                                    end;
+                                    false -> xa_mpat_nom_in_stbl_p(Hn, Stbl)
+                                end
+                            end
+                        end
+                    end;
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% Safe non-throwing parser of a `(record ...)` parameter raw type into `((kstr req rawT) ...)` for static field
+%% non-nil and presence proofs, returning `nil` on any non-record or malformed shape.
+xa_mpat_srt_fields_loop(Items, Acc) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (not (is_list(Items) andalso Items =/= [])) of
+            true -> nil;
+            false -> case al_truthy(xa_rec_sym_is_p(al_car(Items), "&open")) of
+                true -> case (al_null(al_cdr(Items)) orelse
+                    (al_null(al_cdr(al_cdr(Items))) andalso is_atom(al_nth(1, Items)))) of
+                    true -> lists:reverse(Acc);
+                    false -> nil
+                end;
+                false -> It = al_car(Items),
+                case ((is_list(It) andalso It =/= []) andalso al_truthy(xa_proper_list_p(It))) of
+                    true ->
+                        Kstr = xa_rec_kw_name(al_car(It)),
+                        N = xa_list_len(It),
+                        case (Kstr =:= nil orelse Kstr =:= []) of
+                            true -> nil;
+                            false -> case (N =:= 2) of
+                                true -> xa_mpat_srt_fields_loop(al_cdr(Items), al_cons([Kstr, true, al_nth(1, It)], Acc));
+                                false -> case ((N =:= 3) andalso al_truthy(xa_rec_sym_is_p(al_nth(1, It), ":opt"))) of
+                                    true -> xa_mpat_srt_fields_loop(al_cdr(Items), al_cons([Kstr, nil, al_nth(2, It)], Acc));
+                                    false -> nil
+                                end
+                            end
+                        end;
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% Parses `srt` when it is a `(record ...)` / `(!record ...)` / `(&record ...)` type into `(ok . fields)`, else nil.
+xa_mpat_srt_rec(Srt) ->
+    case (al_truthy(xa_rec_type_p(Srt)) andalso al_truthy(xa_proper_list_p(Srt))) of
+        true ->
+            Fs = xa_mpat_srt_fields_loop(al_cdr(Srt), nil),
+            case ((not (Fs =:= nil orelse Fs =:= [])) orelse
+                al_null(al_cdr(Srt)) orelse
+                al_truthy(xa_rec_sym_is_p(al_car(al_cdr(Srt)), "&open"))) of
+                true -> al_cons(true, Fs);
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Decides presence-check kind for one record field: `'always` (statically present), `'skip` (sub-pattern rejects nil),
+%% `'rk` (`rk` itself is non-nil iff present), `'none` (unneeded), or `'has` (needs `map-has` when `rk` is nil).
+xa_mpat_field_hkind(F, Closed, Top, Ctx) ->
+    Kstr = al_car(F),
+    Mode = al_nth(1, F),
+    Rinfo = case al_truthy(Top) of
+        true -> al_nth(4, Ctx);
+        false -> nil
+    end,
+    Rf = case ((is_list(Rinfo) andalso Rinfo =/= []) andalso (not al_null(al_cdr(Rinfo)))) of
+        true -> xa_rec_field_of(al_cdr(Rinfo), Kstr);
+        false -> nil
+    end,
+    Fnn = case (not (Rf =:= nil orelse Rf =:= [])) of
+        true ->
+            xa_mpat_rawt_nonnil_p(al_nth(2, Rf), al_nth(3, Ctx));
+        false -> nil
+    end,
+    Freq = case al_truthy(Fnn) of true -> al_nth(1, Rf); false -> nil end,
+    case (Mode =:= "req") of
+        true -> case al_truthy(Freq) of
+            true -> always;
+            false -> case al_truthy(xa_mpat_rejects_nil_p(al_nth(2, F), al_nth(2, Ctx), al_nth(3, Ctx))) of
+                true -> skip;
+                false -> case al_truthy(Fnn) of
+                    true -> rk;
+                    false -> has
+                end
+            end
+        end;
+        false -> case (Mode =:= "opt") of
+            true -> case (not al_truthy(Closed)) of
+                true -> none;
+                false -> case al_truthy(Freq) of
+                    true -> always;
+                    false -> case al_truthy(Fnn) of
+                        true -> rk;
+                        false -> has
+                    end
+                end
+            end;
+            false -> case al_truthy(Fnn) of
+                true -> rk;
+                false -> has
+            end
+        end
+    end.
+
 %% Allocates presence-flag work for a record pattern's fields; returns `(items hks nreq gid)` with items in order.
-xa_mpat_pc_fields(Fs, M, Msdx, Top, Closed, Items, Hks, Nreq, Gid) ->
+xa_mpat_pc_fields(Fs, M, Msdx, Top, Closed, Ctx, Items, Hks, Nreq, Gid) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> [lists:reverse(Items), Hks, Nreq, Gid];
         false ->
             F = al_car(Fs),
+            Kstr = al_car(F),
             Mode = al_nth(1, F),
-            G1 = xa_mac_gensym(Gid),
-            Needh = case Closed of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                _ ->
-                    (not (Mode =:= "opt"))
+            Fcache = case al_truthy(Top) of
+                true -> al_nth(5, Ctx);
+                false -> nil
             end,
-            G2 = case al_truthy(Needh) of
+            Cached = case (Fcache =:= nil orelse Fcache =:= []) of
+                true -> nil;
+                false -> xa_sb_get_val(Kstr, Fcache)
+            end,
+            G1 = case (Cached =:= nil orelse Cached =:= []) of
+                true -> xa_mac_gensym(Gid);
+                false -> al_cons(Cached, Gid)
+            end,
+            Rk = al_car(G1),
+            Hkd = xa_mpat_field_hkind(F, Closed, Top, Ctx),
+            G2 = case (Hkd =:= has) of
                 true -> xa_mac_gensym(al_cdr(G1));
                 false -> al_cons(nil, al_cdr(G1))
             end,
             H = al_car(G2),
+            DeferP = ((not al_truthy(Closed)) andalso
+                (Mode =:= "dflt") andalso
+                (Cached =:= nil orelse Cached =:= [])),
+            Hks1 = case (al_truthy(Closed) andalso (not (Mode =:= "req"))) of
+                true ->
+                    case (Hkd =:= has) of
+                        true -> al_cons(H, Hks);
+                        false -> case (Hkd =:= rk) of
+                            true -> al_cons(Rk, Hks);
+                            false -> Hks
+                        end
+                    end;
+                false -> Hks
+            end,
+            Nreq1 = case ((Mode =:= "req") orelse (al_truthy(Closed) andalso (Hkd =:= always))) of
+                true -> (Nreq + 1);
+                false -> Nreq
+            end,
             xa_mpat_pc_fields(
                 al_cdr(Fs),
                 M,
                 Msdx,
                 Top,
                 Closed,
-                al_cons([1, F, M, Msdx, al_car(G1), H, Top], Items),
-                case (al_truthy(H) andalso (not (Mode =:= "req"))) of
-                    true -> al_cons(H, Hks);
-                    false -> Hks
-                end,
-                case (Mode =:= "req") of
-                    true -> (Nreq + 1);
-                    false -> Nreq
-                end,
+                Ctx,
+                al_cons([1, F, M, Msdx, Rk, H, Top, Cached, Hkd, DeferP], Items),
+                Hks1,
+                Nreq1,
                 al_cdr(G2)
             )
     end.
 
-%% Compiles a record pattern over temporary `v`: `mapp`, then per-field probe items and the closed count test.
-xa_mpat_pc_record(P, V, Sdx, Top, Rem, Steps, Gid) ->
+%% Compiles a record pattern over temporary `v`: optional `mapp` (elided when statically or previously proven), then
+%% per-field probe items and the closed count test.
+xa_mpat_pc_record(P, V, Sdx, Top, Rem, Steps, Gid, Ctx) ->
     Pr = xa_mpat_parse_rec(P),
     Closed = (not al_truthy(al_nth(1, Pr))),
-    Fr = xa_mpat_pc_fields(al_nth(0, Pr), V, Sdx, Top, Closed, nil, nil, 0, Gid),
+    Sm = case al_truthy(Top) of
+        true -> al_nth(6, Ctx);
+        false -> nil
+    end,
+    Steps1 = case (Sm =:= true) of
+        true -> Steps;
+        false -> case (is_atom(Sm) andalso (not (Sm =:= nil orelse Sm =:= []))) of
+            true -> al_cons([true, Sm], Steps);
+            false -> al_cons([true, ['__xa_b_mapp', V]], Steps)
+        end
+    end,
+    Fr = xa_mpat_pc_fields(al_nth(0, Pr), V, Sdx, Top, Closed, Ctx, nil, nil, 0, Gid),
     Tail = case al_truthy(Closed) of
         true -> al_cons([2, V, al_nth(2, Fr), lists:reverse(al_nth(1, Fr))], Rem);
         false -> Rem
     end,
-    [
-        xa_mpat_rev_items(lists:reverse(al_nth(0, Fr)), Tail),
-        al_cons([true, ['__xa_b_mapp', V]], Steps),
-        al_nth(3, Fr)
-    ].
+    [xa_mpat_rev_items(lists:reverse(al_nth(0, Fr)), Tail), Steps1, al_nth(3, Fr)].
 
-%% Compiles one record field probe: one `map-get`, a `map-has` only for a `nil` value, then its sub-pattern.
+%% Compiles one record field probe: reuses cached reads, skips redundant `map-has` when sound, and defers `&open`
+%% defaulted field probes to Phase 2 so failing arms never touch them.
 xa_mpat_pc_field(It, Rem, Steps, Dflts, Gid, Ctx) ->
     F = al_nth(1, It),
     M = al_nth(2, It),
@@ -1031,30 +1341,80 @@ xa_mpat_pc_field(It, Rem, Steps, Dflts, Gid, Ctx) ->
         true -> al_nth(1, Ctx);
         false -> nil
     end,
+    Cached = al_nth(7, It),
+    Hkd = al_nth(8, It),
+    DeferP = al_nth(9, It),
     Kstr = al_car(F),
     Mode = al_nth(1, F),
     Qk = [quote, al_sym(Kstr)],
-    S1 = al_cons([b, Rk, xa_mpat_many(['__xa_b_map-get', M, Qk])], Steps),
-    S2 = case (Hk =:= nil orelse Hk =:= []) of
-        true -> S1;
-        false -> al_cons([b, Hk, ['if', Rk, true, xa_mpat_many(['__xa_b_map-has', M, Qk])]], S1)
-    end,
-    case (Mode =:= "req") of
-        true -> [
-            al_cons([0, al_nth(2, F), Rk, xa_mpat_fsdx(Msdx, Kstr, req, Pri), nil], Rem),
-            al_cons([true, Hk], S2),
-            Dflts,
-            Gid
-        ];
-        false -> case (Mode =:= "opt") of
-            true -> [al_cons([0, al_nth(2, F), Rk, xa_mpat_fsdx(Msdx, Kstr, opt, Pri), nil], Rem), S2, Dflts, Gid];
-            false -> [
+    case al_truthy(DeferP) of
+        true ->
+            [
                 Rem,
-                S2,
-                al_cons([al_nth(2, F), Rk, Hk, al_nth(3, F), xa_mpat_fsdx(Msdx, Kstr, dflt, Pri), Msdx, Kstr, Pri], Dflts),
+                Steps,
+                al_cons([
+                    al_nth(2, F),
+                    Rk,
+                    Hk,
+                    al_nth(3, F),
+                    xa_mpat_fsdx(Msdx, Kstr, dflt, Pri),
+                    Msdx,
+                    Kstr,
+                    Pri,
+                    M,
+                    Qk,
+                    Hkd
+                ], Dflts),
                 Gid
-            ]
-        end
+            ];
+        false ->
+            S1 = case (not (Cached =:= nil orelse Cached =:= [])) of
+                true -> Steps;
+                false -> al_cons([b, Rk, xa_mpat_many(['__xa_b_map-get', M, Qk])], Steps)
+            end,
+            S2 = case (Hkd =:= has) of
+                true -> al_cons([b, Hk, ['if', Rk, true, xa_mpat_many(['__xa_b_map-has', M, Qk])]], S1);
+                false -> S1
+            end,
+            Pres = case (Hkd =:= has) of
+                true -> Hk;
+                false -> case (Hkd =:= rk) of
+                    true -> Rk;
+                    false -> nil
+                end
+            end,
+            case (Mode =:= "req") of
+                true -> [
+                    al_cons([0, al_nth(2, F), Rk, xa_mpat_fsdx(Msdx, Kstr, req, Pri), nil], Rem),
+                    case (Pres =:= nil orelse Pres =:= []) of
+                        true -> S2;
+                        false -> al_cons([true, Pres], S2)
+                    end,
+                    Dflts,
+                    Gid
+                ];
+                false -> case (Mode =:= "opt") of
+                    true -> [al_cons([0, al_nth(2, F), Rk, xa_mpat_fsdx(Msdx, Kstr, opt, Pri), nil], Rem), S2, Dflts, Gid];
+                    false -> [
+                        Rem,
+                        S2,
+                        al_cons([
+                            al_nth(2, F),
+                            Rk,
+                            Pres,
+                            al_nth(3, F),
+                            xa_mpat_fsdx(Msdx, Kstr, dflt, Pri),
+                            Msdx,
+                            Kstr,
+                            Pri,
+                            nil,
+                            nil,
+                            nil
+                        ], Dflts),
+                        Gid
+                    ]
+                end
+            end
     end.
 
 %% Compiles one pattern item; returns `(stk steps outs gid)`.
@@ -1116,7 +1476,7 @@ xa_mpat_pc_pat(It, Rem, Steps, Outs, Gid, Ctx) ->
                             ),
                             [xa_mpat_rev_items(al_nth(0, R_1), Rem), al_nth(1, R_1), Outs, al_nth(2, R_1)];
                             false -> case (Hn =:= "record") of
-                                true -> R_2 = xa_mpat_pc_record(P, V, Sdx, Top, Rem, Steps, Gid),
+                                true -> R_2 = xa_mpat_pc_record(P, V, Sdx, Top, Rem, Steps, Gid, Ctx),
                                 [al_nth(0, R_2), al_nth(1, R_2), Outs, al_nth(2, R_2)];
                                 false -> case (Hn =:= ":") of
                                     true -> Pt = xa_mpat_parse_ty(P),
@@ -1174,21 +1534,38 @@ xa_mpat_pc_loop(Stk, Steps, Dflts, Outs, Gid, Ctx) ->
             end
     end.
 
-%% Phase 2: binds every defaulted field in written order (`(if present value default)`, the default expanded and
-%% wrapped for the checker's default-type rule); returns `(binds outs gid)`.
+%% Phase 2: binds every defaulted field in written order (emitting deferred `&open` probes first, then
+%% `(if present value default)` with the default expanded and wrapped for the checker); returns `(binds outs gid)`.
 xa_mpat_pc_dflts(Ds, Binds, Outs, Gid, Stbl) ->
     case (Ds =:= nil orelse Ds =:= []) of
         true -> [lists:reverse(Binds), Outs, Gid];
         false ->
             D = al_car(Ds),
             X = al_nth(0, D),
+            Rk = al_nth(1, D),
+            Pres0 = al_nth(2, D),
+            Dm = al_nth(8, D),
+            Dqk = al_nth(9, D),
+            Dhkd = al_nth(10, D),
+            B1 = case (Dm =:= nil orelse Dm =:= []) of
+                true -> Binds;
+                false -> al_cons([Rk, xa_mpat_many(['__xa_b_map-get', Dm, Dqk])], Binds)
+            end,
+            B2 = case ((not (Dm =:= nil orelse Dm =:= [])) andalso (Dhkd =:= has)) of
+                true -> al_cons([Pres0, ['if', Rk, true, xa_mpat_many(['__xa_b_map-has', Dm, Dqk])]], B1);
+                false -> B1
+            end,
+            Ptest = case ((not (Dm =:= nil orelse Dm =:= [])) andalso (Dhkd =:= rk)) of
+                true -> Rk;
+                false -> Pres0
+            end,
             Rw = xa_mac_rw_eval(al_nth(3, D), nil, Stbl, Gid),
             Wrapped = xa_mpat_mark(al_car(Rw), ['__xa_mdflt', al_nth(5, D), al_sym(al_nth(6, D)), al_nth(7, D)]),
             Gp = xa_mac_gensym(al_cdr(Rw)),
             Tmp = al_car(Gp),
             xa_mpat_pc_dflts(
                 al_cdr(Ds),
-                al_cons([Tmp, ['if', al_nth(2, D), al_nth(1, D), Wrapped]], Binds),
+                al_cons([Tmp, ['if', Ptest, Rk, Wrapped]], B2),
                 case al_truthy(xa_mpat_wild_p(X)) of
                     true -> Outs;
                     false -> al_cons([X, Tmp, al_nth(4, D)], Outs)
@@ -1204,7 +1581,8 @@ xa_mpat_probe(Pat, G, Ctx, Gid) ->
     D = xa_mpat_pc_dflts(lists:reverse(al_nth(1, R)), nil, al_nth(2, R), al_nth(3, R), al_nth(3, Ctx)),
     [al_nth(0, R), al_nth(0, D), al_nth(1, D), al_nth(2, D)].
 
-%% Folds newest-first steps around `acc`: temporaries become `let`s, tests `(if e acc fail)`.
+%% Folds newest-first steps around `acc`: temporaries become `let`s, tests `(and e acc)` when `fail` is `nil`
+%% (avoiding `t`/`nil` materialization in truthiness probes) or `(if e acc fail)` otherwise.
 xa_mpat_fold(Steps, Acc, Fail) ->
     case (Steps =:= nil orelse Steps =:= []) of
         true -> Acc;
@@ -1214,11 +1592,18 @@ xa_mpat_fold(Steps, Acc, Fail) ->
                 ['let', [[al_nth(1, al_car(Steps)), al_nth(2, al_car(Steps))]], Acc],
                 Fail
             );
-            false -> xa_mpat_fold(
+            false -> E = al_nth(1, al_car(Steps)),
+            xa_mpat_fold(
                 al_cdr(Steps),
-                case (al_nth(1, al_car(Steps)) =:= true) of
+                case (E =:= true) of
                     true -> Acc;
-                    false -> ['if', al_nth(1, al_car(Steps)), Acc, Fail]
+                    false -> case ((Fail =:= nil orelse Fail =:= []) andalso (Acc =:= true)) of
+                        true -> E;
+                        false -> case (Fail =:= nil orelse Fail =:= []) of
+                            true -> ['and', E, Acc];
+                            false -> ['if', E, Acc, Fail]
+                        end
+                    end
                 end,
                 Fail
             )
@@ -1428,7 +1813,88 @@ xa_mpat_simple_arm(Alt, Vnames, Hasg, Guard, Body, Next, Ctx, Gid) ->
     end
 end, al_nth(3, Pr)).
 
-%% Compiles one arm whose pattern holds record or type patterns. `ctx` is `(g priors allow-adt stbl)`.
+%% True when `e` is a tiny fallback expression safe to repeat across up to 4 test arms without code bloat.
+xa_mpat_trivial_fail_p(E) ->
+    ((not (is_list(E) andalso E =/= [])) orelse (E =:= ['__xa_b_error', "Match failure"])).
+
+%% Number of non-trivial `'t` test steps in `steps`.
+xa_mpat_count_tests(Steps, Acc) ->
+    case (Steps =:= nil orelse Steps =:= []) of
+        true -> Acc;
+        false -> case ((al_car(al_car(Steps)) =:= true) andalso (not (al_nth(1, al_car(Steps)) =:= true))) of
+            true -> xa_mpat_count_tests(al_cdr(Steps), (Acc + 1));
+            false -> xa_mpat_count_tests(al_cdr(Steps), Acc)
+        end
+    end.
+
+%% True when AST `e` has at most `lim` cons/atom nodes (explicit-stack bounded counter for avoiding fallback bloat).
+xa_mpat_small_expr_loop(Stk, N, Lim) ->
+    case (N > Lim) of
+        true -> nil;
+        false -> case (Stk =:= nil orelse Stk =:= []) of
+            true -> true;
+            false -> case al_pairp(al_car(Stk)) of
+                true -> xa_mpat_small_expr_loop(
+                    [al_car(al_car(Stk)) | al_cons(al_cdr(al_car(Stk)), al_cdr(Stk))],
+                    (N + 1),
+                    Lim
+                );
+                false -> xa_mpat_small_expr_loop(al_cdr(Stk), (N + 1), Lim)
+            end
+        end
+    end.
+
+%% True when `e` fits within `lim` AST nodes.
+xa_mpat_small_expr_p(E, Lim) ->
+    xa_mpat_small_expr_loop([E], 0, Lim).
+
+%% Single-alternative record arm with no guard and a trivial fallback: folds probe tests directly around Phase-2
+%% defaults and binder bindings without `mv-let` / `values` scaffolding.
+xa_mpat_direct_rec_arm(Alt, Vnames, Body, Next, Ctx, Gid) ->
+    Pr = xa_mpat_probe(Alt, al_nth(0, Ctx), Ctx, Gid),
+    Ts = xa_mpat_outs_for(Vnames, al_nth(2, Pr), nil, nil),
+    case (xa_mpat_count_tests(al_nth(0, Pr), 0) =< 4) of
+        true ->
+            Sb = xa_mpat_site_binds(Vnames, al_car(Ts), [al_cdr(Ts)], 0, nil),
+            ArmBody = xa_mpat_let_star_(xa_append_fast(al_nth(1, Pr), Sb), Body),
+            al_cons(xa_mpat_fold(al_nth(0, Pr), ArmBody, Next), al_nth(3, Pr));
+        false ->
+            Nv = xa_list_len(Vnames),
+            Succ = xa_mpat_succ(Nv, al_car(Ts)),
+            Pbody = case al_null(al_nth(1, Pr)) of
+                true -> Succ;
+                false -> ['let*', al_nth(1, Pr), Succ]
+            end,
+            Code = xa_mpat_fold(al_nth(0, Pr), Pbody, xa_mpat_fail(Nv)),
+            Sdxl = [al_cdr(Ts)],
+            xa_mpat_mv_wrap(Code, Sdxl, Vnames, Nv, nil, nil, Body, Next, al_nth(3, Pr))
+    end.
+
+%% Wraps a compiled multi-value or packed-vector probe `code` into the arm dispatch expression.
+xa_mpat_mv_wrap(Code, Sdxl, Vnames, Nv, Hasg, Guard, Body, Next, Gid) ->
+    case (Nv =:= 0) of
+        true -> al_cons([
+    'if',
+    case al_truthy(Hasg) of
+        true -> ['if', Code, Guard, nil];
+        false -> Code
+    end,
+    Body,
+    Next
+], Gid);
+        false -> case (Nv =< 7) of
+            true -> Gs = xa_mpat_gensyms((Nv + 1), Gid, nil),
+            Ok = al_car(al_car(Gs)),
+            Binds = xa_mpat_site_binds(Vnames, al_cdr(al_car(Gs)), Sdxl, 0, nil),
+            al_cons(['mv-let', al_car(Gs), Code, xa_mac_or_selected_arm(Ok, Binds, Hasg, Guard, Body, Next)], al_cdr(Gs));
+            false -> Gp = xa_mac_gensym(Gid),
+            Pk = al_car(Gp),
+            Binds_1 = xa_mpat_site_binds(Vnames, xa_mpat_pk_slots(Nv, Pk, 1, nil), Sdxl, 0, nil),
+            al_cons(['let', [[Pk, Code]], xa_mac_or_selected_arm(Pk, Binds_1, Hasg, Guard, Body, Next)], al_cdr(Gp))
+        end
+    end.
+
+%% Compiles one arm whose pattern holds record or type patterns. `ctx` is `(g priors allow-adt stbl rinfo fcache sm)`.
 xa_mpat_rich_arm(Pat, Hasg, Guard, Body, Next, Ctx, Gid) ->
     AllowAdt = al_nth(2, Ctx),
     Stbl = al_nth(3, Ctx),
@@ -1440,7 +1906,13 @@ xa_mpat_rich_arm(Pat, Hasg, Guard, Body, Next, Ctx, Gid) ->
         true -> al_cons(Next, Gid);
         false -> case (al_null(al_cdr(Alts)) andalso al_null(xa_mpat_has_rec_p(Pat))) of
             true -> xa_mpat_simple_arm(al_car(Alts), Vnames, Hasg, Guard, Body, Next, Ctx, Gid);
-            false -> xa_mpat_mv_arm(Alts, Vnames, Nv, Hasg, Guard, Body, Next, Ctx, Gid)
+            false -> case (al_null(al_cdr(Alts)) andalso
+                (Hasg =:= nil orelse Hasg =:= []) andalso
+                (Nv > 0) andalso
+                al_truthy(xa_mpat_trivial_fail_p(Next))) of
+                true -> xa_mpat_direct_rec_arm(al_car(Alts), Vnames, Body, Next, Ctx, Gid);
+                false -> xa_mpat_mv_arm(Alts, Vnames, Nv, Hasg, Guard, Body, Next, Ctx, Gid)
+            end
         end
     end.
 
@@ -1450,29 +1922,7 @@ xa_mpat_mv_arm(Alts, Vnames, Nv, Hasg, Guard, Body, Next, Ctx, Gid) ->
     Ac = xa_mpat_alt_codes(Alts, Vnames, Nv, Ctx, Gid, nil, nil),
     Rc = lists:reverse(al_nth(0, Ac)),
     Ch = xa_mpat_chain_alts(al_cdr(Rc), Nv, al_car(Rc), al_nth(2, Ac)),
-    Code = al_car(Ch),
-    Sdxl = al_nth(1, Ac),
-    case (Nv =:= 0) of
-        true -> al_cons([
-    'if',
-    case al_truthy(Hasg) of
-        true -> ['if', Code, Guard, nil];
-        false -> Code
-    end,
-    Body,
-    Next
-], al_cdr(Ch));
-        false -> case (Nv =< 7) of
-            true -> Gs = xa_mpat_gensyms((Nv + 1), al_cdr(Ch), nil),
-            Ok = al_car(al_car(Gs)),
-            Binds = xa_mpat_site_binds(Vnames, al_cdr(al_car(Gs)), Sdxl, 0, nil),
-            al_cons(['mv-let', al_car(Gs), Code, xa_mac_or_selected_arm(Ok, Binds, Hasg, Guard, Body, Next)], al_cdr(Gs));
-            false -> Gp = xa_mac_gensym(al_cdr(Ch)),
-            Pk = al_car(Gp),
-            Binds_1 = xa_mpat_site_binds(Vnames, xa_mpat_pk_slots(Nv, Pk, 1, nil), Sdxl, 0, nil),
-            al_cons(['let', [[Pk, Code]], xa_mac_or_selected_arm(Pk, Binds_1, Hasg, Guard, Body, Next)], al_cdr(Gp))
-        end
-    end.
+    xa_mpat_mv_wrap(al_car(Ch), al_nth(1, Ac), Vnames, Nv, Hasg, Guard, Body, Next, al_cdr(Ch)).
 
 %% True for an irrefutable sub-pattern: a binder or `_`.
 xa_mpat_irref_p(P, AllowAdt, Stbl) ->
@@ -1904,7 +2354,7 @@ xa_mpat_desyn_clauses(Clauses, Acc) ->
     end.
 
 %% Untyped chain over reversed split clauses: rich arms through the probe compiler, others as before.
-xa_mpat_rich_loop(Rscls, G, AllowAdt, Stbl, Gid, Acc) ->
+xa_mpat_rich_loop(Rscls, G, AllowAdt, Stbl, Rinfo, Fcache, Sm, Gid, Acc) ->
     case (Rscls =:= nil orelse Rscls =:= []) of
         true -> al_cons(Acc, Gid);
         false ->
@@ -1912,14 +2362,23 @@ xa_mpat_rich_loop(Rscls, G, AllowAdt, Stbl, Gid, Acc) ->
             Pat = al_nth(0, Scl),
             Body = xa_mac_mk_progn(al_nth(3, Scl)),
             Mr = case al_truthy(xa_mpat_rich_p(Pat)) of
-                true -> xa_mpat_rich_arm(Pat, al_nth(1, Scl), al_nth(2, Scl), Body, Acc, [G, nil, AllowAdt, Stbl], Gid);
+                true ->
+                    xa_mpat_rich_arm(
+                        Pat,
+                        al_nth(1, Scl),
+                        al_nth(2, Scl),
+                        Body,
+                        Acc,
+                        [G, nil, AllowAdt, Stbl, Rinfo, Fcache, Sm],
+                        Gid
+                    );
                 false -> xa_mac_match_clause_one(Pat, al_nth(1, Scl), al_nth(2, Scl), Body, G, AllowAdt, Stbl, Gid, Acc)
             end,
             _Chk = xa_mac_sbx_chk(al_car(Mr), Stbl),
-            xa_mpat_rich_loop(al_cdr(Rscls), G, AllowAdt, Stbl, al_cdr(Mr), al_car(Mr))
+            xa_mpat_rich_loop(al_cdr(Rscls), G, AllowAdt, Stbl, Rinfo, Fcache, Sm, al_cdr(Mr), al_car(Mr))
     end.
 
-%% Summaries of the unguarded arms before each arm (priors), per arm in order.
+%% Summaries of the unguarded arms before each arm (priors), per arm in order (order-independent shared-tail list).
 xa_mpat_priors(Scls, Sums, Acc, Out) ->
     case (Scls =:= nil orelse Scls =:= []) of
         true -> lists:reverse(Out);
@@ -1929,7 +2388,7 @@ xa_mpat_priors(Scls, Sums, Acc, Out) ->
                 al_cdr(Sums),
                 case al_truthy(al_nth(1, al_car(Scls))) of
                     true -> Acc;
-                    false -> xa_append_fast(Acc, [al_car(Sums)])
+                    false -> al_cons(al_car(Sums), Acc)
                 end,
                 al_cons(Acc, Out)
             )
@@ -1937,14 +2396,14 @@ xa_mpat_priors(Scls, Sums, Acc, Out) ->
 
 %% One arm of a typed match. Variant arms read their fields from a gensym narrowed to their data type; a final
 %% binder arm binds the residual; record and type arms go through the probe compiler.
-xa_mpat_typed_arm(Scl, Sum, Pri, G, AllowAdt, Stbl, Gid, Next) ->
+xa_mpat_typed_arm(Scl, Sum, Pri, G, AllowAdt, Stbl, Rinfo, Fcache, Sm, Gid, Next) ->
     Pat = al_nth(0, Scl),
     Hasg = al_nth(1, Scl),
     Guard = al_nth(2, Scl),
     Body = xa_mac_mk_progn(al_nth(3, Scl)),
     D = xa_mpat_sum_data(Sum),
     case al_truthy(xa_mpat_rich_p(Pat)) of
-        true -> xa_mpat_rich_arm(Pat, Hasg, Guard, Body, Next, [G, Pri, AllowAdt, Stbl], Gid);
+        true -> xa_mpat_rich_arm(Pat, Hasg, Guard, Body, Next, [G, Pri, AllowAdt, Stbl, Rinfo, Fcache, Sm], Gid);
         false -> case (not (D =:= nil orelse D =:= [])) of
             true -> Gp = xa_mac_gensym(Gid),
             Vn = al_car(Gp),
@@ -1962,11 +2421,23 @@ end, Gid);
     end.
 
 %% Typed chain over reversed clauses with their summaries and priors (all reversed).
-xa_mpat_typed_loop(Rscls, Rsums, Rpris, G, AllowAdt, Stbl, Gid, Acc) ->
+xa_mpat_typed_loop(Rscls, Rsums, Rpris, G, AllowAdt, Stbl, Rinfo, Fcache, Sm, Gid, Acc) ->
     case (Rscls =:= nil orelse Rscls =:= []) of
         true -> al_cons(Acc, Gid);
         false ->
-            Mr = xa_mpat_typed_arm(al_car(Rscls), al_car(Rsums), al_car(Rpris), G, AllowAdt, Stbl, Gid, Acc),
+            Mr = xa_mpat_typed_arm(
+                al_car(Rscls),
+                al_car(Rsums),
+                al_car(Rpris),
+                G,
+                AllowAdt,
+                Stbl,
+                Rinfo,
+                Fcache,
+                Sm,
+                Gid,
+                Acc
+            ),
             _Chk = xa_mac_sbx_chk(al_car(Mr), Stbl),
             xa_mpat_typed_loop(
                 al_cdr(Rscls),
@@ -1975,9 +2446,255 @@ xa_mpat_typed_loop(Rscls, Rsums, Rpris, G, AllowAdt, Stbl, Gid, Acc) ->
                 G,
                 AllowAdt,
                 Stbl,
+                Rinfo,
+                Fcache,
+                Sm,
                 al_cdr(Mr),
                 al_car(Mr)
             )
+    end.
+
+%% Records the field keys of one record pattern into `(fset cnts order)` for multi-arm hoisting.
+xa_mpat_count_rec_fields(Fs, FirstP, Fset, Cnts, Order) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> [Fset, Cnts, Order];
+        false ->
+            K = al_car(al_car(Fs)),
+            Prev = xa_sb_get_val(K, Cnts),
+            Nc = case (Prev =:= nil orelse Prev =:= []) of
+                true -> 1;
+                false -> (Prev + 1)
+            end,
+            Norder = case (Prev =:= nil orelse Prev =:= []) of
+                true -> al_cons(K, Order);
+                false -> Order
+            end,
+            Nfset = case al_truthy(FirstP) of
+                true -> xa_avl_put(K, true, Fset);
+                false -> Fset
+            end,
+            xa_mpat_count_rec_fields(al_cdr(Fs), FirstP, Nfset, xa_avl_put(K, Nc, Cnts), Norder)
+    end.
+
+%% Counts top-level field-key occurrences across a consecutive run of `(record ...)` clauses (forward order).
+xa_mpat_run_key_stats(Scls, FirstP, Fset, Cnts, Order) ->
+    case (Scls =:= nil orelse Scls =:= []) of
+        true -> [Fset, Cnts, lists:reverse(Order)];
+        false ->
+            Fs = al_car(xa_mpat_parse_rec(al_nth(0, al_car(Scls)))),
+            St = xa_mpat_count_rec_fields(Fs, FirstP, Fset, Cnts, Order),
+            xa_mpat_run_key_stats(al_cdr(Scls), nil, al_nth(0, St), al_nth(1, St), al_nth(2, St))
+    end.
+
+%% Picks up to `lim` repeated keys to hoist: any key probed in >= 2 arms and in the first arm (or >= 3 arms).
+xa_mpat_select_hoist(Order, Fset, Cnts, Lim, Acc) ->
+    case ((Order =:= nil orelse Order =:= []) orelse (Lim =< 0)) of
+        true -> lists:reverse(Acc);
+        false -> K = al_car(Order),
+        C = xa_sb_get_val(K, Cnts),
+        case ((C >= 2) andalso (al_truthy(xa_sb_has_p(K, Fset)) orelse (C >= 3))) of
+            true -> xa_mpat_select_hoist(al_cdr(Order), Fset, Cnts, (Lim - 1), al_cons(K, Acc));
+            false -> xa_mpat_select_hoist(al_cdr(Order), Fset, Cnts, Lim, Acc)
+        end
+    end.
+
+%% Allocates hoisted `map-get` temporaries for `keys`; returns `(fcache binds gid)` with binds in forward order.
+xa_mpat_alloc_fcache(Keys, G, Mok, Gid, Fcache, Binds) ->
+    case (Keys =:= nil orelse Keys =:= []) of
+        true -> [Fcache, lists:reverse(Binds), Gid];
+        false ->
+            K = al_car(Keys),
+            Gp = xa_mac_gensym(Gid),
+            Ck = al_car(Gp),
+            Rd = xa_mpat_many(['__xa_b_map-get', G, [quote, al_sym(K)]]),
+            Rhs = case (Mok =:= nil orelse Mok =:= []) of
+                true -> Rd;
+                false -> ['if', Mok, Rd, nil]
+            end,
+            xa_mpat_alloc_fcache(
+                al_cdr(Keys),
+                G,
+                Mok,
+                al_cdr(Gp),
+                xa_avl_put(K, Ck, Fcache),
+                al_cons([Ck, Rhs], Binds)
+            )
+    end.
+
+%% Splits forward clauses/summaries/priors into chunks: `('rec-run rscls rsums rpris fwd-scls)` for >= 2 consecutive
+%% top-level `(record ...)` arms, or `('one scl sum pri)` otherwise; returns chunks in reversed order.
+xa_mpat_chunk_arms(Scls, Sums, Pris, RScls, RSums, RPris, Acc) ->
+    case (Scls =:= nil orelse Scls =:= []) of
+        true -> xa_mpat_flush_run(RScls, RSums, RPris, Acc);
+        false -> case al_truthy(xa_mpat_rec_p(al_nth(0, al_car(Scls)))) of
+            true -> xa_mpat_chunk_arms(
+                al_cdr(Scls),
+                case (Sums =:= nil orelse Sums =:= []) of
+                    true -> nil;
+                    false -> al_cdr(Sums)
+                end,
+                case (Pris =:= nil orelse Pris =:= []) of
+                    true -> nil;
+                    false -> al_cdr(Pris)
+                end,
+                al_cons(al_car(Scls), RScls),
+                case (Sums =:= nil orelse Sums =:= []) of
+                    true -> nil;
+                    false -> al_cons(al_car(Sums), RSums)
+                end,
+                case (Pris =:= nil orelse Pris =:= []) of
+                    true -> nil;
+                    false -> al_cons(al_car(Pris), RPris)
+                end,
+                Acc
+            );
+            false -> Acc1 = xa_mpat_flush_run(RScls, RSums, RPris, Acc),
+            xa_mpat_chunk_arms(
+                al_cdr(Scls),
+                case (Sums =:= nil orelse Sums =:= []) of
+                    true -> nil;
+                    false -> al_cdr(Sums)
+                end,
+                case (Pris =:= nil orelse Pris =:= []) of
+                    true -> nil;
+                    false -> al_cdr(Pris)
+                end,
+                nil,
+                nil,
+                nil,
+                al_cons([
+                    one,
+                    al_car(Scls),
+                    case (Sums =:= nil orelse Sums =:= []) of
+                        true -> nil;
+                        false -> al_car(Sums)
+                    end,
+                    case (Pris =:= nil orelse Pris =:= []) of
+                        true -> nil;
+                        false -> al_car(Pris)
+                    end
+                ], Acc1)
+            )
+        end
+    end.
+
+%% Flushes an accumulated reversed record run onto `acc` (a 1-arm run stays `'one`, >= 2 becomes `'rec-run`).
+xa_mpat_flush_run(RScls, RSums, RPris, Acc) ->
+    case (RScls =:= nil orelse RScls =:= []) of
+        true -> Acc;
+        false -> case al_null(al_cdr(RScls)) of
+            true -> al_cons([
+    one,
+    al_car(RScls),
+    case (RSums =:= nil orelse RSums =:= []) of
+        true -> nil;
+        false -> al_car(RSums)
+    end,
+    case (RPris =:= nil orelse RPris =:= []) of
+        true -> nil;
+        false -> al_car(RPris)
+    end
+], Acc);
+            false -> al_cons(['rec-run', RScls, RSums, RPris, lists:reverse(RScls)], Acc)
+        end
+    end.
+
+%% Compiles one consecutive record-arm run with one hoisted `mapp` test and one hoisted `map-get` per repeated key.
+xa_mpat_compile_rec_run(Ch, G, AllowAdt, Stbl, Rinfo, TypedP, Gid, Acc) ->
+    Rscls = al_nth(1, Ch),
+    Rsums = al_nth(2, Ch),
+    Rpris = al_nth(3, Ch),
+    St = xa_mpat_run_key_stats(al_nth(4, Ch), true, nil, nil, nil),
+    Hkeys = xa_mpat_select_hoist(al_nth(2, St), al_nth(0, St), al_nth(1, St), 8, nil),
+    KnownRec = (not (Rinfo =:= nil orelse Rinfo =:= [])),
+    SmallAcc = case (not al_truthy(KnownRec)) of true -> xa_mpat_small_expr_p(Acc, 24); false -> nil end,
+    Mgp = case (al_truthy(KnownRec) orelse al_truthy(SmallAcc)) of
+        true -> al_cons(nil, Gid);
+        false -> xa_mac_gensym(Gid)
+    end,
+    Mok = al_car(Mgp),
+    Fc = xa_mpat_alloc_fcache(Hkeys, G, Mok, al_cdr(Mgp), nil, nil),
+    Sm = case (Mok =:= nil orelse Mok =:= []) of
+        true -> true;
+        false -> Mok
+    end,
+    Inner = case al_truthy(TypedP) of
+        true ->
+            xa_mpat_typed_loop(
+                Rscls,
+                Rsums,
+                Rpris,
+                G,
+                AllowAdt,
+                Stbl,
+                Rinfo,
+                al_nth(0, Fc),
+                Sm,
+                al_nth(2, Fc),
+                Acc
+            );
+        false -> xa_mpat_rich_loop(Rscls, G, AllowAdt, Stbl, Rinfo, al_nth(0, Fc), Sm, al_nth(2, Fc), Acc)
+    end,
+    Wrapped = case al_truthy(KnownRec) of
+        true -> xa_mpat_let_star_(al_nth(1, Fc), al_car(Inner));
+        false -> case al_truthy(SmallAcc) of
+            true -> ['if', ['__xa_b_mapp', G], xa_mpat_let_star_(al_nth(1, Fc), al_car(Inner)), Acc];
+            false -> ['let*', al_cons([Mok, ['__xa_b_mapp', G]], al_nth(1, Fc)), al_car(Inner)]
+        end
+    end,
+    _Chk = xa_mac_sbx_chk(Wrapped, Stbl),
+    al_cons(Wrapped, al_cdr(Inner)).
+
+%% Compiles reversed arm chunks bottom-up, sharing `mapp` and repeated field probes across consecutive record arms.
+xa_mpat_compile_chunks(Rchunks, G, AllowAdt, Stbl, Rinfo, TypedP, Gid, Acc) ->
+    case (Rchunks =:= nil orelse Rchunks =:= []) of
+        true -> al_cons(Acc, Gid);
+        false ->
+            Ch = al_car(Rchunks),
+            Sm = case (not (Rinfo =:= nil orelse Rinfo =:= [])) of
+                true -> true;
+                false -> nil
+            end,
+            Mr = case (al_car(Ch) =:= 'rec-run') of
+                true -> xa_mpat_compile_rec_run(Ch, G, AllowAdt, Stbl, Rinfo, TypedP, Gid, Acc);
+                false ->
+                    R1 = case al_truthy(TypedP) of
+                        true ->
+                            xa_mpat_typed_arm(
+                                al_nth(1, Ch),
+                                al_nth(2, Ch),
+                                al_nth(3, Ch),
+                                G,
+                                AllowAdt,
+                                Stbl,
+                                Rinfo,
+                                nil,
+                                Sm,
+                                Gid,
+                                Acc
+                            );
+                        false ->
+                            Scl = al_nth(1, Ch),
+                            Pat = al_nth(0, Scl),
+                            Body = xa_mac_mk_progn(al_nth(3, Scl)),
+                            case al_truthy(xa_mpat_rich_p(Pat)) of
+                                true ->
+                                    xa_mpat_rich_arm(
+                                        Pat,
+                                        al_nth(1, Scl),
+                                        al_nth(2, Scl),
+                                        Body,
+                                        Acc,
+                                        [G, nil, AllowAdt, Stbl, Rinfo, nil, Sm],
+                                        Gid
+                                    );
+                                false -> xa_mac_match_clause_one(Pat, al_nth(1, Scl), al_nth(2, Scl), Body, G, AllowAdt, Stbl, Gid, Acc)
+                            end
+                    end,
+                    _Chk = xa_mac_sbx_chk(al_car(R1), Stbl),
+                    R1
+            end,
+            xa_mpat_compile_chunks(al_cdr(Rchunks), G, AllowAdt, Stbl, Rinfo, TypedP, al_cdr(Mr), al_car(Mr))
     end.
 
 %% Summaries of every clause.
@@ -2031,24 +2748,27 @@ xa_mpat_expand_match(Scrut, Scls0, Stbl0, Gid0, Kind) ->
     Gp = xa_mac_gensym(Gid0),
     G = al_car(Gp),
     Srt = xa_mac_scrut_rawt(Scrut, Stbl0),
+    Rinfo = xa_mpat_srt_rec(Srt),
     Stbl = case (Srt =:= nil orelse Srt =:= []) of
         true -> Stbl0;
         false -> xa_avl_put((" ?mvty:" ++ al_str(G)), Srt, Stbl0)
     end,
     case (Kind =:= "rich") of
         true ->
-            Cr = xa_mpat_rich_loop(lists:reverse(Scls), G, AllowAdt, Stbl, al_cdr(Gp), nil),
+            Rchunks = xa_mpat_chunk_arms(Scls, nil, nil, nil, nil, nil, nil),
+            Cr = xa_mpat_compile_chunks(Rchunks, G, AllowAdt, Stbl, Rinfo, nil, al_cdr(Gp), nil),
             al_cons(['let', [[G, Scrut]], al_car(Cr)], al_cdr(Cr));
         false ->
             Sums = xa_mpat_summaries(Scls, AllowAdt, Stbl, nil),
             Pris = xa_mpat_priors(Scls, Sums, nil, nil),
-            Cr_1 = xa_mpat_typed_loop(
-                lists:reverse(Scls),
-                lists:reverse(Sums),
-                lists:reverse(Pris),
+            Rchunks_1 = xa_mpat_chunk_arms(Scls, Sums, Pris, nil, nil, nil, nil),
+            Cr_1 = xa_mpat_compile_chunks(
+                Rchunks_1,
                 G,
                 AllowAdt,
                 Stbl,
+                Rinfo,
+                true,
                 al_cdr(Gp),
                 ['__xa_b_error', "Match failure"]
             ),

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 131 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 133 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1846,8 +1846,64 @@ def xa_air_sbf_class(wl, cls, defs, uses, pin, blocks):
             xa_air_sbf_use_links(m, uses.get(m), blocks, tail(wl))
         ), map_put(cls, m, True), defs, uses, pin, blocks)
 
+# True when every occurrence of SSA name `m` among call arguments `xs` (starting at 0-based index `j`) sits in a
+# direct `(var m)` operand whose bit is set in borrow mask `bm` (guaranteed non-escaping by `xa_comp_borrow.aln`).
+def xa_air_sbf_borrow_args_ok_p(m, xs, j, bm):
+    if (xs is None):
+        return True
+    else:
+        a = head(xs)
+        if (pairp(a) and al_eq(head(a), sym("var")) and pairp(tail(a)) and (tail(tail(a)) is None)):
+            if al_equal(nth(1, a), m):
+                return (
+                    (
+                        xa_air_sbf_borrow_args_ok_p(m, tail(xs), al_wrap((j + 1)), bm)
+                        if (not al_num_eq((bm & al_wrap((1 << (j & 63)))), 0))
+                        else None
+                    )
+                    if (j < 60)
+                    else None
+                )
+            else:
+                return xa_air_sbf_borrow_args_ok_p(m, tail(xs), al_wrap((j + 1)), bm)
+        elif al_truthy(xa_air_sbf_names_p(m, [a])):
+            return None
+        else:
+            return xa_air_sbf_borrow_args_ok_p(m, tail(xs), al_wrap((j + 1)), bm)
+
+# True when `ins` is a direct `call` carrying a verified `(attr bmask B)` and every occurrence of `m` in its
+# operands is lent to a proven `&` borrow slot (never a non-borrowing sibling argument or callee).
+def xa_air_sbf_borrow_call_p(m, ins):
+    if (not al_equal(xa_air_pwf_op(ins), "call")):
+        return None
+    else:
+        bh = xa_air_v_get_attr(xa_air_inst_attrs(ins), "bmask")
+        args = xa_air_inst_args(ins)
+        return (
+            (
+                (
+                    (
+                        (
+                            xa_air_sbf_borrow_args_ok_p(m, tail(args), 0, tail(bh))
+                            if (not al_truthy(xa_air_sbf_names_p(m, [head(args)])))
+                            else None
+                        )
+                        if pairp(args)
+                        else None
+                    )
+                    if (tail(bh) > 0)
+                    else None
+                )
+                if numberp(tail(bh))
+                else None
+            )
+            if pairp(bh)
+            else None
+        )
+
 # True when the use record `u` of the class member `m` neither extends the class (a block argument, an alias
-# operand) nor only reads its value (the builder length, predicate and both to-str calls, identity and nil tests).
+# operand) nor only reads its value (the builder length, predicate, both to-str calls, identity/nil tests, or a
+# verified `&` borrow slot of a direct `call`).
 def xa_air_sbf_escape_p(m, u):
     k = nth(2, u)
     if al_eq(k, sym("arg")):
@@ -1865,7 +1921,8 @@ def xa_air_sbf_escape_p(m, u):
             al_equal(rtn, "rt_b_strbuf_len") or
             al_equal(rtn, "rt_b_strbufp") or
             al_equal(rtn, "rt_b_strbuf_to_str") or
-            al_equal(rtn, "rt_fbip_strbuf_to_str"))))
+            al_equal(rtn, "rt_fbip_strbuf_to_str") or
+            al_truthy(xa_air_sbf_borrow_call_p(m, ins)))))
 
 # True when some use record of `us` (the uses of class member `m`) escapes.
 def xa_air_sbf_any_escape_p(m, us):

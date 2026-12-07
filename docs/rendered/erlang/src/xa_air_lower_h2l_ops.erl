@@ -2194,10 +2194,15 @@ xa_air_h2l_inst(Ins, Valtbl, Blocks, St) ->
                         St0
                     );
                     false -> case (al_truthy(string_eq_at(Op, 0, "l.")) orelse (Op =:= "call") orelse (Op =:= "call.clo")) of
-                        true -> xa_air_h2l_emit_inst(
-                            case (Args =:= OrigArgs) of
+                        true -> A0 = al_nth(2, Meta),
+                        A1 = case ((Op =:= "call") andalso (not al_null(xa_air_v_get_attr(A0, "bmask")))) of
+                            true -> xa_air_h2l_drop_attr(A0, "bmask");
+                            false -> A0
+                        end,
+                        xa_air_h2l_emit_inst(
+                            case ((Args =:= OrigArgs) andalso (A1 =:= A0)) of
                                 true -> Ins;
-                                false -> xa_air_mk_inst(Dsts, Op0, Args, al_car(Meta), Src, al_nth(2, Meta))
+                                false -> xa_air_mk_inst(Dsts, Op0, Args, al_car(Meta), Src, A1)
                             end,
                             St0
                         );

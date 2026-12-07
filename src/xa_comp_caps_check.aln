@@ -1507,7 +1507,7 @@
   (if (null ks)
     utbl
     (let ((k (car ks)))
-      (if (and (>= (len k) 6) (equal (sub k 0 5) " ?xu "))
+      (if (and (>= (len k) 6) (string-eq-at k 0 " ?xu "))
         (let* ((nm (sub k 5 (len k)))
                (vhit (xa-sb-get k globs))
                (umask (if (null vhit) 0 (cdr vhit))))

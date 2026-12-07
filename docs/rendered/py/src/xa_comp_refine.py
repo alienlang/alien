@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 190 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 196 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -9,6 +9,7 @@ _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
@@ -36,6 +37,7 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Lowercased print name of a symbol, the spelling every declaration table in the compiler is keyed by.
 def xa_ref_low(x):
@@ -973,7 +975,7 @@ def xa_ref_ctr_scan_loop(stk, n):
             return xa_ref_ctr_scan_loop(cons(cons(nth(1, x), inel), rem), (n + 1))
         elif al_truthy(xa_rec_type_p(x)):
             return xa_ref_ctr_scan_loop(xa_ref_ctr_scan_rec(tail(x), rem), (n + 1))
-        elif (al_truthy(inel) and (xa_list_len(x) >= 3)):
+        elif (al_truthy(inel) and al_truthy(xa_ref_spec_maybe_p(x))):
             return True
         else:
             return xa_ref_ctr_scan_loop(rem, (n + 1))
@@ -2250,30 +2252,85 @@ def xa_ref_rw_lams(forms, rtab, tnames, acc):
 def xa_ref_def_head_p(hn):
     return xa_str_in(hn, "def", "def-", "defun", "defun-local")
 
+# True when `ty` could be a refinement spec `(Base b pred ...)` (never false-negative: matches every form for which
+# `xa-ref-spec-kind` returns 1 or 2, while rejecting plain compound types like `(map K V)`, `(pair A B)` and `(fn ...)`).
+def xa_ref_spec_maybe_p(ty):
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            xa_ref_preds_shape_p(tail(tail(ty)))
+                            if al_truthy((
+                                lambda s:
+                                    (
+                                        al_bool((al_len(s) > 0)) and
+                                        (al_bool((not al_equal(al_at(s, 0), 33))) and al_bool((xa_ref_param_head_p(s) is None)))
+                                    )
+                            )(xa_ref_low(head(ty))))
+                            else None
+                        )
+                        if (not (head(ty) is None))
+                        else None
+                    )
+                    if symbolp(head(ty))
+                    else None
+                )
+                if (xa_list_len(ty) >= 3)
+                else None
+            )
+            if al_truthy(xa_proper_list_p(ty))
+            else None
+        )
+        if pairp(ty)
+        else None
+    )
+
+# Explicit-stack check: true when any type on `stk` may hold an inline refinement spec (directly, inside `values`,
+# `?`, `or`, a record field or a container element). Conservatively returns `t` if the node budget is exceeded.
+def xa_ref_ty_refined_loop(stk, n):
+    if (stk is None):
+        return None
+    elif (n > 4096):
+        return True
+    else:
+        ty = head(stk)
+        rem = tail(stk)
+        if (not (pairp(ty) and al_truthy(xa_proper_list_p(ty)))):
+            return xa_ref_ty_refined_loop(rem, (n + 1))
+        elif al_truthy(xa_ref_spec_maybe_p(ty)):
+            return True
+        elif (symbolp(head(ty)) and al_truthy(xa_str_in(xa_ref_low(head(ty)), "values", "or", "?"))):
+            return xa_ref_ty_refined_loop(xa_append_fast(tail(ty), rem), (n + 1))
+        elif (al_truthy(xa_rec_ref_scan_p(ty)) or al_truthy(xa_ref_ctr_scan_p(ty))):
+            return True
+        else:
+            return xa_ref_ty_refined_loop(rem, (n + 1))
+
+# True when raw type `ty` may hold an inline refinement spec at any depth.
+def xa_ref_ty_refined_p(ty):
+    return (xa_ref_ty_refined_loop([ty], 0) if pairp(ty) else None)
+
 # True when any binder spec of `ps` nests an inline refinement spec, the shallow signal that makes a unit
 # without refined aliases still need the pass.
 def xa_ref_binders_refined_p(ps):
     if (pairp(ps) is None):
         return None
-    elif (pairp(head(ps)) and
-        pairp(tail(head(ps))) and
-        pairp(nth(1, head(ps))) and
-        al_truthy(xa_proper_list_p(nth(1, head(ps)))) and
-        ((xa_list_len(nth(1, head(ps))) >= 3) or
-            al_truthy(xa_rec_ref_scan_p(nth(1, head(ps)))) or
-            al_truthy(xa_ref_ctr_scan_p(nth(1, head(ps)))))):
+    elif (pairp(head(ps)) and pairp(tail(head(ps))) and al_truthy(xa_ref_ty_refined_p(nth(1, head(ps))))):
         return True
     else:
         return xa_ref_binders_refined_p(tail(ps))
 
 # True when a `lambda` parameter list carries refinement syntax: a nested inline spec on a binder type or an
-# inline predicate written directly on the binder (`(x Port (> x 1023))`, `(x i64 (> x 0))`).
+# inline predicate written directly on the binder (`(x Port (> x 1023))`, `(x i64 strict)`).
 def xa_ref_lam_binders_need_p(ps):
     if (pairp(ps) is None):
         return None
     elif (pairp(head(ps)) and
         al_truthy(xa_proper_list_p(head(ps))) and
-        al_equal(xa_list_len(head(ps)), 3)):
+        al_equal(xa_list_len(head(ps)), 3) and
+        symbolp(head(head(ps)))):
         return True
     elif al_truthy(xa_ref_binders_refined_p([head(ps)])):
         return True
@@ -2312,23 +2369,7 @@ def xa_ref_vars_refined_p(vs):
 # True when a definition's `->` return annotation nests an inline refinement spec (also on a record field).
 def xa_ref_ret_refined_p(rest):
     sig = xa_split_defun_sig(rest)
-    return (
-        (
-            (
-                (
-                    True
-                    if (xa_list_len(nth(1, sig)) >= 3)
-                    else al_or(xa_rec_ref_scan_p(nth(1, sig)), lambda: xa_ref_ctr_scan_p(nth(1, sig)))
-                )
-                if al_truthy(xa_proper_list_p(nth(1, sig)))
-                else None
-            )
-            if pairp(nth(1, sig))
-            else None
-        )
-        if al_truthy(nth(0, sig))
-        else None
-    )
+    return (xa_ref_ty_refined_p(nth(1, sig)) if al_truthy(nth(0, sig)) else None)
 
 # Shallow scan of the unit's top-level declarations for refinement syntax: a refined alias, struct, ADT, or
 # a refined parameter or return on a definition.
@@ -2344,11 +2385,7 @@ def xa_ref_needs_top_p(forms):
             if (al_equal(hn, "type") and
                 al_truthy(xa_proper_list_p(f)) and
                 al_equal(xa_list_len(f), 3) and
-                pairp(nth(2, f)) and
-                al_truthy(xa_proper_list_p(nth(2, f))) and
-                ((xa_list_len(nth(2, f)) >= 3) or
-                    al_truthy(xa_rec_ref_scan_p(nth(2, f))) or
-                    al_truthy(xa_ref_ctr_scan_p(nth(2, f))))):
+                al_truthy(xa_ref_ty_refined_p(nth(2, f)))):
                 return True
             elif (al_truthy(xa_str_in(hn, "struct", "defstruct")) and
                 al_truthy(xa_ref_binders_refined_p(tail(tail(f))))):
@@ -2369,11 +2406,66 @@ def xa_ref_let_bnds_refined_p(bs):
     if (pairp(bs) is None):
         return None
     elif (pairp(head(bs)) and
+        al_truthy(xa_proper_list_p(head(bs))) and
+        al_equal(xa_list_len(head(bs)), 2) and
         pairp(head(head(bs))) and
+        symbolp(head(head(head(bs)))) and
         al_truthy(xa_ref_binders_refined_p([head(head(bs))]))):
         return True
     else:
         return xa_ref_let_bnds_refined_p(tail(bs))
+
+# True when string `s` contains an ASCII uppercase letter from index `i` onward.
+def xa_ref_has_upper_p(s, i, n):
+    if (i >= n):
+        return None
+    elif al_truthy((lambda c: (al_bool((c >= 65)) and al_bool((c <= 90))))(al_at(s, i))):
+        return True
+    else:
+        return xa_ref_has_upper_p(s, al_wrap((i + 1)), n)
+
+# Classifies a form head symbol for `xa-ref-lam-refined-p` without allocating on common lowercase symbols:
+# 1 quote/quasiquote, 2 lambda, 3 let/let*/par-let, 4 bind/mv-let, 0 other.
+def xa_ref_lam_head_kind(c):
+    if ((c is None) or (not symbolp(c))):
+        return 0
+    elif (al_eq(c, sym("quote")) or al_eq(c, sym("quasiquote"))):
+        return 1
+    elif al_eq(c, sym("lambda")):
+        return 2
+    elif (al_eq(c, sym("let")) or al_eq(c, sym("let*")) or al_eq(c, sym("par-let"))):
+        return 3
+    elif (al_eq(c, sym("bind")) or al_eq(c, sym("mv-let"))):
+        return 4
+    else:
+        s = str(c)
+        n = al_len(s)
+        if ((n >= 3) and (n <= 10) and al_truthy(xa_ref_has_upper_p(s, 0, n))):
+            hs = string_downcase(s)
+            if al_truthy(xa_str_in(hs, "quote", "quasiquote")):
+                return 1
+            elif al_equal(hs, "lambda"):
+                return 2
+            elif al_truthy(xa_str_in(hs, "let", "let*", "par-let")):
+                return 3
+            elif al_truthy(xa_str_in(hs, "bind", "mv-let")):
+                return 4
+            else:
+                return 0
+        else:
+            return 0
+
+# Pushes every compound element (and improper pair tail) of list spine `xs` onto `rem`, never treating spine tails
+# as form heads.
+def xa_ref_lam_push_spine(xs, rem):
+    if (xs is None):
+        return rem
+    elif (not pairp(xs)):
+        return rem
+    elif pairp(head(xs)):
+        return xa_ref_lam_push_spine(tail(xs), cons(head(xs), rem))
+    else:
+        return xa_ref_lam_push_spine(tail(xs), rem)
 
 # True when some `lambda` ANYWHERE in the unit carries an inline refinement, on a parameter or on its `->`
 # return, or some typed `let` / `bind` binder carries one. A unit whose top level declares no refined alias, struct, ADT or definition can still write one
@@ -2387,24 +2479,30 @@ def xa_ref_lam_refined_p(stk):
     else:
         x = head(stk)
         rem = tail(stk)
-        hs = xa_ref_low2(head(x))
-        if al_truthy(xa_str_in(hs, "quote", "quasiquote")):
+        hk = xa_ref_lam_head_kind(head(x))
+        if al_num_eq(hk, 1):
             return xa_ref_lam_refined_p(rem)
-        elif (al_equal(hs, "lambda") and
+        elif (al_num_eq(hk, 2) and
             pairp(tail(x)) and
+            pairp(tail(tail(x))) and
+            al_truthy(xa_ref_lam_plist_p(nth(1, x))) and
             (al_truthy(xa_ref_lam_binders_need_p(nth(1, x))) or
-                (pairp(tail(tail(x))) and al_truthy(xa_ref_ret_refined_p(tail(tail(x))))))):
+                al_truthy(xa_ref_ret_refined_p(tail(tail(x)))))):
             return True
-        elif (al_truthy(xa_str_in(hs, "let", "let*", "par-let")) and
+        elif (al_num_eq(hk, 3) and
             pairp(tail(x)) and
+            pairp(tail(tail(x))) and
             al_truthy(xa_ref_let_bnds_refined_p(nth(1, x)))):
             return True
-        elif (al_truthy(xa_str_in(hs, "bind", "mv-let")) and
+        elif (al_num_eq(hk, 4) and
             pairp(tail(x)) and
+            pairp(tail(tail(x))) and
+            pairp(tail(tail(tail(x)))) and
             al_truthy(xa_ref_binders_refined_p(nth(1, x)))):
             return True
         else:
-            return xa_ref_lam_refined_p(cons(head(x), cons(tail(x), rem)))
+            rem1 = xa_ref_lam_push_spine(tail(x), rem)
+            return xa_ref_lam_refined_p((cons(head(x), rem1) if pairp(head(x)) else rem1))
 
 # Decides whether a unit uses any refinement syntax at all, so an ordinary program pays one top-level pass
 # and, only when that finds nothing, one read-only tree scan for inline `lambda` refinements.
@@ -2747,13 +2845,16 @@ def xa_ref_has_assert_p(stk):
     else:
         x = head(stk)
         rem = tail(stk)
-        if (symbolp(head(x)) and al_truthy(xa_str_in(xa_ref_low(head(x)), "quote", "quasiquote"))):
+        hd = head(x)
+        if (al_eq(hd, sym("quote")) or al_eq(hd, sym("quasiquote"))):
             return xa_ref_has_assert_p(rem)
-        elif (symbolp(head(x)) and
-            al_truthy(xa_str_in(str(head(x)), "__xa_contract_assert", "__xa_contract_check"))):
+        elif (al_eq(hd, sym("__xa_contract_assert")) or al_eq(hd, sym("__xa_contract_check"))):
             return True
+        elif (symbolp(hd) and (not (hd is None)) and al_num_eq(xa_ref_lam_head_kind(hd), 1)):
+            return xa_ref_has_assert_p(rem)
         else:
-            return xa_ref_has_assert_p(cons(head(x), cons(tail(x), rem)))
+            rem1 = xa_ref_lam_push_spine(tail(x), rem)
+            return xa_ref_has_assert_p((cons(hd, rem1) if pairp(hd) else rem1))
 
 # Explicit-stack post-order walk lowering every `(__xa_contract_assert pred msg)` marker to an active
 # `(if pred nil (__xa_contract_fail msg))` check when `check-p` is non-nil, or erasing it to `nil` otherwise, and

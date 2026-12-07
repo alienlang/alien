@@ -1199,7 +1199,7 @@ def xa_rec_ref_scan_loop(stk, n):
             al_equal(xa_list_len(x), 2) and
             al_truthy(xa_rec_sym_is_p(head(x), "?"))):
             return xa_rec_ref_scan_loop(cons(nth(1, x), tail(stk)), (n + 1))
-        elif (pairp(x) and al_truthy(xa_proper_list_p(x)) and (xa_list_len(x) >= 3) and (n > 0)):
+        elif ((n > 0) and al_truthy(xa_ref_spec_maybe_p(x))):
             return True
         else:
             return xa_rec_ref_scan_loop(tail(stk), (n + 1))
