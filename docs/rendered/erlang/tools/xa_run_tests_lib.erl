@@ -283,6 +283,8 @@ xrt_fmt_check_bench_files() ->
         "bench/quantum/run.aln",
         "bench/netflow/alien_arm.aln",
         "bench/netflow/run.aln",
+        "bench/queue_rely/alien_arm.aln",
+        "bench/queue_rely/run.aln",
         "bench/textidx/alien_arm.aln",
         "bench/textidx/run.aln"
     ].
@@ -807,6 +809,8 @@ xrt_fmt_check_test_files_c() ->
         "tests/nurbs_review_test.aln",
         "tests/netflow_test.aln",
         "tests/netflow_edge_test.aln",
+        "tests/queue_rely_test.aln",
+        "tests/queue_rely_edge_test.aln",
         "tests/textidx_test.aln",
         "tests/textidx_edge_test.aln"
     ].
@@ -1014,6 +1018,7 @@ xrt_wave1_lib_jobs_b() ->
         pkg_job("lib-stoch-test", ["stoch"]),
         pkg_job("lib-quantum-test", ["quantum"]),
         pkg_job("lib-netflow-test", ["netflow"]),
+        pkg_job("lib-queue-rely-test", ["queue_rely"]),
         pkg_job("lib-textidx-test", ["textidx"])
     ].
 

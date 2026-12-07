@@ -282,6 +282,8 @@ def xa_run_tests_lib__xrt_fmt_check_bench_files() -> list[str]:
         "bench/quantum/run.aln",
         "bench/netflow/alien_arm.aln",
         "bench/netflow/run.aln",
+        "bench/queue_rely/alien_arm.aln",
+        "bench/queue_rely/run.aln",
         "bench/textidx/alien_arm.aln",
         "bench/textidx/run.aln"
     ]
@@ -803,6 +805,8 @@ def xa_run_tests_lib__xrt_fmt_check_test_files_c() -> list[Any]:
         "tests/nurbs_review_test.aln",
         "tests/netflow_test.aln",
         "tests/netflow_edge_test.aln",
+        "tests/queue_rely_test.aln",
+        "tests/queue_rely_edge_test.aln",
         "tests/textidx_test.aln",
         "tests/textidx_edge_test.aln"
     ]
@@ -1012,6 +1016,7 @@ def xa_run_tests_lib__xrt_wave1_lib_jobs_b() -> list[XaRunTestsLib__XrtLibJobSpe
         xa_run_tests_lib__pkg_job("lib-stoch-test", ["stoch"]),
         xa_run_tests_lib__pkg_job("lib-quantum-test", ["quantum"]),
         xa_run_tests_lib__pkg_job("lib-netflow-test", ["netflow"]),
+        xa_run_tests_lib__pkg_job("lib-queue-rely-test", ["queue_rely"]),
         xa_run_tests_lib__pkg_job("lib-textidx-test", ["textidx"])
     ]
 
