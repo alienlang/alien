@@ -1006,7 +1006,7 @@ def acr_h3_qpack__dec_stream_loop(tbl: AcrH3Qpack__QpackTable, buf: str, off: in
 def acr_h3_qpack__qpack_apply_decoder_stream(tbl: AcrH3Qpack__QpackTable, buf: str) -> AcrH3Qpack__QpackStreamRes:
     return acr_h3_qpack__dec_stream_loop(tbl, buf, 0)
 
-# Fast-path static QPACK encoding for common HTTP/3 headers (zero vector allocation).
+# Fast-path static QPACK encoding for common HTTP/3 headers (zero static-table linear scan).
 # local
 def acr_h3_qpack__enc_field_fast(name: str, value: str) -> str:
     if (al_equal(name, ":method") and al_equal(value, "GET")):
@@ -1028,6 +1028,20 @@ def acr_h3_qpack__enc_field_fast(name: str, value: str) -> str:
             return bytes_byte(196)
         else:
             return (bytes_byte(84) + acr_h3_qpack__qpack_encode_str(0, 7, value, None, None))
+    elif (al_equal(name, "x-content-type-options") and al_equal(value, "nosniff")):
+        return bytes_byte(253)
+    elif al_equal(name, "content-type"):
+        if al_equal(value, "application/json"):
+            return bytes_byte(238)
+        elif al_equal(value, "text/html; charset=utf-8"):
+            return bytes_byte(244)
+        elif al_equal(value, "text/plain"):
+            return bytes_byte(245)
+        elif (al_equal(value, "application/json; charset=utf-8") or
+            al_equal(value, "text/plain; charset=utf-8")):
+            return (bytes_byte(95) + bytes_byte(29) + acr_h3_qpack__qpack_encode_str(0, 7, value, None, None))
+        else:
+            return ""
     else:
         return ""
 

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 136 fns, 12 structs | 48 effectful]
+// [Alien pure view (js) | 141 fns, 13 structs | 52 effectful]
 // effects: spawn=7
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -429,11 +429,20 @@ class AcrH3__H3Response {
   }
 }
 
+/** Command protocol for pooled per-connection HTTP/3 request worker actors. */
+/** @typedef {{ tag: "AcrH3__H3WkRun", sid: bigint, qon: boolean, init: string, initFin: boolean } | { tag: "AcrH3__H3WkPooled" } | { tag: "AcrH3__H3WkStop" }} AcrH3__H3WkCmd */
+/** @param {bigint} sid @param {boolean} qon @param {string} init @param {boolean} initFin @returns {AcrH3__H3WkCmd} */
+function AcrH3__H3WkRun(sid, qon, init, initFin) { return { tag: "AcrH3__H3WkRun", sid, qon, init, initFin }; }
+/** @returns {AcrH3__H3WkCmd} */
+function AcrH3__H3WkPooled() { return { tag: "AcrH3__H3WkPooled" }; }
+/** @returns {AcrH3__H3WkCmd} */
+function AcrH3__H3WkStop() { return { tag: "AcrH3__H3WkStop" }; }
+
 /**
  * Control protocol of HTTP/3 server and client helper actors. H3Charge asks a server connection
  * actor to reserve n buffered request-body bytes for the sending stream (n <= 0 releases, unanswered).
  */
-/** @typedef {{ _tag: "AcrH3__H3Stop", reply: Pid<AcrH3__H3Ack>, tag: bigint } | { _tag: "AcrH3__H3StopDeadline", reply: Pid<AcrH3__H3Ack>, tag: bigint, dlNs: bigint } | { _tag: "AcrH3__H3GoawaySeen", id: bigint } | { _tag: "AcrH3__H3PeerSettings", qcap: bigint, qblocked: bigint } | { _tag: "AcrH3__H3QpackEncBytes", data: string } | { _tag: "AcrH3__H3QpackDecBytes", data: string } | { _tag: "AcrH3__H3QpackEncReq", reply: Pid<AcrH3__H3Ack>, tag: bigint, sid: bigint, fields: readonly [string, string][] } | { _tag: "AcrH3__H3QpackDecReq", reply: Pid<AcrH3__H3Ack>, tag: bigint, sid: bigint, blk: string } | { _tag: "AcrH3__H3QpackCancel", sid: bigint } | { _tag: "AcrH3__H3QpackStats", reply: Pid<AcrH3__H3Ack>, tag: bigint } | { _tag: "AcrH3__H3Query", reply: Pid<AcrH3__H3Ack>, tag: bigint } | { _tag: "AcrH3__H3Polling", reply: Pid<AcrH3__H3Ack>, tag: bigint } | { _tag: "AcrH3__H3Claim", reply: Pid<AcrH3__H3Ack>, tag: bigint, ty: bigint } | { _tag: "AcrH3__H3Charge", reply: Pid<AcrH3__H3Ack>, tag: bigint, n: bigint }} AcrH3__H3Ctl */
+/** @typedef {{ _tag: "AcrH3__H3Stop", reply: Pid<AcrH3__H3Ack>, tag: bigint } | { _tag: "AcrH3__H3StopDeadline", reply: Pid<AcrH3__H3Ack>, tag: bigint, dlNs: bigint } | { _tag: "AcrH3__H3GoawaySeen", id: bigint } | { _tag: "AcrH3__H3PeerSettings", qcap: bigint, qblocked: bigint } | { _tag: "AcrH3__H3QpackEncBytes", data: string } | { _tag: "AcrH3__H3QpackDecBytes", data: string } | { _tag: "AcrH3__H3QpackEncReq", reply: Pid<AcrH3__H3Ack>, tag: bigint, sid: bigint, fields: readonly [string, string][] } | { _tag: "AcrH3__H3QpackDecReq", reply: Pid<AcrH3__H3Ack>, tag: bigint, sid: bigint, blk: string } | { _tag: "AcrH3__H3QpackCancel", sid: bigint } | { _tag: "AcrH3__H3QpackStats", reply: Pid<AcrH3__H3Ack>, tag: bigint } | { _tag: "AcrH3__H3Query", reply: Pid<AcrH3__H3Ack>, tag: bigint } | { _tag: "AcrH3__H3Polling", reply: Pid<AcrH3__H3Ack>, tag: bigint } | { _tag: "AcrH3__H3Claim", reply: Pid<AcrH3__H3Ack>, tag: bigint, ty: bigint } | { _tag: "AcrH3__H3Charge", reply: Pid<AcrH3__H3Ack>, tag: bigint, n: bigint } | { _tag: "AcrH3__H3WkDone", w: Pid<AcrH3__H3WkCmd>, sid: bigint, reuse: boolean }} AcrH3__H3Ctl */
 /** @param {Pid<AcrH3__H3Ack>} reply @param {bigint} tag @returns {AcrH3__H3Ctl} */
 function AcrH3__H3Stop(reply, tag) { return { _tag: "AcrH3__H3Stop", reply, tag }; }
 /** @param {Pid<AcrH3__H3Ack>} reply @param {bigint} tag @param {bigint} dlNs @returns {AcrH3__H3Ctl} */
@@ -462,6 +471,8 @@ function AcrH3__H3Polling(reply, tag) { return { _tag: "AcrH3__H3Polling", reply
 function AcrH3__H3Claim(reply, tag, ty) { return { _tag: "AcrH3__H3Claim", reply, tag, ty }; }
 /** @param {Pid<AcrH3__H3Ack>} reply @param {bigint} tag @param {bigint} n @returns {AcrH3__H3Ctl} */
 function AcrH3__H3Charge(reply, tag, n) { return { _tag: "AcrH3__H3Charge", reply, tag, n }; }
+/** @param {Pid<AcrH3__H3WkCmd>} w @param {bigint} sid @param {boolean} reuse @returns {AcrH3__H3Ctl} */
+function AcrH3__H3WkDone(w, sid, reuse) { return { _tag: "AcrH3__H3WkDone", w, sid, reuse }; }
 
 /** Replies to H3Ctl RPCs. */
 /** @typedef {{ _tag: "AcrH3__H3Ok", tag: bigint, v: bigint } | { _tag: "AcrH3__H3EncReply", tag: bigint, blk: string } | { _tag: "AcrH3__H3DecReply", tag: bigint, fields: (readonly [string, string][] | null), err: bigint } | { _tag: "AcrH3__H3Pair", tag: bigint, a: bigint, b: bigint }} AcrH3__H3Ack */
@@ -1956,15 +1967,15 @@ function acr_h3__h3QpackDoDec(c, qctx, reply, tag, sid, blk) {
   }
 }
 
-/** RPC helper: encode fields for stream sid via owner's QPACK encoder stream. */
+/** RPC helper: encode fields for stream sid via owner's QPACK encoder stream; returns nil on 5 s timeout. */
 // local
-/** @param {Pid<AcrH3__H3Ctl>} owner @param {bigint} sid @param {readonly [string, string][]} fields @caps (!io !actors) @returns {string} */
-function acr_h3__qpackRpcEnc(owner, sid, fields) {
+/** @param {Pid<AcrH3__H3Ctl>} owner @param {bigint} sid @param {readonly [string, string][]} fields @caps (!io !actors) @returns {(string | null)} */
+function acr_h3__qpackRpcEncOpt(owner, sid, fields) {
   const tag = sysTimeNs();
   send(owner, AcrH3__H3QpackEncReq(self(), tag, sid, fields));
   const __xar_msg = recvTimeout(5000n); // recv-match
   if (__xar_msg === null) {
-    return acr_h3__qpackEncodeFieldSection(fields);
+    return null;
   } else {
     const __xar_m = __xar_msg[1];
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3EncReply")) {
@@ -1975,6 +1986,18 @@ function acr_h3__qpackRpcEnc(owner, sid, fields) {
       }
     }
     return null;
+  }
+}
+
+/** RPC helper: encode fields for stream sid via owner's QPACK encoder stream, falling back to static encoding on timeout. */
+// local
+/** @param {Pid<AcrH3__H3Ctl>} owner @param {bigint} sid @param {readonly [string, string][]} fields @caps (!io !actors) @returns {string} */
+function acr_h3__qpackRpcEnc(owner, sid, fields) {
+  const blk = acr_h3__qpackRpcEncOpt(owner, sid, fields);
+  if ((blk === null)) {
+    return acr_h3__qpackEncodeFieldSection(fields);
+  } else {
+    return blk;
   }
 }
 
@@ -2194,15 +2217,17 @@ function acr_h3__parseResponseOpt(wire, sid, owner, head_2, qpackOn) {
 }
 
 /**
- * Request stream actor: consume pre-delivered bytes (or read within the connection budget),
+ * Serve one HTTP/3 request stream: consume pre-delivered bytes (or read within the connection budget),
  * release any reservation, run the handler and write the response with FIN asynchronously.
+ * Skips the deadline clock read on the fast path where the complete request arrived in init.
  */
 // local
-/** @param {q.Quicconn} c @param {bigint} sid @param {Pid<AcrH3__H3Ctl>} owner @param {((a0: AcrH3__H3Request) => AcrH3__H3Response)} handler @param {boolean} qpackOn @param {string} init @param {boolean} initFin @caps (!io !actors !e) @returns {string} */
+/** @param {q.Quicconn} c @param {bigint} sid @param {Pid<AcrH3__H3Ctl>} owner @param {((a0: AcrH3__H3Request) => AcrH3__H3Response)} handler @param {boolean} qpackOn @param {string} init @param {boolean} initFin @caps (!io !actors !e) @returns {boolean} */
 function acr_h3__requestActor(c, sid, owner, handler, qpackOn, init, initFin) {
-  const deadline = al_wrap((sysTimeNs() + 30000000000n));
   const ilen = al_len(init);
-  const rd = ((al_truthy(initFin) && (ilen <= acr_h3__bodyQuantum())) ? acr_h3__makeH3body(init, 0n, null) : ((ilen > 0n) ? (() => {
+  const fast = (al_truthy(initFin) ? al_bool((ilen <= acr_h3__bodyQuantum())) : null);
+  const deadline = (al_truthy(fast) ? 0n : al_wrap((sysTimeNs() + 30000000000n)));
+  const rd = (al_truthy(fast) ? acr_h3__makeH3body(init, 0n, null) : ((ilen > 0n) ? (() => {
     const need = al_wrap((ilen - acr_h3__bodyQuantum()));
     const grant = (
       (need <= 0n)
@@ -2229,27 +2254,128 @@ function acr_h3__requestActor(c, sid, owner, handler, qpackOn, init, initFin) {
   const req = (((wire === null) || (code > 0n)) ? null : acr_h3__parseRequestOpt(wire, sid, owner, qpackOn));
   if ((code > 0n)) {
     q.quicClose(c, code, "frame not allowed on request stream");
-    return sym("error");
+    return null;
   } else if ((req === null)) {
     if (al_truthy(qpackOn)) {
       send(owner, AcrH3__H3QpackCancel(sid));
     }
     q.quicStreamReset(c, sid, (al_truthy(acr_h3__h3bodyRefused(rd)) ? 263n : 270n));
     if ((wire === null)) {
-      return acr_h3__drainUntil(c, sid, deadline);
-    } else {
-      return sym("malformed");
+      acr_h3__drainUntil(c, sid, ((deadline === 0n) ? al_wrap((sysTimeNs() + 30000000000n)) : deadline));
     }
+    return null;
   } else {
     const resp = handler(req);
     const head_2 = al_equal(acr_h3__h3requestMethod(req), "HEAD");
+    const encBlk = (al_truthy(qpackOn) ? acr_h3__qpackRpcEncOpt(owner, sid, acr_h3__responseFields(resp)) : null);
+    const encOk = (al_bool((!al_truthy(qpackOn))) || al_bool((!(encBlk === null))));
     const out = (
       al_truthy(qpackOn)
-        ? acr_h3__responseWireBlk(resp, head_2, acr_h3__qpackRpcEnc(owner, sid, acr_h3__responseFields(resp)))
+        ? acr_h3__responseWireBlk(resp, head_2, ((encBlk === null) ? acr_h3__qpackEncodeFieldSection(acr_h3__responseFields(resp)) : encBlk))
         : acr_h3__responseWire(resp, head_2)
     );
     q.quicStreamSendAsync(c, sid, out, true);
-    return sym("served");
+    return (
+      al_truthy(fast)
+        ? (
+          al_truthy(encOk)
+            ? (al_bool((acr_h3__h3responseStatus(resp) < 500n)) && al_bool((al_len(out) <= 16384n)))
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/**
+ * Wait for the connection actor's pool verdict after H3WkDone, draining any stray messages left
+ * behind by the handler or late RPC replies so the next request sees a clean mailbox.
+ */
+// local
+/** @param {Pid<AcrH3__H3Ctl>} owner @param {bigint} deadlineNs @param {bigint} remMs @caps (!io !actors) @returns {boolean} */
+function acr_h3__workerVerdict(owner, deadlineNs, remMs) {
+  if ((remMs <= 0n)) {
+    return null;
+  } else {
+    const __xar_msg = recvTimeout(remMs); // recv-match
+    if (__xar_msg === null) {
+      return null;
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrH3__H3WkPooled")) {
+        return true;
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrH3__H3WkStop")) {
+        return null;
+      }
+      if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+        const p = head(tail(__xar_m));
+        if (al_equal(p, owner)) {
+          return null;
+        }
+      }
+      return acr_h3__workerVerdict(owner, deadlineNs, al_wrap(al_div(al_wrap((deadlineNs - sysTimeNs())), 1000000n)));
+    }
+  }
+}
+
+/**
+ * Pooled per-connection HTTP/3 request worker: serves small requests repeatedly without per-stream spawn/monitor.
+ * Waits for the owner's pool verdict after each reusable request to drain stray mailbox messages before reuse.
+ */
+// local
+/** @param {q.Quicconn} c @param {Pid<AcrH3__H3Ctl>} owner @param {((a0: AcrH3__H3Request) => AcrH3__H3Response)} handler @caps (!io !actors !e) @returns {string} */
+function acr_h3__requestWorkerLoop(c, owner, handler) {
+  const __xar_msg = recv(); // recv-match
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrH3__H3WkRun")) {
+    const sid = __xar_msg.sid;
+    const qon = __xar_msg.qon;
+    const init = __xar_msg.init;
+    const fin = __xar_msg.initFin;
+    const reuse = acr_h3__requestActor(c, sid, owner, handler, qon, init, fin);
+    const me = self();
+    send(owner, AcrH3__H3WkDone(me, sid, reuse));
+    if ((al_truthy(reuse) &&
+      al_truthy(acr_h3__workerVerdict(owner, al_wrap((sysTimeNs() + 10000000000n)), 10000n)))) {
+      return acr_h3__requestWorkerLoop(c, owner, handler);
+    } else {
+      return sym("retired");
+    }
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrH3__H3WkStop")) {
+    return sym("stopped");
+  }
+  if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+    const p = head(tail(__xar_msg));
+    if (al_equal(p, owner)) {
+      return sym("orphaned");
+    }
+  }
+  return acr_h3__requestWorkerLoop(c, owner, handler);
+}
+
+/** Send H3WkStop to every idle worker in ws. */
+// local
+/** @param {readonly Pid<AcrH3__H3WkCmd>[]} ws @caps !actors @returns {boolean} */
+function acr_h3__stopIdleWorkers(ws) {
+  if ((ws === null)) {
+    return true;
+  } else {
+    send(head(ws), AcrH3__H3WkStop());
+    return acr_h3__stopIdleWorkers(tail(ws));
+  }
+}
+
+/** Remove worker p from an idle worker list. */
+// local
+/** @param {readonly Pid<AcrH3__H3WkCmd>[]} ws @param {Pid<AcrH3__H3WkCmd>} p @param {readonly Pid<AcrH3__H3WkCmd>[]} acc @returns {readonly Pid<AcrH3__H3WkCmd>[]} */
+function acr_h3__dropIdleWorker(ws, p, acc) {
+  if ((ws === null)) {
+    return reverse(acc);
+  } else if (al_equal(head(ws), p)) {
+    return acr_h3__dropIdleWorker(tail(ws), p, acc);
+  } else {
+    return acr_h3__dropIdleWorker(tail(ws), p, cons(head(ws), acc));
   }
 }
 
@@ -2306,7 +2432,7 @@ function acr_h3__budgetDrop(b, p) {
 
 /** Remove one entry from a request tracking map if present. */
 // local
-/** @param {ReadonlyMap<Pid<AcrH3__H3Ctl>, bigint>} active @param {Pid<AcrH3__H3Ctl>} p @returns {ReadonlyMap<Pid<AcrH3__H3Ctl>, bigint>} */
+/** @param {ReadonlyMap<Pid<AcrH3__H3WkCmd>, bigint>} active @param {Pid<AcrH3__H3WkCmd>} p @returns {ReadonlyMap<Pid<AcrH3__H3WkCmd>, bigint>} */
 function acr_h3__untrack(active, p) {
   if (active.has(p)) {
     return mapDel(active, p);
@@ -2320,7 +2446,7 @@ function acr_h3__untrack(active, p) {
  * being answered so uploads already in flight can complete during the drain.
  */
 // local
-/** @param {q.Quicconn} c @param {ReadonlyMap<Pid<AcrH3__H3Ctl>, bigint>} active @param {bigint} deadline @param {AcrH3__H3Budget} bud @caps (!io !actors) @returns {boolean} */
+/** @param {q.Quicconn} c @param {ReadonlyMap<Pid<AcrH3__H3WkCmd>, bigint>} active @param {bigint} deadline @param {AcrH3__H3Budget} bud @caps (!io !actors) @returns {boolean} */
 function acr_h3__connDrain(c, active, deadline, bud) {
   if (((al_len(mapKeys(active)) === 0n) || (sysTimeNs() >= deadline))) {
     return q.quicClose(c, 256n, "server shutdown");
@@ -2330,6 +2456,14 @@ function acr_h3__connDrain(c, active, deadline, bud) {
       return acr_h3__connDrain(c, active, deadline, bud);
     } else {
       const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3WkDone")) {
+        const w = __xar_m.w;
+        const reuse = __xar_m.reuse;
+        if (al_truthy(reuse)) {
+          send(w, AcrH3__H3WkStop());
+        }
+        return acr_h3__connDrain(c, acr_h3__untrack(active, w), deadline, bud);
+      }
       if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
         const p = head(tail(__xar_m));
         return acr_h3__connDrain(c, acr_h3__untrack(active, p), deadline, acr_h3__budgetDrop(bud, p));
@@ -2350,51 +2484,88 @@ function acr_h3__connDrain(c, active, deadline, bud) {
 }
 
 /**
- * Per-connection server actor: control stream, request dispatch, critical unidirectional stream
+ * Per-connection server actor: control stream, pooled request worker dispatch, critical unidirectional stream
  * registration, QPACK dynamic table encoder/decoder streams, request-body budget, and graceful GOAWAY.
  */
 // local
-/** @param {q.Quicconn} c @param {((a0: AcrH3__H3Request) => AcrH3__H3Response)} handler @param {bigint} ctlSid @param {bigint} tag @param {ReadonlyMap<Pid<AcrH3__H3Ctl>, bigint>} active @param {bigint} maxBidi @param {readonly bigint[]} claimed @param {AcrH3__H3Budget} bud @param {AcrH3__H3QpackCtx} qctx @caps (!io !actors !e) @returns {string} */
-function acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, qctx) {
+/** @param {q.Quicconn} c @param {((a0: AcrH3__H3Request) => AcrH3__H3Response)} handler @param {bigint} ctlSid @param {bigint} tag @param {ReadonlyMap<Pid<AcrH3__H3WkCmd>, bigint>} active @param {readonly Pid<AcrH3__H3WkCmd>[]} idle @param {bigint} maxBidi @param {readonly bigint[]} claimed @param {AcrH3__H3Budget} bud @param {AcrH3__H3QpackCtx} qctx @caps (!io !actors !e) @returns {string} */
+function acr_h3__serverConn(c, handler, ctlSid, tag, active, idle, maxBidi, claimed, bud, qctx) {
   const __xar_msg = recvTimeout(60000n); // recv-match
   if (__xar_msg === null) {
-    return acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, qctx);
+    return acr_h3__serverConn(c, handler, ctlSid, tag, active, idle, maxBidi, claimed, bud, qctx);
   } else {
     const __xar_m = __xar_msg[1];
     if (false) {
       if ((tg === tag)) {
         if ((sid >= 0n)) {
           const me = self();
-          const qon = al_bool((acr_h3__h3qpackctxLocalCap(qctx) > 0n));
-          const p = (
-            ((sid & 2n) === 2n)
-              ? spawn(
-                (() => {
-                  return acr_h3__uniStream(c, sid, me, "", null);
-                }),
-                null
-              )
-              : spawn(
-                (() => {
-                  return acr_h3__requestActor(c, sid, me, handler, qon, init, fin);
-                }),
-                null
-              )
-          );
-          const ntag = sysTimeNs();
-          monitor(p);
-          q.quicAcceptStreamDataAsync(c, ntag, 1000n);
-          return acr_h3__serverConn(c, handler, ctlSid, ntag, (((sid & 2n) === 2n) ? active : mapPut(active, p, sid)), (((sid & 2n) === 2n) ? maxBidi : ((sid > maxBidi) ? sid : maxBidi)), claimed, bud, qctx);
+          const ntag = al_wrap((tag + 1n));
+          const _acc = q.quicAcceptStreamDataAsync(c, ntag, 1000n);
+          if (((sid & 2n) === 2n)) {
+            const up = spawn(
+              (() => {
+                return acr_h3__uniStream(c, sid, me, "", null);
+              }),
+              null
+            );
+            monitor(up);
+            return acr_h3__serverConn(c, handler, ctlSid, ntag, active, idle, maxBidi, claimed, bud, qctx);
+          } else {
+            const qon = al_bool((acr_h3__h3qpackctxLocalCap(qctx) > 0n));
+            const haveIdle = al_bool((!(idle === null)));
+            const w = (
+              al_truthy(haveIdle)
+                ? head(idle)
+                : (() => {
+                  const nw = spawn(
+                    (() => {
+                      monitor(me);
+                      return acr_h3__requestWorkerLoop(c, me, handler);
+                    }),
+                    null
+                  );
+                  monitor(nw);
+                  return nw;
+                })()
+            );
+            const idle1 = (al_truthy(haveIdle) ? tail(idle) : idle);
+            send(w, AcrH3__H3WkRun(sid, qon, init, fin));
+            return acr_h3__serverConn(c, handler, ctlSid, ntag, mapPut(active, w, sid), idle1, ((sid > maxBidi) ? sid : maxBidi), claimed, bud, qctx);
+          }
         } else {
           if ((!al_truthy(acr_h3__connOpen(c)))) {
+            acr_h3__stopIdleWorkers(idle);
             return sym("closed");
           } else {
-            const ntag = sysTimeNs();
+            const ntag = al_wrap((tag + 1n));
             q.quicAcceptStreamDataAsync(c, ntag, 1000n);
-            return acr_h3__serverConn(c, handler, ctlSid, ntag, active, maxBidi, claimed, bud, qctx);
+            return acr_h3__serverConn(c, handler, ctlSid, ntag, active, idle, maxBidi, claimed, bud, qctx);
           }
         }
       }
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3WkDone")) {
+      const w = __xar_m.w;
+      const sid = __xar_m.sid;
+      const reuse = __xar_m.reuse;
+      const qctx2 = (
+        (acr_h3__h3qpackctxBlocked(qctx) === null)
+          ? qctx
+          : (() => {
+            const r = acr_h3__dropBlockedSid(acr_h3__h3qpackctxBlocked(qctx), sid, null, null);
+            if (al_truthy(tail(r))) {
+              return acr_h3__h3QpackCancelSid(c, qctx, sid);
+            } else {
+              return qctx;
+            }
+          })()
+      );
+      const poolOk = (al_truthy(reuse) ? al_bool((al_len(idle) < 32n)) : null);
+      const idle1 = (al_truthy(poolOk) ? cons(w, idle) : idle);
+      if (al_truthy(reuse)) {
+        send(w, (al_truthy(poolOk) ? AcrH3__H3WkPooled() : AcrH3__H3WkStop()));
+      }
+      return acr_h3__serverConn(c, handler, ctlSid, tag, acr_h3__untrack(active, w), idle1, maxBidi, claimed, bud, qctx2);
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3Claim")) {
       const reply = __xar_m.reply;
@@ -2402,38 +2573,38 @@ function acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, b
       const ty = __xar_m.ty;
       const code = acr_h3__h3UniCheck(claimed, ty);
       send(reply, AcrH3__H3Ok(rtag, code));
-      return acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, ((code === 0n) ? cons(ty, claimed) : claimed), bud, qctx);
+      return acr_h3__serverConn(c, handler, ctlSid, tag, active, idle, maxBidi, ((code === 0n) ? cons(ty, claimed) : claimed), bud, qctx);
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3PeerSettings")) {
       const pcap = __xar_m.qcap;
       const pblk = __xar_m.qblocked;
-      return acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, acr_h3__h3QpackOnSettings(c, qctx, pcap, pblk));
+      return acr_h3__serverConn(c, handler, ctlSid, tag, active, idle, maxBidi, claimed, bud, acr_h3__h3QpackOnSettings(c, qctx, pcap, pblk));
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3QpackEncBytes")) {
       const chunk = __xar_m.data;
-      return acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, acr_h3__h3QpackOnEnc(c, qctx, chunk));
+      return acr_h3__serverConn(c, handler, ctlSid, tag, active, idle, maxBidi, claimed, bud, acr_h3__h3QpackOnEnc(c, qctx, chunk));
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3QpackDecBytes")) {
       const chunk = __xar_m.data;
-      return acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, acr_h3__h3QpackOnDec(c, qctx, chunk));
+      return acr_h3__serverConn(c, handler, ctlSid, tag, active, idle, maxBidi, claimed, bud, acr_h3__h3QpackOnDec(c, qctx, chunk));
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3QpackEncReq")) {
       const reply = __xar_m.reply;
       const rtag = __xar_m.tag;
       const sid = __xar_m.sid;
       const fields = __xar_m.fields;
-      return acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, acr_h3__h3QpackDoEnc(c, qctx, reply, rtag, sid, fields));
+      return acr_h3__serverConn(c, handler, ctlSid, tag, active, idle, maxBidi, claimed, bud, acr_h3__h3QpackDoEnc(c, qctx, reply, rtag, sid, fields));
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3QpackDecReq")) {
       const reply = __xar_m.reply;
       const rtag = __xar_m.tag;
       const sid = __xar_m.sid;
       const blk = __xar_m.blk;
-      return acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, acr_h3__h3QpackDoDec(c, qctx, reply, rtag, sid, blk));
+      return acr_h3__serverConn(c, handler, ctlSid, tag, active, idle, maxBidi, claimed, bud, acr_h3__h3QpackDoDec(c, qctx, reply, rtag, sid, blk));
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3QpackCancel")) {
       const sid = __xar_m.sid;
-      return acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, acr_h3__h3QpackCancelSid(c, qctx, sid));
+      return acr_h3__serverConn(c, handler, ctlSid, tag, active, idle, maxBidi, claimed, bud, acr_h3__h3QpackCancelSid(c, qctx, sid));
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3Charge")) {
       const reply = __xar_m.reply;
@@ -2443,7 +2614,7 @@ function acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, b
       if ((n > 0n)) {
         send(reply, AcrH3__H3Ok(rtag, head(r)));
       }
-      return acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, tail(r), qctx);
+      return acr_h3__serverConn(c, handler, ctlSid, tag, active, idle, maxBidi, claimed, tail(r), qctx);
     }
     if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
       const p = head(tail(__xar_m));
@@ -2468,12 +2639,13 @@ function acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, b
           })()
           : qctx
       );
-      return acr_h3__serverConn(c, handler, ctlSid, tag, acr_h3__untrack(active, p), maxBidi, claimed, acr_h3__budgetDrop(bud, p), qctx2);
+      return acr_h3__serverConn(c, handler, ctlSid, tag, acr_h3__untrack(active, p), acr_h3__dropIdleWorker(idle, p, null), maxBidi, claimed, acr_h3__budgetDrop(bud, p), qctx2);
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3Stop")) {
       const reply = __xar_m.reply;
       const rtag = __xar_m.tag;
       const goaway = ((maxBidi < 0n) ? 0n : al_wrap((maxBidi + 4n)));
+      acr_h3__stopIdleWorkers(idle);
       q.quicStreamSend(c, ctlSid, acr_h3__h3EncodeFrame(AcrH3__H3Goaway(goaway)), null);
       acr_h3__connDrain(c, active, al_wrap((sysTimeNs() + 5000000000n)), bud);
       send(reply, AcrH3__H3Ok(rtag, goaway));
@@ -2486,13 +2658,14 @@ function acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, b
       const goaway = ((maxBidi < 0n) ? 0n : al_wrap((maxBidi + 4n)));
       const rem = al_wrap((dlNs - net.acrMonotonicNs()));
       const span = ((rem <= 0n) ? 0n : ((rem < 5000000000n) ? rem : 5000000000n));
+      acr_h3__stopIdleWorkers(idle);
       q.quicStreamSend(c, ctlSid, acr_h3__h3EncodeFrame(AcrH3__H3Goaway(goaway)), null);
       acr_h3__connDrain(c, active, al_wrap((sysTimeNs() + span)), bud);
       send(reply, AcrH3__H3Ok(rtag, goaway));
       return sym("stopped");
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3GoawaySeen")) {
-      return acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, qctx);
+      return acr_h3__serverConn(c, handler, ctlSid, tag, active, idle, maxBidi, claimed, bud, qctx);
     }
     return null;
   }
@@ -2503,7 +2676,7 @@ function acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, b
 /** @param {q.Quicconn} c @param {((a0: AcrH3__H3Request) => AcrH3__H3Response)} handler @param {bigint} cap @param {bigint} qcap @param {bigint} qblk @caps (!io !actors !e) @returns {string} */
 function acr_h3__serverConnStart(c, handler, cap, qcap, qblk) {
   const ctl = q.quicOpenStream(c, null);
-  const tag = sysTimeNs();
+  const tag = 1n;
   if ((ctl < 0n)) {
     q.quicClose(c, 259n, "cannot open control stream");
     return sym("error");
@@ -2511,7 +2684,7 @@ function acr_h3__serverConnStart(c, handler, cap, qcap, qblk) {
     const qs = acr_h3__openQpackStreams(c, qcap);
     q.quicStreamSend(c, ctl, acr_h3__controlPreface(qcap, qblk), null);
     q.quicAcceptStreamDataAsync(c, tag, 1000n);
-    return acr_h3__serverConn(c, handler, ctl, tag, new Map(), -1n, null, acr_h3__makeH3budget(cap, 0n, new Map()), acr_h3__h3QpackNew(qcap, qblk, head(qs), tail(qs)));
+    return acr_h3__serverConn(c, handler, ctl, tag, new Map(), null, -1n, null, acr_h3__makeH3budget(cap, 0n, new Map()), acr_h3__h3QpackNew(qcap, qblk, head(qs), tail(qs)));
   }
 }
 

@@ -1352,7 +1352,7 @@ pub mod acr_h3_qpack {
         dec_stream_loop(tbl, buf, 0)
     }
 
-    /// Fast-path static QPACK encoding for common HTTP/3 headers (zero vector allocation).
+    /// Fast-path static QPACK encoding for common HTTP/3 headers (zero static-table linear scan).
     // local
     fn enc_field_fast(name: String, value: String) -> String {
         if ((name == ":method") && (value == "GET")) {
@@ -1374,6 +1374,20 @@ pub mod acr_h3_qpack {
                 bytes_byte(196)
             } else {
                 concat(bytes_byte(84), qpack_encode_str(0, 7, value, None, None))
+            }
+        } else if ((name == "x-content-type-options") && (value == "nosniff")) {
+            bytes_byte(253)
+        } else if (name == "content-type") {
+            if (value == "application/json") {
+                bytes_byte(238)
+            } else if (value == "text/html; charset=utf-8") {
+                bytes_byte(244)
+            } else if (value == "text/plain") {
+                bytes_byte(245)
+            } else if ((value == "application/json; charset=utf-8") || (value == "text/plain; charset=utf-8")) {
+                concat(bytes_byte(95), bytes_byte(29), qpack_encode_str(0, 7, value, None, None))
+            } else {
+                ""
             }
         } else {
             ""
