@@ -904,7 +904,8 @@
     -> (r/Result i32-vec str)
     (rtree-query-box tree x y x y lim))
 
-  ;; Scale-safe exact Euclidean distance from point (qx, qy) to closed box [x0, y0, x1, y1] (inline).
+  ;; Euclidean distance from point (qx, qy) to closed box [x0, y0, x1, y1] as one monotone formula (inline):
+  ;; exact power-of-two scaling keeps tiny gaps normal, so a node never sorts after a box it contains.
   (defmacro box-point-dist (qx qy x0 y0 x1 y1)
     `(let* ((qx# ,qx) (qy# ,qy) (x0# ,x0) (y0# ,y0) (x1# ,x1) (y1# ,y1)
             (dx# (cond ((f64< qx# x0#) (f64- x0# qx#)) ((f64> qx# x1#) (f64- qx# x1#)) (t 0.0)))
@@ -913,8 +914,10 @@
             (b# (f64-min dx# dy#)))
        (cond
          ((f64= b# 0.0) a#)
-         ((and (f64> a# 1.0e-140) (f64< a# 1.0e140)) (f64sqrt (f64+ (f64* a# a#) (f64* b# b#))))
-         (t (let ((r# (f64/ b# a#))) (f64* a# (f64sqrt (f64+ 1.0 (f64* r# r#)))))))))
+         ((f64< a# 3.8725919148493183e-121)
+          (let ((u# (f64* a# 4.149515568880993e180)) (v# (f64* b# 4.149515568880993e180)))
+            (f64* (f64sqrt (f64+ (f64* u# u#) (f64* v# v#))) 2.409919865102884e-181)))
+         (t (f64sqrt (f64+ (f64* a# a#) (f64* b# b#)))))))
 
   ;; Heap priority order: smaller distance first, then smaller tag (nodes < 0 before items >= 0) (inline).
   (defmacro fheap-less? (da ta db tb)
