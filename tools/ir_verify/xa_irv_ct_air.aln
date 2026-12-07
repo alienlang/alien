@@ -1666,7 +1666,8 @@
 ;;; ---------------------------------------------------------------------------
 
 ;; Bind block parameters of bname to the edge arguments and mark the block reached (skipped while an argument is
-;; not yet computed).
+;; not yet computed). A branch fact about a target parameter (a loop header testing its own parameter) describes the
+;; value being replaced, so it is dropped: only xct-param-nn, judged on the outgoing argument, reaches the parameter.
 (def xct-edge ((c xai-cfg-map) (bname str) (argforms list) (extra list)) -> xai-cfg-map
   (let ((b (get (at (get c "pf") 3) bname))
         (avs (xct-opnds c argforms)))
@@ -1679,7 +1680,8 @@
        (let* ((ps (xav-list-fold (lambda ((acc xct-amap) p) -> xct-amap (put acc p t)) (map) (at b 1)))
               (cx (put c "facts" (xav-list-fold (lambda ((acc xct-amap) n) -> xct-amap (put acc n t)) (get c "facts") extra)))
               (nn (xct-param-nn cx (at b 1) argforms avs nil))
-              (c1 (xct-bind-params (xct-edge-facts c bname (append extra nn) ps) (at b 1) avs))
+              (ex (xav-list-fold (lambda ((acc list) (k str)) -> list (if (xct-fact-redef-p ps k) acc (cons k acc))) nil extra))
+              (c1 (xct-bind-params (xct-edge-facts c bname (append ex nn) ps) (at b 1) avs))
               (reach (get c1 "reach")))
          (if (has reach bname) c1 (put (put c1 "reach" (put reach bname t)) "chg" t)))))))
 
