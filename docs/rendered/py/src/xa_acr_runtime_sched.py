@@ -6845,7 +6845,11 @@ def xa_acr_rt_sched_dimg_store():
                     ],
                     [
                         sym("if"),
-                        [sym("!="), sym("q"), 0],
+                        [
+                            sym("and"),
+                            [sym("!="), sym("q"), 0],
+                            [sym("=="), [sym("shr"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("blk")], 56], 40], 0]
+                        ],
                         [
                             sym("call-void"),
                             "rt_acr_dimg_learn",
