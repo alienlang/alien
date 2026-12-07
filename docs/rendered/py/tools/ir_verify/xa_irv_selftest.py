@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 78 fns, 0 structs | 23 effectful]
+# [Alien pure view (python) | 79 fns, 0 structs | 23 effectful]
 # effects: spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -4893,6 +4893,13 @@ def xav_air_arena_hnd_path() -> str:
 def xav_air_tcclo_path() -> str:
     return "tests/regress/r16_air_tailcall_unboxed_clo.aln"
 
+# Regression source shared with the runtime corpus: fixnum products of a by-construction fixnum (word loads, byte
+# reads, packed-vector reads, shifts) and a fact-trusted fixnum, live across every slow-path safepoint (the cold
+# BigInt calls of inline `bytes-u64-at`/`bytes-i64-at`, allocation, BigInt overflow, f64 boxes, user calls), must
+# stay R1-clean at -O1, M4b and -O2: the lowering keeps the factor with a visible tag witness tagged.
+def xav_air_slowfx_path() -> str:
+    return "tests/regress/r16_air_gcroot_r1_slowpath.aln"
+
 # Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression.
 def xav_air_self_test_targets() -> XaiStrPairList:
     return [
@@ -5363,7 +5370,8 @@ def xav_air_reg3_tags() -> XaiStrList:
         "reg_bits",
         "reg_cr_loop",
         "reg_arena_hnd",
-        "reg_tcclo"
+        "reg_tcclo",
+        "reg_slowfx"
     ]
 
 # Collect all positive AIR regression sources (xav-air-reg3-tags, then reg_gql and reg_tailfall) into the totals.
@@ -5860,6 +5868,9 @@ def xav_run_self_test(comp: str, td: str, verbose, jobs: int):
         [sym("air"), "air:reg_tcclo:air", xav_air_tcclo_path(), "reg_tcclo_air", None],
         [sym("air"), "air:reg_tcclo:m4b", xav_air_tcclo_path(), "reg_tcclo_m4b", True],
         [sym("air-o2"), "air:reg_tcclo:o2", xav_air_tcclo_path(), "reg_tcclo_air_o2"],
+        [sym("air"), "air:reg_slowfx:air", xav_air_slowfx_path(), "reg_slowfx_air", None],
+        [sym("air"), "air:reg_slowfx:m4b", xav_air_slowfx_path(), "reg_slowfx_m4b", True],
+        [sym("air-o2"), "air:reg_slowfx:o2", xav_air_slowfx_path(), "reg_slowfx_air_o2"],
         [sym("air"), "air:funcall_mv:air", xav_air_funcall_mv_path(), "funcall_mv_air", None],
         [sym("air"), "air:funcall_mv:m4b", xav_air_funcall_mv_path(), "funcall_mv_m4b", True],
         [sym("air-o2"), "air:funcall_mv:o2", xav_air_funcall_mv_path(), "funcall_mv_air_o2"],

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 78 fns, 0 structs | 23 effectful]
+// [Alien pure view (go) | 79 fns, 0 structs | 23 effectful]
 // effects: spawn=1
 package alien
 
@@ -4617,6 +4617,14 @@ func xavAirTccloPath() string {
 	return "tests/regress/r16_air_tailcall_unboxed_clo.aln"
 }
 
+// Regression source shared with the runtime corpus: fixnum products of a by-construction fixnum (word loads, byte
+// reads, packed-vector reads, shifts) and a fact-trusted fixnum, live across every slow-path safepoint (the cold
+// BigInt calls of inline `bytes-u64-at`/`bytes-i64-at`, allocation, BigInt overflow, f64 boxes, user calls), must
+// stay R1-clean at -O1, M4b and -O2: the lowering keeps the factor with a visible tag witness tagged.
+func xavAirSlowfxPath() string {
+	return "tests/regress/r16_air_gcroot_r1_slowpath.aln"
+}
+
 // Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression.
 func xavAirSelfTestTargets() XaiStrPairList {
 	return []any{
@@ -5218,6 +5226,7 @@ func xavAirReg3Tags() XaiStrList {
 		"reg_cr_loop",
 		"reg_arena_hnd",
 		"reg_tcclo",
+		"reg_slowfx",
 	}
 }
 
@@ -5772,6 +5781,9 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 		[]any{alSym("air"), "air:reg_tcclo:air", xavAirTccloPath(), "reg_tcclo_air", nil},
 		[]any{alSym("air"), "air:reg_tcclo:m4b", xavAirTccloPath(), "reg_tcclo_m4b", true},
 		[]any{alSym("air-o2"), "air:reg_tcclo:o2", xavAirTccloPath(), "reg_tcclo_air_o2"},
+		[]any{alSym("air"), "air:reg_slowfx:air", xavAirSlowfxPath(), "reg_slowfx_air", nil},
+		[]any{alSym("air"), "air:reg_slowfx:m4b", xavAirSlowfxPath(), "reg_slowfx_m4b", true},
+		[]any{alSym("air-o2"), "air:reg_slowfx:o2", xavAirSlowfxPath(), "reg_slowfx_air_o2"},
 		[]any{alSym("air"), "air:funcall_mv:air", xavAirFuncallMvPath(), "funcall_mv_air", nil},
 		[]any{alSym("air"), "air:funcall_mv:m4b", xavAirFuncallMvPath(), "funcall_mv_m4b", true},
 		[]any{alSym("air-o2"), "air:funcall_mv:o2", xavAirFuncallMvPath(), "funcall_mv_air_o2"},

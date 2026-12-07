@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 78 fns, 0 structs | 23 effectful]
+// [Alien pure view (rust) | 79 fns, 0 structs | 23 effectful]
 // effects: spawn=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -4987,6 +4987,14 @@ pub fn xav_air_tcclo_path() -> String {
     "tests/regress/r16_air_tailcall_unboxed_clo.aln"
 }
 
+/// Regression source shared with the runtime corpus: fixnum products of a by-construction fixnum (word loads, byte
+/// reads, packed-vector reads, shifts) and a fact-trusted fixnum, live across every slow-path safepoint (the cold
+/// BigInt calls of inline `bytes-u64-at`/`bytes-i64-at`, allocation, BigInt overflow, f64 boxes, user calls), must
+/// stay R1-clean at -O1, M4b and -O2: the lowering keeps the factor with a visible tag witness tagged.
+pub fn xav_air_slowfx_path() -> String {
+    "tests/regress/r16_air_gcroot_r1_slowpath.aln"
+}
+
 /// Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression.
 pub fn xav_air_self_test_targets() -> XaiStrPairList {
     vec![
@@ -5555,7 +5563,8 @@ pub fn xav_air_reg3_tags() -> XaiStrList {
         "reg_bits",
         "reg_cr_loop",
         "reg_arena_hnd",
-        "reg_tcclo"
+        "reg_tcclo",
+        "reg_slowfx"
     ]
 }
 
@@ -6105,6 +6114,9 @@ pub fn xav_run_self_test(comp: String, td: String, verbose: Val, jobs: i64) -> V
         vec![sym("air"), "air:reg_tcclo:air", xav_air_tcclo_path(), "reg_tcclo_air", None],
         vec![sym("air"), "air:reg_tcclo:m4b", xav_air_tcclo_path(), "reg_tcclo_m4b", true],
         vec![sym("air-o2"), "air:reg_tcclo:o2", xav_air_tcclo_path(), "reg_tcclo_air_o2"],
+        vec![sym("air"), "air:reg_slowfx:air", xav_air_slowfx_path(), "reg_slowfx_air", None],
+        vec![sym("air"), "air:reg_slowfx:m4b", xav_air_slowfx_path(), "reg_slowfx_m4b", true],
+        vec![sym("air-o2"), "air:reg_slowfx:o2", xav_air_slowfx_path(), "reg_slowfx_air_o2"],
         vec![sym("air"), "air:funcall_mv:air", xav_air_funcall_mv_path(), "funcall_mv_air", None],
         vec![sym("air"), "air:funcall_mv:m4b", xav_air_funcall_mv_path(), "funcall_mv_m4b", true],
         vec![sym("air-o2"), "air:funcall_mv:o2", xav_air_funcall_mv_path(), "funcall_mv_air_o2"],

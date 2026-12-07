@@ -3813,8 +3813,10 @@ func xaBeA64PostPeep(ir any, callUseM any, singleRetP any) any {
 	}
 }
 
-// MIR build plus allocation `(air-fn mir-res ra-res)` with optional NHR non-safepoint map and AArch64 IPRA leaf clobbers.
-func xaBeA64RaRematNhrIpra(airFn0 any, fastRaP any, checkP any, target any, fnLblMap any, nhrM any, ipraM any) any {
+// MIR build plus allocation `(air-fn mir-res ra-res)` with optional NHR non-safepoint map and AArch64 IPRA leaf clobbers,
+// after the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
+func xaBeA64RaRematNhrIpra(airFn00 any, fastRaP any, checkP any, target any, fnLblMap any, nhrM any, ipraM any) any {
+	airFn0 := xaAirLR1wFn(airFn00)
 	airFn := func() any { if alTruthy(fastRaP) { return airFn0 }; return xaAirRaRematPresplit(airFn0, target) }()
 	mir0 := xaBeA64IpraApply(xaBeA64BuildMirWithScanNhr(airFn, target, fnLblMap, nhrM), airFn, ipraM)
 	ra0 := func() any { if alTruthy(fastRaP) { return xaAirRaAllocateFastOpts(nth(0, mir0), target, checkP) }; return xaAirRaAllocateOpts(nth(0, mir0), target, checkP) }()

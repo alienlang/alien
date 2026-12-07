@@ -3580,8 +3580,10 @@ pub fn xa_be_x64_ra_remat(air_fn0: Val, fast_ra_p: Val, check_p: Val, target: Va
     xa_be_x64_ra_remat_ipra(air_fn0, fast_ra_p, check_p, target, nogc_fns, None)
 }
 
-/// xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask).
-pub fn xa_be_x64_ra_remat_ipra(air_fn0: Val, fast_ra_p: Val, check_p: Val, target: Val, nogc_fns: Val, ipra_m: Val) -> Val {
+/// xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask). The
+/// function's product tags are legalized for GC-root rule R1 first (xa-air-l-r1w-fn).
+pub fn xa_be_x64_ra_remat_ipra(air_fn00: Val, fast_ra_p: Val, check_p: Val, target: Val, nogc_fns: Val, ipra_m: Val) -> Val {
+    let air_fn0 = xa_air_l_r1w_fn(air_fn00);
     let air_fn = (if al_truthy(&(fast_ra_p)) { air_fn0 } else { xa_air_ra_remat_presplit(air_fn0, target) });
     let mir0 = xa_be_x64_ipra_apply(xa_be_x64_build_mir_nogc(air_fn, target, nogc_fns), air_fn, ipra_m);
     let ra0 = if al_truthy(&(fast_ra_p)) {

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 78 fns, 0 structs | 23 effectful]
+// [Alien pure view (js) | 79 fns, 0 structs | 23 effectful]
 // effects: spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -5033,6 +5033,17 @@ function xavAirTccloPath() {
   return "tests/regress/r16_air_tailcall_unboxed_clo.aln";
 }
 
+/**
+ * Regression source shared with the runtime corpus: fixnum products of a by-construction fixnum (word loads, byte
+ * reads, packed-vector reads, shifts) and a fact-trusted fixnum, live across every slow-path safepoint (the cold
+ * BigInt calls of inline `bytes-u64-at`/`bytes-i64-at`, allocation, BigInt overflow, f64 boxes, user calls), must
+ * stay R1-clean at -O1, M4b and -O2: the lowering keeps the factor with a visible tag witness tagged.
+ */
+/** @returns {string} */
+function xavAirSlowfxPath() {
+  return "tests/regress/r16_air_gcroot_r1_slowpath.aln";
+}
+
 /** Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression. */
 /** @returns {XaiStrPairList} */
 function xavAirSelfTestTargets() {
@@ -5624,7 +5635,8 @@ function xavAirReg3Tags() {
     "reg_bits",
     "reg_cr_loop",
     "reg_arena_hnd",
-    "reg_tcclo"
+    "reg_tcclo",
+    "reg_slowfx"
   ];
 }
 
@@ -6157,6 +6169,9 @@ function xavRunSelfTest(comp, td, verbose, jobs) {
     [sym("air"), "air:reg_tcclo:air", xavAirTccloPath(), "reg_tcclo_air", null],
     [sym("air"), "air:reg_tcclo:m4b", xavAirTccloPath(), "reg_tcclo_m4b", true],
     [sym("air-o2"), "air:reg_tcclo:o2", xavAirTccloPath(), "reg_tcclo_air_o2"],
+    [sym("air"), "air:reg_slowfx:air", xavAirSlowfxPath(), "reg_slowfx_air", null],
+    [sym("air"), "air:reg_slowfx:m4b", xavAirSlowfxPath(), "reg_slowfx_m4b", true],
+    [sym("air-o2"), "air:reg_slowfx:o2", xavAirSlowfxPath(), "reg_slowfx_air_o2"],
     [sym("air"), "air:funcall_mv:air", xavAirFuncallMvPath(), "funcall_mv_air", null],
     [sym("air"), "air:funcall_mv:m4b", xavAirFuncallMvPath(), "funcall_mv_m4b", true],
     [sym("air-o2"), "air:funcall_mv:o2", xavAirFuncallMvPath(), "funcall_mv_air_o2"],
