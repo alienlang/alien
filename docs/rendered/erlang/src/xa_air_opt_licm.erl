@@ -3931,7 +3931,8 @@ xa_air_opt_l_hdr_clone_insts(Insts, I, N, Dpfx, Sm, Acc) ->
             )
     end.
 
-%% Checks if block `b-body` (with 0 params) is a 2-inst Tier-1 sandbox guard `(tc.load sandbox == 2) -> trap`.
+%% Checks if block `b-body` (with 0 params) ends with a Tier-1 sandbox guard `(tc.load sandbox == 2) -> trap`
+%% preceded only by pure trap-free scalar ops (`xa-air-opt-l-hdr-pure-insts-p`).
 % local
 xa_air_opt_l_hdr_sb_body_p(Blocks, Blkidx, BBody) ->
     case ((BBody =:= nil orelse BBody =:= []) orelse (BBody =< 0)) of
@@ -3939,15 +3940,18 @@ xa_air_opt_l_hdr_sb_body_p(Blocks, Blkidx, BBody) ->
         false ->
             Blk = al_at(Blocks, BBody),
             Insts = xa_air_blk_insts(Blk),
+            Ni = al_len(Insts),
             Term = xa_air_blk_term(Blk),
             case ((not al_null(xa_air_blk_params(Blk))) orelse
-                (not (al_len(Insts) =:= 2)) orelse
+                (Ni < 2) orelse
+                (Ni > 8) orelse
                 (Term =:= nil orelse Term =:= []) orelse
-                (not (al_str(xa_air_term_op(Term)) =:= "br"))) of
+                (not (al_str(xa_air_term_op(Term)) =:= "br")) orelse
+                (not al_truthy(xa_air_opt_l_hdr_pure_insts_p(Insts, 0, al_wrap((Ni - 2)))))) of
                 true -> nil;
                 false ->
-                    I0 = al_at(Insts, 0),
-                    I1 = al_at(Insts, 1),
+                    I0 = al_at(Insts, al_wrap((Ni - 2))),
+                    I1 = al_at(Insts, al_wrap((Ni - 1))),
                     D0s = xa_air_inst_dsts(I0),
                     D1s = xa_air_inst_dsts(I1),
                     Vsb = case ((is_list(D0s) andalso D0s =/= []) andalso al_null(al_cdr(D0s))) of

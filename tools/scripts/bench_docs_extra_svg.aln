@@ -458,7 +458,44 @@
           "Non-comment source LOC across 7 languages on mini_alien.*."
           loc-rows nil fmt-loc loc-b))))
 
-  ;; Builds both responsive Light/Dark source-size & compiled-binary panels from bench/results.json.
+  ;; Emits compact text-only VM/interpreted runtime rows below a dashed separator (no misleading native bars).
+  (def- emit-vm-runtime-rows (rows y acc)
+    (if (null rows)
+      (cons (f64+ y 6.0) acc)
+      (let* ((r (car rows))
+             (lbl (at r 0))
+             (vstr (at r 1))
+             (stacked (f64> (f64+ (f64+ (bresp/resp-est-w lbl 14.0 nil) 10.0) (bresp/resp-est-w vstr 13.5 t)) 354.0))
+             (vy (if stacked (f64+ y 17.5) y))
+             (v-el (if stacked
+                     (cat "  <text x=\"16.0\" y=\"" (fmt1 vy) "\" font-size=\"13.5\" font-weight=\"600\" fill=\""
+                          (text-muted) "\">" (xesc vstr) "</text>")
+                     (cat "  <text x=\"370.0\" y=\"" (fmt1 y) "\" text-anchor=\"end\" font-size=\"13.5\" font-weight=\"600\" fill=\""
+                          (text-muted) "\">" (xesc vstr) "</text>")))
+             (acc1 (push-lines
+                     (list
+                       (cat "  <text x=\"16.0\" y=\"" (fmt1 y) "\" font-size=\"14.0\" font-weight=\"600\" fill=\""
+                            (text-secondary) "\">" (xesc lbl) "</text>")
+                       v-el)
+                     acc)))
+        (emit-vm-runtime-rows (cdr rows) (f64+ vy 24.0) acc1))))
+
+  ;; Builds the dynamic native binary size badge comparing Alien static ELF64 against Go, Rust, and C+libc.
+  (def- build-bin-size-badge (results)
+    (let* ((al-bs (keep-some (list (let ((v (get-compile-bytes results "alien_pure"))) (if (pos-int-p v) v nil))
+                                   (let ((v (get-compile-bytes results "alien_o2"))) (if (pos-int-p v) v nil)))))
+           (max-al (if (null al-bs) nil (s/max-i64 al-bs)))
+           (c-b (get-compile-bytes results "c_o2"))
+           (vs (if (null max-al) nil
+                 (fmt-pct-vs-list max-al "smaller"
+                   (list (cons (get-compile-bytes results "go") "Go")
+                         (cons (get-compile-bytes results "rust_o") "Rust")))))
+           (c-note (if (and (pos-int-p max-al) (pos-int-p c-b) (< c-b max-al))
+                     " (only C+libc is smaller)"
+                     "")))
+      (if (null vs) nil (cat "Alien static ELF64: " vs c-note))))
+
+  ;; Builds both responsive Light/Dark source-size & standalone native binary panels from bench/results.json.
   (def- build-code-bin-panels (bench-dir results)
     (let* ((code (j/jget-map results "code" (map)))
            (go-ver (get-go-version-short results "go"))
@@ -473,8 +510,8 @@
                                  (fv (if (pos-int-p loc) (int->finite-f64-opt loc) nil))
                                  (vstr (cond
                                          ((and (pos-int-p loc) (pos-int-p tok))
-                                          (cat (s/fmt-commas loc) " LOC" mdot-sep (s/fmt-commas tok) " tok"))
-                                         ((pos-int-p loc) (cat (s/fmt-commas loc) " LOC"))
+                                          (cat (fmt-int-compact loc) " LOC" mdot-sep (fmt-int-compact tok) " tok"))
+                                         ((pos-int-p loc) (cat (fmt-int-compact loc) " LOC"))
                                          (t "n/a"))))
                             (vec (at sp 1) vstr fv (arm-color (at sp 2)) (at sp 3))))
                         (list (vec "alien" "Alien" "alien_pure" t)
@@ -484,40 +521,34 @@
                               (vec "rust" "Rust" "rust_o" nil)
                               (vec "c" "C11" "c_o2" nil)
                               (vec "go" "Go" "go" nil))))
-           (bin-specs (list
-                        (vec (bsvg/bin-arm-label results "Erlang" "erlang" "") (get-compile-bytes results "erlang") (arm-color "erlang") nil nil)
-                        (vec (bsvg/bin-arm-label results "C -O2" "c_o2" "") (get-compile-bytes results "c_o2") (arm-color "c_o2") nil nil)
-                        (vec (bsvg/bin-arm-label results "Alien -O1" "alien_pure" "") (get-compile-bytes results "alien_pure") (arm-color "alien_pure") t nil)
-                        (vec (bsvg/bin-arm-label results "Alien -O2" "alien_o2" "") (get-compile-bytes results "alien_o2") (arm-color "alien_o2") t nil)
-                        (vec (bsvg/bin-arm-label results "Go" "go" go-ver) (get-compile-bytes results "go") (arm-color "go") nil nil)
-                        (vec (bsvg/bin-arm-label results "Rust -O" "rust_o" "") (get-compile-bytes results "rust_o") (arm-color "rust_o") nil nil)
-                        (vec node-lbl nil (arm-color "node") nil "interpreted")
-                        (vec (cat "Python (" py-short ")") nil (arm-color "python") nil "interpreted")))
+           (native-specs (list
+                           (vec (bsvg/bin-arm-label results "C -O2" "c_o2" "") (get-compile-bytes results "c_o2") (arm-color "c_o2") nil)
+                           (vec (bsvg/bin-arm-label results "Alien -O1" "alien_pure" "") (get-compile-bytes results "alien_pure") (arm-color "alien_pure") t)
+                           (vec (bsvg/bin-arm-label results "Alien -O2" "alien_o2" "") (get-compile-bytes results "alien_o2") (arm-color "alien_o2") t)
+                           (vec (bsvg/bin-arm-label results "Go" "go" go-ver) (get-compile-bytes results "go") (arm-color "go") nil)
+                           (vec (bsvg/bin-arm-label results "Rust -O" "rust_o" "") (get-compile-bytes results "rust_o") (arm-color "rust_o") nil)))
            (bin-rows (lmap
                        (lambda (sp)
                          (let* ((b (at sp 1))
                                 (fv (if (pos-int-p b) (int->finite-f64-opt b) nil))
-                                (vstr (cond
-                                        ((pos-int-p b) (fmt-bytes-si b nil))
-                                        ((not (null (at sp 4))) (at sp 4))
-                                        (t "n/a"))))
+                                (vstr (if (pos-int-p b) (safe-fmt-bytes-si b nil) "n/a")))
                            (vec (at sp 0) vstr fv (at sp 2) (at sp 3))))
-                       bin-specs))
+                       native-specs))
+           (erl-b (get-compile-bytes results "erlang"))
+           (erl-vm-str (if (pos-int-p erl-b) (cat (safe-fmt-bytes-si erl-b nil) " + BEAM VM") "needs BEAM VM"))
+           (vm-rows (list
+                      (vec "Erlang" erl-vm-str nil (arm-color "erlang") nil)
+                      (vec node-lbl "needs V8 VM" nil (arm-color "node") nil)
+                      (vec (cat "Python (" py-short ")") "needs CPython VM" nil (arm-color "python") nil)))
            (a-loc (get-code-int results "alien" "loc" nil))
            (p1-b (if (pos-int-p a-loc)
-                   (cat "Alien source: "
-                        (fmt-pct-vs-list a-loc "smaller"
-                          (list (cons (get-code-int results "rust" "loc" nil) "Rust")
-                                (cons (get-code-int results "c" "loc" nil) "C")
-                                (cons (get-code-int results "go" "loc" nil) "Go"))))
+                   (let ((s (fmt-pct-vs-list a-loc "smaller"
+                              (list (cons (get-code-int results "rust" "loc" nil) "Rust")
+                                    (cons (get-code-int results "c" "loc" nil) "C")
+                                    (cons (get-code-int results "go" "loc" nil) "Go")))))
+                     (if (null s) nil (cat "Alien source: " s)))
                    nil))
-           (al-bs (keep-some (list (let ((v (get-compile-bytes results "alien_pure"))) (if (pos-int-p v) v nil))
-                                   (let ((v (get-compile-bytes results "alien_o2"))) (if (pos-int-p v) v nil)))))
-           (p2-b (if (null al-bs) nil
-                   (cat "Alien static ELF64: "
-                        (fmt-pct-vs-list (s/max-i64 al-bs) "smaller"
-                          (list (cons (get-compile-bytes results "go") "Go")
-                                (cons (get-compile-bytes results "rust_o") "Rust -O")))))))
+           (p2-b (build-bin-size-badge results)))
       (append
         (resp-custom-pair bench-dir "code-1" "Source Size (LOC & Est. Tokens)"
           "Total source LOC and estimated LLM tokens across all 7 languages."
@@ -531,19 +562,28 @@
                    (hstep (bresp/resp-emit-header "Source Size (LOC & Est. Tokens)" sub acc))
                    (rstep (emit-preformatted-rows code-rows (car hstep) win (car part) "larger than" "smaller than" (cdr hstep))))
               (bresp/resp-emit-badge p1-b (car rstep) (cdr rstep)))))
-        (resp-custom-pair bench-dir "code-2" "Compiled Binary Size (KB / MB)"
-          "Compiled static binary or bytecode sizes across compiled languages."
+        (resp-custom-pair bench-dir "code-2" "Standalone Native Binary Size"
+          "Standalone native executable sizes across compiled languages, with VM and interpreted runtimes listed below."
           (lambda (acc)
             (let* ((vis (lfilter-map
                           (lambda (r) (let ((fv (at r 2))) (if (pos-f64-p fv) (vec fv (bsvg/vis-short-label (at r 0)) (at r 4)) nil)))
                           bin-rows))
                    (win (bsvg/vis-select-window (lmap (lambda (x) (vec (at x 0) (at x 2))) vis) 354.0 nil))
                    (part (bsvg/vis-partition-rows vis win nil nil))
-                   (sub (bsvg/vis-panel-subtitle (cat "Static 0-libc ELF64 binaries" mdot-sep "Lower is better")
-                          (cdr part) "Lower is better" nil "" mdot-sep))
-                   (hstep (bresp/resp-emit-header "Compiled Binary Size (KB / MB)" sub acc))
-                   (rstep (emit-preformatted-rows bin-rows (car hstep) win (car part) "larger than" "smaller than" (cdr hstep))))
-              (bresp/resp-emit-badge p2-b (car rstep) (cdr rstep))))))))
+                   (sub (bsvg/native-bin-subtitle results (cdr part) mdot-sep))
+                   (hstep (bresp/resp-emit-header "Standalone Native Binary Size" sub acc))
+                   (rstep (emit-preformatted-rows bin-rows (car hstep) win (car part) "larger than" "smaller than" (cdr hstep)))
+                   (sy (f64- (car rstep) 8.0))
+                   (sep-acc (push-lines
+                              (list
+                                (cat "  <line x1=\"16.0\" y1=\"" (fmt1 sy) "\" x2=\"370.0\" y2=\"" (fmt1 sy)
+                                     "\" stroke=\"" (border-color) "\" stroke-width=\"1\" stroke-dasharray=\"3,2\"/>")
+                                (cat "  <text x=\"16.0\" y=\"" (fmt1 (f64+ sy 16.0))
+                                     "\" font-size=\"13.0\" font-style=\"italic\" fill=\"" (text-muted)
+                                     "\">VM / interpreted (not standalone native)</text>"))
+                              (cdr rstep)))
+                   (vstep (emit-vm-runtime-rows vm-rows (f64+ sy 37.0) sep-acc)))
+              (bresp/resp-emit-badge p2-b (car vstep) (cdr vstep))))))))
 
   ;; ===========================================================================
   ;; 5. TechEmpower HTTP + AlienDB (te-1..6) from bench/web/techempower/results.json
@@ -739,7 +779,344 @@
                     "Peak read-workload resident memory across all 6 stacks."
                     rss-rows nil fmt-mb1 rss-b)))))))))
 
-  ;; Builds all 50 remaining responsive Light/Dark benchmark panels under <assets-dir>/bench/.
+  ;; ===========================================================================
+  ;; 7. Classical + Post-Quantum Crypto (crypto-1..2) from bench/crypto/results.json
+  ;; ===========================================================================
+
+  ;; Extracts a strictly positive finite float from crypto.workloads.<wk>.<arm>, or nil.
+  (def- crypto-wl-f64 (crypto wk arm)
+    (let* ((wls (j/jget-map crypto "workloads" (map)))
+           (w (j/jget-map wls wk (map))))
+      (valid-pos-float (jget-raw w arm))))
+
+  ;; Reads a short sanitized baseline label from crypto.meta.<key> bounded to 16 chars, else default.
+  (def- crypto-meta-lbl (crypto key default)
+    (let* ((meta (j/jget-map crypto "meta" (map)))
+           (s0 (conc-safe-str (jget-raw meta key) default)))
+      (if (fx<= (utf8-char-len s0) 16) s0 default)))
+
+  ;; Formats crypto ops/s throughput compactly ("64.1k", "999", or scientific at >= 1e9).
+  (def- fmt-crypto-ops (v)
+    (cond
+      ((not (pos-f64-p v)) "n/a")
+      ((f64-ge (round-even-f64 v 0) 1.0e9) (s/trim (conc-fmt-sci v "")))
+      ((f64-ge (round-even-f64 (f64/ v 1000.0) 1) 1000.0) (cat (fmt1 (f64/ v 1000000.0)) "M"))
+      ((f64-ge (round-even-f64 v 0) 1000.0) (cat (fmt1 (f64/ v 1000.0)) "k"))
+      (t (fmt0 v))))
+
+  ;; Formats crypto MB/s throughput with commas (or scientific at >= 1e9), or "n/a".
+  (def- fmt-crypto-mbs (v)
+    (cond
+      ((not (pos-f64-p v)) "n/a")
+      ((f64-ge (round-even-f64 v 0) 1.0e9) (s/trim (conc-fmt-sci v "")))
+      (t (fmt-f64-dec v 0 t))))
+
+  ;; Emits a 386px crypto card header keeping heading at 16.5px (>= 15px mobile floor), wrapping long titles cleanly.
+  (def- emit-crypto-header (title sub acc)
+    (let* ((tlines (bresp/resp-wrap-lines title 16.5 t 354.0))
+           (t2 (not (null (cdr tlines))))
+           (acc1 (if (not t2)
+                   (cons (cat "  <text x=\"16.0\" y=\"29.0\" font-size=\"16.5\" font-weight=\"700\" fill=\""
+                              (text-primary) "\">" (xesc (car tlines)) "</text>")
+                         acc)
+                   (push-lines
+                     (list
+                       (cat "  <text x=\"16.0\" y=\"28.0\" font-size=\"16.5\" font-weight=\"700\" fill=\""
+                            (text-primary) "\">" (xesc (car tlines)) "</text>")
+                       (cat "  <text x=\"16.0\" y=\"48.5\" font-size=\"16.5\" font-weight=\"700\" fill=\""
+                            (text-primary) "\">" (xesc (cadr tlines)) "</text>"))
+                     acc)))
+           (sy1 (if t2 68.0 48.0))
+           (slines (bresp/resp-wrap-lines sub 13.5 nil 354.0)))
+      (if (null (cdr slines))
+        (cons (f64+ sy1 20.0)
+          (cons (cat "  <text x=\"16.0\" y=\"" (fmt1 sy1) "\" font-size=\"13.5\" fill=\""
+                     (text-secondary) "\">" (xesc (car slines)) "</text>")
+                acc1))
+        (let ((sy2 (f64+ sy1 17.0)))
+          (cons (f64+ sy2 20.0)
+            (push-lines
+              (list
+                (cat "  <text x=\"16.0\" y=\"" (fmt1 sy1) "\" font-size=\"13.5\" fill=\""
+                     (text-secondary) "\">" (xesc (car slines)) "</text>")
+                (cat "  <text x=\"16.0\" y=\"" (fmt1 sy2) "\" font-size=\"13.5\" fill=\""
+                     (text-secondary) "\">" (xesc (cadr slines)) "</text>"))
+              acc1))))))
+
+  ;; Emits a 3-swatch legend (Alien -O2, OpenSSL, Go) at 13.0px with dynamic spacing and auto-wrap inside 386px.
+  (def- emit-crypto-legend (y ossl-lbl go-lbl acc)
+    (let* ((w-al (f64+ 14.0 (bresp/resp-est-w "Alien -O2" 13.0 t)))
+           (x2 (f64+ 16.0 (f64+ w-al 12.0)))
+           (w-os (f64+ 14.0 (bresp/resp-est-w ossl-lbl 13.0 t)))
+           (x3-inline (f64+ x2 (f64+ w-os 12.0)))
+           (w-go (f64+ 14.0 (bresp/resp-est-w go-lbl 13.0 t)))
+           (wrap-go (f64> (f64+ x3-inline w-go) 370.0))
+           (ry1 (fmt1 (f64- y 9.0)))
+           (ty1 (fmt1 y))
+           (y2 (if wrap-go (f64+ y 18.0) y))
+           (x3 (if wrap-go 16.0 x3-inline))
+           (ry3 (fmt1 (f64- y2 9.0)))
+           (ty3 (fmt1 y2)))
+      (cons (f64+ y2 24.0)
+        (push-lines
+          (list
+            (cat "  <rect x=\"16.0\" y=\"" ry1 "\" width=\"10.0\" height=\"10.0\" rx=\"2.5\" fill=\""
+                 (arm-color "alien_pure") "\"/>")
+            (cat "  <text x=\"30.0\" y=\"" ty1 "\" font-size=\"13.0\" font-weight=\"700\" fill=\""
+                 (text-primary) "\">Alien -O2</text>")
+            (cat "  <rect x=\"" (fmt1 x2) "\" y=\"" ry1 "\" width=\"10.0\" height=\"10.0\" rx=\"2.5\" fill=\""
+                 (arm-color "c_o2") "\"/>")
+            (cat "  <text x=\"" (fmt1 (f64+ x2 14.0)) "\" y=\"" ty1 "\" font-size=\"13.0\" font-weight=\"600\" fill=\""
+                 (text-secondary) "\">" (xesc ossl-lbl) "</text>")
+            (cat "  <rect x=\"" (fmt1 x3) "\" y=\"" ry3 "\" width=\"10.0\" height=\"10.0\" rx=\"2.5\" fill=\""
+                 (arm-color "go") "\"/>")
+            (cat "  <text x=\"" (fmt1 (f64+ x3 14.0)) "\" y=\"" ty3 "\" font-size=\"13.0\" font-weight=\"600\" fill=\""
+                 (text-secondary) "\">" (xesc go-lbl) "</text>"))
+          acc))))
+
+  ;; Builds (plain . xml-tspans) value string for a crypto workload row, omitting absent Go arms cleanly.
+  (def- crypto-row-val-parts (al ossl go fmt-fn)
+    (if (and (not (pos-f64-p al)) (not (pos-f64-p ossl)) (not (pos-f64-p go)))
+      (cons "n/a" (cat "<tspan font-weight=\"600\" fill=\"" (text-muted) "\">n/a</tspan>"))
+      (let* ((as (funcall fmt-fn al))
+             (os (funcall fmt-fn ossl))
+             (gs (if (pos-f64-p go) (funcall fmt-fn go) nil))
+             (plain (if (null gs) (cat as " vs " os) (cat as " vs " os " / " gs)))
+             (xml (cat "<tspan font-weight=\"700\" fill=\"" (arm-color "alien_pure") "\">" (xesc as)
+                       "</tspan> vs <tspan font-weight=\"600\" fill=\"" (arm-color "c_o2") "\">" (xesc os) "</tspan>"
+                       (if (null gs) ""
+                         (cat " / <tspan font-weight=\"600\" fill=\"" (arm-color "go") "\">" (xesc gs) "</tspan>")))))
+        (cons plain xml))))
+
+  ;; Emits one 7.0px horizontal bar track and fill inside a grouped crypto workload row.
+  (def- emit-crypto-bar-track (ty val vmax col acc)
+    (let ((acc1 (cons (cat "  <rect x=\"16.0\" y=\"" (fmt1 ty) "\" width=\"354.0\" height=\"7.0\" rx=\"3\" fill=\""
+                           (grid-color) "\"/>")
+                      acc)))
+      (if (and (pos-f64-p val) (pos-f64-p vmax))
+        (let ((fw (bsvg/exact-bar-width (f64* (f64/ val vmax) 354.0) 354.0)))
+          (cons (cat "  <rect x=\"16.0\" y=\"" (fmt1 ty) "\" width=\"" (fmt1 fw)
+                     "\" height=\"7.0\" rx=\"3\" fill=\"" col "\"/>")
+                acc1))
+        acc1)))
+
+  ;; Computes the shared maximum across all positive arm values in crypto rows, or nil if none exist.
+  (def- crypto-rows-vmax (rows best)
+    (if (null rows)
+      best
+      (let* ((r (car rows))
+             (m (conc-max-pos (list best (at r 1) (at r 2) (at r 3)))))
+        (crypto-rows-vmax (cdr rows) m))))
+
+  ;; Emits grouped 2-or-3-bar crypto workload rows #(lbl al ossl go) on one shared linear scale with auto-stacked 14.5px values.
+  (def- emit-crypto-rows (rows y vmax fmt-fn acc)
+    (if (null rows)
+      (cons y acc)
+      (let* ((r (car rows))
+             (lbl (at r 0))
+             (al (at r 1))
+             (ossl (at r 2))
+             (go (at r 3))
+             (vp (crypto-row-val-parts al ossl go fmt-fn))
+             (stacked (f64> (f64+ (f64+ (bresp/resp-est-w lbl 14.5 t) 10.0) (bresp/resp-est-w (car vp) 14.5 t)) 354.0))
+             (vy (if stacked (f64+ y 18.0) y))
+             (v-el (if stacked
+                     (cat "  <text x=\"16.0\" y=\"" (fmt1 vy) "\" font-size=\"14.5\" font-weight=\"500\" fill=\""
+                          (text-secondary) "\">" (cdr vp) "</text>")
+                     (cat "  <text x=\"370.0\" y=\"" (fmt1 y) "\" text-anchor=\"end\" font-size=\"14.5\" font-weight=\"500\" fill=\""
+                          (text-secondary) "\">" (cdr vp) "</text>")))
+             (acc0 (push-lines
+                     (list
+                       (cat "  <text x=\"16.0\" y=\"" (fmt1 y) "\" font-size=\"14.5\" font-weight=\"700\" fill=\""
+                            (text-primary) "\">" (xesc lbl) "</text>")
+                       v-el)
+                     acc))
+             (ty1 (f64+ vy 6.5))
+             (ty2 (f64+ vy 15.5))
+             (acc1 (emit-crypto-bar-track ty1 al vmax (arm-color "alien_pure") acc0))
+             (acc2 (emit-crypto-bar-track ty2 ossl vmax (arm-color "c_o2") acc1))
+             (has-go (pos-f64-p go))
+             (ty3 (f64+ vy 24.5))
+             (acc3 (if has-go (emit-crypto-bar-track ty3 go vmax (arm-color "go") acc2) acc2))
+             (next-y (f64+ (if has-go ty3 ty2) 26.5)))
+        (emit-crypto-rows (cdr rows) next-y vmax fmt-fn acc3))))
+
+  ;; Returns t when positive throughput a exceeds b by > 0.51% without any 1e9 ratio ceiling.
+  (def- crypto-beats-dir-p (a b)
+    (and (pos-f64-p a) (pos-f64-p b) (f64> (f64/ a b) 1.0051)))
+
+  ;; Tallies Alien vs one baseline arm index across crypto rows into #(total wins losses finite-win-ratios).
+  (def- crypto-arm-tally (rows arm-idx tot wins losses rs)
+    (if (null rows)
+      (vec tot wins losses (reverse rs))
+      (let* ((r (car rows))
+             (al (at r 1))
+             (base (at r arm-idx)))
+        (if (and (pos-f64-p al) (pos-f64-p base))
+          (cond
+            ((crypto-beats-dir-p al base)
+             (let ((next-rs (if (conc-beats-p al base) (cons (f64/ al base) rs) rs)))
+               (crypto-arm-tally (cdr rows) arm-idx (fx+ tot 1) (fx+ wins 1) losses next-rs)))
+            ((crypto-beats-dir-p base al)
+             (crypto-arm-tally (cdr rows) arm-idx (fx+ tot 1) wins (fx+ losses 1) rs))
+            (t
+             (crypto-arm-tally (cdr rows) arm-idx (fx+ tot 1) wins losses rs)))
+          (crypto-arm-tally (cdr rows) arm-idx tot wins losses rs)))))
+
+  ;; Formats one PQC baseline segment cleanly across sweep, partial win, tie/parity, and trailing outcomes.
+  (def- fmt-crypto-pqc-seg (tot wins losses rs peer omit-faster)
+    (let ((rtxt (if (null rs) nil (ml-fmt-ratio-range-2 rs))))
+      (cond
+        ((fx= tot 0) nil)
+        ((fx= wins tot)
+         (if (null rtxt)
+           (cat "faster vs " peer)
+           (cat rtxt (if omit-faster " vs " " faster vs ") peer)))
+        ((fx> wins 0)
+         (cat (if (null rtxt) "faster" rtxt) " on " (str wins) " of " (str tot) " vs " peer))
+        ((fx> losses 0) (cat "trails " peer))
+        (t (cat "matches " peer)))))
+
+  ;; Builds a dynamically computed, truthful badge (positive . text) for crypto-1 PQC workloads.
+  (def- build-crypto-pqc-badge (rows mdot-sep)
+    (let* ((ot (crypto-arm-tally rows 2 0 0 0 nil))
+           (gt (crypto-arm-tally rows 3 0 0 0 nil))
+           (o-tot (at ot 0))
+           (o-win (at ot 1))
+           (o-loss (at ot 2))
+           (o-rs (at ot 3))
+           (g-tot (at gt 0))
+           (g-win (at gt 1))
+           (g-loss (at gt 2))
+           (g-rs (at gt 3))
+           (o-sweep (and (fx> o-tot 0) (fx= o-win o-tot)))
+           (g-sweep (and (fx> g-tot 0) (fx= g-win g-tot)))
+           (o-seg (fmt-crypto-pqc-seg o-tot o-win o-loss o-rs "OpenSSL" nil))
+           (g-seg (fmt-crypto-pqc-seg g-tot g-win g-loss g-rs "Go" (and o-sweep (not (null o-rs)))))
+           (parts (keep-some (list o-seg g-seg)))
+           (positive (and (fx> (fx+ o-win g-win) 0)
+                          (or (fx= o-tot 0) o-sweep)
+                          (or (fx= g-tot 0) g-sweep)))
+           (pfx (if (fx> (fx+ o-win g-win) 0) "Alien PQC: " "PQC: ")))
+      (if (null parts) nil (cons positive (cat pfx (string-join parts mdot-sep))))))
+
+  ;; Classifies Alien SHA-256 performance vs OpenSSL and Go within a 3% parity band.
+  (def- crypto-sha256-seg (crypto)
+    (let* ((al (crypto-wl-f64 crypto "sha256_64k" "alien"))
+           (os (crypto-wl-f64 crypto "sha256_64k" "openssl"))
+           (go (crypto-wl-f64 crypto "sha256_64k" "go")))
+      (cond
+        ((or (not (pos-f64-p al)) (and (not (pos-f64-p os)) (not (pos-f64-p go)))) nil)
+        ((and (pos-f64-p os) (pos-f64-p go))
+         (let ((ro (f64/ al os))
+               (rg (f64/ al go)))
+           (cond
+             ((and (f64-ge ro 1.03) (f64-ge rg 1.03)) "SHA-256 leads OpenSSL/Go")
+             ((and (f64-ge ro 0.97) (f64-ge rg 0.97)) "SHA-256 matches OpenSSL/Go")
+             (t "SHA-256 trails OpenSSL/Go"))))
+        ((pos-f64-p os)
+         (let ((ro (f64/ al os)))
+           (cond ((f64-ge ro 1.03) "SHA-256 leads OpenSSL")
+                 ((f64-ge ro 0.97) "SHA-256 matches OpenSSL")
+                 (t "SHA-256 trails OpenSSL"))))
+        (t
+         (let ((rg (f64/ al go)))
+           (cond ((f64-ge rg 1.03) "SHA-256 leads Go")
+                 ((f64-ge rg 0.97) "SHA-256 matches Go")
+                 (t "SHA-256 trails Go")))))))
+
+  ;; Builds a dynamically computed, honest badge (positive . text) for crypto-2 classical hash & AEAD workloads.
+  (def- build-crypto-classical-badge (crypto mdot-sep)
+    (let* ((sha-seg (crypto-sha256-seg crypto))
+           (s3-al (crypto-wl-f64 crypto "sha3_256_16k" "alien"))
+           (s3-os (crypto-wl-f64 crypto "sha3_256_16k" "openssl"))
+           (s3-go (crypto-wl-f64 crypto "sha3_256_16k" "go"))
+           (s3-seg (cond
+                     ((and (pos-f64-p s3-al) (pos-f64-p s3-os) (conc-beats-p s3-al s3-os)
+                           (pos-f64-p s3-go) (conc-beats-p s3-al s3-go))
+                      (cat "SHA3 " (ml-fmt-x2 (f64/ s3-al s3-os)) " OpenSSL / " (ml-fmt-x2 (f64/ s3-al s3-go)) " Go"))
+                     ((and (pos-f64-p s3-al) (pos-f64-p s3-go) (conc-beats-p s3-al s3-go))
+                      (cat "SHA3 " (ml-fmt-x2 (f64/ s3-al s3-go)) " Go"))
+                     (t nil)))
+           (a1-al (crypto-wl-f64 crypto "aes128gcm_16k" "alien"))
+           (a1-os (crypto-wl-f64 crypto "aes128gcm_16k" "openssl"))
+           (cc-al (crypto-wl-f64 crypto "chacha20poly1305_16k" "alien"))
+           (cc-os (crypto-wl-f64 crypto "chacha20poly1305_16k" "openssl"))
+           (aead-pairs (keep-some
+                         (list (if (and (pos-f64-p a1-al) (pos-f64-p a1-os)) (cons a1-al a1-os) nil)
+                               (if (and (pos-f64-p cc-al) (pos-f64-p cc-os)) (cons cc-al cc-os) nil))))
+           (aead-trail (not (null (lfilter-map (lambda (p) (if (crypto-beats-dir-p (cdr p) (car p)) t nil)) aead-pairs))))
+           (aead-all-win (and (not (null aead-pairs))
+                              (null (lfilter-map (lambda (p) (if (not (crypto-beats-dir-p (car p) (cdr p))) t nil)) aead-pairs))))
+           (aead-seg (cond
+                       ((null aead-pairs) nil)
+                       (aead-trail "AEAD hardening")
+                       (aead-all-win "AEAD leads OpenSSL")
+                       (t "AEAD at parity")))
+           (parts (keep-some (list sha-seg s3-seg aead-seg)))
+           (positive (and aead-all-win (not (null sha-seg)) (not (s/contains sha-seg "trails")))))
+      (if (null parts) nil (cons positive (string-join parts mdot-sep)))))
+
+  ;; Builds both responsive Light/Dark crypto benchmark panels (crypto-1 PQC, crypto-2 classical) from bench/crypto/results.json.
+  (def- build-crypto-panels (bench-dir crypto)
+    (let* ((mdot-sep (cat " " (u-mdot) " "))
+           (ossl-lbl (crypto-meta-lbl crypto "openssl_version" "OpenSSL 3.5"))
+           (go-lbl (crypto-meta-lbl crypto "go_version" "Go 1.27"))
+           (pqc-rows (list
+                       (vec "ML-KEM-768 Encaps"
+                            (crypto-wl-f64 crypto "mlkem768_encaps" "alien")
+                            (crypto-wl-f64 crypto "mlkem768_encaps" "openssl")
+                            (crypto-wl-f64 crypto "mlkem768_encaps" "go"))
+                       (vec "ML-KEM-768 Decaps"
+                            (crypto-wl-f64 crypto "mlkem768_decaps" "alien")
+                            (crypto-wl-f64 crypto "mlkem768_decaps" "openssl")
+                            (crypto-wl-f64 crypto "mlkem768_decaps" "go"))
+                       (vec "ML-KEM-768 Keygen"
+                            (crypto-wl-f64 crypto "mlkem768_keygen" "alien")
+                            (crypto-wl-f64 crypto "mlkem768_keygen" "openssl")
+                            (crypto-wl-f64 crypto "mlkem768_keygen" "go"))
+                       (vec "ML-DSA-65 Verify"
+                            (crypto-wl-f64 crypto "mldsa65_verify" "alien")
+                            (crypto-wl-f64 crypto "mldsa65_verify" "openssl")
+                            (crypto-wl-f64 crypto "mldsa65_verify" "go"))))
+           (cls-rows (list
+                       (vec "AES-128-GCM 16K"
+                            (crypto-wl-f64 crypto "aes128gcm_16k" "alien")
+                            (crypto-wl-f64 crypto "aes128gcm_16k" "openssl")
+                            (crypto-wl-f64 crypto "aes128gcm_16k" "go"))
+                       (vec "SHA-256 64K"
+                            (crypto-wl-f64 crypto "sha256_64k" "alien")
+                            (crypto-wl-f64 crypto "sha256_64k" "openssl")
+                            (crypto-wl-f64 crypto "sha256_64k" "go"))
+                       (vec "ChaCha20-Poly1305"
+                            (crypto-wl-f64 crypto "chacha20poly1305_16k" "alien")
+                            (crypto-wl-f64 crypto "chacha20poly1305_16k" "openssl")
+                            (crypto-wl-f64 crypto "chacha20poly1305_16k" "go"))
+                       (vec "SHA3-256 16K"
+                            (crypto-wl-f64 crypto "sha3_256_16k" "alien")
+                            (crypto-wl-f64 crypto "sha3_256_16k" "openssl")
+                            (crypto-wl-f64 crypto "sha3_256_16k" "go"))))
+           (pqc-sub (cat "ops/s" mdot-sep "Higher is better" mdot-sep "Pinned 1-core Genoa" mdot-sep "New & hardening"))
+           (cls-sub (cat "MB/s" mdot-sep "Higher is better" mdot-sep "16" (u-ndash) "64 KiB" mdot-sep "New & hardening"))
+           (pqc-badge (build-crypto-pqc-badge pqc-rows mdot-sep))
+           (cls-badge (build-crypto-classical-badge crypto mdot-sep)))
+      (append
+        (resp-custom-pair bench-dir "crypto-1" "Post-Quantum Crypto: ML-KEM-768 & ML-DSA-65"
+          "Pinned 1-core Genoa ops/s comparing Alien -O2 against OpenSSL and Go on ML-KEM-768 and ML-DSA-65 verify."
+          (lambda (acc)
+            (let* ((hstep (emit-crypto-header "Post-Quantum Crypto: ML-KEM-768 & ML-DSA-65" pqc-sub acc))
+                   (lstep (emit-crypto-legend (car hstep) ossl-lbl go-lbl (cdr hstep)))
+                   (rstep (emit-crypto-rows pqc-rows (car lstep) (crypto-rows-vmax pqc-rows nil) fmt-crypto-ops (cdr lstep))))
+              (bresp/resp-emit-badge pqc-badge (car rstep) (cdr rstep)))))
+        (resp-custom-pair bench-dir "crypto-2" "Classical Hashes & AEAD Throughput"
+          "Pinned 1-core Genoa MB/s comparing Alien -O2 against OpenSSL and Go on AES-128-GCM, SHA-256, ChaCha20-Poly1305, and SHA3-256."
+          (lambda (acc)
+            (let* ((hstep (emit-crypto-header "Classical Hashes & AEAD Throughput" cls-sub acc))
+                   (lstep (emit-crypto-legend (car hstep) ossl-lbl go-lbl (cdr hstep)))
+                   (rstep (emit-crypto-rows cls-rows (car lstep) (crypto-rows-vmax cls-rows nil) fmt-crypto-mbs (cdr lstep))))
+              (bresp/resp-emit-badge cls-badge (car rstep) (cdr rstep))))))))
+
+  ;; Builds all 54 remaining responsive Light/Dark benchmark panels under <assets-dir>/bench/.
   (def build-extra-responsive-svgs (assets-dir results opt-maps)
     (let ((bench-dir (sh/path-join assets-dir "bench")))
       (append
@@ -754,4 +1131,6 @@
                 (build-code-bin-panels bench-dir results)
                 (append
                   (build-te-panels bench-dir (get opt-maps "web_te"))
-                  (build-mvc-panels bench-dir (get opt-maps "web_mvc")))))))))))
+                  (append
+                    (build-mvc-panels bench-dir (get opt-maps "web_mvc"))
+                    (build-crypto-panels bench-dir (get opt-maps "crypto"))))))))))))
