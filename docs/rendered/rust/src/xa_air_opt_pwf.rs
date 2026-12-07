@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 188 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 202 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -450,23 +450,98 @@ pub fn xa_air_pwf_add_preds(edges: Val, b: Val, pm: Val) -> Val {
     }
 }
 
+/// Edges of a `switch` terminator `term` as `(target-index arm args)`, one per `sw-arm` and one for the default in
+/// operand order (arms 3, 4, ..., so a switch edge is never a site's in-place arm 1), or nil when an operand after the
+/// scrutinee is not a `sw-arm` or `blk-ref` of a known block.
+pub fn xa_air_pwf_sw_edges(term: Val, blkidx: Val) -> Val {
+    if ((!term.is_none()) &&
+        (xa_air_term_op(term).to_string() == "switch") &&
+        pairp(xa_air_term_args(term))) {
+        xa_air_pwf_sw_ops(tail(xa_air_term_args(term)), 3, blkidx, None)
+    } else {
+        None
+    }
+}
+
+/// Switch edges of the target operands `ops`, numbered from arm `k` (see xa-air-pwf-sw-edges).
+pub fn xa_air_pwf_sw_ops(ops: Val, k: Val, blkidx: Val, acc: Val) -> Val {
+    if ops.is_none() {
+        reverse(acc)
+    } else {
+        let o = head(ops);
+        let r = (if (!pairp(o)) { None } else { (if al_eq(xa_air_v_op_tag(o), sym("blk-ref")) { o } else { (if (al_eq(xa_air_v_op_tag(o), sym("sw-arm")) &&
+            pairp(tail(o)) &&
+            pairp(tail(tail(o))) &&
+            pairp(nth(2, o)) &&
+            al_eq(xa_air_v_op_tag(nth(2, o)), sym("blk-ref"))) { nth(2, o) } else { None }) }) });
+        let tg = (if r.is_none() { None } else { blkidx.get(xa_air_v_op_arg1(r)) });
+        if tg.is_none() {
+            None
+        } else {
+            xa_air_pwf_sw_ops(tail(ops), al_wrap((k + 1)), blkidx, cons(vec![tg, k, xa_air_v_op_arg2(r)], acc))
+        }
+    }
+}
+
+/// True when some in-edge of `es` is a switch edge (arm 3 or more).
+pub fn xa_air_pwf_sw_in_p(es: Val) -> Val {
+    if es.is_none() {
+        None
+    } else if (nth(1, head(es)) >= 3) {
+        true
+    } else {
+        xa_air_pwf_sw_in_p(tail(es))
+    }
+}
+
+/// True when every in-edge of `es` is a switch edge from block `s`.
+pub fn xa_air_pwf_one_sw_p(es: Val, s: Val) -> Val {
+    if es.is_none() {
+        true
+    } else if ((nth(0, head(es)) == s) && (nth(1, head(es)) >= 3)) {
+        xa_air_pwf_one_sw_p(tail(es), s)
+    } else {
+        None
+    }
+}
+
+/// Irregular set `irr` with each block of `ks` (predecessor map `pm`) that a switch edge enters added, unless all its
+/// in-edges are switch edges of one block and it has no parameters. Such a target sees only that block's exit state on
+/// every in-edge, so its join never makes a flag and the rewrite never has to touch a `switch` terminator.
+pub fn xa_air_pwf_sw_irr(ks: Val, pm: Val, blocks: Val, irr: Val) -> Val {
+    if ks.is_none() {
+        irr
+    } else {
+        let es = pm.get(head(ks));
+        xa_air_pwf_sw_irr(tail(ks), pm, blocks, if (al_truthy(&(xa_air_pwf_sw_in_p(es))) &&
+                (!((xa_air_blk_params(al_vec_ref(blocks, head(ks)))).is_none() &&
+                    al_truthy(&(xa_air_pwf_one_sw_p(es, nth(0, head(es)))))))) {
+            map_put(irr, head(ks), true)
+        } else {
+            irr
+        })
+    }
+}
+
 /// Predecessor map and irregular-target set of the blocks `b..nb-1`: `(preds . irregular)`. Instruction operands that
-/// name blocks (case dispatch, catch entry) and terminators other than `jump`/`br` make their targets irregular.
+/// name blocks (case dispatch, catch entry) and terminators other than `jump`, `br` and `switch` make their targets
+/// irregular, and so does a switch edge into a block with parameters or another predecessor (xa-air-pwf-sw-irr).
 pub fn xa_air_pwf_cfg(blocks: Val, b: Val, nb: Val, blkidx: Val, pm: Val, irr: Val) -> Val {
     if (b >= nb) {
-        cons(pm, irr)
+        cons(pm, xa_air_pwf_sw_irr(map_keys(pm), pm, blocks, irr))
     } else {
         let blk = al_vec_ref(blocks, b);
         let insts = xa_air_blk_insts(blk);
         let term = xa_air_blk_term(blk);
         let edges = xa_air_pwf_edges(term, b, blkidx);
+        let sw = (if (term.is_none() || pairp(edges)) { None } else { xa_air_pwf_sw_edges(term, blkidx) });
         let irr1 = xa_air_pwf_irr_insts(insts, 0, xa_air_v_ninsts(insts), blkidx, irr);
-        let irr2 = if (term.is_none() || pairp(edges)) {
+        let irr2 = if (term.is_none() || pairp(edges) || pairp(sw)) {
             irr1
         } else {
             xa_air_pwf_irr_stk(xa_air_term_args(term), blkidx, irr1)
         };
-        xa_air_pwf_cfg(blocks, al_wrap((b + 1)), nb, blkidx, xa_air_pwf_add_preds(edges, b, pm), irr2)
+        xa_air_pwf_cfg(blocks, al_wrap((b + 1)), nb, blkidx, xa_air_pwf_add_preds((if pairp(edges) { edges } else { sw }), b, pm), irr2)
     }
 }
 
@@ -1181,19 +1256,130 @@ pub fn xa_air_pwf_barrier_p(b: Val, blk: Val, es: Val, irr: Val, rn: Val) -> Val
     }
 }
 
-/// True when the second walk may carry proofs into cycle header `blk`: at most 6 parameters. A flag is one more value
-/// live around the whole loop, and in a loop that already carries more (bench/tsdb's 13-parameter Gorilla encoder,
-/// whose appends run only every few iterations) the extra spill cost more than the skipped checks saved.
-pub fn xa_air_pwf_carry_ok_p(blk: Val) -> Val {
-    (xa_list_len(xa_air_blk_params(blk)) <= 6)
+/// True when the second walk may carry proofs into cycle header `blk` (block `b`): at most 6 parameters, or a header of
+/// `ev` (xa-air-pwf-every-hdrs: an update runs on every trip). A flag is one more value live around the whole loop, and
+/// in a loop that already carries more and updates only now and then (bench/tsdb's 13-parameter Gorilla encoder appends
+/// every few iterations) the extra spill cost more than the skipped checks saved; an update on every trip saves its
+/// sandbox, subtag and ownership checks each time, which outweighs that spill.
+pub fn xa_air_pwf_carry_ok_p(blk: Val, b: Val, ev: Val) -> Val {
+    ((xa_list_len(xa_air_blk_params(blk)) <= 6) || ev.contains_key(b))
+}
+
+/// Source blocks of the retreating in-edges of `es` into the block of rank `rb` (its latches), consed onto `acc`.
+pub fn xa_air_pwf_latches(es: Val, rb: Val, rn: Val, acc: Val) -> Val {
+    if es.is_none() {
+        acc
+    } else {
+        let rp = xa_air_opt_rn_get(rn, nth(0, head(es)));
+        xa_air_pwf_latches(tail(es), rb, rn, (if (rp.is_none() || rb.is_none() || (rp >= rb)) { cons(nth(0, head(es)), acc) } else { acc }))
+    }
+}
+
+/// Successor map (block -> list) of the modelled edges of the predecessor map `preds` over its target blocks `ks`.
+pub fn xa_air_pwf_succ_map(ks: Val, preds: Val, m: Val) -> Val {
+    if ks.is_none() {
+        m
+    } else {
+        xa_air_pwf_succ_map(tail(ks), preds, xa_air_pwf_succ_add(preds.get(head(ks)), head(ks), m))
+    }
+}
+
+/// Map `m` with block `tg` added to the successor list of the source of each in-edge of `es`.
+pub fn xa_air_pwf_succ_add(es: Val, tg: Val, m: Val) -> Val {
+    if es.is_none() {
+        m
+    } else {
+        let old = m.get(nth(0, head(es)));
+        xa_air_pwf_succ_add(tail(es), tg, map_put(m, nth(0, head(es)), cons(tg, (if old.is_none() { None } else { old }))))
+    }
+}
+
+/// True when a walk over `succ` from the worklist `wl` reaches a latch of the set `ls` without passing a site check
+/// block of the set `hs` or the header `b`: some trip of `b`'s cycle then runs no update. `seen` holds visited blocks.
+pub fn xa_air_pwf_avoid_p(wl: Val, b: Val, hs: Val, ls: Val, succ: Val, seen: Val) -> Val {
+    if wl.is_none() {
+        None
+    } else {
+        let x = head(wl);
+        if (hs.contains_key(x) || seen.contains_key(x)) {
+            xa_air_pwf_avoid_p(tail(wl), b, hs, ls, succ, seen)
+        } else if ls.contains_key(x) {
+            true
+        } else if (x == b) {
+            xa_air_pwf_avoid_p(tail(wl), b, hs, ls, succ, seen)
+        } else {
+            xa_air_pwf_avoid_p(xa_rev_prepend(succ.get(x), tail(wl)), b, hs, ls, succ, map_put(seen, x, true))
+        }
+    }
+}
+
+/// Set of the check blocks H of the update sites `sites`.
+pub fn xa_air_pwf_site_hs(sites: Val, m: Val) -> Val {
+    if sites.is_none() {
+        m
+    } else {
+        xa_air_pwf_site_hs(tail(sites), map_put(m, nth(0, head(sites)), true))
+    }
+}
+
+/// Set `m` of the elements of the list `xs`.
+pub fn xa_air_pwf_set_of(xs: Val, m: Val) -> Val {
+    if xs.is_none() {
+        m
+    } else {
+        xa_air_pwf_set_of(tail(xs), map_put(m, head(xs), true))
+    }
+}
+
+/// True when some in-edge of `es` comes from a writable-versioning dispatch block (`lv-wdisp`).
+pub fn xa_air_pwf_disp_in_p(es: Val, blocks: Val) -> Val {
+    if es.is_none() {
+        None
+    } else if al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(al_vec_ref(blocks, nth(0, head(es)))), "lv-wdisp"))) {
+        true
+    } else {
+        xa_air_pwf_disp_in_p(tail(es), blocks)
+    }
+}
+
+/// True when cycle header `blk` (in-edges `es`) heads a loop of a writable-versioned pair (xa-air-opt-loop-bce-apply):
+/// the forced fast clone (`lv-wfh`) or the original loop its `lv-wdisp` dispatch falls back to. The clone runs without
+/// checks, and a flag carried by the rarely run original only adds register pressure to the function it shares.
+pub fn xa_air_pwf_versioned_p(blk: Val, es: Val, blocks: Val) -> Val {
+    al_or(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "lv-wfh"), || xa_air_pwf_disp_in_p(es, blocks))
+}
+
+/// Set of the cycle headers of `rpo` with more than six parameters, outside writable-versioned pairs, whose every trip
+/// runs an update site's checks (no path from the header to a latch avoids the check blocks `hs`, xa-air-pwf-avoid-p),
+/// added to `acc`.
+pub fn xa_air_pwf_every_hdrs(rpo: Val, blocks: Val, preds: Val, rn: Val, hs: Val, succ: Val, acc: Val) -> Val {
+    if rpo.is_none() {
+        acc
+    } else {
+        let b = head(rpo);
+        let blk = al_vec_ref(blocks, b);
+        let es = preds.get(b);
+        let rb = xa_air_opt_rn_get(rn, b);
+        xa_air_pwf_every_hdrs(tail(rpo), blocks, preds, rn, hs, succ, if ((xa_list_len(xa_air_blk_params(blk)) > 6) &&
+                pairp(es) &&
+                al_truthy(&(xa_air_pwf_retreat_p(es, rb, rn))) &&
+                (!(al_truthy(&(xa_air_pwf_versioned_p(blk, es, blocks))))) &&
+                (hs.contains_key(b) ||
+                    (!(al_truthy(&(xa_air_pwf_avoid_p(succ.get(b), b, hs, xa_air_pwf_set_of(xa_air_pwf_latches(es, rb, rn, None), HashMap::new()), succ, HashMap::new()))))))) {
+            map_put(acc, b, true)
+        } else {
+            acc
+        })
+    }
 }
 
 /// Forward proof walk over the blocks of `rpo` (reverse post-order): `(exits fl hdrs)`, `exits` mapping each walked
 /// block to the proofs at the end of its instructions and `hdrs` the cycle headers that may carry proofs. The first
 /// walk (`pass2` nil) starts every cycle header empty; the second (`pass2` its dominance data, see
-/// xa-air-pwf-dom-info) joins those of `hdrs` (xa-air-pwf-carry-ok-p), with the first walk's exits seeded into `exits`
-/// (every block's own entry is rewritten before a later block reads it, so only back edges see a seeded state).
-pub fn xa_air_pwf_walk(rpo: Val, blocks: Val, preds: Val, irr: Val, rn: Val, wsite: Val, exits: Val, fl: Val, pass2: Val, hdrs: Val) -> Val {
+/// xa-air-pwf-dom-info) joins those of `hdrs` (xa-air-pwf-carry-ok-p over the wide headers `ev`), with the first walk's
+/// exits seeded into `exits` (every block's own entry is rewritten before a later block reads it, so only back edges see
+/// a seeded state).
+pub fn xa_air_pwf_walk(rpo: Val, blocks: Val, preds: Val, irr: Val, rn: Val, wsite: Val, exits: Val, fl: Val, pass2: Val, hdrs: Val, ev: Val) -> Val {
     if rpo.is_none() {
         vec![exits, fl, hdrs]
     } else {
@@ -1206,7 +1392,7 @@ pub fn xa_air_pwf_walk(rpo: Val, blocks: Val, preds: Val, irr: Val, rn: Val, wsi
         } else {
             None
         };
-        let carry = (if al_truthy(&(cyc)) { xa_air_pwf_carry_ok_p(blk) } else { None });
+        let carry = (if al_truthy(&(cyc)) { xa_air_pwf_carry_ok_p(blk, b, ev) } else { None });
         let jr = if (al_truthy(&(hard)) || (al_truthy(&(cyc)) && (!(al_truthy(&(pass2)) && al_truthy(&(carry)))))) {
             cons(HashMap::new(), fl)
         } else {
@@ -1214,7 +1400,7 @@ pub fn xa_air_pwf_walk(rpo: Val, blocks: Val, preds: Val, irr: Val, rn: Val, wsi
         };
         let insts = xa_air_blk_insts(blk);
         let st = xa_air_pwf_xfer(insts, 0, xa_air_v_ninsts(insts), head(jr));
-        xa_air_pwf_walk(tail(rpo), blocks, preds, irr, rn, wsite, map_put(exits, b, st), tail(jr), pass2, (if al_truthy(&(carry)) { map_put(hdrs, b, true) } else { hdrs }))
+        xa_air_pwf_walk(tail(rpo), blocks, preds, irr, rn, wsite, map_put(exits, b, st), tail(jr), pass2, (if al_truthy(&(carry)) { map_put(hdrs, b, true) } else { hdrs }), ev)
     }
 }
 
@@ -1514,14 +1700,16 @@ pub fn xa_air_pwf_assemble(bv: Val, i: Val, nb: Val, hmap: Val, extra: Val, acc:
 
 /// Both proof walks: the first with cycle headers as barriers, then, when it met a cycle header that may carry proofs,
 /// the second seeded with the first walk's exits and flag-name memo (its own flag records start empty) and given the
-/// dominance data its header joins need. Returns `(exits fl hdrs)`.
-pub fn xa_air_pwf_walks(rr: Val, blocks: Val, preds: Val, irr: Val, wsite: Val, fl0: Val) -> Val {
-    let w1 = xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, HashMap::new(), fl0, None, HashMap::new());
+/// dominance data its header joins need. The cycle headers with more than six parameters that may carry
+/// (xa-air-pwf-every-hdrs) come from the check blocks of `sites`. Returns `(exits fl hdrs)`.
+pub fn xa_air_pwf_walks(rr: Val, blocks: Val, preds: Val, irr: Val, wsite: Val, fl0: Val, sites: Val) -> Val {
+    let ev = xa_air_pwf_every_hdrs(head(rr), blocks, preds, tail(rr), xa_air_pwf_site_hs(sites, HashMap::new()), xa_air_pwf_succ_map(map_keys(preds), preds, HashMap::new()), HashMap::new());
+    let w1 = xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, HashMap::new(), fl0, None, HashMap::new(), ev);
     if ((nth(2, w1)).len() == 0) {
         w1
     } else {
         let fl1 = nth(1, w1);
-        xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0, w1), vec![nth(0, fl1), None, nth(2, fl1), nth(3, fl1), nth(4, fl1)], xa_air_pwf_dom_info(rr, blocks, blocks.len(), preds), HashMap::new())
+        xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0, w1), vec![nth(0, fl1), None, nth(2, fl1), nth(3, fl1), nth(4, fl1)], xa_air_pwf_dom_info(rr, blocks, blocks.len(), preds), HashMap::new(), ev)
     }
 }
 
@@ -1566,7 +1754,7 @@ pub fn xa_air_pwf_run(fn_: Val, blocks: Val, nb: Val) -> Val {
     let wr = if sites.is_none() {
         None
     } else {
-        xa_air_pwf_walks(rr, blocks, preds, tail(cfg), xa_air_pwf_wsite(sites, HashMap::new()), vec![0, None, xa_air_fn_valtbl(fn_), blkidx, HashMap::new()])
+        xa_air_pwf_walks(rr, blocks, preds, tail(cfg), xa_air_pwf_wsite(sites, HashMap::new()), vec![0, None, xa_air_fn_valtbl(fn_), blkidx, HashMap::new()], sites)
     };
     let decs = (if wr.is_none() { None } else { xa_air_pwf_decide(sites, nth(0, wr), None) });
     if decs.is_none() {

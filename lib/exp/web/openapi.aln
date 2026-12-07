@@ -8,7 +8,7 @@
     OaType OaString OaInteger OaNumber OaBoolean OaAny OaRef OaField make-oafield oafield-name oafield-ty
     oafield-array oafield-required oafield-desc OaSchema make-oaschema oaschema-name oaschema-desc oaschema-fields
     OaParamIn InPath InQuery InHeader OaParam make-oaparam oaparam-name oaparam-loc oaparam-ty oaparam-required
-    oaparam-desc OaSecKind SecBearerJwt SecApiKeyHeader SecOidc OaSecScheme make-oasecscheme oasecscheme-name
+    oaparam-desc OaSecKind SecBearerJwt SecApiKeyHeader SecApiKeyCookie SecOidc OaSecScheme make-oasecscheme oasecscheme-name
     oasecscheme-kind oasecscheme-desc OaRpcMeta make-oarpcmeta oarpcmeta-service oarpcmeta-method-id oarpcmeta-kind
     oarpcmeta-schema-hash OpenApiRoute make-openapiroute openapiroute-method openapiroute-path openapiroute-op-id
     openapiroute-summary openapiroute-desc openapiroute-params openapiroute-req-schema openapiroute-resp-schema
@@ -17,12 +17,19 @@
     make-oarpcbind oarpcbind-method oarpcbind-req-schema oarpcbind-resp-schema oarpcbind-summary openapi-spec-new
     openapi-add-server openapi-add-schema openapi-add-security openapi-add-route openapi-rpc-routes
     openapi-add-service openapi-validate openapi-schema-name openapi-ident openapi-canonical-path openapi-spec-json
-    openapi-ts-client openapi-aln-client openapi-docs-html)
+    openapi-ts-client openapi-aln-client openapi-docs-html openapi-docs-html-opts
+    OaRespShape ShapeJsonObject ShapeJsonArray ShapeText ShapeHtml ShapeNone
+    OaOpMeta make-oaopmeta oaopmeta-op-id oaopmeta-status oaopmeta-media oaopmeta-shape
+    OaEmitOpts make-oaemitopts oaemitopts-base-errors oaemitopts-auth-errors oaemitopts-body-errors
+    oaemitopts-error-schemas oaemitopts-int64-format oaemitopts-op-meta oa-emit-default oa-op-meta
+    oa-media-normalize oa-media-json-p oa-shape-schema oa-success-valid-p oa-local-url-p
+    openapi-spec-json-opts openapi-ts-client-opts openapi-aln-client-opts openapi-validate-opts)
 
   (import result :as res)
   (import exp.json :as json)
   (import exp.web.html :as html)
   (import exp.web.aln_rpc :as alnr)
+  (import exp.web.types :as wt)
 
   ;; == 1. Spec Model ==
 
@@ -41,8 +48,69 @@
   ;; Operation parameter (path parameters are always required).
   (struct OaParam (name str) (loc OaParamIn) (ty OaType) (required bool) (desc str))
 
-  ;; Security scheme kinds: HTTP bearer JWT, API key header, or OpenID Connect discovery URL.
-  (data OaSecKind (SecBearerJwt) (SecApiKeyHeader (header str)) (SecOidc (discovery-url str)))
+  ;; Security scheme kinds: bearer JWT, API key header or cookie, or OpenID Connect discovery URL.
+  (data OaSecKind (SecBearerJwt) (SecApiKeyHeader (header str)) (SecApiKeyCookie (name str))
+    (SecOidc (discovery-url str)))
+
+  ;; A success body on the wire, including bare arrays, raw text, and no content.
+  (data OaRespShape (ShapeJsonObject (schema str)) (ShapeJsonArray (schema str)) (ShapeText) (ShapeHtml) (ShapeNone))
+
+  ;; Per-operation wire contract kept out of the original route constructor for compatibility.
+  (struct OaOpMeta (op-id str) (status i64) (media str) (shape OaRespShape))
+
+  ;; Optional response metadata and shared error responses without changing OpenApiSpec's constructor.
+  (struct OaEmitOpts (base-errors (list i64)) (auth-errors (list i64)) (body-errors (list i64))
+    (error-schemas (list (pair i64 str))) (int64-format bool) (op-meta (list OaOpMeta)))
+
+  ;; Legacy emitter settings; the original integer format is retained for compatibility.
+  (def oa-emit-default () -> OaEmitOpts
+    (make-oaemitopts nil nil nil nil nil nil))
+
+  ;; Locate explicit wire metadata by the raw operation ID.
+  (def oa-op-meta ((ms (list OaOpMeta)) (id str)) -> (? OaOpMeta)
+    (cond ((null ms) nil) ((equal (oaopmeta-op-id (car ms)) id) (car ms)) (t (oa-op-meta (cdr ms) id))))
+
+  ;; Skip spaces and tabs before a normalized media type.
+  (def- media-start ((m str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (or (fx= (byte m i) 32) (fx= (byte m i) 9))) (media-start m (fx+ i 1) end) i))
+
+  ;; Skip spaces and tabs after a normalized media type.
+  (def- media-end ((m str) (start i64) (end i64)) -> i64
+    (if (and (fx< start end) (or (fx= (byte m (fx- end 1)) 32) (fx= (byte m (fx- end 1)) 9)))
+      (media-end m start (fx- end 1)) end))
+
+  ;; Drop parameters, trim HTTP optional whitespace, and fold only ASCII capitals.
+  (def oa-media-normalize ((m str)) -> str
+    (let* ((semi (string-find m ";" 0)) (end (if (fx< semi 0) (len m) semi)) (start (media-start m 0 end)))
+      (wt/ascii-lower (sub m start (media-end m start end)))))
+
+  ;; Validate a nonempty RFC token, used by cookie and media names.
+  (def- token-tail-p ((s str) (i i64)) -> bool
+    (or (fx>= i (len s))
+        (let ((b (byte s i)))
+          (and (or (alnum-p b) (fx>= (string-find "!#$%&'*+-.^_`|~" (sub s i (fx+ i 1)) 0) 0))
+               (token-tail-p s (fx+ i 1))))))
+
+  ;; Reject malformed types even if they end in the structured JSON suffix.
+  (def oa-media-json-p ((m str)) -> bool
+    (let* ((s (oa-media-normalize m)) (slash (string-find s "/" 0)) (n (len s)))
+      (or (equal s "application/json")
+          (and (fx> slash 0) (fx> n (fx+ slash 6)) (string-eq-at s (fx- n 5) "+json")
+               (token-tail-p (sub s 0 slash) 0) (token-tail-p s (fx+ slash 1))))))
+
+  ;; JSON response item schema, absent for text, HTML and bodyless responses.
+  (def oa-shape-schema ((shape OaRespShape)) -> (? str)
+    (match shape ((ShapeJsonObject s) s) ((ShapeJsonArray s) s) (_ nil)))
+
+  ;; Validate success status, media and shape as one wire contract.
+  (def oa-success-valid-p ((method str) (status i64) (media str) (shape OaRespShape)) -> bool
+    (let ((m (oa-media-normalize media)))
+      (and (fx>= status 200) (fx< status 300)
+           (match shape
+             ((ShapeNone) (equal m ""))
+             (_ (and (not (or (fx= status 204) (fx= status 205) (equal (wt/ascii-lower method) "head")))
+                     (match shape ((ShapeText) (equal m "text/plain")) ((ShapeHtml) (equal m "text/html"))
+                       (_ (oa-media-json-p m)))))))))
 
   ;; Named security scheme emitted under components.securitySchemes.
   (struct OaSecScheme (name str) (kind OaSecKind) (desc str))
@@ -69,7 +137,7 @@
 
   ;; Spec after canonicalization: deduplicated schemas and schemes plus normalized routes.
   (struct NSpec (spec OpenApiSpec) (schemas (list OaSchema)) (known (map str bool)) (secs (list OaSecScheme))
-    (sec-map (map str OaSecKind)) (routes (list NRoute)))
+    (sec-map (map str OaSecKind)) (routes (list NRoute)) (opts OaEmitOpts))
 
   ;; == 2. Builders & (defservice ...) Projection ==
 
@@ -356,12 +424,49 @@
               (cons (make-nroute r m op key parts params) acc)))))))
 
   ;; Canonicalize a whole spec once for every emitter.
-  (def- normalize ((s OpenApiSpec)) -> NSpec
+  (def- normalize ((s OpenApiSpec) (opts OaEmitOpts)) -> NSpec
     (let* (((s0 (map str bool)) (map))
            ((k0 (map str OaSecKind)) (map))
            (sch (norm-schemas (openapispec-schemas s) s0 nil))
            (secs (norm-secs (openapispec-security s) k0 nil)))
-      (make-nspec s (car sch) (cdr sch) (car secs) (cdr secs) (norm-routes (openapispec-routes s) s0 s0 nil))))
+      (make-nspec s (car sch) (cdr sch) (car secs) (cdr secs) (norm-routes (openapispec-routes s) s0 s0 nil) opts)))
+
+  ;; Find the wire contract for a normalized route, if explicitly supplied.
+  (def- route-meta ((ns NSpec) (nr NRoute)) -> (? OaOpMeta)
+    (oa-op-meta (oaemitopts-op-meta (nspec-opts ns)) (nroute-op nr)))
+
+  ;; Index the canonical operation IDs assigned by normalization, not caller-provided raw IDs.
+  (def- op-methods ((rs (list NRoute)) (acc (map str str))) -> (map str str)
+    (if (null rs) acc (op-methods (cdr rs) (put acc (nroute-op (car rs)) (nroute-method (car rs))))))
+
+  ;; Reject invalid, orphaned or duplicate metadata before any emitter can use it.
+  (def- opts-error ((ms (list OaOpMeta)) (methods (map str str)) (known (map str bool)) (seen (map str bool))) -> (? str)
+    (if (null ms) nil
+      (let* ((m (car ms)) (id (oaopmeta-op-id m)) (method (get methods id))
+             (schema (oa-shape-schema (oaopmeta-shape m))))
+        (cond
+          ((null method) (cat "openapi: unknown operation in emit options: " id))
+          ((has seen id) (cat "openapi: duplicate metadata for " id))
+          ((not (oa-success-valid-p method (oaopmeta-status m) (oaopmeta-media m) (oaopmeta-shape m)))
+           (cat "openapi: invalid success status, media or shape in " id))
+          ((and (not (null schema)) (not (has known (openapi-schema-name schema))))
+           (cat "openapi: unknown response schema in " id))
+          (t (opts-error (cdr ms) methods known (put seen id t)))))))
+
+  ;; Validate the per-operation options using the same canonical IDs as the emitters.
+  (def openapi-validate-opts ((spec OpenApiSpec) (opts OaEmitOpts)) -> (res/Result bool str)
+    (let ((e (normalized-opts-error (normalize spec opts))))
+      (if (null e) (res/Ok t) (res/Err e))))
+
+  ;; No additional restrictions apply to legacy specs without explicitly supplied contracts.
+  (def- normalized-opts-error ((ns NSpec)) -> (? str)
+    (let ((ms (oaemitopts-op-meta (nspec-opts ns))))
+      (if (null ms) nil (opts-error ms (op-methods (nspec-routes ns) (map)) (nspec-known ns) (map)))))
+
+  ;; New emitters fail closed on invalid options; callers can preflight with openapi-validate-opts.
+  (def- checked-normalize ((spec OpenApiSpec) (opts OaEmitOpts)) -> NSpec
+    (let* ((ns (normalize spec opts)) (e (normalized-opts-error ns)))
+      (if (null e) ns (error e))))
 
   ;; Resolved canonical schema name for an optional schema reference, else nil.
   (def- resolve-schema ((ns NSpec) (nm (? str))) -> (? str)
@@ -393,12 +498,20 @@
 
   ;; == 5. OpenAPI 3.1 JSON Emitter (single !strbuf pass) ==
 
+  ;; The old byte format already spelled integers as int64; only explicit non-default options can opt out.
+  (def- json-int64-p ((ns NSpec)) -> bool
+    (let ((o (nspec-opts ns)))
+      (or (oaemitopts-int64-format o)
+          (and (null (oaemitopts-base-errors o)) (null (oaemitopts-auth-errors o))
+               (null (oaemitopts-body-errors o)) (null (oaemitopts-error-schemas o)) (null (oaemitopts-op-meta o))))))
+
   ;; JSON Schema for a scalar/ref type (unresolved refs degrade to {}).
-  (def- base-type-json ((ty OaType) (known (map str bool))) -> str
+  (def- base-type-json ((ty OaType) (ns NSpec)) -> str
     (match ty
       ((OaRef n)
        (let ((c (openapi-schema-name n)))
-         (if (has known c) (cat "{\"$ref\":" (json/quote-str (cat "#/components/schemas/" c)) "}") "{}")))
+         (if (has (nspec-known ns) c) (cat "{\"$ref\":" (json/quote-str (cat "#/components/schemas/" c)) "}") "{}")))
+      ((OaInteger) (if (json-int64-p ns) (scalar-name ty 0) "{\"type\":\"integer\"}"))
       (_ (scalar-name ty 0))))
 
   ;; Scalar spelling per output column: 0 JSON Schema, 1 TypeScript, 2 Alien, 3 docs, 4 example JSON value.
@@ -413,23 +526,23 @@
         col))
 
   ;; JSON Schema for a possibly-array type with an optional description.
-  (def- type-json ((ty OaType) (arr bool) (desc str) (known (map str bool))) -> str
-    (let* ((b (base-type-json ty known))
+  (def- type-json ((ty OaType) (arr bool) (desc str) (ns NSpec)) -> str
+    (let* ((b (base-type-json ty ns))
            (inner (if arr (cat "{\"type\":\"array\",\"items\":" b "}") b)))
       (if (fx= (len desc) 0) inner
         (cat (sub inner 0 (fx- (len inner) 1)) (if (fx= (len inner) 2) "" ",") "\"description\":" (json/quote-str desc) "}"))))
 
   ;; Emit object properties (first occurrence of each name wins).
-  (def- props-json! ((sb !strbuf) (fs (list OaField)) (known (map str bool)) (seen (map str bool)) (first bool))
+  (def- props-json! ((sb !strbuf) (fs (list OaField)) (ns NSpec) (seen (map str bool)) (first bool))
     -> !strbuf
     (if (null fs) sb
       (let* ((f (car fs))
              (nm (oafield-name f))
              (k (json-key nm)))
-        (if (has seen k) (props-json! sb (cdr fs) known seen first)
+        (if (has seen k) (props-json! sb (cdr fs) ns seen first)
           (props-json! (push-all! sb (list (if first "" ",") (json/quote-str nm) ":"
-                                       (type-json (oafield-ty f) (oafield-array f) (oafield-desc f) known)))
-            (cdr fs) known (put seen k t) nil)))))
+                                       (type-json (oafield-ty f) (oafield-array f) (oafield-desc f) ns)))
+            (cdr fs) ns (put seen k t) nil)))))
 
   ;; Required property names (first occurrence of each name decides).
   (def- required-names ((fs (list OaField)) (seen (map str bool)) (acc (list str))) -> (list str)
@@ -445,7 +558,7 @@
       (str-array-json (cdr xs) (cons (json/quote-str (car xs)) acc))))
 
   ;; Emit components.schemas entries.
-  (def- schemas-json! ((sb !strbuf) (xs (list OaSchema)) (known (map str bool)) (first bool)) -> !strbuf
+  (def- schemas-json! ((sb !strbuf) (xs (list OaSchema)) (ns NSpec) (first bool)) -> !strbuf
     (if (null xs) sb
       (let* ((sc (car xs))
              ((e (map str bool)) (map))
@@ -453,15 +566,16 @@
                                             ":{\"type\":\"object\",\"description\":" (json/quote-str (oaschema-desc sc))
                                             ",\"properties\":{")))
              (req (required-names (oaschema-fields sc) e nil))
-             ((sb2 !strbuf) (strbuf-push-str! (props-json! sb1 (oaschema-fields sc) known e t) "}"))
+             ((sb2 !strbuf) (strbuf-push-str! (props-json! sb1 (oaschema-fields sc) ns e t) "}"))
              ((sb3 !strbuf) (if (null req) sb2 (push-all! sb2 (list ",\"required\":" (str-array-json req nil))))))
-        (schemas-json! (strbuf-push-str! sb3 "}") (cdr xs) known nil))))
+        (schemas-json! (strbuf-push-str! sb3 "}") (cdr xs) ns nil))))
 
   ;; JSON object for one security scheme kind.
   (def- sec-kind-json ((k OaSecKind)) -> str
     (match k
       ((SecBearerJwt) "{\"type\":\"http\",\"scheme\":\"bearer\",\"bearerFormat\":\"JWT\"")
       ((SecApiKeyHeader h) (cat "{\"type\":\"apiKey\",\"in\":\"header\",\"name\":" (json/quote-str (canon-param h))))
+      ((SecApiKeyCookie n) (cat "{\"type\":\"apiKey\",\"in\":\"cookie\",\"name\":" (json/quote-str n)))
       ((SecOidc u) (cat "{\"type\":\"openIdConnect\",\"openIdConnectUrl\":" (json/quote-str u)))))
 
   ;; Emit components.securitySchemes entries.
@@ -474,15 +588,15 @@
           (cdr xs) nil))))
 
   ;; Emit the parameters array items.
-  (def- params-json! ((sb !strbuf) (ps (list OaParam)) (known (map str bool)) (first bool)) -> !strbuf
+  (def- params-json! ((sb !strbuf) (ps (list OaParam)) (ns NSpec) (first bool)) -> !strbuf
     (if (null ps) sb
       (let ((p (car ps)))
         (params-json! (push-all! sb (list (if first "" ",") "{\"name\":" (json/quote-str (oaparam-name p))
                                       ",\"in\":\"" (loc-str (oaparam-loc p)) "\",\"required\":"
                                       (if (oaparam-required p) "true" "false") ",\"description\":"
                                       (json/quote-str (oaparam-desc p)) ",\"schema\":"
-                                      (base-type-json (oaparam-ty p) known) "}"))
-          (cdr ps) known nil))))
+                                      (base-type-json (oaparam-ty p) ns) "}"))
+          (cdr ps) ns nil))))
 
   ;; application/json content object for a resolved schema.
   (def- content-json ((c str)) -> str
@@ -496,24 +610,60 @@
          ",\"schemaHash\":" (json/quote-str (str (oarpcmeta-schema-hash m)))
          ",\"schemaHashHeader\":\"x-alien-schema-hash\",\"alnrContentType\":\"application/x-alien-rpc\"}"))
 
+  ;; Response content for the declared success shape; empty responses have no content key.
+  (def- success-content ((ns NSpec) (m OaOpMeta)) -> str
+    (let* ((shape (oaopmeta-shape m))
+           (schema (match shape
+                     ((ShapeJsonObject s) (base-type-json (OaRef s) ns))
+                     ((ShapeJsonArray s) (type-json (OaRef s) t "" ns))
+                     ((ShapeNone) "")
+                     (_ "{\"type\":\"string\"}"))))
+      (if (equal schema "") ""
+        (cat ",\"content\":{" (json/quote-str (oa-media-normalize (oaopmeta-media m))) ":{\"schema\":" schema "}}"))))
+
+  ;; Locate the error body schema, if the caller supplied one for this status.
+  (def- error-schema ((xs (list (pair i64 str))) (code i64)) -> (? str)
+    (cond ((null xs) nil) ((fx= (car (car xs)) code) (cdr (car xs))) (t (error-schema (cdr xs) code))))
+
+  ;; Emit one description and optional JSON error schema per distinct error status.
+  (def- errors-json ((codes (list i64)) (ns NSpec) (seen (map i64 bool)) (acc (list str))) -> str
+    (if (null codes) (bytes-concat (reverse acc))
+      (let ((code (car codes)))
+        (if (has seen code) (errors-json (cdr codes) ns seen acc)
+          (let ((c (resolve-schema ns (error-schema (oaemitopts-error-schemas (nspec-opts ns)) code))))
+            (errors-json (cdr codes) ns (put seen code t)
+              (cons (cat ",\"" (str code) "\":{\"description\":" (json/quote-str (wt/http-status-reason code))
+                         (if (null c) "" (cat ",\"content\":" (content-json c))) "}") acc)))))))
+
+  ;; Keep a useful description for bodyless 205, which the transport's table does not name yet.
+  (def- success-reason ((code i64)) -> str
+    (if (fx= code 205) "Reset Content" (wt/http-status-reason code)))
+
+  ;; Emit the legacy default response and any opted-in status or shape metadata.
+  (def- responses-json ((ns NSpec) (nr NRoute) (rq (? str)) (secured bool)) -> str
+    (let* ((m (route-meta ns nr)) (opts (nspec-opts ns)) (code (if (null m) 200 (oaopmeta-status m)))
+           (rs (resolve-schema ns (openapiroute-resp-schema (nroute-route nr))))
+           (codes (append (oaemitopts-base-errors opts) (if secured (oaemitopts-auth-errors opts) nil)
+                    (if (null rq) nil (oaemitopts-body-errors opts))))
+           ((seen (map i64 bool)) (map)))
+      (cat ",\"responses\":{\"" (str code) "\":{\"description\":" (json/quote-str (success-reason code))
+           (if (null m) (if (null rs) "" (cat ",\"content\":" (content-json rs))) (success-content ns m))
+           "}" (errors-json codes ns (put seen code t) nil) ",\"default\":{\"description\":\"Error\"}}")))
+
   ;; Emit one operation object.
   (def- op-json! ((sb !strbuf) (ns NSpec) (nr NRoute)) -> !strbuf
     (let* ((r (nroute-route nr))
-           (known (nspec-known ns))
            (rq (route-body ns nr))
-           (rs (resolve-schema ns (openapiroute-resp-schema r)))
            (au (resolve-auth ns r))
            (rpc (openapiroute-rpc r))
            ((sb1 !strbuf) (push-all! sb (list (json/quote-str (nroute-method nr)) ":{\"operationId\":"
                                           (json/quote-str (nroute-op nr)) ",\"summary\":"
                                           (json/quote-str (openapiroute-summary r)) ",\"description\":"
                                           (json/quote-str (openapiroute-desc r)) ",\"parameters\":[")))
-           ((sb2 !strbuf) (strbuf-push-str! (params-json! sb1 (nroute-params nr) known t) "]")))
+           ((sb2 !strbuf) (strbuf-push-str! (params-json! sb1 (nroute-params nr) ns t) "]")))
       (push-all! sb2
         (list (if (null rq) "" (cat ",\"requestBody\":{\"required\":true,\"content\":" (content-json rq) "}"))
-              ",\"responses\":{\"200\":{\"description\":\"OK\""
-              (if (null rs) "" (cat ",\"content\":" (content-json rs)))
-              "},\"default\":{\"description\":\"Error\"}}"
+              (responses-json ns nr rq (not (null au)))
               (if (null au) "" (cat ",\"security\":[{" (json/quote-str (car au)) ":[]}]"))
               (if (null rpc) "" (rpc-ext-json rpc))
               "}"))))
@@ -543,8 +693,8 @@
       (servers-json (cdr xs) (cons (cat "{\"url\":" (json/quote-str (car xs)) "}") acc))))
 
   ;; RFC 8259 OpenAPI 3.1.0 document for spec (paths, components.schemas, components.securitySchemes).
-  (def openapi-spec-json ((spec OpenApiSpec)) -> str
-    (let* ((ns (normalize spec))
+  (def openapi-spec-json-opts ((spec OpenApiSpec) (opts OaEmitOpts)) -> str
+    (let* ((ns (checked-normalize spec opts))
            ((e (map str bool)) (map))
            ((sb1 !strbuf) (push-all! (strbuf-new 4096)
                             (list "{\"openapi\":\"3.1.0\",\"info\":{\"title\":" (json/quote-str (openapispec-title spec))
@@ -552,10 +702,13 @@
                                   ",\"description\":" (json/quote-str (openapispec-desc spec))
                                   "},\"servers\":[" (servers-json (openapispec-servers spec) nil) "],\"paths\":{")))
            ((sb2 !strbuf) (strbuf-push-str! (paths-json! sb1 ns (nspec-routes ns) e t) "},\"components\":{\"schemas\":{"))
-           ((sb3 !strbuf) (schemas-json! sb2 (nspec-schemas ns) (nspec-known ns) t))
+           ((sb3 !strbuf) (schemas-json! sb2 (nspec-schemas ns) ns t))
            ((sb4 !strbuf) (strbuf-push-str! sb3 "},\"securitySchemes\":{"))
            ((sb5 !strbuf) (secs-json! sb4 (nspec-secs ns) t)))
       (strbuf-to-str (strbuf-push-str! sb5 "}}}"))))
+
+  ;; Emit a spec with the original response and scalar defaults.
+  (def openapi-spec-json ((spec OpenApiSpec)) -> str (openapi-spec-json-opts spec (oa-emit-default)))
 
   ;; == 6. TypeScript Client Generator ==
 
@@ -655,10 +808,38 @@
         ((SecApiKeyHeader h)
          (cat "    if (this.opts.apiKey !== undefined) {\n      headers[" (json/quote-str (canon-param h))
               "] = this.opts.apiKey;\n    }\n"))
+        ((SecApiKeyCookie _) "")
         (_ "    if (this.opts.token !== undefined) {\n      headers[\"authorization\"] = \"Bearer \" + this.opts.token;\n    }\n"))))
 
+  ;; Shape-aware helpers are emitted only if an actual operation uses a non-object shape.
+  (def- shaped-p ((ns NSpec) (rs (list NRoute))) -> bool
+    (and (not (null rs))
+         (let ((m (route-meta ns (car rs))))
+           (or (and (not (null m)) (match (oaopmeta-shape m) ((ShapeJsonObject _) nil) (_ t)))
+               (shaped-p ns (cdr rs))))))
+
+  ;; Accept the advertised media; bodyless and legacy operations keep the default header.
+  (def- route-accept ((m (? OaOpMeta))) -> str
+    (if (or (null m) (equal (oa-media-normalize (oaopmeta-media m)) "")) "application/json"
+      (oa-media-normalize (oaopmeta-media m))))
+
+  ;; Response checking mode: empty, any JSON type, or the exact advertised text type.
+  (def- route-parser ((m (? OaOpMeta))) -> str
+    (if (null m) "json"
+      (match (oaopmeta-shape m)
+        ((ShapeNone) "") ((ShapeText) (route-accept m)) ((ShapeHtml) (route-accept m)) (_ "json"))))
+
+  ;; Compute the TypeScript result type from the same shape the spec describes.
+  (def- ts-result ((ns NSpec) (r OpenApiRoute) (m (? OaOpMeta))) -> str
+    (let* ((c (resolve-schema ns (if (null m) (openapiroute-resp-schema r) (oa-shape-schema (oaopmeta-shape m)))))
+           (ty (if (null c) "unknown" c)))
+      (if (null m) ty
+        (match (oaopmeta-shape m)
+          ((ShapeNone) "void") ((ShapeText) "string") ((ShapeHtml) "string")
+          ((ShapeJsonArray _) (cat ty "[]")) (_ ty)))))
+
   ;; Emit one async client method per normalized route.
-  (def- ts-methods! ((sb !strbuf) (ns NSpec) (rs (list NRoute)) (used (map str bool))) -> !strbuf
+  (def- ts-methods! ((sb !strbuf) (ns NSpec) (rs (list NRoute)) (used (map str bool)) (shaped bool)) -> !strbuf
     (if (null rs) sb
       (let* ((nr (car rs))
              (r (nroute-route nr))
@@ -668,19 +849,22 @@
              ((u0 (map str bool)) (map))
              (ks (ts-param-keys ps u0 nil))
              (rq (route-body ns nr))
-             (rs-t (let ((c (resolve-schema ns (openapiroute-resp-schema r)))) (if (null c) "unknown" c)))
+             (m (route-meta ns nr))
+             (rs-t (ts-result ns r m))
              (args (cat (if (null ps) "" (cat "params: " (ts-params-type ks known nil)))
                         (if (null rq) "" (cat (if (null ps) "" ", ") "body: " rq))))
              ((sb1 !strbuf) (push-all! sb (list "\n  /** " (bytes-ascii-upcase (nroute-method nr)) " " (comment-text (nroute-key nr))
                                             ": " (comment-text (openapiroute-summary r)) " */\n  async " nm "(" args
                                             "): Promise<" rs-t "> {\n    const query = new URLSearchParams();\n"
-                                            "    const headers: Record<string, string> = { accept: \"application/json\" };\n")))
+                                            "    const headers: Record<string, string> = { accept: "
+                                            (json/quote-str (if shaped (route-accept m) "application/json")) " };\n")))
              ((sb2 !strbuf) (ts-param-stmts! sb1 ks)))
         (ts-methods! (push-all! sb2 (list (ts-auth-stmt (resolve-auth ns r)) "    return this.request<" rs-t ">("
                                       (json/quote-str (bytes-ascii-upcase (nroute-method nr))) ", "
                                       (ts-path-expr (nroute-parts nr) ks nil) ", query, headers, "
-                                      (if (null rq) "undefined" "body") ");\n  }\n"))
-          ns (cdr rs) (put used nm t)))))
+                                      (if (null rq) "undefined" "body")
+                                      (if shaped (cat ", " (json/quote-str (route-parser m))) "") ");\n  }\n"))
+          ns (cdr rs) (put used nm t) shaped))))
 
   ;; Class member names the generated ApiClient already owns.
   (def- ts-member-seed () -> (map str bool)
@@ -695,31 +879,59 @@
          "export interface ApiClientOptions {\n  baseUrl: string;\n  token?: string;\n  apiKey?: string;\n"
          "  fetch?: typeof fetch;\n}\n\n"))
 
-  ;; Fixed TS client class head (constructor + request helper).
-  (def- ts-class-head () -> str
+  ;; Cookies are a browser transport concern: never synthesize a Cookie header.
+  (def- cookie-scheme-p ((xs (list OaSecScheme))) -> bool
+    (and (not (null xs))
+         (or (match (oasecscheme-kind (car xs)) ((SecApiKeyCookie _) t) (_ nil)) (cookie-scheme-p (cdr xs)))))
+
+  ;; Shared TS request helper for the opted-in response shapes, using the ASCII media grammar above.
+  (def- ts-shaped-response () -> str
+    (cat "    if (!resp.ok) {\n      throw new ApiError(resp.status, await resp.text());\n    }\n"
+         "    if (expected === \"\") return undefined as T;\n"
+         "    const media = (resp.headers.get(\"content-type\") ?? \"\").split(\";\", 1)[0]\n"
+         "      .replace(/^[ \\t]+|[ \\t]+$/g, \"\").replace(/[A-Z]/g, c => c.toLowerCase());\n"
+         "    const json = media === \"application/json\" || /^[a-z0-9!#$%&'*+.^_`|~-]+\\/[a-z0-9!#$%&'*+.^_`|~-]+\\+json(?![\\s\\S])/.test(media);\n"
+         "    const text = await resp.text();\n"
+         "    if (expected === \"json\" ? !json : media !== expected) throw new ApiError(resp.status, text);\n"
+         "    return (expected === \"json\" ? JSON.parse(text) : text) as T;\n  }\n"))
+
+  ;; TS client class head, retaining the legacy request bytes for all-object APIs.
+  (def- ts-class-head ((cookies bool) (shaped bool)) -> str
     (cat "export class ApiClient {\n  private readonly opts: ApiClientOptions;\n  private readonly baseUrl: string;\n"
          "  private readonly fetchImpl: typeof fetch;\n\n  constructor(opts: ApiClientOptions) {\n    this.opts = opts;\n"
          "    this.baseUrl = opts.baseUrl.replace(/\\/+$/, \"\");\n"
          "    this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);\n  }\n\n"
          "  private async request<T>(method: string, path: string, query: URLSearchParams,\n"
-         "                           headers: Record<string, string>, body: unknown): Promise<T> {\n"
-         "    const qs = query.toString();\n    const init: RequestInit = { method, headers };\n"
+         "                           headers: Record<string, string>, body: unknown"
+         (if shaped ", expected: string" "") "): Promise<T> {\n"
+         "    const qs = query.toString();\n    const init: RequestInit = { method, headers"
+         (if cookies ", credentials: \"same-origin\"" "") " };\n"
          "    if (body !== undefined) {\n      headers[\"content-type\"] = \"application/json\";\n"
          "      init.body = JSON.stringify(body);\n    }\n"
          "    const resp = await this.fetchImpl(this.baseUrl + path + (qs.length > 0 ? \"?\" + qs : \"\"), init);\n"
-         "    const text = await resp.text();\n    if (!resp.ok) {\n      throw new ApiError(resp.status, text);\n    }\n"
-         "    return (text.length > 0 ? JSON.parse(text) : undefined) as T;\n  }\n"))
+         (if shaped (ts-shaped-response)
+           (cat "    const text = await resp.text();\n    if (!resp.ok) {\n      throw new ApiError(resp.status, text);\n    }\n"
+                "    return (text.length > 0 ? JSON.parse(text) : undefined) as T;\n  }\n"))))
 
-  ;; Strictly typed TypeScript interfaces + async fetch client (identifiers canonicalized, strings JSON-quoted).
-  (def openapi-ts-client ((spec OpenApiSpec)) -> str
-    (let* ((ns (normalize spec))
+  ;; Strictly typed TypeScript interfaces + async fetch client with optional wire shapes.
+  (def openapi-ts-client-opts ((spec OpenApiSpec) (opts OaEmitOpts)) -> str
+    (let* ((ns (checked-normalize spec opts))
+           (cookies (cookie-scheme-p (openapispec-security spec)))
+           (shaped (shaped-p ns (nspec-routes ns)))
            ((e (map str bool)) (map))
            ((sb1 !strbuf) (push-all! (strbuf-new 4096)
                             (list "// Generated by exp.web.openapi from OpenAPI 3.1: " (comment-text (openapispec-title spec))
-                                  " " (comment-text (openapispec-version spec)) ". Do not edit.\n\n" (ts-prelude))))
+                                  " " (comment-text (openapispec-version spec)) ". Do not edit.\n"
+                                  (if (oaemitopts-int64-format opts)
+                                    "// JSON int64 values outside the JavaScript safe integer range lose precision.\n" "")
+                                  "\n" (ts-prelude))))
            ((sb2 !strbuf) (ts-interfaces! sb1 (nspec-schemas ns) (nspec-known ns)))
-           ((sb3 !strbuf) (ts-methods! (strbuf-push-str! sb2 (ts-class-head)) ns (nspec-routes ns) (ts-member-seed))))
+           ((sb3 !strbuf) (ts-methods! (strbuf-push-str! sb2 (ts-class-head cookies shaped)) ns (nspec-routes ns)
+                            (ts-member-seed) shaped)))
       (strbuf-to-str (strbuf-push-str! sb3 "}\n"))))
+
+  ;; Generate the legacy client when the caller does not supply response metadata.
+  (def openapi-ts-client ((spec OpenApiSpec)) -> str (openapi-ts-client-opts spec (oa-emit-default)))
 
   ;; == 7. Alien (.aln) Client Generator ==
 
@@ -845,15 +1057,40 @@
             (t (cat "(api--opt-pair " (aln-lit (oaparam-name p)) " " a " " tail ")")))))))
 
   ;; Header base expression for a route's security scheme and body.
-  (def- aln-hdr-base ((au (? (pair str OaSecKind))) (has-body bool)) -> str
-    (let ((b0 (if has-body "(api--json-headers)" "(list (cons \"accept\" \"application/json\"))")))
+  (def- aln-hdr-base ((au (? (pair str OaSecKind))) (has-body bool) (accept str)) -> str
+    (let ((b0 (if (equal accept "application/json")
+                (if has-body "(api--json-headers)" "(list (cons \"accept\" \"application/json\"))")
+                (cat "(list (cons \"accept\" " (aln-lit accept) ")"
+                     (if has-body " (cons \"content-type\" \"application/json\")" "") ")"))))
       (if (null au) b0
         (match (cdr au)
           ((SecApiKeyHeader h) (cat "(api--opt-pair " (aln-lit (canon-param h)) " (apiclient-api-key c) " b0 ")"))
+          ((SecApiKeyCookie _) b0)
           (_ (cat "(api--bearer c " b0 ")"))))))
 
-  ;; Emit request builder + response validator stubs per route.
-  (def- aln-ops! ((sb !strbuf) (ns NSpec) (rs (list NRoute)) (nms (list str))) -> !strbuf
+  ;; Emit the selected response parser; the legacy signature and output stay unchanged.
+  (def- aln-parser ((nm str) (doc str) (rs-c (? str)) (m (? OaOpMeta)) (shaped bool)) -> str
+    (if (not shaped)
+      (cat "  ;; Strictly validate the " doc " JSON response"
+           (if (null rs-c) "" (cat " (" rs-c ")")) " before typed decoding.\n"
+           "  (def " nm "-parse ((body str)) -> (res/Result str str)\n    (api--json-body body))\n\n")
+      (let ((mode (route-parser m)))
+        (cat "  ;; Decode the response according to the documented wire shape.\n"
+             "  (def " (if (equal mode "json") (cat "(" nm "-parse a)") (cat nm "-parse"))
+             " ((media str) (body str)) -> (res/Result "
+             (cond ((equal mode "") "(? str)") ((equal mode "json") "a") (t "str")) " str)\n    "
+             (cond
+               ((equal mode "") "(res/Ok nil)")
+               ((equal mode "json")
+                (cat "(if (oa/oa-media-json-p media)\n"
+                     "      (let ((p (json/parse-unique body)))\n"
+                     "        (if (car p) (res/Ok (cdr p)) (res/Err \"invalid JSON response\")))\n"
+                     "      (res/Err \"unexpected response Content-Type\"))"))
+               (t (cat "(if (equal (oa/oa-media-normalize media) " (aln-lit mode) ") (res/Ok body)\n"
+                       "      (res/Err \"unexpected response Content-Type\"))"))) ")\n\n"))))
+
+  ;; Emit a pure request builder and matching response parser per route.
+  (def- aln-ops! ((sb !strbuf) (ns NSpec) (rs (list NRoute)) (nms (list str)) (shaped bool)) -> !strbuf
     (if (or (null rs) (null nms)) sb
       (let* ((nr (car rs))
              (r (nroute-route nr))
@@ -862,6 +1099,7 @@
              (as (aln-args (nroute-params nr) (put e "p-body" t) nil))
              (rq (route-body ns nr))
              (rs-c (resolve-schema ns (openapiroute-resp-schema r)))
+             (m (route-meta ns nr))
              (doc (cat (bytes-ascii-upcase (nroute-method nr)) " " (comment-text (nroute-key nr)))))
         (aln-ops! (push-all! sb (list "  ;; " doc ": " (comment-text (openapiroute-summary r))
                                   "\n  (def " nm "-request ((c ApiClient)" (aln-arg-decls as nil)
@@ -869,12 +1107,11 @@
                                   (aln-lit (bytes-ascii-upcase (nroute-method nr)))
                                   "\n      (api--with-query (cat (apiclient-base-url c) " (aln-path-expr (nroute-parts nr) as nil)
                                   ") " (aln-pairs-expr (reverse as) 1 "nil") ")\n      "
-                                  (aln-pairs-expr (reverse as) 2 (aln-hdr-base (resolve-auth ns r) (not (null rq))))
+                                  (aln-pairs-expr (reverse as) 2 (aln-hdr-base (resolve-auth ns r) (not (null rq))
+                                                                    (if shaped (route-accept m) "application/json")))
                                   "\n      " (if (null rq) "nil" "p-body") "))\n\n"
-                                  "  ;; Strictly validate the " doc " JSON response"
-                                  (if (null rs-c) "" (cat " (" rs-c ")")) " before typed decoding.\n"
-                                  "  (def " nm "-parse ((body str)) -> (res/Result str str)\n    (api--json-body body))\n\n"))
-          ns (cdr rs) (cdr nms)))))
+                                  (aln-parser nm doc rs-c m shaped)))
+          ns (cdr rs) (cdr nms) shaped))))
 
   ;; Export list entries for structs and ops.
   (def- aln-exports ((ns NSpec) (names (map str str)) (ops (list str))) -> str
@@ -965,8 +1202,9 @@
     (cat (string-downcase (openapi-ident (openapispec-title spec) "api")) "_client"))
 
   ;; --strict-types Alien client module: schema structs, ApiClient/ApiRequest and per-route request/parse stubs.
-  (def openapi-aln-client ((spec OpenApiSpec)) -> str
-    (let* ((ns (normalize spec))
+  (def openapi-aln-client-opts ((spec OpenApiSpec) (opts OaEmitOpts)) -> str
+    (let* ((ns (checked-normalize spec opts))
+           (shaped (shaped-p ns (nspec-routes ns)))
            ((r0 (map str bool)) (put (put (put (put (map) "apiclient" t) "apirequest" t) "result" t) "option" t))
            ((m0 (map str str)) (map))
            (names (aln-names (nspec-schemas ns) r0 m0))
@@ -979,11 +1217,14 @@
                                   "(module " mn "\n  (export\n    ApiClient make-apiclient apiclient-base-url apiclient-token"
                                   " apiclient-api-key\n    ApiRequest make-apirequest apirequest-method apirequest-url"
                                   " apirequest-headers apirequest-body" (aln-exports ns names ops) ")\n\n"
-                                  "  (import result :as res)\n  (import exp.json :as json)\n  (import exp.webauth :as webauth)\n\n"
-                                  (aln-prelude))))
+                                  "  (import result :as res)\n  (import exp.json :as json)\n  (import exp.webauth :as webauth)\n"
+                                  (if shaped "  (import exp.web.openapi :as oa)\n" "") "\n" (aln-prelude))))
            ((sb2 !strbuf) (aln-structs! sb1 (nspec-schemas ns) names))
-           ((sb3 !strbuf) (aln-ops! sb2 ns (nspec-routes ns) ops)))
+           ((sb3 !strbuf) (aln-ops! sb2 ns (nspec-routes ns) ops shaped)))
       (strbuf-to-str (strbuf-push-str! sb3 ")\n"))))
+
+  ;; Generate the legacy Alien client without response metadata.
+  (def openapi-aln-client ((spec OpenApiSpec)) -> str (openapi-aln-client-opts spec (oa-emit-default)))
 
   ;; == 8. SafeHtml API Explorer (exp.web.html SafeHtmlBuilder only, zero JS) ==
 
@@ -1061,18 +1302,23 @@
       (t (find-schema (cdr xs) c))))
 
   ;; Copy-paste curl example; every argument is POSIX single-quoted.
-  (def- curl-example ((ns NSpec) (nr NRoute)) -> str
+  (def- curl-example ((ns NSpec) (nr NRoute) (effective-origin str)) -> str
     (let* ((r (nroute-route nr))
            (rq (route-body ns nr))
            (sc (if (null rq) nil (find-schema (nspec-schemas ns) rq)))
-           (au (resolve-auth ns r)))
-      (cat "curl -X " (bytes-ascii-upcase (nroute-method nr)) " " (sh-quote (cat (base-url (nspec-spec ns)) (nroute-key nr)))
-           " -H 'Accept: application/json'"
-           (cond
-             ((null au) "")
-             ((match (cdr au) ((SecApiKeyHeader _) t) (_ nil))
-              (match (cdr au) ((SecApiKeyHeader h) (cat " -H \"" (canon-param h) ": ${API_KEY}\"")) (_ "")))
-             (t " -H \"Authorization: Bearer ${TOKEN}\""))
+           (au (resolve-auth ns r))
+           (base (base-url (nspec-spec ns)))
+           (safe (or (equal (nroute-method nr) "get") (equal (nroute-method nr) "head"))))
+      (cat "curl -X " (bytes-ascii-upcase (nroute-method nr)) " " (sh-quote (cat base (nroute-key nr)))
+           " -H " (sh-quote (cat "Accept: " (route-accept (route-meta ns nr))))
+           (if (null au) ""
+             (match (cdr au)
+               ((SecApiKeyHeader h) (cat " -H \"" (canon-param h) ": ${API_KEY}\""))
+               ((SecApiKeyCookie n)
+                (cat " -b " (sh-quote (cat n "=...")) " -H "
+                     (sh-quote (cat "Origin: " (if (equal effective-origin "") base effective-origin)))
+                     (if safe "" " -H 'X-CSRF-Token: ...'")))
+               (_ " -H \"Authorization: Bearer ${TOKEN}\"")))
            (if (null sc) "" (cat " -H 'Content-Type: application/json' -d " (sh-quote (example-json (oaschema-fields sc) (oaschema-seen) nil)))))))
 
   ;; Schema reference line linking to its documentation anchor.
@@ -1081,7 +1327,7 @@
       (html/html-sb-close (if (null c) (html/html-sb-text b1 "none") (hb-link b1 (cat "#u-schema-" c) c)))))
 
   ;; One endpoint article.
-  (def- hb-endpoint ((b html/SafeHtmlBuilder) (ns NSpec) (nr NRoute)) -> html/SafeHtmlBuilder
+  (def- hb-endpoint ((b html/SafeHtmlBuilder) (ns NSpec) (nr NRoute) (origin str)) -> html/SafeHtmlBuilder
     (let* ((r (nroute-route nr))
            (au (resolve-auth ns r))
            (rpc (openapiroute-rpc r))
@@ -1095,9 +1341,17 @@
                  (hb-el b3 'p (cat "ALNR RPC " (oarpcmeta-service rpc) " method " (str (oarpcmeta-method-id rpc)) " ("
                                    (str (oarpcmeta-kind rpc)) "), x-alien-schema-hash " (str (oarpcmeta-schema-hash rpc))))))
            (b5 (hb-params-table (hb-el b4 'h4 "Parameters") (nroute-params nr)))
+           (m (route-meta ns nr))
            (b6 (hb-schema-ref (hb-schema-ref b5 "Request body: " (route-body ns nr))
                  "Response: " (resolve-schema ns (openapiroute-resp-schema r))))
-           (b7 (html/html-sb-close (hb-el (html/html-sb-open (hb-el b6 'h4 "Example") 'pre) 'code (curl-example ns nr))))
+           (b-meta (if (null m) b6
+                     (hb-el b6 'p (cat "Success: " (str (oaopmeta-status m)) " "
+                                    (match (oaopmeta-shape m)
+                                      ((ShapeNone) "(empty)")
+                                      ((ShapeJsonArray _) (cat (route-accept m) " (array)"))
+                                      (_ (route-accept m)))))))
+           (b7 (html/html-sb-close (hb-el (html/html-sb-open (hb-el b-meta 'h4 "Example") 'pre) 'code
+                                     (curl-example ns nr origin))))
            (b8 (if (and (equal (nroute-method nr) "get") (null (nroute-params nr)))
                  (html/html-sb-close (hb-link (html/html-sb-open b7 'p) (cat (base-url (nspec-spec ns)) (nroute-key nr))
                                        "Try it: open this GET request"))
@@ -1105,8 +1359,8 @@
       (html/html-sb-close b8)))
 
   ;; All endpoint articles.
-  (def- hb-endpoints ((b html/SafeHtmlBuilder) (ns NSpec) (rs (list NRoute))) -> html/SafeHtmlBuilder
-    (if (null rs) b (hb-endpoints (hb-endpoint b ns (car rs)) ns (cdr rs))))
+  (def- hb-endpoints ((b html/SafeHtmlBuilder) (ns NSpec) (rs (list NRoute)) (origin str)) -> html/SafeHtmlBuilder
+    (if (null rs) b (hb-endpoints (hb-endpoint b ns (car rs) origin) ns (cdr rs) origin)))
 
   ;; Navigation list items.
   (def- hb-nav-items ((b html/SafeHtmlBuilder) (rs (list NRoute))) -> html/SafeHtmlBuilder
@@ -1142,8 +1396,8 @@
       (html/html-sb-close (hb-el b3 'title (cat title " - API Explorer")))))
 
   ;; Zero-JS, auto-escaped API explorer page (endpoint index, parameters, schemas, curl examples, spec link).
-  (def openapi-docs-html ((spec OpenApiSpec) (spec-url str)) -> html/SafeHtml
-    (let* ((ns (normalize spec))
+  (def openapi-docs-html-opts ((spec OpenApiSpec) (opts OaEmitOpts) (spec-url str) (origin str)) -> html/SafeHtml
+    (let* ((ns (checked-normalize spec opts))
            (title (openapispec-title spec))
            (b1 (html/html-sb-open (hb-head (html/html-builder-new) title) 'body))
            (b2 (hb-el-c (hb-p-opt (hb-el (html/html-sb-open b1 'header) 'h1 title) (openapispec-desc spec))
@@ -1151,9 +1405,13 @@
            (b3 (html/html-sb-close (html/html-sb-close (hb-link (html/html-sb-open b2 'p) spec-url "OpenAPI 3.1 JSON"))))
            (b4 (hb-nav-items (html/html-sb-open (hb-el (html/html-sb-open b3 'nav) 'h2 "Endpoints") 'ul) (nspec-routes ns)))
            (b5 (html/html-sb-open (html/html-sb-close (html/html-sb-close b4)) 'main))
-           (b6 (hb-endpoints (hb-el (hb-open-id b5 'section "endpoints") 'h2 "Endpoints") ns (nspec-routes ns)))
+           (b6 (hb-endpoints (hb-el (hb-open-id b5 'section "endpoints") 'h2 "Endpoints") ns (nspec-routes ns) origin))
            (b7 (hb-schemas (hb-el (hb-open-id (html/html-sb-close b6) 'section "schemas") 'h2 "Schemas") (nspec-schemas ns))))
       (html/html-sb-finish b7)))
+
+  ;; Render the original explorer without MVC-specific success metadata.
+  (def openapi-docs-html ((spec OpenApiSpec) (spec-url str)) -> html/SafeHtml
+    (openapi-docs-html-opts spec (oa-emit-default) spec-url ""))
 
   ;; == 9. Strict Validation ==
 
@@ -1235,6 +1493,10 @@
   (def- safe-url-p ((u str)) -> bool
     (and (fx> (len u) 0) (equal (html/html-safe-url u) u) (safe-url-bytes-p u 0 (len u))))
 
+  ;; Only a single-slash same-origin path, without browser-normalized backslashes, may link to a served spec.
+  (def oa-local-url-p ((u str)) -> bool
+    (and (string-eq-at u 0 "/") (not (string-eq-at u 0 "//")) (fx< (string-find u "\\" 0) 0) (safe-url-p u)))
+
   ;; True iff u is a safe absolute https:// URL.
   (def- https-url-ok-p ((u str)) -> bool
     (and (fx> (len u) 8) (equal (string-downcase (sub u 0 8)) "https://") (safe-url-p u)))
@@ -1251,7 +1513,7 @@
     (cond
       ((not (null servers))
        (let ((u (car servers)))
-         (if (and (safe-url-p u) (or (https-url-ok-p u) (fx= (byte u 0) 47)
+         (if (and (safe-url-p u) (or (https-url-ok-p u) (oa-local-url-p u)
                                      (and (fx> (len u) 7) (equal (string-downcase (sub u 0 7)) "http://"))))
            (infra-error (cdr servers) secs seen)
            (cat "openapi: invalid server URL " (comment-text u)))))
@@ -1264,13 +1526,15 @@
            ((has seen nm) (cat "openapi: duplicate security scheme " nm))
            ((match (oasecscheme-kind s) ((SecApiKeyHeader h) (not (equal (canon-param h) h))) (_ nil))
             "openapi: invalid API key header name")
+           ((match (oasecscheme-kind s) ((SecApiKeyCookie n) (or (equal n "") (not (token-tail-p n 0)))) (_ nil))
+            "openapi: invalid API key cookie name")
            ((match (oasecscheme-kind s) ((SecOidc u) (not (https-url-ok-p u))) (_ nil))
             "openapi: openIdConnectUrl must be https")
            (t (infra-error nil (cdr secs) (put seen nm t))))))))
 
   ;; Strict validation: canonical identifiers, unique names/routes/operationIds, resolved references, safe URLs.
   (def openapi-validate ((spec OpenApiSpec)) -> (res/Result bool str)
-    (let* ((ns (normalize spec))
+    (let* ((ns (normalize spec (oa-emit-default)))
            ((e (map str bool)) (map))
            (se (schemas-error (openapispec-schemas spec) (nspec-known ns) e))
            (ie (infra-error (openapispec-servers spec) (openapispec-security spec) e))

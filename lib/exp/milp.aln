@@ -357,11 +357,12 @@
            (res/Ok (Optimal v (incumbent-point b) d (progress-nodes p) (progress-cuts p)))
            (res/Err "milp: final gap exceeds tolerance"))))))
 
-  ;; All heuristic points are checked against the source model before changing the incumbent.
+  ;; All heuristic points check objective improvement first, then certify feasibility against the source model.
   (def- accept-point ((s Search) (v f64-vec) (p Progress)) -> Progress
     (let ((obj (ex/dot-upper (at (search-model s) 3) v)))
-      (if (and (finite-f? obj) (sx/primal-feasible? (search-model s) v t)
-            (match (progress-best p) ((res/None) t) ((res/Some best) (f64< obj (incumbent-objective best)))))
+      (if (and (finite-f? obj)
+            (match (progress-best p) ((res/None) t) ((res/Some best) (f64< obj (incumbent-objective best))))
+            (sx/primal-feasible? (search-model s) v t))
         (make-progress (res/Some (make-incumbent obj v)) (progress-closed p) (progress-nodes p)
           (progress-cuts p) (progress-ticket p)) p)))
 

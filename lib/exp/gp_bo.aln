@@ -64,6 +64,49 @@
       (if (finite? d) (math/log d)
         (f64+ 0.6931471805599453 (math/log (f64- (f64* 0.5 mu) (f64* 0.5 best)))))))
 
+  ;; Compile-time 64-entry table of 2^(j/64) for fast zero-call exp(x) on negative log densities.
+  (defmacro bo-exp64-tab ()
+    (let ((pack (lambda (self ws acc)
+                  (if (null ws) (bytes-concat (reverse acc))
+                    (self self (cdr ws) (cons (bytes-u64 (car ws)) acc))))))
+      (pack pack
+        '(4607182418800017408 4607231459784622177 4607281034790536564 4607331149632871368
+          4607381810190059791 4607433022404546978 4607484792283487057 4607537125899447776
+          4607590029391122811 4607643508964051829 4607697570891348394 4607752221514435798
+          4607807467243790904 4607863314559696093 4607919770012999393 4607976840225882891
+          4608034531892639509 4608092851780458239 4608151806730217931 4608211403657289719
+          4608271649552348194 4608332551482191402 4608394116590569773 4608456352099024080
+          4608519265307732519 4608582863596367015 4608647154424958850 4608712145334773722
+          4608777843949196329 4608844257974624584 4608911395201373573 4608979263504589349
+          4609047870845172685 4609117225270712879 4609187334916431732 4609258208006137801
+          4609329852853191047 4609402277861477986 4609475491526397459 4609549502435857133
+          4609624319271280859 4609699950808626998 4609776405919417829 4609853693571780176
+          4609931822831497360 4610010802863072613 4610090642930804061 4610171352399871423
+          4610252940737434541 4610335417513743867 4610418792403263047 4610503075185803730
+          4610588275747672732 4610674404082831691 4610761470294069353 4610849484594186620
+          4610938457307194503 4611028398869525125 4611119319831255903 4611211230857347062
+          4611304142728892634 4611398066344385063 4611493012720993600 4611588992995856600)
+        nil)))
+
+  ;; Compile-time 128-entry table of exact IEEE-754 powers 2^0, 2^-1, ..., 2^-127.
+  (defmacro bo-pow2-neg-tab ()
+    (let ((gen (lambda (self k acc)
+                 (if (= k 128) (bytes-concat (reverse acc))
+                   (self self (+ k 1) (cons (bytes-u64 (* (- 1023 k) 4503599627370496)) acc))))))
+      (gen gen 0 nil)))
+
+  ;; Fast inline exp(x) for x in [-80, 0] (used for Gaussian PDF in the central region |z| <= 8).
+  (def- exp-pdf ((x f64)) -> f64
+    (let* ((ki (f64->int (f64- (f64* x 92.33248261689366) 0.5)))
+           (kd (f64 ki))
+           (r (f64- (f64- x (f64* kd 0.010830424667801708)) (f64* kd 2.8447437476627285e-11)))
+           (r2 (f64* r r))
+           (p (f64+ (f64+ 1.0 r) (f64* r2 (f64+ 0.5 (f64* r (f64+ 0.16666666666666666
+                (f64* r (f64+ 0.041666666666666664 (f64* r 0.008333333333333333)))))))))
+           (tv (bytes-f64-at (bo-exp64-tab) (fxshl (fxand ki 63) 3)))
+           (e (fxshr ki 6)))
+      (f64* (f64* p tv) (bytes-f64-at (bo-pow2-neg-tab) (fxshl (fx- 0 e) 3)))))
+
   ;; Uses 1 - x*R(x) = a/(x+a), with R(x)=1/(x+a), eliminating deep-tail cancellation.
   (def- log-ei-core ((mu f64) (sd f64) (best f64)) -> f64
     (if (f64= sd 0.0)
@@ -78,7 +121,7 @@
                  (if (and (f64> ratio 1.0e-300) (finite? ratio))
                    (f64+ lp (math/log ratio))
                    (f64+ (f64+ (math/log sd) lp) (f64- (math/log a) (math/log (f64+ x a)))))))))
-          (t (let* ((h (f64+ (math/exp (log-pdf z)) (f64* z (central-cdf z)))) (sh (f64* sd h)))
+          (t (let* ((h (f64+ (exp-pdf (log-pdf z)) (f64* z (central-cdf z)))) (sh (f64* sd h)))
                (if (and (f64> sh 1.0e-300) (finite? sh)) (math/log sh) (f64+ (math/log sd) (math/log h)))))))))
 
   ;; Computes log expected improvement for maximization; -Inf means zero or below log range.
@@ -160,13 +203,16 @@
              (l (f64-vec-ref lo j)) (v (box-value l (f64-vec-ref hi j) u)))
         (start-point bases lo hi i (fx+ j 1) (f64-vec-set out j v)))))
 
+  ;; Single-exit #505-BCE 2D exact-repeat scan (eliminates inner bounds checks on data[2*j] and data[2*j+1]).
+  (def- repeated-2d-scan ((hit i64) (x0 f64) (x1 f64) (data f64-vec) (j i64) (n i64)) -> bool
+    (if (fx>= j n) (fx> hit 0)
+      (let* ((k (fxshl j 1))
+             (m (if (and (f64= x0 (f64-vec-ref data k)) (f64= x1 (f64-vec-ref data (fx+ k 1)))) 1 0)))
+        (repeated-2d-scan (fx+ hit m) x0 x1 data (fx+ j 1) n))))
+
   ;; Fast 2D exact-repeat check avoids per-row function calls during acquisition sweeps.
   (def- repeated-2d? ((x0 f64) (x1 f64) (data f64-vec) (i i64) (end i64)) -> bool
-    (cond
-      ((fx>= i end) nil)
-      ((and (f64= x0 (f64-vec-ref data i)) (f64= x1 (f64-vec-ref data (fx+ i 1))))
-       t)
-      (t (repeated-2d? x0 x1 data (fx+ i 2) end))))
+    (repeated-2d-scan 0 x0 x1 data (fxshr i 1) (fxshr end 1)))
 
   ;; Rejects exact repeats of previous observations even if model noise leaves a variance there.
   (def- same-row? ((x f64-vec) (data f64-vec) (base i64) (j i64) (d i64)) -> bool
@@ -243,32 +289,75 @@
            (z (f64+ x (f64* delta (f64- h l)))))
       (cond ((f64< z l) l) ((f64> z h) h) (t z))))
 
+  ;; Fast 2D projected coordinate step avoiding per-trial point allocations unless a trial strictly improves incumbent.
+  (def- sweep-2d-axis ((s GpSearch) (p GpCandidate) (step f64) (j i64)) -> GpCandidate
+    (let* ((base (gpcandidate-x p)) (b0 (f64-vec-ref base 0)) (b1 (f64-vec-ref base 1))
+           (x0 (if (fx= j 0) b0 b1))
+           (vp (clamp-coord s j x0 step)) (vm (clamp-coord s j x0 (f64- 0.0 step)))
+           (data (gp/gpmodel-x (gpsearch-model s))) (dl (f64-vec-len data))
+           (p0 (if (fx= j 0) vp b0)) (p1 (if (fx= j 0) b1 vp))
+           (m0 (if (fx= j 0) vm b0)) (m1 (if (fx= j 0) b1 vm))
+           (hp (and (not (f64= vp x0)) (not (repeated-2d? p0 p1 data 0 dl))))
+           (hm (and (not (f64= vm x0)) (not (repeated-2d? m0 m1 data 0 dl)))))
+      (cond
+        ((and hp hm)
+         (let* (((pts !f64-vec) (f64-vec-make 4 0.0))
+                (q (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set pts 0 p0) 1 p1) 2 m0) 3 m1)))
+           (match (gp/gp-predict (gpsearch-lim s) (gpsearch-model s) 2 q nil)
+             ((r/Err _) (improve s (improve s p (f64-vec-set base j vp)) (f64-vec-set base j vm)))
+             ((r/Ok pr)
+              (let* ((mu (gp/gpprediction-mean pr)) (vr (gp/gpprediction-variance pr))
+                     (nb (f64- 0.0 (gpsearch-best s)))
+                     (sc0 (log-ei-core (f64- 0.0 (f64-vec-ref mu 0)) (f64sqrt (f64-vec-ref vr 0)) nb))
+                     (sc1 (log-ei-core (f64- 0.0 (f64-vec-ref mu 1)) (f64sqrt (f64-vec-ref vr 1)) nb))
+                     (cur (gpcandidate-score p))
+                     (win0 (f64> sc0 cur)) (best0 (if win0 sc0 cur)) (win1 (f64> sc1 best0)))
+                (cond
+                  (win1 (make-gpcandidate (f64-vec-set base j vm) sc1))
+                  (win0 (make-gpcandidate (f64-vec-set base j vp) sc0))
+                  (t p)))))))
+        (hp (improve s p (f64-vec-set base j vp)))
+        (hm (improve s p (f64-vec-set base j vm)))
+        (t p))))
+
   ;; Performs a projected coordinate sweep, evaluating both +step and -step on axis j in one batch gp-predict call.
   (def- sweep ((s GpSearch) (p GpCandidate) (step f64) (j i64)) -> GpCandidate
     (let ((d (f64-vec-len (gpsearch-lo s))))
-      (if (fx>= j d) p
-        (let* ((base (gpcandidate-x p)) (x0 (f64-vec-ref base j))
-               (vp (clamp-coord s j x0 step)) (vm (clamp-coord s j x0 (f64- 0.0 step)))
-               (data (gp/gpmodel-x (gpsearch-model s))) (dl (f64-vec-len data))
-               (cp (if (f64= vp x0) (f64-vec-make 0 0.0) (f64-vec-set base j vp)))
-               (cm (if (f64= vm x0) (f64-vec-make 0 0.0) (f64-vec-set base j vm)))
-               (hp (and (fx> (f64-vec-len cp) 0) (not (repeated? cp data 0 dl d))))
-               (hm (and (fx> (f64-vec-len cm) 0) (not (repeated? cm data 0 dl d)))))
-          (cond
-            ((and hp hm)
-             (let ((pts (copy-pt cm 0 d d (copy-pt cp 0 d 0 (f64-vec-make (fxshl d 1) 0.0)))))
-               (match (gp/gp-predict (gpsearch-lim s) (gpsearch-model s) 2 pts nil)
-                 ((r/Err _) (sweep s (improve s (improve s p cp) cm) step (fx+ j 1)))
-                 ((r/Ok pr)
-                  (let* ((mu (gp/gpprediction-mean pr)) (vr (gp/gpprediction-variance pr))
-                         (sc0 (log-ei-core (f64- 0.0 (f64-vec-ref mu 0)) (f64sqrt (f64-vec-ref vr 0)) (f64- 0.0 (gpsearch-best s))))
-                         (p1 (if (f64> sc0 (gpcandidate-score p)) (make-gpcandidate cp sc0) p))
-                         (sc1 (log-ei-core (f64- 0.0 (f64-vec-ref mu 1)) (f64sqrt (f64-vec-ref vr 1)) (f64- 0.0 (gpsearch-best s))))
-                         (p2 (if (f64> sc1 (gpcandidate-score p1)) (make-gpcandidate cm sc1) p1)))
-                    (sweep s p2 step (fx+ j 1)))))))
-            (hp (sweep s (improve s p cp) step (fx+ j 1)))
-            (hm (sweep s (improve s p cm) step (fx+ j 1)))
-            (t (sweep s p step (fx+ j 1))))))))
+      (cond
+        ((fx>= j d) p)
+        ((fx= d 2) (sweep-2d-axis s (sweep-2d-axis s p step 0) step 1))
+        (t (let* ((base (gpcandidate-x p)) (x0 (f64-vec-ref base j))
+                  (vp (clamp-coord s j x0 step)) (vm (clamp-coord s j x0 (f64- 0.0 step)))
+                  (data (gp/gpmodel-x (gpsearch-model s))) (dl (f64-vec-len data))
+                  (cp (if (f64= vp x0) (f64-vec-make 0 0.0) (f64-vec-set base j vp)))
+                  (cm (if (f64= vm x0) (f64-vec-make 0 0.0) (f64-vec-set base j vm)))
+                  (hp (and (fx> (f64-vec-len cp) 0) (not (repeated? cp data 0 dl d))))
+                  (hm (and (fx> (f64-vec-len cm) 0) (not (repeated? cm data 0 dl d)))))
+             (cond
+               ((and hp hm)
+                (let ((pts (copy-pt cm 0 d d (copy-pt cp 0 d 0 (f64-vec-make (fxshl d 1) 0.0)))))
+                  (match (gp/gp-predict (gpsearch-lim s) (gpsearch-model s) 2 pts nil)
+                    ((r/Err _) (sweep s (improve s (improve s p cp) cm) step (fx+ j 1)))
+                    ((r/Ok pr)
+                     (let* ((mu (gp/gpprediction-mean pr)) (vr (gp/gpprediction-variance pr))
+                            (sc0 (log-ei-core (f64- 0.0 (f64-vec-ref mu 0)) (f64sqrt (f64-vec-ref vr 0)) (f64- 0.0 (gpsearch-best s))))
+                            (p1 (if (f64> sc0 (gpcandidate-score p)) (make-gpcandidate cp sc0) p))
+                            (sc1 (log-ei-core (f64- 0.0 (f64-vec-ref mu 1)) (f64sqrt (f64-vec-ref vr 1)) (f64- 0.0 (gpsearch-best s))))
+                            (p2 (if (f64> sc1 (gpcandidate-score p1)) (make-gpcandidate cm sc1) p1)))
+                       (sweep s p2 step (fx+ j 1)))))))
+               (hp (sweep s (improve s p cp) step (fx+ j 1)))
+               (hm (sweep s (improve s p cm) step (fx+ j 1)))
+               (t (sweep s p step (fx+ j 1)))))))))
+
+  ;; Scores all starts [start..end) across all groups in one batch gp-predict call, then refines each group's best seed.
+  (def- refine-groups ((s GpSearch) (pts f64-vec) (mu f64-vec) (vr f64-vec) (d i64)
+                       (off i64) (cnt i64) (width i64) (sweeps i64) (best GpCandidate)) -> GpCandidate
+    (if (fx>= off cnt) best
+      (let* ((j (fx+ off width)) (stop (if (fx< j cnt) j cnt))
+             (seed (pick-batch s pts mu vr d off stop (make-gpcandidate (gpsearch-lo s) (negative-infinity))))
+             (p (refine s seed 0.125 sweeps)))
+        (refine-groups s pts mu vr d stop cnt width sweeps
+          (if (f64> (gpcandidate-score p) (gpcandidate-score best)) p best)))))
 
   ;; Halves the box-relative radius on an unsuccessful sweep, with a hard evaluation bound.
   (def- refine ((s GpSearch) (p GpCandidate) (step f64) (left i64)) -> GpCandidate
@@ -285,12 +374,20 @@
         (groups s stop end width sweeps (if (f64> (gpcandidate-score p) (gpcandidate-score best)) p best)))))
 
   ;; Runs an acquisition search with prevalidated dimensions, bounds and incumbent.
+  ;; Batches all starting points across the four groups into one gp-predict call when no repeats are skipped.
   (def- suggest ((lim k/GpLimits) (model gp/GpModel) (lo f64-vec) (hi f64-vec) (best f64)
                    (opt GpBoOptions) (bases i64-vec)) -> (r/Result f64-vec str)
     (let* ((n (f64-vec-len (gp/gpmodel-y model))) (i (fx+ 1 (fx* 17 n))) (starts (narrow (gpbooptions-starts opt)))
+           (d (f64-vec-len lo)) (width (fx/ (fx+ starts 3) 4)) (sweeps (narrow (gpbooptions-sweeps opt)))
            (s (make-gpsearch lim model lo hi best bases))
-           (p (groups s i (fx+ i starts) (fx/ (fx+ starts 3) 4) (narrow (gpbooptions-sweeps opt))
-                (make-gpcandidate lo (negative-infinity)))))
+           (init (make-gpcandidate lo (negative-infinity)))
+           (p (bind ((raw f64-vec) (cnt i64)) (gather-starts s i (fx+ i starts) d 0 (f64-vec-make (fx* starts d) 0.0))
+                (if (fx= cnt starts)
+                  (match (gp/gp-predict lim model cnt raw nil)
+                    ((r/Err _) (groups s i (fx+ i starts) width sweeps init))
+                    ((r/Ok pr) (refine-groups s raw (gp/gpprediction-mean pr) (gp/gpprediction-variance pr)
+                                 d 0 cnt width sweeps init)))
+                  (groups s i (fx+ i starts) width sweeps init)))))
       (if (k/gp-finite? (gpcandidate-score p)) (r/Ok (gpcandidate-x p)) (r/Err "gp: no usable acquisition candidate"))))
 
   ;; Returns one feasible Log-EI suggestion for a minimization problem (the ask half of ask-tell).

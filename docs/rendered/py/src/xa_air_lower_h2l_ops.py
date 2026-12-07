@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 95 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 97 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -468,6 +468,98 @@ def xa_air_h2l_guard(cmp, args, fail, src, st):
     __th_1 = tail(next)
     __th_2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(test), head(next), None, fail, None, src), __th_1)
     return xa_air_h2l_open_blk(head(next), None, None, __th_2)
+
+# Guard an inline FFI base pointer (and optional byte offset) as fixnums with `wp > 0` (and `wp + wo > 0`),
+# branching to `fail` on any edge case and returning `(cons ptr-var st)` in the open fast block.
+# local
+def xa_air_h2l_emit_ffi_ptr_guard(p_op, off_op, kp, koff, fail, src, st):
+    s0 = (st if al_truthy(kp) else xa_air_h2l_emit_fix_guard(p_op, fail, src, st))
+    wpr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [p_op], s0)
+    s1 = xa_air_h2l_guard("l.gt", [[sym("var"), head(wpr)], [sym("imm-i"), 0]], fail, src, tail(wpr))
+    if (off_op is None):
+        sr = xa_air_h2l_emit_fresh("i64", "l.shr", [[sym("var"), head(wpr)], [sym("imm-i"), 3]], s1)
+        return xa_air_h2l_emit_fresh_attrs(
+            "ptr",
+            "l.i64.to.ptr",
+            [[sym("var"), head(sr)]],
+            [["cap", "ffi"]],
+            tail(sr)
+        )
+    else:
+        s2 = (s1 if al_truthy(koff) else xa_air_h2l_emit_fix_guard(off_op, fail, src, s1))
+        wor = xa_air_h2l_emit_fresh("i64", "l.val.bits", [off_op], s2)
+        sumr = xa_air_h2l_emit_fresh("i64", "l.add", [[sym("var"), head(wpr)], [sym("var"), head(wor)]], tail(wor))
+        s3 = xa_air_h2l_guard("l.gt", [[sym("var"), head(sumr)], [sym("imm-i"), 0]], fail, src, tail(sumr))
+        sr = xa_air_h2l_emit_fresh("i64", "l.shr", [[sym("var"), head(sumr)], [sym("imm-i"), 3]], s3)
+        return xa_air_h2l_emit_fresh_attrs(
+            "ptr",
+            "l.i64.to.ptr",
+            [[sym("var"), head(sr)]],
+            [["cap", "ffi"]],
+            tail(sr)
+        )
+
+# Inline constant-length (`0 <= klen <= 64`) `ffi-memcpy` / `ffi-copy-at` into `l.memcpy` with canonical
+# `(tc.load sandbox == 2)` and address guards, falling back to the cold runtime routine on edge cases.
+# local
+def xa_air_h2l_emit_ffi_copy(copy_at_p, args, orig_args, klen, valtbl, blocks, kmap, dst, attrs, st0):
+    src = xa_air_h2l_st_src(st0)
+    slow = xa_air_h2l_fresh_blk(st0)
+    fail = head(slow)
+    join = xa_air_h2l_fresh_blk(tail(slow))
+    sbm = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.tc.load",
+        [[sym("imm-type"), "i64"], [sym("imm-sym"), "sandbox"]],
+        tail(join)
+    )
+    sbc = xa_air_h2l_emit_fresh("b1", "l.eq", [[sym("var"), head(sbm)], [sym("imm-i"), 2]], tail(sbm))
+    sbo = xa_air_h2l_fresh_blk(tail(sbc))
+    s0 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    xa_air_h2l_open_blk(head(sbo), None, None, __th_2)
+            )(xa_air_h2l_close_blk(xa_air_h2l_br_term(head(sbc), fail, None, head(sbo), None, src), __th_1))
+    )(tail(sbo))
+    kd = xa_air_h2l_arg_fix_p(1, None, orig_args, args, kmap, valtbl, blocks)
+    kdo = (
+        xa_air_h2l_arg_fix_p(2, None, orig_args, args, kmap, valtbl, blocks)
+        if al_truthy(copy_at_p)
+        else None
+    )
+    ks = xa_air_h2l_arg_fix_p((3 if al_truthy(copy_at_p) else 2), None, orig_args, args, kmap, valtbl, blocks)
+    kso = (
+        xa_air_h2l_arg_fix_p(4, None, orig_args, args, kmap, valtbl, blocks)
+        if al_truthy(copy_at_p)
+        else None
+    )
+    dr = xa_air_h2l_emit_ffi_ptr_guard(nth(1, args), (nth(2, args) if al_truthy(copy_at_p) else None), kd, kdo, fail, src, s0)
+    sr = xa_air_h2l_emit_ffi_ptr_guard(nth((3 if al_truthy(copy_at_p) else 2), args), (nth(4, args) if al_truthy(copy_at_p) else None), ks, kso, fail, src, tail(dr))
+    s1 = (
+        xa_air_h2l_emit_facts(
+            None,
+            "l.memcpy",
+            [[sym("var"), head(dr)], [sym("var"), head(sr)], [sym("imm-i"), klen]],
+            None,
+            None,
+            tail(sr)
+        )
+        if (klen > 0)
+        else tail(sr)
+    )
+    res = xa_air_h2l_emit_fresh("val", "h.const", [[sym("imm-i"), klen]], s1)
+    s2 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), [head(res)], src), tail(res))
+    s3 = xa_air_h2l_open_blk(fail, None, ["cold"], s2)
+    ret = xa_air_h2l_emit_fresh_attrs(
+        "val",
+        "call.rt",
+        args,
+        ([["cap", "ffi"]] if (attrs is None) else attrs),
+        s3
+    )
+    s4 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), [head(ret)], src), tail(ret))
+    return xa_air_h2l_open_blk(head(join), [[dst, "val", None]], None, s4)
 
 # Inline certified affine `strbuf-push-byte!` updates for writable builders with spare capacity (the nursery or
 # current arena, or old space outside arenas: `xa-air-h2l-word-owner-guard`, the test the runtime appends apply).
@@ -3437,6 +3529,43 @@ def xa_air_h2l_inst_slow(ins, op, dsts, orig_args, args, facts, src, attrs, valt
         al_equal(d0ty, "f64") and
         al_truthy(xa_air_h2l_op_may_be_kind_p(nth(0, args), kmap, valtbl, blocks, "f64"))):
         return xa_air_h2l_lower_f64_unbox_op(orig_args, args, st0, kmap, dst, has_a0, ak0)
+    elif (al_equal(op, "call.rt") and
+        pairp(dsts) and
+        (tail(dsts) is None) and
+        ((d0ty is None) or al_equal(d0ty, "val")) and
+        pairp(args) and
+        al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-sym")) and
+        al_truthy((
+            lambda cn:
+                al_or(
+                    (
+                        (
+                            (
+                                lambda kc:
+                                    (al_bool((not (kc is None))) and (al_bool((tail(kc) >= 0)) and al_bool((tail(kc) <= 64))))
+                            )(xa_air_h2l_const_fixnum(nth(3, args), valtbl, blocks))
+                            if al_num_eq(xa_list_len(args), 4)
+                            else None
+                        )
+                        if al_equal(cn, "rt_ffi_memcpy")
+                        else None
+                    ),
+                    lambda: (
+                        (
+                            (
+                                lambda kc:
+                                    (al_bool((not (kc is None))) and (al_bool((tail(kc) >= 0)) and al_bool((tail(kc) <= 64))))
+                            )(xa_air_h2l_const_fixnum(nth(5, args), valtbl, blocks))
+                            if al_num_eq(xa_list_len(args), 6)
+                            else None
+                        )
+                        if al_equal(cn, "rt_ffi_copy_at")
+                        else None
+                    )
+                )
+        )(str(xa_air_v_op_arg1(nth(0, args)))))):
+        cat_p = al_equal(str(xa_air_v_op_arg1(nth(0, args))), "rt_ffi_copy_at")
+        return xa_air_h2l_emit_ffi_copy(cat_p, args, orig_args, tail(xa_air_h2l_const_fixnum(nth((5 if al_truthy(cat_p) else 3), args), valtbl, blocks)), valtbl, blocks, kmap, dst, attrs, st0)
     elif (al_equal(op, "call.rt") and
         pairp(dsts) and
         (tail(dsts) is None) and

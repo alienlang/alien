@@ -39,7 +39,7 @@
     (cond
       ((not (equal f "")) f)
       ((and (not (null e)) (not (equal e ""))) e)
-      (t (must (rt/rt-build-daemon "ext/ml" nil) "rt-build-daemon")))))
+      (t (must (rt/rt-build-daemon "." nil) "rt-build-daemon")))))
 
 ;; Formats an f64 to 3 decimal places.
 (def- fmt3 ((x f64)) -> str

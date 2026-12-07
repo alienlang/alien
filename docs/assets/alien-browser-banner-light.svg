@@ -21,6 +21,6 @@
 <path d="M 54 73 L 64 90 L 74 73" fill="none" stroke="#14b8a6" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/>
 <path d="M 64 72.5 L 64 73.5" fill="none" stroke="#0f766e" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/>
   </g>
-  <text x="118" y="61" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="38" font-weight="800" letter-spacing="2.2" fill="#1f2328">ALIENBROWSER</text>
-  <text x="120" y="96" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="500" letter-spacing="0.1" fill="#57606a">Capability-Isolated Browser &amp; Pure AML</text>
+  <text x="118" y="61" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="38" font-weight="800" letter-spacing="2.2" fill="#1f2328">ALIEN BROWSER</text>
+  <text x="120" y="96" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19.5" font-weight="500" letter-spacing="0.1" fill="#57606a">Capability-Isolated Browser &amp; Pure AML</text>
 </svg>

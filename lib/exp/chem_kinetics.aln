@@ -1,0 +1,372 @@
+;;; Pure gas-phase elementary, third-body and pressure-falloff kinetics in SI units.
+(module exp.chem_kinetics
+  (import result :as r)
+  (import macros)
+  (import exp.chem_stoich :as c)
+  (import exp.ml.math_pure :as m)
+  (import exp.stiff_core :as s)
+  (import exp.stiff_bdf :as bdf)
+  (export Arrhenius chem-arrhenius chem-arrhenius-rate Mechanism chem-mechanism
+    chem-rate-constants chem-production-rates chem-jacobian chem-kinetic-state chem-reactor-integrate)
+
+  ;; Arithmetic leaves stay in the compiler's unboxed scalar subset.
+  (defmacro lane (v i) `(f64-vec-ref ,v ,i))
+
+  ;; A binary64 result is never successful if one of its lanes is unordered or infinite.
+  (defmacro fin? (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
+
+  ;; Reinterpret a value after a checked dynamic type test.
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
+
+  ;; Modified Arrhenius parameters in compatible SI rate units, dimensionless beta and J/mol.
+  (struct Arrhenius (a f64) (beta f64) (ea f64))
+
+  ;; Negative activation energies and exponents are valid; a negative frequency factor is not.
+  (def- arrhenius? ((a f64) (beta f64) (ea f64)) -> bool
+    (and (fin? a) (not (f64< a 0.0)) (fin? beta) (fin? ea)))
+
+  ;; Construct a checked record without exposing its raw three-lane constructor.
+  (def chem-arrhenius ((a f64) (beta f64) (ea f64)) -> (r/Result Arrhenius str)
+    (if (arrhenius? a beta ea) (r/Ok (make-arrhenius a beta ea)) (r/Err "chem: invalid Arrhenius parameters")))
+
+  ;; Use a logarithmic exponent so a small A can offset a large activation/exponent term.
+  (def- arr-rate ((a f64) (beta f64) (ea f64) (logt f64) (rt f64)) -> f64
+    (cond ((f64= a 0.0) 0.0)
+      ((and (f64= beta 0.0) (f64= ea 0.0)) (f64- a 0.0))
+      (t (m/exp (f64+ (m/log a) (f64- (f64* beta logt) (f64/ ea rt)))))))
+
+  ;; Bound RT away from zero and overflow before evaluating kinetic exponents.
+  (def- temperature? ((temp f64)) -> bool (and (f64> temp 1.0e-200) (f64< temp 1.0e200)))
+
+  ;; Check the raw-f64 tag/layout, then revalidate fields before evaluating a supplied record.
+  (def (chem-arrhenius-rate a) ((record a) (temp f64)) -> (r/Result f64 str)
+    (if (not (and (arrhenius-p record) (temperature? temp))) (r/Err "chem: invalid rate input")
+      (let* (((p Arrhenius) (narrow record)) (a0 (arrhenius-a p)) (beta (arrhenius-beta p)) (ea (arrhenius-ea p)))
+        (if (not (arrhenius? a0 beta ea)) (r/Err "chem: invalid Arrhenius fields")
+          (let ((v (arr-rate a0 beta ea (m/log temp) (f64* 8.31446261815324 temp))))
+            (if (fin? v) (r/Ok v) (r/Err "chem: Arrhenius rate unrepresentable")))))))
+
+  ;; Rows of lhs/rhs/eff are per reaction; rows of atoms are per element.
+  (struct Mechanism (n int) (k int) (atoms i64-vec) (lhs i64-vec) (rhs i64-vec)
+    (params f64-vec) (eff f64-vec) (modes i64-vec))
+
+  ;; Validate packed unsigned integer lanes before any bounded native product.
+  (def- integer-lanes? ((v i64-vec) (i i64) (hi i64)) -> bool
+    (or (fx= i (len v)) (let ((x (i64-vec-ref v i)))
+      (and (fixnump x) (fx>= x 0) (fx<= x hi) (integer-lanes? v (fx+ i 1) hi)))))
+
+  ;; Validate packed amount or coefficient lanes; some callers admit signed coefficients.
+  (def- real-lanes? ((v f64-vec) (i i64) (signed bool)) -> bool
+    (or (fx= i (len v)) (let ((x (lane v i)))
+      (and (fin? x) (or signed (not (f64< x 0.0))) (real-lanes? v (fx+ i 1) signed)))))
+
+  ;; Each nonempty side is limited to eight molecular factors, which also bounds the Jacobian kernel.
+  (def- order ((v i64-vec) (i i64) (end i64) (sum i64)) -> i64
+    (if (fx= i end) sum (order v (fx+ i 1) end (fx+ sum (i64-vec-ref v i)))))
+
+  ;; An inert formula identity has no net reaction and is rejected.
+  (def- changes? ((lhs i64-vec) (rhs i64-vec) (i i64) (end i64)) -> bool
+    (and (fx< i end) (or (not (fx= (i64-vec-ref lhs i) (i64-vec-ref rhs i))) (changes? lhs rhs (fx+ i 1) end))))
+
+  ;; Exact net element contraction, with all factors already bounded to fit a fixnum.
+  (def- atom-sum ((a i64-vec) (lhs i64-vec) (rhs i64-vec) (row i64) (o i64) (j i64) (n i64) (sum i64)) -> i64
+    (if (fx= j n) sum
+      (let ((u (fx+ o j)))
+        (atom-sum a lhs rhs row o (fx+ j 1) n
+          (fx+ sum (fx* (i64-vec-ref a (fx+ row j)) (fx- (i64-vec-ref rhs u) (i64-vec-ref lhs u))))))))
+
+  ;; The checked mechanism never starts an integration with a leaky reaction.
+  (def- conserved? ((a i64-vec) (lhs i64-vec) (rhs i64-vec) (i i64) (o i64) (n i64)) -> bool
+    (or (fx= i (len a)) (and (fx= (atom-sum a lhs rhs i o 0 n 0) 0) (conserved? a lhs rhs (fx+ i n) o n))))
+
+  ;; Troe has alpha in [0,1], positive T3/T1 and optional positive T2 (zero means omitted).
+  (def- troe? ((p f64-vec) (i i64)) -> bool
+    (and (not (f64< (lane p (fx+ i 6)) 0.0)) (not (f64> (lane p (fx+ i 6)) 1.0))
+         (f64> (lane p (fx+ i 7)) 0.0) (f64> (lane p (fx+ i 8)) 0.0) (not (f64< (lane p (fx+ i 9)) 0.0))))
+
+  ;; One row has a nonnegative high-rate A, and falloff additionally requires positive low and high A.
+  (def- reactions? ((a i64-vec) (l i64-vec) (r0 i64-vec) (p f64-vec) (modes i64-vec) (n i64) (j i64)) -> bool
+    (or (fx= j (len modes))
+      (let* ((o (fx* j n)) (end (fx+ o n)) (k (fx* j 10)) (mode (i64-vec-ref modes j))
+             (ls (order l o end 0)) (rs (order r0 o end 0)))
+        (and (fx> ls 0) (fx<= ls 8) (fx> rs 0) (fx<= rs 8) (changes? l r0 o end)
+             (not (f64< (lane p k) 0.0))
+             (or (fx< mode 4) (and (f64> (lane p k) 0.0) (f64> (lane p (fx+ k 3)) 0.0)))
+             (or (fx< mode 6) (troe? p k)) (conserved? a l r0 0 o n)
+             (reactions? a l r0 p modes n (fx+ j 1))))))
+
+  ;; Each species occupies at least one element channel; sparse holes would hide unconserved material.
+  (def- column? ((a i64-vec) (i i64) (n i64)) -> bool
+    (and (fx< i (len a)) (or (fx> (i64-vec-ref a i) 0) (column? a (fx+ i n) n))))
+
+  ;; Integer element lanes were already checked before testing coverage.
+  (def- columns? ((a i64-vec) (i i64) (n i64)) -> bool
+    (or (fx= i n) (and (column? a i n) (columns? a (fx+ i 1) n))))
+
+  ;; Shared constructor/consumer validation prevents forged fields from reaching typed accessors.
+  (def- mechanism-data? ((cap (vec i64)) (n int) (k int) (a i64-vec) (l i64-vec) (r0 i64-vec)
+                         (p f64-vec) (eff f64-vec) (mode i64-vec)) -> bool
+    (let ((j (len mode)) (lanes (at cap 0)))
+      (and (fixnump n) (fixnump k) (fx> n 0) (fx<= n (at cap 1)) (fx> k 0) (fx<= k 118)
+           (fx> j 0) (fx<= j (at cap 2)) (fx<= (fx* j n) lanes) (fx<= (fx* k n) lanes)
+           (fx<= (fx* 10 j) lanes) (fx<= (fx* n n) lanes)
+           (fx= (len a) (fx* k n)) (fx= (len l) (fx* j n)) (fx= (len r0) (len l)) (fx= (len eff) (len l))
+           (fx= (len p) (fx* 10 j)) (integer-lanes? a 0 1000000) (columns? a 0 n)
+           (integer-lanes? l 0 8) (integer-lanes? r0 0 8) (integer-lanes? mode 0 7)
+           (real-lanes? p 0 t) (real-lanes? eff 0 nil) (reactions? a l r0 p mode n 0))))
+
+  ;; Mode = 2*family + reversible?; families: elementary, third-body, Lindemann, Troe.
+  ;; Parameter rows are (A beta Ea A_low beta_low Ea_low alpha T3 T1 T2), efficiencies are per reaction/species.
+  (def (chem-mechanism a) ((lim a) (n int) (k int) (atoms i64-vec) (lhs i64-vec) (rhs i64-vec)
+                           (p f64-vec) (eff f64-vec) (modes i64-vec)) -> (r/Result Mechanism str)
+    (let-result ((cap (c/chem-budget lim)))
+      (if (mechanism-data? cap n k atoms lhs rhs p eff modes)
+        (r/Ok (make-mechanism n k atoms lhs rhs p eff modes)) (r/Err "chem: invalid or unbalanced mechanism"))))
+
+  ;; Reject all malformed boxed shapes without trusting their tag as proof of field types.
+  (def- (checked-mechanism a) ((cap (vec i64)) (x a)) -> (r/Result Mechanism str)
+    (if (not (and (vecp x) (fx= (len x) 9) (mechanism-p x))) (r/Err "chem: malformed mechanism")
+      (let ((n (at x 1)) (k (at x 2)) (av (at x 3)) (lv (at x 4)) (rv (at x 5))
+            (pv (at x 6)) (ev (at x 7)) (mv (at x 8)))
+        (if (and (fixnump n) (fixnump k) (i64-vecp av) (i64-vecp lv) (i64-vecp rv)
+                 (f64-vecp pv) (f64-vecp ev) (i64-vecp mv)
+                 (mechanism-data? cap n k (narrow av) (narrow lv) (narrow rv) (narrow pv) (narrow ev) (narrow mv)))
+          (let (((model Mechanism) (narrow x))) (r/Ok model))
+          (r/Err "chem: invalid mechanism fields")))))
+
+  ;; Immutable, temperature-specific coefficients: high, low, inverse Kc, ln(Fcent) per reaction.
+  (struct Prepared (model Mechanism) (n i64) (rates f64-vec))
+
+  ;; Compute -ln(Kc)=sum(nu*g/RT)-sum(nu)*ln(P0/RT) using one bounded integer stoichiometry.
+  (def- reverse-log ((x Mechanism) (g f64-vec) (lnstd f64) (o i64) (i i64) (dg f64) (dn i64)) -> f64
+    (if (fx= i (len g)) (f64- dg (f64* (f64 dn) lnstd))
+      (let* ((j (fx+ o i)) (nu (fx- (i64-vec-ref (mechanism-rhs x) j) (i64-vec-ref (mechanism-lhs x) j))))
+        (reverse-log x g lnstd o (fx+ i 1) (f64+ dg (f64* (f64 nu) (lane g i))) (fx+ dn nu)))))
+
+  ;; Evaluate Troe's broadening center from the optional three exponential contributions.
+  (def- log-center ((p f64-vec) (o i64) (temp f64)) -> f64
+    (let* ((alpha (lane p (fx+ o 6))) (t3 (lane p (fx+ o 7))) (t1 (lane p (fx+ o 8))) (t2 (lane p (fx+ o 9)))
+           (f0 (f64* (f64- 1.0 alpha) (m/exp (f64/ (f64- 0.0 temp) t3))))
+           (f1 (f64* alpha (m/exp (f64/ (f64- 0.0 temp) t1))))
+           (f2 (if (f64= t2 0.0) 0.0 (m/exp (f64/ (f64- 0.0 t2) temp)))))
+      (m/log (f64+ (f64+ f0 f1) f2))))
+
+  ;; Precompute all thermodynamic factors once per batch, never once per Newton RHS evaluation.
+  (def- prepare-loop ((x Mechanism) (g f64-vec) (temp f64) (lt f64) (rt f64) (std f64) (j i64) (v !f64-vec))
+    -> (r/Result Prepared str)
+    (if (fx= j (len (mechanism-modes x))) (r/Ok (make-prepared x (len g) v))
+      (let* ((mode (i64-vec-ref (mechanism-modes x) j)) (k (fx* j 10)) (o (fx* j 4)) (p (mechanism-params x))
+             (hi (arr-rate (lane p k) (lane p (fx+ k 1)) (lane p (fx+ k 2)) lt rt))
+             (lo (if (fx< mode 4) 0.0 (arr-rate (lane p (fx+ k 3)) (lane p (fx+ k 4)) (lane p (fx+ k 5)) lt rt)))
+             (rev (if (fx= (fxmod mode 2) 0) 0.0 (m/exp (reverse-log x g std (fx* j (len g)) 0 0.0 0))))
+             (fc (if (fx< mode 6) 0.0 (log-center p k temp))))
+        (if (and (fin? hi) (fin? lo) (fin? rev) (fin? fc)
+                 (or (fx< mode 4) (and (f64> hi 0.0) (f64> lo 0.0)))
+                 (or (fx= (fxmod mode 2) 0) (f64> rev 0.0)))
+          (prepare-loop x g temp lt rt std (fx+ j 1)
+            (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v o hi) (fx+ o 1) lo) (fx+ o 2) rev) (fx+ o 3) fc))
+          (r/Err "chem: unrepresentable kinetic coefficient")))))
+
+  ;; Public thermochemical input is checked against the exact mechanism width.
+  (def- prepare ((x Mechanism) (temp f64) (g f64-vec)) -> (r/Result Prepared str)
+    (if (not (and (fixnump (mechanism-n x)) (= (len g) (mechanism-n x)) (temperature? temp) (real-lanes? g 0 t)))
+      (r/Err "chem: invalid kinetic thermochemistry")
+      (let ((rt (f64* 8.31446261815324 temp)))
+        (prepare-loop x g temp (m/log temp) rt (f64- 11.512925464970229 (m/log rt)) 0
+          (f64-vec-make (fx* 4 (len (mechanism-modes x))) 0.0)))))
+
+  ;; Thermal rate input and concentrations are independently checked before growing any buffer.
+  (def- (setup a b) ((lim a) (record b) (temp f64) (g f64-vec) (x f64-vec)) -> (r/Result Prepared str)
+    (let-result ((cap (c/chem-budget lim)) (model (checked-mechanism cap record)))
+      (if (and (= (len x) (mechanism-n model)) (real-lanes? x 0 nil)) (prepare model temp g)
+        (r/Err "chem: invalid concentration vector"))))
+
+  ;; Effective third-body concentration, [M] = sum(eff_i*[i]).
+  (def- collider ((eff f64-vec) (x f64-vec) (o i64) (j i64) (sum f64)) -> f64
+    (if (fx= j (len x)) sum (collider eff x o (fx+ j 1) (f64+ sum (f64* (lane eff (fx+ o j)) (lane x j))))))
+
+  ;; Return the Troe broadening factor and its derivative in ln(Pr); the Lindemann factor is one.
+  (def- broadening ((fc f64) (lp f64) (troe bool)) -> (pair f64 f64)
+    (cond ((not troe) (cons 1.0 0.0))
+      ((not (fin? lp)) (cons (m/exp (f64* fc 0.01922322479335975)) 0.0))
+      (t (let* ((b (f64/ fc 2.302585092994046)) (n (f64- 0.75 (f64* 1.27 b)))
+                (u (f64+ (f64/ lp 2.302585092994046) (f64- -0.4 (f64* 0.67 b))))
+                (v (f64- n (f64* 0.14 u))) (uu (f64* u u)) (vv (f64* v v)) (d (f64+ uu vv))
+                (slope (f64/ (f64* (f64* -2.0 (f64* b n)) (f64* u v)) (f64* d d))))
+           (cons (m/exp (f64* fc (f64/ vv d))) slope)))))
+
+  ;; Stable logistic ratios avoid overflow at high or low reduced pressure.
+  (def- falloff ((hi f64) (lo f64) (fc f64) (troe bool) (cm f64)) -> (pair f64 f64)
+    (if (not (f64> cm 0.0))
+      (cons 0.0 (if (f64= cm 0.0) (f64* lo (if troe (m/exp (f64* fc 0.01922322479335975)) 1.0)) 0.0))
+      (let* ((lp (f64- (f64+ (m/log lo) (m/log cm)) (m/log hi)))
+             (high (f64> lp 0.0)) (u (m/exp (if high (f64- 0.0 lp) lp))) (d (f64+ 1.0 u))
+             (l (f64/ 1.0 d)) (s (f64/ u d)) (b (broadening fc lp troe))
+             (f (car b)) (q (if high s l)))
+        (cons (f64* f (if high (f64* hi l) (f64* (f64* lo cm) l)))
+              (f64* (f64* (f64* lo q) f) (f64+ q (cdr b)))))))
+
+  ;; Forward effective rate and analytical derivative with respect to collider concentration.
+  (def- effective ((p Prepared) (x f64-vec) (j i64)) -> (pair f64 f64)
+    (let* ((model (prepared-model p)) (mode (i64-vec-ref (mechanism-modes model) j)) (v (prepared-rates p))
+           (o (fx* 4 j)) (hi (lane v o)))
+      (if (fx< mode 2) (cons hi 0.0)
+        (let ((cm (collider (mechanism-eff model) x (fx* j (prepared-n p)) 0 0.0)))
+          (cond ((not (fin? cm)) (cons cm cm))
+            ((fx< mode 4) (cons (f64* hi cm) hi))
+            (t (falloff hi (lane v (fx+ o 1)) (lane v (fx+ o 3)) (fx>= mode 6) cm)))))))
+
+  ;; Pack forward/reverse rate pairs in reaction order.
+  (def- constants ((p Prepared) (x f64-vec) (j i64) (out !f64-vec)) -> f64-vec
+    (if (fx= (fx* j 2) (len out)) out
+      (let* ((f (car (effective p x j))) (rev (lane (prepared-rates p) (fx+ 2 (fx* j 4)))) (o (fx* j 2)))
+        (constants p x (fx+ j 1) (f64-vec-set (f64-vec-set out o f) (fx+ o 1) (f64* f rev))))))
+
+  ;; Rate multiplication uses integer powers, so the derivative is well defined even for a zero lane.
+  (def- monomial ((v f64-vec) (a i64-vec) (o i64) (j i64) (d i64) (p f64)) -> f64
+    (if (fx= j (len v)) p
+      (let ((e (i64-vec-ref a (fx+ o j))))
+        (cond ((fx= j d) (if (fx= e 0) 0.0 (monomial v a o (fx+ j 1) d (mul-power (lane v j) (fx- e 1) (f64* p (f64 e))))))
+          ((fx= e 0) (monomial v a o (fx+ j 1) d (f64- p 0.0)))
+          (t (monomial v a o (fx+ j 1) d (mul-power (lane v j) e p)))))))
+
+  ;; Multiply left-to-right to make concentration powers target-independent.
+  (def- mul-power ((x f64) (k i64) (prod f64)) -> f64
+    (if (fx= k 0) (f64- prod 0.0) (mul-power x (fx- k 1) (f64* prod x))))
+
+  ;; Apply the stoichiometric production update to one output column.
+  (def- scatter ((l i64-vec) (r0 i64-vec) (o i64) (n i64) (width i64) (col i64) (i i64) (val f64) (out !f64-vec))
+    -> !f64-vec
+    (if (fx= i n) out
+      (let* ((k (fx+ i o)) (nu (fx- (i64-vec-ref r0 k) (i64-vec-ref l k))) (j (fx+ (fx* i width) col)))
+        (if (fx= nu 0) (scatter l r0 o n width col (fx+ i 1) (f64- val 0.0) out)
+          (scatter l r0 o n width col (fx+ i 1) (f64- val 0.0)
+            (f64-vec-set out j (f64+ (lane out j) (f64* (f64 nu) val))))))))
+
+  ;; Pass zero reversibility without evaluating a potentially ill-scaled unused monomial.
+  (def- reverse-monomial ((x f64-vec) (a i64-vec) (o i64) (d i64) (factor f64)) -> f64
+    (if (f64= factor 0.0) 0.0 (monomial x a o 0 d factor)))
+
+  ;; Walk reactions in a stable order and accumulate both rate of progress and production.
+  (def- production ((p Prepared) (x f64-vec) (j i64) (rates !f64-vec) (out !f64-vec)) -> (pair f64-vec f64-vec)
+    (if (fx= j (len rates))
+      (cons rates out)
+      (let* ((n (prepared-n p))
+             (model (prepared-model p))
+             (o (fx* j n))
+             (k (car (effective p x j)))
+             (rev (lane (prepared-rates p) (fx+ 2 (fx* 4 j))))
+             (w (f64* k (f64- (monomial x (mechanism-lhs model) o 0 -1 1.0)
+                            (reverse-monomial x (mechanism-rhs model) o -1 rev)))))
+        (production p x (fx+ j 1) (f64-vec-set rates j w)
+          (scatter (mechanism-lhs model) (mechanism-rhs model) o n 1 0 0 w out)))))
+
+  ;; Skip a derivative whose reaction order is zero before scanning that row's concentration factors.
+  (def- derivative ((x f64-vec) (a i64-vec) (o i64) (d i64) (factor f64)) -> f64
+    (if (or (f64= factor 0.0) (fx= (i64-vec-ref a (fx+ o d)) 0)) 0.0
+      (monomial x a o 0 d factor)))
+
+  ;; Product rule at any concentration, including analytic collider and Troe derivatives.
+  (def- jac-columns ((p Prepared) (x f64-vec) (o i64) (k f64) (slope f64) (net f64) (rev f64) (col i64) (out !f64-vec))
+    -> !f64-vec
+    (if (fx= col (prepared-n p)) out
+      (let* ((model (prepared-model p)) (l (mechanism-lhs model)) (r0 (mechanism-rhs model)) (n (prepared-n p))
+             (dk (if (f64= slope 0.0) 0.0 (f64* slope (lane (mechanism-eff model) (fx+ o col)))))
+             (dnet (f64- (derivative x l o col 1.0) (derivative x r0 o col rev)))
+             (val (f64+ (f64* k dnet) (f64* dk net))))
+        (jac-columns p x o (f64- k 0.0) (f64- slope 0.0) (f64- net 0.0) (f64- rev 0.0) (fx+ col 1)
+          (if (f64= val 0.0) out (scatter l r0 o n n col 0 val out))))))
+
+  ;; Combine independent reaction derivatives into the dense row-major species Jacobian.
+  (def- jac-loop ((p Prepared) (x f64-vec) (j i64) (out !f64-vec)) -> f64-vec
+    (let ((model (prepared-model p)))
+      (if (fx= j (len (mechanism-modes model))) out
+        (let* ((r0 (effective p x j)) (o (fx* j (prepared-n p))) (rev (lane (prepared-rates p) (fx+ 2 (fx* j 4))))
+               (net (if (f64= (cdr r0) 0.0) 0.0
+                      (f64- (monomial x (mechanism-lhs model) o 0 -1 1.0)
+                            (reverse-monomial x (mechanism-rhs model) o -1 rev)))))
+          (jac-loop p x (fx+ j 1) (jac-columns p x o (car r0) (cdr r0) net rev 0 out))))))
+
+  ;; A single implementation is shared by the public Jacobian and the implicit solver.
+  (def- jacobian ((p Prepared) (x f64-vec)) -> f64-vec
+    (let ((n (prepared-n p))) (jac-loop p x 0 (f64-vec-make (fx* n n) 0.0))))
+
+  ;; Return effective (kf, kr) pairs, with kr zero for an irreversible reaction.
+  (def (chem-rate-constants a b) ((lim a) (model b) (temp f64) (g-rt f64-vec) (x f64-vec)) -> (r/Result f64-vec str)
+    (let-result ((p (setup lim model temp g-rt x)))
+      (let ((v (constants p x 0 (f64-vec-make (fx* 2 (len (mechanism-modes (prepared-model p)))) 0.0))))
+        (if (real-lanes? v 0 nil) (r/Ok v) (r/Err "chem: unrepresentable rate constants")))))
+
+  ;; Return (net rate of progress by reaction . net production rate by species).
+  (def (chem-production-rates a b) ((lim a) (model b) (temp f64) (g-rt f64-vec) (x f64-vec))
+    -> (r/Result (pair f64-vec f64-vec) str)
+    (let-result ((p (setup lim model temp g-rt x)))
+      (let ((v (prod p x)))
+        (if (and (real-lanes? (car v) 0 t) (real-lanes? (cdr v) 0 t)) (r/Ok v) (r/Err "chem: nonfinite production rate")))))
+
+  ;; Allocate only mechanism-bounded dense workspaces.
+  (def- prod ((p Prepared) (x f64-vec)) -> (pair f64-vec f64-vec)
+    (production p x 0 (f64-vec-make (len (mechanism-modes (prepared-model p))) 0.0) (f64-vec-make (prepared-n p) 0.0)))
+
+  ;; Return d(production_i)/d(concentration_j) in row-major order.
+  (def (chem-jacobian a b) ((lim a) (model b) (temp f64) (g-rt f64-vec) (x f64-vec)) -> (r/Result f64-vec str)
+    (let-result ((p (setup lim model temp g-rt x)))
+      (let ((v (jacobian p x)))
+        (if (real-lanes? v 0 t) (r/Ok v) (r/Err "chem: nonfinite kinetic Jacobian")))))
+
+  ;; Use one validation/pass through thermal preparation when both rates and Jacobian are needed.
+  (def (chem-kinetic-state a b) ((lim a) (model b) (temp f64) (g-rt f64-vec) (x f64-vec))
+    -> (r/Result (tuple f64-vec f64-vec f64-vec) str)
+    (let-result ((p (setup lim model temp g-rt x)))
+      (let ((v (prod p x)) (j (jacobian p x)))
+        (if (and (real-lanes? (car v) 0 t) (real-lanes? (cdr v) 0 t) (real-lanes? j 0 t))
+          (let (((out (tuple f64-vec f64-vec f64-vec)) (vec (car v) (cdr v) j))) (r/Ok out))
+          (r/Err "chem: nonfinite kinetic state")))))
+
+  ;; Double-check each original element inventory after integration, independently of the BDF error norm.
+  (def- inventory ((a i64-vec) (x f64-vec) (o i64) (j i64) (sum f64)) -> f64
+    (if (fx= j (len x)) sum
+      (inventory a x o (fx+ j 1) (f64+ sum (f64* (f64 (i64-vec-ref a (fx+ j o))) (lane x j))))))
+
+  ;; Check each occupied inventory relatively, including subnormal amounts. An absent element must stay absent.
+  (def- inventory? ((a i64-vec) (x f64-vec) (y f64-vec) (o i64)) -> bool
+    (or (fx= o (len a))
+      (let* ((s0 (inventory a x o 0 0.0)) (s1 (inventory a y o 0 0.0)) (d (f64- s1 s0)))
+        (and (fin? s0) (fin? s1)
+             (if (f64= s0 0.0) (f64= s1 0.0)
+               (let ((rel (f64/ d s0))) (and (f64< rel 9.0e-14) (f64> rel -9.0e-14))))
+             (inventory? a x y (fx+ o (len x)))))))
+
+  ;; Use the batch's initial concentration scale, not an arbitrary absolute floor.
+  (def- concentration-max ((x f64-vec) (i i64) (mx f64)) -> f64
+    (if (fx= i (len x)) (f64- mx 0.0)
+      (let ((z (lane x i))) (concentration-max x (fx+ i 1) (if (f64> z mx) z (f64- mx 0.0))))))
+
+  ;; Remove only negative zero overshoots within the smaller of the tolerance and roundoff budget.
+  (def- clamp-overshoot ((y !f64-vec) (i i64) (lo f64)) -> f64-vec
+    (if (fx= i (len y)) y
+      (let ((x (lane y i)))
+        (clamp-overshoot (if (and (f64< x 0.0) (or (f64> x lo) (f64= x lo))) (f64-vec-set y i 0.0) y)
+          (fx+ i 1) (f64- lo 0.0)))))
+
+  ;; Preserve fast endpoints that contain no negative values, and use a fresh vector for correction.
+  (def- corrected-endpoint ((x f64-vec) (y f64-vec) (atol f64)) -> f64-vec
+    (if (real-lanes? y 0 nil) y
+      (let* ((roundoff (f64* 1.0e-14 (concentration-max x 0 0.0))) (tol (if (f64< atol roundoff) atol roundoff)))
+        (clamp-overshoot (f64-vec-scale y 1.0) 0 (f64- 0.0 tol)))))
+
+  ;; Solve an isothermal, fixed-volume batch with variable-order BDF and the analytical Jacobian.
+  ;; The endpoint is returned only if it is nonnegative, finite and conserves the supplied elements.
+  (def (chem-reactor-integrate a b) ((lim a) (record b) (temp f64) (g-rt f64-vec) (x f64-vec)
+                                     (duration f64) (rtol f64) (atol f64)) -> (r/Result f64-vec str)
+    (if (not (and (fin? duration) (not (f64< duration 0.0)))) (r/Err "chem: invalid integration time")
+      (let-result ((cap (c/chem-budget lim)) (p (setup lim record temp g-rt x))
+                   (policy (s/stiff-limits (at cap 0) (at cap 3))) (opts (s/stiff-tolerances rtol atol)))
+        (let ((a (mechanism-atoms (prepared-model p))))
+          (if (not (inventory? a x x 0)) (r/Err "chem: unrepresentable initial element inventory")
+            (let-result ((run (bdf/stiff-bdf-jac
+                               (lambda ((_tm f64) (y f64-vec)) -> f64-vec (cdr (prod p y)))
+                               (lambda ((_tm f64) (y f64-vec)) -> f64-vec (jacobian p y)) 0.0 duration x opts policy)))
+              (let ((out (corrected-endpoint x (at run 1) atol)))
+                (if (and (real-lanes? out 0 nil) (inventory? a x out 0)) (r/Ok out)
+                  (r/Err "chem: reactor endpoint failed positivity or conservation"))))))))))

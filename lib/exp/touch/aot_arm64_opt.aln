@@ -8,7 +8,10 @@
   (import exp.touch.proto_ids :as p)
   (import result :as res)
   (export fold-expr expr-has-self-tail? expr-has-call? pow2-shift
-          LitKey LKInt LKNil LKBool lit-key-eq? expr-lit-key lit-cache-lookup)
+          LitKey LKInt LKNil LKBool lit-key-eq? expr-lit-key lit-cache-lookup
+          all-const-amvals? encode-kvec-bytes
+          align16 param-reg-mask save-area-bytes runtime-struct-tag i59-op-id
+          expr-is-nil? expr-is-atom? all-leaf-atoms? trim-vnode-args)
 
   ;; Key for the 4-entry x12..x15 repeat-literal cache in lower-into-slots.
   ;; Avoids pre-multiplying MEInt by 8 (which overflows Alien 61-bit fixnums
@@ -235,4 +238,95 @@
   (def- progn-tail? ((es (list fe/MirExpr))) -> bool
     (cond ((null es) nil)
           ((null (cdr es)) (expr-has-self-tail? (car es)))
-          (t (progn-tail? (cdr es))))))
+          (t (progn-tail? (cdr es)))))
+
+  ;; True iff every expression in es is an in-range compile-time scalar literal
+  ;; (MENil / MEBool / MEInt in I_MOB range) suitable for a .rodata AmVal[] table.
+  (def all-const-amvals? ((es (list fe/MirExpr))) -> bool
+    (if (null es)
+      t
+      (let ((ok (match (car es)
+                  ((fe/MENil) t)
+                  ((fe/MEBool _) t)
+                  ((fe/MEInt v) (p/am-i-mob-in-range v))
+                  (_ nil))))
+        (if ok (all-const-amvals? (cdr es)) nil))))
+
+  (def- sb-push-u16! ((sb !strbuf) (h i64)) -> !strbuf
+    (strbuf-push-byte!
+      (strbuf-push-byte! sb (fxand h 255))
+      (fxand (fxshr h 8) 255)))
+
+  (def- sb-push-amval! ((sb !strbuf) (e fe/MirExpr)) -> !strbuf
+    (match e
+      ((fe/MENil) (sb-push-u16! (sb-push-u16! (sb-push-u16! (sb-push-u16! sb 1) 0) 0) 0))
+      ((fe/MEBool b) (sb-push-u16! (sb-push-u16! (sb-push-u16! (sb-push-u16! sb (if b 17 9)) 0) 0) 0))
+      ((fe/MEInt v)
+       (let* ((h0 (* (fxand v 8191) 8))
+              (v1 (fxshr v 13)))
+         (sb-push-u16!
+           (sb-push-u16!
+             (sb-push-u16!
+               (sb-push-u16! sb h0)
+               (fxand v1 65535))
+             (fxand (fxshr v1 16) 65535))
+           (fxand (fxshr v1 32) 65535))))
+      (_ sb)))
+
+  (def- encode-kvec-sb ((es (list fe/MirExpr)) (sb !strbuf)) -> str
+    (if (null es)
+      (strbuf-to-str sb)
+      (encode-kvec-sb (cdr es) (sb-push-amval! sb (car es)))))
+
+  ;; Serialize a non-empty list of compile-time scalar MirExprs to 8B-aligned LE AmVal bytes.
+  (def encode-kvec-bytes ((es (list fe/MirExpr))) -> str
+    (encode-kvec-sb es (strbuf-new (* (len es) 8))))
+
+  (def align16 ((n i64)) -> i64
+    (let ((r (fxand n 15)))
+      (if (= r 0) n (+ n (- 16 r)))))
+
+  (def param-reg-mask ((np i64)) -> i64
+    (let ((k (if (> np 6) 6 np)))
+      (- (fxshl 1 k) 1)))
+
+  ;; Exact save-area byte size (16B aligned: 32..80 when slots=0, 48..96 when slots>0).
+  (def save-area-bytes ((slots-bytes i64) (used-regs i64)) -> i64
+    (+ (if (= slots-bytes 0) 32 48)
+       (if (= (fxand used-regs 3) 0) 0 16)
+       (if (= (fxand used-regs 12) 0) 0 16)
+       (if (= (fxand used-regs 48) 0) 0 16)))
+
+  (def runtime-struct-tag ((tidx i64) (cid i64)) -> i64
+    (let ((tid (if (or (= tidx 32512) (= tidx 32000)) tidx (+ tidx 1))))
+      (+ (* tid 65536) cid)))
+
+  (def i59-op-id ((op str)) -> i64
+    (cond
+      ((equal op "+") 0) ((equal op "-") 1) ((equal op "*") 2) ((equal op "/") 3)
+      ((equal op "%") 4) ((equal op "shl") 5) ((equal op "shr-a") 6) ((equal op "shr-l") 7)
+      ((equal op "bit-and") 8) ((equal op "bit-or") 9) ((equal op "bit-xor") 10)
+      ((equal op "<") 11) ((equal op "<=") 12) ((equal op ">") 13) ((equal op ">=") 14)
+      ((equal op "mob-min") 15) ((equal op "mob-max") 16) ((equal op "mob-abs") 17)
+      (t -1)))
+
+  (def expr-is-nil? ((e fe/MirExpr)) -> bool
+    (match e ((fe/MENil) t) (_ nil)))
+
+  (def expr-is-atom? ((e fe/MirExpr)) -> bool
+    (match e ((fe/MENil) t) ((fe/MEBool _) t) ((fe/MEInt _) t) ((fe/MEVar _) t) (_ nil)))
+
+  (def all-leaf-atoms? ((xs (list fe/MirExpr))) -> bool
+    (cond ((null xs) t) ((expr-is-atom? (car xs)) (all-leaf-atoms? (cdr xs))) (t nil)))
+
+  (def trim-vnode-args ((kind i64) (key fe/MirExpr) (props fe/MirExpr)
+                        (binds fe/MirExpr) (children fe/MirExpr) (style fe/MirExpr)
+                        (extra fe/MirExpr)) -> (list fe/MirExpr)
+    (let ((ke (fe/MEInt kind)))
+      (cond
+        ((not (expr-is-nil? extra)) (list ke key props binds children style extra))
+        ((not (expr-is-nil? style)) (list ke key props binds children style))
+        ((not (expr-is-nil? children)) (list ke key props binds children))
+        ((not (expr-is-nil? binds)) (list ke key props binds))
+        ((not (expr-is-nil? props)) (list ke key props))
+        (t (list ke key))))))

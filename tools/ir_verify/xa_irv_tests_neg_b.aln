@@ -356,7 +356,7 @@
       (list 0 "xfn_r33_326")
       (list 18 5) (list 1 5 4) (list 20 0)
       (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 1 4 5) (list 19 5) (list 21) (list 0 9)
-      (list 70 2 0) (list 11 2 8704) (list 15 0 "xfn_other") (list 3 2 24 0) (list 71 208 2)
+      (list 70 2 0) (list 11 2 8704) (list 15 0 "xfn:other") (list 3 2 24 0) (list 71 208 2)
       (list 1 4 5) (list 19 5) (list 21))
     ;; 327. rev-1 R48 HIGH-1: `sete dl` keeps bits 8..63 of a TC base (page aligned, so the value is unchanged), which
     ;;      stays a TC pointer: no gs:[0] forgery, rbp escape or return-address overwrite
@@ -2784,7 +2784,8 @@
     ;; 941. a root entrypoint (no caller in the dump) reading r10 as a closure
     (xav-amir-neg "air-mir-neg-w8-root-reads-r10" "xfn_w8c_10" 0 t
       (list 0 "xfn_w8c_10") (list 2 0 10 36) (list 21))
-    ;; 942. a root entrypoint forwarding its entry r10 to a closure body (W7-4 trusted the root's entry r10)
+    ;; 942. a root entrypoint forwarding its entry r10 to a closure body (W7-4 trusted the root's entry r10; refused at
+    ;; the forwarding jump since W9-3: only the body's own closure enters it)
     (cons "air-mir-neg-w8-root-forward"
       (list 'xa-air-mir-dump "neg" nil nil
         (list (list "xfn_w8c_11" 0 80 t (list (list 0 "xfn_w8c_11") (list 7 "xfn_lam_w8c11")))
@@ -2824,12 +2825,12 @@
 ;; metadata is still refused by the fused pre-pass.
 (def- xav-air-neg-group-44 () -> list
   (list
-    ;; 948. a guarded caller enters a closure body that forges r10 and jumps back to its own entry
+    ;; 948. a guarded caller enters a closure body (through its code word) that forges r10 and jumps back to its own entry
     (cons "air-mir-neg-w8-self-recursive-env"
       (list 'xa-air-mir-dump "neg" nil nil
         (list (list "xfn_w8c_17" 0 80 t
                 (list (list 0 "xfn_w8c_17") (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lw8x") (list 1 10 7)
-                      (list 7 "xfn_w8c_17f") (list 0 ".Lw8x") (list 21)))
+                      (list 2 11 10 4) (list 60 11) (list 0 ".Lw8x") (list 21)))
               (list "xfn_w8c_17f" 0 80 t
                 (list (list 0 "xfn_w8c_17f") (list 2 0 10 36) (list 10 0 0) (list 5 "e" ".Lw8q") (list 4 10 4198400)
                       (list 7 "xfn_w8c_17f") (list 0 ".Lw8q") (list 21))))))
@@ -2838,7 +2839,7 @@
       (list 'xa-air-mir-dump "neg" nil nil
         (list (list "xfn_w8c_23" 0 80 t
                 (list (list 0 "xfn_w8c_23") (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lw8x") (list 1 10 7)
-                      (list 7 "xfn_w8c_23f") (list 0 ".Lw8x") (list 21)))
+                      (list 2 11 10 4) (list 60 11) (list 0 ".Lw8x") (list 21)))
               (list "xfn_w8c_23f" 0 80 t
                 (list (list 0 "xfn_w8c_23f") (list 18 5) (list 1 5 4) (list 20 0) (list 2 0 10 36) (list 10 0 0)
                       (list 5 "e" ".Lw8q") (list 4 10 4198400) (list 9 "xfn_w8c_23f") (list 0 ".Lw8q") (list 1 4 5)
@@ -2848,27 +2849,18 @@
       (list 'xa-air-mir-dump "neg" nil nil
         (list (list "xfn_w8c_18" 0 80 t (list (list 0 "xfn_w8c_18") (list 2 0 10 36) (list 21)))
               (list "xfn_lam_w8c18" 0 80 t (list (list 0 "xfn_lam_w8c18") (list 7 "xfn_w8c_18"))))))
-    ;; 951. two unreferenced readers calling each other (mutual recursion, no producer)
+    ;; 951. two unreferenced readers taking each other's entry address (a reader-only cycle, no producer)
     (cons "air-mir-neg-w8-mutual-recursion"
       (list 'xa-air-mir-dump "neg" nil nil
-        (list (list "xfn_w8c_19a" 0 80 t
-                (list (list 0 "xfn_w8c_19a") (list 2 0 10 36) (list 10 0 0) (list 5 "e" ".Lw8a") (list 7 "xfn_w8c_19b")
-                      (list 0 ".Lw8a") (list 21)))
-              (list "xfn_w8c_19b" 0 80 t
-                (list (list 0 "xfn_w8c_19b") (list 2 0 10 36) (list 10 0 0) (list 5 "e" ".Lw8b") (list 7 "xfn_w8c_19a")
-                      (list 0 ".Lw8b") (list 21))))))
-    ;; 952. the named program entry in a reader cycle that a guarded producer reaches
+        (list (list "xfn_w8c_19a" 0 80 t (list (list 0 "xfn_w8c_19a") (list 2 0 10 36) (list 15 1 "xfn_w8c_19b") (list 21)))
+              (list "xfn_w8c_19b" 0 80 t (list (list 0 "xfn_w8c_19b") (list 2 0 10 36) (list 15 1 "xfn_w8c_19a") (list 21))))))
+    ;; 952. the named program entry in a reader cycle that a producer reaches (entry addresses only)
     (cons "air-mir-neg-w8-top-in-cycle"
       (list 'xa-air-mir-dump "neg" nil nil
         (list (list "xfn___air_top_init" 0 80 t
-                (list (list 0 "xfn___air_top_init") (list 2 0 10 36) (list 10 0 0) (list 5 "e" ".Lw8a")
-                      (list 7 "xfn_w8c_20b") (list 0 ".Lw8a") (list 21)))
-              (list "xfn_w8c_20b" 0 80 t
-                (list (list 0 "xfn_w8c_20b") (list 2 0 10 36) (list 10 0 0) (list 5 "e" ".Lw8b")
-                      (list 7 "xfn___air_top_init") (list 0 ".Lw8b") (list 21)))
-              (list "xfn_w8c_20" 0 80 t
-                (list (list 0 "xfn_w8c_20") (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lw8x") (list 1 10 7)
-                      (list 7 "xfn_w8c_20b") (list 0 ".Lw8x") (list 21))))))
+                (list (list 0 "xfn___air_top_init") (list 2 0 10 36) (list 15 1 "xfn_w8c_20b") (list 21)))
+              (list "xfn_w8c_20b" 0 80 t (list (list 0 "xfn_w8c_20b") (list 2 0 10 36) (list 15 1 "xfn___air_top_init") (list 21)))
+              (list "xfn_w8c_20" 0 80 t (list (list 0 "xfn_w8c_20") (list 15 0 "xfn_w8c_20b") (list 21))))))
     ;; 953. jump-table metadata that is no list (the duplicate-label pass runs first and must not crash)
     (cons "air-mir-neg-w8-jtbls-not-list"
       (list 'xa-air-mir-dump "neg" nil nil (list (list "xfn_w8c_21" 0 80 t (list (list 0 "xfn_w8c_21") (list 21)) 5))))
@@ -2982,4 +2974,5 @@
       (xav-air-negative-tests-r65-xpc-tc) (xav-air-negative-tests-r67-tc)
       (xav-air-negative-tests-r69-w10-ror) (xav-air-negative-tests-r71-rmw-partial)
       (xav-air-negative-tests-r73-low1-low2) (xav-air-negative-tests-r75-low2) (xav-air-neg-group-43)
-      (xav-air-neg-group-44) (xav-air-neg-group-45) (xav-air-neg-group-46) (xav-air-negative-tests-r67-tc216)) nil))
+      (xav-air-neg-group-44) (xav-air-neg-group-45) (xav-air-neg-group-46) (xav-air-neg-group-47)
+      (xav-air-negative-tests-r67-tc216) (xav-air-neg-group-48)) nil))

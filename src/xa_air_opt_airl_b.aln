@@ -2822,10 +2822,14 @@
 ;; invariant code motion (xa-air-opt-licm-fn), on `loop-opt` functions the counted-loop pass (xa-air-opt-loop-fn),
 ;; and, last, writable-flag threading between chained in-place FBIP updates (xa-air-opt-pwf-fn, final CFG).
 (def xa-air-opt-l-fn (fn0)
-  (xa-air-opt-pwf-fn
-    (xa-air-opt-l-cse-imm64-fn
-      (xa-air-opt-loop-fn (xa-air-opt-licm-fn (xa-air-opt-l-fminmax-fn
-        (xa-air-opt-l-unswitch-fn (xa-air-opt-licm-sink-fn (xa-air-opt-l-fn-core fn0)))))))))
+  (let* ((f0 (xa-air-opt-l-fminmax-fn
+               (xa-air-opt-l-unswitch-fn (xa-air-opt-licm-sink-fn (xa-air-opt-l-fn-core fn0)))))
+         (f1 (xa-air-opt-licm-fn f0))
+         (caps1 (xa-air-fn-caps f1))
+         (f2 (if (and (not (eq f1 f0)) (numberp caps1) (not (fx= (fxand caps1 512) 0)))
+               (xa-air-opt-l-fn-core f1)
+               f1)))
+    (xa-air-opt-pwf-fn (xa-air-opt-l-cse-imm64-fn (xa-air-opt-loop-fn f2)))))
 
 ;; The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; exact f64 constant folding and
 ;; strength reduction (xa-air-opt-kb-f64-fn) and the known-bits pass (xa-air-opt-kb-fn) run first, so strength
@@ -2853,18 +2857,24 @@
                     (let ((vr1 (xa-air-opt-rebuild-vt-loop sp-blks 0 sp-nb (map) nil 0)))
                       (if (null vr1) valtbl0 (nth 0 vr1)))
                     valtbl0))
-         ;; If sweep 1 folded dominated guards or split a loop header, run one fresh sbpos sweep on the updated CFG.
+         ;; If sweep 1 folded dominated guards or split a loop header, run one fresh sbpos sweep on the updated CFG;
+         ;; if sweep 2 then split a loop header, run one final fold sweep so the peeled check folds the body guard.
          (sp2 (if (cdr sp) (xa-air-opt-l-sb-pos-core sp-blks blkidx1 nil has-hnd has-hcase) (cons sp-blks nil)))
-         (sp-blks2 (car sp2))
+         (sp-blks2a (car sp2))
+         (sp2a-nb (vec-len sp-blks2a))
+         (sp2-grown (not (fx= sp2a-nb sp-nb)))
+         (blkidx2a (if sp2-grown (xa-air-opt-l-build-blkidx sp-blks2a 0 sp2a-nb (map)) blkidx1))
+         (sp3 (if sp2-grown (xa-air-opt-l-sb-pos-core sp-blks2a blkidx2a nil has-hnd has-hcase) (cons sp-blks2a nil)))
+         (sp-blks2 (car sp3))
          (sp2-nb (vec-len sp-blks2))
-         (sp2-grown (not (fx= sp2-nb sp-nb)))
-         (blkidx2 (if sp2-grown (xa-air-opt-l-build-blkidx sp-blks2 0 sp2-nb (map)) blkidx1))
-         (valtbl2 (if sp2-grown
+         (sp3-grown (not (fx= sp2-nb sp2a-nb)))
+         (blkidx2 (if sp3-grown (xa-air-opt-l-build-blkidx sp-blks2 0 sp2-nb (map)) blkidx2a))
+         (valtbl2 (if (or sp2-grown sp3-grown)
                     (let ((vr2 (xa-air-opt-rebuild-vt-loop sp-blks2 0 sp2-nb (map) nil 0)))
                       (if (null vr2) valtbl1 (nth 0 vr2)))
                     valtbl1))
-         (tr0 (if (or (cdr sp) (cdr sp2)) (xa-air-opt-l-jump-thread-core-opt sp-blks2 has-hcase) (cons sp-blks2 nil)))
-         (rr1 (if (or (cdr sp) (cdr sp2)) nil rr0))
+         (tr0 (if (or (cdr sp) (cdr sp2) (cdr sp3)) (xa-air-opt-l-jump-thread-core-opt sp-blks2 has-hcase) (cons sp-blks2 nil)))
+         (rr1 (if (or (cdr sp) (cdr sp2) (cdr sp3)) nil rr0))
          (sc (if (fx<= sp2-nb 1)
                (list (car tr0) blkidx2 nil (if (fx= sp2-nb 1) (cons (list 0) (put (map) 0 0)) nil))
                (xa-air-opt-l-simp-cfg-core (car tr0) blocks0 blkidx2 valtbl2 rr1 (or has-hnd has-hcase) has-hcase)))

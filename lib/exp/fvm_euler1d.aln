@@ -109,19 +109,29 @@
     (if (and (fixnump nx) (f/fvm-shape? nx 1 3 lim) (f/fvm-gamma? g) (fx= (len q) (fx* 3 nx)))
       (from-primitive q 0 nx g (f64-vec-make (len q) 0.0)) (r/Err "fvm1: invalid shape, limit or gamma")))
 
-  ;; Combine WENO substencils after nondimensionalizing the five values for scale-safe JS indicators. Expanded in
-  ;; place by weno-pair, so every branch keeps the five values in registers.
-  (defmacro weno-normal (a b c d e)
+  ;; Combine WENO substencils after nondimensionalizing the five values for scale-safe JS indicators, toward +1 (the
+  ;; stencil a..e) and toward -1 (the mirrored stencil e..a) at once. The mirrored stencil's differences are the
+  ;; negated ones in reverse order, so its smoothness indicators are b2, b1 and b0 bit for bit (each is a sum of
+  ;; squares) and its middle weight is w1; only its own polynomial values and outer weights are formed again. Body
+  ;; sees plus and minus.
+  (defmacro weno-both (plus minus a b c d e body)
     `(let* ((ab# (f64- ,b ,a)) (bc# (f64- ,c ,b)) (cd# (f64- ,d ,c)) (de# (f64- ,e ,d))
             (p# (f64- bc# ab#)) (q# (f64- cd# bc#)) (r# (f64- de# cd#))
             (x# (f64- (f64* 3.0 bc#) ab#)) (y# (f64+ bc# cd#)) (z# (f64- de# (f64* 3.0 cd#)))
             (b0# (f64+ 1e-6 (f64+ (f64* 1.0833333333333333 (f64* p# p#)) (f64* 0.25 (f64* x# x#)))))
             (b1# (f64+ 1e-6 (f64+ (f64* 1.0833333333333333 (f64* q# q#)) (f64* 0.25 (f64* y# y#)))))
             (b2# (f64+ 1e-6 (f64+ (f64* 1.0833333333333333 (f64* r# r#)) (f64* 0.25 (f64* z# z#)))))
-            (w0# (f64/ 0.1 (f64* b0# b0#))) (w1# (f64/ 0.6 (f64* b1# b1#))) (w2# (f64/ 0.3 (f64* b2# b2#)))
+            (s0# (f64* b0# b0#)) (s2# (f64* b2# b2#))
+            (w0# (f64/ 0.1 s0#)) (w1# (f64/ 0.6 (f64* b1# b1#))) (w2# (f64/ 0.3 s2#))
             (p0# (f64/ (f64- (f64* 5.0 bc#) (f64* 2.0 ab#)) 6.0))
-            (p1# (f64/ (f64+ bc# (f64* 2.0 cd#)) 6.0)) (p2# (f64/ (f64- (f64* 4.0 cd#) de#) 6.0)))
-       (f64+ ,c (f64/ (f64+ (f64+ (f64* w0# p0#) (f64* w1# p1#)) (f64* w2# p2#)) (f64+ (f64+ w0# w1#) w2#)))))
+            (p1# (f64/ (f64+ bc# (f64* 2.0 cd#)) 6.0)) (p2# (f64/ (f64- (f64* 4.0 cd#) de#) 6.0))
+            (,plus (f64+ ,c (f64/ (f64+ (f64+ (f64* w0# p0#) (f64* w1# p1#)) (f64* w2# p2#)) (f64+ (f64+ w0# w1#) w2#))))
+            (ma# (f64- ,d ,e)) (mb# (f64- ,c ,d)) (mc# (f64- ,b ,c)) (md# (f64- ,a ,b))
+            (v0# (f64/ 0.1 s2#)) (v2# (f64/ 0.3 s0#))
+            (m0# (f64/ (f64- (f64* 5.0 mb#) (f64* 2.0 ma#)) 6.0))
+            (m1# (f64/ (f64+ mb# (f64* 2.0 mc#)) 6.0)) (m2# (f64/ (f64- (f64* 4.0 mc#) md#) 6.0))
+            (,minus (f64+ ,c (f64/ (f64+ (f64+ (f64* v0# m0#) (f64* w1# m1#)) (f64* v2# m2#)) (f64+ (f64+ v0# w1#) v2#)))))
+       ,body))
 
   ;; Branch-free magnitude for the WENO stencil scale: max(x*1.0, 0-x) equals |x| except that a zero is +0.0, and
   ;; the scale only feeds magnitude comparisons where a zero's sign is irrelevant (an all-zero stencil returns 0.0).
@@ -135,16 +145,17 @@
   ;; Both WENO5 face values of the lane at k (stencil lanes k-6..k+6 at stride 3): toward +1 into scratch lane op and
   ;; toward -1 into lane om. Scaling by the actual stencil norm keeps the JS weights independent of physical units;
   ;; the mirrored stencil has the same magnitude set, hence the same scale and quotients (cell lanes are finite), so
-  ;; one normalization serves both orientations without changing a bit.
+  ;; one normalization and one set of smoothness indicators (weno-both) serve both orientations without changing a
+  ;; bit.
   (def- weno-pair ((sc !f64-vec) (op i64) (om i64) (q f64-vec) (k i64)) -> !f64-vec
     (let* ((a (f64-vec-ref q (fx- k 6))) (b (f64-vec-ref q (fx- k 3))) (c (f64-vec-ref q k))
            (d (f64-vec-ref q (fx+ k 3))) (e (f64-vec-ref q (fx+ k 6)))
            (aa (magnitude a)) (ab (magnitude b)) (ac (magnitude c)) (ad (magnitude d)) (ae (magnitude e))
            (scale (max-m (max-m aa ab) (max-m ac (max-m ad ae)))))
       (cond ((f64= scale 0.0) (put2 sc op om 0.0 0.0))
-        ((f64= scale 1.0) (put2 sc op om (weno-normal a b c d e) (weno-normal e d c b a)))
+        ((f64= scale 1.0) (weno-both hp hm a b c d e (put2 sc op om hp hm)))
         (t (let ((sa (f64/ a scale)) (sb (f64/ b scale)) (s0 (f64/ c scale)) (sd (f64/ d scale)) (se (f64/ e scale)))
-             (put2 sc op om (f64* scale (weno-normal sa sb s0 sd se)) (f64* scale (weno-normal se sd s0 sb sa))))))))
+             (weno-both hp hm sa sb s0 sd se (put2 sc op om (f64* scale hp) (f64* scale hm))))))))
 
   ;; Store density, velocity and pressure at lanes o, o+1 and o+3 (lane o+2, the tangential velocity, stays 0.0).
   (defmacro put-dup (w o d u p)

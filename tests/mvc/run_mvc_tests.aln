@@ -39,6 +39,9 @@
            "auth disagrees with bearer scope")
       (vec "defschema rejects :expose false" (cat schema ":expose false))") "must be t or nil (got false)")
       (vec "defschema rejects duplicate :expose" (cat schema ":expose t :expose nil))") "defschema: duplicate option :expose")
+      (vec "defschema rejects exposed secret" (cat schema ":expose t :secret t))") "defschema: :secret t conflicts with :expose t")
+      (vec "defschema rejects :secret on primary key"
+        "(import exp.mvc.schema :as s) (s/defschema Entry (:table-id 10) (:pk id i64 :secret t))" "defschema: unknown option :secret")
       (vec "defapp unknown key" (cat app "(:bogus 1))") "defapp: unknown clause :bogus")
       (vec "defapp duplicate key" (cat app "(:routes routes dispatch))") "defapp: duplicate clause :routes")
       (vec "defapp :secret with :secret-env"
@@ -149,9 +152,11 @@
               (list "--acr" "--strict-types" opt "--file" "tests/mvc/mvc_w65_saas_test.aln" "--run" "main"))))
     (report (cat "mvc_w65_saas_test --acr " opt) (and made (success-42 r)) r failed)))
 
-;; Use the same bounded entrypoint for the CLI's generated-project and preview tests.
+;; Allow time for the CLI's generated-project, preview and multiple artifact compiler runs.
 (def- run-cli ((env runner) (failed i64)) -> i64 (!io !exec)
-  (let ((r (timed env nil (list (sh/path-join (at env 0) "build/alien-run") "--lib-dir" "lib" "tests/mvc/mvc_cli_test.aln"))))
+  (let ((r (sh/exec-in-dir (at env 0) nil
+             (list (at env 1) "-k" "2" "900" (sh/path-join (at env 0) "build/alien-run")
+               "--lib-dir" "lib" "tests/mvc/mvc_cli_test.aln") "")))
     (report "mvc_cli_test" (and (fx= (at r 0) 0) (tk/has-output-line (at r 1) "AlienMVC CLI: all checks passed")) r failed)))
 
 ;; Stage a fixture only in the runner's private temp directory.
@@ -244,8 +249,10 @@
              (d2 (run-suite env "mvc_w6_telemetry_pure_test.aln" "-O1" d1))
              (d3 (run-suite env "mvc_w6_transport_pure_test.aln" "-O2" d2))
              (d4 (run-suite env "mvc_w6_transport_pure_test.aln" "-O1" d3))
-             (neg (negative-cases)) (wasm (list "core" "changeset" "schema" "router" "universal" "sync" "privacy"))
-             (e (run-negatives env dir neg d4))
+             (d5 (run-suite env "mvc_w7_openapi_pure_test.aln" "-O2" d4))
+             (d6 (run-suite env "mvc_w7_openapi_pure_test.aln" "-O1" d5))
+             (neg (negative-cases)) (wasm (list "core" "changeset" "schema" "router" "universal" "sync" "privacy" "openapi"))
+             (e (run-negatives env dir neg d6))
              (f0 (run-wasm env dir wasm e))
              (f (let* ((obj (sh/path-join dir "privacy_policy.wasm"))
                        (r (alien env nil (list "--target" "wasm32-web" "--caps" "none" "--strict-types"
@@ -275,8 +282,10 @@
              (u5 (run-saas env dir u4))
              (qemu (sh/find-qemu-aarch64))
              (v (run-privacy-r63 env dir qemu u5))
-             (failed (run-cli env v))
-             (total (fx+ (fx+ 41 (if (null qemu) 0 1)) (fx+ (len neg) (len wasm)))))
+             (w2 (run-acr env dir "mvc_w7_openapi_acr_test" "-O2" v))
+             (w1 (run-acr env dir "mvc_w7_openapi_acr_test" "-O1" w2))
+             (failed (run-cli env w1))
+             (total (fx+ (fx+ 45 (if (null qemu) 0 1)) (fx+ (len neg) (len wasm)))))
         (print (cat "AlienMVC: " (str (fx- total failed)) " passed, " (str failed) " failed"))
         (if (fx= failed 0) 0 1)))))
 

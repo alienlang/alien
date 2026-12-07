@@ -39,18 +39,29 @@
                (if (f64= g 0.0) (gaps sq base self (fx+ j 1) n lo gap (fx+ ties 1))
                  (gaps sq base self (fx+ j 1) n lo (num/min-f g gap) ties))))))
 
-  ;; Bundles one calibrated row, without exposing a reader-constructible workspace type.
-  (struct PerpRow (sq f64-vec) (base i64) (self i64) (n i64) (min f64) (gap f64))
+  ;; Finds the largest squared distance in a row, an upper bound on every offset from its minimum.
+  (def- row-max ((sq f64-vec) (base i64) (j i64) (n i64) (v f64)) -> f64
+    (if (fx= j n) v (row-max sq base (fx+ j 1) n (num/max-f v (f64-vec-ref sq (fx+ base j))))))
+
+  ;; Picks a power of two lifting a tiny first gap to at least 2^-512 while the largest offset stays below 2^1000.
+  ;; Scaling by 2^k is exact, so energies change only where beta * offset would have underflowed into subnormals.
+  (def- lift ((g f64) (top f64) (s f64)) -> f64
+    (if (and (f64< (f64* g s) 7.458340731200207e-155) (f64< (f64* top s) 2.4948003869184e291))
+      (lift g top (f64* s 4294967296.0)) s))
+
+  ;; Bundles one calibrated row, without exposing a reader-constructible workspace type; gap is lifted by scale.
+  (struct PerpRow (sq f64-vec) (base i64) (self i64) (n i64) (min f64) (gap f64) (scale f64))
 
   ;; Scales by the first positive gap, preserving exact nearest ties even when the ratio overflows.
   (defmacro gap-energy (beta delta gap)
     `(let ((b# ,beta) (d# ,delta) (g# ,gap))
        (cond ((f64= b# 0.0) 0.0) ((f64<= b# 1.0) (f64/ (f64* b# d#) g#)) (t (f64* b# (f64/ d# g#))))))
 
-  ;; Reads one row energy at the given inverse width.
+  ;; Reads one row energy at the given inverse width from the lifted offset, the same lane row-deltas writes.
   (def- scaled-gap ((row PerpRow) (j i64) (beta f64)) -> f64
-    (gap-energy beta (f64- (f64-vec-ref (perprow-sq row) (fx+ (perprow-base row) j)) (perprow-min row))
-       (perprow-gap row)))
+    (gap-energy beta
+      (f64* (f64- (f64-vec-ref (perprow-sq row) (fx+ (perprow-base row) j)) (perprow-min row)) (perprow-scale row))
+      (perprow-gap row)))
 
   ;; Assigns a deferred u (known to be >= 50) to the bound tier of the largest floor below it
   ;; (50, 60, 80, 120, 200 or 400).
@@ -65,10 +76,10 @@
   (def- tier-moment ((k i64)) -> f64
     (case k (0 9.643769e-21) (1 5.253917e-25) (2 1.443884e-33) (3 9.201196e-51) (4 2.767799e-85) (t 7.660694e-172)))
 
-  ;; Writes each row offset from the nearest distance, the exact left operand of gap-energy.
-  (def- row-deltas ((sq f64-vec) (base i64) (lo f64) (j i64) (n i64) (dl !f64-vec)) -> !f64-vec
+  ;; Writes each row offset from the nearest distance times the row's lift, the exact left operand of gap-energy.
+  (def- row-deltas ((sq f64-vec) (base i64) (lo f64) (s f64) (j i64) (n i64) (dl !f64-vec)) -> !f64-vec
     (if (fx= j n) dl
-      (row-deltas sq base lo (fx+ j 1) n (f64-vec-set dl j (f64- (f64-vec-ref sq (fx+ base j)) lo)))))
+      (row-deltas sq base lo s (fx+ j 1) n (f64-vec-set dl j (f64* (f64- (f64-vec-ref sq (fx+ base j)) lo) s)))))
 
   ;; Writes each offset divided by the first positive gap, so beta > 1 energies need one product.
   (def- row-ratios ((dl &f64-vec) (gap f64) (j i64) (n i64) (rr !f64-vec)) -> !f64-vec
@@ -89,19 +100,21 @@
   (def- replay ((s f64) (b f64) (c i64)) -> f64
     (if (fx= c 0) s (let ((x (f64+ s b))) (if (f64= x s) s (replay x b (fx- c 1))))))
 
-  ;; Adds the terms of samples [j, end) to the partition sums exactly, as every evaluation once did.
-  (def- exact-span ((row PerpRow) (beta f64) (j i64) (end i64) (z f64) (m1 f64)) -> (values f64 f64)
-    (cond ((fx= j end) (sums z m1))
-          ((fx= j (perprow-self row)) (exact-span row beta (fx+ j 1) end z m1))
-          (t (let ((u (scaled-gap row j beta)))
-               (if (f64> u 745.0) (exact-span row beta (fx+ j 1) end z m1)
-                 (let ((p (math/exp (f64- 0.0 u))))
-                   (exact-span row beta (fx+ j 1) end (f64+ z p) (f64+ m1 (f64* u p)))))))))
-
   ;; Reads the exact energy of sample e from the per-row offsets (beta <= 1) or ratios (beta > 1), as gap-energy.
   (defmacro row-energy (vals e beta gap)
     `(if (f64> ,beta 1.0) (f64* (f64-vec-ref ,vals ,e) ,beta)
        (if (f64= ,beta 0.0) 0.0 (f64/ (f64* ,beta (f64-vec-ref ,vals ,e)) ,gap))))
+
+  ;; Adds the terms of samples [j, end) to the partition sums exactly, as every evaluation once did; vals holds the
+  ;; lanes partition reads (lifted offsets for beta <= 1, their ratios to the lifted gap for beta > 1).
+  (def- exact-span ((row PerpRow) (vals &f64-vec) (beta f64) (gap f64) (j i64) (end i64) (z f64) (m1 f64))
+    -> (values f64 f64)
+    (cond ((fx= j end) (sums z m1))
+          ((fx= j (perprow-self row)) (exact-span row vals beta gap (fx+ j 1) end z m1))
+          (t (let ((u (row-energy vals j beta gap)))
+               (if (f64> u 745.0) (exact-span row vals beta gap (fx+ j 1) end z m1)
+                 (let ((p (math/exp (f64- 0.0 u))))
+                   (exact-span row vals beta gap (fx+ j 1) end (f64+ z p) (f64+ m1 (f64* u p)))))))))
 
   ;; Returns the two sums of a finished partition scan; a separate exit keeps the scan's accumulators unboxed.
   (def- sums ((z f64) (m1 f64)) -> (values f64 f64)
@@ -125,15 +138,15 @@
         (t (bind ((e i64) (c i64) (k i64)) (defer-scan vals beta post self j n 0 1e300)
              (let ((zh (replay z (tier-exp k) c)) (mh (replay m1 (tier-moment k) c)))
                (if (fx= e n)
-                 (if (and (f64= zh z) (f64= mh m1)) (sums z m1) (exact-span row beta j e z m1))
+                 (if (and (f64= zh z) (f64= mh m1)) (sums z m1) (exact-span row vals beta gap j e z m1))
                  (let ((u (row-energy vals e beta gap)))
                    (if (f64> u 745.0)
-                     (bind ((za f64) (ma f64)) (exact-span row beta j (fx+ e 1) z m1)
+                     (bind ((za f64) (ma f64)) (exact-span row vals beta gap j (fx+ e 1) z m1)
                        (partition row vals beta post gap (fx+ e 1) za ma))
                      (let* ((p (math/exp (f64- 0.0 u))) (t1 (f64* u p)) (z1 (f64+ z p)) (m2 (f64+ m1 t1)))
                        (if (and (f64= z1 (f64+ zh p)) (f64= m2 (f64+ mh t1)))
                          (partition row vals beta post gap (fx+ e 1) z1 m2)
-                         (bind ((za f64) (ma f64)) (exact-span row beta j e z m1)
+                         (bind ((za f64) (ma f64)) (exact-span row vals beta gap j e z m1)
                            (partition row vals beta post gap (fx+ e 1) (f64+ za p) (f64+ ma t1))))))))))))))
 
   ;; Solves the monotone entropy equation, expanding towards smaller inverse widths when needed.
@@ -166,17 +179,19 @@
                     (x (f64/ (f64+ (f64-vec-ref p a) (f64-vec-ref p b)) (f64 (fx* 2 n)))))
                (joint p n i (fx+ j 1) (f64-vec-set (f64-vec-set q a x) b x))))))
 
-  ;; Calibrates each conditional independently; impossible nearest-distance ties fail closed.
+  ;; Calibrates each conditional independently; impossible nearest-distance ties fail closed. A row whose first gap is
+  ;; below 2^-512 (squared distances near the subnormal range) is lifted exactly first, keeping the search scale-free.
   (def- conditionals ((sq f64-vec) (n i64) (target f64) (perp f64) (i i64) (p !f64-vec) (h !f64-vec) (dl !f64-vec)
                        (rr !f64-vec)) -> (r/Result (vec f64-vec) str)
     (if (fx= i n) (r/Ok (vec (joint p n 0 1 (f64-vec-make (fx* n n) 0.0)) p h))
       (let* ((b (fx* i n)) (lo (row-min sq b i 0 n 1e220)) (g (gaps sq b i 0 n lo 1e220 0))
-             (row (make-perprow sq b i n lo (car g))) (ties (f64 (cdr g)))
-             ((d1 !f64-vec) (row-deltas sq b lo 0 n dl)) ((r1 !f64-vec) (row-ratios d1 (car g) 0 n rr))
+             (s (if (f64< (car g) 7.458340731200207e-155) (lift (car g) (row-max sq b 0 n 0.0) 1.0) 1.0))
+             (gs (f64* (car g) s)) (row (make-perprow sq b i n lo gs s)) (ties (f64 (cdr g)))
+             ((d1 !f64-vec) (row-deltas sq b lo s 0 n dl)) ((r1 !f64-vec) (row-ratios d1 gs 0 n rr))
              (choice (cond ((f64= perp (f64 (fx- n 1))) (r/Ok (vec 0.0 perp target)))
                            ((f64= perp ties) (r/Ok (vec -1.0 perp target)))
                            ((f64< perp ties) (r/Err "manifold: perplexity below nearest-tie count"))
-                           (t (calibrate row d1 r1 (f64* (f64/ 1.0 (car g)) 0.9999999999999982) target 0.0 750.0 375.0
+                           (t (calibrate row d1 r1 (f64* (f64/ 1.0 gs) 0.9999999999999982) target 0.0 750.0 375.0
                                 1200)))))
         (match choice
           ((r/Err e) (r/Err e))

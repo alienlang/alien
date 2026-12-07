@@ -1,15 +1,22 @@
 ;;; Shared affine output for the LZ codecs. Parsers validate bounds before emitting commands.
 (module exp.compress_output
-  (export Step Emit Done Fail Sequence Decoded Invalid write-sequence)
+  (export Step Emit Done Fail Sequence Decoded Invalid write-sequence
+    DecodeFault OutputLimit WorkLimit Unsupported Stop Stopped BudgetEmit BDecoded BInvalid)
+
+  ;; Resource failures are typed so a caller never needs to interpret diagnostic text.
+  (data DecodeFault (OutputLimit) (WorkLimit) (Unsupported (reason str)))
 
   ;; One checked literal and match command, an error, or the byte position after the encoded body.
   (data (Step a)
     (Sequence (state a) (source str) (start i64) (length i64) (distance i64) (match-length i64))
     (Done (next i64))
-    (Fail (message str)))
+    (Fail (message str)) (Stop (fault DecodeFault)))
 
-  ;; Immutable result of expanding a single frame's commands.
+  ;; Immutable result of expanding a single frame's commands with the legacy decoder.
   (data Emit (Decoded (output str) (next i64)) (Invalid (message str)))
+
+  ;; An HTTP decoder distinguishes resource refusal from malformed input without comparing text.
+  (data BudgetEmit (BDecoded (output str) (next i64)) (BInvalid (message str)) (Stopped (fault DecodeFault)))
 
   ;; Cuts the checked dictionary prefix before copying the remainder from the now-available frame history.
   (def- from-dict ((out !strbuf) (dict str) (dist i64) (need i64) (past i64)) -> !strbuf

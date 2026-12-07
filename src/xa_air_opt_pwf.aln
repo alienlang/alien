@@ -11,14 +11,16 @@
 ;;; The proofs come from a forward walk in reverse post-order over the final AIR-L CFG. A proof is established only
 ;;; on the in-place edge of a recognized update site and survives only an allowlist of instructions that cannot
 ;;; call, allocate, collect, or touch the thread context; every other instruction drops all proofs, and so does
-;;; entry into the function entry, an exception handler, or a block reached by any transfer other than `jump`/`br`.
+;;; entry into the function entry, an exception handler, or a block reached by any transfer other than `jump`/`br`
+;;; and the `switch` edges whose target has no parameters and no other predecessor (xa-air-pwf-sw-irr).
 ;;; Loops take two walks. The first treats every cycle header as a barrier, so each proof it leaves on a back edge
 ;;; was established inside the loop after the header and holds whatever the header knew. The second walk joins those
 ;;; back-edge proofs with the header's entry edges, always through a flag parameter (never an unconditional proof),
-;;; so a push loop tests one loop-carried flag instead of its sandbox, subtag and ownership checks. Flag names are
-;;; memoized per join, so a first-walk flag named on a back edge is the second walk's flag of the same join. The
-;;; header records its flags (`pwf-carry`), and xa-air-pwf-uncarry-fn zeroes them on every in-edge when the ACR pass
-;;; puts a preemption poll (a GC safepoint) at the header.
+;;; so a push loop tests one loop-carried flag instead of its sandbox, subtag and ownership checks (a header with more
+;;; than six parameters only when every trip runs an update, xa-air-pwf-every-hdrs). Flag names are memoized per join,
+;;; so a first-walk flag named on a back edge is the second walk's flag of the same join. The header records its flags
+;;; (`pwf-carry`), and xa-air-pwf-uncarry-fn zeroes them on every in-edge when the ACR pass puts a preemption poll (a
+;;; GC safepoint) at the header.
 
 ;; Container kind of an inline FBIP slow-path routine (the cold callee of a fused update site), else nil.
 (def xa-air-pwf-rt-kind (rtn)
@@ -161,18 +163,67 @@
       (xa-air-pwf-add-preds (cdr edges) b
         (if (null tg) pm (put pm tg (cons (list b (nth 1 e) (nth 2 e)) (if (null old) nil old))))))))
 
+;; Edges of a `switch` terminator `term` as `(target-index arm args)`, one per `sw-arm` and one for the default in
+;; operand order (arms 3, 4, ..., so a switch edge is never a site's in-place arm 1), or nil when an operand after the
+;; scrutinee is not a `sw-arm` or `blk-ref` of a known block.
+(def xa-air-pwf-sw-edges (term blkidx)
+  (if (and (not (null term)) (equal (str (xa-air-term-op term)) "switch") (pairp (xa-air-term-args term)))
+    (xa-air-pwf-sw-ops (cdr (xa-air-term-args term)) 3 blkidx nil)
+    nil))
+
+;; Switch edges of the target operands `ops`, numbered from arm `k` (see xa-air-pwf-sw-edges).
+(def xa-air-pwf-sw-ops (ops k blkidx acc)
+  (if (null ops)
+    (reverse acc)
+    (let* ((o (car ops))
+           (r (cond
+                ((not (pairp o)) nil)
+                ((eq (xa-air-v-op-tag o) 'blk-ref) o)
+                ((and (eq (xa-air-v-op-tag o) 'sw-arm) (pairp (cdr o)) (pairp (cdr (cdr o))) (pairp (nth 2 o))
+                      (eq (xa-air-v-op-tag (nth 2 o)) 'blk-ref))
+                 (nth 2 o))
+                (t nil)))
+           (tg (if (null r) nil (get blkidx (xa-air-v-op-arg1 r)))))
+      (if (null tg) nil (xa-air-pwf-sw-ops (cdr ops) (fx+ k 1) blkidx (cons (list tg k (xa-air-v-op-arg2 r)) acc))))))
+
+;; True when some in-edge of `es` is a switch edge (arm 3 or more).
+(def xa-air-pwf-sw-in-p (es)
+  (cond ((null es) nil) ((fx>= (nth 1 (car es)) 3) t) (t (xa-air-pwf-sw-in-p (cdr es)))))
+
+;; True when every in-edge of `es` is a switch edge from block `s`.
+(def xa-air-pwf-one-sw-p (es s)
+  (cond
+    ((null es) t)
+    ((and (fx= (nth 0 (car es)) s) (fx>= (nth 1 (car es)) 3)) (xa-air-pwf-one-sw-p (cdr es) s))
+    (t nil)))
+
+;; Irregular set `irr` with each block of `ks` (predecessor map `pm`) that a switch edge enters added, unless all its
+;; in-edges are switch edges of one block and it has no parameters. Such a target sees only that block's exit state on
+;; every in-edge, so its join never makes a flag and the rewrite never has to touch a `switch` terminator.
+(def xa-air-pwf-sw-irr (ks pm blocks irr)
+  (if (null ks)
+    irr
+    (let ((es (get pm (car ks))))
+      (xa-air-pwf-sw-irr (cdr ks) pm blocks
+        (if (and (xa-air-pwf-sw-in-p es)
+                 (not (and (null (xa-air-blk-params (vec-ref blocks (car ks)))) (xa-air-pwf-one-sw-p es (nth 0 (car es))))))
+          (put irr (car ks) t)
+          irr)))))
+
 ;; Predecessor map and irregular-target set of the blocks `b..nb-1`: `(preds . irregular)`. Instruction operands that
-;; name blocks (case dispatch, catch entry) and terminators other than `jump`/`br` make their targets irregular.
+;; name blocks (case dispatch, catch entry) and terminators other than `jump`, `br` and `switch` make their targets
+;; irregular, and so does a switch edge into a block with parameters or another predecessor (xa-air-pwf-sw-irr).
 (def xa-air-pwf-cfg (blocks b nb blkidx pm irr)
   (if (fx>= b nb)
-    (cons pm irr)
+    (cons pm (xa-air-pwf-sw-irr (map-keys pm) pm blocks irr))
     (let* ((blk (vec-ref blocks b))
            (insts (xa-air-blk-insts blk))
            (term (xa-air-blk-term blk))
            (edges (xa-air-pwf-edges term b blkidx))
+           (sw (if (or (null term) (pairp edges)) nil (xa-air-pwf-sw-edges term blkidx)))
            (irr1 (xa-air-pwf-irr-insts insts 0 (xa-air-v-ninsts insts) blkidx irr))
-           (irr2 (if (or (null term) (pairp edges)) irr1 (xa-air-pwf-irr-stk (xa-air-term-args term) blkidx irr1))))
-      (xa-air-pwf-cfg blocks (fx+ b 1) nb blkidx (xa-air-pwf-add-preds edges b pm) irr2))))
+           (irr2 (if (or (null term) (pairp edges) (pairp sw)) irr1 (xa-air-pwf-irr-stk (xa-air-term-args term) blkidx irr1))))
+      (xa-air-pwf-cfg blocks (fx+ b 1) nb blkidx (xa-air-pwf-add-preds (if (pairp edges) edges sw) b pm) irr2))))
 
 ;; Irregular targets named by the instruction operands `i..n-1` of one block.
 (def xa-air-pwf-irr-insts (insts i n blkidx irr)
@@ -592,18 +643,94 @@
       (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")
       (xa-air-pwf-unreach-p es rn)))
 
-;; True when the second walk may carry proofs into cycle header `blk`: at most 6 parameters. A flag is one more value
-;; live around the whole loop, and in a loop that already carries more (bench/tsdb's 13-parameter Gorilla encoder,
-;; whose appends run only every few iterations) the extra spill cost more than the skipped checks saved.
-(def xa-air-pwf-carry-ok-p (blk)
-  (fx<= (xa-list-len (xa-air-blk-params blk)) 6))
+;; True when the second walk may carry proofs into cycle header `blk` (block `b`): at most 6 parameters, or a header of
+;; `ev` (xa-air-pwf-every-hdrs: an update runs on every trip). A flag is one more value live around the whole loop, and
+;; in a loop that already carries more and updates only now and then (bench/tsdb's 13-parameter Gorilla encoder appends
+;; every few iterations) the extra spill cost more than the skipped checks saved; an update on every trip saves its
+;; sandbox, subtag and ownership checks each time, which outweighs that spill.
+(def xa-air-pwf-carry-ok-p (blk b ev)
+  (or (fx<= (xa-list-len (xa-air-blk-params blk)) 6) (has ev b)))
+
+;; Source blocks of the retreating in-edges of `es` into the block of rank `rb` (its latches), consed onto `acc`.
+(def xa-air-pwf-latches (es rb rn acc)
+  (if (null es)
+    acc
+    (let ((rp (xa-air-opt-rn-get rn (nth 0 (car es)))))
+      (xa-air-pwf-latches (cdr es) rb rn
+        (if (or (null rp) (null rb) (fx>= rp rb)) (cons (nth 0 (car es)) acc) acc)))))
+
+;; Successor map (block -> list) of the modelled edges of the predecessor map `preds` over its target blocks `ks`.
+(def xa-air-pwf-succ-map (ks preds m)
+  (if (null ks)
+    m
+    (xa-air-pwf-succ-map (cdr ks) preds (xa-air-pwf-succ-add (get preds (car ks)) (car ks) m))))
+
+;; Map `m` with block `tg` added to the successor list of the source of each in-edge of `es`.
+(def xa-air-pwf-succ-add (es tg m)
+  (if (null es)
+    m
+    (let ((old (get m (nth 0 (car es)))))
+      (xa-air-pwf-succ-add (cdr es) tg (put m (nth 0 (car es)) (cons tg (if (null old) nil old)))))))
+
+;; True when a walk over `succ` from the worklist `wl` reaches a latch of the set `ls` without passing a site check
+;; block of the set `hs` or the header `b`: some trip of `b`'s cycle then runs no update. `seen` holds visited blocks.
+(def xa-air-pwf-avoid-p (wl b hs ls succ seen)
+  (if (null wl)
+    nil
+    (let ((x (car wl)))
+      (cond
+        ((or (has hs x) (has seen x)) (xa-air-pwf-avoid-p (cdr wl) b hs ls succ seen))
+        ((has ls x) t)
+        ((fx= x b) (xa-air-pwf-avoid-p (cdr wl) b hs ls succ seen))
+        (t (xa-air-pwf-avoid-p (xa-rev-prepend (get succ x) (cdr wl)) b hs ls succ (put seen x t)))))))
+
+;; Set of the check blocks H of the update sites `sites`.
+(def xa-air-pwf-site-hs (sites m)
+  (if (null sites) m (xa-air-pwf-site-hs (cdr sites) (put m (nth 0 (car sites)) t))))
+
+;; Set `m` of the elements of the list `xs`.
+(def xa-air-pwf-set-of (xs m)
+  (if (null xs) m (xa-air-pwf-set-of (cdr xs) (put m (car xs) t))))
+
+;; True when some in-edge of `es` comes from a writable-versioning dispatch block (`lv-wdisp`).
+(def xa-air-pwf-disp-in-p (es blocks)
+  (cond
+    ((null es) nil)
+    ((xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blocks (nth 0 (car es)))) "lv-wdisp") t)
+    (t (xa-air-pwf-disp-in-p (cdr es) blocks))))
+
+;; True when cycle header `blk` (in-edges `es`) heads a loop of a writable-versioned pair (xa-air-opt-loop-bce-apply):
+;; the forced fast clone (`lv-wfh`) or the original loop its `lv-wdisp` dispatch falls back to. The clone runs without
+;; checks, and a flag carried by the rarely run original only adds register pressure to the function it shares.
+(def xa-air-pwf-versioned-p (blk es blocks)
+  (or (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "lv-wfh") (xa-air-pwf-disp-in-p es blocks)))
+
+;; Set of the cycle headers of `rpo` with more than six parameters, outside writable-versioned pairs, whose every trip
+;; runs an update site's checks (no path from the header to a latch avoids the check blocks `hs`, xa-air-pwf-avoid-p),
+;; added to `acc`.
+(def xa-air-pwf-every-hdrs (rpo blocks preds rn hs succ acc)
+  (if (null rpo)
+    acc
+    (let* ((b (car rpo))
+           (blk (vec-ref blocks b))
+           (es (get preds b))
+           (rb (xa-air-opt-rn-get rn b)))
+      (xa-air-pwf-every-hdrs (cdr rpo) blocks preds rn hs succ
+        (if (and (fx> (xa-list-len (xa-air-blk-params blk)) 6) (pairp es) (xa-air-pwf-retreat-p es rb rn)
+                 (not (xa-air-pwf-versioned-p blk es blocks))
+                 (or (has hs b)
+                     (not (xa-air-pwf-avoid-p (get succ b) b hs (xa-air-pwf-set-of (xa-air-pwf-latches es rb rn nil) (map))
+                            succ (map)))))
+          (put acc b t)
+          acc)))))
 
 ;; Forward proof walk over the blocks of `rpo` (reverse post-order): `(exits fl hdrs)`, `exits` mapping each walked
 ;; block to the proofs at the end of its instructions and `hdrs` the cycle headers that may carry proofs. The first
 ;; walk (`pass2` nil) starts every cycle header empty; the second (`pass2` its dominance data, see
-;; xa-air-pwf-dom-info) joins those of `hdrs` (xa-air-pwf-carry-ok-p), with the first walk's exits seeded into `exits`
-;; (every block's own entry is rewritten before a later block reads it, so only back edges see a seeded state).
-(def xa-air-pwf-walk (rpo blocks preds irr rn wsite exits fl pass2 hdrs)
+;; xa-air-pwf-dom-info) joins those of `hdrs` (xa-air-pwf-carry-ok-p over the wide headers `ev`), with the first walk's
+;; exits seeded into `exits` (every block's own entry is rewritten before a later block reads it, so only back edges see
+;; a seeded state).
+(def xa-air-pwf-walk (rpo blocks preds irr rn wsite exits fl pass2 hdrs ev)
   (if (null rpo)
     (list exits fl hdrs)
     (let* ((b (car rpo))
@@ -611,14 +738,14 @@
            (es (get preds b))
            (hard (xa-air-pwf-barrier-p b blk es irr rn))
            (cyc (and (not hard) (xa-air-pwf-retreat-p es (xa-air-opt-rn-get rn b) rn)))
-           (carry (and cyc (xa-air-pwf-carry-ok-p blk)))
+           (carry (and cyc (xa-air-pwf-carry-ok-p blk b ev)))
            (jr (if (or hard (and cyc (not (and pass2 carry))))
                  (cons (map) fl)
                  (xa-air-pwf-join b (xa-air-blk-params blk) es exits wsite fl (if cyc pass2 nil))))
            (insts (xa-air-blk-insts blk))
            (st (xa-air-pwf-xfer insts 0 (xa-air-v-ninsts insts) (car jr))))
       (xa-air-pwf-walk (cdr rpo) blocks preds irr rn wsite (put exits b st) (cdr jr) pass2
-        (if carry (put hdrs b t) hdrs)))))
+        (if carry (put hdrs b t) hdrs) ev))))
 
 ;; Rewrite decisions `(site . proof)` of the sites whose container is proven of the site's kind at the end of their
 ;; check block H: proof t (H's checks are redundant) or the flag that proves it.
@@ -798,15 +925,18 @@
 
 ;; Both proof walks: the first with cycle headers as barriers, then, when it met a cycle header that may carry proofs,
 ;; the second seeded with the first walk's exits and flag-name memo (its own flag records start empty) and given the
-;; dominance data its header joins need. Returns `(exits fl hdrs)`.
-(def xa-air-pwf-walks (rr blocks preds irr wsite fl0)
-  (let ((w1 (xa-air-pwf-walk (car rr) blocks preds irr (cdr rr) wsite (map) fl0 nil (map))))
+;; dominance data its header joins need. The cycle headers with more than six parameters that may carry
+;; (xa-air-pwf-every-hdrs) come from the check blocks of `sites`. Returns `(exits fl hdrs)`.
+(def xa-air-pwf-walks (rr blocks preds irr wsite fl0 sites)
+  (let* ((ev (xa-air-pwf-every-hdrs (car rr) blocks preds (cdr rr) (xa-air-pwf-site-hs sites (map))
+               (xa-air-pwf-succ-map (map-keys preds) preds (map)) (map)))
+         (w1 (xa-air-pwf-walk (car rr) blocks preds irr (cdr rr) wsite (map) fl0 nil (map) ev)))
     (if (fx= (map-len (nth 2 w1)) 0)
       w1
       (let ((fl1 (nth 1 w1)))
         (xa-air-pwf-walk (car rr) blocks preds irr (cdr rr) wsite (nth 0 w1)
           (list (nth 0 fl1) nil (nth 2 fl1) (nth 3 fl1) (nth 4 fl1))
-          (xa-air-pwf-dom-info rr blocks (vec-len blocks) preds) (map))))))
+          (xa-air-pwf-dom-info rr blocks (vec-len blocks) preds) (map) ev)))))
 
 ;; Flag records `recs` with every forwarded incoming flag that no record of `names` defines replaced by 0 (a
 ;; first-walk flag that the second walk did not recreate; a 0 always runs the checks).
@@ -841,7 +971,7 @@
          (wr (if (null sites)
                nil
                (xa-air-pwf-walks rr blocks preds (cdr cfg) (xa-air-pwf-wsite sites (map))
-                 (list 0 nil (xa-air-fn-valtbl fn) blkidx (map)))))
+                 (list 0 nil (xa-air-fn-valtbl fn) blkidx (map)) sites)))
          (decs (if (null wr) nil (xa-air-pwf-decide sites (nth 0 wr) nil))))
     (if (null decs)
       fn

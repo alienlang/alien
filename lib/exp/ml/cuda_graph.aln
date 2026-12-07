@@ -8,7 +8,7 @@
 (module exp.ml.cuda_graph
   (import exp.str :as s)
   (import exp.ml.runtime :as rt)
-  (export cg-enable-fast-ipc! cg-begin! cg-end! cg-run! cg-run-many! cg-free!
+  (export cg-enable-fast-ipc! cg-begin! cg-end! cg-run! cg-run-async! cg-run-many! cg-free!
           cg-alloc! cg-copy-into! cg-gemm-into! cg-bmm-into!
           cg-tbe-fwd! cg-tbe-bwd-adagrad!
           cg-dlrm-interact-fwd! cg-dlrm-interact-bwd!
@@ -68,6 +68,12 @@
     (if (and (fx> gid 0) (fx<= gid 2147483647) (fx> repeat 0) (fx<= repeat 2147483647))
       (rpc! sess (cat "CGRAPH_RUN " (str gid) " " (bool-s do-sync) " " (str repeat)))
       (cons 'err "CGRAPH_RUN requires positive graph id and repeat within int32")))
+
+  ;; CGRAPH_RUN_ASYNC: queue repeat replays on the session stream and return without joining. Overlapped
+  ;; uploads fence on the replays, async downloads and SYNC order behind them, and a fault surfaces at the
+  ;; next join.
+  (def cg-run-async! ((sess rt/RtSession) (gid i64) (repeat i64)) -> (pair sym any) (!io !net !try)
+    (cg-run! sess gid nil repeat))
 
   ;; Enqueues repeated graph launches with optional final sync and no event timing.
   (def cg-run-many! ((sess rt/RtSession) (gid i64) (do-sync bool) (repeat i64)) -> (pair sym any) (!io !net !try)

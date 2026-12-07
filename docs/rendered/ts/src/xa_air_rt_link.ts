@@ -639,6 +639,7 @@ export function xaAirRtBcloTable(): unknown {
     ["ffi_write_zigzag", 4n, "rt_ffi_write_zigzag"],
     ["ffi_write_zigzag_from", 5n, "rt_ffi_write_zigzag_from"],
     ["ffi_write_zigzag_array", 5n, "rt_ffi_write_zigzag_array"],
+    ["ffi_write_i64_dec", 4n, "rt_ffi_write_i64_dec"],
     ["ffi_read_f64_vec", 2n, "rt_ffi_read_f64_vec"],
     ["ffi_read_f64_vec_into", 3n, "rt_ffi_read_f64_vec_into"],
     ["ffi_write_f64_vec", 3n, "rt_ffi_write_f64_vec"],

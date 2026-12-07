@@ -314,23 +314,31 @@
              ,(fwd-frame 32 (list (strided 32 (ln-warp-unroll) (lambda (k) (fwd-loads biased k)) (lambda (k) (fwd-store biased k))))))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; CR8-W3: bf16 / f16 forward. x, w, b and y are packed 16-bit buffers viewed as u32 words (cols even, so no word
-  ;; straddles two rows). A lane walks word columns and widens both halves exactly to f32, so the f64 statistics
-  ;; see the very values the f32 kernel would (same certificate, ordered-chain retry and fixed trees); y is the f32
-  ;; kernel's rounding of the f64 result, then rounded to nearest even 16-bit. The f32 dtype is the CR6 kernel.
+  ;; CR9-W2: single-pass register-cached bf16 / f16 forward. x, w, b and y are packed 16-bit buffers viewed as u32
+  ;; words (cols even, so no word straddles two rows). Accumulates mean and centered variance in f32 via warp
+  ;; butterfly shuffles (zero shared memory, zero barriers; matches PyTorch f32-accumulated bf16/f16 LayerNorm),
+  ;; normalizes in f32, and stores packed bf16/f16 words. Column regimes:
+  ;;   * hoisted 4-word register cache (<= 256 cols at 32 lanes, <= 64 cols at 8 lanes),
+  ;;   * compact 8-word register cache (258..512 cols at 32 lanes),
+  ;;   * 2-pass f32 warp-shuffle loop (> 512 cols at 32 lanes, 66..128 cols at 8 lanes).
+  ;; The f32 dtype remains the bit-exact f64-accumulated CR6 kernel.
   ;; ---------------------------------------------------------------------------
 
   ;; True when the warp LayerNorm forward supports dt at this width (16-bit rows need an even width).
   (def ln-warp-dt-ok-p ((dt sym) (cols i64)) -> bool
     (or (eq dt 'f32) (and (or (eq dt 'bf16) (eq dt 'f16)) (fx= (fxmod cols 2) 0))))
 
-  ;; Lanes per forward row for dt: a 16-bit lane walks words (2 columns), so its rows are sized by cols / 2.
+  ;; Lanes per forward row for dt: 16-bit uses 8 lanes up to 128 cols (<= 8 u32 words/lane) and 32 lanes above.
   (def ln-warp-fwd-lanes-dt ((dt sym) (cols i64)) -> i64
-    (ln-warp-fwd-lanes (if (eq dt 'f32) cols (fx/ cols 2))))
+    (ln-warp-fwd-lanes cols))
 
-  ;; Rows per forward block for dt (ln-warp-fwd-rows-per-block over the lane's columns or words).
+  ;; Rows per forward block for dt: 16-bit wide rows balance into <= 3456 blocks (one A100 wave) to hoist w/b.
   (def ln-warp-fwd-rows-per-block-dt ((dt sym) (rows i64) (cols i64)) -> i64
-    (ln-warp-fwd-rows-per-block rows (if (eq dt 'f32) cols (fx/ cols 2))))
+    (cond
+      ((eq dt 'f32) (ln-warp-fwd-rows-per-block rows cols))
+      ((fx<= cols 128) (ln-warp-fwd-rows-per-block rows cols))
+      ((fx> rows 3456) (fx/ (fx+ rows 3455) 3456))
+      (t 1)))
 
   ;; Widens the low (hi nil) or high half of a packed word to f32 (exact for bf16 and f16).
   (def- half-widen ((dt sym) (w any) (hi bool)) -> any
@@ -341,113 +349,182 @@
   (def- half-narrow ((dt sym) (e any)) -> any
     (if (eq dt 'bf16) `(f32-to-bf16-u32 ,e) `(f32-to-f16-u32 ,e)))
 
-  ;; Raw load of the word of strip k of buffer v (prefix p, at index idx) and its two widened halves p-a / p-b.
-  (def- hw-load ((dt sym) (p str) (v sym) (idx any) (k i64)) -> (list any)
-    (list `(,(nm (cat p "w") k) u32 (at ,v ,idx))
-          `(,(nm (cat p "a") k) f32 ,(half-widen dt (nm (cat p "w") k) nil))
-          `(,(nm (cat p "b") k) f32 ,(half-widen dt (nm (cat p "w") k) t))))
+  ;; Packs two normalized f32 halves into one u32 word of dt.
+  (def- h-pack-word ((dt sym) (a any) (b any)) -> any
+    `(bit-or ,(half-narrow dt a) (shl ,(half-narrow dt b) (cast u32 16))))
 
-  ;; The x word of strip k.
-  (def- hx-load ((dt sym) (k i64)) -> (list any)
-    (hw-load dt "x" 'x (nm "j" k) k))
+  ;; Applies affine scale (and optional bias) to one normalized f32 half using fma when biased.
+  (def- h-affine-f32 ((biased bool) (xv any) (wv any) (bv any)) -> any
+    (let ((xh `(* (- ,xv mu) inv-sigma)))
+      (if biased `(fma ,xh ,wv ,bv) `(* ,xh ,wv))))
 
-  ;; The low / high x half of strip k widened to f64.
-  (def- hxa ((k i64)) -> any
-    `(cast f64 ,(nm "xa" k)))
-  (def- hxb ((k i64)) -> any
-    `(cast f64 ,(nm "xb" k)))
+  ;; Normalized output store for one cached u32 word xk at column ck and global word index base + ck.
+  (def- h-store-cached ((dt sym) (biased bool) (xk sym) (ck any)) -> any
+    (let* ((wb (if biased (list `(bw u32 (at b ,ck))
+                                `(ba f32 ,(half-widen dt 'bw nil))
+                                `(bb f32 ,(half-widen dt 'bw t)))
+                 nil))
+           (ya (h-affine-f32 biased 'xa 'wa 'ba))
+           (yb (h-affine-f32 biased 'xb 'wb 'bb)))
+      `(let* ((ww u32 (at w ,ck))
+              (wa f32 ,(half-widen dt 'ww nil))
+              (wb f32 ,(half-widen dt 'ww t))
+              ,@wb
+              (xa f32 ,(half-widen dt xk nil))
+              (xb f32 ,(half-widen dt xk t)))
+         (put! y (+ base ,ck) ,(h-pack-word dt ya yb)))))
 
-  ;; Pass A on 16-bit words: per-lane sums of both halves (low first) and of their magnitudes.
-  (def- h-pass-sum-stmts ((dt sym) (l i64)) -> (list any)
-    (list
-      `(let ((ma f64 0.0))
-         ,(strided l (ln-warp-unroll) (lambda (k) (hx-load dt k))
-                   (lambda (k) (list `(set! sum (+ sum ,(hxa k))) `(set! sum (+ sum ,(hxb k)))
-                                     `(set! ma (+ ma (abs ,(hxa k)))) `(set! ma (+ ma (abs ,(hxb k)))))))
-         (set! m32 (cast f32 ma)))))
+  ;; Hoisted widened f32 w (and b) registers for n strips outside the row loop (widened once per block).
+  (def- h-hoist-wb ((dt sym) (biased bool) (l i64) (n i64)) -> (list any)
+    (each-strip n (lambda (k)
+                    (let ((ck `(+ li ,(fx* l k)))
+                          (ww (nm "ww" k)) (bw (nm "bw" k)))
+                      (append
+                        (list `(,ww u32 (if (< ,ck hw) (at w ,ck) (cast u32 0)))
+                              `(,(nm "wa" k) f32 ,(half-widen dt ww nil))
+                              `(,(nm "wb" k) f32 ,(half-widen dt ww t)))
+                        (if biased
+                          (list `(,bw u32 (if (< ,ck hw) (at b ,ck) (cast u32 0)))
+                                `(,(nm "ba" k) f32 ,(half-widen dt bw nil))
+                                `(,(nm "bb" k) f32 ,(half-widen dt bw t)))
+                          nil))))))
 
-  ;; Pass B on 16-bit words: squares around the tentative mean plus the grid check, both halves.
-  (def- h-pass-sq-stmts ((dt sym) (l i64)) -> (list any)
-    (list (strided l (ln-warp-unroll) (lambda (k) (hx-load dt k))
-                   (lambda (k) (append (append (sq-e 'mu (hxa k)) (sq-e 'mu (hxb k)))
-                                       (append (grid-check-e (hxa k)) (grid-check-e (hxb k))))))))
+  ;; Single-pass register-cached row body for n = 4 u32 words/lane (exact=t omits per-strip bounds checks).
+  (def- h-reg-step ((dt sym) (biased bool) (l i64) (n i64) (exact bool)) -> any
+    (let ((xloads (each-strip n (lambda (k)
+                                  (let ((ck `(+ li ,(fx* l k))))
+                                    (list `(,(nm "rx" k) u32
+                                             ,(if exact `(at x (+ base ,ck))
+                                                `(if (< ,ck wv) (at x (+ base ,ck)) (cast u32 0)))))))))
+          (xwide (each-strip n (lambda (k)
+                                 (let ((xk (nm "rx" k)))
+                                   (list `(,(nm "xa" k) f32 ,(half-widen dt xk nil))
+                                         `(,(nm "xb" k) f32 ,(half-widen dt xk t)))))))
+          (sums (if (and exact (fx= n 4))
+                  (list '(set! sum (+ (+ (+ xa0 xb0) (+ xa1 xb1)) (+ (+ xa2 xb2) (+ xa3 xb3)))))
+                  (each-strip n (lambda (k)
+                                  (let ((ck `(+ li ,(fx* l k)))
+                                        (st `(set! sum (+ sum (+ ,(nm "xa" k) ,(nm "xb" k))))))
+                                    (list (if exact st `(if (< ,ck wv) ,st))))))))
+          (sqs (each-strip n (lambda (k)
+                               (let ((ck `(+ li ,(fx* l k)))
+                                     (st `(let ((da f32 (- ,(nm "xa" k) mu))
+                                                (db f32 (- ,(nm "xb" k) mu)))
+                                            (set! ss (fma da da (fma db db ss))))))
+                                 (list (if exact st `(if (< ,ck wv) ,st)))))))
+          (stores (each-strip n (lambda (k)
+                                  (let* ((ck `(+ li ,(fx* l k)))
+                                         (ya (h-affine-f32 biased (nm "xa" k) (nm "wa" k) (nm "ba" k)))
+                                         (yb (h-affine-f32 biased (nm "xb" k) (nm "wb" k) (nm "bb" k)))
+                                         (st `(put! y (+ base ,ck) ,(h-pack-word dt ya yb))))
+                                    (list (if exact st `(if (< ,ck wv) ,st))))))))
+      `(let* (,@xloads ,@xwide)
+         (let ((sum f32 0.0) (ss f32 0.0))
+           ,@sums
+           ,@(bfly-stmts l 'sum)
+           (let ((mu f32 (* sum inv-d)))
+             ,@sqs
+             ,@(bfly-stmts l 'ss)
+             (let ((inv-sigma f32 (/ 1.0 (sqrt (+ (* ss inv-d) eps32)))))
+               ,@stores))))))
 
-  ;; Pass B retry on 16-bit words: plain squares around the exact reference mean.
-  (def- h-pass-sq-retry-stmts ((dt sym) (l i64)) -> (list any)
-    (list '(set! ss 0.0)
-          (strided l (ln-warp-unroll) (lambda (k) (hx-load dt k))
-                   (lambda (k) (append (sq-e 'mu (hxa k)) (sq-e 'mu (hxb k)))))))
+  ;; Single-pass register-cached row loop for n = 4 u32 words/lane with w/b hoisted outside the loop.
+  (def- h-reg-frame ((dt sym) (biased bool) (l i64) (n i64)) -> any
+    (let ((full (fx* l n)))
+      `(let* ,(h-hoist-wb dt biased l n)
+         (if (and (= hw ,full) (= ,l 32))
+           (while (< rb stop)
+             (let ((base i64 (* rb hw)))
+               ,(h-reg-step dt biased l n t))
+             (set! rb (+ rb 1)))
+           (while (< rb stop)
+             (let* ((row i64 (+ rb grp))
+                    (wv i64 (if (< row stop) hw 0))
+                    (base i64 (* row hw)))
+               ,(h-reg-step dt biased l n nil))
+             (set! rb (+ rb ,(fx/ 32 l))))))))
 
-  ;; The reference's left-to-right f64 row sum over 16-bit words: each L-word tile is broadcast lane by lane, low
-  ;; half then high half (element order); padding words add +0.0 twice.
-  (def- h-ordered-x-sum-stmts ((dt sym) (l i64)) -> (list any)
-    (list
-      `(let ((t0 i64 0) (chain f64 0.0) (hw i64 (/ width 2)))
-         (while (< t0 hw)
-           (let* ((cc i64 (+ t0 li)) (xw u32 (cast u32 0)) (xa f32 0.0) (xb f32 0.0))
-             (if (< cc wv)
-               (progn (set! xw (at x (+ base cc))) (set! xa ,(half-widen dt 'xw nil)) (set! xb ,(half-widen dt 'xw t))))
-             ,@(forms (iota l nil)
-                      (lambda (k) `(progn (set! chain (+ chain (cast f64 (warp-shfl-xor xa (bit-xor li32 ,k)))))
-                                          (set! chain (+ chain (cast f64 (warp-shfl-xor xb (bit-xor li32 ,k)))))))))
-           (set! t0 (+ t0 ,l)))
-         (set! mu (/ chain d)))))
+  ;; Compact single-pass register-cached body for n = 8 u32 words/lane (cols 258..512, keeps x packed in u32).
+  (def- h-reg8-body ((dt sym) (biased bool) (l i64)) -> any
+    (let ((decls (each-strip 8 (lambda (k) (list `(,(nm "rx" k) u32 (cast u32 0))))))
+          (loads (each-strip 8 (lambda (k)
+                                 (let ((ck `(+ li ,(fx* l k))))
+                                   (list `(if (< ,ck wv) (set! ,(nm "rx" k) (at x (+ base ,ck)))))))))
+          (sums (each-strip 8 (lambda (k)
+                                (let ((ck `(+ li ,(fx* l k))) (xk (nm "rx" k)))
+                                  (list `(if (< ,ck wv)
+                                           (set! sum (+ sum (+ ,(half-widen dt xk nil) ,(half-widen dt xk t))))))))))
+          (sqs (each-strip 8 (lambda (k)
+                               (let ((ck `(+ li ,(fx* l k))) (xk (nm "rx" k)))
+                                 (list `(if (< ,ck wv)
+                                          (let ((da f32 (- ,(half-widen dt xk nil) mu))
+                                                (db f32 (- ,(half-widen dt xk t) mu)))
+                                            (set! ss (fma da da (fma db db ss))))))))))
+          (stores (each-strip 8 (lambda (k)
+                                  (let ((ck `(+ li ,(fx* l k))))
+                                    (list `(if (< ,ck wv) ,(h-store-cached dt biased (nm "rx" k) ck))))))))
+      `(let (,@decls (sum f32 0.0) (ss f32 0.0))
+         ,@loads
+         ,@sums
+         ,@(bfly-stmts l 'sum)
+         (let ((mu f32 (* sum inv-d)))
+           ,@sqs
+           ,@(bfly-stmts l 'ss)
+           (let ((inv-sigma f32 (/ 1.0 (sqrt (+ (* ss inv-d) eps32)))))
+             ,@stores)))))
 
-  ;; stats-stmts on 16-bit words (same certificate, retry and tree order).
-  (def- h-stats-stmts ((dt sym) (l i64)) -> (list any)
-    (list
-      `(let ((sum f64 0.0) (m32 f32 0.0) (ss f64 0.0) (bad i32 0) (cert i32 0) (inv-g f64 1.0) (redo i32 0))
-         ,@(h-pass-sum-stmts dt l)
-         ,@(bfly-stmts l 'm32)
-         ,@(tree-stmts l 'sum 0)
-         ,@(cert-stmts)
-         (set! mu (/ sum d))
-         ,@(h-pass-sq-stmts dt l)
-         (if (or (= cert 0) (!= bad 0)) (set! ss (sqrt -1.0)))
-         ,@(tree-stmts l 'ss 1)
-         ,@(redo-stmts l)
-         (if (= redo 1)
-           (progn
-             ,@(h-ordered-x-sum-stmts dt l)
-             ,@(h-pass-sq-retry-stmts dt l)
-             ,@(tree-stmts l 'ss 2)))
-         (set! inv-sigma (/ 1.0 (sqrt (+ (/ ss d) eps)))))))
+  ;; Raw load of packed u32 word x at strip k.
+  (def- h-xword-load ((k i64)) -> (list any)
+    (list `(,(nm "xw" k) u32 (at x ,(nm "j" k)))))
 
-  ;; Forward frame of the 16-bit kernel: fwd-frame's row groups over word columns (wv and base count words).
-  (def- h-fwd-frame ((dt sym) (l i64) (body (list any))) -> any
-    `(let* ((li i64 ,(if (fx= l 32) 'lane `(% lane ,l))) (li32 i32 ,(if (fx= l 32) 'lane32 `(% lane32 ,l)))
-            (gb32 i32 (- lane32 li32)) (grp i64 (/ lane ,l))
-            (rb i64 (* (cast i64 (bid-x)) (cast i64 rpb)))
-            (stop i64 (min (+ rb (cast i64 rpb)) (cast i64 rows))))
-       (while (< rb stop)
-         (let ((row i64 (+ rb grp)))
-           (let* ((wv i64 (if (< row stop) (/ width 2) 0))
-                  (base i64 (* row (/ width 2)))
-                  (mu f64 0.0)
-                  (inv-sigma f64 0.0))
-             ,@(h-stats-stmts dt l)
-             ,@body))
-         (set! rb (+ rb ,(fx/ 32 l))))))
+  ;; Fallback 2-pass f32 warp-shuffle body for wide rows (> 512 cols for L=32, > 64 cols for L=8).
+  (def- h-loop-body ((dt sym) (biased bool) (l i64)) -> any
+    `(let ((sum f32 0.0) (ss f32 0.0))
+       ,(strided l 4 h-xword-load
+                 (lambda (k)
+                   (let ((xk (nm "xw" k)))
+                     (list `(set! sum (+ sum (+ ,(half-widen dt xk nil) ,(half-widen dt xk t))))))))
+       ,@(bfly-stmts l 'sum)
+       (let ((mu f32 (* sum inv-d)))
+         ,(strided l 4 h-xword-load
+                   (lambda (k)
+                     (let ((xk (nm "xw" k)))
+                       (list `(let ((da f32 (- ,(half-widen dt xk nil) mu))
+                                    (db f32 (- ,(half-widen dt xk t) mu)))
+                                (set! ss (fma da da (fma db db ss))))))))
+         ,@(bfly-stmts l 'ss)
+         (let ((inv-sigma f32 (/ 1.0 (sqrt (+ (* ss inv-d) eps32)))))
+           ,(strided l 4 h-xword-load
+                     (lambda (k) (list (h-store-cached dt biased (nm "xw" k) (nm "c" k)))))))))
 
-  ;; Raw loads of x, w (and b) words for strip k.
-  (def- h-fwd-loads ((dt sym) (biased bool) (k i64)) -> (list any)
-    (append (hx-load dt k)
-            (append (hw-load dt "w" 'w (nm "c" k) k)
-                    (if biased (hw-load dt "b" 'b (nm "c" k) k) nil))))
+  ;; Forward frame of the 16-bit kernel: hoisted register-cached fast path (<= 256 cols), compact 8-word cache
+  ;; (<= 512 cols), else 2-pass warp-shuffle loop.
+  (def- h-fwd-frame ((dt sym) (biased bool) (l i64)) -> any
+    (let ((max-hw (fx* l 4))
+          (mid-hw (fx* l 8)))
+      `(let* ((li i64 ,(if (fx= l 32) 'lane '(bit-and lane 7)))
+              (grp i64 ,(if (fx= l 32) 0 '(shr lane 3)))
+              (rb i64 (* (cast i64 (bid-x)) (cast i64 rpb)))
+              (stop i64 (min (+ rb (cast i64 rpb)) (cast i64 rows))))
+         (if (<= hw ,max-hw)
+           ,(h-reg-frame dt biased l 4)
+           (if (and (= ,l 32) (<= hw ,mid-hw))
+             (while (< rb stop)
+               (let* ((row i64 (+ rb grp))
+                      (wv i64 (if (< row stop) hw 0))
+                      (base i64 (* row hw)))
+                 ,(h-reg8-body dt biased l))
+               (set! rb (+ rb 1)))
+             (while (< rb stop)
+               (let* ((row i64 (+ rb grp))
+                      (wv i64 (if (< row stop) hw 0))
+                      (base i64 (* row hw)))
+                 ,(h-loop-body dt biased l))
+               (set! rb (+ rb ,(fx/ 32 l)))))))))
 
-  ;; One half of y: ((x - mu) * inv-sigma) * w (+ b) in f64, rounded once to f32.
-  (def- h-weighted ((biased bool) (h str) (k i64)) -> any
-    (let ((weighted `(* (* (- (cast f64 ,(nm (cat "x" h) k)) mu) inv-sigma) (cast f64 ,(nm (cat "w" h) k)))))
-      `(cast f32 ,(if biased `(+ ,weighted (cast f64 ,(nm (cat "b" h) k))) weighted))))
-
-  ;; Writes the packed y word of strip k (low half = lower column).
-  (def- h-fwd-store ((dt sym) (biased bool) (k i64)) -> (list any)
-    (list `(put! y ,(nm "j" k) (bit-or ,(half-narrow dt (h-weighted biased "a" k))
-                                       (shl ,(half-narrow dt (h-weighted biased "b" k)) (cast u32 16))))))
-
-  ;; The warp LayerNorm forward for dt: the CR6 f32 kernel for f32, else the 16-bit kernel (same launch contract:
-  ;; scalars (cols eps rows rpb lanes) from ln-warp-fwd-rows-per-block-dt / ln-warp-fwd-lanes-dt, one-warp blocks;
-  ;; cols must be even).
+  ;; The warp LayerNorm forward for dt: the CR6 f32 kernel for f32, else the 16-bit single-pass register-cached
+  ;; kernel (same launch contract: scalars (cols eps rows rpb lanes) from ln-warp-fwd-rows-per-block-dt /
+  ;; ln-warp-fwd-lanes-dt, one-warp blocks; cols must be even).
   (def ln-warp-fwd-ast-dt ((biased bool) (dt sym)) -> any
     (if (eq dt 'f32)
       (ln-warp-fwd-ast biased)
@@ -456,14 +533,15 @@
                             '((y (slice u32 global mut)) (cols i32) (eps f64) (rows i32) (rpb i32) (lanes i32))))
             (name (sym (cat "layernorm_warp_" (str dt) (if biased "_bias" "")))))
         `(def-kernel ,name ,params
-           (:block (32 1 1) :smem ,(warp-smem))
-           (let* ((lane i64 (cast i64 (tid-x))) (lane32 i32 (tid-x))
-                  (width i64 (cast i64 cols)) (d f64 (cast f64 cols)))
+           (:block (32 1 1))
+           (let* ((lane i64 (cast i64 (tid-x)))
+                  (width i64 (cast i64 cols))
+                  (hw i64 (shr width 1))
+                  (inv-d f32 (/ 1.0 (cast f32 cols)))
+                  (eps32 f32 (cast f32 eps)))
              (if (= lanes 8)
-               ,(h-fwd-frame dt 8 (list (strided 8 (ln-warp-unroll) (lambda (k) (h-fwd-loads dt biased k))
-                                                 (lambda (k) (h-fwd-store dt biased k)))))
-               ,(h-fwd-frame dt 32 (list (strided 32 (ln-warp-unroll) (lambda (k) (h-fwd-loads dt biased k))
-                                                  (lambda (k) (h-fwd-store dt biased k)))))))))))
+               ,(h-fwd-frame dt biased 8)
+               ,(h-fwd-frame dt biased 32)))))))
 
   ;; Loads one dX tile element into the prefetch registers when its column exists.
   (def- dx-prefetch () -> any

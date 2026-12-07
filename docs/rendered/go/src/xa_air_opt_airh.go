@@ -540,7 +540,9 @@ func xaAirOptHRtProvenFact(rtn any) any {
 		alEqual(rtn, "rt_ffi_write_leb128") ||
 		alEqual(rtn, "rt_ffi_write_zigzag") ||
 		alEqual(rtn, "rt_ffi_write_zigzag_from") ||
-		alEqual(rtn, "rt_ffi_write_zigzag_array")) {
+		alEqual(rtn, "rt_ffi_write_zigzag_array") ||
+		alEqual(rtn, "rt_ffi_write_bytes") ||
+		alEqual(rtn, "rt_ffi_write_i64_dec")) {
 		return "fix"
 	} else if (alEqual(rtn, "rt_ffi_write_i64") ||
 		alEqual(rtn, "rt_ffi_write_i32") ||
@@ -2621,7 +2623,9 @@ func xaAirOptHInlineLeafRtP(rtName any) any {
 			alEqual(rtName, "rt_ffi_write_leb128") ||
 			alEqual(rtName, "rt_ffi_write_zigzag") ||
 			alEqual(rtName, "rt_ffi_write_zigzag_from") ||
-			alEqual(rtName, "rt_ffi_write_zigzag_array"))
+			alEqual(rtName, "rt_ffi_write_zigzag_array") ||
+			alEqual(rtName, "rt_ffi_write_bytes") ||
+			alEqual(rtName, "rt_ffi_write_i64_dec"))
 	}
 }
 

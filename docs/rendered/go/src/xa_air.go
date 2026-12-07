@@ -4017,6 +4017,8 @@ func xaAirFfiNogcP(nm any) any {
 		alEqual(nm, "rt_ffi_write_leb128") ||
 		alEqual(nm, "rt_ffi_write_zigzag") ||
 		alEqual(nm, "rt_ffi_write_zigzag_from") ||
-		alEqual(nm, "rt_ffi_write_zigzag_array"))
+		alEqual(nm, "rt_ffi_write_zigzag_array") ||
+		alEqual(nm, "rt_ffi_write_bytes") ||
+		alEqual(nm, "rt_ffi_write_i64_dec"))
 }
 
