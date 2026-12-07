@@ -32844,7 +32844,7 @@
        (if (cdr r) (xa-air-l-rcc-param-fix defs (car r) rset fpars fn-sigs (fx- iters 1)) (car r))))))
 
 ;; Statically-f64 name sets of every function in `pm`: its proven-f64 parameters plus the let-bound names
-;; xa-air-l-rcc-let-fpar finds.
+;; xa-air-l-rcc-let-fpar finds through select chains up to 32 locals deep (a 4-way heap sift-down tournament is 6 deep).
 (def xa-air-l-rcc-fpars (defs pm fn-sigs acc)
   (if (null defs)
     acc
@@ -32854,12 +32854,12 @@
       (xa-air-l-rcc-fpars (cdr defs) pm fn-sigs
         (if (null ptys)
           acc
-          (xa-sb-put nm (xa-air-l-rcc-let-fpar (nth 4 d) (xa-air-l-rcc-fpar (nth 9 d) ptys (map)) fn-sigs 4) acc))))))
+          (xa-sb-put nm (xa-air-l-rcc-let-fpar (nth 4 d) (xa-air-l-rcc-fpar (nth 9 d) ptys (map)) fn-sigs 32) acc))))))
 
 ;; `fpar` plus the `let` / `let*` names of `body` every binding of which is statically an f64 (an f64 builtin result, a
 ;; name already in the set, or an `if` / `cond` / `let` all of whose tails are), so a binary f64 operand paired with
-;; such a local counts as an unboxed use. A bounded fixpoint follows chains of such locals; a name bound anywhere to
-;; something else stays out. Only profitability depends on it (H->L lowering boxes whenever a use needs the box).
+;; such a local counts as an unboxed use. A bounded fixpoint follows chains of such locals one link per pass, stopping at
+;; a pass that adds nothing; a name bound anywhere to something else stays out. Only profitability depends on it.
 (def xa-air-l-rcc-let-fpar (body fpar fn-sigs (iters i64))
   (let* ((r (xa-air-l-rcc-let-scan (list body) fpar fn-sigs (map) (map)))
          (nf (xa-air-l-rcc-let-merge (map-keys (car r)) (cdr r) fpar)))
@@ -33312,9 +33312,9 @@
 ;;; The worker follows its wrapper and is named like a lambda lifted from it, so it gets a lambda label whose
 ;;; backtrace entry names the wrapper (xa-air-add-def-lbls-loop for the parallel lowering). A candidate with no direct
 ;;; call that is never a value is only entered from outside: it stays boxed, and when its results are fresh its own tail
-;;; calls do not keep a callee from returning raw. A thin one the x86-64 -O2 inliner takes stays boxed unless its
-;;; worker would take every `f64` argument and return its `f64` result raw, as inlining removes any box the worker would
-;;; still need and saves the call.
+;;; calls do not keep a callee from returning raw. At -O2 on x86-64 the AIR-level inliner takes a thin function's worker
+;;; at its direct calls (xa-air-m4b-inline-plan-duals), so a call site it skips still enters the worker, never the boxed
+;;; wrapper.
 
 ;; True when dual entries may be built: not for an `.xao` unit (other units call its names directly), the sandbox (its
 ;; step budget counts calls), `--profile` (counters are kept per name) or `--check-contracts`.
@@ -33441,13 +33441,6 @@
           (xa-sb-put (nth 0 d) (xa-air-l-cw-guards d) acc)
           acc)))))
 
-;; The functions the M4b inliner may inline into their callers (xa-air-m4b-inline-plan) when this compile runs it, at
-;; -O2 on x86-64 without `--caps`; else an empty map (an AArch64 build names its target, xa-be-a64-cmod-with-tgt).
-(def xa-air-l-dual-thin (cmod)
-  (if (and (xa-cmod-o2-p cmod) (null (xa-cmod-caps cmod)) (xa-tgt-x64-p (xa-cmod-target-desc cmod)))
-    (xa-air-m4b-inline-plan cmod)
-    (map)))
-
 ;; Map `m` with the entries of `src` named by `ks` added.
 (def xa-air-l-dual-merge (ks src m)
   (if (null ks) m (xa-air-l-dual-merge (cdr ks) src (xa-sb-put (car ks) (xa-sb-get-val (car ks) src) m))))
@@ -33486,8 +33479,7 @@
          (sh (xa-air-l-dual-shared-set rel))
          (tr (xa-air-l-dual-tail-reach (map-keys dset) (xa-air-l-dual-tail-callees rel fn-sigs (map)) (map)))
          (eu (xa-air-l-dual-filter (map-keys dset) esc nil esc))
-         (live (xa-air-l-dual-live (map-keys dset) (vec-ref ctx 12) (xa-air-l-dual-thin cmod) (vec-ref ctx 2) dset
-                 (xa-air-l-dual-merge (map-keys esc) esc sh) defs (map)))
+         (live (xa-air-l-dual-filter (map-keys dset) (vec-ref ctx 12) t (map)))
          (outer (xa-air-l-dual-filter (map-keys (xa-air-l-dual-filter (map-keys dset) (vec-ref ctx 12) nil (map))) esc nil
                   (map)))
          (fs (xa-air-l-rcc-apply defs
@@ -33523,37 +33515,6 @@
      (let ((cs (xa-sb-get-val (car ks) tm)))
        (xa-air-l-dual-tail-reach (if (null cs) (cdr ks) (xa-append-fast (map-keys cs) (cdr ks))) tm
          (xa-sb-put (car ks) t seen))))))
-
-;; The candidates among `ks` with a recorded direct call (set `called`), as a set. One the thin inliner takes (`thin`,
-;; xa-air-l-dual-thin) is left to it unless its worker would take every `f64` argument raw (each guard proven at every
-;; direct call, per `proofs`) and return a raw `f64` (a single `f64` return guard, not in `boxed`, the escaped or
-;; possibly shared ones): inlining removes the boxes its worker would keep, and a call costs more than an inlined body.
-(def xa-air-l-dual-live (ks called thin proofs dset boxed defs acc)
-  (if (null ks)
-    acc
-    (let ((nm (car ks)))
-      (xa-air-l-dual-live (cdr ks) called thin proofs dset boxed defs
-        (if (and (xa-sb-has-p nm called)
-                 (or (not (xa-sb-has-p nm thin))
-                     (and (xa-air-l-dual-proven-p (xa-sb-get-val nm dset) (xa-sb-get-val nm proofs))
-                          (not (xa-sb-has-p nm boxed)) (xa-air-l-dual-ret-f64-p nm defs))))
-          (xa-sb-put nm t acc)
-          acc)))))
-
-;; True when the definition named `nm` in `defs` has a single `f64` return guard.
-(def xa-air-l-dual-ret-f64-p (nm defs)
-  (cond
-    ((null defs) nil)
-    ((equal (nth 0 (car defs)) nm)
-     (let ((rg (nth 7 (car defs)))) (and (equal (nth 2 (car defs)) 1) (pairp rg) (null (cdr rg)) (equal (car rg) "f64"))))
-    (t (xa-air-l-dual-ret-f64-p nm (cdr defs)))))
-
-;; True when every `f64` guard of `gs` has a `t` proof in the aligned list `pf`.
-(def xa-air-l-dual-proven-p (gs pf)
-  (cond
-    ((not (pairp gs)) t)
-    ((and (equal (car gs) "f64") (not (and (pairp pf) (car pf)))) nil)
-    (t (xa-air-l-dual-proven-p (cdr gs) (if (pairp pf) (cdr pf) nil)))))
 
 ;; The names among `ks` that the representation table `fs` gives a raw parameter or return, as a set.
 (def xa-air-l-dual-chosen (ks fs acc)
@@ -109399,6 +109360,104 @@ mF U2 ^ !mF0 xA8w
         t
         (xa-air-opt-rpo-has-hcase-p (cdr rpo) blocks)))))
 
+;; True for a packed `f64` / `f32` vector setter routine (in place or copying): it reads only the `f64` payload of its
+;; lane value (the third argument) and stores it raw.
+(def xa-air-opt-fset-rt-p (rtn)
+  (or (equal rtn "rt_fbip_f64_vec_set") (equal rtn "rt_b_f64_vec_set") (equal rtn "rt_fbip_f32_vec_set")
+      (equal rtn "rt_b_f32_vec_set")))
+
+;; The set `ok` of value names plus every `val` parameter of a non-entry block that each incoming terminator edge feeds a
+;; name of the result: the greatest fixpoint over the parameter graph, so a loop-carried parameter fed only by itself and
+;; `ok` names joins it. `bps` maps block names to parameter lists. A function with an `h.case` or `h.catch.enter` (whose
+;; targets take values outside terminator edges) or a `handler` block gets `ok` unchanged.
+(def xa-air-opt-edge-fed-params (blocks nb bps ok)
+  (if (or (xa-air-opt-efp-bail-p blocks 0 nb) (xa-air-opt-has-handler-p blocks 0 nb))
+    ok
+    (let* ((cs (xa-air-opt-efp-cands blocks 1 nb ok (map)))
+           (inc (xa-air-opt-efp-incoming blocks 0 nb bps (map))))
+      (xa-air-opt-efp-merge (map-keys cs) (xa-air-opt-efp-fix (map-keys cs) cs inc ok nil) ok))))
+
+;; True when a block of `blocks` from `b` holds an `h.case` or `h.catch.enter`.
+(def- xa-air-opt-efp-bail-p (blocks b nb)
+  (cond
+    ((fx>= b nb) nil)
+    ((let ((ins (xa-air-blk-insts (vec-ref blocks b))))
+       (or (xa-air-opt-insts-has-hcase-p ins 0 (vec-len ins)) (xa-air-opt-efp-catch-p ins 0)))
+     t)
+    (t (xa-air-opt-efp-bail-p blocks (fx+ b 1) nb))))
+
+;; True when an instruction of `ins` from `i` is an `h.catch.enter`.
+(def- xa-air-opt-efp-catch-p (ins i)
+  (cond
+    ((fx>= i (vec-len ins)) nil)
+    ((equal (str (xa-air-inst-op (vec-ref ins i))) "h.catch.enter") t)
+    (t (xa-air-opt-efp-catch-p ins (fx+ i 1)))))
+
+;; The `val` parameters of `blocks` from `b` not in `ok`, as a set.
+(def- xa-air-opt-efp-cands (blocks b nb ok acc)
+  (if (fx>= b nb)
+    acc
+    (xa-air-opt-efp-cands blocks (fx+ b 1) nb ok (xa-air-opt-efp-cand-ps (xa-air-blk-params (vec-ref blocks b)) ok acc))))
+
+;; xa-air-opt-efp-cands over one parameter list.
+(def- xa-air-opt-efp-cand-ps (ps ok acc)
+  (cond
+    ((null ps) acc)
+    ((and (equal (str (nth 1 (car ps))) "val") (not (has ok (nth 0 (car ps)))))
+     (xa-air-opt-efp-cand-ps (cdr ps) ok (put acc (nth 0 (car ps)) t)))
+    (t (xa-air-opt-efp-cand-ps (cdr ps) ok acc))))
+
+;; Map of each parameter to the operands the terminator edges of `blocks` from `b` pass it (`bps`: block parameters).
+(def- xa-air-opt-efp-incoming (blocks b nb bps acc)
+  (if (fx>= b nb)
+    acc
+    (let ((term (xa-air-blk-term (vec-ref blocks b))))
+      (xa-air-opt-efp-incoming blocks (fx+ b 1) nb bps
+        (if (null term) acc (xa-air-opt-efp-ops (xa-air-term-args term) bps acc))))))
+
+;; Adds the edges of a terminator operand list `ops` (`blk-ref`, also inside `sw-arm`) to the incoming map `acc`.
+(def- xa-air-opt-efp-ops (ops bps acc)
+  (if (null ops)
+    acc
+    (let ((o (car ops)))
+      (cond
+        ((and (pairp o) (eq (car o) 'blk-ref))
+         (xa-air-opt-efp-ops (cdr ops) bps (xa-air-opt-efp-edge (nth 2 o) (get bps (nth 1 o)) acc)))
+        ((and (pairp o) (eq (car o) 'sw-arm)) (xa-air-opt-efp-ops (cons (nth 2 o) (cdr ops)) bps acc))
+        (t (xa-air-opt-efp-ops (cdr ops) bps acc))))))
+
+;; Adds each edge argument of `args` to the incoming operands of its parameter in `ps`; a parameter left without an
+;; argument gets a nil operand, which no name matches.
+(def- xa-air-opt-efp-edge (args ps acc)
+  (if (not (pairp ps))
+    acc
+    (let ((p (nth 0 (car ps))))
+      (xa-air-opt-efp-edge (if (pairp args) (cdr args) nil) (cdr ps)
+        (put acc p (cons (if (pairp args) (car args) nil) (get acc p)))))))
+
+;; True when every operand of `ops` is a variable named in `ok` or in the candidate set `cs`.
+(def- xa-air-opt-efp-all-p (ops cs ok)
+  (cond
+    ((null ops) t)
+    ((and (pairp (car ops)) (eq (car (car ops)) 'var) (or (has ok (nth 1 (car ops))) (has cs (nth 1 (car ops)))))
+     (xa-air-opt-efp-all-p (cdr ops) cs ok))
+    (t nil)))
+
+;; Greatest fixpoint: drops from `cs` each candidate of `ks` with an incoming operand outside `ok` and `cs`, rescanning
+;; until a pass drops nothing (`chg`). Returns the final candidate set.
+(def- xa-air-opt-efp-fix (ks cs inc ok chg)
+  (cond
+    ((null ks) (if chg (xa-air-opt-efp-fix (map-keys cs) cs inc ok nil) cs))
+    ((xa-air-opt-efp-all-p (get inc (car ks)) cs ok) (xa-air-opt-efp-fix (cdr ks) cs inc ok chg))
+    (t (xa-air-opt-efp-fix (cdr ks) (del cs (car ks)) inc ok t))))
+
+;; `ok` plus the names of `ks` that the final candidate set `cs` holds.
+(def- xa-air-opt-efp-merge (ks cs ok)
+  (cond
+    ((null ks) ok)
+    ((has cs (car ks)) (xa-air-opt-efp-merge (cdr ks) cs (put ok (car ks) t)))
+    (t (xa-air-opt-efp-merge (cdr ks) cs ok))))
+
 ;; Checks in O(B) whether any block carries the "handler" attribute (required for h.catch.enter targets).
 (def xa-air-opt-has-handler-p (blocks b nb)
   (if (fx>= b nb)
@@ -116906,7 +116965,7 @@ mF U2 ^ !mF0 xA8w
       (equal rtn "rt_b_f64_to_bits") (equal rtn "rt_b_f64_to_int") (equal rtn "rt_b_f64_to_str")))
 ;; Identity class of an instruction's variable operands: 'value when each is read only for its numeric value or kind,
 ;; 'alias for `h.check` / `h.refine` (whose result is the operand itself), 'load for an `f64` payload read at tagged
-;; offset 3, or nil when an operand may escape or be compared by identity.
+;; offset 3, 'lane for a packed f64/f32 setter (its lane value stored raw), or nil when an operand may escape.
 (def xa-air-sroa-bx-use-class (opstr args)
   (cond
     ((or (equal opstr "h.f64.unbox") (equal opstr "h.is") (equal opstr "h.null?")
@@ -116916,6 +116975,9 @@ mF U2 ^ !mF0 xA8w
     ((and (equal opstr "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
           (xa-air-sroa-bx-rt-p (str (xa-air-v-op-arg1 (car args)))))
      'value)
+    ((and (equal opstr "call.rt") (fx= (xa-list-len args) 4) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+          (xa-air-opt-fset-rt-p (str (xa-air-v-op-arg1 (car args)))))
+     'lane)
     ((or (equal opstr "h.check") (equal opstr "h.refine")) 'alias)
     ((and (equal opstr "l.load") (fx= (xa-list-len args) 3) (equal (xa-air-sroa-imm-type (nth 0 args)) "f64")
           (equal (xa-air-sroa-imm-int (nth 2 args)) 3))
@@ -117034,6 +117096,7 @@ mF U2 ^ !mF0 xA8w
                 (t (xa-air-sroa-vname (nth 1 args)))))
            (st1 (cond
                   ((or (eq cls 'value) (eq cls 'load)) st)
+                  ((eq cls 'lane) (cons (xa-air-sroa-bx-bad-ops (list (nth 1 args) (nth 2 args)) (car st)) (cdr st)))
                   ((and (eq cls 'alias) (not (null d0)) (not (null w))) (cons (car st) (xa-air-sroa-bx-dep (cdr st) d0 w)))
                   (t (cons (xa-air-sroa-bx-bad-ops args (car st)) (cdr st))))))
       (xa-air-sroa-bx-use-insts insts (fx+ i 1) n
@@ -117252,13 +117315,15 @@ mF U2 ^ !mF0 xA8w
                 (xa-air-sroa-bx-rw-insts insts 0 (vec-len insts) ctx tb dd nil) nterm (xa-air-blk-attrs blk))
               acc)))))
 ;; Plans and applies the forwarding to a function whose scan `sc` found boxes and no region; `ctx` is
-;; `(bx ub al fs bps uop ra)`. Returns `fn` itself when nothing changes.
+;; `(bx ub al fs bps uop ra)`, `fs` also holding each join or loop parameter every edge feeds a proven `f64`
+;; (xa-air-opt-edge-fed-params). Returns `fn` itself when nothing changes.
 (def xa-air-sroa-bx-apply (fn blocks nb sc)
   (let* ((us (xa-air-sroa-bx-uses blocks 0 nb (nth 5 sc) (cons (map) (map))))
          (bad (xa-air-sroa-bx-close (xa-air-sroa-bx-seeds (map-keys (cdr us)) (car us) nil) nil (car us) (cdr us)))
-         (ctx0 (list (nth 0 sc) (nth 1 sc) (nth 2 sc) (nth 3 sc) (nth 5 sc) (map) (nth 6 sc)))
+         (fs (xa-air-opt-edge-fed-params blocks nb (nth 5 sc) (nth 3 sc)))
+         (ctx0 (list (nth 0 sc) (nth 1 sc) (nth 2 sc) fs (nth 5 sc) (map) (nth 6 sc)))
          (pu (xa-air-sroa-bx-plan-ub (map-keys (nth 1 sc)) ctx0 (map) (map)))
-         (ctx (list (nth 0 sc) (nth 1 sc) (nth 2 sc) (nth 3 sc) (nth 5 sc) (cdr pu) (nth 6 sc)))
+         (ctx (list (nth 0 sc) (nth 1 sc) (nth 2 sc) fs (nth 5 sc) (cdr pu) (nth 6 sc)))
          (subst0 (xa-air-sroa-bx-plan-bx (map-keys (nth 0 sc)) ctx bad (car pu)))
          (subst (xa-air-sroa-bx-flatten (map-keys subst0) subst0 (map)))
          (dd (xa-air-sroa-bx-dels blocks nb ctx subst)))
@@ -207634,7 +207699,7 @@ mF U2 ^ !mF0 xA8w
   (xa-be-a64-build-elf-from-cmod-tgt (xa-be-a64-cmod-with-tgt cmod) prof))
 
 ;; `cmod` naming the AArch64 Linux target when its options name none, so target checks made while lowering (such as
-;; xa-air-l-dual-thin, which expects the x86-64 -O2 inliner only on x86-64) see the ISA being compiled.
+;; the raw `f64` argument register budget of xa-air-l-rcc-fp-cap) see the ISA being compiled.
 (def xa-be-a64-cmod-with-tgt (cmod)
   (let ((mo (xa-cmod-mt-opts cmod)))
     (if (and (pairp mo) (not (null (nth 0 mo))))
@@ -301042,8 +301107,9 @@ mF U2 ^ !mF0 xA8w
           (if r (xa-air-m4b-inline-callee-blocks blocks (fx+ i 1) n vt kinds sigs nrets rets (cdr r) (cons (car r) acc)) nil))
         nil))))
 
-;; Index private fixed-width callees with bounded, acyclic AIR bodies; keep all of their lowered type checks.
-(def xa-air-m4b-inline-air-candidates (fns plan sigs kinds acc)
+;; Index private fixed-width callees with bounded, acyclic AIR bodies; keep all of their lowered type checks. A callee
+;; must also pass xa-air-m4b-inline-capfree-p (`fmap` maps names to functions), so a clone never moves a capability.
+(def xa-air-m4b-inline-air-candidates (fns plan sigs kinds fmap acc)
   (if (null fns) acc
     (let* ((fn (car fns))
            (name (xa-air-fn-name fn))
@@ -301055,10 +301121,28 @@ mF U2 ^ !mF0 xA8w
            (new (if (and sig (fx> nrets 0) (fx= (xa-list-len rets) nrets) (or (fx= nrets 1) (nth 4 sig))
                          (fx<= nb 16) (fx= (xa-air-fn-caps fn) 0)
                          (not (xa-air-opt-h-inline-fn-forbidden-attr-p fn))
-                         (xa-air-opt-h-inline-acyclic-p blocks (xa-air-fn-blkidx fn)))
+                         (xa-air-opt-h-inline-acyclic-p blocks (xa-air-fn-blkidx fn))
+                         (xa-air-m4b-inline-capfree-p fn fmap))
                   (xa-air-m4b-inline-callee-blocks blocks 0 nb (xa-air-fn-valtbl fn) kinds sigs nrets rets 0 nil) nil)))
-      (xa-air-m4b-inline-air-candidates (cdr fns) plan sigs kinds
+      (xa-air-m4b-inline-air-candidates (cdr fns) plan sigs kinds fmap
         (if new (put acc name (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec new))) acc)))))
+
+;; True when `fn` is pure under an empty capability grant: the AIR verifier's capability walk (xa-air-v-caps-eff-blks,
+;; zero caps, unprivileged) finds no `(cap ...)` / `(caps ...)` attribute, privileged op, unproven-pure dynamic call or
+;; call of a function holding a capability (`fmap` maps names to functions). Inlining such a body into any caller,
+;; under any `--caps` grant, adds no capability use to it.
+(def- xa-air-m4b-inline-capfree-p (fn fmap)
+  (let ((bs (xa-air-fn-blocks fn)))
+    (null (cdr (xa-air-v-caps-eff-blks bs 0 (len bs) nil 0 fmap (xa-air-fn-name fn) 0 nil)))))
+
+;; The inline plan `acc` with the raw worker of each dual-entry function among `names` (the xa-air-l-dual-target of its
+;; signature in `sigs`) given its wrapper's plan entry: every direct call of the function enters the worker, so the
+;; inliner takes the worker there, and a call site it skips still passes `f64` arguments unboxed.
+(def- xa-air-m4b-inline-plan-duals (names sigs acc)
+  (if (null names)
+    acc
+    (let ((w (xa-air-l-dual-target (xa-sb-get-val (car names) sigs))))
+      (xa-air-m4b-inline-plan-duals (cdr names) sigs (if (stringp w) (put acc w (get acc (car names))) acc)))))
 
 ;; Thin AIR budget: a normalized inlinee of at most 8 instructions over at most 8 blocks (a getter, an `f64` min/max/abs,
 ;; or a wrapper forwarding to its module's private kernel).
@@ -302494,18 +302578,21 @@ mF U2 ^ !mF0 xA8w
       (t (cons cmod (xa-air-opt-h-inline-m4b-fns fns kinds))))))
 
 ;; Single-pass `-O2` inlining driver: lowers once, applies AIR-H private inlining + 1% AIR-H size guard, and compiles once
-;; (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen).
-(def xa-air-m4b-o2-inline-single-pass (cmod plan chk)
+;; (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen). The plan
+;; gains the raw worker of each dual-entry candidate (xa-air-m4b-inline-plan-duals).
+(def xa-air-m4b-o2-inline-single-pass (cmod plan0 chk)
   (let* ((top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod) 0))
          (sr (xa-air-l-scan-cmod cmod top-fn nil))
          (sigs (if (xa-air-err-p sr) (error (cdr sr)) (nth 0 (cdr sr))))
+         (plan (xa-air-m4b-inline-plan-duals (map-keys plan0) sigs plan0))
          (defs (nth 1 (cdr sr)))
          (pure-clo (xa-air-l-cmod-pure-clo-p cmod t))
          (hd (xa-air-m4b-lower-defs-par defs sigs top-fn pure-clo))
          (fns (car hd))
          (data (cdr hd))
          (kinds (xa-air-opt-h-inline-build-data-kinds data (map)))
-         (ct (xa-air-m4b-inline-final-cands (xa-air-m4b-inline-air-candidates fns plan sigs kinds (map)) plan))
+         (ct (xa-air-m4b-inline-final-cands
+               (xa-air-m4b-inline-air-candidates fns plan sigs kinds (xa-air-l-build-fn-map fns (map)) (map)) plan))
          (picked (if (fx= (map-len (car ct)) 0)
                    (cons cmod (xa-air-opt-h-inline-m4b-fns fns kinds))
                    (xa-air-m4b-inline-phases cmod fns ct plan kinds)))
@@ -302524,25 +302611,26 @@ mF U2 ^ !mF0 xA8w
   (xa-compile-air-m4b-cmod-elf-chk cmod prof nil))
 
 ;; `xa-compile-air-m4b-cmod-elf` with a pending deferred frontend type check `chk` (or `nil`), which runs as a task of
-;; the parallel codegen wave, or before codegen on the sequential paths.
+;; the parallel codegen wave, or before codegen on the sequential paths. A `--caps` build inlines like any other: the
+;; frontend has already checked the whole program against its grant, and every inlinee is capability-free
+;; (xa-air-m4b-inline-capfree-p); only the sandbox (whose step budget counts calls) keeps its calls.
 (def xa-compile-air-m4b-cmod-elf-chk (cmod prof chk) (!jit !try)
-  (let* ((verify-p (or (xa-cmod-sandbox-p cmod) (not (null (xa-cmod-caps cmod)))))
-         (enabled (and (xa-cmod-o2-p cmod) (not verify-p) (not (xa-air-m4b-no-inline-p cmod prof))))
+  (let* ((enabled (and (xa-cmod-o2-p cmod) (not (xa-cmod-sandbox-p cmod)) (not (xa-air-m4b-no-inline-p cmod prof))))
          (plan (if enabled (xa-air-m4b-inline-plan cmod) (map))))
     (if (fx> (map-len plan) 0)
       (xa-air-m4b-o2-inline-single-pass cmod plan chk)
       (xa-compile-air-m4b-cmod-elf-plan cmod prof chk))))
 
 ;; Emit the M4b pipeline using LPT-balanced parallel fused chunks and single-wave RT overlap when JIT is detected; a
-;; pending deferred type check `chk` rides the codegen wave, else runs before sequential codegen.
+;; pending deferred type check `chk` rides the codegen wave, else runs before sequential codegen. Only the sandbox
+;; selects the sequential uninlined path; a `--caps` grant changes no code generation.
 (def xa-compile-air-m4b-cmod-elf-plan (cmod0 prof chk) (!jit !try)
   (let* ((top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
          (sb (xa-cmod-sandbox-p cmod0))
-         (verify-p (or sb (not (null (xa-cmod-caps cmod0)))))
          (no-inl (xa-air-m4b-no-inline-p cmod0 prof))
-         (inline-p (and (xa-cmod-o2-p cmod0) (null no-inl) (null verify-p)))
-         (par-fused-p (and (null sb) (null verify-p) (fx>= n-f0 64))))
+         (inline-p (and (xa-cmod-o2-p cmod0) (null no-inl) (null sb)))
+         (par-fused-p (and (null sb) (fx>= n-f0 64))))
     (if par-fused-p
       (let* ((sr (xa-air-l-scan-cmod cmod0 top-fn nil))
              (fn-lbl-map0 (xa-air-add-scan-def-lbls sr (xa-air-build-fn-lbl-map cmod0 top-fn))))

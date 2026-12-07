@@ -3364,7 +3364,7 @@ def xa_air_sroa_bx_rt_p(rtn):
 
 # Identity class of an instruction's variable operands: 'value when each is read only for its numeric value or kind,
 # 'alias for `h.check` / `h.refine` (whose result is the operand itself), 'load for an `f64` payload read at tagged
-# offset 3, or nil when an operand may escape or be compared by identity.
+# offset 3, 'lane for a packed f64/f32 setter (its lane value stored raw), or nil when an operand may escape.
 def xa_air_sroa_bx_use_class(opstr, args):
     if (al_equal(opstr, "h.f64.unbox") or
         al_equal(opstr, "h.is") or
@@ -3383,6 +3383,11 @@ def xa_air_sroa_bx_use_class(opstr, args):
         al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) and
         al_truthy(xa_air_sroa_bx_rt_p(str(xa_air_v_op_arg1(head(args)))))):
         return sym("value")
+    elif (al_equal(opstr, "call.rt") and
+        al_num_eq(xa_list_len(args), 4) and
+        al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) and
+        al_truthy(xa_air_opt_fset_rt_p(str(xa_air_v_op_arg1(head(args)))))):
+        return sym("lane")
     elif (al_equal(opstr, "h.check") or al_equal(opstr, "h.refine")):
         return sym("alias")
     elif (al_equal(opstr, "l.load") and
@@ -3591,7 +3596,7 @@ def xa_air_sroa_bx_use_insts(insts, i, n, st):
         cls = xa_air_sroa_bx_use_class(opstr, args)
         d0 = xa_air_sroa_dst1(ins)
         w = (None if (not al_eq(cls, sym("alias"))) else (xa_air_sroa_vname(head(args)) if al_equal(opstr, "h.refine") else xa_air_sroa_vname(nth(1, args))))
-        st1 = (st if (al_eq(cls, sym("value")) or al_eq(cls, sym("load"))) else (cons(head(st), xa_air_sroa_bx_dep(tail(st), d0, w)) if (al_eq(cls, sym("alias")) and (not (d0 is None)) and (not (w is None))) else cons(xa_air_sroa_bx_bad_ops(args, head(st)), tail(st))))
+        st1 = (st if (al_eq(cls, sym("value")) or al_eq(cls, sym("load"))) else (cons(xa_air_sroa_bx_bad_ops([nth(1, args), nth(2, args)], head(st)), tail(st)) if al_eq(cls, sym("lane")) else (cons(head(st), xa_air_sroa_bx_dep(tail(st), d0, w)) if (al_eq(cls, sym("alias")) and (not (d0 is None)) and (not (w is None))) else cons(xa_air_sroa_bx_bad_ops(args, head(st)), tail(st)))))
         return xa_air_sroa_bx_use_insts(insts, al_wrap((i + 1)), n, (
             cons(map_put(head(st1), d0, True), tail(st1))
             if ((not (d0 is None)) and al_truthy(xa_air_sroa_bx_pinned_p(xa_air_inst_facts(ins))))
@@ -3947,13 +3952,15 @@ def xa_air_sroa_bx_rw_blocks(blocks, b, nb, ctx, tb, dd, acc):
         ))
 
 # Plans and applies the forwarding to a function whose scan `sc` found boxes and no region; `ctx` is
-# `(bx ub al fs bps uop ra)`. Returns `fn` itself when nothing changes.
+# `(bx ub al fs bps uop ra)`, `fs` also holding each join or loop parameter every edge feeds a proven `f64`
+# (xa-air-opt-edge-fed-params). Returns `fn` itself when nothing changes.
 def xa_air_sroa_bx_apply(fn, blocks, nb, sc):
     us = xa_air_sroa_bx_uses(blocks, 0, nb, nth(5, sc), cons({}, {}))
     bad = xa_air_sroa_bx_close(xa_air_sroa_bx_seeds(map_keys(tail(us)), head(us), None), None, head(us), tail(us))
-    ctx0 = [nth(0, sc), nth(1, sc), nth(2, sc), nth(3, sc), nth(5, sc), {}, nth(6, sc)]
+    fs = xa_air_opt_edge_fed_params(blocks, nb, nth(5, sc), nth(3, sc))
+    ctx0 = [nth(0, sc), nth(1, sc), nth(2, sc), fs, nth(5, sc), {}, nth(6, sc)]
     pu = xa_air_sroa_bx_plan_ub(map_keys(nth(1, sc)), ctx0, {}, {})
-    ctx = [nth(0, sc), nth(1, sc), nth(2, sc), nth(3, sc), nth(5, sc), tail(pu), nth(6, sc)]
+    ctx = [nth(0, sc), nth(1, sc), nth(2, sc), fs, nth(5, sc), tail(pu), nth(6, sc)]
     subst0 = xa_air_sroa_bx_plan_bx(map_keys(nth(0, sc)), ctx, bad, head(pu))
     subst = xa_air_sroa_bx_flatten(map_keys(subst0), subst0, {})
     dd = xa_air_sroa_bx_dels(blocks, nb, ctx, subst)

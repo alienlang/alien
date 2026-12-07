@@ -723,7 +723,7 @@
   (xa-be-a64-build-elf-from-cmod-tgt (xa-be-a64-cmod-with-tgt cmod) prof))
 
 ;; `cmod` naming the AArch64 Linux target when its options name none, so target checks made while lowering (such as
-;; xa-air-l-dual-thin, which expects the x86-64 -O2 inliner only on x86-64) see the ISA being compiled.
+;; the raw `f64` argument register budget of xa-air-l-rcc-fp-cap) see the ISA being compiled.
 (def xa-be-a64-cmod-with-tgt (cmod)
   (let ((mo (xa-cmod-mt-opts cmod)))
     (if (and (pairp mo) (not (null (nth 0 mo))))

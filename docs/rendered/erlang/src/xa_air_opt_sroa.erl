@@ -4766,7 +4766,7 @@ xa_air_sroa_bx_rt_p(Rtn) ->
 
 %% Identity class of an instruction's variable operands: 'value when each is read only for its numeric value or kind,
 %% 'alias for `h.check` / `h.refine` (whose result is the operand itself), 'load for an `f64` payload read at tagged
-%% offset 3, or nil when an operand may escape or be compared by identity.
+%% offset 3, 'lane for a packed f64/f32 setter (its lane value stored raw), or nil when an operand may escape.
 xa_air_sroa_bx_use_class(Opstr, Args) ->
     case ((Opstr =:= "h.f64.unbox") orelse
         (Opstr =:= "h.is") orelse
@@ -4785,14 +4785,20 @@ xa_air_sroa_bx_use_class(Opstr, Args) ->
             (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym') andalso
             al_truthy(xa_air_sroa_bx_rt_p(al_str(xa_air_v_op_arg1(al_car(Args)))))) of
             true -> value;
-            false -> case ((Opstr =:= "h.check") orelse (Opstr =:= "h.refine")) of
-                true -> alias;
-                false -> case ((Opstr =:= "l.load") andalso
-                    (xa_list_len(Args) =:= 3) andalso
-                    (xa_air_sroa_imm_type(al_nth(0, Args)) =:= "f64") andalso
-                    (xa_air_sroa_imm_int(al_nth(2, Args)) =:= 3)) of
-                    true -> load;
-                    false -> nil
+            false -> case ((Opstr =:= "call.rt") andalso
+                (xa_list_len(Args) =:= 4) andalso
+                (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym') andalso
+                al_truthy(xa_air_opt_fset_rt_p(al_str(xa_air_v_op_arg1(al_car(Args)))))) of
+                true -> lane;
+                false -> case ((Opstr =:= "h.check") orelse (Opstr =:= "h.refine")) of
+                    true -> alias;
+                    false -> case ((Opstr =:= "l.load") andalso
+                        (xa_list_len(Args) =:= 3) andalso
+                        (xa_air_sroa_imm_type(al_nth(0, Args)) =:= "f64") andalso
+                        (xa_air_sroa_imm_int(al_nth(2, Args)) =:= 3)) of
+                        true -> load;
+                        false -> nil
+                    end
                 end
             end
         end
@@ -5057,11 +5063,14 @@ xa_air_sroa_bx_use_insts(Insts, I, N, St) ->
             end,
             St1 = case ((Cls =:= value) orelse (Cls =:= load)) of
                 true -> St;
-                false -> case ((Cls =:= alias) andalso
-                    (not (D0 =:= nil orelse D0 =:= [])) andalso
-                    (not (W =:= nil orelse W =:= []))) of
-                    true -> al_cons(al_car(St), xa_air_sroa_bx_dep(al_cdr(St), D0, W));
-                    false -> al_cons(xa_air_sroa_bx_bad_ops(Args, al_car(St)), al_cdr(St))
+                false -> case (Cls =:= lane) of
+                    true -> al_cons(xa_air_sroa_bx_bad_ops([al_nth(1, Args), al_nth(2, Args)], al_car(St)), al_cdr(St));
+                    false -> case ((Cls =:= alias) andalso
+                        (not (D0 =:= nil orelse D0 =:= [])) andalso
+                        (not (W =:= nil orelse W =:= []))) of
+                        true -> al_cons(al_car(St), xa_air_sroa_bx_dep(al_cdr(St), D0, W));
+                        false -> al_cons(xa_air_sroa_bx_bad_ops(Args, al_car(St)), al_cdr(St))
+                    end
                 end
             end,
             xa_air_sroa_bx_use_insts(
@@ -5551,7 +5560,8 @@ xa_air_sroa_bx_rw_blocks(Blocks, B, Nb, Ctx, Tb, Dd, Acc) ->
     end.
 
 %% Plans and applies the forwarding to a function whose scan `sc` found boxes and no region; `ctx` is
-%% `(bx ub al fs bps uop ra)`. Returns `fn` itself when nothing changes.
+%% `(bx ub al fs bps uop ra)`, `fs` also holding each join or loop parameter every edge feeds a proven `f64`
+%% (xa-air-opt-edge-fed-params). Returns `fn` itself when nothing changes.
 xa_air_sroa_bx_apply(Fn, Blocks, Nb, Sc) ->
     Us = xa_air_sroa_bx_uses(Blocks, 0, Nb, al_nth(5, Sc), al_cons(#{}, #{})),
     Bad = xa_air_sroa_bx_close(
@@ -5560,17 +5570,10 @@ xa_air_sroa_bx_apply(Fn, Blocks, Nb, Sc) ->
         al_car(Us),
         al_cdr(Us)
     ),
-    Ctx0 = [al_nth(0, Sc), al_nth(1, Sc), al_nth(2, Sc), al_nth(3, Sc), al_nth(5, Sc), #{}, al_nth(6, Sc)],
+    Fs = xa_air_opt_edge_fed_params(Blocks, Nb, al_nth(5, Sc), al_nth(3, Sc)),
+    Ctx0 = [al_nth(0, Sc), al_nth(1, Sc), al_nth(2, Sc), Fs, al_nth(5, Sc), #{}, al_nth(6, Sc)],
     Pu = xa_air_sroa_bx_plan_ub(maps:keys(al_nth(1, Sc)), Ctx0, #{}, #{}),
-    Ctx = [
-        al_nth(0, Sc),
-        al_nth(1, Sc),
-        al_nth(2, Sc),
-        al_nth(3, Sc),
-        al_nth(5, Sc),
-        al_cdr(Pu),
-        al_nth(6, Sc)
-    ],
+    Ctx = [al_nth(0, Sc), al_nth(1, Sc), al_nth(2, Sc), Fs, al_nth(5, Sc), al_cdr(Pu), al_nth(6, Sc)],
     Subst0 = xa_air_sroa_bx_plan_bx(maps:keys(al_nth(0, Sc)), Ctx, Bad, al_car(Pu)),
     Subst = xa_air_sroa_bx_flatten(maps:keys(Subst0), Subst0, #{}),
     Dd = xa_air_sroa_bx_dels(Blocks, Nb, Ctx, Subst),

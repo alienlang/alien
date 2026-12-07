@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 175 fns, 0 structs | 16 effectful]
+% [Alien pure view (erlang) | 177 fns, 0 structs | 16 effectful]
 -module(alien_mod).
--export([xa_qs_min_cells/0, xa_qs_prefault_p/2, xa_qs_marker_p/1, xa_qs_cells_loop/2, xa_qs_static_p/1, xa_qs_new_lbls/4, xa_qs_lbl_desc/2, xa_qs_ins_desc/2, xa_qs_rewrite_ir/3, xa_qs_src_word/5, xa_qs_enc/4, xa_qs_word_bytes/1, xa_qs_img_loop/5, xa_qs_images_loop/3, xa_qs_static_quos/2, xa_qs_qid_in_p/2, xa_qs_eager_quos/3, xa_qs_img_items/3, xa_qs_desc_items/3, xa_qs_src_items/2, xa_qs_data/3, xa_qs_fix_field_ir/3, xa_qs_routines_ir/0, xa_qs_prefault_ir/0, xa_air_m4b_compile_init_program_qs/3, xa_air_m4b_user_data_qs/2, xa_air_m4b_compile_init_program/3, xa_air_m4b_init_program_core/5, xa_air_m4b_bclo_target_fns/3, xa_air_m4b_merge_bclos_loop/3, xa_air_m4b_merge_bclos/2, xa_air_m4b_static_rt_roots/0, xa_air_m4b_generic_cli_roots/0, xa_air_m4b_main_export_p/1, xa_air_m4b_extra_roots_opts/4, xa_air_m4b_nonjit_stubs_ir/1, xa_air_m4b_jit_err_i64_stubs/2, xa_air_m4b_jit_compat_ir/0, xa_air_m4b_dedup_refs_loop/3, xa_air_m4b_par_fused_chunk_loop/15, xa_air_m4b_no_inline_p/2, xa_air_m4b_inline_candidates/5, xa_air_m4b_inline_plan/1, xa_air_m4b_inline_private/4, xa_air_m4b_inline_safe_insts/5, xa_air_m4b_inline_returning_block/6, xa_air_m4b_inline_results/4, xa_air_m4b_inline_result_ops/2, xa_air_m4b_inline_callee_blocks/10, xa_air_m4b_inline_air_candidates/5, xa_air_m4b_inline_call_candidate/3, xa_air_m4b_inline_block/11, xa_air_m4b_inline_clones/4, xa_air_m4b_inline_post_params/3, xa_air_m4b_inline_blocks/6, xa_air_m4b_inline_air_fns/4, xa_air_expr_weight_loop/3, xa_air_def_weight/1, xa_air_hfn_blks_weight/4, xa_air_hfn_weight/1, xa_air_m4b_count_fns_insts/2, xa_air_wmerge_desc/3, xa_air_wmerge_pass_desc/2, xa_air_wruns_desc/3, xa_air_wmsort_runs_desc/1, xa_air_wsort_desc/1, xa_air_weight_defs_loop/2, xa_air_weight_hfns_loop/2, xa_air_lpt_min_idx/5, xa_air_lpt_assign/4, xa_air_lpt_collect/5, xa_air_lpt_strip_loads/2, xa_air_lpt_partition/2, xa_air_choose_nchunks/2, xa_air_m4b_lower_defs_par/4, xa_air_mk_lower_tasks/6, xa_air_m4b_inline_live_name/4, xa_air_m4b_inline_live_insts/5, xa_air_m4b_inline_live_blocks/5, xa_air_m4b_inline_live_fns/3, xa_air_m4b_inline_shake_fns/5, xa_air_m4b_inline_keep_ord/3, xa_air_m4b_worker_cmod/2, xa_air_m4b_par_fused_chunk/1, xa_air_m4b_unpack_fused_loop/10, xa_air_m4b_select_rt_raw/6, xa_air_m4b_select_rt_raw_indexed/7, xa_air_m4b_select_rt_raw_prep/9, xa_air_m4b_select_rt_tmpl/6, xa_air_m4b_stage2_rt_from_refs/7, xa_air_m4b_stage2_rt_prep/8, xa_air_m4b_par_vhl_chunk/1, xa_air_m4b_stage1_user/5, xa_air_m4b_stage1_user_mt/6, xa_air_m4b_stage1_user_mt_opts/7, xa_air_m4b_stage2_rt_opts/5, xa_air_m4b_jit_note_p/2, xa_air_m4b_stage3_compile/6, xa_compile_air_m4b_elf_full_prof/8, xa_air_m4b_overlap_elf/4, xa_air_m4b_jit_bi_name_p/1, xa_air_m4b_sexp_has_jit_bi_p/1, xa_air_m4b_push_elems/2, xa_air_m4b_scan_let_bnds/2, xa_air_m4b_scan_match_arms/2, xa_air_m4b_push_cond_cls/2, xa_air_m4b_push_case_cls/2, xa_air_m4b_expr_jit_scan/2, xa_air_m4b_defuns_jit_call_p/2, xa_air_m4b_pre_jit_p/1, xa_air_m4b_ops_jit_p/1, xa_air_m4b_insts_jit_p/3, xa_air_m4b_blks_jit_p/3, xa_air_m4b_hfuncs_jit_p/1, xa_air_m4b_par_fused_hfunc_chunk/1, xa_comp_rt_par_full_worker/1, xa_air_m4b_unified_worker/1, xa_air_m4b_mk_def_tasks/10, xa_air_m4b_mk_hfn_tasks/11, xa_air_m4b_chk_wave_worker/1, xa_air_m4b_rt_prep/1, xa_air_m4b_rt_prep_index/2, xa_air_m4b_static_pal_labels/1, xa_air_vec_from_loop/4, xa_air_m4b_pmap_fused/4, xa_air_m4b_tag_tasks_loop/4, xa_air_m4b_finish_unified_jit/7, xa_air_m4b_finish_hmod_par/6, xa_air_m4b_o2_inline_single_pass/3, xa_compile_air_m4b_cmod_elf/2, xa_compile_air_m4b_cmod_elf_chk/3, xa_compile_air_m4b_cmod_elf_plan/3, xa_air_m4b_finish_hmod/6, xa_compile_air_m4b_elf_full/5, xa_compile_air_m4b_elf_packed/1, xa_compile_air_m4b_elf_o2/1, xa_compile_air_m4b_elf_contracts/1, xa_compile_air_m4b_elf_contracts_o2/1, xa_compile_air_m4b_elf_eval/1, xa_compile_air_m4b_elf/1, xa_daemon_prefix/0, xa_daemon_compile/2]).
+-export([xa_qs_min_cells/0, xa_qs_prefault_p/2, xa_qs_marker_p/1, xa_qs_cells_loop/2, xa_qs_static_p/1, xa_qs_new_lbls/4, xa_qs_lbl_desc/2, xa_qs_ins_desc/2, xa_qs_rewrite_ir/3, xa_qs_src_word/5, xa_qs_enc/4, xa_qs_word_bytes/1, xa_qs_img_loop/5, xa_qs_images_loop/3, xa_qs_static_quos/2, xa_qs_qid_in_p/2, xa_qs_eager_quos/3, xa_qs_img_items/3, xa_qs_desc_items/3, xa_qs_src_items/2, xa_qs_data/3, xa_qs_fix_field_ir/3, xa_qs_routines_ir/0, xa_qs_prefault_ir/0, xa_air_m4b_compile_init_program_qs/3, xa_air_m4b_user_data_qs/2, xa_air_m4b_compile_init_program/3, xa_air_m4b_init_program_core/5, xa_air_m4b_bclo_target_fns/3, xa_air_m4b_merge_bclos_loop/3, xa_air_m4b_merge_bclos/2, xa_air_m4b_static_rt_roots/0, xa_air_m4b_generic_cli_roots/0, xa_air_m4b_main_export_p/1, xa_air_m4b_extra_roots_opts/4, xa_air_m4b_nonjit_stubs_ir/1, xa_air_m4b_jit_err_i64_stubs/2, xa_air_m4b_jit_compat_ir/0, xa_air_m4b_dedup_refs_loop/3, xa_air_m4b_par_fused_chunk_loop/15, xa_air_m4b_no_inline_p/2, xa_air_m4b_inline_candidates/5, xa_air_m4b_inline_plan/1, xa_air_m4b_inline_private/4, xa_air_m4b_inline_safe_insts/5, xa_air_m4b_inline_returning_block/6, xa_air_m4b_inline_results/4, xa_air_m4b_inline_result_ops/2, xa_air_m4b_inline_callee_blocks/10, xa_air_m4b_inline_air_candidates/6, xa_air_m4b_inline_call_candidate/3, xa_air_m4b_inline_block/11, xa_air_m4b_inline_clones/4, xa_air_m4b_inline_post_params/3, xa_air_m4b_inline_blocks/6, xa_air_m4b_inline_air_fns/4, xa_air_expr_weight_loop/3, xa_air_def_weight/1, xa_air_hfn_blks_weight/4, xa_air_hfn_weight/1, xa_air_m4b_count_fns_insts/2, xa_air_wmerge_desc/3, xa_air_wmerge_pass_desc/2, xa_air_wruns_desc/3, xa_air_wmsort_runs_desc/1, xa_air_wsort_desc/1, xa_air_weight_defs_loop/2, xa_air_weight_hfns_loop/2, xa_air_lpt_min_idx/5, xa_air_lpt_assign/4, xa_air_lpt_collect/5, xa_air_lpt_strip_loads/2, xa_air_lpt_partition/2, xa_air_choose_nchunks/2, xa_air_m4b_lower_defs_par/4, xa_air_mk_lower_tasks/6, xa_air_m4b_inline_live_name/4, xa_air_m4b_inline_live_insts/5, xa_air_m4b_inline_live_blocks/5, xa_air_m4b_inline_live_fns/3, xa_air_m4b_inline_shake_fns/5, xa_air_m4b_inline_keep_ord/3, xa_air_m4b_worker_cmod/2, xa_air_m4b_par_fused_chunk/1, xa_air_m4b_unpack_fused_loop/10, xa_air_m4b_select_rt_raw/6, xa_air_m4b_select_rt_raw_indexed/7, xa_air_m4b_select_rt_raw_prep/9, xa_air_m4b_select_rt_tmpl/6, xa_air_m4b_stage2_rt_from_refs/7, xa_air_m4b_stage2_rt_prep/8, xa_air_m4b_par_vhl_chunk/1, xa_air_m4b_stage1_user/5, xa_air_m4b_stage1_user_mt/6, xa_air_m4b_stage1_user_mt_opts/7, xa_air_m4b_stage2_rt_opts/5, xa_air_m4b_jit_note_p/2, xa_air_m4b_stage3_compile/6, xa_compile_air_m4b_elf_full_prof/8, xa_air_m4b_overlap_elf/4, xa_air_m4b_jit_bi_name_p/1, xa_air_m4b_sexp_has_jit_bi_p/1, xa_air_m4b_push_elems/2, xa_air_m4b_scan_let_bnds/2, xa_air_m4b_scan_match_arms/2, xa_air_m4b_push_cond_cls/2, xa_air_m4b_push_case_cls/2, xa_air_m4b_expr_jit_scan/2, xa_air_m4b_defuns_jit_call_p/2, xa_air_m4b_pre_jit_p/1, xa_air_m4b_ops_jit_p/1, xa_air_m4b_insts_jit_p/3, xa_air_m4b_blks_jit_p/3, xa_air_m4b_hfuncs_jit_p/1, xa_air_m4b_par_fused_hfunc_chunk/1, xa_comp_rt_par_full_worker/1, xa_air_m4b_unified_worker/1, xa_air_m4b_mk_def_tasks/10, xa_air_m4b_mk_hfn_tasks/11, xa_air_m4b_chk_wave_worker/1, xa_air_m4b_rt_prep/1, xa_air_m4b_rt_prep_index/2, xa_air_m4b_static_pal_labels/1, xa_air_vec_from_loop/4, xa_air_m4b_pmap_fused/4, xa_air_m4b_tag_tasks_loop/4, xa_air_m4b_finish_unified_jit/7, xa_air_m4b_finish_hmod_par/6, xa_air_m4b_o2_inline_single_pass/3, xa_compile_air_m4b_cmod_elf/2, xa_compile_air_m4b_cmod_elf_chk/3, xa_compile_air_m4b_cmod_elf_plan/3, xa_air_m4b_finish_hmod/6, xa_compile_air_m4b_elf_full/5, xa_compile_air_m4b_elf_packed/1, xa_compile_air_m4b_elf_o2/1, xa_compile_air_m4b_elf_contracts/1, xa_compile_air_m4b_elf_contracts_o2/1, xa_compile_air_m4b_elf_eval/1, xa_compile_air_m4b_elf/1, xa_daemon_prefix/0, xa_daemon_compile/2]).
 
 %% Smallest cons-cell count shipped as a static image, below the 250..1,000-cell AST parts of 150-line functions.
 xa_qs_min_cells() ->
@@ -1344,8 +1344,9 @@ xa_air_m4b_inline_callee_blocks(Blocks, I, N, Vt, Kinds, Sigs, Nrets, Rets, Next
             end
     end.
 
-%% Index private fixed-width callees with bounded, acyclic AIR bodies; keep all of their lowered type checks.
-xa_air_m4b_inline_air_candidates(Fns, Plan, Sigs, Kinds, Acc) ->
+%% Index private fixed-width callees with bounded, acyclic AIR bodies; keep all of their lowered type checks. A callee
+%% must also pass xa-air-m4b-inline-capfree-p (`fmap` maps names to functions), so a clone never moves a capability.
+xa_air_m4b_inline_air_candidates(Fns, Plan, Sigs, Kinds, Fmap, Acc) ->
     case (Fns =:= nil orelse Fns =:= []) of
         true -> Acc;
         false ->
@@ -1369,7 +1370,8 @@ xa_air_m4b_inline_air_candidates(Fns, Plan, Sigs, Kinds, Acc) ->
                 (Nb =< 16) andalso
                 (xa_air_fn_caps(Fn) =:= 0) andalso
                 (not al_truthy(xa_air_opt_h_inline_fn_forbidden_attr_p(Fn))) andalso
-                al_truthy(xa_air_opt_h_inline_acyclic_p(Blocks, xa_air_fn_blkidx(Fn)))) of
+                al_truthy(xa_air_opt_h_inline_acyclic_p(Blocks, xa_air_fn_blkidx(Fn))) andalso
+                al_truthy(xa_air_m4b_inline_capfree_p(Fn, Fmap))) of
                 true ->
                     xa_air_m4b_inline_callee_blocks(
                         Blocks,
@@ -1390,8 +1392,37 @@ xa_air_m4b_inline_air_candidates(Fns, Plan, Sigs, Kinds, Acc) ->
                 Plan,
                 Sigs,
                 Kinds,
+                Fmap,
                 case al_truthy(New) of
                     true -> al_put(Acc, Name, xa_air_opt_rebuild_fn(Fn, xa_air_list_to_vec(New)));
+                    false -> Acc
+                end
+            )
+    end.
+
+%% True when `fn` is pure under an empty capability grant: the AIR verifier's capability walk (xa-air-v-caps-eff-blks,
+%% zero caps, unprivileged) finds no `(cap ...)` / `(caps ...)` attribute, privileged op, unproven-pure dynamic call or
+%% call of a function holding a capability (`fmap` maps names to functions). Inlining such a body into any caller,
+%% under any `--caps` grant, adds no capability use to it.
+% local
+xa_air_m4b_inline_capfree_p(Fn, Fmap) ->
+    Bs = xa_air_fn_blocks(Fn),
+    al_null(al_cdr(xa_air_v_caps_eff_blks(Bs, 0, al_len(Bs), nil, 0, Fmap, xa_air_fn_name(Fn), 0, nil))).
+
+%% The inline plan `acc` with the raw worker of each dual-entry function among `names` (the xa-air-l-dual-target of its
+%% signature in `sigs`) given its wrapper's plan entry: every direct call of the function enters the worker, so the
+%% inliner takes the worker there, and a call site it skips still passes `f64` arguments unboxed.
+% local
+xa_air_m4b_inline_plan_duals(Names, Sigs, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> Acc;
+        false ->
+            W = xa_air_l_dual_target(xa_sb_get_val(al_car(Names), Sigs)),
+            xa_air_m4b_inline_plan_duals(
+                al_cdr(Names),
+                Sigs,
+                case is_list(W) of
+                    true -> al_put(Acc, W, maps:get(al_car(Names), Acc, nil));
                     false -> Acc
                 end
             )
@@ -4193,21 +4224,26 @@ xa_air_m4b_inline_phases(Cmod, Fns, Ct, Plan, Kinds) ->
     end.
 
 %% Single-pass `-O2` inlining driver: lowers once, applies AIR-H private inlining + 1% AIR-H size guard, and compiles once
-%% (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen).
-xa_air_m4b_o2_inline_single_pass(Cmod, Plan, Chk) ->
+%% (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen). The plan
+%% gains the raw worker of each dual-entry candidate (xa-air-m4b-inline-plan-duals).
+xa_air_m4b_o2_inline_single_pass(Cmod, Plan0, Chk) ->
     TopFn = xa_air_pick_top_fn(xa_cmod_xcmfuns(Cmod), 0),
     Sr = xa_air_l_scan_cmod(Cmod, TopFn, nil),
     Sigs = case al_truthy(xa_air_err_p(Sr)) of
         true -> error(al_cdr(Sr));
         false -> al_nth(0, al_cdr(Sr))
     end,
+    Plan = xa_air_m4b_inline_plan_duals(maps:keys(Plan0), Sigs, Plan0),
     Defs = al_nth(1, al_cdr(Sr)),
     PureClo = xa_air_l_cmod_pure_clo_p(Cmod, true),
     Hd = xa_air_m4b_lower_defs_par(Defs, Sigs, TopFn, PureClo),
     Fns = al_car(Hd),
     Data = al_cdr(Hd),
     Kinds = xa_air_opt_h_inline_build_data_kinds(Data, #{}),
-    Ct = xa_air_m4b_inline_final_cands(xa_air_m4b_inline_air_candidates(Fns, Plan, Sigs, Kinds, #{}), Plan),
+    Ct = xa_air_m4b_inline_final_cands(
+        xa_air_m4b_inline_air_candidates(Fns, Plan, Sigs, Kinds, xa_air_l_build_fn_map(Fns, #{}), #{}),
+        Plan
+    ),
     Picked = case (al_len(al_car(Ct)) =:= 0) of
         true -> al_cons(Cmod, xa_air_opt_h_inline_m4b_fns(Fns, Kinds));
         false -> xa_air_m4b_inline_phases(Cmod, Fns, Ct, Plan, Kinds)
@@ -4236,17 +4272,15 @@ xa_compile_air_m4b_cmod_elf(Cmod, Prof) ->
     xa_compile_air_m4b_cmod_elf_chk(Cmod, Prof, nil).
 
 %% `xa-compile-air-m4b-cmod-elf` with a pending deferred frontend type check `chk` (or `nil`), which runs as a task of
-%% the parallel codegen wave, or before codegen on the sequential paths.
+%% the parallel codegen wave, or before codegen on the sequential paths. A `--caps` build inlines like any other: the
+%% frontend has already checked the whole program against its grant, and every inlinee is capability-free
+%% (xa-air-m4b-inline-capfree-p); only the sandbox (whose step budget counts calls) keeps its calls.
 % !caps: (!jit !try)
 xa_compile_air_m4b_cmod_elf_chk(Cmod, Prof, Chk) ->
-    VerifyP = case xa_cmod_sandbox_p(Cmod) of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-        _ ->
-            (not al_null(xa_cmod_caps(Cmod)))
-    end,
     Enabled = case al_truthy(xa_cmod_o2_p(Cmod)) of
         true ->
-            ((not al_truthy(VerifyP)) andalso (not al_truthy(xa_air_m4b_no_inline_p(Cmod, Prof))));
+            ((not al_truthy(xa_cmod_sandbox_p(Cmod))) andalso
+                (not al_truthy(xa_air_m4b_no_inline_p(Cmod, Prof))));
         false -> nil
     end,
     Plan = case al_truthy(Enabled) of
@@ -4259,26 +4293,20 @@ xa_compile_air_m4b_cmod_elf_chk(Cmod, Prof, Chk) ->
     end.
 
 %% Emit the M4b pipeline using LPT-balanced parallel fused chunks and single-wave RT overlap when JIT is detected; a
-%% pending deferred type check `chk` rides the codegen wave, else runs before sequential codegen.
+%% pending deferred type check `chk` rides the codegen wave, else runs before sequential codegen. Only the sandbox
+%% selects the sequential uninlined path; a `--caps` grant changes no code generation.
 % !caps: (!jit !try)
 xa_compile_air_m4b_cmod_elf_plan(Cmod0, Prof, Chk) ->
     TopFn = xa_air_pick_top_fn(xa_cmod_xcmfuns(Cmod0), 0),
     NF0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(Cmod0)) + xa_list_len(xa_cmod_xcmtops(Cmod0)))),
     Sb = xa_cmod_sandbox_p(Cmod0),
-    VerifyP = case Sb of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-        _ ->
-            (not al_null(xa_cmod_caps(Cmod0)))
-    end,
     NoInl = xa_air_m4b_no_inline_p(Cmod0, Prof),
     InlineP = case al_truthy(xa_cmod_o2_p(Cmod0)) of
         true ->
-            ((NoInl =:= nil orelse NoInl =:= []) andalso (VerifyP =:= nil orelse VerifyP =:= []));
+            ((NoInl =:= nil orelse NoInl =:= []) andalso (Sb =:= nil orelse Sb =:= []));
         false -> nil
     end,
-    ParFusedP = ((Sb =:= nil orelse Sb =:= []) andalso
-        (VerifyP =:= nil orelse VerifyP =:= []) andalso
-        (NF0 >= 64)),
+    ParFusedP = ((Sb =:= nil orelse Sb =:= []) andalso (NF0 >= 64)),
     case al_truthy(ParFusedP) of
         true ->
             Sr = xa_air_l_scan_cmod(Cmod0, TopFn, nil),
@@ -4402,7 +4430,7 @@ xa_compile_air_m4b_cmod_elf_plan(Cmod0, Prof, Chk) ->
                                 false -> xa_air_m4b_merge_bclos(ChunkBclos, CmodBclos)
                             end,
                             UsesJitP = case JitChunks of
-                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                                 _ ->
                                     xa_air_m4b_any_full_runtime_ref_p(BcloRefs0)
                             end,

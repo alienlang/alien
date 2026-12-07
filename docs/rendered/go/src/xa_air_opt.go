@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 225 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 237 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1250,6 +1250,182 @@ func xaAirOptRpoHasHcaseP(rpo any, blocks []any) bool {
 		} else {
 			return xaAirOptRpoHasHcaseP(alTail(rpo), blocks)
 		}
+	}
+}
+
+// True for a packed `f64` / `f32` vector setter routine (in place or copying): it reads only the `f64` payload of its
+// lane value (the third argument) and stores it raw.
+func xaAirOptFsetRtP(rtn any) any {
+	return (alEqual(rtn, "rt_fbip_f64_vec_set") ||
+		alEqual(rtn, "rt_b_f64_vec_set") ||
+		alEqual(rtn, "rt_fbip_f32_vec_set") ||
+		alEqual(rtn, "rt_b_f32_vec_set"))
+}
+
+// The set `ok` of value names plus every `val` parameter of a non-entry block that each incoming terminator edge feeds a
+// name of the result: the greatest fixpoint over the parameter graph, so a loop-carried parameter fed only by itself and
+// `ok` names joins it. `bps` maps block names to parameter lists. A function with an `h.case` or `h.catch.enter` (whose
+// targets take values outside terminator edges) or a `handler` block gets `ok` unchanged.
+func xaAirOptEdgeFedParams(blocks any, nb any, bps any, ok any) any {
+	if (alTruthy(xaAirOptEfpBailP(blocks, 0, nb)) || alTruthy(xaAirOptHasHandlerP(blocks, 0, nb))) {
+		return ok
+	} else {
+		cs := xaAirOptEfpCands(blocks, 1, nb, ok, map[any]any{})
+		inc := xaAirOptEfpIncoming(blocks, 0, nb, bps, map[any]any{})
+		return xaAirOptEfpMerge(mapKeys(cs), xaAirOptEfpFix(mapKeys(cs), cs, inc, ok, nil), ok)
+	}
+}
+
+// True when a block of `blocks` from `b` holds an `h.case` or `h.catch.enter`.
+// local
+func xaAirOptEfpBailP(blocks any, b any, nb any) any {
+	if (b >= nb) {
+		return nil
+	} else if alTruthy(func() any {
+		ins := xaAirBlkInsts(alVecRef(blocks, b))
+		return alOr(
+			xaAirOptInstsHasHcaseP(ins, 0, alLen(ins)),
+			func() any {
+				return xaAirOptEfpCatchP(ins, 0)
+			},
+		)
+	}()) {
+		return true
+	} else {
+		return xaAirOptEfpBailP(blocks, alWrap((b + 1)), nb)
+	}
+}
+
+// True when an instruction of `ins` from `i` is an `h.catch.enter`.
+// local
+func xaAirOptEfpCatchP(ins any, i any) any {
+	if (i >= alLen(ins)) {
+		return nil
+	} else if alEqual(alStr(xaAirInstOp(alVecRef(ins, i))), "h.catch.enter") {
+		return true
+	} else {
+		return xaAirOptEfpCatchP(ins, alWrap((i + 1)))
+	}
+}
+
+// The `val` parameters of `blocks` from `b` not in `ok`, as a set.
+// local
+func xaAirOptEfpCands(blocks any, b any, nb any, ok any, acc any) any {
+	if (b >= nb) {
+		return acc
+	} else {
+		return xaAirOptEfpCands(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			ok,
+			xaAirOptEfpCandPs(xaAirBlkParams(alVecRef(blocks, b)), ok, acc),
+		)
+	}
+}
+
+// xa-air-opt-efp-cands over one parameter list.
+// local
+func xaAirOptEfpCandPs(ps any, ok any, acc any) any {
+	if (ps == nil) {
+		return acc
+	} else if (alEqual(alStr(nth(1, alHead(ps))), "val") && (!(alHas(ok, nth(0, alHead(ps)))))) {
+		return xaAirOptEfpCandPs(alTail(ps), ok, alPut(acc, nth(0, alHead(ps)), true))
+	} else {
+		return xaAirOptEfpCandPs(alTail(ps), ok, acc)
+	}
+}
+
+// Map of each parameter to the operands the terminator edges of `blocks` from `b` pass it (`bps`: block parameters).
+// local
+func xaAirOptEfpIncoming(blocks any, b any, nb any, bps any, acc any) any {
+	if (b >= nb) {
+		return acc
+	} else {
+		term := xaAirBlkTerm(alVecRef(blocks, b))
+		return xaAirOptEfpIncoming(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			bps,
+			func() any { if (term == nil) { return acc }; return xaAirOptEfpOps(xaAirTermArgs(term), bps, acc) }(),
+		)
+	}
+}
+
+// Adds the edges of a terminator operand list `ops` (`blk-ref`, also inside `sw-arm`) to the incoming map `acc`.
+// local
+func xaAirOptEfpOps(ops any, bps any, acc any) any {
+	if (ops == nil) {
+		return acc
+	} else {
+		o := alHead(ops)
+		if (pairp(o) && alEq(alHead(o), alSym("blk-ref"))) {
+			return xaAirOptEfpOps(alTail(ops), bps, xaAirOptEfpEdge(nth(2, o), alGet(bps, nth(1, o)), acc))
+		} else if (pairp(o) && alEq(alHead(o), alSym("sw-arm"))) {
+			return xaAirOptEfpOps(alCons(nth(2, o), alTail(ops)), bps, acc)
+		} else {
+			return xaAirOptEfpOps(alTail(ops), bps, acc)
+		}
+	}
+}
+
+// Adds each edge argument of `args` to the incoming operands of its parameter in `ps`; a parameter left without an
+// argument gets a nil operand, which no name matches.
+// local
+func xaAirOptEfpEdge(args any, ps any, acc any) any {
+	if (!pairp(ps)) {
+		return acc
+	} else {
+		p := nth(0, alHead(ps))
+		return xaAirOptEfpEdge(
+			func() any { if pairp(args) { return alTail(args) }; return nil }(),
+			alTail(ps),
+			alPut(acc, p, alCons(func() any { if pairp(args) { return alHead(args) }; return nil }(), alGet(acc, p))),
+		)
+	}
+}
+
+// True when every operand of `ops` is a variable named in `ok` or in the candidate set `cs`.
+// local
+func xaAirOptEfpAllP(ops any, cs any, ok any) any {
+	if (ops == nil) {
+		return true
+	} else if (pairp(alHead(ops)) &&
+		alEq(alHead(alHead(ops)), alSym("var")) &&
+		(alHas(ok, nth(1, alHead(ops))) || alHas(cs, nth(1, alHead(ops))))) {
+		return xaAirOptEfpAllP(alTail(ops), cs, ok)
+	} else {
+		return nil
+	}
+}
+
+// Greatest fixpoint: drops from `cs` each candidate of `ks` with an incoming operand outside `ok` and `cs`, rescanning
+// until a pass drops nothing (`chg`). Returns the final candidate set.
+// local
+func xaAirOptEfpFix(ks any, cs any, inc any, ok any, chg any) any {
+	if (ks == nil) {
+		if alTruthy(chg) {
+			return xaAirOptEfpFix(mapKeys(cs), cs, inc, ok, nil)
+		} else {
+			return cs
+		}
+	} else if alTruthy(xaAirOptEfpAllP(alGet(inc, alHead(ks)), cs, ok)) {
+		return xaAirOptEfpFix(alTail(ks), cs, inc, ok, chg)
+	} else {
+		return xaAirOptEfpFix(alTail(ks), alDel(cs, alHead(ks)), inc, ok, true)
+	}
+}
+
+// `ok` plus the names of `ks` that the final candidate set `cs` holds.
+// local
+func xaAirOptEfpMerge(ks any, cs any, ok any) any {
+	if (ks == nil) {
+		return ok
+	} else if alHas(cs, alHead(ks)) {
+		return xaAirOptEfpMerge(alTail(ks), cs, alPut(ok, alHead(ks), true))
+	} else {
+		return xaAirOptEfpMerge(alTail(ks), cs, ok)
 	}
 }
 
