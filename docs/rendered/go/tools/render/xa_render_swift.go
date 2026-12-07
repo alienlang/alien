@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 70 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 73 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -297,21 +297,17 @@ func xarSkSanitizeBlkLoop(s string, i int64, n int64, seg int64, acc any) string
 				alWrap((i + 1)),
 				alCons(" ", xarCgeFlush(s, seg, i, acc)),
 			)
-		} else if ((cc == 42) && (alWrap((i + 1)) < n) && (alAt(s, alWrap((i + 1))) == 47)) {
+		} else if ((alWrap((i + 1)) < n) &&
+			alTruthy(func() any {
+				d := alAt(s, alWrap((i + 1)))
+				return (((cc == 42) && (d == 47)) || ((cc == 47) && (d == 42)))
+			}())) {
 			return xarSkSanitizeBlkLoop(
 				s,
-				alWrap((i + 2)),
+				alWrap((i + 1)),
 				n,
-				alWrap((i + 2)),
-				alCons("* /", xarCgeFlush(s, seg, i, acc)),
-			)
-		} else if ((cc == 47) && (alWrap((i + 1)) < n) && (alAt(s, alWrap((i + 1))) == 42)) {
-			return xarSkSanitizeBlkLoop(
-				s,
-				alWrap((i + 2)),
-				n,
-				alWrap((i + 2)),
-				alCons("/ *", xarCgeFlush(s, seg, i, acc)),
+				alWrap((i + 1)),
+				alCons(" ", xarCgeFlush(s, seg, alWrap((i + 1)), acc)),
 			)
 		} else if (cc >= 128) {
 			k := xarUtf8SeqLen(s, i, n)
@@ -337,17 +333,97 @@ func xarSkSanitizeBlkCmt(s string) string {
 	return xarSkSanitizeBlkLoop(s, 0, alLen(s), 0, nil)
 }
 
-// Insert `?` on a rendered Swift/Kotlin type before any trailing ` /* ... */` comment, avoiding `??`.
+// Skip a Swift/Kotlin nested `/* ... */` block comment starting right after its opening `/*`.
+// local
+func xarSkSkipBlkCmt(s string, i int64, n int64, cdepth int64) int64 {
+	if ((cdepth <= 0) || (i >= n)) {
+		return i
+	} else if ((alWrap((i + 2)) <= n) && alTruthy(stringEqAt(s, i, "/*"))) {
+		return xarSkSkipBlkCmt(s, alWrap((i + 2)), n, alWrap((cdepth + 1)))
+	} else if ((alWrap((i + 2)) <= n) && alTruthy(stringEqAt(s, i, "*/"))) {
+		return xarSkSkipBlkCmt(s, alWrap((i + 2)), n, alWrap((cdepth - 1)))
+	} else {
+		return xarSkSkipBlkCmt(s, alWrap((i + 1)), n, cdepth)
+	}
+}
+
+// Index of the first top-level ` /* ` trailing comment outside every `[...]`, `<...>`, and `(...)`
+// of rendered Swift/Kotlin type `s` (ignoring `->` and nested `/* ... */`), or -1.
+// local
+func xarSkTopCmt(s string, i int64, n int64, depth int64) int64 {
+	if (i >= n) {
+		return -1
+	} else if ((depth == 0) && (alWrap((i + 4)) <= n) && alTruthy(stringEqAt(s, i, " /* "))) {
+		return i
+	} else if ((alWrap((i + 2)) <= n) && alTruthy(stringEqAt(s, i, "/*"))) {
+		return xarSkTopCmt(s, xarSkSkipBlkCmt(s, alWrap((i + 2)), n, 1), n, depth)
+	} else if ((alWrap((i + 2)) <= n) && alTruthy(stringEqAt(s, i, "->"))) {
+		return xarSkTopCmt(s, alWrap((i + 2)), n, depth)
+	} else if alTruthy(func() any {
+		c := alAt(s, i)
+		return ((c == 91) || (c == 60) || (c == 40))
+	}()) {
+		return xarSkTopCmt(s, alWrap((i + 1)), n, alWrap((depth + 1)))
+	} else if alTruthy(func() any {
+		c := alAt(s, i)
+		return ((c == 93) || (c == 62) || (c == 41))
+	}()) {
+		return xarSkTopCmt(
+			s,
+			alWrap((i + 1)),
+			n,
+			func() any { if (depth > 0) { return alWrap((depth - 1)) }; return 0 }(),
+		)
+	} else {
+		return xarSkTopCmt(s, alWrap((i + 1)), n, depth)
+	}
+}
+
+// True when `->` appears at top level (outside `[...]`, `<...>`, `(...)`, and `/* ... */`) in Swift/Kotlin type `s`.
+// local
+func xarSkTopArrowP(s string, i int64, n int64, depth int64) bool {
+	if (i >= n) {
+		return nil
+	} else if ((alWrap((i + 2)) <= n) && alTruthy(stringEqAt(s, i, "/*"))) {
+		return xarSkTopArrowP(s, xarSkSkipBlkCmt(s, alWrap((i + 2)), n, 1), n, depth)
+	} else if ((alWrap((i + 2)) <= n) && alTruthy(stringEqAt(s, i, "->"))) {
+		if (depth == 0) {
+			return true
+		} else {
+			return xarSkTopArrowP(s, alWrap((i + 2)), n, depth)
+		}
+	} else if alTruthy(func() any {
+		c := alAt(s, i)
+		return ((c == 91) || (c == 60) || (c == 40))
+	}()) {
+		return xarSkTopArrowP(s, alWrap((i + 1)), n, alWrap((depth + 1)))
+	} else if alTruthy(func() any {
+		c := alAt(s, i)
+		return ((c == 93) || (c == 62) || (c == 41))
+	}()) {
+		return xarSkTopArrowP(
+			s,
+			alWrap((i + 1)),
+			n,
+			func() any { if (depth > 0) { return alWrap((depth - 1)) }; return 0 }(),
+		)
+	} else {
+		return xarSkTopArrowP(s, alWrap((i + 1)), n, depth)
+	}
+}
+
+// Insert `?` on a rendered Swift/Kotlin type before any top-level trailing ` /* ... */` comment, avoiding `??`.
 func xarSkMakeOptional(inner string) string {
-	cp := stringFind(inner, " /* ", 0)
+	n := alLen(inner)
+	cp := xarSkTopCmt(inner, 0, n, 0)
 	base := func() any { if (cp >= 0) { return alSub(inner, 0, cp) }; return inner }()
-	tail := func() any { if (cp >= 0) { return alSub(inner, cp, alLen(inner)) }; return "" }()
+	tail := func() any { if (cp >= 0) { return alSub(inner, cp, n) }; return "" }()
 	blen := alLen(base)
 	opt := func() any {
-		if ((blen > 0) && (alAt(base, alWrap((blen - 1))) == 63)) {
-			return base
-		} else if alTruthy(xarStrContainsP(base, "->")) {
+		if alTruthy(xarSkTopArrowP(base, 0, blen, 0)) {
 			return alCat("(", base, ")?")
+		} else if ((blen > 0) && (alAt(base, alWrap((blen - 1))) == 63)) {
+			return base
 		} else {
 			return alCat(base, "?")
 		}
