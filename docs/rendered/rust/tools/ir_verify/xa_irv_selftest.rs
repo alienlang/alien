@@ -5470,10 +5470,13 @@ pub fn xav_run_self_test(comp: String, td: String, verbose: Val, jobs: i64) -> V
                                 if pairp(al_at(ra64, 3)) {
                                     xav_print_lines(al_at(ra64, 3));
                                 }
+                                let cl = xcl_selftest();
                                 if (al_at(ra64, 0)).is_none() {
                                     (None, concat("AArch64 MIR verification failed: ", (al_at(ra64, 4)).to_string()))
+                                } else if head(cl).is_none() {
+                                    (None, concat("CT leaf auditor unit failed: ", tail(cl)))
                                 } else {
-                                    xav_st_gcd_summary(rmap.get("gcd"), rmap.get("sh"), concat("targets=5x2+6xO2 air_fns=", af.to_string(), " mir_fns=", mf.to_string(), " mir_insts=", mi.to_string(), " neg_rejected=", (al_at(rn_air, 1)).to_string(), "/", (al_at(rn_air, 2)).to_string(), " a64_neg=", (al_at(ra64, 1)).to_string(), " ", (al_at(ra64, 4)).to_string()), al_at(renc, 1))
+                                    xav_st_gcd_summary(rmap.get("gcd"), rmap.get("sh"), concat("targets=5x2+6xO2 air_fns=", af.to_string(), " mir_fns=", mf.to_string(), " mir_insts=", mi.to_string(), " neg_rejected=", (al_at(rn_air, 1)).to_string(), "/", (al_at(rn_air, 2)).to_string(), " a64_neg=", (al_at(ra64, 1)).to_string(), " ", (al_at(ra64, 4)).to_string(), " ct_leaf_units=", tail(cl)), al_at(renc, 1))
                                 }
                             }
                         }
