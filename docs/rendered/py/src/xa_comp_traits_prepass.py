@@ -888,7 +888,8 @@ def xa_scan_record_fntparams(fname, fntparams, mod):
         __th_4 = [ft, __th_3]
         return xa_cmod_set_typtbl(mod, __th_4)
 
-# Extracts per-parameter `!T` uniqueness base types from a `defun` parameter list for affine ownership checking.
+# Extracts per-parameter uniqueness slots from a `defun` parameter list for affine ownership checking: a base string
+# for `!T`, `(bor . base)` for a `&T` borrow (Wave-T18), else nil.
 def xa_parse_param_uniques(ps, uacc, hasu):
     if (ps is None):
         return cons(reverse(uacc), hasu)
@@ -896,10 +897,8 @@ def xa_parse_param_uniques(ps, uacc, hasu):
         p = head(ps)
         if (pairp(p) and pairp(tail(p))):
             rawt = nth(1, p)
-            if al_truthy(xa_type_is_unique_p(rawt)):
-                return xa_parse_param_uniques(tail(ps), cons(xa_type_unique_base(rawt), uacc), True)
-            else:
-                return xa_parse_param_uniques(tail(ps), cons(None, uacc), hasu)
+            slot = xa_bor_param_slot(rawt)
+            return xa_parse_param_uniques(tail(ps), cons(slot, uacc), (hasu if al_truthy(hasu) else al_bool((not (slot is None)))))
         else:
             return xa_parse_param_uniques(tail(ps), cons(None, uacc), hasu)
 
@@ -1299,6 +1298,7 @@ def xa_scan_defun(f, isloc, rem, mod):
         if (al_truthy(head(sig)) and al_truthy(xa_type_is_unique_p(rawret)))
         else None
     )
+    _bret = (xa_bor_chk_not_here(rawret) if al_truthy(head(sig)) else True)
     cres = (xa_parse_fn_cap_spec_in(nth(3, sig), fneffset) if al_truthy(nth(2, sig)) else None)
     cspec = (None if (cres is None) else nth(0, cres))
     fneffdecl = (None if (cres is None) else nth(1, cres))

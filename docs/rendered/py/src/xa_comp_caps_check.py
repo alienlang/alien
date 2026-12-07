@@ -644,9 +644,13 @@ def xa_uq_consume_to_uniq(val, want, msg, env, dead):
         raise RuntimeError(msg)
 
 # Joins uniqueness ownership results across control-flow branches: preserves `'ufresh` only when both
-# reachable branches yield the same `!T`.
+# reachable branches yield the same `!T`; a borrowed (`ubor`) arm makes the whole join borrowed.
 def xa_uq_join_vals(v1, v2):
-    if al_eq(v1, sym("err")):
+    if al_truthy(xa_bor_val_p(v1)):
+        return v1
+    elif al_truthy(xa_bor_val_p(v2)):
+        return v2
+    elif al_eq(v1, sym("err")):
         return v2
     elif al_eq(v2, sym("err")):
         return v1
@@ -814,7 +818,7 @@ def xa_uq_eval_ro_upd(hn, args, tidx, env, dead, uid, kstk, state):
     targ = nth(tidx, args)
     bs = xa_uq_collect_ro_borrows(ro, env, None)
     k3 = (kstk if (bs is None) else cons([sym("chk-borrows"), bs], kstk))
-    k2 = cons([sym("ro-upd-done"), env, xa_air_l_ro_upd_base(hn)], k3)
+    k2 = cons([sym("ro-upd-done"), env, xa_air_l_ro_upd_base(hn), hn], k3)
     return xa_uq_eval_ro_args_loop(ro, env, dead, uid, cons([sym("ro-upd-target"), targ, env], k2), state)
 
 # Maps an in-place container updater (`*-vec-set`, `f64-vec-axpy`, `map-put`, `map-del`, `put`) to the `!T`
@@ -872,8 +876,11 @@ def xa_uq_sym_readable_ent(nm, borrow_p, env, dead):
     else:
         ent = tail(hit)
         ubase = nth(0, ent)
-        if (ubase is None):
-            return sym("shared")
+        if ((ubase is None) or al_truthy(xa_bor_slot_p(ubase))):
+            if (ubase is None):
+                return sym("shared")
+            else:
+                return xa_bor_read(nm, ubase, nth(3, ent), borrow_p, env)
         else:
             vbld = nth(1, ent)
             vbad = nth(2, ent)
@@ -891,11 +898,12 @@ def xa_uq_sym_readable_ent(nm, borrow_p, env, dead):
             else:
                 return [sym("uvar"), ubase, vuid, nm, vbld, vbad]
 
-# Tests whether a function's parameter-uniqueness list contains at least one `!T` parameter.
+# Tests whether a function's parameter-uniqueness list contains at least one `!T` parameter (a base string; a
+# `(bor . base)` borrow slot never counts, so a borrowing function stays first-class and host-callable).
 def xa_uq_any_nonnull_p(xs):
     if (xs is None):
         return None
-    elif (al_bool((head(xs) is None)) is None):
+    elif stringp(head(xs)):
         return True
     else:
         return xa_uq_any_nonnull_p(tail(xs))
@@ -1082,9 +1090,9 @@ def xa_uq_eval_form(hn, args, borrow_p, env, dead, uid, kstk, state):
         return xa_uq_cont(sym("shared"), dead, uid, kstk, state)
     elif (al_equal(hn, "catch-return") or al_equal(hn, "return-val") or al_equal(hn, "values")):
         if al_equal(hn, "return-val"):
-            return xa_uq_eval_fn_args(args, 0, None, None, env, dead, uid, cons([sym("ret-err")], kstk), state)
+            return xa_uq_eval_fn_args(args, 0, None, hn, env, dead, uid, cons([sym("ret-err")], kstk), state)
         else:
-            return xa_uq_eval_fn_args(args, 0, None, None, env, dead, uid, cons([sym("drop-shared"), env], kstk), state)
+            return xa_uq_eval_fn_args(args, 0, None, hn, env, dead, uid, cons([sym("drop-shared"), env], kstk), state)
     else:
         return xa_uq_eval_call(hn, args, borrow_p, env, dead, uid, kstk, state)
 
@@ -1188,25 +1196,28 @@ def xa_uq_eval_setq(args, env, dead, uid, kstk, state):
             hit = xa_avl_get(vn, xa_uq_env_vars(env))
             if ((xa_uq_env_adepth(env) > 0) and ((hit is None) or (nth(2, tail(hit)) < xa_uq_env_adepth(env)))):
                 raise RuntimeError("with-arena forbids mutating outer/global state")
+            elif ((not (hit is None)) and al_truthy(xa_bor_slot_p(nth(0, tail(hit))))):
+                return xa_bor_err_slot(vn, nth(0, tail(hit)), "be assigned")
             elif ((not (hit is None)) and (not (nth(0, tail(hit)) is None))):
                 raise RuntimeError(("Uniqueness error: cannot assign to unique variable " + vn))
             elif pairp(tail(args)):
-                return xa_uq_eval(nth(1, args), None, env, dead, uid, cons([sym("drop-shared"), env], kstk), state)
+                return xa_uq_eval(nth(1, args), None, env, dead, uid, cons([sym("drop-shared"), env, sym("setq")], kstk), state)
             else:
                 return xa_uq_cont(sym("shared"), dead, uid, kstk, state)
         elif pairp(tail(args)):
-            return xa_uq_eval(nth(1, args), None, env, dead, uid, cons([sym("drop-shared"), env], kstk), state)
+            return xa_uq_eval(nth(1, args), None, env, dead, uid, cons([sym("drop-shared"), env, sym("setq")], kstk), state)
         else:
             return xa_uq_cont(sym("shared"), dead, uid, kstk, state)
 
-# Evaluates call arguments left-to-right in the uniqueness checker, validating each `!T` parameter slot via `call-arg`.
+# Evaluates call arguments left-to-right in the uniqueness checker, validating each `!T` parameter slot via `call-arg`;
+# a bare symbol lent to a `&` borrow slot is read in borrow mode, so a lent `!T` variable stays owned.
 def xa_uq_eval_fn_args(args, idx, pu, fname, env, dead, uid, kstk, state):
     if (args is None):
         return xa_uq_cont(sym("shared"), dead, uid, kstk, state)
     else:
         pt = (None if (pu is None) else head(pu))
         rpu = (None if (pu is None) else tail(pu))
-        return xa_uq_eval(head(args), None, env, dead, uid, cons([sym("call-arg"), pt, tail(args), (idx + 1), rpu, fname, env], kstk), state)
+        return xa_uq_eval(head(args), (symbolp(head(args)) if al_truthy(xa_bor_slot_p(pt)) else None), env, dead, uid, cons([sym("call-arg"), pt, tail(args), (idx + 1), rpu, fname, env], kstk), state)
 
 # Collects `(vuid . var-name)` pairs for every bare-symbol `!T` argument borrowed by a call so sibling args cannot consume them.
 def xa_uq_collect_ro_borrows(args, env, acc):
@@ -1252,14 +1263,14 @@ def xa_uq_eval_ro_args(args, env, dead, uid, kstk, state):
 # read-only borrows, updaters, and fresh constructors.
 def xa_uq_eval_call(hn, args, borrow_p, env, dead, uid, kstk, state):
     if al_equal(hn, "__xa_par_vec"):
-        return xa_uq_eval_fn_args(args, 0, None, None, env, dead, uid, cons([sym("ret-fresh"), "vec"], kstk), state)
+        return xa_uq_eval_fn_args(args, 0, None, hn, env, dead, uid, cons([sym("ret-fresh"), "vec"], kstk), state)
     elif al_equal(hn, "__xa_par_ref"):
         if al_equal(xa_list_len(args), 2):
             return xa_uq_eval_ro_args(args, env, dead, uid, kstk, state)
         else:
-            return xa_uq_eval_fn_args(args, 0, None, None, env, dead, uid, cons([sym("ret-shared")], kstk), state)
+            return xa_uq_eval_fn_args(args, 0, None, hn, env, dead, uid, cons([sym("ret-shared")], kstk), state)
     elif (al_equal(hn, "__xa_par_run") or al_equal(hn, "__xa_future")):
-        return xa_uq_eval_fn_args(args, 0, None, None, env, dead, uid, cons([sym("ret-shared")], kstk), state)
+        return xa_uq_eval_fn_args(args, 0, None, hn, env, dead, uid, cons([sym("ret-shared")], kstk), state)
     else:
         is_bi = xa_bi_alias_p(hn)
         bhn = (xa_bi_name(hn) if al_truthy(is_bi) else hn)
@@ -1267,7 +1278,7 @@ def xa_uq_eval_call(hn, args, borrow_p, env, dead, uid, kstk, state):
         funs = nth(0, state)
         if ((is_bi is None) and (not (xa_sb_has_p(hn, vars) is None))):
             _chk = xa_uq_sym_readable_ent(hn, None, env, dead)
-            return xa_uq_eval_fn_args(args, 0, None, None, env, dead, uid, cons([sym("ret-shared")], kstk), state)
+            return xa_uq_eval_fn_args(args, 0, None, bhn, env, dead, uid, cons([sym("ret-shared")], kstk), state)
         else:
             stypes = xa_nth_safe(4, state)
             if ((al_equal(bhn, "map-get-or") or al_equal(bhn, "get-or") or al_equal(bhn, "vec-get-or")) and
@@ -1292,15 +1303,17 @@ def xa_uq_eval_call(hn, args, borrow_p, env, dead, uid, kstk, state):
                     uhit = xa_uq_utbl_get(hn, utbl)
                     pu = (None if ((uhit is None) or (tail(uhit) is None)) else head(tail(uhit)))
                     ru = (None if ((uhit is None) or (tail(uhit) is None)) else tail(tail(uhit)))
-                    return xa_uq_eval_fn_args(args, 0, pu, hn, env, dead, uid, cons([sym("ret-fn"), ru], kstk), state)
+                    bs = xa_bor_collect_lent(args, pu, env, None)
+                    k1 = cons([sym("ret-fn"), ru], kstk)
+                    return xa_uq_eval_fn_args(args, 0, pu, hn, env, dead, uid, (k1 if (bs is None) else cons([sym("chk-borrows"), bs], k1)), state)
                 else:
                     argc = xa_list_len(args)
                     if (al_equal(bhn, "error") or al_equal(bhn, "__xa_contract_fail")):
-                        return xa_uq_eval_fn_args(args, 0, None, None, env, dead, uid, cons([sym("ret-err")], kstk), state)
+                        return xa_uq_eval_fn_args(args, 0, None, bhn, env, dead, uid, cons([sym("ret-err")], kstk), state)
                     elif (al_equal(argc, 2) and al_equal(bhn, "vec-make")):
-                        return xa_uq_eval_fn_args([head(args)], 0, None, None, env, dead, uid, cons([sym("vmk-init"), nth(1, args), env], kstk), state)
+                        return xa_uq_eval_fn_args([head(args)], 0, None, bhn, env, dead, uid, cons([sym("vmk-init"), nth(1, args), env], kstk), state)
                     elif al_truthy(xa_uq_apply_vec_p(bhn, args, env, state)):
-                        return xa_uq_eval_fn_args(args, 0, None, None, env, dead, uid, cons([sym("ret-fresh"), "vec"], kstk), state)
+                        return xa_uq_eval_fn_args(args, 0, None, bhn, env, dead, uid, cons([sym("ret-fresh"), "vec"], kstk), state)
                     elif ((al_equal(argc, 1) and al_truthy(xa_uq_ro_1arg_p(bhn))) or
                         (al_equal(argc, 2) and al_truthy(xa_uq_ro_2arg_p(bhn))) or
                         (al_equal(argc, 3) and
@@ -1321,14 +1334,14 @@ def xa_uq_eval_call(hn, args, borrow_p, env, dead, uid, kstk, state):
                                 if al_truthy(xa_uq_fresh_ro_p(bhn, argc)):
                                     return xa_uq_eval_ro_args(args, env, dead, uid, cons([sym("ret-fresh"), fprod], kstk), state)
                                 else:
-                                    return xa_uq_eval_fn_args(args, 0, None, None, env, dead, uid, cons([sym("ret-fresh"), fprod], kstk), state)
+                                    return xa_uq_eval_fn_args(args, 0, None, bhn, env, dead, uid, cons([sym("ret-fresh"), fprod], kstk), state)
                             else:
                                 _qchk = (
                                     xa_uq_chk_quote_fn(head(args), env, state)
                                     if ((al_equal(bhn, "funcall") or al_equal(bhn, "apply")) and pairp(args))
                                     else True
                                 )
-                                return xa_uq_eval_fn_args(args, 0, None, None, env, dead, uid, cons([sym("ret-shared")], kstk), state)
+                                return xa_uq_eval_fn_args(args, 0, None, bhn, env, dead, uid, cons([sym("ret-shared")], kstk), state)
 
 # `(apply vec ...)` whose callee is the builtin `vec` (the `__xa_b_vec` alias, or a bare `vec` no local, user
 # function or global shadows): rt_b_apply always returns a freshly allocated vector, an empty one included, and the
@@ -1423,6 +1436,8 @@ def xa_uq_cont_vmk(kind, fr, val, dead, uid, rem, state):
         c = xa_uq_consume_any(val, nth(2, fr), dead, nth(3, state))
         plain = xa_uq_plain_fresh_call_p(nth(1, fr), nth(2, fr), state)
         return xa_uq_eval(nth(1, fr), None, nth(2, fr), tail(c), uid, cons([sym("vmk-chk"), nth(2, fr), plain], rem), state)
+    elif al_truthy(xa_bor_val_p(val)):
+        return xa_bor_err(val, "be stored in vec-make")
     elif (pairp(val) and
         (al_eq(head(val), sym("uvar")) or (al_eq(head(val), sym("ufresh")) and (nth(2, fr) is None)))):
         raise RuntimeError(("Uniqueness error: vec-make cannot replicate unique value !" + (str(nth(1, val)) + " into every slot")))
@@ -1437,10 +1452,11 @@ def xa_uq_eval_upd(hn, args, argc, tidx, env, dead, uid, kstk, state):
     if symbolp(targ):
         _fchk = xa_uq_chk_fn_val(targ, env, state)
         _alive = xa_uq_sym_readable_ent(str(targ), None, env, dead)
+        _bchk = (xa_bor_err(_alive, ("be updated by " + hn)) if al_truthy(xa_bor_val_p(_alive)) else True)
         if al_equal(hn, "f64-vec-axpy"):
             return xa_uq_eval(nth(0, args), None, env, dead, uid, cons([sym("upd-sym-axpy"), targ, nth(1, args), env], kstk), state)
         else:
-            return xa_uq_eval_fn_args(tail(args), 0, None, None, env, dead, uid, cons([sym("upd-sym-finish"), hn, targ, env], kstk), state)
+            return xa_uq_eval_fn_args(tail(args), 0, None, hn, env, dead, uid, cons([sym("upd-sym-finish"), hn, targ, env], kstk), state)
     elif al_equal(hn, "f64-vec-axpy"):
         return xa_uq_eval(nth(0, args), None, env, dead, uid, cons([sym("upd-cmpd-axpy"), nth(1, args), nth(2, args), env], kstk), state)
     else:
@@ -1461,6 +1477,11 @@ def xa_uq_cont(val, dead, uid, kstk, state):
         elif al_eq(kind, sym("uniq-cast")):
             ubase = nth(1, fr)
             msg = ("Uniqueness error: non-unique value bound to !" + ubase)
+            _bchk = (
+                xa_bor_err(val, ("be bound to the unique binder " + xa_bor_cast_binder(rem)))
+                if al_truthy(xa_bor_val_p(val))
+                else True
+            )
             c = xa_uq_consume_to_uniq(val, ubase, msg, nth(2, fr), dead)
             return xa_uq_cont(head(c), tail(c), uid, rem, state)
         elif al_eq(kind, sym("let-bnd")):
@@ -1474,7 +1495,7 @@ def xa_uq_cont(val, dead, uid, kstk, state):
             rhs = nth(1, b0)
             isuniq = (pairp(rhs) and (symbolp(head(rhs)) and al_equal(str(head(rhs)), "__xa_uniq")))
             ubase = (head(tail(rhs)) if al_truthy(isuniq) else None)
-            ndone = cons([vn, ubase], done)
+            ndone = cons([vn, (xa_bor_alias_slot(val) if al_truthy(xa_bor_val_p(val)) else ubase)], done)
             if (btodo is None):
                 pr = xa_uq_bind_let_list(reverse(ndone), xa_uq_env_vars(env), xa_uq_env_ldepth(env), xa_uq_env_adepth(env), uid)
                 return xa_uq_eval_seq(body, xa_uq_env_set_vars(env, head(pr)), tail(c), tail(pr), rem, state)
@@ -1494,14 +1515,30 @@ def xa_uq_cont(val, dead, uid, kstk, state):
                 if (pairp(rhs) and symbolp(head(rhs)) and al_equal(str(head(rhs)), "__xa_uniq"))
                 else None
             )
-            ent = [ubase, xa_uq_env_ldepth(env), xa_uq_env_adepth(env), uid]
+            ent = [
+                (xa_bor_alias_slot(val) if al_truthy(xa_bor_val_p(val)) else ubase),
+                xa_uq_env_ldepth(env),
+                xa_uq_env_adepth(env),
+                uid
+            ]
             nenv = xa_uq_env_set_vars(env, xa_avl_put(vn, ent, xa_uq_env_vars(env)))
             return xa_uq_eval_letstar(btodo, body, nenv, tail(c), (uid + 1), rem, state)
         elif al_eq(kind, sym("mvlet")):
             env = nth(3, fr)
             c = xa_uq_consume_any(val, env, dead, nth(3, state))
             pnames = xa_pure_param_names(nth(1, fr), None)
-            pr = xa_uq_bind_shared_list(pnames, xa_uq_env_vars(env), xa_uq_env_ldepth(env), xa_uq_env_adepth(env), uid)
+            pr = (
+                xa_bor_bind_alias_list(
+                    pnames,
+                    xa_uq_env_vars(env),
+                    xa_uq_env_ldepth(env),
+                    xa_uq_env_adepth(env),
+                    uid,
+                    xa_bor_alias_slot(val)
+                )
+                if al_truthy(xa_bor_val_p(val))
+                else xa_uq_bind_shared_list(pnames, xa_uq_env_vars(env), xa_uq_env_ldepth(env), xa_uq_env_adepth(env), uid)
+            )
             return xa_uq_eval_seq(nth(2, fr), xa_uq_env_set_vars(env, head(pr)), tail(c), tail(pr), rem, state)
         elif al_eq(kind, sym("lambda-done")):
             return xa_uq_cont(sym("shared"), dead, uid, rem, state)
@@ -1511,7 +1548,7 @@ def xa_uq_cont(val, dead, uid, kstk, state):
             return xa_uq_eval_seq(nth(1, fr), wenv, tail(c), uid, cons([sym("drop-shared"), wenv], rem), state)
         elif al_eq(kind, sym("drop-shared")):
             c = xa_uq_consume_any(val, nth(1, fr), dead, nth(3, state))
-            return xa_uq_cont(sym("shared"), tail(c), uid, rem, state)
+            return xa_uq_cont(xa_bor_drop(val, xa_nth_safe(2, fr)), tail(c), uid, rem, state)
         else:
             return xa_uq_cont2(kind, fr, val, dead, uid, rem, state)
 
@@ -1552,7 +1589,7 @@ def xa_uq_cont2(kind, fr, val, dead, uid, rem, state):
             return xa_uq_eval_seq(tail(cl), env, ntdead, uid, cons([sym("cond-arm"), rest, isdef, ntdead, rootuids, accdead, accval, env], rem), state)
         else:
             naccdead = (ntdead if (accdead is None) else xa_uq_dead_join(tail(ntdead), rootuids, accdead))
-            naccval = (sym("shared") if (accdead is None) else xa_uq_join_vals(accval, sym("shared")))
+            naccval = (xa_bor_tv(val) if (accdead is None) else xa_uq_join_vals(accval, xa_bor_tv(val)))
             return xa_uq_eval_cond(rest, env, ntdead, rootuids, naccdead, naccval, uid, rem, state)
     elif al_eq(kind, sym("cond-arm")):
         rest = nth(1, fr)
@@ -1595,10 +1632,15 @@ def xa_uq_cont3(kind, fr, val, dead, uid, rem, state):
         borrow_p = nth(3, fr)
         env = nth(4, fr)
         c = (cons(val, dead) if al_truthy(isand) else xa_uq_consume_any(val, env, dead, nth(3, state)))
+        rem2 = (
+            cons([sym("bor-join"), val], rem)
+            if ((isand is None) and al_truthy(xa_bor_val_p(val)))
+            else rem
+        )
         if (tail(rest) is None):
-            return xa_uq_eval(head(rest), borrow_p, env, tail(c), uid, (rem if al_truthy(borrow_p) else cons([sym("drop-shared"), env], rem)), state)
+            return xa_uq_eval(head(rest), borrow_p, env, tail(c), uid, (rem2 if al_truthy(borrow_p) else cons([sym("drop-shared"), env, sym("andor")], rem2)), state)
         else:
-            return xa_uq_eval_andor(isand, rest, borrow_p, env, tail(c), uid, rem, state)
+            return xa_uq_eval_andor(isand, rest, borrow_p, env, tail(c), uid, rem2, state)
     elif al_eq(kind, sym("call-arg")):
         pt = nth(1, fr)
         rest = nth(2, fr)
@@ -1606,9 +1648,10 @@ def xa_uq_cont3(kind, fr, val, dead, uid, rem, state):
         rpu = nth(4, fr)
         fname = nth(5, fr)
         env = nth(6, fr)
+        _bchk = (xa_bor_call_arg(val, pt, idx, fname) if al_truthy(xa_bor_val_p(val)) else True)
         c = (
             xa_uq_consume_any(val, env, dead, nth(3, state))
-            if (pt is None)
+            if ((pt is None) or al_truthy(xa_bor_slot_p(pt)))
             else (
                 lambda emsg:
                     xa_uq_consume_to_uniq(val, pt, emsg, env, dead)
@@ -1630,11 +1673,14 @@ def xa_uq_cont3(kind, fr, val, dead, uid, rem, state):
     elif al_eq(kind, sym("ro-upd-target")):
         return xa_uq_eval(nth(1, fr), None, nth(2, fr), dead, uid, rem, state)
     elif al_eq(kind, sym("ro-upd-done")):
+        _bchk = (xa_bor_err(val, ("be updated by " + nth(3, fr))) if al_truthy(xa_bor_val_p(val)) else True)
         c = xa_uq_consume_any(val, nth(1, fr), dead, nth(3, state))
         wasu = (pairp(head(c)) and al_eq(head(head(c)), sym("ufresh")))
         return xa_uq_cont(([sym("ufresh"), nth(2, fr)] if al_truthy(wasu) else sym("shared")), tail(c), uid, rem, state)
     elif al_eq(kind, sym("ret-shared")):
         return xa_uq_cont(sym("shared"), dead, uid, rem, state)
+    elif al_eq(kind, sym("bor-join")):
+        return xa_uq_cont(xa_uq_join_vals(nth(1, fr), val), dead, uid, rem, state)
     elif al_eq(kind, sym("ret-err")):
         return xa_uq_cont(sym("err"), dead, uid, rem, state)
     elif al_eq(kind, sym("ret-fresh")):
@@ -1688,11 +1734,13 @@ def xa_uq_cont4(kind, fr, val, dead, uid, rem, state):
         return xa_uq_eval(nth(1, fr), None, env, tail(c), uid, (k3 if (bs is None) else cons([sym("chk-borrows"), bs], k3)), state)
     elif al_eq(kind, sym("upd-cmpd-axpy3")):
         c = xa_uq_consume_any(val, nth(1, fr), dead, nth(3, state))
+        _bchk = (xa_bor_err(val, "be updated by f64-vec-axpy") if al_truthy(xa_bor_val_p(val)) else True)
         return xa_uq_cont([sym("ufresh"), "f64-vec"], tail(c), uid, rem, state)
     elif al_eq(kind, sym("upd-cmpd-target")):
         hn = nth(1, fr)
         rest = nth(2, fr)
         env = nth(3, fr)
+        _bchk = (xa_bor_err(val, ("be updated by " + hn)) if al_truthy(xa_bor_val_p(val)) else True)
         c = xa_uq_consume_any(val, env, dead, nth(3, state))
         v0 = head(c)
         resbase = (
@@ -1700,7 +1748,7 @@ def xa_uq_cont4(kind, fr, val, dead, uid, rem, state):
             if (pairp(v0) and al_eq(head(v0), sym("ufresh")))
             else None
         )
-        return xa_uq_eval_fn_args(rest, 0, None, None, env, tail(c), uid, cons([sym("upd-cmpd-done"), resbase], rem), state)
+        return xa_uq_eval_fn_args(rest, 0, None, hn, env, tail(c), uid, cons([sym("upd-cmpd-done"), resbase], rem), state)
     elif (al_eq(kind, sym("vmk-init")) or al_eq(kind, sym("vmk-chk"))):
         return xa_uq_cont_vmk(kind, fr, val, dead, uid, rem, state)
     else:
@@ -1860,9 +1908,10 @@ def xa_uq_check_funs_fast(names, funs, utbl, globs, stypes, saw_hasu, hasu_map, 
             if (need is None):
                 return xa_uq_check_funs_fast(tail(names), funs, utbl, globs, stypes, saw_hasu, hasu_map, upset)
             else:
-                bp = xa_uq_bind_params(params, pu, None, 1)
+                bp = xa_uq_bind_params(params, xa_bor_env_pu(pu, fn, None), None, 1)
                 env0 = [head(bp), 0, 0, 0]
                 res = xa_uq_eval_seq(body, env0, cons(None, None), tail(bp), None, [funs, utbl, globs, fn, stypes])
+                _bret = (xa_bor_err(nth(0, res), "be returned") if al_truthy(xa_bor_val_p(nth(0, res))) else True)
                 _rchk = (
                     True
                     if (ru is None)
@@ -1959,7 +2008,8 @@ def xa_uq_build_tbl(funs, utbl, globs):
     if ((globs is None) or al_truthy(xa_sb_has_p(" ?no_xu", utbl))):
         return utbl
     else:
-        return xa_uq_build_tbl_loop(map_keys(globs), globs, funs, utbl)
+        ks = map_keys(globs)
+        return xa_bor_build_ext(ks, globs, funs, utbl, xa_uq_build_tbl_loop(ks, globs, funs, utbl))
 
 # Fallback scan checking whether any entry in `utbl` holds a non-nil uniqueness signature.
 def xa_uq_utbl_any_nonnil_p(ks, utbl):

@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T18 C1: a unique vector lent to a read-only (&vec T) helper stays owned and is updated in place afterwards.
+
+;; Sums a lent vector by tail recursion.
+(def- vsum ((v (&vec i64)) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len v)) acc (vsum v (fx+ i 1) (fx+ acc (at v i)))))
+
+;; Lends, updates in place, lends again.
+(def main ()
+  (let* (((v (!vec i64)) (vec 1 2 3))
+         (s1 (vsum v 0 0))
+         ((w (!vec i64)) (vec-set v 0 10))
+         (s2 (vsum w 0 0)))
+    (list s1 s2 (at w 0))))

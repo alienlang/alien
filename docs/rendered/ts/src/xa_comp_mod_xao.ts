@@ -357,12 +357,15 @@ export function xaXaoFmtUserTextEnd(ute: unknown, acc: unknown): unknown {
   }
 }
 
-/** Pack a function's per-parameter uniqueness flags into a 60-bit fixnum bitmask for cross-module XAO metadata. */
+/**
+ * Pack a function's per-parameter uniqueness flags into a 60-bit fixnum bitmask for cross-module XAO metadata. Only
+ * `!` slots (base strings) count: a `(bor . base)` borrow slot is published by `xa-bor-mask` instead.
+ */
 export function xaXaoPuMask(pu: unknown, idx: unknown, acc: unknown): unknown {
   if ((pu === null)) {
     return acc;
   } else {
-    const nacc = (((idx < 60n) && (!(head(pu) === null))) ? (acc | al_wrap((1n << (idx & 63n)))) : acc);
+    const nacc = (((idx < 60n) && stringp(head(pu))) ? (acc | al_wrap((1n << (idx & 63n)))) : acc);
     return xaXaoPuMask(tail(pu), (idx + 1n), nacc);
   }
 }
@@ -598,15 +601,20 @@ export function xaXaoFormat(objid: unknown, initsym: unknown, tres: unknown, gre
   const __th_1 = a13d;
   const __th_2 = xaXaoFmtUniqExports(pubs, xaCmodUtbl(mod), __th_1);
   const __th_3 = xaXaoFmtUniqChecked(mod, __th_2);
-  const __th_4 = xaTrmpFmtCapGid(pubs, mod, objid, __th_3);
-  const __th_5 = xaXaoFmtCapChecked(mod, __th_4);
-  const __th_6 = xaXaoFmtGlobFlag(mod, " ?xe ", "EFF_ESCAPE 1\n", __th_5);
-  const __th_7 = xaXaoFmtGlobFlag(mod, " ?xi ", "PURE_IND_CALL 1\n", __th_6);
-  const __th_8 = cons("END\n", __th_7);
-  return xaJoinRev(__th_8);
+  const __th_4 = xaBorFmtXao(pubs, mod, __th_3);
+  const __th_5 = xaTrmpFmtCapGid(pubs, mod, objid, __th_4);
+  const __th_6 = xaXaoFmtCapChecked(mod, __th_5);
+  const __th_7 = xaXaoFmtGlobFlag(mod, " ?xe ", "EFF_ESCAPE 1\n", __th_6);
+  const __th_8 = xaXaoFmtGlobFlag(mod, " ?xi ", "PURE_IND_CALL 1\n", __th_7);
+  const __th_9 = cons("END\n", __th_8);
+  return xaJoinRev(__th_9);
 }
 
-/** Pre-populate the module's function and metadata tables with external sibling-module symbols, arities, uniqueness, and cap masks. */
+/**
+ * Pre-populate the module's function and metadata tables with external sibling-module symbols, arities, uniqueness, and cap masks.
+ * An extern value is `ar`, `(ar . umask)`, `(ar umask . cmask)` or (Wave-T18) `(ar umask cmask . bmask)`, whose borrow
+ * mask is recorded under ` ?xb <name>` (cmask may then be 0).
+ */
 export function xaXaoSeedExterns(extlist: unknown, mod: unknown): unknown {
   if ((extlist === null)) {
     return mod;
@@ -617,8 +625,11 @@ export function xaXaoSeedExterns(extlist: unknown, mod: unknown): unknown {
     const ar = (pairp(raw) ? head(raw) : raw);
     const rest = (pairp(raw) ? tail(raw) : 0n);
     const umask = (pairp(rest) ? head(rest) : rest);
-    const cmask0 = (pairp(rest) ? tail(rest) : 0n);
+    const crest = (pairp(rest) ? tail(rest) : 0n);
+    const cmask0 = (pairp(crest) ? head(crest) : crest);
     const cmask = (numberp(cmask0) ? cmask0 : 0n);
+    const bmask0 = (pairp(crest) ? tail(crest) : 0n);
+    const bmask = (numberp(bmask0) ? bmask0 : 0n);
     const nm = xaXaoExtName(sym_2);
     if (al_equal(ar, -2n)) {
       throw new Error(("Pure error: extern mutable globals are not supported: " + nm));
@@ -630,7 +641,8 @@ export function xaXaoSeedExterns(extlist: unknown, mod: unknown): unknown {
           ? xaSbPut((" ?xu " + nm), umask, xaCmodXcmglobs(mod))
           : xaCmodXcmglobs(mod)
       );
-      const nglobs = xaSbPut((" ?xc " + nm), cmask, nglobs0);
+      const nglobs1 = xaSbPut((" ?xc " + nm), cmask, nglobs0);
+      const nglobs = (((ar > 0n) && (bmask > 0n)) ? xaSbPut((" ?xb " + nm), bmask, nglobs1) : nglobs1);
       const mod2 = xaCmodUpd(mod, _funs, nfuns, _globs, nglobs);
       return xaXaoSeedExterns(tail(extlist), mod2);
     }
@@ -1291,13 +1303,16 @@ export function xaXao7Format(objid: unknown, initsym: unknown, isRt: unknown, tr
   const ucBin = xaXao6PackU64Map(xaXao6CollectUchk(mod));
   const ceBin = xaXao6PackU64Map(xaTrmpCexpGid(pubs, mod, objid));
   const ccBin = xaXao6PackU64Map(xaXao6CollectCchk(mod));
+  const beBin = xaXao6PackU64Map(xaXao6PairsToMap(xaBorCollectBexp(pubs, xaCmodUtbl(mod), null), new Map()));
+  const bcBin = xaXao6PackU64Map(xaXao6PairsToMap(xaBorModBchk(mod), new Map()));
+  const is8 = (al_bool((al_len(beBin) > 0n)) || al_bool((al_len(bcBin) > 0n)));
   const effEsc = xaXao6GlobFlagP(mod, " ?xe ");
   const pureInd = xaXao6GlobFlagP(mod, " ?xi ");
   const initS = (al_truthy(initsym) ? initsym : "");
   const flags = ((al_truthy(rt) ? 1n : 0n) | ((al_truthy(initsym) ? 2n : 0n) | ((al_truthy(effEsc) ? 4n : 0n) | ((al_truthy(pureInd) ? 8n : 0n) | (al_truthy(isA64) ? 16n : 0n)))));
   return bytesConcat(
     [
-      "XAO7",
+      (al_truthy(is8) ? "XAO8" : "XAO7"),
       bytesU32(flags),
       bytesU32(al_len(objid)),
       bytesU32(al_len(initS)),
@@ -1319,6 +1334,7 @@ export function xaXao7Format(objid: unknown, initsym: unknown, isRt: unknown, tr
       bytesU32(al_len(ceBin)),
       bytesU32(al_len(ccBin)),
       bytesU32(al_len(btBin)),
+      (al_truthy(is8) ? bytesConcat([bytesU32(al_len(beBin)), bytesU32(al_len(bcBin))]) : ""),
       bytesU32(uteU32),
       objid,
       initS,
@@ -1339,7 +1355,9 @@ export function xaXao7Format(objid: unknown, initsym: unknown, isRt: unknown, tr
       ucBin,
       ceBin,
       ccBin,
-      btBin
+      btBin,
+      beBin,
+      bcBin
     ]
   );
 }
@@ -1862,7 +1880,16 @@ export function xaXaoChkExtalist(xs: unknown): unknown {
       const kok = ((symbolp(k) && al_bool((!(k === null)))) || stringp(k));
       const vok = (numberp(v) ? true : ((pairp(v) && numberp(head(v))) ? (() => {
         const r = tail(v);
-        return (numberp(r) || (pairp(r) && (numberp(head(r)) && numberp(tail(r)))));
+        return (
+          numberp(r) ||
+          (
+            (pairp(r) && (numberp(head(r)) && numberp(tail(r)))) ||
+            (
+              pairp(r) &&
+              (numberp(head(r)) && (pairp(tail(r)) && (numberp(head(tail(r))) && numberp(tail(tail(r))))))
+            )
+          )
+        );
       })() : null));
       if ((al_truthy(kok) && al_truthy(vok))) {
         return xaXaoChkExtalist(tail(xs));
@@ -2083,12 +2110,13 @@ export function xaXaoFormatA64(objid: unknown, initsym: unknown, tres: unknown, 
   const __th_1 = a13d;
   const __th_2 = xaXaoFmtUniqExports(pubs, xaCmodUtbl(mod), __th_1);
   const __th_3 = xaXaoFmtUniqChecked(mod, __th_2);
-  const __th_4 = xaTrmpFmtCapGid(pubs, mod, objid, __th_3);
-  const __th_5 = xaXaoFmtCapChecked(mod, __th_4);
-  const __th_6 = xaXaoFmtGlobFlag(mod, " ?xe ", "EFF_ESCAPE 1\n", __th_5);
-  const __th_7 = xaXaoFmtGlobFlag(mod, " ?xi ", "PURE_IND_CALL 1\n", __th_6);
-  const __th_8 = cons("END\n", __th_7);
-  return xaJoinRev(__th_8);
+  const __th_4 = xaBorFmtXao(pubs, mod, __th_3);
+  const __th_5 = xaTrmpFmtCapGid(pubs, mod, objid, __th_4);
+  const __th_6 = xaXaoFmtCapChecked(mod, __th_5);
+  const __th_7 = xaXaoFmtGlobFlag(mod, " ?xe ", "EFF_ESCAPE 1\n", __th_6);
+  const __th_8 = xaXaoFmtGlobFlag(mod, " ?xi ", "PURE_IND_CALL 1\n", __th_7);
+  const __th_9 = cons("END\n", __th_8);
+  return xaJoinRev(__th_9);
 }
 
 /**

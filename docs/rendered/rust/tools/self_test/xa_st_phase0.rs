@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 117 fns, 0 structs | 13 effectful]
+// [Alien pure view (rust) | 121 fns, 0 structs | 13 effectful]
 // effects: sys-exec=3
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -2077,7 +2077,10 @@ pub fn xat_run_phase0(cfg: Val) -> Val {
                 let issues = xat_static_audit(forms, arities);
                 let bad_tr = xat_audit_tail_rec(forms);
                 let bad_ns = xat_append_list(xat_check_ns_loop(names, None), xat_check_type_ns_loop(tnames, None));
-                if (!dup_defs.is_none()) {
+                let bor_g = al_or(xat_phase0_t18c_guard_selfcheck(), || xat_phase0_t18c_borrow_guard(raw_forms));
+                if (!bor_g.is_none()) {
+                    concat("Phase 0 Wave-T18 borrow source guard: ", bor_g)
+                } else if (!dup_defs.is_none()) {
                     concat("Phase 0 duplicate def: ", head(dup_defs))
                 } else if (!dup_types.is_none()) {
                     concat("Phase 0 duplicate type alias: ", head(dup_types))
@@ -2424,5 +2427,61 @@ pub fn xat_ir_test_args_str() -> Val {
             256
         ]
     )
+}
+
+/// True for an exact Wave-T18 borrow head name (lowercased): never a prefix match, so `&rest` and `&open` are not.
+pub fn xat_t18c_bor_head_p(s: String) -> bool {
+    (
+        (s == "&vec") ||
+        (
+            (s == "&map") ||
+            (
+                (s == "&record") ||
+                (
+                    (s == "&strbuf") ||
+                    (
+                        (s == "&i64-vec") ||
+                        ((s == "&f64-vec") || ((s == "&f32-vec") || ((s == "&i32-vec") || (s == "&u8-vec"))))
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Wave-T18 Stage-0 source guard (docs/WAVE-T18-DESIGN.md Section 11.5, borrow part): no compiler module may use a
+/// `&` borrow type, so the cold bootstrap never needs to understand one. String literals naming the heads (the
+/// compiler's own tables) are not symbols and pass. Returns an error string or nil.
+pub fn xat_phase0_t18c_borrow_guard(forms: Val) -> Val {
+    xat_t18c_guard_loop(vec![forms])
+}
+
+/// Explicit-stack worker of `xat-phase0-t18c-borrow-guard`: a message naming the offending symbol, or nil.
+pub fn xat_t18c_guard_loop(stk: Val) -> Val {
+    if stk.is_none() {
+        None
+    } else {
+        let x = head(stk);
+        if pairp(x) {
+            xat_t18c_guard_loop(cons(head(x), cons(tail(x), tail(stk))))
+        } else if (symbolp(x) &&
+            (!x.is_none()) &&
+            al_truthy(&(xat_t18c_bor_head_p(string_downcase(x.to_string()))))) {
+            concat("borrow type ", concat(x.to_string(), " used in a compiler module"))
+        } else {
+            xat_t18c_guard_loop(tail(stk))
+        }
+    }
+}
+
+/// Self-check of the borrow guard: a `(&vec i64)` parameter is caught, while `&rest`, `&open` and a string are not.
+pub fn xat_phase0_t18c_guard_selfcheck() -> Val {
+    if (xat_phase0_t18c_borrow_guard(xa_std_parse_lisp("(def xa-f ((v (&vec i64))) 0)"))).is_none() {
+        "auditor self-check: a (&vec i64) parameter was not caught"
+    } else if al_truthy(&(xat_phase0_t18c_borrow_guard(xa_std_parse_lisp("(def xa-g (a &rest r) (list a \"&vec\" (quote &open)))")))) {
+        "auditor self-check: &rest, &open or a string literal was taken for a borrow type"
+    } else {
+        None
+    }
 }
 

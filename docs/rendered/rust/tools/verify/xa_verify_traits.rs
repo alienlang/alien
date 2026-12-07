@@ -4159,6 +4159,6 @@ pub fn xan_verify_forms(raw_forms: Val) -> Val {
 
 /// Parse an Alien source string with pure try-parse-lisp (failing closed on floats) and run full verification.
 pub fn xan_verify_source(src: String) -> XanRespair {
-    xan_let_ok(forms(xan_parse_lisp(src))(), xan_verify_forms(forms))
+    xan_let_ok(forms(xan_parse_lisp(src))(), xan_verify_forms(xan_t18c_erase_forms(forms, None)))
 }
 

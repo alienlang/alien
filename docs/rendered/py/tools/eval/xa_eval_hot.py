@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 79 fns, 0 structs | 39 effectful]
+# [Alien pure view (python) | 86 fns, 0 structs | 40 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1752,4 +1752,101 @@ def xae_eval(expr, genv):
         else:
             ""
         return xae_eval_nt(expr, None, genv)
+
+# True for an exact borrow head name (lowercased), never a prefix: `&rest` and `&open` are not borrows.
+def xae_t18c_bor_head_p(s: str) -> bool:
+    return (
+        al_equal(s, "&vec") or
+        (
+            al_equal(s, "&map") or
+            (
+                al_equal(s, "&record") or
+                (
+                    al_equal(s, "&strbuf") or
+                    (
+                        al_equal(s, "&i64-vec") or
+                        (
+                            al_equal(s, "&f64-vec") or
+                            (al_equal(s, "&f32-vec") or (al_equal(s, "&i32-vec") or al_equal(s, "&u8-vec")))
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# The base type of a borrow type (`(&vec T)` -> `(vec T)`, `&strbuf` -> `strbuf`); any other type unchanged.
+def xae_t18c_erase_type(ty):
+    if (symbolp(ty) and
+        (not (ty is None)) and
+        al_truthy(xae_t18c_bor_head_p(string_downcase(str(ty))))):
+        return string_to_symbol(al_sub(str(ty), 1, al_len(str(ty))))
+    elif (pairp(ty) and
+        symbolp(head(ty)) and
+        (not (head(ty) is None)) and
+        al_truthy(xae_t18c_bor_head_p(string_downcase(str(head(ty)))))):
+        return cons(string_to_symbol(al_sub(str(head(ty)), 1, al_len(str(head(ty))))), tail(ty))
+    else:
+        return ty
+
+# A parameter list with the top-level type of every `(name Type ...)` parameter erased.
+def xae_t18c_erase_params(ps, acc):
+    if (not pairp(ps)):
+        return xae_rev_append_tail(acc, ps)
+    else:
+        p = head(ps)
+        return xae_t18c_erase_params(tail(ps), cons(
+            (
+                cons(head(p), cons(xae_t18c_erase_type(head(tail(p))), tail(tail(p))))
+                if (pairp(p) and pairp(tail(p)))
+                else p
+            ),
+            acc
+        ))
+
+# Reverses `acc` in front of an (improper) tail.
+def xae_rev_append_tail(acc, tail_2):
+    if (acc is None):
+        return tail_2
+    else:
+        return xae_rev_append_tail(tail(acc), cons(head(acc), tail_2))
+
+# One top-level form with borrow parameter types erased: a `def` / `def-` (or long-form alias) has its parameter list
+# rewritten, a `(module ...)` has its body rewritten, anything else is unchanged.
+def xae_t18c_erase_form(f):
+    if (not (pairp(f) and symbolp(head(f)) and (not (head(f) is None)) and pairp(tail(f)))):
+        return f
+    else:
+        h = string_downcase(str(head(f)))
+        if ((al_equal(h, "def") or
+                al_equal(h, "def-") or
+                al_equal(h, "defun") or
+                al_equal(h, "defun-local")) and
+            pairp(tail(tail(f)))):
+            return cons(
+                head(f),
+                cons(head(tail(f)), cons(xae_t18c_erase_params(head(tail(tail(f))), None), tail(tail(tail(f)))))
+            )
+        elif al_equal(h, "module"):
+            return cons(head(f), cons(head(tail(f)), xae_t18c_erase_forms(tail(tail(f)), None)))
+        else:
+            return f
+
+# Every top-level form with borrow parameter types erased (`xae-eval-program` runs it first).
+def xae_t18c_erase_forms(forms, acc):
+    if (not pairp(forms)):
+        return xae_rev_append_tail(acc, forms)
+    else:
+        return xae_t18c_erase_forms(tail(forms), cons(xae_t18c_erase_form(head(forms)), acc))
+
+# Wave-T18 evaluator suite ("t18c"): `&` borrow parameters (top level, `def-`, inside a module, `&record`) are
+# validated, erased and evaluated with value semantics, including a lent value read after an update of its owner.
+# !caps: (!io !fs !net !exec !actors !jit !try)
+def xae_test_t18c():
+    return xae_assert_run(
+        "t18c-borrow-params",
+        "(def rd ((v (&vec i64)) (s &strbuf) (m (&map str i64)) (p &i64-vec)) -> i64\n         (+ (len v) (+ (strbuf-len s) (+ (map-get-or m \"k\" 0) (i64-vec-ref p 0)))))\n       (def- two ((a (&vec i64)) (b (&vec i64))) -> i64 (+ (len a) (len b)))\n       (module mb (export run) (def run ((r (&record (:a i64)))) -> i64 (get r ':a)))\n       (import mb :as m)\n       (let* ((v (vec 1 2 3)) (n (rd v (strbuf-push-str! (strbuf-new 4) \"ab\") (map \"k\" 5) (i64-vec-make 2 7)))\n              (w (vec-set v 0 9)))\n         (list n (two v w) (at v 0) (at w 0) (m/run (map ':a 4))))",
+        [17, 6, 1, 9, 4],
+        xae_make_env()
+    )
 
