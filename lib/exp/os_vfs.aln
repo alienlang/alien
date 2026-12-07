@@ -11,36 +11,29 @@
   (import exp.str :as s)
   (import exp.os_sys :as y)
 
-  ;; Accept one path segment: 1..255 printable ASCII bytes, not `.`/`..`, no `/` or `\`.
-  (def- seg-ok-p ((p str) (i i64) (e i64)) -> bool
-    (let ((n (fx- e i)))
-      (and (fx>= n 1) (fx<= n 255)
-           (not (and (fx= n 1) (fx= (byte p i) 46)))
-           (not (and (fx= n 2) (fx= (byte p i) 46) (fx= (byte p (fx+ i 1)) 46)))
-           (seg-bytes-p p i e))))
+  ;; Reject empty, `.` and `..` segments; longer dot-only names are valid.
+  (def- seg-end-ok-p ((size i64) (dots bool)) -> bool
+    (and (fx> size 0) (not (and dots (fx<= size 2)))))
 
-  ;; Scan segment bytes for forbidden values.
-  (def- seg-bytes-p ((p str) (i i64) (e i64)) -> bool
-    (or (fx>= i e)
-        (let ((b (byte p i)))
-          (and (fx>= b 32) (fx<= b 126) (not (fx= b 92)) (seg-bytes-p p (fx+ i 1) e)))))
-
-  ;; Walk `/`-separated segments from `i`, counting depth; every segment must be valid and non-empty.
-  (def- segs-ok-p ((p str) (i i64) (n i64) (depth i64)) -> bool
-    (if (fx> depth 32) nil
-      (let* ((sl (string-find p "/" i)) (e (if (fx< sl 0) n sl)))
-        (and (seg-ok-p p i e)
-             (or (fx< sl 0) (segs-ok-p p (fx+ sl 1) n (fx+ depth 1)))))))
+  ;; In one pass, validate printable ASCII and enforce both segment length and depth.
+  (def- segs-ok-p ((p str) (i i64) (n i64) (depth i64) (size i64) (dots bool)) -> bool
+    (if (fx>= i n) (seg-end-ok-p size dots)
+      (let ((b (byte p i)))
+        (if (fx= b 47)
+          (and (fx< depth 32) (seg-end-ok-p size dots)
+               (segs-ok-p p (fx+ i 1) n (fx+ depth 1) 0 t))
+          (and (fx< size 255) (fx>= b 32) (fx<= b 126) (not (fx= b 92))
+               (segs-ok-p p (fx+ i 1) n depth (fx+ size 1) (and dots (fx= b 46))))))))
 
   ;; True for `/` or `/seg(/seg)*` within 1024 bytes and 32 segments.
   (def os-vfs-canon-p ((p any)) -> bool
     (and (stringp p) (fx>= (len p) 1) (fx<= (len p) 1024) (fx= (byte p 0) 47)
-         (or (fx= (len p) 1) (segs-ok-p p 1 (len p) 1))))
+         (or (fx= (len p) 1) (segs-ok-p p 1 (len p) 1 0 t))))
 
   ;; True for a relative path `seg(/seg)*` (no leading `/`, no `.`/`..`, no empty segments).
   (def os-vfs-rel-p ((r any)) -> bool
     (and (stringp r) (fx>= (len r) 1) (fx<= (len r) 1024) (not (fx= (byte r 0) 47))
-         (segs-ok-p r 0 (len r) 1)))
+         (segs-ok-p r 0 (len r) 1 0 t)))
 
   ;; Join a canonical directory and a relative path, returning "" when either is rejected.
   (def os-vfs-join ((dir str) (rel str)) -> str
@@ -54,36 +47,26 @@
     (or (equal scope "/") (equal path scope)
         (and (fx> (len path) (len scope)) (s/starts-with path scope) (fx= (byte path (len scope)) 47))))
 
-  ;; Sum the byte sizes of a file table.
-  (def- used-loop ((ks (list str)) (files (map str any)) (acc i64)) -> i64
-    (if (null ks) acc (used-loop (cdr ks) files (fx+ acc (len (get (get files (car ks)) "data"))))))
-
-  ;; Copy initial text files into a fresh table at revision 1, rejecting non-canonical paths or bad values.
-  (def- init-loop ((ks (list str)) (init (map str any)) (files (map str any))) -> (? (map str any))
-    (if (null ks) files
-      (let ((p (car ks)) (v (get init (car ks))))
-        (if (and (os-vfs-canon-p p) (not (equal p "/")) (stringp v))
-          (init-loop (cdr ks) init (put files p (map "data" v "rev" 1)))
-          nil))))
+  ;; Validate and copy the manifest in one pass. Ancestors are checked against the whole input,
+  ;; not the partial output, so rejection and byte accounting are independent of fold order.
+  (def- init-files ((init (map str any)) (qfile i64) (qtotal i64)) -> (? (vec any))
+    (map-fold (lambda ((acc (? (vec any))) (p any) (v any)) -> (? (vec any))
+                (if (and acc (os-vfs-canon-p p) (fx> (len p) 1) (stringp v))
+                  (let ((n (len v)) (used (at acc 1)))
+                    (if (and (fx<= n qfile) (fx<= n (fx- qtotal used)) (not (parent-file-p init p 1)))
+                      (vec (put (at acc 0) p (map "data" v "rev" 1)) (fx+ used n))
+                      nil))
+                  nil))
+              (vec (map) 0) init))
 
   ;; Build a VFS from initial `{path: text}` contents, immutable prefixes and quotas; nil when invalid.
   (def os-vfs-new ((init (map str any)) (immut (list any)) (qfile i64) (qtotal i64) (maxf i64)) -> (? (map str any))
-    (let ((files (init-loop (map-keys init) init (map))))
-      (if (or (null files) (not (all-canon-p immut)) (fx< qfile 0) (fx< qtotal 0) (fx> (map-len files) maxf)
-              (not (shape-ok-p (map-keys files) files)) (not (sizes-ok-p (map-keys files) files qfile))) nil
-        (let ((used (used-loop (map-keys files) files 0)))
-          (if (fx> used qtotal) nil
-            (map "files" files "immutable" immut "quota_file" qfile "quota_total" qtotal "max_files" maxf
-                 "used" used "rev" 1))))))
-
-  ;; A file/directory conflict is detected from its descendant, so only check proper ancestors.
-  (def- shape-ok-p ((ks (list str)) (files (map str any))) -> bool
-    (or (null ks)
-        (and (not (parent-file-p files (car ks) 1)) (shape-ok-p (cdr ks) files))))
-
-  ;; True when every initial file fits the per-file quota.
-  (def- sizes-ok-p ((ks (list str)) (files (map str any)) (qfile i64)) -> bool
-    (or (null ks) (and (fx<= (len (get (get files (car ks)) "data")) qfile) (sizes-ok-p (cdr ks) files qfile))))
+    (if (or (fx< qfile 0) (fx< qtotal 0) (fx> (map-len init) maxf) (not (all-canon-p immut))) nil
+      (let ((fs (init-files init qfile qtotal)))
+        (if fs
+          (map "files" (at fs 0) "immutable" immut "quota_file" qfile "quota_total" qtotal "max_files" maxf
+               "used" (at fs 1) "rev" 1)
+          nil))))
 
   ;; True when every list element is a canonical non-root path.
   (def- all-canon-p ((xs (list any))) -> bool
@@ -139,37 +122,34 @@
     (let ((sl (string-find path "/" i)))
       (and (fx> sl 0) (or (has files (sub path 0 sl)) (parent-file-p files path (fx+ sl 1))))))
 
-  ;; Check CAS, create, shape and quota preconditions; "" when the write may commit.
-  (def- write-err ((v (map str any)) (path str) (data str) (rev i64) (create bool)) -> str
-    (let* ((files (get v "files")) (f (get-or files path nil))
-           (old (if (null f) 0 (len (get f "data"))))
-           (used (fx+ (fx- (get v "used") old) (len data))))
-      (cond ((os-vfs-immutable-p v path) (y/os-err "ERR_RO" (cat "immutable prefix covers " path)))
-            ((and create (not (null f))) (y/os-err "ERR_EXIST" path))
-            ((and (not create) (null f)) (y/os-err "ERR_ENOENT" path))
-            ((and create (not (fx= rev 0))) (y/os-err "ERR_CAS" "create requires expected_rev 0"))
-            ((and (not create) (not (fx= rev (get f "rev"))))
-             (y/os-err "ERR_CAS" (cat path " rev " (str (get f "rev")) " != expected " (str rev))))
-            ;; Replacing data at an existing path cannot change the validated tree shape.
-            ((and create (or (dir-p (map-keys files) path) (parent-file-p files path 1)))
-             (y/os-err "ERR_EXIST" (cat path " conflicts with a directory or file")))
-            ((and (null f) (fx>= (map-len files) (get v "max_files"))) (y/os-err "ERR_QUOTA" "file count quota"))
-            ((fx> (len data) (get v "quota_file")) (y/os-err "ERR_QUOTA" (cat "file quota " (str (get v "quota_file")))))
-            ((fx> used (get v "quota_total")) (y/os-err "ERR_QUOTA" (cat "total quota " (str (get v "quota_total")))))
-            (t ""))))
+  ;; A failed write leaves the entire VFS unchanged, including its global revision.
+  (def- reject-write ((v (map str any)) (code str) (detail str)) -> (vec any)
+    (vec nil (y/os-err code detail) v))
 
   ;; CAS write: `#(ok new-rev-or-error vfs')`; the caller has already verified the boot id and slot.
   (def os-vfs-write ((v (map str any)) (path str) (data str) (rev i64) (create bool)) -> (vec any)
     (let ((e (path-err path)))
       (if (not (equal e "")) (vec nil e v)
-        (let ((e2 (write-err v path data rev create)) (nrev (y/os-ctr-next (get v "rev"))))
-          (cond ((not (equal e2 "")) (vec nil e2 v))
-                ((fx< nrev 0) (vec nil (y/os-err "ERR_LIMIT" "revision counter exhausted") v))
-                (t (let* ((files (get v "files")) (f (get-or files path nil))
-                          (old (if (null f) 0 (len (get f "data"))))
-                          (v1 (put (put (put v "files" (put files path (map "data" data "rev" nrev))) "rev" nrev)
-                                   "used" (fx+ (fx- (get v "used") old) (len data)))))
-                     (vec t nrev v1))))))))
+        (let* ((files (get v "files")) (f (get files path))
+               (old (if (null f) 0 (len (get f "data"))))
+               (n (len data)) (used (fx+ (fx- (get v "used") old) n)))
+          (cond
+            ((os-vfs-immutable-p v path) (reject-write v "ERR_RO" (cat "immutable prefix covers " path)))
+            ((and create (not (null f))) (reject-write v "ERR_EXIST" path))
+            ((and (not create) (null f)) (reject-write v "ERR_ENOENT" path))
+            ((and create (not (fx= rev 0))) (reject-write v "ERR_CAS" "create requires expected_rev 0"))
+            ((and (not create) (not (fx= rev (get f "rev"))))
+             (reject-write v "ERR_CAS" (cat path " rev " (str (get f "rev")) " != expected " (str rev))))
+            ;; Replacing data at an existing path cannot change the validated tree shape.
+            ((and create (or (parent-file-p files path 1) (dir-p (map-keys files) path)))
+             (reject-write v "ERR_EXIST" (cat path " conflicts with a directory or file")))
+            ((and create (fx>= (map-len files) (get v "max_files"))) (reject-write v "ERR_QUOTA" "file count quota"))
+            ((fx> n (get v "quota_file")) (reject-write v "ERR_QUOTA" (cat "file quota " (str (get v "quota_file")))))
+            ((fx> used (get v "quota_total")) (reject-write v "ERR_QUOTA" (cat "total quota " (str (get v "quota_total")))))
+            (t (let ((nrev (y/os-ctr-next (get v "rev"))))
+                 (if (fx< nrev 0) (reject-write v "ERR_LIMIT" "revision counter exhausted")
+                   (let ((v1 (put (put v "files" (put files path (map "data" data "rev" nrev))) "rev" nrev)))
+                     (vec t nrev (if (fx= old n) v1 (put v1 "used" used))))))))))))
 
   ;; Collect unique child names directly below `prefix` (which ends with `/`).
   (def- child-loop ((ks (list str)) (prefix str) (acc (map str bool))) -> (map str bool)

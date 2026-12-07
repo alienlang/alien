@@ -94,7 +94,7 @@
             (desc-end (fx+ desc-off descsz))
             (next-pos (fx+ desc-off (align-up descsz al))))
        (cond
-         ((or (fx< namesz 0) (fx< descsz 0) (fx> name-end end) (fx> desc-end end))
+         ((or (fx< namesz 0) (fx< descsz 0) (fx> name-end end) (fx> desc-end end) (fx> next-pos end))
           (r/Err "PT_NOTE note payload exceeds segment bounds"))
          ((and (equal (note-owner-str buf name-off namesz) "Xen") (fx= ntype 18))
           (if (not (fx= descsz 4))
@@ -1233,6 +1233,7 @@
                (warm-fault-rejected-p vmm elf-path disk report "host-bitmap" "leaked a host bitmap canary" 1)
                (warm-fault-rejected-p vmm elf-path disk report "dr0" "warm debug registers differ from checkpoint" 1)
                (warm-fault-rejected-p vmm elf-path disk report "tsc" "warm TSC did not rewind to checkpoint" 1)
+               (warm-fault-rejected-p vmm elf-path disk report "xsave" "warm XSAVE state differs from checkpoint" 1)
                (warm-fault-rejected-p vmm elf-path disk report "unknown" "unknown or repeated warm test fault" 2)))))))
 
 ;; Seed AlienFS, exercise the three positive CLI spellings, then run disk and replay fault controls.
@@ -1342,8 +1343,8 @@
 (def- user-bench-argv ((taskset str) (cpus str) (vmm str) (elf-path str) (disk str) (report str)) -> (list str)
   (list taskset "-c" cpus vmm "--kernel" elf-path "--disk" disk "--bench-user" "--json" report))
 
-;; A skipped/failed run may not overwrite an input, create a missing disk, or emit a report.
-;; Verify media and path protection guards (always) plus strict 12-15 affinity rejection (when not in fallback mode).
+;; Guard input files and reject strict benchmark mode with a nonreference affinity mask.
+;; Portable execution still exercises the strict rejection without leaving the inherited CPU set.
 (def- user-bench-guards-p
   ((work str) (taskset str) (vmm str) (elf-path str) (disk str) (report str) (seed str) (fallback bool))
   -> bool (!fs-ro !fs !io !exec)
@@ -1359,15 +1360,16 @@
                  (user-bench-argv taskset "12-15" vmm elf-path dk dst))))
          (a (sh/exec-timeout 10 nil (mk disk disk) ""))
          (b (sh/exec-timeout 10 nil (mk disk elf-path) ""))
-         (c-ok (if fallback
-                 (progn (print "[SKIP] user benchmark taskset affinity guard: CPUs 12-15 unavailable") t)
-                 (let ((c (sh/exec-timeout 10 nil (user-bench-argv taskset "12-14" vmm elf-path disk report) "")))
-                   (and (= (at c 0) 77) (s/contains (at c 2) "exact inherited CPU affinity")))))
+         (strict-argv (if fallback
+                        (list vmm "--kernel" elf-path "--disk" disk "--bench-user" "--json" report)
+                        (user-bench-argv taskset "12-14" vmm elf-path disk report)))
+         (c (sh/exec-timeout 10 nil strict-argv ""))
          (d (sh/exec-timeout 10 nil (mk missing report) ""))
          (e (sh/exec-timeout 10 nil (mk empty report) "")))
     (and (= (at a 0) 1) (s/contains (at a 2) "disk and JSON destination must be distinct")
          (= (at b 0) 1) (s/contains (at b 2) "kernel and JSON destination must be distinct")
-         c-ok (= (at d 0) 1) (= (at e 0) 1) (not (sh/exists-p report)) (not (sh/exists-p missing))
+         (= (at c 0) 77) (s/contains (at c 2) "exact inherited CPU affinity")
+         (= (at d 0) 1) (= (at e 0) 1) (not (sh/exists-p report)) (not (sh/exists-p missing))
          (equal "" (read-file empty)) (equal seed (read-file disk)) (equal before (read-file elf-path)))))
 
 ;; Run a pinned workload and verify the report and unchanged read-only media.
@@ -1390,7 +1392,7 @@
            (print-err (cat "FAIL: user benchmark" (vm-fail-detail (at res 0) (at res 1) (at res 2)))) "fail")
           (t (match (validate-user-bench (read-file report) cpus fallback)
                ((r/Err e) (print-err (cat "FAIL: " e)) "fail")
-               ((r/Ok _) (print (s/rstrip-nl (at res 1))) (if fallback "ok-skip" "ok")))))))))
+               ((r/Ok _) (print (s/rstrip-nl (at res 1))) "ok"))))))))
 
 ;; Check 12..15 on the reference host and verify explicit fallback reports elsewhere.
 (def- run-user-bench ((work str) (vmm str) (elf-path str)) -> str (!fs-ro !fs !io !exec)
@@ -1537,6 +1539,8 @@
                                 (fs-record 3 1 "b" "2" nil) (zero-bytes (* 124 512))))
          (hole-after-torn (cat (fs-disk-prefix) (fs-record 4 1 "ghost" "torn" t)
                                (fs-record 5 1 "after" "hole" nil) (zero-bytes (* 122 512))))
+         (hole-next-page (cat (fs-disk-prefix) (fs-record 4 1 "ghost" "torn" t) (zero-bytes (* 3 512))
+                              (fs-record 8 1 "after" "hole" nil) (zero-bytes (* 119 512))))
          (bad-op (fs-disk (fs-record 4 3 "badop" "x" nil)))
          (del-val (fs-disk (fs-record 4 2 "alpha" "nonzero" nil)))
          (del-miss (fs-disk (fs-record 4 2 "missing" "" nil)))
@@ -1562,6 +1566,7 @@
                    (cons "fs-put after ok" "fs-put ok\n") (cons "halt" "halt\n")) repaired))
          (fs-reject-image vmm elf-path disk script "AlienFS rejects hole after empty log slot" hole-after-empty)
          (fs-reject-image vmm elf-path disk script "AlienFS rejects hole after torn tail" hole-after-torn)
+         (fs-reject-image vmm elf-path disk script "AlienFS rejects a hole across read windows" hole-next-page)
          (fs-reject-image vmm elf-path disk script "AlienFS rejects valid-CRC unknown op" bad-op)
          (fs-reject-image vmm elf-path disk script "AlienFS rejects valid-CRC delete with value" del-val)
          (fs-reject-image vmm elf-path disk script "AlienFS rejects valid-CRC delete of absent key" del-miss)
@@ -1635,27 +1640,46 @@
         (if (fx= seen want) off (find-load-phdr-off buf phoff (fx+ i 1) n want (fx+ seen 1)))
         (find-load-phdr-off buf phoff (fx+ i 1) n want seen)))))
 
-;; Verify kvm_boot rejects malformed kernel ELF64 images (W+X, PA 0 alias, filesz > memsz, overlap).
+;; Construct a relocated PT_NOTE with exactly the supplied bytes, including any explicit padding.
+(def- patch-pvh-note ((raw str) (ph i64) (note str)) -> str
+  (cat (patch-bytes (patch-bytes raw (fx+ ph 8) (cat (bytes-u32 (len raw)) (zero-bytes 4)))
+         (fx+ ph 32) (cat (bytes-u32 (len note)) (zero-bytes 4)))
+       note))
+
+;; Find the PT_NOTE header to exercise the Xen parser without changing any executable bytes.
+(def- find-note-phdr-off ((buf str) (off i64) (left i64)) -> i64
+  (cond ((fx= left 0) -1)
+        ((fx= (u32-le buf off) 4) off)
+        (t (find-note-phdr-off buf (fx+ off 56) (fx- left 1)))))
+
+;; Verify kvm_boot rejects malformed kernel ELF64 segment and note metadata before execution.
 (def- check-vmm-elf-guards ((work str) (elf-path str) (vmm str)) -> bool (!fs-ro !fs !io !exec)
   (let* ((raw (read-file elf-path))
          (phoff (u32-le raw 32))
          (phnum (u16-le raw 56))
          (p0 (find-load-phdr-off raw phoff 0 phnum 0 0))
          (p1 (find-load-phdr-off raw phoff 0 phnum 1 0))
+         (pn (find-note-phdr-off raw phoff phnum))
          (disk (cat work "/elf-guard.img"))
          (scr (cat work "/elf-guard.script"))
          (_ (write-file disk (zero-bytes 65536)))
          (_ (write-file scr "halt\n")))
-    (if (or (fx< p0 0) (fx< p1 0))
-      (progn (print-err "FAIL: cannot locate first two PT_LOAD headers in kernel ELF") nil)
-      (let* ((wx (patch-bytes raw (fx+ p0 4) (bytes-u32 7)))
+    (if (or (fx< p0 0) (fx< p1 0) (fx< pn 0))
+      (progn (print-err "FAIL: cannot locate PT_LOAD and PT_NOTE headers in kernel ELF") nil)
+      (let* ((note-off (u32-le raw (fx+ pn 8)))
+             (note (sub raw note-off (fx+ note-off 20)))
+             (wide (patch-pvh-note raw pn (cat (patch-bytes note 4 (bytes-u32 8)) (zero-bytes 4))))
+             (unpadded (patch-pvh-note raw pn (cat note (zero-bytes 4) (bytes-u32 1) (zero-bytes 5))))
+             (wx (patch-bytes raw (fx+ p0 4) (bytes-u32 7)))
              (pa0 (patch-bytes (patch-bytes raw (fx+ p0 16) (zero-bytes 8)) (fx+ p0 24) (zero-bytes 8)))
              (fgt (patch-bytes raw (fx+ p0 40) (bytes-u32 1)))
              (ovl (patch-bytes raw p1 (sub raw p0 (fx+ p0 56))))
              (cases (list (vec "W+X PT_LOAD" wx "writable and executable")
                           (vec "PA 0 alias" pa0 "outside usable 8 MiB RAM")
                           (vec "filesz > memsz" fgt "filesz > memsz")
-                          (vec "overlapping PT_LOAD" ovl "overlapping ELF64 PT_LOAD"))))
+                          (vec "overlapping PT_LOAD" ovl "overlapping ELF64 PT_LOAD")
+                          (vec "wide PVH entry" wide "no valid Xen PVH")
+                          (vec "missing PT_NOTE padding" unpadded "no valid Xen PVH"))))
         (check-vmm-elf-cases work vmm disk scr cases 0)))))
 
 ;; Run each malformed kernel ELF case through kvm_boot and verify exit 1 with the expected stderr reason.
@@ -1673,6 +1697,66 @@
                           (str (at r 0)) " stderr=" (at r 2)))
           nil)))))
 
+;; Check standalone loader parity, input protection and the packed COM1 checkpoint boundary.
+(def- standalone-guards-p ((work str) (elf-path str)) -> bool (!fs-ro !io !exec)
+  (let ((cc (sh/which "cc")) (bench (cat work "/warm-kvm-guards")))
+    (if (null cc) (progn (print-err "FAIL: standalone warm guards require the boot build's cc") nil)
+      (let* ((build (sh/exec-timeout 30 nil
+                      (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-DALIENOS_TEST_WARM_FAULTS"
+                        "-I" "examples/alien_os/boot_x64" "bench/alien_os/warm_kvm/warm_kvm_bench.c" "-o" bench) ""))
+             (disk (cat work "/elf-guard.img"))
+             (probe (cat work "/boot_probe"))
+             (bad (cat work "/bad-kernel-0.elf"))
+             (report (cat work "/warm-kvm-guards.json"))
+             (args (list bench "--kernel" elf-path "--disk" disk "--baseline" probe "--json")))
+        (if (not (fx= (at build 0) 0)) (progn (print-err (at build 2)) nil)
+          (let* ((before (read-file disk))
+                 (alias (sh/exec-timeout 10 nil (append args (list disk)) ""))
+                 (invalid (sh/exec-timeout 10 nil
+                            (list bench "--kernel" bad "--disk" disk "--baseline" probe "--json" report) ""))
+                 (com1 (sh/exec-timeout 10 nil (list bench "--test-com1-checkpoint") "")))
+            (if (and (fx= (at alias 0) 1) (s/contains (at alias 2) "report path aliases")
+                     (fx= (at invalid 0) 1) (s/contains (at invalid 2) "writable and executable")
+                     (fx= (at com1 0) 0) (s/contains (at com1 2) "discard packed UART bytes")
+                     (equal before (read-file disk)) (not (sh/exists-p report)))
+              t
+              (progn (print-err (cat "FAIL: standalone warm benchmark guards: " (str (vec alias invalid com1)))) nil))))))))
+
+;; Inject a post-replay stall, requiring the expected transcript and no disk mutation.
+(def- fs-post-replay-stall-p ((work str) (vmm str) (elf-path str) (label str) (steps (list (pair str str))))
+  -> bool (!fs-ro !fs !io !exec)
+  (let* ((disk (cat work "/alienfs-stall-" label ".img"))
+         (seed (fs-disk ""))
+         (_ (write-file disk seed))
+         (res (exec-kvm vmm elf-path disk (cat work "/alienfs-stall-" label ".script")
+                (list "--test-stall-after-fs-replay") (pairs-to-script steps nil))))
+    (if (and (fx= (at res 0) 0) (equal (at res 1) (pairs-to-golden steps nil))
+             (s/contains (at res 2) "1 stalled request(s) reset") (equal (read-file disk) seed))
+      t
+      (progn (print-err (cat "FAIL: AlienFS post-replay " label ": " (str res))) nil))))
+
+;; Distinguish a stalled append from device loss after replay, keeping earlier values readable in both cases.
+(def- fs-stalled-write-p ((work str) (elf-path str)) -> bool (!fs-ro !fs !io !exec)
+  (let ((cc (sh/which "cc")) (vmm (cat work "/kvm_boot_fs_fault")))
+    (if (null cc) (progn (print-err "FAIL: filesystem fault control requires cc") nil)
+      (let ((build (sh/exec-timeout 30 nil
+                     (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-DALIENOS_TEST_WARM_FAULTS"
+                       "examples/alien_os/boot_x64/kvm_boot.c" "-o" vmm) "")))
+        (if (not (fx= (at build 0) 0)) (progn (print-err (at build 2)) nil)
+          (and (fs-post-replay-stall-p work vmm elf-path "append"
+                 (list (cons "fs-status" "fs ready\n")
+                       (cons "fs-put alpha not-durable" "error: filesystem status=-5\n")
+                       (cons "fs-status" "fs write-failed\n")
+                       (cons "fs-get alpha" "fs-get:\npersisted across reboot\n")
+                       (cons "fs-put other no-retry" "error: filesystem status=-5\n")
+                       (cons "halt" "halt\n")))
+               (fs-post-replay-stall-p work vmm elf-path "raw-write"
+                 (list (cons "fs-status" "fs ready\n")
+                       (cons "blk-write 0 not-durable" "error: virtio queue stopped\n")
+                       (cons "fs-status" "fs cached: device unavailable\n")
+                       (cons "fs-get alpha" "fs-get:\npersisted across reboot\n")
+                       (cons "halt" "halt\n")))))))))
+
 ;; Keep legacy 64 KiB raw-sector fixtures independent from the new dedicated superblock and log.
 (def- run-elf-fs-vms ((work str) (elf-path str) (vmm str)) -> bool (!fs-ro !fs !io !exec)
   (let* ((disk (cat work "/alienfs-disk.img"))
@@ -1680,6 +1764,7 @@
          (expected (fs-disk ""))
          (_ (write-file disk (zero-bytes 131072))))
     (and (check-vmm-elf-guards work elf-path vmm)
+         (standalone-guards-p work elf-path)
          (fs-boot vmm elf-path disk script "Ring-3 ELF and AlienFS" (fs-first-steps) expected)
          (fs-boot vmm elf-path disk script "AlienFS cold replay" (fs-read-steps nil) expected)
          (run-fs-recovery vmm elf-path disk script)
@@ -1687,7 +1772,8 @@
          (run-fs-corruption vmm elf-path (cat work "/alienfs-corrupt.img") script expected)
          (run-fs-torn-variants vmm elf-path (cat work "/alienfs-torn-var.img") script)
          (run-fs-durability-stress work elf-path vmm)
-         (run-fs-capacity work elf-path vmm))))
+         (run-fs-capacity work elf-path vmm)
+         (fs-stalled-write-p work elf-path))))
 
 ;; Boot the legacy VMs, verify their original assertions, then exercise the ELF and AlienFS image.
 (def- run-functional-vms ((work str) (elf-path str) (vmm str)) -> str (!fs-ro !fs !io !exec)
