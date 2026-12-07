@@ -810,12 +810,12 @@
                  (cons 'ok decoded))))))
         (cons 'err (cat "rt-download-bytes: malformed INLINE payload: " payload)))))
 
-  ;; Maps the blob before acknowledging it, then checks the mapping result and size.
+  ;; Reads the blob before acknowledging it, then checks the result and size.
   (def- map-download-blob ((sess RtSession) (blob-id str) (abs-path str) (nbytes i64)) -> (pair sym any) (!io !fs-ro !net !try)
-    (let* ((mm (xa-try (lambda () (mmap-file abs-path))))
+    (let* ((mm (xa-try (lambda () (read-file abs-path))))
            (_ack (rt-rpc sess (cat "BLOB_ACK " blob-id))))
       (if (not (eq (at mm 0) 'ok))
-        (cons 'err (cat "rt-download-bytes: mmap-file failed: " (str (at mm 1))))
+        (cons 'err (cat "rt-download-bytes: read-file failed: " (str (at mm 1))))
         (let ((data (at mm 1)))
           (if (not (fx= (len data) nbytes))
             (cons 'err (cat "rt-download-bytes: size mismatch: expected "

@@ -829,8 +829,12 @@ $(ML_RT_BUILD)/rt_metal_ops.o: $(ML_RT_DIR)/rt_metal_ops.m $(ML_RT_HEADERS) Make
 	$(CC) $(ML_RT_FLAGS) -fPIC -fobjc-arc -c $< -o $@
 endif
 
-.PHONY: ml-runtime test-ml-vulkan ptx-check
+.PHONY: ml-runtime test-ml-vulkan ptx-check alien-serve
 ml-runtime: $(ML_RT_BUILD)/alien-ml-rt $(ML_RT_BUILD)/libalien_ml_rt.so
+
+alien-serve: build/alien-serve
+build/alien-serve: tools/ml/alien_serve.aln lib/exp/ml/openai_server.aln build/alien
+	build/alien --acr -O2 --lib-dir lib --file tools/ml/alien_serve.aln --out-elf $@
 
 # Optional CUDA gate. Check shipped PTX images even when a generator is unavailable or drifts.
 ptx-check:
