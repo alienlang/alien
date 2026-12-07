@@ -7,7 +7,9 @@
 ;;; tt-to-dense multiplied a tiny first-core row into subnormals before renormalizing it. Round 80 adds the R79 cases:
 ;;; wide rows flushed by the dense row renormalization, wide slices flushed or overflowed in tt-dot, false overflow in
 ;;; the tt-scale fallback, wide cores flushed by the exponent spread, and a running row left too large in tt-eval and
-;;; tt-to-dense. Each check prints PASS or FAIL.
+;;; tt-to-dense. Round 82 adds the R81 cases: dots flushed or turned from overflow into 0.0 by the old two-GEMM gate
+;;; and lift, a cancelled wide-loop accumulator that flushed later terms, panels left unrenormalized before a wide
+;;; core in tt-to-dense, and false overflow against a slice parked at 2^1023. Each check prints PASS or FAIL.
 (import result :as r)
 (import macros :as m)
 (import exp.linalg_core :as l)
@@ -265,6 +267,91 @@
                              (e (tt/tt-eval x (i64-vec-from-list (list 0 0 0 0)) lim)) (dx (tt/tt-to-dense x lim)))
     (r/Ok (and (f64= e (p2 290)) (exact? (c/tensor-data dx) (fv (list (p2 290))))))))
 
+;; Dot of two trains of shape sh and ranks rs with the given cores.
+(def- dot2 ((sh (list i64)) (rs (list i64)) (xs (vec f64-vec)) (ys (vec f64-vec)) (lim c/TensorLimits)) -> (r/Result f64 str)
+  (m/let-result (r/Ok r/Err) ((x (train sh rs xs lim)) (y (train sh rs ys lim))) (tt/tt-dot x y lim)))
+
+;; True when a dot returned exactly want.
+(def- dot-is? ((d (r/Result f64 str)) (want f64)) -> bool (match d ((r/Ok v) (f64= v want)) ((r/Err _) nil)))
+
+;; True when a dot reported its true overflow.
+(def- dot-overflow? ((d (r/Result f64 str))) -> bool (match d ((r/Ok _) nil) ((r/Err e) (equal e "tt: dot overflow"))))
+
+;; 1.5 * 2^k, so products of two such lanes carry a mantissa of 2.25.
+(def- h15 ((k i64)) -> f64 (f64* 1.5 (p2 k)))
+
+;; Round 82 (R81 CRIT-1): balancing parks a slice spanning just over 1022 binades at 2^-1022 even when its peak is
+;; small, and the old dot ran its two-GEMM step whenever the cores' peak exponents summed to at most 660, so
+;; 2^-1022 * 2^-1022 flushed (2^-200 and 2^-1000 came out 0.0) and true overflows (2^1040) returned 0.0; its lift
+;; also shifted a wide environment down before the wide loop. The two-GEMM step now runs only on lanes inside
+;; [2^-300, 2^300) and the wide loop takes the environment unshifted.
+(def- dot-band ((lim c/TensorLimits)) -> (r/Result bool str)
+  (let* ((one (fv (list 1.0))) (w0 (fv (list (p2 -1000) 1.0 (p2 300) 0.0))) (z (list 1 2 1))
+         (xa (fv (list (p2 -500) (p2 523) 0.0))) (ya (fv (list (p2 -500) 0.0 (p2 523))))
+         (a (dot2 (list 3 1) (list 1 1 1) (vec xa (fv (list (p2 400)))) (vec ya (fv (list (p2 400)))) lim))
+         (b (dot2 (list 3 1) (list 1 1 1) (vec xa (fv (list (p2 1020)))) (vec ya (fv (list (p2 1020)))) lim))
+         (c (dot2 (list 1 3 1) (list 1 1 1 1) (vec one xa (fv (list (p2 400)))) (vec one ya (fv (list (p2 400)))) lim))
+         (d (dot2 (list 3 1) (list 1 1 1) (vec (fv (list (p2 -400) (p2 10) 0.0)) (fv (list (p2 300))))
+              (vec (fv (list (p2 -400) 0.0 (p2 650))) (fv (list (p2 300)))) lim))
+         (e (dot2 (list 2 2) z (vec w0 (fv (list (p2 400) 0.0 0.0 (p2 -1000)))) (vec w0 (fv (list 0.0 (p2 -1000) (p2 400) 0.0))) lim))
+         (f (dot2 (list 2 1) z (vec w0 (fv (list 1.0 0.0))) (vec w0 (fv (list 0.0 1.0))) lim))
+         (g (dot2 (list 1 2 1) (list 1 1 2 1) (vec one w0 (fv (list 1.0 0.0))) (vec one w0 (fv (list 0.0 1.0))) lim))
+         (h (dot2 (list 2 2) z (vec w0 (fv (list (p2 1020) 0.0 0.0 (p2 -1000))))
+              (vec w0 (fv (list 0.0 (p2 -1000) (p2 1020) 0.0))) lim))
+         (k (dot2 (list 2 1) z (vec w0 (fv (list (p2 1020) 0.0))) (vec w0 (fv (list 0.0 (p2 1020)))) lim)))
+    (r/Ok (and (dot-is? a (p2 -200)) (dot-overflow? b) (dot-is? c (p2 -200)) (dot-is? d (p2 -200)) (dot-is? e (p2 -200))
+            (dot-is? f (p2 -1000)) (dot-is? g (p2 -1000)) (dot-overflow? h) (dot-overflow? k)))))
+
+;; Round 82 (R81 CRIT-2): in the wide loop 2^800 - 2^800 cancelled to 0.0 but kept the accumulator at exponent 800, so
+;; the later 2^-600 term was shifted below the subnormals (0.0), and the same trains times 2^1700 (a true overflow)
+;; also returned 0.0. The accumulator now restarts after an exact cancellation and stays in [2^-16, 2^16).
+(def- dot-cancel ((lim c/TensorLimits)) -> (r/Result bool str)
+  (let* ((one (fv (list 1.0))) (n (p2 400))
+         (xa (fv (list n 0.0 0.0 0.0 (f64- 0.0 n) 0.0 0.0 0.0 (p2 -1000) 0.0)))
+         (ya (fv (list n 0.0 0.0 0.0 n 0.0 0.0 0.0 n (p2 -1000))))
+         (a (dot2 (list 1 10) (list 1 1 1) (vec one xa) (vec one ya) lim))
+         (b (dot2 (list 1 10 1) (list 1 1 1 1) (vec one xa (fv (list (p2 850)))) (vec one ya (fv (list (p2 850)))) lim)))
+    (r/Ok (and (dot-is? a (p2 -600)) (dot-overflow? b)))))
+
+;; Round 82 (R81 CRIT-3): tt-to-dense renormalized its panel only before a core whose peak reached 2^300, so the
+;; balanced core [2^-1022, 2^28] (from [2^-400, 2^650]) met the row 2^-100 as it was and the entry 2^-500 came out
+;; 0.0; a renormalized rank-two row [1, 2^-97] met such a core the same way and flushed 2^-672. A panel is now
+;; renormalized before any core with a lane outside [2^-300, 2^300), each row far enough that its products with that
+;; core stay normal.
+(def- dense-wide-core ((lim c/TensorLimits)) -> (r/Result bool str)
+  (m/let-result (r/Ok r/Err) ((x (train (list 2 2) (list 1 1 1) (vec (fv (list 1.0 (p2 -100))) (fv (list (p2 -400) (p2 650)))) lim))
+                             (y (train (list 3 2) (list 1 2 1)
+                                  (vec (fv (list (f64- 0.0 (p2 112)) (p2 -919) (f64- 0.0 (p2 72)) 0.0 (p2 -992) (p2 -904)))
+                                       (fv (list 0.0 (f64- 0.0 (p2 307)) (p2 247) (p2 246)))) lim))
+                             (a (dense-eval-exact? x (fv (list (p2 -400) (p2 650) (p2 -500) (p2 550))) 2 lim))
+                             (b (dense-eval-exact? y (fv (list (p2 -672) (f64+ (p2 419) (p2 -673)) 0.0 (p2 379) (p2 -657)
+                                                           (f64- (p2 -658) (p2 -685)))) 2 lim)))
+    (r/Ok (and a b))))
+
+;; Round 82 (R81 HIGH-1): a balanced slice spanning more than 2045 binades sits at peak 2^1023, and the old expansion
+;; and evaluation multiplied it by [1, 2) mantissas, so 2.25 * 2^850 (a slice spanning 2440 binades) and -2.25 * 2^224
+;; (2071 binades) came out as overflow errors. A row now moves down far enough that its products with such a slice
+;; stay finite.
+(def- slice-headroom ((lim c/TensorLimits)) -> (r/Result bool str)
+  (m/let-result (r/Ok r/Err) ((x (train (list 1 1) (list 1 2 1) (vec (fv (list (h15 700) (p2 -970))) (fv (list (h15 150) (p2 -620)))) lim))
+                             (y (train (list 2 1) (list 1 3 1)
+                                  (vec (fv (list 0.0 0.0 0.0 (f64- 0.0 (h15 25)) (f64- 0.0 (h15 -934)) (f64- 0.0 (h15 -1015))))
+                                       (fv (list (h15 199) 0.0 (h15 -832)))) lim))
+                             (a (dense-eval-exact? x (fv (list (f64* 2.25 (p2 850)))) 1 lim))
+                             (b (dense-eval-exact? y (fv (list 0.0 (f64* -2.25 (p2 224)))) 1 lim)))
+    (r/Ok (and a b))))
+
+;; Round 82 guard: a slice spanning more than 2097 binades keeps the lanes within 2097 binades of its peak, so
+;; [2^-203] x [0, 2^121, 2^-245] x [[2^620, 2^924, 2^-695], [2^-684, 2^-922, 2^-769], [2^-603, 2^-641, 2^-816]] (2187
+;; binades once the bond gauges apply) expands to [2^-766, 2^-1004, 2^-851], where a peak moved into [1, 2) would
+;; flush all three.
+(def- wide-slice-lanes ((lim c/TensorLimits)) -> (r/Result bool str)
+  (m/let-result (r/Ok r/Err) ((x (train (list 1 1 3) (list 1 1 3 1)
+                                   (vec (fv (list (p2 -203))) (fv (list 0.0 (p2 121) (p2 -245)))
+                                        (fv (list (p2 620) (p2 924) (p2 -695) (p2 -684) (p2 -922) (p2 -769) (p2 -603) (p2 -641) (p2 -816)))) lim))
+                             (dx (tt/tt-to-dense x lim)))
+    (r/Ok (exact? (c/tensor-data dx) (fv (list (p2 -766) (p2 -1004) (p2 -851)))))))
+
 ;; Runs every check; the marker requires all of them.
 (def main () -> str
   (let* ((lim (c/tensor-default-limits))
@@ -275,5 +362,7 @@
                 (check "TT-round-huge" (round-huge lim)) (check "TT-first-row" (first-row lim))
                 (check "TT-wide-rows" (wide-rows lim)) (check "TT-wide-dot-slices" (wide-dot-slices lim))
                 (check "TT-scale-fallback" (scale-fallback lim)) (check "TT-spread-floor" (spread-floor lim))
-                (check "TT-eval-renorm" (eval-renorm lim)))))
+                (check "TT-eval-renorm" (eval-renorm lim)) (check "TT-dot-band" (dot-band lim))
+                (check "TT-dot-cancel" (dot-cancel lim)) (check "TT-dense-wide-core" (dense-wide-core lim))
+                (check "TT-slice-headroom" (slice-headroom lim)) (check "TT-wide-slice-lanes" (wide-slice-lanes lim)))))
     (cat "TENSOR_R78" out (if (fx< (string-find out "FAIL" 0) 0) " ALL_TESTS_PASSED" ""))))
