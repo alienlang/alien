@@ -4,7 +4,10 @@
 ;;; path whenever the panel's overall peak was in range, so a 1e-270 or subnormal column beside an in-range one lost its
 ;;; reflector; a CP warm start with factors near 1e85 overflowed or flushed the first Gram products; tt-scale accepted a
 ;;; leading core whose small lanes underflowed; tt-round could not restore a representable near-overflow train; and
-;;; tt-to-dense multiplied a tiny first-core row into subnormals before renormalizing it. Each check prints PASS or FAIL.
+;;; tt-to-dense multiplied a tiny first-core row into subnormals before renormalizing it. Round 80 adds the R79 cases:
+;;; wide rows flushed by the dense row renormalization, wide slices flushed or overflowed in tt-dot, false overflow in
+;;; the tt-scale fallback, wide cores flushed by the exponent spread, and a running row left too large in tt-eval and
+;;; tt-to-dense. Each check prints PASS or FAIL.
 (import result :as r)
 (import macros :as m)
 (import exp.linalg_core :as l)
@@ -192,6 +195,76 @@
         (r/Ok (and (f64= (at (c/tensor-data dx) 0) f) (f64= (at (c/tensor-data dx) 1) (f64* 3.0e-308 f))
                 (f64= (at (c/tensor-data dy) 1) 9.999847412109375e-309)))))))
 
+;; Exact power of two 2^k.
+(def- p2 ((k i64)) -> f64 (c/tensor-shift 1.0 k))
+
+;; Lane-for-lane exact equality of two buffers.
+(def- exact? ((a f64-vec) (b f64-vec)) -> bool
+  (and (fx= (len a) (len b)) (f64= (lanes-rel a b 0 0.0) 0.0)))
+
+;; True when the dense expansion equals want lane for lane and every lane matches tt-eval of its coordinate.
+(def- dense-eval-exact? ((x tt/TT) (want f64-vec) (w i64) (lim c/TensorLimits)) -> (r/Result bool str)
+  (m/let-result (r/Ok r/Err) ((dx (tt/tt-to-dense x lim)) (ev (eval-all x want 0 w 0.0 lim)))
+    (r/Ok (and (exact? (c/tensor-data dx) want) (f64= ev 0.0)))))
+
+;; Round 80 (R79 CRIT-1): balanced core 0 rows [2^-1022, 2^478] and [2^78, 2^-1022] span 1500 and 1100 binades; the
+;; old row renormalization divided each by its peak and flushed the 2^-1022 lane (dense [0, 2^700] and
+;; [2^-450, 2^700] instead of [2^-400, 2^700] and [2^-400 + 2^-450, 2^700]).
+(def- wide-rows ((lim c/TensorLimits)) -> (r/Result bool str)
+  (let ((g0 (fv (list (p2 -1000) (p2 500) (p2 100) (p2 -1000)))))
+    (m/let-result (r/Ok r/Err) ((x (train (list 2 1) (list 1 2 1) (vec g0 (fv (list (p2 600) 0.0))) lim))
+                               (y (train (list 2 1) (list 1 2 1) (vec g0 (fv (list (p2 600) (p2 -950)))) lim))
+                               (a (dense-eval-exact? x (fv (list (p2 -400) (p2 700))) 1 lim))
+                               (b (dense-eval-exact? y (fv (list (f64+ (p2 -400) (p2 -450)) (p2 700))) 1 lim)))
+      (r/Ok (and a b)))))
+
+;; Dot of two trains with unit physical dimension n and the given core lanes.
+(def- dot-of ((sh (list i64)) (xa f64-vec) (xb f64-vec) (ya f64-vec) (yb f64-vec) (lim c/TensorLimits)) -> (r/Result f64 str)
+  (m/let-result (r/Ok r/Err) ((x (train sh (list 1 1 1) (vec xa xb) lim)) (y (train sh (list 1 1 1) (vec ya yb) lim)))
+    (tt/tt-dot x y lim)))
+
+;; Round 80 (R79 CRIT-2): slices of 1600, 1550 and 1900 binades gave peak sums above 960, so the old environment lift
+;; went negative and flushed y's 2^-1022 lanes (2^-350 came out 0, the mirrored dots half their value), and a wide
+;; first core overflowed the whole-mode product (2^1000 came out as an overflow Err). Slices now contract one by one.
+(def- wide-dot-slices ((lim c/TensorLimits)) -> (r/Result bool str)
+  (let ((one (fv (list 1.0))))
+    (m/let-result (r/Ok r/Err) ((b (dot-of (list 1 3) one (fv (list (p2 -1000) (p2 600) 0.0)) one (fv (list 0.0 (p2 -950) (p2 600))) lim))
+                               (a (dot-of (list 1 2) one (fv (list (p2 -1000) (p2 550))) one (fv (list (p2 550) (p2 -1000))) lim))
+                               (d (dot-of (list 1 2) one (fv (list (p2 -1000) (p2 900))) one (fv (list (p2 900) (p2 -1000))) lim))
+                               (c (dot-of (list 2 1) (fv (list (p2 -1000) (p2 900))) one (fv (list (p2 -1000) (p2 900))) (fv (list (p2 -800))) lim)))
+      (r/Ok (and (f64= b (p2 -350)) (f64= (f64/ a (p2 -449)) 1.0) (f64= (f64/ d (p2 -99)) 1.0) (f64= c (p2 1000)))))))
+
+;; Round 80 (R79 HIGH-1): when the scaled leading core lost a lane, the fallback multiplied 1.5e308 by the factor's
+;; mantissa in [1, 2) before spreading its exponent and reported a false overflow. A one-core train now returns its
+;; correctly rounded products, and a leading core with peak at or above 2^1022 takes a mantissa in [0.5, 1).
+(def- scale-fallback ((lim c/TensorLimits)) -> (r/Result bool str)
+  (let ((s 1.5e-100) (h (f64* 1.5e308 1.5e-100)))
+    (m/let-result (r/Ok r/Err) ((x (train (list 2) (list 1 1) (vec (fv (list 1.5e308 1.0e-208))) lim))
+                               (y (train (list 2) (list 1 1) (vec (fv (list 1.5e308 1.0e-250))) lim))
+                               (z (train (list 2 1) (list 1 1 1) (vec (fv (list 1.5e308 (p2 -1070))) (fv (list 1.0))) lim))
+                               (sx (tt/tt-scale x s lim)) (sy (tt/tt-scale y s lim)) (sz (tt/tt-scale z s lim))
+                               (dx (tt/tt-to-dense sx lim)) (a (dense-close? sy (fv (list h 0.0)) 0.0 lim))
+                               (b (dense-close? sz (fv (list h 0.0)) 0.0 lim)))
+      (let ((v (c/tensor-data dx)))
+        (r/Ok (and a b (f64= h 2.25e208) (f64= (at v 0) 2.25e208) (f64= (at v 1) (f64* 1.0e-208 s))
+                (f64< (rel (at v 1) 1.5e-308) 1.0e-15)))))))
+
+;; Round 80 (R79 HIGH-2): [2^800] x [2^-1000, 2^500] x [2^-1000] times 2^300 is [2^-900, 2^600], both normal, but the
+;; old exponent spread moved the balanced wide core [2^-1022, 2^478] down by 2^-278 and flushed 2^-900 to 0.
+(def- spread-floor ((lim c/TensorLimits)) -> (r/Result bool str)
+  (m/let-result (r/Ok r/Err) ((x (train (list 1 2 1) (list 1 1 1 1) (vec (fv (list (p2 800))) (fv (list (p2 -1000) (p2 500))) (fv (list (p2 -1000)))) lim))
+                             (s (tt/tt-scale x (p2 300) lim)) (dx (tt/tt-to-dense s lim)))
+    (r/Ok (exact? (c/tensor-data dx) (fv (list (p2 -900) (p2 600)))))))
+
+;; Round 80 (R79 MED-1): the running row [2^268, 1] sat inside the old 2^-300..2^300 band and overflowed against the
+;; balanced core [2^822, 2^-1022] (overflow Err from tt-eval and tt-to-dense for the entry 2^290).
+(def- eval-renorm ((lim c/TensorLimits)) -> (r/Result bool str)
+  (m/let-result (r/Ok r/Err) ((x (train (list 1 1 1 1) (list 1 2 2 1 1)
+                                   (vec (fv (list 1.0 1.0)) (fv (list (p2 -1000) 0.0 (p2 290) 1.0)) (fv (list (p2 800) (p2 -1022)))
+                                        (fv (list (p2 -800)))) lim))
+                             (e (tt/tt-eval x (i64-vec-from-list (list 0 0 0 0)) lim)) (dx (tt/tt-to-dense x lim)))
+    (r/Ok (and (f64= e (p2 290)) (exact? (c/tensor-data dx) (fv (list (p2 290))))))))
+
 ;; Runs every check; the marker requires all of them.
 (def main () -> str
   (let* ((lim (c/tensor-default-limits))
@@ -199,5 +272,8 @@
                 (check "TT-wide-dot" (wide-dot lim)) (check "TT-extreme-slice" (extreme-slice lim))
                 (check "TT-prefix-headroom" (prefix-headroom lim)) (check "QR-mixed-columns" (qr-mixed))
                 (check "CP-warm-band" (cp-warm-band lim)) (check "TT-scale-lanes" (scale-lanes lim))
-                (check "TT-round-huge" (round-huge lim)) (check "TT-first-row" (first-row lim)))))
+                (check "TT-round-huge" (round-huge lim)) (check "TT-first-row" (first-row lim))
+                (check "TT-wide-rows" (wide-rows lim)) (check "TT-wide-dot-slices" (wide-dot-slices lim))
+                (check "TT-scale-fallback" (scale-fallback lim)) (check "TT-spread-floor" (spread-floor lim))
+                (check "TT-eval-renorm" (eval-renorm lim)))))
     (cat "TENSOR_R78" out (if (fx< (string-find out "FAIL" 0) 0) " ALL_TESTS_PASSED" ""))))
