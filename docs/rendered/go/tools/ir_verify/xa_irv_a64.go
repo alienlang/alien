@@ -5011,23 +5011,24 @@ func xavA64VerifySLispRt(comp string, sPath string, td string, tag string, rtTbl
 func xavA64RunFileMode(cfg XaiCfgMap, td string, t0 any) int64 {
 	comp := alGet(cfg, "compiler")
 	lp := alGet(cfg, "file")
+	lbl := xavFileLabel(cfg)
 	if (!alTruthy(xavFileExistsP(lp))) {
 		return xavFinish(td, t0, nil, alCat("source file not found: ", lp))
 	} else {
 		rtTbls := xavMakeRtTablesOpts(alGet(cfg, "strict-unpriv"))
 		ok1, m1, af1, mf1, mi1 := xavA64VerifyLispRt(comp, lp, td, "file_a64_o1", nil, rtTbls)
 		if (ok1 == nil) {
-			return xavFinish(td, t0, nil, alCat(lp, " (AArch64 -O1): ", m1))
+			return xavFinish(td, t0, nil, alCat(lbl, " (AArch64 -O1): ", m1))
 		} else {
 			ok2, m2, af2, mf2, mi2 := xavA64VerifyLispRt(comp, lp, td, "file_a64_o2", true, rtTbls)
 			if (ok2 == nil) {
-				return xavFinish(td, t0, nil, alCat(lp, " (AArch64 -O2): ", m2))
+				return xavFinish(td, t0, nil, alCat(lbl, " (AArch64 -O2): ", m2))
 			} else {
 				return xavFinish(
 					td,
 					t0,
 					true,
-					alCat("file=", lp, " a64-o1(air_fns=", alStr(af1), ",mir_fns=", alStr(mf1), ",mir_insts=", alStr(mi1), ")", " a64-o2(air_fns=", alStr(af2), ",mir_fns=", alStr(mf2), ",mir_insts=", alStr(mi2), ")"),
+					alCat("file=", lbl, " a64-o1(air_fns=", alStr(af1), ",mir_fns=", alStr(mf1), ",mir_insts=", alStr(mi1), ")", " a64-o2(air_fns=", alStr(af2), ",mir_fns=", alStr(mf2), ",mir_insts=", alStr(mi2), ")"),
 				)
 			}
 		}
