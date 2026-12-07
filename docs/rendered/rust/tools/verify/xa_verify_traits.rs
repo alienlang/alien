@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 230 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 231 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4021,6 +4021,11 @@ pub fn xan_t9c_rmap_sops(keys: Val, sops: Val, rmap: Val) -> Val {
 
 /// Prepare & audit parsed AST forms -> (cons t (vec smap dmap vmap defuns fnmap laws tsigs cg sopmap recursion tmap norm-amap allowed effects)) | (cons nil err)
 pub fn xan_prepare_forms(raw_forms0: Val) -> Val {
+    xan_let_ok(rf(xan_t21_refine_desugar(raw_forms0))(), xan_prepare_forms_1(rf))
+}
+
+/// Prepare & audit forms after the Wave-T21 refinement front end (see `xan-prepare-forms`).
+pub fn xan_prepare_forms_1(raw_forms0: Val) -> Val {
     let struct_forms = xan_norm_struct_forms(raw_forms0, None);
     xan_let_ok(
         t18f(xan_t18a_desugar(struct_forms))(
@@ -4033,7 +4038,14 @@ pub fn xan_prepare_forms(raw_forms0: Val) -> Val {
             ),
             flat(xan_flatten_modules(nforms)),
             threaded(xan_expand_thread_forms(flat)),
-            t18bf(xan_t18b_desugar(threaded)),
+            t21f(
+                if al_truthy(&(xat21_has_dyn_p(vec![threaded]))) {
+                    xan_t21_dyn_desugar(threaded, nforms, xan_t18b_compute_reach(threaded))
+                } else {
+                    cons(true, threaded)
+                }
+            ),
+            t18bf(xan_t18b_desugar(t21f)),
             t15f(xan_t15_desugar(t18bf)),
             forms(xan_t9c_desugar(t15f)),
             tav(xan_collect_type_arities(forms, HashMap::new(), HashMap::new(), None, HashMap::new())),

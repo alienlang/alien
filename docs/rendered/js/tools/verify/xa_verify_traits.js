@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 230 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 231 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4105,13 +4105,25 @@ function xanT9cRmapSops(keys, sops, rmap) {
 
 /** Prepare & audit parsed AST forms -> (cons t (vec smap dmap vmap defuns fnmap laws tsigs cg sopmap recursion tmap norm-amap allowed effects)) | (cons nil err) */
 function xanPrepareForms(rawForms0) {
+  return xanLetOk(rf(xanT21RefineDesugar(rawForms0))(), xanPrepareForms1(rf));
+}
+
+/** Prepare & audit forms after the Wave-T21 refinement front end (see `xan-prepare-forms`). */
+function xanPrepareForms1(rawForms0) {
   const structForms = xanNormStructForms(rawForms0, null);
   return xanLetOk(
     t18f(xanT18aDesugar(structForms))(
       nforms((al_truthy(xanMnormNeededP(t18f, null)) ? xanMnormEval(t18f, null) : cons(true, t18f))),
       flat(xanFlattenModules(nforms)),
       threaded(xanExpandThreadForms(flat)),
-      t18bf(xanT18bDesugar(threaded)),
+      t21f(
+        (
+          al_truthy(xat21HasDynP([threaded]))
+            ? xanT21DynDesugar(threaded, nforms, xanT18bComputeReach(threaded))
+            : cons(true, threaded)
+        )
+      ),
+      t18bf(xanT18bDesugar(t21f)),
       t15f(xanT15Desugar(t18bf)),
       forms(xanT9cDesugar(t15f)),
       tav(xanCollectTypeArities(forms, new Map(), new Map(), null, new Map())),

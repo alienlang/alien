@@ -2211,6 +2211,8 @@ def xal_mod_rw_type_eval(texpr, tpset, env, kstk):
                 return xal_mod_rw_type_cont(cons(True, texpr), tpset, env, kstk)
             else:
                 return xal_mod_rw_type_cont(xal_mod_rw_sym(texpr, tpset, True, env), tpset, env, kstk)
+    elif al_truthy(xal_t21_dyn_type_p(texpr)):
+        return xal_mod_rw_type_cont(xal_t21_rw_dyn_type(texpr, tpset, env), tpset, env, kstk)
     elif (pairp(texpr) and al_truthy(xal_proper_list_p(texpr))):
         return xal_mod_rw_type_list(texpr, tpset, env, kstk)
     else:
@@ -2521,7 +2523,7 @@ def xal_mod_rw_expr_eval(expr, lex, env, kstk):
                     return xal_mod_rw_expr_eval(head(args), lex, env, cons([6, hd, tail(args), lex], kstk))
             elif (al_equal(hn, "pack-dyn") and al_num_eq(xal_proper_list_len(args), 2)):
                 return xal_let_ok(
-                    (sp(xal_mod_rw_type(head(args), None, env)))(),
+                    (sp(xal_t21_rw_dyn_spec(head(args), None, env)))(),
                     xal_mod_rw_expr_list(tail(args), lex, env, cons([1, [hd, sp]], kstk))
                 )
             elif (al_equal(hn, "if") or

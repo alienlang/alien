@@ -1245,27 +1245,11 @@ export function xanT12SplitRefine(an: unknown, tps: unknown, ty: unknown, tmap: 
 
 /**
  * Name the first symbol a predicate list uses as a VALUE (an argument position, never a call head, never inside
- * quoted data) other than its own binder. Such a name would mean different things at different use sites, so a
- * refinement carrying one is refused rather than silently captured.
+ * quoted data) other than its own binder or a name a predicate `let` binds (Wave-T21 Section 5.5, scope-aware via
+ * the shared core). Such a name would mean different things at different use sites, so it is refused.
  */
 export function xanT12PredFreeBad(stk: unknown, binder: unknown): unknown {
-  if ((stk === null)) {
-    return null;
-  } else {
-    const e = head(stk);
-    const rem = tail(stk);
-    if ((pairp(e) && al_truthy(xanProperListP(e)) && al_eq(head(e), sym("quote")))) {
-      return xanT12PredFreeBad(rem, binder);
-    } else if (pairp(e)) {
-      return xanT12PredFreeBad(xanAppendFast(tail(e), rem), binder);
-    } else if ((!symbolp(e))) {
-      return xanT12PredFreeBad(rem, binder);
-    } else if (((e === null) || al_eq(e, true) || al_eq(e, binder))) {
-      return xanT12PredFreeBad(rem, binder);
-    } else {
-      return e;
-    }
-  }
+  return xanT21PredFree(stk, binder);
 }
 
 /**
