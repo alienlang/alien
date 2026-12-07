@@ -40,20 +40,53 @@
   ;; Rejects NaN, infinity and nonpositive proposal steps before starting work.
   (def- step? ((eps f64)) -> bool (and (fin-p eps) (f64> eps 0.0)))
 
+  ;; The SplitMix64 stream of prop on the unboxed 32-bit halves (h, l) of its 64-bit state, with no allocation:
+  ;; the fixnum product of two halves wraps modulo 2^61, which keeps its low 32 bits, and fxmulhi supplies bits 60..63,
+  ;; so every half below equals the prop mul32-lo/mul32-hi/add64/xor-shr value it replaces.
+  ;; Low 32 bits of the product of two 32-bit halves.
+  (defmacro mullo (x y) `(fxand (fx* ,x ,y) 4294967295))
+  ;; High 32 bits of the exact (below 2^64) product of two 32-bit halves.
+  (defmacro mulhi (x y) `(fx+ (fxshl (fxmulhi ,x ,y) 28) (fxshr (fxand (fx* ,x ,y) 1152921504606846975) 32)))
+  ;; Binds (nh, nl) to rng/rng-next of the state (h, l): one golden-gamma step modulo 2^64.
+  (defmacro sm-next (h l nh nl &rest body)
+    `(let* ((lo# (fx+ ,l 2135587861)) (,nh (fxand (fx+ (fx+ ,h 2654435769) (fxshr lo# 32)) 4294967295))
+            (,nl (fxand lo# 4294967295)))
+       ,@body))
+  ;; Binds (rh, rl) to h:l xor (h:l >> k) for 0 < k < 32, given mask = 2^k - 1 (the low k bits of h move into l).
+  (defmacro xsr (h l k mask rh rl &rest body)
+    `(let* ((,rh (fxxor ,h (fxshr ,h ,k))) (,rl (fxxor ,l (fxor (fxshr ,l ,k) (fxshl (fxand ,h ,mask) ,(- 32 k))))))
+       ,@body))
+  ;; Binds (rh, rl) to h:l times the 64-bit constant bh:bl modulo 2^64.
+  (defmacro m64 (h l bh bl rh rl &rest body)
+    `(let* ((,rh (fxand (fx+ (fx+ (mulhi ,l ,bl) (mullo ,h ,bl)) (mullo ,l ,bh)) 4294967295)) (,rl (mullo ,l ,bl)))
+       ,@body))
+  ;; 1 - rng/rng-unit-f64 of the state before the stepped state (h, l): the Stafford mix 13 output's top 53 bits over
+  ;; 2^53, reflected into (0,1] so it is safe for logarithms.
+  (defmacro sm-unit (h l)
+    `(xsr ,h ,l 30 1073741823 a# b# (m64 a# b# 3210233709 484763065 c# d# (xsr c# d# 27 134217727 e# f#
+       (m64 e# f# 2496678331 321982955 g# k# (xsr g# k# 31 2147483647 x# y#
+         (f64- 1.0 (f64/ (f64 (fxor (fxshl x# 21) (fxshr y# 11))) 9007199254740992.0))))))))
+
   ;; Reflects the half-open SplitMix uniform into (0,1], safe for logarithms.
   (def- unit ((seed rng/PropRng)) -> f64
-    (f64- 1.0 (rng/rng-unit-f64 seed)))
+    (sm-next (rng/proprng-hi seed) (rng/proprng-lo seed) h l (sm-unit h l)))
+
+  ;; rng/rng-next of a boxed state.
+  (def- next-state ((h i64) (l i64)) -> rng/PropRng (sm-next h l nh nl (rng/make-proprng nh nl)))
 
   ;; Immutable normals! wrapper returning a pair for random-walk MH.
   (def- normals-pair ((seed rng/PropRng) (n i64)) -> (pair f64-vec rng/PropRng)
-    (normals-pair-loop seed 0 n (f64-vec-make n 0.0)))
+    (normals-pair-loop (rng/proprng-hi seed) (rng/proprng-lo seed) 0 n (f64-vec-make n 0.0)))
 
-  ;; Builds immutable normal draw vector for MH proposals without extra allocations.
-  (def- normals-pair-loop ((seed rng/PropRng) (i i64) (n i64) (out !f64-vec)) -> (pair f64-vec rng/PropRng)
-    (if (fx= i n) (cons out seed)
-      (let* ((s (rng/rng-next seed)) (radius (f64sqrt (f64* -2.0 (m/log (unit seed)))))
-             (angle (f64* 6.283185307179586 (unit s))) (z (f64* radius (m/cos angle))))
-        (normals-pair-loop (rng/rng-next s) (fx+ i 1) n (f64-vec-set out i z)))))
+  ;; Builds immutable normal draw vector for MH proposals without extra allocations: lane i is the Box-Muller cosine of
+  ;; the uniforms of the states one and two steps ahead, and the stream moves on two steps.
+  (def- normals-pair-loop ((h i64) (l i64) (i i64) (n i64) (out !f64-vec)) -> (pair f64-vec rng/PropRng)
+    (if (fx>= i n) (cons out (rng/make-proprng h l))
+      (sm-next h l sh sl
+        (sm-next sh sl th tl
+          (let* ((radius (f64sqrt (f64* -2.0 (m/log (sm-unit sh sl))))) (angle (f64* 6.283185307179586 (sm-unit th tl)))
+                 (z (f64* radius (m/cos angle))))
+            (normals-pair-loop th tl (fx+ i 1) n (f64-vec-set out i z)))))))
 
   ;; Computes x + eps*d into fresh vector out (6 params -> unboxed eps).
   (def- step-vector! ((x f64-vec) (d f64-vec) (eps f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
@@ -65,12 +98,18 @@
   (def- step-vector ((x f64-vec) (d f64-vec) (eps f64) (n i64)) -> f64-vec
     (step-vector! x d eps 0 n (f64-vec-make n 0.0)))
 
-  ;; Checks finiteness of an f64-vec with zero cross-module overhead.
-  (def- all-finite? ((v f64-vec) (i i64) (n i64)) -> bool
-    (or (fx= i n) (and (fin-p (f64-vec-ref v i)) (all-finite? v (fx+ i 1) n))))
+  ;; Checks finiteness of an f64-vec with zero cross-module overhead, four lanes per step: x - x is 0.0 for a finite
+  ;; lane and NaN otherwise, and NaN survives the sum, so one comparison decides each group exactly.
+  (def- all-finite? ((v &f64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let ((a (f64-vec-ref v i)) (b (f64-vec-ref v (fx+ i 1))) (c (f64-vec-ref v (fx+ i 2))) (d (f64-vec-ref v (fx+ i 3))))
+         (if (f64= (f64+ (f64+ (f64- a a) (f64- b b)) (f64+ (f64- c c) (f64- d d))) 0.0) (all-finite? v (fx+ i 4) n) nil)))
+      ((fx>= i n) t)
+      (t (if (fin-p (f64-vec-ref v i)) (all-finite? v (fx+ i 1) n) nil))))
 
   ;; Sums kinetic energy with the same left-to-right operation order on all targets (4-way unrolled).
-  (def- kinetic ((v f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  (def- kinetic ((v &f64-vec) (i i64) (n i64) (acc f64)) -> f64
     (cond
       ((fx<= (fx+ i 4) n)
        (let* ((x0 (f64-vec-ref v i)) (x1 (f64-vec-ref v (fx+ i 1)))
@@ -113,11 +152,13 @@
       (t
        (leapfrog-drift! target cur next (point-q next) eps ke0 0 n (fx- left 1) rnd v (f64-vec-make n 0.0)))))
 
-  ;; Evaluates target at immutable drifted position q while preserving unique momentum buffer v.
+  ;; Evaluates target at immutable drifted position q while preserving unique momentum buffer v. A nonfinite gradient
+  ;; lane needs no scan here: the kick that follows adds keps (finite, positive) times it to a finite momentum lane, so
+  ;; that lane turns nonfinite and the kick returns the same divergent move.
   (def- leapfrog-eval! ((target Target) (cur Point) (eps f64) (ke0 f64) (n i64) (left i64)
                         (rnd rng/PropRng) (v !f64-vec) (q f64-vec)) -> Move
     (let ((ev (funcall target q)))
-      (if (and (fin-p (car ev)) (fx= n (f64-vec-len (cdr ev))) (all-finite? (cdr ev) 0 n))
+      (if (and (fin-p (car ev)) (fx= n (f64-vec-len (cdr ev))))
         (let* ((next (make-Point q (car ev) (cdr ev)))
                (keps (if (fx= left 1) (f64* 0.5 eps) eps)))
           (leapfrog-kick! target cur next (cdr ev) keps eps ke0 0 n left rnd v))
@@ -133,24 +174,39 @@
           (make-Move cur (p/log-zero) nil t)))
       (leapfrog-eval! target cur eps ke0 n left rnd v q)))
 
-  ;; Fills momentum v0 in place, accumulates initial kinetic energy ke0, applies initial half-kick,
-  ;; and preserves exact 2*n+1 RNG consumption even when a half-kick coordinate diverges.
-  (def- hmc-draw! ((target Target) (cur Point) (grad f64-vec) (eps f64) (heps f64) (n i64) (leaps i64)
-                   (seed rng/PropRng) (i i64) (ke0 f64) (ok bool) (v !f64-vec)) -> (pair Move rng/PropRng)
-    (if (fx< i n)
-      (let* ((s (rng/rng-next seed)) (radius (f64sqrt (f64* -2.0 (m/log (unit seed)))))
-             (angle (f64* 6.283185307179586 (unit s))) (z (f64* radius (m/cos angle)))
-             (nke (f64+ ke0 (f64* (f64* 0.5 z) z)))
-             (vh (f64+ z (f64* heps (f64-vec-ref grad i)))))
-        (hmc-draw! target cur grad eps heps n leaps (rng/rng-next s) (fx+ i 1) nke (and ok (fin-p vh))
-          (f64-vec-set v i vh)))
-      (cons (if ok (leapfrog-drift! target cur cur (point-q cur) eps ke0 0 n leaps seed v (f64-vec-make n 0.0))
-              (make-Move cur (p/log-zero) nil t))
-        (rng/rng-next seed))))
+  ;; Fills v with the momentum normals from the raw stream halves (h, l): lane i is the Box-Muller cosine of the
+  ;; uniforms of the states 2i+1 and 2i+2 steps ahead, exactly the draws the transition consumes.
+  (def- normals! ((h i64) (l i64) (i i64) (n i64) (v !f64-vec)) -> !f64-vec
+    (if (fx>= i n) v
+      (sm-next h l sh sl
+        (sm-next sh sl th tl
+          (let ((radius (f64sqrt (f64* -2.0 (m/log (sm-unit sh sl))))) (angle (f64* 6.283185307179586 (sm-unit th tl))))
+            (normals! th tl (fx+ i 1) n (f64-vec-set v i (f64* radius (m/cos angle)))))))))
 
-  ;; Refreshes momentum, integrates in place, and applies a Hamiltonian Metropolis correction.
+  ;; Applies the initial half-kick v_i = z_i + heps * grad_i in place.
+  (def- half-kick! ((grad f64-vec) (heps f64) (i i64) (n i64) (v !f64-vec)) -> !f64-vec
+    (if (fx>= i n) v
+      (half-kick! grad heps (fx+ i 1) n (f64-vec-set v i (f64+ (f64-vec-ref v i) (f64* heps (f64-vec-ref grad i)))))))
+
+  ;; Binds (nh, nl) to the state k golden-gamma steps after (h, l) for 0 <= k < 2^32: k * gamma modulo 2^64 is the
+  ;; 32-bit product (0:k) * gamma, so the state equals k successive rng/rng-next calls.
+  (defmacro sm-skip (h l k nh nl &rest body)
+    `(let* ((k# ,k) (gl# (mullo k# 2135587861)) (gh# (fxand (fx+ (mulhi k# 2135587861) (mullo k# 2654435769)) 4294967295))
+            (lo# (fx+ ,l gl#)) (,nh (fxand (fx+ (fx+ ,h gh#) (fxshr lo# 32)) 4294967295)) (,nl (fxand lo# 4294967295)))
+       ,@body))
+
+  ;; Refreshes momentum, integrates in place, and applies a Hamiltonian Metropolis correction. The normals, their
+  ;; kinetic energy (the same lane-order sum), the half-kick and its finiteness are separate tight passes, and the
+  ;; stream resumes 2n steps on, so the draws, energies and the exact 2*n+1 RNG consumption are unchanged even when a
+  ;; half-kick coordinate diverges.
   (def- hmc-move ((target Target) (cur Point) (eps f64) (n i64) (leaps i64) (seed rng/PropRng)) -> (pair Move rng/PropRng)
-    (hmc-draw! target cur (point-grad cur) eps (f64* 0.5 eps) n leaps seed 0 0.0 t (f64-vec-make n 0.0)))
+    (let* ((h0 (rng/proprng-hi seed)) (l0 (rng/proprng-lo seed)) ((z !f64-vec) (normals! h0 l0 0 n (f64-vec-make n 0.0)))
+           (ke0 (kinetic z 0 n 0.0)) ((v !f64-vec) (half-kick! (point-grad cur) (f64* 0.5 eps) 0 n z)))
+      (sm-skip h0 l0 (fx* 2 n) h l
+        (cons (if (all-finite? v 0 n)
+                (leapfrog-drift! target cur cur (point-q cur) eps ke0 0 n leaps (rng/make-proprng h l) v (f64-vec-make n 0.0))
+                (make-Move cur (p/log-zero) nil t))
+          (next-state h l)))))
 
   ;; Proposes a symmetric Gaussian random walk without requiring any gradient.
   (def- mh-move ((density Density) (cur Point) (eps f64) (n i64) (seed rng/PropRng)) -> (pair Move rng/PropRng)
@@ -159,7 +215,7 @@
            (v (if (all-finite? q 0 n) (funcall density q) (p/log-zero)))
            (next (make-Point q v (point-grad cur))))
       (cons (if (fin-p v) (accept cur next (f64- v (point-logp cur)) rnd) (make-Move cur (p/log-zero) nil t))
-        (rng/rng-next rnd))))
+        (next-state (rng/proprng-hi rnd) (rng/proprng-lo rnd)))))
 
   ;; Protects dual averaging from an overflowing step while it sees repeated rejections.
   (def- clamp-log ((v f64)) -> f64
