@@ -2,7 +2,7 @@
    1. Wave 13B (`5b818f887`) compile-time subsystem pruning soundness (`TreeShakeSafety`):
       feature lattice, monotone fixed-point scan `xa-acr-feature-reach`, open-world descriptor
       preservation, ASM leaf pruning, runtime invariants `NoReactorInv` / `NoNodeInv`, exact
-      observational bisimulation across all 15 `acr-no-reactor` and 4 `acr-no-node` sites, an
+      observational bisimulation across all 14 `acr-no-reactor` and 4 `acr-no-node` sites, an
       end-to-end composition theorem linking `xa-acr-feature-reach` (under manifest completeness)
       to `bisim_trace`, and two graph-derived model-level negative controls.
    2. Wave 13E (`c1bcf2ac3`) browser network partitioning and fail-closed pool safety
@@ -25,27 +25,27 @@
    Dependency-free Lean 4 (core Init only, no imports, no Lake, no Mathlib). 0 sorry, 0 axiom,
    0 admit, 0 native_decide, 0 partial, 0 unsafe.
 
-   Sources modeled (`origin/main` at `c1bcf2ac3`):
+   Compiler and runtime sources modeled:
    - `src/xa_acr_driver.aln`: `xa-acr-feature-target` (:649), `xa-acr-reached-reactor-p` (:659),
      `xa-acr-stock-node-ref-p` (:665), `xa-acr-reached-node-p` (:672), `xa-acr-feature-reach`
      (:681), `xa-acr-reactor-asm-leaves` (:691), `xa-acr-optional-asm-leaves` (:698),
-     `xa-acr-prune-asm-leaves` (:703), `xa-acr-shake-asm` (:716), `xa-acr-shake-opt-bundle` (:721).
-   - `src/xa_acr_compile.aln` (:470, :490) and `src/xa_acr_compile_a64.aln` (:795, :846).
-   - `src/xa_acr_runtime.aln`: `rt_acr_send` remote path (:1363, `acr-no-node` at :1382),
-     `rt_acr_monitor` remote path (:1945, `acr-no-node` at :2015, `rt_acr_reactor_ensure` at :2023),
-     `xa-acr-rt-gate-cancel` (:2052, `acr-no-reactor` at :2060), `xa-acr-rt-gate-demonitor`
-     (:2067, `acr-no-node` at :2070), `xa-acr-rt-gate-links` (:2074).
+     `xa-acr-prune-asm-leaves` (:702), `xa-acr-shake-asm` (:715), `xa-acr-shake-opt-bundle` (:720).
+   - `src/xa_acr_compile.aln` (:432, :458) and `src/xa_acr_compile_a64.aln` (:781, :838).
+   - `src/xa_acr_runtime.aln`: `rt_acr_send` remote path (:1423, `acr-no-node` at :1442),
+     `rt_acr_monitor` remote path (:2005, `acr-no-node` at :2075, `rt_acr_reactor_ensure` at :2083),
+     `xa-acr-rt-gate-cancel` (:2112, `acr-no-reactor` at :2120), `xa-acr-rt-gate-demonitor`
+     (:2127, `acr-no-node` at :2130), `xa-acr-rt-gate-links` (:2134).
    - `src/xa_acr_runtime_core.aln`: `rt_acr_slab_reclaim_yield` (:288, :294),
      `xa-acr-rt-core-idle-epfd` (:300, :301), `rt_acr_slab_reclaim_idle` (:320),
-     `rt_acr_claim_worker_wake_ex` (:2140, :2151), `rt_acr_signal_worker` (:2196, :2200),
-     `rt_acr_cap_reclaim_idle` (:2496).
+     `rt_acr_claim_worker_wake_ex` (:2153, :2164), `rt_acr_signal_worker` (:2209, :2213),
+     `rt_acr_cap_reclaim_idle` (:2509).
    - `src/xa_acr_runtime_sched.aln`: `rt_acr_reap_actor` (:530, `acr-no-node` at :642),
      worker periodic tick poll (:783), idle smode selection (:799), Dekker recheck (:824),
      idle steal poll (:839), peer deadline fold into `min_dl` (:862), smode=2 poll (:900),
-     adaptive spin guard (:1072), `rt_acr_worker_entry` `oa_i`/`pdl_i` slot alloc (:1100, :1112),
-     `xa-acr-rt-sched-worker-poll` (:2821, :2822).
-   - `src/xa_acr_dirty_io_pool.aln`: `xa-acr-dio-dispatch-stat-and-poll` (:1712, OP 9 gate at :1748,
-     spliced into `rt_acr_dio_exec_job` at :1992).
+     adaptive spin guard (:1080), `rt_acr_worker_entry` `oa_i`/`pdl_i` slot alloc (:1108, :1120),
+     `xa-acr-rt-sched-worker-poll` (:2837, :2838).
+
+   Library sources modeled (at `c1bcf2ac3`):
    - `lib/acr_http_pool.aln`: `HttpPoolDial` (:71), `tls-scope-digest` (:175), `origin-key-for`
      (:186), `visible-p` (:199), `strip-host-headers` (:206), `dial-origin-key` (:214),
      `PoolLease` (:242), `drain-h2-slots-on-close` (:438), `begin-close-origins` (:449),
@@ -65,15 +65,12 @@
    Modeling boundaries (see `bench/verify/acr/README.md`):
    - Pillar 1 models the closed-world feature lattice, the call-graph fixed-point scan (abstracted
      over any monotone worklist plus a concrete finite-graph instantiation), ASM label pruning,
-     a single-worker/single-actor sequential abstraction of all 15 `acr-no-reactor` and 4
-     `acr-no-node` sites (including `:862` peer-deadline fold into `min_dl` and `:1112` `oa_i`/
+     a single-worker/single-actor sequential abstraction of all 14 `acr-no-reactor` and 4
+     `acr-no-node` sites (including `:862` peer-deadline fold into `min_dl` and `:1120` `oa_i`/
      `pdl_i` slot allocation staying 0; `derefsSlots` / `noReactor_never_derefs_null_slots`
-     verifies a source-audited table matching `sched.aln:839,862,900,1072,2822`), and an
+     verifies a source-audited table matching `sched.aln:839,862,900,1080,2838`), and an
      end-to-end composition theorem (`featureReach_sound_bisim_trace`) assuming `ManifestComplete`
-     over the 8 feature-gated action trigger symbols. In bundled ACR, `symDioOp9` (OP 9) is dead
-     and never submitted (`src/xa_acr_dirty_io_pool.aln:1744-1745`, `src/xa_acr_compile.aln:301`),
-     so real soundness for the OP 9 gate (`:1748`) relies on non-submission in bundled ACR rather
-     than a live reactor-manifest trigger. Both Pillar 1 mutations (Mut1 and Mut2) are model-level
+     over the 7 feature-gated action trigger symbols. Both Pillar 1 mutations (Mut1 and Mut2) are model-level
      defense-in-depth negative controls (see section 1.7 docstrings). Multi-worker memory-ordering
      interleavings are orthogonal (`reactorInited = false`, `rmonHead = 0`, `rwatchCnt = 0` are
      constant zero globals with zero writers in pruned images).
@@ -198,7 +195,7 @@ theorem valid_feature_trichotomy (f : FeatureState) (hv : ValidFeature f) :
     · right; right; rfl
 
 /-- Compilation target classification matching `(pairp target)` in `xa-acr-shake-opt-bundle`
-    (`src/xa_acr_driver.aln:734`): closed ELF builds pass a legacy ISA string (`"x86-64"` or
+    (`src/xa_acr_driver.aln:733`): closed ELF builds pass a legacy ISA string (`"x86-64"` or
     `"aarch64"`), whereas `--acr --lib`, Apple Mach-O, and Android object/linker builds pass a
     descriptor list. -/
 inductive TargetKind where
@@ -226,7 +223,7 @@ def featureTarget (tk : TargetKind) (f : FeatureState) : List String :=
     let r := if f.hasReactor then chain else "acr-no-reactor" :: chain
     if f.hasNode then r else "acr-no-node" :: r
 
-/-- Initial feature state computed by `xa-acr-shake-opt-bundle` (`src/xa_acr_driver.aln:734-735`):
+/-- Initial feature state computed by `xa-acr-shake-opt-bundle` (`src/xa_acr_driver.aln:733-734`):
     open-world descriptor targets or explicit stock node builtin roots start at `(true, true)`. -/
 def initialFeature (tk : TargetKind) (stockNodeRef : Bool) : FeatureState :=
   let p := tk.isDescriptor || stockNodeRef
@@ -611,7 +608,7 @@ theorem concreteReach_featureReach_optimal (G : CallGraph) (roots : List SymId) 
    featureReach_is_fixedpoint isR isN _ f0 hv,
    fun g h0g hg => featureReach_least_fixedpoint isR isN _ (concreteReach_mono G roots steps) f0 g h0g hg⟩
 
-/-! ### 1.4 ASM Syscall Leaf Pruning (`xa-acr-prune-asm-leaves`, `src/xa_acr_driver.aln:703`) -/
+/-! ### 1.4 ASM Syscall Leaf Pruning (`xa-acr-prune-asm-leaves`, `src/xa_acr_driver.aln:702`) -/
 
 /-- Minimal assembly IR stream item: either a label definition or a body instruction. -/
 inductive AsmItem where
@@ -619,7 +616,7 @@ inductive AsmItem where
   | inst (op : String)
   deriving DecidableEq, Repr
 
-/-- Exact model of `xa-acr-prune-asm-leaves` (`src/xa_acr_driver.aln:703-713`): omits optional
+/-- Exact model of `xa-acr-prune-asm-leaves` (`src/xa_acr_driver.aln:702-713`): omits optional
     reactor syscall stub bodies (`leaves`) that were not visited, keeps all non-leaf labels, and
     preserves the enclosing keep state across the local `"rt_acr_signal_return_failed"` label. -/
 def pruneAsmLeaves (leaves visited : List String) : Bool → List AsmItem → List AsmItem
@@ -639,7 +636,7 @@ def pruneAsmLeaves (leaves visited : List String) : Bool → List AsmItem → Li
 theorem pruneAsm_empty (leaves visited : List String) (keep : Bool) :
     pruneAsmLeaves leaves visited keep [] = [] := rfl
 
-/-- Unvisited optional syscall leaves (such as `rt_acr_sys_eventfd2`, `rt_acr_sys_epoll_wait`)
+/-- Unvisited optional syscall leaves (such as `rt_acr_sys_eventfd2`, `rt_acr_sys_epoll_pwait`)
     and their immediately following instructions are dropped. -/
 theorem pruneAsm_drops_unvisited_leaf (leaves visited : List String) (keep : Bool)
     (nm op : String) (rest : List AsmItem)
@@ -716,7 +713,7 @@ theorem pruneAsm_unvisited_leaf_absent (leaves visited : List String) (nm : Stri
         · simp only [↓reduceIte, List.mem_cons, AsmItem.lbl.injEq, Ne.symm heq, false_or]
           exact pruneAsm_unvisited_leaf_absent leaves visited nm hne hleaf hvis true rest
 
-/-! ### 1.5 Runtime State Invariants & Exact Observational Bisimulation (All 15 + 4 Sites) -/
+/-! ### 1.5 Runtime State Invariants & Exact Observational Bisimulation (All 14 + 4 Sites) -/
 
 /-- Compilation mode: `.portable` retains every reactor/node hook; `.specialized` activates the
     Wave 13B `acr-no-reactor` / `acr-no-node` impl arms according to `f`. -/
@@ -726,14 +723,14 @@ inductive SpecMode where
   deriving DecidableEq, Repr
 
 /-- Abstract ACR runtime state covering every global and worker/actor field touched by all
-    15 `acr-no-reactor` and 4 `acr-no-node` sites. `slotsAlloc` tracks the internal `oa_i`/`pdl_i`
-    stack-slot allocation at `src/xa_acr_runtime_sched.aln:1112`. -/
+    14 `acr-no-reactor` and 4 `acr-no-node` sites. `slotsAlloc` tracks the internal `oa_i`/`pdl_i`
+    stack-slot allocation at `src/xa_acr_runtime_sched.aln:1120`. -/
 structure RtState where
   reactorInited : Bool      -- `acr_reactor_wshards != 0`
   shardWaiters : Nat        -- count of waiters on worker epoll shards
   peerDeadline : Nat        -- `pdl_i` peer shard deadline
   minDl : Nat               -- idle sleep timeout deadline `min_dl` (`sched.aln:862`)
-  slotsAlloc : Bool         -- whether `oa_i`/`pdl_i` stack slots were allocated (`sched.aln:1112`)
+  slotsAlloc : Bool         -- whether `oa_i`/`pdl_i` stack slots were allocated (`sched.aln:1120`)
   smode : Nat               -- worker sleep mode `w+176`: 0 awake, 1 futex, 2 epoll_pwait
   rmonHead : Nat            -- `acr_rmon_head` active remote monitor count
   rwatchCnt : Nat           -- `acr_rwatch_cnt` active remote watcher count
@@ -789,32 +786,30 @@ inductive RtObs where
   | demonitorRes (ok : Bool)         -- `rt_acr_demonitor` return value (after cap 32 check)
   | capDenied                        -- `rt_w1s_chk_cap 32` rejected before `impl` gate
   | wakeClaimed (kind : Nat)         -- `rt_acr_claim_worker_wake_ex` return (0, 1, or 2)
-  | dioOp9Res (ran : Bool)           -- OP 9 epoll wait in `rt_acr_dio_exec_job`
   deriving DecidableEq, Repr
 
-/-- Runtime actions spanning all 15 `acr-no-reactor` hooks, all 4 `acr-no-node` hooks, plus the
+/-- Runtime actions spanning all 14 `acr-no-reactor` hooks, all 4 `acr-no-node` hooks, plus the
     feature-gated reactor and node mutators. -/
 inductive RtAct where
-  -- Core passive reactor observer/slot sites (all 15 `acr-no-reactor` sites)
-  | workerPreStealPoll (sim : Bool)      -- 1. `xa-acr-rt-sched-worker-poll` (`sched.aln:2822`)
+  -- Core passive reactor observer/slot sites (all 14 `acr-no-reactor` sites)
+  | workerPreStealPoll (sim : Bool)      -- 1. `xa-acr-rt-sched-worker-poll` (`sched.aln:2838`)
   | workerTickPoll (sim : Bool)          -- 2. periodic tick poll (`sched.aln:783`)
   | workerChooseSleep (sim : Bool)       -- 3. idle smode select (`sched.aln:799`)
   | workerDekkerRecheck (sim : Bool)     -- 4. Dekker recheck (`sched.aln:824`)
   | workerIdleStealPoll (sim : Bool)     -- 5. idle steal poll (`sched.aln:839`)
   | workerFoldPeerDl (curMinDl : Nat)    -- 6. peer-shard `pdl_i` fold into `min_dl` (`sched.aln:862`)
   | workerSleepWait                      -- 7. smode=2 epoll_pwait vs futex (`sched.aln:900`)
-  | workerSpinCheck (sim : Bool)         -- 8. adaptive spin guard (`sched.aln:1072`)
-  | workerAllocSlots                     -- 9. `oa_i`/`pdl_i` stack slot alloc (`sched.aln:1112`)
-  | claimWake                            -- 10. `rt_acr_claim_worker_wake_ex` (`core.aln:2151`)
-  | signalWorker (kind : Nat)            -- 11. `rt_acr_signal_worker` (`core.aln:2200`)
+  | workerSpinCheck (sim : Bool)         -- 8. adaptive spin guard (`sched.aln:1080`)
+  | workerAllocSlots                     -- 9. `oa_i`/`pdl_i` stack slot alloc (`sched.aln:1120`)
+  | claimWake                            -- 10. `rt_acr_claim_worker_wake_ex` (`core.aln:2164`)
+  | signalWorker (kind : Nat)            -- 11. `rt_acr_signal_worker` (`core.aln:2213`)
   | reclaimIdleEpfd                      -- 12. `xa-acr-rt-core-idle-epfd` (`core.aln:301`)
   | reclaimYield                         -- 13. `rt_acr_slab_reclaim_yield` (`core.aln:294`)
-  | forceExitCancel                      -- 14. `rt_acr_otp_force_exit` (`runtime.aln:2060`)
-  | dioOp9                               -- 15. dirty-I/O OP 9 (`dirty_io_pool.aln:1748`)
+  | forceExitCancel                      -- 14. `rt_acr_otp_force_exit` (`runtime.aln:2120`)
   -- Core actor remote ABI + reap hooks (all 4 `acr-no-node` sites)
-  | remoteSend                           -- 1. `rt_acr_send` remote branch (`runtime.aln:1382`)
-  | remoteMonitor                        -- 2. `rt_acr_monitor` remote branch (`runtime.aln:2015`)
-  | demonitor (hasCap32 : Bool)          -- 3. `rt_acr_demonitor` (`runtime.aln:2070`, cap at :2082)
+  | remoteSend                           -- 1. `rt_acr_send` remote branch (`runtime.aln:1442`)
+  | remoteMonitor                        -- 2. `rt_acr_monitor` remote branch (`runtime.aln:2075`)
+  | demonitor (hasCap32 : Bool)          -- 3. `rt_acr_demonitor` (`runtime.aln:2130`, cap guard at :2142)
   | reapActorCleanup                     -- 4. `rt_acr_reap_actor` (`sched.aln:642`)
   -- Reactor mutators (reachable ONLY when `f.hasReactor = true`)
   | reactorEnsure                        -- `rt_acr_reactor_ensure`
@@ -828,7 +823,7 @@ inductive RtAct where
   deriving DecidableEq, Repr
 
 /-- Source-audited table of whether executing `a` under `(mode, f)` loads or stores the
-    `oa_i`/`pdl_i` stack slots (`src/xa_acr_runtime_sched.aln:839, 862, 900, 1072, 2822`).
+    `oa_i`/`pdl_i` stack slots (`src/xa_acr_runtime_sched.aln:839, 862, 900, 1080, 2838`).
     Every such site sits inside an `acr-no-reactor` gate in the live source; note that
     `stepRtRaw` does not read `slotsAlloc`, so this table records the audited source gating
     directly rather than deriving pointer safety from `stepRtRaw`. -/
@@ -846,7 +841,7 @@ def derefsSlots (mode : SpecMode) (f : FeatureState) (a : RtAct) : Bool :=
 
 /-- Source-audited table check: in any specialized `acr-no-reactor` image (`f.hasReactor = false`),
     `derefsSlots` returns `false` across every action (matching the audited `acr-no-reactor` gates
-    at `src/xa_acr_runtime_sched.aln:839, 862, 900, 1072, 2822` for `:1112` `oa_i = pdl_i = 0`). -/
+    at `src/xa_acr_runtime_sched.aln:839, 862, 900, 1080, 2838` for `:1120` `oa_i = pdl_i = 0`). -/
 theorem noReactor_never_derefs_null_slots (f : FeatureState) (hr : f.hasReactor = false)
     (a : RtAct) : derefsSlots .specialized f a = false := by
   simp [derefsSlots, hr]
@@ -858,7 +853,6 @@ def actReachable (f : FeatureState) : RtAct → Bool
   | .reactorAddWaiter _ => f.hasReactor
   | .reactorSetPeerDeadline _ => f.hasReactor
   | .reactorMarkActorIo => f.hasReactor
-  | .dioOp9 => f.hasReactor
   | .nodeConnectPeer => f.hasNode
   | .rmonAdd => f.hasNode
   | .rwatchAttach => f.hasNode
@@ -936,9 +930,6 @@ def stepRtRaw (mode : SpecMode) (f : FeatureState) (s : RtState) (a : RtAct) : R
     else if s.actorMarkedIo then
       ({ s with actorMarkedIo := false, cancelledIo := s.cancelledIo + 1 }, .silent)
     else (s, .silent)
-  | .dioOp9 =>
-    if noR then (s, .dioOp9Res false)
-    else (s, .dioOp9Res true)
   | .remoteSend =>
     if noN then (s, .fatalNoPeer)
     else if s.peerConnected then (s, .sentRemote)
@@ -951,7 +942,7 @@ def stepRtRaw (mode : SpecMode) (f : FeatureState) (s : RtState) (a : RtAct) : R
     else if !s.peerConnected then
       (s0, .monitorDownNoConn ref)
     else
-      -- Portable remote monitor calls `rt_acr_reactor_ensure` (`src/xa_acr_runtime.aln:2023`)
+      -- Portable remote monitor calls `rt_acr_reactor_ensure` (`src/xa_acr_runtime.aln:2083`)
       -- and registers the remote monitor (`rmonHead + 1`).
       ({ s0 with reactorInited := true, rmonHead := s0.rmonHead + 1 }, .monitorSentReq ref)
   | .demonitor hasCap32 =>
@@ -1083,7 +1074,6 @@ theorem step_preserves_noNodeInv (mode : SpecMode) (f : FeatureState) (hn : f.ha
       | (simp only [Option.some.injEq, Prod.mk.injEq] at hstep;
          obtain ⟨rfl, _⟩ := hstep; first | exact ⟨rfl, rfl, rfl⟩ | exact ⟨hrm, hrw, hpc⟩)
       | cases hstep)
-  · cases hr : f.hasReactor <;> simp_all [NoNodeInv]
 
 /-- When `f.hasReactor = false` and `ValidFeature f` (hence `f.hasNode = false`), every reachable
     step preserves `NoReactorInv` given `NoReactorInv s ∧ NoNodeInv s` (the dependence on
@@ -1147,7 +1137,7 @@ theorem noReactor_invariants_reachable (mode : SpecMode) (f : FeatureState) (hv 
   exact ⟨h.1, h.2.1, h.2.2.2.1, h.2.2.2.2.2⟩
 
 /-- In any specialized `acr-no-reactor` image, `slotsAlloc` stays `false` (`oa_i = pdl_i = 0` at
-    `src/xa_acr_runtime_sched.aln:1112`) at every reachable state, and by
+    `src/xa_acr_runtime_sched.aln:1120`) at every reachable state, and by
     `noReactor_never_derefs_null_slots` no action ever dereferences them. -/
 theorem noReactor_slots_unallocated_reachable (f : FeatureState) (hr : f.hasReactor = false)
     {s : RtState} (hreach : RtReachable .specialized f s) :
@@ -1208,7 +1198,7 @@ private theorem bisim_step_same (f : FeatureState) (s : RtState) (a : RtAct)
   · have haf := Bool.eq_false_iff.mpr ha
     simp [stepRt, haf, StepObsEq]
 
-/-- Exact single-step observational bisimulation across all 15 `acr-no-reactor` and 4 `acr-no-node`
+/-- Exact single-step observational bisimulation across all 14 `acr-no-reactor` and 4 `acr-no-node`
     sites: whenever `RtState.obsEq s1 s2` and `FeatureRtInv f s1`, `.specialized` and `.portable`
     take matching steps with identical observations and `obsEq` successor states. -/
 theorem bisim_step (f : FeatureState) (s1 s2 : RtState) (a : RtAct)
@@ -1422,14 +1412,13 @@ theorem noReactor_worker_polls_dead (f : FeatureState) (hr : f.hasReactor = fals
 
 /-! ### 1.6 End-to-End Composition Linking `featureReach` to `bisim_trace` -/
 
-/-- Call-graph trigger symbols for all 8 feature-gated runtime actions (5 reactor/dirty-IO triggers
-    and 3 node triggers). -/
+/-- Call-graph trigger symbols for all 7 feature-gated runtime actions (4 reactor triggers and
+    3 node triggers). -/
 structure TriggerSyms where
   symReactorEnsure : SymId
   symReactorAddWaiter : SymId
   symReactorSetPeerDl : SymId
   symReactorMarkIo : SymId
-  symDioOp9 : SymId
   symNodeConnect : SymId
   symRmonAdd : SymId
   symRwatchAttach : SymId
@@ -1442,25 +1431,19 @@ def triggerSymOf (tm : TriggerSyms) : RtAct → Option SymId
   | .reactorAddWaiter _ => some tm.symReactorAddWaiter
   | .reactorSetPeerDeadline _ => some tm.symReactorSetPeerDl
   | .reactorMarkActorIo => some tm.symReactorMarkIo
-  | .dioOp9 => some tm.symDioOp9
   | .nodeConnectPeer => some tm.symNodeConnect
   | .rmonAdd => some tm.symRmonAdd
   | .rwatchAttach => some tm.symRwatchAttach
   | _ => none
 
 /-- Manifest completeness assumption: `isR` (modeling `xa-acr-reactor-expected-sigs`) recognizes
-    every reactor mutator and dirty-IO OP 9 trigger, and `isN` (modeling `xa-acr-reached-node-p`)
-    recognizes every node mutator trigger.
-    Note: in bundled ACR, OP 9 (`symDioOp9`) is dead and never submitted
-    (`src/xa_acr_dirty_io_pool.aln:1744-1745`, `src/xa_acr_compile.aln:301`), so real soundness
-    for the OP 9 gate (`:1748`) relies on non-submission in bundled ACR rather than a live
-    reactor-manifest trigger. -/
+    every reactor mutator trigger, and `isN` (modeling `xa-acr-reached-node-p`) recognizes every
+    node mutator trigger. -/
 def ManifestComplete (tm : TriggerSyms) (isR isN : SymId → Bool) : Prop :=
   isR tm.symReactorEnsure = true ∧
   isR tm.symReactorAddWaiter = true ∧
   isR tm.symReactorSetPeerDl = true ∧
   isR tm.symReactorMarkIo = true ∧
-  isR tm.symDioOp9 = true ∧
   isN tm.symNodeConnect = true ∧
   isN tm.symRmonAdd = true ∧
   isN tm.symRwatchAttach = true
@@ -1503,7 +1486,7 @@ theorem featureReach_actInSeen_implies_actReachable
     (f0 : FeatureState) (hv : ValidFeature f0) (hmc : ManifestComplete tm isR isN)
     (a : RtAct) (hseen : actInSeen tm (reach (featureReach isR isN reach f0)) a = true) :
     actReachable (featureReach isR isN reach f0) a = true := by
-  obtain ⟨hr1, hr2, hr3, hr4, hr5, hn1, hn2, hn3⟩ := hmc
+  obtain ⟨hr1, hr2, hr3, hr4, hn1, hn2, hn3⟩ := hmc
   cases a with
   | reactorEnsure =>
     have hmem : tm.symReactorEnsure ∈ reach (featureReach isR isN reach f0) := by
@@ -1521,10 +1504,6 @@ theorem featureReach_actInSeen_implies_actReachable
     have hmem : tm.symReactorMarkIo ∈ reach (featureReach isR isN reach f0) := by
       simpa [actInSeen, triggerSymOf, List.contains_eq_mem] using hseen
     exact featureReach_closed_reactor isR isN reach f0 hv _ hmem hr4
-  | dioOp9 =>
-    have hmem : tm.symDioOp9 ∈ reach (featureReach isR isN reach f0) := by
-      simpa [actInSeen, triggerSymOf, List.contains_eq_mem] using hseen
-    exact featureReach_closed_reactor isR isN reach f0 hv _ hmem hr5
   | nodeConnectPeer =>
     have hmem : tm.symNodeConnect ∈ reach (featureReach isR isN reach f0) := by
       simpa [actInSeen, triggerSymOf, List.contains_eq_mem] using hseen
@@ -1672,14 +1651,13 @@ def mutTriggerSyms : TriggerSyms :=
     symReactorAddWaiter := 11
     symReactorSetPeerDl := 12
     symReactorMarkIo := 13
-    symDioOp9 := 14
     symNodeConnect := 20
     symRmonAdd := 21
     symRwatchAttach := 22 }
 
 /-- Faithful reactor manifest predicate on `mutTriggerSyms`. -/
 def mutIsReactor (s : SymId) : Bool :=
-  s == 10 || s == 11 || s == 12 || s == 13 || s == 14
+  s == 10 || s == 11 || s == 12 || s == 13
 
 /-- Faithful node manifest predicate on `mutTriggerSyms` (`rt_acr_node_*`, `rt_acr_rmon_add`,
     `rt_acr_rwatch_attach`). -/
@@ -4342,17 +4320,17 @@ theorem wit_open_world_descriptor_never_prunes :
   decide
 
 /-- Witness 6: Concrete ASM leaf pruning drops unvisited `rt_acr_sys_eventfd2` and
-    `rt_acr_sys_epoll_wait` (plus local `rt_acr_signal_return_failed` inside unvisited
+    `rt_acr_sys_epoll_pwait` (plus local `rt_acr_signal_return_failed` inside unvisited
     `rt_acr_sys_rt_sigreturn`), while keeping core `rt_acr_ctx_switch`. -/
 theorem wit_asm_leaf_pruning_actor_only :
-    let leaves := ["rt_acr_sys_eventfd2", "rt_acr_sys_epoll_wait", "rt_acr_sys_rt_sigreturn"]
+    let leaves := ["rt_acr_sys_eventfd2", "rt_acr_sys_epoll_pwait", "rt_acr_sys_rt_sigreturn"]
     let visited := ["rt_acr_ctx_switch"]
     let ir : List AsmItem :=
       [.lbl "rt_acr_ctx_switch", .inst "ret",
        .lbl "rt_acr_sys_eventfd2", .inst "syscall",
        .lbl "rt_acr_sys_rt_sigreturn", .inst "syscall",
        .lbl "rt_acr_signal_return_failed", .inst "ud2",
-       .lbl "rt_acr_sys_epoll_wait", .inst "syscall",
+       .lbl "rt_acr_sys_epoll_pwait", .inst "syscall",
        .lbl "rt_acr_worker_tramp", .inst "jmp"]
     pruneAsmLeaves leaves visited true ir =
       [.lbl "rt_acr_ctx_switch", .inst "ret",
@@ -4360,7 +4338,7 @@ theorem wit_asm_leaf_pruning_actor_only :
   decide
 
 /-- Witness 7: End-to-end actor-only runtime trace exercising all passive polls, `oa_i`/`pdl_i`
-    slot alloc (`:1112`), `pdl_i` fold into `min_dl` (`:862`), futex sleep/wake, idle reclaim,
+    slot alloc (`:1120`), `pdl_i` fold into `min_dl` (`:862`), futex sleep/wake, idle reclaim,
     force-exit, remote `send`, remote `monitor`, `demonitor`, and actor reap: exact observation-log
     equality and `obsEq` final-state equivalence between `.specialized` and `.portable`. -/
 theorem wit_actor_only_runtime_trace_bisim :

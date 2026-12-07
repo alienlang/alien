@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 48 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 47 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -374,19 +374,6 @@ func xaAcrA64MadviseIr() any {
 	}
 }
 
-// Emit legacy AArch64 rt_acr_sys_epoll_wait stub solely to satisfy dead op 9 in acr-dirty-io.aln.
-// Active epoll/eventfd/getsockname AArch64 syscall stubs live in acr-reactor.aln.
-func xaAcrA64DioAsmIr() any {
-	return []any{
-		[]any{alSym("lbl"), "rt_acr_sys_epoll_wait"},
-		[]any{alSym("movz"), 4, 0, 0},
-		[]any{alSym("movz"), 5, 8, 0},
-		[]any{alSym("movz"), 8, 22, 0},
-		[]any{alSym("svc"), 0},
-		[]any{alSym("ret")},
-	}
-}
-
 // Release an actor pin with acquire/release exclusives; tail-call recycle on the last pin.
 // local
 func xaAcrA64DescReleaseIr() any {
@@ -441,7 +428,7 @@ func xaAcrA64ClearIr() any {
 	return alCons([]any{alSym("lbl"), "rt_acr_clear_desc"}, __th_16)
 }
 
-// Combine switch, polling, descriptor lifetime, and legacy syscall stubs for the native backend.
+// Combine switch, polling, descriptor lifetime, and memory syscall stubs for the native backend.
 func xaAcrA64SwitchRuntimeIr() any {
 	return xaAppendFast(
 		xaAcrA64SwitchIr(),
@@ -451,10 +438,7 @@ func xaAcrA64SwitchRuntimeIr() any {
 				xaAcrA64RtInitFrameIr(),
 				xaAppendFast(
 					xaAcrA64PollIr(),
-					xaAppendFast(
-						xaAcrA64DescReleaseIr(),
-						xaAppendFast(xaAcrA64ClearIr(), xaAppendFast(xaAcrA64MadviseIr(), xaAcrA64DioAsmIr())),
-					),
+					xaAppendFast(xaAcrA64DescReleaseIr(), xaAppendFast(xaAcrA64ClearIr(), xaAcrA64MadviseIr())),
 				),
 			),
 		),

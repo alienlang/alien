@@ -138,8 +138,6 @@ fn xa_acr_a64_scan_asm_lbls(insts: Val, seen: Val, acc: Val) -> Val {
 fn xa_acr_a64_strip_svc_apple(ir: Val, acc: Val) -> Val {
     if ir.is_none() {
         reverse(acc)
-    } else if (head(ir) == vec![sym("lbl"), "rt_acr_sys_epoll_wait"]) {
-        xa_acr_a64_strip_svc_apple(xa_acr_a64_skip_to_ret(tail(ir)), acc)
     } else if (head(ir) == vec![sym("lbl"), "rt_acr_madvise"]) {
         xa_acr_a64_strip_svc_apple(xa_acr_a64_skip_to_ret(tail(ir)), xa_rev_prepend(
             vec![
@@ -224,16 +222,8 @@ pub fn xa_acr_a64_manifest_for(a64_asm_ir: Val, td: Val) -> Val {
             panic!("{}", tail(lsr));
         } else {
             let linux_k = (if td.is_none() { true } else { xa_tgt_linux_kernel_p(td) });
-            let dio_forms = xa_acr_c_drop_dio_epoll_forms(xa_acr_dio_forms(), None);
-            let dio_sigs = xa_acr_c_drop_dio_epoll_sigs(xa_acr_dio_expected_sigs(), None);
             let asm_roots = if al_truthy(&(linux_k)) {
-                xa_append_fast(
-                    xa_acr_rt_asm_roots(),
-                    xa_append_fast(
-                        xa_acr_reactor_asm_roots(None),
-                        vec![vec!["rt_acr_sys_epoll_wait", vec!["i64", "i64", "i64", "i64"], vec!["i64"]]]
-                    )
-                )
+                xa_append_fast(xa_acr_rt_asm_roots(), xa_acr_reactor_asm_roots(None))
             } else {
                 xa_acr_rt_asm_roots()
             };
@@ -242,7 +232,7 @@ pub fn xa_acr_a64_manifest_for(a64_asm_ir: Val, td: Val) -> Val {
                 xa_append_fast(
                     xa_acr_rt_forms(),
                     xa_append_fast(
-                        dio_forms,
+                        xa_acr_dio_forms(),
                         xa_append_fast(
                             xa_acr_reactor_forms(),
                             xa_append_fast(
@@ -255,7 +245,7 @@ pub fn xa_acr_a64_manifest_for(a64_asm_ir: Val, td: Val) -> Val {
                 xa_append_fast(
                     xa_acr_rt_expected_sigs(),
                     xa_append_fast(
-                        dio_sigs,
+                        xa_acr_dio_expected_sigs(),
                         xa_append_fast(
                             xa_acr_reactor_expected_sigs(),
                             xa_append_fast(

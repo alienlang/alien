@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 60 fns, 0 structs | 13 effectful]
+// [Alien pure view (rust) | 57 fns, 0 structs | 13 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -475,39 +475,6 @@ fn xa_acr_c_patch_max_frame(xs: Val, mf: Val, acc: Val) -> Val {
     }
 }
 
-/// Filter out legacy rt_acr_epoll_wait_fd from dirty-io forms (replaced by acr-reactor.aln).
-pub fn xa_acr_c_drop_dio_epoll_forms(forms: Val, acc: Val) -> Val {
-    if forms.is_none() {
-        reverse(acc)
-    } else {
-        let f = head(forms);
-        let is_ep = (
-            pairp(f) &&
-            (
-                (xa_air_rt_kw_str(head(f)) == "routine") &&
-                (pairp(tail(f)) && (nth(1, f) == "rt_acr_epoll_wait_fd"))
-            )
-        );
-        xa_acr_c_drop_dio_epoll_forms(tail(forms), (if al_truthy(&(is_ep)) { acc } else { cons(f, acc) }))
-    }
-}
-
-/// Filter out legacy rt_acr_epoll_wait_fd from dirty-io expected-sigs (replaced by acr-reactor.aln).
-pub fn xa_acr_c_drop_dio_epoll_sigs(sigs: Val, acc: Val) -> Val {
-    if sigs.is_none() {
-        reverse(acc)
-    } else {
-        let s = head(sigs);
-        xa_acr_c_drop_dio_epoll_sigs(tail(sigs), (if (head(s) == "rt_acr_epoll_wait_fd") { acc } else { cons(s, acc) }))
-    }
-}
-
-/// Emit legacy x86-64 rt_acr_sys_epoll_wait stub solely to satisfy dead op 9 in untouched acr-dirty-io.aln.
-// local
-fn xa_acr_c_legacy_epoll_wait_asm() -> Val {
-    reverse(xa_asm(None, label("rt_acr_sys_epoll_wait"), mov_rr(10, 1), mov_ri(0, 232), syscall(), ret()))
-}
-
 /// Construct the combined ACR runtime + dirty I/O + epoll reactor + par manifest for x86-64 compilation.
 // local
 fn xa_acr_c_full_manifest() -> Val {
@@ -519,19 +486,17 @@ fn xa_acr_c_full_manifest() -> Val {
 /// epoll_pwait2 return -ENOSYS without a syscall).
 // local
 fn xa_acr_c_full_manifest_r15(r15_p: Val) -> Val {
-    let dio_forms = xa_acr_c_drop_dio_epoll_forms(xa_acr_dio_forms(), None);
-    let dio_sigs = xa_acr_c_drop_dio_epoll_sigs(xa_acr_dio_expected_sigs(), None);
     let all_forms = xa_append_fast(
         xa_acr_rt_forms(),
         xa_append_fast(
-            dio_forms,
+            xa_acr_dio_forms(),
             xa_append_fast(xa_acr_reactor_forms(), xa_append_fast(xa_acr_par_forms(), xa_acr_lib_forms()))
         )
     );
     let all_sigs = xa_append_fast(
         xa_acr_rt_expected_sigs(),
         xa_append_fast(
-            dio_sigs,
+            xa_acr_dio_expected_sigs(),
             xa_append_fast(
                 xa_acr_reactor_expected_sigs(),
                 xa_append_fast(xa_acr_par_expected_sigs(), xa_acr_lib_expected_sigs())
@@ -540,22 +505,13 @@ fn xa_acr_c_full_manifest_r15(r15_p: Val) -> Val {
     );
     let all_asm = xa_append_fast(
         (if al_truthy(&(r15_p)) { xa_acr_rt_asm_ir_r15() } else { xa_acr_rt_asm_ir() }),
-        xa_append_fast(
-            if al_truthy(&(r15_p)) {
-                xa_acr_reactor_x64_asm_ir_android()
-            } else {
-                xa_acr_reactor_x64_asm_ir()
-            },
-            xa_acr_c_legacy_epoll_wait_asm()
-        )
+        if al_truthy(&(r15_p)) {
+            xa_acr_reactor_x64_asm_ir_android()
+        } else {
+            xa_acr_reactor_x64_asm_ir()
+        }
     );
-    let all_roots = xa_append_fast(
-        xa_acr_rt_asm_roots(),
-        xa_append_fast(
-            xa_acr_reactor_asm_roots(true),
-            vec![vec!["rt_acr_sys_epoll_wait", vec!["i64", "i64", "i64", "i64"], vec!["i64"]]]
-        )
-    );
+    let all_roots = xa_append_fast(xa_acr_rt_asm_roots(), xa_acr_reactor_asm_roots(true));
     let all_data = xa_append_fast(
         xa_acr_rt_data_ir(),
         xa_append_fast(

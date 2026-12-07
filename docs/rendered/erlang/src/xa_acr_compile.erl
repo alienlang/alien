@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 60 fns, 0 structs | 13 effectful]
+% [Alien pure view (erlang) | 57 fns, 0 structs | 13 effectful]
 -module(alien_mod).
--export([xa_acr_c_par_compile_user_chunk/1, xa_acr_c_drop_dio_epoll_forms/2, xa_acr_c_drop_dio_epoll_sigs/2, xa_acr_front_opts/7, xa_acr_lib_forms/0, xa_acr_lib_expected_sigs/0, xa_acr_lib_td/2, xa_acr_lib_user_refs/2, xa_acr_lib_rt_lbls/3, xa_acr_add_core_opt_roots/2, xa_acr_lib_lbls/2, xa_acr_all_bclo_fn_lbls/1, xa_acr_lib_shutdown_gate_x64/2, xa_acr_compile_x64_obj_td/7, xa_acr_compile_x64_obj_cli/0, xa_acr_obj_write_outputs/3, xa_acr_compile_elf_packed/1, xa_acr_compile_elf_o2_packed/1, xa_acr_compile_elf_coop_packed/1, xa_acr_compile_elf_opts/7, xa_acr_c_quad_after_p/3, xa_acr_selftest_frame_guard/0, xa_acr_selftest_x64_android/0, xa_acr_selftest_all/0]).
+-export([xa_acr_c_par_compile_user_chunk/1, xa_acr_front_opts/7, xa_acr_lib_forms/0, xa_acr_lib_expected_sigs/0, xa_acr_lib_td/2, xa_acr_lib_user_refs/2, xa_acr_lib_rt_lbls/3, xa_acr_add_core_opt_roots/2, xa_acr_lib_lbls/2, xa_acr_all_bclo_fn_lbls/1, xa_acr_lib_shutdown_gate_x64/2, xa_acr_compile_x64_obj_td/7, xa_acr_compile_x64_obj_cli/0, xa_acr_obj_write_outputs/3, xa_acr_compile_elf_packed/1, xa_acr_compile_elf_o2_packed/1, xa_acr_compile_elf_coop_packed/1, xa_acr_compile_elf_opts/7, xa_acr_c_quad_after_p/3, xa_acr_selftest_frame_guard/0, xa_acr_selftest_x64_android/0, xa_acr_selftest_all/0]).
 
 %% Verify lowered SSA argument types match the exact expected native ABI parameter types.
 % local
@@ -501,45 +501,6 @@ xa_acr_c_patch_max_frame(Xs, Mf, Acc) ->
         end
     end.
 
-%% Filter out legacy rt_acr_epoll_wait_fd from dirty-io forms (replaced by acr-reactor.aln).
-xa_acr_c_drop_dio_epoll_forms(Forms, Acc) ->
-    case (Forms =:= nil orelse Forms =:= []) of
-        true -> lists:reverse(Acc);
-        false ->
-            F = al_car(Forms),
-            IsEp = ((is_list(F) andalso F =/= []) andalso
-                (xa_air_rt_kw_str(al_car(F)) =:= "routine") andalso
-                al_pairp(al_cdr(F)) andalso
-                (al_nth(1, F) =:= "rt_acr_epoll_wait_fd")),
-            xa_acr_c_drop_dio_epoll_forms(
-                al_cdr(Forms),
-                case al_truthy(IsEp) of
-                    true -> Acc;
-                    false -> al_cons(F, Acc)
-                end
-            )
-    end.
-
-%% Filter out legacy rt_acr_epoll_wait_fd from dirty-io expected-sigs (replaced by acr-reactor.aln).
-xa_acr_c_drop_dio_epoll_sigs(Sigs, Acc) ->
-    case (Sigs =:= nil orelse Sigs =:= []) of
-        true -> lists:reverse(Acc);
-        false ->
-            S = al_car(Sigs),
-            xa_acr_c_drop_dio_epoll_sigs(
-                al_cdr(Sigs),
-                case (al_car(S) =:= "rt_acr_epoll_wait_fd") of
-                    true -> Acc;
-                    false -> al_cons(S, Acc)
-                end
-            )
-    end.
-
-%% Emit legacy x86-64 rt_acr_sys_epoll_wait stub solely to satisfy dead op 9 in untouched acr-dirty-io.aln.
-% local
-xa_acr_c_legacy_epoll_wait_asm() ->
-    lists:reverse(xa_asm(nil, label("rt_acr_sys_epoll_wait"), mov_rr(10, 1), mov_ri(0, 232), syscall(), ret())).
-
 %% Construct the combined ACR runtime + dirty I/O + epoll reactor + par manifest for x86-64 compilation.
 % local
 xa_acr_c_full_manifest() ->
@@ -550,19 +511,17 @@ xa_acr_c_full_manifest() ->
 %% epoll_pwait2 return -ENOSYS without a syscall).
 % local
 xa_acr_c_full_manifest_r15(R15P) ->
-    DioForms = xa_acr_c_drop_dio_epoll_forms(xa_acr_dio_forms(), nil),
-    DioSigs = xa_acr_c_drop_dio_epoll_sigs(xa_acr_dio_expected_sigs(), nil),
     AllForms = xa_append_fast(
         xa_acr_rt_forms(),
         xa_append_fast(
-            DioForms,
+            xa_acr_dio_forms(),
             xa_append_fast(xa_acr_reactor_forms(), xa_append_fast(xa_acr_par_forms(), xa_acr_lib_forms()))
         )
     ),
     AllSigs = xa_append_fast(
         xa_acr_rt_expected_sigs(),
         xa_append_fast(
-            DioSigs,
+            xa_acr_dio_expected_sigs(),
             xa_append_fast(
                 xa_acr_reactor_expected_sigs(),
                 xa_append_fast(xa_acr_par_expected_sigs(), xa_acr_lib_expected_sigs())
@@ -574,21 +533,12 @@ xa_acr_c_full_manifest_r15(R15P) ->
             true -> xa_acr_rt_asm_ir_r15();
             false -> xa_acr_rt_asm_ir()
         end,
-        xa_append_fast(
-            case al_truthy(R15P) of
-                true -> xa_acr_reactor_x64_asm_ir_android();
-                false -> xa_acr_reactor_x64_asm_ir()
-            end,
-            xa_acr_c_legacy_epoll_wait_asm()
-        )
+        case al_truthy(R15P) of
+            true -> xa_acr_reactor_x64_asm_ir_android();
+            false -> xa_acr_reactor_x64_asm_ir()
+        end
     ),
-    AllRoots = xa_append_fast(
-        xa_acr_rt_asm_roots(),
-        xa_append_fast(
-            xa_acr_reactor_asm_roots(true),
-            [["rt_acr_sys_epoll_wait", ["i64", "i64", "i64", "i64"], ["i64"]]]
-        )
-    ),
+    AllRoots = xa_append_fast(xa_acr_rt_asm_roots(), xa_acr_reactor_asm_roots(true)),
     AllData = xa_append_fast(
         xa_acr_rt_data_ir(),
         xa_append_fast(

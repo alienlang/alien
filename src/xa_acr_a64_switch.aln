@@ -364,18 +364,6 @@
     (list 'svc 0)
     (list 'ret)))
 
-;; Emit legacy AArch64 rt_acr_sys_epoll_wait stub solely to satisfy dead op 9 in acr-dirty-io.aln.
-;; Active epoll/eventfd/getsockname AArch64 syscall stubs live in acr-reactor.aln.
-(def xa-acr-a64-dio-asm-ir ()
-  (list
-    ;; rt_acr_sys_epoll_wait(x0=epfd, x1=events, x2=maxevents, x3=timeout) -> epoll_pwait(..., NULL, 8).
-    (list 'lbl "rt_acr_sys_epoll_wait")
-    (list 'movz 4 0 0)
-    (list 'movz 5 8 0)
-    (list 'movz 8 22 0)
-    (list 'svc 0)
-    (list 'ret)))
-
 ;; Release an actor pin with acquire/release exclusives; tail-call recycle on the last pin.
 (def- xa-acr-a64-desc-release-ir ()
   (list
@@ -424,7 +412,7 @@
     (xa-acr-a64-clear-pairs 0 16)
     (cons '(lbl "rt_acr_clear_desc"))))
 
-;; Combine switch, polling, descriptor lifetime, and legacy syscall stubs for the native backend.
+;; Combine switch, polling, descriptor lifetime, and memory syscall stubs for the native backend.
 (def xa-acr-a64-switch-runtime-ir ()
   (xa-append-fast (xa-acr-a64-switch-ir)
     (xa-append-fast (xa-acr-a64-trampoline-ir)
@@ -432,4 +420,4 @@
         (xa-append-fast (xa-acr-a64-poll-ir)
           (xa-append-fast (xa-acr-a64-desc-release-ir)
             (xa-append-fast (xa-acr-a64-clear-ir)
-              (xa-append-fast (xa-acr-a64-madvise-ir) (xa-acr-a64-dio-asm-ir)))))))))
+              (xa-acr-a64-madvise-ir))))))))

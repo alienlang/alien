@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 60 fns, 0 structs | 13 effectful]
+# [Alien pure view (python) | 57 fns, 0 structs | 13 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -424,34 +424,6 @@ def xa_acr_c_patch_max_frame(xs, mf, acc):
     else:
         return xa_acr_c_patch_max_frame(tail(xs), mf, cons(head(xs), acc))
 
-# Filter out legacy rt_acr_epoll_wait_fd from dirty-io forms (replaced by acr-reactor.aln).
-def xa_acr_c_drop_dio_epoll_forms(forms, acc):
-    if (forms is None):
-        return reverse(acc)
-    else:
-        f = head(forms)
-        is_ep = (
-            pairp(f) and
-            (
-                al_equal(xa_air_rt_kw_str(head(f)), "routine") and
-                (pairp(tail(f)) and al_equal(nth(1, f), "rt_acr_epoll_wait_fd"))
-            )
-        )
-        return xa_acr_c_drop_dio_epoll_forms(tail(forms), (acc if al_truthy(is_ep) else cons(f, acc)))
-
-# Filter out legacy rt_acr_epoll_wait_fd from dirty-io expected-sigs (replaced by acr-reactor.aln).
-def xa_acr_c_drop_dio_epoll_sigs(sigs, acc):
-    if (sigs is None):
-        return reverse(acc)
-    else:
-        s = head(sigs)
-        return xa_acr_c_drop_dio_epoll_sigs(tail(sigs), (acc if al_equal(head(s), "rt_acr_epoll_wait_fd") else cons(s, acc)))
-
-# Emit legacy x86-64 rt_acr_sys_epoll_wait stub solely to satisfy dead op 9 in untouched acr-dirty-io.aln.
-# local
-def xa_acr_c_legacy_epoll_wait_asm():
-    return reverse(xa_asm(None, label("rt_acr_sys_epoll_wait"), mov_rr(10, 1), mov_ri(0, 232), syscall(), ret()))
-
 # Construct the combined ACR runtime + dirty I/O + epoll reactor + par manifest for x86-64 compilation.
 # local
 def xa_acr_c_full_manifest():
@@ -462,19 +434,17 @@ def xa_acr_c_full_manifest():
 # epoll_pwait2 return -ENOSYS without a syscall).
 # local
 def xa_acr_c_full_manifest_r15(r15_p):
-    dio_forms = xa_acr_c_drop_dio_epoll_forms(xa_acr_dio_forms(), None)
-    dio_sigs = xa_acr_c_drop_dio_epoll_sigs(xa_acr_dio_expected_sigs(), None)
     all_forms = xa_append_fast(
         xa_acr_rt_forms(),
         xa_append_fast(
-            dio_forms,
+            xa_acr_dio_forms(),
             xa_append_fast(xa_acr_reactor_forms(), xa_append_fast(xa_acr_par_forms(), xa_acr_lib_forms()))
         )
     )
     all_sigs = xa_append_fast(
         xa_acr_rt_expected_sigs(),
         xa_append_fast(
-            dio_sigs,
+            xa_acr_dio_expected_sigs(),
             xa_append_fast(
                 xa_acr_reactor_expected_sigs(),
                 xa_append_fast(xa_acr_par_expected_sigs(), xa_acr_lib_expected_sigs())
@@ -483,18 +453,9 @@ def xa_acr_c_full_manifest_r15(r15_p):
     )
     all_asm = xa_append_fast(
         (xa_acr_rt_asm_ir_r15() if al_truthy(r15_p) else xa_acr_rt_asm_ir()),
-        xa_append_fast(
-            (xa_acr_reactor_x64_asm_ir_android() if al_truthy(r15_p) else xa_acr_reactor_x64_asm_ir()),
-            xa_acr_c_legacy_epoll_wait_asm()
-        )
+        (xa_acr_reactor_x64_asm_ir_android() if al_truthy(r15_p) else xa_acr_reactor_x64_asm_ir())
     )
-    all_roots = xa_append_fast(
-        xa_acr_rt_asm_roots(),
-        xa_append_fast(
-            xa_acr_reactor_asm_roots(True),
-            [["rt_acr_sys_epoll_wait", ["i64", "i64", "i64", "i64"], ["i64"]]]
-        )
-    )
+    all_roots = xa_append_fast(xa_acr_rt_asm_roots(), xa_acr_reactor_asm_roots(True))
     all_data = xa_append_fast(
         xa_acr_rt_data_ir(),
         xa_append_fast(

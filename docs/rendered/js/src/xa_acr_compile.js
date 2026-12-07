@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 60 fns, 0 structs | 13 effectful]
+// [Alien pure view (js) | 57 fns, 0 structs | 13 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -524,39 +524,6 @@ function xaAcrCPatchMaxFrame(xs, mf, acc) {
   }
 }
 
-/** Filter out legacy rt_acr_epoll_wait_fd from dirty-io forms (replaced by acr-reactor.aln). */
-function xaAcrCDropDioEpollForms(forms, acc) {
-  if ((forms === null)) {
-    return reverse(acc);
-  } else {
-    const f = head(forms);
-    const isEp = (
-      pairp(f) &&
-      (
-        al_equal(xaAirRtKwStr(head(f)), "routine") &&
-        (pairp(tail(f)) && al_equal(nth(1n, f), "rt_acr_epoll_wait_fd"))
-      )
-    );
-    return xaAcrCDropDioEpollForms(tail(forms), (al_truthy(isEp) ? acc : cons(f, acc)));
-  }
-}
-
-/** Filter out legacy rt_acr_epoll_wait_fd from dirty-io expected-sigs (replaced by acr-reactor.aln). */
-function xaAcrCDropDioEpollSigs(sigs, acc) {
-  if ((sigs === null)) {
-    return reverse(acc);
-  } else {
-    const s = head(sigs);
-    return xaAcrCDropDioEpollSigs(tail(sigs), (al_equal(head(s), "rt_acr_epoll_wait_fd") ? acc : cons(s, acc)));
-  }
-}
-
-/** Emit legacy x86-64 rt_acr_sys_epoll_wait stub solely to satisfy dead op 9 in untouched acr-dirty-io.aln. */
-// local
-function xaAcrCLegacyEpollWaitAsm() {
-  return reverse(xaAsm(null, label("rt_acr_sys_epoll_wait"), movRr(10n, 1n), movRi(0n, 232n), syscall(), ret()));
-}
-
 /** Construct the combined ACR runtime + dirty I/O + epoll reactor + par manifest for x86-64 compilation. */
 // local
 function xaAcrCFullManifest() {
@@ -570,19 +537,17 @@ function xaAcrCFullManifest() {
  */
 // local
 function xaAcrCFullManifestR15(r15P) {
-  const dioForms = xaAcrCDropDioEpollForms(xaAcrDioForms(), null);
-  const dioSigs = xaAcrCDropDioEpollSigs(xaAcrDioExpectedSigs(), null);
   const allForms = xaAppendFast(
     xaAcrRtForms(),
     xaAppendFast(
-      dioForms,
+      xaAcrDioForms(),
       xaAppendFast(xaAcrReactorForms(), xaAppendFast(xaAcrParForms(), xaAcrLibForms()))
     )
   );
   const allSigs = xaAppendFast(
     xaAcrRtExpectedSigs(),
     xaAppendFast(
-      dioSigs,
+      xaAcrDioExpectedSigs(),
       xaAppendFast(
         xaAcrReactorExpectedSigs(),
         xaAppendFast(xaAcrParExpectedSigs(), xaAcrLibExpectedSigs())
@@ -591,18 +556,9 @@ function xaAcrCFullManifestR15(r15P) {
   );
   const allAsm = xaAppendFast(
     (al_truthy(r15P) ? xaAcrRtAsmIrR15() : xaAcrRtAsmIr()),
-    xaAppendFast(
-      (al_truthy(r15P) ? xaAcrReactorX64AsmIrAndroid() : xaAcrReactorX64AsmIr()),
-      xaAcrCLegacyEpollWaitAsm()
-    )
+    (al_truthy(r15P) ? xaAcrReactorX64AsmIrAndroid() : xaAcrReactorX64AsmIr())
   );
-  const allRoots = xaAppendFast(
-    xaAcrRtAsmRoots(),
-    xaAppendFast(
-      xaAcrReactorAsmRoots(true),
-      [["rt_acr_sys_epoll_wait", ["i64", "i64", "i64", "i64"], ["i64"]]]
-    )
-  );
+  const allRoots = xaAppendFast(xaAcrRtAsmRoots(), xaAcrReactorAsmRoots(true));
   const allData = xaAppendFast(
     xaAcrRtDataIr(),
     xaAppendFast(

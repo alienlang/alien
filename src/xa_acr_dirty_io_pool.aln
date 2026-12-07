@@ -1708,8 +1708,8 @@
           (store i64 (i64->ptr job) 88 0)
           (ret))))))
 
-;; Emit dispatch for the first metadata operations and epoll wait.
-(def- xa-acr-dio-dispatch-stat-and-poll ()
+;; Emit dispatch for stat, mkdir, rename, and unlink jobs.
+(def- xa-acr-dio-dispatch-stat ()
   '(
     ;; OP 5: sys-stat
     (if (== op 5)
@@ -1740,69 +1740,7 @@
       (let ((rc i64 (sys unlinkat -100 arg0 0)))
         (store i64 (i64->ptr job) 56 rc)
         (store i64 (i64->ptr job) 88 0)
-        (ret)))
-    ;; OP 9 is submitted only by the standalone dirty-I/O manifest's legacy fd wait.
-    ;; Bundled ACR uses the reactor instead; omit this path when the reactor is absent.
-    (if (== op 9)
-      (impl
-        (acr-no-reactor (progn))
-        (apple
-          (let ((pfd_i i64 (ptr->i64 (alloca 8))))
-            (store i32 (i64->ptr pfd_i) 0 (trunc i32 arg0))
-            (store i16 (i64->ptr pfd_i) 4 (trunc i16 arg1))
-            (store i16 (i64->ptr pfd_i) 6 (trunc i16 0))
-            (let ((rc i64 0))
-              ;; Retry on EINTR like the Linux epoll path (poll with the same timeout).
-              (while (== 1 1)
-                (set! rc (call "rt_pal_poll" pfd_i 1 arg2))
-                (if (!= rc -4) (break)))
-              (if (> rc 0)
-                (progn
-                  (store i64 (i64->ptr job) 56 (and (zext i64 (load i16 (i64->ptr pfd_i) 6)) 65535))
-                  (store i64 (i64->ptr job) 88 0))
-                (progn
-                  (store i64 (i64->ptr job) 56 rc)
-                  (store i64 (i64->ptr job) 88 (if (< rc 0) rc 0))))
-              (ret))))
-        (portable
-          (let ((epfd i64 (call "rt_acr_sys_epoll_create1" 524288)))
-            (if (< epfd 0)
-              (progn
-                (store i64 (i64->ptr job) 56 epfd)
-                (store i64 (i64->ptr job) 88 epfd)
-                (ret)))
-            (let ((evfd i64 (call "rt_acr_sys_eventfd2" 0 526336))
-                  (ev_i i64 (ptr->i64 (alloca 16)))
-                  (out_ev_i i64 (ptr->i64 (alloca 16))))
-              (if (>= evfd 0)
-                (progn
-                  (store i32 (i64->ptr ev_i) 0 (trunc i32 1))
-                  (store i64 (i64->ptr ev_i) 4 evfd)
-                  (call "rt_acr_sys_epoll_ctl" epfd 1 evfd ev_i)))
-              (store i32 (i64->ptr ev_i) 0 (trunc i32 arg1))
-              (store i64 (i64->ptr ev_i) 4 arg0)
-              (let ((ctl_rc i64 (call "rt_acr_sys_epoll_ctl" epfd 1 arg0 ev_i)))
-                (if (< ctl_rc 0)
-                  (progn
-                    (if (>= evfd 0) (sys-void close evfd))
-                    (sys-void close epfd)
-                    (store i64 (i64->ptr job) 56 ctl_rc)
-                    (store i64 (i64->ptr job) 88 ctl_rc)
-                    (ret))))
-              (let ((rc i64 0))
-                (while (== 1 1)
-                  (set! rc (call "rt_acr_sys_epoll_wait" epfd out_ev_i 1 arg2))
-                  (if (!= rc -4) (break)))
-                (if (>= evfd 0) (sys-void close evfd))
-                (sys-void close epfd)
-                (if (> rc 0)
-                  (progn
-                    (store i64 (i64->ptr job) 56 (zext i64 (load i32 (i64->ptr out_ev_i) 0)))
-                    (store i64 (i64->ptr job) 88 0))
-                  (progn
-                    (store i64 (i64->ptr job) 56 rc)
-                    (store i64 (i64->ptr job) 88 (if (< rc 0) rc 0))))
-                (ret)))))))))
+        (ret)))))
 
 ;; Emit dispatch for the remaining path operations, stdin, and subprocess jobs.
 (def- xa-acr-dio-dispatch-paths-and-proc ()
@@ -1999,7 +1937,7 @@
             (nofollow i64 (if (== (arch-id) 0) 131072 32768)))
         ,@(xa-acr-dio-dispatch-read)
         ,@(xa-acr-dio-dispatch-write)
-        ,@(xa-acr-dio-dispatch-stat-and-poll)
+        ,@(xa-acr-dio-dispatch-stat)
         ,@(xa-acr-dio-dispatch-paths-and-proc)
         ,@(xa-acr-dio-dispatch-ring-and-streams)
         (if (and (>= op 23) (<= op 25))

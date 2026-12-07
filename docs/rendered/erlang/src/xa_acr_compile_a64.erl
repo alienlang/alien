@@ -128,36 +128,33 @@ xa_acr_a64_scan_asm_lbls(Insts, Seen, Acc) ->
 xa_acr_a64_strip_svc_apple(Ir, Acc) ->
     case (Ir =:= nil orelse Ir =:= []) of
         true -> lists:reverse(Acc);
-        false -> case (al_car(Ir) =:= [lbl, "rt_acr_sys_epoll_wait"]) of
-            true -> xa_acr_a64_strip_svc_apple(xa_acr_a64_skip_to_ret(al_cdr(Ir)), Acc);
-            false -> case (al_car(Ir) =:= [lbl, "rt_acr_madvise"]) of
+        false -> case (al_car(Ir) =:= [lbl, "rt_acr_madvise"]) of
+            true -> xa_acr_a64_strip_svc_apple(
+                xa_acr_a64_skip_to_ret(al_cdr(Ir)),
+                xa_rev_prepend(
+                    [
+                        [lbl, "rt_acr_madvise"],
+                        ['stp-pre', 29, 30, 31, -2],
+                        ['mov-rr', 29, 31],
+                        [movz, 2, 5, 0],
+                        [bl, "madvise"],
+                        [sbfm, 0, 0, 0, 31],
+                        ['ldp-post', 29, 30, 31, 2],
+                        [ret]
+                    ],
+                    Acc
+                )
+            );
+            false -> case (al_car(Ir) =:= [lbl, "rt_acr_sys_mremap"]) of
                 true -> xa_acr_a64_strip_svc_apple(
                     xa_acr_a64_skip_to_ret(al_cdr(Ir)),
-                    xa_rev_prepend(
-                        [
-                            [lbl, "rt_acr_madvise"],
-                            ['stp-pre', 29, 30, 31, -2],
-                            ['mov-rr', 29, 31],
-                            [movz, 2, 5, 0],
-                            [bl, "madvise"],
-                            [sbfm, 0, 0, 0, 31],
-                            ['ldp-post', 29, 30, 31, 2],
-                            [ret]
-                        ],
-                        Acc
-                    )
+                    [[ret] | [[movn, 0, 21, 0] | al_cons([lbl, "rt_acr_sys_mremap"], Acc)]]
                 );
-                false -> case (al_car(Ir) =:= [lbl, "rt_acr_sys_mremap"]) of
-                    true -> xa_acr_a64_strip_svc_apple(
-                        xa_acr_a64_skip_to_ret(al_cdr(Ir)),
-                        [[ret] | [[movn, 0, 21, 0] | al_cons([lbl, "rt_acr_sys_mremap"], Acc)]]
-                    );
-                    false -> case ((al_car(Ir) =:= [movz, 8, 94, 0]) andalso
-                        al_pairp(al_cdr(Ir)) andalso
-                        (al_car(al_cdr(Ir)) =:= [svc, 0])) of
-                        true -> xa_acr_a64_strip_svc_apple(al_cdr(al_cdr(Ir)), al_cons([bl, "_exit"], Acc));
-                        false -> xa_acr_a64_strip_svc_apple(al_cdr(Ir), al_cons(al_car(Ir), Acc))
-                    end
+                false -> case ((al_car(Ir) =:= [movz, 8, 94, 0]) andalso
+                    al_pairp(al_cdr(Ir)) andalso
+                    (al_car(al_cdr(Ir)) =:= [svc, 0])) of
+                    true -> xa_acr_a64_strip_svc_apple(al_cdr(al_cdr(Ir)), al_cons([bl, "_exit"], Acc));
+                    false -> xa_acr_a64_strip_svc_apple(al_cdr(Ir), al_cons(al_car(Ir), Acc))
                 end
             end
         end
@@ -222,17 +219,8 @@ xa_acr_a64_manifest_for(A64AsmIr, Td) ->
                         _ ->
                             xa_tgt_linux_kernel_p(Td)
                     end,
-                    DioForms = xa_acr_c_drop_dio_epoll_forms(xa_acr_dio_forms(), nil),
-                    DioSigs = xa_acr_c_drop_dio_epoll_sigs(xa_acr_dio_expected_sigs(), nil),
                     AsmRoots = case al_truthy(LinuxK) of
-                        true ->
-                            xa_append_fast(
-                                xa_acr_rt_asm_roots(),
-                                xa_append_fast(
-                                    xa_acr_reactor_asm_roots(nil),
-                                    [["rt_acr_sys_epoll_wait", ["i64", "i64", "i64", "i64"], ["i64"]]]
-                                )
-                            );
+                        true -> xa_append_fast(xa_acr_rt_asm_roots(), xa_acr_reactor_asm_roots(nil));
                         false -> xa_acr_rt_asm_roots()
                     end,
                     xa_acr_mk_manifest(
@@ -240,7 +228,7 @@ xa_acr_a64_manifest_for(A64AsmIr, Td) ->
                         xa_append_fast(
                             xa_acr_rt_forms(),
                             xa_append_fast(
-                                DioForms,
+                                xa_acr_dio_forms(),
                                 xa_append_fast(
                                     xa_acr_reactor_forms(),
                                     xa_append_fast(
@@ -253,7 +241,7 @@ xa_acr_a64_manifest_for(A64AsmIr, Td) ->
                         xa_append_fast(
                             xa_acr_rt_expected_sigs(),
                             xa_append_fast(
-                                DioSigs,
+                                xa_acr_dio_expected_sigs(),
                                 xa_append_fast(
                                     xa_acr_reactor_expected_sigs(),
                                     xa_append_fast(

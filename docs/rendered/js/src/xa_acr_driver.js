@@ -1025,10 +1025,10 @@ function xaAcrReactorAsmLeaves(roots, m) {
   }
 }
 
-/** Include the legacy epoll stub, reachable from the dirty-I/O dispatcher with the reactor enabled. */
+/** Add the optional reactor syscall labels to the assembly leaf map. */
 // local
 function xaAcrOptionalAsmLeaves(m) {
-  return xaAcrReactorAsmLeaves(xaAcrReactorAsmRoots(true), xaSbPut("rt_acr_sys_epoll_wait", "rt_acr_sys_epoll_wait", m));
+  return xaAcrReactorAsmLeaves(xaAcrReactorAsmRoots(true), m);
 }
 
 /** Omit unreferenced syscall stub bodies. The x86-64 sigreturn failure label is local to its stub. */

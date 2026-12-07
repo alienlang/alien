@@ -879,10 +879,10 @@ def xa_acr_reactor_asm_leaves(roots, m):
         nm = head(head(roots))
         return xa_acr_reactor_asm_leaves(tail(roots), xa_sb_put(nm, nm, m))
 
-# Include the legacy epoll stub, reachable from the dirty-I/O dispatcher with the reactor enabled.
+# Add the optional reactor syscall labels to the assembly leaf map.
 # local
 def xa_acr_optional_asm_leaves(m):
-    return xa_acr_reactor_asm_leaves(xa_acr_reactor_asm_roots(True), xa_sb_put("rt_acr_sys_epoll_wait", "rt_acr_sys_epoll_wait", m))
+    return xa_acr_reactor_asm_leaves(xa_acr_reactor_asm_roots(True), m)
 
 # Omit unreferenced syscall stub bodies. The x86-64 sigreturn failure label is local to its stub.
 # local

@@ -326154,10 +326154,9 @@ NG U2 ^ !NG0 xA8w
     (let ((nm (car (car roots))))
       (xa-acr-reactor-asm-leaves (cdr roots) (xa-sb-put nm nm m)))))
 
-;; Include the legacy epoll stub, reachable from the dirty-I/O dispatcher with the reactor enabled.
+;; Add the optional reactor syscall labels to the assembly leaf map.
 (def- xa-acr-optional-asm-leaves (m)
-  (xa-acr-reactor-asm-leaves (xa-acr-reactor-asm-roots t)
-    (xa-sb-put "rt_acr_sys_epoll_wait" "rt_acr_sys_epoll_wait" m)))
+  (xa-acr-reactor-asm-leaves (xa-acr-reactor-asm-roots t) m))
 
 ;; Omit unreferenced syscall stub bodies. The x86-64 sigreturn failure label is local to its stub.
 (def- xa-acr-prune-asm-leaves (ir lbl-op leaves visited keep acc)
@@ -328018,18 +328017,6 @@ NG U2 ^ !NG0 xA8w
     (list 'svc 0)
     (list 'ret)))
 
-;; Emit legacy AArch64 rt_acr_sys_epoll_wait stub solely to satisfy dead op 9 in acr-dirty-io.aln.
-;; Active epoll/eventfd/getsockname AArch64 syscall stubs live in acr-reactor.aln.
-(def xa-acr-a64-dio-asm-ir ()
-  (list
-    ;; rt_acr_sys_epoll_wait(x0=epfd, x1=events, x2=maxevents, x3=timeout) -> epoll_pwait(..., NULL, 8).
-    (list 'lbl "rt_acr_sys_epoll_wait")
-    (list 'movz 4 0 0)
-    (list 'movz 5 8 0)
-    (list 'movz 8 22 0)
-    (list 'svc 0)
-    (list 'ret)))
-
 ;; Release an actor pin with acquire/release exclusives; tail-call recycle on the last pin.
 (def- xa-acr-a64-desc-release-ir ()
   (list
@@ -328078,7 +328065,7 @@ NG U2 ^ !NG0 xA8w
     (xa-acr-a64-clear-pairs 0 16)
     (cons '(lbl "rt_acr_clear_desc"))))
 
-;; Combine switch, polling, descriptor lifetime, and legacy syscall stubs for the native backend.
+;; Combine switch, polling, descriptor lifetime, and memory syscall stubs for the native backend.
 (def xa-acr-a64-switch-runtime-ir ()
   (xa-append-fast (xa-acr-a64-switch-ir)
     (xa-append-fast (xa-acr-a64-trampoline-ir)
@@ -328086,7 +328073,7 @@ NG U2 ^ !NG0 xA8w
         (xa-append-fast (xa-acr-a64-poll-ir)
           (xa-append-fast (xa-acr-a64-desc-release-ir)
             (xa-append-fast (xa-acr-a64-clear-ir)
-              (xa-append-fast (xa-acr-a64-madvise-ir) (xa-acr-a64-dio-asm-ir)))))))))
+              (xa-acr-a64-madvise-ir))))))))
 
 ;;; ============================================================================
 ;;; src/xa_acr_links.aln -- supervision Links, Exit Trapping & Exit Signals
@@ -337461,7 +337448,7 @@ NG U2 ^ !NG0 xA8w
     ,@(xa-acr-rt-sched-wake-stats)))
 
 ;;; ============================================================================
-;;; src/xa_acr_dirty_io.aln -- Dirty I/O ABI, State & Epoll
+;;; src/xa_acr_dirty_io.aln -- Dirty I/O ABI & State
 ;;; ============================================================================
 ;;; Pure Stage-0 compliant compiler module (xa-acr-dio-* prefix, zero non-tail
 ;;; direct self-recursion, no stock edits). Provides:
@@ -337469,14 +337456,12 @@ NG U2 ^ !NG0 xA8w
 ;;;     * Fast lane (cap 32, max 24 blocking SHM waits): regular-file read-file, write-file, append-file,
 ;;;       bytes-write-file, sys-stat, sys-lstat, sys-mkdir, sys-rename, sys-unlink, sys-readlink,
 ;;;       sys-getcwd, sys-readdir, fd-fdatasync, fd-fsync-dir, and shm-ring-call (OP 20)
-;;;     * Slow lane (cap 64, max 56 blocking waits): epoll_wait_fd, read-line, sys-exec,
+;;;     * Slow lane (cap 64, max 56 blocking waits): read-line, sys-exec,
 ;;;       proc-spawn, proc-write, proc-read-line, proc-wait, non-regular read-file streams (OP 21),
 ;;;       unblocking slow-lane write-file/append-file/bytes-write-file streams (OP 22), and contended fd-flock
 ;;;   - Zero-mmap small-read fast path: read-file (<= 4 KiB regular, zero-stat, or slow-lane stream) and
 ;;;     sys-readdir (<= 4 KiB packed names) write directly into caller-pinned stack scratch buffers,
 ;;;     escalating to mmap only when payloads exceed 4 KiB
-;;;   - Linux epoll_create1 / epoll_ctl / epoll_wait / eventfd2 ASM syscall stubs
-;;;   - Nonblocking rt_acr_epoll_wait_fd(fd, events, timeout_ms) -> i64
 ;;;   - GC-safe off-heap dirty-pool wrappers for blocking filesystem builtins:
 ;;;     read-file, write-file, append-file, bytes-write-file,
 ;;;     sys-stat, sys-mkdir, sys-rename, sys-unlink
@@ -337670,49 +337655,13 @@ NG U2 ^ !NG0 xA8w
     "rt_acr_io_fd_fdatasync" "rt_acr_io_fd_fsync_dir"))
 
 ;;; ============================================================================
-;;; 3. Handwritten x86-64 Syscall Stubs for epoll_create1/ctl/wait & eventfd2
-;;; ============================================================================
-
-;; Emit forward normalized x86-64 ASM IR for raw Linux epoll and eventfd2 syscalls.
-;; Linux x86-64 numbers: epoll_create1=291, epoll_ctl=233, epoll_wait=232, eventfd2=290.
-(def xa-acr-dio-asm-ir ()
-  (reverse
-    (xa-asm nil
-      (label "rt_acr_sys_epoll_create1")
-      (mov-ri 0 291)
-      (syscall)
-      (ret)
-      (label "rt_acr_sys_epoll_ctl")
-      (mov-rr 10 1)
-      (mov-ri 0 233)
-      (syscall)
-      (ret)
-      (label "rt_acr_sys_epoll_wait")
-      (mov-rr 10 1)
-      (mov-ri 0 232)
-      (syscall)
-      (ret)
-      (label "rt_acr_sys_eventfd2")
-      (mov-ri 0 290)
-      (syscall)
-      (ret))))
-
-;; Declare handwritten ASM root signatures checked by xa-acr-c-check-asm-calls.
-(def xa-acr-dio-asm-roots ()
-  (list
-    (list "rt_acr_sys_epoll_create1" (list "i64") (list "i64"))
-    (list "rt_acr_sys_epoll_ctl" (list "i64" "i64" "i64" "i64") (list "i64"))
-    (list "rt_acr_sys_epoll_wait" (list "i64" "i64" "i64" "i64") (list "i64"))
-    (list "rt_acr_sys_eventfd2" (list "i64" "i64") (list "i64"))))
-
-;;; ============================================================================
-;;; 4. Trusted Alien-S v2 Dirty I/O Pool & Wrapper Routines
+;;; 3. Trusted Alien-S v2 Dirty I/O Pool & Wrapper Routines
 ;;; ============================================================================
 ;;; Dirty I/O Job Struct layout (128 bytes, stack-pinned on caller while parked):
 ;;;   +0:  next     (i64) intrusive FIFO queue link
 ;;;   +8:  act      (i64) AcrActor* to wake via rt_acr_wake_from_io
 ;;;   +16: op       (i64) 1=read 2=write 3=append 4=bytes_write 5=stat
-;;;                       6=mkdir 7=rename 8=unlink 9=epoll_wait_fd ... 19=proc_wait
+;;;                       6=mkdir 7=rename 8=unlink (9 unused) 10=lstat ... 19=proc_wait
 ;;;                       20=shm-ring-call wait (arg0 = rt_shm_tab entry, arg1 = deadline ns)
 ;;;                       21=read-file slow-lane stream (arg0 = open nonblocking fd, arg1 = scratch)
 ;;;                       22=write-file/append-file/bytes-write-file slow-lane stream (arg0 = fd or -1,
@@ -337722,10 +337671,10 @@ NG U2 ^ !NG0 xA8w
 ;;;                          +104 = short retry count (saturates at 4))
 ;;;                       24=fd-fdatasync (arg0 = borrowed fd), 25=fd-fsync-dir (arg0 = detached path)
 ;;;   +24: arg0     (i64) cpath1 or fd
-;;;   +32: arg1     (i64) cpath2 / data_buf / events_mask
-;;;   +40: arg2     (i64) data_len / timeout_ms
+;;;   +32: arg1     (i64) cpath2 / data_buf
+;;;   +40: arg2     (i64) data_len
 ;;;   +48: arg3     (i64) sandbox_level or (mode | (sb << 16))
-;;;   +56: res0     (i64) rc / out_buf / revents
+;;;   +56: res0     (i64) rc / out_buf
 ;;;   +64: res1     (i64) out_len / st_mode
 ;;;   +72: res2     (i64) out_cap / st_size
 ;;;   +80: res3     (i64) st_mtime
@@ -337755,23 +337704,9 @@ NG U2 ^ !NG0 xA8w
     (data "acr_d_dio_argv_big" "string" "sys-exec/proc-spawn: argv exceeds 1048576 entries\n")
     (data "acr_d_dio_argv_bytes" "string" "sys-exec/proc-spawn: argv exceeds 16777216 bytes\n")))
 
-;; Emit the actor-side epoll wait and read-file wrappers.
+;; Emit the actor-side read-file wrapper that parks the caller during blocking reads.
 (def- xa-acr-dio-abi-read ()
   '(
-    ;; Nonblocking epoll wait on fd with events mask and bounded timeout_ms (clamped to 0..60000 ms).
-    (routine "rt_acr_epoll_wait_fd" ((fd_i64 i64) (events_i64 i64) (timeout_ms_i64 i64)) -> (i64)
-      (attrs noguard)
-      (let* ((act i64 (call "rt_acr_current_actor"))
-             (job i64 (ptr->i64 (alloca 128)))
-             (tmo i64 (if (or (< timeout_ms_i64 0) (> timeout_ms_i64 60000)) 60000 timeout_ms_i64)))
-        (store i64 (i64->ptr job) 16 9)
-        (store i64 (i64->ptr job) 24 fd_i64)
-        (store i64 (i64->ptr job) 32 events_i64)
-        (store i64 (i64->ptr job) 40 tmo)
-        (store i64 (i64->ptr job) 48 0)
-        (call-void "rt_acr_dio_submit_and_wait" act job)
-        (ret (load i64 (i64->ptr job) 56))))
-
     ;; Nonblocking dirty-pool wrapper for (read-file path).
     (routine "rt_acr_io_read_file" ((path val)) -> (val)
       (call-void "rt_w1s_chk_cap" 2)
@@ -338676,7 +338611,6 @@ NG U2 ^ !NG0 xA8w
     (list "rt_acr_dio_fast_ensure" nil nil)
     (list "rt_acr_dio_enqueue" (list "i64" "i64") nil)
     (list "rt_acr_dio_submit_and_wait" (list "i64" "i64") nil)
-    (list "rt_acr_epoll_wait_fd" (list "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_io_read_file" (list "val") (list "val"))
     (list "rt_acr_dio_finish_write_handoff" (list "i64" "i64" "i64" "i64" "i64" "i64") nil)
     (list "rt_acr_io_write_file" (list "val" "val") (list "val"))
@@ -338704,7 +338638,7 @@ NG U2 ^ !NG0 xA8w
     (list "rt_acr_io_fd_fsync_dir" (list "val") (list "val"))))
 
 ;;; ============================================================================
-;;; 5. Builtin Closure Map & Combined Manifest Helpers
+;;; 4. Builtin Closure Map & Combined Manifest Helpers
 ;;; ============================================================================
 
 ;; Extend fn-lbl-map with first-class ACR dirty I/O builtin closure mappings.
@@ -338740,8 +338674,8 @@ NG U2 ^ !NG0 xA8w
     (xa-append-fast (xa-acr-rt-forms) (xa-acr-dio-forms))
     (xa-append-fast (xa-acr-rt-expected-sigs) (xa-acr-dio-expected-sigs))
     nil
-    (xa-append-fast (xa-acr-rt-asm-ir) (xa-acr-dio-asm-ir))
-    (xa-append-fast (xa-acr-rt-asm-roots) (xa-acr-dio-asm-roots))
+    (xa-acr-rt-asm-ir)
+    (xa-acr-rt-asm-roots)
     (xa-append-fast (xa-acr-rt-data-ir) (xa-acr-dio-data-ir))
     (xa-append-fast (xa-acr-rt-data-labels) (xa-acr-dio-data-labels))
     (xa-append-fast (xa-acr-rt-reloc-targets) (xa-acr-dio-reloc-targets))))
@@ -340485,8 +340419,8 @@ NG U2 ^ !NG0 xA8w
           (store i64 (i64->ptr job) 88 0)
           (ret))))))
 
-;; Emit dispatch for the first metadata operations and epoll wait.
-(def- xa-acr-dio-dispatch-stat-and-poll ()
+;; Emit dispatch for stat, mkdir, rename, and unlink jobs.
+(def- xa-acr-dio-dispatch-stat ()
   '(
     ;; OP 5: sys-stat
     (if (== op 5)
@@ -340517,69 +340451,7 @@ NG U2 ^ !NG0 xA8w
       (let ((rc i64 (sys unlinkat -100 arg0 0)))
         (store i64 (i64->ptr job) 56 rc)
         (store i64 (i64->ptr job) 88 0)
-        (ret)))
-    ;; OP 9 is submitted only by the standalone dirty-I/O manifest's legacy fd wait.
-    ;; Bundled ACR uses the reactor instead; omit this path when the reactor is absent.
-    (if (== op 9)
-      (impl
-        (acr-no-reactor (progn))
-        (apple
-          (let ((pfd_i i64 (ptr->i64 (alloca 8))))
-            (store i32 (i64->ptr pfd_i) 0 (trunc i32 arg0))
-            (store i16 (i64->ptr pfd_i) 4 (trunc i16 arg1))
-            (store i16 (i64->ptr pfd_i) 6 (trunc i16 0))
-            (let ((rc i64 0))
-              ;; Retry on EINTR like the Linux epoll path (poll with the same timeout).
-              (while (== 1 1)
-                (set! rc (call "rt_pal_poll" pfd_i 1 arg2))
-                (if (!= rc -4) (break)))
-              (if (> rc 0)
-                (progn
-                  (store i64 (i64->ptr job) 56 (and (zext i64 (load i16 (i64->ptr pfd_i) 6)) 65535))
-                  (store i64 (i64->ptr job) 88 0))
-                (progn
-                  (store i64 (i64->ptr job) 56 rc)
-                  (store i64 (i64->ptr job) 88 (if (< rc 0) rc 0))))
-              (ret))))
-        (portable
-          (let ((epfd i64 (call "rt_acr_sys_epoll_create1" 524288)))
-            (if (< epfd 0)
-              (progn
-                (store i64 (i64->ptr job) 56 epfd)
-                (store i64 (i64->ptr job) 88 epfd)
-                (ret)))
-            (let ((evfd i64 (call "rt_acr_sys_eventfd2" 0 526336))
-                  (ev_i i64 (ptr->i64 (alloca 16)))
-                  (out_ev_i i64 (ptr->i64 (alloca 16))))
-              (if (>= evfd 0)
-                (progn
-                  (store i32 (i64->ptr ev_i) 0 (trunc i32 1))
-                  (store i64 (i64->ptr ev_i) 4 evfd)
-                  (call "rt_acr_sys_epoll_ctl" epfd 1 evfd ev_i)))
-              (store i32 (i64->ptr ev_i) 0 (trunc i32 arg1))
-              (store i64 (i64->ptr ev_i) 4 arg0)
-              (let ((ctl_rc i64 (call "rt_acr_sys_epoll_ctl" epfd 1 arg0 ev_i)))
-                (if (< ctl_rc 0)
-                  (progn
-                    (if (>= evfd 0) (sys-void close evfd))
-                    (sys-void close epfd)
-                    (store i64 (i64->ptr job) 56 ctl_rc)
-                    (store i64 (i64->ptr job) 88 ctl_rc)
-                    (ret))))
-              (let ((rc i64 0))
-                (while (== 1 1)
-                  (set! rc (call "rt_acr_sys_epoll_wait" epfd out_ev_i 1 arg2))
-                  (if (!= rc -4) (break)))
-                (if (>= evfd 0) (sys-void close evfd))
-                (sys-void close epfd)
-                (if (> rc 0)
-                  (progn
-                    (store i64 (i64->ptr job) 56 (zext i64 (load i32 (i64->ptr out_ev_i) 0)))
-                    (store i64 (i64->ptr job) 88 0))
-                  (progn
-                    (store i64 (i64->ptr job) 56 rc)
-                    (store i64 (i64->ptr job) 88 (if (< rc 0) rc 0))))
-                (ret)))))))))
+        (ret)))))
 
 ;; Emit dispatch for the remaining path operations, stdin, and subprocess jobs.
 (def- xa-acr-dio-dispatch-paths-and-proc ()
@@ -340776,7 +340648,7 @@ NG U2 ^ !NG0 xA8w
             (nofollow i64 (if (== (arch-id) 0) 131072 32768)))
         ,@(xa-acr-dio-dispatch-read)
         ,@(xa-acr-dio-dispatch-write)
-        ,@(xa-acr-dio-dispatch-stat-and-poll)
+        ,@(xa-acr-dio-dispatch-stat)
         ,@(xa-acr-dio-dispatch-paths-and-proc)
         ,@(xa-acr-dio-dispatch-ring-and-streams)
         (if (and (>= op 23) (<= op 25))
@@ -355429,33 +355301,6 @@ NG U2 ^ !NG0 xA8w
 ;;; 3. Full ACR Compilation Pipeline (Trusted Bundled Manifest Only)
 ;;; ============================================================================
 
-;; Filter out legacy rt_acr_epoll_wait_fd from dirty-io forms (replaced by acr-reactor.aln).
-(def xa-acr-c-drop-dio-epoll-forms (forms acc)
-  (if (null forms)
-    (reverse acc)
-    (let* ((f (car forms))
-           (is-ep (and (pairp f) (equal (xa-air-rt-kw-str (car f)) "routine")
-                       (pairp (cdr f)) (equal (nth 1 f) "rt_acr_epoll_wait_fd"))))
-      (xa-acr-c-drop-dio-epoll-forms (cdr forms) (if is-ep acc (cons f acc))))))
-
-;; Filter out legacy rt_acr_epoll_wait_fd from dirty-io expected-sigs (replaced by acr-reactor.aln).
-(def xa-acr-c-drop-dio-epoll-sigs (sigs acc)
-  (if (null sigs)
-    (reverse acc)
-    (let ((s (car sigs)))
-      (xa-acr-c-drop-dio-epoll-sigs (cdr sigs)
-        (if (equal (car s) "rt_acr_epoll_wait_fd") acc (cons s acc))))))
-
-;; Emit legacy x86-64 rt_acr_sys_epoll_wait stub solely to satisfy dead op 9 in untouched acr-dirty-io.aln.
-(def- xa-acr-c-legacy-epoll-wait-asm ()
-  (reverse
-    (xa-asm nil
-      (label "rt_acr_sys_epoll_wait")
-      (mov-rr 10 1)
-      (mov-ri 0 232)
-      (syscall)
-      (ret))))
-
 ;; Construct the combined ACR runtime + dirty I/O + epoll reactor + par manifest for x86-64 compilation.
 (def- xa-acr-c-full-manifest ()
   (xa-acr-c-full-manifest-r15 nil))
@@ -355464,23 +355309,17 @@ NG U2 ^ !NG0 xA8w
 ;; touch %gs, FSGSBASE or arch_prctl, in place of the GS-based Linux ones, and the Android reactor stubs (io_uring and
 ;; epoll_pwait2 return -ENOSYS without a syscall).
 (def- xa-acr-c-full-manifest-r15 (r15-p)
-  (let* ((dio-forms (xa-acr-c-drop-dio-epoll-forms (xa-acr-dio-forms) nil))
-         (dio-sigs (xa-acr-c-drop-dio-epoll-sigs (xa-acr-dio-expected-sigs) nil))
-         (all-forms (xa-append-fast (xa-acr-rt-forms)
-                      (xa-append-fast dio-forms
+  (let* ((all-forms (xa-append-fast (xa-acr-rt-forms)
+                      (xa-append-fast (xa-acr-dio-forms)
                         (xa-append-fast (xa-acr-reactor-forms)
                           (xa-append-fast (xa-acr-par-forms) (xa-acr-lib-forms))))))
          (all-sigs (xa-append-fast (xa-acr-rt-expected-sigs)
-                     (xa-append-fast dio-sigs
+                     (xa-append-fast (xa-acr-dio-expected-sigs)
                        (xa-append-fast (xa-acr-reactor-expected-sigs)
                          (xa-append-fast (xa-acr-par-expected-sigs) (xa-acr-lib-expected-sigs))))))
          (all-asm (xa-append-fast (if r15-p (xa-acr-rt-asm-ir-r15) (xa-acr-rt-asm-ir))
-                    (xa-append-fast (if r15-p (xa-acr-reactor-x64-asm-ir-android) (xa-acr-reactor-x64-asm-ir))
-                      (xa-acr-c-legacy-epoll-wait-asm))))
-         (all-roots (xa-append-fast (xa-acr-rt-asm-roots)
-                      (xa-append-fast (xa-acr-reactor-asm-roots t)
-                        (list (list "rt_acr_sys_epoll_wait"
-                                (list "i64" "i64" "i64" "i64") (list "i64"))))))
+                    (if r15-p (xa-acr-reactor-x64-asm-ir-android) (xa-acr-reactor-x64-asm-ir))))
+         (all-roots (xa-append-fast (xa-acr-rt-asm-roots) (xa-acr-reactor-asm-roots t)))
          (all-data (xa-append-fast (xa-acr-rt-data-ir)
                      (xa-append-fast (xa-acr-dio-data-ir)
                        (xa-append-fast (xa-acr-reactor-data-ir)
@@ -356701,9 +356540,6 @@ NG U2 ^ !NG0 xA8w
 (def- xa-acr-a64-strip-svc-apple (ir acc)
   (cond
     ((null ir) (reverse acc))
-    ;; Drop dead Linux-only rt_acr_sys_epoll_wait stub completely on Apple.
-    ((equal (car ir) (list 'lbl "rt_acr_sys_epoll_wait"))
-     (xa-acr-a64-strip-svc-apple (xa-acr-a64-skip-to-ret (cdr ir)) acc))
     ;; Replace Linux SYS_madvise (233) with libSystem madvise(addr, len, MADV_FREE = 5) on Apple (any Linux advice
     ;; releases the pages lazily); returns the sign-extended int result (0, or -1 on failure).
     ((equal (car ir) (list 'lbl "rt_acr_madvise"))
@@ -356769,23 +356605,18 @@ NG U2 ^ !NG0 xA8w
         (if (not (xa-acr-ok-p lsr))
           (error (cdr lsr))
           (let* ((linux-k (or (null td) (xa-tgt-linux-kernel-p td)))
-                 (dio-forms (xa-acr-c-drop-dio-epoll-forms (xa-acr-dio-forms) nil))
-                 (dio-sigs (xa-acr-c-drop-dio-epoll-sigs (xa-acr-dio-expected-sigs) nil))
                  (asm-roots (if linux-k
-                              (xa-append-fast (xa-acr-rt-asm-roots)
-                                (xa-append-fast (xa-acr-reactor-asm-roots nil)
-                                  (list (list "rt_acr_sys_epoll_wait"
-                                          (list "i64" "i64" "i64" "i64") (list "i64")))))
+                              (xa-append-fast (xa-acr-rt-asm-roots) (xa-acr-reactor-asm-roots nil))
                               (xa-acr-rt-asm-roots))))
             (xa-acr-mk-manifest
               "xa_acr_runtime_dio_reactor_par_a64"
               (xa-append-fast (xa-acr-rt-forms)
-                (xa-append-fast dio-forms
+                (xa-append-fast (xa-acr-dio-forms)
                   (xa-append-fast (xa-acr-reactor-forms)
                     (xa-append-fast (xa-acr-reactor-apple-forms-for td)
                       (xa-append-fast (xa-acr-par-forms) (xa-acr-lib-forms))))))
               (xa-append-fast (xa-acr-rt-expected-sigs)
-                (xa-append-fast dio-sigs
+                (xa-append-fast (xa-acr-dio-expected-sigs)
                   (xa-append-fast (xa-acr-reactor-expected-sigs)
                     (xa-append-fast (xa-acr-reactor-apple-sigs-for td)
                       (xa-append-fast (xa-acr-par-expected-sigs) (xa-acr-lib-expected-sigs))))))

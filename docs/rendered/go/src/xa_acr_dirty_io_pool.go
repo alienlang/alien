@@ -5381,9 +5381,9 @@ func xaAcrDioDispatchWrite() any {
 	}
 }
 
-// Emit dispatch for the first metadata operations and epoll wait.
+// Emit dispatch for stat, mkdir, rename, and unlink jobs.
 // local
-func xaAcrDioDispatchStatAndPoll() any {
+func xaAcrDioDispatchStat() any {
 	return []any{
 		[]any{
 			alSym("if"),
@@ -5474,224 +5474,6 @@ func xaAcrDioDispatchStatAndPoll() any {
 				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 56, alSym("rc")},
 				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 88, 0},
 				[]any{alSym("ret")},
-			},
-		},
-		[]any{
-			alSym("if"),
-			[]any{alSym("=="), alSym("op"), 9},
-			[]any{
-				alSym("impl"),
-				[]any{alSym("acr-no-reactor"), []any{alSym("progn")}},
-				[]any{
-					alSym("apple"),
-					[]any{
-						alSym("let"),
-						[]any{[]any{alSym("pfd_i"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 8}}}},
-						[]any{
-							alSym("store"),
-							alSym("i32"),
-							[]any{alSym("i64->ptr"), alSym("pfd_i")},
-							0,
-							[]any{alSym("trunc"), alSym("i32"), alSym("arg0")},
-						},
-						[]any{
-							alSym("store"),
-							alSym("i16"),
-							[]any{alSym("i64->ptr"), alSym("pfd_i")},
-							4,
-							[]any{alSym("trunc"), alSym("i16"), alSym("arg1")},
-						},
-						[]any{
-							alSym("store"),
-							alSym("i16"),
-							[]any{alSym("i64->ptr"), alSym("pfd_i")},
-							6,
-							[]any{alSym("trunc"), alSym("i16"), 0},
-						},
-						[]any{
-							alSym("let"),
-							[]any{[]any{alSym("rc"), alSym("i64"), 0}},
-							[]any{
-								alSym("while"),
-								[]any{alSym("=="), 1, 1},
-								[]any{
-									alSym("set!"),
-									alSym("rc"),
-									[]any{alSym("call"), "rt_pal_poll", alSym("pfd_i"), 1, alSym("arg2")},
-								},
-								[]any{alSym("if"), []any{alSym("!="), alSym("rc"), -4}, []any{alSym("break")}},
-							},
-							[]any{
-								alSym("if"),
-								[]any{alSym(">"), alSym("rc"), 0},
-								[]any{
-									alSym("progn"),
-									[]any{
-										alSym("store"),
-										alSym("i64"),
-										[]any{alSym("i64->ptr"), alSym("job")},
-										56,
-										[]any{
-											alSym("and"),
-											[]any{
-												alSym("zext"),
-												alSym("i64"),
-												[]any{alSym("load"), alSym("i16"), []any{alSym("i64->ptr"), alSym("pfd_i")}, 6},
-											},
-											65535,
-										},
-									},
-									[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 88, 0},
-								},
-								[]any{
-									alSym("progn"),
-									[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 56, alSym("rc")},
-									[]any{
-										alSym("store"),
-										alSym("i64"),
-										[]any{alSym("i64->ptr"), alSym("job")},
-										88,
-										[]any{alSym("if"), []any{alSym("<"), alSym("rc"), 0}, alSym("rc"), 0},
-									},
-								},
-							},
-							[]any{alSym("ret")},
-						},
-					},
-				},
-				[]any{
-					alSym("portable"),
-					[]any{
-						alSym("let"),
-						[]any{[]any{alSym("epfd"), alSym("i64"), []any{alSym("call"), "rt_acr_sys_epoll_create1", 524288}}},
-						[]any{
-							alSym("if"),
-							[]any{alSym("<"), alSym("epfd"), 0},
-							[]any{
-								alSym("progn"),
-								[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 56, alSym("epfd")},
-								[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 88, alSym("epfd")},
-								[]any{alSym("ret")},
-							},
-						},
-						[]any{
-							alSym("let"),
-							[]any{
-								[]any{alSym("evfd"), alSym("i64"), []any{alSym("call"), "rt_acr_sys_eventfd2", 0, 526336}},
-								[]any{alSym("ev_i"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 16}}},
-								[]any{alSym("out_ev_i"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 16}}},
-							},
-							[]any{
-								alSym("if"),
-								[]any{alSym(">="), alSym("evfd"), 0},
-								[]any{
-									alSym("progn"),
-									[]any{
-										alSym("store"),
-										alSym("i32"),
-										[]any{alSym("i64->ptr"), alSym("ev_i")},
-										0,
-										[]any{alSym("trunc"), alSym("i32"), 1},
-									},
-									[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ev_i")}, 4, alSym("evfd")},
-									[]any{alSym("call"), "rt_acr_sys_epoll_ctl", alSym("epfd"), 1, alSym("evfd"), alSym("ev_i")},
-								},
-							},
-							[]any{
-								alSym("store"),
-								alSym("i32"),
-								[]any{alSym("i64->ptr"), alSym("ev_i")},
-								0,
-								[]any{alSym("trunc"), alSym("i32"), alSym("arg1")},
-							},
-							[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ev_i")}, 4, alSym("arg0")},
-							[]any{
-								alSym("let"),
-								[]any{
-									[]any{
-										alSym("ctl_rc"),
-										alSym("i64"),
-										[]any{alSym("call"), "rt_acr_sys_epoll_ctl", alSym("epfd"), 1, alSym("arg0"), alSym("ev_i")},
-									},
-								},
-								[]any{
-									alSym("if"),
-									[]any{alSym("<"), alSym("ctl_rc"), 0},
-									[]any{
-										alSym("progn"),
-										[]any{
-											alSym("if"),
-											[]any{alSym(">="), alSym("evfd"), 0},
-											[]any{alSym("sys-void"), alSym("close"), alSym("evfd")},
-										},
-										[]any{alSym("sys-void"), alSym("close"), alSym("epfd")},
-										[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 56, alSym("ctl_rc")},
-										[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 88, alSym("ctl_rc")},
-										[]any{alSym("ret")},
-									},
-								},
-							},
-							[]any{
-								alSym("let"),
-								[]any{[]any{alSym("rc"), alSym("i64"), 0}},
-								[]any{
-									alSym("while"),
-									[]any{alSym("=="), 1, 1},
-									[]any{
-										alSym("set!"),
-										alSym("rc"),
-										[]any{
-											alSym("call"),
-											"rt_acr_sys_epoll_wait",
-											alSym("epfd"),
-											alSym("out_ev_i"),
-											1,
-											alSym("arg2"),
-										},
-									},
-									[]any{alSym("if"), []any{alSym("!="), alSym("rc"), -4}, []any{alSym("break")}},
-								},
-								[]any{
-									alSym("if"),
-									[]any{alSym(">="), alSym("evfd"), 0},
-									[]any{alSym("sys-void"), alSym("close"), alSym("evfd")},
-								},
-								[]any{alSym("sys-void"), alSym("close"), alSym("epfd")},
-								[]any{
-									alSym("if"),
-									[]any{alSym(">"), alSym("rc"), 0},
-									[]any{
-										alSym("progn"),
-										[]any{
-											alSym("store"),
-											alSym("i64"),
-											[]any{alSym("i64->ptr"), alSym("job")},
-											56,
-											[]any{
-												alSym("zext"),
-												alSym("i64"),
-												[]any{alSym("load"), alSym("i32"), []any{alSym("i64->ptr"), alSym("out_ev_i")}, 0},
-											},
-										},
-										[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 88, 0},
-									},
-									[]any{
-										alSym("progn"),
-										[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 56, alSym("rc")},
-										[]any{
-											alSym("store"),
-											alSym("i64"),
-											[]any{alSym("i64->ptr"), alSym("job")},
-											88,
-											[]any{alSym("if"), []any{alSym("<"), alSym("rc"), 0}, alSym("rc"), 0},
-										},
-									},
-								},
-								[]any{alSym("ret")},
-							},
-						},
-					},
-				},
 			},
 		},
 	}
@@ -6181,7 +5963,7 @@ func xaAcrDioPoolFd() any {
 // Emit worker dispatch, splicing op fragments under the same job locals.
 // local
 func xaAcrDioPoolDispatch() any {
-	return alQuasiquote(alList(alList(alSym("routine"), "rt_acr_dio_exec_job", alList(alList(alSym("job"), alSym("i64"))), alSym("->"), nil, alList(alSym("attrs"), alSym("noguard")), alList(alSym("let"), alList(alList(alSym("op"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("job")), 16)), alList(alSym("arg0"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("job")), 24)), alList(alSym("arg1"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("job")), 32)), alList(alSym("arg2"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("job")), 40)), alList(alSym("arg3"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("job")), 48)), alList(alSym("nofollow"), alSym("i64"), alList(alSym("if"), alList(alSym("=="), alList(alSym("arch-id")), 0), 131072, 32768))), alUnquoteSplice(xaAcrDioDispatchRead()), alUnquoteSplice(xaAcrDioDispatchWrite()), alUnquoteSplice(xaAcrDioDispatchStatAndPoll()), alUnquoteSplice(xaAcrDioDispatchPathsAndProc()), alUnquoteSplice(xaAcrDioDispatchRingAndStreams()), alList(alSym("if"), alList(alSym("and"), alList(alSym(">="), alSym("op"), 23), alList(alSym("<="), alSym("op"), 25)), alList(alSym("call-void"), "rt_acr_dio_exec_fd", alSym("job"), alSym("op"), alSym("arg0"), alSym("arg1")))))))
+	return alQuasiquote(alList(alList(alSym("routine"), "rt_acr_dio_exec_job", alList(alList(alSym("job"), alSym("i64"))), alSym("->"), nil, alList(alSym("attrs"), alSym("noguard")), alList(alSym("let"), alList(alList(alSym("op"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("job")), 16)), alList(alSym("arg0"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("job")), 24)), alList(alSym("arg1"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("job")), 32)), alList(alSym("arg2"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("job")), 40)), alList(alSym("arg3"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("job")), 48)), alList(alSym("nofollow"), alSym("i64"), alList(alSym("if"), alList(alSym("=="), alList(alSym("arch-id")), 0), 131072, 32768))), alUnquoteSplice(xaAcrDioDispatchRead()), alUnquoteSplice(xaAcrDioDispatchWrite()), alUnquoteSplice(xaAcrDioDispatchStat()), alUnquoteSplice(xaAcrDioDispatchPathsAndProc()), alUnquoteSplice(xaAcrDioDispatchRingAndStreams()), alList(alSym("if"), alList(alSym("and"), alList(alSym(">="), alSym("op"), 23), alList(alSym("<="), alSym("op"), 25)), alList(alSym("call-void"), "rt_acr_dio_exec_fd", alSym("job"), alSym("op"), alSym("arg0"), alSym("arg1")))))))
 }
 
 // Emit lane selection and OS thread creation.
