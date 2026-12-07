@@ -1,0 +1,79 @@
+;;; Scale and cancellation regressions. Each boolean corresponds to an independently callable case.
+(import result :as r)
+(import exp.heat_cond :as c)
+(import exp.heat_rad :as rad)
+(import exp.quant_math :as m)
+
+;; Load typed fixtures without a wrapper around the solver result.
+(def- (must a) ((v (r/Result a str))) -> a
+  (match v ((r/Ok x) x) ((r/Err e) (error e))))
+
+;; Keep fixture construction separate from the numerical reference rules.
+(defmacro fv (xs) `(f64-vec-from-list (list ,@xs)))
+
+;; Require an absolute tolerance and a finite result; Err must not pass as a numerical zero.
+(def- near ((v (r/Result f64 str)) (ref f64) (tol f64)) -> bool
+  (match v ((r/Ok x) (f64< (m/abs-f (f64- x ref)) tol)) ((r/Err _) nil)))
+
+;; Independent 75-digit evaluations of the analytic primitive cover both axes and a narrow strip.
+(def aligned () -> bool
+  (and (near (rad/heat-view-factor-aligned 1.0e-6 1.0e-6 1.0e6 1.0e6 1.0) 0.9999999999967268 1.0e-14)
+       (near (rad/heat-view-factor-aligned 1.0 1.0 1.0e5 1.0e5 1.0) 0.999999999672676 1.0e-14)
+       (near (rad/heat-view-factor-aligned 0.01 3.0 10.0 4.0 1.0) 0.8347191577648534 1.0e-14)
+       (near (rad/heat-view-factor-aligned 10.0 4.0 0.01 3.0 1.0) 0.0006260393683236401 1.0e-17)))
+
+;; The short-side factor approaches 1/2 from below even when the width squared underflows.
+(def perpendicular () -> bool
+  (and (near (rad/heat-view-factor 'perpendicular 1.0e-12 1.0e6 1.0) 0.49999999999536365 1.0e-14)
+       (near (rad/heat-view-factor 'perpendicular 1.0e-17 1.0 1.0) 0.5 1.0e-15)
+       (near (rad/heat-view-factor 'perpendicular 1.0e-180 1.0 1.0) 0.5 1.0e-15)
+       (near (rad/heat-view-factor 'perpendicular 1.0e6 1.0e-12 1.0) 4.9999999999536365e-19 1.0e-31)))
+
+;; The fixed-to-Robin slab has an exact linear profile, independent of its cross-sectional area.
+(def steady () -> bool
+  (let* ((a (must (c/heat-boundary 'fixed 400.0 0.0 0.0))) (b (must (c/heat-boundary 'robin 300.0 1.0 0.0)))
+         (ext 1.0e-16) (lim (c/heat-default-limits)))
+    (match (c/heat-cond-1d-steady 'slab (fv (0.0 0.5 1.0)) ext 1.0 0.0 300.0 a b lim)
+      ((r/Err _) nil)
+      ((r/Ok s) (and (near (r/Ok (f64-vec-ref (c/heatsteady-temperature s) 2)) 350.0 1.0e-12)
+                     (near (r/Ok (f64/ (c/heatsteady-inlet s) ext)) 50.0 1.0e-12)
+                     (near (r/Ok (f64/ (c/heatsteady-outlet s) ext)) 50.0 1.0e-12))))))
+
+;; In the stiff limit the insulated two-cell CN update reflects each cell across their conserved mean.
+(def transient () -> bool
+  (let ((b (must (c/heat-boundary 'adiabatic 300.0 0.0 0.0))))
+    (match (c/heat-cond-1d-transient 'slab 0.0 1.0 1.0 1.0 (fv (1.0 3.0)) b b 1.0e17 1 (c/heat-default-limits))
+      ((r/Err _) nil)
+      ((r/Ok u) (and (near (r/Ok (f64-vec-ref u 0)) 3.0 1.0e-13)
+                     (near (r/Ok (f64-vec-ref u 1)) 1.0 1.0e-13)
+                     (near (r/Ok (f64+ (f64-vec-ref u 0) (f64-vec-ref u 1))) 4.0 1.0e-13))))))
+
+;; A flux-free surface has E_b=J even as its emissivity tends to zero.
+(def flux () -> bool
+  (match (rad/heat-radiosity-solve 3 (fv (1.0 1.0 1.0)) (fv (0.8 1.0e-18 0.6))
+           (fv (0.0 0.5 0.5 0.5 0.0 0.5 0.5 0.5 0.0)) (i64-vec-from-list (list 0 1 0))
+           (fv (1000.0 0.0 500.0)) (c/heat-default-limits))
+    ((r/Err _) nil)
+    ((r/Ok x) (let* ((j (f64-vec-ref (rad/heatradiosity-j x) 1)) (tj (f64-vec-ref (rad/heatradiosity-temperature x) 1))
+                    (t0 (f64sqrt (f64sqrt (f64/ j 5.670374419e-8)))))
+               (and (f64> tj 500.0) (f64< tj 1000.0) (near (r/Ok tj) t0 1.0e-12))))))
+
+;; Rescaling areas must distinguish a valid underflowed exchange product from a nonreciprocal one.
+(def reciprocity () -> bool
+  (let* ((areas (fv (1.0e-200 2.0e-200))) (eps (fv (0.8 0.6))) (mode (i64-vec-make 2 0))
+         (temp (fv (400.0 300.0))) (lim (c/heat-default-limits))
+         (good (rad/heat-radiosity-solve 2 areas eps (fv (1.0 2.0e-150 1.0e-150 1.0)) mode temp lim))
+         (bad (rad/heat-radiosity-solve 2 areas eps (fv (1.0 1.0e-150 2.0e-150 1.0)) mode temp lim)))
+    (and (match good ((r/Err _) nil) ((r/Ok v) (finite-energy? (rad/heatradiosity-q v))))
+         (match bad ((r/Err _) t) ((r/Ok _) nil)))))
+
+;; The scale test's representable heat exchange rounds to zero in watts.
+(def- finite-energy? ((x f64-vec)) -> bool
+  (and (f64= (f64-vec-ref x 0) 0.0) (f64= (f64-vec-ref x 1) 0.0)))
+
+;; Do not short-circuit across categories: the old implementation must show every failing row.
+(def main () -> str
+  (let ((a (aligned)) (b (perpendicular)) (c0 (steady)) (d (transient)) (e (flux)) (f (reciprocity)))
+    (cat (if (and a b c0 d e f) "HEAT_REVIEW_OK " "HEAT_REVIEW_FAIL ")
+         "aligned=" (str a) " perpendicular=" (str b) " steady=" (str c0) " transient=" (str d)
+         " flux=" (str e) " reciprocity=" (str f))))
