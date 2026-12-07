@@ -207,6 +207,44 @@
              (r/err-p (e/dist-gev-cdf (q/nan) 0.0 1.0 -0.5)))
       "EVT_SUPPORT_OK" (error "EVT support extension"))))
 
+;; Verifies cancellation-free Frank (positive and negative anti-diagonal) and Gumbel high-theta accuracy and symmetry.
+(def review-copula-high-theta () -> str
+  (let ((flp16 (ok (c/dist-copula-logpdf 'frank 0.5 0.5 1e16 0.0)))
+        (flp20 (ok (c/dist-copula-logpdf 'frank 0.5 0.5 1e20 0.0)))
+        (flpm16 (ok (c/dist-copula-logpdf 'frank 0.5 0.5 -1e16 0.0)))
+        (flp73 (ok (c/dist-copula-logpdf 'frank 0.7 0.3 -1e16 0.0)))
+        (flp37 (ok (c/dist-copula-logpdf 'frank 0.3 0.7 -1e16 0.0)))
+        (fh73 (ok (c/dist-copula-h 'frank 0.7 0.3 -1e16 0.0)))
+        (fc73 (ok (c/dist-copula-cdf 'frank 0.7 0.3 -1e16 0.0)))
+        (fh91 (ok (c/dist-copula-h 'frank 0.9 0.1 -1e16 0.0)))
+        (fh16 (ok (c/dist-copula-h 'frank 0.5 0.5 1e16 0.0)))
+        (fh20 (ok (c/dist-copula-h 'frank 0.5 0.5 1e20 0.0)))
+        (fhm16 (ok (c/dist-copula-h 'frank 0.5 0.5 -1e16 0.0)))
+        (flpoff (ok (c/dist-copula-logpdf 'frank 0.5 0.500000000001 1e12 0.0)))
+        (fhoff (ok (c/dist-copula-h 'frank 0.5 0.500000000001 1e12 0.0)))
+        (glp16 (ok (c/dist-copula-logpdf 'gumbel 0.5 0.5 1e16 0.0)))
+        (glp20 (ok (c/dist-copula-logpdf 'gumbel 0.5 0.5 1e20 0.0)))
+        (gh16 (ok (c/dist-copula-h 'gumbel 0.5 0.5 1e16 0.0)))
+        (gh20 (ok (c/dist-copula-h 'gumbel 0.5 0.5 1e20 0.0))))
+    (cat "COP_HIGH_THETA_OK:" (bits (close "frank lp 1e16" flp16 35.45506712678484 1e-12)) ":"
+      (bits (close "frank lp 1e20" flp20 44.66540749876102 1e-12)) ":"
+      (bits (close "frank lp -1e16" flpm16 35.45506712678484 1e-12)) ":"
+      (bits (close "frank lp 0.7 0.3 -1e16" flp73 35.37899919451082 1e-12)) ":"
+      (bits (close "frank lp 0.3 0.7 -1e16" flp37 35.37899919451082 1e-12)) ":"
+      (bits (close "frank lp anti-diag sym" flp73 flp37 1e-13)) ":"
+      (bits (close "frank h 0.7 0.3 -1e16" fh73 0.3646793141878816 1e-13)) ":"
+      (bits (close "frank cdf 0.7 0.3 -1e16" fc73 4.536253905406688e-17 1e-29)) ":"
+      (bits (close "frank h 0.9 0.1 -1e16" fh91 0.5689468834146614 1e-13)) ":"
+      (bits (close "frank h 1e16" fh16 0.5 1e-14)) ":"
+      (bits (close "frank h 1e20" fh20 0.5 1e-14)) ":"
+      (bits (close "frank h -1e16" fhm16 0.5 1e-14)) ":"
+      (bits (close "frank lp off" flpoff 26.004507963622302 1e-12)) ":"
+      (bits (close "frank h off" fhoff 0.7310542292136136 1e-13)) ":"
+      (bits (close "gumbel lp 1e16" glp16 36.51472722792645 1e-12)) ":"
+      (bits (close "gumbel lp 1e20" glp20 45.72506759990263 1e-12)) ":"
+      (bits (close "gumbel h 1e16" gh16 0.5 1e-14)) ":"
+      (bits (close "gumbel h 1e20" gh20 0.5 1e-14)))))
+
 ;; Returns a compact, exactly reproducible transcript with real numerical bits.
 (def main () -> str
   (cat "DIST_ORACLES " (sobol) " " (exact-boxes) " " (symmetry) " "
@@ -224,4 +262,4 @@
     (evt-fit 0.0 nil 1.2 1.4492071828431121 -0.043772274776076 -54.41701882846619) " "
     (evt-fit 0.35 nil 1.2 1.4370487095182825 0.3121346896810299 -68.66377390791062) " "
     (recovery 'gaussian 0.58 0.0) " " (recovery 'clayton 1.4 0.0) " " (recovery 'gumbel 1.85 0.0) " "
-    (review-t-boundary) " " (review-evt-tail) " " (review-evt-support) " ALL_TESTS_PASSED"))
+    (review-t-boundary) " " (review-evt-tail) " " (review-evt-support) " " (review-copula-high-theta) " ALL_TESTS_PASSED"))
