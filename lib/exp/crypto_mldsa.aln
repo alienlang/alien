@@ -363,13 +363,12 @@
       (let ((o (fxshl i 8)))
         (times-challenge (n/product-at v o c 0 s o 256 nil) c s (fx+ i 1) cnt))))
 
-  ;; Extract high or low parts of a canonical vector using public parameters.
+  ;; Extract high or low parts of a canonical vector using public parameters (allocation-free decompose-ct).
   (def- parts ((v !i64-vec) (s i64-vec) (i i64) (end i64) (g i64) (high bool)) -> !i64-vec
     (if (fx= i end)
       v
-      (let* ((r (i64-vec-ref s i))
-             (x (if high (n/high-bits r g) (n/low-bits r g))))
-        (parts (put v i x) s (fx+ i 1) end g high))))
+      (bind ((hi i64) (lo i64)) (n/decompose-ct (i64-vec-ref s i) g)
+        (parts (put v i (if high hi lo)) s (fx+ i 1) end g high))))
 
   ;; Compute each hint bit without revealing its position before acceptance.
   (def- hints ((v !i64-vec) (r i64-vec) (ct0 i64-vec) (i i64) (end i64) (g i64)) -> !i64-vec
