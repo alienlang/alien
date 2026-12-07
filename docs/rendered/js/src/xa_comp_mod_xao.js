@@ -2617,7 +2617,8 @@ function xaXaoA64ExtSigsLoop(extlist, localSet, mvRetMap, acc) {
     const raw = tail(ent);
     const ar = (pairp(raw) ? head(raw) : raw);
     const rest = (pairp(raw) ? tail(raw) : 0n);
-    const cmask0 = (pairp(rest) ? tail(rest) : 0n);
+    const crest = (pairp(rest) ? tail(rest) : 0n);
+    const cmask0 = (pairp(crest) ? head(crest) : crest);
     const cmask = (numberp(cmask0) ? cmask0 : 0n);
     const nm = xaXaoExtName(sym_2);
     if ((!(xaSbGet(nm, localSet) === null))) {
@@ -2699,6 +2700,7 @@ function xaCompileXaoA64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, xa
   const mod0 = xaCmodUpd(mod0b, _objpfx, objid);
   const mod0e = xaXaoSeedExterns(extalist, mod0);
   const mod1a = xaXifScanUnit(mforms, objid, xaTgxExtItems(ifitems), ifm, privmap, mod0e);
+  const _ffi = xaFfiValidateMod(mod1a);
   const genRefs = xaXaoGenStdRefs(xaCmodXcmfuns(mod1a));
   const mod1 = xaRstlLowerCmod(xaXaoSeedGenRefs(genRefs, mod1a));
   const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(mod1, null));
@@ -2724,19 +2726,25 @@ function xaCompileXaoA64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, xa
   const fnLblMap0 = xaXaoA64OverlayMap(mapKeys(fnLblMapLoc), fnLblMapLoc, fnLblMapExt);
   const dataMap = xaBeA64BuildDataMapLoop(modData, new Map());
   const lmod = xaAirOptCompileHmod(null, hmod);
+  const verifyIr = xaCliVerifyIrP();
+  const _verify = (
+    al_truthy(verifyIr)
+      ? xaAirM4bRequireVerified(xaAirVerifyModExtOpts(lmod, null, extSigs))
+      : true
+  );
   const lfuncs = xaAirModFuncs(lmod);
   const fnLblMap = xaAirRegLiftedLamsPfxLoop(lfuncs, fnLblMap0, objid, 0n);
   const lamDacc = xaAirEmitLamClosLoop(lfuncs, fnLblMap, topFn, xaCmodXcmfuns(mod1ty), xaCmodXcmdata(mod1ty));
   const cmod0b = xaBeA64CmodSetData(mod1ty, lamDacc);
   const fSp = xaAirSplitTopFn(lfuncs, topFn, xaCmodXcmfuns(cmod0b), null, null);
-  const uRes = xaBeA64CompileModLoopOpts(head(fSp), fnLblMap, dataMap, cmod0b, null, null, null);
+  const uRes = xaBeA64CompileModLoopOpts(head(fSp), fnLblMap, dataMap, cmod0b, null, verifyIr, null);
   const uPl = (al_truthy(xaAirErrP(uRes)) ? (() => { throw new Error(tail(uRes)); })() : tail(uRes));
   const uIrs = nth(0n, uPl);
   const cmod0c1 = xaBeA64CmodResetCode(nth(1n, uPl));
   const tRes = (
     (tail(fSp) === null)
       ? xaAirOk([null, cmod0c1])
-      : xaBeA64CompileModLoopOpts(tail(fSp), fnLblMap, dataMap, cmod0c1, null, null, null)
+      : xaBeA64CompileModLoopOpts(tail(fSp), fnLblMap, dataMap, cmod0c1, null, verifyIr, null)
   );
   const tPl = (al_truthy(xaAirErrP(tRes)) ? (() => { throw new Error(tail(tRes)); })() : tail(tRes));
   const tIrs = nth(0n, tPl);

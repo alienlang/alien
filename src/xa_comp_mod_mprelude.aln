@@ -1796,9 +1796,11 @@
         (let* ((a (xa-air-v-get-attr (xa-air-fn-attrs afn) "ipa-owner"))
                (io (if (and (pairp a) (stringp (cdr a))) (cdr a) nil))
                (ofid0 (if (stringp io) (xa-air-lbl-user-fid io fn-lbl-map) nil))
-               (owner (if (not (null ofid0))
-                        io
-                        (if (stringp io) (xa-air-lam-owner io) (xa-air-lam-owner fname))))
+               (owner
+                 (cond
+                   ((not (null ofid0)) io)
+                   ((stringp io) (xa-air-lam-owner io))
+                   (t (xa-air-lam-owner fname))))
                (ofid (if (not (null ofid0)) ofid0 (xa-air-lbl-user-fid owner fn-lbl-map)))
                (flbl (xa-cat3 objpfx "xfn_lam_" (str idx)))
                (clbl (if (null ofid)
@@ -1982,12 +1984,15 @@
 ;; Dump AIR-H, AIR-L, and AIR-lowered x86-64 MIR for external machine verification (alien-ir-verify --file).
 ;; Format:
 ;;   (xa-air-mir-dump <mode-str> <air-h-mod> <air-l-mod> ((<fn-lbl> <n-gc-slots> <tot-bytes> <noguard-p> <insts> <jtbls>) ...))
-(def xa-dump-air-mir-fns-loop (funcs fn-lbl-map data-map cmod acc)
+(def xa-dump-air-mir-fns-loop (funcs fn-lbl-map data-map cmod facts ipra acc)
   (if (null funcs)
     (xa-join-rev (cons ")" acc))
     (let* ((afn (car funcs))
            (old-data (xa-cmod-xcmdata cmod))
-           (res (xa-be-x64-compile-fn-opts afn fn-lbl-map data-map cmod nil t)))
+           (res (if (null facts)
+                  (xa-be-x64-compile-fn-opts afn fn-lbl-map data-map cmod nil t)
+                  (xa-be-x64-compile-fn-with-facts-ipra afn fn-lbl-map data-map cmod nil t
+                    (nth 0 facts) (nth 1 facts) (nth 2 facts) (nth 3 facts) (if (null ipra) nil (at ipra 1))))))
       (if (xa-air-err-p res)
         (error (cdr res))
         (let* ((payload (cdr res))
@@ -1997,7 +2002,7 @@
                (n-gc-slots (nth 1 meta))
                (tot-bytes (nth 2 meta))
                (noguard-p (xa-air-v-has-attr-p (xa-air-fn-attrs afn) "noguard"))
-               (opt (xa-peephole-for-mod ir-list new-cmod))
+               (opt (xa-peephole-for-mod (xa-be-x64-ipra-align ipra afn ir-list) new-cmod))
                (ninsts (xa-norm-insts opt))
                (flbl (xa-be-x64-fn-lbl (xa-air-fn-name afn) fn-lbl-map))
                (jtbls (xa-dump-air-mir-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map) nil))
@@ -2007,7 +2012,8 @@
                         (if noguard-p " t\n" " nil\n")
                         (xa-ir-sexp-list ninsts)
                         (xa-cat3 " " (xa-dump-air-mir-jtbls-sexp jtbls) ")\n"))))
-          (xa-dump-air-mir-fns-loop (cdr funcs) fn-lbl-map data-map new-cmod (cons entry acc)))))))
+          (xa-dump-air-mir-fns-loop (cdr funcs) fn-lbl-map data-map new-cmod facts
+            (xa-be-x64-ipra-record ipra afn ir-list) (cons entry acc)))))))
 
 ;; Lower and optimize a module through AIR-H, AIR-L, and x86-64 MIR, serializing all three
 ;; stages into one `(xa-air-mir-dump ...)` S-expression for the IR verifier.
@@ -2027,7 +2033,15 @@
          (cmod0b (xa-air-emit-lam-clos lfuncs fn-lbl-map top-fn cmod0))
          (sh (xa-air-print-mod hmod))
          (sl (xa-air-print-mod lmod))
-         (smir (xa-dump-air-mir-fns-loop lfuncs fn-lbl-map data-map cmod0b (cons "(\n" nil)))
+         ;; Preserve the existing dump modes (including CT fixtures), and audit production module facts separately.
+         (production-p (and m4b-p o2))
+         (target (xa-air-ra-target-x64))
+         (nhr (if production-p (xa-be-x64-mk-nhr-ctx lfuncs target) nil))
+         (facts (if production-p
+                  (list target (xa-be-x64-compute-sv-lbls lfuncs fn-lbl-map) (xa-be-x64-compute-nogc-fns lfuncs) nhr)
+                  nil))
+         (smir (xa-dump-air-mir-fns-loop lfuncs fn-lbl-map data-map cmod0b facts
+                 (if production-p (xa-be-x64-ipra-init lfuncs nhr) nil) (cons "(\n" nil)))
          (mode-str
            (cond
              (m4b-p (if o2 "\"air-m4b-o2\"" "\"air-m4b\""))
@@ -2056,6 +2070,11 @@
 (def xa-dump-air-m4b-mir-to (forms out-path) (!fs-rw !jit !io !try)
   (let* ((src (xa-dump-air-mir-sexp-core forms t nil))
          (_ (write-file out-path src)))
+    "OK"))
+
+;; Dump the shaken M4b -O2 path for independent production AIR/MIR checks.
+(def xa-dump-air-m4b-mir-o2-to (forms out-path) (!fs-rw !jit !io !try)
+  (let ((_ (write-file out-path (xa-dump-air-mir-sexp-core forms t t))))
     "OK"))
 
 ;; Format one symbolic AArch64 MIR instruction tuple as a single-line S-expression.

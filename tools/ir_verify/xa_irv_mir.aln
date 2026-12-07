@@ -962,7 +962,7 @@
                               (or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60)))
                        (fx+ idx 1)
                        blk-start)))
-       (if (or (not (numberp op)) (< op 0) (> op 207) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+       (if (or (not (numberp op)) (< op 0) (> op 211) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
          (values nil 0)
          (bind (rmask wmask _xrm _xwm) (xav-amir-rw-masks ins)
            (bind (d1 tk1)

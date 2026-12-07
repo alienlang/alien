@@ -36,7 +36,7 @@ def al_list_head_or(xs, d):  # head of list or default when empty
 
 # Return the single-line CLI usage string for alien-link.
 def xal_usage_line() -> str:
-    return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [--json] | --self-test | --help"
+    return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [--verify-ir] [--json] | --self-test | --help"
 
 # Check whether the leading CLI argument requests help (--help or -h).
 def xal_help_arg_p(cli_args: XalStrlist) -> bool:
@@ -59,6 +59,9 @@ def xa_cli_main() -> int:
         elif al_eq(opts, sym("help")):
             print(xal_usage_line())
             return 0
+        elif (al_truthy(al_at(opts, 7)) and al_truthy(al_at(opts, 10))):
+            print("ERROR: --verify-ir cannot be combined with --self-test")
+            return 1
         elif al_truthy(al_at(opts, 7)):
             stats, serr = xal_run_self_test_all(al_at(opts, 2))
             if al_truthy(serr):
@@ -93,14 +96,14 @@ def xa_cli_main() -> int:
             workers = al_at(opts, 4)
             bss_sz = al_at(opts, 5)
             as_json = al_at(opts, 6)
-            tc_mode = al_at(opts, 9)
+            mode = xal_compiler_build_mode(al_at(opts, 9), al_at(opts, 10))
             target = al_at(opts, 8)
             if (al_equal(man, "") or al_equal(out_elf, "") or al_equal(comp, "")):
                 print("ERROR: --manifest, --out-elf, and --compiler are required unless --self-test is set")
                 return 1
             else:
                 cdir = (xal_path_join(xal_path_dirname(out_elf), ".xao_cache") if al_equal(cdir0, "") else cdir0)
-                st, berr = xal_build_manifest_target_tc(man, out_elf, comp, cdir, cons(workers, bss_sz), target, tc_mode)
+                st, berr = xal_build_manifest_target_tc(man, out_elf, comp, cdir, cons(workers, bss_sz), target, mode)
                 if al_truthy(berr):
                     print(("ERROR: " + berr))
                     return 1

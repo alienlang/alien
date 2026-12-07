@@ -2019,17 +2019,7 @@ export function xaCompileAirM4bElfDbg(forms: unknown, capsStr: unknown, shk: unk
     null
   );
   const mod1c = xaCmodUpd(al_at(hd, 0n), _dbg, xaDwsCtx(nth(1n, dbg)));
-  const mres0 = al_at(hd, 1n);
-  const r = xaTry(
-    (() => {
-      return xaAirM4bOverlapElf(mod1c, mres0, o2, prof);
-    })
-  );
-  const cap = (
-    al_equal(al_at(r, 0n), sym("ok"))
-      ? al_at(r, 1n)
-      : xaCompileAirM4bCmodElf(xaAirPrepCmodCanonTail(mod1c, mres0, o2), prof)
-  );
+  const cap = xaAirM4bElfFromPrep(mod1c, al_at(hd, 1n), o2, prof);
   if ((vecp(cap) && al_eq(al_at(cap, 0n), sym("xa-dwarf-capture")))) {
     return xaDwarfElfFromCapture(cap, dbg, null);
   } else {

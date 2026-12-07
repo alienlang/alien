@@ -202,12 +202,11 @@ def xa_air_xao_x64_par_merge(res_vec, idx, nchunks, cmod, new_id, irs_rev, syms,
             cbigord = xa_cmod_xcmbigord(cm)
             return xa_air_xao_x64_par_merge(res_vec, al_wrap((idx + 1)), nchunks, cmod, new_id, xa_rev_prepend(cirs, irs_rev), xa_par_merge_intern_map(csymord, syms), xa_append_fast(csymord, symord), xa_par_merge_intern_map(cstrord, strs), xa_append_fast(cstrord, strord), xa_par_merge_intern_map(cbigord, bigs), xa_append_fast(cbigord, bigord), xa_append_fast(xa_cmod_xcmquos(cm), quos), xa_append_fast(xa_cmod_xcmdata(cm), data))
 
-# Compile AIR-L functions to per-function x86-64 IR lists for an XAO object: sequentially below 32 functions,
-# else in 8 `pmap-vec` workers over a pre-interned module (label ids stay disjoint per worker).
-def xa_air_xao_x64_compile_par(funcs, mod_data, fn_lbl_map, data_map, cmod):
+# Compile XAO functions sequentially for checked builds or below 32 functions, otherwise use pre-interned workers.
+def xa_air_xao_x64_compile_par(funcs, mod_data, fn_lbl_map, data_map, cmod, check_p):
     nfuncs = xa_list_len(funcs)
-    if (nfuncs < 32):
-        return xa_be_x64_compile_mod_loop_opts(funcs, fn_lbl_map, data_map, cmod, None, None, None)
+    if (al_truthy(check_p) or (nfuncs < 32)):
+        return xa_be_x64_compile_mod_loop_opts(funcs, fn_lbl_map, data_map, cmod, None, check_p, None)
     else:
         cmodp = (cmod if (mod_data is None) else xa_air_preintern_data_loop(mod_data, cmod))
         nworkers = 8
@@ -253,6 +252,7 @@ def xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems
     mod0 = xa_cmod_upd(mod0b, _objpfx, objid)
     mod0e = xa_xao_seed_externs(extalist, mod0)
     mod1a = xa_xif_scan_unit(mforms, objid, xa_tgx_ext_items(ifitems), ifm, privmap, mod0e)
+    _ffi = xa_ffi_validate_mod(mod1a)
     gen_refs = xa_xao_gen_std_refs(xa_cmod_xcmfuns(mod1a))
     mod1 = xa_rstl_lower_cmod(xa_xao_seed_gen_refs(gen_refs, mod1a))
     mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, None))
@@ -278,18 +278,24 @@ def xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems
     fn_lbl_map0 = xa_xao_a64_overlay_map(map_keys(fn_lbl_map_loc), fn_lbl_map_loc, fn_lbl_map_ext)
     data_map = xa_air_build_data_map_loop(mod_data, {})
     lmod = xa_air_opt_compile_hmod(None, hmod)
+    verify_ir = xa_cli_verify_ir_p()
+    _verify = (
+        xa_air_m4b_require_verified(xa_air_verify_mod_ext_opts(lmod, None, ext_sigs))
+        if al_truthy(verify_ir)
+        else True
+    )
     lfuncs = xa_air_mod_funcs(lmod)
     fn_lbl_map = xa_air_reg_lifted_lams_pfx_loop(lfuncs, fn_lbl_map0, objid, 0)
     cmod0b = xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, mod1ty)
     f_sp = xa_air_split_top_fn(lfuncs, top_fn, xa_cmod_xcmfuns(cmod0b), None, None)
-    u_res = xa_air_xao_x64_compile_par(head(f_sp), mod_data, fn_lbl_map, data_map, cmod0b)
+    u_res = xa_air_xao_x64_compile_par(head(f_sp), mod_data, fn_lbl_map, data_map, cmod0b, verify_ir)
     u_pl = (raise_err(tail(u_res)) if al_truthy(xa_air_err_p(u_res)) else tail(u_res))
     u_irs = nth(0, u_pl)
     cmod0c1 = xa_cmod_upd(nth(1, u_pl), _code, None)
     t_res = (
         xa_air_ok([None, cmod0c1])
         if (tail(f_sp) is None)
-        else xa_air_xao_x64_compile_par(tail(f_sp), mod_data, fn_lbl_map, data_map, cmod0c1)
+        else xa_air_xao_x64_compile_par(tail(f_sp), mod_data, fn_lbl_map, data_map, cmod0c1, verify_ir)
     )
     t_pl = (raise_err(tail(t_res)) if al_truthy(xa_air_err_p(t_res)) else tail(t_res))
     t_irs = nth(0, t_pl)
@@ -349,7 +355,7 @@ def xa_compile_rt_xao_air_x64_fmt(xao7_p):
     rt_fn_lbl_map = tail(rt_pr)
     cmod0 = xa_cmod_upd(xa_cmod_new(), _objpfx, "_rt_")
     rt_dm = xa_be_x64_build_data_map_loop(xa_air_mod_data(rt_mod), {})
-    rt_res = xa_air_xao_x64_compile_par(xa_air_mod_funcs(rt_mod), xa_air_mod_data(rt_mod), rt_fn_lbl_map, rt_dm, cmod0)
+    rt_res = xa_air_xao_x64_compile_par(xa_air_mod_funcs(rt_mod), xa_air_mod_data(rt_mod), rt_fn_lbl_map, rt_dm, cmod0, None)
     rt_pl = (raise_err(tail(rt_res)) if al_truthy(xa_air_err_p(rt_res)) else tail(rt_res))
     rt_irs = nth(0, rt_pl)
     cmod1 = xa_cmod_upd(nth(1, rt_pl), _code, None)

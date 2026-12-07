@@ -5407,9 +5407,10 @@ func xaBeWasmLayoutData(preRecs any, bcloRefs any, mc3 any) any {
 	return []any{segs, amap, ffiBase, ffiLimit, mmapBase, alTail(p2)}
 }
 
-// Compile a verified AIR-L module (plus the shaken portable runtime) to a binary .wasm module byte list.
+// Verify user AIR before emitting Wasm. Lowering marks modules with validated extern-c imports privileged for FFI.
 func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any, libP any, libPfx any, exps any, exts any, tgtDesc any, nurseryBytes any) any {
-	check := xaAirVerifyModOpts(lmod, true)
+	ffiPrivP := alAnd(pairp(exts), func() any { return xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged") })
+	check := xaAirVerifyModOpts(lmod, ffiPrivP)
 	_ = func() any { if alTruthy(alHead(check)) { return true }; return func() any { panic(xaAirDrvJoinErrs(nth(1, check), "")) }() }()
 	td := tgtDesc
 	wasi := xaTgtWasiP(td)

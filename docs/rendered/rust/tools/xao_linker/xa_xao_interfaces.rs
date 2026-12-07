@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 246 fns, 0 structs | 47 effectful]
+// [Alien pure view (rust) | 250 fns, 0 structs | 48 effectful]
 // effects: sys-exec=5, spawn=3
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -504,18 +504,22 @@ pub fn xal_xao6_missing_err_p(out_s: String, err_s: String) -> bool {
 
 /// Execute the compiler to emit an object file, preferring direct XAO7 with automatic fallback to XAO1.
 // !caps: (!io !fs !exec)
-pub fn xal_compile_one_xao_exec(cmd: XalStrlist, tmp_xao1: String) -> Val {
+pub fn xal_compile_one_xao_exec(cmd: XalStrlist, tmp_xao1: String, verify_ir: bool) -> Val {
+    let tail_2 = append(
+        vec!["--raw", "--out", tmp_xao1],
+        (if al_truthy(&(verify_ir)) { vec!["--", "--verify-ir"] } else { None })
+    );
     let x6_cmd = xal_xao6_cmd(cmd);
     if x6_cmd.is_none() {
-        sys_exec(append(cmd, vec!["--raw", "--out", tmp_xao1]), "")
+        sys_exec(append(cmd, tail_2), "")
     } else {
-        let r6 = sys_exec(append(x6_cmd, vec!["--raw", "--out", tmp_xao1]), "");
+        let r6 = sys_exec(append(x6_cmd, tail_2), "");
         let rc6 = head(r6);
         if (rc6 == 0) {
             r6
         } else if al_truthy(&(xal_xao6_missing_err_p(head(tail(r6)), nth(2, r6)))) {
             sys_unlink(tmp_xao1);
-            sys_exec(append(cmd, vec!["--raw", "--out", tmp_xao1]), "")
+            sys_exec(append(cmd, tail_2), "")
         } else {
             r6
         }
@@ -525,8 +529,15 @@ pub fn xal_compile_one_xao_exec(cmd: XalStrlist, tmp_xao1: String) -> Val {
 /// Invoke the compiler into a temp file, convert XAO1 to XAO7 if needed, and atomically write an HMAC-signed .xao2.
 // !caps: (!io !fs !exec)
 pub fn xal_compile_one_xao_nt(cmd: XalStrlist, out_xao2: String, label: String, cache_dir: String, tag: String, key: String, ts: String) -> Val {
+    xal_compile_one_xao_mode(cmd, out_xao2, label, cache_dir, tag, key, ts, None)
+}
+
+/// Compile and authenticate a cache object under the job's explicit verification mode.
+// local
+// !caps: (!io !fs !exec)
+fn xal_compile_one_xao_mode(cmd: XalStrlist, out_xao2: String, label: String, cache_dir: String, tag: String, key: String, ts: String, verify_ir: bool) -> Val {
     let tmp_xao1 = xal_path_join(cache_dir, concat(".tmp_x1_", tag, "_", ts, ".xao"));
-    let res = xal_compile_one_xao_exec(cmd, tmp_xao1);
+    let res = xal_compile_one_xao_exec(cmd, tmp_xao1, verify_ir);
     let rc = head(res);
     let out_s = head(tail(res));
     let err_s = nth(2, res);
@@ -758,6 +769,31 @@ pub fn xal_exec_mexp_job_nt(job: Vec<Val>, ts: String) -> Val {
     }
 }
 
+/// Encode verification in the compiler build mode used by both cache keys and worker jobs.
+pub fn xal_compiler_build_mode(tc_mode: String, verify_ir: bool) -> String {
+    if al_truthy(&(verify_ir)) {
+        concat(tc_mode, "+verify-ir")
+    } else {
+        tc_mode
+    }
+}
+
+/// Detect the verification suffix in an internally constructed compiler build mode.
+pub fn xal_verify_ir_mode_p(mode: String) -> bool {
+    (string_find(mode, "+verify-ir", 0) >= 0)
+}
+
+/// Recover the typecheck mode from an internally constructed compiler build mode.
+// local
+fn xal_build_tc_mode(mode: String) -> String {
+    let i = string_find(mode, "+verify-ir", 0);
+    if (i < 0) {
+        mode
+    } else {
+        (&mode[0..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    }
+}
+
 /// Execute a base (_runtime/_stdlib) or user-unit XAO compilation job with TOCTOU-checked temp inputs.
 // !caps: (!io !fs !exec)
 pub fn xal_exec_compile_job_xao_nt(job: Vec<Val>, ts: String) -> Val {
@@ -768,7 +804,7 @@ pub fn xal_exec_compile_job_xao_nt(job: Vec<Val>, ts: String) -> Val {
         let call_fn = al_at(job, 2);
         let label = al_at(job, 3);
         let cdir = al_at(job, 4);
-        xal_compile_one_xao_nt(vec![comp, "--call", call_fn], out_xao2, label, cdir, label, al_at(job, 7), ts)
+        xal_compile_one_xao_mode(vec![comp, "--call", call_fn], out_xao2, label, cdir, label, al_at(job, 7), ts, al_vec_get_or(job, 8, None))
     } else {
         let src_path = al_at(job, 2);
         let obj_id = al_at(job, 3);
@@ -779,7 +815,8 @@ pub fn xal_exec_compile_job_xao_nt(job: Vec<Val>, ts: String) -> Val {
         let idx = al_at(meta, 3);
         let orig_path = al_vec_get_or(meta, 5, src_path);
         let mode_tag = al_vec_get_or(meta, 6, None);
-        let tc_mode = al_vec_get_or(meta, 7, "");
+        let mode = al_vec_get_or(meta, 7, "");
+        let tc_mode = xal_build_tc_mode(mode);
         let call_fn = xal_xme_call_fn(
             (if (al_eq(mode_tag, true) || (mode_tag == "aarch64-linux")) { "xa-compile-xao-a64" } else { "xa-compile-xao-air-x64" }),
             src_path
@@ -817,7 +854,7 @@ pub fn xal_exec_compile_job_xao_nt(job: Vec<Val>, ts: String) -> Val {
         } else {
             bytes_write_file(ext_b, ext_tmp, 420);
             bytes_write_file(source, src_tmp, 420);
-            let err = xal_compile_one_xao_nt(tc_argv, out_xao2, concat(stem, " (", orig_path, ")"), cdir, tag, al_at(job, 7), ts);
+            let err = xal_compile_one_xao_mode(tc_argv, out_xao2, concat(stem, " (", orig_path, ")"), cdir, tag, al_at(job, 7), ts, xal_verify_ir_mode_p(mode));
             sys_unlink(ext_tmp);
             sys_unlink(src_tmp);
             err

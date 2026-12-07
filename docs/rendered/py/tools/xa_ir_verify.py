@@ -422,7 +422,7 @@ def xav_file_label(cfg: XaiCfgMap) -> str:
     else:
         return cfg.get("file-label")
 
-# Verify a single .aln source file's AIR-H/AIR-L/MIR under AIR, AIR m4b, and AIR -O2.
+# Verify a source file's AIR-H, AIR-L, and MIR in both baseline and shaken -O2 builds.
 # !caps: (!io !fs-ro !exec !try)
 def xav_run_file_mode(cfg: XaiCfgMap, td: str, t0) -> int:
     comp = cfg.get("compiler")
@@ -444,7 +444,11 @@ def xav_run_file_mode(cfg: XaiCfgMap, td: str, t0) -> int:
                 if (ok3 is None):
                     return xav_finish(td, t0, None, (lbl + " (AIR -O2): " + m3))
                 else:
-                    return xav_finish(td, t0, True, ("file=" + lbl + " air(air_fns=" + str(af1) + ",mir_fns=" + str(mf1) + ",mir_insts=" + str(mi1) + ")" + " air-m4b(air_fns=" + str(af2) + ",mir_fns=" + str(mf2) + ",mir_insts=" + str(mi2) + ")" + " air-o2(air_fns=" + str(af3) + ",mir_fns=" + str(mf3) + ",mir_insts=" + str(mi3) + ")"))
+                    ok4, m4, af4, mf4, mi4 = xav_verify_lisp_air_m4b_o2_rt(comp, lp, td, "file_air_m4b_o2", rt_tbls)
+                    if (ok4 is None):
+                        return xav_finish(td, t0, None, (lbl + " (AIR m4b -O2): " + m4))
+                    else:
+                        return xav_finish(td, t0, True, ("file=" + lbl + " air(air_fns=" + str(af1) + ",mir_fns=" + str(mf1) + ",mir_insts=" + str(mi1) + ")" + " air-m4b(air_fns=" + str(af2) + ",mir_fns=" + str(mf2) + ",mir_insts=" + str(mi2) + ")" + " air-o2(air_fns=" + str(af3) + ",mir_fns=" + str(mf3) + ",mir_insts=" + str(mi3) + ")" + " air-m4b-o2(air_fns=" + str(af4) + ",mir_fns=" + str(mf4) + ",mir_insts=" + str(mi4) + ")"))
 
 # Source-file mode for the selected --arch, after imports are resolved (xav-resolve-file-cfg).
 # !caps: (!io !fs-ro !exec !try)
@@ -699,8 +703,7 @@ def xa_cli_main():
                     td = tail(td_res)
                     if al_truthy(cfg.get("self-test")):
                         ok, msg = xav_run_self_test(comp, td, cfg.get("verbose"), cfg.get("jobs"))
-                        sip_err = (xav_sip_selftest(comp, td) if al_truthy(ok) else "")
-                        return xav_finish(td, t0, (al_equal(sip_err, "") if al_truthy(ok) else None), (msg if (not al_truthy(ok)) else ((msg + " elf_mir_binding=OK") if al_equal(sip_err, "") else ("ELF/MIR binding self-test: " + sip_err))))
+                        return xav_finish(td, t0, ok, msg)
                     elif al_truthy(cfg.get("check-encoder")):
                         ok, msg = xav_run_check_encoder(comp, td)
                         return xav_finish(td, t0, ok, msg)

@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 86 fns, 0 structs | 23 effectful]
-// effects: spawn=1
+// [Alien pure view (go) | 89 fns, 0 structs | 26 effectful]
+// effects: sys-exec=1, spawn=1
 package alien
 
 // Alien semantics helpers used below
@@ -14,6 +14,7 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -146,6 +147,16 @@ func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alList(xs ...any) []any { return xs }
 func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
+func alMapGetOr(m any, k any, d any) any {
+	mp, ok := m.(map[any]any)
+	if !ok {
+		panic("map-get-or: expected map")
+	}
+	if v, found := mp[k]; found {
+		return v
+	}
+	return d
+}
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -5210,8 +5221,93 @@ func xavStSuiteIntegrityErr(negs []any, extras []any, poss []any) string {
 	}
 }
 
-// Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'sh`, `'enc`, or `'neg-air`: the fault
-// injections, then the positive MIR fixtures and module-shape checks) using shared runtime tables.
+// Compile and audit the shaken -O2 path without changing the legacy unshaken dump entry used by CT checks.
+// !caps: (!fs-ro !exec !try)
+func xavVerifyLispAirM4bO2Rt(comp string, path string, td string, tag string, rtTbls []any) (any, any, any, any, any) {
+	ap := xavPathJoin(td, alCat(tag, ".airdump"))
+	ok, msg := xavRunCmd(
+	[]any{comp, "--call", "xa-dump-air-m4b-mir-o2-to", "--aln-file-arg", path, "--arg", ap},
+	alCat("dump-air-m4b-o2 ", tag),
+)
+	if alTruthy(ok) {
+		return xavVerifyAirFileRt(ap, rtTbls)
+	} else {
+		return nil, msg, 0, 0, 0
+	}
+}
+
+// Require the native compiler verifier to reject a malformed instruction record for the expected reason.
+// local
+// !caps: !exec
+func xavStNativeTypingCase(comp string, inst any, reason string) bool {
+	blk := []any{
+		alSym("air-blk"),
+		0,
+		"entry",
+		nil,
+		[]any{inst},
+		[]any{alSym("air-term"), "ret", []any{[]any{alSym("imm-nil")}}, nil, nil},
+		nil,
+	}
+	fn := []any{alSym("air-fn"), "typing", nil, []any{"val"}, 0, nil, []any{blk}, nil, nil, nil, nil}
+	src := formatSexp([]any{[]any{alSym("air-mod"), "typing", nil, []any{fn}, nil}, nil})
+	ex := sysExec([]any{comp, "--call", "xa-air-verify-mod-opts", "--args", src}, "")
+	out := nth(1, ex)
+	return ((alHead(ex) == 0) &&
+		alTruthy(stringEqAt(out, 0, "(nil ")) &&
+		(stringFind(out, reason, 0) >= 0))
+}
+
+// Test compiler AIR typing directly, including unknown opcodes that the text parser may discard before verification.
+// local
+// !caps: !exec
+func xavStNativeTyping(comp string) []any {
+	ok := alAnd(
+		xavStNativeTypingCase(
+			comp,
+			[]any{
+				alSym("air-inst"),
+				[]any{[]any{"r", "val"}},
+				"l.tc.load",
+				[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("imm-sym"), "sandbox"}},
+				nil,
+				nil,
+				nil,
+			},
+			"l.tc.load dst type mismatches imm-type",
+		),
+		func() any {
+			return alAnd(
+				xavStNativeTypingCase(
+					comp,
+					[]any{
+						alSym("air-inst"),
+						[]any{[]any{"r", "val"}},
+						"h.struct.get",
+						[]any{[]any{alSym("imm-i"), 1}, []any{alSym("imm-i"), 0}},
+						nil,
+						nil,
+						nil,
+					},
+					"Invalid operands or destinations for h.struct.get",
+				),
+				func() any {
+					return xavStNativeTypingCase(
+						comp,
+						[]any{alSym("air-inst"), nil, "invalid.air", nil, nil, nil, nil},
+						"No typing rule for AIR opcode invalid.air",
+					)
+				},
+			)
+		},
+	)
+	return []any{
+		ok,
+		func() any { if alTruthy(ok) { return "" }; return "native verifier accepted malformed AIR or gave the wrong diagnostic" }(),
+	}
+}
+
+// Run one isolated verifier job using shared read-only runtime tables.
 // !caps: (!fs !exec !try)
 func xavStRunOneRaw(job any, comp string, td string, rtTbls []any, verbose any) any {
 	kind := alAt(job, 0)
@@ -5225,15 +5321,17 @@ func xavStRunOneRaw(job any, comp string, td string, rtTbls []any, verbose any) 
 			ok, msg, af, mf, mi := xavVerifyLispAirRt(comp, path, td, tag, m4bP, rtTbls)
 			return []any{ok, msg, af, mf, mi}
 		}
-	} else if alEq(kind, alSym("air-o2")) {
+	} else if (alEq(kind, alSym("air-o2")) || alEq(kind, alSym("m4b-o2"))) {
 		path := alAt(job, 2)
 		tag := alAt(job, 3)
 		if (!alTruthy(xavFileExistsP(path))) {
 			return []any{nil, alCat("AIR -O2 self-test target missing: ", path), 0, 0, 0}
 		} else {
-			ok, msg, af, mf, mi := xavVerifyLispAirO2Rt(comp, path, td, tag, rtTbls)
+			ok, msg, af, mf, mi := func() any { if alEq(kind, alSym("m4b-o2")) { return xavVerifyLispAirM4bO2Rt(comp, path, td, tag, rtTbls) }; return xavVerifyLispAirO2Rt(comp, path, td, tag, rtTbls) }()
 			return []any{ok, msg, af, mf, mi}
 		}
+	} else if alEq(kind, alSym("native-typing")) {
+		return xavStNativeTyping(comp)
 	} else if alEq(kind, alSym("gcd")) {
 		cases := xavGcdUnitCases()
 		ok, ncnt, logs, err := xavRunGcdUnitsRtLoop(cases, comp, 0, verbose, nil)
@@ -5242,6 +5340,9 @@ func xavStRunOneRaw(job any, comp string, td string, rtTbls []any, verbose any) 
 		cases := xavShUnitCases()
 		ok, ncnt, logs, err := xavRunShUnitsRtLoop(cases, comp, rtTbls, 0, verbose, nil)
 		return []any{ok, ncnt, xavListLen(cases), logs, err}
+	} else if alEq(kind, alSym("sip")) {
+		msg := xavSipSelftest(comp, td)
+		return []any{alEqual(msg, ""), msg}
 	} else if alEq(kind, alSym("enc")) {
 		ok, msg, skipMsg := xavRunCheckEncoderQuiet(comp, td)
 		return []any{ok, msg, skipMsg}
@@ -6120,9 +6221,7 @@ func xavRunShUnitsRtLoop(cases any, comp string, rtTbls []any, cnt int64, verbos
 	}
 }
 
-// Self-test driver: run the AIR/MIR positive targets (5x2 + 5x `-O2` + the N-22/R3/mul-fx/word-fx/tri/bits/tail-clo/
-// tailfall regressions), the AIR fault-injection negative tests, the xa-gcd-run unit checks, the stub-hoist pass units,
-// and the encoder cross-check in parallel LPT order.
+// Run compiler fixtures, rejection tests, encoder and ELF-binding checks with the heaviest jobs first.
 // !caps: (!io !fs !exec !actors !try)
 func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) {
 	rtTbls := xavMakeRtTables()
@@ -6131,6 +6230,11 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 	tfLp := xavWriteTailfallReg(td)
 	gqlLp := xavWriteGqlReg(comp, td)
 	allJobs := []any{
+		[]any{alSym("neg-air"), "neg:air"},
+		[]any{alSym("a64"), "a64"},
+		[]any{alSym("sip"), "sip"},
+		[]any{alSym("m4b-o2"), "m4b-o2", "bench/verify/verif_targets.aln", "verif_targets_m4b_o2"},
+		[]any{alSym("native-typing"), "native-typing"},
 		[]any{alSym("air"), "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", nil},
 		[]any{alSym("air"), "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true},
 		[]any{alSym("air"), "air:reg_gql:air", gqlLp, "reg_gql_air", nil},
@@ -6232,8 +6336,6 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 		},
 		[]any{alSym("gcd"), "gcd"},
 		[]any{alSym("sh"), "sh"},
-		[]any{alSym("a64"), "a64"},
-		[]any{alSym("neg-air"), "neg:air"},
 	}
 	rmap := xavStRunPool(allJobs, comp, td, rtTbls, verbose, jobs)
 	okAp0, af0, mf0, mi0, errAp0 := xavCollectAirO2(xavAirO2SelfTestTargets(), rmap, 0, 0, 0, verbose)
@@ -6276,12 +6378,20 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 									return nil, alCat("AArch64 MIR verification failed: ", alStr(alAt(ra64, 4)))
 								} else if (alHead(cl) == nil) {
 									return nil, alCat("CT leaf auditor unit failed: ", alTail(cl))
+								} else if (!(alTruthy(alAt(alMapGetOr(rmap, "m4b-o2", []any{nil, "missing worker result"}), 0)))) {
+									return nil, alCat("Shaken -O2 self-test: ", alAt(alMapGetOr(rmap, "m4b-o2", []any{nil, "missing worker result"}), 1))
+								} else if (!(alTruthy(alAt(alMapGetOr(rmap, "native-typing", []any{nil, "missing worker result"}), 0)))) {
+									return nil, alCat("Compiler AIR typing self-test: ", alAt(alMapGetOr(rmap, "native-typing", []any{nil, "missing worker result"}), 1))
+								} else if (!(alTruthy(alGet(rmap, "sip")))) {
+									return nil, "ELF/MIR binding self-test: missing worker result"
+								} else if (!(alTruthy(alAt(alGet(rmap, "sip"), 0)))) {
+									return nil, alCat("ELF/MIR binding self-test: ", alAt(alGet(rmap, "sip"), 1))
 								} else {
 									return xavStGcdSummary(
 										alGet(rmap, "gcd"),
 										alGet(rmap, "sh"),
 										alCat("targets=5x2+6xO2 air_fns=", alStr(af), " mir_fns=", alStr(mf), " mir_insts=", alStr(mi), " neg_rejected=", alStr(alAt(rnAir, 1)), "/", alStr(alAt(rnAir, 2)), " a64_neg=", alStr(alAt(ra64, 1)), " ", alStr(alAt(ra64, 4)), " ct_leaf_units=", alTail(cl)),
-										alAt(renc, 1),
+										alCat(alAt(renc, 1), " elf_mir_binding=OK"),
 									)
 								}
 							}

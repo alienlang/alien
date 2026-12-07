@@ -1068,12 +1068,13 @@ pub fn xa_be_a64_cmod_with_tgt(cmod: Val) -> Val {
 /// Worker of `xa-be-a64-build-elf-from-cmod` on a module that names its target.
 // !caps: (!jit !io !try)
 pub fn xa_be_a64_build_elf_from_cmod_tgt(cmod0: Val, prof: Val) -> Val {
+    let verify_ir = xa_cli_verify_ir_p();
     let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0);
     let n_f0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod0)) + xa_list_len(xa_cmod_xcmtops(cmod0))));
     let fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
     let sb = xa_cmod_sandbox_p(cmod0);
     let bclo_tbl = xa_air_rt_bclo_table();
-    if (sb.is_none() && (n_f0 >= 64)) {
+    if (verify_ir.is_none() && sb.is_none() && (n_f0 >= 64)) {
         let sr = xa_air_l_scan_cmod(cmod0, top_fn, None);
         if al_truthy(&(xa_air_err_p(sr))) {
             panic!("{}", tail(sr));
@@ -1168,6 +1169,7 @@ pub fn xa_be_a64_build_elf_from_cmod_tgt(cmod0: Val, prof: Val) -> Val {
         let data_map = xa_be_a64_build_data_map_loop(mod_data, HashMap::new());
         let no_inl = ((!prof.is_none()) || (!xa_cmod_trace_fn(cmod0).is_none()));
         let lmod = xa_air_opt_compile_hmod_opts(None, hmod, no_inl);
+        let _verify = (if al_truthy(&(verify_ir)) { xa_air_m4b_verify_user(lmod) } else { true });
         let lfuncs0 = xa_air_mod_funcs(lmod);
         let fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs0, fn_lbl_map0, 0);
         let lam_dacc = xa_air_emit_lam_clos_loop(
@@ -1186,14 +1188,30 @@ pub fn xa_be_a64_build_elf_from_cmod_tgt(cmod0: Val, prof: Val) -> Val {
         };
         let f_sp = xa_air_split_top_fn(lfuncs, top_fn, xa_cmod_xcmfuns(cmod0p), None, None);
         let u_nhr = xa_be_a64_user_nhr_fns(head(f_sp), cmod0p);
-        let u_res = xa_be_a64_compile_mod_packed_par_nhr(head(f_sp), fn_lbl_map, data_map, cmod0p, None, None, u_nhr);
+        let u_res = xa_be_a64_compile_mod_packed_par_nhr(
+            head(f_sp),
+            fn_lbl_map,
+            data_map,
+            cmod0p,
+            None,
+            verify_ir,
+            u_nhr
+        );
         let u_pl = (if al_truthy(&(xa_air_err_p(u_res))) { panic!("{}", tail(u_res)) } else { tail(u_res) });
         let u_chunks = nth(0, u_pl);
         let cmod0c1 = nth(1, u_pl);
         let t_res = if tail(f_sp).is_none() {
             xa_air_ok(vec![None, cmod0c1])
         } else {
-            xa_be_a64_compile_mod_packed_par_nhr(tail(f_sp), fn_lbl_map, data_map, cmod0c1, None, None, u_nhr)
+            xa_be_a64_compile_mod_packed_par_nhr(
+                tail(f_sp),
+                fn_lbl_map,
+                data_map,
+                cmod0c1,
+                None,
+                verify_ir,
+                u_nhr
+            )
         };
         let t_pl = (if al_truthy(&(xa_air_err_p(t_res))) { panic!("{}", tail(t_res)) } else { tail(t_res) });
         let top_chunks = nth(0, t_pl);
@@ -1467,7 +1485,9 @@ pub fn xa_be_a64_compile_jit(forms: Val, symalist: Val, jitvbase: Val) -> Val {
     } else {
         mod0a
     };
-    let mod1 = xa_rstl_lower_cmod(xa_scan_top_loop_pre(mforms, mod0));
+    let mod1r = xa_scan_top_loop_pre(mforms, mod0);
+    let _ffi = xa_ffi_validate_mod(mod1r);
+    let mod1 = xa_rstl_lower_cmod(mod1r);
     let mod1s = xa_shake_mod(xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(mod1), None)), None);
     let mod1f = xa_infer_fixparams(mod1s);
     let mod1ty = xa_infer_types_mod(mod1f);

@@ -1600,7 +1600,7 @@
 (def xa-air-m4b-stage1-user-mt (forms caps-str shk pure o2 mt-opts) (!jit !io !try)
   (xa-air-m4b-stage1-user-mt-opts forms caps-str shk pure o2 mt-opts nil))
 
-;; `xa-air-m4b-stage1-user-mt` with optional ACR preemption flag (disables loop-invariant FBIP map vectorization).
+;; Prepare lowered user AIR for multi-target callers, checking it against unprivileged rules under sandboxing or a cap grant.
 (def xa-air-m4b-stage1-user-mt-opts (forms caps-str shk pure o2 mt-opts preempt-p) (!jit !io !try)
   (let* ((cmod00 (if (null mt-opts)
                    (xa-air-prep-cmod-opts forms caps-str shk nil pure o2 nil nil t)
@@ -1647,9 +1647,18 @@
          (cmod0b (nth 1 res-pr))
          (data-map (nth 2 res-pr))
          (lmod (nth 3 res-pr))
+         (_verify (if verify-p (xa-air-m4b-verify-user lmod) t))
          (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod cmod0b))
          (uses-jit-p (xa-air-m4b-mod-uses-jit-p lmod bclo-refs0)))
     (list top-fn fn-lbl-map cmod0b data-map lmod uses-jit-p bclo-refs0)))
+
+;; Abort before emission if user AIR violates the module verifier's unprivileged rules.
+(def xa-air-m4b-verify-user (lmod)
+  (xa-air-m4b-require-verified (xa-air-verify-mod-opts lmod nil)))
+
+;; Convert a verifier failure into a compiler diagnostic before any user code emission.
+(def xa-air-m4b-require-verified (res)
+  (if (car res) t (error (xa-air-drv-join-errs (nth 1 res) ""))))
 
 ;; M4b Stage 2 (`jit-note-p` reserves the AIR JIT ELF note): select full or shaken AIR runtime, emit trampolines +
 ;; compat/stubs, compile RT functions, and collect `rt_jit_symtab`.
@@ -1688,13 +1697,22 @@
 ;; It first tries the overlapped pipeline (`xa-air-m4b-overlap-elf`). If that raises anything, the canonical sequential
 ;; pipeline runs instead, outside the trap, so every error (and which error wins) is exactly the canonical one.
 (def xa-compile-air-m4b-elf-full-prof (forms caps-str shk prof pure o2 contracts trace-fn) (!jit !io !try)
-  (let* ((hd (xa-air-prep-cmod-head forms caps-str shk prof pure o2 contracts trace-fn t (xa-air-cli-tc-mode) nil nil nil))
-         (mod1c (at hd 0))
-         (mres0 (at hd 1))
-         (r (xa-try (lambda () (xa-air-m4b-overlap-elf mod1c mres0 o2 prof)))))
-    (if (equal (at r 0) 'ok)
-      (at r 1)
-      (xa-compile-air-m4b-cmod-elf (xa-air-prep-cmod-canon-tail mod1c mres0 o2) prof))))
+  (let ((hd (xa-air-prep-cmod-head forms caps-str shk prof pure o2 contracts trace-fn t (xa-air-cli-tc-mode) nil nil nil)))
+    (xa-air-m4b-elf-from-prep (at hd 0) (at hd 1) o2 prof)))
+
+;; Verified builds materialize a whole user module and never retry with the unchecked fused pipeline.
+(def xa-air-m4b-elf-from-prep (mod1c mres0 o2 prof) (!jit !io !try)
+  (if (xa-cli-verify-ir-p)
+    (let* ((cmod (xa-air-prep-cmod-canon-tail mod1c mres0 o2))
+           (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod) 0))
+           (lr (xa-air-l-lower-mod-cmod-opts cmod top-fn (list "module" t nil)))
+           (hmod (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)))
+           (no-inl (xa-air-m4b-no-inline-p cmod prof)))
+      (xa-air-m4b-finish-hmod-ir cmod top-fn prof (and o2 (null no-inl)) no-inl hmod t))
+    (let ((r (xa-try (lambda () (xa-air-m4b-overlap-elf mod1c mres0 o2 prof)))))
+      (if (equal (at r 0) 'ok)
+        (at r 1)
+        (xa-compile-air-m4b-cmod-elf (xa-air-prep-cmod-canon-tail mod1c mres0 o2) prof)))))
 
 ;; Overlapped back half of `xa-compile-air-m4b-elf-full-prof`: the pure validating type check (the `-O2` declared-type
 ;; precheck when it applies, else the final pass's generic checker) is deferred into the parallel codegen wave as one
@@ -2437,6 +2455,10 @@
 
 ;; Optimize the shared AIR-H module, then generate its runtime, user code, and ELF data.
 (def xa-air-m4b-finish-hmod (cmod0 top-fn prof inline-p no-inl hmod)
+  (xa-air-m4b-finish-hmod-ir cmod0 top-fn prof inline-p no-inl hmod nil))
+
+;; Verify the fully optimized module before emission and request post-RA checks for every user function.
+(def xa-air-m4b-finish-hmod-ir (cmod0 top-fn prof inline-p no-inl hmod verify-ir)
   (let* ((fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
          (hfuncs0 (xa-air-mod-funcs hmod))
          (mod-data (xa-air-mod-data hmod))
@@ -2456,6 +2478,7 @@
                  (xa-air-mk-mod (xa-air-mod-name lmod0) (xa-air-mod-data lmod0)
                    (xa-air-attach-prof-fids-loop lfuncs0 (xa-cmod-xcmfuns cmod0b) top-fn nil)
                    (xa-air-mod-attrs lmod0))))
+         (_verify (if verify-ir (xa-air-m4b-verify-user lmod) t))
          (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod cmod0b))
          (uses-jit-p (xa-air-m4b-mod-uses-jit-p lmod bclo-refs0))
          (jit-note-p (xa-air-m4b-jit-note-p uses-jit-p cmod0b))
@@ -2464,7 +2487,9 @@
          (sst2 (nth 1 s2))
          (bclo-refs (nth 2 s2))
          (jit-syms (nth 3 s2))
-         (ipr (xa-air-m4b-stage3-compile (xa-air-mod-funcs lmod) fn-lbl-map data-map cmod0d top-fn sst2))
+         (ipr (if verify-ir
+                (xa-air-m4b-stage3-verified (xa-air-mod-funcs lmod) fn-lbl-map data-map cmod0d top-fn sst2)
+                (xa-air-m4b-stage3-compile (xa-air-mod-funcs lmod) fn-lbl-map data-map cmod0d top-fn sst2)))
          (modf (car ipr))
          (sstf (cdr ipr))
          (bclo-refs-f (if uses-jit-p
@@ -2473,6 +2498,25 @@
          (rtdata (xa-air-m4b-rt-data-opts bclo-refs-f jit-syms))
          (udata (xa-build-user-data-pooled modf)))
     (xa-dwarf-finish-elf modf sstf rtdata udata (if jit-note-p (cat "M4B_X64_" "JIT_V01") nil))))
+
+;; Emit checked functions and top-level initialization in the same order as the stock ELF path.
+(def- xa-air-m4b-stage3-verified (funcs fn-lbl-map data-map cmod top-fn sst)
+  (let* ((split (xa-air-split-top-fn funcs top-fn (xa-cmod-xcmfuns cmod) nil nil))
+         (tgt (xa-air-ra-target-x64))
+         (user (xa-obj-x64-compile-fns-td-ir (car split) fn-lbl-map data-map cmod tgt nil t nil))
+         (top (xa-obj-x64-compile-fns-td-ir (cdr split) fn-lbl-map data-map (car user) tgt nil t nil))
+         (init (xa-air-m4b-compile-init-program (car top) top-fn (xa-air-stream-irs (cdr user) sst))))
+    (cons (car init) (xa-air-stream-irs (cdr top) (cdr init)))))
+
+;; A distinct native ELF entry prevents older compilers from silently accepting a verified build request.
+(def xa-compile-air-elf-verified (forms caps-str shk prof pure o2 contracts trace-fn a64 dbg) (!jit !io !fs-ro !try)
+  (cond
+    ((null (xa-cli-verify-ir-p))
+     (error "Missing --verify-ir for the verified ELF entry"))
+    ((and a64 dbg) (xa-compile-air-a64-elf-dbg forms caps-str shk prof pure o2 contracts trace-fn dbg))
+    (a64 (xa-be-a64-build-elf-from-air-opts forms caps-str shk prof pure o2 contracts trace-fn))
+    (dbg (xa-compile-air-m4b-elf-dbg forms caps-str shk prof pure o2 contracts trace-fn dbg))
+    (t (xa-compile-air-m4b-elf-full-prof forms caps-str shk prof pure o2 contracts trace-fn))))
 
 ;; Default-option M4b build (no profiling, contracts, or tracing).
 (def xa-compile-air-m4b-elf-full (forms caps-str shk pure o2) (!jit !io !try)

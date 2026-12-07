@@ -1310,7 +1310,7 @@ pub fn xa_air_l_eval(expr: Val, env: Val, in_tail: Val, want_mv: Val, kstk: Val,
         if (!vh.is_none()) {
             xa_air_l_return(vec![sym("ok"), xa_air_l_lookup_var(vh, st)], in_tail, want_mv, kstk, st)
         } else if (!fh.is_none()) {
-            let fcaps = nth(2, fh);
+            let fcaps = (if al_truthy(&(xa_air_v_dyn_thunk_p(nm))) { 0 } else { nth(2, fh) });
             let attrs = xa_air_l_caps_attrs(fcaps);
             let st0 = xa_air_l_st_add_cap(st, fcaps);
             let r = xa_air_l_emit1_attrs("clo", "val", "h.clo.new", vec![vec![sym("imm-sym"), nm]], attrs, st0);

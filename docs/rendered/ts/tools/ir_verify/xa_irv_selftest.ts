@@ -1,5 +1,5 @@
-// [Alien pure view (ts) | 86 fns, 0 structs | 23 effectful]
-// effects: spawn=1
+// [Alien pure view (ts) | 89 fns, 0 structs | 26 effectful]
+// effects: sys-exec=1, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -45,6 +45,10 @@ function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte coun
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values when key is present
+  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
+  return m.has(k) ? m.get(k) : d;
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -5635,10 +5639,78 @@ function xavStSuiteIntegrityErr(negs: readonly unknown[], extras: readonly unkno
   }
 }
 
-/**
- * Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'sh`, `'enc`, or `'neg-air`: the fault
- * injections, then the positive MIR fixtures and module-shape checks) using shared runtime tables.
- */
+/** Compile and audit the shaken -O2 path without changing the legacy unshaken dump entry used by CT checks. */
+/** @caps (!fs-ro !exec !try) */
+export function xavVerifyLispAirM4bO2Rt(comp: string, path: string, td: string, tag: string, rtTbls: readonly unknown[]): unknown {
+  const ap = xavPathJoin(td, (tag + ".airdump"));
+  const [ok, msg] = xavRunCmd(
+  [comp, "--call", "xa-dump-air-m4b-mir-o2-to", "--aln-file-arg", path, "--arg", ap],
+  ("dump-air-m4b-o2 " + tag)
+);
+  if (al_truthy(ok)) {
+    return xavVerifyAirFileRt(ap, rtTbls);
+  } else {
+    return [null, msg, 0n, 0n, 0n];
+  }
+}
+
+/** Require the native compiler verifier to reject a malformed instruction record for the expected reason. */
+// local
+/** @caps !exec */
+function xavStNativeTypingCase(comp: string, inst: unknown, reason: string): boolean {
+  const blk = [
+    sym("air-blk"),
+    0n,
+    "entry",
+    null,
+    [inst],
+    [sym("air-term"), "ret", [[sym("imm-nil")]], null, null],
+    null
+  ];
+  const fn = [sym("air-fn"), "typing", null, ["val"], 0n, null, [blk], null, null, null, null];
+  const src = formatSexp([[sym("air-mod"), "typing", null, [fn], null], null]);
+  const ex = sysExec([comp, "--call", "xa-air-verify-mod-opts", "--args", src], "");
+  const out = nth(1n, ex);
+  return (
+    (head(ex) === 0n)
+      ? (al_truthy(stringEqAt(out, 0n, "(nil ")) ? al_bool((stringFind(out, reason, 0n) >= 0n)) : null)
+      : null
+  );
+}
+
+/** Test compiler AIR typing directly, including unknown opcodes that the text parser may discard before verification. */
+// local
+/** @caps !exec */
+function xavStNativeTyping(comp: string): readonly unknown[] {
+  const ok = (
+    al_truthy(xavStNativeTypingCase(comp, [
+      sym("air-inst"),
+      [["r", "val"]],
+      "l.tc.load",
+      [[sym("imm-type"), "i64"], [sym("imm-sym"), "sandbox"]],
+      null,
+      null,
+      null
+    ], "l.tc.load dst type mismatches imm-type"))
+      ? (
+        al_truthy(xavStNativeTypingCase(comp, [
+          sym("air-inst"),
+          [["r", "val"]],
+          "h.struct.get",
+          [[sym("imm-i"), 1n], [sym("imm-i"), 0n]],
+          null,
+          null,
+          null
+        ], "Invalid operands or destinations for h.struct.get"))
+          ? xavStNativeTypingCase(comp, [sym("air-inst"), null, "invalid.air", null, null, null, null], "No typing rule for AIR opcode invalid.air")
+          : null
+      )
+      : null
+  );
+  return [ok, (al_truthy(ok) ? "" : "native verifier accepted malformed AIR or gave the wrong diagnostic")];
+}
+
+/** Run one isolated verifier job using shared read-only runtime tables. */
 /** @caps (!fs !exec !try) */
 export function xavStRunOneRaw(job: unknown, comp: string, td: string, rtTbls: readonly unknown[], verbose: unknown): unknown {
   const kind = al_at(job, 0n);
@@ -5652,15 +5724,21 @@ export function xavStRunOneRaw(job: unknown, comp: string, td: string, rtTbls: r
       const [ok, msg, af, mf, mi] = xavVerifyLispAirRt(comp, path, td, tag, m4bP, rtTbls);
       return [ok, msg, af, mf, mi];
     }
-  } else if (al_eq(kind, sym("air-o2"))) {
+  } else if ((al_eq(kind, sym("air-o2")) || al_eq(kind, sym("m4b-o2")))) {
     const path = al_at(job, 2n);
     const tag = al_at(job, 3n);
     if ((!al_truthy(xavFileExistsP(path)))) {
       return [null, ("AIR -O2 self-test target missing: " + path), 0n, 0n, 0n];
     } else {
-      const [ok, msg, af, mf, mi] = xavVerifyLispAirO2Rt(comp, path, td, tag, rtTbls);
+      const [ok, msg, af, mf, mi] = (
+  al_eq(kind, sym("m4b-o2"))
+    ? xavVerifyLispAirM4bO2Rt(comp, path, td, tag, rtTbls)
+    : xavVerifyLispAirO2Rt(comp, path, td, tag, rtTbls)
+);
       return [ok, msg, af, mf, mi];
     }
+  } else if (al_eq(kind, sym("native-typing"))) {
+    return xavStNativeTyping(comp);
   } else if (al_eq(kind, sym("gcd"))) {
     const cases = xavGcdUnitCases();
     const [ok, ncnt, logs, err] = xavRunGcdUnitsRtLoop(cases, comp, 0n, verbose, null);
@@ -5669,6 +5747,9 @@ export function xavStRunOneRaw(job: unknown, comp: string, td: string, rtTbls: r
     const cases = xavShUnitCases();
     const [ok, ncnt, logs, err] = xavRunShUnitsRtLoop(cases, comp, rtTbls, 0n, verbose, null);
     return [ok, ncnt, xavListLen(cases), logs, err];
+  } else if (al_eq(kind, sym("sip"))) {
+    const msg = xavSipSelftest(comp, td);
+    return [al_equal(msg, ""), msg];
   } else if (al_eq(kind, sym("enc"))) {
     const [ok, msg, skipMsg] = xavRunCheckEncoderQuiet(comp, td);
     return [ok, msg, skipMsg];
@@ -6519,11 +6600,7 @@ export function xavRunShUnitsRtLoop(cases: unknown, comp: string, rtTbls: readon
   }
 }
 
-/**
- * Self-test driver: run the AIR/MIR positive targets (5x2 + 5x `-O2` + the N-22/R3/mul-fx/word-fx/tri/bits/tail-clo/
- * tailfall regressions), the AIR fault-injection negative tests, the xa-gcd-run unit checks, the stub-hoist pass units,
- * and the encoder cross-check in parallel LPT order.
- */
+/** Run compiler fixtures, rejection tests, encoder and ELF-binding checks with the heaviest jobs first. */
 /** @caps (!io !fs !exec !actors !try) */
 export function xavRunSelfTest(comp: string, td: string, verbose: unknown, jobs: bigint): unknown {
   const rtTbls = xavMakeRtTables();
@@ -6532,6 +6609,11 @@ export function xavRunSelfTest(comp: string, td: string, verbose: unknown, jobs:
   const tfLp = xavWriteTailfallReg(td);
   const gqlLp = xavWriteGqlReg(comp, td);
   const allJobs = [
+    [sym("neg-air"), "neg:air"],
+    [sym("a64"), "a64"],
+    [sym("sip"), "sip"],
+    [sym("m4b-o2"), "m4b-o2", "bench/verify/verif_targets.aln", "verif_targets_m4b_o2"],
+    [sym("native-typing"), "native-typing"],
     [sym("air"), "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", null],
     [sym("air"), "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true],
     [sym("air"), "air:reg_gql:air", gqlLp, "reg_gql_air", null],
@@ -6610,9 +6692,7 @@ export function xavRunSelfTest(comp: string, td: string, verbose: unknown, jobs:
     [sym("air-o2"), "air:funcall_mv:o2", xavAirFuncallMvPath(), "funcall_mv_air_o2"],
     [sym("air-o2"), "air:vecn_bce:o2", "tests/regress/t14_vecn_bce_dot_ok.aln", "vecn_bce_air_o2"],
     [sym("gcd"), "gcd"],
-    [sym("sh"), "sh"],
-    [sym("a64"), "a64"],
-    [sym("neg-air"), "neg:air"]
+    [sym("sh"), "sh"]
   ];
   const rmap = xavStRunPool(allJobs, comp, td, rtTbls, verbose, jobs);
   const [okAp0, af0, mf0, mi0, errAp0] = xavCollectAirO2(xavAirO2SelfTestTargets(), rmap, 0n, 0n, 0n, verbose);
@@ -6655,8 +6735,16 @@ export function xavRunSelfTest(comp: string, td: string, verbose: unknown, jobs:
                   return [null, ("AArch64 MIR verification failed: " + al_str(al_at(ra64, 4n)))];
                 } else if ((head(cl) === null)) {
                   return [null, ("CT leaf auditor unit failed: " + tail(cl))];
+                } else if ((!(al_truthy(al_at(al_map_get_or(rmap, "m4b-o2", [null, "missing worker result"]), 0n))))) {
+                  return [null, ("Shaken -O2 self-test: " + al_at(al_map_get_or(rmap, "m4b-o2", [null, "missing worker result"]), 1n))];
+                } else if ((!(al_truthy(al_at(al_map_get_or(rmap, "native-typing", [null, "missing worker result"]), 0n))))) {
+                  return [null, ("Compiler AIR typing self-test: " + al_at(al_map_get_or(rmap, "native-typing", [null, "missing worker result"]), 1n))];
+                } else if ((!(al_truthy((rmap.get("sip") ?? null))))) {
+                  return [null, "ELF/MIR binding self-test: missing worker result"];
+                } else if ((!(al_truthy(al_at((rmap.get("sip") ?? null), 0n))))) {
+                  return [null, ("ELF/MIR binding self-test: " + al_at((rmap.get("sip") ?? null), 1n))];
                 } else {
-                  return xavStGcdSummary((rmap.get("gcd") ?? null), (rmap.get("sh") ?? null), ("targets=5x2+6xO2 air_fns=" + al_str(af) + " mir_fns=" + al_str(mf) + " mir_insts=" + al_str(mi) + " neg_rejected=" + al_str(al_at(rnAir, 1n)) + "/" + al_str(al_at(rnAir, 2n)) + " a64_neg=" + al_str(al_at(ra64, 1n)) + " " + al_str(al_at(ra64, 4n)) + " ct_leaf_units=" + tail(cl)), al_at(renc, 1n));
+                  return xavStGcdSummary((rmap.get("gcd") ?? null), (rmap.get("sh") ?? null), ("targets=5x2+6xO2 air_fns=" + al_str(af) + " mir_fns=" + al_str(mf) + " mir_insts=" + al_str(mi) + " neg_rejected=" + al_str(al_at(rnAir, 1n)) + "/" + al_str(al_at(rnAir, 2n)) + " a64_neg=" + al_str(al_at(ra64, 1n)) + " " + al_str(al_at(ra64, 4n)) + " ct_leaf_units=" + tail(cl)), (al_at(renc, 1n) + " elf_mir_binding=OK"));
                 }
               }
             }
