@@ -85,15 +85,15 @@
          (r/Err "tsa-arima: invalid order, variance or polynomial")))))
 
   ;; Cast only after raw field representations have been checked.
-  (def- (narrow a z) ((x a)) -> z (at (vec 0 x) 1))
+  (def- (narrow a z) ((x a)) -> z (let ((k 1)) (at (vec 0 x) k)))
 
   ;; Do not trust a tag produced by parse-lisp to certify field types or stationarity.
   (def- (valid-model? a) ((x a) (cap i64) (dim i64)) -> bool
     (and (vecp x) (fx= (len x) 6) (eq (at x 0) '__struct_exp.tsa_arima/tsaarima)
-      (f64-vecp (at x 1)) (f64-vecp (at x 2)) (fixnump (at x 3))
-      (c/ctrl-bounded-int? (at x 3) 0 dim) (f64p (at x 4)) (f64p (at x 5))
-      (specification? (narrow (at x 1)) (narrow (at x 2)) (c/ctrl-lane (at x 3))
-        (at x 4) (at x 5) cap dim)))
+      (let ((ar (at x 1)) (ma (at x 2)) (d (at x 3)) (loc (at x 4)) (vr (at x 5)))
+        (and (f64-vecp ar) (f64-vecp ma) (fixnump d)
+          (c/ctrl-bounded-int? d 0 dim) (f64p loc) (f64p vr)
+          (specification? (narrow ar) (narrow ma) (c/ctrl-lane d) loc vr cap dim)))))
 
   ;; Innovations companion: the first column contains phi, and the superdiagonal contains ones.
   (def- trans-entry ((ar f64-vec) (i i64) (j i64)) -> f64
