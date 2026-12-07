@@ -530,6 +530,8 @@ xa_ret_pred_head_p(P0) ->
     xa_ret_pred_head_ctx_p(P0, nil).
 
 %% Splits a return refinement `(T (pred result ...))` under optional local `tpset` while leaving generic return types intact.
+%% A quoted datum is a singleton type, never a predicate: split, `(Port 'foo)` dropped `Port`'s refinement for an
+%% always-true `'foo`, and `(i64 'foo)` compiled while every `lambda` return of that shape was rejected.
 xa_split_ret_refinement_tp(Rawret, Stbl, Isstypes, Tpset) ->
     case ((is_list(Rawret) andalso Rawret =/= []) andalso
         al_truthy(xa_proper_list_p(Rawret)) andalso
@@ -544,7 +546,7 @@ xa_split_ret_refinement_tp(Rawret, Stbl, Isstypes, Tpset) ->
                     xa_ret_mentions_result_p(P0);
                 false -> nil
             end,
-            case al_null((is_list(P0) andalso P0 =/= [])) of
+            case (al_null((is_list(P0) andalso P0 =/= [])) orelse al_truthy(xa_sym_type_quote_p(P0))) of
                 true -> [Rawret];
                 false -> case is_atom(T0) of
                     true -> Ts = string:lowercase(al_str(T0)),
@@ -1458,7 +1460,9 @@ xa_mac_ret_needs_p(Hasret, Rawret) ->
         end
     end.
 
-%% Whole-program fast path deciding whether the struct/data/match/sugar expansion pass can be skipped.
+%% Whole-program fast path deciding whether the struct/data/match/sugar expansion pass can be skipped. A `defun` /
+%% `defun-local` carrying refinement syntax (`xa-ref-needs-p`) needs it too: the pass runs `xa-ref-desugar`, and a
+%% module a user-macro expansion had already flattened into `defun`s skipped it, so every inline spec failed.
 xa_mac_top_needs_p(Forms) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> nil;

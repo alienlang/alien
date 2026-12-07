@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 208 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 211 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -905,7 +905,7 @@ func xaeMtpList(xs any, sc any, mlex any, env any) any {
 }
 
 // names a (proper) parameter / variable list binds; nil when the shape is not a plain list of symbols,
-// typed pairs (name type [default]) and unquote holes
+// typed pairs (name type [default]) whose name may be an unquote hole, and unquote holes
 func xaeMtpParamsOk(ps any) any {
 	if (ps == nil) {
 		return true
@@ -918,7 +918,7 @@ func xaeMtpParamsOk(ps any) any {
 		if (symbolp(p) ||
 			alTruthy(xaeMtpHoleP(p)) ||
 			(pairp(p) &&
-				symbolp(alHead(p)) &&
+				(symbolp(alHead(p)) || alTruthy(xaeMtpHoleP(alHead(p)))) &&
 				pairp(alTail(p)) &&
 				alTruthy(xaeProperListP(p)) &&
 				(xaeProperListLenLoop(p, 0) <= 3))) {
@@ -1077,7 +1077,20 @@ func xaeMtpRwHdr(hdr any, mlex any, env any) any {
 	}
 }
 
-// Rewrites a template def's -> return type or (T pred) refinement hygienically under the def's tpset and scope.
+// Rewrites a template def's -> return type or (T pred) refinement hygienically under the def's tpset and scope. A
+// refinement spec, behind `(? ...)` / `(values ...)` or heading a two-element `(T pred)`, goes through
+// `xae-mtp-rw-rtype` with `result` in scope, as `xae-mod-rw-ret-sig` and the compiler's `xa-mtp-ret` read it: rewritten
+// as a plain type, its module helper stayed bare and called a top-level function of the same name at the use site. A
+// compound head is tested before an unquoted `pred`, so `-> ((i64 p (pos-p p)) ,pred)` qualifies `m/pos-p` too, and it
+// needs a predicate-shaped `pred` (a call form, a hole or `result` that no type parameter or 0-arity type hides, never a
+// quoted datum), as `xae-split-ret-refinement-tp` does. Every predicate sees `result` (`rsc`), also from a `lambda`,
+// whose scope lacks it: a module's `(def- result ...)` turned a lambda's `(Pos (< result 10))` into the private
+// `m/result`. Behind a hole head `(,ty p0)`, a call form `p0` is a predicate only as the compiler's
+// `xa-mtp-ret-refined-p` reads one (`xae-mtp-pred-call-p`), whether or not it mentions `result`, else a type argument
+// read with `xae-mtp-rw-rtype`: rewritten as code, `(Box i64)` met a parameter `Box`, `(list i64)` a private `i64`, and
+// `(Box Result)` or `(i64 result (pos-p result))` crashed. A record is no `(T pred)`. A container return that is no
+// `(T pred)`, including one whose element types reach a spec reading `result` (`xae-t12-mod-ctr-spec-p`), goes through
+// `xae-mtp-rw-rtype` too: read as a plain type, `-> (vec (i64 p (pos-p p)))` left the module helper bare.
 func xaeMtpRwRet(rawret any, sc any, mlex any, env any) any {
 	if alTruthy(xaeMtpHoleP(rawret)) {
 		return xaeMtpHole(rawret, mlex, env)
@@ -1086,6 +1099,7 @@ func xaeMtpRwRet(rawret any, sc any, mlex any, env any) any {
 		aliases := alAt(env, 5)
 		modmap := alAt(env, 6)
 		tpset := xaeModEnvTpset(env)
+		rsc := alPut(sc, "result", true)
 		if (pairp(rawret) && (xaeProperListLenLoop(rawret, 0) == 2)) {
 			t0 := alHead(rawret)
 			p0 := alHead(alTail(rawret))
@@ -1102,35 +1116,63 @@ func xaeMtpRwRet(rawret any, sc any, mlex any, env any) any {
 						func() any {
 							return func() any {
 								ts := stringDowncase(alStr(t0))
-								return (alEqual(ts, "values") ||
-									alEqual(ts, "fn") ||
-									alEqual(ts, "function") ||
-									alEqual(ts, "struct") ||
-									alEqual(ts, "?") ||
-									alEqual(ts, "tuple"))
+								return alOr(
+									alEqual(ts, "values"),
+									func() any {
+										return alOr(
+											alEqual(ts, "fn"),
+											func() any {
+												return alOr(
+													alEqual(ts, "function"),
+													func() any {
+														return alOr(
+															alEqual(ts, "struct"),
+															func() any {
+																return alOr(
+																	alEqual(ts, "?"),
+																	func() any {
+																		return alOr(alEqual(ts, "tuple"), func() any { return xaeT15RecordHeadP(ts) })
+																	},
+																)
+															},
+														)
+													},
+												)
+											},
+										)
+									},
+								)
 							}()
 						},
 					)
 				},
 			)
 			hasRes := alAnd((!alTruthy(resTp)), func() any { return xaeRetMentionsResultP(p0) })
-			if alTruthy(xaeMtpHoleP(p0)) {
+			if (pairp(t0) &&
+				(!alTruthy(xaeMtpHoleP(t0))) &&
+				((pairp(p0) && (!alTruthy(xaeT12QuoteTypeP(p0)))) ||
+					(alEq(p0, alSym("result")) && (!alTruthy(resTp)) && (!alTruthy(resTy))))) {
+				return []any{xaeMtpRwRtype(t0, mlex, env, rsc), xaeMtpSub(p0, rsc, mlex, env)}
+			} else if alTruthy(xaeMtpHoleP(p0)) {
 				return xaeMtpRwType(rawret, mlex, env)
 			} else if ((!alTruthy(resTp)) &&
 				(!alTruthy(resTy)) &&
 				(!alTruthy(t0NonAtomic)) &&
 				alEq(p0, alSym("result"))) {
-				return []any{xaeMtpRwType(t0, mlex, env), xaeMtpSub(p0, sc, mlex, env)}
+				return []any{xaeMtpRwType(t0, mlex, env), xaeMtpSub(p0, rsc, mlex, env)}
 			} else if (!pairp(p0)) {
 				return xaeMtpRwType(rawret, mlex, env)
+			} else if alTruthy(xaeMtpHoleP(t0)) {
+				if alTruthy(xaeMtpPredCallP(p0, typs, aliases, modmap, tpset)) {
+					return []any{xaeMtpHole(t0, mlex, env), xaeMtpSub(p0, rsc, mlex, env)}
+				} else {
+					return xaeMtpRwRtype(rawret, mlex, env, rsc)
+				}
 			} else if (symbolp(t0) && (!(t0 == nil))) {
 				ts := stringDowncase(alStr(t0))
-				if (alEqual(ts, "values") ||
-					alEqual(ts, "fn") ||
-					alEqual(ts, "function") ||
-					alEqual(ts, "struct") ||
-					alEqual(ts, "?") ||
-					alEqual(ts, "tuple")) {
+				if (alEqual(ts, "values") || alEqual(ts, "?") || alTruthy(xaeT15RecordHeadP(ts))) {
+					return xaeMtpRwRtype(rawret, mlex, env, rsc)
+				} else if (alEqual(ts, "fn") || alEqual(ts, "function") || alEqual(ts, "struct") || alEqual(ts, "tuple")) {
 					return xaeMtpRwType(rawret, mlex, env)
 				} else if (alEqual(ts, "list") ||
 					alEqual(ts, "vec") ||
@@ -1140,10 +1182,11 @@ func xaeMtpRwRet(rawret any, sc any, mlex any, env any) any {
 					alEqual(ts, "!map") ||
 					alEqual(ts, "pair") ||
 					alEqual(ts, "future")) {
-					if (alTruthy(hasRes) || alTruthy(xaeRetPredHeadP(p0))) {
-						return []any{xaeMtpRwType(t0, mlex, env), xaeMtpSub(p0, sc, mlex, env)}
+					if ((alTruthy(hasRes) || alTruthy(xaeRetPredHeadP(p0))) &&
+						(!(alTruthy(xaeT12ModCtrSpecP(rawret, tpset, env))))) {
+						return []any{xaeMtpRwType(t0, mlex, env), xaeMtpSub(p0, rsc, mlex, env)}
 					} else {
-						return xaeMtpRwType(rawret, mlex, env)
+						return xaeMtpRwRtype(rawret, mlex, env, rsc)
 					}
 				} else {
 					ar := xaeModLookupTypeArity(ts, typs, aliases, modmap)
@@ -1153,22 +1196,80 @@ func xaeMtpRwRet(rawret any, sc any, mlex any, env any) any {
 							alTruthy(xaeModTypeExprP(p0, typs, aliases, modmap, tpset))) {
 							return xaeMtpRwType(rawret, mlex, env)
 						} else if alTruthy(hasRes) {
-							return []any{xaeMtpRwType(t0, mlex, env), xaeMtpSub(p0, sc, mlex, env)}
+							return []any{xaeMtpRwType(t0, mlex, env), xaeMtpSub(p0, rsc, mlex, env)}
 						} else {
 							return xaeMtpRwType(rawret, mlex, env)
 						}
 					} else if alTruthy(xaeModTypeExprP(rawret, typs, aliases, modmap, tpset)) {
 						return xaeMtpRwType(rawret, mlex, env)
 					} else {
-						return []any{xaeMtpRwType(t0, mlex, env), xaeMtpSub(p0, sc, mlex, env)}
+						return []any{xaeMtpRwType(t0, mlex, env), xaeMtpSub(p0, rsc, mlex, env)}
 					}
 				}
 			} else {
-				return []any{xaeMtpRwType(t0, mlex, env), xaeMtpSub(p0, sc, mlex, env)}
+				return []any{xaeMtpRwType(t0, mlex, env), xaeMtpSub(p0, rsc, mlex, env)}
 			}
 		} else {
-			return xaeMtpRwType(rawret, mlex, env)
+			return xaeMtpRwRtype(rawret, mlex, env, rsc)
 		}
+	}
+}
+
+// True when the call form `p0` behind a hole return head `(,ty p0)` is a predicate rather than a type argument, as the
+// compiler's `xa-mtp-ret-refined-p` reads it: a predicate-head call other than an `(or ...)` union of types
+// (`xae-mtp-or-type-p`), or a call whose head names no type (`xa-mtp-type-call-p`): it is a symbol, no builtin or `!`
+// type, no `record`, no keyword (a `(:k T)` field item), no `quote` / `opt`, no type parameter and no type the module
+// sees.
+func xaeMtpPredCallP(p0 any, typs any, aliases any, modmap any, tpset any) bool {
+	h := alHead(p0)
+	s := func() any { if (symbolp(h) && (!(h == nil))) { return stringDowncase(alStr(h)) }; return "" }()
+	if alTruthy(xaeRetPredHeadP(p0)) {
+		return (!(alTruthy(xaeMtpOrTypeP(p0, typs, aliases, modmap))))
+	} else if alEqual(s, "") {
+		return nil
+	} else {
+		return (!(alTruthy(xaeSymBangP(h)) ||
+			alTruthy(xaeKnownTypeSymP(h)) ||
+			alTruthy(xaeT15RecordHeadP(s)) ||
+			alTruthy(xaeT15KwSymP(s)) ||
+			alEqual(s, "quote") ||
+			alEqual(s, "opt") ||
+			alEqual(s, "or") ||
+			alHas(tpset, s) ||
+			(!(xaeModLookupTypeArity(s, typs, aliases, modmap) == nil))))
+	}
+}
+
+// True for an `(or T1 T2 ...)` union of types: every member `nil`, a symbol, a quoted singleton, a nested union or an
+// application of a builtin or parameterized module type, never a predicate call. Mirrors `xa-ret-or-type-union-p`.
+func xaeMtpOrTypeP(p0 any, typs any, aliases any, modmap any) bool {
+	return (alTruthy(xaeOrHeadP(p0)) &&
+		alTruthy(xaeProperListP(p0)) &&
+		(xaeProperListLenLoop(alTail(p0), 0) >= 2) &&
+		alTruthy(xaeMtpOrArgsP(alTail(p0), typs, aliases, modmap)))
+}
+
+// Member loop of `xae-mtp-or-type-p`.
+func xaeMtpOrArgsP(xs any, typs any, aliases any, modmap any) bool {
+	if (!pairp(xs)) {
+		return true
+	} else {
+		a := alHead(xs)
+		return (((a == nil) ||
+				symbolp(a) ||
+				alTruthy(xaeT12QuoteTypeP(a)) ||
+				alTruthy(xaeMtpOrTypeP(a, typs, aliases, modmap)) ||
+				(pairp(a) &&
+					symbolp(alHead(a)) &&
+					(!(alHead(a) == nil)) &&
+					(!alTruthy(xaeRetPredHeadP(a))) &&
+					(alTruthy(xaeKnownTypeSymP(alHead(a))) ||
+						alTruthy(xaeSymBangP(alHead(a))) ||
+						alTruthy(func() any {
+							ar := xaeModLookupTypeArity(stringDowncase(alStr(alHead(a))), typs, aliases, modmap)
+							return ((!(ar == nil)) && (ar > 0))
+						}())))) &&
+			alTruthy(xaeMtpOrArgsP(alTail(xs), typs, aliases, modmap)))
 	}
 }
 
@@ -1181,7 +1282,8 @@ func xaeMtpParamsScope(ps any, sc any) any {
 	}
 }
 
-// Rewrites template parameter types, in-scope refinements, and unquote holes.
+// Rewrites template parameter types, in-scope refinements, and unquote holes, an unquoted typed name `(,p T)`
+// included (in the macro's lexical environment, as the compiler's `xa-mtp-params-loop` does).
 func xaeMtpParamsLoop(ps any, sc any, mlex any, env any, acc any) any {
 	if (ps == nil) {
 		return reverse(acc)
@@ -1200,10 +1302,11 @@ func xaeMtpParamsLoop(ps any, sc any, mlex any, env any, acc any) any {
 				if alTruthy(xaeMtpHoleP(p)) {
 					return xaeMtpHole(p, mlex, env)
 				} else if pairp(p) {
+					pn := func() any { if alTruthy(xaeMtpHoleP(alHead(p))) { return xaeMtpHole(alHead(p), mlex, env) }; return alHead(p) }()
 					if pairp(alTail(alTail(p))) {
-						return []any{alHead(p), xaeMtpRwType(nth(1, p), mlex, env), xaeMtpSub(nth(2, p), sc, mlex, env)}
+						return []any{pn, xaeMtpRwRtype(nth(1, p), mlex, env, sc), xaeMtpSub(nth(2, p), sc, mlex, env)}
 					} else {
-						return []any{alHead(p), xaeMtpRwType(nth(1, p), mlex, env)}
+						return []any{pn, xaeMtpRwRtype(nth(1, p), mlex, env, sc)}
 					}
 				} else {
 					return p
@@ -1230,7 +1333,7 @@ func xaeMtpLambda(f any, sc any, mlex any, env any) any {
 			pairp(alTail(after)) &&
 			pairp(alTail(alTail(after))))
 		if alTruthy(hasret) {
-			return alCons(alHead(f), alCons(alHead(pr), alCons(alHead(after), alCons(xaeMtpRwType(alHead(alTail(after)), mlex, env), xaeMtpList(alTail(alTail(after)), alTail(pr), mlex, env)))))
+			return alCons(alHead(f), alCons(alHead(pr), alCons(alHead(after), alCons(xaeMtpRwRet(alHead(alTail(after)), alTail(pr), mlex, env), xaeMtpList(alTail(alTail(after)), alTail(pr), mlex, env)))))
 		} else {
 			return alCons(alHead(f), alCons(alHead(pr), xaeMtpList(after, alTail(pr), mlex, env)))
 		}
@@ -1352,7 +1455,7 @@ func xaeMtpBndsOk(bnds any) any {
 				(symbolp(alHead(b)) ||
 					alTruthy(xaeMtpHoleP(alHead(b))) ||
 					(pairp(alHead(b)) &&
-						symbolp(alHead(alHead(b))) &&
+						(symbolp(alHead(alHead(b))) || alTruthy(xaeMtpHoleP(alHead(alHead(b))))) &&
 						pairp(alTail(alHead(b))) &&
 						(alTail(alTail(alHead(b))) == nil))))) {
 			return xaeMtpBndsOk(alTail(bnds))
@@ -1362,7 +1465,8 @@ func xaeMtpBndsOk(bnds any) any {
 	}
 }
 
-// rewrite the inits of a let-style binding list; returns (rewritten-bindings . scope-for-body)
+// rewrite the inits of a let-style binding list; returns (rewritten-bindings . scope-for-body). A typed binder's spec
+// sees the binder itself as well (`xae-mod-rw-bnd-pair`).
 func xaeMtpBndsLoop(bnds any, sc any, isstar any, nsc any, mlex any, env any, acc any) any {
 	if (pairp(bnds) == nil) {
 		return alCons(reverse(acc), nsc)
@@ -1377,7 +1481,15 @@ func xaeMtpBndsLoop(bnds any, sc any, isstar any, nsc any, mlex any, env any, ac
 				if alTruthy(xaeMtpHoleP(lhs)) {
 					return xaeMtpHole(lhs, mlex, env)
 				} else if pairp(lhs) {
-					return []any{alHead(lhs), xaeMtpRwType(nth(1, lhs), mlex, env)}
+					return []any{
+						func() any { if alTruthy(xaeMtpHoleP(alHead(lhs))) { return xaeMtpHole(alHead(lhs), mlex, env) }; return alHead(lhs) }(),
+						xaeMtpRwRtype(
+							nth(1, lhs),
+							mlex,
+							env,
+							xaeMtpBind(lhs, func() any { if alTruthy(isstar) { return nsc }; return sc }()),
+						),
+					}
 				} else {
 					return lhs
 				}
@@ -1844,7 +1956,7 @@ func xaeModRwExpr(expr any, lex any, env any) any {
 					alEqual(stringDowncase(alStr(alHead(after))), "->") &&
 					pairp(alTail(after)))
 				if alTruthy(hasret) {
-					nret := xaeModRwType(alHead(alTail(after)), xaeModEnvTpset(env), env)
+					nret := xaeModRwRetSig(alHead(alTail(after)), nlex, env)
 					return alCons(hd, alCons(nparams, alCons(alHead(after), alCons(nret, xaeModRwExprs(alTail(alTail(after)), nlex, env)))))
 				} else {
 					return alCons(hd, alCons(nparams, xaeModRwExprs(after, nlex, env)))
@@ -2092,7 +2204,15 @@ func xaeModTypeExprP(expr any, typs any, aliases any, modmap any, tpset any) any
 	}
 }
 
-// Rewrites a function's -> return type and optional refinement predicate (binding result in scope).
+// Rewrites a function's -> return type and optional refinement predicate (binding result in scope). A compound head
+// (an inline spec, `(? spec)`) heads no type application, so `(T pred)` with one and a predicate-shaped `pred` (a call
+// form, never a quoted datum, or a `result` that no type parameter or 0-arity type hides) is a refinement whose head
+// keeps the parameters and `result` in scope too, as the compiler's `xa-mod-rw-ret-sig` reads it: qualified with an
+// empty scope, a parameter `lim` read by `-> ((i64 p (funcall lim p)) (< result 10))` became the module helper `m/lim`.
+// A record return keeps that scope for its field specs (`xae-mod-rw-type-lex`), and so does a container return, whose
+// element specs read `lim` in `-> (vec (i64 p (funcall lim p)))`; a container whose element types reach a spec
+// (`xae-t12-mod-ctr-spec-p`) is that type even when the spec reads `result`: as a predicate, `(i64 p (> p (len result)))`
+// had its binder `p` qualified like a module helper.
 func xaeModRwRetSig(rawret any, lex any, env any) any {
 	typs := xaeModAllTypesMap(env)
 	aliases := alAt(env, 5)
@@ -2114,20 +2234,51 @@ func xaeModRwRetSig(rawret any, lex any, env any) any {
 					func() any {
 						return func() any {
 							ts := stringDowncase(alStr(t0))
-							return (alEqual(ts, "values") ||
-								alEqual(ts, "fn") ||
-								alEqual(ts, "function") ||
-								alEqual(ts, "struct") ||
-								alEqual(ts, "dyn") ||
-								alEqual(ts, "?") ||
-								alEqual(ts, "tuple"))
+							return alOr(
+								alEqual(ts, "values"),
+								func() any {
+									return alOr(
+										alEqual(ts, "fn"),
+										func() any {
+											return alOr(
+												alEqual(ts, "function"),
+												func() any {
+													return alOr(
+														alEqual(ts, "struct"),
+														func() any {
+															return alOr(
+																alEqual(ts, "dyn"),
+																func() any {
+																	return alOr(
+																		alEqual(ts, "?"),
+																		func() any {
+																			return alOr(alEqual(ts, "tuple"), func() any { return xaeT15RecordHeadP(ts) })
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
 						}()
 					},
 				)
 			},
 		)
 		hasRes := alAnd((!alTruthy(resTp)), func() any { return xaeRetMentionsResultP(p0) })
-		if ((!alTruthy(resTp)) &&
+		if (pairp(t0) &&
+			((pairp(p0) && (!alTruthy(xaeT12QuoteTypeP(p0)))) ||
+				(alEq(p0, alSym("result")) && (!alTruthy(resTp)) && (!alTruthy(resTy))))) {
+			return []any{
+				xaeModRwTypeLex(t0, tpset, env, alPut(lex, "result", true)),
+				xaeModRwExpr(p0, alPut(lex, "result", true), env),
+			}
+		} else if ((!alTruthy(resTp)) &&
 			(!alTruthy(resTy)) &&
 			(!alTruthy(t0NonAtomic)) &&
 			alEq(p0, alSym("result"))) {
@@ -2136,12 +2287,12 @@ func xaeModRwRetSig(rawret any, lex any, env any) any {
 			return xaeModRwType(rawret, tpset, env)
 		} else if (symbolp(t0) && (!(t0 == nil))) {
 			ts := stringDowncase(alStr(t0))
-			if (alEqual(ts, "values") ||
-				alEqual(ts, "fn") ||
+			if (alEqual(ts, "values") || alEqual(ts, "?") || alTruthy(xaeT15RecordHeadP(ts))) {
+				return xaeModRwTypeLex(rawret, tpset, env, alPut(lex, "result", true))
+			} else if (alEqual(ts, "fn") ||
 				alEqual(ts, "function") ||
 				alEqual(ts, "struct") ||
 				alEqual(ts, "dyn") ||
-				alEqual(ts, "?") ||
 				alEqual(ts, "tuple")) {
 				return xaeModRwType(rawret, tpset, env)
 			} else if (alEqual(ts, "list") ||
@@ -2152,10 +2303,11 @@ func xaeModRwRetSig(rawret any, lex any, env any) any {
 				alEqual(ts, "!map") ||
 				alEqual(ts, "pair") ||
 				alEqual(ts, "future")) {
-				if (alTruthy(hasRes) || alTruthy(xaeRetPredHeadP(p0))) {
+				if ((alTruthy(hasRes) || alTruthy(xaeRetPredHeadP(p0))) &&
+					(!(alTruthy(xaeT12ModCtrSpecP(rawret, tpset, env))))) {
 					return []any{xaeModRwType(t0, tpset, env), xaeModRwExpr(p0, alPut(lex, "result", true), env)}
 				} else {
-					return xaeModRwType(rawret, tpset, env)
+					return xaeModRwTypeLex(rawret, tpset, env, alPut(lex, "result", true))
 				}
 			} else {
 				ar := xaeModLookupTypeArity(ts, typs, aliases, modmap)
@@ -2179,7 +2331,7 @@ func xaeModRwRetSig(rawret any, lex any, env any) any {
 			return []any{xaeModRwType(t0, tpset, env), xaeModRwExpr(p0, alPut(lex, "result", true), env)}
 		}
 	} else {
-		return xaeModRwType(rawret, tpset, env)
+		return xaeModRwTypeLex(rawret, tpset, env, alPut(lex, "result", true))
 	}
 }
 
@@ -2229,6 +2381,7 @@ func xaeModEnvMt(env any) any {
 		alAt(env, 9),
 		alAt(env, 10),
 		xaeModEnvTpset(env),
+		alVecGetOr(env, 12, map[any]any{}),
 	}
 }
 
@@ -2324,7 +2477,7 @@ func xaeModRwStructFields(fields any, tpset any, env any, acc any) any {
 				alTail(fields),
 				tpset,
 				env,
-				alCons(alCons(alHead(sp), alCons(xaeModRwType(alHead(alTail(sp)), tpset, env), alTail(alTail(sp)))), acc),
+				alCons(alCons(alHead(sp), alCons(xaeModRwTypeLex(alHead(alTail(sp)), tpset, env, xaeT12FieldLex(sp)), xaeT12ModRwFieldTail(sp, env))), acc),
 			)
 		} else {
 			return xaeModRwStructFields(alTail(fields), tpset, env, alCons(sp, acc))
@@ -2428,7 +2581,9 @@ func xaeModRwTraitCtrs(cs any, lex any, env any, acc any) any {
 }
 
 // Qualifies the `-> R [!eff] [contracts ...]` tail of one trait method signature, leaving a malformed tail for
-// the trait validator to report.
+// the trait validator to report. The return goes through `xae-mod-rw-ret-sig`, as an impl method's does (`tpset` rides
+// on the env): read as a plain type, a `-> (i64 (pos-p result))` return left `pos-p` bare while the impl's became
+// `m/pos-p`, and every impl was rejected for returning a different type.
 func xaeModRwTraitMsig(rest any, lex any, tpset any, env any) any {
 	if (!(pairp(rest) &&
 		symbolp(alHead(rest)) &&
@@ -2437,7 +2592,7 @@ func xaeModRwTraitMsig(rest any, lex any, tpset any, env any) any {
 		pairp(alTail(rest)))) {
 		return rest
 	} else {
-		nret := xaeModRwType(alHead(alTail(rest)), tpset, env)
+		nret := xaeModRwRetSig(alHead(alTail(rest)), lex, xaeModEnvWithTpset(env, tpset))
 		tail := alTail(alTail(rest))
 		has := alAnd(pairp(tail), func() any { return xaeTraitCapFormP(alHead(tail)) })
 		ctrs := xaeModRwTraitCtrs(
@@ -2773,6 +2928,8 @@ func xaeModRwTopListU(outerTypes any, forms any, env any, stk any, acc any) any 
 					alTail(mfl),
 					alHead(mfl),
 					func() any { if (alLen(alHead(mfl)) == 0) { return map[any]any{} }; return xaeMflCopyset(alTail(alTail(f)), alHead(mfl), map[any]any{}) }(),
+					map[any]any{},
+					outerTypes,
 				}
 				return xaeModRwTopListU(
 					outerTypes,
@@ -2795,6 +2952,8 @@ func xaeModRwTopListU(outerTypes any, forms any, env any, stk any, acc any) any 
 					alAt(env, 8),
 					alAt(env, 9),
 					alAt(env, 10),
+					alVecGetOr(env, 11, map[any]any{}),
+					alVecGetOr(env, 12, map[any]any{}),
 				}
 				return xaeModRwTopListU(outerTypes, alTail(forms), nenv, stk, acc)
 			} else if alEqual(hn, "export") {
@@ -4670,6 +4829,8 @@ func xaeExpandModulesWithPrivsU(forms any) any {
 		alTail(topmfl),
 		alHead(topmfl),
 		map[any]any{},
+		map[any]any{},
+		outerTypes,
 	}
 	rwp := xaeModRwTopListU(outerTypes, forms, env0, nil, nil)
 	authcounts := func() any { if (alLen(modmap) == 0) { return map[any]any{} }; return xaeModBuildAuthcounts(alHead(rwp), map[any]any{}) }()

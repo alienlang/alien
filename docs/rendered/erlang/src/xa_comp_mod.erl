@@ -2852,7 +2852,10 @@ xa_jit_aln_prep_fast(Uforms, Embed, Pm) ->
                     true -> xa_expand_macros_body(Modded, 0);
                     false -> case al_truthy(xa_tr_needs_p(Modded)) of
                         true -> xa_expand_macros_body(Modded, 0);
-                        false -> Modded
+                        false -> case al_truthy(xa_ref_needs_p(Modded)) of
+                            true -> xa_expand_macros_body(Modded, 0);
+                            false -> Modded
+                        end
                     end
                 end
             end,

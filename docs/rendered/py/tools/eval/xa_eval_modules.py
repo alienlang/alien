@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 208 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 211 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -651,7 +651,7 @@ def xae_mtp_list(xs, sc, mlex, env):
     return xae_mtp_list_loop(xs, sc, mlex, env, None)
 
 # names a (proper) parameter / variable list binds; nil when the shape is not a plain list of symbols,
-# typed pairs (name type [default]) and unquote holes
+# typed pairs (name type [default]) whose name may be an unquote hole, and unquote holes
 def xae_mtp_params_ok(ps):
     if (ps is None):
         return True
@@ -664,7 +664,7 @@ def xae_mtp_params_ok(ps):
         if (symbolp(p) or
             al_truthy(xae_mtp_hole_p(p)) or
             (pairp(p) and
-                symbolp(head(p)) and
+                (symbolp(head(p)) or al_truthy(xae_mtp_hole_p(head(p)))) and
                 pairp(tail(p)) and
                 al_truthy(xae_proper_list_p(p)) and
                 (xae_proper_list_len_loop(p, 0) <= 3))):
@@ -779,7 +779,20 @@ def xae_mtp_rw_hdr(hdr, mlex, env):
     else:
         return hdr
 
-# Rewrites a template def's -> return type or (T pred) refinement hygienically under the def's tpset and scope.
+# Rewrites a template def's -> return type or (T pred) refinement hygienically under the def's tpset and scope. A
+# refinement spec, behind `(? ...)` / `(values ...)` or heading a two-element `(T pred)`, goes through
+# `xae-mtp-rw-rtype` with `result` in scope, as `xae-mod-rw-ret-sig` and the compiler's `xa-mtp-ret` read it: rewritten
+# as a plain type, its module helper stayed bare and called a top-level function of the same name at the use site. A
+# compound head is tested before an unquoted `pred`, so `-> ((i64 p (pos-p p)) ,pred)` qualifies `m/pos-p` too, and it
+# needs a predicate-shaped `pred` (a call form, a hole or `result` that no type parameter or 0-arity type hides, never a
+# quoted datum), as `xae-split-ret-refinement-tp` does. Every predicate sees `result` (`rsc`), also from a `lambda`,
+# whose scope lacks it: a module's `(def- result ...)` turned a lambda's `(Pos (< result 10))` into the private
+# `m/result`. Behind a hole head `(,ty p0)`, a call form `p0` is a predicate only as the compiler's
+# `xa-mtp-ret-refined-p` reads one (`xae-mtp-pred-call-p`), whether or not it mentions `result`, else a type argument
+# read with `xae-mtp-rw-rtype`: rewritten as code, `(Box i64)` met a parameter `Box`, `(list i64)` a private `i64`, and
+# `(Box Result)` or `(i64 result (pos-p result))` crashed. A record is no `(T pred)`. A container return that is no
+# `(T pred)`, including one whose element types reach a spec reading `result` (`xae-t12-mod-ctr-spec-p`), goes through
+# `xae-mtp-rw-rtype` too: read as a plain type, `-> (vec (i64 p (pos-p p)))` left the module helper bare.
 def xae_mtp_rw_ret(rawret, sc, mlex, env):
     if al_truthy(xae_mtp_hole_p(rawret)):
         return xae_mtp_hole(rawret, mlex, env)
@@ -788,6 +801,7 @@ def xae_mtp_rw_ret(rawret, sc, mlex, env):
         aliases = al_at(env, 5)
         modmap = al_at(env, 6)
         tpset = xae_mod_env_tpset(env)
+        rsc = map_put(sc, "result", True)
         if (pairp(rawret) and al_num_eq(xae_proper_list_len_loop(rawret, 0), 2)):
             t0 = head(rawret)
             p0 = head(tail(rawret))
@@ -801,12 +815,19 @@ def xae_mtp_rw_ret(rawret, sc, mlex, env):
                     (
                         lambda ts:
                             (
-                                al_equal(ts, "values") or
-                                (
-                                    al_equal(ts, "fn") or
-                                    (
-                                        al_equal(ts, "function") or
-                                        (al_equal(ts, "struct") or (al_equal(ts, "?") or al_equal(ts, "tuple")))
+                                True
+                                if al_equal(ts, "values")
+                                else (
+                                    True
+                                    if al_equal(ts, "fn")
+                                    else (
+                                        True
+                                        if al_equal(ts, "function")
+                                        else (
+                                            True
+                                            if al_equal(ts, "struct")
+                                            else (True if al_equal(ts, "?") else (True if al_equal(ts, "tuple") else xae_t15_record_head_p(ts)))
+                                        )
                                     )
                                 )
                             )
@@ -818,22 +839,32 @@ def xae_mtp_rw_ret(rawret, sc, mlex, env):
                 else None
             )
             has_res = (xae_ret_mentions_result_p(p0) if (not al_truthy(res_tp)) else None)
-            if al_truthy(xae_mtp_hole_p(p0)):
+            if (pairp(t0) and
+                (not al_truthy(xae_mtp_hole_p(t0))) and
+                ((pairp(p0) and (not al_truthy(xae_t12_quote_type_p(p0)))) or
+                    (al_eq(p0, sym("result")) and (not al_truthy(res_tp)) and (not al_truthy(res_ty))))):
+                return [xae_mtp_rw_rtype(t0, mlex, env, rsc), xae_mtp_sub(p0, rsc, mlex, env)]
+            elif al_truthy(xae_mtp_hole_p(p0)):
                 return xae_mtp_rw_type(rawret, mlex, env)
             elif ((not al_truthy(res_tp)) and
                 (not al_truthy(res_ty)) and
                 (not al_truthy(t0_non_atomic)) and
                 al_eq(p0, sym("result"))):
-                return [xae_mtp_rw_type(t0, mlex, env), xae_mtp_sub(p0, sc, mlex, env)]
+                return [xae_mtp_rw_type(t0, mlex, env), xae_mtp_sub(p0, rsc, mlex, env)]
             elif (not pairp(p0)):
                 return xae_mtp_rw_type(rawret, mlex, env)
+            elif al_truthy(xae_mtp_hole_p(t0)):
+                if al_truthy(xae_mtp_pred_call_p(p0, typs, aliases, modmap, tpset)):
+                    return [xae_mtp_hole(t0, mlex, env), xae_mtp_sub(p0, rsc, mlex, env)]
+                else:
+                    return xae_mtp_rw_rtype(rawret, mlex, env, rsc)
             elif (symbolp(t0) and (not (t0 is None))):
                 ts = string_downcase(str(t0))
-                if (al_equal(ts, "values") or
-                    al_equal(ts, "fn") or
+                if (al_equal(ts, "values") or al_equal(ts, "?") or al_truthy(xae_t15_record_head_p(ts))):
+                    return xae_mtp_rw_rtype(rawret, mlex, env, rsc)
+                elif (al_equal(ts, "fn") or
                     al_equal(ts, "function") or
                     al_equal(ts, "struct") or
-                    al_equal(ts, "?") or
                     al_equal(ts, "tuple")):
                     return xae_mtp_rw_type(rawret, mlex, env)
                 elif (al_equal(ts, "list") or
@@ -844,10 +875,11 @@ def xae_mtp_rw_ret(rawret, sc, mlex, env):
                     al_equal(ts, "!map") or
                     al_equal(ts, "pair") or
                     al_equal(ts, "future")):
-                    if (al_truthy(has_res) or al_truthy(xae_ret_pred_head_p(p0))):
-                        return [xae_mtp_rw_type(t0, mlex, env), xae_mtp_sub(p0, sc, mlex, env)]
+                    if ((al_truthy(has_res) or al_truthy(xae_ret_pred_head_p(p0))) and
+                        (not al_truthy(xae_t12_mod_ctr_spec_p(rawret, tpset, env)))):
+                        return [xae_mtp_rw_type(t0, mlex, env), xae_mtp_sub(p0, rsc, mlex, env)]
                     else:
-                        return xae_mtp_rw_type(rawret, mlex, env)
+                        return xae_mtp_rw_rtype(rawret, mlex, env, rsc)
                 else:
                     ar = xae_mod_lookup_type_arity(ts, typs, aliases, modmap)
                     if ((not (ar is None)) and (ar > 0)):
@@ -856,17 +888,108 @@ def xae_mtp_rw_ret(rawret, sc, mlex, env):
                             al_truthy(xae_mod_type_expr_p(p0, typs, aliases, modmap, tpset))):
                             return xae_mtp_rw_type(rawret, mlex, env)
                         elif al_truthy(has_res):
-                            return [xae_mtp_rw_type(t0, mlex, env), xae_mtp_sub(p0, sc, mlex, env)]
+                            return [xae_mtp_rw_type(t0, mlex, env), xae_mtp_sub(p0, rsc, mlex, env)]
                         else:
                             return xae_mtp_rw_type(rawret, mlex, env)
                     elif al_truthy(xae_mod_type_expr_p(rawret, typs, aliases, modmap, tpset)):
                         return xae_mtp_rw_type(rawret, mlex, env)
                     else:
-                        return [xae_mtp_rw_type(t0, mlex, env), xae_mtp_sub(p0, sc, mlex, env)]
+                        return [xae_mtp_rw_type(t0, mlex, env), xae_mtp_sub(p0, rsc, mlex, env)]
             else:
-                return [xae_mtp_rw_type(t0, mlex, env), xae_mtp_sub(p0, sc, mlex, env)]
+                return [xae_mtp_rw_type(t0, mlex, env), xae_mtp_sub(p0, rsc, mlex, env)]
         else:
-            return xae_mtp_rw_type(rawret, mlex, env)
+            return xae_mtp_rw_rtype(rawret, mlex, env, rsc)
+
+# True when the call form `p0` behind a hole return head `(,ty p0)` is a predicate rather than a type argument, as the
+# compiler's `xa-mtp-ret-refined-p` reads it: a predicate-head call other than an `(or ...)` union of types
+# (`xae-mtp-or-type-p`), or a call whose head names no type (`xa-mtp-type-call-p`): it is a symbol, no builtin or `!`
+# type, no `record`, no keyword (a `(:k T)` field item), no `quote` / `opt`, no type parameter and no type the module
+# sees.
+def xae_mtp_pred_call_p(p0, typs, aliases, modmap, tpset) -> bool:
+    h = head(p0)
+    s = (string_downcase(str(h)) if (symbolp(h) and (not (h is None))) else "")
+    if al_truthy(xae_ret_pred_head_p(p0)):
+        return al_bool((not al_truthy(xae_mtp_or_type_p(p0, typs, aliases, modmap))))
+    elif al_equal(s, ""):
+        return None
+    else:
+        return al_bool((not (al_truthy(xae_sym_bang_p(h)) or
+            al_truthy(xae_known_type_sym_p(h)) or
+            al_truthy(xae_t15_record_head_p(s)) or
+            al_truthy(xae_t15_kw_sym_p(s)) or
+            al_equal(s, "quote") or
+            al_equal(s, "opt") or
+            al_equal(s, "or") or
+            (s in tpset) or
+            (not (xae_mod_lookup_type_arity(s, typs, aliases, modmap) is None)))))
+
+# True for an `(or T1 T2 ...)` union of types: every member `nil`, a symbol, a quoted singleton, a nested union or an
+# application of a builtin or parameterized module type, never a predicate call. Mirrors `xa-ret-or-type-union-p`.
+def xae_mtp_or_type_p(p0, typs, aliases, modmap) -> bool:
+    return (
+        (
+            (
+                xae_mtp_or_args_p(tail(p0), typs, aliases, modmap)
+                if (xae_proper_list_len_loop(tail(p0), 0) >= 2)
+                else None
+            )
+            if al_truthy(xae_proper_list_p(p0))
+            else None
+        )
+        if al_truthy(xae_or_head_p(p0))
+        else None
+    )
+
+# Member loop of `xae-mtp-or-type-p`.
+def xae_mtp_or_args_p(xs, typs, aliases, modmap) -> bool:
+    if (not pairp(xs)):
+        return True
+    else:
+        a = head(xs)
+        return (
+            xae_mtp_or_args_p(tail(xs), typs, aliases, modmap)
+            if al_truthy((
+                True
+                if (a is None)
+                else (
+                    True
+                    if symbolp(a)
+                    else al_or(
+                        xae_t12_quote_type_p(a),
+                        lambda: al_or(
+                            xae_mtp_or_type_p(a, typs, aliases, modmap),
+                            lambda: (
+                                (
+                                    (
+                                        (
+                                            al_or(
+                                                xae_known_type_sym_p(head(a)),
+                                                lambda: al_or(
+                                                    xae_sym_bang_p(head(a)),
+                                                    lambda: (
+                                                        lambda ar:
+                                                            (al_bool((not (ar is None))) and al_bool((ar > 0)))
+                                                    )(xae_mod_lookup_type_arity(string_downcase(str(head(a))), typs, aliases, modmap))
+                                                )
+                                            )
+                                            if (not al_truthy(xae_ret_pred_head_p(a)))
+                                            else None
+                                        )
+                                        if (not (head(a) is None))
+                                        else None
+                                    )
+                                    if symbolp(head(a))
+                                    else None
+                                )
+                                if pairp(a)
+                                else None
+                            )
+                        )
+                    )
+                )
+            ))
+            else None
+        )
 
 # Collects literal parameter names before rewriting refinements, leaving unquote holes opaque.
 def xae_mtp_params_scope(ps, sc):
@@ -875,7 +998,8 @@ def xae_mtp_params_scope(ps, sc):
     else:
         return xae_mtp_params_scope(tail(ps), xae_mtp_bind(head(ps), sc))
 
-# Rewrites template parameter types, in-scope refinements, and unquote holes.
+# Rewrites template parameter types, in-scope refinements, and unquote holes, an unquoted typed name `(,p T)`
+# included (in the macro's lexical environment, as the compiler's `xa-mtp-params-loop` does).
 def xae_mtp_params_loop(ps, sc, mlex, env, acc):
     if (ps is None):
         return reverse(acc)
@@ -887,10 +1011,13 @@ def xae_mtp_params_loop(ps, sc, mlex, env, acc):
         p = head(ps)
         return xae_mtp_params_loop(tail(ps), sc, mlex, env, cons(
             (xae_mtp_hole(p, mlex, env) if al_truthy(xae_mtp_hole_p(p)) else ((
-                [head(p), xae_mtp_rw_type(nth(1, p), mlex, env), xae_mtp_sub(nth(2, p), sc, mlex, env)]
-                if pairp(tail(tail(p)))
-                else [head(p), xae_mtp_rw_type(nth(1, p), mlex, env)]
-            ) if pairp(p) else p)),
+                lambda pn:
+                    (
+                        [pn, xae_mtp_rw_rtype(nth(1, p), mlex, env, sc), xae_mtp_sub(nth(2, p), sc, mlex, env)]
+                        if pairp(tail(tail(p)))
+                        else [pn, xae_mtp_rw_rtype(nth(1, p), mlex, env, sc)]
+                    )
+            )((xae_mtp_hole(head(p), mlex, env) if al_truthy(xae_mtp_hole_p(head(p))) else head(p))) if pairp(p) else p)),
             acc
         ))
 
@@ -922,7 +1049,7 @@ def xae_mtp_lambda(f, sc, mlex, env):
                     cons(
                         head(after),
                         cons(
-                            xae_mtp_rw_type(head(tail(after)), mlex, env),
+                            xae_mtp_rw_ret(head(tail(after)), tail(pr), mlex, env),
                             xae_mtp_list(tail(tail(after)), tail(pr), mlex, env)
                         )
                     )
@@ -1034,14 +1161,15 @@ def xae_mtp_bnds_ok(bnds):
                 (symbolp(head(b)) or
                     al_truthy(xae_mtp_hole_p(head(b))) or
                     (pairp(head(b)) and
-                        symbolp(head(head(b))) and
+                        (symbolp(head(head(b))) or al_truthy(xae_mtp_hole_p(head(head(b))))) and
                         pairp(tail(head(b))) and
                         (tail(tail(head(b))) is None))))):
             return xae_mtp_bnds_ok(tail(bnds))
         else:
             return None
 
-# rewrite the inits of a let-style binding list; returns (rewritten-bindings . scope-for-body)
+# rewrite the inits of a let-style binding list; returns (rewritten-bindings . scope-for-body). A typed binder's spec
+# sees the binder itself as well (`xae-mod-rw-bnd-pair`).
 def xae_mtp_bnds_loop(bnds, sc, isstar, nsc, mlex, env, acc):
     if (pairp(bnds) is None):
         return cons(reverse(acc), nsc)
@@ -1052,7 +1180,10 @@ def xae_mtp_bnds_loop(bnds, sc, isstar, nsc, mlex, env, acc):
         elif pairp(b):
             lhs = head(b)
             init = xae_mtp_sub(nth(1, b), (nsc if al_truthy(isstar) else sc), mlex, env)
-            nlhs = (xae_mtp_hole(lhs, mlex, env) if al_truthy(xae_mtp_hole_p(lhs)) else ([head(lhs), xae_mtp_rw_type(nth(1, lhs), mlex, env)] if pairp(lhs) else lhs))
+            nlhs = (xae_mtp_hole(lhs, mlex, env) if al_truthy(xae_mtp_hole_p(lhs)) else ([
+                (xae_mtp_hole(head(lhs), mlex, env) if al_truthy(xae_mtp_hole_p(head(lhs))) else head(lhs)),
+                xae_mtp_rw_rtype(nth(1, lhs), mlex, env, xae_mtp_bind(lhs, (nsc if al_truthy(isstar) else sc)))
+            ] if pairp(lhs) else lhs))
             return xae_mtp_bnds_loop(tail(bnds), sc, isstar, xae_mtp_bind(lhs, nsc), mlex, env, cons([nlhs, init], acc))
         else:
             return xae_mtp_bnds_loop(tail(bnds), sc, isstar, xae_mtp_bind(b, nsc), mlex, env, cons(b, acc))
@@ -1460,7 +1591,7 @@ def xae_mod_rw_expr(expr, lex, env):
                     )
                 )
                 if al_truthy(hasret):
-                    nret = xae_mod_rw_type(head(tail(after)), xae_mod_env_tpset(env), env)
+                    nret = xae_mod_rw_ret_sig(head(tail(after)), nlex, env)
                     return cons(
                         hd,
                         cons(nparams, cons(head(after), cons(nret, xae_mod_rw_exprs(tail(tail(after)), nlex, env))))
@@ -1666,7 +1797,15 @@ def xae_mod_type_expr_p(expr, typs, aliases, modmap, tpset):
     else:
         return None
 
-# Rewrites a function's -> return type and optional refinement predicate (binding result in scope).
+# Rewrites a function's -> return type and optional refinement predicate (binding result in scope). A compound head
+# (an inline spec, `(? spec)`) heads no type application, so `(T pred)` with one and a predicate-shaped `pred` (a call
+# form, never a quoted datum, or a `result` that no type parameter or 0-arity type hides) is a refinement whose head
+# keeps the parameters and `result` in scope too, as the compiler's `xa-mod-rw-ret-sig` reads it: qualified with an
+# empty scope, a parameter `lim` read by `-> ((i64 p (funcall lim p)) (< result 10))` became the module helper `m/lim`.
+# A record return keeps that scope for its field specs (`xae-mod-rw-type-lex`), and so does a container return, whose
+# element specs read `lim` in `-> (vec (i64 p (funcall lim p)))`; a container whose element types reach a spec
+# (`xae-t12-mod-ctr-spec-p`) is that type even when the spec reads `result`: as a predicate, `(i64 p (> p (len result)))`
+# had its binder `p` qualified like a module helper.
 def xae_mod_rw_ret_sig(rawret, lex, env):
     typs = xae_mod_all_types_map(env)
     aliases = al_at(env, 5)
@@ -1685,14 +1824,22 @@ def xae_mod_rw_ret_sig(rawret, lex, env):
                 (
                     lambda ts:
                         (
-                            al_equal(ts, "values") or
-                            (
-                                al_equal(ts, "fn") or
-                                (
-                                    al_equal(ts, "function") or
-                                    (
-                                        al_equal(ts, "struct") or
-                                        (al_equal(ts, "dyn") or (al_equal(ts, "?") or al_equal(ts, "tuple")))
+                            True
+                            if al_equal(ts, "values")
+                            else (
+                                True
+                                if al_equal(ts, "fn")
+                                else (
+                                    True
+                                    if al_equal(ts, "function")
+                                    else (
+                                        True
+                                        if al_equal(ts, "struct")
+                                        else (
+                                            True
+                                            if al_equal(ts, "dyn")
+                                            else (True if al_equal(ts, "?") else (True if al_equal(ts, "tuple") else xae_t15_record_head_p(ts)))
+                                        )
                                     )
                                 )
                             )
@@ -1705,7 +1852,14 @@ def xae_mod_rw_ret_sig(rawret, lex, env):
             else None
         )
         has_res = (xae_ret_mentions_result_p(p0) if (not al_truthy(res_tp)) else None)
-        if ((not al_truthy(res_tp)) and
+        if (pairp(t0) and
+            ((pairp(p0) and (not al_truthy(xae_t12_quote_type_p(p0)))) or
+                (al_eq(p0, sym("result")) and (not al_truthy(res_tp)) and (not al_truthy(res_ty))))):
+            return [
+                xae_mod_rw_type_lex(t0, tpset, env, map_put(lex, "result", True)),
+                xae_mod_rw_expr(p0, map_put(lex, "result", True), env)
+            ]
+        elif ((not al_truthy(res_tp)) and
             (not al_truthy(res_ty)) and
             (not al_truthy(t0_non_atomic)) and
             al_eq(p0, sym("result"))):
@@ -1714,12 +1868,12 @@ def xae_mod_rw_ret_sig(rawret, lex, env):
             return xae_mod_rw_type(rawret, tpset, env)
         elif (symbolp(t0) and (not (t0 is None))):
             ts = string_downcase(str(t0))
-            if (al_equal(ts, "values") or
-                al_equal(ts, "fn") or
+            if (al_equal(ts, "values") or al_equal(ts, "?") or al_truthy(xae_t15_record_head_p(ts))):
+                return xae_mod_rw_type_lex(rawret, tpset, env, map_put(lex, "result", True))
+            elif (al_equal(ts, "fn") or
                 al_equal(ts, "function") or
                 al_equal(ts, "struct") or
                 al_equal(ts, "dyn") or
-                al_equal(ts, "?") or
                 al_equal(ts, "tuple")):
                 return xae_mod_rw_type(rawret, tpset, env)
             elif (al_equal(ts, "list") or
@@ -1730,10 +1884,11 @@ def xae_mod_rw_ret_sig(rawret, lex, env):
                 al_equal(ts, "!map") or
                 al_equal(ts, "pair") or
                 al_equal(ts, "future")):
-                if (al_truthy(has_res) or al_truthy(xae_ret_pred_head_p(p0))):
+                if ((al_truthy(has_res) or al_truthy(xae_ret_pred_head_p(p0))) and
+                    (not al_truthy(xae_t12_mod_ctr_spec_p(rawret, tpset, env)))):
                     return [xae_mod_rw_type(t0, tpset, env), xae_mod_rw_expr(p0, map_put(lex, "result", True), env)]
                 else:
-                    return xae_mod_rw_type(rawret, tpset, env)
+                    return xae_mod_rw_type_lex(rawret, tpset, env, map_put(lex, "result", True))
             else:
                 ar = xae_mod_lookup_type_arity(ts, typs, aliases, modmap)
                 if ((not (ar is None)) and (ar > 0)):
@@ -1752,7 +1907,7 @@ def xae_mod_rw_ret_sig(rawret, lex, env):
         else:
             return [xae_mod_rw_type(t0, tpset, env), xae_mod_rw_expr(p0, map_put(lex, "result", True), env)]
     else:
-        return xae_mod_rw_type(rawret, tpset, env)
+        return xae_mod_rw_type_lex(rawret, tpset, env, map_put(lex, "result", True))
 
 # Rewrites leading requires/decreases/ensures contract clauses (binding result in ensures) followed by body forms.
 def xae_mod_rw_contracts_body(xs, lex, env, acc):
@@ -1785,7 +1940,8 @@ def xae_mod_env_mt(env):
         al_at(env, 8),
         al_at(env, 9),
         al_at(env, 10),
-        xae_mod_env_tpset(env)
+        xae_mod_env_tpset(env),
+        al_vec_get_or(env, 12, {})
     ]
 
 # names of the module's function definitions that some flowing position names (they get a macro-time copy)
@@ -1863,7 +2019,16 @@ def xae_mod_rw_struct_fields(fields, tpset, env, acc):
     else:
         sp = head(fields)
         if (pairp(sp) and pairp(tail(sp))):
-            return xae_mod_rw_struct_fields(tail(fields), tpset, env, cons(cons(head(sp), cons(xae_mod_rw_type(head(tail(sp)), tpset, env), tail(tail(sp)))), acc))
+            return xae_mod_rw_struct_fields(tail(fields), tpset, env, cons(
+                cons(
+                    head(sp),
+                    cons(
+                        xae_mod_rw_type_lex(head(tail(sp)), tpset, env, xae_t12_field_lex(sp)),
+                        xae_t12_mod_rw_field_tail(sp, env)
+                    )
+                ),
+                acc
+            ))
         else:
             return xae_mod_rw_struct_fields(tail(fields), tpset, env, cons(sp, acc))
 
@@ -1953,7 +2118,9 @@ def xae_mod_rw_trait_ctrs(cs, lex, env, acc):
             return xae_mod_rw_trait_ctrs(tail(cs), lex, env, cons(c, acc))
 
 # Qualifies the `-> R [!eff] [contracts ...]` tail of one trait method signature, leaving a malformed tail for
-# the trait validator to report.
+# the trait validator to report. The return goes through `xae-mod-rw-ret-sig`, as an impl method's does (`tpset` rides
+# on the env): read as a plain type, a `-> (i64 (pos-p result))` return left `pos-p` bare while the impl's became
+# `m/pos-p`, and every impl was rejected for returning a different type.
 def xae_mod_rw_trait_msig(rest, lex, tpset, env):
     if (not (pairp(rest) and
         symbolp(head(rest)) and
@@ -1962,7 +2129,7 @@ def xae_mod_rw_trait_msig(rest, lex, tpset, env):
         pairp(tail(rest)))):
         return rest
     else:
-        nret = xae_mod_rw_type(head(tail(rest)), tpset, env)
+        nret = xae_mod_rw_ret_sig(head(tail(rest)), lex, xae_mod_env_with_tpset(env, tpset))
         tail_2 = tail(tail(rest))
         has = (xae_trait_cap_form_p(head(tail_2)) if pairp(tail_2) else None)
         ctrs = xae_mod_rw_trait_ctrs((tail(tail_2) if al_truthy(has) else tail_2), lex, env, None)
@@ -2238,7 +2405,9 @@ def xae_mod_rw_top_list_u(outer_types, forms, env, stk, acc):
                     None,
                     tail(mfl),
                     head(mfl),
-                    ({} if al_num_eq(al_len(head(mfl)), 0) else xae_mfl_copyset(tail(tail(f)), head(mfl), {}))
+                    ({} if al_num_eq(al_len(head(mfl)), 0) else xae_mfl_copyset(tail(tail(f)), head(mfl), {})),
+                    {},
+                    outer_types
                 ]
                 return xae_mod_rw_top_list_u(outer_types, tail(tail(f)), menv, cons(cons(env, tail(forms)), stk), acc)
             elif al_equal(hn, "import"):
@@ -2254,7 +2423,9 @@ def xae_mod_rw_top_list_u(outer_types, forms, env, stk, acc):
                     None,
                     al_at(env, 8),
                     al_at(env, 9),
-                    al_at(env, 10)
+                    al_at(env, 10),
+                    al_vec_get_or(env, 11, {}),
+                    al_vec_get_or(env, 12, {})
                 ]
                 return xae_mod_rw_top_list_u(outer_types, tail(forms), nenv, stk, acc)
             elif al_equal(hn, "export"):
@@ -3800,7 +3971,21 @@ def xae_expand_modules_with_privs_u(forms):
     privmap = xae_mod_build_privmap_loop(map_keys(modmap), modmap, {})
     topdefs = xae_mod_top_decl_defs(forms, modmap, al_at(col, 2), al_at(col, 1))
     topmfl = (cons({}, None) if al_num_eq(al_len(modmap), 0) else xae_mfl_module(forms))
-    env0 = [None, topdefs, al_at(col, 2), al_at(col, 3), {}, {}, modmap, None, tail(topmfl), head(topmfl), {}]
+    env0 = [
+        None,
+        topdefs,
+        al_at(col, 2),
+        al_at(col, 3),
+        {},
+        {},
+        modmap,
+        None,
+        tail(topmfl),
+        head(topmfl),
+        {},
+        {},
+        outer_types
+    ]
     rwp = xae_mod_rw_top_list_u(outer_types, forms, env0, None, None)
     authcounts = ({} if al_num_eq(al_len(modmap), 0) else xae_mod_build_authcounts(head(rwp), {}))
     return [head(rwp), privmap, tail(rwp), authcounts, modmap]

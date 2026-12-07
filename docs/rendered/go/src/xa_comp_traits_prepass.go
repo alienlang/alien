@@ -1688,10 +1688,15 @@ func xaScanDefun(f any, isloc any, rem any, mod any) any {
 	cspec := func() any { if (cres == nil) { return nil }; return nth(0, cres) }()
 	fneffdecl := func() any { if (cres == nil) { return nil }; return nth(1, cres) }()
 	cr := xaSplitDefunContracts(nth(4, sig), nil, nil, nil)
-	reqs := xaAppendFast(preqs, alHead(cr))
-	enss := func() any { if (retpred == nil) { return nth(1, cr) }; return alCons(retpred, nth(1, cr)) }()
-	decs := nth(2, cr)
-	realBody := xaRefLowerAsserts(nth(3, cr), xaCmodContractsP(mod))
+	ccp := xaCmodContractsP(mod)
+	reqs := xaRefLowerAssertList(xaAppendFast(preqs, alHead(cr)), ccp, nil)
+	enss := xaRefLowerAssertList(
+		func() any { if (retpred == nil) { return nth(1, cr) }; return alCons(retpred, nth(1, cr)) }(),
+		ccp,
+		nil,
+	)
+	decs := xaRefLowerAssertList(nth(2, cr), ccp, nil)
+	realBody := xaRefLowerAsserts(nth(3, cr), ccp)
 	hascon := ((!(reqs == nil)) || (!(enss == nil)) || (!(decs == nil)))
 	declRc := func() any { if alTruthy(alHead(sig)) { return xaAirLRetCountFromType(rawret) }; return nil }()
 	puniq := func() any { if alTruthy(alTail(pu)) { return alHead(pu) }; return nil }()

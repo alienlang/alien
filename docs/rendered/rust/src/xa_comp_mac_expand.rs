@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 124 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 126 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -432,6 +432,53 @@ pub fn xa_mac_rw_param_preds(ps: Val, stbl: Val, gid: Val, acc: Val) -> Val {
     }
 }
 
+/// Macro-expands the parameter and return refinement predicates of the helpers a `struct` / `data` expansion just
+/// emitted, the forms of `nacc` ahead of `prev`, as the definition arm does for a written `def`. A field invariant
+/// holding a typed `let`, `bind`, `match` or other sugar reached the generated constructor, accessor and updater
+/// contracts raw, and `-O2` rejected them ("Malformed let form"). Returns `(forms . gid)`.
+pub fn xa_mac_rw_gen_preds(nacc: Val, prev: Val, stbl: Val, gid: Val, racc: Val) -> Val {
+    if (al_eq(nacc, prev) || pairp(nacc).is_none()) {
+        cons(xa_rev_prepend(racc, nacc), gid)
+    } else {
+        let r = xa_mac_rw_gen_defun(head(nacc), stbl, gid);
+        xa_mac_rw_gen_preds(tail(nacc), prev, stbl, tail(r), cons(head(r), racc))
+    }
+}
+
+/// One generated helper `(defun hdr params -> ret body)` with its parameter and return predicates macro-expanded under
+/// the helper's own type parameters, or the form itself when none needs it. Returns `(form . gid)`.
+pub fn xa_mac_rw_gen_defun(f: Val, stbl: Val, gid: Val) -> Val {
+    if (
+        pairp(f) &&
+        (
+            symbolp(head(f)) &&
+            ((head(f).to_string() == "defun") && (pairp(tail(f)) && pairp(tail(tail(f)))))
+        )
+    ).is_none() {
+        cons(f, gid)
+    } else {
+        let sig = xa_split_defun_sig(tail(tail(tail(f))));
+        let hasret = nth(0, sig);
+        if ((xa_mac_params_need_p(nth(2, f))).is_none() &&
+            (xa_mac_ret_needs_p(hasret, nth(1, sig))).is_none()) {
+            cons(f, gid)
+        } else {
+            let hdr = nth(1, f);
+            let tps = (if pairp(hdr) { nth(2, xa_parse_fn_hdr(hdr, "Function error")) } else { None });
+            let fnstbl = if pairp(hdr) {
+                xa_avl_put("__fn_tparams", xa_str_list_to_avl(tps, None), stbl)
+            } else {
+                stbl
+            };
+            let rwp = xa_mac_rw_param_preds(nth(2, f), fnstbl, gid, None);
+            let rwr = xa_mac_rw_ret_pred(hasret, nth(1, sig), fnstbl, tail(rwp));
+            let withcap = (if al_truthy(&(nth(2, sig))) { cons(nth(3, sig), nth(4, sig)) } else { nth(4, sig) });
+            let nrest = (if al_truthy(&(hasret)) { cons(sym("->"), cons(head(rwr), withcap)) } else { withcap });
+            cons(cons(head(f), cons(hdr, cons(head(rwp), nrest))), tail(rwr))
+        }
+    }
+}
+
 /// Macro-expands an optional return-type refinement predicate while leaving plain/generic return types untouched.
 pub fn xa_mac_rw_ret_pred(hasret: Val, rawret: Val, stbl: Val, gid: Val) -> Val {
     if hasret.is_none() {
@@ -642,9 +689,11 @@ pub fn xa_mac_expand_top_counted(forms: Val, stbl: Val, gid: Val, acc: Val, lim:
         if (pairp(f) && symbolp(head(f))) {
             let hn = head(f).to_string();
             if ((hn == "defstruct") || (hn == "struct")) {
-                xa_mac_top_next(rem, stbl, gid, xa_mac_expand_defstruct(f, stbl, acc), acc, lim, cnt)
+                let r = xa_mac_rw_gen_preds(xa_mac_expand_defstruct(f, stbl, acc), acc, stbl, gid, None);
+                xa_mac_top_next(rem, stbl, tail(r), head(r), acc, lim, cnt)
             } else if (hn == "data") {
-                xa_mac_top_next(rem, stbl, gid, xa_mac_expand_data(f, stbl, acc), acc, lim, cnt)
+                let r = xa_mac_rw_gen_preds(xa_mac_expand_data(f, stbl, acc), acc, stbl, gid, None);
+                xa_mac_top_next(rem, stbl, tail(r), head(r), acc, lim, cnt)
             } else if ((hn == "export") ||
                 (hn == "extern-c") ||
                 (hn == "export-c") ||

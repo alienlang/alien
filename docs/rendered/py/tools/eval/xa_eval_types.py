@@ -669,7 +669,9 @@ def xae_expand_type(texpr, smap, tpset, submap, visiting):
     return et
 
 # Validates a surface type expression, expands all type aliases, and re-validates the expanded target type with `allow-val`.
+# The written annotation alone is also checked for a refinement binder naming a type parameter (`xae-t12-chk-binder-tp-own`).
 def xae_validate_and_expand_type_opts(texpr, smap, tpset, effset, allow_val):
+    xae_t12_chk_binder_tp_own(texpr, smap, tpset)
     xae_validate_type_expr(texpr, smap, tpset, effset, None, allow_val)
     et = xae_expand_type(texpr, smap, tpset, {}, {})
     xae_validate_type_expr(et, smap, tpset, effset, None, allow_val)
@@ -1237,15 +1239,18 @@ def xae_or_type_expr_p(p0, smap, tpset) -> bool:
     )
 
 # Separates a declared return type from an optional refinement predicate attached to a -> annotation: a Wave-T12
-# refinement (an alias such as `Port` or an inline `(i64 r (>= r 0))`) first, then the pre-T12 `(T pred)` shape.
+# refinement (an alias such as `Port` or an inline `(i64 r (>= r 0))`) first, then the pre-T12 `(T pred)` shape,
+# whose refined alias base contributes its own predicates too.
 def xae_split_ret_refinement(rawret, smap, tpset):
     t12 = xae_t12_ret_refine(rawret, smap, tpset)
     if (t12 is None):
-        return xae_split_ret_refinement_tp(rawret, smap, tpset)
+        return xae_t12_ret_alias2(xae_split_ret_refinement_tp(rawret, smap, tpset), smap, tpset)
     else:
         return t12
 
-# Separates a declared return type from an optional refinement predicate (T pred) attached to -> annotations.
+# Separates a declared return type from an optional refinement predicate (T pred) attached to -> annotations. A quoted
+# datum is a singleton type, never a predicate, as the compiler's `xa-split-ret-refinement-tp` reads it, and neither is
+# an element type reaching a refinement spec (`xae-t12-ctr-spec-p`), even one reading `result`.
 def xae_split_ret_refinement_tp(rawret, smap, tpset):
     if (pairp(rawret) and al_num_eq(xae_proper_list_len_loop(rawret, 0), 2)):
         t0 = head(rawret)
@@ -1282,7 +1287,7 @@ def xae_split_ret_refinement_tp(rawret, smap, tpset):
             (not al_truthy(t0_non_atomic)) and
             al_eq(p0, sym("result"))):
             return cons(t0, p0)
-        elif (not pairp(p0)):
+        elif ((not pairp(p0)) or al_truthy(xae_t12_quote_type_p(p0))):
             return cons(rawret, None)
         elif (symbolp(t0) and (not (t0 is None))):
             ts = string_downcase(str(t0))
@@ -1301,8 +1306,9 @@ def xae_split_ret_refinement_tp(rawret, smap, tpset):
                 al_equal(ts, "!map") or
                 al_equal(ts, "pair") or
                 al_equal(ts, "future")):
-                if (al_truthy(has_res) or
-                    (al_truthy(xae_ret_pred_head_p(p0)) and (not al_truthy(xae_or_type_expr_p(p0, smap, tpset))))):
+                if ((al_truthy(has_res) or
+                        (al_truthy(xae_ret_pred_head_p(p0)) and (not al_truthy(xae_or_type_expr_p(p0, smap, tpset))))) and
+                    (not al_truthy(xae_t12_ctr_spec_p(rawret, smap, tpset)))):
                     return cons(t0, p0)
                 else:
                     return cons(rawret, None)
@@ -2463,8 +2469,9 @@ def xae_chk_reserved_name(nm: str) -> bool:
             return True
 
 # Defines typed struct-field accessor (S-f) and functional updater (S-with-f) closures in global scope;
-# `fupds` carries each field's declared refinement invariants, rewritten onto the updater's `nv` parameter.
-def xae_defstruct_fields_loop(nstr, fields, idx, genv, pts, cpts, rawi64, fupds):
+# `fupds` carries each field's declared refinement invariants, rewritten onto the updater's `__xa_snv` parameter, and
+# `tsc` is the generic struct's type scope those invariants are checked under (`xae-t12-tscope`).
+def xae_defstruct_fields_loop(nstr, fields, idx, genv, pts, cpts, rawi64, fupds, tsc):
     if (fields is None):
         return genv
     else:
@@ -2493,9 +2500,9 @@ def xae_defstruct_fields_loop(nstr, fields, idx, genv, pts, cpts, rawi64, fupds)
         g2 = xae_env_define_global(
             updsym,
             xae_make_clo_t(
-                [sym("v"), sym("nv")],
-                [[sym("__xae_b_vec-set"), sym("v"), idx, sym("nv")]],
-                None,
+                [sym("__xa_sv"), sym("__xa_snv")],
+                [[sym("__xae_b_vec-set"), sym("__xa_sv"), idx, sym("__xa_snv")]],
+                tsc,
                 g1,
                 str(updsym),
                 (head(fupds) if pairp(fupds) else None),
@@ -2506,7 +2513,7 @@ def xae_defstruct_fields_loop(nstr, fields, idx, genv, pts, cpts, rawi64, fupds)
             ),
             g1
         )
-        return xae_defstruct_fields_loop(nstr, tail(fields), al_wrap((idx + 1)), g2, tail(pts), tail(cpts), rawi64, (tail(fupds) if pairp(fupds) else None))
+        return xae_defstruct_fields_loop(nstr, tail(fields), al_wrap((idx + 1)), g2, tail(pts), tail(cpts), rawi64, (tail(fupds) if pairp(fupds) else None), tsc)
 
 # Mirrors the compiler's xa-mac-validate-fields with identical messages: every struct/variant field spec is a bare
 # symbol or a 2-element proper (field type) list with a symbol name, and field names are unique case-insensitively.
@@ -2600,7 +2607,7 @@ def xae_eval_defstruct(args, genv):
                 xae_make_clo_t(
                     fields,
                     [cons(sym("__xae_b_vec"), cons([sym("quote"), tag], fields))],
-                    None,
+                    xae_t12_tscope(tpset),
                     g1,
                     str(mksym),
                     freqs,
@@ -2635,7 +2642,7 @@ def xae_eval_defstruct(args, genv):
             ),
             g2
         )
-        g4 = xae_defstruct_fields_loop(nstr, fields, 1, g3, pts, cpts, rawi64, fupds)
+        g4 = xae_defstruct_fields_loop(nstr, fields, 1, g3, pts, cpts, rawi64, fupds, xae_t12_tscope(tpset))
         return (sname, g4)
 
 # Index of a string in a list of strings, or -1.
@@ -2829,8 +2836,9 @@ def xae_data_validate_loop(tstr, variants, k, smap, seen, acc, tpset):
                     acc
                 ), tpset)
 
-# Registers each validated ADT variant tag and defines its constructor, variant predicate, and field accessors.
-def xae_data_commit_loop(vspecs, base_tag, k, genv, arities_rev, tpt):
+# Registers each validated ADT variant tag and defines its constructor, variant predicate, and field accessors; `tsc`
+# is the generic ADT's type scope its constructors check field invariants under (`xae-t12-tscope`).
+def xae_data_commit_loop(vspecs, base_tag, k, genv, arities_rev, tpt, tsc):
     if (vspecs is None):
         return (reverse(arities_rev), genv)
     else:
@@ -2855,7 +2863,7 @@ def xae_data_commit_loop(vspecs, base_tag, k, genv, arities_rev, tpt):
             xae_make_clo_t(
                 fields,
                 [ctor_body],
-                None,
+                tsc,
                 g1,
                 vlow,
                 al_at(spec, 3),
@@ -2888,7 +2896,7 @@ def xae_data_commit_loop(vspecs, base_tag, k, genv, arities_rev, tpt):
             g2
         )
         g4 = xae_data_fields_loop(vlow, fields, 1, nf, vtag, g3, fpts, tpt)
-        return xae_data_commit_loop(tail(vspecs), base_tag, al_wrap((k + 1)), g4, cons(nf, arities_rev), tpt)
+        return xae_data_commit_loop(tail(vspecs), base_tag, al_wrap((k + 1)), g4, cons(nf, arities_rev), tpt, tsc)
 
 # Evaluates (data ...), rejecting a duplicate type, allocating its tag base as the compiler does, and defining the type
 # predicate plus all variants.
@@ -2931,7 +2939,7 @@ def xae_eval_data(args, genv):
                     )
                 )
             )
-            arities, g2 = xae_data_commit_loop(vspecs, base_tag, 0, g1, None, xae_struct_pt(tlow))
+            arities, g2 = xae_data_commit_loop(vspecs, base_tag, 0, g1, None, xae_struct_pt(tlow), xae_t12_tscope(xae_tparam_set(al_at(hinfo, 2), {})))
             nv = xae_proper_list_len_loop(arities, 0)
             g3 = (
                 xae_env_define_global(tpredsym, xae_make_clo([sym("v")], [None], None, g2, str(tpredsym)), g2)

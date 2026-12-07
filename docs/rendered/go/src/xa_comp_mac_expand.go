@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 124 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 126 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -552,6 +552,46 @@ func xaMacRwParamPreds(ps any, stbl any, gid any, acc any) any {
 	}
 }
 
+// Macro-expands the parameter and return refinement predicates of the helpers a `struct` / `data` expansion just
+// emitted, the forms of `nacc` ahead of `prev`, as the definition arm does for a written `def`. A field invariant
+// holding a typed `let`, `bind`, `match` or other sugar reached the generated constructor, accessor and updater
+// contracts raw, and `-O2` rejected them ("Malformed let form"). Returns `(forms . gid)`.
+func xaMacRwGenPreds(nacc any, prev any, stbl any, gid any, racc any) any {
+	if (alEq(nacc, prev) || (pairp(nacc) == nil)) {
+		return alCons(xaRevPrepend(racc, nacc), gid)
+	} else {
+		r := xaMacRwGenDefun(alHead(nacc), stbl, gid)
+		return xaMacRwGenPreds(alTail(nacc), prev, stbl, alTail(r), alCons(alHead(r), racc))
+	}
+}
+
+// One generated helper `(defun hdr params -> ret body)` with its parameter and return predicates macro-expanded under
+// the helper's own type parameters, or the form itself when none needs it. Returns `(form . gid)`.
+func xaMacRwGenDefun(f any, stbl any, gid any) any {
+	if ((pairp(f) &&
+		symbolp(alHead(f)) &&
+		alEqual(alStr(alHead(f)), "defun") &&
+		pairp(alTail(f)) &&
+		pairp(alTail(alTail(f)))) == nil) {
+		return alCons(f, gid)
+	} else {
+		sig := xaSplitDefunSig(alTail(alTail(alTail(f))))
+		hasret := nth(0, sig)
+		if ((xaMacParamsNeedP(nth(2, f)) == nil) && (xaMacRetNeedsP(hasret, nth(1, sig)) == nil)) {
+			return alCons(f, gid)
+		} else {
+			hdr := nth(1, f)
+			tps := func() any { if pairp(hdr) { return nth(2, xaParseFnHdr(hdr, "Function error")) }; return nil }()
+			fnstbl := func() any { if pairp(hdr) { return xaAvlPut("__fn_tparams", xaStrListToAvl(tps, nil), stbl) }; return stbl }()
+			rwp := xaMacRwParamPreds(nth(2, f), fnstbl, gid, nil)
+			rwr := xaMacRwRetPred(hasret, nth(1, sig), fnstbl, alTail(rwp))
+			withcap := func() any { if alTruthy(nth(2, sig)) { return alCons(nth(3, sig), nth(4, sig)) }; return nth(4, sig) }()
+			nrest := func() any { if alTruthy(hasret) { return alCons(alSym("->"), alCons(alHead(rwr), withcap)) }; return withcap }()
+			return alCons(alCons(alHead(f), alCons(hdr, alCons(alHead(rwp), nrest))), alTail(rwr))
+		}
+	}
+}
+
 // Macro-expands an optional return-type refinement predicate while leaving plain/generic return types untouched.
 func xaMacRwRetPred(hasret any, rawret any, stbl any, gid any) any {
 	if (hasret == nil) {
@@ -797,9 +837,11 @@ func xaMacExpandTopCounted(forms any, stbl any, gid any, acc any, lim any, cnt a
 		if (pairp(f) && symbolp(alHead(f))) {
 			hn := alStr(alHead(f))
 			if (alEqual(hn, "defstruct") || alEqual(hn, "struct")) {
-				return xaMacTopNext(rem, stbl, gid, xaMacExpandDefstruct(f, stbl, acc), acc, lim, cnt)
+				r := xaMacRwGenPreds(xaMacExpandDefstruct(f, stbl, acc), acc, stbl, gid, nil)
+				return xaMacTopNext(rem, stbl, alTail(r), alHead(r), acc, lim, cnt)
 			} else if alEqual(hn, "data") {
-				return xaMacTopNext(rem, stbl, gid, xaMacExpandData(f, stbl, acc), acc, lim, cnt)
+				r := xaMacRwGenPreds(xaMacExpandData(f, stbl, acc), acc, stbl, gid, nil)
+				return xaMacTopNext(rem, stbl, alTail(r), alHead(r), acc, lim, cnt)
 			} else if (alEqual(hn, "export") ||
 				alEqual(hn, "extern-c") ||
 				alEqual(hn, "export-c") ||

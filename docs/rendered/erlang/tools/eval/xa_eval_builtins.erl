@@ -2790,7 +2790,8 @@ xae_mod_env_with_tpset(Env, Tpset) ->
         al_at(Env, 8),
         al_at(Env, 9),
         al_at(Env, 10),
-        Tpset
+        Tpset,
+        al_vec_get_or(Env, 12, #{})
     ]).
 
 %% Qualifies user-defined struct/data/alias type names inside a type expression while leaving ! types, effects, and generics intact.
@@ -2809,10 +2810,10 @@ xae_mod_rw_type(Texpr, Tpset, Env) ->
                 false -> case al_truthy(xae_t18b_dyn_form_p(Texpr)) of
                     true -> xae_t18b_mod_rw_dyn_type(Texpr, Tpset, Env);
                     false -> case al_truthy(xae_t15_record_form_p(Texpr)) of
-                        true -> xae_t15_mod_rw_record(Texpr, Tpset, Env);
+                        true -> xae_t15_mod_rw_record(Texpr, Tpset, Env, #{});
                         false -> case (al_truthy(xae_t12_refine_shape_p(Texpr)) andalso
                             al_truthy(xae_t12_mod_refine_base_p(al_car(Texpr), Tpset, Env))) of
-                            true -> al_cons(xae_mod_rw_type(al_car(Texpr), Tpset, Env), al_cdr(Texpr));
+                            true -> xae_t12_mod_rw_rtype(Texpr, Tpset, Env, #{});
                             false -> case ((is_list(Texpr) andalso Texpr =/= []) andalso (xae_proper_list_len_loop(Texpr, 0) >= 0)) of
                                 true -> Hd = al_car(Texpr),
                                 Args = al_cdr(Texpr),
@@ -2950,13 +2951,20 @@ xae_mod_add_syms_lex(Xs, Lex) ->
     end.
 
 %% Rewrites the optional type annotation on a let/let* binding LHS without renaming the bound variable; a malformed typed
-%% binder (no type, extra elements, or a dotted tail) keeps its shape so the binder validation still rejects it.
+%% binder (no type, extra elements, or a dotted tail) keeps its shape so the binder validation still rejects it. The
+%% binder's own name is in scope for its spec, as in its check (`xae-eval-let-bnds-d`): left out, `(let (((lim (i64 p
+%% (= p lim))) x)) ...)` beside a module helper `lim` read the helper `m/lim`. Mirrors the compiler's `xa-mod-rw-bnd-pair`.
 xae_mod_rw_bnd_pair(B, Lex, Env) ->
     case (is_list(B) andalso B =/= []) of
         true ->
             Lhs = al_car(B),
             case ((is_list(Lhs) andalso Lhs =/= []) andalso al_pairp(al_cdr(Lhs))) of
-                true -> [al_car(Lhs) | al_cons(xae_mod_rw_type(al_car(al_cdr(Lhs)), xae_mod_env_tpset(Env), Env), al_cdr(al_cdr(Lhs)))];
+                true ->
+                    Slex = case (is_atom(al_car(Lhs)) andalso (not al_null(al_car(Lhs)))) of
+                        true -> al_put(Lex, string:lowercase(al_str(al_car(Lhs))), true);
+                        false -> Lex
+                    end,
+                    [al_car(Lhs) | al_cons(xae_mod_rw_type_lex(al_car(al_cdr(Lhs)), xae_mod_env_tpset(Env), Env, Slex), al_cdr(al_cdr(Lhs)))];
                 false -> Lhs
             end;
         false -> B
@@ -3085,7 +3093,7 @@ xae_mod_rw_params_loop(Ps, Lex, Env, Acc) ->
 xae_mod_rw_param_spec(P, Lex, Env) ->
     case ((is_list(P) andalso P =/= []) andalso al_pairp(al_cdr(P))) of
         true ->
-            Nt = xae_mod_rw_type(al_car(al_cdr(P)), xae_mod_env_tpset(Env), Env),
+            Nt = xae_mod_rw_type_lex(al_car(al_cdr(P)), xae_mod_env_tpset(Env), Env, Lex),
             Tl = al_cdr(al_cdr(P)),
             case (is_list(Tl) andalso Tl =/= []) of
                 true -> [al_car(P) | [Nt | al_cons(xae_mod_rw_expr(al_car(Tl), Lex, Env), al_cdr(Tl))]];

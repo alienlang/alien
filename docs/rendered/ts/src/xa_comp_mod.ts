@@ -2924,7 +2924,7 @@ export function xaJitAlnPrepFast(uforms: unknown, embed: unknown, pm: unknown): 
     const forms = ((!(al_equal((flags & 1n), 0n))) ? xaNvlForms(uforms) : uforms);
     const hasmod = al_bool((!(al_equal((flags & 2n), 0n))));
     const modded = (al_truthy(hasmod) ? xaExpandModules(forms) : forms);
-    const expanded0 = (al_truthy(hasmod) ? xaExpandMacros(modded) : ((!(al_equal((flags & 4n), 0n))) ? xaExpandMacrosBody(modded, 0n) : (al_truthy(xaTrNeedsP(modded)) ? xaExpandMacrosBody(modded, 0n) : modded)));
+    const expanded0 = (al_truthy(hasmod) ? xaExpandMacros(modded) : ((!(al_equal((flags & 4n), 0n))) ? xaExpandMacrosBody(modded, 0n) : (al_truthy(xaTrNeedsP(modded)) ? xaExpandMacrosBody(modded, 0n) : (al_truthy(xaRefNeedsP(modded)) ? xaExpandMacrosBody(modded, 0n) : modded))));
     const expanded = xaModLocalizeGenPrivs(expanded0, pm);
     return cons(expanded, [uforms, expanded, pm]);
   }

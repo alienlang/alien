@@ -4241,7 +4241,9 @@ function xaNvlApplyTagged(tagged, acc) {
  * Frontend pipeline running only the passes flagged by `xa-fe-scan-forms-opts`, optionally embedding stdlib
  * and allowing host stash ops in trusted evaluator builds. A program the scan finds nothing to expand in still
  * runs the expansion when `xa-tr-needs-p` sees trait syntax or a binder taking the reserved `__xat_` namespace, so
- * Pass A's reserved-name check covers a program of plain `defun` / `defun-local` / `extern-c` forms too.
+ * Pass A's reserved-name check covers a program of plain `defun` / `defun-local` / `extern-c` forms too, and when
+ * `xa-ref-needs-p` sees refinement syntax: a `defun`-only unit, or one whose modules a user-macro expansion already
+ * flattened into `defun`s, skipped `xa-ref-desugar` and failed "Type i64 expects 0 type arguments" on valid specs.
  */
 function xaPrepFormsOpts(forms0, embed, allowStash) {
   const properTop = (
@@ -4258,7 +4260,7 @@ function xaPrepFormsOpts(forms0, embed, allowStash) {
   const forms = (((flags & 1n) === 0n) ? forms0 : (al_truthy(properTop) ? xaNvlApplyTagged(tail(sr), null) : xaNvlForms(forms0)));
   const hasmod = al_bool((!(al_equal((flags & 2n), 0n))));
   const modded = (al_truthy(hasmod) ? xaExpandModules(forms) : forms);
-  const expanded = (al_truthy(hasmod) ? xaExpandMacros(modded) : ((!(al_equal((flags & 4n), 0n))) ? xaExpandMacrosBody(modded, 0n) : (al_truthy(xaTrNeedsP(modded)) ? xaExpandMacrosBody(modded, 0n) : modded)));
+  const expanded = (al_truthy(hasmod) ? xaExpandMacros(modded) : ((!(al_equal((flags & 4n), 0n))) ? xaExpandMacrosBody(modded, 0n) : (al_truthy(xaTrNeedsP(modded)) ? xaExpandMacrosBody(modded, 0n) : (al_truthy(xaRefNeedsP(modded)) ? xaExpandMacrosBody(modded, 0n) : modded))));
   if (al_truthy(embed)) {
     return xaPrepEmbedStd(expanded);
   } else {

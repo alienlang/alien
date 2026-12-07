@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 124 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 126 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -396,6 +396,44 @@ def xa_mac_rw_param_preds(ps, stbl, gid, acc):
         else:
             return xa_mac_rw_param_preds(tail(ps), stbl, gid, cons(p, acc))
 
+# Macro-expands the parameter and return refinement predicates of the helpers a `struct` / `data` expansion just
+# emitted, the forms of `nacc` ahead of `prev`, as the definition arm does for a written `def`. A field invariant
+# holding a typed `let`, `bind`, `match` or other sugar reached the generated constructor, accessor and updater
+# contracts raw, and `-O2` rejected them ("Malformed let form"). Returns `(forms . gid)`.
+def xa_mac_rw_gen_preds(nacc, prev, stbl, gid, racc):
+    if (al_eq(nacc, prev) or (pairp(nacc) is None)):
+        return cons(xa_rev_prepend(racc, nacc), gid)
+    else:
+        r = xa_mac_rw_gen_defun(head(nacc), stbl, gid)
+        return xa_mac_rw_gen_preds(tail(nacc), prev, stbl, tail(r), cons(head(r), racc))
+
+# One generated helper `(defun hdr params -> ret body)` with its parameter and return predicates macro-expanded under
+# the helper's own type parameters, or the form itself when none needs it. Returns `(form . gid)`.
+def xa_mac_rw_gen_defun(f, stbl, gid):
+    if ((
+        pairp(f) and
+        (
+            symbolp(head(f)) and
+            (al_equal(str(head(f)), "defun") and (pairp(tail(f)) and pairp(tail(tail(f)))))
+        )
+    ) is None):
+        return cons(f, gid)
+    else:
+        sig = xa_split_defun_sig(tail(tail(tail(f))))
+        hasret = nth(0, sig)
+        if ((xa_mac_params_need_p(nth(2, f)) is None) and
+            (xa_mac_ret_needs_p(hasret, nth(1, sig)) is None)):
+            return cons(f, gid)
+        else:
+            hdr = nth(1, f)
+            tps = (nth(2, xa_parse_fn_hdr(hdr, "Function error")) if pairp(hdr) else None)
+            fnstbl = (xa_avl_put("__fn_tparams", xa_str_list_to_avl(tps, None), stbl) if pairp(hdr) else stbl)
+            rwp = xa_mac_rw_param_preds(nth(2, f), fnstbl, gid, None)
+            rwr = xa_mac_rw_ret_pred(hasret, nth(1, sig), fnstbl, tail(rwp))
+            withcap = (cons(nth(3, sig), nth(4, sig)) if al_truthy(nth(2, sig)) else nth(4, sig))
+            nrest = (cons(sym("->"), cons(head(rwr), withcap)) if al_truthy(hasret) else withcap)
+            return cons(cons(head(f), cons(hdr, cons(head(rwp), nrest))), tail(rwr))
+
 # Macro-expands an optional return-type refinement predicate while leaving plain/generic return types untouched.
 def xa_mac_rw_ret_pred(hasret, rawret, stbl, gid):
     if (hasret is None):
@@ -562,9 +600,11 @@ def xa_mac_expand_top_counted(forms, stbl, gid, acc, lim, cnt):
         if (pairp(f) and symbolp(head(f))):
             hn = str(head(f))
             if (al_equal(hn, "defstruct") or al_equal(hn, "struct")):
-                return xa_mac_top_next(rem, stbl, gid, xa_mac_expand_defstruct(f, stbl, acc), acc, lim, cnt)
+                r = xa_mac_rw_gen_preds(xa_mac_expand_defstruct(f, stbl, acc), acc, stbl, gid, None)
+                return xa_mac_top_next(rem, stbl, tail(r), head(r), acc, lim, cnt)
             elif al_equal(hn, "data"):
-                return xa_mac_top_next(rem, stbl, gid, xa_mac_expand_data(f, stbl, acc), acc, lim, cnt)
+                r = xa_mac_rw_gen_preds(xa_mac_expand_data(f, stbl, acc), acc, stbl, gid, None)
+                return xa_mac_top_next(rem, stbl, tail(r), head(r), acc, lim, cnt)
             elif (al_equal(hn, "export") or
                 al_equal(hn, "extern-c") or
                 al_equal(hn, "export-c") or
