@@ -11,6 +11,8 @@ type XrtExpJobSpec = []any
 // Formatter manifest for benchmark sources, in the runner's original order.
 func xrtFmtCheckBenchFiles() []string {
 	return []any{
+		"bench/turbo_cycle/alien_arm.aln",
+		"bench/turbo_cycle/run.aln",
 		"bench/flight_dyn/alien_arm.aln",
 		"bench/flight_dyn/run.aln",
 		"bench/mat_constit/alien_arm.aln",
@@ -267,6 +269,9 @@ func xrtFmtCheckBenchFiles() []string {
 // local
 func xrtFmtCheckTestFilesA() []any {
 	return []any{
+		"tests/exp_turbo_cycle_test.aln",
+		"tests/exp_turbo_cycle_edge_test.aln",
+		"tests/exp_turbo_cycle_review_test.aln",
 		"tests/exp_flight_dyn_test.aln",
 		"tests/exp_flight_dyn_edge_test.aln",
 		"tests/exp_flight_dyn_review_test.aln",
@@ -825,6 +830,7 @@ func xrtWave1ExpJobsA() []XrtExpJobSpec {
 // local
 func xrtWave1ExpJobsB() []XrtExpJobSpec {
 	return []any{
+		pkgJob("exp-turbo-cycle-test", []any{"turbo_cycle"}),
 		pkgJob("exp-flight-dyn-test", []any{"flight_dyn"}),
 		pkgJob("exp-vib-rotor-test", []any{"vib_rotor"}),
 		pkgJob("exp-heat-transfer-test", []any{"heat_transfer"}),
