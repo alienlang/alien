@@ -23,6 +23,7 @@ typedef struct {
     struct kvm_xsave *xsave;
     size_t xsave_size;
     unsigned long xsave_get;
+    uint8_t clean_xmm0;
     uint64_t tsc;
     unsigned tsc_khz;
     WarmMsrs msrs;
@@ -44,17 +45,19 @@ static int warm_msr_probe(const Vm *probe, WarmMsrs *plan, uint32_t index, int r
     return 0;
 }
 
+static const uint32_t warm_required_msrs[] = {
+    0x1bu,                              /* APICBASE (mirrored by SREGS). */
+    0x174u, 0x175u, 0x176u,              /* SYSENTER CS, ESP, EIP */
+    0x1a0u, 0x277u, 0xc0000080u,         /* MISC_ENABLE, PAT, EFER */
+    0xc0000081u, 0xc0000082u, 0xc0000083u, 0xc0000084u, /* STAR/LSTAR/CSTAR/SFMASK */
+    0xc0000102u, WARM_MSR_TSC_AUX,       /* KERNEL_GS_BASE, TSC_AUX */
+};
+#define WARM_REQUIRED_MSRS ((unsigned)(sizeof warm_required_msrs / sizeof warm_required_msrs[0]))
+
 static int warm_msr_discover(const Vm *probe, WarmMsrs *plan) {
-    static const uint32_t required[] = {
-        0x1bu,                              /* APICBASE (mirrored by SREGS). */
-        0x174u, 0x175u, 0x176u,              /* SYSENTER CS, ESP, EIP */
-        0x1a0u, 0x277u, 0xc0000080u,         /* MISC_ENABLE, PAT, EFER */
-        0xc0000081u, 0xc0000082u, 0xc0000083u, 0xc0000084u, /* STAR/LSTAR/CSTAR/SFMASK */
-        0xc0000102u, WARM_MSR_TSC_AUX,       /* KERNEL_GS_BASE, TSC_AUX */
-    };
     memset(plan, 0, sizeof *plan);
-    for (size_t i = 0; i < sizeof required / sizeof required[0]; ++i)
-        if (warm_msr_probe(probe, plan, required[i], 1) != 0) return -1;
+    for (size_t i = 0; i < WARM_REQUIRED_MSRS; ++i)
+        if (warm_msr_probe(probe, plan, warm_required_msrs[i], 1) != 0) return -1;
 
     struct kvm_msr_list hdr = {0};
     int rc = ioctl(probe->kvm_fd, KVM_GET_MSR_INDEX_LIST, &hdr);
@@ -127,7 +130,11 @@ static int warm_cpu_capture_fp(const Vm *vm, WarmCpu *cpu) {
     cpu->xsave_size = (size_t)size;
     cpu->xsave_get = request;
     cpu->xsave = calloc(1u, cpu->xsave_size);
-    return cpu->xsave ? ioctl(vm->vcpu_fd, cpu->xsave_get, cpu->xsave) : -1;
+    struct kvm_fpu fpu = {0};
+    if (!cpu->xsave || ioctl(vm->vcpu_fd, cpu->xsave_get, cpu->xsave) != 0 ||
+        ioctl(vm->vcpu_fd, KVM_GET_FPU, &fpu) != 0) return -1;
+    cpu->clean_xmm0 = fpu.xmm[0][0];
+    return 0;
 }
 
 /* Once the I/O exit is drained, capture exclusively with GET ioctls. */
@@ -176,7 +183,8 @@ static int warm_cpu_restore(const Vm *vm, const WarmCpu *cpu, uint64_t *tsc_star
     }
     if (ioctl(fd, KVM_SET_VCPU_EVENTS, &cpu->events) != 0 ||
         (!warm_fault_is(FAULT_DR0) && ioctl(fd, KVM_SET_DEBUGREGS, &cpu->debug) != 0) ||
-        ioctl(fd, KVM_SET_XCRS, &cpu->xcrs) != 0 || ioctl(fd, KVM_SET_XSAVE, cpu->xsave) != 0 ||
+        ioctl(fd, KVM_SET_XCRS, &cpu->xcrs) != 0 ||
+        (!warm_fault_is(FAULT_XSAVE) && ioctl(fd, KVM_SET_XSAVE, cpu->xsave) != 0) ||
         ioctl(fd, KVM_SET_MP_STATE, &cpu->mp) != 0)
         goto fail;
     return 0;
@@ -185,15 +193,24 @@ fail:
     return -1;
 }
 
-/* Dirty DR0, clock offset and TSC_AUX even if the ELF tenant never writes them. */
+/* Dirty XMM0 via the legacy FPU KVM ABI, independently of the XSAVE replay ABI. */
+static int warm_cpu_dirty_xmm(int fd, uint8_t clean_xmm0) {
+    struct kvm_fpu fpu = {0};
+    if (ioctl(fd, KVM_GET_FPU, &fpu) != 0) return -1;
+    fpu.xmm[0][0] = clean_xmm0 ^ 0x5a;
+    return ioctl(fd, KVM_SET_FPU, &fpu);
+}
+
+/* Dirty DR0, clock offset, TSC_AUX and XMM0 even for the integer-only guest. */
 static int warm_cpu_dirty_witness(const Vm *vm, const WarmCpu *cpu) {
     int fd = vm->vcpu_fd;
     struct kvm_debugregs debug = {0};
     uint64_t offset;
+    if (warm_cpu_dirty_xmm(fd, cpu->clean_xmm0) != 0) return -1;
     if (ioctl(fd, KVM_GET_DEBUGREGS, &debug) != 0 || warm_tsc_offset(fd, KVM_GET_DEVICE_ATTR, &offset) != 0)
         return -1;
     debug.db[0] = cpu->debug.db[0] ^ UINT64_C(0x34560); /* DR7 stays unchanged. */
-    offset += UINT64_C(2000000) * cpu->tsc_khz; /* Inject a two-second clock difference. */
+    offset += UINT64_C(2000) * cpu->tsc_khz; /* Inject a two-second clock difference. */
     if (ioctl(fd, KVM_SET_DEBUGREGS, &debug) != 0 || warm_tsc_offset(fd, KVM_SET_DEVICE_ATTR, &offset) != 0)
         return -1;
     for (uint32_t i = 0; i < cpu->msrs.nmsrs; ++i) {
@@ -221,6 +238,7 @@ static int warm_cpu_verify_extended(int fd, const WarmCpu *cpu) {
     if (!xsave) return -1;
     int ok = ioctl(fd, cpu->xsave_get, xsave) == 0 && memcmp(xsave, cpu->xsave, cpu->xsave_size) == 0;
     free(xsave);
+    if (!ok) fprintf(stderr, "kvm_boot: warm XSAVE state differs from checkpoint\n");
     return ok ? 0 : -1;
 }
 
