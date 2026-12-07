@@ -4762,8 +4762,15 @@ xa_air_opt_l_sbpos_rt_gated_p(Rtn) ->
         (Rtn =:= "rt_ffi_read_i32") orelse
         (Rtn =:= "rt_ffi_read_u32") orelse
         (Rtn =:= "rt_ffi_write_i32") orelse
+        (Rtn =:= "rt_ffi_read_u32_be") orelse
+        (Rtn =:= "rt_ffi_write_u32_be") orelse
+        (Rtn =:= "rt_ffi_read_u64_be") orelse
+        (Rtn =:= "rt_ffi_write_u64_be") orelse
         (Rtn =:= "rt_ffi_read_f64") orelse
         (Rtn =:= "rt_ffi_write_f64") orelse
+        (Rtn =:= "rt_ffi_read_f32") orelse
+        (Rtn =:= "rt_ffi_write_f32") orelse
+        (Rtn =:= "rt_ffi_f64_dot_ptr_u") orelse
         (Rtn =:= "rt_ffi_parse_f64_to") orelse
         (Rtn =:= "rt_ffi_scan_copy_json_str") orelse
         (Rtn =:= "rt_ffi_parse_i64_to") orelse
@@ -4799,7 +4806,8 @@ xa_air_opt_l_sbpos_rt_pure_p(Rtn) ->
                 (Rtn =:= "rt_b_le") orelse
                 (Rtn =:= "rt_b_gt") orelse
                 (Rtn =:= "rt_b_ge") orelse
-                (Rtn =:= "rt_b_eq"))
+                (Rtn =:= "rt_b_eq") orelse
+                (Rtn =:= "rt_f64_unbox"))
     end.
 
 %% Allowlist of non-call AIR-L/AIR-H instructions that cannot mutate TC[sandbox] (all stores/calls clear by default).
@@ -4820,9 +4828,13 @@ xa_air_opt_l_sbpos_safe_op_p(Op) ->
                     false -> case (C2 =:= 97) of
                         true -> ((Op =:= "l.add") orelse (Op =:= "l.add.ovf") orelse (Op =:= "l.and"));
                         false -> case (C2 =:= 98) of
-                            true -> (Op =:= "l.bits.f64");
+                            true -> ((Op =:= "l.bits.f64") orelse (Op =:= "l.bitcast") orelse (Op =:= "l.bswap"));
                             false -> case (C2 =:= 99) of
-                                true -> (Op =:= "l.copy");
+                                true -> ((Op =:= "l.copy") orelse
+                                    (Op =:= "l.cvt.f64.f32") orelse
+                                    (Op =:= "l.cvt.f32.f64") orelse
+                                    (Op =:= "l.cvt.f64.i64") orelse
+                                    (Op =:= "l.cvt.i64.f64"));
                                 false -> case (C2 =:= 101) of
                                     true -> (Op =:= "l.eq");
                                     false -> case (C2 =:= 102) of
@@ -4840,7 +4852,11 @@ xa_air_opt_l_sbpos_safe_op_p(Op) ->
                                             (Op =:= "l.f64.to.i64") orelse
                                             (Op =:= "l.f64.bits") orelse
                                             (Op =:= "l.fmin") orelse
-                                            (Op =:= "l.fmax"));
+                                            (Op =:= "l.fmax") orelse
+                                            (Op =:= "l.fcmp") orelse
+                                            (Op =:= "l.fsqrt") orelse
+                                            (Op =:= "l.fma") orelse
+                                            (Op =:= "l.fmsub"));
                                         false -> case (C2 =:= 103) of
                                             true -> ((Op =:= "l.gt") orelse (Op =:= "l.ge"));
                                             false -> case (C2 =:= 105) of
@@ -5041,8 +5057,14 @@ xa_air_opt_l_sbpos_rt_nz_args(Rtn, Args, ZeroM, NzM) ->
                             (Rtn =:= "rt_ffi_read_i32") orelse
                             (Rtn =:= "rt_ffi_read_u32") orelse
                             (Rtn =:= "rt_ffi_write_i32") orelse
+                            (Rtn =:= "rt_ffi_read_u32_be") orelse
+                            (Rtn =:= "rt_ffi_write_u32_be") orelse
+                            (Rtn =:= "rt_ffi_read_u64_be") orelse
+                            (Rtn =:= "rt_ffi_write_u64_be") orelse
                             (Rtn =:= "rt_ffi_read_f64") orelse
                             (Rtn =:= "rt_ffi_write_f64") orelse
+                            (Rtn =:= "rt_ffi_read_f32") orelse
+                            (Rtn =:= "rt_ffi_write_f32") orelse
                             (Rtn =:= "rt_ffi_write_leb128") orelse
                             (Rtn =:= "rt_ffi_write_zigzag") orelse
                             (Rtn =:= "rt_ffi_write_bytes") orelse
@@ -5063,6 +5085,7 @@ xa_air_opt_l_sbpos_rt_fix_ret_p(Rtn) ->
         (Rtn =:= "rt_ffi_read_i64_fx") orelse
         (Rtn =:= "rt_ffi_read_i32") orelse
         (Rtn =:= "rt_ffi_read_u32") orelse
+        (Rtn =:= "rt_ffi_read_u32_be") orelse
         (Rtn =:= "rt_ffi_scan_copy_json_str") orelse
         (Rtn =:= "rt_ffi_parse_i64_to") orelse
         (Rtn =:= "rt_ffi_parse_f64_to") orelse

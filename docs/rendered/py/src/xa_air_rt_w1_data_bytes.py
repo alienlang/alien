@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 36 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 34 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 from typing import Annotated
 # Alien semantics helpers used below
@@ -4243,75 +4243,6 @@ def xa_air_rt_w1d_bytes_part_09():
         ]
     ]
 
-# Alien-S expression for exact decimal digit count (`1..8`) of `x` (`0 <= x < 10^8`) in 3 comparisons.
-# local
-def xa_air_rt_w1d_dlen8(x):
-    return [
-        sym("if"),
-        [sym("u<"), x, 10000],
-        [
-            sym("if"),
-            [sym("u<"), x, 100],
-            [sym("if"), [sym("u<"), x, 10], 1, 2],
-            [sym("if"), [sym("u<"), x, 1000], 3, 4]
-        ],
-        [
-            sym("if"),
-            [sym("u<"), x, 1000000],
-            [sym("if"), [sym("u<"), x, 100000], 5, 6],
-            [sym("if"), [sym("u<"), x, 10000000], 7, 8]
-        ]
-    ]
-
-# Alien-S statement storing exact `d` (`1..8`) decimal digits of `x` (`0 <= x < 10^8`) at `dst[0..d)` via SWAR8.
-# local
-def xa_air_rt_w1d_put_d8(dst, x, d):
-    return [
-        sym("if"),
-        [sym("=="), d, 1],
-        [sym("store"), sym("i8"), dst, 0, [sym("trunc"), sym("i8"), [sym("+"), x, 48]]],
-        [
-            sym("let*"),
-            append(
-                xa_air_rt_w1n_swar8_binds(x, sym("sw_o")),
-                [[sym("sw_r"), sym("i64"), [sym("shr"), sym("sw_o"), [sym("shl"), [sym("-"), 8, d], 3]]]]
-            ),
-            [
-                sym("if"),
-                [sym("=="), d, 8],
-                [sym("store"), sym("i64"), dst, 0, sym("sw_r")],
-                [
-                    sym("if"),
-                    [sym("u>="), d, 4],
-                    [
-                        sym("let"),
-                        [[sym("sh4"), sym("i64"), [sym("shl"), [sym("-"), d, 4], 3]]],
-                        [sym("store"), sym("i32"), dst, 0, [sym("trunc"), sym("i32"), sym("sw_r")]],
-                        [
-                            sym("store"),
-                            sym("i32"),
-                            dst,
-                            [sym("-"), d, 4],
-                            [sym("trunc"), sym("i32"), [sym("shr"), sym("sw_r"), sym("sh4")]]
-                        ]
-                    ],
-                    [
-                        sym("let"),
-                        [[sym("sh2"), sym("i64"), [sym("shl"), [sym("-"), d, 2], 3]]],
-                        [sym("store"), sym("i16"), dst, 0, [sym("trunc"), sym("i16"), sym("sw_r")]],
-                        [
-                            sym("store"),
-                            sym("i16"),
-                            dst,
-                            [sym("-"), d, 2],
-                            [sym("trunc"), sym("i16"), [sym("shr"), sym("sw_r"), sym("sh2")]]
-                        ]
-                    ]
-                ]
-            ]
-        ]
-    ]
-
 # Part 10 of the Group E bytes routine bundle assembled by xa-air-rt-w1d-bytes-routines:
 # `rt_w1d_strbuf_push_i64` .. `rt_b_strbuf_to_str` (4 routines), verbatim in template order.
 # local
@@ -4337,7 +4268,7 @@ def xa_air_rt_w1d_bytes_part_10():
                     [
                         sym("let*"),
                         [
-                            [sym("d"), sym("i64"), xa_air_rt_w1d_dlen8(sym("m"))],
+                            [sym("d"), sym("i64"), xa_air_rt_w1n_dlen8(sym("m"))],
                             [sym("count"), sym("i64"), [sym("+"), sym("d"), sym("neg")]]
                         ],
                         [
@@ -4352,7 +4283,11 @@ def xa_air_rt_w1d_bytes_part_10():
                                     [sym("!="), sym("neg"), 0],
                                     [sym("store"), sym("i8"), sym("p"), [sym("+"), sym("n"), 19], [sym("trunc"), sym("i8"), 45]]
                                 ],
-                                xa_air_rt_w1d_put_d8([sym("ptr+"), sym("p"), [sym("+"), [sym("+"), sym("n"), 19], sym("neg")]], sym("m"), sym("d")),
+                                xa_air_rt_w1n_put_d8(
+                                    [sym("ptr+"), sym("p"), [sym("+"), [sym("+"), sym("n"), 19], sym("neg")]],
+                                    sym("m"),
+                                    sym("d")
+                                ),
                                 [sym("store"), sym("i64"), sym("p"), 3, [sym("+"), sym("n"), sym("count")]],
                                 [sym("ret"), sym("out")]
                             ]
@@ -4366,7 +4301,7 @@ def xa_air_rt_w1d_bytes_part_10():
                             [
                                 [sym("hi"), sym("i64"), [sym("shr"), [sym("umulh"), sym("m"), -6067343680855748867], 26]],
                                 [sym("lo"), sym("i64"), [sym("-"), sym("m"), [sym("*"), sym("hi"), 100000000]]],
-                                [sym("hd"), sym("i64"), xa_air_rt_w1d_dlen8(sym("hi"))],
+                                [sym("hd"), sym("i64"), xa_air_rt_w1n_dlen8(sym("hi"))],
                                 [sym("count"), sym("i64"), [sym("+"), [sym("+"), sym("hd"), 8], sym("neg")]]
                             ],
                             [
@@ -4392,7 +4327,7 @@ def xa_air_rt_w1d_bytes_part_10():
                                         [sym("!="), sym("neg"), 0],
                                         [sym("store"), sym("i8"), sym("p"), [sym("+"), sym("n"), 19], [sym("trunc"), sym("i8"), 45]]
                                     ],
-                                    xa_air_rt_w1d_put_d8(sym("dp"), sym("hi"), sym("hd")),
+                                    xa_air_rt_w1n_put_d8(sym("dp"), sym("hi"), sym("hd")),
                                     [
                                         sym("let*"),
                                         xa_air_rt_w1n_swar8_binds(sym("lo"), sym("dw_lo")),
@@ -4445,7 +4380,7 @@ def xa_air_rt_w1d_bytes_part_10():
                                         [sym("!="), sym("neg"), 0],
                                         [sym("store"), sym("i8"), sym("p"), [sym("+"), sym("n"), 19], [sym("trunc"), sym("i8"), 45]]
                                     ],
-                                    xa_air_rt_w1d_put_d8(sym("dp"), sym("top"), sym("td")),
+                                    xa_air_rt_w1n_put_d8(sym("dp"), sym("top"), sym("td")),
                                     [
                                         sym("let*"),
                                         xa_air_rt_w1n_swar8_binds(sym("mid"), sym("dw_mid")),
@@ -4554,7 +4489,7 @@ def xa_air_rt_w1d_bytes_part_10():
                             [
                                 sym("let*"),
                                 [
-                                    [sym("d"), sym("i64"), xa_air_rt_w1d_dlen8(sym("m"))],
+                                    [sym("d"), sym("i64"), xa_air_rt_w1n_dlen8(sym("m"))],
                                     [sym("count"), sym("i64"), [sym("+"), sym("d"), sym("neg")]]
                                 ],
                                 [
@@ -4567,7 +4502,11 @@ def xa_air_rt_w1d_bytes_part_10():
                                     [sym("!="), sym("neg"), 0],
                                     [sym("store"), sym("i8"), sym("p"), [sym("+"), sym("n"), 19], [sym("trunc"), sym("i8"), 45]]
                                 ],
-                                xa_air_rt_w1d_put_d8([sym("ptr+"), sym("p"), [sym("+"), [sym("+"), sym("n"), 19], sym("neg")]], sym("m"), sym("d")),
+                                xa_air_rt_w1n_put_d8(
+                                    [sym("ptr+"), sym("p"), [sym("+"), [sym("+"), sym("n"), 19], sym("neg")]],
+                                    sym("m"),
+                                    sym("d")
+                                ),
                                 [sym("store"), sym("i64"), sym("p"), 3, [sym("+"), sym("n"), sym("count")]],
                                 [sym("ret"), sym("sb")]
                             ],
@@ -4579,7 +4518,7 @@ def xa_air_rt_w1d_bytes_part_10():
                                     [
                                         [sym("hi"), sym("i64"), [sym("shr"), [sym("umulh"), sym("m"), -6067343680855748867], 26]],
                                         [sym("lo"), sym("i64"), [sym("-"), sym("m"), [sym("*"), sym("hi"), 100000000]]],
-                                        [sym("hd"), sym("i64"), xa_air_rt_w1d_dlen8(sym("hi"))],
+                                        [sym("hd"), sym("i64"), xa_air_rt_w1n_dlen8(sym("hi"))],
                                         [sym("count"), sym("i64"), [sym("+"), [sym("+"), sym("hd"), 8], sym("neg")]]
                                     ],
                                     [
@@ -4595,7 +4534,7 @@ def xa_air_rt_w1d_bytes_part_10():
                                             [sym("!="), sym("neg"), 0],
                                             [sym("store"), sym("i8"), sym("p"), [sym("+"), sym("n"), 19], [sym("trunc"), sym("i8"), 45]]
                                         ],
-                                        xa_air_rt_w1d_put_d8(sym("dp"), sym("hi"), sym("hd")),
+                                        xa_air_rt_w1n_put_d8(sym("dp"), sym("hi"), sym("hd")),
                                         [
                                             sym("let*"),
                                             xa_air_rt_w1n_swar8_binds(sym("lo"), sym("dw_lo")),

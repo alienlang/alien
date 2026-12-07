@@ -5588,7 +5588,10 @@ xa_air_opt_l_fn(Fn0) ->
     F0 = xa_air_opt_l_fminmax_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_fn_core(Fn0)))),
     F1 = xa_air_opt_licm_fn(F0),
     Caps1 = xa_air_fn_caps(F1),
-    F2 = case ((not (F1 =:= F0)) andalso is_number(Caps1) andalso (not ((Caps1 band 512) =:= 0))) of
+    F2 = case ((not (F1 =:= F0)) andalso
+        is_number(Caps1) andalso
+        (not ((Caps1 band 512) =:= 0)) andalso
+        (not (al_len(xa_air_fn_blocks(F1)) =:= al_len(xa_air_fn_blocks(F0))))) of
         true -> xa_air_opt_l_fn_core(F1);
         false -> F1
     end,

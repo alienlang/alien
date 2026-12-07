@@ -967,7 +967,7 @@ func xavInstRwMasks(ins any) any {
 		return alValues(0, 0, 0, 0)
 	case 10, 13:
 		return alValues(xavBitm(xavI1(ins)), 0, 0, 0)
-	case 11, 12, 31, 32, 33, 34, 35, 36, 61, 62, 137, 138, 183:
+	case 11, 12, 31, 32, 33, 34, 35, 36, 61, 62, 137, 138, 207, 183:
 		b := xavBitm(xavI1(ins))
 		return alValues(b, b, 0, 0)
 	case 17, 71:
@@ -1411,7 +1411,7 @@ func xavUpdateVkind(ins []any, prevIns any, prevVk int64, prevNfx int64, rsp int
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 38, 40, 42, 56, 69, 78, 189, 80, 84, 93, 120, 132, 135, 137, 138, 139, 183:
+	case 38, 40, 42, 56, 69, 78, 189, 80, 84, 93, 120, 132, 135, 137, 138, 207, 139, 183:
 		d := xavI1(ins)
 		return alValues(xavVkSet(vk, d, 2), rslots, xavNfxClr(nfx, d))
 	case 53:

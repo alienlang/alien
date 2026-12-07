@@ -4420,6 +4420,9 @@ xa_air_l_rcc_known_f64_p(E, Fpar, FnSigs) ->
                             (Hn =:= "f64-vec-ref") orelse
                             (Hn =:= "f32-vec-ref") orelse
                             (Hn =:= "f64-vec-dot") orelse
+                            (Hn =:= "ffi-read-f64") orelse
+                            (Hn =:= "ffi-read-f32") orelse
+                            (Hn =:= "ffi-f64-dot-ptr") orelse
                             (Hn =:= "f32-vec-dot") orelse
                             (Hn =:= "f32-vec-dot-at"))
                     end
@@ -4644,7 +4647,10 @@ xa_air_l_rcc_uses_ok_p(Stk, P, Rraw, Fpar, Pm, FnSigs) ->
 %% True for a 3-argument `f64-vec-set` / `f32-vec-set` builtin call, whose lane value H->L lowering stores unboxed
 %% (the packed setter's cold path re-boxes it), so a raw `f64` parameter in that position needs no box.
 xa_air_l_rcc_fset_p(Hn, Args, FnSigs) ->
-    (((Hn =:= "f64-vec-set") orelse (Hn =:= "f32-vec-set")) andalso
+    (((Hn =:= "f64-vec-set") orelse
+            (Hn =:= "f32-vec-set") orelse
+            (Hn =:= "ffi-write-f64") orelse
+            (Hn =:= "ffi-write-f32")) andalso
         (not al_truthy(xa_sb_has_p(Hn, FnSigs))) andalso
         (is_list(Args) andalso Args =/= []) andalso
         al_pairp(al_cdr(Args)) andalso

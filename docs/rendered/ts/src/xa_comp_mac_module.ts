@@ -4488,12 +4488,13 @@ export function xaCmodAddQuoteLbl(lbl: unknown, payload: unknown, qval: unknown,
   }
 }
 
-/**
- * Pre-registers the quote of one `vec` data entry (both backends normalize data identically); other kinds and labels
- * already registered leave `mod` unchanged.
- */
+/** Pre-registers the quote of one `vec` or finite `f64` data entry so inlined and parallel references share one object. */
 export function xaCmodPreregQuote(lbl: unknown, kind: unknown, payload: unknown, mod: unknown): unknown {
-  if ((al_equal(kind, "vec") && (xaCmodQuoteLblGet(lbl, payload, mod) === null))) {
+  if (((al_equal(kind, "vec") ||
+      (al_equal(kind, "f64") &&
+        f64p(payload) &&
+        (xaBeX64FloatSpecialBits(f64ToStr(payload)) === null))) &&
+    (xaCmodQuoteLblGet(lbl, payload, mod) === null))) {
     return tail(xaCmodAddQuoteLbl(lbl, payload, xaBeX64NormQval(payload), mod));
   } else {
     return mod;

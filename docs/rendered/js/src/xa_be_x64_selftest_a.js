@@ -4773,28 +4773,20 @@ function xaBeX64SelftestC9(s) {
                   ? (
                     (!(al_truthy(xaBeX64IrHasOpP(r4eMcpIr, 54n))))
                       ? (
-                        al_truthy(xaBeX64IrHasOpP(r4eMcpIr, 2n))
+                        al_truthy(xaBeX64IrHasExactOpP(r4eMcpIr, [2n, 11n, 6n, 0n]))
                           ? (
-                            al_truthy(xaBeX64IrHasOpP(r4eMcpIr, 3n))
+                            al_truthy(xaBeX64IrHasExactOpP(r4eMcpIr, [2n, 1n, 6n, 7n]))
                               ? (
-                                al_truthy(xaBeX64IrHasOpP(r4eMcpIr, 135n))
+                                al_truthy(xaBeX64IrHasExactOpP(r4eMcpIr, [3n, 7n, 0n, 11n]))
                                   ? (
-                                    al_truthy(xaBeX64IrHasOpP(r4eMcpIr, 136n))
+                                    al_truthy(xaBeX64IrHasExactOpP(r4eMcpIr, [3n, 7n, 7n, 1n]))
                                       ? (
-                                        al_truthy(xaBeX64IrHasOpP(r4eMcpIr, 38n))
+                                        al_truthy(xaBeX64IrHasCmpImmP(r3MemIr, 64n))
                                           ? (
-                                            al_truthy(xaBeX64IrHasOpP(r4eMcpIr, 39n))
+                                            al_truthy(xaBeX64IrHasOpP(r3MemIr, 38n))
                                               ? (
-                                                al_truthy(xaBeX64IrHasCmpImmP(r3MemIr, 64n))
-                                                  ? (
-                                                    al_truthy(xaBeX64IrHasOpP(r3MemIr, 38n))
-                                                      ? (
-                                                        al_truthy(xaBeX64IrHasExactOpP(r4eCloIr, [59n, 11n]))
-                                                          ? xaBeX64IrHasExactOpP(r4eCloIr, [9n, "rt_call_clo"])
-                                                          : null
-                                                      )
-                                                      : null
-                                                  )
+                                                al_truthy(xaBeX64IrHasExactOpP(r4eCloIr, [59n, 11n]))
+                                                  ? xaBeX64IrHasExactOpP(r4eCloIr, [9n, "rt_call_clo"])
                                                   : null
                                               )
                                               : null

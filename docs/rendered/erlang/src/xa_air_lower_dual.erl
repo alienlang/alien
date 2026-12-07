@@ -128,7 +128,9 @@ xa_air_l_dual_op_name_p(B) ->
     (is_list(H) andalso
         ((xa_air_l_rcc_f64_op_class(H, nil) > 0) orelse
             (H =:= "f64-vec-set") orelse
-            (H =:= "f32-vec-set"))).
+            (H =:= "f32-vec-set") orelse
+            (H =:= "ffi-write-f64") orelse
+            (H =:= "ffi-write-f32"))).
 
 %% True when a form of the worklist `stk` binds an f64 builtin name (xa-air-l-dual-shadow-p).
 xa_air_l_dual_shadow_scan(Stk) ->
@@ -964,6 +966,9 @@ xa_air_l_dual_fresh_op_p(Bn) ->
             (Bn =:= "__xa_raw_f64_ref") orelse
             (Bn =:= "bits->f64") orelse
             (Bn =:= "bytes-f64-at") orelse
+            (Bn =:= "ffi-read-f64") orelse
+            (Bn =:= "ffi-read-f32") orelse
+            (Bn =:= "ffi-f64-dot-ptr") orelse
             (Bn =:= "error"))).
 
 %% True when `x` is never a float (so `(f64 x)` boxes a new one rather than returning `x`): an integer literal, a

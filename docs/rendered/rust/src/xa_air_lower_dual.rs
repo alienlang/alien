@@ -140,7 +140,13 @@ pub fn xa_air_l_dual_op_name_p(b: Val) -> Val {
     let h = (if stringp(b) { xa_bi_name(b) } else { (if (symbolp(b) && (!b.is_none())) { xa_bi_name(symbol_to_string(b)) } else { None }) });
     (
         stringp(h) &&
-        ((xa_air_l_rcc_f64_op_class(h, None) > 0) || ((h == "f64-vec-set") || (h == "f32-vec-set")))
+        (
+            (xa_air_l_rcc_f64_op_class(h, None) > 0) ||
+            (
+                (h == "f64-vec-set") ||
+                ((h == "f32-vec-set") || ((h == "ffi-write-f64") || (h == "ffi-write-f32")))
+            )
+        )
     )
 }
 
@@ -826,7 +832,16 @@ pub fn xa_air_l_dual_fresh_op_p(bn: Val) -> Val {
                                                         (bn == "f32-vec-sum") ||
                                                         (
                                                             (bn == "__xa_raw_f64_ref") ||
-                                                            ((bn == "bits->f64") || ((bn == "bytes-f64-at") || (bn == "error")))
+                                                            (
+                                                                (bn == "bits->f64") ||
+                                                                (
+                                                                    (bn == "bytes-f64-at") ||
+                                                                    (
+                                                                        (bn == "ffi-read-f64") ||
+                                                                        ((bn == "ffi-read-f32") || ((bn == "ffi-f64-dot-ptr") || (bn == "error")))
+                                                                    )
+                                                                )
+                                                            )
                                                         )
                                                     )
                                                 )
