@@ -56,10 +56,10 @@ Alien is a pure, zero-libc native language compiling S-expression ASTs through *
 Green actors, gradual-to-strict types, machine-checked proofs, and 9-language rendering come built in.
 
 <!-- BENCH:HIGHLIGHTS_SPEED:START -->
-- **Fast Compilation & Native Speed**: Compiles **8.8x–56.4x faster** than C `-O2` / Rust `-O` (~43 ms cold); beats C `-O2`, Rust `-O` (2.0x–5.7x), Go, Node, Erlang, and Python on [Mini-Alien runtime](#1-language).
+- **Fast Compilation & Native Speed**: Compiles **9.9x–56.9x faster** than C `-O2` / Rust `-O` (~42 ms cold); beats C `-O2`, Rust `-O` (1.9x–5.8x), Go, Node, Erlang, and Python on [Mini-Alien runtime](#1-language).
 <!-- BENCH:HIGHLIGHTS_SPEED:END -->
 <!-- BENCH:HIGHLIGHTS_TOKENS:START -->
-- **Zero Syntax Overhead & Lowest Token Cost**: Pure S-expression ASTs use **1.5x–1.9x fewer LLM tokens** (`12.0k` vs `18.3k–22.5k`) and **2.0x–2.5x fewer LOC** than Go, Rust, and C with ~43 ms cold compiles.
+- **Zero Syntax Overhead & Lowest Token Cost**: Pure S-expression ASTs use **1.5x–1.9x fewer LLM tokens** (`12.0k` vs `18.3k–22.5k`) and **2.0x–2.5x fewer LOC** than Go, Rust, and C with ~42 ms cold compiles.
 <!-- BENCH:HIGHLIGHTS_TOKENS:END -->
 <!-- BENCH:HIGHLIGHTS_CONC:START -->
 - **Lock-Free Parallelism & Green Actors (`--acr`)**: Wins **5/5** across 6 languages (**73.7 ns/hop** ping-pong, **671.2k req/s** HTTP/1.1; beats Go **1.2x–3.4x**, Erlang **2.9x–7.7x**, and Node **1.1x–5.3x**).
@@ -142,9 +142,9 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 </p>
 
 <!-- BENCH:STEADY_SUMMARY:START -->
-- **Compiled rivals (`2.43M`-node corpus):** Alien `-O2` beats `rustc -O` by **2.0x–5.7x** (`25.4` vs `145.5 ms` on `parallel-batch`), `gcc -O2` by **1.2x–2.8x**, and Go by **1.2x–3.2x**.
-- **Managed & dynamic rivals:** Beats Node.js by **2.2x–9.6x**, Erlang/BEAM by **6.5x–17.1x**, and Python by **19.4x–47.6x** across steady-state workloads.
-- **Cold compile speed:** Compiles **8.8x–56.4x faster** than C `-O2` / Rust `-O`, **1.6x** faster than Go (`-O1`), and **9.5x–19.5x** faster than Erlang `erlc`.
+- **Compiled rivals (`2.44M`-node corpus):** Alien `-O2` beats `rustc -O` by **1.9x–5.8x** (`25.9` vs `151.6 ms` on `parallel-batch`), `gcc -O2` by **1.3x–2.7x**, and Go by **1.2x–3.2x**.
+- **Managed & dynamic rivals:** Beats Node.js by **2.2x–9.7x**, Erlang/BEAM by **6.7x–16.4x**, and Python by **19.6x–47.3x** across steady-state workloads.
+- **Cold compile speed:** Compiles **9.9x–56.9x faster** than C `-O2` / Rust `-O`, **1.8x** faster than Go (`-O1`), and **10.1x–20.0x** faster than Erlang `erlc`.
 <!-- BENCH:STEADY_SUMMARY:END -->
 
 **ACR benchmarks:** [Six-language concurrency and HTTP/1.1](bench/acr/conc_bench/README.md) · [Four-language protocol and scale suite](bench/acr/proto_bench/README.md).
@@ -165,11 +165,11 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 <!-- BENCH:HEADLINE_TABLE:START -->
 | Metric (Compile & Runtime Separate) | **Alien `-O1` / `-O2`** | C `-O0` / `-O2` | Rust `-O0` / `-O` | Go (`go1.27.3`) | Node.js (v24) | Erlang (BEAM OTP 26) | Python (CPython 3.12) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **Cold Compile** | **42.9 / 87.6 ms** | 166.2 / 775.3 ms | 515.9 / 2,421.3 ms | 69.2 ms | n/a | 835.9 ms | n/a |
-| **Runtime:** `parse-audit` (`2.43M` nodes) | **222.0 / 132.9 ms** | 374.2 / 163.6 ms | 1,222.0 / 337.9 ms | 159.2 ms | 295.8 ms | 869.5 ms | 2,572.3 ms |
-| **Runtime:** `eval-symbolic` (`50k` TCO + HAMT) | **10.0 / 9.4 ms** | 22.7 / 12.4 ms | 73.4 / 18.5 ms | 20.8 ms | 90.1 ms | 160.5 ms | 374.7 ms |
-| **Runtime:** `parallel-batch` (`72` files, `6.13M` nodes) | **30.1 / 25.4 ms** | 201.1 / 71.1 ms | 492.7 / 145.5 ms | 81.5 ms | 240.2 ms | 408.1 ms | 1,209.5 ms |
-| **Runtime:** `live-codegen` (`20` fns x `50k`)<sup>1</sup> | **22.3 ms** *(1-shot 34.5)* | 654.3 / 660.8 ms | 3,009.3 / 3,125.2 ms | 6,421.6 ms | 45.7 ms | 278.3 ms | 134.7 ms |
+| **Cold Compile** | **42.4 / 83.8 ms** | 161.5 / 832.9 ms | 547.6 / 2,411.4 ms | 76.1 ms | n/a | 847.4 ms | n/a |
+| **Runtime:** `parse-audit` (`2.44M` nodes) | **215.2 / 131.6 ms** | 387.2 / 165.6 ms | 1,210.5 / 321.8 ms | 157.0 ms | 292.8 ms | 885.3 ms | 2,577.3 ms |
+| **Runtime:** `eval-symbolic` (`50k` TCO + HAMT) | **10.2 / 9.8 ms** | 22.3 / 12.6 ms | 73.2 / 18.9 ms | 20.7 ms | 91.0 ms | 161.4 ms | 386.5 ms |
+| **Runtime:** `parallel-batch` (`72` files, `6.13M` nodes) | **30.3 / 25.9 ms** | 203.7 / 70.0 ms | 489.5 / 151.6 ms | 84.2 ms | 251.5 ms | 421.0 ms | 1,226.9 ms |
+| **Runtime:** `live-codegen` (`20` fns x `50k`)<sup>1</sup> | **22.9 ms** *(1-shot 33.1)* | 691.2 / 670.5 ms | 3,120.0 / 3,198.2 ms | 6,794.2 ms | 50.1 ms | 289.5 ms | 137.8 ms |
 | **Lean 4 Verify** (7 thms / hyps / hazards) | **103 LOC / 1 / 0** | 514 LOC / 53 / 968 | manual / 146 | no verifier / 342 | no verifier / 526 | no verifier / 2 | no verifier / 106 |
 | **Code Tokens / LOC / Binary** | **12.0k tok / 1,177 LOC / 355–385 KB** | 22.5k tok / 2,558 LOC / 66 KB | 22.1k tok / 2,327 LOC / 10.78 MB | 18.3k tok / 2,969 LOC / 5.65 MB | 17.5k tok / 1,754 LOC | 15.5k tok / 1,498 LOC / 38 KB | 12.3k tok / 1,356 LOC |
 <!-- BENCH:HEADLINE_TABLE:END -->
