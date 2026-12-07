@@ -10,7 +10,7 @@ For the three-layer architecture see [`ALIEN-OS-DESIGN.md`](ALIEN-OS-DESIGN.md);
 
 ```sh
 export PATH="$PWD/build:$PATH"
-build/alien-run --lib-dir lib tests/run_os_smp_net_test.aln            # 33 checks, about 30 s
+build/alien-run --lib-dir lib tests/run_os_smp_net_test.aln            # 37 checks, about 35 s
 WORK=$(mktemp -d)
 build/alien-run --lib-dir lib examples/alien_os/smp_net_x64/build_smp_net.aln "$WORK"
 "$WORK/kvm_smp_net" --kernel "$WORK/smpnet-aos.elf" --cpus 4 --script-text $'smp\nsched 300 6 1000\nshoot 32\nhalt\n'
@@ -78,15 +78,18 @@ The wire client (`vmm_wire.h`) builds frames with an independent big-endian chec
 
 ## 7. Verification
 
-`tests/run_os_smp_net_test.aln` builds everything and runs 33 checks:
+`tests/run_os_smp_net_test.aln` builds everything and runs 37 checks:
 
 - **VirtIO 1.2 & ELF64 VMM guards.** `vnet_unit_test.c` directly tests `vmm_vnet.h` against invalid status transitions, post-`FEATURES_OK` feature writes, queue-register mutations and redundant `QueueReady=1` while ready, ring overlaps, `QueueReady` cursor resets and bad values, TX socket backpressure (`EAGAIN`) + clean retry, empty/oversized RX drops, zero-length/oversized/chained/cyclic/ring-overlapping TX descriptors, and malformed RX buffers; `kvm_smp_net` ELF loader checks reject W+X, PA 0 alias, `filesz > memsz`, and overlapping `PT_LOAD` segments with specific diagnostics.
 - **Boot & kernel isolation.** Both guests boot with 1, 2 and 4 vCPUs (`apic=0,1,2,3 gs=ok,ok,ok,ok`) and pass the live 4-vCPU `prot` check (`cr0_ts=1`, `smep=1`, `smap=1`, `wx=1`, `no_sce=1`, `page0=unmapped`).
 - **Scheduler & SMP stress.** `sched 200 6 1000` passes on 1, 2 and 4 vCPUs, and a 4-vCPU back-to-back stress run executes 16 domains at 200 us quantum interleaved with 192 TLB shootdowns (576 remote faults) on both `aos` and `c`.
+- **SMP race stress.** For both guests, 24 back-to-back `shoot 1` and 12 `sched 1 2 50` runs on 4 vCPUs pinned to the first two allowed host CPUs from `/proc/self/status` `Cpus_allowed_list` (falling back to unpinned if pinning is denied) verify release-acquire fault publication, latched-tick gating, AP stop handshakes, and clean per-CPU tick invariants (`ticks > 0`, `idle <= ticks`, `switches <= ticks`).
 - **Shootdown.** `shoot 32` passes on 2 and 4 vCPUs: every revocation produces one fault per remote probe, and no probe reads more than once after the acknowledgement.
 - **Network & stdout atomicity.** The three-phase wire suite (404 checks) passes for both guests in both device modes with identical reply digests across all four runs, plus repeated stability checks in both `poll` (5x) and `notify` (3x) modes verifying line-buffered COM1 and locked `stdout` never interleave.
+- **Leaf edge parity.** A direct host probe verifies `net_poll` with `budget <= 0` and strict CRLF `HTTP/1.0`/`HTTP/1.1` version termination (rejecting `HTTP/1.`, `HTTP/1.9`, `HTTP/1.10`, `HTTP/1.1x`, `HTTP/1.01`, bare `HTTP/1.1`, `HTTP/1.1\n`, and `HTTP/1.1\r`) on both the Alien-S blob and the C twin.
+- **COM1 long-line flush.** A scripted run emitting 130 blank lines (over 511 bytes of prompts) before `smp` verifies atomic chunk flushing with zero dropped characters.
 - **Bounds trap.** A checksum request over a truncated 64-byte slice stops in the Alien-S leaf with `#UD` (`rt_prim_oob`), and the kernel reports `(Alien-S bounds trap)`.
-- **`alien-ir-verify --strict-unpriv`.** The AArch64 MIR of all 45 leaves (the same Typed Alien-S module, through `xa-dump-air-a64-s-mir-to`) passes. For the x86-64 bytes in the guest image, the emitter dumps the exact emitted per-leaf instruction lists, renaming only labels into the verifier's `xfn:` namespace and dropping the align32 padding before an entry label. 42 of 45 leaves pass. The other 3 (`vnet_init`, `sched_fault`, `tlb_wait`) are rejected only for two x86-64 verifier modeling gaps in noguard leaves: a frameless `push rbx`/`pop rbx` save is not recognized as a callee-save, and a call whose clobber set the backend narrowed through IPRA is treated as clobbering every caller-saved register. The test pins those exact three leaves to their exact diagnostics and fails on any other rejection or on fewer than 42 passing leaves. A missing `build/alien-compiler` or `build/alien-ir-verify` is a failure, not a skip.
+- **`alien-ir-verify --strict-unpriv`.** The AArch64 MIR of all 45 leaves (the same Typed Alien-S module, through `xa-dump-air-a64-s-mir-to`) passes. For the x86-64 bytes in the guest image, the emitter dumps the exact emitted per-leaf instruction lists, renaming only labels into the verifier's `xfn:` namespace and dropping the align32 padding before an entry label. 42 of 45 leaves pass. The other 3 (`vnet_init`, `sched_fault`, `tlb_wait`) are rejected only for an x86-64 verifier modeling gap in noguard leaves: a frameless `push rbx`/`pop rbx` save is not recognized as a callee-save. The test pins those exact three leaves to their exact diagnostics and fails on any other rejection or on fewer than 42 passing leaves. A missing `build/alien-compiler` or `build/alien-ir-verify` is a failure, not a skip.
 
 ## 8. Benchmark
 
@@ -218,5 +221,5 @@ Key optimizations (applied symmetrically to both Alien-S and C `-O3` at source l
 - The guest is a measurement and verification kernel, not a general OS. It has no interrupt-driven receive (the driver polls with `VIRTQ_AVAIL_F_NO_INTERRUPT`), no IOAPIC routing, a single 64-entry queue pair, no TCP and no IP fragmentation or reassembly. The HTTP/1.0 service runs over UDP datagrams, and the network service loop runs on the BSP in Ring 0 while the APs idle.
 - The VMM trusts its guest image and is meant for test and benchmark use. It validates every virtio ring and buffer address, but other guest state (for example COM1 output volume) is not rate limited.
 - Nested KVM hides some hardware behavior. The shootdown test checks the positive path: every remote probe faults on its next access after the acknowledgement. A negative control without `INVLPG` is not reported, because nested SVM flushes the L2 TLB on the transitions that deliver the IPI.
-- `alien-ir-verify` passes 42 of the 45 x86-64 leaves; the 3 rejections (`vnet_init`, `sched_fault`, `tlb_wait`) are the modeling gaps described in section 7.
+- `alien-ir-verify` passes 42 of the 45 x86-64 leaves; the 3 rejections (`vnet_init`, `sched_fault`, `tlb_wait`) are the modeling gap described in section 7.
 - The shootdown's `cap_check` is the shared S1 leaf, which compares epochs but not the object's live state (`obj_revoke_all` clears that state only at epoch saturation). The C twin mirrors it exactly. The network path's `svc_cap_ok` checks both.

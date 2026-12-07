@@ -567,6 +567,7 @@ static i64 net_one(NET, i64 id, i64 ln, i64 txav) {
 }
 i64 net_poll(u8 *m, i64 mn, NET, i64 budget) {
     NETLEN_OK();
+    if (budget <= 0) return 0;
     i64 last = (i64)ld64(net, nl, H_RXLAST);
     i64 n = (i64)(((mld32(net, nl, NET_RXU) >> 16) - (u64)last) & 0xffff);
     if (n == 0) return 0;
@@ -671,12 +672,13 @@ i64 sched_fault(u8 *st, i64 sn, u8 *f, i64 fn, i64 cpu, i64 vec) {
     i64 pc = ST_CPU(cpu), cur = (i64)ld64(st, sn, pc + P_CUR);
     if (cur < 0) return -3;
     i64 d = (cur & (ST_ND - 1)) << 8;
-    st32(st, sn, d, DS_FAULTED);
     st32(st, sn, d + D_FVEC, (u64)vec & 255);
     st32(st, sn, d + D_FCPU, (u64)cpu);
     st64(st, sn, d + D_FCR2, ld64(st, sn, pc + P_CR2));
     st64(st, sn, d + D_FRIP, ld64(f, fn, 136));
     st64(st, sn, d + D_FERR, ld64(f, fn, 128));
+    fence_rel();
+    st32(st, sn, d, DS_FAULTED);
     return sched_enter(st, sn, f, fn, cpu, -1);
 }
 

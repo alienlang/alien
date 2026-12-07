@@ -589,6 +589,7 @@
     ;; device's notification suppression flags. Returns the frame count.
     (def net_poll ((mmio (slice u8 mut)) (net (slice u8 mut)) (budget i64)) -> i64
       (if (< (len net) K-NETLEN) (return (at net -1)))
+      (if (<= budget 0) (return 0))
       (let* ((last i64 (load-u64 net K-H-RXLAST))
              (n i64 (bit-and (- (shr (mmio-load-u32 net K-RXU) 16) last) 65535)))
         (if (= n 0) (return 0))
@@ -710,12 +711,13 @@
              (cur i64 (load-u64 st pc)))
         (if (< cur 0) (return -3))
         (let ((d i64 (shl (bit-and cur K-NDM) 8)))
-          (put-u32! st d 3)
           (put-u32! st (+ d 48) (bit-and vec 255))
           (put-u32! st (+ d 52) cpu)
           (put-u64! st (+ d 56) (load-u64 st (+ pc 40)))
           (put-u64! st (+ d 64) (load-u64 frame 136))
           (put-u64! st (+ d 72) (load-u64 frame 128))
+          (fence-rel)
+          (put-u32! st d 3)
           (return (call-leaf sched_enter st frame cpu -1)))))))
 
 ;; xAPIC timer, EOI and IPIs, and the cross-vCPU TLB shootdown protocol.
