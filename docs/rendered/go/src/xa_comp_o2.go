@@ -303,7 +303,7 @@ func xaO2InlineAstLoop(stk any, fname any, funs any, nodes any, selfcnt any, ucn
 		if (nn > 95) {
 			return nil
 		} else if symbolp(expr) {
-			if alEqual(alStr(expr), fname) {
+			if (alTruthy(fname) && alEqual(alStr(expr), fname)) {
 				return nil
 			} else {
 				return xaO2InlineAstLoop(rem, fname, funs, nn, selfcnt, ucnt)
@@ -317,7 +317,7 @@ func xaO2InlineAstLoop(stk any, fname any, funs any, nodes any, selfcnt any, ucn
 				return xaO2InlineAstLoop(xaRevPrepend(expr, rem), fname, funs, nn, selfcnt, ucnt)
 			} else {
 				hname := alStr(hd)
-				if alEqual(hname, fname) {
+				if (alTruthy(fname) && alEqual(hname, fname)) {
 					return xaO2InlineAstLoop(xaRevPrepend(args, rem), fname, funs, nn, (selfcnt + 1), ucnt)
 				} else if alEqual(hname, "__xa_vec_lit") {
 					return nil
@@ -362,7 +362,8 @@ func xaO2InlineAstLoop(stk any, fname any, funs any, nodes any, selfcnt any, ucn
 func xaO2InlineShadowIdx(bnds any, fname any, i int64) any {
 	if (!pairp(bnds)) {
 		return -1
-	} else if (pairp(alHead(bnds)) &&
+	} else if (alTruthy(fname) &&
+		pairp(alHead(bnds)) &&
 		symbolp(xaMacBndVar(alHead(bnds))) &&
 		alEqual(alStr(xaMacBndVar(alHead(bnds))), fname)) {
 		return i
@@ -374,11 +375,11 @@ func xaO2InlineShadowIdx(bnds any, fname any, i int64) any {
 // xa-o2-inline-ast-loop step for a `let` (`seq` nil) or `let*` binding `fname` at xa-o2-inline-shadow-idx `k`: the
 // initializers outside the shadow's scope (all of a `let`'s, a `let*`'s up to its shadowing binding) are scanned
 // against `fname` with the rest of the stack, while the body and the later `let*` initializers are scanned first
-// with a name no symbol matches, keeping the node, self-call and user-call budgets exact.
+// with a nil name (matching no symbol, not even `||`), keeping the node, self-call and user-call budgets exact.
 func xaO2InlineAstShadow(seq any, args any, rem any, fname any, funs any, nn any, selfcnt any, ucnt any) any {
 	bnds := alHead(args)
 	sp := func() any { if alTruthy(seq) { return xaTakeDrop(bnds, alWrap((xaO2InlineShadowIdx(bnds, fname, 0) + 1)), nil) }; return alCons(bnds, nil) }()
-	r := xaO2InlineAstLoop(xaPushMcRhss(alTail(sp), alTail(args)), "", funs, nn, selfcnt, ucnt)
+	r := xaO2InlineAstLoop(xaPushMcRhss(alTail(sp), alTail(args)), nil, funs, nn, selfcnt, ucnt)
 	if (r == nil) {
 		return nil
 	} else {

@@ -193,7 +193,7 @@ def xa_o2_inline_ast_loop(stk, fname, funs, nodes, selfcnt, ucnt):
         if (nn > 95):
             return None
         elif symbolp(expr):
-            if al_equal(str(expr), fname):
+            if (al_truthy(fname) and al_equal(str(expr), fname)):
                 return None
             else:
                 return xa_o2_inline_ast_loop(rem, fname, funs, nn, selfcnt, ucnt)
@@ -206,7 +206,7 @@ def xa_o2_inline_ast_loop(stk, fname, funs, nodes, selfcnt, ucnt):
                 return xa_o2_inline_ast_loop(xa_rev_prepend(expr, rem), fname, funs, nn, selfcnt, ucnt)
             else:
                 hname = str(hd)
-                if al_equal(hname, fname):
+                if (al_truthy(fname) and al_equal(hname, fname)):
                     return xa_o2_inline_ast_loop(xa_rev_prepend(args, rem), fname, funs, nn, (selfcnt + 1), ucnt)
                 elif al_equal(hname, "__xa_vec_lit"):
                     return None
@@ -238,7 +238,8 @@ def xa_o2_inline_ast_loop(stk, fname, funs, nodes, selfcnt, ucnt):
 def xa_o2_inline_shadow_idx(bnds, fname, i: int):
     if (not pairp(bnds)):
         return -1
-    elif (pairp(head(bnds)) and
+    elif (al_truthy(fname) and
+        pairp(head(bnds)) and
         symbolp(xa_mac_bnd_var(head(bnds))) and
         al_equal(str(xa_mac_bnd_var(head(bnds))), fname)):
         return i
@@ -248,7 +249,7 @@ def xa_o2_inline_shadow_idx(bnds, fname, i: int):
 # xa-o2-inline-ast-loop step for a `let` (`seq` nil) or `let*` binding `fname` at xa-o2-inline-shadow-idx `k`: the
 # initializers outside the shadow's scope (all of a `let`'s, a `let*`'s up to its shadowing binding) are scanned
 # against `fname` with the rest of the stack, while the body and the later `let*` initializers are scanned first
-# with a name no symbol matches, keeping the node, self-call and user-call budgets exact.
+# with a nil name (matching no symbol, not even `||`), keeping the node, self-call and user-call budgets exact.
 def xa_o2_inline_ast_shadow(seq, args, rem, fname, funs, nn, selfcnt, ucnt):
     bnds = head(args)
     sp = (
@@ -256,7 +257,7 @@ def xa_o2_inline_ast_shadow(seq, args, rem, fname, funs, nn, selfcnt, ucnt):
         if al_truthy(seq)
         else cons(bnds, None)
     )
-    r = xa_o2_inline_ast_loop(xa_push_mc_rhss(tail(sp), tail(args)), "", funs, nn, selfcnt, ucnt)
+    r = xa_o2_inline_ast_loop(xa_push_mc_rhss(tail(sp), tail(args)), None, funs, nn, selfcnt, ucnt)
     if (r is None):
         return None
     else:

@@ -227,7 +227,7 @@ function xaO2InlineAstLoop(stk, fname, funs, nodes, selfcnt, ucnt) {
     if ((nn > 95n)) {
       return null;
     } else if (symbolp(expr)) {
-      if (al_equal(al_str(expr), fname)) {
+      if ((al_truthy(fname) && al_equal(al_str(expr), fname))) {
         return null;
       } else {
         return xaO2InlineAstLoop(rem, fname, funs, nn, selfcnt, ucnt);
@@ -241,7 +241,7 @@ function xaO2InlineAstLoop(stk, fname, funs, nodes, selfcnt, ucnt) {
         return xaO2InlineAstLoop(xaRevPrepend(expr, rem), fname, funs, nn, selfcnt, ucnt);
       } else {
         const hname = al_str(hd);
-        if (al_equal(hname, fname)) {
+        if ((al_truthy(fname) && al_equal(hname, fname))) {
           return xaO2InlineAstLoop(xaRevPrepend(args, rem), fname, funs, nn, (selfcnt + 1n), ucnt);
         } else if (al_equal(hname, "__xa_vec_lit")) {
           return null;
@@ -282,7 +282,8 @@ function xaO2InlineAstLoop(stk, fname, funs, nodes, selfcnt, ucnt) {
 function xaO2InlineShadowIdx(bnds, fname, i) {
   if ((!pairp(bnds))) {
     return -1n;
-  } else if ((pairp(head(bnds)) &&
+  } else if ((al_truthy(fname) &&
+    pairp(head(bnds)) &&
     symbolp(xaMacBndVar(head(bnds))) &&
     al_equal(al_str(xaMacBndVar(head(bnds))), fname))) {
     return i;
@@ -295,7 +296,7 @@ function xaO2InlineShadowIdx(bnds, fname, i) {
  * xa-o2-inline-ast-loop step for a `let` (`seq` nil) or `let*` binding `fname` at xa-o2-inline-shadow-idx `k`: the
  * initializers outside the shadow's scope (all of a `let`'s, a `let*`'s up to its shadowing binding) are scanned
  * against `fname` with the rest of the stack, while the body and the later `let*` initializers are scanned first
- * with a name no symbol matches, keeping the node, self-call and user-call budgets exact.
+ * with a nil name (matching no symbol, not even `||`), keeping the node, self-call and user-call budgets exact.
  */
 function xaO2InlineAstShadow(seq, args, rem, fname, funs, nn, selfcnt, ucnt) {
   const bnds = head(args);
@@ -304,7 +305,7 @@ function xaO2InlineAstShadow(seq, args, rem, fname, funs, nn, selfcnt, ucnt) {
       ? xaTakeDrop(bnds, al_wrap((xaO2InlineShadowIdx(bnds, fname, 0n) + 1n)), null)
       : cons(bnds, null)
   );
-  const r = xaO2InlineAstLoop(xaPushMcRhss(tail(sp), tail(args)), "", funs, nn, selfcnt, ucnt);
+  const r = xaO2InlineAstLoop(xaPushMcRhss(tail(sp), tail(args)), null, funs, nn, selfcnt, ucnt);
   if ((r === null)) {
     return null;
   } else {

@@ -182,7 +182,7 @@ xa_o2_inline_ast_loop(Stk, Fname, Funs, Nodes, Selfcnt, Ucnt) ->
             case (Nn > 95) of
                 true -> nil;
                 false -> case is_atom(Expr) of
-                    true -> case (al_str(Expr) =:= Fname) of
+                    true -> case (al_truthy(Fname) andalso (al_str(Expr) =:= Fname)) of
                         true -> nil;
                         false -> xa_o2_inline_ast_loop(Rem, Fname, Funs, Nn, Selfcnt, Ucnt)
                     end;
@@ -194,7 +194,7 @@ xa_o2_inline_ast_loop(Stk, Fname, Funs, Nodes, Selfcnt, Ucnt) ->
                             true -> xa_o2_inline_ast_loop(xa_rev_prepend(Expr, Rem), Fname, Funs, Nn, Selfcnt, Ucnt);
                             false ->
                                 Hname = al_str(Hd),
-                                case (Hname =:= Fname) of
+                                case (al_truthy(Fname) andalso (Hname =:= Fname)) of
                                     true -> xa_o2_inline_ast_loop(xa_rev_prepend(Args, Rem), Fname, Funs, Nn, (Selfcnt + 1), Ucnt);
                                     false -> case (Hname =:= "__xa_vec_lit") of
                                         true -> nil;
@@ -251,7 +251,8 @@ xa_o2_inline_ast_loop(Stk, Fname, Funs, Nodes, Selfcnt, Ucnt) ->
 xa_o2_inline_shadow_idx(Bnds, Fname, I) ->
     case (not (is_list(Bnds) andalso Bnds =/= [])) of
         true -> -1;
-        false -> case (al_pairp(al_car(Bnds)) andalso
+        false -> case (al_truthy(Fname) andalso
+            al_pairp(al_car(Bnds)) andalso
             is_atom(xa_mac_bnd_var(al_car(Bnds))) andalso
             (al_str(xa_mac_bnd_var(al_car(Bnds))) =:= Fname)) of
             true -> I;
@@ -262,14 +263,14 @@ xa_o2_inline_shadow_idx(Bnds, Fname, I) ->
 %% xa-o2-inline-ast-loop step for a `let` (`seq` nil) or `let*` binding `fname` at xa-o2-inline-shadow-idx `k`: the
 %% initializers outside the shadow's scope (all of a `let`'s, a `let*`'s up to its shadowing binding) are scanned
 %% against `fname` with the rest of the stack, while the body and the later `let*` initializers are scanned first
-%% with a name no symbol matches, keeping the node, self-call and user-call budgets exact.
+%% with a nil name (matching no symbol, not even `||`), keeping the node, self-call and user-call budgets exact.
 xa_o2_inline_ast_shadow(Seq, Args, Rem, Fname, Funs, Nn, Selfcnt, Ucnt) ->
     Bnds = al_car(Args),
     Sp = case al_truthy(Seq) of
         true -> xa_take_drop(Bnds, al_wrap((xa_o2_inline_shadow_idx(Bnds, Fname, 0) + 1)), nil);
         false -> [Bnds]
     end,
-    R = xa_o2_inline_ast_loop(xa_push_mc_rhss(al_cdr(Sp), al_cdr(Args)), "", Funs, Nn, Selfcnt, Ucnt),
+    R = xa_o2_inline_ast_loop(xa_push_mc_rhss(al_cdr(Sp), al_cdr(Args)), nil, Funs, Nn, Selfcnt, Ucnt),
     case (R =:= nil orelse R =:= []) of
         true -> nil;
         false ->
