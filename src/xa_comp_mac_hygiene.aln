@@ -160,8 +160,8 @@
     (let ((fnm (string-downcase (str (xa-mac-field-name (car fspecs))))))
       (xa-mod-add-data-var-defs vname (cdr fspecs) (xa-avl-put (cat vname (cat "-" fnm)) t defmap)))))
 
-;; Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module
-;; (an improper variant list is left to the post-expansion `data` validator).
+;; Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module,
+;; rejecting a `/` in a variant or field name (an improper variant list is left to the post-expansion `data` validator).
 (def xa-mod-add-data-vars (tname vars defmap adtset mname)
   (if (not (pairp vars))
     (cons defmap adtset)
@@ -173,6 +173,7 @@
                (t nil)))
            (vn (xa-mod-check-no-slash-sym vsym (cat "variant of " tname)))
            (fspecs (if (symbolp v) nil (cdr v)))
+           (_fchk (xa-mod-chk-no-slash-names fspecs))
            (d1 (xa-avl-put vn t (xa-avl-put (cat vn "-p") t defmap)))
            (d2 (xa-mod-add-data-var-defs vn fspecs d1))
            (a1 (xa-avl-put vn (if (null fspecs) 'nullary 'ctor) adtset)))
@@ -331,7 +332,7 @@
     decls))
 
 ;; Scans a `module` body to collect exports, local defs, type arities, and ADT constructors while forbidding
-;; nested modules.
+;; nested modules and a `/` in a definition, type, trait, variant or field name.
 (def xa-mod-scan-body (body mname exps defmap typmap adtset field-decls mod-exptyps)
   (if (null body)
     (list (reverse exps) defmap typmap adtset)
@@ -373,6 +374,7 @@
                       (tpset (xa-str-list-to-avl (nth 2 hinfo) nil))
                       (stbl (xa-mod-put-tdecls (xa-avl-keys-stk (list typmap) nil) typmap field-decls))
                       (fields (xa-mac-struct-fields-in-with f stbl tpset))
+                      (_fchk (xa-mod-chk-no-slash-names fields))
                       (d0 (xa-avl-put sname t (xa-avl-put (cat "make-" sname) t (xa-avl-put (cat sname "-p") t defmap))))
                       (d1 (xa-mod-add-struct-defs sname fields d0)))
                  (xa-mod-scan-body (cdr body) mname exps d1 (xa-avl-put sname (nth 1 hinfo) typmap) adtset field-decls mod-exptyps))))

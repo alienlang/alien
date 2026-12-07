@@ -1,0 +1,1 @@
+COMPILE-ERROR: Module error: generated definition `tag` in module mb conflicts with the one in module ma
