@@ -421,11 +421,26 @@ xcb_load(C, St, B, Ix, Disp, W, SignedP, Idx) ->
         false -> case (not (So =:= nil orelse So =:= [])) of
             true -> {values, C1, xct_top()};
             false -> Orel = xct_orel_w(xct_objrel(Base, Disp, (Ix >= 0), xcb_idx_nn_p(St, Ix)), W),
-            {values, S, Fx} = xct_rg_read_loop(C1, xct_base_ids(Base), Orel, nil, true),
+            {values, S, Fx} = xct_rg_read_word(
+                C1,
+                xct_base_ids(Base),
+                Orel,
+                case (Ix < 0) of
+                    true -> W;
+                    false -> 0
+                end
+            ),
             V = xcb_loaded_av(S, Fx, W, SignedP, xcb_raw_regions_p(C1, Base)),
-            {values, C1, case ((Ix < 0) andalso al_truthy(xct_meta_load_p(C1, Base, Orel))) of
-    true -> xct_meta_av(V, Orel);
-    false -> V
+            Fv = case (Ix < 0) of
+                true -> xct_fld_load(C1, xct_base_ids(Base), Orel, W);
+                false -> nil
+            end,
+            {values, C1, case (not (Fv =:= nil orelse Fv =:= [])) of
+    true -> Fv;
+    false -> case ((Ix < 0) andalso al_truthy(xct_meta_load_p(C1, Base, Orel))) of
+        true -> xct_with_nn(V);
+        false -> V
+    end
 end}
         end
     end.
@@ -500,10 +515,15 @@ xcb_store(C, St, B, Ix, Disp, W, V, Idx) ->
             true -> {values, xct_viol(C1, (xcb_where(C, Idx) ++ ": indexed stack store (unmodeled, fail closed)")), St};
             false -> Ids = xct_base_ids(Base),
             Unk = xav_list_any_p(fun(Id) -> (Id =:= "unk") end, Ids),
-            C2 = xct_rg_write_loop(
+            C2 = xct_heap_store(
                 C1,
                 Ids,
                 xct_orel_w(xct_objrel(Base, Disp, (Ix >= 0), xcb_idx_nn_p(St, Ix)), W),
+                case (Ix < 0) of
+                    true -> W;
+                    false -> 0
+                end,
+                V,
                 xct_store_taint(C1, V),
                 case (W =:= 8) of true -> xct_fx(V); false -> nil end
             ),
@@ -833,14 +853,17 @@ end, 0, nil};
 % -spec xcb_step_mov(xai_cfg_map(), any(), any(), integer()) -> any().
 xcb_step_mov(C, St, Ins, Idx) ->
     Op = al_nth(0, Ins),
-    case (Op =:= 1) of
-        true -> {values, C, xcb_set_vn(St, al_nth(1, Ins), xcb_reg(St, al_nth(2, Ins)), xcb_vn(St, al_nth(2, Ins))), 0, nil};
-        false -> case (Op =:= 4) of
-            true -> {values, C, xcb_set_vn(St, al_nth(1, Ins), xct_const(al_nth(2, Ins)), xcb_fresh(Idx)), 0, nil};
-            false -> case (Op =:= 56) of
-                true -> {values, C, xcb_set(St, al_nth(1, Ins), xct_zext(xcb_reg(St, al_nth(2, Ins)), 32)), 0, nil};
-                false -> case (Op =:= 163) of
-                    true -> {values, C, xcb_set_flags(
+    case ((Op =:= 1) andalso (al_nth(2, Ins) =:= 12) andalso al_truthy(xct_hp_reg_p(xcb_reg(St, 12)))) of
+        true -> {values, C2, Av} = xct_hp_copy(C, Idx),
+        {values, C2, xcb_set_vn(St, al_nth(1, Ins), Av, xcb_fresh(Idx)), 0, nil};
+        false -> case (Op =:= 1) of
+            true -> {values, C, xcb_set_vn(St, al_nth(1, Ins), xcb_reg(St, al_nth(2, Ins)), xcb_vn(St, al_nth(2, Ins))), 0, nil};
+            false -> case (Op =:= 4) of
+                true -> {values, C, xcb_set_vn(St, al_nth(1, Ins), xct_const(al_nth(2, Ins)), xcb_fresh(Idx)), 0, nil};
+                false -> case (Op =:= 56) of
+                    true -> {values, C, xcb_set(St, al_nth(1, Ins), xct_zext(xcb_reg(St, al_nth(2, Ins)), 32)), 0, nil};
+                    false -> case (Op =:= 163) of
+                        true -> {values, C, xcb_set_flags(
     xcb_set(
         St,
         al_nth(1, Ins),
@@ -860,35 +883,36 @@ xcb_step_mov(C, St, Ins, Idx) ->
     end,
     nil
 ), 0, nil};
-                    false -> case (Op =:= 14) of
-                        true -> A = xcb_reg(St, al_nth(2, Ins)),
-                        {values, C, xcb_set_vn(
+                        false -> case (Op =:= 14) of
+                            true -> A = xcb_reg(St, al_nth(2, Ins)),
+                            {values, C, xcb_set_vn(
     St,
     al_nth(1, Ins),
     xcb_so_imm(xct_addsub(A, xct_const(al_nth(3, Ins)), nil), A, al_nth(3, Ins)),
     xcb_fresh(Idx)
 ), 0, nil};
-                        false -> case (Op =:= 148) of
-                            true -> Ixv0 = xct_shl_k(xcb_reg(St, al_nth(3, Ins)), al_nth(4, Ins)),
-                            Ixv = case al_truthy(xcb_idx_nn_p(St, al_nth(3, Ins))) of
-                                true -> xct_with_nn(Ixv0);
-                                false -> Ixv0
-                            end,
-                            Sum = xct_addsub(xct_addsub(xcb_reg(St, al_nth(2, Ins)), Ixv, nil), xct_const(al_nth(5, Ins)), nil),
-                            {values, C, xcb_set(
+                            false -> case (Op =:= 148) of
+                                true -> Ixv0 = xct_shl_k(xcb_reg(St, al_nth(3, Ins)), al_nth(4, Ins)),
+                                Ixv = case al_truthy(xcb_idx_nn_p(St, al_nth(3, Ins))) of
+                                    true -> xct_with_nn(Ixv0);
+                                    false -> Ixv0
+                                end,
+                                Sum = xct_addsub(xct_addsub(xcb_reg(St, al_nth(2, Ins)), Ixv, nil), xct_const(al_nth(5, Ins)), nil),
+                                {values, C, xcb_set(
     St,
     al_nth(1, Ins),
     xct_with_rs(Sum, xct_rs_union(xct_rs(xcb_reg(St, al_nth(2, Ins))), xct_rs(Sum)), xct_so(Sum))
 ), 0, nil};
-                            false -> case (Op =:= 141) of
-                                true -> {values, C, xcb_set(St, al_nth(1, Ins), xcb_movzx8(St, al_nth(1, Ins))), 0, nil};
-                                false -> case (Op =:= 145) of
-                                    true -> {values, C, xcb_set(
+                                false -> case (Op =:= 141) of
+                                    true -> {values, C, xcb_set(St, al_nth(1, Ins), xcb_movzx8(St, al_nth(1, Ins))), 0, nil};
+                                    false -> case (Op =:= 145) of
+                                        true -> {values, C, xcb_set(
     St,
     al_nth(2, Ins),
     xct_mk(xct_s(xcb_reg(St, al_nth(3, Ins))), 0, 0, nil, (al_nth(1, Ins) =< 32), nil, nil)
 ), 0, nil};
-                                    false -> {values, C, xcb_set(St, al_nth(1, Ins), xct_data([xcb_reg(St, al_nth(2, Ins))])), 0, nil}
+                                        false -> {values, C, xcb_set(St, al_nth(1, Ins), xct_data([xcb_reg(St, al_nth(2, Ins))])), 0, nil}
+                                    end
                                 end
                             end
                         end
@@ -2251,7 +2275,7 @@ xcb_rounds(C, Lbl, St, N) ->
     case ((not al_truthy(maps:get("mchg", C2, nil))) andalso
         (Sv =:= al_map_get_or(C2, "sver", 0)) andalso
         (Gs0 =:= xcb_ser_map(maps:get("gs", C2, nil)))) of
-        true -> C2;
+        true -> xct_noret_check(C2, ("[B] " ++ Lbl), Ex);
         false -> case (N > 40) of
             true -> al_put(C2, "viol", al_cons(("[B] " ++ Lbl ++ ": interprocedural taint rounds did not converge (fail closed)"), maps:get("viol", C2, nil)));
             false -> xcb_rounds(C2, Lbl, St, al_wrap((N + 1)))

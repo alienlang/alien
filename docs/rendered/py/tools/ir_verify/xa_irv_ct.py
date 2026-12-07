@@ -356,9 +356,10 @@ def xcb_load(c: XaiCfgMap, st, b: int, ix: int, disp: int, w: int, signed_p: boo
         return (c1, xct_top())
     else:
         orel = xct_orel_w(xct_objrel(base, disp, al_bool((ix >= 0)), xcb_idx_nn_p(st, ix)), w)
-        s, fx = xct_rg_read_loop(c1, xct_base_ids(base), orel, None, True)
+        s, fx = xct_rg_read_word(c1, xct_base_ids(base), orel, (w if (ix < 0) else 0))
         v = xcb_loaded_av(s, fx, w, signed_p, xcb_raw_regions_p(c1, base))
-        return (c1, (xct_meta_av(v, orel) if ((ix < 0) and al_truthy(xct_meta_load_p(c1, base, orel))) else v))
+        fv = (xct_fld_load(c1, xct_base_ids(base), orel, w) if (ix < 0) else None)
+        return (c1, (fv if (not (fv is None)) else (xct_with_nn(v) if ((ix < 0) and al_truthy(xct_meta_load_p(c1, base, orel))) else v)))
 
 # The 8-byte aligned stack slot offsets overlapping [off, off + w), in increasing order.
 def xcb_span(off: int, w: int) -> list[Any]:
@@ -423,10 +424,12 @@ def xcb_store(c: XaiCfgMap, st, b: int, ix: int, disp: int, w: int, v, idx: int)
     else:
         ids = xct_base_ids(base)
         unk = xav_list_any_p((lambda id: al_equal(id, "unk")), ids)
-        c2 = xct_rg_write_loop(
+        c2 = xct_heap_store(
             c1,
             ids,
             xct_orel_w(xct_objrel(base, disp, al_bool((ix >= 0)), xcb_idx_nn_p(st, ix)), w),
+            (w if (ix < 0) else 0),
+            v,
             xct_store_taint(c1, v),
             (xct_fx(v) if al_num_eq(w, 8) else None)
         )
@@ -653,7 +656,10 @@ def xcb_step_flag_use(c: XaiCfgMap, st, ins, idx: int):
 # mov/lea/movzx/movsx register forms.
 def xcb_step_mov(c: XaiCfgMap, st, ins, idx: int):
     op = nth(0, ins)
-    if al_num_eq(op, 1):
+    if (al_num_eq(op, 1) and al_num_eq(nth(2, ins), 12) and al_truthy(xct_hp_reg_p(xcb_reg(st, 12)))):
+        c2, av = xct_hp_copy(c, idx)
+        return (c2, xcb_set_vn(st, nth(1, ins), av, xcb_fresh(idx)), 0, None)
+    elif al_num_eq(op, 1):
         return (c, xcb_set_vn(st, nth(1, ins), xcb_reg(st, nth(2, ins)), xcb_vn(st, nth(2, ins))), 0, None)
     elif al_num_eq(op, 4):
         return (c, xcb_set_vn(st, nth(1, ins), xct_const(nth(2, ins)), xcb_fresh(idx)), 0, None)
@@ -1626,7 +1632,7 @@ def xcb_rounds(c: XaiCfgMap, lbl: str, st, n: int) -> XaiCfgMap:
     if ((not al_truthy(c2.get("mchg"))) and
         al_num_eq(sv, al_map_get_or(c2, "sver", 0)) and
         al_equal(gs0, xcb_ser_map(c2.get("gs")))):
-        return c2
+        return xct_noret_check(c2, ("[B] " + lbl), ex)
     elif (n > 40):
         return map_put(c2, "viol", cons(
             ("[B] " + lbl + ": interprocedural taint rounds did not converge (fail closed)"),

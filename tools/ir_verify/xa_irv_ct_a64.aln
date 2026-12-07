@@ -293,10 +293,10 @@
     (xct-with-nn r)))
 
 ;; Signed bitfield extract: sxtb/sxth/sxtw (immr = 0) keep the low imms+1 known bits; the result of a field no wider
-;; than 60 bits is a fixnum.
+;; than 61 bits is a fixnum (a signed 61-bit field spans exactly the fixnum range).
 (def xca-sext (a (immr i64) (imms i64))
   (let* ((w (fx+ (fx- imms immr) 1))
-         (fx (and (fx>= imms immr) (fx<= w 60))))
+         (fx (and (fx>= imms immr) (fx<= w 61))))
     (if (fx= immr 0)
       (let ((m (if (fx>= w 16) 65535 (fx- (fxshl 1 w) 1))))
         (xca-keep-rs (xct-mk (xct-s a) (fxand (xct-kz a) m) (fxand (xct-ko a) m) nil fx nil nil) a))
@@ -372,6 +372,8 @@
         (s (nth 2 ins)))
     (cond
       ((fx= d 31) (values c (xcb-set st 31 (xcb-reg st s)) 0 nil))
+      ((and (fx= s 27) (xct-hp-reg-p (xcb-reg st 27)))
+       (bind (c2 av) (xct-hp-copy c idx) (values c2 (xcb-set-vn st d av (xcb-fresh idx)) 0 nil)))
       (t (values c (xcb-set-vn st d (xcb-reg st s) (xcb-vn st s)) 0 nil)))))
 
 ;;; ---------------------------------------------------------------------------

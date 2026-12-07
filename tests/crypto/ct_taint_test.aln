@@ -12,7 +12,12 @@
 ;;; AArch64 NEON forms. Live audits bundle lib/crypto_mlkem_ntt, crypto_mldsa_ntt, crypto_aes_ct, x509_crypto
 ;;; and the classical / post-quantum stacks (crypto, crypto_hpke, crypto_mldsa, with test-only probes injected into
 ;;; private scope) and require PASS for their full secret paths on both targets; mutated copies of audited library
-;;; functions (one secret branch, secret index or secret allocation each) must still FAIL.
+;;; functions (one secret branch, secret index or secret allocation each) must still FAIL. The struct-field audit
+;;; declares field-sensitive struct parameters (Ed25519 Field / EdPoint, ML-KEM DecapsKey, ML-DSA SignState) and
+;;; requires PASS for the point formulas, the decapsulation core and the signing kernels, FAIL for a branch on or an
+;;; index by a secret field, PASS for a branch on a public field of the same struct, and a fail-closed verdict for a
+;;; field list that does not match the struct layout; synthetic AIR-L and MIR cases cover exact field slots and every
+;;; write shape that collapses them (dynamic, narrow, unaligned, through the heap pointer).
 ;;; Prints "CT_TAINT_TESTS_PASSED <n> checks" or "FAIL: <labels>" (then main raises, so the exit status is nonzero);
 ;;; a missing tool prints [SKIP] and exits 0. Uses builtins only (no lib imports) so it passes --strict-types.
 
@@ -128,11 +133,16 @@
        "(def- leak-arg9 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (j i64) (k i64)) -> i64\n"
        "  (if (fx> k 5) (fx+ a j) (fx+ b h)))\n"
        "(def- leak-vlist ((k i64)) -> i64 (len (i64-vec-from-list (list k 1 2))))\n"
+       "(def- leak-sub1 ((k str)) -> i64 (if (eq (sub k 0 1) (sub \"A\" 0 1)) 1 0))\n"
+       "(def- leak-sub-clamp ((k str)) -> i64 (if (eq (sub k 0 32) (sub \"A\" 0 1)) 1 0))\n"
+       "(def- leak-sub-digest ((k str)) -> str (sub (sub (bytes-sha512 k) 0 32) 31 40))\n"
+       "(def- ok-sub-digest ((k str)) -> str (sub (sub (bytes-keccak-sponge k 72 6 64) 0 32) 4 8))\n"
        "(def xa-cli-main () !io\n"
        "  (progn (print (leak-branch 3 4)) (print (leak-table \"abcdefgh\" 3)) (print (leak-div 3))\n"
        "         (print (leak-shift 3)) (print (leak-len 3)) (print (leak-alias 3 \"abcdefgh\"))\n"
        "         (print (leak-early-eq \"ab\" \"ab\" 0 2)) (print (leak-arg7 1 2 3 4 5 6 7 8))\n"
-       "         (print (leak-arg9 1 2 3 4 5 6 7 8 9 10)) (print (leak-vlist 3)) 0))\n"))
+       "         (print (leak-arg9 1 2 3 4 5 6 7 8 9 10)) (print (leak-vlist 3)) (print (leak-sub1 \"A\"))\n"
+       "         (print (leak-sub-clamp \"A\")) (print (leak-sub-digest \"A\")) (print (ok-sub-digest \"A\")) 0))\n"))
 
 ;; Synthetic post-RA MIR dump of one function xfn_t with the given instruction text (after its entry label).
 (def- mir-dump ((insts str)) -> str
@@ -205,7 +215,14 @@
     (list "rt-alloc-secret-size" "(9 \"rt_alloc\") (21)" "secret allocation length passed to rt_alloc")
     (list "hp-store-reload-branch" "(3 12 8 7) (2 1 12 8) (10 1 0) (5 \"e\" 1) (0 1) (21)" "jcc e on secret RFLAGS")
     (list "xq-const-cell-public" "(16 1 \"xq_1\") (2 2 1 8) (10 2 0) (5 \"e\" 1) (0 1) (21)" "")
-    (list "global-cell-unattributed" "(16 1 \"xglb_1\") (2 2 1 8) (10 2 0) (5 \"e\" 1) (0 1) (21)" "jcc e on secret RFLAGS")))
+    (list "global-cell-unattributed" "(16 1 \"xglb_1\") (2 2 1 8) (10 2 0) (5 \"e\" 1) (0 1) (21)" "jcc e on secret RFLAGS")
+    (list "empty-str-root-public" "(16 1 \"rt_val_empty_str\") (2 2 1 6) (10 2 0) (5 \"e\" 1) (0 1) (21)" "")
+    (list "hp-bump-public-slot" "(1 0 12) (14 12 12 32) (3 0 8 7) (3 0 16 6) (2 1 0 16) (10 1 0) (5 \"e\" 1) (0 1) (21)" "")
+    (list "hp-bump-secret-slot" "(1 0 12) (14 12 12 32) (3 0 8 7) (3 0 16 6) (2 1 0 8) (10 1 0) (5 \"e\" 1) (0 1) (21)"
+          "jcc e on secret RFLAGS")
+    (list "hp-bump-byte-store-kills" "(1 0 12) (14 12 12 32) (3 0 16 6) (39 0 17 7) (2 1 0 16) (10 1 0) (5 \"e\" 1) (0 1) (21)"
+          "jcc e on secret RFLAGS")
+    (list "hp-bump-reread-via-hp" "(1 0 12) (3 0 8 7) (2 1 12 8) (10 1 0) (5 \"e\" 1) (0 1) (21)" "jcc e on secret RFLAGS")))
 
 ;; Raw multi-function MIR dumps checked with spec xfn_t:0: (name dump-text expected-substring-or-empty-for-PASS).
 (def- raw-mir-cases () -> (list (list str))
@@ -261,7 +278,48 @@
     (list "hconst-is-tagged-word" "(air-module m (func f ((k i64)) -> (i64) (block entry ((k i64)) (= (v val) (h.const (i 1))) (= (w i64) (l.val.bits v)) (= (tg i64) (l.and w (i 7))) (= (c b1) (l.eq tg (i 0))) (br c (a) (b))) (block a () (= (d b1) (l.ne k (i 0))) (br d (b) (b))) (block b () (ret (i 2)))))"
           "secret branch condition")
     (list "rt-alloc-secret-len" "(air-module m (func f ((k i64)) -> (i64) (block entry ((k i64)) (= (r i64) (call.rt (sym rt_alloc) k)) (ret r))))"
-          "secret allocation length passed to rt_alloc")))
+          "secret allocation length passed to rt_alloc")
+    (list "fld-public-slot" (fld-case "" "16") "")
+    (list "fld-secret-slot" (fld-case "" "8") "secret branch condition")
+    (list "fld-dyn-store-kills" (fld-case "(l.storex (type i64) p n (i 8) (i 0))" "16") "secret branch condition")
+    (list "fld-byte-store-kills" (fld-case "(l.store (type i8) p (i 17) k)" "16") "secret branch condition")
+    (list "fld-unaligned-store-kills" (fld-case "(l.store (type i64) p (i 20) (i 0))" "16") "secret branch condition")
+    (list "fld-header-public" (fld-case "" "0") "")
+    (list "fld-header-recall"
+          (cat "(air-module m (func mk ((h i64)) -> (ptr) (block entry ((h i64)) (= (p ptr) (l.alloc (i 24) h)) (ret p))) "
+               "(func f ((k i64)) -> (i64) (block entry ((k i64)) (= (p1 ptr) (call (sym mk) (i 6152))) (= (p ptr) (call (sym mk) k)) "
+               (hdr-tail ""))
+          "secret branch condition")
+    (list "fld-header-killed" (hdr-case "k") "secret branch condition")
+    (list "fld-header-killed-public" (hdr-case "n") "")
+    (list "shl-len-bound-store" (vec-bound-case "(= (m i64) (l.shl n (i 3))) (= (c b1) (l.ult j m))") "")
+    (list "unbounded-index-store" (vec-bound-case "(= (c b1) (l.ne j (i 0)))") "secret branch condition")))
+
+;; AIR-L vector case: a fresh i64-vec of 64 lanes, a public index j checked by the given compare text (c), a store of
+;; secret k at lane j on the true edge, then a branch on the reloaded length word. Only an index the compare proves
+;; non-negative (j <u len << 3) keeps the store out of the length word.
+(def- vec-bound-case ((cmp str)) -> str
+  (cat "(air-module m (func f ((k i64) (j i64)) -> (i64) (block entry ((k i64) (j i64)) "
+       "(= (p val) (call.rt (sym rt_b_i64_vec_make) (i 512) (i 0))) (= (n i64) (l.load (type i64) p (i 3))) " cmp
+       " (br c (a) (b))) (block a () (l.storex (type i64) p j (i 1) (i 11) k) (= (r i64) (l.load (type i64) p (i 3))) "
+       "(= (d b1) (l.ne r (i 0))) (br d (b) (b))) (block b () (ret (i 2)))))"))
+
+;; AIR-L header case: a 24-byte object with header word h has a byte store kill its slots, then word 0 is branched on.
+(def- hdr-case ((h str)) -> str
+  (cat "(air-module m (func f ((k i64) (n i64)) -> (i64) (block entry ((k i64) (n i64)) (= (p ptr) (l.alloc (i 24) " h ")) "
+       (hdr-tail "(l.store (type i8) p (i 16) (i 0)) ")))
+
+;; Shared tail of the header cases: the extra text, a load of word 0 of p and a branch on it.
+(def- hdr-tail ((extra str)) -> str
+  (cat extra "(= (r i64) (l.load (type i64) p (i 0))) (= (c b1) (l.ne r (i 0))) (br c (a) (b))) "
+       "(block a () (ret (i 1))) (block b () (ret (i 2)))))"))
+
+;; AIR-L field-slot case: a fresh 32-byte object gets secret k at offset 8 and public n at 16, then the extra store
+;; text runs and the word at offset off is loaded and branched on (secret argument 0, public argument 1).
+(def- fld-case ((extra str) (off str)) -> str
+  (cat "(air-module m (func f ((k i64) (n i64)) -> (i64) (block entry ((k i64) (n i64)) (= (p ptr) (l.alloc (i 32) (i 6152))) "
+       "(l.store (type i64) p (i 8) k) (l.store (type i64) p (i 16) n) " extra " (= (r i64) (l.load (type i64) p (i " off "))) "
+       "(= (c b1) (l.ne r (i 0))) (br c (a) (b))) (block a () (ret (i 1))) (block b () (ret (i 2)))))"))
 
 ;; Synthetic AIR-L string-secret (:0s) cases verifying pointer-region preservation through arithmetic/bitwise ops.
 (def- air-str-cases () -> (list (list str))
@@ -360,7 +418,21 @@
     (list "a64-v-sub-taint" "(v-dup-gpr d2 1 0) (v-sub d2 2 3 1) (v-umov-d 4 2 0) (cbz 4 1) (lbl 1) (ret)" "cbz on secret register x4")
     (list "a64-v-and-taint" "(v-dup-gpr d2 1 0) (v-and b16 2 1 3) (v-umov-d 4 2 0) (cbz 4 1) (lbl 1) (ret)" "cbz on secret register x4")
     (list "a64-v-fsub-secret" "(v-dup-gpr d2 1 0) (v-fsub d2 2 1 3) (ret)" "secret operand to floating-point MIR opcode v-fsub")
-    (list "a64-xq-const-cell-public" "(adr-ldr-x 1 \"xq_1\") (ldur-x 2 1 3) (cbz 2 1) (lbl 1) (ret)" "")))
+    (list "a64-xq-const-cell-public" "(adr-ldr-x 1 \"xq_1\") (ldur-x 2 1 3) (cbz 2 1) (lbl 1) (ret)" "")
+    (list "a64-hp-bump-public-slot" "(mov-rr 1 27) (add-i 27 27 32) (str-x 0 1 8) (str-x 2 1 16) (ldr-x 3 1 16) (cbz 3 1) (lbl 1) (ret)" "")
+    (list "a64-hp-bump-secret-slot" "(mov-rr 1 27) (add-i 27 27 32) (str-x 0 1 8) (str-x 2 1 16) (ldr-x 3 1 8) (cbz 3 1) (lbl 1) (ret)"
+          "cbz on secret register x3")
+    (list "a64-hp-bump-pair-store" "(mov-rr 1 27) (add-i 27 27 32) (stp-off 2 0 1 1) (ldr-x 3 1 8) (cbz 3 1) (lbl 1) (ret)" "")
+    (list "a64-hp-bump-pair-secret" "(mov-rr 1 27) (add-i 27 27 32) (stp-off 2 0 1 1) (ldr-x 3 1 16) (cbz 3 1) (lbl 1) (ret)"
+          "cbz on secret register x3")
+    (list "a64-sext61-fixnum-tag" (a64-tag-ovf 60) "")
+    (list "a64-sext62-tag-overflow" (a64-tag-ovf 61) "b.ne on secret NZCV flags")))
+
+;; AArch64 fixnum tagging overflow check (x1 * 8 via smulh / mul, b.ne on high != sign) of the secret x0 sign-extended
+;; from bit imms: a 61-bit field is in fixnum range, so the check is decided; a 62-bit field may overflow.
+(def- a64-tag-ovf ((imms i64)) -> str
+  (cat "(sbfm 1 0 0 " (str imms) ") (movz 11 8 0) (smulh 16 1 11) (mul 1 1 11) (cmp-r-asr63 16 1) (bcond \"ne\" 1) "
+       "(lbl 1) (ret)"))
 
 ;; Raw AArch64 MIR dumps checked with spec xfn_t:1 (x1 is the secret): (name dump-text expected-or-empty-for-PASS).
 (def- a64-raw-cases () -> (list (list str))
@@ -593,6 +665,107 @@
         (list "mut_aes_ct/mix-out:0x,1x,2x,3x" "secret branch")
         (list "mut_mldsa_ntt/decompose-ct:0x" "secret allocation length")))
 
+;; Struct-field audit fixture: the Ed25519 / X25519 field and point formulas over Field / EdPoint, ML-KEM over
+;; DecapsKey and ML-DSA over SignState, with test-only probes (decapsulation core, signing-kernel paths, one secret
+;; branch, one secret index and one public-field branch per struct) injected into module scope.
+(def- st-fixture ((repo str)) -> str (!fs-ro)
+  (cat (bundle repo (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_field25519.aln"
+                          "lib/crypto_scalar25519.aln"))
+       (inject (read-file (cat repo "/lib/crypto.aln")) "ed-add-probe ed-double-probe ed-branch-probe ed-index-probe ed-pub-probe" (st-ed-probe)) "\n"
+       (bundle repo (list "lib/crypto_sha3.aln" "lib/crypto_mlkem_ntt.aln"))
+       (inject (read-file (cat repo "/lib/crypto_mlkem.aln")) "dk-core-probe dk-branch-probe dk-index-probe dk-pub-probe"
+               (st-kem-probe)) "\n"
+       (bundle repo (list "lib/crypto_mldsa_ntt.aln"))
+       (inject (read-file (cat repo "/lib/crypto_mldsa.aln")) "dsa-state-probe dsa-branch-probe dsa-index-probe dsa-pub-probe"
+               (st-dsa-probe)) "\n"
+       "(import crypto :as c)\n(import crypto_field25519 :as f)\n(import crypto_mlkem :as kem)\n"
+       "(import crypto_mldsa :as dsa)\n"
+       "(def xa-cli-main () !io\n"
+       "  (let ((k \"0123456789abcdef0123456789abcdef\"))\n"
+       "    (progn (print (c/ed25519-verify k k (cat k k))) (print (kem/mlkem768-decaps k k)) (print (dsa/mldsa-sign 65 k k k k))\n"
+       "           (print (f/fp-to-bytes (f/fp-inv (f/fp-mul (f/fp-load k) (f/fp-add (f/fp-load k)\n"
+       "             (f/fp-sub (f/fp-load k) (f/fp-square (f/fp-select (f/fp-load k) (f/fp-load k) 1)))))))) 0)))\n"))
+
+;; EdPoint probes: the RFC 8032 extended-coordinate addition and doubling (a = -1) over the library Field arithmetic
+;; (the shipped Ed25519 code now runs on flat limbs, so the boxed point lives only here), a branch on a secret limb,
+;; a table index by a secret limb, and a branch on a limb the spec declares public (its other limbs stay secret).
+(def- st-ed-probe () -> str
+  (cat "  (struct EdPoint (x Field) (y Field) (z Field) (t Field))\n"
+       "  (def ed-add-probe ((p1 EdPoint) (p2 EdPoint)) -> EdPoint\n"
+       "    (let* ((x1 (edpoint-x p1)) (y1 (edpoint-y p1)) (z1 (edpoint-z p1)) (t1 (edpoint-t p1))\n"
+       "           (x2 (edpoint-x p2)) (y2 (edpoint-y p2)) (z2 (edpoint-z p2)) (t2 (edpoint-t p2))\n"
+       "           (a (fp-mul (fp-sub y1 x1) (fp-sub y2 x2))) (b (fp-mul (fp-add y1 x1) (fp-add y2 x2)))\n"
+       "           (c (fp-mul (ed-d2) (fp-mul t1 t2))) (zz (fp-mul z1 z2)) (dd (fp-add zz zz))\n"
+       "           (e (fp-sub b a)) (f (fp-sub dd c)) (g (fp-add dd c)) (hv (fp-add b a)))\n"
+       "      (make-edpoint (fp-mul e f) (fp-mul g hv) (fp-mul f g) (fp-mul e hv))))\n"
+       "  (def ed-double-probe ((p EdPoint)) -> EdPoint\n"
+       "    (let* ((x (edpoint-x p)) (y (edpoint-y p)) (z (edpoint-z p))\n"
+       "           (a (fp-square x)) (b (fp-square y)) (z2 (fp-square z)) (c (fp-add z2 z2)) (d (fp-sub (fp-small 0) a))\n"
+       "           (e (fp-sub (fp-sub (fp-square (fp-add x y)) a) b)) (g (fp-add d b)) (f (fp-sub g c)) (h (fp-sub d b)))\n"
+       "      (make-edpoint (fp-mul e f) (fp-mul g h) (fp-mul f g) (fp-mul e h))))\n"
+       "  (def ed-branch-probe ((p EdPoint)) -> i64 (if (fx= (field-v0 (edpoint-x p)) 0) 1 2))\n"
+       "  (def ed-index-probe ((p EdPoint)) -> i64 (byte \"0123456789abcdef\" (fxand (field-v1 (edpoint-y p)) 15)))\n"
+       "  (def ed-pub-probe ((p EdPoint)) -> i64\n"
+       "    (if (fx= (field-v0 (edpoint-z p)) 1) (fxxor 3 (field-v1 (edpoint-x p))) (fxxor 5 (field-v2 (edpoint-x p)))))\n"))
+
+;; DecapsKey probes: the decapsulation core (K-PKE decryption with the secret s-hat under the Params selected by the
+;; public rank, G(m' || H(ek)), J(z || c) and the FO implicit-rejection select against a secret re-encryption),
+;; a branch on and an index by the secret z, and a branch on the public H(ek).
+(def- st-kem-probe () -> str
+  (cat "  (def dk-core-probe ((dkey DecapsKey) (ct str) (ct2 str)) -> str\n"
+       "    (let* ((ekey (decapskey-ekey dkey))\n"
+       "           (m2 (pke-decrypt-s (decapskey-s dkey) ct (params-of (encapskey-k ekey))))\n"
+       "           (kr (sha3/sha3-512 (cat m2 (encapskey-h ekey))))\n"
+       "           (kbar (sha3/shake256 (cat (decapskey-z dkey) ct) 32)))\n"
+       "      (ct-select-bytes (ct-diff-mask ct ct2) kbar (sub kr 0 32))))\n"
+       "  (def dk-branch-probe ((dkey DecapsKey)) -> i64 (if (fx= (byte (decapskey-z dkey) 0) 0) 1 2))\n"
+       "  (def dk-index-probe ((dkey DecapsKey)) -> i64\n"
+       "    (byte (encapskey-h (decapskey-ekey dkey)) (fxand (byte (decapskey-z dkey) 0) 31)))\n"
+       "  (def dk-pub-probe ((dkey DecapsKey)) -> i64\n"
+       "    (if (fx= (byte (encapskey-h (decapskey-ekey dkey)) 0) 0) (byte (decapskey-z dkey) 1) (byte (decapskey-z dkey) 2)))\n"))
+
+;; SignState probes: the high-part extraction, hint generation and combined reject mask over the secret s1 / s2 / t0
+;; fields under the Params constants, a branch on and an index by a secret field, and a branch on the public A.
+(def- st-dsa-probe () -> str
+  (cat "  (def dsa-state-probe ((st SignState)) -> i64\n"
+       "    (let* ((p (signstate-p st)) (kn (fxshl (params-k p) 8)) (g (params-gamma2 p)) (b (params-beta p))\n"
+       "           ((hw i64-vec) (w-high (i64-vec-make (fx+ kn 1) 0) (signstate-s2 st) 0 kn g))\n"
+       "           ((hv i64-vec) (hints (i64-vec-make (fx+ kn 1) 0) (signstate-s2 st) (signstate-t0 st) 0 kn g (fx- g b)\n"
+       "                                (params-omega p) 0 0)))\n"
+       "      (fxxor (fxxor (at hv kn) (at hw 3))\n"
+       "             (n/reject-mask (signstate-s1 st) hw (signstate-t0 st) hv (params-gamma1 p) g b (params-omega p)))))\n"
+       "  (def dsa-branch-probe ((st SignState)) -> i64 (if (fx> (at (signstate-s1 st) 0) 0) 1 2))\n"
+       "  (def dsa-index-probe ((st SignState)) -> i64 (at (signstate-a st) (fxand (at (signstate-t0 st) 0) 255)))\n"
+       "  (def dsa-pub-probe ((st SignState)) -> i64\n"
+       "    (if (fx> (at (signstate-a st) 0) 0) (at (signstate-s2 st) 1) (at (signstate-s2 st) 2)))\n"))
+
+;; Struct parameter specs of the fixture: a Field is a raw i64 struct of five secret limbs, an EdPoint a boxed struct
+;; of four Fields, a DecapsKey (ekey (k = 3, public ek, t-hat, A-hat, H(ek)), secret s-hat, secret z) and an ML-DSA-65
+;; SignState (Params constants, public A, secret s1 / s2 / t0, mu and rho).
+(def- st-fe () -> str "r[xxxxx]")
+(def- st-pt () -> str (cat "[" (st-fe) (st-fe) (st-fe) (st-fe) "]"))
+(def- st-dk () -> str "0[[3SVVS]ns]")
+(def- st-ss () -> str "0[[6.5.4.49.196.524288.261888.55.48.4.20.4]Vnnnss]")
+
+;; Struct-field code that must PASS both levels on both targets.
+(def- st-pass-specs () -> (list str)
+  (let ((fe (st-fe)) (pt (st-pt)))
+    (list (cat "crypto_field25519/fp-add:0" fe ",1" fe) (cat "crypto_field25519/fp-sub:0" fe ",1" fe)
+          (cat "crypto_field25519/fp-mul:0" fe ",1" fe) (cat "crypto_field25519/fp-square:0" fe)
+          (cat "crypto_field25519/fp-select:0" fe ",1" fe ",2x") (cat "crypto_field25519/fp-inv:0" fe)
+          (cat "crypto_field25519/fp-to-bytes:0" fe) (cat "ed-add-probe:0" pt ",1" pt)
+          (cat "ed-double-probe:0" pt) "ed-pub-probe:0[r[xxxxx]r[xxxxx]r[pxxxx]r[xxxxx]]"
+          "crypto_mlkem/pke-decrypt-s:0n,2r[3.2.10.4]" (cat "dk-core-probe:" (st-dk) ",2s") (cat "dk-pub-probe:" (st-dk))
+          (cat "dsa-state-probe:" (st-ss)) (cat "dsa-pub-probe:" (st-ss)))))
+
+;; Struct-field leaks that must FAIL on both targets (a secret branch and a secret index per struct), plus a SignState
+;; spec that declares its Params as a raw struct: every shape check then traps, which fails closed.
+(def- st-findings () -> (list (list str))
+  (list (list (cat "ed-branch-probe:0" (st-pt)) "secret branch") (list (cat "ed-index-probe:0" (st-pt)) "secret index")
+        (list (cat "dk-branch-probe:" (st-dk)) "secret branch") (list (cat "dk-index-probe:" (st-dk)) "secret index")
+        (list (cat "dsa-branch-probe:" (st-ss)) "secret branch") (list (cat "dsa-index-probe:" (st-ss)) "secret index")
+        (list "dsa-state-probe:0[r[6.5.4.49.196.524288.261888.55.48.4.20.4]Vnnnss]" "never returns under the struct parameter spec")))
+
 ;; Live audit of one bundled fixture on one target: every pass spec PASSes and every finding FAILs with its needle,
 ;; at -O1 and -O2: (pair fails count).
 (def- check-audit ((ivf str) (comp str) (path str) (src str) (pass (list str)) (finds (list (list str))) (a64-p bool))
@@ -619,7 +792,8 @@
     (list (check-audit ivf comp (cat dir "/ct_pq.aln") (pq-fixture repo) (pq-pass-specs) (pq-findings) a64-p)
           (check-audit ivf comp (cat dir "/ct_x509.aln") (x509-fixture repo) (x509-pass-specs) nil a64-p)
           (check-audit ivf comp (cat dir "/ct_cov.aln") (cov-fixture repo) (cov-pass-specs) nil a64-p)
-          (check-audit ivf comp (cat dir "/ct_mut.aln") (mut-fixture repo) nil (mut-findings) a64-p))
+          (check-audit ivf comp (cat dir "/ct_mut.aln") (mut-fixture repo) nil (mut-findings) a64-p)
+          (check-audit ivf comp (cat dir "/ct_struct.aln") (st-fixture repo) (st-pass-specs) (st-findings) a64-p))
     nil 0))
 
 ;; Report block of spec at optimization tag ("O1", "O2" or "dump") in the verifier output: the header line and
@@ -690,7 +864,7 @@
 (def- fold-specs ((out str) (specs (list str)) (tag str) (fails (list str))) -> (list str)
   (if (null specs) fails (fold-specs out (cdr specs) tag (want-pass out tag (car specs) (car specs) fails))))
 
-;; Negative source checks at -O1 and -O2 on one target: (pair fails count).
+;; Negative source checks (plus one sub-of-digest PASS control) at -O1 and -O2 on one target: (pair fails count).
 (def- check-neg ((ivf str) (comp str) (dir str) (a64-p bool)) -> (pair (list str) i64) (!fs !exec)
   (let* ((path (cat dir "/ct_neg.aln"))
          (_w (write-file path (neg-fixture)))
@@ -699,13 +873,17 @@
                       (list "leak-len:0" "secret capacity") (list "leak-alias:0" "secret table lookup")
                       (list "leak-early-eq:0s,1s" "secret branch") (list "leak-arg7:7" "secret branch")
                       (list "leak-arg9:9" "secret branch")
-                      (list "leak-vlist:0x" "secret list content passed to rt_b_i64_vec_from_list")))
-         (r (run-verify ivf (ct-args (map-firsts cases) (arch-args a64-p (list "--compiler" comp "--file" path "--ct-declassify" "leak-early-eq")))))
+                      (list "leak-vlist:0x" "secret list content passed to rt_b_i64_vec_from_list")
+                      (list "leak-sub1:0s" "possible 1-byte result") (list "leak-sub-clamp:0s" "possible 1-byte result")
+                      (list "leak-sub-digest:0s" "possible 1-byte result")))
+         (pass (list "ok-sub-digest:0s"))
+         (r (run-verify ivf (ct-args (append pass (map-firsts cases))
+                                     (arch-args a64-p (list "--compiler" comp "--file" path "--ct-declassify" "leak-early-eq")))))
          (out (car r))
          (tg (arch-tags a64-p))
          (f0 (if (fx= (cdr r) 1) nil (list (cat "negative fixture (" (car tg) "): expected exit 1, got " (str (cdr r))))))
-         (f1 (fold-neg out cases (car tg) (fold-neg out cases (nth 1 tg) f0))))
-    (cons f1 (fx+ 1 (fx* 2 (len cases))))))
+         (f1 (fold-neg out cases (car tg) (fold-neg out cases (nth 1 tg) (fold-specs out pass (car tg) (fold-specs out pass (nth 1 tg) f0))))))
+    (cons f1 (fx+ 1 (fx* 2 (fx+ (len pass) (len cases)))))))
 
 ;; First elements of a list of lists.
 (def- map-firsts ((xs (list (list str)))) -> (list str)
@@ -772,8 +950,16 @@
               (cli-chk (and (fx= (cdr r2) 1) (str-has (car r2) "no AIR-L")) "--ct-level a on a MIR-only dump fails closed")
               (cli-chk (and (fx= (cdr r3) 1) (str-has (car r3) "neither AIR-L nor MIR")) "empty dump fails closed")
               (cli-chk (and (fx= (cdr r4) 0) (str-has (car r4) "levelA=pass")) "--ct-level a on an AIR-only dump passes")
-              (cli-chk (and (fx= (cdr r5) 0) (str-has (car r5) "levelB=pass")) "--ct-level b on a MIR-only dump passes"))))
-    (cons f 5)))
+              (cli-chk (and (fx= (cdr r5) 0) (str-has (car r5) "levelB=pass")) "--ct-level b on a MIR-only dump passes")
+              (cli-chk (bad-spec-p ivf pa "f:0[pq]") "bad struct field kind is rejected")
+              (cli-chk (bad-spec-p ivf pa "f:0[p") "unterminated struct spec is rejected")
+              (cli-chk (bad-spec-p ivf pa "f:0r[s]") "pointer field in a raw struct is rejected"))))
+    (cons f 8)))
+
+;; True when the verifier rejects the malformed struct parameter spec on the AIR-L dump at pa (exit 1).
+(def- bad-spec-p ((ivf str) (pa str) (spec str)) -> bool !exec
+  (let ((r (run-verify ivf (list "--air-file" pa "--ct-check" spec))))
+    (and (fx= (cdr r) 1) (str-has (car r) "invalid secret parameter index list"))))
 
 ;; Add label to fails unless ok.
 (def- cli-chk ((ok bool) (label str) (fails (list str))) -> (list str)

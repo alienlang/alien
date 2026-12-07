@@ -467,10 +467,10 @@ pub fn xca_ubfx(a: Val, w: i64) -> Val {
 }
 
 /// Signed bitfield extract: sxtb/sxth/sxtw (immr = 0) keep the low imms+1 known bits; the result of a field no wider
-/// than 60 bits is a fixnum.
+/// than 61 bits is a fixnum (a signed 61-bit field spans exactly the fixnum range).
 pub fn xca_sext(a: Val, immr: i64, imms: i64) -> Val {
     let w = al_wrap((al_wrap((imms - immr)) + 1));
-    let fx = ((imms >= immr) && (w <= 60));
+    let fx = ((imms >= immr) && (w <= 61));
     if (immr == 0) {
         let m = (if (w >= 16) { 65535 } else { al_wrap((al_wrap((1 << (w & 63))) - 1)) });
         xca_keep_rs(xct_mk(xct_s(a), (xct_kz(a) & m), (xct_ko(a) & m), None, fx, None, None), a)
@@ -565,6 +565,9 @@ pub fn xca_step_mov(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     let s = nth(2, ins);
     if (d == 31) {
         (c, xcb_set(st, 31, xcb_reg(st, s)), 0, None)
+    } else if ((s == 27) && al_truthy(&(xct_hp_reg_p(xcb_reg(st, 27))))) {
+        let (c2, av) = xct_hp_copy(c, idx);
+        (c2, xcb_set_vn(st, d, av, xcb_fresh(idx)), 0, None)
     } else {
         (c, xcb_set_vn(st, d, xcb_reg(st, s), xcb_vn(st, s)), 0, None)
     }
