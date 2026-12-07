@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 24 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 25 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_amir_cat_segs/2, xav_amir_catch_enter_seq/3, xav_amir_catch_exit_seq/0, xav_amir_catch_ret_tail_seq/1, xav_amir_catch_arena_seq/0]).
 
@@ -5981,6 +5981,391 @@ xav_air_neg_group_19() ->
             [19, 5],
             [21]
         )
+    ].
+
+%% Negative MIR tests 966..977 (W8-7): a static closure record (`xclo_*`, 40 bytes, no captured slot) never reaches a
+%% closure body that reads its captured values from r10: not through its own code word, a closure dispatcher or another
+%% function, not as the environment of a direct, rt_tail_guard or back-edge transfer (spilled to the frame or merged by
+%% cmov included), and a same-unit static record names a function the dump defines (xav-sclo-err).
+% local
+% -spec xav_air_neg_group_46() -> list().
+xav_air_neg_group_46() ->
+    [
+        ["air-mir-neg-w87-sclo-codeword-call" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_w87c_1",
+                    0,
+                    80,
+                    true,
+                    [
+                        [0, "xfn_w87c_1"],
+                        [15, 7, "xclo_lam_t_8701"],
+                        [11, 7, 4],
+                        [14, 11, 7, -4],
+                        [13, 11, 7],
+                        [5, "ne", ".Lw87x"],
+                        [1, 10, 7],
+                        [2, 11, 10, 4],
+                        [60, 11],
+                        [0, ".Lw87x"],
+                        [21]
+                    ]
+                ],
+                ["xfn_lam_8701", 0, 80, true, [[0, "xfn_lam_8701"], [2, 0, 10, 36], [21]]]
+            ]
+        ]],
+        ["air-mir-neg-w87-sclo-callclo" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_w87c_2",
+                    0,
+                    80,
+                    true,
+                    [
+                        [0, "xfn_w87c_2"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [12, 4, 8],
+                        [15, 7, "xclo_lam_f3_8702"],
+                        [11, 7, 4],
+                        [4, 6, 0],
+                        [4, 2, 0],
+                        [9, "rt_call_clo"],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ],
+                ["xfn_lam_8702", 0, 80, true, [[0, "xfn_lam_8702"], [2, 0, 10, 36], [21]]]
+            ]
+        ]],
+        ["air-mir-neg-w87-sclo-pass-value" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_w87c_3",
+                    0,
+                    80,
+                    true,
+                    [[0, "xfn_w87c_3"], [15, 7, "xclo_lam_t_8703"], [11, 7, 4], [7, "xfn_w87c_3b"]]
+                ],
+                [
+                    "xfn_w87c_3b",
+                    0,
+                    80,
+                    true,
+                    [
+                        [0, "xfn_w87c_3b"],
+                        [14, 11, 7, -4],
+                        [13, 11, 7],
+                        [5, "ne", ".Lw87x"],
+                        [1, 10, 7],
+                        [2, 11, 10, 4],
+                        [60, 11],
+                        [0, ".Lw87x"],
+                        [21]
+                    ]
+                ],
+                ["xfn_lam_8703", 0, 80, true, [[0, "xfn_lam_8703"], [2, 0, 10, 36], [21]]]
+            ]
+        ]],
+        ["air-mir-neg-w87-sclo-direct-env" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_w87c_4",
+                    0,
+                    80,
+                    true,
+                    [
+                        [0, "xfn_w87c_4"],
+                        [15, 10, "xclo_w87c_4"],
+                        [11, 10, 4],
+                        [14, 11, 10, -4],
+                        [13, 11, 7],
+                        [5, "ne", ".Lw87x"],
+                        [7, "xfn_lam_8704"],
+                        [0, ".Lw87x"],
+                        [21]
+                    ]
+                ],
+                ["xfn_lam_8704", 0, 80, true, [[0, "xfn_lam_8704"], [2, 0, 10, 36], [21]]]
+            ]
+        ]],
+        ["air-mir-neg-w87-sclo-back-edge" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_w87c_5",
+                    0,
+                    80,
+                    true,
+                    [
+                        [0, "xfn_w87c_5"],
+                        [14, 11, 7, -4],
+                        [13, 11, 7],
+                        [5, "ne", ".Lw87x"],
+                        [1, 10, 7],
+                        [7, "xfn_lam_8705"],
+                        [0, ".Lw87x"],
+                        [21]
+                    ]
+                ],
+                [
+                    "xfn_lam_8705",
+                    0,
+                    80,
+                    true,
+                    [
+                        [0, "xfn_lam_8705"],
+                        [2, 0, 10, 36],
+                        [10, 0, 0],
+                        [5, "e", ".Lw87q"],
+                        [15, 10, "xclo_w87c_5"],
+                        [11, 10, 4],
+                        [14, 11, 10, -4],
+                        [13, 11, 7],
+                        [5, "ne", ".Lw87q"],
+                        [7, "xfn_lam_8705"],
+                        [0, ".Lw87q"],
+                        [21]
+                    ]
+                ]
+            ]
+        ]],
+        ["air-mir-neg-w87-sclo-tailguard-entry" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_w87c_6",
+                    0,
+                    80,
+                    true,
+                    [
+                        [0, "xfn_w87c_6"],
+                        [15, 10, "xclo_w87c_6"],
+                        [11, 10, 4],
+                        [14, 11, 10, -4],
+                        [13, 11, 7],
+                        [5, "ne", ".Lw87x"],
+                        [15, 11, "xfn_lam_8706"],
+                        [4, 0, 1],
+                        [7, "rt_tail_guard"],
+                        [0, ".Lw87x"],
+                        [21]
+                    ]
+                ],
+                ["xfn_lam_8706", 0, 80, true, [[0, "xfn_lam_8706"], [2, 0, 10, 36], [21]]]
+            ]
+        ]],
+        ["air-mir-neg-w87-sclo-spill-env" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_w87c_7",
+                    1,
+                    80,
+                    true,
+                    [
+                        [0, "xfn_w87c_7"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 1],
+                        [12, 4, 8],
+                        [15, 7, "xclo_w87c_7"],
+                        [11, 7, 4],
+                        [3, 5, -16, 7],
+                        [2, 10, 5, -16],
+                        [14, 11, 10, -4],
+                        [13, 11, 7],
+                        [5, "ne", ".Lw87x"],
+                        [9, "xfn_lam_8707"],
+                        [0, ".Lw87x"],
+                        [142, 5, -16, 7],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ],
+                ["xfn_lam_8707", 0, 80, true, [[0, "xfn_lam_8707"], [2, 0, 10, 36], [21]]]
+            ]
+        ]],
+        ["air-mir-neg-w87-sclo-cmov-env" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_w87c_8",
+                    0,
+                    80,
+                    true,
+                    [
+                        [0, "xfn_w87c_8"],
+                        [15, 6, "xclo_w87c_8"],
+                        [11, 6, 4],
+                        [10, 1, 0],
+                        [76, "e", 7, 6],
+                        [14, 11, 7, -4],
+                        [13, 11, 7],
+                        [5, "ne", ".Lw87x"],
+                        [1, 10, 7],
+                        [7, "xfn_lam_8708"],
+                        [0, ".Lw87x"],
+                        [21]
+                    ]
+                ],
+                ["xfn_lam_8708", 0, 80, true, [[0, "xfn_lam_8708"], [2, 0, 10, 36], [21]]]
+            ]
+        ]],
+        xav_amir_neg(
+            "air-mir-neg-w87-sclo-undefined",
+            "xfn_w87c_9",
+            0,
+            true,
+            [0, "xfn_w87c_9"],
+            [15, 7, "xclo_lam_t_8709"],
+            [11, 7, 4],
+            [14, 11, 7, -4],
+            [13, 11, 7],
+            [5, "ne", ".Lw87x"],
+            [1, 10, 7],
+            [2, 11, 10, 4],
+            [60, 11],
+            [0, ".Lw87x"],
+            [21]
+        ),
+        ["air-mir-neg-w87-sclo-toplevel-reader" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_w87c_10",
+                    0,
+                    80,
+                    true,
+                    [
+                        [0, "xfn_w87c_10"],
+                        [15, 7, "xclo_w87c_10r"],
+                        [11, 7, 4],
+                        [14, 11, 7, -4],
+                        [13, 11, 7],
+                        [5, "ne", ".Lw87x"],
+                        [1, 10, 7],
+                        [2, 11, 10, 4],
+                        [60, 11],
+                        [0, ".Lw87x"],
+                        [21]
+                    ]
+                ],
+                ["xfn_w87c_10r", 0, 80, true, [[0, "xfn_w87c_10r"], [2, 0, 10, 36], [21]]],
+                [
+                    "xfn_w87c_10p",
+                    0,
+                    80,
+                    true,
+                    [
+                        [0, "xfn_w87c_10p"],
+                        [14, 11, 7, -4],
+                        [13, 11, 7],
+                        [5, "ne", ".Lw87y"],
+                        [1, 10, 7],
+                        [7, "xfn_w87c_10r"],
+                        [0, ".Lw87y"],
+                        [21]
+                    ]
+                ]
+            ]
+        ]],
+        ["air-mir-neg-w87-sclo-objpfx-lambda" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_w87c_11",
+                    0,
+                    80,
+                    true,
+                    [[0, "xfn_w87c_11"], [15, 7, "o5a1_xclo_lam_f2_8711"], [11, 7, 4], [7, "xfn_w87c_3b"]]
+                ],
+                [
+                    "xfn_w87c_3b",
+                    0,
+                    80,
+                    true,
+                    [
+                        [0, "xfn_w87c_3b"],
+                        [14, 11, 7, -4],
+                        [13, 11, 7],
+                        [5, "ne", ".Lw87x"],
+                        [1, 10, 7],
+                        [2, 11, 10, 4],
+                        [60, 11],
+                        [0, ".Lw87x"],
+                        [21]
+                    ]
+                ]
+            ]
+        ]],
+        ["air-mir-neg-w87-sclo-forwarding-reader" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_w87c_12",
+                    0,
+                    80,
+                    true,
+                    [
+                        [0, "xfn_w87c_12"],
+                        [15, 7, "xclo_lam_t_8712"],
+                        [11, 7, 4],
+                        [14, 11, 7, -4],
+                        [13, 11, 7],
+                        [5, "ne", ".Lw87x"],
+                        [1, 10, 7],
+                        [2, 11, 10, 4],
+                        [60, 11],
+                        [0, ".Lw87x"],
+                        [21]
+                    ]
+                ],
+                ["xfn_lam_8712", 0, 80, true, [[0, "xfn_lam_8712"], [7, "xfn_lam_8713"]]],
+                ["xfn_lam_8713", 0, 80, true, [[0, "xfn_lam_8713"], [2, 0, 10, 36], [21]]]
+            ]
+        ]]
     ].
 
 %% Alien semantics helpers

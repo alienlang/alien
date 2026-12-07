@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 32 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 33 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1272,6 +1272,26 @@ function xavAirNegativeTestsR67Tc(): unknown {
     xavAmirNeg("air-mir-neg-r67-xmm-st115-tcb-fuel-reload", "xfn_n3r67_761", 2n, true, [0n, "xfn_n3r67_761"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [70n, 2n, 0n], [2n, 0n, 5n, 8n], [79n, 0n, 0n], [115n, 2n, 328n, 0n], [70n, 1n, 328n], [35n, 1n, 3n], [34n, 1n, 3n], [1n, 3n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirNeg("air-mir-neg-r67-xmm-st98-tcb-mvcnt-reload", "xfn_n3r67_762", 2n, true, [0n, "xfn_n3r67_762"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [70n, 2n, 0n], [2n, 0n, 5n, 8n], [79n, 0n, 0n], [98n, 2n, 216n, 0n], [70n, 1n, 216n], [35n, 1n, 3n], [34n, 1n, 3n], [1n, 3n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirNeg("air-mir-neg-r67-xmm-st151-tcb-mvcnt-reload", "xfn_n3r67_763", 2n, true, [0n, "xfn_n3r67_763"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [70n, 2n, 0n], [2n, 0n, 5n, 8n], [79n, 0n, 0n], [151n, 2n, 216n, 0n], [70n, 1n, 216n], [35n, 1n, 3n], [34n, 1n, 3n], [1n, 3n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n])
+  ];
+}
+
+/**
+ * Negative MIR tests 978..985 (W8-7): the mv-count twins of R65/R67 thread-context return-address round trips
+ * 738/739/747..750/760/761, whose fuel-slot fixtures W7-4's fuel integrity rule now refuses at the gs:[328] store
+ * (before the k59 taint is reached): a return address stored to the 'tcb or direct mv-count word gs:[216] through
+ * mov, lock xadd / xchg / cmpxchg or an XMM store reloads raw, so it never becomes a GC root.
+ */
+// local
+function xavAirNegativeTestsR67Tc216(): unknown {
+  return [
+    xavAmirNeg("air-mir-neg-w87-tcb-mvcnt-store-reload", "xfn_w87t_975", 2n, true, [0n, "xfn_w87t_975"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [70n, 2n, 0n], [2n, 0n, 5n, 8n], [3n, 2n, 216n, 0n], [2n, 1n, 2n, 216n], [35n, 1n, 3n], [34n, 1n, 3n], [1n, 3n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-w87-gs-mvcnt-store-tcb-reload", "xfn_w87t_976", 2n, true, [0n, "xfn_w87t_976"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [70n, 2n, 0n], [2n, 0n, 5n, 8n], [71n, 216n, 0n], [2n, 1n, 2n, 216n], [35n, 1n, 3n], [34n, 1n, 3n], [1n, 3n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-w87-tcb-mvcnt-xadd72-gs-reload", "xfn_w87t_977", 2n, true, [0n, "xfn_w87t_977"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [70n, 2n, 0n], [2n, 0n, 5n, 8n], [72n, 2n, 216n, 0n], [70n, 1n, 216n], [35n, 1n, 3n], [34n, 1n, 3n], [1n, 3n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-w87-tcb-mvcnt-xchg73-gs-reload", "xfn_w87t_978", 2n, true, [0n, "xfn_w87t_978"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [70n, 2n, 0n], [2n, 0n, 5n, 8n], [73n, 2n, 216n, 0n], [70n, 1n, 216n], [35n, 1n, 3n], [34n, 1n, 3n], [1n, 3n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-w87-tcb-mvcnt-cmpxchg74-gs-reload", "xfn_w87t_979", 2n, true, [0n, "xfn_w87t_979"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [70n, 2n, 0n], [2n, 1n, 5n, 8n], [4n, 0n, 0n], [74n, 2n, 216n, 1n], [70n, 1n, 216n], [35n, 1n, 3n], [34n, 1n, 3n], [1n, 3n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-w87-xmm-st96-tcb-mvcnt-reload", "xfn_w87t_980", 2n, true, [0n, "xfn_w87t_980"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [70n, 2n, 0n], [2n, 0n, 5n, 8n], [79n, 0n, 0n], [96n, 2n, 216n, 0n], [70n, 1n, 216n], [35n, 1n, 3n], [34n, 1n, 3n], [1n, 3n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-w87-xmm-st115-tcb-mvcnt-reload", "xfn_w87t_981", 2n, true, [0n, "xfn_w87t_981"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [70n, 2n, 0n], [2n, 0n, 5n, 8n], [79n, 0n, 0n], [115n, 2n, 216n, 0n], [70n, 1n, 216n], [35n, 1n, 3n], [34n, 1n, 3n], [1n, 3n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-w87-tcb-mvcnt-xmm95-movq", "xfn_w87t_982", 2n, true, [0n, "xfn_w87t_982"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [70n, 2n, 0n], [2n, 0n, 5n, 8n], [3n, 2n, 216n, 0n], [95n, 0n, 2n, 216n], [80n, 1n, 0n], [35n, 1n, 3n], [34n, 1n, 3n], [1n, 3n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n])
   ];
 }
 

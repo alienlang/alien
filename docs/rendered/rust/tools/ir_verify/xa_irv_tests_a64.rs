@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 42 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 46 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3250,7 +3250,7 @@ fn xav_a64_w6_pos_cases() -> Vec<Val> {
         vec![
             "a64-pos-w6-a7-static-clo",
             true,
-            xav_a64_w6_clo_call("xfn_w6p2", vec![vec![sym("adr-lbl-add"), 0, "xclo_w6", 4]])
+            xav_a64_w6_clo_call("xfn_w6p2", vec![vec![sym("adr-lbl-add"), 0, "xclo_w6p2", 4]])
         ],
         vec![
             "a64-pos-w6-a7-csel-nil",
@@ -4809,6 +4809,443 @@ fn xav_a64_w8_pos_cases() -> Vec<Val> {
     ]
 }
 
+/// Build a W8-7 AArch64 fixture: function `fname` running `pre` (which leaves a closure in x0), then the guarded closure
+/// call through x0's code word with x0 as the environment x9, plus the extra function entries `more`.
+// local
+fn xav_a64_w87_call(fname: String, pre: Vec<Val>, more: Vec<Val>) -> Vec<Val> {
+    vec![
+        sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        None,
+        None,
+        cons(
+            vec![
+                fname,
+                0,
+                32,
+                true,
+                append(
+                    vec![vec![sym("lbl"), fname], vec![sym("stp-pre"), 29, 30, 31, -2], vec![sym("mov-rr"), 29, 31]],
+                    append(
+                        pre,
+                        vec![
+                            vec![sym("and-bm"), 17, 0, 0, 2],
+                            vec![sym("cmp-i"), 17, 4],
+                            vec![sym("bcond"), "ne", ".Lx"],
+                            vec![sym("mov-rr"), 9, 0],
+                            vec![sym("ldur-x"), 16, 0, 4],
+                            vec![sym("blr"), 16],
+                            vec![sym("lbl"), ".Lx"],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    )
+                )
+            ],
+            more
+        )
+    ]
+}
+
+/// A one-instruction-body AArch64 closure body `fname` reading its first captured slot `[x9 + 36]`.
+// local
+fn xav_a64_w87_reader(fname: String) -> Vec<Val> {
+    vec![
+        fname,
+        0,
+        32,
+        true,
+        vec![vec![sym("lbl"), fname], vec![sym("ldur-x"), 0, 9, 36], vec![sym("ret")]]
+    ]
+}
+
+/// Negative W8-7 fixtures: a static closure record (40 bytes, no captured slot) never reaches a closure body that reads
+/// its captured values from x9 (its own code word, rt_call_clo, another function, a direct, rt_tail_guard or back-edge
+/// transfer, a frame spill), and a same-unit record (or, in Tier B, any record) names a function of the dump.
+// local
+fn xav_a64_neg_w87_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-neg-w87-sclo-codeword-call",
+            None,
+            xav_a64_w87_call("xfn_w87a1", vec![vec![sym("adr-lbl-add"), 0, "xclo_lam_t_8751", 4]], vec![xav_a64_w87_reader("xfn_lam_8751")]),
+            "xfn_w87a1: static closure record xclo_lam_t_8751 materialized for xfn_lam_8751, which reads x9"
+        ],
+        vec![
+            "a64-neg-w87-sclo-callclo",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w87a2",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_w87a2"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("adr-lbl-add"), 0, "xclo_lam_f4_8752", 4],
+                            vec![sym("movz"), 1, 0, 0],
+                            vec![sym("bl"), "rt_call_clo"],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    xav_a64_w87_reader("xfn_lam_8752")
+                ]
+            ],
+            "xfn_w87a2: static closure record xclo_lam_f4_8752 materialized for xfn_lam_8752, which reads x9"
+        ],
+        vec![
+            "a64-neg-w87-sclo-pass-value",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w87a3",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_w87a3"],
+                            vec![sym("adr-lbl-add"), 0, "xclo_lam_t_8753", 4],
+                            vec![sym("b"), "xfn_w87a3b"]
+                        ]
+                    ],
+                    nth(0, nth(4, xav_a64_w87_call("xfn_w87a3b", None, None))),
+                    xav_a64_w87_reader("xfn_lam_8753")
+                ]
+            ],
+            "xfn_w87a3: static closure record xclo_lam_t_8753 materialized for xfn_lam_8753, which reads x9"
+        ],
+        vec![
+            "a64-neg-w87-sclo-direct-env",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w87a4",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_w87a4"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("adr-lbl-add"), 0, "xclo_w87a4", 4],
+                            vec![sym("and-bm"), 17, 0, 0, 2],
+                            vec![sym("cmp-i"), 17, 4],
+                            vec![sym("bcond"), "ne", ".Lx"],
+                            vec![sym("mov-rr"), 9, 0],
+                            vec![sym("bl"), "xfn_lam_8754"],
+                            vec![sym("lbl"), ".Lx"],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    xav_a64_w87_reader("xfn_lam_8754")
+                ]
+            ],
+            "xfn_w87a4@8: function xfn_lam_8754 reads x9 as its closure environment but is entered with a static closure record in x9"
+        ],
+        vec![
+            "a64-neg-w87-sclo-tailguard-entry",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w87a5",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_w87a5"],
+                            vec![sym("adr-lbl-add"), 0, "xclo_w87a5", 4],
+                            vec![sym("and-bm"), 17, 0, 0, 2],
+                            vec![sym("cmp-i"), 17, 4],
+                            vec![sym("bcond"), "ne", ".Lx"],
+                            vec![sym("mov-rr"), 9, 0],
+                            vec![sym("adr-lbl"), 10, "xfn_lam_8755"],
+                            vec![sym("movz"), 11, 1, 0],
+                            vec![sym("b"), "rt_tail_guard"],
+                            vec![sym("lbl"), ".Lx"],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    xav_a64_w87_reader("xfn_lam_8755")
+                ]
+            ],
+            "xfn_w87a5@8: rt_tail_guard target x10 is not a verified closure code word or function entry"
+        ],
+        vec![
+            "a64-neg-w87-sclo-back-edge",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    nth(0, nth(4, xav_a64_w87_call("xfn_w87a6", None, None))),
+                    vec![
+                        "xfn_w87a6p",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_w87a6p"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("and-bm"), 17, 0, 0, 2],
+                            vec![sym("cmp-i"), 17, 4],
+                            vec![sym("bcond"), "ne", ".Ly"],
+                            vec![sym("mov-rr"), 9, 0],
+                            vec![sym("bl"), "xfn_lam_8756"],
+                            vec![sym("lbl"), ".Ly"],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    vec![
+                        "xfn_lam_8756",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_lam_8756"],
+                            vec![sym("ldur-x"), 0, 9, 36],
+                            vec![sym("cbz"), 0, ".Lq"],
+                            vec![sym("adr-lbl-add"), 9, "xclo_w87a6", 4],
+                            vec![sym("and-bm"), 17, 9, 0, 2],
+                            vec![sym("cmp-i"), 17, 4],
+                            vec![sym("bcond"), "ne", ".Lq"],
+                            vec![sym("b"), "xfn_lam_8756"],
+                            vec![sym("lbl"), ".Lq"],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "xfn_lam_8756@7: branch back to the entry of a function that reads x9 as its closure environment with an x9 that is not a guarded closure (or is a static closure record)"
+        ],
+        vec![
+            "a64-neg-w87-sclo-spill-env",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w87a7",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_w87a7"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("sub-i"), 31, 31, 16],
+                            vec![sym("adr-lbl-add"), 0, "xclo_w87a7", 4],
+                            vec![sym("stur-x"), 0, 29, -16],
+                            vec![sym("ldur-x"), 9, 29, -16],
+                            vec![sym("and-bm"), 17, 9, 0, 2],
+                            vec![sym("cmp-i"), 17, 4],
+                            vec![sym("bcond"), "ne", ".Lx"],
+                            vec![sym("bl"), "xfn_lam_8757"],
+                            vec![sym("lbl"), ".Lx"],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    xav_a64_w87_reader("xfn_lam_8757")
+                ]
+            ],
+            "xfn_w87a7@10: function xfn_lam_8757 reads x9 as its closure environment but is entered with a static closure record in x9"
+        ],
+        vec![
+            "a64-neg-w87-sclo-undefined",
+            None,
+            xav_a64_w87_call("xfn_w87a8", vec![vec![sym("adr-lbl-add"), 0, "xclo_lam_t_8758", 4]], None),
+            "xfn_w87a8: static closure record xclo_lam_t_8758 of a function this dump does not define"
+        ],
+        vec![
+            "a64-neg-w87-sclo-objpfx-lambda",
+            None,
+            xav_a64_dump("xfn_w87a9", vec![
+                vec![sym("lbl"), "xfn_w87a9"],
+                vec![sym("adr-lbl-add"), 0, "o5a1_xclo_lam_f2_8759", 4],
+                vec![sym("ret")]
+            ]),
+            "xfn_w87a9: static closure record o5a1_xclo_lam_f2_8759 of a function this dump does not define"
+        ],
+        vec![
+            "a64-neg-w87-sclo-toplevel-reader",
+            None,
+            xav_a64_w87_call("xfn_w87a10", vec![vec![sym("adr-lbl-add"), 0, "xclo_w87a10r", 4]], vec![
+                xav_a64_w87_reader("xfn_w87a10r"),
+                vec![
+                    "xfn_w87a10p",
+                    0,
+                    32,
+                    true,
+                    vec![
+                        vec![sym("lbl"), "xfn_w87a10p"],
+                        vec![sym("stp-pre"), 29, 30, 31, -2],
+                        vec![sym("mov-rr"), 29, 31],
+                        vec![sym("and-bm"), 17, 0, 0, 2],
+                        vec![sym("cmp-i"), 17, 4],
+                        vec![sym("bcond"), "ne", ".Ly"],
+                        vec![sym("mov-rr"), 9, 0],
+                        vec![sym("bl"), "xfn_w87a10r"],
+                        vec![sym("lbl"), ".Ly"],
+                        vec![sym("mov-rr"), 31, 29],
+                        vec![sym("ldp-post"), 29, 30, 31, 2],
+                        vec![sym("ret")]
+                    ]
+                ]
+            ]),
+            "xfn_w87a10: static closure record xclo_w87a10r materialized for xfn_w87a10r, which reads x9"
+        ],
+        vec![
+            "a64-neg-w87-sclo-forwarding-reader",
+            None,
+            xav_a64_w87_call("xfn_w87a11", vec![vec![sym("adr-lbl-add"), 0, "xclo_lam_t_8760", 4]], vec![
+                vec![
+                    "xfn_lam_8760",
+                    0,
+                    32,
+                    true,
+                    vec![vec![sym("lbl"), "xfn_lam_8760"], vec![sym("b"), "xfn_lam_8761"]]
+                ],
+                xav_a64_w87_reader("xfn_lam_8761")
+            ]),
+            "xfn_w87a11: static closure record xclo_lam_t_8760 materialized for xfn_lam_8760, which reads x9"
+        ],
+        vec![
+            "a64-neg-w87-sclo-cross-unit-tier-b",
+            true,
+            xav_a64_dump("xfn_w87a12", vec![
+                vec![sym("lbl"), "xfn_w87a12"],
+                vec![sym("adr-lbl-add"), 0, "xclo:w87ext", 4],
+                vec![sym("ret")]
+            ]),
+            "xfn_w87a12: static closure record xclo:w87ext of a function this dump does not define"
+        ]
+    ]
+}
+
+/// Positive W8-7 fixtures: static closure records of functions that never read x9 (called through their code word,
+/// handed to rt_call_clo), a capturing lambda reached only through its heap closure, and (Tier A only) the exported
+/// record of another unit.
+// local
+fn xav_a64_w87_pos_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-pos-w87-sclo-codeword-call",
+            true,
+            xav_a64_w87_call("xfn_w87ap1", vec![vec![sym("adr-lbl-add"), 0, "xclo_lam_t_8771", 4]], vec![
+                vec![
+                    "xfn_lam_8771",
+                    0,
+                    32,
+                    true,
+                    vec![vec![sym("lbl"), "xfn_lam_8771"], vec![sym("movz"), 0, 7, 0], vec![sym("ret")]]
+                ]
+            ])
+        ],
+        vec![
+            "a64-pos-w87-sclo-callclo",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w87ap2",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_w87ap2"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("adr-lbl-add"), 0, "xclo_lam_f4_8772", 4],
+                            vec![sym("movz"), 1, 0, 0],
+                            vec![sym("bl"), "rt_call_clo"],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    vec![
+                        "xfn_lam_8772",
+                        0,
+                        32,
+                        true,
+                        vec![vec![sym("lbl"), "xfn_lam_8772"], vec![sym("movz"), 0, 8, 0], vec![sym("ret")]]
+                    ]
+                ]
+            ]
+        ],
+        vec![
+            "a64-pos-w87-sclo-heap-capturing-sibling",
+            true,
+            xav_a64_w87_call("xfn_w87ap3", vec![
+                vec![sym("adr-lbl"), 0, "xfn_lam_8773"],
+                vec![sym("movz"), 1, 8, 0],
+                vec![sym("movz"), 2, 8, 0],
+                vec![sym("movz"), 3, 7, 0],
+                vec![sym("bl"), "rt_alloc_clo"],
+                vec![sym("adr-lbl-add"), 1, "xclo_lam_t_8774", 4]
+            ], vec![
+                xav_a64_w87_reader("xfn_lam_8773"),
+                vec![
+                    "xfn_lam_8774",
+                    0,
+                    32,
+                    true,
+                    vec![vec![sym("lbl"), "xfn_lam_8774"], vec![sym("movz"), 0, 7, 0], vec![sym("ret")]]
+                ]
+            ])
+        ],
+        vec![
+            "a64-pos-w87-sclo-cross-unit-export",
+            None,
+            xav_a64_dump("xfn_w87ap4", vec![
+                vec![sym("lbl"), "xfn_w87ap4"],
+                vec![sym("adr-lbl-add"), 0, "xclo:w87ext", 4],
+                vec![sym("ret")]
+            ])
+        ]
+    ]
+}
+
 /// Run all synthetic positive AArch64 fixtures under Tier A (and Tier B where marked).
 // local
 fn xav_a64_run_pos_loop(cases: Vec<Val>, rt_a: Vec<Val>, rt_b: Vec<Val>, cnt: i64) -> (bool, i64, Option<String>) {
@@ -5181,7 +5618,10 @@ pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: V
                                                             xav_a64_neg_vec_cases(),
                                                             append(
                                                                 xav_a64_neg_w7_fuel_cases(),
-                                                                append(xav_a64_neg_w7_env_cases(), append(xav_a64_neg_w8_cases(), xav_a64_neg_w8r2_cases()))
+                                                                append(
+                                                                    xav_a64_neg_w7_env_cases(),
+                                                                    append(xav_a64_neg_w8_cases(), append(xav_a64_neg_w8r2_cases(), xav_a64_neg_w87_cases()))
+                                                                )
                                                             )
                                                         )
                                                     )
@@ -5201,7 +5641,10 @@ pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: V
         xav_a64_pos_cases(),
         append(
             xav_a64_b4_pos_cases(),
-            append(xav_a64_w6_pos_cases(), append(xav_a64_w7_fuel_pos_cases(), xav_a64_w8_pos_cases()))
+            append(
+                xav_a64_w6_pos_cases(),
+                append(xav_a64_w7_fuel_pos_cases(), append(xav_a64_w8_pos_cases(), xav_a64_w87_pos_cases()))
+            )
         )
     ));
     let (okp, np, errp) = xav_a64_run_pos_loop(poss, rt_a, rt_b, 0);

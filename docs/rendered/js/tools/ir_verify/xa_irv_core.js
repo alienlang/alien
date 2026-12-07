@@ -2791,11 +2791,12 @@ function xavInstNeedsCfiP(ins, op) {
 /**
  * Single-pass CFG builder: builds flat block-range vector `(cons start end)`, block count, `l2b`, label list, packed
  * need bits (bit 0 = `need-ubnd`, bit 1 = `need-ptr60`, bit 2 = the static CFI sink flag `need-cfi`,
- * xav-inst-needs-cfi-p) and the user function entries whose exact address a lea-rip takes (`erefs`), without
- * intermediate `bstarts`/`l2i`/`i2b` sorting.
+ * xav-inst-needs-cfi-p), the user function entries whose exact address a lea-rip takes (`erefs`) and the
+ * `(idx . lbl)` static closure records it takes (`crefs`, xav-sclo-roots), without intermediate
+ * `bstarts`/`l2i`/`i2b` sorting.
  */
-/** @param {readonly unknown[]} insts @param {bigint} idx @param {bigint} curStart @param {bigint} nb @param {boolean} prevTerm @param {readonly unknown[]} bacc @param {XaiStrIntMap} l2b @param {readonly unknown[]} llist @param {bigint} nfBits @param {readonly unknown[]} erefs @returns {readonly unknown[]} */
-function xavIndexFnLoop(insts, idx, curStart, nb, prevTerm, bacc, l2b, llist, nfBits, erefs) {
+/** @param {readonly unknown[]} insts @param {bigint} idx @param {bigint} curStart @param {bigint} nb @param {boolean} prevTerm @param {readonly unknown[]} bacc @param {XaiStrIntMap} l2b @param {readonly unknown[]} llist @param {bigint} nfBits @param {readonly unknown[]} erefs @param {readonly unknown[]} crefs @returns {readonly unknown[]} */
+function xavIndexFnLoop(insts, idx, curStart, nb, prevTerm, bacc, l2b, llist, nfBits, erefs, crefs) {
   if ((insts === null)) {
     const hasTail = al_bool((curStart < idx));
     const bacc2 = (al_truthy(hasTail) ? cons(cons(curStart, idx), bacc) : bacc);
@@ -2809,7 +2810,8 @@ function xavIndexFnLoop(insts, idx, curStart, nb, prevTerm, bacc, l2b, llist, nf
       al_bool((!((nfBits & 1n) === 0n))),
       al_bool((!((nfBits & 2n) === 0n))),
       al_bool((!((nfBits & 4n) === 0n))),
-      erefs
+      erefs,
+      crefs
     ];
   } else {
     const ins = head(insts);
@@ -2825,28 +2827,33 @@ function xavIndexFnLoop(insts, idx, curStart, nb, prevTerm, bacc, l2b, llist, nf
     const nf1 = ((((nfBits & 1n) === 0n) && al_truthy(xavInstNeedsUbndP(ins, op))) ? (nfBits | 1n) : nfBits);
     const nf2 = ((((nf1 & 2n) === 0n) && al_truthy(xavInstNeedsPtr60P(ins, op))) ? (nf1 | 2n) : nf1);
     const nf3 = ((((nf2 & 4n) === 0n) && al_truthy(xavInstNeedsCfiP(ins, op))) ? (nf2 | 4n) : nf2);
+    const lrip = (al_bool((op === 15n)) && (pairp(tail(ins)) && (pairp(tail(tail(ins))) && stringp(xavI2(ins)))));
     const er1 = (
-      ((op === 15n) &&
-        pairp(tail(ins)) &&
-        pairp(tail(tail(ins))) &&
-        stringp(xavI2(ins)) &&
+      (al_truthy(lrip) &&
         (stringFind(xavI2(ins), "xfn", 0n) >= 0n) &&
         (al_truthy(xavAmirUserNsP(xavI2(ins), "xfn_")) || al_truthy(xavAmirUserNsP(xavI2(ins), "xfn:"))))
         ? cons(xavI2(ins), erefs)
         : erefs
     );
-    return xavIndexFnLoop(tail(insts), al_wrap((idx + 1n)), cs1, nb1, termP, bacc1, l2b1, llist1, nf3, er1);
+    const cr1 = (
+      (al_truthy(lrip) &&
+        (stringFind(xavI2(ins), "xclo", 0n) >= 0n) &&
+        al_truthy(xavScloLblP(xavI2(ins))))
+        ? cons(cons(idx, xavI2(ins)), crefs)
+        : crefs
+    );
+    return xavIndexFnLoop(tail(insts), al_wrap((idx + 1n)), cs1, nb1, termP, bacc1, l2b1, llist1, nf3, er1, cr1);
   }
 }
 
 /**
  * Build O(1) instruction vector, flat block vector, block count, `l2b` map, label list, `need-ubnd`, `need-ptr60`, the
- * static CFI sink flag and the lea-rip user entry references (xav-index-fn-loop) in one pass:
- * (n imap bvec nb l2b llist need-ubnd need-ptr60 need-cfi erefs).
+ * static CFI sink flag, the lea-rip user entry references and the lea-rip static closure records (xav-index-fn-loop)
+ * in one pass: (n imap bvec nb l2b llist need-ubnd need-ptr60 need-cfi erefs crefs).
  */
 /** @param {readonly unknown[]} insts @returns {readonly unknown[]} */
 function xavIndexFn(insts) {
-  const res = xavIndexFnLoop(insts, 0n, 0n, 0n, null, null, new Map(), null, 0n, null);
+  const res = xavIndexFnLoop(insts, 0n, 0n, 0n, null, null, new Map(), null, 0n, null, null);
   return [
     nth(0n, res),
     vec(...insts),
@@ -2857,7 +2864,8 @@ function xavIndexFn(insts) {
     nth(5n, res),
     nth(6n, res),
     nth(7n, res),
-    nth(8n, res)
+    nth(8n, res),
+    nth(9n, res)
   ];
 }
 

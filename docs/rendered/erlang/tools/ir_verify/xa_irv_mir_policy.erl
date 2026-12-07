@@ -3683,11 +3683,14 @@ xav_amir_lrip_src(Imap, I, R, Rem) ->
 
 %% Closure-environment check of transfer `ins` at `idx` in state `st`: a user function that reads r10 on entry
 %% (xav-amir-env-reader-p) takes its captured values from the closure in r10, so r10 must be a guarded closure there
-%% (an entry's own r10 counts, xav-amir-entry-st). A direct call or jump names its callee; an indirect transfer through
-%% an exact entry address (E) is resolved to its same-block lea-rip (xav-amir-lrip-src), failing closed when it is not.
+%% (an entry's own r10 counts, xav-amir-entry-st) and no static closure record (S: its 40 bytes hold no captured slot,
+%% xav-sclo-err). A direct call or jump names its callee; an indirect transfer through an exact entry address (E) is
+%% resolved to its same-block lea-rip (xav-amir-lrip-src), failing closed when it is not.
 % -spec xav_amir_cfi_env_err(list(), xai_amir_st(), xai_inst_vec(), list(), integer()) -> string().
 xav_amir_cfi_env_err(Ins, St, Imap, RtTbls, Idx) ->
     Op = al_car(Ins),
+    G = xav_cfi_has_p(al_at(St, 15), 0, 10),
+    S = xav_cfi_has_p(al_at(St, 14), 16, 10),
     Tgt = case ((Op =:= 7) orelse (Op =:= 8) orelse (Op =:= 9)) of
         true -> xav_i1(Ins);
         false -> case ((Op =:= 5) orelse (Op =:= 6)) of
@@ -3702,7 +3705,7 @@ xav_amir_cfi_env_err(Ins, St, Imap, RtTbls, Idx) ->
             false -> -1
         end
     end,
-    Lbl = case al_truthy(xav_cfi_has_p(al_at(St, 15), 0, 10)) of
+    Lbl = case (al_truthy(G) andalso (not al_truthy(S))) of
         true -> nil;
         false -> case (is_list(Tgt) andalso (not al_truthy(string_eq_at(Tgt, 0, "rt_")))) of
             true -> Tgt;
@@ -3718,13 +3721,18 @@ xav_amir_cfi_env_err(Ins, St, Imap, RtTbls, Idx) ->
             end
         end
     end,
-    case ((Lbl =:= unknown) orelse (is_list(Lbl) andalso al_truthy(xav_amir_env_reader_p(Lbl, RtTbls)))) of
-        true ->
-            ("function " ++ case is_list(Lbl) of
+    case (not ((Lbl =:= unknown) orelse (is_list(Lbl) andalso al_truthy(xav_amir_env_reader_p(Lbl, RtTbls))))) of
+        true -> "";
+        false -> case (not al_truthy(G)) of
+            true -> ("function " ++ case is_list(Lbl) of
     true -> Lbl;
     false -> "<indirect entry>"
 end ++ " reads r10 as its closure environment but is entered with an r10 that is not a guarded closure");
-        false -> ""
+            false -> ("function " ++ case is_list(Lbl) of
+    true -> Lbl;
+    false -> "<indirect entry>"
+end ++ " reads r10 as its closure environment but is entered with a static closure record in r10" ++ " (no captured slots)")
+        end
     end.
 
 %% True when local label `lbl` of `imap` starts a block whose first instruction calls or jumps to rt_sandbox_fuel_err:
@@ -3790,15 +3798,17 @@ xav_amir_fuel_tick_err(Ins, Imap, Idx) ->
         end
     end.
 
-%% True when every edge of `edges` into the entry block 0 carries a guarded closure in r10: a jump back to the entry of
-%% a function that reads r10 on entry re-enters its body with that environment (`need` bit 2, xav-amir-verify-fn).
+%% True when every edge of `edges` into the entry block 0 carries a guarded closure in r10 that is no static closure
+%% record (xav-amir-cfi-env-err): a jump back to the entry of a function that reads r10 on entry re-enters its body
+%% with that environment (`need` bit 2, xav-amir-verify-fn).
 % local
 % -spec xav_amir_entry_edges_ok_p(xai_edge_list()) -> boolean().
 xav_amir_entry_edges_ok_p(Edges) ->
     case (Edges =:= nil orelse Edges =:= []) of
         true -> true;
         false -> case ((al_car(al_car(Edges)) =:= 0) andalso
-            (not al_truthy(xav_cfi_has_p(al_at(al_cdr(al_car(Edges)), 15), 0, 10)))) of
+            ((not al_truthy(xav_cfi_has_p(al_at(al_cdr(al_car(Edges)), 15), 0, 10))) orelse
+                al_truthy(xav_cfi_has_p(al_at(al_cdr(al_car(Edges)), 14), 16, 10)))) of
             true -> nil;
             false -> xav_amir_entry_edges_ok_p(al_cdr(Edges))
         end
