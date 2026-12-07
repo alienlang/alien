@@ -21,10 +21,18 @@
     (match pin
       ((hc/PinNone) (res/Ok nil))
       ((hc/PinAbsent) (res/Ok (list (mdl/make-rowprecondition tid pk 0 -1 (dbt/DbNull)))))
-      ((hc/PinRowVersion ver) (res/Ok (list (mdl/make-rowprecondition tid pk ver -1 (dbt/DbNull)))))
+      ((hc/PinRowVersion ver)
+       (cond
+         ((fx<= ver 0) (res/Err (core/RepoErrValidation "PinRowVersion requires positive row-ver")))
+         ((match ident ((hc/TableSeqPk) nil) (_ t))
+          (res/Err (core/RepoErrValidation "PinRowVersion requires TableSeqPk identity")))
+         (t (res/Ok (list (mdl/make-rowprecondition tid pk ver -1 (dbt/DbNull)))))))
       ((hc/PinRowTag tag)
        (match ident
-         ((hc/TableCallerPk col) (res/Ok (list (mdl/make-rowprecondition tid pk -1 col (dbt/DbText tag)))))
+         ((hc/TableCallerPk col)
+          (if (fx< col 0)
+            (res/Err (core/RepoErrValidation "PinRowTag requires non-negative etag column index"))
+            (res/Ok (list (mdl/make-rowprecondition tid pk -1 col (dbt/DbText tag))))))
          (_ (res/Err (core/RepoErrValidation "PinRowTag requires TableCallerPk identity")))))))
 
   ;; Verify tag is a valid strong entity-tag of at most 256 bytes, returning RepoErrValidation otherwise.
@@ -168,6 +176,7 @@
         ((not (eq (chg/cs-model-tag cs) tag)) (res/Err (core/RepoErrValidation "changeset model mismatch")))
         ((not (eq (chg/cs-op-kind cs) 'update)) (res/Err (core/RepoErrValidation "expected update changeset")))
         ((fx<= ev 0) (res/Err (core/RepoErrValidation "missing expected row-ver")))
+        ((fx>= ev (dbt/DB-I61-MAX)) (res/Err (core/RepoErrValidation "row-ver exhausted")))
         ((not (fx= id (funcall get-pk d0))) (res/Err (core/RepoErrValidation "changeset pk disagrees with target id")))
         (t
          (match (mvc__validate-etag (funcall etag-of d0))
