@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 164 fns, 0 structs | 28 effectful]
+// [Alien pure view (rust) | 167 fns, 0 structs | 28 effectful]
 // effects: sys-exec=2, xa-jit-call=1, io=5
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -1134,7 +1134,7 @@ pub fn xa_xif_sig_line(f: Val, stypes: Val, isgen: Val) -> Val {
         } else {
             None
         };
-        let stub = (if (al_truthy(&(hasret)) && al_truthy(&(keep_cap))) { vec![sym("def"), sthdr, sp, sym("->"), rawret, rawcap, None] } else { (if al_truthy(&(hasret)) { vec![sym("def"), sthdr, sp, sym("->"), rawret, None] } else { (if ((mv_cnt > 1) && al_truthy(&(keep_cap))) { vec![
+        let stub = (if (al_truthy(&(hasret)) && al_truthy(&(keep_cap))) { vec![sym("def"), sthdr, sp, sym("->"), rawret, rawcap, None] } else { (if al_truthy(&(hasret)) { vec![sym("def"), sthdr, sp, sym("->"), rawret, xa_xif_null_body(isgen, params, nth(4, sig))] } else { (if ((mv_cnt > 1) && al_truthy(&(keep_cap))) { vec![
             sym("def"),
             sthdr,
             sp,
@@ -1163,6 +1163,35 @@ pub fn xa_xif_sig_line(f: Val, stypes: Val, isgen: Val) -> Val {
     } else {
         None
     }
+}
+
+/// Stub body of a generated definition: a nullary ADT constructor (no parameters, the single generated tag-only body
+/// `(__xa_vec_lit k)`) keeps that body, the proof a sibling's checker needs before it types `(C)` at an expected
+/// instance (`xa-xif-record-xnull`). A user definition never reaches here with `isgen`, so its stub body stays nil.
+pub fn xa_xif_null_body(isgen: Val, params: Val, body: Val) -> Val {
+    if (al_truthy(&(isgen)) &&
+        params.is_none() &&
+        pairp(body) &&
+        tail(body).is_none() &&
+        al_truthy(&(xa_xif_null_lit_p(head(body))))) {
+        head(body)
+    } else {
+        None
+    }
+}
+
+/// True for a tag-only vector literal `(__xa_vec_lit k)` with an integer tag `k`.
+pub fn xa_xif_null_lit_p(b: Val) -> Val {
+    (
+        pairp(b) &&
+        (
+            symbolp(head(b)) &&
+            (
+                (head(b).to_string() == "__xa_vec_lit") &&
+                (pairp(tail(b)) && (tail(tail(b)).is_none() && (numberp(nth(1, b)) && (!(f64p(nth(1, b)))))))
+            )
+        )
+    )
 }
 
 /// Emit deduplicated `S` signature lines for a list of function definitions into an XIF1 accumulator, recording every
@@ -1760,7 +1789,8 @@ pub fn xa_xif_apply_sig_if(name: Val, stub0: Val, ifm: Val, mod_: Val) -> Val {
     };
     let mod6 = xa_scan_record_fneff(name, fneff, fneffdecl, mod5);
     let ridx = xa_rest_marker_idx(rawparams, 0);
-    let mod7 = (if (ridx < 0) { mod6 } else { xa_xif_record_rest(name, ridx, mod6) });
+    let mod6b = xa_xif_record_xnull(name, sname, rawparams, nth(4, sig), mod6);
+    let mod7 = (if (ridx < 0) { mod6b } else { xa_xif_record_rest(name, ridx, mod6b) });
     if (sname == name) {
         mod7
     } else {
@@ -1770,6 +1800,24 @@ pub fn xa_xif_apply_sig_if(name: Val, stub0: Val, ifm: Val, mod_: Val) -> Val {
         } else {
             xa_xif_record_rest(sname, ridx, mod8)
         }
+    }
+}
+
+/// Records a sibling's generated nullary constructor, proven by its stub's tag-only body (`xa-xif-null-body`), under
+/// `" ?xnull:<name>"` = tag, which `xa-trdyn-null-ok-p` reads for a `(C)` call no local definition answers.
+pub fn xa_xif_record_xnull(name: Val, sname: Val, rawparams: Val, body: Val, mod_: Val) -> Val {
+    if (rawparams.is_none() &&
+        pairp(body) &&
+        tail(body).is_none() &&
+        al_truthy(&(xa_xif_null_lit_p(head(body))))) {
+        let tt = xa_cmod_typtbl(mod_);
+        let ft = (if tt.is_none() { None } else { head(tt) });
+        let st = (if tt.is_none() { None } else { head(tail(tt)) });
+        let k = nth(1, head(body));
+        let st1 = xa_sb_put(concat(" ?xnull:", string_downcase(name)), k, st);
+        xa_cmod_set_typtbl(mod_, vec![ft, xa_sb_put(concat(" ?xnull:", string_downcase(sname)), k, st1)])
+    } else {
+        mod_
     }
 }
 

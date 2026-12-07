@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; T21 eval parity (T18D-2): #(...) vector literals and quasiquoted `#(,x) vectors evaluate inside refinement predicates.
+(type Eq3 (i64 x (equal `#(,x) #(3))))
+
+;; Runs a thunk under xa-try and returns either the value or the error string.
+(def try1 (f) !try
+  (at (xa-try f) 1))
+
+;; Checks accepted and rejected values against a refinement predicate using #(...) and `#(,x).
+(def main () -> (list any) !try
+  (let ((chk (lambda ((v Eq3)) v)))
+    (list (try1 (lambda () (funcall chk 3)))
+      (try1 (lambda () (funcall chk 4))))))

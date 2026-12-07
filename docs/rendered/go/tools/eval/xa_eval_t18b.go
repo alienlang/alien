@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 210 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 221 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1850,7 +1850,6 @@ func xaeT18bParseDynSpec(spec any) any {
 }
 
 // Non-throwing version of `xae-t18b-parse-dyn-spec` for predicate and variance walkers; returns nil if malformed.
-// local
 func xaeT18bTryParseDynSpec(spec any) any {
 	if (symbolp(spec) && (!(spec == nil))) {
 		return []any{stringDowncase(alStr(spec)), nil, nil}
@@ -2822,7 +2821,6 @@ func xaeT18bMatchPat(pat any, cty any, binds any) any {
 }
 
 // Binds each pattern variable name in `vars` to the corresponding concrete type argument in `args`.
-// local
 func xaeT18bZipBinds(vars any, args any, binds any) any {
 	if ((!pairp(vars)) || (!pairp(args))) {
 		return binds
@@ -3069,12 +3067,14 @@ func xaeT18bSmapHasEffTraitP(ks any) bool {
 	}
 }
 
-// Scans forms for any `dyn`, `pack-dyn`, or quoted `|__struct_ dyn:...|` symbol.
+// Scans forms for any `dyn`, `pack-dyn`, or `|__struct_ dyn:...|` symbol (inside pairs or vectors).
 // local
 func xaeT18bFormsMentionDynP(x any) bool {
 	if (symbolp(x) && (!(x == nil))) {
 		low := stringDowncase(alStr(x))
-		return (alEqual(low, "dyn") || alEqual(low, "pack-dyn"))
+		return (alEqual(low, "dyn") || alEqual(low, "pack-dyn") || alTruthy(xaeStrPfxP(low, "__struct_ dyn:")))
+	} else if vecp(x) {
+		return xaeT18bVecMentionDynP(x, 0, alLen(x))
 	} else if pairp(x) {
 		if (symbolp(alHead(x)) &&
 			(!(alHead(x) == nil)) &&
@@ -3082,16 +3082,49 @@ func xaeT18bFormsMentionDynP(x any) bool {
 				h := stringDowncase(alStr(alHead(x)))
 				return (alEqual(h, "quote") || alEqual(h, "quasiquote"))
 			}())) {
-			return (alEqual(stringDowncase(alStr(alHead(x))), "quote") &&
-				pairp(alTail(x)) &&
-				symbolp(alHead(alTail(x))) &&
-				(!(alHead(alTail(x)) == nil)) &&
-				alTruthy(xaeStrPfxP(stringDowncase(alStr(alHead(alTail(x)))), "__struct_ dyn:")))
+			return xaeT18bHasForgedDynP(alTail(x))
 		} else {
 			return (alTruthy(xaeT18bFormsMentionDynP(alHead(x))) || alTruthy(xaeT18bFormsMentionDynP(alTail(x))))
 		}
 	} else {
 		return nil
+	}
+}
+
+// Scans vector elements for `dyn`, `pack-dyn`, or `|__struct_ dyn:...|`.
+// local
+func xaeT18bVecMentionDynP(v any, i int64, n int64) bool {
+	if (i >= n) {
+		return nil
+	} else if alTruthy(xaeT18bFormsMentionDynP(alAt(v, i))) {
+		return true
+	} else {
+		return xaeT18bVecMentionDynP(v, alWrap((i + 1)), n)
+	}
+}
+
+// True when `x` (symbol, vector, or pair tree) contains a forged `|__struct_ dyn:...|` tag symbol.
+func xaeT18bHasForgedDynP(x any) bool {
+	if (symbolp(x) && (!(x == nil))) {
+		return xaeStrPfxP(stringDowncase(alStr(x)), "__struct_ dyn:")
+	} else if vecp(x) {
+		return xaeT18bVecForgedDynP(x, 0, alLen(x))
+	} else if pairp(x) {
+		return (alTruthy(xaeT18bHasForgedDynP(alHead(x))) || alTruthy(xaeT18bHasForgedDynP(alTail(x))))
+	} else {
+		return nil
+	}
+}
+
+// Scans vector elements for a forged `|__struct_ dyn:...|` tag symbol.
+// local
+func xaeT18bVecForgedDynP(v any, i int64, n int64) bool {
+	if (i >= n) {
+		return nil
+	} else if alTruthy(xaeT18bHasForgedDynP(alAt(v, i))) {
+		return true
+	} else {
+		return xaeT18bVecForgedDynP(v, alWrap((i + 1)), n)
 	}
 }
 
@@ -3105,7 +3138,7 @@ func xaeT18bCollectCtx(forms any, smap any) any {
 // local
 func xaeT18bCollectCtxLoop(forms any, smap any, fsigs any, sctors any, saccs any) any {
 	if (!pairp(forms)) {
-		return []any{smap, fsigs, sctors, saccs}
+		return []any{smap, fsigs, sctors, saccs, nil}
 	} else {
 		f := alHead(forms)
 		h := func() any { if (pairp(f) && symbolp(alHead(f)) && (!(alHead(f) == nil))) { return stringDowncase(alStr(alHead(f))) }; return "" }()
@@ -3251,7 +3284,6 @@ func xaeT18bAuditAbindTys(abinds any, smap any, tpset any, effset any) bool {
 }
 
 // Infers a conservative raw surface type for expression `e` under `env`, `tpset`, and audit `ctx`.
-// local
 func xaeT18bInferTy(e any, env any, tpset any, ctx any) any {
 	if (e == nil) {
 		return nil
@@ -3308,29 +3340,41 @@ func xaeT18bInferCall(h string, args any, env any, tpset any, ctx any) any {
 			(!(t2 == nil)) &&
 			alEqual(stringDowncase(xaeFormatSexp(t1)), stringDowncase(xaeFormatSexp(t2)))) {
 			return t1
+		} else if ((!(t1 == nil)) && (nth(2, args) == nil)) {
+			return []any{alSym("?"), t1}
+		} else if ((alHead(alTail(args)) == nil) && (!(t2 == nil))) {
+			return []any{alSym("?"), t2}
 		} else {
 			return nil
 		}
-	} else if (alEqual(h, "car") && pairp(args) && (alTail(args) == nil)) {
-		lt := xaeT18bInferTy(alHead(args), env, tpset, ctx)
-		if (pairp(lt) &&
-			symbolp(alHead(lt)) &&
-			pairp(alTail(lt)) &&
-			(alEqual(stringDowncase(alStr(alHead(lt))), "list") ||
-				alEqual(stringDowncase(alStr(alHead(lt))), "pair"))) {
-			return alHead(alTail(lt))
-		} else {
+	} else if (alEqual(h, "car") ||
+		alEqual(h, "first") ||
+		alEqual(h, "list-head-or") ||
+		alEqual(h, "cadr") ||
+		alEqual(h, "cdr") ||
+		alEqual(h, "rest") ||
+		alEqual(h, "cddr") ||
+		alEqual(h, "at") ||
+		alEqual(h, "vec-ref") ||
+		alEqual(h, "vec-get-or") ||
+		alEqual(h, "elt") ||
+		alEqual(h, "nth") ||
+		alEqual(h, "pvec-ref") ||
+		alEqual(h, "pvec-get") ||
+		alEqual(h, "pvec-get-or") ||
+		alEqual(h, "get") ||
+		alEqual(h, "map-get") ||
+		alEqual(h, "get-or") ||
+		alEqual(h, "map-get-or") ||
+		alEqual(h, "vec-set") ||
+		alEqual(h, "pvec-set") ||
+		alEqual(h, "pvec-push") ||
+		alEqual(h, "put") ||
+		alEqual(h, "map-put")) {
+		if alHas(env, h) {
 			return nil
-		}
-	} else if ((alEqual(h, "at") || alEqual(h, "vec-ref")) && pairp(args)) {
-		vt := xaeT18bInferTy(alHead(args), env, tpset, ctx)
-		if (pairp(vt) &&
-			symbolp(alHead(vt)) &&
-			pairp(alTail(vt)) &&
-			alEqual(xaeUnbangTypeStr(alHead(vt)), "vec")) {
-			return alHead(alTail(vt))
 		} else {
-			return nil
+			return xaeT18bInferColl(h, args, env, tpset, ctx)
 		}
 	} else if alHas(env, h) {
 		return nil
@@ -3351,7 +3395,121 @@ func xaeT18bInferCall(h string, args any, env any, tpset any, ctx any) any {
 	}
 }
 
-// Infers the instantiated type of a struct or ADT constructor call `(make-Cached arg1 arg2)`.
+// Looks up the field type of keyword `klow` in a parsed `(record ...)` field list, wrapping optional fields when `wrap-opt`.
+func xaeT18bRecFty(fields any, klow string, wrapOpt bool) any {
+	if (!pairp(fields)) {
+		return nil
+	} else if alEqual(alAt(alHead(fields), 0), klow) {
+		if (alTruthy(wrapOpt) && alTruthy(alAt(alHead(fields), 1))) {
+			return []any{alSym("?"), alAt(alHead(fields), 2)}
+		} else {
+			return alAt(alHead(fields), 2)
+		}
+	} else {
+		return xaeT18bRecFty(alTail(fields), klow, wrapOpt)
+	}
+}
+
+// Extracts a lowercase keyword string from a literal `':k` or `:k` expression, or "".
+// local
+func xaeT18bLitKw(e any) string {
+	k := func() any {
+		if (pairp(e) &&
+			symbolp(alHead(e)) &&
+			alEqual(stringDowncase(alStr(alHead(e))), "quote") &&
+			pairp(alTail(e)) &&
+			(alTail(alTail(e)) == nil)) {
+			return alHead(alTail(e))
+		} else {
+			return e
+		}
+	}()
+	if (symbolp(k) && (!(k == nil)) && alTruthy(xaeT15KwSymP(stringDowncase(alStr(k))))) {
+		return stringDowncase(alStr(k))
+	} else {
+		return ""
+	}
+}
+
+// Infers element/container result type for standard collection read/update builtins after expanding aliases.
+// local
+func xaeT18bInferColl(h string, args any, env any, tpset any, ctx any) any {
+	if (!pairp(args)) {
+		return nil
+	} else {
+		ct0 := xaeT18bInferTy(alHead(args), env, tpset, ctx)
+		ct := func() any { if (ct0 == nil) { return nil }; return xaeExpandType(ct0, alAt(ctx, 0), tpset, map[any]any{}, map[any]any{}) }()
+		ch := func() any { if (pairp(ct) && symbolp(alHead(ct)) && (!(alHead(ct) == nil))) { return xaeUnbangTypeStr(alHead(ct)) }; return "" }()
+		if (ct == nil) {
+			return nil
+		} else if (alEqual(h, "car") || alEqual(h, "first") || alEqual(h, "list-head-or") || alEqual(h, "cadr")) {
+			if ((alEqual(ch, "list") || alEqual(ch, "pair")) && pairp(alTail(ct))) {
+				return alHead(alTail(ct))
+			} else {
+				return nil
+			}
+		} else if (alEqual(h, "cdr") || alEqual(h, "rest") || alEqual(h, "cddr")) {
+			if alEqual(ch, "list") {
+				return ct
+			} else if (alEqual(ch, "pair") && pairp(alTail(alTail(ct)))) {
+				return nth(2, ct)
+			} else {
+				return nil
+			}
+		} else if (alEqual(h, "at") ||
+			alEqual(h, "vec-ref") ||
+			alEqual(h, "vec-get-or") ||
+			alEqual(h, "elt") ||
+			alEqual(h, "nth") ||
+			alEqual(h, "pvec-ref") ||
+			alEqual(h, "pvec-get") ||
+			alEqual(h, "pvec-get-or")) {
+			if ((alEqual(ch, "vec") || alEqual(ch, "vector") || alEqual(ch, "pvec") || alEqual(ch, "list")) &&
+				pairp(alTail(ct))) {
+				return alHead(alTail(ct))
+			} else if ((alEqual(ch, "tuple") || alEqual(ch, "pair")) &&
+				pairp(alTail(args)) &&
+				alTruthy(integerp(alHead(alTail(args)))) &&
+				(alHead(alTail(args)) >= 0)) {
+				slots := alTail(ct)
+				if (alHead(alTail(args)) < xaeProperListLenLoop(slots, 0)) {
+					return nth(alHead(alTail(args)), slots)
+				} else {
+					return nil
+				}
+			} else {
+				return nil
+			}
+		} else if (alEqual(h, "get") || alEqual(h, "map-get") || alEqual(h, "get-or") || alEqual(h, "map-get-or")) {
+			isOr := (alEqual(h, "get-or") || alEqual(h, "map-get-or"))
+			if (alEqual(ch, "map") && pairp(alTail(alTail(ct)))) {
+				if alTruthy(isOr) {
+					return nth(2, ct)
+				} else {
+					return []any{alSym("?"), nth(2, ct)}
+				}
+			} else if (alTruthy(xaeT15RecordHeadP(ch)) && pairp(alTail(args))) {
+				kw := xaeT18bLitKw(alHead(alTail(args)))
+				if alEqual(kw, "") {
+					return nil
+				} else {
+					return xaeT18bRecFty(alAt(xaeT15ParseRecord(ct), 1), kw, (!alTruthy(isOr)))
+				}
+			} else {
+				return nil
+			}
+		} else if (alEqual(h, "vec-set") ||
+			alEqual(h, "pvec-set") ||
+			alEqual(h, "pvec-push") ||
+			alEqual(h, "put") ||
+			alEqual(h, "map-put")) {
+			return ct0
+		} else {
+			return nil
+		}
+	}
+}
+
 // local
 func xaeT18bInferCtor(crec any, args any, env any, tpset any, ctx any) any {
 	sn := alAt(crec, 0)
@@ -3769,10 +3927,134 @@ func xaeT18bAllConcTysP(xs any, tpset any) bool {
 	}
 }
 
-// Walks one expression checking `(pack-dyn ...)`, forged `(vec '|__struct_ dyn:...| ...)`, `:where` calls, and nested `(dyn ...)`.
+// Conservatively shadows pattern-bound variable symbols in `env` so a match arm body never inherits a shadowed outer type.
+// local
+func xaeT18bShadowPat(pat any, env any) any {
+	if (symbolp(pat) && (!(pat == nil))) {
+		s := stringDowncase(alStr(pat))
+		if (alEqual(s, "_") || alEqual(s, "t") || alEqual(s, "nil") || alTruthy(xaeT15KwSymP(s))) {
+			return env
+		} else {
+			return alPut(env, s, nil)
+		}
+	} else if (!(pairp(pat) && symbolp(alHead(pat)) && (!(alHead(pat) == nil)))) {
+		return env
+	} else {
+		hn := stringDowncase(alStr(alHead(pat)))
+		if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
+			return env
+		} else if (alEqual(hn, ":") && pairp(alTail(pat))) {
+			return xaeT18bShadowPat(alHead(alTail(pat)), env)
+		} else if alEqual(hn, "record") {
+			it := xaeT18RecExtractItems(alTail(pat), nil, nil)
+			return xaeT18bShadowPatList(alTail(it), xaeT18bShadowPatList(alHead(it), env))
+		} else {
+			return xaeT18bShadowPatList(alTail(pat), env)
+		}
+	}
+}
+
+// Applies `xae-t18b-shadow-pat` across a list of sub-patterns or binder symbols.
+// local
+func xaeT18bShadowPatList(ps any, env any) any {
+	if (!pairp(ps)) {
+		return env
+	} else {
+		return xaeT18bShadowPatList(alTail(ps), xaeT18bShadowPat(alHead(ps), env))
+	}
+}
+
+// Audits `if-some`/`when-some` bindings and branches in `xae-t18b-audit-expr`, peeling `(? T)` on bound values.
+// local
+func xaeT18bAuditSome(h string, args any, env any, tpset any, effset any, cns any, wcons any, ctx any) bool {
+	if (!(pairp(args) && pairp(alTail(args)))) {
+		return true
+	} else {
+		sp := xaeT18ParseSome(h, args)
+		env2 := xaeT18bAuditSomeBnds(alAt(sp, 0), env, tpset, effset, cns, wcons, ctx)
+		if alEqual(h, "if-some") {
+			xaeT18bAuditExpr(alAt(sp, 1), env2, tpset, effset, cns, wcons, ctx)
+			if alTruthy(alAt(sp, 2)) {
+				return xaeT18bAuditExpr(alAt(sp, 3), env, tpset, effset, cns, wcons, ctx)
+			} else {
+				return true
+			}
+		} else {
+			return xaeT18bAuditExprs(alAt(sp, 1), env2, tpset, effset, cns, wcons, ctx)
+		}
+	}
+}
+
+// Audits sequential `if-some`/`when-some` bindings and extends `env` with non-nil inferred or declared types.
+// local
+func xaeT18bAuditSomeBnds(bnds any, env any, tpset any, effset any, cns any, wcons any, ctx any) any {
+	if (!pairp(bnds)) {
+		return env
+	} else {
+		b := alHead(bnds)
+		var_ := stringDowncase(alStr(alAt(b, 0)))
+		dty := alAt(b, 1)
+		init := alAt(b, 2)
+		_a := func() any { if (dty == nil) { return true }; return xaeT18bAuditTyExpr(dty, alAt(ctx, 0), tpset, effset) }()
+		_e := xaeT18bAuditExpr(init, env, tpset, effset, cns, wcons, ctx)
+		ity := func() any { if (!(dty == nil)) { return dty }; return xaeT18bInferTy(init, env, tpset, ctx) }()
+		nt := func() any {
+			if (pairp(ity) &&
+				symbolp(alHead(ity)) &&
+				(!(alHead(ity) == nil)) &&
+				alEqual(stringDowncase(alStr(alHead(ity))), "?") &&
+				pairp(alTail(ity))) {
+				return alHead(alTail(ity))
+			} else {
+				return ity
+			}
+		}()
+		return xaeT18bAuditSomeBnds(alTail(bnds), alPut(env, var_, nt), tpset, effset, cns, wcons, ctx)
+	}
+}
+
+// Audits `if-match`/`when-match` scrutinee, pattern opacity, record defaults, and branches.
+// local
+func xaeT18bAuditIfmatch(h string, args any, env any, tpset any, effset any, cns any, wcons any, ctx any) bool {
+	if (!(pairp(args) && pairp(alTail(args)) && pairp(alTail(alTail(args))))) {
+		return true
+	} else {
+		sp := xaeT18ParseIfmatch(h, args)
+		pat := alAt(sp, 0)
+		scrut := alAt(sp, 1)
+		_s := xaeT18bAuditExpr(scrut, env, tpset, effset, cns, wcons, ctx)
+		sty := xaeT18bInferTy(scrut, env, tpset, ctx)
+		_op := xaeT18bChkPatOpaque(pat, sty, 1, alAt(ctx, 0), tpset, ctx)
+		_df := xaeT18WalkPatDflts(
+			pat,
+			func(de any) any {
+				return xaeT18bAuditExpr(de, env, tpset, effset, cns, wcons, ctx)
+			},
+		)
+		env2 := xaeT18bShadowPat(pat, env)
+		if alEqual(h, "if-match") {
+			xaeT18bAuditExpr(alAt(sp, 2), env2, tpset, effset, cns, wcons, ctx)
+			if alTruthy(alAt(sp, 3)) {
+				return xaeT18bAuditExpr(alAt(sp, 4), env, tpset, effset, cns, wcons, ctx)
+			} else {
+				return true
+			}
+		} else {
+			return xaeT18bAuditExprs(alAt(sp, 2), env2, tpset, effset, cns, wcons, ctx)
+		}
+	}
+}
+
+// Walks one expression checking `(pack-dyn ...)`, forged `(vec '|__struct_ dyn:...| ...)`, opacity, `:where` calls, and nested `(dyn ...)`.
 // local
 func xaeT18bAuditExpr(e any, env any, tpset any, effset any, cns any, wcons any, ctx any) bool {
-	if (!(pairp(e) && alTruthy(xaeProperListP(e)))) {
+	if vecp(e) {
+		if alTruthy(xaeT18bHasForgedDynP(e)) {
+			return xaeRaise("Type error: dyn values are built only by pack-dyn")
+		} else {
+			return true
+		}
+	} else if (!(pairp(e) && alTruthy(xaeProperListP(e)))) {
 		return true
 	} else {
 		hd := alHead(e)
@@ -3781,8 +4063,14 @@ func xaeT18bAuditExpr(e any, env any, tpset any, effset any, cns any, wcons any,
 			return xaeT18bAuditExprs(e, env, tpset, effset, cns, wcons, ctx)
 		} else {
 			h := stringDowncase(alStr(hd))
-			if (alEqual(h, "quote") || alEqual(h, "quasiquote") || alEqual(h, "__xa_vec_lit")) {
+			if (alEqual(h, "quote") || alEqual(h, "quasiquote")) {
 				return true
+			} else if alEqual(h, "__xa_vec_lit") {
+				if alTruthy(xaeT18bHasForgedDynP(args)) {
+					return xaeRaise("Type error: dyn values are built only by pack-dyn")
+				} else {
+					return true
+				}
 			} else if alEqual(h, "pack-dyn") {
 				return xaeT18bAuditPackDyn(args, env, tpset, effset, cns, wcons, ctx)
 			} else if (alEqual(h, "vec") &&
@@ -3830,15 +4118,21 @@ func xaeT18bAuditExpr(e any, env any, tpset any, effset any, cns any, wcons any,
 				}
 			} else if alEqual(h, "match") {
 				if pairp(args) {
-					xaeT18bAuditExpr(alHead(args), env, tpset, effset, cns, wcons, ctx)
-					return xaeT18bAuditMatchCls(alTail(args), env, tpset, effset, cns, wcons, ctx)
+					_s := xaeT18bAuditExpr(alHead(args), env, tpset, effset, cns, wcons, ctx)
+					sty := xaeT18bInferTy(alHead(args), env, tpset, ctx)
+					return xaeT18bAuditMatchCls(alTail(args), sty, 1, env, tpset, effset, cns, wcons, ctx)
 				} else {
 					return true
 				}
 			} else if alEqual(h, "recv-match") {
-				return xaeT18bAuditMatchCls(args, env, tpset, effset, cns, wcons, ctx)
+				return xaeT18bAuditMatchCls(args, nil, 1, env, tpset, effset, cns, wcons, ctx)
+			} else if (alEqual(h, "if-some") || alEqual(h, "when-some")) {
+				return xaeT18bAuditSome(h, args, env, tpset, effset, cns, wcons, ctx)
+			} else if (alEqual(h, "if-match") || alEqual(h, "when-match")) {
+				return xaeT18bAuditIfmatch(h, args, env, tpset, effset, cns, wcons, ctx)
 			} else {
 				xaeT18bAuditExprs(args, env, tpset, effset, cns, wcons, ctx)
+				xaeT18bChkBiOpaque(h, args, env, tpset, ctx)
 				if ((!(alHas(env, h))) && alHas(alAt(ctx, 1), h)) {
 					return xaeT18bAuditWhereCall(h, alGet(alAt(ctx, 1), h), args, env, tpset, ctx)
 				} else {
@@ -3942,28 +4236,47 @@ func xaeT18bAuditCaseCls(cls any, env any, tpset any, effset any, cns any, wcons
 	}
 }
 
-// Audits `match` / `recv-match` clause guards and bodies.
+// Audits `match` / `recv-match` clause patterns (for dyn opacity), record defaults, guards, and bodies.
 // local
-func xaeT18bAuditMatchCls(cls any, env any, tpset any, effset any, cns any, wcons any, ctx any) bool {
+func xaeT18bAuditMatchCls(cls any, sty any, armIdx int64, env any, tpset any, effset any, cns any, wcons any, ctx any) bool {
 	if (!pairp(cls)) {
 		return true
 	} else {
 		cl := alHead(cls)
 		if pairp(cl) {
+			pat := alHead(cl)
+			_op := xaeT18bChkPatOpaque(pat, sty, armIdx, alAt(ctx, 0), tpset, ctx)
+			_df := xaeT18WalkPatDflts(
+				pat,
+				func(de any) any {
+					return xaeT18bAuditExpr(de, env, tpset, effset, cns, wcons, ctx)
+				},
+			)
+			aenv := xaeT18bShadowPat(pat, env)
 			rest := alTail(cl)
 			if (pairp(rest) &&
 				symbolp(alHead(rest)) &&
 				alEqual(stringDowncase(alStr(alHead(rest))), ":when") &&
 				pairp(alTail(rest))) {
-				xaeT18bAuditExpr(alHead(alTail(rest)), env, tpset, effset, cns, wcons, ctx)
-				xaeT18bAuditExprs(alTail(alTail(rest)), env, tpset, effset, cns, wcons, ctx)
+				xaeT18bAuditExpr(alHead(alTail(rest)), aenv, tpset, effset, cns, wcons, ctx)
+				xaeT18bAuditExprs(alTail(alTail(rest)), aenv, tpset, effset, cns, wcons, ctx)
 			} else {
-				xaeT18bAuditExprs(rest, env, tpset, effset, cns, wcons, ctx)
+				xaeT18bAuditExprs(rest, aenv, tpset, effset, cns, wcons, ctx)
 			}
 		} else {
 			_ = true
 		}
-		return xaeT18bAuditMatchCls(alTail(cls), env, tpset, effset, cns, wcons, ctx)
+		return xaeT18bAuditMatchCls(
+			alTail(cls),
+			sty,
+			alWrap((armIdx + 1)),
+			env,
+			tpset,
+			effset,
+			cns,
+			wcons,
+			ctx,
+		)
 	}
 }
 
@@ -4008,13 +4321,15 @@ func xaeT18bAuditDef(f any, extraTpset any, extraEffset any, extraCns any, extra
 		rem := func() any { if alTruthy(hasCap) { return alTail(after1) }; return after1 }()
 		cinfo := xaeSplitContractsLoop(rem, nil, nil, nil)
 		env0 := xaeT18bBindParamsEnv(ps, map[any]any{})
+		fnm := stringDowncase(alStr(alAt(hinfo, 0)))
+		ctx1 := alPut(ctx, 4, fnm)
 		xaeT18bAuditParamTys(ps, smap, tpset, effset)
 		if alTruthy(hasRet) {
 			xaeT18bAuditTyExpr(alHead(alTail(after)), smap, tpset, effset)
 		} else {
 			_ = true
 		}
-		return xaeT18bAuditExprs(alAt(cinfo, 3), env0, tpset, effset, cns, wcons, ctx)
+		return xaeT18bAuditExprs(alAt(cinfo, 3), env0, tpset, effset, cns, wcons, ctx1)
 	}
 }
 

@@ -886,14 +886,23 @@
 ;; Tests whether `rhs` is a call `(C)`, `C` not lexically bound, whose checker type `ct` and the recorded type `dt`
 ;; are instances of one ADT and whose callee is that ADT's generated nullary constructor: no parameters and the
 ;; single body form `(__xa_vec_lit k)` (a tag-only vector no source can spell), `k` a tag of the same ADT. A user
-;; definition replacing the constructor's name never matches.
+;; definition replacing the constructor's name never matches. With no local body for `C` (none, or the body-less record
+;; of an extern), a sibling unit's constructor qualifies when its interface stub carried that generated body
+;; (`" ?xnull:<C>"`, `xa-xif-record-xnull`).
 (def xa-trdyn-null-ok-p (rhs ct dt env state)
   (let ((tname (if (and (pairp dt) (equal (car dt) "g") (pairp (cdr dt)) (stringp (nth 1 dt))) (nth 1 dt) nil)))
     (and tname (pairp rhs) (symbolp (car rhs)) (not (null (car rhs))) (null (cdr rhs))
       (null (xa-avl-get (str (car rhs)) (car env)))
       (or (equal ct (cat "struct:" tname)) (and (pairp ct) (equal (car ct) "g") (equal (nth 1 ct) tname)))
-      (not (null (vec-ref state 1)))
-      (xa-trdyn-null-ctor-p (get (vec-ref state 1) (str (car rhs))) tname (vec-ref state 3)))))
+      (let ((frec (if (null (vec-ref state 1)) nil (get (vec-ref state 1) (str (car rhs))))))
+        (if (or (null frec) (and (pairp frec) (equal (xa-list-len frec) 4) (null (nth 3 frec))))
+          (xa-trdyn-null-xctor-p (str (car rhs)) tname (vec-ref state 3))
+          (xa-trdyn-null-ctor-p frec tname (vec-ref state 3)))))))
+
+;; Tests whether a sibling interface proved `nm` a generated nullary constructor whose tag belongs to ADT `tname`.
+(def xa-trdyn-null-xctor-p (nm tname st0)
+  (let ((k (xa-sb-get-val (cat " ?xnull:" (string-downcase nm)) st0)))
+    (and (numberp k) (equal (xa-sb-get-val (cat "datatag:" (str k)) st0) (cat "struct:" tname)))))
 
 ;; Tests whether a function record `(idx n params body)` is a generated nullary constructor of ADT `tname`.
 (def xa-trdyn-null-ctor-p (frec tname st0)

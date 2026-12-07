@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 142 fns, 0 structs | 18 effectful]
+// [Alien pure view (js) | 144 fns, 0 structs | 18 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -123,7 +123,7 @@ function xaePvLicmPfxP(s) {
   return (al_bool((al_len(s) >= 10n)) && al_equal(al_sub(stringDowncase(s), 0n, 10n), "__xa_licm_"));
 }
 
-/** Rejects forbidden internal names (__xa_*, __xam_*, quote, __xa_vec_lit) in binder positions. */
+/** Rejects forbidden internal names (__xa_*, __xae_b_*, __xam_*, quote, __xa_vec_lit) in binder positions. */
 function xaePvBadBindP(s, allowLicm) {
   const low = stringDowncase(s);
   if ((al_equal(low, "quote") || al_equal(low, "__xa_vec_lit"))) {
@@ -131,6 +131,8 @@ function xaePvBadBindP(s, allowLicm) {
   } else if (al_truthy(xaePvInternalOpP(low))) {
     return true;
   } else if (al_truthy(xaeMacXamPfxP(low))) {
+    return true;
+  } else if (((al_len(low) >= 8n) && al_equal(al_sub(low, 0n, 8n), "__xae_b_"))) {
     return true;
   } else if (al_truthy(xaePvXaPfxP(low))) {
     if (al_truthy(allowLicm)) {
@@ -153,7 +155,11 @@ function xaePvBadValSymP(s) {
         xaePvInternalOpP(low),
         () => al_or(
           xaeMacXamPfxP(low),
-          () => (al_truthy(xaePvXaPfxP(low)) ? al_bool((xaePvLicmPfxP(low) === null)) : null)
+          () => (
+            ((al_len(low) >= 8n) && al_equal(al_sub(low, 0n, 8n), "__xae_b_"))
+              ? true
+              : (al_truthy(xaePvXaPfxP(low)) ? al_bool((xaePvLicmPfxP(low) === null)) : null)
+          )
         )
       )
   );
@@ -267,7 +273,38 @@ function xaePvShapeParams(ps) {
   }
 }
 
-/** Validates lambda/bind/mv-let binders (bare non-nil symbol or 2-elem (sym Type)) while rejecting top-level ! unique types. */
+/** Validates lambda binders (bare non-nil symbol, 2-elem (sym Type), or 3-elem (sym Type pred)) while rejecting top-level ! unique types. */
+function xaePvShapeLambdaParams(ps) {
+  if ((ps === null)) {
+    return true;
+  } else if ((pairp(ps) === null)) {
+    return xaeRaise("Malformed argument list");
+  } else {
+    const p = head(ps);
+    if ((symbolp(p) && (!(p === null)))) {
+      if (al_equal(stringDowncase(al_str(p)), "&rest")) {
+        return xaePvShapeLambdaBindParams(tail(ps));
+      } else {
+        return xaePvShapeLambdaParams(tail(ps));
+      }
+    } else if ((pairp(p) &&
+      symbolp(head(p)) &&
+      (!(head(p) === null)) &&
+      pairp(tail(p)) &&
+      ((tail(tail(p)) === null) ||
+        (pairp(tail(tail(p))) && (tail(tail(tail(p))) === null) && pairp(nth(2n, p)))))) {
+      if (al_truthy(xaeTypeHasTopBangP(head(tail(p))))) {
+        return xaeRaise("Type error: uniqueness annotation ! is not supported in lambda/bind");
+      } else {
+        return xaePvShapeLambdaParams(tail(ps));
+      }
+    } else {
+      return xaeRaise("Malformed argument list");
+    }
+  }
+}
+
+/** Validates bind/mv-let binders (bare non-nil symbol or 2-elem (sym Type)) while rejecting top-level ! unique types. */
 function xaePvShapeLambdaBindParams(ps) {
   if ((ps === null)) {
     return true;
@@ -453,7 +490,7 @@ function xaePvShapeFormA(hn, args, n) {
     if ((n < 2n)) {
       return xaeRaise("lambda requires params and body");
     } else {
-      const _p = xaePvShapeLambdaBindParams(head(args));
+      const _p = xaePvShapeLambdaParams(head(args));
       const after = tail(args);
       const hasRet = (pairp(after) && (symbolp(head(after)) && al_equal(stringDowncase(al_str(head(after))), "->")));
       if (al_truthy(hasRet)) {
@@ -503,8 +540,8 @@ function xaePvShapeFormC(hn, args) {
 }
 
 /**
- * declarations (type names, binder heads): every symbol is checked as a binder name, skipping quoted payloads
- * (a normalized `(quote <f64>)` literal and a Wave-T12 singleton symbol literal type such as `'ok`).
+ * declarations (type names, binder heads, and vector literals inside refinement predicates): every symbol is checked
+ * as a binder name, skipping quoted payloads (a normalized `(quote <f64>)` literal and a Wave-T12 singleton symbol type).
  */
 function xaePvDecl(d) {
   if (symbolp(d)) {
@@ -513,12 +550,25 @@ function xaePvDecl(d) {
     } else {
       return true;
     }
+  } else if (vecp(d)) {
+    return xaePvDeclVec(d, 0n, al_len(d));
   } else if ((pairp(d) && al_eq(head(d), sym("quote")) && pairp(tail(d)) && (tail(tail(d)) === null))) {
     return true;
   } else if (pairp(d)) {
     return xaePvDeclList(d);
   } else {
     return true;
+  }
+}
+
+/** Walks elements of a vector literal inside a declaration with xae-pv-decl. */
+/** @param {bigint} i @param {bigint} n */
+function xaePvDeclVec(v, i, n) {
+  if ((i >= n)) {
+    return true;
+  } else {
+    const _a = xaePvDecl(al_at(v, i));
+    return xaePvDeclVec(v, al_wrap((i + 1n)), n);
   }
 }
 

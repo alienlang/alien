@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 64 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 95 fns, 0 structs | 5 effectful]
 -module(alien_mod).
--export([xae_t12e_cap_name_p/1, xae_t12e_all_caps_p/1, xae_t12e_cap_names/2, xae_t12e_eff_of/1, xae_t12e_union/2, xae_t12e_eff_disp/1, xae_t12e_join/2, xae_t12e_skey/0, xae_t12e_struct/2, xae_t12e_field_tys/2, xae_t12e_hdr_params/2, xae_t12e_add_struct/2, xae_t12e_collect_structs/2, xae_t12e_sole_eff_param/1, xae_t12e_app_sty/4, xae_t12e_nom_disp/1, xae_t12e_fn_effs/2, xae_t12e_sym_sty/2, xae_t12e_lambda_sty/3, xae_t12e_field_effs/3, xae_t12e_ctor_effs/6, xae_t12e_ctor_sty/4, xae_t12e_noms_join/4, xae_t12e_lit_sty/4, xae_t12e_bi_effs/1, xae_t12e_cap_parts/4, xae_t12e_push_all/3, xae_t12e_shadow/2, xae_t12e_shadow_bnds/2, xae_t12e_push_inits/3, xae_t12e_push_arms/3, xae_t12e_head_effs/4, xae_t12e_scan/3, xae_t12e_top_defs/2, xae_t12e_def_effs/2, xae_t12e_effs_round/4, xae_t12e_effmap/4, xae_t12e_claim_p/4, xae_t12e_claim_app_p/5, xae_t12e_pos_eff_arg_p/4, xae_t12e_param_pol/4, xae_t12e_push_pol/3, xae_t12e_push_nested/7, xae_t12e_occ/5, xae_t12e_struct_claim_p/3, xae_t12e_tpset/2, xae_t12e_fields_claim_p/4, xae_t12e_nom_pure_bad_p/4, xae_t12e_elem_of/4, xae_t12e_src_elem/1, xae_t12e_src_disp/1, xae_t12e_eff_src_bad_p/4, xae_t12e_tgt_disp/4, xae_t12e_under_map/2, xae_t12e_flow_bad/5, xae_t12e_fn_eff/3, xae_t12e_chk_arg/5, xae_t12e_ctor_sigs/4, xae_t12e_pseudo_params/2, xae_t12e_callee_ptes/3, xae_t12e_chk_each/6, xae_t12e_chk_funcall/5, xae_t12e_chk_apply/4, xae_t12e_butlast/2]).
+-export([xae_t12e_cap_name_p/1, xae_t12e_all_caps_p/1, xae_t12e_cap_names/2, xae_t12e_eff_of/1, xae_t12e_union/2, xae_t12e_eff_disp/1, xae_t12e_join/2, xae_t12e_skey/0, xae_t12e_struct/2, xae_t12e_field_tys/2, xae_t12e_hdr_params/2, xae_t12e_add_struct/2, xae_t12e_collect_structs/2, xae_t12e_sole_eff_param/1, xae_t12e_app_sty/4, xae_t12e_nom_disp/1, xae_t12e_fn_effs/2, xae_t12e_sym_sty/2, xae_t12e_lambda_sty/3, xae_t12e_field_effs/3, xae_t12e_ctor_effs/6, xae_t12e_ctor_sty/4, xae_t12e_noms_join/4, xae_t12e_lit_sty/4, xae_t12e_bi_effs/1, xae_t12e_cap_parts/4, xae_t12e_push_all/3, xae_t12e_shadow/2, xae_t12e_shadow_bnds/2, xae_t12e_push_inits/3, xae_t12e_push_arms/3, xae_t12e_head_effs/4, xae_t12e_scan/3, xae_t12e_top_defs/2, xae_t12e_def_effs/2, xae_t12e_effs_round/4, xae_t12e_effmap/4, xae_t12e_claim_p/4, xae_t12e_claim_app_p/5, xae_t12e_pos_eff_arg_p/4, xae_t12e_param_pol/4, xae_t12e_push_pol/3, xae_t12e_push_nested/7, xae_t12e_occ/5, xae_t12e_struct_claim_p/3, xae_t12e_tpset/2, xae_t12e_fields_claim_p/4, xae_t12e_nom_pure_bad_p/4, xae_t12e_elem_of/4, xae_t12e_src_elem/1, xae_t12e_src_disp/1, xae_t12e_eff_src_bad_p/4, xae_t12e_tgt_disp/4, xae_t12e_under_map/2, xae_t12e_flow_bad/5, xae_t12e_fn_eff/3, xae_t12e_chk_arg/5, xae_t12e_ctor_sigs/4, xae_t12e_pseudo_params/2, xae_t12e_callee_ptes/3, xae_t12e_chk_each/6, xae_t12e_chk_funcall/5, xae_t12e_chk_apply/4, xae_t12e_butlast/2, xae_t12e_validate_lam_preds/4, xae_t12e_split_lam_ret/3, xae_t12e_wrap_lam_body/5, xae_t12e_ctr_parts/2, xae_t12e_ctr_preds_for/5, xae_t12e_eval_ref_all_d/4, xae_t12e_wr_program/2]).
 
 %% Capability names a definite effect clause may carry (`!dyn` admits every effect, so it is never definite).
 % -spec xae_t12e_cap_name_p(any()) -> boolean().
@@ -1131,6 +1131,922 @@ xae_t12e_butlast(Xs, Acc) ->
     case (not al_pairp(al_cdr(Xs))) of
         true -> lists:reverse(Acc);
         false -> xae_t12e_butlast(al_cdr(Xs), al_cons(al_car(Xs), Acc))
+    end.
+
+%% Validates type annotations inside any 3-element `(x T pred)` inline predicate of a `lambda` parameter list.
+% -spec xae_t12e_validate_lam_preds(any(), any(), any(), any()) -> boolean().
+xae_t12e_validate_lam_preds(Ps, Smap, Tpset, Effset) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> true;
+        false ->
+            P = al_car(Ps),
+            case ((is_list(P) andalso P =/= []) andalso
+                al_pairp(al_cdr(P)) andalso
+                al_pairp(al_cdr(al_cdr(P))) andalso
+                al_null(al_cdr(al_cdr(al_cdr(P))))) of
+                true -> xae_validate_expr_types(al_nth(2, P), Smap, Tpset, Effset);
+                false -> true
+            end,
+            xae_t12e_validate_lam_preds(al_cdr(Ps), Smap, Tpset, Effset)
+    end.
+
+%% Splits a `lambda` `-> rawret` annotation into `(base-ret . pred-over-__xa_lrr-or-nil)`, mirroring `xa-ref-lam-ret-pred`.
+xae_t12e_split_lam_ret(Rawret, Smap, Tpset) ->
+    Ps = xae_t12_preds_for(Rawret, Smap, Tpset, '__xa_lrr'),
+    case (is_list(Ps) andalso Ps =/= []) of
+        true -> al_cons(case al_truthy(xae_t12_refine_p(Rawret, Smap, Tpset)) of
+    true -> al_car(Rawret);
+    false -> Rawret
+end, xae_t12_conj(Ps));
+        false -> case ((is_list(Rawret) andalso Rawret =/= []) andalso
+            al_truthy(xae_proper_list_p(Rawret)) andalso
+            (xae_proper_list_len_loop(Rawret, 0) =:= 2) andalso
+            (not al_null(al_car(Rawret))) andalso
+            al_truthy(xae_t12_ret_pred_form_p(al_car(al_cdr(Rawret)), Smap, Tpset))) of
+            true -> Ps2 = xae_t12_preds_for(al_car(Rawret), Smap, Tpset, '__xa_lrr'),
+            case (Ps2 =:= nil orelse Ps2 =:= []) of
+                true -> [Rawret];
+                false ->
+                    P2 = xae_t12_rebind_pred(al_car(al_cdr(Rawret)), "result", '__xa_lrr'),
+                    al_cons(case al_truthy(xae_t12_refine_p(al_car(Rawret), Smap, Tpset)) of
+    true -> al_car(al_car(Rawret));
+    false -> al_car(Rawret)
+end, xae_t12_conj((Ps2 ++ [P2])))
+            end;
+            false -> [Rawret]
+        end
+    end.
+
+%% Builds always-on entry guard forms for every refined parameter `(x T)` or `(x T pred)` of a `lambda`.
+% local
+xae_t12e_lam_param_guards(Ps, Smap, Tpset, Acc) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            P = al_car(Ps),
+            case al_truthy(xae_rest_marker_p(P)) of
+                true -> lists:reverse(Acc);
+                false -> case ((is_list(P) andalso P =/= []) andalso
+                    is_atom(al_car(P)) andalso
+                    (not al_null(al_car(P))) andalso
+                    al_pairp(al_cdr(P))) of
+                    true -> Nm = al_car(P),
+                    Tps = xae_t12_preds_for(al_car(al_cdr(P)), Smap, Tpset, Nm),
+                    Preds = case (al_pairp(al_cdr(al_cdr(P))) andalso al_null(al_cdr(al_cdr(al_cdr(P))))) of
+                        true -> (Tps ++ [al_nth(2, P)]);
+                        false -> Tps
+                    end,
+                    G = case (Preds =:= nil orelse Preds =:= []) of
+                        true -> nil;
+                        false ->
+                            [
+                                'if',
+                                xae_t12_conj(Preds),
+                                nil,
+                                ['__xa_b_error', ("Type error: lambda parameter " ++ al_str(Nm) ++ " failed refinement check")]
+                            ]
+                    end,
+                    xae_t12e_lam_param_guards(
+                        al_cdr(Ps),
+                        Smap,
+                        Tpset,
+                        case (G =:= nil orelse G =:= []) of
+                            true -> Acc;
+                            false -> al_cons(G, Acc)
+                        end
+                    );
+                    false -> xae_t12e_lam_param_guards(al_cdr(Ps), Smap, Tpset, Acc)
+                end
+            end
+    end.
+
+%% Wraps a `lambda` body with its always-on parameter and return refinement checks, mirroring `xa-ref-rw-lam`.
+xae_t12e_wrap_lam_body(Ps, RetPred, Body, Smap, Tpset) ->
+    Gs = xae_t12e_lam_param_guards(Ps, Smap, Tpset, nil),
+    Body1 = case (RetPred =:= nil orelse RetPred =:= []) of
+        true -> Body;
+        false ->
+            Bexpr = case ((is_list(Body) andalso Body =/= []) andalso al_null(al_cdr(Body))) of
+                true -> al_car(Body);
+                false -> al_cons(progn, Body)
+            end,
+            [
+                [
+                    'let',
+                    [['__xa_lrr', Bexpr]],
+                    ['if', RetPred, '__xa_lrr', ['__xa_b_error', "Type error: lambda return failed refinement check"]]
+                ]
+            ]
+    end,
+    case (Gs =:= nil orelse Gs =:= []) of
+        true -> Body1;
+        false -> (Gs ++ Body1)
+    end.
+
+%% Splits a container type into `#(kind key-type elem-type)` (`kind` in `'list`, `'vec`, `'pvec`, `'map`, `'uniq`), or nil.
+xae_t12e_ctr_parts(U, Smap) ->
+    case (not ((is_list(U) andalso U =/= []) andalso
+        al_truthy(xae_proper_list_p(U)) andalso
+        is_atom(al_car(U)) andalso
+        (not al_null(al_car(U))))) of
+        true -> nil;
+        false ->
+            H = string:lowercase(al_str(al_car(U))),
+            N = xae_proper_list_len_loop(U, 0),
+            case (not al_null(xae_lookup_tdecl_arity(H, Smap))) of
+                true -> nil;
+                false -> case ((N =:= 2) andalso (H =:= "list")) of
+                    true -> al_vec([list, nil, al_car(al_cdr(U))]);
+                    false -> case ((N =:= 2) andalso ((H =:= "vec") orelse (H =:= "vector"))) of
+                        true -> al_vec([vec, nil, al_car(al_cdr(U))]);
+                        false -> case ((N =:= 2) andalso (H =:= "pvec")) of
+                            true -> al_vec([pvec, nil, al_car(al_cdr(U))]);
+                            false -> case ((N =:= 3) andalso
+                                ((H =:= "vec") orelse (H =:= "vector")) andalso
+                                al_truthy(xae_t12_len_idx_p(al_nth(2, U)))) of
+                                true -> al_vec([vec, nil, al_car(al_cdr(U))]);
+                                false -> case ((N =:= 3) andalso (H =:= "map")) of
+                                    true -> al_vec([map, al_car(al_cdr(U)), al_nth(2, U)]);
+                                    false -> case ((N =:= 2) andalso (H =:= "!vec")) of
+                                        true -> al_vec([uniq, nil, al_car(al_cdr(U))]);
+                                        false -> case ((N =:= 3) andalso (H =:= "!vec") andalso al_truthy(xae_t12_len_idx_p(al_nth(2, U)))) of
+                                            true -> al_vec([uniq, nil, al_car(al_cdr(U))]);
+                                            false -> case ((N =:= 3) andalso (H =:= "!map")) of
+                                                true -> al_vec([uniq, al_car(al_cdr(U)), al_nth(2, U)]);
+                                                false -> nil
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Cycle-safe wrapper around `xae-t12-preds-for` for container elements, keeping visited alias names in `seen`.
+% local
+xae_t12e_el_preds(Texpr, Smap, Tpset, To, Seen) ->
+    case al_truthy(xae_t12_opt_type_p(Texpr)) of
+        true -> Inner = xae_t12e_el_preds(al_car(al_cdr(Texpr)), Smap, Tpset, To, Seen),
+        case (Inner =:= nil orelse Inner =:= []) of
+            true -> nil;
+            false -> [['if', [null, To], true, xae_t12_conj(Inner)]]
+        end;
+        false -> case (is_atom(Texpr) andalso
+            (not (Texpr =:= nil orelse Texpr =:= [])) andalso
+            maps:is_key(string:lowercase(al_str(Texpr)), Seen)) of
+            true -> nil;
+            false -> R = xae_t12_refine_of(Texpr, Smap, Tpset),
+            case (not (R =:= nil orelse R =:= [])) of
+                true -> xae_t12_lvl_preds(al_cdr(R), al_car(R), To, nil);
+                false ->
+                    Rnm = xae_t12_recal_name(Texpr, Smap, Tpset),
+                    case ((not (Rnm =:= "")) andalso maps:is_key(Rnm, Seen)) of
+                        true -> nil;
+                        false -> case (not al_null(xae_t15_rec_refine_preds(Texpr, Smap, Tpset, To))) of
+                            true -> xae_t15_rec_refine_preds(Texpr, Smap, Tpset, To);
+                            false -> xae_t12e_ctr_preds_for(Texpr, Smap, Tpset, To, Seen)
+                        end
+                    end
+            end
+        end
+    end.
+
+%% Builds the `__xae_b_ref_all` predicate list for a container type or container-alias name bound to `to`, or nil.
+xae_t12e_ctr_preds_for(Texpr, Smap, Tpset, To, Seen) ->
+    case (is_atom(Texpr) andalso
+        (not (Texpr =:= nil orelse Texpr =:= [])) andalso
+        (not al_truthy(xae_sym_bang_p(Texpr)))) of
+        true -> Nm = string:lowercase(al_str(Texpr)),
+        case (maps:is_key(Nm, Tpset) orelse maps:is_key(Nm, Seen)) of
+            true -> nil;
+            false ->
+                Arec = xae_lookup_alias(Nm, Smap),
+                case ((Arec =:= nil orelse Arec =:= []) orelse (not al_null(al_at(Arec, 0)))) of
+                    true -> nil;
+                    false ->
+                        Rhs = al_at(Arec, 1),
+                        case al_truthy(xae_t12_opt_type_p(Rhs)) of
+                            true ->
+                                Inner = xae_t12e_ctr_preds_for(al_car(al_cdr(Rhs)), Smap, Tpset, To, al_put(Seen, Nm, true)),
+                                case (Inner =:= nil orelse Inner =:= []) of
+                                    true -> nil;
+                                    false -> [['if', [null, To], true, xae_t12_conj(Inner)]]
+                                end;
+                            false -> xae_t12e_ctr_preds_for(Rhs, Smap, Tpset, To, al_put(Seen, Nm, true))
+                        end
+                end
+        end;
+        false -> case al_truthy(xae_t12_opt_type_p(Texpr)) of
+            true -> Inner_1 = xae_t12e_ctr_preds_for(al_car(al_cdr(Texpr)), Smap, Tpset, To, Seen),
+            case (Inner_1 =:= nil orelse Inner_1 =:= []) of
+                true -> nil;
+                false -> [['if', [null, To], true, xae_t12_conj(Inner_1)]]
+            end;
+            false -> Parts = xae_t12e_ctr_parts(Texpr, Smap),
+            case (Parts =:= nil orelse Parts =:= []) of
+                true -> nil;
+                false ->
+                    Kind = al_at(Parts, 0),
+                    Kt = al_at(Parts, 1),
+                    Vt = al_at(Parts, 2),
+                    Kps = case (Kt =:= nil orelse Kt =:= []) of
+                        true -> nil;
+                        false -> xae_t12e_el_preds(Kt, Smap, Tpset, '__xa_re', Seen)
+                    end,
+                    Vps = case (Vt =:= nil orelse Vt =:= []) of
+                        true -> nil;
+                        false -> xae_t12e_el_preds(Vt, Smap, Tpset, '__xa_re', Seen)
+                    end,
+                    case (Kind =:= uniq) of
+                        true -> case ((is_list(Kps) andalso Kps =/= []) orelse (is_list(Vps) andalso Vps =/= [])) of
+                            true -> xae_raise("Type error: refined element type in a unique container is not supported; use (vec T) / (map K V)");
+                            false -> nil
+                        end;
+                        false -> case ((Kps =:= nil orelse Kps =:= []) andalso (Vps =:= nil orelse Vps =:= [])) of
+                            true -> nil;
+                            false -> [
+                                [
+                                    '__xae_b_ref_all',
+                                    [quote, Kind],
+                                    To,
+                                    case (Kps =:= nil orelse Kps =:= []) of
+                                        true -> nil;
+                                        false -> [lambda, ['__xa_re'], xae_t12_conj(Kps)]
+                                    end,
+                                    case (Vps =:= nil orelse Vps =:= []) of
+                                        true -> nil;
+                                        false -> [lambda, ['__xa_re'], xae_t12_conj(Vps)]
+                                    end
+                                ]
+                            ]
+                        end
+                    end
+            end
+        end
+    end.
+
+%% Tail-recursive list element refinement loop for internal `__xae_b_ref_all`.
+% local
+% !caps: (!io !fs !net !exec !actors !jit !try)
+% -spec xae_t12e_all_list_d(any(), any(), any(), integer()) -> any().
+xae_t12e_all_list_d(Xs, Vf, Genv, D) ->
+    case (not (is_list(Xs) andalso Xs =/= [])) of
+        true -> {values, true, Genv};
+        false ->
+            {values, R, Ng} = xae_apply_tail_d(Vf, [al_car(Xs)], Genv, D),
+            case al_truthy(xae_single(R)) of
+                true -> xae_t12e_all_list_d(al_cdr(Xs), Vf, Ng, D);
+                false -> {values, nil, Ng}
+            end
+    end.
+
+%% Tail-recursive vector element refinement loop for internal `__xae_b_ref_all`.
+% local
+% !caps: (!io !fs !net !exec !actors !jit !try)
+% -spec xae_t12e_all_vec_d(any(), any(), integer(), integer(), any(), integer()) -> any().
+xae_t12e_all_vec_d(V, Vf, I, N, Genv, D) ->
+    case (I >= N) of
+        true -> {values, true, Genv};
+        false ->
+            {values, R, Ng} = xae_apply_tail_d(Vf, [al_at(V, I)], Genv, D),
+            case al_truthy(xae_single(R)) of
+                true -> xae_t12e_all_vec_d(V, Vf, al_wrap((I + 1)), N, Ng, D);
+                false -> {values, nil, Ng}
+            end
+    end.
+
+%% Tail-recursive persistent-vector element refinement loop using unshadowable `xa-pvec-ref`.
+% local
+% !caps: (!io !fs !net !exec !actors !jit !try)
+% -spec xae_t12e_all_pvec_d(any(), any(), integer(), integer(), any(), integer()) -> any().
+xae_t12e_all_pvec_d(V, Vf, I, N, Genv, D) ->
+    case (I >= N) of
+        true -> {values, true, Genv};
+        false ->
+            {values, R, Ng} = xae_apply_tail_d(Vf, [xa_pvec_ref(V, I)], Genv, D),
+            case al_truthy(xae_single(R)) of
+                true -> xae_t12e_all_pvec_d(V, Vf, al_wrap((I + 1)), N, Ng, D);
+                false -> {values, nil, Ng}
+            end
+    end.
+
+%% Tail-recursive map key/value refinement loop for internal `__xae_b_ref_all`.
+% local
+% !caps: (!io !fs !net !exec !actors !jit !try)
+% -spec xae_t12e_all_map_d(any(), any(), any(), any(), any(), integer()) -> any().
+xae_t12e_all_map_d(M, Ks, Kf, Vf, Genv, D) ->
+    case (not (is_list(Ks) andalso Ks =/= [])) of
+        true -> {values, true, Genv};
+        false ->
+            K = al_car(Ks),
+            {values, Kok, Ng1} = case (Kf =:= nil orelse Kf =:= []) of
+                true -> {values, true, Genv};
+                false -> xae_apply_tail_d(Kf, [K], Genv, D)
+            end,
+            case (not al_truthy(xae_single(Kok))) of
+                true -> {values, nil, Ng1};
+                false ->
+                    {values, Vok, Ng2} = case (Vf =:= nil orelse Vf =:= []) of
+                        true -> {values, true, Ng1};
+                        false -> xae_apply_tail_d(Vf, [maps:get(K, M, nil)], Ng1, D)
+                    end,
+                    case (not al_truthy(xae_single(Vok))) of
+                        true -> {values, nil, Ng2};
+                        false -> xae_t12e_all_map_d(M, al_cdr(Ks), Kf, Vf, Ng2, D)
+                    end
+            end
+    end.
+
+%% Evaluates internal `(__xae_b_ref_all kind container key-fn val-fn)` shadow-proof element checks.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+% -spec xae_t12e_eval_ref_all_d(any(), any(), any(), integer()) -> any().
+xae_t12e_eval_ref_all_d(Args, Lenv, Genv, D) ->
+    {values, Vals, Ng} = xae_eval_args_d(Args, Lenv, Genv, D),
+    Kind = al_car(Vals),
+    Ctr = al_car(al_cdr(Vals)),
+    Kf = al_nth(2, Vals),
+    Vf = al_nth(3, Vals),
+    case (Kind =:= list) of
+        true -> xae_t12e_all_list_d(Ctr, Vf, Ng, D);
+        false -> case (Kind =:= vec) of
+            true -> case al_truthy(xae_vecp(Ctr)) of
+                true -> xae_t12e_all_vec_d(Ctr, Vf, 0, al_len(Ctr), Ng, D);
+                false -> {values, true, Ng}
+            end;
+            false -> case (Kind =:= pvec) of
+                true -> case al_truthy(xa_pvec_ok_p(Ctr)) of
+                    true -> xae_t12e_all_pvec_d(Ctr, Vf, 0, xa_pvec_len(Ctr), Ng, D);
+                    false -> {values, true, Ng}
+                end;
+                false -> case (Kind =:= map) of
+                    true -> case al_truthy(xae_mapp(Ctr)) of
+                        true -> xae_t12e_all_map_d(Ctr, maps:keys(Ctr), Kf, Vf, Ng, D);
+                        false -> {values, true, Ng}
+                    end;
+                    false -> {values, true, Ng}
+                end
+            end
+        end
+    end.
+
+%% Resolves a declared binder type (peeling `?` and following container-alias chains) to `#(kind kt vt)` or nil.
+% local
+% -spec xae_t12e_wr_parts(any(), any(), any(), integer()) -> any().
+xae_t12e_wr_parts(Rawt, Smap, Tpset, Depth) ->
+    case ((Rawt =:= nil orelse Rawt =:= []) orelse (Depth > 16)) of
+        true -> nil;
+        false ->
+            U = xae_t12_unwrap_opt(Rawt),
+            case (is_atom(U) andalso
+                (not (U =:= nil orelse U =:= [])) andalso
+                (not maps:is_key(string:lowercase(al_str(U)), Tpset))) of
+                true -> Arec = xae_lookup_alias(string:lowercase(al_str(U)), Smap),
+                case ((not (Arec =:= nil orelse Arec =:= [])) andalso al_null(al_at(Arec, 0))) of
+                    true -> xae_t12e_wr_parts(al_at(Arec, 1), Smap, Tpset, al_wrap((Depth + 1)));
+                    false -> nil
+                end;
+                false -> xae_t12e_ctr_parts(U, Smap)
+            end
+    end.
+
+%% Peels `(progn ... last)` wrappers off a write receiver expression so `(vec-set (progn xs) 0 v)` stays tracked.
+% local
+xae_t12e_wr_recv(C) ->
+    case ((is_list(C) andalso C =/= []) andalso
+        is_atom(al_car(C)) andalso
+        (not al_null(al_car(C))) andalso
+        (string:lowercase(al_str(al_car(C))) =:= "progn") andalso
+        al_pairp(al_cdr(C)) andalso
+        al_truthy(xae_proper_list_p(C))) of
+        true -> xae_t12e_wr_recv(al_car(lists:reverse(C)));
+        false -> C
+    end.
+
+%% Extends write-check scope `env` with a parameter or `bind` variable list.
+% local
+xae_t12e_wr_env_params(Ps, Env) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> Env;
+        false ->
+            P = al_car(Ps),
+            case ((is_list(P) andalso P =/= []) andalso
+                is_atom(al_car(P)) andalso
+                (not al_null(al_car(P))) andalso
+                al_pairp(al_cdr(P))) of
+                true -> xae_t12e_wr_env_params(
+                    al_cdr(Ps),
+                    al_put(Env, string:lowercase(al_str(al_car(P))), al_car(al_cdr(P)))
+                );
+                false -> case (is_atom(P) andalso (not (P =:= nil orelse P =:= []))) of
+                    true -> xae_t12e_wr_env_params(al_cdr(Ps), al_put(Env, string:lowercase(al_str(P)), shadow));
+                    false -> xae_t12e_wr_env_params(al_cdr(Ps), Env)
+                end
+            end
+    end.
+
+%% Extends write-check scope `env` with one `let`/`let*` binding `(lhs init)`, propagating untyped aliases of tracked vars.
+% local
+xae_t12e_wr_env_let1(B, Oenv, Env) ->
+    case (not ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B)) andalso al_null(al_cdr(al_cdr(B))))) of
+        true -> Env;
+        false ->
+            Lhs = al_car(B),
+            case ((is_list(Lhs) andalso Lhs =/= []) andalso
+                is_atom(al_car(Lhs)) andalso
+                (not al_null(al_car(Lhs))) andalso
+                al_pairp(al_cdr(Lhs))) of
+                true -> al_put(Env, string:lowercase(al_str(al_car(Lhs))), al_car(al_cdr(Lhs)));
+                false -> case (is_atom(Lhs) andalso (not (Lhs =:= nil orelse Lhs =:= []))) of
+                    true -> Rc = xae_t12e_wr_recv(al_car(al_cdr(B))),
+                    Ty = case (is_atom(Rc) andalso (not (Rc =:= nil orelse Rc =:= []))) of
+                        true -> al_map_get_or(Oenv, string:lowercase(al_str(Rc)), nil);
+                        false -> nil
+                    end,
+                    al_put(Env, string:lowercase(al_str(Lhs)), case ((Ty =:= nil orelse Ty =:= []) orelse (Ty =:= shadow)) of
+    true -> shadow;
+    false -> Ty
+end);
+                    false -> Env
+                end
+            end
+    end.
+
+%% Wraps a written element or merged map expression in a runtime refinement check under `--check-contracts`.
+% local
+% -spec xae_t12e_wr_wrap(any(), any(), any(), any(), string(), any(), string()) -> any().
+xae_t12e_wr_wrap(Expr, Etype, Smap, Tpset, Hs, Rc, Mid) ->
+    Ps = case (Etype =:= nil orelse Etype =:= []) of
+        true -> nil;
+        false -> xae_t12_preds_for(Etype, Smap, Tpset, '__xa_rv')
+    end,
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> Expr;
+        false ->
+            [
+                'let',
+                [['__xa_rv', Expr]],
+                [
+                    'if',
+                    xae_t12_conj(Ps),
+                    '__xa_rv',
+                    [
+                        '__xa_b_error',
+                        ("Contract violation: " ++ Hs ++ " " ++ Mid ++ " " ++ al_str(Rc) ++ " failed refinement check")
+                    ]
+                ]
+            ]
+    end.
+
+%% Rewrites a direct container write node (`vec-set`, `put`, `map-put`, `pvec-set`, `pvec-push`, `map-merge`).
+% local
+xae_t12e_wr_fix_direct(Node, Env, Smap, Tpset) ->
+    Hs = case ((is_list(Node) andalso Node =/= []) andalso
+        is_atom(al_car(Node)) andalso
+        (not al_null(al_car(Node)))) of
+        true -> string:lowercase(al_str(al_car(Node)));
+        false -> ""
+    end,
+    IsWr = ((Hs =:= "vec-set") orelse
+        (Hs =:= "put") orelse
+        (Hs =:= "map-put") orelse
+        (Hs =:= "pvec-set") orelse
+        (Hs =:= "pvec-push") orelse
+        (Hs =:= "map-merge")),
+    N = case al_truthy(IsWr) of
+        true -> xae_proper_list_len_loop(Node, 0);
+        false -> 0
+    end,
+    C = case (N > 2) of
+        true -> al_car(al_cdr(Node));
+        false -> nil
+    end,
+    Rc = xae_t12e_wr_recv(C),
+    Ty = case (al_truthy(IsWr) andalso
+        is_atom(Rc) andalso
+        (not (Rc =:= nil orelse Rc =:= [])) andalso
+        (not maps:is_key(Hs, Env))) of
+        true -> al_map_get_or(Env, string:lowercase(al_str(Rc)), nil);
+        false -> nil
+    end,
+    Parts = case ((Ty =:= nil orelse Ty =:= []) orelse (Ty =:= shadow)) of
+        true -> nil;
+        false -> xae_t12e_wr_parts(Ty, Smap, Tpset, 0)
+    end,
+    Kind = case (Parts =:= nil orelse Parts =:= []) of
+        true -> nil;
+        false -> al_at(Parts, 0)
+    end,
+    case ((N =:= 4) andalso (Kind =:= vec) andalso ((Hs =:= "vec-set") orelse (Hs =:= "put"))) of
+        true -> [
+            al_car(Node),
+            C,
+            al_nth(2, Node),
+            xae_t12e_wr_wrap(al_nth(3, Node), al_at(Parts, 2), Smap, Tpset, Hs, Rc, "element written into")
+        ];
+        false -> case ((N =:= 4) andalso (Kind =:= map) andalso ((Hs =:= "put") orelse (Hs =:= "map-put"))) of
+            true -> [
+                al_car(Node),
+                C,
+                xae_t12e_wr_wrap(al_nth(2, Node), al_at(Parts, 1), Smap, Tpset, Hs, Rc, "element written into"),
+                xae_t12e_wr_wrap(al_nth(3, Node), al_at(Parts, 2), Smap, Tpset, Hs, Rc, "element written into")
+            ];
+            false -> case ((N =:= 4) andalso (Kind =:= pvec) andalso (Hs =:= "pvec-set")) of
+                true -> [
+                    al_car(Node),
+                    C,
+                    al_nth(2, Node),
+                    xae_t12e_wr_wrap(al_nth(3, Node), al_at(Parts, 2), Smap, Tpset, Hs, Rc, "element written into")
+                ];
+                false -> case ((N =:= 3) andalso (Kind =:= pvec) andalso (Hs =:= "pvec-push")) of
+                    true -> [
+                        al_car(Node),
+                        C,
+                        xae_t12e_wr_wrap(al_nth(2, Node), al_at(Parts, 2), Smap, Tpset, Hs, Rc, "element written into")
+                    ];
+                    false -> case ((N =:= 3) andalso (Kind =:= map) andalso (Hs =:= "map-merge")) of
+                        true -> [
+                            al_car(Node),
+                            C,
+                            xae_t12e_wr_wrap(
+                                al_nth(2, Node),
+                                [map, al_at(Parts, 1), al_at(Parts, 2)],
+                                Smap,
+                                Tpset,
+                                Hs,
+                                Rc,
+                                "entries merged into"
+                            )
+                        ];
+                        false -> Node
+                    end
+                end
+            end
+        end
+    end.
+
+%% Rewrites a rebuilt call node (direct or via unshadowed `funcall`) when it writes into a refined container binder.
+% local
+xae_t12e_wr_fix(Node, Env, Smap, Tpset) ->
+    Hs = case ((is_list(Node) andalso Node =/= []) andalso
+        is_atom(al_car(Node)) andalso
+        (not al_null(al_car(Node)))) of
+        true -> string:lowercase(al_str(al_car(Node)));
+        false -> ""
+    end,
+    case ((Hs =:= "funcall") andalso
+        al_pairp(al_cdr(Node)) andalso
+        is_atom(al_car(al_cdr(Node))) andalso
+        (not al_null(al_car(al_cdr(Node)))) andalso
+        (not maps:is_key("funcall", Env))) of
+        true -> al_cons(al_car(Node), xae_t12e_wr_fix_direct(al_cdr(Node), Env, Smap, Tpset));
+        false -> xae_t12e_wr_fix_direct(Node, Env, Smap, Tpset)
+    end.
+
+%% Shadows every variable symbol of a pattern in write-check scope `env`.
+% local
+xae_t12e_wr_shadow_pat(Pat, Env) ->
+    case (is_atom(Pat) andalso (not (Pat =:= nil orelse Pat =:= []))) of
+        true -> al_put(Env, string:lowercase(al_str(Pat)), shadow);
+        false -> case (is_list(Pat) andalso Pat =/= []) of
+            true -> xae_t12e_wr_shadow_pat(al_cdr(Pat), xae_t12e_wr_shadow_pat(al_car(Pat), Env));
+            false -> Env
+        end
+    end.
+
+%% Rewrites a list of expressions for element write checks under `env`.
+% local
+xae_t12e_wr_exprs(Xs, Env, Smap, Tpset, Acc) ->
+    case (not (is_list(Xs) andalso Xs =/= [])) of
+        true -> xae_rev_onto(Acc, Xs);
+        false ->
+            xae_t12e_wr_exprs(
+                al_cdr(Xs),
+                Env,
+                Smap,
+                Tpset,
+                al_cons(xae_t12e_wr_expr(al_car(Xs), Env, Smap, Tpset), Acc)
+            )
+    end.
+
+%% Rewrites parallel `let`/`par-let` bindings under outer `oenv` and returns `(nbnds . body-env)`.
+% local
+xae_t12e_wr_let_bnds(Bs, Oenv, Cur, Smap, Tpset, Acc) ->
+    case (not (is_list(Bs) andalso Bs =/= [])) of
+        true -> al_cons(lists:reverse(Acc), Cur);
+        false ->
+            B = al_car(Bs),
+            Nb = case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B)) andalso al_null(al_cdr(al_cdr(B)))) of
+                true -> [al_car(B), xae_t12e_wr_expr(al_car(al_cdr(B)), Oenv, Smap, Tpset)];
+                false -> B
+            end,
+            xae_t12e_wr_let_bnds(
+                al_cdr(Bs),
+                Oenv,
+                xae_t12e_wr_env_let1(B, Oenv, Cur),
+                Smap,
+                Tpset,
+                al_cons(Nb, Acc)
+            )
+    end.
+
+%% Rewrites sequential `let*` bindings and returns `(nbnds . body-env)`.
+% local
+xae_t12e_wr_letstar_bnds(Bs, Env, Smap, Tpset, Acc) ->
+    case (not (is_list(Bs) andalso Bs =/= [])) of
+        true -> al_cons(lists:reverse(Acc), Env);
+        false ->
+            B = al_car(Bs),
+            Nb = case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B)) andalso al_null(al_cdr(al_cdr(B)))) of
+                true -> [al_car(B), xae_t12e_wr_expr(al_car(al_cdr(B)), Env, Smap, Tpset)];
+                false -> B
+            end,
+            xae_t12e_wr_letstar_bnds(
+                al_cdr(Bs),
+                xae_t12e_wr_env_let1(B, Env, Env),
+                Smap,
+                Tpset,
+                al_cons(Nb, Acc)
+            )
+    end.
+
+%% Rewrites `cond` clauses (each clause is an expression sequence, never a call form).
+% local
+xae_t12e_wr_cond(Cls, Env, Smap, Tpset, Acc) ->
+    case (not (is_list(Cls) andalso Cls =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            Cl = al_car(Cls),
+            xae_t12e_wr_cond(
+                al_cdr(Cls),
+                Env,
+                Smap,
+                Tpset,
+                al_cons(case (is_list(Cl) andalso Cl =/= []) of
+                    true -> xae_t12e_wr_exprs(Cl, Env, Smap, Tpset, nil);
+                    false -> Cl
+                end, Acc)
+            )
+    end.
+
+%% Rewrites `case`/`match`/`recv-match` clauses, leaving clause heads verbatim and shadowing pattern vars when `pat-p`.
+% local
+% -spec xae_t12e_wr_cls(any(), any(), boolean(), any(), any(), any()) -> any().
+xae_t12e_wr_cls(Cls, Env, PatP, Smap, Tpset, Acc) ->
+    case (not (is_list(Cls) andalso Cls =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            Cl = al_car(Cls),
+            case (is_list(Cl) andalso Cl =/= []) of
+                true ->
+                    Cenv = case al_truthy(PatP) of
+                        true -> xae_t12e_wr_shadow_pat(al_car(Cl), Env);
+                        false -> Env
+                    end,
+                    xae_t12e_wr_cls(
+                        al_cdr(Cls),
+                        Env,
+                        PatP,
+                        Smap,
+                        Tpset,
+                        al_cons(al_cons(al_car(Cl), xae_t12e_wr_exprs(al_cdr(Cl), Cenv, Smap, Tpset, nil)), Acc)
+                    );
+                false -> xae_t12e_wr_cls(al_cdr(Cls), Env, PatP, Smap, Tpset, al_cons(Cl, Acc))
+            end
+    end.
+
+%% Rewrites one expression inserting element write checks for refined container binders under `--check-contracts`.
+% local
+xae_t12e_wr_expr(E, Env, Smap, Tpset) ->
+    case (not ((is_list(E) andalso E =/= []) andalso al_truthy(xae_proper_list_p(E)))) of
+        true -> E;
+        false ->
+            Hd = al_car(E),
+            Args = al_cdr(E),
+            Hs = case (is_atom(al_car(E)) andalso (not al_null(al_car(E)))) of
+                true -> string:lowercase(al_str(al_car(E)));
+                false -> ""
+            end,
+            case ((Hs =:= "quote") orelse (Hs =:= "quasiquote") orelse (Hs =:= "__xa_vec_lit")) of
+                true -> E;
+                false -> case (((Hs =:= "let") orelse (Hs =:= "par-let")) andalso
+                    (is_list(Args) andalso Args =/= []) andalso
+                    al_pairp(al_cdr(Args))) of
+                    true -> R = xae_t12e_wr_let_bnds(al_car(Args), Env, Env, Smap, Tpset, nil),
+                    [Hd | al_cons(al_car(R), xae_t12e_wr_exprs(al_cdr(Args), al_cdr(R), Smap, Tpset, nil))];
+                    false -> case ((Hs =:= "let*") andalso (is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                        true -> R_1 = xae_t12e_wr_letstar_bnds(al_car(Args), Env, Smap, Tpset, nil),
+                        [Hd | al_cons(al_car(R_1), xae_t12e_wr_exprs(al_cdr(Args), al_cdr(R_1), Smap, Tpset, nil))];
+                        false -> case ((Hs =:= "lambda") andalso (is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                            true -> Benv = xae_t12e_wr_env_params(al_car(Args), Env),
+                            Rest = al_cdr(Args),
+                            HasRet = xae_return_arrow_p(Rest),
+                            case al_truthy(HasRet) of
+                                true -> [Hd | [al_car(Args) | [al_car(Rest) | al_cons(al_car(al_cdr(Rest)), xae_t12e_wr_exprs(al_cdr(al_cdr(Rest)), Benv, Smap, Tpset, nil))]]];
+                                false -> [Hd | al_cons(al_car(Args), xae_t12e_wr_exprs(Rest, Benv, Smap, Tpset, nil))]
+                            end;
+                            false -> case (((Hs =:= "bind") orelse (Hs =:= "mv-let")) andalso
+                                (is_list(Args) andalso Args =/= []) andalso
+                                al_pairp(al_cdr(Args)) andalso
+                                al_pairp(al_cdr(al_cdr(Args)))) of
+                                true -> Benv_1 = xae_t12e_wr_env_params(al_car(Args), Env),
+                                [Hd | [al_car(Args) | al_cons(xae_t12e_wr_expr(al_car(al_cdr(Args)), Env, Smap, Tpset), xae_t12e_wr_exprs(al_cdr(al_cdr(Args)), Benv_1, Smap, Tpset, nil))]];
+                                false -> case (Hs =:= "cond") of
+                                    true -> al_cons(Hd, xae_t12e_wr_cond(Args, Env, Smap, Tpset, nil));
+                                    false -> case (((Hs =:= "match") orelse (Hs =:= "case")) andalso (is_list(Args) andalso Args =/= [])) of
+                                        true -> [Hd | al_cons(xae_t12e_wr_expr(al_car(Args), Env, Smap, Tpset), xae_t12e_wr_cls(al_cdr(Args), Env, (Hs =:= "match"), Smap, Tpset, nil))];
+                                        false -> case (Hs =:= "recv-match") of
+                                            true -> al_cons(Hd, xae_t12e_wr_cls(Args, Env, true, Smap, Tpset, nil));
+                                            false -> case (((Hs =:= "if-some") orelse (Hs =:= "when-some")) andalso
+                                                (is_list(Args) andalso Args =/= []) andalso
+                                                al_pairp(al_cdr(Args))) of
+                                                true -> Bnds = al_car(Args),
+                                                case ((is_list(Bnds) andalso Bnds =/= []) andalso
+                                                    is_atom(al_car(Bnds)) andalso
+                                                    al_pairp(al_cdr(Bnds)) andalso
+                                                    al_null(al_cdr(al_cdr(Bnds)))) of
+                                                    true ->
+                                                        Ne = xae_t12e_wr_expr(al_car(al_cdr(Bnds)), Env, Smap, Tpset),
+                                                        Benv_2 = xae_t12e_wr_env_let1(Bnds, Env, Env),
+                                                        case (Hs =:= "if-some") of
+                                                            true ->
+                                                                case al_pairp(al_cdr(al_cdr(Args))) of
+                                                                    true ->
+                                                                        [
+                                                                            Hd,
+                                                                            [al_car(Bnds), Ne],
+                                                                            xae_t12e_wr_expr(al_car(al_cdr(Args)), Benv_2, Smap, Tpset),
+                                                                            xae_t12e_wr_expr(al_nth(2, Args), Env, Smap, Tpset)
+                                                                        ];
+                                                                    false -> [Hd, [al_car(Bnds), Ne], xae_t12e_wr_expr(al_car(al_cdr(Args)), Benv_2, Smap, Tpset)]
+                                                                end;
+                                                            false -> [Hd | al_cons([al_car(Bnds), Ne], xae_t12e_wr_exprs(al_cdr(Args), Benv_2, Smap, Tpset, nil))]
+                                                        end;
+                                                    false ->
+                                                        R_2 = xae_t12e_wr_letstar_bnds(Bnds, Env, Smap, Tpset, nil),
+                                                        case (Hs =:= "if-some") of
+                                                            true ->
+                                                                case al_pairp(al_cdr(al_cdr(Args))) of
+                                                                    true ->
+                                                                        [
+                                                                            Hd,
+                                                                            al_car(R_2),
+                                                                            xae_t12e_wr_expr(al_car(al_cdr(Args)), al_cdr(R_2), Smap, Tpset),
+                                                                            xae_t12e_wr_expr(al_nth(2, Args), Env, Smap, Tpset)
+                                                                        ];
+                                                                    false -> [Hd, al_car(R_2), xae_t12e_wr_expr(al_car(al_cdr(Args)), al_cdr(R_2), Smap, Tpset)]
+                                                                end;
+                                                            false -> [Hd | al_cons(al_car(R_2), xae_t12e_wr_exprs(al_cdr(Args), al_cdr(R_2), Smap, Tpset, nil))]
+                                                        end
+                                                end;
+                                                false -> case (((Hs =:= "if-match") orelse (Hs =:= "when-match")) andalso
+                                                    (is_list(Args) andalso Args =/= []) andalso
+                                                    al_pairp(al_cdr(Args)) andalso
+                                                    al_pairp(al_cdr(al_cdr(Args)))) of
+                                                    true -> Benv_3 = xae_t12e_wr_shadow_pat(al_car(Args), Env),
+                                                    Ne_1 = xae_t12e_wr_expr(al_car(al_cdr(Args)), Env, Smap, Tpset),
+                                                    case (Hs =:= "if-match") of
+                                                        true ->
+                                                            case al_pairp(al_cdr(al_cdr(al_cdr(Args)))) of
+                                                                true ->
+                                                                    [
+                                                                        Hd,
+                                                                        al_car(Args),
+                                                                        Ne_1,
+                                                                        xae_t12e_wr_expr(al_nth(2, Args), Benv_3, Smap, Tpset),
+                                                                        xae_t12e_wr_expr(al_nth(3, Args), Env, Smap, Tpset)
+                                                                    ];
+                                                                false -> [Hd, al_car(Args), Ne_1, xae_t12e_wr_expr(al_nth(2, Args), Benv_3, Smap, Tpset)]
+                                                            end;
+                                                        false -> [Hd | [al_car(Args) | al_cons(Ne_1, xae_t12e_wr_exprs(al_cdr(al_cdr(Args)), Benv_3, Smap, Tpset, nil))]]
+                                                    end;
+                                                    false -> xae_t12e_wr_fix(xae_t12e_wr_exprs(E, Env, Smap, Tpset, nil), Env, Smap, Tpset)
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Rewrites the body of a `def`/`def-`/`defun`/`defun-local` form while preserving signature, caps, and contracts.
+% local
+xae_t12e_wr_def(F, Smap) ->
+    case ((not al_pairp(al_cdr(F))) orelse
+        (not al_pairp(al_cdr(al_cdr(F)))) orelse
+        (not al_pairp(al_cdr(al_cdr(al_cdr(F)))))) of
+        true -> F;
+        false ->
+            Hinfo = xae_parse_fn_hdr(al_car(al_cdr(F))),
+            Tpset = al_at(Hinfo, 2),
+            Ps = al_nth(2, F),
+            Env0 = xae_t12e_wr_env_params(Ps, #{}),
+            After = al_cdr(al_cdr(al_cdr(F))),
+            HasRet = xae_return_arrow_p(After),
+            After1 = case al_truthy(HasRet) of
+                true -> al_cdr(al_cdr(After));
+                false -> After
+            end,
+            HasCap = case (is_list(After1) andalso After1 =/= []) of
+                true ->
+                    case al_pairp(al_cdr(After1)) of true -> xae_trait_cap_form_p(al_car(After1)); false -> nil end;
+                false -> nil
+            end,
+            After2 = case al_truthy(HasCap) of
+                true -> al_cdr(After1);
+                false -> After1
+            end,
+            {values, Ctrs, Body} = xae_t12e_wr_split_ctrs(After2, nil),
+            Nbody = xae_t12e_wr_exprs(Body, Env0, Smap, Tpset, nil),
+            T1 = (Ctrs ++ Nbody),
+            T2 = case al_truthy(HasCap) of
+                true -> al_cons(al_car(After1), T1);
+                false -> T1
+            end,
+            T3 = case al_truthy(HasRet) of
+                true -> [al_car(After) | al_cons(al_car(al_cdr(After)), T2)];
+                false -> T2
+            end,
+            [al_car(F) | [al_car(al_cdr(F)) | al_cons(Ps, T3)]]
+    end.
+
+%% Splits leading `requires`/`ensures`/`decreases` clauses from a definition body, leaving at least one body form.
+% local
+xae_t12e_wr_split_ctrs(Xs, Acc) ->
+    case ((is_list(Xs) andalso Xs =/= []) andalso
+        al_pairp(al_cdr(Xs)) andalso
+        al_pairp(al_car(Xs)) andalso
+        is_atom(al_car(al_car(Xs))) andalso
+        (not al_null(al_car(al_car(Xs)))) andalso
+        al_truthy(begin
+            H = string:lowercase(al_str(al_car(al_car(Xs)))),
+            ((H =:= "requires") orelse (H =:= "ensures") orelse (H =:= "decreases"))
+        end)) of
+        true -> xae_t12e_wr_split_ctrs(al_cdr(Xs), al_cons(al_car(Xs), Acc));
+        false -> {values, lists:reverse(Acc), Xs}
+    end.
+
+%% Rewrites method definitions inside an `impl` block.
+% local
+xae_t12e_wr_impl_items(Xs, Smap, Acc) ->
+    case (not (is_list(Xs) andalso Xs =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            It = al_car(Xs),
+            xae_t12e_wr_impl_items(
+                al_cdr(Xs),
+                Smap,
+                al_cons(case ((is_list(It) andalso It =/= []) andalso al_truthy(xae_impl_def_head_p(al_car(It)))) of
+                    true -> xae_t12e_wr_def(It, Smap);
+                    false -> It
+                end, Acc)
+            )
+    end.
+
+%% Rewrites one top-level form to enforce element write checks on refined containers under `--check-contracts`.
+% local
+xae_t12e_wr_top(F, Smap) ->
+    case (not ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso (not al_null(al_car(F))))) of
+        true -> F;
+        false ->
+            H = string:lowercase(al_str(al_car(F))),
+            case (H =:= "progn") of
+                true -> al_cons(al_car(F), xae_t12e_wr_program(al_cdr(F), Smap));
+                false -> case ((H =:= "__xa_mod_top") andalso al_pairp(al_cdr(F)) andalso al_pairp(al_cdr(al_cdr(F)))) of
+                    true -> [al_car(F), al_car(al_cdr(F)), xae_t12e_wr_top(al_nth(2, F), Smap)];
+                    false -> case al_truthy(xae_impl_def_head_p(al_car(F))) of
+                        true -> xae_t12e_wr_def(F, Smap);
+                        false -> case (H =:= "impl") of
+                            true -> al_cons(al_car(F), xae_t12e_wr_impl_items(al_cdr(F), Smap, nil));
+                            false -> case ((H =:= "struct") orelse
+                                (H =:= "defstruct") orelse
+                                (H =:= "data") orelse
+                                (H =:= "type") orelse
+                                (H =:= "trait") orelse
+                                (H =:= "export") orelse
+                                (H =:= "extern-c") orelse
+                                (H =:= "export-c") orelse
+                                (H =:= "defmacro")) of
+                                true -> F;
+                                false -> xae_t12e_wr_expr(F, #{}, Smap, #{})
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Rewrites every top-level form of an expanded program with element write checks (called only under `--check-contracts`).
+xae_t12e_wr_program(Forms, Smap) ->
+    case (not (is_list(Forms) andalso Forms =/= [])) of
+        true -> nil;
+        false -> al_cons(xae_t12e_wr_top(al_car(Forms), Smap), xae_t12e_wr_program(al_cdr(Forms), Smap))
     end.
 
 %% Alien semantics helpers

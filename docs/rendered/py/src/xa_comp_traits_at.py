@@ -962,12 +962,18 @@ def xa_trat_iface_meta_names(as_, acc):
     else:
         return xa_trat_iface_meta_names(tail(as_), xa_avl_put(string_downcase(head(head(as_))), True, acc))
 
-# Tests whether a type mentions a projection over a name of `atset`.
+# Tests whether a type mentions a projection over a name of `atset`. The left side of a dyn binding
+# `(= (Elem) T)` names an associated type, not a projection, so only its right side is scanned.
 def xa_trat_iface_proj_p(stk, atset):
     if (stk is None):
         return None
     elif (pairp(head(stk)) is None):
         return xa_trat_iface_proj_p(tail(stk), atset)
+    elif (symbolp(head(head(stk))) and
+        al_equal(str(head(head(stk))), "=") and
+        pairp(tail(head(stk))) and
+        pairp(tail(tail(head(stk))))):
+        return xa_trat_iface_proj_p(cons(tail(tail(head(stk))), tail(stk)), atset)
     elif (symbolp(head(head(stk))) and
         (not (head(head(stk)) is None)) and
         al_truthy(xa_sb_has_p(string_downcase(str(head(head(stk)))), atset))):

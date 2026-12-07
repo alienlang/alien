@@ -412,11 +412,47 @@ function xaeTestT18DiagnosticsA() {
                                       "Match error: &open must end a record pattern",
                                       xaeMakeEnv()
                                     ))
-                                      ? xaeAssertErrMsg(
-                                        "t18-diag-dup-pun-var",
-                                        "(def f (v) (match v ((record (:a) (:b a)) a)))",
-                                        "Match error: duplicate pattern variable a",
-                                        xaeMakeEnv()
+                                      ? (
+                                        al_truthy(xaeAssertErrMsg(
+                                          "t18-diag-dup-pun-var",
+                                          "(def f (v) (match v ((record (:a) (:b a)) a)))",
+                                          "Match error: duplicate pattern variable a",
+                                          xaeMakeEnv()
+                                        ))
+                                          ? (
+                                            al_truthy(xaeAssertErrMsg(
+                                              "t18-diag-pun-nullary-variant",
+                                              "(data Sh (Ci (r f64)) (None0)) (def f (r) (match r ((record (:None0)) None0)))",
+                                              "Match error: record pattern pun (:none0) names a variant; write (:none0 name)",
+                                              xaeMakeEnv()
+                                            ))
+                                              ? (
+                                                al_truthy(xaeAssertErrMsg(
+                                                  "t18-diag-pun-bare-nullary-variant",
+                                                  "(data Opt (Some i64) None) (def f (r) (match r ((record (:none)) none)))",
+                                                  "Match error: record pattern pun (:none) names a variant; write (:none name)",
+                                                  xaeMakeEnv()
+                                                ))
+                                                  ? (
+                                                    al_truthy(xaeAssertErrMsg(
+                                                      "t18-diag-dflt-binder-variant",
+                                                      "(data Opt (Some i64) None) (def f (r) (match r ((record (:x :opt none 0)) 1)))",
+                                                      "Match error: record pattern default for :x needs a binder or _ (a variant is not a binder)",
+                                                      xaeMakeEnv()
+                                                    ))
+                                                      ? xaeAssertRun(
+                                                        "t18-explicit-binder-for-variant-key-ok",
+                                                        "(data Sh (Ci (r f64)) (None0)) (def f (r) (match r ((record (:None0 v)) v))) (f (map ':None0 42))",
+                                                        42n,
+                                                        xaeMakeEnv()
+                                                      )
+                                                      : null
+                                                  )
+                                                  : null
+                                              )
+                                              : null
+                                          )
+                                          : null
                                       )
                                       : null
                                   )

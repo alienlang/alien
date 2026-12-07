@@ -3464,7 +3464,7 @@ export function xaTaExpEvalAt(texpr: unknown, submap: unknown, vis: unknown, sdm
     const hd = head(texpr);
     const hs = stringDowncase(al_str(hd));
     const args = tail(texpr);
-    if (al_equal(hs, "struct")) {
+    if ((al_equal(hs, "struct") || al_equal(hs, "quote"))) {
       return xaTaExpCont(texpr, sdmap, tamap, kstk, steps);
     } else if (al_equal(hs, "fn")) {
       const alen = xaListLen(args);
