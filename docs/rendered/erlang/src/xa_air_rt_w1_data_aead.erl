@@ -1386,48 +1386,11 @@ xa_air_rt_w1d_aead_cc_builtins() ->
                 [store, i64, otk, 8, 0],
                 [store, i64, otk, 16, 0],
                 [store, i64, otk, 24, 0],
+                [store, i64, otk, 32, 0],
+                [store, i64, otk, 40, 0],
+                [store, i64, otk, 48, 0],
+                [store, i64, otk, 56, 0],
                 [ret, rc]
-            ]
-        ],
-        [
-            routine,
-            "rt_w1d_chacha20_xor_simd",
-            [[kp, i64], [np, i64], [inp, i64], [ilen, i64], [outp, i64]],
-            '->',
-            nil,
-            [attrs, noguard],
-            [
-                'let',
-                [[done, i64, 0]],
-                [
-                    'if',
-                    ['and', ['>=', ilen, 256], ['!=', ['and', [call, "rt_w1d_aead_hw_flags"], 32], 0]],
-                    [
-                        'let',
-                        [[ctx, ptr, [alloca, 48]]],
-                        [store, i64, ctx, 0, kp],
-                        [store, i64, ctx, 8, np],
-                        [store, i64, ctx, 16, 1],
-                        [store, i64, ctx, 24, inp],
-                        [store, i64, ctx, 32, ilen],
-                        [store, i64, ctx, 40, outp],
-                        ['set!', done, [call, "rt_aead_chacha20_avx2", ['ptr->i64', ctx]]]
-                    ]
-                ],
-                [
-                    'if',
-                    ['<', done, ilen],
-                    [
-                        'call-void',
-                        "rt_w1d_chacha20_xor_sw",
-                        kp,
-                        np,
-                        ['+', 1, [shr, done, 6]],
-                        ['+', inp, done],
-                        ['-', ilen, done],
-                        ['+', outp, done]
-                    ]
-                ]
             ]
         ],
         [
@@ -1505,7 +1468,7 @@ xa_air_rt_w1d_aead_cc_builtins() ->
                         ['call-void', "rt_w1d_chacha20_block_sw", kp, np, 0, otk],
                         [
                             'if',
-                            ['!=', ['and', [call, "rt_w1d_aead_hw_flags"], 4], 0],
+                            ['!=', ['and', [call, "rt_w1d_aead_hw_flags"], 68], 0],
                             [
                                 'let',
                                 [[ctx, ptr, [alloca, 88]]],
@@ -1513,7 +1476,7 @@ xa_air_rt_w1d_aead_cc_builtins() ->
                                 ['if', ['==', [call, "rt_w1d_cc_aead_hw", ctx, pp, plen, op, 0, otk], 1], [ret, out], [ret, [nil]]]
                             ]
                         ],
-                        ['if', ['>', plen, 0], ['call-void', "rt_w1d_chacha20_xor_simd", kp, np, pp, plen, op]],
+                        ['if', ['>', plen, 0], ['call-void', "rt_w1d_chacha20_xor_sw", kp, np, 1, pp, plen, op]],
                         ['call-void', "rt_w1d_poly1305_aead", otk, ap, alen, op, plen, ['+', op, plen]],
                         [ret, out]
                     ]
@@ -1584,7 +1547,7 @@ xa_air_rt_w1d_aead_cc_builtins() ->
                             ['call-void', "rt_w1d_chacha20_block_sw", kp, np, 0, otk],
                             [
                                 'if',
-                                ['!=', ['and', [call, "rt_w1d_aead_hw_flags"], 4], 0],
+                                ['!=', ['and', [call, "rt_w1d_aead_hw_flags"], 68], 0],
                                 [
                                     'let',
                                     [[ctx, ptr, [alloca, 88]]],
@@ -1594,7 +1557,7 @@ xa_air_rt_w1d_aead_cc_builtins() ->
                             ],
                             ['call-void', "rt_w1d_poly1305_aead", otk, ap, alen, cp, clen, ['ptr->i64', tag]],
                             ['if', ['!=', [call, "rt_w1d_aead_tag_eq", ['ptr->i64', tag], ['+', cp, clen]], 1], [ret, [nil]]],
-                            ['if', ['>', clen, 0], ['call-void', "rt_w1d_chacha20_xor_simd", kp, np, cp, clen, op]],
+                            ['if', ['>', clen, 0], ['call-void', "rt_w1d_chacha20_xor_sw", kp, np, 1, cp, clen, op]],
                             [ret, out]
                         ]
                     ]
@@ -4171,16 +4134,32 @@ xa_air_rt_w1d_aead_a64_stubs() ->
             [attrs, noguard, noinline, 'a64-aead-hw'],
             [ret, 0]
         ],
-        [routine, "rt_pqc_hw_probe", [[dummy, i64]], '->', [i64], [attrs, noguard], [ret, 1]],
+        [
+            routine,
+            "rt_pqc_hw_probe",
+            [[dummy, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, noinline, 'a64-aead-hw'],
+            [ret, 1]
+        ],
         [routine, "rt_keccak4x_hw", [[stp, i64], [rcp, i64]], '->', [i64], [attrs, noguard], [ret, 0]],
-        [routine, "rt_keccak1x_hw", [[stp, i64], [rcp, i64]], '->', [i64], [attrs, noguard], [ret, 0]],
+        [
+            routine,
+            "rt_keccak1x_hw",
+            [[stp, i64], [rcp, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, noinline, 'a64-aead-hw'],
+            [ret, 0]
+        ],
         [
             routine,
             "rt_ntt_avx2",
             [[vp, i64], [mode, i64], [zt, i64], [aux, i64]],
             '->',
             [i64],
-            [attrs, noguard],
+            [attrs, noguard, noinline, 'a64-aead-hw'],
             [ret, 0]
         ],
         [
@@ -4189,7 +4168,7 @@ xa_air_rt_w1d_aead_a64_stubs() ->
             [[dp, i64], [ap, i64], [bp, i64], [ctl, i64], [asb, i64], [zt, i64]],
             '->',
             [i64],
-            [attrs, noguard],
+            [attrs, noguard, noinline, 'a64-aead-hw'],
             [ret, 0]
         ]
     ].

@@ -179,6 +179,12 @@ pub fn xcl_a64_dpi(w: i64) -> Val {
         }
     } else if (k == 3) {
         xcl_bad(4, "add/sub immediate with tags")
+    } else if ((k == 6) && (xcl_ab(w, 29, 3) == 6) && (xcl_ab(w, 16, 7) == 64) && (xcl_ab(w, 10, 6) <= 30)) {
+        vec_set(
+            xcl_ins(4, 16, xcl_az(rd), xcl_az(rn), None, -1, "ubfx lo"),
+            9,
+            al_wrap((al_wrap((2 << (xcl_ab(w, 10, 6) & 63))) - 1))
+        )
     } else if (k == 6) {
         xcl_a4(xcl_az(rd), xav_append_fast(xcl_az(rn), (if (xcl_ab(w, 29, 2) == 1) { xcl_az(rd) } else { None })), "bitfield")
     } else {
@@ -208,7 +214,13 @@ pub fn xcl_a64_dpr(w: i64) -> Val {
             }
         } else if (opc == 3) {
             xcl_a4(cons(80, xcl_az(rd)), xav_append_fast(xcl_az(rn), xcl_az(rm)), "ands")
-        } else if ((opc == 1) && (nb == 0) && (!(rn == rm)) && (!(rn == 31)) && (!(rm == 31))) {
+        } else if ((opc == 1) &&
+            (nb == 0) &&
+            al_truthy(&(sh0)) &&
+            (xcl_ab(w, 31, 1) == 1) &&
+            (!(rn == rm)) &&
+            (!(rn == 31)) &&
+            (!(rm == 31))) {
             xcl_vd(xcl_a4(xcl_az(rd), vec![rn, rm], "orr"))
         } else {
             xcl_a4(xcl_az(rd), xav_append_fast(xcl_az(rn), xcl_az(rm)), "logic")
@@ -430,7 +442,9 @@ pub fn xcl_a64_simd(w: i64) -> Val {
         xcl_a4(vec![rd], vec![rd, rn, rm], "sha256 3-reg")
     } else if ((w & 4294839296) == 1579681792) {
         xcl_a4(vec![rd], vec![rd, rn], "sha256su0")
-    } else if ((w & 4292915200) == 3462430720) {
+    } else if ((w & 4292934656) == 3462433792) {
+        xcl_a4(vec![rd], vec![rn, rm], "rax1")
+    } else if (((w & 4292931584) == 3462430720) && (xcl_ab(w, 10, 2) <= 2)) {
         xcl_a4(vec![rd], vec![rd, rn, rm], "sha512 3-reg")
     } else if ((w & 4294963200) == 3468722176) {
         xcl_a4(vec![rd], vec![rd, rn], "sha512su0")
@@ -638,8 +652,71 @@ pub fn xcl_unit_cases() -> Val {
             "",
             "rt_aead_aes128_gcm_hw"
         ],
+        vec![
+            "aarch64",
+            "010440f9 240040f9 250440f9 8400052a 240000b4 c0035fd6",
+            None,
+            "conditional branch on secret data",
+            "rt_aead_aes128_gcm_hw"
+        ],
+        vec![
+            "aarch64",
+            "010440f9 240040f9 250440f9 84fc45aa 240000b4 c0035fd6",
+            None,
+            "conditional branch on secret data",
+            "rt_aead_aes128_gcm_hw"
+        ],
+        vec![
+            "aarch64",
+            "010440f9 240040f9 250440f9 840005aa 24000034 c0035fd6",
+            None,
+            "conditional branch on secret data",
+            "rt_aead_aes128_gcm_hw"
+        ],
+        vec![
+            "aarch64",
+            "010440f9 240040f9 250440f9 840005aa 24000036 c0035fd6",
+            None,
+            "conditional branch on secret data",
+            "rt_aead_aes128_gcm_hw"
+        ],
+        vec![
+            "aarch64",
+            "010440f9 240040f9 250440f9 400000b4 840005aa 240000b4 c0035fd6",
+            None,
+            "conditional branch on secret data",
+            "rt_aead_aes128_gcm_hw"
+        ],
         vec!["aarch64", "0000c03d 2028a14e c0035fd6", None, "secret left in v0"],
         vec!["aarch64", "0000c03d 2040a14e c0035fd6", None, "secret left in v0"],
+        vec!["aarch64", "0000c03d 038c65ce 00e4006f c0035fd6", None, "secret left in v3"],
+        vec!["aarch64", "0000c03d 038c65ce 00e4006f 03e4006f c0035fd6", true, ""],
+        vec!["aarch64", "0000c03d 808c65ce c0035fd6", true, ""],
+        vec!["aarch64", "ff831ff8 c0035fd6", None, "outside the allocated frame"],
+        vec!["aarch64", "e10340f9 c0035fd6", None, "outside the allocated frame"],
+        vec!["aarch64", "ff4308d1 212040d3 e06ba13c 00e4006f ff430891 c0035fd6", true, ""],
+        vec![
+            "aarch64",
+            "010040f9 212040d3 410000b4 c0035fd6 c0035fd6",
+            None,
+            "conditional branch on secret data"
+        ],
+        vec!["aarch64", "0b0040f9 610140b9 c0035fd6", None, "secret left in x1", "rt_aead_aes128_ecb_hw"],
+        vec!["aarch64", "0b0040f9 610140b9 010080d2 c0035fd6", true, "", "rt_aead_aes128_ecb_hw"],
+        vec![
+            "aarch64",
+            "ef0300aa ee1d40f9 c60140f9 c70540f9 080106ca 290107ca 080109aa 280000b4 c0035fd6",
+            true,
+            "",
+            "rt_aead_chacha20_avx2"
+        ],
+        vec![
+            "aarch64",
+            "ef0300aa ee1d40f9 c60140f9 c70540f9 080106ca 1f2003d5 080109aa 280000b4 c0035fd6",
+            None,
+            "conditional branch on secret data",
+            "rt_aead_chacha20_avx2"
+        ],
         vec![
             "aarch64",
             "ff8300d1 0000c03d e003803d e10b8039 00e4006f e003803d ff830091 410000b4 c0035fd6 c0035fd6",
